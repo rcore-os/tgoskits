@@ -57,15 +57,16 @@ shell commands in the board suite or application configuration.
 ## Default CI Versus Nightly
 
 Default CI runs the functional `axvisor.toml` checks. The GICv2/GICv3 timer
-stress, OrangePi Linux PCI network ping and OrangePi virtio-net peer were split
-into `axvisor-nightly.toml`. The latter two checks are temporarily disabled;
-actual coverage follows the enabled checks in the manifest. The manifest file
-name is the only authority for automatic nightly semantics, so individual
-checks no longer declare `nightly_only`. Ordinary CI excludes the nightly
-manifest for PRs, pushes and manual runs, even if the change precisely selects
-the nightly case files; a PR changing only nightly test scenarios still
-receives static checks. The default OrangePi Linux check explicitly selects
-only the `board/orangepi-5-plus/linux` scenario.
+stress and the robot USB tests were split into `axvisor-nightly.toml`.
+Performance measurements are separate benchmark checks, while the OrangePi
+Linux PCI network ping and 64-ArceOS-peer scenarios remain temporarily
+disabled. Actual coverage follows the enabled checks in each manifest. The
+manifest file name is the only authority for automatic nightly semantics, so
+individual checks no longer declare `nightly_only`. Ordinary CI excludes the
+nightly and benchmark manifests for PRs, pushes and manual runs, even if the
+change precisely selects their case files; a PR changing only those scenarios
+still receives static checks. The default OrangePi Linux check explicitly
+selects only the `board/orangepi-5-plus/linux` scenario.
 
 `apps/axvisor/**` is a registered AxVisor suite in the CI impact routing
 (`scripts/test/ci_impact.py`, `scripts/test/ci_suite.py` and
@@ -105,6 +106,12 @@ benchmarks](../../docs/docs/ci/testing/benchmarks.md) for report prefixes,
 dashboard sources and history publishing. This page only covers AxVisor's
 functional nightly.
 
+The AxVisor benchmark report parser also recognizes
+`AXVISOR_VIRTIO_NET_BENCH_SAMPLE` and
+`AXVISOR_VIRTIO_NET_BENCH_RESULT=` lines. It renders both directions separately
+and exports `virtio-net-peer/rx/throughput` and
+`virtio-net-peer/tx/throughput` in Mbps for the same dashboard history pipeline.
+
 Nightly runs do not cancel one another. Board availability, reservation and
 reset remain the responsibility of the existing board test service, shared
 with PR CI. Scheduling after Starry Apps reduces overlap but does not provide
@@ -128,4 +135,5 @@ Existing commands remain available for local test execution, for example:
 
 ```sh
 cargo xtask axvisor test qemu --arch aarch64 --test-case qemu/aarch64/general/shell-and-block
+cargo xtask axvisor test board --board orangepi-5-plus-virtio-net-peer --test-case performance
 ```

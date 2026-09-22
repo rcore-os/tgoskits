@@ -18,6 +18,16 @@ IVSHMEM_CASE_PATTERN = re.compile(
     r"testTime\s*=\s*(?P<test_time>\d+)\s*,\s*"
     r"datasize\s*=\s*(?P<datasize>\d+)"
 )
+VIRTIO_NET_SAMPLE_PATTERN = re.compile(
+    r"AXVISOR_VIRTIO_NET_BENCH_SAMPLE\s+(?P<fields>.+)"
+)
+VIRTIO_NET_RESULT_PATTERN = re.compile(
+    r"AXVISOR_VIRTIO_NET_BENCH_RESULT=(?P<status>\S+)\s*(?P<fields>.*)"
+)
+VIRTIO_NET_SAMPLE_FIELDS = frozenset(
+    {"direction", "index", "bits", "elapsed", "throughput"}
+)
+VIRTIO_NET_RESULT_FIELDS = frozenset({"direction", "avg", "bits"})
 STARRY_SYSBENCH_PATTERN = re.compile(
     r"METRIC\s+(?P<case>\S+)\s+events_per_second\s+(?P<value>[-+]?\d+(?:\.\d+)?)"
 )
@@ -67,6 +77,7 @@ LINE_PREFIXES = ("[VM 1] ", "[test_output] ")
 
 COLUMN_ORDER = (
     "status",
+    "direction",
     "index",
     "samples_per_direction",
     "avg_cycles",
@@ -77,10 +88,13 @@ COLUMN_ORDER = (
     "timer_wakes",
     "checksum",
     "blocks_per_second",
+    "throughput_mbps",
+    "median_mbps",
     "baseline",
     "threshold",
     "samples",
     "mode",
+    "rounds",
     "cases",
     "testTime",
     "bytes",
@@ -126,6 +140,37 @@ def human_datasize(value: int) -> str:
     return str(value)
 
 
+def virtio_net_sample_table(samples: list[dict[str, str]]) -> str:
+    headers = ["direction", "index", "bits", "elapsed", "throughput"]
+    rows = [
+        [
+            sample["direction"],
+            sample["index"],
+            sample["bits"],
+            sample["elapsed"],
+            sample["throughput"],
+        ]
+        for sample in samples
+    ]
+    return markdown_table("VirtIO-net inter-VM samples", headers, rows)
+
+
+def virtio_net_result_table(results: list[dict[str, str]]) -> str:
+    headers = ["status", "direction", "avg", "samples", "rounds", "bits"]
+    rows = [
+        [
+            result["status"],
+            result["direction"],
+            result["avg"],
+            result.get("samples", ""),
+            result.get("rounds", ""),
+            result["bits"],
+        ]
+        for result in results
+    ]
+    return markdown_table("VirtIO-net inter-VM result", headers, rows)
+
+
 def ivshmem_case_table(cases: list[dict[str, str]], *, roundtrip: bool) -> str:
     if roundtrip:
         title = "IVSHMEM roundtrip per-case bandwidth"
@@ -146,9 +191,15 @@ def ivshmem_case_table(cases: list[dict[str, str]], *, roundtrip: bool) -> str:
 
 
 def render_report(check_id: str, check_name: str, log_text: str) -> str:
-    vcpu_samples, vcpu_results, ivshmem_cases, ivshmem_results, task_switch_groups = parse_log(
-        log_text
-    )
+    (
+        vcpu_samples,
+        vcpu_results,
+        ivshmem_cases,
+        ivshmem_results,
+        task_switch_groups,
+        virtio_net_samples,
+        virtio_net_results,
+    ) = parse_log(log_text)
     starry_metrics = render_starry_benchmarks(log_text)
     roundtrip_cases = [case for case in ivshmem_cases if case.get("mode") == "roundtrip"]
     legacy_cases = [case for case in ivshmem_cases if "mode" not in case]
@@ -177,6 +228,12 @@ def render_report(check_id: str, check_name: str, log_text: str) -> str:
             )
             if starry_metrics
             else "",
+            virtio_net_sample_table(virtio_net_samples)
+            if virtio_net_samples
+            else "",
+            virtio_net_result_table(virtio_net_results)
+            if virtio_net_results
+            else "",
         )
         if section
     ]
@@ -196,8 +253,12 @@ def render_report(check_id: str, check_name: str, log_text: str) -> str:
 
 
 def parse_log(log_text: str) -> tuple[
-    list[dict[str, str]], list[dict[str, str]],
-    list[dict[str, str]], list[dict[str, str]],
+    list[dict[str, str]],
+    list[dict[str, str]],
+    list[dict[str, str]],
+    list[dict[str, str]],
+    list[dict[str, str]],
+    list[dict[str, str]],
     list[dict[str, str]],
 ]:
     vcpu_samples: list[dict[str, str]] = []
@@ -205,6 +266,8 @@ def parse_log(log_text: str) -> tuple[
     ivshmem_cases: list[dict[str, str]] = []
     ivshmem_results: list[dict[str, str]] = []
     task_switch_groups: list[dict[str, str]] = []
+    virtio_net_samples: list[dict[str, str]] = []
+    virtio_net_results: list[dict[str, str]] = []
     roundtrip = False
     for raw_line in log_text.splitlines():
         line = strip_line_prefixes(raw_line)
@@ -226,16 +289,57 @@ def parse_log(log_text: str) -> tuple[
             fields.update(parse_fields(match.group("fields")))
             ivshmem_results.append(fields)
             roundtrip = False
-    return vcpu_samples, vcpu_results, ivshmem_cases, ivshmem_results, task_switch_groups
+        if match := VIRTIO_NET_SAMPLE_PATTERN.search(line):
+            fields = parse_fields(match.group("fields"))
+            if VIRTIO_NET_SAMPLE_FIELDS.issubset(fields):
+                virtio_net_samples.append(fields)
+        if match := VIRTIO_NET_RESULT_PATTERN.search(line):
+            fields = {"status": match.group("status")}
+            fields.update(parse_fields(match.group("fields")))
+            if VIRTIO_NET_RESULT_FIELDS.issubset(fields):
+                virtio_net_results.append(fields)
+    return (
+        vcpu_samples,
+        vcpu_results,
+        ivshmem_cases,
+        ivshmem_results,
+        task_switch_groups,
+        virtio_net_samples,
+        virtio_net_results,
+    )
 
 
 def metric_datasize(datasize: str) -> str:
     return human_datasize(int(datasize)).replace(" ", "")
 
 
+THROUGHPUT_UNIT_PATTERN = re.compile(r"(?P<value>[\d.]+)(?P<unit>Kbps|Mbps|Gbps)")
+
+
+def parse_throughput_mbps(text: str) -> float:
+    match = THROUGHPUT_UNIT_PATTERN.fullmatch(text)
+    if match is None:
+        raise ValueError(f"invalid throughput value {text!r}")
+    value = float(match.group("value"))
+    unit = match.group("unit")
+    if unit == "Gbps":
+        return value * 1000.0
+    if unit == "Mbps":
+        return value
+    return value / 1000.0
+
+
 def render_benchmarks(log_text: str) -> list[dict[str, object]]:
     """Metrics in github-action-benchmark's customBiggerIsBetter JSON format."""
-    _, vcpu_results, ivshmem_cases, _, task_switch_groups = parse_log(log_text)
+    (
+        _,
+        vcpu_results,
+        ivshmem_cases,
+        _,
+        task_switch_groups,
+        _,
+        virtio_net_results,
+    ) = parse_log(log_text)
     benchmarks: list[dict[str, object]] = []
     for result in vcpu_results:
         if "blocks_per_second" in result:
@@ -270,6 +374,19 @@ def render_benchmarks(log_text: str) -> list[dict[str, object]]:
                 "value": float(group["avg_cycles"]),
             }
         )
+    for result in virtio_net_results:
+        if (
+            result.get("status") == "PASS"
+            and "direction" in result
+            and "avg" in result
+        ):
+            benchmarks.append(
+                {
+                    "name": f"virtio-net-peer/{result['direction']}/throughput",
+                    "unit": "Mbps",
+                    "value": parse_throughput_mbps(result["avg"]),
+                }
+            )
     benchmarks.extend(render_starry_benchmarks(log_text))
     return benchmarks
 

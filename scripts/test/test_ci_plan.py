@@ -229,6 +229,40 @@ command = "cargo xtask clippy --all"
         self.assertEqual(len(rows), len(expected_ids))
         self.assertEqual({row["id"] for row in rows}, expected_ids)
         self.assertTrue(all(row["performance_report"] for row in rows))
+        virtio = next(
+            row
+            for row in axvisor_rows
+            if row["id"]
+            == "test-axvisor-self-hosted-board-orangepi-5-plus-virtio-net-peer-performance"
+        )
+        self.assertTrue(virtio["performance_report"])
+        self.assertEqual(virtio["group"], ci_plan.AXVISOR_BENCHMARK_GROUP)
+        self.assertIn(
+            "--board orangepi-5-plus-virtio-net-peer",
+            virtio["command"],
+        )
+        self.assertIn("--test-case performance", virtio["command"])
+
+        virtio_board_config = (
+            "benchmarks/axvisor/board-orangepi-5-plus/virtio-net-peer/"
+            "performance/board-orangepi-5-plus-virtio-net-peer.toml"
+        )
+        selections = ci_plan.resolve_suite_selections(
+            ci_plan.WORKSPACE_ROOT,
+            checks,
+            [virtio_board_config],
+        )
+        self.assertEqual(len(selections), 1)
+        self.assertEqual(selections[0].template_id, virtio["id"])
+        self.assertIn(
+            "--board orangepi-5-plus-virtio-net-peer",
+            selections[0].command,
+        )
+        self.assertIn("--test-case performance", selections[0].command)
+        board_config = tomllib.loads(
+            (ci_plan.WORKSPACE_ROOT / virtio_board_config).read_text(encoding="utf-8")
+        )
+        self.assertEqual(board_config["board_type"], "OrangePi-5-Plus")
         self.assertTrue(
             all(
                 row["group"] == ci_plan.AXVISOR_BENCHMARK_GROUP
@@ -387,6 +421,7 @@ command = "cargo xtask clippy --all"
                 self.assertNotIn("timer-stress", commands)
                 self.assertNotIn("ivshmem-benchmark", commands)
                 self.assertNotIn("orangepi-5-plus-vcpu-perf", commands)
+                self.assertNotIn("orangepi-5-plus-virtio-net-peer", commands)
                 self.assertNotIn("--test-case ping", commands)
                 self.assertNotIn(
                     "--board orangepi-5-plus-linux,orangepi-5-plus-starry",

@@ -74,6 +74,27 @@ board = "orangepi-5-plus"
 config = "benchmarks/axvisor/board-orangepi-5-plus/task-switch/build-aarch64-unknown-none-softfloat.toml"
 board_config = "benchmarks/axvisor/board-orangepi-5-plus/task-switch/board-orangepi-5-plus-task-switch.toml"
 
+[[check]]
+id = "test-axvisor-self-hosted-board-orangepi-5-plus-virtio-net-peer-performance"
+group = "AxVisor"
+impact_targets = ["axvisor:aarch64"]
+name = "Board OrangePi 5 Plus · Inter-VM virtio-net performance"
+runner = "board"
+cache_key = ""
+resource_group = "orangepi-5-plus"
+timeout_minutes = 90
+command = '''
+echo "==> axvisor OrangePi 5 Plus inter-VM virtio-net performance"
+cargo xtask axvisor test board \
+  --board orangepi-5-plus-virtio-net-peer \
+  --test-case performance
+'''
+
+[[check.suite]]
+kind = "axvisor-board"
+board = "orangepi-5-plus-virtio-net-peer"
+cases = ["performance"]
+
 # ---------------------------------------------------------------------------
 # Starry Apps performance checks (group = "Starry Apps")
 # ---------------------------------------------------------------------------
