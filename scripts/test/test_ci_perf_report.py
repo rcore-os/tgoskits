@@ -121,6 +121,58 @@ class PerformanceReportTests(unittest.TestCase):
             ],
         )
 
+    def test_performance_report_renders_virtio_net_benchmark_result(self):
+        log_text = "\n".join(
+            [
+                "[VM 1] AXVISOR_VIRTIO_NET_BENCH_SAMPLE direction=rx index=0 "
+                "bits=67.109Mb elapsed=100ms throughput=671.089Mbps",
+                "[VM 1] AXVISOR_VIRTIO_NET_BENCH_SAMPLE direction=rx index=1 "
+                "bits=67.109Mb elapsed=100ms",
+                "[VM 2] AXVISOR_VIRTIO_NET_BENCH_SAMPLE direction=tx index=0 "
+                "bits=67.109Mb elapsed=120ms throughput=559.241Mbps",
+                "[VM 1] AXVISOR_VIRTIO_NET_BENCH_RESULT=PASS direction=rx "
+                "avg=640Mbps samples=5 bits=67.109Mb rounds=5",
+                "[VM 2] AXVISOR_VIRTIO_NET_BENCH_RESULT=PASS direction=tx "
+                "avg=600Kbps samples=5 bits=67.109Mb rounds=5",
+                "[VM 2] AXVISOR_VIRTIO_NET_BENCH_RESULT=PASS direction=tx "
+                "avg=600Kbps",
+            ]
+        )
+        report = ci_perf_report.render_report(
+            "test-axvisor-self-hosted-board-orangepi-5-plus-virtio-net-peer-performance",
+            "Board OrangePi 5 Plus · Inter-VM virtio-net performance",
+            log_text,
+        )
+
+        self.assertIn("#### VirtIO-net inter-VM samples", report)
+        self.assertIn(
+            "| direction | index | bits | elapsed | throughput |", report
+        )
+        self.assertIn("| rx | 0 | 67.109Mb | 100ms | 671.089Mbps |", report)
+        self.assertNotIn("| rx | 1 |", report)
+        self.assertIn("| tx | 0 | 67.109Mb | 120ms | 559.241Mbps |", report)
+        self.assertIn("#### VirtIO-net inter-VM result", report)
+        self.assertIn(
+            "| status | direction | avg | samples | rounds | bits |", report
+        )
+        self.assertIn("| PASS | rx | 640Mbps | 5 | 5 | 67.109Mb |", report)
+        self.assertIn("| PASS | tx | 600Kbps | 5 | 5 | 67.109Mb |", report)
+        self.assertEqual(
+            ci_perf_report.render_benchmarks(log_text),
+            [
+                {
+                    "name": "virtio-net-peer/rx/throughput",
+                    "unit": "Mbps",
+                    "value": 640.0,
+                },
+                {
+                    "name": "virtio-net-peer/tx/throughput",
+                    "unit": "Mbps",
+                    "value": 0.6,
+                },
+            ],
+        )
+
     def test_performance_report_renders_starry_result_lines(self):
         log_text = "\n".join(
             [
