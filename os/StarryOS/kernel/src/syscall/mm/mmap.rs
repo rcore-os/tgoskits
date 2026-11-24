@@ -92,8 +92,9 @@ fn reported_mapping_flags_from_prot(value: MmapProt) -> MappingFlags {
 /// initial empty PTE flags as `VM_MAY* == 0` makes that valid transition fail
 /// with `EACCES`.  Anonymous and private COW mappings may acquire any ordinary
 /// user permission later; shared file mappings may acquire write permission
-/// only when the file was opened writable.  Linear device mappings keep their
-/// driver-selected envelope unchanged.
+/// only when the file was opened writable. Unrestricted linear device
+/// mappings keep their driver-selected envelope; data-only device mappings
+/// retain their explicit read/write and no-execute ceiling.
 fn maximum_mapping_flags_for_backend(
     backend: &MappingOperation,
     current: MappingFlags,
