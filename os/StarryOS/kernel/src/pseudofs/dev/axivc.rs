@@ -145,7 +145,11 @@ impl AutoPayloadLease {
         let start = PhysAddr::from_usize(range.start);
         let range = PhysAddrRange::from_start_size(start, capacity);
         let retain: Arc<dyn Any + Send + Sync> = self.clone();
-        Ok(SharedMapping::restricted_device(range, retain, !peer, true))
+        let uncached = matches!(
+            self.attachment.bar2_policy(),
+            ax_driver::pci::ivshmem::IvshmemBar2Policy::NormalNonCacheable
+        );
+        Ok(SharedMapping::restricted_device(range, retain, !peer, uncached))
     }
 }
 
