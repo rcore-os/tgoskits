@@ -21,11 +21,11 @@ use core::any::Any;
 
 use ax_fs_ng::vfs::OpenOptions;
 use axfs_ng_vfs::{
-    CreateAttr, CreateSpec,
-    DeviceId, DirEntry, DirEntrySink, DirNode, DirMutOps, DirNodeOps, DirectoryCursor, FileNode, FileNodeOps,
-    FileRangeOperation, Filesystem, FilesystemOps, Location, Metadata, MetadataUpdate,
-    MountConfigContext, MountParameter, MountRequest, NodeFlags, NodeOps, NodePermission, NodeType,
-    Reference, RenameOptions, StatFs, VfsError, VfsResult, WeakDirEntry,
+    CreateAttr, CreateSpec, DeviceId, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
+    DirectoryCursor, FileNode, FileNodeOps, FileRangeOperation, Filesystem, FilesystemOps,
+    Location, Metadata, MetadataUpdate, MountConfigContext, MountParameter, MountRequest,
+    NodeFlags, NodeOps, NodePermission, NodeType, Reference, RenameOptions, StatFs, VfsError,
+    VfsResult, WeakDirEntry,
 };
 
 use crate::{
@@ -617,10 +617,12 @@ impl OverlayDir {
                 upper,
                 lower,
             });
-            Ok(if node_type == NodeType::Symlink {
-                DirEntry::new_symlink(node, reference)
-            } else {
-                DirEntry::new_file(FileNode::new(node), node_type.try_into()?, reference)
+            Ok(match node_type {
+                NodeType::Symlink => DirEntry::new_symlink(node, reference),
+                NodeType::RegularFile => DirEntry::new_file(FileNode::new(node), reference),
+                special => {
+                    DirEntry::new_special(FileNode::new(node), special.try_into()?, reference)
+                }
             })
         }
     }

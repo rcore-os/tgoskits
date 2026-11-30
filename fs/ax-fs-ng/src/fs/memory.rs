@@ -265,7 +265,6 @@ impl MemoryFs {
         )?;
         Ok(DirEntry::new_file(
             FileNode::new(MemoryNode::new(self.clone(), inode, None)),
-            axfs_ng_vfs::FileNodeKind::Regular,
             Reference::new(None, name.to_owned()),
         ))
     }
@@ -608,10 +607,12 @@ impl MemoryNode {
             )
         } else {
             let node = MemoryNode::new(fs, inode, None);
-            if node_type == NodeType::Symlink {
-                DirEntry::new_symlink(node, reference)
-            } else {
-                DirEntry::new_file(FileNode::new(node), node_type.try_into()?, reference)
+            match node_type {
+                NodeType::Symlink => DirEntry::new_symlink(node, reference),
+                NodeType::RegularFile => DirEntry::new_file(FileNode::new(node), reference),
+                special => {
+                    DirEntry::new_special(FileNode::new(node), special.try_into()?, reference)
+                }
             }
         })
     }

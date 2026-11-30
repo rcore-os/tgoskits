@@ -562,7 +562,6 @@ mod tests {
     fn test_entry(metadata: Metadata) -> DirEntry {
         DirEntry::new_file(
             FileNode::new(Arc::new(TestFile { metadata })),
-            axfs_ng_vfs::FileNodeKind::Regular,
             Reference::root(),
         )
     }

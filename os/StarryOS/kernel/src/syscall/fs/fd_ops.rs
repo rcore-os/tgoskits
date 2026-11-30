@@ -91,7 +91,8 @@ fn add_to_fd(
             if flags & O_PATH != 0 {
                 return add_file_like(Arc::new(File::new(file, flags)?), flags & O_CLOEXEC != 0);
             }
-            if file.location().node_type() == NodeType::Fifo {
+            let special = file.location().entry().special_kind();
+            if special == Some(axfs_ng_vfs::SpecialNodeKind::Fifo) {
                 let reservation = crate::file::FileDescriptorReservation::new()?;
                 let pipe = Pipe::open_fifo(current, file, flags)?;
                 let fd = reservation.fd();
@@ -106,7 +107,13 @@ fn add_to_fd(
                 let opened = MountTableFile::open(current, &source, file, flags)?;
                 return install_open_file(opened, flags);
             }
-            if file.location().node_type().is_device() {
+            if matches!(
+                special,
+                Some(
+                    axfs_ng_vfs::SpecialNodeKind::CharacterDevice
+                        | axfs_ng_vfs::SpecialNodeKind::BlockDevice
+                )
+            ) {
                 let driver = driver_at(file.location())?;
                 let (file, driver) = match driver.open_file(current, file, flags)? {
                     DeviceOpenAction::Direct(file) => (file, driver),

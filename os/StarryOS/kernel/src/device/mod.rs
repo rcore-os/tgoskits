@@ -1,7 +1,7 @@
 use alloc::{collections::BTreeMap, sync::Arc};
 
 use ax_fs_ng::vfs::OpenedFileIo;
-use axfs_ng_vfs::{DeviceId, Location, NodeFlags, NodeType, VfsError, VfsResult};
+use axfs_ng_vfs::{DeviceId, Location, NodeFlags, SpecialNodeKind, VfsError, VfsResult};
 use axpoll::Pollable;
 use inherit_methods_macro::inherit_methods;
 
@@ -77,9 +77,11 @@ pub(crate) fn driver_at(location: &Location) -> VfsResult<Arc<dyn DeviceOps>> {
         return Ok(driver.0.clone());
     }
     let metadata = location.metadata()?;
-    let driver = match metadata.node_type {
-        NodeType::CharacterDevice => CHAR_DEVICES.lock().get(&metadata.rdev.0).cloned(),
-        NodeType::BlockDevice => BLOCK_DEVICES
+    let driver = match location.entry().special_kind() {
+        Some(SpecialNodeKind::CharacterDevice) => {
+            CHAR_DEVICES.lock().get(&metadata.rdev.0).cloned()
+        }
+        Some(SpecialNodeKind::BlockDevice) => BLOCK_DEVICES
             .lock()
             .get(&metadata.rdev.0)
             .cloned()

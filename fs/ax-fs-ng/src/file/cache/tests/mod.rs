@@ -87,11 +87,7 @@ impl FilesystemOps for CacheTestFilesystem {
 
     fn root_dir(&self) -> DirEntry {
         let backing = Arc::new(CacheTestFile::new(Vec::new()));
-        DirEntry::new_file(
-            FileNode::new(backing),
-            axfs_ng_vfs::FileNodeKind::Regular,
-            Reference::root(),
-        )
+        DirEntry::new_file(FileNode::new(backing), Reference::root())
     }
 
     fn stat(&self) -> VfsResult<StatFs> {
@@ -388,11 +384,7 @@ fn reopen_cached_file(backing: Arc<CacheTestFile>) -> CachedFile {
 }
 
 fn cache_at_new_mount(filesystem: &Filesystem, backing: Arc<CacheTestFile>) -> CachedFile {
-    let entry = DirEntry::new_file(
-        FileNode::new(backing),
-        axfs_ng_vfs::FileNodeKind::Regular,
-        Reference::root(),
-    );
+    let entry = DirEntry::new_file(FileNode::new(backing), Reference::root());
     let mountpoint = Mountpoint::new_root(filesystem);
     CachedFile::get_or_create(Location::new(mountpoint, entry)).unwrap()
 }
@@ -1365,11 +1357,7 @@ fn retirement_waits_for_periodic_writeback_before_registry_removal() {
             Vec::new(),
             &EXT4_CACHE_TEST_FILESYSTEM,
         ));
-        let entry = DirEntry::new_file(
-            FileNode::new(backing.clone()),
-            axfs_ng_vfs::FileNodeKind::Regular,
-            Reference::root(),
-        );
+        let entry = DirEntry::new_file(FileNode::new(backing.clone()), Reference::root());
         let filesystem = Filesystem::new(
             crate::filesystem_domain(),
             Arc::new(CacheTestFilesystem {
@@ -1440,11 +1428,7 @@ fn failed_retirement_keeps_dirty_file_registered_for_retry() {
             Vec::new(),
             &EXT4_CACHE_TEST_FILESYSTEM,
         ));
-        let entry = DirEntry::new_file(
-            FileNode::new(backing.clone()),
-            axfs_ng_vfs::FileNodeKind::Regular,
-            Reference::root(),
-        );
+        let entry = DirEntry::new_file(FileNode::new(backing.clone()), Reference::root());
         let filesystem = Filesystem::new(
             crate::filesystem_domain(),
             Arc::new(CacheTestFilesystem {

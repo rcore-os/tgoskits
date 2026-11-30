@@ -185,11 +185,7 @@ impl CgroupDir {
             kind.permission(),
         );
         let reference = Reference::new(self.this.upgrade(), kind.name().to_string());
-        Ok(DirEntry::new_file(
-            FileNode::new(file),
-            axfs_ng_vfs::FileNodeKind::Regular,
-            reference,
-        ))
+        Ok(DirEntry::new_file(FileNode::new(file), reference))
     }
 
     fn child_dir_entry(&self, name: &str, cgroup: Arc<CgroupNode>) -> DirEntry {

@@ -144,9 +144,9 @@ impl PtsDir {
             DeviceId::new(128, number),
             master,
         );
-        let entry = DirEntry::new_file(
+        let entry = DirEntry::new_special(
             FileNode::new(master),
-            axfs_ng_vfs::FileNodeKind::CharacterDevice,
+            axfs_ng_vfs::SpecialNodeKind::CharacterDevice,
             Reference::new(Some(location.entry().clone()), number.to_string()),
         );
         Ok(Location::new(location.mountpoint().clone(), entry))

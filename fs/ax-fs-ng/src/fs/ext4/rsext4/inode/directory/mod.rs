@@ -5,7 +5,7 @@ use alloc::{borrow::ToOwned, boxed::Box, sync::Arc};
 use axfs_ng_vfs::{
     CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
     DirectoryCursor as VfsDirectoryCursor, DirectoryReadState, FileExtentMap as VfsFileExtentMap,
-    FileExtentTarget as VfsFileExtentTarget, FileNode, NodeOps, Reference,
+    FileExtentTarget as VfsFileExtentTarget, FileNode, NodeOps, NodeType, Reference,
     RenameOptions as VfsRenameOptions, VfsError, VfsResult, WeakDirEntry,
 };
 use rsext4::{
@@ -332,16 +332,16 @@ impl Inode {
                 )
             } else {
                 let node = Inode::new(located.lifetime, None);
-                if located.file_type == rsext4::DirectoryEntryType::Symlink {
-                    DirEntry::new_symlink(node, reference)
-                } else {
-                    DirEntry::new_file(
+                match directory_entry_type_to_vfs(located.file_type) {
+                    NodeType::Symlink => DirEntry::new_symlink(node, reference),
+                    NodeType::RegularFile => DirEntry::new_file(FileNode::new(node), reference),
+                    special => DirEntry::new_special(
                         FileNode::new(node),
-                        directory_entry_type_to_vfs(located.file_type)
+                        special
                             .try_into()
                             .map_err(|_| VfsError::FilesystemCorrupted)?,
                         reference,
-                    )
+                    ),
                 }
             },
         )

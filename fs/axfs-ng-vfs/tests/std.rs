@@ -18,6 +18,19 @@ mod host_sync;
 
 extern crate alloc;
 
+fn leaf_entry(
+    file: axfs_ng_vfs::FileNode,
+    kind: axfs_ng_vfs::NodeType,
+    reference: axfs_ng_vfs::Reference,
+) -> axfs_ng_vfs::DirEntry {
+    use axfs_ng_vfs::{DirEntry, NodeType};
+
+    match kind {
+        NodeType::RegularFile => DirEntry::new_file(file, reference),
+        special => DirEntry::new_special(file, special.try_into().unwrap(), reference),
+    }
+}
+
 #[test]
 fn axfs_ng_vfs_path_rules_hold() {
     use axfs_ng_vfs::path::{Component, Path, PathBuf};
@@ -391,11 +404,7 @@ fn axfs_ng_vfs_dir_node_cache_and_mutation_rules_hold() {
         fn make_file_entry(&self, name: &str, node_type: NodeType) -> DirEntry {
             let inode = self.next_inode.fetch_add(1, Ordering::AcqRel);
             let file = FileNode::new(Arc::new(DirTestFile { inode }));
-            DirEntry::new_file(
-                file,
-                node_type.try_into().unwrap(),
-                Reference::new(self.parent(), name.into()),
-            )
+            leaf_entry(file, node_type, Reference::new(self.parent(), name.into()))
         }
     }
 
@@ -517,9 +526,9 @@ fn axfs_ng_vfs_dir_node_cache_and_mutation_rules_hold() {
                 return Err(VfsError::AlreadyExists);
             }
             let file = node.as_file()?.clone();
-            let entry = DirEntry::new_file(
+            let entry = leaf_entry(
                 file,
-                node.node_type().try_into()?,
+                node.node_type(),
                 Reference::new(self.parent(), name.into()),
             );
             self.children.lock().push((name.into(), entry.clone()));
@@ -776,11 +785,7 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
                 ),
                 _ => {
                     let file = FileNode::new(Arc::new(MountTestFile { inode }));
-                    DirEntry::new_file(
-                        file,
-                        node_type.try_into().unwrap(),
-                        Reference::new(self.parent(), name.into()),
-                    )
+                    leaf_entry(file, node_type, Reference::new(self.parent(), name.into()))
                 }
             }
         }
@@ -1239,9 +1244,9 @@ impl MoreTestDir {
                     inode,
                     symlink: None,
                 }));
-                axfs_ng_vfs::DirEntry::new_file(
+                leaf_entry(
                     file,
-                    node_type.try_into().unwrap(),
+                    node_type,
                     axfs_ng_vfs::Reference::new(self.parent(), name.into()),
                 )
             }
@@ -1377,11 +1382,7 @@ impl DirMutOps for MoreTestDir {
         let entry = if node.node_type() == axfs_ng_vfs::NodeType::Symlink {
             axfs_ng_vfs::DirEntry::new_symlink(node.as_symlink()?.clone(), reference)
         } else {
-            axfs_ng_vfs::DirEntry::new_file(
-                node.as_file()?.clone(),
-                node.node_type().try_into()?,
-                reference,
-            )
+            leaf_entry(node.as_file()?.clone(), node.node_type(), reference)
         };
         self.children.lock().push((name.into(), entry.clone()));
         Ok(entry)

@@ -1958,15 +1958,17 @@ mod tests {
                             },
                             reference,
                         ),
-                        _ => DirEntry::new_file(
-                            FileNode::new(Arc::new(ReadonlyLeaf {
-                                fs: self.fs.clone(),
-                                inode: 2,
-                                node_type,
-                            })),
-                            node_type.try_into()?,
-                            reference,
-                        ),
+                        _ => {
+                            assert_eq!(node_type, NodeType::RegularFile);
+                            DirEntry::new_file(
+                                FileNode::new(Arc::new(ReadonlyLeaf {
+                                    fs: self.fs.clone(),
+                                    inode: 2,
+                                    node_type,
+                                })),
+                                reference,
+                            )
+                        }
                     })
                 }
                 _ => Err(VfsError::NotFound),

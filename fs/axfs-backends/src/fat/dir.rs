@@ -42,7 +42,6 @@ impl FatDirNode {
         if entry.is_file() {
             DirEntry::new_file(
                 FatFileNode::into_file_node(self.fs.clone(), entry.to_file(), inode),
-                axfs_ng_vfs::FileNodeKind::Regular,
                 reference,
             )
         } else {
@@ -181,7 +180,6 @@ impl DirMutOps for FatDirNode {
                 .map(|file| {
                     DirEntry::new_file(
                         FatFileNode::into_file_node(self.fs.clone(), file, fs.alloc_inode()),
-                        axfs_ng_vfs::FileNodeKind::Regular,
                         reference,
                     )
                 })

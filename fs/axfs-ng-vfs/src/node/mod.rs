@@ -135,48 +135,45 @@ pub trait SymlinkOps: NodeOps {
     fn read_link(&self) -> VfsResult<String>;
 }
 
-/// The kinds that use the file-node data contract. Links and directories
-/// have their own constructors and cannot be labeled as data nodes.
+/// Special inode kinds whose open semantics are assigned by the operating system.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FileNodeKind {
-    Regular,
+pub enum SpecialNodeKind {
     Fifo,
     Socket,
     CharacterDevice,
     BlockDevice,
 }
 
-impl TryFrom<NodeType> for FileNodeKind {
+impl TryFrom<NodeType> for SpecialNodeKind {
     type Error = VfsError;
 
     fn try_from(kind: NodeType) -> VfsResult<Self> {
         match kind {
-            NodeType::RegularFile => Ok(Self::Regular),
             NodeType::Fifo => Ok(Self::Fifo),
             NodeType::Socket => Ok(Self::Socket),
             NodeType::CharacterDevice => Ok(Self::CharacterDevice),
             NodeType::BlockDevice => Ok(Self::BlockDevice),
-            NodeType::Directory | NodeType::Symlink | NodeType::Unknown => {
+            NodeType::RegularFile | NodeType::Directory | NodeType::Symlink | NodeType::Unknown => {
                 Err(VfsError::InvalidInput)
             }
         }
     }
 }
 
-impl From<FileNodeKind> for NodeType {
-    fn from(kind: FileNodeKind) -> Self {
+impl From<SpecialNodeKind> for NodeType {
+    fn from(kind: SpecialNodeKind) -> Self {
         match kind {
-            FileNodeKind::Regular => Self::RegularFile,
-            FileNodeKind::Fifo => Self::Fifo,
-            FileNodeKind::Socket => Self::Socket,
-            FileNodeKind::CharacterDevice => Self::CharacterDevice,
-            FileNodeKind::BlockDevice => Self::BlockDevice,
+            SpecialNodeKind::Fifo => Self::Fifo,
+            SpecialNodeKind::Socket => Self::Socket,
+            SpecialNodeKind::CharacterDevice => Self::CharacterDevice,
+            SpecialNodeKind::BlockDevice => Self::BlockDevice,
         }
     }
 }
 
 enum NodeBody {
-    File(FileNode, FileNodeKind),
+    Regular(FileNode),
+    Special(FileNode, SpecialNodeKind),
     Directory(DirNode),
     Symlink(Arc<dyn SymlinkOps>),
 }
@@ -184,7 +181,8 @@ enum NodeBody {
 impl NodeBody {
     fn node_type(&self) -> NodeType {
         match self {
-            Self::File(_, kind) => (*kind).into(),
+            Self::Regular(_) => NodeType::RegularFile,
+            Self::Special(_, kind) => (*kind).into(),
             Self::Directory(_) => NodeType::Directory,
             Self::Symlink(_) => NodeType::Symlink,
         }
@@ -192,7 +190,7 @@ impl NodeBody {
 
     pub fn clone_inner(&self) -> Arc<dyn NodeOps> {
         match self {
-            NodeBody::File(file, _) => file.inner().clone(),
+            NodeBody::Regular(file) | NodeBody::Special(file, _) => file.inner().clone(),
             NodeBody::Directory(dir) => dir.inner().clone(),
             NodeBody::Symlink(link) => link.clone(),
         }
@@ -204,7 +202,7 @@ impl Deref for NodeBody {
 
     fn deref(&self) -> &Self::Target {
         match &self {
-            NodeBody::File(file, _) => file.deref(),
+            NodeBody::Regular(file) | NodeBody::Special(file, _) => file.deref(),
             NodeBody::Directory(dir) => dir.deref(),
             NodeBody::Symlink(link) => link.as_ref(),
         }
@@ -214,7 +212,8 @@ impl Deref for NodeBody {
 impl fmt::Debug for NodeBody {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            NodeBody::File(file, _) => write!(f, "FileNode({})", file.inode()),
+            NodeBody::Regular(file) => write!(f, "FileNode({})", file.inode()),
+            NodeBody::Special(node, kind) => write!(f, "{kind:?}({})", node.inode()),
             NodeBody::Directory(dir) => write!(f, "DirNode({})", dir.inode()),
             NodeBody::Symlink(link) => write!(f, "Symlink({})", link.inode()),
         }
@@ -329,9 +328,18 @@ impl DirEntry {
 }
 
 impl DirEntry {
-    pub fn new_file(node: FileNode, kind: FileNodeKind, reference: Reference) -> Self {
+    pub fn new_file(node: FileNode, reference: Reference) -> Self {
+        Self::new_leaf(NodeBody::Regular(node), reference)
+    }
+
+    /// Creates an inode with FIFO, socket, or device open semantics.
+    pub fn new_special(node: FileNode, kind: SpecialNodeKind, reference: Reference) -> Self {
+        Self::new_leaf(NodeBody::Special(node, kind), reference)
+    }
+
+    fn new_leaf(node: NodeBody, reference: Reference) -> Self {
         Self(Arc::new(Inner {
-            node: NodeBody::File(node, kind),
+            node,
             reference,
             user_data: RawSpinLock::new(TypeMap::default()),
         }))
@@ -339,11 +347,7 @@ impl DirEntry {
 
     /// Creates a symbolic-link entry with its dedicated target capability.
     pub fn new_symlink(node: Arc<dyn SymlinkOps>, reference: Reference) -> Self {
-        Self(Arc::new(Inner {
-            node: NodeBody::Symlink(node),
-            reference,
-            user_data: RawSpinLock::new(TypeMap::default()),
-        }))
+        Self::new_leaf(NodeBody::Symlink(node), reference)
     }
 
     pub fn new_dir(node_fn: impl FnOnce(WeakDirEntry) -> DirNode, reference: Reference) -> Self {
@@ -431,7 +435,7 @@ impl DirEntry {
     }
 
     pub fn is_file(&self) -> bool {
-        matches!(self.0.node, NodeBody::File(..))
+        matches!(self.0.node, NodeBody::Regular(_) | NodeBody::Special(..))
     }
 
     pub fn is_dir(&self) -> bool {
@@ -440,9 +444,17 @@ impl DirEntry {
 
     pub fn as_file(&self) -> VfsResult<&FileNode> {
         match &self.0.node {
-            NodeBody::File(file, _) => Ok(file),
+            NodeBody::Regular(file) | NodeBody::Special(file, _) => Ok(file),
             NodeBody::Directory(_) => Err(VfsError::IsADirectory),
             NodeBody::Symlink(_) => Err(VfsError::InvalidInput),
+        }
+    }
+
+    /// Returns the special kind independently of backend metadata.
+    pub fn special_kind(&self) -> Option<SpecialNodeKind> {
+        match self.0.node {
+            NodeBody::Special(_, kind) => Some(kind),
+            _ => None,
         }
     }
 

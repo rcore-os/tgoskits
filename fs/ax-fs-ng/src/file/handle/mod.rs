@@ -488,11 +488,7 @@ mod tests {
     }
 
     fn test_entry(node: Arc<MetadataTrackingTestFile>) -> DirEntry {
-        DirEntry::new_file(
-            FileNode::new(node),
-            axfs_ng_vfs::FileNodeKind::Regular,
-            Reference::root(),
-        )
+        DirEntry::new_file(FileNode::new(node), Reference::root())
     }
 
     fn reset_drop_metadata_update_attempts() {
