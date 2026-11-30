@@ -305,7 +305,6 @@ impl FilesystemOps for MemoryFs {
             free_file_count: 1 << 16,
             name_length: axfs_ng_vfs::path::MAX_NAME_LEN as _,
             fragment_size: 4096,
-            mount_flags: 0,
         })
     }
 }

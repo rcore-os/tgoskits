@@ -1897,7 +1897,6 @@ mod tests {
                 free_file_count: 0,
                 name_length: axfs_ng_vfs::path::MAX_NAME_LEN as u32,
                 fragment_size: 0,
-                mount_flags: 0,
             })
         }
 

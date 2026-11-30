@@ -7,6 +7,7 @@
 #include <sys/mount.h>
 #include <sys/syscall.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/sysmacros.h>
 #include <unistd.h>
 
@@ -49,6 +50,26 @@ static int verify_remount_readonly_transition(void) {
     }
     close(fd);
     unlink(path);
+    return 0;
+}
+
+static int verify_remount_atime_preservation(void) {
+    struct statvfs stat;
+    if (remount_tmp(MS_NOATIME | MS_NODIRATIME) < 0 || remount_tmp(MS_NOSUID) < 0
+        || statvfs("/tmp", &stat) < 0) {
+        perror("remount /tmp and query access-time policy");
+        return 1;
+    }
+    unsigned long expected = ST_NOSUID | ST_NOATIME | ST_NODIRATIME;
+    if ((stat.f_flag & expected) != expected || (stat.f_flag & ST_RELATIME) != 0) {
+        fprintf(stderr, "FAIL: remount discarded the existing atime policy (flags=%#lx)\n",
+                stat.f_flag);
+        return 1;
+    }
+    if (remount_tmp(MS_RELATIME) < 0) {
+        perror("restore /tmp relatime");
+        return 1;
+    }
     return 0;
 }
 
@@ -340,7 +361,8 @@ int main(int argc, char **argv) {
     }
     if (verify_physical_readonly_mount() != 0 || verify_native_superblock_policy() != 0
         || verify_writable_backend_promotion() != 0
-        || verify_remount_readonly_transition() != 0) {
+        || verify_remount_readonly_transition() != 0
+        || verify_remount_atime_preservation() != 0) {
         return 1;
     }
 

@@ -1,0 +1,54 @@
+bitflags::bitflags! {
+    /// Restrictions attached to a single mount.
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub struct MountFlags: u8 {
+        const READ_ONLY = 1 << 0;
+        const NO_SUID = 1 << 1;
+        const NO_DEV = 1 << 2;
+        const NO_EXEC = 1 << 3;
+        const NO_DIR_ATIME = 1 << 4;
+    }
+}
+
+/// Access time policy for a mount.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AtimePolicy {
+    #[default]
+    Relative,
+    Never,
+    Strict,
+}
+
+/// Independent mount restrictions and one access time policy.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MountOptions {
+    pub flags: MountFlags,
+    pub atime: AtimePolicy,
+}
+
+impl MountOptions {
+    const ATIME_NEVER: u8 = 1 << 6;
+    const ATIME_STRICT: u8 = 1 << 7;
+
+    pub(super) fn encode(self) -> u8 {
+        let atime = match self.atime {
+            AtimePolicy::Relative => 0,
+            AtimePolicy::Never => Self::ATIME_NEVER,
+            AtimePolicy::Strict => Self::ATIME_STRICT,
+        };
+        MountFlags::from_bits_truncate(self.flags.bits()).bits() | atime
+    }
+
+    pub(super) fn decode(encoded: u8) -> Self {
+        let atime = match encoded & (Self::ATIME_NEVER | Self::ATIME_STRICT) {
+            0 => AtimePolicy::Relative,
+            Self::ATIME_NEVER => AtimePolicy::Never,
+            Self::ATIME_STRICT => AtimePolicy::Strict,
+            _ => unreachable!("mount options encode exactly one atime policy"),
+        };
+        Self {
+            atime,
+            flags: MountFlags::from_bits_truncate(encoded),
+        }
+    }
+}

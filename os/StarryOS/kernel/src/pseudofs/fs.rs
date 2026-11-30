@@ -24,7 +24,6 @@ pub fn dummy_stat_fs(fs_type: u32) -> StatFs {
 
         name_length: MAX_NAME_LEN as _,
         fragment_size: 0,
-        mount_flags: 0,
     }
 }
 

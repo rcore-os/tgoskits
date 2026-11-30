@@ -183,8 +183,4 @@ impl DeviceOps for UsbDeviceOps {
     fn flags(&self) -> NodeFlags {
         NodeFlags::NON_CACHEABLE | NodeFlags::STREAM
     }
-
-    fn as_pollable(&self) -> Option<&dyn Pollable> {
-        Some(self)
-    }
 }

@@ -2,7 +2,10 @@ use alloc::{borrow::Cow, string::String, sync::Arc, vec::Vec};
 use core::ffi::{c_char, c_void};
 
 use ax_fs_ng::vfs::is_mount_busy as fs_is_mount_busy;
-use axfs_ng_vfs::{Filesystem, MetadataUpdate, Mountpoint, NodePermission};
+use axfs_ng_vfs::{
+    AtimePolicy, Filesystem, Location, MetadataUpdate, MountFlags, MountOptions, Mountpoint,
+    NodePermission,
+};
 use axpoll::{IoEvents, Pollable};
 use linux_raw_sys::general::{
     AT_EMPTY_PATH, FSMOUNT_CLOEXEC, FSOPEN_CLOEXEC, MOUNT_ATTR__ATIME, MOUNT_ATTR_NOATIME,
@@ -36,6 +39,7 @@ const MS_NOSUID: i32 = 2;
 const MS_NODEV: i32 = 4;
 const MS_NOEXEC: i32 = 8;
 const MS_NOATIME: i32 = 1 << 10;
+const MS_NODIRATIME: i32 = 1 << 11;
 const MS_RELATIME: i32 = 1 << 21;
 const MS_STRICTATIME: i32 = 1 << 24;
 const MS_REMOUNT: i32 = 1 << 5;
@@ -48,8 +52,7 @@ const MS_PRIVATE: i32 = 1 << 18;
 const MS_SLAVE: i32 = 1 << 19;
 const MS_SHARED: i32 = 1 << 20;
 
-const MOUNT_OPTION_FLAGS: i32 =
-    MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_NOATIME | MS_RELATIME | MS_STRICTATIME;
+const LEGACY_ATIME_FLAGS: i32 = MS_NOATIME | MS_NODIRATIME | MS_RELATIME | MS_STRICTATIME;
 
 const PROPAGATION_FLAGS: i32 = MS_SHARED | MS_PRIVATE | MS_SLAVE | MS_UNBINDABLE;
 const VALID_UMOUNT_FLAGS: i32 = MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW;
@@ -70,6 +73,56 @@ pub struct MountAttr {
     attr_clr: u64,
     propagation: u64,
     userns_fd: u64,
+}
+
+fn attribute_restrictions(attributes: u32) -> MountFlags {
+    let mut restrictions = MountFlags::empty();
+    restrictions.set(MountFlags::READ_ONLY, attributes & MOUNT_ATTR_RDONLY != 0);
+    restrictions.set(MountFlags::NO_SUID, attributes & MOUNT_ATTR_NOSUID != 0);
+    restrictions.set(MountFlags::NO_DEV, attributes & MOUNT_ATTR_NODEV != 0);
+    restrictions.set(MountFlags::NO_EXEC, attributes & MOUNT_ATTR_NOEXEC != 0);
+    restrictions
+}
+
+fn legacy_mount_options(flags: i32, readonly: bool) -> MountOptions {
+    let mut restrictions = MountFlags::empty();
+    restrictions.set(MountFlags::READ_ONLY, readonly);
+    restrictions.set(MountFlags::NO_SUID, flags & MS_NOSUID != 0);
+    restrictions.set(MountFlags::NO_DEV, flags & MS_NODEV != 0);
+    restrictions.set(MountFlags::NO_EXEC, flags & MS_NOEXEC != 0);
+    restrictions.set(MountFlags::NO_DIR_ATIME, flags & MS_NODIRATIME != 0);
+    let atime = if flags & MS_STRICTATIME != 0 {
+        AtimePolicy::Strict
+    } else if flags & MS_NOATIME != 0 {
+        AtimePolicy::Never
+    } else {
+        AtimePolicy::Relative
+    };
+    MountOptions {
+        flags: restrictions,
+        atime,
+    }
+}
+
+fn remount_legacy(mount: &Mountpoint, flags: i32) {
+    let requested = legacy_mount_options(flags, flags & MS_RDONLY != 0);
+    mount.update_mount_options(|options| {
+        if flags & LEGACY_ATIME_FLAGS == 0 {
+            options.flags = requested.flags | (options.flags & MountFlags::NO_DIR_ATIME);
+        } else {
+            *options = requested;
+        }
+    });
+}
+
+fn mount_legacy(
+    target: &Location,
+    fs: &Filesystem,
+    source: &str,
+    flags: i32,
+) -> StarryResult<Arc<Mountpoint>> {
+    let options = legacy_mount_options(flags, flags & MS_RDONLY != 0 || fs.is_readonly());
+    Ok(target.mount_with_options(fs, source, options)?)
 }
 
 fn parse_devpts_mode(value: &str) -> StarryResult<NodePermission> {
@@ -446,10 +499,10 @@ pub fn sys_fsmount(
             ..Default::default()
         })?;
     }
-    mountpoint.set_readonly(mount_attributes & MOUNT_ATTR_RDONLY != 0);
-    mountpoint.set_mount_flags(
-        mount_attributes & (MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC),
-    );
+    mountpoint.set_mount_options(MountOptions {
+        flags: attribute_restrictions(mount_attributes),
+        atime: AtimePolicy::Relative,
+    });
     state.mounts.push(mountpoint);
 
     Directory::new_detached_mount(root, O_PATH)
@@ -518,7 +571,7 @@ pub fn sys_mount_setattr(
     }
 
     let attributes = attributes.vm_read(current)?;
-    validate_mount_attributes(&attributes)?;
+    let update = parse_mount_attributes(&attributes)?;
 
     let directory = Directory::from_fd(dirfd)?;
     if !directory.inner().is_root_of_mount() {
@@ -530,14 +583,20 @@ pub fn sys_mount_setattr(
         .walk_tree()
         .into_iter()
         .any(|(_, _, mountpoint)| Arc::ptr_eq(&mountpoint, directory.inner().mountpoint()));
-    apply_mount_attributes(directory.inner().mountpoint(), &attributes);
+    update.apply(directory.inner().mountpoint());
     if is_visible {
         crate::file::notify_mount_namespace_changed(&mount_namespace);
     }
     Ok(0)
 }
 
-fn validate_mount_attributes(attributes: &MountAttr) -> StarryResult<()> {
+struct MountAttributeUpdate {
+    set: MountFlags,
+    clear: MountFlags,
+    atime: Option<AtimePolicy>,
+}
+
+fn parse_mount_attributes(attributes: &MountAttr) -> StarryResult<MountAttributeUpdate> {
     if attributes.propagation != 0
         || attributes.userns_fd != 0
         || attributes.attr_set & !SUPPORTED_MOUNT_SETATTR_ATTRIBUTES != 0
@@ -552,38 +611,34 @@ fn validate_mount_attributes(attributes: &MountAttr) -> StarryResult<()> {
     }
 
     let requested_atime = attributes.attr_set & MOUNT_ATTR__ATIME as u64;
-    if requested_atime != 0
-        && requested_atime != MOUNT_ATTR_NOATIME as u64
-        && requested_atime != MOUNT_ATTR_STRICTATIME as u64
-    {
-        return Err(StarryError::InvalidInput);
-    }
-    Ok(())
+    let clear_atime = attributes.attr_clr & MOUNT_ATTR__ATIME as u64;
+    let atime = match (clear_atime, requested_atime) {
+        (0, 0) => None,
+        (clear, requested) if clear == MOUNT_ATTR__ATIME as u64 => Some(match requested {
+            0 => AtimePolicy::Relative,
+            value if value == MOUNT_ATTR_NOATIME as u64 => AtimePolicy::Never,
+            value if value == MOUNT_ATTR_STRICTATIME as u64 => AtimePolicy::Strict,
+            _ => return Err(StarryError::InvalidInput),
+        }),
+        _ => return Err(StarryError::InvalidInput),
+    };
+    Ok(MountAttributeUpdate {
+        set: attribute_restrictions(attributes.attr_set as u32),
+        clear: attribute_restrictions(attributes.attr_clr as u32),
+        atime,
+    })
 }
 
-fn apply_mount_attributes(mountpoint: &Arc<Mountpoint>, attributes: &MountAttr) {
-    if attributes.attr_set & MOUNT_ATTR_RDONLY as u64 != 0 {
-        mountpoint.set_readonly(true);
-    } else if attributes.attr_clr & MOUNT_ATTR_RDONLY as u64 != 0 {
-        mountpoint.set_readonly(false);
-    }
-
-    let basic_attributes = (MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC) as u64;
-    let mut mount_flags = mountpoint.mount_flags();
-    mount_flags |= (attributes.attr_set & basic_attributes) as u32;
-    mount_flags &= !(attributes.attr_clr & basic_attributes) as u32;
-
-    if (attributes.attr_set | attributes.attr_clr) & MOUNT_ATTR__ATIME as u64 != 0 {
-        mount_flags &= !(MS_NOATIME | MS_RELATIME | MS_STRICTATIME) as u32;
-        match attributes.attr_set & MOUNT_ATTR__ATIME as u64 {
-            value if value == MOUNT_ATTR_NOATIME as u64 => mount_flags |= MS_NOATIME as u32,
-            value if value == MOUNT_ATTR_STRICTATIME as u64 => {
-                mount_flags |= MS_STRICTATIME as u32;
+impl MountAttributeUpdate {
+    fn apply(&self, mountpoint: &Mountpoint) {
+        mountpoint.update_mount_options(|options| {
+            options.flags.remove(self.clear);
+            options.flags.insert(self.set);
+            if let Some(atime) = self.atime {
+                options.atime = atime;
             }
-            _ => mount_flags |= MS_RELATIME as u32,
-        }
+        });
     }
-    mountpoint.set_mount_flags(mount_flags);
 }
 
 pub fn sys_mount(
@@ -665,8 +720,7 @@ pub fn sys_mount(
         if flags & MS_BIND == 0 {
             mp.set_filesystem_readonly(flags & MS_RDONLY != 0);
         }
-        mp.set_readonly((flags & MS_RDONLY) != 0);
-        mp.set_mount_flags((flags & MOUNT_OPTION_FLAGS) as u32);
+        remount_legacy(mp, flags);
         crate::file::notify_mount_namespace_changed(&mount_namespace);
         return Ok(0);
     }
@@ -698,11 +752,7 @@ pub fn sys_mount(
             if flags & MS_RDONLY != 0 {
                 fs.set_readonly(true);
             }
-            let mp = target.mount_with_source(&fs, mount_source(&source))?;
-            if (flags & MS_RDONLY) != 0 {
-                mp.set_readonly(true);
-            }
-            mp.set_mount_flags((flags & MOUNT_OPTION_FLAGS) as u32);
+            mount_legacy(&target, &fs, mount_source(&source), flags)?;
         }
         "sysfs" | "devtmpfs" | "tmpfs" => {
             let fs = MemoryFs::new();
@@ -710,11 +760,7 @@ pub fn sys_mount(
             if flags & MS_RDONLY != 0 {
                 fs.set_readonly(true);
             }
-            let mp = target.mount_with_source(&fs, mount_source(&source))?;
-            if (flags & MS_RDONLY) != 0 {
-                mp.set_readonly(true);
-            }
-            mp.set_mount_flags((flags & MOUNT_OPTION_FLAGS) as u32);
+            mount_legacy(&target, &fs, mount_source(&source), flags)?;
         }
         "ramfs" => {
             // Linux registers ramfs as a separate nodev filesystem and exposes
@@ -725,11 +771,7 @@ pub fn sys_mount(
             if flags & MS_RDONLY != 0 {
                 fs.set_readonly(true);
             }
-            let mp = target.mount_with_source(&fs, mount_source(&source))?;
-            if (flags & MS_RDONLY) != 0 {
-                mp.set_readonly(true);
-            }
-            mp.set_mount_flags((flags & MOUNT_OPTION_FLAGS) as u32);
+            mount_legacy(&target, &fs, mount_source(&source), flags)?;
         }
         "devpts" => {
             let fs = new_devptsfs(parse_devpts_options(current, data)?);
@@ -737,11 +779,7 @@ pub fn sys_mount(
             if flags & MS_RDONLY != 0 {
                 fs.set_readonly(true);
             }
-            let mp = target.mount(&fs)?;
-            if (flags & MS_RDONLY) != 0 {
-                mp.set_readonly(true);
-            }
-            mp.set_mount_flags((flags & MOUNT_OPTION_FLAGS) as u32);
+            mount_legacy(&target, &fs, "none", flags)?;
         }
         "cgroup2" => {
             let (cgroup_root, cgroup_root_pin) = {
@@ -755,12 +793,8 @@ pub fn sys_mount(
             if flags & MS_RDONLY != 0 {
                 fs.set_readonly(true);
             }
-            let mp = target.mount_with_source(&fs, mount_source(&source))?;
+            let mp = mount_legacy(&target, &fs, mount_source(&source), flags)?;
             mp.set_lifetime_guard(Arc::new(cgroup_root_pin));
-            if (flags & MS_RDONLY) != 0 {
-                mp.set_readonly(true);
-            }
-            mp.set_mount_flags((flags & MOUNT_OPTION_FLAGS) as u32);
         }
         #[cfg(feature = "ext4")]
         "ext4" => {
@@ -786,8 +820,7 @@ pub fn sys_mount(
             if readonly || flags & MS_RDONLY != 0 {
                 fs.set_readonly(true);
             }
-            let mp = target.mount_with_source(&fs, mount_source(&source))?;
-            mp.set_mount_flags((flags & MOUNT_OPTION_FLAGS) as u32);
+            mount_legacy(&target, &fs, mount_source(&source), flags)?;
         }
         _ => return Err(StarryError::NoSuchDevice),
     }
@@ -843,9 +876,7 @@ fn mount_ext4(source: &str, target: &str, flags: i32) -> StarryResult<()> {
         if fs.name() != "ext4" {
             return Err(StarryError::NoSuchDevice);
         }
-        let mount = target_location.mount_with_source(&fs, source)?;
-        mount.set_readonly(readonly || fs.is_readonly());
-        mount.set_mount_flags((flags & MOUNT_OPTION_FLAGS) as u32);
+        mount_legacy(&target_location, &fs, source, flags)?;
         return Ok(());
     }
     let loop_device = device
@@ -863,9 +894,7 @@ fn mount_ext4(source: &str, target: &str, flags: i32) -> StarryResult<()> {
     let fs = loop_device.mounted_filesystem(readonly, || {
         new_filesystem_from_file(FileBackend::Direct(source_location), readonly, lease)
     })?;
-    let mount = target_location.mount_with_source(&fs, source)?;
-    mount.set_readonly(readonly || fs.is_readonly());
-    mount.set_mount_flags((flags & MOUNT_OPTION_FLAGS) as u32);
+    mount_legacy(&target_location, &fs, source, flags)?;
     Ok(())
 }
 

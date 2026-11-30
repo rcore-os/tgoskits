@@ -548,7 +548,6 @@ impl FilesystemOps for Ext4Filesystem {
             free_file_count: stats.free_inodes as _,
             name_length: MAX_NAME_LEN as _,
             fragment_size: 0,
-            mount_flags: 0,
         })
     }
 

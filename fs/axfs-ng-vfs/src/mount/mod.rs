@@ -9,7 +9,7 @@ use alloc::{
 use core::{
     any::Any,
     iter,
-    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -25,10 +25,12 @@ use crate::{
     path::{DOT, DOTDOT, PathBuf, ValidatedName},
 };
 
+mod options;
 mod propagation;
 
 mod unmount;
 
+pub use options::{AtimePolicy, MountFlags, MountOptions};
 pub use unmount::*;
 
 struct SyntheticMountDir {
@@ -226,15 +228,10 @@ pub struct Mountpoint {
     /// Assigned when `set_shared()` is first called; shared among all mounts in
     /// the same peer group.
     peer_group_id: AtomicU64,
-    /// Read-only flag for this mountpoint.
-    readonly: AtomicBool,
     filesystem_state: Arc<FilesystemMountState>,
     active_uses: RawSpinLock<MountUseState>,
-    /// Mount option flags (Linux MS_* bits: MS_NOSUID=2, MS_NODEV=4,
-    /// MS_NOEXEC=8, MS_NOATIME=0x400, MS_RELATIME=0x800000,
-    /// MS_STRICTATIME=0x1000000). MS_RDONLY is tracked separately via
-    /// `readonly` for backward compatibility.
-    mount_flags: AtomicU32,
+    /// Per-mount restrictions and access time policy published together.
+    mount_options: AtomicU8,
     /// Expire mark for umount2(MNT_EXPIRE).
     expired: AtomicBool,
     /// Mount propagation type.
@@ -318,10 +315,9 @@ impl Mountpoint {
                 .next_mount_id
                 .fetch_add(1, Ordering::Relaxed),
             peer_group_id: AtomicU64::new(0),
-            readonly: AtomicBool::new(false),
             filesystem_state,
             active_uses: RawSpinLock::new(MountUseState::default()),
-            mount_flags: AtomicU32::new(0),
+            mount_options: AtomicU8::new(MountOptions::default().encode()),
             expired: AtomicBool::new(false),
             propagation: RawSpinLock::new(PropagationType::Private),
             peers: RawSpinLock::default(),
@@ -364,7 +360,7 @@ impl Mountpoint {
             source.to_owned(),
             fs.mount_state.clone(),
         );
-        result.readonly.store(fs.is_readonly(), Ordering::Release);
+        result.set_readonly(fs.is_readonly());
         result
     }
 
@@ -391,12 +387,7 @@ impl Mountpoint {
             source.mountpoint.source.clone(),
             source.mountpoint.filesystem_state.clone(),
         );
-        result
-            .readonly
-            .store(source.mountpoint.is_readonly(), Ordering::Release);
-        result
-            .mount_flags
-            .store(source.mountpoint.mount_flags(), Ordering::Release);
+        result.set_mount_options(source.mountpoint.mount_options());
         let lifetime_guard = source.mountpoint.lifetime_guard.lock().clone();
         *result.lifetime_guard.lock() = lifetime_guard;
         if recursive {
@@ -415,12 +406,7 @@ impl Mountpoint {
             source.source.clone(),
             source.filesystem_state.clone(),
         );
-        result
-            .readonly
-            .store(source.is_readonly(), Ordering::Release);
-        result
-            .mount_flags
-            .store(source.mount_flags(), Ordering::Release);
+        result.set_mount_options(source.mount_options());
         result
             .peer_group_id
             .store(source.peer_group_id(), Ordering::Release);
@@ -680,7 +666,7 @@ impl Mountpoint {
     }
 
     pub fn is_readonly(&self) -> bool {
-        self.readonly.load(Ordering::Acquire)
+        self.mount_options.load(Ordering::Acquire) & MountFlags::READ_ONLY.bits() != 0
     }
 
     /// Returns the superblock write restriction shared across namespace copies.
@@ -694,15 +680,34 @@ impl Mountpoint {
     }
 
     pub fn set_readonly(&self, readonly: bool) {
-        self.readonly.store(readonly, Ordering::Release);
+        let bit = MountFlags::READ_ONLY.bits();
+        if readonly {
+            self.mount_options.fetch_or(bit, Ordering::AcqRel);
+        } else {
+            self.mount_options.fetch_and(!bit, Ordering::AcqRel);
+        }
     }
 
-    pub fn mount_flags(&self) -> u32 {
-        self.mount_flags.load(Ordering::Acquire)
+    /// Reads one consistent snapshot of this mount's options.
+    pub fn mount_options(&self) -> MountOptions {
+        MountOptions::decode(self.mount_options.load(Ordering::Acquire))
     }
 
-    pub fn set_mount_flags(&self, flags: u32) {
-        self.mount_flags.store(flags, Ordering::Release);
+    /// Replaces the mount's options with one atomic publication.
+    pub fn set_mount_options(&self, options: MountOptions) {
+        self.mount_options
+            .store(options.encode(), Ordering::Release);
+    }
+
+    /// Updates the options atomically. The closure may run again if a
+    /// concurrent writer changes the options before publication.
+    pub fn update_mount_options(&self, update: impl Fn(&mut MountOptions)) {
+        self.mount_options
+            .update(Ordering::AcqRel, Ordering::Acquire, |encoded| {
+                let mut options = MountOptions::decode(encoded);
+                update(&mut options);
+                options.encode()
+            });
     }
 
     pub fn mark_expired(&self) -> bool {
@@ -1229,14 +1234,24 @@ impl Location {
 
     /// Mounts a filesystem with the source name exposed through mount metadata.
     pub fn mount_with_source(&self, fs: &Filesystem, source: &str) -> VfsResult<Arc<Mountpoint>> {
-        self.mount_with_device_source(
-            fs,
-            self.mountpoint
-                .domain()
-                .next_device_number
-                .fetch_add(1, Ordering::Relaxed),
-            source,
-        )
+        let mut options = MountOptions::default();
+        options.flags.set(MountFlags::READ_ONLY, fs.is_readonly());
+        self.mount_with_options(fs, source, options)
+    }
+
+    /// Publishes a mount and its options together, including propagated copies.
+    pub fn mount_with_options(
+        &self,
+        fs: &Filesystem,
+        source: &str,
+        options: MountOptions,
+    ) -> VfsResult<Arc<Mountpoint>> {
+        let device = self
+            .mountpoint
+            .domain()
+            .next_device_number
+            .fetch_add(1, Ordering::Relaxed);
+        self.mount_with_device_options(fs, device, source, options)
     }
 
     /// Mounts a filesystem with an explicitly selected device number and
@@ -1247,12 +1262,25 @@ impl Location {
         device: u64,
         source: &str,
     ) -> VfsResult<Arc<Mountpoint>> {
+        let mut options = MountOptions::default();
+        options.flags.set(MountFlags::READ_ONLY, fs.is_readonly());
+        self.mount_with_device_options(fs, device, source, options)
+    }
+
+    fn mount_with_device_options(
+        &self,
+        fs: &Filesystem,
+        device: u64,
+        source: &str,
+        options: MountOptions,
+    ) -> VfsResult<Arc<Mountpoint>> {
         if !Arc::ptr_eq(self.mountpoint.domain(), &fs.mount_state.domain) {
             return Err(VfsError::CrossesDevices);
         }
         // Filesystem callbacks may acquire sleepable locks. Prepare the
         // unpublished mount before taking the topology lock.
         let result = Mountpoint::new_with_device_source(fs, Some(self.clone()), device, source);
+        result.set_mount_options(options);
         let _topology = self.mountpoint.domain().topology.lock();
         let should_propagate = self.mountpoint.is_shared();
         self.check_is_dir()?;

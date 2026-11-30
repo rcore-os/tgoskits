@@ -155,7 +155,6 @@ fn axfs_ng_vfs_file_node_defaults_hold() {
                 free_file_count: 3,
                 name_length: 255,
                 fragment_size: 4096,
-                mount_flags: 0,
             })
         }
     }
@@ -696,7 +695,6 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
                 free_file_count: 4,
                 name_length: 255,
                 fragment_size: 4096,
-                mount_flags: 0,
             })
         }
     }
@@ -1121,7 +1119,6 @@ impl axfs_ng_vfs::FilesystemOps for MoreTestFs {
             free_file_count: 8,
             name_length: 255,
             fragment_size: 4096,
-            mount_flags: 0,
         })
     }
 }

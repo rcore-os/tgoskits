@@ -17,7 +17,6 @@ pub struct StatFs {
 
     pub name_length: u32,
     pub fragment_size: u32,
-    pub mount_flags: u32,
 }
 
 /// Shared ownership of a filesystem's mounts, including detached open files.

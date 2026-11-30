@@ -154,7 +154,6 @@ impl FilesystemOps for FatFilesystem {
 
             name_length: MAX_NAME_LEN as _,
             fragment_size: 0,
-            mount_flags: 0,
         })
     }
 
