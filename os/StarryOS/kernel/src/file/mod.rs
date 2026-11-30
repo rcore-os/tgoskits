@@ -31,7 +31,7 @@ use core::{
     cell::UnsafeCell,
     ffi::c_int,
     ops::{Deref, DerefMut},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     time::Duration,
 };
 
@@ -77,18 +77,25 @@ use crate::{
 /// File descriptions pin the backing inode and filesystem. Mount-local device
 /// numbers remain metadata only and must not split locks or FIFO channels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct InodeKey {
-    filesystem: FilesystemId,
-    inode: u64,
+pub enum InodeKey {
+    Filesystem { filesystem: FilesystemId, inode: u64 },
+    Socket(u64),
 }
 
 impl InodeKey {
     fn for_location(location: &Location) -> Self {
-        Self {
+        Self::Filesystem {
             filesystem: location.mountpoint().filesystem_id(),
             inode: location.entry().inode(),
         }
     }
+}
+
+fn allocate_socket_inode() -> u64 {
+    static NEXT_INODE: AtomicU64 = AtomicU64::new(1);
+    NEXT_INODE
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| next.checked_add(1))
+        .expect("socket inode space exhausted")
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -319,7 +326,7 @@ pub trait FileLike: Pollable + DowncastSync {
 
     /// Mount-independent inode identity for advisory file locks and cleanup.
     ///
-    /// Filesystem-backed descriptions, including named FIFOs, override this.
+    /// Filesystem-backed descriptions and sockets override this.
     /// `None` means this description does not expose an advisory-lock identity.
     fn inode_key(&self) -> Option<InodeKey> {
         None

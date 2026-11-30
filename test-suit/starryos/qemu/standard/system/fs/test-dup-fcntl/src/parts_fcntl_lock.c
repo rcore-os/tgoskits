@@ -2,14 +2,57 @@
 #include "test_helpers.h"
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <string.h>
 #include <errno.h>
 
+static void query_socket_lock_from_child(const int pair[2], int expect_conflict)
+{
+    pid_t child = fork();
+    if (child == 0) {
+        struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_END};
+        int rc = fcntl(pair[0], F_SETLK, &lock);
+        int expected = expect_conflict ? rc == -1 && (errno == EAGAIN || errno == EACCES)
+                                       : rc == 0;
+        _exit(expected && fcntl(pair[1], F_SETLK, &lock) == 0 ? 0 : 1);
+    }
+
+    int status;
+    CHECK(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0, "POSIX locks follow socket inode identity across fork");
+}
+
+static void test_socket_record_locks(void)
+{
+    int pair[2];
+    int rc = socketpair(AF_UNIX, SOCK_DGRAM, 0, pair);
+    CHECK_RET(rc, 0, "create a Unix socketpair for record locking");
+    if (rc < 0)
+        return;
+
+    struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_CUR};
+    rc = fcntl(pair[0], F_SETLKW, &lock);
+    CHECK_RET(rc, 0, "F_SETLKW locks a Unix socket inode");
+    if (rc == 0) {
+        query_socket_lock_from_child(pair, 1);
+        int duplicate = dup(pair[0]);
+        CHECK(duplicate >= 0, "duplicate socket descriptor");
+        if (duplicate >= 0) {
+            close(duplicate);
+            query_socket_lock_from_child(pair, 0);
+        }
+    }
+    close(pair[0]);
+    close(pair[1]);
+}
+
 int parts_fcntl_lock(void)
 {
+    test_socket_record_locks();
+
     int fd;
     struct flock flk;
 

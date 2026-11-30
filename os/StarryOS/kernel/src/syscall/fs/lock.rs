@@ -549,9 +549,8 @@ fn lockable(fd: c_int) -> StarryResult<(InodeKey, Arc<dyn FileLike>)> {
 ///   * `SEEK_CUR` — relative to the fd's current read/write cursor.
 ///   * `SEEK_END` — relative to the file's current size.
 ///
-/// A named FIFO retains a zero file cursor; buffered bytes do not contribute
-/// to either its cursor or its inode size. Other descriptions without a
-/// supported backing file return `EINVAL`. Overflow returns `EINVAL`.
+/// Named FIFOs and sockets retain a zero file cursor. Socket inode size is
+/// zero regardless of buffered data. Overflow returns `EINVAL`.
 fn resolve_l_start(file: &Arc<dyn FileLike>, l_whence: i16, l_start: i64) -> StarryResult<i64> {
     let whence = l_whence as u32;
     if whence == SEEK_SET {
@@ -559,6 +558,9 @@ fn resolve_l_start(file: &Arc<dyn FileLike>, l_whence: i16, l_start: i64) -> Sta
     }
     if whence != SEEK_CUR && whence != SEEK_END {
         return Err(StarryError::InvalidInput);
+    }
+    if matches!(file.inode_key(), Some(InodeKey::Socket(_))) {
+        return Ok(l_start);
     }
     let fifo = file.downcast_ref::<Pipe>().and_then(Pipe::named_file);
     let backing = fifo
