@@ -4,6 +4,7 @@ use core::num::NonZeroU64;
 use ax_cgroup::CgroupPin;
 use ax_fs_ng::MemoryFs;
 use ax_lazyinit::LazyInit;
+use axfs_backends::overlay::OverlayMount;
 use axfs_ng_vfs::{
     Filesystem, FilesystemType, MetadataUpdate, MountConfigContext, MountParameter, MountRequest,
     NodePermission, VfsError, VfsResult,
@@ -12,7 +13,6 @@ use axfs_ng_vfs::{
 use super::{
     cgroup::new_cgroup2fs,
     dev::{new_devptsfs, tty::DevPtsOptions},
-    overlay::OverlayMount,
     proc::new_procfs,
 };
 use crate::task::{PidNamespaceRef, current_user_task};
@@ -75,7 +75,12 @@ static PSEUDO_FILESYSTEMS: &[PseudoFilesystemType] = &[
     },
     PseudoFilesystemType {
         name: "overlay",
-        create_context: || Ok(Box::new(OverlayMount::default())),
+        create_context: || {
+            Ok(Box::new(OverlayMount::new(
+                ax_fs_ng::filesystem_domain().clone(),
+                |path| ax_fs_ng::vfs::current_fs_context().lock().resolve(path),
+            )))
+        },
     },
     PseudoFilesystemType {
         name: "mqueue",

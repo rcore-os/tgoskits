@@ -2,7 +2,7 @@
 
 #![no_std]
 
-#[cfg(any(feature = "fat", feature = "ext4"))]
+#[cfg(any(feature = "fat", feature = "ext4", feature = "overlay"))]
 extern crate alloc;
 #[cfg(test)]
 extern crate ax_runtime;
@@ -17,3 +17,6 @@ pub use fat::register_vfat;
 
 #[cfg(feature = "ext4")]
 pub mod ext4;
+
+#[cfg(feature = "overlay")]
+pub mod overlay;

@@ -8125,6 +8125,7 @@ dependencies = [
  "ax-sync",
  "ax-tracepoint",
  "axbacktrace",
+ "axfs-backends",
  "axfs-ng-vfs",
  "axhvc",
  "axklib",

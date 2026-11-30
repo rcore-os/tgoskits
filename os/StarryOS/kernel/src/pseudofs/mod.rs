@@ -7,7 +7,6 @@ mod device;
 mod dyn_debug;
 mod mount_types;
 mod mqueue;
-pub(crate) mod overlay;
 pub(crate) mod proc;
 pub(crate) mod proc_mountinfo;
 mod sysfs;
@@ -20,7 +19,7 @@ use ax_fs_ng::vfs::{FsContext, current_fs_context};
 pub use axfs_ng_vfs::tree::{
     DirMaker, DirSchema, DirectRwFsFileOps, NodeOpsMux, RwFile, SeqObject, SimpleDir, SimpleDirOps,
     SimpleFile, SimpleFileOperation, SimpleFileOps, SimpleFs, SimpleFsNode, SimpleSymlink,
-    SpecialFsFile, dummy_stat_fs,
+    SpecialFsFile,
 };
 use axfs_ng_vfs::{AllowAllPolicy, DirEntry, Filesystem, NodePermission};
 
@@ -31,10 +30,8 @@ pub(crate) fn poll_source(entry: &DirEntry) -> Option<Arc<dyn axpoll::Pollable +
     if let Some(device) = entry.user_data().get::<crate::device::ScopedDriver>() {
         return Some(device);
     }
-    if let Ok(overlay) = entry.downcast::<overlay::OverlayFile>() {
-        return overlay.opened_poll_source();
-    }
-    None
+    let backing = axfs_backends::overlay::backing_entry(entry)?;
+    poll_source(&backing)
 }
 
 const DIR_PERMISSION: NodePermission = NodePermission::from_bits_truncate(0o755);

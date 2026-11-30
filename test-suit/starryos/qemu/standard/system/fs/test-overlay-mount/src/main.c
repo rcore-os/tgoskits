@@ -7,6 +7,7 @@
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 #define FSOPEN_CLOEXEC 0x00000001
@@ -39,9 +40,51 @@ static void check_mount(const char *path)
     require(umount(path) == 0, "unmount overlay");
 }
 
+static void check_xattr_copy_up(const char *base, const char *mountpoint, const char *lower_payload)
+{
+    char writable[128], work[128], options[512], copied[160], mounted_file[160];
+    snprintf(writable, sizeof writable, "%s/writable", base);
+    snprintf(work, sizeof work, "%s/work", base);
+    snprintf(options, sizeof options, "lowerdir=%s/lo\\:wer\\,layer,upperdir=%s,workdir=%s",
+            base, writable, work);
+    snprintf(copied, sizeof copied, "%s/payload", writable);
+    snprintf(mounted_file, sizeof mounted_file, "%s/payload", mountpoint);
+    require(mkdir(writable, 0700) == 0 && mkdir(work, 0700) == 0,
+            "create overlay upper and work directories");
+    require(setxattr(lower_payload, "user.fixture", "lower", 5, XATTR_CREATE) == 0,
+            "create lower file attribute");
+    require(mount("overlay", mountpoint, "overlay", 0, options) == 0,
+            "mount writable overlay");
+
+    char value[16];
+    require(getxattr(mounted_file, "user.fixture", value, sizeof value) == 5 &&
+                memcmp(value, "lower", 5) == 0,
+            "read lower attribute through overlay");
+    int fd = open(mounted_file, O_WRONLY | O_CLOEXEC);
+    require(fd >= 0 && write(fd, "upper", 5) == 5, "copy up by writing file data");
+    require(close(fd) == 0, "close copied file");
+    require(getxattr(copied, "user.fixture", value, sizeof value) == 5 &&
+                memcmp(value, "lower", 5) == 0,
+            "regular copy-up preserves the lower attribute");
+
+    require(setxattr(mounted_file, "user.fixture", "upper", 5, XATTR_REPLACE) == 0,
+            "replace the visible upper attribute");
+    require(getxattr(lower_payload, "user.fixture", value, sizeof value) == 5 &&
+                memcmp(value, "lower", 5) == 0,
+            "replacing an overlay attribute leaves the lower unchanged");
+    require(removexattr(mounted_file, "user.fixture") == 0, "remove overlay attribute");
+    require(getxattr(mounted_file, "user.fixture", value, sizeof value) == -1 &&
+                errno == ENODATA,
+            "removed attribute stays hidden by the upper inode");
+
+    require(umount(mountpoint) == 0, "unmount writable overlay");
+    require(unlink(copied) == 0 && rmdir(writable) == 0 && rmdir(work) == 0,
+            "remove overlay upper and work files");
+}
+
 int main(void)
 {
-    char base[] = "/tmp/overlay-mount-XXXXXX";
+    char base[] = "/overlay-mount-XXXXXX";
     require(mkdtemp(base) != NULL, "create overlay test directory");
 
     char lower[128], upper[128], payload[160], legacy[192];
@@ -73,6 +116,8 @@ int main(void)
             "attach detached overlay");
     close(mfd);
     check_mount(upper);
+
+    check_xattr_copy_up(base, upper, payload);
 
     require(unlink(payload) == 0 && rmdir(lower) == 0 &&
                 rmdir(upper) == 0 && rmdir(base) == 0,

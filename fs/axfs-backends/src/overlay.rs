@@ -1,4 +1,4 @@
-//! Minimal overlay filesystem implementation for StarryOS.
+//! Overlay filesystem with deferred copy-up and merged directory views.
 //!
 //! The overlay view is built from an optional writable upper directory and one
 //! or more read-only lower directories. Reads prefer upper entries and then
@@ -13,24 +13,24 @@
 use alloc::{
     boxed::Box,
     collections::BTreeMap,
+    format,
     string::{String, ToString},
     sync::Arc,
     vec::Vec,
 };
-use core::any::Any;
-
-use ax_fs_ng::vfs::OpenOptions;
-use axfs_ng_vfs::{
-    CreateAttr, CreateSpec, DeviceId, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
-    DirectoryCursor, FileNode, FileNodeOps, FileRangeOperation, Filesystem, FilesystemOps,
-    Location, Metadata, MetadataUpdate, MountConfigContext, MountParameter, MountRequest,
-    NodeFlags, NodeOps, NodePermission, NodeType, Reference, RenameOptions, StatFs, VfsError,
-    VfsResult, WeakDirEntry,
+use core::{
+    any::Any,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
-use crate::{
-    pseudofs::dummy_stat_fs,
-    sync::{Mutex, RawSpinLock},
+use ax_fs_ng::file::{File, OpenOptions};
+use ax_sync::{Mutex, RawSpinLock};
+use axfs_ng_vfs::{
+    CreateAttr, CreateSpec, DeviceId, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
+    DirectoryCursor, FileNode, FileNodeOps, FileRangeOperation, Filesystem, FilesystemMountLease,
+    FilesystemOps, Location, Metadata, MetadataUpdate, MountConfigContext, MountParameter,
+    MountRequest, NodeFlags, NodeOps, NodePermission, NodeType, Reference, RenameOptions, StatFs,
+    VfsDomain, VfsError, VfsResult, WeakDirEntry, XattrOps, XattrSetMode, tree::dummy_stat_fs,
 };
 
 const COPY_BUF_SIZE: usize = 4096;
@@ -48,10 +48,29 @@ struct OverlayOptions {
     work_dir: Option<Location>,
 }
 
-#[derive(Default)]
-pub(super) struct OverlayMount {
+/// Collects overlay mount options using the caller's path resolution policy.
+pub struct OverlayMount {
     options: OverlayOptions,
     lowerdir_list: bool,
+    domain: Arc<VfsDomain>,
+    resolve: fn(&str) -> VfsResult<Location>,
+}
+
+impl OverlayMount {
+    pub fn new(domain: Arc<VfsDomain>, resolve: fn(&str) -> VfsResult<Location>) -> Self {
+        Self {
+            options: OverlayOptions::default(),
+            lowerdir_list: false,
+            domain,
+            resolve,
+        }
+    }
+
+    fn resolve_layer(&self, path: &str) -> VfsResult<Location> {
+        let location = (self.resolve)(path)?;
+        location.check_is_dir()?;
+        Ok(location)
+    }
 }
 
 impl MountConfigContext for OverlayMount {
@@ -78,7 +97,7 @@ impl MountConfigContext for OverlayMount {
                     }
                     names
                         .into_iter()
-                        .map(|name| resolve_layer(&unescape_layer(name)?))
+                        .map(|name| self.resolve_layer(&unescape_layer(name)?))
                         .collect::<VfsResult<_>>()?
                 };
                 self.lowerdir_list = !lower.is_empty();
@@ -88,10 +107,12 @@ impl MountConfigContext for OverlayMount {
                 if self.lowerdir_list || self.options.lower_dirs.len() == MAX_LOWER_LAYERS {
                     return Err(VfsError::InvalidInput);
                 }
-                self.options.lower_dirs.push(resolve_layer(value)?);
+                self.options.lower_dirs.push(self.resolve_layer(value)?);
             }
-            "upperdir" => self.options.upper_dir = Some(resolve_layer(&unescape_layer(value)?)?),
-            "workdir" => self.options.work_dir = Some(resolve_layer(&unescape_layer(value)?)?),
+            "upperdir" => {
+                self.options.upper_dir = Some(self.resolve_layer(&unescape_layer(value)?)?)
+            }
+            "workdir" => self.options.work_dir = Some(self.resolve_layer(&unescape_layer(value)?)?),
             "index" | "redirect_dir" if value == "off" => {}
             "index" | "redirect_dir" | "datadir+" => return Err(VfsError::OperationNotSupported),
             _ => return Err(VfsError::InvalidInput),
@@ -110,16 +131,10 @@ impl MountConfigContext for OverlayMount {
 
     fn create(self: Box<Self>, request: MountRequest<'_>) -> VfsResult<Filesystem> {
         let readonly = request.readonly || self.options.upper_dir.is_none();
-        let filesystem = new_overlayfs(self.options)?;
+        let filesystem = new_overlayfs(&self.domain, self.options)?;
         filesystem.set_readonly(readonly);
         Ok(filesystem)
     }
-}
-
-fn resolve_layer(path: &str) -> VfsResult<Location> {
-    let location = ax_fs_ng::vfs::current_fs_context().lock().resolve(path)?;
-    location.check_is_dir()?;
-    Ok(location)
 }
 
 fn split_escaped(value: &str, delimiter: char) -> VfsResult<Vec<&str>> {
@@ -152,18 +167,24 @@ fn unescape_layer(value: &str) -> VfsResult<String> {
 }
 
 /// Build an overlay filesystem from resolved lower, upper, and work dirs.
-fn new_overlayfs(options: OverlayOptions) -> VfsResult<Filesystem> {
+fn new_overlayfs(domain: &Arc<VfsDomain>, options: OverlayOptions) -> VfsResult<Filesystem> {
     if options.lower_dirs.is_empty() {
         return Err(VfsError::InvalidInput);
     }
-    if options.upper_dir.is_some() != options.work_dir.is_some() {
-        return Err(VfsError::InvalidInput);
+    match (&options.upper_dir, &options.work_dir) {
+        (None, None) => {}
+        (Some(upper), Some(work))
+            if Arc::ptr_eq(upper.mountpoint(), work.mountpoint())
+                && !upper.is_descendant_of(work)
+                && !work.is_descendant_of(upper) => {}
+        _ => return Err(VfsError::InvalidInput),
     }
     let fs = Arc::new(OverlayFs {
         lower_dirs: options.lower_dirs,
         upper_dir: options.upper_dir,
-        _work_dir: options.work_dir,
+        work_dir: options.work_dir,
         root: RawSpinLock::new(None),
+        copy_up: Mutex::new(()),
     });
     let root = OverlayDir::entry(
         fs.clone(),
@@ -172,46 +193,32 @@ fn new_overlayfs(options: OverlayOptions) -> VfsResult<Filesystem> {
         Vec::new(),
         None,
     );
-    *fs.root.lock_irqsave() = Some(root);
-    Ok(Filesystem::new(ax_fs_ng::filesystem_domain(), fs))
+    *fs.root.lock_irqsave() = Some(root.downgrade());
+    let owner = Arc::new(OverlayMountLease { _root: root });
+    Ok(Filesystem::new_with_mount_lease(domain, fs, Some(owner)))
 }
 
-/// Return the real entry currently backing an overlay location.
-///
-/// This is used by metadata side stores such as xattrs: overlay dir entries are
-/// non-cacheable, so storing data on the temporary overlay entry would be lost
-/// after the next path lookup.
-pub(crate) fn visible_target(loc: &Location) -> VfsResult<Location> {
-    if let Ok(file) = loc.entry().downcast::<OverlayFile>() {
-        file.current()
-    } else if let Ok(dir) = loc.entry().downcast::<OverlayDir>() {
-        dir.current_dir()
-    } else {
-        Ok(loc.clone())
-    }
+#[derive(Debug)]
+struct OverlayMountLease {
+    _root: DirEntry,
 }
 
-/// Ensure an overlay location is writable and return the real upper entry.
-///
-/// Non-overlay locations are returned unchanged. For overlay files this may
-/// copy a lower-backed file into upper; for overlay directories this
-/// materializes the corresponding upper directory path.
-pub(crate) fn ensure_copy_up_target(loc: &Location) -> VfsResult<Location> {
-    if let Ok(file) = loc.entry().downcast::<OverlayFile>() {
-        file.ensure_upper()
-    } else if let Ok(dir) = loc.entry().downcast::<OverlayDir>() {
-        dir.materialize_upper_dir()
-    } else {
-        Ok(loc.clone())
-    }
+impl FilesystemMountLease for OverlayMountLease {}
+
+/// Returns the backing entry for a caller that needs an OS-specific open capability.
+pub fn backing_entry(entry: &DirEntry) -> Option<DirEntry> {
+    let overlay = entry.downcast::<OverlayFile>().ok()?;
+    let backing = overlay.upper.as_ref().or(overlay.lower.as_ref())?;
+    Some(backing.entry().clone())
 }
 
 struct OverlayFs {
     lower_dirs: Vec<Location>,
     upper_dir: Option<Location>,
-    _work_dir: Option<Location>,
+    work_dir: Option<Location>,
     // root_dir() may be called from VFS mount paths with preemption disabled.
-    root: RawSpinLock<Option<DirEntry>>,
+    root: RawSpinLock<Option<WeakDirEntry>>,
+    copy_up: Mutex<()>,
 }
 
 impl FilesystemOps for OverlayFs {
@@ -220,7 +227,11 @@ impl FilesystemOps for OverlayFs {
     }
 
     fn root_dir(&self) -> DirEntry {
-        self.root.lock_irqsave().clone().unwrap()
+        self.root
+            .lock_irqsave()
+            .as_ref()
+            .and_then(WeakDirEntry::upgrade)
+            .expect("mounted overlay root")
     }
 
     fn stat(&self) -> VfsResult<StatFs> {
@@ -377,11 +388,11 @@ fn copy_file_contents(src: &Location, dst: &Location) -> VfsResult<()> {
     Ok(())
 }
 
-fn open_read(loc: Location) -> VfsResult<ax_fs_ng::File> {
+fn open_read(loc: Location) -> VfsResult<File> {
     OpenOptions::new().read(true).open_loc(loc)?.into_file()
 }
 
-fn open_write(loc: Location) -> VfsResult<ax_fs_ng::File> {
+fn open_write(loc: Location) -> VfsResult<File> {
     OpenOptions::new().write(true).open_loc(loc)?.into_file()
 }
 
@@ -396,8 +407,37 @@ fn copy_metadata(src: &Location, dst: &Location) -> VfsResult<()> {
     })
 }
 
+/// Copies attributes before making the new upper entry available to another copy-up.
+fn copy_xattrs(src: &Location, dst: &Location) -> VfsResult<()> {
+    let names = match src.list_xattrs() {
+        Ok(names) => names,
+        Err(VfsError::OperationNotSupported | VfsError::Unsupported) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for name in names {
+        let value = src.get_xattr(&name)?;
+        let result = dst.set_xattr(&name, &value, XattrSetMode::Upsert);
+        match result {
+            // Linux permits dropping user attributes on an upper without xattr support.
+            Err(VfsError::OperationNotSupported | VfsError::Unsupported)
+                if name.starts_with(b"user.") => {}
+            result => result?,
+        }
+    }
+    Ok(())
+}
+
 /// Copy a lower entry into an upper directory.
-fn copy_entry(src: &Location, dst_dir: &Location, name: &str) -> VfsResult<Location> {
+fn copy_entry(
+    fs: &OverlayFs,
+    src: &Location,
+    dst_dir: &Location,
+    name: &str,
+) -> VfsResult<Location> {
+    let _copy_up = fs.copy_up.lock();
+    if let Some(upper) = lookup_visible_upper(dst_dir, name)? {
+        return Ok(upper);
+    }
     let meta = src.metadata()?;
     let target;
     let spec = match meta.node_type {
@@ -413,16 +453,37 @@ fn copy_entry(src: &Location, dst_dir: &Location, name: &str) -> VfsResult<Locat
         NodeType::BlockDevice => CreateSpec::BlockDevice(meta.rdev),
         NodeType::Unknown => return Err(VfsError::InvalidData),
     };
-    let dst = dst_dir.create(name, spec, CreateAttr::new(meta.mode, meta.uid, meta.gid))?;
-    if meta.node_type == NodeType::RegularFile {
-        copy_file_contents(src, &dst)?;
+    let work = fs.work_dir.as_ref().ok_or(VfsError::ReadOnlyFilesystem)?;
+    static NEXT_WORK_NAME: AtomicU64 = AtomicU64::new(1);
+    let (temporary_name, temporary) = loop {
+        let index = NEXT_WORK_NAME.fetch_add(1, Ordering::Relaxed);
+        let name = format!(".overlay-copy-{index:016x}");
+        match work.create(&name, spec, CreateAttr::new(meta.mode, meta.uid, meta.gid)) {
+            Ok(entry) => break (name, entry),
+            Err(VfsError::AlreadyExists) => continue,
+            Err(error) => return Err(error),
+        }
+    };
+    let initialized = (|| {
+        if meta.node_type == NodeType::RegularFile {
+            copy_file_contents(src, &temporary)?;
+        }
+        copy_xattrs(src, &temporary)?;
+        copy_metadata(src, &temporary)?;
+        work.rename_with_options(&temporary_name, dst_dir, name, RenameOptions::NO_REPLACE)
+    })();
+    if let Err(error) = initialized {
+        if let Err(cleanup) = work.unlink(&temporary_name, meta.node_type == NodeType::Directory) {
+            log::warn!("cannot remove incomplete overlay copy-up of {name}: {cleanup:?}");
+        }
+        return Err(error);
     }
-    copy_metadata(src, &dst)?;
-    Ok(dst)
+    dst_dir.lookup_no_follow(name)
 }
 
 /// Return an existing upper entry or copy the lower entry up.
 fn ensure_upper_from_lower(
+    fs: &OverlayFs,
     upper_dir: &Location,
     lower: &Location,
     name: &str,
@@ -430,7 +491,7 @@ fn ensure_upper_from_lower(
     if let Some(upper) = lookup_visible_upper(upper_dir, name)? {
         return Ok(upper);
     }
-    copy_entry(lower, upper_dir, name)
+    copy_entry(fs, lower, upper_dir, name)
 }
 
 #[derive(Clone)]
@@ -536,7 +597,7 @@ impl OverlayDir {
             } else {
                 let lower = lookup_lower(&lower_dirs, name)?.ok_or(VfsError::NotFound)?;
                 lower.check_is_dir()?;
-                upper_dir = copy_entry(&lower, &upper_dir, name)?;
+                upper_dir = copy_entry(&self.fs, &lower, &upper_dir, name)?;
             }
             lower_dirs = Self::lower_dirs_for_child_in(&lower_dirs, name);
         }
@@ -683,6 +744,28 @@ impl NodeOps for OverlayDir {
 
     fn flags(&self) -> NodeFlags {
         NodeFlags::NON_CACHEABLE
+    }
+    fn xattr_ops(&self) -> Option<&dyn XattrOps> {
+        Some(self)
+    }
+}
+
+impl XattrOps for OverlayDir {
+    fn get_xattr(&self, name: &[u8]) -> VfsResult<Vec<u8>> {
+        self.current_dir()?.get_xattr(name)
+    }
+
+    fn list_xattrs(&self) -> VfsResult<Vec<Vec<u8>>> {
+        self.current_dir()?.list_xattrs()
+    }
+
+    fn set_xattr(&self, name: &[u8], value: &[u8], mode: XattrSetMode) -> VfsResult<()> {
+        self.materialize_upper_dir()?.set_xattr(name, value, mode)
+    }
+
+    fn remove_xattr(&self, name: &[u8]) -> VfsResult<()> {
+        self.current_dir()?.get_xattr(name)?;
+        self.materialize_upper_dir()?.remove_xattr(name)
     }
 }
 
@@ -840,7 +923,7 @@ impl DirMutOps for OverlayDir {
                 if lower.is_dir() {
                     return Err(VfsError::CrossesDevices);
                 }
-                ensure_upper_from_lower(&self.materialize_upper_dir()?, &lower, src_name)?
+                ensure_upper_from_lower(&self.fs, &self.materialize_upper_dir()?, &lower, src_name)?
             }
         };
         dst.remove_existing_whiteout(dst_name)?;
@@ -862,7 +945,7 @@ impl DirMutOps for OverlayDir {
     }
 }
 
-pub(super) struct OverlayFile {
+struct OverlayFile {
     fs: Arc<OverlayFs>,
     /// Materialized upper parent directory, if one exists.
     upper_dir: Mutex<Option<Location>>,
@@ -876,11 +959,6 @@ pub(super) struct OverlayFile {
 }
 
 impl OverlayFile {
-    pub(super) fn opened_poll_source(&self) -> Option<Arc<dyn axpoll::Pollable + Send + Sync>> {
-        let backing = self.upper.as_ref().or(self.lower.as_ref())?;
-        super::poll_source(backing.entry())
-    }
-
     fn existing_upper_dir(&self) -> Option<Location> {
         self.upper_dir.lock().clone()
     }
@@ -904,7 +982,7 @@ impl OverlayFile {
             } else {
                 let lower = lookup_lower(&lower_dirs, name)?.ok_or(VfsError::NotFound)?;
                 lower.check_is_dir()?;
-                upper_dir = copy_entry(&lower, &upper_dir, name)?;
+                upper_dir = copy_entry(&self.fs, &lower, &upper_dir, name)?;
             }
             lower_dirs = OverlayDir::lower_dirs_for_child_in(&lower_dirs, name);
         }
@@ -931,7 +1009,7 @@ impl OverlayFile {
             return Ok(upper);
         }
         let lower = self.lower.as_ref().ok_or(VfsError::NotFound)?;
-        ensure_upper_from_lower(&self.materialize_upper_dir()?, lower, &self.name)
+        ensure_upper_from_lower(&self.fs, &self.materialize_upper_dir()?, lower, &self.name)
     }
 }
 
@@ -967,6 +1045,28 @@ impl NodeOps for OverlayFile {
         self.current().map_or(NodeFlags::NON_CACHEABLE, |loc| {
             (loc.flags() & !NodeFlags::ALWAYS_CACHE) | NodeFlags::NON_CACHEABLE
         })
+    }
+    fn xattr_ops(&self) -> Option<&dyn XattrOps> {
+        Some(self)
+    }
+}
+
+impl XattrOps for OverlayFile {
+    fn get_xattr(&self, name: &[u8]) -> VfsResult<Vec<u8>> {
+        self.current()?.get_xattr(name)
+    }
+
+    fn list_xattrs(&self) -> VfsResult<Vec<Vec<u8>>> {
+        self.current()?.list_xattrs()
+    }
+
+    fn set_xattr(&self, name: &[u8], value: &[u8], mode: XattrSetMode) -> VfsResult<()> {
+        self.ensure_upper()?.set_xattr(name, value, mode)
+    }
+
+    fn remove_xattr(&self, name: &[u8]) -> VfsResult<()> {
+        self.current()?.get_xattr(name)?;
+        self.ensure_upper()?.remove_xattr(name)
     }
 }
 
