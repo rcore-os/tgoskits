@@ -1,4 +1,3 @@
-#[cfg(any(feature = "ext4", feature = "fat"))]
 use alloc::sync::Arc;
 use core::{
     mem::offset_of,
@@ -18,9 +17,9 @@ use linux_raw_sys::{
         BLKROGET, BLKROSET, BLKRRPART, BLKSSZGET,
     },
     loop_device::{
-        LO_FLAGS_AUTOCLEAR, LO_FLAGS_READ_ONLY, LOOP_CLR_FD, LOOP_CONFIGURE, LOOP_GET_STATUS,
-        LOOP_GET_STATUS64, LOOP_SET_FD, LOOP_SET_STATUS, LOOP_SET_STATUS64, loop_config, loop_info,
-        loop_info64,
+        LO_FLAGS_AUTOCLEAR, LO_FLAGS_READ_ONLY, LOOP_CLR_FD, LOOP_CONFIGURE, LOOP_CTL_GET_FREE,
+        LOOP_GET_STATUS, LOOP_GET_STATUS64, LOOP_SET_FD, LOOP_SET_STATUS, LOOP_SET_STATUS64,
+        loop_config, loop_info, loop_info64,
     },
 };
 
@@ -38,6 +37,44 @@ fn vm_error_to_vfs(error: starry_vm::VmError) -> VfsError {
 /// HDIO_GETGEO ioctl command (get drive geometry).
 /// Not defined in linux-raw-sys, so we use the standard value directly.
 const HDIO_GETGEO: u32 = 0x0301;
+
+const LOOP_DEVICE_COUNT: usize = 16;
+
+pub(crate) struct LoopControl {
+    devices: [Arc<LoopDevice>; LOOP_DEVICE_COUNT],
+}
+
+impl LoopControl {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            devices: core::array::from_fn(|index| {
+                let number = index as u32;
+                Arc::new(LoopDevice::new(number, DeviceId::new(7, number)))
+            }),
+        })
+    }
+
+    pub(crate) fn devices(&self) -> impl Iterator<Item = (u32, DeviceId, Arc<LoopDevice>)> + '_ {
+        self.devices
+            .iter()
+            .map(|loop_device| (loop_device.number, loop_device.dev_id, loop_device.clone()))
+    }
+}
+
+impl DeviceDriver for LoopControl {
+    fn ioctl(&self, _: &crate::task::UserTaskRef, cmd: u32, _: usize) -> VfsResult<usize> {
+        if cmd != LOOP_CTL_GET_FREE {
+            return Err(VfsError::Unsupported);
+        }
+        // GET_FREE selects a candidate. The per-device bind transaction
+        // still arbitrates callers that race to configure the same loop.
+        self.devices
+            .iter()
+            .find(|device| device.state.lock().binding.is_none())
+            .map(|device| device.number as usize)
+            .ok_or(VfsError::StorageFull)
+    }
+}
 
 /// /dev/loopX devices
 pub struct LoopDevice {
