@@ -92,7 +92,7 @@ rootfs 构建、Axvisor 设备交接和错误转换是公共文件系统与外�
 
 ### 3.1 根文件系统配置
 
-ArceOS 和 StarryOS 的构建通过逻辑 `fs` feature 启用 `ax-fs-ng`，再选择 `ext4fs`/`fatfs` 或 `ax-fs-ng/ext4|fat`。rootfs 镜像、QEMU block device 和 bootargs 必须与编译 feature 对齐：镜像是 ext4 而二进制只启用 FAT 时，magic detection 不会选择 ext4 adapter。
+ArceOS 和 StarryOS 通过运行时的 `ext4fs` 和 `fatfs` 特性选择 `axfs-backends` 中的块文件系统适配器。运行时在扫描磁盘前登记适配器，启动代码只用已登记的格式识别根卷。rootfs 镜像、QEMU 块设备和 bootargs 需要选择一致的文件系统。
 
 系统测试应优先使用 `cargo xtask`，由配置统一生成磁盘参数、rootfs 和 success regex。手工 QEMU 命令容易遗漏块设备型号、IRQ feature、root selector 或 mount 需要的用户态文件。
 
