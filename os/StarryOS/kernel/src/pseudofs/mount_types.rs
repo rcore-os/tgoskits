@@ -1,4 +1,5 @@
 use alloc::boxed::Box;
+use core::num::NonZeroU64;
 
 use ax_cgroup::CgroupPin;
 use ax_fs_ng::MemoryFs;
@@ -134,7 +135,7 @@ impl MountConfigContext for SharedMount {
 #[derive(Default)]
 struct TmpfsLimits {
     size: Option<u64>,
-    inode_limit_requested: bool,
+    inodes: Option<NonZeroU64>,
 }
 
 enum MemoryStorage {
@@ -172,8 +173,13 @@ impl MountConfigContext for MemoryMount {
                 self.owner.1 = value.parse().map_err(|_| VfsError::InvalidInput)?;
             }
             (MemoryStorage::Tmpfs(limits), "size") => limits.size = Some(parse_tmpfs_size(value)?),
-            (MemoryStorage::Tmpfs(limits), "nr_inodes") if !value.is_empty() => {
-                limits.inode_limit_requested = true;
+            (MemoryStorage::Tmpfs(limits), "nr_inodes") => {
+                let limit = parse_scaled_integer(value)?;
+                // Linux reserves 1024 bytes of inode accounting per entry.
+                if limit > (usize::MAX / 1024) as u64 {
+                    return Err(VfsError::InvalidInput);
+                }
+                limits.inodes = NonZeroU64::new(limit);
             }
             _ => return Err(VfsError::InvalidInput),
         }
@@ -182,14 +188,7 @@ impl MountConfigContext for MemoryMount {
 
     fn create(self: Box<Self>, readonly: bool) -> VfsResult<Filesystem> {
         let filesystem = match self.storage {
-            MemoryStorage::Tmpfs(limits) => {
-                if limits.inode_limit_requested {
-                    return Err(VfsError::OperationNotSupported);
-                }
-                limits
-                    .size
-                    .map_or_else(MemoryFs::new, MemoryFs::new_with_size_limit)
-            }
+            MemoryStorage::Tmpfs(limits) => MemoryFs::new_with_limits(limits.size, limits.inodes),
             MemoryStorage::Ramfs => MemoryFs::new_ramfs(),
         };
         filesystem.root_dir().update_metadata(MetadataUpdate {
@@ -250,20 +249,7 @@ fn parse_tmpfs_size(value: &str) -> VfsResult<u64> {
             .checked_mul(PAGE_SIZE)
             .ok_or(VfsError::InvalidInput)?
     } else {
-        let (number, multiplier) = match value.as_bytes().last().copied() {
-            Some(b'k' | b'K') => (&value[..value.len() - 1], 1_u64 << 10),
-            Some(b'm' | b'M') => (&value[..value.len() - 1], 1_u64 << 20),
-            Some(b'g' | b'G') => (&value[..value.len() - 1], 1_u64 << 30),
-            Some(b't' | b'T') => (&value[..value.len() - 1], 1_u64 << 40),
-            Some(b'p' | b'P') => (&value[..value.len() - 1], 1_u64 << 50),
-            Some(b'e' | b'E') => (&value[..value.len() - 1], 1_u64 << 60),
-            _ => (value, 1),
-        };
-        number
-            .parse::<u64>()
-            .map_err(|_| VfsError::InvalidInput)?
-            .checked_mul(multiplier)
-            .ok_or(VfsError::InvalidInput)?
+        parse_scaled_integer(value)?
     };
 
     if bytes == 0 {
@@ -272,5 +258,22 @@ fn parse_tmpfs_size(value: &str) -> VfsResult<u64> {
     bytes
         .checked_add(PAGE_SIZE - 1)
         .map(|size| size / PAGE_SIZE * PAGE_SIZE)
+        .ok_or(VfsError::InvalidInput)
+}
+
+fn parse_scaled_integer(value: &str) -> VfsResult<u64> {
+    let (number, multiplier) = match value.as_bytes().last().copied() {
+        Some(b'k' | b'K') => (&value[..value.len() - 1], 1_u64 << 10),
+        Some(b'm' | b'M') => (&value[..value.len() - 1], 1_u64 << 20),
+        Some(b'g' | b'G') => (&value[..value.len() - 1], 1_u64 << 30),
+        Some(b't' | b'T') => (&value[..value.len() - 1], 1_u64 << 40),
+        Some(b'p' | b'P') => (&value[..value.len() - 1], 1_u64 << 50),
+        Some(b'e' | b'E') => (&value[..value.len() - 1], 1_u64 << 60),
+        _ => (value, 1),
+    };
+    number
+        .parse::<u64>()
+        .map_err(|_| VfsError::InvalidInput)?
+        .checked_mul(multiplier)
         .ok_or(VfsError::InvalidInput)
 }

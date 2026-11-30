@@ -3549,12 +3549,14 @@ mod tests {
         use crate::sync::Mutex;
 
         let (filesystem, memory_fs) = crate::pseudofs::MemoryFs::new_with_handle();
-        let entry = memory_fs.create_anonymous_file(
-            "private-cache-owners",
-            NodePermission::from_bits_truncate(0o600),
-            0,
-            0,
-        );
+        let entry = memory_fs
+            .create_anonymous_file(
+                "private-cache-owners",
+                NodePermission::from_bits_truncate(0o600),
+                0,
+                0,
+            )
+            .unwrap();
         let cache =
             CachedFile::get_or_create(Location::new(Mountpoint::new_root(&filesystem), entry))
                 .unwrap();
@@ -3712,12 +3714,14 @@ mod tests {
         use axfs_ng_vfs::{Location, Mountpoint, NodePermission};
 
         let (filesystem, memory_fs) = crate::pseudofs::MemoryFs::new_with_handle();
-        let entry = memory_fs.create_anonymous_file(
-            "private-file-initialization",
-            NodePermission::from_bits_truncate(0o600),
-            0,
-            0,
-        );
+        let entry = memory_fs
+            .create_anonymous_file(
+                "private-file-initialization",
+                NodePermission::from_bits_truncate(0o600),
+                0,
+                0,
+            )
+            .unwrap();
         let cache =
             CachedFile::get_or_create(Location::new(Mountpoint::new_root(&filesystem), entry))
                 .unwrap();

@@ -9,6 +9,7 @@ use core::{
     any::Any,
     borrow::Borrow,
     cmp::Ordering,
+    num::NonZeroU64,
     sync::atomic::{AtomicU64, Ordering as AtomicOrdering},
     time::Duration,
 };
@@ -75,6 +76,8 @@ pub struct MemoryFs {
     fs_type: u32,
     size_limit: Option<u64>,
     used_bytes: AtomicU64,
+    inode_limit: Option<NonZeroU64>,
+    used_inodes: AtomicU64,
     // Inodes may be released from atomic cleanup paths, so the slab and
     // metadata locks must not sleep.
     inodes: RawSpinLock<Slab<Arc<Inode>>>,
@@ -133,21 +136,27 @@ impl MemoryFs {
     /// Creates a new empty memory filesystem.
     #[allow(clippy::new_ret_no_self)]
     pub fn new() -> Filesystem {
-        let (fs, handle) = Self::new_with_handle_and_limit(None);
+        let (fs, handle) = Self::new_with_handle();
         drop(handle);
         fs
     }
 
     /// Creates an empty tmpfs instance with a logical size limit.
     pub fn new_with_size_limit(size_limit: u64) -> Filesystem {
-        let (fs, handle) = Self::new_with_handle_and_limit(Some(size_limit));
+        Self::new_with_limits(Some(size_limit), None)
+    }
+
+    /// Creates a tmpfs with explicit byte and inode limits.
+    pub fn new_with_limits(size_limit: Option<u64>, inode_limit: Option<NonZeroU64>) -> Filesystem {
+        let (fs, handle) =
+            Self::new_named_with_handle("tmpfs", TMPFS_MAGIC, size_limit, inode_limit);
         drop(handle);
         fs
     }
 
     /// Creates an empty ramfs instance with the Linux-visible ramfs identity.
     pub fn new_ramfs() -> Filesystem {
-        let (fs, handle) = Self::new_named_with_handle("ramfs", RAMFS_MAGIC, None);
+        let (fs, handle) = Self::new_named_with_handle("ramfs", RAMFS_MAGIC, None, None);
         drop(handle);
         fs
     }
@@ -155,17 +164,14 @@ impl MemoryFs {
     /// Creates a new empty memory filesystem and returns a handle to the
     /// underlying `MemoryFs` so callers can create anonymous (unlinked) nodes.
     pub fn new_with_handle() -> (Filesystem, Arc<Self>) {
-        Self::new_with_handle_and_limit(None)
-    }
-
-    fn new_with_handle_and_limit(size_limit: Option<u64>) -> (Filesystem, Arc<Self>) {
-        Self::new_named_with_handle("tmpfs", TMPFS_MAGIC, size_limit)
+        Self::new_named_with_handle("tmpfs", TMPFS_MAGIC, None, None)
     }
 
     fn new_named_with_handle(
         name: &'static str,
         fs_type: u32,
         size_limit: Option<u64>,
+        inode_limit: Option<NonZeroU64>,
     ) -> (Filesystem, Arc<Self>) {
         let handle = Arc::new_cyclic(|this| Self {
             self_ref: this.clone(),
@@ -173,6 +179,8 @@ impl MemoryFs {
             fs_type,
             size_limit,
             used_bytes: AtomicU64::new(0),
+            inode_limit,
+            used_inodes: AtomicU64::new(0),
             inodes: RawSpinLock::new(Slab::new()),
             root: RawSpinLock::new(None),
             mount_lease: RawSpinLock::new(Weak::new()),
@@ -185,7 +193,8 @@ impl MemoryFs {
             0,
             0,
             0,
-        );
+        )
+        .expect("an empty filesystem has quota for its root inode");
         let root = DirEntry::new_dir(
             |this| DirNode::new(MemoryNode::new(handle.clone(), root_ino, Some(this))),
             Reference::root(),
@@ -199,6 +208,16 @@ impl MemoryFs {
 
     fn get(&self, ino: u64) -> Arc<Inode> {
         self.inodes.lock_irqsave()[ino as usize - 1].clone()
+    }
+
+    fn reserve_inode(&self) -> VfsResult<()> {
+        self.used_inodes
+            .try_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |used| {
+                used.checked_add(1)
+                    .filter(|next| self.inode_limit.is_none_or(|limit| *next <= limit.get()))
+            })
+            .map_err(|_| VfsError::StorageFull)?;
+        Ok(())
     }
 
     fn resize_usage(&self, old_len: u64, new_len: u64) -> VfsResult<()> {
@@ -237,13 +256,13 @@ impl MemoryFs {
         perm: NodePermission,
         uid: u32,
         gid: u32,
-    ) -> DirEntry {
-        let inode = Inode::new(self, None, NodeType::RegularFile, perm, uid, gid, 0);
-        DirEntry::new_file(
+    ) -> VfsResult<DirEntry> {
+        let inode = Inode::new(self, None, NodeType::RegularFile, perm, uid, gid, 0)?;
+        Ok(DirEntry::new_file(
             FileNode::new(MemoryNode::new(self.clone(), inode, None)),
             NodeType::RegularFile,
             Reference::new(None, name.to_owned()),
-        )
+        ))
     }
 }
 
@@ -302,14 +321,21 @@ impl FilesystemOps for MemoryFs {
             .used_bytes
             .load(AtomicOrdering::Acquire)
             .div_ceil(STATFS_BLOCK_SIZE);
+        let (file_count, free_file_count) = self.inode_limit.map_or((0, 1 << 16), |limit| {
+            let total = limit.get();
+            (
+                total,
+                total.saturating_sub(self.used_inodes.load(AtomicOrdering::Acquire)),
+            )
+        });
         Ok(StatFs {
             fs_type: self.fs_type,
             block_size: STATFS_BLOCK_SIZE as u32,
             blocks,
             blocks_free: blocks.saturating_sub(used_blocks),
             blocks_available: blocks.saturating_sub(used_blocks),
-            file_count: 0,
-            free_file_count: 1 << 16,
+            file_count,
+            free_file_count,
             name_length: axfs_ng_vfs::path::MAX_NAME_LEN as _,
             fragment_size: 4096,
         })
@@ -319,6 +345,9 @@ impl FilesystemOps for MemoryFs {
 fn release_inode(fs: &MemoryFs, inode: &Arc<Inode>, nlink: u64) {
     let mut inodes = fs.inodes.lock_irqsave();
     let mut metadata = inode.metadata.lock_irqsave();
+    if nlink != 0 && metadata.node_type != NodeType::Directory && metadata.nlink > 1 {
+        fs.used_inodes.fetch_sub(1, AtomicOrdering::AcqRel);
+    }
     metadata.nlink -= nlink;
     if metadata.nlink == 0 && Arc::strong_count(inode) == 2 {
         inodes.remove(metadata.inode as usize - 1);
@@ -379,7 +408,8 @@ impl Inode {
         uid: u32,
         gid: u32,
         dir_entries_subclass: u32,
-    ) -> Arc<Inode> {
+    ) -> VfsResult<Arc<Inode>> {
+        fs.reserve_inode()?;
         let mut inodes = fs.inodes.lock_irqsave();
         let entry = inodes.vacant_entry();
         let ino = entry.key() as u64 + 1;
@@ -426,7 +456,7 @@ impl Inode {
                 InodeRef::new(fs.clone(), parent.unwrap_or(ino), NodeType::Directory, 2),
             );
         }
-        result
+        Ok(result)
     }
 
     fn as_file(&self) -> VfsResult<&FileContent> {
@@ -446,14 +476,14 @@ impl Inode {
 
 impl Drop for Inode {
     fn drop(&mut self) {
-        let NodeContent::File(content) = &self.content else {
-            return;
-        };
         let Some(fs) = self.fs.upgrade() else {
             return;
         };
-        let length = content.length.load(AtomicOrdering::Acquire);
-        fs.used_bytes.fetch_sub(length, AtomicOrdering::AcqRel);
+        fs.used_inodes.fetch_sub(1, AtomicOrdering::AcqRel);
+        if let NodeContent::File(content) = &self.content {
+            let length = content.length.load(AtomicOrdering::Acquire);
+            fs.used_bytes.fetch_sub(length, AtomicOrdering::AcqRel);
+        }
     }
 }
 
@@ -515,6 +545,24 @@ impl InodeRef {
             node_type,
             cookie,
         }
+    }
+
+    fn new_hard_link(fs: Arc<MemoryFs>, inode: &Inode, cookie: u64) -> VfsResult<Self> {
+        let mut metadata = inode.metadata.lock_irqsave();
+        if metadata.node_type == NodeType::Directory {
+            return Err(VfsError::OperationNotPermitted);
+        }
+        if metadata.nlink == 0 {
+            return Err(VfsError::NotFound);
+        }
+        fs.reserve_inode()?;
+        metadata.nlink += 1;
+        Ok(Self {
+            fs,
+            ino: inode.ino,
+            node_type: metadata.node_type,
+            cookie,
+        })
     }
 
     fn get(&self) -> Arc<Inode> {
@@ -771,7 +819,7 @@ impl DirNodeOps for MemoryNode {
             uid,
             gid,
             TMPFS_NESTED_DIR_ENTRIES_SUBCLASS,
-        );
+        )?;
         let cookie = dir.next_cookie.fetch_add(1, AtomicOrdering::Relaxed);
         entries.insert(
             name.into(),
@@ -797,7 +845,6 @@ impl DirNodeOps for MemoryNode {
                 return Err(VfsError::AlreadyExists);
             }
         }
-        self.fs.resize_usage(0, target_len)?;
         let inode = Inode::new(
             &self.fs,
             Some(self.inode.ino),
@@ -806,7 +853,11 @@ impl DirNodeOps for MemoryNode {
             uid,
             gid,
             TMPFS_NESTED_DIR_ENTRIES_SUBCLASS,
-        );
+        )?;
+        if let Err(error) = self.fs.resize_usage(0, target_len) {
+            release_inode(&self.fs, &inode, 0);
+            return Err(error);
+        }
         let NodeContent::File(file) = &inode.content else {
             self.fs
                 .used_bytes
@@ -831,9 +882,6 @@ impl DirNodeOps for MemoryNode {
         if entries.contains_key(name) {
             drop(entries);
             drop(entry);
-            self.fs
-                .used_bytes
-                .fetch_sub(target_len, AtomicOrdering::AcqRel);
             release_inode(&self.fs, &inode, 0);
             return Err(VfsError::AlreadyExists);
         }
@@ -850,6 +898,9 @@ impl DirNodeOps for MemoryNode {
         let mut entries = dir.entries.lock_irqsave();
 
         let target = target.downcast::<Self>()?;
+        if !Arc::ptr_eq(&self.fs, &target.fs) {
+            return Err(VfsError::CrossesDevices);
+        }
 
         if entries.contains_key(name) {
             return Err(VfsError::AlreadyExists);
@@ -857,10 +908,8 @@ impl DirNodeOps for MemoryNode {
         let inode = target.inode.clone();
         let node_type = inode.metadata.lock_irqsave().node_type;
         let cookie = dir.next_cookie.fetch_add(1, AtomicOrdering::Relaxed);
-        entries.insert(
-            name.into(),
-            InodeRef::new(self.fs.clone(), inode.ino, node_type, cookie),
-        );
+        let link = InodeRef::new_hard_link(self.fs.clone(), &inode, cookie)?;
+        entries.insert(name.into(), link);
         self.new_entry(name, node_type, inode)
     }
 
@@ -918,23 +967,16 @@ impl DirNodeOps for MemoryNode {
             }
         }
 
-        let src_entry = {
+        let mut src_entry = {
             let mut entries = self.inode.as_dir()?.entries.lock_irqsave();
             entries.remove(src_name).ok_or(VfsError::NotFound)?
         };
         let dst_dir = dst_node.inode.as_dir()?;
-        let cookie = dst_dir.next_cookie.fetch_add(1, AtomicOrdering::Relaxed);
-        let moved_entry = InodeRef::new(
-            src_entry.fs.clone(),
-            src_entry.ino,
-            src_entry.node_type,
-            cookie,
-        );
+        src_entry.cookie = dst_dir.next_cookie.fetch_add(1, AtomicOrdering::Relaxed);
         let overwritten = {
             let mut entries = dst_dir.entries.lock_irqsave();
-            entries.insert(dst_name.into(), moved_entry)
+            entries.insert(dst_name.into(), src_entry)
         };
-        drop(src_entry);
         if let Some(entry) = overwritten {
             Self::clear_dir_entries(&entry.get());
             drop(entry);

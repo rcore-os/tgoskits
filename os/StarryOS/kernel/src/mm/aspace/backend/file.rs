@@ -1302,12 +1302,14 @@ fn independent_file_backends_share_page_object_for_test() -> bool {
     use super::super::{AddressSpaceId, MappingSlot, PageOrder};
 
     let (filesystem, memory_fs) = crate::pseudofs::MemoryFs::new_with_handle();
-    let entry = memory_fs.create_anonymous_file(
-        "file-page-object-domain",
-        NodePermission::from_bits_truncate(0o600),
-        0,
-        0,
-    );
+    let entry = memory_fs
+        .create_anonymous_file(
+            "file-page-object-domain",
+            NodePermission::from_bits_truncate(0o600),
+            0,
+            0,
+        )
+        .unwrap();
     let cache =
         CachedFile::get_or_create(Location::new(Mountpoint::new_root(&filesystem), entry)).unwrap();
     cache.write_at(&[0x41; PAGE_SIZE_4K][..], 0).unwrap();
@@ -1382,12 +1384,14 @@ fn evicting_file_page_rejects_publication_as_retry_for_test() -> bool {
     use axfs_ng_vfs::{Location, Mountpoint, NodePermission};
 
     let (filesystem, memory_fs) = crate::pseudofs::MemoryFs::new_with_handle();
-    let entry = memory_fs.create_anonymous_file(
-        "file-page-eviction-retry",
-        NodePermission::from_bits_truncate(0o600),
-        0,
-        0,
-    );
+    let entry = memory_fs
+        .create_anonymous_file(
+            "file-page-eviction-retry",
+            NodePermission::from_bits_truncate(0o600),
+            0,
+            0,
+        )
+        .unwrap();
     let cache =
         CachedFile::get_or_create(Location::new(Mountpoint::new_root(&filesystem), entry)).unwrap();
     let operation = MappingOperation::new_file(

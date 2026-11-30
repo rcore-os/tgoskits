@@ -81,7 +81,7 @@ pub fn sys_memfd_create(
         axfs_ng_vfs::NodePermission::from_bits_truncate(mode),
         cred.fsuid,
         cred.fsgid,
-    );
+    )?;
     let loc = axfs_ng_vfs::Location::new(mountpoint, entry);
 
     // Like Linux alloc_file_pseudo(), the initial anonymous file does not
