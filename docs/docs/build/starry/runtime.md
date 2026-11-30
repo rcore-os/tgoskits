@@ -9,16 +9,15 @@ StarryOS 的 `qemu`、`uboot`、`board` 都先构建内核 ELF 并生成 AXBT si
 
 ## 1. QEMU 启动
 
-QEMU 路径在内核 ELF 构建后补根文件系统和显式 SMP；启动 TOML 本身仍拥有 machine、UEFI 和设备参数。下图对应 `starry/rootfs.rs` 与 `run_qemu_artifact()` 的调用顺序。
+QEMU 路径先读取启动 TOML、解析根盘并更新 QEMU 参数，再由 `run_qemu_artifact()` 构建内核 ELF。默认根盘由 `qemu()` 在读取 TOML 后准备，显式根盘由 `qemu_with_explicit_rootfs()` 在读取 TOML 前解析与准备。显式指定 initramfs 且未接根盘时，可以从内存根启动。
 
 ```mermaid
 flowchart TD
     A["starry qemu"] --> B["解析请求 / Build Config"]
-    B --> C["准备选中的 rootfs"]
-    C --> D["读取 QEMU TOML"]
-    D --> E["替换 rootfs drive，注入 --smp"]
-    E --> F["构建 ELF + AXBT map / 可选 uImage"]
-    F --> G["run_qemu"]
+    B --> C["读取 QEMU TOML，按需准备根盘"]
+    C --> D["按需更新根盘参数，应用显式 --smp"]
+    D --> E["构建 ELF + AXBT map"]
+    E --> F["准备启动载荷并运行 QEMU"]
 ```
 
 未给出 `--qemu-config` 时，默认路径为：
