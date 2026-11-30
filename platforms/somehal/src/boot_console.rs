@@ -3,6 +3,7 @@ use rdrive::{DeviceId, Fdt, probe::acpi::AcpiResourceAddress};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConsoleSpec {
     HardwareSerial(usize),
+    Serial8250(usize),
     RockchipFiq(usize),
     AcpiSerial(Option<AcpiResourceAddress>),
     VirtualTty,
@@ -52,6 +53,12 @@ fn device_id_from_bootargs_with(
             ConsoleSpec::HardwareSerial(index) => {
                 last_hardware_device = Some(serial_device_id(index));
             }
+            ConsoleSpec::Serial8250(index) => {
+                last_hardware_device =
+                    Some(serial_device_id(index).or_else(|| {
+                        legacy_pc_serial_address(index).and_then(&acpi_address_device_id)
+                    }));
+            }
             ConsoleSpec::RockchipFiq(index) => {
                 last_hardware_device = Some(rockchip_fiq_device_id(index));
             }
@@ -93,9 +100,18 @@ fn parse_console_spec(spec: &str) -> Option<ConsoleSpec> {
     }
 
     parse_number_suffix(name, "ttyS")
-        .or_else(|| parse_number_suffix(name, "ttyAMA"))
-        .map(ConsoleSpec::HardwareSerial)
+        .map(ConsoleSpec::Serial8250)
+        .or_else(|| parse_number_suffix(name, "ttyAMA").map(ConsoleSpec::HardwareSerial))
         .or_else(|| parse_number_suffix(name, "ttyFIQ").map(ConsoleSpec::RockchipFiq))
+}
+
+fn legacy_pc_serial_address(index: usize) -> Option<AcpiResourceAddress> {
+    if !cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
+        return None;
+    }
+    // The x86 8250 driver's legacy ttyS slots have fixed ISA I/O addresses.
+    const PORTS: [u64; 4] = [0x3f8, 0x2f8, 0x3e8, 0x2e8];
+    PORTS.get(index).copied().map(AcpiResourceAddress::io)
 }
 
 fn parse_acpi_serial_address(spec: &str) -> Option<AcpiResourceAddress> {
@@ -209,7 +225,7 @@ mod tests {
         assert_eq!(
             specs,
             alloc::vec![
-                ConsoleSpec::HardwareSerial(2),
+                ConsoleSpec::Serial8250(2),
                 ConsoleSpec::VirtualTty,
                 ConsoleSpec::HardwareSerial(3),
             ]
@@ -220,7 +236,7 @@ mod tests {
     fn parses_supported_serial_console_names() {
         assert_eq!(
             parse_console_spec("ttyS0,115200n8"),
-            Some(ConsoleSpec::HardwareSerial(0))
+            Some(ConsoleSpec::Serial8250(0))
         );
         assert_eq!(
             parse_console_spec("ttyAMA1"),
@@ -341,6 +357,29 @@ mod tests {
         assert_eq!(
             device_id_from_serial_index_with(2, |_| None, || Some(spcr_device)),
             None
+        );
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn explicit_legacy_pc_console_uses_its_registered_io_slot() {
+        let com2 = DeviceId::from(42);
+        let resolve = |console| {
+            device_id_from_bootargs_with(
+                Some(console),
+                |_| None,
+                |_| None,
+                |address| (address == AcpiResourceAddress::io(0x2f8)).then_some(com2),
+            )
+        };
+        assert_eq!(resolve("console=ttyS1"), Ok(com2));
+        assert_eq!(
+            resolve("console=ttyS0"),
+            Err(ConsoleDeviceIdError::DeviceNotFound)
+        );
+        assert_eq!(
+            resolve("console=ttyAMA1"),
+            Err(ConsoleDeviceIdError::DeviceNotFound)
         );
     }
 
