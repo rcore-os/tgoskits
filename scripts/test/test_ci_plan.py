@@ -390,6 +390,26 @@ command = "cargo xtask clippy --all"
                     "--board orangepi-5-plus-linux,orangepi-5-plus-starry",
                     commands,
                 )
+                merged = next(
+                    row
+                    for row in axvisor_rows
+                    if row["id"] == "test-axvisor-aarch64-qemu-http-ivshmem"
+                )
+                self.assertEqual(merged["name"], "QEMU aarch64 · HTTP + ivshmem")
+                self.assertEqual(
+                    selected_test_cases(merged["command"]),
+                    {
+                        "qemu/aarch64/http-control-plane",
+                        "qemu/aarch64/ivshmem-mesh",
+                        "qemu/aarch64/ivshmem-mix",
+                    },
+                )
+                self.assertTrue(
+                    {
+                        "test-axvisor-aarch64-qemu-http-control-plane-browser-console-ivc",
+                        "test-axvisor-aarch64-qemu-ivshmem-mix",
+                    }.isdisjoint(row["id"] for row in axvisor_rows)
+                )
                 active_commands = "\n".join(
                     line for line in commands.splitlines()
                     if not line.lstrip().startswith("#")
@@ -815,6 +835,31 @@ command = "cargo xtask clippy --all"
         self.assertEqual(
             plan["starry_matrix"]["include"][0]["command"],
             "cargo xtask starry test qemu --arch aarch64 --test-case qemu/system",
+        )
+
+    def test_ivshmem_mix_fixture_change_selects_leaf_case(self) -> None:
+        path = "test-suit/axvisor/qemu/aarch64/ivshmem-mix/tests/ivshmem-mix.toml"
+        impact = ci_impact.analyze_changed_paths(
+            ci_plan.WORKSPACE_ROOT,
+            [Path(path)],
+            {},
+        )
+        self.assertTrue(impact.exclusive)
+        self.assertEqual(impact.test_suite_paths, (path,))
+
+        plan = ci_plan.build_main_plan(ci_plan.replace(self.upstream, impact=impact))
+        rows = plan["axvisor_matrix"]["include"]
+
+        self.assertEqual(len(rows), 1)
+        self.assertFalse(plan["static_required"])
+        self.assertEqual(
+            rows[0]["template_id"],
+            "test-axvisor-aarch64-qemu-http-ivshmem",
+        )
+        self.assertEqual(
+            rows[0]["command"],
+            "cargo xtask axvisor test qemu --arch aarch64 "
+            "--test-case qemu/aarch64/ivshmem-mix/ivshmem-mix",
         )
 
     def test_pure_board_suite_change_runs_only_the_exact_board_case(self) -> None:
@@ -1952,60 +1997,83 @@ node_version = "latest"
                 )
 
     def test_ci_owned_app_inputs_route_to_registered_qemu_case(self) -> None:
-        scenarios = (
-            ("apps/arceos/ivc_publisher/src/main.rs", {"qemu/aarch64/ivshmem-mesh"}),
-            ("apps/arceos/ivc_subscriber/src/main.rs", {"qemu/aarch64/ivshmem-mesh"}),
-            (
-                "apps/arceos/ivshmem-pci/src/main.rs",
-                {"qemu/aarch64/ivshmem-mesh"},
-            ),
-            (
-                "apps/linux/ivshmem/suite/main.c",
-                {"qemu/aarch64/ivshmem-mesh"},
-            ),
-            (
-                "virtualization/axivc/src/message/receiver.rs",
-                {"qemu/aarch64/ivshmem-mesh"},
-            ),
-        )
-        for path, expected_cases in scenarios:
-            with self.subTest(path=path):
-                impact = ci_impact.analyze_changed_paths(
-                    ci_plan.WORKSPACE_ROOT, [Path(path)], {}
-                )
-                self.assertFalse(impact.full)
-                self.assertEqual(impact.input_selections, ("axvisor:qemu:aarch64",))
-                self.assertNotIn(path, impact.ignored_apps)
-                rows = ci_plan.build_main_plan(
-                    ci_plan.replace(self.upstream, impact=impact)
-                )["axvisor_matrix"]["include"]
-                check = next(
-                    row
-                    for row in rows
-                    if row["id"]
-                    == "test-axvisor-aarch64-qemu-http-control-plane-browser-console-ivc"
-                )
-                selected_cases = selected_test_cases(check["command"])
-                self.assertTrue(expected_cases.issubset(selected_cases))
-
-    def test_starry_ivshmem_adapter_routes_to_standard_starry_qemu(self) -> None:
-        path = "os/StarryOS/kernel/src/pseudofs/dev/axivc_ivshmem.rs"
+        path = "apps/common/ivc/include/ivc.h"
         impact = ci_impact.analyze_changed_paths(
             ci_plan.WORKSPACE_ROOT, [Path(path)], {}
         )
+        self.assertFalse(impact.full)
+        self.assertEqual(impact.input_selections, ("axvisor:qemu:aarch64",))
+        self.assertNotIn(path, impact.ignored_apps)
+
+        rows = ci_plan.build_main_plan(
+            ci_plan.replace(self.upstream, impact=impact)
+        )["axvisor_matrix"]["include"]
+        rows_by_id = {row["id"]: row for row in rows}
+        self.assertIn("test-axvisor-aarch64-qemu-http-ivshmem", rows_by_id)
+        self.assertIn(
+            "qemu/aarch64/ivshmem-mix",
+            selected_test_cases(
+                rows_by_id["test-axvisor-aarch64-qemu-http-ivshmem"]["command"]
+            ),
+        )
+
+    def test_starry_ivshmem_adapter_routes_to_starry_and_mix_qemu(self) -> None:
+        path = "os/StarryOS/kernel/src/pseudofs/dev/axivc_ivshmem.rs"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            package_dirs = {
+                "starry-kernel": "os/StarryOS/kernel",
+                "starryos": "os/StarryOS/starryos",
+                "arceos-test-suit": "test-suit/arceos/rust",
+                "axvisor": "os/axvisor",
+            }
+            packages = [
+                {
+                    "id": f"path+file:///{name}#0.1.0",
+                    "name": name,
+                    "manifest_path": str(root / relative / "Cargo.toml"),
+                }
+                for name, relative in package_dirs.items()
+            ]
+            ids = {package["name"]: package["id"] for package in packages}
+            nodes = [
+                {
+                    "id": package["id"],
+                    "deps": (
+                        [{"pkg": ids["starry-kernel"], "dep_kinds": []}]
+                        if package["name"] == "starryos"
+                        else []
+                    ),
+                }
+                for package in packages
+            ]
+            metadata = {
+                "workspace_members": [package["id"] for package in packages],
+                "packages": packages,
+                "resolve": {"nodes": nodes},
+            }
+            impact = ci_impact.analyze_changed_paths(
+                root,
+                [Path(path)],
+                {arch: metadata for arch in ci_impact.ARCH_TARGETS},
+            )
 
         self.assertFalse(impact.full)
-        self.assertEqual(impact.input_selections, ("starry:qemu:aarch64",))
-        self.assertEqual(impact.targets, ("starry:aarch64",))
+        self.assertEqual(impact.changed_packages, ("starry-kernel",))
+        self.assertEqual(impact.affected_oses, ("starry",))
+        self.assertEqual(impact.input_selections, ("axvisor:qemu:aarch64",))
         self.assertNotIn(path, impact.ignored_apps)
 
         plan = ci_plan.build_main_plan(ci_plan.replace(self.upstream, impact=impact))
         rows = self.assert_unique_ids(main_test_rows(plan))
-        self.assertEqual(
-            plan["axvisor_matrix"]["include"],
-            [],
-        )
         self.assertIn("test-starry-aarch64-qemu", rows)
+        self.assertIn("test-axvisor-aarch64-qemu-http-ivshmem", rows)
+        self.assertIn(
+            "qemu/aarch64/ivshmem-mix",
+            selected_test_cases(
+                rows["test-axvisor-aarch64-qemu-http-ivshmem"]["command"]
+            ),
+        )
 
     def assert_unique_ids(
         self, rows: list[dict[str, Any]]

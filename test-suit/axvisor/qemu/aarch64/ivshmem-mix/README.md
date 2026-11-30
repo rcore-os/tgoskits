@@ -43,39 +43,41 @@ README 中的 `N` 在实际检查里分别展开为 0、1、2 和 3。PASS 之�
 
 ## 2. 资产准备
 
-`guest-builds.toml` 的 `host_prepare` 在 AxVisor 宿主构建前调用
-`prepare-assets.sh`。脚本从当前 checkout 构建 StarryOS、Zephyr、Linux 用户态、
-`liblinux_ivc.a` 和匹配 KDIR 的 `ivshmem.ko`，然后生成两个客户机 initramfs 和
-三个动态客户机配置。ArceOS 客户机继续由 `arceos_build_configs` 单独构建。
+ArceOS peer 继续由 `guest-builds.toml` 的 `arceos_build_configs` 从当前 checkout
+构建。Linux、StarryOS 和 Zephyr 客户机从 tgosimages 发布、名为 `qemu-aarch64`
+的既有 managed image bundle 根下的 `ivshmem-mix/` 子树启动。axbuild 读取
+checked-in VM 配置中的
+`${workspace}/target/axbuild/images/qemu-aarch64/ivshmem-mix/` 路径后自动拉取并
+校验 bundle，不再执行仓库内 `host_prepare`。
 
 ### 2.1 操作输入
 
-所有外部资产都由宿主显式提供。脚本不下载内核或工具链，也不在提交文件中保存开发机
-绝对路径。输入缺失、格式不符或 Linux release 不匹配时，脚本在 QEMU 启动前失败并
-输出具体路径。
+使用包含 `ivshmem-mix/` 子树的 `qemu-aarch64` release 时，普通 CI 和本地运行都
+直接执行：
 
-| 变量 | 用途 |
+```sh
+cargo xtask axvisor test qemu --arch aarch64 \
+  --test-case qemu/aarch64/ivshmem-mix
+```
+
+`.github/ci/checks/axvisor.toml` 的合并 qcs 作业
+`test-axvisor-aarch64-qemu-http-ivshmem` 使用一条 `cargo xtask` 调用依次选择
+HTTP control-plane、`ivshmem-mesh` 和 `ivshmem-mix`，不设置
+`pull_request_command` 或专用准备环境。当前公开 tgosimages v0.0.16 的既有
+`qemu-aarch64` 发布没有 `ivshmem-mix/` 子树。发布方把下列六个 payload 放入归档根
+`ivshmem-mix/{linux,starry,zephyr}/` 后，升级已有 `qemu-aarch64` 发布条目；不新增
+其他独立 image 名称。发布前可在 ignored 的 `tmp/axbuild/.image.toml` 中把
+`registry` 指向本地预发布 registry，再运行上面的单项 QEMU 命令验证。
+
+`qemu-aarch64` 归档根目录必须包含以下六个文件，路径已写入 checked-in VM 配置：
+
+| 路径 | 消费者 |
 | --- | --- |
-| `AXBUILD_TARGET_DIR` | 任务工具提供的构建产物根目录 |
-| `AXVISOR_IVC_LINUX_KDIR` | 已配置的 arm64 Linux 构建树，需包含 `.config`、`Module.symvers` 和 `include/config/kernel.release` |
-| `AXVISOR_IVC_LINUX_IMAGE` | 与 KDIR 对应的 arm64 `Image` |
-| `AXVISOR_IVC_LINUX_RELEASE` | 预期 kernel release；必须与 KDIR 中的 release 完全一致 |
-| `AXVISOR_IVC_LINUX_CROSS_COMPILE` | Linux 外部模块编译器前缀 |
-| `AXVISOR_IVC_BUSYBOX` | Linux initramfs 使用的 AArch64 BusyBox |
-| `AXVISOR_IVC_MUSL_LOADER` | 可选 musl loader；仅 BusyBox 动态链接时必需 |
-| `AXVISOR_IVC_MUSL_CC` | AArch64 musl C 编译器 |
-| `AXVISOR_IVC_MUSL_AR` | AArch64 musl 归档工具 |
-| `ZEPHYR_BASE` | 已准备的 Zephyr 源码树 |
-| `AXVISOR_IVC_ZEPHYR_CROSS_COMPILE` | 已校验的 Zephyr 交叉编译器前缀 |
+| `ivshmem-mix/linux/Image`、`ivshmem-mix/linux/initramfs.cpio.gz` | Linux peer |
+| `ivshmem-mix/starry/starryos.bin`、`ivshmem-mix/starry/initramfs.cpio.gz` | StarryOS peer |
+| `ivshmem-mix/zephyr/zephyr.bin`、`ivshmem-mix/zephyr/zephyr-runtime.dtb` | Zephyr peer |
 
-Linux KDIR 必须启用 `CONFIG_ARM64`、`CONFIG_MODULES`、`CONFIG_PCI`、
-`CONFIG_PCI_HOST_GENERIC`、`CONFIG_PCI_MSI` 和 `CONFIG_DEVTMPFS`。脚本还要求
-`cmake`、`ninja`、`west`、`dtc`、`fdtget`、`fdtput`、`readelf` 和 `make`；当
-`west` launcher 是 Python 脚本时，还要求 `python3`。
-
-Zephyr 构建不消费 `ZEPHYR_SDK_INSTALL_DIR`。即使调用环境已设置该变量，脚本也会在
-Zephyr 子 shell 中显式 `unset`，避免 `FindZephyr-sdk` 在缺少 SDK CMake package
-metadata 的工具链目录上执行 package lookup。
+Zephyr 的固定加载地址是 `0x4000_0000`，入口地址是 `0x4000c4cc`。
 
 ### 2.2 Rust 与 StarryOS 客户机
 
@@ -84,16 +86,17 @@ ArceOS 复用保留的 `../ivshmem-mesh/guest-build.toml`，仍构建独立的
 `axvisor.ivc_case=arceos-ivshmem-mix` 选择，四 peer 超时和交换检查位于 ArceOS mesh
 实现中。
 
-StarryOS 使用本目录的 `guest-build.toml` 从当前源码构建，启用
-`starry-kernel/axivc-ivshmem` 和 `ax-driver/serial`。脚本再用同一份
-`client/pairwise.c` 与 `starry_axivc.c` 生成静态 `/init`，并打包为独立 gzip
-initramfs。
+StarryOS 内核和 initramfs 来自 `qemu-aarch64` 的 `ivshmem-mix/` 子树。生产方使用
+本目录的源码启用
+`starry-kernel/axivc-ivshmem` 和 `ax-driver/serial`，再用同一份
+`client/pairwise.c` 与 `starry_axivc.c` 生成静态 `/init`。修改这些源码后必须在
+tgosimages 重新生成 bundle；TGOSKits 当前运行仍使用已发布资产。
 
 ### 2.3 Zephyr 构建与设备树
 
-Zephyr 客户机从 `client/CMakeLists.txt` 构建。源码覆盖 qemu_cortex_a53 的 PCI
-窗口和 GICv3 ITS 配置，同时删除 stock e1000 function child，避免无 INTx 映射的
-设备继续要求 `interrupt-map` entry。
+Zephyr 客户机由 tgosimages 使用本目录 `client/CMakeLists.txt` 构建。源码覆盖
+qemu_cortex_a53 的 PCI 窗口和 GICv3 ITS 配置，同时删除 stock e1000 function
+child，避免无 INTx 映射的设备继续要求 `interrupt-map` entry。
 
 ```mermaid
 flowchart TD
@@ -105,70 +108,53 @@ flowchart TD
     F --> G[设置 stdout-path 为 PL011 节点]
 ```
 
-overlay 修改 `&pcie` 的 `reg` 不会重命名 Devicetree 节点，因此脚本优先删除 stock
+overlay 修改 `&pcie` 的 `reg` 不会重命名 Devicetree 节点，因此生产脚本优先删除 stock
 路径 `/soc/pcie@4010000000`，同时保留对地址派生路径的兼容检查。物理 UART 节点名
 是 `/soc/uart@9000000`，不是 `serial@9000000`。
 
 Zephyr 的 `/chosen/zephyr,*` 属性描述编译期软件选择，不是 AxVisor 运行期固件引用。
-脚本使用 `fdtget -p` 枚举实际属性，删除全部 `zephyr,*` 项，同时保留 GICv3、ITS、
+生产脚本使用 `fdtget -p` 枚举实际属性，删除全部 `zephyr,*` 项，同时保留 GICv3、ITS、
 UART、memory、flash 等物理节点。随后脚本把标准 `/chosen/stdout-path` 设置为
 `/soc/uart@9000000`，使 AxVisor 从已验证的 PL011 节点建立 guest console。
 
 ### 2.4 Linux 客户机
 
-Linux 路径把内核、模块和用户态绑定在同一组输入上。脚本先检查
-`include/config/kernel.release` 与 `AXVISOR_IVC_LINUX_RELEASE`，再使用 KDIR
-构建 `apps/linux/ivshmem/bar2-wb`。生成的设备节点名为
-`/dev/tgos-ivshmem-<BDF>`，并使用 Normal Inner Shareable Write-Back BAR2 映射。
+`ivshmem-mix/linux` payload 把内核、匹配模块和用户态绑定在同一次生产构建中。设备
+节点名为 `/dev/tgos-ivshmem-<BDF>`，并使用 Normal Inner Shareable Write-Back BAR2
+映射。
 
-Linux initramfs 包含 BusyBox、可选 musl loader、`ivshmem.ko` 和静态
-`ivshmem-pairwise-linux`。`linux-init.sh` 在加载模块前比较启动内核的 `uname -r`
-与 KDIR release，避免把不匹配的 module 加载进 guest。
+Linux initramfs 包含 BusyBox、`ivshmem.ko` 和静态 `ivshmem-pairwise-linux`。
+`linux-init.sh` 在加载模块前比较启动内核的 `uname -r` 与 payload 中的内核 release，
+避免把不匹配的 module 加载进 guest。
 
 ## 3. 本地运行
 
-本地执行前准备宿主资产，并通过环境变量传入。以下路径均为调用方提供的占位路径，不能
-替换为提交文件中的固定开发机目录。
+正常入口会从 registry 自动准备 `qemu-aarch64` bundle：
 
 ```sh
-prepared=/path/to/prepared-inputs
-export AXVISOR_IVC_LINUX_KDIR="$prepared/linux-kdir"
-export AXVISOR_IVC_LINUX_IMAGE="$prepared/linux/Image"
-export AXVISOR_IVC_LINUX_RELEASE=your-kdir-release
-export AXVISOR_IVC_LINUX_CROSS_COMPILE=/path/to/aarch64-linux-gnu-
-export AXVISOR_IVC_BUSYBOX="$prepared/busybox"
-# 仅动态链接 BusyBox 时设置。
-# export AXVISOR_IVC_MUSL_LOADER="$prepared/ld-musl-aarch64.so.1"
-export AXVISOR_IVC_MUSL_CC=/path/to/aarch64-linux-musl-gcc
-export AXVISOR_IVC_MUSL_AR=/path/to/aarch64-linux-musl-ar
-export ZEPHYR_BASE=/path/to/zephyrproject/zephyr
-export AXVISOR_IVC_ZEPHYR_CROSS_COMPILE=/path/to/zephyr-sdk/bin/aarch64-zephyr-elf-
-export PATH="/path/to/host-tools:/path/to/musl-bin:$PATH"
-
 cargo xtask axvisor test qemu --arch aarch64 \
   --test-case qemu/aarch64/ivshmem-mix
 ```
 
-当前 `host-initramfs.toml` 通过工作区相对路径引用生成的 Zephyr 和 Linux 客户机
-配置，因此任务运行器应使用常规工作区 `target` 目录。若改为外部
-`CARGO_TARGET_DIR`，需要同步修改该配置或增加对应的生成配置入口。
+本地验证尚未发布的 `qemu-aarch64` 条目升级时，按
+[镜像管理](../../../../../docs/docs/build/image.md) 的 registry 配置方式覆盖
+`tmp/axbuild/.image.toml`。VM 配置固定引用工作区 `target` 路径，因此
+`CARGO_TARGET_DIR` 必须与 workspace 的 `target` 保持一致。
 
 ## 4. 产物与检查
 
-准备脚本在 `target/axbuild/axvisor/qemu/aarch64/ivshmem-mix/` 下生成 QEMU 运行所需
-的全部客户机资产。生成过程中先写入脚本私有临时目录，成功后再安装到最终位置。
+axbuild 将 bundle 解压到 `target/axbuild/images/qemu-aarch64/`；本用例读取其中的
+`ivshmem-mix/` 子树。
 
-### 4.1 生成产物
+### 4.1 bundle 产物
 
-产物同时包含客户机镜像、配置和诊断信息，便于主机从失败日志追溯到具体源码输入。
+升级后的 `qemu-aarch64` 归档除原有 payload 外，还在 `ivshmem-mix/` 子树包含：
 
-- `configs/peer-1-zephyr.toml` 和 `configs/peer-3-linux.toml`；
-- Zephyr ELF、binary、`zephyr-runtime.dtb`；
-- StarryOS 与 Linux gzip initramfs；
-- 匹配 KDIR 的 `ivshmem.ko`；
-- `prepare-manifest.txt`，记录 Linux release、Image 和 BusyBox 摘要。
+- Linux `Image` 与包含匹配 `ivshmem.ko` 的 initramfs；
+- StarryOS kernel 与 initramfs；
+- Zephyr binary 与 runtime DTB。
 
-`zephyr-runtime.dtb` 是实际提交给 AxVisor 的模板。脚本在其上完成 stock PCI host
+`zephyr-runtime.dtb` 是实际提交给 AxVisor 的模板。生产方在其上完成 stock PCI host
 删除、`zephyr,*` chosen 属性清理和 `stdout-path` 设置，不会修改 Zephyr ELF 或
 Zephyr 编译期设备树。
 
@@ -192,7 +178,7 @@ passive shell step。全局失败规则仍包含 `IVSHMEM_PAIRWISE_FAIL`。
 
 本用例维护的是四类客户机同时使用公共 IVC ABI 和同一 message-lane profile 的真实
 装配。修改客户机构建方式、BAR2 几何或 console 检查步骤时，必须保持四端 peer 身份、
-KDIR/module 配对和 DTB 转换顺序一致。
+Linux kernel/module 配对和 DTB 转换顺序一致。
 
 ### 5.1 配置同步
 
@@ -203,7 +189,7 @@ KDIR/module 配对和 DTB 转换顺序一致。
 
 ### 5.2 已知边界
 
-本用例假设四台客户机在同一 link 生命周期内启动并完成交换。Linux KDIR 与 Image
-虽然经过 release 比对，仍不能替代真实 module load 和运行日志检查。Zephyr 的
+本用例假设四台客户机在同一 link 生命周期内启动并完成交换。Linux kernel 与 module
+虽然在同一 bundle 中生成，仍不能替代真实 module load 和运行日志检查。Zephyr 的
 runtime DTB 清理只适用于 qemu_cortex_a53 的 AxVisor 虚拟设备布局；其他板卡必须从
 对应最终 guest FDT 重新确认 UART、PCI 和 ITS 节点。

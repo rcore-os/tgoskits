@@ -6,11 +6,11 @@ cpu_num = 1
 phys_cpu_ids = [0x100]
 
 [kernel]
-entry_point = 0x4000_100c
+entry_point = 0x4000_0000
 kernel_load_addr = 0x4000_0000
-kernel_path = "/guest/zephyr/orangepi-5-plus"
-dtb_path = "/guest/zephyr/orangepi-5-plus.dtb"
-# DTB GPA is selected automatically from the prepared guest memory layout.
+kernel_path = "/guest/ivshmem/ballpick/zephyr/zephyr.bin"
+dtb_path = "/guest/ivshmem/ballpick/zephyr/zephyr.dtb"
+dtb_load_addr = 0x4700_0000
 
 memory_regions = [
   [0x4000_0000, 0x0800_0000, 0x7, 0],
@@ -21,8 +21,15 @@ passthrough = [{ path = "/serial@feb90000" }]
 disabled = []
 
 [[devices.virtual]]
-id = "robot-ivc"
-model = "ivc-channel"
+id = "ivc0"
+model = "ivshmem-pci"
+link_id = 9
+peer_id = 2
+max_peers = 3
+common_size = 0
+output_size = 0x18000
+message_lanes = true
+bar2_cache = "write-back"
 
 # Match the unified AKA shell's compiled PL011 virtual console.
 [[devices.virtual]]

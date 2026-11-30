@@ -7,10 +7,10 @@ phys_cpu_ids = [2]
 
 [kernel]
 entry_point = 0x8020_0000
-kernel_path = "${workspace}/target/aarch64-unknown-none-softfloat/release/starryos.bin"
+kernel_path = "${workspace}/target/axbuild/images/qemu-aarch64/ivshmem-mix/starry/starryos.bin"
 kernel_load_addr = 0x8020_0000
 dtb_load_addr = 0x8000_0000
-ramdisk_path = "${workspace}/target/axbuild/axvisor/qemu/aarch64/ivshmem-mix/initramfs-starry-aarch64.cpio.gz"
+ramdisk_path = "${workspace}/target/axbuild/images/qemu-aarch64/ivshmem-mix/starry/initramfs.cpio.gz"
 ramdisk_load_addr = 0x8400_0000
 cmdline = "loglevel=7 rdinit=/init"
 memory_regions = [

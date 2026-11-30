@@ -297,28 +297,27 @@ inline path 仍物理复制到发送方 owner ring，生命周期跟随 ring slo
 
 ### 4.1 tgosimages
 
-[tgosimages](https://github.com/rcore-os/tgosimages) 的同源 builder `scripts/apps/ivc-rk3588.sh` 从同一 TGOSKits checkout 构建 Starry 静态应用、Zephyr module/samples 和 Starry kernel。Starry 应用通过现有 app Makefile 生成或连接自己的设备实现，Zephyr firmware 通过 native module 链接 `ivc_zephyr.c` 和 Rust adapter；一个 guest 镜像只携带对应实现。builder 生成 `artifact-manifest.toml`，记录 TGOSKits/tgosimages provenance、dirty state、benchmark iterations、Zephyr `entry_point`/`kernel_load_addr`，并生成 `SHA256SUMS`。
+[tgosimages](https://github.com/rcore-os/tgosimages) 的板卡镜像入口 [`scripts/apps/ivshmem-board-artifacts.sh`](https://github.com/rcore-os/tgosimages/blob/main/scripts/apps/ivshmem-board-artifacts.sh) 从指定的 TGOSKits Git ref 构建 BallPick functional 和 canonical benchmark 的配套 guest 镜像。Starry 应用通过现有 app Makefile 生成或连接自己的设备实现，Zephyr firmware 通过 native module 链接 `ivc_zephyr.c` 和 Rust adapter；一个 guest 镜像只携带对应实现。BallPick client、`guest-init.c`、`guest-job.sh`、`linux-init.sh` 和 benchmark `guest-init.c` 继续保存在 TGOSKits，builder 必须从包含这些源码的 Git ref 检出。
 
-阶段目录继续提供 `guest/starry/orangepi-5-plus`、`guest/zephyr/zephyr-ivc-{demo,benchmark}.{bin,elf,dtb,map}`、`usr/bin/ivc-demo` 和 `usr/bin/ivc-starry-bench`。新的 `scripts/apps/aka-rk3588-zephyr.sh` wrapper 已使用新的 AKA source 在本地构建通过，但配套归档尚未发布，因此构建成功不能替代可复现的发布产物。
+归档目录提供 `guest/ivshmem/ballpick/{linux,starry,zephyr}` 和 `guest/ivshmem/benchmark/{starry,zephyr}`。操作者将归档中的 `guest/.` 手动复制到板卡根文件系统 `/guest/`，再由板卡 `root=/dev/mmcblk0p2 ... rootfstype=ext4` 的宿主启动使这些路径对 AxVisor 可见。TGOSKits 执行机不需要 tgosimages checkout、交叉工具链或 shell `host_prepare`。
 
 外部 AKA 的上游是 [`bullhh/aka-rk3588` 的 `dual` 分支](https://github.com/bullhh/aka-rk3588/tree/dual)。其公开 [`f2554db`](https://github.com/bullhh/aka-rk3588/commit/f2554db4105f0f0499a11106d7dd318a159ee58f) 仍使用旧 `ivc-sdk` 接口；本地补丁将 Linux 改为链接 `liblinux_ivc.a`、StarryOS 改为 `/dev/axivc0`、Zephyr 改为使用 TGOSKits 的 `apps/zephyr/ivshmem`。该补丁尚未成为公开 AKA 产物；旧版本配置仍依赖旧接口，待迁移完成后删除，最终只保留 ivshmem。若 AKA/SDK 包装仍包含 `linux_ivc.h` 或调用 `linux_ivc_*`，迁移时同步改为公共 `ivc.h` 和 `ivc_*`，并按目标重新链接；这是一项应用源级迁移，不改变既有二进制、内核 ABI 或 Message V1 wire。
 
 ### 4.2 原生板卡用例
 
-主工作树中的 [`ivshmem-benchmark`](../../benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/README.md#L1) 使用真实 Zephyr producer 和 StarryOS consumer。两台客户机从 AxVisor host initramfs 启动，不写入板卡持久根文件系统；[`prepare-assets.sh`](../../benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/prepare-assets.sh#L35) 接受已 staging 的 tgosimages 输出，校验 `SHA256SUMS`，并从同一份 Zephyr ELF 取得 `entry_point` 与 `kernel_load_addr`。
+主工作树中的 [`ivshmem-benchmark`](../../benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/README.md#L1) 使用真实 Zephyr producer 和 StarryOS consumer。两台客户机从板卡根文件系统的 `/guest/ivshmem/benchmark` 启动；checked-in [`guest-starry.toml`](../../benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/guest-starry.toml#L1) 和 [`guest-zephyr.toml`](../../benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/guest-zephyr.toml#L1) 直接参与宿主构建，不再由本地 `prepare-assets.sh` 生成。
 
-获得同一批 tgosimages 产物后，从仓库根目录运行以下入口：
+在 tgosimages 构建机生成归档并将 `guest/.` 复制到板卡 `/guest/` 后，从 TGOSKits 仓库根目录运行以下入口：
 
 ```sh
-AXIVC_BENCH_ARTIFACT_DIR=/path/to/ivc-stage \
-  cargo xtask axvisor test board \
+cargo xtask axvisor test board \
   --board orangepi-5-plus-ivshmem-benchmark \
   --board-type OrangePi-5-Plus
 ```
 
 [`board-orangepi-5-plus-ivshmem-benchmark.toml`](../../benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/board-orangepi-5-plus-ivshmem-benchmark.toml#L1) 先等待 Zephyr 输出 producer 成功标记，再切到 StarryOS 等待完整的四档统计。该用例暂不进入 CI selector，因为它依赖的 tgosimages builder 和 artifact 变更尚未形成公开配套发布。
 
-该 fixture 仍是 `max_peers = 2`、`common_size = 0` 的 pair API 基准，不改成 message lanes。`prepare-assets.sh` 现在默认给 Starry 和 Zephyr 两个 peer 生成 `bar2_cache = "write-back"`，因此现有 prepared pair 优化成为常规路径；`AXIVC_BENCH_BAR2_CACHE=non-cacheable` 只用于显式 NC 比较。两种模式都必须使用同一源码状态中支持所选 profile 的配套 artifact，并在启动时通过 revision/protocol 成对校验；不能只改 host 缓存字段而继续运行不支持对应 transport 的 guest。
+该 fixture 保留 native geometry：`max_peers = 3`、2 个 active peer、`common_size = 0`、message lanes 和 `output_size = 0x01406000`。两份 checked-in guest 配置固定 `bar2_cache = "write-back"`，因此 canonical 板卡入口不使用环境变量选择缓存策略。Starry 使用已验证的 `0x4008_0000` entry/load 和 `0x5000_0000` ramdisk；Zephyr 二进制为 bootable ARM64 Image header，在 `CONFIG_ARM_MMU` 默认配置下 entry/load 均为 `0x4000_0000`，runtime DTB GPA 固定为 `0x4700_0000`。两端必须来自同一源码状态并通过 revision/protocol 成对校验。
 
 ### 4.3 成功信号
 

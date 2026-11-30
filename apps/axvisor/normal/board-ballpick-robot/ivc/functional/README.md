@@ -1,275 +1,222 @@
-# Linux、StarryOS 与 Zephyr IVC 通信
+# Linux、StarryOS 与 Zephyr 功能通信
 
-## 测试用途
+## 1. 功能与拓扑
 
-一次启动三个客户机，分别验证 Linux ↔ Zephyr、Linux ↔ StarryOS、Zephyr ↔ StarryOS 的请求与回复。三条链路保持在同一次 AxVisor 启动中完成。
+本目录验证同一 AxVisor 启动中的 Linux、StarryOS 与 Zephyr 通过原生 ivshmem link 完成请求和回复。三台客户机使用同一个 write-back message-lane profile，各自独占本地 output，并直接连接另外两个 peer。测试只覆盖功能链路、超时取消和 VM reset 后恢复，不承担吞吐或中断时延基准。
 
-IVC（inter-VM communication）是 AxVisor 提供的客户机间通信机制：每个通道由一块双方共享的内存区和通知中断构成，客户机分别以发布者和订阅者端点收发消息。Linux 经 `axvisor` 内核模块的 `/dev/axivc` 使用端点，StarryOS 以普通流式读写访问，Zephyr 使用 `ivc` shell 命令。两端的测试程序都来自 ivc-sdk：Linux 和 StarryOS 运行用户态 `ivc-roundtrip`，Zephyr 的 `ivc` 命令集（`subscriber`、`ivc_demo`、`latency` 等）编译在 orangepi-shell 镜像内。
+### 1.1 客户机与 peer
 
-`ivc` 命令同步等待测试完成才返回 shell，结束时打印 `state=passed/failed/canceled result=...`；默认总超时 30000 毫秒，可用毫秒参数指定，等待期间按 Ctrl+C 主动取消。
+三台 VM 的 ID、CPU 拓扑和名称保持稳定，peer ID 则决定消息目标。Linux 与 StarryOS 使用静态 POSIX 程序 `/usr/bin/ivshmem-roundtrip`，Zephyr 使用 shell 命令 `ivshmem`。shell 提示符是自动流程定位控制台的依据，因此启动脚本和 initramfs 必须保持这些值。
 
-| VM | 客户机             | 本例使用的程序                                 |
-| -- | ------------------ | ---------------------------------------------- |
-| 1  | Linux Ubuntu shell | `/usr/bin/ivc-roundtrip` 和 `axvisor` 模块 |
-| 2  | StarryOS           | `/usr/bin/ivc-roundtrip`                     |
-| 3  | Zephyr shell       | `ivc subscriber`、`ivc ivc_demo`           |
+| VM | 客户机 | peer ID | 交互 shell | 工作负载入口 |
+| --- | --- | ---: | --- | --- |
+| 1 | Linux | 0 | BusyBox `sh`，`root@linux-ivshmem:~#` | `/usr/bin/ivshmem-roundtrip` |
+| 2 | StarryOS | 1 | BusyBox `sh`，`root@starry-ivshmem:~#` | `/usr/bin/ivshmem-roundtrip` |
+| 3 | Zephyr | 2 | Zephyr shell，`zephyr:~$` | `ivshmem` |
 
-每条链路由一端发布通道、另一端订阅，校验5条请求及对应回复。通道由发布者 VM ID 和 key 共同标识，因此 VM1 的 `0x100` 与 VM3 的 `0x100` 是不同通道。
+`configs/linux-smp1.toml`、`configs/starry-smp1.toml` 和 `configs/zephyr-smp1.toml` 都声明 `max_peers = 3`、`common_size = 0`、`output_size = 0x18000`、`message_lanes = true` 和 `bar2_cache = "write-back"`。`IvshmemPciOptions` 在首次 reservation 时固定这组 profile，后续 peer 只要出现字段差异就会拒绝启动。
 
-## 边界
+### 1.2 命令与 RTT
 
-手工流程通过 `cargo xtask axvisor board` 加载 `configs/uboot-shell.toml`，只启动 AxVisor。客户机启动、控制台切换、发布、订阅、取消和结果检查均由测试者手工完成。三条通信链路及取消后的恢复分别判定；通信成功不代表独立的中断时延基准通过。
-
-目录中另有 `board-*.toml` 自动测试配置，运行方式见文末“自动执行”。手工流程不使用其中的自动输入或通过条件。
-
-## 运行前确认
-
-在 tgosimages 仓库执行：
-
-```bash
-./build.sh platform orangepi-5-plus all
-```
-
-将同一轮构建的镜像和两份独立客户机 ext4 部署到板卡原生 Linux：
+命令参数中的 peer ID 是 profile 内的远端 slot，不是 VM ID。超时单位为毫秒，省略时为 30000；`send` 发起五轮请求并等待回复，`reply` 等待五轮请求并逐条回复。共享状态机 `ballpick_ivc_run()` 在每条退出路径关闭句柄，POSIX 信号处理只设置取消标志。
 
 ```text
-/guest/
-├── linux/
-│   └── orangepi-5-plus
-├── starry/orangepi-5-plus
-├── zephyr/
-│   ├── orangepi-5-plus
-│   └── orangepi-5-plus.dtb
-├── rootfs-aarch64-orangepi-jammy-0.img
-└── rootfs-aarch64-orangepi-jammy-1.img
+# Linux 或 StarryOS
+/usr/bin/ivshmem-roundtrip send <peer-id> [timeout-ms]
+/usr/bin/ivshmem-roundtrip reply <peer-id> [timeout-ms]
+
+# Zephyr
+ivshmem send <peer-id> [timeout-ms]
+ivshmem reply <peer-id> [timeout-ms]
+
+# POSIX background job
+/usr/bin/ballpick-ivc-job start <send|reply> <peer-id>
+/usr/bin/ballpick-ivc-job result <send|reply> <peer-id>
 ```
 
-Linux 以 `-0.img` 为根文件系统，StarryOS 以 `-1.img` 为根文件系统，两台客户机都从独立 ext4 中运行 `/usr/bin/ivc-roundtrip`。Linux 的匹配内核模块位于 `/lib/modules/$(uname -r)/extra/axvisor.ko`，由 `modprobe axvisor` 加载。tgosimages 的 IVC 构建将驱动和索引发布到正式模块树，再写入客户机 ext4。Zephyr 不挂磁盘。
+发送端最终的 PASS 行必须以五轮交换的平均 RTT 结尾，格式为 `rtt_us=N`；回复端 PASS 行在 `count=5` 后结束，不附加 RTT 字段。自动 fixture 分别校验这两个明确的 PASS 形状。
 
-Linux 提示符为 `root@linux-ivc:~#`。Linux 从 `/dev/vda` 挂载 ext4，不加载旧 IVC cpio。Zephyr 二进制与 DTB 必须配套。
+镜像归档的构建阶段把 `guest-job.sh` 安装为 `/usr/bin/ballpick-ivc-job`。`start` 为每次调用创建新的临时日志和状态文件，后台启动固定 30000 ms 的 roundtrip，等待真实 WAITING 后返回；`result` 等待同一次调用的子进程结束，只在状态为 0 时显示原 PASS 日志。这样串口只需接收短命令，不需要一次传入多行 shell 程序。
 
-## 启动
+## 2. 资产与配置
 
-将命令中的 `<板卡类型>`、`<服务地址>`、`<端口>` 替换为实际值。
+功能用例不再通过 `guest-builds.toml` 或 shell `host_prepare` 准备资产。启动镜像在 tgosimages 构建机使用 [`scripts/apps/ivshmem-board-artifacts.sh`](https://github.com/rcore-os/tgosimages/blob/main/scripts/apps/ivshmem-board-artifacts.sh) 构建；builder 从包含当前 `client/`、`guest-init.c`、`guest-job.sh` 和 `linux-init.sh` 的 TGOSKits Git ref 检出源码。TGOSKits 执行机不需要安装或配置 tgosimages，也不会运行 shell 资产准备。
 
-在构建机的 TGOSKits 仓库根目录执行以下命令，直接指定配置文件路径：
+### 2.1 手动部署
+
+在板卡原生 Linux 中将镜像归档的 `guest` 子树复制到板卡根文件系统。该步骤由操作者显式执行，不在 `cargo xtask` 启动流程中运行：
+
+```sh
+cp -a <archive-root>/guest/. /guest/
+```
+
+复制后必须存在以下固定路径：
+
+```text
+/guest/ivshmem/ballpick/
+├── linux/
+│   ├── Image
+│   └── initramfs.cpio.gz
+├── starry/
+│   ├── orangepi-5-plus
+│   └── initramfs.cpio.gz
+└── zephyr/
+    ├── zephyr.bin
+    └── zephyr.dtb
+```
+
+板卡宿主按 `board-ballpick-robot-ivc.toml` 的 `/dev/mmcblk0p2` ext4 bootargs 启动，因此 AxVisor 能通过根文件系统访问上述 `/guest` 路径。功能 guest 不再依赖 host initramfs 中的临时资产。
+
+### 2.2 镜像内容
+
+Linux initramfs 的 `/init` 由 `linux-init.sh` 提供：挂载 proc、sysfs 和 devtmpfs，校验 `uname -r`，加载 `/lib/modules/ivshmem.ko`，检查 `/dev/tgos-ivshmem-*` 后进入 BusyBox shell。StarryOS initramfs 由 `guest-init.c` 直接 `execve` BusyBox 和 profile；若 BusyBox 动态链接，则同时放入匹配的 musl loader。Zephyr 使用配套的 `zephyr.bin` 和 runtime `zephyr.dtb`，保留 UART6 与虚拟 PL011 控制台。
+
+### 2.3 客户机配置
+
+Linux 与 StarryOS 使用已验证的 `0x4008_0000` entry/load，ramdisk 保持在 `0x5000_0000`。它们的内核 DTB 来自 AxVisor 根据宿主设备图派生的 guest tree；配置只指定 `dtb_load_addr`，不提供私有 `dtb_path`。
+
+Zephyr `.bin` 是 bootable ARM64 Image header，首条指令为 32-bit branch，`0x38` 处为 `ARMd` magic；在 `CONFIG_ARM_MMU` 默认配置下，entry 和 kernel load 都固定为 `0x4000_0000`。runtime DTB 通过 `dtb_load_addr = 0x4700_0000` 显式装载。
+
+| 文件 | 关键边界 |
+| --- | --- |
+| [configs/linux-smp1.toml](configs/linux-smp1.toml) | VM1，peer 0，Linux Image 与 initramfs |
+| [configs/starry-smp1.toml](configs/starry-smp1.toml) | VM2，peer 1，StarryOS kernel 与 initramfs |
+| [configs/zephyr-smp1.toml](configs/zephyr-smp1.toml) | VM3，peer 2，Zephyr BIN/DTB、UART6 直通和虚拟 PL011 |
+
+三个 guest 配置中的 `link_id`、`max_peers`、`common_size`、`output_size`、`message_lanes` 和 `bar2_cache` 必须保持一致。修改任一字段时，应同时替换整条 link 的三端产物，不能只迁移一台 guest。
+
+## 3. 运行方法
+
+自动执行和交互执行使用同一组 checked-in guest 配置。默认板型为 `BallPick-Robot`，Zephyr guest 继续通过 UART6 passthrough 使用物理串口；自动入口按 fixture 的 `shell_check_steps` 注入命令，交互入口只启动宿主，客户机与应用命令由测试者输入。
+
+### 3.1 自动板卡执行
+
+在将镜像归档的 `guest` 子树复制到板卡 `/guest` 后，从 TGOSKits 仓库根目录选择现有 app board 分组。manifest 默认使用仓库统一的 `BallPick-Robot`，正常命令不需要板型覆盖。
 
 ```bash
-export PATH=/opt/aarch64-linux-musl-cross/bin:$PATH
-cargo xtask board ls --server <服务地址> --port <端口>
+cargo xtask axvisor app board -g normal \
+  -t board-ballpick-robot/ivc/functional \
+  --server <服务地址> --port <端口>
+```
 
+只有当本地板卡 runner 实际注册了等价物理 UART6 profile 时，才需要显式追加
+`--board-type OrangePi-5-Plus-Robot-UART6` 覆盖默认值。
+
+该入口通过 `build-aarch64-unknown-none-softfloat.toml` 直接引用 `functional/configs/` 下 checked-in 的客户机配置。`board-ballpick-robot-ivc.toml` 设置 `axvisor.vm_start=1,2,3`，并使用新的临时日志目录隔离每轮结果。
+
+### 3.2 交互启动
+
+需要逐条观察命令时，可以加载 `configs/uboot-shell.toml`。交互配置不设置 `axvisor.vm_start`，看到 `axvisor:/$` 后依次启动三台客户机。
+
+```bash
 cargo xtask axvisor board \
   --config apps/axvisor/normal/board-ballpick-robot/ivc/functional/build-aarch64-unknown-none-softfloat.toml \
   --board-config apps/axvisor/normal/board-ballpick-robot/ivc/functional/configs/uboot-shell.toml \
-  --board-type <板卡类型> --server <服务地址> --port <端口>
-```
+  --server <服务地址> --port <端口>
 
-构建配置的 `vm_configs` 将三台客户机的定义打包进 AxVisor；交互配置不设置 `axvisor.vm_start`，不会自动启动客户机。看到 `axvisor:/$` 后，在 AxVisor 控制台逐条执行：
-
-```text
 vm start 1
 vm start 2
 vm start 3
 vm list
 ```
 
-三条 `vm start` 命令分别创建并启动 builtin 清单中对应 ID 的客户机，`vm list` 应显示三台客户机均为 `running`。启动失败时先处理启动错误，再执行通信检查。`vm console ID` 只接入已经运行的客户机，不负责创建或启动。
+从 guest 返回宿主时按 Ctrl+X，松开后按 `h`。`vm console <id>` 只连接已经运行的 guest；超时或取消检查应位于正常运行链路之后，避免把预期错误当作普通链路成功。
 
-从客户机返回 AxVisor，按 Ctrl+X，松开后按 h；再用 `vm console ID` 进入另一个客户机。下面每段标明输入位置。
+### 3.3 链路顺序
 
-交互配置不设置终端总超时，空的 `shell_check_steps` 和 `fail_regex` 将输入与结果判定交给测试者。`Ctrl+X` 后按 `h` 返回 AxVisor；`Ctrl+A` 后按 `x` 释放板卡。外层命令返回 0 仅表示会话正常结束，不替代后续功能判定。
+自动流程先完成三条链路，每条链路要求发送端和回复端各输出一次 PASS，并验证五轮请求回复。
 
-## 场景 1：三条通信链路
+1. Linux peer 0 发送到 Zephyr peer 2，Zephyr 回复 Linux。
+2. Linux peer 0 发送到 StarryOS peer 1，StarryOS 回复 Linux。
+3. Zephyr peer 2 发送到 StarryOS peer 1，StarryOS 回复 Zephyr。
 
-按 Linux 与 Zephyr、Linux 与 StarryOS、Zephyr 与 StarryOS 的顺序检查。各段分别准备发布端和订阅端，完成后核对两端消息与退出码。
+链路的发送端都必须显示五轮平均 RTT `rtt_us=N`，回复端则应以 `count=5` 结束。某条链路只看到一端 PASS 时不得判定通过；另一端仍需从独立日志或当前控制台验证自己的 PASS。
 
-### Linux ↔ Zephyr
+## 4. 结果与恢复
 
-在 AxVisor 输入：
+以下输出是自动 fixture 应观察到的稳定 contract。它们描述验收条件，不代替主代理实际运行产生的板卡日志和结论。
 
-```text
-vm console 1
-```
+### 4.1 稳定标记
 
-在 Linux 的 `root@linux-ivc:~#` 下执行：
+所有运行标记都从行首开始，并带本地 peer、远端 peer、模式、超时或错误信息。发送和回复使用同一套标记，测试据此区分等待、成功、超时、取消和失败。
 
-```bash
-# PID 1 是交互 shell，需要手工挂载 proc 和 sysfs
-mkdir -p /proc /sys /tmp
-mount -t proc proc /proc 2>/dev/null || grep ' /proc proc ' /proc/mounts
-test -d /sys/class/net || mount -t sysfs sysfs /sys
-# 根文件系统应为 /dev/vda 上的 ext4，而不是旧的 IVC cpio
-findmnt -n -o SOURCE,FSTYPE /
-# IVC 内核模块已由 tgosimages 发布到客户机模块树
-modprobe axvisor
-echo MODPROBE_EXIT=$?
-# 字符设备就绪后用户态才能创建通道
-test -c /dev/axivc
-echo DEVICE_EXIT=$?
-# 发布端在后台运行，期间可以把控制台切到订阅端
-( /usr/bin/ivc-roundtrip publish 0x100 linux-to-zephyr zephyr-to-linux \
-  || echo IVC_LINK_FAILED ) >/tmp/linux-zephyr.log 2>&1 </dev/null &
-```
+| 标记 | 含义 |
+| --- | --- |
+| `BALLPICK_IVC_WAITING local=N peer=N mode=send\|reply timeout_ms=N` | 命令已经开始等待对端 |
+| `BALLPICK_IVC_PASS local=N peer=N mode=send count=5 rtt_us=N` | 发送端完成五轮请求回复，并报告平均 RTT |
+| `BALLPICK_IVC_PASS local=N peer=N mode=reply count=5` | 回复端完成五轮请求回复，行尾不带 RTT |
+| `BALLPICK_IVC_TIMEOUT local=N peer=N mode=send\|reply timeout_ms=N elapsed_ms=N` | 请求超时 |
+| `BALLPICK_IVC_CANCELED local=N peer=N mode=send\|reply timeout_ms=N elapsed_ms=N` | 用户主动取消 |
+| `BALLPICK_IVC_FAIL local=N peer=N mode=send\|reply error=N elapsed_ms=N` | 协议、打开、收发或关闭失败 |
 
-根文件系统应为 `/dev/vda` 的 ext4，`MODPROBE_EXIT` 和 `DEVICE_EXIT` 均为0。`ivc-roundtrip` 的两个参数是请求和回复方向的消息前缀：发布端发送5条以 `linux-to-zephyr` 开头的请求，逐条等待并校验 `zephyr-to-linux` 开头的回复。发布端在后台运行，控制台可以切走。
+正常链路的 PASS 必须包含 `count=5`。发送端缺少 `rtt_us=N` 或回复端附加 RTT 字段都不符合当前 contract，自动 fixture 不会把这类输出视为通过。
 
-返回 AxVisor，执行 `vm console 3`。Zephyr 的 `ivc subscriber` 充当该通道的订阅端，收到请求即回复，5条校验完成后返回，在 `zephyr:~$` 下执行：
+### 4.2 超时与取消
+
+三条链路完成后，在没有 Linux 发送端的情况下，Zephyr 先执行 1 秒 reply 超时检查，再执行 30 秒 reply 并立即用 Ctrl+C 取消。超时应在约 1 秒后返回，取消应在进入等待后的 5 秒内返回。
 
 ```text
-ivc subscriber
+ivshmem reply 0 1000
+ivshmem reply 0 30000
 ```
 
-预期输出 `state=passed result=0`。随后返回 Linux，查看：
+超时步骤只接受 `BALLPICK_IVC_TIMEOUT`，取消步骤只接受 `BALLPICK_IVC_CANCELED`。随后 Zephyr 必须能够接受新命令，不能继续报告 busy，也不能留下旧句柄。
 
-```bash
-cat /tmp/linux-zephyr.log
-```
-
-必须看到：
+取消后、任何 reset 之前，fixture 必须在刚才取消的 Zephyr peer0 lane 上重新完成一次请求回复。流程依次重新接入 Linux、启动新的发送 job、重新接入 Zephyr 执行 reply、再重新接入 Linux 收集发送结果。
 
 ```text
-IVC_ROUNDTRIP_PASSED role=publish key=0x100 count=5
+# 接入 Linux
+/usr/bin/ballpick-ivc-job start send 2
+# 接入 Zephyr
+ivshmem reply 0
+# 接入 Linux
+/usr/bin/ballpick-ivc-job result send 2
 ```
 
-### Linux ↔ StarryOS
+这一步要求 Linux 先输出 `BALLPICK_IVC_WAITING local=0 peer=2 mode=send`，Zephyr 输出 `BALLPICK_IVC_PASS local=2 peer=0 mode=reply count=5`，Linux 最终输出带平均 RTT 的 `BALLPICK_IVC_PASS local=0 peer=2 mode=send count=5 rtt_us=N`。通过后才能进入 reset 阶段。
 
-继续在 Linux 中启动第二个发布端：
+### 4.3 复位恢复
 
-```bash
-( /usr/bin/ivc-roundtrip publish 0x101 linux-to-starry starry-to-linux \
-  || echo IVC_LINK_FAILED ) >/tmp/linux-starry.log 2>&1 </dev/null &
-```
-
-返回 AxVisor，执行 `vm console 2`，在 StarryOS shell 中执行：
-
-```bash
-mkdir -p /tmp
-# 参数依次为：对端 VM ID、通道 key、两个方向的消息前缀
-/usr/bin/ivc-roundtrip subscribe 1 0x101 linux-to-starry starry-to-linux
-echo SUBSCRIBE_EXIT=$?
-```
-
-订阅端连接 VM1 发布的 `0x101` 通道，每收到一条请求回复一条，完成5条后通过。预期返回 0，并打印：
-
-```text
-IVC_ROUNDTRIP_PASSED role=subscribe key=0x101 count=5
-```
-
-返回 Linux，执行：
-
-```bash
-cat /tmp/linux-starry.log
-```
-
-Linux 也必须打印 `IVC_ROUNDTRIP_PASSED role=publish key=0x101 count=5`。
-
-### Zephyr ↔ StarryOS
-
-进入 Zephyr，执行 `ivc ivc_demo`。该命令让 Zephyr 充当发布端，发布通道后批量发送5条请求并等待订阅端接入：
-
-```text
-ivc ivc_demo
-```
-
-看到 `ORANGEPI_ZEPHYR_IVC_DEMO_WAITING` 后，表示发布端已就绪。此时按 Ctrl+X、h 返回 AxVisor，进入 VM2，在 StarryOS 执行：
-
-```bash
-mkdir -p /tmp
-# 订阅端在后台运行，结果最终从日志检查
-( /usr/bin/ivc-roundtrip subscribe 3 0x100 zephyr-to-starry starry-to-zephyr \
-  || echo IVC_LINK_FAILED ) >/tmp/starry-zephyr.log 2>&1 </dev/null &
-```
-
-返回 Zephyr 后执行顶层 `status` 命令，查询 `ivc_demo` 的进度：
-
-```text
-status
-```
-
-等待 `state=passed result=0`。再进入 StarryOS 查看：
-
-```bash
-cat /tmp/starry-zephyr.log
-```
-
-必须包含 `IVC_ROUNDTRIP_PASSED role=subscribe key=0x100 count=5`。
-
-## 场景 2：超时和主动停止
-
-通信通过后，在 Zephyr 侧依次验证无发布者超时、Ctrl+C 主动取消和取消后的恢复。
-
-### 无发布者超时
-
-完成三条链路后，在 Zephyr 中执行；参数是超时毫秒数，省略时默认 30000：
-
-```text
-ivc subscriber 1000
-```
-
-此时 Linux 发布端已经结束。本项预期等待1000～1999 ms 后返回：
-
-```text
-elapsed_ms=... timeout_ms=1000
-state=failed result=-116
-```
-
-这是明确无发布者时的超时检查；正常通信阶段出现该结果仍属于失败。
-
-### 主动取消与恢复
-
-再执行：
-
-```text
-ivc subscriber 30000
-```
-
-看到 `TEST_RUNNING timeout_ms=30000` 后按 Ctrl+C。预期在5秒内结束，打印 `state=canceled result=-140`。最后执行：
-
-```text
-ivc latency
-```
-
-要求 `state=passed result=0`，确认取消后工作线程仍可使用。`irq latency` 是独立的中断测量功能，不属于本通信验收。
-
-## 手工检查判定
-
-通信通过需要三条链路两端的结果都通过，不能只看 shell 提示符或一端的输出。缺少回复、内容不匹配、通信阶段超时，或出现 `IVC_ROUNDTRIP_FAILED` / `IVC_LINK_FAILED`，都判失败。
-
-在 AxVisor 执行：
+同一 lane 的取消恢复通过后，自动流程返回宿主，要求三台 VM 均为 `running`，再复位 Zephyr。`reset_vm_by_id()` 的成功输出固定为 `✓ VM[3] reset and started successfully`；fixture 要求该成功标记，不匹配旧 `IvcManager` refusal 文本。
 
 ```text
 vm list
+vm reset 3
+vm list
 ```
 
-三台客户机应仍为 `running`。超时场景应返回 `state=failed result=-116`，主动取消应返回 `state=canceled result=-140`，随后 `ivc latency` 应返回 `state=passed result=0`。这些预期的超时、取消结果只适用于对应场景，不能作为正常通信阶段的通过结果。
+两次 `vm list` 都必须显示 VM1、VM2 和 VM3 为 `running`。随后 StarryOS 启动新的 reply job，重启后的 Zephyr 发送新请求，最后由 StarryOS 收集该次 reply job 的结果。
 
-## 结束
-
-完成后分别在 Linux、StarryOS 中执行 `sync`，等待命令返回，再按 Ctrl+X、h 返回 AxVisor，最后按 Ctrl+A、x 释放板卡会话。
-
-本例的 Zephyr 持有直通设备及 IVC 端点，宿主会拒绝 `vm stop 3`、`vm reset 3` 和 `vm delete --force 3`；这些命令不能代替板级复位。重新运行整套检查时释放当前会话，再重新启动本例。
-
-## 自动执行（可选）
-
-在构建机的 TGOSKits 仓库根目录执行，直接指定功能检查的子目录：
-
-```bash
-cargo xtask axvisor app board -g normal \
-  -t board-ballpick-robot/ivc/functional \
-  --board-type <板卡类型> --server <服务地址> --port <端口>
+```text
+# 接入 StarryOS
+/usr/bin/ballpick-ivc-job start reply 2
+# 接入重启后的 Zephyr
+ivshmem send 1 30000
+# 接入 StarryOS
+/usr/bin/ballpick-ivc-job result reply 2
 ```
 
-该入口使用 `board-ballpick-robot-ivc.toml`，由 `axvisor.vm_start=1,2,3` 自动启动客户机，并注入测试命令。运行器自动执行三条通信链路、超时、Ctrl+C 取消和恢复检查，还验证 Zephyr 持有直通设备及 IVC 端点时，停止、复位和强制删除操作被拒绝，客户机仍能执行 `ivc latency`。全部检查完成且 Cargo 返回 0 才通过。
+该 reset 后链路要求 Zephyr 输出 `BALLPICK_IVC_PASS local=2 peer=1 mode=send count=5 rtt_us=N`，StarryOS 输出 `BALLPICK_IVC_PASS local=1 peer=2 mode=reply count=5`。强制删除 UART6 guest 不属于本迁移的功能判定。
 
-## 配置说明
+## 5. 维护边界
 
-本目录的配置覆盖宿主构建、板级自动测试和三台客户机，交互配置与自动测试配置分别维护，共用同一组客户机定义：
+维护该用例时，应同时关注自动 fixture、checked-in guest 配置和 tgosimages 镜像归档契约。协议 wire、C 工作负载和 Zephyr UART6 直通属于既有边界，本文档不要求为配置调整重写这些实现。
 
-| 文件                                                                                  | 作用                                         |
-| ------------------------------------------------------------------------------------- | -------------------------------------------- |
-| [build-aarch64-unknown-none-softfloat.toml](build-aarch64-unknown-none-softfloat.toml) | AxVisor 构建参数及三台客户机列表             |
-| [configs/uboot-shell.toml](configs/uboot-shell.toml)                                   | 只启动宿主，客户机启动与检查由测试者手工完成 |
-| [board-ballpick-robot-ivc.toml](board-ballpick-robot-ivc.toml)                       | 启动参数、自动输入和通过条件                 |
-| [configs/linux-smp1.toml](configs/linux-smp1.toml)                                     | Linux 内核和作为根文件系统的第0份 ext4       |
-| [configs/starry-smp1.toml](configs/starry-smp1.toml)                                   | StarryOS 和第1份 ext4                        |
-| [configs/zephyr-smp1.toml](configs/zephyr-smp1.toml)                                   | Zephyr、配套 DTB、UART6 和虚拟控制台         |
+### 5.1 文件职责
+
+下表区分手工配置、自动检查和直接参与宿主构建的 guest 配置。
+
+| 文件 | 作用 |
+| --- | --- |
+| [build-aarch64-unknown-none-softfloat.toml](build-aarch64-unknown-none-softfloat.toml) | AxVisor 构建特性和 checked-in guest 配置列表 |
+| [board-ballpick-robot-ivc.toml](board-ballpick-robot-ivc.toml) | UART6 板型、自动启动、命令注入和结果判定 |
+| [configs/uboot-shell.toml](configs/uboot-shell.toml) | 只启动宿主的手工会话 |
+| [configs/linux-smp1.toml](configs/linux-smp1.toml) | Linux peer 0 与固定 `/guest/ivshmem/ballpick/linux` 路径 |
+| [configs/starry-smp1.toml](configs/starry-smp1.toml) | StarryOS peer 1 与固定 `/guest/ivshmem/ballpick/starry` 路径 |
+| [configs/zephyr-smp1.toml](configs/zephyr-smp1.toml) | Zephyr peer 2、`0x4700_0000` DTB GPA、UART6 和虚拟控制台 |
+
+### 5.2 修改约束
+
+修改 guest 资产时保持 Linux/StarryOS initramfs 提示符、Zephyr `ivshmem` 命令名和稳定 marker 不变。自动流程依赖这些文本定位控制台和判断结果；改变任一名称时，应同步更新 `board-ballpick-robot-ivc.toml` 以及主代理保存的运行证据，不能用旧日志证明新 fixture 通过。
+
+三份配置直接引用固定板端路径，不再包含路径或地址占位符。需要调整 profile 时，三端必须使用完全相同的 link 字段；需要调整 UART6、PL011、guest RAM 或 PCI 窗口时，还要同步 tgosimages 镜像归档中的 Zephyr 编译期 overlay 与 runtime DTB 生成逻辑。

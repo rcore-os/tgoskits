@@ -1,0 +1,33 @@
+[base]
+id = 1
+name = "starry-ivshmem-benchmark"
+guest_type = "virtualized"
+cpu_num = 1
+phys_cpu_ids = [0x100]
+
+[kernel]
+entry_point = 0x4008_0000
+kernel_load_addr = 0x4008_0000
+kernel_path = "/guest/ivshmem/benchmark/starry/orangepi-5-plus"
+dtb_load_addr = 0x4000_0000
+ramdisk_path = "/guest/ivshmem/benchmark/starry/initramfs.cpio.gz"
+ramdisk_load_addr = 0x5000_0000
+cmdline = "loglevel=7 rdinit=/init"
+memory_regions = [
+  [0x4000_0000, 0x4000_0000, 0x7, 0],
+]
+
+[devices]
+passthrough = []
+disabled = []
+
+[[devices.virtual]]
+id = "ivshmem0"
+model = "ivshmem-pci"
+link_id = 6
+peer_id = 1
+max_peers = 3
+common_size = 0
+output_size = 0x01406000
+message_lanes = true
+bar2_cache = "write-back"

@@ -8,8 +8,10 @@ phys_cpu_ids = [0x400]
 [kernel]
 entry_point = 0x4008_0000
 kernel_load_addr = 0x4008_0000
-kernel_path = "/guest/starry/orangepi-5-plus"
-cmdline = "rw earlycon=uart8250,mmio32,0xfeb50000 cpuidle.off=1 rodata=off rootwait cma=128M init=/bin/sh"
+kernel_path = "/guest/ivshmem/ballpick/starry/orangepi-5-plus"
+ramdisk_path = "/guest/ivshmem/ballpick/starry/initramfs.cpio.gz"
+ramdisk_load_addr = 0x5000_0000
+cmdline = "earlycon=uart8250,mmio32,0xfeb50000 cpuidle.off=1 rodata=off cma=128M rdinit=/init loglevel=7 HOME=/root USER=root HOSTNAME=starry-ivshmem"
 dtb_load_addr = 0x4000_0000
 
 memory_regions = [[0x4000_0000, 0x4000_0000, 0x7, 0]]
@@ -30,11 +32,12 @@ disabled = [
 ]
 
 [[devices.virtual]]
-id = "starry-rootfs"
-model = "virtio-blk"
-path = "/guest/rootfs-aarch64-orangepi-jammy-1.img"
-filesystem = "ext4"
-
-[[devices.virtual]]
 id = "ivc0"
-model = "ivc-channel"
+model = "ivshmem-pci"
+link_id = 9
+peer_id = 1
+max_peers = 3
+common_size = 0
+output_size = 0x18000
+message_lanes = true
+bar2_cache = "write-back"

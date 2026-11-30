@@ -68,8 +68,8 @@ IVSHMEM_PAIRWISE_READY peer=N
 
 ### 3.1 混合用例
 
-本目录只提供客户端源码，不提供独立运行入口。实际 `cargo xtask` 命令、所需 Linux/Zephyr 输入以及生成的 guest 产物见 [mixed README](../README.md)。
+本目录只提供客户端源码，不提供独立运行入口。实际 `cargo xtask` 命令、managed image 输入和 guest 产物见 [mixed README](../README.md)。
 
 ### 3.2 构建约束
 
-mixed 用例通过 `prepare-assets.sh` 构建 Zephyr、StarryOS 和 Linux 客户端。Zephyr 构建必须使用 `qemu_cortex_a53_axvisor.overlay` 和对应配置，以匹配 AxVisor 提供给 guest 的 PCIe ECAM 与内存窗口；直接从本目录执行 `west build` 不包含这些设置，不能用于该用例。
+mixed bundle 的生产方使用本目录源码构建 Zephyr、StarryOS 和 Linux 客户端。Zephyr 构建必须使用 `qemu_cortex_a53_axvisor.overlay` 和对应配置，以匹配 AxVisor 提供给 guest 的 PCIe ECAM 与内存窗口；直接从本目录执行 `west build` 不包含这些设置，不能用于该用例。

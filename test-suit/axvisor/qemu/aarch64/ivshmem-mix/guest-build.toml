@@ -1,5 +1,5 @@
-# StarryOS kernel used by peer 2. The common C workload is staged as /init by
-# prepare-assets.sh after this kernel build completes.
+# StarryOS kernel input for the managed image bundle. Its producer stages the
+# common C workload as /init after this kernel build completes.
 target = "aarch64-unknown-none-softfloat"
 features = [
     "starry-kernel/axivc-ivshmem",
