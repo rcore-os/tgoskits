@@ -119,7 +119,12 @@ fn publish(
     flush: &dyn Fn(&FsContext) -> VfsResult<()>,
 ) -> VfsResult<()> {
     let installed = exists(target, path)?;
-    let exchange = installed && target.root_dir().filesystem().name() == "ext4";
+    let exchange = installed
+        && target
+            .root_dir()
+            .filesystem()
+            .capabilities()
+            .contains(axfs_ng_vfs::FilesystemCapabilities::RENAME_EXCHANGE);
     if exchange {
         rename(target, stage, path, RenameOptions::EXCHANGE)?;
     } else {

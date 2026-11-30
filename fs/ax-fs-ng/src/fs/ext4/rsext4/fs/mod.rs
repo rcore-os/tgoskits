@@ -485,6 +485,12 @@ impl Drop for Ext4Filesystem {
 }
 
 impl FilesystemOps for Ext4Filesystem {
+    fn capabilities(&self) -> axfs_ng_vfs::FilesystemCapabilities {
+        use axfs_ng_vfs::FilesystemCapabilities;
+
+        FilesystemCapabilities::SHARED_INODE_CACHE.union(FilesystemCapabilities::RENAME_EXCHANGE)
+    }
+
     fn name(&self) -> &str {
         "ext4"
     }

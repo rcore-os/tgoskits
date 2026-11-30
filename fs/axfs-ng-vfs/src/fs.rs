@@ -25,10 +25,28 @@ pub struct StatFs {
 /// can perform blocking I/O and must occur outside mount topology locks.
 pub trait FilesystemMountLease: Send + Sync + core::fmt::Debug {}
 
+bitflags::bitflags! {
+    /// Optional semantics that a filesystem provides to its consumers.
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub struct FilesystemCapabilities: u8 {
+        /// All names of one inode share its page cache.
+        const SHARED_INODE_CACHE = 1 << 0;
+        /// Cached pages are the file contents and have no writeback target.
+        const MEMORY_BACKED_PAGES = 1 << 1;
+        /// The directory backend can atomically exchange two names.
+        const RENAME_EXCHANGE = 1 << 2;
+    }
+}
+
 /// Trait for filesystem operations
 pub trait FilesystemOps: Send + Sync {
     /// Gets the name of the filesystem
     fn name(&self) -> &str;
+
+    /// Reports the optional semantics supported by this filesystem instance.
+    fn capabilities(&self) -> FilesystemCapabilities {
+        FilesystemCapabilities::empty()
+    }
 
     /// Returns whether the native filesystem backend currently rejects writes.
     fn is_readonly(&self) -> bool {

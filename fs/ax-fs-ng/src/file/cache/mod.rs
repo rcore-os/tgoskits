@@ -23,7 +23,7 @@ use core::{
 };
 
 use ax_io::prelude::*;
-use axfs_ng_vfs::{FileNode, FilesystemOps, Location, VfsError, VfsResult};
+use axfs_ng_vfs::{FileNode, FilesystemCapabilities, FilesystemOps, Location, VfsError, VfsResult};
 use pages::CachedPages;
 pub(crate) use prefetch::start_background_readahead;
 use readahead::ReadAheadState;
@@ -606,14 +606,11 @@ impl FileUserData {
     }
 }
 
-fn filesystem_uses_unbounded_page_cache(name: &str) -> bool {
-    matches!(name, "tmpfs" | "ramfs")
-}
-
 impl CachedFile {
     /// Returns an existing cached file for `location`, or creates a new one.
     pub fn get_or_create(location: Location) -> VfsResult<Self> {
-        let in_memory = filesystem_uses_unbounded_page_cache(location.filesystem().name());
+        let capabilities = location.filesystem().capabilities();
+        let in_memory = capabilities.contains(FilesystemCapabilities::MEMORY_BACKED_PAGES);
 
         let existing = {
             let guard = location.user_data();
@@ -636,8 +633,9 @@ impl CachedFile {
         }
 
         let len = location.len()?;
-        let inode_key =
-            should_share_cached_file_by_inode(&location).then(|| cached_file_key(&location));
+        let inode_key = capabilities
+            .contains(FilesystemCapabilities::SHARED_INODE_CACHE)
+            .then(|| cached_file_key(&location));
         let candidate = if in_memory {
             Arc::new(CachedFileShared::new_unbounded(len))
         } else {
@@ -1289,10 +1287,6 @@ impl CachedFile {
     }
 }
 
-fn should_share_cached_file_by_inode(location: &Location) -> bool {
-    matches!(location.filesystem().name(), "ext4" | "tmpfs" | "ramfs")
-}
-
 fn filesystem_key(filesystem: &dyn FilesystemOps) -> usize {
     filesystem as *const dyn FilesystemOps as *const () as usize
 }
@@ -1340,19 +1334,17 @@ pub(crate) fn retire_filesystem_cache(filesystem: &dyn FilesystemOps) -> VfsResu
 
 #[cfg(feature = "ext4")]
 pub(crate) fn forget_cached_file_key(filesystem: &dyn FilesystemOps, inode: u64) {
-    if filesystem.name() == "ext4" {
-        let cached = CACHED_FILE_BY_INODE
-            .lock()
-            .remove(&(filesystem_key(filesystem), inode))
-            .and_then(|cached| cached.upgrade());
-        #[cfg(feature = "vfs")]
-        if let Some(cached) = cached {
-            cached.mark_unlinked();
-            reclaim::release_cached_file(&cached);
-        }
-        #[cfg(not(feature = "vfs"))]
-        let _ = cached;
+    let cached = CACHED_FILE_BY_INODE
+        .lock()
+        .remove(&(filesystem_key(filesystem), inode))
+        .and_then(|cached| cached.upgrade());
+    #[cfg(feature = "vfs")]
+    if let Some(cached) = cached {
+        cached.mark_unlinked();
+        reclaim::release_cached_file(&cached);
     }
+    #[cfg(not(feature = "vfs"))]
+    let _ = cached;
 }
 
 impl Drop for CachedFile {

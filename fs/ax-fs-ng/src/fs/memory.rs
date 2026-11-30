@@ -248,6 +248,13 @@ impl MemoryFs {
 }
 
 impl FilesystemOps for MemoryFs {
+    fn capabilities(&self) -> axfs_ng_vfs::FilesystemCapabilities {
+        use axfs_ng_vfs::FilesystemCapabilities;
+
+        FilesystemCapabilities::SHARED_INODE_CACHE
+            .union(FilesystemCapabilities::MEMORY_BACKED_PAGES)
+    }
+
     fn mount_lease(&self) -> Option<Arc<dyn FilesystemMountLease>> {
         let mut installed = self.mount_lease.lock_irqsave();
         if let Some(lease) = installed.upgrade() {

@@ -58,14 +58,29 @@ where
 
 struct CacheTestFilesystem {
     name: &'static str,
+    capabilities: FilesystemCapabilities,
 }
 
-static CACHE_TEST_FILESYSTEM: CacheTestFilesystem = CacheTestFilesystem { name: "cache-test" };
-static TMPFS_CACHE_TEST_FILESYSTEM: CacheTestFilesystem = CacheTestFilesystem { name: "tmpfs" };
+static CACHE_TEST_FILESYSTEM: CacheTestFilesystem = CacheTestFilesystem {
+    name: "cache-test",
+    capabilities: FilesystemCapabilities::empty(),
+};
+static TMPFS_CACHE_TEST_FILESYSTEM: CacheTestFilesystem = CacheTestFilesystem {
+    name: "memory-cache-test",
+    capabilities: FilesystemCapabilities::SHARED_INODE_CACHE
+        .union(FilesystemCapabilities::MEMORY_BACKED_PAGES),
+};
 #[cfg(all(feature = "ext4", feature = "vfs"))]
-static EXT4_CACHE_TEST_FILESYSTEM: CacheTestFilesystem = CacheTestFilesystem { name: "ext4" };
+static EXT4_CACHE_TEST_FILESYSTEM: CacheTestFilesystem = CacheTestFilesystem {
+    name: "shared-inode-cache-test",
+    capabilities: FilesystemCapabilities::SHARED_INODE_CACHE,
+};
 
 impl FilesystemOps for CacheTestFilesystem {
+    fn capabilities(&self) -> FilesystemCapabilities {
+        self.capabilities
+    }
+
     fn name(&self) -> &str {
         self.name
     }
@@ -369,7 +384,10 @@ fn reopen_cached_file(backing: Arc<CacheTestFile>) -> CachedFile {
     );
     let filesystem = Filesystem::new(
         crate::filesystem_domain(),
-        Arc::new(CacheTestFilesystem { name: "cache-test" }),
+        Arc::new(CacheTestFilesystem {
+            name: "cache-test",
+            capabilities: FilesystemCapabilities::empty(),
+        }),
     );
     let mountpoint = Mountpoint::new_root(&filesystem);
     CachedFile::get_or_create(Location::new(mountpoint, entry)).unwrap()
@@ -421,13 +439,6 @@ impl Drop for BusyDirtyCachedFile {
         // process-global cache registry.
         let _ = self.cached.sync(false);
     }
-}
-
-#[test]
-fn tmpfs_and_ramfs_use_unbounded_page_cache() {
-    assert!(filesystem_uses_unbounded_page_cache("tmpfs"));
-    assert!(filesystem_uses_unbounded_page_cache("ramfs"));
-    assert!(!filesystem_uses_unbounded_page_cache("ext4"));
 }
 
 #[cfg(feature = "vfs")]
@@ -1329,7 +1340,10 @@ fn retirement_waits_for_periodic_writeback_before_registry_removal() {
         );
         let filesystem = Filesystem::new(
             crate::filesystem_domain(),
-            Arc::new(CacheTestFilesystem { name: "ext4" }),
+            Arc::new(CacheTestFilesystem {
+                name: "shared-inode-cache-test",
+                capabilities: FilesystemCapabilities::SHARED_INODE_CACHE,
+            }),
         );
         let mountpoint = Mountpoint::new_root(&filesystem);
         let cached = CachedFile::get_or_create(Location::new(mountpoint, entry)).unwrap();
@@ -1400,7 +1414,10 @@ fn failed_retirement_keeps_dirty_file_registered_for_retry() {
         );
         let filesystem = Filesystem::new(
             crate::filesystem_domain(),
-            Arc::new(CacheTestFilesystem { name: "ext4" }),
+            Arc::new(CacheTestFilesystem {
+                name: "shared-inode-cache-test",
+                capabilities: FilesystemCapabilities::SHARED_INODE_CACHE,
+            }),
         );
         let mountpoint = Mountpoint::new_root(&filesystem);
         let cached = CachedFile::get_or_create(Location::new(mountpoint, entry)).unwrap();
