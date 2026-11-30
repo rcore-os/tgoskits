@@ -14,15 +14,16 @@ pub enum MountParameter<'a> {
 pub trait MountConfigContext: Send {
     fn configure(&mut self, parameter: MountParameter<'_>) -> VfsResult<()>;
 
-    /// Consumes configuration and returns a fully initialized instance.
-    fn create(self: Box<Self>) -> VfsResult<Filesystem>;
+    /// Creates or acquires an instance. The backend applies superblock
+    /// options according to its instance sharing rules.
+    fn create(self: Box<Self>, readonly: bool) -> VfsResult<Filesystem>;
 }
 
 /// A registered factory for filesystem configuration contexts.
 pub trait FilesystemType: Send + Sync {
     fn name(&self) -> &'static str;
 
-    fn create_context(&self) -> Box<dyn MountConfigContext>;
+    fn create_context(&self) -> VfsResult<Box<dyn MountConfigContext>>;
 }
 
 /// Filesystem factories available within a VFS domain.

@@ -3,6 +3,7 @@
 #include <ctype.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -196,6 +197,32 @@ static int extract_optional_id(const char *line, const char *prefix,
     char *end;
     *id = strtoul(p, &end, 10);
     return end != p && *id > 0;
+}
+
+static void check_shared_mount(const char *type, const char *original,
+                               const char *alias, const char *child)
+{
+    struct stat boot_root, alias_root, child_stat;
+    struct statvfs before, after, readonly;
+    char child_path[128];
+
+    CHECK(statvfs(original, &before) == 0, "read boot mount attributes");
+    CHECK(mkdir(alias, 0755) == 0, "create mount target");
+    CHECK(mount(type, alias, type, MS_RDONLY, NULL) == 0,
+          "mount the registered filesystem read-only");
+    CHECK(stat(original, &boot_root) == 0 && stat(alias, &alias_root) == 0 &&
+              boot_root.st_dev == alias_root.st_dev &&
+              boot_root.st_ino == alias_root.st_ino,
+          "boot mount and alias report the same filesystem root");
+    snprintf(child_path, sizeof child_path, "%s/%s", alias, child);
+    CHECK(stat(child_path, &child_stat) == 0, "alias exposes the real filesystem tree");
+    CHECK(statvfs(alias, &readonly) == 0 && (readonly.f_flag & ST_RDONLY),
+          "alias is read-only");
+    CHECK(statvfs(original, &after) == 0 &&
+              !((before.f_flag ^ after.f_flag) & ST_RDONLY),
+          "mounting an alias leaves the boot mount's write state unchanged");
+    CHECK(umount(alias) == 0, "unmount the alias");
+    CHECK(rmdir(alias) == 0, "remove the mount target");
 }
 
 int main(void)
@@ -408,5 +435,8 @@ int main(void)
         rmdir(REG26_SRC);
     }
 
-    TEST_DONE(42);
+    check_shared_mount("devtmpfs", "/dev", "/tmp/mountinfo-devtmpfs", "null");
+    check_shared_mount("sysfs", "/sys", "/tmp/mountinfo-sysfs", "devices");
+
+    TEST_DONE(60);
 }

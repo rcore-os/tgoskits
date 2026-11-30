@@ -1,6 +1,7 @@
 use alloc::boxed::Box;
 
 use ax_fs_ng::MemoryFs;
+use ax_lazyinit::LazyInit;
 use axfs_ng_vfs::{
     Filesystem, FilesystemType, MetadataUpdate, MountConfigContext, MountParameter, NodePermission,
     VfsError, VfsResult,
@@ -8,46 +9,79 @@ use axfs_ng_vfs::{
 
 use super::dev::{new_devptsfs, tty::DevPtsOptions};
 
-struct NodevType {
+struct PseudoFilesystemType {
     name: &'static str,
-    create_context: fn() -> Box<dyn MountConfigContext>,
+    create_context: fn() -> VfsResult<Box<dyn MountConfigContext>>,
 }
 
-impl FilesystemType for NodevType {
+impl FilesystemType for PseudoFilesystemType {
     fn name(&self) -> &'static str {
         self.name
     }
 
-    fn create_context(&self) -> Box<dyn MountConfigContext> {
+    fn create_context(&self) -> VfsResult<Box<dyn MountConfigContext>> {
         (self.create_context)()
     }
 }
 
-static NODEV_TYPES: [NodevType; 3] = [
-    NodevType {
+static PSEUDO_FILESYSTEMS: [PseudoFilesystemType; 5] = [
+    PseudoFilesystemType {
         name: "tmpfs",
         create_context: || {
-            Box::new(MemoryMount::new(MemoryStorage::Tmpfs(
+            Ok(Box::new(MemoryMount::new(MemoryStorage::Tmpfs(
                 TmpfsLimits::default(),
-            )))
+            ))))
         },
     },
-    NodevType {
+    PseudoFilesystemType {
         name: "ramfs",
-        create_context: || Box::new(MemoryMount::new(MemoryStorage::Ramfs)),
+        create_context: || Ok(Box::new(MemoryMount::new(MemoryStorage::Ramfs))),
     },
-    NodevType {
+    PseudoFilesystemType {
         name: "devpts",
-        create_context: || Box::new(DevPtsMount(DevPtsOptions::mounted())),
+        create_context: || Ok(Box::new(DevPtsMount(DevPtsOptions::mounted()))),
+    },
+    PseudoFilesystemType {
+        name: "devtmpfs",
+        create_context: || SharedMount::open(&DEVTMPFS),
+    },
+    PseudoFilesystemType {
+        name: "sysfs",
+        create_context: || SharedMount::open(&SYSFS),
     },
 ];
 
-pub(super) fn register() -> VfsResult<()> {
+static DEVTMPFS: LazyInit<Filesystem> = LazyInit::new();
+static SYSFS: LazyInit<Filesystem> = LazyInit::new();
+
+pub(super) fn register(devtmpfs: Filesystem, sysfs: Filesystem) -> VfsResult<()> {
+    DEVTMPFS.init_once(devtmpfs);
+    SYSFS.init_once(sysfs);
     let registry = ax_fs_ng::filesystem_domain().filesystem_types();
-    for filesystem in &NODEV_TYPES {
+    for filesystem in &PSEUDO_FILESYSTEMS {
         registry.register(filesystem)?;
     }
     Ok(())
+}
+
+struct SharedMount(Filesystem);
+
+impl SharedMount {
+    fn open(instance: &LazyInit<Filesystem>) -> VfsResult<Box<dyn MountConfigContext>> {
+        let filesystem = instance.get().ok_or(VfsError::BadState)?;
+        Ok(Box::new(Self(filesystem.clone())))
+    }
+}
+
+impl MountConfigContext for SharedMount {
+    fn configure(&mut self, _parameter: MountParameter<'_>) -> VfsResult<()> {
+        Err(VfsError::InvalidInput)
+    }
+
+    fn create(self: Box<Self>, _readonly: bool) -> VfsResult<Filesystem> {
+        // Acquiring the existing superblock cannot change its write state.
+        Ok(self.0)
+    }
 }
 
 #[derive(Default)]
@@ -99,7 +133,7 @@ impl MountConfigContext for MemoryMount {
         Ok(())
     }
 
-    fn create(self: Box<Self>) -> VfsResult<Filesystem> {
+    fn create(self: Box<Self>, readonly: bool) -> VfsResult<Filesystem> {
         let filesystem = match self.storage {
             MemoryStorage::Tmpfs(limits) => {
                 if limits.inode_limit_requested {
@@ -116,6 +150,7 @@ impl MountConfigContext for MemoryMount {
             owner: Some(self.owner),
             ..Default::default()
         })?;
+        filesystem.set_readonly(readonly);
         Ok(filesystem)
     }
 }
@@ -140,8 +175,10 @@ impl MountConfigContext for DevPtsMount {
         Ok(())
     }
 
-    fn create(self: Box<Self>) -> VfsResult<Filesystem> {
-        Ok(new_devptsfs(self.0))
+    fn create(self: Box<Self>, readonly: bool) -> VfsResult<Filesystem> {
+        let filesystem = new_devptsfs(self.0);
+        filesystem.set_readonly(readonly);
+        Ok(filesystem)
     }
 }
 

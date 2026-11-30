@@ -339,10 +339,7 @@ impl Mountpoint {
         Self::new_with_device_source(
             fs,
             location_in_parent,
-            fs.mount_state
-                .domain
-                .next_device_number
-                .fetch_add(1, Ordering::Relaxed),
+            fs.mount_state.anonymous_device,
             source,
         )
     }
@@ -1248,12 +1245,7 @@ impl Location {
         source: &str,
         options: MountOptions,
     ) -> VfsResult<Arc<Mountpoint>> {
-        let device = self
-            .mountpoint
-            .domain()
-            .next_device_number
-            .fetch_add(1, Ordering::Relaxed);
-        self.mount_with_device_options(fs, device, source, options)
+        self.mount_with_device_options(fs, fs.mount_state.anonymous_device, source, options)
     }
 
     /// Mounts a filesystem with an explicitly selected device number and

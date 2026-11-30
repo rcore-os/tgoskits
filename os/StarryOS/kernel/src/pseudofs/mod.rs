@@ -96,14 +96,14 @@ fn mount_at(fs: &FsContext, path: &str, mount_fs: Filesystem) -> StarryResult<()
 
 /// Mount all filesystems
 pub fn mount_all() -> StarryResult<()> {
-    mount_types::register()?;
     info!("Initialize pseudofs...");
 
     let fs_context = current_fs_context();
     let fs = fs_context.lock();
     let usbfs = usbfs::new_usbfs()?;
     let root_mount_device = fs.root_dir().mountpoint().device();
-    mount_at(&fs, "/dev", dev::new_devfs(root_mount_device))?;
+    let devtmpfs = dev::new_devfs(root_mount_device);
+    mount_at(&fs, "/dev", devtmpfs.clone())?;
     if let Some(dev_usbfs) = usbfs {
         mount_at(&fs, "/dev/bus/usb", dev_usbfs)?;
     }
@@ -124,7 +124,8 @@ pub fn mount_all() -> StarryResult<()> {
         proc::new_procfs(crate::task::ROOT_PID_NS.clone()),
     )?;
 
-    mount_at(&fs, "/sys", sysfs::new_sysfs())?;
+    let sysfs = sysfs::new_sysfs();
+    mount_at(&fs, "/sys", sysfs.clone())?;
     if usbfs::has_manager() {
         mount_at(&fs, "/sys/bus/usb", usbfs::new_bus_usb_sysfs())?;
     }
@@ -132,6 +133,7 @@ pub fn mount_all() -> StarryResult<()> {
     mount_at(&fs, "/sys/kernel/debug", debug::new_debugfs())?;
 
     drop(fs);
+    mount_types::register(devtmpfs, sysfs)?;
 
     #[cfg(feature = "dev-log")]
     dev::bind_dev_log().expect("Failed to bind /dev/log");

@@ -102,6 +102,7 @@ pub struct FilesystemId(u64);
 pub(crate) struct FilesystemMountState {
     pub(crate) id: FilesystemId,
     pub(crate) domain: Arc<crate::VfsDomain>,
+    pub(crate) anonymous_device: u64,
     readonly: AtomicBool,
 }
 
@@ -114,6 +115,7 @@ impl FilesystemMountState {
         Self {
             id: FilesystemId(id),
             domain: domain.clone(),
+            anonymous_device: domain.next_device_number.fetch_add(1, Ordering::Relaxed),
             readonly: AtomicBool::new(readonly),
         }
     }

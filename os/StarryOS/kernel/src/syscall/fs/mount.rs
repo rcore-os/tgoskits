@@ -17,7 +17,7 @@ use crate::{
     Errno, StarryError, StarryResult,
     file::{Directory, FD_TABLE, File, FileLike},
     mm::{VmPtr, vm_load_string},
-    pseudofs::{MemoryFs, overlay::OverlayOptions},
+    pseudofs::overlay::OverlayOptions,
     sync::Mutex,
     task::tasks,
 };
@@ -204,6 +204,7 @@ enum MountPhase {
     Configuring {
         backend: Box<dyn MountConfigContext>,
         source: Option<String>,
+        readonly: bool,
     },
     AwaitingMount {
         filesystem: Filesystem,
@@ -219,18 +220,21 @@ enum MountPhase {
 impl MountPhase {
     fn configure(&mut self, parameter: MountParameter<'_>) -> StarryResult<()> {
         match self {
-            Self::Configuring { backend, source } => {
-                if let MountParameter::Value {
-                    key: "source",
-                    value,
-                } = parameter
-                {
-                    if value.is_empty() || source.is_some() {
-                        return Err(StarryError::InvalidInput);
+            Self::Configuring {
+                backend,
+                source,
+                readonly,
+            } => {
+                match parameter {
+                    MountParameter::Flag("ro") => *readonly = true,
+                    MountParameter::Flag("rw") => *readonly = false,
+                    MountParameter::Value { key: "source", value } => {
+                        if value.is_empty() || source.is_some() {
+                            return Err(StarryError::InvalidInput);
+                        }
+                        *source = Some(String::from(value));
                     }
-                    *source = Some(String::from(value));
-                } else {
-                    backend.configure(parameter)?;
+                    parameter => backend.configure(parameter)?,
                 }
             }
             Self::Reconfiguring { readonly, .. } => match parameter {
@@ -246,11 +250,16 @@ impl MountPhase {
         if !matches!(self, Self::Configuring { .. }) {
             return Err(StarryError::ResourceBusy);
         }
-        let Self::Configuring { backend, source } = core::mem::replace(self, Self::Failed) else {
+        let Self::Configuring {
+            backend,
+            source,
+            readonly,
+        } = core::mem::replace(self, Self::Failed)
+        else {
             unreachable!("configuration phase checked before consuming its backend");
         };
         *self = Self::AwaitingMount {
-            filesystem: backend.create()?,
+            filesystem: backend.create(readonly)?,
             source,
         };
         Ok(())
@@ -315,8 +324,9 @@ pub fn sys_fsopen(
         .find(&name)
         .ok_or(StarryError::NoSuchDevice)?;
     MountContext(Mutex::new(MountPhase::Configuring {
-        backend: filesystem.create_context(),
+        backend: filesystem.create_context()?,
         source: None,
+        readonly: false,
     }))
     .add_to_fd_table(flags & FSOPEN_CLOEXEC != 0)
     .map(|fd| fd as isize)
@@ -649,7 +659,7 @@ pub fn sys_mount(
         .filesystem_types()
         .find(&fs_type)
     {
-        let mut backend = filesystem.create_context();
+        let mut backend = filesystem.create_context()?;
         if !data.is_null() {
             let parameters = vm_load_string(current, data.cast())?;
             for item in parameters.split(',').filter(|item| !item.is_empty()) {
@@ -660,8 +670,7 @@ pub fn sys_mount(
                 backend.configure(parameter)?;
             }
         }
-        let filesystem = backend.create()?;
-        filesystem.set_readonly(flags & MS_RDONLY != 0);
+        let filesystem = backend.create(flags & MS_RDONLY != 0)?;
         let target = fs_context.lock().resolve(target)?;
         mount_legacy(&target, &filesystem, mount_source(&source), flags)?;
         crate::file::notify_mount_namespace_changed(&mount_namespace);
@@ -671,14 +680,6 @@ pub fn sys_mount(
     match fs_type.as_str() {
         "proc" => {
             let fs = crate::pseudofs::proc::new_procfs(current.as_thread().active_pid_namespace());
-            let target = ax_fs_ng::vfs::current_fs_context().lock().resolve(target)?;
-            if flags & MS_RDONLY != 0 {
-                fs.set_readonly(true);
-            }
-            mount_legacy(&target, &fs, mount_source(&source), flags)?;
-        }
-        "sysfs" | "devtmpfs" => {
-            let fs = MemoryFs::new();
             let target = ax_fs_ng::vfs::current_fs_context().lock().resolve(target)?;
             if flags & MS_RDONLY != 0 {
                 fs.set_readonly(true);

@@ -114,7 +114,7 @@ pub(super) fn request_shared_disabled(
 }
 
 pub(crate) fn new_devfs(root_mount_device: u64) -> Filesystem {
-    SimpleFs::new_with("devfs".into(), 0x01021994, move |fs| {
+    SimpleFs::new_with("devtmpfs".into(), 0x01021994, move |fs| {
         builder(fs, root_mount_device)
     })
 }
