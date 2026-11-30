@@ -19,7 +19,7 @@ use ax_lazyinit::OnceLock;
 use axfs_ng_vfs::Mountpoint;
 use axfs_ng_vfs::{
     DirectoryCursor, DirectoryReadState, Location, Metadata, MutationCredentials, NodePermission,
-    NodeType, RenameOptions, VfsError, VfsResult,
+    NodeType, RenameOptions, RenameOutcome, VfsError, VfsResult,
     path::{Component, Components, Path, PathBuf},
 };
 
@@ -1210,6 +1210,27 @@ impl FsContext {
         searches: (&[Location], &[Location]),
         credentials: &MutationCredentials<'_>,
     ) -> VfsResult<()> {
+        self.rename_locations_with_outcome(
+            source,
+            destination,
+            options,
+            boundaries,
+            searches,
+            credentials,
+        )
+        .map(|_| ())
+    }
+
+    /// Perform the checked rename and report whether and which entries moved.
+    pub fn rename_locations_with_outcome(
+        &self,
+        source: (&Location, &str),
+        destination: (&Location, &str),
+        options: RenameOptions,
+        boundaries: (Option<&Location>, Option<&Location>),
+        searches: (&[Location], &[Location]),
+        credentials: &MutationCredentials<'_>,
+    ) -> VfsResult<RenameOutcome> {
         let (src_dir, src_name) = source;
         let (dst_dir, dst_name) = destination;
         let (src_boundary, dst_boundary) = boundaries;
@@ -1256,7 +1277,7 @@ impl FsContext {
                 .as_ref()
                 .is_some_and(|destination| destination.inode() == source.inode())
         {
-            return Ok(());
+            return Ok(RenameOutcome::Unchanged);
         }
 
         Self::check_sticky(src_dir, &source, credentials)?;
@@ -1265,7 +1286,7 @@ impl FsContext {
         {
             Self::check_sticky(dst_dir, destination, credentials)?;
         }
-        src_dir.rename_with_options(src_name, dst_dir, dst_name, options)
+        src_dir.rename_with_outcome(src_name, dst_dir, dst_name, options)
     }
 
     /// Creates a new, empty directory at the provided path.

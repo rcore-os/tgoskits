@@ -21,8 +21,8 @@ use crate::{
     DeviceId, DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, DirectoryReadState,
     Filesystem, FilesystemMountLease, FilesystemMountState, FilesystemOps, Metadata,
     MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType, OpenOptions, RawSpinLock,
-    RawSpinLockGuard, Reference, ReferenceKey, RenameOptions, TypeMap, VfsError, VfsResult,
-    WeakDirEntry, XattrSetMode,
+    RawSpinLockGuard, Reference, ReferenceKey, RenameOptions, RenameOutcome, TypeMap, VfsError,
+    VfsResult, WeakDirEntry, XattrSetMode,
     path::{DOT, DOTDOT, PathBuf, verify_entry_name},
 };
 
@@ -1175,6 +1175,18 @@ impl Location {
         dst_name: &str,
         options: RenameOptions,
     ) -> VfsResult<()> {
+        self.rename_with_outcome(src_name, dst_dir, dst_name, options)
+            .map(|_| ())
+    }
+
+    /// Rename and report the entries actually moved by the directory backend.
+    pub fn rename_with_outcome(
+        &self,
+        src_name: &str,
+        dst_dir: &Self,
+        dst_name: &str,
+        options: RenameOptions,
+    ) -> VfsResult<RenameOutcome> {
         if self.is_readonly() || dst_dir.is_readonly() {
             return Err(VfsError::ReadOnlyFilesystem);
         }
@@ -1200,13 +1212,12 @@ impl Location {
                 return Err(VfsError::InvalidInput);
             }
         }
-        self.entry.as_dir()?.rename_with_options(
+        self.entry.as_dir()?.rename_with_outcome(
             src_name,
             dst_dir.entry.as_dir()?,
             dst_name,
             options,
-        )?;
-        Ok(())
+        )
     }
 
     pub fn unlink(&self, name: &str, is_dir: bool) -> VfsResult<()> {

@@ -14,7 +14,7 @@ use ax_fs_ng::vfs::{FsContext, current_fs_context, sync_all_cached_files};
 use ax_runtime::hal::time::wall_time;
 use axfs_ng_vfs::{
     DeviceId, DirectoryCursor, FileExtentTarget, MetadataUpdate, NodePermission, NodeType,
-    RenameOptions, VfsError, path::Path,
+    RenameOptions, RenameOutcome, VfsError, path::Path,
 };
 use linux_raw_sys::{
     general::*,
@@ -25,7 +25,7 @@ use super::mutation_credentials;
 use crate::{
     Errno, StarryError, StarryResult,
     file::{
-        Directory, FileLike, current_fd_table, fd_is_path, get_file_like, resolve_at,
+        Directory, FileLike, InodeKey, current_fd_table, fd_is_path, get_file_like, resolve_at,
         resolve_at_with_boundary_checked, with_fs,
     },
     mm::{VmMutPtr, VmPtr, vm_load_path_string, vm_load_string, vm_write_slice},
@@ -1218,8 +1218,8 @@ pub fn sys_renameat2(
     })?;
 
     // Propagate the filesystem errno directly to match renameat2 callers.
-    with_fs(AT_FDCWD, |fs| {
-        Ok(fs.rename_locations_with_boundaries_and_search(
+    let outcome = with_fs(AT_FDCWD, |fs| {
+        Ok(fs.rename_locations_with_outcome(
             (&old_dir, &old_name),
             (&new_dir, &new_name),
             options,
@@ -1228,6 +1228,14 @@ pub fn sys_renameat2(
             &mutation_cred,
         )?)
     })?;
+    if let RenameOutcome::Moved { source, exchanged } = outcome {
+        let from = (InodeKey::for_location(&old_dir), old_name.as_ref());
+        let to = (InodeKey::for_location(&new_dir), new_name.as_ref());
+        crate::file::inotify::notify_move(from, to, source == NodeType::Directory);
+        if let Some(target) = exchanged {
+            crate::file::inotify::notify_move(to, from, target == NodeType::Directory);
+        }
+    }
     Ok(0)
 }
 

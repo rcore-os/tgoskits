@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -80,6 +81,77 @@ static void cleanup(const char *base, const char *old_path, const char *new_path
     remove_path(new_path);
     remove_path(target_path);
     remove_path(base);
+}
+
+static void check_move_pair(int fd, int from_wd, int to_wd, unsigned type_mask)
+{
+    _Alignas(struct inotify_event) char buf[512];
+    const int watches[] = { from_wd, to_wd };
+    ssize_t count = read(fd, buf, sizeof(buf));
+    size_t offset = 0;
+    unsigned cookie = 0;
+    const char *names[] = { "old", "new" };
+    const unsigned masks[] = { IN_MOVED_FROM, IN_MOVED_TO };
+    int matched = 0;
+    while (count > 0 && matched < 2 && (size_t)count - offset >= sizeof(struct inotify_event)) {
+        struct inotify_event event;
+        memcpy(&event, buf + offset, sizeof(event));
+        offset += sizeof(event);
+        if (event.len > (size_t)count - offset || event.len <= strlen(names[matched]) ||
+            memcmp(buf + offset, names[matched], strlen(names[matched]) + 1) != 0 ||
+            event.wd != watches[matched] || event.mask != (masks[matched] | type_mask) ||
+            event.cookie == 0 || (matched == 1 && event.cookie != cookie))
+            break;
+        cookie = event.cookie;
+        offset += event.len;
+        matched++;
+    }
+    CHECK(matched == 2 && offset == (size_t)count,
+          "rename delivers ordered old/new events with a shared nonzero cookie");
+}
+
+/* Failed and no-op renames must leave the queue empty. A completed move
+ * must report both names on their parent watches with one nonzero cookie. */
+static void check_move_events(const char *dir, const char *old_path,
+                              const char *new_path, const char *target_path)
+{
+    int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    CHECK(fd >= 0, "create inotify instance");
+    if (fd < 0)
+        return;
+    int wd = inotify_add_watch(fd, dir, IN_MOVED_FROM | IN_MOVED_TO);
+    CHECK(wd >= 0, "watch rename parent");
+    if (wd < 0) {
+        close(fd);
+        return;
+    }
+
+    CHECK(renameat2_sys(old_path, new_path, RENAME_NOREPLACE) == -1 &&
+              errno == EEXIST, "failed rename before observing events");
+    CHECK(renameat2_sys(old_path, old_path, 0) == 0, "same-name rename succeeds");
+    _Alignas(struct inotify_event) char buf[512];
+    CHECK(read(fd, buf, sizeof(buf)) == -1 && errno == EAGAIN,
+          "failed and no-op renames emit no move events");
+    CHECK(renameat2_sys(old_path, new_path, 0) == 0, "replace watched entry");
+
+    check_move_pair(fd, wd, wd, 0);
+
+    CHECK(mkdir(target_path, 0700) == 0, "create second watched parent");
+    CHECK(mkdir(old_path, 0700) == 0, "create directory to move");
+    int target = open(target_path, O_DIRECTORY | O_RDONLY);
+    int target_wd = inotify_add_watch(fd, target_path, IN_MOVED_TO);
+    CHECK(target >= 0 && target_wd >= 0, "open and watch destination directory");
+    if (target >= 0 && target_wd >= 0) {
+        CHECK(syscall(SYS_renameat2, AT_FDCWD, old_path, target, "new", 0) == 0,
+              "move directory across watched parents using dirfd");
+        check_move_pair(fd, wd, target_wd, IN_ISDIR);
+        unlinkat(target, "new", AT_REMOVEDIR);
+    }
+    if (target >= 0)
+        close(target);
+    rmdir(old_path);
+    rmdir(target_path);
+    close(fd);
 }
 
 int main(void)
@@ -206,8 +278,7 @@ int main(void)
     CHECK(write_file(old_path, "replace-data") == 0, "create source for normal rename");
     CHECK(write_file(new_path, "existing-data") == 0, "create target for normal rename");
     errno = 0;
-    CHECK(renameat2_sys(old_path, new_path, 0) == 0,
-          "renameat2 flags=0 replaces existing destination");
+    check_move_events(base, old_path, new_path, target_path);
     CHECK(read_file_string(new_path, buf, sizeof(buf)) == 0 &&
               strcmp(buf, "replace-data") == 0,
           "flags=0 replacement writes source content to destination");
