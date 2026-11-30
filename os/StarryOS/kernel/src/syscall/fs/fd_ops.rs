@@ -1,13 +1,13 @@
-use alloc::{format, string::ToString, sync::Arc, vec::Vec};
+use alloc::{format, sync::Arc};
 use core::{
     ffi::{c_char, c_int},
     mem::size_of,
     ops::DerefMut,
 };
 
-use ax_fs_ng::vfs::{FileBackend, OpenOptions, OpenResult};
+use ax_fs_ng::vfs::{OpenOptions, OpenResult};
 use ax_memory_addr::PAGE_SIZE_4K;
-use axfs_ng_vfs::{MountNamespace, NodeType, VfsError};
+use axfs_ng_vfs::{NodeType, VfsError};
 use bitflags::bitflags;
 use linux_raw_sys::general::*;
 
@@ -16,11 +16,11 @@ use crate::{
     StarryError, StarryResult,
     device::{DeviceOpen, driver_at},
     file::{
-        Directory, FD_TABLE, File, FileDescriptor, FileLike, MountTableFile, NsFd, Pipe,
-        add_file_like, close_file_like, get_file_like, memfd::Memfd, with_fs,
+        Directory, FD_TABLE, File, FileDescriptor, FileLike, MountTableFile, MountTableSource,
+        NsFd, Pipe, add_file_like, close_file_like, get_file_like, memfd::Memfd, with_fs,
     },
     mm::{VmMutPtr, VmPtr, vm_load, vm_load_path_string},
-    pseudofs::dev::tty,
+    pseudofs::{DeviceOpenAction, dev::tty},
     sync::RawSpinRwLock,
     task::{
         TgidNumber, TidNumber, current_pid_view, get_user_process_data_by_number,
@@ -84,11 +84,10 @@ fn add_to_fd(
     current: &crate::task::UserTaskRef,
     result: OpenResult,
     flags: u32,
-    mount_table_namespace: Option<Arc<MountNamespace>>,
 ) -> StarryResult<i32> {
     let mut controlling_terminal = None;
     let f: Arc<dyn FileLike> = match result {
-        OpenResult::File(mut file) => {
+        OpenResult::File(file) => {
             if flags & O_PATH != 0 {
                 return add_file_like(Arc::new(File::new(file, flags)?), flags & O_CLOEXEC != 0);
             }
@@ -102,93 +101,33 @@ fn add_to_fd(
                 });
                 return Ok(fd);
             }
-            if file.location().node_type().is_device() {
-                let device = driver_at(file.location())?;
-                let inner = device.as_any();
-                #[cfg(feature = "uvc")]
-                if crate::pseudofs::dev::video::is_video_device(inner) {
-                    let wrapped = crate::pseudofs::dev::video::open_video_file(inner, file, flags)?;
-                    if flags & O_NONBLOCK != 0 {
-                        wrapped.set_nonblocking(true)?;
-                    }
-                    return add_file_like(wrapped, flags & O_CLOEXEC != 0);
-                }
-                if crate::pseudofs::usbfs::is_usbfs_device(inner) {
-                    let wrapped = crate::pseudofs::usbfs::open_usbfs_file(inner, file, flags)?;
-                    if flags & O_NONBLOCK != 0 {
-                        wrapped.set_nonblocking(true)?;
-                    }
-                    return add_file_like(wrapped, flags & O_CLOEXEC != 0);
-                }
-                if crate::pseudofs::dev::card0::is_card0_device(inner) {
-                    let wrapped = crate::pseudofs::dev::card0::open_card0_file(inner, file, flags)?;
-                    if flags & O_NONBLOCK != 0 {
-                        wrapped.set_nonblocking(true)?;
-                    }
-                    return add_file_like(wrapped, flags & O_CLOEXEC != 0);
-                }
-                #[cfg(feature = "rknpu")]
-                if crate::pseudofs::dev::card1::is_card1_device(inner) {
-                    let wrapped = crate::pseudofs::dev::card1::open_card1_file(file, flags)?;
-                    if flags & O_NONBLOCK != 0 {
-                        wrapped.set_nonblocking(true)?;
-                    }
-                    return add_file_like(wrapped, flags & O_CLOEXEC != 0);
-                }
-                // `/dev/rga` is served by a per-open `RgaFile` holding this open's handle/
-                // request session; `dup`/`fork` share its Arc and it is freed at last close.
-                #[cfg(feature = "rga")]
-                if crate::pseudofs::dev::rga::is_rga_device(inner) {
-                    let wrapped = crate::pseudofs::dev::rga::open_rga_file(file, flags)?;
-                    if flags & O_NONBLOCK != 0 {
-                        wrapped.set_nonblocking(true)?;
-                    }
-                    return add_file_like(wrapped, flags & O_CLOEXEC != 0);
-                }
-                if let Some(ptmx) = inner.downcast_ref::<tty::Ptmx>() {
-                    let loc = ptmx.open_pty(file.location())?;
-                    file = ax_fs_ng::vfs::File::new(FileBackend::Direct(loc), file.flags());
-                } else if inner.is::<tty::CurrentTty>() {
-                    // Linux tty_open_current_tty() reports ENXIO when there is none.
-                    let term = current
-                        .as_thread()
-                        .proc_data
-                        .controlling_terminal()
-                        .ok_or(StarryError::NoSuchDeviceOrAddress)?;
-                    let target = tty::terminal_device(term.as_ref()).ok_or_else(|| {
-                        warn!("unknown controlling terminal type for /dev/tty");
-                        StarryError::BadState
-                    })?;
-                    let loc = match target {
-                        tty::TerminalDevice::Location(location) => location,
-                        tty::TerminalDevice::Path(path) => {
-                            ax_fs_ng::vfs::current_fs_context().lock().resolve(&path)?
-                        }
-                    };
-                    file = ax_fs_ng::vfs::File::new(FileBackend::Direct(loc), file.flags());
-                }
+            let mount_table = file.location().user_data().get::<MountTableSource>();
+            if let Some(source) = mount_table {
+                let opened = MountTableFile::open(current, &source, file, flags)?;
+                return install_open_file(opened, flags);
             }
-            let file = if file.location().node_type().is_device() {
-                let device = DeviceOpen::new(driver_at(file.location())?, flags & O_EXCL != 0)?;
+            if file.location().node_type().is_device() {
+                let driver = driver_at(file.location())?;
+                let (file, driver) = match driver.open_file(current, file, flags)? {
+                    DeviceOpenAction::Direct(file) => (file, driver),
+                    DeviceOpenAction::Redirect(file) => {
+                        let redirected = driver_at(file.location())?;
+                        (file, redirected)
+                    }
+                    DeviceOpenAction::Session(file) => return install_open_file(file, flags),
+                };
+                let device = DeviceOpen::new(driver, flags & O_EXCL != 0)?;
                 if flags & O_NOCTTY == 0 && flags & O_ACCMODE != O_WRONLY {
                     controlling_terminal = Some(file.location().clone());
                 }
                 Arc::new(File::new_device(file, flags, device)?)
             } else {
                 Arc::new(File::new(file, flags)?)
-            };
-            if let Some(namespace) = mount_table_namespace {
-                MountTableFile::new(file, &namespace)
-            } else {
-                file
             }
         }
         OpenResult::Dir(dir) => Arc::new(Directory::new(dir, flags)?),
     };
-    if flags & O_NONBLOCK != 0 {
-        f.set_nonblocking(true)?;
-    }
-    let fd = add_file_like(f, flags & O_CLOEXEC != 0)?;
+    let fd = install_open_file(f, flags)?;
     // Linux reserves the descriptor before tty_open() makes the terminal the
     // caller's, so an open refused for want of one changes no session.
     if let Some(location) = controlling_terminal {
@@ -197,35 +136,11 @@ fn add_to_fd(
     Ok(fd)
 }
 
-fn mount_table_namespace(
-    current: &crate::task::UserTaskRef,
-    result: &OpenResult,
-) -> Option<Arc<MountNamespace>> {
-    let OpenResult::File(file) = result else {
-        return None;
-    };
-    let path = file.location().absolute_path().ok()?.to_string();
-    let components: Vec<_> = path.trim_start_matches('/').split('/').collect();
-    let tid = match components.as_slice() {
-        ["proc", "mountinfo" | "mounts"] | ["proc", "self", "mountinfo" | "mounts"] => {
-            TidNumber::from(
-                current_pid_view()
-                    .visible_process_number(&current.as_thread().proc_data.identity())?
-                    .pid_number(),
-            )
-        }
-        ["proc", pid, "mountinfo" | "mounts"] => {
-            TidNumber::try_from(pid.parse::<u32>().ok()?).ok()?
-        }
-        ["proc", _, "task", tid, "mountinfo" | "mounts"] => {
-            TidNumber::try_from(tid.parse::<u32>().ok()?).ok()?
-        }
-        _ => return None,
-    };
-
-    let task = get_user_task_by_number(tid).ok()?;
-    let fs_context = task.as_thread().fs_context()?;
-    Some(fs_context.lock().mount_namespace().clone())
+fn install_open_file(file: Arc<dyn FileLike>, flags: u32) -> StarryResult<i32> {
+    if flags & O_NONBLOCK != 0 {
+        file.set_nonblocking(true)?;
+    }
+    add_file_like(file, flags & O_CLOEXEC != 0)
 }
 
 fn self_fd_number(path: &str) -> Option<c_int> {
@@ -303,7 +218,7 @@ fn try_reopen_self_file(
         options
             .open_loc_with_credentials(location.clone(), &mutation_cred)
             .map_err(StarryError::from)
-            .and_then(|result| add_to_fd(current, result, flags, None))
+            .and_then(|result| add_to_fd(current, result, flags))
             .map(|fd| fd as isize),
     )
 }
@@ -543,8 +458,7 @@ pub fn sys_openat(
     let result = with_fs(dirfd, |fs| {
         Ok(options.open_with_credentials(fs, path, &mutation_cred)?)
     })?;
-    let mount_table_namespace = mount_table_namespace(current, &result);
-    let fd = add_to_fd(current, result, flags as _, mount_table_namespace)?;
+    let fd = add_to_fd(current, result, flags as _)?;
     if should_notify_create {
         let file = get_file_like(fd)?;
         crate::file::inotify::notify_create_path(file.path().as_ref(), false);
@@ -643,8 +557,7 @@ pub fn sys_openat2(
                     return Err(StarryError::AlreadyExists);
                 }
                 if location.node_type() == NodeType::Symlink
-                    && (must_be_dir
-                        || uflags & (O_PATH | O_NOFOLLOW) != (O_PATH | O_NOFOLLOW))
+                    && (must_be_dir || uflags & (O_PATH | O_NOFOLLOW) != (O_PATH | O_NOFOLLOW))
                 {
                     return Err(StarryError::FilesystemLoop);
                 }
@@ -659,8 +572,7 @@ pub fn sys_openat2(
         let fs = fs.with_current_dir(parent)?;
         Ok(options.open_with_credentials(&fs, name.as_ref(), &mutation_cred)?)
     })?;
-    let mount_table_namespace = mount_table_namespace(current, &result);
-    add_to_fd(current, result, flags as u32, mount_table_namespace).map(|fd| fd as isize)
+    add_to_fd(current, result, flags as u32).map(|fd| fd as isize)
 }
 
 /// Open a file by `filename` and insert it into the file descriptor table.

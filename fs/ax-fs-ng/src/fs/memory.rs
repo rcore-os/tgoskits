@@ -18,7 +18,7 @@ use axfs_ng_vfs::{
     CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
     DirectoryCursor, FileNode, FileNodeOps, FileRangeOperation, Filesystem, FilesystemMountLease,
     FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType,
-    PreallocationMode, Reference, RenameOptions, StatFs, TypeMap, VfsError, VfsResult,
+    PreallocationMode, Reference, RenameOptions, StatFs, SymlinkOps, TypeMap, VfsError, VfsResult,
     WeakDirEntry, XattrOps, XattrSetMode,
 };
 use hashbrown::HashMap;
@@ -265,7 +265,7 @@ impl MemoryFs {
         )?;
         Ok(DirEntry::new_file(
             FileNode::new(MemoryNode::new(self.clone(), inode, None)),
-            NodeType::RegularFile,
+            axfs_ng_vfs::FileNodeKind::Regular,
             Reference::new(None, name.to_owned()),
         ))
     }
@@ -607,11 +607,12 @@ impl MemoryNode {
                 reference,
             )
         } else {
-            DirEntry::new_file(
-                FileNode::new(MemoryNode::new(fs, inode, None)),
-                node_type,
-                reference,
-            )
+            let node = MemoryNode::new(fs, inode, None);
+            if node_type == NodeType::Symlink {
+                DirEntry::new_symlink(node, reference)
+            } else {
+                DirEntry::new_file(FileNode::new(node), node_type.try_into()?, reference)
+            }
         })
     }
 
@@ -648,9 +649,8 @@ impl MemoryNode {
         // IRQ-safe directory lock so no blocking lock is acquired in atomic context.
         *file.symlink.lock() = Some(target);
 
-        let entry = DirEntry::new_file(
-            FileNode::new(MemoryNode::new(self.fs.clone(), inode.clone(), None)),
-            NodeType::Symlink,
+        let entry = DirEntry::new_symlink(
+            MemoryNode::new(self.fs.clone(), inode.clone(), None),
             Reference::new(
                 self.this.as_ref().and_then(WeakDirEntry::upgrade),
                 name.to_owned(),
@@ -742,16 +742,20 @@ impl NodeOps for MemoryNode {
     }
 }
 
+impl SymlinkOps for MemoryNode {
+    fn read_link(&self) -> VfsResult<String> {
+        self.inode
+            .as_file()?
+            .symlink
+            .lock()
+            .clone()
+            .ok_or(VfsError::InvalidData)
+    }
+}
+
 impl FileNodeOps for MemoryNode {
-    fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
-        let file = self.inode.as_file()?;
-        if let Some(symlink) = file.symlink.lock().as_ref() {
-            assert_eq!(offset, 0);
-            let len = buf.len().min(symlink.len());
-            buf[..len].copy_from_slice(&symlink.as_bytes()[..len]);
-            return Ok(len);
-        }
-        unreachable!("page cache should handle reading");
+    fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
+        unreachable!("page cache should handle reading")
     }
 
     fn write_at(&self, _buf: &[u8], _offset: u64) -> VfsResult<usize> {

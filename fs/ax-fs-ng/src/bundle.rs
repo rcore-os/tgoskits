@@ -74,7 +74,7 @@ pub(crate) fn exists(context: &FsContext, path: &str) -> VfsResult<bool> {
 
 pub(crate) fn flush(context: &FsContext) -> VfsResult<()> {
     #[cfg(feature = "vfs")]
-    crate::file::sync_filesystem_cached_files(context.root_dir().filesystem())?;
+    crate::file::sync_filesystem_cached_files(context.root_dir().mountpoint().filesystem_id())?;
     context.root_dir().filesystem().flush()
 }
 

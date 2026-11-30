@@ -65,7 +65,7 @@ pub fn new_from_file(
     let region = BlockRegion::from_num_blocks(device.num_blocks());
     match kind {
         #[cfg(feature = "ext4")]
-        FilesystemKind::Ext4 => ext4::Ext4Filesystem::new(Box::new(device), region),
+        FilesystemKind::Ext4 => new_ext4(Box::new(device), region, read_only, None),
         FilesystemKind::Fat => new_fat(Box::new(device), region, None),
         #[cfg(not(feature = "ext4"))]
         FilesystemKind::Ext4 => Err(axfs_ng_vfs::VfsError::OperationNotSupported),
@@ -131,7 +131,7 @@ pub(crate) fn new_from_handle_with_kind_readonly(
         FilesystemKind::Ext4 => {
             #[cfg(feature = "ext4")]
             {
-                ext4::Ext4Filesystem::new_with_access(backend, region, readonly, Some(permissions))?
+                new_ext4(backend, region, readonly, Some(permissions))?
             }
             #[cfg(not(feature = "ext4"))]
             {
@@ -177,6 +177,23 @@ pub(crate) fn new_from_handle_with_kind_readonly(
     Err(axfs_ng_vfs::VfsError::OperationNotSupported)
 }
 
+#[cfg(feature = "ext4")]
+fn new_ext4(
+    dev: Box<dyn FsBlockDevice>,
+    region: BlockRegion,
+    readonly: bool,
+    permissions: Option<ax_block::VolumePermissions>,
+) -> VfsResult<Filesystem> {
+    ext4::Ext4Filesystem::new_with_access(
+        dev,
+        region,
+        readonly,
+        permissions,
+        crate::filesystem_domain(),
+        Arc::new(crate::file::PageCacheHost),
+    )
+}
+
 #[cfg(feature = "fat")]
 fn new_fat(
     dev: Box<dyn FsBlockDevice>,
@@ -203,7 +220,12 @@ pub(crate) fn new_from_prepared_ext4(
     region: BlockRegion,
     mounted: MountedExt4,
 ) -> VfsResult<Filesystem> {
-    let filesystem = ext4::Ext4Filesystem::from_mounted(mounted)?;
+    let filesystem = ext4::Ext4Filesystem::from_mounted(
+        mounted,
+        None,
+        crate::filesystem_domain(),
+        Arc::new(crate::file::PageCacheHost),
+    )?;
     let mut registry = NATIVE_FILESYSTEMS.lock();
     registry.retain(|entry| entry.filesystem.is_alive());
     registry.push(NativeFilesystem {

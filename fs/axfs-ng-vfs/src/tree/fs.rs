@@ -1,15 +1,15 @@
 use alloc::{string::String, sync::Arc};
 use core::{any::Any, time::Duration};
 
-use axfs_ng_vfs::{
-    DeviceId, DirEntry, DirNode, Filesystem, FilesystemMountLease, FilesystemOps, Metadata,
-    MetadataUpdate, NodeOps, NodePermission, NodeType, Reference, StatFs, VfsResult,
-    path::MAX_NAME_LEN,
-};
+use ax_sync::RawSpinLock;
 use slab::Slab;
 
 use super::DirMaker;
-use crate::sync::RawSpinLock;
+use crate::{
+    DeviceId, DirEntry, DirNode, Filesystem, FilesystemMountLease, FilesystemOps, Metadata,
+    MetadataUpdate, NodeOps, NodePermission, NodeType, Reference, StatFs, VfsDomain, VfsResult,
+    WeakDirEntry, path::MAX_NAME_LEN,
+};
 
 /// Returns a dummy filesystem statistics.
 pub fn dummy_stat_fs(fs_type: u32) -> StatFs {
@@ -33,20 +33,40 @@ pub struct SimpleFs {
     name: String,
     fs_type: u32,
     inodes: RawSpinLock<Slab<()>>,
-    root: RawSpinLock<Option<DirEntry>>,
+    root: RawSpinLock<Option<WeakDirEntry>>,
+}
+
+#[derive(Debug)]
+struct TreeMountLease {
+    root: DirEntry,
+    _backend_lease: Option<Arc<dyn FilesystemMountLease>>,
+}
+
+impl FilesystemMountLease for TreeMountLease {}
+
+impl Drop for TreeMountLease {
+    fn drop(&mut self) {
+        // Remove the positive dentry/parent cycles before releasing the tree.
+        self.root
+            .as_dir()
+            .expect("tree root directory")
+            .clear_cached_entries();
+    }
 }
 
 impl SimpleFs {
     /// Creates a new simple filesystem.
     pub fn new_with(
+        domain: &Arc<VfsDomain>,
         name: String,
         fs_type: u32,
         root: impl FnOnce(Arc<Self>) -> DirMaker,
     ) -> Filesystem {
-        Self::new_with_mount_lease(name, fs_type, None, root)
+        Self::new_with_mount_lease(domain, name, fs_type, None, root)
     }
 
     pub fn new_with_mount_lease(
+        domain: &Arc<VfsDomain>,
         name: String,
         fs_type: u32,
         lease: Option<Arc<dyn FilesystemMountLease>>,
@@ -58,16 +78,14 @@ impl SimpleFs {
             inodes: RawSpinLock::new(Slab::new()),
             root: RawSpinLock::new(None),
         });
-        let root = root(fs.clone());
-        fs.set_root(DirEntry::new_dir(
-            |this| DirNode::new(root(this)),
-            Reference::root(),
-        ));
-        Filesystem::new_with_mount_lease(ax_fs_ng::filesystem_domain(), fs, lease)
-    }
-
-    fn set_root(&self, root: DirEntry) {
-        *self.root.lock_irqsave() = Some(root);
+        let make_root = root(fs.clone());
+        let root = DirEntry::new_dir(|this| DirNode::new(make_root(this)), Reference::root());
+        *fs.root.lock_irqsave() = Some(root.downgrade());
+        let tree = Arc::new(TreeMountLease {
+            root,
+            _backend_lease: lease,
+        });
+        Filesystem::new_with_mount_lease(domain, fs, Some(tree))
     }
 
     fn alloc_inode(&self) -> u64 {
@@ -85,7 +103,11 @@ impl FilesystemOps for SimpleFs {
     }
 
     fn root_dir(&self) -> DirEntry {
-        self.root.lock_irqsave().clone().unwrap()
+        self.root
+            .lock_irqsave()
+            .as_ref()
+            .and_then(WeakDirEntry::upgrade)
+            .expect("published tree root")
     }
 
     fn stat(&self) -> VfsResult<StatFs> {
@@ -128,6 +150,10 @@ impl SimpleFsNode {
             ino,
             metadata: RawSpinLock::new(metadata),
         }
+    }
+    /// Sets the driver number of a special inode assembled by this filesystem's caller.
+    pub fn set_device_id(&self, id: DeviceId) {
+        self.metadata.lock_irqsave().rdev = id;
     }
 }
 

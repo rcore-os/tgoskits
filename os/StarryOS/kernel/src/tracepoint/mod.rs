@@ -34,7 +34,7 @@ use registry::TracepointReclaimer;
 
 use crate::{
     StarryError, StarryResult,
-    pseudofs::{DirMaker, DirMapping, SeqObject, SimpleDir, SimpleFs, SpecialFsFile},
+    pseudofs::{DirMaker, DirSchema, SeqObject, SimpleDir, SimpleFs, SpecialFsFile},
     sync::Mutex,
     task::{PidIdentityId, future::IrqNotify, try_current_user_irq_view},
 };
@@ -786,7 +786,7 @@ mod identity_trace_tests {
 
 /// Initialize events directory in debugfs
 fn init_events(fs: Arc<SimpleFs>) -> DirMaker {
-    let mut events_root = DirMapping::new();
+    let mut events_root = DirSchema::new();
     let mut subsystem = BTreeMap::new();
 
     for ext_tp in TRACE_STATE.ext_tracepoints.deref().values() {
@@ -796,13 +796,13 @@ fn init_events(fs: Arc<SimpleFs>) -> DirMaker {
 
         let subsystem_root = {
             if !subsystem.contains_key(subsystem_name) {
-                let new_root = DirMapping::new();
+                let new_root = DirSchema::new();
                 subsystem.insert(subsystem_name.to_string(), new_root);
             }
             subsystem.get_mut(subsystem_name).unwrap()
         };
 
-        let mut event_root = DirMapping::new();
+        let mut event_root = DirSchema::new();
         event_root.add(
             "enable",
             SpecialFsFile::new_regular_with_perm(
@@ -858,7 +858,7 @@ fn init_events(fs: Arc<SimpleFs>) -> DirMaker {
 
 /// Initialize tracing directory in debugfs
 pub fn init_tracing_dir(fs: Arc<SimpleFs>) -> DirMaker {
-    let mut tracing_root = DirMapping::new();
+    let mut tracing_root = DirSchema::new();
     tracing_root.set_cacheable(false);
 
     tracing_root.add(

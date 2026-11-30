@@ -1,17 +1,22 @@
 use alloc::sync::Arc;
 
-use super::{DirMaker, DirMapping, SimpleDir, SimpleFile, SimpleFs};
+use super::{DirMaker, DirSchema, SimpleDir, SimpleFile, SimpleFs};
 
 const DEBUGFS_MAGIC: u32 = 0x64626720;
 
 /// Create a new debugfs filesystem.
 pub fn new_debugfs() -> axfs_ng_vfs::Filesystem {
     // TODO: update fs_type
-    SimpleFs::new_with("debugfs".into(), DEBUGFS_MAGIC, debugfs_builder)
+    SimpleFs::new_with(
+        ax_fs_ng::filesystem_domain(),
+        "debugfs".into(),
+        DEBUGFS_MAGIC,
+        debugfs_builder,
+    )
 }
 
 fn debugfs_builder(fs: Arc<SimpleFs>) -> DirMaker {
-    let mut root = DirMapping::new();
+    let mut root = DirSchema::new();
     let tracing = crate::tracepoint::init_tracing_dir(fs.clone());
     root.add("tracing", tracing);
     root.add(
@@ -53,7 +58,10 @@ fn debugfs_builder(fs: Arc<SimpleFs>) -> DirMaker {
     #[cfg(feature = "qperf-metrics")]
     root.add(
         "file_lock_metrics",
-        SimpleFile::new_regular(fs.clone(), || Ok(crate::syscall::render_file_lock_metrics())),
+        SimpleFile::new_regular(
+            fs.clone(),
+            || Ok(crate::syscall::render_file_lock_metrics()),
+        ),
     );
     SimpleDir::new_maker(fs, Arc::new(root))
 }
@@ -132,8 +140,12 @@ fn render_queue_snapshots(
         render_optional_cpu(&mut output, stats.last_irq_cpu);
         output.push(' ');
         render_optional_cpu(&mut output, stats.last_poll_cpu);
-        writeln!(output, " {} {}", stats.irq_to_poll_remote_wake, stats.rx_drops)
-            .expect("write to String cannot fail");
+        writeln!(
+            output,
+            " {} {}",
+            stats.irq_to_poll_remote_wake, stats.rx_drops
+        )
+        .expect("write to String cannot fail");
     }
     output
 }

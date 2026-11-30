@@ -710,7 +710,7 @@ pub fn sys_umount2(
 
     // Flush this filesystem's closed-file cache before its own flush. An
     // unrelated filesystem's busy mapping must not reject this unmount.
-    ax_fs_ng::file::sync_filesystem_cached_files(target.filesystem())?;
+    ax_fs_ng::file::sync_filesystem_cached_files(target.mountpoint().filesystem_id())?;
 
     target.commit_unmount(plan)?;
     crate::file::notify_mount_namespace_changed(&mount_namespace);

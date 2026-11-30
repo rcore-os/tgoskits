@@ -23,12 +23,14 @@ use core::{
 };
 
 use ax_io::prelude::*;
-use axfs_ng_vfs::{FileNode, FilesystemCapabilities, FilesystemOps, Location, VfsError, VfsResult};
+#[cfg(feature = "ext4")]
+use axfs_ng_vfs::{CacheHost, CacheWriteback};
+use axfs_ng_vfs::{
+    FileNode, FilesystemCapabilities, FilesystemId, InodeId, Location, VfsError, VfsResult,
+};
 use pages::CachedPages;
 pub(crate) use prefetch::start_background_readahead;
 use readahead::ReadAheadState;
-#[cfg(all(feature = "vfs", feature = "ext4"))]
-pub(crate) use reclaim::prune_cached_files;
 #[cfg(feature = "vfs")]
 pub use reclaim::{page_cache_reclaim, sync_all_cached_files, sync_filesystem_cached_files};
 #[cfg(feature = "vfs")]
@@ -48,7 +50,7 @@ const DIRTY_PAGE_BACKGROUND_WATERMARK: usize = DISK_PAGE_CACHE_CAP * 3 / 4;
 const DIRTY_PAGE_HARD_WATERMARK: usize = DISK_PAGE_CACHE_CAP * 7 / 8;
 const DIRTY_PAGE_LOW_WATERMARK: usize = DISK_PAGE_CACHE_CAP / 2;
 
-type CachedFileKey = (usize, u64);
+type CachedFileKey = (FilesystemId, InodeId);
 type InodeCacheIndex = BTreeMap<CachedFileKey, Weak<CachedFileShared>>;
 
 static CACHED_FILE_BY_INODE: ax_lazyinit::LazyLock<Mutex<InodeCacheIndex>> =
@@ -317,6 +319,8 @@ struct CachedFileShared {
     writeback_lock: Mutex<()>,
     mapping_endpoint: Mutex<Option<Weak<dyn CacheMappingEndpoint>>>,
     backing: Option<FileNode>,
+    #[cfg(feature = "vfs")]
+    filesystem_id: Option<FilesystemId>,
     len: AtomicU64,
     /// Generation of mapping-changing file operations (truncate, hole punch,
     /// collapse/insert).  File-backed VMAs snapshot this value so stale page
@@ -333,7 +337,11 @@ struct CachedFileShared {
 }
 
 impl CachedFileShared {
-    pub fn new(len: u64, backing: FileNode) -> Self {
+    pub fn new(
+        len: u64,
+        backing: FileNode,
+        #[cfg(feature = "vfs")] filesystem_id: FilesystemId,
+    ) -> Self {
         Self {
             identity: CachedFileIdentity::allocate(),
             page_cache: Mutex::new(CachedPages::new(Self::disk_reclaim_target(len))),
@@ -344,6 +352,8 @@ impl CachedFileShared {
             writeback_lock: Mutex::new(()),
             mapping_endpoint: Mutex::new(None),
             backing: Some(backing),
+            #[cfg(feature = "vfs")]
+            filesystem_id: Some(filesystem_id),
             len: AtomicU64::new(len),
             mapping_epoch: AtomicU64::new(0),
             mapping_update_in_progress: AtomicBool::new(false),
@@ -368,6 +378,8 @@ impl CachedFileShared {
             writeback_lock: Mutex::new(()),
             mapping_endpoint: Mutex::new(None),
             backing: None,
+            #[cfg(feature = "vfs")]
+            filesystem_id: None,
             len: AtomicU64::new(len),
             mapping_epoch: AtomicU64::new(0),
             mapping_update_in_progress: AtomicBool::new(false),
@@ -633,14 +645,20 @@ impl CachedFile {
         }
 
         let len = location.len()?;
+        let filesystem_id = location.mountpoint().filesystem_id();
         let inode_key = capabilities
             .contains(FilesystemCapabilities::SHARED_INODE_CACHE)
-            .then(|| cached_file_key(&location));
+            .then(|| (filesystem_id, InodeId::new(location.inode())));
         let candidate = if in_memory {
             Arc::new(CachedFileShared::new_unbounded(len))
         } else {
             let backing = location.entry().as_file()?.clone();
-            Arc::new(CachedFileShared::new(len, backing))
+            Arc::new(CachedFileShared::new(
+                len,
+                backing,
+                #[cfg(feature = "vfs")]
+                filesystem_id,
+            ))
         };
         let (created, owner_created) = if let Some(key) = inode_key {
             publish_inode_cached_file(key, candidate)
@@ -1287,14 +1305,6 @@ impl CachedFile {
     }
 }
 
-fn filesystem_key(filesystem: &dyn FilesystemOps) -> usize {
-    filesystem as *const dyn FilesystemOps as *const () as usize
-}
-
-fn cached_file_key(location: &Location) -> CachedFileKey {
-    (filesystem_key(location.filesystem()), location.inode())
-}
-
 fn publish_inode_cached_file(
     key: CachedFileKey,
     candidate: Arc<CachedFileShared>,
@@ -1312,11 +1322,10 @@ fn publish_inode_cached_file(
 /// Retires the reclaim ownership after the last mount and open file leave.
 /// The filesystem serializes this operation against acquiring a new lease.
 #[cfg(feature = "ext4")]
-pub(crate) fn retire_filesystem_cache(filesystem: &dyn FilesystemOps) -> VfsResult<()> {
-    let key = filesystem_key(filesystem);
+pub(crate) fn retire_filesystem_cache(id: FilesystemId) -> VfsResult<()> {
     let files: Vec<_> = CACHED_FILE_BY_INODE
         .lock()
-        .range((key, 0)..=(key, u64::MAX))
+        .range((id, InodeId::MIN)..=(id, InodeId::MAX))
         .filter_map(|(_, cached)| cached.upgrade())
         .collect();
     let mut first_error = None;
@@ -1333,10 +1342,10 @@ pub(crate) fn retire_filesystem_cache(filesystem: &dyn FilesystemOps) -> VfsResu
 }
 
 #[cfg(feature = "ext4")]
-pub(crate) fn forget_cached_file_key(filesystem: &dyn FilesystemOps, inode: u64) {
+pub(crate) fn forget_cached_file_key(id: FilesystemId, inode: InodeId) {
     let cached = CACHED_FILE_BY_INODE
         .lock()
-        .remove(&(filesystem_key(filesystem), inode))
+        .remove(&(id, inode))
         .and_then(|cached| cached.upgrade());
     #[cfg(feature = "vfs")]
     if let Some(cached) = cached {
@@ -1359,45 +1368,48 @@ mod tests;
 #[cfg(all(test, feature = "vfs"))]
 pub(crate) use tests::BusyDirtyCachedFile;
 
-/// Flushes this filesystem's buffered pages before the filesystem commits metadata.
+/// Supplies page-cache operations without exposing cache internals to a backend.
 #[cfg(feature = "ext4")]
-pub(crate) fn writeback_filesystem_pages(filesystem: &dyn FilesystemOps) -> VfsResult<()> {
-    writeback_filesystem_pages_with(
-        filesystem,
-        CachedFileShared::writeback_dirty_for_global_sync,
-    )
-}
-
-/// Leaves contended pages dirty for a later periodic pass. Explicit sync and
-/// unmount continue to require protection of every selected page.
-#[cfg(feature = "ext4")]
-pub(crate) fn writeback_filesystem_pages_periodic(filesystem: &dyn FilesystemOps) -> VfsResult<()> {
-    writeback_filesystem_pages_with(filesystem, CachedFileShared::writeback_dirty_for_periodic)
-}
+pub(crate) struct PageCacheHost;
 
 #[cfg(feature = "ext4")]
-fn writeback_filesystem_pages_with(
-    filesystem: &dyn FilesystemOps,
-    writeback: fn(&CachedFileShared) -> VfsResult<()>,
-) -> VfsResult<()> {
-    #[cfg(feature = "vfs")]
-    {
-        reclaim::writeback_cached_files(Some(filesystem), writeback)
-    }
-    #[cfg(not(feature = "vfs"))]
-    {
-        let key = filesystem_key(filesystem);
-        let files: Vec<_> = CACHED_FILE_BY_INODE
-            .lock()
-            .range((key, 0)..=(key, u64::MAX))
-            .filter_map(|(_, cached)| cached.upgrade())
-            .collect();
-        let mut first_error = None;
-        for file in files {
-            if let Err(error) = writeback(&file) {
-                first_error.get_or_insert(error);
-            }
+impl CacheHost for PageCacheHost {
+    fn writeback_filesystem(&self, id: FilesystemId, mode: CacheWriteback) -> VfsResult<()> {
+        let writeback = match mode {
+            CacheWriteback::Sync => CachedFileShared::writeback_dirty_for_global_sync,
+            CacheWriteback::Periodic => CachedFileShared::writeback_dirty_for_periodic,
+        };
+        #[cfg(feature = "vfs")]
+        {
+            reclaim::writeback_cached_files(Some(id), writeback)
         }
-        first_error.map_or(Ok(()), Err)
+        #[cfg(not(feature = "vfs"))]
+        {
+            let files: Vec<_> = CACHED_FILE_BY_INODE
+                .lock()
+                .range((id, InodeId::MIN)..=(id, InodeId::MAX))
+                .filter_map(|(_, cached)| cached.upgrade())
+                .collect();
+            let mut first_error = None;
+            for file in files {
+                if let Err(error) = writeback(&file) {
+                    first_error.get_or_insert(error);
+                }
+            }
+            first_error.map_or(Ok(()), Err)
+        }
+    }
+
+    fn retire_filesystem(&self, id: FilesystemId) -> VfsResult<()> {
+        retire_filesystem_cache(id)
+    }
+
+    fn forget_inode(&self, id: FilesystemId, inode: InodeId) {
+        forget_cached_file_key(id, inode);
+    }
+
+    fn prune_unused(&self) {
+        #[cfg(feature = "vfs")]
+        reclaim::prune_cached_files();
     }
 }

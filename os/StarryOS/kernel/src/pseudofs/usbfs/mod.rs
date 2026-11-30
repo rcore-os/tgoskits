@@ -12,7 +12,6 @@ use alloc::{
     vec::Vec,
 };
 use core::{
-    any::Any,
     cell::Cell,
     future::poll_fn,
     mem::size_of,
@@ -42,15 +41,20 @@ use crate::{
 
 fn create_filesystem(manager: Arc<UsbFsManager>) -> Filesystem {
     info!("usbfs: creating filesystem instance");
-    SimpleFs::new_with("usbfs".into(), descriptor::USBFS_MAGIC, move |fs| {
-        SimpleDir::new_maker(
-            fs.clone(),
-            Arc::new(UsbRootDir {
-                fs: fs.clone(),
-                manager: manager.clone(),
-            }),
-        )
-    })
+    SimpleFs::new_with(
+        ax_fs_ng::filesystem_domain(),
+        "usbfs".into(),
+        descriptor::USBFS_MAGIC,
+        move |fs| {
+            SimpleDir::new_maker(
+                fs.clone(),
+                Arc::new(UsbRootDir {
+                    fs: fs.clone(),
+                    manager: manager.clone(),
+                }),
+            )
+        },
+    )
 }
 
 pub(crate) fn new_usbfs() -> StarryResult<Option<Filesystem>> {
@@ -217,19 +221,12 @@ pub(crate) fn acquire_usb_device_generation(
         .map(|lease| UsbDeviceHandle { lease })
 }
 
-pub(crate) fn is_usbfs_device(inner: &dyn Any) -> bool {
-    inner.is::<tree::UsbDeviceOps>()
-}
-
-pub(crate) fn open_usbfs_file(
-    inner: &dyn Any,
+fn open_usbfs_file(
+    ops: &tree::UsbDeviceOps,
     file: ax_fs_ng::File,
     open_flags: u32,
 ) -> StarryResult<Arc<dyn FileLike>> {
-    let ops = inner
-        .downcast_ref::<tree::UsbDeviceOps>()
-        .ok_or(crate::StarryError::InvalidInput)?;
-    let manager = manager().ok_or(crate::StarryError::NoSuchDevice)?;
+    let manager = ops.manager.clone();
     let (snapshot, generation) = manager
         .device_snapshot_with_generation(ops.bus_num, ops.device_num)
         .ok_or(crate::StarryError::NoSuchDevice)?;
@@ -2194,7 +2191,8 @@ mod reap_tests {
         let base = KernelFile::new(
             ax_fs_ng::File::open(&context, "/001/001").unwrap(),
             O_RDONLY,
-        ).unwrap();
+        )
+        .unwrap();
         let (snapshot, generation) = manager.device_snapshot_with_generation(1, 1).unwrap();
         Arc::new(UsbDeviceFile {
             base,

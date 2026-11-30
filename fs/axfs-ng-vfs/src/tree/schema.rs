@@ -7,16 +7,15 @@ use alloc::{
 };
 use core::any::Any;
 
-use axfs_ng_vfs::{
-    DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, FileNode, FilesystemOps,
-    Metadata, MetadataUpdate, NodeOps, NodePermission, NodeType, Reference,
-    VfsError, VfsResult, WeakDirEntry,
-    path::{DOT, DOTDOT},
-};
 use inherit_methods_macro::inherit_methods;
 
-use super::{DirMaker, NodeOpsMux, SimpleFs, SimpleFsNode};
-use crate::pseudofs::NodeOpsMuxTy;
+use super::{DirMaker, NodeOpsMux, SchemaEntry, SimpleFs, SimpleFsNode};
+use crate::{
+    DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, FileNode, FilesystemOps,
+    Metadata, MetadataUpdate, NodeOps, NodePermission, NodeType, Reference, VfsError, VfsResult,
+    WeakDirEntry,
+    path::{DOT, DOTDOT, ValidatedName},
+};
 
 /// Operations for a simple directory.
 pub trait SimpleDirOps: Send + Sync + 'static {
@@ -46,7 +45,7 @@ pub trait SimpleDirOps: Send + Sync + 'static {
     }
 }
 
-impl SimpleDirOps for DirMapping {
+impl SimpleDirOps for DirSchema {
     fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
         Box::new(self.map.keys().map(|s| s.as_str().into()))
     }
@@ -55,8 +54,8 @@ impl SimpleDirOps for DirMapping {
         self.map
             .get(name)
             .map(|ty| match ty {
-                NodeOpsMuxTy::Static(ops) => ops.clone(),
-                NodeOpsMuxTy::Dynamic(maker) => maker(),
+                SchemaEntry::Static(ops) => ops.clone(),
+                SchemaEntry::Dynamic(maker) => maker(),
             })
             .ok_or(VfsError::NotFound)
     }
@@ -67,12 +66,12 @@ impl SimpleDirOps for DirMapping {
 }
 
 /// A mapping of directory names to entries.
-pub struct DirMapping {
-    map: BTreeMap<String, NodeOpsMuxTy>,
+pub struct DirSchema {
+    map: BTreeMap<String, SchemaEntry>,
     cacheable: bool,
 }
 
-impl DirMapping {
+impl DirSchema {
     /// Create a new empty directory mapping.
     pub fn new() -> Self {
         Self {
@@ -89,7 +88,7 @@ impl DirMapping {
     /// Add a new entry to the directory mapping.
     pub fn add(&mut self, name: impl Into<String>, ops: impl Into<NodeOpsMux>) {
         self.map
-            .insert(name.into(), NodeOpsMuxTy::Static(ops.into()));
+            .insert(name.into(), SchemaEntry::Static(ops.into()));
     }
 
     /// Add a new entry to the directory mapping, created on demand.
@@ -99,11 +98,11 @@ impl DirMapping {
         maker: impl Fn() -> NodeOpsMux + Send + Sync + 'static,
     ) {
         self.map
-            .insert(name.into(), NodeOpsMuxTy::Dynamic(Box::new(maker)));
+            .insert(name.into(), SchemaEntry::Dynamic(Box::new(maker)));
     }
 }
 
-impl Default for DirMapping {
+impl Default for DirSchema {
     fn default() -> Self {
         Self::new()
     }
@@ -144,7 +143,7 @@ impl<O: SimpleDirOps> SimpleDir<O> {
         Arc::new(Self { node, this, ops })
     }
 
-    pub(super) fn operations(&self) -> &O {
+    pub fn operations(&self) -> &O {
         &self.ops
     }
 
@@ -188,7 +187,7 @@ impl<O: SimpleDirOps> DirNodeOps for SimpleDir<O> {
             .map(Cow::Borrowed)
             .chain(self.ops.child_names());
 
-        let this_entry = self.this.upgrade().unwrap();
+        let this_entry = self.this.upgrade().ok_or(VfsError::NotFound)?;
         let this_dir = this_entry.as_dir()?;
 
         let mut count = 0;
@@ -217,7 +216,7 @@ impl<O: SimpleDirOps> DirNodeOps for SimpleDir<O> {
         Ok(count)
     }
 
-    fn lookup(&self, name: axfs_ng_vfs::path::ValidatedName<'_>) -> VfsResult<DirEntry> {
+    fn lookup(&self, name: ValidatedName<'_>) -> VfsResult<DirEntry> {
         let name = name.as_str();
         let ops = self.ops.lookup_child(name)?;
         let reference = Reference::new(self.this.upgrade(), name.to_owned());
@@ -225,9 +224,10 @@ impl<O: SimpleDirOps> DirNodeOps for SimpleDir<O> {
             NodeOpsMux::Dir(maker) => {
                 DirEntry::new_dir(|this| DirNode::new(maker(this)), reference)
             }
+            NodeOpsMux::Symlink(ops) => DirEntry::new_symlink(ops, reference),
             NodeOpsMux::File(ops) => {
                 let node_type = ops.metadata()?.node_type;
-                DirEntry::new_file(FileNode::new(ops.clone()), node_type, reference)
+                DirEntry::new_file(FileNode::new(ops), node_type.try_into()?, reference)
             }
         })
     }

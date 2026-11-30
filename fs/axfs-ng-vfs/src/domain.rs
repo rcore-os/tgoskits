@@ -14,6 +14,7 @@ use crate::{FilesystemRegistry, TypeMap};
 /// Namespace clones share the domain so mount propagation can update related
 /// namespaces under the same lock.
 pub struct VfsDomain {
+    pub(crate) id: u64,
     filesystem_types: FilesystemRegistry,
     extensions: RawSpinLock<TypeMap>,
     /// Acquired before node-local locks for topology mutations.
@@ -30,7 +31,12 @@ pub struct VfsDomain {
 impl VfsDomain {
     /// Allocates an independent VFS domain.
     pub fn new() -> Arc<Self> {
+        static NEXT_DOMAIN_ID: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_DOMAIN_ID
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .expect("VFS domain identity space exhausted");
         Arc::new(Self {
+            id,
             filesystem_types: FilesystemRegistry::new(),
             extensions: RawSpinLock::new(TypeMap::new()),
             topology: Mutex::new(()),

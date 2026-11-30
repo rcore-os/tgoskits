@@ -12,7 +12,7 @@
 use alloc::{sync::Arc, vec::Vec as AllocVec};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use axfs_ng_vfs::VfsResult;
+use axfs_ng_vfs::{FilesystemId, VfsResult};
 use heapless::Vec as InlineVec;
 
 use super::{CachedFileShared, InodeCacheIndex, PageCache};
@@ -225,17 +225,13 @@ pub fn sync_all_cached_files(_data_only: bool) -> VfsResult<()> {
 }
 
 pub(super) fn writeback_cached_files(
-    filesystem: Option<&dyn axfs_ng_vfs::FilesystemOps>,
+    filesystem: Option<FilesystemId>,
     writeback: fn(&CachedFileShared) -> VfsResult<()>,
 ) -> VfsResult<()> {
     let files = GLOBAL_CACHED_FILES.files.read().clone();
     let mut first_error = None;
     for file in &files {
-        if let Some(filesystem) = filesystem
-            && !file.backing.as_ref().is_some_and(|backing| {
-                super::filesystem_key(backing.filesystem()) == super::filesystem_key(filesystem)
-            })
-        {
+        if filesystem.is_some_and(|id| file.filesystem_id != Some(id)) {
             continue;
         }
         if let Err(error) = writeback(file)
@@ -251,7 +247,7 @@ pub(super) fn writeback_cached_files(
 }
 
 /// Writes back cached files belonging to one filesystem before its unmount.
-pub fn sync_filesystem_cached_files(filesystem: &dyn axfs_ng_vfs::FilesystemOps) -> VfsResult<()> {
+pub fn sync_filesystem_cached_files(filesystem: FilesystemId) -> VfsResult<()> {
     writeback_cached_files(
         Some(filesystem),
         CachedFileShared::writeback_dirty_for_global_sync,

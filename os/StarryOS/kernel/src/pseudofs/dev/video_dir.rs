@@ -6,18 +6,18 @@ use axfs_ng_vfs::{DeviceId, NodeType, VfsError, VfsResult};
 
 use super::{uvc_camera, video};
 use crate::pseudofs::{
-    Device, DirMapping, NodeOpsMux, SimpleDirOps, SimpleFs, usbfs::UsbDeviceSnapshotInfo,
+    Device, DirSchema, NodeOpsMux, SimpleDirOps, SimpleFs, usbfs::UsbDeviceSnapshotInfo,
 };
 
 /// Keep the static `/dev` entries stable for nested mounts while resolving
 /// camera entries against the current USB topology.
 pub(super) struct UvcDevRoot {
-    static_entries: DirMapping,
+    static_entries: DirSchema,
     cameras: UvcVideoDir,
 }
 
 impl UvcDevRoot {
-    pub(super) fn new(static_entries: DirMapping, fs: Arc<SimpleFs>) -> Self {
+    pub(super) fn new(static_entries: DirSchema, fs: Arc<SimpleFs>) -> Self {
         Self {
             static_entries,
             cameras: UvcVideoDir::new(fs),
@@ -27,7 +27,11 @@ impl UvcDevRoot {
 
 impl SimpleDirOps for UvcDevRoot {
     fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
-        Box::new(self.static_entries.child_names().chain(self.cameras.child_names()))
+        Box::new(
+            self.static_entries
+                .child_names()
+                .chain(self.cameras.child_names()),
+        )
     }
 
     fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux> {

@@ -29,7 +29,7 @@ use super::ivc_legacy::{
 };
 use crate::{
     mm::{VmMutPtr, VmPtr},
-    pseudofs::{Device, DeviceMmap, DeviceOps, DirMapping, SimpleFs},
+    pseudofs::{Device, DeviceMmap, DeviceOps, DirSchema, SimpleFs},
     sync::Mutex,
     task::future::IrqNotify,
 };
@@ -610,7 +610,7 @@ struct ChannelState {
     closing: bool,
 }
 
-pub(super) fn register_devices(root: &mut DirMapping, fs: Arc<SimpleFs>) {
+pub(super) fn register_devices(root: &mut DirSchema, fs: Arc<SimpleFs>) {
     let registry = Arc::new(AxivcRegistry::new(MAX_CHANNELS));
     registry.register_notify_irq();
     root.add(

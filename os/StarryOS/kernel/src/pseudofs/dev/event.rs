@@ -39,7 +39,7 @@ use zerocopy::{FromBytes, Immutable, IntoBytes};
 use crate::{
     mm::UserPtr,
     pseudofs::{
-        Device, DeviceOps, DirMapping, SimpleFs, dev::irq_service::complete_irq_service_cycle,
+        Device, DeviceOps, DirSchema, SimpleFs, dev::irq_service::complete_irq_service_cycle,
     },
     sync::RawSpinLock,
 };
@@ -688,8 +688,8 @@ impl Pollable for EventDev {
     }
 }
 
-pub fn input_devices(fs: Arc<SimpleFs>) -> DirMapping {
-    let mut inputs = DirMapping::new();
+pub fn input_devices(fs: Arc<SimpleFs>) -> DirSchema {
+    let mut inputs = DirSchema::new();
     let mut mice_alias: Option<Arc<EventDev>> = None;
     let mut input_id: u32 = 0;
     let input_devices = ax_input::take_inputs();

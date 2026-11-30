@@ -7,13 +7,13 @@ use alloc::sync::Arc;
 use axfs_ng_vfs::{DeviceId, NodeType};
 
 use self::tun::TunFile;
-use crate::pseudofs::{Device, DirMapping, SimpleFs};
+use crate::pseudofs::{Device, DirSchema, SimpleFs};
 
 /// Linux `TUN_MINOR` on the misc major.
 const TUN_DEVICE_ID: DeviceId = DeviceId::new(10, 200);
 
-pub(super) fn net_dir(fs: Arc<SimpleFs>) -> DirMapping {
-    let mut dir = DirMapping::new();
+pub(super) fn net_dir(fs: Arc<SimpleFs>) -> DirSchema {
+    let mut dir = DirSchema::new();
     dir.add_dynamic("tun", move || {
         Device::new(
             fs.clone(),

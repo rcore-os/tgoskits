@@ -1,26 +1,31 @@
 use alloc::{borrow::Cow, boxed::Box, format, string::String, sync::Arc, vec::Vec};
 
-use axfs_ng_vfs::{Filesystem, NodeType, VfsError, VfsResult};
+use axfs_ng_vfs::{Filesystem, VfsError, VfsResult};
 
 use super::{
     descriptor::{UsbDeviceSnapshot, bus_name, device_name},
     irq,
     manager::UsbFsManager,
 };
-use crate::pseudofs::{NodeOpsMux, SimpleDir, SimpleDirOps, SimpleFile, SimpleFs};
+use crate::pseudofs::{NodeOpsMux, SimpleDir, SimpleDirOps, SimpleFile, SimpleFs, SimpleSymlink};
 
 const SYSFS_MAGIC: u32 = 0x6265_6572;
 
 pub(super) fn new_bus_usb_sysfs() -> Filesystem {
-    SimpleFs::new_with("sysfs".into(), SYSFS_MAGIC, |fs| {
-        SimpleDir::new_maker(
-            fs.clone(),
-            Arc::new(SysUsbDir {
-                fs,
-                manager: irq::manager(),
-            }),
-        )
-    })
+    SimpleFs::new_with(
+        ax_fs_ng::filesystem_domain(),
+        "sysfs".into(),
+        SYSFS_MAGIC,
+        |fs| {
+            SimpleDir::new_maker(
+                fs.clone(),
+                Arc::new(SysUsbDir {
+                    fs,
+                    manager: irq::manager(),
+                }),
+            )
+        },
+    )
 }
 
 fn dir(fs: Arc<SimpleFs>, ops: impl SimpleDirOps) -> NodeOpsMux {
@@ -34,10 +39,7 @@ fn text_file(fs: Arc<SimpleFs>, text: impl Into<Vec<u8>>) -> NodeOpsMux {
 
 fn symlink(fs: Arc<SimpleFs>, target: impl Into<String>) -> NodeOpsMux {
     let target = target.into().into_bytes();
-    SimpleFile::new(fs, NodeType::Symlink, move || -> VfsResult<Vec<u8>> {
-        Ok(target.clone())
-    })
-    .into()
+    SimpleSymlink::new(fs, move || -> VfsResult<Vec<u8>> { Ok(target.clone()) }).into()
 }
 
 struct SysUsbDir {

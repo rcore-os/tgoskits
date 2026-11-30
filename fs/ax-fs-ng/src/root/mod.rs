@@ -2043,7 +2043,7 @@ mod tests {
                                 inode: 2,
                                 node_type,
                             })),
-                            node_type,
+                            node_type.try_into()?,
                             reference,
                         ),
                     })

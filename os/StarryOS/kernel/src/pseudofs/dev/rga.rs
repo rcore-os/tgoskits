@@ -72,6 +72,15 @@ impl Default for RgaDevice {
 }
 
 impl DeviceOps for RgaDevice {
+    fn open_file(
+        &self,
+        _current: &crate::task::UserTaskRef,
+        file: ax_fs_ng::File,
+        flags: u32,
+    ) -> StarryResult<crate::pseudofs::DeviceOpenAction> {
+        open_rga_file(file, flags).map(crate::pseudofs::DeviceOpenAction::Session)
+    }
+
     fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
         Err(VfsError::InvalidInput)
     }
@@ -80,9 +89,7 @@ impl DeviceOps for RgaDevice {
         Err(VfsError::InvalidInput)
     }
 
-    /// Never reached in practice: `open("/dev/rga")` is rerouted to a per-open [`RgaFile`]
-    /// in `fd_ops` (see [`open_rga_file`]), whose `ioctl` handles the ABI. A bare node ioctl
-    /// has no session, so it cannot serve the handle API.
+    /// Handle requests require the per-open RGA session.
     fn ioctl(
         &self,
         _current: &crate::task::UserTaskRef,
@@ -101,19 +108,7 @@ impl DeviceOps for RgaDevice {
     }
 }
 
-/// True if `inner` (a device node's `DeviceOps` as `&dyn Any`) is the `/dev/rga` node.
-/// Mirrors `usbfs::is_usbfs_device`.
-pub(crate) fn is_rga_device(inner: &dyn Any) -> bool {
-    inner.is::<RgaDevice>()
-}
-
-/// Build the per-open [`RgaFile`] for an `open("/dev/rga")`. Mirrors `usbfs::open_usbfs_file`:
-/// each call allocates a fresh session; the returned `Arc<dyn FileLike>` is what `dup`/`fork`
-/// share and what is dropped (freeing the session) at last close.
-pub(crate) fn open_rga_file(
-    file: ax_fs_ng::File,
-    open_flags: u32,
-) -> StarryResult<Arc<dyn FileLike>> {
+fn open_rga_file(file: ax_fs_ng::File, open_flags: u32) -> StarryResult<Arc<dyn FileLike>> {
     Ok(Arc::new(RgaFile::new(KernelFile::new(file, open_flags)?)))
 }
 

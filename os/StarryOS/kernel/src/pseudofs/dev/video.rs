@@ -65,6 +65,15 @@ impl V4l2DevNode {
 }
 
 impl DeviceOps for V4l2DevNode {
+    fn open_file(
+        &self,
+        _current: &crate::task::UserTaskRef,
+        file: ax_fs_ng::File,
+        flags: u32,
+    ) -> crate::StarryResult<crate::pseudofs::DeviceOpenAction> {
+        open_video_file(self, file, flags).map(crate::pseudofs::DeviceOpenAction::Session)
+    }
+
     fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
         Err(VfsError::from(StarryError::InvalidInput))
     }
@@ -97,18 +106,11 @@ impl DeviceOps for V4l2DevNode {
     }
 }
 
-pub(crate) fn is_video_device(inner: &dyn Any) -> bool {
-    inner.is::<V4l2DevNode>()
-}
-
-pub(crate) fn open_video_file(
-    inner: &dyn Any,
+fn open_video_file(
+    node: &V4l2DevNode,
     file: ax_fs_ng::File,
     flags: u32,
 ) -> StarryResult<Arc<dyn FileLike>> {
-    let node = inner
-        .downcast_ref::<V4l2DevNode>()
-        .ok_or(StarryError::NoSuchDevice)?;
     let session = node
         .inner
         .open_fh(flags & O_EXCL != 0)

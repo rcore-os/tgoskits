@@ -39,6 +39,18 @@ impl Ptmx {
 // This is implemented as null-ops since opening `Ptmx` would result in a new
 // tty file and these implementations wouldn't actually be used
 impl DeviceOps for Ptmx {
+    fn open_file(
+        &self,
+        _current: &crate::task::UserTaskRef,
+        file: ax_fs_ng::File,
+        _flags: u32,
+    ) -> crate::StarryResult<crate::pseudofs::DeviceOpenAction> {
+        let location = self.open_pty(file.location())?;
+        Ok(crate::pseudofs::DeviceOpenAction::Redirect(
+            ax_fs_ng::File::new(ax_fs_ng::vfs::FileBackend::Direct(location), file.flags()),
+        ))
+    }
+
     fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
         unreachable!()
     }

@@ -1,14 +1,14 @@
 use alloc::{borrow::Cow, string::String, sync::Arc, vec::Vec};
 use core::{any::Any, cmp::Ordering};
 
-use axfs_ng_vfs::{
-    FileNodeOps, FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission,
-    NodeType, VfsError, VfsResult,
-};
+use ax_sync::Mutex;
 use inherit_methods_macro::inherit_methods;
 
 use super::fs::{SimpleFs, SimpleFsNode};
-use crate::sync::Mutex;
+use crate::{
+    FileNodeOps, FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission,
+    NodeType, RawSpinLock, SymlinkOps, TypeMap, VfsError, VfsResult,
+};
 
 /// Operations for a simple file.
 pub trait SimpleFileOps: Send + Sync + 'static {
@@ -96,10 +96,49 @@ where
     }
 }
 
+/// A symbolic link whose target can be computed at lookup time.
+pub struct SimpleSymlink {
+    node: SimpleFsNode,
+    ops: Arc<dyn SimpleFileOps>,
+}
+
+impl SimpleSymlink {
+    pub fn new(fs: Arc<SimpleFs>, target: impl SimpleFileOps) -> Arc<Self> {
+        Arc::new(Self {
+            node: SimpleFsNode::new(fs, NodeType::Symlink, NodePermission::default()),
+            ops: Arc::new(target),
+        })
+    }
+}
+
+#[inherit_methods(from = "self.node")]
+impl NodeOps for SimpleSymlink {
+    fn inode(&self) -> u64;
+    fn metadata(&self) -> VfsResult<Metadata>;
+    fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()>;
+    fn filesystem(&self) -> &dyn FilesystemOps;
+    fn sync(&self, data_only: bool) -> VfsResult<()>;
+
+    fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+
+    fn len(&self) -> VfsResult<u64> {
+        Ok(self.ops.read_all()?.len() as u64)
+    }
+}
+
+impl SymlinkOps for SimpleSymlink {
+    fn read_link(&self) -> VfsResult<String> {
+        String::from_utf8(self.ops.read_all()?.into_owned()).map_err(|_| VfsError::InvalidData)
+    }
+}
+
 /// A simple file.
 pub struct SimpleFile {
     node: SimpleFsNode,
     ops: Arc<dyn SimpleFileOps>,
+    inode_data: Option<RawSpinLock<TypeMap>>,
 }
 
 impl SimpleFile {
@@ -109,12 +148,28 @@ impl SimpleFile {
         Arc::new(Self {
             node,
             ops: Arc::new(ops),
+            inode_data: None,
         })
     }
 
     /// Creates a simple file from given file operations.
     pub fn new_regular(fs: Arc<SimpleFs>, ops: impl SimpleFileOps) -> Arc<Self> {
         Self::new(fs, NodeType::RegularFile, ops)
+    }
+
+    /// Creates a regular inode with caller-owned state shared by its dentries.
+    pub fn new_regular_with_data(
+        fs: Arc<SimpleFs>,
+        ops: impl SimpleFileOps,
+        data: impl Any + Send + Sync,
+    ) -> Arc<Self> {
+        let mut inode_data = TypeMap::new();
+        inode_data.insert(data);
+        Arc::new(Self {
+            node: SimpleFsNode::new(fs, NodeType::RegularFile, NodePermission::default()),
+            ops: Arc::new(ops),
+            inode_data: Some(RawSpinLock::new(inode_data)),
+        })
     }
 
     /// Overwrite the node's stored ownership, permission bits and timestamps.
@@ -167,6 +222,10 @@ impl NodeOps for SimpleFile {
 
     fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
         self
+    }
+
+    fn inode_user_data(&self) -> Option<&RawSpinLock<TypeMap>> {
+        self.inode_data.as_ref()
     }
 
     fn len(&self) -> VfsResult<u64> {

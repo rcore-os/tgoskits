@@ -13,6 +13,7 @@ mod node;
 pub mod path;
 mod policy;
 mod registry;
+pub mod tree;
 mod types;
 mod write_admission;
 mod writeback_policy;

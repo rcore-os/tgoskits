@@ -4,69 +4,37 @@ pub(crate) mod cgroup;
 pub mod debug;
 pub mod dev;
 mod device;
-mod dir;
 mod dyn_debug;
-mod file;
-mod fs;
 mod mount_types;
 mod mqueue;
 pub(crate) mod overlay;
 pub(crate) mod proc;
-mod proc_mountinfo;
+pub(crate) mod proc_mountinfo;
 mod sysfs;
 pub(crate) mod usbfs;
 
-use alloc::{boxed::Box, sync::Arc};
+use alloc::sync::Arc;
 
 pub use ax_fs_ng::MemoryFs;
 use ax_fs_ng::vfs::{FsContext, current_fs_context};
-use axfs_ng_vfs::{
-    DirEntry, DirNodeOps, FileNodeOps, Filesystem, AllowAllPolicy, NodePermission,
-    WeakDirEntry,
+pub use axfs_ng_vfs::tree::{
+    DirMaker, DirSchema, DirectRwFsFileOps, NodeOpsMux, RwFile, SeqObject, SimpleDir, SimpleDirOps,
+    SimpleFile, SimpleFileOperation, SimpleFileOps, SimpleFs, SimpleFsNode, SimpleSymlink,
+    SpecialFsFile, dummy_stat_fs,
 };
+use axfs_ng_vfs::{AllowAllPolicy, DirEntry, Filesystem, NodePermission};
 
-pub use self::{device::*, dir::*, file::*, fs::*};
+pub use self::device::*;
 use crate::StarryResult;
 
 pub(crate) fn poll_source(entry: &DirEntry) -> Option<Arc<dyn axpoll::Pollable + Send + Sync>> {
-    if let Ok(device) = entry.downcast::<Device>() {
+    if let Some(device) = entry.user_data().get::<crate::device::ScopedDriver>() {
         return Some(device);
     }
     if let Ok(overlay) = entry.downcast::<overlay::OverlayFile>() {
         return overlay.opened_poll_source();
     }
     None
-}
-
-/// A callback that builds a `Arc<dyn DirNodeOps>` for a given
-/// `WeakDirEntry`.
-pub type DirMaker = Arc<dyn Fn(WeakDirEntry) -> Arc<dyn DirNodeOps> + Send + Sync>;
-
-/// An enum containing either a directory ([`DirMaker`]) or a file (`Arc<dyn
-/// FileNodeOps>`).
-#[derive(Clone)]
-pub enum NodeOpsMux {
-    /// A directory node.
-    Dir(DirMaker),
-    /// A file node.
-    File(Arc<dyn FileNodeOps>),
-}
-
-enum NodeOpsMuxTy {
-    Static(NodeOpsMux),
-    Dynamic(Box<dyn Fn() -> NodeOpsMux + Send + Sync>),
-}
-
-impl From<DirMaker> for NodeOpsMux {
-    fn from(maker: DirMaker) -> Self {
-        Self::Dir(maker)
-    }
-}
-
-impl<T: FileNodeOps> From<Arc<T>> for NodeOpsMux {
-    fn from(ops: Arc<T>) -> Self {
-        Self::File(ops)
-    }
 }
 
 const DIR_PERMISSION: NodePermission = NodePermission::from_bits_truncate(0o755);

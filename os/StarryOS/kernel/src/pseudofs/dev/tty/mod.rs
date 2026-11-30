@@ -36,7 +36,7 @@ pub use self::{
 use crate::{
     StarryError, StarryResult,
     mm::{VmMutPtr, VmPtr},
-    pseudofs::{Device, DeviceOps},
+    pseudofs::DeviceOps,
     sync::{Mutex, RawSpinLock},
     task::{
         PgidNumber, PidView, Process, current_user_task, send_signal_to_process_group,
@@ -170,8 +170,8 @@ impl<R: TtyRead, W: TtyWrite> Tty<R, W> {
 }
 
 pub(crate) fn bind_pty_at_location(location: Location) -> Option<StarryResult<usize>> {
-    let device = location.entry().downcast::<Device>().ok()?;
-    let pty = device.inner().as_any().downcast_ref::<PtyDriver>()?;
+    let device = crate::device::driver_at(&location).ok()?;
+    let pty = device.as_any().downcast_ref::<PtyDriver>()?;
     Some(pty.bind_current_to_at(location).map(|()| 0))
 }
 
@@ -181,7 +181,7 @@ pub(crate) fn set_controlling_terminal_on_open(
     current: &crate::task::UserTaskRef,
     location: &Location,
 ) {
-    let Ok(device) = location.entry().downcast::<Device>() else {
+    let Ok(device) = crate::device::driver_at(location) else {
         return;
     };
     if location
@@ -191,7 +191,7 @@ pub(crate) fn set_controlling_terminal_on_open(
         return;
     }
     let proc = &current.as_thread().proc_data.proc;
-    let inner = device.inner().as_any();
+    let inner = device.as_any();
     if let Some(pty) = inner.downcast_ref::<PtyDriver>() {
         pty.acquire_on_open(proc, Some(location.clone()));
     } else if let Some(tty) = inner.downcast_ref::<serial::SerialTtyDriver>() {
@@ -486,6 +486,29 @@ impl<R: TtyRead, W: TtyWrite> Pollable for Tty<R, W> {
 
 pub struct CurrentTty;
 impl DeviceOps for CurrentTty {
+    fn open_file(
+        &self,
+        current: &crate::task::UserTaskRef,
+        file: ax_fs_ng::File,
+        _flags: u32,
+    ) -> crate::StarryResult<crate::pseudofs::DeviceOpenAction> {
+        let terminal = current
+            .as_thread()
+            .proc_data
+            .controlling_terminal()
+            .ok_or(StarryError::NoSuchDeviceOrAddress)?;
+        let target = terminal_device(terminal.as_ref()).ok_or(StarryError::BadState)?;
+        let location = match target {
+            TerminalDevice::Location(location) => location,
+            TerminalDevice::Path(path) => {
+                ax_fs_ng::vfs::current_fs_context().lock().resolve(&path)?
+            }
+        };
+        Ok(crate::pseudofs::DeviceOpenAction::Redirect(
+            ax_fs_ng::File::new(ax_fs_ng::vfs::FileBackend::Direct(location), file.flags()),
+        ))
+    }
+
     fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
         unreachable!()
     }

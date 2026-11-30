@@ -89,7 +89,7 @@ impl FilesystemOps for CacheTestFilesystem {
         let backing = Arc::new(CacheTestFile::new(Vec::new()));
         DirEntry::new_file(
             FileNode::new(backing),
-            NodeType::RegularFile,
+            axfs_ng_vfs::FileNodeKind::Regular,
             Reference::root(),
         )
     }
@@ -377,11 +377,6 @@ impl FileNodeOps for CacheTestFile {
 }
 
 fn reopen_cached_file(backing: Arc<CacheTestFile>) -> CachedFile {
-    let entry = DirEntry::new_file(
-        FileNode::new(backing),
-        NodeType::RegularFile,
-        Reference::root(),
-    );
     let filesystem = Filesystem::new(
         crate::filesystem_domain(),
         Arc::new(CacheTestFilesystem {
@@ -389,7 +384,16 @@ fn reopen_cached_file(backing: Arc<CacheTestFile>) -> CachedFile {
             capabilities: FilesystemCapabilities::empty(),
         }),
     );
-    let mountpoint = Mountpoint::new_root(&filesystem);
+    cache_at_new_mount(&filesystem, backing)
+}
+
+fn cache_at_new_mount(filesystem: &Filesystem, backing: Arc<CacheTestFile>) -> CachedFile {
+    let entry = DirEntry::new_file(
+        FileNode::new(backing),
+        axfs_ng_vfs::FileNodeKind::Regular,
+        Reference::root(),
+    );
+    let mountpoint = Mountpoint::new_root(filesystem);
     CachedFile::get_or_create(Location::new(mountpoint, entry)).unwrap()
 }
 
@@ -457,9 +461,18 @@ fn filesystem_sync_does_not_visit_another_filesystems_busy_mapping() {
                 CacheMappingResult::Protected
             }
         });
-        let unrelated = sync_filesystem_cached_files(&TMPFS_CACHE_TEST_FILESYSTEM);
+        let unrelated = sync_filesystem_cached_files(
+            Filesystem::new(
+                crate::filesystem_domain(),
+                Arc::new(CacheTestFilesystem {
+                    name: TMPFS_CACHE_TEST_FILESYSTEM.name(),
+                    capabilities: TMPFS_CACHE_TEST_FILESYSTEM.capabilities(),
+                }),
+            )
+            .id(),
+        );
         let unrelated_visits = visits.load(Ordering::Acquire);
-        let own = sync_filesystem_cached_files(&CACHE_TEST_FILESYSTEM);
+        let own = sync_filesystem_cached_files(cached.location().mountpoint().filesystem_id());
         let own_visits = visits.load(Ordering::Acquire);
         drop(endpoint);
         cached.sync(false).unwrap();
@@ -488,8 +501,15 @@ fn in_memory_inode_cache_is_shared_across_independent_dentries() {
         vec![0; PAGE_SIZE],
         &TMPFS_CACHE_TEST_FILESYSTEM,
     ));
-    let first = reopen_cached_file(backing.clone());
-    let independently_resolved = reopen_cached_file(backing);
+    let filesystem = Filesystem::new(
+        crate::filesystem_domain(),
+        Arc::new(CacheTestFilesystem {
+            name: TMPFS_CACHE_TEST_FILESYSTEM.name(),
+            capabilities: TMPFS_CACHE_TEST_FILESYSTEM.capabilities(),
+        }),
+    );
+    let first = cache_at_new_mount(&filesystem, backing.clone());
+    let independently_resolved = cache_at_new_mount(&filesystem, backing);
 
     assert!(first.ptr_eq(&independently_resolved));
     assert_eq!(first.identity(), independently_resolved.identity());
@@ -627,7 +647,19 @@ fn disk_cache_retention_tracks_growth_without_forcing_writeback() {
     with_test_page_provider(true, |provider| {
         for (len, expected_pages) in [(0, 512), (4 * 1024 * 1024, 1024), (u64::MAX, 65536)] {
             let backing = FileNode::new(Arc::new(CacheTestFile::new(Vec::new())));
-            let shared = CachedFileShared::new(len, backing);
+            let shared = CachedFileShared::new(
+                len,
+                backing,
+                #[cfg(feature = "vfs")]
+                Filesystem::new(
+                    crate::filesystem_domain(),
+                    Arc::new(CacheTestFilesystem {
+                        name: "cache-capacity-test",
+                        capabilities: FilesystemCapabilities::empty(),
+                    }),
+                )
+                .id(),
+            );
             assert_eq!(shared.page_cache.lock().cap().get(), expected_pages);
             assert_eq!(provider.alloc_count(), 0);
         }
@@ -1335,7 +1367,7 @@ fn retirement_waits_for_periodic_writeback_before_registry_removal() {
         ));
         let entry = DirEntry::new_file(
             FileNode::new(backing.clone()),
-            NodeType::RegularFile,
+            axfs_ng_vfs::FileNodeKind::Regular,
             Reference::root(),
         );
         let filesystem = Filesystem::new(
@@ -1370,8 +1402,9 @@ fn retirement_waits_for_periodic_writeback_before_registry_removal() {
             .shared
             .set_retirement_observer(Some(Arc::new(move || attempt_tx.send(()).unwrap())));
         let retiring = cached.clone();
-        let retirement =
-            std::thread::spawn(move || retire_filesystem_cache(retiring.inner.filesystem()));
+        let retirement = std::thread::spawn(move || {
+            retire_filesystem_cache(retiring.location().mountpoint().filesystem_id())
+        });
 
         let lock_attempt = attempt_rx.recv_timeout(Duration::from_secs(1));
         assert!(!cached.shared.retired.load(Ordering::Acquire));
@@ -1409,7 +1442,7 @@ fn failed_retirement_keeps_dirty_file_registered_for_retry() {
         ));
         let entry = DirEntry::new_file(
             FileNode::new(backing.clone()),
-            NodeType::RegularFile,
+            axfs_ng_vfs::FileNodeKind::Regular,
             Reference::root(),
         );
         let filesystem = Filesystem::new(
@@ -1426,7 +1459,7 @@ fn failed_retirement_keeps_dirty_file_registered_for_retry() {
         backing.fail_next_write();
 
         assert_eq!(
-            retire_filesystem_cache(cached.inner.filesystem()),
+            retire_filesystem_cache(cached.location().mountpoint().filesystem_id()),
             Err(VfsError::Io)
         );
         assert!(!cached.shared.retired.load(Ordering::Acquire));
@@ -1437,7 +1470,10 @@ fn failed_retirement_keeps_dirty_file_registered_for_retry() {
                 .any(|registered| Arc::ptr_eq(registered, &cached.shared))
         );
 
-        assert_eq!(retire_filesystem_cache(cached.inner.filesystem()), Ok(()));
+        assert_eq!(
+            retire_filesystem_cache(cached.location().mountpoint().filesystem_id()),
+            Ok(())
+        );
         assert!(cached.shared.retired.load(Ordering::Acquire));
         assert_eq!(cached.shared.dirty_page_count(), 0);
     });

@@ -95,7 +95,60 @@ pub trait FilesystemOps: Send + Sync {
 
 /// Stable identity shared by every mount of one filesystem instance within its domain.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct FilesystemId(u64);
+pub struct FilesystemId {
+    domain: u64,
+    instance: u64,
+}
+
+impl FilesystemId {
+    /// Reserves an identity for a filesystem under construction.
+    pub fn allocate(domain: &crate::VfsDomain) -> Self {
+        let instance = domain
+            .next_filesystem_id
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .expect("filesystem identity space exhausted");
+        Self {
+            domain: domain.id,
+            instance,
+        }
+    }
+}
+
+/// Inode number scoped to the filesystem that owns it.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct InodeId(u64);
+
+impl InodeId {
+    /// Lowest inode key used for a range covering an entire filesystem.
+    pub const MIN: Self = Self(u64::MIN);
+    /// Highest inode key used for a range covering an entire filesystem.
+    pub const MAX: Self = Self(u64::MAX);
+
+    /// Converts a filesystem-native number to the opaque VFS identity.
+    pub const fn new(number: u64) -> Self {
+        Self(number)
+    }
+}
+
+/// Selects the writeback guarantees required by a filesystem backend.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CacheWriteback {
+    /// Flush all selected pages, waiting for any in-flight access.
+    Sync,
+    /// Leave contended pages dirty for a later periodic pass.
+    Periodic,
+}
+
+/// Runtime page-cache operations available to filesystem backends.
+pub trait CacheHost: Send + Sync {
+    fn writeback_filesystem(&self, id: FilesystemId, mode: CacheWriteback) -> VfsResult<()>;
+
+    fn retire_filesystem(&self, id: FilesystemId) -> VfsResult<()>;
+
+    fn forget_inode(&self, id: FilesystemId, inode: InodeId);
+
+    fn prune_unused(&self);
+}
 
 /// VFS superblock flags shared by every mount of a filesystem instance.
 #[derive(Debug)]
@@ -110,15 +163,12 @@ pub(crate) struct FilesystemMountState {
 impl FilesystemMountState {
     pub(crate) fn new(
         domain: &Arc<crate::VfsDomain>,
+        id: FilesystemId,
         readonly: bool,
         lease: Option<Arc<dyn FilesystemMountLease>>,
     ) -> Self {
-        let id = domain
-            .next_filesystem_id
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .expect("filesystem identity space exhausted");
         Self {
-            id: FilesystemId(id),
+            id,
             domain: domain.clone(),
             anonymous_device: domain.next_device_number.fetch_add(1, Ordering::Relaxed),
             readonly: AtomicBool::new(readonly),
@@ -193,8 +243,35 @@ impl Filesystem {
         ops: Arc<dyn FilesystemOps>,
         lease: Option<Arc<dyn FilesystemMountLease>>,
     ) -> Self {
-        let mount_state = Arc::new(FilesystemMountState::new(domain, ops.is_readonly(), lease));
+        let id = FilesystemId::allocate(domain);
+        let mount_state = Arc::new(FilesystemMountState::new(
+            domain,
+            id,
+            ops.is_readonly(),
+            lease,
+        ));
         Self { ops, mount_state }
+    }
+
+    /// Constructs a backend with its reserved identity before publishing a mount.
+    pub fn try_new_with(
+        domain: &Arc<crate::VfsDomain>,
+        build: impl FnOnce(FilesystemId) -> VfsResult<Arc<dyn FilesystemOps>>,
+    ) -> VfsResult<Self> {
+        let id = FilesystemId::allocate(domain);
+        let ops = build(id)?;
+        let mount_state = Arc::new(FilesystemMountState::new(
+            domain,
+            id,
+            ops.is_readonly(),
+            None,
+        ));
+        Ok(Self { ops, mount_state })
+    }
+
+    /// Returns the identity shared by every mount of this filesystem instance.
+    pub fn id(&self) -> FilesystemId {
+        self.mount_state.id
     }
 
     /// Returns the VFS read-only state shared by all mounts of this instance.

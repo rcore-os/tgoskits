@@ -4,17 +4,16 @@ use alloc::{
     vec::Vec,
 };
 
-use ax_fs_ng::vfs::FsContext;
-use axfs_ng_vfs::{AtimePolicy, DeviceId, MountFlags, MountOptions};
+use axfs_ng_vfs::{AtimePolicy, DeviceId, Location, MountFlags, MountNamespace, MountOptions};
 
-pub fn render_mountinfo(fs_context: &FsContext) -> String {
-    let entries = fs_context.mount_namespace().walk_tree();
+pub fn render_mountinfo(namespace: &MountNamespace, root: &Location) -> String {
+    let entries = namespace.walk_tree();
     let mut buf = String::new();
     for (mount_id, parent_id, mp) in entries {
         let root_loc = mp.root_location();
         // Like Linux seq_path_root() / SEQ_SKIP, omit mounts outside the
         // process root instead of misreporting their mountpoint as "/".
-        let Ok(mount_point) = root_loc.path_from(fs_context.root_dir()) else {
+        let Ok(mount_point) = root_loc.path_from(root) else {
             continue;
         };
         let mount_root = root_loc
@@ -64,14 +63,14 @@ pub fn render_mountinfo(fs_context: &FsContext) -> String {
     buf
 }
 
-pub fn render_mounts(fs_context: &FsContext) -> String {
-    let entries = fs_context.mount_namespace().walk_tree();
+pub fn render_mounts(namespace: &MountNamespace, root: &Location) -> String {
+    let entries = namespace.walk_tree();
     let mut buf = String::new();
     for (_, _, mp) in entries {
         let root_loc = mp.root_location();
         // Like Linux seq_path_root() / SEQ_SKIP, omit mounts outside the
         // process root instead of misreporting their mountpoint as "/".
-        let Ok(mount_point) = root_loc.path_from(fs_context.root_dir()) else {
+        let Ok(mount_point) = root_loc.path_from(root) else {
             continue;
         };
 

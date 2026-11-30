@@ -609,18 +609,19 @@ impl OverlayDir {
                 reference,
             ))
         } else {
-            Ok(DirEntry::new_file(
-                FileNode::new(Arc::new(OverlayFile {
-                    fs: self.fs.clone(),
-                    upper_dir: Mutex::new(self.existing_upper_dir()),
-                    parent_path: self.path.clone(),
-                    name: name.to_string(),
-                    upper,
-                    lower,
-                })),
-                node_type,
-                reference,
-            ))
+            let node = Arc::new(OverlayFile {
+                fs: self.fs.clone(),
+                upper_dir: Mutex::new(self.existing_upper_dir()),
+                parent_path: self.path.clone(),
+                name: name.to_string(),
+                upper,
+                lower,
+            });
+            Ok(if node_type == NodeType::Symlink {
+                DirEntry::new_symlink(node, reference)
+            } else {
+                DirEntry::new_file(FileNode::new(node), node_type.try_into()?, reference)
+            })
         }
     }
 
@@ -964,6 +965,12 @@ impl NodeOps for OverlayFile {
         self.current().map_or(NodeFlags::NON_CACHEABLE, |loc| {
             (loc.flags() & !NodeFlags::ALWAYS_CACHE) | NodeFlags::NON_CACHEABLE
         })
+    }
+}
+
+impl axfs_ng_vfs::SymlinkOps for OverlayFile {
+    fn read_link(&self) -> VfsResult<String> {
+        self.current()?.read_link()
     }
 }
 

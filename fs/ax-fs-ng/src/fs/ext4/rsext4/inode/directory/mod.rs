@@ -186,7 +186,7 @@ impl DirMutOps for Inode {
                     file_type: info.file_type(),
                 })
             })?;
-        let entry = self.create_entry(info, name);
+        let entry = self.create_entry(info, name)?;
         self.finish_directory_change()?;
         Ok(entry)
     }
@@ -208,7 +208,7 @@ impl DirMutOps for Inode {
                     file_type: info.file_type(),
                 })
             })?;
-        let entry = self.create_entry(info, name);
+        let entry = self.create_entry(info, name)?;
         self.finish_directory_change()?;
         Ok(entry)
     }
@@ -221,7 +221,7 @@ impl DirMutOps for Inode {
             // owner may reap its inode when dropped.
             let has_orphans = self.fs().lock().has_pending_reaps();
             if has_orphans {
-                crate::file::prune_cached_files();
+                self.fs().cache.prune_unused();
             }
         }
         let raw_name = FileName::new(name.as_bytes()).map_err(into_vfs_err)?;
@@ -269,7 +269,7 @@ impl DirMutOps for Inode {
         {
             let has_orphans = self.fs().lock().has_pending_reaps();
             if has_orphans {
-                crate::file::prune_cached_files();
+                self.fs().cache.prune_unused();
             }
         }
         let dst_dir: Arc<Self> = dst_dir.downcast().map_err(|_| VfsError::InvalidInput)?;
@@ -318,24 +318,33 @@ impl DirMutOps for Inode {
 }
 
 impl Inode {
-    fn create_entry(&self, located: LocatedInode, name: &str) -> DirEntry {
+    fn create_entry(&self, located: LocatedInode, name: &str) -> VfsResult<DirEntry> {
         let name = name.to_owned();
         let reference = Reference::new(
             self.this.as_ref().and_then(WeakDirEntry::upgrade),
             name.clone(),
         );
-        if located.file_type == rsext4::DirectoryEntryType::Directory {
-            DirEntry::new_dir(
-                |this| DirNode::new(Inode::new(located.lifetime, Some(this))),
-                reference,
-            )
-        } else {
-            DirEntry::new_file(
-                FileNode::new(Inode::new(located.lifetime, None)),
-                directory_entry_type_to_vfs(located.file_type),
-                reference,
-            )
-        }
+        Ok(
+            if located.file_type == rsext4::DirectoryEntryType::Directory {
+                DirEntry::new_dir(
+                    |this| DirNode::new(Inode::new(located.lifetime, Some(this))),
+                    reference,
+                )
+            } else {
+                let node = Inode::new(located.lifetime, None);
+                if located.file_type == rsext4::DirectoryEntryType::Symlink {
+                    DirEntry::new_symlink(node, reference)
+                } else {
+                    DirEntry::new_file(
+                        FileNode::new(node),
+                        directory_entry_type_to_vfs(located.file_type)
+                            .try_into()
+                            .map_err(|_| VfsError::FilesystemCorrupted)?,
+                        reference,
+                    )
+                }
+            },
+        )
     }
 
     const fn mutation_context(uid: u32, gid: u32) -> MutationContext {
@@ -345,7 +354,7 @@ impl Inode {
     fn lookup_entry(&self, name: &str) -> VfsResult<DirEntry> {
         let raw_name = FileName::new(name.as_bytes()).map_err(into_vfs_err)?;
         let located = self.lifetime.lookup(raw_name)?.ok_or(VfsError::NotFound)?;
-        Ok(self.create_entry(located, name))
+        self.create_entry(located, name)
     }
 
     fn read_dir_with_core_reader(

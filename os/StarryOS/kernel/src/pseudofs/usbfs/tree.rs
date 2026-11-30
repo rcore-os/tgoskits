@@ -111,6 +111,15 @@ pub(super) struct UsbDeviceOps {
 }
 
 impl DeviceOps for UsbDeviceOps {
+    fn open_file(
+        &self,
+        _current: &crate::task::UserTaskRef,
+        file: ax_fs_ng::File,
+        flags: u32,
+    ) -> crate::StarryResult<crate::pseudofs::DeviceOpenAction> {
+        super::open_usbfs_file(self, file, flags).map(crate::pseudofs::DeviceOpenAction::Session)
+    }
+
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
         let (snapshot, generation) = self
             .manager

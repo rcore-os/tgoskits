@@ -59,6 +59,16 @@ pub enum DeviceMmap {
     Cache(CachedFile),
 }
 
+/// How a driver supplies an open file description for a special inode.
+pub enum DeviceOpenAction {
+    /// Use the usual positioned I/O and lifetime hooks on this driver.
+    Direct(ax_fs_ng::File),
+    /// Open a different device inode selected by this driver.
+    Redirect(ax_fs_ng::File),
+    /// The driver allocated a per-open session with its own operations.
+    Session(Arc<dyn crate::file::FileLike>),
+}
+
 /// Trait for device operations.
 pub trait DeviceOps: Send + Sync {
     /// Returns the addressable byte length, independently of stat's size field.
@@ -107,6 +117,16 @@ pub trait DeviceOps: Send + Sync {
         NodeFlags::empty()
     }
 
+    /// Selects the open file implementation after VFS authorization.
+    fn open_file(
+        &self,
+        _current: &crate::task::UserTaskRef,
+        file: ax_fs_ng::File,
+        _flags: u32,
+    ) -> crate::StarryResult<DeviceOpenAction> {
+        Ok(DeviceOpenAction::Direct(file))
+    }
+
     /// Called when the device is opened. `exclusive` is true if O_EXCL was set.
     fn open(&self, _exclusive: bool) -> VfsResult<()> {
         Ok(())
@@ -132,7 +152,7 @@ impl Device {
         ops: Arc<dyn DeviceOps>,
     ) -> Arc<Self> {
         let node = SimpleFsNode::new(fs, node_type, NodePermission::default());
-        node.metadata.lock_irqsave().rdev = device_id;
+        node.set_device_id(device_id);
         let mut inode_data = TypeMap::new();
         inode_data.insert(crate::device::ScopedDriver(ops.clone()));
         Arc::new(Self {
@@ -142,14 +162,9 @@ impl Device {
         })
     }
 
-    /// Returns the inner device operations.
-    pub fn inner(&self) -> &Arc<dyn DeviceOps> {
-        &self.ops
-    }
-
     /// Updates the device ID.
     pub fn set_device_id(&self, device_id: DeviceId) {
-        self.node.metadata.lock_irqsave().rdev = device_id;
+        self.node.set_device_id(device_id);
     }
 }
 
@@ -205,21 +220,6 @@ impl FileNodeOps for Device {
             Err(VfsError::BadFileDescriptor)
         }
     }
-}
-
-#[inherit_methods(from = "self.ops")]
-impl Pollable for Device {
-    fn poll(&self) -> IoEvents;
-    unsafe fn register_shared(
-        &self,
-        sink: &mut dyn axpoll::SharedRegistrationSink,
-        events: IoEvents,
-    );
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn axpoll::ExclusiveRegistrationSink,
-        events: IoEvents,
-    );
 }
 
 impl Pollable for dyn DeviceOps {

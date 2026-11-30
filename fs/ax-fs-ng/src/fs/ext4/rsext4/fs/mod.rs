@@ -21,8 +21,9 @@ mod writeback;
 pub(crate) use access::AccessGate;
 use admission::Admission;
 use axfs_ng_vfs::{
-    DirEntry, DirNode, Filesystem, FilesystemMountLease, FilesystemOps, Reference, StatFs,
-    VfsError, VfsResult, WeakDirEntry, path::MAX_NAME_LEN,
+    CacheHost, CacheWriteback, DirEntry, DirNode, Filesystem, FilesystemId, FilesystemMountLease,
+    FilesystemOps, InodeId, Reference, StatFs, VfsDomain, VfsError, VfsResult, WeakDirEntry,
+    path::MAX_NAME_LEN,
 };
 pub(crate) use guard::Ext4Guard;
 pub(crate) use lifetime::{InodeLifetime, LocatedInode};
@@ -151,6 +152,8 @@ impl Ext4State {
 }
 
 pub struct Ext4Filesystem {
+    id: FilesystemId,
+    pub(crate) cache: Arc<dyn CacheHost>,
     self_ref: Weak<Self>,
     /// Serializes remount and shutdown; never acquired by ordinary file I/O.
     /// Lock order is lifecycle, operation admission, then filesystem state.
@@ -189,7 +192,7 @@ impl Drop for Ext4MountLease {
         if lease.strong_count() != 0 {
             return;
         }
-        if let Err(error) = crate::file::retire_filesystem_cache(&*self.filesystem) {
+        if let Err(error) = self.filesystem.cache.retire_filesystem(self.filesystem.id) {
             log::error!("failed to retire final ext4 mount cache: {error:?}");
             // Without the global writeback registry, dentries are the only
             // remaining dirty-cache owners. Preserve them after an I/O error.
@@ -213,20 +216,6 @@ impl Drop for Ext4MountLease {
 }
 
 impl Ext4Filesystem {
-    #[cfg(any(feature = "vfs", test))]
-    pub fn new(dev: Box<dyn FsBlockDevice>, region: BlockRegion) -> VfsResult<Filesystem> {
-        Self::new_from_boxed(dev, region)
-    }
-
-    /// Create from a dynamic (boxed) block device (e.g. loop device).
-    #[cfg(any(feature = "vfs", test))]
-    pub fn new_from_boxed(
-        dev: Box<dyn FsBlockDevice>,
-        region: BlockRegion,
-    ) -> VfsResult<Filesystem> {
-        Self::new_with_access(dev, region, false, None)
-    }
-
     /// Recovers under exclusive access, then restricts all native endpoints
     /// before workers or inode capabilities can observe a read-only mount.
     pub(crate) fn new_with_access(
@@ -234,6 +223,8 @@ impl Ext4Filesystem {
         region: BlockRegion,
         readonly: bool,
         permissions: Option<ax_block::access::VolumePermissions>,
+        domain: &Arc<VfsDomain>,
+        cache: Arc<dyn CacheHost>,
     ) -> VfsResult<Filesystem> {
         let identity = mmp_identity_for_region(dev.name(), region);
         let disk = Ext4Disk::new(dev, region).map_err(into_vfs_err)?;
@@ -263,22 +254,32 @@ impl Ext4Filesystem {
                 .restrict_read_only()
                 .map_err(crate::block_error_to_vfs_error)?;
         }
-        Self::from_mounted_with_permissions(ext4, permissions)
+        Self::from_mounted(ext4, permissions, domain, cache)
     }
 
-    /// Publishes the already recovered owner without opening another mount.
-    pub(crate) fn from_mounted(ext4: MountedExt4) -> VfsResult<Filesystem> {
-        Self::from_mounted_with_permissions(ext4, None)
+    /// Publishes an already recovered filesystem without opening another mount.
+    pub(crate) fn from_mounted(
+        ext4: MountedExt4,
+        permissions: Option<ax_block::access::VolumePermissions>,
+        domain: &Arc<VfsDomain>,
+        cache: Arc<dyn CacheHost>,
+    ) -> VfsResult<Filesystem> {
+        Filesystem::try_new_with(domain, |id| {
+            Self::start_mounted(ext4, permissions, id, cache).map(|ops| ops as _)
+        })
     }
 
-    /// Retains the original grant without creating a second device owner.
-    fn from_mounted_with_permissions(
+    fn start_mounted(
         mut ext4: MountedExt4,
         permissions: Option<ax_block::access::VolumePermissions>,
-    ) -> VfsResult<Filesystem> {
+        id: FilesystemId,
+        cache: Arc<dyn CacheHost>,
+    ) -> VfsResult<Arc<Self>> {
         let background_writeback = Self::configure_writeback(&mut ext4)?;
         let inode_metadata = ext4.inode_metadata_reader();
         let fs = Arc::new_cyclic(|self_ref| Self {
+            id,
+            cache,
             self_ref: self_ref.clone(),
             inode_metadata,
             lifecycle: Mutex::new(()),
@@ -326,7 +327,7 @@ impl Ext4Filesystem {
                 Err(cleanup_error) => Err(cleanup_error),
             };
         }
-        Ok(Filesystem::new(crate::filesystem_domain(), fs))
+        Ok(fs)
     }
 
     /// Locks the shared rsext4 state.
@@ -397,7 +398,8 @@ impl Ext4Filesystem {
                     // The lifetime claim proves that no FileNode (including
                     // cached backing owners) still references this inode.
                     // Remove its weak key before allocation may reuse it.
-                    crate::file::forget_cached_file_key(self, claim.0.as_u64());
+                    self.cache
+                        .forget_inode(self.id, InodeId::new(claim.0.as_u64()));
                     Some(state.ext4.reap_unlinked_inode(claim.0))
                 }
             };
@@ -449,7 +451,8 @@ impl Ext4Filesystem {
         // The worker may already own a page snapshot. Join it before the
         // final pass, outside filesystem, registry and file I/O locks.
         self.writeback.stop_and_join();
-        crate::file::writeback_filesystem_pages(self)?;
+        self.cache
+            .writeback_filesystem(self.id, CacheWriteback::Sync)?;
         self.admission.close_and_drain().map_err(into_vfs_err)?;
         self.shutdown_quiescent()
     }

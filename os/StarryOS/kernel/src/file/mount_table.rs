@@ -1,18 +1,26 @@
 use alloc::{
     borrow::Cow,
     collections::btree_map::BTreeMap,
+    string::String,
     sync::{Arc, Weak},
 };
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use ax_fs_ng::vfs::{FileBackend, FileFlags};
 use ax_lazyinit::OnceLock;
-use axfs_ng_vfs::{MountNamespace, NamespaceId};
+use axfs_ng_vfs::{
+    Location, MountNamespace, NamespaceId, NodeFlags, PinnedLocation, VfsError, VfsResult,
+};
 use axpoll::{IoEvents, Pollable};
 use axpoll_set::PollSet;
 
 use super::{File, FileLike, InodeKey, IoDst, IoSrc, Kstat};
-use crate::{StarryResult, sync::RawSpinLock};
+use crate::{
+    StarryError, StarryResult,
+    pseudofs::proc_mountinfo,
+    sync::RawSpinLock,
+    task::{UserTaskRef, WeakUserTaskRef},
+};
 
 const MOUNT_CHANGE_EVENTS: IoEvents = IoEvents::PRI.union(IoEvents::ERR);
 
@@ -86,6 +94,68 @@ impl MountNamespaceEvent {
     }
 }
 
+/// The process and format selected by a proc inode, independent of its pathname.
+pub(crate) struct MountTableSource {
+    pub(crate) task: Option<WeakUserTaskRef>,
+    pub(crate) format: MountTableFormat,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum MountTableFormat {
+    Mounts,
+    MountInfo,
+}
+
+impl MountTableFormat {
+    fn render(self, namespace: &MountNamespace, root: &Location) -> String {
+        match self {
+            Self::Mounts => proc_mountinfo::render_mounts(namespace, root),
+            Self::MountInfo => proc_mountinfo::render_mountinfo(namespace, root),
+        }
+    }
+}
+
+struct OpenedMountTable {
+    format: MountTableFormat,
+    namespace: Arc<MountNamespace>,
+    root: PinnedLocation,
+}
+
+impl OpenedMountTable {
+    fn render(&self) -> String {
+        self.format.render(&self.namespace, &self.root)
+    }
+}
+
+impl ax_fs_ng::vfs::OpenedFileIo for OpenedMountTable {
+    fn len(&self) -> VfsResult<u64> {
+        Ok(self.render().len() as u64)
+    }
+
+    fn flags(&self) -> NodeFlags {
+        NodeFlags::NON_CACHEABLE
+    }
+
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+        let content = self.render();
+        let data = usize::try_from(offset)
+            .ok()
+            .and_then(|offset| content.as_bytes().get(offset..))
+            .unwrap_or_default();
+        let read = data.len().min(buf.len());
+        buf[..read].copy_from_slice(&data[..read]);
+        Ok(read)
+    }
+
+    fn write_at(&self, _buf: &[u8], _offset: u64) -> VfsResult<usize> {
+        Err(VfsError::BadFileDescriptor)
+    }
+
+    fn sync(&self, _data_only: bool) -> VfsResult<()> {
+        Ok(())
+    }
+}
+
 /// One open file description for `/proc/.../{mountinfo,mounts}`.
 pub(crate) struct MountTableFile {
     file: Arc<File>,
@@ -94,7 +164,34 @@ pub(crate) struct MountTableFile {
 }
 
 impl MountTableFile {
-    pub(crate) fn new(file: Arc<File>, namespace: &MountNamespace) -> Arc<Self> {
+    pub(crate) fn open(
+        current: &UserTaskRef,
+        source: &MountTableSource,
+        file: ax_fs_ng::File,
+        flags: u32,
+    ) -> StarryResult<Arc<Self>> {
+        let scope = match source.task {
+            Some(task) => task
+                .upgrade()
+                .map_err(|_| StarryError::BadState)?
+                .and_then(|task| task.as_thread().fs_context()),
+            None => current.as_thread().fs_context(),
+        }
+        .ok_or(StarryError::NotFound)?;
+        let opened = {
+            let context = scope.lock();
+            Arc::new(OpenedMountTable {
+                format: source.format,
+                namespace: context.mount_namespace().clone(),
+                root: PinnedLocation::new(context.root_dir().clone())?,
+            })
+        };
+        let namespace = opened.namespace.clone();
+        let file = Arc::new(File::new(file.bind_opened_io(opened), flags)?);
+        Ok(Self::new(file, &namespace))
+    }
+
+    fn new(file: Arc<File>, namespace: &MountNamespace) -> Arc<Self> {
         let event = event_for_open(namespace);
         let observed_generation = AtomicU64::new(event.generation());
         Arc::new(Self {

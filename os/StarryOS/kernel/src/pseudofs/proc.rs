@@ -9,7 +9,6 @@ use alloc::{
 };
 use core::{ffi::CStr, fmt::Write, iter, mem::size_of, sync::atomic::Ordering};
 
-use ax_fs_ng::vfs::{current_fs_context};
 use ax_lazyinit::LazyInit;
 use ax_memory_addr::{MemoryAddr, VirtAddr};
 use ax_runtime::hal::{
@@ -20,16 +19,16 @@ use ax_std::os::arceos::task::{
     sched::{CpuId, CpuSet},
     thread::ThreadState,
 };
-use axfs_ng_vfs::{DeviceId, Filesystem, NodePermission, NodeType, VfsError, VfsResult};
+use axfs_ng_vfs::{DeviceId, Filesystem, NodePermission, VfsError, VfsResult};
 use kernel_elf_parser::{AuxEntry, AuxType};
 use zerocopy::IntoBytes;
 
 use crate::{
-    file::{FD_TABLE, PidFd},
+    file::{FD_TABLE, MountTableFormat, MountTableSource, PidFd},
     mm::{MappingFileInfo, ProcessMemStats},
     pseudofs::{
-        DirMaker, DirMapping, DirectRwFsFileOps, NodeOpsMux, RwFile, SeqObject, SimpleDir,
-        SimpleDirOps, SimpleFile, SimpleFileOperation, SimpleFs, SpecialFsFile,
+        DirMaker, DirSchema, DirectRwFsFileOps, NodeOpsMux, RwFile, SeqObject, SimpleDir,
+        SimpleDirOps, SimpleFile, SimpleFileOperation, SimpleFs, SimpleSymlink, SpecialFsFile,
     },
     task::{
         Cred, PidNamespaceRef, PidNumber, PidView, Process, ProcessData, ROOT_PID_NS, TaskStat,
@@ -37,6 +36,14 @@ use crate::{
         tasks,
     },
 };
+
+fn mount_table_node(
+    fs: Arc<SimpleFs>,
+    task: Option<WeakUserTaskRef>,
+    format: MountTableFormat,
+) -> Arc<SimpleFile> {
+    SimpleFile::new_regular_with_data(fs, || Ok(""), MountTableSource { task, format })
+}
 
 /// Linux `new_idmap_permitted`: without the capability in the initial user
 /// namespace, a writer may map only its own id.
@@ -772,7 +779,12 @@ fn usb_endpoint_type_label(ty: u8) -> &'static str {
 
 pub fn new_procfs(observer: PidNamespaceRef) -> Filesystem {
     let view = PidView::new(observer);
-    SimpleFs::new_with("proc".into(), 0x9fa0, move |fs| builder(fs, view))
+    SimpleFs::new_with(
+        ax_fs_ng::filesystem_domain(),
+        "proc".into(),
+        0x9fa0,
+        move |fs| builder(fs, view),
+    )
 }
 
 struct ProcessTaskDir {
@@ -1091,7 +1103,7 @@ impl SimpleDirOps for ThreadFdDir {
             .inner
             .path()
             .into_owned();
-        Ok(SimpleFile::new(fs, NodeType::Symlink, move || Ok(path.clone())).into())
+        Ok(SimpleSymlink::new(fs, move || Ok(path.clone())).into())
     }
 
     fn is_cacheable(&self) -> bool {
@@ -1207,10 +1219,7 @@ impl SimpleDirOps for NsDir {
                 format!("ipc:[{}]\n", ns_id)
             }
             "mnt" => {
-                let fs = task
-                    .as_thread()
-                    .fs_context()
-                    .ok_or(VfsError::NotFound)?;
+                let fs = task.as_thread().fs_context().ok_or(VfsError::NotFound)?;
                 let ns_id = fs.lock().mount_namespace().id();
                 format!("mnt:[{}]\n", ns_id.get())
             }
@@ -1603,31 +1612,9 @@ impl SimpleDirOps for ThreadDir {
             )
             .into(),
             "auxv" => SimpleFile::new_regular(fs, move || Ok(render_thread_auxv(&task))).into(),
-            "mounts" => {
-                let task = self.task;
-                SimpleFile::new_regular(fs, move || {
-                    let task = require_proc_task(&task)?;
-                    let ctx_arc = task
-                        .as_thread()
-                        .fs_context()
-                        .ok_or(VfsError::NotFound)?;
-                    let ctx = ctx_arc.lock();
-                    Ok(crate::pseudofs::proc_mountinfo::render_mounts(&ctx))
-                })
-                .into()
-            }
+            "mounts" => mount_table_node(fs, Some(self.task), MountTableFormat::Mounts).into(),
             "mountinfo" => {
-                let task = self.task;
-                SimpleFile::new_regular(fs, move || {
-                    let task = require_proc_task(&task)?;
-                    let ctx_arc = task
-                        .as_thread()
-                        .fs_context()
-                        .ok_or(VfsError::NotFound)?;
-                    let ctx = ctx_arc.lock();
-                    Ok(crate::pseudofs::proc_mountinfo::render_mountinfo(&ctx))
-                })
-                .into()
+                mount_table_node(fs, Some(self.task), MountTableFormat::MountInfo).into()
             }
             "cmdline" => SimpleFile::new_regular(fs, move || {
                 let cmdline = task.as_thread().proc_data.cmdline();
@@ -1673,7 +1660,7 @@ impl SimpleDirOps for ThreadDir {
                 }),
             )
             .into(),
-            "exe" => SimpleFile::new(fs, NodeType::Symlink, move || {
+            "exe" => SimpleSymlink::new(fs, move || {
                 Ok(task.as_thread().proc_data.exe_path().to_string())
             })
             .into(),
@@ -1687,11 +1674,11 @@ impl SimpleDirOps for ThreadDir {
                 Ok(buf)
             })
             .into(),
-            "root" => SimpleFile::new(fs, NodeType::Symlink, move || {
+            "root" => SimpleSymlink::new(fs, move || {
                 Ok(task.as_thread().proc_data.root_path().to_string())
             })
             .into(),
-            "cwd" => SimpleFile::new(fs, NodeType::Symlink, move || {
+            "cwd" => SimpleSymlink::new(fs, move || {
                 Ok(task.as_thread().proc_data.cwd_path().to_string())
             })
             .into(),
@@ -2085,7 +2072,7 @@ fn uts_name_proc_file(fs: &Arc<SimpleFs>, field: UtsNameField) -> Arc<SimpleFile
 }
 
 fn builder(fs: Arc<SimpleFs>, view: PidView) -> DirMaker {
-    let mut root = DirMapping::new();
+    let mut root = DirSchema::new();
     // Test-only control plane for serializing LLVM coverage into guest memory.
     // Production builds do not compile this procfs entry.
     #[cfg(axtest_coverage)]
@@ -2114,19 +2101,11 @@ fn builder(fs: Arc<SimpleFs>, view: PidView) -> DirMaker {
     );
     root.add(
         "mounts",
-        SimpleFile::new_regular(fs.clone(), || {
-            let fs_context = current_fs_context();
-            let ctx = fs_context.lock();
-            Ok(crate::pseudofs::proc_mountinfo::render_mounts(&ctx))
-        }),
+        mount_table_node(fs.clone(), None, MountTableFormat::Mounts),
     );
     root.add(
         "mountinfo",
-        SimpleFile::new_regular(fs.clone(), || {
-            let fs_context = current_fs_context();
-            let ctx = fs_context.lock();
-            Ok(crate::pseudofs::proc_mountinfo::render_mountinfo(&ctx))
-        }),
+        mount_table_node(fs.clone(), None, MountTableFormat::MountInfo),
     );
     // /proc/filesystems — list of registered filesystem types. Tools like
     // `mount`/`findmnt` and some container runtimes read it to decide what they
@@ -2219,10 +2198,10 @@ fn builder(fs: Arc<SimpleFs>, view: PidView) -> DirMaker {
     );
 
     root.add("sys", {
-        let mut sys = DirMapping::new();
+        let mut sys = DirSchema::new();
 
         sys.add("kernel", {
-            let mut kernel = DirMapping::new();
+            let mut kernel = DirSchema::new();
 
             kernel.add("pid_max", unsupported_limit_sysctl_file(&fs, "32768\n"));
             kernel.add(
@@ -2239,7 +2218,7 @@ fn builder(fs: Arc<SimpleFs>, view: PidView) -> DirMaker {
                 uts_name_proc_file(&fs, UtsNameField::Domainname),
             );
             kernel.add("random", {
-                let mut random = DirMapping::new();
+                let mut random = DirSchema::new();
                 if let Some(boot_id) = boot_id_proc_file(fs.clone()) {
                     random.add("boot_id", boot_id);
                 }
@@ -2272,7 +2251,7 @@ fn builder(fs: Arc<SimpleFs>, view: PidView) -> DirMaker {
         // `max_map_count` in particular is read by Elasticsearch/Lucene and some
         // JVMs as a preflight check; its absence (ENOENT) trips those checks.
         sys.add("vm", {
-            let mut vm = DirMapping::new();
+            let mut vm = DirSchema::new();
             vm.add(
                 "overcommit_memory",
                 SimpleFile::new_regular(fs.clone(), || Ok("0\n")),
@@ -2286,7 +2265,7 @@ fn builder(fs: Arc<SimpleFs>, view: PidView) -> DirMaker {
 
         // /proc/sys/fs — file-descriptor limits some servers read to size tables.
         sys.add("fs", {
-            let mut fs_sys = DirMapping::new();
+            let mut fs_sys = DirSchema::new();
             fs_sys.add(
                 "file-max",
                 SimpleFile::new_regular(fs.clone(), || Ok("1048576\n")),
@@ -2301,7 +2280,7 @@ fn builder(fs: Arc<SimpleFs>, view: PidView) -> DirMaker {
             // live value; writes clamp to the same [min,max] the kernel
             // enforces and take effect on the next mq_open.
             fs_sys.add("mqueue", {
-                let mut mqueue = DirMapping::new();
+                let mut mqueue = DirSchema::new();
                 mqueue.add(
                     "queues_max",
                     mq_sysctl_file(
@@ -2354,9 +2333,9 @@ fn builder(fs: Arc<SimpleFs>, view: PidView) -> DirMaker {
 
         // /proc/sys/net/core/somaxconn — listen-backlog clamp some servers read.
         sys.add("net", {
-            let mut net = DirMapping::new();
+            let mut net = DirSchema::new();
             net.add("core", {
-                let mut core = DirMapping::new();
+                let mut core = DirSchema::new();
                 core.add(
                     "somaxconn",
                     SimpleFile::new_regular(fs.clone(), || Ok("4096\n")),
@@ -2369,7 +2348,7 @@ fn builder(fs: Arc<SimpleFs>, view: PidView) -> DirMaker {
         // /proc/sys/user/max_*_namespaces — nix checks these to decide
         // whether namespaces are available for sandboxed builds.
         sys.add("user", {
-            let mut user = DirMapping::new();
+            let mut user = DirSchema::new();
             user.add(
                 "max_user_namespaces",
                 SimpleFile::new_regular(fs.clone(), || Ok("65536\n")),
@@ -2405,7 +2384,7 @@ fn builder(fs: Arc<SimpleFs>, view: PidView) -> DirMaker {
     });
 
     root.add("net", {
-        let mut net = DirMapping::new();
+        let mut net = DirSchema::new();
 
         net.add(
             "arp",
@@ -2423,9 +2402,9 @@ fn builder(fs: Arc<SimpleFs>, view: PidView) -> DirMaker {
     });
 
     root.add("bus", {
-        let mut bus = DirMapping::new();
+        let mut bus = DirSchema::new();
         bus.add("usb", {
-            let mut usb = DirMapping::new();
+            let mut usb = DirSchema::new();
             usb.add(
                 "devices",
                 SimpleFile::new_regular(fs.clone(), || Ok(render_proc_bus_usb_devices())),
@@ -2444,7 +2423,7 @@ fn builder(fs: Arc<SimpleFs>, view: PidView) -> DirMaker {
     #[cfg(feature = "jpeg")]
     if let Some(compatible) = read_dt_root_property("compatible") {
         root.add("device-tree", {
-            let mut dt = DirMapping::new();
+            let mut dt = DirSchema::new();
             dt.add(
                 "compatible",
                 SimpleFile::new_regular(fs.clone(), move || Ok(compatible.clone())),
@@ -2460,7 +2439,7 @@ fn builder(fs: Arc<SimpleFs>, view: PidView) -> DirMaker {
     }
 
     root.add("dynamic_debug", {
-        let mut dynamic_debug = DirMapping::new();
+        let mut dynamic_debug = DirSchema::new();
 
         dynamic_debug.add(
             "control",
@@ -2542,9 +2521,10 @@ impl<W: core::fmt::Write> core::fmt::Write for SeqWriter<W> {
 
 #[cfg(all(test, axtest))]
 fn proc_mountinfo_lines_match_linux_layout() -> bool {
-    let ctx_arc = current_fs_context();
+    let ctx_arc = ax_fs_ng::vfs::current_fs_context();
     let ctx = ctx_arc.lock();
-    let text = crate::pseudofs::proc_mountinfo::render_mountinfo(&ctx);
+    let text =
+        crate::pseudofs::proc_mountinfo::render_mountinfo(ctx.mount_namespace(), ctx.root_dir());
     !text.is_empty()
         && text.lines().any(|line| line.contains(" / / "))
         && text.lines().all(|line| {

@@ -1,14 +1,10 @@
 use alloc::{borrow::Cow, collections::btree_map::BTreeMap, sync::Arc, vec::Vec};
-use core::{
-    any::Any,
-    convert::TryFrom,
-    ffi::CStr,
-    mem,
-};
+use core::{any::Any, convert::TryFrom, ffi::CStr, mem};
 
 use ax_driver::rknpu::{
-    self, GemCachePolicy, GemOwner, RknpuAction, RknpuMemCreate, RknpuMemDestroy, RknpuMemMap, RknpuMemSync,
-    RknpuSubmit, RknpuTask, RKNPU_CORE0_MASK, RKNPU_CORE1_MASK, RKNPU_CORE2_MASK,
+    self, GemCachePolicy, GemOwner, RKNPU_CORE0_MASK, RKNPU_CORE1_MASK, RKNPU_CORE2_MASK,
+    RknpuAction, RknpuMemCreate, RknpuMemDestroy, RknpuMemMap, RknpuMemSync, RknpuSubmit,
+    RknpuTask,
 };
 use ax_memory_addr::{PhysAddr, PhysAddrRange};
 use axfs_ng_vfs::{DeviceId, NodeFlags, VfsError, VfsResult};
@@ -21,8 +17,9 @@ use crate::{
     StarryError, StarryResult,
     file::{
         File as KernelFile, FileLike, IoDst, IoSrc, Kstat, add_file_like, current_fd_table,
-        dma_buf_seek, release_locks_on_close,
+        dma_buf_seek,
         dmabuf::{ContiguousDmaBuf, resolve_contiguous_dmabuf},
+        release_locks_on_close,
     },
     mm::{vm_load, vm_write_slice},
     pseudofs::{
@@ -30,8 +27,8 @@ use crate::{
         dev::drm::{io_size, ioctl_nr, is_driver_ioctl},
         device::DeviceMmap,
     },
-    task::UserTaskRef,
     sync::Mutex,
+    task::UserTaskRef,
 };
 
 /// Driver name for DRM device
@@ -169,6 +166,15 @@ impl Default for Card1 {
 }
 
 impl DeviceOps for Card1 {
+    fn open_file(
+        &self,
+        _current: &crate::task::UserTaskRef,
+        file: ax_fs_ng::File,
+        flags: u32,
+    ) -> StarryResult<crate::pseudofs::DeviceOpenAction> {
+        open_card1_file(file, flags).map(crate::pseudofs::DeviceOpenAction::Session)
+    }
+
     /// Reads data from the device (not supported for card1)
     fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
         trace!("dri: read_at called");
@@ -184,12 +190,7 @@ impl DeviceOps for Card1 {
     }
 
     /// Handles ioctl commands for the device
-    fn ioctl(
-        &self,
-        _current: &UserTaskRef,
-        _cmd: u32,
-        _arg: usize,
-    ) -> VfsResult<usize> {
+    fn ioctl(&self, _current: &UserTaskRef, _cmd: u32, _arg: usize) -> VfsResult<usize> {
         // A bare device node has no per-open GEM namespace. Opens are wrapped
         // by `Card1File` below, which supplies the Linux `file->private_data`
         // equivalent and owns all handles visible to that open.
@@ -213,18 +214,7 @@ impl DeviceOps for Card1 {
     }
 }
 
-/// True if `inner` is the `/dev/dri/card1` node.
-pub(crate) fn is_card1_device(inner: &dyn Any) -> bool {
-    inner.is::<Card1>()
-}
-
-/// Build the per-open card1 file. The returned `Arc` is shared by `dup` and
-/// `fork`, so its GEM namespace has the same lifetime as the open file
-/// description rather than a process id.
-pub(crate) fn open_card1_file(
-    file: ax_fs_ng::File,
-    open_flags: u32,
-) -> StarryResult<Arc<dyn FileLike>> {
+fn open_card1_file(file: ax_fs_ng::File, open_flags: u32) -> StarryResult<Arc<dyn FileLike>> {
     retry_deferred_gem_destroys();
     Ok(Arc::new(Card1File::new(KernelFile::new(file, open_flags)?)))
 }
@@ -242,11 +232,7 @@ struct Card1File {
     operation: Mutex<()>,
 }
 
-const RKNPU_CORE_MASKS: [u32; 3] = [
-    RKNPU_CORE0_MASK,
-    RKNPU_CORE1_MASK,
-    RKNPU_CORE2_MASK,
-];
+const RKNPU_CORE_MASKS: [u32; 3] = [RKNPU_CORE0_MASK, RKNPU_CORE1_MASK, RKNPU_CORE2_MASK];
 
 impl Card1File {
     fn new(base: KernelFile) -> Self {
@@ -322,7 +308,9 @@ impl Card1File {
                 return Ok(());
             }
             let start = start as usize;
-            let range_end = start.checked_add(number as usize).ok_or(VfsError::InvalidData)?;
+            let range_end = start
+                .checked_add(number as usize)
+                .ok_or(VfsError::InvalidData)?;
             first = first.min(start);
             end = end.max(range_end);
             Ok(())
@@ -372,11 +360,7 @@ impl Card1File {
             })
     }
 
-    fn load_tasks(
-        &self,
-        args: &RknpuSubmit,
-        core_mask: u32,
-    ) -> VfsResult<(usize, Vec<RknpuTask>)> {
+    fn load_tasks(&self, args: &RknpuSubmit, core_mask: u32) -> VfsResult<(usize, Vec<RknpuTask>)> {
         let (first, end) = Self::submit_task_span(args, core_mask)?;
         let task_size = mem::size_of::<RknpuTask>();
         let byte_offset = first.checked_mul(task_size).ok_or(VfsError::BadAddress)?;
@@ -426,7 +410,9 @@ impl Card1File {
             .filter_map(|handle| rknpu::buffer_info(handle).ok())
             .collect();
         let contains = |address, length| {
-            buffers.iter().any(|info| range_contains(info.dma_addr, info.size, address, length))
+            buffers
+                .iter()
+                .any(|info| range_contains(info.dma_addr, info.size, address, length))
         };
         if args.task_base_addr != 0
             && !task_base_addr_is_valid(
@@ -499,18 +485,24 @@ impl Card1File {
         args.hw_elapse_time = driver_args.hw_elapse_time;
 
         let task_addr = (args.task_obj_addr as usize)
-            .checked_add(first.checked_mul(mem::size_of::<RknpuTask>()).ok_or(VfsError::BadAddress)?)
+            .checked_add(
+                first
+                    .checked_mul(mem::size_of::<RknpuTask>())
+                    .ok_or(VfsError::BadAddress)?,
+            )
             .ok_or(VfsError::BadAddress)?;
         // Only interrupt feedback changes. Do not overwrite shared command
         // descriptors with the earlier snapshot after hardware completion.
         for (index, task) in tasks.iter().enumerate() {
-            let offset = index * mem::size_of::<RknpuTask>()
-                + core::mem::offset_of!(RknpuTask, int_status);
+            let offset =
+                index * mem::size_of::<RknpuTask>() + core::mem::offset_of!(RknpuTask, int_status);
             for (byte, value) in task.int_status.to_ne_bytes().into_iter().enumerate() {
                 // SAFETY: load_tasks validated this complete owned GEM span,
                 // and the same operation mutex is still held. Volatile byte
                 // stores do not require aligned/shared Rust references.
-                unsafe { core::ptr::write_volatile((task_addr as *mut u8).add(offset + byte), value) };
+                unsafe {
+                    core::ptr::write_volatile((task_addr as *mut u8).add(offset + byte), value)
+                };
             }
         }
         Ok(())
@@ -555,12 +547,7 @@ impl FileLike for Card1File {
         self.base.path()
     }
 
-    fn ioctl(
-        &self,
-        current: &UserTaskRef,
-        cmd: u32,
-        arg: usize,
-    ) -> StarryResult<usize> {
+    fn ioctl(&self, current: &UserTaskRef, cmd: u32, arg: usize) -> StarryResult<usize> {
         if arg == 0 {
             return Err(StarryError::BadAddress);
         }
@@ -612,7 +599,9 @@ impl FileLike for Card1File {
         let _operation = self.operation.lock();
         retry_deferred_gem_destroys();
         let handle = map_handle_from_offset(offset).ok_or(StarryError::InvalidInput)?;
-        Ok(self.exported_gem_buffer(handle)?.device_mmap_kind_resolved())
+        Ok(self
+            .exported_gem_buffer(handle)?
+            .device_mmap_kind_resolved())
     }
 
     fn open_flags(&self) -> u32 {
@@ -653,26 +642,14 @@ impl Card1File {
         match op {
             RknpuCmd::Submit => {
                 let mut submit_args = RknpuSubmit::default();
-                copy_from_user(
-                    current,
-                    bytemuck::bytes_of_mut(&mut submit_args),
-                    arg,
-                )?;
+                copy_from_user(current, bytemuck::bytes_of_mut(&mut submit_args), arg)?;
                 let submit_result = self.handle_submit(current, &mut submit_args);
-                copy_to_user(
-                    current,
-                    arg,
-                    bytemuck::bytes_of(&submit_args),
-                )?;
+                copy_to_user(current, arg, bytemuck::bytes_of(&submit_args))?;
                 submit_result?;
             }
             RknpuCmd::MemCreate => {
                 let mut mem_create_args = RknpuMemCreate::default();
-                copy_from_user(
-                    current,
-                    bytemuck::bytes_of_mut(&mut mem_create_args),
-                    arg,
-                )?;
+                copy_from_user(current, bytemuck::bytes_of_mut(&mut mem_create_args), arg)?;
                 rknpu::mem_create(&self.owner, &mut mem_create_args).map_err(map_rknpu_err)?;
                 let global_handle = mem_create_args.handle;
                 let local_handle = match self.add_handle(global_handle) {
@@ -683,11 +660,8 @@ impl Card1File {
                     }
                 };
                 mem_create_args.handle = local_handle;
-                if let Err(error) = copy_to_user(
-                    current,
-                    arg,
-                    bytemuck::bytes_of(&mem_create_args),
-                ) {
+                if let Err(error) = copy_to_user(current, arg, bytemuck::bytes_of(&mem_create_args))
+                {
                     let global_handle = self.remove_handle(local_handle)?;
                     destroy_gem_or_defer(global_handle);
                     return Err(error);
@@ -695,61 +669,33 @@ impl Card1File {
             }
             RknpuCmd::MemMap => {
                 let mut mem_map = RknpuMemMap::default();
-                copy_from_user(
-                    current,
-                    bytemuck::bytes_of_mut(&mut mem_map),
-                    arg,
-                )?;
+                copy_from_user(current, bytemuck::bytes_of_mut(&mut mem_map), arg)?;
                 self.global_handle(mem_map.handle)?;
                 mem_map.offset = (mem_map.handle as u64) << PAGE_SHIFT;
-                copy_to_user(
-                    current,
-                    arg,
-                    bytemuck::bytes_of(&mem_map),
-                )?;
+                copy_to_user(current, arg, bytemuck::bytes_of(&mem_map))?;
             }
             RknpuCmd::MemDestroy => {
                 let mut mem_destroy = RknpuMemDestroy::default();
-                copy_from_user(
-                    current,
-                    bytemuck::bytes_of_mut(&mut mem_destroy),
-                    arg,
-                )?;
+                copy_from_user(current, bytemuck::bytes_of_mut(&mut mem_destroy), arg)?;
                 let global_handle = self.global_handle(mem_destroy.handle)?;
                 rknpu::mem_destroy(global_handle).map_err(map_rknpu_err)?;
                 self.remove_handle(mem_destroy.handle)?;
             }
             RknpuCmd::MemSync => {
                 let mut mem_sync = RknpuMemSync::default();
-                copy_from_user(
-                    current,
-                    bytemuck::bytes_of_mut(&mut mem_sync),
-                    arg,
-                )?;
+                copy_from_user(current, bytemuck::bytes_of_mut(&mut mem_sync), arg)?;
                 if !self.find_cpu_range(mem_sync.obj_addr, mem_sync.offset, mem_sync.size) {
                     return Err(VfsError::InvalidData);
                 }
                 rknpu::mem_sync(&mut mem_sync).map_err(map_rknpu_err)?;
-                copy_to_user(
-                    current,
-                    arg,
-                    bytemuck::bytes_of(&mem_sync),
-                )?;
+                copy_to_user(current, arg, bytemuck::bytes_of(&mem_sync))?;
             }
             RknpuCmd::Action => {
                 let mut action = RknpuUserAction { flags: 0, value: 0 };
-                copy_from_user(
-                    current,
-                    bytemuck::bytes_of_mut(&mut action),
-                    arg,
-                )?;
+                copy_from_user(current, bytemuck::bytes_of_mut(&mut action), arg)?;
                 let action_kind = decode_rknpu_action(action.flags)?;
                 action.value = rknpu::action(action_kind).map_err(map_rknpu_err)?;
-                copy_to_user(
-                    current,
-                    arg,
-                    bytemuck::bytes_of(&action),
-                )?;
+                copy_to_user(current, arg, bytemuck::bytes_of(&action))?;
             }
         }
         Ok(0)

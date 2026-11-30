@@ -358,6 +358,7 @@ impl Mountpoint {
             .expect("fixture mount has a parent");
         let state = Arc::new(FilesystemMountState::new(
             parent.mountpoint().domain(),
+            crate::FilesystemId::allocate(parent.mountpoint().domain()),
             root.filesystem().is_readonly(),
             None,
         ));
@@ -1442,7 +1443,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::{FileNode, FileNodeOps, StatFs};
+    use crate::StatFs;
 
     struct MockFs;
     struct ContextCheckingFs(Arc<VfsDomain>);
@@ -1668,11 +1669,10 @@ mod tests {
                 return Err(VfsError::InvalidInput);
             };
             self.symlink_create_calls.fetch_add(1, Ordering::Relaxed);
-            Ok(DirEntry::new_file(
-                FileNode::new(Arc::new(SymlinkFile {
+            Ok(DirEntry::new_symlink(
+                Arc::new(SymlinkFile {
                     target: target.to_string(),
-                })),
-                NodeType::Symlink,
+                }),
                 Reference::new(None, name.as_str().to_string()),
             ))
         }
@@ -1726,27 +1726,9 @@ mod tests {
         }
     }
 
-    impl FileNodeOps for SymlinkFile {
-        fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
-            let offset = usize::try_from(offset).map_err(|_| VfsError::InvalidInput)?;
-            let Some(remaining) = self.target.as_bytes().get(offset..) else {
-                return Ok(0);
-            };
-            let length = remaining.len().min(buf.len());
-            buf[..length].copy_from_slice(&remaining[..length]);
-            Ok(length)
-        }
-
-        fn write_at(&self, _buf: &[u8], _offset: u64) -> VfsResult<usize> {
-            Err(VfsError::ReadOnlyFilesystem)
-        }
-
-        fn append(&self, _buf: &[u8]) -> VfsResult<(usize, u64)> {
-            Err(VfsError::ReadOnlyFilesystem)
-        }
-
-        fn set_len(&self, _len: u64) -> VfsResult<()> {
-            Err(VfsError::ReadOnlyFilesystem)
+    impl crate::SymlinkOps for SymlinkFile {
+        fn read_link(&self) -> VfsResult<String> {
+            Ok(self.target.clone())
         }
     }
 

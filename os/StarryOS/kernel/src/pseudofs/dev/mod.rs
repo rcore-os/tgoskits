@@ -75,7 +75,7 @@ pub static ION_DEVICE: OnceLock<Arc<ion::IonDevice>> = OnceLock::new();
 pub use log::bind_dev_log;
 use rand::{Rng, SeedableRng, rngs::ChaCha20Rng};
 
-use crate::pseudofs::{Device, DeviceOps, DirMaker, DirMapping, SimpleDir, SimpleFile, SimpleFs};
+use crate::pseudofs::{Device, DeviceOps, DirMaker, DirSchema, SimpleDir, SimpleFs, SimpleSymlink};
 
 const RANDOM_SEED_STEP: u64 = 0x9e37_79b9_7f4a_7c15;
 
@@ -134,6 +134,7 @@ pub(crate) fn new_devfs(root_mount_device: u64) -> VfsResult<Filesystem> {
     }
     let block_nodes = registered_block_nodes()?;
     Ok(SimpleFs::new_with(
+        ax_fs_ng::filesystem_domain(),
         "devtmpfs".into(),
         0x01021994,
         move |fs| builder(fs, root_mount_device, memory_devices, block_nodes),
@@ -177,10 +178,15 @@ pub(crate) fn init_drm_kapi() {
 }
 
 pub(crate) fn new_devptsfs(options: tty::DevPtsOptions) -> Filesystem {
-    SimpleFs::new_with("devpts".into(), 0x00001cd1, move |fs| {
-        let instance = tty::PtsInstance::new(options);
-        SimpleDir::new_maker(fs.clone(), Arc::new(tty::PtsDir::new(fs, instance)))
-    })
+    SimpleFs::new_with(
+        ax_fs_ng::filesystem_domain(),
+        "devpts".into(),
+        0x00001cd1,
+        move |fs| {
+            let instance = tty::PtsInstance::new(options);
+            SimpleDir::new_maker(fs.clone(), Arc::new(tty::PtsDir::new(fs, instance)))
+        },
+    )
 }
 
 struct Null;
@@ -522,7 +528,7 @@ fn builder(
     memory_devices: impl IntoIterator<Item = MemoryDevice>,
     block_nodes: Vec<BlockNode>,
 ) -> DirMaker {
-    let mut root = DirMapping::new();
+    let mut root = DirSchema::new();
     let pts_instance = tty::PtsInstance::new(tty::DevPtsOptions::root());
 
     // Linux environments conventionally expose descriptor paths through
@@ -730,7 +736,7 @@ fn builder(
     // accelerators and GPUs share buffers from. Every heap name maps to the
     // same allocator. GPU PRIME import also accepts these direct-domain pages.
     if ax_gpu::has_gpu() || cfg!(any(feature = "jpeg", feature = "rknpu", feature = "rga")) {
-        let mut dma_heap_dir = DirMapping::new();
+        let mut dma_heap_dir = DirSchema::new();
         for name in dmaheap::HEAP_NAMES {
             dma_heap_dir.add(
                 *name,
@@ -751,27 +757,27 @@ fn builder(
     // This is mounted to a tmpfs in `new_procfs`
     root.add(
         "shm",
-        SimpleDir::new_maker(fs.clone(), Arc::new(DirMapping::new())),
+        SimpleDir::new_maker(fs.clone(), Arc::new(DirSchema::new())),
     );
     // Mount point for mqueuefs; `mount_all` mounts it at `/dev/mqueue`.
     root.add(
         "mqueue",
-        SimpleDir::new_maker(fs.clone(), Arc::new(DirMapping::new())),
+        SimpleDir::new_maker(fs.clone(), Arc::new(DirSchema::new())),
     );
     root.add(
         "net",
         SimpleDir::new_maker(fs.clone(), Arc::new(net::net_dir(fs.clone()))),
     );
     {
-        let mut bus_dir = DirMapping::new();
+        let mut bus_dir = DirSchema::new();
         bus_dir.add(
             "usb",
-            SimpleDir::new_maker(fs.clone(), Arc::new(DirMapping::new())),
+            SimpleDir::new_maker(fs.clone(), Arc::new(DirSchema::new())),
         );
         root.add("bus", SimpleDir::new_maker(fs.clone(), Arc::new(bus_dir)));
     }
 
-    let mut dri_dir = DirMapping::new();
+    let mut dri_dir = DirSchema::new();
     if let Some(drm) = ax_drm::device() {
         let dri_card0 = Arc::new(card0::Card0::new(drm.clone()));
         if let Some(index) = drm.primary_minor_index() {
@@ -918,8 +924,8 @@ fn builder(
     }
 }
 
-fn descriptor_symlink(fs: Arc<SimpleFs>, target: &'static str) -> Arc<SimpleFile> {
-    SimpleFile::new(fs, NodeType::Symlink, move || Ok(target))
+fn descriptor_symlink(fs: Arc<SimpleFs>, target: &'static str) -> Arc<SimpleSymlink> {
+    SimpleSymlink::new(fs, move || Ok(target))
 }
 
 #[cfg(all(test, axtest))]

@@ -183,6 +183,8 @@ fn mount_test_storage(
 
     (
         Ext4Filesystem {
+            id: FilesystemId::allocate(crate::filesystem_domain()),
+            cache: Arc::new(crate::file::PageCacheHost),
             self_ref: Weak::new(),
             inode_metadata: ext4.inode_metadata_reader(),
             lifecycle: Mutex::new(()),
@@ -205,6 +207,23 @@ fn mount_test_storage(
         },
         flushes,
     )
+}
+
+// Host fixtures assemble a backend without workers. Reserve the published
+// identity before moving that backend behind its final Arc.
+fn publish_fixture(mut backend: Ext4Filesystem) -> (Arc<Ext4Filesystem>, Filesystem) {
+    let mut retained = None;
+    let vfs = Filesystem::try_new_with(crate::filesystem_domain(), |id| {
+        backend.id = id;
+        let backend = Arc::new_cyclic(|weak| {
+            backend.self_ref = weak.clone();
+            backend
+        });
+        retained = Some(backend.clone());
+        Ok(backend)
+    })
+    .unwrap();
+    (retained.unwrap(), vfs)
 }
 
 #[test]
@@ -296,9 +315,11 @@ fn final_root_reference_releases_the_backing_device() {
         read_only: false,
         flushes,
     };
-    let filesystem = Ext4Filesystem::new(
+    let filesystem = crate::fs::new_ext4(
         Box::new(device),
         BlockRegion::from_num_blocks((TEST_DEVICE_BYTES / TEST_SECTOR_BYTES) as u64),
+        false,
+        None,
     )
     .expect("mount the formatted device");
     let root = filesystem.root_dir();

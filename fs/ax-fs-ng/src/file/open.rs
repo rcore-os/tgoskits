@@ -285,11 +285,12 @@ impl OpenOptions {
                 || self.path
                 || self.direct
                 || loc.flags().contains(NodeFlags::NON_CACHEABLE);
-            let backend = if !direct || loc.flags().contains(NodeFlags::ALWAYS_CACHE) {
-                FileBackend::new_cached(loc)?
-            } else {
-                FileBackend::new_direct(loc)
-            };
+            let backend =
+                if !self.path && (!direct || loc.flags().contains(NodeFlags::ALWAYS_CACHE)) {
+                    FileBackend::new_cached(loc)?
+                } else {
+                    FileBackend::new_direct(loc)
+                };
             if self.truncate && !self.path && !device {
                 backend.set_len(0)?;
             }
@@ -561,7 +562,7 @@ mod tests {
     fn test_entry(metadata: Metadata) -> DirEntry {
         DirEntry::new_file(
             FileNode::new(Arc::new(TestFile { metadata })),
-            NodeType::RegularFile,
+            axfs_ng_vfs::FileNodeKind::Regular,
             Reference::root(),
         )
     }

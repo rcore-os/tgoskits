@@ -67,8 +67,8 @@ pub(super) fn observe_device_write() -> BlockResult {
 #[test]
 fn periodic_writeback_flushes_cached_overwrites_only_on_its_own_mount() {
     with_test_page_provider(true, |_| {
-        let (first, first_file) = cached_background_test_file();
-        let (second, second_file) = cached_background_test_file();
+        let (first, _, first_file) = cached_background_test_file();
+        let (second, _, second_file) = cached_background_test_file();
         first_file.write_at(b"first".as_slice(), 0).unwrap();
         second_file.write_at(b"other".as_slice(), 0).unwrap();
         assert!(!first.lock().dirty);
@@ -117,7 +117,7 @@ fn periodic_writeback_finds_an_open_unlinked_cached_file() {
 #[test]
 fn failed_final_mount_writeback_keeps_dirty_cache_for_retry() {
     with_test_page_provider(true, |_| {
-        let (filesystem, file) = cached_background_test_file();
+        let (filesystem, vfs, file) = cached_background_test_file();
         let mount = file.location().mountpoint().clone();
         let entry = file.location().entry().downgrade();
         let backing = file.location().entry().as_file().unwrap().clone();
@@ -132,15 +132,15 @@ fn failed_final_mount_writeback_keeps_dirty_cache_for_retry() {
         assert_eq!(endpoint.0.load(Ordering::Relaxed), 1);
         let retained = entry.upgrade().expect("dirty dentry owner was discarded");
 
-        let new_mount = Mountpoint::new_root(&Filesystem::new(
-            crate::filesystem_domain(),
-            filesystem.clone(),
-        ));
+        let new_mount = Mountpoint::new_root(&vfs);
         let reopened = CachedFile::get_or_create(Location::new(new_mount, retained)).unwrap();
         assert_eq!(reopened.identity(), identity);
         assert_eq!(reopened.dirty_pages_in_range(0, 1).unwrap(), [0]);
 
-        crate::file::writeback_filesystem_pages(&*filesystem).unwrap();
+        filesystem
+            .cache
+            .writeback_filesystem(filesystem.id, CacheWriteback::Sync)
+            .unwrap();
         assert!(reopened.dirty_pages_in_range(0, 1).unwrap().is_empty());
         filesystem.sync_to_disk().unwrap();
         let mut bytes = [0; 5];
@@ -192,7 +192,10 @@ fn closing_cached_admission_blocks_mutations_but_still_allows_page_writeback() {
         assert_eq!(file.len(), 3 * 4096);
         assert_eq!(file.location().len(), Ok(3 * 4096));
 
-        crate::file::writeback_filesystem_pages(&*filesystem).unwrap();
+        filesystem
+            .cache
+            .writeback_filesystem(filesystem.id, CacheWriteback::Sync)
+            .unwrap();
         filesystem.sync_to_disk().unwrap();
         assert_backing_bytes(&file, b"final");
         assert!(file.dirty_pages_in_range(0, 1).unwrap().is_empty());
@@ -261,7 +264,7 @@ fn detached_journal_abort_blocks_cached_overwrites() {
             .enable_background_writeback()
             .unwrap();
         filesystem.writeback = Writeback::new(true);
-        let (filesystem, file) = cache_on_filesystem(filesystem);
+        let (filesystem, _, file) = cache_on_filesystem(filesystem);
         assert_commit_failure_blocks_cached_writes(filesystem, file);
     });
 }
@@ -296,10 +299,11 @@ fn assert_commit_failure_blocks_cached_writes(filesystem: Arc<Ext4Filesystem>, f
 
 fn cached_test_file() -> (Arc<Ext4Filesystem>, CachedFile) {
     let (filesystem, _) = test_filesystem(false);
-    cache_on_filesystem(filesystem)
+    let (filesystem, _, file) = cache_on_filesystem(filesystem);
+    (filesystem, file)
 }
 
-fn cached_background_test_file() -> (Arc<Ext4Filesystem>, CachedFile) {
+fn cached_background_test_file() -> (Arc<Ext4Filesystem>, Filesystem, CachedFile) {
     let (mut filesystem, _) = test_filesystem(false);
     filesystem
         .lock()
@@ -307,7 +311,7 @@ fn cached_background_test_file() -> (Arc<Ext4Filesystem>, CachedFile) {
         .enable_background_writeback()
         .unwrap();
     filesystem.writeback = Writeback::new(true);
-    let (filesystem, file) = cache_on_filesystem(filesystem);
+    let (filesystem, vfs, file) = cache_on_filesystem(filesystem);
     // Initial population can update metadata. Complete it and its commit
     // before testing the worker's cache-only dirty input.
     let mut initial = [0; 5];
@@ -315,15 +319,13 @@ fn cached_background_test_file() -> (Arc<Ext4Filesystem>, CachedFile) {
     assert_eq!(&initial, b"start");
     filesystem.sync_to_disk().unwrap();
     assert!(!filesystem.lock().dirty);
-    (filesystem, file)
+    (filesystem, vfs, file)
 }
 
-fn cache_on_filesystem(mut filesystem: Ext4Filesystem) -> (Arc<Ext4Filesystem>, CachedFile) {
-    let filesystem = Arc::new_cyclic(|weak| {
-        filesystem.self_ref = weak.clone();
-        filesystem
-    });
-    let vfs = Filesystem::new(crate::filesystem_domain(), filesystem.clone());
+fn cache_on_filesystem(
+    filesystem: Ext4Filesystem,
+) -> (Arc<Ext4Filesystem>, Filesystem, CachedFile) {
+    let (filesystem, vfs) = publish_fixture(filesystem);
     let mount = Mountpoint::new_root(&vfs);
     let entry = filesystem
         .root_dir()
@@ -339,7 +341,7 @@ fn cache_on_filesystem(mut filesystem: Ext4Filesystem) -> (Arc<Ext4Filesystem>, 
     filesystem.sync_to_disk().unwrap();
     filesystem.lock().dirty = false;
     let file = CachedFile::get_or_create(Location::new(mount, entry)).unwrap();
-    (filesystem, file)
+    (filesystem, vfs, file)
 }
 
 fn assert_backing_bytes(file: &CachedFile, expected: &[u8; 5]) {

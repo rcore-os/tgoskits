@@ -9,6 +9,21 @@ use crate::{pseudofs::DeviceOps, sync::Mutex};
 
 pub(crate) struct ScopedDriver(pub(crate) Arc<dyn DeviceOps>);
 
+#[inherit_methods(from = "self.0")]
+impl Pollable for ScopedDriver {
+    fn poll(&self) -> axpoll::IoEvents;
+    unsafe fn register_shared(
+        &self,
+        sink: &mut dyn axpoll::SharedRegistrationSink,
+        events: axpoll::IoEvents,
+    );
+    unsafe fn register_exclusive(
+        &self,
+        sink: &mut dyn axpoll::ExclusiveRegistrationSink,
+        events: axpoll::IoEvents,
+    );
+}
+
 /// Registry of character-device drivers with a system-wide device number.
 static CHAR_DEVICES: Mutex<BTreeMap<u64, Arc<dyn DeviceOps>>> = Mutex::new(BTreeMap::new());
 static BLOCK_DEVICES: Mutex<BTreeMap<u64, Arc<dyn BlockDeviceDriver>>> =

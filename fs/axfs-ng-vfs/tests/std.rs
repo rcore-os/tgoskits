@@ -239,6 +239,12 @@ fn axfs_ng_vfs_file_node_defaults_hold() {
         }
     }
 
+    impl axfs_ng_vfs::SymlinkOps for TestFile {
+        fn read_link(&self) -> VfsResult<String> {
+            Ok("target-path".into())
+        }
+    }
+
     let ops = Arc::new(TestFile {
         inode: 99,
         data: b"target-path",
@@ -252,12 +258,8 @@ fn axfs_ng_vfs_file_node_defaults_hold() {
         &ops
     ));
 
-    let entry = DirEntry::new_file(
-        (*file_node).clone(),
-        NodeType::Symlink,
-        Reference::new(None, "link".into()),
-    );
-    assert!(entry.is_file());
+    let entry = DirEntry::new_symlink(ops.clone(), Reference::new(None, "link".into()));
+    assert!(!entry.is_file());
     assert!(!entry.is_dir());
     assert_eq!(entry.node_type(), NodeType::Symlink);
     assert_eq!(entry.name(), "link");
@@ -265,7 +267,7 @@ fn axfs_ng_vfs_file_node_defaults_hold() {
     assert_eq!(entry.metadata().unwrap().node_type, NodeType::Symlink);
     assert_eq!(entry.read_link().unwrap(), "target-path");
     assert!(matches!(entry.as_dir(), Err(VfsError::NotADirectory)));
-    assert!(entry.as_file().is_ok());
+    assert!(entry.as_file().is_err());
     assert!(entry.downcast::<TestFile>().is_ok());
     assert!(entry.is_root_of_mount());
     assert_eq!(entry.absolute_path().unwrap().as_str(), "/link");
@@ -389,7 +391,11 @@ fn axfs_ng_vfs_dir_node_cache_and_mutation_rules_hold() {
         fn make_file_entry(&self, name: &str, node_type: NodeType) -> DirEntry {
             let inode = self.next_inode.fetch_add(1, Ordering::AcqRel);
             let file = FileNode::new(Arc::new(DirTestFile { inode }));
-            DirEntry::new_file(file, node_type, Reference::new(self.parent(), name.into()))
+            DirEntry::new_file(
+                file,
+                node_type.try_into().unwrap(),
+                Reference::new(self.parent(), name.into()),
+            )
         }
     }
 
@@ -513,7 +519,7 @@ fn axfs_ng_vfs_dir_node_cache_and_mutation_rules_hold() {
             let file = node.as_file()?.clone();
             let entry = DirEntry::new_file(
                 file,
-                node.node_type(),
+                node.node_type().try_into()?,
                 Reference::new(self.parent(), name.into()),
             );
             self.children.lock().push((name.into(), entry.clone()));
@@ -770,7 +776,11 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
                 ),
                 _ => {
                     let file = FileNode::new(Arc::new(MountTestFile { inode }));
-                    DirEntry::new_file(file, node_type, Reference::new(self.parent(), name.into()))
+                    DirEntry::new_file(
+                        file,
+                        node_type.try_into().unwrap(),
+                        Reference::new(self.parent(), name.into()),
+                    )
                 }
             }
         }
@@ -1155,6 +1165,14 @@ impl axfs_ng_vfs::NodeOps for MoreTestFile {
     }
 }
 
+impl axfs_ng_vfs::SymlinkOps for MoreTestFile {
+    fn read_link(&self) -> axfs_ng_vfs::VfsResult<String> {
+        self.symlink
+            .clone()
+            .ok_or(axfs_ng_vfs::VfsError::InvalidData)
+    }
+}
+
 impl axfs_ng_vfs::FileNodeOps for MoreTestFile {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> axfs_ng_vfs::VfsResult<usize> {
         let Some(target) = self.symlink.as_deref() else {
@@ -1209,17 +1227,13 @@ impl MoreTestDir {
                 },
                 axfs_ng_vfs::Reference::new(self.parent(), name.into()),
             ),
-            axfs_ng_vfs::NodeType::Symlink => {
-                let file = axfs_ng_vfs::FileNode::new(Arc::new(MoreTestFile {
+            axfs_ng_vfs::NodeType::Symlink => axfs_ng_vfs::DirEntry::new_symlink(
+                Arc::new(MoreTestFile {
                     inode,
                     symlink: Some("/target".into()),
-                }));
-                axfs_ng_vfs::DirEntry::new_file(
-                    file,
-                    node_type,
-                    axfs_ng_vfs::Reference::new(self.parent(), name.into()),
-                )
-            }
+                }),
+                axfs_ng_vfs::Reference::new(self.parent(), name.into()),
+            ),
             _ => {
                 let file = axfs_ng_vfs::FileNode::new(Arc::new(MoreTestFile {
                     inode,
@@ -1227,7 +1241,7 @@ impl MoreTestDir {
                 }));
                 axfs_ng_vfs::DirEntry::new_file(
                     file,
-                    node_type,
+                    node_type.try_into().unwrap(),
                     axfs_ng_vfs::Reference::new(self.parent(), name.into()),
                 )
             }
@@ -1334,13 +1348,11 @@ impl DirMutOps for MoreTestDir {
         let name = name.as_str();
         let entry = if let CreateSpec::Symlink { target } = spec {
             let inode = self.next_inode.fetch_add(1, Ordering::AcqRel);
-            let file = axfs_ng_vfs::FileNode::new(Arc::new(MoreTestFile {
-                inode,
-                symlink: Some(target.into()),
-            }));
-            axfs_ng_vfs::DirEntry::new_file(
-                file,
-                axfs_ng_vfs::NodeType::Symlink,
+            axfs_ng_vfs::DirEntry::new_symlink(
+                Arc::new(MoreTestFile {
+                    inode,
+                    symlink: Some(target.into()),
+                }),
                 axfs_ng_vfs::Reference::new(self.parent(), name.into()),
             )
         } else {
@@ -1361,12 +1373,16 @@ impl DirMutOps for MoreTestDir {
         {
             return Err(axfs_ng_vfs::VfsError::AlreadyExists);
         }
-        let file = node.as_file()?.clone();
-        let entry = axfs_ng_vfs::DirEntry::new_file(
-            file,
-            node.node_type(),
-            axfs_ng_vfs::Reference::new(self.parent(), name.into()),
-        );
+        let reference = axfs_ng_vfs::Reference::new(self.parent(), name.into());
+        let entry = if node.node_type() == axfs_ng_vfs::NodeType::Symlink {
+            axfs_ng_vfs::DirEntry::new_symlink(node.as_symlink()?.clone(), reference)
+        } else {
+            axfs_ng_vfs::DirEntry::new_file(
+                node.as_file()?.clone(),
+                node.node_type().try_into()?,
+                reference,
+            )
+        };
         self.children.lock().push((name.into(), entry.clone()));
         Ok(entry)
     }
@@ -1904,4 +1920,56 @@ fn axfs_ng_vfs_location_link_rename_and_transient_rules_hold() {
         readonly_root.create_transient_mount_dir("bad/name", NodePermission::default(), 1, 2),
         Err(VfsError::InvalidInput)
     ));
+}
+
+#[test]
+fn declared_tree_agrees_on_lookup_and_directory_entries() {
+    use axfs_ng_vfs::{
+        DirectoryCursor, NodeType, VfsDomain,
+        tree::{DirSchema, SimpleDir, SimpleFile, SimpleFs, SimpleSymlink},
+    };
+
+    let domain = VfsDomain::new();
+    let filesystem = SimpleFs::new_with(&domain, "schema".into(), 1, |fs| {
+        let mut root = DirSchema::new();
+        root.add("value", SimpleFile::new_regular(fs.clone(), || Ok("value")));
+        root.add_dynamic("alias", {
+            let fs = fs.clone();
+            move || SimpleSymlink::new(fs.clone(), || Ok("value")).into()
+        });
+        SimpleDir::new_maker(fs, Arc::new(root))
+    });
+    let entry = filesystem.root_dir();
+    let root = entry.as_dir().unwrap();
+    let mut seen = Vec::new();
+    root.read_dir(
+        DirectoryCursor::START,
+        &mut |name: &[u8], inode, kind, _| {
+            seen.push((String::from_utf8(name.to_vec()).unwrap(), inode, kind));
+            true
+        },
+    )
+    .unwrap();
+
+    assert_eq!(
+        seen.iter()
+            .map(|(name, ..)| name.as_str())
+            .collect::<Vec<_>>(),
+        [".", "..", "alias", "value"]
+    );
+    for (name, inode, kind) in &seen[2..] {
+        let child = root.lookup(name).unwrap();
+        assert_eq!((child.inode(), child.node_type()), (*inode, *kind));
+    }
+    let link = root.lookup("alias").unwrap();
+    assert_eq!(link.node_type(), NodeType::Symlink);
+    assert_eq!(link.read_link().unwrap(), "value");
+
+    let weak_root = entry.downgrade();
+    let weak_link = link.downgrade();
+    drop(link);
+    drop(entry);
+    drop(filesystem);
+    assert!(weak_root.upgrade().is_none());
+    assert!(weak_link.upgrade().is_none());
 }

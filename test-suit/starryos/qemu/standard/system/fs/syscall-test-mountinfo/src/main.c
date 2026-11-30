@@ -1,6 +1,8 @@
 #define _GNU_SOURCE
 #include "test_framework.h"
 #include <ctype.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -225,6 +227,53 @@ static void check_shared_mount(const char *type, const char *original,
     CHECK(rmdir(alias) == 0, "remove the mount target");
 }
 
+static void check_mountinfo_poll_at_alternate_proc_mount(void)
+{
+    char proc_dir[] = "/tmp/mountinfo-proc-XXXXXX";
+    char child_dir[] = "/tmp/mountinfo-child-XXXXXX";
+    char path[128];
+    char contents[256];
+    int fd = -1;
+    int proc_mounted = 0;
+    int child_mounted = 0;
+
+    if (mkdtemp(proc_dir) == NULL || mkdtemp(child_dir) == NULL) {
+        CHECK(0, "create alternate proc and change mountpoints");
+        goto cleanup;
+    }
+    proc_mounted = mount("proc", proc_dir, "proc", 0, NULL) == 0;
+    CHECK(proc_mounted, "mount proc at an alternate location");
+    if (!proc_mounted)
+        goto cleanup;
+
+    snprintf(path, sizeof path, "%s/self/mountinfo", proc_dir);
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    CHECK(fd >= 0, "open mountinfo from the alternate proc mount");
+    if (fd < 0)
+        goto cleanup;
+    CHECK(read(fd, contents, sizeof contents) > 0, "read the opened namespace mount table");
+
+    struct pollfd watch = { .fd = fd, .events = POLLPRI };
+    CHECK(poll(&watch, 1, 0) == 0, "fresh mountinfo has no pending change");
+    child_mounted = mount("tmpfs", child_dir, "tmpfs", 0, NULL) == 0;
+    CHECK(child_mounted, "publish a mount change in the same namespace");
+    if (child_mounted) {
+        CHECK(poll(&watch, 1, 0) == 1 &&
+              (watch.revents & (POLLPRI | POLLERR)) == (POLLPRI | POLLERR),
+              "alternate proc mountinfo reports the namespace change");
+    }
+
+cleanup:
+    if (fd >= 0)
+        close(fd);
+    if (child_mounted)
+        CHECK(umount(child_dir) == 0, "unmount the changed directory");
+    if (proc_mounted)
+        CHECK(umount(proc_dir) == 0, "unmount the alternate proc filesystem");
+    rmdir(child_dir);
+    rmdir(proc_dir);
+}
+
 int main(void)
 {
     TEST_START("/proc/self/mountinfo show_mountinfo layout");
@@ -438,5 +487,7 @@ int main(void)
     check_shared_mount("devtmpfs", "/dev", "/tmp/mountinfo-devtmpfs", "null");
     check_shared_mount("sysfs", "/sys", "/tmp/mountinfo-sysfs", "devices");
 
-    TEST_DONE(60);
+    check_mountinfo_poll_at_alternate_proc_mount();
+
+    TEST_DONE(68);
 }

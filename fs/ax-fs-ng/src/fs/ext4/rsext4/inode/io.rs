@@ -1,12 +1,26 @@
 //! Inode-number-based data I/O, restartable resize, and extent operations.
 
+use alloc::string::String;
+
 use axfs_ng_vfs::{
     FileExtentMap as VfsFileExtentMap, FileExtentTarget as VfsFileExtentTarget, FileNodeOps,
-    FileRangeOperation as VfsRangeOperation, PreallocationMode as VfsPreallocationMode, VfsResult,
+    FileRangeOperation as VfsRangeOperation, NodeOps, PreallocationMode as VfsPreallocationMode,
+    SymlinkOps, VfsError, VfsResult,
 };
 use rsext4::{PreallocationOptions, RangeOperation, ZeroRangeOptions};
 
 use super::{Inode, into_vfs_err};
+
+impl SymlinkOps for Inode {
+    fn read_link(&self) -> VfsResult<String> {
+        let _inode = self.content_access().read()?;
+        let len = usize::try_from(self.len()?).map_err(|_| VfsError::ValueOverflow)?;
+        let mut target = alloc::vec![0; len];
+        let read = self.fs().read_inode(self.number(), 0, &mut target)?;
+        target.truncate(read);
+        String::from_utf8(target).map_err(|_| VfsError::InvalidData)
+    }
+}
 
 impl FileNodeOps for Inode {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {

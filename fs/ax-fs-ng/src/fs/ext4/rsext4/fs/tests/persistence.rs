@@ -100,15 +100,8 @@ fn mount_background(
         .enable_background_writeback()
         .unwrap();
     filesystem.writeback = Writeback::new(true);
-    let filesystem = Arc::new_cyclic(|weak| {
-        filesystem.self_ref = weak.clone();
-        filesystem
-    });
-    let root = Mountpoint::new_root(&Filesystem::new(
-        crate::filesystem_domain(),
-        filesystem.clone(),
-    ))
-    .root_location();
+    let (filesystem, vfs) = publish_fixture(filesystem);
+    let root = Mountpoint::new_root(&vfs).root_location();
     (filesystem, root)
 }
 
@@ -120,13 +113,15 @@ fn boot_directory_exchange_replaces_assets_and_preserves_open_old_files() {
         use crate::{MemoryFs, highlevel::FsContext};
 
         let (storage, flushes) = formatted_test_storage();
-        let filesystem = Ext4Filesystem::new(
+        let filesystem = crate::fs::new_ext4(
             Box::new(SharedMemoryDevice {
                 storage,
                 read_only: false,
                 flushes,
             }),
             BlockRegion::from_num_blocks((TEST_DEVICE_BYTES / TEST_SECTOR_BYTES) as u64),
+            false,
+            None,
         )
         .unwrap();
         let target = FsContext::new(Mountpoint::new_root(&filesystem).root_location()).unwrap();

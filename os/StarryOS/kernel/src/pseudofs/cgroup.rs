@@ -3,11 +3,10 @@ use core::{any::Any, fmt};
 
 use ax_cgroup::{CgroupError, CgroupNode, CgroupPin};
 use axfs_ng_vfs::{
-    CreateAttr, CreateSpec,
-    DirEntry, DirEntrySink, DirNode, DirMutOps, DirNodeOps, DirectoryCursor, FileNode, Filesystem,
-    FilesystemMountLease,
-    FilesystemOps, Location, Metadata, MetadataUpdate, NodeOps, NodePermission, NodeType,
-    Reference, RenameOptions, VfsError, VfsResult, WeakDirEntry,
+    CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
+    DirectoryCursor, FileNode, Filesystem, FilesystemMountLease, FilesystemOps, Location, Metadata,
+    MetadataUpdate, NodeOps, NodePermission, NodeType, Reference, RenameOptions, VfsError,
+    VfsResult, WeakDirEntry,
     path::{DOT, DOTDOT},
 };
 use inherit_methods_macro::inherit_methods;
@@ -188,7 +187,7 @@ impl CgroupDir {
         let reference = Reference::new(self.this.upgrade(), kind.name().to_string());
         Ok(DirEntry::new_file(
             FileNode::new(file),
-            NodeType::RegularFile,
+            axfs_ng_vfs::FileNodeKind::Regular,
             reference,
         ))
     }
@@ -341,6 +340,7 @@ fn cgroup_error_to_vfs_error(error: CgroupError) -> VfsError {
 pub(crate) fn new_cgroup2fs(pin: CgroupPin) -> Filesystem {
     let root = pin.node();
     SimpleFs::new_with_mount_lease(
+        ax_fs_ng::filesystem_domain(),
         "cgroup2".into(),
         CGROUP2_SUPER_MAGIC,
         Some(Arc::new(CgroupRootLease(pin))),
@@ -352,7 +352,10 @@ struct CgroupRootLease(CgroupPin);
 
 impl fmt::Debug for CgroupRootLease {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_tuple("CgroupRootLease").field(&self.0.node().id()).finish()
+        formatter
+            .debug_tuple("CgroupRootLease")
+            .field(&self.0.node().id())
+            .finish()
     }
 }
 

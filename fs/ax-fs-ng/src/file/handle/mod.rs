@@ -490,7 +490,7 @@ mod tests {
     fn test_entry(node: Arc<MetadataTrackingTestFile>) -> DirEntry {
         DirEntry::new_file(
             FileNode::new(node),
-            NodeType::RegularFile,
+            axfs_ng_vfs::FileNodeKind::Regular,
             Reference::root(),
         )
     }
