@@ -17,7 +17,7 @@ use super::{
 use crate::{fs_core::FsContext, os::sync::Mutex, vfs_error_to_io_error};
 
 mod backend;
-pub use backend::FileBackend;
+pub use backend::{FileBackend, OpenedFileIo};
 
 /// Provides `std::fs::File`-like interface.
 pub struct File {
@@ -29,6 +29,17 @@ pub struct File {
 }
 
 impl File {
+    /// Binds an opened driver's I/O while retaining the inode used for lookup,
+    /// permission checks and file metadata.
+    pub fn bind_opened_io(mut self, io: Arc<dyn OpenedFileIo>) -> Self {
+        self.position = (!io.flags().contains(NodeFlags::STREAM)).then(|| Mutex::new(0));
+        self.inner = FileBackend::Opened {
+            location: self.location().clone(),
+            io,
+        };
+        self
+    }
+
     /// Creates a low-level file without registering inode write access.
     ///
     /// Use [`OpenOptions`] for ordinary opens. Anonymous pseudo files such as
@@ -82,7 +93,8 @@ impl File {
     /// Checks that the file has the required `flags` and returns the backend.
     pub fn access(&self, flags: FileFlags) -> VfsResult<&FileBackend> {
         if self.flags().contains(flags) && !self.is_path() {
-            if self.inner.location().is_readonly()
+            if !self.location().node_type().is_device()
+                && self.inner.location().is_readonly()
                 && flags.intersects(FileFlags::WRITE | FileFlags::APPEND)
             {
                 return Err(VfsError::ReadOnlyFilesystem);
@@ -209,7 +221,9 @@ impl File {
             .map_err(vfs_error_to_io_error)?;
         if let Some(pos) = self.position.as_ref() {
             let mut pos = pos.lock();
-            if let Ok(f) = self.access(FileFlags::APPEND) {
+            if !self.location().node_type().is_device()
+                && let Ok(f) = self.access(FileFlags::APPEND)
+            {
                 let (written, new_size) = f.append(src).map_err(vfs_error_to_io_error)?;
                 if written != 0 {
                     *pos = new_size;

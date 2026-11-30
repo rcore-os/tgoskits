@@ -102,7 +102,7 @@ pub fn mount_all() -> StarryResult<()> {
     let fs = fs_context.lock();
     let usbfs = usbfs::new_usbfs()?;
     let root_mount_device = fs.root_dir().mountpoint().device();
-    let devtmpfs = dev::new_devfs(root_mount_device);
+    let devtmpfs = dev::new_devfs(root_mount_device)?;
     mount_at(&fs, "/dev", devtmpfs.clone())?;
     if let Some(dev_usbfs) = usbfs {
         mount_at(&fs, "/dev/bus/usb", dev_usbfs)?;

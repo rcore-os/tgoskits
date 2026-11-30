@@ -14,6 +14,13 @@ pub enum NodeType {
     Socket          = 0o14,
 }
 
+impl NodeType {
+    /// Returns whether opening this inode requires a device driver.
+    pub const fn is_device(self) -> bool {
+        matches!(self, Self::CharacterDevice | Self::BlockDevice)
+    }
+}
+
 impl From<u8> for NodeType {
     fn from(value: u8) -> Self {
         match value {

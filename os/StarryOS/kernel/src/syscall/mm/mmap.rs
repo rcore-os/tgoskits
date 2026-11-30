@@ -14,7 +14,7 @@ use crate::{
         HugePageAdvice, MappingOperation, MappingPublication, MemlockLimit, PopulateAccess,
         SharedMemoryObject, VmaAccessPattern, VmaAdviceUpdate, VmaLockMode, VmaMremapSource,
     },
-    pseudofs::{Device, DeviceMmap},
+    pseudofs::DeviceMmap,
     syscall::fs::{memfd_check_write_seal, memfd_check_write_seal_for_shared_file_backend},
 };
 
@@ -581,11 +581,10 @@ pub fn sys_mmap(
                                 // TODO(mivik): file mmap page size
                                 MappingOperation::new_file(start, cache, flags, offset, true)?
                             }
-                            FileBackend::Direct(loc) => {
-                                let device = loc
-                                    .entry()
-                                    .downcast::<Device>()
-                                    .map_err(|_| crate::StarryError::NoSuchDevice)?;
+                            FileBackend::Direct(loc)
+                            | FileBackend::Opened { location: loc, .. } => {
+                                let device = crate::device::driver_at(&loc)
+                                    .map_err(|_| StarryError::NoSuchDevice)?;
                                 match device.mmap(offset as u64, length as u64) {
                                     DeviceMmap::None => {
                                         return Err(crate::StarryError::NoSuchDevice);

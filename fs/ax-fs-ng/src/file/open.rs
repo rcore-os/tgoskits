@@ -1,8 +1,8 @@
 use alloc::sync::Arc;
 
 use axfs_ng_vfs::{
-    Location, MutationCredentials, NodeFlags, NodePermission, NodeType, VfsError, VfsResult,
-    path::Path,
+    Location, MountFlags, MutationCredentials, NodeFlags, NodePermission, NodeType, VfsError,
+    VfsResult, path::Path,
 };
 
 use super::{
@@ -212,7 +212,21 @@ impl OpenOptions {
             return Err(VfsError::IsADirectory);
         }
 
-        if loc.is_readonly()
+        let node_type = loc.node_type();
+        let device = node_type.is_device();
+        if device
+            && !self.path
+            && loc
+                .mountpoint()
+                .mount_options()
+                .flags
+                .contains(MountFlags::NO_DEV)
+        {
+            return Err(VfsError::PermissionDenied);
+        }
+
+        if !device
+            && loc.is_readonly()
             && (flags.intersects(FileFlags::WRITE | FileFlags::APPEND) || self.truncate)
         {
             return Err(VfsError::ReadOnlyFilesystem);
@@ -264,10 +278,8 @@ impl OpenOptions {
                 None
             };
             // TODO(mivik): is this correct?
-            let non_cacheable_type = matches!(
-                loc.metadata()?.node_type,
-                NodeType::CharacterDevice | NodeType::Fifo | NodeType::Socket
-            );
+            let non_cacheable_type =
+                device || matches!(node_type, NodeType::Fifo | NodeType::Socket);
 
             let direct = non_cacheable_type
                 || self.path
@@ -278,7 +290,7 @@ impl OpenOptions {
             } else {
                 FileBackend::new_direct(loc)
             };
-            if self.truncate && !self.path {
+            if self.truncate && !self.path && !device {
                 backend.set_len(0)?;
             }
             let mut file = File::new(backend, flags);

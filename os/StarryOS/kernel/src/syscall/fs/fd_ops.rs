@@ -14,12 +14,13 @@ use linux_raw_sys::general::*;
 use super::mutation_credentials;
 use crate::{
     StarryError, StarryResult,
+    device::{DeviceOpen, driver_at},
     file::{
         Directory, FD_TABLE, File, FileDescriptor, FileLike, MountTableFile, NsFd, Pipe,
         add_file_like, close_file_like, get_file_like, memfd::Memfd, with_fs,
     },
     mm::{VmMutPtr, VmPtr, vm_load, vm_load_path_string},
-    pseudofs::{Device, dev::tty},
+    pseudofs::dev::tty,
     sync::RawSpinRwLock,
     task::{
         TgidNumber, TidNumber, current_pid_view, get_user_process_data_by_number,
@@ -101,9 +102,9 @@ fn add_to_fd(
                 });
                 return Ok(fd);
             }
-            // /dev/xx handling
-            if let Ok(device) = file.location().entry().downcast::<Device>() {
-                let inner = device.inner().as_any();
+            if file.location().node_type().is_device() {
+                let device = driver_at(file.location())?;
+                let inner = device.as_any();
                 #[cfg(feature = "uvc")]
                 if crate::pseudofs::dev::video::is_video_device(inner) {
                     let wrapped = crate::pseudofs::dev::video::open_video_file(inner, file, flags)?;
@@ -167,14 +168,15 @@ fn add_to_fd(
                     file = ax_fs_ng::vfs::File::new(FileBackend::Direct(loc), file.flags());
                 }
             }
-            // Pair one final device open with the last close of the shared file.
-            if let Ok(device) = file.location().entry().downcast::<Device>() {
-                device.inner().open(flags & O_EXCL != 0)?;
+            let file = if file.location().node_type().is_device() {
+                let device = DeviceOpen::new(driver_at(file.location())?, flags & O_EXCL != 0)?;
                 if flags & O_NOCTTY == 0 && flags & O_ACCMODE != O_WRONLY {
                     controlling_terminal = Some(file.location().clone());
                 }
-            }
-            let file = Arc::new(File::new(file, flags));
+                Arc::new(File::new_device(file, flags, device))
+            } else {
+                Arc::new(File::new(file, flags))
+            };
             if let Some(namespace) = mount_table_namespace {
                 MountTableFile::new(file, &namespace)
             } else {

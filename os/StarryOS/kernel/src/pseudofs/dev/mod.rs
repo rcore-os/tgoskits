@@ -113,10 +113,24 @@ pub(super) fn request_shared_disabled(
     ax_runtime::hal::irq::request_irq(irq, request).map(IrqRegistration::new)
 }
 
-pub(crate) fn new_devfs(root_mount_device: u64) -> Filesystem {
-    SimpleFs::new_with("devtmpfs".into(), 0x01021994, move |fs| {
-        builder(fs, root_mount_device)
-    })
+type MemoryDevice = (&'static str, DeviceId, Arc<dyn DeviceOps>);
+
+pub(crate) fn new_devfs(root_mount_device: u64) -> VfsResult<Filesystem> {
+    let memory_devices: [MemoryDevice; 5] = [
+        ("null", DeviceId::new(1, 3), Arc::new(Null)),
+        ("zero", DeviceId::new(1, 5), Arc::new(Zero)),
+        ("full", DeviceId::new(1, 7), Arc::new(Full)),
+        ("random", DeviceId::new(1, 8), Arc::new(Random::new())),
+        ("urandom", DeviceId::new(1, 9), Arc::new(Random::new())),
+    ];
+    for (_, id, driver) in &memory_devices {
+        crate::device::register_char(*id, driver.clone())?;
+    }
+    Ok(SimpleFs::new_with(
+        "devtmpfs".into(),
+        0x01021994,
+        move |fs| builder(fs, root_mount_device, memory_devices),
+    ))
 }
 
 pub(crate) fn init_drm_kapi() {
@@ -446,7 +460,11 @@ impl DeviceOps for CpuDmaLatency {
     }
 }
 
-fn builder(fs: Arc<SimpleFs>, root_mount_device: u64) -> DirMaker {
+fn builder(
+    fs: Arc<SimpleFs>,
+    root_mount_device: u64,
+    memory_devices: impl IntoIterator<Item = MemoryDevice>,
+) -> DirMaker {
     let mut root = DirMapping::new();
     let pts_instance = tty::PtsInstance::new(tty::DevPtsOptions::root());
 
@@ -458,51 +476,12 @@ fn builder(fs: Arc<SimpleFs>, root_mount_device: u64) -> DirMaker {
     root.add("stdin", descriptor_symlink(fs.clone(), "/proc/self/fd/0"));
     root.add("stdout", descriptor_symlink(fs.clone(), "/proc/self/fd/1"));
     root.add("stderr", descriptor_symlink(fs.clone(), "/proc/self/fd/2"));
-    root.add(
-        "null",
-        Device::new(
-            fs.clone(),
-            NodeType::CharacterDevice,
-            DeviceId::new(1, 3),
-            Arc::new(Null),
-        ),
-    );
-    root.add(
-        "zero",
-        Device::new(
-            fs.clone(),
-            NodeType::CharacterDevice,
-            DeviceId::new(1, 5),
-            Arc::new(Zero),
-        ),
-    );
-    root.add(
-        "full",
-        Device::new(
-            fs.clone(),
-            NodeType::CharacterDevice,
-            DeviceId::new(1, 7),
-            Arc::new(Full),
-        ),
-    );
-    root.add(
-        "random",
-        Device::new(
-            fs.clone(),
-            NodeType::CharacterDevice,
-            DeviceId::new(1, 8),
-            Arc::new(Random::new()),
-        ),
-    );
-    root.add(
-        "urandom",
-        Device::new(
-            fs.clone(),
-            NodeType::CharacterDevice,
-            DeviceId::new(1, 9),
-            Arc::new(Random::new()),
-        ),
-    );
+    for (name, id, driver) in memory_devices {
+        root.add(
+            name,
+            Device::new(fs.clone(), NodeType::CharacterDevice, id, driver),
+        );
+    }
     // Root block device node. Its rdev must equal the root filesystem's st_dev
     // so that tools resolving the root device by scanning /dev (e.g. busybox
     // `rdev`, which stats "/" then looks for a block node with a matching

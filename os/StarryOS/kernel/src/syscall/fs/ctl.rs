@@ -409,6 +409,10 @@ pub fn sys_mknodat(
     };
 
     let cred = thread.cred();
+    let is_whiteout = node_type == NodeType::CharacterDevice && dev == 0;
+    if node_type.is_device() && !is_whiteout && !cred.has_cap_mknod() {
+        return Err(StarryError::OperationNotPermitted);
+    }
     let uid = cred.fsuid;
     let gid = cred.fsgid;
     let mutation_cred = mutation_credentials(&cred);

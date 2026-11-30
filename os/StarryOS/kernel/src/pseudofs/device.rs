@@ -5,7 +5,7 @@ use ax_fs_ng::vfs::CachedFile;
 use ax_memory_addr::{PhysAddr, PhysAddrRange};
 use axfs_ng_vfs::{
     DeviceId, FileNodeOps, FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps,
-    NodePermission, NodeType, VfsError, VfsResult,
+    NodePermission, NodeType, RawSpinLock, TypeMap, VfsError, VfsResult,
 };
 use axpoll::{IoEvents, Pollable};
 use inherit_methods_macro::inherit_methods;
@@ -120,6 +120,7 @@ pub trait DeviceOps: Send + Sync {
 pub struct Device {
     node: SimpleFsNode,
     ops: Arc<dyn DeviceOps>,
+    inode_data: RawSpinLock<TypeMap>,
 }
 
 impl Device {
@@ -132,7 +133,13 @@ impl Device {
     ) -> Arc<Self> {
         let node = SimpleFsNode::new(fs, node_type, NodePermission::default());
         node.metadata.lock_irqsave().rdev = device_id;
-        Arc::new(Self { node, ops })
+        let mut inode_data = TypeMap::new();
+        inode_data.insert(crate::device::ScopedDriver(ops.clone()));
+        Arc::new(Self {
+            node,
+            ops,
+            inode_data: RawSpinLock::new(inode_data),
+        })
     }
 
     /// Returns the inner device operations.
@@ -143,21 +150,6 @@ impl Device {
     /// Updates the device ID.
     pub fn set_device_id(&self, device_id: DeviceId) {
         self.node.metadata.lock_irqsave().rdev = device_id;
-    }
-
-    /// Returns the memory mapping behavior of the device for the given offset.
-    pub fn mmap(&self, offset: u64, length: u64) -> DeviceMmap {
-        self.ops.mmap(offset, length)
-    }
-
-    /// Executes a user ioctl with an explicit address-space capability.
-    pub fn ioctl_for_task(
-        &self,
-        current: &crate::task::UserTaskRef,
-        cmd: u32,
-        arg: usize,
-    ) -> VfsResult<usize> {
-        self.ops.ioctl(current, cmd, arg)
     }
 }
 
@@ -186,6 +178,10 @@ impl NodeOps for Device {
     fn flags(&self) -> NodeFlags {
         self.ops.flags()
     }
+
+    fn inode_user_data(&self) -> Option<&RawSpinLock<TypeMap>> {
+        Some(&self.inode_data)
+    }
 }
 
 impl FileNodeOps for Device {
@@ -211,9 +207,24 @@ impl FileNodeOps for Device {
     }
 }
 
+#[inherit_methods(from = "self.ops")]
 impl Pollable for Device {
+    fn poll(&self) -> IoEvents;
+    unsafe fn register_shared(
+        &self,
+        sink: &mut dyn axpoll::SharedRegistrationSink,
+        events: IoEvents,
+    );
+    unsafe fn register_exclusive(
+        &self,
+        sink: &mut dyn axpoll::ExclusiveRegistrationSink,
+        events: IoEvents,
+    );
+}
+
+impl Pollable for dyn DeviceOps {
     fn poll(&self) -> IoEvents {
-        if let Some(pollable) = self.ops.as_pollable() {
+        if let Some(pollable) = self.as_pollable() {
             pollable.poll()
         } else {
             IoEvents::IN | IoEvents::OUT
@@ -225,7 +236,7 @@ impl Pollable for Device {
         sink: &mut dyn axpoll::SharedRegistrationSink,
         events: IoEvents,
     ) {
-        if let Some(pollable) = self.ops.as_pollable() {
+        if let Some(pollable) = self.as_pollable() {
             unsafe { pollable.register_shared(sink, events) };
         }
     }
@@ -235,7 +246,7 @@ impl Pollable for Device {
         sink: &mut dyn axpoll::ExclusiveRegistrationSink,
         events: IoEvents,
     ) {
-        if let Some(pollable) = self.ops.as_pollable() {
+        if let Some(pollable) = self.as_pollable() {
             unsafe { pollable.register_exclusive(sink, events) };
         }
     }

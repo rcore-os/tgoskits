@@ -175,19 +175,20 @@ impl MountPhase {
                 backend,
                 source,
                 readonly,
-            } => {
-                match parameter {
-                    MountParameter::Flag("ro") => *readonly = true,
-                    MountParameter::Flag("rw") => *readonly = false,
-                    MountParameter::Value { key: "source", value } => {
-                        if value.is_empty() || source.is_some() {
-                            return Err(StarryError::InvalidInput);
-                        }
-                        *source = Some(String::from(value));
+            } => match parameter {
+                MountParameter::Flag("ro") => *readonly = true,
+                MountParameter::Flag("rw") => *readonly = false,
+                MountParameter::Value {
+                    key: "source",
+                    value,
+                } => {
+                    if value.is_empty() || source.is_some() {
+                        return Err(StarryError::InvalidInput);
                     }
-                    parameter => backend.configure(parameter)?,
+                    *source = Some(String::from(value));
                 }
-            }
+                parameter => backend.configure(parameter)?,
+            },
             Self::Reconfiguring { readonly, .. } => match parameter {
                 MountParameter::Flag("ro") => *readonly = true,
                 _ => return Err(StarryError::InvalidInput),
@@ -660,6 +661,14 @@ fn mount_ext4(source: &str, target: &str, flags: i32) -> StarryResult<()> {
     };
     if source_location.metadata()?.node_type != NodeType::BlockDevice {
         return Err(Errno::ENOTBLK.into());
+    }
+    if source_location
+        .mountpoint()
+        .mount_options()
+        .flags
+        .contains(MountFlags::NO_DEV)
+    {
+        return Err(StarryError::PermissionDenied);
     }
     let device = source_location.entry().downcast::<Device>()?;
     let readonly = flags & MS_RDONLY != 0;

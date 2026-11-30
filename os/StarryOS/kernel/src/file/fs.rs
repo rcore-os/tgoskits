@@ -10,16 +10,16 @@ use ax_io::{Seek, SeekFrom};
 use axfs_ng_vfs::{DirectoryCursor, DirectoryReadState, Location, Metadata, NodeFlags, VfsResult};
 use axpoll::{IoEvents, Pollable};
 use linux_raw_sys::{
-    general::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW, O_APPEND, O_EXCL},
+    general::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW, O_APPEND},
     ioctl::TIOCSCTTY,
 };
 
 use super::{FileLike, InodeKey, Kstat, get_file_like};
 use crate::{
     StarryError, StarryResult,
+    device::DeviceOpen,
     file::{IoDst, IoSrc},
     mm::VmPtr,
-    pseudofs::Device,
     sync::Mutex,
     task::{
         current_user_task,
@@ -199,6 +199,7 @@ pub fn metadata_to_kstat(metadata: &Metadata) -> Kstat {
 pub struct File {
     inner: ax_fs_ng::File,
     open_flags: u32,
+    device: Option<Arc<DeviceOpen>>,
     poll_source: Option<Arc<dyn Pollable + Send + Sync>>,
     nonblock: AtomicBool,
     append: AtomicBool,
@@ -207,9 +208,32 @@ pub struct File {
 impl File {
     pub fn new(inner: ax_fs_ng::File, open_flags: u32) -> Self {
         let poll_source = crate::pseudofs::poll_source(inner.location().entry());
+        Self::with_io(inner, open_flags, None, poll_source)
+    }
+
+    pub(crate) fn new_device(
+        inner: ax_fs_ng::File,
+        open_flags: u32,
+        device: Arc<DeviceOpen>,
+    ) -> Self {
+        Self::with_io(
+            inner.bind_opened_io(device.clone()),
+            open_flags,
+            Some(device.clone()),
+            Some(device),
+        )
+    }
+
+    fn with_io(
+        inner: ax_fs_ng::File,
+        open_flags: u32,
+        device: Option<Arc<DeviceOpen>>,
+        poll_source: Option<Arc<dyn Pollable + Send + Sync>>,
+    ) -> Self {
         Self {
             inner,
             open_flags,
+            device,
             poll_source,
             nonblock: AtomicBool::new(false),
             append: AtomicBool::new(open_flags & O_APPEND != 0),
@@ -221,19 +245,15 @@ impl File {
     }
 }
 
-impl Drop for File {
-    fn drop(&mut self) {
-        if self.open_flags & linux_raw_sys::general::O_PATH == 0
-            && let Ok(device) = self.inner.location().entry().downcast::<Device>()
-        {
-            device.inner().close(self.open_flags & O_EXCL != 0);
-        }
-    }
-}
-
 impl File {
     fn is_blocking(&self) -> bool {
-        self.inner.location().flags().contains(NodeFlags::BLOCKING)
+        self.device
+            .as_ref()
+            .map_or_else(
+                || self.inner.location().flags(),
+                |device| device.driver.flags(),
+            )
+            .contains(NodeFlags::BLOCKING)
     }
 }
 
@@ -269,7 +289,7 @@ impl FileLike for File {
 
     fn write(&self, src: &mut IoSrc) -> StarryResult<usize> {
         let mut inner = self.inner();
-        if self.append() {
+        if self.append() && self.device.is_none() {
             inner.seek(SeekFrom::End(0))?;
         }
         let result: StarryResult<usize> = if likely(self.is_blocking()) {
@@ -319,8 +339,8 @@ impl FileLike for File {
                 Ok(0)
             }
             _ => {
-                if let Ok(device) = loc.entry().downcast::<Device>() {
-                    Ok(device.ioctl_for_task(current, cmd, arg)?)
+                if let Some(device) = &self.device {
+                    Ok(device.driver.ioctl(current, cmd, arg)?)
                 } else {
                     Err(StarryError::NotATty)
                 }
