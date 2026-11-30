@@ -48,7 +48,7 @@ QEMU 的 machine、CPU、UEFI、firmware 和 device 全部来自该文件。`--s
 
 ### 1.2 启动产物
 
-基础 Cargo 构建保留 ELF。QEMU TOML 的 `to_bin` 决定运行阶段是否生成 BIN；例如仓库的 aarch64/riscv64/x86_64 默认配置均明确设置该值。x86_64 与 loongarch64 默认配置启用 UEFI 且请求 BIN。
+基础 Cargo 构建保留 ELF。ostool 的 `QemuConfig::requires_bin_artifact()` 在 `uefi = true` 或 `to_bin = true` 时为 QEMU 准备 BIN。x86_64 与 LoongArch64 的默认配置使用 UEFI。直接启动配置可以通过 `to_bin = true` 选择 BIN，否则沿用 ELF。
 
 应用和测试用例的 rootfs 写入语义由 QEMU TOML 的 `rootfs_write_policy` 与 `patch_rootfs()` 控制。测试路径固定使用 `discard`，应用路径默认 `discard` 但可显式声明 `persist`；`discard` 只让 rootfs drive 进入写时复制，避免全局 `-snapshot` 影响 EFI pflash/ESP 等非 rootfs 设备。
 

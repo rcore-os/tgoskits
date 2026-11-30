@@ -53,7 +53,7 @@ Starry 先用共享 bare JSON、core/alloc PIE Cargo 逻辑构建 ELF，之后 `
 1. 从最终 ELF 生成同名 `.axbt` sidecar，包含函数区间、build-id、文件名和行号；QEMU host-initramfs 测试将它放入 `/symbols/kernel.axbt`，目标侧统一读取。
 2. 当最终 `StarryConfig.fit_its` 指定模板时，以 `mkimage` 生成 uImage；资源缺失或打包失败传播为错误，不猜测同名文件。
 
-最终的构建产物依然是 ELF；运行配置的 `to_bin` 决定需要启动时是否额外准备 BIN。
+最终的构建产物是 ELF。QEMU 以 UEFI 启动时自动准备 BIN，直接启动时可以用 `to_bin = true` 请求转换。
 
 ## 4. 根文件系统
 
