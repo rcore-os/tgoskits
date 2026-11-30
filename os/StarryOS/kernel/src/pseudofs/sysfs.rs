@@ -86,10 +86,7 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
         "class",
         SimpleDir::new_maker(fs.clone(), Arc::new(ClassDir { fs: fs.clone() })),
     );
-    root.add(
-        "bus",
-        SimpleDir::new_maker(fs.clone(), Arc::new(BusDir { fs: fs.clone() })),
-    );
+    root.add("bus", bus_directory(fs.clone()));
     root.add(
         "devices",
         SimpleDir::new_maker(fs.clone(), Arc::new(DevicesDir { fs: fs.clone() })),
@@ -324,33 +321,20 @@ fn input_device_count() -> u32 {
 // /sys/bus
 // ========================================================================
 
-struct BusDir {
-    fs: Arc<SimpleFs>,
-}
-
-impl SimpleDirOps for BusDir {
-    fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
-        let names: &'static [&'static str] = if crate::pseudofs::usbfs::has_manager() {
-            &["platform", "usb", "event_source"]
-        } else {
-            &["platform", "event_source"]
-        };
-        Box::new(names.iter().copied().map(Cow::Borrowed))
+fn bus_directory(fs: Arc<SimpleFs>) -> DirMaker {
+    let mut bus = DirSchema::new();
+    bus.add(
+        "platform",
+        SimpleDir::new_maker(fs.clone(), Arc::new(PlatformBusClassDir)),
+    );
+    bus.add(
+        "event_source",
+        SimpleDir::new_maker(fs.clone(), Arc::new(EventSourceBusDir { fs: fs.clone() })),
+    );
+    if let Some(usb) = super::usbfs::sysfs_directory(fs.clone()) {
+        bus.add("usb", usb);
     }
-
-    fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux> {
-        let fs = self.fs.clone();
-        Ok(NodeOpsMux::Dir(match name {
-            "platform" => SimpleDir::new_maker(fs.clone(), Arc::new(PlatformBusClassDir)),
-            "event_source" => {
-                SimpleDir::new_maker(fs.clone(), Arc::new(EventSourceBusDir { fs: fs.clone() }))
-            }
-            "usb" if crate::pseudofs::usbfs::has_manager() => {
-                SimpleDir::new_maker(fs.clone(), Arc::new(DirSchema::new()))
-            }
-            _ => return Err(VfsError::NotFound),
-        }))
-    }
+    SimpleDir::new_maker(fs, Arc::new(bus))
 }
 
 struct PlatformBusClassDir;

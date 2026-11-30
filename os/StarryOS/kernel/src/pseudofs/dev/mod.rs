@@ -551,7 +551,9 @@ fn builder(
     // `st_rdev`) can find it. Disk roots use their Linux device number; a
     // memory root keeps the synthetic mount device assigned by the VFS.
     let root_name = ax_fs_ng::root::root_block_identity()
-        .map_or(alloc::borrow::Cow::Borrowed("blk0"), |identity| identity.name);
+        .map_or(alloc::borrow::Cow::Borrowed("blk0"), |identity| {
+            identity.name
+        });
     if !block_nodes
         .iter()
         .any(|(name, ..)| name.as_str() == root_name.as_ref())
@@ -769,12 +771,9 @@ fn builder(
         "net",
         SimpleDir::new_maker(fs.clone(), Arc::new(net::net_dir(fs.clone()))),
     );
-    {
+    if let Some(usb) = super::usbfs::devtmpfs_directory(fs.clone()) {
         let mut bus_dir = DirSchema::new();
-        bus_dir.add(
-            "usb",
-            SimpleDir::new_maker(fs.clone(), Arc::new(DirSchema::new())),
-        );
+        bus_dir.add("usb", usb);
         root.add("bus", SimpleDir::new_maker(fs.clone(), Arc::new(bus_dir)));
     }
 

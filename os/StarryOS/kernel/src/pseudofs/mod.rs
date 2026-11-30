@@ -56,13 +56,10 @@ pub fn mount_all() -> StarryResult<()> {
 
     let fs_context = current_fs_context();
     let fs = fs_context.lock();
-    let usbfs = usbfs::new_usbfs()?;
+    usbfs::init();
     let root_mount_device = fs.root_dir().mountpoint().device();
     let devtmpfs = dev::new_devfs(root_mount_device)?;
     mount_at(&fs, "/dev", devtmpfs.clone())?;
-    if let Some(dev_usbfs) = usbfs {
-        mount_at(&fs, "/dev/bus/usb", dev_usbfs)?;
-    }
 
     mount_at(&fs, "/dev/shm", MemoryFs::new())?;
     mount_at(&fs, "/tmp", MemoryFs::new())?;
@@ -78,9 +75,6 @@ pub fn mount_all() -> StarryResult<()> {
 
     let sysfs = sysfs::new_sysfs();
     mount_at(&fs, "/sys", sysfs.clone())?;
-    if usbfs::has_manager() {
-        mount_at(&fs, "/sys/bus/usb", usbfs::new_bus_usb_sysfs())?;
-    }
 
     let debugfs = debug::new_debugfs();
     mount_at(&fs, "/sys/kernel/debug", debugfs.clone())?;
