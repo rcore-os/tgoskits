@@ -44,6 +44,8 @@ const AXVISOR_TRANSPORT_CAPABILITY_MAGIC: u32 = 0x5649_5841; // "AXIV"
 const AXVISOR_TRANSPORT_PROTOCOL_NC: u16 = 0x4000;
 const AXVISOR_TRANSPORT_PROTOCOL_WB: u16 = 0x4001;
 const AXVISOR_TRANSPORT_FEATURE_PEER_EPOCH: u32 = 1 << 0;
+/// Wire bit documented by `axivc::IVSHMEM_PCI_FEATURE_MESSAGE_LANES`.
+const AXVISOR_TRANSPORT_FEATURE_MESSAGE_LANES: u32 = 1 << 1;
 const AXVISOR_TRANSPORT_CAPABILITY_BODY_SIZE: usize = 34;
 /// BAR0 is the ivshmem register page. BAR1 carries the MSI-X table/PBA
 /// window, and BAR2 is the prefetchable shared memory of one link.
@@ -96,12 +98,18 @@ fn axvisor_transport_capability(
     let common_size = u32::try_from(profile.common_size()).map_err(|_| invalid("common size"))?;
     let output_size = u32::try_from(profile.output_size()).map_err(|_| invalid("output size"))?;
     let protocol = bar2_transport(profile).protocol;
+    let features = AXVISOR_TRANSPORT_FEATURE_PEER_EPOCH
+        | if profile.message_lanes() {
+            AXVISOR_TRANSPORT_FEATURE_MESSAGE_LANES
+        } else {
+            0
+        };
     let mut body = [0u8; AXVISOR_TRANSPORT_CAPABILITY_BODY_SIZE];
     body[0] = AXVISOR_TRANSPORT_CAPABILITY_LENGTH;
     body[1] = AXVISOR_TRANSPORT_CAPABILITY_VERSION;
     body[2..6].copy_from_slice(&AXVISOR_TRANSPORT_CAPABILITY_MAGIC.to_le_bytes());
     body[6..8].copy_from_slice(&protocol.to_le_bytes());
-    body[10..14].copy_from_slice(&AXVISOR_TRANSPORT_FEATURE_PEER_EPOCH.to_le_bytes());
+    body[10..14].copy_from_slice(&features.to_le_bytes());
     body[14..18].copy_from_slice(&epoch_base_offset.to_le_bytes());
     body[18..22].copy_from_slice(&epoch_stride.to_le_bytes());
     body[22..26].copy_from_slice(&common_size.to_le_bytes());
@@ -139,18 +147,26 @@ struct IvshmemPciOptions {
     common_size: u64,
     /// Per-peer output-section size in bytes.
     output_size: u64,
+    /// Opt into per-peer Message V1 lanes in every owner output section.
+    /// This requires 3..=100 peers, no common section, and enough output space
+    /// for a complete lane to every other peer.
+    /// Message-lane BAR2 defaults to write-back unless `bar2_cache` explicitly
+    /// selects non-cacheable.
+    #[serde(default)]
+    message_lanes: bool,
     /// BAR2 guest cache policy. Write-back is an administrator assertion that
     /// the host and every attached managed guest provide coherent Normal
     /// Inner Shareable Write-Back mappings. Accepted values are
-    /// `"non-cacheable"` (the default) and `"write-back"`.
+    /// `"non-cacheable"` and `"write-back"`. When omitted, raw profiles retain
+    /// the legacy non-cacheable default and message-lane profiles default to
+    /// write-back.
     #[serde(default)]
-    bar2_cache: Bar2CacheOption,
+    bar2_cache: Option<Bar2CacheOption>,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum Bar2CacheOption {
-    #[default]
     NonCacheable,
     WriteBack,
 }
@@ -164,6 +180,18 @@ impl From<Bar2CacheOption> for Bar2CachePolicy {
     }
 }
 
+fn profile_from_options(options: &IvshmemPciOptions) -> Result<LinkProfile, IvshmemError> {
+    let profile = if options.message_lanes {
+        LinkProfile::new_message_lanes(options.max_peers, options.common_size, options.output_size)?
+    } else {
+        LinkProfile::new(options.max_peers, options.common_size, options.output_size)?
+    };
+    match options.bar2_cache {
+        Some(bar2_cache) => profile.with_bar2_cache_policy(bar2_cache.into()),
+        None => Ok(profile),
+    }
+}
+
 fn create_device_node(
     id: DeviceNodeId,
     request: &VirtualDeviceRequest,
@@ -172,6 +200,12 @@ fn create_device_node(
     let options = request
         .deserialize_options::<IvshmemPciOptions>()
         .map_err(|error| ConfiguredDeviceError::InvalidOptions {
+            device: request.id.clone(),
+            model: request.model.clone(),
+            detail: error.to_string(),
+        })?;
+    let profile =
+        profile_from_options(&options).map_err(|error| ConfiguredDeviceError::Instantiation {
             device: request.id.clone(),
             model: request.model.clone(),
             detail: error.to_string(),
@@ -199,18 +233,11 @@ fn create_device_node(
             model: request.model.clone(),
             detail: "the message-signaled interrupt domain has no graph owner".into(),
         })?;
-    let profile = LinkProfile::new(options.max_peers, options.common_size, options.output_size)
-        .and_then(|profile| profile.with_bar2_cache_policy(options.bar2_cache.into()))
-        .map_err(|error| ConfiguredDeviceError::Instantiation {
-            device: request.id.clone(),
-            model: request.model.clone(),
-            detail: error.to_string(),
-        })?;
-    if options.bar2_cache == Bar2CacheOption::WriteBack && !cfg!(target_arch = "aarch64") {
+    if profile.bar2_cache_policy() == Bar2CachePolicy::WriteBack && !cfg!(target_arch = "aarch64") {
         return Err(ConfiguredDeviceError::InvalidOptions {
             device: request.id.clone(),
             model: request.model.clone(),
-            detail: "bar2_cache = \"write-back\" is supported only on AArch64 hosts".into(),
+            detail: "write-back BAR2 cache policy is supported only on AArch64 hosts".into(),
         });
     }
     let reservation = registry
@@ -1228,6 +1255,39 @@ mod tests {
         }
     }
 
+    fn request_with_message_lanes(
+        id: &str,
+        link_id: u32,
+        peer_id: u32,
+        max_peers: i64,
+        common_size: i64,
+        output_size: i64,
+    ) -> VirtualDeviceRequest {
+        let mut request =
+            request_with_profile(id, link_id, peer_id, max_peers, common_size, output_size);
+        request
+            .options
+            .insert("message_lanes".into(), toml::Value::Boolean(true));
+        request
+    }
+
+    fn request_with_message_lanes_and_cache(
+        id: &str,
+        link_id: u32,
+        peer_id: u32,
+        max_peers: i64,
+        common_size: i64,
+        output_size: i64,
+        bar2_cache: &str,
+    ) -> VirtualDeviceRequest {
+        let mut request =
+            request_with_message_lanes(id, link_id, peer_id, max_peers, common_size, output_size);
+        request
+            .options
+            .insert("bar2_cache".into(), toml::Value::String(bar2_cache.into()));
+        request
+    }
+
     fn registered_catalog() -> crate::ConfiguredDeviceCatalog {
         let mut catalog = crate::ConfiguredDeviceCatalog::new();
         register(&mut catalog).unwrap();
@@ -1370,6 +1430,168 @@ mod tests {
     }
 
     #[test]
+    fn message_lanes_configuration_sets_feature_and_requires_identical_peer_profiles() {
+        const OUTPUT_SIZE: i64 = 0x7000;
+
+        let enabled = request_with_message_lanes("ivshmem0", 21, 0, 3, 0, OUTPUT_SIZE);
+        let enabled_options = enabled.deserialize_options::<IvshmemPciOptions>().unwrap();
+        let enabled_profile = profile_from_options(&enabled_options).unwrap();
+        assert!(enabled_profile.message_lanes());
+        assert_eq!(
+            bar2_transport(enabled_profile).revision,
+            IVSHMEM_REVISION_WB
+        );
+        let layout =
+            IvshmemMemoryLayout::derive(enabled_profile.bar2_size(), enabled_profile).unwrap();
+        let enabled_capability = axvisor_transport_capability(
+            enabled_profile,
+            layout.peer_epoch_base_offset(),
+            layout.peer_epoch_stride(),
+        )
+        .unwrap();
+        let protocol = |body: &[u8]| u16::from_le_bytes(body[6..8].try_into().unwrap());
+        let features = |body: &[u8]| u32::from_le_bytes(body[10..14].try_into().unwrap());
+        assert_eq!(
+            enabled_capability.body().len(),
+            AXVISOR_TRANSPORT_CAPABILITY_BODY_SIZE
+        );
+        assert_eq!(
+            enabled_capability.body()[1],
+            AXVISOR_TRANSPORT_CAPABILITY_VERSION
+        );
+        assert_eq!(protocol(enabled_capability.body()), 0x4001);
+        assert_eq!(
+            features(enabled_capability.body()),
+            AXVISOR_TRANSPORT_FEATURE_PEER_EPOCH | AXVISOR_TRANSPORT_FEATURE_MESSAGE_LANES
+        );
+
+        let benchmark = request_with_message_lanes_and_cache(
+            "ivshmem-nc",
+            24,
+            0,
+            3,
+            0,
+            OUTPUT_SIZE,
+            "non-cacheable",
+        );
+        let benchmark_options = benchmark
+            .deserialize_options::<IvshmemPciOptions>()
+            .unwrap();
+        let benchmark_profile = profile_from_options(&benchmark_options).unwrap();
+        assert!(benchmark_profile.message_lanes());
+        assert_eq!(
+            benchmark_profile.bar2_cache_policy(),
+            Bar2CachePolicy::NonCacheable
+        );
+        assert_eq!(
+            bar2_transport(benchmark_profile).revision,
+            IVSHMEM_REVISION_NC
+        );
+        let benchmark_layout =
+            IvshmemMemoryLayout::derive(benchmark_profile.bar2_size(), benchmark_profile).unwrap();
+        let benchmark_capability = axvisor_transport_capability(
+            benchmark_profile,
+            benchmark_layout.peer_epoch_base_offset(),
+            benchmark_layout.peer_epoch_stride(),
+        )
+        .unwrap();
+        assert_eq!(protocol(benchmark_capability.body()), 0x4000);
+        assert_eq!(
+            features(benchmark_capability.body()),
+            AXVISOR_TRANSPORT_FEATURE_PEER_EPOCH | AXVISOR_TRANSPORT_FEATURE_MESSAGE_LANES
+        );
+
+        let raw_three = request_with_profile("raw-three", 22, 0, 3, 0, OUTPUT_SIZE);
+        let raw_options = raw_three
+            .deserialize_options::<IvshmemPciOptions>()
+            .unwrap();
+        let raw_profile = profile_from_options(&raw_options).unwrap();
+        assert!(!raw_profile.message_lanes());
+        let raw_layout = IvshmemMemoryLayout::derive(raw_profile.bar2_size(), raw_profile).unwrap();
+        let raw_capability = axvisor_transport_capability(
+            raw_profile,
+            raw_layout.peer_epoch_base_offset(),
+            raw_layout.peer_epoch_stride(),
+        )
+        .unwrap();
+        assert_eq!(protocol(raw_capability.body()), 0x4000);
+        assert_eq!(
+            features(raw_capability.body()),
+            AXVISOR_TRANSPORT_FEATURE_PEER_EPOCH
+        );
+
+        let registry = test_registry();
+        let catalog = registered_catalog();
+        let context = test_context(&registry);
+        let non_cacheable_peer0 = request_with_message_lanes_and_cache(
+            "ivshmem0",
+            21,
+            0,
+            3,
+            0,
+            OUTPUT_SIZE,
+            "non-cacheable",
+        );
+        let _peer0 = catalog
+            .instantiate_node(&non_cacheable_peer0, &context)
+            .unwrap();
+        let incompatible = request_with_profile("ivshmem1", 21, 1, 3, 0, OUTPUT_SIZE);
+        let Err(error) = catalog.instantiate_node(&incompatible, &context) else {
+            panic!("a peer without message_lanes must not join the multi-lane link");
+        };
+        let ConfiguredDeviceError::Instantiation { detail, .. } = error else {
+            panic!("expected a reservation profile mismatch");
+        };
+        assert!(detail.contains("profile mismatch"));
+        let compatible = request_with_message_lanes_and_cache(
+            "ivshmem1",
+            21,
+            1,
+            3,
+            0,
+            OUTPUT_SIZE,
+            "non-cacheable",
+        );
+        catalog.instantiate_node(&compatible, &context).unwrap();
+
+        let invalid_geometry = request_with_message_lanes("invalid", 23, 0, 3, 0, 0x5000);
+        let Err(error) = catalog.instantiate_node(&invalid_geometry, &context) else {
+            panic!("message lanes must reject output sections without a complete lane");
+        };
+        let ConfiguredDeviceError::Instantiation { detail, .. } = error else {
+            panic!("expected a profile geometry error");
+        };
+        assert!(detail.contains("message-lane stride"));
+    }
+
+    #[test]
+    fn configured_message_lanes_accepts_highest_peer_and_256_mib_payload_profile() {
+        const REMOTE_PEERS: i64 = 99;
+        const PAYLOAD_LANE: i64 = 16 * 1024;
+
+        let request = request_with_message_lanes(
+            "ivshmem99",
+            31,
+            99,
+            REMOTE_PEERS + 1,
+            0,
+            REMOTE_PEERS * PAYLOAD_LANE,
+        );
+        let options = request.deserialize_options::<IvshmemPciOptions>().unwrap();
+        let profile = profile_from_options(&options).unwrap();
+        assert_eq!(profile.max_peers(), 100);
+        assert_eq!(profile.bar2_size(), MESSAGE_LANES_MAX_BAR2_SIZE);
+        assert!(profile.message_lanes());
+
+        let layout = IvshmemMemoryLayout::derive(profile.bar2_size(), profile).unwrap();
+        assert_eq!(layout.peer_epoch_base_offset(), 0x200);
+        assert_eq!(
+            layout.peer_epoch_offset(PeerId::new(99), 100).unwrap(),
+            0x518
+        );
+    }
+
+    #[test]
     fn options_require_link_and_peer_identity() {
         let registry = test_registry();
         let catalog = registered_catalog();
@@ -1431,6 +1653,15 @@ mod tests {
 
         let Err(error) = catalog.instantiate_node(&request, &context) else {
             panic!("write-back must not silently degrade to a cacheable mapping");
+        };
+        let ConfiguredDeviceError::InvalidOptions { detail, .. } = error else {
+            panic!("expected an options error");
+        };
+        assert!(detail.contains("AArch64"));
+
+        let default_message_lanes = request_with_message_lanes("ivshmem1", 2, 0, 3, 0, 0x7000);
+        let Err(error) = catalog.instantiate_node(&default_message_lanes, &context) else {
+            panic!("the default message-lane policy must not silently degrade off AArch64");
         };
         let ConfiguredDeviceError::InvalidOptions { detail, .. } = error else {
             panic!("expected an options error");
@@ -1590,14 +1821,16 @@ mod tests {
 
     struct HostModel {
         root: Arc<Mutex<Option<Arc<PciRootState>>>>,
+        aperture_size: u64,
+        aperture_alignment: u64,
     }
 
     impl DeviceModel for HostModel {
         fn requirements(&self) -> DeviceManagerResult<DeviceRequirements> {
             DeviceRequirements::new().with_mmio(
                 slot("pci-memory"),
-                APERTURE_SIZE,
-                APERTURE_SIZE,
+                self.aperture_size,
+                self.aperture_alignment,
                 ResourceRequest::Auto,
             )
         }
@@ -1637,6 +1870,7 @@ mod tests {
         register_bar: u64,
         msix_bar: u64,
         shared_bar: u64,
+        memory_aperture: core::ops::Range<u64>,
     }
 
     impl TestEndpoint {
@@ -1712,6 +1946,24 @@ mod tests {
         model: IvshmemPciModel,
         stage2: Arc<TestStage2Remap>,
     ) -> TestEndpoint {
+        build_endpoint_with_aperture(
+            node_id,
+            model,
+            stage2,
+            APERTURE_BASE,
+            APERTURE_SIZE,
+            APERTURE_SIZE,
+        )
+    }
+
+    fn build_endpoint_with_aperture(
+        node_id: &str,
+        model: IvshmemPciModel,
+        stage2: Arc<TestStage2Remap>,
+        aperture_base: u64,
+        aperture_size: u64,
+        aperture_alignment: u64,
+    ) -> TestEndpoint {
         let root_slot = Arc::new(Mutex::new(None));
         let provider = PciHostProvider::new(
             host_key(),
@@ -1719,6 +1971,8 @@ mod tests {
                 id("pci-host"),
                 Arc::new(HostModel {
                     root: root_slot.clone(),
+                    aperture_size,
+                    aperture_alignment,
                 }),
             ),
             slot("pci-memory"),
@@ -1743,7 +1997,7 @@ mod tests {
             .unwrap();
         let mut pools = ResourcePools::new();
         pools
-            .add_auto_mmio(APERTURE_BASE..APERTURE_BASE + APERTURE_SIZE)
+            .add_auto_mmio(aperture_base..aperture_base + aperture_size)
             .unwrap();
         pools
             .add_auto_msi_domain(
@@ -1772,6 +2026,7 @@ mod tests {
             .unwrap();
         let root = root_slot.lock().unwrap().clone().unwrap();
         let resolved = graph.pci_topology(&host_key()).unwrap();
+        let memory_aperture = resolved.memory_aperture().clone();
         let resolved_function = resolved.function(&id(node_id)).unwrap();
         let bdf = resolved_function.bdf();
         let bar = |index: u8| {
@@ -1795,6 +2050,7 @@ mod tests {
             register_bar,
             msix_bar,
             shared_bar,
+            memory_aperture,
             stage2,
         }
     }
@@ -3064,6 +3320,118 @@ mod tests {
         assert_eq!(masked_now_live[0].address, 0x0808_0040);
         assert_eq!(masked_now_live[0].data, 0);
         assert_eq!(peer1.read_msix(MSIX_PBA_OFFSET).unwrap(), 0);
+    }
+
+    #[test]
+    fn highest_message_lane_peer_uses_extended_epoch_doorbell_and_large_bar_assignment() {
+        const HIGHEST_PEER: u16 = 99;
+        const REMOTE_PEERS: u64 = 99;
+        const LANE_STRIDE: u64 = 16 * 1024;
+        const OUTPUT_SIZE: u64 = REMOTE_PEERS * LANE_STRIDE;
+        const BAR2_SIZE: u64 = 0x1000_0000;
+        const LARGE_APERTURE_BASE: u64 = 0x1000_0000;
+        const LARGE_APERTURE_SIZE: u64 = BAR2_SIZE + 0x5000;
+        const EXTENDED_EPOCH_BASE: u64 = 0x200;
+        const HIGHEST_STATE_OFFSET: u64 = HIGHEST_PEER as u64 * 4;
+        const HIGHEST_EPOCH_OFFSET: u64 = EXTENDED_EPOCH_BASE + HIGHEST_PEER as u64 * 8;
+        const LOCAL_EPOCH_OFFSET: u64 = EXTENDED_EPOCH_BASE;
+
+        let registry = test_registry();
+        let profile =
+            LinkProfile::new_message_lanes(MESSAGE_LANES_MAX_PEERS, 0, OUTPUT_SIZE).unwrap();
+        assert_eq!(profile.bar2_size(), BAR2_SIZE);
+        let layout = IvshmemMemoryLayout::derive(profile.bar2_size(), profile).unwrap();
+        let capability = axvisor_transport_capability(
+            profile,
+            layout.peer_epoch_base_offset(),
+            layout.peer_epoch_stride(),
+        )
+        .unwrap();
+        assert_eq!(&capability.body()[14..18], &0x200u32.to_le_bytes());
+        assert_eq!(&capability.body()[18..22], &8u32.to_le_bytes());
+        assert_eq!(&capability.body()[30..34], &100u32.to_le_bytes());
+        let peer0 = build_endpoint_with_aperture(
+            "ivshmem0",
+            model_for_profile(&registry, 1, 0, profile),
+            Arc::new(TestStage2Remap::default()),
+            LARGE_APERTURE_BASE,
+            LARGE_APERTURE_SIZE,
+            BAR2_SIZE,
+        );
+        let highest = build_endpoint_with_aperture(
+            "ivshmem99",
+            model_for_profile(&registry, 1, HIGHEST_PEER, profile),
+            Arc::new(TestStage2Remap::default()),
+            LARGE_APERTURE_BASE,
+            LARGE_APERTURE_SIZE,
+            BAR2_SIZE,
+        );
+        peer0.enable_memory();
+        highest.enable_memory();
+
+        assert_eq!(highest.memory_aperture.start, LARGE_APERTURE_BASE);
+        assert_eq!(
+            highest.memory_aperture.end,
+            LARGE_APERTURE_BASE + LARGE_APERTURE_SIZE
+        );
+        assert_eq!(highest.shared_bar, highest.memory_aperture.start);
+        assert_eq!(highest.shared_bar % BAR2_SIZE, 0);
+        assert!(highest.shared_bar + BAR2_SIZE <= highest.memory_aperture.end);
+        for bar in [highest.register_bar, highest.msix_bar] {
+            assert!(bar >= highest.memory_aperture.start);
+            assert!(bar < highest.memory_aperture.end);
+        }
+
+        let initial_epoch = highest
+            .binding
+            .read_bar(
+                highest.shared_bar + HIGHEST_EPOCH_OFFSET,
+                AccessWidth::Qword,
+            )
+            .unwrap();
+        assert_ne!(initial_epoch, 0);
+        highest.write_register(STATE_OFFSET, 0x99).unwrap();
+        assert_eq!(
+            peer0
+                .binding
+                .read_bar(peer0.shared_bar + HIGHEST_STATE_OFFSET, AccessWidth::Dword,)
+                .unwrap(),
+            0x99
+        );
+
+        peer0
+            .write_register(DOORBELL_OFFSET, doorbell(u32::from(HIGHEST_PEER), 0))
+            .unwrap();
+        assert_eq!(event_status(&highest), 1);
+
+        highest.binding.reset().unwrap();
+        highest.enable_memory();
+        assert_eq!(
+            peer0
+                .binding
+                .read_bar(peer0.shared_bar + HIGHEST_STATE_OFFSET, AccessWidth::Dword,)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            highest
+                .binding
+                .read_bar(
+                    highest.shared_bar + HIGHEST_EPOCH_OFFSET,
+                    AccessWidth::Qword,
+                )
+                .unwrap(),
+            initial_epoch + 1
+        );
+        assert_ne!(
+            peer0
+                .binding
+                .read_bar(peer0.shared_bar + LOCAL_EPOCH_OFFSET, AccessWidth::Qword)
+                .unwrap(),
+            0
+        );
+        assert_eq!(event_status(&highest), 0);
+        assert_eq!(event_status(&peer0), 1);
     }
 
     #[test]

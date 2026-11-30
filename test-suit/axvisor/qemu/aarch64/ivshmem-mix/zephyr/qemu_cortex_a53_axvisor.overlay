@@ -1,0 +1,34 @@
+/*
+ * QEMU Cortex-A53 uses physical QEMU PCI addresses in its stock devicetree.
+ * AxVisor guests instead receive the generic ECAM and 64 MiB memory aperture
+ * allocated by the AArch64 device graph. Keep the board GICv3 and ITS, but
+ * compile the Zephyr PCI/MSI-X consumer against that guest-visible layout.
+ * Changing reg does not rename the node; its retained stock path is
+ * /soc/pcie@4010000000.
+ */
+
+&pcie {
+	reg = <0x00 0x0b000000 0x00 0x00100000>;
+	#address-cells = <3>;
+	#size-cells = <2>;
+	#interrupt-cells = <1>;
+	bus-range = <0x00 0x00>;
+	ranges = <0x02000000 0x00 0x0c000000
+		  0x00 0x0c000000 0x00 0x04000000>;
+	interrupt-map = <>;
+	/delete-property/ interrupt-map-mask;
+	dma-coherent;
+	msi-parent = <&its>;
+	status = "okay";
+};
+
+&its {
+	#msi-cells = <1>;
+};
+
+/*
+ * The stock e1000 child still declares an INTx entry even when disabled. The
+ * AxVisor profile has no INTx mapping, so remove this unused emulated function
+ * instead of changing its interrupt properties individually.
+ */
+/delete-node/ &eth0;

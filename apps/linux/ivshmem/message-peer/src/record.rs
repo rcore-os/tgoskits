@@ -6,9 +6,12 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use arceos_ivshmem_pci::{MessageRecordEndpoint, RecordProgress};
-use axivc::{IVC_RING_CAPACITY, IvshmemSessionState};
+use axivc::{
+    IVC_RING_CAPACITY, IvshmemFeatures, IvshmemPayloadSession, IvshmemPayloadView,
+    IvshmemSessionState,
+};
 
-use crate::ivshmem::{MessageSession, WaitResult};
+use crate::ivshmem::{MessageSession, UnsupportedProfile, WaitResult};
 
 const EVENT_WAIT_MS: i32 = 25;
 
@@ -35,7 +38,9 @@ impl std::error::Error for SessionLost {}
 /// Linux compatibility adapter for one configured Message V1 endpoint.
 ///
 /// Applications interact with records only; this type owns handshake polling,
-/// UIO/MSI-X waits, peer doorbells, and session validation.
+/// bounded lane progress waits, peer doorbells, and session validation. The
+/// legacy pair profile waits on its UIO/MSI-X backend; message lanes poll only
+/// their own ring and epoch state.
 pub struct PendingEndpoint<'a> {
     session: MessageSession<'a>,
     local_incarnation: NonZeroU32,
@@ -101,7 +106,7 @@ impl<'a> PendingEndpoint<'a> {
         }
     }
 
-    /// Waits for one UIO event while the handshake remains pending.
+    /// Advances one bounded progress wait while the handshake remains pending.
     pub fn wait_for_progress(&mut self, timeout: Duration) -> Result<bool> {
         let timeout_ms = duration_to_millis(timeout)?;
         let observed = self.session.wait_event(timeout_ms)? == WaitResult::Interrupt;
@@ -138,6 +143,7 @@ pub enum PendingReady<'a> {
 pub struct LinuxMessageEndpoint<'a> {
     sender: Option<axivc::IvcMessageSender<'a>>,
     receiver: Option<axivc::IvcMessageReceiver<'a>>,
+    payload: Option<IvshmemPayloadSession<'a>>,
     session: MessageSession<'a>,
     local_incarnation: NonZeroU32,
     peer_incarnation: NonZeroU32,
@@ -151,11 +157,20 @@ impl<'a> LinuxMessageEndpoint<'a> {
         peer_incarnation: NonZeroU32,
         observed_events: usize,
     ) -> Result<Self> {
-        let endpoints = session.try_connect()?;
+        let (endpoints, negotiation) = session.try_connect_with_features()?;
+        let payload = if negotiation
+            .enabled()
+            .contains(IvshmemFeatures::PAYLOAD_DESCRIPTOR)
+        {
+            Some(session.open_payload_session()?)
+        } else {
+            None
+        };
         let (sender, receiver) = endpoints.into_parts();
         Ok(Self {
             sender: Some(sender),
             receiver: Some(receiver),
+            payload,
             session,
             local_incarnation,
             peer_incarnation,
@@ -173,6 +188,106 @@ impl<'a> LinuxMessageEndpoint<'a> {
 
     pub const fn observed_events(&self) -> usize {
         self.observed_events
+    }
+
+    pub(crate) fn shared_payload_available_len(&self) -> Option<usize> {
+        self.payload.map(IvshmemPayloadSession::available_len)
+    }
+
+    pub(crate) fn shared_send_credit(&mut self) -> Result<bool> {
+        let payload = self.shared_payload()?;
+        self.ensure_session_current()?;
+        let credit = payload
+            .has_send_credit(self.session.port_mut())
+            .context("failed to inspect ivshmem direct-payload credit")?;
+        self.ensure_session_current()?;
+        Ok(credit)
+    }
+
+    /// Fills and publishes one direct payload while holding the sole outgoing
+    /// payload credit.
+    ///
+    /// # Safety
+    ///
+    /// `fill` must initialize every byte and must not retain the pointer or
+    /// reenter the same C handle before it returns.
+    pub(crate) unsafe fn publish_shared_payload(
+        &mut self,
+        offset: u32,
+        len: u32,
+        fill: impl FnOnce(*mut u8, usize),
+    ) -> Result<()> {
+        let payload = self.shared_payload()?;
+        self.ensure_session_current()?;
+        let mut writer = payload
+            .publish_payload(self.session.port_mut(), offset, len)
+            .context("failed to reserve the ivshmem direct payload")?;
+        let bytes = usize::try_from(writer.metadata().descriptor().len())
+            .context("ivshmem direct payload length does not fit usize")?;
+        // SAFETY: publish_payload validated this range against the attached
+        // local mapping. Pass the raw pointer directly so this adapter never
+        // constructs a Rust reference into shared memory.
+        fill(unsafe { writer.as_mut_ptr() }, bytes);
+        writer
+            .commit()
+            .context("failed to commit the ivshmem direct payload")?;
+        self.ensure_session_current()?;
+        self.session.ring_peer()?;
+        self.ensure_session_current()
+    }
+
+    pub(crate) fn poll_shared_payload(&mut self) -> Result<Option<IvshmemPayloadView<'a>>> {
+        let payload = self.shared_payload()?;
+        self.ensure_session_current()?;
+        let view = payload
+            .poll_payload(self.session.port_mut())
+            .context("failed to poll the ivshmem direct payload")?;
+        self.ensure_session_current()?;
+        Ok(view)
+    }
+
+    /// Consumes and acknowledges one direct payload.
+    ///
+    /// # Safety
+    ///
+    /// `consume` must not retain the pointer or reenter the same C handle before
+    /// it returns.
+    pub(crate) unsafe fn consume_shared_payload(
+        &mut self,
+        view: IvshmemPayloadView<'a>,
+        consume: impl FnOnce(*const u8, usize),
+    ) -> Result<()> {
+        let payload = self.shared_payload()?;
+        let bytes = usize::try_from(view.metadata().descriptor().len())
+            .context("ivshmem direct payload length does not fit usize")?;
+        // SAFETY: poll_payload validated this range against the attached peer
+        // mapping. Pass the raw pointer directly so this adapter never constructs
+        // a Rust reference into memory that the remote VM may mutate.
+        consume(unsafe { view.as_ptr() }, bytes);
+        self.ensure_session_current()?;
+        payload
+            .release_payload(self.session.port_mut(), view)
+            .context("failed to acknowledge the ivshmem direct payload")?;
+        self.ensure_session_current()?;
+        self.session.ring_peer()?;
+        self.ensure_session_current()
+    }
+
+    fn shared_payload(&self) -> Result<IvshmemPayloadSession<'a>> {
+        self.payload
+            .ok_or_else(|| anyhow::Error::new(UnsupportedProfile))
+    }
+
+    fn ensure_session_current(&mut self) -> Result<()> {
+        self.session.observe_epochs()?;
+        let state = self.session.session_state()?;
+        if matches!(state, IvshmemSessionState::Ready { .. }) {
+            Ok(())
+        } else {
+            Err(session_lost(format!(
+                "ivshmem Message V1 session was lost: {state:?}"
+            )))
+        }
     }
 
     pub fn session_is_current(&mut self) -> Result<bool> {

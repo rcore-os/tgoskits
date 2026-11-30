@@ -107,6 +107,42 @@ static int prepared_checked_read(const uint8_t *actual, const uint8_t *expected,
   return mismatch == 0U;
 }
 
+struct prepared_read_context {
+  const uint8_t *expected;
+  size_t expected_len;
+  uint64_t expected_checksum;
+  uint64_t actual_checksum;
+  uint64_t elapsed_us;
+  const char *error_reason;
+  int error;
+};
+
+static void check_prepared_payload(const void *bytes, size_t len,
+                                   void *context) {
+  struct prepared_read_context *read = context;
+  uint64_t start;
+  int content_matches;
+
+  if (len != read->expected_len) {
+    read->error_reason = "prepared-length";
+    read->error = -EPROTO;
+    return;
+  }
+
+  start = starry_now_us();
+  content_matches = prepared_checked_read(
+      bytes, read->expected, read->expected_len, &read->actual_checksum);
+  read->elapsed_us = starry_now_us() - start;
+
+  if (read->actual_checksum != read->expected_checksum) {
+    read->error_reason = "prepared-checksum";
+    read->error = -EBADMSG;
+  } else if (!content_matches) {
+    read->error_reason = "prepared-content";
+    read->error = -EBADMSG;
+  }
+}
+
 #endif
 
 #if !AXIVC_BENCH_PREPARED
@@ -180,7 +216,8 @@ static void log_stats(uint32_t case_index, uint32_t datasize,
            "iterations=%u direct_peer_checked_read_sum_us=%llu "
            "checked_read_mib_s=%llu.%02llu "
            "checked_read_includes=full_byte_compare_and_32bit_word_sum "
-           "cache_invalidate=excluded read_path=direct_peer_mapping "
+           "cache_invalidate=excluded payload_api=ivc_read_shared "
+           "read_path=direct_peer_slice "
            "data_generation=excluded clock=guest_monotonic_us "
            "timing_overhead=included_not_subtracted\n",
            case_index, datasize, (unsigned int)AXIVC_BENCH_ITERATIONS,
@@ -211,17 +248,27 @@ static int send_ack(struct ivc *connection,
 }
 
 int main(void) {
+#if !AXIVC_BENCH_PREPARED
   struct starry_axivc_payload_view payload;
+#endif
   struct ivc *connection = NULL;
   struct bench_state state = {0};
+#if AXIVC_BENCH_PREPARED
+  int hello_received = 0;
+#endif
   int result;
 
   setvbuf(stdout, NULL, _IOLBF, 0);
+#if AXIVC_BENCH_PREPARED
+  result = ivc_open_peer(0U, &connection);
+#else
   result = ivc_open(&connection);
+#endif
   if (result != 0) {
     bench_fail(NULL, &state, "open", NULL, result);
     return 1;
   }
+#if !AXIVC_BENCH_PREPARED
   result = starry_axivc_payload_get(
       connection, tgos_ivc_bench_size_at(TGOS_IVC_BENCH_CASE_COUNT - 1U),
       &payload);
@@ -236,20 +283,22 @@ int main(void) {
          payload.capacity, (unsigned long long)payload.local_offset,
          (unsigned long long)payload.peer_offset,
          (unsigned int)AXIVC_BENCH_ITERATIONS);
-#if AXIVC_BENCH_PREPARED
+#else
   tgos_ivc_prepared_prepare(prepared_expected);
+  printf("AXIVC Starry benchmark ready peer=0 prepared=1 iterations=%u "
+         "payload_api=ivc_read_shared\n",
+         (unsigned int)AXIVC_BENCH_ITERATIONS);
 #endif
 
   for (;;) {
     struct tgos_ivc_frame frame;
     int received;
 
-    received =
-        ivc_recv(connection, &frame, sizeof(frame), TGOS_IVC_TIMEOUT_MS);
+    received = ivc_recv(connection, &frame, sizeof(frame), TGOS_IVC_TIMEOUT_MS);
     if (received != (int)sizeof(frame)) {
       result = received > 0 ? -EPROTO : received;
-      bench_fail(connection, &state,
-                 received > 0 ? "frame-length" : "receive", NULL, result);
+      bench_fail(connection, &state, received > 0 ? "frame-length" : "receive",
+                 NULL, result);
       goto out;
     }
     result = 0;
@@ -268,18 +317,47 @@ int main(void) {
     }
 
     switch (frame.type) {
+#if AXIVC_BENCH_PREPARED
+    case TGOS_IVC_FRAME_PREPARED_HELLO:
+      if (hello_received) {
+        bench_fail(connection, &state, "prepared-hello-duplicate", &frame,
+                   -EPROTO);
+        goto out;
+      }
+      if (state.completed_cases != 0U || state.case_index != 0U ||
+          state.iteration != 0U || frame.case_index != 0U ||
+          frame.iteration != 0U || frame.payload_len != 0U ||
+          frame.checksum != 0U || frame.total_bytes != 0U ||
+          frame.value != 0U) {
+        bench_fail(connection, &state, "prepared-hello", &frame, -EPROTO);
+        goto out;
+      }
+      hello_received = 1;
+      result = send_ack(connection, &frame);
+      if (result != 0) {
+        bench_fail(connection, &state, "ack-prepared-hello", &frame, result);
+        goto out;
+      }
+      break;
+#endif
     case TGOS_IVC_FRAME_DATA: {
       uint64_t bar2_copy_us = 0U;
       uint64_t local_verify_us = 0U;
-      uint64_t start;
       uint64_t elapsed;
 #if AXIVC_BENCH_PREPARED
-      uint64_t actual_checksum;
-      int content_matches;
+      struct prepared_read_context read_context;
 #else
+      uint64_t start;
       uint32_t mismatch_offset = 0U;
 #endif
 
+#if AXIVC_BENCH_PREPARED
+      if (!hello_received) {
+        bench_fail(connection, &state, "prepared-hello-missing", &frame,
+                   -EPROTO);
+        goto out;
+      }
+#endif
       if (state.case_index >= TGOS_IVC_BENCH_CASE_COUNT) {
         bench_fail(connection, &state, "unexpected-data", &frame, -EPROTO);
         goto out;
@@ -292,26 +370,34 @@ int main(void) {
       }
 
 #if AXIVC_BENCH_PREPARED
+      read_context = (struct prepared_read_context){
+          .expected = prepared_expected,
+          .expected_len = frame.payload_len,
+          .expected_checksum = frame.checksum,
+          .actual_checksum = 0U,
+          .elapsed_us = 0U,
+          .error_reason = NULL,
+          .error = 0,
+      };
       tgos_ivc_prepared_mark(prepared_expected, frame.case_index,
                              frame.iteration, frame.payload_len);
-      start = starry_now_us();
-      content_matches =
-          prepared_checked_read(payload.peer_payload, prepared_expected,
-                                frame.payload_len, &actual_checksum);
-      elapsed = starry_now_us() - start;
-      local_verify_us = elapsed;
-      if (actual_checksum != frame.checksum) {
-        bench_fail(connection, &state, "prepared-checksum", &frame, -EBADMSG);
+      result = ivc_read_shared(connection, TGOS_IVC_TIMEOUT_MS,
+                               check_prepared_payload, &read_context);
+      if (result != 0) {
+        bench_fail(connection, &state, "prepared-shared-read", &frame, result);
         goto out;
       }
-      if (!content_matches) {
-        bench_fail(connection, &state, "prepared-content", &frame, -EBADMSG);
+      if (read_context.error != 0) {
+        bench_fail(connection, &state, read_context.error_reason, &frame,
+                   read_context.error);
         goto out;
       }
+      local_verify_us = read_context.elapsed_us;
+      elapsed = local_verify_us;
 #else
       start = starry_now_us();
-      result = verify_payload(&payload, &frame, &mismatch_offset,
-                              &bar2_copy_us, &local_verify_us);
+      result = verify_payload(&payload, &frame, &mismatch_offset, &bar2_copy_us,
+                              &local_verify_us);
       elapsed = starry_now_us() - start;
       if (result != 0) {
         fprintf(stderr,
@@ -406,14 +492,13 @@ int main(void) {
     }
   }
 
-out:
-  {
-    int close_result = ivc_close(connection);
+out: {
+  int close_result = ivc_close(connection);
 
-    if (close_result != 0 && result == 0) {
-      result = close_result;
-      bench_fail(NULL, &state, "close", NULL, result);
-    }
+  if (close_result != 0 && result == 0) {
+    result = close_result;
+    bench_fail(NULL, &state, "close", NULL, result);
   }
+}
   return result == 0 ? 0 : 1;
 }

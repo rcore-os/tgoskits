@@ -121,6 +121,8 @@ pub struct IvshmemMemoryLayout {
     common: Option<SectionDesc>,
     outputs: Box<[SectionDesc]>,
     bar2_size: u64,
+    peer_epoch_base: u64,
+    peer_epoch_stride: u64,
 }
 
 impl fmt::Debug for IvshmemMemoryLayout {
@@ -131,6 +133,8 @@ impl fmt::Debug for IvshmemMemoryLayout {
             .field("common", &self.common)
             .field("outputs", &self.outputs)
             .field("bar2_size", &self.bar2_size)
+            .field("peer_epoch_base", &self.peer_epoch_base)
+            .field("peer_epoch_stride", &self.peer_epoch_stride)
             .finish()
     }
 }
@@ -142,7 +146,12 @@ impl IvshmemMemoryLayout {
     ///
     /// The table lives in the otherwise reserved tail of the read-only state
     /// page, so guests can observe it but cannot write it through BAR2.
-    const PEER_EPOCH_OFFSET: u64 = 0x100;
+    const COMPACT_PEER_LIMIT: u16 = 64;
+    /// Legacy epoch base retained by every profile with at most 64 peers.
+    const COMPACT_PEER_EPOCH_OFFSET: u64 = 0x100;
+    /// Epoch base used by larger profiles so readers cannot confuse the
+    /// extended table with the compact contract.
+    const EXTENDED_PEER_EPOCH_OFFSET: u64 = 0x200;
     /// Size of one peer lifecycle epoch.
     const PEER_EPOCH_STRIDE: u64 = 8;
 
@@ -175,11 +184,39 @@ impl IvshmemMemoryLayout {
                 state_table.size()
             )));
         }
-        let entries_end = state_table.offset + u64::from(max_peers) * Self::STATE_ENTRY_SIZE;
+        let entries_end = state_table
+            .offset
+            .checked_add(
+                u64::from(max_peers)
+                    .checked_mul(Self::STATE_ENTRY_SIZE)
+                    .ok_or_else(|| reject("state-entry table size overflows u64".into()))?,
+            )
+            .ok_or_else(|| reject("state-entry table range overflows u64".into()))?;
         if entries_end > state_table.size() {
             return Err(reject(format!(
                 "{max_peers} state entries end at {entries_end:#x} beyond the {:#x} state-table \
                  page",
+                state_table.size()
+            )));
+        }
+        let peer_epoch_base = Self::peer_epoch_base_for(max_peers);
+        let peer_epoch_end = peer_epoch_base
+            .checked_add(
+                u64::from(max_peers)
+                    .checked_mul(Self::PEER_EPOCH_STRIDE)
+                    .ok_or_else(|| reject("peer epoch table size overflows u64".into()))?,
+            )
+            .ok_or_else(|| reject("peer epoch table range overflows u64".into()))?;
+        if entries_end > peer_epoch_base {
+            return Err(reject(format!(
+                "{max_peers} state entries at 0..{entries_end:#x} overlap the peer epoch table at \
+                 {peer_epoch_base:#x}..{peer_epoch_end:#x}"
+            )));
+        }
+        if peer_epoch_end > state_table.size() {
+            return Err(reject(format!(
+                "peer epoch table at {peer_epoch_base:#x}..{peer_epoch_end:#x} leaves the {:#x} \
+                 state-table page",
                 state_table.size()
             )));
         }
@@ -211,6 +248,8 @@ impl IvshmemMemoryLayout {
             common,
             outputs: outputs.into_boxed_slice(),
             bar2_size,
+            peer_epoch_base,
+            peer_epoch_stride: Self::PEER_EPOCH_STRIDE,
         })
     }
 
@@ -259,12 +298,12 @@ impl IvshmemMemoryLayout {
     /// The table is inside the read-only state page. Guest software computes
     /// one peer's offset as `base + peer_id * stride`.
     pub const fn peer_epoch_base_offset(&self) -> u64 {
-        self.state_table.offset() + Self::PEER_EPOCH_OFFSET
+        self.peer_epoch_base
     }
 
     /// Returns the spacing between adjacent peer lifecycle epochs.
     pub const fn peer_epoch_stride(&self) -> u64 {
-        Self::PEER_EPOCH_STRIDE
+        self.peer_epoch_stride
     }
 
     /// Returns the BAR2-relative offset of one host-owned peer epoch.
@@ -283,15 +322,21 @@ impl IvshmemMemoryLayout {
         }
         let offset = self
             .peer_epoch_base_offset()
-            .checked_add(u64::from(peer.value()) * Self::PEER_EPOCH_STRIDE)
+            .checked_add(
+                u64::from(peer.value())
+                    .checked_mul(self.peer_epoch_stride())
+                    .ok_or_else(|| IvshmemError::InvalidLayout {
+                        detail: "peer epoch offset multiply overflows u64".into(),
+                    })?,
+            )
             .ok_or_else(|| IvshmemError::InvalidLayout {
                 detail: "peer epoch offset overflow".into(),
             })?;
-        let end = offset.checked_add(Self::PEER_EPOCH_STRIDE).ok_or_else(|| {
-            IvshmemError::InvalidLayout {
+        let end = offset
+            .checked_add(self.peer_epoch_stride())
+            .ok_or_else(|| IvshmemError::InvalidLayout {
                 detail: "peer epoch range overflow".into(),
-            }
-        })?;
+            })?;
         if end > self.state_table.offset() + self.state_table.size() {
             return Err(IvshmemError::InvalidLayout {
                 detail: alloc::format!(
@@ -300,6 +345,14 @@ impl IvshmemMemoryLayout {
             });
         }
         Ok(offset)
+    }
+
+    const fn peer_epoch_base_for(max_peers: u16) -> u64 {
+        if max_peers <= Self::COMPACT_PEER_LIMIT {
+            Self::COMPACT_PEER_EPOCH_OFFSET
+        } else {
+            Self::EXTENDED_PEER_EPOCH_OFFSET
+        }
     }
 
     /// Classifies one BAR2 offset into its owning section.
@@ -335,6 +388,50 @@ impl IvshmemMemoryLayout {
     /// the first caller that can construct a layout with a wrong count.
     pub fn validate(&self) -> Result<(), IvshmemError> {
         let reject = |detail: String| IvshmemError::InvalidLayout { detail };
+        let max_peers =
+            u16::try_from(self.outputs.len()).map_err(|_| IvshmemError::InvalidLayout {
+                detail: "ivshmem peer count does not fit u16".into(),
+            })?;
+        let entries_end = self
+            .state_table
+            .offset()
+            .checked_add(
+                u64::from(max_peers)
+                    .checked_mul(Self::STATE_ENTRY_SIZE)
+                    .ok_or_else(|| reject("state-entry table size overflows u64".into()))?,
+            )
+            .ok_or_else(|| reject("state-entry range overflows u64".into()))?;
+        let epoch_end = self
+            .peer_epoch_base_offset()
+            .checked_add(
+                u64::from(max_peers)
+                    .checked_mul(self.peer_epoch_stride())
+                    .ok_or_else(|| reject("peer epoch table size overflows u64".into()))?,
+            )
+            .ok_or_else(|| reject("peer epoch table range overflows u64".into()))?;
+        if self.peer_epoch_base_offset() != Self::peer_epoch_base_for(max_peers)
+            || self.peer_epoch_stride() != Self::PEER_EPOCH_STRIDE
+        {
+            return Err(reject(format!(
+                "peer epoch geometry base {:#x} stride {:#x} does not match the {max_peers}-peer \
+                 profile",
+                self.peer_epoch_base_offset(),
+                self.peer_epoch_stride(),
+            )));
+        }
+        if entries_end > self.peer_epoch_base_offset() {
+            return Err(reject(format!(
+                "state entries at 0..{entries_end:#x} overlap the peer epoch table at \
+                 {:#x}..{epoch_end:#x}",
+                self.peer_epoch_base_offset(),
+            )));
+        }
+        if epoch_end > self.state_table.offset() + self.state_table.size() {
+            return Err(reject(format!(
+                "peer epoch table at {:#x}..{epoch_end:#x} leaves the state-table page",
+                self.peer_epoch_base_offset(),
+            )));
+        }
         let mut sections = Vec::new();
         sections
             .try_reserve_exact(2 + self.outputs.len())
@@ -468,6 +565,48 @@ mod tests {
     }
 
     #[test]
+    fn maximum_message_lane_layout_uses_the_extended_epoch_table() {
+        const REMOTE_PEERS: u64 = 99;
+        const PAYLOAD_STRIDE: u64 = 16 * 1024;
+        let output_size = REMOTE_PEERS * PAYLOAD_STRIDE;
+        let profile =
+            LinkProfile::new_message_lanes(100, 0, output_size).expect("100-peer profile");
+        let layout =
+            IvshmemMemoryLayout::derive(profile.bar2_size(), profile).expect("large BAR2 layout");
+
+        assert_eq!(layout.outputs().len(), 100);
+        assert_eq!(layout.bar2_size(), 0x1000_0000);
+        assert_eq!(layout.peer_epoch_base_offset(), 0x200);
+        assert_eq!(layout.peer_epoch_stride(), 8);
+        assert_eq!(
+            layout.state_entry_offset(PeerId::new(99), 100).unwrap(),
+            0x18c
+        );
+        assert_eq!(
+            layout.peer_epoch_offset(PeerId::new(99), 100).unwrap(),
+            0x518
+        );
+        layout.validate().unwrap();
+    }
+
+    #[test]
+    fn epoch_table_switches_base_exactly_above_sixty_four_peers() {
+        for (peer_count, expected_base) in [(64u16, 0x100u64), (65u16, 0x200u64)] {
+            let output_size = u64::from(peer_count - 1) * 12 * 1024;
+            let profile = LinkProfile::new_message_lanes(peer_count, 0, output_size).unwrap();
+            let layout = IvshmemMemoryLayout::derive(profile.bar2_size(), profile).unwrap();
+            let last_peer = PeerId::new(peer_count - 1);
+            assert_eq!(layout.peer_epoch_base_offset(), expected_base);
+            assert_eq!(layout.peer_epoch_stride(), 8);
+            assert_eq!(
+                layout.peer_epoch_offset(last_peer, peer_count).unwrap(),
+                expected_base + u64::from(peer_count - 1) * 8
+            );
+            layout.validate().unwrap();
+        }
+    }
+
+    #[test]
     fn write_permissions_follow_the_owner_matrix() {
         let peer0 = PeerId::new(0);
         let peer1 = PeerId::new(1);
@@ -573,6 +712,8 @@ mod tests {
             ]
             .into_boxed_slice(),
             bar2_size: SHARED_MEMORY_SIZE,
+            peer_epoch_base: 0x100,
+            peer_epoch_stride: 8,
         };
         let error = layout.validate().unwrap_err();
         assert!(error.to_string().contains("leaves the"));
@@ -584,6 +725,8 @@ mod tests {
             common: Some(SectionDesc::new(0x1000, 0x2000).unwrap()),
             outputs: vec![SectionDesc::new(0x2000, 0x1000).unwrap()].into_boxed_slice(),
             bar2_size: SHARED_MEMORY_SIZE,
+            peer_epoch_base: 0x100,
+            peer_epoch_stride: 8,
         };
         let error = layout.validate().unwrap_err();
         assert!(error.to_string().contains("overlaps"));
@@ -600,6 +743,8 @@ mod tests {
             ]
             .into_boxed_slice(),
             bar2_size: SHARED_MEMORY_SIZE,
+            peer_epoch_base: 0x100,
+            peer_epoch_stride: 8,
         };
         layout.validate().unwrap();
         assert_eq!(layout.classify(0x1000), Bar2Section::Common);

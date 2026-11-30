@@ -78,23 +78,41 @@ impl fmt::Display for LinkId {
     }
 }
 
-/// Existing profile ceiling: 15 state entries fit in one state-table page and
-/// fifteen 4 KiB outputs still fit the legacy 64 KiB BAR2 shape.
+/// Existing raw-profile ceiling: 15 state entries fit in one state-table page
+/// and fifteen 4 KiB outputs still fit the legacy 64 KiB BAR2 shape.
 pub const MAX_PEERS_LIMIT: u16 = 15;
 
-/// Largest BAR2 the current 64 MiB guest PCI memory aperture can host while
-/// leaving room for BAR0 and the MSI-X BAR of this function.
-const MAX_BAR2_SIZE: u64 = 0x0200_0000;
+/// Maximum slot count of one configured message-lane link.
+///
+/// One slot belongs to the local owner, leaving at most 99 remote peers.
+pub const MESSAGE_LANES_MAX_PEERS: u16 = 100;
+
+/// Largest BAR2 of a message-lane profile, including a full 4 KiB payload in
+/// every one of the 9,900 directed lanes.
+pub const MESSAGE_LANES_MAX_BAR2_SIZE: u64 = 0x1000_0000;
+
+/// Fixed host-side storage for every peer slot of the largest supported
+/// message-lane profile.
+const PEER_SLOT_CAPACITY: usize = MESSAGE_LANES_MAX_PEERS as usize;
+
+/// Largest BAR2 retained by the legacy raw-profile contract.
+const MAX_RAW_BAR2_SIZE: u64 = 0x0200_0000;
+
+/// Minimum owner-output stride that can hold one Message V1 lane and the
+/// shared payload window. This matches the transport's 12 KiB payload offset.
+const MESSAGE_LANE_MIN_STRIDE: u64 = 12_288;
 
 /// Guest cache policy of the BAR2 shared-memory transport.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Bar2CachePolicy {
     /// Legacy Normal Non-cacheable guest mappings over the shared backing.
     NonCacheable,
-    /// Opt-in Normal Inner Shareable Write-Back guest mappings.
+    /// Normal Inner Shareable Write-Back guest mappings.
     ///
-    /// The host administrator must provision a cache-coherent host and only
-    /// attach managed guests that use compatible Normal Write-Back mappings.
+    /// This is the default for message-lane profiles and can be explicitly
+    /// enabled for the legacy double-peer profile. The host administrator
+    /// must provision a cache-coherent host and only attach managed guests
+    /// that use compatible Normal Write-Back mappings.
     WriteBack,
 }
 
@@ -106,6 +124,7 @@ pub struct LinkProfile {
     output_size: u64,
     bar2_size: u64,
     bar2_cache_policy: Bar2CachePolicy,
+    message_lanes: bool,
 }
 
 impl LinkProfile {
@@ -119,29 +138,77 @@ impl LinkProfile {
             output_size: 0x7000,
             bar2_size: 0x1_0000,
             bar2_cache_policy: Bar2CachePolicy::NonCacheable,
+            message_lanes: false,
         }
     }
 
-    /// Creates one validated profile.
+    /// Creates one validated raw profile.
     ///
     /// Rules: `1 <= max_peers <= MAX_PEERS_LIMIT`; `common_size` is zero or
     /// a 4 KiB multiple; `output_size` is a positive 4 KiB multiple. The
     /// power-of-two BAR2 size is derived here so all link lifecycles use one
-    /// checked result, with the historical 64 KiB size as its floor. The
-    /// 32 MiB ceiling leaves the other half of the 64 MiB guest PCI memory
-    /// aperture available for BAR0, MSI-X and placement. New profiles use the
-    /// legacy non-cacheable BAR2 policy until [`Self::with_bar2_cache_policy`]
-    /// explicitly selects another policy.
+    /// checked result, with the historical 64 KiB size as its floor. Raw
+    /// profiles retain the historical 15-peer and 32 MiB limits. New profiles
+    /// use the legacy non-cacheable BAR2 policy until
+    /// [`Self::with_bar2_cache_policy`] explicitly selects another policy.
     ///
     /// # Errors
     ///
     /// Returns [`IvshmemError::InvalidProfile`] when any rule is violated.
     pub fn new(max_peers: u16, common_size: u64, output_size: u64) -> Result<Self, IvshmemError> {
+        Self::derive(
+            max_peers,
+            common_size,
+            output_size,
+            false,
+            Bar2CachePolicy::NonCacheable,
+        )
+    }
+
+    /// Creates one validated Message V1 lane profile.
+    ///
+    /// This constructor admits up to [`MESSAGE_LANES_MAX_PEERS`] slots and a
+    /// BAR2 ceiling of [`MESSAGE_LANES_MAX_BAR2_SIZE`]. Raw profiles continue
+    /// to use [`Self::new`] and its historical capacity. Message-lane profiles
+    /// default to [`Bar2CachePolicy::WriteBack`]; callers can explicitly select
+    /// [`Bar2CachePolicy::NonCacheable`] with
+    /// [`Self::with_bar2_cache_policy`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IvshmemError::InvalidProfile`] when any raw geometry or
+    /// message-lane rule is violated.
+    pub fn new_message_lanes(
+        max_peers: u16,
+        common_size: u64,
+        output_size: u64,
+    ) -> Result<Self, IvshmemError> {
+        Self::derive(
+            max_peers,
+            common_size,
+            output_size,
+            true,
+            Bar2CachePolicy::WriteBack,
+        )
+    }
+
+    fn derive(
+        max_peers: u16,
+        common_size: u64,
+        output_size: u64,
+        message_lanes: bool,
+        bar2_cache_policy: Bar2CachePolicy,
+    ) -> Result<Self, IvshmemError> {
         const PAGE: u64 = 0x1000;
         let reject = |detail: String| IvshmemError::InvalidProfile { detail };
-        if max_peers == 0 || max_peers > MAX_PEERS_LIMIT {
+        let peer_limit = if message_lanes {
+            MESSAGE_LANES_MAX_PEERS
+        } else {
+            MAX_PEERS_LIMIT
+        };
+        if max_peers == 0 || max_peers > peer_limit {
             return Err(reject(alloc::format!(
-                "max peers {max_peers} must be within 1..={MAX_PEERS_LIMIT}"
+                "max peers {max_peers} must be within 1..={peer_limit}"
             )));
         }
         if !common_size.is_multiple_of(PAGE) {
@@ -162,28 +229,38 @@ impl LinkProfile {
             .checked_next_power_of_two()
             .ok_or_else(|| reject("BAR2 size overflows u64".into()))?
             .max(super::SHARED_MEMORY_SIZE);
-        if bar2_size > MAX_BAR2_SIZE {
+        let bar2_limit = if message_lanes {
+            MESSAGE_LANES_MAX_BAR2_SIZE
+        } else {
+            MAX_RAW_BAR2_SIZE
+        };
+        if bar2_size > bar2_limit {
             return Err(reject(alloc::format!(
-                "BAR2 size {bar2_size:#x} for {max_peers} peers exceeds the {MAX_BAR2_SIZE:#x} \
-                 limit imposed by the 64 MiB guest PCI aperture"
+                "BAR2 size {bar2_size:#x} for {max_peers} peers exceeds the {bar2_limit:#x} \
+                 profile limit"
             )));
         }
+        if message_lanes {
+            Self::validate_message_lane_geometry(max_peers, common_size, output_size)?;
+        }
+        Self::validate_bar2_cache_policy(max_peers, common_size, message_lanes, bar2_cache_policy)?;
         Ok(Self {
             max_peers,
             common_size,
             output_size,
             bar2_size,
-            bar2_cache_policy: Bar2CachePolicy::NonCacheable,
+            bar2_cache_policy,
+            message_lanes,
         })
     }
 
     /// Selects the BAR2 guest cache policy for this profile.
     ///
-    /// Write-back is currently limited to exactly two peers and no common
-    /// section. The host administrator is responsible for provisioning a
-    /// coherent host and managed guests with compatible Normal Inner
-    /// Shareable Write-Back mappings; this device boundary has no reliable
-    /// host-coherence query.
+    /// Write-back is available to message-lane profiles and to legacy profiles
+    /// with exactly two peers and no common section. The host administrator is
+    /// responsible for provisioning a coherent host and managed guests with
+    /// compatible Normal Inner Shareable Write-Back mappings; this device
+    /// boundary has no reliable host-coherence query.
     ///
     /// # Errors
     ///
@@ -193,27 +270,114 @@ impl LinkProfile {
         mut self,
         bar2_cache_policy: Bar2CachePolicy,
     ) -> Result<Self, IvshmemError> {
-        if bar2_cache_policy == Bar2CachePolicy::WriteBack {
-            if self.max_peers != 2 {
-                return Err(IvshmemError::InvalidProfile {
-                    detail: alloc::format!(
-                        "write-back BAR2 requires exactly 2 peers, but the profile has {}",
-                        self.max_peers
-                    ),
-                });
-            }
-            if self.common_size != 0 {
-                return Err(IvshmemError::InvalidProfile {
-                    detail: alloc::format!(
-                        "write-back BAR2 requires no common section, but the profile has {:#x} \
-                         bytes",
-                        self.common_size
-                    ),
-                });
-            }
-        }
+        Self::validate_bar2_cache_policy(
+            self.max_peers,
+            self.common_size,
+            self.message_lanes,
+            bar2_cache_policy,
+        )?;
         self.bar2_cache_policy = bar2_cache_policy;
         Ok(self)
+    }
+
+    /// Enables per-peer Message V1 lanes in every owner output section.
+    ///
+    /// This opt-in profile requires 3 to [`MESSAGE_LANES_MAX_PEERS`] peers,
+    /// no common section, and at least one 4 KiB-aligned 12 KiB stride for
+    /// every non-owner peer. The existing cache policy is preserved; profiles
+    /// created by [`Self::new`] retain their legacy non-cacheable policy,
+    /// while [`Self::new_message_lanes`] defaults new lane profiles to
+    /// write-back.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IvshmemError::InvalidProfile`] when the peer count, common
+    /// section, cache policy, or owner-output geometry cannot carry the
+    /// complete message-lane profile.
+    pub fn with_message_lanes(self) -> Result<Self, IvshmemError> {
+        Self::derive(
+            self.max_peers,
+            self.common_size,
+            self.output_size,
+            true,
+            self.bar2_cache_policy,
+        )
+    }
+
+    fn validate_bar2_cache_policy(
+        max_peers: u16,
+        common_size: u64,
+        message_lanes: bool,
+        bar2_cache_policy: Bar2CachePolicy,
+    ) -> Result<(), IvshmemError> {
+        if bar2_cache_policy != Bar2CachePolicy::WriteBack {
+            return Ok(());
+        }
+        if !message_lanes && max_peers != 2 {
+            return Err(IvshmemError::InvalidProfile {
+                detail: alloc::format!(
+                    "write-back BAR2 without message lanes requires exactly 2 peers, but the \
+                     profile has {max_peers}"
+                ),
+            });
+        }
+        if common_size != 0 {
+            return Err(IvshmemError::InvalidProfile {
+                detail: alloc::format!(
+                    "write-back BAR2 requires no common section, but the profile has \
+                     {common_size:#x} bytes"
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    fn validate_message_lane_geometry(
+        max_peers: u16,
+        common_size: u64,
+        output_size: u64,
+    ) -> Result<(), IvshmemError> {
+        const PAGE: u64 = 0x1000;
+        let reject = |detail: String| IvshmemError::InvalidProfile { detail };
+        if !(3..=MESSAGE_LANES_MAX_PEERS).contains(&max_peers) {
+            return Err(reject(alloc::format!(
+                "message-lane profile requires 3..={MESSAGE_LANES_MAX_PEERS} peers, but max peers \
+                 is {max_peers}"
+            )));
+        }
+        if common_size != 0 {
+            return Err(reject(alloc::format!(
+                "message-lane profile requires no common section, but common size is {:#x}",
+                common_size
+            )));
+        }
+        let peer_lanes = u64::from(max_peers)
+            .checked_sub(1)
+            .ok_or_else(|| reject("message-lane peer count underflows".into()))?;
+        let lane_stride = output_size
+            .checked_div(peer_lanes)
+            .and_then(|share| share.checked_div(PAGE))
+            .and_then(|pages| pages.checked_mul(PAGE))
+            .ok_or_else(|| reject("message-lane geometry overflows u64".into()))?;
+        if lane_stride < MESSAGE_LANE_MIN_STRIDE {
+            return Err(reject(alloc::format!(
+                "message-lane stride {lane_stride:#x} for {} peers is below the {:#x}-byte \
+                 minimum derived from output size {:#x}",
+                max_peers,
+                MESSAGE_LANE_MIN_STRIDE,
+                output_size
+            )));
+        }
+        let lane_bytes = lane_stride
+            .checked_mul(peer_lanes)
+            .ok_or_else(|| reject("message-lane geometry overflows u64".into()))?;
+        if lane_bytes > output_size {
+            return Err(reject(alloc::format!(
+                "message-lane geometry {lane_bytes:#x} exceeds output size {:#x}",
+                output_size
+            )));
+        }
+        Ok(())
     }
 
     /// Returns the configured peer count.
@@ -239,6 +403,11 @@ impl LinkProfile {
     /// Returns the BAR2 guest cache policy.
     pub const fn bar2_cache_policy(self) -> Bar2CachePolicy {
         self.bar2_cache_policy
+    }
+
+    /// Returns whether owner output sections carry per-peer Message V1 lanes.
+    pub const fn message_lanes(self) -> bool {
+        self.message_lanes
     }
 }
 
@@ -326,7 +495,7 @@ struct LinkPeers {
 
 /// Fixed-size survivor snapshot built while the link lock is held.
 struct SinkBatch {
-    slots: [Option<Arc<dyn IvshmemEventSink>>; MAX_PEERS_LIMIT as usize],
+    slots: [Option<Arc<dyn IvshmemEventSink>>; PEER_SLOT_CAPACITY],
     len: usize,
 }
 
@@ -373,7 +542,7 @@ pub struct IvshmemLink {
     /// Host-owned lifecycle epochs survive inactive periods and backing
     /// replacement. The initial nonzero value distinguishes a live observed
     /// generation from never-initialized guest state.
-    peer_epochs: RawSpinLock<[u64; MAX_PEERS_LIMIT as usize]>,
+    peer_epochs: RawSpinLock<[u64; PEER_SLOT_CAPACITY]>,
     allocator: Arc<dyn SharedBackingAllocator>,
     ignored_doorbell: IgnoredDoorbellCounters,
 }
@@ -392,7 +561,7 @@ impl IvshmemLink {
             state: RawSpinLock::new(LinkState::Inactive {
                 generation: LinkGeneration::initial(),
             }),
-            peer_epochs: RawSpinLock::new([1; MAX_PEERS_LIMIT as usize]),
+            peer_epochs: RawSpinLock::new([1; PEER_SLOT_CAPACITY]),
             allocator,
             ignored_doorbell: IgnoredDoorbellCounters::default(),
         })
@@ -885,7 +1054,7 @@ impl IvshmemLink {
         Ok(epochs[usize::from(peer.value())])
     }
 
-    fn peer_epoch_snapshot(&self) -> [u64; MAX_PEERS_LIMIT as usize] {
+    fn peer_epoch_snapshot(&self) -> [u64; PEER_SLOT_CAPACITY] {
         *self.peer_epochs.lock_irqsave()
     }
 
@@ -1912,6 +2081,7 @@ mod tests {
             LinkProfile::baseline().bar2_cache_policy(),
             Bar2CachePolicy::NonCacheable
         );
+        assert!(!LinkProfile::baseline().message_lanes());
 
         let write_back = LinkProfile::baseline()
             .with_bar2_cache_policy(Bar2CachePolicy::WriteBack)
@@ -1932,6 +2102,97 @@ mod tests {
     }
 
     #[test]
+    fn message_lane_profile_binds_peer_geometry_and_cache_policy() {
+        let inherited_non_cacheable = LinkProfile::new(3, 0, 0x6000)
+            .unwrap()
+            .with_message_lanes()
+            .unwrap();
+        assert!(inherited_non_cacheable.message_lanes());
+        assert_eq!(
+            inherited_non_cacheable.bar2_cache_policy(),
+            Bar2CachePolicy::NonCacheable
+        );
+
+        let profile = LinkProfile::new_message_lanes(3, 0, 0x6000).unwrap();
+        assert!(profile.message_lanes());
+        assert_eq!(profile.bar2_cache_policy(), Bar2CachePolicy::WriteBack);
+        assert_eq!(profile.with_message_lanes().unwrap(), profile);
+        let benchmark_non_cacheable = profile
+            .with_bar2_cache_policy(Bar2CachePolicy::NonCacheable)
+            .unwrap();
+        assert_eq!(
+            benchmark_non_cacheable.bar2_cache_policy(),
+            Bar2CachePolicy::NonCacheable
+        );
+
+        let maximum =
+            LinkProfile::new_message_lanes(MESSAGE_LANES_MAX_PEERS, 0, 99 * 0x3000).unwrap();
+        assert!(maximum.message_lanes());
+        assert_eq!(maximum.max_peers(), 100);
+        assert_eq!(maximum.bar2_cache_policy(), Bar2CachePolicy::WriteBack);
+
+        assert!(
+            LinkProfile::new(2, 0, 0x7000)
+                .unwrap()
+                .with_message_lanes()
+                .is_err()
+        );
+        assert!(
+            LinkProfile::new(3, 0x1000, 0x7000)
+                .unwrap()
+                .with_message_lanes()
+                .is_err()
+        );
+        assert!(
+            LinkProfile::new(3, 0, 0x5000)
+                .unwrap()
+                .with_message_lanes()
+                .is_err()
+        );
+        assert!(
+            LinkProfile::baseline()
+                .with_bar2_cache_policy(Bar2CachePolicy::WriteBack)
+                .unwrap()
+                .with_message_lanes()
+                .is_err()
+        );
+        assert_eq!(
+            LinkProfile::new_message_lanes(3, 0, 0x6000)
+                .unwrap()
+                .with_bar2_cache_policy(Bar2CachePolicy::WriteBack)
+                .unwrap(),
+            profile
+        );
+    }
+
+    #[test]
+    fn message_lane_bar2_has_checked_empty_and_payload_minima() {
+        const REMOTE_PEERS: u64 = 99;
+        const EMPTY_LANE: u64 = 12 * 1024;
+        const PAYLOAD_LANE: u64 = 16 * 1024;
+
+        let empty =
+            LinkProfile::new_message_lanes(MESSAGE_LANES_MAX_PEERS, 0, REMOTE_PEERS * EMPTY_LANE)
+                .unwrap();
+        assert_eq!(empty.bar2_size(), 0x0800_0000);
+        assert!(LinkProfile::new(MESSAGE_LANES_MAX_PEERS, 0, REMOTE_PEERS * EMPTY_LANE).is_err());
+
+        let with_payload =
+            LinkProfile::new_message_lanes(MESSAGE_LANES_MAX_PEERS, 0, REMOTE_PEERS * PAYLOAD_LANE)
+                .unwrap();
+        assert_eq!(with_payload.bar2_size(), MESSAGE_LANES_MAX_BAR2_SIZE);
+        assert!(LinkProfile::new_message_lanes(MESSAGE_LANES_MAX_PEERS, 0, 0x29_0000).is_err());
+        assert!(
+            LinkProfile::new_message_lanes(
+                MESSAGE_LANES_MAX_PEERS + 1,
+                0,
+                REMOTE_PEERS * EMPTY_LANE
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn profile_derives_the_bounded_32_mib_layout_and_rejects_oversize_or_overflow() {
         assert_eq!(
             LinkProfile::new(1, 0, 0x1000).unwrap().bar2_size(),
@@ -1942,10 +2203,10 @@ mod tests {
             SHARED_MEMORY_SIZE
         );
         let row_fixture = LinkProfile::new(2, 0, 0x00c0_0000).unwrap();
-        assert_eq!(row_fixture.bar2_size(), MAX_BAR2_SIZE);
+        assert_eq!(row_fixture.bar2_size(), MAX_RAW_BAR2_SIZE);
         assert_eq!(
             LinkProfile::new(2, 0, 0x00ff_f000).unwrap().bar2_size(),
-            MAX_BAR2_SIZE
+            MAX_RAW_BAR2_SIZE
         );
 
         let allocator = Arc::new(TestAllocator::default());
@@ -2034,6 +2295,34 @@ mod tests {
             IvshmemError::LinkProfileMismatch { link: 2, .. }
         ));
         registry.reserve_with_profile(2, 1, write_back).unwrap();
+
+        let message_lanes = LinkProfile::new_message_lanes(3, 0, 0x6000).unwrap();
+        assert_eq!(
+            message_lanes.bar2_cache_policy(),
+            Bar2CachePolicy::WriteBack
+        );
+        let _message_peer0 = registry.reserve_with_profile(3, 0, message_lanes).unwrap();
+        let error = registry
+            .reserve_with_profile(
+                3,
+                1,
+                message_lanes
+                    .with_bar2_cache_policy(Bar2CachePolicy::NonCacheable)
+                    .unwrap(),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            IvshmemError::LinkProfileMismatch { link: 3, .. }
+        ));
+        let error = registry
+            .reserve_with_profile(3, 1, LinkProfile::new(3, 0, 0x6000).unwrap())
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            IvshmemError::LinkProfileMismatch { link: 3, .. }
+        ));
+        registry.reserve_with_profile(3, 1, message_lanes).unwrap();
     }
 
     #[test]

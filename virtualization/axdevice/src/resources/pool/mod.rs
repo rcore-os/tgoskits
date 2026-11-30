@@ -28,6 +28,7 @@ pub struct ResourcePools {
 struct AddressPools {
     automatic: AddressRanges,
     automatic_mmio_for_owner: BTreeMap<String, Vec<Range<u64>>>,
+    automatic_mmio_exclusions_for_owner: BTreeMap<String, Vec<Range<u64>>>,
     fixed: AddressRanges,
     reserved: AddressReservations,
 }
@@ -103,6 +104,7 @@ impl ResourcePools {
                     pio: Vec::new(),
                 },
                 automatic_mmio_for_owner: BTreeMap::new(),
+                automatic_mmio_exclusions_for_owner: BTreeMap::new(),
                 fixed: AddressRanges {
                     mmio: Vec::new(),
                     pio: Vec::new(),

@@ -25,10 +25,14 @@ enum PciHostRegistration {
     /// selects the host key register it on first reference.
     #[cfg(target_arch = "aarch64")]
     IfReferenced {
-        provider: PciHostProvider,
+        key: PciHostKey,
+        provider: PciHostFactory,
         auto_mmio_extension: Range<u64>,
     },
 }
+
+#[cfg(target_arch = "aarch64")]
+type PciHostFactory = Box<dyn FnOnce(&[DevicePlanRequest]) -> DeviceManagerResult<PciHostProvider>>;
 
 impl VmDevicePlan {
     #[cfg(any(target_arch = "riscv64", test))]
@@ -58,7 +62,7 @@ impl VmDevicePlan {
         )
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", test))]
     pub(crate) fn with_optional_pci_host_for_vm(
         config: &AxVMConfig,
         nodes: Vec<DeviceNodeSpec>,
@@ -67,13 +71,43 @@ impl VmDevicePlan {
         pci_host: PciHostProvider,
         pci_auto_mmio_extension: Range<u64>,
     ) -> AxVmResult<Self> {
+        let key = pci_host.key().clone();
         Self::build(
             config,
             nodes,
             replacement_ranges,
             &mut pools,
             Some(PciHostRegistration::IfReferenced {
-                provider: pci_host,
+                key,
+                provider: Box::new(move |_| Ok(pci_host)),
+                auto_mmio_extension: pci_auto_mmio_extension,
+            }),
+        )
+    }
+
+    /// Plans an optional PCI host whose aperture may depend on the final typed
+    /// endpoint requirements.
+    ///
+    /// The factory runs only after endpoint models declare their BARs and the
+    /// graph proves that at least one endpoint references the host key.
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn with_sized_optional_pci_host_for_vm(
+        config: &AxVMConfig,
+        nodes: Vec<DeviceNodeSpec>,
+        replacement_ranges: &[Range<u64>],
+        mut pools: ResourcePools,
+        host_key: PciHostKey,
+        pci_host: impl FnOnce(&[DevicePlanRequest]) -> DeviceManagerResult<PciHostProvider> + 'static,
+        pci_auto_mmio_extension: Range<u64>,
+    ) -> AxVmResult<Self> {
+        Self::build(
+            config,
+            nodes,
+            replacement_ranges,
+            &mut pools,
+            Some(PciHostRegistration::IfReferenced {
+                key: host_key,
+                provider: Box::new(pci_host),
                 auto_mmio_extension: pci_auto_mmio_extension,
             }),
         )
@@ -100,11 +134,13 @@ impl VmDevicePlan {
             }
             #[cfg(target_arch = "aarch64")]
             Some(PciHostRegistration::IfReferenced {
+                key,
                 provider,
                 auto_mmio_extension,
             }) => {
                 let requests = builder.requests().map_err(DeviceManagerError::from)?;
-                if pci_host_is_referenced(&requests, provider.key()) {
+                if pci_host_is_referenced(&requests, &key) {
+                    let provider = provider(&requests)?;
                     pools.add_auto_mmio_for_owner(provider.node_id(), auto_mmio_extension)?;
                     builder
                         .register_pci_host(provider)

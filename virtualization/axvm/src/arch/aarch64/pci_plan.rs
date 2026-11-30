@@ -1,5 +1,6 @@
 //! AArch64 generic-ECAM host construction and resolved firmware view.
 
+use core::ops::Range;
 use std::sync::Arc;
 
 use axdevice::*;
@@ -18,15 +19,65 @@ const PCI_HOST_KEY: &str = "aarch64-ecam";
 const ECAM_SLOT: &str = "ecam";
 const MEMORY_SLOT: &str = "memory-aperture";
 const PCI_MEMORY_APERTURE_SIZE: u64 = 0x0400_0000;
+const PCI_RESOURCE_PAGE_SIZE: u64 = 0x1000;
 
 pub(super) fn host_key() -> PciHostKey {
     PciHostKey::new(PCI_HOST_KEY).expect("static AArch64 PCI host key is valid")
 }
 
+#[cfg(test)]
 pub(super) fn provider(controller: &DeviceNodeId) -> DeviceManagerResult<PciHostProvider> {
+    provider_with_memory_aperture(
+        controller,
+        PCI_MEMORY_APERTURE_SIZE,
+        PCI_MEMORY_APERTURE_SIZE,
+    )
+}
+
+pub(super) fn provider_for_requests(
+    controller: &DeviceNodeId,
+    requests: &[DevicePlanRequest],
+    inherited_reserved: &[(usize, usize)],
+) -> DeviceManagerResult<PciHostProvider> {
+    let (memory_size, memory_alignment) = memory_aperture_for_requests(requests)?;
+    let provider = provider_with_memory_aperture(controller, memory_size, memory_alignment)?;
+    if memory_size <= PCI_MEMORY_APERTURE_SIZE {
+        return Ok(provider);
+    }
+    let exclusions = inherited_reserved
+        .iter()
+        .map(|&(base, length)| {
+            let start = u64::try_from(base).map_err(|_| DeviceManagerError::InvalidConfig {
+                operation: "scope expanded AArch64 PCI aperture",
+                detail: format!("reserved base {base:#x} does not fit u64"),
+            })?;
+            let length = u64::try_from(length).map_err(|_| DeviceManagerError::InvalidConfig {
+                operation: "scope expanded AArch64 PCI aperture",
+                detail: format!("reserved length {length:#x} does not fit u64"),
+            })?;
+            let end = start
+                .checked_add(length)
+                .filter(|_| length != 0)
+                .ok_or_else(|| DeviceManagerError::InvalidConfig {
+                    operation: "scope expanded AArch64 PCI aperture",
+                    detail: format!("reserved range {start:#x}+{length:#x} is invalid"),
+                })?;
+            Ok::<Range<u64>, DeviceManagerError>(start..end)
+        })
+        .collect::<DeviceManagerResult<Vec<_>>>()?;
+    provider.with_auto_mmio_exclusions(exclusions)
+}
+
+fn provider_with_memory_aperture(
+    controller: &DeviceNodeId,
+    memory_size: u64,
+    memory_alignment: u64,
+) -> DeviceManagerResult<PciHostProvider> {
     let host_id = DeviceNodeId::new(PCI_HOST_ID)?;
     let model: Arc<dyn DeviceModel> = Arc::new(Aarch64PciHostModel {
         host_id: host_id.clone(),
+        memory_size,
+        memory_alignment,
     });
     let node = DeviceNodeSpec::virtual_device(host_id, model).with_dependency(controller.clone());
     Ok(PciHostProvider::new(
@@ -36,8 +87,57 @@ pub(super) fn provider(controller: &DeviceNodeId) -> DeviceManagerResult<PciHost
     ))
 }
 
+fn memory_aperture_for_requests(requests: &[DevicePlanRequest]) -> DeviceManagerResult<(u64, u64)> {
+    let host = host_key();
+    let mut required_size = 0u64;
+    let mut required_alignment = PCI_MEMORY_APERTURE_SIZE;
+    for request in requests {
+        let Some(function) = request.requirements().pci_function() else {
+            continue;
+        };
+        if function.host() != &host {
+            continue;
+        }
+        for bar in function.bars() {
+            required_size = required_size.checked_add(bar.size()).ok_or_else(|| {
+                DeviceManagerError::InvalidConfig {
+                    operation: "size AArch64 PCI memory aperture",
+                    detail: format!(
+                        "typed BAR sizes for host {host} overflow u64 while processing {}",
+                        request.id()
+                    ),
+                }
+            })?;
+            required_alignment = required_alignment.max(bar.size());
+        }
+    }
+    let page_aligned_size = required_size
+        .checked_add(PCI_RESOURCE_PAGE_SIZE - 1)
+        .map(|size| size & !(PCI_RESOURCE_PAGE_SIZE - 1))
+        .ok_or_else(|| DeviceManagerError::InvalidConfig {
+            operation: "size AArch64 PCI memory aperture",
+            detail: format!("typed BAR footprint for host {host} overflows u64"),
+        })?;
+    // Guests may allocate smaller BARs before a larger BAR whose alignment
+    // creates an internal hole. A power-of-two aperture keeps one aligned slot
+    // available for that allocation order while preserving the 64 MiB default.
+    let required_size = if page_aligned_size > PCI_MEMORY_APERTURE_SIZE {
+        page_aligned_size
+            .checked_next_power_of_two()
+            .ok_or_else(|| DeviceManagerError::InvalidConfig {
+                operation: "size AArch64 PCI memory aperture",
+                detail: format!("power-of-two typed BAR footprint for host {host} overflows u64"),
+            })?
+    } else {
+        PCI_MEMORY_APERTURE_SIZE
+    };
+    Ok((required_size, required_alignment))
+}
+
 struct Aarch64PciHostModel {
     host_id: DeviceNodeId,
+    memory_size: u64,
+    memory_alignment: u64,
 }
 
 impl DeviceModel for Aarch64PciHostModel {
@@ -51,8 +151,8 @@ impl DeviceModel for Aarch64PciHostModel {
             )?
             .with_mmio(
                 ResourceSlot::new(MEMORY_SLOT)?,
-                PCI_MEMORY_APERTURE_SIZE,
-                PCI_MEMORY_APERTURE_SIZE,
+                self.memory_size,
+                self.memory_alignment,
                 ResourceRequest::Auto,
             )
     }
@@ -179,7 +279,8 @@ impl Aarch64PciPlan {
             || host.compatible.as_slice() != ["pci-host-ecam-generic"]
             || !host.interrupts.is_empty()
             || !host.properties.is_empty()
-            || memory.1 != PCI_MEMORY_APERTURE_SIZE
+            || memory.1 < PCI_MEMORY_APERTURE_SIZE
+            || !memory.1.is_multiple_of(PCI_RESOURCE_PAGE_SIZE)
             || topology.memory_aperture() != &(memory.0..memory.0 + memory.1)
         {
             return Err(AxVmError::invalid_config(
@@ -201,7 +302,7 @@ mod tests {
         Device, DeviceAccess, DeviceContext, DeviceError, DeviceResult, InterruptControllerId,
         ItsId, LpiId, MsiDeviceId, MsiEventId, Resource,
     };
-    use axvm_types::GuestPhysAddr;
+    use axvm_types::{AddressSpacePolicy, GuestPhysAddr};
 
     use super::*;
     use crate::{
@@ -216,6 +317,9 @@ mod tests {
     struct TestMsiEndpointModel {
         device: u16,
         its: ItsId,
+    }
+    struct TestLargeEndpointModel {
+        bar2_size: u64,
     }
     struct TestFunction;
 
@@ -283,6 +387,35 @@ mod tests {
             DeviceRequirements::new()
                 .with_pci_function(function)?
                 .with_msi(ResourceSlot::new("msi")?, msi)
+        }
+
+        fn firmware(&self) -> DeviceFirmwareSpec {
+            DeviceFirmwareSpec::None
+        }
+
+        fn build(
+            &self,
+            _context: &mut DeviceBuildContext<'_>,
+        ) -> DeviceManagerResult<DeviceBundle> {
+            let mut bundle = DeviceBundle::new();
+            bundle.add_pci_function(Arc::new(TestFunction))?;
+            Ok(bundle)
+        }
+    }
+
+    impl DeviceModel for TestLargeEndpointModel {
+        fn requirements(&self) -> DeviceManagerResult<DeviceRequirements> {
+            let register = PciMemoryBar::new(PciBarIndex::new(0)?, 0x1000)?;
+            let msix = PciMemoryBar::new(PciBarIndex::new(1)?, 0x4000)?;
+            let shared = PciMemoryBar::new(PciBarIndex::new(2)?, self.bar2_size)?.prefetchable();
+            let function = PciFunctionRequirement::new(
+                host_key(),
+                PciEndpointIdentity::new(0x1234, 0x5678, PciClass::new(0xff, 0, 0)),
+            )
+            .with_bar(register)?
+            .with_bar(msix)?
+            .with_bar(shared)?;
+            DeviceRequirements::new().with_pci_function(function)
         }
 
         fn firmware(&self) -> DeviceFirmwareSpec {
@@ -458,6 +591,36 @@ mod tests {
         .unwrap()
     }
 
+    fn sized_pci_device_plan(
+        bar2_size: u64,
+        inherited_reserved: &[(usize, usize)],
+    ) -> VmDevicePlan {
+        let config = config(true);
+        let controller = DeviceNodeId::new("vgic").unwrap();
+        let nodes = std::vec![
+            DeviceNodeSpec::firmware_only(controller.clone()),
+            DeviceNodeSpec::virtual_device(
+                DeviceNodeId::new("large-endpoint").unwrap(),
+                Arc::new(TestLargeEndpointModel { bar2_size }),
+            ),
+        ];
+        let pools = super::super::resource_pools::create_auto_mmio_pools().unwrap();
+        let provider_controller = controller.clone();
+        let inherited_reserved = inherited_reserved.to_vec();
+        VmDevicePlan::with_sized_optional_pci_host_for_vm(
+            &config,
+            nodes,
+            &[],
+            pools,
+            host_key(),
+            move |requests| {
+                provider_for_requests(&provider_controller, requests, &inherited_reserved)
+            },
+            super::super::resource_pools::PCI_AUTO_MMIO_SEARCH_EXTENSION.clone(),
+        )
+        .unwrap()
+    }
+
     fn two_its_profile() -> crate::machine::GuestGicProfile {
         use crate::machine::{
             GuestGicCpuRegion, GuestGicProfile, GuestGicRedistributorProfile, GuestItsProfile,
@@ -525,6 +688,81 @@ mod tests {
                 .unwrap();
         }
         runtime.finish(graph.resource_plan()).unwrap();
+    }
+
+    #[test]
+    fn typed_bar_inventory_sizes_large_pci_apertures_below_four_gib() {
+        for (bar2_size, expected_size) in [
+            (0x0800_0000u64, 0x1000_0000u64),
+            (0x1000_0000u64, 0x2000_0000u64),
+        ] {
+            let devices = sized_pci_device_plan(bar2_size, &[]);
+            let graph = devices.graph();
+            let topology = graph.pci_topology(&host_key()).unwrap();
+            let aperture = topology.memory_aperture();
+            assert_eq!(aperture.start, 0x1000_0000);
+            assert_eq!(aperture.end - aperture.start, expected_size);
+            assert_eq!(aperture.end, 0x1000_0000 + expected_size);
+            assert!(aperture.end <= 1u64 << 32);
+
+            let function = topology
+                .function(&DeviceNodeId::new("large-endpoint").unwrap())
+                .unwrap();
+            let shared = function.bar(PciBarIndex::new(2).unwrap()).unwrap();
+            assert_eq!(shared.address(), aperture.start);
+            assert_eq!(shared.size(), bar2_size);
+            for index in 0..2 {
+                let bar = function.bar(PciBarIndex::new(index).unwrap()).unwrap();
+                assert!(bar.address() >= aperture.start);
+                assert!(bar.address() + bar.size() <= aperture.end);
+            }
+
+            let resolved = resolve_plan(&config(true), graph).unwrap().unwrap();
+            assert_eq!(resolved.firmware().memory_size(), expected_size);
+        }
+    }
+
+    #[test]
+    fn expanded_pci_aperture_skips_inherited_reserved_window() {
+        const BAR2_SIZE: u64 = 0x1000_0000;
+        let inherited_reserved = [(0x1000_0000usize, 0x2f00_0000usize)];
+        let devices = sized_pci_device_plan(BAR2_SIZE, &inherited_reserved);
+        let graph = devices.graph();
+        let topology = graph.pci_topology(&host_key()).unwrap();
+        let aperture = topology.memory_aperture();
+
+        assert_eq!(aperture.start, 0x4000_0000);
+        assert_eq!(aperture.end, 0x6000_0000);
+        assert!(
+            aperture.end <= inherited_reserved[0].0
+                || inherited_reserved[0].0 + inherited_reserved[0].1 <= aperture.start
+        );
+        let function = topology
+            .function(&DeviceNodeId::new("large-endpoint").unwrap())
+            .unwrap();
+        let bar2_address = function
+            .bar(PciBarIndex::new(2).unwrap())
+            .unwrap()
+            .address();
+        assert_eq!(bar2_address, 0x4000_0000);
+
+        let mut planner =
+            crate::layout::GuestRegionPlanner::new(AddressSpacePolicy::Virtualized, 0, 1 << 40)
+                .unwrap();
+        planner
+            .reserve(
+                inherited_reserved[0].0,
+                inherited_reserved[0].1,
+                crate::layout::VmRegionKind::Reserved,
+            )
+            .unwrap();
+        planner
+            .reserve(
+                usize::try_from(bar2_address).unwrap(),
+                0x1000,
+                crate::layout::VmRegionKind::Reserved,
+            )
+            .unwrap();
     }
 
     #[test]

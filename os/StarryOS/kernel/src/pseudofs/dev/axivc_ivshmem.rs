@@ -6,6 +6,11 @@
 //! boundary for the legacy manager path: malformed, duplicate or unavailable
 //! attachments never fall back to HVC.
 //!
+//! Multi-peer profiles expose one `/dev/axivc-peerN` node per logical peer.
+//! Every open node owns one lane in the local output and maps the reciprocal
+//! lane from its target's output read-only. All nodes share one BAR mapping,
+//! state table, and MSI-X handler.
+//!
 //! The ivshmem backend rejects cache-maintenance ioctls with `ENOTTY`.
 //! Userspace may map only the payload area after the page-aligned Message V1
 //! region: the local owner output is writable and the peer output is read-only.
@@ -24,8 +29,10 @@ use ax_hal::mem::PhysAddr;
 use axfs_ng_vfs::{VfsError, VfsResult};
 #[cfg(feature = "axivc-ivshmem")]
 use axivc::{
-    IVC_SLOT_FRAGMENT_CAPACITY, IvcMessageError, IvcMessageReceiver, IvcMessageSender,
-    IvshmemMessagePort, IvshmemSessionState,
+    IVC_SLOT_FRAGMENT_CAPACITY, IVSHMEM_LANE_MAX_PEERS, IVSHMEM_LANE_PAYLOAD_OFFSET,
+    IVSHMEM_PCI_FEATURE_MESSAGE_LANES, IvcMessageError, IvcMessageReceiver, IvcMessageSender,
+    IvshmemFeatures, IvshmemLaneLayout, IvshmemMessagePort, IvshmemPayloadDescriptor,
+    IvshmemPayloadError, IvshmemSessionState,
 };
 #[cfg(feature = "axivc-ivshmem")]
 use axpoll::IoEvents;
@@ -46,11 +53,7 @@ const STATE_TABLE_SIZE: usize = PAGE_SIZE;
 #[cfg(feature = "axivc-ivshmem")]
 const MESSAGE_REGION_SIZE: usize = 0x2100;
 #[cfg(feature = "axivc-ivshmem")]
-const PAYLOAD_OFFSET: usize = 0x3000;
-#[cfg(feature = "axivc-ivshmem")]
-const PEER_EPOCH_BASE: usize = 0x100;
-#[cfg(feature = "axivc-ivshmem")]
-const PEER_EPOCH_STRIDE: usize = size_of::<u64>();
+const PAYLOAD_OFFSET: usize = IVSHMEM_LANE_PAYLOAD_OFFSET;
 /// Read-only peer-payload selector returned by `IVC_PAYLOAD_INFO`; it is an
 /// mmap namespace value, not an address inside BAR2.
 #[cfg(feature = "axivc-ivshmem")]
@@ -60,7 +63,9 @@ const _: () = assert!(MESSAGE_REGION_SIZE <= PAYLOAD_OFFSET);
 #[cfg(feature = "axivc-ivshmem")]
 const MIN_SHARED_SIZE: usize = 0x1_0000;
 #[cfg(feature = "axivc-ivshmem")]
-const MAX_SHARED_SIZE: usize = 0x0200_0000;
+const LEGACY_MAX_SHARED_SIZE: usize = 0x0200_0000;
+#[cfg(feature = "axivc-ivshmem")]
+const EXTENDED_MAX_SHARED_SIZE: usize = 0x1000_0000;
 #[cfg(feature = "axivc-ivshmem")]
 const REQUIRED_PEERS: u32 = 2;
 #[cfg(feature = "axivc-ivshmem")]
@@ -275,8 +280,8 @@ impl MappedRegion {
         self.write_u32(INTERRUPT_CONTROL_OFFSET, 0)
     }
 
-    fn ring_peer(&self, target: u32, vector: u16) -> VfsResult<()> {
-        if target >= REQUIRED_PEERS {
+    fn ring_peer(&self, max_peers: u32, target: u32, vector: u16) -> VfsResult<()> {
+        if target >= max_peers {
             return Err(VfsError::InvalidInput);
         }
         // Publish all prior shared-memory writes before the device observes the
@@ -292,13 +297,18 @@ impl MappedRegion {
 /// selected by the PCI transport capability because it is CPU-owned shared RAM
 /// consumed through the Message V1 atomics. Explicit teardown rewrites only the
 /// local output section; the peer output section is never writable by this
-/// endpoint.
+/// endpoint. The kernel mapping remains installed for the registry lifetime;
+/// userspace payload mappings retain this attachment through `AutoPayloadLease`.
 #[cfg(feature = "axivc-ivshmem")]
 pub(super) struct IvshmemAttachment {
     peer_id: u32,
+    max_peers: u32,
     common_size: usize,
     output_size: usize,
     bar2_policy: IvshmemBar2Policy,
+    transport_features: u32,
+    state_epoch_offset: usize,
+    state_epoch_stride: usize,
     registers: MappedRegion,
     shared: MappedRegion,
     endpoint: Mutex<IvshmemPciEndpoint>,
@@ -325,15 +335,11 @@ impl IvshmemAttachment {
         let register_range = endpoint.registers();
         let shared_range = endpoint.shared();
         let bar2_policy = endpoint.bar2_policy();
+        let transport_features = endpoint.transport_features();
+        let state_epoch_offset = endpoint.state_epoch_offset();
+        let state_epoch_stride = endpoint.state_epoch_stride();
         let registers = MappedRegion::device(register_range)?;
-        let shared = MappedRegion::shared(shared_range, bar2_policy)?;
         if registers.len < OUTPUT_SIZE_OFFSET + size_of::<u32>() {
-            return Err(VfsError::InvalidInput);
-        }
-        if !shared.len.is_multiple_of(PAGE_SIZE)
-            || !(MIN_SHARED_SIZE..=MAX_SHARED_SIZE).contains(&shared.len)
-            || shared.len < STATE_TABLE_SIZE
-        {
             return Err(VfsError::InvalidInput);
         }
 
@@ -343,38 +349,78 @@ impl IvshmemAttachment {
             .map_err(|_| VfsError::InvalidInput)?;
         let output_size = usize::try_from(registers.read_u32(OUTPUT_SIZE_OFFSET)?)
             .map_err(|_| VfsError::InvalidInput)?;
-        let common_size_valid = common_size.is_multiple_of(PAGE_SIZE)
-            && match bar2_policy {
-                IvshmemBar2Policy::NormalNonCacheable => true,
-                IvshmemBar2Policy::NormalWriteBackInnerShareable => common_size == 0,
-            };
-        if max_peers != REQUIRED_PEERS
-            || peer_id >= REQUIRED_PEERS
-            || !common_size_valid
+        let message_lanes = transport_features & IVSHMEM_PCI_FEATURE_MESSAGE_LANES != 0;
+        let pair_profile = max_peers == REQUIRED_PEERS && !message_lanes;
+        let multi_profile =
+            matches!(max_peers, 3..=IVSHMEM_LANE_MAX_PEERS) && common_size == 0 && message_lanes;
+        let profile_valid = match bar2_policy {
+            IvshmemBar2Policy::NormalNonCacheable => pair_profile || multi_profile,
+            IvshmemBar2Policy::NormalWriteBackInnerShareable => {
+                (pair_profile || multi_profile) && common_size == 0
+            }
+        };
+        if !profile_valid
+            || peer_id >= max_peers
+            || !common_size.is_multiple_of(PAGE_SIZE)
             || output_size == 0
             || !output_size.is_multiple_of(PAGE_SIZE)
             || output_size < PAYLOAD_OFFSET + PAGE_SIZE
         {
             return Err(VfsError::InvalidInput);
         }
-        let output0 = STATE_TABLE_SIZE
-            .checked_add(common_size)
+        let max_shared_size = if multi_profile {
+            EXTENDED_MAX_SHARED_SIZE
+        } else {
+            LEGACY_MAX_SHARED_SIZE
+        };
+        let shared_len = shared_range
+            .end
+            .checked_sub(shared_range.start)
             .ok_or(VfsError::InvalidInput)?;
-        let output0_end = output0
-            .checked_add(output_size)
+        if !shared_len.is_multiple_of(PAGE_SIZE)
+            || !(MIN_SHARED_SIZE..=max_shared_size).contains(&shared_len)
+            || shared_len < STATE_TABLE_SIZE
+        {
+            return Err(VfsError::InvalidInput);
+        }
+        if multi_profile {
+            IvshmemLaneLayout::new(max_peers, output_size).map_err(|_| VfsError::InvalidInput)?;
+        }
+        let epoch_end = state_epoch_offset
+            .checked_add(
+                usize::try_from(max_peers)
+                    .map_err(|_| VfsError::InvalidInput)?
+                    .checked_mul(state_epoch_stride)
+                    .ok_or(VfsError::InvalidInput)?,
+            )
             .ok_or(VfsError::InvalidInput)?;
-        let output1_end = output0_end
-            .checked_add(output_size)
-            .ok_or(VfsError::InvalidInput)?;
-        if output1_end > shared.len {
+        if epoch_end > STATE_TABLE_SIZE {
             return Err(VfsError::InvalidInput);
         }
 
+        let outputs_size = output_size
+            .checked_mul(usize::try_from(max_peers).map_err(|_| VfsError::InvalidInput)?)
+            .ok_or(VfsError::InvalidInput)?;
+        let output0 = STATE_TABLE_SIZE
+            .checked_add(common_size)
+            .ok_or(VfsError::InvalidInput)?;
+        let outputs_end = output0
+            .checked_add(outputs_size)
+            .ok_or(VfsError::InvalidInput)?;
+        if outputs_end > shared_len {
+            return Err(VfsError::InvalidInput);
+        }
+        let shared = MappedRegion::shared(shared_range, bar2_policy)?;
+
         Ok(Self {
             peer_id,
+            max_peers,
             common_size,
             output_size,
             bar2_policy,
+            transport_features,
+            state_epoch_offset,
+            state_epoch_stride,
             registers,
             shared,
             endpoint: Mutex::new(endpoint),
@@ -382,11 +428,29 @@ impl IvshmemAttachment {
     }
 
     pub(super) const fn role_matches(&self, publisher: bool) -> bool {
-        self.peer_id == if publisher { 0 } else { 1 }
+        self.max_peers == REQUIRED_PEERS && self.peer_id == if publisher { 0 } else { 1 }
+    }
+
+    pub(super) const fn peer_id(&self) -> u32 {
+        self.peer_id
+    }
+
+    pub(super) const fn max_peers(&self) -> u32 {
+        self.max_peers
+    }
+
+    pub(super) const fn is_multi_peer(&self) -> bool {
+        matches!(self.max_peers, 3..=IVSHMEM_LANE_MAX_PEERS)
+            && self.common_size == 0
+            && self.transport_features & IVSHMEM_PCI_FEATURE_MESSAGE_LANES != 0
     }
 
     pub(super) const fn bar2_policy(&self) -> IvshmemBar2Policy {
         self.bar2_policy
+    }
+
+    pub(super) fn supports_payload_descriptor(&self) -> bool {
+        self.is_multi_peer() && self.payload_capacity() != 0
     }
 
     pub(super) fn irq_binding(&self) -> VfsResult<ax_driver::BindingIrq> {
@@ -418,7 +482,7 @@ impl IvshmemAttachment {
     }
 
     fn output_offset(&self, peer: u32) -> VfsResult<usize> {
-        if peer >= REQUIRED_PEERS {
+        if peer >= self.max_peers {
             return Err(VfsError::InvalidInput);
         }
         let peer = usize::try_from(peer).map_err(|_| VfsError::InvalidInput)?;
@@ -445,17 +509,31 @@ impl IvshmemAttachment {
     }
 
     pub(super) fn payload_capacity(&self) -> usize {
-        self.output_size - PAYLOAD_OFFSET
+        if self.is_multi_peer() {
+            let target = if self.peer_id == 0 { 1 } else { 0 };
+            IvshmemLaneLayout::new(self.max_peers, self.output_size)
+                .and_then(|layout| layout.payload_range(self.peer_id, target))
+                .map(|range| range.len())
+                .unwrap_or(0)
+        } else {
+            self.output_size - PAYLOAD_OFFSET
+        }
     }
 
-    pub(super) fn payload_range(&self, peer: bool) -> VfsResult<Range<usize>> {
-        let peer_id = if peer { self.peer_id ^ 1 } else { self.peer_id };
-        let output = self.output_phys_address(peer_id)?;
+    pub(super) fn payload_range_to(&self, owner: u32, target: u32) -> VfsResult<Range<usize>> {
+        let output = self.output_phys_address(owner)?;
+        let lane_payload = if self.is_multi_peer() {
+            IvshmemLaneLayout::new(self.max_peers, self.output_size)
+                .and_then(|layout| layout.payload_range(owner, target))
+                .map_err(|_| VfsError::InvalidInput)?
+        } else {
+            PAYLOAD_OFFSET..self.output_size
+        };
         let start = output
-            .checked_add(PAYLOAD_OFFSET)
+            .checked_add(lane_payload.start)
             .ok_or(VfsError::InvalidInput)?;
         let end = output
-            .checked_add(self.output_size)
+            .checked_add(lane_payload.end)
             .ok_or(VfsError::InvalidInput)?;
         if end > self.shared.physical_base.saturating_add(self.shared.len) {
             return Err(VfsError::InvalidInput);
@@ -463,45 +541,77 @@ impl IvshmemAttachment {
         Ok(start..end)
     }
 
-    pub(super) fn peer_epoch(&self) -> VfsResult<u64> {
-        let peer = usize::try_from(self.peer_id ^ 1).map_err(|_| VfsError::InvalidInput)?;
-        let offset = PEER_EPOCH_BASE
+    pub(super) fn peer_epoch(&self) -> VfsResult<Option<u64>> {
+        self.target_epoch(self.peer_id ^ 1)
+    }
+
+    pub(super) fn target_epoch(&self, target: u32) -> VfsResult<Option<u64>> {
+        if target >= self.max_peers {
+            return Err(VfsError::InvalidInput);
+        }
+        let peer = usize::try_from(target).map_err(|_| VfsError::InvalidInput)?;
+        let offset = self
+            .state_epoch_offset
             .checked_add(
-                peer.checked_mul(PEER_EPOCH_STRIDE)
+                peer.checked_mul(self.state_epoch_stride)
                     .ok_or(VfsError::InvalidInput)?,
             )
             .ok_or(VfsError::InvalidInput)?;
         let epoch = self.shared.read_u64_acquire(offset)?;
-        if epoch == 0 {
-            return Err(VfsError::NoSuchDevice);
-        }
-        Ok(epoch)
+        Ok((epoch != 0).then_some(epoch))
     }
 
-    fn ring_peer(&self) -> VfsResult<()> {
-        let peer = self.peer_id ^ 1;
-        self.registers.ring_peer(peer, 0)
+    fn ring_peer(&self, target: u32) -> VfsResult<()> {
+        self.registers.ring_peer(self.max_peers, target, 0)
     }
 
-    fn open_port(&self, publisher: bool) -> VfsResult<IvshmemMessagePort<'static>> {
-        if !self.role_matches(publisher) {
+    fn open_port(&self, target: u32) -> VfsResult<IvshmemMessagePort<'static>> {
+        if target >= self.max_peers || target == self.peer_id {
             return Err(VfsError::InvalidInput);
         }
         let local_peer = self.peer_id;
-        let peer = local_peer ^ 1;
-        let local = self.output_address(local_peer)?;
-        let peer = self.output_address(peer)?;
+        let (local_lane, peer_lane) = if self.is_multi_peer() {
+            let layout = IvshmemLaneLayout::new(self.max_peers, self.output_size)
+                .map_err(|_| VfsError::InvalidInput)?;
+            (
+                layout
+                    .lane_range(local_peer, target)
+                    .map_err(|_| VfsError::InvalidInput)?,
+                layout
+                    .lane_range(target, local_peer)
+                    .map_err(|_| VfsError::InvalidInput)?,
+            )
+        } else {
+            (0..self.output_size, 0..self.output_size)
+        };
+        let local = self
+            .output_address(local_peer)?
+            .checked_add(local_lane.start)
+            .ok_or(VfsError::InvalidInput)?;
+        let peer = self
+            .output_address(target)?
+            .checked_add(peer_lane.start)
+            .ok_or(VfsError::InvalidInput)?;
+        let requested_features = if self.supports_payload_descriptor()
+            && local_lane.len() > PAYLOAD_OFFSET
+            && peer_lane.len() > PAYLOAD_OFFSET
+        {
+            IvshmemFeatures::PAYLOAD_DESCRIPTOR
+        } else {
+            IvshmemFeatures::NONE
+        };
         // SAFETY: both page-aligned output ranges were checked against the
         // live BAR2 mapping selected by the transport capability, local
         // protocol ownership is serialized by the session mutex, and the peer
         // range is passed read-only. The kernel mapping is never unmapped while
         // the registry exists, satisfying the port's lifetime requirement.
         unsafe {
-            IvshmemMessagePort::attach(
+            IvshmemMessagePort::attach_with_features(
                 local as *mut u8,
-                self.output_size,
+                local_lane.len(),
                 peer as *const u8,
-                self.output_size,
+                peer_lane.len(),
+                requested_features,
             )
         }
         .map_err(|error| {
@@ -555,11 +665,12 @@ struct ReadOutcome {
     frame: [u8; APP_PAYLOAD_LIMIT],
 }
 
-/// One role's Message V1 state, serialized by the registry state mutex.
+/// One peer lane's Message V1 state, serialized by the registry state mutex.
 #[cfg(feature = "axivc-ivshmem")]
 pub(super) struct IvshmemChannelState {
     attachment: Arc<IvshmemAttachment>,
-    peer_epoch: u64,
+    target_peer: u32,
+    peer_epoch: Option<u64>,
     port: Option<IvshmemMessagePort<'static>>,
     endpoints: Option<(IvcMessageSender<'static>, IvcMessageReceiver<'static>)>,
     previous_session: Option<IvshmemSessionState>,
@@ -568,17 +679,18 @@ pub(super) struct IvshmemChannelState {
 
 #[cfg(feature = "axivc-ivshmem")]
 impl IvshmemChannelState {
-    pub(super) fn attach(attachment: Arc<IvshmemAttachment>, publisher: bool) -> VfsResult<Self> {
-        let peer_epoch = attachment.peer_epoch()?;
-        Self::attach_with_epoch(attachment, publisher, peer_epoch)
+    pub(super) fn attach_pair(attachment: Arc<IvshmemAttachment>) -> VfsResult<Self> {
+        let target = attachment.peer_id() ^ 1;
+        let peer_epoch = attachment.peer_epoch()?.ok_or(VfsError::NoSuchDevice)?;
+        Self::attach_with_epoch(attachment, target, Some(peer_epoch))
     }
 
     pub(super) fn attach_with_epoch(
         attachment: Arc<IvshmemAttachment>,
-        publisher: bool,
-        peer_epoch: u64,
+        target_peer: u32,
+        peer_epoch: Option<u64>,
     ) -> VfsResult<Self> {
-        let mut port = attachment.open_port(publisher)?;
+        let mut port = attachment.open_port(target_peer)?;
         // SAFETY: the session mutex makes this the sole initializer of the
         // local output section for this generation, and no old endpoint from
         // this role remains live.
@@ -588,6 +700,7 @@ impl IvshmemChannelState {
         })?;
         let mut state = Self {
             attachment,
+            target_peer,
             peer_epoch,
             port: Some(port),
             endpoints: None,
@@ -601,22 +714,165 @@ impl IvshmemChannelState {
         Ok(state)
     }
 
+    pub(super) const fn target_peer(&self) -> u32 {
+        self.target_peer
+    }
+
+    fn payload_ready(&mut self) -> VfsResult<()> {
+        let advance = self.advance();
+        if advance.lost {
+            return Err(VfsError::Io);
+        }
+        if !advance.ready {
+            return Err(VfsError::WouldBlock);
+        }
+        Ok(())
+    }
+
+    fn finish_payload<T>(&mut self, result: Result<T, IvshmemPayloadError>) -> VfsResult<T> {
+        match result {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                let failure = payload_error(error);
+                self.failed |= failure.fatal;
+                Err(failure.error)
+            }
+        }
+    }
+
+    fn finish_peer_payload<T>(&mut self, result: Result<T, IvshmemPayloadError>) -> VfsResult<T> {
+        match result {
+            Err(IvshmemPayloadError::Descriptor(_)) => {
+                self.failed = true;
+                Err(VfsError::Io)
+            }
+            result => self.finish_payload(result),
+        }
+    }
+
+    pub(super) fn payload_tx_check(&mut self, offset: u32, len: u32) -> VfsResult<()> {
+        self.payload_ready()?;
+        let result = (|| {
+            let port = self
+                .port
+                .as_mut()
+                .ok_or(IvshmemPayloadError::SessionChanged)?;
+            let payload = port.open_payload_session()?;
+            let descriptor = IvshmemPayloadDescriptor::new(offset, len)?;
+            descriptor.validate_in_window(payload.available_len())?;
+            payload.has_send_credit(port)
+        })();
+        if self.finish_payload(result)? {
+            Ok(())
+        } else {
+            Err(VfsError::WouldBlock)
+        }
+    }
+
+    pub(super) fn payload_tx_commit(&mut self, offset: u32, len: u32) -> VfsResult<u32> {
+        self.payload_ready()?;
+        let result = (|| {
+            let port = self
+                .port
+                .as_mut()
+                .ok_or(IvshmemPayloadError::SessionChanged)?;
+            let payload = port.open_payload_session()?;
+            let metadata = payload.publish_payload(port, offset, len)?.commit()?;
+            Ok(metadata.sequence())
+        })();
+        let sequence = self.finish_payload(result)?;
+        if let Err(error) = self.attachment.ring_peer(self.target_peer) {
+            self.failed = true;
+            return Err(error);
+        }
+        if !self.epoch_valid() {
+            return Err(VfsError::Io);
+        }
+        Ok(sequence)
+    }
+
+    pub(super) fn payload_rx_poll(&mut self) -> VfsResult<Option<(u32, u32, u32)>> {
+        self.payload_ready()?;
+        let result = (|| {
+            let port = self
+                .port
+                .as_mut()
+                .ok_or(IvshmemPayloadError::SessionChanged)?;
+            let payload = port.open_payload_session()?;
+            let Some(view) = payload.poll_payload(port)? else {
+                return Ok(None);
+            };
+            let metadata = view.metadata();
+            let descriptor = metadata.descriptor();
+            Ok(Some((
+                descriptor.offset(),
+                descriptor.len(),
+                metadata.sequence(),
+            )))
+        })();
+        self.finish_peer_payload(result)
+    }
+
+    pub(super) fn payload_rx_release(
+        &mut self,
+        offset: u32,
+        len: u32,
+        sequence: u32,
+    ) -> VfsResult<()> {
+        self.payload_ready()?;
+        let result = (|| {
+            let port = self
+                .port
+                .as_mut()
+                .ok_or(IvshmemPayloadError::SessionChanged)?;
+            let payload = port.open_payload_session()?;
+            let view = payload
+                .poll_payload(port)?
+                .ok_or(IvshmemPayloadError::SessionChanged)?;
+            let metadata = view.metadata();
+            let descriptor = metadata.descriptor();
+            if metadata.sequence() != sequence
+                || descriptor.offset() != offset
+                || descriptor.len() != len
+            {
+                return Err(IvshmemPayloadError::StaleToken);
+            }
+            payload.release_payload(port, view)
+        })();
+        self.finish_peer_payload(result)?;
+        if let Err(error) = self.attachment.ring_peer(self.target_peer) {
+            self.failed = true;
+            return Err(error);
+        }
+        if !self.epoch_valid() {
+            return Err(VfsError::Io);
+        }
+        Ok(())
+    }
+
     pub(super) fn epoch_valid(&mut self) -> bool {
         if self.failed {
             return false;
         }
-        match self.attachment.peer_epoch() {
-            Ok(epoch) if epoch == self.peer_epoch => true,
-            Ok(epoch) => {
-                warn!(
-                    "axivc: ivshmem peer epoch changed from {:#x} to {:#x}; ending session",
-                    self.peer_epoch, epoch
-                );
+        match (
+            self.peer_epoch,
+            self.attachment.target_epoch(self.target_peer),
+        ) {
+            (_, Err(error)) => {
+                warn!("axivc: ivshmem peer epoch became unavailable: {error:?}");
                 self.failed = true;
                 false
             }
-            Err(error) => {
-                warn!("axivc: ivshmem peer epoch became unavailable: {error:?}");
+            (None, Ok(epoch)) => {
+                self.peer_epoch = epoch;
+                true
+            }
+            (Some(expected), Ok(epoch)) if Some(expected) == epoch => true,
+            (Some(expected), Ok(epoch)) => {
+                warn!(
+                    "axivc: ivshmem peer epoch changed from {expected:#x} to {epoch:?}; ending \
+                     session"
+                );
                 self.failed = true;
                 false
             }
@@ -667,7 +923,7 @@ impl IvshmemChannelState {
             return Err(VfsError::Io);
         }
         if progress.published_slots() != 0
-            && let Err(error) = self.attachment.ring_peer()
+            && let Err(error) = self.attachment.ring_peer(self.target_peer)
         {
             self.failed = true;
             return Err(error);
@@ -757,7 +1013,7 @@ impl IvshmemChannelState {
         }
         output[..len].copy_from_slice(&frame[..len]);
         if consumed_slots != 0
-            && let Err(error) = self.attachment.ring_peer()
+            && let Err(error) = self.attachment.ring_peer(self.target_peer)
         {
             self.failed = true;
             return Err(error);
@@ -819,7 +1075,7 @@ impl IvshmemChannelState {
         // same local output. Peer endpoints can remain live and observe this
         // invalidation through their read-only owner-side atomic loads.
         unsafe { port.invalidate_session() };
-        let result = self.attachment.ring_peer();
+        let result = self.attachment.ring_peer(self.target_peer);
         if let Err(error) = &result {
             warn!("axivc: failed to invalidate ivshmem session during teardown: {error:?}");
         }
@@ -873,7 +1129,7 @@ impl IvshmemChannelState {
             };
             let progressed = self.previous_session != Some(state);
             self.previous_session = Some(state);
-            if progressed && let Err(error) = self.attachment.ring_peer() {
+            if progressed && let Err(error) = self.attachment.ring_peer(self.target_peer) {
                 warn!("axivc: failed to ring peer after session refresh: {error:?}");
                 self.failed = true;
                 return IvshmemAdvance {
@@ -920,7 +1176,7 @@ impl IvshmemChannelState {
                     };
                     self.endpoints = Some(endpoints);
                 }
-                if progressed && let Err(error) = self.attachment.ring_peer() {
+                if progressed && let Err(error) = self.attachment.ring_peer(self.target_peer) {
                     warn!("axivc: failed to ring peer after handshake: {error:?}");
                     self.failed = true;
                     return IvshmemAdvance {
@@ -941,7 +1197,7 @@ impl IvshmemChannelState {
             ) => {
                 let progressed = self.previous_session != Some(state);
                 self.previous_session = Some(state);
-                if progressed && let Err(error) = self.attachment.ring_peer() {
+                if progressed && let Err(error) = self.attachment.ring_peer(self.target_peer) {
                     warn!("axivc: failed to ring peer during handshake: {error:?}");
                     self.failed = true;
                     return IvshmemAdvance {
@@ -986,6 +1242,20 @@ fn message_error(error: IvcMessageError) -> IoFailure {
             warn!("axivc: ivshmem Message V1 error: {error:?}");
             IoFailure::fatal(VfsError::Io)
         }
+    }
+}
+
+#[cfg(feature = "axivc-ivshmem")]
+fn payload_error(error: IvshmemPayloadError) -> IoFailure {
+    match error {
+        IvshmemPayloadError::Busy { .. } | IvshmemPayloadError::NotReady { .. } => {
+            IoFailure::transient(VfsError::WouldBlock)
+        }
+        IvshmemPayloadError::FeatureNotNegotiated | IvshmemPayloadError::WindowTooSmall { .. } => {
+            IoFailure::transient(VfsError::OperationNotSupported)
+        }
+        IvshmemPayloadError::Descriptor(_) => IoFailure::transient(VfsError::InvalidInput),
+        _ => IoFailure::fatal(VfsError::Io),
     }
 }
 

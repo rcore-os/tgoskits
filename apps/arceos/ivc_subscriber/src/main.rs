@@ -52,7 +52,7 @@ mod subscriber {
     }
 
     fn run_inner() -> Result<(), String> {
-        let mut device = IvcDevice::open(IvcPeerRole::Subscriber).map_err(stringify)?;
+        let device = IvcDevice::open(IvcPeerRole::Subscriber).map_err(stringify)?;
         let device_info = device.info();
         println!(
             "ivc subscriber backend=ivshmem-pci peer={} max_peers={} event_mode=event-status-poll \
@@ -137,7 +137,7 @@ mod subscriber {
     }
 
     fn run_message_smoke() -> Result<(), String> {
-        let mut device = IvcDevice::discover().map_err(stringify)?;
+        let device = IvcDevice::discover().map_err(stringify)?;
         let info = device.info();
         println!(
             "ivc message smoke start backend=ivshmem-pci role={} peer={} max_peers={}",
@@ -146,7 +146,7 @@ mod subscriber {
             info.max_peers()
         );
 
-        let mut session = ivc_open(&mut device).map_err(stringify)?;
+        let mut session = ivc_open(&device).map_err(stringify)?;
         if !matches!(
             ivc_send(&mut session, &[], 0),
             Err(IvcError::InvalidArgument { .. })

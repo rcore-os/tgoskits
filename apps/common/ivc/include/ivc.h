@@ -32,9 +32,12 @@ struct ivc;
 /*
  * Open the application's provisioned IVC endpoint.
  *
- * A device implementation that supports only one session may return -EBUSY
- * while another session is active. Open does not wait for the peer; send and
- * receive establish the session within their own timeout.
+ * This compatibility entry point selects the sole peer in a two-peer profile.
+ * A profile that exposes multiple logical peers returns -EDESTADDRREQ; use
+ * ivc_open_peer() for those profiles. A device implementation that supports
+ * only one session may return -EBUSY while another session is active. Open
+ * does not wait for the peer; send and receive establish the session within
+ * their own timeout.
  *
  * All calls on a live connection, including close, must be serialized by the
  * caller. Functions are not reentrant on the same connection.
@@ -44,6 +47,36 @@ struct ivc;
  * @return 0 on success, or a negative errno value on failure.
  */
 int ivc_open(struct ivc **out);
+
+/*
+ * Open one logical peer lane.
+ *
+ * peer_id is an addressable slot index in the provisioned profile, not a
+ * per-handle ordinal. The local slot and IDs outside the profile return
+ * -EINVAL. A profile without peer-addressable lanes returns -EOPNOTSUPP, and
+ * an already-open lane returns -EBUSY. The peer need not be online; send and
+ * receive establish the session within their own timeout.
+ *
+ * out follows the same NULL and failure-clearing contract as ivc_open().
+ *
+ * @return 0 on success, or a negative errno value on failure.
+ */
+int ivc_open_peer(uint16_t peer_id, struct ivc **out);
+
+/*
+ * List the logical peer slots addressable from this endpoint.
+ *
+ * The return value is the total number of logical slots excluding the local
+ * slot. Slots may be offline and are still counted. If peers is NULL and cap
+ * is zero, the call only queries the count and succeeds. A NULL peers pointer
+ * with nonzero cap returns -EINVAL. When cap is smaller than the total count,
+ * the call returns -ENOSPC and does not write the array.
+ *
+ * @param peers Receives peer IDs when non-NULL.
+ * @param cap   Number of uint16_t entries available in peers.
+ * @return the total logical peer count on success, or a negative errno value.
+ */
+int ivc_list_peers(uint16_t *peers, size_t cap);
 
 /*
  * Send one complete record.
@@ -100,6 +133,110 @@ int ivc_send(struct ivc *connection, const void *data, size_t len,
  */
 int ivc_recv(struct ivc *connection, void *buffer, size_t cap,
              int32_t timeout_ms);
+
+/*
+ * Shared-payload callbacks.
+ *
+ * bytes addresses exactly len bytes for the duration of the callback. It is
+ * valid only inside that invocation and must not be retained. The callback is
+ * synchronous, runs on the calling thread, and must not reenter any IVC call
+ * on the same connection, including close. A write callback must initialize
+ * every byte in its range; a read callback may read every byte in its range.
+ *
+ * The implementation invokes these callbacks on the negotiated shared bytes
+ * and does not allocate or copy a payload buffer. A zero-copy data path is
+ * therefore available only when fill generates bytes in place or consume
+ * processes them in place.
+ */
+typedef void (*ivc_shared_write_fn)(void *bytes, size_t len, void *context);
+typedef void (*ivc_shared_read_fn)(const void *bytes, size_t len, void *context);
+
+/*
+ * Publish one descriptor-backed payload in the connection's shared window.
+ *
+ * Shared payloads are opt-in and negotiated per peer session. Both peers must
+ * request the payload-descriptor feature; otherwise the call returns
+ * -EOPNOTSUPP. Negotiation is invalidated when the session incarnation
+ * changes. A NULL connection or fill callback returns -EINVAL.
+ *
+ * offset is relative to the session-granted writable payload window and is not
+ * a virtual, physical, BAR, or guest-physical address. No address-based map is
+ * exposed. offset + len must lie entirely inside that common window and len
+ * must be nonzero; otherwise the call returns -EINVAL.
+ *
+ * The call first waits for peer-session sender credit. Credit is recovered
+ * only when the peer acknowledges the previous outgoing payload. If handshake
+ * or credit is unavailable through timeout_ms, the call returns -EAGAIN
+ * without invoking fill or committing a descriptor. timeout_ms == 0 makes one
+ * nonblocking attempt. Values below zero or above IVC_MAX_TIMEOUT_MS return
+ * -EINVAL. The timeout includes handshake and credit polling but excludes work
+ * performed by fill.
+ *
+ * Once credit is available, fill is invoked with exactly len writable shared
+ * bytes. fill must initialize all of them before returning. The returned 0
+ * means the descriptor has been committed; it does not mean that the peer has
+ * consumed or acknowledged this payload. The next write waits for that
+ * acknowledgement as its credit.
+ *
+ * Calls on one connection must be serialized, and fill must not reenter this
+ * or any other operation on the same handle. A failure after commit may leave
+ * peer visibility uncertain. Callers must follow the published error and
+ * session semantics and must not retry blindly.
+ *
+ * @param connection Live connection from ivc_open() or ivc_open_peer().
+ * @param offset     Offset in the negotiated writable payload window.
+ * @param len        Nonzero payload length in bytes.
+ * @param timeout_ms Handshake and credit timeout.
+ * @param fill       In-place payload writer, called only after credit.
+ * @param context    Opaque pointer passed to fill unchanged.
+ * @return 0 after commit, -EAGAIN without credit through the timeout,
+ *         -EOPNOTSUPP when not negotiated, -EPIPE after a confirmed session
+ *         reset, or another negative errno value.
+ */
+int ivc_write_shared(struct ivc *connection, uint32_t offset, uint32_t len,
+                     int32_t timeout_ms, ivc_shared_write_fn fill,
+                     void *context);
+
+/*
+ * Receive and consume one descriptor-backed shared payload.
+ *
+ * Shared payloads are opt-in and negotiated per peer session. Both peers must
+ * request the payload-descriptor feature; otherwise the call returns
+ * -EOPNOTSUPP. Negotiation is invalidated when the session incarnation
+ * changes. The incoming descriptor range is validated against the
+ * session-granted payload window; no address-based map is exposed to the
+ * application. A NULL connection or consume callback returns -EINVAL.
+ *
+ * The call waits for a descriptor. If none is available through timeout_ms, it
+ * returns -EAGAIN without invoking consume or acknowledging a payload.
+ * timeout_ms == 0 makes one nonblocking attempt. Values below zero or above
+ * IVC_MAX_TIMEOUT_MS return -EINVAL. The timeout includes handshake and polling
+ * but excludes work performed by consume.
+ *
+ * consume receives exactly the committed payload length as readable shared
+ * bytes. The sender must have initialized every byte, and the bytes pointer is
+ * valid only until consume returns. consume must not retain the pointer or
+ * reenter any IVC call on the same connection, including close. Calls on one
+ * connection must be serialized.
+ *
+ * A return of 0 means consume has returned and the received descriptor has
+ * been acknowledged successfully. If acknowledgement fails after consume
+ * returns, the call reports the error even though consume may already have
+ * completed caller-visible side effects. Such an outcome is uncertain with
+ * respect to acknowledgement; callers must follow the published error and
+ * session semantics and must not assume the payload remains pending.
+ *
+ * @param connection Live connection from ivc_open() or ivc_open_peer().
+ * @param timeout_ms Handshake and descriptor-polling timeout.
+ * @param consume    In-place payload reader, called before acknowledgement.
+ * @param context    Opaque pointer passed to consume unchanged.
+ * @return 0 after consume and acknowledgement, -EAGAIN when no descriptor is
+ *         available through the timeout, -EOPNOTSUPP when not negotiated,
+ *         -EPIPE after a confirmed session reset, or another negative errno
+ *         value.
+ */
+int ivc_read_shared(struct ivc *connection, int32_t timeout_ms,
+                    ivc_shared_read_fn consume, void *context);
 
 /*
  * Close a live connection.

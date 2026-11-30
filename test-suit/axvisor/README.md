@@ -76,18 +76,18 @@ cargo xtask axvisor app qemu --app-root apps/suite/axvisor --group qemu --arch a
 
 | normal QEMU | 启动组总数 | 主CI启动组 |
 | --- | ---: | ---: |
-| AArch64 | 8 | 7 |
+| AArch64 | 6 | 5 |
 | RISC-V | 1 | 1 |
 | LoongArch | 1 | 1 |
 | Intel VMX | 3 | 3 |
 | AMD SVM | 2 | 2 |
-| 合计 | 15 | 14 |
+| 合计 | 13 | 12 |
 
 AArch64 `memory-web`以一次SMP1无盘启动承接原`qemu-host-initramfs`及`web-ui-diskless`两项检查；原90秒日志期限和180秒probe预算保留，整组270秒。`--test-case qemu/aarch64/memory-web`执行整组；追加`/memory-root`或`/dashboard`可单独选择其中一项，同时选择两项仍只启动一次。具体分组、单项命令和不能合并的边界见[qemu/README.md](qemu/README.md)。
 
-AArch64 `ivc-arceos` 和 `general/ivc` 验证双 ArceOS 客户机通过 ivshmem 交换 Message V1，覆盖对端晚启动、长消息和双向校验。`ivc-local` 从源码构建 ArceOS publisher 和 initramfs 内的 Linux subscriber，要求 5 个请求、3 个数据消息、5 个确认以及实际 UIO/MSI-X 中断。手动 `ivc` 复用这两个客户机，覆盖 Axvisor 通过 `axvisor.vm_start` 自动启动它们的路径。
+AArch64 `ivshmem-mesh` 让 99 台 ArceOS 客户机通过 ivshmem 完成 Message V1 全互联；`ivshmem-mix` 覆盖 ArceOS、Linux、StarryOS 和 Zephyr 四端协议，但必须由调用方提供内核匹配的 Linux KDIR/Image 与 Zephyr SDK/source。两项的完整边界和输入要求见[qemu/README.md](qemu/README.md)。
 
-`ivshmem-pci` 在一次 8 GiB、四 vCPU 启动中运行两个 Linux 客户机与一个源码构建的 ArceOS 客户机，覆盖轮询、UIO、MSI-X 和 BAR2 隔离。当前 31 项普通功能检查中，29 项主 CI 检查由 14 个启动组承接。AArch64 `ivc` 和 RISC-V `smoke/smp-ipi` 手动运行，`manual` 下的两个三 ArceOS 控制台变体也保持手动。
+当前 28 项普通功能检查中，26 项主 CI 检查由 12 个启动组承接。AArch64 `ivshmem-mix` 和 RISC-V `smoke/smp-ipi` 手动运行，`manual` 下的两个三 ArceOS 控制台变体也保持手动。
 
 板卡保留13个normal入口，其中8个进入主CI：OrangePi的三客机、两个单客机机器人、两个UART6双客机，以及ASUS、ROC、Phytium各一项。其余普通Linux/Starry启动、24客机网络、Rock4D、RDK-S100保持原未登记状态。两个perf30变体与virtcpufreq模板已整合到`apps/suite/axvisor/board/orangepi-5-plus/robot-linux-perf30`，不再由本目录发现，也未新增自动登记。`board --list`另兼容展示3个性能目录入口，不应将它们重复计入本目录CI。
 

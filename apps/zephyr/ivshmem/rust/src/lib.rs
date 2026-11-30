@@ -14,7 +14,9 @@ use core::{
 };
 
 use axivc::{
-    IvcMessageError, IvcMessageReceiver, IvcMessageSender, IvshmemMessagePort, IvshmemSessionState,
+    IVSHMEM_LANE_MAX_PEERS, IVSHMEM_LANE_PAYLOAD_OFFSET, IvcMessageError, IvcMessageReceiver,
+    IvcMessageSender, IvshmemFeatures, IvshmemMessageError, IvshmemMessagePort,
+    IvshmemPayloadError, IvshmemPayloadMetadata, IvshmemSessionState,
 };
 
 const EIO: c_int = 5;
@@ -25,13 +27,19 @@ const EINVAL: c_int = 22;
 const ENOSPC: c_int = 28;
 const EPIPE: c_int = 32;
 const EOVERFLOW: c_int = 75;
+const EDESTADDRREQ: c_int = 89;
 const EMSGSIZE: c_int = 90;
+const EOPNOTSUPP: c_int = 95;
 
 const MAX_RECORD_BYTES: usize = 48;
 const MAX_TIMEOUT_MS: i32 = 60_000;
-const MESSAGE_CHANNEL_BYTES: usize = 0x2100;
-const PAYLOAD_OFFSET: usize = 0x3000;
+const MAX_PEERS: usize = IVSHMEM_LANE_MAX_PEERS as usize;
+const MESSAGE_CHANNEL_BYTES: usize = 8448;
 const PAGE_SIZE: usize = 0x1000;
+const EVENT_WAIT_SLICE_MS: i32 = 1;
+
+type SharedWriteFn = unsafe extern "C" fn(*mut c_void, usize, *mut c_void);
+type SharedReadFn = unsafe extern "C" fn(*const c_void, usize, *mut c_void);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -40,7 +48,7 @@ struct PlatformView {
     peer_output: usize,
     local_epoch: usize,
     peer_epoch: usize,
-    output_size: usize,
+    lane_size: usize,
 }
 
 impl PlatformView {
@@ -50,7 +58,7 @@ impl PlatformView {
             peer_output: 0,
             local_epoch: 0,
             peer_epoch: 0,
-            output_size: 0,
+            lane_size: 0,
         }
     }
 }
@@ -82,26 +90,42 @@ unsafe fn copy_payload_bytes(source: *const u8, destination: *mut u8, len: usize
 unsafe extern "C" {
     fn tgos_ivc_backend_lock() -> c_int;
     fn tgos_ivc_backend_unlock();
-    fn tgos_ivc_backend_prepare(view: *mut PlatformView) -> c_int;
+    fn tgos_ivc_backend_device_info(local: *mut u16, max_peers: *mut u16) -> c_int;
+    fn tgos_ivc_backend_prepare_peer(target_peer: u16, view: *mut PlatformView) -> c_int;
+    fn tgos_ivc_backend_legacy_peer(target_peer: *mut u16) -> c_int;
     fn tgos_ivc_backend_enable_interrupts() -> c_int;
     fn tgos_ivc_backend_disable_interrupts();
     fn tgos_ivc_backend_reset_event();
     fn tgos_ivc_backend_take_events();
     fn tgos_ivc_backend_wait_event(timeout_ms: i32) -> c_int;
     fn tgos_ivc_backend_now_ms() -> i64;
-    fn tgos_ivc_backend_epochs(local: *mut u64, peer: *mut u64) -> c_int;
-    fn tgos_ivc_backend_ring_peer() -> c_int;
+    fn tgos_ivc_backend_epochs(target_peer: u16, local: *mut u64, peer: *mut u64) -> c_int;
+    fn tgos_ivc_backend_ring_peer(target_peer: u16) -> c_int;
     fn tgos_ivc_backend_abort() -> !;
 }
 
 struct Session {
+    target_peer: u16,
     view: PlatformView,
     port: Option<IvshmemMessagePort<'static>>,
     endpoints: Option<(IvcMessageSender<'static>, IvcMessageReceiver<'static>)>,
     previous_session: Option<IvshmemSessionState>,
     local_epoch: u64,
-    peer_epoch: u64,
+    peer_epoch: Option<u64>,
+    peer_online: bool,
     lost: bool,
+}
+
+#[derive(Clone, Copy)]
+struct SharedWriteReservation {
+    pointer: *mut u8,
+    metadata: IvshmemPayloadMetadata,
+}
+
+#[derive(Clone, Copy)]
+struct SharedReadReservation {
+    pointer: *const u8,
+    metadata: IvshmemPayloadMetadata,
 }
 
 impl Session {
@@ -114,23 +138,38 @@ impl Session {
         let mut peer = 0;
         // SAFETY: both output pointers reference initialized locals, and the
         // backend only writes one u64 through each valid pointer.
-        let result = unsafe { tgos_ivc_backend_epochs(&mut local, &mut peer) };
+        let result = unsafe { tgos_ivc_backend_epochs(self.target_peer, &mut local, &mut peer) };
         if result < 0 {
             return self.lose();
         }
-        if local != self.local_epoch || peer != self.peer_epoch {
+        if local != self.local_epoch {
             // Host-published epochs are terminal evidence for this handle:
             // `lost` remains set and every later operation returns EPIPE
             // until close() releases the session generation.
             return self.lose();
         }
-        0
+        if peer == 0 {
+            self.peer_online = false;
+            return 0;
+        }
+        self.peer_online = true;
+        match self.peer_epoch {
+            Some(expected) if peer != expected => self.lose(),
+            Some(_) => 0,
+            None => {
+                self.peer_epoch = Some(peer);
+                0
+            }
+        }
     }
 
     fn advance(&mut self) -> c_int {
         let result = self.check_epochs();
         if result != 0 {
             return result;
+        }
+        if !self.peer_online {
+            return -EAGAIN;
         }
 
         if self.endpoints.is_some() {
@@ -150,6 +189,10 @@ impl Session {
         };
 
         match next {
+            // A peer that owns a slot may not have started its Message V1
+            // session yet, leaving a zero-filled peer lane. Wait for it to
+            // publish a supported header instead of closing this handle.
+            Err(IvshmemMessageError::UnsupportedLayout { .. }) => -EAGAIN,
             Ok(state) if peer_session_regressed(self.previous_session, state) => self.lose(),
             Ok(state @ IvshmemSessionState::Ready { .. }) => {
                 self.previous_session = Some(state);
@@ -161,7 +204,7 @@ impl Session {
                     Ok(endpoints) => self.endpoints = Some(endpoints.into_parts()),
                     Err(_) => return self.lose(),
                 }
-                if unsafe { tgos_ivc_backend_ring_peer() } < 0 {
+                if unsafe { tgos_ivc_backend_ring_peer(self.target_peer) } < 0 {
                     return self.lose();
                 }
                 0
@@ -172,29 +215,12 @@ impl Session {
             ) => {
                 let progressed = self.previous_session != Some(state);
                 self.previous_session = Some(state);
-                if progressed && unsafe { tgos_ivc_backend_ring_peer() } < 0 {
+                if progressed && unsafe { tgos_ivc_backend_ring_peer(self.target_peer) } < 0 {
                     return self.lose();
                 }
                 -EAGAIN
             }
             Ok(_) | Err(_) => self.lose(),
-        }
-    }
-
-    fn ensure_ready(&mut self, deadline: Option<i64>) -> c_int {
-        loop {
-            let result = self.advance();
-            if result == 0 {
-                return 0;
-            }
-            if result != -EAGAIN {
-                return result;
-            }
-
-            let result = wait_for_event(deadline);
-            if result != 0 {
-                return result;
-            }
         }
     }
 
@@ -209,7 +235,7 @@ impl Session {
             // above, and the public API mutex makes this the sole local
             // protocol access for this session generation.
             unsafe { port.invalidate_session() };
-            let _ = unsafe { tgos_ivc_backend_ring_peer() };
+            let _ = unsafe { tgos_ivc_backend_ring_peer(self.target_peer) };
         }
         -EPIPE
     }
@@ -221,192 +247,107 @@ impl Session {
             // SAFETY: endpoints are dropped above and the public API mutex
             // excludes every other local access to this output section.
             unsafe { port.invalidate_session() };
-            let _ = unsafe { tgos_ivc_backend_ring_peer() };
+            let _ = unsafe { tgos_ivc_backend_ring_peer(self.target_peer) };
         }
     }
 
-    fn send(&mut self, input: &[u8], timeout_ms: i32) -> c_int {
-        let deadline = deadline_from(timeout_ms);
-        let result = self.ensure_ready(deadline);
+    fn send_step(&mut self, input: &[u8], started: &mut bool) -> SendStep {
+        let result = self.advance();
+        if result == -EAGAIN {
+            return SendStep::Wait;
+        }
         if result != 0 {
-            return result;
+            return SendStep::Immediate(result);
         }
-        unsafe { tgos_ivc_backend_take_events() };
 
-        let mut started = false;
-        loop {
-            let result = self.advance();
-            if result == -EAGAIN {
-                let result = wait_for_event(deadline);
-                if result != 0 {
-                    abort_unsent(self);
-                    return result;
+        let Some((sender, _)) = self.endpoints.as_mut() else {
+            return SendStep::Immediate(self.lose());
+        };
+        if !*started && sender.available_slots() == 0 {
+            return SendStep::Wait;
+        }
+        if !*started {
+            if sender.start_message(input.len() as u64).is_err() {
+                return SendStep::Immediate(self.lose());
+            }
+            *started = true;
+        }
+
+        match sender.try_write(input) {
+            Ok(progress) if progress.is_complete() && progress.consumed() == input.len() => {
+                if unsafe { tgos_ivc_backend_ring_peer(self.target_peer) } < 0 {
+                    return SendStep::Immediate(self.lose());
                 }
-                continue;
+                SendStep::Complete
             }
-            if result != 0 {
-                return result;
-            }
-
-            let step = {
-                match self.endpoints.as_mut() {
-                    None => SendStep::Failed,
-                    Some((sender, _)) => {
-                        if !started && sender.available_slots() == 0 {
-                            SendStep::Wait
-                        } else {
-                            if !started {
-                                if sender.start_message(input.len() as u64).is_err() {
-                                    SendStep::Failed
-                                } else {
-                                    started = true;
-                                    SendStep::Try
-                                }
-                            } else {
-                                SendStep::Try
-                            }
-                        }
-                    }
-                }
-            };
-
-            match step {
-                SendStep::Wait => {}
-                SendStep::Failed => return self.lose(),
-                SendStep::Try => {
-                    let progress = {
-                        match self.endpoints.as_mut() {
-                            None => Err(-EIO),
-                            Some((sender, _)) => match sender.try_write(input) {
-                                Ok(progress) => Ok(progress),
-                                Err(IvcMessageError::SlotFull) => Err(-EAGAIN),
-                                Err(_) => Err(-EIO),
-                            },
-                        }
-                    };
-                    match progress {
-                        Ok(progress)
-                            if progress.is_complete() && progress.consumed() == input.len() =>
-                        {
-                            if unsafe { tgos_ivc_backend_ring_peer() } < 0 {
-                                return self.lose();
-                            }
-                            return 0;
-                        }
-                        Ok(_) => {}
-                        Err(error) if error == -EAGAIN => {}
-                        Err(_) => return self.lose(),
-                    }
-                }
-            }
-
-            let result = wait_for_event(deadline);
-            if result != 0 {
-                abort_unsent(self);
-                return result;
-            }
+            Ok(_) | Err(IvcMessageError::SlotFull) => SendStep::Wait,
+            Err(_) => SendStep::Immediate(self.lose()),
         }
     }
 
-    fn receive(
+    fn receive_step(
         &mut self,
         data: *mut u8,
         cap: usize,
-        timeout_ms: i32,
         minimum_record_bytes: usize,
-    ) -> c_int {
-        let deadline = deadline_from(timeout_ms);
-        let result = self.ensure_ready(deadline);
-        if result != 0 {
-            return result;
+    ) -> ReceiveStep {
+        let result = self.advance();
+        if result == -EAGAIN {
+            return ReceiveStep::Wait;
         }
-        unsafe { tgos_ivc_backend_take_events() };
+        if result != 0 {
+            return ReceiveStep::Immediate(result);
+        }
 
-        loop {
-            let result = self.advance();
-            if result == -EAGAIN {
-                let result = wait_for_event(deadline);
-                if result != 0 {
-                    return result;
-                }
-                continue;
-            }
-            if result != 0 {
-                return result;
-            }
-
-            let step = {
-                match self.endpoints.as_mut() {
-                    None => ReceiveStep::Failed,
-                    Some((_, receiver)) => {
-                        match receiver.complete_message_available() {
-                            Ok(false) => ReceiveStep::Wait,
-                            Ok(true) => match receiver.peek_message_meta() {
-                                Ok(Some(meta)) => match usize::try_from(meta.len()) {
-                                    Err(_) => ReceiveStep::Failed,
-                                    Ok(length) if length < minimum_record_bytes => {
-                                        ReceiveStep::Immediate(-EMSGSIZE)
-                                    }
-                                    Ok(length) if length > MAX_RECORD_BYTES => {
-                                        ReceiveStep::Immediate(-EMSGSIZE)
-                                    }
-                                    Ok(length) if length > cap => ReceiveStep::Immediate(-ENOSPC),
-                                    Ok(length) => {
-                                        let output = if length == 0 {
-                                            // SAFETY: a zero-length slice may
-                                            // use the canonical dangling
-                                            // pointer.
-                                            unsafe {
-                                                slice::from_raw_parts_mut(
-                                                    ptr::NonNull::<u8>::dangling().as_ptr(),
-                                                    0,
-                                                )
-                                            }
-                                        } else {
-                                            // SAFETY: the caller owns `cap`
-                                            // accessible bytes at `data`, and
-                                            // 0 < length <= cap.
-                                            unsafe { slice::from_raw_parts_mut(data, length) }
-                                        };
-                                        match receiver.try_read(output) {
-                                            Ok(progress)
-                                                if progress.is_complete()
-                                                    && progress.written() == length =>
-                                            {
-                                                ReceiveStep::Complete(length)
-                                            }
-                                            Err(IvcMessageError::BufferTooSmall { .. }) => {
-                                                ReceiveStep::Immediate(-ENOSPC)
-                                            }
-                                            Ok(_) | Err(_) => ReceiveStep::Failed,
-                                        }
-                                    }
-                                },
-                                Ok(None) => ReceiveStep::Wait,
-                                Err(_) => ReceiveStep::Failed,
-                            },
-                            Err(_) => ReceiveStep::Failed,
+        let Some((_, receiver)) = self.endpoints.as_mut() else {
+            return ReceiveStep::Immediate(self.lose());
+        };
+        match receiver.complete_message_available() {
+            Ok(false) => ReceiveStep::Wait,
+            Ok(true) => match receiver.peek_message_meta() {
+                Ok(Some(meta)) => match usize::try_from(meta.len()) {
+                    Err(_) => ReceiveStep::Immediate(self.lose()),
+                    Ok(length) if length < minimum_record_bytes => {
+                        ReceiveStep::Immediate(-EMSGSIZE)
+                    }
+                    Ok(length) if length > MAX_RECORD_BYTES => ReceiveStep::Immediate(-EMSGSIZE),
+                    Ok(length) if length > cap => ReceiveStep::Immediate(-ENOSPC),
+                    Ok(length) => {
+                        let output = if length == 0 {
+                            // SAFETY: a zero-length slice may use the
+                            // canonical dangling pointer.
+                            unsafe {
+                                slice::from_raw_parts_mut(
+                                    ptr::NonNull::<u8>::dangling().as_ptr(),
+                                    0,
+                                )
+                            }
+                        } else {
+                            // SAFETY: the caller owns `cap` accessible bytes at
+                            // `data`, and 0 < length <= cap.
+                            unsafe { slice::from_raw_parts_mut(data, length) }
+                        };
+                        match receiver.try_read(output) {
+                            Ok(progress)
+                                if progress.is_complete() && progress.written() == length =>
+                            {
+                                if unsafe { tgos_ivc_backend_ring_peer(self.target_peer) } < 0 {
+                                    ReceiveStep::Immediate(self.lose())
+                                } else {
+                                    ReceiveStep::Complete(length)
+                                }
+                            }
+                            Err(IvcMessageError::BufferTooSmall { .. }) => {
+                                ReceiveStep::Immediate(-ENOSPC)
+                            }
+                            Ok(_) | Err(_) => ReceiveStep::Immediate(self.lose()),
                         }
                     }
-                }
-            };
-
-            match step {
-                ReceiveStep::Complete(length) => {
-                    if unsafe { tgos_ivc_backend_ring_peer() } < 0 {
-                        return self.lose();
-                    }
-                    return length as c_int;
-                }
-                ReceiveStep::Immediate(error) => return error,
-                ReceiveStep::Wait => {}
-                ReceiveStep::Failed => return self.lose(),
-            }
-
-            let result = wait_for_event(deadline);
-            if result != 0 {
-                return result;
-            }
+                },
+                Ok(None) => ReceiveStep::Wait,
+                Err(_) => ReceiveStep::Immediate(self.lose()),
+            },
+            Err(_) => ReceiveStep::Immediate(self.lose()),
         }
     }
 
@@ -414,15 +355,12 @@ impl Session {
         if self.check_epochs() != 0 {
             return 0;
         }
-        self.view.output_size.saturating_sub(PAYLOAD_OFFSET)
+        self.view
+            .lane_size
+            .saturating_sub(IVSHMEM_LANE_PAYLOAD_OFFSET)
     }
 
     fn write_payload(&mut self, offset: usize, data: *const u8, len: usize) -> c_int {
-        let result = self.ensure_ready(Some(unsafe { tgos_ivc_backend_now_ms() }));
-        if result != 0 {
-            return result;
-        }
-
         let capacity = self.payload_capacity();
         let Some(end) = offset.checked_add(len) else {
             return -EOVERFLOW;
@@ -434,7 +372,11 @@ impl Session {
             return -EINVAL;
         }
 
-        let Some(payload_start) = self.view.local_output.checked_add(PAYLOAD_OFFSET) else {
+        let Some(payload_start) = self
+            .view
+            .local_output
+            .checked_add(IVSHMEM_LANE_PAYLOAD_OFFSET)
+        else {
             return -EOVERFLOW;
         };
         let Some(destination) = payload_start.checked_add(offset) else {
@@ -442,7 +384,7 @@ impl Session {
         };
         // SAFETY: the backend exposed an output-sized writable mapping at
         // `local_output`. The checked application range ends inside the payload
-        // subrange at `PAYLOAD_OFFSET`, so the destination is within the
+        // subrange at `IVSHMEM_LANE_PAYLOAD_OFFSET`, so the destination is within the
         // mapping. The caller-provided input satisfies the source contract.
         unsafe { copy_payload_bytes(data, destination as *mut u8, len) };
 
@@ -450,11 +392,6 @@ impl Session {
     }
 
     fn read_payload(&mut self, offset: usize, data: *mut u8, len: usize) -> c_int {
-        let result = self.ensure_ready(Some(unsafe { tgos_ivc_backend_now_ms() }));
-        if result != 0 {
-            return result;
-        }
-
         let capacity = self.payload_capacity();
         let Some(end) = offset.checked_add(len) else {
             return -EOVERFLOW;
@@ -466,7 +403,11 @@ impl Session {
             return -EINVAL;
         }
 
-        let Some(payload_start) = self.view.peer_output.checked_add(PAYLOAD_OFFSET) else {
+        let Some(payload_start) = self
+            .view
+            .peer_output
+            .checked_add(IVSHMEM_LANE_PAYLOAD_OFFSET)
+        else {
             return -EOVERFLOW;
         };
         let Some(source) = payload_start.checked_add(offset) else {
@@ -474,35 +415,230 @@ impl Session {
         };
         // SAFETY: `peer_output` starts a read-only mapping of `output_size`
         // bytes. The checked application range ends inside the payload subrange
-        // at `PAYLOAD_OFFSET`, so the source is within that mapping, and the
+        // at `IVSHMEM_LANE_PAYLOAD_OFFSET`, so the source is within that mapping, and the
         // caller owns `len` output bytes.
         unsafe { copy_payload_bytes(source as *const u8, data, len) };
 
         self.check_epochs()
     }
+
+    fn shared_write_step(&mut self, offset: u32, len: u32) -> SharedWriteStep {
+        let result = self.advance();
+        if result == -EAGAIN {
+            return SharedWriteStep::Wait;
+        }
+        if result != 0 {
+            return SharedWriteStep::Immediate(result);
+        }
+
+        let Some(port) = self.port.as_mut() else {
+            return SharedWriteStep::Immediate(self.lose());
+        };
+        let payload = match port.open_payload_session() {
+            Ok(payload) => payload,
+            Err(error) => {
+                return SharedWriteStep::Immediate(map_payload_error(error));
+            }
+        };
+        let range_result = validate_shared_range(offset, len, payload.available_len());
+        if range_result != 0 {
+            return SharedWriteStep::Immediate(range_result);
+        }
+        match payload.has_send_credit(port) {
+            Ok(true) => {}
+            Ok(false) => return SharedWriteStep::Wait,
+            Err(error) => {
+                return SharedWriteStep::Immediate(map_payload_error(error));
+            }
+        }
+
+        let mut writer = match payload.publish_payload(port, offset, len) {
+            Ok(writer) => writer,
+            Err(error) => {
+                return SharedWriteStep::Immediate(map_payload_error(error));
+            }
+        };
+        // SAFETY: the writer owns a checked, nonzero range in the local shared
+        // window. The C callback receives this raw pointer outside the backend
+        // mutex and may use it only until it returns. The same-handle caller
+        // serialization contract prevents another operation on this lane.
+        let pointer = unsafe { writer.as_mut_ptr() };
+        let metadata = writer.metadata();
+        drop(writer);
+        SharedWriteStep::Reserved(SharedWriteReservation { pointer, metadata })
+    }
+
+    fn commit_shared_write(&mut self, reservation: SharedWriteReservation) -> c_int {
+        let result = self.advance();
+        if result != 0 {
+            return result;
+        }
+
+        let Some(port) = self.port.as_mut() else {
+            return self.lose();
+        };
+        let payload = match port.open_payload_session() {
+            Ok(payload) => payload,
+            Err(error) => {
+                return map_payload_error(error);
+            }
+        };
+        let mut writer = match payload.publish_payload(
+            port,
+            reservation.metadata.descriptor().offset(),
+            reservation.metadata.descriptor().len(),
+        ) {
+            Ok(writer) => writer,
+            Err(error) => {
+                return map_payload_error(error);
+            }
+        };
+        if writer.metadata() != reservation.metadata
+            || unsafe { writer.as_mut_ptr() } != reservation.pointer
+        {
+            drop(writer);
+            return self.lose();
+        }
+        if let Err(error) = writer.commit() {
+            return map_payload_error(error);
+        }
+        if unsafe { tgos_ivc_backend_ring_peer(self.target_peer) } < 0 {
+            return self.lose();
+        }
+        0
+    }
+
+    fn shared_read_step(&mut self) -> SharedReadStep {
+        let result = self.advance();
+        if result == -EAGAIN {
+            return SharedReadStep::Wait;
+        }
+        if result != 0 {
+            return SharedReadStep::Immediate(result);
+        }
+
+        let Some(port) = self.port.as_mut() else {
+            return SharedReadStep::Immediate(self.lose());
+        };
+        let payload = match port.open_payload_session() {
+            Ok(payload) => payload,
+            Err(error) => {
+                return SharedReadStep::Immediate(map_payload_error(error));
+            }
+        };
+        let Some(view) = (match payload.poll_payload(port) {
+            Ok(view) => view,
+            Err(error) => {
+                return SharedReadStep::Immediate(map_payload_error(error));
+            }
+        }) else {
+            return SharedReadStep::Wait;
+        };
+        // SAFETY: poll_payload validated the descriptor against the live peer
+        // window. The view is dropped before the callback and the same-handle
+        // serialization contract prevents another lane operation.
+        let pointer = unsafe { view.as_ptr() };
+        let metadata = view.metadata();
+        SharedReadStep::Reserved(SharedReadReservation { pointer, metadata })
+    }
+
+    fn release_shared_read(&mut self, reservation: SharedReadReservation) -> c_int {
+        let result = self.advance();
+        if result != 0 {
+            return result;
+        }
+
+        let Some(port) = self.port.as_mut() else {
+            return self.lose();
+        };
+        let payload = match port.open_payload_session() {
+            Ok(payload) => payload,
+            Err(error) => {
+                return map_payload_error(error);
+            }
+        };
+        let Some(view) = (match payload.poll_payload(port) {
+            Ok(view) => view,
+            Err(error) => {
+                return map_payload_error(error);
+            }
+        }) else {
+            return self.lose();
+        };
+        if view.metadata() != reservation.metadata
+            || unsafe { view.as_ptr() } != reservation.pointer
+        {
+            return self.lose();
+        }
+        if let Err(error) = payload.release_payload(port, view) {
+            return map_payload_error(error);
+        }
+        if unsafe { tgos_ivc_backend_ring_peer(self.target_peer) } < 0 {
+            return self.lose();
+        }
+        0
+    }
 }
 
 enum SendStep {
     Wait,
-    Try,
-    Failed,
+    Complete,
+    Immediate(c_int),
 }
 
 enum ReceiveStep {
     Wait,
     Complete(usize),
     Immediate(c_int),
-    Failed,
 }
 
-struct GlobalState(UnsafeCell<Option<Session>>);
+enum SharedWriteStep {
+    Wait,
+    Reserved(SharedWriteReservation),
+    Immediate(c_int),
+}
 
-// SAFETY: every access to the inner session occurs while the backend mutex is
-// held. The backend mutex is the single serialization boundary for send,
-// receive, close, payload access, and session replacement.
+enum SharedReadStep {
+    Wait,
+    Reserved(SharedReadReservation),
+    Immediate(c_int),
+}
+
+fn map_payload_error(error: IvshmemPayloadError) -> c_int {
+    match error {
+        IvshmemPayloadError::Busy { .. } => -EAGAIN,
+        IvshmemPayloadError::FeatureNotNegotiated | IvshmemPayloadError::WindowTooSmall { .. } => {
+            -EOPNOTSUPP
+        }
+        IvshmemPayloadError::Descriptor(_) | IvshmemPayloadError::AddressOverflow => -EINVAL,
+        IvshmemPayloadError::Message(_)
+        | IvshmemPayloadError::NotReady { .. }
+        | IvshmemPayloadError::SessionChanged
+        | IvshmemPayloadError::SequenceExhausted { .. }
+        | IvshmemPayloadError::InvalidSequence { .. }
+        | IvshmemPayloadError::StaleToken => -EPIPE,
+    }
+}
+
+fn validate_shared_range(offset: u32, len: u32, available: usize) -> c_int {
+    if len == 0 {
+        return -EINVAL;
+    }
+    let end = u64::from(offset) + u64::from(len);
+    let Ok(end) = usize::try_from(end) else {
+        return -EINVAL;
+    };
+    if end > available { -EINVAL } else { 0 }
+}
+
+struct GlobalState(UnsafeCell<[Option<Session>; MAX_PEERS]>);
+
+// SAFETY: every access to a session slot occurs while the backend mutex is
+// held. Operations release that mutex before waiting, but only one handle may
+// operate on a given slot and each slot owns a distinct peer lane.
 unsafe impl Sync for GlobalState {}
 
-static STATE: GlobalState = GlobalState(UnsafeCell::new(None));
+static STATE: GlobalState = GlobalState(UnsafeCell::new([const { None }; MAX_PEERS]));
 
 fn peer_session_regressed(
     previous: Option<IvshmemSessionState>,
@@ -534,26 +670,22 @@ fn deadline_from(timeout_ms: i32) -> Option<i64> {
 
 fn wait_for_event(deadline: Option<i64>) -> c_int {
     let timeout_ms = match deadline {
-        None => -1,
+        None => EVENT_WAIT_SLICE_MS,
         Some(deadline) => {
             let now = unsafe { tgos_ivc_backend_now_ms() };
             if now >= deadline {
                 return -EAGAIN;
             }
-            (deadline - now).min(i64::from(i32::MAX)) as i32
+            (deadline - now).min(i64::from(EVENT_WAIT_SLICE_MS)) as i32
         }
     };
-
-    if timeout_ms == 0 {
-        return -EAGAIN;
-    }
 
     let result = unsafe { tgos_ivc_backend_wait_event(timeout_ms) };
     if result == 0 {
         unsafe { tgos_ivc_backend_take_events() };
+    }
+    if result == 0 || result == -EAGAIN {
         0
-    } else if result == -EAGAIN {
-        -EAGAIN
     } else {
         -EIO
     }
@@ -580,8 +712,8 @@ fn validate_view(view: &PlatformView) -> c_int {
     {
         return -ENODEV;
     }
-    if view.output_size < MESSAGE_CHANNEL_BYTES
-        || !view.output_size.is_multiple_of(PAGE_SIZE)
+    if view.lane_size < MESSAGE_CHANNEL_BYTES
+        || !view.lane_size.is_multiple_of(PAGE_SIZE)
         || !view.local_output.is_multiple_of(PAGE_SIZE)
         || !view.peer_output.is_multiple_of(PAGE_SIZE)
         || !view.local_epoch.is_multiple_of(8)
@@ -590,19 +722,65 @@ fn validate_view(view: &PlatformView) -> c_int {
         return -EINVAL;
     }
     let output_distance = view.local_output.abs_diff(view.peer_output);
-    if output_distance < view.output_size {
+    if output_distance < view.lane_size {
         return -EINVAL;
     }
     0
 }
 
-fn open_locked(slot: &mut Option<Session>) -> c_int {
+struct ApiGuard;
+
+impl ApiGuard {
+    fn lock() -> Result<Self, c_int> {
+        let result = unsafe { tgos_ivc_backend_lock() };
+        if result == 0 { Ok(Self) } else { Err(result) }
+    }
+}
+
+impl Drop for ApiGuard {
+    fn drop(&mut self) {
+        unsafe { tgos_ivc_backend_unlock() };
+    }
+}
+
+fn with_session_mut<R>(
+    target_peer: u16,
+    operation: impl FnOnce(&mut Session) -> R,
+) -> Result<R, c_int> {
+    let _guard = ApiGuard::lock()?;
+    // SAFETY: the backend mutex serializes every access to the session array.
+    let slots = unsafe { &mut *STATE.0.get() };
+    let Some(slot) = slots.get_mut(usize::from(target_peer)) else {
+        return Err(-EINVAL);
+    };
+    let Some(session) = slot.as_mut() else {
+        return Err(-ENODEV);
+    };
+    Ok(operation(session))
+}
+
+fn legacy_peer() -> Result<u16, c_int> {
+    let _guard = ApiGuard::lock()?;
+    let mut target = 0;
+    let result = unsafe { tgos_ivc_backend_legacy_peer(&mut target) };
+    if result == 0 { Ok(target) } else { Err(result) }
+}
+
+fn open_peer_locked(
+    slots: &mut [Option<Session>; MAX_PEERS],
+    target_peer: u16,
+    explicit_message_lanes: bool,
+) -> c_int {
+    let first_session = slots.iter().all(Option::is_none);
+    let Some(slot) = slots.get_mut(usize::from(target_peer)) else {
+        return -EINVAL;
+    };
     if slot.is_some() {
         return -EBUSY;
     }
 
     let mut view = PlatformView::empty();
-    let result = unsafe { tgos_ivc_backend_prepare(&mut view) };
+    let result = unsafe { tgos_ivc_backend_prepare_peer(target_peer, &mut view) };
     if result != 0 {
         return result;
     }
@@ -614,21 +792,28 @@ fn open_locked(slot: &mut Option<Session>) -> c_int {
 
     let mut local_epoch = 0;
     let mut peer_epoch = 0;
-    let result = unsafe { tgos_ivc_backend_epochs(&mut local_epoch, &mut peer_epoch) };
+    let result = unsafe { tgos_ivc_backend_epochs(target_peer, &mut local_epoch, &mut peer_epoch) };
     if result != 0 {
         return -EIO;
     }
 
-    // SAFETY: the backend owns permanent page-aligned mappings of the local
-    // and peer output sections. The public API mutex gives this session sole
-    // local protocol ownership, and peer access is read-only. Both mappings
-    // remain valid until the Zephyr device is reset.
+    let requested_features =
+        if explicit_message_lanes && view.lane_size > IVSHMEM_LANE_PAYLOAD_OFFSET {
+            IvshmemFeatures::PAYLOAD_DESCRIPTOR
+        } else {
+            IvshmemFeatures::NONE
+        };
+    // SAFETY: the backend owns permanent page-aligned mappings of the selected
+    // lane. The local range is writable and exclusively owned by this session,
+    // while the peer range is read-only. Only an explicit multi-peer lane with
+    // a nonempty payload window requests the descriptor extension.
     let mut port: IvshmemMessagePort<'static> = match unsafe {
-        IvshmemMessagePort::attach(
+        IvshmemMessagePort::attach_with_features(
             view.local_output as *mut u8,
-            view.output_size,
+            view.lane_size,
             view.peer_output as *const u8,
-            view.output_size,
+            view.lane_size,
+            requested_features,
         )
     } {
         Ok(port) => port,
@@ -641,100 +826,189 @@ fn open_locked(slot: &mut Option<Session>) -> c_int {
         return -EIO;
     }
 
+    if first_session {
+        unsafe { tgos_ivc_backend_reset_event() };
+    }
     let result = unsafe { tgos_ivc_backend_enable_interrupts() };
     if result != 0 {
         unsafe { port.invalidate_session() };
-        let _ = unsafe { tgos_ivc_backend_ring_peer() };
-        unsafe { tgos_ivc_backend_disable_interrupts() };
+        let _ = unsafe { tgos_ivc_backend_ring_peer(target_peer) };
         return result;
     }
 
-    unsafe { tgos_ivc_backend_reset_event() };
-    if unsafe { tgos_ivc_backend_ring_peer() } < 0 {
+    if unsafe { tgos_ivc_backend_ring_peer(target_peer) } < 0 {
         unsafe { port.invalidate_session() };
-        unsafe { tgos_ivc_backend_disable_interrupts() };
         return -EIO;
     }
 
     *slot = Some(Session {
+        target_peer,
         view,
         port: Some(port),
         endpoints: None,
         previous_session: None,
         local_epoch,
-        peer_epoch,
+        peer_epoch: (peer_epoch != 0).then_some(peer_epoch),
+        peer_online: peer_epoch != 0,
         lost: false,
     });
     0
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn tgos_ivc_open() -> c_int {
-    let result = unsafe { tgos_ivc_backend_lock() };
+pub extern "C" fn tgos_ivc_list_peers(peers: *mut u16, cap: usize) -> c_int {
+    if peers.is_null() && cap != 0 {
+        return -EINVAL;
+    }
+
+    let _guard = match ApiGuard::lock() {
+        Ok(guard) => guard,
+        Err(error) => return error,
+    };
+    let mut local = 0;
+    let mut max = 0;
+    let result = unsafe { tgos_ivc_backend_device_info(&mut local, &mut max) };
     if result != 0 {
         return result;
     }
+    if !(2..=MAX_PEERS as u16).contains(&max) {
+        return -EOPNOTSUPP;
+    }
 
-    // SAFETY: the backend mutex is held, so this is the only reference to the
-    // global session slot for the duration of the call.
-    let result = unsafe { open_locked(&mut *STATE.0.get()) };
-    unsafe { tgos_ivc_backend_unlock() };
-    result
+    let count = usize::from(max - 1);
+    if peers.is_null() {
+        return count as c_int;
+    }
+    if cap < count {
+        return -ENOSPC;
+    }
+
+    let mut written = 0;
+    for peer in 0..max {
+        if peer == local {
+            continue;
+        }
+        // SAFETY: `cap >= count` writable u16 entries were provided.
+        unsafe { peers.add(written).write(peer) };
+        written += 1;
+    }
+    count as c_int
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tgos_ivc_open_peer(peer_id: u16) -> c_int {
+    let _guard = match ApiGuard::lock() {
+        Ok(guard) => guard,
+        Err(error) => return error,
+    };
+    let mut local = 0;
+    let mut max = 0;
+    let result = unsafe { tgos_ivc_backend_device_info(&mut local, &mut max) };
+    if result != 0 {
+        return result;
+    }
+    if !(2..=MAX_PEERS as u16).contains(&max) {
+        return -EOPNOTSUPP;
+    }
+    if peer_id >= max || peer_id == local {
+        return -EINVAL;
+    }
+
+    // SAFETY: the backend mutex is held for this session-slot transaction.
+    let slots = unsafe { &mut *STATE.0.get() };
+    open_peer_locked(slots, peer_id, max >= 3)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tgos_ivc_open() -> c_int {
+    let _guard = match ApiGuard::lock() {
+        Ok(guard) => guard,
+        Err(error) => return error,
+    };
+    let mut local = 0;
+    let mut max = 0;
+    let result = unsafe { tgos_ivc_backend_device_info(&mut local, &mut max) };
+    if result != 0 {
+        return result;
+    }
+    if max != 2 {
+        return -EDESTADDRREQ;
+    }
+
+    // SAFETY: the backend mutex is held for this session-slot transaction.
+    let slots = unsafe { &mut *STATE.0.get() };
+    open_peer_locked(slots, local ^ 1, false)
+}
+
+fn ensure_ready(target_peer: u16, deadline: Option<i64>) -> c_int {
+    loop {
+        let result = match with_session_mut(target_peer, Session::advance) {
+            Ok(result) => result,
+            Err(error) => return error,
+        };
+        if result == 0 {
+            return 0;
+        }
+        if result != -EAGAIN {
+            return result;
+        }
+
+        let result = wait_for_event(deadline);
+        if result != 0 {
+            return result;
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tgos_ivc_wait_ready_peer(peer_id: u16, timeout_ms: i32) -> c_int {
+    ensure_ready(peer_id, deadline_from(timeout_ms))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tgos_ivc_wait_ready(timeout_ms: i32) -> c_int {
-    let result = unsafe { tgos_ivc_backend_lock() };
-    if result != 0 {
-        return result;
+    match legacy_peer() {
+        Ok(target) => ensure_ready(target, deadline_from(timeout_ms)),
+        Err(error) => error,
     }
+}
 
-    // SAFETY: the backend mutex is held, giving this call exclusive access to
-    // the session state and its V1 handshake.
-    let result = unsafe {
-        match (&mut *STATE.0.get()).as_mut() {
-            Some(session) => session.ensure_ready(deadline_from(timeout_ms)),
-            None => -ENODEV,
+fn abort_target(target_peer: u16) {
+    let _ = with_session_mut(target_peer, abort_unsent);
+}
+
+fn send_on(target_peer: u16, input: &[u8], timeout_ms: i32) -> c_int {
+    let deadline = deadline_from(timeout_ms);
+    unsafe { tgos_ivc_backend_take_events() };
+    let mut started = false;
+
+    loop {
+        let step = match with_session_mut(target_peer, |session| {
+            session.send_step(input, &mut started)
+        }) {
+            Ok(step) => step,
+            Err(error) => return error,
+        };
+        match step {
+            SendStep::Complete => return 0,
+            SendStep::Immediate(error) => return error,
+            SendStep::Wait => {}
         }
-    };
-    unsafe { tgos_ivc_backend_unlock() };
-    result
+
+        let result = wait_for_event(deadline);
+        if result != 0 {
+            abort_target(target_peer);
+            return result;
+        }
+    }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn tgos_ivc_close_result() -> c_int {
-    let result = unsafe { tgos_ivc_backend_lock() };
-    if result != 0 {
-        return result;
-    }
-
-    // SAFETY: the backend mutex is held for the complete session teardown.
-    let session = unsafe { (&mut *STATE.0.get()).take() };
-    if let Some(mut session) = session {
-        session.shutdown();
-    }
-    unsafe {
-        tgos_ivc_backend_disable_interrupts();
-        tgos_ivc_backend_reset_event();
-        tgos_ivc_backend_unlock();
-    }
-    0
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn tgos_ivc_close() {
-    let _ = tgos_ivc_close_result();
-}
-
-/// Send one bounded Message V1 record.
-///
-/// # Safety
-///
-/// When `len` is nonzero, `data` must point to `len` readable bytes that stay
-/// valid until this potentially blocking call returns. The caller must not
-/// mutate those bytes concurrently with the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn tgos_ivc_send(data: *const c_void, len: usize, timeout_ms: i32) -> c_int {
+unsafe fn send_pointer(
+    target_peer: u16,
+    data: *const c_void,
+    len: usize,
+    timeout_ms: i32,
+) -> c_int {
     if len > MAX_RECORD_BYTES {
         return -EMSGSIZE;
     }
@@ -751,62 +1025,97 @@ pub unsafe extern "C" fn tgos_ivc_send(data: *const c_void, len: usize, timeout_
         unsafe { slice::from_raw_parts(data.cast::<u8>(), len) }
     };
 
-    let result = unsafe { tgos_ivc_backend_lock() };
-    if result != 0 {
-        return result;
-    }
-
-    // SAFETY: the backend mutex is held, giving this call exclusive access to
-    // the session state and its V1 sender/receiver pair.
-    let result = unsafe {
-        match (&mut *STATE.0.get()).as_mut() {
-            Some(session) => session.send(input, timeout_ms),
-            None => -ENODEV,
-        }
-    };
-    unsafe { tgos_ivc_backend_unlock() };
-    result
+    send_on(target_peer, input, timeout_ms)
 }
 
-/// Receive one bounded Message V1 record.
-///
-/// # Safety
-///
-/// When `cap` is nonzero, `data` must point to `cap` writable bytes that stay
-/// valid until this potentially blocking call returns. The caller must not
-/// access those bytes concurrently with the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tgos_ivc_recv(data: *mut c_void, cap: usize, timeout_ms: i32) -> c_int {
+pub unsafe extern "C" fn tgos_ivc_send_peer(
+    peer_id: u16,
+    data: *const c_void,
+    len: usize,
+    timeout_ms: i32,
+) -> c_int {
+    unsafe { send_pointer(peer_id, data, len, timeout_ms) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tgos_ivc_send(data: *const c_void, len: usize, timeout_ms: i32) -> c_int {
+    match legacy_peer() {
+        Ok(target) => unsafe { send_pointer(target, data, len, timeout_ms) },
+        Err(error) => error,
+    }
+}
+
+fn receive_on(
+    target_peer: u16,
+    data: *mut u8,
+    cap: usize,
+    timeout_ms: i32,
+    minimum_record_bytes: usize,
+) -> c_int {
+    let deadline = deadline_from(timeout_ms);
+    unsafe { tgos_ivc_backend_take_events() };
+
+    loop {
+        let step = match with_session_mut(target_peer, |session| {
+            session.receive_step(data, cap, minimum_record_bytes)
+        }) {
+            Ok(step) => step,
+            Err(error) => return error,
+        };
+        match step {
+            ReceiveStep::Complete(length) => return length as c_int,
+            ReceiveStep::Immediate(error) => return error,
+            ReceiveStep::Wait => {}
+        }
+
+        let result = wait_for_event(deadline);
+        if result != 0 {
+            return result;
+        }
+    }
+}
+
+unsafe fn receive_pointer(
+    target_peer: u16,
+    data: *mut c_void,
+    cap: usize,
+    timeout_ms: i32,
+    minimum_record_bytes: usize,
+) -> c_int {
     if cap != 0 && data.is_null() {
         return -EINVAL;
     }
-
-    let result = unsafe { tgos_ivc_backend_lock() };
-    if result != 0 {
-        return result;
-    }
-
-    // SAFETY: the backend mutex is held, giving this call exclusive access to
-    // the session state and its V1 sender/receiver pair.
-    let result = unsafe {
-        match (&mut *STATE.0.get()).as_mut() {
-            Some(session) => session.receive(data.cast::<u8>(), cap, timeout_ms, 0),
-            None => -ENODEV,
-        }
-    };
-    unsafe { tgos_ivc_backend_unlock() };
-    result
+    receive_on(
+        target_peer,
+        data.cast::<u8>(),
+        cap,
+        timeout_ms,
+        minimum_record_bytes,
+    )
 }
 
-/// Receive one complete record for the unified application ABI.
-///
-/// # Safety
-///
-/// `data` must point to `cap` writable bytes that stay valid until this
-/// potentially blocking call returns. The caller must not access those bytes
-/// concurrently with the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tgos_ivc_recv_record(
+pub unsafe extern "C" fn tgos_ivc_recv_peer(
+    peer_id: u16,
+    data: *mut c_void,
+    cap: usize,
+    timeout_ms: i32,
+) -> c_int {
+    unsafe { receive_pointer(peer_id, data, cap, timeout_ms, 1) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tgos_ivc_recv(data: *mut c_void, cap: usize, timeout_ms: i32) -> c_int {
+    match legacy_peer() {
+        Ok(target) => unsafe { receive_pointer(target, data, cap, timeout_ms, 0) },
+        Err(error) => error,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tgos_ivc_recv_record_peer(
+    peer_id: u16,
     data: *mut c_void,
     cap: usize,
     timeout_ms: i32,
@@ -815,49 +1124,83 @@ pub unsafe extern "C" fn tgos_ivc_recv_record(
         return -EINVAL;
     }
 
-    let result = unsafe { tgos_ivc_backend_lock() };
-    if result != 0 {
-        return result;
-    }
+    unsafe { receive_pointer(peer_id, data, cap, timeout_ms, 1) }
+}
 
-    // SAFETY: the backend mutex is held, giving this call exclusive access to
-    // the session state and its V1 sender/receiver pair.
-    let result = unsafe {
-        match (&mut *STATE.0.get()).as_mut() {
-            Some(session) => session.receive(data.cast::<u8>(), cap, timeout_ms, 1),
-            None => -ENODEV,
-        }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tgos_ivc_recv_record(
+    data: *mut c_void,
+    cap: usize,
+    timeout_ms: i32,
+) -> c_int {
+    match legacy_peer() {
+        Ok(target) => unsafe { tgos_ivc_recv_record_peer(target, data, cap, timeout_ms) },
+        Err(error) => error,
+    }
+}
+
+fn close_peer_locked(slots: &mut [Option<Session>; MAX_PEERS], target_peer: u16) -> c_int {
+    let Some(slot) = slots.get_mut(usize::from(target_peer)) else {
+        return -EINVAL;
     };
-    unsafe { tgos_ivc_backend_unlock() };
-    result
+    if let Some(mut session) = slot.take() {
+        session.shutdown();
+    }
+    if slots.iter().all(Option::is_none) {
+        unsafe {
+            tgos_ivc_backend_disable_interrupts();
+            tgos_ivc_backend_reset_event();
+        }
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tgos_ivc_close_peer_result(peer_id: u16) -> c_int {
+    let _guard = match ApiGuard::lock() {
+        Ok(guard) => guard,
+        Err(error) => return error,
+    };
+    // SAFETY: the backend mutex is held for the complete slot teardown.
+    let slots = unsafe { &mut *STATE.0.get() };
+    close_peer_locked(slots, peer_id)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tgos_ivc_close_result() -> c_int {
+    match legacy_peer() {
+        Ok(target) => tgos_ivc_close_peer_result(target),
+        Err(error) => error,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tgos_ivc_close() {
+    let _ = tgos_ivc_close_result();
+}
+
+fn payload_capacity_on(target_peer: u16) -> usize {
+    match with_session_mut(target_peer, Session::payload_capacity) {
+        Ok(capacity) => capacity,
+        Err(_) => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tgos_ivc_payload_capacity_peer(peer_id: u16) -> usize {
+    payload_capacity_on(peer_id)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tgos_ivc_payload_capacity() -> usize {
-    let result = unsafe { tgos_ivc_backend_lock() };
-    if result != 0 {
-        return 0;
+    match legacy_peer() {
+        Ok(target) => payload_capacity_on(target),
+        Err(_) => 0,
     }
-
-    // SAFETY: the backend mutex is held for the complete state access.
-    let capacity = unsafe {
-        match (&mut *STATE.0.get()).as_mut() {
-            Some(session) => session.payload_capacity(),
-            None => 0,
-        }
-    };
-    unsafe { tgos_ivc_backend_unlock() };
-    capacity
 }
 
-/// Copy bytes into the local owner-only payload window.
-///
-/// # Safety
-///
-/// When `len` is nonzero, `data` must point to `len` readable bytes for the
-/// duration of the call. The caller must not mutate those bytes concurrently.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn tgos_ivc_write_payload(
+unsafe fn write_payload_on(
+    target_peer: u16,
     offset: usize,
     data: *const c_void,
     len: usize,
@@ -866,54 +1209,228 @@ pub unsafe extern "C" fn tgos_ivc_write_payload(
         return -EINVAL;
     }
 
-    let result = unsafe { tgos_ivc_backend_lock() };
+    let result = ensure_ready(target_peer, Some(unsafe { tgos_ivc_backend_now_ms() }));
     if result != 0 {
         return result;
     }
 
-    // SAFETY: the backend mutex is held for the complete state and mapping
-    // access.
-    let result = unsafe {
-        match (&mut *STATE.0.get()).as_mut() {
-            Some(session) => session.write_payload(offset, data.cast::<u8>(), len),
-            None => -ENODEV,
-        }
-    };
-    unsafe { tgos_ivc_backend_unlock() };
-    result
+    match with_session_mut(target_peer, |session| {
+        session.write_payload(offset, data.cast::<u8>(), len)
+    }) {
+        Ok(result) => result,
+        Err(error) => error,
+    }
 }
 
-/// Copy bytes from the peer-owned read-only payload window.
-///
-/// # Safety
-///
-/// When `len` is nonzero, `data` must point to `len` writable bytes for the
-/// duration of the call. The caller must not access those bytes concurrently.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tgos_ivc_write_payload_peer(
+    peer_id: u16,
+    offset: usize,
+    data: *const c_void,
+    len: usize,
+) -> c_int {
+    unsafe { write_payload_on(peer_id, offset, data, len) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tgos_ivc_write_payload(
+    offset: usize,
+    data: *const c_void,
+    len: usize,
+) -> c_int {
+    match legacy_peer() {
+        Ok(target) => unsafe { write_payload_on(target, offset, data, len) },
+        Err(error) => error,
+    }
+}
+
+unsafe fn read_payload_on(target_peer: u16, offset: usize, data: *mut c_void, len: usize) -> c_int {
+    if len != 0 && data.is_null() {
+        return -EINVAL;
+    }
+
+    let result = ensure_ready(target_peer, Some(unsafe { tgos_ivc_backend_now_ms() }));
+    if result != 0 {
+        return result;
+    }
+
+    match with_session_mut(target_peer, |session| {
+        session.read_payload(offset, data.cast::<u8>(), len)
+    }) {
+        Ok(result) => result,
+        Err(error) => error,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tgos_ivc_read_payload_peer(
+    peer_id: u16,
+    offset: usize,
+    data: *mut c_void,
+    len: usize,
+) -> c_int {
+    unsafe { read_payload_on(peer_id, offset, data, len) }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tgos_ivc_read_payload(
     offset: usize,
     data: *mut c_void,
     len: usize,
 ) -> c_int {
-    if len != 0 && data.is_null() {
+    match legacy_peer() {
+        Ok(target) => unsafe { read_payload_on(target, offset, data, len) },
+        Err(error) => error,
+    }
+}
+
+unsafe fn write_shared_on(
+    peer_id: u16,
+    offset: u32,
+    len: u32,
+    timeout_ms: i32,
+    fill: SharedWriteFn,
+    context: *mut c_void,
+) -> c_int {
+    if len == 0 || !(0..=MAX_TIMEOUT_MS).contains(&timeout_ms) {
         return -EINVAL;
     }
-
-    let result = unsafe { tgos_ivc_backend_lock() };
+    let deadline = deadline_from(timeout_ms);
+    let result = ensure_ready(peer_id, deadline);
     if result != 0 {
         return result;
     }
 
-    // SAFETY: the backend mutex is held for the complete state and mapping
-    // access.
-    let result = unsafe {
-        match (&mut *STATE.0.get()).as_mut() {
-            Some(session) => session.read_payload(offset, data.cast::<u8>(), len),
-            None => -ENODEV,
+    loop {
+        let step = match with_session_mut(peer_id, |session| session.shared_write_step(offset, len))
+        {
+            Ok(step) => step,
+            Err(error) => return error,
+        };
+        match step {
+            SharedWriteStep::Immediate(error) => return error,
+            SharedWriteStep::Wait => {
+                let result = wait_for_event(deadline);
+                if result != 0 {
+                    return result;
+                }
+            }
+            SharedWriteStep::Reserved(reservation) => {
+                // SAFETY: the reservation points to the checked local shared
+                // range and the backend mutex is not held here. The caller
+                // contract requires fill to initialize the range and retain no
+                // pointer after returning.
+                unsafe {
+                    fill(
+                        reservation.pointer.cast(),
+                        reservation.metadata.descriptor().len() as usize,
+                        context,
+                    );
+                }
+                let result = match with_session_mut(peer_id, |session| {
+                    session.commit_shared_write(reservation)
+                }) {
+                    Ok(result) => result,
+                    Err(error) => error,
+                };
+                return result;
+            }
         }
+    }
+}
+
+#[unsafe(no_mangle)]
+/// Publish one shared descriptor through the selected peer session.
+///
+/// # Safety
+///
+/// `peer_id` must name a live serialized handle. `fill` must initialize its
+/// complete range, must not retain the pointer, and must not reenter the same
+/// handle. `context` must remain valid for the callback.
+pub unsafe extern "C" fn tgos_ivc_write_shared_peer(
+    peer_id: u16,
+    offset: u32,
+    len: u32,
+    timeout_ms: i32,
+    fill: Option<SharedWriteFn>,
+    context: *mut c_void,
+) -> c_int {
+    let Some(fill) = fill else {
+        return -EINVAL;
     };
-    unsafe { tgos_ivc_backend_unlock() };
-    result
+    unsafe { write_shared_on(peer_id, offset, len, timeout_ms, fill, context) }
+}
+
+unsafe fn read_shared_on(
+    peer_id: u16,
+    timeout_ms: i32,
+    consume: SharedReadFn,
+    context: *mut c_void,
+) -> c_int {
+    if !(0..=MAX_TIMEOUT_MS).contains(&timeout_ms) {
+        return -EINVAL;
+    }
+    let deadline = deadline_from(timeout_ms);
+    let result = ensure_ready(peer_id, deadline);
+    if result != 0 {
+        return result;
+    }
+
+    loop {
+        let step = match with_session_mut(peer_id, Session::shared_read_step) {
+            Ok(step) => step,
+            Err(error) => return error,
+        };
+        match step {
+            SharedReadStep::Immediate(error) => return error,
+            SharedReadStep::Wait => {
+                let result = wait_for_event(deadline);
+                if result != 0 {
+                    return result;
+                }
+            }
+            SharedReadStep::Reserved(reservation) => {
+                // SAFETY: the reservation points to the checked, immutable peer
+                // shared range and the backend mutex is not held here. The peer
+                // cannot rewrite it before release, and consume must retain no
+                // pointer after returning.
+                unsafe {
+                    consume(
+                        reservation.pointer.cast(),
+                        reservation.metadata.descriptor().len() as usize,
+                        context,
+                    );
+                }
+                let result = match with_session_mut(peer_id, |session| {
+                    session.release_shared_read(reservation)
+                }) {
+                    Ok(result) => result,
+                    Err(error) => error,
+                };
+                return result;
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+/// Consume and acknowledge one shared descriptor from the selected session.
+///
+/// # Safety
+///
+/// `peer_id` must name a live serialized handle. `consume` must not retain its
+/// pointer or reenter the same handle. `context` must remain valid for the
+/// callback.
+pub unsafe extern "C" fn tgos_ivc_read_shared_peer(
+    peer_id: u16,
+    timeout_ms: i32,
+    consume: Option<SharedReadFn>,
+    context: *mut c_void,
+) -> c_int {
+    let Some(consume) = consume else {
+        return -EINVAL;
+    };
+    unsafe { read_shared_on(peer_id, timeout_ms, consume, context) }
 }
 
 #[panic_handler]

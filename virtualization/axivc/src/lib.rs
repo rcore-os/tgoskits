@@ -10,6 +10,7 @@
 #[cfg(test)]
 extern crate std;
 
+mod descriptor;
 mod endpoint;
 mod event;
 mod ivshmem;
@@ -17,10 +18,15 @@ mod message;
 mod region;
 mod ring;
 
+pub use descriptor::{IvshmemPayloadDescriptor, IvshmemPayloadDescriptorError};
 pub use endpoint::IvcEndpoints;
 pub use event::{IvcPeerEventWaiter, fallback_poll, record_peer_event};
 pub use ivshmem::{
-    IvshmemMessageError, IvshmemMessagePort, IvshmemRegionRole, IvshmemSessionState,
+    IVSHMEM_LANE_MAX_PEERS, IVSHMEM_LANE_PAYLOAD_OFFSET, IVSHMEM_PCI_FEATURE_MESSAGE_LANES,
+    IvshmemFeatureNegotiation, IvshmemFeatures, IvshmemLaneError, IvshmemLaneLayout,
+    IvshmemMessageError, IvshmemMessagePort, IvshmemPayloadError, IvshmemPayloadMetadata,
+    IvshmemPayloadSession, IvshmemPayloadView, IvshmemPayloadWriter, IvshmemRegionRole,
+    IvshmemSessionState,
 };
 pub use message::{
     IvcMessageError, IvcMessageId, IvcMessageMeta, IvcMessageReceiver, IvcMessageSender,

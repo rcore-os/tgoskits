@@ -80,8 +80,9 @@ pub use ivshmem::{
     DoorbellEvent, EVENT_STATUS_OFFSET, ID_OFFSET, INTERRUPT_CONTROL_OFFSET, IvshmemDirectPlan,
     IvshmemError, IvshmemEventSink, IvshmemLink, IvshmemLinkRegistry, IvshmemMemoryLayout,
     IvshmemRegisters, LinkGeneration, LinkId, LinkProfile, MAX_PEERS_LIMIT, MAXIMUM_PEERS_OFFSET,
-    OUTPUT_SIZE_OFFSET, PeerAttachment, PeerId, PeerReservation, REGISTER_PAGE_SIZE,
-    SHARED_MEMORY_SIZE, STATE_OFFSET, SectionDesc, SharedBackingAllocator, SharedBarBacking,
+    MESSAGE_LANES_MAX_BAR2_SIZE, MESSAGE_LANES_MAX_PEERS, OUTPUT_SIZE_OFFSET, PeerAttachment,
+    PeerId, PeerReservation, REGISTER_PAGE_SIZE, SHARED_MEMORY_SIZE, STATE_OFFSET, SectionDesc,
+    SharedBackingAllocator, SharedBarBacking,
 };
 #[cfg(target_arch = "loongarch64")]
 // Reusable LoongArch device models. These are target-gated device packages,

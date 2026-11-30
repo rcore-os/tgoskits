@@ -4,7 +4,7 @@ AxVM 在 AArch64 上把 stage-2 写权限错误转化为客户机可观察的同
 
 ## 1. 问题与边界
 
-AxVM 的 ivshmem BAR2 将状态表和其他 peer 的输出节映射为 stage-2 只读页。`IvshmemDirectPlan::derive()` 决定权限，`AxStage2Remap::update()` 安装映射。Linux 用户进程尝试写这些页时，EL2 收到 stage-2 permission fault。修复前 `handle_data_abort()` 返回 `ArmVcpuError::Unsupported`，`ArmVcpu::run()` 因而终止整个 VM；修复前的复现中，两个 VM 分别在 IPA `0x0c000000`、`0x0c000008` 触发写入权限错误，并在套例的 `profile` 检查后停机。现在该路径向客户机注入同步外部数据中止。合并套例 `apps/linux/ivshmem/suite/main.c` 的 `expect_denied_write()` 因此可以确认客户机收到异常、共享数据保持不变，再继续轮询和 MSI-X 阶段。
+AxVM 的 ivshmem BAR2 将状态表和其他 peer 的输出节映射为 stage-2 只读页。`IvshmemDirectPlan::derive()` 决定权限，`AxStage2Remap::update()` 安装映射。Linux 用户进程尝试写这些页时，EL2 收到 stage-2 permission fault。修复前 `handle_data_abort()` 返回 `ArmVcpuError::Unsupported`，`ArmVcpu::run()` 因而终止整个 VM；修复前的复现中，两个 VM 分别在 IPA `0x0c000000`、`0x0c000008` 触发写入权限错误，并在当时套例的 `profile` 检查后停机。现在该路径向客户机注入同步外部数据中止。清理前的合并套例曾通过 `expect_denied_write()` 确认客户机收到异常、共享数据保持不变，再继续轮询和 MSI-X 阶段。
 
 ### 1.1 必须保留的保证
 
@@ -24,8 +24,8 @@ AxVM 的 ivshmem BAR2 将状态表和其他 peer 的输出节映射为 stage-2 �
 
 ### 2.2 验收、回滚与风险
 
-合并套例在修复前确定失败：两个 Linux peer 写入 BAR2 只读 section 后，AxVM 以 `Unsupported` 停止 VM。完成的注入实现已在同一 QEMU 套例中通过 `deny-write-state`、`deny-write-output`，并由客户机检查写入前后共享字节一致；单纯输出成功文字不足以证明拒写。用上游 v0.0.15 的 Linux 镜像、同版本 `axvisor.ko` 和 ArceOS peer 运行后，三 peer 轮询交换、UIO 绑定、MSI-X 双向门铃以及最终 `IVSHMEM_PCI_SUITE_PASSED` 均通过；`qemu/aarch64/pci-memory-test`、`qemu/aarch64/ivc-local` 和 `qemu/aarch64/ivc-arceos` 原有回归也继续通过。标准库验证入口为 `cargo xtask test --since <base-ref>`，定向选择 31 个受影响包并全部通过，其中 `axvm` 通过 464/464；该定向结果不代表全工作区测试全部通过。
+合并套例在修复前确定失败：两个 Linux peer 写入 BAR2 只读 section 后，AxVM 以 `Unsupported` 停止 VM。完成的注入实现已在同一 QEMU 套例中通过 `deny-write-state`、`deny-write-output`，并由客户机检查写入前后共享字节一致；单纯输出成功文字不足以证明拒写。用上游 v0.0.15 的 Linux 镜像、同版本 `axvisor.ko` 和 ArceOS peer 运行后，三 peer 轮询交换、UIO 绑定、MSI-X 双向门铃以及最终 `IVSHMEM_PCI_SUITE_PASSED` 均通过；`qemu/aarch64/pci-memory-test`、`qemu/aarch64/ivc-local` 和 `qemu/aarch64/ivc-arceos` 原有回归也继续通过。这些 ivshmem 结果是清理旧用例前的历史记录；当前 live 入口为 `qemu/aarch64/ivshmem-mesh` 和需要预先准备输入的 `qemu/aarch64/ivshmem-mix`。标准库验证入口为 `cargo xtask test --since <base-ref>`，定向选择 31 个受影响包并全部通过，其中 `axvm` 通过 464/464；该定向结果不代表全工作区测试全部通过。
 
 `handle_data_abort()` 的 MMIO 解码路径不再提前推进 PC。设备访问成功完成后由 owned completion 负责单次推进；nested-fault 回退保留故障指令 PC 供客户机重试。当前 `Exit` 的 PC 与注入后的 `GuestContext` PC 仍是同一机器来源的两个已保存拷贝，后续应把访问集中到同一个 AxCPU 表示；该表示重复不等同于 MMIO 路径仍存在双重推进。
 
-改动不迁移持久状态；回滚注入会恢复 VM 遇拒写即停止的旧行为，套例将重新标红。错误向量、地址或跨 vCPU 状态污染可能导致客户机内核崩溃或权限处理错误，回归测试需同时覆盖拒绝未初始化 `VBAR_EL1`、非 EL0t 及 S1PTW 的失败路径。
+改动不迁移持久状态；回滚注入会恢复 VM 遇拒写即停止的旧行为，清理前套例会重新标红。错误向量、地址或跨 vCPU 状态污染可能导致客户机内核崩溃或权限处理错误，后续若恢复拒写回归，测试需同时覆盖拒绝未初始化 `VBAR_EL1`、非 EL0t 及 S1PTW 的失败路径。

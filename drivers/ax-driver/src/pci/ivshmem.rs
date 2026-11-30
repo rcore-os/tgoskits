@@ -35,11 +35,18 @@ const AXVISOR_CAPABILITY_MAGIC: u32 = 0x5649_5841; // "AXIV"
 const AXVISOR_TRANSPORT_PROTOCOL_NC: u16 = 0x4000;
 const AXVISOR_TRANSPORT_PROTOCOL_WB: u16 = 0x4001;
 const AXVISOR_TRANSPORT_FEATURE_PEER_EPOCH: u32 = 1 << 0;
-const MAX_PEERS_LIMIT: u32 = 15;
+const AXVISOR_TRANSPORT_FEATURE_MESSAGE_LANES: u32 = 1 << 1;
+const MAX_PEERS_LIMIT: u32 = 100;
+const MESSAGE_LANE_MIN_STRIDE: u64 = 0x3000;
 /// BAR2-relative base of the host-owned per-peer reset/detach epoch table.
 pub const STATE_EPOCH_OFFSET: u64 = 0x100;
+/// BAR2-relative epoch base for profiles with more than 64 peers.
+pub const STATE_EPOCH_EXTENDED_OFFSET: u64 = 0x200;
 /// Spacing between adjacent peer epoch entries.
 pub const STATE_EPOCH_STRIDE: u64 = 8;
+const STATE_EPOCH_SMALL_PEER_LIMIT: u32 = 64;
+const STATE_EPOCH_EXTENDED_PEER_START: u32 = STATE_EPOCH_SMALL_PEER_LIMIT + 1;
+const STATE_TABLE_SIZE: u64 = 0x1000;
 const REGISTER_BAR: u8 = 0;
 const MSIX_BAR: u8 = 1;
 const SHARED_BAR: u8 = 2;
@@ -68,6 +75,9 @@ pub struct IvshmemPciEndpoint {
     registers: Range<usize>,
     shared: Range<usize>,
     bar2_policy: IvshmemBar2Policy,
+    features: u32,
+    state_epoch_offset: usize,
+    state_epoch_stride: usize,
     irq: PciIrqLease,
     // Fields drop in declaration order. Tear down MSI-X while memory decode is
     // still enabled, then let the config owner disable the BAR aperture.
@@ -90,6 +100,21 @@ impl IvshmemPciEndpoint {
     /// Every CPU alias of [`Self::shared`] must use this policy.
     pub const fn bar2_policy(&self) -> IvshmemBar2Policy {
         self.bar2_policy
+    }
+
+    /// Feature bits from the validated AxVisor transport capability.
+    pub const fn transport_features(&self) -> u32 {
+        self.features
+    }
+
+    /// BAR2-relative base of the validated host-owned peer epoch table.
+    pub const fn state_epoch_offset(&self) -> usize {
+        self.state_epoch_offset
+    }
+
+    /// Spacing between the validated host-owned peer epoch entries.
+    pub const fn state_epoch_stride(&self) -> usize {
+        self.state_epoch_stride
     }
 
     /// The single MSI-X vector owned by this endpoint, initially disabled.
@@ -196,15 +221,15 @@ fn probe(mut probe: ProbePci<'_>) -> Result<(), OnProbeError> {
         | (u32::from(class.sub_class) << 16)
         | (u32::from(class.interface) << 8)
         | u32::from(class.revision_id);
-    let protocol = parse_axvisor_transport_capability(endpoint)?;
-    let Some(bar2_policy) = policy_for_profile(class_revision, protocol) else {
+    let transport = parse_axvisor_transport_capability(endpoint)?;
+    let Some(bar2_policy) = policy_for_profile(class_revision, transport.protocol) else {
         return Err(OnProbeError::other(format!(
             "ivshmem PCI endpoint {} has unsupported class/revision {class_revision:#010x} and \
              AxVisor protocol {:#06x}; expected {NORMAL_NC_CLASS_REVISION:#010x} with \
              {AXVISOR_TRANSPORT_PROTOCOL_NC:#06x}, or {NORMAL_WB_CLASS_REVISION:#010x} with \
              {AXVISOR_TRANSPORT_PROTOCOL_WB:#06x}",
             endpoint.address(),
-            protocol
+            transport.protocol
         )));
     };
 
@@ -228,6 +253,9 @@ fn probe(mut probe: ProbePci<'_>) -> Result<(), OnProbeError> {
                     registers,
                     shared,
                     bar2_policy,
+                    features: transport.features,
+                    state_epoch_offset: transport.state_epoch_offset,
+                    state_epoch_stride: transport.state_epoch_stride,
                     irq,
                     _owner: owner,
                 }));
@@ -243,7 +271,17 @@ fn probe(mut probe: ProbePci<'_>) -> Result<(), OnProbeError> {
     }
 }
 
-fn parse_axvisor_transport_capability(endpoint: &Endpoint) -> Result<u16, OnProbeError> {
+#[derive(Clone, Copy)]
+struct ValidatedTransport {
+    protocol: u16,
+    features: u32,
+    state_epoch_offset: usize,
+    state_epoch_stride: usize,
+}
+
+fn parse_axvisor_transport_capability(
+    endpoint: &Endpoint,
+) -> Result<ValidatedTransport, OnProbeError> {
     for capability in endpoint.capabilities() {
         let PciCapability::Vendor(address) = capability else {
             continue;
@@ -284,27 +322,78 @@ fn parse_axvisor_transport_capability(endpoint: &Endpoint) -> Result<u16, OnProb
                 protocol_and_padding as u16
             ))
         })?;
-        let peer_geometry_valid = match policy {
-            IvshmemBar2Policy::NormalNonCacheable => (1..=MAX_PEERS_LIMIT).contains(&max_peers),
-            IvshmemBar2Policy::NormalWriteBackInnerShareable => max_peers == 2 && common_size == 0,
-        };
+        let peer_geometry_valid =
+            peer_geometry_valid(policy, max_peers, common_size, output_size, features);
+        let epoch_geometry_valid = state_epoch_range_valid(max_peers, epoch_offset, epoch_stride);
         if magic == AXVISOR_CAPABILITY_MAGIC
             && features & AXVISOR_TRANSPORT_FEATURE_PEER_EPOCH != 0
-            && epoch_offset == STATE_EPOCH_OFFSET as u32
-            && epoch_stride == STATE_EPOCH_STRIDE as u32
+            && epoch_geometry_valid
             && common_size.is_multiple_of(0x1000)
             && output_size != 0
             && output_size.is_multiple_of(0x1000)
             && peer_geometry_valid
         {
-            return Ok(protocol_and_padding as u16);
+            return Ok(ValidatedTransport {
+                protocol: protocol_and_padding as u16,
+                features,
+                state_epoch_offset: epoch_offset as usize,
+                state_epoch_stride: epoch_stride as usize,
+            });
         }
-        return Err(malformed());
+        return Err(OnProbeError::other(format!(
+            "ivshmem PCI endpoint {} has incompatible AxVisor transport capability at config \
+             offset {offset:#x}: magic={magic:#010x}, protocol={:#06x}, \
+             features={features:#010x}, epoch={epoch_offset:#x}/{epoch_stride:#x}, \
+             common={common_size:#x}, output={output_size:#x}, peers={max_peers}",
+            endpoint.address(),
+            protocol_and_padding as u16
+        )));
     }
     Err(OnProbeError::other(format!(
         "ivshmem PCI endpoint {} is missing the AxVisor 0x09 transport capability",
         endpoint.address()
     )))
+}
+
+const fn state_epoch_offset(max_peers: u32) -> Option<u64> {
+    match max_peers {
+        1..=STATE_EPOCH_SMALL_PEER_LIMIT => Some(STATE_EPOCH_OFFSET),
+        STATE_EPOCH_EXTENDED_PEER_START..=MAX_PEERS_LIMIT => Some(STATE_EPOCH_EXTENDED_OFFSET),
+        _ => None,
+    }
+}
+
+const fn state_epoch_range_valid(max_peers: u32, offset: u32, stride: u32) -> bool {
+    if stride != STATE_EPOCH_STRIDE as u32 {
+        return false;
+    }
+    let Some(expected_offset) = state_epoch_offset(max_peers) else {
+        return false;
+    };
+    if offset != expected_offset as u32 {
+        return false;
+    }
+    let end = expected_offset + max_peers as u64 * STATE_EPOCH_STRIDE;
+    end <= STATE_TABLE_SIZE
+}
+
+fn peer_geometry_valid(
+    policy: IvshmemBar2Policy,
+    max_peers: u32,
+    common_size: u32,
+    output_size: u32,
+    features: u32,
+) -> bool {
+    let message_lanes = features & AXVISOR_TRANSPORT_FEATURE_MESSAGE_LANES != 0;
+    let lane_geometry_valid = matches!(max_peers, 3..=MAX_PEERS_LIMIT)
+        && common_size == 0
+        && u64::from(max_peers - 1) * MESSAGE_LANE_MIN_STRIDE <= u64::from(output_size);
+    match policy {
+        IvshmemBar2Policy::NormalNonCacheable if message_lanes => lane_geometry_valid,
+        IvshmemBar2Policy::NormalNonCacheable => max_peers == 2,
+        IvshmemBar2Policy::NormalWriteBackInnerShareable if message_lanes => lane_geometry_valid,
+        IvshmemBar2Policy::NormalWriteBackInnerShareable => max_peers == 2 && common_size == 0,
+    }
 }
 
 const fn transport_policy(protocol: u16) -> Option<IvshmemBar2Policy> {
@@ -529,5 +618,149 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn peer_geometry_matches_legacy_and_message_lane_profiles() {
+        assert!(peer_geometry_valid(
+            IvshmemBar2Policy::NormalNonCacheable,
+            2,
+            0,
+            0x7000,
+            0
+        ));
+        assert!(peer_geometry_valid(
+            IvshmemBar2Policy::NormalNonCacheable,
+            2,
+            0x1000,
+            0x7000,
+            0
+        ));
+        assert!(!peer_geometry_valid(
+            IvshmemBar2Policy::NormalNonCacheable,
+            3,
+            0,
+            0x7000,
+            0
+        ));
+        assert!(peer_geometry_valid(
+            IvshmemBar2Policy::NormalNonCacheable,
+            3,
+            0,
+            0x6000,
+            AXVISOR_TRANSPORT_FEATURE_MESSAGE_LANES
+        ));
+        assert!(peer_geometry_valid(
+            IvshmemBar2Policy::NormalNonCacheable,
+            100,
+            0,
+            0x1a_0000,
+            AXVISOR_TRANSPORT_FEATURE_MESSAGE_LANES
+        ));
+        assert!(!peer_geometry_valid(
+            IvshmemBar2Policy::NormalNonCacheable,
+            101,
+            0,
+            0x1a_1000,
+            AXVISOR_TRANSPORT_FEATURE_MESSAGE_LANES
+        ));
+        assert!(!peer_geometry_valid(
+            IvshmemBar2Policy::NormalNonCacheable,
+            2,
+            0,
+            0x7000,
+            AXVISOR_TRANSPORT_FEATURE_MESSAGE_LANES
+        ));
+        assert!(!peer_geometry_valid(
+            IvshmemBar2Policy::NormalNonCacheable,
+            3,
+            0x1000,
+            0x6000,
+            AXVISOR_TRANSPORT_FEATURE_MESSAGE_LANES
+        ));
+        assert!(!peer_geometry_valid(
+            IvshmemBar2Policy::NormalNonCacheable,
+            3,
+            0,
+            0x5000,
+            AXVISOR_TRANSPORT_FEATURE_MESSAGE_LANES
+        ));
+        assert!(peer_geometry_valid(
+            IvshmemBar2Policy::NormalWriteBackInnerShareable,
+            2,
+            0,
+            0x7000,
+            0
+        ));
+        assert!(!peer_geometry_valid(
+            IvshmemBar2Policy::NormalWriteBackInnerShareable,
+            3,
+            0,
+            0x6000,
+            0
+        ));
+        assert!(!peer_geometry_valid(
+            IvshmemBar2Policy::NormalWriteBackInnerShareable,
+            3,
+            0x1000,
+            0x6000,
+            AXVISOR_TRANSPORT_FEATURE_MESSAGE_LANES
+        ));
+        assert!(peer_geometry_valid(
+            IvshmemBar2Policy::NormalWriteBackInnerShareable,
+            3,
+            0,
+            0x6000,
+            AXVISOR_TRANSPORT_FEATURE_MESSAGE_LANES
+        ));
+        assert!(peer_geometry_valid(
+            IvshmemBar2Policy::NormalWriteBackInnerShareable,
+            100,
+            0,
+            0x1a_0000,
+            AXVISOR_TRANSPORT_FEATURE_MESSAGE_LANES
+        ));
+        assert!(!peer_geometry_valid(
+            IvshmemBar2Policy::NormalWriteBackInnerShareable,
+            2,
+            0,
+            0x7000,
+            AXVISOR_TRANSPORT_FEATURE_MESSAGE_LANES
+        ));
+    }
+
+    #[test]
+    fn epoch_table_base_moves_after_the_sixty_four_peer_profile() {
+        assert_eq!(state_epoch_offset(2), Some(STATE_EPOCH_OFFSET));
+        assert_eq!(state_epoch_offset(64), Some(STATE_EPOCH_OFFSET));
+        assert_eq!(state_epoch_offset(65), Some(STATE_EPOCH_EXTENDED_OFFSET));
+        assert_eq!(state_epoch_offset(100), Some(STATE_EPOCH_EXTENDED_OFFSET));
+        assert_eq!(state_epoch_offset(101), None);
+
+        assert!(state_epoch_range_valid(
+            64,
+            STATE_EPOCH_OFFSET as u32,
+            STATE_EPOCH_STRIDE as u32
+        ));
+        assert!(!state_epoch_range_valid(
+            64,
+            STATE_EPOCH_EXTENDED_OFFSET as u32,
+            STATE_EPOCH_STRIDE as u32
+        ));
+        assert!(state_epoch_range_valid(
+            100,
+            STATE_EPOCH_EXTENDED_OFFSET as u32,
+            STATE_EPOCH_STRIDE as u32
+        ));
+        assert!(!state_epoch_range_valid(
+            100,
+            STATE_EPOCH_OFFSET as u32,
+            STATE_EPOCH_STRIDE as u32
+        ));
+        assert!(!state_epoch_range_valid(
+            100,
+            STATE_EPOCH_EXTENDED_OFFSET as u32,
+            STATE_EPOCH_STRIDE as u32 * 2
+        ));
     }
 }

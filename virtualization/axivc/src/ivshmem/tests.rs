@@ -5,22 +5,32 @@ use std::{
 };
 
 use super::{
-    IVSHMEM_MESSAGE_CHANNEL_SIZE, IvshmemMessageError, IvshmemMessageHeaderLayout,
-    IvshmemMessagePort, IvshmemSessionState,
+    IVSHMEM_LANE_PAYLOAD_OFFSET, IVSHMEM_MESSAGE_CHANNEL_SIZE, IvshmemFeatureNegotiation,
+    IvshmemFeatures, IvshmemMessageError, IvshmemMessageHeaderLayout, IvshmemMessagePort,
+    IvshmemPayloadError, IvshmemRegionRole, IvshmemSessionState,
 };
-use crate::{IVC_RING_CAPACITY, IVC_SLOT_FRAGMENT_CAPACITY, IvcEndpoints, IvcMessageError};
+use crate::{
+    IVC_RING_CAPACITY, IVC_SLOT_FRAGMENT_CAPACITY, IvcEndpoints, IvcMessageError,
+    IvshmemPayloadDescriptorError,
+};
+
+const TEST_OUTPUT_SIZE: usize = 0x4000;
 
 #[repr(C, align(256))]
-struct TestOutput([u8; IVSHMEM_MESSAGE_CHANNEL_SIZE]);
+struct TestOutput([u8; TEST_OUTPUT_SIZE]);
 
 impl TestOutput {
     fn new() -> Box<Self> {
-        Box::new(Self([0; IVSHMEM_MESSAGE_CHANNEL_SIZE]))
+        Box::new(Self([0; TEST_OUTPUT_SIZE]))
     }
 
     fn address(&mut self) -> *mut u8 {
         self.0.as_mut_ptr()
     }
+}
+
+fn write_u32(output: &mut TestOutput, offset: usize, value: u32) {
+    output.0[offset..offset + size_of::<u32>()].copy_from_slice(&value.to_ne_bytes());
 }
 
 #[test]
@@ -179,9 +189,9 @@ fn peer_restart_rejects_old_data_and_allows_a_new_session() {
     let mut new_left_port = unsafe {
         IvshmemMessagePort::attach(
             left_address,
-            IVSHMEM_MESSAGE_CHANNEL_SIZE,
+            TEST_OUTPUT_SIZE,
             right_address.cast_const(),
-            IVSHMEM_MESSAGE_CHANNEL_SIZE,
+            TEST_OUTPUT_SIZE,
         )
     }
     .unwrap();
@@ -208,9 +218,9 @@ fn peer_restart_rejects_old_data_and_allows_a_new_session() {
     let mut new_right_port = unsafe {
         IvshmemMessagePort::attach(
             right_address,
-            IVSHMEM_MESSAGE_CHANNEL_SIZE,
+            TEST_OUTPUT_SIZE,
             left_address.cast_const(),
-            IVSHMEM_MESSAGE_CHANNEL_SIZE,
+            TEST_OUTPUT_SIZE,
         )
     }
     .unwrap();
@@ -248,6 +258,386 @@ fn incarnation_never_wraps_to_zero() {
     );
 }
 
+#[test]
+fn feature_negotiation_defaults_to_none() {
+    let mut left_output = TestOutput::new();
+    let mut right_output = TestOutput::new();
+    let left_address = left_output.address();
+    let right_address = right_output.address();
+    // SAFETY: both test outputs are live and distinct.
+    let (mut left_port, mut right_port) = unsafe { attach_pair(left_address, right_address) };
+    begin_pair(&mut left_port, &mut right_port);
+    let ((_left_endpoints, left_features), (_right_endpoints, right_features)) =
+        poll_and_connect_with_features(&mut left_port, &mut right_port);
+
+    assert_eq!(left_features.local_requested(), IvshmemFeatures::NONE);
+    assert_eq!(left_features.peer_requested(), IvshmemFeatures::NONE);
+    assert_eq!(left_features.enabled(), IvshmemFeatures::NONE);
+    assert_eq!(right_features.enabled(), IvshmemFeatures::NONE);
+}
+
+#[test]
+fn feature_negotiation_uses_intersection_and_ignores_unknown_bits() {
+    let mut left_output = TestOutput::new();
+    let mut right_output = TestOutput::new();
+    let left_address = left_output.address();
+    let right_address = right_output.address();
+    let mut left_port = unsafe {
+        attach_with_features(
+            left_address,
+            right_address,
+            IvshmemFeatures::PAYLOAD_DESCRIPTOR,
+        )
+    };
+    let mut right_port = unsafe {
+        attach_with_features(
+            right_address,
+            left_address,
+            IvshmemFeatures::PAYLOAD_DESCRIPTOR,
+        )
+    };
+    let (left_incarnation, right_incarnation) = begin_pair(&mut left_port, &mut right_port);
+    write_u32(
+        &mut right_output,
+        offset_of!(IvshmemMessageHeaderLayout, features),
+        IvshmemFeatures::PAYLOAD_DESCRIPTOR.bits() | (1 << 31),
+    );
+    write_u32(
+        &mut right_output,
+        offset_of!(IvshmemMessageHeaderLayout, feature_incarnation),
+        right_incarnation.get(),
+    );
+    assert_eq!(left_incarnation.get(), 1);
+
+    let ((_left_endpoints, features), (_right_endpoints, _)) =
+        poll_and_connect_with_features(&mut left_port, &mut right_port);
+    assert_eq!(
+        features.local_requested(),
+        IvshmemFeatures::PAYLOAD_DESCRIPTOR
+    );
+    assert_eq!(
+        features.peer_requested(),
+        IvshmemFeatures::PAYLOAD_DESCRIPTOR
+    );
+    assert_eq!(features.enabled(), IvshmemFeatures::PAYLOAD_DESCRIPTOR);
+
+    let mut left_output = TestOutput::new();
+    let mut right_output = TestOutput::new();
+    let left_address = left_output.address();
+    let right_address = right_output.address();
+    let mut left_port = unsafe {
+        attach_with_features(
+            left_address,
+            right_address,
+            IvshmemFeatures::PAYLOAD_DESCRIPTOR,
+        )
+    };
+    let mut right_port =
+        unsafe { attach_with_features(right_address, left_address, IvshmemFeatures::NONE) };
+    begin_pair(&mut left_port, &mut right_port);
+    let ((_left_endpoints, features), (_right_endpoints, _)) =
+        poll_and_connect_with_features(&mut left_port, &mut right_port);
+    assert_eq!(features.enabled(), IvshmemFeatures::NONE);
+}
+
+#[test]
+fn stale_feature_bitmap_without_matching_incarnation_is_ignored() {
+    let mut left_output = TestOutput::new();
+    let mut right_output = TestOutput::new();
+    let left_address = left_output.address();
+    let right_address = right_output.address();
+    let mut left_port = unsafe {
+        attach_with_features(
+            left_address,
+            right_address,
+            IvshmemFeatures::PAYLOAD_DESCRIPTOR,
+        )
+    };
+    let mut right_port = unsafe {
+        attach_with_features(
+            right_address,
+            left_address,
+            IvshmemFeatures::PAYLOAD_DESCRIPTOR,
+        )
+    };
+    begin_pair(&mut left_port, &mut right_port);
+    // Simulate old code reusing backing: its bitmap and owning incarnation are
+    // not updated with the new native incarnation.
+    write_u32(
+        &mut left_output,
+        offset_of!(IvshmemMessageHeaderLayout, features),
+        IvshmemFeatures::PAYLOAD_DESCRIPTOR.bits(),
+    );
+    write_u32(
+        &mut left_output,
+        offset_of!(IvshmemMessageHeaderLayout, feature_incarnation),
+        0,
+    );
+
+    let ((_left_endpoints, left_features), (_right_endpoints, right_features)) =
+        poll_and_connect_with_features(&mut left_port, &mut right_port);
+    assert_eq!(left_features.enabled(), IvshmemFeatures::NONE);
+    assert_eq!(right_features.enabled(), IvshmemFeatures::NONE);
+}
+
+#[test]
+fn peer_incarnation_change_discards_negotiated_features() {
+    let mut left_output = TestOutput::new();
+    let mut right_output = TestOutput::new();
+    let left_address = left_output.address();
+    let right_address = right_output.address();
+    let mut left_port = unsafe {
+        attach_with_features(
+            left_address,
+            right_address,
+            IvshmemFeatures::PAYLOAD_DESCRIPTOR,
+        )
+    };
+    let mut right_port = unsafe {
+        attach_with_features(
+            right_address,
+            left_address,
+            IvshmemFeatures::PAYLOAD_DESCRIPTOR,
+        )
+    };
+    begin_pair(&mut left_port, &mut right_port);
+    let ((left_endpoints, left_features), (right_endpoints, right_features)) =
+        poll_and_connect_with_features(&mut left_port, &mut right_port);
+    assert_eq!(left_features.enabled(), IvshmemFeatures::PAYLOAD_DESCRIPTOR);
+    assert_eq!(
+        right_features.enabled(),
+        IvshmemFeatures::PAYLOAD_DESCRIPTOR
+    );
+
+    drop((left_endpoints, left_port));
+    let mut restarted_left_port = unsafe {
+        IvshmemMessagePort::attach(
+            left_address,
+            TEST_OUTPUT_SIZE,
+            right_address.cast_const(),
+            TEST_OUTPUT_SIZE,
+        )
+    }
+    .unwrap();
+    unsafe { restarted_left_port.begin_session() }.unwrap();
+    assert!(right_port.negotiated_features().unwrap().is_none());
+    assert!(matches!(
+        right_port.session_state().unwrap(),
+        IvshmemSessionState::PeerChanged { .. }
+    ));
+
+    drop((right_endpoints, right_port));
+    let mut restarted_right_port = unsafe {
+        IvshmemMessagePort::attach(
+            right_address,
+            TEST_OUTPUT_SIZE,
+            left_address.cast_const(),
+            TEST_OUTPUT_SIZE,
+        )
+    }
+    .unwrap();
+    unsafe { restarted_right_port.begin_session() }.unwrap();
+    let ((_left_endpoints, left_features), (_right_endpoints, right_features)) =
+        poll_and_connect_with_features(&mut restarted_left_port, &mut restarted_right_port);
+    assert_eq!(left_features.enabled(), IvshmemFeatures::NONE);
+    assert_eq!(right_features.enabled(), IvshmemFeatures::NONE);
+}
+
+#[test]
+fn direct_payload_waits_for_ack_and_reuses_credit() {
+    const FIRST: &[u8] = b"first direct payload";
+    const SECOND: &[u8] = b"second direct payload";
+
+    let mut left_output = TestOutput::new();
+    let mut right_output = TestOutput::new();
+    let left_address = left_output.address();
+    let right_address = right_output.address();
+    let mut left_port = unsafe {
+        attach_with_features(
+            left_address,
+            right_address,
+            IvshmemFeatures::PAYLOAD_DESCRIPTOR,
+        )
+    };
+    let mut right_port = unsafe {
+        attach_with_features(
+            right_address,
+            left_address,
+            IvshmemFeatures::PAYLOAD_DESCRIPTOR,
+        )
+    };
+    begin_pair(&mut left_port, &mut right_port);
+    let ((_left_endpoints, left_features), (_right_endpoints, _)) =
+        poll_and_connect_with_features(&mut left_port, &mut right_port);
+    assert!(
+        left_features
+            .enabled()
+            .contains(IvshmemFeatures::PAYLOAD_DESCRIPTOR)
+    );
+
+    let left_payload = left_port.open_payload_session().unwrap();
+    assert_eq!(
+        left_payload.available_len(),
+        TEST_OUTPUT_SIZE - IVSHMEM_LANE_PAYLOAD_OFFSET
+    );
+    assert!(matches!(
+        left_payload.publish_payload(&mut left_port, 0, 0),
+        Err(IvshmemPayloadError::Descriptor(
+            IvshmemPayloadDescriptorError::EmptyPayload
+        ))
+    ));
+
+    let mut writer = left_payload
+        .publish_payload(&mut left_port, 0x40, FIRST.len() as u32)
+        .unwrap();
+    assert_eq!(writer.metadata().sequence(), 1);
+    // SAFETY: the writer has an exclusive port borrow and validates this range
+    // against both attached payload windows.
+    unsafe {
+        writer.with_bytes_mut(|bytes| bytes.copy_from_slice(FIRST));
+    }
+    assert_eq!(writer.commit().unwrap().sequence(), 1);
+
+    assert!(matches!(
+        left_payload.publish_payload(&mut left_port, 0, 1),
+        Err(IvshmemPayloadError::Busy { sequence: 1 })
+    ));
+
+    // The receiver intentionally opens only after the sender published.
+    let right_payload = right_port.open_payload_session().unwrap();
+    let view = right_payload
+        .poll_payload(&mut right_port)
+        .unwrap()
+        .unwrap();
+    assert_eq!(view.metadata().sequence(), 1);
+    assert_eq!(view.metadata().descriptor().offset(), 0x40);
+    // SAFETY: poll_payload validated the range and the sender cannot rewrite it
+    // before this token is acknowledged.
+    unsafe {
+        view.with_bytes(|bytes| assert_eq!(bytes, FIRST));
+    }
+    right_payload
+        .release_payload(&mut right_port, view)
+        .unwrap();
+    assert!(left_payload.has_send_credit(&mut left_port).unwrap());
+
+    assert!(matches!(
+        left_payload.publish_payload(&mut left_port, 0x0fff, 2),
+        Err(IvshmemPayloadError::Descriptor(
+            IvshmemPayloadDescriptorError::OutOfBounds {
+                offset: 0x0fff,
+                len: 2,
+                payload_window_size: 0x1000,
+            }
+        ))
+    ));
+    assert!(
+        right_payload
+            .poll_payload(&mut right_port)
+            .unwrap()
+            .is_none()
+    );
+
+    let mut writer = left_payload
+        .publish_payload(&mut left_port, 0x80, SECOND.len() as u32)
+        .unwrap();
+    assert_eq!(writer.metadata().sequence(), 2);
+    // SAFETY: same exclusive, bounded writer contract as the first transfer.
+    unsafe {
+        writer.with_bytes_mut(|bytes| bytes.copy_from_slice(SECOND));
+    }
+    assert_eq!(writer.commit().unwrap().sequence(), 2);
+
+    let view = right_payload
+        .poll_payload(&mut right_port)
+        .unwrap()
+        .unwrap();
+    assert_eq!(view.metadata().sequence(), 2);
+    // SAFETY: the second transfer is still unacknowledged.
+    unsafe {
+        view.with_bytes(|bytes| assert_eq!(bytes, SECOND));
+    }
+    right_payload
+        .release_payload(&mut right_port, view)
+        .unwrap();
+    assert!(left_payload.has_send_credit(&mut left_port).unwrap());
+}
+
+#[test]
+fn reset_invalidates_unreleased_payload_token() {
+    let mut left_output = TestOutput::new();
+    let mut right_output = TestOutput::new();
+    let left_address = left_output.address();
+    let right_address = right_output.address();
+    let mut left_port = unsafe {
+        attach_with_features(
+            left_address,
+            right_address,
+            IvshmemFeatures::PAYLOAD_DESCRIPTOR,
+        )
+    };
+    let mut right_port = unsafe {
+        attach_with_features(
+            right_address,
+            left_address,
+            IvshmemFeatures::PAYLOAD_DESCRIPTOR,
+        )
+    };
+    begin_pair(&mut left_port, &mut right_port);
+    poll_until_ready(&mut left_port, &mut right_port);
+
+    let left_payload = left_port.open_payload_session().unwrap();
+    let mut writer = left_payload.publish_payload(&mut left_port, 0, 4).unwrap();
+    // SAFETY: this writer exclusively owns the checked four-byte range.
+    unsafe {
+        writer.with_bytes_mut(|bytes| bytes.copy_from_slice(b"old!"));
+    }
+    writer.commit().unwrap();
+
+    let right_payload = right_port.open_payload_session().unwrap();
+    let old_token = right_payload
+        .poll_payload(&mut right_port)
+        .unwrap()
+        .unwrap();
+    // SAFETY: the token is still current before either side resets.
+    unsafe {
+        old_token.with_bytes(|bytes| assert_eq!(bytes, b"old!"));
+    }
+
+    // SAFETY: no endpoint or payload operation borrows either port. The old
+    // token is retained only to prove its subsequent rejection.
+    unsafe {
+        left_port.begin_session().unwrap();
+        right_port.begin_session().unwrap();
+    }
+    assert!(matches!(
+        right_payload.release_payload(&mut right_port, old_token),
+        Err(IvshmemPayloadError::SessionChanged)
+    ));
+}
+
+#[test]
+fn feature_negotiation_does_not_relax_required_geometry() {
+    let mut left_output = TestOutput::new();
+    let mut right_output = TestOutput::new();
+    let left_address = left_output.address();
+    let right_address = right_output.address();
+    let (mut left_port, mut right_port) = unsafe { attach_pair(left_address, right_address) };
+    begin_pair(&mut left_port, &mut right_port);
+    write_u32(
+        &mut left_output,
+        offset_of!(IvshmemMessageHeaderLayout, channel_size),
+        (IVSHMEM_MESSAGE_CHANNEL_SIZE - 1) as u32,
+    );
+    assert!(matches!(
+        right_port.poll_handshake(),
+        Err(IvshmemMessageError::UnsupportedLayout {
+            role: IvshmemRegionRole::PeerOutput,
+            ..
+        })
+    ));
+}
+
 unsafe fn attach_pair<'a>(
     left_address: *mut u8,
     right_address: *mut u8,
@@ -258,9 +648,9 @@ unsafe fn attach_pair<'a>(
     let left_port = unsafe {
         IvshmemMessagePort::attach(
             left_address,
-            IVSHMEM_MESSAGE_CHANNEL_SIZE,
+            TEST_OUTPUT_SIZE,
             right_address.cast_const(),
-            IVSHMEM_MESSAGE_CHANNEL_SIZE,
+            TEST_OUTPUT_SIZE,
         )
     }
     .unwrap();
@@ -268,13 +658,46 @@ unsafe fn attach_pair<'a>(
     let right_port = unsafe {
         IvshmemMessagePort::attach(
             right_address,
-            IVSHMEM_MESSAGE_CHANNEL_SIZE,
+            TEST_OUTPUT_SIZE,
             left_address.cast_const(),
-            IVSHMEM_MESSAGE_CHANNEL_SIZE,
+            TEST_OUTPUT_SIZE,
         )
     }
     .unwrap();
     (left_port, right_port)
+}
+
+unsafe fn attach_with_features<'a>(
+    local_address: *mut u8,
+    peer_address: *mut u8,
+    features: IvshmemFeatures,
+) -> IvshmemMessagePort<'a> {
+    // SAFETY: the caller provides distinct live test outputs with one writer
+    // for the returned local port.
+    unsafe {
+        IvshmemMessagePort::attach_with_features(
+            local_address,
+            TEST_OUTPUT_SIZE,
+            peer_address.cast_const(),
+            TEST_OUTPUT_SIZE,
+            features,
+        )
+    }
+    .unwrap()
+}
+
+fn begin_pair(
+    left: &mut IvshmemMessagePort<'_>,
+    right: &mut IvshmemMessagePort<'_>,
+) -> (core::num::NonZeroU32, core::num::NonZeroU32) {
+    // SAFETY: these fresh test ports have no endpoint from an earlier
+    // generation, and each output has one writer.
+    let left = unsafe { left.begin_session() }.unwrap();
+    // SAFETY: symmetric fresh peer output region.
+    let right = unsafe { right.begin_session() }.unwrap();
+    assert_eq!(left.get(), 1);
+    assert_eq!(right.get(), 1);
+    (left, right)
 }
 
 fn start_and_connect<'a>(
@@ -302,13 +725,32 @@ fn poll_and_connect<'a>(
     left: &mut IvshmemMessagePort<'a>,
     right: &mut IvshmemMessagePort<'a>,
 ) -> (IvcEndpoints<'a>, IvcEndpoints<'a>) {
+    let ((left, _), (right, _)) = poll_and_connect_with_features(left, right);
+    (left, right)
+}
+
+fn poll_and_connect_with_features<'a>(
+    left: &mut IvshmemMessagePort<'a>,
+    right: &mut IvshmemMessagePort<'a>,
+) -> (
+    (IvcEndpoints<'a>, IvshmemFeatureNegotiation),
+    (IvcEndpoints<'a>, IvshmemFeatureNegotiation),
+) {
+    poll_until_ready(left, right);
+    (
+        left.try_connect_with_features().unwrap(),
+        right.try_connect_with_features().unwrap(),
+    )
+}
+
+fn poll_until_ready(left: &mut IvshmemMessagePort<'_>, right: &mut IvshmemMessagePort<'_>) {
     for _ in 0..4 {
         let left_state = left.poll_handshake().unwrap();
         let right_state = right.poll_handshake().unwrap();
         if matches!(left_state, IvshmemSessionState::Ready { .. })
             && matches!(right_state, IvshmemSessionState::Ready { .. })
         {
-            return (left.try_connect().unwrap(), right.try_connect().unwrap());
+            return;
         }
     }
     panic!("handshake did not converge");

@@ -12,14 +12,18 @@
 //! The first 256 bytes of every output region contain `u32` atomics at these
 //! byte offsets: magic 0, version 4, header size 8, channel size 12, slot size
 //! 16, slot count 20, incarnation 24, peer incarnation 28, session state 32,
-//! TX tail 36, and RX head 40. Message V1 slots begin at byte 256. Each slot is
-//! 256-byte aligned, so the channel occupies 8448 bytes. Control words use the
-//! peers' common native byte order; Message V1 frame fields remain
-//! little-endian.
+//! TX tail 36, RX head 40, optional feature bitmap 44, and the bitmap-owning
+//! incarnation 48. Direct-payload descriptors optionally use bytes 64..76.
+//! Message V1 slots begin at byte 256. Each slot is 256-byte aligned, so the
+//! channel occupies 8448 bytes. Payload bytes start at byte 12288. Control
+//! words use the peers' common native byte order; Message V1 frame fields
+//! remain little-endian.
 
 mod backend;
 mod channel;
 mod error;
+mod lanes;
+mod payload;
 
 use core::{
     mem::{align_of, offset_of, size_of},
@@ -29,6 +33,14 @@ use core::{
 pub(crate) use backend::{IvshmemSlotConsumer, IvshmemSlotProducer};
 pub(crate) use channel::{IvshmemLocalChannel, IvshmemPeerChannel};
 pub use error::{IvshmemMessageError, IvshmemRegionRole};
+pub use lanes::{
+    IVSHMEM_LANE_MAX_PEERS, IVSHMEM_LANE_PAYLOAD_OFFSET, IVSHMEM_PCI_FEATURE_MESSAGE_LANES,
+    IvshmemLaneError, IvshmemLaneLayout,
+};
+pub use payload::{
+    IvshmemPayloadError, IvshmemPayloadMetadata, IvshmemPayloadSession, IvshmemPayloadView,
+    IvshmemPayloadWriter,
+};
 
 use crate::{IVC_RING_CAPACITY, IVC_SLOT_SIZE, IvcEndpoints, ivshmem::channel::IvshmemHeader};
 
@@ -47,6 +59,14 @@ struct IvshmemMessageHeaderLayout {
     session_state: u32,
     tx_tail: u32,
     rx_head: u32,
+    features: u32,
+    feature_incarnation: u32,
+    _payload_reserved_52_60: [u32; 3],
+    payload_offset: u32,
+    payload_len: u32,
+    payload_sequence: u32,
+    payload_ack_sequence: u32,
+    _payload_reserved_80_92: [u32; 4],
 }
 
 /// Magic identifying this ivshmem message-channel layout.
@@ -79,10 +99,101 @@ const _: () = {
     assert!(offset_of!(IvshmemMessageHeaderLayout, session_state) == 32);
     assert!(offset_of!(IvshmemMessageHeaderLayout, tx_tail) == 36);
     assert!(offset_of!(IvshmemMessageHeaderLayout, rx_head) == 40);
+    assert!(offset_of!(IvshmemMessageHeaderLayout, features) == 44);
+    assert!(offset_of!(IvshmemMessageHeaderLayout, feature_incarnation) == 48);
+    assert!(offset_of!(IvshmemMessageHeaderLayout, _payload_reserved_52_60) == 52);
+    assert!(offset_of!(IvshmemMessageHeaderLayout, payload_offset) == 64);
+    assert!(offset_of!(IvshmemMessageHeaderLayout, payload_len) == 68);
+    assert!(offset_of!(IvshmemMessageHeaderLayout, payload_sequence) == 72);
+    assert!(offset_of!(IvshmemMessageHeaderLayout, payload_ack_sequence) == 76);
+    assert!(offset_of!(IvshmemMessageHeaderLayout, _payload_reserved_80_92) == 80);
     assert!(IVSHMEM_MESSAGE_ALIGNMENT == 256);
     assert!(IVSHMEM_MESSAGE_HEADER_SIZE == 256);
     assert!(IVSHMEM_MESSAGE_CHANNEL_SIZE == 8448);
 };
+
+/// Optional Message V1 capabilities that both peers can negotiate explicitly.
+///
+/// Unknown bits are ignored when wire bitmaps are read. The base Message V1
+/// geometry is not a feature bit and always remains required.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct IvshmemFeatures(u32);
+
+impl IvshmemFeatures {
+    /// No optional capabilities.
+    pub const NONE: Self = Self(0);
+    /// The direct-payload descriptor extension is enabled for this session.
+    pub const PAYLOAD_DESCRIPTOR: Self = Self(1 << 0);
+
+    const KNOWN_BITS: u32 = Self::PAYLOAD_DESCRIPTOR.0;
+
+    /// Masks unknown optional bits and constructs a feature set.
+    pub const fn from_bits(bits: u32) -> Self {
+        Self(bits & Self::KNOWN_BITS)
+    }
+
+    /// Returns the known optional bits in this set.
+    pub const fn bits(self) -> u32 {
+        self.0 & Self::KNOWN_BITS
+    }
+
+    /// Returns whether no known optional feature is selected.
+    pub const fn is_empty(self) -> bool {
+        self.bits() == 0
+    }
+
+    /// Returns whether every feature in `feature` is selected.
+    pub const fn contains(self, feature: Self) -> bool {
+        self.bits() & feature.bits() == feature.bits()
+    }
+
+    /// Returns the features selected by both sets.
+    pub const fn intersection(self, other: Self) -> Self {
+        Self::from_bits(self.bits() & other.bits())
+    }
+
+    /// Returns the union of both known feature sets.
+    pub const fn union(self, other: Self) -> Self {
+        Self::from_bits(self.bits() | other.bits())
+    }
+}
+
+/// Feature sets observed for one ready Message V1 session generation.
+///
+/// The enabled set is the intersection of the local and peer requested sets.
+/// This value is a snapshot rather than a session lease; callers must still
+/// validate the live session around each payload operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IvshmemFeatureNegotiation {
+    local_requested: IvshmemFeatures,
+    peer_requested: IvshmemFeatures,
+    enabled: IvshmemFeatures,
+}
+
+impl IvshmemFeatureNegotiation {
+    const fn new(local_requested: IvshmemFeatures, peer_requested: IvshmemFeatures) -> Self {
+        Self {
+            local_requested,
+            peer_requested,
+            enabled: local_requested.intersection(peer_requested),
+        }
+    }
+
+    /// Returns the known optional features requested by this side.
+    pub const fn local_requested(self) -> IvshmemFeatures {
+        self.local_requested
+    }
+
+    /// Returns the known optional features requested by the peer.
+    pub const fn peer_requested(self) -> IvshmemFeatures {
+        self.peer_requested
+    }
+
+    /// Returns the optional features enabled for both peers.
+    pub const fn enabled(self) -> IvshmemFeatures {
+        self.enabled
+    }
+}
 
 /// Observable lifecycle of one ivshmem message port.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -150,6 +261,9 @@ pub enum IvshmemSessionState {
 pub struct IvshmemMessagePort<'a> {
     local: IvshmemLocalChannel<'a>,
     peer: IvshmemPeerChannel<'a>,
+    local_output_len: usize,
+    peer_output_len: usize,
+    requested_features: IvshmemFeatures,
     local_incarnation: Option<NonZeroU32>,
     connected: bool,
 }
@@ -157,9 +271,14 @@ pub struct IvshmemMessagePort<'a> {
 impl<'a> IvshmemMessagePort<'a> {
     /// Attaches one local writable output region and one peer read-only region.
     ///
-    /// Only the first 8448 bytes of each supplied range are interpreted.
-    /// Larger 4 KiB-aligned ivshmem output sections are accepted; the
-    /// remaining bytes stay outside this protocol.
+    /// This entry point requests no optional capabilities. Use
+    /// [`Self::attach_with_features`] when a device adapter explicitly enables
+    /// an extension.
+    ///
+    /// The base Message V1 transport interprets only the first 8448 bytes.
+    /// When the payload-descriptor feature is negotiated, bytes from 12288
+    /// through the end of both attached ranges form the bounded direct-payload
+    /// window. Other bytes remain outside this protocol.
     ///
     /// # Safety
     ///
@@ -172,10 +291,12 @@ impl<'a> IvshmemMessagePort<'a> {
     /// - `peer_output..peer_output + peer_output_len` is a valid read-only
     ///   Normal shared-memory mapping of the peer's distinct output section
     ///   for `'a` that supports 32-bit atomic loads.
-    /// - Both mappings have compatible cacheability and shareability
-    ///   attributes and remain coherent for this protocol's atomic accesses
-    ///   and fences. Matching Normal non-cacheable mappings are supported;
-    ///   Device mappings are not permitted.
+    /// - Both mappings use the same Normal cache and shareability policy for
+    ///   all aliases of the shared backing and remain coherent for this
+    ///   protocol's atomic accesses and fences. Matching Normal non-cacheable
+    ///   and matching Normal write-back inner-shareable mappings are supported;
+    ///   Device mappings are not permitted. Write-back callers must provide a
+    ///   host and peer topology in which every alias is coherent.
     /// - Both pointers are 256-byte aligned and their ranges do not overlap.
     /// - The peer uses the same layout and the mapping remains alive until the
     ///   port and every endpoint returned from it are dropped.
@@ -201,6 +322,70 @@ impl<'a> IvshmemMessagePort<'a> {
         peer_output: *const u8,
         peer_output_len: usize,
     ) -> Result<Self, IvshmemMessageError> {
+        // SAFETY: the caller provides the complete safety contract documented
+        // on `attach_with_features`.
+        unsafe {
+            Self::attach_with_features(
+                local_output,
+                local_output_len,
+                peer_output,
+                peer_output_len,
+                IvshmemFeatures::NONE,
+            )
+        }
+    }
+
+    /// Attaches one local writable output region and one peer read-only region,
+    /// explicitly requesting optional Message V1 capabilities.
+    ///
+    /// The requested features are not effective until
+    /// [`Self::begin_session`] publishes them with the next incarnation. The
+    /// peer must request the same feature before it appears in
+    /// [`IvshmemFeatureNegotiation::enabled`]. Unknown peer bits are ignored.
+    ///
+    /// The base Message V1 transport interprets only the first 8448 bytes.
+    /// When the payload-descriptor feature is negotiated, bytes from 12288
+    /// through the end of both attached ranges form the bounded direct-payload
+    /// window. Other bytes remain outside this protocol.
+    ///
+    /// # Safety
+    ///
+    /// The safety contract is the same as [`Self::attach`]:
+    ///
+    /// - `local_output..local_output + local_output_len` is a valid, writable
+    ///   Normal shared-memory mapping for `'a` that supports 32-bit atomic
+    ///   loads and stores, and the caller has exclusive protocol ownership of
+    ///   that output section.
+    /// - `peer_output..peer_output + peer_output_len` is a valid read-only
+    ///   Normal shared-memory mapping of the peer's distinct output section
+    ///   for `'a` that supports 32-bit atomic loads.
+    /// - Both mappings have compatible cacheability and shareability
+    ///   attributes and remain coherent for this protocol's atomic accesses
+    ///   and fences. Matching Normal non-cacheable and matching Normal
+    ///   write-back inner-shareable mappings are supported; Device mappings are
+    ///   not permitted. Write-back callers must provide a host and peer
+    ///   topology in which every alias is coherent.
+    /// - Both pointers are 256-byte aligned and their ranges do not overlap.
+    /// - The peer uses the same base layout and the mapping remains alive until
+    ///   the port and every endpoint returned from it are dropped.
+    /// - No code outside this protocol performs ordinary reads or writes of
+    ///   the channel header, cursors, or slots. The local owner must drop every
+    ///   endpoint derived from this output before invalidating or replacing its
+    ///   session. Peer endpoints may remain live because their read-only
+    ///   owner-only atomic loads observe invalidation and incarnation changes.
+    /// - The device layer invalidates doorbells and State before remapping or
+    ///   releasing either output section.
+    ///
+    /// As with [`Self::attach`], the peer mapping is consumed through shared
+    /// `AtomicU32` loads only. The device layer remains responsible for host
+    /// alias coherency and any required cache maintenance.
+    pub unsafe fn attach_with_features(
+        local_output: *mut u8,
+        local_output_len: usize,
+        peer_output: *const u8,
+        peer_output_len: usize,
+        requested_features: IvshmemFeatures,
+    ) -> Result<Self, IvshmemMessageError> {
         let local_start = validate_region(
             IvshmemRegionRole::LocalOutput,
             local_output.cast_const(),
@@ -225,12 +410,16 @@ impl<'a> IvshmemMessagePort<'a> {
         Ok(Self {
             local: IvshmemLocalChannel::new(local_output.cast_const()),
             peer: IvshmemPeerChannel::new(peer_output),
+            local_output_len,
+            peer_output_len,
+            requested_features,
             local_incarnation: None,
             connected: false,
         })
     }
 
-    /// Publishes a new nonzero incarnation and resets local cursors.
+    /// Publishes a new nonzero incarnation, requested feature bitmap, and
+    /// resets local cursors.
     ///
     /// A fresh backing is a new session domain and starts from one. Reusing the
     /// same backing increments the previous incarnation and returns
@@ -251,9 +440,16 @@ impl<'a> IvshmemMessagePort<'a> {
         let current = self.local.incarnation();
         let next = NonZeroU32::new(current.wrapping_add(1))
             .ok_or(IvshmemMessageError::IncarnationExhausted { current })?;
-        self.local.publish_session(next.get());
+        self.local
+            .publish_session(next.get(), self.requested_features.bits());
         self.local_incarnation = Some(next);
         Ok(next)
+    }
+
+    /// Returns the optional features this port will request in
+    /// [`Self::begin_session`].
+    pub const fn requested_features(&self) -> IvshmemFeatures {
+        self.requested_features
     }
 
     /// Publishes an invalid session after all local endpoints are dropped.
@@ -399,6 +595,21 @@ impl<'a> IvshmemMessagePort<'a> {
         matches!(self.session_state(), Ok(IvshmemSessionState::Ready { .. }))
     }
 
+    /// Returns the negotiated optional features for the current ready session.
+    ///
+    /// The result is `None` while the session is not ready or while either
+    /// bitmap is not owned by the incarnation currently visible in its header.
+    /// A peer restart invalidates the result immediately; no negotiation is
+    /// cached across incarnations.
+    pub fn negotiated_features(
+        &self,
+    ) -> Result<Option<IvshmemFeatureNegotiation>, IvshmemMessageError> {
+        let IvshmemSessionState::Ready { local, peer } = self.session_state()? else {
+            return Ok(None);
+        };
+        self.feature_negotiation_for(local, peer)
+    }
+
     /// Returns the Message V1 endpoints after both incarnation acknowledgements
     /// become visible.
     ///
@@ -408,6 +619,19 @@ impl<'a> IvshmemMessagePort<'a> {
     /// method succeeds, the port is permanently bound to the returned session;
     /// later handshake polls may report that session stale but never re-match it.
     pub fn try_connect(&mut self) -> Result<IvcEndpoints<'a>, IvshmemMessageError> {
+        self.try_connect_with_features()
+            .map(|(endpoints, _negotiation)| endpoints)
+    }
+
+    /// Returns endpoints together with the feature negotiation snapshot that
+    /// authorized them.
+    ///
+    /// Consumers that may use an extension should use this entry point and
+    /// retain the returned negotiation snapshot. `try_connect` remains the
+    /// no-result compatibility wrapper.
+    pub fn try_connect_with_features(
+        &mut self,
+    ) -> Result<(IvcEndpoints<'a>, IvshmemFeatureNegotiation), IvshmemMessageError> {
         if self.connected {
             return Err(IvshmemMessageError::SessionAlreadyConnected);
         }
@@ -415,12 +639,13 @@ impl<'a> IvshmemMessagePort<'a> {
         let IvshmemSessionState::Ready { local, peer } = state else {
             return Err(IvshmemMessageError::SessionNotReady { state });
         };
+        let negotiation = self
+            .feature_negotiation_for(local, peer)?
+            .ok_or(IvshmemMessageError::SessionNotReady { state })?;
         self.connected = true;
-        Ok(IvcEndpoints::new_ivshmem(
-            self.local,
-            self.peer,
-            local.get(),
-            peer.get(),
+        Ok((
+            IvcEndpoints::new_ivshmem(self.local, self.peer, local.get(), peer.get()),
+            negotiation,
         ))
     }
 
@@ -476,6 +701,46 @@ impl<'a> IvshmemMessagePort<'a> {
             local: local_incarnation,
             peer: expected_peer,
         })
+    }
+
+    fn feature_negotiation_for(
+        &self,
+        expected_local: NonZeroU32,
+        expected_peer: NonZeroU32,
+    ) -> Result<Option<IvshmemFeatureNegotiation>, IvshmemMessageError> {
+        let Some(local) = self.local.read_header() else {
+            return Ok(None);
+        };
+        validate_header(IvshmemRegionRole::LocalOutput, local)?;
+        let Some(peer) = self.peer.read_header() else {
+            return Ok(None);
+        };
+        validate_header(IvshmemRegionRole::PeerOutput, peer)?;
+
+        if local.incarnation != expected_local.get()
+            || peer.incarnation != expected_peer.get()
+            || local.peer_incarnation != expected_peer.get()
+            || peer.peer_incarnation != expected_local.get()
+            || !local.acknowledged()
+            || !peer.acknowledged()
+        {
+            return Ok(None);
+        }
+
+        let local_features = if local.feature_incarnation == local.incarnation {
+            IvshmemFeatures::from_bits(local.features)
+        } else {
+            IvshmemFeatures::NONE
+        };
+        let peer_features = if peer.feature_incarnation == peer.incarnation {
+            IvshmemFeatures::from_bits(peer.features)
+        } else {
+            IvshmemFeatures::NONE
+        };
+        Ok(Some(IvshmemFeatureNegotiation::new(
+            local_features,
+            peer_features,
+        )))
     }
 }
 

@@ -21,7 +21,7 @@ extern "C" {
 #define TGOS_IVC_MAX_RECORD_BYTES 48U
 
 /*
- * Open the single provisioned ivshmem endpoint.
+ * Open the legacy two-peer ivshmem endpoint.
  *
  * This call may succeed before the peer is ready. Session establishment is
  * completed asynchronously by subsequent send, receive, or payload calls.
@@ -32,12 +32,14 @@ extern "C" {
  * by the caller. Calling from interrupt context is not supported.
  *
  * @return 0 on success, otherwise a negative errno value. EBUSY means another
- *         session is open or an old failed session still requires close.
+ *         session is open or an old failed session still requires close. A
+ *         profile with more than two peers returns -EDESTADDRREQ; applications
+ *         must select a target through the common ivc_open_peer() API.
  */
 int tgos_ivc_open(void);
 
 /*
- * Wait for Message V1 session establishment to complete.
+ * Wait for the legacy two-peer Message V1 session to become ready.
  *
  * This call is optional after tgos_ivc_open(). Send, receive, and payload
  * calls establish the session automatically, but payload calls use a
@@ -51,7 +53,7 @@ int tgos_ivc_open(void);
 int tgos_ivc_wait_ready(int32_t timeout_ms);
 
 /*
- * Close the current session and invalidate its Message V1 incarnation.
+ * Close the legacy pair session and invalidate its Message V1 incarnation.
  *
  * The endpoint and its kernel mappings remain reserved for a later open.
  * This function has no effect when called from interrupt context.
@@ -59,7 +61,7 @@ int tgos_ivc_wait_ready(int32_t timeout_ms);
 void tgos_ivc_close(void);
 
 /*
- * Send one record of at most TGOS_IVC_MAX_RECORD_BYTES bytes.
+ * Send one record on the legacy two-peer session.
  *
  * timeout_ms == 0 is nonblocking. timeout_ms > 0 bounds the wait in
  * milliseconds. timeout_ms < 0 waits indefinitely and must be used only when
@@ -72,7 +74,7 @@ void tgos_ivc_close(void);
 int tgos_ivc_send(const void *data, size_t len, int32_t timeout_ms);
 
 /*
- * Receive one complete record.
+ * Receive one complete record from the legacy two-peer session.
  *
  * A successful call returns the positive record length. A buffer that cannot
  * hold the complete next record returns -ENOSPC without consuming that
@@ -85,15 +87,18 @@ int tgos_ivc_send(const void *data, size_t len, int32_t timeout_ms);
 int tgos_ivc_recv(void *data, size_t cap, int32_t timeout_ms);
 
 /*
- * Return the local writable payload capacity after the page-aligned
- * Message V1 protocol region. Returns zero before open or after session loss.
+ * Return the local writable payload capacity of the legacy pair's owner lane
+ * after the page-aligned Message V1 protocol region. Returns zero before open,
+ * after session loss, or when no legacy pair session is available.
  */
 size_t tgos_ivc_payload_capacity(void);
 
 /*
  * Copy into the local owner-only payload window.
  *
- * The peer may read the payload through tgos_ivc_read_payload(). The
+ * The peer may read the payload through tgos_ivc_read_payload(). Per-peer
+ * lanes reserve the first 8448 bytes for Message V1 and begin payload at byte
+ * 12288. The remaining bytes in each lane are available to that session. The
  * application must use a Message V1 record to publish readiness and carry
  * the corresponding acknowledgement or credit.
  *

@@ -1,9 +1,9 @@
 use core::sync::atomic::AtomicU64;
 
 use crate::{
-    IVC_RING_CAPACITY, IVC_SLOT_FRAGMENT_CAPACITY, IVC_SLOT_SIZE, IvcMessageError,
-    IvcMessageReceiver, IvcPeerEventWaiter, IvcRegion, record_peer_event,
-    region::new_region_for_test,
+    IVC_MESSAGE_HEADER_SIZE, IVC_RING_CAPACITY, IVC_SLOT_FRAGMENT_CAPACITY, IVC_SLOT_SIZE,
+    IvcMessageError, IvcMessageReceiver, IvcMessageSender, IvcPeerEventWaiter, IvcRegion,
+    record_peer_event, region::new_region_for_test,
 };
 
 const CHANNEL_KEY: usize = 0x4956_4301;
@@ -92,6 +92,41 @@ fn receive_does_not_consume_fragment_when_output_is_too_small() {
 }
 
 #[test]
+fn sender_inline_path_zero_fills_the_unused_slot_bytes() {
+    use crate::{
+        endpoint::{IvcSlotConsumer, IvcSlotProducer},
+        ring::{IvcRingDirection, new_ring_for_test},
+    };
+
+    let ring = new_ring_for_test();
+    ring.initialize(IvcRingDirection::PublisherToSubscriber);
+    let mut raw_producer = IvcSlotProducer::new(&ring);
+    raw_producer.try_push_slot(&[0xff; IVC_SLOT_SIZE]).unwrap();
+    let mut raw_consumer = IvcSlotConsumer::new(&ring);
+    let mut stale = [0u8; IVC_SLOT_SIZE];
+    assert!(raw_consumer.try_peek_slot(&mut stale).unwrap());
+    assert_eq!(stale, [0xff; IVC_SLOT_SIZE]);
+    raw_consumer.pop_slot().unwrap();
+    drop(raw_producer);
+
+    let mut sender = IvcMessageSender::new(IvcSlotProducer::new(&ring));
+    sender.start_message(3).unwrap();
+    assert!(sender.try_write(b"abc").unwrap().is_complete());
+
+    let mut slot = [0u8; IVC_SLOT_SIZE];
+    assert!(raw_consumer.try_peek_slot(&mut slot).unwrap());
+    assert_eq!(
+        &slot[IVC_MESSAGE_HEADER_SIZE..IVC_MESSAGE_HEADER_SIZE + 3],
+        b"abc"
+    );
+    assert!(
+        slot[IVC_MESSAGE_HEADER_SIZE + 3..]
+            .iter()
+            .all(|byte| *byte == 0)
+    );
+}
+
+#[test]
 fn sender_accepts_input_in_multiple_calls_and_rejects_excess_input() {
     let region = initialized_region();
     let (mut sender, _publisher_receiver) = unsafe { region.publisher_endpoints() }.into_parts();
@@ -158,9 +193,40 @@ fn malformed_frame_is_reported_and_not_silently_consumed() {
     let expected = IvcMessageError::UnsupportedVersion { version: 0 };
     assert!(receiver.can_receive());
     assert_eq!(receiver.complete_message_available(), Err(expected));
-    assert_eq!(receiver.peek_message_meta(), Err(expected));
     assert_eq!(receiver.try_discard(), Err(expected));
+    assert_eq!(raw_producer.available_slots(), IVC_RING_CAPACITY - 1);
+    assert_eq!(receiver.peek_message_meta(), Err(expected));
     assert!(receiver.can_receive());
+}
+
+#[test]
+fn oversized_fragment_header_is_rejected_without_advancing_the_ring_head() {
+    use crate::{
+        endpoint::{IvcSlotConsumer, IvcSlotProducer},
+        ring::{IvcRingDirection, new_ring_for_test},
+    };
+
+    let ring = new_ring_for_test();
+    ring.initialize(IvcRingDirection::PublisherToSubscriber);
+    let mut raw_producer = IvcSlotProducer::new(&ring);
+    let mut receiver = IvcMessageReceiver::new(IvcSlotConsumer::new(&ring));
+    let mut slot = [0u8; IVC_SLOT_SIZE];
+    slot[0] = 1;
+    slot[1] = 0b11;
+    slot[2..4].copy_from_slice(&(IVC_MESSAGE_HEADER_SIZE as u16).to_le_bytes());
+    slot[4..8].copy_from_slice(&((IVC_SLOT_FRAGMENT_CAPACITY + 1) as u32).to_le_bytes());
+    slot[8..16].copy_from_slice(&1u64.to_le_bytes());
+    slot[16..24].copy_from_slice(&1u64.to_le_bytes());
+    raw_producer.try_push_slot(&slot).unwrap();
+
+    let expected = IvcMessageError::FragmentTooLarge {
+        length: IVC_SLOT_FRAGMENT_CAPACITY + 1,
+        capacity: IVC_SLOT_FRAGMENT_CAPACITY,
+    };
+    assert_eq!(receiver.complete_message_available(), Err(expected));
+    assert_eq!(receiver.try_discard(), Err(expected));
+    assert_eq!(raw_producer.available_slots(), IVC_RING_CAPACITY - 1);
+    assert_eq!(receiver.peek_message_meta(), Err(expected));
 }
 
 #[test]

@@ -6,14 +6,12 @@
 
 | 架构 | 启动组 | 组内检查顺序 | 主 CI |
 | --- | --- | --- | --- |
-| AArch64 | `general` | `shell-and-block` → `pool` → `ivc` → `pool-http` → `dashboard` | 全组，五项 |
+| AArch64 | `general` | `shell-and-block` → `pool` → `pool-http` → `dashboard` | 全组，四项 |
 | AArch64 | `http-control-plane` | `browser-console` → `control-plane` | 全组，最小web构建 |
 | AArch64 | `memory-web` | `memory-root` → `dashboard` | 全组，无盘Memory根 |
 | AArch64 | `pci-memory-test` | ECAM发现、BAR2边界、memory decode与写入读回 | 上游新增专项 |
-| AArch64 | `ivshmem-pci` | 三客户机轮询、ArceOS交换、UIO与MSI-X doorbell | 全组，一项 |
-| AArch64 | `ivc-local` | 源码 publisher → ramdisk 内 Rust Linux subscriber，经 ivshmem Message V1 和 UIO 中断交换 | 全组，一项 |
-| AArch64 | `ivc-arceos` | 双 ArceOS 客户机经 ivshmem 运行 Message V1，验证晚启动、长消息与双向交换 | 全组，一项 |
-| AArch64 | `ivc` | Axvisor 自动启动 ArceOS 和 Linux 客户机，经 ivshmem 交换 Message V1 | 手动运行 |
+| AArch64 | `ivshmem-mesh` | 99 台 ArceOS 客户机完成 4851 对、9702 个方向的 ivshmem Message V1 全互联 | 全组，一项 |
+| AArch64 | `ivshmem-mix` | ArceOS、Linux、StarryOS、Zephyr 四端完成 6 对、12 个方向 | 手动，前置输入不随 CI 打包 |
 | RISC-V64 | `smoke` | `shell-and-block` → `smp-ipi` | 只选择 `shell-and-block` |
 | LoongArch64 | `smoke` | `shell-and-block` | 全组 |
 | Intel VMX | `smoke` | `shell-and-block` | 全组 |
@@ -22,7 +20,7 @@
 | AMD SVM | `smoke` | `shell-and-block` | 全组 |
 | AMD SVM | `functional` | `direct-acpi` → `ovmf-acpi` → `pci-enumeration` → `pci-block-rw` → `pci-block-ro` | 全组 |
 
-普通测试共 15 个启动组、31 项功能检查。主 CI 覆盖 29 项功能、14 次宿主启动，包括 PCI memory、`ivc-local`、`ivc-arceos` 和 `ivshmem-pci`。夜间 GICv2/GICv3 检查在 `apps/axvisor` 分别启动。SVM 执行需要 AMD KVM。
+ivshmem 的活跃端到端验收只保留三项：当前 CI 中的 `ivshmem-mesh`、需要预先准备 Linux/Zephyr 输入的 `ivshmem-mix`，以及 Orange Pi 实体板上的原生 Zephyr→StarryOS benchmark。`ivshmem-mesh` 的主 CI 选择以 `.github/ci/checks/axvisor.toml` 的 `command` 和 `check.suite.cases` 为准；后两项未进入 CI，因为当前仓库没有可直接消费的、已验证的配套输入。夜间 GICv2/GICv3 检查在 `apps/axvisor` 分别启动。SVM 执行需要 AMD KVM。
 
 ## 执行与单项选择
 
@@ -31,15 +29,18 @@
 cargo xtask axvisor test qemu --arch aarch64 \
   --test-case qemu/aarch64/general/shell-and-block
 
-# 五项CI功能共享一次QEMU启动。
+# 四项CI功能共享一次QEMU启动。
 cargo xtask axvisor test qemu --arch aarch64 \
   --test-case qemu/aarch64/general
 
-# 分别验证 ArceOS 与 Linux、双 ArceOS 的晚启动对端。
+# 当前 CI 的完整 99 端 ivshmem 全互联。
 cargo xtask axvisor test qemu --arch aarch64 \
-  --test-case qemu/aarch64/ivc-local
+  --test-case qemu/aarch64/ivshmem-mesh
+
+# 混合四端单项入口。按 ivshmem-mix/README.md 准备全部输入；
+# 当前 CI 不提供这些输入。
 cargo xtask axvisor test qemu --arch aarch64 \
-  --test-case qemu/aarch64/ivc-arceos
+  --test-case qemu/aarch64/ivshmem-mix
 
 # VMX 六项共享一次 QEMU 启动。
 cargo xtask axvisor test qemu --arch x86_64 \
@@ -54,11 +55,22 @@ cargo xtask axvisor test qemu --arch x86_64 \
 
 CI 作业在 `.github/ci/checks/axvisor.toml` 登记。`command` 与 `check.suite.cases` 同步选择整组或限定成员。增量路由按实际成员及其依赖选择，同组成员合入一条命令，避免拆成多次启动。
 
+`ivshmem-mix` 使用四个客户机操作系统，共 `C(4,2)=6` 对、`12` 个方向。夹具要求提供与 Linux guest 内核匹配的 KDIR、`Image` 和 `include/config/kernel.release`，Linux 交叉编译器与 AArch64 BusyBox，`aarch64-linux-musl-gcc` 和对应的 `ar`，位于 west workspace 的 Zephyr source 与 Zephyr 交叉编译器；BusyBox 动态链接时还需匹配的 musl loader。缺少任一项时 `host_prepare` 在启动前失败，不能解释为跳过，也不能只换 host 配置后复用旧 guest 镜像。实际命令和完整输入变量见 [ivshmem-mix README](aarch64/ivshmem-mix/README.md)。
+
+Orange Pi 原生 benchmark 的入口与输入说明见 [`ivshmem-benchmark/README.md`](../../../benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/README.md)。它需要真实 OrangePi-5-Plus、同源 StarryOS/Zephyr artifact 和板卡 runner，因此保留为手工实板验收：
+
+```sh
+AXIVC_BENCH_ARTIFACT_DIR=/path/to/ivc-stage \
+  cargo xtask axvisor test board \
+  --board orangepi-5-plus-ivshmem-benchmark \
+  --board-type OrangePi-5-Plus
+```
+
 ## 合批后的状态恢复
 
 - AArch64 `general` 统一4核、8GiB、NVMe和Web UI。块设备客户机VM3/VM4在各自首次退出前sync/umount。
-- CLI pool、IVC、HTTP pool及dashboard前按显式requires用API回收运行中的客户机；builtin候选不删除。单项选择只执行所需准备，不执行未选功能。
-- builtin VM1/VM2 是 `guest-builds.toml` 从源码构建的 ivshmem 发布者和订阅者，VM3/VM4 是块设备客户机，VM6 用于 dashboard。CLI pool 的动态 VM5 和 HTTP pool 的动态 VM12/13/14 使用 Linux 内核和只读 Alpine 根盘。HTTP pool 保留三客户机和八个终端槽的耗尽、释放检查。
+- CLI pool、HTTP pool及dashboard前按显式requires用API回收运行中的客户机；builtin候选不删除。单项选择只执行所需准备，不执行未选功能。
+- builtin VM3/VM4 是块设备客户机，VM6 用于 dashboard。CLI pool 的动态 VM5 和 HTTP pool 的动态 VM12/13/14 使用 Linux 内核和只读 Alpine 根盘。HTTP pool 保留三客户机和八个终端槽的耗尽、释放检查。
 - 两类pool统一目录`/pool`。HTTP pool先核对已知builtin ID集合，再明确断言动态客户机ID不在builtin中，保证实际从动态池启动。HTTP阶段前清理CLI pool的临时配置并复制原HTTP夹具。
 - guest配置直接放general根目录的`guest-*.toml`。各功能子目录存完整运行文件，`tests/`仅保留必要准备；`probes/`实现API检查；`sh/`承载安装到客户机文件系统的夹具。
 - RISC-V SMP/IPI 前退出块设备客户机、回收 VM1/VM2，再启动具有原3个 vCPU 和亲和性的 VM3。单选 SMP/IPI 时仍使用组的宿主启动配置，自动启动的 VM1/VM2 会先被回收，不执行它们的块设备检查。
@@ -69,8 +81,8 @@ CI 作业在 `.github/ci/checks/axvisor.toml` 登记。`command` 与 `check.suit
 - VMX/SVM 依赖不同的硬件虚拟化后端，不能合并。
 - x86 NVMe 基础组不能与 passthrough functional 顺序合批：直通客户机启动会按内核契约释放宿主磁盘文件系统，后续成员无法再从 builtin 读取资产。functional 保持无盘宿主。
 - `pci-memory-test` 保留上游4核、4GiB、无盘宿主及专用ECAM客户机环境；本次变基只迁移路径，不把它并入8GiB磁盘根general或SMP1的memory-web。
-- `ivshmem-pci` 保留4个vCPU、8GiB和三个并发客户机，并从专用Alpine镜像提取BusyBox、UIO模块与套例二进制；轮询、MSI-X、ArceOS交换和拒写隔离必须处于同一次宿主启动。
-- `ivc-local` 的 Linux 客机从测试 initramfs 启动。`host-initramfs.toml` 通过 `linux_ivshmem_subscriber` 选项启用源码构建。构建使用仓库固定工具链的 `aarch64-unknown-linux-musl` 目标和 `aarch64-linux-musl-gcc`，并从匹配的 Linux 客机镜像提取 `axvisor.ko` 以提供 `uio_ivshmem`。
+- `ivshmem-mesh` 保留独立宿主启动，因为用例要装载 99 台 ArceOS 客户机，逐台检查它们与其余 98 台的收发和 ACK 会话；不能并入 general 的固定客户机集合。
+- `ivshmem-mix` 的 Linux 与 Zephyr 输入需要内核匹配和外部工具链准备，`ivshmem-mesh` 的 ArceOS-only 输入不能替代四端协议与适配器验证。
 - 最小 `web` 的 browser-console 明确要求完整 UI 不存在，不能与 `web-ui` 构建合并。
 - `memory-web` 验证 Memory 根，磁盘场景验证 NVMe 根，保留两种启动条件。
 - 夜间 GICv2/GICv3 使用不同中断控制器；LoongArch 当前只有一个 normal 组。
