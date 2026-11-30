@@ -221,7 +221,7 @@ fn open_usbfs_file(
         return Err(StarryError::NoSuchDevice);
     }
     Ok(Arc::new(UsbDeviceFile {
-        base: KernelFile::new(file, open_flags)?,
+        base: KernelFile::open_device(file, open_flags)?,
         manager,
         bus_num: ops.bus_num,
         device_num: ops.device_num,
@@ -2180,7 +2180,7 @@ mod reap_tests {
             |fs| devtmpfs_tree(fs, manager.clone()),
         );
         let context = FsContext::new(Mountpoint::new_root(&fs).root_location()).unwrap();
-        let base = KernelFile::new(
+        let base = KernelFile::open_device(
             ax_fs_ng::File::open(&context, "/001/001").unwrap(),
             O_RDONLY,
         )

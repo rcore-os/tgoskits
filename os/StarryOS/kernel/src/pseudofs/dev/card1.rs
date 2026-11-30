@@ -215,7 +215,9 @@ impl DeviceOps for Card1 {
 
 fn open_card1_file(file: ax_fs_ng::File, open_flags: u32) -> StarryResult<Arc<dyn FileLike>> {
     retry_deferred_gem_destroys();
-    Ok(Arc::new(Card1File::new(KernelFile::new(file, open_flags)?)))
+    Ok(Arc::new(Card1File::new(KernelFile::open_device(
+        file, open_flags,
+    )?)))
 }
 
 struct Card1File {

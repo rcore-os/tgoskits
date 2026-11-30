@@ -109,7 +109,9 @@ impl DeviceOps for RgaDevice {
 }
 
 fn open_rga_file(file: ax_fs_ng::File, open_flags: u32) -> StarryResult<Arc<dyn FileLike>> {
-    Ok(Arc::new(RgaFile::new(KernelFile::new(file, open_flags)?)))
+    Ok(Arc::new(RgaFile::new(KernelFile::open_device(
+        file, open_flags,
+    )?)))
 }
 
 /// One open file description of `/dev/rga`. Owns this open's handle and request tables;

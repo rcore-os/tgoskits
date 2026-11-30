@@ -1028,7 +1028,7 @@ pub fn add_stdio(fd_table: &mut FileTable) -> StarryResult<()> {
     let fs_context = current_fs_context();
     let cx = fs_context.lock();
     let open = |options: &mut OpenOptions, flags| {
-        StarryResult::Ok(Arc::new(File::new(
+        StarryResult::Ok(Arc::new(File::open_device(
             options.open(&cx, "/dev/console")?.into_file()?,
             flags,
         )?))

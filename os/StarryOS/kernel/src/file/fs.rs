@@ -13,14 +13,14 @@ use axfs_ng_vfs::{
 };
 use axpoll::{IoEvents, Pollable};
 use linux_raw_sys::{
-    general::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW, O_APPEND},
+    general::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW, O_APPEND, O_EXCL},
     ioctl::TIOCSCTTY,
 };
 
 use super::{FileLike, InodeKey, Kstat, get_file_like};
 use crate::{
     StarryError, StarryResult,
-    device::DeviceOpen,
+    device::{DeviceOpen, driver_at},
     file::{IoDst, IoSrc},
     mm::{SharedMapping, VmPtr},
     sync::Mutex,
@@ -243,6 +243,13 @@ impl File {
 
     pub(crate) fn detached_mount(&self) -> Option<&DetachedMount> {
         self.detached_mount.as_ref()
+    }
+
+    /// Opens a known device inode for startup or a driver-owned file session.
+    pub(crate) fn open_device(inner: ax_fs_ng::File, open_flags: u32) -> VfsResult<Self> {
+        let driver = driver_at(inner.location())?;
+        let device = DeviceOpen::new(driver, open_flags & O_EXCL != 0)?;
+        Self::new_device(inner, open_flags, device)
     }
 
     pub(crate) fn new_device(
