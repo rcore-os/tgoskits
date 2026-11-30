@@ -49,6 +49,7 @@ fs = [
   "dep:ax-block",
   "ax-fs-ng/vfs",
   "dep:axfs-ng-vfs",
+  "axfs-backends/memory",
   "dep:rdif-block",
   "ax-driver/block",
   "axbacktrace/alloc",

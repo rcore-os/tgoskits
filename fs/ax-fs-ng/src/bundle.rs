@@ -271,10 +271,10 @@ mod tests {
     use axfs_ng_vfs::Mountpoint;
 
     use super::*;
-    use crate::MemoryFs;
+    use crate::test_memory;
 
     fn context() -> FsContext {
-        FsContext::new(Mountpoint::new_root(&MemoryFs::new()).root_location()).unwrap()
+        FsContext::new(Mountpoint::new_root(&test_memory::tmpfs()).root_location()).unwrap()
     }
     fn write(context: &FsContext, path: &str, data: &[u8]) {
         File::create(context, path)
@@ -326,7 +326,8 @@ mod tests {
             install_directory(&source, &target, "/guest/builtin", |_, _| Ok(())).unwrap();
             assert!(child_names(&target, "/guest/builtin").unwrap().is_empty());
             let full = FsContext::new(
-                Mountpoint::new_root(&MemoryFs::new_with_size_limit(4)).root_location(),
+                Mountpoint::new_root(&test_memory::tmpfs_with_limits(Some(4), None))
+                    .root_location(),
             )
             .unwrap();
             mkdir_parents(&full, "/guest/builtin").unwrap();

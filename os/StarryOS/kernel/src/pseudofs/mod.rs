@@ -14,7 +14,6 @@ pub(crate) mod usbfs;
 
 use alloc::sync::Arc;
 
-pub use ax_fs_ng::MemoryFs;
 use ax_fs_ng::vfs::{FsContext, current_fs_context};
 pub use axfs_ng_vfs::tree::{
     DirMaker, DirSchema, DirectRwFsFileOps, NodeOpsMux, RwFile, SeqObject, SimpleDir, SimpleDirOps,
@@ -58,8 +57,8 @@ pub fn mount_all() -> StarryResult<()> {
     let devtmpfs = dev::new_devfs(root_mount_device)?;
     mount_at(&fs, "/dev", devtmpfs.clone())?;
 
-    mount_at(&fs, "/dev/shm", MemoryFs::new())?;
-    mount_at(&fs, "/tmp", MemoryFs::new())?;
+    mount_at(&fs, "/dev/shm", axfs_backends::memory::tmpfs())?;
+    mount_at(&fs, "/tmp", axfs_backends::memory::tmpfs())?;
 
     let mqueue = mqueue::new_mqueuefs();
     mount_at(&fs, "/dev/mqueue", mqueue.clone())?;

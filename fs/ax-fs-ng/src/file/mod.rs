@@ -9,14 +9,14 @@ pub use access::{ExecutableFile, WriteAccess};
 pub(crate) use cache::BusyDirtyCachedFile;
 #[cfg(feature = "native-block")]
 pub(crate) use cache::PageCacheHost;
+pub(crate) use cache::start_background_readahead;
 #[cfg(feature = "vfs")]
 pub(crate) use cache::start_background_writeback;
 pub use cache::{
     CacheIo, CacheMappingEndpoint, CacheMappingEvent, CacheMappingResult, CachePageIdentity,
     CachePageoutDeferred, CachePageoutResult, CachedFile, CachedFileIdentity, CachedFrameIdentity,
-    CachedPagePin,
+    CachedPagePin, ResidentPages,
 };
-pub(crate) use cache::{ResidentPages, start_background_readahead};
 #[cfg(feature = "vfs")]
 pub use cache::{page_cache_reclaim, sync_all_cached_files, sync_filesystem_cached_files};
 pub use handle::{File, FileBackend, OpenedFileIo};

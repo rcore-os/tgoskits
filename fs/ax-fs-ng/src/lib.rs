@@ -34,14 +34,15 @@ mod error;
 pub mod file;
 pub mod fops;
 mod fs;
-pub mod initramfs;
-pub mod migration;
-pub use fs::memory::MemoryFs;
 mod fs_core;
 mod highlevel;
+pub mod initramfs;
+pub mod migration;
 mod mounts;
 pub mod os;
 pub mod root;
+#[cfg(test)]
+mod test_memory;
 pub(crate) mod volume;
 
 pub(crate) use block::{
@@ -69,7 +70,12 @@ fn finish_filesystem_init(fs: axfs_ng_vfs::Filesystem, source: &str) -> Location
 
     // Keep an immutable namespace anchor; the actual root mount can then be
     // pivoted and detached without invalidating the namespace itself.
-    let anchor = axfs_ng_vfs::Mountpoint::new_root_with_source(&MemoryFs::new(), "nullfs");
+    use axfs_ng_vfs::tree::{DirSchema, SimpleDir, SimpleFs};
+
+    let anchor_fs = SimpleFs::new_with(filesystem_domain(), "nullfs".into(), 0, |fs| {
+        SimpleDir::new_maker(fs, Arc::new(DirSchema::new()))
+    });
+    let anchor = axfs_ng_vfs::Mountpoint::new_root_with_source(&anchor_fs, "nullfs");
     anchor.set_readonly(true);
     let mp = anchor
         .root_location()

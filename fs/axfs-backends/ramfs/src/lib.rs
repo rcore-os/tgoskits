@@ -1,5 +1,13 @@
+//! In-memory directory structure, inode metadata, and quota accounting.
+//! The embedding runtime supplies the storage used by regular inodes.
+
+#![no_std]
+
+extern crate alloc;
+
 use alloc::{
     borrow::ToOwned,
+    boxed::Box,
     collections::BTreeMap,
     string::String,
     sync::{Arc, Weak},
@@ -14,17 +22,16 @@ use core::{
     time::Duration,
 };
 
+use ax_sync::{Mutex, RawSpinLock};
 use axfs_ng_vfs::{
     CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
     DirectoryCursor, FileNode, FileNodeOps, FileRangeOperation, Filesystem, FilesystemMountLease,
     FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType,
-    Reference, RenameOptions, StatFs, SymlinkOps, TypeMap, VfsError, VfsResult, WeakDirEntry,
-    XattrOps, XattrSetMode,
+    Reference, RenameOptions, StatFs, SymlinkOps, TypeMap, VfsDomain, VfsError, VfsResult,
+    WeakDirEntry, XattrOps, XattrSetMode,
 };
 use hashbrown::HashMap;
 use slab::Slab;
-
-use crate::os::sync::{Mutex, RawSpinLock};
 
 const TMPFS_MAGIC: u32 = 0x0102_1994;
 const RAMFS_MAGIC: u32 = 0x8584_58f6;
@@ -70,8 +77,52 @@ impl Borrow<str> for FileName {
     }
 }
 
+/// Bytes and range operations owned by one regular inode.
+pub trait FileStorage: Send + Sync {
+    fn len(&self) -> u64;
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    fn read(&self, file: FileNode, dst: &mut [u8], offset: u64) -> VfsResult<usize>;
+    fn write(&self, file: FileNode, src: &[u8], offset: u64) -> VfsResult<usize>;
+    fn append(&self, file: FileNode, src: &[u8]) -> VfsResult<(usize, u64)>;
+    fn resize(&self, file: FileNode, len: u64) -> VfsResult<()>;
+    fn operate_range(
+        &self,
+        file: FileNode,
+        offset: u64,
+        len: u64,
+        operation: FileRangeOperation,
+    ) -> VfsResult<()>;
+}
+
+/// Quota of the mounted instance. Storage commits it with its length changes.
+pub struct QuotaCharge(Weak<MemoryFs>);
+
+impl QuotaCharge {
+    pub fn resize(&self, old_len: u64, new_len: u64) -> VfsResult<()> {
+        self.0
+            .upgrade()
+            .ok_or(VfsError::BadState)?
+            .resize_usage(old_len, new_len)
+    }
+}
+
+/// Supplies file operations and optional typed inode state for the VFS.
+pub type StorageFactory = fn(QuotaCharge, &mut TypeMap) -> Box<dyn FileStorage>;
+
+/// The supported RAM filesystem configurations.
+pub enum MemoryKind {
+    Ramfs,
+    Tmpfs {
+        bytes: Option<u64>,
+        inodes: Option<NonZeroU64>,
+    },
+}
+
 /// A simple in-memory filesystem that supports basic file operations.
 pub struct MemoryFs {
+    storage: StorageFactory,
     self_ref: Weak<Self>,
     name: &'static str,
     fs_type: u32,
@@ -134,48 +185,19 @@ impl Drop for MemoryFs {
 }
 
 impl MemoryFs {
-    /// Creates a new empty memory filesystem.
-    #[allow(clippy::new_ret_no_self)]
-    pub fn new() -> Filesystem {
-        let (fs, handle) = Self::new_with_handle();
-        drop(handle);
-        fs
-    }
-
-    /// Creates an empty tmpfs instance with a logical size limit.
-    pub fn new_with_size_limit(size_limit: u64) -> Filesystem {
-        Self::new_with_limits(Some(size_limit), None)
-    }
-
-    /// Creates a tmpfs with explicit byte and inode limits.
-    pub fn new_with_limits(size_limit: Option<u64>, inode_limit: Option<NonZeroU64>) -> Filesystem {
-        let (fs, handle) =
-            Self::new_named_with_handle("tmpfs", TMPFS_MAGIC, size_limit, inode_limit);
-        drop(handle);
-        fs
-    }
-
-    /// Creates an empty ramfs instance with the Linux-visible ramfs identity.
-    pub fn new_ramfs() -> Filesystem {
-        let (fs, handle) = Self::new_named_with_handle("ramfs", RAMFS_MAGIC, None, None);
-        drop(handle);
-        fs
-    }
-
-    /// Creates a new empty memory filesystem and returns a handle to the
-    /// underlying `MemoryFs` so callers can create anonymous (unlinked) nodes.
-    pub fn new_with_handle() -> (Filesystem, Arc<Self>) {
-        Self::new_named_with_handle("tmpfs", TMPFS_MAGIC, None, None)
-    }
-
-    fn new_named_with_handle(
-        name: &'static str,
-        fs_type: u32,
-        size_limit: Option<u64>,
-        inode_limit: Option<NonZeroU64>,
+    /// Creates an empty filesystem and its instance handle.
+    pub fn create(
+        domain: &Arc<VfsDomain>,
+        kind: MemoryKind,
+        storage: StorageFactory,
     ) -> (Filesystem, Arc<Self>) {
+        let (name, fs_type, size_limit, inode_limit) = match kind {
+            MemoryKind::Ramfs => ("ramfs", RAMFS_MAGIC, None, None),
+            MemoryKind::Tmpfs { bytes, inodes } => ("tmpfs", TMPFS_MAGIC, bytes, inodes),
+        };
         let handle = Arc::new_cyclic(|this| Self {
             self_ref: this.clone(),
+            storage,
             name,
             fs_type,
             size_limit,
@@ -199,10 +221,7 @@ impl MemoryFs {
             Reference::root(),
         );
         *handle.root.lock_irqsave() = Some(root.downgrade());
-        (
-            Filesystem::new(crate::filesystem_domain(), handle.clone()),
-            handle,
-        )
+        (Filesystem::new(domain, handle.clone()), handle)
     }
 
     fn get(&self, ino: u64) -> Arc<Inode> {
@@ -375,7 +394,7 @@ impl Default for DirContent {
 }
 
 enum NodeContent {
-    File(crate::file::ResidentPages),
+    File(Box<dyn FileStorage>),
     Symlink(String),
     Special,
     Dir(DirContent),
@@ -407,15 +426,8 @@ impl Inode {
         let content = match spec {
             CreateSpec::Directory => NodeContent::Dir(DirContent::default()),
             CreateSpec::Regular => {
-                let owner = Arc::downgrade(fs);
-                let pages = crate::file::ResidentPages::new(move |old_len, new_len| {
-                    owner
-                        .upgrade()
-                        .ok_or(VfsError::BadState)?
-                        .resize_usage(old_len, new_len)
-                });
-                user_data.insert(pages.clone());
-                NodeContent::File(pages)
+                let quota = QuotaCharge(Arc::downgrade(fs));
+                NodeContent::File((fs.storage)(quota, &mut user_data))
             }
             CreateSpec::Symlink { target } => {
                 if let Err(error) = fs.resize_usage(0, target.len() as u64) {
@@ -472,9 +484,9 @@ impl Inode {
         Ok(result)
     }
 
-    fn resident_pages(&self) -> VfsResult<&crate::file::ResidentPages> {
+    fn storage(&self) -> VfsResult<&dyn FileStorage> {
         match &self.content {
-            NodeContent::File(pages) => Ok(pages),
+            NodeContent::File(pages) => Ok(pages.as_ref()),
             _ => Err(VfsError::InvalidInput),
         }
     }
@@ -616,10 +628,9 @@ impl MemoryNode {
         })
     }
 
-    fn file_io(&self) -> VfsResult<crate::file::CacheIo> {
-        let owner = self.inode.resident_pages()?;
+    fn file_node(&self) -> VfsResult<FileNode> {
         let node = self.self_ref.upgrade().ok_or(VfsError::BadState)?;
-        Ok(owner.bind(FileNode::new(node)))
+        Ok(FileNode::new(node))
     }
 
     fn new_entry(&self, name: &str, node_type: NodeType, inode: Arc<Inode>) -> VfsResult<DirEntry> {
@@ -758,23 +769,25 @@ impl SymlinkOps for MemoryNode {
 
 impl FileNodeOps for MemoryNode {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
-        self.file_io()?.read_at(buf, offset)
+        self.inode.storage()?.read(self.file_node()?, buf, offset)
     }
 
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
-        self.file_io()?.write_at(buf, offset)
+        self.inode.storage()?.write(self.file_node()?, buf, offset)
     }
 
     fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
-        self.file_io()?.append(buf)
+        self.inode.storage()?.append(self.file_node()?, buf)
     }
 
     fn set_len(&self, len: u64) -> VfsResult<()> {
-        self.file_io()?.set_len(len)
+        self.inode.storage()?.resize(self.file_node()?, len)
     }
 
     fn operate_range(&self, offset: u64, len: u64, operation: FileRangeOperation) -> VfsResult<()> {
-        self.file_io()?.operate_range(offset, len, operation)
+        self.inode
+            .storage()?
+            .operate_range(self.file_node()?, offset, len, operation)
     }
 }
 impl DirNodeOps for MemoryNode {
@@ -973,49 +986,5 @@ impl DirMutOps for MemoryNode {
 impl Drop for MemoryNode {
     fn drop(&mut self) {
         release_inode(&self.fs, &self.inode, 0);
-    }
-}
-
-#[cfg(all(test, axtest))]
-fn failed_symlink_capacity_reservation_does_not_publish_name_for_test() -> bool {
-    let filesystem = MemoryFs::new_with_size_limit(3);
-    let root = filesystem.root_dir();
-    let Ok(directory) = root.as_dir() else {
-        return false;
-    };
-
-    let capacity_failure_is_atomic =
-        matches!(
-            directory.create(
-                "link",
-                CreateSpec::Symlink { target: "four" },
-                CreateAttr::new(NodePermission::from_bits_truncate(0o777), 1000, 1001)
-            ),
-            Err(VfsError::StorageFull)
-        ) && matches!(directory.lookup("link"), Err(VfsError::NotFound));
-
-    let filesystem = MemoryFs::new_with_size_limit(64);
-    let root = filesystem.root_dir();
-    let Ok(directory) = root.as_dir() else {
-        return false;
-    };
-    let successful_create_is_readable = directory
-        .create(
-            "link",
-            CreateSpec::Symlink { target: "target" },
-            CreateAttr::new(NodePermission::from_bits_truncate(0o777), 1000, 1001),
-        )
-        .and_then(|entry| entry.read_link())
-        .is_ok_and(|target| target == "target");
-
-    capacity_failure_is_atomic && successful_create_is_readable
-}
-
-#[cfg(test)]
-mod tests {
-    #[cfg(all(test, axtest))]
-    #[axtest::axtest]
-    fn failed_symlink_capacity_reservation_does_not_publish_name() {
-        assert!(super::failed_symlink_capacity_reservation_does_not_publish_name_for_test());
     }
 }

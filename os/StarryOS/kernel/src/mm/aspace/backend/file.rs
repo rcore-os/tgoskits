@@ -1302,7 +1302,7 @@ fn independent_file_backends_share_page_object_for_test() -> bool {
 
     use super::super::{AddressSpaceId, MappingSlot, PageOrder};
 
-    let (filesystem, memory_fs) = crate::pseudofs::MemoryFs::new_with_handle();
+    let (filesystem, memory_fs) = axfs_backends::memory::tmpfs_with_handle();
     let entry = memory_fs
         .create_anonymous_file(
             "file-page-object-domain",
@@ -1384,7 +1384,7 @@ fn independent_file_backends_share_page_object_for_test() -> bool {
 fn evicting_file_page_rejects_publication_as_retry_for_test() -> bool {
     use axfs_ng_vfs::{Location, Mountpoint, NodePermission};
 
-    let (filesystem, memory_fs) = crate::pseudofs::MemoryFs::new_with_handle();
+    let (filesystem, memory_fs) = axfs_backends::memory::tmpfs_with_handle();
     let entry = memory_fs
         .create_anonymous_file(
             "file-page-eviction-retry",

@@ -2,8 +2,6 @@
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 
-pub mod memory;
-
 use axfs_ng_vfs::{Filesystem, VfsResult};
 
 #[cfg(feature = "native-block")]

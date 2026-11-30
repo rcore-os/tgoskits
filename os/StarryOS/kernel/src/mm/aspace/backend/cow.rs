@@ -283,9 +283,7 @@ impl CowBackend {
             owner.get_or_insert_with(|| domain.clone()).clone()
         };
         let epoch = cache.mapping_epoch();
-        let pin = {
-            cache.pin_read_page(number)?
-        };
+        let pin = { cache.pin_read_page(number)? };
         let Some(pin) = pin else {
             return Ok(None);
         };
@@ -632,9 +630,7 @@ impl CowBackend {
         if size < PAGE_SIZE_4K || !size.is_power_of_two() {
             return Err(StarryError::InvalidInput);
         }
-        let frame = {
-            alloc_frame(zeroed, size)?
-        };
+        let frame = { alloc_frame(zeroed, size)? };
         // SAFETY: alloc_frame returned this unique allocation with the same
         // size, and the lease takes over its only release duty.
         self.index_new_frame(unsafe { FrameLease::owned(frame, size) }, resident_kind)
@@ -712,9 +708,7 @@ impl CowBackend {
         if leaf_size < PAGE_SIZE_4K || !leaf_size.is_power_of_two() {
             return Err(StarryError::InvalidInput);
         }
-        let frame = {
-            alloc_frame(false, leaf_size)?
-        };
+        let frame = { alloc_frame(false, leaf_size)? };
         // SAFETY: this unique allocation is not indexed or mapped. The lease
         // releases it on every error before an initialized PageObject exists.
         let lease = unsafe { FrameLease::owned(frame, leaf_size) };
@@ -1778,7 +1772,8 @@ impl MappingOperation {
             file: Some((file, start, file_start, file_end)),
             name: None,
             shared,
-        }).with_mount_use(mount_use))
+        })
+        .with_mount_use(mount_use))
     }
 
     pub fn new_alloc(start: VirtAddr, size: usize, name: &str) -> Self {
@@ -3549,7 +3544,7 @@ mod tests {
         use super::super::super::{AddrSpace, HugePageAdvice, lifecycle::MmHandle};
         use crate::sync::Mutex;
 
-        let (filesystem, memory_fs) = crate::pseudofs::MemoryFs::new_with_handle();
+        let (filesystem, memory_fs) = axfs_backends::memory::tmpfs_with_handle();
         let entry = memory_fs
             .create_anonymous_file(
                 "private-cache-owners",
@@ -3577,7 +3572,8 @@ mod tests {
             0,
             None,
             false,
-        ).unwrap();
+        )
+        .unwrap();
         parent
             .lock()
             .map(start, size, flags, false, operation.clone())
@@ -3714,7 +3710,7 @@ mod tests {
         use ax_runtime::hal::{mem::phys_to_virt, paging::MappingFlags};
         use axfs_ng_vfs::{Location, Mountpoint, NodePermission};
 
-        let (filesystem, memory_fs) = crate::pseudofs::MemoryFs::new_with_handle();
+        let (filesystem, memory_fs) = axfs_backends::memory::tmpfs_with_handle();
         let entry = memory_fs
             .create_anonymous_file(
                 "private-file-initialization",
@@ -3748,7 +3744,8 @@ mod tests {
                 offset,
                 end,
                 false,
-            ).unwrap();
+            )
+            .unwrap();
             let super::super::MappingOperationKind::Cow(backend) = &operation.kind else {
                 unreachable!();
             };

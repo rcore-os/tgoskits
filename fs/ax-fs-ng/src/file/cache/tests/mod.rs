@@ -448,7 +448,7 @@ fn filesystem_sync_does_not_visit_another_filesystems_busy_mapping() {
                 CacheMappingResult::Protected
             }
         });
-        let unrelated = sync_filesystem_cached_files(crate::MemoryFs::new().id());
+        let unrelated = sync_filesystem_cached_files(crate::test_memory::tmpfs().id());
         let unrelated_visits = visits.load(Ordering::Acquire);
         let own = sync_filesystem_cached_files(cached.location().mountpoint().filesystem_id());
         let own_visits = visits.load(Ordering::Acquire);
@@ -476,7 +476,7 @@ fn cached_file_identity_follows_shared_cache_owner() {
 #[test]
 fn in_memory_inode_cache_is_shared_across_independent_dentries() {
     with_test_page_provider(true, |_| {
-        let filesystem = crate::MemoryFs::new();
+        let filesystem = crate::test_memory::tmpfs();
         let first_root = Mountpoint::new_root(&filesystem).root_location();
         let first_entry = first_root
             .create(
@@ -730,7 +730,7 @@ fn pinning_empty_backing_preserves_memory_file_page_identity() {
             disk.pin_page_or_insert(0),
             Err(VfsError::InvalidInput)
         ));
-        let (fs, memory) = crate::MemoryFs::new_with_handle();
+        let (fs, memory) = crate::test_memory::tmpfs_with_handle();
         let root = Mountpoint::new_root(&fs).root_location();
         let entry = memory
             .create_anonymous_file("test", NodePermission::default(), 0, 0)
@@ -802,7 +802,7 @@ fn invalidate_clean_pages_holds_the_fault_barrier_until_retirement() {
 #[test]
 fn invalidate_clean_pages_preserves_tmpfs_backing_object() {
     with_test_page_provider(true, |_| {
-        let (fs, memory) = crate::MemoryFs::new_with_handle();
+        let (fs, memory) = crate::test_memory::tmpfs_with_handle();
         let root = Mountpoint::new_root(&fs).root_location();
         let entry = memory
             .create_anonymous_file("test", NodePermission::default(), 0, 0)

@@ -496,36 +496,31 @@ fn prepare_root(
     })
 }
 
-pub fn init_root(block_devs: impl IntoIterator<Item = Arc<DeviceRef>>, bootargs: Option<&str>) {
-    #[cfg(axtest)]
-    AXTEST_SCRATCH_REGION.call_once(|| parse_axtest_scratch_region(bootargs));
-    crate::finish_filesystem_init(crate::MemoryFs::new_ramfs(), "rootfs");
-    publish_root_stage(RootStage::Memory);
-    prepare_root(block_devs, bootargs, AutomaticFilesystems::All)
-        .and_then(PreparedRoot::commit)
-        .unwrap_or_else(|error| panic!("failed to mount disk root: {error:?}"));
+/// A RAM root prepared by the embedding runtime before disk discovery.
+pub enum BootMemory {
+    Empty(axfs_ng_vfs::Filesystem),
+    Archive(axfs_ng_vfs::Filesystem),
 }
 
-/// Installs an archive root and optionally switches to a disk before app startup.
-pub fn init_root_with_memory(
-    block_devs: impl IntoIterator<Item = Arc<DeviceRef>>,
-    bootargs: Option<&str>,
-    memory: Option<axfs_ng_vfs::Filesystem>,
-    early_init: Option<&str>,
-) -> RootKind {
-    init_root_with_policy(
-        block_devs,
-        bootargs,
-        memory,
-        early_init,
-        RootInitPolicy::default(),
-    )
+impl BootMemory {
+    fn archive(&self) -> Option<&axfs_ng_vfs::Filesystem> {
+        match self {
+            Self::Archive(filesystem) => Some(filesystem),
+            Self::Empty(_) => None,
+        }
+    }
+
+    fn into_filesystem(self) -> axfs_ng_vfs::Filesystem {
+        match self {
+            Self::Empty(filesystem) | Self::Archive(filesystem) => filesystem,
+        }
+    }
 }
 
 fn init_root_with_policy(
     block_devs: impl IntoIterator<Item = Arc<DeviceRef>>,
     bootargs: Option<&str>,
-    memory: Option<axfs_ng_vfs::Filesystem>,
+    memory: BootMemory,
     early_init: Option<&str>,
     policy: RootInitPolicy,
 ) -> RootKind {
@@ -534,13 +529,13 @@ fn init_root_with_policy(
     let devices: Vec<_> = block_devs.into_iter().collect();
     let use_memory = should_keep_memory_root(
         devices.is_empty(),
-        memory.as_ref(),
+        memory.archive(),
         bootargs,
         early_init,
         policy.defer,
     )
     .unwrap_or_else(|error| panic!("invalid root request: {error:?}"));
-    crate::finish_filesystem_init(memory.unwrap_or_else(crate::MemoryFs::new_ramfs), "rootfs");
+    crate::finish_filesystem_init(memory.into_filesystem(), "rootfs");
     publish_root_stage(RootStage::Memory);
     if use_memory {
         return RootKind::Memory;
@@ -812,46 +807,12 @@ fn default_root_source(identity: &RootBlockIdentity, partition_index: Option<usi
     )
 }
 
-pub fn init_root_from_rdif(
-    block_devs: impl IntoIterator<Item = RdifBlockDevice>,
-    bootargs: Option<&str>,
-) {
-    let runtime = BlockRuntime::install_from_rdif_devices(block_devs);
-    init_root(runtime.devices().iter().cloned(), bootargs);
-}
-
+/// Registers devices and chooses the boot root according to the OS policy.
 pub fn init_root_from_rdif_sources(
     block_devs: impl IntoIterator<Item = RdifBlockDevice>,
     block_groups: impl IntoIterator<Item = RdifBlockGroup>,
     bootargs: Option<&str>,
-) {
-    let runtime = BlockRuntime::install_from_rdif_sources(block_devs, block_groups);
-    init_root(runtime.devices().iter().cloned(), bootargs);
-}
-
-pub fn init_root_from_rdif_sources_with_memory(
-    block_devs: impl IntoIterator<Item = RdifBlockDevice>,
-    block_groups: impl IntoIterator<Item = RdifBlockGroup>,
-    bootargs: Option<&str>,
-    memory: Option<axfs_ng_vfs::Filesystem>,
-    early_init: Option<&str>,
-) -> RootKind {
-    init_root_from_rdif_sources_with_policy(
-        block_devs,
-        block_groups,
-        bootargs,
-        memory,
-        early_init,
-        RootInitPolicy::default(),
-    )
-}
-
-/// Registers devices and chooses the boot root according to the OS policy.
-pub fn init_root_from_rdif_sources_with_policy(
-    block_devs: impl IntoIterator<Item = RdifBlockDevice>,
-    block_groups: impl IntoIterator<Item = RdifBlockGroup>,
-    bootargs: Option<&str>,
-    memory: Option<axfs_ng_vfs::Filesystem>,
+    memory: BootMemory,
     early_init: Option<&str>,
     policy: RootInitPolicy,
 ) -> RootKind {
@@ -945,7 +906,7 @@ mod tests {
     #[test]
     fn initramfs_selection_follows_pid1_and_explicit_root_rules() {
         crate::os::memory::test_support::with_test_page_provider(true, |_| {
-            let fs = crate::MemoryFs::new_ramfs();
+            let fs = crate::test_memory::ramfs();
             let context = crate::highlevel::FsContext::new(
                 axfs_ng_vfs::Mountpoint::new_root(&fs).root_location(),
             )
@@ -971,7 +932,7 @@ mod tests {
             assert!(should_use_memory_root(&fs, None, None));
             assert!(!should_use_memory_root(&fs, Some("root=/dev/sda"), None));
 
-            let map_fs = crate::MemoryFs::new_ramfs();
+            let map_fs = crate::test_memory::ramfs();
             let map_context = crate::highlevel::FsContext::new(
                 axfs_ng_vfs::Mountpoint::new_root(&map_fs).root_location(),
             )

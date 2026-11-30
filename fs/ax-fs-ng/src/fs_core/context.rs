@@ -1424,11 +1424,11 @@ mod tests {
     use axfs_ng_vfs::Mountpoint;
 
     use super::*;
-    use crate::MemoryFs;
+    use crate::test_memory;
 
     #[test]
     fn private_contexts_keep_mounts_busy_until_root_and_cwd_are_released() {
-        let root = Mountpoint::new_root(&MemoryFs::new()).root_location();
+        let root = Mountpoint::new_root(&test_memory::tmpfs()).root_location();
         let mut cwd = FsContext::new(root.clone()).unwrap();
         let mount_dir = cwd
             .create_dir(
@@ -1439,7 +1439,10 @@ mod tests {
                 &axfs_ng_vfs::AllowAllPolicy,
             )
             .unwrap();
-        let mounted = mount_dir.mount(&MemoryFs::new()).unwrap().root_location();
+        let mounted = mount_dir
+            .mount(&test_memory::tmpfs())
+            .unwrap()
+            .root_location();
         let chroot = FsContext::new(mounted.clone()).unwrap();
         assert_eq!(mounted.unmount(), Err(VfsError::ResourceBusy));
 

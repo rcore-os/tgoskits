@@ -64,7 +64,7 @@ ax-gpu.workspace = true
 ax-drm.workspace = true
 kdrm-core.workspace = true
 drm-kapi.workspace = true
-axfs-backends = { workspace = true, features = ["overlay"] }
+axfs-backends = { workspace = true, features = ["overlay", "memory"] }
 ax-fs-ng = { workspace = true, features = ["vfs"] }
 ax-cpu = { workspace = true, features = ["fp-simd", "exception-table"] }
 ax-hal = { workspace = true, features = ["fp-simd", "uspace"] }

@@ -113,7 +113,7 @@ fn mount_background(
 #[test]
 fn boot_directory_exchange_replaces_assets_and_preserves_open_old_files() {
     ax_fs_ng::os::memory::test_support::with_test_page_provider(true, |_| {
-        use ax_fs_ng::{MemoryFs, root::host_test::FsContext};
+        use ax_fs_ng::root::host_test::FsContext;
         use axfs_ng_vfs::{AllowAllPolicy, Mountpoint, NodePermission};
 
         let (storage, flushes) = formatted_test_storage();
@@ -130,7 +130,7 @@ fn boot_directory_exchange_replaces_assets_and_preserves_open_old_files() {
         .unwrap();
         let target = FsContext::new(Mountpoint::new_root(&filesystem).root_location()).unwrap();
         let source =
-            FsContext::new(Mountpoint::new_root(&MemoryFs::new()).root_location()).unwrap();
+            FsContext::new(Mountpoint::new_root(&crate::memory::tmpfs()).root_location()).unwrap();
         for context in [&source, &target] {
             for path in ["/guest", "/guest/builtin"] {
                 context

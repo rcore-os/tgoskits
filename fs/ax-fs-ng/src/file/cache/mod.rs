@@ -629,13 +629,14 @@ impl ResidentResize {
 
 /// Non-reclaimable pages that belong to a memory filesystem inode.
 #[derive(Clone)]
-pub(crate) struct ResidentPages {
+pub struct ResidentPages {
     shared: Arc<CachedFileShared>,
     resize: Arc<ResidentResize>,
 }
 
 impl ResidentPages {
-    pub(crate) fn new(resize: impl Fn(u64, u64) -> VfsResult<()> + Send + Sync + 'static) -> Self {
+    /// Creates a page owner with an accounting callback for committed sizes.
+    pub fn new(resize: impl Fn(u64, u64) -> VfsResult<()> + Send + Sync + 'static) -> Self {
         Self {
             shared: Arc::new(CachedFileShared::new_unbounded(0)),
             resize: Arc::new(ResidentResize {
@@ -645,11 +646,18 @@ impl ResidentPages {
         }
     }
 
-    pub(crate) fn len(&self) -> u64 {
+    /// Returns the current logical file size.
+    pub fn len(&self) -> u64 {
         self.shared.len()
     }
 
-    pub(crate) fn bind(&self, file: FileNode) -> CacheIo {
+    /// Returns whether the inode has zero length.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Binds resident I/O to the inode being accessed.
+    pub fn bind(&self, file: FileNode) -> CacheIo {
         CacheIo {
             file,
             shared: self.shared.clone(),

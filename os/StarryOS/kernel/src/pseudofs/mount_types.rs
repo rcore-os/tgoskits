@@ -2,9 +2,8 @@ use alloc::boxed::Box;
 use core::num::NonZeroU64;
 
 use ax_cgroup::CgroupPin;
-use ax_fs_ng::MemoryFs;
 use ax_lazyinit::LazyInit;
-use axfs_backends::overlay::OverlayMount;
+use axfs_backends::{memory, overlay::OverlayMount};
 use axfs_ng_vfs::{
     Filesystem, FilesystemType, MetadataUpdate, MountConfigContext, MountParameter, MountRequest,
     NodePermission, VfsError, VfsResult,
@@ -279,8 +278,8 @@ impl MountConfigContext for MemoryMount {
 
     fn create(self: Box<Self>, request: MountRequest<'_>) -> VfsResult<Filesystem> {
         let filesystem = match self.storage {
-            MemoryStorage::Tmpfs(limits) => MemoryFs::new_with_limits(limits.size, limits.inodes),
-            MemoryStorage::Ramfs => MemoryFs::new_ramfs(),
+            MemoryStorage::Tmpfs(limits) => memory::tmpfs_with_limits(limits.size, limits.inodes),
+            MemoryStorage::Ramfs => memory::ramfs(),
         };
         filesystem.root_dir().update_metadata(MetadataUpdate {
             mode: Some(self.mode),

@@ -12,7 +12,7 @@ use miniz_oxide::{
     inflate::stream::{InflateState, inflate},
 };
 
-use crate::{MemoryFs, file::OpenOptions, highlevel::FsContext};
+use crate::{file::OpenOptions, highlevel::FsContext};
 
 const CPIO_HEADER_LEN: usize = 110;
 const MAX_NAME: usize = 4096;
@@ -57,8 +57,10 @@ struct Entry<'a> {
 
 /// Applies each archive to one unpublished memory root. Later entries may
 /// replace entries from earlier archives, like Linux's built-in + external pair.
-pub fn unpack_sources(sources: &[&[u8]]) -> Result<(Filesystem, UnpackReport), InitramfsError> {
-    let fs = MemoryFs::new_ramfs();
+pub fn unpack_sources(
+    fs: Filesystem,
+    sources: &[&[u8]],
+) -> Result<(Filesystem, UnpackReport), InitramfsError> {
     let root = Mountpoint::new_root(&fs).root_location();
     let context = FsContext::new(root)?;
     let mut report = UnpackReport::default();
@@ -68,11 +70,12 @@ pub fn unpack_sources(sources: &[&[u8]]) -> Result<(Filesystem, UnpackReport), I
     Ok((fs, report))
 }
 
-pub fn unpack(archive: &[u8]) -> Result<(Filesystem, UnpackReport), InitramfsError> {
+#[cfg(test)]
+fn unpack(archive: &[u8]) -> Result<(Filesystem, UnpackReport), InitramfsError> {
     if archive.is_empty() {
         return Err(InitramfsError::Corrupt("empty external archive"));
     }
-    unpack_sources(&[archive])
+    unpack_sources(crate::test_memory::ramfs(), &[archive])
 }
 
 fn unpack_stream(
@@ -590,7 +593,8 @@ mod tests {
             combined.extend_from_slice(&[0; 8]);
             combined.extend_from_slice(&external);
 
-            let (fs, report) = unpack_sources(&[&combined, &external]).unwrap();
+            let (fs, report) =
+                unpack_sources(crate::test_memory::ramfs(), &[&combined, &external]).unwrap();
             assert_eq!(
                 report,
                 UnpackReport {
@@ -697,7 +701,7 @@ mod tests {
                 Err(InitramfsError::Corrupt(_))
             ));
             assert!(matches!(
-                unpack_sources(&[&compressed, &[0; 4]]),
+                unpack_sources(crate::test_memory::ramfs(), &[&compressed, &[0; 4]]),
                 Err(InitramfsError::Corrupt(_))
             ));
         });

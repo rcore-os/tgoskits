@@ -2,7 +2,12 @@
 
 #![no_std]
 
-#[cfg(any(feature = "fat", feature = "ext4", feature = "overlay"))]
+#[cfg(any(
+    feature = "fat",
+    feature = "ext4",
+    feature = "overlay",
+    feature = "memory"
+))]
 extern crate alloc;
 #[cfg(test)]
 extern crate ax_runtime;
@@ -20,3 +25,6 @@ pub mod ext4;
 
 #[cfg(feature = "overlay")]
 pub mod overlay;
+
+#[cfg(feature = "memory")]
+pub mod memory;

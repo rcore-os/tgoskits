@@ -1039,10 +1039,10 @@ dependencies = [
  "ax-runtime",
  "ax-sync",
  "axfs-ng-vfs",
+ "axfs-ramfs",
  "axpoll",
  "bitflags 2.13.2",
  "dma-api",
- "hashbrown 0.16.1",
  "heapless",
  "irq-framework",
  "log",
@@ -1050,7 +1050,6 @@ dependencies = [
  "miniz_oxide 0.9.1",
  "rdif-block",
  "scope-local",
- "slab",
 ]
 
 [[package]]
@@ -1529,6 +1528,7 @@ dependencies = [
  "ax-runtime",
  "ax-sync",
  "axfs-ng-vfs",
+ "axfs-ramfs",
  "chrono",
  "log",
  "rsext4",
@@ -1549,6 +1549,17 @@ dependencies = [
  "slab",
  "smallvec",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "axfs-ramfs"
+version = "0.1.0"
+dependencies = [
+ "ax-sync",
+ "axfs-ng-vfs",
+ "hashbrown 0.16.1",
+ "log",
+ "slab",
 ]
 
 [[package]]
@@ -1767,6 +1778,7 @@ dependencies = [
  "ax-runtime",
  "ax-std",
  "axbuild",
+ "axfs-backends",
  "axfs-ng-vfs",
  "axtest",
  "axum",

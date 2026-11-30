@@ -323,9 +323,11 @@ pub(super) fn init(bootargs: Option<&str>) {
     let archive = ax_hal::boot::take_initramfs_range();
     let memory = (archive.is_some() || !BUILTIN_INITRAMFS.is_empty()).then(|| {
         let external = archive.as_ref().map(|owner| owner.bytes());
-        let (fs, report) =
-            ax_fs_ng::initramfs::unpack_sources(&[BUILTIN_INITRAMFS, external.unwrap_or(&[])])
-                .unwrap_or_else(|error| panic!("host initramfs unpack failed: {error:?}"));
+        let (fs, report) = ax_fs_ng::initramfs::unpack_sources(
+            axfs_backends::memory::ramfs(),
+            &[BUILTIN_INITRAMFS, external.unwrap_or(&[])],
+        )
+        .unwrap_or_else(|error| panic!("host initramfs unpack failed: {error:?}"));
         info!("host initramfs unpacked: {report:?}");
 
         // The archive pages are reclaimed immediately after this closure.  Copy
@@ -383,11 +385,14 @@ pub(super) fn init(bootargs: Option<&str>) {
     } else {
         ax_fs_ng::root::AutomaticFilesystems::All
     };
-    let kind = ax_fs_ng::root::init_root_from_rdif_sources_with_policy(
+    let kind = ax_fs_ng::root::init_root_from_rdif_sources(
         take_rdif_block_devices(),
         take_rdif_block_groups(),
         bootargs,
-        memory,
+        match memory {
+            Some(archive) => ax_fs_ng::root::BootMemory::Archive(archive),
+            None => ax_fs_ng::root::BootMemory::Empty(axfs_backends::memory::ramfs()),
+        },
         early_init.as_deref(),
         ax_fs_ng::root::RootInitPolicy {
             defer: cfg!(feature = "deferred-rootfs"),

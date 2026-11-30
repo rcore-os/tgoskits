@@ -1,10 +1,7 @@
 use alloc::{string::String, sync::Arc};
 use core::ffi::c_char;
 
-use ax_fs_ng::{
-    MemoryFs,
-    vfs::{CachedFile, FileBackend, FileFlags},
-};
+use ax_fs_ng::vfs::{CachedFile, FileBackend, FileFlags};
 use ax_lazyinit::OnceLock;
 use axfs_ng_vfs::Mountpoint;
 use linux_raw_sys::general::{MFD_CLOEXEC, O_RDWR};
@@ -14,9 +11,9 @@ pub(crate) use crate::file::memfd::{
     check_write_seal_for_shared_file_backend as memfd_check_write_seal_for_shared_file_backend,
     collect_metas_touching_mprotect_range as memfd_collect_metas_touching_mprotect_range,
     on_after_map as memfd_on_after_map,
-    prepare_new_mapping_delta as memfd_prepare_new_mapping_delta,
     prepare_aspace_replace_deltas as memfd_prepare_aspace_replace_deltas,
     prepare_aspace_unmap_deltas as memfd_prepare_aspace_unmap_deltas,
+    prepare_new_mapping_delta as memfd_prepare_new_mapping_delta,
     resync_shared_writable_counts_after_mprotect as memfd_resync_shared_writable_counts_after_mprotect,
 };
 use crate::{
@@ -29,7 +26,7 @@ use crate::{
 };
 
 // Anonymous shmem files live on an internal mount outside process namespaces.
-static SHMEM: OnceLock<(Arc<Mountpoint>, Arc<MemoryFs>)> = OnceLock::new();
+static SHMEM: OnceLock<(Arc<Mountpoint>, Arc<axfs_backends::memory::MemoryFs>)> = OnceLock::new();
 
 /// `MFD_ALLOW_SEALING` — bit 1. `linux-raw-sys` does not export it on every
 /// target, so define locally.
@@ -66,7 +63,7 @@ pub fn sys_memfd_create(
     }
 
     let (mountpoint, tmpfs) = SHMEM.call_once(|| {
-        let (filesystem, tmpfs) = MemoryFs::new_with_handle();
+        let (filesystem, tmpfs) = axfs_backends::memory::tmpfs_with_handle();
         (Mountpoint::new_root(&filesystem), tmpfs)
     });
     let cred = current.as_thread().cred();
