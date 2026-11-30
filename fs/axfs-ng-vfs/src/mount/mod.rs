@@ -1835,7 +1835,7 @@ mod tests {
         let root_location = root.root_location();
         let target_entry =
             make_child_dir_entry(Some(root_location.entry().clone()), "mount-target");
-        let target = Location::new(root, target_entry);
+        let target = Location::new(root.clone(), target_entry);
         let mounted = Filesystem::new(
             root.domain(),
             Arc::new(ContextCheckingFs(root.domain().clone())),

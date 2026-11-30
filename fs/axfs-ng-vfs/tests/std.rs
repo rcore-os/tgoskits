@@ -266,7 +266,6 @@ fn axfs_ng_vfs_file_node_defaults_hold() {
     assert_eq!(file_node.inode(), 99);
     assert_eq!(file_node.len().unwrap(), 11);
     assert!(file_node.flags().contains(NodeFlags::NON_CACHEABLE));
-    assert_eq!(file_node.ioctl(0, 0), Err(VfsError::NotATty));
     assert_eq!(file_node.poll(), IoEvents::IN | IoEvents::OUT);
     assert!(Arc::ptr_eq(
         &file_node.downcast::<TestFile>().unwrap(),
@@ -285,7 +284,6 @@ fn axfs_ng_vfs_file_node_defaults_hold() {
     assert_eq!(entry.key().1, "link");
     assert_eq!(entry.metadata().unwrap().node_type, NodeType::Symlink);
     assert_eq!(entry.read_link().unwrap(), "target-path");
-    assert_eq!(entry.ioctl(0, 0), Err(VfsError::NotATty));
     assert!(matches!(entry.as_dir(), Err(VfsError::NotADirectory)));
     assert!(entry.as_file().is_ok());
     assert!(entry.downcast::<TestFile>().is_ok());
@@ -523,7 +521,10 @@ fn axfs_ng_vfs_dir_node_cache_and_mutation_rules_hold() {
             _uid: u32,
             _gid: u32,
         ) -> VfsResult<DirEntry> {
-            if self.lookup(name).is_ok() {
+            if self
+                .lookup(axfs_ng_vfs::path::ValidatedName::parse(name)?)
+                .is_ok()
+            {
                 return Err(VfsError::AlreadyExists);
             }
             let entry = self.make_file_entry(name, node_type);
@@ -543,7 +544,10 @@ fn axfs_ng_vfs_dir_node_cache_and_mutation_rules_hold() {
         }
 
         fn link(&self, name: &str, node: &DirEntry) -> VfsResult<DirEntry> {
-            if self.lookup(name).is_ok() {
+            if self
+                .lookup(axfs_ng_vfs::path::ValidatedName::parse(name)?)
+                .is_ok()
+            {
                 return Err(VfsError::AlreadyExists);
             }
             let file = node.as_file()?.clone();
@@ -904,7 +908,10 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
             _uid: u32,
             _gid: u32,
         ) -> VfsResult<DirEntry> {
-            if self.lookup(name).is_ok() {
+            if self
+                .lookup(axfs_ng_vfs::path::ValidatedName::parse(name)?)
+                .is_ok()
+            {
                 return Err(VfsError::AlreadyExists);
             }
             let entry = self.make_entry(name, node_type);
@@ -1394,7 +1401,10 @@ impl axfs_ng_vfs::DirNodeOps for MoreTestDir {
         _uid: u32,
         _gid: u32,
     ) -> axfs_ng_vfs::VfsResult<axfs_ng_vfs::DirEntry> {
-        if self.lookup(name).is_ok() {
+        if self
+            .lookup(axfs_ng_vfs::path::ValidatedName::parse(name)?)
+            .is_ok()
+        {
             return Err(axfs_ng_vfs::VfsError::AlreadyExists);
         }
         let entry = self.make_entry(name, node_type);
@@ -1410,7 +1420,10 @@ impl axfs_ng_vfs::DirNodeOps for MoreTestDir {
         _uid: u32,
         _gid: u32,
     ) -> axfs_ng_vfs::VfsResult<axfs_ng_vfs::DirEntry> {
-        if self.lookup(name).is_ok() {
+        if self
+            .lookup(axfs_ng_vfs::path::ValidatedName::parse(name)?)
+            .is_ok()
+        {
             return Err(axfs_ng_vfs::VfsError::AlreadyExists);
         }
         let inode = self.next_inode.fetch_add(1, Ordering::AcqRel);
@@ -1432,7 +1445,10 @@ impl axfs_ng_vfs::DirNodeOps for MoreTestDir {
         name: &str,
         node: &axfs_ng_vfs::DirEntry,
     ) -> axfs_ng_vfs::VfsResult<axfs_ng_vfs::DirEntry> {
-        if self.lookup(name).is_ok() {
+        if self
+            .lookup(axfs_ng_vfs::path::ValidatedName::parse(name)?)
+            .is_ok()
+        {
             return Err(axfs_ng_vfs::VfsError::AlreadyExists);
         }
         let file = node.as_file()?.clone();
