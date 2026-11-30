@@ -25,7 +25,6 @@ use axfs_ng_vfs::{
     NodeOps, NodePermission, NodeType, Reference, RenameOptions, StatFs, VfsError, VfsResult,
     WeakDirEntry,
 };
-use axpoll::{IoEvents, Pollable};
 
 use crate::{
     pseudofs::dummy_stat_fs,
@@ -798,6 +797,11 @@ pub(super) struct OverlayFile {
 }
 
 impl OverlayFile {
+    pub(super) fn opened_poll_source(&self) -> Option<Arc<dyn axpoll::Pollable + Send + Sync>> {
+        let backing = self.upper.as_ref().or(self.lower.as_ref())?;
+        super::poll_source(backing.entry())
+    }
+
     fn existing_upper_dir(&self) -> Option<Location> {
         self.upper_dir.lock().clone()
     }
@@ -925,44 +929,5 @@ impl FileNodeOps for OverlayFile {
             .entry()
             .as_file()?
             .map_extents(offset, len, target, extent_limit)
-    }
-}
-
-impl Pollable for OverlayFile {
-    fn poll(&self) -> IoEvents {
-        match self.current() {
-            Ok(location) => super::poll_source(location.entry())
-                .as_deref()
-                .map_or(IoEvents::IN | IoEvents::OUT, Pollable::poll),
-            Err(_) => IoEvents::ERR,
-        }
-    }
-
-    unsafe fn register_shared(
-        &self,
-        sink: &mut dyn axpoll::SharedRegistrationSink,
-        events: IoEvents,
-    ) {
-        if let Ok(location) = self.current()
-            && let Some(source) = super::poll_source(location.entry())
-        {
-            // SAFETY: the caller is in task or deferred context and the Arc
-            // retains the backing node through registration.
-            unsafe { source.register_shared(sink, events) };
-        }
-    }
-
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn axpoll::ExclusiveRegistrationSink,
-        events: IoEvents,
-    ) {
-        if let Ok(location) = self.current()
-            && let Some(source) = super::poll_source(location.entry())
-        {
-            // SAFETY: the caller is in task or deferred context and the Arc
-            // retains the backing node through registration.
-            unsafe { source.register_exclusive(sink, events) };
-        }
     }
 }

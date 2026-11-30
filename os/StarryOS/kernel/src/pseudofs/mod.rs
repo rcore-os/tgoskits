@@ -33,7 +33,7 @@ pub(crate) fn poll_source(entry: &DirEntry) -> Option<Arc<dyn axpoll::Pollable +
         return Some(device);
     }
     if let Ok(overlay) = entry.downcast::<overlay::OverlayFile>() {
-        return Some(overlay);
+        return overlay.opened_poll_source();
     }
     None
 }
