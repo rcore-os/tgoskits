@@ -9,7 +9,7 @@ use alloc::{
 };
 use core::{ffi::CStr, fmt::Write, iter, mem::size_of, sync::atomic::Ordering};
 
-use ax_fs_ng::vfs::{FS_CONTEXT, current_fs_context};
+use ax_fs_ng::vfs::{current_fs_context};
 use ax_lazyinit::LazyInit;
 use ax_memory_addr::{MemoryAddr, VirtAddr};
 use ax_runtime::hal::{
@@ -1209,7 +1209,7 @@ impl SimpleDirOps for NsDir {
             "mnt" => {
                 let fs = task
                     .as_thread()
-                    .clone_scope_item(&FS_CONTEXT)
+                    .fs_context()
                     .ok_or(VfsError::NotFound)?;
                 let ns_id = fs.lock().mount_namespace().id();
                 format!("mnt:[{}]\n", ns_id.get())
@@ -1609,7 +1609,7 @@ impl SimpleDirOps for ThreadDir {
                     let task = require_proc_task(&task)?;
                     let ctx_arc = task
                         .as_thread()
-                        .clone_scope_item(&FS_CONTEXT)
+                        .fs_context()
                         .ok_or(VfsError::NotFound)?;
                     let ctx = ctx_arc.lock();
                     Ok(crate::pseudofs::proc_mountinfo::render_mounts(&ctx))
@@ -1622,7 +1622,7 @@ impl SimpleDirOps for ThreadDir {
                     let task = require_proc_task(&task)?;
                     let ctx_arc = task
                         .as_thread()
-                        .clone_scope_item(&FS_CONTEXT)
+                        .fs_context()
                         .ok_or(VfsError::NotFound)?;
                     let ctx = ctx_arc.lock();
                     Ok(crate::pseudofs::proc_mountinfo::render_mountinfo(&ctx))

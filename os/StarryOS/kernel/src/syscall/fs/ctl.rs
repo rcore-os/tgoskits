@@ -278,18 +278,23 @@ pub fn sys_chroot(current: &UserTaskRef, path: *const c_char) -> StarryResult<is
     let path = vm_load_path_string(current, path)?;
     debug!("sys_chroot <= path: {path}");
 
+    let thread = current.as_thread();
+    let credentials = thread.cred();
+    let mutation = mutation_credentials(&credentials);
     let fs_context = current_fs_context();
     let mut fs = fs_context.lock();
-    let loc = fs.resolve(path)?;
-    if loc.node_type() != NodeType::Directory {
-        return Err(StarryError::NotADirectory);
+    let check_search = |dir: &axfs_ng_vfs::Location| {
+        FsContext::check_permission(dir, &mutation, NodePermission::OTHER_EXEC)
+    };
+    let loc = fs.resolve_checked(path, check_search)?;
+    loc.check_is_dir()?;
+    check_search(&loc)?;
+    if !credentials.has_cap_sys_chroot() {
+        return Err(StarryError::OperationNotPermitted);
     }
-    *fs = FsContext::new(loc)?;
-    let root = fs.root_dir().absolute_path()?.to_string();
-    let cwd = fs.current_dir().absolute_path()?.to_string();
-    let proc_data = current.as_thread().proc_data.clone();
-    proc_data.set_root_path(root);
-    proc_data.set_cwd_path(cwd);
+    let root = loc.absolute_path()?.to_string();
+    fs.set_root_dir(loc)?;
+    thread.proc_data.set_root_path(root);
     Ok(0)
 }
 

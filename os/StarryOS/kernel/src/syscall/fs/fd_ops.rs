@@ -5,7 +5,7 @@ use core::{
     ops::DerefMut,
 };
 
-use ax_fs_ng::vfs::{FS_CONTEXT, FileBackend, OpenOptions, OpenResult};
+use ax_fs_ng::vfs::{FileBackend, OpenOptions, OpenResult};
 use ax_memory_addr::PAGE_SIZE_4K;
 use axfs_ng_vfs::{MountNamespace, NodeType, VfsError};
 use bitflags::bitflags;
@@ -224,7 +224,7 @@ fn mount_table_namespace(
     };
 
     let task = get_user_task_by_number(tid).ok()?;
-    let fs_context = task.as_thread().clone_scope_item(&FS_CONTEXT)?;
+    let fs_context = task.as_thread().fs_context()?;
     Some(fs_context.lock().mount_namespace().clone())
 }
 
@@ -403,7 +403,7 @@ fn try_open_nsfd(
             Ok(task) => task,
             Err(_) => return Some(Err(StarryError::NotFound)),
         };
-        let Some(fs_context) = task.as_thread().clone_scope_item(&FS_CONTEXT) else {
+        let Some(fs_context) = task.as_thread().fs_context() else {
             return Some(Err(StarryError::NotFound));
         };
         let namespace = fs_context.lock().mount_namespace().clone();

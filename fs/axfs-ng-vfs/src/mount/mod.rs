@@ -223,10 +223,19 @@ impl PinnedLocation {
     /// Retains the location and prevents normal unmount of its mount.
     pub fn new(location: Location) -> VfsResult<Self> {
         let mount_use = location.mountpoint().acquire_use()?;
-        Ok(Self {
+        Ok(Self::with_mount_use(location, mount_use))
+    }
+
+    fn new_locked(location: Location) -> VfsResult<Self> {
+        let mount_use = location.mountpoint().acquire_use_locked()?;
+        Ok(Self::with_mount_use(location, mount_use))
+    }
+
+    fn with_mount_use(location: Location, mount_use: MountUseGuard) -> Self {
+        Self {
             location,
             _mount_use: Arc::new(mount_use),
-        })
+        }
     }
 
     pub fn location(&self) -> &Location {
@@ -241,6 +250,8 @@ impl Deref for PinnedLocation {
         self.location()
     }
 }
+
+type MountCopies = Vec<(Arc<Mountpoint>, Arc<Mountpoint>)>;
 
 #[derive(Debug)]
 pub struct Mountpoint {
@@ -303,6 +314,10 @@ impl Mountpoint {
     /// A resolved path cannot acquire a use after its mount was normally removed.
     pub fn acquire_use(self: &Arc<Self>) -> VfsResult<MountUseGuard> {
         let _topology = self.domain().topology.lock();
+        self.acquire_use_locked()
+    }
+
+    fn acquire_use_locked(self: &Arc<Self>) -> VfsResult<MountUseGuard> {
         let mut state = self.active_uses.lock();
         if state.normally_unmounted {
             return Err(VfsError::NotFound);
@@ -450,7 +465,7 @@ impl Mountpoint {
         target: &Arc<Self>,
         skip_unbindable: bool,
         within: Option<&Location>,
-        clones: &mut Vec<(Arc<Self>, Arc<Self>)>,
+        clones: &mut MountCopies,
     ) {
         let children: Vec<_> = source
             .children
@@ -483,12 +498,12 @@ impl Mountpoint {
         }
     }
 
-    fn clone_tree_locked(self: &Arc<Self>, skip_unbindable: bool) -> Arc<Self> {
+    fn clone_tree_locked(self: &Arc<Self>) -> (Arc<Self>, MountCopies) {
         let result = Self::clone_shallow(self, None);
         let mut clones = vec![(self.clone(), result.clone())];
-        Self::clone_children_from(self, &result, skip_unbindable, None, &mut clones);
+        Self::clone_children_from(self, &result, false, None, &mut clones);
         Self::rebuild_cloned_relations(&clones);
-        result
+        (result, clones)
     }
 
     /// Clone this mount tree into an independent namespace-local topology.
@@ -498,7 +513,7 @@ impl Mountpoint {
     /// to the clone.
     pub fn clone_tree(self: &Arc<Self>) -> Arc<Self> {
         let _topology = self.domain().topology.lock();
-        let result = self.clone_tree_locked(false);
+        let (result, _) = self.clone_tree_locked();
         self.domain().topology_changed();
         result
     }

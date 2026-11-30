@@ -77,17 +77,44 @@ impl PivotContexts {
     }
 }
 
+/// A task's ownership of its filesystem context. Temporary read handles
+/// share the context without counting as tasks for namespace admission.
+#[derive(Clone)]
+pub struct FsContextScope {
+    context: Arc<Mutex<FsContext>>,
+    #[cfg(feature = "vfs")]
+    task_owners: Arc<()>,
+}
+
+impl FsContextScope {
+    pub fn new(context: FsContext) -> Self {
+        Self {
+            context: context.into_shared(),
+            #[cfg(feature = "vfs")]
+            task_owners: Arc::new(()),
+        }
+    }
+
+    pub fn context(&self) -> Arc<Mutex<FsContext>> {
+        self.context.clone()
+    }
+
+    #[cfg(feature = "vfs")]
+    fn is_exclusive(&self) -> bool {
+        Arc::strong_count(&self.task_owners) == 1
+    }
+}
+
 scope_local::scope_local! {
     /// The active task's filesystem owner. `None` means filesystem teardown
     /// completed; retained task objects must not keep cwd or mounts alive.
-    pub static FS_CONTEXT: Option<Arc<Mutex<FsContext>>> = Some(
+    pub static FS_CONTEXT: Option<FsContextScope> = Some(FsContextScope::new(
         ROOT_FS_CONTEXT
             .get()
             .expect("Root FS context not initialized")
             .lock()
             .clone()
-            .into_shared()
-    );
+    ));
 }
 
 /// Returns an owned reference to the filesystem context of the active scope.
@@ -96,9 +123,24 @@ scope_local::scope_local! {
 /// sleepable filesystem lock after preemption has been restored. This entry
 /// must not be used after the task has released its filesystem owner on exit.
 pub fn current_fs_context() -> Arc<Mutex<FsContext>> {
-    FS_CONTEXT
-        .clone_current()
-        .expect("filesystem context already released")
+    FS_CONTEXT.with(|scope| {
+        scope
+            .as_ref()
+            .expect("filesystem context already released")
+            .context()
+    })
+}
+
+/// Gets the active filesystem context if it belongs to just one task.
+#[cfg(feature = "vfs")]
+pub fn exclusive_fs_context() -> VfsResult<Arc<Mutex<FsContext>>> {
+    FS_CONTEXT.with(|scope| {
+        let scope = scope.as_ref().ok_or(VfsError::BadState)?;
+        if !scope.is_exclusive() {
+            return Err(VfsError::InvalidInput);
+        }
+        Ok(scope.context())
+    })
 }
 
 /// A single entry returned by [`FsContext::read_dir`].
@@ -197,6 +239,13 @@ impl FsContext {
         Ok(())
     }
 
+    /// Changes the process root without changing its cwd or mount namespace.
+    pub fn set_root_dir(&mut self, root_dir: Location) -> VfsResult<()> {
+        root_dir.check_is_dir()?;
+        self.root_dir = PinnedLocation::new(root_dir)?;
+        Ok(())
+    }
+
     /// Returns a new context that shares the same root but uses `current_dir` as
     /// the working directory.
     pub fn with_current_dir(&self, current_dir: Location) -> VfsResult<Self> {
@@ -226,31 +275,33 @@ impl FsContext {
     /// Rebind this context to a freshly cloned mount namespace.
     #[cfg(feature = "vfs")]
     pub fn unshare_mount_namespace(&mut self) -> VfsResult<()> {
-        let new_ns = self.mnt_ns.clone_namespace();
-        self.set_mount_namespace(new_ns)
+        let mut root = self.root_dir.clone();
+        let mut cwd = self.current_dir.clone();
+        let mut boundary = self.permission_root.clone();
+        let namespace = match &mut boundary {
+            Some(boundary) => self
+                .mnt_ns
+                .clone_with_locations(&mut [&mut root, &mut cwd, boundary]),
+            None => self.mnt_ns.clone_with_locations(&mut [&mut root, &mut cwd]),
+        }?;
+        self.mnt_ns = namespace;
+        self.root_dir = root;
+        self.current_dir = cwd;
+        self.permission_root = boundary;
+        Ok(())
     }
 
-    /// Rebind this context to an existing mount namespace.
+    /// Enters an existing mount namespace at its root.
     #[cfg(feature = "vfs")]
     pub fn set_mount_namespace(&mut self, new_ns: Arc<MountNamespace>) -> VfsResult<()> {
-        let root_path = self.root_dir.absolute_path()?;
-        let current_path = self.current_dir.absolute_path()?;
-        let permission_root_path = self
-            .permission_root
-            .as_deref()
-            .map(Location::absolute_path)
-            .transpose()?;
-        let new_root_loc = new_ns.root_mount().root_location().resolve_mountpoint();
-        let resolver = Self::new_in_namespace(new_ns.clone(), PinnedLocation::new(new_root_loc)?);
-        let root_dir = PinnedLocation::new(resolver.resolve(root_path)?)?;
-        let current_dir = PinnedLocation::new(resolver.resolve(current_path)?)?;
-        let permission_root = permission_root_path
-            .map(|path| PinnedLocation::new(resolver.resolve(path)?))
-            .transpose()?;
-        self.mnt_ns = new_ns;
-        self.root_dir = root_dir;
-        self.current_dir = current_dir;
-        self.permission_root = permission_root;
+        if !Arc::ptr_eq(
+            self.mnt_ns.root_mount().domain(),
+            new_ns.root_mount().domain(),
+        ) {
+            return Err(VfsError::CrossesDevices);
+        }
+        let new_root = new_ns.pin_root()?;
+        *self = Self::new_in_namespace(new_ns, new_root);
         Ok(())
     }
 
@@ -729,8 +780,8 @@ impl FsContext {
         ReadDir::from_location(self.resolve(path)?)
     }
 
-    /// Check one DAC permission class for a filesystem location.
-    pub(crate) fn check_permission(
+    /// Checks one DAC permission class for a filesystem location.
+    pub fn check_permission(
         location: &Location,
         credentials: &MutationCredentials<'_>,
         required: NodePermission,

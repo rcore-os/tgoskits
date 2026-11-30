@@ -1,6 +1,6 @@
 use alloc::sync::Arc;
 
-use ax_fs_ng::vfs::FS_CONTEXT;
+use ax_fs_ng::vfs::{FS_CONTEXT, FsContextScope};
 use ax_runtime::hal::cpu::user::UserContext;
 use bitflags::bitflags;
 use linux_raw_sys::general::*;
@@ -469,17 +469,14 @@ impl CloneArgs {
                 .clone_from(&crate::file::clone_file_table_scope(&current_fd_table));
         }
 
-        let current_fs_context = ax_fs_ng::vfs::current_fs_context();
         if flags.contains(CloneFlags::FS) {
-            FS_CONTEXT
-                .scope_mut(&mut scope)
-                .clone_from(&Some(current_fs_context));
+            *FS_CONTEXT.scope_mut(&mut scope) = FS_CONTEXT.clone_current();
         } else {
-            let mut fs_context = current_fs_context.lock().clone();
+            let mut fs_context = ax_fs_ng::vfs::current_fs_context().lock().clone();
             if flags.contains(CloneFlags::NEWNS) {
                 fs_context.unshare_mount_namespace()?;
             }
-            *FS_CONTEXT.scope_mut(&mut scope) = Some(fs_context.into_shared());
+            *FS_CONTEXT.scope_mut(&mut scope) = Some(FsContextScope::new(fs_context));
         }
 
         let parent_cred = Some(curr_thread.cred());

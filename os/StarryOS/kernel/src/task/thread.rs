@@ -96,11 +96,18 @@ impl ThreadScope {
     where
         T: Clone + Send + Sync + 'static,
     {
+        self.map_item(item, Clone::clone)
+    }
+
+    fn map_item<T, R>(&self, item: &LocalItem<T>, read: impl FnOnce(&T) -> R) -> R
+    where
+        T: Send + Sync + 'static,
+    {
         let _access = self.access.lock();
         // SAFETY: the PI mutex serializes this immutable view with the only
         // mutable path. An on-CPU task may concurrently read the same `Sync`
         // payload through its active scope.
-        item.scope(unsafe { &*self.scope.get() }).clone()
+        read(&item.scope(unsafe { &*self.scope.get() }))
     }
 
     unsafe fn activate_pinned(&self, pin: &CpuPin<'_>) {
@@ -476,6 +483,12 @@ impl Thread {
         T: Clone + Send + Sync + 'static,
     {
         self.scope.clone_item(item)
+    }
+
+    pub(crate) fn fs_context(&self) -> Option<Arc<ax_block::os::sync::Mutex<ax_fs_ng::FsContext>>> {
+        self.scope.map_item(&ax_fs_ng::FS_CONTEXT, |owner| {
+            owner.as_ref().map(ax_fs_ng::FsContextScope::context)
+        })
     }
 
     /// Returns the root-namespace TID, independent from the scheduler ID.
