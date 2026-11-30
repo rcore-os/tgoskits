@@ -396,7 +396,7 @@ fn try_open_nsfd(
         Err(_) => return Some(Err(StarryError::NotFound)),
     };
 
-    let mnt_fs_ns = if ns_type_str == "mnt" {
+    if ns_type_str == "mnt" {
         let task = match get_user_task_by_number(TidNumber::from(tgid.pid_number())) {
             Ok(task) => task,
             Err(_) => return Some(Err(StarryError::NotFound)),
@@ -404,20 +404,15 @@ fn try_open_nsfd(
         let Some(fs_context) = task.as_thread().clone_scope_item(&FS_CONTEXT) else {
             return Some(Err(StarryError::NotFound));
         };
-        Some(fs_context.lock().mount_namespace().clone())
-    } else {
-        None
-    };
+        let namespace = fs_context.lock().mount_namespace().clone();
+        return Some(NsFd::Mnt(namespace).add_to_fd_table(flags & O_CLOEXEC != 0));
+    }
 
     let nsproxy = proc_data.namespace_snapshot();
 
     let nsfd: NsFd = match ns_type_str {
         "uts" => NsFd::Uts(nsproxy.uts_ns.clone()),
         "ipc" => NsFd::Ipc(nsproxy.ipc_ns.clone()),
-        "mnt" => NsFd::Mnt {
-            ns: nsproxy.mnt_ns.clone(),
-            fs_ns: mnt_fs_ns.unwrap(),
-        },
         "pid" => NsFd::Pid(proc_data.identity().active_namespace()),
         "net" => NsFd::Net(nsproxy.net_ns.clone()),
         "user" => NsFd::User(nsproxy.user_ns.clone()),

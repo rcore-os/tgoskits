@@ -7,6 +7,13 @@ use super::{Location, Mountpoint};
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct NamespaceId(u64);
 
+impl NamespaceId {
+    /// Returns the identifier for reporting at the OS boundary.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
 /// Owns one namespace-local mount tree.
 #[derive(Debug)]
 pub struct MountNamespace {

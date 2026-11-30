@@ -82,9 +82,6 @@ impl PreparedUnshare {
             let mut fs_context = ax_fs_ng::vfs::current_fs_context().lock().clone();
             if want_mount_namespace {
                 fs_context.unshare_mount_namespace()?;
-                if let Some(nsproxy) = &mut nsproxy {
-                    nsproxy.unshare_mnt();
-                }
             }
             Some(fs_context.into_shared())
         } else {
@@ -245,11 +242,11 @@ fn setns_via_nsfd(
     match nsfd {
         NsFd::Uts(ns) => nsproxy.set_ns_uts(ns.clone()),
         NsFd::Ipc(ns) => nsproxy.set_ns_ipc(ns.clone()),
-        NsFd::Mnt { ns, fs_ns } => {
+        NsFd::Mnt(ns) => {
             ax_fs_ng::vfs::current_fs_context()
                 .lock()
-                .set_mount_namespace(fs_ns.clone())?;
-            nsproxy.set_ns_mnt(ns.clone());
+                .set_mount_namespace(ns.clone())?;
+            return Ok(0);
         }
         NsFd::Pid(ns) => nsproxy.set_ns_pid(ns.clone()),
         NsFd::Net(ns) => nsproxy.set_ns_net(ns.clone()),
@@ -333,11 +330,10 @@ fn setns_via_pidfd(
     if nstype & CLONE_NEWIPC != 0 {
         nsproxy.set_ns_ipc(target_nsproxy.ipc_ns.clone());
     }
-    if nstype & CLONE_NEWNS != 0 {
+    if let Some(namespace) = target_mnt_fs_ns {
         ax_fs_ng::vfs::current_fs_context()
             .lock()
-            .set_mount_namespace(target_mnt_fs_ns.expect("target mount namespace captured"))?;
-        nsproxy.set_ns_mnt(target_nsproxy.mnt_ns.clone());
+            .set_mount_namespace(namespace)?;
     }
     if nstype & CLONE_NEWPID != 0 {
         nsproxy.set_ns_pid(target_proc.identity().active_namespace());

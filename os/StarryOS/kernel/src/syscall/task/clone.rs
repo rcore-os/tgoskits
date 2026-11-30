@@ -357,9 +357,6 @@ impl CloneArgs {
             if flags.contains(CloneFlags::NEWIPC) {
                 nsproxy.unshare_ipc();
             }
-            if flags.contains(CloneFlags::NEWNS) {
-                nsproxy.unshare_mnt();
-            }
             if flags.contains(CloneFlags::NEWNET) {
                 nsproxy.unshare_net();
             }

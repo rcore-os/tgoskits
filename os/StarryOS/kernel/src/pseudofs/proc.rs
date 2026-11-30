@@ -1207,9 +1207,12 @@ impl SimpleDirOps for NsDir {
                 format!("ipc:[{}]\n", ns_id)
             }
             "mnt" => {
-                let nsproxy = proc_data.namespace_snapshot();
-                let ns_id = nsproxy.mnt_ns.lock_irqsave().id();
-                format!("mnt:[{}]\n", ns_id)
+                let fs = task
+                    .as_thread()
+                    .clone_scope_item(&FS_CONTEXT)
+                    .ok_or(VfsError::NotFound)?;
+                let ns_id = fs.lock().mount_namespace().id();
+                format!("mnt:[{}]\n", ns_id.get())
             }
             "pid" => {
                 let ns_id = proc_data.identity().active_namespace().id().get();
