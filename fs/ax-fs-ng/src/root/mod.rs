@@ -338,6 +338,15 @@ pub struct BlockDeviceNode {
     pub handle: Arc<DeviceRef>,
     pub region: BlockRegion,
     pub descriptor: ax_block::VolumeDescriptor,
+    pub partition: Option<BlockPartitionNode>,
+}
+
+/// Partition metadata from the same layout observation as its device number.
+pub struct BlockPartitionNode {
+    pub disk: axfs_ng_vfs::DeviceId,
+    pub number: u32,
+    pub name: Option<String>,
+    pub uuid: Option<String>,
 }
 
 /// Describes device nodes from cached validated layout, without filesystem I/O.
@@ -360,12 +369,14 @@ pub fn block_device_nodes() -> axfs_ng_vfs::VfsResult<Vec<BlockDeviceNode>> {
                 continue;
             }
         };
+        let disk = identity.device_id(None)?;
         nodes.push(BlockDeviceNode {
             path: default_root_source(&identity, None),
-            device: identity.device_id(None)?,
+            device: disk,
             region: layout.region(),
             descriptor: layout.clone(),
             handle: handle.clone(),
+            partition: None,
         });
         for volume in &scan.volumes {
             if volume.table_kind == VolumeTableKind::Raw {
@@ -381,6 +392,12 @@ pub fn block_device_nodes() -> axfs_ng_vfs::VfsResult<Vec<BlockDeviceNode>> {
                 handle: handle.clone(),
                 region: info.region,
                 descriptor,
+                partition: Some(BlockPartitionNode {
+                    disk,
+                    number: volume.partition_id.0,
+                    name: info.name,
+                    uuid: info.part_uuid,
+                }),
             });
         }
     }
