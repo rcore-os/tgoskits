@@ -31,9 +31,9 @@ use k230_kpu::{
 };
 
 use crate::{
-    mm::{UserConstPtr, UserPtr},
+    mm::{SharedMapping, UserConstPtr, UserPtr},
     pseudofs::{
-        DeviceMmap, DeviceOps,
+        DeviceOps,
         dev::{IrqRegistration, irq_service::complete_irq_service_cycle, request_shared_disabled},
     },
 };
@@ -204,71 +204,83 @@ impl DeviceOps for KpuDevice {
         }
     }
 
-    fn mmap(&self, offset: u64, length: u64) -> DeviceMmap {
-        let Some(length) = usize::try_from(length).ok() else {
-            return DeviceMmap::None;
-        };
+    fn shared_mapping(&self, offset: u64, length: u64) -> Option<SharedMapping> {
+        let length = usize::try_from(length).ok()?;
         match offset {
-            KPU_MMAP_CFG_OFFSET if self.resource.cfg_size != 0 => DeviceMmap::Physical(
+            KPU_MMAP_CFG_OFFSET if self.resource.cfg_size != 0 => Some(SharedMapping::linear(
                 PhysAddrRange::from_start_size(
                     PhysAddr::from(self.resource.cfg_paddr),
                     length.min(self.resource.cfg_size),
                 ),
                 None,
-            ),
-            KPU_MMAP_L2_OFFSET if self.resource.l2_size != 0 => DeviceMmap::Physical(
+                crate::mm::OffsetMode::Resolved,
+                true,
+            )),
+            KPU_MMAP_L2_OFFSET if self.resource.l2_size != 0 => Some(SharedMapping::linear(
                 PhysAddrRange::from_start_size(
                     PhysAddr::from(self.resource.l2_paddr),
                     length.min(self.resource.l2_size),
                 ),
                 None,
-            ),
+                crate::mm::OffsetMode::Resolved,
+                true,
+            )),
             KPU_MMAP_FAKE_OUTPUT_OFFSET if self.resource.fake_output_size != 0 => {
-                DeviceMmap::Physical(
+                Some(SharedMapping::linear(
                     PhysAddrRange::from_start_size(
                         PhysAddr::from(self.resource.fake_output_paddr),
                         length.min(self.resource.fake_output_size),
                     ),
                     None,
-                )
+                    crate::mm::OffsetMode::Resolved,
+                    true,
+                ))
             }
             KPU_MMAP_RUNTIME_RDATA_OFFSET if self.resource.runtime_rdata_size != 0 => {
-                DeviceMmap::Physical(
+                Some(SharedMapping::linear(
                     PhysAddrRange::from_start_size(
                         PhysAddr::from(self.resource.runtime_rdata_paddr),
                         length.min(self.resource.runtime_rdata_size),
                     ),
                     None,
-                )
+                    crate::mm::OffsetMode::Resolved,
+                    true,
+                ))
             }
             KPU_MMAP_RUNTIME_COMMAND_OFFSET if self.resource.runtime_command_size != 0 => {
-                DeviceMmap::Physical(
+                Some(SharedMapping::linear(
                     PhysAddrRange::from_start_size(
                         PhysAddr::from(self.resource.runtime_command_paddr),
                         length.min(self.resource.runtime_command_size),
                     ),
                     None,
-                )
+                    crate::mm::OffsetMode::Resolved,
+                    true,
+                ))
             }
             KPU_MMAP_RUNTIME_DIRECT_IO_OFFSET if self.resource.runtime_direct_io_size != 0 => {
-                DeviceMmap::Physical(
+                Some(SharedMapping::linear(
                     PhysAddrRange::from_start_size(
                         PhysAddr::from(self.resource.runtime_direct_io_paddr),
                         length.min(self.resource.runtime_direct_io_size),
                     ),
                     None,
-                )
+                    crate::mm::OffsetMode::Resolved,
+                    true,
+                ))
             }
             KPU_MMAP_RUNTIME_DDR_OFFSET if self.resource.runtime_ddr_size != 0 => {
-                DeviceMmap::Physical(
+                Some(SharedMapping::linear(
                     PhysAddrRange::from_start_size(
                         PhysAddr::from(self.resource.runtime_ddr_paddr),
                         length.min(self.resource.runtime_ddr_size),
                     ),
                     None,
-                )
+                    crate::mm::OffsetMode::Resolved,
+                    true,
+                ))
             }
-            _ => DeviceMmap::None,
+            _ => None,
         }
     }
 

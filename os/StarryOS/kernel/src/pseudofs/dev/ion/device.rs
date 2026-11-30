@@ -15,8 +15,8 @@ use super::global_ion_buffer_manager;
 use crate::{
     StarryError, StarryResult,
     file::{add_file_like, ion::IonBufferFile},
-    mm::{VmMutPtr, VmPtr},
-    pseudofs::{DeviceMmap, DeviceOps},
+    mm::{SharedMapping, VmMutPtr, VmPtr},
+    pseudofs::DeviceOps,
 };
 
 /// Ion 设备
@@ -292,7 +292,7 @@ impl DeviceOps for IonDevice {
         NodeFlags::NON_CACHEABLE
     }
 
-    fn mmap(&self, offset: u64, _length: u64) -> DeviceMmap {
+    fn shared_mapping(&self, offset: u64, _length: u64) -> Option<SharedMapping> {
         // offset 被用作 Ion buffer 的 handle
         let handle = IonHandle(offset as u32);
 
@@ -307,17 +307,19 @@ impl DeviceOps for IonDevice {
                     offset, phys_addr, size
                 );
 
-                DeviceMmap::Physical(
+                Some(SharedMapping::linear(
                     PhysAddrRange::from_start_size(ax_memory_addr::PhysAddr::from(phys_addr), size),
                     None,
-                )
+                    crate::mm::OffsetMode::Resolved,
+                    true,
+                ))
             }
             Err(e) => {
                 warn!(
                     "Ion mmap failed: cannot find buffer with handle {}: {:?}",
                     offset, e
                 );
-                DeviceMmap::None
+                None
             }
         }
     }

@@ -14,7 +14,6 @@ use crate::{
         HugePageAdvice, MappingOperation, MappingPublication, MemlockLimit, PopulateAccess,
         SharedMemoryObject, VmaAccessPattern, VmaAdviceUpdate, VmaLockMode, VmaMremapSource,
     },
-    pseudofs::DeviceMmap,
     syscall::fs::{memfd_check_write_seal, memfd_check_write_seal_for_shared_file_backend},
 };
 
@@ -110,38 +109,6 @@ fn checked_align_up(value: usize, alignment: usize) -> StarryResult<usize> {
         .checked_add(alignment - 1)
         .map(|rounded| rounded & !(alignment - 1))
         .ok_or(StarryError::InvalidInput)
-}
-
-/// Cap ordinary device mappings at the first page covering the advertised
-/// range. MMIO devices such as KPU legitimately describe a sub-page register
-/// window while the page table still has to map its containing page.
-fn device_map_len(
-    request_len: usize,
-    available_len: usize,
-    page_size: usize,
-) -> StarryResult<usize> {
-    if page_size == 0 || !page_size.is_power_of_two() {
-        return Err(StarryError::InvalidInput);
-    }
-    let available_len = checked_align_up(available_len, page_size)?;
-    Ok(request_len.min(available_len))
-}
-
-/// Cap a GEM mapping at complete initialized backing pages. This contract is
-/// intentionally separate from [`device_map_len`]: a device MMIO window may
-/// be sub-page sized, while a GEM allocation must not expose an uninitialized
-/// tail in its final page.
-#[cfg(feature = "rknpu")]
-fn page_capped_device_map_len(
-    request_len: usize,
-    available_len: usize,
-    page_size: usize,
-) -> StarryResult<usize> {
-    if page_size == 0 || !page_size.is_power_of_two() {
-        return Err(StarryError::InvalidInput);
-    }
-    let available_len = available_len & !(page_size - 1);
-    Ok(request_len.min(available_len))
 }
 
 bitflags::bitflags! {
@@ -286,57 +253,21 @@ pub fn sys_mmap(
     } else {
         Some(get_file_like(fd)?)
     };
-    // Only probe `device_mmap` for MAP_SHARED. MAP_PRIVATE always maps
-    // through the file_mmap/CoW path below and never consumes this result, so
-    // calling it would be wasted work — and for fds whose `device_mmap` has
-    // side effects (e.g. a perf-event ringbuf allocation) it would leave the
-    // fd in a half-initialized state that rejects the later real MAP_SHARED
-    // mapping. Probe lazily here, then commit it in the MAP_SHARED arm.
-    let device_mmap_top = if matches!(map_type, MmapFlags::SHARED) {
-        file.as_ref()
-            .map(|fl| fl.device_mmap(offset as u64, length as u64))
-    } else {
-        None
-    };
-    // A device implementation has committed to this mapping contract once it
-    // returns an error. Reject it before MAP_FIXED can tear down an existing
-    // mapping; only `DeviceMmap::None` selects the file-backed fallback.
-    let mut device_mmap_top = match device_mmap_top {
-        Some(Err(error)) => return Err(error),
-        result => result,
+    // Shared mapping plans may reserve backing storage. Only ask the open
+    // file for a plan when the requested mapping will use it.
+    let mut shared_mapping = match (&file, map_type) {
+        (Some(file), MmapFlags::SHARED) => file.shared_mapping(offset as u64, length as u64)?,
+        _ => None,
     };
 
-    // Validate file_mmap permissions and memfd seals before any destructive
-    // MAP_FIXED unmap (Linux `do_mmap` ordering; avoids tearing down the old
-    // mapping on `EACCES` / `EPERM`). MAP_PRIVATE always uses file_mmap below,
-    // even if device_mmap reports a direct mapping.
+    // File access and seals are checked before replacement can publish.
     if let Some(ref fl) = file {
-        let needs_file_mmap_checks = match map_type {
-            MmapFlags::PRIVATE => true,
-            MmapFlags::SHARED => {
-                // `DeviceMmap::None` means "fall back to file_mmap" (memfd,
-                // regular files). A device implementation's error is already
-                // committed and must survive to userspace.
-                let Some(device) = device_mmap_top.as_ref() else {
-                    return Err(StarryError::BadState);
-                };
-                match device {
-                    Ok(DeviceMmap::PhysicalCached(..)) => false,
-                    Ok(DeviceMmap::Physical(..))
-                    | Ok(DeviceMmap::PhysicalResolved(..))
-                    | Ok(DeviceMmap::PhysicalCachedResolved(..)) => false,
-                    #[cfg(feature = "rknpu")]
-                    Ok(DeviceMmap::PhysicalResolvedPageCapped(..))
-                    | Ok(DeviceMmap::PhysicalCachedResolvedPageCapped(..)) => false,
-                    Ok(DeviceMmap::PhysicalPages(..)) | Ok(DeviceMmap::Cache(_)) => false,
-                    Ok(DeviceMmap::None) => true,
-                    Err(_) => false,
-                }
-            }
-            _ => false,
+        let flags = match (map_type, &shared_mapping) {
+            (MmapFlags::SHARED, Some(mapping)) => mapping.file_access(),
+            (MmapFlags::SHARED | MmapFlags::PRIVATE, _) => Some(fl.file_mmap()?.1),
+            _ => None,
         };
-        if needs_file_mmap_checks {
-            let (_backend, flags) = fl.file_mmap()?;
+        if let Some(flags) = flags {
             if !flags.contains(FileFlags::READ) {
                 return Err(StarryError::PermissionDenied);
             }
@@ -451,298 +382,25 @@ pub fn sys_mmap(
     let reported_mapping_flags = reported_mapping_flags_from_prot(permission_flags);
 
     let backend = match map_type {
-        MmapFlags::SHARED => {
-            if let Some(ref file) = file {
-                let Some(device_mmap) = device_mmap_top.take() else {
-                    return Err(StarryError::BadState);
-                };
-                match device_mmap {
-                    Ok(DeviceMmap::Physical(mut range, retain)) => {
-                        mapping_flags |= MappingFlags::UNCACHED;
-                        range.start = range
-                            .start
-                            .checked_add(offset)
-                            .ok_or(StarryError::InvalidInput)?;
-                        if range.is_empty() {
-                            return Err(StarryError::InvalidInput);
-                        }
-                        length = device_map_len(length, range.size(), page_size)?;
-                        match retain {
-                            Some(retain) => MappingOperation::new_linear_anchored(
-                                start,
-                                range.start,
-                                true,
-                                retain,
-                            ),
-                            None => MappingOperation::new_linear(start, range.start, true),
-                        }
-                    }
-                    Ok(DeviceMmap::PhysicalCached(mut range, retain)) => {
-                        range.start = range
-                            .start
-                            .checked_add(offset)
-                            .ok_or(StarryError::InvalidInput)?;
-                        if range.is_empty() {
-                            return Err(StarryError::InvalidInput);
-                        }
-                        length = device_map_len(length, range.size(), page_size)?;
-                        match retain {
-                            Some(retain) => MappingOperation::new_linear_anchored(
-                                start,
-                                range.start,
-                                true,
-                                retain,
-                            ),
-                            None => MappingOperation::new_linear(start, range.start, true),
-                        }
-                    }
-                    Ok(DeviceMmap::PhysicalResolved(range, retain)) => {
-                        mapping_flags |= MappingFlags::UNCACHED;
-                        if range.is_empty() {
-                            return Err(StarryError::InvalidInput);
-                        }
-                        length = device_map_len(length, range.size(), page_size)?;
-                        match retain {
-                            Some(retain) => MappingOperation::new_linear_anchored(
-                                start,
-                                range.start,
-                                true,
-                                retain,
-                            ),
-                            None => MappingOperation::new_linear(start, range.start, true),
-                        }
-                    }
-                    #[cfg(feature = "rknpu")]
-                    Ok(DeviceMmap::PhysicalResolvedPageCapped(range, retain)) => {
-                        if range.is_empty() {
-                            return Err(StarryError::InvalidInput);
-                        }
-                        length = page_capped_device_map_len(length, range.size(), page_size)?;
-                        match retain {
-                            Some(retain) => MappingOperation::new_linear_anchored(
-                                start,
-                                range.start,
-                                true,
-                                retain,
-                            ),
-                            None => MappingOperation::new_linear(start, range.start, true),
-                        }
-                    }
-                    #[cfg(feature = "rknpu")]
-                    Ok(DeviceMmap::PhysicalCachedResolvedPageCapped(range, retain)) => {
-                        if range.is_empty() {
-                            return Err(StarryError::InvalidInput);
-                        }
-                        length = page_capped_device_map_len(length, range.size(), page_size)?;
-                        match retain {
-                            Some(retain) => MappingOperation::new_linear_anchored(
-                                start,
-                                range.start,
-                                true,
-                                retain,
-                            ),
-                            None => MappingOperation::new_linear(start, range.start, true),
-                        }
-                    }
-                    Ok(DeviceMmap::PhysicalCachedResolved(range, retain)) => {
-                        if range.is_empty() {
-                            return Err(StarryError::InvalidInput);
-                        }
-                        length = device_map_len(length, range.size(), page_size)?;
-                        match retain {
-                            Some(retain) => MappingOperation::new_linear_anchored(
-                                start,
-                                range.start,
-                                true,
-                                retain,
-                            ),
-                            None => MappingOperation::new_linear(start, range.start, true),
-                        }
-                    }
-                    Ok(DeviceMmap::PhysicalPages(pages, retain)) => {
-                        length = length.min(pages.len() * PAGE_SIZE_4K);
-                        MappingOperation::new_shared(
-                            start,
-                            Arc::new(SharedMemoryObject::borrowed(pages, PAGE_SIZE_4K, retain)?),
-                        )
-                    }
-                    Ok(DeviceMmap::None) => {
-                        let (backend, flags) = file.file_mmap()?;
-                        if !flags.contains(FileFlags::READ) {
-                            return Err(StarryError::PermissionDenied);
-                        }
-                        if permission_flags.contains(MmapProt::WRITE)
-                            && !flags.contains(FileFlags::WRITE)
-                        {
-                            return Err(StarryError::PermissionDenied);
-                        }
-                        match backend.clone() {
-                            FileBackend::Cached(cache) => {
-                                // TODO(mivik): file mmap page size
-                                MappingOperation::new_file(start, cache, flags, offset, true)?
-                            }
-                            FileBackend::Direct(loc)
-                            | FileBackend::Opened { location: loc, .. } => {
-                                let device = crate::device::driver_at(&loc)
-                                    .map_err(|_| StarryError::NoSuchDevice)?;
-                                match device.mmap(offset as u64, length as u64) {
-                                    DeviceMmap::None => {
-                                        return Err(crate::StarryError::NoSuchDevice);
-                                    }
-                                    DeviceMmap::Physical(range, retain) => {
-                                        mapping_flags |= MappingFlags::UNCACHED;
-                                        if range.is_empty() {
-                                            return Err(StarryError::InvalidInput);
-                                        }
-                                        length = device_map_len(length, range.size(), page_size)?;
-                                        match retain {
-                                            Some(retain) => MappingOperation::new_linear_anchored(
-                                                start,
-                                                range.start,
-                                                true,
-                                                retain,
-                                            ),
-                                            None => MappingOperation::new_linear(
-                                                start,
-                                                range.start,
-                                                true,
-                                            ),
-                                        }
-                                    }
-                                    DeviceMmap::PhysicalCached(range, retain) => {
-                                        if range.is_empty() {
-                                            return Err(StarryError::InvalidInput);
-                                        }
-                                        length = device_map_len(length, range.size(), page_size)?;
-                                        match retain {
-                                            Some(retain) => MappingOperation::new_linear_anchored(
-                                                start,
-                                                range.start,
-                                                true,
-                                                retain,
-                                            ),
-                                            None => MappingOperation::new_linear(
-                                                start,
-                                                range.start,
-                                                true,
-                                            ),
-                                        }
-                                    }
-                                    DeviceMmap::PhysicalResolved(range, retain) => {
-                                        mapping_flags |= MappingFlags::UNCACHED;
-                                        if range.is_empty() {
-                                            return Err(StarryError::InvalidInput);
-                                        }
-                                        length = device_map_len(length, range.size(), page_size)?;
-                                        match retain {
-                                            Some(retain) => MappingOperation::new_linear_anchored(
-                                                start,
-                                                range.start,
-                                                true,
-                                                retain,
-                                            ),
-                                            None => MappingOperation::new_linear(
-                                                start,
-                                                range.start,
-                                                true,
-                                            ),
-                                        }
-                                    }
-                                    DeviceMmap::PhysicalCachedResolved(range, retain) => {
-                                        if range.is_empty() {
-                                            return Err(StarryError::InvalidInput);
-                                        }
-                                        length = device_map_len(length, range.size(), page_size)?;
-                                        match retain {
-                                            Some(retain) => MappingOperation::new_linear_anchored(
-                                                start,
-                                                range.start,
-                                                true,
-                                                retain,
-                                            ),
-                                            None => MappingOperation::new_linear(
-                                                start,
-                                                range.start,
-                                                true,
-                                            ),
-                                        }
-                                    }
-                                    #[cfg(feature = "rknpu")]
-                                    DeviceMmap::PhysicalResolvedPageCapped(range, retain) => {
-                                        if range.is_empty() {
-                                            return Err(StarryError::InvalidInput);
-                                        }
-                                        length = page_capped_device_map_len(
-                                            length,
-                                            range.size(),
-                                            page_size,
-                                        )?;
-                                        match retain {
-                                            Some(retain) => MappingOperation::new_linear_anchored(
-                                                start,
-                                                range.start,
-                                                true,
-                                                retain,
-                                            ),
-                                            None => MappingOperation::new_linear(
-                                                start,
-                                                range.start,
-                                                true,
-                                            ),
-                                        }
-                                    }
-                                    #[cfg(feature = "rknpu")]
-                                    DeviceMmap::PhysicalCachedResolvedPageCapped(range, retain) => {
-                                        if range.is_empty() {
-                                            return Err(StarryError::InvalidInput);
-                                        }
-                                        length = page_capped_device_map_len(
-                                            length,
-                                            range.size(),
-                                            page_size,
-                                        )?;
-                                        match retain {
-                                            Some(retain) => MappingOperation::new_linear_anchored(
-                                                start,
-                                                range.start,
-                                                true,
-                                                retain,
-                                            ),
-                                            None => MappingOperation::new_linear(
-                                                start,
-                                                range.start,
-                                                true,
-                                            ),
-                                        }
-                                    }
-                                    DeviceMmap::PhysicalPages(pages, retain) => {
-                                        length = length.min(pages.len() * PAGE_SIZE_4K);
-                                        MappingOperation::new_shared(
-                                            start,
-                                            Arc::new(SharedMemoryObject::borrowed(
-                                                pages,
-                                                PAGE_SIZE_4K,
-                                                retain,
-                                            )?),
-                                        )
-                                    }
-                                    DeviceMmap::Cache(cache) => MappingOperation::new_file(
-                                        start, cache, flags, offset, true,
-                                    )?,
-                                }
-                            }
-                        }
-                    }
-                    Ok(_) => return Err(StarryError::InvalidInput),
-                    Err(error) => return Err(error),
-                }
-            } else {
-                MappingOperation::new_shared(
-                    start,
-                    Arc::new(SharedMemoryObject::allocate(length, PAGE_SIZE_4K)?),
-                )
+        MmapFlags::SHARED => match (&file, shared_mapping.take()) {
+            (_, Some(plan)) => {
+                let mapping = plan.finish(start, offset, length, page_size)?;
+                length = mapping.length;
+                mapping_flags |= mapping.flags;
+                mapping.backend
             }
-        }
+            (Some(file), None) => {
+                let (backend, flags) = file.file_mmap()?;
+                let FileBackend::Cached(cache) = backend else {
+                    return Err(StarryError::NoSuchDevice);
+                };
+                MappingOperation::new_file(start, cache, flags, offset, true)?
+            }
+            (None, None) => MappingOperation::new_shared(
+                start,
+                Arc::new(SharedMemoryObject::allocate(length, PAGE_SIZE_4K)?),
+            ),
+        },
         MmapFlags::PRIVATE => {
             if let Some(ref file) = file {
                 // Private file-backed mmap
@@ -1816,6 +1474,9 @@ pub fn sys_munlock(
 
 #[cfg(all(test, not(axtest)))]
 fn mmap_device_map_len_rules_hold_for_test() -> bool {
+    use crate::mm::device_map_len;
+    #[cfg(feature = "rknpu")]
+    use crate::mm::page_capped_device_map_len;
     // KPU_CFG_SIZE is 0x800 on the K230. The VMA is page-granular, so the
     // ordinary MMIO contract must retain the containing 4 KiB page.
     let page_size = PAGE_SIZE_4K;

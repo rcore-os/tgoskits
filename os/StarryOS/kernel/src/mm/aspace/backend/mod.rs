@@ -1022,6 +1022,14 @@ impl MappingOperation {
     }
 
     /// Page granularity required by the execution policy.
+    #[cfg(all(test, feature = "rknpu"))]
+    pub(crate) fn test_linear_physical_address(&self, address: VirtAddr) -> Option<PhysAddr> {
+        match &self.kind {
+            MappingOperationKind::Linear(backend) => backend.test_physical_address(address),
+            _ => None,
+        }
+    }
+
     pub fn page_size(&self) -> usize {
         MappingExecution::page_size(self)
     }

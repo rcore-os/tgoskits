@@ -25,8 +25,8 @@ use starry_vm::VmError;
 use crate::{
     StarryError, StarryResult,
     file::{File as KernelFile, FileLike, Kstat},
-    mm::{vm_read_slice, vm_write_slice},
-    pseudofs::{DeviceMmap, DeviceOps},
+    mm::{SharedMapping, vm_read_slice, vm_write_slice},
+    pseudofs::DeviceOps,
     task::{
         UserTaskRef,
         future::{block_on_user, poll_io},
@@ -86,14 +86,14 @@ impl DeviceOps for V4l2DevNode {
         Err(VfsError::NotATty)
     }
 
-    fn mmap(&self, offset: u64, length: u64) -> DeviceMmap {
+    fn shared_mapping(&self, offset: u64, length: u64) -> Option<SharedMapping> {
         if let Some((pages, retain)) = self.inner.mmap(offset, length) {
-            DeviceMmap::PhysicalPages(
+            Some(SharedMapping::pages(
                 pages.into_iter().map(PhysAddr::from_usize).collect(),
                 Some(retain),
-            )
+            ))
         } else {
-            DeviceMmap::None
+            None
         }
     }
 
@@ -341,17 +341,17 @@ impl FileLike for V4l2File {
         self.base.file_mmap()
     }
 
-    fn device_mmap(&self, offset: u64, length: u64) -> StarryResult<DeviceMmap> {
+    fn shared_mapping(&self, offset: u64, length: u64) -> StarryResult<Option<SharedMapping>> {
         Ok(self
             .inner
             .mmap(offset, length)
             .map(|(pages, retain)| {
-                DeviceMmap::PhysicalPages(
+                Some(SharedMapping::pages(
                     pages.into_iter().map(PhysAddr::from_usize).collect(),
                     Some(retain),
-                )
+                ))
             })
-            .unwrap_or(DeviceMmap::None))
+            .unwrap_or(None))
     }
 
     fn ioctl(&self, current: &UserTaskRef, cmd: u32, arg: usize) -> StarryResult<usize> {

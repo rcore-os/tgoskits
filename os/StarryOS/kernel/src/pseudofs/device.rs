@@ -1,8 +1,6 @@
-use alloc::{sync::Arc, vec::Vec};
+use alloc::sync::Arc;
 use core::any::Any;
 
-use ax_fs_ng::vfs::CachedFile;
-use ax_memory_addr::{PhysAddr, PhysAddrRange};
 use axfs_ng_vfs::{
     DeviceId, FileNodeOps, FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps,
     NodePermission, NodeType, RawSpinLock, TypeMap, VfsError, VfsResult,
@@ -11,53 +9,6 @@ use axpoll::{IoEvents, Pollable};
 use inherit_methods_macro::inherit_methods;
 
 use super::{SimpleFs, SimpleFsNode};
-
-/// Mmap behavior for devices.
-#[derive(Clone)]
-pub enum DeviceMmap {
-    /// The device is not mappable (→ ENODEV, matches Linux).
-    None,
-    /// Maps to a physical address range. The optional retainer keeps
-    /// driver-owned backing pages alive for as long as any VMA built
-    /// from this mapping exists — pinned by the resulting
-    /// [`LinearBackend`] so userspace can't observe freed memory if
-    /// the device drops the buffer before munmap.
-    Physical(PhysAddrRange, Option<Arc<dyn Any + Send + Sync>>),
-    /// Maps to cacheable physical RAM.
-    ///
-    /// This is for DMA buffers that are normal memory and whose driver/runtime
-    /// performs explicit cache maintenance around device access.
-    PhysicalCached(PhysAddrRange, Option<Arc<dyn Any + Send + Sync>>),
-    /// Maps to an already offset-resolved physical address range.
-    ///
-    /// This is for file descriptors whose mmap offset is a selector rather than
-    /// a byte offset into a linear device, such as io_uring ring offsets.
-    PhysicalResolved(PhysAddrRange, Option<Arc<dyn Any + Send + Sync>>),
-    /// Cacheable counterpart of [`Self::PhysicalResolved`]: the mmap offset is
-    /// a selector (the range is already resolved), but the backing is normal
-    /// memory the CPU may cache. GPU host-visible shared memory (e.g. the
-    /// virtio-gpu hostmem BAR) lands here — userspace runs atomic RMW on ring
-    /// buffers in it, which device-memory mappings would not support.
-    PhysicalCachedResolved(PhysAddrRange, Option<Arc<dyn Any + Send + Sync>>),
-    /// Maps to an already offset-resolved physical GEM range whose backing
-    /// allocation is fully initialized only through complete pages.
-    ///
-    /// Unlike [`Self::Physical`], this variant caps the mapping length down to
-    /// a complete page so a partial final allocation page is never exposed.
-    #[cfg(feature = "rknpu")]
-    PhysicalResolvedPageCapped(PhysAddrRange, Option<Arc<dyn Any + Send + Sync>>),
-    /// Cacheable counterpart of [`Self::PhysicalResolvedPageCapped`].
-    #[cfg(feature = "rknpu")]
-    PhysicalCachedResolvedPageCapped(PhysAddrRange, Option<Arc<dyn Any + Send + Sync>>),
-    /// Maps to an explicit physical page list for this exact mmap request.
-    /// The producer has already applied the requested offset and length, so
-    /// mmap callers must map these pages in order without adding the offset
-    /// again. This covers layouts that are not a single contiguous physical
-    /// range, such as BPF ringbuf maps that expose mirrored data pages.
-    PhysicalPages(Vec<PhysAddr>, Option<Arc<dyn Any + Send + Sync>>),
-    /// Maps to a cached file.
-    Cache(CachedFile),
-}
 
 /// How a driver supplies an open file description for a special inode.
 pub enum DeviceOpenAction {
@@ -108,8 +59,8 @@ pub trait DeviceOps: Send + Sync {
     /// # Arguments
     /// * `offset` - The offset from the start of the device
     /// * `length` - The length of the mapping
-    fn mmap(&self, _offset: u64, _length: u64) -> DeviceMmap {
-        DeviceMmap::None
+    fn shared_mapping(&self, _offset: u64, _length: u64) -> Option<crate::mm::SharedMapping> {
+        None
     }
 
     /// Returns the flags for the device node.

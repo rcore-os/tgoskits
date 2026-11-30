@@ -21,11 +21,10 @@ use crate::{
         dmabuf::{ContiguousDmaBuf, resolve_contiguous_dmabuf},
         release_locks_on_close,
     },
-    mm::{vm_load, vm_write_slice},
+    mm::{SharedMapping, vm_load, vm_write_slice},
     pseudofs::{
         DeviceOps,
         dev::drm::{io_size, ioctl_nr, is_driver_ioctl},
-        device::DeviceMmap,
     },
     sync::Mutex,
     task::UserTaskRef,
@@ -209,8 +208,8 @@ impl DeviceOps for Card1 {
 
     /// The node itself is not mappable because it has no open-file handle
     /// namespace. `Card1File::device_mmap` performs the owned lookup.
-    fn mmap(&self, _offset: u64, _length: u64) -> DeviceMmap {
-        DeviceMmap::None
+    fn shared_mapping(&self, _offset: u64, _length: u64) -> Option<SharedMapping> {
+        None
     }
 }
 
@@ -595,7 +594,7 @@ impl FileLike for Card1File {
         Ok(0)
     }
 
-    fn device_mmap(&self, offset: u64, _length: u64) -> StarryResult<DeviceMmap> {
+    fn shared_mapping(&self, offset: u64, _length: u64) -> StarryResult<Option<SharedMapping>> {
         let _operation = self.operation.lock();
         retry_deferred_gem_destroys();
         let handle = map_handle_from_offset(offset).ok_or(StarryError::InvalidInput)?;
@@ -910,33 +909,31 @@ impl ExportedGemBuffer {
         }
     }
 
-    fn device_mmap_kind(&self) -> DeviceMmap {
+    fn device_mmap_kind(&self) -> Option<SharedMapping> {
         // Anchor the mapping to the backing allocation so it cannot be freed while
         // still mapped.
         let anchor = Some(self.retainer.clone());
         match self.cache_policy {
-            GemCachePolicy::Cacheable => DeviceMmap::PhysicalCached(self.range, anchor),
+            GemCachePolicy::Cacheable => Some(SharedMapping::linear(
+                self.range,
+                anchor,
+                crate::mm::OffsetMode::Bytes,
+                false,
+            )),
             // Starry does not expose a write-combine PTE mode yet; keep it
             // non-cacheable instead of accidentally upgrading it to cached.
-            GemCachePolicy::NonCacheable | GemCachePolicy::WriteCombine => {
-                DeviceMmap::Physical(self.range, anchor)
-            }
+            GemCachePolicy::NonCacheable | GemCachePolicy::WriteCombine => Some(
+                SharedMapping::linear(self.range, anchor, crate::mm::OffsetMode::Bytes, true),
+            ),
         }
     }
 
     /// Returns a mapping whose physical range has already been selected by the
     /// GEM handle encoded in the file offset. The mmap layer must not add that
     /// selector offset to the physical address a second time.
-    fn device_mmap_kind_resolved(&self) -> DeviceMmap {
+    fn device_mmap_kind_resolved(&self) -> Option<SharedMapping> {
         let anchor = Some(self.retainer.clone());
-        match self.cache_policy {
-            GemCachePolicy::Cacheable => {
-                DeviceMmap::PhysicalCachedResolvedPageCapped(self.range, anchor)
-            }
-            GemCachePolicy::NonCacheable | GemCachePolicy::WriteCombine => {
-                DeviceMmap::PhysicalResolvedPageCapped(self.range, anchor)
-            }
-        }
+        Some(SharedMapping::complete_pages(self.range, anchor))
     }
 }
 
@@ -953,7 +950,7 @@ impl FileLike for ExportedGemBuffer {
         "anon_inode:[rknpu-gem]".into()
     }
 
-    fn device_mmap(&self, _offset: u64, _length: u64) -> StarryResult<DeviceMmap> {
+    fn shared_mapping(&self, _offset: u64, _length: u64) -> StarryResult<Option<SharedMapping>> {
         Ok(self.device_mmap_kind())
     }
 }
@@ -1212,13 +1209,34 @@ mod tests {
     }
 
     #[test]
-    fn exported_buffer_reports_physical_device_mmap() {
-        let range = PhysAddrRange::from_start_size(0x1234_5000.into(), 0x4000);
-        let exported = ExportedGemBuffer::new(range, GemCachePolicy::Cacheable, Arc::new(()));
+    fn exported_buffer_maps_with_cache_policy_and_retains_its_allocation() {
+        use ax_memory_addr::{MemoryAddr, VirtAddr};
+        use ax_runtime::hal::paging::MappingFlags;
 
-        assert!(
-            matches!(exported.device_mmap(0, 0).unwrap(), DeviceMmap::PhysicalCached(actual, Some(_)) if actual == range)
-        );
+        let range = PhysAddrRange::from_start_size(0x1234_5000.into(), 0x4000);
+        let address = VirtAddr::from(0x1000);
+        for (policy, uncached) in [
+            (GemCachePolicy::Cacheable, false),
+            (GemCachePolicy::NonCacheable, true),
+            (GemCachePolicy::WriteCombine, true),
+        ] {
+            let owner = Arc::new(());
+            let exported = ExportedGemBuffer::new(range, policy, owner.clone());
+            let mapping = exported
+                .shared_mapping(0x1000, 0x4000)
+                .unwrap()
+                .unwrap()
+                .finish(address, 0x1000, 0x4000, 0x1000)
+                .unwrap();
+            drop(exported);
+            assert_eq!(Arc::strong_count(&owner), 2);
+            assert_eq!(mapping.flags.contains(MappingFlags::UNCACHED), uncached);
+            assert_eq!(mapping.length, 0x3000);
+            assert_eq!(
+                mapping.backend.test_linear_physical_address(address),
+                range.start.checked_add(0x1000),
+            );
+        }
     }
 
     #[test]
@@ -1232,34 +1250,23 @@ mod tests {
     }
 
     #[test]
-    fn exported_buffer_defaults_to_uncached_device_mmap() {
-        let range = PhysAddrRange::from_start_size(0x1234_5000.into(), 0x4000);
-        let exported = ExportedGemBuffer::new(range, GemCachePolicy::NonCacheable, Arc::new(()));
+    fn card1_selector_mapping_uses_the_resolved_range_and_caps_incomplete_pages() {
+        use ax_memory_addr::VirtAddr;
 
-        assert!(
-            matches!(exported.device_mmap(0, 0).unwrap(), DeviceMmap::Physical(actual, Some(_)) if actual == range)
-        );
-    }
-
-    #[test]
-    fn exported_buffer_maps_write_combine_as_uncached_without_wc_pte_support() {
-        let range = PhysAddrRange::from_start_size(0x1234_5000.into(), 0x4000);
-        let exported = ExportedGemBuffer::new(range, GemCachePolicy::WriteCombine, Arc::new(()));
-
-        assert!(
-            matches!(exported.device_mmap(0, 0).unwrap(), DeviceMmap::Physical(actual, Some(_)) if actual == range)
-        );
-    }
-
-    #[test]
-    fn card1_selector_mmap_resolves_the_range_without_shifting_it() {
-        let range = PhysAddrRange::from_start_size(0x1234_5000.into(), 0x4000);
+        let range = PhysAddrRange::from_start_size(0x1234_5000.into(), 0x4001);
         let exported = ExportedGemBuffer::new(range, GemCachePolicy::Cacheable, Arc::new(()));
+        let address = VirtAddr::from(0x1000);
 
-        assert!(matches!(
-            exported.device_mmap_kind_resolved(),
-            DeviceMmap::PhysicalCachedResolvedPageCapped(actual, Some(_)) if actual == range
-        ));
+        let mapping = exported
+            .device_mmap_kind_resolved()
+            .unwrap()
+            .finish(address, 0x10000, 0x5000, 0x1000)
+            .unwrap();
+        assert_eq!(
+            mapping.backend.test_linear_physical_address(address),
+            Some(range.start)
+        );
+        assert_eq!(mapping.length, 0x4000);
     }
 
     #[test]

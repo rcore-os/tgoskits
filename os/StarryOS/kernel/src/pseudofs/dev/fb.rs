@@ -1,13 +1,13 @@
 use alloc::sync::Arc;
 use core::any::Any;
 
-use ax_gpu::MappableBacking;
 use ax_display::PixelFormat;
+use ax_gpu::MappableBacking;
 use axfs_ng_vfs::{NodeFlags, VfsError, VfsResult};
 
 use crate::{
-    mm::VmMutPtr,
-    pseudofs::{DeviceMmap, DeviceOps},
+    mm::{SharedMapping, VmMutPtr},
+    pseudofs::DeviceOps,
 };
 
 // Types from https://github.com/Tangzh33/asterinas
@@ -112,10 +112,12 @@ impl DeviceOps for FrameBuffer {
 
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
         let off = usize::try_from(offset).map_err(|_| VfsError::InvalidInput)?;
-        self.mapping.write_at(buf, off).map_err(|error| match error {
-            ax_gpu::rdif_gpu::GpuError::InvalidArgument => VfsError::StorageFull,
-            _ => VfsError::Io,
-        })
+        self.mapping
+            .write_at(buf, off)
+            .map_err(|error| match error {
+                ax_gpu::rdif_gpu::GpuError::InvalidArgument => VfsError::StorageFull,
+                _ => VfsError::Io,
+            })
     }
 
     fn ioctl(&self, current: &crate::task::UserTaskRef, cmd: u32, arg: usize) -> VfsResult<usize> {
@@ -230,18 +232,18 @@ impl DeviceOps for FrameBuffer {
         self
     }
 
-    fn mmap(&self, offset: u64, length: u64) -> DeviceMmap {
-        let Some(end) = offset.checked_add(length) else {
-            return DeviceMmap::None;
-        };
+    fn shared_mapping(&self, offset: u64, length: u64) -> Option<SharedMapping> {
+        let end = offset.checked_add(length)?;
         if end > self.mapping.physical().size() as u64 {
-            return DeviceMmap::None;
+            return None;
         }
         let retainer: Arc<dyn Any + Send + Sync> = self.mapping.clone();
-        DeviceMmap::Physical(
+        Some(SharedMapping::linear(
             self.mapping.physical(),
             Some(retainer),
-        )
+            crate::mm::OffsetMode::Resolved,
+            true,
+        ))
     }
 
     fn flags(&self) -> NodeFlags {

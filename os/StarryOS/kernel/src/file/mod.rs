@@ -64,7 +64,7 @@ pub use self::{
 };
 use crate::{
     StarryError, StarryResult,
-    pseudofs::DeviceMmap,
+    mm::SharedMapping,
     sync::RawSpinRwLock,
     task::{AX_FILE_LIMIT, PidIdentityId, current_user_task, tasks},
 };
@@ -268,11 +268,9 @@ pub trait FileLike: Pollable + DowncastSync {
         Err(StarryError::NoSuchDevice)
     }
 
-    fn device_mmap(&self, _offset: u64, _length: u64) -> StarryResult<DeviceMmap> {
-        // `None` is the typed probe result for an ordinary file: `sys_mmap`
-        // must continue through `file_mmap`. An error from an implementation
-        // that owns a device mapping is committed and must reach userspace.
-        Ok(DeviceMmap::None)
+    /// Prepares a shared mapping owned by this open file.
+    fn shared_mapping(&self, _offset: u64, _length: u64) -> StarryResult<Option<SharedMapping>> {
+        Ok(None)
     }
 
     fn ioctl(

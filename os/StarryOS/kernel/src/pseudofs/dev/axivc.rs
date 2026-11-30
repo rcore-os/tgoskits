@@ -28,8 +28,8 @@ use super::ivc_legacy::{
     self as legacy_ivc, IVC_SLOT_PAYLOAD_SIZE, IvcConsumer, IvcMessageKind, IvcProducer, IvcRegion,
 };
 use crate::{
-    mm::{VmMutPtr, VmPtr},
-    pseudofs::{Device, DeviceMmap, DeviceOps, DirSchema, SimpleFs},
+    mm::{SharedMapping, VmMutPtr, VmPtr},
+    pseudofs::{Device, DeviceOps, DirSchema, SimpleFs},
     sync::Mutex,
     task::future::IrqNotify,
 };
@@ -856,23 +856,21 @@ impl DeviceOps for AxivcChannel {
         Some(self)
     }
 
-    fn mmap(&self, offset: u64, length: u64) -> DeviceMmap {
+    fn shared_mapping(&self, offset: u64, length: u64) -> Option<SharedMapping> {
         let Ok(offset) = usize::try_from(offset) else {
-            return DeviceMmap::None;
+            return None;
         };
         let Ok(length) = usize::try_from(length) else {
-            return DeviceMmap::None;
+            return None;
         };
         if length == 0 {
-            return DeviceMmap::None;
+            return None;
         }
 
         let inner = self.registry.inner.lock();
-        let Some(state) = inner.channel(self.role, self.index) else {
-            return DeviceMmap::None;
-        };
+        let state = inner.channel(self.role, self.index)?;
         if state.closing || offset != 0 {
-            return DeviceMmap::None;
+            return None;
         }
         let retainer: Arc<dyn Any + Send + Sync> = state.mmap_anchor.clone();
         let retainer = Some(retainer);
@@ -880,7 +878,12 @@ impl DeviceOps for AxivcChannel {
             PhysAddr::from_usize(state.shm_base_gpa),
             state.shm_size,
         );
-        DeviceMmap::PhysicalCached(range, retainer)
+        Some(SharedMapping::linear(
+            range,
+            retainer,
+            crate::mm::OffsetMode::Resolved,
+            false,
+        ))
     }
 
     fn as_any(&self) -> &dyn Any {

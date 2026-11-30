@@ -37,7 +37,8 @@ use crate::{
         File as KernelFile, FileDescriptor, FileDescriptorReservation, FileLike, IoDst, IoSrc,
         Kstat,
     },
-    pseudofs::{DeviceMmap, DeviceOps},
+    mm::SharedMapping,
+    pseudofs::DeviceOps,
     sync::Mutex,
     task::{
         UserTaskRef, current_user_task,
@@ -149,8 +150,8 @@ impl DeviceOps for Card0 {
         Err(VfsError::NotATty)
     }
 
-    fn mmap(&self, _offset: u64, _length: u64) -> DeviceMmap {
-        DeviceMmap::None
+    fn shared_mapping(&self, _offset: u64, _length: u64) -> Option<SharedMapping> {
+        None
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -503,7 +504,7 @@ impl FileLike for Card0File {
         }
     }
 
-    fn device_mmap(&self, offset: u64, length: u64) -> StarryResult<DeviceMmap> {
+    fn shared_mapping(&self, offset: u64, length: u64) -> StarryResult<Option<SharedMapping>> {
         // SAFETY: `private_data` is the live per-open drm_file installed by
         // the successful open path and is released only in this object's Drop.
         let private = unsafe { (*self.raw()).private_data.cast::<DrmFile>() };
@@ -518,9 +519,19 @@ impl FileLike for Card0File {
         let cached = lease.cached();
         let retainer = Some(Arc::new(lease) as Arc<dyn core::any::Any + Send + Sync>);
         Ok(if cached {
-            DeviceMmap::PhysicalCachedResolved(range, retainer)
+            Some(SharedMapping::linear(
+                range,
+                retainer,
+                crate::mm::OffsetMode::Resolved,
+                false,
+            ))
         } else {
-            DeviceMmap::PhysicalResolved(range, retainer)
+            Some(SharedMapping::linear(
+                range,
+                retainer,
+                crate::mm::OffsetMode::Resolved,
+                true,
+            ))
         })
     }
 

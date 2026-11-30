@@ -11,8 +11,9 @@ use super::{
             allocate_mapping_id,
         },
     },
-    MappingExecution, MappingOperation, PreparedPteOwner, ProviderPublication, PteMaterialization,
-    MappingMutationContext, occupied_leaf_ranges, pages_in, rollback_live_mapped_pages,
+    MappingExecution, MappingMutationContext, MappingOperation, PreparedPteOwner,
+    ProviderPublication, PteMaterialization, occupied_leaf_ranges, pages_in,
+    rollback_live_mapped_pages,
 };
 use crate::{StarryError, StarryResult, sync::Mutex};
 
@@ -54,6 +55,11 @@ impl LinearBackend {
     fn pa(&self, va: VirtAddr) -> Option<PhysAddr> {
         let delta = va.checked_sub_addr(self.start)?;
         self.start_paddr.checked_add(delta)
+    }
+
+    #[cfg(all(test, feature = "rknpu"))]
+    pub(super) fn test_physical_address(&self, address: VirtAddr) -> Option<PhysAddr> {
+        self.pa(address)
     }
 
     pub const fn is_shared(&self) -> bool {

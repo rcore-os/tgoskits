@@ -28,8 +28,8 @@ use linux_raw_sys::{
 use crate::{
     device::BlockDeviceDriver,
     file::{FileLike, get_file_like},
-    mm::{UserPtr, VmMutPtr, VmPtr},
-    pseudofs::{DeviceMmap, DeviceOps},
+    mm::{SharedMapping, UserPtr, VmMutPtr, VmPtr},
+    pseudofs::DeviceOps,
     sync::Mutex,
 };
 
@@ -468,11 +468,11 @@ impl DeviceOps for LoopDevice {
         self
     }
 
-    fn mmap(&self, _offset: u64, _length: u64) -> DeviceMmap {
+    fn shared_mapping(&self, _offset: u64, _length: u64) -> Option<SharedMapping> {
         if let Ok(FileBackend::Cached(cache)) = self.clone_file() {
-            DeviceMmap::Cache(cache)
+            Some(SharedMapping::cached(cache))
         } else {
-            DeviceMmap::None
+            None
         }
     }
 

@@ -8,8 +8,8 @@ use core::{
 use ax_fs_ng::vfs::{FileBackend, FileFlags, FsContext};
 use ax_io::{Seek, SeekFrom};
 use axfs_ng_vfs::{
-    DetachedMount,     DirectoryCursor, DirectoryReadState, Location, Metadata, MountUseGuard, NodeFlags,
-    PinnedLocation, VfsResult,
+    DetachedMount, DirectoryCursor, DirectoryReadState, Location, Metadata, MountUseGuard,
+    NodeFlags, PinnedLocation, VfsResult,
 };
 use axpoll::{IoEvents, Pollable};
 use linux_raw_sys::{
@@ -22,7 +22,7 @@ use crate::{
     StarryError, StarryResult,
     device::DeviceOpen,
     file::{IoDst, IoSrc},
-    mm::VmPtr,
+    mm::{SharedMapping, VmPtr},
     sync::Mutex,
     task::{
         current_user_task,
@@ -219,7 +219,8 @@ impl File {
     pub(crate) fn new_detached_mount(mount: DetachedMount, open_flags: u32) -> VfsResult<Self> {
         use ax_fs_ng::vfs::{FileBackend, FileFlags};
 
-        let inner = ax_fs_ng::File::new(FileBackend::Direct(mount.root_location()), FileFlags::PATH);
+        let inner =
+            ax_fs_ng::File::new(FileBackend::Direct(mount.root_location()), FileFlags::PATH);
         let mut file = Self::new(inner, open_flags)?;
         file.detached_mount = Some(mount);
         Ok(file)
@@ -367,6 +368,17 @@ impl FileLike for File {
                 }
             }
         }
+    }
+
+    fn shared_mapping(&self, offset: u64, length: u64) -> StarryResult<Option<SharedMapping>> {
+        let Some(device) = &self.device else {
+            return Ok(None);
+        };
+        let flags = self.inner().flags();
+        Ok(device
+            .driver
+            .shared_mapping(offset, length)
+            .map(|mapping| mapping.with_file_access(flags)))
     }
 
     fn file_mmap(&self) -> StarryResult<(FileBackend, FileFlags)> {
