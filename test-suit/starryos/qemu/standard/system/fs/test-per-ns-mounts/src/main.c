@@ -36,9 +36,12 @@ static int hold_filesystem_context(void *argument)
 static int check_join(pid_t target)
 {
     char path[64], cwd[128];
-    snprintf(path, sizeof(path), "/proc/%d/ns/mnt", target);
+    snprintf(path, sizeof(path), "/proc/%d/ns", target);
     int original = open("/proc/self/ns/mnt", O_RDONLY | O_CLOEXEC);
-    int target_ns = open(path, O_RDONLY | O_CLOEXEC);
+    int ns_dir = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int target_ns = ns_dir < 0 ? -1 : openat(ns_dir, "mnt", O_RDONLY | O_CLOEXEC);
+    if (ns_dir >= 0)
+        close(ns_dir);
     if (original < 0 || target_ns < 0 ||
         (mkdir(CWD_FIXTURE, 0755) < 0 && errno != EEXIST) || chdir(CWD_FIXTURE) < 0) {
         perror("prepare mount namespace join");

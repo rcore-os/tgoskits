@@ -24,7 +24,7 @@ use kernel_elf_parser::{AuxEntry, AuxType};
 use zerocopy::IntoBytes;
 
 use crate::{
-    file::{FD_TABLE, MountTableFormat, MountTableSource, PidFd},
+    file::{FD_TABLE, FileLike, MountTableFormat, MountTableSource, NsFd, PidFd},
     mm::{MappingFileInfo, ProcessMemStats},
     pseudofs::{
         DirMaker, DirSchema, DirectRwFsFileOps, NodeOpsMux, RwFile, SeqObject, SimpleDir,
@@ -1069,6 +1069,27 @@ fn collect_cpu_presence(cpus: &CpuSet, cpu_num: usize) -> Vec<bool> {
     cpu_presence
 }
 
+/// Open target of a descriptor link, independent of the mount path of procfs.
+pub(crate) struct ProcFdLink {
+    task: WeakUserTaskRef,
+    fd: usize,
+}
+
+impl ProcFdLink {
+    pub(crate) fn file_in_process(
+        &self,
+        current: &UserTaskRef,
+    ) -> VfsResult<Option<Arc<dyn FileLike>>> {
+        let task = require_proc_task(&self.task)?;
+        if !Arc::ptr_eq(&task.as_thread().proc_data, &current.as_thread().proc_data) {
+            return Ok(None);
+        }
+        let table = task.as_thread().clone_scope_item(&FD_TABLE);
+        let file = table.read().get(self.fd).map(|entry| entry.inner.clone());
+        file.map(Some).ok_or(VfsError::NotFound)
+    }
+}
+
 /// The /proc/[pid]/fd directory
 struct ThreadFdDir {
     fs: Arc<SimpleFs>,
@@ -1094,16 +1115,20 @@ impl SimpleDirOps for ThreadFdDir {
     fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux> {
         let fs = self.fs.clone();
         let task = require_proc_task(&self.task)?;
-        let fd = name.parse::<u32>().map_err(|_| VfsError::NotFound)?;
+        let fd = name.parse::<usize>().map_err(|_| VfsError::NotFound)?;
         let fd_table = task.as_thread().clone_scope_item(&FD_TABLE);
         let path = fd_table
             .read()
-            .get(fd as _)
+            .get(fd)
             .ok_or(VfsError::NotFound)?
             .inner
             .path()
             .into_owned();
-        Ok(SimpleSymlink::new(fs, move || Ok(path.clone())).into())
+        let source = ProcFdLink {
+            task: self.task,
+            fd,
+        };
+        Ok(SimpleSymlink::new_with_data(fs, move || Ok(path.clone()), source).into())
     }
 
     fn is_cacheable(&self) -> bool {
@@ -1180,11 +1205,7 @@ impl SimpleDirOps for ThreadFdInfoDir {
     }
 }
 
-/// The /proc/[pid]/ns directory — namespace entries.
-///
-/// Each entry is a regular file displaying the namespace identifier.
-/// When opened, the kernel intercepts the open path and creates an
-/// [`NsFd`](crate::file::NsFd) instead of a regular file descriptor.
+/// Namespace entries carry the namespace reference selected during lookup.
 struct NsDir {
     fs: Arc<SimpleFs>,
     task: WeakUserTaskRef,
@@ -1207,46 +1228,24 @@ impl SimpleDirOps for NsDir {
         };
         let proc_data = &task.as_thread().proc_data;
 
-        let content: String = match name {
-            "uts" => {
-                let nsproxy = proc_data.namespace_snapshot();
-                let ns_id = nsproxy.uts_ns.lock_irqsave().id;
-                format!("uts:[{}]\n", ns_id)
-            }
-            "ipc" => {
-                let nsproxy = proc_data.namespace_snapshot();
-                let ns_id = nsproxy.ipc_ns.lock_irqsave().ns_id;
-                format!("ipc:[{}]\n", ns_id)
-            }
+        let nsproxy = proc_data.namespace_snapshot();
+        let namespace = match name {
+            "uts" => NsFd::Uts(nsproxy.uts_ns.clone()),
+            "ipc" => NsFd::Ipc(nsproxy.ipc_ns.clone()),
             "mnt" => {
-                let fs = task.as_thread().fs_context().ok_or(VfsError::NotFound)?;
-                let ns_id = fs.lock().mount_namespace().id();
-                format!("mnt:[{}]\n", ns_id.get())
+                let context = task.as_thread().fs_context().ok_or(VfsError::NotFound)?;
+                let namespace = context.lock().mount_namespace().clone();
+                NsFd::Mnt(namespace)
             }
-            "pid" => {
-                let ns_id = proc_data.identity().active_namespace().id().get();
-                format!("pid:[{}]\n", ns_id)
-            }
-            "net" => {
-                let nsproxy = proc_data.namespace_snapshot();
-                let ns_id = nsproxy.net_ns.lock_irqsave().ns_id;
-                format!("net:[{}]\n", ns_id)
-            }
-            "user" => {
-                let nsproxy = proc_data.namespace_snapshot();
-                let ns_id = nsproxy.user_ns.lock_irqsave().id;
-                format!("user:[{}]\n", ns_id)
-            }
-            "cgroup" => {
-                let nsproxy = proc_data.namespace_snapshot();
-                let ns_id = nsproxy.cgroup_ns.lock_irqsave().id();
-                format!("cgroup:[{}]\n", ns_id)
-            }
+            "pid" => NsFd::Pid(proc_data.identity().active_namespace()),
+            "net" => NsFd::Net(nsproxy.net_ns.clone()),
+            "user" => NsFd::User(nsproxy.user_ns.clone()),
+            "cgroup" => NsFd::Cgroup(nsproxy.cgroup_ns.clone()),
             _ => return Err(VfsError::NotFound),
         };
 
-        let content = content.into_bytes();
-        Ok(SimpleFile::new_regular(fs, move || Ok(content.clone())).into())
+        let content = format!("{name}:[{}]\n", namespace.inode()).into_bytes();
+        Ok(SimpleFile::new_regular_with_data(fs, move || Ok(content.clone()), namespace).into())
     }
 
     fn is_cacheable(&self) -> bool {

@@ -1,4 +1,5 @@
 use alloc::{borrow::Cow, sync::Arc};
+use core::{convert::Infallible, ops::ControlFlow};
 
 use axfs_ng_vfs::{
     AccessPolicy, AllowAllPolicy, Location, MountFlags, NodeFlags, NodePermission, NodeType,
@@ -328,6 +329,23 @@ impl OpenOptions {
         path: impl AsRef<Path>,
         credentials: &dyn AccessPolicy,
     ) -> VfsResult<OpenResult> {
+        match self
+            .open_with_link_resolver(context, path, credentials, |_| Ok(None::<Infallible>))?
+        {
+            ControlFlow::Continue(opened) => Ok(opened),
+            ControlFlow::Break(unreachable) => match unreachable {},
+        }
+    }
+
+    /// Lets the caller resolve a terminal link to a typed open target.
+    /// Search and creation checks have already run when the resolver is called.
+    pub fn open_with_link_resolver<T>(
+        &self,
+        context: &FsContext,
+        path: impl AsRef<Path>,
+        credentials: &dyn AccessPolicy,
+        mut resolve: impl FnMut(&Location) -> VfsResult<Option<T>>,
+    ) -> VfsResult<ControlFlow<T, OpenResult>> {
         if !self.is_valid() {
             return Err(VfsError::InvalidInput);
         }
@@ -349,7 +367,9 @@ impl OpenOptions {
                 if self.create_new {
                     return Err(VfsError::AlreadyExists);
                 }
-                return self._open(parent, credentials, false);
+                return self
+                    ._open(parent, credentials, false)
+                    .map(ControlFlow::Continue);
             };
 
             let existing = match parent.lookup_no_follow(name) {
@@ -375,6 +395,10 @@ impl OpenOptions {
             )?;
             if location.node_type() == NodeType::Symlink {
                 if !self.no_follow || must_be_dir {
+                    if !must_be_dir && let Some(target) = resolve(&location)? {
+                        FsContext::charge_symlink(&mut followed)?;
+                        return Ok(ControlFlow::Break(target));
+                    }
                     path = Cow::Owned(FsContext::read_symlink_target(&location, &mut followed)?);
                     context = Cow::Owned(context.with_current_dir(parent)?);
                     continue;
@@ -386,7 +410,9 @@ impl OpenOptions {
             if must_be_dir {
                 location.check_is_dir()?;
             }
-            return self._open(location, credentials, newly_created);
+            return self
+                ._open(location, credentials, newly_created)
+                .map(ControlFlow::Continue);
         }
     }
 

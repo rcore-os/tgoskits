@@ -100,13 +100,34 @@ where
 pub struct SimpleSymlink {
     node: SimpleFsNode,
     ops: Arc<dyn SimpleFileOps>,
+    inode_data: Option<RawSpinLock<TypeMap>>,
 }
 
 impl SimpleSymlink {
     pub fn new(fs: Arc<SimpleFs>, target: impl SimpleFileOps) -> Arc<Self> {
+        Self::new_with_inode_data(fs, target, None)
+    }
+
+    /// Creates a link carrying caller-owned node data alongside its text.
+    pub fn new_with_data(
+        fs: Arc<SimpleFs>,
+        target: impl SimpleFileOps,
+        data: impl Any + Send + Sync,
+    ) -> Arc<Self> {
+        let mut inode_data = TypeMap::new();
+        inode_data.insert(data);
+        Self::new_with_inode_data(fs, target, Some(RawSpinLock::new(inode_data)))
+    }
+
+    fn new_with_inode_data(
+        fs: Arc<SimpleFs>,
+        target: impl SimpleFileOps,
+        inode_data: Option<RawSpinLock<TypeMap>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             node: SimpleFsNode::new(fs, NodeType::Symlink, NodePermission::default()),
             ops: Arc::new(target),
+            inode_data,
         })
     }
 }
@@ -121,6 +142,10 @@ impl NodeOps for SimpleSymlink {
 
     fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
         self
+    }
+
+    fn inode_user_data(&self) -> Option<&RawSpinLock<TypeMap>> {
+        self.inode_data.as_ref()
     }
 
     fn len(&self) -> VfsResult<u64> {

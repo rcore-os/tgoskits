@@ -47,6 +47,21 @@ pub fn with_fs<R>(
     }
 }
 
+/// Captures the pathname start and root before invoking inode operations.
+pub(crate) fn with_fs_snapshot<R>(
+    dirfd: c_int,
+    f: impl FnOnce(&FsContext) -> StarryResult<R>,
+) -> StarryResult<R> {
+    let fs_context = ax_fs_ng::vfs::current_fs_context();
+    let fs = fs_context.lock().clone();
+    if dirfd == AT_FDCWD {
+        f(&fs)
+    } else {
+        let directory = Directory::from_fd(dirfd)?;
+        f(&fs.with_dirfd(directory.inner().clone())?)
+    }
+}
+
 pub enum ResolveAtResult {
     File(Location),
     Other(Arc<dyn FileLike>),
@@ -115,7 +130,7 @@ fn resolve_at_with_search(
                 return Err(StarryError::NotFound);
             }
             if dirfd == AT_FDCWD {
-                return with_fs(dirfd, |fs| {
+                return with_fs_snapshot(dirfd, |fs| {
                     Ok((
                         ResolveAtResult::File(fs.current_dir().clone()),
                         None,
@@ -131,7 +146,7 @@ fn resolve_at_with_search(
             } else {
                 dirfd
             };
-            with_fs(dirfd, |fs| {
+            with_fs_snapshot(dirfd, |fs| {
                 let boundary = fs.permission_boundary().cloned();
                 if let Some(check) = search {
                     let (location, searched) = if flags & AT_SYMLINK_NOFOLLOW != 0 {

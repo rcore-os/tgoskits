@@ -354,14 +354,19 @@ impl FsContext {
         Self::finish_path(&target, resolved, observer)
     }
 
-    pub(crate) fn read_symlink_target(
-        loc: &Location,
-        follow_count: &mut usize,
-    ) -> VfsResult<PathBuf> {
+    pub(crate) fn charge_symlink(follow_count: &mut usize) -> VfsResult<()> {
         if *follow_count >= SYMLINKS_MAX {
             return Err(VfsError::FilesystemLoop);
         }
         *follow_count += 1;
+        Ok(())
+    }
+
+    pub(crate) fn read_symlink_target(
+        loc: &Location,
+        follow_count: &mut usize,
+    ) -> VfsResult<PathBuf> {
+        Self::charge_symlink(follow_count)?;
         let target = PathBuf::from(loc.read_link()?);
         if target.as_str().is_empty() {
             return Err(VfsError::NotFound);

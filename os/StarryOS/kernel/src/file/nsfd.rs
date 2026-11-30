@@ -29,6 +29,18 @@ pub enum NsFd {
 }
 
 impl NsFd {
+    pub(crate) fn inode(&self) -> u64 {
+        match self {
+            NsFd::Uts(ns) => ns.lock_irqsave().id,
+            NsFd::Ipc(ns) => ns.lock_irqsave().ns_id,
+            NsFd::Mnt(ns) => ns.id().get(),
+            NsFd::Pid(ns) => ns.id().get(),
+            NsFd::Net(ns) => ns.lock_irqsave().ns_id,
+            NsFd::User(ns) => ns.lock_irqsave().id,
+            NsFd::Cgroup(ns) => ns.lock_irqsave().id(),
+        }
+    }
+
     /// Return the `CLONE_NEW*` constant for this namespace.
     pub fn ns_type(&self) -> u32 {
         match self {
@@ -61,17 +73,8 @@ impl FileLike for NsFd {
     }
 
     fn stat(&self) -> StarryResult<super::Kstat> {
-        let ino = match self {
-            NsFd::Uts(ns) => ns.lock_irqsave().id,
-            NsFd::Ipc(ns) => ns.lock_irqsave().ns_id,
-            NsFd::Mnt(ns) => ns.id().get(),
-            NsFd::Pid(ns) => ns.id().get(),
-            NsFd::Net(ns) => ns.lock_irqsave().ns_id,
-            NsFd::User(ns) => ns.lock_irqsave().id,
-            NsFd::Cgroup(ns) => ns.lock_irqsave().id(),
-        };
         Ok(super::Kstat {
-            ino,
+            ino: self.inode(),
             mode: 0o100_444, // S_IFREG | 0444
             nlink: 1,
             blksize: 4096,
