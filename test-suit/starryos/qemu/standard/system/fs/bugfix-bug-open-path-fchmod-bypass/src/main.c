@@ -23,7 +23,12 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
+
+#ifndef SYS_fchmodat2
+#define SYS_fchmodat2 452
+#endif
 
 int main(void)
 {
@@ -51,6 +56,13 @@ int main(void)
         stat(file, &st);
         printf("FAIL: fchmod returned %d errno=%d (%s); file mode now %04o\n",
                rc, errno, strerror(errno), (unsigned)(st.st_mode & 07777));
+        ok = 0;
+    }
+
+    struct stat st;
+    if (syscall(SYS_fchmodat2, fd, "", 0600, AT_EMPTY_PATH) != 0 ||
+        fstat(fd, &st) != 0 || (st.st_mode & 0777) != 0600) {
+        printf("FAIL: fchmodat2 with O_PATH and AT_EMPTY_PATH did not update the mode\n");
         ok = 0;
     }
 

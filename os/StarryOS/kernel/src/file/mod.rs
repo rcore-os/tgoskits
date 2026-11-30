@@ -47,6 +47,7 @@ use linux_raw_sys::general::{
     STATX_BASIC_STATS, stat, statx, statx_timestamp,
 };
 
+pub(crate) use self::fs::resolve_open_file;
 #[cfg(feature = "qperf-metrics")]
 pub(crate) use self::pipe::qperf_metrics_snapshot as pipe_qperf_metrics_snapshot;
 pub(crate) use self::{
