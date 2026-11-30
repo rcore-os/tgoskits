@@ -29,6 +29,28 @@ struct input_id {
 #define EVIOCGID _IOR('E', 0x02, struct input_id)
 #define EVIOCGRAB _IOW('E', 0x90, int)
 #define EVIOCREVOKE _IOW('E', 0x91, int)
+#define EVIOCSCLOCKID _IOW('E', 0xa0, int)
+
+/* Clock selection is private to one open description and shared by dup. */
+static void check_clock_selection(int fd)
+{
+    int alias = dup(fd);
+    CHECK(alias >= 0, "duplicate the input client for clock selection");
+    if (alias < 0) return;
+    const int clocks[] = {CLOCK_REALTIME, CLOCK_MONOTONIC, CLOCK_BOOTTIME};
+    for (size_t i = 0; i < sizeof(clocks) / sizeof(clocks[0]); ++i) {
+        CHECK_RET(syscall(SYS_ioctl, alias, EVIOCSCLOCKID, &clocks[i]), 0,
+                  "an evdev client accepts a supported timestamp clock");
+        CHECK_RET(syscall(SYS_ioctl, fd, EVIOCSCLOCKID, &clocks[i]), 0,
+                  "the same clock can be selected repeatedly through dup");
+    }
+    int invalid = CLOCK_PROCESS_CPUTIME_ID;
+    CHECK_ERR(syscall(SYS_ioctl, fd, EVIOCSCLOCKID, &invalid), EINVAL,
+              "unsupported event clocks are rejected");
+    CHECK_ERR(syscall(SYS_ioctl, fd, EVIOCSCLOCKID, NULL), EFAULT,
+              "clock selection checks the input pointer");
+    close(alias);
+}
 
 static void check_open_clients(int first)
 {
@@ -53,6 +75,10 @@ static void check_open_clients(int first)
               "only the owner can release a grab");
     CHECK_RET(syscall(SYS_ioctl, alias, EVIOCREVOKE, 0), 0,
               "revoke applies to the shared open description");
+
+    int clock = CLOCK_MONOTONIC;
+    CHECK_ERR(syscall(SYS_ioctl, alias, EVIOCSCLOCKID, &clock), ENODEV,
+              "revoked clients cannot change timestamp clocks");
 
     struct input_event event;
     struct input_id id;
@@ -108,6 +134,7 @@ int main(void)
     int fd = open("/dev/input/event0", O_RDONLY | O_NONBLOCK);
     CHECK(fd >= 0, "/dev/input/event0 可用 O_RDONLY|O_NONBLOCK 打开");
     if (fd >= 0) {
+        check_clock_selection(fd);
         check_open_clients(fd);
         close(fd);
     }
