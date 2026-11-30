@@ -11,10 +11,8 @@ fn unlink_reaps_a_closed_clean_cached_inode_before_the_next_unlink() {
     let first = root
         .create(
             "first",
-            axfs_ng_vfs::NodeType::RegularFile,
-            axfs_ng_vfs::NodePermission::default(),
-            0,
-            0,
+            CreateSpec::Regular,
+            CreateAttr::new(axfs_ng_vfs::NodePermission::default(), 0, 0),
         )
         .unwrap();
     let number = InodeNumber::new(first.inode() as u32).unwrap();
@@ -26,10 +24,8 @@ fn unlink_reaps_a_closed_clean_cached_inode_before_the_next_unlink() {
     let second = root
         .create(
             "second",
-            axfs_ng_vfs::NodeType::RegularFile,
-            axfs_ng_vfs::NodePermission::default(),
-            0,
-            0,
+            CreateSpec::Regular,
+            CreateAttr::new(axfs_ng_vfs::NodePermission::default(), 0, 0),
         )
         .unwrap();
     drop(second);

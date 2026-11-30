@@ -10,10 +10,8 @@ fn hardlink_readers_complete_same_and_disjoint_ranges_during_another_read() {
         let input = root
             .create(
                 "input",
-                NodeType::RegularFile,
-                NodePermission::default(),
-                0,
-                0,
+                CreateSpec::Regular,
+                CreateAttr::new(NodePermission::default(), 0, 0),
             )
             .unwrap();
         let bytes: Vec<_> = (0..12288).map(|index| (index % 251) as u8).collect();

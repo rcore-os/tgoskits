@@ -15,7 +15,7 @@ use core::sync::atomic::{AtomicU8, Ordering};
 
 #[cfg(axtest)]
 use ax_lazyinit::OnceLock;
-use axfs_ng_vfs::{Location, NodePermission, NodeType, VfsError};
+use axfs_ng_vfs::{CreateAttr, CreateSpec, Location, NodePermission, NodeType, VfsError};
 #[cfg(feature = "ext4")]
 use rsext4::{endian::DiskFormat, superblock::Ext4Superblock};
 
@@ -1598,7 +1598,11 @@ fn ensure_mountpoint_dir_result(root: &Location, path: &str) -> axfs_ng_vfs::Vfs
         Err(err) => return Err(err),
     }
 
-    match root.create(name, NodeType::Directory, NodePermission::default(), 0, 0) {
+    match root.create(
+        name,
+        CreateSpec::Directory,
+        CreateAttr::new(NodePermission::default(), 0, 0),
+    ) {
         Ok(location) => Ok(location),
         Err(VfsError::ReadOnlyFilesystem) => create_transient_mountpoint_dir(root, path, name),
         Err(VfsError::AlreadyExists) => root.lookup_no_follow(name),
@@ -1798,10 +1802,8 @@ mod tests {
             context
                 .create_node(
                     "/init",
-                    NodeType::RegularFile,
-                    NodePermission::from_bits_truncate(0o644),
-                    0,
-                    0,
+                    CreateSpec::Regular,
+                    CreateAttr::new(NodePermission::from_bits_truncate(0o644), 0, 0),
                     &axfs_ng_vfs::MutationCredentials::root(),
                 )
                 .unwrap();
@@ -1826,20 +1828,16 @@ mod tests {
             map_context
                 .create_node(
                     "/symbols",
-                    NodeType::Directory,
-                    NodePermission::from_bits_truncate(0o755),
-                    0,
-                    0,
+                    CreateSpec::Directory,
+                    CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0),
                     &axfs_ng_vfs::MutationCredentials::root(),
                 )
                 .unwrap();
             map_context
                 .create_node(
                     "/symbols/kernel.axbt",
-                    NodeType::RegularFile,
-                    NodePermission::from_bits_truncate(0o644),
-                    0,
-                    0,
+                    CreateSpec::Regular,
+                    CreateAttr::new(NodePermission::from_bits_truncate(0o644), 0, 0),
                     &axfs_ng_vfs::MutationCredentials::root(),
                 )
                 .unwrap();
@@ -2010,17 +2008,6 @@ mod tests {
     }
 
     impl DirNodeOps for ReadonlyDir {
-        fn create_symlink(
-            &self,
-            _name: &str,
-            _target: &str,
-            _permission: NodePermission,
-            _uid: u32,
-            _gid: u32,
-        ) -> VfsResult<DirEntry> {
-            Err(VfsError::ReadOnlyFilesystem)
-        }
-
         fn read_dir(
             &self,
             _cursor: axfs_ng_vfs::DirectoryCursor,
@@ -2067,11 +2054,9 @@ mod tests {
 
         fn create(
             &self,
-            _name: &str,
-            _node_type: NodeType,
-            _permission: NodePermission,
-            _uid: u32,
-            _gid: u32,
+            _name: axfs_ng_vfs::path::ValidatedName<'_>,
+            _spec: CreateSpec<'_>,
+            _attr: CreateAttr,
         ) -> VfsResult<DirEntry> {
             Err(VfsError::ReadOnlyFilesystem)
         }
@@ -2595,10 +2580,8 @@ mod tests {
         assert_eq!(
             root.create(
                 "userdata",
-                NodeType::Directory,
-                NodePermission::default(),
-                0,
-                0
+                CreateSpec::Directory,
+                CreateAttr::new(NodePermission::default(), 0, 0)
             )
             .unwrap_err(),
             VfsError::ReadOnlyFilesystem

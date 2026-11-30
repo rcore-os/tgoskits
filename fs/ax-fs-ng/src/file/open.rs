@@ -1,8 +1,8 @@
 use alloc::{borrow::Cow, sync::Arc};
 
 use axfs_ng_vfs::{
-    Location, MountFlags, MutationCredentials, NodeFlags, NodePermission, NodeType, VfsError,
-    VfsResult, path::Path,
+    Location, MountFlags, MutationCredentials, NodeFlags, NodePermission, NodeType, OpenCreateKind,
+    VfsError, VfsResult, path::Path,
 };
 
 use super::{
@@ -82,7 +82,7 @@ pub struct OpenOptions {
     direct: bool,
     user: Option<(u32, u32)>,
     path: bool,
-    node_type: NodeType,
+    create_kind: OpenCreateKind,
     // system-specific
     mode: u32,
 }
@@ -103,7 +103,7 @@ impl OpenOptions {
             direct: false,
             user: None,
             path: false,
-            node_type: NodeType::RegularFile,
+            create_kind: OpenCreateKind::Regular,
             // system-specific
             mode: 0o666,
         }
@@ -183,8 +183,8 @@ impl OpenOptions {
     ///
     /// This will only be used if the file is created.
     #[cfg(feature = "vfs")]
-    pub fn node_type(&mut self, node_type: NodeType) -> &mut Self {
-        self.node_type = node_type;
+    pub fn create_kind(&mut self, kind: OpenCreateKind) -> &mut Self {
+        self.create_kind = kind;
         self
     }
 
@@ -246,7 +246,7 @@ impl OpenOptions {
         //       path is internal kernel use, not user open(2).
         // Fixes bug-open-unix-socket-no-enxio.
         if !self.path
-            && self.node_type != NodeType::Socket
+            && !matches!(self.create_kind, OpenCreateKind::Socket)
             && loc.metadata()?.node_type == NodeType::Socket
         {
             return Err(VfsError::NoSuchDeviceOrAddress);
@@ -372,7 +372,7 @@ impl OpenOptions {
                 &axfs_ng_vfs::OpenOptions {
                     create,
                     create_new,
-                    node_type: self.node_type,
+                    create_kind: self.create_kind,
                     permission: NodePermission::from_bits_truncate(self.mode as _),
                     user: self.user,
                 },

@@ -2,7 +2,7 @@
 
 use core::cell::Cell;
 
-use axfs_ng_vfs::{MetadataUpdate, NodeOps, NodePermission, NodeType};
+use axfs_ng_vfs::{MetadataUpdate, NodeOps, NodePermission};
 
 use super::*;
 
@@ -104,10 +104,8 @@ fn negative_directory_cache_follows_create_link_symlink_and_unlink() {
     let created = directory
         .create(
             "created",
-            NodeType::RegularFile,
-            NodePermission::default(),
-            0,
-            0,
+            CreateSpec::Regular,
+            CreateAttr::new(NodePermission::default(), 0, 0),
         )
         .unwrap();
     assert_eq!(
@@ -117,7 +115,11 @@ fn negative_directory_cache_follows_create_link_symlink_and_unlink() {
     let linked = directory.link("linked", &created).unwrap();
     assert_eq!(directory.lookup("linked").unwrap().inode(), created.inode());
     let symbolic = directory
-        .create_symlink("symbolic", "created", NodePermission::default(), 0, 0)
+        .create(
+            "symbolic",
+            CreateSpec::Symlink { target: "created" },
+            CreateAttr::new(NodePermission::default(), 0, 0),
+        )
         .unwrap();
     assert_eq!(
         directory.lookup("symbolic").unwrap().inode(),
@@ -138,10 +140,8 @@ fn negative_directory_cache_is_revalidated_through_a_renamed_open_directory() {
     let original = root
         .create(
             "original",
-            NodeType::Directory,
-            NodePermission::default(),
-            0,
-            0,
+            CreateSpec::Directory,
+            CreateAttr::new(NodePermission::default(), 0, 0),
         )
         .unwrap();
     root.rename("original", &root, "renamed").unwrap();
@@ -155,10 +155,8 @@ fn negative_directory_cache_is_revalidated_through_a_renamed_open_directory() {
     let created = renamed
         .create(
             "created",
-            NodeType::RegularFile,
-            NodePermission::default(),
-            0,
-            0,
+            CreateSpec::Regular,
+            CreateAttr::new(NodePermission::default(), 0, 0),
         )
         .unwrap();
     assert_eq!(
@@ -175,19 +173,15 @@ fn negative_directory_cache_follows_rename_and_preserves_unsupported_whiteout() 
     let target = root
         .create(
             "target",
-            NodeType::Directory,
-            NodePermission::default(),
-            0,
-            0,
+            CreateSpec::Directory,
+            CreateAttr::new(NodePermission::default(), 0, 0),
         )
         .unwrap();
     let original = root
         .create(
             "original",
-            NodeType::RegularFile,
-            NodePermission::default(),
-            0,
-            0,
+            CreateSpec::Regular,
+            CreateAttr::new(NodePermission::default(), 0, 0),
         )
         .unwrap();
     assert!(matches!(
@@ -237,19 +231,15 @@ fn directory_exchange_preserves_both_cached_file_owners() {
     let first = directory
         .create(
             "first",
-            NodeType::RegularFile,
-            NodePermission::default(),
-            0,
-            0,
+            CreateSpec::Regular,
+            CreateAttr::new(NodePermission::default(), 0, 0),
         )
         .unwrap();
     let second = directory
         .create(
             "second",
-            NodeType::RegularFile,
-            NodePermission::default(),
-            0,
-            0,
+            CreateSpec::Regular,
+            CreateAttr::new(NodePermission::default(), 0, 0),
         )
         .unwrap();
     first.user_data().insert(1_u32);
@@ -306,10 +296,8 @@ fn hardlink_metadata_updates_remain_visible_without_global_lock_after_unlink() {
     let input = root
         .create(
             "input",
-            NodeType::RegularFile,
-            NodePermission::default(),
-            0,
-            0,
+            CreateSpec::Regular,
+            CreateAttr::new(NodePermission::default(), 0, 0),
         )
         .unwrap();
     let alias = root.link("alias", &input).unwrap();

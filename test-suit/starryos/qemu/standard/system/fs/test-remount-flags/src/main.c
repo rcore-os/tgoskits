@@ -344,7 +344,8 @@ static int verify_device_mount_permissions(void)
     unsigned char value = 1;
     if (mkdir(dir, 0700) != 0 || mount("tmpfs", dir, "tmpfs", 0, NULL) != 0 ||
         mknod(node, S_IFCHR | 0600, makedev(1, 5)) != 0 ||
-        mknod(disk_node, S_IFCHR | 0600, makedev(1, 3)) != 0) {
+        syscall(SYS_mknodat, AT_FDCWD, disk_node, S_IFCHR | 0600,
+                (1ULL << 32) | makedev(1, 3)) != 0) {
         perror("create tmpfs and ext4 device inodes");
         return 1;
     }

@@ -8,6 +8,7 @@ use alloc::{
 use core::any::Any;
 
 use axfs_ng_vfs::{
+    CreateAttr, CreateSpec,
     DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, FileNode, FilesystemOps,
     Metadata, MetadataUpdate, NodeOps, NodePermission, NodeType, Reference, RenameOptions,
     VfsError, VfsResult, WeakDirEntry,
@@ -242,22 +243,9 @@ impl<O: SimpleDirOps> DirNodeOps for SimpleDir<O> {
 
     fn create(
         &self,
-        _name: &str,
-        _node_type: NodeType,
-        _permission: NodePermission,
-        _uid: u32,
-        _gid: u32,
-    ) -> VfsResult<DirEntry> {
-        Err(VfsError::OperationNotPermitted)
-    }
-
-    fn create_symlink(
-        &self,
-        _name: &str,
-        _target: &str,
-        _permission: NodePermission,
-        _uid: u32,
-        _gid: u32,
+        _name: axfs_ng_vfs::path::ValidatedName<'_>,
+        _spec: CreateSpec<'_>,
+        _attr: CreateAttr,
     ) -> VfsResult<DirEntry> {
         Err(VfsError::OperationNotPermitted)
     }

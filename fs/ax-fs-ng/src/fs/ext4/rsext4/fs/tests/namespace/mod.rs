@@ -21,22 +21,29 @@ pub(super) struct FlushProbe;
 #[test]
 fn namespace_staging_releases_lookup_before_real_flush() {
     for kind in [
-        NodeType::RegularFile,
-        NodeType::Directory,
-        NodeType::Fifo,
-        NodeType::Socket,
-        NodeType::CharacterDevice,
-        NodeType::BlockDevice,
+        CreateSpec::Regular,
+        CreateSpec::Directory,
+        CreateSpec::Fifo,
+        CreateSpec::Socket,
+        CreateSpec::CharacterDevice(axfs_ng_vfs::DeviceId::new(1, 3)),
+        CreateSpec::BlockDevice(axfs_ng_vfs::DeviceId::new(7, 0)),
     ] {
         let (filesystem, root) = fixture();
         let probe = lookup_during_staging(&filesystem, &root);
 
         let created = root
-            .create("created", kind, NodePermission::default(), 0, 0)
+            .create(
+                ValidatedName::parse("created").unwrap(),
+                kind,
+                CreateAttr::new(NodePermission::default(), 0, 0),
+            )
             .unwrap();
 
         probe.finish();
-        assert_eq!(created.node_type(), kind);
+        assert_eq!(created.node_type(), kind.node_type());
+        if let Some(device) = kind.device() {
+            assert_eq!(created.metadata().unwrap().rdev, device);
+        }
         assert_eq!(
             root.lookup(ValidatedName::parse("created").unwrap())
                 .unwrap()
@@ -104,7 +111,11 @@ fn symlink_and_hardlink_staging_release_namespace_rights() {
         .unwrap();
     let probe = lookup_during_staging(&filesystem, &root);
     let symlink = root
-        .create_symlink("symbolic", "witness", NodePermission::default(), 0, 0)
+        .create(
+            ValidatedName::parse("symbolic").unwrap(),
+            CreateSpec::Symlink { target: "witness" },
+            CreateAttr::new(NodePermission::default(), 0, 0),
+        )
         .unwrap();
     probe.finish();
     assert_eq!(symlink.node_type(), NodeType::Symlink);
@@ -119,14 +130,19 @@ fn symlink_and_hardlink_staging_release_namespace_rights() {
 
 #[test]
 fn unlink_and_rmdir_staging_release_both_namespace_scopes() {
-    for kind in [NodeType::RegularFile, NodeType::Directory] {
+    for kind in [CreateSpec::Regular, CreateSpec::Directory] {
         let (filesystem, root) = fixture();
         let victim = root
-            .create("victim", kind, NodePermission::default(), 0, 0)
+            .create(
+                ValidatedName::parse("victim").unwrap(),
+                kind,
+                CreateAttr::new(NodePermission::default(), 0, 0),
+            )
             .unwrap();
         let probe = lookup_during_staging(&filesystem, &root);
 
-        root.unlink("victim", kind == NodeType::Directory).unwrap();
+        root.unlink("victim", kind == CreateSpec::Directory)
+            .unwrap();
 
         probe.finish();
         assert_eq!(
@@ -246,7 +262,11 @@ fn create_file(root: &Inode, name: &str) -> DirEntry {
 }
 
 fn create_result(root: &Inode, name: &str) -> VfsResult<DirEntry> {
-    root.create(name, NodeType::RegularFile, NodePermission::default(), 0, 0)
+    root.create(
+        ValidatedName::parse(name).unwrap(),
+        CreateSpec::Regular,
+        CreateAttr::new(NodePermission::default(), 0, 0),
+    )
 }
 
 fn inode_number(inode: &Inode) -> InodeNumber {

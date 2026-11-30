@@ -7,7 +7,7 @@ use axfs_ng_vfs::{
     DeviceId, FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission,
     VfsResult, WritebackPolicy, XattrOps,
 };
-use rsext4::{DeviceNumber, Ext4Timestamp, FilePermissions, InodeFlags, InodeMetadataUpdate};
+use rsext4::{Ext4Timestamp, FilePermissions, InodeFlags, InodeMetadataUpdate};
 
 use super::{super::util::directory_entry_type_to_vfs, Inode, into_vfs_err};
 
@@ -50,11 +50,6 @@ impl NodeOps for Inode {
                 .transpose()
                 .map_err(into_vfs_err)?,
             owner: update.owner,
-            device_number: update
-                .rdev
-                .map(|device| DeviceNumber::new(device.major(), device.minor()))
-                .transpose()
-                .map_err(into_vfs_err)?,
             atime: update.atime.map(Self::timestamp).transpose()?,
             mtime: update.mtime.map(Self::timestamp).transpose()?,
             ..Default::default()

@@ -34,11 +34,9 @@ fn removed_retained_parent_cannot_publish_a_child_after_pressure() {
     let (filesystem, root) = fixture();
     let parent = root
         .create(
-            "parent",
-            NodeType::Directory,
-            NodePermission::default(),
-            0,
-            0,
+            ValidatedName::parse("parent").unwrap(),
+            CreateSpec::Directory,
+            CreateAttr::new(NodePermission::default(), 0, 0),
         )
         .unwrap();
     let parent: Arc<Inode> = parent.downcast().unwrap();
@@ -124,11 +122,9 @@ fn rename_retry_rejects_a_removed_retained_destination_directory() {
     let source = create_file(&root, "source");
     let destination = root
         .create(
-            "destination",
-            NodeType::Directory,
-            NodePermission::default(),
-            0,
-            0,
+            ValidatedName::parse("destination").unwrap(),
+            CreateSpec::Directory,
+            CreateAttr::new(NodePermission::default(), 0, 0),
         )
         .unwrap();
     filesystem.lock().staging = true;

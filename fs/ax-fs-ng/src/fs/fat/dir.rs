@@ -2,9 +2,9 @@ use alloc::{string::String, sync::Arc};
 use core::{any::Any, mem, ops::Deref, time::Duration};
 
 use axfs_ng_vfs::{
-    DeviceId, DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, FilesystemOps,
-    Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType, Reference,
-    RenameOptions, VfsError, VfsResult, WeakDirEntry,
+    CreateAttr, CreateSpec, DeviceId, DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor,
+    FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType,
+    Reference, RenameOptions, VfsError, VfsResult, WeakDirEntry,
 };
 
 use super::{
@@ -156,17 +156,16 @@ impl DirNodeOps for FatDirNode {
 
     fn create(
         &self,
-        name: &str,
-        node_type: NodeType,
-        _permission: NodePermission,
-        _uid: u32,
-        _gid: u32,
+        name: axfs_ng_vfs::path::ValidatedName<'_>,
+        spec: CreateSpec<'_>,
+        _attr: CreateAttr,
     ) -> VfsResult<DirEntry> {
+        let name = name.as_str();
         let mut fs = self.fs.lock();
         let dir = self.inner.borrow(&fs);
         let reference = Reference::new(self.this.upgrade(), name.to_ascii_lowercase());
-        match node_type {
-            NodeType::RegularFile => dir
+        match spec {
+            CreateSpec::Regular => dir
                 .create_file(name)
                 .map(|file| {
                     DirEntry::new_file(
@@ -176,7 +175,7 @@ impl DirNodeOps for FatDirNode {
                     )
                 })
                 .map_err(into_vfs_err),
-            NodeType::Directory => dir
+            CreateSpec::Directory => dir
                 .create_dir(name)
                 .map(|dir| {
                     DirEntry::new_dir(
@@ -185,19 +184,9 @@ impl DirNodeOps for FatDirNode {
                     )
                 })
                 .map_err(into_vfs_err),
+            CreateSpec::Symlink { .. } => Err(VfsError::OperationNotSupported),
             _ => Err(VfsError::InvalidInput),
         }
-    }
-
-    fn create_symlink(
-        &self,
-        _name: &str,
-        _target: &str,
-        _permission: NodePermission,
-        _uid: u32,
-        _gid: u32,
-    ) -> VfsResult<DirEntry> {
-        Err(VfsError::OperationNotSupported)
     }
 
     fn link(&self, _name: &str, _node: &DirEntry) -> VfsResult<DirEntry> {

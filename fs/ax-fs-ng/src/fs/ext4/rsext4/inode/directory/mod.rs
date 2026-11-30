@@ -3,10 +3,10 @@
 use alloc::{borrow::ToOwned, boxed::Box, sync::Arc};
 
 use axfs_ng_vfs::{
-    DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor as VfsDirectoryCursor,
-    DirectoryReadState, FileExtentMap as VfsFileExtentMap, FileExtentTarget as VfsFileExtentTarget,
-    FileNode, NodeOps, NodePermission, NodeType, Reference, RenameOptions as VfsRenameOptions,
-    VfsError, VfsResult, WeakDirEntry,
+    CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirNode, DirNodeOps,
+    DirectoryCursor as VfsDirectoryCursor, DirectoryReadState, FileExtentMap as VfsFileExtentMap,
+    FileExtentTarget as VfsFileExtentTarget, FileNode, NodeOps, Reference,
+    RenameOptions as VfsRenameOptions, VfsError, VfsResult, WeakDirEntry,
 };
 use rsext4::{
     DeviceNumber, FileName, FilePermissions, InodeFlags, MutationContext, SpecialInodeKind,
@@ -117,101 +117,69 @@ impl DirNodeOps for Inode {
 
     fn create(
         &self,
-        name: &str,
-        node_type: NodeType,
-        permission: NodePermission,
-        uid: u32,
-        gid: u32,
+        name: axfs_ng_vfs::path::ValidatedName<'_>,
+        spec: CreateSpec<'_>,
+        attr: CreateAttr,
     ) -> VfsResult<DirEntry> {
+        let name = name.as_str();
         let raw_name = FileName::new(name.as_bytes()).map_err(into_vfs_err)?;
-        let permissions = FilePermissions::new(permission.bits()).map_err(into_vfs_err)?;
-        let context = Self::mutation_context(uid, gid);
-        match node_type {
-            NodeType::Symlink => return Err(VfsError::InvalidInput),
-            NodeType::Unknown => return Err(VfsError::InvalidData),
-            _ => {}
-        }
+        let permissions = FilePermissions::new(attr.permission.bits()).map_err(into_vfs_err)?;
+        let context = Self::mutation_context(attr.uid, attr.gid);
+        let parent = self.number();
         let info = self
             .lifetime
             .mutate_namespace(NamespaceChange::Directory, |state| {
-                let info = match node_type {
-                    NodeType::RegularFile => state.ext4.create_regular_file(
-                        context,
-                        self.number(),
-                        raw_name,
-                        permissions,
-                    ),
-                    NodeType::Directory => {
-                        state
-                            .ext4
-                            .create_directory(context, self.number(), raw_name, permissions)
+                let fs = &mut state.ext4;
+                let info = match spec {
+                    CreateSpec::Regular => {
+                        fs.create_regular_file(context, parent, raw_name, permissions)
                     }
-                    NodeType::Symlink => return Err(rsext4::Ext4Error::invalid_input()),
-                    NodeType::CharacterDevice => state.ext4.create_special_inode(
+                    CreateSpec::Directory => {
+                        fs.create_directory(context, parent, raw_name, permissions)
+                    }
+                    CreateSpec::Symlink { target } => {
+                        fs.create_symlink(context, parent, raw_name, target.as_bytes())
+                    }
+                    CreateSpec::CharacterDevice(device) => fs.create_special_inode(
                         context,
-                        self.number(),
+                        parent,
                         raw_name,
                         permissions,
-                        SpecialInodeKind::CharacterDevice(DeviceNumber::ZERO),
+                        SpecialInodeKind::CharacterDevice(DeviceNumber::new(
+                            device.major(),
+                            device.minor(),
+                        )?),
                     ),
-                    NodeType::BlockDevice => state.ext4.create_special_inode(
+                    CreateSpec::BlockDevice(device) => fs.create_special_inode(
                         context,
-                        self.number(),
+                        parent,
                         raw_name,
                         permissions,
-                        SpecialInodeKind::BlockDevice(DeviceNumber::ZERO),
+                        SpecialInodeKind::BlockDevice(DeviceNumber::new(
+                            device.major(),
+                            device.minor(),
+                        )?),
                     ),
-                    NodeType::Fifo => state.ext4.create_special_inode(
+                    CreateSpec::Fifo => fs.create_special_inode(
                         context,
-                        self.number(),
+                        parent,
                         raw_name,
                         permissions,
                         SpecialInodeKind::Fifo,
                     ),
-                    NodeType::Socket => state.ext4.create_special_inode(
+                    CreateSpec::Socket => fs.create_special_inode(
                         context,
-                        self.number(),
+                        parent,
                         raw_name,
                         permissions,
                         SpecialInodeKind::Socket,
                     ),
-                    NodeType::Unknown => return Err(rsext4::Ext4Error::invalid_input()),
                 }?;
                 Ok(LocatedInode {
                     lifetime: state.retain_inode(self.fs(), info.number),
                     file_type: info.file_type(),
                 })
             })?;
-
-        let entry = self.create_entry(info, name);
-        self.finish_directory_change()?;
-        Ok(entry)
-    }
-
-    fn create_symlink(
-        &self,
-        name: &str,
-        target: &str,
-        _permission: NodePermission,
-        uid: u32,
-        gid: u32,
-    ) -> VfsResult<DirEntry> {
-        let raw_name = FileName::new(name.as_bytes()).map_err(into_vfs_err)?;
-        let info = self
-            .lifetime
-            .mutate_namespace(NamespaceChange::Directory, |state| {
-                let info = state.ext4.create_symlink(
-                    Self::mutation_context(uid, gid),
-                    self.number(),
-                    raw_name,
-                    target.as_bytes(),
-                )?;
-                Ok(LocatedInode {
-                    lifetime: state.retain_inode(self.fs(), info.number),
-                    file_type: info.file_type(),
-                })
-            })?;
-
         let entry = self.create_entry(info, name);
         self.finish_directory_change()?;
         Ok(entry)

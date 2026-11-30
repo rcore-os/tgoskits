@@ -3,8 +3,7 @@
 use core::{cell::Cell, sync::atomic::AtomicBool};
 
 use axfs_ng_vfs::{
-    CachedWriteGuard, FileRangeOperation, Location, Mountpoint, NodePermission, NodeType,
-    PreallocationMode,
+    CachedWriteGuard, FileRangeOperation, Location, Mountpoint, NodePermission, PreallocationMode,
 };
 
 use super::*;
@@ -332,10 +331,8 @@ fn cache_on_filesystem(mut filesystem: Ext4Filesystem) -> (Arc<Ext4Filesystem>, 
         .unwrap()
         .create(
             "input",
-            NodeType::RegularFile,
-            NodePermission::default(),
-            0,
-            0,
+            CreateSpec::Regular,
+            CreateAttr::new(NodePermission::default(), 0, 0),
         )
         .unwrap();
     entry.as_file().unwrap().write_at(b"start", 0).unwrap();

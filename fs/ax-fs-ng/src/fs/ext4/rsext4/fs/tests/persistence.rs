@@ -2,7 +2,7 @@
 
 use core::time::Duration;
 
-use axfs_ng_vfs::{Location, MetadataUpdate, Mountpoint, NodePermission, NodeType};
+use axfs_ng_vfs::{Location, MetadataUpdate, Mountpoint, NodePermission};
 
 use super::*;
 use crate::file::{File, FileBackend, FileFlags};
@@ -14,10 +14,8 @@ fn metadata_owner_and_times_remain_durable_after_explicit_sync() {
     let file = root
         .create(
             "input",
-            NodeType::RegularFile,
-            NodePermission::default(),
-            0,
-            0,
+            CreateSpec::Regular,
+            CreateAttr::new(NodePermission::default(), 0, 0),
         )
         .unwrap();
     filesystem.sync_to_disk().unwrap();
@@ -52,10 +50,8 @@ fn read_close_changes_atime_without_forcing_a_filesystem_commit() {
     let entry = root
         .create(
             "input",
-            NodeType::RegularFile,
-            NodePermission::default(),
-            0,
-            0,
+            CreateSpec::Regular,
+            CreateAttr::new(NodePermission::default(), 0, 0),
         )
         .unwrap();
     entry

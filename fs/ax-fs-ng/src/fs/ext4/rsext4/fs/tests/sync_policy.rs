@@ -1,8 +1,8 @@
 //! Persistence policies exercise real VFS operations and real ext4 barriers.
 
 use axfs_ng_vfs::{
-    FileRangeOperation, Location, MetadataUpdate, Mountpoint, NodePermission, NodeType,
-    PreallocationMode, WritebackPolicy,
+    FileRangeOperation, Location, MetadataUpdate, Mountpoint, NodePermission, PreallocationMode,
+    WritebackPolicy,
 };
 use rsext4::{InodeFlags, InodeMetadataUpdate};
 
@@ -23,7 +23,11 @@ fn ordinary_namespace_and_metadata_changes_do_not_force_a_commit() {
     root.rename("linked", &root, "renamed").unwrap();
     root.unlink("renamed", false).unwrap();
     let symlink = root
-        .create_symlink("symbolic", "original", NodePermission::default(), 0, 0)
+        .create(
+            "symbolic",
+            CreateSpec::Symlink { target: "original" },
+            CreateAttr::new(NodePermission::default(), 0, 0),
+        )
         .unwrap();
     assert_eq!(flushes.load(Ordering::Relaxed), before);
     assert_eq!(file.metadata().unwrap().mode.bits(), 0o640);
@@ -197,8 +201,12 @@ pub(super) fn background_mount() -> (Arc<Ext4Filesystem>, Location, Arc<AtomicUs
 }
 
 fn create_file(root: &Location, name: &str) -> Location {
-    root.create(name, NodeType::RegularFile, NodePermission::default(), 0, 0)
-        .unwrap()
+    root.create(
+        name,
+        CreateSpec::Regular,
+        CreateAttr::new(NodePermission::default(), 0, 0),
+    )
+    .unwrap()
 }
 
 fn set_inode_flags(filesystem: &Ext4Filesystem, location: &Location, flags: InodeFlags) {

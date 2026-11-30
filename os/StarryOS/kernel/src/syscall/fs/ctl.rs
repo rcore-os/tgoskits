@@ -13,7 +13,7 @@ use core::{
 use ax_fs_ng::vfs::{FsContext, current_fs_context, sync_all_cached_files};
 use ax_runtime::hal::time::wall_time;
 use axfs_ng_vfs::{
-    DeviceId, DirectoryCursor, FileExtentTarget, MetadataUpdate, NodePermission, NodeType,
+    CreateAttr, CreateSpec, DeviceId, DirectoryCursor, FileExtentTarget, MetadataUpdate, NodePermission, NodeType,
     RenameOptions, VfsError, path::Path,
 };
 use linux_raw_sys::{
@@ -402,51 +402,33 @@ pub fn sys_mknodat(
     // apply umask like mkdir
     perm &= !thread.proc_data.umask();
 
-    // Linux mknod semantics: S_IFDIR → EPERM, unknown type bits → EINVAL.
-    let node_type = match ftype {
-        0 | S_IFREG => NodeType::RegularFile,
-        S_IFCHR => NodeType::CharacterDevice,
-        S_IFBLK => NodeType::BlockDevice,
-        S_IFIFO => NodeType::Fifo,
-        S_IFSOCK => NodeType::Socket,
+    let device = DeviceId(u64::from(dev as u32));
+    let spec = match ftype {
+        0 | S_IFREG => CreateSpec::Regular,
+        S_IFCHR => CreateSpec::CharacterDevice(device),
+        S_IFBLK => CreateSpec::BlockDevice(device),
+        S_IFIFO => CreateSpec::Fifo,
+        S_IFSOCK => CreateSpec::Socket,
         S_IFDIR => return Err(StarryError::OperationNotPermitted),
         _ => return Err(StarryError::InvalidInput),
     };
 
     let cred = thread.cred();
-    let is_whiteout = node_type == NodeType::CharacterDevice && dev == 0;
-    if node_type.is_device() && !is_whiteout && !cred.has_cap_mknod() {
+    let is_whiteout = spec == CreateSpec::CharacterDevice(DeviceId::default());
+    if spec.device().is_some() && !is_whiteout && !cred.has_cap_mknod() {
         return Err(StarryError::OperationNotPermitted);
     }
-    let uid = cred.fsuid;
-    let gid = cred.fsgid;
+    let attr = CreateAttr::new(NodePermission::from_bits_truncate(perm as u16), cred.fsuid, cred.fsgid);
     let mutation_cred = mutation_credentials(&cred);
     let resolve_dirfd = if path.starts_with('/') {
         AT_FDCWD
     } else {
         dirfd
     };
-    let res = with_fs(resolve_dirfd, |fs| {
-        let loc = fs.create_node(
-            Path::new(&path),
-            node_type,
-            NodePermission::from_bits_truncate(perm as u16),
-            uid,
-            gid,
-            &mutation_cred,
-        )?;
-
-        // If device node, set rdev via update_metadata
-        if matches!(node_type, NodeType::CharacterDevice | NodeType::BlockDevice) {
-            loc.update_metadata(MetadataUpdate {
-                rdev: Some(DeviceId(dev)),
-                ..Default::default()
-            })?;
-        }
-
+    with_fs(resolve_dirfd, |fs| {
+        fs.create_node(Path::new(&path), spec, attr, &mutation_cred)?;
         Ok(0)
-    })?;
-    Ok(res)
+    })
 }
 
 // Directory buffer for getdents64 syscall.

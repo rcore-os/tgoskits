@@ -9,7 +9,7 @@ use core::{
 
 use super::{DirEntry, FileExtentMap, FileExtentTarget};
 use crate::{
-    Mountpoint, NodeOps, NodePermission, NodeType, RawSpinLock, VfsError, VfsResult,
+    DeviceId, Mountpoint, NodeOps, NodePermission, NodeType, RawSpinLock, VfsError, VfsResult,
     path::{DOT, DOTDOT, ValidatedName},
 };
 
@@ -162,6 +162,57 @@ impl Default for RenameOptions {
     }
 }
 
+/// Parameters that must be supplied when the directory entry is created.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CreateSpec<'a> {
+    Regular,
+    Directory,
+    Symlink { target: &'a str },
+    Fifo,
+    Socket,
+    CharacterDevice(DeviceId),
+    BlockDevice(DeviceId),
+}
+
+impl CreateSpec<'_> {
+    pub const fn node_type(self) -> NodeType {
+        match self {
+            Self::Regular => NodeType::RegularFile,
+            Self::Directory => NodeType::Directory,
+            Self::Symlink { .. } => NodeType::Symlink,
+            Self::Fifo => NodeType::Fifo,
+            Self::Socket => NodeType::Socket,
+            Self::CharacterDevice(_) => NodeType::CharacterDevice,
+            Self::BlockDevice(_) => NodeType::BlockDevice,
+        }
+    }
+
+    pub const fn device(self) -> Option<DeviceId> {
+        match self {
+            Self::CharacterDevice(device) | Self::BlockDevice(device) => Some(device),
+            _ => None,
+        }
+    }
+}
+
+/// Initial DAC attributes associated with a new inode.
+#[derive(Clone, Copy, Debug)]
+pub struct CreateAttr {
+    pub permission: NodePermission,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+impl CreateAttr {
+    pub const fn new(permission: NodePermission, uid: u32, gid: u32) -> Self {
+        Self {
+            permission,
+            uid,
+            gid,
+        }
+    }
+}
+
 pub trait DirNodeOps: NodeOps {
     /// Queries allocated mappings for a filesystem-backed directory inode.
     fn map_extents(
@@ -254,26 +305,12 @@ pub trait DirNodeOps: NodeOps {
         Ok(has_children)
     }
 
-    /// Creates a directory entry.
+    /// Creates and publishes an inode with its initial owner, mode and contents.
     fn create(
         &self,
-        name: &str,
-        node_type: NodeType,
-        permission: NodePermission,
-        uid: u32,
-        gid: u32,
-    ) -> VfsResult<DirEntry>;
-
-    /// Atomically creates a symbolic link with its final target.
-    ///
-    /// Implementations must not publish an empty link before storing `target`.
-    fn create_symlink(
-        &self,
-        name: &str,
-        target: &str,
-        permission: NodePermission,
-        uid: u32,
-        gid: u32,
+        name: ValidatedName<'_>,
+        spec: CreateSpec<'_>,
+        attr: CreateAttr,
     ) -> VfsResult<DirEntry>;
 
     /// Creates a link to a node.
@@ -305,6 +342,23 @@ pub trait DirNodeOps: NodeOps {
     ) -> VfsResult<()>;
 }
 
+/// Inodes that may be created by an open operation.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum OpenCreateKind {
+    #[default]
+    Regular,
+    Socket,
+}
+
+impl From<OpenCreateKind> for CreateSpec<'static> {
+    fn from(kind: OpenCreateKind) -> Self {
+        match kind {
+            OpenCreateKind::Regular => Self::Regular,
+            OpenCreateKind::Socket => Self::Socket,
+        }
+    }
+}
+
 /// Options for opening (or creating) a directory entry.
 ///
 /// See [`DirNode::open_file`] for more details.
@@ -312,7 +366,7 @@ pub trait DirNodeOps: NodeOps {
 pub struct OpenOptions {
     pub create: bool,
     pub create_new: bool,
-    pub node_type: NodeType,
+    pub create_kind: OpenCreateKind,
     pub permission: NodePermission,
     pub user: Option<(u32, u32)>, // (uid, gid)
 }
@@ -322,7 +376,7 @@ impl Default for OpenOptions {
         Self {
             create: false,
             create_new: false,
-            node_type: NodeType::RegularFile,
+            create_kind: OpenCreateKind::Regular,
             permission: NodePermission::default(),
             user: None,
         }
@@ -448,53 +502,19 @@ impl DirNode {
         self.ops.has_children()
     }
 
-    fn create_entry(
-        &self,
-        name: &str,
-        node_type: NodeType,
-        permission: NodePermission,
-        uid: u32,
-        gid: u32,
-    ) -> VfsResult<DirEntry> {
-        if node_type == NodeType::Symlink {
-            return Err(VfsError::InvalidInput);
-        }
-        let entry = self
-            .ops
-            .create(name, node_type, permission, uid, gid)
-            .inspect_err(|_| self.invalidate_missing_entries())?;
-        drop(self.insert_cache(name.to_owned(), entry.clone()));
-        Ok(entry)
-    }
-
-    /// Creates a directory entry.
+    /// Creates a directory entry with all of its inode-specific information.
     pub fn create(
         &self,
         name: &str,
-        node_type: NodeType,
-        permission: NodePermission,
-        uid: u32,
-        gid: u32,
+        spec: CreateSpec<'_>,
+        attr: CreateAttr,
     ) -> VfsResult<DirEntry> {
-        ValidatedName::parse(name)?;
-        self.create_entry(name, node_type, permission, uid, gid)
-    }
-
-    /// Atomically creates a symbolic link with its final target.
-    pub fn create_symlink(
-        &self,
-        name: &str,
-        target: &str,
-        permission: NodePermission,
-        uid: u32,
-        gid: u32,
-    ) -> VfsResult<DirEntry> {
-        ValidatedName::parse(name)?;
+        let name = ValidatedName::parse(name)?;
         let entry = self
             .ops
-            .create_symlink(name, target, permission, uid, gid)
+            .create(name, spec, attr)
             .inspect_err(|_| self.invalidate_missing_entries())?;
-        drop(self.insert_cache(name.to_owned(), entry.clone()));
+        drop(self.insert_cache(name.as_str().to_owned(), entry.clone()));
         Ok(entry)
     }
 
@@ -648,7 +668,11 @@ impl DirNode {
             Err(err) => return Err(err),
         }
         let (uid, gid) = options.user.unwrap_or((0, 0));
-        let entry = match self.create_entry(name, options.node_type, options.permission, uid, gid) {
+        let entry = match self.create(
+            name,
+            options.create_kind.into(),
+            CreateAttr::new(options.permission, uid, gid),
+        ) {
             Ok(entry) => (entry, true),
             Err(VfsError::AlreadyExists) if !options.create_new => {
                 (self.lookup_and_cache(validated)?, false)

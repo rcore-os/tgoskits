@@ -3,6 +3,7 @@ use core::{any::Any, fmt};
 
 use ax_cgroup::{CgroupError, CgroupNode, CgroupPin};
 use axfs_ng_vfs::{
+    CreateAttr, CreateSpec,
     DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, FileNode, Filesystem,
     FilesystemMountLease,
     FilesystemOps, Location, Metadata, MetadataUpdate, NodeOps, NodePermission, NodeType,
@@ -275,16 +276,15 @@ impl DirNodeOps for CgroupDir {
 
     fn create(
         &self,
-        name: &str,
-        node_type: NodeType,
-        _permission: NodePermission,
-        _uid: u32,
-        _gid: u32,
+        name: axfs_ng_vfs::path::ValidatedName<'_>,
+        spec: CreateSpec<'_>,
+        _attr: CreateAttr,
     ) -> VfsResult<DirEntry> {
+        let name = name.as_str();
         if crate::cgroup::is_interface_file_name(name) {
             return Err(VfsError::AlreadyExists);
         }
-        if node_type != NodeType::Directory {
+        if spec != CreateSpec::Directory {
             return Err(VfsError::OperationNotPermitted);
         }
 
@@ -293,17 +293,6 @@ impl DirNodeOps for CgroupDir {
             .create_child(name)
             .map_err(cgroup_error_to_vfs_error)?;
         Ok(self.child_dir_entry(name, child))
-    }
-
-    fn create_symlink(
-        &self,
-        _name: &str,
-        _target: &str,
-        _permission: NodePermission,
-        _uid: u32,
-        _gid: u32,
-    ) -> VfsResult<DirEntry> {
-        Err(VfsError::OperationNotPermitted)
     }
 
     fn link(&self, _name: &str, _node: &DirEntry) -> VfsResult<DirEntry> {

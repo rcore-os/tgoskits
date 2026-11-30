@@ -15,10 +15,10 @@ use core::{
 };
 
 use axfs_ng_vfs::{
-    DeviceId, DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, FileNode, FileNodeOps,
-    FileRangeOperation, Filesystem, FilesystemMountLease, FilesystemOps, Metadata, MetadataUpdate,
-    NodeFlags, NodeOps, NodePermission, NodeType, PreallocationMode, Reference, RenameOptions,
-    StatFs, TypeMap, VfsError, VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
+    CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, FileNode,
+    FileNodeOps, FileRangeOperation, Filesystem, FilesystemMountLease, FilesystemOps, Metadata,
+    MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType, PreallocationMode, Reference,
+    RenameOptions, StatFs, TypeMap, VfsError, VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
 };
 use hashbrown::HashMap;
 use slab::Slab;
@@ -188,10 +188,8 @@ impl MemoryFs {
         let root_ino = Inode::new(
             &handle,
             None,
-            NodeType::Directory,
-            NodePermission::from_bits_truncate(0o755),
-            0,
-            0,
+            CreateSpec::Directory,
+            CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0),
             0,
         )
         .expect("an empty filesystem has quota for its root inode");
@@ -257,7 +255,13 @@ impl MemoryFs {
         uid: u32,
         gid: u32,
     ) -> VfsResult<DirEntry> {
-        let inode = Inode::new(self, None, NodeType::RegularFile, perm, uid, gid, 0)?;
+        let inode = Inode::new(
+            self,
+            None,
+            CreateSpec::Regular,
+            CreateAttr::new(perm, uid, gid),
+            0,
+        )?;
         Ok(DirEntry::new_file(
             FileNode::new(MemoryNode::new(self.clone(), inode, None)),
             NodeType::RegularFile,
@@ -403,30 +407,29 @@ impl Inode {
     pub fn new(
         fs: &Arc<MemoryFs>,
         parent: Option<u64>,
-        node_type: NodeType,
-        permission: NodePermission,
-        uid: u32,
-        gid: u32,
+        spec: CreateSpec<'_>,
+        attr: CreateAttr,
         dir_entries_subclass: u32,
     ) -> VfsResult<Arc<Inode>> {
         fs.reserve_inode()?;
         let mut inodes = fs.inodes.lock_irqsave();
         let entry = inodes.vacant_entry();
         let ino = entry.key() as u64 + 1;
+        let node_type = spec.node_type();
         let metadata = Metadata {
             device: 0,
             inode: ino,
             nlink: 0,
-            mode: permission,
+            mode: attr.permission,
             node_type,
-            uid,
-            gid,
+            uid: attr.uid,
+            gid: attr.gid,
             size: 0,
             // Linux's tmpfs reports PAGE_SIZE so userspace sees a nonzero
             // st_blksize; several libcs rely on this being > 0.
             block_size: 4096,
             blocks: 0,
-            rdev: DeviceId::default(),
+            rdev: spec.device().unwrap_or_default(),
             atime: Duration::default(),
             mtime: Duration::default(),
             ctime: Duration::default(),
@@ -611,6 +614,62 @@ impl MemoryNode {
         })
     }
 
+    fn create_symlink(&self, name: &str, target: &str, attr: CreateAttr) -> VfsResult<DirEntry> {
+        let target = target.to_owned();
+        let target_len = target.len() as u64;
+        let dir = self.inode.as_dir()?;
+        {
+            let entries = dir.entries.lock_irqsave();
+            if entries.contains_key(name) {
+                return Err(VfsError::AlreadyExists);
+            }
+        }
+        let inode = Inode::new(
+            &self.fs,
+            Some(self.inode.ino),
+            CreateSpec::Symlink { target: &target },
+            attr,
+            TMPFS_NESTED_DIR_ENTRIES_SUBCLASS,
+        )?;
+        if let Err(error) = self.fs.resize_usage(0, target_len) {
+            release_inode(&self.fs, &inode, 0);
+            return Err(error);
+        }
+        let NodeContent::File(file) = &inode.content else {
+            self.fs
+                .used_bytes
+                .fetch_sub(target_len, AtomicOrdering::AcqRel);
+            drop(self.fs.inodes.lock_irqsave().remove(inode.ino as usize - 1));
+            return Err(VfsError::InvalidData);
+        };
+        file.length.store(target_len, AtomicOrdering::Release);
+        // The symlink payload uses a sleepable mutex. Initialize it before taking the
+        // IRQ-safe directory lock so no blocking lock is acquired in atomic context.
+        *file.symlink.lock() = Some(target);
+
+        let entry = DirEntry::new_file(
+            FileNode::new(MemoryNode::new(self.fs.clone(), inode.clone(), None)),
+            NodeType::Symlink,
+            Reference::new(
+                self.this.as_ref().and_then(WeakDirEntry::upgrade),
+                name.to_owned(),
+            ),
+        );
+        let mut entries = dir.entries.lock_irqsave();
+        if entries.contains_key(name) {
+            drop(entries);
+            drop(entry);
+            release_inode(&self.fs, &inode, 0);
+            return Err(VfsError::AlreadyExists);
+        }
+        let cookie = dir.next_cookie.fetch_add(1, AtomicOrdering::Relaxed);
+        entries.insert(
+            name.into(),
+            InodeRef::new(self.fs.clone(), inode.ino, NodeType::Symlink, cookie),
+        );
+        Ok(entry)
+    }
+
     fn clear_dir_entries(inode: &Inode) {
         // Do this from unlink/rename paths while still in normal syscall
         // context. MemoryNode::drop may run during task cleanup, where a
@@ -651,9 +710,6 @@ impl NodeOps for MemoryNode {
         if let Some((uid, gid)) = update.owner {
             metadata.uid = uid;
             metadata.gid = gid;
-        }
-        if let Some(rdev) = update.rdev {
-            metadata.rdev = rdev;
         }
         if let Some(atime) = update.atime {
             metadata.atime = atime;
@@ -796,15 +852,15 @@ impl DirNodeOps for MemoryNode {
 
     fn create(
         &self,
-        name: &str,
-        node_type: NodeType,
-        permission: NodePermission,
-        uid: u32,
-        gid: u32,
+        name: axfs_ng_vfs::path::ValidatedName<'_>,
+        spec: CreateSpec<'_>,
+        attr: CreateAttr,
     ) -> VfsResult<DirEntry> {
-        if node_type == NodeType::Symlink {
-            return Err(VfsError::InvalidInput);
+        let name = name.as_str();
+        if let CreateSpec::Symlink { target } = spec {
+            return self.create_symlink(name, target, attr);
         }
+        let node_type = spec.node_type();
         let dir = self.inode.as_dir()?;
         let mut entries = dir.entries.lock_irqsave();
 
@@ -814,10 +870,8 @@ impl DirNodeOps for MemoryNode {
         let inode = Inode::new(
             &self.fs,
             Some(self.inode.ino),
-            node_type,
-            permission,
-            uid,
-            gid,
+            spec,
+            attr,
             TMPFS_NESTED_DIR_ENTRIES_SUBCLASS,
         )?;
         let cookie = dir.next_cookie.fetch_add(1, AtomicOrdering::Relaxed);
@@ -826,71 +880,6 @@ impl DirNodeOps for MemoryNode {
             InodeRef::new(self.fs.clone(), inode.ino, node_type, cookie),
         );
         self.new_entry(name, node_type, inode)
-    }
-
-    fn create_symlink(
-        &self,
-        name: &str,
-        target: &str,
-        permission: NodePermission,
-        uid: u32,
-        gid: u32,
-    ) -> VfsResult<DirEntry> {
-        let target = target.to_owned();
-        let target_len = target.len() as u64;
-        let dir = self.inode.as_dir()?;
-        {
-            let entries = dir.entries.lock_irqsave();
-            if entries.contains_key(name) {
-                return Err(VfsError::AlreadyExists);
-            }
-        }
-        let inode = Inode::new(
-            &self.fs,
-            Some(self.inode.ino),
-            NodeType::Symlink,
-            permission,
-            uid,
-            gid,
-            TMPFS_NESTED_DIR_ENTRIES_SUBCLASS,
-        )?;
-        if let Err(error) = self.fs.resize_usage(0, target_len) {
-            release_inode(&self.fs, &inode, 0);
-            return Err(error);
-        }
-        let NodeContent::File(file) = &inode.content else {
-            self.fs
-                .used_bytes
-                .fetch_sub(target_len, AtomicOrdering::AcqRel);
-            drop(self.fs.inodes.lock_irqsave().remove(inode.ino as usize - 1));
-            return Err(VfsError::InvalidData);
-        };
-        file.length.store(target_len, AtomicOrdering::Release);
-        // The symlink payload uses a sleepable mutex. Initialize it before taking the
-        // IRQ-safe directory lock so no blocking lock is acquired in atomic context.
-        *file.symlink.lock() = Some(target);
-
-        let entry = DirEntry::new_file(
-            FileNode::new(MemoryNode::new(self.fs.clone(), inode.clone(), None)),
-            NodeType::Symlink,
-            Reference::new(
-                self.this.as_ref().and_then(WeakDirEntry::upgrade),
-                name.to_owned(),
-            ),
-        );
-        let mut entries = dir.entries.lock_irqsave();
-        if entries.contains_key(name) {
-            drop(entries);
-            drop(entry);
-            release_inode(&self.fs, &inode, 0);
-            return Err(VfsError::AlreadyExists);
-        }
-        let cookie = dir.next_cookie.fetch_add(1, AtomicOrdering::Relaxed);
-        entries.insert(
-            name.into(),
-            InodeRef::new(self.fs.clone(), inode.ino, NodeType::Symlink, cookie),
-        );
-        Ok(entry)
     }
 
     fn link(&self, name: &str, target: &DirEntry) -> VfsResult<DirEntry> {
@@ -1001,12 +990,10 @@ fn failed_symlink_capacity_reservation_does_not_publish_name_for_test() -> bool 
 
     let capacity_failure_is_atomic =
         matches!(
-            directory.create_symlink(
+            directory.create(
                 "link",
-                "four",
-                NodePermission::from_bits_truncate(0o777),
-                1000,
-                1001,
+                CreateSpec::Symlink { target: "four" },
+                CreateAttr::new(NodePermission::from_bits_truncate(0o777), 1000, 1001)
             ),
             Err(VfsError::StorageFull)
         ) && matches!(directory.lookup("link"), Err(VfsError::NotFound));
@@ -1017,12 +1004,10 @@ fn failed_symlink_capacity_reservation_does_not_publish_name_for_test() -> bool 
         return false;
     };
     let successful_create_is_readable = directory
-        .create_symlink(
+        .create(
             "link",
-            "target",
-            NodePermission::from_bits_truncate(0o777),
-            1000,
-            1001,
+            CreateSpec::Symlink { target: "target" },
+            CreateAttr::new(NodePermission::from_bits_truncate(0o777), 1000, 1001),
         )
         .and_then(|entry| entry.read_link())
         .is_ok_and(|target| target == "target");

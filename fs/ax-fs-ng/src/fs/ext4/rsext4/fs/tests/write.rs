@@ -141,10 +141,8 @@ fn failed_external_progress_discards_the_completed_mapping_owner() {
     let entry = root
         .create(
             "input",
-            axfs_ng_vfs::NodeType::RegularFile,
-            axfs_ng_vfs::NodePermission::default(),
-            0,
-            0,
+            CreateSpec::Regular,
+            CreateAttr::new(axfs_ng_vfs::NodePermission::default(), 0, 0),
         )
         .unwrap();
     let input: Arc<Inode> = entry.entry().downcast().unwrap();

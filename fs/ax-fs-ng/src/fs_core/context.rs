@@ -12,8 +12,9 @@ use ax_lazyinit::OnceLock;
 #[cfg(feature = "vfs")]
 use axfs_ng_vfs::MountNamespace;
 use axfs_ng_vfs::{
-    DirectoryCursor, DirectoryReadState, Location, Metadata, MutationCredentials, NodePermission,
-    NodeType, PinnedLocation, RenameOptions, VfsError, VfsResult,
+    CreateAttr, CreateSpec, DirectoryCursor, DirectoryReadState, Location, Metadata,
+    MutationCredentials, NodePermission, NodeType, PinnedLocation, RenameOptions, VfsError,
+    VfsResult,
     path::{Component, Components, Path, PathBuf},
 };
 
@@ -1166,16 +1167,12 @@ impl FsContext {
         if path.as_str().is_empty() {
             return Err(VfsError::NotFound);
         }
-        let (dir, name, searched) = self.resolve_parent_with_search_checked(path, |directory| {
-            self.check_search_path(directory, self.permission_root.as_deref(), credentials)
-        })?;
-        match dir.lookup_no_follow(&name) {
-            Ok(_) => return Err(VfsError::AlreadyExists),
-            Err(VfsError::NotFound) => {}
-            Err(error) => return Err(error),
-        }
-        self.check_mutation_parent_with_search(&dir, &searched, credentials)?;
-        dir.create(&name, NodeType::Directory, mode, uid, gid)
+        self.create_node(
+            path,
+            CreateSpec::Directory,
+            CreateAttr::new(mode, uid, gid),
+            credentials,
+        )
     }
 
     /// Creates a new hard link on the filesystem.
@@ -1299,27 +1296,22 @@ impl FsContext {
         gid: u32,
         credentials: &MutationCredentials<'_>,
     ) -> VfsResult<Location> {
-        let (dir, name, searched) =
-            self.resolve_parent_with_search_checked(link_path.as_ref(), |directory| {
-                self.check_search_path(directory, self.permission_root.as_deref(), credentials)
-            })?;
-        match dir.lookup_no_follow(&name) {
-            Ok(_) => return Err(VfsError::AlreadyExists),
-            Err(VfsError::NotFound) => {}
-            Err(error) => return Err(error),
-        }
-        self.check_mutation_parent_with_search(&dir, &searched, credentials)?;
-        dir.create_symlink(&name, target.as_ref(), NodePermission::default(), uid, gid)
+        self.create_node(
+            link_path,
+            CreateSpec::Symlink {
+                target: target.as_ref(),
+            },
+            CreateAttr::new(NodePermission::default(), uid, gid),
+            credentials,
+        )
     }
 
-    /// Create a non-directory node after applying parent-directory DAC.
+    /// Creates a node after checking the parent directory permissions.
     pub fn create_node(
         &self,
         path: impl AsRef<Path>,
-        node_type: NodeType,
-        permission: NodePermission,
-        uid: u32,
-        gid: u32,
+        spec: CreateSpec<'_>,
+        attr: CreateAttr,
         credentials: &MutationCredentials<'_>,
     ) -> VfsResult<Location> {
         let (dir, name, searched) =
@@ -1332,7 +1324,7 @@ impl FsContext {
             Err(error) => return Err(error),
         }
         self.check_mutation_parent_with_search(&dir, &searched, credentials)?;
-        dir.create(&name, node_type, permission, uid, gid)
+        dir.create(&name, spec, attr)
     }
 
     /// Returns the canonical, absolute form of a path.

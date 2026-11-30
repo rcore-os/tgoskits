@@ -18,11 +18,11 @@ use hashbrown::HashMap;
 use inherit_methods_macro::inherit_methods;
 
 use crate::{
-    DeviceId, DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, DirectoryReadState,
-    Filesystem, FilesystemMountLease, FilesystemMountState, FilesystemOps, Metadata,
-    MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType, OpenOptions, RawSpinLock,
-    RawSpinLockGuard, Reference, ReferenceKey, RenameOptions, TypeMap, VfsDomain, VfsError,
-    VfsResult, WeakDirEntry, XattrSetMode,
+    CreateAttr, CreateSpec, DeviceId, DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor,
+    DirectoryReadState, Filesystem, FilesystemMountLease, FilesystemMountState, FilesystemOps,
+    Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType, OpenOptions,
+    RawSpinLock, RawSpinLockGuard, Reference, ReferenceKey, RenameOptions, TypeMap, VfsDomain,
+    VfsError, VfsResult, WeakDirEntry, XattrSetMode,
     path::{DOT, DOTDOT, PathBuf, ValidatedName},
 };
 
@@ -139,22 +139,9 @@ impl DirNodeOps for SyntheticMountDir {
 
     fn create(
         &self,
-        _name: &str,
-        _node_type: NodeType,
-        _permission: NodePermission,
-        _uid: u32,
-        _gid: u32,
-    ) -> VfsResult<DirEntry> {
-        Err(VfsError::ReadOnlyFilesystem)
-    }
-
-    fn create_symlink(
-        &self,
-        _name: &str,
-        _target: &str,
-        _permission: NodePermission,
-        _uid: u32,
-        _gid: u32,
+        _name: ValidatedName<'_>,
+        _spec: CreateSpec<'_>,
+        _attr: CreateAttr,
     ) -> VfsResult<DirEntry> {
         Err(VfsError::ReadOnlyFilesystem)
     }
@@ -1111,39 +1098,11 @@ impl Location {
         })
     }
 
-    pub fn create(
-        &self,
-        name: &str,
-        node_type: NodeType,
-        permission: NodePermission,
-        uid: u32,
-        gid: u32,
-    ) -> VfsResult<Self> {
+    pub fn create(&self, name: &str, spec: CreateSpec<'_>, attr: CreateAttr) -> VfsResult<Self> {
         if self.is_readonly() {
             return Err(VfsError::ReadOnlyFilesystem);
         }
-        let entry = self
-            .entry
-            .as_dir()?
-            .create(name, node_type, permission, uid, gid)?;
-        Ok(self.wrap(entry))
-    }
-
-    pub fn create_symlink(
-        &self,
-        name: &str,
-        target: &str,
-        permission: NodePermission,
-        uid: u32,
-        gid: u32,
-    ) -> VfsResult<Self> {
-        if self.is_readonly() {
-            return Err(VfsError::ReadOnlyFilesystem);
-        }
-        let entry = self
-            .entry
-            .as_dir()?
-            .create_symlink(name, target, permission, uid, gid)?;
+        let entry = self.entry.as_dir()?.create(name, spec, attr)?;
         Ok(self.wrap(entry))
     }
 
@@ -1512,7 +1471,6 @@ mod tests {
     struct ContextCheckingFs(Arc<VfsDomain>);
     struct MockNode;
     struct SymlinkDir {
-        generic_create_calls: Arc<AtomicUsize>,
         symlink_create_calls: Arc<AtomicUsize>,
     }
     struct SymlinkFile {
@@ -1630,21 +1588,9 @@ mod tests {
         }
         fn create(
             &self,
-            _name: &str,
-            _node_type: NodeType,
-            _permission: NodePermission,
-            _uid: u32,
-            _gid: u32,
-        ) -> VfsResult<DirEntry> {
-            Err(VfsError::ReadOnlyFilesystem)
-        }
-        fn create_symlink(
-            &self,
-            _name: &str,
-            _target: &str,
-            _permission: NodePermission,
-            _uid: u32,
-            _gid: u32,
+            _name: ValidatedName<'_>,
+            _spec: CreateSpec<'_>,
+            _attr: CreateAttr,
         ) -> VfsResult<DirEntry> {
             Err(VfsError::ReadOnlyFilesystem)
         }
@@ -1706,22 +1652,9 @@ mod tests {
 
         fn create(
             &self,
-            _name: &str,
-            _node_type: NodeType,
-            _permission: NodePermission,
-            _uid: u32,
-            _gid: u32,
-        ) -> VfsResult<DirEntry> {
-            Err(VfsError::ReadOnlyFilesystem)
-        }
-
-        fn create_symlink(
-            &self,
-            _name: &str,
-            _target: &str,
-            _permission: NodePermission,
-            _uid: u32,
-            _gid: u32,
+            _name: ValidatedName<'_>,
+            _spec: CreateSpec<'_>,
+            _attr: CreateAttr,
         ) -> VfsResult<DirEntry> {
             Err(VfsError::ReadOnlyFilesystem)
         }
@@ -1786,31 +1719,20 @@ mod tests {
 
         fn create(
             &self,
-            _name: &str,
-            _node_type: NodeType,
-            _permission: NodePermission,
-            _uid: u32,
-            _gid: u32,
+            name: ValidatedName<'_>,
+            spec: CreateSpec<'_>,
+            _attr: CreateAttr,
         ) -> VfsResult<DirEntry> {
-            self.generic_create_calls.fetch_add(1, Ordering::Relaxed);
-            Err(VfsError::InvalidInput)
-        }
-
-        fn create_symlink(
-            &self,
-            name: &str,
-            target: &str,
-            _permission: NodePermission,
-            _uid: u32,
-            _gid: u32,
-        ) -> VfsResult<DirEntry> {
+            let CreateSpec::Symlink { target } = spec else {
+                return Err(VfsError::InvalidInput);
+            };
             self.symlink_create_calls.fetch_add(1, Ordering::Relaxed);
             Ok(DirEntry::new_file(
                 FileNode::new(Arc::new(SymlinkFile {
                     target: target.to_string(),
                 })),
                 NodeType::Symlink,
-                Reference::new(None, name.to_string()),
+                Reference::new(None, name.as_str().to_string()),
             ))
         }
 
@@ -1939,34 +1861,20 @@ mod tests {
 
     #[test]
     fn symlink_creation_uses_atomic_typed_operation() {
-        let generic_create_calls = Arc::new(AtomicUsize::new(0));
         let symlink_create_calls = Arc::new(AtomicUsize::new(0));
         let ops: Arc<dyn DirNodeOps> = Arc::new(SymlinkDir {
-            generic_create_calls: generic_create_calls.clone(),
             symlink_create_calls: symlink_create_calls.clone(),
         });
         let root = DirEntry::new_dir(|_| DirNode::new(ops), Reference::root());
         let directory = root.as_dir().expect("root directory");
 
-        assert!(matches!(
-            directory.create(
-                "invalid",
-                NodeType::Symlink,
-                NodePermission::default(),
-                0,
-                0,
-            ),
-            Err(VfsError::InvalidInput)
-        ));
-        assert_eq!(generic_create_calls.load(Ordering::Relaxed), 0);
-
         let link = directory
-            .create_symlink(
+            .create(
                 "link",
-                "/complete-target",
-                NodePermission::default(),
-                1000,
-                1001,
+                CreateSpec::Symlink {
+                    target: "/complete-target",
+                },
+                CreateAttr::new(NodePermission::default(), 1000, 1001),
             )
             .expect("atomic symlink create");
         assert_eq!(

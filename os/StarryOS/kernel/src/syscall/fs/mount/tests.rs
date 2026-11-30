@@ -1,18 +1,13 @@
+use axfs_ng_vfs::{CreateAttr, CreateSpec};
 use alloc::sync::Arc;
 
-use axfs_ng_vfs::{Location, Mountpoint, NodePermission, NodeType, UnmountKind, VfsError};
+use axfs_ng_vfs::{Location, Mountpoint, NodePermission, UnmountKind, VfsError};
 
 use crate::pseudofs::MemoryFs;
 
 fn directory(parent: &Location, name: &str) -> Location {
     parent
-        .create(
-            name,
-            NodeType::Directory,
-            NodePermission::from_bits_truncate(0o755),
-            0,
-            0,
-        )
+        .create(name, CreateSpec::Directory, CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0))
         .expect("create mount directory")
 }
 

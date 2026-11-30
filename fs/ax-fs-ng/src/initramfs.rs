@@ -4,8 +4,8 @@ use alloc::{collections::BTreeMap, string::String, vec::Vec};
 use core::{str, time::Duration};
 
 use axfs_ng_vfs::{
-    DeviceId, Filesystem, MetadataUpdate, Mountpoint, MutationCredentials, NodePermission,
-    NodeType, VfsError,
+    CreateAttr, CreateSpec, DeviceId, Filesystem, MetadataUpdate, Mountpoint, MutationCredentials,
+    NodePermission, NodeType, VfsError,
 };
 use miniz_oxide::{
     DataFormat, MZFlush, MZStatus,
@@ -337,8 +337,6 @@ fn apply_entry(
     location.update_metadata(MetadataUpdate {
         mode: Some(mode),
         owner: Some((entry.uid, entry.gid)),
-        rdev: matches!(ty, NodeType::CharacterDevice | NodeType::BlockDevice)
-            .then(|| DeviceId::new(entry.rdev_major, entry.rdev_minor)),
         mtime: Some(Duration::from_secs(entry.mtime as u64)),
         ..MetadataUpdate::default()
     })?;
@@ -386,17 +384,30 @@ fn create_entry(
     entry: &Entry<'_>,
     credentials: &MutationCredentials<'_>,
 ) -> Result<axfs_ng_vfs::Location, InitramfsError> {
-    let location = match ty {
-        NodeType::Directory => context.create_dir(path, mode, entry.uid, entry.gid, credentials)?,
+    let attr = CreateAttr::new(mode, entry.uid, entry.gid);
+    let spec = match ty {
+        NodeType::Directory => {
+            return Ok(context.create_dir(path, mode, entry.uid, entry.gid, credentials)?);
+        }
         NodeType::Symlink => {
             if entry.data.contains(&0) {
                 return Err(InitramfsError::Corrupt("NUL in symlink target"));
             }
             let target = str::from_utf8(entry.data).map_err(|_| InitramfsError::InvalidText)?;
-            context.symlink(target, path, entry.uid, entry.gid, credentials)?
+            CreateSpec::Symlink { target }
         }
-        _ => context.create_node(path, ty, mode, entry.uid, entry.gid, credentials)?,
+        NodeType::RegularFile => CreateSpec::Regular,
+        NodeType::Fifo => CreateSpec::Fifo,
+        NodeType::Socket => CreateSpec::Socket,
+        NodeType::CharacterDevice => {
+            CreateSpec::CharacterDevice(DeviceId::new(entry.rdev_major, entry.rdev_minor))
+        }
+        NodeType::BlockDevice => {
+            CreateSpec::BlockDevice(DeviceId::new(entry.rdev_major, entry.rdev_minor))
+        }
+        NodeType::Unknown => return Err(InitramfsError::Corrupt("unknown inode type")),
     };
+    let location = context.create_node(path, spec, attr, credentials)?;
     if ty == NodeType::RegularFile && !entry.data.is_empty() {
         write_file(context, path, entry.data, false)?;
     }

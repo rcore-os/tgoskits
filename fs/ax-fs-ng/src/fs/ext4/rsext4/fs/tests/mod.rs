@@ -2,6 +2,7 @@ use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex as StdMutex;
 
+use axfs_ng_vfs::{CreateAttr, CreateSpec};
 use rsext4::{
     EXT4_SUPER_MAGIC, MkfsOptions, SUPERBLOCK_OFFSET, SUPERBLOCK_SIZE, endian::DiskFormat,
     superblock::Ext4Superblock,

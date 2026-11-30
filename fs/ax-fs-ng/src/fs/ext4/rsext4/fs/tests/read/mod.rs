@@ -2,7 +2,7 @@
 
 use core::cell::{Cell, RefCell};
 
-use axfs_ng_vfs::{FileNodeOps, Location, NodeOps, NodePermission, NodeType};
+use axfs_ng_vfs::{FileNodeOps, Location, NodeOps, NodePermission};
 use rsext4::{FileName, FilePermissions, MutationContext};
 
 use super::*;
@@ -120,10 +120,8 @@ fn rename_replacement_preserves_the_open_victims_in_flight_data() {
     let victim = root
         .create(
             "victim",
-            NodeType::RegularFile,
-            NodePermission::default(),
-            0,
-            0,
+            CreateSpec::Regular,
+            CreateAttr::new(NodePermission::default(), 0, 0),
         )
         .unwrap();
     victim
@@ -135,10 +133,8 @@ fn rename_replacement_preserves_the_open_victims_in_flight_data() {
     let replacement = root
         .create(
             "replacement",
-            NodeType::RegularFile,
-            NodePermission::default(),
-            0,
-            0,
+            CreateSpec::Regular,
+            CreateAttr::new(NodePermission::default(), 0, 0),
         )
         .unwrap();
     replacement

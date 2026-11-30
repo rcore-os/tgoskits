@@ -21,6 +21,7 @@ use core::any::Any;
 
 use ax_fs_ng::vfs::OpenOptions;
 use axfs_ng_vfs::{
+    CreateAttr, CreateSpec,
     DeviceId, DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, FileNode, FileNodeOps,
     FileRangeOperation, Filesystem, FilesystemOps, Location, Metadata, MetadataUpdate,
     MountConfigContext, MountParameter, MountRequest, NodeFlags, NodeOps, NodePermission, NodeType,
@@ -245,17 +246,12 @@ fn is_opaque(dir: &Location) -> VfsResult<bool> {
 
 /// Create the Linux overlayfs whiteout marker: char device with rdev 0:0.
 fn create_whiteout(dir: &Location, name: &str) -> VfsResult<()> {
-    let whiteout = dir.create(
+    dir.create(
         name,
-        NodeType::CharacterDevice,
-        NodePermission::from_bits_truncate(0),
-        0,
-        0,
+        CreateSpec::CharacterDevice(WHITEOUT_DEVICE),
+        CreateAttr::new(NodePermission::empty(), 0, 0),
     )?;
-    whiteout.update_metadata(MetadataUpdate {
-        rdev: Some(WHITEOUT_DEVICE),
-        ..Default::default()
-    })
+    Ok(())
 }
 
 /// Mark an upper directory as opaque by creating the `.wh..wh..opq` marker.
@@ -265,10 +261,8 @@ fn mark_opaque(dir: &Location) -> VfsResult<()> {
         Err(VfsError::NotFound) => {
             dir.create(
                 OPAQUE_MARKER_NAME,
-                NodeType::RegularFile,
-                NodePermission::from_bits_truncate(0),
-                0,
-                0,
+                CreateSpec::Regular,
+                CreateAttr::new(NodePermission::empty(), 0, 0),
             )?;
             Ok(())
         }
@@ -397,7 +391,6 @@ fn copy_metadata(src: &Location, dst: &Location) -> VfsResult<()> {
     dst.update_metadata(MetadataUpdate {
         mode: Some(meta.mode),
         owner: Some((meta.uid, meta.gid)),
-        rdev: Some(meta.rdev),
         atime: Some(meta.atime),
         mtime: Some(meta.mtime),
     })
@@ -406,18 +399,23 @@ fn copy_metadata(src: &Location, dst: &Location) -> VfsResult<()> {
 /// Copy a lower entry into an upper directory.
 fn copy_entry(src: &Location, dst_dir: &Location, name: &str) -> VfsResult<Location> {
     let meta = src.metadata()?;
-    let dst = match meta.node_type {
+    let target;
+    let spec = match meta.node_type {
         NodeType::Symlink => {
-            let target = src.read_link()?;
-            dst_dir.create_symlink(name, &target, meta.mode, meta.uid, meta.gid)?
+            target = src.read_link()?;
+            CreateSpec::Symlink { target: &target }
         }
-        _ => dst_dir.create(name, meta.node_type, meta.mode, meta.uid, meta.gid)?,
+        NodeType::RegularFile => CreateSpec::Regular,
+        NodeType::Directory => CreateSpec::Directory,
+        NodeType::Fifo => CreateSpec::Fifo,
+        NodeType::Socket => CreateSpec::Socket,
+        NodeType::CharacterDevice => CreateSpec::CharacterDevice(meta.rdev),
+        NodeType::BlockDevice => CreateSpec::BlockDevice(meta.rdev),
+        NodeType::Unknown => return Err(VfsError::InvalidData),
     };
-    match meta.node_type {
-        NodeType::RegularFile => copy_file_contents(src, &dst)?,
-        NodeType::Symlink => {}
-        NodeType::Directory => {}
-        _ => {}
+    let dst = dst_dir.create(name, spec, CreateAttr::new(meta.mode, meta.uid, meta.gid))?;
+    if meta.node_type == NodeType::RegularFile {
+        copy_file_contents(src, &dst)?;
     }
     copy_metadata(src, &dst)?;
     Ok(dst)
@@ -767,36 +765,14 @@ impl DirNodeOps for OverlayDir {
 
     fn create(
         &self,
-        name: &str,
-        node_type: NodeType,
-        permission: NodePermission,
-        uid: u32,
-        gid: u32,
+        name: axfs_ng_vfs::path::ValidatedName<'_>,
+        spec: CreateSpec<'_>,
+        attr: CreateAttr,
     ) -> VfsResult<DirEntry> {
-        if node_type == NodeType::Symlink {
-            return Err(VfsError::InvalidInput);
-        }
+        let name = name.as_str();
         self.ensure_no_visible_entry(name)?;
         self.remove_existing_whiteout(name)?;
-        let upper = self
-            .materialize_upper_dir()?
-            .create(name, node_type, permission, uid, gid)?;
-        self.build_entry(name, Some(upper), None)
-    }
-
-    fn create_symlink(
-        &self,
-        name: &str,
-        target: &str,
-        permission: NodePermission,
-        uid: u32,
-        gid: u32,
-    ) -> VfsResult<DirEntry> {
-        self.ensure_no_visible_entry(name)?;
-        self.remove_existing_whiteout(name)?;
-        let upper = self
-            .materialize_upper_dir()?
-            .create_symlink(name, target, permission, uid, gid)?;
+        let upper = self.materialize_upper_dir()?.create(name, spec, attr)?;
         self.build_entry(name, Some(upper), None)
     }
 

@@ -20,12 +20,12 @@ impl ax_net::unix::UnixNamespace for AxFsUnixNamespace {
 
     fn bind(&self, path: &str) -> ax_net::NetResult<alloc::sync::Arc<ax_net::unix::BindSlot>> {
         use ax_fs_ng::vfs::OpenOptions;
-        use axfs_ng_vfs::NodeType;
+        use axfs_ng_vfs::{NodeType, OpenCreateKind};
 
         let loc = OpenOptions::new()
             .write(true)
             .create(true)
-            .node_type(NodeType::Socket)
+            .create_kind(OpenCreateKind::Socket)
             .open(&ax_fs_ng::vfs::current_fs_context().lock(), path)
             .map_err(namespace_vfs_error)?
             .into_location();

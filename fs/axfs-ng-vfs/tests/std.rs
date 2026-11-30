@@ -11,6 +11,8 @@ use core::{
     time::Duration,
 };
 
+use axfs_ng_vfs::{CreateAttr, CreateSpec};
+
 #[path = "support/host_sync.rs"]
 mod host_sync;
 
@@ -479,32 +481,20 @@ fn axfs_ng_vfs_dir_node_cache_and_mutation_rules_hold() {
 
         fn create(
             &self,
-            name: &str,
-            node_type: NodeType,
-            _permission: NodePermission,
-            _uid: u32,
-            _gid: u32,
+            name: axfs_ng_vfs::path::ValidatedName<'_>,
+            spec: CreateSpec<'_>,
+            _attr: CreateAttr,
         ) -> VfsResult<DirEntry> {
-            if self
-                .lookup(axfs_ng_vfs::path::ValidatedName::parse(name)?)
-                .is_ok()
-            {
+            if matches!(spec, CreateSpec::Symlink { .. }) {
+                return Err(VfsError::Unsupported);
+            }
+            if self.lookup(name).is_ok() {
                 return Err(VfsError::AlreadyExists);
             }
-            let entry = self.make_file_entry(name, node_type);
+            let name = name.as_str();
+            let entry = self.make_file_entry(name, spec.node_type());
             self.children.lock().push((name.into(), entry.clone()));
             Ok(entry)
-        }
-
-        fn create_symlink(
-            &self,
-            _name: &str,
-            _target: &str,
-            _permission: NodePermission,
-            _uid: u32,
-            _gid: u32,
-        ) -> VfsResult<DirEntry> {
-            Err(VfsError::Unsupported)
         }
 
         fn link(&self, name: &str, node: &DirEntry) -> VfsResult<DirEntry> {
@@ -589,10 +579,8 @@ fn axfs_ng_vfs_dir_node_cache_and_mutation_rules_hold() {
     let child = dir
         .create(
             "child",
-            NodeType::RegularFile,
-            NodePermission::default(),
-            1,
-            2,
+            CreateSpec::Regular,
+            CreateAttr::new(NodePermission::default(), 1, 2),
         )
         .unwrap();
     assert!(dir.has_children().unwrap());
@@ -851,32 +839,20 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
 
         fn create(
             &self,
-            name: &str,
-            node_type: NodeType,
-            _permission: NodePermission,
-            _uid: u32,
-            _gid: u32,
+            name: axfs_ng_vfs::path::ValidatedName<'_>,
+            spec: CreateSpec<'_>,
+            _attr: CreateAttr,
         ) -> VfsResult<DirEntry> {
-            if self
-                .lookup(axfs_ng_vfs::path::ValidatedName::parse(name)?)
-                .is_ok()
-            {
+            if matches!(spec, CreateSpec::Symlink { .. }) {
+                return Err(VfsError::Unsupported);
+            }
+            if self.lookup(name).is_ok() {
                 return Err(VfsError::AlreadyExists);
             }
-            let entry = self.make_entry(name, node_type);
+            let name = name.as_str();
+            let entry = self.make_entry(name, spec.node_type());
             self.children.lock().push((name.into(), entry.clone()));
             Ok(entry)
-        }
-
-        fn create_symlink(
-            &self,
-            _name: &str,
-            _target: &str,
-            _permission: NodePermission,
-            _uid: u32,
-            _gid: u32,
-        ) -> VfsResult<DirEntry> {
-            Err(VfsError::Unsupported)
         }
 
         fn link(&self, _name: &str, _node: &DirEntry) -> VfsResult<DirEntry> {
@@ -940,7 +916,11 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
         let root_dir = root.as_dir().unwrap();
         for name in child_dirs {
             root_dir
-                .create(name, NodeType::Directory, NodePermission::default(), 0, 0)
+                .create(
+                    name,
+                    CreateSpec::Directory,
+                    CreateAttr::new(NodePermission::default(), 0, 0),
+                )
                 .unwrap();
         }
         root
@@ -983,10 +963,8 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
 
     root.create(
         "created",
-        NodeType::RegularFile,
-        NodePermission::default(),
-        0,
-        0,
+        CreateSpec::Regular,
+        CreateAttr::new(NodePermission::default(), 0, 0),
     )
     .unwrap();
     assert!(root.lookup_no_follow("created").unwrap().is_file());
@@ -999,10 +977,8 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
     assert!(matches!(
         root.create(
             "blocked",
-            NodeType::RegularFile,
-            NodePermission::default(),
-            0,
-            0,
+            CreateSpec::Regular,
+            CreateAttr::new(NodePermission::default(), 0, 0)
         ),
         Err(VfsError::ReadOnlyFilesystem)
     ));
@@ -1330,47 +1306,28 @@ impl axfs_ng_vfs::DirNodeOps for MoreTestDir {
 
     fn create(
         &self,
-        name: &str,
-        node_type: axfs_ng_vfs::NodeType,
-        _permission: axfs_ng_vfs::NodePermission,
-        _uid: u32,
-        _gid: u32,
+        name: axfs_ng_vfs::path::ValidatedName<'_>,
+        spec: CreateSpec<'_>,
+        _attr: CreateAttr,
     ) -> axfs_ng_vfs::VfsResult<axfs_ng_vfs::DirEntry> {
-        if self
-            .lookup(axfs_ng_vfs::path::ValidatedName::parse(name)?)
-            .is_ok()
-        {
+        if self.lookup(name).is_ok() {
             return Err(axfs_ng_vfs::VfsError::AlreadyExists);
         }
-        let entry = self.make_entry(name, node_type);
-        self.children.lock().push((name.into(), entry.clone()));
-        Ok(entry)
-    }
-
-    fn create_symlink(
-        &self,
-        name: &str,
-        target: &str,
-        _permission: axfs_ng_vfs::NodePermission,
-        _uid: u32,
-        _gid: u32,
-    ) -> axfs_ng_vfs::VfsResult<axfs_ng_vfs::DirEntry> {
-        if self
-            .lookup(axfs_ng_vfs::path::ValidatedName::parse(name)?)
-            .is_ok()
-        {
-            return Err(axfs_ng_vfs::VfsError::AlreadyExists);
-        }
-        let inode = self.next_inode.fetch_add(1, Ordering::AcqRel);
-        let file = axfs_ng_vfs::FileNode::new(Arc::new(MoreTestFile {
-            inode,
-            symlink: Some(target.into()),
-        }));
-        let entry = axfs_ng_vfs::DirEntry::new_file(
-            file,
-            axfs_ng_vfs::NodeType::Symlink,
-            axfs_ng_vfs::Reference::new(self.parent(), name.into()),
-        );
+        let name = name.as_str();
+        let entry = if let CreateSpec::Symlink { target } = spec {
+            let inode = self.next_inode.fetch_add(1, Ordering::AcqRel);
+            let file = axfs_ng_vfs::FileNode::new(Arc::new(MoreTestFile {
+                inode,
+                symlink: Some(target.into()),
+            }));
+            axfs_ng_vfs::DirEntry::new_file(
+                file,
+                axfs_ng_vfs::NodeType::Symlink,
+                axfs_ng_vfs::Reference::new(self.parent(), name.into()),
+            )
+        } else {
+            self.make_entry(name, spec.node_type())
+        };
         self.children.lock().push((name.into(), entry.clone()));
         Ok(entry)
     }
@@ -1456,10 +1413,8 @@ fn new_more_root(inode: u64, child_dirs: &[&str], child_files: &[&str]) -> axfs_
         root_dir
             .create(
                 name,
-                axfs_ng_vfs::NodeType::Directory,
-                axfs_ng_vfs::NodePermission::default(),
-                0,
-                0,
+                CreateSpec::Directory,
+                CreateAttr::new(axfs_ng_vfs::NodePermission::default(), 0, 0),
             )
             .unwrap();
     }
@@ -1467,10 +1422,8 @@ fn new_more_root(inode: u64, child_dirs: &[&str], child_files: &[&str]) -> axfs_
         root_dir
             .create(
                 name,
-                axfs_ng_vfs::NodeType::RegularFile,
-                axfs_ng_vfs::NodePermission::default(),
-                0,
-                0,
+                CreateSpec::Regular,
+                CreateAttr::new(axfs_ng_vfs::NodePermission::default(), 0, 0),
             )
             .unwrap();
     }
@@ -1536,7 +1489,7 @@ fn independent_domains_reject_cross_domain_mounts() {
 
 #[test]
 fn axfs_ng_vfs_shared_mount_propagation_rules_hold() {
-    use axfs_ng_vfs::{Mountpoint, NodePermission, NodeType, VfsError};
+    use axfs_ng_vfs::{Mountpoint, NodePermission, VfsError};
 
     let domain = axfs_ng_vfs::VfsDomain::new();
     let source_fs = new_more_fs(&domain, "source-root", false, 100, &["target", "left"], &[]);
@@ -1616,10 +1569,8 @@ fn axfs_ng_vfs_shared_mount_propagation_rules_hold() {
     assert!(matches!(
         source_target.create(
             "blocked",
-            NodeType::RegularFile,
-            NodePermission::default(),
-            0,
-            0,
+            CreateSpec::Regular,
+            CreateAttr::new(NodePermission::default(), 0, 0)
         ),
         Err(VfsError::ReadOnlyFilesystem) | Ok(_)
     ));
@@ -1728,7 +1679,7 @@ fn axfs_ng_vfs_bind_mount_propagation_and_unbindable_rules_hold() {
 
 #[test]
 fn axfs_ng_vfs_mount_move_detach_and_error_rules_hold() {
-    use axfs_ng_vfs::{Mountpoint, NodePermission, NodeType, VfsError};
+    use axfs_ng_vfs::{Mountpoint, NodePermission, VfsError};
 
     let domain = axfs_ng_vfs::VfsDomain::new();
     let root_fs = new_more_fs(
@@ -1797,10 +1748,8 @@ fn axfs_ng_vfs_mount_move_detach_and_error_rules_hold() {
     assert!(matches!(
         readonly_root.create(
             "new",
-            NodeType::RegularFile,
-            NodePermission::default(),
-            0,
-            0,
+            CreateSpec::Regular,
+            CreateAttr::new(NodePermission::default(), 0, 0)
         ),
         Err(VfsError::ReadOnlyFilesystem)
     ));
@@ -1820,7 +1769,7 @@ fn axfs_ng_vfs_mount_move_detach_and_error_rules_hold() {
 
 #[test]
 fn axfs_ng_vfs_location_link_rename_and_transient_rules_hold() {
-    use axfs_ng_vfs::{Mountpoint, NodePermission, NodeType, OpenOptions, VfsError};
+    use axfs_ng_vfs::{Mountpoint, NodePermission, OpenOptions, VfsError};
 
     let domain = axfs_ng_vfs::VfsDomain::new();
     let left_fs = new_more_fs(
@@ -1868,10 +1817,8 @@ fn axfs_ng_vfs_location_link_rename_and_transient_rules_hold() {
     let subdir = dir
         .create(
             "child",
-            NodeType::Directory,
-            NodePermission::default(),
-            0,
-            0,
+            CreateSpec::Directory,
+            CreateAttr::new(NodePermission::default(), 0, 0),
         )
         .unwrap();
     assert!(matches!(
@@ -1881,21 +1828,17 @@ fn axfs_ng_vfs_location_link_rename_and_transient_rules_hold() {
 
     let options = OpenOptions {
         create: false,
-        node_type: NodeType::Directory,
         ..Default::default()
     };
     assert!(left_root.open_file("dir", &options).unwrap().is_dir());
-    let options = OpenOptions {
-        create: true,
-        node_type: NodeType::Symlink,
-        ..Default::default()
-    };
-    assert!(matches!(
-        left_root.open_file("new-link", &options),
-        Err(VfsError::InvalidInput)
-    ));
     let link = left_root
-        .create_symlink("new-link", "/typed-target", NodePermission::default(), 0, 0)
+        .create(
+            "new-link",
+            CreateSpec::Symlink {
+                target: "/typed-target",
+            },
+            CreateAttr::new(NodePermission::default(), 0, 0),
+        )
         .unwrap();
     assert_eq!(link.read_link().unwrap(), "/typed-target");
 

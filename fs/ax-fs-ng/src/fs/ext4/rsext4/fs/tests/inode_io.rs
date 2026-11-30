@@ -2,7 +2,7 @@
 
 use core::cell::RefCell;
 
-use axfs_ng_vfs::{FileRangeOperation, NodePermission, NodeType};
+use axfs_ng_vfs::{FileRangeOperation, NodePermission};
 
 use super::*;
 
@@ -45,10 +45,8 @@ fn hardlink_write_append_truncate_and_hole_punch_share_inode_exclusion() {
     let input = root
         .create(
             "input",
-            NodeType::RegularFile,
-            NodePermission::default(),
-            0,
-            0,
+            CreateSpec::Regular,
+            CreateAttr::new(NodePermission::default(), 0, 0),
         )
         .unwrap();
     let alias = root.link("alias", &input).unwrap();
