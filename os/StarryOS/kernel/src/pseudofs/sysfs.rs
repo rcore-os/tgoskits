@@ -20,8 +20,6 @@
 //!
 //! Out of scope (deliberately):
 //!   - Writeable sysfs knobs (`/sys/kernel/*`, `/sys/module/*`).
-//!   - Dynamic uevent emission via `/sys/.../uevent` writes (depends on
-//!     AF_NETLINK broadcast and is not implemented here).
 //!   - ALSA `sound/` subsystem (separate submission).
 
 use alloc::{
@@ -37,6 +35,7 @@ use axfs_ng_vfs::{Filesystem, VfsError, VfsResult};
 use rdif_gpu::{BusIdentity, GpuIdentity};
 
 mod block;
+mod uevent;
 
 use crate::pseudofs::{
     DirMaker, DirSchema, NodeOpsMux, SimpleDir, SimpleDirOps, SimpleFile, SimpleFs, SimpleSymlink,
@@ -52,11 +51,8 @@ const INPUT_MAJOR: u32 = 13;
 /// `EVDEV_MINOR_BASE`.
 const EVDEV_MINOR_BASE: u32 = 64;
 
-/// Standard libinput-consumable evdev tag set. We over-tag rather than
-/// classify per device — libinput cross-references real evdev capabilities
-/// via `EVIOCGBIT` and only exposes a device with the appropriate role
-/// once those bits match. Linux's `60-input-id.rules` produces these at
-/// udevd startup; we don't run udevd.
+/// Compatibility properties for evdev consumers that start without udev.
+/// libinput cross-checks the properties against the device's EVIOCGBIT capabilities.
 const EVDEV_TAGS: &[&str] = &["ID_INPUT", "ID_INPUT_KEYBOARD", "ID_INPUT_MOUSE"];
 
 fn gpu_identity() -> Option<GpuIdentity> {
@@ -938,15 +934,20 @@ impl SimpleDirOps for InputParentDir {
         let fs = self.fs.clone();
         let n = self.index;
         Ok(match name {
-            "uevent" => SimpleFile::new_regular(fs, move || {
-                let mut body = format!("PRODUCT=0/0/0/0\nNAME=\"starry-input{n}\"\n");
-                for tag in EVDEV_TAGS {
-                    body.push_str(tag);
-                    body.push_str("=1\n");
-                }
-                Ok(body)
-            })
-            .into(),
+            "uevent" => {
+                let mut body = alloc::vec![
+                    "PRODUCT=0/0/0/0".to_owned(),
+                    format!("NAME=\"starry-input{n}\""),
+                ];
+                body.extend(EVDEV_TAGS.iter().map(|tag| format!("{tag}=1")));
+                uevent::UeventFile::new_node(
+                    fs,
+                    format!("/devices/virtual/input/input{n}"),
+                    "input",
+                    body,
+                )
+                .into()
+            }
             "name" => {
                 let body = format!("starry-input{n}\n");
                 SimpleFile::new_regular(fs, move || Ok(body.clone())).into()
@@ -1003,28 +1004,29 @@ impl SimpleDirOps for DeviceAttributesDir {
                 let (major, minor) = self.dev;
                 let devname = self.devname.clone();
                 let subsystem = self.subsystem;
-                SimpleFile::new_regular(fs, move || {
-                    let mut buf = format!(
-                        "MAJOR={major}\nMINOR={minor}\nDEVNAME={devname}\nSUBSYSTEM={subsystem}\n"
-                    );
-                    // DRM devices need DRIVER= so Mesa's loader_get_driver_for_fd()
-                    // can match the device to a DRI driver for GBM.
-                    if subsystem == "drm"
-                        && let Some(identity) = gpu_identity()
-                    {
-                        buf.push_str("DRIVER=");
-                        buf.push_str(&identity.driver_name);
-                        buf.push('\n');
-                    }
-                    if subsystem == "input" && devname.starts_with("input/event") {
-                        for tag in EVDEV_TAGS {
-                            buf.push_str(tag);
-                            buf.push_str("=1\n");
-                        }
-                    }
-                    Ok(buf)
-                })
-                .into()
+                let mut body = alloc::vec![
+                    format!("MAJOR={major}"),
+                    format!("MINOR={minor}"),
+                    format!("DEVNAME={devname}"),
+                    format!("SUBSYSTEM={subsystem}"),
+                ];
+                if subsystem == "drm"
+                    && let Some(identity) = gpu_identity()
+                {
+                    body.push(format!("DRIVER={}", identity.driver_name));
+                }
+                if subsystem == "input" && devname.starts_with("input/event") {
+                    body.extend(EVDEV_TAGS.iter().map(|tag| format!("{tag}=1")));
+                }
+                let path = match self.parent_kind {
+                    ParentKind::ClassRoot => format!("/devices/virtual/{subsystem}/{}", self.name),
+                    ParentKind::InputInputN => format!(
+                        "/devices/virtual/input/input{}/{}",
+                        minor - EVDEV_MINOR_BASE,
+                        self.name
+                    ),
+                };
+                uevent::UeventFile::new_node(fs, path, subsystem, body).into()
             }
             "dev" => {
                 let (major, minor) = self.dev;
