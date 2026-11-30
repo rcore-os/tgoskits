@@ -31,6 +31,9 @@ pub(crate) fn mutation_credentials(cred: &Cred) -> MutationCredentials<'_> {
     }
 }
 
+#[cfg(feature = "qperf-metrics")]
+pub(crate) use lock::render_file_lock_metrics;
+
 pub use self::{
     aio::*,
     ctl::*,
@@ -40,8 +43,8 @@ pub use self::{
     io::*,
     io_uring::*,
     lock::{
-        release_flock_lock, release_inode_posix_locks, release_pid_flock_locks, release_pid_locks,
-        wake_flock_waiters, wake_lock_waiters,
+        release_flock_lock_on_close, release_inode_posix_locks, release_pid_flock_locks,
+        release_pid_locks, wake_flock_waiters, wake_lock_waiters,
     },
     memfd::*,
     mount::*,
@@ -52,6 +55,3 @@ pub use self::{
     timerfd::*,
     xattr::*,
 };
-
-#[cfg(feature = "qperf-metrics")]
-pub(crate) use lock::render_file_lock_metrics;
