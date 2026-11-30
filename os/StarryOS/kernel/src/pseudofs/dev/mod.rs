@@ -60,7 +60,6 @@ use alloc::{
 };
 use core::sync::atomic::{AtomicU64, Ordering};
 
-#[cfg(feature = "sg2002")]
 use ax_lazyinit::OnceLock;
 use axfs_ng_vfs::{DeviceId, Filesystem, NodeFlags, SpecialNodeKind, VfsError, VfsResult};
 
@@ -126,8 +125,8 @@ pub(crate) fn new_devfs(root_mount_device: u64) -> VfsResult<Filesystem> {
         ("null", DeviceId::new(1, 3), Arc::new(Null)),
         ("zero", DeviceId::new(1, 5), Arc::new(Zero)),
         ("full", DeviceId::new(1, 7), Arc::new(Full)),
-        ("random", DeviceId::new(1, 8), Arc::new(Random::new())),
-        ("urandom", DeviceId::new(1, 9), Arc::new(Random::new())),
+        ("random", DeviceId::new(1, 8), random_device().clone()),
+        ("urandom", DeviceId::new(1, 9), random_device().clone()),
     ];
     for (_, id, driver) in &memory_devices {
         crate::device::register_char(*id, driver.clone())?;
@@ -285,6 +284,16 @@ impl DeviceDriver for Zero {
     }
 }
 
+fn random_device() -> &'static Arc<Random> {
+    static SOURCE: OnceLock<Arc<Random>> = OnceLock::new();
+    SOURCE.call_once(|| Arc::new(Random::new()))
+}
+
+/// Supplies the kernel's random stream independently of the caller's mounts.
+pub(crate) fn fill_random_bytes(buf: &mut [u8]) {
+    random_device().fill(buf);
+}
+
 struct Random {
     state: Mutex<RandomState>,
 }
@@ -294,6 +303,10 @@ impl Random {
         Self {
             state: Mutex::new(RandomState::new(random_seed())),
         }
+    }
+
+    fn fill(&self, buf: &mut [u8]) {
+        self.state.lock().fill_bytes(buf);
     }
 
     #[cfg(all(test, axtest))]
@@ -345,7 +358,7 @@ impl RandomState {
 
 impl DeviceDriver for Random {
     fn read_at(&self, buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
-        self.state.lock().fill_bytes(buf);
+        self.fill(buf);
         Ok(buf.len())
     }
 
