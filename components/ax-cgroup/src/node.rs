@@ -4,7 +4,10 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::{
+    any::Any,
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+};
 
 use crate::{CgroupError, CgroupResult, ProcessId, pids::PidsState, sync::RawSpinLock};
 
@@ -12,6 +15,8 @@ static NEXT_CGROUP_ID: AtomicU64 = AtomicU64::new(2);
 const NESTED_CHILDREN_LOCK_SUBCLASS: u32 = 1;
 const PIDS_CONTROLLER: &[&str] = &["pids"];
 const NO_CONTROLLERS: &[&str] = &[];
+
+type Attachment = Arc<dyn Any + Send + Sync>;
 
 /// A stable node in the cgroup v2 hierarchy.
 pub struct CgroupNode {
@@ -23,6 +28,7 @@ pub struct CgroupNode {
     pids: PidsState,
     pids_enabled_for_children: AtomicBool,
     pins: AtomicUsize,
+    attachment: RawSpinLock<Option<Attachment>>,
 }
 
 /// An ownership reference that prevents removal of a cgroup hierarchy node.
@@ -41,6 +47,7 @@ impl CgroupNode {
             pids: PidsState::new(),
             pids_enabled_for_children: AtomicBool::new(false),
             pins: AtomicUsize::new(0),
+            attachment: RawSpinLock::new(None),
         })
     }
 
@@ -130,8 +137,43 @@ impl CgroupNode {
         self.pids.set_maximum(data)
     }
 
+    /// Return the adaptation state shared by every view of this node.
+    pub fn attachment<T: Any + Send + Sync>(&self, initialize: impl FnOnce() -> Arc<T>) -> Arc<T> {
+        if let Some(attachment) = self.attachment.lock_irqsave().clone() {
+            return attachment
+                .downcast()
+                .expect("consistent cgroup attachment type");
+        }
+        let candidate = initialize();
+        let attached = self
+            .attachment
+            .lock_irqsave()
+            .get_or_insert_with(|| candidate.clone())
+            .clone();
+        attached
+            .downcast()
+            .expect("consistent cgroup attachment type")
+    }
+
     /// Create a direct child.
     pub fn create_child(self: &Arc<Self>, name: &str) -> CgroupResult<Arc<Self>> {
+        self.create_child_inner(name, None)
+    }
+
+    /// Create a direct child with its adaptation state installed before lookup.
+    pub fn create_child_with_attachment<T: Any + Send + Sync>(
+        self: &Arc<Self>,
+        name: &str,
+        attachment: Arc<T>,
+    ) -> CgroupResult<Arc<Self>> {
+        self.create_child_inner(name, Some(attachment))
+    }
+
+    fn create_child_inner(
+        self: &Arc<Self>,
+        name: &str,
+        attachment: Option<Attachment>,
+    ) -> CgroupResult<Arc<Self>> {
         if name.is_empty() || name == "." || name == ".." || name.contains('/') {
             return Err(CgroupError::InvalidInput);
         }
@@ -149,6 +191,7 @@ impl CgroupNode {
             pids: PidsState::new(),
             pids_enabled_for_children: AtomicBool::new(false),
             pins: AtomicUsize::new(0),
+            attachment: RawSpinLock::new(attachment),
         });
         children.insert(name.to_string(), Arc::clone(&child));
         Ok(child)

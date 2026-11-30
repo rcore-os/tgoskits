@@ -305,6 +305,65 @@ static void check_cgroup_handle(const char *path)
     }
 }
 
+static int join_cgroup(const char *procs)
+{
+    int fd = open(procs, O_WRONLY | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    ssize_t result = write(fd, "0", 1);
+    int saved_errno = errno;
+    close(fd);
+    errno = saved_errno;
+    return result == 1 ? 0 : -1;
+}
+
+static void test_delegation(void)
+{
+    const char *group = CGROUP2_PATH "/delegated";
+    const char *procs = CGROUP2_PATH "/delegated/cgroup.procs";
+    const char *child = CGROUP2_PATH "/delegated/child";
+    const char *child_procs = CGROUP2_PATH "/delegated/child/cgroup.procs";
+    const char *sibling_procs = CGROUP2_PATH "/delegated-sibling/cgroup.procs";
+    const uid_t uid = 120;
+    const gid_t gid = 127;
+    struct stat attributes = {0};
+
+    if (mkdir(group, 0755) != 0 || mkdir(CGROUP2_PATH "/delegated-sibling", 0755) != 0) {
+        CHECK(0, "create the cgroups for the delegation test");
+        return;
+    }
+    CHECK(chown(group, uid, gid) == 0 && chown(procs, uid, gid) == 0 &&
+              chown(sibling_procs, uid, gid) == 0,
+          "delegate ownership of the cgroup and its processes file");
+    CHECK(stat(group, &attributes) == 0 && attributes.st_uid == uid && attributes.st_gid == gid,
+          "delegated cgroup ownership persists across a fresh lookup");
+    CHECK(stat(procs, &attributes) == 0 && attributes.st_uid == uid && attributes.st_gid == gid,
+          "delegated control-file ownership persists across a fresh lookup");
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (join_cgroup(procs) != 0 || setgid(gid) != 0 || setuid(uid) != 0)
+            _exit(1);
+        if (mkdir(child, 0750) != 0 || stat(child, &attributes) != 0 ||
+            attributes.st_uid != uid || attributes.st_gid != gid ||
+            (attributes.st_mode & 0777) != 0750)
+            _exit(2);
+        if (join_cgroup(child_procs) != 0)
+            _exit(3);
+        if (join_cgroup(sibling_procs) != -1 || errno != EACCES)
+            _exit(4);
+        _exit(0);
+    }
+    int status = 0;
+    CHECK(pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
+              WEXITSTATUS(status) == 0,
+          "delegation allows subgroup management and prevents crossing the common ancestor");
+
+    rmdir(child);
+    rmdir(group);
+    rmdir(CGROUP2_PATH "/delegated-sibling");
+}
+
 int main(void)
 {
     TEST_START("cgroup-basic");
@@ -331,6 +390,7 @@ int main(void)
 
     expect_mkdir_errno(CGROUP2_PATH, EEXIST,
                        "mkdir cgroup2 mount root fails with EEXIST");
+    test_delegation();
 
     char buf[4096];
     ssize_t nread = read_text_file(CGROUP2_PATH "/cgroup.procs", buf, sizeof(buf));
