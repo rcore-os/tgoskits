@@ -14,6 +14,7 @@
 #include <sys/stat.h>
 #include <sys/ioctl.h>
 #include <sys/syscall.h>
+#include <poll.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -49,6 +50,104 @@ static int check_initial_termios(int slave)
     }
     PASS("initial flow characters and raw-mode minimum match Linux");
     return 0;
+}
+
+static int packet_failures;
+#define PACKET_CHECK(ok, msg) do { \
+    if (ok) { PASS(msg); } else { FAIL(msg); packet_failures++; } \
+} while (0)
+
+static void expect_packet_status(int master, unsigned char expected, const char *message)
+{
+    struct pollfd ready = {.fd = master, .events = POLLIN | POLLPRI};
+    int count = poll(&ready, 1, 2000);
+    PACKET_CHECK(count == 1 && (ready.revents & (POLLIN | POLLPRI)) == (POLLIN | POLLPRI),
+                 "control packet has normal and priority readiness");
+    unsigned char bytes[16];
+    ssize_t size = syscall(SYS_read, master, bytes, sizeof(bytes));
+    PACKET_CHECK(size == 1 && bytes[0] == expected, message);
+    ready.events = POLLPRI;
+    PACKET_CHECK(poll(&ready, 1, 0) == 0, "reading the status clears priority readiness");
+}
+
+static int test_packet_mode(int master, int slave)
+{
+    struct termios initial;
+    if (tcgetattr(slave, &initial) != 0) return 1;
+    initial.c_iflag |= IXON;
+    initial.c_cc[VSTART] = 0x11;
+    initial.c_cc[VSTOP] = 0x13;
+    if (tcsetattr(slave, TCSANOW, &initial) != 0) return 1;
+    int enabled = 1;
+    if (syscall(SYS_ioctl, master, TIOCPKT, &enabled) != 0) {
+        FAIL("enable PTY packet mode");
+        return 1;
+    }
+    PACKET_CHECK(fcntl(master, F_SETFL, O_NONBLOCK) == 0, "use bounded nonblocking packet reads");
+    int state = 0;
+    PACKET_CHECK(syscall(SYS_ioctl, master, TIOCGPKT, &state) == 0 && state == 1,
+                 "query enabled packet mode");
+    errno = 0;
+    PACKET_CHECK(syscall(SYS_ioctl, slave, TIOCPKT, &enabled) == -1 && errno == ENOTTY,
+                 "only the PTY master accepts packet mode");
+    errno = 0;
+    PACKET_CHECK(syscall(SYS_ioctl, master, TIOCPKT, NULL) == -1 && errno == EFAULT,
+                 "invalid mode pointer is rejected");
+    PACKET_CHECK(syscall(SYS_ioctl, master, TIOCGPKT, &state) == 0 && state == 1,
+                 "failed ioctl preserves packet mode");
+
+    unsigned char bytes[16];
+    PACKET_CHECK(syscall(SYS_write, slave, "A", 1) == 1, "write terminal output");
+    ssize_t size = syscall(SYS_read, master, bytes, sizeof(bytes));
+    PACKET_CHECK(size == 2 && bytes[0] == TIOCPKT_DATA && bytes[1] == 'A',
+                 "each output read starts with a data header");
+    PACKET_CHECK(syscall(SYS_write, slave, "B", 1) == 1, "write for a short packet read");
+    size = syscall(SYS_read, master, bytes, 1);
+    PACKET_CHECK(size == 1 && bytes[0] == TIOCPKT_DATA, "one-byte read returns only the header");
+    size = syscall(SYS_read, master, bytes, sizeof(bytes));
+    PACKET_CHECK(size == 2 && bytes[0] == TIOCPKT_DATA && bytes[1] == 'B',
+                 "header-only read preserves terminal output");
+
+    PACKET_CHECK(syscall(SYS_write, slave, "C", 1) == 1, "queue output before input flush");
+    PACKET_CHECK(syscall(SYS_ioctl, slave, TCFLSH, TCIFLUSH) == 0, "flush slave input");
+    PACKET_CHECK(syscall(SYS_read, master, bytes, 0) == 0, "zero-length read preserves pending status");
+    PACKET_CHECK(syscall(SYS_ioctl, master, TIOCPKT, &enabled) == 0,
+                 "enabling an enabled mode preserves pending status");
+    expect_packet_status(master, TIOCPKT_FLUSHREAD, "input flush has priority over output");
+    size = syscall(SYS_read, master, bytes, sizeof(bytes));
+    PACKET_CHECK(size == 2 && bytes[0] == TIOCPKT_DATA && bytes[1] == 'C',
+                 "control read leaves the output queued");
+    PACKET_CHECK(syscall(SYS_ioctl, slave, TCFLSH, TCOFLUSH) == 0, "flush slave output");
+    expect_packet_status(master, TIOCPKT_FLUSHWRITE, "output flush reports FLUSHWRITE");
+    PACKET_CHECK(syscall(SYS_ioctl, slave, TCFLSH, TCIOFLUSH) == 0, "flush both directions");
+    expect_packet_status(master, TIOCPKT_FLUSHREAD | TIOCPKT_FLUSHWRITE,
+                         "pending flush flags are combined");
+
+    struct termios term;
+    PACKET_CHECK(tcgetattr(slave, &term) == 0, "read terminal settings");
+    term.c_iflag &= ~IXON;
+    PACKET_CHECK(tcsetattr(slave, TCSANOW, &term) == 0, "disable standard flow characters");
+    expect_packet_status(master, TIOCPKT_NOSTOP, "settings report NOSTOP");
+    term.c_iflag |= IXON;
+    term.c_cc[VSTART] = 0x11;
+    term.c_cc[VSTOP] = 0x13;
+    PACKET_CHECK(tcsetattr(slave, TCSANOW, &term) == 0, "restore standard flow characters");
+    expect_packet_status(master, TIOCPKT_DOSTOP, "settings report DOSTOP");
+    term.c_lflag |= EXTPROC;
+    PACKET_CHECK(tcsetattr(slave, TCSANOW, &term) == 0, "enable external input processing");
+    expect_packet_status(master, TIOCPKT_IOCTL, "external processing settings report IOCTL");
+    term.c_lflag &= ~EXTPROC;
+    PACKET_CHECK(tcsetattr(slave, TCSANOW, &term) == 0, "disable external input processing");
+    expect_packet_status(master, TIOCPKT_IOCTL, "leaving external processing reports IOCTL");
+
+    enabled = 0;
+    PACKET_CHECK(syscall(SYS_ioctl, master, TIOCPKT, &enabled) == 0, "disable packet mode");
+    PACKET_CHECK(syscall(SYS_ioctl, master, TIOCGPKT, &state) == 0 && state == 0,
+                 "query disabled packet mode");
+    PACKET_CHECK(syscall(SYS_write, slave, "D", 1) == 1, "write without packet mode");
+    size = syscall(SYS_read, master, bytes, sizeof(bytes));
+    PACKET_CHECK(size == 1 && bytes[0] == 'D', "disabled mode returns unframed output");
+    return packet_failures != 0;
 }
 
 int main(void)
@@ -134,9 +233,10 @@ int main(void)
     }
 
     int settings_failed = check_initial_termios(slave);
+    int packet_failed = test_packet_mode(master, slave);
     close(slave);
     close(master);
-    if (settings_failed) return 1;
+    if (settings_failed || packet_failed) return 1;
     printf("PTY_ALL_PASSED\n");
     return 0;
 }

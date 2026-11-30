@@ -32,7 +32,9 @@ bitflags! {
         ///
         /// Presence of this flag could inform the higher layers to omit
         /// maintaining a position for this file. `read_at` and `write_at` would
-        /// be called with zero offset instead.
+        /// be called with zero offset instead. A successful read also completes
+        /// the request: callers must not join it with another device read.
+        /// Writes retain byte-stream semantics rather than record semantics.
         const STREAM = 0x0001;
 
         /// Indicates that this file should not be cached.
