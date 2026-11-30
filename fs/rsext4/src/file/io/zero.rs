@@ -69,7 +69,8 @@ fn zero_mapped_inode_block_slice<B: BlockIo>(
 /// its larger size only after this succeeds. Nothing puts the bytes back.
 /// A failed write-through can still leave the old bytes on the device; a
 /// shrink then stays pending, and `finish_pending_truncate` zeroes them again
-/// before any later write or preallocation can grow the file over them.
+/// before any later write or preallocation can grow the file over them. A
+/// pending shrink is zeroed only after a commit that holds its new size.
 pub(super) fn zero_mapped_inode_tail<B: BlockIo>(
     device: &mut Jbd2Dev<B>,
     fs: &mut Ext4FileSystem,

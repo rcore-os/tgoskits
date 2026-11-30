@@ -61,6 +61,7 @@ impl InodeResize {
             // Size publication starts a bounded shrink; it is not evidence
             // that all mappings have been detached. Do not infer intent from
             // the current link count, which can change while awaiting I/O.
+            commit_published_shrink(device)?;
             truncate_inode_mapping(
                 device,
                 fs,
@@ -97,13 +98,14 @@ pub fn truncate_inode<B: BlockIo>(
     )
 }
 
-/// Finishes a shrink whose new size and orphan record are already on disk
-/// but whose zeroing or block removal has not completed.
+/// Finishes a shrink that published its new size and orphan record but whose
+/// zeroing or block removal has not completed.
 ///
-/// A restarted shrink can stop there: it may yield for journal space, or
-/// zeroing its EOF tail or a later removal step may fail. The file then has
-/// its new size but may still map blocks past it, and its EOF block may
-/// still hold old bytes past it if the zeroing never reached the device.
+/// A restarted shrink can stop there: the commit of its new size may fail,
+/// it may yield for journal space, or zeroing its EOF tail or a later
+/// removal step may fail. The file then has its new size but may still map
+/// blocks past it, and its EOF block may still hold old bytes past it if the
+/// zeroing never reached the device.
 /// The inode stays in `pending_shrinks` until the shrink finishes, whether
 /// it is still linked or only held open. Orphan recovery finishes it at the
 /// next mount. On a mounted filesystem, truncate, writes that grow the file
@@ -117,6 +119,7 @@ pub(crate) fn finish_pending_truncate<B: BlockIo>(
     if !fs.pending_shrinks.contains(&inode_num) {
         return Ok(());
     }
+    commit_published_shrink(device)?;
     let size = fs.get_inode_by_num(device, inode_num)?.size();
     truncate_inode_mapping(device, fs, inode_num, size, TruncatePurpose::OrphanRecovery)?;
     finish_orphaned_truncate(device, fs, inode_num)
@@ -405,7 +408,10 @@ pub fn truncate<B: BlockIo>(
 /// first removal step to join, and a failure or a crash before that
 /// transaction committed would bring back the old size over a zeroed tail.
 /// Once this succeeds, orphan recovery finishes the shrink and zeroes the
-/// tail after a crash.
+/// tail after a crash. The inode enters `pending_shrinks` before the commit,
+/// with the new size, so a failed commit leaves it pending, and
+/// `commit_published_shrink` commits the new size before anything finishes
+/// the shrink.
 fn begin_restarted_truncate<B: BlockIo>(
     device: &mut Jbd2Dev<B>,
     fs: &mut Ext4FileSystem,
@@ -417,6 +423,8 @@ fn begin_restarted_truncate<B: BlockIo>(
     let updated = fs.with_metadata_transaction(device, 2, |fs, device| {
         // A failure in this transaction restores the set with the rest of
         // the in-memory state, so the shrink is pending only once published.
+        // A failed commit after it leaves the shrink pending, since the
+        // new size stays visible in memory.
         fs.pending_shrinks.insert(inode_num);
         let mut updated = original_inode;
         updated.i_size_lo = truncate_size as u32;
@@ -456,6 +464,21 @@ fn zero_single_transaction_tail<B: BlockIo>(
     }
     zero_mapped_inode_tail(device, fs, inode_num, inode, truncate_size)?;
     Ok(None)
+}
+
+/// Commits the running transaction before a pending shrink is finished.
+///
+/// A pending shrink has published its new size and orphan record, but the
+/// commit that makes them durable may have failed without aborting the
+/// journal, for example when the clock gives a time that no commit record
+/// can hold. They then stay in the running transaction. Finishing the shrink
+/// zeroes its EOF tail in place, outside any transaction, so doing that
+/// before they are durable would let a crash bring back the old size over a
+/// zeroed tail. Committing first keeps the order of the first attempt. A
+/// failed commit leaves the tail as it is and the shrink pending; once the
+/// new size is durable, the commit carries only whatever else is running.
+fn commit_published_shrink<B: BlockIo>(device: &mut Jbd2Dev<B>) -> Ext4Result<()> {
+    device.commit()
 }
 
 fn finish_orphaned_truncate<B: BlockIo>(

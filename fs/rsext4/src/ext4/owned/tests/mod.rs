@@ -124,6 +124,6 @@ struct TestClock;
 
 impl Clock for TestClock {
     fn now(&self) -> Ext4Result<Ext4Timestamp> {
-        Ok(Ext4Timestamp::new(1_700_000_000, 0))
+        Ok(pending_shrink::clock_time())
     }
 }

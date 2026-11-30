@@ -40,6 +40,7 @@ pub struct Ext4FileSystem {
     pub(crate) system_zones: SystemZoneMap,
     /// Inodes whose shrink published its new size and orphan record but has
     /// not yet zeroed the old EOF tail and detached every block past it.
+    /// Their commit may have failed, so finishing one commits first.
     ///
     /// Membership is in-memory only: orphan recovery finishes these shrinks
     /// at the next mount. Removing an inode from the orphan chain removes it
