@@ -2,6 +2,7 @@ use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex as StdMutex;
 
+use ax_block::{BlockError, BlockResult};
 use axfs_ng_vfs::{CreateAttr, CreateSpec};
 use rsext4::{
     EXT4_SUPER_MAGIC, MkfsOptions, SUPERBLOCK_OFFSET, SUPERBLOCK_SIZE, endian::DiskFormat,
@@ -9,7 +10,6 @@ use rsext4::{
 };
 
 use super::*;
-use crate::{BlockError, BlockResult};
 
 mod inode_io;
 mod inode_load;
@@ -183,8 +183,8 @@ fn mount_test_storage(
 
     (
         Ext4Filesystem {
-            id: FilesystemId::allocate(crate::filesystem_domain()),
-            cache: Arc::new(crate::file::PageCacheHost),
+            id: FilesystemId::allocate(ax_fs_ng::filesystem_domain()),
+            cache: ax_fs_ng::block_filesystem::page_cache_host(),
             self_ref: Weak::new(),
             inode_metadata: ext4.inode_metadata_reader(),
             lifecycle: Mutex::new(()),
@@ -213,7 +213,7 @@ fn mount_test_storage(
 // identity before moving that backend behind its final Arc.
 fn publish_fixture(mut backend: Ext4Filesystem) -> (Arc<Ext4Filesystem>, Filesystem) {
     let mut retained = None;
-    let vfs = Filesystem::try_new_with(crate::filesystem_domain(), |id| {
+    let vfs = Filesystem::try_new_with(ax_fs_ng::filesystem_domain(), |id| {
         backend.id = id;
         let backend = Arc::new_cyclic(|weak| {
             backend.self_ref = weak.clone();
@@ -315,7 +315,7 @@ fn final_root_reference_releases_the_backing_device() {
         read_only: false,
         flushes,
     };
-    let filesystem = crate::fs::ext4::mount_test_volume(
+    let filesystem = crate::ext4::mount_test_volume(
         Box::new(device),
         BlockRegion::from_num_blocks((TEST_DEVICE_BYTES / TEST_SECTOR_BYTES) as u64),
         false,

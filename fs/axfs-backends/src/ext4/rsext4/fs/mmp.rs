@@ -3,8 +3,9 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use ax_block::os::BlockNotification;
+
 use super::*;
-use crate::os::BlockNotification;
 
 impl Ext4Filesystem {
     pub(super) fn start_mmp_worker(&self) -> VfsResult<()> {
@@ -42,7 +43,7 @@ fn run_mmp_worker(
     let Some(mut interval) = interval else {
         return;
     };
-    let mut last_refresh = crate::os::monotonic_time();
+    let mut last_refresh = ax_block::os::time::monotonic_time();
 
     // Linux also runs kmmpd without a delay when a crafted image contains a
     // zero update interval. Do not reinterpret zero as "disable ownership".
@@ -51,7 +52,7 @@ fn run_mmp_worker(
         if stopping.load(Ordering::Acquire) {
             break;
         }
-        let now = crate::os::monotonic_time();
+        let now = ax_block::os::time::monotonic_time();
         let elapsed = now.saturating_sub(last_refresh);
         let Some(filesystem) = filesystem.upgrade() else {
             break;

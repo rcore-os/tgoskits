@@ -4,15 +4,15 @@ mod rsext4;
 use alloc::{boxed::Box, string::String, sync::Arc};
 
 use ax_block::{BlockDevice, BlockResult, VolumePermissions, block::BlockRegion};
-use axfs_ng_vfs::{Filesystem, VfsDomain, VfsError, VfsResult};
-
-use self::rsext4::{Ext4Filesystem, MountedExt4, ext4_error_to_vfs_error, prepare_root_growth};
-use crate::{
+use ax_fs_ng::{
     BlockFilesystemType,
     block_filesystem::{
         self, BlockFilesystemBackend, BlockFilesystemGrower, PreparedBlockFilesystem,
     },
 };
+use axfs_ng_vfs::{CacheHost, Filesystem, VfsDomain, VfsError, VfsResult};
+
+use self::rsext4::{Ext4Filesystem, MountedExt4, ext4_error_to_vfs_error, prepare_root_growth};
 
 struct Ext4Backend;
 
@@ -35,16 +35,10 @@ impl BlockFilesystemBackend for Ext4Backend {
         device: Box<dyn BlockDevice>,
         region: BlockRegion,
         readonly: bool,
+        cache: Arc<dyn CacheHost>,
         permissions: Option<VolumePermissions>,
     ) -> VfsResult<Filesystem> {
-        Ext4Filesystem::new_with_access(
-            device,
-            region,
-            readonly,
-            permissions,
-            domain,
-            Arc::new(crate::file::PageCacheHost),
-        )
+        Ext4Filesystem::new_with_access(device, region, readonly, permissions, domain, cache)
     }
 
     fn grower(&self) -> Option<&dyn BlockFilesystemGrower> {
@@ -55,8 +49,12 @@ impl BlockFilesystemBackend for Ext4Backend {
 struct PreparedExt4(MountedExt4);
 
 impl PreparedBlockFilesystem for PreparedExt4 {
-    fn into_filesystem(self: Box<Self>, domain: &Arc<VfsDomain>) -> VfsResult<Filesystem> {
-        Ext4Filesystem::from_mounted(self.0, None, domain, Arc::new(crate::file::PageCacheHost))
+    fn into_filesystem(
+        self: Box<Self>,
+        domain: &Arc<VfsDomain>,
+        cache: Arc<dyn CacheHost>,
+    ) -> VfsResult<Filesystem> {
+        Ext4Filesystem::from_mounted(self.0, None, domain, cache)
     }
 }
 
@@ -98,8 +96,8 @@ pub fn register_ext4() -> VfsResult<()> {
 
 #[cfg(test)]
 pub(crate) fn test_register_ext4() {
-    static REGISTERED: ax_lazyinit::OnceLock<()> = ax_lazyinit::OnceLock::new();
-    REGISTERED.call_once(|| register_ext4().expect("test ext4 registration succeeds"));
+    static REGISTERED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    REGISTERED.get_or_init(|| register_ext4().expect("test ext4 registration succeeds"));
 }
 
 #[cfg(test)]
@@ -110,10 +108,14 @@ pub(crate) fn mount_test_volume(
     permissions: Option<VolumePermissions>,
 ) -> VfsResult<Filesystem> {
     Ext4Backend.mount(
-        crate::filesystem_domain(),
+        ax_fs_ng::filesystem_domain(),
         device,
         region,
         readonly,
+        ax_fs_ng::block_filesystem::page_cache_host(),
         permissions,
     )
 }
+
+#[cfg(all(test, feature = "host-test"))]
+mod boot_tests;

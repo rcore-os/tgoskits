@@ -3,11 +3,13 @@
 use alloc::{boxed::Box, string::String, sync::Arc};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use super::*;
-use crate::{
-    BlockError, block_error_to_vfs_error,
-    os::{BlockNotification, BlockThread, runtime_ops, sync::RawSpinLock},
+use ax_block::{
+    BlockError,
+    os::{BlockNotification, BlockThread, sync::RawSpinLock, task::runtime_ops},
 };
+use ax_fs_ng::block_error_to_vfs_error;
+
+use super::*;
 
 type WorkerEntry = fn(Weak<Ext4Filesystem>, Arc<dyn BlockNotification>, Arc<AtomicBool>);
 

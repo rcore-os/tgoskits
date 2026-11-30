@@ -9,7 +9,9 @@ license.workspace = true
 [features]
 default = []
 fat = ["dep:ax-block", "dep:ax-fs-ng", "dep:axfs-ng-vfs", "dep:ax-sync", "dep:chrono", "dep:fatfs", "dep:log", "dep:slab"]
-host-test = ["fat", "ax-block/host-test", "ax-sync/host-test", "axfs-ng-vfs/host-test"]
+ext4 = ["dep:ax-block", "dep:ax-fs-ng", "dep:axfs-ng-vfs", "dep:rsext4", "dep:log"]
+vfs = ["ax-fs-ng?/vfs"]
+host-test = ["fat", "ext4", "ax-fs-ng/host-test", "ax-block/host-test", "ax-sync/host-test", "axfs-ng-vfs/host-test"]
 
 [dependencies]
 ax-block = { workspace = true, optional = true, features = ["cache"] }
@@ -20,6 +22,7 @@ chrono = { workspace = true, optional = true }
 fatfs = { package = "starry-fatfs", version = "0.4.1-preview.2", default-features = false, optional = true, features = ["alloc", "lfn", "log_level_trace", "unicode"] }
 slab = { version = "0.4", default-features = false, optional = true }
 log = { workspace = true, optional = true }
+rsext4 = { workspace = true, optional = true }
 
 [target.'cfg(not(target_os = "none"))'.dev-dependencies]
 ax-block = { workspace = true, features = ["host-test", "write-zeroes"] }

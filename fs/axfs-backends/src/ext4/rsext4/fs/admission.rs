@@ -1,8 +1,7 @@
 //! Separate temporary reconfiguration pauses from terminal operation closure.
 
+use ax_block::os::{sync::RawSpinLock, waiters::TaskWaiters};
 use rsext4::{Ext4Error, Ext4Result};
-
-use crate::os::{sync::RawSpinLock, waiters::TaskWaiters};
 
 /// Counts operations and owns the waiters for drain and resume transitions.
 pub(super) struct Admission {
@@ -103,14 +102,14 @@ impl Admission {
         self.changed.wait_while(should_wait).map_err(|error| {
             log::error!("ext4 operation wait failed: {error}");
             match error {
-                crate::BlockError::NoMemory => Ext4Error::no_memory(),
-                crate::BlockError::WouldBlock | crate::BlockError::ResourceBusy => {
+                ax_block::BlockError::NoMemory => Ext4Error::no_memory(),
+                ax_block::BlockError::WouldBlock | ax_block::BlockError::ResourceBusy => {
                     Ext4Error::busy()
                 }
-                crate::BlockError::RuntimeUnavailable | crate::BlockError::Unsupported => {
+                ax_block::BlockError::RuntimeUnavailable | ax_block::BlockError::Unsupported => {
                     Ext4Error::unsupported_capability("runtime:operation_wait")
                 }
-                crate::BlockError::TimedOut => Ext4Error::timeout(),
+                ax_block::BlockError::TimedOut => Ext4Error::timeout(),
                 _ => Ext4Error::io(),
             }
             .with_operation("filesystem:operation_wait")

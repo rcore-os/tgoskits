@@ -2,7 +2,6 @@
 //! The growth submodule completes eligible disk changes before a root is shared.
 
 mod grow;
-
 use alloc::{
     borrow::Cow,
     collections::BTreeMap,
@@ -15,8 +14,8 @@ use alloc::{
 #[cfg(axtest)]
 use ax_lazyinit::OnceLock;
 use axfs_ng_vfs::{CreateAttr, CreateSpec, Location, NodePermission, NodeType, VfsError};
-#[cfg(all(test, feature = "ext4"))]
-use rsext4::{endian::DiskFormat, superblock::Ext4Superblock};
+#[cfg(all(feature = "native-block", feature = "host-test"))]
+pub use grow::host_test;
 
 #[cfg(any(feature = "native-block", test))]
 use crate::volume::Error as VolumeError;
@@ -1109,7 +1108,7 @@ fn log_disk(disk_index: usize, device_name: &str, partitions: &[DetectedPartitio
     }
 }
 
-#[cfg(any(axtest, all(test, feature = "ext4")))]
+#[cfg(any(axtest, all(test, feature = "native-block")))]
 fn axtest_protected_regions(
     partitions: &[DetectedPartition],
     raw_filesystem_region: Option<BlockRegion>,
@@ -2045,14 +2044,14 @@ mod tests {
             }
         }
 
-        #[cfg(feature = "ext4")]
+        #[cfg(feature = "native-block")]
         fn with_raw_ext4_magic(mut self) -> Self {
             let magic_offset = 2 * 512 + 0x38;
             self.data[magic_offset..magic_offset + 2].copy_from_slice(&0xEF53_u16.to_le_bytes());
             self
         }
 
-        #[cfg(feature = "ext4")]
+        #[cfg(feature = "native-block")]
         fn fail_next_raw_filesystem_probe(mut self) -> Self {
             self.raw_probe_failures = 1;
             self
@@ -2072,22 +2071,22 @@ mod tests {
             512
         }
 
-        #[cfg(feature = "ext4")]
+        #[cfg(feature = "native-block")]
         fn physical_block_size(&self) -> usize {
             512
         }
 
-        #[cfg(feature = "ext4")]
+        #[cfg(feature = "native-block")]
         fn is_read_only(&self) -> bool {
             false
         }
 
-        #[cfg(feature = "ext4")]
+        #[cfg(feature = "native-block")]
         fn supports_flush(&self) -> bool {
             true
         }
 
-        #[cfg(feature = "ext4")]
+        #[cfg(feature = "native-block")]
         fn supports_fua(&self) -> bool {
             false
         }
@@ -2129,7 +2128,7 @@ mod tests {
             Ok(())
         }
 
-        #[cfg(feature = "ext4")]
+        #[cfg(feature = "native-block")]
         fn write_block_fua(&mut self, _block_id: u64, _buf: &[u8]) -> BlockResult {
             Err(BlockError::Unsupported)
         }
@@ -2138,6 +2137,77 @@ mod tests {
         fn flush(&mut self) -> BlockResult {
             Ok(())
         }
+    }
+
+    #[cfg(feature = "native-block")]
+    fn register_fixture_backend() {
+        use alloc::boxed::Box;
+
+        use axfs_ng_vfs::{CacheHost, Filesystem, VfsDomain, VfsResult};
+
+        use crate::block_filesystem::{BlockFilesystemBackend, register};
+
+        struct FixtureBackend;
+
+        impl BlockFilesystemBackend for FixtureBackend {
+            fn probe(
+                &self,
+                device: &mut dyn FsBlockDevice,
+                region: BlockRegion,
+            ) -> BlockResult<bool> {
+                if region.num_blocks() < 3 {
+                    return Ok(false);
+                }
+                let mut metadata = [0; 512];
+                device.read_block(region.start_lba + 2, &mut metadata)?;
+                Ok(metadata[0x38..0x3a] == 0xef53u16.to_le_bytes())
+            }
+
+            fn read_uuid(
+                &self,
+                device: &mut dyn FsBlockDevice,
+                region: BlockRegion,
+            ) -> VfsResult<Option<String>> {
+                if region.num_blocks() < 3 {
+                    return Err(VfsError::InvalidInput);
+                }
+                let mut metadata = [0; 512];
+                device
+                    .read_block(region.start_lba + 2, &mut metadata)
+                    .map_err(crate::block_error_to_vfs_error)?;
+                if metadata[0x38..0x3a] != 0xef53u16.to_le_bytes() {
+                    return Err(VfsError::InvalidData);
+                }
+                let uuid = &metadata[0x68..0x78];
+                if uuid.iter().all(|byte| *byte == 0) {
+                    return Ok(None);
+                }
+                use core::fmt::Write;
+                let mut value = String::new();
+                for (index, byte) in uuid.iter().enumerate() {
+                    if matches!(index, 4 | 6 | 8 | 10) {
+                        value.push('-');
+                    }
+                    write!(value, "{byte:02x}").unwrap();
+                }
+                Ok(Some(value))
+            }
+
+            fn mount(
+                &self,
+                _domain: &Arc<VfsDomain>,
+                _device: Box<dyn FsBlockDevice>,
+                _region: BlockRegion,
+                _readonly: bool,
+                _cache: Arc<dyn CacheHost>,
+                _permissions: Option<ax_block::VolumePermissions>,
+            ) -> VfsResult<Filesystem> {
+                Err(VfsError::OperationNotSupported)
+            }
+        }
+
+        static REGISTERED: ax_lazyinit::OnceLock<()> = ax_lazyinit::OnceLock::new();
+        REGISTERED.call_once(|| register(BlockFilesystemType::new("ext4"), &FixtureBackend).unwrap());
     }
 
     fn mbr_partition(
@@ -2176,11 +2246,11 @@ mod tests {
 
     /// Resolves identities through production discovery and candidate building,
     /// isolates bad media/partition reads, and rejects missing/duplicate roots.
-    #[cfg(feature = "ext4")]
+    #[cfg(feature = "native-block")]
     #[test]
     fn uuid_root_lookup_uses_filesystem_identity_and_rejects_ambiguity() {
-        #[cfg(feature = "ext4")]
-        crate::fs::ext4::test_register_ext4();
+        #[cfg(feature = "native-block")]
+        register_fixture_backend();
         {
             let kind = BlockFilesystemType::new("ext4");
             let expected = "00010203-0405-0607-0809-0a0b0c0d0e0f";
@@ -2322,11 +2392,11 @@ mod tests {
         assert_eq!(dev.remaining_failures, 0);
     }
 
-    #[cfg(feature = "ext4")]
+    #[cfg(feature = "native-block")]
     #[test]
     fn raw_filesystem_protection_uses_the_production_scan_and_probe_chain() {
-        #[cfg(feature = "ext4")]
-        crate::fs::ext4::test_register_ext4();
+        #[cfg(feature = "native-block")]
+        register_fixture_backend();
         let mut dev = FlakyMetadataDevice::new(0).with_raw_ext4_magic();
         let mut reader = VolumeReader::new(&mut dev);
         let scan = scan_volumes(&mut reader, DiskId(0)).unwrap();
@@ -2350,11 +2420,11 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "ext4")]
+    #[cfg(feature = "native-block")]
     #[test]
     fn raw_filesystem_probe_failure_remains_unknown_after_device_recovery() {
-        #[cfg(feature = "ext4")]
-        crate::fs::ext4::test_register_ext4();
+        #[cfg(feature = "native-block")]
+        register_fixture_backend();
         let mut dev = FlakyMetadataDevice::new(0)
             .with_raw_ext4_magic()
             .fail_next_raw_filesystem_probe();

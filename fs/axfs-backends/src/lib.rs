@@ -2,7 +2,7 @@
 
 #![no_std]
 
-#[cfg(feature = "fat")]
+#[cfg(any(feature = "fat", feature = "ext4"))]
 extern crate alloc;
 #[cfg(test)]
 extern crate ax_runtime;
@@ -14,3 +14,6 @@ mod fat;
 
 #[cfg(feature = "fat")]
 pub use fat::register_vfat;
+
+#[cfg(feature = "ext4")]
+pub mod ext4;

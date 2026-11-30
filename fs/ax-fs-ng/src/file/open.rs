@@ -158,8 +158,7 @@ impl OpenOptions {
         self
     }
 
-    /// Sets the option to open the file with direct I/O.\
-    #[cfg(feature = "vfs")]
+    /// Sets the option to open the file with direct I/O.
     pub fn direct(&mut self, direct: bool) -> &mut Self {
         self.direct = direct;
         self
@@ -303,13 +302,11 @@ impl OpenOptions {
     }
 
     /// Opens a file at the given [`Location`] using these options.
-    #[cfg(feature = "vfs")]
     pub fn open_loc(&self, loc: Location) -> VfsResult<OpenResult> {
         self.open_loc_with_credentials(loc, &AllowAllPolicy)
     }
 
     /// Opens an already-resolved location using the supplied DAC credentials.
-    #[cfg(feature = "vfs")]
     pub fn open_loc_with_credentials(
         &self,
         loc: Location,

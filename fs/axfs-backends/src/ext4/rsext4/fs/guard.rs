@@ -2,8 +2,9 @@
 
 use core::ops::{Deref, DerefMut};
 
+use ax_block::os::sync::{Mutex, MutexGuard};
+
 use super::{Ext4State, admission::Admission};
-use crate::os::sync::{Mutex, MutexGuard};
 
 pub(crate) struct Ext4Guard<'a> {
     cached_writes: &'a Admission,

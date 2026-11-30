@@ -36,15 +36,15 @@ impl Ext4Filesystem {
         permissions
             .restore_read_write()
             .map_err(|error| match error {
-                crate::BlockError::Unsupported => VfsError::PermissionDenied,
-                error => crate::block_error_to_vfs_error(error),
+                ax_block::BlockError::Unsupported => VfsError::PermissionDenied,
+                error => ax_fs_ng::block_error_to_vfs_error(error),
             })?;
         let mut writable = previous;
         writable.readonly = false;
         if let Err(error) = state.ext4.remount(writable) {
             permissions
                 .restrict_read_only()
-                .map_err(crate::block_error_to_vfs_error)?;
+                .map_err(ax_fs_ng::block_error_to_vfs_error)?;
             return Err(into_vfs_err(error));
         }
         let needs_mmp = state.ext4.mmp_refresh_interval().is_some();
@@ -59,7 +59,7 @@ impl Ext4Filesystem {
             }
             permissions
                 .restrict_read_only()
-                .map_err(crate::block_error_to_vfs_error)?;
+                .map_err(ax_fs_ng::block_error_to_vfs_error)?;
             return Err(error);
         }
         Ok(())

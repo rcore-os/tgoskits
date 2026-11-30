@@ -14,7 +14,7 @@ use ax_fs_ng::{
     BlockFilesystemType, block_error_to_vfs_error,
     block_filesystem::{self, BlockFilesystemBackend},
 };
-use axfs_ng_vfs::{Filesystem, VfsDomain, VfsResult};
+use axfs_ng_vfs::{CacheHost, Filesystem, VfsDomain, VfsResult};
 use fatfs::SeekFrom;
 
 pub use self::fs::FatFilesystem;
@@ -41,6 +41,7 @@ impl BlockFilesystemBackend for VfatBackend {
         device: Box<dyn BlockDevice>,
         region: BlockRegion,
         readonly: bool,
+        _cache: Arc<dyn CacheHost>,
         permissions: Option<VolumePermissions>,
     ) -> VfsResult<Filesystem> {
         if readonly && let Some(permissions) = &permissions {

@@ -39,7 +39,7 @@ impl CachedFileRegistry {
         }
     }
 
-    #[cfg(feature = "ext4")]
+    #[cfg(feature = "native-block")]
     fn release(&self, file: &Arc<CachedFileShared>) {
         let removed = {
             let mut registry = self.files.write();
@@ -215,7 +215,7 @@ pub(super) fn snapshot_cached_files() -> AllocVec<Arc<CachedFileShared>> {
 ///
 /// The removed `Arc` is dropped only after releasing the registry spin lock:
 /// destroying a cached file can take its sleepable page-cache lock.
-#[cfg(feature = "ext4")]
+#[cfg(feature = "native-block")]
 pub(super) fn release_cached_file(file: &Arc<CachedFileShared>) {
     GLOBAL_CACHED_FILES.release(file);
 }
@@ -501,7 +501,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "ext4")]
+    #[cfg(feature = "native-block")]
     #[test]
     fn registry_does_not_restore_retired_cache_owners_after_pruning() {
         // Retire cached owners after a scan while checking registry visibility.

@@ -2,12 +2,9 @@
 
 use alloc::sync::Arc;
 
+use ax_block::os::{sync::RawSpinLock, waiters::TaskWaiters};
+use ax_fs_ng::block_error_to_vfs_error;
 use axfs_ng_vfs::{VfsError, VfsResult};
-
-use crate::{
-    error::block_error_to_vfs_error,
-    os::{sync::RawSpinLock, waiters::TaskWaiters},
-};
 
 pub(crate) struct AccessGate {
     state: RawSpinLock<AccessState>,

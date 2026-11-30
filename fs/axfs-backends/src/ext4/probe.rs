@@ -1,9 +1,8 @@
 use alloc::{format, string::String, vec::Vec};
 
+use ax_block::{BlockDevice as FsBlockDevice, BlockResult, block::BlockRegion};
 use axfs_ng_vfs::VfsError;
 use rsext4::{endian::DiskFormat, superblock::Ext4Superblock};
-
-use crate::{BlockRegion, BlockResult, block::FsBlockDevice};
 
 pub(super) fn matches_format(
     dev: &mut dyn FsBlockDevice,
@@ -111,7 +110,7 @@ pub(crate) fn read_filesystem_bytes(
     let mut bytes = alloc::vec![0; size];
     device
         .read_block(start, &mut bytes)
-        .map_err(crate::block_error_to_vfs_error)?;
+        .map_err(ax_fs_ng::block_error_to_vfs_error)?;
     let within = offset % block_size;
     bytes.copy_within(within..within + length, 0);
     bytes.truncate(length);

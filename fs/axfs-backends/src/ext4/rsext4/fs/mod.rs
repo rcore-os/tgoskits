@@ -20,6 +20,7 @@ mod write;
 mod writeback;
 pub(crate) use access::AccessGate;
 use admission::Admission;
+use ax_block::{BlockDevice as FsBlockDevice, block::BlockRegion, os::sync::Mutex};
 use axfs_ng_vfs::{
     CacheHost, CacheWriteback, DirEntry, DirNode, Filesystem, FilesystemId, FilesystemMountLease,
     FilesystemOps, InodeId, Reference, StatFs, VfsDomain, VfsError, VfsResult, WeakDirEntry,
@@ -37,10 +38,6 @@ use writeback::Writeback;
 use super::{
     Ext4Clock, Ext4Delay, Ext4Disk, Ext4Entropy, Ext4Observer, Inode, MountedExt4,
     util::into_vfs_err,
-};
-use crate::{
-    block::{BlockRegion, FsBlockDevice},
-    os::sync::Mutex,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,14 +242,14 @@ impl Ext4Filesystem {
         }
         .map_err(into_vfs_err)?;
         if !readonly && ext4.options().readonly {
-            warn!("ext4 recovery required a read-only fallback mount");
+            log::warn!("ext4 recovery required a read-only fallback mount");
         }
         if ext4.options().readonly
             && let Some(permissions) = &permissions
         {
             permissions
                 .restrict_read_only()
-                .map_err(crate::block_error_to_vfs_error)?;
+                .map_err(ax_fs_ng::block_error_to_vfs_error)?;
         }
         Self::from_mounted(ext4, permissions, domain, cache)
     }

@@ -2,15 +2,15 @@
 
 use core::{cell::Cell, sync::atomic::AtomicBool};
 
+use ax_fs_ng::{
+    file::{CacheMappingEndpoint, CacheMappingEvent, CacheMappingResult, CachedFile},
+    os::memory::test_support::with_test_page_provider,
+};
 use axfs_ng_vfs::{
     CachedWriteGuard, FileRangeOperation, Location, Mountpoint, NodePermission, PreallocationMode,
 };
 
 use super::*;
-use crate::{
-    file::{CacheMappingEndpoint, CacheMappingEvent, CacheMappingResult, CachedFile},
-    os::memory::test_support::with_test_page_provider,
-};
 
 std::thread_local! {
     static FAIL_NEXT_WRITE: Cell<bool> = const { Cell::new(false) };

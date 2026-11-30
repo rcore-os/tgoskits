@@ -12,6 +12,8 @@
 extern crate alloc;
 #[cfg(test)]
 extern crate ax_runtime;
+#[cfg(all(not(test), feature = "host-test"))]
+extern crate std;
 
 #[macro_use]
 extern crate log;
@@ -31,8 +33,6 @@ pub mod bundle;
 mod error;
 pub mod file;
 pub mod fops;
-#[cfg(feature = "ext4")]
-pub use fs::register_ext4;
 mod fs;
 pub mod initramfs;
 pub mod migration;

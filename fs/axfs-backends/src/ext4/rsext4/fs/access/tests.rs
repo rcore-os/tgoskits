@@ -123,7 +123,7 @@ fn real_waiter_wakes_after_the_final_reader_releases() {
         time::{Duration, Instant},
     };
 
-    crate::os::task::install_test_runtime_ops();
+    ax_block::os::task::install_test_runtime_ops();
     let gate = Arc::new(AccessGate::new());
     let first = gate.read().unwrap();
     let second = gate.read().unwrap();
@@ -136,7 +136,7 @@ fn real_waiter_wakes_after_the_final_reader_releases() {
     // Scheduling only chooses when registration happens, not the tested order.
     // The deadline is a failure watchdog, never the progress predicate.
     let deadline = Instant::now() + Duration::from_secs(5);
-    while gate.changed.len() == 0 {
+    while gate.changed.is_empty() {
         assert!(
             Instant::now() < deadline,
             "writer never registered its wait"

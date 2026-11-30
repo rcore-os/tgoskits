@@ -3,6 +3,10 @@ mod inode;
 mod util;
 use alloc::boxed::Box;
 
+use ax_block::{
+    BlockDevice as FsBlockDevice,
+    block::{BlockRegion, RegionBlockDevice},
+};
 pub use fs::*;
 pub use inode::*;
 use rsext4::{
@@ -11,8 +15,6 @@ use rsext4::{
     error::{Ext4Error, Ext4Result},
 };
 pub(crate) use util::into_vfs_err as ext4_error_to_vfs_error;
-
-use crate::block::{BlockRegion, FsBlockDevice, RegionBlockDevice};
 
 pub(crate) struct Ext4Disk {
     device: RegionBlockDevice<Box<dyn FsBlockDevice>>,
@@ -45,16 +47,16 @@ impl Observer for Ext4Observer {
 
 impl EntropySource for Ext4Entropy {
     fn fill_bytes(&mut self, output: &mut [u8]) -> Ext4Result<()> {
-        if !crate::os::has_entropy_provider() {
+        if !ax_fs_ng::os::has_entropy_provider() {
             return Err(Ext4Error::unsupported_capability("runtime:entropy"));
         }
-        crate::os::fill_entropy(output).map_err(|_| Ext4Error::io())
+        ax_fs_ng::os::fill_entropy(output).map_err(|_| Ext4Error::io())
     }
 }
 
 impl Delay for Ext4Delay {
     fn wait(&mut self, duration: core::time::Duration) -> Ext4Result<()> {
-        let runtime = crate::os::runtime_ops()
+        let runtime = ax_block::os::task::runtime_ops()
             .map_err(|_| Ext4Error::unsupported_capability("runtime:delay"))?;
         if !runtime.can_block() {
             return Err(Ext4Error::unsupported_capability("runtime:blocking_delay"));
@@ -116,9 +118,9 @@ impl BlockIo for Ext4Disk {
         self.device
             .write_zeroes(&regions)
             .map_err(|error| match error {
-                crate::BlockError::NoMemory => Ext4Error::no_memory(),
-                crate::BlockError::Unsupported => Ext4Error::unsupported(),
-                crate::BlockError::InvalidRequest => Ext4Error::invalid_input(),
+                ax_block::BlockError::NoMemory => Ext4Error::no_memory(),
+                ax_block::BlockError::Unsupported => Ext4Error::unsupported(),
+                ax_block::BlockError::InvalidRequest => Ext4Error::invalid_input(),
                 _ => Ext4Error::io(),
             })
     }
@@ -212,7 +214,7 @@ impl BlockIo for Ext4Disk {
 
 impl rsext4::Clock for Ext4Clock {
     fn now(&self) -> Ext4Result<Ext4Timestamp> {
-        let dur = crate::os::wall_time();
+        let dur = ax_block::os::time::wall_time();
         let seconds = i64::try_from(dur.as_secs()).map_err(|_| Ext4Error::overflow())?;
         Ok(Ext4Timestamp::new(seconds, dur.subsec_nanos()))
     }
@@ -221,10 +223,10 @@ impl rsext4::Clock for Ext4Clock {
 impl rsext4::ForkBlockIo for Ext4Disk {
     fn fork_io(&self) -> Ext4Result<Self> {
         let device = self.device.fork_region().map_err(|error| match error {
-            crate::BlockError::Unsupported => {
+            ax_block::BlockError::Unsupported => {
                 Ext4Error::unsupported_capability("runtime:independent_block_io")
             }
-            crate::BlockError::NoMemory => Ext4Error::no_memory(),
+            ax_block::BlockError::NoMemory => Ext4Error::no_memory(),
             _ => Ext4Error::io(),
         })?;
         Ok(Self {
@@ -239,10 +241,10 @@ mod tests {
     use alloc::sync::Arc;
     use core::sync::atomic::{AtomicUsize, Ordering};
 
+    use ax_block::BlockResult;
     use rsext4::Ext4ErrorKind;
 
     use super::*;
-    use crate::BlockResult;
 
     struct CapabilityDevice {
         read_only: bool,

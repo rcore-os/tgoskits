@@ -1,9 +1,9 @@
 //! Allocation references exist independently of VFS wrapper publication.
 
+use ax_fs_ng::file::CachedFile;
 use rsext4::{FileName, FilePermissions, MutationContext};
 
 use super::*;
-use crate::file::CachedFile;
 
 #[test]
 fn unlink_reaps_a_closed_clean_cached_inode_before_the_next_unlink() {

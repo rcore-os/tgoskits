@@ -2,10 +2,10 @@
 
 use core::time::Duration;
 
+use ax_fs_ng::file::OpenOptions;
 use axfs_ng_vfs::{Location, MetadataUpdate, Mountpoint, NodePermission};
 
 use super::*;
-use crate::file::{File, FileBackend, FileFlags};
 
 #[test]
 fn metadata_owner_and_times_remain_durable_after_explicit_sync() {
@@ -26,7 +26,6 @@ fn metadata_owner_and_times_remain_durable_after_explicit_sync() {
         // Nanoseconds, and a time past 2106 that needs the extra epoch bits.
         atime: Some(Duration::new(123, 456_789_012)),
         mtime: Some(Duration::new(5_000_000_000, 999_999_999)),
-        ..Default::default()
     };
 
     file.update_metadata(update.clone()).unwrap();
@@ -68,7 +67,13 @@ fn read_close_changes_atime_without_forcing_a_filesystem_commit() {
         .unwrap();
     filesystem.sync_to_disk().unwrap();
     let before = flushes.load(Ordering::Relaxed);
-    let file = File::new(FileBackend::new_direct(entry.clone()), FileFlags::READ);
+    let file = OpenOptions::new()
+        .read(true)
+        .direct(true)
+        .open_loc(entry.clone())
+        .unwrap()
+        .into_file()
+        .unwrap();
     let mut bytes = [0; 5];
 
     assert_eq!(file.read(&mut bytes[..]).unwrap(), bytes.len());
@@ -107,13 +112,12 @@ fn mount_background(
 
 #[test]
 fn boot_directory_exchange_replaces_assets_and_preserves_open_old_files() {
-    crate::os::memory::test_support::with_test_page_provider(true, |_| {
+    ax_fs_ng::os::memory::test_support::with_test_page_provider(true, |_| {
+        use ax_fs_ng::{MemoryFs, root::host_test::FsContext};
         use axfs_ng_vfs::{AllowAllPolicy, Mountpoint, NodePermission};
 
-        use crate::{MemoryFs, highlevel::FsContext};
-
         let (storage, flushes) = formatted_test_storage();
-        let filesystem = crate::fs::ext4::mount_test_volume(
+        let filesystem = crate::ext4::mount_test_volume(
             Box::new(SharedMemoryDevice {
                 storage,
                 read_only: false,
@@ -141,16 +145,16 @@ fn boot_directory_exchange_replaces_assets_and_preserves_open_old_files() {
             }
         }
         target.write("/guest/builtin/old", b"old contents").unwrap();
-        let old_file = crate::file::File::open(&target, "/guest/builtin/old").unwrap();
+        let old_file = ax_fs_ng::file::File::open(&target, "/guest/builtin/old").unwrap();
         source.write("/guest/builtin/new", b"new contents").unwrap();
         assert_eq!(
-            crate::bundle::install_directory(&source, &target, "/guest/builtin", |_, _| Err(
+            ax_fs_ng::bundle::install_directory(&source, &target, "/guest/builtin", |_, _| Err(
                 VfsError::InvalidData
             )),
             Err(VfsError::InvalidData)
         );
         assert_eq!(target.read("/guest/builtin/old").unwrap(), b"old contents");
-        crate::bundle::install_directory(&source, &target, "/guest/builtin", |_, _| Ok(()))
+        ax_fs_ng::bundle::install_directory(&source, &target, "/guest/builtin", |_, _| Ok(()))
             .unwrap();
         assert_eq!(target.read("/guest/builtin/new").unwrap(), b"new contents");
         assert!(target.resolve("/guest/builtin/old").is_err());

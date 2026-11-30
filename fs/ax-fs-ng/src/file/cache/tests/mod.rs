@@ -7,7 +7,7 @@ use core::{
 #[cfg(feature = "vfs")]
 use std::sync::Barrier;
 use std::sync::Mutex as StdMutex;
-#[cfg(all(feature = "ext4", feature = "vfs"))]
+#[cfg(all(feature = "native-block", feature = "vfs"))]
 use std::sync::mpsc;
 
 use axfs_ng_vfs::{
@@ -70,7 +70,7 @@ static TMPFS_CACHE_TEST_FILESYSTEM: CacheTestFilesystem = CacheTestFilesystem {
     capabilities: FilesystemCapabilities::SHARED_INODE_CACHE
         .union(FilesystemCapabilities::MEMORY_BACKED_PAGES),
 };
-#[cfg(all(feature = "ext4", feature = "vfs"))]
+#[cfg(all(feature = "native-block", feature = "vfs"))]
 static EXT4_CACHE_TEST_FILESYSTEM: CacheTestFilesystem = CacheTestFilesystem {
     name: "shared-inode-cache-test",
     capabilities: FilesystemCapabilities::SHARED_INODE_CACHE,
@@ -1315,7 +1315,7 @@ fn periodic_writeback_skips_a_retired_registry_snapshot() {
     });
 }
 
-#[cfg(all(feature = "ext4", feature = "vfs"))]
+#[cfg(all(feature = "native-block", feature = "vfs"))]
 #[test]
 fn unlink_wins_before_periodic_writeback_rechecks_the_registry_snapshot() {
     with_test_page_provider(true, |_| {
@@ -1349,7 +1349,7 @@ fn unlink_wins_before_periodic_writeback_rechecks_the_registry_snapshot() {
     });
 }
 
-#[cfg(all(feature = "ext4", feature = "vfs"))]
+#[cfg(all(feature = "native-block", feature = "vfs"))]
 #[test]
 fn retirement_waits_for_periodic_writeback_before_registry_removal() {
     with_test_page_provider(true, |_| {
@@ -1420,7 +1420,7 @@ fn retirement_waits_for_periodic_writeback_before_registry_removal() {
     });
 }
 
-#[cfg(all(feature = "ext4", feature = "vfs"))]
+#[cfg(all(feature = "native-block", feature = "vfs"))]
 #[test]
 fn failed_retirement_keeps_dirty_file_registered_for_retry() {
     with_test_page_provider(true, |_| {

@@ -6,13 +6,11 @@ use core::{
     time::Duration,
 };
 
+use ax_block::os::{BlockNotification, task::runtime_ops};
+use ax_fs_ng::block_error_to_vfs_error;
 use rsext4::{Ext4ErrorKind, Ext4Result, PreparedCommit};
 
 use super::*;
-use crate::{
-    block_error_to_vfs_error,
-    os::{BlockNotification, runtime_ops},
-};
 
 const COMMIT_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -93,7 +91,7 @@ impl Ext4Filesystem {
         if ext4.options().readonly {
             return Ok(false);
         }
-        if !crate::os::has_runtime_ops() {
+        if !ax_block::os::task::has_runtime_ops() {
             log::info!("ext4 uses synchronous writeback: task runtime unavailable");
             return Ok(false);
         }
@@ -302,9 +300,9 @@ fn run_writeback_worker(
     notification: Arc<dyn BlockNotification>,
     stopping: Arc<AtomicBool>,
 ) {
-    let mut deadline = crate::os::monotonic_time().saturating_add(COMMIT_INTERVAL);
+    let mut deadline = ax_block::os::time::monotonic_time().saturating_add(COMMIT_INTERVAL);
     while !stopping.load(Ordering::Acquire) {
-        notification.wait_timeout(deadline.saturating_sub(crate::os::monotonic_time()));
+        notification.wait_timeout(deadline.saturating_sub(ax_block::os::time::monotonic_time()));
         if stopping.load(Ordering::Acquire) {
             break;
         }
@@ -313,7 +311,7 @@ fn run_writeback_worker(
         };
         // Anchor the next deadline before I/O: redirty during a slow commit
         // must not incur another full interval after that commit completes.
-        deadline = crate::os::monotonic_time().saturating_add(COMMIT_INTERVAL);
+        deadline = ax_block::os::time::monotonic_time().saturating_add(COMMIT_INTERVAL);
         if let Err(error) = filesystem.periodic_writeback() {
             log::error!("ext4 periodic writeback failed: {error:?}");
         }

@@ -3,7 +3,7 @@
 use alloc::{boxed::Box, collections::BTreeMap, string::String, sync::Arc};
 
 use ax_block::{BlockDevice, BlockResult, VolumePermissions, block::BlockRegion};
-use axfs_ng_vfs::{Filesystem, VfsDomain, VfsError, VfsResult};
+use axfs_ng_vfs::{CacheHost, Filesystem, VfsDomain, VfsError, VfsResult};
 
 use crate::os::sync::Mutex;
 
@@ -40,6 +40,7 @@ pub trait BlockFilesystemBackend: Send + Sync {
         device: Box<dyn BlockDevice>,
         region: BlockRegion,
         readonly: bool,
+        cache: Arc<dyn CacheHost>,
         permissions: Option<VolumePermissions>,
     ) -> VfsResult<Filesystem>;
 
@@ -60,7 +61,11 @@ pub trait BlockFilesystemGrower: Send + Sync {
 
 /// Owns the recovered filesystem before the runtime publishes its block lease.
 pub trait PreparedBlockFilesystem {
-    fn into_filesystem(self: Box<Self>, domain: &Arc<VfsDomain>) -> VfsResult<Filesystem>;
+    fn into_filesystem(
+        self: Box<Self>,
+        domain: &Arc<VfsDomain>,
+        cache: Arc<dyn CacheHost>,
+    ) -> VfsResult<Filesystem>;
 }
 
 struct BlockBackends(Mutex<BTreeMap<BlockFilesystemType, &'static dyn BlockFilesystemBackend>>);
@@ -118,4 +123,10 @@ pub(crate) fn probe_block(
         }
     }
     Ok(None)
+}
+
+/// Returns the cache services for a block backend mounted by this runtime.
+#[cfg(feature = "native-block")]
+pub fn page_cache_host() -> Arc<dyn CacheHost> {
+    Arc::new(crate::file::PageCacheHost)
 }

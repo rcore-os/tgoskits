@@ -23,7 +23,7 @@ use core::{
 };
 
 use ax_io::prelude::*;
-#[cfg(feature = "ext4")]
+#[cfg(feature = "native-block")]
 use axfs_ng_vfs::{CacheHost, CacheWriteback};
 use axfs_ng_vfs::{
     FileNode, FilesystemCapabilities, FilesystemId, InodeId, Location, VfsError, VfsResult,
@@ -298,7 +298,7 @@ struct MappingUpdateGuard<'a> {
     _layout: MutexGuard<'a, ()>,
 }
 
-#[cfg(all(test, feature = "ext4", feature = "vfs"))]
+#[cfg(all(test, feature = "native-block", feature = "vfs"))]
 type RetirementObserver = Arc<dyn Fn() + Send + Sync>;
 
 impl Drop for MappingUpdateGuard<'_> {
@@ -332,7 +332,7 @@ struct CachedFileShared {
     retired: AtomicBool,
     #[cfg(feature = "vfs")]
     background_writeback_requested: AtomicBool,
-    #[cfg(all(test, feature = "ext4", feature = "vfs"))]
+    #[cfg(all(test, feature = "native-block", feature = "vfs"))]
     retirement_observer: Mutex<Option<RetirementObserver>>,
 }
 
@@ -362,7 +362,7 @@ impl CachedFileShared {
             retired: AtomicBool::new(false),
             #[cfg(feature = "vfs")]
             background_writeback_requested: AtomicBool::new(false),
-            #[cfg(all(test, feature = "ext4", feature = "vfs"))]
+            #[cfg(all(test, feature = "native-block", feature = "vfs"))]
             retirement_observer: Mutex::new(None),
         }
     }
@@ -388,7 +388,7 @@ impl CachedFileShared {
             retired: AtomicBool::new(false),
             #[cfg(feature = "vfs")]
             background_writeback_requested: AtomicBool::new(false),
-            #[cfg(all(test, feature = "ext4", feature = "vfs"))]
+            #[cfg(all(test, feature = "native-block", feature = "vfs"))]
             retirement_observer: Mutex::new(None),
         }
     }
@@ -528,7 +528,7 @@ impl CachedFileShared {
         )
     }
 
-    #[cfg(all(feature = "ext4", feature = "vfs"))]
+    #[cfg(all(feature = "native-block", feature = "vfs"))]
     fn mark_unlinked(&self) {
         // Serialize publication with the worker's final lifecycle check and
         // backing I/O. Once this returns, no writeback that observed the old
@@ -562,12 +562,12 @@ impl CachedFileShared {
         self.page_cache.try_lock().is_some()
     }
 
-    #[cfg(all(test, feature = "ext4", feature = "vfs"))]
+    #[cfg(all(test, feature = "native-block", feature = "vfs"))]
     fn set_retirement_observer(&self, observer: Option<RetirementObserver>) {
         *self.retirement_observer.lock() = observer;
     }
 
-    #[cfg(all(test, feature = "ext4", feature = "vfs"))]
+    #[cfg(all(test, feature = "native-block", feature = "vfs"))]
     fn notify_retirement_lock_attempt(&self) {
         let observer = self.retirement_observer.lock().clone();
         if let Some(observer) = observer {
@@ -1321,7 +1321,7 @@ fn publish_inode_cached_file(
 
 /// Retires the reclaim ownership after the last mount and open file leave.
 /// The filesystem serializes this operation against acquiring a new lease.
-#[cfg(feature = "ext4")]
+#[cfg(feature = "native-block")]
 pub(crate) fn retire_filesystem_cache(id: FilesystemId) -> VfsResult<()> {
     let files: Vec<_> = CACHED_FILE_BY_INODE
         .lock()
@@ -1341,7 +1341,7 @@ pub(crate) fn retire_filesystem_cache(id: FilesystemId) -> VfsResult<()> {
     first_error.map_or(Ok(()), Err)
 }
 
-#[cfg(feature = "ext4")]
+#[cfg(feature = "native-block")]
 pub(crate) fn forget_cached_file_key(id: FilesystemId, inode: InodeId) {
     let cached = CACHED_FILE_BY_INODE
         .lock()
@@ -1369,10 +1369,10 @@ mod tests;
 pub(crate) use tests::BusyDirtyCachedFile;
 
 /// Supplies page-cache operations without exposing cache internals to a backend.
-#[cfg(feature = "ext4")]
+#[cfg(feature = "native-block")]
 pub(crate) struct PageCacheHost;
 
-#[cfg(feature = "ext4")]
+#[cfg(feature = "native-block")]
 impl CacheHost for PageCacheHost {
     fn writeback_filesystem(&self, id: FilesystemId, mode: CacheWriteback) -> VfsResult<()> {
         let writeback = match mode {

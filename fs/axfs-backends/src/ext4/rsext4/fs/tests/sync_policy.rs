@@ -1,5 +1,6 @@
 //! Persistence policies exercise real VFS operations and real ext4 barriers.
 
+use ax_fs_ng::file::{FileBackend, OpenOptions};
 use axfs_ng_vfs::{
     FileRangeOperation, Location, MetadataUpdate, Mountpoint, NodePermission, PreallocationMode,
     WritebackPolicy,
@@ -7,7 +8,6 @@ use axfs_ng_vfs::{
 use rsext4::{InodeFlags, InodeMetadataUpdate};
 
 use super::*;
-use crate::file::{File, FileBackend, FileFlags};
 
 #[test]
 fn ordinary_namespace_and_metadata_changes_do_not_force_a_commit() {
@@ -59,7 +59,13 @@ fn synchronous_inode_metadata_and_directory_flags_force_commit() {
             .contains(WritebackPolicy::SYNCHRONOUS)
     );
 
-    let handle = File::new(FileBackend::new_direct(file), FileFlags::WRITE);
+    let handle = OpenOptions::new()
+        .write(true)
+        .direct(true)
+        .open_loc(file)
+        .unwrap()
+        .into_file()
+        .unwrap();
     let before = flushes.load(Ordering::Relaxed);
     assert_eq!(handle.write_at(b"persist".as_slice(), 0), Ok(7));
     assert!(flushes.load(Ordering::Relaxed) > before);
@@ -67,17 +73,26 @@ fn synchronous_inode_metadata_and_directory_flags_force_commit() {
 
 #[test]
 fn synchronous_inode_cached_mutations_hold_admission_until_commit() {
-    crate::os::memory::test_support::with_test_page_provider(true, |_| {
+    ax_fs_ng::os::memory::test_support::with_test_page_provider(true, |_| {
         let (filesystem, root, flushes) = background_mount();
         let file = create_file(&root, "cached-sync");
-        let initial = File::new(FileBackend::new_direct(file.clone()), FileFlags::WRITE);
+        let initial = OpenOptions::new()
+            .write(true)
+            .direct(true)
+            .open_loc(file.clone())
+            .unwrap()
+            .into_file()
+            .unwrap();
         assert_eq!(initial.write_at(b"initial".as_slice(), 0), Ok(7));
         filesystem.sync_to_disk().unwrap();
         set_inode_flags(&filesystem, &file, InodeFlags::SYNC);
-        let handle = File::new(
-            FileBackend::new_cached(file).unwrap(),
-            FileFlags::WRITE | FileFlags::APPEND,
-        );
+        let handle = OpenOptions::new()
+            .write(true)
+            .append(true)
+            .open_loc(file)
+            .unwrap()
+            .into_file()
+            .unwrap();
         let before = flushes.load(Ordering::Relaxed);
         let writing_filesystem = filesystem.clone();
         let probe = super::namespace::watch_flush(move || {
@@ -155,16 +170,16 @@ fn no_background_runtime_keeps_synchronous_namespace_completion() {
 
 #[test]
 fn open_unlinked_hardlink_reuses_dirty_cache_until_final_inode_retirement() {
-    crate::os::memory::test_support::with_test_page_provider(true, |_| {
+    ax_fs_ng::os::memory::test_support::with_test_page_provider(true, |_| {
         let (filesystem, root, _) = background_mount();
         let file = create_file(&root, "original");
         let alias = root.link("alias", &file).unwrap();
-        let cached = crate::file::CachedFile::get_or_create(file.clone()).unwrap();
+        let cached = ax_fs_ng::file::CachedFile::get_or_create(file.clone()).unwrap();
         cached.write_at(b"retained".as_slice(), 0).unwrap();
         root.unlink("original", false).unwrap();
         root.unlink("alias", false).unwrap();
 
-        let reopened = crate::file::CachedFile::get_or_create(alias).unwrap();
+        let reopened = ax_fs_ng::file::CachedFile::get_or_create(alias).unwrap();
         assert!(cached.ptr_eq(&reopened));
         let mut bytes = [0; 8];
         assert_eq!(reopened.read_at(&mut bytes[..], 0), Ok(8));

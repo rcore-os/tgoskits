@@ -30,9 +30,6 @@ struct NativeFilesystem {
 static NATIVE_FILESYSTEMS: crate::os::sync::Mutex<alloc::vec::Vec<NativeFilesystem>> =
     crate::os::sync::Mutex::new(alloc::vec::Vec::new());
 
-#[cfg(feature = "ext4")]
-pub(crate) mod ext4;
-
 /// Opens a physical volume described by a current layout observation.
 ///
 /// The descriptor must belong to `dev`; stale layouts and conflicting access
@@ -66,6 +63,7 @@ pub fn new_from_file(
         Box::new(device),
         region,
         read_only,
+        crate::block_filesystem::page_cache_host(),
         None,
     )
 }
@@ -130,6 +128,7 @@ pub(crate) fn new_from_handle_with_kind_readonly(
         backend,
         region,
         readonly,
+        crate::block_filesystem::page_cache_host(),
         Some(permissions),
     )?;
     filesystem.set_readonly(readonly || filesystem.is_readonly());
@@ -178,7 +177,10 @@ pub(crate) fn publish_prepared_block(
     kind: BlockFilesystemType,
     mounted: Box<dyn crate::block_filesystem::PreparedBlockFilesystem>,
 ) -> VfsResult<Filesystem> {
-    let filesystem = mounted.into_filesystem(crate::filesystem_domain())?;
+    let filesystem = mounted.into_filesystem(
+        crate::filesystem_domain(),
+        crate::block_filesystem::page_cache_host(),
+    )?;
     let mut registry = NATIVE_FILESYSTEMS.lock();
     registry.retain(|entry| entry.filesystem.is_alive());
     registry.push(NativeFilesystem {
@@ -189,6 +191,3 @@ pub(crate) fn publish_prepared_block(
     });
     Ok(filesystem)
 }
-
-#[cfg(feature = "ext4")]
-pub use ext4::register_ext4;

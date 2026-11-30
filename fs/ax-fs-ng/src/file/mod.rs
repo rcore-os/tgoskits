@@ -7,7 +7,7 @@ mod page;
 pub use access::{ExecutableFile, WriteAccess};
 #[cfg(all(test, feature = "vfs"))]
 pub(crate) use cache::BusyDirtyCachedFile;
-#[cfg(feature = "ext4")]
+#[cfg(feature = "native-block")]
 pub(crate) use cache::PageCacheHost;
 pub(crate) use cache::start_background_readahead;
 #[cfg(feature = "vfs")]

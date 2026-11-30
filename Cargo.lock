@@ -1049,7 +1049,6 @@ dependencies = [
  "lru 0.16.4",
  "miniz_oxide 0.9.1",
  "rdif-block",
- "rsext4",
  "scope-local",
  "slab",
 ]
@@ -1532,6 +1531,7 @@ dependencies = [
  "axfs-ng-vfs",
  "chrono",
  "log",
+ "rsext4",
  "slab",
  "starry-fatfs",
 ]
