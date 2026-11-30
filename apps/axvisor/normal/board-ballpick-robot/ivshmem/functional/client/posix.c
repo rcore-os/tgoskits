@@ -63,21 +63,21 @@ static int cancellation_requested(void *context)
 	return cancel_requested != 0;
 }
 
-static void print_report(void *context, const struct ballpick_ivc_report *report)
+static void print_report(void *context, const struct ballpick_ivshmem_report *report)
 {
-	const char *mode = ballpick_ivc_mode_name(report->mode);
+	const char *mode = ballpick_ivshmem_mode_name(report->mode);
 
 	(void)context;
 	switch (report->type) {
-	case BALLPICK_IVC_REPORT_WAITING:
-		printf("BALLPICK_IVC_WAITING local=%u peer=%u mode=%s "
+	case BALLPICK_IVSHMEM_REPORT_WAITING:
+		printf("BALLPICK_IVSHMEM_WAITING local=%u peer=%u mode=%s "
 		       "timeout_ms=%d\n",
 		       (unsigned int)report->local_peer,
 		       (unsigned int)report->peer, mode,
 		       (int)report->timeout_ms);
 		break;
-	case BALLPICK_IVC_REPORT_RTT:
-		printf("BALLPICK_IVC_RTT local=%u peer=%u mode=%s seq=%u "
+	case BALLPICK_IVSHMEM_REPORT_RTT:
+		printf("BALLPICK_IVSHMEM_RTT local=%u peer=%u mode=%s seq=%u "
 		       "data_us=%llu reply_us=%llu rtt_us=%llu\n",
 		       (unsigned int)report->local_peer,
 		       (unsigned int)report->peer, mode,
@@ -86,40 +86,40 @@ static void print_report(void *context, const struct ballpick_ivc_report *report
 		       (unsigned long long)report->reply_us,
 		       (unsigned long long)report->rtt_us);
 		break;
-	case BALLPICK_IVC_REPORT_PASS:
-		if (report->mode == BALLPICK_IVC_MODE_SEND) {
-			printf("BALLPICK_IVC_PASS local=%u peer=%u mode=%s "
+	case BALLPICK_IVSHMEM_REPORT_PASS:
+		if (report->mode == BALLPICK_IVSHMEM_MODE_SEND) {
+			printf("BALLPICK_IVSHMEM_PASS local=%u peer=%u mode=%s "
 			       "count=%u rtt_us=%llu\n",
 			       (unsigned int)report->local_peer,
 			       (unsigned int)report->peer, mode,
 			       (unsigned int)report->count,
 			       (unsigned long long)report->average_rtt_us);
 		} else {
-			printf("BALLPICK_IVC_PASS local=%u peer=%u mode=%s "
+			printf("BALLPICK_IVSHMEM_PASS local=%u peer=%u mode=%s "
 			       "count=%u\n",
 			       (unsigned int)report->local_peer,
 			       (unsigned int)report->peer, mode,
 			       (unsigned int)report->count);
 		}
 		break;
-	case BALLPICK_IVC_REPORT_TIMEOUT:
-		printf("BALLPICK_IVC_TIMEOUT local=%u peer=%u mode=%s "
+	case BALLPICK_IVSHMEM_REPORT_TIMEOUT:
+		printf("BALLPICK_IVSHMEM_TIMEOUT local=%u peer=%u mode=%s "
 		       "timeout_ms=%d elapsed_ms=%llu\n",
 		       (unsigned int)report->local_peer,
 		       (unsigned int)report->peer, mode,
 		       (int)report->timeout_ms,
 		       (unsigned long long)report->elapsed_ms);
 		break;
-	case BALLPICK_IVC_REPORT_CANCELED:
-		printf("BALLPICK_IVC_CANCELED local=%u peer=%u mode=%s "
+	case BALLPICK_IVSHMEM_REPORT_CANCELED:
+		printf("BALLPICK_IVSHMEM_CANCELED local=%u peer=%u mode=%s "
 		       "timeout_ms=%d elapsed_ms=%llu\n",
 		       (unsigned int)report->local_peer,
 		       (unsigned int)report->peer, mode,
 		       (int)report->timeout_ms,
 		       (unsigned long long)report->elapsed_ms);
 		break;
-	case BALLPICK_IVC_REPORT_FAIL:
-		printf("BALLPICK_IVC_FAIL local=%u peer=%u mode=%s error=%d "
+	case BALLPICK_IVSHMEM_REPORT_FAIL:
+		printf("BALLPICK_IVSHMEM_FAIL local=%u peer=%u mode=%s error=%d "
 		       "elapsed_ms=%llu\n",
 		       (unsigned int)report->local_peer,
 		       (unsigned int)report->peer, mode, report->error,
@@ -139,14 +139,14 @@ static int usage(const char *program)
 
 int main(int argc, char **argv)
 {
-	static const struct ballpick_ivc_runtime runtime = {
+	static const struct ballpick_ivshmem_runtime runtime = {
 		.context = NULL,
 		.now_us = monotonic_now_us,
 		.cancel_requested = cancellation_requested,
 		.report = print_report,
 	};
-	enum ballpick_ivc_mode mode;
-	int32_t timeout_ms = BALLPICK_IVC_DEFAULT_TIMEOUT_MS;
+	enum ballpick_ivshmem_mode mode;
+	int32_t timeout_ms = BALLPICK_IVSHMEM_DEFAULT_TIMEOUT_MS;
 	uint16_t peer;
 	int result;
 
@@ -154,16 +154,16 @@ int main(int argc, char **argv)
 	if (argc != 3 && argc != 4) {
 		return usage(argv[0]);
 	}
-	if (ballpick_ivc_parse_mode(argv[1], &mode) != 0 ||
-	    ballpick_ivc_parse_peer_id(argv[2], &peer) != 0 ||
+	if (ballpick_ivshmem_parse_mode(argv[1], &mode) != 0 ||
+	    ballpick_ivshmem_parse_peer_id(argv[2], &peer) != 0 ||
 	    (argc == 4 &&
-	     ballpick_ivc_parse_timeout_ms(argv[3], &timeout_ms) != 0)) {
+	     ballpick_ivshmem_parse_timeout_ms(argv[3], &timeout_ms) != 0)) {
 		return usage(argv[0]);
 	}
 	result = install_signal_handlers();
 	if (result != 0) {
-		struct ballpick_ivc_report report = {
-			.type = BALLPICK_IVC_REPORT_FAIL,
+		struct ballpick_ivshmem_report report = {
+			.type = BALLPICK_IVSHMEM_REPORT_FAIL,
 			.local_peer = BALLPICK_LOCAL_PEER,
 			.peer = peer,
 			.mode = mode,
@@ -175,7 +175,7 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	result = ballpick_ivc_run(BALLPICK_LOCAL_PEER, peer, mode, timeout_ms,
+	result = ballpick_ivshmem_run(BALLPICK_LOCAL_PEER, peer, mode, timeout_ms,
 				  &runtime);
-	return result == BALLPICK_IVC_RESULT_PASS ? 0 : 1;
+	return result == BALLPICK_IVSHMEM_RESULT_PASS ? 0 : 1;
 }

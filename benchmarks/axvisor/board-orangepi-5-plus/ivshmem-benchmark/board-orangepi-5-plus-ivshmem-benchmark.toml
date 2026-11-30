@@ -11,7 +11,7 @@ fail_regex = [
   "(?m)^(?:\\[VM \\d+\\] )?ERROR: CONFIG_MAX_XLAT_TABLES is too small\\s*$",
   "AXIVC Starry benchmark send failed",
   "AXIVC Starry benchmark recv failed",
-  "(?m)^(?:\\[VM \\d+\\] )?AXIVC_STARRY_INIT FAIL reason=[^\\r\\n ]+\\s*$",
+  "(?m)^(?:\\[VM \\d+\\] )?IVSHMEM_STARRY_INIT FAIL reason=[^\\r\\n ]+\\s*$",
   "(?m)^(?:\\[VM \\d+\\] )?AXVISOR_IVC_BENCH_FAIL .*$",
   "(?m)^(?:\\[VM \\d+\\] )?AXVISOR_IVC_BENCH_RESULT=FAIL .*$",
 ]
@@ -27,7 +27,7 @@ success_regex = [
 timeout = 45
 
 [[shell_check_steps]]
-shell_prefix = "AXIVC_STARRY_INIT BENCHMARK_EXIT=0 stable=idle"
+shell_prefix = "IVSHMEM_STARRY_INIT BENCHMARK_EXIT=0 stable=idle"
 shell_cmd = "\u0018h"
 success_regex = ["[Dd]etached VM\\[1\\] console"]
 timeout = 20

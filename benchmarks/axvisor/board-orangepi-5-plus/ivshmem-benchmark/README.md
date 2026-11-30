@@ -146,6 +146,11 @@ Starry 配置使用已验证的 `0x4008_0000` entry/load，并将 initramfs 装�
 entry 和 kernel load 都是 `0x4000_0000`，runtime DTB GPA 固定为
 `0x4700_0000`。
 
+StarryOS initramfs 将 benchmark 可执行文件安装为
+`/usr/bin/ivshmem-starry-bench`。`guest-init.c` 启动该路径，并在 bench
+成功退出后输出 `IVSHMEM_STARRY_INIT BENCHMARK_EXIT=0 stable=idle`，供板卡
+fixture 判断控制台可以安全切回 AxVisor。
+
 归档中的 `zephyr.dtb` 必须已经是 runtime template：不得包含 AxVisor 自行
 安装的 `/pci@b000000` bridge，也不得保留指向该节点的 `zephyr,pcie-controller`
 chosen 属性。修改本用例后必须在 tgosimages 构建机重新生成整套 benchmark

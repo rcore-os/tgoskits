@@ -1,4 +1,4 @@
-# Linux、StarryOS 与 Zephyr 功能通信
+# Linux、StarryOS 与 Zephyr 原生 ivshmem 通信
 
 ## 1. 功能与拓扑
 
@@ -18,7 +18,7 @@
 
 ### 1.2 命令与 RTT
 
-命令参数中的 peer ID 是 profile 内的远端 slot，不是 VM ID。超时单位为毫秒，省略时为 30000；`send` 发起五轮请求并等待回复，`reply` 等待五轮请求并逐条回复。共享状态机 `ballpick_ivc_run()` 在每条退出路径关闭句柄，POSIX 信号处理只设置取消标志。
+命令参数中的 peer ID 是 profile 内的远端 slot，不是 VM ID。超时单位为毫秒，省略时为 30000；`send` 发起五轮请求并等待回复，`reply` 等待五轮请求并逐条回复。共享状态机 `ballpick_ivshmem_run()` 在每条退出路径关闭句柄，POSIX 信号处理只设置取消标志。
 
 ```text
 # Linux 或 StarryOS
@@ -30,13 +30,13 @@ ivshmem send <peer-id> [timeout-ms]
 ivshmem reply <peer-id> [timeout-ms]
 
 # POSIX background job
-/usr/bin/ballpick-ivc-job start <send|reply> <peer-id>
-/usr/bin/ballpick-ivc-job result <send|reply> <peer-id>
+/usr/bin/ballpick-ivshmem-job start <send|reply> <peer-id>
+/usr/bin/ballpick-ivshmem-job result <send|reply> <peer-id>
 ```
 
 发送端最终的 PASS 行必须以五轮交换的平均 RTT 结尾，格式为 `rtt_us=N`；回复端 PASS 行在 `count=5` 后结束，不附加 RTT 字段。自动 fixture 分别校验这两个明确的 PASS 形状。
 
-镜像归档的构建阶段把 `guest-job.sh` 安装为 `/usr/bin/ballpick-ivc-job`。`start` 为每次调用创建新的临时日志和状态文件，后台启动固定 30000 ms 的 roundtrip，等待真实 WAITING 后返回；`result` 等待同一次调用的子进程结束，只在状态为 0 时显示原 PASS 日志。这样串口只需接收短命令，不需要一次传入多行 shell 程序。
+镜像归档的构建阶段把 `guest-job.sh` 安装为 `/usr/bin/ballpick-ivshmem-job`。`start` 为每次调用创建新的临时日志和状态文件，后台启动固定 30000 ms 的 roundtrip，等待真实 WAITING 后返回；`result` 等待同一次调用的子进程结束，只在状态为 0 时显示原 PASS 日志。这样串口只需接收短命令，不需要一次传入多行 shell 程序。
 
 ## 2. 资产与配置
 
@@ -65,7 +65,7 @@ cp -a <archive-root>/guest/. /guest/
     └── zephyr.dtb
 ```
 
-板卡宿主按 `board-ballpick-robot-ivc.toml` 的 `/dev/mmcblk0p2` ext4 bootargs 启动，因此 AxVisor 能通过根文件系统访问上述 `/guest` 路径。功能 guest 不再依赖 host initramfs 中的临时资产。
+板卡宿主按 `board-ballpick-robot-ivshmem.toml` 的 `/dev/mmcblk0p2` ext4 bootargs 启动，因此 AxVisor 能通过根文件系统访问上述 `/guest` 路径。功能 guest 不再依赖 host initramfs 中的临时资产。
 
 ### 2.2 镜像内容
 
@@ -95,14 +95,14 @@ Zephyr `.bin` 是 bootable ARM64 Image header，首条指令为 32-bit branch，
 
 ```bash
 cargo xtask axvisor app board -g normal \
-  -t board-ballpick-robot/ivc/functional \
+  -t board-ballpick-robot/ivshmem/functional \
   --server <服务地址> --port <端口>
 ```
 
 只有当本地板卡 runner 实际注册了等价物理 UART6 profile 时，才需要显式追加
 `--board-type OrangePi-5-Plus-Robot-UART6` 覆盖默认值。
 
-该入口通过 `build-aarch64-unknown-none-softfloat.toml` 直接引用 `functional/configs/` 下 checked-in 的客户机配置。`board-ballpick-robot-ivc.toml` 设置 `axvisor.vm_start=1,2,3`，并使用新的临时日志目录隔离每轮结果。
+该入口通过 `build-aarch64-unknown-none-softfloat.toml` 直接引用 `functional/configs/` 下 checked-in 的客户机配置。`board-ballpick-robot-ivshmem.toml` 设置 `axvisor.vm_start=1,2,3`，并使用新的临时日志目录隔离每轮结果。
 
 ### 3.2 交互启动
 
@@ -110,8 +110,8 @@ cargo xtask axvisor app board -g normal \
 
 ```bash
 cargo xtask axvisor board \
-  --config apps/axvisor/normal/board-ballpick-robot/ivc/functional/build-aarch64-unknown-none-softfloat.toml \
-  --board-config apps/axvisor/normal/board-ballpick-robot/ivc/functional/configs/uboot-shell.toml \
+  --config apps/axvisor/normal/board-ballpick-robot/ivshmem/functional/build-aarch64-unknown-none-softfloat.toml \
+  --board-config apps/axvisor/normal/board-ballpick-robot/ivshmem/functional/configs/uboot-shell.toml \
   --server <服务地址> --port <端口>
 
 vm start 1
@@ -142,12 +142,12 @@ vm list
 
 | 标记 | 含义 |
 | --- | --- |
-| `BALLPICK_IVC_WAITING local=N peer=N mode=send\|reply timeout_ms=N` | 命令已经开始等待对端 |
-| `BALLPICK_IVC_PASS local=N peer=N mode=send count=5 rtt_us=N` | 发送端完成五轮请求回复，并报告平均 RTT |
-| `BALLPICK_IVC_PASS local=N peer=N mode=reply count=5` | 回复端完成五轮请求回复，行尾不带 RTT |
-| `BALLPICK_IVC_TIMEOUT local=N peer=N mode=send\|reply timeout_ms=N elapsed_ms=N` | 请求超时 |
-| `BALLPICK_IVC_CANCELED local=N peer=N mode=send\|reply timeout_ms=N elapsed_ms=N` | 用户主动取消 |
-| `BALLPICK_IVC_FAIL local=N peer=N mode=send\|reply error=N elapsed_ms=N` | 协议、打开、收发或关闭失败 |
+| `BALLPICK_IVSHMEM_WAITING local=N peer=N mode=send\|reply timeout_ms=N` | 命令已经开始等待对端 |
+| `BALLPICK_IVSHMEM_PASS local=N peer=N mode=send count=5 rtt_us=N` | 发送端完成五轮请求回复，并报告平均 RTT |
+| `BALLPICK_IVSHMEM_PASS local=N peer=N mode=reply count=5` | 回复端完成五轮请求回复，行尾不带 RTT |
+| `BALLPICK_IVSHMEM_TIMEOUT local=N peer=N mode=send\|reply timeout_ms=N elapsed_ms=N` | 请求超时 |
+| `BALLPICK_IVSHMEM_CANCELED local=N peer=N mode=send\|reply timeout_ms=N elapsed_ms=N` | 用户主动取消 |
+| `BALLPICK_IVSHMEM_FAIL local=N peer=N mode=send\|reply error=N elapsed_ms=N` | 协议、打开、收发或关闭失败 |
 
 正常链路的 PASS 必须包含 `count=5`。发送端缺少 `rtt_us=N` 或回复端附加 RTT 字段都不符合当前 contract，自动 fixture 不会把这类输出视为通过。
 
@@ -160,20 +160,20 @@ ivshmem reply 0 1000
 ivshmem reply 0 30000
 ```
 
-超时步骤只接受 `BALLPICK_IVC_TIMEOUT`，取消步骤只接受 `BALLPICK_IVC_CANCELED`。随后 Zephyr 必须能够接受新命令，不能继续报告 busy，也不能留下旧句柄。
+超时步骤只接受 `BALLPICK_IVSHMEM_TIMEOUT`，取消步骤只接受 `BALLPICK_IVSHMEM_CANCELED`。随后 Zephyr 必须能够接受新命令，不能继续报告 busy，也不能留下旧句柄。
 
 取消后、任何 reset 之前，fixture 必须在刚才取消的 Zephyr peer0 lane 上重新完成一次请求回复。流程依次重新接入 Linux、启动新的发送 job、重新接入 Zephyr 执行 reply、再重新接入 Linux 收集发送结果。
 
 ```text
 # 接入 Linux
-/usr/bin/ballpick-ivc-job start send 2
+/usr/bin/ballpick-ivshmem-job start send 2
 # 接入 Zephyr
 ivshmem reply 0
 # 接入 Linux
-/usr/bin/ballpick-ivc-job result send 2
+/usr/bin/ballpick-ivshmem-job result send 2
 ```
 
-这一步要求 Linux 先输出 `BALLPICK_IVC_WAITING local=0 peer=2 mode=send`，Zephyr 输出 `BALLPICK_IVC_PASS local=2 peer=0 mode=reply count=5`，Linux 最终输出带平均 RTT 的 `BALLPICK_IVC_PASS local=0 peer=2 mode=send count=5 rtt_us=N`。通过后才能进入 reset 阶段。
+这一步要求 Linux 先输出 `BALLPICK_IVSHMEM_WAITING local=0 peer=2 mode=send`，Zephyr 输出 `BALLPICK_IVSHMEM_PASS local=2 peer=0 mode=reply count=5`，Linux 最终输出带平均 RTT 的 `BALLPICK_IVSHMEM_PASS local=0 peer=2 mode=send count=5 rtt_us=N`。通过后才能进入 reset 阶段。
 
 ### 4.3 复位恢复
 
@@ -189,14 +189,14 @@ vm list
 
 ```text
 # 接入 StarryOS
-/usr/bin/ballpick-ivc-job start reply 2
+/usr/bin/ballpick-ivshmem-job start reply 2
 # 接入重启后的 Zephyr
 ivshmem send 1 30000
 # 接入 StarryOS
-/usr/bin/ballpick-ivc-job result reply 2
+/usr/bin/ballpick-ivshmem-job result reply 2
 ```
 
-该 reset 后链路要求 Zephyr 输出 `BALLPICK_IVC_PASS local=2 peer=1 mode=send count=5 rtt_us=N`，StarryOS 输出 `BALLPICK_IVC_PASS local=1 peer=2 mode=reply count=5`。强制删除 UART6 guest 不属于本迁移的功能判定。
+该 reset 后链路要求 Zephyr 输出 `BALLPICK_IVSHMEM_PASS local=2 peer=1 mode=send count=5 rtt_us=N`，StarryOS 输出 `BALLPICK_IVSHMEM_PASS local=1 peer=2 mode=reply count=5`。强制删除 UART6 guest 不属于本迁移的功能判定。
 
 ## 5. 维护边界
 
@@ -209,7 +209,7 @@ ivshmem send 1 30000
 | 文件 | 作用 |
 | --- | --- |
 | [build-aarch64-unknown-none-softfloat.toml](build-aarch64-unknown-none-softfloat.toml) | AxVisor 构建特性和 checked-in guest 配置列表 |
-| [board-ballpick-robot-ivc.toml](board-ballpick-robot-ivc.toml) | UART6 板型、自动启动、命令注入和结果判定 |
+| [board-ballpick-robot-ivshmem.toml](board-ballpick-robot-ivshmem.toml) | UART6 板型、自动启动、命令注入和结果判定 |
 | [configs/uboot-shell.toml](configs/uboot-shell.toml) | 只启动宿主的手工会话 |
 | [configs/linux-smp1.toml](configs/linux-smp1.toml) | Linux peer 0 与固定 `/guest/ivshmem/ballpick/linux` 路径 |
 | [configs/starry-smp1.toml](configs/starry-smp1.toml) | StarryOS peer 1 与固定 `/guest/ivshmem/ballpick/starry` 路径 |
@@ -217,6 +217,6 @@ ivshmem send 1 30000
 
 ### 5.2 修改约束
 
-修改 guest 资产时保持 Linux/StarryOS initramfs 提示符、Zephyr `ivshmem` 命令名和稳定 marker 不变。自动流程依赖这些文本定位控制台和判断结果；改变任一名称时，应同步更新 `board-ballpick-robot-ivc.toml` 以及主代理保存的运行证据，不能用旧日志证明新 fixture 通过。
+修改 guest 资产时保持 Linux/StarryOS initramfs 提示符、Zephyr `ivshmem` 命令名和稳定 marker 不变。自动流程依赖这些文本定位控制台和判断结果；改变任一名称时，应同步更新 `board-ballpick-robot-ivshmem.toml` 以及主代理保存的运行证据，不能用旧日志证明新 fixture 通过。
 
 三份配置直接引用固定板端路径，不再包含路径或地址占位符。需要调整 profile 时，三端必须使用完全相同的 link 字段；需要调整 UART6、PL011、guest RAM 或 PCI 窗口时，还要同步 tgosimages 镜像归档中的 Zephyr 编译期 overlay 与 runtime DTB 生成逻辑。

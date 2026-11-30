@@ -11,7 +11,7 @@ fail_regex = [
   "Failed to initialize guest VM",
   "Failed to start VM",
   "VFS: Cannot open root device",
-  "(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVC_FAIL(?:\\s|$)",
+  "(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVSHMEM_FAIL(?:\\s|$)",
   "(?m)^(?:\\[VM \\d+\\] )?BALLPICK_LINUX_INIT_FAIL(?:\\s|$)",
   "(?m)^(?:\\[VM \\d+\\] )?BALLPICK_STARRY_INIT_FAIL(?:\\s|$)",
   "(?m)^(?:\\[VM \\d+\\] )?BALLPICK_JOB_FAIL(?:\\s|$)",
@@ -32,8 +32,8 @@ timeout = 45
 # so an earlier invocation cannot satisfy either end marker.
 [[shell_check_steps]]
 shell_prefix = "root@linux-ivshmem:~#"
-shell_cmd = "/usr/bin/ballpick-ivc-job start send 2"
-success_regex = ["(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVC_WAITING local=0 peer=2 mode=send timeout_ms=30000\\s*$"]
+shell_cmd = "/usr/bin/ballpick-ivshmem-job start send 2"
+success_regex = ["(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVSHMEM_WAITING local=0 peer=2 mode=send timeout_ms=30000\\s*$"]
 timeout = 40
 
 [[shell_check_steps]]
@@ -43,10 +43,10 @@ shell_cmd = "\u0018hvm console 3"
 [[shell_check_steps]]
 shell_prefix = "zephyr:~$"
 shell_cmd = "ivshmem reply 0"
-success_regex = ["(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVC_PASS local=2 peer=0 mode=reply count=5\\s*$"]
+success_regex = ["(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVSHMEM_PASS local=2 peer=0 mode=reply count=5\\s*$"]
 fail_regex = [
   "(?i)\\bpanic(?:ked)?\\b",
-  "(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVC_(?:TIMEOUT|CANCELED|FAIL)(?:\\s|$)",
+  "(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVSHMEM_(?:TIMEOUT|CANCELED|FAIL)(?:\\s|$)",
 ]
 timeout = 45
 
@@ -56,15 +56,15 @@ shell_cmd = "\u0018hvm console 1"
 
 [[shell_check_steps]]
 shell_prefix = "Attached VM[1] console"
-shell_cmd = "/usr/bin/ballpick-ivc-job result send 2"
-success_regex = ["(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVC_PASS local=0 peer=2 mode=send count=5 rtt_us=\\d+\\s*$"]
+shell_cmd = "/usr/bin/ballpick-ivshmem-job result send 2"
+success_regex = ["(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVSHMEM_PASS local=0 peer=2 mode=send count=5 rtt_us=\\d+\\s*$"]
 timeout = 40
 
 # Linux(0) -> StarryOS(1).
 [[shell_check_steps]]
 shell_prefix = "root@linux-ivshmem:~#"
-shell_cmd = "/usr/bin/ballpick-ivc-job start send 1"
-success_regex = ["(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVC_WAITING local=0 peer=1 mode=send timeout_ms=30000\\s*$"]
+shell_cmd = "/usr/bin/ballpick-ivshmem-job start send 1"
+success_regex = ["(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVSHMEM_WAITING local=0 peer=1 mode=send timeout_ms=30000\\s*$"]
 timeout = 40
 
 [[shell_check_steps]]
@@ -74,10 +74,10 @@ shell_cmd = "\u0018hvm console 2"
 [[shell_check_steps]]
 shell_prefix = "root@starry-ivshmem:~#"
 shell_cmd = "/usr/bin/ivshmem-roundtrip reply 0"
-success_regex = ["(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVC_PASS local=1 peer=0 mode=reply count=5\\s*$"]
+success_regex = ["(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVSHMEM_PASS local=1 peer=0 mode=reply count=5\\s*$"]
 fail_regex = [
   "(?i)\\bpanic(?:ked)?\\b",
-  "(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVC_(?:TIMEOUT|CANCELED|FAIL)(?:\\s|$)",
+  "(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVSHMEM_(?:TIMEOUT|CANCELED|FAIL)(?:\\s|$)",
 ]
 timeout = 45
 
@@ -87,8 +87,8 @@ shell_cmd = "\u0018hvm console 1"
 
 [[shell_check_steps]]
 shell_prefix = "Attached VM[1] console"
-shell_cmd = "/usr/bin/ballpick-ivc-job result send 1"
-success_regex = ["(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVC_PASS local=0 peer=1 mode=send count=5 rtt_us=\\d+\\s*$"]
+shell_cmd = "/usr/bin/ballpick-ivshmem-job result send 1"
+success_regex = ["(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVSHMEM_PASS local=0 peer=1 mode=send count=5 rtt_us=\\d+\\s*$"]
 timeout = 40
 
 # Zephyr(2) -> StarryOS(1). StarryOS waits in the background so the Zephyr
@@ -99,8 +99,8 @@ shell_cmd = "\u0018hvm console 2"
 
 [[shell_check_steps]]
 shell_prefix = "Attached VM[2] console"
-shell_cmd = "/usr/bin/ballpick-ivc-job start reply 2"
-success_regex = ["(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVC_WAITING local=1 peer=2 mode=reply timeout_ms=30000\\s*$"]
+shell_cmd = "/usr/bin/ballpick-ivshmem-job start reply 2"
+success_regex = ["(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVSHMEM_WAITING local=1 peer=2 mode=reply timeout_ms=30000\\s*$"]
 timeout = 40
 
 [[shell_check_steps]]
@@ -110,10 +110,10 @@ shell_cmd = "\u0018hvm console 3"
 [[shell_check_steps]]
 shell_prefix = "Attached VM[3] console"
 shell_cmd = "ivshmem send 1 30000"
-success_regex = ["(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVC_PASS local=2 peer=1 mode=send count=5 rtt_us=\\d+\\s*$"]
+success_regex = ["(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVSHMEM_PASS local=2 peer=1 mode=send count=5 rtt_us=\\d+\\s*$"]
 fail_regex = [
   "(?i)\\bpanic(?:ked)?\\b",
-  "(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVC_(?:TIMEOUT|CANCELED|FAIL)(?:\\s|$)",
+  "(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVSHMEM_(?:TIMEOUT|CANCELED|FAIL)(?:\\s|$)",
 ]
 timeout = 45
 
@@ -123,8 +123,8 @@ shell_cmd = "\u0018hvm console 2"
 
 [[shell_check_steps]]
 shell_prefix = "Attached VM[2] console"
-shell_cmd = "/usr/bin/ballpick-ivc-job result reply 2"
-success_regex = ["(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVC_PASS local=1 peer=2 mode=reply count=5\\s*$"]
+shell_cmd = "/usr/bin/ballpick-ivshmem-job result reply 2"
+success_regex = ["(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVSHMEM_PASS local=1 peer=2 mode=reply count=5\\s*$"]
 timeout = 40
 
 # A timed reply without a sender must report its own timeout. A separate
@@ -137,10 +137,10 @@ shell_cmd = "\u0018hvm console 3"
 [[shell_check_steps]]
 shell_prefix = "Attached VM[3] console"
 shell_cmd = "ivshmem reply 0 1000"
-success_regex = ["(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVC_TIMEOUT local=2 peer=0 mode=reply timeout_ms=1000 elapsed_ms=1[0-9]{3}\\s*$"]
+success_regex = ["(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVSHMEM_TIMEOUT local=2 peer=0 mode=reply timeout_ms=1000 elapsed_ms=1[0-9]{3}\\s*$"]
 fail_regex = [
   "(?i)\\bpanic(?:ked)?\\b",
-  "(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVC_(?:PASS|CANCELED|FAIL)(?:\\s|$)",
+  "(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVSHMEM_(?:PASS|CANCELED|FAIL)(?:\\s|$)",
 ]
 timeout = 10
 
@@ -149,11 +149,11 @@ shell_prefix = "zephyr:~$"
 shell_cmd = "ivshmem reply 0 30000"
 
 [[shell_check_steps]]
-shell_prefix = "BALLPICK_IVC_WAITING local=2 peer=0 mode=reply timeout_ms=30000"
+shell_prefix = "BALLPICK_IVSHMEM_WAITING local=2 peer=0 mode=reply timeout_ms=30000"
 shell_cmd = "\u0003"
-success_regex = ["(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVC_CANCELED local=2 peer=0 mode=reply timeout_ms=30000 elapsed_ms=(?:[0-9]{1,3}|[1-4][0-9]{3})\\s*$"]
+success_regex = ["(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVSHMEM_CANCELED local=2 peer=0 mode=reply timeout_ms=30000 elapsed_ms=(?:[0-9]{1,3}|[1-4][0-9]{3})\\s*$"]
 fail_regex = [
-  "(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVC_(?:PASS|TIMEOUT|FAIL)(?:\\s|$)",
+  "(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVSHMEM_(?:PASS|TIMEOUT|FAIL)(?:\\s|$)",
 ]
 timeout = 6
 
@@ -166,8 +166,8 @@ shell_cmd = "\u0018hvm console 1"
 
 [[shell_check_steps]]
 shell_prefix = "Attached VM[1] console"
-shell_cmd = "/usr/bin/ballpick-ivc-job start send 2"
-success_regex = ["(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVC_WAITING local=0 peer=2 mode=send timeout_ms=30000\\s*$"]
+shell_cmd = "/usr/bin/ballpick-ivshmem-job start send 2"
+success_regex = ["(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVSHMEM_WAITING local=0 peer=2 mode=send timeout_ms=30000\\s*$"]
 timeout = 40
 
 [[shell_check_steps]]
@@ -177,10 +177,10 @@ shell_cmd = "\u0018hvm console 3"
 [[shell_check_steps]]
 shell_prefix = "Attached VM[3] console"
 shell_cmd = "ivshmem reply 0"
-success_regex = ["(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVC_PASS local=2 peer=0 mode=reply count=5\\s*$"]
+success_regex = ["(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVSHMEM_PASS local=2 peer=0 mode=reply count=5\\s*$"]
 fail_regex = [
   "(?i)\\bpanic(?:ked)?\\b",
-  "(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVC_(?:TIMEOUT|CANCELED|FAIL)(?:\\s|$)",
+  "(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVSHMEM_(?:TIMEOUT|CANCELED|FAIL)(?:\\s|$)",
 ]
 timeout = 45
 
@@ -190,8 +190,8 @@ shell_cmd = "\u0018hvm console 1"
 
 [[shell_check_steps]]
 shell_prefix = "Attached VM[1] console"
-shell_cmd = "/usr/bin/ballpick-ivc-job result send 2"
-success_regex = ["(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVC_PASS local=0 peer=2 mode=send count=5 rtt_us=\\d+\\s*$"]
+shell_cmd = "/usr/bin/ballpick-ivshmem-job result send 2"
+success_regex = ["(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVSHMEM_PASS local=0 peer=2 mode=send count=5 rtt_us=\\d+\\s*$"]
 timeout = 40
 
 # The native link must survive a successful VM3 reset. Check all three VMs
@@ -224,8 +224,8 @@ shell_cmd = "vm console 2"
 
 [[shell_check_steps]]
 shell_prefix = "Attached VM[2] console"
-shell_cmd = "/usr/bin/ballpick-ivc-job start reply 2"
-success_regex = ["(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVC_WAITING local=1 peer=2 mode=reply timeout_ms=30000\\s*$"]
+shell_cmd = "/usr/bin/ballpick-ivshmem-job start reply 2"
+success_regex = ["(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVSHMEM_WAITING local=1 peer=2 mode=reply timeout_ms=30000\\s*$"]
 timeout = 40
 
 [[shell_check_steps]]
@@ -235,10 +235,10 @@ shell_cmd = "\u0018hvm console 3"
 [[shell_check_steps]]
 shell_prefix = "zephyr:~$"
 shell_cmd = "ivshmem send 1 30000"
-success_regex = ["(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVC_PASS local=2 peer=1 mode=send count=5 rtt_us=\\d+\\s*$"]
+success_regex = ["(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVSHMEM_PASS local=2 peer=1 mode=send count=5 rtt_us=\\d+\\s*$"]
 fail_regex = [
   "(?i)\\bpanic(?:ked)?\\b",
-  "(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVC_(?:TIMEOUT|CANCELED|FAIL)(?:\\s|$)",
+  "(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVSHMEM_(?:TIMEOUT|CANCELED|FAIL)(?:\\s|$)",
 ]
 timeout = 45
 
@@ -248,6 +248,6 @@ shell_cmd = "\u0018hvm console 2"
 
 [[shell_check_steps]]
 shell_prefix = "Attached VM[2] console"
-shell_cmd = "/usr/bin/ballpick-ivc-job result reply 2"
-success_regex = ["(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVC_PASS local=1 peer=2 mode=reply count=5\\s*$"]
+shell_cmd = "/usr/bin/ballpick-ivshmem-job result reply 2"
+success_regex = ["(?m)^(?:\\[VM \\d+\\] )?BALLPICK_IVSHMEM_PASS local=1 peer=2 mode=reply count=5\\s*$"]
 timeout = 40

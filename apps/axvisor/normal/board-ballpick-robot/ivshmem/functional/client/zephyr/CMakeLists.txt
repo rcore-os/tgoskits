@@ -4,7 +4,7 @@ set(KCONFIG_ROOT
     ${CMAKE_CURRENT_SOURCE_DIR}/../../../../../../../zephyr/ivshmem/samples/common/Kconfig)
 
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
-project(ballpick_ivc_roundtrip)
+project(ballpick_ivshmem_roundtrip)
 
 target_include_directories(
   app PRIVATE

@@ -2,7 +2,7 @@
 
 ## 测试用途
 
-本应用通过 `ivc-channel` 连接 Zephyr 统一 shell 与 StarryOS，完成四组各 100 次传输。它验证两端协议和完整传输计数，同时输出性能数据；普通 IVC 功能检查见 [IVC 功能检查](../functional/README.md)。
+本应用通过 `ivc-channel` 连接 Zephyr 统一 shell 与 StarryOS，完成四组各 100 次传输。它验证两端协议和完整传输计数，同时输出性能数据；原生 ivshmem 功能检查见 [ivshmem 功能检查](../../ivshmem/functional/README.md)。
 
 ## 边界
 
