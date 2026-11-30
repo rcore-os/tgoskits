@@ -258,6 +258,10 @@ impl DirNodeOps for FatDirNode {
 
 impl Drop for FatDirNode {
     fn drop(&mut self) {
-        self.fs.lock().release_inode(self.inode);
+        let mut filesystem = self.fs.lock();
+        // fatfs can flush a file-backed cursor during drop. Keep the owner
+        // alive and serialize the flush with all other FAT operations.
+        drop(self.inner.take());
+        filesystem.release_inode(self.inode);
     }
 }

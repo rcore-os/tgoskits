@@ -48,24 +48,30 @@ impl fatfs::Seek for SeekableDisk {
 
 /// A reference to an object within a filesystem.
 pub(crate) struct FsRef<T> {
-    inner: UnsafeCell<T>,
+    inner: UnsafeCell<Option<T>>,
 }
 
 impl<T> FsRef<T> {
     pub fn new(inner: T) -> Self {
         Self {
-            inner: UnsafeCell::new(inner),
+            inner: UnsafeCell::new(Some(inner)),
         }
     }
 
     pub fn borrow<'a>(&self, _fs: &'a FatFilesystemInner) -> &'a T {
-        // SAFETY: The filesystem outlives the reference
-        unsafe { &*self.inner.get() }
+        // SAFETY: The filesystem guard serializes access to the cursor.
+        // Its owning node retains the filesystem and `take` requires exclusive access.
+        unsafe { (*self.inner.get()).as_ref().expect("live FAT cursor") }
     }
 
     #[allow(clippy::mut_from_ref)]
     pub fn borrow_mut<'a>(&self, _fs: &'a FatFilesystemInner) -> &'a mut T {
-        // SAFETY: The filesystem outlives the reference
-        unsafe { &mut *self.inner.get() }
+        // SAFETY: The filesystem guard serializes access to the cursor.
+        // Its owning node retains the filesystem and `take` requires exclusive access.
+        unsafe { (*self.inner.get()).as_mut().expect("live FAT cursor") }
+    }
+
+    pub fn take(&mut self) -> T {
+        self.inner.get_mut().take().expect("live FAT cursor")
     }
 }
