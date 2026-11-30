@@ -22,7 +22,7 @@ StarryOS 的固定内核构建单元使其命令围绕运行资产和扩展工�
 | `defconfig <preset>` / `config ls/show` | 导出、列出或展示内置 Rust 配方 |
 | `quick-start` | 常用平台的便捷构建和运行入口 |
 
-默认 arch 是 `riscv64`。共享参数为 `--preset`、`--config`、`--arch`、`--target`、`--smp`、`--debug`；QEMU 额外接受 `--qemu-config` 与 `--rootfs`。
+默认 arch 是 `riscv64`。共享参数为 `--preset`、`--config`、`--arch`、`--target`、`--smp`、`--debug`；QEMU 额外接受 `--qemu-config`、`--rootfs` 和 `--rootfs-write-policy`。
 
 ## 2. 配置选择
 
