@@ -451,9 +451,27 @@ pub fn sys_getsockopt(
     }
 
     if let Ok(socket) = NetlinkSocket::from_fd(fd) {
-        use linux_raw_sys::net::{
-            AF_NETLINK, SO_DOMAIN, SO_PASSCRED, SO_PROTOCOL, SO_REUSEADDR, SO_TYPE, SOL_SOCKET,
+        use linux_raw_sys::{
+            net::{
+                AF_NETLINK, SO_DOMAIN, SO_PASSCRED, SO_PROTOCOL, SO_REUSEADDR, SO_TYPE,
+                SOL_NETLINK, SOL_SOCKET,
+            },
+            netlink::NETLINK_LIST_MEMBERSHIPS,
         };
+
+        if (level, optname) == (SOL_NETLINK, NETLINK_LIST_MEMBERSHIPS) {
+            let (words, count) = socket.membership_words();
+            let copied = count.min(optlen as usize / size_of::<u32>());
+            if copied != 0 {
+                vm_write_slice(
+                    current,
+                    optval.as_ptr(),
+                    bytemuck::cast_slice(&words[..copied]),
+                )?;
+            }
+            optlen_ptr.write(current, (count * size_of::<u32>()) as socklen_t)?;
+            return Ok(0);
+        }
 
         let value = match (level, optname) {
             (SOL_SOCKET, SO_REUSEADDR) => Some(i32::from(socket.reuse_address())),
@@ -619,12 +637,20 @@ pub fn sys_setsockopt(
     );
 
     if let Ok(socket) = NetlinkSocket::from_fd(fd) {
-        use linux_raw_sys::net::{
-            SO_ATTACH_FILTER, SO_LOCK_FILTER, SO_PASSCRED, SO_RCVBUF, SO_RCVBUFFORCE, SO_REUSEADDR,
-            SO_SNDBUF, SO_SNDBUFFORCE, SOL_SOCKET,
+        use linux_raw_sys::{
+            net::{
+                SO_ATTACH_FILTER, SO_LOCK_FILTER, SO_PASSCRED, SO_RCVBUF, SO_RCVBUFFORCE,
+                SO_REUSEADDR, SO_SNDBUF, SO_SNDBUFFORCE, SOL_NETLINK, SOL_SOCKET,
+            },
+            netlink::{NETLINK_ADD_MEMBERSHIP, NETLINK_DROP_MEMBERSHIP},
         };
 
         match (level, optname) {
+            (SOL_NETLINK, NETLINK_ADD_MEMBERSHIP | NETLINK_DROP_MEMBERSHIP) => {
+                let group = read_int_sockopt(current, optval, optlen)? as u32;
+                socket.set_membership(group, optname == NETLINK_ADD_MEMBERSHIP)?;
+                return Ok(0);
+            }
             (SOL_SOCKET, SO_ATTACH_FILTER | SO_LOCK_FILTER) => {
                 return Ok(0);
             }

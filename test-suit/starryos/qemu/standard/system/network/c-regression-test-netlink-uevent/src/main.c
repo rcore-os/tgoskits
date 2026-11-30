@@ -23,6 +23,12 @@
 #ifndef SO_RCVBUF
 #define SO_RCVBUF 8
 #endif
+#ifndef SOL_NETLINK
+#define SOL_NETLINK 270
+#endif
+#ifndef NETLINK_ADD_MEMBERSHIP
+#define NETLINK_ADD_MEMBERSHIP 1
+#endif
 #ifndef SOL_SOCKET
 #define SOL_SOCKET 1
 #endif
@@ -66,11 +72,58 @@ static void check_protocol_ports(int protocol) {
     if (duplicate >= 0) close(duplicate);
 }
 
+static void test_membership_before_autobind(void) {
+    int sender = socket(AF_NETLINK, SOCK_RAW, NETLINK_KOBJECT_UEVENT);
+    int receiver = socket(AF_NETLINK, SOCK_RAW, NETLINK_KOBJECT_UEVENT);
+    CHECK(sender >= 0 && receiver >= 0, "open unbound userspace event peers");
+    if (sender < 0 || receiver < 0) {
+        if (sender >= 0) close(sender);
+        if (receiver >= 0) close(receiver);
+        return;
+    }
+    int group_number = 2;
+    CHECK_RET(setsockopt(sender, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP,
+                         &group_number, sizeof(group_number)), 0,
+              "subscribe sender before its automatic bind");
+    CHECK_RET(setsockopt(receiver, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP,
+                         &group_number, sizeof(group_number)), 0,
+              "subscribe receiver without binding a port");
+    struct sockaddr_nl_inl address = {0};
+    socklen_t address_len = sizeof(address);
+    CHECK_RET(getsockname(receiver, (struct sockaddr *)&address, &address_len), 0,
+              "query an unbound subscribed socket");
+    CHECK(address.nl_pid == 0 && address.nl_groups == 2,
+          "membership does not bind a port and is visible before bind");
+    const struct sockaddr_nl_inl group = {.nl_family = AF_NETLINK, .nl_groups = 2};
+    const char message[] = "membership before automatic bind";
+    char buffer[128];
+    CHECK_RET(sendto(sender, message, sizeof(message), 0,
+                     (const struct sockaddr *)&group, sizeof(group)), sizeof(message),
+              "send allocates the first subscribed socket port");
+    ssize_t n = recv(receiver, buffer, sizeof(buffer), MSG_DONTWAIT);
+    CHECK(n == -1 && errno == EAGAIN,
+          "a subscribed socket without a port does not receive multicast");
+    address_len = sizeof(address);
+    CHECK_RET(getsockname(sender, (struct sockaddr *)&address, &address_len), 0,
+              "query the automatically assigned sender port");
+    CHECK(address.nl_pid != 0 && address.nl_groups == 2,
+          "automatic port allocation preserves existing memberships");
+    CHECK_RET(sendto(receiver, message, sizeof(message), 0,
+                     (const struct sockaddr *)&group, sizeof(group)), sizeof(message),
+              "reply from the second automatically bound subscriber");
+    n = recv(sender, buffer, sizeof(buffer), MSG_DONTWAIT);
+    CHECK(n == sizeof(message) && memcmp(buffer, message, sizeof(message)) == 0,
+          "the automatically bound sender remains subscribed");
+    close(receiver);
+    close(sender);
+}
+
 int main(void) {
     TEST_START("netlink uevent");
     check_protocol_ports(0);
     check_protocol_ports(16);
     check_protocol_ports(NETLINK_KOBJECT_UEVENT);
+    test_membership_before_autobind();
 
     int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_KOBJECT_UEVENT);
     CHECK(fd >= 0,

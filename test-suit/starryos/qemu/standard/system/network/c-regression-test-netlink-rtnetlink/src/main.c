@@ -25,6 +25,14 @@
 #ifndef NETLINK_ROUTE
 #define NETLINK_ROUTE 0
 #endif
+#ifndef SOL_NETLINK
+#define SOL_NETLINK 270
+#endif
+#define NETLINK_ADD_MEMBERSHIP 1
+#define NETLINK_DROP_MEMBERSHIP 2
+#define NETLINK_LIST_MEMBERSHIPS 9
+#define RTNLGRP_LINK 1
+#define RTNLGRP_BRVLAN 33
 
 struct sockaddr_nl_inl {
     unsigned short nl_family;
@@ -219,8 +227,46 @@ static void check_kernel_sender(int fd, uid_t uid, gid_t gid) {
     }
 }
 
+static void test_multicast_membership(void) {
+    int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+    CHECK(fd >= 0, "open independent route multicast socket");
+    if (fd < 0) {
+        return;
+    }
+
+    int group = RTNLGRP_BRVLAN;
+    CHECK_RET(setsockopt(fd, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, &group, sizeof(group)),
+              0, "subscribe above group 32 before bind");
+    struct sockaddr_nl_inl addr = {.nl_family = AF_NETLINK, .nl_groups = 1};
+    CHECK_RET(bind(fd, (struct sockaddr *)&addr, sizeof(addr)), 0,
+              "legacy bind preserves memberships above group 32");
+
+    unsigned int groups[2] = {0};
+    socklen_t len = 0;
+    CHECK_RET(getsockopt(fd, SOL_NETLINK, NETLINK_LIST_MEMBERSHIPS, NULL, &len),
+              0, "query required membership bitmap length");
+    CHECK(len == sizeof(groups), "route memberships occupy two 32-bit words");
+    len = sizeof(groups);
+    CHECK_RET(getsockopt(fd, SOL_NETLINK, NETLINK_LIST_MEMBERSHIPS, groups, &len),
+              0, "read route memberships");
+    CHECK(groups[0] == 1 && groups[1] == 1, "both subscriptions are visible");
+
+    group = RTNLGRP_LINK;
+    CHECK_RET(setsockopt(fd, SOL_NETLINK, NETLINK_DROP_MEMBERSHIP, &group, sizeof(group)),
+              0, "drop the legacy link subscription");
+    len = sizeof(addr);
+    CHECK_RET(getsockname(fd, (struct sockaddr *)&addr, &len), 0, "read local route address");
+    CHECK(addr.nl_groups == 0, "getsockname reflects dropping the low group only");
+    len = sizeof(groups);
+    CHECK_RET(getsockopt(fd, SOL_NETLINK, NETLINK_LIST_MEMBERSHIPS, groups, &len),
+              0, "read updated route memberships");
+    CHECK(groups[0] == 0 && groups[1] == 1, "high subscription survives dropping low group");
+    close(fd);
+}
+
 int main(void) {
     TEST_START("netlink rtnetlink");
+    test_multicast_membership();
 
     int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
     CHECK(fd >= 0, "socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE)");
