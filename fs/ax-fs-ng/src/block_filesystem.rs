@@ -5,7 +5,21 @@ use alloc::{boxed::Box, collections::BTreeMap, string::String, sync::Arc};
 use ax_block::{BlockDevice, BlockResult, VolumePermissions, block::BlockRegion};
 use axfs_ng_vfs::{Filesystem, VfsDomain, VfsError, VfsResult};
 
-use crate::{FilesystemKind, os::sync::Mutex};
+use crate::os::sync::Mutex;
+
+/// Name under which a block-backed filesystem adapter is registered.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct BlockFilesystemType(&'static str);
+
+impl BlockFilesystemType {
+    pub const fn new(name: &'static str) -> Self {
+        Self(name)
+    }
+
+    pub const fn name(self) -> &'static str {
+        self.0
+    }
+}
 
 /// Mounts and identifies a filesystem on an already scoped block device.
 pub trait BlockFilesystemBackend: Send + Sync {
@@ -49,7 +63,7 @@ pub trait PreparedBlockFilesystem {
     fn into_filesystem(self: Box<Self>, domain: &Arc<VfsDomain>) -> VfsResult<Filesystem>;
 }
 
-struct BlockBackends(Mutex<BTreeMap<FilesystemKind, &'static dyn BlockFilesystemBackend>>);
+struct BlockBackends(Mutex<BTreeMap<BlockFilesystemType, &'static dyn BlockFilesystemBackend>>);
 
 impl Default for BlockBackends {
     fn default() -> Self {
@@ -59,10 +73,13 @@ impl Default for BlockBackends {
 
 /// Registers the backend selected by the embedding operating system.
 pub fn register(
-    kind: FilesystemKind,
+    kind: BlockFilesystemType,
     backend: &'static dyn BlockFilesystemBackend,
 ) -> VfsResult<()> {
     use alloc::collections::btree_map::Entry;
+    if kind.name().is_empty() {
+        return Err(VfsError::InvalidInput);
+    }
     let backends = crate::filesystem_domain().extension::<BlockBackends>();
     let mut index = backends.0.lock();
     let Entry::Vacant(entry) = index.entry(kind) else {
@@ -72,7 +89,8 @@ pub fn register(
     Ok(())
 }
 
-pub(crate) fn lookup(kind: FilesystemKind) -> Option<&'static dyn BlockFilesystemBackend> {
+#[cfg(feature = "native-block")]
+pub(crate) fn lookup(kind: BlockFilesystemType) -> Option<&'static dyn BlockFilesystemBackend> {
     crate::filesystem_domain()
         .extension::<BlockBackends>()
         .0
@@ -81,10 +99,10 @@ pub(crate) fn lookup(kind: FilesystemKind) -> Option<&'static dyn BlockFilesyste
         .copied()
 }
 
-pub(crate) fn probe(
+pub(crate) fn probe_block(
     device: &mut dyn BlockDevice,
     region: BlockRegion,
-) -> BlockResult<Option<FilesystemKind>> {
+) -> BlockResult<Option<BlockFilesystemType>> {
     use alloc::vec::Vec;
 
     let backends = crate::filesystem_domain().extension::<BlockBackends>();

@@ -38,7 +38,7 @@ pub(crate) trait BlockDeviceDriver: DeviceOps {
     fn mount(
         self: Arc<Self>,
         source: Location,
-        kind: ax_fs_ng::FilesystemKind,
+        kind: ax_fs_ng::BlockFilesystemType,
         readonly: bool,
     ) -> VfsResult<axfs_ng_vfs::Filesystem>;
 }

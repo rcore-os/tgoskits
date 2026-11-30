@@ -24,8 +24,8 @@ pub use axfs_ng_vfs::{VfsError, VfsResult};
 
 pub mod api;
 pub(crate) mod block;
-#[cfg(feature = "native-block")]
 pub mod block_filesystem;
+pub use block_filesystem::BlockFilesystemType;
 pub mod bootargs;
 pub mod bundle;
 mod error;
@@ -64,12 +64,6 @@ pub mod vfs {
     pub use crate::highlevel::*;
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub enum FilesystemKind {
-    Ext4,
-    Fat,
-}
-
 fn finish_filesystem_init(fs: axfs_ng_vfs::Filesystem, source: &str) -> Location {
     info!("  filesystem type: {:?}", fs.name());
 
@@ -101,17 +95,4 @@ pub fn shutdown_filesystems() -> axfs_ng_vfs::VfsResult {
     #[cfg(feature = "vfs")]
     highlevel::sync_all_cached_files(false)?;
     mounts::shutdown_registered_filesystems()
-}
-
-pub(crate) fn detect_filesystem(
-    dev: &mut dyn crate::block::FsBlockDevice,
-    region: BlockRegion,
-) -> BlockResult<Option<FilesystemKind>> {
-    #[cfg(not(feature = "native-block"))]
-    let _ = (&mut *dev, region);
-
-    #[cfg(feature = "native-block")]
-    return block_filesystem::probe(dev, region);
-    #[cfg(not(feature = "native-block"))]
-    Ok(None)
 }

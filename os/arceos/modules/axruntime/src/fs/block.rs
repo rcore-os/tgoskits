@@ -379,7 +379,7 @@ pub(super) fn init(bootargs: Option<&str>) {
     // Starry enables VFAT for explicit mounts. Its automatic root and volume
     // discovery remains ext4, including on systems booted from a FAT ESP.
     let automatic_filesystems = if cfg!(feature = "starry-init") {
-        ax_fs_ng::root::AutomaticFilesystems::Ext4
+        ax_fs_ng::root::AutomaticFilesystems::Only(ax_fs_ng::BlockFilesystemType::new("ext4"))
     } else {
         ax_fs_ng::root::AutomaticFilesystems::All
     };

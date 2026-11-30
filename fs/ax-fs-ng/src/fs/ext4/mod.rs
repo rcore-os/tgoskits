@@ -8,7 +8,7 @@ use axfs_ng_vfs::{Filesystem, VfsDomain, VfsError, VfsResult};
 
 use self::rsext4::{Ext4Filesystem, MountedExt4, ext4_error_to_vfs_error, prepare_root_growth};
 use crate::{
-    FilesystemKind,
+    BlockFilesystemType,
     block_filesystem::{
         self, BlockFilesystemBackend, BlockFilesystemGrower, PreparedBlockFilesystem,
     },
@@ -93,7 +93,7 @@ impl BlockFilesystemGrower for Ext4Backend {
 
 /// Registers ext4 before the runtime starts mount and boot volume discovery.
 pub fn register_ext4() -> VfsResult<()> {
-    block_filesystem::register(FilesystemKind::Ext4, &Ext4Backend)
+    block_filesystem::register(BlockFilesystemType::new("ext4"), &Ext4Backend)
 }
 
 #[cfg(test)]

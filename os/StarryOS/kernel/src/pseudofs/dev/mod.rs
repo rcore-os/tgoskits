@@ -225,7 +225,7 @@ impl BlockDeviceDriver for PhysicalBlock {
     fn mount(
         self: Arc<Self>,
         _source: axfs_ng_vfs::Location,
-        kind: ax_fs_ng::FilesystemKind,
+        kind: ax_fs_ng::BlockFilesystemType,
         readonly: bool,
     ) -> VfsResult<Filesystem> {
         if !readonly && self.0.handle.device_info().read_only {

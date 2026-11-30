@@ -7,7 +7,7 @@ use core::{
 };
 
 #[cfg(any(feature = "ext4", feature = "fat"))]
-use ax_fs_ng::FilesystemKind;
+use ax_fs_ng::BlockFilesystemType;
 use ax_fs_ng::vfs::FileBackend;
 use axfs_ng_vfs::{DeviceId, NodeFlags, VfsError, VfsResult};
 #[cfg(any(feature = "ext4", feature = "fat"))]
@@ -50,7 +50,7 @@ pub struct LoopDevice {
     // This sleeping lock serializes superblock creation, outside the binding
     // lock. A weak reference cannot keep a detached mount or its lease alive.
     #[cfg(any(feature = "ext4", feature = "fat"))]
-    filesystem: Mutex<Option<(FilesystemKind, WeakFilesystem)>>,
+    filesystem: Mutex<Option<(BlockFilesystemType, WeakFilesystem)>>,
     ra: AtomicU32,
 }
 
@@ -161,7 +161,7 @@ impl BlockDeviceDriver for LoopDevice {
     fn mount(
         self: Arc<Self>,
         source: Location,
-        kind: FilesystemKind,
+        kind: BlockFilesystemType,
         readonly: bool,
     ) -> VfsResult<Filesystem> {
         let lease = crate::device::DeviceOpen::new(self.clone(), false)?;

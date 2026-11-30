@@ -6,9 +6,9 @@ pub mod memory;
 
 use axfs_ng_vfs::{Filesystem, VfsResult};
 
-use crate::DeviceRef;
 #[cfg(feature = "native-block")]
-use crate::FilesystemKind;
+use crate::BlockFilesystemType;
+use crate::DeviceRef;
 #[cfg(feature = "native-block")]
 use crate::block::BlockRegion;
 #[cfg(feature = "native-block")]
@@ -20,7 +20,7 @@ use crate::block_error_to_vfs_error;
 struct NativeFilesystem {
     device: alloc::sync::Weak<DeviceRef>,
     region: BlockRegion,
-    kind: FilesystemKind,
+    kind: BlockFilesystemType,
     filesystem: axfs_ng_vfs::WeakFilesystem,
 }
 
@@ -42,7 +42,7 @@ pub(crate) mod ext4;
 pub fn new_from_handle(
     dev: Arc<DeviceRef>,
     descriptor: &ax_block::VolumeDescriptor,
-    kind: FilesystemKind,
+    kind: BlockFilesystemType,
     readonly: bool,
 ) -> VfsResult<Filesystem> {
     new_from_handle_with_kind_readonly(dev, descriptor, kind, readonly)
@@ -56,7 +56,7 @@ pub fn new_from_handle(
 #[cfg(all(feature = "native-block", feature = "vfs"))]
 pub fn new_from_file(
     backend: crate::file::FileBackend,
-    kind: FilesystemKind,
+    kind: BlockFilesystemType,
     read_only: bool,
 ) -> VfsResult<Filesystem> {
     let device = crate::block::file_image::FileImageDevice::new(backend, read_only)?;
@@ -74,7 +74,7 @@ pub fn new_from_file(
 pub(crate) fn new_from_handle_with_kind(
     dev: Arc<DeviceRef>,
     descriptor: &ax_block::VolumeDescriptor,
-    kind: FilesystemKind,
+    kind: BlockFilesystemType,
 ) -> VfsResult<Filesystem> {
     new_from_handle_with_kind_readonly(dev, descriptor, kind, false)
 }
@@ -83,7 +83,7 @@ pub(crate) fn new_from_handle_with_kind(
 pub(crate) fn new_from_handle_with_kind_readonly(
     dev: Arc<DeviceRef>,
     descriptor: &ax_block::VolumeDescriptor,
-    kind: FilesystemKind,
+    kind: BlockFilesystemType,
     readonly: bool,
 ) -> VfsResult<Filesystem> {
     let region = descriptor.region();
@@ -147,16 +147,16 @@ pub(crate) fn new_from_handle_with_kind_readonly(
 pub(crate) fn new_from_handle_with_kind(
     _dev: Arc<DeviceRef>,
     _descriptor: &ax_block::VolumeDescriptor,
-    _kind: crate::FilesystemKind,
+    _kind: crate::BlockFilesystemType,
 ) -> VfsResult<Filesystem> {
-    panic!("No filesystem feature enabled");
+    Err(axfs_ng_vfs::VfsError::OperationNotSupported)
 }
 
 #[cfg(not(feature = "native-block"))]
 pub(crate) fn new_from_handle_with_kind_readonly(
     _dev: Arc<DeviceRef>,
     _descriptor: &ax_block::VolumeDescriptor,
-    _kind: crate::FilesystemKind,
+    _kind: crate::BlockFilesystemType,
     _readonly: bool,
 ) -> VfsResult<Filesystem> {
     Err(axfs_ng_vfs::VfsError::OperationNotSupported)
@@ -164,7 +164,7 @@ pub(crate) fn new_from_handle_with_kind_readonly(
 
 #[cfg(feature = "native-block")]
 fn block_backend(
-    kind: FilesystemKind,
+    kind: BlockFilesystemType,
 ) -> VfsResult<&'static dyn crate::block_filesystem::BlockFilesystemBackend> {
     crate::block_filesystem::lookup(kind).ok_or(axfs_ng_vfs::VfsError::OperationNotSupported)
 }
@@ -175,7 +175,7 @@ fn block_backend(
 pub(crate) fn publish_prepared_block(
     dev: Arc<DeviceRef>,
     region: BlockRegion,
-    kind: FilesystemKind,
+    kind: BlockFilesystemType,
     mounted: Box<dyn crate::block_filesystem::PreparedBlockFilesystem>,
 ) -> VfsResult<Filesystem> {
     let filesystem = mounted.into_filesystem(crate::filesystem_domain())?;

@@ -23,12 +23,13 @@ use crate::volume::Error as VolumeError;
 #[cfg(test)]
 use crate::volume::{DeviceReader as VolumeReader, scan_volumes};
 use crate::{
-    BlockRegion, DeviceRef, FilesystemKind,
+    BlockFilesystemType, BlockRegion, DeviceRef,
     block::{
         FsBlockDevice,
         runtime::{BlockRuntime, RdifBlockDevice, RdifBlockGroup},
     },
-    detect_filesystem, fs,
+    block_filesystem::probe_block,
+    fs,
     migration::{MigrationPlan, MigrationReport},
     volume::{BlockVolume, DiskId, PartitionTableKind as VolumeTableKind},
 };
@@ -258,14 +259,14 @@ struct DiscoveredDisk {
     disk_index: usize,
     handle: Arc<DeviceRef>,
     layout: ax_block::VolumeDescriptor,
-    raw_filesystem: Option<FilesystemKind>,
+    raw_filesystem: Option<BlockFilesystemType>,
     partitions: Vec<DetectedPartition>,
 }
 
 #[derive(Clone)]
 struct DetectedPartition {
     info: PartitionInfo,
-    filesystem: Option<FilesystemKind>,
+    filesystem: Option<BlockFilesystemType>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -396,14 +397,14 @@ impl PreparedRoot {
 pub enum AutomaticFilesystems {
     #[default]
     All,
-    Ext4,
+    Only(BlockFilesystemType),
 }
 
 impl AutomaticFilesystems {
-    fn includes(self, kind: Option<FilesystemKind>) -> bool {
+    fn includes(self, kind: Option<BlockFilesystemType>) -> bool {
         match self {
             Self::All => true,
-            Self::Ext4 => kind != Some(FilesystemKind::Fat),
+            Self::Only(required) => kind.is_none_or(|kind| kind == required),
         }
     }
 }
@@ -551,12 +552,12 @@ fn prepare_root(
     let filesystem = match grown_filesystem {
         Some(filesystem) => filesystem,
         None => {
-            let kind = selected_filesystem_kind(
+            let kind = selected_filesystem_type(
                 selected.raw_filesystem,
                 &selected.partitions,
                 selected_partition,
             )
-            .unwrap_or(FilesystemKind::Ext4);
+            .ok_or(VfsError::InvalidData)?;
             let descriptor = selected
                 .layout
                 .subregion(region)
@@ -1024,7 +1025,7 @@ fn collect_partitions(
     dev: &mut dyn FsBlockDevice,
     volumes: Vec<BlockVolume>,
 ) -> (
-    Option<FilesystemKind>,
+    Option<BlockFilesystemType>,
     Option<BlockRegion>,
     bool,
     Vec<DetectedPartition>,
@@ -1036,7 +1037,7 @@ fn collect_partitions(
     for volume in volumes {
         if volume.table_kind == VolumeTableKind::Raw {
             let region = region_from_volume(&volume);
-            match detect_filesystem(dev, region) {
+            match probe_block(dev, region) {
                 Ok(raw_fs) => {
                     info!("    raw device fs={:?}", raw_fs);
                     if raw_fs.is_some() {
@@ -1058,7 +1059,7 @@ fn collect_partitions(
         }
 
         let info = partition_info_from_volume(&volume);
-        let filesystem = match detect_filesystem(dev, info.region) {
+        let filesystem = match probe_block(dev, info.region) {
             Ok(filesystem) => filesystem,
             Err(error) => {
                 warn!(
@@ -1171,7 +1172,7 @@ fn table_kind_from_volume(kind: VolumeTableKind) -> PartitionTableKind {
 fn read_filesystem_uuid(
     device: &mut dyn FsBlockDevice,
     region: BlockRegion,
-    kind: Option<FilesystemKind>,
+    kind: Option<BlockFilesystemType>,
 ) -> axfs_ng_vfs::VfsResult<Option<String>> {
     #[cfg(not(feature = "native-block"))]
     let _ = (device, region, kind);
@@ -1241,7 +1242,7 @@ fn collect_device_root_candidates(
     mut device: Option<&mut dyn FsBlockDevice>,
     disk_index: usize,
     device_name: &str,
-    raw_filesystem: Option<FilesystemKind>,
+    raw_filesystem: Option<BlockFilesystemType>,
     partitions: &[DetectedPartition],
 ) -> axfs_ng_vfs::VfsResult<Vec<RootCandidate>> {
     let mut candidates = Vec::new();
@@ -1454,7 +1455,7 @@ fn mount_single_partition(
     root: &Location,
     disk: &DiscoveredDisk,
     partition: &DetectedPartition,
-    kind: FilesystemKind,
+    kind: BlockFilesystemType,
 ) {
     let mount_path = mount_path_for_partition(&partition.info);
     let description = describe_partition(disk.disk_index, partition);
@@ -1555,11 +1556,11 @@ fn mount_path_for_partition(partition: &PartitionInfo) -> String {
     }
 }
 
-fn selected_filesystem_kind(
-    raw_filesystem: Option<FilesystemKind>,
+fn selected_filesystem_type(
+    raw_filesystem: Option<BlockFilesystemType>,
     partitions: &[DetectedPartition],
     partition_index: Option<usize>,
-) -> Option<FilesystemKind> {
+) -> Option<BlockFilesystemType> {
     partition_index.map_or(raw_filesystem, |partition_index| {
         partitions
             .iter()
@@ -1580,7 +1581,7 @@ fn describe_partition(disk_index: usize, partition: &DetectedPartition) -> Strin
     let name = partition.info.name.as_deref().unwrap_or("<unnamed>");
     let fs = partition
         .filesystem
-        .map(filesystem_name)
+        .map(BlockFilesystemType::name)
         .unwrap_or("unknown");
     format!(
         "disk{} partition {} ({}, fs={}, lba {}..{})",
@@ -1591,13 +1592,6 @@ fn describe_partition(disk_index: usize, partition: &DetectedPartition) -> Strin
         partition.info.region.start_lba,
         partition.info.region.end_lba
     )
-}
-
-const fn filesystem_name(fs: FilesystemKind) -> &'static str {
-    match fs {
-        FilesystemKind::Ext4 => "ext4",
-        FilesystemKind::Fat => "fat",
-    }
 }
 
 /// Resolves the last ro/rw token for default root selection without a request.
@@ -2148,7 +2142,7 @@ mod tests {
 
     fn mbr_partition(
         index: usize,
-        filesystem: Option<FilesystemKind>,
+        filesystem: Option<BlockFilesystemType>,
         bootable: bool,
     ) -> RootCandidate {
         RootCandidate {
@@ -2188,7 +2182,7 @@ mod tests {
         #[cfg(feature = "ext4")]
         crate::fs::ext4::test_register_ext4();
         {
-            let kind = FilesystemKind::Ext4;
+            let kind = BlockFilesystemType::new("ext4");
             let expected = "00010203-0405-0607-0809-0a0b0c0d0e0f";
             let mut device = FlakyMetadataDevice::new(0);
             let region = BlockRegion::new(3, 10);
@@ -2347,7 +2341,7 @@ mod tests {
             &scan.table_metadata,
         );
 
-        assert_eq!(raw_filesystem, Some(FilesystemKind::Ext4));
+        assert_eq!(raw_filesystem, Some(BlockFilesystemType::new("ext4")));
         assert_eq!(raw_filesystem_region, Some(BlockRegion::new(0, 16)));
         assert!(!raw_probe_unknown);
         assert_eq!(
@@ -2382,8 +2376,8 @@ mod tests {
         assert!(raw_probe_unknown);
         assert_eq!(protected, None);
         assert_eq!(
-            detect_filesystem(&mut dev, BlockRegion::new(0, 16)),
-            Ok(Some(FilesystemKind::Ext4))
+            probe_block(&mut dev, BlockRegion::new(0, 16)),
+            Ok(Some(BlockFilesystemType::new("ext4")))
         );
     }
 
@@ -2552,8 +2546,8 @@ mod tests {
         assert_eq!(disk_index, 0);
         assert_eq!(partition_index, None);
         assert_eq!(
-            selected_filesystem_kind(Some(FilesystemKind::Fat), &[], partition_index),
-            Some(FilesystemKind::Fat)
+            selected_filesystem_type(Some(BlockFilesystemType::new("vfat")), &[], partition_index),
+            Some(BlockFilesystemType::new("vfat"))
         );
     }
 
@@ -2561,7 +2555,7 @@ mod tests {
     fn default_root_uses_only_supported_mbr_filesystem_partition_without_boot_flag() {
         let candidates = [
             mbr_partition(0, None, false),
-            mbr_partition(1, Some(FilesystemKind::Ext4), false),
+            mbr_partition(1, Some(BlockFilesystemType::new("ext4")), false),
         ];
 
         assert_eq!(select_default_root(&candidates), Some((0, Some(1))));
@@ -2570,8 +2564,8 @@ mod tests {
     #[test]
     fn default_root_prefers_only_bootable_mbr_filesystem_partition() {
         let candidates = [
-            mbr_partition(0, Some(FilesystemKind::Ext4), false),
-            mbr_partition(1, Some(FilesystemKind::Ext4), true),
+            mbr_partition(0, Some(BlockFilesystemType::new("ext4")), false),
+            mbr_partition(1, Some(BlockFilesystemType::new("ext4")), true),
         ];
 
         assert_eq!(select_default_root(&candidates), Some((0, Some(1))));
@@ -2605,7 +2599,7 @@ mod tests {
                 collect_device_root_candidates(None, disk_index, &identity.name, None, &[])
                     .unwrap(),
             );
-            let partition = mbr_partition(0, Some(FilesystemKind::Ext4), false)
+            let partition = mbr_partition(0, Some(BlockFilesystemType::new("ext4")), false)
                 .partition
                 .unwrap();
             candidates.extend(

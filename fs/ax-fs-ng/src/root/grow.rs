@@ -58,7 +58,7 @@ fn refresh_root_device(
     device: &mut dyn FsBlockDevice,
     expected: &RootCandidate,
     selector: Option<&RootSelector>,
-) -> axfs_ng_vfs::VfsResult<(Option<FilesystemKind>, Vec<DetectedPartition>)> {
+) -> axfs_ng_vfs::VfsResult<(Option<BlockFilesystemType>, Vec<DetectedPartition>)> {
     let scan = crate::volume::scan_volumes(
         &mut crate::volume::DeviceReader::new(device),
         DiskId(expected.disk_index as u64),
@@ -75,7 +75,7 @@ fn validate_root_selection(
     scan: &crate::volume::VolumeScan,
     expected: &RootCandidate,
     selector: Option<&RootSelector>,
-) -> axfs_ng_vfs::VfsResult<(Option<FilesystemKind>, Vec<DetectedPartition>)> {
+) -> axfs_ng_vfs::VfsResult<(Option<BlockFilesystemType>, Vec<DetectedPartition>)> {
     let (raw, _, _, partitions) = collect_partitions(device, scan.volumes.clone());
     let index = expected.partition.as_ref().map(|part| part.info.index);
     // Default selection was a global decision. Retain its chosen identity;
@@ -126,7 +126,7 @@ fn grow_native_root(
     if handle.device_info().read_only || !handle.supports_flush() {
         return Ok(None);
     }
-    let kind = selected_filesystem_kind(selected.raw_filesystem, &selected.partitions, index);
+    let kind = selected_filesystem_type(selected.raw_filesystem, &selected.partitions, index);
     let grower = kind
         .and_then(crate::block_filesystem::lookup)
         .and_then(|backend| backend.grower());
@@ -413,7 +413,7 @@ mod tests {
         let index = expected.partition.as_ref().map(|part| part.info.index);
         let backend = disk.fork_io().map_err(crate::block_error_to_vfs_error)?;
         let mut maintenance = ax_block::DiskMaintenance::from_test_backend(backend);
-        let grower = crate::block_filesystem::lookup(FilesystemKind::Ext4)
+        let grower = crate::block_filesystem::lookup(BlockFilesystemType::new("ext4"))
             .and_then(|backend| backend.grower());
         let Some(GrownRoot { scan, filesystem }) =
             super::grow_root_device(&mut maintenance, expected, selector, grower)?
@@ -563,7 +563,7 @@ mod tests {
                 read_filesystem_uuid(
                     &mut disk,
                     BlockRegion::new(region.start_block, region.num_blocks),
-                    Some(FilesystemKind::Ext4),
+                    Some(BlockFilesystemType::new("ext4")),
                 )
                 .unwrap()
                 .as_deref(),
@@ -742,7 +742,7 @@ mod tests {
                 read_filesystem_uuid(
                     &mut disk,
                     BlockRegion::new(region.start_block, region.num_blocks),
-                    Some(FilesystemKind::Ext4),
+                    Some(BlockFilesystemType::new("ext4")),
                 )
                 .unwrap()
                 .as_deref(),

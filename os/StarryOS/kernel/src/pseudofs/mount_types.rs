@@ -114,29 +114,26 @@ pub(super) fn register(
 }
 
 #[cfg(any(feature = "ext4", feature = "fat"))]
-struct BlockFilesystemType {
-    name: &'static str,
-    kind: ax_fs_ng::FilesystemKind,
+struct BlockMountType {
+    kind: ax_fs_ng::BlockFilesystemType,
 }
 
 #[cfg(any(feature = "ext4", feature = "fat"))]
-static BLOCK_FILESYSTEMS: &[BlockFilesystemType] = &[
+static BLOCK_FILESYSTEMS: &[BlockMountType] = &[
     #[cfg(feature = "ext4")]
-    BlockFilesystemType {
-        name: "ext4",
-        kind: ax_fs_ng::FilesystemKind::Ext4,
+    BlockMountType {
+        kind: ax_fs_ng::BlockFilesystemType::new("ext4"),
     },
     #[cfg(feature = "fat")]
-    BlockFilesystemType {
-        name: "vfat",
-        kind: ax_fs_ng::FilesystemKind::Fat,
+    BlockMountType {
+        kind: ax_fs_ng::BlockFilesystemType::new("vfat"),
     },
 ];
 
 #[cfg(any(feature = "ext4", feature = "fat"))]
-impl FilesystemType for BlockFilesystemType {
+impl FilesystemType for BlockMountType {
     fn name(&self) -> &'static str {
-        self.name
+        self.kind.name()
     }
 
     fn requires_block(&self) -> bool {
@@ -149,7 +146,7 @@ impl FilesystemType for BlockFilesystemType {
 }
 
 #[cfg(any(feature = "ext4", feature = "fat"))]
-struct BlockMount(ax_fs_ng::FilesystemKind);
+struct BlockMount(ax_fs_ng::BlockFilesystemType);
 
 #[cfg(any(feature = "ext4", feature = "fat"))]
 impl MountConfigContext for BlockMount {

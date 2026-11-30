@@ -11,7 +11,7 @@ use core::cell::UnsafeCell;
 
 use ax_block::{BlockDevice, BlockResult, VolumePermissions, block::BlockRegion};
 use ax_fs_ng::{
-    FilesystemKind, block_error_to_vfs_error,
+    BlockFilesystemType, block_error_to_vfs_error,
     block_filesystem::{self, BlockFilesystemBackend},
 };
 use axfs_ng_vfs::{Filesystem, VfsDomain, VfsResult};
@@ -54,7 +54,7 @@ impl BlockFilesystemBackend for VfatBackend {
 
 /// Registers VFAT before the runtime starts mount and boot volume discovery.
 pub fn register_vfat() -> VfsResult<()> {
-    block_filesystem::register(FilesystemKind::Fat, &VfatBackend)
+    block_filesystem::register(BlockFilesystemType::new("vfat"), &VfatBackend)
 }
 
 impl fatfs::IoBase for SeekableDisk {
