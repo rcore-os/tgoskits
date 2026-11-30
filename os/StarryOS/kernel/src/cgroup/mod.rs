@@ -1,6 +1,6 @@
 //! Kernel integration for the reusable cgroup domain model.
 
-use alloc::{string::String, sync::Arc};
+use alloc::{string::String, sync::Arc, vec::Vec};
 use core::fmt::Write;
 
 use ax_cgroup::{CgroupChildKind, CgroupError, CgroupForkGuard, CgroupNode, ProcessId};
@@ -20,6 +20,34 @@ const INTERFACE_FILES: [&str; 7] = [
     "pids.peak",
     "pids.events",
 ];
+
+/// Retains the final cgroup and its path without pinning removable directories.
+#[derive(Clone)]
+pub(crate) struct MembershipSnapshot {
+    lineage: Arc<[Arc<CgroupNode>]>,
+}
+
+impl MembershipSnapshot {
+    pub(crate) fn new(node: Arc<CgroupNode>) -> Self {
+        let mut lineage = Vec::new();
+        let mut next = Some(node);
+        while let Some(node) = next {
+            next = node.parent();
+            lineage.push(node);
+        }
+        Self { lineage: lineage.into() }
+    }
+
+    pub(crate) fn proc_line(&self, root: &Arc<CgroupNode>) -> String {
+        let group = &self.lineage[0];
+        let path = relative_path(root, group);
+        let removed = self.lineage.get(1).is_some_and(|parent| {
+            !parent.lookup_child(group.name()).is_ok_and(|entry| Arc::ptr_eq(&entry, group))
+        });
+        let suffix = if removed { " (deleted)" } else { "" };
+        alloc::format!("0::{path}{suffix}\n")
+    }
+}
 
 fn process_id(identity: &PidIdentity) -> ProcessId {
     ProcessId::new(identity.id().get()).expect("PID identity generation must be non-zero")

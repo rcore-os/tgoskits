@@ -739,6 +739,7 @@ impl ProcessLifecycle {
 
 /// Immutable process-exit data retained until one consuming wait reaps it.
 pub(crate) struct ZombieSnapshot {
+    pub(crate) cgroup: crate::cgroup::MembershipSnapshot,
     pub(crate) cred: Arc<Cred>,
     pub(crate) nice: i32,
     pub(crate) ptrace_tracer: Option<PidSnapshot>,
@@ -1103,6 +1104,18 @@ impl PidIdentity {
             return None;
         };
         process_data.upgrade()
+    }
+
+    pub(crate) fn cgroup_snapshot(&self) -> Option<crate::cgroup::MembershipSnapshot> {
+        let live = {
+            let state = self.state.lock_irqsave();
+            match &state.process_lifecycle {
+                ProcessLifecycle::Zombie(zombie) => return Some(zombie.cgroup.clone()),
+                ProcessLifecycle::Live(live) => live.upgrade(),
+                _ => None,
+            }
+        };
+        live.map(|process| process.cgroup_snapshot())
     }
 
     pub(crate) fn is_zombie(&self) -> bool {
