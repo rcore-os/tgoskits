@@ -475,22 +475,38 @@ fn cached_file_identity_follows_shared_cache_owner() {
 
 #[test]
 fn in_memory_inode_cache_is_shared_across_independent_dentries() {
-    let filesystem = crate::MemoryFs::new();
-    let first_root = Mountpoint::new_root(&filesystem).root_location();
-    let first_entry = first_root
-        .create(
-            "file",
-            axfs_ng_vfs::CreateSpec::Regular,
-            axfs_ng_vfs::CreateAttr::new(NodePermission::default(), 0, 0),
-        )
-        .unwrap();
-    let second_root = Mountpoint::new_root(&filesystem).root_location();
-    let second_entry = second_root.lookup_no_follow("file").unwrap();
-    let first = CachedFile::get_or_create(first_entry).unwrap();
-    let independently_resolved = CachedFile::get_or_create(second_entry).unwrap();
+    with_test_page_provider(true, |_| {
+        let filesystem = crate::MemoryFs::new();
+        let first_root = Mountpoint::new_root(&filesystem).root_location();
+        let first_entry = first_root
+            .create(
+                "file",
+                axfs_ng_vfs::CreateSpec::Regular,
+                axfs_ng_vfs::CreateAttr::new(NodePermission::default(), 0, 0),
+            )
+            .unwrap();
+        let second_root = Mountpoint::new_root(&filesystem).root_location();
+        let second_entry = second_root.lookup_no_follow("file").unwrap();
+        let inode = first_entry.entry().as_file().unwrap();
+        assert_eq!(inode.write_at(b"page", 16).unwrap(), 4);
+        let mut direct_bytes = [0xff; 5];
+        assert_eq!(inode.read_at(&mut direct_bytes, 15).unwrap(), 5);
+        assert_eq!(&direct_bytes, b"\0page");
 
-    assert!(first.ptr_eq(&independently_resolved));
-    assert_eq!(first.identity(), independently_resolved.identity());
+        let first = CachedFile::get_or_create(first_entry).unwrap();
+        let independently_resolved = CachedFile::get_or_create(second_entry).unwrap();
+
+        let mut cached_bytes = [0xff; 5];
+        assert_eq!(
+            independently_resolved
+                .read_at(&mut cached_bytes[..], 15)
+                .unwrap(),
+            5
+        );
+        assert_eq!(cached_bytes, direct_bytes);
+        assert!(first.ptr_eq(&independently_resolved));
+        assert_eq!(first.identity(), independently_resolved.identity());
+    });
 }
 
 #[test]

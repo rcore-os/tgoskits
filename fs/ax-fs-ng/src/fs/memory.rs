@@ -910,13 +910,13 @@ impl DirMutOps for MemoryNode {
             let inode = entry.get();
             match (&inode.content, is_dir) {
                 (NodeContent::Dir(_), false) => return Err(VfsError::IsADirectory),
-                (NodeContent::Dir(DirContent { entries, .. }), true)
-                    if entries
-                        .lock_irqsave_nested(TMPFS_NESTED_DIR_ENTRIES_SUBCLASS)
-                        .len()
-                        > 2 =>
-                {
-                    return Err(VfsError::DirectoryNotEmpty);
+                (NodeContent::Dir(contents), true) => {
+                    let children = contents
+                        .entries
+                        .lock_irqsave_nested(TMPFS_NESTED_DIR_ENTRIES_SUBCLASS);
+                    if children.len() > 2 {
+                        return Err(VfsError::DirectoryNotEmpty);
+                    }
                 }
                 (_, true) => return Err(VfsError::NotADirectory),
                 _ => {}
