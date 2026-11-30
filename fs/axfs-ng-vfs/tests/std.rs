@@ -144,8 +144,8 @@ fn axfs_ng_vfs_type_rules_hold() {
 #[test]
 fn axfs_ng_vfs_file_node_defaults_hold() {
     use axfs_ng_vfs::{
-        DeviceId, DirEntry, FileNode, FileNodeOps, Filesystem, FilesystemOps, Metadata,
-        MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType, Reference, StatFs, VfsError,
+        DeviceId, DirEntry, FileNode, Filesystem, FilesystemOps, Metadata, MetadataUpdate,
+        NodeFlags, NodeOps, NodePermission, NodeType, Reference, RegularFileOps, StatFs, VfsError,
         VfsResult,
     };
 
@@ -229,7 +229,7 @@ fn axfs_ng_vfs_file_node_defaults_hold() {
         }
     }
 
-    impl FileNodeOps for TestFile {
+    impl RegularFileOps for TestFile {
         fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
             let start = offset as usize;
             if start >= self.data.len() {
@@ -304,8 +304,8 @@ fn axfs_ng_vfs_file_node_defaults_hold() {
 fn axfs_ng_vfs_dir_node_cache_and_mutation_rules_hold() {
     use axfs_ng_vfs::{
         DeviceId, DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, FileNode,
-        FileNodeOps, FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission,
-        NodeType, OpenOptions, RawSpinLock, Reference, RenameOptions, VfsError, VfsResult,
+        FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType,
+        OpenOptions, RawSpinLock, Reference, RegularFileOps, RenameOptions, VfsError, VfsResult,
         WeakDirEntry,
     };
 
@@ -372,7 +372,7 @@ fn axfs_ng_vfs_dir_node_cache_and_mutation_rules_hold() {
         }
     }
 
-    impl FileNodeOps for DirTestFile {
+    impl RegularFileOps for DirTestFile {
         fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
             Ok(0)
         }
@@ -651,8 +651,8 @@ fn axfs_ng_vfs_dir_node_cache_and_mutation_rules_hold() {
 fn axfs_ng_vfs_mount_tree_rules_hold() {
     use axfs_ng_vfs::{
         DeviceId, DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, FileNode,
-        FileNodeOps, Filesystem, FilesystemOps, Metadata, MetadataUpdate, Mountpoint, NodeOps,
-        NodePermission, NodeType, RawSpinLock, Reference, RenameOptions, StatFs, VfsError,
+        Filesystem, FilesystemOps, Metadata, MetadataUpdate, Mountpoint, NodeOps, NodePermission,
+        NodeType, RawSpinLock, Reference, RegularFileOps, RenameOptions, StatFs, VfsError,
         VfsResult,
     };
 
@@ -741,7 +741,7 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
         }
     }
 
-    impl FileNodeOps for MountTestFile {
+    impl RegularFileOps for MountTestFile {
         fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
             Ok(0)
         }
@@ -1180,7 +1180,7 @@ impl axfs_ng_vfs::SymlinkOps for MoreTestFile {
     }
 }
 
-impl axfs_ng_vfs::FileNodeOps for MoreTestFile {
+impl axfs_ng_vfs::RegularFileOps for MoreTestFile {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> axfs_ng_vfs::VfsResult<usize> {
         let Some(target) = self.symlink.as_deref() else {
             return Ok(0);

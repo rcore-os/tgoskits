@@ -1,5 +1,4 @@
 use alloc::{borrow::Cow, boxed::Box, sync::Arc, vec::Vec};
-use core::any::Any;
 
 use axfs_ng_vfs::{NodeFlags, SpecialNodeKind, VfsError, VfsResult};
 
@@ -12,8 +11,9 @@ use super::{
     manager::UsbFsManager,
 };
 use crate::{
+    device::{DeviceDriver, DeviceNode},
     mm::VmMutPtr,
-    pseudofs::{DeviceNode, DeviceOps, NodeOpsMux, SimpleDir, SimpleDirOps, SimpleFs},
+    pseudofs::{NodeOpsMux, SimpleDir, SimpleDirOps, SimpleFs},
 };
 
 pub(super) struct UsbRootDir {
@@ -111,14 +111,14 @@ pub(super) struct UsbDeviceOps {
     pub(super) generation: u64,
 }
 
-impl DeviceOps for UsbDeviceOps {
+impl DeviceDriver for UsbDeviceOps {
     fn open_file(
         &self,
         _current: &crate::task::UserTaskRef,
         file: ax_fs_ng::File,
         flags: u32,
-    ) -> crate::StarryResult<crate::pseudofs::DeviceOpenAction> {
-        super::open_usbfs_file(self, file, flags).map(crate::pseudofs::DeviceOpenAction::Session)
+    ) -> crate::StarryResult<crate::device::DeviceOpenAction> {
+        super::open_usbfs_file(self, file, flags).map(crate::device::DeviceOpenAction::Session)
     }
 
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
@@ -184,10 +184,6 @@ impl DeviceOps for UsbDeviceOps {
                 .map_err(Into::into),
             _ => Err(VfsError::Unsupported),
         }
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 
     fn flags(&self) -> NodeFlags {

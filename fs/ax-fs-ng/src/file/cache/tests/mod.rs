@@ -11,9 +11,9 @@ use std::sync::Mutex as StdMutex;
 use std::sync::mpsc;
 
 use axfs_ng_vfs::{
-    DeviceId, DirEntry, FileNodeOps, FileRangeOperation, Filesystem, FilesystemOps, Metadata,
-    MetadataUpdate, Mountpoint, NodeFlags, NodeOps, NodePermission, NodeType, PreallocationMode,
-    Reference, StatFs,
+    DeviceId, DirEntry, FileRangeOperation, Filesystem, FilesystemOps, Metadata, MetadataUpdate,
+    Mountpoint, NodeFlags, NodeOps, NodePermission, NodeType, PreallocationMode, Reference,
+    RegularFileOps, StatFs,
 };
 
 use super::*;
@@ -232,7 +232,7 @@ impl NodeOps for CacheTestFile {
     }
 }
 
-impl FileNodeOps for CacheTestFile {
+impl RegularFileOps for CacheTestFile {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
         let observer = self.read_observer.lock().unwrap().clone();
         if let Some(observer) = observer {

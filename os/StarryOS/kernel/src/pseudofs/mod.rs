@@ -3,7 +3,6 @@
 pub(crate) mod cgroup;
 pub mod debug;
 pub mod dev;
-mod device;
 mod dyn_debug;
 mod mount_types;
 mod mqueue;
@@ -22,7 +21,6 @@ pub use axfs_ng_vfs::tree::{
 };
 use axfs_ng_vfs::{AllowAllPolicy, DirEntry, Filesystem, NodePermission};
 
-pub use self::device::*;
 use crate::StarryResult;
 
 pub(crate) fn poll_source(entry: &DirEntry) -> Option<Arc<dyn axpoll::Pollable + Send + Sync>> {

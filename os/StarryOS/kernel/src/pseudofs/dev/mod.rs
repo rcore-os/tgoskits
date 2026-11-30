@@ -58,10 +58,7 @@ use alloc::{
     sync::Arc,
     vec::Vec,
 };
-use core::{
-    any::Any,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(feature = "sg2002")]
 use ax_lazyinit::OnceLock;
@@ -75,8 +72,9 @@ pub static ION_DEVICE: OnceLock<Arc<ion::IonDevice>> = OnceLock::new();
 pub use log::bind_dev_log;
 use rand::{Rng, SeedableRng, rngs::ChaCha20Rng};
 
-use crate::pseudofs::{
-    DeviceNode, DeviceOps, DirMaker, DirSchema, SimpleDir, SimpleFs, SimpleSymlink,
+use crate::{
+    device::{DeviceDriver, DeviceNode},
+    pseudofs::{DirMaker, DirSchema, SimpleDir, SimpleFs, SimpleSymlink},
 };
 
 const RANDOM_SEED_STEP: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -120,7 +118,7 @@ pub(super) fn request_shared_disabled(
     ax_runtime::hal::irq::request_irq(irq, request).map(IrqRegistration::new)
 }
 
-type MemoryDevice = (&'static str, DeviceId, Arc<dyn DeviceOps>);
+type MemoryDevice = (&'static str, DeviceId, Arc<dyn DeviceDriver>);
 type BlockNode = (String, DeviceId, Arc<dyn BlockDeviceDriver>);
 
 pub(crate) fn new_devfs(root_mount_device: u64) -> VfsResult<Filesystem> {
@@ -193,17 +191,13 @@ pub(crate) fn new_devptsfs(options: tty::DevPtsOptions) -> Filesystem {
 
 struct Null;
 
-impl DeviceOps for Null {
+impl DeviceDriver for Null {
     fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
         Ok(0)
     }
 
     fn write_at(&self, buf: &[u8], _offset: u64) -> VfsResult<usize> {
         Ok(buf.len())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 
     fn flags(&self) -> NodeFlags {
@@ -242,7 +236,7 @@ impl BlockDeviceDriver for PhysicalBlock {
     }
 }
 
-impl DeviceOps for PhysicalBlock {
+impl DeviceDriver for PhysicalBlock {
     fn len(&self) -> VfsResult<u64> {
         Ok(self.0.region.num_blocks() * self.0.handle.device_info().logical_block_size as u64)
     }
@@ -255,26 +249,18 @@ impl DeviceOps for PhysicalBlock {
         Err(VfsError::Io)
     }
 
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn flags(&self) -> NodeFlags {
         NodeFlags::NON_CACHEABLE
     }
 }
 
-impl DeviceOps for RootBlk {
+impl DeviceDriver for RootBlk {
     fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
         Err(VfsError::Io)
     }
 
     fn write_at(&self, _buf: &[u8], _offset: u64) -> VfsResult<usize> {
         Err(VfsError::Io)
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 
     fn flags(&self) -> NodeFlags {
@@ -284,7 +270,7 @@ impl DeviceOps for RootBlk {
 
 struct Zero;
 
-impl DeviceOps for Zero {
+impl DeviceDriver for Zero {
     fn read_at(&self, buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
         buf.fill(0);
         Ok(buf.len())
@@ -292,10 +278,6 @@ impl DeviceOps for Zero {
 
     fn write_at(&self, buf: &[u8], _offset: u64) -> VfsResult<usize> {
         Ok(buf.len())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 
     fn flags(&self) -> NodeFlags {
@@ -361,7 +343,7 @@ impl RandomState {
     }
 }
 
-impl DeviceOps for Random {
+impl DeviceDriver for Random {
     fn read_at(&self, buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
         self.state.lock().fill_bytes(buf);
         Ok(buf.len())
@@ -370,10 +352,6 @@ impl DeviceOps for Random {
     fn write_at(&self, buf: &[u8], _offset: u64) -> VfsResult<usize> {
         self.state.lock().mix_entropy(buf);
         Ok(buf.len())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 
     fn flags(&self) -> NodeFlags {
@@ -485,7 +463,7 @@ fn fold_seed_word_xors_into_byte_indices() -> bool {
 
 struct Full;
 
-impl DeviceOps for Full {
+impl DeviceDriver for Full {
     fn read_at(&self, buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
         buf.fill(0);
         Ok(buf.len())
@@ -495,10 +473,6 @@ impl DeviceOps for Full {
         Err(VfsError::StorageFull)
     }
 
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn flags(&self) -> NodeFlags {
         NodeFlags::NON_CACHEABLE | NodeFlags::STREAM
     }
@@ -506,17 +480,13 @@ impl DeviceOps for Full {
 
 struct CpuDmaLatency;
 
-impl DeviceOps for CpuDmaLatency {
+impl DeviceDriver for CpuDmaLatency {
     fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
         Err(VfsError::InvalidInput)
     }
 
     fn write_at(&self, buf: &[u8], _offset: u64) -> VfsResult<usize> {
         Ok(buf.len())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 
     fn flags(&self) -> NodeFlags {

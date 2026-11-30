@@ -6,8 +6,8 @@ use ax_gpu::MappableBacking;
 use axfs_ng_vfs::{NodeFlags, VfsError, VfsResult};
 
 use crate::{
+    device::DeviceDriver,
     mm::{SharedMapping, VmMutPtr},
-    pseudofs::DeviceOps,
 };
 
 // Types from https://github.com/Tangzh33/asterinas
@@ -104,7 +104,7 @@ impl FrameBuffer {
         Self { mapping }
     }
 }
-impl DeviceOps for FrameBuffer {
+impl DeviceDriver for FrameBuffer {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
         let off = usize::try_from(offset).map_err(|_| VfsError::InvalidInput)?;
         self.mapping.read_at(buf, off).map_err(|_| VfsError::Io)
@@ -226,10 +226,6 @@ impl DeviceOps for FrameBuffer {
             0x4611 => Err(VfsError::InvalidInput),
             _ => Err(VfsError::NotATty),
         }
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 
     fn shared_mapping(&self, offset: u64, length: u64) -> Option<SharedMapping> {

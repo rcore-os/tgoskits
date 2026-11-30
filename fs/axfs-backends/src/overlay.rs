@@ -27,9 +27,9 @@ use ax_fs_ng::file::{File, OpenOptions};
 use ax_sync::{Mutex, RawSpinLock};
 use axfs_ng_vfs::{
     CreateAttr, CreateSpec, DeviceId, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
-    DirectoryCursor, FileNode, FileNodeOps, FileRangeOperation, Filesystem, FilesystemMountLease,
-    FilesystemOps, Location, Metadata, MetadataUpdate, MountConfigContext, MountParameter,
-    MountRequest, NodeFlags, NodeOps, NodePermission, NodeType, Reference, RenameOptions, StatFs,
+    DirectoryCursor, FileNode, FileRangeOperation, Filesystem, FilesystemMountLease, FilesystemOps,
+    Location, Metadata, MetadataUpdate, MountConfigContext, MountParameter, MountRequest,
+    NodeFlags, NodeOps, NodePermission, NodeType, Reference, RegularFileOps, RenameOptions, StatFs,
     VfsDomain, VfsError, VfsResult, WeakDirEntry, XattrOps, XattrSetMode, tree::dummy_stat_fs,
 };
 
@@ -1074,7 +1074,7 @@ impl axfs_ng_vfs::SymlinkOps for OverlayFile {
     }
 }
 
-impl FileNodeOps for OverlayFile {
+impl RegularFileOps for OverlayFile {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
         open_read(self.current()?)?.read_at(buf, offset)
     }

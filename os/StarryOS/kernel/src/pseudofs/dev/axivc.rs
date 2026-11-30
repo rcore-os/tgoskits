@@ -28,8 +28,9 @@ use super::ivc_legacy::{
     self as legacy_ivc, IVC_SLOT_PAYLOAD_SIZE, IvcConsumer, IvcMessageKind, IvcProducer, IvcRegion,
 };
 use crate::{
+    device::{DeviceDriver, DeviceNode},
     mm::{SharedMapping, VmMutPtr, VmPtr},
-    pseudofs::{DeviceNode, DeviceOps, DirSchema, SimpleFs},
+    pseudofs::{DirSchema, SimpleFs},
     sync::Mutex,
     task::future::IrqNotify,
 };
@@ -662,7 +663,7 @@ struct AxivcManager {
     registry: Arc<AxivcRegistry>,
 }
 
-impl DeviceOps for AxivcManager {
+impl DeviceDriver for AxivcManager {
     fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
         Err(VfsError::InvalidInput)
     }
@@ -729,10 +730,6 @@ impl DeviceOps for AxivcManager {
             _ => Err(VfsError::NotATty),
         }
     }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -747,7 +744,7 @@ struct AxivcChannel {
     index: usize,
 }
 
-impl DeviceOps for AxivcChannel {
+impl DeviceDriver for AxivcChannel {
     fn read_at(&self, buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
         if buf.is_empty() {
             return Ok(0);
@@ -887,10 +884,6 @@ impl DeviceOps for AxivcChannel {
             crate::mm::OffsetMode::Resolved,
             false,
         ))
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 
     fn open(&self, _exclusive: bool) -> VfsResult<()> {

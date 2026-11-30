@@ -9,16 +9,15 @@
 //! base that `/dev/mpp_service` programs into the decoder.
 
 use alloc::sync::Arc;
-use core::any::Any;
 
 use axfs_ng_vfs::{DeviceId, VfsError, VfsResult};
 use bytemuck::{AnyBitPattern, NoUninit};
 use linux_raw_sys::general::O_CLOEXEC;
 
 use crate::{
+    device::DeviceDriver,
     file::{add_file_like, close_file_like, dmabuf::DmaBufFile},
     mm::{UserConstPtr, UserPtr},
-    pseudofs::DeviceOps,
 };
 
 /// Char-device id for the dma-heap nodes (opened by path; id is informational).
@@ -57,17 +56,13 @@ struct DmaHeapAllocData {
 /// A contiguous dma-buf heap node.
 pub struct DmaHeap;
 
-impl DeviceOps for DmaHeap {
+impl DeviceDriver for DmaHeap {
     fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
         Ok(0)
     }
 
     fn write_at(&self, buf: &[u8], _offset: u64) -> VfsResult<usize> {
         Ok(buf.len())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 
     fn ioctl(&self, current: &crate::task::UserTaskRef, cmd: u32, arg: usize) -> VfsResult<usize> {

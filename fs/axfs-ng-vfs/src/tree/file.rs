@@ -6,8 +6,8 @@ use inherit_methods_macro::inherit_methods;
 
 use super::fs::{SimpleFs, SimpleFsNode};
 use crate::{
-    FileNodeOps, FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission,
-    NodeType, RawSpinLock, SymlinkOps, TypeMap, VfsError, VfsResult,
+    FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType,
+    RawSpinLock, RegularFileOps, SymlinkOps, TypeMap, VfsError, VfsResult,
 };
 
 /// Operations for a simple file.
@@ -168,18 +168,13 @@ pub struct SimpleFile {
 
 impl SimpleFile {
     /// Creates a simple file from given file operations.
-    pub fn new(fs: Arc<SimpleFs>, ty: NodeType, ops: impl SimpleFileOps) -> Arc<Self> {
-        let node = SimpleFsNode::new(fs, ty, NodePermission::default());
+    pub fn new_regular(fs: Arc<SimpleFs>, ops: impl SimpleFileOps) -> Arc<Self> {
+        let node = SimpleFsNode::new(fs, NodeType::RegularFile, NodePermission::default());
         Arc::new(Self {
             node,
             ops: Arc::new(ops),
             inode_data: None,
         })
-    }
-
-    /// Creates a simple file from given file operations.
-    pub fn new_regular(fs: Arc<SimpleFs>, ops: impl SimpleFileOps) -> Arc<Self> {
-        Self::new(fs, NodeType::RegularFile, ops)
     }
 
     /// Creates a regular inode with caller-owned state shared by its dentries.
@@ -262,7 +257,7 @@ impl NodeOps for SimpleFile {
     }
 }
 
-impl FileNodeOps for SimpleFile {
+impl RegularFileOps for SimpleFile {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
         let data = self.ops.read_all()?;
         if offset >= data.len() as u64 {
@@ -373,7 +368,7 @@ impl<T: DirectRwFsFileOps> NodeOps for SpecialFsFile<T> {
     }
 }
 
-impl<T: DirectRwFsFileOps> FileNodeOps for SpecialFsFile<T> {
+impl<T: DirectRwFsFileOps> RegularFileOps for SpecialFsFile<T> {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
         self.ops.read_at(buf, offset)
     }

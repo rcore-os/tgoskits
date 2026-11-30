@@ -7,7 +7,10 @@ use alloc::sync::Arc;
 use axfs_ng_vfs::{DeviceId, SpecialNodeKind};
 
 use self::tun::TunFile;
-use crate::pseudofs::{DeviceNode, DirSchema, SimpleFs};
+use crate::{
+    device::DeviceNode,
+    pseudofs::{DirSchema, SimpleFs},
+};
 
 /// Linux `TUN_MINOR` on the misc major.
 const TUN_DEVICE_ID: DeviceId = DeviceId::new(10, 200);

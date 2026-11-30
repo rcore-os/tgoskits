@@ -1,7 +1,6 @@
 #[cfg(any(feature = "ext4", feature = "fat"))]
 use alloc::sync::Arc;
 use core::{
-    any::Any,
     mem::offset_of,
     sync::atomic::{AtomicU32, Ordering},
 };
@@ -26,10 +25,9 @@ use linux_raw_sys::{
 };
 
 use crate::{
-    device::BlockDeviceDriver,
+    device::{BlockDeviceDriver, DeviceDriver},
     file::{FileLike, get_file_like},
     mm::{SharedMapping, UserPtr, VmMutPtr, VmPtr},
-    pseudofs::DeviceOps,
     sync::Mutex,
 };
 
@@ -192,7 +190,7 @@ impl BlockDeviceDriver for LoopDevice {
     }
 }
 
-impl DeviceOps for LoopDevice {
+impl DeviceDriver for LoopDevice {
     fn len(&self) -> VfsResult<u64> {
         self.clone_file()?.len()
     }
@@ -462,10 +460,6 @@ impl DeviceOps for LoopDevice {
             }
         }
         Ok(0)
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 
     fn shared_mapping(&self, _offset: u64, _length: u64) -> Option<SharedMapping> {

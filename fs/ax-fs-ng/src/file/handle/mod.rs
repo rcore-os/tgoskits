@@ -341,8 +341,8 @@ mod tests {
     };
 
     use axfs_ng_vfs::{
-        DeviceId, DirEntry, FileNode, FileNodeOps, Filesystem, FilesystemOps, Metadata,
-        MetadataUpdate, Mountpoint, NodeOps, NodePermission, NodeType, Reference, StatFs,
+        DeviceId, DirEntry, FileNode, Filesystem, FilesystemOps, Metadata, MetadataUpdate,
+        Mountpoint, NodeOps, NodePermission, NodeType, Reference, RegularFileOps, StatFs,
     };
 
     use super::*;
@@ -451,7 +451,7 @@ mod tests {
         }
     }
 
-    impl FileNodeOps for MetadataTrackingTestFile {
+    impl RegularFileOps for MetadataTrackingTestFile {
         fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
             if let Some(record_size) = self.read_record_size {
                 let record = offset as usize / record_size;

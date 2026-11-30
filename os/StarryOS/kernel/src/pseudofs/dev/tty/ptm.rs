@@ -1,12 +1,7 @@
-use core::any::Any;
-
 use axfs_ng_vfs::{Location, VfsResult};
 
 use super::pts::PtsDir;
-use crate::{
-    StarryError, StarryResult,
-    pseudofs::{DeviceOps, SimpleDir},
-};
+use crate::{StarryError, StarryResult, device::DeviceDriver, pseudofs::SimpleDir};
 
 pub enum Ptmx {
     /// The traditional character device, which discovers its sibling pts.
@@ -38,15 +33,15 @@ impl Ptmx {
 
 // This is implemented as null-ops since opening `Ptmx` would result in a new
 // tty file and these implementations wouldn't actually be used
-impl DeviceOps for Ptmx {
+impl DeviceDriver for Ptmx {
     fn open_file(
         &self,
         _current: &crate::task::UserTaskRef,
         file: ax_fs_ng::File,
         _flags: u32,
-    ) -> crate::StarryResult<crate::pseudofs::DeviceOpenAction> {
+    ) -> crate::StarryResult<crate::device::DeviceOpenAction> {
         let location = self.open_pty(file.location())?;
-        Ok(crate::pseudofs::DeviceOpenAction::Redirect(
+        Ok(crate::device::DeviceOpenAction::Redirect(
             ax_fs_ng::File::new(ax_fs_ng::vfs::FileBackend::Direct(location), file.flags()),
         ))
     }
@@ -66,9 +61,5 @@ impl DeviceOps for Ptmx {
         _arg: usize,
     ) -> VfsResult<usize> {
         unreachable!()
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 }

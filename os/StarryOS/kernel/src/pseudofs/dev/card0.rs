@@ -6,7 +6,6 @@
 
 use alloc::{borrow::Cow, sync::Arc};
 use core::{
-    any::Any,
     cell::UnsafeCell,
     ffi::{c_int, c_ulong, c_void},
     mem, ptr,
@@ -33,12 +32,12 @@ use linux_raw_sys::general::{O_ACCMODE, O_CLOEXEC, O_NONBLOCK, O_RDONLY, O_WRONL
 
 use crate::{
     StarryError, StarryResult,
+    device::DeviceDriver,
     file::{
         File as KernelFile, FileDescriptor, FileDescriptorReservation, FileLike, IoDst, IoSrc,
         Kstat,
     },
     mm::SharedMapping,
-    pseudofs::DeviceOps,
     sync::Mutex,
     task::{
         UserTaskRef, current_user_task,
@@ -126,14 +125,14 @@ unsafe extern "C" fn open_lessee_fd(
     }
 }
 
-impl DeviceOps for Card0 {
+impl DeviceDriver for Card0 {
     fn open_file(
         &self,
         _current: &crate::task::UserTaskRef,
         file: ax_fs_ng::File,
         flags: u32,
-    ) -> StarryResult<crate::pseudofs::DeviceOpenAction> {
-        open_card0_file(self, file, flags).map(crate::pseudofs::DeviceOpenAction::Session)
+    ) -> StarryResult<crate::device::DeviceOpenAction> {
+        open_card0_file(self, file, flags).map(crate::device::DeviceOpenAction::Session)
     }
 
     fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
@@ -152,10 +151,6 @@ impl DeviceOps for Card0 {
 
     fn shared_mapping(&self, _offset: u64, _length: u64) -> Option<SharedMapping> {
         None
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 
     fn flags(&self) -> NodeFlags {

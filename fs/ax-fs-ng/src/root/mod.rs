@@ -894,9 +894,9 @@ mod tests {
     use core::{any::Any, time::Duration};
 
     use axfs_ng_vfs::{
-        DeviceId, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps, FileNode, FileNodeOps,
-        Filesystem, FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, Reference, StatFs,
-        VfsResult, WeakDirEntry,
+        DeviceId, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps, FileNode, Filesystem,
+        FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, Reference, RegularFileOps,
+        StatFs, VfsResult, WeakDirEntry,
     };
     use rdif_block::DeviceInfo;
 
@@ -1212,7 +1212,7 @@ mod tests {
         }
     }
 
-    impl FileNodeOps for ReadonlyLeaf {
+    impl RegularFileOps for ReadonlyLeaf {
         fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
             Ok(0)
         }

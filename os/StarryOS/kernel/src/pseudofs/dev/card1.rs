@@ -15,6 +15,7 @@ use linux_raw_sys::general::O_CLOEXEC;
 use super::drm::{DrmUnique, DrmVersion};
 use crate::{
     StarryError, StarryResult,
+    device::DeviceDriver,
     file::{
         File as KernelFile, FileLike, IoDst, IoSrc, Kstat, add_file_like, current_fd_table,
         dma_buf_seek,
@@ -22,10 +23,7 @@ use crate::{
         release_locks_on_close,
     },
     mm::{SharedMapping, vm_load, vm_write_slice},
-    pseudofs::{
-        DeviceOps,
-        dev::drm::{io_size, ioctl_nr, is_driver_ioctl},
-    },
+    pseudofs::dev::drm::{io_size, ioctl_nr, is_driver_ioctl},
     sync::Mutex,
     task::UserTaskRef,
 };
@@ -164,14 +162,14 @@ impl Default for Card1 {
     }
 }
 
-impl DeviceOps for Card1 {
+impl DeviceDriver for Card1 {
     fn open_file(
         &self,
         _current: &crate::task::UserTaskRef,
         file: ax_fs_ng::File,
         flags: u32,
-    ) -> StarryResult<crate::pseudofs::DeviceOpenAction> {
-        open_card1_file(file, flags).map(crate::pseudofs::DeviceOpenAction::Session)
+    ) -> StarryResult<crate::device::DeviceOpenAction> {
+        open_card1_file(file, flags).map(crate::device::DeviceOpenAction::Session)
     }
 
     /// Reads data from the device (not supported for card1)
@@ -194,11 +192,6 @@ impl DeviceOps for Card1 {
         // by `Card1File` below, which supplies the Linux `file->private_data`
         // equivalent and owns all handles visible to that open.
         Err(VfsError::NotATty)
-    }
-
-    /// Returns a reference to the object as Any for dynamic type checking
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 
     /// Returns the node flags for the device

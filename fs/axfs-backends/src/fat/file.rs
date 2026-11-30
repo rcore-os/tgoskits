@@ -2,8 +2,8 @@ use alloc::{sync::Arc, vec};
 use core::{any::Any, mem, ops::Deref};
 
 use axfs_ng_vfs::{
-    FileNode, FileNodeOps, FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodeType,
-    VfsResult,
+    FileNode, FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodeType,
+    RegularFileOps, VfsResult,
 };
 use fatfs::{Read, Seek, SeekFrom, Write};
 
@@ -94,7 +94,7 @@ impl NodeOps for FatFileNode {
     }
 }
 
-impl FileNodeOps for FatFileNode {
+impl RegularFileOps for FatFileNode {
     fn read_at(&self, mut buf: &mut [u8], offset: u64) -> VfsResult<usize> {
         let fs = self.fs.lock();
         let file = self.inner.borrow_mut(&fs);

@@ -1043,7 +1043,7 @@ impl CacheIo {
             page.data().fill(0);
         } else {
             // `PageCache::new()` does not zero the freshly allocated frame, and
-            // `FileNodeOps::read_at` short-reads at EOF (rsext4/fat return only the
+            // `RegularFileOps::read_at` short-reads at EOF (rsext4/fat return only the
             // bytes actually read, leaving the rest of the buffer untouched). Zero the
             // tail beyond the read length so a partial last page never exposes stale
             // physical memory past EOF — POSIX/Linux require those bytes to read as 0

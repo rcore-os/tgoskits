@@ -2,7 +2,7 @@
 
 use core::cell::{Cell, RefCell};
 
-use axfs_ng_vfs::{FileNodeOps, Location, NodeOps, NodePermission};
+use axfs_ng_vfs::{Location, NodeOps, NodePermission, RegularFileOps};
 use rsext4::{FileName, FilePermissions, MutationContext};
 
 use super::*;

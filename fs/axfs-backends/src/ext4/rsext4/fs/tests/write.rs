@@ -5,7 +5,7 @@ use core::{
     ops::Range,
 };
 
-use axfs_ng_vfs::{FileNodeOps, NodeOps};
+use axfs_ng_vfs::{NodeOps, RegularFileOps};
 use rsext4::{FileName, PreallocationOptions};
 
 use super::*;

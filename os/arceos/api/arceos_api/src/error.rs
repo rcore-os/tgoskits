@@ -139,7 +139,6 @@ fn vfs_error_to_io_error(error: VfsError) -> IoError {
         VfsError::TimedOut => IoError::TimedOut,
         // Deadline flavor (DRM syncobj waits): no separate `ax-io`
         // category, degrade to the plain timeout at this facade.
-        VfsError::TimerExpired => IoError::TimedOut,
         VfsError::TooManyLinks => IoError::Io,
         VfsError::Unsupported => IoError::Unsupported,
         VfsError::ValueOverflow => IoError::OutOfRange,

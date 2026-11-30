@@ -2,7 +2,7 @@
 
 use core::cell::{Cell, RefCell};
 
-use axfs_ng_vfs::{FileNodeOps, NodeOps};
+use axfs_ng_vfs::{NodeOps, RegularFileOps};
 use rsext4::InodeMetadataUpdate;
 
 use super::*;

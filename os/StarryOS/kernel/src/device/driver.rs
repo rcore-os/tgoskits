@@ -1,11 +1,7 @@
 use alloc::sync::Arc;
-use core::any::Any;
 
-use axfs_ng_vfs::{NodeFlags, VfsError, VfsResult};
+use axfs_ng_vfs::{Location, NodeFlags, VfsError, VfsResult};
 use axpoll::{IoEvents, Pollable};
-mod node;
-
-pub use node::DeviceNode;
 
 /// How a driver supplies an open file description for a special inode.
 pub enum DeviceOpenAction {
@@ -18,7 +14,7 @@ pub enum DeviceOpenAction {
 }
 
 /// Trait for device operations.
-pub trait DeviceOps: Send + Sync {
+pub trait DeviceDriver: Send + Sync {
     /// Returns the addressable byte length, independently of stat's size field.
     fn len(&self) -> VfsResult<u64> {
         Ok(0)
@@ -43,8 +39,13 @@ pub trait DeviceOps: Send + Sync {
         Err(VfsError::NotATty)
     }
 
-    /// Casts the device operations to a dynamic type.
-    fn as_any(&self) -> &dyn Any;
+    /// Handles controlling-terminal acquisition after a successful open.
+    fn acquire_controlling_terminal(&self, _process: &crate::task::Process, _location: &Location) {}
+
+    /// Binds an explicitly selected pty to the current session.
+    fn bind_pty_terminal(&self, _location: Location) -> Option<crate::StarryResult<usize>> {
+        None
+    }
 
     /// Casts the device operations to a [`Pollable`].
     fn as_pollable(&self) -> Option<&dyn Pollable> {
@@ -84,7 +85,7 @@ pub trait DeviceOps: Send + Sync {
     fn close(&self, _exclusive: bool) {}
 }
 
-impl Pollable for dyn DeviceOps {
+impl Pollable for dyn DeviceDriver {
     fn poll(&self) -> IoEvents {
         if let Some(pollable) = self.as_pollable() {
             pollable.poll()

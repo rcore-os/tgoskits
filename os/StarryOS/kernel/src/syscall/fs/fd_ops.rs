@@ -14,13 +14,13 @@ use linux_raw_sys::general::*;
 use super::PosixCredPolicy;
 use crate::{
     StarryError, StarryResult,
-    device::{DeviceOpen, driver_at},
+    device::{DeviceOpen, DeviceOpenAction, driver_at},
     file::{
         Directory, FD_TABLE, File, FileDescriptor, FileLike, MountTableFile, MountTableSource,
         NsFd, Pipe, add_file_like, close_file_like, get_file_like, memfd::Memfd, with_fs_snapshot,
     },
     mm::{VmMutPtr, VmPtr, vm_load, vm_load_path_string},
-    pseudofs::{DeviceOpenAction, dev::tty, proc::ProcFdLink},
+    pseudofs::{dev::tty, proc::ProcFdLink},
     sync::RawSpinRwLock,
 };
 

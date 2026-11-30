@@ -9,8 +9,9 @@ use flatten_objects::FlattenObjects;
 
 use crate::{
     StarryError, StarryResult,
+    device::DeviceNode,
     pseudofs::{
-        DeviceNode, NodeOpsMux, SimpleDirOps, SimpleFs,
+        NodeOpsMux, SimpleDirOps, SimpleFs,
         dev::tty::{Ptmx, pty::PtyDriver},
     },
     sync::RawSpinLock,

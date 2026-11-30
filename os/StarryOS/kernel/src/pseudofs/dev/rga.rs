@@ -10,7 +10,7 @@
 //! bookkeeping.
 
 use alloc::{borrow::Cow, collections::btree_map::BTreeMap, sync::Arc, vec::Vec};
-use core::{any::Any, ffi::c_int};
+use core::ffi::c_int;
 
 use axfs_ng_vfs::{NodeFlags, VfsError, VfsResult};
 use axpoll::{IoEvents, Pollable};
@@ -23,12 +23,12 @@ use rockchip_rga::{
 
 use crate::{
     StarryError, StarryResult,
+    device::DeviceDriver,
     file::{
         File as KernelFile, FileLike, IoDst, IoSrc, Kstat,
         dmabuf::{DmaBufFile, resolve_contiguous_dmabuf},
     },
     mm::{VmMutPtr, VmPtr},
-    pseudofs::DeviceOps,
     sync::RawSpinLock,
     task::UserTaskRef,
 };
@@ -71,14 +71,14 @@ impl Default for RgaDevice {
     }
 }
 
-impl DeviceOps for RgaDevice {
+impl DeviceDriver for RgaDevice {
     fn open_file(
         &self,
         _current: &crate::task::UserTaskRef,
         file: ax_fs_ng::File,
         flags: u32,
-    ) -> StarryResult<crate::pseudofs::DeviceOpenAction> {
-        open_rga_file(file, flags).map(crate::pseudofs::DeviceOpenAction::Session)
+    ) -> StarryResult<crate::device::DeviceOpenAction> {
+        open_rga_file(file, flags).map(crate::device::DeviceOpenAction::Session)
     }
 
     fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
@@ -97,10 +97,6 @@ impl DeviceOps for RgaDevice {
         _arg: usize,
     ) -> VfsResult<usize> {
         Err(VfsError::NotATty)
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 
     fn flags(&self) -> NodeFlags {

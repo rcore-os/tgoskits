@@ -1,5 +1,4 @@
 use core::{
-    any::Any,
     hint::spin_loop,
     mem::{offset_of, size_of},
     sync::atomic::{AtomicU8, AtomicU64, Ordering},
@@ -31,10 +30,10 @@ use k230_kpu::{
 };
 
 use crate::{
+    device::DeviceDriver,
     mm::{SharedMapping, UserConstPtr, UserPtr},
-    pseudofs::{
-        DeviceOps,
-        dev::{IrqRegistration, irq_service::complete_irq_service_cycle, request_shared_disabled},
+    pseudofs::dev::{
+        IrqRegistration, irq_service::complete_irq_service_cycle, request_shared_disabled,
     },
 };
 
@@ -127,7 +126,7 @@ impl KpuDevice {
     }
 }
 
-impl DeviceOps for KpuDevice {
+impl DeviceDriver for KpuDevice {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
         if buf.len() < size_of::<u32>() || !offset.is_multiple_of(size_of::<u32>() as u64) {
             return Err(VfsError::InvalidInput);
@@ -286,10 +285,6 @@ impl DeviceOps for KpuDevice {
 
     fn flags(&self) -> NodeFlags {
         NodeFlags::NON_CACHEABLE
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 }
 

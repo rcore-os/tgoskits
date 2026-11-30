@@ -3,9 +3,9 @@
 use alloc::string::String;
 
 use axfs_ng_vfs::{
-    FileExtentMap as VfsFileExtentMap, FileExtentTarget as VfsFileExtentTarget, FileNodeOps,
+    FileExtentMap as VfsFileExtentMap, FileExtentTarget as VfsFileExtentTarget,
     FileRangeOperation as VfsRangeOperation, NodeOps, PreallocationMode as VfsPreallocationMode,
-    SymlinkOps, VfsError, VfsResult,
+    RegularFileOps, SymlinkOps, VfsError, VfsResult,
 };
 use rsext4::{PreallocationOptions, RangeOperation, ZeroRangeOptions};
 
@@ -22,7 +22,7 @@ impl SymlinkOps for Inode {
     }
 }
 
-impl FileNodeOps for Inode {
+impl RegularFileOps for Inode {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
         let _inode = self.content_access().read()?;
         self.fs().read_inode(self.number(), offset, buf)

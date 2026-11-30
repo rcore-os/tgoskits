@@ -25,9 +25,9 @@ use core::{
 use ax_sync::{Mutex, RawSpinLock};
 use axfs_ng_vfs::{
     CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
-    DirectoryCursor, FileNode, FileNodeOps, FileRangeOperation, Filesystem, FilesystemMountLease,
-    FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType,
-    Reference, RenameOptions, StatFs, SymlinkOps, TypeMap, VfsDomain, VfsError, VfsResult,
+    DirectoryCursor, FileNode, FileRangeOperation, Filesystem, FilesystemMountLease, FilesystemOps,
+    Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType, Reference,
+    RegularFileOps, RenameOptions, StatFs, SymlinkOps, TypeMap, VfsDomain, VfsError, VfsResult,
     WeakDirEntry, XattrOps, XattrSetMode,
 };
 use hashbrown::HashMap;
@@ -767,7 +767,7 @@ impl SymlinkOps for MemoryNode {
     }
 }
 
-impl FileNodeOps for MemoryNode {
+impl RegularFileOps for MemoryNode {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
         self.inode.storage()?.read(self.file_node()?, buf, offset)
     }

@@ -1,7 +1,6 @@
 //! Ion 设备实现
 
 use alloc::sync::Arc;
-use core::any::Any;
 
 use ax_memory_addr::PhysAddrRange;
 use axfs_ng_vfs::{NodeFlags, VfsError, VfsResult};
@@ -14,9 +13,9 @@ use sg2002_tpu::ion::{
 use super::global_ion_buffer_manager;
 use crate::{
     StarryError, StarryResult,
+    device::DeviceDriver,
     file::{add_file_like, ion::IonBufferFile},
     mm::{SharedMapping, VmMutPtr, VmPtr},
-    pseudofs::DeviceOps,
 };
 
 /// Ion 设备
@@ -259,7 +258,7 @@ impl Default for IonDevice {
     }
 }
 
-impl DeviceOps for IonDevice {
+impl DeviceDriver for IonDevice {
     fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
         // Ion 设备不支持直接读写
         Ok(0)
@@ -282,10 +281,6 @@ impl DeviceOps for IonDevice {
             }
         };
         result.map_err(Into::into)
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 
     fn flags(&self) -> NodeFlags {

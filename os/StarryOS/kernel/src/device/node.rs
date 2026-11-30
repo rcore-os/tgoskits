@@ -7,13 +7,13 @@ use axfs_ng_vfs::{
 };
 use inherit_methods_macro::inherit_methods;
 
-use super::DeviceOps;
+use super::DeviceDriver;
 use crate::pseudofs::{NodeOpsMux, SimpleFs, SimpleFsNode};
 
 /// A device node in the filesystem.
 pub struct DeviceNode {
     node: SimpleFsNode,
-    ops: Arc<dyn DeviceOps>,
+    ops: Arc<dyn DeviceDriver>,
     kind: SpecialNodeKind,
     inode_data: RawSpinLock<TypeMap>,
 }
@@ -24,7 +24,7 @@ impl DeviceNode {
         fs: Arc<SimpleFs>,
         kind: SpecialNodeKind,
         device_id: DeviceId,
-        ops: Arc<dyn DeviceOps>,
+        ops: Arc<dyn DeviceDriver>,
     ) -> Arc<Self> {
         let node = SimpleFsNode::new(fs, kind.into(), NodePermission::default());
         node.set_device_id(device_id);

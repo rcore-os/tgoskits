@@ -124,7 +124,7 @@ pub struct MetadataUpdate {
 }
 
 /// Device Id
-#[derive(Default, Clone, PartialEq, Eq, Copy)]
+#[derive(Default, Clone, PartialEq, Eq, PartialOrd, Ord, Copy)]
 pub struct DeviceId(pub u64);
 
 impl DeviceId {

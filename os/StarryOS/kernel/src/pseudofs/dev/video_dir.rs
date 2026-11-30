@@ -5,8 +5,9 @@ use alloc::{borrow::Cow, boxed::Box, format, sync::Arc, vec::Vec};
 use axfs_ng_vfs::{DeviceId, SpecialNodeKind, VfsError, VfsResult};
 
 use super::{uvc_camera, video};
-use crate::pseudofs::{
-    DeviceNode, DirSchema, NodeOpsMux, SimpleDirOps, SimpleFs, usbfs::UsbDeviceSnapshotInfo,
+use crate::{
+    device::DeviceNode,
+    pseudofs::{DirSchema, NodeOpsMux, SimpleDirOps, SimpleFs, usbfs::UsbDeviceSnapshotInfo},
 };
 
 /// Keep the static `/dev` entries stable for nested mounts while resolving

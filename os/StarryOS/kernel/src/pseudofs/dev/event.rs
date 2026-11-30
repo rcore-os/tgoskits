@@ -1,6 +1,5 @@
 use alloc::{collections::VecDeque, format, string::ToString, sync::Arc, vec, vec::Vec};
 use core::{
-    any::Any,
     mem::offset_of,
     sync::atomic::{AtomicU8, AtomicU32, Ordering},
     time::Duration,
@@ -37,10 +36,9 @@ use linux_raw_sys::{
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 use crate::{
+    device::{DeviceDriver, DeviceNode},
     mm::UserPtr,
-    pseudofs::{
-        DeviceNode, DeviceOps, DirSchema, SimpleFs, dev::irq_service::complete_irq_service_cycle,
-    },
+    pseudofs::{DirSchema, SimpleFs, dev::irq_service::complete_irq_service_cycle},
     sync::RawSpinLock,
 };
 const KEY_CNT: usize = EventType::Key.bits_count();
@@ -435,7 +433,7 @@ pub extern "C" fn ongkey() {
     core::hint::black_box(());
 }
 
-impl DeviceOps for EventDev {
+impl DeviceDriver for EventDev {
     fn read_at(&self, buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
         if buf.is_empty() {
             return Ok(0);
@@ -477,10 +475,6 @@ impl DeviceOps for EventDev {
 
     fn flags(&self) -> NodeFlags {
         NodeFlags::NON_CACHEABLE | NodeFlags::STREAM
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 
     fn as_pollable(&self) -> Option<&dyn Pollable> {

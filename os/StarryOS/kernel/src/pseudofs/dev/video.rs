@@ -1,11 +1,11 @@
-//! V4L2 视频设备 — 将 v4l2 与 StarryOS pseudofs 的 DeviceOps 桥接起来。
+//! V4L2 视频设备 — 将 v4l2 与 StarryOS pseudofs 的 DeviceDriver 桥接起来。
 //!
 //! 这是 `/dev/videoX` 的实现。它包装了一个 `ax_media::device::VideoDevice`，
 //! 并处理 ioctl ABI：从用户空间指针读取 C 结构体、
 //! 分发到 V4L2 ioctl 引擎，再写回结果。
 
 use alloc::{borrow::Cow, sync::Arc, vec, vec::Vec};
-use core::{any::Any, mem::MaybeUninit};
+use core::mem::MaybeUninit;
 
 use ax_fs_ng::vfs::{FileBackend, FileFlags};
 use ax_media::{
@@ -24,9 +24,9 @@ use starry_vm::VmError;
 
 use crate::{
     StarryError, StarryResult,
+    device::DeviceDriver,
     file::{File as KernelFile, FileLike, Kstat},
     mm::{SharedMapping, vm_read_slice, vm_write_slice},
-    pseudofs::DeviceOps,
     task::{
         UserTaskRef,
         future::{block_on_user, poll_io},
@@ -38,7 +38,7 @@ fn vm_to_vfs(e: VmError) -> VfsError {
     VfsError::from(StarryError::from(e))
 }
 
-/// V4L2 视频设备节点 — 将 `VideoDevice` 包装为 `DeviceOps`。
+/// V4L2 视频设备节点 — 将 `VideoDevice` 包装为 `DeviceDriver`。
 pub struct V4l2DevNode {
     inner: Arc<VideoDevice>,
     event_source: Option<Arc<ax_sync::Mutex<Vec<Event>>>>,
@@ -64,14 +64,14 @@ impl V4l2DevNode {
     }
 }
 
-impl DeviceOps for V4l2DevNode {
+impl DeviceDriver for V4l2DevNode {
     fn open_file(
         &self,
         _current: &crate::task::UserTaskRef,
         file: ax_fs_ng::File,
         flags: u32,
-    ) -> crate::StarryResult<crate::pseudofs::DeviceOpenAction> {
-        open_video_file(self, file, flags).map(crate::pseudofs::DeviceOpenAction::Session)
+    ) -> crate::StarryResult<crate::device::DeviceOpenAction> {
+        open_video_file(self, file, flags).map(crate::device::DeviceOpenAction::Session)
     }
 
     fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
@@ -95,10 +95,6 @@ impl DeviceOps for V4l2DevNode {
         } else {
             None
         }
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 
     fn flags(&self) -> NodeFlags {
