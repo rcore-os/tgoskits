@@ -1,8 +1,8 @@
 use alloc::{borrow::Cow, sync::Arc};
 
 use axfs_ng_vfs::{
-    Location, MountFlags, MutationCredentials, NodeFlags, NodePermission, NodeType, OpenCreateKind,
-    VfsError, VfsResult, path::Path,
+    AccessPolicy, AllowAllPolicy, Location, MountFlags, NodeFlags, NodePermission, NodeType,
+    OpenCreateKind, VfsError, VfsResult, path::Path,
 };
 
 use super::{
@@ -198,7 +198,7 @@ impl OpenOptions {
     fn _open(
         &self,
         loc: Location,
-        credentials: &MutationCredentials<'_>,
+        credentials: &dyn AccessPolicy,
         newly_created: bool,
     ) -> VfsResult<OpenResult> {
         let flags = self.to_flags()?;
@@ -304,7 +304,7 @@ impl OpenOptions {
     /// Opens a file at the given [`Location`] using these options.
     #[cfg(feature = "vfs")]
     pub fn open_loc(&self, loc: Location) -> VfsResult<OpenResult> {
-        self.open_loc_with_credentials(loc, &MutationCredentials::root())
+        self.open_loc_with_credentials(loc, &AllowAllPolicy)
     }
 
     /// Opens an already-resolved location using the supplied DAC credentials.
@@ -312,7 +312,7 @@ impl OpenOptions {
     pub fn open_loc_with_credentials(
         &self,
         loc: Location,
-        credentials: &MutationCredentials<'_>,
+        credentials: &dyn AccessPolicy,
     ) -> VfsResult<OpenResult> {
         if !self.is_valid() {
             return Err(VfsError::InvalidInput);
@@ -322,7 +322,7 @@ impl OpenOptions {
 
     /// Opens a file at the given path relative to the provided [`FsContext`].
     pub fn open(&self, context: &FsContext, path: impl AsRef<Path>) -> VfsResult<OpenResult> {
-        self.open_with_credentials(context, path, &MutationCredentials::root())
+        self.open_with_credentials(context, path, &AllowAllPolicy)
     }
 
     /// Opens a file while authorizing any file creation against its parent.
@@ -330,7 +330,7 @@ impl OpenOptions {
         &self,
         context: &FsContext,
         path: impl AsRef<Path>,
-        credentials: &MutationCredentials<'_>,
+        credentials: &dyn AccessPolicy,
     ) -> VfsResult<OpenResult> {
         if !self.is_valid() {
             return Err(VfsError::InvalidInput);
@@ -398,7 +398,7 @@ impl OpenOptions {
         &self,
         location: &Location,
         flags: &FileFlags,
-        credentials: &MutationCredentials<'_>,
+        credentials: &dyn AccessPolicy,
     ) -> VfsResult<()> {
         // O_PATH obtains a handle without opening the inode for I/O. Path
         // traversal has already checked search permission separately.
@@ -571,14 +571,45 @@ mod tests {
         Location::new(Mountpoint::new_root(&filesystem), test_entry(metadata))
     }
 
-    fn credentials(fsuid: u32, fsgid: u32, supplementary_gids: &[u32]) -> MutationCredentials<'_> {
-        MutationCredentials {
+    struct TestPolicy<'a> {
+        fsuid: u32,
+        fsgid: u32,
+        supplementary_gids: &'a [u32],
+    }
+
+    impl AccessPolicy for TestPolicy<'_> {
+        fn check_access(&self, node: &Location, required: NodePermission) -> VfsResult<()> {
+            let metadata = node.metadata()?;
+            let shift = if self.fsuid == metadata.uid {
+                6
+            } else if self.fsgid == metadata.gid || self.supplementary_gids.contains(&metadata.gid)
+            {
+                3
+            } else {
+                0
+            };
+            if NodePermission::from_bits_truncate(metadata.mode.bits() >> shift).contains(required)
+            {
+                Ok(())
+            } else {
+                Err(VfsError::PermissionDenied)
+            }
+        }
+
+        fn check_sticky_delete(&self, parent: &Location, node: &Location) -> VfsResult<()> {
+            AllowAllPolicy.check_sticky_delete(parent, node)
+        }
+
+        fn check_hard_link(&self, node: &Location) -> VfsResult<()> {
+            AllowAllPolicy.check_hard_link(node)
+        }
+    }
+
+    fn credentials(fsuid: u32, fsgid: u32, supplementary_gids: &[u32]) -> TestPolicy<'_> {
+        TestPolicy {
             fsuid,
             fsgid,
             supplementary_gids,
-            cap_dac_override: false,
-            cap_dac_read_search: false,
-            cap_fowner: false,
         }
     }
 

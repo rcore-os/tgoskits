@@ -11,6 +11,7 @@ mod fs;
 mod mount;
 mod node;
 pub mod path;
+mod policy;
 mod registry;
 mod types;
 mod write_admission;
@@ -20,6 +21,7 @@ pub use domain::VfsDomain;
 pub use fs::*;
 pub use mount::*;
 pub use node::*;
+pub use policy::{AccessPolicy, AllowAllPolicy};
 pub use registry::{
     FilesystemRegistry, FilesystemType, MountConfigContext, MountParameter, MountRequest,
 };

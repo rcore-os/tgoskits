@@ -11,7 +11,7 @@ use axfs_ng_vfs::{MountNamespace, NodeType, VfsError};
 use bitflags::bitflags;
 use linux_raw_sys::general::*;
 
-use super::mutation_credentials;
+use super::PosixCredPolicy;
 use crate::{
     StarryError, StarryResult,
     device::{DeviceOpen, driver_at},
@@ -297,7 +297,7 @@ fn try_reopen_self_file(
     }
 
     let cred = current.as_thread().cred();
-    let mutation_cred = mutation_credentials(&cred);
+    let mutation_cred = PosixCredPolicy(&cred);
     let options = flags_to_options(flags as i32, 0, (cred.fsuid, cred.fsgid));
     Some(
         options
@@ -529,7 +529,7 @@ pub fn sys_openat(
     }
 
     let cred = thread.cred();
-    let mutation_cred = mutation_credentials(&cred);
+    let mutation_cred = PosixCredPolicy(&cred);
     let options = flags_to_options(flags, mode, (cred.fsuid, cred.fsgid));
     let should_notify_create = uflags & O_CREAT != 0
         && uflags & O_PATH == 0
@@ -627,7 +627,7 @@ pub fn sys_openat2(
     let thread = curr.as_thread();
     let mode = mode & !thread.proc_data.umask();
     let cred = thread.cred();
-    let mutation_cred = mutation_credentials(&cred);
+    let mutation_cred = PosixCredPolicy(&cred);
     let mut options = flags_to_options(flags, mode, (cred.fsuid, cred.fsgid));
     let result = with_fs(dirfd, |fs| {
         let path_ref = axfs_ng_vfs::path::Path::new(&path);

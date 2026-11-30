@@ -12,9 +12,8 @@ use ax_lazyinit::OnceLock;
 #[cfg(feature = "vfs")]
 use axfs_ng_vfs::MountNamespace;
 use axfs_ng_vfs::{
-    CreateAttr, CreateSpec, DirectoryCursor, DirectoryReadState, Location, Metadata,
-    MutationCredentials, NodePermission, NodeType, PinnedLocation, RenameOptions, VfsError,
-    VfsResult,
+    AccessPolicy, CreateAttr, CreateSpec, DirectoryCursor, DirectoryReadState, Location, Metadata,
+    NodePermission, NodeType, PinnedLocation, RenameOptions, VfsError, VfsResult,
     path::{Component, Components, Path, PathBuf},
 };
 
@@ -784,41 +783,10 @@ impl FsContext {
     /// Checks one DAC permission class for a filesystem location.
     pub fn check_permission(
         location: &Location,
-        credentials: &MutationCredentials<'_>,
+        policy: &dyn AccessPolicy,
         required: NodePermission,
     ) -> VfsResult<()> {
-        if credentials.cap_dac_override {
-            return Ok(());
-        }
-
-        // CAP_DAC_READ_SEARCH bypasses read/search checks, but it does not
-        // grant write access to a directory. Keep write bits in the normal
-        // DAC path even when a read/search capability is present.
-        const READ_SEARCH_PERMISSIONS: NodePermission = NodePermission::OWNER_READ
-            .union(NodePermission::GROUP_READ)
-            .union(NodePermission::OTHER_READ)
-            .union(NodePermission::OWNER_EXEC)
-            .union(NodePermission::GROUP_EXEC)
-            .union(NodePermission::OTHER_EXEC);
-        if credentials.cap_dac_read_search
-            && required.difference(READ_SEARCH_PERMISSIONS).is_empty()
-        {
-            return Ok(());
-        }
-
-        let metadata = location.metadata()?;
-        let mode = if credentials.fsuid == metadata.uid {
-            metadata.mode.bits() >> 6
-        } else if credentials.in_group(metadata.gid) {
-            metadata.mode.bits() >> 3
-        } else {
-            metadata.mode.bits()
-        };
-        if NodePermission::from_bits_truncate(mode).contains(required) {
-            Ok(())
-        } else {
-            Err(VfsError::PermissionDenied)
-        }
+        policy.check_access(location, required)
     }
 
     /// Check execute/search permission up to the selected path boundary.
@@ -826,7 +794,7 @@ impl FsContext {
         &self,
         directory: &Location,
         boundary: Option<&Location>,
-        credentials: &MutationCredentials<'_>,
+        policy: &dyn AccessPolicy,
     ) -> VfsResult<()> {
         let is_boundary = |location: &Location| {
             boundary.is_some_and(|boundary| location.ptr_eq(boundary))
@@ -834,7 +802,7 @@ impl FsContext {
         };
         let mut current = directory.clone();
         loop {
-            Self::check_permission(&current, credentials, NodePermission::OTHER_EXEC)?;
+            Self::check_permission(&current, policy, NodePermission::OTHER_EXEC)?;
             if is_boundary(&current) {
                 return Ok(());
             }
@@ -861,10 +829,10 @@ impl FsContext {
         &self,
         directory: &Location,
         boundary: Option<&Location>,
-        credentials: &MutationCredentials<'_>,
+        policy: &dyn AccessPolicy,
     ) -> VfsResult<()> {
-        self.check_search_path(directory, boundary, credentials)?;
-        Self::check_permission(directory, credentials, NodePermission::OTHER_WRITE)
+        self.check_search_path(directory, boundary, policy)?;
+        Self::check_permission(directory, policy, NodePermission::OTHER_WRITE)
     }
 
     /// Check search permission for every directory visited by path lookup.
@@ -872,10 +840,10 @@ impl FsContext {
         &self,
         searched: &[Location],
         boundary: Option<&Location>,
-        credentials: &MutationCredentials<'_>,
+        policy: &dyn AccessPolicy,
     ) -> VfsResult<()> {
         for directory in searched {
-            self.check_search_path(directory, boundary, credentials)?;
+            self.check_search_path(directory, boundary, policy)?;
         }
         Ok(())
     }
@@ -885,10 +853,10 @@ impl FsContext {
         directory: &Location,
         searched: &[Location],
         boundary: Option<&Location>,
-        credentials: &MutationCredentials<'_>,
+        policy: &dyn AccessPolicy,
     ) -> VfsResult<()> {
-        self.check_search_trace(searched, boundary, credentials)?;
-        self.check_mutation_parent_with_boundary(directory, boundary, credentials)
+        self.check_search_trace(searched, boundary, policy)?;
+        self.check_mutation_parent_with_boundary(directory, boundary, policy)
     }
 
     /// Check a mutation parent and every directory traversed to reach it.
@@ -896,47 +864,21 @@ impl FsContext {
         &self,
         directory: &Location,
         searched: &[Location],
-        credentials: &MutationCredentials<'_>,
+        policy: &dyn AccessPolicy,
     ) -> VfsResult<()> {
         self.check_mutation_parent_with_boundary_and_search(
             directory,
             searched,
             self.permission_root.as_deref(),
-            credentials,
+            policy,
         )
     }
 
-    /// Check sticky-directory ownership rules for removing or replacing an entry.
-    fn check_sticky(
-        directory: &Location,
-        target: &Location,
-        credentials: &MutationCredentials<'_>,
-    ) -> VfsResult<()> {
-        let directory_metadata = directory.metadata()?;
-        if !directory_metadata.mode.contains(NodePermission::STICKY) {
-            return Ok(());
-        }
-
-        let target_metadata = target.metadata()?;
-        if credentials.cap_fowner
-            || credentials.fsuid == directory_metadata.uid
-            || credentials.fsuid == target_metadata.uid
-        {
-            Ok(())
-        } else {
-            Err(VfsError::OperationNotPermitted)
-        }
-    }
-
     /// Removes a file from the filesystem.
-    pub fn remove_file(
-        &self,
-        path: impl AsRef<Path>,
-        credentials: &MutationCredentials<'_>,
-    ) -> VfsResult<()> {
-        let (entry, searched) =
-            self.resolve_no_follow_with_search_checked(path.as_ref(), |directory| {
-                self.check_search_path(directory, self.permission_root.as_deref(), credentials)
+    pub fn remove_file(&self, path: impl AsRef<Path>, policy: &dyn AccessPolicy) -> VfsResult<()> {
+        let (entry, searched) = self
+            .resolve_no_follow_with_search_checked(path.as_ref(), |directory| {
+                self.check_search_path(directory, self.permission_root.as_deref(), policy)
             })?;
         if entry.ptr_eq(&self.root_dir) {
             return Err(VfsError::IsADirectory);
@@ -948,17 +890,13 @@ impl FsContext {
             return Err(VfsError::IsADirectory);
         }
         let directory = entry.parent().ok_or(VfsError::IsADirectory)?;
-        self.check_mutation_parent_with_search(&directory, &searched, credentials)?;
-        Self::check_sticky(&directory, &entry, credentials)?;
+        self.check_mutation_parent_with_search(&directory, &searched, policy)?;
+        policy.check_sticky_delete(&directory, &entry)?;
         directory.unlink(&entry.name(), false)
     }
 
     /// Removes a directory from the filesystem.
-    pub fn remove_dir(
-        &self,
-        path: impl AsRef<Path>,
-        credentials: &MutationCredentials<'_>,
-    ) -> VfsResult<()> {
+    pub fn remove_dir(&self, path: impl AsRef<Path>, policy: &dyn AccessPolicy) -> VfsResult<()> {
         let path = path.as_ref();
         // Path components normalize away trailing dots. Linux classifies the
         // final component before normalization, after resolving its parent.
@@ -977,9 +915,9 @@ impl FsContext {
                 });
             }
             let (_, searched) = self.resolve_no_follow_with_search_checked(path, |directory| {
-                self.check_search_path(directory, self.permission_root.as_deref(), credentials)
+                self.check_search_path(directory, self.permission_root.as_deref(), policy)
             })?;
-            self.check_search_trace(&searched, self.permission_root.as_deref(), credentials)?;
+            self.check_search_trace(&searched, self.permission_root.as_deref(), policy)?;
             return Err(if last == "." {
                 VfsError::InvalidInput
             } else {
@@ -988,14 +926,14 @@ impl FsContext {
         }
 
         let (entry, searched) = self.resolve_no_follow_with_search_checked(path, |directory| {
-            self.check_search_path(directory, self.permission_root.as_deref(), credentials)
+            self.check_search_path(directory, self.permission_root.as_deref(), policy)
         })?;
         if entry.ptr_eq(&self.root_dir) || entry.is_root_of_mount() {
             return Err(VfsError::ResourceBusy);
         }
         let directory = entry.parent().ok_or(VfsError::ResourceBusy)?;
-        self.check_mutation_parent_with_search(&directory, &searched, credentials)?;
-        Self::check_sticky(&directory, &entry, credentials)?;
+        self.check_mutation_parent_with_search(&directory, &searched, policy)?;
+        policy.check_sticky_delete(&directory, &entry)?;
         let dir = entry.entry().as_dir()?;
         if dir.has_children()? {
             return Err(VfsError::DirectoryNotEmpty);
@@ -1009,9 +947,9 @@ impl FsContext {
         &self,
         from: impl AsRef<Path>,
         to: impl AsRef<Path>,
-        credentials: &MutationCredentials<'_>,
+        policy: &dyn AccessPolicy,
     ) -> VfsResult<()> {
-        self.rename_with_options(from, to, RenameOptions::REPLACE, credentials)
+        self.rename_with_options(from, to, RenameOptions::REPLACE, policy)
     }
 
     /// Renames a path with typed `renameat2` behavior.
@@ -1020,15 +958,15 @@ impl FsContext {
         from: impl AsRef<Path>,
         to: impl AsRef<Path>,
         options: RenameOptions,
-        credentials: &MutationCredentials<'_>,
+        policy: &dyn AccessPolicy,
     ) -> VfsResult<()> {
-        let (src_dir, src_name, src_searched) =
-            self.resolve_parent_with_search_checked(from.as_ref(), |directory| {
-                self.check_search_path(directory, self.permission_root.as_deref(), credentials)
+        let (src_dir, src_name, src_searched) = self
+            .resolve_parent_with_search_checked(from.as_ref(), |directory| {
+                self.check_search_path(directory, self.permission_root.as_deref(), policy)
             })?;
-        let (dst_dir, dst_name, dst_searched) =
-            self.resolve_parent_with_search_checked(to.as_ref(), |directory| {
-                self.check_search_path(directory, self.permission_root.as_deref(), credentials)
+        let (dst_dir, dst_name, dst_searched) = self
+            .resolve_parent_with_search_checked(to.as_ref(), |directory| {
+                self.check_search_path(directory, self.permission_root.as_deref(), policy)
             })?;
         self.rename_locations_with_boundaries_and_search(
             (&src_dir, &src_name),
@@ -1039,7 +977,7 @@ impl FsContext {
                 self.permission_root.as_deref(),
             ),
             (&src_searched, &dst_searched),
-            credentials,
+            policy,
         )
     }
 
@@ -1051,7 +989,7 @@ impl FsContext {
         dst_dir: &Location,
         dst_name: &str,
         options: RenameOptions,
-        credentials: &MutationCredentials<'_>,
+        policy: &dyn AccessPolicy,
     ) -> VfsResult<()> {
         self.rename_locations_with_boundaries(
             (src_dir, src_name),
@@ -1061,7 +999,7 @@ impl FsContext {
                 self.permission_root.as_deref(),
                 self.permission_root.as_deref(),
             ),
-            credentials,
+            policy,
         )
     }
 
@@ -1073,7 +1011,7 @@ impl FsContext {
         destination: (&Location, &str),
         options: RenameOptions,
         boundaries: (Option<&Location>, Option<&Location>),
-        credentials: &MutationCredentials<'_>,
+        policy: &dyn AccessPolicy,
     ) -> VfsResult<()> {
         let (src_dir, src_name) = source;
         let (dst_dir, dst_name) = destination;
@@ -1083,7 +1021,7 @@ impl FsContext {
             options,
             boundaries,
             (&[], &[]),
-            credentials,
+            policy,
         )
     }
 
@@ -1094,7 +1032,7 @@ impl FsContext {
         options: RenameOptions,
         boundaries: (Option<&Location>, Option<&Location>),
         searches: (&[Location], &[Location]),
-        credentials: &MutationCredentials<'_>,
+        policy: &dyn AccessPolicy,
     ) -> VfsResult<()> {
         let (src_dir, src_name) = source;
         let (dst_dir, dst_name) = destination;
@@ -1103,8 +1041,8 @@ impl FsContext {
         // Search permission is a prerequisite for looking up either final
         // entry. Keep this inside the VFS operation so callers cannot observe
         // ENOENT/EEXIST from an inaccessible parent before DAC search checks.
-        self.check_search_trace(src_search, src_boundary, credentials)?;
-        self.check_search_trace(dst_search, dst_boundary, credentials)?;
+        self.check_search_trace(src_search, src_boundary, policy)?;
+        self.check_search_trace(dst_search, dst_boundary, policy)?;
         let source = src_dir.lookup_no_follow(src_name)?;
         let destination = match dst_dir.lookup_no_follow(dst_name) {
             Ok(destination) => Some(destination),
@@ -1125,13 +1063,13 @@ impl FsContext {
             src_dir,
             src_search,
             src_boundary,
-            credentials,
+            policy,
         )?;
         self.check_mutation_parent_with_boundary_and_search(
             dst_dir,
             dst_search,
             dst_boundary,
-            credentials,
+            policy,
         )?;
 
         // Match the VFS no-op result before applying sticky-directory removal
@@ -1145,11 +1083,11 @@ impl FsContext {
             return Ok(());
         }
 
-        Self::check_sticky(src_dir, &source, credentials)?;
+        policy.check_sticky_delete(src_dir, &source)?;
         if !options.no_replace()
             && let Some(destination) = &destination
         {
-            Self::check_sticky(dst_dir, destination, credentials)?;
+            policy.check_sticky_delete(dst_dir, destination)?;
         }
         src_dir.rename_with_options(src_name, dst_dir, dst_name, options)
     }
@@ -1161,7 +1099,7 @@ impl FsContext {
         mode: NodePermission,
         uid: u32,
         gid: u32,
-        credentials: &MutationCredentials<'_>,
+        policy: &dyn AccessPolicy,
     ) -> VfsResult<Location> {
         let path = path.as_ref();
         if path.as_str().is_empty() {
@@ -1171,7 +1109,7 @@ impl FsContext {
             path,
             CreateSpec::Directory,
             CreateAttr::new(mode, uid, gid),
-            credentials,
+            policy,
         )
     }
 
@@ -1180,15 +1118,15 @@ impl FsContext {
         &self,
         old_path: impl AsRef<Path>,
         new_path: impl AsRef<Path>,
-        credentials: &MutationCredentials<'_>,
+        policy: &dyn AccessPolicy,
     ) -> VfsResult<Location> {
-        let (old, old_searched) =
-            self.resolve_with_search_checked(old_path.as_ref(), |directory| {
-                self.check_search_path(directory, self.permission_root.as_deref(), credentials)
+        let (old, old_searched) = self
+            .resolve_with_search_checked(old_path.as_ref(), |directory| {
+                self.check_search_path(directory, self.permission_root.as_deref(), policy)
             })?;
-        let (new_dir, new_name, new_searched) =
-            self.resolve_parent_with_search_checked(new_path.as_ref(), |directory| {
-                self.check_search_path(directory, self.permission_root.as_deref(), credentials)
+        let (new_dir, new_name, new_searched) = self
+            .resolve_parent_with_search_checked(new_path.as_ref(), |directory| {
+                self.check_search_path(directory, self.permission_root.as_deref(), policy)
             })?;
         self.link_locations_with_boundaries_and_search(
             (&old, &old_searched),
@@ -1197,7 +1135,7 @@ impl FsContext {
                 self.permission_root.as_deref(),
                 self.permission_root.as_deref(),
             ),
-            credentials,
+            policy,
         )
     }
 
@@ -1207,7 +1145,7 @@ impl FsContext {
         old: &Location,
         new_dir: &Location,
         new_name: &str,
-        credentials: &MutationCredentials<'_>,
+        policy: &dyn AccessPolicy,
     ) -> VfsResult<Location> {
         self.link_locations_with_boundaries_and_search(
             (old, &[]),
@@ -1216,7 +1154,7 @@ impl FsContext {
                 self.permission_root.as_deref(),
                 self.permission_root.as_deref(),
             ),
-            credentials,
+            policy,
         )
     }
 
@@ -1229,13 +1167,13 @@ impl FsContext {
         new_name: &str,
         old_boundary: Option<&Location>,
         new_boundary: Option<&Location>,
-        credentials: &MutationCredentials<'_>,
+        policy: &dyn AccessPolicy,
     ) -> VfsResult<Location> {
         self.link_locations_with_boundaries_and_search(
             (old, &[]),
             (new_dir, new_name, &[]),
             (old_boundary, new_boundary),
-            credentials,
+            policy,
         )
     }
 
@@ -1244,7 +1182,7 @@ impl FsContext {
         source: (&Location, &[Location]),
         destination: (&Location, &str, &[Location]),
         boundaries: (Option<&Location>, Option<&Location>),
-        credentials: &MutationCredentials<'_>,
+        policy: &dyn AccessPolicy,
     ) -> VfsResult<Location> {
         let (old, old_search) = source;
         let (new_dir, new_name, new_search) = destination;
@@ -1255,8 +1193,8 @@ impl FsContext {
         if old.is_dir() {
             return Err(VfsError::OperationNotPermitted);
         }
-        self.check_search_trace(old_search, old_boundary, credentials)?;
-        self.check_search_trace(new_search, new_boundary, credentials)?;
+        self.check_search_trace(old_search, old_boundary, policy)?;
+        self.check_search_trace(new_search, new_boundary, policy)?;
         // An existing target takes precedence over an unwritable parent.
         match new_dir.lookup_no_follow(new_name) {
             Ok(_) => return Err(VfsError::AlreadyExists),
@@ -1267,23 +1205,9 @@ impl FsContext {
             new_dir,
             new_search,
             new_boundary,
-            credentials,
+            policy,
         )?;
-        let old_metadata = old.metadata()?;
-        let can_link_non_owned = credentials.cap_dac_override || {
-            let mode = if credentials.fsuid == old_metadata.uid {
-                old_metadata.mode.bits() >> 6
-            } else if credentials.in_group(old_metadata.gid) {
-                old_metadata.mode.bits() >> 3
-            } else {
-                old_metadata.mode.bits()
-            };
-            let access = NodePermission::from_bits_truncate(mode);
-            access.contains(NodePermission::OTHER_READ.union(NodePermission::OTHER_WRITE))
-        };
-        if !credentials.cap_fowner && credentials.fsuid != old_metadata.uid && !can_link_non_owned {
-            return Err(VfsError::OperationNotPermitted);
-        }
+        policy.check_hard_link(old)?;
         new_dir.link(new_name, old)
     }
 
@@ -1294,7 +1218,7 @@ impl FsContext {
         link_path: impl AsRef<Path>,
         uid: u32,
         gid: u32,
-        credentials: &MutationCredentials<'_>,
+        policy: &dyn AccessPolicy,
     ) -> VfsResult<Location> {
         self.create_node(
             link_path,
@@ -1302,7 +1226,7 @@ impl FsContext {
                 target: target.as_ref(),
             },
             CreateAttr::new(NodePermission::default(), uid, gid),
-            credentials,
+            policy,
         )
     }
 
@@ -1312,18 +1236,18 @@ impl FsContext {
         path: impl AsRef<Path>,
         spec: CreateSpec<'_>,
         attr: CreateAttr,
-        credentials: &MutationCredentials<'_>,
+        policy: &dyn AccessPolicy,
     ) -> VfsResult<Location> {
-        let (dir, name, searched) =
-            self.resolve_parent_with_search_checked(path.as_ref(), |directory| {
-                self.check_search_path(directory, self.permission_root.as_deref(), credentials)
+        let (dir, name, searched) = self
+            .resolve_parent_with_search_checked(path.as_ref(), |directory| {
+                self.check_search_path(directory, self.permission_root.as_deref(), policy)
             })?;
         match dir.lookup_no_follow(&name) {
             Ok(_) => return Err(VfsError::AlreadyExists),
             Err(VfsError::NotFound) => {}
             Err(error) => return Err(error),
         }
-        self.check_mutation_parent_with_search(&dir, &searched, credentials)?;
+        self.check_mutation_parent_with_search(&dir, &searched, policy)?;
         dir.create(&name, spec, attr)
     }
 
@@ -1507,7 +1431,7 @@ mod tests {
                 NodePermission::from_bits_truncate(0o755),
                 0,
                 0,
-                &MutationCredentials::root(),
+                &axfs_ng_vfs::AllowAllPolicy,
             )
             .unwrap();
         let mounted = mount_dir.mount(&MemoryFs::new()).unwrap().root_location();

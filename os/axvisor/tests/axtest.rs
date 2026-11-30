@@ -72,20 +72,14 @@ fn prepare_filesystem() {
     }
     ax_fs_ng::current_fs_context()
         .lock()
-        .symlink(
-            "/run",
-            "/var/run",
-            0,
-            0,
-            &axfs_ng_vfs::MutationCredentials::root(),
-        )
+        .symlink("/run", "/var/run", 0, 0, &axfs_ng_vfs::AllowAllPolicy)
         .expect("prepare directory symlink fixture");
 }
 
 #[axtest::tests(setup = prepare_filesystem)]
 mod tests {
     use ax_fs_ng::vfs::FsContext;
-    use axfs_ng_vfs::{Mountpoint, MutationCredentials, NodePermission};
+    use axfs_ng_vfs::{AllowAllPolicy, Mountpoint, NodePermission};
     use axtest::prelude::*;
     use axvisor::builtin::{install_builtin, load_catalog};
 
@@ -268,7 +262,7 @@ mod tests {
                     NodePermission::from_bits_truncate(0o755),
                     0,
                     0,
-                    &MutationCredentials::root(),
+                    &AllowAllPolicy,
                 )
                 .unwrap();
         }
@@ -320,7 +314,7 @@ mod tests {
                         NodePermission::from_bits_truncate(0o755),
                         0,
                         0,
-                        &MutationCredentials::root(),
+                        &AllowAllPolicy,
                     )
                     .unwrap();
             }

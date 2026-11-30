@@ -366,7 +366,7 @@ pub fn sys_open_tree(
         return Err(StarryError::OperationNotPermitted);
     }
     let path = vm_load_string(current, path)?;
-    let mutation = super::mutation_credentials(&credentials);
+    let mutation = super::PosixCredPolicy(&credentials);
     let location = resolve_at_checked(dirfd, Some(&path), flags, |directory| {
         ax_fs_ng::FsContext::check_permission(
             directory,

@@ -2,7 +2,7 @@
 
 use alloc::{format, vec, vec::Vec};
 
-use axfs_ng_vfs::{MutationCredentials, NodePermission, NodeType, RenameOptions};
+use axfs_ng_vfs::{AllowAllPolicy, NodePermission, NodeType, RenameOptions};
 
 use crate::{VfsError, VfsResult, file::File, highlevel::FsContext};
 
@@ -84,7 +84,7 @@ pub(crate) fn rename(
     to: &str,
     options: RenameOptions,
 ) -> VfsResult<()> {
-    context.rename_with_options(from, to, options, &MutationCredentials::root())
+    context.rename_with_options(from, to, options, &AllowAllPolicy)
 }
 
 pub(crate) fn recover(
@@ -174,7 +174,7 @@ pub(crate) fn mkdir_parents(context: &FsContext, path: &str) -> VfsResult<()> {
                 NodePermission::from_bits_truncate(0o755),
                 0,
                 0,
-                &MutationCredentials::root(),
+                &AllowAllPolicy,
             )?;
         } else {
             context.resolve(&current)?.check_is_dir()?;
@@ -211,7 +211,7 @@ pub(crate) fn copy_tree(
                 NodePermission::from_bits_truncate(0o755),
                 0,
                 0,
-                &MutationCredentials::root(),
+                &AllowAllPolicy,
             )?;
             for name in child_names(source, from)? {
                 copy_tree(
@@ -258,9 +258,9 @@ pub(crate) fn remove_tree(context: &FsContext, path: &str) -> VfsResult<()> {
         for name in child_names(context, path)? {
             remove_tree(context, &format!("{path}/{name}"))?;
         }
-        context.remove_dir(path, &MutationCredentials::root())
+        context.remove_dir(path, &AllowAllPolicy)
     } else {
-        context.remove_file(path, &MutationCredentials::root())
+        context.remove_file(path, &AllowAllPolicy)
     }
 }
 

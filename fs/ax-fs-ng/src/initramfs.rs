@@ -4,8 +4,8 @@ use alloc::{collections::BTreeMap, string::String, vec::Vec};
 use core::{str, time::Duration};
 
 use axfs_ng_vfs::{
-    CreateAttr, CreateSpec, DeviceId, Filesystem, MetadataUpdate, Mountpoint, MutationCredentials,
-    NodePermission, NodeType, VfsError,
+    AccessPolicy, AllowAllPolicy, CreateAttr, CreateSpec, DeviceId, Filesystem, MetadataUpdate,
+    Mountpoint, NodePermission, NodeType, VfsError,
 };
 use miniz_oxide::{
     DataFormat, MZFlush, MZStatus,
@@ -255,7 +255,7 @@ fn apply_entry(
         return Err(InitramfsError::Corrupt("unknown cpio file type"));
     }
     let mode = NodePermission::from_bits_truncate(entry.mode as u16);
-    let credentials = MutationCredentials::root();
+    let credentials = AllowAllPolicy;
     if path == "/" {
         if ty != NodeType::Directory {
             return Err(InitramfsError::InvalidPath);
@@ -350,7 +350,7 @@ fn create_or_link(
     mode: NodePermission,
     entry: &Entry<'_>,
     previous: Option<&str>,
-    credentials: &MutationCredentials<'_>,
+    credentials: &dyn AccessPolicy,
 ) -> Result<axfs_ng_vfs::Location, InitramfsError> {
     if let Some(previous) = previous {
         return Ok(context.link(previous, path, credentials)?);
@@ -382,7 +382,7 @@ fn create_entry(
     ty: NodeType,
     mode: NodePermission,
     entry: &Entry<'_>,
-    credentials: &MutationCredentials<'_>,
+    credentials: &dyn AccessPolicy,
 ) -> Result<axfs_ng_vfs::Location, InitramfsError> {
     let attr = CreateAttr::new(mode, entry.uid, entry.gid);
     let spec = match ty {

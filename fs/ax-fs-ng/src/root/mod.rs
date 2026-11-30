@@ -1804,7 +1804,7 @@ mod tests {
                     "/init",
                     CreateSpec::Regular,
                     CreateAttr::new(NodePermission::from_bits_truncate(0o644), 0, 0),
-                    &axfs_ng_vfs::MutationCredentials::root(),
+                    &axfs_ng_vfs::AllowAllPolicy,
                 )
                 .unwrap();
 
@@ -1830,7 +1830,7 @@ mod tests {
                     "/symbols",
                     CreateSpec::Directory,
                     CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0),
-                    &axfs_ng_vfs::MutationCredentials::root(),
+                    &axfs_ng_vfs::AllowAllPolicy,
                 )
                 .unwrap();
             map_context
@@ -1838,7 +1838,7 @@ mod tests {
                     "/symbols/kernel.axbt",
                     CreateSpec::Regular,
                     CreateAttr::new(NodePermission::from_bits_truncate(0o644), 0, 0),
-                    &axfs_ng_vfs::MutationCredentials::root(),
+                    &axfs_ng_vfs::AllowAllPolicy,
                 )
                 .unwrap();
             assert!(map_context.resolve("/symbols/kernel.axbt").is_ok());

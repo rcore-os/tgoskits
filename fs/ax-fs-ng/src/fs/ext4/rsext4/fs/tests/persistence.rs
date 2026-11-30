@@ -115,7 +115,7 @@ fn mount_background(
 #[test]
 fn boot_directory_exchange_replaces_assets_and_preserves_open_old_files() {
     crate::os::memory::test_support::with_test_page_provider(true, |_| {
-        use axfs_ng_vfs::{Mountpoint, MutationCredentials, NodePermission};
+        use axfs_ng_vfs::{AllowAllPolicy, Mountpoint, NodePermission};
 
         use crate::{MemoryFs, highlevel::FsContext};
 
@@ -140,7 +140,7 @@ fn boot_directory_exchange_replaces_assets_and_preserves_open_old_files() {
                         NodePermission::from_bits_truncate(0o755),
                         0,
                         0,
-                        &MutationCredentials::root(),
+                        &AllowAllPolicy,
                     )
                     .unwrap();
             }

@@ -21,7 +21,7 @@ use linux_raw_sys::{
     ioctl::{FIOASYNC, FIONBIO, FS_IOC_FIEMAP},
 };
 
-use super::mutation_credentials;
+use super::PosixCredPolicy;
 use crate::{
     Errno, StarryError, StarryResult,
     file::{
@@ -280,7 +280,7 @@ pub fn sys_chroot(current: &UserTaskRef, path: *const c_char) -> StarryResult<is
 
     let thread = current.as_thread();
     let credentials = thread.cred();
-    let mutation = mutation_credentials(&credentials);
+    let mutation = PosixCredPolicy(&credentials);
     let fs_context = current_fs_context();
     let mut fs = fs_context.lock();
     let check_search = |dir: &axfs_ng_vfs::Location| {
@@ -350,7 +350,7 @@ pub fn sys_mkdirat(
     let cred = thread.cred();
     let uid = cred.fsuid;
     let gid = cred.fsgid;
-    let mutation_cred = mutation_credentials(&cred);
+    let mutation_cred = PosixCredPolicy(&cred);
 
     // call tp:trace_sys_mkdirat
     trace_sys_mkdirat(&path, mode.bits());
@@ -419,7 +419,7 @@ pub fn sys_mknodat(
         return Err(StarryError::OperationNotPermitted);
     }
     let attr = CreateAttr::new(NodePermission::from_bits_truncate(perm as u16), cred.fsuid, cred.fsgid);
-    let mutation_cred = mutation_credentials(&cred);
+    let mutation_cred = PosixCredPolicy(&cred);
     let resolve_dirfd = if path.starts_with('/') {
         AT_FDCWD
     } else {
@@ -571,14 +571,14 @@ pub fn sys_linkat(
     };
 
     let cred = current.as_thread().cred();
-    let mutation_cred = mutation_credentials(&cred);
+    let mutation_cred = PosixCredPolicy(&cred);
     // AT_EMPTY_PATH changes `olddirfd` into an object fd only for the
     // genuinely empty pathname. With a non-empty pathname it is ignored by
     // linkat(), so ordinary path-based linking remains unprivileged.
     if flags & AT_EMPTY_PATH != 0 && old_path.as_deref().is_none_or(|path| path.is_empty()) {
         // Linux requires CAP_DAC_READ_SEARCH for AT_EMPTY_PATH and reports
         // ENOENT when the caller does not have it.
-        if !mutation_cred.cap_dac_read_search {
+        if !cred.has_cap_dac_read_search() {
             return Err(StarryError::NotFound);
         }
     }
@@ -649,7 +649,7 @@ pub fn sys_unlinkat(
 ) -> StarryResult<isize> {
     let path = vm_load_path_string(current, path)?;
     let cred = current.as_thread().cred();
-    let mutation_cred = mutation_credentials(&cred);
+    let mutation_cred = PosixCredPolicy(&cred);
 
     debug!("sys_unlinkat <= dirfd: {dirfd}, path: {path:?}, flags: {flags}");
 
@@ -742,7 +742,7 @@ pub fn sys_symlinkat(
     let cred = current.as_thread().cred();
     let uid = cred.fsuid;
     let gid = cred.fsgid;
-    let mutation_cred = mutation_credentials(&cred);
+    let mutation_cred = PosixCredPolicy(&cred);
     let resolve_dirfd = if linkpath.starts_with('/') {
         AT_FDCWD
     } else {
@@ -1182,7 +1182,7 @@ pub fn sys_renameat2(
     // Check search permissions while resolving each parent, before a missing
     // entry or dangling symlink target can mask EACCES.
     let cred = current.as_thread().cred();
-    let mutation_cred = mutation_credentials(&cred);
+    let mutation_cred = PosixCredPolicy(&cred);
     let (old_dir, old_name, old_boundary, old_search) = with_fs(old_dirfd, |fs| {
         let (old_dir, old_name, searched) = fs
             .resolve_parent_with_search_checked(Path::new(&old_path), |directory| {

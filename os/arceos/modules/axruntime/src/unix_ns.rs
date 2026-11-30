@@ -38,11 +38,11 @@ impl ax_net::unix::UnixNamespace for AxFsUnixNamespace {
     }
 
     fn unbind(&self, path: &str) -> ax_net::NetResult<()> {
-        use axfs_ng_vfs::MutationCredentials;
+        use axfs_ng_vfs::AllowAllPolicy;
 
         ax_fs_ng::vfs::current_fs_context()
             .lock()
-            .remove_file(path, &MutationCredentials::root())
+            .remove_file(path, &AllowAllPolicy)
             .map_err(namespace_vfs_error)
     }
 }

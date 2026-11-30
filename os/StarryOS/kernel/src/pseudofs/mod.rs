@@ -21,7 +21,7 @@ use alloc::{boxed::Box, sync::Arc};
 pub use ax_fs_ng::MemoryFs;
 use ax_fs_ng::vfs::{FsContext, current_fs_context};
 use axfs_ng_vfs::{
-    DirEntry, DirNodeOps, FileNodeOps, Filesystem, MutationCredentials, NodePermission,
+    DirEntry, DirNodeOps, FileNodeOps, Filesystem, AllowAllPolicy, NodePermission,
     WeakDirEntry,
 };
 
@@ -74,7 +74,7 @@ const DIR_PERMISSION: NodePermission = NodePermission::from_bits_truncate(0o755)
 fn mount_at(fs: &FsContext, path: &str, mount_fs: Filesystem) -> StarryResult<()> {
     let initial_resolve = fs.resolve(path);
     if initial_resolve.is_err() {
-        fs.create_dir(path, DIR_PERMISSION, 0, 0, &MutationCredentials::root())?;
+        fs.create_dir(path, DIR_PERMISSION, 0, 0, &AllowAllPolicy)?;
     }
     let loc = fs.resolve(path)?;
     loc.mount_with_source(&mount_fs, mount_fs.name())?;
