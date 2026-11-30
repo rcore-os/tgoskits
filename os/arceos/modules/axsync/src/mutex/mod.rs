@@ -174,6 +174,11 @@ impl<T: ?Sized> Mutex<T> {
         unsafe { self.raw.force_unlock() };
     }
 
+    /// Returns whether the current task owns this mutex.
+    pub fn is_owned_by_current(&self) -> bool {
+        self.raw.is_owned_by_current()
+    }
+
     /// Returns whether the mutex appears locked.
     pub fn is_locked(&self) -> bool {
         self.raw.is_locked()

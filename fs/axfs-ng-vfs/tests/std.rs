@@ -11,8 +11,8 @@ use core::{
     time::Duration,
 };
 
-#[path = "support/host_spin.rs"]
-mod host_spin;
+#[path = "support/host_sync.rs"]
+mod host_sync;
 
 extern crate alloc;
 

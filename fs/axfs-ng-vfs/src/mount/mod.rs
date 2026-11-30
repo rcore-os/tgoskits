@@ -45,66 +45,6 @@ static MOUNT_TOPOLOGY_VERSION: AtomicU64 = AtomicU64::new(1);
 ///
 /// Callers acquire this outer guard before node-local locks. Node-local locks
 /// are never held while acquiring this guard.
-// Host tests exercise only the topology algorithm and have no kernel task
-// context in which a PI mutex could sleep. Keep that test boundary on the
-// existing non-sleeping VFS lock instead of installing a fake task runtime.
-#[cfg(test)]
-struct TopologyTransactionGate<T> {
-    inner: RawSpinLock<T>,
-}
-
-#[cfg(test)]
-struct MountTopologyGuard<'a, T> {
-    inner: Option<RawSpinLockGuard<'a, T>>,
-}
-
-#[cfg(test)]
-std::thread_local! {
-    /// Tracks ownership by the current host-test thread. `RawSpinLock::is_locked`
-    /// is process-wide and therefore cannot distinguish a callback made by
-    /// this owner from an unrelated parallel test holding the topology lock.
-    static MOUNT_TOPOLOGY_OWNED_BY_CURRENT: core::cell::Cell<bool> =
-        const { core::cell::Cell::new(false) };
-}
-
-#[cfg(test)]
-impl<T> TopologyTransactionGate<T> {
-    const fn new(value: T) -> Self {
-        Self {
-            inner: RawSpinLock::new(value),
-        }
-    }
-
-    fn lock(&self) -> MountTopologyGuard<'_, T> {
-        MOUNT_TOPOLOGY_OWNED_BY_CURRENT.with(|owned| {
-            assert!(
-                !owned.get(),
-                "mount topology lock cannot be acquired recursively"
-            );
-        });
-        let inner = self.inner.lock();
-        MOUNT_TOPOLOGY_OWNED_BY_CURRENT.with(|owned| owned.set(true));
-        MountTopologyGuard { inner: Some(inner) }
-    }
-
-    fn is_owned_by_current(&self) -> bool {
-        MOUNT_TOPOLOGY_OWNED_BY_CURRENT.with(core::cell::Cell::get)
-    }
-}
-
-#[cfg(test)]
-impl<T> Drop for MountTopologyGuard<'_, T> {
-    fn drop(&mut self) {
-        drop(self.inner.take());
-        MOUNT_TOPOLOGY_OWNED_BY_CURRENT.with(|owned| owned.set(false));
-    }
-}
-
-#[cfg(test)]
-static MOUNT_TOPOLOGY_MUTATION: TopologyTransactionGate<()> = TopologyTransactionGate::new(());
-#[cfg(all(not(test), feature = "host-test"))]
-static MOUNT_TOPOLOGY_MUTATION: RawSpinLock<()> = RawSpinLock::new(());
-#[cfg(all(not(test), not(feature = "host-test")))]
 static MOUNT_TOPOLOGY_MUTATION: ax_sync::Mutex<()> = ax_sync::Mutex::new(());
 
 struct SyntheticMountDir {

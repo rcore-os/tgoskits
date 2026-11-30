@@ -1,8 +1,8 @@
 #![no_std]
 extern crate alloc;
 #[cfg(test)]
-#[path = "../tests/support/host_spin.rs"]
-mod host_spin;
+#[path = "../tests/support/host_sync.rs"]
+mod host_sync;
 #[cfg(test)]
 extern crate std;
 
