@@ -11,9 +11,9 @@ use std::{
 
 use ax_std::os::arceos::sync::{Mutex, RawSpinLock};
 use axfs_ng_vfs::{
-    CreateAttr, CreateSpec, DeviceId, DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor,
-    FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType,
-    Reference, RenameOptions, StatFs, VfsError, VfsResult, WeakDirEntry,
+    CreateAttr, CreateSpec, DeviceId, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
+    DirectoryCursor, FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission,
+    NodeType, Reference, RenameOptions, StatFs, VfsError, VfsResult, WeakDirEntry,
 };
 
 const WAIT_UNTIL_RETRY_LIMIT: usize = 10_000_000;
@@ -363,6 +363,12 @@ impl DirNodeOps for TestDir {
         Ok(self.new_child(name))
     }
 
+    fn mut_ops(&self) -> VfsResult<&dyn DirMutOps> {
+        Ok(self)
+    }
+}
+
+impl DirMutOps for TestDir {
     fn create(
         &self,
         _name: axfs_ng_vfs::path::ValidatedName<'_>,

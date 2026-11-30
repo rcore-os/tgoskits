@@ -281,6 +281,16 @@ impl DirNodeOps for ScriptedDirectory {
         result
     }
 
+    fn read_dir(&self, _: DirectoryCursor, _: &mut dyn DirEntrySink) -> VfsResult<usize> {
+        Err(VfsError::Unsupported)
+    }
+
+    fn mut_ops(&self) -> VfsResult<&dyn DirMutOps> {
+        Ok(self)
+    }
+}
+
+impl DirMutOps for ScriptedDirectory {
     fn create(
         &self,
         name: ValidatedName<'_>,
@@ -304,15 +314,14 @@ impl DirNodeOps for ScriptedDirectory {
         }
     }
 
-    fn read_dir(&self, _: DirectoryCursor, _: &mut dyn DirEntrySink) -> VfsResult<usize> {
-        Err(VfsError::Unsupported)
-    }
     fn link(&self, _: &str, _: &DirEntry) -> VfsResult<DirEntry> {
         Err(VfsError::Unsupported)
     }
+
     fn unlink(&self, _: &str, _: bool) -> VfsResult<()> {
         Err(VfsError::Unsupported)
     }
+
     fn rename(&self, _: &str, _: &DirNode, _: &str, _: RenameOptions) -> VfsResult<()> {
         Err(VfsError::Unsupported)
     }

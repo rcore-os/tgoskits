@@ -3,7 +3,7 @@
 use core::cell::RefCell;
 
 use axfs_ng_vfs::{
-    DirNodeOps, NodeOps, NodePermission, NodeType, RenameOptions, path::ValidatedName,
+    DirMutOps, DirNodeOps, NodeOps, NodePermission, NodeType, RenameOptions, path::ValidatedName,
 };
 
 use super::*;

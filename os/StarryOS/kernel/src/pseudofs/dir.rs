@@ -8,9 +8,8 @@ use alloc::{
 use core::any::Any;
 
 use axfs_ng_vfs::{
-    CreateAttr, CreateSpec,
     DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, FileNode, FilesystemOps,
-    Metadata, MetadataUpdate, NodeOps, NodePermission, NodeType, Reference, RenameOptions,
+    Metadata, MetadataUpdate, NodeOps, NodePermission, NodeType, Reference,
     VfsError, VfsResult, WeakDirEntry,
     path::{DOT, DOTDOT},
 };
@@ -239,32 +238,5 @@ impl<O: SimpleDirOps> DirNodeOps for SimpleDir<O> {
 
     fn is_cacheable_child(&self, name: &str) -> bool {
         self.ops.is_cacheable_child(name)
-    }
-
-    fn create(
-        &self,
-        _name: axfs_ng_vfs::path::ValidatedName<'_>,
-        _spec: CreateSpec<'_>,
-        _attr: CreateAttr,
-    ) -> VfsResult<DirEntry> {
-        Err(VfsError::OperationNotPermitted)
-    }
-
-    fn link(&self, _name: &str, _node: &DirEntry) -> VfsResult<DirEntry> {
-        Err(VfsError::OperationNotPermitted)
-    }
-
-    fn unlink(&self, _name: &str, _is_dir: bool) -> VfsResult<()> {
-        Err(VfsError::OperationNotPermitted)
-    }
-
-    fn rename(
-        &self,
-        _src_name: &str,
-        _dst_dir: &DirNode,
-        _dst_name: &str,
-        _options: RenameOptions,
-    ) -> VfsResult<()> {
-        Err(VfsError::OperationNotPermitted)
     }
 }

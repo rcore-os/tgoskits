@@ -18,11 +18,11 @@ use hashbrown::HashMap;
 use inherit_methods_macro::inherit_methods;
 
 use crate::{
-    CreateAttr, CreateSpec, DeviceId, DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor,
-    DirectoryReadState, Filesystem, FilesystemMountLease, FilesystemMountState, FilesystemOps,
-    Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType, OpenOptions,
-    RawSpinLock, RawSpinLockGuard, Reference, ReferenceKey, RenameOptions, TypeMap, VfsDomain,
-    VfsError, VfsResult, WeakDirEntry, XattrSetMode,
+    CreateAttr, CreateSpec, DeviceId, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
+    DirectoryCursor, DirectoryReadState, Filesystem, FilesystemMountLease, FilesystemMountState,
+    FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType,
+    OpenOptions, RawSpinLock, RawSpinLockGuard, Reference, ReferenceKey, RenameOptions, TypeMap,
+    VfsDomain, VfsError, VfsResult, WeakDirEntry, XattrSetMode,
     path::{DOT, DOTDOT, PathBuf, ValidatedName},
 };
 
@@ -137,30 +137,7 @@ impl DirNodeOps for SyntheticMountDir {
         }
     }
 
-    fn create(
-        &self,
-        _name: ValidatedName<'_>,
-        _spec: CreateSpec<'_>,
-        _attr: CreateAttr,
-    ) -> VfsResult<DirEntry> {
-        Err(VfsError::ReadOnlyFilesystem)
-    }
-
-    fn link(&self, _name: &str, _node: &DirEntry) -> VfsResult<DirEntry> {
-        Err(VfsError::ReadOnlyFilesystem)
-    }
-
-    fn unlink(&self, _name: &str, _is_dir: bool) -> VfsResult<()> {
-        Err(VfsError::ReadOnlyFilesystem)
-    }
-
-    fn rename(
-        &self,
-        _src_name: &str,
-        _dst_dir: &DirNode,
-        _dst_name: &str,
-        _options: RenameOptions,
-    ) -> VfsResult<()> {
+    fn mut_ops(&self) -> VfsResult<&dyn DirMutOps> {
         Err(VfsError::ReadOnlyFilesystem)
     }
 }
@@ -1586,27 +1563,8 @@ mod tests {
         fn lookup(&self, _name: ValidatedName<'_>) -> VfsResult<DirEntry> {
             Err(VfsError::NotFound)
         }
-        fn create(
-            &self,
-            _name: ValidatedName<'_>,
-            _spec: CreateSpec<'_>,
-            _attr: CreateAttr,
-        ) -> VfsResult<DirEntry> {
-            Err(VfsError::ReadOnlyFilesystem)
-        }
-        fn link(&self, _name: &str, _node: &DirEntry) -> VfsResult<DirEntry> {
-            Err(VfsError::ReadOnlyFilesystem)
-        }
-        fn unlink(&self, _name: &str, _is_dir: bool) -> VfsResult<()> {
-            Err(VfsError::ReadOnlyFilesystem)
-        }
-        fn rename(
-            &self,
-            _src: &str,
-            _dst_dir: &DirNode,
-            _dst: &str,
-            _options: RenameOptions,
-        ) -> VfsResult<()> {
+
+        fn mut_ops(&self) -> VfsResult<&dyn DirMutOps> {
             Err(VfsError::ReadOnlyFilesystem)
         }
     }
@@ -1650,30 +1608,7 @@ mod tests {
             Err(VfsError::NotFound)
         }
 
-        fn create(
-            &self,
-            _name: ValidatedName<'_>,
-            _spec: CreateSpec<'_>,
-            _attr: CreateAttr,
-        ) -> VfsResult<DirEntry> {
-            Err(VfsError::ReadOnlyFilesystem)
-        }
-
-        fn link(&self, _name: &str, _node: &DirEntry) -> VfsResult<DirEntry> {
-            Err(VfsError::ReadOnlyFilesystem)
-        }
-
-        fn unlink(&self, _name: &str, _is_dir: bool) -> VfsResult<()> {
-            Err(VfsError::ReadOnlyFilesystem)
-        }
-
-        fn rename(
-            &self,
-            _src: &str,
-            _dst_dir: &DirNode,
-            _dst: &str,
-            _options: RenameOptions,
-        ) -> VfsResult<()> {
+        fn mut_ops(&self) -> VfsResult<&dyn DirMutOps> {
             Err(VfsError::ReadOnlyFilesystem)
         }
     }
@@ -1717,6 +1652,12 @@ mod tests {
             Err(VfsError::NotFound)
         }
 
+        fn mut_ops(&self) -> VfsResult<&dyn DirMutOps> {
+            Ok(self)
+        }
+    }
+
+    impl DirMutOps for SymlinkDir {
         fn create(
             &self,
             name: ValidatedName<'_>,

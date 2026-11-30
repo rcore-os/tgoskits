@@ -4,7 +4,7 @@ use core::{any::Any, fmt};
 use ax_cgroup::{CgroupError, CgroupNode, CgroupPin};
 use axfs_ng_vfs::{
     CreateAttr, CreateSpec,
-    DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, FileNode, Filesystem,
+    DirEntry, DirEntrySink, DirNode, DirMutOps, DirNodeOps, DirectoryCursor, FileNode, Filesystem,
     FilesystemMountLease,
     FilesystemOps, Location, Metadata, MetadataUpdate, NodeOps, NodePermission, NodeType,
     Reference, RenameOptions, VfsError, VfsResult, WeakDirEntry,
@@ -274,6 +274,12 @@ impl DirNodeOps for CgroupDir {
         Ok(!self.cgroup.child_names().is_empty())
     }
 
+    fn mut_ops(&self) -> VfsResult<&dyn DirMutOps> {
+        Ok(self)
+    }
+}
+
+impl DirMutOps for CgroupDir {
     fn create(
         &self,
         name: axfs_ng_vfs::path::ValidatedName<'_>,

@@ -2,9 +2,9 @@ use alloc::{string::String, sync::Arc};
 use core::{any::Any, mem, ops::Deref, time::Duration};
 
 use axfs_ng_vfs::{
-    CreateAttr, CreateSpec, DeviceId, DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor,
-    FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType,
-    Reference, RenameOptions, VfsError, VfsResult, WeakDirEntry,
+    CreateAttr, CreateSpec, DeviceId, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
+    DirectoryCursor, FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission,
+    NodeType, Reference, RenameOptions, VfsError, VfsResult, WeakDirEntry,
 };
 
 use super::{
@@ -154,6 +154,12 @@ impl DirNodeOps for FatDirNode {
             .ok_or(VfsError::NotFound)
     }
 
+    fn mut_ops(&self) -> VfsResult<&dyn DirMutOps> {
+        Ok(self)
+    }
+}
+
+impl DirMutOps for FatDirNode {
     fn create(
         &self,
         name: axfs_ng_vfs::path::ValidatedName<'_>,

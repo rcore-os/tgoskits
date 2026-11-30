@@ -22,7 +22,7 @@ use core::any::Any;
 use ax_fs_ng::vfs::OpenOptions;
 use axfs_ng_vfs::{
     CreateAttr, CreateSpec,
-    DeviceId, DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, FileNode, FileNodeOps,
+    DeviceId, DirEntry, DirEntrySink, DirNode, DirMutOps, DirNodeOps, DirectoryCursor, FileNode, FileNodeOps,
     FileRangeOperation, Filesystem, FilesystemOps, Location, Metadata, MetadataUpdate,
     MountConfigContext, MountParameter, MountRequest, NodeFlags, NodeOps, NodePermission, NodeType,
     Reference, RenameOptions, StatFs, VfsError, VfsResult, WeakDirEntry,
@@ -763,6 +763,12 @@ impl DirNodeOps for OverlayDir {
         false
     }
 
+    fn mut_ops(&self) -> VfsResult<&dyn DirMutOps> {
+        Ok(self)
+    }
+}
+
+impl DirMutOps for OverlayDir {
     fn create(
         &self,
         name: axfs_ng_vfs::path::ValidatedName<'_>,

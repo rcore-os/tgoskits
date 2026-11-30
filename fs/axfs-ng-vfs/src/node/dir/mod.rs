@@ -305,6 +305,14 @@ pub trait DirNodeOps: NodeOps {
         Ok(has_children)
     }
 
+    /// Returns the directory's mutation operations or the reason it cannot be changed.
+    fn mut_ops(&self) -> VfsResult<&dyn DirMutOps> {
+        Err(VfsError::OperationNotPermitted)
+    }
+}
+
+/// Mutations supplied by directories that can change their entries.
+pub trait DirMutOps: Send + Sync {
     /// Creates and publishes an inode with its initial owner, mode and contents.
     fn create(
         &self,
@@ -465,6 +473,7 @@ impl DirNode {
         ValidatedName::parse(name)?;
 
         self.ops
+            .mut_ops()?
             .link(name, node)
             .inspect_err(|_| self.invalidate_missing_entries())
             .inspect(|entry| {
@@ -490,6 +499,7 @@ impl DirNode {
         }
 
         self.ops
+            .mut_ops()?
             .unlink(name, is_dir)
             .inspect_err(|_| self.invalidate_missing_entries())?;
         let removed = self.remove_cache_after_mutation(name);
@@ -512,6 +522,7 @@ impl DirNode {
         let name = ValidatedName::parse(name)?;
         let entry = self
             .ops
+            .mut_ops()?
             .create(name, spec, attr)
             .inspect_err(|_| self.invalidate_missing_entries())?;
         drop(self.insert_cache(name.as_str().to_owned(), entry.clone()));
@@ -635,6 +646,7 @@ impl DirNode {
         }
 
         self.ops
+            .mut_ops()?
             .rename(src_name, dst_dir, dst_name, options)
             .inspect_err(|_| {
                 self.invalidate_missing_entries();

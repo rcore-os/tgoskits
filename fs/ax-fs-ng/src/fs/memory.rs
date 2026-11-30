@@ -15,10 +15,11 @@ use core::{
 };
 
 use axfs_ng_vfs::{
-    CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, FileNode,
-    FileNodeOps, FileRangeOperation, Filesystem, FilesystemMountLease, FilesystemOps, Metadata,
-    MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType, PreallocationMode, Reference,
-    RenameOptions, StatFs, TypeMap, VfsError, VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
+    CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
+    DirectoryCursor, FileNode, FileNodeOps, FileRangeOperation, Filesystem, FilesystemMountLease,
+    FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType,
+    PreallocationMode, Reference, RenameOptions, StatFs, TypeMap, VfsError, VfsResult,
+    WeakDirEntry, XattrOps, XattrSetMode,
 };
 use hashbrown::HashMap;
 use slab::Slab;
@@ -850,6 +851,14 @@ impl DirNodeOps for MemoryNode {
         self.new_entry(name, node_type, inode)
     }
 
+    // TODO: atomicity
+
+    fn mut_ops(&self) -> VfsResult<&dyn DirMutOps> {
+        Ok(self)
+    }
+}
+
+impl DirMutOps for MemoryNode {
     fn create(
         &self,
         name: axfs_ng_vfs::path::ValidatedName<'_>,
@@ -934,7 +943,6 @@ impl DirNodeOps for MemoryNode {
         Ok(())
     }
 
-    // TODO: atomicity
     fn rename(
         &self,
         src_name: &str,

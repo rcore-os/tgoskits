@@ -11,7 +11,7 @@ use core::{
     time::Duration,
 };
 
-use axfs_ng_vfs::{CreateAttr, CreateSpec};
+use axfs_ng_vfs::{CreateAttr, CreateSpec, DirMutOps, DirNodeOps};
 
 #[path = "support/host_sync.rs"]
 mod host_sync;
@@ -479,6 +479,12 @@ fn axfs_ng_vfs_dir_node_cache_and_mutation_rules_hold() {
                 .ok_or(VfsError::NotFound)
         }
 
+        fn mut_ops(&self) -> VfsResult<&dyn DirMutOps> {
+            Ok(self)
+        }
+    }
+
+    impl DirMutOps for DirTestDir {
         fn create(
             &self,
             name: axfs_ng_vfs::path::ValidatedName<'_>,
@@ -837,6 +843,12 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
                 .ok_or(VfsError::NotFound)
         }
 
+        fn mut_ops(&self) -> VfsResult<&dyn DirMutOps> {
+            Ok(self)
+        }
+    }
+
+    impl DirMutOps for MountTestDir {
         fn create(
             &self,
             name: axfs_ng_vfs::path::ValidatedName<'_>,
@@ -1304,6 +1316,12 @@ impl axfs_ng_vfs::DirNodeOps for MoreTestDir {
             .ok_or(axfs_ng_vfs::VfsError::NotFound)
     }
 
+    fn mut_ops(&self) -> axfs_ng_vfs::VfsResult<&dyn DirMutOps> {
+        Ok(self)
+    }
+}
+
+impl DirMutOps for MoreTestDir {
     fn create(
         &self,
         name: axfs_ng_vfs::path::ValidatedName<'_>,

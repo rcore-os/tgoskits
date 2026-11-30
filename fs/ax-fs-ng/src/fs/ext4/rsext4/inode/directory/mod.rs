@@ -3,7 +3,7 @@
 use alloc::{borrow::ToOwned, boxed::Box, sync::Arc};
 
 use axfs_ng_vfs::{
-    CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirNode, DirNodeOps,
+    CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
     DirectoryCursor as VfsDirectoryCursor, DirectoryReadState, FileExtentMap as VfsFileExtentMap,
     FileExtentTarget as VfsFileExtentTarget, FileNode, NodeOps, Reference,
     RenameOptions as VfsRenameOptions, VfsError, VfsResult, WeakDirEntry,
@@ -115,6 +115,12 @@ impl DirNodeOps for Inode {
         self.lookup_entry(name)
     }
 
+    fn mut_ops(&self) -> VfsResult<&dyn DirMutOps> {
+        Ok(self)
+    }
+}
+
+impl DirMutOps for Inode {
     fn create(
         &self,
         name: axfs_ng_vfs::path::ValidatedName<'_>,
