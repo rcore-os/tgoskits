@@ -24,6 +24,35 @@ use crate::{
 
 type SearchCheck<'a> = Option<&'a dyn Fn(&Location) -> VfsResult<()>>;
 
+#[derive(Clone, Copy)]
+enum LookupScope {
+    ProcessRoot,
+    BeneathNoSymlinks,
+}
+
+trait ResolveObserver {
+    fn search(&mut self, directory: &Location) -> VfsResult<()>;
+}
+
+#[derive(Default)]
+struct SearchObserver<'a, 'trace> {
+    check: SearchCheck<'a>,
+    trace: Option<&'trace mut Vec<Location>>,
+}
+
+impl ResolveObserver for SearchObserver<'_, '_> {
+    fn search(&mut self, directory: &Location) -> VfsResult<()> {
+        directory.check_is_dir()?;
+        if let Some(check) = self.check {
+            check(directory)?;
+        }
+        if let Some(trace) = &mut self.trace {
+            trace.push(directory.clone());
+        }
+        Ok(())
+    }
+}
+
 /// Maximum number of symlinks that will be followed during path resolution.
 pub const SYMLINKS_MAX: usize = 40;
 
@@ -251,106 +280,100 @@ impl FsContext {
         Ok(())
     }
 
-    /// Attempts to resolve a possible symlink, at the current location (this
-    /// assumes that `loc` is a child of current directory).
+    /// Attempts to resolve a possible symlink relative to the current directory.
     pub fn try_resolve_symlink(
         &self,
         loc: Location,
         follow_count: &mut usize,
     ) -> VfsResult<Location> {
-        self.try_resolve_symlink_using(loc, follow_count, None)
+        self.follow_link(
+            &self.current_dir,
+            loc,
+            follow_count,
+            &mut SearchObserver::default(),
+        )
     }
 
-    /// Resolves a symlink while checking every directory reached by its
-    /// target before lookup.
+    /// Resolves a possible symlink while checking each directory it searches.
     pub fn try_resolve_symlink_checked(
         &self,
         loc: Location,
         follow_count: &mut usize,
         check_search: impl Fn(&Location) -> VfsResult<()>,
     ) -> VfsResult<Location> {
-        self.try_resolve_symlink_using(loc, follow_count, Some(&check_search))
+        let mut observer = SearchObserver {
+            check: Some(&check_search),
+            trace: None,
+        };
+        self.follow_link(&self.current_dir, loc, follow_count, &mut observer)
     }
 
-    fn try_resolve_symlink_using(
+    fn follow_link(
         &self,
+        parent: &Location,
         loc: Location,
         follow_count: &mut usize,
-        search: SearchCheck<'_>,
+        observer: &mut impl ResolveObserver,
     ) -> VfsResult<Location> {
         if loc.node_type() != NodeType::Symlink {
             return Ok(loc);
         }
+        let target = Self::read_symlink_target(&loc, follow_count)?;
+        let resolved = self.resolve_core(
+            parent.clone(),
+            target.components(),
+            LookupScope::ProcessRoot,
+            follow_count,
+            observer,
+        )?;
+        Self::finish_path(&target, resolved, observer)
+    }
+
+    pub(crate) fn read_symlink_target(
+        loc: &Location,
+        follow_count: &mut usize,
+    ) -> VfsResult<PathBuf> {
         if *follow_count >= SYMLINKS_MAX {
             return Err(VfsError::FilesystemLoop);
         }
         *follow_count += 1;
-        let target = loc.read_link()?;
-        if target.is_empty() {
+        let target = PathBuf::from(loc.read_link()?);
+        if target.as_str().is_empty() {
             return Err(VfsError::NotFound);
         }
-        let target = PathBuf::from(target);
-        let resolved = self.resolve_components(target.components(), follow_count, search)?;
-        Self::finish_checked_path(&target, resolved, search)
+        Ok(target)
     }
 
-    fn check_search(dir: &Location, search: SearchCheck<'_>) -> VfsResult<()> {
-        if let Some(check) = search {
-            dir.check_is_dir()?;
-            check(dir)?;
-        }
-        Ok(())
-    }
-
-    fn ends_in_dot(path: &Path) -> bool {
+    pub(crate) fn ends_in_dot(path: &Path) -> bool {
         let path = path.as_str().trim_end_matches('/');
         path == "." || path.ends_with("/.")
     }
 
-    fn finish_checked_path(
+    fn finish_path(
         path: &Path,
         resolved: Location,
-        search: SearchCheck<'_>,
+        observer: &mut impl ResolveObserver,
     ) -> VfsResult<Location> {
-        if search.is_some() {
-            // Components removes non-leading dots. Preserve the search that
-            // an explicit final dot requires, including in symlink targets.
-            if Self::ends_in_dot(path) {
-                Self::check_search(&resolved, search)?;
-            } else if path.as_str().ends_with('/') {
-                resolved.check_is_dir()?;
-            }
+        if Self::ends_in_dot(path) {
+            observer.search(&resolved)?;
+        } else if path.as_str().ends_with('/') {
+            resolved.check_is_dir()?;
         }
         Ok(resolved)
     }
 
-    fn lookup(
-        &self,
-        dir: &Location,
-        name: &str,
-        follow_count: &mut usize,
-        search: SearchCheck<'_>,
-    ) -> VfsResult<Location> {
-        Self::check_search(dir, search)?;
-        let loc = dir.lookup_no_follow(name)?;
-        self.with_current_dir(dir.clone())?
-            .try_resolve_symlink_using(loc, follow_count, search)
-    }
-
-    /// Recognizes the saved process root even below covering mounts. A dirfd
-    /// only changes permission lookup and must not become a containment root.
-    fn is_process_root(&self, directory: &Location) -> bool {
-        if directory.ptr_eq(&self.root_dir) {
+    /// Recognizes a saved root through covering mounts without turning a
+    /// permission boundary into a containment root.
+    fn at_lookup_root(directory: &Location, root: &Location) -> bool {
+        if directory.ptr_eq(root) {
             return true;
         }
         if !directory.is_root_of_mount() {
             return false;
         }
-        // parent() skips covered mount roots. Check each identity before the
-        // walk can leave the process root, including stacked covering mounts.
         let mut covered = directory.mountpoint().location();
         while let Some(location) = covered {
-            if location.ptr_eq(&self.root_dir) {
+            if location.ptr_eq(root) {
                 return true;
             }
             if !location.is_root_of_mount() {
@@ -361,213 +384,161 @@ impl FsContext {
         false
     }
 
-    fn resolve_components(
+    fn is_process_root(&self, directory: &Location) -> bool {
+        Self::at_lookup_root(directory, &self.root_dir)
+    }
+
+    fn resolve_core(
         &self,
-        components: Components,
+        mut directory: Location,
+        components: Components<'_>,
+        scope: LookupScope,
         follow_count: &mut usize,
-        search: SearchCheck<'_>,
+        observer: &mut impl ResolveObserver,
     ) -> VfsResult<Location> {
-        let mut dir = self.current_dir.clone();
-        for comp in components {
-            match comp {
+        for component in components {
+            match component {
                 Component::CurDir => {}
+                Component::RootDir => match scope {
+                    LookupScope::ProcessRoot => directory = self.root_dir.clone(),
+                    LookupScope::BeneathNoSymlinks => return Err(VfsError::CrossesDevices),
+                },
                 Component::ParentDir => {
-                    Self::check_search(&dir, search)?;
-                    if !self.is_process_root(&dir) {
-                        dir = dir.parent().unwrap_or_else(|| self.root_dir.clone());
+                    observer.search(&directory)?;
+                    match scope {
+                        LookupScope::ProcessRoot => {
+                            if !self.is_process_root(&directory) {
+                                directory =
+                                    directory.parent().unwrap_or_else(|| self.root_dir.clone());
+                            }
+                        }
+                        LookupScope::BeneathNoSymlinks => {
+                            if Self::at_lookup_root(&directory, &self.current_dir) {
+                                return Err(VfsError::CrossesDevices);
+                            }
+                            directory = directory.parent().ok_or(VfsError::CrossesDevices)?;
+                            if !Self::at_lookup_root(&directory, &self.current_dir)
+                                && !directory.is_descendant_of(&self.current_dir)
+                            {
+                                return Err(VfsError::CrossesDevices);
+                            }
+                        }
                     }
                 }
-                Component::RootDir => {
-                    dir = self.root_dir.clone();
-                }
                 Component::Normal(name) => {
-                    dir = self.lookup(&dir, name, follow_count, search)?;
+                    observer.search(&directory)?;
+                    let next = directory.lookup_no_follow(name)?;
+                    directory = match scope {
+                        LookupScope::ProcessRoot => {
+                            self.follow_link(&directory, next, follow_count, observer)?
+                        }
+                        LookupScope::BeneathNoSymlinks => {
+                            if next.node_type() == NodeType::Symlink {
+                                return Err(VfsError::FilesystemLoop);
+                            }
+                            next
+                        }
+                    };
                 }
             }
         }
-        Ok(dir)
+        Ok(directory)
     }
 
-    fn resolve_inner<'a>(
+    fn resolve_parent_components<'a>(
         &self,
         path: &'a Path,
+        scope: LookupScope,
         follow_count: &mut usize,
-        search: SearchCheck<'_>,
+        observer: &mut impl ResolveObserver,
     ) -> VfsResult<(Location, Option<&'a str>)> {
-        let entry_name = path.file_name();
+        let name = path.file_name();
         let mut components = path.components();
-        if entry_name.is_some() {
+        if name.is_some() {
             components.next_back();
         }
-        let dir = self.resolve_components(components, follow_count, search)?;
+        let dir = self.resolve_core(
+            self.current_dir.clone(),
+            components,
+            scope,
+            follow_count,
+            observer,
+        )?;
         dir.check_is_dir()?;
-        Ok((dir, entry_name))
+        Ok((dir, name))
     }
 
-    fn resolve_using(
+    fn resolve_entry(
         &self,
         path: &Path,
         follow_final: bool,
-        search: SearchCheck<'_>,
+        observer: &mut impl ResolveObserver,
     ) -> VfsResult<Location> {
-        let mut follow_count = 0;
-        let (dir, name) = self.resolve_inner(path, &mut follow_count, search)?;
-        let requires_directory =
-            search.is_some() && (path.as_str().ends_with('/') || Self::ends_in_dot(path));
-        let resolved = match name {
-            Some(name) if follow_final || requires_directory => {
-                self.lookup(&dir, name, &mut follow_count, search)?
-            }
-            Some(name) => {
-                Self::check_search(&dir, search)?;
-                dir.lookup_no_follow(name)?
-            }
-            None => dir,
-        };
-        Self::finish_checked_path(path, resolved, search)
-    }
-
-    /// Resolves a path starting from `current_dir`.
-    pub fn resolve(&self, path: impl AsRef<Path>) -> VfsResult<Location> {
-        self.resolve_using(path.as_ref(), true, None)
-    }
-
-    /// Resolves a path starting from `current_dir` not following symlinks.
-    pub fn resolve_no_follow(&self, path: impl AsRef<Path>) -> VfsResult<Location> {
-        self.resolve_using(path.as_ref(), false, None)
-    }
-
-    fn try_resolve_symlink_with_trace(
-        &self,
-        loc: Location,
-        follow_count: &mut usize,
-        searched: &mut Vec<Location>,
-        search: SearchCheck<'_>,
-    ) -> VfsResult<Location> {
-        if loc.node_type() != NodeType::Symlink {
-            return Ok(loc);
-        }
-        if *follow_count >= SYMLINKS_MAX {
-            return Err(VfsError::FilesystemLoop);
-        }
-        *follow_count += 1;
-        let target = loc.read_link()?;
-        if target.is_empty() {
-            return Err(VfsError::NotFound);
-        }
-        let target = PathBuf::from(target);
-        let resolved = self.resolve_components_with_trace(
-            target.components(),
-            follow_count,
-            searched,
-            search,
+        let mut followed = 0;
+        let (parent, name) = self.resolve_parent_components(
+            path,
+            LookupScope::ProcessRoot,
+            &mut followed,
+            observer,
         )?;
-        Self::finish_checked_path(&target, resolved, search)
-    }
-
-    fn lookup_with_trace(
-        &self,
-        dir: &Location,
-        name: &str,
-        follow_count: &mut usize,
-        searched: &mut Vec<Location>,
-        search: SearchCheck<'_>,
-    ) -> VfsResult<Location> {
-        searched.push(dir.clone());
-        Self::check_search(dir, search)?;
-        let loc = dir.lookup_no_follow(name)?;
-        self.with_current_dir(dir.clone())?
-            .try_resolve_symlink_with_trace(loc, follow_count, searched, search)
-    }
-
-    fn resolve_components_with_trace(
-        &self,
-        components: Components,
-        follow_count: &mut usize,
-        searched: &mut Vec<Location>,
-        search: SearchCheck<'_>,
-    ) -> VfsResult<Location> {
-        let mut dir = self.current_dir.clone();
-        for comp in components {
-            match comp {
-                Component::CurDir => {}
-                Component::ParentDir => {
-                    searched.push(dir.clone());
-                    Self::check_search(&dir, search)?;
-                    if !self.is_process_root(&dir) {
-                        dir = dir.parent().unwrap_or_else(|| self.root_dir.clone());
-                    }
-                }
-                Component::RootDir => {
-                    dir = self.root_dir.clone();
-                }
-                Component::Normal(name) => {
-                    dir = self.lookup_with_trace(&dir, name, follow_count, searched, search)?;
-                }
+        let location = if let Some(name) = name {
+            observer.search(&parent)?;
+            let location = parent.lookup_no_follow(name)?;
+            if follow_final || path.as_str().ends_with('/') || Self::ends_in_dot(path) {
+                self.follow_link(&parent, location, &mut followed, observer)?
+            } else {
+                location
             }
-        }
-        Ok(dir)
+        } else {
+            parent
+        };
+        Self::finish_path(path, location, observer)
     }
 
-    fn resolve_inner_with_trace<'a>(
+    fn resolve_traced(
         &self,
-        path: &'a Path,
-        follow_count: &mut usize,
-        searched: &mut Vec<Location>,
-        search: SearchCheck<'_>,
-    ) -> VfsResult<(Location, Option<&'a str>)> {
-        let entry_name = path.file_name();
-        let mut components = path.components();
-        if entry_name.is_some() {
-            components.next_back();
-        }
-        let dir = self.resolve_components_with_trace(components, follow_count, searched, search)?;
-        dir.check_is_dir()?;
-        // A final `..` returns its parent without searching that parent.
-        // Only record it when a final name or explicit dot still needs search.
-        if entry_name.is_some() || Self::ends_in_dot(path) {
-            searched.push(dir.clone());
-            Self::check_search(&dir, search)?;
-        }
-        Ok((dir, entry_name))
+        path: &Path,
+        follow_final: bool,
+        check: SearchCheck<'_>,
+    ) -> VfsResult<(Location, Vec<Location>)> {
+        let mut trace = Vec::new();
+        let mut observer = SearchObserver {
+            check,
+            trace: Some(&mut trace),
+        };
+        let location = self.resolve_entry(path, follow_final, &mut observer)?;
+        Ok((location, trace))
     }
 
-    /// Resolves a path and records every directory visited during traversal.
+    /// Resolves a path starting from the current directory.
+    pub fn resolve(&self, path: impl AsRef<Path>) -> VfsResult<Location> {
+        self.resolve_entry(path.as_ref(), true, &mut SearchObserver::default())
+    }
+
+    /// Resolves a path without following its final symlink unless the path
+    /// requires a directory.
+    pub fn resolve_no_follow(&self, path: impl AsRef<Path>) -> VfsResult<Location> {
+        self.resolve_entry(path.as_ref(), false, &mut SearchObserver::default())
+    }
+
+    /// Resolves a path and records every directory searched during traversal.
     pub fn resolve_with_search(
         &self,
         path: impl AsRef<Path>,
     ) -> VfsResult<(Location, Vec<Location>)> {
-        let mut searched = Vec::new();
-        let mut follow_count = 0;
-        let (dir, name) =
-            self.resolve_inner_with_trace(path.as_ref(), &mut follow_count, &mut searched, None)?;
-        let location = match name {
-            Some(name) => {
-                self.lookup_with_trace(&dir, name, &mut follow_count, &mut searched, None)?
-            }
-            None => dir,
-        };
-        Ok((location, searched))
+        self.resolve_traced(path.as_ref(), true, None)
     }
 
-    /// Resolves a path without following its final symlink and records the
-    /// directories visited during traversal.
+    /// Resolves a path without following its final symlink and records each
+    /// directory searched during traversal.
     pub fn resolve_no_follow_with_search(
         &self,
         path: impl AsRef<Path>,
     ) -> VfsResult<(Location, Vec<Location>)> {
-        let mut searched = Vec::new();
-        let (dir, name) =
-            self.resolve_inner_with_trace(path.as_ref(), &mut 0, &mut searched, None)?;
-        let location = match name {
-            Some(name) => dir.lookup_no_follow(name)?,
-            None => dir,
-        };
-        Ok((location, searched))
+        self.resolve_traced(path.as_ref(), false, None)
     }
 
-    /// Resolves a path's parent and records every directory visited during
-    /// traversal, including directories reached through symlink targets.
+    /// Resolves a path's parent and records every directory searched during traversal.
     pub fn resolve_parent_with_search<'a>(
         &self,
         path: &'a Path,
@@ -576,129 +547,92 @@ impl FsContext {
     }
 
     /// Resolves a path's parent while checking each directory immediately
-    /// before it is searched. The trace is still returned for callers that
-    /// must enforce a separate dirfd boundary after resolution.
+    /// before it is searched. The trace can also enforce a dirfd boundary.
     pub fn resolve_parent_with_search_checked<'a>(
         &self,
         path: &'a Path,
         check_search: impl Fn(&Location) -> VfsResult<()>,
     ) -> VfsResult<(Location, Cow<'a, str>, Vec<Location>)> {
-        // An empty path is not the current directory. Keep the special
-        // `.`/`..` handling below, but match Linux's ENOENT for mutations
-        // given an empty pathname.
+        let (dir, name, trace) = self.resolve_open_parent(path, &mut 0, check_search)?;
+        let (parent, name) = self.named_parent(dir, name)?;
+        Ok((parent, name, trace))
+    }
+
+    pub(crate) fn resolve_open_parent<'a>(
+        &self,
+        path: &'a Path,
+        follow_count: &mut usize,
+        check_search: impl Fn(&Location) -> VfsResult<()>,
+    ) -> VfsResult<(Location, Option<&'a str>, Vec<Location>)> {
         if path.as_str().is_empty() {
             return Err(VfsError::NotFound);
         }
-        let mut searched = Vec::new();
-        let (dir, name) =
-            self.resolve_inner_with_trace(path, &mut 0, &mut searched, Some(&check_search))?;
-        if let Some(name) = name {
-            Ok((dir, Cow::Borrowed(name), searched))
-        } else if self.is_process_root(&dir) {
-            Err(VfsError::InvalidInput)
-        } else if let Some(parent) = dir.parent() {
-            // `parent` is only used to represent the resolved final `.`/`..`
-            // entry as `(parent, name)`. It was not traversed by the path
-            // walk, so it must not be added to the search trace. This is
-            // essential for an already-open dirfd whose own parent is not
-            // searchable.
-            Ok((parent, dir.name().into_owned().into(), searched))
-        } else {
-            Err(VfsError::InvalidInput)
+        let mut trace = Vec::new();
+        let mut observer = SearchObserver {
+            check: Some(&check_search),
+            trace: Some(&mut trace),
+        };
+        let (dir, name) = self.resolve_parent_components(
+            path,
+            LookupScope::ProcessRoot,
+            follow_count,
+            &mut observer,
+        )?;
+        // A final ".." resolves its parent without searching that parent.
+        if name.is_some() || Self::ends_in_dot(path) {
+            observer.search(&dir)?;
         }
+        Ok((dir, name, trace))
     }
 
-    /// Resolves a path and records every searched directory while checking
-    /// each one before lookup, including directories reached through
-    /// intermediate symlinks.
+    /// Resolves and records the searched directories, checking each before lookup.
     pub fn resolve_with_search_checked(
         &self,
         path: impl AsRef<Path>,
         check_search: impl Fn(&Location) -> VfsResult<()>,
     ) -> VfsResult<(Location, Vec<Location>)> {
-        let path = path.as_ref();
-        let mut searched = Vec::new();
-        let mut follow_count = 0;
-        let (dir, name) = self.resolve_inner_with_trace(
-            path,
-            &mut follow_count,
-            &mut searched,
-            Some(&check_search),
-        )?;
-        let location = match name {
-            Some(name) => self.lookup_with_trace(
-                &dir,
-                name,
-                &mut follow_count,
-                &mut searched,
-                Some(&check_search),
-            )?,
-            None => dir,
-        };
-        let location = Self::finish_checked_path(path, location, Some(&check_search))?;
-        Ok((location, searched))
+        self.resolve_traced(path.as_ref(), true, Some(&check_search))
     }
 
-    /// Resolves a path without following its final symlink, checking each
-    /// directory before lookup and retaining the search trace.
+    /// Resolves without following the final symlink, checking and recording
+    /// each searched directory.
     pub fn resolve_no_follow_with_search_checked(
         &self,
         path: impl AsRef<Path>,
         check_search: impl Fn(&Location) -> VfsResult<()>,
     ) -> VfsResult<(Location, Vec<Location>)> {
-        let path = path.as_ref();
-        let mut searched = Vec::new();
-        let mut follow_count = 0;
-        let (dir, name) = self.resolve_inner_with_trace(
-            path,
-            &mut follow_count,
-            &mut searched,
-            Some(&check_search),
-        )?;
-        let requires_directory = Self::ends_in_dot(path) || path.as_str().ends_with('/');
-        let location = match name {
-            Some(name) if requires_directory => self.lookup_with_trace(
-                &dir,
-                name,
-                &mut follow_count,
-                &mut searched,
-                Some(&check_search),
-            )?,
-            Some(name) => {
-                Self::check_search(&dir, Some(&check_search))?;
-                dir.lookup_no_follow(name)?
-            }
-            None => dir,
-        };
-        let location = Self::finish_checked_path(path, location, Some(&check_search))?;
-        Ok((location, searched))
+        self.resolve_traced(path.as_ref(), false, Some(&check_search))
     }
 
-    /// Resolves a path, checking each searched directory before traversal.
-    /// The check also applies inside symbolic-link targets and before `..`.
+    /// Resolves a path while checking each searched directory before traversal.
     pub fn resolve_checked(
         &self,
         path: impl AsRef<Path>,
         check_search: impl Fn(&Location) -> VfsResult<()>,
     ) -> VfsResult<Location> {
-        self.resolve_using(path.as_ref(), true, Some(&check_search))
+        let mut observer = SearchObserver {
+            check: Some(&check_search),
+            trace: None,
+        };
+        self.resolve_entry(path.as_ref(), true, &mut observer)
     }
 
-    /// Resolves with directory search checks, without following the final link.
-    /// A trailing slash or dot still requires traversal into a directory.
+    /// Resolves with search checks while leaving the final symlink intact
+    /// unless a directory is required.
     pub fn resolve_no_follow_checked(
         &self,
         path: impl AsRef<Path>,
         check_search: impl Fn(&Location) -> VfsResult<()>,
     ) -> VfsResult<Location> {
-        self.resolve_using(path.as_ref(), false, Some(&check_search))
+        let mut observer = SearchObserver {
+            check: Some(&check_search),
+            trace: None,
+        };
+        self.resolve_entry(path.as_ref(), false, &mut observer)
     }
 
-    /// Resolves a relative path's parent without following intermediate
-    /// symbolic links or allowing the walk to escape above `current_dir`.
-    ///
-    /// This provides the path-walk guarantees required by Linux openat2's
-    /// `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS` combination.
+    /// Resolves a relative path's parent beneath the current directory,
+    /// without following intermediate symlinks.
     pub fn resolve_parent_beneath_no_symlinks<'a>(
         &self,
         path: &'a Path,
@@ -706,99 +640,81 @@ impl FsContext {
         self.resolve_parent_beneath_no_symlinks_checked(path, |_| Ok(()))
     }
 
-    /// Resolves the parent for `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS` while
-    /// checking search permission before every directory lookup. The
-    /// no-symlink and beneath guarantees are identical to the unchecked
-    /// variant; the callback only supplies the caller's DAC policy.
+    /// Resolves the parent for `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`
+    /// while checking search permission before directory lookups.
     pub fn resolve_parent_beneath_no_symlinks_checked<'a>(
         &self,
         path: &'a Path,
         check_search: impl Fn(&Location) -> VfsResult<()>,
     ) -> VfsResult<(Location, Cow<'a, str>)> {
-        let mut components = path.components().peekable();
-        let mut dir = self.current_dir.clone();
-        let mut depth = 0usize;
-
-        while let Some(component) = components.next() {
-            let is_last = components.peek().is_none();
-            match component {
-                Component::RootDir => return Err(VfsError::CrossesDevices),
-                Component::CurDir if is_last => {
-                    check_search(&dir)?;
-                    if let Some(parent) = dir.parent() {
-                        return Ok((parent, dir.name().into_owned().into()));
-                    }
-                    return Ok((dir, Cow::Borrowed(".")));
-                }
-                Component::CurDir => {}
-                Component::ParentDir => {
-                    if depth == 0 {
-                        return Err(VfsError::CrossesDevices);
-                    }
-                    check_search(&dir)?;
-                    dir = dir.parent().ok_or(VfsError::CrossesDevices)?;
-                    depth -= 1;
-                    if is_last {
-                        if let Some(parent) = dir.parent() {
-                            return Ok((parent, dir.name().into_owned().into()));
-                        }
-                        return Ok((dir, Cow::Borrowed(".")));
-                    }
-                }
-                Component::Normal(name) if is_last => {
-                    check_search(&dir)?;
-                    return Ok((dir, Cow::Borrowed(name)));
-                }
-                Component::Normal(name) => {
-                    check_search(&dir)?;
-                    let next = dir.lookup_no_follow(name)?;
-                    if next.node_type() == NodeType::Symlink {
-                        return Err(VfsError::FilesystemLoop);
-                    }
-                    next.check_is_dir()?;
-                    dir = next;
-                    depth += 1;
-                }
-            }
+        if path.as_str().is_empty() {
+            return Err(VfsError::NotFound);
         }
-
-        Err(VfsError::NotFound)
+        let mut observer = SearchObserver {
+            check: Some(&check_search),
+            trace: None,
+        };
+        let (dir, name) = self.resolve_parent_components(
+            path,
+            LookupScope::BeneathNoSymlinks,
+            &mut 0,
+            &mut observer,
+        )?;
+        if let Some(name) = name {
+            observer.search(&dir)?;
+            return Ok((dir, Cow::Borrowed(name)));
+        }
+        if Self::ends_in_dot(path) {
+            observer.search(&dir)?;
+        }
+        if Self::at_lookup_root(&dir, &self.current_dir) {
+            return Ok((dir, Cow::Borrowed(".")));
+        }
+        // Convert a resolved dot component back into (parent, name). The
+        // manufactured parent was never searched during the path walk.
+        Ok(match dir.parent() {
+            Some(parent) => (parent, dir.name().into_owned().into()),
+            None => (dir, Cow::Borrowed(".")),
+        })
     }
 
-    /// Taking current node as root directory, resolves a path starting from
-    /// `current_dir`.
-    ///
-    /// Returns `(parent_dir, entry_name)`, where `entry_name` is the name of
-    /// the entry.
+    fn named_parent<'a>(
+        &self,
+        dir: Location,
+        name: Option<&'a str>,
+    ) -> VfsResult<(Location, Cow<'a, str>)> {
+        if let Some(name) = name {
+            return Ok((dir, Cow::Borrowed(name)));
+        }
+        if self.is_process_root(&dir) {
+            return Err(VfsError::InvalidInput);
+        }
+        let parent = dir.parent().ok_or(VfsError::InvalidInput)?;
+        Ok((parent, dir.name().into_owned().into()))
+    }
+
+    /// Resolves a path starting from the current directory and returns its
+    /// parent with the final name.
     pub fn resolve_parent<'a>(&self, path: &'a Path) -> VfsResult<(Location, Cow<'a, str>)> {
-        let (dir, name) = self.resolve_inner(path, &mut 0, None)?;
-        if let Some(name) = name {
-            Ok((dir, Cow::Borrowed(name)))
-        } else {
-            if self.is_process_root(&dir) {
-                Err(VfsError::InvalidInput)
-            } else if let Some(parent) = dir.parent() {
-                Ok((parent, dir.name().into_owned().into()))
-            } else {
-                Err(VfsError::InvalidInput)
-            }
-        }
+        let (dir, name) = self.resolve_parent_components(
+            path,
+            LookupScope::ProcessRoot,
+            &mut 0,
+            &mut SearchObserver::default(),
+        )?;
+        self.named_parent(dir, name)
     }
 
-    /// Resolves a path starting from `current_dir`, returning the parent
-    /// directory and the name of the entry.
-    ///
-    /// This function requires that the entry does not exist and the parent
-    /// exists. Note that, it does not perform an actual check to ensure the
-    /// entry's non-existence. It simply raises an error if the entry name is
-    /// not present in the path.
+    /// Resolves the parent of a path that must include a final filename.
+    /// Does not check whether the final entry already exists.
     pub fn resolve_nonexistent<'a>(&self, path: &'a Path) -> VfsResult<(Location, &'a str)> {
-        let (dir, name) = self.resolve_inner(path, &mut 0, None)?;
-        if let Some(name) = name {
-            Ok((dir, name))
-        } else {
-            Err(VfsError::InvalidInput)
-        }
+        let (dir, name) = self.resolve_parent_components(
+            path,
+            LookupScope::ProcessRoot,
+            &mut 0,
+            &mut SearchObserver::default(),
+        )?;
+        Ok((dir, name.ok_or(VfsError::InvalidInput)?))
     }
 
     /// Retrieves metadata for the file.

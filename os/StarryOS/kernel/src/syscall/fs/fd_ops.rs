@@ -632,49 +632,31 @@ pub fn sys_openat2(
     let result = with_fs(dirfd, |fs| {
         let path_ref = axfs_ng_vfs::path::Path::new(&path);
         let must_be_dir = path_ref.has_trailing_slash();
-        let dot_only = path_ref
-            .components()
-            .all(|component| matches!(component, axfs_ng_vfs::path::Component::CurDir));
-
-        // A path made only of `.` components names the already-open dirfd.
-        // Resolving it directly avoids manufacturing a lookup through the
-        // dirfd's parent, which may be intentionally inaccessible. Preserve
-        // O_CREAT|O_EXCL's EEXIST precedence for this existing final entry.
-        if dot_only {
-            if uflags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL) {
-                return Err(StarryError::AlreadyExists);
-            }
-            let (location, _) =
-                fs.resolve_with_search_checked(axfs_ng_vfs::path::Path::new(&path), |directory| {
-                    fs.check_search_path(directory, fs.permission_boundary(), &mutation_cred)
-                })?;
-            options.no_follow(true);
-            return Ok(options.open_loc_with_credentials(location, &mutation_cred)?);
-        }
         let (parent, name) = fs
             .resolve_parent_beneath_no_symlinks_checked(path.as_ref(), |directory| {
                 fs.check_search_path(directory, fs.permission_boundary(), &mutation_cred)
             })?;
+        options.no_follow(true);
         match parent.lookup_no_follow(name.as_ref()) {
-            Ok(location) if location.node_type() == NodeType::Symlink => {
-                return Err(StarryError::FilesystemLoop);
-            }
             Ok(location) => {
-                if must_be_dir && !location.is_dir() {
-                    return Err(StarryError::NotADirectory);
+                if uflags & (O_CREAT | O_EXCL | O_PATH) == (O_CREAT | O_EXCL) {
+                    return Err(StarryError::AlreadyExists);
                 }
-            }
-            Err(VfsError::NotFound) => {
-                // A trailing slash requires a directory and must not create a
-                // regular file while preparing the final lookup.
+                if location.node_type() == NodeType::Symlink
+                    && (must_be_dir
+                        || uflags & (O_PATH | O_NOFOLLOW) != (O_PATH | O_NOFOLLOW))
+                {
+                    return Err(StarryError::FilesystemLoop);
+                }
                 if must_be_dir {
-                    options.create(false).create_new(false);
+                    location.check_is_dir()?;
                 }
+                return Ok(options.open_loc_with_credentials(location, &mutation_cred)?);
             }
+            Err(VfsError::NotFound) if !must_be_dir => {}
             Err(error) => return Err(error.into()),
         }
         let fs = fs.with_current_dir(parent)?;
-        options.no_follow(true);
         Ok(options.open_with_credentials(&fs, name.as_ref(), &mutation_cred)?)
     })?;
     let mount_table_namespace = mount_table_namespace(current, &result);

@@ -1,4 +1,4 @@
-use alloc::sync::Arc;
+use alloc::{borrow::Cow, sync::Arc};
 
 use axfs_ng_vfs::{
     Location, MountFlags, MutationCredentials, NodeFlags, NodePermission, NodeType, VfsError,
@@ -336,139 +336,62 @@ impl OpenOptions {
             return Err(VfsError::InvalidInput);
         }
 
-        // Empty pathname → NotFound. man "ENOENT — O_CREAT is not set and
-        // the named file does not exist." resolve_parent("") would otherwise
-        // return cwd itself which lets open() succeed — wrong per POSIX.
-        // openat() does not accept AT_EMPTY_PATH; only specific *at calls do.
-        // Fixes bug-openat-empty-path-no-enoent.
-        if path.as_ref().as_str().is_empty() {
-            return Err(VfsError::NotFound);
-        }
+        let mut context = Cow::Borrowed(context);
+        let mut path = Cow::Borrowed(path.as_ref());
+        let mut followed = 0;
+        let mut must_be_dir = false;
+        loop {
+            must_be_dir |= path.has_trailing_slash() || FsContext::ends_in_dot(&path);
+            let boundary = context.permission_boundary();
+            let (parent, name, searched) =
+                context.resolve_open_parent(&path, &mut followed, |directory| {
+                    context.check_search_path(directory, boundary, credentials)
+                })?;
+            context.check_search_trace(&searched, boundary, credentials)?;
 
-        // Trailing-slash check: man — paths with trailing '/' must refer to
-        // a directory. Components::parse_forward strips the empty trailing
-        // component, so we use Path::has_trailing_slash() to recover the
-        // signal. Captured early; the post-resolution check below enforces
-        // it. Fixes bug-open-trailing-slash.
-        let must_be_dir = path.as_ref().has_trailing_slash();
-
-        let (loc, newly_created) =
-            match context.resolve_parent_with_search_checked(path.as_ref(), |directory| {
-                context.check_search_path(directory, context.permission_boundary(), credentials)
-            }) {
-                Ok((parent, name, searched)) => {
-                    context.check_search_trace(
-                        &searched,
-                        context.permission_boundary(),
-                        credentials,
-                    )?;
-                    // If the path ends with '/', Linux never creates regular
-                    // files via O_CREAT here — the path explicitly requests a
-                    // directory, and open() cannot create directories. Suppress
-                    // create flags BEFORE open_file to avoid creating an inode
-                    // that the post-check would then reject (codex P1: original
-                    // ordering left a stale file on disk for failing calls).
-                    let existing = match parent.lookup_no_follow(&name) {
-                        Ok(_) => true,
-                        Err(VfsError::NotFound) => false,
-                        Err(error) => return Err(error),
-                    };
-                    // A trailing slash prevents creation of a missing regular
-                    // file, but an existing directory must still see the
-                    // original O_CREAT flag so _open() returns EISDIR.
-                    let effective_create = self.create && (!must_be_dir || existing);
-                    let effective_create_new = self.create_new && (!must_be_dir || existing);
-                    if (effective_create || effective_create_new) && !existing {
-                        context.check_mutation_parent_with_search(
-                            &parent,
-                            &searched,
-                            credentials,
-                        )?;
-                    }
-                    let (mut loc, newly_created) = parent.open_file_with_status(
-                        &name,
-                        &axfs_ng_vfs::OpenOptions {
-                            create: effective_create,
-                            create_new: effective_create_new,
-                            node_type: self.node_type,
-                            permission: NodePermission::from_bits_truncate(self.mode as _),
-                            user: self.user,
-                        },
-                    )?;
-                    if !self.no_follow {
-                        // Save the symlink-target path before resolving, so we can
-                        // recurse into create-at-target if the target is dangling.
-                        let was_symlink = loc.node_type() == NodeType::Symlink;
-                        let symlink_target = if was_symlink && self.create {
-                            loc.read_link().ok()
-                        } else {
-                            None
-                        };
-                        let parent_for_resolve = parent.clone();
-                        match context
-                            .with_current_dir(parent_for_resolve)?
-                            .try_resolve_symlink_checked(loc, &mut 0, |directory| {
-                                context.check_search_path(
-                                    directory,
-                                    context.permission_boundary(),
-                                    credentials,
-                                )
-                            }) {
-                            Ok(resolved) => loc = resolved,
-                            Err(VfsError::NotFound) if self.create && symlink_target.is_some() => {
-                                // O_CREAT on a dangling symlink: man — Linux follows
-                                // the symlink and creates the target file (provided
-                                // its parent directory exists). Recurse with the
-                                // symlink target as the new path.
-                                // Fixes bug-open-creat-dangling-no-create.
-                                let target = symlink_target.unwrap();
-                                return self.open_with_credentials(
-                                    &context.with_current_dir(parent)?,
-                                    &target,
-                                    credentials,
-                                );
-                            }
-                            Err(e) => return Err(e),
-                        }
-                    } else if loc.node_type() == NodeType::Symlink && !self.path {
-                        // O_NOFOLLOW + basename is a symlink + not O_PATH:
-                        // man "If the trailing component (i.e., basename) of
-                        // pathname is a symbolic link, then the open fails,
-                        // with the error ELOOP."
-                        //
-                        // Precedence: a trailing slash on the original path
-                        // forces the resolved entry to be a directory; a
-                        // symlink itself is not a directory, so ENOTDIR
-                        // takes priority over ELOOP (Linux behavior verified
-                        // via host gcc: `open("/tmp/sym/", O_NOFOLLOW)` →
-                        // ENOTDIR, not ELOOP). Without this check, starry
-                        // returns ELOOP and diverges from Linux.
-                        if must_be_dir {
-                            return Err(VfsError::NotADirectory);
-                        }
-                        // Fixes bug-open-nofollow-sym.
-                        return Err(VfsError::FilesystemLoop);
-                    }
-                    (loc, newly_created)
+            let Some(name) = name else {
+                if self.create_new {
+                    return Err(VfsError::AlreadyExists);
                 }
-                Err(VfsError::InvalidInput) => {
-                    // `resolve_parent()` has no parent to return for either `/` or
-                    // a relative `.` whose current directory is a detached mount
-                    // root. Resolve the path itself so openat(dirfd, ".") keeps
-                    // the supplied directory instead of falling back to `/`.
-                    (context.resolve(path.as_ref())?, false)
-                }
-                Err(err) => return Err(err),
+                return self._open(parent, credentials, false);
             };
 
-        // Trailing-slash post-check: if the original pathname ended with '/'
-        // (other than the root itself), the resolved location MUST be a
-        // directory; otherwise return NotADirectory.
-        if must_be_dir && !loc.is_dir() {
-            return Err(VfsError::NotADirectory);
+            let existing = match parent.lookup_no_follow(name) {
+                Ok(_) => true,
+                Err(VfsError::NotFound) => false,
+                Err(error) => return Err(error),
+            };
+            // A path that requires a directory cannot create a regular inode.
+            let create = self.create && (!must_be_dir || existing);
+            let create_new = self.create_new && (!must_be_dir || existing);
+            if (create || create_new) && !existing {
+                context.check_mutation_parent_with_search(&parent, &searched, credentials)?;
+            }
+            let (location, newly_created) = parent.open_file_with_status(
+                name,
+                &axfs_ng_vfs::OpenOptions {
+                    create,
+                    create_new,
+                    node_type: self.node_type,
+                    permission: NodePermission::from_bits_truncate(self.mode as _),
+                    user: self.user,
+                },
+            )?;
+            if location.node_type() == NodeType::Symlink {
+                if !self.no_follow || must_be_dir {
+                    path = Cow::Owned(FsContext::read_symlink_target(&location, &mut followed)?);
+                    context = Cow::Owned(context.with_current_dir(parent)?);
+                    continue;
+                }
+                if !self.path {
+                    return Err(VfsError::FilesystemLoop);
+                }
+            }
+            if must_be_dir {
+                location.check_is_dir()?;
+            }
+            return self._open(location, credentials, newly_created);
         }
-
-        self._open(loc, credentials, newly_created)
     }
 
     fn check_open_access(
