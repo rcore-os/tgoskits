@@ -1974,7 +1974,8 @@ mod tests {
             Ok(0)
         }
 
-        fn lookup(&self, name: &str) -> VfsResult<DirEntry> {
+        fn lookup(&self, name: axfs_ng_vfs::path::ValidatedName<'_>) -> VfsResult<DirEntry> {
+            let name = name.as_str();
             match name {
                 "." => self.this.upgrade().ok_or(VfsError::NotFound),
                 ".." => self.this.upgrade().ok_or(VfsError::NotFound),

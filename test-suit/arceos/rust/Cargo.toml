@@ -85,7 +85,6 @@ lockdep-baseline = ["ax-std", "dep:axfs-ng-vfs", "ax-std/alloc"]
 lockdep-detect = [
     "ax-std",
     "dep:axfs-ng-vfs",
-    "axfs-ng-vfs/lockdep",
     "ax-std/alloc",
     "ax-std/lockdep",
 ]

@@ -11,7 +11,8 @@ use core::{
     time::Duration,
 };
 
-use ax_runtime as _;
+#[path = "support/host_spin.rs"]
+mod host_spin;
 
 extern crate alloc;
 
@@ -504,7 +505,8 @@ fn axfs_ng_vfs_dir_node_cache_and_mutation_rules_hold() {
             Ok(emitted)
         }
 
-        fn lookup(&self, name: &str) -> VfsResult<DirEntry> {
+        fn lookup(&self, name: axfs_ng_vfs::path::ValidatedName<'_>) -> VfsResult<DirEntry> {
+            let name = name.as_str();
             self.lookup_count.fetch_add(1, Ordering::AcqRel);
             self.children
                 .lock()
@@ -885,7 +887,8 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
             Ok(emitted)
         }
 
-        fn lookup(&self, name: &str) -> VfsResult<DirEntry> {
+        fn lookup(&self, name: axfs_ng_vfs::path::ValidatedName<'_>) -> VfsResult<DirEntry> {
+            let name = name.as_str();
             self.children
                 .lock()
                 .iter()
@@ -1360,7 +1363,11 @@ impl axfs_ng_vfs::DirNodeOps for MoreTestDir {
         Ok(emitted)
     }
 
-    fn lookup(&self, name: &str) -> axfs_ng_vfs::VfsResult<axfs_ng_vfs::DirEntry> {
+    fn lookup(
+        &self,
+        name: axfs_ng_vfs::path::ValidatedName<'_>,
+    ) -> axfs_ng_vfs::VfsResult<axfs_ng_vfs::DirEntry> {
+        let name = name.as_str();
         self.children
             .lock()
             .iter()

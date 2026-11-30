@@ -740,7 +740,8 @@ impl DirNodeOps for MemoryNode {
         Ok(count)
     }
 
-    fn lookup(&self, name: &str) -> VfsResult<DirEntry> {
+    fn lookup(&self, name: axfs_ng_vfs::path::ValidatedName<'_>) -> VfsResult<DirEntry> {
+        let name = name.as_str();
         let dir = self.inode.as_dir()?;
         let entries = dir.entries.lock_irqsave();
 
@@ -913,7 +914,7 @@ impl DirNodeOps for MemoryNode {
         }
         let dst_node = dst_dir.downcast::<Self>()?;
         if let Ok(entry) = dst_dir.lookup(dst_name) {
-            let src_entry = self.lookup(src_name)?;
+            let src_entry = self.lookup(axfs_ng_vfs::path::ValidatedName::parse(src_name)?)?;
             if options.no_replace() {
                 return Err(VfsError::AlreadyExists);
             }

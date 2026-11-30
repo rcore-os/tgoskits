@@ -217,7 +217,8 @@ impl<O: SimpleDirOps> DirNodeOps for SimpleDir<O> {
         Ok(count)
     }
 
-    fn lookup(&self, name: &str) -> VfsResult<DirEntry> {
+    fn lookup(&self, name: axfs_ng_vfs::path::ValidatedName<'_>) -> VfsResult<DirEntry> {
+        let name = name.as_str();
         let ops = self.ops.lookup_child(name)?;
         let reference = Reference::new(self.this.upgrade(), name.to_owned());
         Ok(match ops {

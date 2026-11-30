@@ -1,7 +1,8 @@
 #![no_std]
 extern crate alloc;
-#[cfg(all(test, not(target_os = "none")))]
-extern crate ax_runtime as _;
+#[cfg(test)]
+#[path = "../tests/support/host_spin.rs"]
+mod host_spin;
 #[cfg(test)]
 extern crate std;
 

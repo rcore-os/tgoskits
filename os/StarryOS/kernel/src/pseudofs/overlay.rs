@@ -651,7 +651,8 @@ impl DirNodeOps for OverlayDir {
     /// Unlike read_dir, lookup must explicitly distinguish upper whiteout from
     /// upper missing so path lookup cannot re-expose lower files hidden by
     /// unlink or opaque directory semantics.
-    fn lookup(&self, name: &str) -> VfsResult<DirEntry> {
+    fn lookup(&self, name: axfs_ng_vfs::path::ValidatedName<'_>) -> VfsResult<DirEntry> {
+        let name = name.as_str();
         match self.lookup_upper_child(name)? {
             UpperLookup::Present(upper) => self.build_entry(name, Some(upper), None),
             UpperLookup::Whiteout => Err(VfsError::NotFound),
@@ -748,7 +749,7 @@ impl DirNodeOps for OverlayDir {
         }
         let dst = dst_dir.downcast::<Self>()?;
         if options.no_replace() {
-            match dst.lookup(dst_name) {
+            match dst.lookup(axfs_ng_vfs::path::ValidatedName::parse(dst_name)?) {
                 Ok(_) => return Err(VfsError::AlreadyExists),
                 Err(VfsError::NotFound) => {}
                 Err(error) => return Err(error),
@@ -924,10 +925,6 @@ impl FileNodeOps for OverlayFile {
             .entry()
             .as_file()?
             .map_extents(offset, len, target, extent_limit)
-    }
-
-    fn ioctl(&self, cmd: u32, arg: usize) -> VfsResult<usize> {
-        self.current()?.ioctl(cmd, arg)
     }
 }
 

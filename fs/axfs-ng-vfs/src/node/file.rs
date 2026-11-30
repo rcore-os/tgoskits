@@ -99,11 +99,6 @@ pub trait FileNodeOps: NodeOps + Pollable {
     ) -> VfsResult<FileExtentMap> {
         Err(VfsError::OperationNotSupported)
     }
-
-    /// Manipulates the underlying device parameters of special files.
-    fn ioctl(&self, _cmd: u32, _arg: usize) -> VfsResult<usize> {
-        Err(VfsError::NotATty)
-    }
 }
 
 #[derive(Clone)]

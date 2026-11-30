@@ -144,7 +144,8 @@ impl DirNodeOps for FatDirNode {
         Ok(count as usize)
     }
 
-    fn lookup(&self, name: &str) -> VfsResult<DirEntry> {
+    fn lookup(&self, name: axfs_ng_vfs::path::ValidatedName<'_>) -> VfsResult<DirEntry> {
+        let name = name.as_str();
         let mut fs = self.fs.lock();
         let dir = self.inner.borrow(&fs);
         dir.iter()

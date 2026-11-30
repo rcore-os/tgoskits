@@ -251,7 +251,8 @@ impl DirNodeOps for CgroupDir {
         Ok(count)
     }
 
-    fn lookup(&self, name: &str) -> VfsResult<DirEntry> {
+    fn lookup(&self, name: axfs_ng_vfs::path::ValidatedName<'_>) -> VfsResult<DirEntry> {
+        let name = name.as_str();
         if let Some(kind) = CgroupFileKind::from_name(name) {
             return self.file_entry(kind);
         }

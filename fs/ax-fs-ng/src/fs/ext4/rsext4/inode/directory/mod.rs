@@ -95,7 +95,8 @@ impl DirNodeOps for Inode {
         Ok(core_to_vfs_directory_cursor(cursor, None))
     }
 
-    fn lookup(&self, name: &str) -> VfsResult<DirEntry> {
+    fn lookup(&self, name: axfs_ng_vfs::path::ValidatedName<'_>) -> VfsResult<DirEntry> {
+        let name = name.as_str();
         if name == "." {
             return self
                 .this

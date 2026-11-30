@@ -10,7 +10,7 @@ use core::{
 use super::{DirEntry, FileExtentMap, FileExtentTarget};
 use crate::{
     Mountpoint, NodeOps, NodePermission, NodeType, RawSpinLock, VfsError, VfsResult,
-    path::{DOT, DOTDOT, verify_entry_name},
+    path::{DOT, DOTDOT, ValidatedName},
 };
 
 mod cache;
@@ -206,7 +206,7 @@ pub trait DirNodeOps: NodeOps {
     }
 
     /// Lookups a directory entry by name.
-    fn lookup(&self, name: &str) -> VfsResult<DirEntry>;
+    fn lookup(&self, name: ValidatedName<'_>) -> VfsResult<DirEntry>;
 
     /// Returns whether directory entries can be cached.
     ///
@@ -380,8 +380,7 @@ impl DirNode {
 
     /// Looks up a directory entry by name.
     pub fn lookup(&self, name: &str) -> VfsResult<DirEntry> {
-        verify_entry_name(name)?;
-        self.lookup_and_cache(name)
+        self.lookup_and_cache(ValidatedName::parse(name)?)
     }
 
     pub fn read_dir(
@@ -409,7 +408,7 @@ impl DirNode {
 
     /// Creates a link to a node.
     pub fn link(&self, name: &str, node: &DirEntry) -> VfsResult<DirEntry> {
-        verify_entry_name(name)?;
+        ValidatedName::parse(name)?;
 
         self.ops
             .link(name, node)
@@ -427,7 +426,7 @@ impl DirNode {
 
     /// Unlinks a directory entry by name.
     pub fn unlink(&self, name: &str, is_dir: bool) -> VfsResult<()> {
-        verify_entry_name(name)?;
+        ValidatedName::parse(name)?;
 
         let entry = self.lookup(name)?;
         match (entry.is_dir(), is_dir) {
@@ -477,7 +476,7 @@ impl DirNode {
         uid: u32,
         gid: u32,
     ) -> VfsResult<DirEntry> {
-        verify_entry_name(name)?;
+        ValidatedName::parse(name)?;
         self.create_entry(name, node_type, permission, uid, gid)
     }
 
@@ -490,7 +489,7 @@ impl DirNode {
         uid: u32,
         gid: u32,
     ) -> VfsResult<DirEntry> {
-        verify_entry_name(name)?;
+        ValidatedName::parse(name)?;
         let entry = self
             .ops
             .create_symlink(name, target, permission, uid, gid)
@@ -515,11 +514,13 @@ impl DirNode {
 
     fn update_cache_after_rename(
         &self,
-        src_name: &str,
+        source_name: ValidatedName<'_>,
         dst_dir: &Self,
-        dst_name: &str,
+        target_name: ValidatedName<'_>,
         options: RenameOptions,
     ) {
+        let src_name = source_name.as_str();
+        let dst_name = target_name.as_str();
         let (source_entry, target_entry) = if core::ptr::eq(self, dst_dir)
             && self.ops.is_cacheable_child(src_name)
             && self.ops.is_cacheable_child(dst_name)
@@ -536,14 +537,14 @@ impl DirNode {
         if options.exchange() {
             if let Some(source) = source_entry
                 && dst_dir.ops.is_cacheable_child(dst_name)
-                && let Ok(fresh_target) = dst_dir.ops.lookup(dst_name)
+                && let Ok(fresh_target) = dst_dir.ops.lookup(target_name)
             {
                 Self::transfer_cached_state(source, &fresh_target);
                 dst_dir.insert_cache(dst_name.to_owned(), fresh_target);
             }
             if let Some(target) = target_entry
                 && self.ops.is_cacheable_child(src_name)
-                && let Ok(fresh_source) = self.ops.lookup(src_name)
+                && let Ok(fresh_source) = self.ops.lookup(source_name)
             {
                 Self::transfer_cached_state(target, &fresh_source);
                 self.insert_cache(src_name.to_owned(), fresh_source);
@@ -554,7 +555,7 @@ impl DirNode {
         Self::forget_removed_entry(target_entry);
         if let Some(source) = source_entry
             && dst_dir.ops.is_cacheable_child(dst_name)
-            && let Ok(fresh_destination) = dst_dir.ops.lookup(dst_name)
+            && let Ok(fresh_destination) = dst_dir.ops.lookup(target_name)
         {
             Self::transfer_cached_state(source, &fresh_destination);
             dst_dir.insert_cache(dst_name.to_owned(), fresh_destination);
@@ -574,11 +575,11 @@ impl DirNode {
         dst_name: &str,
         options: RenameOptions,
     ) -> VfsResult<()> {
-        verify_entry_name(src_name)?;
-        verify_entry_name(dst_name)?;
+        let source = ValidatedName::parse(src_name)?;
+        let target = ValidatedName::parse(dst_name)?;
 
-        let src = self.lookup(src_name)?;
-        let destination = match dst_dir.lookup(dst_name) {
+        let src = self.lookup_and_cache(source)?;
+        let destination = match dst_dir.lookup_and_cache(target) {
             Ok(destination) => Some(destination),
             Err(VfsError::NotFound) => None,
             Err(error) => return Err(error),
@@ -619,7 +620,7 @@ impl DirNode {
                 self.invalidate_missing_entries();
                 dst_dir.invalidate_missing_entries();
             })
-            .inspect(|_| self.update_cache_after_rename(src_name, dst_dir, dst_name, options))
+            .inspect(|_| self.update_cache_after_rename(source, dst_dir, target, options))
     }
 
     /// Opens (or creates) a file in the directory.
@@ -634,9 +635,9 @@ impl DirNode {
         name: &str,
         options: &OpenOptions,
     ) -> VfsResult<(DirEntry, bool)> {
-        verify_entry_name(name)?;
+        let validated = ValidatedName::parse(name)?;
 
-        match self.lookup(name) {
+        match self.lookup_and_cache(validated) {
             Ok(val) => {
                 if options.create_new {
                     return Err(VfsError::AlreadyExists);
@@ -649,7 +650,9 @@ impl DirNode {
         let (uid, gid) = options.user.unwrap_or((0, 0));
         let entry = match self.create_entry(name, options.node_type, options.permission, uid, gid) {
             Ok(entry) => (entry, true),
-            Err(VfsError::AlreadyExists) if !options.create_new => (self.lookup(name)?, false),
+            Err(VfsError::AlreadyExists) if !options.create_new => {
+                (self.lookup_and_cache(validated)?, false)
+            }
             Err(err) => return Err(err),
         };
         Ok(entry)

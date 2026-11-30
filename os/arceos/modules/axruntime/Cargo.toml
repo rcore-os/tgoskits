@@ -37,7 +37,7 @@ smp = ["ax-hal/smp", "ax-task/smp", "wake-ipi"]
 # Enable userspace support without kernel TLS, including when `tls` is enabled.
 # User-space TLS remains available through the userspace context APIs.
 uspace = ["paging", "ax-hal/uspace"]
-lockdep = ["ax-task/lockdep", "ax-fs-ng?/lockdep"]
+lockdep = ["ax-task/lockdep"]
 vmap-task-stack = ["ipi", "paging"]
 # Request kernel TLS; `uspace` takes precedence and disables kernel TLS.
 tls = ["ax-hal/tls"]

@@ -355,7 +355,8 @@ impl DirNodeOps for TestDir {
         Ok(0)
     }
 
-    fn lookup(&self, name: &str) -> VfsResult<DirEntry> {
+    fn lookup(&self, name: axfs_ng_vfs::path::ValidatedName<'_>) -> VfsResult<DirEntry> {
+        let name = name.as_str();
         if name == "new" && !self.renamed.load(Ordering::Acquire) {
             return Err(VfsError::NotFound);
         }

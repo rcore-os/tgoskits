@@ -23,7 +23,7 @@ use crate::{
     MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType, OpenOptions, RawSpinLock,
     RawSpinLockGuard, Reference, ReferenceKey, RenameOptions, TypeMap, VfsError, VfsResult,
     WeakDirEntry, XattrSetMode,
-    path::{DOT, DOTDOT, PathBuf, verify_entry_name},
+    path::{DOT, DOTDOT, PathBuf, ValidatedName},
 };
 
 mod propagation;
@@ -192,7 +192,8 @@ impl DirNodeOps for SyntheticMountDir {
         Ok(count)
     }
 
-    fn lookup(&self, name: &str) -> VfsResult<DirEntry> {
+    fn lookup(&self, name: ValidatedName<'_>) -> VfsResult<DirEntry> {
+        let name = name.as_str();
         match name {
             DOT => self.this.upgrade().ok_or(VfsError::NotFound),
             DOTDOT => Ok(self.parent.clone()),
@@ -872,8 +873,6 @@ impl Location {
 
     pub fn read_link(&self) -> VfsResult<String>;
 
-    pub fn ioctl(&self, cmd: u32, arg: usize) -> VfsResult<usize>;
-
     pub fn flags(&self) -> NodeFlags;
 
     pub fn user_data(&self) -> RawSpinLockGuard<'_, TypeMap>;
@@ -1120,7 +1119,7 @@ impl Location {
         uid: u32,
         gid: u32,
     ) -> VfsResult<Self> {
-        verify_entry_name(name)?;
+        ValidatedName::parse(name)?;
         if !self.is_readonly() {
             return Err(VfsError::InvalidInput);
         }
@@ -1553,7 +1552,7 @@ mod tests {
         ) -> VfsResult<usize> {
             Ok(0)
         }
-        fn lookup(&self, _name: &str) -> VfsResult<DirEntry> {
+        fn lookup(&self, _name: ValidatedName<'_>) -> VfsResult<DirEntry> {
             Err(VfsError::NotFound)
         }
         fn create(
@@ -1628,7 +1627,7 @@ mod tests {
             Ok(0)
         }
 
-        fn lookup(&self, _name: &str) -> VfsResult<DirEntry> {
+        fn lookup(&self, _name: ValidatedName<'_>) -> VfsResult<DirEntry> {
             Err(VfsError::NotFound)
         }
 
@@ -1708,7 +1707,7 @@ mod tests {
             Ok(0)
         }
 
-        fn lookup(&self, _name: &str) -> VfsResult<DirEntry> {
+        fn lookup(&self, _name: ValidatedName<'_>) -> VfsResult<DirEntry> {
             Err(VfsError::NotFound)
         }
 

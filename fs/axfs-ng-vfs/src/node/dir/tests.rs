@@ -263,7 +263,8 @@ impl DirNodeOps for ScriptedDirectory {
         }
     }
 
-    fn lookup(&self, name: &str) -> VfsResult<DirEntry> {
+    fn lookup(&self, name: crate::path::ValidatedName<'_>) -> VfsResult<DirEntry> {
+        let name = name.as_str();
         self.lookups.fetch_add(1, Ordering::Relaxed);
         let result = self
             .entries
