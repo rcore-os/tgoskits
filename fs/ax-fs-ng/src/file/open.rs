@@ -277,20 +277,18 @@ impl OpenOptions {
                 None
             };
             // TODO(mivik): is this correct?
-            let non_cacheable_type =
-                device || matches!(node_type, NodeType::Fifo | NodeType::Socket);
-
-            let direct = non_cacheable_type
-                || self.path
-                || self.direct
-                || loc.flags().contains(NodeFlags::NON_CACHEABLE);
-            let backend =
-                if !self.path && (!direct || loc.flags().contains(NodeFlags::ALWAYS_CACHE)) {
-                    FileBackend::new_cached(loc)?
-                } else {
-                    FileBackend::new_direct(loc)
-                };
-            if self.truncate && !self.path && !device {
+            let regular = node_type == NodeType::RegularFile;
+            let node_flags = loc.flags();
+            let cache = regular
+                && !self.path
+                && (node_flags.contains(NodeFlags::ALWAYS_CACHE)
+                    || (!self.direct && !node_flags.contains(NodeFlags::NON_CACHEABLE)));
+            let backend = if cache {
+                FileBackend::new_cached(loc)?
+            } else {
+                FileBackend::new_direct(loc)
+            };
+            if self.truncate && !self.path && node_type == NodeType::RegularFile {
                 backend.set_len(0)?;
             }
             let mut file = File::new(backend, flags);

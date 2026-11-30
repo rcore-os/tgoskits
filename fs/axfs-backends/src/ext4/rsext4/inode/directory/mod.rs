@@ -336,7 +336,7 @@ impl Inode {
                     NodeType::Symlink => DirEntry::new_symlink(node, reference),
                     NodeType::RegularFile => DirEntry::new_file(FileNode::new(node), reference),
                     special => DirEntry::new_special(
-                        FileNode::new(node),
+                        node,
                         special
                             .try_into()
                             .map_err(|_| VfsError::FilesystemCorrupted)?,

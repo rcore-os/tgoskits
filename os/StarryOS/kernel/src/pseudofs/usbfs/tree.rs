@@ -1,7 +1,7 @@
 use alloc::{borrow::Cow, boxed::Box, sync::Arc, vec::Vec};
 use core::any::Any;
 
-use axfs_ng_vfs::{NodeFlags, NodeType, VfsError, VfsResult};
+use axfs_ng_vfs::{NodeFlags, SpecialNodeKind, VfsError, VfsResult};
 
 use super::{
     descriptor::{
@@ -13,7 +13,7 @@ use super::{
 };
 use crate::{
     mm::VmMutPtr,
-    pseudofs::{Device, DeviceOps, NodeOpsMux, SimpleDir, SimpleDirOps, SimpleFs},
+    pseudofs::{DeviceNode, DeviceOps, NodeOpsMux, SimpleDir, SimpleDirOps, SimpleFs},
 };
 
 pub(super) struct UsbRootDir {
@@ -89,9 +89,9 @@ impl SimpleDirOps for UsbBusDir {
             .device_snapshot_with_generation(self.bus_num, device_num)
             .ok_or(VfsError::NotFound)?;
 
-        Ok(NodeOpsMux::File(Device::new(
+        Ok(DeviceNode::new(
             self.fs.clone(),
-            NodeType::CharacterDevice,
+            SpecialNodeKind::CharacterDevice,
             usb_device_id(self.bus_num, device_num),
             Arc::new(UsbDeviceOps {
                 manager: self.manager.clone(),
@@ -99,7 +99,8 @@ impl SimpleDirOps for UsbBusDir {
                 device_num,
                 generation,
             }),
-        )))
+        )
+        .into_ops())
     }
 }
 

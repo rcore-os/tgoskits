@@ -1,14 +1,11 @@
 use alloc::sync::Arc;
 use core::any::Any;
 
-use axfs_ng_vfs::{
-    DeviceId, FileNodeOps, FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps,
-    NodePermission, NodeType, RawSpinLock, TypeMap, VfsError, VfsResult,
-};
+use axfs_ng_vfs::{NodeFlags, VfsError, VfsResult};
 use axpoll::{IoEvents, Pollable};
-use inherit_methods_macro::inherit_methods;
+mod node;
 
-use super::{SimpleFs, SimpleFsNode};
+pub use node::DeviceNode;
 
 /// How a driver supplies an open file description for a special inode.
 pub enum DeviceOpenAction {
@@ -85,92 +82,6 @@ pub trait DeviceOps: Send + Sync {
 
     /// Called when the last file descriptor to this device is closed.
     fn close(&self, _exclusive: bool) {}
-}
-
-/// A device node in the filesystem.
-pub struct Device {
-    node: SimpleFsNode,
-    ops: Arc<dyn DeviceOps>,
-    inode_data: RawSpinLock<TypeMap>,
-}
-
-impl Device {
-    /// Creates a new device.
-    pub fn new(
-        fs: Arc<SimpleFs>,
-        node_type: NodeType,
-        device_id: DeviceId,
-        ops: Arc<dyn DeviceOps>,
-    ) -> Arc<Self> {
-        let node = SimpleFsNode::new(fs, node_type, NodePermission::default());
-        node.set_device_id(device_id);
-        let mut inode_data = TypeMap::new();
-        inode_data.insert(crate::device::ScopedDriver(ops.clone()));
-        Arc::new(Self {
-            node,
-            ops,
-            inode_data: RawSpinLock::new(inode_data),
-        })
-    }
-
-    /// Updates the device ID.
-    pub fn set_device_id(&self, device_id: DeviceId) {
-        self.node.set_device_id(device_id);
-    }
-}
-
-#[inherit_methods(from = "self.node")]
-impl NodeOps for Device {
-    fn inode(&self) -> u64;
-
-    fn metadata(&self) -> VfsResult<Metadata>;
-
-    fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()>;
-
-    fn filesystem(&self) -> &dyn FilesystemOps;
-
-    fn sync(&self, data_only: bool) -> VfsResult<()> {
-        self.ops.sync(data_only)
-    }
-
-    fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
-        self
-    }
-
-    fn len(&self) -> VfsResult<u64> {
-        self.ops.len()
-    }
-
-    fn flags(&self) -> NodeFlags {
-        self.ops.flags()
-    }
-
-    fn inode_user_data(&self) -> Option<&RawSpinLock<TypeMap>> {
-        Some(&self.inode_data)
-    }
-}
-
-impl FileNodeOps for Device {
-    fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
-        self.ops.read_at(buf, offset)
-    }
-
-    fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
-        self.ops.write_at(buf, offset)
-    }
-
-    fn append(&self, _buf: &[u8]) -> VfsResult<(usize, u64)> {
-        Err(VfsError::NotATty)
-    }
-
-    fn set_len(&self, _len: u64) -> VfsResult<()> {
-        // If can write...
-        if self.write_at(b"", 0).is_ok() {
-            Ok(())
-        } else {
-            Err(VfsError::BadFileDescriptor)
-        }
-    }
 }
 
 impl Pollable for dyn DeviceOps {

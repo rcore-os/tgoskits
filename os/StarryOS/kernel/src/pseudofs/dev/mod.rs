@@ -65,7 +65,7 @@ use core::{
 
 #[cfg(feature = "sg2002")]
 use ax_lazyinit::OnceLock;
-use axfs_ng_vfs::{DeviceId, Filesystem, NodeFlags, NodeType, VfsError, VfsResult};
+use axfs_ng_vfs::{DeviceId, Filesystem, NodeFlags, SpecialNodeKind, VfsError, VfsResult};
 
 use crate::{device::BlockDeviceDriver, sync::Mutex};
 
@@ -75,7 +75,9 @@ pub static ION_DEVICE: OnceLock<Arc<ion::IonDevice>> = OnceLock::new();
 pub use log::bind_dev_log;
 use rand::{Rng, SeedableRng, rngs::ChaCha20Rng};
 
-use crate::pseudofs::{Device, DeviceOps, DirMaker, DirSchema, SimpleDir, SimpleFs, SimpleSymlink};
+use crate::pseudofs::{
+    DeviceNode, DeviceOps, DirMaker, DirSchema, SimpleDir, SimpleFs, SimpleSymlink,
+};
 
 const RANDOM_SEED_STEP: u64 = 0x9e37_79b9_7f4a_7c15;
 
@@ -542,7 +544,7 @@ fn builder(
     for (name, id, driver) in memory_devices {
         root.add(
             name,
-            Device::new(fs.clone(), NodeType::CharacterDevice, id, driver),
+            DeviceNode::new(fs.clone(), SpecialNodeKind::CharacterDevice, id, driver).into_ops(),
         );
     }
     // Root block device node. Its rdev must equal the root filesystem's st_dev
@@ -560,84 +562,90 @@ fn builder(
     {
         root.add(
             root_name.as_ref(),
-            Device::new(
+            DeviceNode::new(
                 fs.clone(),
-                NodeType::BlockDevice,
+                SpecialNodeKind::BlockDevice,
                 DeviceId(root_mount_device),
                 Arc::new(RootBlk),
-            ),
+            )
+            .into_ops(),
         );
     }
     for (name, id, driver) in block_nodes {
         root.add(
             name,
-            Device::new(fs.clone(), NodeType::BlockDevice, id, driver),
+            DeviceNode::new(fs.clone(), SpecialNodeKind::BlockDevice, id, driver).into_ops(),
         );
     }
     if ax_display::has_display() {
         root.add(
             "fb0",
-            Device::new(
+            DeviceNode::new(
                 fs.clone(),
-                NodeType::CharacterDevice,
+                SpecialNodeKind::CharacterDevice,
                 DeviceId::new(29, 0),
                 Arc::new(fb::FrameBuffer::new()),
-            ),
+            )
+            .into_ops(),
         );
     }
 
     root.add(
         "tty",
-        Device::new(
+        DeviceNode::new(
             fs.clone(),
-            NodeType::CharacterDevice,
+            SpecialNodeKind::CharacterDevice,
             DeviceId::new(5, 0),
             Arc::new(tty::CurrentTty),
-        ),
+        )
+        .into_ops(),
     );
     for entry in tty::serial_tty_entries() {
         let number = entry.number();
         let minor = u32::try_from(64 + number).unwrap_or(u32::MAX);
         root.add(
             format!("ttyS{number}"),
-            Device::new(
+            DeviceNode::new(
                 fs.clone(),
-                NodeType::CharacterDevice,
+                SpecialNodeKind::CharacterDevice,
                 DeviceId::new(4, minor),
                 entry.tty(),
-            ),
+            )
+            .into_ops(),
         );
     }
     root.add(
         "console",
-        Device::new(
+        DeviceNode::new(
             fs.clone(),
-            NodeType::CharacterDevice,
+            SpecialNodeKind::CharacterDevice,
             DeviceId::new(5, 1),
             tty::console_device(),
-        ),
+        )
+        .into_ops(),
     );
     root.add_dynamic("ttyUSB0", {
         let fs = fs.clone();
         move || {
-            Device::new(
+            DeviceNode::new(
                 fs.clone(),
-                NodeType::CharacterDevice,
+                SpecialNodeKind::CharacterDevice,
                 DeviceId::new(188, 0),
                 tty::usb_serial_tty(0).expect("ttyUSB0 slot must exist"),
             )
-            .into()
+            .into_ops()
         }
     });
 
     root.add(
         "ptmx",
-        Device::new(
+        DeviceNode::new(
             fs.clone(),
-            NodeType::CharacterDevice,
+            SpecialNodeKind::CharacterDevice,
             DeviceId::new(5, 2),
             Arc::new(tty::Ptmx::Devfs),
-        ),
+        )
+        .into_ops(),
     );
     root.add(
         "pts",
@@ -649,48 +657,59 @@ fn builder(
     #[cfg(feature = "dev-log")]
     root.add(
         "log",
-        crate::pseudofs::SimpleFile::new(fs.clone(), NodeType::Socket, || Ok("")),
+        crate::pseudofs::NodeOpsMux::Special(
+            Arc::new(crate::pseudofs::SimpleFsNode::new(
+                fs.clone(),
+                axfs_ng_vfs::NodeType::Socket,
+                axfs_ng_vfs::NodePermission::default(),
+            )),
+            SpecialNodeKind::Socket,
+        ),
     );
 
     #[cfg(feature = "memtrack")]
     root.add(
         "memtrack",
-        Device::new(
+        DeviceNode::new(
             fs.clone(),
-            NodeType::CharacterDevice,
+            SpecialNodeKind::CharacterDevice,
             DeviceId::new(114, 514),
             Arc::new(memtrack::MemTrack),
-        ),
+        )
+        .into_ops(),
     );
 
     root.add(
         "cpu_dma_latency",
-        Device::new(
+        DeviceNode::new(
             fs.clone(),
-            NodeType::CharacterDevice,
+            SpecialNodeKind::CharacterDevice,
             DeviceId::new(10, 1024),
             Arc::new(CpuDmaLatency),
-        ),
+        )
+        .into_ops(),
     );
     // /dev/kmsg — standard char major 1, minor 11 (LANANA memory-device major,
     // same group as null/zero/random above).
     root.add(
         "kmsg",
-        Device::new(
+        DeviceNode::new(
             fs.clone(),
-            NodeType::CharacterDevice,
+            SpecialNodeKind::CharacterDevice,
             DeviceId::new(1, 11),
             Arc::new(kmsg::Kmsg),
-        ),
+        )
+        .into_ops(),
     );
     root.add(
         "rtc0",
-        Device::new(
+        DeviceNode::new(
             fs.clone(),
-            NodeType::CharacterDevice,
+            SpecialNodeKind::CharacterDevice,
             rtc::RTC0_DEVICE_ID,
             Arc::new(rtc::Rtc),
-        ),
+        )
+        .into_ops(),
     );
 
     axivc::register_devices(&mut root, fs.clone());
@@ -700,21 +719,23 @@ fn builder(
         if let Some(kpu_device) = kpu::KpuDevice::probe().map(Arc::new) {
             root.add(
                 "kpu",
-                Device::new(
+                DeviceNode::new(
                     fs.clone(),
-                    NodeType::CharacterDevice,
+                    SpecialNodeKind::CharacterDevice,
                     kpu::KPU_DEVICE_ID,
                     kpu_device.clone(),
-                ),
+                )
+                .into_ops(),
             );
             root.add(
                 "kpu0",
-                Device::new(
+                DeviceNode::new(
                     fs.clone(),
-                    NodeType::CharacterDevice,
+                    SpecialNodeKind::CharacterDevice,
                     kpu::KPU_DEVICE_ID,
                     kpu_device,
-                ),
+                )
+                .into_ops(),
             );
         }
     }
@@ -726,12 +747,13 @@ fn builder(
     {
         root.add(
             "mpp_service",
-            Device::new(
+            DeviceNode::new(
                 fs.clone(),
-                NodeType::CharacterDevice,
+                SpecialNodeKind::CharacterDevice,
                 mpp_service::MPP_SERVICE_DEVICE_ID,
                 Arc::new(mpp_service::MppService::new()),
-            ),
+            )
+            .into_ops(),
         );
     }
 
@@ -743,12 +765,13 @@ fn builder(
         for name in dmaheap::HEAP_NAMES {
             dma_heap_dir.add(
                 *name,
-                Device::new(
+                DeviceNode::new(
                     fs.clone(),
-                    NodeType::CharacterDevice,
+                    SpecialNodeKind::CharacterDevice,
                     dmaheap::DMA_HEAP_DEVICE_ID,
                     Arc::new(dmaheap::DmaHeap),
-                ),
+                )
+                .into_ops(),
             );
         }
         root.add(
@@ -793,12 +816,13 @@ fn builder(
             } else {
                 dri_dir.add(
                     format!("card{index}"),
-                    Device::new(
+                    DeviceNode::new(
                         fs.clone(),
-                        NodeType::CharacterDevice,
+                        SpecialNodeKind::CharacterDevice,
                         DeviceId::new(226, index),
                         dri_card0.clone(),
-                    ),
+                    )
+                    .into_ops(),
                 );
             }
         }
@@ -812,12 +836,13 @@ fn builder(
             } else {
                 dri_dir.add(
                     format!("renderD{index}"),
-                    Device::new(
+                    DeviceNode::new(
                         fs.clone(),
-                        NodeType::CharacterDevice,
+                        SpecialNodeKind::CharacterDevice,
                         DeviceId::new(226, index),
                         dri_card0,
-                    ),
+                    )
+                    .into_ops(),
                 );
             }
         }
@@ -826,12 +851,13 @@ fn builder(
     #[cfg(feature = "rga")]
     root.add(
         "rga",
-        Device::new(
+        DeviceNode::new(
             fs.clone(),
-            NodeType::CharacterDevice,
+            SpecialNodeKind::CharacterDevice,
             DeviceId::new(252, 16), // CONFIRM ON BOARD: real /dev/rga major/minor
             Arc::new(rga::RgaDevice::new()),
-        ),
+        )
+        .into_ops(),
     );
 
     #[cfg(feature = "rknpu")]
@@ -841,12 +867,13 @@ fn builder(
         // accelerator gate.
         dri_dir.add(
             "card1",
-            Device::new(
+            DeviceNode::new(
                 fs.clone(),
-                NodeType::CharacterDevice,
+                SpecialNodeKind::CharacterDevice,
                 card1::CARD1_SYSTEM_DEVICE_ID,
                 Arc::new(card1::Card1::new()),
-            ),
+            )
+            .into_ops(),
         );
     }
     root.add("dri", SimpleDir::new_maker(fs.clone(), Arc::new(dri_dir)));
@@ -862,54 +889,59 @@ fn builder(
         if let Some(tpu) = tpu::TpuDevice::probe() {
             root.add(
                 "cvi-tpu0",
-                Device::new(
+                DeviceNode::new(
                     fs.clone(),
-                    NodeType::CharacterDevice,
+                    SpecialNodeKind::CharacterDevice,
                     DeviceId::new(240, 0),
                     Arc::new(tpu),
-                ),
+                )
+                .into_ops(),
             );
         }
         let ion_device = Arc::new(ion::IonDevice::new());
         ION_DEVICE.call_once(|| ion_device.clone());
         root.add(
             "ion",
-            Device::new(
+            DeviceNode::new(
                 fs.clone(),
-                NodeType::CharacterDevice,
+                SpecialNodeKind::CharacterDevice,
                 DeviceId::new(10, 56),
                 ion_device,
-            ),
+            )
+            .into_ops(),
         );
         root.add(
             "pinmux",
-            Device::new(
+            DeviceNode::new(
                 fs.clone(),
-                NodeType::CharacterDevice,
+                SpecialNodeKind::CharacterDevice,
                 DeviceId::new(1, 1),
                 Arc::new(pinmux::PinmuxDev),
-            ),
+            )
+            .into_ops(),
         );
         #[cfg(feature = "sg2002-cvi-usb-camera")]
         {
             let jpu = Arc::new(cvi_jpu::CviJpu::new());
             root.add(
                 "cvi-usb-camera0",
-                Device::new(
+                DeviceNode::new(
                     fs.clone(),
-                    NodeType::CharacterDevice,
+                    SpecialNodeKind::CharacterDevice,
                     DeviceId::new(10, 202),
                     Arc::new(cvi_usb_camera::CviCamera::new(jpu.clone())),
-                ),
+                )
+                .into_ops(),
             );
             root.add(
                 "cvi_vc_dec0",
-                Device::new(
+                DeviceNode::new(
                     fs.clone(),
-                    NodeType::CharacterDevice,
+                    SpecialNodeKind::CharacterDevice,
                     DeviceId::new(10, 203),
                     Arc::new(cvi_vdec::CviVdec::new(jpu)),
-                ),
+                )
+                .into_ops(),
             );
         }
     }

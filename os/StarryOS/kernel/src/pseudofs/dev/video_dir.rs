@@ -2,11 +2,11 @@
 
 use alloc::{borrow::Cow, boxed::Box, format, sync::Arc, vec::Vec};
 
-use axfs_ng_vfs::{DeviceId, NodeType, VfsError, VfsResult};
+use axfs_ng_vfs::{DeviceId, SpecialNodeKind, VfsError, VfsResult};
 
 use super::{uvc_camera, video};
 use crate::pseudofs::{
-    Device, DirSchema, NodeOpsMux, SimpleDirOps, SimpleFs, usbfs::UsbDeviceSnapshotInfo,
+    DeviceNode, DirSchema, NodeOpsMux, SimpleDirOps, SimpleFs, usbfs::UsbDeviceSnapshotInfo,
 };
 
 /// Keep the static `/dev` entries stable for nested mounts while resolving
@@ -52,7 +52,7 @@ impl SimpleDirOps for UvcDevRoot {
 
 struct CameraSlot {
     snapshot: UsbDeviceSnapshotInfo,
-    device: Option<Arc<Device>>,
+    device: Option<Arc<DeviceNode>>,
 }
 
 pub(super) struct UvcVideoDir {
@@ -133,20 +133,20 @@ impl SimpleDirOps for UvcVideoDir {
             .and_then(Option::as_mut)
             .ok_or(VfsError::NotFound)?;
         if let Some(device) = &slot.device {
-            return Ok(NodeOpsMux::File(device.clone()));
+            return Ok(device.clone().into_ops());
         }
         let camera = uvc_camera::create_camera_driver(&slot.snapshot).map_err(VfsError::from)?;
         let events = camera.event_source();
         let driver: Arc<ax_sync::Mutex<dyn ax_media::V4L2DriverOps>> =
             Arc::new(ax_sync::Mutex::new(camera));
         let video = ax_media::VideoDevice::new(driver, "uvc");
-        let device = Device::new(
+        let device = DeviceNode::new(
             self.fs.clone(),
-            NodeType::CharacterDevice,
+            SpecialNodeKind::CharacterDevice,
             DeviceId::new(81, index as u32),
             Arc::new(video::V4l2DevNode::from_input(video, events)),
         );
         slot.device = Some(device.clone());
-        Ok(NodeOpsMux::File(device))
+        Ok(device.into_ops())
     }
 }

@@ -10,7 +10,7 @@ pub use file::*;
 pub use fs::*;
 pub use schema::*;
 
-use crate::{DirNodeOps, FileNodeOps, SymlinkOps, WeakDirEntry};
+use crate::{DirNodeOps, FileNodeOps, NodeOps, SpecialNodeKind, SymlinkOps, WeakDirEntry};
 
 /// A callback that builds a `Arc<dyn DirNodeOps>` for a given
 /// `WeakDirEntry`.
@@ -23,6 +23,8 @@ pub enum NodeOpsMux {
     Dir(DirMaker),
     /// A file node.
     File(Arc<dyn FileNodeOps>),
+    /// A non-regular inode whose I/O is selected by the operating system.
+    Special(Arc<dyn NodeOps>, SpecialNodeKind),
     /// A symbolic link.
     Symlink(Arc<dyn SymlinkOps>),
 }

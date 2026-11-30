@@ -638,9 +638,7 @@ impl MemoryNode {
             match node_type {
                 NodeType::Symlink => DirEntry::new_symlink(node, reference),
                 NodeType::RegularFile => DirEntry::new_file(FileNode::new(node), reference),
-                special => {
-                    DirEntry::new_special(FileNode::new(node), special.try_into()?, reference)
-                }
+                special => DirEntry::new_special(node, special.try_into()?, reference),
             }
         })
     }

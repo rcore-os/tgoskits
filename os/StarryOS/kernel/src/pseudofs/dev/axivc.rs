@@ -18,7 +18,7 @@ use ax_memory_addr::PhysAddrRange;
 use ax_runtime::hal::irq::{
     AutoEnable, IrqError, IrqHandle, IrqId, IrqRequest, IrqReturn, ShareMode,
 };
-use axfs_ng_vfs::{DeviceId, NodeFlags, NodeType, VfsError, VfsResult};
+use axfs_ng_vfs::{DeviceId, NodeFlags, SpecialNodeKind, VfsError, VfsResult};
 use axhvc::ivc::{self, IvcGuestPhysAddr};
 use axpoll::{IoEvents, Pollable, SharedRegistrationSink};
 use axpoll_set::PollSet;
@@ -29,7 +29,7 @@ use super::ivc_legacy::{
 };
 use crate::{
     mm::{SharedMapping, VmMutPtr, VmPtr},
-    pseudofs::{Device, DeviceOps, DirSchema, SimpleFs},
+    pseudofs::{DeviceNode, DeviceOps, DirSchema, SimpleFs},
     sync::Mutex,
     task::future::IrqNotify,
 };
@@ -615,42 +615,45 @@ pub(super) fn register_devices(root: &mut DirSchema, fs: Arc<SimpleFs>) {
     registry.register_notify_irq();
     root.add(
         "axivc",
-        Device::new(
+        DeviceNode::new(
             fs.clone(),
-            NodeType::CharacterDevice,
+            SpecialNodeKind::CharacterDevice,
             DeviceId::new(10, AXIVC_MANAGER_MINOR),
             Arc::new(AxivcManager {
                 registry: registry.clone(),
             }),
-        ),
+        )
+        .into_ops(),
     );
 
     for index in 0..MAX_CHANNELS {
         root.add(
             format!("axivc_publisher_{index}"),
-            Device::new(
+            DeviceNode::new(
                 fs.clone(),
-                NodeType::CharacterDevice,
+                SpecialNodeKind::CharacterDevice,
                 DeviceId::new(10, AXIVC_PUBLISHER_MINOR_BASE + index as u32),
                 Arc::new(AxivcChannel {
                     registry: registry.clone(),
                     role: ChannelRole::Publisher,
                     index,
                 }),
-            ),
+            )
+            .into_ops(),
         );
         root.add(
             format!("axivc_subscriber_{index}"),
-            Device::new(
+            DeviceNode::new(
                 fs.clone(),
-                NodeType::CharacterDevice,
+                SpecialNodeKind::CharacterDevice,
                 DeviceId::new(10, AXIVC_SUBSCRIBER_MINOR_BASE + index as u32),
                 Arc::new(AxivcChannel {
                     registry: registry.clone(),
                     role: ChannelRole::Subscriber,
                     index,
                 }),
-            ),
+            )
+            .into_ops(),
         );
     }
 }

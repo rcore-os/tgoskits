@@ -27,7 +27,9 @@ fn leaf_entry(
 
     match kind {
         NodeType::RegularFile => DirEntry::new_file(file, reference),
-        special => DirEntry::new_special(file, special.try_into().unwrap(), reference),
+        special => {
+            DirEntry::new_special(file.inner().clone(), special.try_into().unwrap(), reference)
+        }
     }
 }
 

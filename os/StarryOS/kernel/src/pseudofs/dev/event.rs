@@ -26,7 +26,7 @@ use ax_std::os::arceos::{
         irq::{IrqWaitCell, IrqWaitRegistration},
     },
 };
-use axfs_ng_vfs::{DeviceId, NodeFlags, NodeType, VfsError, VfsResult};
+use axfs_ng_vfs::{DeviceId, NodeFlags, SpecialNodeKind, VfsError, VfsResult};
 use axpoll::{ExclusiveRegistrationSink, IoEvents, Pollable, SharedRegistrationSink};
 use axpoll_set::PollSet;
 use bitmaps::Bitmap;
@@ -39,7 +39,7 @@ use zerocopy::{FromBytes, Immutable, IntoBytes};
 use crate::{
     mm::UserPtr,
     pseudofs::{
-        Device, DeviceOps, DirSchema, SimpleFs, dev::irq_service::complete_irq_service_cycle,
+        DeviceNode, DeviceOps, DirSchema, SimpleFs, dev::irq_service::complete_irq_service_cycle,
     },
     sync::RawSpinLock,
 };
@@ -702,13 +702,13 @@ pub fn input_devices(fs: Arc<SimpleFs>) -> DirSchema {
 
         let event_dev = Arc::new(EventDev::new(device));
         event_dev.register_irq();
-        let dev = Device::new(
+        let dev = DeviceNode::new(
             fs.clone(),
-            NodeType::CharacterDevice,
+            SpecialNodeKind::CharacterDevice,
             DeviceId::new(13, 64 + input_id),
             event_dev.clone(),
         );
-        inputs.add(format!("event{input_id}"), dev);
+        inputs.add(format!("event{input_id}"), dev.into_ops());
         input_id += 1;
 
         if is_mouse && mice_alias.is_none() {
@@ -719,12 +719,13 @@ pub fn input_devices(fs: Arc<SimpleFs>) -> DirSchema {
     if let Some(event_dev) = mice_alias {
         inputs.add(
             "mice",
-            Device::new(
+            DeviceNode::new(
                 fs,
-                NodeType::CharacterDevice,
+                SpecialNodeKind::CharacterDevice,
                 DeviceId::new(13, 63),
                 event_dev,
-            ),
+            )
+            .into_ops(),
         );
     }
 

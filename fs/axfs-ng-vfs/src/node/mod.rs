@@ -173,7 +173,7 @@ impl From<SpecialNodeKind> for NodeType {
 
 enum NodeBody {
     Regular(FileNode),
-    Special(FileNode, SpecialNodeKind),
+    Special(Arc<dyn NodeOps>, SpecialNodeKind),
     Directory(DirNode),
     Symlink(Arc<dyn SymlinkOps>),
 }
@@ -190,7 +190,8 @@ impl NodeBody {
 
     pub fn clone_inner(&self) -> Arc<dyn NodeOps> {
         match self {
-            NodeBody::Regular(file) | NodeBody::Special(file, _) => file.inner().clone(),
+            NodeBody::Regular(file) => file.inner().clone(),
+            NodeBody::Special(node, _) => node.clone(),
             NodeBody::Directory(dir) => dir.inner().clone(),
             NodeBody::Symlink(link) => link.clone(),
         }
@@ -202,7 +203,8 @@ impl Deref for NodeBody {
 
     fn deref(&self) -> &Self::Target {
         match &self {
-            NodeBody::Regular(file) | NodeBody::Special(file, _) => file.deref(),
+            NodeBody::Regular(file) => file.deref(),
+            NodeBody::Special(node, _) => node.as_ref(),
             NodeBody::Directory(dir) => dir.deref(),
             NodeBody::Symlink(link) => link.as_ref(),
         }
@@ -333,7 +335,11 @@ impl DirEntry {
     }
 
     /// Creates an inode with FIFO, socket, or device open semantics.
-    pub fn new_special(node: FileNode, kind: SpecialNodeKind, reference: Reference) -> Self {
+    pub fn new_special(
+        node: Arc<dyn NodeOps>,
+        kind: SpecialNodeKind,
+        reference: Reference,
+    ) -> Self {
         Self::new_leaf(NodeBody::Special(node, kind), reference)
     }
 
@@ -444,9 +450,9 @@ impl DirEntry {
 
     pub fn as_file(&self) -> VfsResult<&FileNode> {
         match &self.0.node {
-            NodeBody::Regular(file) | NodeBody::Special(file, _) => Ok(file),
+            NodeBody::Regular(file) => Ok(file),
             NodeBody::Directory(_) => Err(VfsError::IsADirectory),
-            NodeBody::Symlink(_) => Err(VfsError::InvalidInput),
+            NodeBody::Special(..) | NodeBody::Symlink(_) => Err(VfsError::InvalidInput),
         }
     }
 

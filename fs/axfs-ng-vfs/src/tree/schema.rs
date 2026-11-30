@@ -225,14 +225,8 @@ impl<O: SimpleDirOps> DirNodeOps for SimpleDir<O> {
                 DirEntry::new_dir(|this| DirNode::new(maker(this)), reference)
             }
             NodeOpsMux::Symlink(ops) => DirEntry::new_symlink(ops, reference),
-            NodeOpsMux::File(ops) => {
-                let node_type = ops.metadata()?.node_type;
-                let node = FileNode::new(ops);
-                match node_type {
-                    NodeType::RegularFile => DirEntry::new_file(node, reference),
-                    special => DirEntry::new_special(node, special.try_into()?, reference),
-                }
-            }
+            NodeOpsMux::File(ops) => DirEntry::new_file(FileNode::new(ops), reference),
+            NodeOpsMux::Special(ops, kind) => DirEntry::new_special(ops, kind, reference),
         })
     }
 
