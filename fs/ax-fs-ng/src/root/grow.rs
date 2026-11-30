@@ -3,7 +3,14 @@
 //! Partition growth runs first, like growpart. Filesystem growth then uses the
 //! validated final volume, like resize2fs, without keeping an old-range owner.
 
-use super::*;
+#[cfg(feature = "native-block")]
+use super::probe::region_from_volume;
+use super::{
+    probe::{collect_device_root_candidates, collect_partitions},
+    selector::select_explicit_root,
+    *,
+};
+use crate::block::FsBlockDevice;
 #[cfg(feature = "native-block")]
 use crate::block_filesystem::{BlockFilesystemGrower, PreparedBlockFilesystem};
 
