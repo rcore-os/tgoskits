@@ -896,6 +896,10 @@ pub fn sys_umount2(
     } else {
         fs_context.lock().resolve(target)?
     };
+    // LOOKUP_MOUNTPOINT follows covering mounts even when the last
+    // component is ".". After pivot_root(".", "."), this selects the
+    // old root stacked over the caller's cwd rather than the new root.
+    let target = target.resolve_mountpoint();
 
     if !current.as_thread().cred().has_cap_sys_admin() {
         return Err(crate::StarryError::OperationNotPermitted);
