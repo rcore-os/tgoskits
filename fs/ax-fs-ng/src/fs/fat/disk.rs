@@ -360,6 +360,44 @@ mod tests {
     }
 
     #[test]
+    fn final_root_reference_releases_fat_backing_device() {
+        let storage = Arc::new(Mutex::new(vec![0; 2 * 1024 * 1024]));
+        let region = BlockRegion::from_num_blocks(4096);
+        let device = MemoryBlockDevice {
+            storage: storage.clone(),
+            fail_flush: false,
+            read_only: false,
+        };
+        let mut disk = SeekableDisk::new(Box::new(device), region);
+        fatfs::format_volume(&mut disk, fatfs::FormatVolumeOptions::new()).unwrap();
+        drop(disk);
+
+        let filesystem = super::super::FatFilesystem::new(
+            Box::new(MemoryBlockDevice {
+                storage: storage.clone(),
+                fail_flush: false,
+                read_only: false,
+            }),
+            region,
+            None,
+        )
+        .unwrap();
+        let root = filesystem.root_dir();
+        drop(filesystem);
+        assert_eq!(
+            Arc::strong_count(&storage),
+            2,
+            "root retains the backing device"
+        );
+        drop(root);
+        assert_eq!(
+            Arc::strong_count(&storage),
+            1,
+            "final root releases the backing device"
+        );
+    }
+
+    #[test]
     fn fat_remount_respects_backing_write_authority() {
         use axfs_ng_vfs::VfsError;
 

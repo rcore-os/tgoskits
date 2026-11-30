@@ -1,8 +1,12 @@
-use alloc::{boxed::Box, sync::Arc};
+use alloc::{
+    boxed::Box,
+    sync::{Arc, Weak},
+};
 use core::marker::PhantomPinned;
 
 use axfs_ng_vfs::{
-    DirEntry, Filesystem, FilesystemOps, Reference, StatFs, VfsResult, path::MAX_NAME_LEN,
+    DirEntry, Filesystem, FilesystemOps, Reference, StatFs, VfsResult, WeakDirEntry,
+    path::MAX_NAME_LEN,
 };
 use slab::Slab;
 
@@ -14,7 +18,7 @@ use super::{
 };
 use crate::{
     block::{BlockRegion, FsBlockDevice},
-    os::sync::{Mutex, MutexGuard, RawSpinLock},
+    os::sync::{Mutex, MutexGuard},
 };
 
 pub struct FatFilesystemInner {
@@ -36,7 +40,8 @@ impl FatFilesystemInner {
 pub struct FatFilesystem {
     inner: Mutex<FatFilesystemInner>,
     disk_flusher: SeekableDiskFlusher,
-    root_dir: RawSpinLock<Option<DirEntry>>,
+    self_ref: Weak<Self>,
+    root_dir: Mutex<Option<WeakDirEntry>>,
     /// Original device authority, retained while current writes are revoked.
     permissions: Option<ax_block::VolumePermissions>,
 }
@@ -49,32 +54,19 @@ impl FatFilesystem {
     ) -> VfsResult<Filesystem> {
         let disk = SeekableDisk::new(dev, region);
         let disk_flusher = disk.flusher();
-        let mut inner = FatFilesystemInner {
+        let inner = FatFilesystemInner {
             inner: ff::FileSystem::new(disk, fatfs::FsOptions::new())
                 .expect("failed to initialize FAT filesystem"),
             inode_allocator: Slab::new(),
             _pinned: PhantomPinned,
         };
-        let root_inode = inner.alloc_inode();
-        let result = Arc::new(Self {
+        let result = Arc::new_cyclic(|self_ref| Self {
             inner: Mutex::new(inner),
             disk_flusher,
-            root_dir: RawSpinLock::new(None),
+            self_ref: self_ref.clone(),
+            root_dir: Mutex::new(None),
             permissions,
         });
-
-        let root_dir = DirEntry::new_dir(
-            |this| {
-                FatDirNode::new(
-                    result.clone(),
-                    result.lock().inner.root_dir(),
-                    root_inode,
-                    this,
-                )
-            },
-            Reference::root(),
-        );
-        *result.root_dir.lock_irqsave() = Some(root_dir);
         Ok(Filesystem::new(result))
     }
 }
@@ -127,7 +119,24 @@ impl FilesystemOps for FatFilesystem {
     }
 
     fn root_dir(&self) -> DirEntry {
-        self.root_dir.lock_irqsave().clone().unwrap()
+        // The cache must not own the filesystem through its root inode.
+        // Serialize publication so every live mount sees the same root.
+        let mut root_dir = self.root_dir.lock();
+        if let Some(root) = root_dir.as_ref().and_then(WeakDirEntry::upgrade) {
+            return root;
+        }
+
+        let filesystem = self.self_ref.upgrade().expect("live filesystem owner");
+        let root = {
+            let mut inner = self.lock();
+            let inode = inner.alloc_inode();
+            DirEntry::new_dir(
+                |entry| FatDirNode::new(filesystem, inner.inner.root_dir(), inode, entry),
+                Reference::root(),
+            )
+        };
+        *root_dir = Some(root.downgrade());
+        root
     }
 
     fn stat(&self) -> VfsResult<StatFs> {
