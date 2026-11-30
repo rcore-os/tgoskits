@@ -1,5 +1,3 @@
-#[cfg(feature = "vfs")]
-use alloc::vec;
 use alloc::{
     borrow::{Cow, ToOwned},
     boxed::Box,
@@ -8,20 +6,16 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-#[cfg(feature = "vfs")]
-use core::sync::atomic::AtomicU64;
-#[cfg(feature = "vfs")]
-use core::sync::atomic::Ordering;
 
 use ax_io::{Read, Write};
 use ax_lazyinit::OnceLock;
-#[cfg(feature = "vfs")]
-use axfs_ng_vfs::Mountpoint;
 use axfs_ng_vfs::{
     DirectoryCursor, DirectoryReadState, Location, Metadata, MutationCredentials, NodePermission,
     NodeType, RenameOptions, VfsError, VfsResult,
     path::{Component, Components, Path, PathBuf},
 };
+#[cfg(feature = "vfs")]
+use axfs_ng_vfs::{MountNamespace, Mountpoint};
 
 use crate::{
     file::File,
@@ -44,8 +38,6 @@ pub static ROOT_FS_CONTEXT: OnceLock<Arc<Mutex<FsContext>>> = OnceLock::new();
 /// filesystem context and apply the same root / cwd fixup that Linux
 /// performs in `chroot_fs_refs()` after `pivot_root(2)`.
 static FS_REGISTRY: RawSpinLock<Vec<Weak<Mutex<FsContext>>>> = RawSpinLock::new(Vec::new());
-#[cfg(feature = "vfs")]
-static MOUNT_NAMESPACE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Register an `FsContext` in the global [`FS_REGISTRY`].
 fn register_fs_context(ctx: &Arc<Mutex<FsContext>>) {
@@ -82,57 +74,6 @@ pub fn is_mount_busy(mp: &Arc<Mountpoint>) -> bool {
         }
     }
     false
-}
-
-/// Namespace-local mount tree visible to an [`FsContext`].
-#[cfg(feature = "vfs")]
-#[derive(Debug, Clone)]
-pub struct MountNamespace {
-    id: u64,
-    root_mount: Arc<Mountpoint>,
-}
-
-#[cfg(feature = "vfs")]
-impl MountNamespace {
-    fn new(root_mount: Arc<Mountpoint>) -> Self {
-        Self {
-            id: MOUNT_NAMESPACE_ID.fetch_add(1, Ordering::Relaxed),
-            root_mount,
-        }
-    }
-
-    /// Returns a kernel-local identifier for diagnostics.
-    pub fn id(&self) -> u64 {
-        self.id
-    }
-
-    /// Returns the root mountpoint of this namespace.
-    pub fn root_mount(&self) -> &Arc<Mountpoint> {
-        &self.root_mount
-    }
-
-    /// Walk the mount tree of this namespace, returning `(mount_id,
-    /// parent_id, mountpoint)` tuples in DFS order.
-    ///
-    /// Delegates to [`Mountpoint::walk_tree`] on the root mount.
-    pub fn walk_tree(&self) -> Vec<(u64, u64, Arc<Mountpoint>)> {
-        self.root_mount.walk_tree()
-    }
-
-    fn clone_namespace(&self) -> Arc<Self> {
-        Arc::new(Self::new(self.root_mount.clone_tree()))
-    }
-
-    fn contains_mountpoint(&self, mountpoint: &Arc<Mountpoint>) -> bool {
-        let mut stack = vec![self.root_mount.clone()];
-        while let Some(current) = stack.pop() {
-            if Arc::ptr_eq(&current, mountpoint) {
-                return true;
-            }
-            stack.extend(current.children());
-        }
-        false
-    }
 }
 
 scope_local::scope_local! {
@@ -202,11 +143,7 @@ impl FsContext {
     pub fn new(root_dir: Location) -> Self {
         #[cfg(feature = "vfs")]
         {
-            let mut anchor = root_dir.mountpoint().clone();
-            while let Some(parent) = anchor.location() {
-                anchor = parent.mountpoint().clone();
-            }
-            let mnt_ns = Arc::new(MountNamespace::new(anchor));
+            let mnt_ns = MountNamespace::from_location(&root_dir);
             Self::new_in_namespace(mnt_ns, root_dir)
         }
         #[cfg(not(feature = "vfs"))]

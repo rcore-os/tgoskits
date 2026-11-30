@@ -25,11 +25,13 @@ use crate::{
     path::{DOT, DOTDOT, PathBuf, ValidatedName},
 };
 
+mod namespace;
 mod options;
 mod propagation;
 
 mod unmount;
 
+pub use namespace::{MountNamespace, NamespaceId};
 pub use options::{AtimePolicy, MountFlags, MountOptions};
 pub use unmount::*;
 

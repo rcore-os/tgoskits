@@ -5,8 +5,9 @@ use alloc::{
 };
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use ax_fs_ng::vfs::{FileBackend, FileFlags, MountNamespace};
+use ax_fs_ng::vfs::{FileBackend, FileFlags};
 use ax_lazyinit::OnceLock;
+use axfs_ng_vfs::{MountNamespace, NamespaceId};
 use axpoll::{IoEvents, Pollable};
 use axpoll_set::PollSet;
 
@@ -15,10 +16,11 @@ use crate::{StarryResult, sync::RawSpinLock};
 
 const MOUNT_CHANGE_EVENTS: IoEvents = IoEvents::PRI.union(IoEvents::ERR);
 
-static MOUNT_NAMESPACE_EVENTS: OnceLock<RawSpinLock<BTreeMap<u64, Weak<MountNamespaceEvent>>>> =
-    OnceLock::new();
+static MOUNT_NAMESPACE_EVENTS: OnceLock<
+    RawSpinLock<BTreeMap<NamespaceId, Weak<MountNamespaceEvent>>>,
+> = OnceLock::new();
 
-fn event_registry() -> &'static RawSpinLock<BTreeMap<u64, Weak<MountNamespaceEvent>>> {
+fn event_registry() -> &'static RawSpinLock<BTreeMap<NamespaceId, Weak<MountNamespaceEvent>>> {
     MOUNT_NAMESPACE_EVENTS.call_once(|| RawSpinLock::new(BTreeMap::new()))
 }
 

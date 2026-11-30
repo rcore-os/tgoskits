@@ -5,12 +5,13 @@ use core::{
     ops::DerefMut,
 };
 
-use ax_fs_ng::vfs::{FS_CONTEXT, FileBackend, MountNamespace, OpenOptions, OpenResult};
+use ax_fs_ng::vfs::{FS_CONTEXT, FileBackend, OpenOptions, OpenResult};
 use ax_memory_addr::PAGE_SIZE_4K;
-use axfs_ng_vfs::{NodeType, VfsError};
+use axfs_ng_vfs::{MountNamespace, NodeType, VfsError};
 use bitflags::bitflags;
 use linux_raw_sys::general::*;
 
+use super::mutation_credentials;
 use crate::{
     StarryError, StarryResult,
     file::{
@@ -25,8 +26,6 @@ use crate::{
         get_user_task_by_number,
     },
 };
-
-use super::mutation_credentials;
 
 /// Convert open flags to [`OpenOptions`].
 fn flags_to_options(flags: c_int, mode: __kernel_mode_t, (uid, gid): (u32, u32)) -> OpenOptions {
@@ -121,11 +120,7 @@ fn add_to_fd(
                     return add_file_like(wrapped, flags & O_CLOEXEC != 0);
                 }
                 if crate::pseudofs::dev::card0::is_card0_device(inner) {
-                    let wrapped = crate::pseudofs::dev::card0::open_card0_file(
-                        inner,
-                        file,
-                        flags,
-                    )?;
+                    let wrapped = crate::pseudofs::dev::card0::open_card0_file(inner, file, flags)?;
                     if flags & O_NONBLOCK != 0 {
                         wrapped.set_nonblocking(true)?;
                     }
@@ -548,7 +543,9 @@ pub fn sys_openat(
         })?;
 
     // Open first, then install the file so filesystem errors propagate unchanged.
-    let result = with_fs(dirfd, |fs| Ok(options.open_with_credentials(fs, path, &mutation_cred)?))?;
+    let result = with_fs(dirfd, |fs| {
+        Ok(options.open_with_credentials(fs, path, &mutation_cred)?)
+    })?;
     let mount_table_namespace = mount_table_namespace(current, &result);
     let fd = add_to_fd(current, result, flags as _, mount_table_namespace)?;
     if should_notify_create {
@@ -650,16 +647,17 @@ pub fn sys_openat2(
             if uflags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL) {
                 return Err(StarryError::AlreadyExists);
             }
-            let (location, _) = fs.resolve_with_search_checked(axfs_ng_vfs::path::Path::new(&path), |directory| {
-                fs.check_search_path(directory, fs.permission_boundary(), &mutation_cred)
-            })?;
+            let (location, _) =
+                fs.resolve_with_search_checked(axfs_ng_vfs::path::Path::new(&path), |directory| {
+                    fs.check_search_path(directory, fs.permission_boundary(), &mutation_cred)
+                })?;
             options.no_follow(true);
             return Ok(options.open_loc_with_credentials(location, &mutation_cred)?);
         }
-        let (parent, name) = fs.resolve_parent_beneath_no_symlinks_checked(
-            path.as_ref(),
-            |directory| fs.check_search_path(directory, fs.permission_boundary(), &mutation_cred),
-        )?;
+        let (parent, name) = fs
+            .resolve_parent_beneath_no_symlinks_checked(path.as_ref(), |directory| {
+                fs.check_search_path(directory, fs.permission_boundary(), &mutation_cred)
+            })?;
         match parent.lookup_no_follow(name.as_ref()) {
             Ok(location) if location.node_type() == NodeType::Symlink => {
                 return Err(StarryError::FilesystemLoop);

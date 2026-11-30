@@ -1,6 +1,6 @@
 use alloc::{borrow::Cow, sync::Arc};
 
-use ax_fs_ng::MountNamespace as FsMountNamespace;
+use axfs_ng_vfs::MountNamespace as FsMountNamespace;
 use axpoll::{IoEvents, Pollable};
 use linux_raw_sys::general::{
     CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUSER,
