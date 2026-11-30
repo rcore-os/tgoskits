@@ -389,6 +389,30 @@ impl PreparedRoot {
     }
 }
 
+/// Filesystems eligible for selecting an implicit root or automounting volumes.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AutomaticFilesystems {
+    #[default]
+    All,
+    Ext4,
+}
+
+impl AutomaticFilesystems {
+    fn includes(self, kind: Option<FilesystemKind>) -> bool {
+        match self {
+            Self::All => true,
+            Self::Ext4 => kind != Some(FilesystemKind::Fat),
+        }
+    }
+}
+
+/// Boot assembly policy supplied by the embedding OS.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RootInitPolicy {
+    pub defer: bool,
+    pub automatic_filesystems: AutomaticFilesystems,
+}
+
 /// Prepares a disk root from registered devices. An independent boot policy
 /// attempts partition and filesystem growth before root publication.
 /// `bootargs` supplies root selection and ro/rw policy before `--`. Returns an
@@ -396,7 +420,7 @@ impl PreparedRoot {
 /// missing devices or failed normal mount/recovery propagate as errors.
 pub fn prepare_block_root(bootargs: Option<&str>) -> axfs_ng_vfs::VfsResult<PreparedRoot> {
     let devices = BlockRuntime::installed_devices().ok_or(VfsError::NoSuchDevice)?;
-    prepare_root(devices.iter().cloned(), bootargs)
+    prepare_root(devices.iter().cloned(), bootargs, AutomaticFilesystems::All)
 }
 
 /// A physical disk or partition that can be exposed by an OS device filesystem.
@@ -463,6 +487,7 @@ pub fn block_device_nodes() -> axfs_ng_vfs::VfsResult<Vec<BlockDeviceNode>> {
 fn prepare_root(
     block_devs: impl IntoIterator<Item = Arc<DeviceRef>>,
     bootargs: Option<&str>,
+    automatic: AutomaticFilesystems,
 ) -> axfs_ng_vfs::VfsResult<PreparedRoot> {
     let request = RootRequest::parse_bootargs(bootargs)?;
     let selector = request.as_ref().map(|request| &request.selector);
@@ -477,7 +502,7 @@ fn prepare_root(
         |request| request.action,
     );
     let mut disks = collect_disks(block_devs).map_err(crate::error::block_error_to_vfs_error)?;
-    let candidates = collect_root_candidates(&disks, selector)?;
+    let candidates = collect_root_candidates(&disks, selector, automatic)?;
     let (selected_disk_index, selected_partition) =
         select_root_candidate(&candidates, selector).ok_or(VfsError::NoSuchDevice)?;
     let selected_disk_pos = disks
@@ -549,9 +574,9 @@ fn prepare_root(
     if action == RootAction::MountReadOnly {
         context.root_dir().mountpoint().set_readonly(true);
     }
-    mount_additional_partitions(context.root_dir(), &selected, selected_partition);
+    mount_additional_partitions(context.root_dir(), &selected, selected_partition, automatic);
     for disk in &disks {
-        mount_additional_partitions(context.root_dir(), disk, None);
+        mount_additional_partitions(context.root_dir(), disk, None, automatic);
     }
     Ok(PreparedRoot {
         filesystem,
@@ -568,7 +593,7 @@ pub fn init_root(block_devs: impl IntoIterator<Item = Arc<DeviceRef>>, bootargs:
     AXTEST_SCRATCH_REGION.call_once(|| parse_axtest_scratch_region(bootargs));
     crate::finish_filesystem_init(crate::MemoryFs::new_ramfs(), "rootfs");
     ROOT_KIND.store(1, Ordering::Release);
-    prepare_root(block_devs, bootargs)
+    prepare_root(block_devs, bootargs, AutomaticFilesystems::All)
         .and_then(PreparedRoot::commit)
         .unwrap_or_else(|error| panic!("failed to mount disk root: {error:?}"));
 }
@@ -580,7 +605,13 @@ pub fn init_root_with_memory(
     memory: Option<axfs_ng_vfs::Filesystem>,
     early_init: Option<&str>,
 ) -> RootKind {
-    init_root_with_policy(block_devs, bootargs, memory, early_init, false)
+    init_root_with_policy(
+        block_devs,
+        bootargs,
+        memory,
+        early_init,
+        RootInitPolicy::default(),
+    )
 }
 
 fn init_root_with_policy(
@@ -588,7 +619,7 @@ fn init_root_with_policy(
     bootargs: Option<&str>,
     memory: Option<axfs_ng_vfs::Filesystem>,
     early_init: Option<&str>,
-    defer: bool,
+    policy: RootInitPolicy,
 ) -> RootKind {
     #[cfg(axtest)]
     AXTEST_SCRATCH_REGION.call_once(|| parse_axtest_scratch_region(bootargs));
@@ -598,7 +629,7 @@ fn init_root_with_policy(
         memory.as_ref(),
         bootargs,
         early_init,
-        defer,
+        policy.defer,
     )
     .unwrap_or_else(|error| panic!("invalid root request: {error:?}"));
     crate::finish_filesystem_init(memory.unwrap_or_else(crate::MemoryFs::new_ramfs), "rootfs");
@@ -609,7 +640,7 @@ fn init_root_with_policy(
     let source = crate::highlevel::ROOT_FS_CONTEXT
         .get()
         .map(|context| context.lock().clone());
-    let prepared = prepare_root(devices, bootargs)
+    let prepared = prepare_root(devices, bootargs, policy.automatic_filesystems)
         .unwrap_or_else(|error| panic!("failed to prepare disk root: {error:?}"));
     if let Some(source) = source
         && !prepared.context().root_dir().is_readonly()
@@ -903,18 +934,18 @@ pub fn init_root_from_rdif_sources_with_memory(
         bootargs,
         memory,
         early_init,
-        false,
+        RootInitPolicy::default(),
     )
 }
 
-/// Registers devices while preserving the archive root until the caller commits it.
+/// Registers devices and chooses the boot root according to the OS policy.
 pub fn init_root_from_rdif_sources_with_policy(
     block_devs: impl IntoIterator<Item = RdifBlockDevice>,
     block_groups: impl IntoIterator<Item = RdifBlockGroup>,
     bootargs: Option<&str>,
     memory: Option<axfs_ng_vfs::Filesystem>,
     early_init: Option<&str>,
-    defer: bool,
+    policy: RootInitPolicy,
 ) -> RootKind {
     let runtime = BlockRuntime::install_from_rdif_sources(block_devs, block_groups);
     init_root_with_policy(
@@ -922,7 +953,7 @@ pub fn init_root_from_rdif_sources_with_policy(
         bootargs,
         memory,
         early_init,
-        defer,
+        policy,
     )
 }
 
@@ -1237,6 +1268,7 @@ fn read_filesystem_bytes(
 fn collect_root_candidates(
     disks: &[DiscoveredDisk],
     selector: Option<&RootSelector>,
+    automatic: AutomaticFilesystems,
 ) -> axfs_ng_vfs::VfsResult<Vec<RootCandidate>> {
     let mut candidates = Vec::new();
 
@@ -1258,13 +1290,22 @@ fn collect_root_candidates(
                 continue;
             }
         };
-        candidates.extend(collect_device_root_candidates(
+        let discovered = collect_device_root_candidates(
             device.as_mut().map(|lease| lease as &mut dyn FsBlockDevice),
             disk.disk_index,
             &disk.identity.name,
             disk.raw_filesystem,
             &disk.partitions,
-        )?);
+        )?;
+        candidates.extend(discovered.into_iter().filter(|candidate| {
+            selector.is_some()
+                || automatic.includes(
+                    candidate
+                        .partition
+                        .as_ref()
+                        .map_or(disk.raw_filesystem, |partition| partition.filesystem),
+                )
+        }));
     }
     Ok(candidates)
 }
@@ -1467,6 +1508,7 @@ fn mount_additional_partitions(
     root: &Location,
     disk: &DiscoveredDisk,
     root_partition_index: Option<usize>,
+    automatic: AutomaticFilesystems,
 ) {
     if disk.partitions.is_empty() {
         return;
@@ -1477,7 +1519,10 @@ fn mount_additional_partitions(
         if Some(partition.info.index) == root_partition_index {
             continue;
         }
-        let Some(kind) = partition.filesystem else {
+        let Some(kind) = partition
+            .filesystem
+            .filter(|kind| automatic.includes(Some(*kind)))
+        else {
             continue;
         };
         mount_single_partition(root, disk, partition, kind);
@@ -1720,7 +1765,11 @@ mod tests {
     fn missing_requested_root_returns_an_error_without_publishing() {
         for bootargs in ["root=/dev/sda", "root=UUID=missing"] {
             assert!(matches!(
-                super::prepare_root(core::iter::empty(), Some(bootargs)),
+                super::prepare_root(
+                    core::iter::empty(),
+                    Some(bootargs),
+                    AutomaticFilesystems::All
+                ),
                 Err(axfs_ng_vfs::VfsError::NoSuchDevice)
             ));
         }

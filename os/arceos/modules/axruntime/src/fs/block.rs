@@ -370,13 +370,23 @@ pub(super) fn init(bootargs: Option<&str>) {
     );
     #[cfg(not(feature = "starry-init"))]
     let early_init: Option<String> = None;
+    // Starry enables VFAT for explicit mounts. Its automatic root and volume
+    // discovery remains ext4, including on systems booted from a FAT ESP.
+    let automatic_filesystems = if cfg!(feature = "starry-init") {
+        ax_fs_ng::root::AutomaticFilesystems::Ext4
+    } else {
+        ax_fs_ng::root::AutomaticFilesystems::All
+    };
     let kind = ax_fs_ng::root::init_root_from_rdif_sources_with_policy(
         take_rdif_block_devices(),
         take_rdif_block_groups(),
         bootargs,
         memory,
         early_init.as_deref(),
-        cfg!(feature = "deferred-rootfs"),
+        ax_fs_ng::root::RootInitPolicy {
+            defer: cfg!(feature = "deferred-rootfs"),
+            automatic_filesystems,
+        },
     );
     info!("host root selected: {kind:?}");
 }
