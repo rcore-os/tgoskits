@@ -27,8 +27,10 @@ fn realtime_current_remains_selected(
     let Some(priority) = current_policy.rt_priority().map(|priority| priority.get()) else {
         return false;
     };
-    if transaction.highest_rt_priority() != Some(priority)
-        || transaction.rt_count_at_priority(priority) != 1
+    // An equal-priority peer already rules out retaining the current
+    // dispatch. Only a singleton level needs the highest-priority lookup.
+    if transaction.rt_count_at_priority(priority) != 1
+        || transaction.highest_rt_priority() != Some(priority)
     {
         return false;
     }
