@@ -945,7 +945,7 @@ impl MmHandle {
             // Linux releases mm->exe_file when the last process owner exits,
             // independently of deferred page-table/CPU reclamation. No new
             // user owner can appear after the Retiring transition. Detach this
-            // MM's executable and VMA writer leases under its metadata lock,
+            // MM's executable and VMA file leases under its metadata lock,
             // then drop them outside both MM locks because destruction may block.
             let file_accesses = self.inner.aspace.lock().take_file_accesses();
             drop(file_accesses);

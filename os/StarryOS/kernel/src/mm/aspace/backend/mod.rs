@@ -842,14 +842,15 @@ pub(super) trait MappingExecution {
 #[derive(Clone)]
 pub struct MappingOperation {
     kind: MappingOperationKind,
-    /// A mapping keeps its writable open description busy after close(fd).
-    write_access: Option<Arc<MappingWriteAccess>>,
+    // VMA fragments and rollback snapshots within one MM share this slot.
+    // File/cache executors can outlive the VMA and own neither lease.
+    file_use: Option<Arc<crate::sync::Mutex<MappingFileUse>>>,
 }
 
-// VMA fragments and rollback snapshots within one MM share this token. Fork
-// creates a separate token so retiring one MM cannot release another's lease.
-struct MappingWriteAccess {
-    lease: crate::sync::Mutex<Option<Arc<ax_fs_ng::file::WriteAccess>>>,
+#[derive(Clone, Default)]
+pub(super) struct MappingFileUse {
+    mount: Option<Arc<axfs_ng_vfs::MountUseGuard>>,
+    writer: Option<Arc<ax_fs_ng::file::WriteAccess>>,
 }
 
 #[derive(Clone)]
@@ -963,50 +964,60 @@ pub(crate) struct ResidentLeafRestore<'a> {
 }
 
 impl MappingOperation {
-    /// Retains the source open's exclusion lease across every VMA fragment.
+    /// Retains the source open's write lease across every VMA fragment.
     pub(crate) fn with_write_access(
         mut self,
         access: Option<Arc<ax_fs_ng::file::WriteAccess>>,
     ) -> Self {
-        self.write_access = access.map(|lease| {
-            Arc::new(MappingWriteAccess {
-                lease: crate::sync::Mutex::new(Some(lease)),
-            })
-        });
+        if let Some(access) = access {
+            self.file_use
+                .get_or_insert_with(Default::default)
+                .lock()
+                .writer = Some(access);
+        }
         self
     }
 
-    /// Detaches this MM's VMA lease; duplicate fragments return `None`.
-    /// The caller must drop the returned inode lease outside MM metadata locks.
-    pub(super) fn take_write_access(&self) -> Option<Arc<ax_fs_ng::file::WriteAccess>> {
-        self.write_access.as_ref()?.lease.lock().take()
+    fn with_mount_use(mut self, mount: axfs_ng_vfs::MountUseGuard) -> Self {
+        self.file_use = Some(Arc::new(crate::sync::Mutex::new(MappingFileUse {
+            mount: Some(Arc::new(mount)),
+            writer: None,
+        })));
+        self
+    }
+
+    /// The last user releases the leases even if a backend snapshot survives.
+    /// Duplicate VMA fragments share the empty slot after the first take.
+    pub(super) fn take_file_use(&self) -> Option<MappingFileUse> {
+        let mut owner = self.file_use.as_ref()?.lock();
+        (owner.mount.is_some() || owner.writer.is_some()).then(|| core::mem::take(&mut *owner))
     }
 
     fn from_linear(backend: linear::LinearBackend) -> Self {
         Self {
             kind: MappingOperationKind::Linear(backend),
-            write_access: None,
+            file_use: None,
         }
     }
 
     fn from_cow(backend: cow::CowBackend) -> Self {
         Self {
             kind: MappingOperationKind::Cow(backend),
-            write_access: None,
+            file_use: None,
         }
     }
 
     fn from_shared(backend: shared::SharedBackend) -> Self {
         Self {
             kind: MappingOperationKind::Shared(backend),
-            write_access: None,
+            file_use: None,
         }
     }
 
     fn from_file(backend: file::FileBackend) -> Self {
         Self {
             kind: MappingOperationKind::File(backend),
-            write_access: None,
+            file_use: None,
         }
     }
 
@@ -1140,7 +1151,7 @@ impl MappingOperation {
     }
 
     pub(super) fn is_unnamed_base_anonymous(&self) -> bool {
-        self.write_access.is_none()
+        self.file_use.is_none()
             && matches!(&self.kind, MappingOperationKind::Cow(cow) if cow.is_unnamed_base_anonymous())
     }
 
@@ -1438,7 +1449,7 @@ impl MappingOperation {
             MappingOperationKind::Linear(_) => return Err(StarryError::OperationNotSupported),
             MappingOperationKind::File(fb) => Self::from_file(fb.with_start(adjusted)?),
         };
-        operation.write_access = self.write_access.clone();
+        operation.file_use = self.file_use.clone();
         Ok(operation)
     }
 
@@ -1456,7 +1467,7 @@ impl MappingOperation {
             MappingOperationKind::Linear(_) => return Err(StarryError::OperationNotSupported),
             MappingOperationKind::File(file) => Self::from_file(file.clone()),
         };
-        operation.write_access = self.write_access.clone();
+        operation.file_use = self.file_use.clone();
         Ok(operation)
     }
 }
@@ -1690,11 +1701,12 @@ impl MappingExecution for MappingOperation {
                 MappingExecution::clone_map(backend, range, flags, old_pt, new_pt)
             }
         }?;
-        let write_access = self
-            .write_access
-            .as_ref()
-            .and_then(|access| access.lease.lock().clone());
-        Ok((operation.with_write_access(write_access), materialization))
+        // Fork owns an independent slot so retirement of either MM leaves
+        // the other MM's mount use and writer exclusion intact.
+        let file_use = self.file_use.as_ref().map(|owner| owner.lock().clone());
+        let mut operation = operation;
+        operation.file_use = file_use.map(|leases| Arc::new(crate::sync::Mutex::new(leases)));
+        Ok((operation, materialization))
     }
 
     fn split(&mut self, align_diff: usize) -> Option<MappingOperation> {
@@ -1704,7 +1716,7 @@ impl MappingExecution for MappingOperation {
             MappingOperationKind::Shared(backend) => MappingExecution::split(backend, align_diff),
             MappingOperationKind::File(backend) => MappingExecution::split(backend, align_diff),
         }?;
-        operation.write_access = self.write_access.clone();
+        operation.file_use = self.file_use.clone();
         Some(operation)
     }
 

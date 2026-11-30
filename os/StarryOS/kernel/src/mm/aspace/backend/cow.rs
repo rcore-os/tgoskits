@@ -13,7 +13,6 @@ use ax_runtime::hal::{
     mem::phys_to_virt,
     paging::{MappingFlags, PageTable, PageTableEntry, PagingError},
 };
-use axfs_ng_vfs::MountUseGuard;
 
 #[cfg(all(test, axtest))]
 use super::super::PageOrder;
@@ -208,7 +207,6 @@ pub struct CowBackend {
     file: Option<(FileBackend, VirtAddr, u64, Option<u64>)>,
     name: Option<String>,
     shared: bool,
-    mount_use: Option<Arc<MountUseGuard>>,
 }
 
 impl Clone for CowBackend {
@@ -222,7 +220,6 @@ impl Clone for CowBackend {
             file: self.file.clone(),
             name: self.name.clone(),
             shared: self.shared,
-            mount_use: self.mount_use.clone(),
         }
     }
 }
@@ -405,7 +402,6 @@ impl CowBackend {
             file: None,
             name: self.name.clone(),
             shared: false,
-            mount_use: None,
         })
     }
 
@@ -1772,7 +1768,7 @@ impl MappingOperation {
         file_end: Option<u64>,
         shared: bool,
     ) -> StarryResult<Self> {
-        let mount_use = Arc::new(file.location().mountpoint().acquire_use()?);
+        let mount_use = file.location().mountpoint().acquire_use()?;
         Ok(Self::from_cow(CowBackend {
             start: start.align_down_4k(),
             page_size: size,
@@ -1782,8 +1778,7 @@ impl MappingOperation {
             file: Some((file, start, file_start, file_end)),
             name: None,
             shared,
-            mount_use: Some(mount_use),
-        }))
+        }).with_mount_use(mount_use))
     }
 
     pub fn new_alloc(start: VirtAddr, size: usize, name: &str) -> Self {
@@ -1796,7 +1791,6 @@ impl MappingOperation {
             file: None,
             name: Some(name.to_string()),
             shared: false,
-            mount_use: None,
         })
     }
 }
@@ -1841,7 +1835,6 @@ fn cow_clone_map_failure_restores_resources() -> bool {
         file: None,
         name: Some("[cow-clone-rollback-test]".to_string()),
         shared: false,
-        mount_use: None,
     };
 
     let Ok(mut parent) = AddrSpace::new_empty(start, mapping_size) else {

@@ -16,7 +16,7 @@ use ax_fs_ng::{
 use ax_lazyinit::LazyLock;
 use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, PhysAddr, VirtAddr, VirtAddrRange};
 use ax_runtime::hal::paging::{MappingFlags, PageTable, PagingError};
-use axfs_ng_vfs::{Location, MountUseGuard};
+use axfs_ng_vfs::Location;
 
 use super::{
     super::{
@@ -51,7 +51,6 @@ pub struct FileBackendInner {
     offset_page: u32,
     cache: CachedFile,
     flags: FileFlags,
-    mount_use: Arc<MountUseGuard>,
 }
 
 enum FilePageEntry {
@@ -682,7 +681,6 @@ impl FileBackend {
             offset_page,
             cache: self.0.cache.clone(),
             flags: self.0.flags,
-            mount_use: self.0.mount_use.clone(),
         }))
     }
 
@@ -1283,7 +1281,7 @@ impl MappingOperation {
         }
         let offset_page =
             u32::try_from(offset / PAGE_SIZE_4K).map_err(|_| StarryError::InvalidInput)?;
-        let mount_use = Arc::new(cache.location().mountpoint().acquire_use()?);
+        let mount_use = cache.location().mountpoint().acquire_use()?;
         let page_domain = FilePageDomain::get_or_create(&cache)?;
         let inner = Arc::new(FileBackendInner {
             mapping_id: allocate_mapping_id(),
@@ -1293,9 +1291,8 @@ impl MappingOperation {
             offset_page,
             cache,
             flags,
-            mount_use,
         });
-        Ok(Self::from_file(FileBackend(inner)))
+        Ok(Self::from_file(FileBackend(inner)).with_mount_use(mount_use))
     }
 }
 
