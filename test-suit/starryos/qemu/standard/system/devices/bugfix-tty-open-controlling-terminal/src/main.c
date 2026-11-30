@@ -8,6 +8,7 @@
 #include <sys/mount.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <signal.h>
 #include <poll.h>
 #include <stdlib.h>
@@ -110,6 +111,8 @@ static void session_leader_notty_detaches_session(void)
         return;
     CHECK_RET(ioctl(slave, TIOCSCTTY, 0), 0,
               "session leader acquires the tty explicitly");
+    CHECK_RET(syscall(SYS_ioctl, slave, TIOCSCTTY, 0), 0,
+              "explicit acquisition of the same terminal is idempotent");
     int current = open("/dev/tty", O_RDWR);
     CHECK(current >= 0, "the session leader sees its controlling terminal");
     if (current >= 0)
@@ -212,14 +215,21 @@ static void non_leader_does_not_acquire(void)
 
 static void second_session_opener(void)
 {
-    CHECK(open(slave_name, O_RDWR) >= 0, "a second session opens the same slave");
+    int slave = open(slave_name, O_RDWR);
+    CHECK(slave >= 0, "a second session opens the same slave");
+    CHECK_ERR(syscall(SYS_ioctl, slave, TIOCSCTTY, 0), EPERM,
+              "another session cannot acquire an owned terminal");
+    if (slave >= 0) close(slave);
     CHECK_ERR(open("/dev/tty", O_RDWR), ENXIO, "a terminal owned by another session is not taken over");
 }
 
 /* The sequence xterm runs in its child: open the slave by name, then /dev/tty. */
 static void leader_open_acquires(void)
 {
-    CHECK(open(slave_name, O_RDWR) >= 0, "a session leader opens the slave without O_NOCTTY");
+    int slave = open(slave_name, O_RDWR);
+    CHECK(slave >= 0, "a session leader opens the slave without O_NOCTTY");
+    CHECK_RET(syscall(SYS_ioctl, slave, TIOCSCTTY, 0), 0,
+              "explicit acquisition after automatic acquisition succeeds");
     int tty = open("/dev/tty", O_RDWR);
     CHECK(tty >= 0, "/dev/tty opens the acquired terminal");
     CHECK_RET(write(tty, "ok\n", 3), 3, "write through /dev/tty");
@@ -229,6 +239,49 @@ static void leader_open_acquires(void)
     CHECK_RET(poll(&pfd, 1, 5000), 1, "the typed line is readable on the terminal");
     char line[8] = {0};
     CHECK_RET(read(tty, line, sizeof(line) - 1), 3, "the session reads the typed line from its terminal");
+    int sync_pipe[2];
+    int barrier = pipe(sync_pipe);
+    CHECK_RET(barrier, 0, "create a foreground-group lifetime barrier");
+    if (barrier < 0) return;
+    pid_t foreground = fork();
+    CHECK(foreground >= 0, "fork another foreground group");
+    if (foreground == 0) {
+        close(sync_pipe[1]);
+        char byte;
+        _exit(read(sync_pipe[0], &byte, 1) == 1 ? 0 : 1);
+    }
+    if (foreground < 0) {
+        close(sync_pipe[0]);
+        close(sync_pipe[1]);
+        return;
+    }
+    if (foreground > 0) {
+        close(sync_pipe[0]);
+        CHECK_RET(setpgid(foreground, foreground), 0, "give the child its own process group");
+        signal(SIGTTOU, SIG_IGN);
+        CHECK_RET(ioctl(slave, TIOCSPGRP, &foreground), 0, "put the child group in the foreground");
+        CHECK_RET(syscall(SYS_ioctl, slave, TIOCSCTTY, 0), 0,
+                  "reacquire while another group is in the foreground");
+        pid_t observed = 0;
+        CHECK_RET(ioctl(slave, TIOCGPGRP, &observed), 0, "read the foreground group after reacquisition");
+        CHECK(observed == foreground, "idempotent acquisition preserves the foreground group");
+        pid_t original = getpgrp();
+        CHECK_RET(ioctl(slave, TIOCSPGRP, &original), 0, "restore the original foreground group");
+        CHECK_RET(write(sync_pipe[1], "x", 1), 1, "let the child group exit");
+        close(sync_pipe[1]);
+        int status;
+        CHECK_RET(waitpid(foreground, &status, 0), foreground, "reap the foreground child");
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0, "foreground child completed");
+    }
+    char other_name[64] = {0};
+    int other_master = open_private_master(PTS_DIR, other_name, sizeof(other_name));
+    CHECK(other_master >= 0, "allocate a different unowned terminal");
+    int other_slave = open(other_name, O_RDWR | O_NOCTTY);
+    CHECK(other_slave >= 0, "open the different terminal without acquiring it");
+    CHECK_ERR(syscall(SYS_ioctl, other_slave, TIOCSCTTY, 0), EPERM,
+              "a session with a terminal cannot acquire a different terminal");
+    if (other_slave >= 0) close(other_slave);
+    if (other_master >= 0) close(other_master);
     in_child("second session", 1, second_session_opener);
     CHECK(open("/dev/tty", O_RDWR) >= 0, "the terminal still belongs to this session");
 }
