@@ -408,8 +408,16 @@ static int verify_device_mount_permissions(void)
         return 1;
     }
     close(fd);
-    if (umount(dir) != 0 || rmdir(dir) != 0 || unlink(disk_node) != 0) {
-        perror("remove device mount test files");
+    if (umount(dir) != 0) {
+        perror("unmount device test tmpfs");
+        return 1;
+    }
+    if (rmdir(dir) != 0) {
+        perror("remove device test mountpoint");
+        return 1;
+    }
+    if (unlink(disk_node) != 0) {
+        perror("remove device test ext4 node");
         return 1;
     }
     return 0;
