@@ -8,7 +8,7 @@ use core::{
 use ax_fs_ng::vfs::{FileBackend, FileFlags, FsContext};
 use ax_io::{Seek, SeekFrom};
 use axfs_ng_vfs::{
-    DirectoryCursor, DirectoryReadState, Location, Metadata, MountUseGuard, NodeFlags,
+    DetachedMount,     DirectoryCursor, DirectoryReadState, Location, Metadata, MountUseGuard, NodeFlags,
     PinnedLocation, VfsResult,
 };
 use axpoll::{IoEvents, Pollable};
@@ -206,6 +206,7 @@ pub struct File {
     poll_source: Option<Arc<dyn Pollable + Send + Sync>>,
     nonblock: AtomicBool,
     append: AtomicBool,
+    detached_mount: Option<DetachedMount>,
     _mount_use: MountUseGuard,
 }
 
@@ -213,6 +214,19 @@ impl File {
     pub fn new(inner: ax_fs_ng::File, open_flags: u32) -> VfsResult<Self> {
         let poll_source = crate::pseudofs::poll_source(inner.location().entry());
         Self::with_io(inner, open_flags, None, poll_source)
+    }
+
+    pub(crate) fn new_detached_mount(mount: DetachedMount, open_flags: u32) -> VfsResult<Self> {
+        use ax_fs_ng::vfs::{FileBackend, FileFlags};
+
+        let inner = ax_fs_ng::File::new(FileBackend::Direct(mount.root_location()), FileFlags::PATH);
+        let mut file = Self::new(inner, open_flags)?;
+        file.detached_mount = Some(mount);
+        Ok(file)
+    }
+
+    pub(crate) fn detached_mount(&self) -> Option<&DetachedMount> {
+        self.detached_mount.as_ref()
     }
 
     pub(crate) fn new_device(
@@ -242,6 +256,7 @@ impl File {
             poll_source,
             nonblock: AtomicBool::new(false),
             append: AtomicBool::new(open_flags & O_APPEND != 0),
+            detached_mount: None,
             _mount_use: mount_use,
         })
     }
@@ -454,9 +469,9 @@ pub struct Directory {
     /// O_PATH on directory descriptors — open(dir, O_PATH|O_DIRECTORY)
     /// must reject fchmod just like O_PATH on a regular file).
     open_flags: u32,
-    /// Whether this is the original handle returned by fsmount(2).
+    /// Whether this is an original detached mount handle.
     /// Reopening it as a normal directory deliberately drops this authority.
-    detached_mount_handle: bool,
+    detached_mount: Option<DetachedMount>,
 }
 
 pub(crate) struct DirectoryPosition {
@@ -466,14 +481,18 @@ pub(crate) struct DirectoryPosition {
 
 impl Directory {
     pub fn new(inner: Location, open_flags: u32) -> VfsResult<Self> {
-        Self::with_kind(inner, open_flags, false)
+        Self::with_kind(inner, open_flags, None)
     }
 
-    pub(crate) fn new_detached_mount(inner: Location, open_flags: u32) -> VfsResult<Self> {
-        Self::with_kind(inner, open_flags, true)
+    pub(crate) fn new_detached_mount(mount: DetachedMount, open_flags: u32) -> VfsResult<Self> {
+        Self::with_kind(mount.root_location(), open_flags, Some(mount))
     }
 
-    fn with_kind(inner: Location, open_flags: u32, detached_mount_handle: bool) -> VfsResult<Self> {
+    fn with_kind(
+        inner: Location,
+        open_flags: u32,
+        detached_mount: Option<DetachedMount>,
+    ) -> VfsResult<Self> {
         Ok(Self {
             inner: PinnedLocation::new(inner)?,
             position: Mutex::new(DirectoryPosition {
@@ -481,7 +500,7 @@ impl Directory {
                 read_state: None,
             }),
             open_flags,
-            detached_mount_handle,
+            detached_mount,
         })
     }
 
@@ -490,8 +509,8 @@ impl Directory {
         self.inner.location()
     }
 
-    pub(crate) fn is_detached_mount_handle(&self) -> bool {
-        self.detached_mount_handle
+    pub(crate) fn detached_mount(&self) -> Option<&DetachedMount> {
+        self.detached_mount.as_ref()
     }
 }
 

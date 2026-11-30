@@ -2,19 +2,19 @@ use alloc::{borrow::Cow, boxed::Box, string::String, sync::Arc};
 use core::ffi::{c_char, c_void};
 
 use axfs_ng_vfs::{
-    AtimePolicy, Filesystem, Location, MountConfigContext, MountFlags, MountOptions,
+    AtimePolicy, DetachedMount, Filesystem, Location, MountConfigContext, MountFlags, MountOptions,
     MountParameter, MountRequest, Mountpoint,
 };
 use axpoll::{IoEvents, Pollable};
 use linux_raw_sys::general::{
-    AT_EMPTY_PATH, FSMOUNT_CLOEXEC, FSOPEN_CLOEXEC, MOUNT_ATTR__ATIME, MOUNT_ATTR_NOATIME,
+    AT_EMPTY_PATH, AT_NO_AUTOMOUNT, AT_RECURSIVE, AT_SYMLINK_NOFOLLOW, FSMOUNT_CLOEXEC, FSOPEN_CLOEXEC, MOUNT_ATTR__ATIME, MOUNT_ATTR_NOATIME,
     MOUNT_ATTR_NODEV, MOUNT_ATTR_NOEXEC, MOUNT_ATTR_NOSUID, MOUNT_ATTR_RDONLY,
-    MOUNT_ATTR_STRICTATIME, MOVE_MOUNT_F_EMPTY_PATH, O_PATH, fsconfig_command,
+    MOUNT_ATTR_STRICTATIME, MOVE_MOUNT_F_EMPTY_PATH, OPEN_TREE_CLONE, OPEN_TREE_CLOEXEC, O_PATH, fsconfig_command,
 };
 
 use crate::{
     Errno, StarryError, StarryResult,
-    file::{Directory, FileLike},
+    file::{Directory, File, FileLike, add_file_like, get_file_like, resolve_at_checked},
     mm::{VmPtr, vm_load_string},
     sync::Mutex,
 };
@@ -326,20 +326,70 @@ pub fn sys_fsmount(
         MountPhase::Reconfiguring { .. } => return Err(StarryError::ResourceBusy),
         _ => return Err(StarryError::InvalidInput),
     };
-    let mountpoint =
-        Mountpoint::new_root_with_source(filesystem, source.as_deref().unwrap_or("none"));
-    mountpoint.set_mount_options(MountOptions {
-        flags: attribute_restrictions(mount_attributes),
-        atime: AtimePolicy::Relative,
-    });
+    let mount = DetachedMount::new(
+        filesystem,
+        source.as_deref().unwrap_or("none"),
+        MountOptions {
+            flags: attribute_restrictions(mount_attributes),
+            atime: AtimePolicy::Relative,
+        },
+    );
     let filesystem = filesystem.clone();
-    let fd = Directory::new_detached_mount(mountpoint.root_location(), O_PATH)?
+    let fd = Directory::new_detached_mount(mount, O_PATH)?
         .add_to_fd_table(flags & FSMOUNT_CLOEXEC != 0)?;
     *phase = MountPhase::Reconfiguring {
         filesystem,
         readonly: false,
     };
     Ok(fd as isize)
+}
+
+pub fn sys_open_tree(
+    current: &crate::task::UserTaskRef,
+    dirfd: i32,
+    path: *const c_char,
+    flags: u32,
+) -> StarryResult<isize> {
+    const VALID_FLAGS: u32 = AT_EMPTY_PATH
+        | AT_NO_AUTOMOUNT
+        | AT_RECURSIVE
+        | AT_SYMLINK_NOFOLLOW
+        | OPEN_TREE_CLONE
+        | OPEN_TREE_CLOEXEC;
+    let clone = flags & OPEN_TREE_CLONE != 0;
+    let recursive = flags & AT_RECURSIVE != 0;
+    if flags & !VALID_FLAGS != 0 || (recursive && !clone) {
+        return Err(StarryError::InvalidInput);
+    }
+    let credentials = current.as_thread().cred();
+    if clone && !credentials.has_cap_sys_admin() {
+        return Err(StarryError::OperationNotPermitted);
+    }
+    let path = vm_load_string(current, path)?;
+    let mutation = super::mutation_credentials(&credentials);
+    let location = resolve_at_checked(dirfd, Some(&path), flags, |directory| {
+        ax_fs_ng::FsContext::check_permission(
+            directory,
+            &mutation,
+            axfs_ng_vfs::NodePermission::OTHER_EXEC,
+        )
+    })?
+    .into_file()
+    .ok_or(StarryError::InvalidInput)?;
+    let is_dir = location.is_dir();
+    let detached = clone.then(|| location.clone_detached_mount(recursive)).transpose()?;
+    let file: Arc<dyn FileLike> = match (is_dir, detached) {
+        (true, Some(mount)) => Arc::new(Directory::new_detached_mount(mount, O_PATH)?),
+        (true, None) => Arc::new(Directory::new(location, O_PATH)?),
+        (false, Some(mount)) => Arc::new(File::new_detached_mount(mount, O_PATH)?),
+        (false, None) => {
+            use ax_fs_ng::vfs::{FileBackend, FileFlags};
+
+            let file = ax_fs_ng::File::new(FileBackend::Direct(location), FileFlags::PATH);
+            Arc::new(File::new(file, O_PATH)?)
+        }
+    };
+    Ok(add_file_like(file, flags & OPEN_TREE_CLOEXEC != 0)? as isize)
 }
 
 pub fn sys_move_mount(
@@ -357,10 +407,12 @@ pub fn sys_move_mount(
         return Err(crate::StarryError::OperationNotPermitted);
     }
 
-    let source = Directory::from_fd(from_dirfd)?;
-    if !source.is_detached_mount_handle() {
-        return Err(StarryError::InvalidInput);
-    }
+    let source = get_file_like(from_dirfd)?;
+    let mount = source
+        .downcast_ref::<Directory>()
+        .and_then(Directory::detached_mount)
+        .or_else(|| source.downcast_ref::<File>().and_then(File::detached_mount))
+        .ok_or(StarryError::InvalidInput)?;
     let path = vm_load_string(current, to_path)?;
     let fs_context = ax_fs_ng::vfs::current_fs_context();
     let mount_namespace = fs_context.lock().mount_namespace().clone();
@@ -369,7 +421,7 @@ pub fn sys_move_mount(
     } else {
         crate::file::with_fs(to_dirfd, |fs| Ok(fs.resolve(&path)?))?
     };
-    source.inner().mountpoint().attach_detached(&target)?;
+    mount.attach(&target)?;
     crate::file::notify_mount_namespace_changed(&mount_namespace);
     Ok(0)
 }
@@ -405,17 +457,16 @@ pub fn sys_mount_setattr(
     let attributes = attributes.vm_read(current)?;
     let update = parse_mount_attributes(&attributes)?;
 
-    let directory = Directory::from_fd(dirfd)?;
-    if !directory.inner().is_root_of_mount() {
+    let location = crate::file::resolve_fd(dirfd)?
+        .into_file()
+        .ok_or(StarryError::InvalidInput)?;
+    if !location.is_root_of_mount() {
         return Err(StarryError::InvalidInput);
     }
     let fs_context = ax_fs_ng::vfs::current_fs_context();
     let mount_namespace = fs_context.lock().mount_namespace().clone();
-    let is_visible = mount_namespace
-        .walk_tree()
-        .into_iter()
-        .any(|(_, _, mountpoint)| Arc::ptr_eq(&mountpoint, directory.inner().mountpoint()));
-    update.apply(directory.inner().mountpoint());
+    let is_visible = mount_namespace.contains_mountpoint(location.mountpoint());
+    update.apply(location.mountpoint());
     if is_visible {
         crate::file::notify_mount_namespace_changed(&mount_namespace);
     }

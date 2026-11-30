@@ -251,6 +251,61 @@ impl Deref for PinnedLocation {
     }
 }
 
+/// Owns an anonymous mount tree until it is attached or its handle closes.
+pub struct DetachedMount {
+    root: Arc<Mountpoint>,
+    attached: AtomicBool,
+}
+
+impl DetachedMount {
+    pub fn new(filesystem: &Filesystem, source: &str, options: MountOptions) -> Self {
+        let root = Mountpoint::new_root_with_source(filesystem, source);
+        root.set_mount_options(options);
+        Self::from_root(root)
+    }
+
+    fn from_root(root: Arc<Mountpoint>) -> Self {
+        Self {
+            root,
+            attached: AtomicBool::new(false),
+        }
+    }
+
+    pub fn root_location(&self) -> Location {
+        self.root.root_location()
+    }
+
+    pub fn attach(&self, target: &Location) -> VfsResult<()> {
+        self.root.attach_detached(target)?;
+        self.attached.store(true, Ordering::Release);
+        Ok(())
+    }
+}
+
+impl Drop for DetachedMount {
+    fn drop(&mut self) {
+        if self.attached.load(Ordering::Acquire) {
+            return;
+        }
+        let domain = self.root.domain();
+        let topology = domain.topology.lock();
+        let mut unlinked = vec![self.root.clone()];
+        let mut index = 0;
+        while index < unlinked.len() {
+            let mount = unlinked[index].clone();
+            let children = core::mem::take(&mut *mount.children.lock());
+            unlinked.extend(children.into_values());
+            mount.location.lock().take();
+            mount.leave_propagation_relations_locked();
+            index += 1;
+        }
+        domain.topology_changed();
+        drop(topology);
+        // Releasing final filesystem owners may invoke sleepable callbacks.
+        drop(unlinked);
+    }
+}
+
 type MountCopies = Vec<(Arc<Mountpoint>, Arc<Mountpoint>)>;
 
 #[derive(Debug)]
@@ -424,10 +479,10 @@ impl Mountpoint {
         Self::new_with_device_source(fs, None, device, source)
     }
 
-    fn bind(source: &Location, location_in_parent: Location, recursive: bool) -> Arc<Self> {
+    fn bind(source: &Location, location_in_parent: Option<Location>, recursive: bool) -> Arc<Self> {
         let result = Self::new_with_root_and_source(
             source.entry.clone(),
-            Some(location_in_parent),
+            location_in_parent,
             source.mountpoint.device(),
             source.mountpoint.source.clone(),
             source.mountpoint.filesystem_state.clone(),
@@ -810,7 +865,9 @@ impl Mountpoint {
         if new_location.is_mountpoint() {
             return Err(VfsError::ResourceBusy);
         }
-        new_location.check_is_dir()?;
+        if self.root.is_dir() != new_location.entry.is_dir() {
+            return Err(VfsError::NotADirectory);
+        }
 
         let root_location = self.root_location();
         let mut current = Some(new_location.clone());
@@ -1322,6 +1379,18 @@ impl Location {
         Ok(result)
     }
 
+    /// Copies the mount at this path without attaching it to a destination.
+    pub fn clone_detached_mount(&self, recursive: bool) -> VfsResult<DetachedMount> {
+        let domain = self.mountpoint.domain();
+        let _topology = domain.topology.lock();
+        if self.mountpoint.is_unbindable() {
+            return Err(VfsError::InvalidInput);
+        }
+        let root = Mountpoint::bind(self, None, recursive);
+        domain.topology_changed();
+        Ok(DetachedMount::from_root(root))
+    }
+
     pub fn bind_mount(&self, source: &Self, recursive: bool) -> VfsResult<Arc<Mountpoint>> {
         self.mountpoint.check_domain(source.mountpoint())?;
         let _topology = self.mountpoint.domain().topology.lock();
@@ -1340,7 +1409,7 @@ impl Location {
         {
             return Err(VfsError::ResourceBusy);
         }
-        let result = Mountpoint::bind(source, self.clone(), recursive);
+        let result = Mountpoint::bind(source, Some(self.clone()), recursive);
         if source.mountpoint().is_shared() {
             result.join_shared_group_locked(source.mountpoint());
         } else if source.mountpoint().is_slave() {
@@ -2046,7 +2115,7 @@ mod tests {
             make_child_dir_entry(Some(root_loc.entry().clone()), "bind"),
         );
 
-        let bound = Mountpoint::bind(&root_loc, bind_target, false);
+        let bound = Mountpoint::bind(&root_loc, Some(bind_target), false);
         assert_eq!(bound.source(), "/dev/vda");
 
         let cloned = root.clone_tree();
