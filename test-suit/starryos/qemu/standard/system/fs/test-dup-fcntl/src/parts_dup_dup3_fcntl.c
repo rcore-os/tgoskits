@@ -48,6 +48,60 @@ static int check_sendfile_to_fifo_with_append(void)
     return fail;
 }
 
+static void check_sendfile_offset_writeback(int output, int input)
+{
+    enum { transfer_size = 8193 };
+    size_t page_size = (size_t)sysconf(_SC_PAGESIZE);
+    off_t *offset = mmap(NULL, page_size, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(offset != MAP_FAILED, "分配 sendfile 偏移页");
+    if (offset == MAP_FAILED) return;
+
+    *offset = 1;
+    int protection = mprotect(offset, page_size, PROT_READ);
+    CHECK_RET(protection, 0, "将 sendfile 偏移页改为只读");
+    if (protection != 0) {
+        munmap(offset, page_size);
+        return;
+    }
+
+    CHECK_ERR(syscall(SYS_sendfile, output, input, offset, 1), EFAULT,
+              "追加拒绝后仍尝试写回 sendfile 偏移");
+    CHECK_RET(*offset, 1, "写回失败后保留用户偏移");
+    CHECK_RET(lseek(output, 0, SEEK_CUR), 1, "追加拒绝后保留输出文件位置");
+    struct stat status = {0};
+    CHECK_RET(fstat(output, &status), 0, "查询追加目标");
+    CHECK_RET(status.st_size, 5, "追加拒绝后输出文件长度不变");
+    CHECK_ERR(syscall(SYS_sendfile, output, -1, offset, 1), EFAULT,
+              "sendfile 偏移写回错误优先于 EBADF");
+
+    int src = (int)syscall(SYS_memfd_create, "sendfile-src", 0);
+    int dst = (int)syscall(SYS_memfd_create, "sendfile-dst", 0);
+    CHECK(src >= 0 && dst >= 0, "创建 sendfile 大块传输文件");
+    if (src >= 0 && dst >= 0) {
+        CHECK_RET(ftruncate(src, transfer_size + 1), 0, "准备跨多个传输块的输入");
+        CHECK_RET(pwrite(src, "x", 1, transfer_size), 1, "写入输入文件末字节");
+        CHECK_ERR(syscall(SYS_sendfile, dst, src, offset, 0), EFAULT,
+                  "零长度 sendfile 仍尝试写回偏移");
+        CHECK_ERR(syscall(SYS_sendfile, dst, src, offset, transfer_size), EFAULT,
+                  "传输完成后报告 sendfile 偏移写回错误");
+        CHECK_RET(lseek(dst, 0, SEEK_CUR), transfer_size, "写回失败前已完成全部传输");
+        char last = 0;
+        CHECK_RET(pread(dst, &last, 1, transfer_size - 1), 1, "读回目标文件末字节");
+        CHECK(last == 'x', "写回失败保留已传输的数据");
+
+        off_t writable_offset = 1;
+        CHECK_RET(lseek(dst, 0, SEEK_SET), 0, "重置目标文件位置");
+        CHECK_RET(syscall(SYS_sendfile, dst, src, &writable_offset, transfer_size),
+                  transfer_size, "偏移可写时完整传输");
+        CHECK_RET(writable_offset, transfer_size + 1, "写回 sendfile 最终偏移");
+        CHECK_RET(lseek(src, 0, SEEK_CUR), 0, "显式偏移不移动输入文件位置");
+    }
+    if (src >= 0) close(src);
+    if (dst >= 0) close(dst);
+    munmap(offset, page_size);
+}
+
 static int check_memfd_append(int input)
 {
     int fail = 0;
@@ -267,6 +321,7 @@ int parts_dup_dup3_fcntl(void)
         errno = 0;
         CHECK_ERR(sendfile(fd, input, NULL, 0), EINVAL,
                   "sendfile 拒绝通过 F_SETFL 启用的 O_APPEND");
+        check_sendfile_offset_writeback(fd, input);
         fail += check_memfd_append(input);
         close(input);
     }
