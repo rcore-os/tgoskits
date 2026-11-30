@@ -4,9 +4,8 @@
 // monitor path: socket() with SOCK_RAW + protocol 15, bind() with a
 // non-zero nl_groups bitmask to subscribe, setsockopt SO_RCVBUF to size
 // the buffer, and a non-blocking read that should return EAGAIN when no
-// uevents have been broadcast.  Real broadcast emission is exercised in
-// downstream M5 work (kernel device hotplug); this test pins the socket
-// surface that libudev relies on.
+// uevents have been broadcast. It also checks that two uevent sockets in one
+// process receive different automatic port IDs.
 
 #include "test_framework.h"
 
@@ -74,8 +73,7 @@ int main(void) {
     CHECK(n == -1 && (errno == EAGAIN || errno == EWOULDBLOCK),
           "empty uevent queue → EAGAIN");
 
-    // A second independent socket should bind cleanly (registry must
-    // accept multiple subscribers).
+    // The same process can listen on multiple ports in the same protocol.
     int fd2 = socket(AF_NETLINK, SOCK_RAW, NETLINK_KOBJECT_UEVENT);
     CHECK(fd2 >= 0, "second uevent socket");
     if (fd2 >= 0) {
@@ -84,6 +82,12 @@ int main(void) {
         a2.nl_groups = 2;
         CHECK_RET(bind(fd2, (struct sockaddr *)&a2, sizeof(a2)), 0,
                   "second bind(nl_groups=2)");
+        socklen_t a2len = sizeof(a2);
+        CHECK_RET(getsockname(fd2, (struct sockaddr *)&a2, &a2len), 0,
+                  "get the second socket's port");
+        CHECK(got.nl_pid != 0 && a2.nl_pid != 0 && got.nl_pid != a2.nl_pid,
+              "automatic ports are unique for sockets of the same process");
+
         close(fd2);
     }
 
