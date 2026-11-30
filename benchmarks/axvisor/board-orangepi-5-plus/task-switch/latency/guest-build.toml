@@ -1,0 +1,15 @@
+# Single-vCPU image for the dedicated FIFO task-switch benchmark.
+package = "task-switch"
+target = "aarch64-unknown-none-softfloat"
+features = ["task-switch-latency"]
+log = "Info"
+max_cpu_num = 1
+to_bin = true
+rustflags = [
+    "-Ctarget-cpu=cortex-a76",
+    "-Ctarget-feature=-neon",
+    "-Cllvm-args=--max-store-memcpy=16",
+]
+
+[runtime]
+scheduler_tick_ms = 60000
