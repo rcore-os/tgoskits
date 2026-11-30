@@ -340,6 +340,15 @@ pub struct BlockDeviceNode {
     pub descriptor: ax_block::VolumeDescriptor,
 }
 
+impl BlockDeviceNode {
+    /// Reads bytes from this disk or partition using its validated layout.
+    pub fn read_at(&self, offset: u64, buffer: &mut [u8]) -> axfs_ng_vfs::VfsResult<usize> {
+        self.handle
+            .read_volume_at(&self.descriptor, offset, buffer)
+            .map_err(crate::block_error_to_vfs_error)
+    }
+}
+
 /// Describes device nodes from cached validated layout, without filesystem I/O.
 /// An exclusively mounted filesystem therefore does not block device discovery.
 pub fn block_device_nodes() -> axfs_ng_vfs::VfsResult<Vec<BlockDeviceNode>> {

@@ -62,7 +62,10 @@ use alloc::{
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use ax_lazyinit::OnceLock;
-use axfs_ng_vfs::{DeviceId, Filesystem, NodeFlags, SpecialNodeKind, VfsError, VfsResult};
+use axfs_ng_vfs::{
+    DeviceId, Filesystem, MetadataUpdate, NodeFlags, NodeOps, NodePermission, SpecialNodeKind,
+    VfsError, VfsResult,
+};
 
 use crate::{device::BlockDeviceDriver, sync::Mutex};
 
@@ -249,8 +252,8 @@ impl DeviceDriver for PhysicalBlock {
             .ok_or(VfsError::ValueOverflow)
     }
 
-    fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
-        Err(VfsError::Io)
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+        self.0.read_at(offset, buf)
     }
 
     fn write_at(&self, _buf: &[u8], _offset: u64) -> VfsResult<usize> {
@@ -258,7 +261,7 @@ impl DeviceDriver for PhysicalBlock {
     }
 
     fn flags(&self) -> NodeFlags {
-        NodeFlags::NON_CACHEABLE
+        NodeFlags::NON_CACHEABLE | NodeFlags::BLOCKING
     }
 }
 
@@ -564,10 +567,13 @@ fn builder(
         );
     }
     for (name, id, driver) in block_nodes {
-        root.add(
-            name,
-            DeviceNode::new(fs.clone(), SpecialNodeKind::BlockDevice, id, driver).into_ops(),
-        );
+        let node = DeviceNode::new(fs.clone(), SpecialNodeKind::BlockDevice, id, driver);
+        node.update_metadata(MetadataUpdate {
+            mode: Some(NodePermission::from_bits_truncate(0o600)),
+            ..Default::default()
+        })
+        .expect("block node metadata");
+        root.add(name, node.into_ops());
     }
     if ax_display::has_display() {
         root.add(
