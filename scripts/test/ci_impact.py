@@ -65,16 +65,19 @@ CI_OWNED_APP_INPUTS = (
     (Path("apps/arceos/ivshmem-pci"), "axvisor:qemu:aarch64"),
     (Path("apps/arceos/ivc_publisher"), "axvisor:qemu:aarch64"),
     (Path("apps/arceos/ivc_subscriber"), "axvisor:qemu:aarch64"),
+    # These heterogeneous peer sources feed the managed mix image bundle. A
+    # source change selects the QEMU check, but the runtime uses the release.
+    (Path("apps/common/ivc"), "axvisor:qemu:aarch64"),
     (Path("apps/linux/ivshmem"), "axvisor:qemu:aarch64"),
+    (Path("apps/starry/ivshmem"), "axvisor:qemu:aarch64"),
+    (Path("apps/zephyr/ivshmem"), "axvisor:qemu:aarch64"),
     # StarryOS now owns its local v2 implementation, so changes to the Message
     # V1 transport no longer reach AxVisor through the StarryOS dependency graph.
     (Path("virtualization/axivc"), "axvisor:qemu:aarch64"),
 )
 
-# The aggregate mixed-OS QEMU case needs prepared Linux and Zephyr inputs and is
-# manual-only. StarryOS device-adapter changes nevertheless have a narrow,
-# executable CI route through the standard aarch64 Starry QEMU checks. Do not
-# route them to the ArceOS-only ivshmem-mesh case.
+# The mixed-OS QEMU case uses a managed guest image. Its StarryOS device-adapter
+# inputs still need normal package impact in addition to selecting that case.
 STARRY_IVSHMEM_DEVICE_INPUTS = frozenset(
     {
         Path("os/StarryOS/kernel/src/pseudofs/dev/axivc.rs"),
@@ -297,8 +300,7 @@ def analyze_changed_paths(
 
         for path in impact_paths:
             if path in STARRY_IVSHMEM_DEVICE_INPUTS:
-                input_selections.add("starry:qemu:aarch64")
-                continue
+                input_selections.add("axvisor:qemu:aarch64")
             if _test_suite_os(path) is not None:
                 test_suite_paths.add(path.as_posix())
                 continue
@@ -670,7 +672,6 @@ def _package_axtest_arches(package: dict) -> set[str]:
 def _is_known_input_path(path: Path) -> bool:
     return (
         _test_suite_os(path) is not None
-        or path in STARRY_IVSHMEM_DEVICE_INPUTS
         or bool(_known_input_selections(path))
     )
 

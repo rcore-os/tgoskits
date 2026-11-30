@@ -11,7 +11,7 @@
 | AArch64 | `memory-web` | `memory-root` → `dashboard` | 全组，无盘Memory根 |
 | AArch64 | `pci-memory-test` | ECAM发现、BAR2边界、memory decode与写入读回 | 上游新增专项 |
 | AArch64 | `ivshmem-mesh` | 99 台 ArceOS 客户机完成 4851 对、9702 个方向的 ivshmem Message V1 全互联 | 全组，一项 |
-| AArch64 | `ivshmem-mix` | ArceOS、Linux、StarryOS、Zephyr 四端完成 6 对、12 个方向 | 手动，前置输入不随 CI 打包 |
+| AArch64 | `ivshmem-mix` | ArceOS、Linux、StarryOS、Zephyr 四端完成 6 对、12 个方向 | 合并作业，managed image |
 | RISC-V64 | `smoke` | `shell-and-block` → `smp-ipi` | 只选择 `shell-and-block` |
 | LoongArch64 | `smoke` | `shell-and-block` | 全组 |
 | Intel VMX | `smoke` | `shell-and-block` | 全组 |
@@ -20,7 +20,7 @@
 | AMD SVM | `smoke` | `shell-and-block` | 全组 |
 | AMD SVM | `functional` | `direct-acpi` → `ovmf-acpi` → `pci-enumeration` → `pci-block-rw` → `pci-block-ro` | 全组 |
 
-ivshmem 的活跃端到端验收只保留三项：当前 CI 中的 `ivshmem-mesh`、需要预先准备 Linux/Zephyr 输入的 `ivshmem-mix`，以及 Orange Pi 实体板上的原生 Zephyr→StarryOS benchmark。`ivshmem-mesh` 的主 CI 选择以 `.github/ci/checks/axvisor.toml` 的 `command` 和 `check.suite.cases` 为准；后两项未进入 CI，因为当前仓库没有可直接消费的、已验证的配套输入。夜间 GICv2/GICv3 检查在 `apps/axvisor` 分别启动。SVM 执行需要 AMD KVM。
+ivshmem 的活跃端到端验收只保留三项：主 CI 合并作业 `test-axvisor-aarch64-qemu-http-ivshmem` 中的 `ivshmem-mesh` 和 managed-image `ivshmem-mix`，以及 Orange Pi 实体板上的原生 Zephyr→StarryOS benchmark。该合并作业通过一条 `cargo xtask` 调用依次选择 HTTP control-plane、`ivshmem-mesh` 和 `ivshmem-mix`；Linux、StarryOS 与 Zephyr 客户机来自既有 `qemu-aarch64` bundle 的 `ivshmem-mix/` 子树，ArceOS peer 继续从当前 checkout 构建。实体板 benchmark 依赖 tgosimages 构建后手动复制到板卡 `/guest` 的归档，不在 TGOSKits 执行机运行 builder 或 shell 准备。夜间 GICv2/GICv3 检查在 `apps/axvisor` 分别启动。SVM 执行需要 AMD KVM。
 
 ## 执行与单项选择
 
@@ -37,8 +37,7 @@ cargo xtask axvisor test qemu --arch aarch64 \
 cargo xtask axvisor test qemu --arch aarch64 \
   --test-case qemu/aarch64/ivshmem-mesh
 
-# 混合四端单项入口。按 ivshmem-mix/README.md 准备全部输入；
-# 当前 CI 不提供这些输入。
+# 四端单项；Linux、StarryOS 和 Zephyr 输入由 managed image 自动准备。
 cargo xtask axvisor test qemu --arch aarch64 \
   --test-case qemu/aarch64/ivshmem-mix
 
@@ -55,13 +54,12 @@ cargo xtask axvisor test qemu --arch x86_64 \
 
 CI 作业在 `.github/ci/checks/axvisor.toml` 登记。`command` 与 `check.suite.cases` 同步选择整组或限定成员。增量路由按实际成员及其依赖选择，同组成员合入一条命令，避免拆成多次启动。
 
-`ivshmem-mix` 使用四个客户机操作系统，共 `C(4,2)=6` 对、`12` 个方向。夹具要求提供与 Linux guest 内核匹配的 KDIR、`Image` 和 `include/config/kernel.release`，Linux 交叉编译器与 AArch64 BusyBox，`aarch64-linux-musl-gcc` 和对应的 `ar`，位于 west workspace 的 Zephyr source 与 Zephyr 交叉编译器；BusyBox 动态链接时还需匹配的 musl loader。缺少任一项时 `host_prepare` 在启动前失败，不能解释为跳过，也不能只换 host 配置后复用旧 guest 镜像。实际命令和完整输入变量见 [ivshmem-mix README](aarch64/ivshmem-mix/README.md)。
+`ivshmem-mix` 使用四个客户机操作系统，共 `C(4,2)=6` 对、`12` 个方向。Linux、StarryOS 和 Zephyr 的 kernel、initramfs 与 runtime DTB 从同一个已发布 `qemu-aarch64` bundle 的 `ivshmem-mix/` 子树取得；本次升级现有 `qemu-aarch64` 发布条目，不依赖独立的 registry image。axbuild 根据 checked-in VM 配置引用自动拉取和校验。ArceOS peer 继续通过现有 `arceos_build_configs` 从当前源码构建。仓库中的 Linux、StarryOS 和 Zephyr 客户机源码是 bundle 的生产输入；修改这些源码仍会选中 AxVisor aarch64 QEMU 检查，但运行前需在 tgosimages 重新生成并发布 bundle。实际路径和本地预发布 registry 覆盖方式见 [ivshmem-mix README](aarch64/ivshmem-mix/README.md)。
 
-Orange Pi 原生 benchmark 的入口与输入说明见 [`ivshmem-benchmark/README.md`](../../../benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/README.md)。它需要真实 OrangePi-5-Plus、同源 StarryOS/Zephyr artifact 和板卡 runner，因此保留为手工实板验收：
+Orange Pi 原生 benchmark 的入口与输入说明见 [`ivshmem-benchmark/README.md`](../../../benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/README.md)。它在 tgosimages 构建机使用 [`scripts/apps/ivshmem-board-artifacts.sh`](https://github.com/rcore-os/tgosimages/blob/main/scripts/apps/ivshmem-board-artifacts.sh) 生成同源 StarryOS/Zephyr 归档，操作者再将归档的 `guest/.` 复制到实体板 `/guest/`。TGOSKits 执行机不需要 tgosimages 环境或 shell 资产准备，因此保留为手工实板验收：
 
 ```sh
-AXIVC_BENCH_ARTIFACT_DIR=/path/to/ivc-stage \
-  cargo xtask axvisor test board \
+cargo xtask axvisor test board \
   --board orangepi-5-plus-ivshmem-benchmark \
   --board-type OrangePi-5-Plus
 ```
@@ -82,7 +80,7 @@ AXIVC_BENCH_ARTIFACT_DIR=/path/to/ivc-stage \
 - x86 NVMe 基础组不能与 passthrough functional 顺序合批：直通客户机启动会按内核契约释放宿主磁盘文件系统，后续成员无法再从 builtin 读取资产。functional 保持无盘宿主。
 - `pci-memory-test` 保留上游4核、4GiB、无盘宿主及专用ECAM客户机环境；本次变基只迁移路径，不把它并入8GiB磁盘根general或SMP1的memory-web。
 - `ivshmem-mesh` 保留独立宿主启动，因为用例要装载 99 台 ArceOS 客户机，逐台检查它们与其余 98 台的收发和 ACK 会话；不能并入 general 的固定客户机集合。
-- `ivshmem-mix` 的 Linux 与 Zephyr 输入需要内核匹配和外部工具链准备，`ivshmem-mesh` 的 ArceOS-only 输入不能替代四端协议与适配器验证。
+- `ivshmem-mix` 使用包含匹配 Linux 模块和异构工作负载的 managed image，`ivshmem-mesh` 的 ArceOS-only 输入不能替代四端协议与适配器验证。
 - 最小 `web` 的 browser-console 明确要求完整 UI 不存在，不能与 `web-ui` 构建合并。
 - `memory-web` 验证 Memory 根，磁盘场景验证 NVMe 根，保留两种启动条件。
 - 夜间 GICv2/GICv3 使用不同中断控制器；LoongArch 当前只有一个 normal 组。

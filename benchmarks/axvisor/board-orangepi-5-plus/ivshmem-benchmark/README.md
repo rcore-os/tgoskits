@@ -1,8 +1,8 @@
 # Orange Pi 5 Plus 原生 Starry/Zephyr ivshmem benchmark
 
 该板卡用例通过原生 `ivshmem-pci` 端点运行真实的 Zephyr producer 和
-StarryOS consumer。两台客户机都从 AxVisor host initramfs 启动，不会写入
-板卡持久 Linux 根文件系统。
+StarryOS consumer。板卡宿主从 `/dev/mmcblk0p2` 的 ext4 根文件系统启动，
+两台客户机从 `/guest/ivshmem/benchmark` 读取配套内核、initramfs 和 Zephyr DTB。
 
 运行时只保留一个性能场景：Zephyr producer 通过当前共享 payload descriptor
 API 向 StarryOS consumer 发送数据，StarryOS 在 descriptor 回调内完成逐字节
@@ -18,41 +18,18 @@ AXVISOR_IVC_BENCH_RESULT=PASS cases=4 testTime=100 bytes=1232076800 chunks=400
 
 ## 缓存模式
 
-[`prepare-assets.sh`](./prepare-assets.sh) 用 `AXIVC_BENCH_BAR2_CACHE`
-选择 ivshmem BAR2 的缓存策略。变量未设置时使用 `write-back`；正式
-性能用例只接受 `write-back`，`non-cacheable` 或其他值都会在读取 artifact
-或开始构建前直接失败。脚本从同一个已校验变量生成两份 guest 配置，因此
-Starry 和 Zephyr peer 的 `bar2_cache` 不会出现不一致。
+checked-in 的 [`guest-starry.toml`](./guest-starry.toml) 和
+[`guest-zephyr.toml`](./guest-zephyr.toml) 固定使用 `write-back`。canonical
+板卡用例不再通过环境变量或本地 shell 准备脚本选择缓存策略，也不在
+TGOSKits 执行机上运行 tgosimages 构建流程。
 
-现有 artifact 启动路径不设置额外变量时即运行 write-back pair：
-
-```sh
-AXIVC_BENCH_ARTIFACT_DIR=/path/to/ivc-stage \
-  cargo xtask axvisor test board \
-  --board orangepi-5-plus-ivshmem-benchmark \
-  --board-type OrangePi-5-Plus
-```
-
-也可以由本地 tgosimages checkout 同源构建 guest 并在一次板卡命令中完成
-write-back prepared 验证：
-
-```sh
-AXIVC_BENCH_PREPARED=1 \
-TGOSIMAGES_DIR=/path/to/tgosimages \
-  cargo xtask axvisor test board \
-  --board orangepi-5-plus-ivshmem-benchmark \
-  --board-type OrangePi-5-Plus
-```
-
-`prepare-assets.sh` 只接受 `AXIVC_BENCH_PREPARED=1` 和
-`AXIVC_BENCH_ITERATIONS=100`，并在调用 builder 时让 Starry 与 Zephyr 继承
-这两个应用构建变量。Starry 侧由
+Starry 与 Zephyr 必须由同一次 tgosimages 构建产生。Starry 侧由
 [`Makefile`](../../../../apps/starry/ivshmem/Makefile#L15)
 把 `AXIVC_BENCH_PREPARED` 和 `AXIVC_BENCH_ITERATIONS` 传给编译，Zephyr 侧由
 [`CMakeLists.txt`](../../../../apps/zephyr/ivshmem/samples/benchmark/CMakeLists.txt#L5)
-执行相同约束。使用预构建 artifact 时，两端必须由同一个
-`AXIVC_BENCH_PREPARED=1` 构建。显式设置为 `0` 只保留历史生成式构建，不能
-与正式成功规则或共享 descriptor fixture 混用。
+执行相同约束。正式镜像使用 `AXIVC_BENCH_PREPARED=1` 和
+100 次迭代构建；显式设置为 `0` 只保留历史生成式构建，不能与正式成功规则
+或共享 descriptor fixture 混用。
 
 AxVisor 从
 [`IvshmemPciOptions`](../../../../virtualization/axvm/src/configured/devices/ivshmem_pci.rs#L130)
@@ -75,10 +52,8 @@ init 脚本或应用开关传递，因此 Starry 的现有 cmdline 和 Zephyr �
 
 write-back 要求 Starry、Zephyr 及其设备后端来自同一源码状态并打包为配套
 artifact，且两者都实现 revision 2 与 `0x4001` 的严格组合。
-`AXIVC_BENCH_ARTIFACT_DIR`
-中的 `SHA256SUMS` 必须覆盖下面列出的整套输入。不能把一个模式的新 guest
-镜像与另一个模式或旧源码构建的镜像混用。使用 `TGOSIMAGES_DIR` 时，
-tgosimages checkout 也必须从同一工作区构建这组配套产物。
+tgosimages 镜像归档必须覆盖下面列出的整套输入，并保留其构建清单与校验和。
+不能把一个模式的新 guest 镜像与另一个模式或旧源码构建的镜像混用。
 
 当前信任边界只覆盖管理员明确配置为 CPU 一致的 AArch64 managed 环境。
 所有 peer 的 BAR2 必须位于同一 Inner Shareable coherent domain，host RAM
@@ -141,54 +116,59 @@ aperture；四个尺寸各运行 100 轮，共 400 次完整校验通过。正�
 
 ## 输入
 
-用例使用 tgosimages `ivc-rk3588.sh` 的产物。可以直接传入已经 staging 的目录：
+镜像由 tgosimages 的
+[`scripts/apps/ivshmem-board-artifacts.sh`](https://github.com/rcore-os/tgosimages/blob/main/scripts/apps/ivshmem-board-artifacts.sh)
+从指定的 TGOSKits Git ref 构建。Starry benchmark 用户态、Zephyr module/sample
+和 `guest-init.c` 的源码仍保存在 TGOSKits；builder 必须检出包含这些源码的
+ref，不能依赖 TGOSKits 执行机上的本地构建环境。
+
+在板卡原生 Linux 中手动把归档的 `guest` 子树复制到板卡根文件系统：
 
 ```sh
-AXIVC_BENCH_ARTIFACT_DIR=/path/to/ivc-stage \
-  cargo xtask axvisor test board \
-  --board orangepi-5-plus-ivshmem-benchmark \
-  --board-type OrangePi-5-Plus
+cp -a <archive-root>/guest/. /guest/
 ```
 
-也可以传入包含 builder 的本地 tgosimages checkout：
-
-```sh
-TGOSIMAGES_DIR=/path/to/tgosimages \
-  cargo xtask axvisor test board \
-  --board orangepi-5-plus-ivshmem-benchmark \
-  --board-type OrangePi-5-Plus
-```
-
-artifact 目录必须包含 `SHA256SUMS` 和以下 benchmark 产物：
+复制后必须存在：
 
 ```text
-guest/starry/orangepi-5-plus
-guest/zephyr/zephyr-ivc-benchmark.bin
-guest/zephyr/zephyr-ivc-benchmark.elf
-guest/zephyr/zephyr-ivc-benchmark.dtb
-usr/bin/ivc-starry-bench
+/guest/ivshmem/benchmark/
+├── starry/
+│   ├── orangepi-5-plus
+│   └── initramfs.cpio.gz
+└── zephyr/
+    ├── zephyr.bin
+    └── zephyr.dtb
 ```
 
-`prepare-assets.sh` 会校验 checksum，从同一份 Zephyr ELF 读取入口点和首个
-LOAD 地址，并要求物理地址与虚拟地址一致。它还会从 Zephyr runtime template
-删除编译期 `/pci@b000000` 节点，因为 AxVisor 会依据解析后的 runtime device
-graph 安装 PCI bridge。修改本用例后必须重新构建以下 fixture 输入：
-`guest/zephyr/zephyr-ivc-benchmark.{bin,elf,dtb,map}`、
-`usr/bin/ivc-starry-bench`，并重新生成 `artifact-manifest.toml`、
-`SHA256SUMS` 和 Starry benchmark initramfs。若现有
-`guest/starry/orangepi-5-plus` 不是来自支持 revision 2、`0x4001` 和当前共享
-descriptor API 的同一源码状态，也必须同时重建。
+Starry 配置使用已验证的 `0x4008_0000` entry/load，并将 initramfs 装载到
+`0x5000_0000`。Zephyr `.bin` 是 bootable ARM64 Image header：首条指令为
+32-bit branch，`0x38` 处为 `ARMd` magic；在 `CONFIG_ARM_MMU` 默认配置下，
+entry 和 kernel load 都是 `0x4000_0000`，runtime DTB GPA 固定为
+`0x4700_0000`。
 
-宿主构建环境还需要 `clang`、`rust-lld`、`readelf`，以及
-device-tree-compiler 提供的 `fdtget` 和 `fdtput`。
+归档中的 `zephyr.dtb` 必须已经是 runtime template：不得包含 AxVisor 自行
+安装的 `/pci@b000000` bridge，也不得保留指向该节点的 `zephyr,pcie-controller`
+chosen 属性。修改本用例后必须在 tgosimages 构建机重新生成整套 benchmark
+归档；TGOSKits 机器只负责运行板卡入口，不安装 `clang`、`rust-lld`、
+`fdtget`、`fdtput` 或 tgosimages 工具链。
 
-VM 配置路径继续使用日常的 workspace 内 `target/axbuild/...` 逻辑路径。
-axbuild 在解析 VM 配置时会把该前缀重映射到实际 Cargo target 目录。当前配置
-变量只提供 `workspace`、`package` 和 `tmpDir`，没有原生 target 变量，因此
-这里不新增等价占位符。
+板卡宿主构建直接使用
+[`guest-starry.toml`](./guest-starry.toml) 和
+[`guest-zephyr.toml`](./guest-zephyr.toml)。两份配置只引用固定
+`/guest/ivshmem/benchmark` 路径，因此板卡 commandline 必须挂载
+`/dev/mmcblk0p2` 的 ext4 根文件系统后，才允许启动客户机。
 
-该用例由 `cargo xtask axvisor test board` 发现并使用上述命令运行。
-复测 write-back 时必须重新生成或选择同一源码状态的配套 artifact，不能沿用
+完成复制后，从 TGOSKits 仓库根目录运行：
+
+```sh
+cargo xtask axvisor test board \
+  --board orangepi-5-plus-ivshmem-benchmark \
+  --board-type OrangePi-5-Plus
+```
+
+该用例由 `cargo xtask axvisor test board` 发现并使用上述命令运行；TGOSKits
+执行机不运行 tgosimages builder，也不执行 shell host preparation。
+复测 write-back 时必须重新生成同一源码状态的配套归档，不能沿用
 不支持 revision 2 与 `0x4001` 的旧镜像。接收完整校验、BAR2 搬运和端到端吞吐分别
 以 `ivc_read_shared()` 回调内的全量比较、共享 descriptor 写入段和端到端
 应用 ACK 累计时间为准。prepared 模式的发送和接收计时分别由

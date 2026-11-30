@@ -108,19 +108,20 @@ arch = "aarch64"
 cases = ["qemu/aarch64/memory-web"]
 
 [[check]]
-id = "test-axvisor-aarch64-qemu-http-control-plane-browser-console-ivc"
+id = "test-axvisor-aarch64-qemu-http-ivshmem"
 impact_targets = ["axvisor:aarch64"]
-name = "QEMU aarch64 · HTTP control-plane + browser console + ivshmem-mesh"
+name = "QEMU aarch64 · HTTP + ivshmem"
 timeout_minutes = 45
 node_version = "24"
 command = '''
-echo "==> axvisor aarch64 HTTP control-plane, browser console, and ivshmem-mesh"
+echo "==> axvisor aarch64 HTTP control-plane, ivshmem-mesh, and ivshmem-mix"
 # Keep all cases in one axbuild invocation. The QEMU runner groups cases by
 # Cargo identity before building, so equal AxVisor kernels are compiled once
 # and their per-case initramfs/runtime inputs are still prepared independently.
-# `ivshmem-mesh` builds its 99 ArceOS guests from this checkout.
+# `ivshmem-mesh` builds its 99 ArceOS guests from this checkout, while
+# `ivshmem-mix` uses its managed guest image bundle.
 cargo xtask axvisor test qemu --arch aarch64 \
-  --test-case qemu/aarch64/http-control-plane,qemu/aarch64/ivshmem-mesh
+  --test-case qemu/aarch64/http-control-plane,qemu/aarch64/ivshmem-mesh,qemu/aarch64/ivshmem-mix
 '''
 
 [[check.suite]]
@@ -129,6 +130,7 @@ arch = "aarch64"
 cases = [
   "qemu/aarch64/http-control-plane",
   "qemu/aarch64/ivshmem-mesh",
+  "qemu/aarch64/ivshmem-mix",
 ]
 
 [[check]]
