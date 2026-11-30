@@ -25,6 +25,10 @@
 #ifndef NETLINK_ROUTE
 #define NETLINK_ROUTE 0
 #endif
+#ifndef SOL_NETLINK
+#define SOL_NETLINK 270
+#endif
+#define NETLINK_PKTINFO 3
 
 struct sockaddr_nl_inl {
     unsigned short nl_family;
@@ -182,12 +186,19 @@ static void check_kernel_sender(int fd, uid_t uid, gid_t gid) {
     const int enabled = 1;
     CHECK_RET(setsockopt(fd, SOL_SOCKET, SO_PASSCRED, &enabled, sizeof(enabled)),
               0, "enable receive credentials on route netlink");
+    CHECK_RET(setsockopt(fd, SOL_NETLINK, NETLINK_PKTINFO, &enabled, sizeof(enabled)),
+              0, "enable route packet info");
+    int pktinfo = 0;
+    socklen_t optlen = sizeof(pktinfo);
+    CHECK_RET(getsockopt(fd, SOL_NETLINK, NETLINK_PKTINFO, &pktinfo, &optlen),
+              0, "read back route packet info option");
+    CHECK(pktinfo == 1 && optlen == sizeof(pktinfo), "route packet info is enabled");
 
     struct sockaddr_nl_inl sender = {0};
     unsigned char buffer[4096];
     union {
         struct cmsghdr align;
-        unsigned char bytes[CMSG_SPACE(sizeof(struct ucred))];
+        unsigned char bytes[CMSG_SPACE(sizeof(unsigned int)) + CMSG_SPACE(sizeof(struct ucred))];
     } control = {0};
     struct iovec iov = {.iov_base = buffer, .iov_len = sizeof(buffer)};
     struct msghdr msg = {
@@ -205,8 +216,21 @@ static void check_kernel_sender(int fd, uid_t uid, gid_t gid) {
     }
     CHECK(sender.nl_family == AF_NETLINK && sender.nl_pid == 0 && sender.nl_groups == 0,
           "unicast response has the kernel sender address");
-    CHECK((msg.msg_flags & MSG_CTRUNC) == 0, "credentials fit the receive buffer");
-    const struct cmsghdr *header = CMSG_FIRSTHDR(&msg);
+    CHECK((msg.msg_flags & MSG_CTRUNC) == 0, "packet info and credentials fit");
+    struct cmsghdr *header = CMSG_FIRSTHDR(&msg);
+    const int has_pktinfo = header && header->cmsg_level == SOL_NETLINK &&
+                            header->cmsg_type == NETLINK_PKTINFO &&
+                            header->cmsg_len == CMSG_LEN(sizeof(unsigned int));
+    CHECK(has_pktinfo, "route reply supplies NETLINK_PKTINFO");
+    if (has_pktinfo) {
+        unsigned int group;
+        memcpy(&group, CMSG_DATA(header), sizeof(group));
+        CHECK(group == 0, "route unicast reply has packet info group zero");
+        const size_t next_offset = CMSG_SPACE(sizeof(group));
+        header = msg.msg_controllen >= next_offset + CMSG_LEN(sizeof(struct ucred))
+            ? (struct cmsghdr *)(control.bytes + next_offset)
+            : NULL;
+    }
     const int has_credentials = header && header->cmsg_level == SOL_SOCKET &&
                                 header->cmsg_type == SCM_CREDENTIALS &&
                                 header->cmsg_len == CMSG_LEN(sizeof(struct ucred));

@@ -452,10 +452,13 @@ pub fn sys_getsockopt(
 
     if let Ok(socket) = NetlinkSocket::from_fd(fd) {
         use linux_raw_sys::net::{
-            AF_NETLINK, SO_DOMAIN, SO_PASSCRED, SO_PROTOCOL, SO_REUSEADDR, SO_TYPE, SOL_SOCKET,
+            AF_NETLINK, SO_DOMAIN, SO_PASSCRED, SO_PROTOCOL, SO_REUSEADDR, SO_TYPE, SOL_NETLINK,
+            SOL_SOCKET,
         };
+        use linux_raw_sys::netlink::NETLINK_PKTINFO;
 
         let value = match (level, optname) {
+            (SOL_NETLINK, NETLINK_PKTINFO) => Some(i32::from(socket.pktinfo())),
             (SOL_SOCKET, SO_REUSEADDR) => Some(i32::from(socket.reuse_address())),
             (SOL_SOCKET, SO_PASSCRED) => Some(i32::from(socket.passcred())),
             (SOL_SOCKET, SO_TYPE) => Some(socket.socket_type() as i32),
@@ -621,10 +624,17 @@ pub fn sys_setsockopt(
     if let Ok(socket) = NetlinkSocket::from_fd(fd) {
         use linux_raw_sys::net::{
             SO_ATTACH_FILTER, SO_LOCK_FILTER, SO_PASSCRED, SO_RCVBUF, SO_RCVBUFFORCE, SO_REUSEADDR,
-            SO_SNDBUF, SO_SNDBUFFORCE, SOL_SOCKET,
+            SO_SNDBUF, SO_SNDBUFFORCE, SOL_NETLINK, SOL_SOCKET,
         };
+        use linux_raw_sys::netlink::NETLINK_PKTINFO;
 
         match (level, optname) {
+            (SOL_NETLINK, NETLINK_PKTINFO) => {
+                let enabled = optlen as usize >= size_of::<i32>()
+                    && read_int_sockopt(current, optval, optlen)? != 0;
+                socket.set_pktinfo(enabled);
+                return Ok(0);
+            }
             (SOL_SOCKET, SO_ATTACH_FILTER | SO_LOCK_FILTER) => {
                 return Ok(0);
             }

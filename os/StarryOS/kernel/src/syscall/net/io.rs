@@ -292,15 +292,34 @@ fn recv_impl(
                     gid: user_ns.project_kernel_gid(0).unwrap_or(65534),
                 }
             });
-            match (cmsg_builder.take(), credentials) {
-                (Some(mut builder), credentials) => {
+            let pktinfo = netlink.pktinfo();
+            match cmsg_builder.take() {
+                Some(mut builder) => {
+                    if pktinfo {
+                        use linux_raw_sys::{net::SOL_NETLINK, netlink::NETLINK_PKTINFO};
+
+                        let group_mask = received.source.nl_groups;
+                        let group = if group_mask == 0 {
+                            0
+                        } else {
+                            group_mask.trailing_zeros() + 1
+                        };
+                        *control_truncated_out |= !builder.push_sized(
+                            SOL_NETLINK,
+                            NETLINK_PKTINFO,
+                            size_of::<u32>(),
+                            |data| {
+                                data.copy_from_slice(&group.to_ne_bytes());
+                                Ok(size_of::<u32>())
+                            },
+                        )?;
+                    }
                     if let Some(credentials) = credentials {
-                        *control_truncated_out = !push_credentials(&mut builder, credentials)?;
+                        *control_truncated_out |= !push_credentials(&mut builder, credentials)?;
                     }
                     builder.finish();
                 }
-                (None, Some(_)) => *control_truncated_out = true,
-                (None, None) => {}
+                None => *control_truncated_out = pktinfo || credentials.is_some(),
             }
             return Ok(RecvOutcome {
                 received: received.len as isize,
