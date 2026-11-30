@@ -1528,7 +1528,6 @@ version = "0.8.1"
 dependencies = [
  "ax-crate-interface",
  "ax-sync",
- "axpoll",
  "bitflags 2.13.2",
  "hashbrown 0.16.1",
  "inherit-methods-macro",

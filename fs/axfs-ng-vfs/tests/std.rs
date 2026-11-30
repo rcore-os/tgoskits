@@ -103,7 +103,6 @@ fn axfs_ng_vfs_path_ownership_and_join_rules_hold() {
 #[test]
 fn axfs_ng_vfs_type_rules_hold() {
     use axfs_ng_vfs::{DeviceId, NodePermission, NodeType, TypeMap};
-    use axpoll::IoEvents;
 
     assert_eq!(NodeType::from(0o10), NodeType::RegularFile);
     assert_eq!(NodeType::from(0o12), NodeType::Symlink);
@@ -117,10 +116,6 @@ fn axfs_ng_vfs_type_rules_hold() {
     let device = DeviceId::new(0x12345, 0x6789ab);
     assert_eq!(device.major(), 0x12345);
     assert_eq!(device.minor(), 0x6789ab);
-
-    let events = IoEvents::IN | IoEvents::OUT;
-    assert!(events.contains(IoEvents::IN));
-    assert!(!events.contains(IoEvents::ERR));
 
     let mut type_map = TypeMap::new();
     assert!(type_map.get::<u32>().is_none());
@@ -136,7 +131,6 @@ fn axfs_ng_vfs_file_node_defaults_hold() {
         MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType, Reference, StatFs, VfsError,
         VfsResult,
     };
-    use axpoll::{IoEvents, Pollable};
 
     #[derive(Debug)]
     struct TestFilesystem;
@@ -219,20 +213,6 @@ fn axfs_ng_vfs_file_node_defaults_hold() {
         }
     }
 
-    impl Pollable for TestFile {
-        fn poll(&self) -> IoEvents {
-            IoEvents::IN | IoEvents::OUT
-        }
-
-        unsafe fn register_shared(
-            &self,
-            _sink: &mut dyn axpoll::SharedRegistrationSink,
-            events: IoEvents,
-        ) {
-            assert!(events.contains(IoEvents::IN));
-        }
-    }
-
     impl FileNodeOps for TestFile {
         fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
             let start = offset as usize;
@@ -266,7 +246,6 @@ fn axfs_ng_vfs_file_node_defaults_hold() {
     assert_eq!(file_node.inode(), 99);
     assert_eq!(file_node.len().unwrap(), 11);
     assert!(file_node.flags().contains(NodeFlags::NON_CACHEABLE));
-    assert_eq!(file_node.poll(), IoEvents::IN | IoEvents::OUT);
     assert!(Arc::ptr_eq(
         &file_node.downcast::<TestFile>().unwrap(),
         &ops
@@ -311,7 +290,6 @@ fn axfs_ng_vfs_dir_node_cache_and_mutation_rules_hold() {
         NodeType, OpenOptions, RawSpinLock, Reference, RenameOptions, VfsError, VfsResult,
         WeakDirEntry,
     };
-    use axpoll::{IoEvents, Pollable};
 
     #[derive(Debug)]
     struct DirTestFilesystem;
@@ -373,19 +351,6 @@ fn axfs_ng_vfs_dir_node_cache_and_mutation_rules_hold() {
 
         fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
             self
-        }
-    }
-
-    impl Pollable for DirTestFile {
-        fn poll(&self) -> IoEvents {
-            IoEvents::IN | IoEvents::OUT
-        }
-
-        unsafe fn register_shared(
-            &self,
-            _sink: &mut dyn axpoll::SharedRegistrationSink,
-            _events: IoEvents,
-        ) {
         }
     }
 
@@ -680,7 +645,6 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
         NodePermission, NodeType, RawSpinLock, Reference, RenameOptions, StatFs, VfsError,
         VfsResult,
     };
-    use axpoll::{IoEvents, Pollable};
 
     #[derive(Debug)]
     struct MountNodeFilesystem;
@@ -765,19 +729,6 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
 
         fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
             self
-        }
-    }
-
-    impl Pollable for MountTestFile {
-        fn poll(&self) -> IoEvents {
-            IoEvents::IN
-        }
-
-        unsafe fn register_shared(
-            &self,
-            _sink: &mut dyn axpoll::SharedRegistrationSink,
-            _events: IoEvents,
-        ) {
         }
     }
 
@@ -1216,19 +1167,6 @@ impl axfs_ng_vfs::NodeOps for MoreTestFile {
 
     fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
         self
-    }
-}
-
-impl axpoll::Pollable for MoreTestFile {
-    fn poll(&self) -> axpoll::IoEvents {
-        axpoll::IoEvents::IN | axpoll::IoEvents::OUT
-    }
-
-    unsafe fn register_shared(
-        &self,
-        _sink: &mut dyn axpoll::SharedRegistrationSink,
-        _events: axpoll::IoEvents,
-    ) {
     }
 }
 

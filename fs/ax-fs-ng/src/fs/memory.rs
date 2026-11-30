@@ -19,7 +19,6 @@ use axfs_ng_vfs::{
     NodeFlags, NodeOps, NodePermission, NodeType, PreallocationMode, Reference, RenameOptions,
     StatFs, TypeMap, VfsError, VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
 };
-use axpoll::{IoEvents, Pollable};
 use hashbrown::HashMap;
 use slab::Slab;
 
@@ -679,19 +678,6 @@ impl FileNodeOps for MemoryNode {
         }
     }
 }
-impl Pollable for MemoryNode {
-    fn poll(&self) -> IoEvents {
-        IoEvents::IN | IoEvents::OUT
-    }
-
-    unsafe fn register_shared(
-        &self,
-        _sink: &mut dyn axpoll::SharedRegistrationSink,
-        _events: IoEvents,
-    ) {
-    }
-}
-
 impl DirNodeOps for MemoryNode {
     fn read_dir(&self, cursor: DirectoryCursor, sink: &mut dyn DirEntrySink) -> VfsResult<usize> {
         let offset = cursor.offset();

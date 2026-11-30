@@ -2081,19 +2081,6 @@ mod tests {
         }
     }
 
-    impl axpoll::Pollable for ReadonlyLeaf {
-        fn poll(&self) -> axpoll::IoEvents {
-            axpoll::IoEvents::IN | axpoll::IoEvents::OUT
-        }
-
-        unsafe fn register_shared(
-            &self,
-            _sink: &mut dyn axpoll::SharedRegistrationSink,
-            _events: axpoll::IoEvents,
-        ) {
-        }
-    }
-
     impl FileNodeOps for ReadonlyLeaf {
         fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
             Ok(0)

@@ -14,7 +14,6 @@ use core::{
     ops::Deref,
 };
 
-use axpoll::{IoEvents, Pollable};
 use bitflags::bitflags;
 pub use dir::*;
 pub use file::*;
@@ -454,36 +453,5 @@ impl DirEntry {
             .xattr_ops()
             .ok_or(VfsError::OperationNotSupported)?
             .remove_xattr(name)
-    }
-}
-
-impl Pollable for DirEntry {
-    fn poll(&self) -> IoEvents {
-        match &self.0.node {
-            Node::File(file) => file.poll(),
-            Node::Dir(_dir) => IoEvents::IN | IoEvents::OUT,
-        }
-    }
-
-    unsafe fn register_shared(
-        &self,
-        sink: &mut dyn axpoll::SharedRegistrationSink,
-        events: IoEvents,
-    ) {
-        match &self.0.node {
-            Node::File(file) => unsafe { file.register_shared(sink, events) },
-            Node::Dir(_) => {}
-        }
-    }
-
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn axpoll::ExclusiveRegistrationSink,
-        events: IoEvents,
-    ) {
-        match &self.0.node {
-            Node::File(file) => unsafe { file.register_exclusive(sink, events) },
-            Node::Dir(_) => {}
-        }
     }
 }

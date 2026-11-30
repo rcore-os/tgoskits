@@ -1,8 +1,6 @@
 use alloc::sync::Arc;
 use core::ops::Deref;
 
-use axpoll::Pollable;
-
 use super::NodeOps;
 use crate::{VfsError, VfsResult};
 
@@ -58,7 +56,7 @@ pub struct FileExtentMap {
     pub complete: bool,
 }
 
-pub trait FileNodeOps: NodeOps + Pollable {
+pub trait FileNodeOps: NodeOps {
     /// Reads a number of bytes starting from a given offset.
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize>;
 

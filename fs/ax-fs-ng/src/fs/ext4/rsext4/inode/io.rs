@@ -4,7 +4,6 @@ use axfs_ng_vfs::{
     FileExtentMap as VfsFileExtentMap, FileExtentTarget as VfsFileExtentTarget, FileNodeOps,
     FileRangeOperation as VfsRangeOperation, PreallocationMode as VfsPreallocationMode, VfsResult,
 };
-use axpoll::{IoEvents, Pollable};
 use rsext4::{PreallocationOptions, RangeOperation, ZeroRangeOptions};
 
 use super::{Inode, into_vfs_err};
@@ -81,19 +80,6 @@ impl FileNodeOps for Inode {
         extent_limit: usize,
     ) -> VfsResult<VfsFileExtentMap> {
         self.inspect_extents(offset, len, target, extent_limit)
-    }
-}
-
-impl Pollable for Inode {
-    fn poll(&self) -> IoEvents {
-        IoEvents::IN | IoEvents::OUT
-    }
-
-    unsafe fn register_shared(
-        &self,
-        _sink: &mut dyn axpoll::SharedRegistrationSink,
-        _events: IoEvents,
-    ) {
     }
 }
 

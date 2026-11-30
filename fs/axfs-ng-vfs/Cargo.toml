@@ -14,7 +14,6 @@ host-test = ["ax-sync/host-test"]
 
 [dependencies]
 ax-sync = { workspace = true, features = ["sleep"] }
-axpoll.workspace = true
 bitflags = "2.10"
 hashbrown = "0.16"
 inherit-methods-macro = "0.1"

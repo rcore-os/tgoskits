@@ -2,7 +2,6 @@ use alloc::{borrow::Cow, boxed::Box, sync::Arc, vec::Vec};
 use core::any::Any;
 
 use axfs_ng_vfs::{NodeFlags, NodeType, VfsError, VfsResult};
-use axpoll::{IoEvents, Pollable};
 
 use super::{
     descriptor::{
@@ -164,7 +163,14 @@ impl DeviceOps for UsbDeviceOps {
             }
             USBDEVFS_CONTROL => self
                 .manager
-                .snapshot_device_ioctl(current, self.bus_num, self.device_num, self.generation, cmd, arg)
+                .snapshot_device_ioctl(
+                    current,
+                    self.bus_num,
+                    self.device_num,
+                    self.generation,
+                    cmd,
+                    arg,
+                )
                 .map_err(Into::into),
             _ => Err(VfsError::Unsupported),
         }
@@ -180,18 +186,5 @@ impl DeviceOps for UsbDeviceOps {
 
     fn as_pollable(&self) -> Option<&dyn Pollable> {
         Some(self)
-    }
-}
-
-impl Pollable for UsbDeviceOps {
-    fn poll(&self) -> IoEvents {
-        IoEvents::IN | IoEvents::OUT
-    }
-
-    unsafe fn register_shared(
-        &self,
-        _sink: &mut dyn axpoll::SharedRegistrationSink,
-        _events: IoEvents,
-    ) {
     }
 }

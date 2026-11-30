@@ -5,7 +5,6 @@ use axfs_ng_vfs::{
     FileNode, FileNodeOps, FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodeType,
     VfsResult,
 };
-use axpoll::{IoEvents, Pollable};
 use fatfs::{Read, Seek, SeekFrom, Write};
 
 use super::{
@@ -157,19 +156,6 @@ impl FileNodeOps for FatFileNode {
             grow_file(&fs, file, len)?;
         }
         file.flush().map_err(into_vfs_err)
-    }
-}
-
-impl Pollable for FatFileNode {
-    fn poll(&self) -> IoEvents {
-        IoEvents::IN | IoEvents::OUT
-    }
-
-    unsafe fn register_shared(
-        &self,
-        _sink: &mut dyn axpoll::SharedRegistrationSink,
-        _events: IoEvents,
-    ) {
     }
 }
 

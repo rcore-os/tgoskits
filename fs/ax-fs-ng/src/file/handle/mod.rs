@@ -279,23 +279,14 @@ impl Seek for &File {
 
 impl Pollable for File {
     fn poll(&self) -> IoEvents {
-        self.inner.location().poll()
+        IoEvents::IN | IoEvents::OUT
     }
 
     unsafe fn register_shared(
         &self,
-        sink: &mut dyn axpoll::SharedRegistrationSink,
-        events: IoEvents,
+        _sink: &mut dyn axpoll::SharedRegistrationSink,
+        _events: IoEvents,
     ) {
-        unsafe { self.inner.location().register_shared(sink, events) }
-    }
-
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn axpoll::ExclusiveRegistrationSink,
-        events: IoEvents,
-    ) {
-        unsafe { self.inner.location().register_exclusive(sink, events) }
     }
 }
 
@@ -339,7 +330,6 @@ mod tests {
         DeviceId, DirEntry, FileNode, FileNodeOps, Filesystem, FilesystemOps, Metadata,
         MetadataUpdate, Mountpoint, NodeOps, NodePermission, NodeType, Reference, StatFs,
     };
-    use axpoll::{IoEvents, Pollable};
 
     use super::*;
 
@@ -444,19 +434,6 @@ mod tests {
             } else {
                 NodeFlags::empty()
             }
-        }
-    }
-
-    impl Pollable for MetadataTrackingTestFile {
-        fn poll(&self) -> IoEvents {
-            IoEvents::IN | IoEvents::OUT
-        }
-
-        unsafe fn register_shared(
-            &self,
-            _sink: &mut dyn axpoll::SharedRegistrationSink,
-            _events: IoEvents,
-        ) {
         }
     }
 

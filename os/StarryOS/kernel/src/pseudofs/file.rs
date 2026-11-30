@@ -5,7 +5,6 @@ use axfs_ng_vfs::{
     FileNodeOps, FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission,
     NodeType, VfsError, VfsResult,
 };
-use axpoll::{IoEvents, Pollable};
 use inherit_methods_macro::inherit_methods;
 
 use super::fs::{SimpleFs, SimpleFsNode};
@@ -228,19 +227,6 @@ impl FileNodeOps for SimpleFile {
     }
 }
 
-impl Pollable for SimpleFile {
-    fn poll(&self) -> IoEvents {
-        IoEvents::IN | IoEvents::OUT
-    }
-
-    unsafe fn register_shared(
-        &self,
-        _sink: &mut dyn axpoll::SharedRegistrationSink,
-        _events: IoEvents,
-    ) {
-    }
-}
-
 /// A special file that directly implements file operations without caching content in the kernel.
 /// It is used for files in procfs and debugfs that need to reflect real-time data.
 pub struct SpecialFsFile<T: DirectRwFsFileOps> {
@@ -300,25 +286,6 @@ impl<T: DirectRwFsFileOps> NodeOps for SpecialFsFile<T> {
 
     fn flags(&self) -> NodeFlags {
         NodeFlags::NON_CACHEABLE
-    }
-}
-
-impl<T: DirectRwFsFileOps> Pollable for SpecialFsFile<T> {
-    fn poll(&self) -> IoEvents {
-        // TODO: support poll for special files when needed
-        IoEvents::IN | IoEvents::OUT
-    }
-
-    unsafe fn register_shared(
-        &self,
-        _sink: &mut dyn axpoll::SharedRegistrationSink,
-        _events: IoEvents,
-    ) {
-        // SpecialFsFile reports itself as always-ready via `poll()` (IN|OUT),
-        // so registration is a no-op. Matches `SimpleFile::register` above —
-        // turning this into `unimplemented!()` was a regression that panicked
-        // the kernel on any `epoll_ctl` against debugfs/procfs special files
-        // (tracepoint trace_pipe, saved_cmdlines, dyn_debug controls, …).
     }
 }
 

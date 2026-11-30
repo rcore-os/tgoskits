@@ -17,15 +17,26 @@ pub(crate) mod usbfs;
 
 use alloc::{boxed::Box, sync::Arc};
 
+pub use ax_fs_ng::MemoryFs;
 use ax_fs_ng::vfs::{FsContext, current_fs_context};
 use ax_lazyinit::LazyInit;
 use axfs_ng_vfs::{
-    DirNodeOps, FileNodeOps, Filesystem, MutationCredentials, NodePermission, WeakDirEntry,
+    DirEntry, DirNodeOps, FileNodeOps, Filesystem, MutationCredentials, NodePermission,
+    WeakDirEntry,
 };
-pub use ax_fs_ng::MemoryFs;
 
 pub use self::{device::*, dir::*, file::*, fs::*};
 use crate::StarryResult;
+
+pub(crate) fn poll_source(entry: &DirEntry) -> Option<Arc<dyn axpoll::Pollable + Send + Sync>> {
+    if let Ok(device) = entry.downcast::<Device>() {
+        return Some(device);
+    }
+    if let Ok(overlay) = entry.downcast::<overlay::OverlayFile>() {
+        return Some(overlay);
+    }
+    None
+}
 
 /// A callback that builds a `Arc<dyn DirNodeOps>` for a given
 /// `WeakDirEntry`.

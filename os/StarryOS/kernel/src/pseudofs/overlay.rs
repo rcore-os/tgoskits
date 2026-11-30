@@ -784,7 +784,7 @@ impl DirNodeOps for OverlayDir {
     }
 }
 
-struct OverlayFile {
+pub(super) struct OverlayFile {
     fs: Arc<OverlayFs>,
     /// Materialized upper parent directory, if one exists.
     upper_dir: Mutex<Option<Location>>,
@@ -930,8 +930,12 @@ impl FileNodeOps for OverlayFile {
 
 impl Pollable for OverlayFile {
     fn poll(&self) -> IoEvents {
-        self.current()
-            .map_or(IoEvents::ERR, |loc| loc.entry().poll())
+        match self.current() {
+            Ok(location) => super::poll_source(location.entry())
+                .as_deref()
+                .map_or(IoEvents::IN | IoEvents::OUT, Pollable::poll),
+            Err(_) => IoEvents::ERR,
+        }
     }
 
     unsafe fn register_shared(
@@ -939,8 +943,12 @@ impl Pollable for OverlayFile {
         sink: &mut dyn axpoll::SharedRegistrationSink,
         events: IoEvents,
     ) {
-        if let Ok(loc) = self.current() {
-            unsafe { loc.entry().register_shared(sink, events) };
+        if let Ok(location) = self.current()
+            && let Some(source) = super::poll_source(location.entry())
+        {
+            // SAFETY: the caller is in task or deferred context and the Arc
+            // retains the backing node through registration.
+            unsafe { source.register_shared(sink, events) };
         }
     }
 
@@ -949,8 +957,12 @@ impl Pollable for OverlayFile {
         sink: &mut dyn axpoll::ExclusiveRegistrationSink,
         events: IoEvents,
     ) {
-        if let Ok(loc) = self.current() {
-            unsafe { loc.entry().register_exclusive(sink, events) };
+        if let Ok(location) = self.current()
+            && let Some(source) = super::poll_source(location.entry())
+        {
+            // SAFETY: the caller is in task or deferred context and the Arc
+            // retains the backing node through registration.
+            unsafe { source.register_exclusive(sink, events) };
         }
     }
 }

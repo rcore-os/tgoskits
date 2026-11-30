@@ -534,7 +534,6 @@ mod tests {
         DeviceId, DirEntry, FileNode, FileNodeOps, Filesystem, FilesystemOps, Metadata,
         MetadataUpdate, Mountpoint, NodeOps, NodePermission, NodeType, Reference, StatFs, VfsError,
     };
-    use axpoll::{IoEvents, Pollable};
 
     use super::*;
 
@@ -584,19 +583,6 @@ mod tests {
 
         fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
             self
-        }
-    }
-
-    impl Pollable for TestFile {
-        fn poll(&self) -> IoEvents {
-            IoEvents::IN | IoEvents::OUT
-        }
-
-        unsafe fn register_shared(
-            &self,
-            _sink: &mut dyn axpoll::SharedRegistrationSink,
-            _events: IoEvents,
-        ) {
         }
     }
 

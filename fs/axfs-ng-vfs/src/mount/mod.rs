@@ -13,7 +13,6 @@ use core::{
     time::Duration,
 };
 
-use axpoll::{IoEvents, Pollable};
 use hashbrown::HashMap;
 use inherit_methods_macro::inherit_methods;
 
@@ -1374,23 +1373,6 @@ impl Location {
     }
 }
 
-#[inherit_methods(from = "self.entry")]
-impl Pollable for Location {
-    fn poll(&self) -> IoEvents;
-
-    unsafe fn register_shared(
-        &self,
-        sink: &mut dyn axpoll::SharedRegistrationSink,
-        events: IoEvents,
-    );
-
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn axpoll::ExclusiveRegistrationSink,
-        events: IoEvents,
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use alloc::{
@@ -1754,19 +1736,6 @@ mod tests {
 
         fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
             self
-        }
-    }
-
-    impl Pollable for SymlinkFile {
-        fn poll(&self) -> IoEvents {
-            IoEvents::IN
-        }
-
-        unsafe fn register_shared(
-            &self,
-            _sink: &mut dyn axpoll::SharedRegistrationSink,
-            _events: IoEvents,
-        ) {
         }
     }
 

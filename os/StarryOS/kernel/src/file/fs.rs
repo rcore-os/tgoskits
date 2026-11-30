@@ -199,15 +199,18 @@ pub fn metadata_to_kstat(metadata: &Metadata) -> Kstat {
 pub struct File {
     inner: ax_fs_ng::File,
     open_flags: u32,
+    poll_source: Option<Arc<dyn Pollable + Send + Sync>>,
     nonblock: AtomicBool,
     append: AtomicBool,
 }
 
 impl File {
     pub fn new(inner: ax_fs_ng::File, open_flags: u32) -> Self {
+        let poll_source = crate::pseudofs::poll_source(inner.location().entry());
         Self {
             inner,
             open_flags,
+            poll_source,
             nonblock: AtomicBool::new(false),
             append: AtomicBool::new(open_flags & O_APPEND != 0),
         }
@@ -384,7 +387,9 @@ impl FileLike for File {
 }
 impl Pollable for File {
     fn poll(&self) -> IoEvents {
-        self.inner().location().poll()
+        self.poll_source
+            .as_deref()
+            .map_or(IoEvents::IN | IoEvents::OUT, Pollable::poll)
     }
 
     unsafe fn register_shared(
@@ -392,7 +397,11 @@ impl Pollable for File {
         sink: &mut dyn axpoll::SharedRegistrationSink,
         events: IoEvents,
     ) {
-        unsafe { self.inner().location().register_shared(sink, events) };
+        if let Some(source) = &self.poll_source {
+            // SAFETY: the caller is in task or deferred context and the
+            // opened file owns its poll source.
+            unsafe { source.register_shared(sink, events) };
+        }
     }
 
     unsafe fn register_exclusive(
@@ -400,7 +409,11 @@ impl Pollable for File {
         sink: &mut dyn axpoll::ExclusiveRegistrationSink,
         events: IoEvents,
     ) {
-        unsafe { self.inner().location().register_exclusive(sink, events) };
+        if let Some(source) = &self.poll_source {
+            // SAFETY: the caller is in task or deferred context and the
+            // opened file owns its poll source.
+            unsafe { source.register_exclusive(sink, events) };
+        }
     }
 }
 

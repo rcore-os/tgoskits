@@ -226,19 +226,6 @@ impl NodeOps for CacheTestFile {
     }
 }
 
-impl axpoll::Pollable for CacheTestFile {
-    fn poll(&self) -> axpoll::IoEvents {
-        axpoll::IoEvents::IN | axpoll::IoEvents::OUT
-    }
-
-    unsafe fn register_shared(
-        &self,
-        _sink: &mut dyn axpoll::SharedRegistrationSink,
-        _events: axpoll::IoEvents,
-    ) {
-    }
-}
-
 impl FileNodeOps for CacheTestFile {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
         let observer = self.read_observer.lock().unwrap().clone();
