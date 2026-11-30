@@ -62,6 +62,14 @@ impl LoopControl {
 }
 
 impl DeviceDriver for LoopControl {
+    fn read_at(&self, _: &mut [u8], _: u64) -> VfsResult<usize> {
+        Err(VfsError::InvalidInput)
+    }
+
+    fn write_at(&self, _: &[u8], _: u64) -> VfsResult<usize> {
+        Err(VfsError::InvalidInput)
+    }
+
     fn ioctl(&self, _: &crate::task::UserTaskRef, cmd: u32, _: usize) -> VfsResult<usize> {
         if cmd != LOOP_CTL_GET_FREE {
             return Err(VfsError::Unsupported);
