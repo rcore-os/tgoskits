@@ -2207,7 +2207,8 @@ mod tests {
         }
 
         static REGISTERED: ax_lazyinit::OnceLock<()> = ax_lazyinit::OnceLock::new();
-        REGISTERED.call_once(|| register(BlockFilesystemType::new("ext4"), &FixtureBackend).unwrap());
+        REGISTERED
+            .call_once(|| register(BlockFilesystemType::new("ext4"), &FixtureBackend).unwrap());
     }
 
     fn mbr_partition(
