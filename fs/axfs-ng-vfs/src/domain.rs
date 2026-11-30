@@ -6,11 +6,14 @@ use core::{
 
 use ax_sync::Mutex;
 
+use crate::FilesystemRegistry;
+
 /// Owns the identifiers and synchronization of one VFS instance.
 ///
 /// Namespace clones share the domain so mount propagation can update related
 /// namespaces under the same lock.
 pub struct VfsDomain {
+    filesystem_types: FilesystemRegistry,
     /// Acquired before node-local locks for topology mutations.
     pub(crate) topology: Mutex<()>,
     topology_version: AtomicU64,
@@ -26,6 +29,7 @@ impl VfsDomain {
     /// Allocates an independent VFS domain.
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
+            filesystem_types: FilesystemRegistry::new(),
             topology: Mutex::new(()),
             topology_version: AtomicU64::new(1),
             next_filesystem_id: AtomicU64::new(1),
@@ -35,6 +39,11 @@ impl VfsDomain {
             next_peer_group: AtomicU64::new(1),
             next_synthetic_inode: AtomicU64::new(1_u64 << 63),
         })
+    }
+
+    /// Returns the filesystem type registry for this domain.
+    pub fn filesystem_types(&self) -> &FilesystemRegistry {
+        &self.filesystem_types
     }
 
     pub(crate) fn topology_changed(&self) {

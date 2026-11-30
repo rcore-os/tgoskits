@@ -8,6 +8,7 @@ mod dir;
 mod dyn_debug;
 mod file;
 mod fs;
+mod mount_types;
 mod mqueue;
 pub(crate) mod overlay;
 pub(crate) mod proc;
@@ -95,6 +96,7 @@ fn mount_at(fs: &FsContext, path: &str, mount_fs: Filesystem) -> StarryResult<()
 
 /// Mount all filesystems
 pub fn mount_all() -> StarryResult<()> {
+    mount_types::register()?;
     info!("Initialize pseudofs...");
 
     let fs_context = current_fs_context();

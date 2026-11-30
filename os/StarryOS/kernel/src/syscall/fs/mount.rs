@@ -1,10 +1,10 @@
-use alloc::{borrow::Cow, string::String, sync::Arc, vec::Vec};
+use alloc::{borrow::Cow, boxed::Box, string::String, sync::Arc, vec::Vec};
 use core::ffi::{c_char, c_void};
 
 use ax_fs_ng::vfs::is_mount_busy as fs_is_mount_busy;
 use axfs_ng_vfs::{
-    AtimePolicy, Filesystem, Location, MetadataUpdate, MountFlags, MountOptions, Mountpoint,
-    NodePermission,
+    AtimePolicy, Filesystem, Location, MountConfigContext, MountFlags, MountOptions,
+    MountParameter, Mountpoint,
 };
 use axpoll::{IoEvents, Pollable};
 use linux_raw_sys::general::{
@@ -17,11 +17,7 @@ use crate::{
     Errno, StarryError, StarryResult,
     file::{Directory, FD_TABLE, File, FileLike},
     mm::{VmPtr, vm_load_string},
-    pseudofs::{
-        MemoryFs,
-        dev::{new_devptsfs, tty::DevPtsOptions},
-        overlay::OverlayOptions,
-    },
+    pseudofs::{MemoryFs, overlay::OverlayOptions},
     sync::Mutex,
     task::tasks,
 };
@@ -125,39 +121,6 @@ fn mount_legacy(
     Ok(target.mount_with_options(fs, source, options)?)
 }
 
-fn parse_devpts_mode(value: &str) -> StarryResult<NodePermission> {
-    let mode = u16::from_str_radix(value, 8).map_err(|_| StarryError::InvalidInput)?;
-    NodePermission::from_bits(mode).ok_or(StarryError::InvalidInput)
-}
-
-fn parse_devpts_options(
-    current: &crate::task::UserTaskRef,
-    data: *const c_void,
-) -> crate::StarryResult<DevPtsOptions> {
-    let mut options = DevPtsOptions::mounted();
-    if data.is_null() {
-        return Ok(options);
-    }
-
-    for item in vm_load_string(current, data.cast())?.split(',') {
-        // Linux v7.1 creates a private instance for every mount. The historical
-        // newinstance flag is accepted without changing that selection.
-        if item.is_empty() || item == "newinstance" {
-            continue;
-        }
-        let (key, value) = item.split_once('=').ok_or(StarryError::InvalidInput)?;
-        match key {
-            "mode" => options.slave_mode = parse_devpts_mode(value)?,
-            "gid" => {
-                options.slave_gid = value.parse().map_err(|_| StarryError::InvalidInput)?;
-            }
-            "ptmxmode" => options.ptmx_mode = parse_devpts_mode(value)?,
-            _ => return Err(StarryError::InvalidInput),
-        }
-    }
-    Ok(options)
-}
-
 fn parse_overlay_options(
     current: &crate::task::UserTaskRef,
     data: *const c_void,
@@ -237,46 +200,79 @@ fn is_mount_busy(mp: &Arc<axfs_ng_vfs::Mountpoint>) -> bool {
     false
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum MountContextKind {
-    Tmpfs,
-    Ramfs,
-    DevPts,
+enum MountPhase {
+    Configuring {
+        backend: Box<dyn MountConfigContext>,
+        source: Option<String>,
+    },
+    AwaitingMount {
+        filesystem: Filesystem,
+        source: Option<String>,
+    },
+    Reconfiguring {
+        filesystem: Filesystem,
+        readonly: bool,
+    },
+    Failed,
 }
 
-struct MountContextState {
-    filesystem: Option<Filesystem>,
-    source: Option<String>,
-    root_mode: NodePermission,
-    devpts_options: DevPtsOptions,
-    tmpfs_size_limit: Option<u64>,
-    unsupported_tmpfs_limits: bool,
-    readonly_reconfigure: bool,
-    mounts: Vec<Arc<Mountpoint>>,
-}
-
-struct MountContext {
-    kind: MountContextKind,
-    state: Mutex<MountContextState>,
-}
-
-impl MountContext {
-    fn new(kind: MountContextKind) -> Self {
-        Self {
-            kind,
-            state: Mutex::new(MountContextState {
-                filesystem: None,
-                source: None,
-                root_mode: NodePermission::from_bits_truncate(0o755),
-                devpts_options: DevPtsOptions::mounted(),
-                tmpfs_size_limit: None,
-                unsupported_tmpfs_limits: false,
-                readonly_reconfigure: false,
-                mounts: Vec::new(),
-            }),
+impl MountPhase {
+    fn configure(&mut self, parameter: MountParameter<'_>) -> StarryResult<()> {
+        match self {
+            Self::Configuring { backend, source } => {
+                if let MountParameter::Value {
+                    key: "source",
+                    value,
+                } = parameter
+                {
+                    if value.is_empty() || source.is_some() {
+                        return Err(StarryError::InvalidInput);
+                    }
+                    *source = Some(String::from(value));
+                } else {
+                    backend.configure(parameter)?;
+                }
+            }
+            Self::Reconfiguring { readonly, .. } => match parameter {
+                MountParameter::Flag("ro") => *readonly = true,
+                _ => return Err(StarryError::InvalidInput),
+            },
+            _ => return Err(StarryError::ResourceBusy),
         }
+        Ok(())
+    }
+
+    fn create(&mut self) -> StarryResult<()> {
+        if !matches!(self, Self::Configuring { .. }) {
+            return Err(StarryError::ResourceBusy);
+        }
+        let Self::Configuring { backend, source } = core::mem::replace(self, Self::Failed) else {
+            unreachable!("configuration phase checked before consuming its backend");
+        };
+        *self = Self::AwaitingMount {
+            filesystem: backend.create()?,
+            source,
+        };
+        Ok(())
+    }
+
+    fn reconfigure(&mut self) -> StarryResult<()> {
+        let Self::Reconfiguring {
+            filesystem,
+            readonly,
+        } = self
+        else {
+            return Err(StarryError::ResourceBusy);
+        };
+        if *readonly {
+            filesystem.set_readonly(true);
+            *readonly = false;
+        }
+        Ok(())
     }
 }
+
+struct MountContext(Mutex<MountPhase>);
 
 impl FileLike for MountContext {
     fn validate_write_access(&self) -> StarryResult {
@@ -301,49 +297,6 @@ impl Pollable for MountContext {
     }
 }
 
-fn parse_tmpfs_size(value: &str) -> StarryResult<u64> {
-    const PAGE_SIZE: u64 = 4096;
-
-    let bytes = if let Some(percent) = value.strip_suffix('%') {
-        let percent = percent
-            .parse::<u64>()
-            .map_err(|_| StarryError::InvalidInput)?;
-        if percent == 0 || percent > 100 {
-            return Err(StarryError::InvalidInput);
-        }
-        let total_pages = (ax_runtime::hal::mem::total_ram_size() as u64).div_ceil(PAGE_SIZE);
-        total_pages
-            .checked_mul(percent)
-            .ok_or(StarryError::InvalidInput)?
-            .div_ceil(100)
-            .checked_mul(PAGE_SIZE)
-            .ok_or(StarryError::InvalidInput)?
-    } else {
-        let (number, multiplier) = match value.as_bytes().last().copied() {
-            Some(b'k' | b'K') => (&value[..value.len() - 1], 1_u64 << 10),
-            Some(b'm' | b'M') => (&value[..value.len() - 1], 1_u64 << 20),
-            Some(b'g' | b'G') => (&value[..value.len() - 1], 1_u64 << 30),
-            Some(b't' | b'T') => (&value[..value.len() - 1], 1_u64 << 40),
-            Some(b'p' | b'P') => (&value[..value.len() - 1], 1_u64 << 50),
-            Some(b'e' | b'E') => (&value[..value.len() - 1], 1_u64 << 60),
-            _ => (value, 1),
-        };
-        number
-            .parse::<u64>()
-            .map_err(|_| StarryError::InvalidInput)?
-            .checked_mul(multiplier)
-            .ok_or(StarryError::InvalidInput)?
-    };
-
-    if bytes == 0 {
-        return Err(StarryError::InvalidInput);
-    }
-    bytes
-        .checked_add(PAGE_SIZE - 1)
-        .map(|size| size / PAGE_SIZE * PAGE_SIZE)
-        .ok_or(StarryError::InvalidInput)
-}
-
 pub fn sys_fsopen(
     current: &crate::task::UserTaskRef,
     fs_name: *const c_char,
@@ -356,15 +309,17 @@ pub fn sys_fsopen(
         return Err(crate::StarryError::OperationNotPermitted);
     }
 
-    let kind = match vm_load_string(current, fs_name)?.as_str() {
-        "tmpfs" => MountContextKind::Tmpfs,
-        "ramfs" => MountContextKind::Ramfs,
-        "devpts" => MountContextKind::DevPts,
-        _ => return Err(StarryError::NoSuchDevice),
-    };
-    MountContext::new(kind)
-        .add_to_fd_table(flags & FSOPEN_CLOEXEC != 0)
-        .map(|fd| fd as isize)
+    let name = vm_load_string(current, fs_name)?;
+    let filesystem = ax_fs_ng::filesystem_domain()
+        .filesystem_types()
+        .find(&name)
+        .ok_or(StarryError::NoSuchDevice)?;
+    MountContext(Mutex::new(MountPhase::Configuring {
+        backend: filesystem.create_context(),
+        source: None,
+    }))
+    .add_to_fd_table(flags & FSOPEN_CLOEXEC != 0)
+    .map(|fd| fd as isize)
 }
 
 pub fn sys_fsconfig(
@@ -379,94 +334,43 @@ pub fn sys_fsconfig(
         return Err(crate::StarryError::OperationNotPermitted);
     }
     let context = MountContext::from_fd(fs_fd)?;
-    let mut state = context.state.lock();
-
+    // Copy parameters before taking the configuration lock.
     match command {
         command if command == fsconfig_command::FSCONFIG_SET_STRING as u32 => {
-            if key.is_null() || value.is_null() || aux != 0 || state.filesystem.is_some() {
+            if key.is_null() || value.is_null() || aux != 0 {
                 return Err(StarryError::InvalidInput);
             }
             let key = vm_load_string(current, key)?;
             let value = vm_load_string(current, value.cast())?;
-            match (context.kind, key.as_str()) {
-                (_, "source") if state.filesystem.is_none() && !value.is_empty() => {
-                    state.source = Some(value);
-                }
-                (MountContextKind::Tmpfs, "size") if !value.is_empty() => {
-                    state.tmpfs_size_limit = Some(parse_tmpfs_size(&value)?);
-                }
-                (MountContextKind::Tmpfs, "nr_inodes") if !value.is_empty() => {
-                    state.unsupported_tmpfs_limits = true;
-                }
-                (MountContextKind::Tmpfs | MountContextKind::Ramfs, "mode") => {
-                    state.root_mode = parse_devpts_mode(&value)?;
-                }
-                (MountContextKind::DevPts, "mode") => {
-                    state.devpts_options.slave_mode = parse_devpts_mode(&value)?;
-                }
-                (MountContextKind::DevPts, "gid") => {
-                    state.devpts_options.slave_gid =
-                        value.parse().map_err(|_| StarryError::InvalidInput)?;
-                }
-                (MountContextKind::DevPts, "ptmxmode") => {
-                    state.devpts_options.ptmx_mode = parse_devpts_mode(&value)?;
-                }
-                _ => return Err(StarryError::InvalidInput),
-            }
+            context.0.lock().configure(MountParameter::Value {
+                key: &key,
+                value: &value,
+            })
         }
         command if command == fsconfig_command::FSCONFIG_SET_FLAG as u32 => {
             if key.is_null() || !value.is_null() || aux != 0 {
                 return Err(StarryError::InvalidInput);
             }
-            match vm_load_string(current, key)?.as_str() {
-                // Linux systemd deliberately falls back from tmpfs to ramfs
-                // when the kernel cannot configure tmpfs with `noswap`.
-                "noswap"
-                    if context.kind == MountContextKind::Tmpfs && state.filesystem.is_none() =>
-                {
-                    return Err(StarryError::InvalidInput);
-                }
-                // A devpts filesystem context already denotes a fresh instance;
-                // retain Linux's accepted option spelling without adding a
-                // second instance-selection state.
-                "newinstance"
-                    if context.kind == MountContextKind::DevPts && state.filesystem.is_none() => {}
-                "ro" if state.filesystem.is_some() => state.readonly_reconfigure = true,
-                _ => return Err(StarryError::InvalidInput),
-            }
+            let key = vm_load_string(current, key)?;
+            context.0.lock().configure(MountParameter::Flag(&key))
         }
-        command if command == fsconfig_command::FSCONFIG_CMD_CREATE as u32 => {
-            if !key.is_null() || !value.is_null() || aux != 0 || state.filesystem.is_some() {
+        command
+            if command == fsconfig_command::FSCONFIG_CMD_CREATE as u32
+                || command == fsconfig_command::FSCONFIG_CMD_RECONFIGURE as u32 =>
+        {
+            if !key.is_null() || !value.is_null() || aux != 0 {
                 return Err(StarryError::InvalidInput);
             }
-            if context.kind == MountContextKind::Tmpfs && state.unsupported_tmpfs_limits {
-                return Err(StarryError::OperationNotSupported);
+            let mut phase = context.0.lock();
+            if command == fsconfig_command::FSCONFIG_CMD_CREATE as u32 {
+                phase.create()
+            } else {
+                phase.reconfigure()
             }
-            state.filesystem = Some(match context.kind {
-                MountContextKind::Tmpfs => state
-                    .tmpfs_size_limit
-                    .map_or_else(MemoryFs::new, MemoryFs::new_with_size_limit),
-                MountContextKind::Ramfs => MemoryFs::new_ramfs(),
-                MountContextKind::DevPts => new_devptsfs(state.devpts_options),
-            });
         }
-        command if command == fsconfig_command::FSCONFIG_CMD_RECONFIGURE as u32 => {
-            if !key.is_null()
-                || !value.is_null()
-                || aux != 0
-                || state.filesystem.is_none()
-                || !state.readonly_reconfigure
-            {
-                return Err(StarryError::InvalidInput);
-            }
-            for mountpoint in &state.mounts {
-                mountpoint.set_readonly(true);
-            }
-            state.readonly_reconfigure = false;
-        }
-        _ => return Err(StarryError::OperationNotSupported),
+        _ => Err(StarryError::OperationNotSupported),
     }
-    Ok(0)
+    .map(|()| 0)
 }
 
 pub fn sys_fsmount(
@@ -484,30 +388,26 @@ pub fn sys_fsmount(
     }
 
     let context = MountContext::from_fd(fs_fd)?;
-    let mut state = context.state.lock();
-    let filesystem = state
-        .filesystem
-        .as_ref()
-        .ok_or(StarryError::InvalidInput)?
-        .clone();
+    let mut phase = context.0.lock();
+    let (filesystem, source) = match &*phase {
+        MountPhase::AwaitingMount { filesystem, source } => (filesystem, source),
+        MountPhase::Reconfiguring { .. } => return Err(StarryError::ResourceBusy),
+        _ => return Err(StarryError::InvalidInput),
+    };
     let mountpoint =
-        Mountpoint::new_root_with_source(&filesystem, state.source.as_deref().unwrap_or("none"));
-    let root = mountpoint.root_location();
-    if context.kind != MountContextKind::DevPts {
-        root.update_metadata(MetadataUpdate {
-            mode: Some(state.root_mode),
-            ..Default::default()
-        })?;
-    }
+        Mountpoint::new_root_with_source(filesystem, source.as_deref().unwrap_or("none"));
     mountpoint.set_mount_options(MountOptions {
         flags: attribute_restrictions(mount_attributes),
         atime: AtimePolicy::Relative,
     });
-    state.mounts.push(mountpoint);
-
-    Directory::new_detached_mount(root, O_PATH)
-        .add_to_fd_table(flags & FSMOUNT_CLOEXEC != 0)
-        .map(|fd| fd as isize)
+    let filesystem = filesystem.clone();
+    let fd = Directory::new_detached_mount(mountpoint.root_location(), O_PATH)
+        .add_to_fd_table(flags & FSMOUNT_CLOEXEC != 0)?;
+    *phase = MountPhase::Reconfiguring {
+        filesystem,
+        readonly: false,
+    };
+    Ok(fd as isize)
 }
 
 pub fn sys_move_mount(
@@ -745,6 +645,29 @@ pub fn sys_mount(
         return Ok(0);
     }
 
+    if let Some(filesystem) = ax_fs_ng::filesystem_domain()
+        .filesystem_types()
+        .find(&fs_type)
+    {
+        let mut backend = filesystem.create_context();
+        if !data.is_null() {
+            let parameters = vm_load_string(current, data.cast())?;
+            for item in parameters.split(',').filter(|item| !item.is_empty()) {
+                let parameter = match item.split_once('=') {
+                    Some((key, value)) => MountParameter::Value { key, value },
+                    None => MountParameter::Flag(item),
+                };
+                backend.configure(parameter)?;
+            }
+        }
+        let filesystem = backend.create()?;
+        filesystem.set_readonly(flags & MS_RDONLY != 0);
+        let target = fs_context.lock().resolve(target)?;
+        mount_legacy(&target, &filesystem, mount_source(&source), flags)?;
+        crate::file::notify_mount_namespace_changed(&mount_namespace);
+        return Ok(0);
+    }
+
     match fs_type.as_str() {
         "proc" => {
             let fs = crate::pseudofs::proc::new_procfs(current.as_thread().active_pid_namespace());
@@ -754,32 +677,13 @@ pub fn sys_mount(
             }
             mount_legacy(&target, &fs, mount_source(&source), flags)?;
         }
-        "sysfs" | "devtmpfs" | "tmpfs" => {
+        "sysfs" | "devtmpfs" => {
             let fs = MemoryFs::new();
             let target = ax_fs_ng::vfs::current_fs_context().lock().resolve(target)?;
             if flags & MS_RDONLY != 0 {
                 fs.set_readonly(true);
             }
             mount_legacy(&target, &fs, mount_source(&source), flags)?;
-        }
-        "ramfs" => {
-            // Linux registers ramfs as a separate nodev filesystem and exposes
-            // RAMFS_MAGIC through statfs. It shares the in-memory inode/data
-            // machinery here, but must not inherit tmpfs's visible identity.
-            let fs = MemoryFs::new_ramfs();
-            let target = ax_fs_ng::vfs::current_fs_context().lock().resolve(target)?;
-            if flags & MS_RDONLY != 0 {
-                fs.set_readonly(true);
-            }
-            mount_legacy(&target, &fs, mount_source(&source), flags)?;
-        }
-        "devpts" => {
-            let fs = new_devptsfs(parse_devpts_options(current, data)?);
-            let target = ax_fs_ng::vfs::current_fs_context().lock().resolve(target)?;
-            if flags & MS_RDONLY != 0 {
-                fs.set_readonly(true);
-            }
-            mount_legacy(&target, &fs, "none", flags)?;
         }
         "cgroup2" => {
             let (cgroup_root, cgroup_root_pin) = {

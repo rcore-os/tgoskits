@@ -87,6 +87,10 @@ static int configure_credentials_fs(void)
     errno = 0;
     check(syscall(SYS_fsconfig, fsfd, FSCONFIG_CMD_CREATE, NULL, NULL, 0) == 0,
           "fsconfig creates the configured filesystem");
+    errno = 0;
+    check(syscall(SYS_fsconfig, fsfd, FSCONFIG_CMD_CREATE, NULL, NULL, 0) == -1 &&
+              errno == EBUSY,
+          "fsconfig rejects creating the same instance twice");
     if (failures != 0) {
         close(fsfd);
         return -1;
@@ -104,6 +108,15 @@ static int mount_credentials_fs(int fsfd)
         mfd = syscall(SYS_fsmount, fsfd, FSMOUNT_CLOEXEC, attributes);
     }
     check(mfd >= 0, "fsmount creates a detached credentials mount");
+    if (mfd >= 0) {
+        errno = 0;
+        int duplicate = syscall(SYS_fsmount, fsfd, FSMOUNT_CLOEXEC, attributes);
+        check(duplicate == -1 && errno == EBUSY,
+              "fsmount consumes the awaiting-mount phase");
+        if (duplicate >= 0) {
+            close(duplicate);
+        }
+    }
     return mfd;
 }
 
