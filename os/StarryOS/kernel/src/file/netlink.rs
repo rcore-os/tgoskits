@@ -282,7 +282,19 @@ pub struct NetlinkSocket {
     non_blocking: AtomicBool,
     poll_rx: PollSet,
     state: Mutex<NetlinkState>,
-    queue: Mutex<VecDeque<Vec<u8>>>,
+    queue: Mutex<VecDeque<NetlinkDatagram>>,
+}
+
+#[derive(Clone)]
+struct NetlinkDatagram {
+    payload: Arc<[u8]>,
+    groups: u32,
+}
+
+pub struct NetlinkRead {
+    pub len: usize,
+    pub truncated: bool,
+    pub source: sockaddr_nl,
 }
 
 /// Global registry of bound netlink sockets, used by [`broadcast`] to dispatch
@@ -327,17 +339,11 @@ impl NetlinkSocket {
         })
     }
 
-    pub fn kernel_addr(&self) -> sockaddr_nl {
-        sockaddr_nl {
-            nl_family: AF_NETLINK as _,
-            nl_pad: 0,
-            nl_pid: 0,
-            nl_groups: 0,
-        }
-    }
-
     pub fn set_receive_buffer_size(&self, size: usize) {
         self.state.lock().receive_buffer_size = size;
+    }
+    pub fn passcred(&self) -> bool {
+        self.state.lock().passcred
     }
     pub fn set_passcred(&self, enabled: bool) {
         self.state.lock().passcred = enabled;
@@ -357,9 +363,16 @@ impl NetlinkSocket {
 
     /// Enqueue a kernel-originated datagram and wake readers.
     pub fn deliver_datagram(&self, payload: Vec<u8>) {
+        self.enqueue(NetlinkDatagram {
+            payload: payload.into(),
+            groups: 0,
+        });
+    }
+
+    fn enqueue(&self, datagram: NetlinkDatagram) {
         let mut queue = self.queue.lock();
         if queue.len() < MAX_QUEUED {
-            queue.push_back(payload);
+            queue.push_back(datagram);
             drop(queue);
             unsafe { self.poll_rx.wake(IoEvents::IN) };
         }
@@ -563,11 +576,7 @@ impl NetlinkSocket {
     /// `truncate` (MSG_TRUNC): netlink datagrams are not coalesced, so a short
     /// buffer drops the tail. Linux returns the *real* datagram length (not the
     /// copied length) so the caller can resize and retry.
-    /// Returns `(len, truncated)`: `len` is the full datagram length when
-    /// `truncate` (MSG_TRUNC) is set, else the number of bytes copied;
-    /// `truncated` is true when the datagram did not fit in `dst` (so the
-    /// caller can raise MSG_TRUNC in `msg_flags`).
-    fn read_one(&self, dst: &mut IoDst, peek: bool, truncate: bool) -> StarryResult<(usize, bool)> {
+    fn read_one(&self, dst: &mut IoDst, peek: bool, truncate: bool) -> StarryResult<NetlinkRead> {
         let msg = {
             let mut queue = self.queue.lock();
             if peek {
@@ -583,10 +592,18 @@ impl NetlinkSocket {
             }
         };
         // Cap at the message length; netlink datagrams are not coalesced.
-        let full = msg.len();
-        let copied = dst.write(&msg)?;
-        let truncated = full > copied;
-        Ok((if truncate { full } else { copied }, truncated))
+        let full = msg.payload.len();
+        let copied = dst.write(&msg.payload)?;
+        Ok(NetlinkRead {
+            len: if truncate { full } else { copied },
+            truncated: full > copied,
+            source: sockaddr_nl {
+                nl_family: AF_NETLINK as _,
+                nl_pad: 0,
+                nl_pid: 0,
+                nl_groups: msg.groups,
+            },
+        })
     }
 }
 
@@ -600,6 +617,10 @@ impl NetlinkSocket {
 /// fast enough lose events, not the producer).
 #[allow(dead_code)]
 pub fn broadcast(protocol: u32, group_mask: u32, payload: &[u8]) {
+    let datagram = NetlinkDatagram {
+        payload: Arc::from(payload),
+        groups: group_mask,
+    };
     let mut sockets = NETLINK_SOCKETS.lock();
     sockets.retain(|weak| weak.strong_count() > 0);
     for weak in sockets.iter() {
@@ -611,13 +632,7 @@ pub fn broadcast(protocol: u32, group_mask: u32, payload: &[u8]) {
         if group_mask != 0 && subscribed & group_mask == 0 {
             continue;
         }
-        let mut queue = sock.queue.lock();
-        if queue.len() < MAX_QUEUED {
-            queue.push_back(payload.to_vec());
-            drop(queue);
-            // Netlink message is queued before waking readers.
-            unsafe { sock.poll_rx.wake(IoEvents::IN) };
-        }
+        sock.enqueue(datagram.clone());
     }
 }
 
@@ -631,7 +646,7 @@ impl NetlinkSocket {
         peek: bool,
         truncate: bool,
         dontwait: bool,
-    ) -> StarryResult<(usize, bool)> {
+    ) -> StarryResult<NetlinkRead> {
         let non_blocking = self.nonblocking() || dontwait;
         let task = current_user_task();
         block_on_user(
@@ -672,7 +687,7 @@ impl FileLike for NetlinkSocket {
             }),
         )
         .into_result()?
-        .map(|(len, _)| len)
+        .map(|message| message.len)
     }
 
     fn write(&self, src: &mut IoSrc) -> StarryResult<usize> {
@@ -687,22 +702,7 @@ impl FileLike for NetlinkSocket {
             _ => None,
         };
         if let Some(response) = response {
-            let mut queue = self.queue.lock();
-            // Append the protocol reply alongside whatever async
-            // broadcasts (uevent, rtnetlink events) `broadcast()` may
-            // have already pushed onto this socket. Earlier revisions
-            // cleared the queue here, which let a request/response
-            // round-trip silently drop queued events the user-space
-            // listener had not yet drained — wrong for a single fd
-            // that is shared between event subscription and direct
-            // queries. Linux's netlink only drops on bounded
-            // backpressure, never as a side effect of `send_to`.
-            if queue.len() < MAX_QUEUED {
-                queue.push_back(response);
-                drop(queue);
-                // Netlink response is queued before waking readers.
-                unsafe { self.poll_rx.wake(IoEvents::IN) };
-            }
+            self.deliver_datagram(response);
         }
         Ok(total)
     }
