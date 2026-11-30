@@ -2356,19 +2356,13 @@ mod tests {
                 ),
                 Err(VfsError::InvalidInput)
             );
-            let (offset, length) = match kind {
-                FilesystemKind::Ext4 => (1024 + 0x68, 16),
-                FilesystemKind::Fat => (serial_offset, 4),
-            };
+            let (offset, length) = (1024 + 0x68, 16);
             device.data[base + offset..base + offset + length].fill(0);
             assert_eq!(
                 read_filesystem_uuid(&mut device, region, Some(kind)).unwrap(),
                 None
             );
-            let magic = match kind {
-                FilesystemKind::Ext4 => 1024 + 0x38,
-                FilesystemKind::Fat => 510,
-            };
+            let magic = 1024 + 0x38;
             device.data[base + magic] = 0;
             assert_eq!(
                 read_filesystem_uuid(&mut device, region, Some(kind)),
