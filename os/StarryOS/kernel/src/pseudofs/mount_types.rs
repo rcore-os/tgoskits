@@ -1,5 +1,6 @@
 use alloc::boxed::Box;
 
+use ax_cgroup::CgroupPin;
 use ax_fs_ng::MemoryFs;
 use ax_lazyinit::LazyInit;
 use axfs_ng_vfs::{
@@ -7,7 +8,13 @@ use axfs_ng_vfs::{
     VfsError, VfsResult,
 };
 
-use super::dev::{new_devptsfs, tty::DevPtsOptions};
+use super::{
+    cgroup::new_cgroup2fs,
+    dev::{new_devptsfs, tty::DevPtsOptions},
+    overlay::OverlayMount,
+    proc::new_procfs,
+};
+use crate::task::{PidNamespaceRef, current_user_task};
 
 struct PseudoFilesystemType {
     name: &'static str,
@@ -24,7 +31,7 @@ impl FilesystemType for PseudoFilesystemType {
     }
 }
 
-static PSEUDO_FILESYSTEMS: [PseudoFilesystemType; 5] = [
+static PSEUDO_FILESYSTEMS: &[PseudoFilesystemType] = &[
     PseudoFilesystemType {
         name: "tmpfs",
         create_context: || {
@@ -49,6 +56,26 @@ static PSEUDO_FILESYSTEMS: [PseudoFilesystemType; 5] = [
         name: "sysfs",
         create_context: || SharedMount::open(&SYSFS),
     },
+    PseudoFilesystemType {
+        name: "proc",
+        create_context: || {
+            let pid_namespace = current_user_task().as_thread().active_pid_namespace();
+            Ok(Box::new(NamespaceMount::Proc(pid_namespace)))
+        },
+    },
+    PseudoFilesystemType {
+        name: "cgroup2",
+        create_context: || {
+            let task = current_user_task();
+            let snapshot = task.as_thread().proc_data.namespace_snapshot();
+            let root = snapshot.cgroup_ns.lock_irqsave().pin_root();
+            Ok(Box::new(NamespaceMount::Cgroup(root)))
+        },
+    },
+    PseudoFilesystemType {
+        name: "overlay",
+        create_context: || Ok(Box::new(OverlayMount::default())),
+    },
 ];
 
 static DEVTMPFS: LazyInit<Filesystem> = LazyInit::new();
@@ -58,10 +85,30 @@ pub(super) fn register(devtmpfs: Filesystem, sysfs: Filesystem) -> VfsResult<()>
     DEVTMPFS.init_once(devtmpfs);
     SYSFS.init_once(sysfs);
     let registry = ax_fs_ng::filesystem_domain().filesystem_types();
-    for filesystem in &PSEUDO_FILESYSTEMS {
+    for filesystem in PSEUDO_FILESYSTEMS {
         registry.register(filesystem)?;
     }
     Ok(())
+}
+
+enum NamespaceMount {
+    Proc(PidNamespaceRef),
+    Cgroup(CgroupPin),
+}
+
+impl MountConfigContext for NamespaceMount {
+    fn configure(&mut self, _parameter: MountParameter<'_>) -> VfsResult<()> {
+        Err(VfsError::InvalidInput)
+    }
+
+    fn create(self: Box<Self>, readonly: bool) -> VfsResult<Filesystem> {
+        let filesystem = match *self {
+            Self::Proc(namespace) => new_procfs(namespace),
+            Self::Cgroup(root) => new_cgroup2fs(root),
+        };
+        filesystem.set_readonly(readonly);
+        Ok(filesystem)
+    }
 }
 
 struct SharedMount(Filesystem);

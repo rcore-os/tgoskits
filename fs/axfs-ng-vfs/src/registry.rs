@@ -10,9 +10,27 @@ pub enum MountParameter<'a> {
     Value { key: &'a str, value: &'a str },
 }
 
+impl<'a> MountParameter<'a> {
+    /// Splits a single legacy option into its name and optional value.
+    pub fn from_legacy(option: &'a str) -> Self {
+        match option.split_once('=') {
+            Some((key, value)) => Self::Value { key, value },
+            None => Self::Flag(option),
+        }
+    }
+}
+
 /// Backend-owned configuration for one filesystem creation.
 pub trait MountConfigContext: Send {
     fn configure(&mut self, parameter: MountParameter<'_>) -> VfsResult<()>;
+
+    /// Parses the legacy mount data using this filesystem's option grammar.
+    fn configure_legacy(&mut self, options: &str) -> VfsResult<()> {
+        for option in options.split(',').filter(|option| !option.is_empty()) {
+            self.configure(MountParameter::from_legacy(option))?;
+        }
+        Ok(())
+    }
 
     /// Creates or acquires an instance. The backend applies superblock
     /// options according to its instance sharing rules.

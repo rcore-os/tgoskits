@@ -1,9 +1,10 @@
 use alloc::{string::ToString, sync::Arc, vec::Vec};
-use core::any::Any;
+use core::{any::Any, fmt};
 
-use ax_cgroup::{CgroupError, CgroupNode};
+use ax_cgroup::{CgroupError, CgroupNode, CgroupPin};
 use axfs_ng_vfs::{
     DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, FileNode, Filesystem,
+    FilesystemMountLease,
     FilesystemOps, Location, Metadata, MetadataUpdate, NodeOps, NodePermission, NodeType,
     Reference, RenameOptions, VfsError, VfsResult, WeakDirEntry,
     path::{DOT, DOTDOT},
@@ -342,11 +343,25 @@ fn cgroup_error_to_vfs_error(error: CgroupError) -> VfsError {
 }
 
 /// Create a cgroup2 filesystem rooted at a stable namespace snapshot.
-pub(crate) fn new_cgroup2fs(root: Arc<CgroupNode>) -> Filesystem {
-    SimpleFs::new_with("cgroup2".into(), CGROUP2_SUPER_MAGIC, move |fs| {
-        CgroupDir::new_maker(fs, root)
-    })
+pub(crate) fn new_cgroup2fs(pin: CgroupPin) -> Filesystem {
+    let root = pin.node();
+    SimpleFs::new_with_mount_lease(
+        "cgroup2".into(),
+        CGROUP2_SUPER_MAGIC,
+        Some(Arc::new(CgroupRootLease(pin))),
+        move |fs| CgroupDir::new_maker(fs, root),
+    )
 }
+
+struct CgroupRootLease(CgroupPin);
+
+impl fmt::Debug for CgroupRootLease {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_tuple("CgroupRootLease").field(&self.0.node().id()).finish()
+    }
+}
+
+impl FilesystemMountLease for CgroupRootLease {}
 
 /// Return the cgroup node represented by an open cgroup2 directory.
 pub(crate) fn node_from_location(location: &Location) -> Option<Arc<CgroupNode>> {

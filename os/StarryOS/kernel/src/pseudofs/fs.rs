@@ -2,8 +2,9 @@ use alloc::{string::String, sync::Arc};
 use core::{any::Any, time::Duration};
 
 use axfs_ng_vfs::{
-    DeviceId, DirEntry, DirNode, Filesystem, FilesystemOps, Metadata, MetadataUpdate, NodeOps,
-    NodePermission, NodeType, Reference, StatFs, VfsResult, path::MAX_NAME_LEN,
+    DeviceId, DirEntry, DirNode, Filesystem, FilesystemMountLease, FilesystemOps, Metadata,
+    MetadataUpdate, NodeOps, NodePermission, NodeType, Reference, StatFs, VfsResult,
+    path::MAX_NAME_LEN,
 };
 use slab::Slab;
 
@@ -42,6 +43,15 @@ impl SimpleFs {
         fs_type: u32,
         root: impl FnOnce(Arc<Self>) -> DirMaker,
     ) -> Filesystem {
+        Self::new_with_mount_lease(name, fs_type, None, root)
+    }
+
+    pub fn new_with_mount_lease(
+        name: String,
+        fs_type: u32,
+        lease: Option<Arc<dyn FilesystemMountLease>>,
+        root: impl FnOnce(Arc<Self>) -> DirMaker,
+    ) -> Filesystem {
         let fs = Arc::new(Self {
             name,
             fs_type,
@@ -53,7 +63,7 @@ impl SimpleFs {
             |this| DirNode::new(root(this)),
             Reference::root(),
         ));
-        Filesystem::new(ax_fs_ng::filesystem_domain(), fs)
+        Filesystem::new_with_mount_lease(ax_fs_ng::filesystem_domain(), fs, lease)
     }
 
     fn set_root(&self, root: DirEntry) {

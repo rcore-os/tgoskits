@@ -104,10 +104,15 @@ pub(crate) struct FilesystemMountState {
     pub(crate) domain: Arc<crate::VfsDomain>,
     pub(crate) anonymous_device: u64,
     readonly: AtomicBool,
+    _instance_lease: Option<Arc<dyn FilesystemMountLease>>,
 }
 
 impl FilesystemMountState {
-    pub(crate) fn new(domain: &Arc<crate::VfsDomain>, readonly: bool) -> Self {
+    pub(crate) fn new(
+        domain: &Arc<crate::VfsDomain>,
+        readonly: bool,
+        lease: Option<Arc<dyn FilesystemMountLease>>,
+    ) -> Self {
         let id = domain
             .next_filesystem_id
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
@@ -117,6 +122,7 @@ impl FilesystemMountState {
             domain: domain.clone(),
             anonymous_device: domain.next_device_number.fetch_add(1, Ordering::Relaxed),
             readonly: AtomicBool::new(readonly),
+            _instance_lease: lease,
         }
     }
 
@@ -178,7 +184,16 @@ impl Filesystem {
 impl Filesystem {
     /// Creates a filesystem instance. Clone this handle to share its mounts.
     pub fn new(domain: &Arc<crate::VfsDomain>, ops: Arc<dyn FilesystemOps>) -> Self {
-        let mount_state = Arc::new(FilesystemMountState::new(domain, ops.is_readonly()));
+        Self::new_with_mount_lease(domain, ops, None)
+    }
+
+    /// Creates an instance whose handles and mounts retain an external owner.
+    pub fn new_with_mount_lease(
+        domain: &Arc<crate::VfsDomain>,
+        ops: Arc<dyn FilesystemOps>,
+        lease: Option<Arc<dyn FilesystemMountLease>>,
+    ) -> Self {
+        let mount_state = Arc::new(FilesystemMountState::new(domain, ops.is_readonly(), lease));
         Self { ops, mount_state }
     }
 

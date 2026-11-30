@@ -11,6 +11,7 @@
 //! validation rather than by full semantic support here.
 
 use alloc::{
+    boxed::Box,
     collections::BTreeMap,
     string::{String, ToString},
     sync::Arc,
@@ -21,9 +22,9 @@ use core::any::Any;
 use ax_fs_ng::vfs::OpenOptions;
 use axfs_ng_vfs::{
     DeviceId, DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, FileNode, FileNodeOps,
-    FileRangeOperation, Filesystem, FilesystemOps, Location, Metadata, MetadataUpdate, NodeFlags,
-    NodeOps, NodePermission, NodeType, Reference, RenameOptions, StatFs, VfsError, VfsResult,
-    WeakDirEntry,
+    FileRangeOperation, Filesystem, FilesystemOps, Location, Metadata, MetadataUpdate,
+    MountConfigContext, MountParameter, NodeFlags, NodeOps, NodePermission, NodeType, Reference,
+    RenameOptions, StatFs, VfsError, VfsResult, WeakDirEntry,
 };
 
 use crate::{
@@ -36,34 +37,127 @@ const OVERLAY_MAGIC: u32 = 0x794c7630;
 const WHITEOUT_DEVICE: DeviceId = DeviceId::new(0, 0);
 const OPAQUE_MARKER_NAME: &str = ".wh..wh..opq";
 
-#[derive(Clone)]
-pub struct OverlayOptions {
+#[derive(Default)]
+struct OverlayOptions {
     /// Lower layers ordered from topmost to bottommost.
-    pub lower_dirs: Vec<Location>,
+    lower_dirs: Vec<Location>,
     /// Writable upper layer. `None` creates a read-only lower-only overlay.
-    pub upper_dir: Option<Location>,
+    upper_dir: Option<Location>,
     /// Work directory required by the mount ABI when an upper layer exists.
-    pub work_dir: Option<Location>,
+    work_dir: Option<Location>,
+}
+
+#[derive(Default)]
+pub(super) struct OverlayMount {
+    options: OverlayOptions,
+    lowerdir_list: bool,
+}
+
+impl MountConfigContext for OverlayMount {
+    fn configure(&mut self, parameter: MountParameter<'_>) -> VfsResult<()> {
+        const MAX_LOWER_LAYERS: usize = 500;
+
+        let MountParameter::Value { key, value } = parameter else {
+            return Err(VfsError::InvalidInput);
+        };
+        match key {
+            "lowerdir" => {
+                let lower = if value.is_empty() {
+                    Vec::new()
+                } else {
+                    let names = split_escaped(value, ':')?;
+                    if names.first() == Some(&"") || names.last() == Some(&"") {
+                        return Err(VfsError::InvalidInput);
+                    }
+                    if names.contains(&"") {
+                        return Err(VfsError::OperationNotSupported);
+                    }
+                    if names.len() > MAX_LOWER_LAYERS {
+                        return Err(VfsError::InvalidInput);
+                    }
+                    names
+                        .into_iter()
+                        .map(|name| resolve_layer(&unescape_layer(name)?))
+                        .collect::<VfsResult<_>>()?
+                };
+                self.lowerdir_list = !lower.is_empty();
+                self.options.lower_dirs = lower;
+            }
+            "lowerdir+" => {
+                if self.lowerdir_list || self.options.lower_dirs.len() == MAX_LOWER_LAYERS {
+                    return Err(VfsError::InvalidInput);
+                }
+                self.options.lower_dirs.push(resolve_layer(value)?);
+            }
+            "upperdir" => self.options.upper_dir = Some(resolve_layer(&unescape_layer(value)?)?),
+            "workdir" => self.options.work_dir = Some(resolve_layer(&unescape_layer(value)?)?),
+            "index" | "redirect_dir" if value == "off" => {}
+            "index" | "redirect_dir" | "datadir+" => return Err(VfsError::OperationNotSupported),
+            _ => return Err(VfsError::InvalidInput),
+        }
+        Ok(())
+    }
+
+    fn configure_legacy(&mut self, options: &str) -> VfsResult<()> {
+        for option in split_escaped(options, ',')? {
+            if !option.is_empty() {
+                self.configure(MountParameter::from_legacy(option))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn create(self: Box<Self>, readonly: bool) -> VfsResult<Filesystem> {
+        let readonly = readonly || self.options.upper_dir.is_none();
+        let filesystem = new_overlayfs(self.options)?;
+        filesystem.set_readonly(readonly);
+        Ok(filesystem)
+    }
+}
+
+fn resolve_layer(path: &str) -> VfsResult<Location> {
+    let location = ax_fs_ng::vfs::current_fs_context().lock().resolve(path)?;
+    location.check_is_dir()?;
+    Ok(location)
+}
+
+fn split_escaped(value: &str, delimiter: char) -> VfsResult<Vec<&str>> {
+    let mut fields = Vec::new();
+    let mut start = 0;
+    let mut chars = value.char_indices();
+    while let Some((index, ch)) = chars.next() {
+        if ch == '\\' {
+            chars.next().ok_or(VfsError::InvalidInput)?;
+        } else if ch == delimiter {
+            fields.push(&value[start..index]);
+            start = index + ch.len_utf8();
+        }
+    }
+    fields.push(&value[start..]);
+    Ok(fields)
+}
+
+fn unescape_layer(value: &str) -> VfsResult<String> {
+    let mut result = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        result.push(if ch == '\\' {
+            chars.next().ok_or(VfsError::InvalidInput)?
+        } else {
+            ch
+        });
+    }
+    Ok(result)
 }
 
 /// Build an overlay filesystem from resolved lower, upper, and work dirs.
-pub fn new_overlayfs(options: OverlayOptions) -> VfsResult<Filesystem> {
+fn new_overlayfs(options: OverlayOptions) -> VfsResult<Filesystem> {
     if options.lower_dirs.is_empty() {
         return Err(VfsError::InvalidInput);
     }
     if options.upper_dir.is_some() != options.work_dir.is_some() {
         return Err(VfsError::InvalidInput);
     }
-    if let Some(upper_dir) = &options.upper_dir {
-        upper_dir.check_is_dir()?;
-    }
-    if let Some(work_dir) = &options.work_dir {
-        work_dir.check_is_dir()?;
-    }
-    for lower in &options.lower_dirs {
-        lower.check_is_dir()?;
-    }
-
     let fs = Arc::new(OverlayFs {
         lower_dirs: options.lower_dirs,
         upper_dir: options.upper_dir,

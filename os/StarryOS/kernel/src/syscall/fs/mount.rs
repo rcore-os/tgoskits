@@ -1,4 +1,4 @@
-use alloc::{borrow::Cow, boxed::Box, string::String, sync::Arc, vec::Vec};
+use alloc::{borrow::Cow, boxed::Box, string::String, sync::Arc};
 use core::ffi::{c_char, c_void};
 
 use ax_fs_ng::vfs::is_mount_busy as fs_is_mount_busy;
@@ -17,7 +17,6 @@ use crate::{
     Errno, StarryError, StarryResult,
     file::{Directory, FD_TABLE, File, FileLike},
     mm::{VmPtr, vm_load_string},
-    pseudofs::overlay::OverlayOptions,
     sync::Mutex,
     task::tasks,
 };
@@ -119,54 +118,6 @@ fn mount_legacy(
 ) -> StarryResult<Arc<Mountpoint>> {
     let options = legacy_mount_options(flags, flags & MS_RDONLY != 0 || fs.is_readonly());
     Ok(target.mount_with_options(fs, source, options)?)
-}
-
-fn parse_overlay_options(
-    current: &crate::task::UserTaskRef,
-    data: *const c_void,
-) -> StarryResult<(Vec<String>, Option<String>, Option<String>)> {
-    if data.is_null() {
-        return Err(StarryError::InvalidInput);
-    }
-    let data = vm_load_string(current, data.cast())?;
-    let mut lowerdir = None;
-    let mut upperdir = None;
-    let mut workdir = None;
-
-    for item in data.split(',') {
-        let Some((key, value)) = item.split_once('=') else {
-            continue;
-        };
-        match key {
-            "lowerdir" => lowerdir = Some(value),
-            "upperdir" => upperdir = Some(value),
-            "workdir" => workdir = Some(value),
-            "index" | "redirect_dir" if value != "off" => {
-                return Err(StarryError::OperationNotSupported);
-            }
-            _ => {}
-        }
-    }
-
-    let lower_dirs = lowerdir
-        .ok_or(StarryError::InvalidInput)?
-        .split(':')
-        .filter(|path| !path.is_empty())
-        .map(String::from)
-        .collect::<Vec<_>>();
-    if lower_dirs.is_empty() {
-        return Err(StarryError::InvalidInput);
-    }
-
-    if upperdir.is_some() != workdir.is_some() {
-        return Err(StarryError::InvalidInput);
-    }
-
-    Ok((
-        lower_dirs,
-        upperdir.map(String::from),
-        workdir.map(String::from),
-    ))
 }
 
 fn fd_points_to_mount(fd: &dyn FileLike, mp: &Arc<axfs_ng_vfs::Mountpoint>) -> bool {
@@ -662,13 +613,7 @@ pub fn sys_mount(
         let mut backend = filesystem.create_context()?;
         if !data.is_null() {
             let parameters = vm_load_string(current, data.cast())?;
-            for item in parameters.split(',').filter(|item| !item.is_empty()) {
-                let parameter = match item.split_once('=') {
-                    Some((key, value)) => MountParameter::Value { key, value },
-                    None => MountParameter::Flag(item),
-                };
-                backend.configure(parameter)?;
-            }
+            backend.configure_legacy(&parameters)?;
         }
         let filesystem = backend.create(flags & MS_RDONLY != 0)?;
         let target = fs_context.lock().resolve(target)?;
@@ -677,61 +622,14 @@ pub fn sys_mount(
         return Ok(0);
     }
 
-    match fs_type.as_str() {
-        "proc" => {
-            let fs = crate::pseudofs::proc::new_procfs(current.as_thread().active_pid_namespace());
-            let target = ax_fs_ng::vfs::current_fs_context().lock().resolve(target)?;
-            if flags & MS_RDONLY != 0 {
-                fs.set_readonly(true);
-            }
-            mount_legacy(&target, &fs, mount_source(&source), flags)?;
-        }
-        "cgroup2" => {
-            let (cgroup_root, cgroup_root_pin) = {
-                let task = current;
-                let nsproxy = task.as_thread().proc_data.namespace_snapshot();
-                let namespace = nsproxy.cgroup_ns.lock_irqsave();
-                (namespace.root(), namespace.pin_root())
-            };
-            let fs = crate::pseudofs::cgroup::new_cgroup2fs(cgroup_root);
-            let target = ax_fs_ng::vfs::current_fs_context().lock().resolve(target)?;
-            if flags & MS_RDONLY != 0 {
-                fs.set_readonly(true);
-            }
-            let mp = mount_legacy(&target, &fs, mount_source(&source), flags)?;
-            mp.set_lifetime_guard(Arc::new(cgroup_root_pin));
-        }
-        #[cfg(feature = "ext4")]
-        "ext4" => {
-            mount_ext4(&source, &target, flags)?;
-        }
-        "overlay" => {
-            let (lower_paths, upper_path, work_path) = parse_overlay_options(current, data)?;
-            let fs_context = ax_fs_ng::vfs::current_fs_context();
-            let ctx = fs_context.lock();
-            let mut lower_dirs = Vec::new();
-            for lower in lower_paths {
-                lower_dirs.push(ctx.resolve(lower)?);
-            }
-            let upper_dir = upper_path.map(|path| ctx.resolve(path)).transpose()?;
-            let work_dir = work_path.map(|path| ctx.resolve(path)).transpose()?;
-            let readonly = upper_dir.is_none();
-            let fs = crate::pseudofs::overlay::new_overlayfs(OverlayOptions {
-                lower_dirs,
-                upper_dir,
-                work_dir,
-            })?;
-            let target = ctx.resolve(target)?;
-            if readonly || flags & MS_RDONLY != 0 {
-                fs.set_readonly(true);
-            }
-            mount_legacy(&target, &fs, mount_source(&source), flags)?;
-        }
-        _ => return Err(StarryError::NoSuchDevice),
+    #[cfg(feature = "ext4")]
+    if fs_type == "ext4" {
+        mount_ext4(&source, &target, flags)?;
+        crate::file::notify_mount_namespace_changed(&mount_namespace);
+        return Ok(0);
     }
 
-    crate::file::notify_mount_namespace_changed(&mount_namespace);
-    Ok(0)
+    Err(StarryError::NoSuchDevice)
 }
 
 fn mount_source(source: &str) -> &str {

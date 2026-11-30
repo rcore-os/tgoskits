@@ -246,7 +246,6 @@ pub struct Mountpoint {
     masters: RawSpinLock<Vec<Weak<Self>>>,
     /// Resource ownership tied to the active mount rather than the cached
     /// lifetime of this mountpoint object.
-    lifetime_guard: RawSpinLock<Option<Arc<dyn Any + Send + Sync>>>,
     // Declared last: dentries retire before the filesystem drains its caches.
     _filesystem_lease: Option<Arc<dyn FilesystemMountLease>>,
 }
@@ -294,6 +293,7 @@ impl Mountpoint {
         let state = Arc::new(FilesystemMountState::new(
             parent.mountpoint().domain(),
             root.filesystem().is_readonly(),
+            None,
         ));
         Self::new_with_root_and_source(root, location_in_parent, device, "none".into(), state)
     }
@@ -325,7 +325,6 @@ impl Mountpoint {
             peers: RawSpinLock::default(),
             slaves: RawSpinLock::default(),
             masters: RawSpinLock::default(),
-            lifetime_guard: RawSpinLock::new(None),
             _filesystem_lease: filesystem_lease,
         })
     }
@@ -387,8 +386,6 @@ impl Mountpoint {
             source.mountpoint.filesystem_state.clone(),
         );
         result.set_mount_options(source.mountpoint.mount_options());
-        let lifetime_guard = source.mountpoint.lifetime_guard.lock().clone();
-        *result.lifetime_guard.lock() = lifetime_guard;
         if recursive {
             let mut clones = Vec::new();
             Self::clone_children_from(&source.mountpoint, &result, true, Some(source), &mut clones);
@@ -413,8 +410,6 @@ impl Mountpoint {
         result
             .expired
             .store(source.expired.load(Ordering::Acquire), Ordering::Release);
-        let lifetime_guard = source.lifetime_guard.lock().clone();
-        *result.lifetime_guard.lock() = lifetime_guard;
         result
     }
 
@@ -598,18 +593,6 @@ impl Mountpoint {
 
     pub fn mount_id(&self) -> u64 {
         self.mount_id
-    }
-
-    /// Keep a resource alive while this mountpoint remains attached.
-    pub fn set_lifetime_guard<T>(&self, guard: Arc<T>)
-    where
-        T: Any + Send + Sync,
-    {
-        let old_guard = {
-            let mut lifetime_guard = self.lifetime_guard.lock();
-            lifetime_guard.replace(guard)
-        };
-        drop(old_guard);
     }
 
     pub fn peer_group_id(&self) -> u64 {
@@ -1427,7 +1410,10 @@ mod tests {
     struct TopologyChangingNode {
         filesystem: Arc<TopologyChangingFs>,
     }
+    #[derive(Debug)]
     struct LifetimeGuard(Arc<AtomicUsize>);
+
+    impl FilesystemMountLease for LifetimeGuard {}
 
     impl Drop for LifetimeGuard {
         fn drop(&mut self) {
@@ -2349,24 +2335,25 @@ mod tests {
     }
 
     #[test]
-    fn detach_releases_lifetime_guard_before_mountpoint_drop() {
+    fn detach_retains_the_filesystem_lease_until_the_last_mount_reference() {
         let fs = mock_filesystem();
         let root = Mountpoint::new_root(&fs);
-        let entry = make_dir_entry("guarded");
-        let mountpoint = Mountpoint::new_with_root(
-            entry.clone(),
-            Some(Location::new(root.clone(), entry.clone())),
-            root.device() + 1,
-        );
-        root.children.lock().insert(entry.key(), mountpoint.clone());
-
         let drops = Arc::new(AtomicUsize::new(0));
-        mountpoint.set_lifetime_guard(Arc::new(LifetimeGuard(drops.clone())));
+        let mounted = Filesystem::new_with_mount_lease(
+            root.domain(),
+            Arc::new(MockFs),
+            Some(Arc::new(LifetimeGuard(drops.clone()))),
+        );
+        let target = Location::new(root.clone(), make_dir_entry("guarded"));
+        let mountpoint = target.mount(&mounted).unwrap();
+        drop(mounted);
 
-        mountpoint.detach().expect("detach succeeds");
+        mountpoint.detach().unwrap();
 
-        assert_eq!(drops.load(Ordering::Relaxed), 1);
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
         assert!(mountpoint.location().is_none());
+        drop(mountpoint);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
     }
 
     #[test]
