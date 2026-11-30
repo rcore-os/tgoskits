@@ -22,7 +22,12 @@ pub struct FatDirNode {
 }
 
 impl FatDirNode {
-    pub fn new(fs: Arc<FatFilesystem>, dir: ff::Dir, inode: u64, this: WeakDirEntry) -> DirNode {
+    pub(super) fn into_dir_node(
+        fs: Arc<FatFilesystem>,
+        dir: ff::Dir,
+        inode: u64,
+        this: WeakDirEntry,
+    ) -> DirNode {
         DirNode::new(Arc::new(Self {
             fs,
             // SAFETY: FsRef guarantees correct lifetime
@@ -36,13 +41,13 @@ impl FatDirNode {
         let reference = Reference::new(self.this.upgrade(), name.into());
         if entry.is_file() {
             DirEntry::new_file(
-                FatFileNode::new(self.fs.clone(), entry.to_file(), inode),
+                FatFileNode::into_file_node(self.fs.clone(), entry.to_file(), inode),
                 axfs_ng_vfs::FileNodeKind::Regular,
                 reference,
             )
         } else {
             DirEntry::new_dir(
-                |this| FatDirNode::new(self.fs.clone(), entry.to_dir(), inode, this),
+                |this| FatDirNode::into_dir_node(self.fs.clone(), entry.to_dir(), inode, this),
                 reference,
             )
         }
@@ -175,7 +180,7 @@ impl DirMutOps for FatDirNode {
                 .create_file(name)
                 .map(|file| {
                     DirEntry::new_file(
-                        FatFileNode::new(self.fs.clone(), file, fs.alloc_inode()),
+                        FatFileNode::into_file_node(self.fs.clone(), file, fs.alloc_inode()),
                         axfs_ng_vfs::FileNodeKind::Regular,
                         reference,
                     )
@@ -185,7 +190,9 @@ impl DirMutOps for FatDirNode {
                 .create_dir(name)
                 .map(|dir| {
                     DirEntry::new_dir(
-                        |this| FatDirNode::new(self.fs.clone(), dir, fs.alloc_inode(), this),
+                        |this| {
+                            FatDirNode::into_dir_node(self.fs.clone(), dir, fs.alloc_inode(), this)
+                        },
                         reference,
                     )
                 })

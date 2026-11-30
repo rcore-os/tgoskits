@@ -62,7 +62,6 @@ nvme-qemu = [
     "ax-std/fatfs",
     "dep:ax-fs-ng",
     "dep:ax-block",
-    "ax-fs-ng/fat",
 ]
 iommu-dma = [
     "ax-std",

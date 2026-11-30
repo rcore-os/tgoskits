@@ -3,14 +3,53 @@ mod disk;
 mod ff;
 mod file;
 mod fs;
+mod probe;
 mod util;
 
+use alloc::{boxed::Box, string::String, sync::Arc};
 use core::cell::UnsafeCell;
 
+use ax_block::{BlockDevice, BlockResult, VolumePermissions, block::BlockRegion};
+use ax_fs_ng::{
+    FilesystemKind,
+    block_filesystem::{self, BlockFilesystemBackend},
+};
+use axfs_ng_vfs::{Filesystem, VfsDomain, VfsResult};
 use fatfs::SeekFrom;
 
 pub use self::fs::FatFilesystem;
 use self::{disk::SeekableDisk, fs::FatFilesystemInner};
+
+struct VfatBackend;
+
+impl BlockFilesystemBackend for VfatBackend {
+    fn probe(&self, device: &mut dyn BlockDevice, region: BlockRegion) -> BlockResult<bool> {
+        probe::matches_format(device, region)
+    }
+
+    fn read_uuid(
+        &self,
+        device: &mut dyn BlockDevice,
+        region: BlockRegion,
+    ) -> VfsResult<Option<String>> {
+        probe::read_uuid(device, region)
+    }
+
+    fn mount(
+        &self,
+        domain: &Arc<VfsDomain>,
+        device: Box<dyn BlockDevice>,
+        region: BlockRegion,
+        permissions: Option<VolumePermissions>,
+    ) -> VfsResult<Filesystem> {
+        FatFilesystem::mount(domain, device, region, permissions)
+    }
+}
+
+/// Registers VFAT before the runtime starts mount and boot volume discovery.
+pub fn register_vfat() -> VfsResult<()> {
+    block_filesystem::register(FilesystemKind::Fat, &VfatBackend)
+}
 
 impl fatfs::IoBase for SeekableDisk {
     type Error = ();

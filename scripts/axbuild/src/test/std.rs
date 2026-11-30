@@ -92,15 +92,15 @@ const AX_BLOCK_FEATURE_PROFILES: &[PackageFeatureProfile] = &[
 
 const AX_FS_NG_FEATURE_PROFILES: &[PackageFeatureProfile] = &[
     PackageFeatureProfile {
-        name: "host-test+vfs+fat+ext4",
+        name: "host-test+vfs+ext4",
         no_default_features: false,
-        features: &["host-test", "vfs", "fat", "ext4"],
+        features: &["host-test", "vfs", "ext4"],
     },
     // FAT write protection must not depend on ext4 enabling write-zeroes.
     PackageFeatureProfile {
-        name: "host-test+vfs+fat",
+        name: "host-test+vfs+native-block",
         no_default_features: false,
-        features: &["host-test", "vfs", "fat"],
+        features: &["host-test", "vfs", "native-block"],
     },
     PackageFeatureProfile {
         name: "host-test+ext4",
@@ -399,6 +399,7 @@ fn package_feature_profiles(package: &str) -> Option<&'static [PackageFeaturePro
         | "x86_vlapic"
         | "axdevice"
         | "axfs-ng-vfs"
+        | "axfs-backends"
         | "rsext4"
         | "scope-local"
         | "ax-sync"

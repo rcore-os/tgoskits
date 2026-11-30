@@ -171,7 +171,7 @@ pub fn page_cache_reclaim(num_pages: usize) -> usize {
     }
     // The remaining quota goes to the block-layer cache trees; like the
     // page cache above, only clean folios are reclaimable here.
-    #[cfg(any(feature = "ext4", feature = "fat"))]
+    #[cfg(feature = "native-block")]
     if reclaimed < target {
         let freed = crate::block::cache::reclaim_clean_folios(target - reclaimed);
         if freed > 0 {

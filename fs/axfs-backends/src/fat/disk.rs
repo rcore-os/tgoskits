@@ -1,11 +1,11 @@
 use alloc::{boxed::Box, sync::Arc, vec};
 use core::mem;
 
-use crate::{
-    BlockError as FsBlockError, BlockResult as FsBlockResult,
-    block::{BlockRegion, FsBlockDevice, RegionBlockDevice},
-    os::sync::Mutex,
+use ax_block::{
+    BlockDevice as FsBlockDevice, BlockError as FsBlockError, BlockResult as FsBlockResult,
+    block::{BlockRegion, RegionBlockDevice},
 };
+use ax_sync::Mutex;
 
 fn take<'a>(buf: &mut &'a [u8], cnt: usize) -> &'a [u8] {
     let (first, rem) = buf.split_at(cnt);
@@ -105,7 +105,7 @@ impl SeekableDisk {
 impl Drop for SeekableDisk {
     fn drop(&mut self) {
         if let Err(error) = self.state.lock().sync() {
-            error!("failed to flush FAT disk while dropping cursor: {error:?}");
+            log::error!("failed to flush FAT disk while dropping cursor: {error:?}");
         }
     }
 }
@@ -255,7 +255,7 @@ impl SeekableDiskState {
 
 #[cfg(test)]
 mod tests {
-    use alloc::sync::Arc;
+    use alloc::{sync::Arc, vec::Vec};
     use std::sync::Mutex;
 
     use super::*;
@@ -279,7 +279,6 @@ mod tests {
             512
         }
 
-        #[cfg(feature = "ext4")]
         fn physical_block_size(&self) -> usize {
             512
         }
@@ -288,12 +287,10 @@ mod tests {
             self.read_only
         }
 
-        #[cfg(feature = "ext4")]
         fn supports_flush(&self) -> bool {
             true
         }
 
-        #[cfg(feature = "ext4")]
         fn supports_fua(&self) -> bool {
             false
         }
@@ -313,7 +310,6 @@ mod tests {
             Ok(())
         }
 
-        #[cfg(feature = "ext4")]
         fn write_block_fua(&mut self, _block_id: u64, _buf: &[u8]) -> FsBlockResult<()> {
             Err(FsBlockError::Unsupported)
         }
@@ -324,6 +320,35 @@ mod tests {
             } else {
                 Ok(())
             }
+        }
+    }
+
+    #[test]
+    fn probe_uses_the_selected_volume_and_reports_its_persistent_serial() {
+        use super::super::probe;
+
+        let layouts: [(usize, usize, usize, &[u8]); 2] =
+            [(54, 38, 39, b"FAT16"), (82, 66, 67, b"FAT32")];
+        for (marker, extension, serial, signature) in layouts {
+            let mut storage = vec![0; 1024];
+            let boot = &mut storage[512..];
+            boot[510..512].copy_from_slice(&[0x55, 0xaa]);
+            boot[marker..marker + signature.len()].copy_from_slice(signature);
+            boot[extension] = 0x29;
+            boot[serial..serial + 4].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+            let mut device = MemoryBlockDevice {
+                storage: Arc::new(Mutex::new(storage)),
+                fail_flush: false,
+                read_only: true,
+            };
+
+            assert!(!probe::matches_format(&mut device, BlockRegion::new(0, 1)).unwrap());
+            let selected = BlockRegion::new(1, 1);
+            assert!(probe::matches_format(&mut device, selected).unwrap());
+            assert_eq!(
+                probe::read_uuid(&mut device, selected).unwrap().as_deref(),
+                Some("DEAD-BEEF")
+            );
         }
     }
 
@@ -372,7 +397,8 @@ mod tests {
         fatfs::format_volume(&mut disk, fatfs::FormatVolumeOptions::new()).unwrap();
         drop(disk);
 
-        let filesystem = super::super::FatFilesystem::new(
+        let filesystem = super::super::FatFilesystem::mount(
+            &axfs_ng_vfs::VfsDomain::new(),
             Box::new(MemoryBlockDevice {
                 storage: storage.clone(),
                 fail_flush: false,
@@ -415,7 +441,8 @@ mod tests {
         drop(disk);
 
         for read_only in [true, false] {
-            let filesystem = super::super::FatFilesystem::new(
+            let filesystem = super::super::FatFilesystem::mount(
+                &axfs_ng_vfs::VfsDomain::new(),
                 Box::new(MemoryBlockDevice {
                     storage: storage.clone(),
                     fail_flush: false,

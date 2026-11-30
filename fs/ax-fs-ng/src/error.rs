@@ -2,11 +2,11 @@ pub use ax_block::{BlockError, BlockResult};
 use ax_io::IoError;
 use axfs_ng_vfs::VfsError;
 use irq_framework::IrqError;
-#[cfg(all(test, any(feature = "ext4", feature = "fat")))]
+#[cfg(all(test, feature = "native-block"))]
 use rdif_block::{BlkError, RequestOp};
 
 /// Adapt a block-runtime failure at the VFS implementation boundary.
-pub(crate) fn block_error_to_vfs_error(error: BlockError) -> VfsError {
+pub fn block_error_to_vfs_error(error: BlockError) -> VfsError {
     match error {
         BlockError::InvalidRequest => VfsError::InvalidInput,
         BlockError::InvalidState | BlockError::RuntimeUnavailable => VfsError::BadState,
@@ -114,7 +114,7 @@ pub(crate) fn io_error_to_vfs_error(error: IoError) -> VfsError {
     }
 }
 
-#[cfg(all(test, any(feature = "ext4", feature = "fat")))]
+#[cfg(all(test, feature = "native-block"))]
 mod tests {
     use super::*;
 

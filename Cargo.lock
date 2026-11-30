@@ -1041,7 +1041,6 @@ dependencies = [
  "axfs-ng-vfs",
  "axpoll",
  "bitflags 2.13.2",
- "chrono",
  "dma-api",
  "hashbrown 0.16.1",
  "heapless",
@@ -1053,7 +1052,6 @@ dependencies = [
  "rsext4",
  "scope-local",
  "slab",
- "starry-fatfs",
 ]
 
 [[package]]
@@ -1330,6 +1328,7 @@ dependencies = [
  "ax-sync",
  "ax-task",
  "axbacktrace",
+ "axfs-backends",
  "axfs-ng-vfs",
  "axklib",
  "axpanic",
@@ -1520,6 +1519,21 @@ checksum = "f961d2868582a092fb1e71b90c16cc6f2cbbe7bb5fa7e4bd6fe61d882ce6bb34"
 dependencies = [
  "log",
  "strum 0.27.2",
+]
+
+[[package]]
+name = "axfs-backends"
+version = "0.1.0"
+dependencies = [
+ "ax-block",
+ "ax-fs-ng",
+ "ax-runtime",
+ "ax-sync",
+ "axfs-ng-vfs",
+ "chrono",
+ "log",
+ "slab",
+ "starry-fatfs",
 ]
 
 [[package]]

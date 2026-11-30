@@ -156,7 +156,7 @@ net = ["paging", "dep:ax-net", "dep:rd-net", "ax-driver/net"]
 display = ["paging", "dep:ax-gpu", "ax-driver/gpu"]
 input = ["paging", "dep:ax-input", "ax-driver/input"]
 ext4fs = ["fs", "ax-fs-ng/ext4"]
-fatfs = ["fs", "ax-fs-ng/fat"]
+fatfs = ["fs", "dep:axfs-backends", "axfs-backends/fat"]
 vsock = ["net", "ax-net/vsock", "ax-driver/vsock"]
 ```
 

@@ -1173,7 +1173,7 @@ fn read_filesystem_uuid(
     region: BlockRegion,
     kind: Option<FilesystemKind>,
 ) -> axfs_ng_vfs::VfsResult<Option<String>> {
-    #[cfg(not(any(feature = "ext4", feature = "fat")))]
+    #[cfg(not(feature = "native-block"))]
     let _ = (device, region);
     match kind {
         #[cfg(feature = "ext4")]
@@ -1199,29 +1199,10 @@ fn read_filesystem_uuid(
                 uuid & 0xffff_ffff_ffff,
             )))
         }
-        #[cfg(feature = "fat")]
-        Some(FilesystemKind::Fat) => {
-            let boot = read_filesystem_bytes(device, region, 0, 512)?;
-            if boot[510..512] != [0x55, 0xaa] {
-                return Err(VfsError::InvalidData);
-            }
-            let offset = if &boot[82..87] == b"FAT32" {
-                67
-            } else if &boot[54..59] == b"FAT16" {
-                if !matches!(boot[38], 0x28 | 0x29) {
-                    return Ok(None);
-                }
-                39
-            } else {
-                return Err(VfsError::InvalidData);
-            };
-            let serial = u32::from_le_bytes(
-                boot[offset..offset + 4]
-                    .try_into()
-                    .map_err(|_| VfsError::InvalidData)?,
-            );
-            Ok((serial != 0).then(|| format!("{:04X}-{:04X}", serial >> 16, serial & 0xffff)))
-        }
+        #[cfg(feature = "native-block")]
+        Some(FilesystemKind::Fat) => crate::block_filesystem::lookup(FilesystemKind::Fat)
+            .ok_or(VfsError::OperationNotSupported)?
+            .read_uuid(device, region),
         _ => Ok(None),
     }
 }
@@ -1229,7 +1210,7 @@ fn read_filesystem_uuid(
 /// Reads `length` bytes at filesystem-relative `offset`, rounding the device
 /// request to full logical sectors. All arithmetic and `region` bounds are
 /// checked before I/O; the returned buffer contains exactly the requested bytes.
-#[cfg(any(feature = "ext4", feature = "fat"))]
+#[cfg(feature = "ext4")]
 fn read_filesystem_bytes(
     device: &mut dyn FsBlockDevice,
     region: BlockRegion,
@@ -2197,7 +2178,7 @@ mod tests {
             Ok(())
         }
 
-        #[cfg(any(feature = "ext4", feature = "fat"))]
+        #[cfg(feature = "native-block")]
         fn write_block(&mut self, block_id: u64, buf: &[u8]) -> BlockResult {
             let start = usize::try_from(block_id)
                 .ok()
@@ -2219,7 +2200,7 @@ mod tests {
             Err(BlockError::Unsupported)
         }
 
-        #[cfg(any(feature = "ext4", feature = "fat"))]
+        #[cfg(feature = "native-block")]
         fn flush(&mut self) -> BlockResult {
             Ok(())
         }
@@ -2261,45 +2242,19 @@ mod tests {
 
     /// Resolves identities through production discovery and candidate building,
     /// isolates bad media/partition reads, and rejects missing/duplicate roots.
-    #[cfg(any(feature = "ext4", feature = "fat"))]
+    #[cfg(feature = "ext4")]
     #[test]
     fn uuid_root_lookup_uses_filesystem_identity_and_rejects_ambiguity() {
-        for (kind, serial_offset, expected) in [
-            #[cfg(feature = "ext4")]
-            (
-                FilesystemKind::Ext4,
-                0,
-                "00010203-0405-0607-0809-0a0b0c0d0e0f",
-            ),
-            #[cfg(feature = "fat")]
-            (FilesystemKind::Fat, 39, "DEAD-BEEF"),
-            #[cfg(feature = "fat")]
-            (FilesystemKind::Fat, 67, "DEAD-BEEF"),
-        ] {
+        {
+            let kind = FilesystemKind::Ext4;
+            let expected = "00010203-0405-0607-0809-0a0b0c0d0e0f";
             let mut device = FlakyMetadataDevice::new(0);
             let region = BlockRegion::new(3, 10);
             let base = region.start_lba as usize * 512;
-            match kind {
-                FilesystemKind::Ext4 => {
-                    device.data[base + 1024 + 0x38..base + 1024 + 0x3a]
-                        .copy_from_slice(&0xef53u16.to_le_bytes());
-                    for index in 0..16 {
-                        device.data[base + 1024 + 0x68 + index] = index as u8;
-                    }
-                }
-                FilesystemKind::Fat => {
-                    device.data[base + 510..base + 512].copy_from_slice(&[0x55, 0xaa]);
-                    let magic = if serial_offset == 67 { 82 } else { 54 };
-                    let name = if serial_offset == 67 {
-                        b"FAT32"
-                    } else {
-                        b"FAT16"
-                    };
-                    device.data[base + magic..base + magic + 5].copy_from_slice(name);
-                    device.data[base + serial_offset - 1] = 0x29;
-                    device.data[base + serial_offset..base + serial_offset + 4]
-                        .copy_from_slice(&0xdead_beefu32.to_le_bytes());
-                }
+            device.data[base + 1024 + 0x38..base + 1024 + 0x3a]
+                .copy_from_slice(&0xef53u16.to_le_bytes());
+            for index in 0..16 {
+                device.data[base + 1024 + 0x68 + index] = index as u8;
             }
             let identity = read_filesystem_uuid(&mut device, region, Some(kind)).unwrap();
             assert_eq!(identity.as_deref(), Some(expected));

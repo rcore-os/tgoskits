@@ -9,10 +9,9 @@ use fatfs::{Read, Seek, SeekFrom, Write};
 
 use super::{
     FsRef, ff,
-    fs::FatFilesystem,
+    fs::{FatFilesystem, FatFilesystemInner},
     util::{file_metadata, into_vfs_err, update_file_metadata},
 };
-use crate::fs::fat::fs::FatFilesystemInner;
 
 pub struct FatFileNode {
     fs: Arc<FatFilesystem>,
@@ -21,7 +20,7 @@ pub struct FatFileNode {
 }
 
 impl FatFileNode {
-    pub fn new(fs: Arc<FatFilesystem>, file: ff::File, inode: u64) -> FileNode {
+    pub(super) fn into_file_node(fs: Arc<FatFilesystem>, file: ff::File, inode: u64) -> FileNode {
         FileNode::new(Arc::new(Self {
             fs,
             // SAFETY: FsRef guarantees correct lifetime

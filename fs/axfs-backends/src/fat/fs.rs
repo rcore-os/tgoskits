@@ -4,8 +4,10 @@ use alloc::{
 };
 use core::marker::PhantomPinned;
 
+use ax_block::{BlockDevice, block::BlockRegion};
+use ax_sync::{Mutex, MutexGuard};
 use axfs_ng_vfs::{
-    DirEntry, Filesystem, FilesystemOps, Reference, StatFs, VfsResult, WeakDirEntry,
+    DirEntry, Filesystem, FilesystemOps, Reference, StatFs, VfsDomain, VfsResult, WeakDirEntry,
     path::MAX_NAME_LEN,
 };
 use slab::Slab;
@@ -15,10 +17,6 @@ use super::{
     disk::{SeekableDisk, SeekableDiskFlusher},
     ff,
     util::into_vfs_err,
-};
-use crate::{
-    block::{BlockRegion, FsBlockDevice},
-    os::sync::{Mutex, MutexGuard},
 };
 
 pub struct FatFilesystemInner {
@@ -47,16 +45,16 @@ pub struct FatFilesystem {
 }
 
 impl FatFilesystem {
-    pub fn new(
-        dev: Box<dyn FsBlockDevice>,
+    pub fn mount(
+        domain: &Arc<VfsDomain>,
+        dev: Box<dyn BlockDevice>,
         region: BlockRegion,
         permissions: Option<ax_block::VolumePermissions>,
     ) -> VfsResult<Filesystem> {
         let disk = SeekableDisk::new(dev, region);
         let disk_flusher = disk.flusher();
         let inner = FatFilesystemInner {
-            inner: ff::FileSystem::new(disk, fatfs::FsOptions::new())
-                .expect("failed to initialize FAT filesystem"),
+            inner: ff::FileSystem::new(disk, fatfs::FsOptions::new()).map_err(into_vfs_err)?,
             inode_allocator: Slab::new(),
             _pinned: PhantomPinned,
         };
@@ -67,7 +65,7 @@ impl FatFilesystem {
             root_dir: Mutex::new(None),
             permissions,
         });
-        Ok(Filesystem::new(crate::filesystem_domain(), result))
+        Ok(Filesystem::new(domain, result))
     }
 }
 
@@ -104,16 +102,16 @@ impl FilesystemOps for FatFilesystem {
         permissions
             .restore_read_write()
             .map_err(|error| match error {
-                crate::BlockError::Unsupported => axfs_ng_vfs::VfsError::PermissionDenied,
-                error => crate::block_error_to_vfs_error(error),
+                ax_block::BlockError::Unsupported => axfs_ng_vfs::VfsError::PermissionDenied,
+                error => ax_fs_ng::block_error_to_vfs_error(error),
             })?;
         if let Err(error) = self.disk_flusher.flush() {
             // Failed reconfiguration must retain the old read-only backend,
             // matching the caller's unchanged VFS state.
             permissions
                 .restrict_read_only()
-                .map_err(crate::block_error_to_vfs_error)?;
-            return Err(crate::block_error_to_vfs_error(error));
+                .map_err(ax_fs_ng::block_error_to_vfs_error)?;
+            return Err(ax_fs_ng::block_error_to_vfs_error(error));
         }
         Ok(())
     }
@@ -131,7 +129,7 @@ impl FilesystemOps for FatFilesystem {
             let mut inner = self.lock();
             let inode = inner.alloc_inode();
             DirEntry::new_dir(
-                |entry| FatDirNode::new(filesystem, inner.inner.root_dir(), inode, entry),
+                |entry| FatDirNode::into_dir_node(filesystem, inner.inner.root_dir(), inode, entry),
                 Reference::root(),
             )
         };
@@ -161,7 +159,7 @@ impl FilesystemOps for FatFilesystem {
         let _state = self.inner.lock();
         self.disk_flusher
             .flush()
-            .map_err(crate::block_error_to_vfs_error)
+            .map_err(ax_fs_ng::block_error_to_vfs_error)
     }
 
     fn shutdown(&self) -> VfsResult<()> {

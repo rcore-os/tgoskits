@@ -25,7 +25,7 @@ targets = [
 default = ["dynamic_debug"]
 dev-log = []
 ext4 = ["ax-fs-ng/ext4"]
-fat = ["ax-fs-ng/fat"]
+fat = ["ax-runtime/fatfs"]
 memtrack = ["ax-alloc/tracking"]
 qperf-metrics = ["ax-runtime/qperf-metrics"]
 # Exposes a debugfs-only synchronization hook used by the real userspace QEMU

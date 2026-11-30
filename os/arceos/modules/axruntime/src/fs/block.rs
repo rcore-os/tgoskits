@@ -304,6 +304,9 @@ const BUILTIN_INITRAMFS: &[u8] = include_bytes!(env!("AX_BUILTIN_INITRAMFS"));
 const BUILTIN_INITRAMFS: &[u8] = &[];
 
 pub(super) fn init(bootargs: Option<&str>) {
+    #[cfg(feature = "fatfs")]
+    axfs_backends::register_vfat().expect("register the VFAT backend before disk discovery");
+
     ONLINE_BLOCK_CPUS.store(1, Ordering::Release);
     ax_block::os::install_dma_device_resolver(ax_driver::dma_device_for_info);
     ax_fs_ng::os::install(
