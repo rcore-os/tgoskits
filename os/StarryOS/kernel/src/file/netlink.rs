@@ -32,11 +32,11 @@ use core::{
 };
 
 use ax_lazyinit::LazyLock;
-use ax_net::{InterfaceFlags, InterfaceId, InterfaceInfo, InterfaceKind};
+use ax_net::{InterfaceFlags, InterfaceId, InterfaceInfo, InterfaceKind, options::UnixCredentials};
 use axpoll::{IoEvents, Pollable};
 use axpoll_set::PollSet;
 use linux_raw_sys::{
-    general::{O_RDWR, S_IFSOCK},
+    general::{CAP_NET_ADMIN, O_RDWR, S_IFSOCK},
     net::AF_NETLINK,
     netlink::{NETLINK_GENERIC, NETLINK_KOBJECT_UEVENT, NETLINK_ROUTE, sockaddr_nl},
 };
@@ -290,12 +290,15 @@ pub struct NetlinkSocket {
 struct NetlinkDatagram {
     payload: Arc<[u8]>,
     groups: u32,
+    port: u32,
+    credentials: Option<UnixCredentials>,
 }
 
 pub struct NetlinkRead {
     pub len: usize,
     pub truncated: bool,
     pub source: sockaddr_nl,
+    pub credentials: Option<UnixCredentials>,
 }
 
 /// Global registry of bound netlink sockets, used by [`broadcast`] to dispatch
@@ -418,6 +421,8 @@ impl NetlinkSocket {
         self.enqueue(NetlinkDatagram {
             payload: payload.into(),
             groups: 0,
+            port: 0,
+            credentials: None,
         });
     }
 
@@ -652,9 +657,10 @@ impl NetlinkSocket {
             source: sockaddr_nl {
                 nl_family: AF_NETLINK as _,
                 nl_pad: 0,
-                nl_pid: 0,
+                nl_pid: msg.port,
                 nl_groups: msg.groups,
             },
+            credentials: msg.credentials,
         })
     }
 }
@@ -672,12 +678,16 @@ pub fn broadcast(protocol: u32, group_mask: u32, payload: &[u8]) {
     let datagram = NetlinkDatagram {
         payload: Arc::from(payload),
         groups: group_mask,
+        port: 0,
+        credentials: None,
     };
     let mut sockets = NETLINK_SOCKETS.lock();
     sockets.retain(|weak| weak.strong_count() > 0);
     for weak in sockets.iter() {
         let Some(sock) = weak.upgrade() else { continue };
-        if sock.protocol != protocol {
+        if sock.protocol != protocol
+            || (protocol == NETLINK_KOBJECT_UEVENT && sock.net_namespace != 0)
+        {
             continue;
         }
         let subscribed = sock.state.lock().addr.map(|a| a.nl_groups).unwrap_or(0);
@@ -689,6 +699,78 @@ pub fn broadcast(protocol: u32, group_mask: u32, payload: &[u8]) {
 }
 
 impl NetlinkSocket {
+    /// Sends an explicitly addressed uevent datagram to peers in this socket's network namespace.
+    pub fn send_to(
+        self: &Arc<Self>,
+        src: &mut IoSrc,
+        destination: sockaddr_nl,
+    ) -> StarryResult<usize> {
+        if self.protocol != NETLINK_KOBJECT_UEVENT {
+            return self.write(src);
+        }
+        let task = current_user_task();
+        let thread = task.as_thread();
+        if destination.nl_groups == 0 && destination.nl_pid == 0 {
+            return self.write(src);
+        }
+        if !thread.cred().has_cap(CAP_NET_ADMIN)
+            || !thread.proc_data.namespace_snapshot().in_initial_user_ns()
+        {
+            return Err(StarryError::OperationNotPermitted);
+        }
+        let size = src.remaining();
+        if size == 0 {
+            return Err(Errno::ENODATA.into());
+        }
+        if size > 64 * 1024 {
+            return Err(Errno::EMSGSIZE.into());
+        }
+        self.bind_address(
+            sockaddr_nl {
+                nl_family: AF_NETLINK as _,
+                nl_pad: 0,
+                nl_pid: 0,
+                nl_groups: 0,
+            },
+            true,
+        )?;
+        let port = self.local_addr().nl_pid;
+        let mut payload = vec![0; size];
+        let copied = src.read(&mut payload)?;
+        payload.truncate(copied);
+        let groups = if destination.nl_groups == 0 {
+            0
+        } else {
+            1 << destination.nl_groups.trailing_zeros()
+        };
+        let datagram = NetlinkDatagram {
+            payload: payload.into(),
+            groups,
+            port,
+            credentials: Some(Socket::current_unix_credentials()),
+        };
+        let sockets = NETLINK_SOCKETS.lock();
+        let mut found_unicast = false;
+        for socket in sockets.iter().filter_map(Weak::upgrade) {
+            if socket.protocol != self.protocol || socket.net_namespace != self.net_namespace {
+                continue;
+            }
+            let Some(address) = socket.state.lock().addr else {
+                continue;
+            };
+            let unicast = destination.nl_pid != 0 && address.nl_pid == destination.nl_pid;
+            let multicast = address.nl_pid != port && address.nl_groups & groups != 0;
+            if unicast || multicast {
+                socket.enqueue(datagram.clone());
+            }
+            found_unicast |= unicast;
+        }
+        if destination.nl_pid != 0 && !found_unicast {
+            return Err(Errno::ECONNREFUSED.into());
+        }
+        Ok(copied)
+    }
+
     /// Flag-aware receive used by `recvmsg`/`recvfrom`. Honors MSG_PEEK (do not
     /// consume), MSG_TRUNC (return full datagram length), and MSG_DONTWAIT
     /// (per-call non-blocking).

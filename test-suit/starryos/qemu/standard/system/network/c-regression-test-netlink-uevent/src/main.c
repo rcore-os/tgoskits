@@ -4,8 +4,8 @@
 // monitor path: socket() with SOCK_RAW + protocol 15, bind() with a
 // non-zero nl_groups bitmask to subscribe, setsockopt SO_RCVBUF to size
 // the buffer, and a non-blocking read that should return EAGAIN when no
-// uevents have been broadcast. It also checks that two uevent sockets in one
-// process receive different automatic port IDs.
+// uevents have been broadcast. The userspace group also transports events
+// between udev and subscribers.
 
 #include "test_framework.h"
 
@@ -123,6 +123,19 @@ int main(void) {
         CHECK(got.nl_pid != 0 && a2.nl_pid != 0 && got.nl_pid != a2.nl_pid,
               "automatic ports are unique for sockets of the same process");
 
+        const struct sockaddr_nl_inl group = {.nl_family = AF_NETLINK, .nl_groups = 2};
+        const char message[] = "udev multicast test";
+        CHECK_RET(sendto(fd, message, sizeof(message), 0,
+                         (const struct sockaddr *)&group, sizeof(group)),
+                  sizeof(message), "send to the userspace event group");
+        struct sockaddr_nl_inl sender = {0};
+        socklen_t sender_len = sizeof(sender);
+        n = recvfrom(fd2, buf, sizeof(buf), MSG_DONTWAIT,
+                      (struct sockaddr *)&sender, &sender_len);
+        CHECK(n == sizeof(message) && memcmp(buf, message, sizeof(message)) == 0,
+              "the subscribed peer receives exactly one original datagram");
+        CHECK(sender.nl_pid == got.nl_pid && sender.nl_groups == group.nl_groups,
+              "peer datagram preserves sender port and multicast group");
         close(fd2);
     }
 
