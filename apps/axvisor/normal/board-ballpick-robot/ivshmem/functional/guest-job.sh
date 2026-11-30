@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-state_root=/tmp/ballpick-ivc-job
+state_root=/tmp/ballpick-ivshmem-job
 wait_limit=30
 
 job_fail() {
@@ -71,12 +71,12 @@ if [ "$job_command" = start ]; then
             printf 'BALLPICK_JOB_FAIL command=start role=%s peer=%s reason=status-publish\n' \
                 "$job_role" "$job_peer" >>"$log_file"
         fi
-        printf 'BALLPICK_IVC_EXIT=%s\n' "$child_status" >>"$log_file"
+        printf 'BALLPICK_IVSHMEM_EXIT=%s\n' "$child_status" >>"$log_file"
     ) &
 
     ticks=0
     while [ "$ticks" -lt "$wait_limit" ]; do
-        if grep -q '^BALLPICK_IVC_WAITING\($\|[[:space:]]\)' "$log_file"; then
+        if grep -q '^BALLPICK_IVSHMEM_WAITING\($\|[[:space:]]\)' "$log_file"; then
             show_log "$log_file"
             printf 'BALLPICK_JOB_READY role=%s peer=%s\n' \
                 "$job_role" "$job_peer"

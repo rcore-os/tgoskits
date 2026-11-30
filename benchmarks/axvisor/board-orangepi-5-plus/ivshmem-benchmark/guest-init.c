@@ -124,7 +124,7 @@ __attribute__((noreturn)) static void stable_idle(void) {
 }
 
 __attribute__((noreturn)) static void init_fail(const char *reason) {
-    write_all("AXIVC_STARRY_INIT FAIL reason=");
+    write_all("IVSHMEM_STARRY_INIT FAIL reason=");
     write_all(reason);
     write_all("\n");
     stable_idle();
@@ -134,7 +134,7 @@ void init_main(unsigned long *stack) {
     (void)stack;
     open_console();
 
-    static char bench_path[] = "/usr/bin/ivc-starry-bench";
+    static char bench_path[] = "/usr/bin/ivshmem-starry-bench";
     static char *const argv[] = {bench_path, 0};
     static char home_env[] = "HOME=/root";
     static char path_env[] = "PATH=/usr/bin:/bin";
@@ -166,6 +166,6 @@ void init_main(unsigned long *stack) {
         init_fail("benchmark-exit");
     }
 
-    write_all("AXIVC_STARRY_INIT BENCHMARK_EXIT=0 stable=idle\n");
+    write_all("IVSHMEM_STARRY_INIT BENCHMARK_EXIT=0 stable=idle\n");
     stable_idle();
 }

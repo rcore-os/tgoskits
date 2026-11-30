@@ -1,4 +1,4 @@
-# BallPick IVC 请求回复工作负载
+# BallPick ivshmem 请求回复工作负载
 
 ## 1. 功能
 
@@ -26,7 +26,7 @@ ivshmem reply <peer-id> [timeout-ms]
 
 ### 1.2 生命周期
 
-`ballpick_ivc_run()` 是共享状态机的入口。它先核对 peer 列表，再打开指定 lane，并在 PASS、超时、取消、协议错误或关闭错误的所有路径上调用一次 `ivc_close()`。五次请求/回复之后，发送端发出 `FINISH` 并等待 `FINISH_ACK`，回复端确认后才允许发送端关闭；回复端再等待观察到发送端关闭产生的预期 `-EPIPE`，然后释放自己的句柄。这个终态握手避免最后一条已提交回复与 invalid-session 发布发生竞态。
+`ballpick_ivshmem_run()` 是共享状态机的入口。它先核对 peer 列表，再打开指定 lane，并在 PASS、超时、取消、协议错误或关闭错误的所有路径上调用一次 `ivc_close()`。五次请求/回复之后，发送端发出 `FINISH` 并等待 `FINISH_ACK`，回复端确认后才允许发送端关闭；回复端再等待观察到发送端关闭产生的预期 `-EPIPE`，然后释放自己的句柄。这个终态握手避免最后一条已提交回复与 invalid-session 发布发生竞态。
 
 公共头文件规定 close 会消费句柄，因此关闭后不重试或复用旧指针；重复命令会重新 open/close 同一条 lane。
 
