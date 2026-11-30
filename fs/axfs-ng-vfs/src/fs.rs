@@ -31,8 +31,6 @@ bitflags::bitflags! {
     pub struct FilesystemCapabilities: u8 {
         /// All names of one inode share its page cache.
         const SHARED_INODE_CACHE = 1 << 0;
-        /// Cached pages are the file contents and have no writeback target.
-        const MEMORY_BACKED_PAGES = 1 << 1;
         /// The directory backend can atomically exchange two names.
         const RENAME_EXCHANGE = 1 << 2;
     }

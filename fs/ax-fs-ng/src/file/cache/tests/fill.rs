@@ -305,9 +305,7 @@ fn mapped_cache_trim_preserves_unrelated_inflight_fill() {
             assert_eq!(read_bytes(&other, PAGE_SIZE as u64 * 128, 1), [0x5a]);
         }));
 
-        cached
-            .populate_page_window(cached.inner.entry().as_file().unwrap(), 64, 1)
-            .unwrap();
+        cached.populate_page_window(&cached.file, 64, 1).unwrap();
         assert!(cached.is_page_cached(64));
         assert_eq!(backing.state.lock().unwrap().read_calls, 3);
     });
@@ -357,9 +355,7 @@ fn readahead_smaller_cache_keeps_the_demand_page_resident() {
             .set_reclaim_target(NonZeroUsize::new(1).unwrap());
         // Inspect publication directly: the demand must survive its own run,
         // independently of a timeout or a repeatedly faulting read loop.
-        cached
-            .populate_page_window(cached.inner.entry().as_file().unwrap(), 0, 4)
-            .unwrap();
+        cached.populate_page_window(&cached.file, 0, 4).unwrap();
         assert!(cached.shared.page_cache.lock().contains(&0));
         assert_eq!(read_bytes(&cached, 0, 1), vec![0x33]);
     });

@@ -65,11 +65,6 @@ static CACHE_TEST_FILESYSTEM: CacheTestFilesystem = CacheTestFilesystem {
     name: "cache-test",
     capabilities: FilesystemCapabilities::empty(),
 };
-static TMPFS_CACHE_TEST_FILESYSTEM: CacheTestFilesystem = CacheTestFilesystem {
-    name: "memory-cache-test",
-    capabilities: FilesystemCapabilities::SHARED_INODE_CACHE
-        .union(FilesystemCapabilities::MEMORY_BACKED_PAGES),
-};
 #[cfg(all(feature = "native-block", feature = "vfs"))]
 static EXT4_CACHE_TEST_FILESYSTEM: CacheTestFilesystem = CacheTestFilesystem {
     name: "shared-inode-cache-test",
@@ -453,16 +448,7 @@ fn filesystem_sync_does_not_visit_another_filesystems_busy_mapping() {
                 CacheMappingResult::Protected
             }
         });
-        let unrelated = sync_filesystem_cached_files(
-            Filesystem::new(
-                crate::filesystem_domain(),
-                Arc::new(CacheTestFilesystem {
-                    name: TMPFS_CACHE_TEST_FILESYSTEM.name(),
-                    capabilities: TMPFS_CACHE_TEST_FILESYSTEM.capabilities(),
-                }),
-            )
-            .id(),
-        );
+        let unrelated = sync_filesystem_cached_files(crate::MemoryFs::new().id());
         let unrelated_visits = visits.load(Ordering::Acquire);
         let own = sync_filesystem_cached_files(cached.location().mountpoint().filesystem_id());
         let own_visits = visits.load(Ordering::Acquire);
@@ -489,19 +475,19 @@ fn cached_file_identity_follows_shared_cache_owner() {
 
 #[test]
 fn in_memory_inode_cache_is_shared_across_independent_dentries() {
-    let backing = Arc::new(CacheTestFile::new_on(
-        vec![0; PAGE_SIZE],
-        &TMPFS_CACHE_TEST_FILESYSTEM,
-    ));
-    let filesystem = Filesystem::new(
-        crate::filesystem_domain(),
-        Arc::new(CacheTestFilesystem {
-            name: TMPFS_CACHE_TEST_FILESYSTEM.name(),
-            capabilities: TMPFS_CACHE_TEST_FILESYSTEM.capabilities(),
-        }),
-    );
-    let first = cache_at_new_mount(&filesystem, backing.clone());
-    let independently_resolved = cache_at_new_mount(&filesystem, backing);
+    let filesystem = crate::MemoryFs::new();
+    let first_root = Mountpoint::new_root(&filesystem).root_location();
+    let first_entry = first_root
+        .create(
+            "file",
+            axfs_ng_vfs::CreateSpec::Regular,
+            axfs_ng_vfs::CreateAttr::new(NodePermission::default(), 0, 0),
+        )
+        .unwrap();
+    let second_root = Mountpoint::new_root(&filesystem).root_location();
+    let second_entry = second_root.lookup_no_follow("file").unwrap();
+    let first = CachedFile::get_or_create(first_entry).unwrap();
+    let independently_resolved = CachedFile::get_or_create(second_entry).unwrap();
 
     assert!(first.ptr_eq(&independently_resolved));
     assert_eq!(first.identity(), independently_resolved.identity());
@@ -723,12 +709,18 @@ fn page_cache_paddr_reports_bad_state_when_translation_is_missing() {
 fn pinning_empty_backing_preserves_memory_file_page_identity() {
     with_test_page_provider(true, |_| {
         let backing = Arc::new(CacheTestFile::new(Vec::new()));
-        let mut cached = reopen_cached_file(backing.clone());
+        let disk = reopen_cached_file(backing.clone());
         assert!(matches!(
-            cached.pin_page_or_insert(0),
+            disk.pin_page_or_insert(0),
             Err(VfsError::InvalidInput)
         ));
-        cached.in_memory = true;
+        let (fs, memory) = crate::MemoryFs::new_with_handle();
+        let root = Mountpoint::new_root(&fs).root_location();
+        let entry = memory
+            .create_anonymous_file("test", NodePermission::default(), 0, 0)
+            .unwrap();
+        let location = Location::new(root.mountpoint().clone(), entry);
+        let cached = CachedFile::get_or_create(location).unwrap();
         let first = cached.pin_page_or_insert(0).unwrap();
         let second = cached.pin_page_or_insert(0).unwrap();
         assert_eq!(first.paddr(), second.paddr());
@@ -794,11 +786,13 @@ fn invalidate_clean_pages_holds_the_fault_barrier_until_retirement() {
 #[test]
 fn invalidate_clean_pages_preserves_tmpfs_backing_object() {
     with_test_page_provider(true, |_| {
-        let backing = Arc::new(CacheTestFile::new(vec![0x5a; PAGE_SIZE]));
-        let mut cached = reopen_cached_file(backing);
-        // tmpfs and ramfs use this exact CachedFile mode: their cache page is
-        // the backing object, not a discardable copy of another file page.
-        cached.in_memory = true;
+        let (fs, memory) = crate::MemoryFs::new_with_handle();
+        let root = Mountpoint::new_root(&fs).root_location();
+        let entry = memory
+            .create_anonymous_file("test", NodePermission::default(), 0, 0)
+            .unwrap();
+        let location = Location::new(root.mountpoint().clone(), entry);
+        let cached = CachedFile::get_or_create(location).unwrap();
         drop(cached.pin_page_or_insert(0).unwrap());
         assert!(cached.is_page_cached(0));
 

@@ -18,8 +18,8 @@ use axfs_ng_vfs::{
     CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
     DirectoryCursor, FileNode, FileNodeOps, FileRangeOperation, Filesystem, FilesystemMountLease,
     FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType,
-    PreallocationMode, Reference, RenameOptions, StatFs, SymlinkOps, TypeMap, VfsError, VfsResult,
-    WeakDirEntry, XattrOps, XattrSetMode,
+    Reference, RenameOptions, StatFs, SymlinkOps, TypeMap, VfsError, VfsResult, WeakDirEntry,
+    XattrOps, XattrSetMode,
 };
 use hashbrown::HashMap;
 use slab::Slab;
@@ -275,7 +275,6 @@ impl FilesystemOps for MemoryFs {
         use axfs_ng_vfs::FilesystemCapabilities;
 
         FilesystemCapabilities::SHARED_INODE_CACHE
-            .union(FilesystemCapabilities::MEMORY_BACKED_PAGES)
     }
 
     fn mount_lease(&self) -> Option<Arc<dyn FilesystemMountLease>> {
@@ -358,16 +357,6 @@ fn release_inode(fs: &MemoryFs, inode: &Arc<Inode>, nlink: u64) {
     }
 }
 
-#[derive(Default)]
-struct FileContent {
-    /// The length of the file content.
-    ///
-    /// We only need to store the length here because we delegate the actual
-    /// content management to page cache.
-    length: AtomicU64,
-    symlink: Mutex<Option<String>>,
-}
-
 struct DirContent {
     // VFS dentry-cache operations call tmpfs directory ops while holding
     // RawSpinLock guards, so this per-directory map must not use a blocking
@@ -386,7 +375,9 @@ impl Default for DirContent {
 }
 
 enum NodeContent {
-    File(FileContent),
+    File(crate::file::ResidentPages),
+    Symlink(String),
+    Special,
     Dir(DirContent),
 }
 
@@ -412,6 +403,29 @@ impl Inode {
         dir_entries_subclass: u32,
     ) -> VfsResult<Arc<Inode>> {
         fs.reserve_inode()?;
+        let mut user_data = TypeMap::new();
+        let content = match spec {
+            CreateSpec::Directory => NodeContent::Dir(DirContent::default()),
+            CreateSpec::Regular => {
+                let owner = Arc::downgrade(fs);
+                let pages = crate::file::ResidentPages::new(move |old_len, new_len| {
+                    owner
+                        .upgrade()
+                        .ok_or(VfsError::BadState)?
+                        .resize_usage(old_len, new_len)
+                });
+                user_data.insert(pages.clone());
+                NodeContent::File(pages)
+            }
+            CreateSpec::Symlink { target } => {
+                if let Err(error) = fs.resize_usage(0, target.len() as u64) {
+                    fs.used_inodes.fetch_sub(1, AtomicOrdering::AcqRel);
+                    return Err(error);
+                }
+                NodeContent::Symlink(target.to_owned())
+            }
+            _ => NodeContent::Special,
+        };
         let mut inodes = fs.inodes.lock_irqsave();
         let entry = inodes.vacant_entry();
         let ino = entry.key() as u64 + 1;
@@ -434,16 +448,12 @@ impl Inode {
             mtime: Duration::default(),
             ctime: Duration::default(),
         };
-        let content = match node_type {
-            NodeType::Directory => NodeContent::Dir(DirContent::default()),
-            _ => NodeContent::File(FileContent::default()),
-        };
         let result = Arc::new(Self {
             fs: Arc::downgrade(fs),
             ino,
             metadata: RawSpinLock::new(metadata),
             content,
-            user_data: axfs_ng_vfs::RawSpinLock::new(TypeMap::new()),
+            user_data: axfs_ng_vfs::RawSpinLock::new(user_data),
             xattrs: Mutex::new(BTreeMap::new()),
         });
         entry.insert(result.clone());
@@ -462,10 +472,18 @@ impl Inode {
         Ok(result)
     }
 
-    fn as_file(&self) -> VfsResult<&FileContent> {
-        match self.content {
-            NodeContent::File(ref content) => Ok(content),
-            _ => Err(VfsError::IsADirectory),
+    fn resident_pages(&self) -> VfsResult<&crate::file::ResidentPages> {
+        match &self.content {
+            NodeContent::File(pages) => Ok(pages),
+            _ => Err(VfsError::InvalidInput),
+        }
+    }
+
+    fn file_len(&self) -> u64 {
+        match &self.content {
+            NodeContent::File(pages) => pages.len(),
+            NodeContent::Symlink(target) => target.len() as u64,
+            NodeContent::Special | NodeContent::Dir(_) => 0,
         }
     }
 
@@ -483,10 +501,8 @@ impl Drop for Inode {
             return;
         };
         fs.used_inodes.fetch_sub(1, AtomicOrdering::AcqRel);
-        if let NodeContent::File(content) = &self.content {
-            let length = content.length.load(AtomicOrdering::Acquire);
-            fs.used_bytes.fetch_sub(length, AtomicOrdering::AcqRel);
-        }
+        fs.used_bytes
+            .fetch_sub(self.file_len(), AtomicOrdering::AcqRel);
     }
 }
 
@@ -584,6 +600,7 @@ impl Drop for InodeRef {
 }
 
 struct MemoryNode {
+    self_ref: Weak<Self>,
     fs: Arc<MemoryFs>,
     inode: Arc<Inode>,
     this: Option<WeakDirEntry>,
@@ -591,7 +608,18 @@ struct MemoryNode {
 
 impl MemoryNode {
     pub fn new(fs: Arc<MemoryFs>, inode: Arc<Inode>, this: Option<WeakDirEntry>) -> Arc<Self> {
-        Arc::new(Self { fs, inode, this })
+        Arc::new_cyclic(|self_ref| Self {
+            self_ref: self_ref.clone(),
+            fs,
+            inode,
+            this,
+        })
+    }
+
+    fn file_io(&self) -> VfsResult<crate::file::CacheIo> {
+        let owner = self.inode.resident_pages()?;
+        let node = self.self_ref.upgrade().ok_or(VfsError::BadState)?;
+        Ok(owner.bind(FileNode::new(node)))
     }
 
     fn new_entry(&self, name: &str, node_type: NodeType, inode: Arc<Inode>) -> VfsResult<DirEntry> {
@@ -618,8 +646,6 @@ impl MemoryNode {
     }
 
     fn create_symlink(&self, name: &str, target: &str, attr: CreateAttr) -> VfsResult<DirEntry> {
-        let target = target.to_owned();
-        let target_len = target.len() as u64;
         let dir = self.inode.as_dir()?;
         {
             let entries = dir.entries.lock_irqsave();
@@ -630,26 +656,10 @@ impl MemoryNode {
         let inode = Inode::new(
             &self.fs,
             Some(self.inode.ino),
-            CreateSpec::Symlink { target: &target },
+            CreateSpec::Symlink { target },
             attr,
             TMPFS_NESTED_DIR_ENTRIES_SUBCLASS,
         )?;
-        if let Err(error) = self.fs.resize_usage(0, target_len) {
-            release_inode(&self.fs, &inode, 0);
-            return Err(error);
-        }
-        let NodeContent::File(file) = &inode.content else {
-            self.fs
-                .used_bytes
-                .fetch_sub(target_len, AtomicOrdering::AcqRel);
-            drop(self.fs.inodes.lock_irqsave().remove(inode.ino as usize - 1));
-            return Err(VfsError::InvalidData);
-        };
-        file.length.store(target_len, AtomicOrdering::Release);
-        // The symlink payload uses a sleepable mutex. Initialize it before taking the
-        // IRQ-safe directory lock so no blocking lock is acquired in atomic context.
-        *file.symlink.lock() = Some(target);
-
         let entry = DirEntry::new_symlink(
             MemoryNode::new(self.fs.clone(), inode.clone(), None),
             Reference::new(
@@ -694,12 +704,8 @@ impl NodeOps for MemoryNode {
     fn metadata(&self) -> VfsResult<Metadata> {
         let mut metadata = self.inode.metadata.lock_irqsave().clone();
         match &self.inode.content {
-            NodeContent::File(content) => {
-                metadata.size = content.length.load(AtomicOrdering::Acquire);
-            }
-            NodeContent::Dir(dir) => {
-                metadata.size = dir.entries.lock_irqsave().len() as u64;
-            }
+            NodeContent::Dir(dir) => metadata.size = dir.entries.lock_irqsave().len() as u64,
+            _ => metadata.size = self.inode.file_len(),
         }
         Ok(metadata)
     }
@@ -745,53 +751,32 @@ impl NodeOps for MemoryNode {
 
 impl SymlinkOps for MemoryNode {
     fn read_link(&self) -> VfsResult<String> {
-        self.inode
-            .as_file()?
-            .symlink
-            .lock()
-            .clone()
-            .ok_or(VfsError::InvalidData)
+        match &self.inode.content {
+            NodeContent::Symlink(target) => Ok(target.clone()),
+            _ => Err(VfsError::InvalidInput),
+        }
     }
 }
 
 impl FileNodeOps for MemoryNode {
-    fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
-        unreachable!("page cache should handle reading")
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+        self.file_io()?.read_at(buf, offset)
     }
 
-    fn write_at(&self, _buf: &[u8], _offset: u64) -> VfsResult<usize> {
-        unreachable!("page cache should handle writing");
+    fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
+        self.file_io()?.write_at(buf, offset)
     }
 
-    fn append(&self, _buf: &[u8]) -> VfsResult<(usize, u64)> {
-        unreachable!("page cache should handle writing");
+    fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
+        self.file_io()?.append(buf)
     }
 
     fn set_len(&self, len: u64) -> VfsResult<()> {
-        let file = self.inode.as_file()?;
-        let old_len = file.length.load(AtomicOrdering::Acquire);
-        self.fs.resize_usage(old_len, len)?;
-        file.length.store(len, AtomicOrdering::Release);
-        Ok(())
+        self.file_io()?.set_len(len)
     }
 
     fn operate_range(&self, offset: u64, len: u64, operation: FileRangeOperation) -> VfsResult<()> {
-        let end = offset.checked_add(len).ok_or(VfsError::InvalidInput)?;
-        match operation {
-            FileRangeOperation::Allocate(PreallocationMode::KeepSize) => {
-                Err(VfsError::OperationNotSupported)
-            }
-            FileRangeOperation::Allocate(PreallocationMode::ExtendSize)
-            | FileRangeOperation::ZeroRange(PreallocationMode::ExtendSize) => {
-                let current = self.inode.as_file()?.length.load(AtomicOrdering::Acquire);
-                self.set_len(current.max(end))
-            }
-            FileRangeOperation::PunchHole
-            | FileRangeOperation::ZeroRange(PreallocationMode::KeepSize) => Ok(()),
-            FileRangeOperation::CollapseRange | FileRangeOperation::InsertRange => {
-                Err(VfsError::OperationNotSupported)
-            }
-        }
+        self.file_io()?.operate_range(offset, len, operation)
     }
 }
 impl DirNodeOps for MemoryNode {
@@ -935,7 +920,7 @@ impl DirMutOps for MemoryNode {
                 {
                     return Err(VfsError::DirectoryNotEmpty);
                 }
-                (NodeContent::File(_), true) => return Err(VfsError::NotADirectory),
+                (_, true) => return Err(VfsError::NotADirectory),
                 _ => {}
             }
             let entry = entries.remove(name).ok_or(VfsError::NotFound)?;
