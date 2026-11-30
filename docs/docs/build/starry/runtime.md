@@ -27,7 +27,7 @@ flowchart TD
 os/StarryOS/configs/qemu/qemu-<arch>.toml
 ```
 
-QEMU 的 machine、CPU、UEFI、firmware 和 device 全部来自该文件。`--smp` 仅替换或追加 `-smp`；axbuild 不会为架构选择硬编码 CPU/firmware 参数。
+启动 TOML 中的 `args` 提供 machine、CPU 和设备拓扑，`--smp` 可以替换或追加 `-smp`。根盘准备会按平台更新 `-drive`，并可补齐缺失的根盘或用户网络参数。配置启用 `uefi` 后，ostool 会为当前架构准备 OVMF 和启动用的 EFI 系统分区。
 
 ### 1.1 根文件系统
 
