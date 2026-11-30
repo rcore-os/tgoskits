@@ -550,7 +550,8 @@ fn builder(
     // `rdev`, which stats "/" then looks for a block node with a matching
     // `st_rdev`) can find it. Disk roots use their Linux device number; a
     // memory root keeps the synthetic mount device assigned by the VFS.
-    let root_name = ax_fs_ng::root::root_block_identity().name;
+    let root_name = ax_fs_ng::root::root_block_identity()
+        .map_or(alloc::borrow::Cow::Borrowed("blk0"), |identity| identity.name);
     if !block_nodes
         .iter()
         .any(|(name, ..)| name.as_str() == root_name.as_ref())

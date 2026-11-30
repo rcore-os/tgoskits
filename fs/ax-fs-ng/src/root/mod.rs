@@ -11,7 +11,6 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::sync::atomic::{AtomicU8, Ordering};
 
 #[cfg(axtest)]
 use ax_lazyinit::OnceLock;
@@ -34,9 +33,23 @@ use crate::{
     volume::{BlockVolume, DiskId, PartitionTableKind as VolumeTableKind},
 };
 
-static ROOT_BLOCK_IDENTITY: crate::os::sync::RawSpinLock<Option<RootBlockDevice>> =
-    crate::os::sync::RawSpinLock::new(None);
-static ROOT_KIND: AtomicU8 = AtomicU8::new(0);
+static ROOT_STAGE: crate::os::sync::RawSpinLock<RootStage> =
+    crate::os::sync::RawSpinLock::new(RootStage::Uninitialized);
+
+enum RootStage {
+    Uninitialized,
+    Memory,
+    Block(RootBlockDevice),
+}
+
+fn publish_root_stage(next: RootStage) {
+    let previous = {
+        let mut stage = ROOT_STAGE.lock_irqsave();
+        core::mem::replace(&mut *stage, next)
+    };
+    drop(previous);
+}
+
 #[cfg(axtest)]
 static ROOT_BLOCK_HANDLE: OnceLock<usize> = OnceLock::new();
 #[cfg(axtest)]
@@ -55,10 +68,10 @@ pub enum RootKind {
 }
 
 pub fn root_kind() -> Option<RootKind> {
-    match ROOT_KIND.load(Ordering::Acquire) {
-        1 => Some(RootKind::Memory),
-        2 => Some(RootKind::Block),
-        _ => None,
+    match &*ROOT_STAGE.lock_irqsave() {
+        RootStage::Uninitialized => None,
+        RootStage::Memory => Some(RootKind::Memory),
+        RootStage::Block(_) => Some(RootKind::Block),
     }
 }
 
@@ -99,35 +112,26 @@ struct RootBlockDevice {
     handle: Weak<DeviceRef>,
 }
 
-const DEFAULT_ROOT_BLOCK_IDENTITY: RootBlockIdentity = RootBlockIdentity {
-    name: Cow::Borrowed("blk0"),
-    major: 0,
-    minor: 0,
-};
-
-/// Returns the identity selected while mounting the root filesystem.
-pub fn root_block_identity() -> RootBlockIdentity {
-    let identity = ROOT_BLOCK_IDENTITY
-        .lock_irqsave()
-        .as_ref()
-        .map(|root| root.identity.clone());
-    // Owned device names may allocate when cloned; keep that outside IRQ
-    // exclusion while the Arc preserves the selected snapshot's lifetime.
-    identity.map_or(DEFAULT_ROOT_BLOCK_IDENTITY, |identity| {
-        identity.as_ref().clone()
-    })
+/// Returns the identity of the published disk root, if one exists.
+pub fn root_block_identity() -> Option<RootBlockIdentity> {
+    let identity = {
+        let stage = ROOT_STAGE.lock_irqsave();
+        let RootStage::Block(root) = &*stage else {
+            return None;
+        };
+        root.identity.clone()
+    };
+    // Owned names may allocate when cloned, so copy them outside IRQ exclusion.
+    Some(identity.as_ref().clone())
 }
 
-/// Returns the selected physical root device and its own I/O counters.
-/// An in-memory root has no physical disk row. Unrelated disks are not charged
-/// to the root device, including during partition discovery.
+/// Returns the published disk root and that device's own I/O counters.
 pub fn root_block_stats() -> Option<(RootBlockIdentity, crate::BlockIoStats)> {
-    if root_kind() != Some(RootKind::Block) {
-        return None;
-    }
     let (identity, handle) = {
-        let root = ROOT_BLOCK_IDENTITY.lock_irqsave();
-        let root = root.as_ref()?;
+        let stage = ROOT_STAGE.lock_irqsave();
+        let RootStage::Block(root) = &*stage else {
+            return None;
+        };
         (root.identity.clone(), root.handle.upgrade()?)
     };
     Some((identity.as_ref().clone(), handle.io_stats()))
@@ -360,9 +364,7 @@ impl PreparedRoot {
             identity: Arc::new(self.selected.identity.clone()),
             handle: Arc::downgrade(&self.selected.handle),
         };
-        let previous_root = ROOT_BLOCK_IDENTITY.lock_irqsave().replace(root_device);
-        drop(previous_root);
-        ROOT_KIND.store(2, Ordering::Release);
+        publish_root_stage(RootStage::Block(root_device));
         #[cfg(axtest)]
         {
             ROOT_BLOCK_HANDLE.call_once(|| Arc::as_ptr(&self.selected.handle) as usize);
@@ -592,7 +594,7 @@ pub fn init_root(block_devs: impl IntoIterator<Item = Arc<DeviceRef>>, bootargs:
     #[cfg(axtest)]
     AXTEST_SCRATCH_REGION.call_once(|| parse_axtest_scratch_region(bootargs));
     crate::finish_filesystem_init(crate::MemoryFs::new_ramfs(), "rootfs");
-    ROOT_KIND.store(1, Ordering::Release);
+    publish_root_stage(RootStage::Memory);
     prepare_root(block_devs, bootargs, AutomaticFilesystems::All)
         .and_then(PreparedRoot::commit)
         .unwrap_or_else(|error| panic!("failed to mount disk root: {error:?}"));
@@ -633,7 +635,7 @@ fn init_root_with_policy(
     )
     .unwrap_or_else(|error| panic!("invalid root request: {error:?}"));
     crate::finish_filesystem_init(memory.unwrap_or_else(crate::MemoryFs::new_ramfs), "rootfs");
-    ROOT_KIND.store(1, Ordering::Release);
+    publish_root_stage(RootStage::Memory);
     if use_memory {
         return RootKind::Memory;
     }
