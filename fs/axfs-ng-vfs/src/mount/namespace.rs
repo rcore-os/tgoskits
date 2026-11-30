@@ -1,8 +1,14 @@
-use alloc::{sync::Arc, vec, vec::Vec};
+use alloc::{
+    sync::{Arc, Weak},
+    vec,
+    vec::Vec,
+};
 use core::sync::atomic::Ordering;
 
+use ax_sync::MutexGuard;
+
 use super::{Location, Mountpoint, PinnedLocation};
-use crate::VfsResult;
+use crate::{RawSpinLock, VfsDomain, VfsResult};
 
 /// Namespace identifier, unique within its VFS domain.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -15,11 +21,66 @@ impl NamespaceId {
     }
 }
 
+/// Receives mount table changes after the VFS releases its topology lock.
+pub trait MountEventObserver: Send + Sync {
+    fn mount_changed(&self);
+}
+
+/// A topology mutation and the namespaces that can observe its changes.
+pub(super) struct TopologyUpdate<'a> {
+    lock: Option<MutexGuard<'a, ()>>,
+    changed: Vec<Arc<MountNamespace>>,
+}
+
+impl<'a> TopologyUpdate<'a> {
+    pub(super) fn new(domain: &'a VfsDomain) -> Self {
+        Self {
+            lock: Some(domain.topology.lock()),
+            changed: Vec::new(),
+        }
+    }
+
+    pub(super) fn changed_at(&mut self, mount: &Mountpoint) {
+        let mut parent = mount.location();
+        let mut anchor = None;
+        while let Some(location) = parent {
+            parent = location.mountpoint().location();
+            anchor = Some(location);
+        }
+        let root = anchor
+            .as_ref()
+            .map_or(mount, |path| path.mountpoint().as_ref());
+        let mut namespaces = root.namespaces.lock();
+        namespaces.retain(|weak| {
+            let Some(namespace) = weak.upgrade() else {
+                return false;
+            };
+            if !self
+                .changed
+                .iter()
+                .any(|existing| Arc::ptr_eq(existing, &namespace))
+            {
+                self.changed.push(namespace);
+            }
+            true
+        });
+    }
+}
+
+impl Drop for TopologyUpdate<'_> {
+    fn drop(&mut self) {
+        drop(self.lock.take());
+        for namespace in &self.changed {
+            namespace.notify();
+        }
+    }
+}
+
 /// Owns one namespace-local mount tree.
-#[derive(Debug)]
 pub struct MountNamespace {
     id: NamespaceId,
-    root_mount: Arc<Mountpoint>,
+    root_mount: RawSpinLock<Arc<Mountpoint>>,
+    observers: RawSpinLock<Vec<Weak<dyn MountEventObserver>>>,
 }
 
 impl MountNamespace {
@@ -28,10 +89,15 @@ impl MountNamespace {
             .domain()
             .next_namespace_id
             .fetch_add(1, Ordering::Relaxed);
-        Arc::new(Self {
+        let namespace = Arc::new(Self {
             id: NamespaceId(id),
-            root_mount,
-        })
+            root_mount: RawSpinLock::new(root_mount.clone()),
+            observers: RawSpinLock::new(Vec::new()),
+        });
+        let mut namespaces = root_mount.namespaces.lock();
+        namespaces.retain(|ns| ns.strong_count() != 0);
+        namespaces.push(Arc::downgrade(&namespace));
+        namespace
     }
 
     /// Creates a namespace anchored at the root of the location's mount tree.
@@ -48,24 +114,52 @@ impl MountNamespace {
         self.id
     }
 
-    pub fn root_mount(&self) -> &Arc<Mountpoint> {
-        &self.root_mount
+    pub fn root_mount(&self) -> Arc<Mountpoint> {
+        self.root_mount.lock().clone()
+    }
+
+    pub(super) fn set_root(&self, mount: Arc<Mountpoint>) {
+        *self.root_mount.lock() = mount;
+    }
+
+    /// Registers an observer for the lifetime of its strong reference.
+    pub fn observe(&self, observer: &Arc<dyn MountEventObserver>) {
+        let mut observers = self.observers.lock();
+        observers.retain(|observer| observer.strong_count() != 0);
+        observers.push(Arc::downgrade(observer));
+    }
+
+    fn notify(&self) {
+        let observers: Vec<_> = self
+            .observers
+            .lock()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        for observer in observers {
+            observer.mount_changed();
+        }
     }
 
     /// Pins the visible root while excluding a concurrent mount tree change.
     pub fn pin_root(&self) -> VfsResult<PinnedLocation> {
-        let _topology = self.root_mount.domain().topology.lock();
-        PinnedLocation::new_locked(self.root_mount.root_location().resolve_mountpoint())
+        let root = self.root_mount();
+        let _topology = root.domain().topology.lock();
+        PinnedLocation::new_locked(self.root_mount().root_location().resolve_mountpoint())
     }
 
     /// Walks the mount tree with the namespace's root as its anchor.
     pub fn walk_tree(&self) -> Vec<(u64, u64, Arc<Mountpoint>)> {
-        self.root_mount.walk_tree()
+        self.root_mount().walk_tree()
     }
 
     /// Gives a new namespace its own mount tree within this VFS domain.
     pub fn clone_namespace(&self) -> Arc<Self> {
-        Self::new(self.root_mount.clone_tree())
+        let root = self.root_mount();
+        let _topology = root.domain().topology.lock();
+        let (root, _) = self.root_mount().clone_tree_locked();
+        root.domain().topology_changed();
+        Self::new(root)
     }
 
     /// Clones a namespace and rebinds the supplied paths to their corresponding
@@ -74,9 +168,10 @@ impl MountNamespace {
         &self,
         locations: &mut [&mut PinnedLocation],
     ) -> VfsResult<Arc<Self>> {
-        let domain = self.root_mount.domain();
+        let domain_root = self.root_mount();
+        let domain = domain_root.domain();
         let _topology = domain.topology.lock();
-        let (root, mounts) = self.root_mount.clone_tree_locked();
+        let (root, mounts) = self.root_mount().clone_tree_locked();
         for location in locations {
             if let Some((_, copy)) = mounts
                 .iter()
@@ -94,7 +189,7 @@ impl MountNamespace {
 
     /// Reports whether a mount is reachable from this namespace's root.
     pub fn contains_mountpoint(&self, mountpoint: &Arc<Mountpoint>) -> bool {
-        let mut stack = vec![self.root_mount.clone()];
+        let mut stack = vec![self.root_mount()];
         while let Some(current) = stack.pop() {
             if Arc::ptr_eq(&current, mountpoint) {
                 return true;
@@ -102,5 +197,14 @@ impl MountNamespace {
             stack.extend(current.children());
         }
         false
+    }
+}
+
+impl core::fmt::Debug for MountNamespace {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("MountNamespace")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
     }
 }

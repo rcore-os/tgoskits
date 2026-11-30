@@ -226,13 +226,14 @@ impl Mountpoint {
     }
 
     fn set_propagation(self: &Arc<Self>, propagation: PropagationType, recursive: bool) {
-        let _topology = self.domain().topology.lock();
+        let mut topology = TopologyUpdate::new(self.domain());
         if recursive {
             self.set_propagation_recursive_locked(propagation);
         } else {
             self.set_propagation_locked(propagation);
         }
         self.domain().topology_changed();
+        topology.changed_at(self);
     }
 
     pub fn set_shared(self: &Arc<Self>) {
@@ -306,6 +307,7 @@ impl Mountpoint {
         source_parent: &Arc<Self>,
         source_location: &Location,
         child: &Arc<Self>,
+        topology: &mut TopologyUpdate<'_>,
     ) -> VfsResult<()> {
         let path_components = Self::relative_path_from_mount_root(source_location)?;
 
@@ -349,6 +351,7 @@ impl Mountpoint {
                 propagated.join_shared_group_locked(child);
             }
             Self::attach_child(&target_parent, location, &propagated)?;
+            topology.changed_at(&target_parent);
             let mut resolved = target_parent.root_location();
             for component in &path_components {
                 resolved = resolved.lookup_no_follow(component)?;

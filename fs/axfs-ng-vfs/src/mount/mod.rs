@@ -32,7 +32,8 @@ mod propagation;
 
 mod unmount;
 
-pub use namespace::{MountNamespace, NamespaceId};
+use namespace::TopologyUpdate;
+pub use namespace::{MountEventObserver, MountNamespace, NamespaceId};
 pub use options::{AtimePolicy, MountFlags, MountOptions};
 pub use unmount::*;
 
@@ -280,6 +281,7 @@ pub struct Mountpoint {
     location: RawSpinLock<Option<Location>>,
     /// Children of the mountpoint in this namespace-local mount tree.
     children: RawSpinLock<HashMap<ReferenceKey, Arc<Self>>>,
+    namespaces: RawSpinLock<Vec<Weak<MountNamespace>>>,
     /// Device ID (filesystem superblock device — used for major:minor in mountinfo).
     device: u64,
     /// Source name supplied when this mount was created (Linux `mnt_devname`).
@@ -377,6 +379,7 @@ impl Mountpoint {
             root,
             location: RawSpinLock::new(location_in_parent),
             children: RawSpinLock::new(HashMap::default()),
+            namespaces: RawSpinLock::new(Vec::new()),
             device,
             source,
             mount_id: filesystem_state
@@ -571,7 +574,7 @@ impl Mountpoint {
         put_old: &Location,      // directory under new_root_mp where old root goes
     ) -> VfsResult<()> {
         self.check_domain(new_root_mp)?;
-        let topology = self.domain().topology.lock();
+        let mut topology = TopologyUpdate::new(self.domain());
         let new_root = new_root_mp.root_location();
         if Arc::ptr_eq(self, new_root_mp)
             || !Arc::ptr_eq(put_old.mountpoint(), new_root_mp)
@@ -615,6 +618,13 @@ impl Mountpoint {
                 .lock()
                 .insert(parent.entry.key(), new_root_mp.clone());
         }
+        if old_parent.is_none() {
+            let namespaces = core::mem::take(&mut *self.namespaces.lock());
+            for namespace in namespaces.iter().filter_map(Weak::upgrade) {
+                namespace.set_root(new_root_mp.clone());
+            }
+            *new_root_mp.namespaces.lock() = namespaces;
+        }
         let previous_new = core::mem::replace(&mut *new_root_mp.location.lock(), old_parent);
         let previous_old = self.location.lock().replace(put_old.clone());
         new_root_mp
@@ -622,6 +632,7 @@ impl Mountpoint {
             .lock()
             .insert(put_old.entry.key(), self.clone());
         self.domain().topology_changed();
+        topology.changed_at(new_root_mp);
         drop(topology);
         // Final mount leases can clear caches and release pages; never run
         // those destructors while serializing topology mutations.
@@ -751,12 +762,14 @@ impl Mountpoint {
     /// Updates the options atomically. The closure may run again if a
     /// concurrent writer changes the options before publication.
     pub fn update_mount_options(&self, update: impl Fn(&mut MountOptions)) {
+        let mut topology = TopologyUpdate::new(self.domain());
         self.mount_options
             .update(Ordering::AcqRel, Ordering::Acquire, |encoded| {
                 let mut options = MountOptions::decode(encoded);
                 update(&mut options);
                 options.encode()
             });
+        topology.changed_at(self);
     }
 
     pub fn mark_expired(&self) -> bool {
@@ -773,7 +786,7 @@ impl Mountpoint {
 
     pub fn move_to(self: &Arc<Self>, new_location: &Location) -> VfsResult<()> {
         self.check_domain(new_location.mountpoint())?;
-        let _topology = self.domain().topology.lock();
+        let mut topology = TopologyUpdate::new(self.domain());
         if self.is_root() {
             return Err(VfsError::InvalidInput);
         }
@@ -806,12 +819,10 @@ impl Mountpoint {
         };
         drop(replaced_child);
 
-        let old_location = {
-            let mut location = self.location.lock();
-            location.replace(new_location.clone())
-        };
-        drop(old_location);
+        *self.location.lock() = Some(new_location.clone());
+        topology.changed_at(old_location.mountpoint());
         self.domain().topology_changed();
+        topology.changed_at(new_location.mountpoint());
         Ok(())
     }
 
@@ -823,7 +834,7 @@ impl Mountpoint {
     /// movable mount handle.
     pub fn attach_detached(self: &Arc<Self>, new_location: &Location) -> VfsResult<()> {
         self.check_domain(new_location.mountpoint())?;
-        let _topology = self.domain().topology.lock();
+        let mut topology = TopologyUpdate::new(self.domain());
         if self.active_uses.lock().normally_unmounted || self.location.lock().is_some() {
             return Err(VfsError::InvalidInput);
         }
@@ -849,10 +860,16 @@ impl Mountpoint {
             .children
             .lock()
             .insert(new_location.entry.key(), self.clone());
-        if new_location.mountpoint.is_shared() {
-            Self::propagate_new_child(new_location.mountpoint(), new_location, self)?;
-        }
         self.domain().topology_changed();
+        topology.changed_at(new_location.mountpoint());
+        if new_location.mountpoint.is_shared() {
+            Self::propagate_new_child(
+                new_location.mountpoint(),
+                new_location,
+                self,
+                &mut topology,
+            )?;
+        }
         Ok(())
     }
 }
@@ -1299,7 +1316,7 @@ impl Location {
         // unpublished mount before taking the topology lock.
         let result = Mountpoint::new_with_device_source(fs, Some(self.clone()), device, source);
         result.set_mount_options(options);
-        let _topology = self.mountpoint.domain().topology.lock();
+        let mut topology = TopologyUpdate::new(self.mountpoint.domain());
         let should_propagate = self.mountpoint.is_shared();
         self.check_is_dir()?;
         {
@@ -1309,10 +1326,11 @@ impl Location {
             }
             children.insert(self.entry.key(), result.clone());
         }
-        if should_propagate {
-            Mountpoint::propagate_new_child(self.mountpoint(), self, &result)?;
-        }
         self.mountpoint.domain().topology_changed();
+        topology.changed_at(self.mountpoint());
+        if should_propagate {
+            Mountpoint::propagate_new_child(self.mountpoint(), self, &result, &mut topology)?;
+        }
         Ok(result)
     }
 
@@ -1330,7 +1348,7 @@ impl Location {
 
     pub fn bind_mount(&self, source: &Self, recursive: bool) -> VfsResult<Arc<Mountpoint>> {
         self.mountpoint.check_domain(source.mountpoint())?;
-        let _topology = self.mountpoint.domain().topology.lock();
+        let mut topology = TopologyUpdate::new(self.mountpoint.domain());
         if source.mountpoint().is_unbindable() {
             return Err(VfsError::InvalidInput);
         }
@@ -1367,6 +1385,7 @@ impl Location {
             .lock()
             .insert(self.entry.key(), result.clone());
         self.mountpoint.domain().topology_changed();
+        topology.changed_at(self.mountpoint());
         Ok(result)
     }
 
@@ -2482,6 +2501,23 @@ mod tests {
         source_parent.set_shared();
         peer_parent.join_shared_group(&source_parent).unwrap();
 
+        #[derive(Default)]
+        struct EventCount(AtomicU64);
+
+        impl MountEventObserver for EventCount {
+            fn mount_changed(&self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let peer_namespace = MountNamespace::from_location(&peer_parent.root_location());
+        let unrelated_namespace =
+            MountNamespace::from_location(&Mountpoint::new_root(&fs).root_location());
+        let peer_events = Arc::new(EventCount::default());
+        let unrelated_events = Arc::new(EventCount::default());
+        peer_namespace.observe(&(peer_events.clone() as Arc<dyn MountEventObserver>));
+        unrelated_namespace.observe(&(unrelated_events.clone() as Arc<dyn MountEventObserver>));
+
         let source_location = source_parent.root_location();
         let child = Mountpoint::new_with_root(
             make_dir_entry("child-root"),
@@ -2493,8 +2529,13 @@ mod tests {
             .lock()
             .insert(source_location.entry.key(), child.clone());
 
-        Mountpoint::propagate_new_child(&source_parent, &source_location, &child)
+        let mut topology = TopologyUpdate::new(source_parent.domain());
+        Mountpoint::propagate_new_child(&source_parent, &source_location, &child, &mut topology)
             .expect("propagation succeeds");
+        assert_eq!(peer_events.0.load(Ordering::Relaxed), 0);
+        drop(topology);
+        assert_eq!(peer_events.0.load(Ordering::Relaxed), 1);
+        assert_eq!(unrelated_events.0.load(Ordering::Relaxed), 0);
 
         let peer_child = peer_parent
             .children
@@ -2536,8 +2577,10 @@ mod tests {
             .lock()
             .insert(source_location.entry.key(), child.clone());
 
-        Mountpoint::propagate_new_child(&source_parent, &source_location, &child)
+        let mut topology = TopologyUpdate::new(source_parent.domain());
+        Mountpoint::propagate_new_child(&source_parent, &source_location, &child, &mut topology)
             .expect("propagation succeeds");
+        drop(topology);
 
         let middle_child = middle_parent
             .children

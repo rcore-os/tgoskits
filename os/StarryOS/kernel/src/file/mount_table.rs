@@ -1,15 +1,9 @@
-use alloc::{
-    borrow::Cow,
-    collections::btree_map::BTreeMap,
-    string::String,
-    sync::{Arc, Weak},
-};
+use alloc::{borrow::Cow, string::String, sync::Arc};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use ax_fs_ng::vfs::{FileBackend, FileFlags};
-use ax_lazyinit::OnceLock;
 use axfs_ng_vfs::{
-    Location, MountNamespace, NamespaceId, NodeFlags, PinnedLocation, VfsError, VfsResult,
+    Location, MountEventObserver, MountNamespace, NodeFlags, PinnedLocation, VfsError, VfsResult,
 };
 use axpoll::{IoEvents, Pollable};
 use axpoll_set::PollSet;
@@ -18,42 +12,10 @@ use super::{File, FileLike, InodeKey, IoDst, IoSrc, Kstat};
 use crate::{
     StarryError, StarryResult,
     pseudofs::proc_mountinfo,
-    sync::RawSpinLock,
     task::{UserTaskRef, WeakUserTaskRef},
 };
 
 const MOUNT_CHANGE_EVENTS: IoEvents = IoEvents::PRI.union(IoEvents::ERR);
-
-static MOUNT_NAMESPACE_EVENTS: OnceLock<
-    RawSpinLock<BTreeMap<NamespaceId, Weak<MountNamespaceEvent>>>,
-> = OnceLock::new();
-
-fn event_registry() -> &'static RawSpinLock<BTreeMap<NamespaceId, Weak<MountNamespaceEvent>>> {
-    MOUNT_NAMESPACE_EVENTS.call_once(|| RawSpinLock::new(BTreeMap::new()))
-}
-
-fn event_for_open(namespace: &MountNamespace) -> Arc<MountNamespaceEvent> {
-    let mut registry = event_registry().lock_irqsave();
-    registry.retain(|_, event| event.strong_count() != 0);
-    if let Some(event) = registry.get(&namespace.id()).and_then(Weak::upgrade) {
-        return event;
-    }
-
-    let event = Arc::new(MountNamespaceEvent::new());
-    registry.insert(namespace.id(), Arc::downgrade(&event));
-    event
-}
-
-/// Reports a mount table change to files opened in `namespace`.
-pub(crate) fn notify_mount_namespace_changed(namespace: &MountNamespace) {
-    let event = event_registry()
-        .lock_irqsave()
-        .get(&namespace.id())
-        .and_then(Weak::upgrade);
-    if let Some(event) = event {
-        event.notify();
-    }
-}
 
 struct MountNamespaceEvent {
     generation: AtomicU64,
@@ -72,15 +34,6 @@ impl MountNamespaceEvent {
         self.generation.load(Ordering::Acquire)
     }
 
-    fn notify(&self) {
-        self.generation.fetch_add(1, Ordering::Release);
-        // SAFETY: mount syscalls run in task context after releasing filesystem
-        // and namespace locks. The generation is published before waking.
-        unsafe {
-            self.waiters.wake(MOUNT_CHANGE_EVENTS);
-        }
-    }
-
     unsafe fn register_shared(
         &self,
         sink: &mut dyn axpoll::SharedRegistrationSink,
@@ -91,6 +44,17 @@ impl MountNamespaceEvent {
             return;
         }
         unsafe { sink.register_shared(&self.waiters, interests) };
+    }
+}
+
+impl MountEventObserver for MountNamespaceEvent {
+    fn mount_changed(&self) {
+        self.generation.fetch_add(1, Ordering::Release);
+        // SAFETY: VFS observers run in task context after releasing topology
+        // locks. Starry poll wakers schedule the waiting tasks.
+        unsafe {
+            self.waiters.wake(MOUNT_CHANGE_EVENTS);
+        }
     }
 }
 
@@ -192,7 +156,8 @@ impl MountTableFile {
     }
 
     fn new(file: Arc<File>, namespace: &MountNamespace) -> Arc<Self> {
-        let event = event_for_open(namespace);
+        let event = Arc::new(MountNamespaceEvent::new());
+        namespace.observe(&(event.clone() as Arc<dyn MountEventObserver>));
         let observed_generation = AtomicU64::new(event.generation());
         Arc::new(Self {
             file,

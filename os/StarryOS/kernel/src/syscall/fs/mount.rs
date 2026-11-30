@@ -7,9 +7,10 @@ use axfs_ng_vfs::{
 };
 use axpoll::{IoEvents, Pollable};
 use linux_raw_sys::general::{
-    AT_EMPTY_PATH, AT_NO_AUTOMOUNT, AT_RECURSIVE, AT_SYMLINK_NOFOLLOW, FSMOUNT_CLOEXEC, FSOPEN_CLOEXEC, MOUNT_ATTR__ATIME, MOUNT_ATTR_NOATIME,
-    MOUNT_ATTR_NODEV, MOUNT_ATTR_NOEXEC, MOUNT_ATTR_NOSUID, MOUNT_ATTR_RDONLY,
-    MOUNT_ATTR_STRICTATIME, MOVE_MOUNT_F_EMPTY_PATH, OPEN_TREE_CLONE, OPEN_TREE_CLOEXEC, O_PATH, fsconfig_command,
+    AT_EMPTY_PATH, AT_NO_AUTOMOUNT, AT_RECURSIVE, AT_SYMLINK_NOFOLLOW, FSMOUNT_CLOEXEC,
+    FSOPEN_CLOEXEC, MOUNT_ATTR__ATIME, MOUNT_ATTR_NOATIME, MOUNT_ATTR_NODEV, MOUNT_ATTR_NOEXEC,
+    MOUNT_ATTR_NOSUID, MOUNT_ATTR_RDONLY, MOUNT_ATTR_STRICTATIME, MOVE_MOUNT_F_EMPTY_PATH, O_PATH,
+    OPEN_TREE_CLOEXEC, OPEN_TREE_CLONE, fsconfig_command,
 };
 
 use crate::{
@@ -377,7 +378,9 @@ pub fn sys_open_tree(
     .into_file()
     .ok_or(StarryError::InvalidInput)?;
     let is_dir = location.is_dir();
-    let detached = clone.then(|| location.clone_detached_mount(recursive)).transpose()?;
+    let detached = clone
+        .then(|| location.clone_detached_mount(recursive))
+        .transpose()?;
     let file: Arc<dyn FileLike> = match (is_dir, detached) {
         (true, Some(mount)) => Arc::new(Directory::new_detached_mount(mount, O_PATH)?),
         (true, None) => Arc::new(Directory::new(location, O_PATH)?),
@@ -415,14 +418,12 @@ pub fn sys_move_mount(
         .ok_or(StarryError::InvalidInput)?;
     let path = vm_load_string(current, to_path)?;
     let fs_context = ax_fs_ng::vfs::current_fs_context();
-    let mount_namespace = fs_context.lock().mount_namespace().clone();
     let target = if path.starts_with('/') {
         fs_context.lock().resolve(&path)?
     } else {
         crate::file::with_fs(to_dirfd, |fs| Ok(fs.resolve(&path)?))?
     };
     mount.attach(&target)?;
-    crate::file::notify_mount_namespace_changed(&mount_namespace);
     Ok(0)
 }
 
@@ -463,13 +464,7 @@ pub fn sys_mount_setattr(
     if !location.is_root_of_mount() {
         return Err(StarryError::InvalidInput);
     }
-    let fs_context = ax_fs_ng::vfs::current_fs_context();
-    let mount_namespace = fs_context.lock().mount_namespace().clone();
-    let is_visible = mount_namespace.contains_mountpoint(location.mountpoint());
     update.apply(location.mountpoint());
-    if is_visible {
-        crate::file::notify_mount_namespace_changed(&mount_namespace);
-    }
     Ok(0)
 }
 
@@ -550,7 +545,6 @@ pub fn sys_mount(
     }
 
     let fs_context = ax_fs_ng::vfs::current_fs_context();
-    let mount_namespace = fs_context.lock().mount_namespace().clone();
     let propagation = flags & PROPAGATION_FLAGS;
 
     if propagation.count_ones() > 1 {
@@ -585,7 +579,6 @@ pub fn sys_mount(
                 _ => {}
             }
         }
-        crate::file::notify_mount_namespace_changed(&mount_namespace);
         return Ok(0);
     }
 
@@ -604,7 +597,6 @@ pub fn sys_mount(
             mp.set_filesystem_readonly(flags & MS_RDONLY != 0);
         }
         remount_legacy(mp, flags);
-        crate::file::notify_mount_namespace_changed(&mount_namespace);
         return Ok(0);
     }
 
@@ -614,7 +606,6 @@ pub fn sys_mount(
         let target = ctx.resolve(target)?;
         source.move_mount(&target)?;
         drop(ctx);
-        crate::file::notify_mount_namespace_changed(&mount_namespace);
         return Ok(0);
     }
 
@@ -624,7 +615,6 @@ pub fn sys_mount(
         let target = ctx.resolve(target)?;
         target.bind_mount(&source, (flags & MS_REC) != 0)?;
         drop(ctx);
-        crate::file::notify_mount_namespace_changed(&mount_namespace);
         return Ok(0);
     }
 
@@ -643,7 +633,6 @@ pub fn sys_mount(
         readonly: flags & MS_RDONLY != 0,
     })?;
     mount_legacy(&target, &filesystem, mount_source(&source), flags)?;
-    crate::file::notify_mount_namespace_changed(&mount_namespace);
     Ok(0)
 }
 
@@ -672,7 +661,6 @@ pub fn sys_umount2(
     }
 
     let fs_context = ax_fs_ng::vfs::current_fs_context();
-    let mount_namespace = fs_context.lock().mount_namespace().clone();
     let target = if (flags & UMOUNT_NOFOLLOW) != 0 {
         fs_context.lock().resolve_no_follow(target)?
     } else {
@@ -698,7 +686,6 @@ pub fn sys_umount2(
 
     if (flags & MNT_DETACH) != 0 {
         target.detach_mount()?;
-        crate::file::notify_mount_namespace_changed(&mount_namespace);
         return Ok(0);
     }
 
@@ -706,14 +693,14 @@ pub fn sys_umount2(
         .mountpoint()
         .plan_unmount(axfs_ng_vfs::UnmountKind::Normal)?;
 
-    plan.check_admission().map_err(axfs_ng_vfs::VfsError::from)?;
+    plan.check_admission()
+        .map_err(axfs_ng_vfs::VfsError::from)?;
 
     // Flush this filesystem's closed-file cache before its own flush. An
     // unrelated filesystem's busy mapping must not reject this unmount.
     ax_fs_ng::file::sync_filesystem_cached_files(target.mountpoint().filesystem_id())?;
 
     target.commit_unmount(plan)?;
-    crate::file::notify_mount_namespace_changed(&mount_namespace);
 
     Ok(0)
 }
@@ -782,7 +769,6 @@ pub fn sys_pivot_root(
     // exactly matches the old root Location — mirroring Linux
     // chroot_fs_refs() in fs/namespace.c.
     ax_fs_ng::vfs::FsContext::propagate_pivot_root(&mount_namespace, &old_root, &new_root_loc);
-    crate::file::notify_mount_namespace_changed(&mount_namespace);
 
     Ok(0)
 }

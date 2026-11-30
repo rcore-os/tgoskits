@@ -100,20 +100,27 @@ impl UnmountPlan {
         Ok(())
     }
 
-    fn commit_locked(&self) -> Result<(), UnmountCommitError> {
+    fn commit_locked(&self, topology: &mut TopologyUpdate<'_>) -> Result<(), UnmountCommitError> {
         self.revalidate_locked()?;
-        self.detach_targets_locked()
+        self.detach_targets_locked(topology)
     }
 
-    fn commit_current_locked(&self) -> Result<(), UnmountCommitError> {
+    fn commit_current_locked(
+        &self,
+        topology: &mut TopologyUpdate<'_>,
+    ) -> Result<(), UnmountCommitError> {
         self.revalidate_targets_locked()?;
-        self.detach_targets_locked()
+        self.detach_targets_locked(topology)
     }
 
-    fn detach_targets_locked(&self) -> Result<(), UnmountCommitError> {
+    fn detach_targets_locked(
+        &self,
+        topology: &mut TopologyUpdate<'_>,
+    ) -> Result<(), UnmountCommitError> {
         for target in &self.targets {
             Mountpoint::detach_from_parent_locked(&target.mountpoint)
                 .map_err(|_| UnmountCommitError::TopologyChanged)?;
+            topology.changed_at(target.location.mountpoint());
             if self.kind == UnmountKind::Normal {
                 target.mountpoint.active_uses.lock().normally_unmounted = true;
             }
@@ -126,8 +133,8 @@ impl UnmountPlan {
     }
 
     pub fn commit(self) -> Result<(), UnmountCommitError> {
-        let _topology = self.domain.topology.lock();
-        self.commit_locked()
+        let mut topology = TopologyUpdate::new(&self.domain);
+        self.commit_locked(&mut topology)
     }
 }
 
@@ -143,7 +150,7 @@ impl Mountpoint {
             return Err(VfsError::InvalidInput);
         }
         {
-            let _topology = self.domain().topology.lock();
+            let mut topology = TopologyUpdate::new(self.domain());
             plan.revalidate_targets_locked()?;
             if self.domain().topology_version() != plan.topology_version {
                 let current_plan = self.plan_unmount_locked(UnmountKind::Normal)?;
@@ -153,7 +160,8 @@ impl Mountpoint {
                     return Err(UnmountCommitError::TopologyChanged.into());
                 }
             }
-            plan.detach_targets_locked().map_err(VfsError::from)?;
+            plan.detach_targets_locked(&mut topology)
+                .map_err(VfsError::from)?;
         }
         Ok(())
     }
@@ -264,9 +272,9 @@ impl Mountpoint {
         // their final filesystem lease can flush and destroy cached inodes.
         let plan;
         {
-            let _topology = self.domain().topology.lock();
+            let mut topology = TopologyUpdate::new(self.domain());
             plan = self.plan_unmount_locked(UnmountKind::Detach)?;
-            plan.commit_current_locked()?;
+            plan.commit_current_locked(&mut topology)?;
         }
         Ok(())
     }
