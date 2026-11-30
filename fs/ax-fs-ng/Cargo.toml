@@ -9,8 +9,8 @@ license.workspace = true
 
 [features]
 host-test = ["ax-block/host-test", "ax-sync/host-test", "axfs-ng-vfs/host-test"]
-native-block = ["ax-block/cache"]
-ext4 = ["native-block", "dep:rsext4", "ax-block/write-zeroes"]
+native-block = ["ax-block/cache", "ax-block/write-zeroes"]
+ext4 = ["native-block", "dep:rsext4"]
 vfs = ["ax-sync/sleep", "ax-block/reclaim"]
 
 [dependencies]

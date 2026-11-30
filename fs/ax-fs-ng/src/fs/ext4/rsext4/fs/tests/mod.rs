@@ -315,7 +315,7 @@ fn final_root_reference_releases_the_backing_device() {
         read_only: false,
         flushes,
     };
-    let filesystem = crate::fs::new_ext4(
+    let filesystem = crate::fs::ext4::mount_test_volume(
         Box::new(device),
         BlockRegion::from_num_blocks((TEST_DEVICE_BYTES / TEST_SECTOR_BYTES) as u64),
         false,

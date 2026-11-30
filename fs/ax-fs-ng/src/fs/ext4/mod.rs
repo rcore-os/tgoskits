@@ -1,4 +1,119 @@
+pub(crate) mod probe;
 mod rsext4;
 
-pub use rsext4::Ext4Filesystem;
-pub(crate) use rsext4::{MountedExt4, ext4_error_to_vfs_error, prepare_root_growth};
+use alloc::{boxed::Box, string::String, sync::Arc};
+
+use ax_block::{BlockDevice, BlockResult, VolumePermissions, block::BlockRegion};
+use axfs_ng_vfs::{Filesystem, VfsDomain, VfsError, VfsResult};
+
+use self::rsext4::{Ext4Filesystem, MountedExt4, ext4_error_to_vfs_error, prepare_root_growth};
+use crate::{
+    FilesystemKind,
+    block_filesystem::{
+        self, BlockFilesystemBackend, BlockFilesystemGrower, PreparedBlockFilesystem,
+    },
+};
+
+struct Ext4Backend;
+
+impl BlockFilesystemBackend for Ext4Backend {
+    fn probe(&self, device: &mut dyn BlockDevice, region: BlockRegion) -> BlockResult<bool> {
+        probe::matches_format(device, region)
+    }
+
+    fn read_uuid(
+        &self,
+        device: &mut dyn BlockDevice,
+        region: BlockRegion,
+    ) -> VfsResult<Option<String>> {
+        probe::read_uuid(device, region)
+    }
+
+    fn mount(
+        &self,
+        domain: &Arc<VfsDomain>,
+        device: Box<dyn BlockDevice>,
+        region: BlockRegion,
+        readonly: bool,
+        permissions: Option<VolumePermissions>,
+    ) -> VfsResult<Filesystem> {
+        Ext4Filesystem::new_with_access(
+            device,
+            region,
+            readonly,
+            permissions,
+            domain,
+            Arc::new(crate::file::PageCacheHost),
+        )
+    }
+
+    fn grower(&self) -> Option<&dyn BlockFilesystemGrower> {
+        Some(self)
+    }
+}
+
+struct PreparedExt4(MountedExt4);
+
+impl PreparedBlockFilesystem for PreparedExt4 {
+    fn into_filesystem(self: Box<Self>, domain: &Arc<VfsDomain>) -> VfsResult<Filesystem> {
+        Ext4Filesystem::from_mounted(self.0, None, domain, Arc::new(crate::file::PageCacheHost))
+    }
+}
+
+impl BlockFilesystemGrower for Ext4Backend {
+    fn prepare(
+        &self,
+        device: Box<dyn BlockDevice>,
+        region: BlockRegion,
+    ) -> VfsResult<Box<dyn PreparedBlockFilesystem>> {
+        let target_bytes = region
+            .num_blocks()
+            .checked_mul(device.block_size() as u64)
+            .ok_or(VfsError::InvalidInput)?;
+        let mut session = prepare_root_growth(device, region).map_err(ext4_error_to_vfs_error)?;
+        let stats = session.statfs();
+        let current_bytes = stats
+            .total_blocks
+            .checked_mul(stats.block_size)
+            .ok_or(VfsError::InvalidData)?;
+        if let Some(capacity) = session
+            .growth_capacity_if_supported(target_bytes)
+            .map_err(ext4_error_to_vfs_error)?
+            && capacity > current_bytes
+        {
+            log::info!("growing ext4 root from {current_bytes} to {capacity} bytes");
+            session = session
+                .grow_to_current_capacity()
+                .map_err(ext4_error_to_vfs_error)?;
+        }
+        let mounted = session.publish().map_err(ext4_error_to_vfs_error)?;
+        Ok(Box::new(PreparedExt4(mounted)))
+    }
+}
+
+/// Registers ext4 before the runtime starts mount and boot volume discovery.
+pub fn register_ext4() -> VfsResult<()> {
+    block_filesystem::register(FilesystemKind::Ext4, &Ext4Backend)
+}
+
+#[cfg(test)]
+pub(crate) fn test_register_ext4() {
+    static REGISTERED: ax_lazyinit::OnceLock<()> = ax_lazyinit::OnceLock::new();
+    REGISTERED.call_once(|| register_ext4().expect("test ext4 registration succeeds"));
+}
+
+#[cfg(test)]
+pub(crate) fn mount_test_volume(
+    device: Box<dyn BlockDevice>,
+    region: BlockRegion,
+    readonly: bool,
+    permissions: Option<VolumePermissions>,
+) -> VfsResult<Filesystem> {
+    Ext4Backend.mount(
+        crate::filesystem_domain(),
+        device,
+        region,
+        readonly,
+        permissions,
+    )
+}

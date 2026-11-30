@@ -31,7 +31,7 @@ static NATIVE_FILESYSTEMS: crate::os::sync::Mutex<alloc::vec::Vec<NativeFilesyst
     crate::os::sync::Mutex::new(alloc::vec::Vec::new());
 
 #[cfg(feature = "ext4")]
-mod ext4;
+pub(crate) mod ext4;
 
 /// Opens a physical volume described by a current layout observation.
 ///
@@ -61,13 +61,13 @@ pub fn new_from_file(
 ) -> VfsResult<Filesystem> {
     let device = crate::block::file_image::FileImageDevice::new(backend, read_only)?;
     let region = BlockRegion::from_num_blocks(device.num_blocks());
-    match kind {
-        #[cfg(feature = "ext4")]
-        FilesystemKind::Ext4 => new_ext4(Box::new(device), region, read_only, None),
-        FilesystemKind::Fat => new_fat(Box::new(device), region, None),
-        #[cfg(not(feature = "ext4"))]
-        FilesystemKind::Ext4 => Err(axfs_ng_vfs::VfsError::OperationNotSupported),
-    }
+    block_backend(kind)?.mount(
+        crate::filesystem_domain(),
+        Box::new(device),
+        region,
+        read_only,
+        None,
+    )
 }
 
 #[cfg(feature = "native-block")]
@@ -125,26 +125,13 @@ pub(crate) fn new_from_handle_with_kind_readonly(
         .map_err(block_error_to_vfs_error)?;
     let permissions = lease.permissions();
     let backend: Box<dyn FsBlockDevice> = Box::new(lease);
-    let filesystem = match kind {
-        FilesystemKind::Ext4 => {
-            #[cfg(feature = "ext4")]
-            {
-                new_ext4(backend, region, readonly, Some(permissions))?
-            }
-            #[cfg(not(feature = "ext4"))]
-            {
-                return Err(axfs_ng_vfs::VfsError::OperationNotSupported);
-            }
-        }
-        FilesystemKind::Fat => {
-            if readonly {
-                permissions
-                    .restrict_read_only()
-                    .map_err(block_error_to_vfs_error)?;
-            }
-            new_fat(backend, region, Some(permissions))?
-        }
-    };
+    let filesystem = block_backend(kind)?.mount(
+        crate::filesystem_domain(),
+        backend,
+        region,
+        readonly,
+        Some(permissions),
+    )?;
     filesystem.set_readonly(readonly || filesystem.is_readonly());
     let mut registry = NATIVE_FILESYSTEMS.lock();
     registry.push(NativeFilesystem {
@@ -175,58 +162,33 @@ pub(crate) fn new_from_handle_with_kind_readonly(
     Err(axfs_ng_vfs::VfsError::OperationNotSupported)
 }
 
-#[cfg(feature = "ext4")]
-fn new_ext4(
-    dev: Box<dyn FsBlockDevice>,
-    region: BlockRegion,
-    readonly: bool,
-    permissions: Option<ax_block::VolumePermissions>,
-) -> VfsResult<Filesystem> {
-    ext4::Ext4Filesystem::new_with_access(
-        dev,
-        region,
-        readonly,
-        permissions,
-        crate::filesystem_domain(),
-        Arc::new(crate::file::PageCacheHost),
-    )
-}
-
 #[cfg(feature = "native-block")]
-fn new_fat(
-    dev: Box<dyn FsBlockDevice>,
-    region: BlockRegion,
-    permissions: Option<ax_block::VolumePermissions>,
-) -> VfsResult<Filesystem> {
-    crate::block_filesystem::lookup(FilesystemKind::Fat)
-        .ok_or(axfs_ng_vfs::VfsError::OperationNotSupported)?
-        .mount(crate::filesystem_domain(), dev, region, permissions)
+fn block_backend(
+    kind: FilesystemKind,
+) -> VfsResult<&'static dyn crate::block_filesystem::BlockFilesystemBackend> {
+    crate::block_filesystem::lookup(kind).ok_or(axfs_ng_vfs::VfsError::OperationNotSupported)
 }
 
 /// Publishes an already prepared mount; disk recovery and GPT I/O finish before
 /// entering the registry. Physical access admission owns geometry exclusion.
-#[cfg(feature = "ext4")]
-pub(crate) fn new_from_prepared_ext4(
+#[cfg(feature = "native-block")]
+pub(crate) fn publish_prepared_block(
     dev: Arc<DeviceRef>,
     region: BlockRegion,
-    mounted: MountedExt4,
+    kind: FilesystemKind,
+    mounted: Box<dyn crate::block_filesystem::PreparedBlockFilesystem>,
 ) -> VfsResult<Filesystem> {
-    let filesystem = ext4::Ext4Filesystem::from_mounted(
-        mounted,
-        None,
-        crate::filesystem_domain(),
-        Arc::new(crate::file::PageCacheHost),
-    )?;
+    let filesystem = mounted.into_filesystem(crate::filesystem_domain())?;
     let mut registry = NATIVE_FILESYSTEMS.lock();
     registry.retain(|entry| entry.filesystem.is_alive());
     registry.push(NativeFilesystem {
         device: Arc::downgrade(&dev),
         region,
-        kind: FilesystemKind::Ext4,
+        kind,
         filesystem: filesystem.downgrade(),
     });
     Ok(filesystem)
 }
 
 #[cfg(feature = "ext4")]
-pub(crate) use ext4::{MountedExt4, ext4_error_to_vfs_error, prepare_root_growth};
+pub use ext4::register_ext4;

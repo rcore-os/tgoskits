@@ -113,7 +113,7 @@ fn boot_directory_exchange_replaces_assets_and_preserves_open_old_files() {
         use crate::{MemoryFs, highlevel::FsContext};
 
         let (storage, flushes) = formatted_test_storage();
-        let filesystem = crate::fs::new_ext4(
+        let filesystem = crate::fs::ext4::mount_test_volume(
             Box::new(SharedMemoryDevice {
                 storage,
                 read_only: false,

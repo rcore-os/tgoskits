@@ -11,7 +11,7 @@ use core::cell::UnsafeCell;
 
 use ax_block::{BlockDevice, BlockResult, VolumePermissions, block::BlockRegion};
 use ax_fs_ng::{
-    FilesystemKind,
+    FilesystemKind, block_error_to_vfs_error,
     block_filesystem::{self, BlockFilesystemBackend},
 };
 use axfs_ng_vfs::{Filesystem, VfsDomain, VfsResult};
@@ -40,8 +40,14 @@ impl BlockFilesystemBackend for VfatBackend {
         domain: &Arc<VfsDomain>,
         device: Box<dyn BlockDevice>,
         region: BlockRegion,
+        readonly: bool,
         permissions: Option<VolumePermissions>,
     ) -> VfsResult<Filesystem> {
+        if readonly && let Some(permissions) = &permissions {
+            permissions
+                .restrict_read_only()
+                .map_err(block_error_to_vfs_error)?;
+        }
         FatFilesystem::mount(domain, device, region, permissions)
     }
 }

@@ -25,8 +25,28 @@ pub trait BlockFilesystemBackend: Send + Sync {
         domain: &Arc<VfsDomain>,
         device: Box<dyn BlockDevice>,
         region: BlockRegion,
+        readonly: bool,
         permissions: Option<VolumePermissions>,
     ) -> VfsResult<Filesystem>;
+
+    /// Returns the backend's boot-volume growth capability.
+    fn grower(&self) -> Option<&dyn BlockFilesystemGrower> {
+        None
+    }
+}
+
+/// Prepares a writable filesystem on its final volume after partition growth.
+pub trait BlockFilesystemGrower: Send + Sync {
+    fn prepare(
+        &self,
+        device: Box<dyn BlockDevice>,
+        region: BlockRegion,
+    ) -> VfsResult<Box<dyn PreparedBlockFilesystem>>;
+}
+
+/// Owns the recovered filesystem before the runtime publishes its block lease.
+pub trait PreparedBlockFilesystem {
+    fn into_filesystem(self: Box<Self>, domain: &Arc<VfsDomain>) -> VfsResult<Filesystem>;
 }
 
 struct BlockBackends(Mutex<BTreeMap<FilesystemKind, &'static dyn BlockFilesystemBackend>>);
@@ -59,4 +79,25 @@ pub(crate) fn lookup(kind: FilesystemKind) -> Option<&'static dyn BlockFilesyste
         .lock()
         .get(&kind)
         .copied()
+}
+
+pub(crate) fn probe(
+    device: &mut dyn BlockDevice,
+    region: BlockRegion,
+) -> BlockResult<Option<FilesystemKind>> {
+    use alloc::vec::Vec;
+
+    let backends = crate::filesystem_domain().extension::<BlockBackends>();
+    let registered: Vec<_> = backends
+        .0
+        .lock()
+        .iter()
+        .map(|(kind, backend)| (*kind, *backend))
+        .collect();
+    for (kind, backend) in registered {
+        if backend.probe(device, region)? {
+            return Ok(Some(kind));
+        }
+    }
+    Ok(None)
 }

@@ -304,6 +304,9 @@ const BUILTIN_INITRAMFS: &[u8] = include_bytes!(env!("AX_BUILTIN_INITRAMFS"));
 const BUILTIN_INITRAMFS: &[u8] = &[];
 
 pub(super) fn init(bootargs: Option<&str>) {
+    #[cfg(feature = "ext4fs")]
+    ax_fs_ng::register_ext4().expect("register the ext4 backend before disk discovery");
+
     #[cfg(feature = "fatfs")]
     axfs_backends::register_vfat().expect("register the VFAT backend before disk discovery");
 

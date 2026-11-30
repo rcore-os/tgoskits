@@ -4,6 +4,8 @@
 //! validated final volume, like resize2fs, without keeping an old-range owner.
 
 use super::*;
+#[cfg(feature = "native-block")]
+use crate::block_filesystem::{BlockFilesystemGrower, PreparedBlockFilesystem};
 
 /// Applies the boot growth policy to the actual selected writable root.
 /// Mount access is independent of this policy; ordinary mount callers never
@@ -17,9 +19,9 @@ pub(super) fn grow_selected_root(
     if action == RootAction::MountReadOnly {
         return Ok(None);
     }
-    #[cfg(feature = "ext4")]
+    #[cfg(feature = "native-block")]
     return grow_native_root(selected, expected, selector);
-    #[cfg(not(feature = "ext4"))]
+    #[cfg(not(feature = "native-block"))]
     {
         let _ = (selected, expected, selector);
         Ok(None)
@@ -112,7 +114,7 @@ fn validate_root_selection(
     Ok((raw, partitions))
 }
 
-#[cfg(feature = "ext4")]
+#[cfg(feature = "native-block")]
 fn grow_native_root(
     selected: &mut DiscoveredDisk,
     expected: &RootCandidate,
@@ -125,8 +127,12 @@ fn grow_native_root(
         return Ok(None);
     }
     let kind = selected_filesystem_kind(selected.raw_filesystem, &selected.partitions, index);
+    let grower = kind
+        .and_then(crate::block_filesystem::lookup)
+        .and_then(|backend| backend.grower());
     let mut maintenance = handle.maintain().map_err(crate::block_error_to_vfs_error)?;
-    let Some((scan, mounted)) = grow_root_device(&mut maintenance, expected, selector, kind)?
+    let Some(GrownRoot { scan, filesystem }) =
+        grow_root_device(&mut maintenance, expected, selector, grower)?
     else {
         return Ok(None);
     };
@@ -145,32 +151,37 @@ fn grow_native_root(
             handle.device_info().num_blocks,
         ))
         .map_err(crate::block_error_to_vfs_error)?;
-    let Some(mounted) = mounted else {
+    let (Some(kind), Some(mounted)) = (kind, filesystem) else {
         return Ok(None);
     };
     maintenance
         .publish(region, ax_block::VolumeAccess::ReadWrite)
         .map_err(crate::block_error_to_vfs_error)?;
-    fs::new_from_prepared_ext4(handle, region, mounted).map(Some)
+    fs::publish_prepared_block(handle, region, kind, mounted).map(Some)
+}
+
+#[cfg(feature = "native-block")]
+struct GrownRoot {
+    scan: crate::volume::VolumeScan,
+    filesystem: Option<alloc::boxed::Box<dyn PreparedBlockFilesystem>>,
 }
 
 /// Performs independent partition growth, then prepares a filesystem within its
 /// validated final bounds. A failed partition resize is reported separately;
 /// filesystem recovery still decides whether that volume can be mounted.
-#[cfg(feature = "ext4")]
+#[cfg(feature = "native-block")]
 fn grow_root_device(
     maintenance: &mut ax_block::DiskMaintenance,
     expected: &RootCandidate,
     selector: Option<&RootSelector>,
-    kind: Option<FilesystemKind>,
-) -> axfs_ng_vfs::VfsResult<Option<(crate::volume::VolumeScan, Option<fs::MountedExt4>)>> {
+    grower: Option<&dyn BlockFilesystemGrower>,
+) -> axfs_ng_vfs::VfsResult<Option<GrownRoot>> {
     use crate::volume::PartitionId;
     let disk_index = expected.disk_index;
     let index = expected.partition.as_ref().map(|part| part.info.index);
     if maintenance.device_mut().is_read_only() || !maintenance.device_mut().supports_flush() {
         return Ok(None);
     }
-    let started = crate::os::monotonic_time();
     let partition = PartitionId(
         u32::try_from(index.map_or(0, |index| index + 1)).map_err(|_| VfsError::InvalidInput)?,
     );
@@ -213,46 +224,22 @@ fn grow_root_device(
         return Err(VfsError::InvalidData);
     }
     validate_root_selection(maintenance.device_mut(), &scan, expected, selector)?;
-    if kind != Some(FilesystemKind::Ext4) {
-        debug!("automatic filesystem growth has no resizer for {kind:?}");
-        return Ok(Some((scan, None)));
-    }
+    let Some(grower) = grower else {
+        return Ok(Some(GrownRoot {
+            scan,
+            filesystem: None,
+        }));
+    };
     let region = region_from_volume(volume);
-    let disk = maintenance.device_mut();
-    let target_bytes = region
-        .num_blocks()
-        .checked_mul(disk.block_size() as u64)
-        .ok_or(VfsError::InvalidInput)?;
-    let backend = disk.fork_io().map_err(crate::block_error_to_vfs_error)?;
-    let mut session = fs::prepare_root_growth(backend, region).map_err(root_ext4_error)?;
-    let stats = session.statfs();
-    let current_bytes = stats
-        .total_blocks
-        .checked_mul(stats.block_size)
-        .ok_or(VfsError::InvalidData)?;
-    if let Some(capacity_bytes) = session
-        .growth_capacity_if_supported(target_bytes)
-        .map_err(root_ext4_error)?
-        && capacity_bytes > current_bytes
-    {
-        info!(
-            "root filesystem growth on disk {disk_index} partition {}: {current_bytes} to \
-             {capacity_bytes} bytes",
-            partition.0
-        );
-        session = session
-            .grow_to_current_capacity()
-            .map_err(root_ext4_error)?;
-        info!(
-            "root filesystem growth ready on disk {disk_index} partition {} in {} ms",
-            partition.0,
-            crate::os::monotonic_time()
-                .saturating_sub(started)
-                .as_millis()
-        );
-    }
-    let mounted = session.publish().map_err(root_ext4_error)?;
-    Ok(Some((scan, Some(mounted))))
+    let backend = maintenance
+        .device_mut()
+        .fork_io()
+        .map_err(crate::block_error_to_vfs_error)?;
+    let mounted = grower.prepare(backend, region)?;
+    Ok(Some(GrownRoot {
+        scan,
+        filesystem: Some(mounted),
+    }))
 }
 
 /// Preserves volume error categories at the filesystem preparation boundary.
@@ -264,12 +251,6 @@ fn root_volume_error(error: crate::volume::Error) -> VfsError {
         VolumeError::Unsupported => VfsError::OperationNotSupported,
         _ => VfsError::InvalidData,
     }
-}
-
-#[cfg(feature = "ext4")]
-/// Uses the same ext4-to-VFS mapping as ordinary filesystem operations.
-fn root_ext4_error(error: rsext4::Ext4Error) -> VfsError {
-    fs::ext4_error_to_vfs_error(error)
 }
 
 #[cfg(all(test, feature = "ext4"))]
@@ -291,7 +272,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::{BlockError, BlockResult};
+    use crate::{BlockError, BlockResult, fs::ext4::probe::read_filesystem_bytes};
 
     /// Counts actual device operations across independent views of one fixture.
     #[derive(Default)]
@@ -432,12 +413,10 @@ mod tests {
         let index = expected.partition.as_ref().map(|part| part.info.index);
         let backend = disk.fork_io().map_err(crate::block_error_to_vfs_error)?;
         let mut maintenance = ax_block::DiskMaintenance::from_test_backend(backend);
-        let Some((scan, mut mounted)) = super::grow_root_device(
-            &mut maintenance,
-            expected,
-            selector,
-            Some(FilesystemKind::Ext4),
-        )?
+        let grower = crate::block_filesystem::lookup(FilesystemKind::Ext4)
+            .and_then(|backend| backend.grower());
+        let Some(GrownRoot { scan, filesystem }) =
+            super::grow_root_device(&mut maintenance, expected, selector, grower)?
         else {
             return Ok(None);
         };
@@ -452,11 +431,10 @@ mod tests {
         maintenance
             .publish(region, ax_block::VolumeAccess::ReadWrite)
             .map_err(crate::block_error_to_vfs_error)?;
-        mounted
-            .as_mut()
+        filesystem
             .unwrap()
-            .unmount()
-            .map_err(root_ext4_error)?;
+            .into_filesystem(crate::filesystem_domain())?
+            .shutdown()?;
         Ok(Some(scan))
     }
 
@@ -464,6 +442,7 @@ mod tests {
     /// partition identity, ext4 contents and a repeated run using Linux host tools.
     #[test]
     fn root_growth_preserves_other_partitions_and_ext4_contents() {
+        crate::fs::ext4::test_register_ext4();
         // Cover both a usable partial group and a tail too small for metadata.
         for (table, disk_bytes) in [
             ("gpt", 128 * 1024 * 1024),

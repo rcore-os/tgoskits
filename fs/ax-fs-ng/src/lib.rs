@@ -31,6 +31,8 @@ pub mod bundle;
 mod error;
 pub mod file;
 pub mod fops;
+#[cfg(feature = "ext4")]
+pub use fs::register_ext4;
 mod fs;
 pub mod initramfs;
 pub mod migration;
@@ -108,70 +110,8 @@ pub(crate) fn detect_filesystem(
     #[cfg(not(feature = "native-block"))]
     let _ = (&mut *dev, region);
 
-    #[cfg(feature = "ext4")]
-    if region_has_ext4(dev, region)? {
-        return Ok(Some(FilesystemKind::Ext4));
-    }
-
     #[cfg(feature = "native-block")]
-    if let Some(backend) = block_filesystem::lookup(FilesystemKind::Fat)
-        && backend.probe(dev, region)?
-    {
-        return Ok(Some(FilesystemKind::Fat));
-    }
-
+    return block_filesystem::probe(dev, region);
+    #[cfg(not(feature = "native-block"))]
     Ok(None)
-}
-
-#[cfg(feature = "ext4")]
-fn region_has_ext4(
-    dev: &mut dyn crate::block::FsBlockDevice,
-    region: BlockRegion,
-) -> BlockResult<bool> {
-    const EXT4_SUPERBLOCK_OFFSET: usize = 1024;
-    const EXT4_MAGIC_OFFSET: usize = 0x38;
-    const EXT4_MAGIC: u16 = 0xEF53;
-    region_has_magic_u16(
-        dev,
-        region,
-        EXT4_SUPERBLOCK_OFFSET + EXT4_MAGIC_OFFSET,
-        EXT4_MAGIC,
-    )
-}
-
-#[cfg(feature = "ext4")]
-fn region_has_magic_u16(
-    dev: &mut dyn crate::block::FsBlockDevice,
-    region: BlockRegion,
-    byte_offset: usize,
-    magic: u16,
-) -> BlockResult<bool> {
-    let block_size = dev.block_size();
-    if block_size == 0 {
-        return Ok(false);
-    }
-
-    let start_lba = region.start_lba;
-    let visible_blocks = region.num_blocks();
-    let block_index = byte_offset / block_size;
-    let within_block = byte_offset % block_size;
-    if visible_blocks == 0 || within_block + 2 > block_size {
-        return Ok(false);
-    }
-
-    let Some(block_index_u64) = u64::try_from(block_index).ok() else {
-        return Ok(false);
-    };
-    let Some(end_lba) = start_lba.checked_add(visible_blocks) else {
-        return Ok(false);
-    };
-    let block_id = match start_lba.checked_add(block_index_u64) {
-        Some(block_id) if block_id < end_lba => block_id,
-        _ => return Ok(false),
-    };
-
-    let mut buf = alloc::vec![0u8; block_size];
-    dev.read_block(block_id, &mut buf)?;
-
-    Ok(u16::from_le_bytes([buf[within_block], buf[within_block + 1]]) == magic)
 }

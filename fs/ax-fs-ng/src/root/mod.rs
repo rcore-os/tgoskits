@@ -15,10 +15,10 @@ use alloc::{
 #[cfg(axtest)]
 use ax_lazyinit::OnceLock;
 use axfs_ng_vfs::{CreateAttr, CreateSpec, Location, NodePermission, NodeType, VfsError};
-#[cfg(feature = "ext4")]
+#[cfg(all(test, feature = "ext4"))]
 use rsext4::{endian::DiskFormat, superblock::Ext4Superblock};
 
-#[cfg(any(feature = "ext4", test))]
+#[cfg(any(feature = "native-block", test))]
 use crate::volume::Error as VolumeError;
 #[cfg(test)]
 use crate::volume::{DeviceReader as VolumeReader, scan_volumes};
@@ -1174,74 +1174,12 @@ fn read_filesystem_uuid(
     kind: Option<FilesystemKind>,
 ) -> axfs_ng_vfs::VfsResult<Option<String>> {
     #[cfg(not(feature = "native-block"))]
-    let _ = (device, region);
-    match kind {
-        #[cfg(feature = "ext4")]
-        Some(FilesystemKind::Ext4) => {
-            let bytes = read_filesystem_bytes(device, region, 1024, rsext4::SUPERBLOCK_SIZE)?;
-            let superblock = Ext4Superblock::from_disk_bytes(&bytes);
-            if superblock.s_magic != rsext4::EXT4_SUPER_MAGIC {
-                return Err(VfsError::InvalidData);
-            }
-            superblock
-                .verify_superblock()
-                .map_err(|_| VfsError::InvalidData)?;
-            let uuid = u128::from_be_bytes(superblock.s_uuid);
-            if uuid == 0 {
-                return Ok(None);
-            }
-            Ok(Some(format!(
-                "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
-                (uuid >> 96) as u32,
-                (uuid >> 80) as u16,
-                (uuid >> 64) as u16,
-                (uuid >> 48) as u16,
-                uuid & 0xffff_ffff_ffff,
-            )))
-        }
-        #[cfg(feature = "native-block")]
-        Some(FilesystemKind::Fat) => crate::block_filesystem::lookup(FilesystemKind::Fat)
-            .ok_or(VfsError::OperationNotSupported)?
-            .read_uuid(device, region),
-        _ => Ok(None),
+    let _ = (device, region, kind);
+    #[cfg(feature = "native-block")]
+    if let Some(backend) = kind.and_then(crate::block_filesystem::lookup) {
+        return backend.read_uuid(device, region);
     }
-}
-
-/// Reads `length` bytes at filesystem-relative `offset`, rounding the device
-/// request to full logical sectors. All arithmetic and `region` bounds are
-/// checked before I/O; the returned buffer contains exactly the requested bytes.
-#[cfg(feature = "ext4")]
-fn read_filesystem_bytes(
-    device: &mut dyn FsBlockDevice,
-    region: BlockRegion,
-    offset: usize,
-    length: usize,
-) -> axfs_ng_vfs::VfsResult<Vec<u8>> {
-    let block_size = device.block_size();
-    if block_size < 512 || region.end_lba > device.num_blocks() {
-        return Err(VfsError::InvalidInput);
-    }
-    let end = offset.checked_add(length).ok_or(VfsError::InvalidInput)?;
-    let first = offset / block_size;
-    let last = end.div_ceil(block_size);
-    if last as u64 > region.num_blocks() {
-        return Err(VfsError::InvalidInput);
-    }
-    let start = region
-        .start_lba
-        .checked_add(first as u64)
-        .ok_or(VfsError::InvalidInput)?;
-    let size = (last - first)
-        .checked_mul(block_size)
-        .ok_or(VfsError::InvalidInput)?;
-    let mut bytes = alloc::vec![0; size];
-    device
-        .read_block(start, &mut bytes)
-        .map_err(crate::block_error_to_vfs_error)?;
-    let within = offset % block_size;
-    bytes.copy_within(within..within + length, 0);
-    bytes.truncate(length);
-    Ok(bytes)
+    Ok(None)
 }
 
 /// Collects candidates from `disks`, probing identities only when `selector` asks
@@ -2245,6 +2183,8 @@ mod tests {
     #[cfg(feature = "ext4")]
     #[test]
     fn uuid_root_lookup_uses_filesystem_identity_and_rejects_ambiguity() {
+        #[cfg(feature = "ext4")]
+        crate::fs::ext4::test_register_ext4();
         {
             let kind = FilesystemKind::Ext4;
             let expected = "00010203-0405-0607-0809-0a0b0c0d0e0f";
@@ -2389,6 +2329,8 @@ mod tests {
     #[cfg(feature = "ext4")]
     #[test]
     fn raw_filesystem_protection_uses_the_production_scan_and_probe_chain() {
+        #[cfg(feature = "ext4")]
+        crate::fs::ext4::test_register_ext4();
         let mut dev = FlakyMetadataDevice::new(0).with_raw_ext4_magic();
         let mut reader = VolumeReader::new(&mut dev);
         let scan = scan_volumes(&mut reader, DiskId(0)).unwrap();
@@ -2415,6 +2357,8 @@ mod tests {
     #[cfg(feature = "ext4")]
     #[test]
     fn raw_filesystem_probe_failure_remains_unknown_after_device_recovery() {
+        #[cfg(feature = "ext4")]
+        crate::fs::ext4::test_register_ext4();
         let mut dev = FlakyMetadataDevice::new(0)
             .with_raw_ext4_magic()
             .fail_next_raw_filesystem_probe();
