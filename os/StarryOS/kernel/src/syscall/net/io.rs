@@ -3,7 +3,8 @@ use core::{net::Ipv4Addr, time::Duration};
 
 use ax_io::prelude::*;
 use ax_net::{
-    CMsgData, IpCmsg, RecvFlags, RecvOptions, SendFlags, SendOptions, SocketAddrEx, SocketCmsg,
+    CMsgData, IpCmsg, RecvFlags, RecvOptions, SendCredentials, SendFlags, SendOptions,
+    SocketAddrEx, SocketCmsg, options::UnixCredentials,
 };
 use ax_runtime::hal::time::monotonic_time;
 use linux_raw_sys::{
@@ -15,8 +16,9 @@ use linux_raw_sys::{
     },
 };
 
-use super::addr::{
-    SocketAddrExt, normalize_socket_addr_ex_for_ip_stack, socket_addr_ex_for_user_name,
+use super::{
+    addr::{SocketAddrExt, normalize_socket_addr_ex_for_ip_stack, socket_addr_ex_for_user_name},
+    cmsg::parse_unix_credentials,
 };
 use crate::{
     StarryError, StarryResult,
@@ -53,14 +55,20 @@ fn parse_recvmmsg_timeout(
     Ok(Some(Duration::new(tv.as_secs(), tv.subsec_nanos())))
 }
 
+#[derive(Default)]
+struct SendControl {
+    messages: Vec<CMsgData>,
+    credentials: Option<UnixCredentials>,
+}
+
 fn parse_send_cmsgs(
     current: &UserTaskRef,
     control_ptr: usize,
     control_len: usize,
-) -> StarryResult<Vec<CMsgData>> {
-    let mut cmsg = Vec::new();
+) -> StarryResult<SendControl> {
+    let mut control = SendControl::default();
     if control_ptr == 0 || control_len == 0 {
-        return Ok(cmsg);
+        return Ok(control);
     }
 
     let mut ptr = control_ptr;
@@ -90,11 +98,15 @@ fn parse_send_cmsgs(
             (ptr + size_of::<cmsghdr>()) as *const u8,
             hdr.cmsg_len - size_of::<cmsghdr>(),
         )?;
-        cmsg.push(Box::new(CMsg::parse(&hdr, &body)?) as CMsgData);
+        if hdr.cmsg_level as u32 == SOL_SOCKET && hdr.cmsg_type as u32 == SCM_CREDENTIALS {
+            control.credentials = Some(parse_unix_credentials(current, &body)?);
+        } else {
+            control.messages.push(Box::new(CMsg::parse(&hdr, &body)?));
+        }
         ptr = next_ptr;
     }
 
-    Ok(cmsg)
+    Ok(control)
 }
 
 fn send_impl(
@@ -104,13 +116,19 @@ fn send_impl(
     flags: u32,
     addr: *const sockaddr,
     addrlen: socklen_t,
-    cmsg: Vec<CMsgData>,
+    control: SendControl,
 ) -> StarryResult<isize> {
     if let Ok(packet) = PacketSocket::from_fd(fd) {
+        if control.credentials.is_some() {
+            return Err(StarryError::InvalidInput);
+        }
         return Ok(packet.send_packet(&mut src)? as isize);
     }
 
     if let Ok(socket) = Socket::from_fd(fd) {
+        if control.credentials.is_some() && !socket.is_unix() {
+            return Err(StarryError::InvalidInput);
+        }
         let addr = if addr.is_null() {
             // addr == NULL: treat as no address regardless of addrlen.
             // Linux sendto(..., NULL, nonzero) sends to connected peer or
@@ -136,8 +154,8 @@ fn send_impl(
             Socket::with_current_sender_credentials(SendOptions {
                 to: addr,
                 flags: send_flags,
-                cmsg,
-                ..Default::default()
+                cmsg: control.messages,
+                sender_credentials: control.credentials.map(SendCredentials::Explicit),
             }),
         )?;
 
@@ -145,6 +163,9 @@ fn send_impl(
     }
 
     if let Ok(netlink) = NetlinkSocket::from_fd(fd) {
+        if control.credentials.is_some() {
+            return Err(StarryError::InvalidInput);
+        }
         let sent = netlink.write(&mut src)?;
         return Ok(sent as isize);
     }
@@ -170,7 +191,7 @@ pub fn sys_sendto(
         flags,
         addr,
         addrlen,
-        Vec::new(),
+        SendControl::default(),
     )
 }
 
