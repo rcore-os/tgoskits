@@ -97,10 +97,11 @@ pub(crate) fn start_event_pump() {
 /// Builds the live USB subtree directly in each mounted devtmpfs instance.
 pub(super) fn devtmpfs_directory(fs: Arc<SimpleFs>) -> Option<DirMaker> {
     let manager = manager().filter(|manager| manager.has_hosts())?;
-    Some(SimpleDir::new_maker(
-        fs.clone(),
-        Arc::new(UsbRootDir { fs, manager }),
-    ))
+    Some(devtmpfs_tree(fs, manager))
+}
+
+fn devtmpfs_tree(fs: Arc<SimpleFs>, manager: Arc<UsbFsManager>) -> DirMaker {
+    SimpleDir::new_maker(fs.clone(), Arc::new(UsbRootDir { fs, manager }))
 }
 
 /// Builds USB enumeration nodes as part of sysfs.
@@ -2172,7 +2173,12 @@ mod reap_tests {
             next_device_num: 2,
             stable_id_to_device_num: Default::default(),
         }]));
-        let fs = create_filesystem(manager.clone());
+        let fs = SimpleFs::new_with(
+            ax_fs_ng::filesystem_domain(),
+            "devtmpfs".into(),
+            0x0102_1994,
+            |fs| devtmpfs_tree(fs, manager.clone()),
+        );
         let context = FsContext::new(Mountpoint::new_root(&fs).root_location()).unwrap();
         let base = KernelFile::new(
             ax_fs_ng::File::open(&context, "/001/001").unwrap(),
