@@ -90,7 +90,7 @@ fn add_to_fd(
     let f: Arc<dyn FileLike> = match result {
         OpenResult::File(mut file) => {
             if flags & O_PATH != 0 {
-                return add_file_like(Arc::new(File::new(file, flags)), flags & O_CLOEXEC != 0);
+                return add_file_like(Arc::new(File::new(file, flags)?), flags & O_CLOEXEC != 0);
             }
             if file.location().node_type() == NodeType::Fifo {
                 let reservation = crate::file::FileDescriptorReservation::new()?;
@@ -173,9 +173,9 @@ fn add_to_fd(
                 if flags & O_NOCTTY == 0 && flags & O_ACCMODE != O_WRONLY {
                     controlling_terminal = Some(file.location().clone());
                 }
-                Arc::new(File::new_device(file, flags, device))
+                Arc::new(File::new_device(file, flags, device)?)
             } else {
-                Arc::new(File::new(file, flags))
+                Arc::new(File::new(file, flags)?)
             };
             if let Some(namespace) = mount_table_namespace {
                 MountTableFile::new(file, &namespace)
@@ -183,7 +183,7 @@ fn add_to_fd(
                 file
             }
         }
-        OpenResult::Dir(dir) => Arc::new(Directory::new(dir, flags)),
+        OpenResult::Dir(dir) => Arc::new(Directory::new(dir, flags)?),
     };
     if flags & O_NONBLOCK != 0 {
         f.set_nonblocking(true)?;

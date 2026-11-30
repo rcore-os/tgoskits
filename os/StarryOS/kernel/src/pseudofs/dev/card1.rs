@@ -226,7 +226,7 @@ pub(crate) fn open_card1_file(
     open_flags: u32,
 ) -> StarryResult<Arc<dyn FileLike>> {
     retry_deferred_gem_destroys();
-    Ok(Arc::new(Card1File::new(KernelFile::new(file, open_flags))))
+    Ok(Arc::new(Card1File::new(KernelFile::new(file, open_flags)?)))
 }
 
 struct Card1File {

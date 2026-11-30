@@ -39,6 +39,13 @@ pub struct UnmountPlan {
 }
 
 impl UnmountPlan {
+    /// Checks whether the planned attachments can be removed before expensive
+    /// preparation. Commit repeats admission while excluding new mount uses.
+    pub fn check_admission(&self) -> Result<(), UnmountCommitError> {
+        let _topology = self.domain.topology.lock();
+        self.revalidate_targets_locked()
+    }
+
     pub fn targets(&self) -> impl Iterator<Item = &Arc<Mountpoint>> {
         self.targets.iter().map(|target| &target.mountpoint)
     }

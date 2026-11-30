@@ -1030,7 +1030,7 @@ pub fn add_stdio(fd_table: &mut FileTable) -> StarryResult<()> {
         StarryResult::Ok(Arc::new(File::new(
             options.open(&cx, "/dev/console")?.into_file()?,
             flags,
-        )))
+        )?))
     };
 
     let tty_in = open(OpenOptions::new().read(true).write(false), O_RDONLY as _)?;

@@ -15,10 +15,9 @@ use linux_raw_sys::general::{
 
 use crate::{
     Errno, StarryError, StarryResult,
-    file::{Directory, FD_TABLE, File, FileLike},
+    file::{Directory, FileLike},
     mm::{VmPtr, vm_load_string},
     sync::Mutex,
-    task::tasks,
 };
 
 #[cfg(all(test, axtest))]
@@ -118,37 +117,6 @@ fn mount_legacy(
 ) -> StarryResult<Arc<Mountpoint>> {
     let options = legacy_mount_options(flags, flags & MS_RDONLY != 0 || fs.is_readonly());
     Ok(target.mount_with_options(fs, source, options)?)
-}
-
-fn fd_points_to_mount(fd: &dyn FileLike, mp: &Arc<axfs_ng_vfs::Mountpoint>) -> bool {
-    fd.downcast_ref::<File>()
-        .is_some_and(|f| Arc::ptr_eq(f.inner().location().mountpoint(), mp))
-        || fd
-            .downcast_ref::<crate::file::Pipe>()
-            .and_then(crate::file::Pipe::named_file)
-            .is_some_and(|f| Arc::ptr_eq(f.inner().location().mountpoint(), mp))
-        || fd
-            .downcast_ref::<Directory>()
-            .is_some_and(|d| Arc::ptr_eq(d.inner().mountpoint(), mp))
-}
-
-fn is_mount_busy(mp: &Arc<axfs_ng_vfs::Mountpoint>) -> bool {
-    if fs_is_mount_busy(mp) {
-        return true;
-    }
-    let tasks = tasks();
-    for task in tasks {
-        let fd_table = task.as_thread().clone_scope_item(&FD_TABLE);
-        let table = fd_table.read();
-        if table.ids().any(|id| {
-            table
-                .get(id)
-                .is_some_and(|fd| fd_points_to_mount(&*fd.inner, mp))
-        }) {
-            return true;
-        }
-    }
-    false
 }
 
 enum MountPhase {
@@ -366,7 +334,7 @@ pub fn sys_fsmount(
         atime: AtimePolicy::Relative,
     });
     let filesystem = filesystem.clone();
-    let fd = Directory::new_detached_mount(mountpoint.root_location(), O_PATH)
+    let fd = Directory::new_detached_mount(mountpoint.root_location(), O_PATH)?
         .add_to_fd_table(flags & FSMOUNT_CLOEXEC != 0)?;
     *phase = MountPhase::Reconfiguring {
         filesystem,
@@ -687,15 +655,17 @@ pub fn sys_umount2(
     let plan = target
         .mountpoint()
         .plan_unmount(axfs_ng_vfs::UnmountKind::Normal)?;
-    if plan.targets().any(is_mount_busy) {
+    if plan.targets().any(fs_is_mount_busy) {
         return Err(StarryError::from(Errno::EBUSY));
     }
+
+    plan.check_admission().map_err(axfs_ng_vfs::VfsError::from)?;
 
     // Flush this filesystem's closed-file cache before its own flush. An
     // unrelated filesystem's busy mapping must not reject this unmount.
     ax_fs_ng::file::sync_filesystem_cached_files(target.filesystem())?;
 
-    if plan.targets().any(is_mount_busy) {
+    if plan.targets().any(fs_is_mount_busy) {
         return Err(StarryError::from(Errno::EBUSY));
     }
     target.commit_unmount(plan)?;

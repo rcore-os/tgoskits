@@ -1,7 +1,12 @@
 use alloc::{string::String, sync::Arc};
 use core::ffi::c_char;
 
-use ax_fs_ng::vfs::{CachedFile, FileBackend, FileFlags, current_fs_context};
+use ax_fs_ng::{
+    MemoryFs,
+    vfs::{CachedFile, FileBackend, FileFlags},
+};
+use ax_lazyinit::OnceLock;
+use axfs_ng_vfs::Mountpoint;
 use linux_raw_sys::general::{MFD_CLOEXEC, O_RDWR};
 
 pub(crate) use crate::file::memfd::{
@@ -21,8 +26,10 @@ use crate::{
         memfd::{Memfd, MemfdRef},
     },
     mm::vm_load_string,
-    pseudofs,
 };
+
+// Anonymous shmem files live on an internal mount outside process namespaces.
+static SHMEM: OnceLock<(Arc<Mountpoint>, Arc<MemoryFs>)> = OnceLock::new();
 
 /// `MFD_ALLOW_SEALING` — bit 1. `linux-raw-sys` does not export it on every
 /// target, so define locally.
@@ -58,16 +65,10 @@ pub fn sys_memfd_create(
         return Err(StarryError::InvalidInput);
     }
 
-    let (mount_path, tmpfs) = if fs_has_dir("/dev/shm") {
-        ("/dev/shm", pseudofs::shm_tmpfs())
-    } else {
-        ("/tmp", pseudofs::tmp_tmpfs())
-    };
-    let tmpfs = tmpfs.ok_or(StarryError::NotFound)?;
-
-    let fs_context = current_fs_context();
-    let fs = fs_context.lock();
-    let mountpoint = fs.resolve(mount_path)?.mountpoint().clone();
+    let (mountpoint, tmpfs) = SHMEM.call_once(|| {
+        let (filesystem, tmpfs) = MemoryFs::new_with_handle();
+        (Mountpoint::new_root(&filesystem), tmpfs)
+    });
     let cred = current.as_thread().cred();
     // Linux shmem_file_setup creates an executable anonymous inode; the
     // explicit no-exec flag removes its execute bits before publication.
@@ -82,7 +83,7 @@ pub fn sys_memfd_create(
         cred.fsuid,
         cred.fsgid,
     )?;
-    let loc = axfs_ng_vfs::Location::new(mountpoint, entry);
+    let loc = axfs_ng_vfs::Location::new(mountpoint.clone(), entry);
 
     // Like Linux alloc_file_pseudo(), the initial anonymous file does not
     // acquire pathname-open write access. A later open of its procfs fd does.
@@ -91,14 +92,10 @@ pub fn sys_memfd_create(
         FileFlags::READ | FileFlags::WRITE,
     );
 
-    let inner = Arc::new(File::new(file, O_RDWR));
+    let inner = Arc::new(File::new(file, O_RDWR)?);
     let memfd = Memfd::new(inner, name_str, allow_sealing);
     loc.user_data().insert(MemfdRef(memfd.clone()));
     add_file_like(memfd, cloexec).map(|fd| fd as _)
-}
-
-fn fs_has_dir(path: &str) -> bool {
-    current_fs_context().lock().resolve(path).is_ok()
 }
 
 fn memfd_from_file_like(file_like: &Arc<dyn FileLike>) -> Option<Arc<Memfd>> {

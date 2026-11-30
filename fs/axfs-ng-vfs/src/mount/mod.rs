@@ -9,6 +9,7 @@ use alloc::{
 use core::{
     any::Any,
     iter,
+    ops::Deref,
     sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     time::Duration,
 };
@@ -208,6 +209,36 @@ impl Drop for MountUseGuard {
             debug_assert!(state.users > 0);
             state.users -= 1;
         }
+    }
+}
+
+/// A path retained by an open handle or another active VFS consumer.
+#[derive(Clone, Debug)]
+pub struct PinnedLocation {
+    location: Location,
+    _mount_use: Arc<MountUseGuard>,
+}
+
+impl PinnedLocation {
+    /// Retains the location and prevents normal unmount of its mount.
+    pub fn new(location: Location) -> VfsResult<Self> {
+        let mount_use = location.mountpoint().acquire_use()?;
+        Ok(Self {
+            location,
+            _mount_use: Arc::new(mount_use),
+        })
+    }
+
+    pub fn location(&self) -> &Location {
+        &self.location
+    }
+}
+
+impl Deref for PinnedLocation {
+    type Target = Location;
+
+    fn deref(&self) -> &Location {
+        self.location()
     }
 }
 

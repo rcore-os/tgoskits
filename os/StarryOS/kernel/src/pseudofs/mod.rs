@@ -20,7 +20,6 @@ use alloc::{boxed::Box, sync::Arc};
 
 pub use ax_fs_ng::MemoryFs;
 use ax_fs_ng::vfs::{FsContext, current_fs_context};
-use ax_lazyinit::LazyInit;
 use axfs_ng_vfs::{
     DirEntry, DirNodeOps, FileNodeOps, Filesystem, MutationCredentials, NodePermission,
     WeakDirEntry,
@@ -72,17 +71,6 @@ impl<T: FileNodeOps> From<Arc<T>> for NodeOpsMux {
 
 const DIR_PERMISSION: NodePermission = NodePermission::from_bits_truncate(0o755);
 
-static SHM_TMPFS: LazyInit<Arc<MemoryFs>> = LazyInit::new();
-static TMP_TMPFS: LazyInit<Arc<MemoryFs>> = LazyInit::new();
-
-pub fn shm_tmpfs() -> Option<Arc<MemoryFs>> {
-    SHM_TMPFS.get().map(Arc::clone)
-}
-
-pub fn tmp_tmpfs() -> Option<Arc<MemoryFs>> {
-    TMP_TMPFS.get().map(Arc::clone)
-}
-
 fn mount_at(fs: &FsContext, path: &str, mount_fs: Filesystem) -> StarryResult<()> {
     let initial_resolve = fs.resolve(path);
     if initial_resolve.is_err() {
@@ -108,13 +96,8 @@ pub fn mount_all() -> StarryResult<()> {
         mount_at(&fs, "/dev/bus/usb", dev_usbfs)?;
     }
 
-    let (shm_fs, shm_handle) = MemoryFs::new_with_handle();
-    mount_at(&fs, "/dev/shm", shm_fs)?;
-    SHM_TMPFS.init_once(shm_handle);
-
-    let (tmp_fs, tmp_handle) = MemoryFs::new_with_handle();
-    mount_at(&fs, "/tmp", tmp_fs)?;
-    TMP_TMPFS.init_once(tmp_handle);
+    mount_at(&fs, "/dev/shm", MemoryFs::new())?;
+    mount_at(&fs, "/tmp", MemoryFs::new())?;
 
     let mqueue = mqueue::new_mqueuefs();
     mount_at(&fs, "/dev/mqueue", mqueue.clone())?;

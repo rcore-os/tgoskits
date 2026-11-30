@@ -90,7 +90,7 @@ pub(crate) fn open_card0_file(
     // Allocate the adapter first: kdrm-core stores `filp` inside `drm_file`,
     // so the embedded Linux file must not move after `drm_open_minor_index`.
     let mut opened = Arc::new(Card0File::new(
-        KernelFile::new(file, open_flags),
+        KernelFile::new(file, open_flags)?,
         card.device.clone(),
         open_flags,
     ));
@@ -246,7 +246,7 @@ impl Card0File {
         };
 
         let mut opened = Arc::new(Card0File::new(
-            KernelFile::new(file, open_flags),
+            KernelFile::new(file, open_flags)?,
             self.device.clone(),
             open_flags,
         ));

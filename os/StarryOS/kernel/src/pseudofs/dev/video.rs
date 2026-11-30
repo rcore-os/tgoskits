@@ -114,7 +114,7 @@ pub(crate) fn open_video_file(
         .open_fh(flags & O_EXCL != 0)
         .map_err(map_v4l2_error)?;
     Ok(Arc::new(V4l2File {
-        base: KernelFile::new(file, flags),
+        base: KernelFile::new(file, flags)?,
         inner: Arc::clone(&node.inner),
         session,
         event_source: node.event_source.clone(),

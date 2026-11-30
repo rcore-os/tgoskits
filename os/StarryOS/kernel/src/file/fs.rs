@@ -7,7 +7,10 @@ use core::{
 
 use ax_fs_ng::vfs::{FileBackend, FileFlags, FsContext};
 use ax_io::{Seek, SeekFrom};
-use axfs_ng_vfs::{DirectoryCursor, DirectoryReadState, Location, Metadata, NodeFlags, VfsResult};
+use axfs_ng_vfs::{
+    DirectoryCursor, DirectoryReadState, Location, Metadata, MountUseGuard, NodeFlags,
+    PinnedLocation, VfsResult,
+};
 use axpoll::{IoEvents, Pollable};
 use linux_raw_sys::{
     general::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW, O_APPEND},
@@ -39,8 +42,8 @@ pub fn with_fs<R>(
     if dirfd == AT_FDCWD {
         f(&mut fs)
     } else {
-        let dir = Directory::from_fd(dirfd)?.inner.clone();
-        f(&mut fs.with_dirfd(dir)?)
+        let directory = Directory::from_fd(dirfd)?;
+        f(&mut fs.with_dirfd(directory.inner().clone())?)
     }
 }
 
@@ -203,10 +206,11 @@ pub struct File {
     poll_source: Option<Arc<dyn Pollable + Send + Sync>>,
     nonblock: AtomicBool,
     append: AtomicBool,
+    _mount_use: MountUseGuard,
 }
 
 impl File {
-    pub fn new(inner: ax_fs_ng::File, open_flags: u32) -> Self {
+    pub fn new(inner: ax_fs_ng::File, open_flags: u32) -> VfsResult<Self> {
         let poll_source = crate::pseudofs::poll_source(inner.location().entry());
         Self::with_io(inner, open_flags, None, poll_source)
     }
@@ -215,7 +219,7 @@ impl File {
         inner: ax_fs_ng::File,
         open_flags: u32,
         device: Arc<DeviceOpen>,
-    ) -> Self {
+    ) -> VfsResult<Self> {
         Self::with_io(
             inner.bind_opened_io(device.clone()),
             open_flags,
@@ -229,15 +233,17 @@ impl File {
         open_flags: u32,
         device: Option<Arc<DeviceOpen>>,
         poll_source: Option<Arc<dyn Pollable + Send + Sync>>,
-    ) -> Self {
-        Self {
+    ) -> VfsResult<Self> {
+        let mount_use = inner.location().mountpoint().acquire_use()?;
+        Ok(Self {
             inner,
             open_flags,
             device,
             poll_source,
             nonblock: AtomicBool::new(false),
             append: AtomicBool::new(open_flags & O_APPEND != 0),
-        }
+            _mount_use: mount_use,
+        })
     }
 
     pub fn inner(&self) -> &ax_fs_ng::File {
@@ -439,7 +445,7 @@ impl Pollable for File {
 
 /// Directory wrapper for `ax_fs_ng::fops::Directory`.
 pub struct Directory {
-    inner: Location,
+    inner: PinnedLocation,
     // Serialize the complete getdents/lseek transition for one open file
     // description. This is a sleepable mutex because filesystem reads may
     // block; dup/fork share the Directory and therefore this position.
@@ -459,33 +465,29 @@ pub(crate) struct DirectoryPosition {
 }
 
 impl Directory {
-    pub fn new(inner: Location, open_flags: u32) -> Self {
-        Self {
-            inner,
-            position: Mutex::new(DirectoryPosition {
-                cursor: DirectoryCursor::START,
-                read_state: None,
-            }),
-            open_flags,
-            detached_mount_handle: false,
-        }
+    pub fn new(inner: Location, open_flags: u32) -> VfsResult<Self> {
+        Self::with_kind(inner, open_flags, false)
     }
 
-    pub(crate) fn new_detached_mount(inner: Location, open_flags: u32) -> Self {
-        Self {
-            inner,
+    pub(crate) fn new_detached_mount(inner: Location, open_flags: u32) -> VfsResult<Self> {
+        Self::with_kind(inner, open_flags, true)
+    }
+
+    fn with_kind(inner: Location, open_flags: u32, detached_mount_handle: bool) -> VfsResult<Self> {
+        Ok(Self {
+            inner: PinnedLocation::new(inner)?,
             position: Mutex::new(DirectoryPosition {
                 cursor: DirectoryCursor::START,
                 read_state: None,
             }),
             open_flags,
-            detached_mount_handle: true,
-        }
+            detached_mount_handle,
+        })
     }
 
     /// Get the inner node of the directory.
     pub fn inner(&self) -> &Location {
-        &self.inner
+        self.inner.location()
     }
 
     pub(crate) fn is_detached_mount_handle(&self) -> bool {

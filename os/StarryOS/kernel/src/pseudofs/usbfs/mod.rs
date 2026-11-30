@@ -237,7 +237,7 @@ pub(crate) fn open_usbfs_file(
         return Err(StarryError::NoSuchDevice);
     }
     Ok(Arc::new(UsbDeviceFile {
-        base: KernelFile::new(file, open_flags),
+        base: KernelFile::new(file, open_flags)?,
         manager,
         bus_num: ops.bus_num,
         device_num: ops.device_num,
@@ -2194,7 +2194,7 @@ mod reap_tests {
         let base = KernelFile::new(
             ax_fs_ng::File::open(&context, "/001/001").unwrap(),
             O_RDONLY,
-        );
+        ).unwrap();
         let (snapshot, generation) = manager.device_snapshot_with_generation(1, 1).unwrap();
         Arc::new(UsbDeviceFile {
             base,
