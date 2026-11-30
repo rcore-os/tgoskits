@@ -55,6 +55,7 @@ pub(crate) fn vfs_error_to_io_error(error: VfsError) -> IoError {
         VfsError::NoMemory => IoError::NoMemory,
         VfsError::NoSuchDevice => IoError::NoSuchDevice,
         VfsError::NoSuchDeviceOrAddress => IoError::NoSuchDeviceOrAddress,
+        VfsError::NotABlockDevice => IoError::InvalidInput,
         VfsError::NotADirectory => IoError::NotADirectory,
         VfsError::NotATty => IoError::NotATty,
         VfsError::NotFound => IoError::NotFound,

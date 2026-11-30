@@ -137,6 +137,7 @@ fn vfs_error_to_errno(error: VfsError) -> Errno {
         VfsError::NoMemory => Errno::ENOMEM,
         VfsError::NoSuchDevice => Errno::ENODEV,
         VfsError::NoSuchDeviceOrAddress => Errno::ENXIO,
+        VfsError::NotABlockDevice => Errno::ENOTBLK,
         VfsError::NotADirectory => Errno::ENOTDIR,
         VfsError::NotATty => Errno::ENOTTY,
         VfsError::NotFound => Errno::ENOENT,

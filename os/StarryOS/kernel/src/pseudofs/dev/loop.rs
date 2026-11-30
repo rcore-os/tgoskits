@@ -1,13 +1,17 @@
+#[cfg(any(feature = "ext4", feature = "fat"))]
+use alloc::sync::Arc;
 use core::{
     any::Any,
     mem::offset_of,
     sync::atomic::{AtomicU32, Ordering},
 };
 
+#[cfg(any(feature = "ext4", feature = "fat"))]
+use ax_fs_ng::FilesystemKind;
 use ax_fs_ng::vfs::FileBackend;
 use axfs_ng_vfs::{DeviceId, NodeFlags, VfsError, VfsResult};
-#[cfg(feature = "ext4")]
-use axfs_ng_vfs::{Filesystem, WeakFilesystem};
+#[cfg(any(feature = "ext4", feature = "fat"))]
+use axfs_ng_vfs::{Filesystem, Location, WeakFilesystem};
 use linux_raw_sys::{
     general::{O_ACCMODE, O_RDONLY},
     ioctl::{
@@ -22,6 +26,7 @@ use linux_raw_sys::{
 };
 
 use crate::{
+    device::BlockDeviceDriver,
     file::{FileLike, get_file_like},
     mm::{UserPtr, VmMutPtr, VmPtr},
     pseudofs::{DeviceMmap, DeviceOps},
@@ -44,8 +49,8 @@ pub struct LoopDevice {
     state: Mutex<LoopState>,
     // This sleeping lock serializes superblock creation, outside the binding
     // lock. A weak reference cannot keep a detached mount or its lease alive.
-    #[cfg(feature = "ext4")]
-    filesystem: Mutex<Option<WeakFilesystem>>,
+    #[cfg(any(feature = "ext4", feature = "fat"))]
+    filesystem: Mutex<Option<(FilesystemKind, WeakFilesystem)>>,
     ra: AtomicU32,
 }
 
@@ -85,7 +90,7 @@ impl LoopDevice {
             number,
             dev_id,
             state: Mutex::new(LoopState::default()),
-            #[cfg(feature = "ext4")]
+            #[cfg(any(feature = "ext4", feature = "fat"))]
             filesystem: Mutex::new(None),
             ra: AtomicU32::new(512),
         }
@@ -93,24 +98,6 @@ impl LoopDevice {
 
     pub(crate) fn is_read_only(&self) -> VfsResult<bool> {
         Ok(self.state.lock().binding()?.flags & LO_FLAGS_READ_ONLY as u32 != 0)
-    }
-
-    #[cfg(feature = "ext4")]
-    pub(crate) fn mounted_filesystem(
-        &self,
-        read_only: bool,
-        create: impl FnOnce() -> VfsResult<Filesystem>,
-    ) -> VfsResult<Filesystem> {
-        let mut mounted = self.filesystem.lock();
-        if let Some(filesystem) = mounted.as_ref().and_then(WeakFilesystem::upgrade) {
-            if filesystem.is_readonly() != read_only {
-                return Err(VfsError::ResourceBusy);
-            }
-            return Ok(filesystem);
-        }
-        let filesystem = create()?;
-        *mounted = Some(filesystem.downgrade());
-        Ok(filesystem)
     }
 
     fn bind(&self, file: &crate::file::File, name: [u8; 64], mut flags: u32) -> VfsResult<()> {
@@ -166,6 +153,42 @@ impl LoopDevice {
     /// Clone the underlying file of the loop device.
     pub fn clone_file(&self) -> VfsResult<FileBackend> {
         Ok(self.state.lock().binding()?.file.clone())
+    }
+}
+
+impl BlockDeviceDriver for LoopDevice {
+    #[cfg(any(feature = "ext4", feature = "fat"))]
+    fn mount(
+        self: Arc<Self>,
+        source: Location,
+        kind: FilesystemKind,
+        readonly: bool,
+    ) -> VfsResult<Filesystem> {
+        let lease = crate::device::DeviceOpen::new(self.clone(), false)?;
+        if !readonly && self.is_read_only()? {
+            return Err(VfsError::ReadOnlyFilesystem);
+        }
+        let mut mounted = self.filesystem.lock();
+        if let Some((mounted_kind, filesystem)) = mounted
+            .as_ref()
+            .and_then(|(kind, mounted)| mounted.upgrade().map(|fs| (*kind, fs)))
+        {
+            if mounted_kind != kind {
+                return Err(VfsError::InvalidInput);
+            }
+            if filesystem.is_readonly() != readonly {
+                return Err(VfsError::ResourceBusy);
+            }
+            return Ok(filesystem);
+        }
+        // The file image retains the open driver until all filesystem I/O is released.
+        let backend = FileBackend::Opened {
+            location: source,
+            io: lease,
+        };
+        let filesystem = ax_fs_ng::vfs::new_filesystem_from_file(backend, kind, readonly)?;
+        *mounted = Some((kind, filesystem.downgrade()));
+        Ok(filesystem)
     }
 }
 

@@ -20,6 +20,7 @@ use crate::block_error_to_vfs_error;
 struct NativeFilesystem {
     device: alloc::sync::Weak<DeviceRef>,
     region: BlockRegion,
+    kind: FilesystemKind,
     filesystem: axfs_ng_vfs::WeakFilesystem,
 }
 
@@ -34,7 +35,7 @@ mod ext4;
 #[cfg(feature = "fat")]
 mod fat;
 
-/// Opens a physical ext4 volume described by a current layout observation.
+/// Opens a physical volume described by a current layout observation.
 ///
 /// The descriptor must belong to `dev`; stale layouts and conflicting access
 /// owners are rejected before filesystem construction. Read-only publication
@@ -43,26 +44,32 @@ mod fat;
 pub fn new_from_handle(
     dev: Arc<DeviceRef>,
     descriptor: &ax_block::VolumeDescriptor,
+    kind: FilesystemKind,
     readonly: bool,
 ) -> VfsResult<Filesystem> {
-    new_from_handle_with_kind_readonly(dev, descriptor, FilesystemKind::Ext4, readonly)
+    new_from_handle_with_kind_readonly(dev, descriptor, kind, readonly)
 }
 
-/// Creates an ext4 filesystem using on-demand file I/O.
+/// Creates a filesystem using on-demand file I/O.
 ///
-/// The filesystem owns `lease` until its final references are released. Device
-/// callers must provide an open lease that keeps the source binding stable;
-/// detaching a mount must not release that lease while files remain open.
+/// A device backend must retain its own open reference so the source remains
+/// bound until the final filesystem I/O owner has released it.
 /// I/O and flush errors propagate through the filesystem's block-I/O boundary.
-#[cfg(all(feature = "ext4", feature = "vfs"))]
-pub fn new_from_file<L: Send + 'static>(
+#[cfg(all(any(feature = "ext4", feature = "fat"), feature = "vfs"))]
+pub fn new_from_file(
     backend: crate::file::FileBackend,
+    kind: FilesystemKind,
     read_only: bool,
-    lease: L,
 ) -> VfsResult<Filesystem> {
-    let device = crate::block::file_image::FileImageDevice::new(backend, read_only, lease)?;
+    let device = crate::block::file_image::FileImageDevice::new(backend, read_only)?;
     let region = BlockRegion::from_num_blocks(device.num_blocks());
-    new_ext4(Box::new(device), region)
+    match kind {
+        #[cfg(feature = "ext4")]
+        FilesystemKind::Ext4 => ext4::Ext4Filesystem::new(Box::new(device), region),
+        FilesystemKind::Fat => new_fat(Box::new(device), region, None),
+        #[cfg(not(feature = "ext4"))]
+        FilesystemKind::Ext4 => Err(axfs_ng_vfs::VfsError::OperationNotSupported),
+    }
 }
 
 #[cfg(any(feature = "ext4", feature = "fat"))]
@@ -91,11 +98,16 @@ pub(crate) fn new_from_handle_with_kind_readonly(
         registry
             .iter()
             .find(|entry| entry.region == region && entry.device.ptr_eq(&device))
-            .map(|entry| entry.filesystem.clone())
+            .map(|entry| (entry.kind, entry.filesystem.clone()))
     };
     // A failed upgrade can release a partially retained backend; its final
     // destructor must also run after releasing the registry lock.
-    if let Some(filesystem) = mounted.and_then(|mounted| mounted.upgrade()) {
+    if let Some((mounted_kind, filesystem)) =
+        mounted.and_then(|(kind, mounted)| mounted.upgrade().map(|fs| (kind, fs)))
+    {
+        if mounted_kind != kind {
+            return Err(axfs_ng_vfs::VfsError::InvalidInput);
+        }
         // Remount updates this shared superblock state. A construction-time
         // snapshot would accept or reject later mounts using stale policy.
         if filesystem.is_readonly() != readonly {
@@ -140,6 +152,7 @@ pub(crate) fn new_from_handle_with_kind_readonly(
     registry.push(NativeFilesystem {
         device,
         region,
+        kind,
         filesystem: filesystem.downgrade(),
     });
     Ok(filesystem)
@@ -162,11 +175,6 @@ pub(crate) fn new_from_handle_with_kind_readonly(
     _readonly: bool,
 ) -> VfsResult<Filesystem> {
     Err(axfs_ng_vfs::VfsError::OperationNotSupported)
-}
-
-#[cfg(all(feature = "ext4", feature = "vfs"))]
-fn new_ext4(dev: Box<dyn FsBlockDevice>, region: BlockRegion) -> VfsResult<Filesystem> {
-    ext4::Ext4Filesystem::new(dev, region)
 }
 
 #[cfg(feature = "fat")]
@@ -201,6 +209,7 @@ pub(crate) fn new_from_prepared_ext4(
     registry.push(NativeFilesystem {
         device: Arc::downgrade(&dev),
         region,
+        kind: FilesystemKind::Ext4,
         filesystem: filesystem.downgrade(),
     });
     Ok(filesystem)

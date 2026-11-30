@@ -23,8 +23,8 @@ use ax_fs_ng::vfs::OpenOptions;
 use axfs_ng_vfs::{
     DeviceId, DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, FileNode, FileNodeOps,
     FileRangeOperation, Filesystem, FilesystemOps, Location, Metadata, MetadataUpdate,
-    MountConfigContext, MountParameter, NodeFlags, NodeOps, NodePermission, NodeType, Reference,
-    RenameOptions, StatFs, VfsError, VfsResult, WeakDirEntry,
+    MountConfigContext, MountParameter, MountRequest, NodeFlags, NodeOps, NodePermission, NodeType,
+    Reference, RenameOptions, StatFs, VfsError, VfsResult, WeakDirEntry,
 };
 
 use crate::{
@@ -107,8 +107,8 @@ impl MountConfigContext for OverlayMount {
         Ok(())
     }
 
-    fn create(self: Box<Self>, readonly: bool) -> VfsResult<Filesystem> {
-        let readonly = readonly || self.options.upper_dir.is_none();
+    fn create(self: Box<Self>, request: MountRequest<'_>) -> VfsResult<Filesystem> {
+        let readonly = request.readonly || self.options.upper_dir.is_none();
         let filesystem = new_overlayfs(self.options)?;
         filesystem.set_readonly(readonly);
         Ok(filesystem)

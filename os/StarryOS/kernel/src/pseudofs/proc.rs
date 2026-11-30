@@ -2134,7 +2134,16 @@ fn builder(fs: Arc<SimpleFs>, view: PidView) -> DirMaker {
     root.add(
         "filesystems",
         SimpleFile::new_regular(fs.clone(), || {
-            Ok("nodev\tsysfs\nnodev\tproc\nnodev\ttmpfs\nnodev\tdevtmpfs\n\text4\n")
+            let mut output = String::new();
+            for filesystem in ax_fs_ng::filesystem_domain().filesystem_types().list() {
+                if !filesystem.requires_block() {
+                    output.push_str("nodev");
+                }
+                output.push('\t');
+                output.push_str(filesystem.name());
+                output.push('\n');
+            }
+            Ok(output)
         }),
     );
     root.add("stat", SimpleFile::new_regular(fs.clone(), render_stat));

@@ -5,8 +5,8 @@ use ax_cgroup::CgroupPin;
 use ax_fs_ng::MemoryFs;
 use ax_lazyinit::LazyInit;
 use axfs_ng_vfs::{
-    Filesystem, FilesystemType, MetadataUpdate, MountConfigContext, MountParameter, NodePermission,
-    VfsError, VfsResult,
+    Filesystem, FilesystemType, MetadataUpdate, MountConfigContext, MountParameter, MountRequest,
+    NodePermission, VfsError, VfsResult,
 };
 
 use super::{
@@ -77,19 +77,108 @@ static PSEUDO_FILESYSTEMS: &[PseudoFilesystemType] = &[
         name: "overlay",
         create_context: || Ok(Box::new(OverlayMount::default())),
     },
+    PseudoFilesystemType {
+        name: "mqueue",
+        create_context: || SharedMount::open(&MQUEUE),
+    },
+    PseudoFilesystemType {
+        name: "debugfs",
+        create_context: || SharedMount::open(&DEBUGFS),
+    },
 ];
 
 static DEVTMPFS: LazyInit<Filesystem> = LazyInit::new();
 static SYSFS: LazyInit<Filesystem> = LazyInit::new();
+static MQUEUE: LazyInit<Filesystem> = LazyInit::new();
+static DEBUGFS: LazyInit<Filesystem> = LazyInit::new();
 
-pub(super) fn register(devtmpfs: Filesystem, sysfs: Filesystem) -> VfsResult<()> {
+pub(super) fn register(
+    devtmpfs: Filesystem,
+    sysfs: Filesystem,
+    mqueue: Filesystem,
+    debugfs: Filesystem,
+) -> VfsResult<()> {
     DEVTMPFS.init_once(devtmpfs);
     SYSFS.init_once(sysfs);
+    MQUEUE.init_once(mqueue);
+    DEBUGFS.init_once(debugfs);
     let registry = ax_fs_ng::filesystem_domain().filesystem_types();
     for filesystem in PSEUDO_FILESYSTEMS {
         registry.register(filesystem)?;
     }
+    #[cfg(any(feature = "ext4", feature = "fat"))]
+    for filesystem in BLOCK_FILESYSTEMS {
+        registry.register(filesystem)?;
+    }
     Ok(())
+}
+
+#[cfg(any(feature = "ext4", feature = "fat"))]
+struct BlockFilesystemType {
+    name: &'static str,
+    kind: ax_fs_ng::FilesystemKind,
+}
+
+#[cfg(any(feature = "ext4", feature = "fat"))]
+static BLOCK_FILESYSTEMS: &[BlockFilesystemType] = &[
+    #[cfg(feature = "ext4")]
+    BlockFilesystemType {
+        name: "ext4",
+        kind: ax_fs_ng::FilesystemKind::Ext4,
+    },
+    #[cfg(feature = "fat")]
+    BlockFilesystemType {
+        name: "vfat",
+        kind: ax_fs_ng::FilesystemKind::Fat,
+    },
+];
+
+#[cfg(any(feature = "ext4", feature = "fat"))]
+impl FilesystemType for BlockFilesystemType {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn requires_block(&self) -> bool {
+        true
+    }
+
+    fn create_context(&self) -> VfsResult<Box<dyn MountConfigContext>> {
+        Ok(Box::new(BlockMount(self.kind)))
+    }
+}
+
+#[cfg(any(feature = "ext4", feature = "fat"))]
+struct BlockMount(ax_fs_ng::FilesystemKind);
+
+#[cfg(any(feature = "ext4", feature = "fat"))]
+impl MountConfigContext for BlockMount {
+    fn configure(&mut self, _parameter: MountParameter<'_>) -> VfsResult<()> {
+        Err(VfsError::InvalidInput)
+    }
+
+    fn create(self: Box<Self>, request: MountRequest<'_>) -> VfsResult<Filesystem> {
+        use axfs_ng_vfs::{MountFlags, NodeType};
+
+        let path = request
+            .source
+            .filter(|path| !path.is_empty())
+            .ok_or(VfsError::InvalidInput)?;
+        let source = ax_fs_ng::vfs::current_fs_context().lock().resolve(path)?;
+        let metadata = source.metadata()?;
+        if metadata.node_type != NodeType::BlockDevice {
+            return Err(VfsError::NotABlockDevice);
+        }
+        if source
+            .mountpoint()
+            .mount_options()
+            .flags
+            .contains(MountFlags::NO_DEV)
+        {
+            return Err(VfsError::PermissionDenied);
+        }
+        crate::device::lookup_block(metadata.rdev)?.mount(source, self.0, request.readonly)
+    }
 }
 
 enum NamespaceMount {
@@ -102,12 +191,12 @@ impl MountConfigContext for NamespaceMount {
         Err(VfsError::InvalidInput)
     }
 
-    fn create(self: Box<Self>, readonly: bool) -> VfsResult<Filesystem> {
+    fn create(self: Box<Self>, request: MountRequest<'_>) -> VfsResult<Filesystem> {
         let filesystem = match *self {
             Self::Proc(namespace) => new_procfs(namespace),
             Self::Cgroup(root) => new_cgroup2fs(root),
         };
-        filesystem.set_readonly(readonly);
+        filesystem.set_readonly(request.readonly);
         Ok(filesystem)
     }
 }
@@ -126,7 +215,7 @@ impl MountConfigContext for SharedMount {
         Err(VfsError::InvalidInput)
     }
 
-    fn create(self: Box<Self>, _readonly: bool) -> VfsResult<Filesystem> {
+    fn create(self: Box<Self>, _request: MountRequest<'_>) -> VfsResult<Filesystem> {
         // Acquiring the existing superblock cannot change its write state.
         Ok(self.0)
     }
@@ -186,7 +275,7 @@ impl MountConfigContext for MemoryMount {
         Ok(())
     }
 
-    fn create(self: Box<Self>, readonly: bool) -> VfsResult<Filesystem> {
+    fn create(self: Box<Self>, request: MountRequest<'_>) -> VfsResult<Filesystem> {
         let filesystem = match self.storage {
             MemoryStorage::Tmpfs(limits) => MemoryFs::new_with_limits(limits.size, limits.inodes),
             MemoryStorage::Ramfs => MemoryFs::new_ramfs(),
@@ -196,7 +285,7 @@ impl MountConfigContext for MemoryMount {
             owner: Some(self.owner),
             ..Default::default()
         })?;
-        filesystem.set_readonly(readonly);
+        filesystem.set_readonly(request.readonly);
         Ok(filesystem)
     }
 }
@@ -221,9 +310,9 @@ impl MountConfigContext for DevPtsMount {
         Ok(())
     }
 
-    fn create(self: Box<Self>, readonly: bool) -> VfsResult<Filesystem> {
+    fn create(self: Box<Self>, request: MountRequest<'_>) -> VfsResult<Filesystem> {
         let filesystem = new_devptsfs(self.0);
-        filesystem.set_readonly(readonly);
+        filesystem.set_readonly(request.readonly);
         Ok(filesystem)
     }
 }

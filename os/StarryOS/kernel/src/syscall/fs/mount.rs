@@ -4,7 +4,7 @@ use core::ffi::{c_char, c_void};
 use ax_fs_ng::vfs::is_mount_busy as fs_is_mount_busy;
 use axfs_ng_vfs::{
     AtimePolicy, Filesystem, Location, MountConfigContext, MountFlags, MountOptions,
-    MountParameter, Mountpoint,
+    MountParameter, MountRequest, Mountpoint,
 };
 use axpoll::{IoEvents, Pollable};
 use linux_raw_sys::general::{
@@ -211,7 +211,10 @@ impl MountPhase {
             unreachable!("configuration phase checked before consuming its backend");
         };
         *self = Self::AwaitingMount {
-            filesystem: backend.create(readonly)?,
+            filesystem: backend.create(MountRequest {
+                source: source.as_deref(),
+                readonly,
+            })?,
             source,
         };
         Ok(())
@@ -607,107 +610,27 @@ pub fn sys_mount(
         return Ok(0);
     }
 
-    if let Some(filesystem) = ax_fs_ng::filesystem_domain()
+    let filesystem = ax_fs_ng::filesystem_domain()
         .filesystem_types()
         .find(&fs_type)
-    {
-        let mut backend = filesystem.create_context()?;
-        if !data.is_null() {
-            let parameters = vm_load_string(current, data.cast())?;
-            backend.configure_legacy(&parameters)?;
-        }
-        let filesystem = backend.create(flags & MS_RDONLY != 0)?;
-        let target = fs_context.lock().resolve(target)?;
-        mount_legacy(&target, &filesystem, mount_source(&source), flags)?;
-        crate::file::notify_mount_namespace_changed(&mount_namespace);
-        return Ok(0);
+        .ok_or(StarryError::NoSuchDevice)?;
+    let target = fs_context.lock().resolve(target)?;
+    let mut backend = filesystem.create_context()?;
+    if !data.is_null() {
+        let parameters = vm_load_string(current, data.cast())?;
+        backend.configure_legacy(&parameters)?;
     }
-
-    #[cfg(feature = "ext4")]
-    if fs_type == "ext4" {
-        mount_ext4(&source, &target, flags)?;
-        crate::file::notify_mount_namespace_changed(&mount_namespace);
-        return Ok(0);
-    }
-
-    Err(StarryError::NoSuchDevice)
+    let filesystem = backend.create(MountRequest {
+        source: (!source.is_empty()).then_some(source.as_str()),
+        readonly: flags & MS_RDONLY != 0,
+    })?;
+    mount_legacy(&target, &filesystem, mount_source(&source), flags)?;
+    crate::file::notify_mount_namespace_changed(&mount_namespace);
+    Ok(0)
 }
 
 fn mount_source(source: &str) -> &str {
     if source.is_empty() { "none" } else { source }
-}
-
-#[cfg(feature = "ext4")]
-struct LoopMountLease(Arc<dyn crate::pseudofs::DeviceOps>);
-
-#[cfg(feature = "ext4")]
-impl Drop for LoopMountLease {
-    fn drop(&mut self) {
-        self.0.close(false);
-    }
-}
-
-#[cfg(feature = "ext4")]
-fn mount_ext4(source: &str, target: &str, flags: i32) -> StarryResult<()> {
-    use ax_fs_ng::vfs::{FileBackend, new_filesystem_from_file};
-    use axfs_ng_vfs::NodeType;
-
-    use crate::pseudofs::{Device, dev::r#loop::LoopDevice};
-
-    let (source_location, target_location) = {
-        let context = ax_fs_ng::vfs::current_fs_context();
-        let context = context.lock();
-        (context.resolve(source)?, context.resolve(target)?)
-    };
-    if source_location.metadata()?.node_type != NodeType::BlockDevice {
-        return Err(Errno::ENOTBLK.into());
-    }
-    if source_location
-        .mountpoint()
-        .mount_options()
-        .flags
-        .contains(MountFlags::NO_DEV)
-    {
-        return Err(StarryError::PermissionDenied);
-    }
-    let device = source_location.entry().downcast::<Device>()?;
-    let readonly = flags & MS_RDONLY != 0;
-    if let Some(physical) = device
-        .inner()
-        .as_any()
-        .downcast_ref::<crate::pseudofs::dev::PhysicalBlock>()
-    {
-        if !readonly && physical.0.handle.device_info().read_only {
-            return Err(StarryError::PermissionDenied);
-        }
-        let fs = ax_fs_ng::vfs::new_filesystem_from_handle(
-            physical.0.handle.clone(),
-            &physical.0.descriptor,
-            readonly,
-        )?;
-        if fs.name() != "ext4" {
-            return Err(StarryError::NoSuchDevice);
-        }
-        mount_legacy(&target_location, &fs, source, flags)?;
-        return Ok(());
-    }
-    let loop_device = device
-        .inner()
-        .as_any()
-        .downcast_ref::<LoopDevice>()
-        .ok_or(StarryError::NoSuchDevice)?;
-    device.inner().open(false)?;
-    let lease = LoopMountLease(device.inner().clone());
-    if !readonly && loop_device.is_read_only()? {
-        return Err(StarryError::ReadOnlyFilesystem);
-    }
-    // The filesystem owns the lease, including across lazy detach and open files.
-    // No filesystem-context lock is held during superblock or backing-file I/O.
-    let fs = loop_device.mounted_filesystem(readonly, || {
-        new_filesystem_from_file(FileBackend::Direct(source_location), readonly, lease)
-    })?;
-    mount_legacy(&target_location, &fs, source, flags)?;
-    Ok(())
 }
 
 pub fn sys_umount2(

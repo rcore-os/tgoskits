@@ -7,7 +7,7 @@ const DEBUGFS_MAGIC: u32 = 0x64626720;
 /// Create a new debugfs filesystem.
 pub fn new_debugfs() -> axfs_ng_vfs::Filesystem {
     // TODO: update fs_type
-    SimpleFs::new_with("debug".into(), DEBUGFS_MAGIC, debugfs_builder)
+    SimpleFs::new_with("debugfs".into(), DEBUGFS_MAGIC, debugfs_builder)
 }
 
 fn debugfs_builder(fs: Arc<SimpleFs>) -> DirMaker {

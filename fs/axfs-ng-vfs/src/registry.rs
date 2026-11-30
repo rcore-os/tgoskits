@@ -1,8 +1,14 @@
-use alloc::{boxed::Box, collections::BTreeMap};
+use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
 
 use ax_sync::Mutex;
 
 use crate::{Filesystem, VfsError, VfsResult};
+
+/// Source and superblock flags supplied when creating a mount.
+pub struct MountRequest<'a> {
+    pub source: Option<&'a str>,
+    pub readonly: bool,
+}
 
 /// A parameter supplied while configuring one filesystem instance.
 pub enum MountParameter<'a> {
@@ -34,12 +40,17 @@ pub trait MountConfigContext: Send {
 
     /// Creates or acquires an instance. The backend applies superblock
     /// options according to its instance sharing rules.
-    fn create(self: Box<Self>, readonly: bool) -> VfsResult<Filesystem>;
+    fn create(self: Box<Self>, request: MountRequest<'_>) -> VfsResult<Filesystem>;
 }
 
 /// A registered factory for filesystem configuration contexts.
 pub trait FilesystemType: Send + Sync {
     fn name(&self) -> &'static str;
+
+    /// Reports whether this filesystem requires a block device source.
+    fn requires_block(&self) -> bool {
+        false
+    }
 
     fn create_context(&self) -> VfsResult<Box<dyn MountConfigContext>>;
 }
@@ -75,5 +86,10 @@ impl FilesystemRegistry {
     /// Looks up a factory whose configuration runs outside the registry lock.
     pub fn find(&self, name: &str) -> Option<&'static dyn FilesystemType> {
         self.types.lock().get(name).copied()
+    }
+
+    /// Takes a snapshot of the registered filesystem types.
+    pub fn list(&self) -> Vec<&'static dyn FilesystemType> {
+        self.types.lock().values().copied().collect()
     }
 }

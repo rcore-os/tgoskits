@@ -52,8 +52,8 @@ pub use highlevel::*;
 pub(crate) use mounts::register_mounted_filesystem;
 #[cfg(feature = "vfs")]
 pub mod vfs {
-    /// Create an ext4 filesystem from an owned file source and its open lease.
-    #[cfg(feature = "ext4")]
+    /// Create a filesystem from an owned file source.
+    #[cfg(any(feature = "ext4", feature = "fat"))]
     pub use crate::fs::new_from_file as new_filesystem_from_file;
     /// Create a filesystem from a native block runtime handle.
     #[cfg(any(feature = "ext4", feature = "fat"))]

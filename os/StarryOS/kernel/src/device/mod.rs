@@ -11,15 +11,48 @@ pub(crate) struct ScopedDriver(pub(crate) Arc<dyn DeviceOps>);
 
 /// Registry of character-device drivers with a system-wide device number.
 static CHAR_DEVICES: Mutex<BTreeMap<u64, Arc<dyn DeviceOps>>> = Mutex::new(BTreeMap::new());
+static BLOCK_DEVICES: Mutex<BTreeMap<u64, Arc<dyn BlockDeviceDriver>>> =
+    Mutex::new(BTreeMap::new());
 
 pub(crate) fn register_char(id: DeviceId, driver: Arc<dyn DeviceOps>) -> VfsResult<()> {
+    insert_driver(&CHAR_DEVICES, id, driver)
+}
+
+pub(crate) trait BlockDeviceDriver: DeviceOps {
+    #[cfg(any(feature = "ext4", feature = "fat"))]
+    fn mount(
+        self: Arc<Self>,
+        source: Location,
+        kind: ax_fs_ng::FilesystemKind,
+        readonly: bool,
+    ) -> VfsResult<axfs_ng_vfs::Filesystem>;
+}
+
+pub(crate) fn register_block(id: DeviceId, driver: Arc<dyn BlockDeviceDriver>) -> VfsResult<()> {
+    insert_driver(&BLOCK_DEVICES, id, driver)
+}
+
+fn insert_driver<T: ?Sized>(
+    registry: &Mutex<BTreeMap<u64, Arc<T>>>,
+    id: DeviceId,
+    driver: Arc<T>,
+) -> VfsResult<()> {
     use alloc::collections::btree_map::Entry;
-    let mut devices = CHAR_DEVICES.lock();
+    let mut devices = registry.lock();
     let Entry::Vacant(entry) = devices.entry(id.0) else {
         return Err(VfsError::AlreadyExists);
     };
     entry.insert(driver);
     Ok(())
+}
+
+#[cfg(any(feature = "ext4", feature = "fat"))]
+pub(crate) fn lookup_block(id: DeviceId) -> VfsResult<Arc<dyn BlockDeviceDriver>> {
+    BLOCK_DEVICES
+        .lock()
+        .get(&id.0)
+        .cloned()
+        .ok_or(VfsError::NoSuchDevice)
 }
 
 /// Resolves a driver for the opened inode. Devices created by a kernel
@@ -29,12 +62,16 @@ pub(crate) fn driver_at(location: &Location) -> VfsResult<Arc<dyn DeviceOps>> {
         return Ok(driver.0.clone());
     }
     let metadata = location.metadata()?;
-    if metadata.node_type == NodeType::CharacterDevice
-        && let Some(driver) = CHAR_DEVICES.lock().get(&metadata.rdev.0).cloned()
-    {
-        return Ok(driver);
-    }
-    Err(VfsError::NoSuchDeviceOrAddress)
+    let driver = match metadata.node_type {
+        NodeType::CharacterDevice => CHAR_DEVICES.lock().get(&metadata.rdev.0).cloned(),
+        NodeType::BlockDevice => BLOCK_DEVICES
+            .lock()
+            .get(&metadata.rdev.0)
+            .cloned()
+            .map(|driver| driver as Arc<dyn DeviceOps>),
+        _ => None,
+    };
+    driver.ok_or(VfsError::NoSuchDeviceOrAddress)
 }
 
 /// An open driver reference, shared by descriptor duplicates and I/O owners.

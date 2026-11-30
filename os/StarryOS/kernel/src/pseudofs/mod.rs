@@ -116,7 +116,8 @@ pub fn mount_all() -> StarryResult<()> {
     mount_at(&fs, "/tmp", tmp_fs)?;
     TMP_TMPFS.init_once(tmp_handle);
 
-    mount_at(&fs, "/dev/mqueue", mqueue::new_mqueuefs())?;
+    let mqueue = mqueue::new_mqueuefs();
+    mount_at(&fs, "/dev/mqueue", mqueue.clone())?;
 
     mount_at(
         &fs,
@@ -130,10 +131,11 @@ pub fn mount_all() -> StarryResult<()> {
         mount_at(&fs, "/sys/bus/usb", usbfs::new_bus_usb_sysfs())?;
     }
 
-    mount_at(&fs, "/sys/kernel/debug", debug::new_debugfs())?;
+    let debugfs = debug::new_debugfs();
+    mount_at(&fs, "/sys/kernel/debug", debugfs.clone())?;
 
     drop(fs);
-    mount_types::register(devtmpfs, sysfs)?;
+    mount_types::register(devtmpfs, sysfs, mqueue, debugfs)?;
 
     #[cfg(feature = "dev-log")]
     dev::bind_dev_log().expect("Failed to bind /dev/log");

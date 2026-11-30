@@ -20,7 +20,9 @@ pub use domain::VfsDomain;
 pub use fs::*;
 pub use mount::*;
 pub use node::*;
-pub use registry::{FilesystemRegistry, FilesystemType, MountConfigContext, MountParameter};
+pub use registry::{
+    FilesystemRegistry, FilesystemType, MountConfigContext, MountParameter, MountRequest,
+};
 pub use types::*;
 pub use write_admission::*;
 pub use writeback_policy::*;
@@ -66,6 +68,8 @@ pub enum VfsError {
     NoSuchDevice,
     #[error("filesystem device or address does not exist")]
     NoSuchDeviceOrAddress,
+    #[error("filesystem object is not a block device")]
+    NotABlockDevice,
     #[error("filesystem object is not a directory")]
     NotADirectory,
     #[error("filesystem object is not a tty")]

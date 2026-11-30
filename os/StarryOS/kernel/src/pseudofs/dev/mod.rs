@@ -52,7 +52,12 @@ mod video_allocator;
 #[cfg(feature = "uvc")]
 mod video_dir;
 
-use alloc::{format, string::ToString, sync::Arc};
+use alloc::{
+    format,
+    string::{String, ToString},
+    sync::Arc,
+    vec::Vec,
+};
 use core::{
     any::Any,
     sync::atomic::{AtomicU64, Ordering},
@@ -62,7 +67,7 @@ use core::{
 use ax_lazyinit::OnceLock;
 use axfs_ng_vfs::{DeviceId, Filesystem, NodeFlags, NodeType, VfsError, VfsResult};
 
-use crate::sync::Mutex;
+use crate::{device::BlockDeviceDriver, sync::Mutex};
 
 #[cfg(feature = "sg2002")]
 pub static ION_DEVICE: OnceLock<Arc<ion::IonDevice>> = OnceLock::new();
@@ -114,6 +119,7 @@ pub(super) fn request_shared_disabled(
 }
 
 type MemoryDevice = (&'static str, DeviceId, Arc<dyn DeviceOps>);
+type BlockNode = (String, DeviceId, Arc<dyn BlockDeviceDriver>);
 
 pub(crate) fn new_devfs(root_mount_device: u64) -> VfsResult<Filesystem> {
     let memory_devices: [MemoryDevice; 5] = [
@@ -126,11 +132,41 @@ pub(crate) fn new_devfs(root_mount_device: u64) -> VfsResult<Filesystem> {
     for (_, id, driver) in &memory_devices {
         crate::device::register_char(*id, driver.clone())?;
     }
+    let block_nodes = registered_block_nodes()?;
     Ok(SimpleFs::new_with(
         "devtmpfs".into(),
         0x01021994,
-        move |fs| builder(fs, root_mount_device, memory_devices),
+        move |fs| builder(fs, root_mount_device, memory_devices, block_nodes),
     ))
+}
+
+fn registered_block_nodes() -> VfsResult<Vec<BlockNode>> {
+    let mut nodes = Vec::new();
+    for volume in ax_fs_ng::root::block_device_nodes()? {
+        let name = volume
+            .path
+            .strip_prefix("/dev/")
+            .ok_or(VfsError::InvalidData)?
+            .to_string();
+        let id = volume.device;
+        nodes.push((
+            name,
+            id,
+            Arc::new(PhysicalBlock(volume)) as Arc<dyn BlockDeviceDriver>,
+        ));
+    }
+    for minor in 0..16 {
+        let id = DeviceId::new(7, minor);
+        nodes.push((
+            format!("loop{minor}"),
+            id,
+            Arc::new(r#loop::LoopDevice::new(minor, id)),
+        ));
+    }
+    for (_, id, driver) in &nodes {
+        crate::device::register_block(*id, driver.clone())?;
+    }
+    Ok(nodes)
 }
 
 pub(crate) fn init_drm_kapi() {
@@ -177,6 +213,26 @@ struct RootBlk;
 
 /// Mountable physical block device. Raw device I/O is not implemented here.
 pub(crate) struct PhysicalBlock(pub ax_fs_ng::root::BlockDeviceNode);
+
+impl BlockDeviceDriver for PhysicalBlock {
+    #[cfg(any(feature = "ext4", feature = "fat"))]
+    fn mount(
+        self: Arc<Self>,
+        _source: axfs_ng_vfs::Location,
+        kind: ax_fs_ng::FilesystemKind,
+        readonly: bool,
+    ) -> VfsResult<Filesystem> {
+        if !readonly && self.0.handle.device_info().read_only {
+            return Err(VfsError::PermissionDenied);
+        }
+        ax_fs_ng::vfs::new_filesystem_from_handle(
+            self.0.handle.clone(),
+            &self.0.descriptor,
+            kind,
+            readonly,
+        )
+    }
+}
 
 impl DeviceOps for PhysicalBlock {
     fn len(&self) -> VfsResult<u64> {
@@ -464,6 +520,7 @@ fn builder(
     fs: Arc<SimpleFs>,
     root_mount_device: u64,
     memory_devices: impl IntoIterator<Item = MemoryDevice>,
+    block_nodes: Vec<BlockNode>,
 ) -> DirMaker {
     let mut root = DirMapping::new();
     let pts_instance = tty::PtsInstance::new(tty::DevPtsOptions::root());
@@ -487,12 +544,10 @@ fn builder(
     // `rdev`, which stats "/" then looks for a block node with a matching
     // `st_rdev`) can find it. Disk roots use their Linux device number; a
     // memory root keeps the synthetic mount device assigned by the VFS.
-    let block_nodes = ax_fs_ng::root::block_device_nodes()
-        .unwrap_or_else(|error| panic!("failed to discover block device nodes: {error:?}"));
     let root_name = ax_fs_ng::root::root_block_identity().name;
     if !block_nodes
         .iter()
-        .any(|node| node.path.strip_prefix("/dev/") == Some(root_name.as_ref()))
+        .any(|(name, ..)| name.as_str() == root_name.as_ref())
     {
         root.add(
             root_name.as_ref(),
@@ -504,21 +559,10 @@ fn builder(
             ),
         );
     }
-    for node in block_nodes {
-        let name = node
-            .path
-            .strip_prefix("/dev/")
-            .expect("device path")
-            .to_string();
-        let device = node.device;
+    for (name, id, driver) in block_nodes {
         root.add(
             name,
-            Device::new(
-                fs.clone(),
-                NodeType::BlockDevice,
-                device,
-                Arc::new(PhysicalBlock(node)),
-            ),
+            Device::new(fs.clone(), NodeType::BlockDevice, id, driver),
         );
     }
     if ax_display::has_display() {
@@ -800,20 +844,6 @@ fn builder(
         );
     }
     root.add("dri", SimpleDir::new_maker(fs.clone(), Arc::new(dri_dir)));
-
-    // Loop devices (major 7, minor = device index)
-    for i in 0..16 {
-        let dev_id = DeviceId::new(7, i);
-        root.add(
-            format!("loop{i}"),
-            Device::new(
-                fs.clone(),
-                NodeType::BlockDevice,
-                dev_id,
-                Arc::new(r#loop::LoopDevice::new(i, dev_id)),
-            ),
-        );
-    }
 
     // Input devices
     root.add(

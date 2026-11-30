@@ -74,6 +74,7 @@ fn namespace_vfs_error(error: axfs_ng_vfs::VfsError) -> ax_net::NetError {
         VfsError::NoMemory => NetError::NoMemory,
         VfsError::NoSuchDevice => NetError::NoSuchDevice,
         VfsError::NoSuchDeviceOrAddress => NetError::NoSuchDeviceOrAddress,
+        VfsError::NotABlockDevice => NetError::InvalidInput,
         VfsError::NotADirectory => NetError::NotADirectory,
         VfsError::NotATty => NetError::NotATty,
         VfsError::NotFound => NetError::NotFound,
