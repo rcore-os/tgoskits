@@ -80,7 +80,11 @@ fn finish_filesystem_init(fs: axfs_ng_vfs::Filesystem, source: &str) -> Location
         .expect("initial filesystem mount");
     let root = mp.root_location();
     register_mounted_filesystem(fs);
-    highlevel::ROOT_FS_CONTEXT.call_once(|| highlevel::FsContext::new(root.clone()).into_shared());
+    highlevel::ROOT_FS_CONTEXT.call_once(|| {
+        highlevel::FsContext::new(root.clone())
+            .expect("initial filesystem root must be live")
+            .into_shared()
+    });
     root
 }
 

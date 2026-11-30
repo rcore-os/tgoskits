@@ -9,13 +9,13 @@ use alloc::{
 
 use ax_io::{Read, Write};
 use ax_lazyinit::OnceLock;
+#[cfg(feature = "vfs")]
+use axfs_ng_vfs::MountNamespace;
 use axfs_ng_vfs::{
     DirectoryCursor, DirectoryReadState, Location, Metadata, MutationCredentials, NodePermission,
-    NodeType, RenameOptions, VfsError, VfsResult,
+    NodeType, PinnedLocation, RenameOptions, VfsError, VfsResult,
     path::{Component, Components, Path, PathBuf},
 };
-#[cfg(feature = "vfs")]
-use axfs_ng_vfs::{MountNamespace, Mountpoint};
 
 use crate::{
     file::File,
@@ -59,50 +59,22 @@ pub const SYMLINKS_MAX: usize = 40;
 /// Global root filesystem context, initialized once during [`init_filesystems`](crate::init_filesystems).
 pub static ROOT_FS_CONTEXT: OnceLock<Arc<Mutex<FsContext>>> = OnceLock::new();
 
-/// Registry of all live `FsContext` instances (weak references).
-///
-/// Each time a task-local [`FS_CONTEXT`] is created, it registers its
-/// `Arc<Mutex<FsContext>>` here via [`register_fs_context`]. This allows
-/// [`FsContext::propagate_pivot_root`] to iterate over every task's
-/// filesystem context and apply the same root / cwd fixup that Linux
-/// performs in `chroot_fs_refs()` after `pivot_root(2)`.
-static FS_REGISTRY: RawSpinLock<Vec<Weak<Mutex<FsContext>>>> = RawSpinLock::new(Vec::new());
+/// Shared process contexts eligible for pivot-root replacement in one domain.
+#[derive(Default)]
+struct PivotContexts(RawSpinLock<Vec<Weak<Mutex<FsContext>>>>);
 
-/// Register an `FsContext` in the global [`FS_REGISTRY`].
-fn register_fs_context(ctx: &Arc<Mutex<FsContext>>) {
-    let mut registry = FS_REGISTRY.lock_irqsave();
-    // Prune dead weak references so the registry does not grow unboundedly
-    // in long-running scenarios where pivot_root is never invoked.
-    // Do not temporarily acquire and release a strong reference here. If this
-    // is the last reference, dropping it may tear down filesystem state and
-    // acquire a sleepable lock while the raw registry lock is held.
-    registry.retain(|weak| weak.strong_count() != 0);
-    registry.push(Arc::downgrade(ctx));
-}
-
-/// Returns `true` if any live `FsContext` has its `root_dir` or `current_dir`
-/// inside the given `mountpoint`.
-#[cfg(feature = "vfs")]
-pub fn is_mount_busy(mp: &Arc<Mountpoint>) -> bool {
-    let refs: Vec<Arc<Mutex<FsContext>>> = {
-        let mut registry = FS_REGISTRY.lock_irqsave();
-        // Keep cleanup allocation-free and avoid dropping the last context
-        // while the raw registry lock is held.
-        registry.retain(|weak| weak.strong_count() != 0);
-        registry.iter().filter_map(|weak| weak.upgrade()).collect()
-    };
-    for ctx_arc in refs {
-        let ctx = ctx_arc.lock();
-        if !ctx.mount_namespace_contains(mp) {
-            continue;
-        }
-        if Arc::ptr_eq(ctx.root_dir().mountpoint(), mp)
-            || Arc::ptr_eq(ctx.current_dir().mountpoint(), mp)
-        {
-            return true;
-        }
+impl PivotContexts {
+    fn register(&self, context: &Arc<Mutex<FsContext>>) {
+        let mut contexts = self.0.lock_irqsave();
+        contexts.retain(|weak| weak.strong_count() != 0);
+        contexts.push(Arc::downgrade(context));
     }
-    false
+
+    fn snapshot(&self) -> Vec<Arc<Mutex<FsContext>>> {
+        let mut contexts = self.0.lock_irqsave();
+        contexts.retain(|weak| weak.strong_count() != 0);
+        contexts.iter().filter_map(Weak::upgrade).collect()
+    }
 }
 
 scope_local::scope_local! {
@@ -146,47 +118,54 @@ pub struct ReadDirEntry {
 pub struct FsContext {
     #[cfg(feature = "vfs")]
     mnt_ns: Arc<MountNamespace>,
-    root_dir: Location,
-    current_dir: Location,
+    root_dir: PinnedLocation,
+    current_dir: PinnedLocation,
     /// The directory at which relative-path permission checks must stop.
     ///
     /// A context created for an `*at` call carries its directory fd here. This
     /// is deliberately separate from `root_dir`: the fd supplies a path-walk
     /// starting point, not a process root or a `..`-containment boundary.
-    permission_root: Option<Location>,
+    permission_root: Option<PinnedLocation>,
 }
 
 impl FsContext {
-    /// Publishes a shared context to mount-busy and pivot-root tracking.
+    /// Publishes a shared context for pivot-root updates.
     ///
     /// Every independently owned context, including an unshared replacement,
     /// must enter through this method. Clones of the returned Arc share the
     /// same registration; its weak entry expires after the last owner leaves.
     pub fn into_shared(self) -> Arc<Mutex<Self>> {
+        let pivot = self
+            .root_dir
+            .mountpoint()
+            .domain()
+            .extension::<PivotContexts>();
         let context = Arc::new(Mutex::new(self));
-        register_fs_context(&context);
+        pivot.register(&context);
         context
     }
 
     /// Creates a new context with `root_dir` as both root and current directory.
-    pub fn new(root_dir: Location) -> Self {
+    pub fn new(root_dir: Location) -> VfsResult<Self> {
+        root_dir.check_is_dir()?;
+        let root_dir = PinnedLocation::new(root_dir)?;
         #[cfg(feature = "vfs")]
         {
             let mnt_ns = MountNamespace::from_location(&root_dir);
-            Self::new_in_namespace(mnt_ns, root_dir)
+            Ok(Self::new_in_namespace(mnt_ns, root_dir))
         }
         #[cfg(not(feature = "vfs"))]
         {
-            Self {
+            Ok(Self {
                 root_dir: root_dir.clone(),
                 current_dir: root_dir,
                 permission_root: None,
-            }
+            })
         }
     }
 
     #[cfg(feature = "vfs")]
-    fn new_in_namespace(mnt_ns: Arc<MountNamespace>, root_dir: Location) -> Self {
+    fn new_in_namespace(mnt_ns: Arc<MountNamespace>, root_dir: PinnedLocation) -> Self {
         Self {
             root_dir: root_dir.clone(),
             current_dir: root_dir,
@@ -199,11 +178,6 @@ impl FsContext {
     #[cfg(feature = "vfs")]
     pub fn mount_namespace(&self) -> &Arc<MountNamespace> {
         &self.mnt_ns
-    }
-
-    #[cfg(feature = "vfs")]
-    fn mount_namespace_contains(&self, mountpoint: &Arc<Mountpoint>) -> bool {
-        self.mnt_ns.contains_mountpoint(mountpoint)
     }
 
     /// Returns a reference to the root directory.
@@ -219,7 +193,7 @@ impl FsContext {
     /// Changes the current working directory to `current_dir`.
     pub fn set_current_dir(&mut self, current_dir: Location) -> VfsResult<()> {
         current_dir.check_is_dir()?;
-        self.current_dir = current_dir;
+        self.current_dir = PinnedLocation::new(current_dir)?;
         Ok(())
     }
 
@@ -229,7 +203,7 @@ impl FsContext {
         current_dir.check_is_dir()?;
         Ok(Self {
             root_dir: self.root_dir.clone(),
-            current_dir,
+            current_dir: PinnedLocation::new(current_dir)?,
             permission_root: self.permission_root.clone(),
             #[cfg(feature = "vfs")]
             mnt_ns: self.mnt_ns.clone(),
@@ -239,14 +213,14 @@ impl FsContext {
     /// Returns a context whose relative paths and permission checks start at
     /// an already opened directory.
     pub fn with_dirfd(&self, dirfd: Location) -> VfsResult<Self> {
-        let mut context = self.with_current_dir(dirfd.clone())?;
-        context.permission_root = Some(dirfd);
+        let mut context = self.with_current_dir(dirfd)?;
+        context.permission_root = Some(context.current_dir.clone());
         Ok(context)
     }
 
     /// Returns the directory boundary used for relative-path permissions.
     pub fn permission_boundary(&self) -> Option<&Location> {
-        self.permission_root.as_ref()
+        self.permission_root.as_deref()
     }
 
     /// Rebind this context to a freshly cloned mount namespace.
@@ -263,15 +237,15 @@ impl FsContext {
         let current_path = self.current_dir.absolute_path()?;
         let permission_root_path = self
             .permission_root
-            .as_ref()
+            .as_deref()
             .map(Location::absolute_path)
             .transpose()?;
         let new_root_loc = new_ns.root_mount().root_location().resolve_mountpoint();
-        let resolver = Self::new_in_namespace(new_ns.clone(), new_root_loc);
-        let root_dir = resolver.resolve(root_path)?;
-        let current_dir = resolver.resolve(current_path)?;
+        let resolver = Self::new_in_namespace(new_ns.clone(), PinnedLocation::new(new_root_loc)?);
+        let root_dir = PinnedLocation::new(resolver.resolve(root_path)?)?;
+        let current_dir = PinnedLocation::new(resolver.resolve(current_path)?)?;
         let permission_root = permission_root_path
-            .map(|path| resolver.resolve(path))
+            .map(|path| PinnedLocation::new(resolver.resolve(path)?))
             .transpose()?;
         self.mnt_ns = new_ns;
         self.root_dir = root_dir;
@@ -400,7 +374,7 @@ impl FsContext {
             match component {
                 Component::CurDir => {}
                 Component::RootDir => match scope {
-                    LookupScope::ProcessRoot => directory = self.root_dir.clone(),
+                    LookupScope::ProcessRoot => directory = self.root_dir().clone(),
                     LookupScope::BeneathNoSymlinks => return Err(VfsError::CrossesDevices),
                 },
                 Component::ParentDir => {
@@ -408,8 +382,9 @@ impl FsContext {
                     match scope {
                         LookupScope::ProcessRoot => {
                             if !self.is_process_root(&directory) {
-                                directory =
-                                    directory.parent().unwrap_or_else(|| self.root_dir.clone());
+                                directory = directory
+                                    .parent()
+                                    .unwrap_or_else(|| self.root_dir().clone());
                             }
                         }
                         LookupScope::BeneathNoSymlinks => {
@@ -458,7 +433,7 @@ impl FsContext {
             components.next_back();
         }
         let dir = self.resolve_core(
-            self.current_dir.clone(),
+            self.current_dir().clone(),
             components,
             scope,
             follow_count,
@@ -874,7 +849,7 @@ impl FsContext {
         self.check_mutation_parent_with_boundary_and_search(
             directory,
             searched,
-            self.permission_root.as_ref(),
+            self.permission_root.as_deref(),
             credentials,
         )
     }
@@ -909,7 +884,7 @@ impl FsContext {
     ) -> VfsResult<()> {
         let (entry, searched) =
             self.resolve_no_follow_with_search_checked(path.as_ref(), |directory| {
-                self.check_search_path(directory, self.permission_root.as_ref(), credentials)
+                self.check_search_path(directory, self.permission_root.as_deref(), credentials)
             })?;
         if entry.ptr_eq(&self.root_dir) {
             return Err(VfsError::IsADirectory);
@@ -950,9 +925,9 @@ impl FsContext {
                 });
             }
             let (_, searched) = self.resolve_no_follow_with_search_checked(path, |directory| {
-                self.check_search_path(directory, self.permission_root.as_ref(), credentials)
+                self.check_search_path(directory, self.permission_root.as_deref(), credentials)
             })?;
-            self.check_search_trace(&searched, self.permission_root.as_ref(), credentials)?;
+            self.check_search_trace(&searched, self.permission_root.as_deref(), credentials)?;
             return Err(if last == "." {
                 VfsError::InvalidInput
             } else {
@@ -961,7 +936,7 @@ impl FsContext {
         }
 
         let (entry, searched) = self.resolve_no_follow_with_search_checked(path, |directory| {
-            self.check_search_path(directory, self.permission_root.as_ref(), credentials)
+            self.check_search_path(directory, self.permission_root.as_deref(), credentials)
         })?;
         if entry.ptr_eq(&self.root_dir) || entry.is_root_of_mount() {
             return Err(VfsError::ResourceBusy);
@@ -997,17 +972,20 @@ impl FsContext {
     ) -> VfsResult<()> {
         let (src_dir, src_name, src_searched) =
             self.resolve_parent_with_search_checked(from.as_ref(), |directory| {
-                self.check_search_path(directory, self.permission_root.as_ref(), credentials)
+                self.check_search_path(directory, self.permission_root.as_deref(), credentials)
             })?;
         let (dst_dir, dst_name, dst_searched) =
             self.resolve_parent_with_search_checked(to.as_ref(), |directory| {
-                self.check_search_path(directory, self.permission_root.as_ref(), credentials)
+                self.check_search_path(directory, self.permission_root.as_deref(), credentials)
             })?;
         self.rename_locations_with_boundaries_and_search(
             (&src_dir, &src_name),
             (&dst_dir, &dst_name),
             options,
-            (self.permission_root.as_ref(), self.permission_root.as_ref()),
+            (
+                self.permission_root.as_deref(),
+                self.permission_root.as_deref(),
+            ),
             (&src_searched, &dst_searched),
             credentials,
         )
@@ -1027,7 +1005,10 @@ impl FsContext {
             (src_dir, src_name),
             (dst_dir, dst_name),
             options,
-            (self.permission_root.as_ref(), self.permission_root.as_ref()),
+            (
+                self.permission_root.as_deref(),
+                self.permission_root.as_deref(),
+            ),
             credentials,
         )
     }
@@ -1135,7 +1116,7 @@ impl FsContext {
             return Err(VfsError::NotFound);
         }
         let (dir, name, searched) = self.resolve_parent_with_search_checked(path, |directory| {
-            self.check_search_path(directory, self.permission_root.as_ref(), credentials)
+            self.check_search_path(directory, self.permission_root.as_deref(), credentials)
         })?;
         match dir.lookup_no_follow(&name) {
             Ok(_) => return Err(VfsError::AlreadyExists),
@@ -1155,16 +1136,19 @@ impl FsContext {
     ) -> VfsResult<Location> {
         let (old, old_searched) =
             self.resolve_with_search_checked(old_path.as_ref(), |directory| {
-                self.check_search_path(directory, self.permission_root.as_ref(), credentials)
+                self.check_search_path(directory, self.permission_root.as_deref(), credentials)
             })?;
         let (new_dir, new_name, new_searched) =
             self.resolve_parent_with_search_checked(new_path.as_ref(), |directory| {
-                self.check_search_path(directory, self.permission_root.as_ref(), credentials)
+                self.check_search_path(directory, self.permission_root.as_deref(), credentials)
             })?;
         self.link_locations_with_boundaries_and_search(
             (&old, &old_searched),
             (&new_dir, &new_name, &new_searched),
-            (self.permission_root.as_ref(), self.permission_root.as_ref()),
+            (
+                self.permission_root.as_deref(),
+                self.permission_root.as_deref(),
+            ),
             credentials,
         )
     }
@@ -1180,7 +1164,10 @@ impl FsContext {
         self.link_locations_with_boundaries_and_search(
             (old, &[]),
             (new_dir, new_name, &[]),
-            (self.permission_root.as_ref(), self.permission_root.as_ref()),
+            (
+                self.permission_root.as_deref(),
+                self.permission_root.as_deref(),
+            ),
             credentials,
         )
     }
@@ -1263,7 +1250,7 @@ impl FsContext {
     ) -> VfsResult<Location> {
         let (dir, name, searched) =
             self.resolve_parent_with_search_checked(link_path.as_ref(), |directory| {
-                self.check_search_path(directory, self.permission_root.as_ref(), credentials)
+                self.check_search_path(directory, self.permission_root.as_deref(), credentials)
             })?;
         match dir.lookup_no_follow(&name) {
             Ok(_) => return Err(VfsError::AlreadyExists),
@@ -1286,7 +1273,7 @@ impl FsContext {
     ) -> VfsResult<Location> {
         let (dir, name, searched) =
             self.resolve_parent_with_search_checked(path.as_ref(), |directory| {
-                self.check_search_path(directory, self.permission_root.as_ref(), credentials)
+                self.check_search_path(directory, self.permission_root.as_deref(), credentials)
             })?;
         match dir.lookup_no_follow(&name) {
             Ok(_) => return Err(VfsError::AlreadyExists),
@@ -1313,19 +1300,23 @@ impl FsContext {
     /// invoke [`FsContext::propagate_pivot_root`] afterwards to update every
     /// other task whose root / cwd still points at the old root, mirroring
     /// Linux's `chroot_fs_refs()`.
-    pub fn pivot_root(&mut self, new_root: Location, put_old: Location) -> VfsResult<()> {
+    pub fn pivot_root(
+        &mut self,
+        new_root: Location,
+        put_old: Location,
+    ) -> VfsResult<PinnedLocation> {
         let old_root = self.root_dir.clone();
         let old_root_mp = self.root_dir.mountpoint().clone();
         let new_root_mp = new_root.mountpoint().clone();
+        let new_root_loc = PinnedLocation::new(new_root_mp.root_location())?;
         old_root_mp.pivot_mount(&new_root_mp, &put_old)?;
-        let new_root_loc = new_root_mp.root_location();
         self.root_dir = new_root_loc.clone();
         // Only replace cwd if it was pointing at the old root — mirrors
         // Linux's chroot_fs_refs / replace_path semantics.
         if old_root.ptr_eq(&self.current_dir) {
-            self.current_dir = new_root_loc;
+            self.current_dir = new_root_loc.clone();
         }
-        Ok(())
+        Ok(new_root_loc)
     }
 
     /// After a successful [`pivot_root`](Self::pivot_root), propagate the
@@ -1339,9 +1330,7 @@ impl FsContext {
     /// * `old_root` – the `Location` of the old root **before** the pivot
     ///   (obtained from `ctx.root_dir().clone()` before calling
     ///   [`pivot_root`](Self::pivot_root)).
-    /// * `new_root` – the `Location` of the new root **after** the pivot
-    ///   (obtained from `ctx.root_dir()` after calling
-    ///   [`pivot_root`](Self::pivot_root)).
+    /// * `new_root` – the pinned root returned by [`pivot_root`](Self::pivot_root).
     ///
     /// # Linux semantics
     ///
@@ -1357,21 +1346,12 @@ impl FsContext {
     pub fn propagate_pivot_root(
         #[cfg(feature = "vfs")] mount_namespace: &Arc<MountNamespace>,
         old_root: &Location,
-        new_root: &Location,
+        new_root: &PinnedLocation,
     ) {
-        // 1. Collect strong references while holding the registry lock, then
-        //    release it so we never nest two PI mutex guards.
-        let refs: Vec<Arc<Mutex<FsContext>>> = {
-            let mut registry = FS_REGISTRY.lock_irqsave();
-            // Keep cleanup allocation-free and avoid dropping the last context
-            // while the raw registry lock is held.
-            registry.retain(|weak| weak.strong_count() != 0);
-            registry.iter().filter_map(|weak| weak.upgrade()).collect()
-        };
-
-        // 2. Walk every live FsContext and apply the same logic as
-        //    Linux chroot_fs_refs().
-        for ctx_arc in refs {
+        let pivot = old_root.mountpoint().domain().extension::<PivotContexts>();
+        // Snapshot before locking contexts so dropping an owner never runs
+        // under the raw registry lock.
+        for ctx_arc in pivot.snapshot() {
             let mut ctx = ctx_arc.lock();
             #[cfg(feature = "vfs")]
             if !Arc::ptr_eq(ctx.mount_namespace(), mount_namespace) {
@@ -1464,5 +1444,38 @@ impl Iterator for ReadDir {
         }
 
         self.buf.pop_front().map(Ok)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axfs_ng_vfs::Mountpoint;
+
+    use super::*;
+    use crate::MemoryFs;
+
+    #[test]
+    fn private_contexts_keep_mounts_busy_until_root_and_cwd_are_released() {
+        let root = Mountpoint::new_root(&MemoryFs::new()).root_location();
+        let mut cwd = FsContext::new(root.clone()).unwrap();
+        let mount_dir = cwd
+            .create_dir(
+                "/mnt",
+                NodePermission::from_bits_truncate(0o755),
+                0,
+                0,
+                &MutationCredentials::root(),
+            )
+            .unwrap();
+        let mounted = mount_dir.mount(&MemoryFs::new()).unwrap().root_location();
+        let chroot = FsContext::new(mounted.clone()).unwrap();
+        assert_eq!(mounted.unmount(), Err(VfsError::ResourceBusy));
+
+        cwd.set_current_dir(mounted.clone()).unwrap();
+        drop(chroot);
+        assert_eq!(mounted.unmount(), Err(VfsError::ResourceBusy));
+
+        cwd.set_current_dir(root).unwrap();
+        mounted.unmount().unwrap();
     }
 }

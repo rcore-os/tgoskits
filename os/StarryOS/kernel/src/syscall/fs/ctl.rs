@@ -284,7 +284,7 @@ pub fn sys_chroot(current: &UserTaskRef, path: *const c_char) -> StarryResult<is
     if loc.node_type() != NodeType::Directory {
         return Err(StarryError::NotADirectory);
     }
-    *fs = FsContext::new(loc);
+    *fs = FsContext::new(loc)?;
     let root = fs.root_dir().absolute_path()?.to_string();
     let cwd = fs.current_dir().absolute_path()?.to_string();
     let proc_data = current.as_thread().proc_data.clone();

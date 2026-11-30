@@ -1,12 +1,13 @@
 use alloc::sync::Arc;
 use core::{
+    any::Any,
     fmt,
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use ax_sync::Mutex;
+use ax_sync::{Mutex, RawSpinLock};
 
-use crate::FilesystemRegistry;
+use crate::{FilesystemRegistry, TypeMap};
 
 /// Owns the identifiers and synchronization of one VFS instance.
 ///
@@ -14,6 +15,7 @@ use crate::FilesystemRegistry;
 /// namespaces under the same lock.
 pub struct VfsDomain {
     filesystem_types: FilesystemRegistry,
+    extensions: RawSpinLock<TypeMap>,
     /// Acquired before node-local locks for topology mutations.
     pub(crate) topology: Mutex<()>,
     topology_version: AtomicU64,
@@ -30,6 +32,7 @@ impl VfsDomain {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             filesystem_types: FilesystemRegistry::new(),
+            extensions: RawSpinLock::new(TypeMap::new()),
             topology: Mutex::new(()),
             topology_version: AtomicU64::new(1),
             next_filesystem_id: AtomicU64::new(1),
@@ -44,6 +47,14 @@ impl VfsDomain {
     /// Returns the filesystem type registry for this domain.
     pub fn filesystem_types(&self) -> &FilesystemRegistry {
         &self.filesystem_types
+    }
+
+    /// Returns caller-owned state scoped to this VFS domain. Initialization
+    /// runs under the extension lock, so it must not block.
+    pub fn extension<T: Any + Default + Send + Sync>(&self) -> Arc<T> {
+        self.extensions
+            .lock_irqsave()
+            .get_or_insert_with(T::default)
     }
 
     pub(crate) fn topology_changed(&self) {

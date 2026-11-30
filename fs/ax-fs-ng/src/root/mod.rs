@@ -335,15 +335,18 @@ impl PreparedRoot {
             // Preserve the complete tree that resource installation validated,
             // including mounts on other partitions and their open filesystem owners.
             let mount = mount_dir.bind_mount(self.context.root_dir(), true)?;
-            new_root = mount.root_location();
+            let candidate = mount.root_location();
             #[cfg(feature = "vfs")]
             {
                 namespace = context_guard.mount_namespace().clone();
             }
-            if let Err(error) = context_guard.pivot_root(new_root.clone(), new_root.clone()) {
-                new_root.detach_mount()?;
-                return Err(error);
-            }
+            new_root = match context_guard.pivot_root(candidate.clone(), candidate.clone()) {
+                Ok(root) => root,
+                Err(error) => {
+                    candidate.detach_mount()?;
+                    return Err(error);
+                }
+            };
         }
         crate::highlevel::FsContext::propagate_pivot_root(
             #[cfg(feature = "vfs")]
@@ -542,7 +545,7 @@ fn prepare_root(
     let context = crate::highlevel::FsContext::new(
         axfs_ng_vfs::Mountpoint::new_root_with_device_source(&filesystem, root_device, &source)
             .root_location(),
-    );
+    )?;
     if action == RootAction::MountReadOnly {
         context.root_dir().mountpoint().set_readonly(true);
     }
@@ -665,7 +668,8 @@ fn should_use_memory_root(
 /// any startup or userspace entry.
 fn memory_contains_only_kernel_map(memory: &axfs_ng_vfs::Filesystem) -> bool {
     let root = axfs_ng_vfs::Mountpoint::new_root(memory).root_location();
-    let context = crate::highlevel::FsContext::new(root);
+    let context =
+        crate::highlevel::FsContext::new(root).expect("unpublished memory root must be live");
     let has_map = context.resolve("/symbols/kernel.axbt").is_ok()
         || context.resolve("/boot/symbols/kernel.axbt").is_ok();
     if !has_map {
@@ -684,7 +688,8 @@ fn memory_init_accessible(memory: &axfs_ng_vfs::Filesystem, path: &str) -> bool 
         return false;
     }
     let root = axfs_ng_vfs::Mountpoint::new_root(memory).root_location();
-    let context = crate::highlevel::FsContext::new(root);
+    let context =
+        crate::highlevel::FsContext::new(root).expect("unpublished memory root must be live");
     context.resolve(path).is_ok()
 }
 
@@ -1739,7 +1744,8 @@ mod tests {
             let fs = crate::MemoryFs::new_ramfs();
             let context = crate::highlevel::FsContext::new(
                 axfs_ng_vfs::Mountpoint::new_root(&fs).root_location(),
-            );
+            )
+            .unwrap();
             context
                 .create_node(
                     "/init",
@@ -1766,7 +1772,8 @@ mod tests {
             let map_fs = crate::MemoryFs::new_ramfs();
             let map_context = crate::highlevel::FsContext::new(
                 axfs_ng_vfs::Mountpoint::new_root(&map_fs).root_location(),
-            );
+            )
+            .unwrap();
             map_context
                 .create_node(
                     "/symbols",

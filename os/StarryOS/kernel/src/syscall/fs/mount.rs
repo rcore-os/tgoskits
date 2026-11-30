@@ -1,7 +1,6 @@
 use alloc::{borrow::Cow, boxed::Box, string::String, sync::Arc};
 use core::ffi::{c_char, c_void};
 
-use ax_fs_ng::vfs::is_mount_busy as fs_is_mount_busy;
 use axfs_ng_vfs::{
     AtimePolicy, Filesystem, Location, MountConfigContext, MountFlags, MountOptions,
     MountParameter, MountRequest, Mountpoint,
@@ -655,9 +654,6 @@ pub fn sys_umount2(
     let plan = target
         .mountpoint()
         .plan_unmount(axfs_ng_vfs::UnmountKind::Normal)?;
-    if plan.targets().any(fs_is_mount_busy) {
-        return Err(StarryError::from(Errno::EBUSY));
-    }
 
     plan.check_admission().map_err(axfs_ng_vfs::VfsError::from)?;
 
@@ -665,9 +661,6 @@ pub fn sys_umount2(
     // unrelated filesystem's busy mapping must not reject this unmount.
     ax_fs_ng::file::sync_filesystem_cached_files(target.filesystem())?;
 
-    if plan.targets().any(fs_is_mount_busy) {
-        return Err(StarryError::from(Errno::EBUSY));
-    }
     target.commit_unmount(plan)?;
     crate::file::notify_mount_namespace_changed(&mount_namespace);
 
@@ -731,9 +724,7 @@ pub fn sys_pivot_root(
     let mount_namespace = ctx.mount_namespace().clone();
 
     // Perform pivot: swap the root mount (updates this task's FsContext).
-    ctx.pivot_root(new_root_loc, put_old_loc)?;
-
-    let new_root_loc = ctx.root_dir().clone();
+    let new_root_loc = ctx.pivot_root(new_root_loc, put_old_loc)?;
     drop(ctx); // Release this task's lock before touching others.
 
     // Propagate root / cwd to all other tasks whose root_dir or current_dir

@@ -282,7 +282,8 @@ pub struct Mountpoint {
 }
 
 impl Mountpoint {
-    fn domain(&self) -> &Arc<VfsDomain> {
+    /// Returns the domain responsible for this mount and its topology.
+    pub fn domain(&self) -> &Arc<VfsDomain> {
         &self.filesystem_state.domain
     }
 

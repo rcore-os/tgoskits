@@ -60,7 +60,7 @@ struct Entry<'a> {
 pub fn unpack_sources(sources: &[&[u8]]) -> Result<(Filesystem, UnpackReport), InitramfsError> {
     let fs = MemoryFs::new_ramfs();
     let root = Mountpoint::new_root(&fs).root_location();
-    let context = FsContext::new(root);
+    let context = FsContext::new(root)?;
     let mut report = UnpackReport::default();
     for source in sources.iter().copied().filter(|source| !source.is_empty()) {
         unpack_stream(source, &context, &mut report, false)?;
@@ -587,7 +587,7 @@ mod tests {
                     entries: 15
                 }
             );
-            let context = FsContext::new(Mountpoint::new_root(&fs).root_location());
+            let context = FsContext::new(Mountpoint::new_root(&fs).root_location()).unwrap();
             let init = context.metadata("/bin/init").unwrap();
             let copy = context.metadata("/bin/init-copy").unwrap();
             assert_eq!(init.inode, copy.inode);
