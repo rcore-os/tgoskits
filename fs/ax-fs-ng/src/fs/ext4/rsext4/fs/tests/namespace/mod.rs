@@ -2,7 +2,9 @@
 
 use core::cell::RefCell;
 
-use axfs_ng_vfs::{DirNodeOps, NodeOps, NodePermission, NodeType, RenameOptions};
+use axfs_ng_vfs::{
+    DirNodeOps, NodeOps, NodePermission, NodeType, RenameOptions, path::ValidatedName,
+};
 
 use super::*;
 
@@ -35,7 +37,12 @@ fn namespace_staging_releases_lookup_before_real_flush() {
 
         probe.finish();
         assert_eq!(created.node_type(), kind);
-        assert_eq!(root.lookup("created").unwrap().inode(), created.inode());
+        assert_eq!(
+            root.lookup(ValidatedName::parse("created").unwrap())
+                .unwrap()
+                .inode(),
+            created.inode()
+        );
         assert_admission_released(&filesystem);
     }
 }
@@ -62,12 +69,16 @@ fn real_checkpoint_pressure_retries_without_holding_namespace_rights() {
         )
         .unwrap_err();
     assert!(pressure.requires_journal_progress());
-    assert_eq!(root.lookup("pressure").unwrap_err(), VfsError::NotFound);
+    assert_eq!(
+        root.lookup(ValidatedName::parse("pressure").unwrap())
+            .unwrap_err(),
+        VfsError::NotFound
+    );
     assert!(!filesystem.lock().staging);
     let lookup = root.clone();
     let probe = watch_flush(move || {
         lookup
-            .lookup("witness")
+            .lookup(ValidatedName::parse("witness").unwrap())
             .expect("checkpoint pressure retained namespace exclusion");
         Ok(())
     });
@@ -75,7 +86,12 @@ fn real_checkpoint_pressure_retries_without_holding_namespace_rights() {
     let created = create_file(&root, "pressure");
 
     probe.finish();
-    assert_eq!(root.lookup("pressure").unwrap().inode(), created.inode());
+    assert_eq!(
+        root.lookup(ValidatedName::parse("pressure").unwrap())
+            .unwrap()
+            .inode(),
+        created.inode()
+    );
     assert!(!filesystem.lock().ext4.writeback_checkpoint_pending());
     assert_admission_released(&filesystem);
 }
@@ -83,7 +99,9 @@ fn real_checkpoint_pressure_retries_without_holding_namespace_rights() {
 #[test]
 fn symlink_and_hardlink_staging_release_namespace_rights() {
     let (filesystem, root) = fixture();
-    let witness = root.lookup("witness").unwrap();
+    let witness = root
+        .lookup(ValidatedName::parse("witness").unwrap())
+        .unwrap();
     let probe = lookup_during_staging(&filesystem, &root);
     let symlink = root
         .create_symlink("symbolic", "witness", NodePermission::default(), 0, 0)
@@ -111,7 +129,11 @@ fn unlink_and_rmdir_staging_release_both_namespace_scopes() {
         root.unlink("victim", kind == NodeType::Directory).unwrap();
 
         probe.finish();
-        assert_eq!(root.lookup("victim").unwrap_err(), VfsError::NotFound);
+        assert_eq!(
+            root.lookup(ValidatedName::parse("victim").unwrap())
+                .unwrap_err(),
+            VfsError::NotFound
+        );
         assert_eq!(victim.metadata().unwrap().nlink, 0);
         let number = InodeNumber::new(victim.inode().try_into().unwrap()).unwrap();
         assert!(filesystem.lock().lifetimes.zero_link.contains(&number));
@@ -134,12 +156,26 @@ fn rename_replace_and_exchange_retain_current_successful_inodes() {
             .unwrap();
 
         probe.finish();
-        assert_eq!(root.lookup("target").unwrap().inode(), source.inode());
+        assert_eq!(
+            root.lookup(ValidatedName::parse("target").unwrap())
+                .unwrap()
+                .inode(),
+            source.inode()
+        );
         if options.exchange() {
-            assert_eq!(root.lookup("source").unwrap().inode(), target.inode());
+            assert_eq!(
+                root.lookup(ValidatedName::parse("source").unwrap())
+                    .unwrap()
+                    .inode(),
+                target.inode()
+            );
             assert_eq!(target.metadata().unwrap().nlink, 1);
         } else {
-            assert_eq!(root.lookup("source").unwrap_err(), VfsError::NotFound);
+            assert_eq!(
+                root.lookup(ValidatedName::parse("source").unwrap())
+                    .unwrap_err(),
+                VfsError::NotFound
+            );
             assert_eq!(target.metadata().unwrap().nlink, 0);
         }
         assert_admission_released(&filesystem);
@@ -152,7 +188,9 @@ fn failed_pressure_flush_returns_io_without_publishing_a_child() {
     filesystem.lock().staging = true;
     let lookup = root.clone();
     let probe = watch_flush(move || {
-        lookup.lookup("witness").unwrap();
+        lookup
+            .lookup(ValidatedName::parse("witness").unwrap())
+            .unwrap();
         Err(BlockError::Io)
     });
 
@@ -224,7 +262,7 @@ fn lookup_during_staging(filesystem: &Arc<Ext4Filesystem>, root: &Arc<Inode>) ->
             filesystem.inner.try_lock().is_some(),
             "flush retained mount state"
         );
-        root.lookup("witness")
+        root.lookup(ValidatedName::parse("witness").unwrap())
             .expect("namespace lookup blocked while journal I/O progresses");
         Ok(())
     })

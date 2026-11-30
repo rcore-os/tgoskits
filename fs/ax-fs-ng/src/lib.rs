@@ -16,7 +16,10 @@ extern crate ax_runtime;
 #[macro_use]
 extern crate log;
 
-use axfs_ng_vfs::Location;
+use alloc::sync::Arc;
+
+use ax_lazyinit::OnceLock;
+use axfs_ng_vfs::{Location, VfsDomain};
 pub use axfs_ng_vfs::{VfsError, VfsResult};
 
 pub mod api;
@@ -79,6 +82,12 @@ fn finish_filesystem_init(fs: axfs_ng_vfs::Filesystem, source: &str) -> Location
     register_mounted_filesystem(fs);
     highlevel::ROOT_FS_CONTEXT.call_once(|| highlevel::FsContext::new(root.clone()).into_shared());
     root
+}
+
+/// Returns the VFS domain shared by filesystems assembled by this runtime.
+pub fn filesystem_domain() -> &'static Arc<VfsDomain> {
+    static DOMAIN: OnceLock<Arc<VfsDomain>> = OnceLock::new();
+    DOMAIN.call_once(VfsDomain::new)
 }
 
 pub fn shutdown_filesystems() -> axfs_ng_vfs::VfsResult {

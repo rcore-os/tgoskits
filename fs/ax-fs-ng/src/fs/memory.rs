@@ -192,7 +192,10 @@ impl MemoryFs {
             Reference::root(),
         );
         *handle.root.lock_irqsave() = Some(root.downgrade());
-        (Filesystem::new(handle.clone()), handle)
+        (
+            Filesystem::new(crate::filesystem_domain(), handle.clone()),
+            handle,
+        )
     }
 
     fn get(&self, ino: u64) -> Arc<Inode> {

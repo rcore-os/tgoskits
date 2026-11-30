@@ -1,5 +1,5 @@
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use inherit_methods_macro::inherit_methods;
 
@@ -76,26 +76,27 @@ pub trait FilesystemOps: Send + Sync {
     }
 }
 
-/// Stable identity shared by every mount of one filesystem instance.
+/// Stable identity shared by every mount of one filesystem instance within its domain.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct FilesystemId(u64);
-
-static NEXT_FILESYSTEM_ID: AtomicU64 = AtomicU64::new(1);
 
 /// VFS superblock flags shared by every mount of a filesystem instance.
 #[derive(Debug)]
 pub(crate) struct FilesystemMountState {
     pub(crate) id: FilesystemId,
+    pub(crate) domain: Arc<crate::VfsDomain>,
     readonly: AtomicBool,
 }
 
 impl FilesystemMountState {
-    pub(crate) fn new(readonly: bool) -> Self {
-        let id = NEXT_FILESYSTEM_ID
+    pub(crate) fn new(domain: &Arc<crate::VfsDomain>, readonly: bool) -> Self {
+        let id = domain
+            .next_filesystem_id
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .expect("filesystem identity space exhausted");
         Self {
             id: FilesystemId(id),
+            domain: domain.clone(),
             readonly: AtomicBool::new(readonly),
         }
     }
@@ -157,8 +158,8 @@ impl Filesystem {
 
 impl Filesystem {
     /// Creates a filesystem instance. Clone this handle to share its mounts.
-    pub fn new(ops: Arc<dyn FilesystemOps>) -> Self {
-        let mount_state = Arc::new(FilesystemMountState::new(ops.is_readonly()));
+    pub fn new(domain: &Arc<crate::VfsDomain>, ops: Arc<dyn FilesystemOps>) -> Self {
+        let mount_state = Arc::new(FilesystemMountState::new(domain, ops.is_readonly()));
         Self { ops, mount_state }
     }
 

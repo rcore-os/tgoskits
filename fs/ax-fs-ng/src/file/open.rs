@@ -646,7 +646,7 @@ mod tests {
     }
 
     fn test_location(metadata: Metadata) -> Location {
-        let filesystem = Filesystem::new(Arc::new(TestFilesystem));
+        let filesystem = Filesystem::new(crate::filesystem_domain(), Arc::new(TestFilesystem));
         Location::new(Mountpoint::new_root(&filesystem), test_entry(metadata))
     }
 

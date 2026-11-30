@@ -326,7 +326,7 @@ impl Ext4Filesystem {
                 Err(cleanup_error) => Err(cleanup_error),
             };
         }
-        Ok(Filesystem::new(fs))
+        Ok(Filesystem::new(crate::filesystem_domain(), fs))
     }
 
     /// Locks the shared rsext4 state.

@@ -174,7 +174,9 @@ impl Mountpoint {
         *self.propagation.lock() = PropagationType::Shared;
         if self.peer_group_id.load(Ordering::Acquire) == 0 {
             self.peer_group_id.store(
-                PEER_GROUP_COUNTER.fetch_add(1, Ordering::Relaxed),
+                self.domain()
+                    .next_peer_group
+                    .fetch_add(1, Ordering::Relaxed),
                 Ordering::Release,
             );
         }
@@ -224,13 +226,13 @@ impl Mountpoint {
     }
 
     fn set_propagation(self: &Arc<Self>, propagation: PropagationType, recursive: bool) {
-        let _topology = MOUNT_TOPOLOGY_MUTATION.lock();
+        let _topology = self.domain().topology.lock();
         if recursive {
             self.set_propagation_recursive_locked(propagation);
         } else {
             self.set_propagation_locked(propagation);
         }
-        MOUNT_TOPOLOGY_VERSION.fetch_add(1, Ordering::AcqRel);
+        self.domain().topology_changed();
     }
 
     pub fn set_shared(self: &Arc<Self>) {
@@ -283,10 +285,12 @@ impl Mountpoint {
         }
     }
 
-    pub fn join_shared_group(self: &Arc<Self>, source: &Arc<Self>) {
-        let _topology = MOUNT_TOPOLOGY_MUTATION.lock();
+    pub fn join_shared_group(self: &Arc<Self>, source: &Arc<Self>) -> VfsResult<()> {
+        self.check_domain(source)?;
+        let _topology = self.domain().topology.lock();
         self.join_shared_group_locked(source);
-        MOUNT_TOPOLOGY_VERSION.fetch_add(1, Ordering::AcqRel);
+        self.domain().topology_changed();
+        Ok(())
     }
 
     fn attach_child(parent: &Arc<Self>, location: Location, child: &Arc<Self>) -> VfsResult<()> {

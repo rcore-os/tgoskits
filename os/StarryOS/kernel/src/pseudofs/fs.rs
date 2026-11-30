@@ -54,7 +54,7 @@ impl SimpleFs {
             |this| DirNode::new(root(this)),
             Reference::root(),
         ));
-        Filesystem::new(fs)
+        Filesystem::new(ax_fs_ng::filesystem_domain(), fs)
     }
 
     fn set_root(&self, root: DirEntry) {

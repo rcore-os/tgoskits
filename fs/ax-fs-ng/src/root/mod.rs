@@ -2547,7 +2547,7 @@ mod tests {
 
     #[test]
     fn readonly_root_uses_transient_mountpoint_for_missing_auto_mount_dir() {
-        let root_fs = Filesystem::new(ReadonlyFs::new(None));
+        let root_fs = Filesystem::new(crate::filesystem_domain(), ReadonlyFs::new(None));
         let root = axfs_ng_vfs::Mountpoint::new_root(&root_fs).root_location();
 
         assert_eq!(
@@ -2570,7 +2570,10 @@ mod tests {
 
     #[test]
     fn readonly_root_shadows_bad_mountpoint_type_for_auto_mount_dir() {
-        let root_fs = Filesystem::new(ReadonlyFs::new(Some(NodeType::RegularFile)));
+        let root_fs = Filesystem::new(
+            crate::filesystem_domain(),
+            ReadonlyFs::new(Some(NodeType::RegularFile)),
+        );
         let root = axfs_ng_vfs::Mountpoint::new_root(&root_fs).root_location();
 
         assert_eq!(
@@ -2613,14 +2616,14 @@ mod tests {
             let _unrelated_busy = crate::file::BusyDirtyCachedFile::new();
 
             let shutdown_log = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let root_fs = Filesystem::new(ReadonlyFs::new_with_shutdown_log(
-                "root",
-                shutdown_log.clone(),
-            ));
-            let additional_fs = Filesystem::new(ReadonlyFs::new_with_shutdown_log(
-                "additional",
-                shutdown_log.clone(),
-            ));
+            let root_fs = Filesystem::new(
+                crate::filesystem_domain(),
+                ReadonlyFs::new_with_shutdown_log("root", shutdown_log.clone()),
+            );
+            let additional_fs = Filesystem::new(
+                crate::filesystem_domain(),
+                ReadonlyFs::new_with_shutdown_log("additional", shutdown_log.clone()),
+            );
 
             let _registry_guard = MountedRegistryGuard;
             let root = crate::finish_filesystem_init(root_fs, "test-root");

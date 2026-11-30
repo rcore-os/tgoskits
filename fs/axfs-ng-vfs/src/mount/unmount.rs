@@ -32,6 +32,7 @@ struct UnmountTarget {
 
 #[derive(Debug)]
 pub struct UnmountPlan {
+    domain: Arc<VfsDomain>,
     kind: UnmountKind,
     topology_version: u64,
     targets: Vec<UnmountTarget>,
@@ -64,7 +65,7 @@ impl UnmountPlan {
     }
 
     fn revalidate_locked(&self) -> Result<(), UnmountCommitError> {
-        if MOUNT_TOPOLOGY_VERSION.load(Ordering::Acquire) != self.topology_version {
+        if self.domain.topology_version() != self.topology_version {
             return Err(UnmountCommitError::TopologyChanged);
         }
         self.revalidate_targets_locked()
@@ -117,13 +118,13 @@ impl UnmountPlan {
                 retired.push(guard);
             }
         }
-        MOUNT_TOPOLOGY_VERSION.fetch_add(1, Ordering::AcqRel);
+        self.domain.topology_changed();
         Ok(retired)
     }
 
     pub fn commit(self) -> Result<(), UnmountCommitError> {
         let retired = {
-            let _topology = MOUNT_TOPOLOGY_MUTATION.lock();
+            let _topology = self.domain.topology.lock();
             self.commit_locked()?
         };
         drop(retired);
@@ -143,9 +144,9 @@ impl Mountpoint {
             return Err(VfsError::InvalidInput);
         }
         let retired = {
-            let _topology = MOUNT_TOPOLOGY_MUTATION.lock();
+            let _topology = self.domain().topology.lock();
             plan.revalidate_targets_locked()?;
-            if MOUNT_TOPOLOGY_VERSION.load(Ordering::Acquire) != plan.topology_version {
+            if self.domain().topology_version() != plan.topology_version {
                 let current_plan = self.plan_unmount_locked(UnmountKind::Normal)?;
                 // A changed propagation set has not passed the caller's busy
                 // checks and cannot join (or leave) this admitted transaction.
@@ -160,7 +161,7 @@ impl Mountpoint {
     }
 
     pub fn plan_unmount(self: &Arc<Self>, kind: UnmountKind) -> VfsResult<UnmountPlan> {
-        let _topology = MOUNT_TOPOLOGY_MUTATION.lock();
+        let _topology = self.domain().topology.lock();
         self.plan_unmount_locked(kind)
     }
 
@@ -193,8 +194,9 @@ impl Mountpoint {
             });
         }
         let plan = UnmountPlan {
+            domain: self.domain().clone(),
             kind,
-            topology_version: MOUNT_TOPOLOGY_VERSION.load(Ordering::Acquire),
+            topology_version: self.domain().topology_version(),
             targets,
         };
         if kind == UnmountKind::Normal && (plan.has_children() || plan.has_active_uses()) {
@@ -265,7 +267,7 @@ impl Mountpoint {
         let plan;
         let retired;
         {
-            let _topology = MOUNT_TOPOLOGY_MUTATION.lock();
+            let _topology = self.domain().topology.lock();
             plan = self.plan_unmount_locked(UnmountKind::Detach)?;
             retired = plan.commit_current_locked()?;
         }

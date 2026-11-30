@@ -6,6 +6,7 @@ mod host_sync;
 #[cfg(test)]
 extern crate std;
 
+mod domain;
 mod fs;
 mod mount;
 mod node;
@@ -14,6 +15,7 @@ mod types;
 mod write_admission;
 mod writeback_policy;
 
+pub use domain::VfsDomain;
 pub use fs::*;
 pub use mount::*;
 pub use node::*;

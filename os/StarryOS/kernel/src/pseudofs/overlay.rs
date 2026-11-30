@@ -79,7 +79,7 @@ pub fn new_overlayfs(options: OverlayOptions) -> VfsResult<Filesystem> {
         None,
     );
     *fs.root.lock_irqsave() = Some(root);
-    Ok(Filesystem::new(fs))
+    Ok(Filesystem::new(ax_fs_ng::filesystem_domain(), fs))
 }
 
 /// Return the real entry currently backing an overlay location.

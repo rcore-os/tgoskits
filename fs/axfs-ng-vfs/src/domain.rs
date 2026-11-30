@@ -1,0 +1,54 @@
+use alloc::sync::Arc;
+use core::{
+    fmt,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use ax_sync::Mutex;
+
+/// Owns the identifiers and synchronization of one VFS instance.
+///
+/// Namespace clones share the domain so mount propagation can update related
+/// namespaces under the same lock.
+pub struct VfsDomain {
+    /// Acquired before node-local locks for topology mutations.
+    pub(crate) topology: Mutex<()>,
+    topology_version: AtomicU64,
+    pub(crate) next_filesystem_id: AtomicU64,
+    pub(crate) next_mount_id: AtomicU64,
+    pub(crate) next_device_number: AtomicU64,
+    pub(crate) next_peer_group: AtomicU64,
+    pub(crate) next_synthetic_inode: AtomicU64,
+}
+
+impl VfsDomain {
+    /// Allocates an independent VFS domain.
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            topology: Mutex::new(()),
+            topology_version: AtomicU64::new(1),
+            next_filesystem_id: AtomicU64::new(1),
+            next_mount_id: AtomicU64::new(1),
+            next_device_number: AtomicU64::new(1),
+            next_peer_group: AtomicU64::new(1),
+            next_synthetic_inode: AtomicU64::new(1_u64 << 63),
+        })
+    }
+
+    pub(crate) fn topology_changed(&self) {
+        self.topology_version.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn topology_version(&self) -> u64 {
+        self.topology_version.load(Ordering::Acquire)
+    }
+}
+
+impl fmt::Debug for VfsDomain {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("VfsDomain")
+            .field("topology_version", &self.topology_version())
+            .finish_non_exhaustive()
+    }
+}

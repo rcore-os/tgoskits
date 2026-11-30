@@ -67,7 +67,7 @@ impl FatFilesystem {
             root_dir: Mutex::new(None),
             permissions,
         });
-        Ok(Filesystem::new(result))
+        Ok(Filesystem::new(crate::filesystem_domain(), result))
     }
 }
 

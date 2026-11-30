@@ -380,7 +380,10 @@ fn reopen_cached_file(backing: Arc<CacheTestFile>) -> CachedFile {
         NodeType::RegularFile,
         Reference::root(),
     );
-    let filesystem = Filesystem::new(Arc::new(CacheTestFilesystem { name: "cache-test" }));
+    let filesystem = Filesystem::new(
+        crate::filesystem_domain(),
+        Arc::new(CacheTestFilesystem { name: "cache-test" }),
+    );
     let mountpoint = Mountpoint::new_root(&filesystem);
     CachedFile::get_or_create(Location::new(mountpoint, entry)).unwrap()
 }
@@ -1337,7 +1340,10 @@ fn retirement_waits_for_periodic_writeback_before_registry_removal() {
             NodeType::RegularFile,
             Reference::root(),
         );
-        let filesystem = Filesystem::new(Arc::new(CacheTestFilesystem { name: "ext4" }));
+        let filesystem = Filesystem::new(
+            crate::filesystem_domain(),
+            Arc::new(CacheTestFilesystem { name: "ext4" }),
+        );
         let mountpoint = Mountpoint::new_root(&filesystem);
         let cached = CachedFile::get_or_create(Location::new(mountpoint, entry)).unwrap();
         let initial_data: &[u8] = &[0x81; 64];
@@ -1405,7 +1411,10 @@ fn failed_retirement_keeps_dirty_file_registered_for_retry() {
             NodeType::RegularFile,
             Reference::root(),
         );
-        let filesystem = Filesystem::new(Arc::new(CacheTestFilesystem { name: "ext4" }));
+        let filesystem = Filesystem::new(
+            crate::filesystem_domain(),
+            Arc::new(CacheTestFilesystem { name: "ext4" }),
+        );
         let mountpoint = Mountpoint::new_root(&filesystem);
         let cached = CachedFile::get_or_create(Location::new(mountpoint, entry)).unwrap();
         let data: &[u8] = &[0x91; 64];

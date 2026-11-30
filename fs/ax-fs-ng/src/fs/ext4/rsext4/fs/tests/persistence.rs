@@ -108,7 +108,11 @@ fn mount_background(
         filesystem.self_ref = weak.clone();
         filesystem
     });
-    let root = Mountpoint::new_root(&Filesystem::new(filesystem.clone())).root_location();
+    let root = Mountpoint::new_root(&Filesystem::new(
+        crate::filesystem_domain(),
+        filesystem.clone(),
+    ))
+    .root_location();
     (filesystem, root)
 }
 

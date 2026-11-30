@@ -515,10 +515,13 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         reset_drop_metadata_update_attempts();
         let metadata_updates = Arc::new(AtomicUsize::new(0));
-        let filesystem = Filesystem::new(Arc::new(TestFilesystem {
-            name: "readonly-file-drop-test",
-            readonly: true,
-        }));
+        let filesystem = Filesystem::new(
+            crate::filesystem_domain(),
+            Arc::new(TestFilesystem {
+                name: "readonly-file-drop-test",
+                readonly: true,
+            }),
+        );
         let mountpoint = Mountpoint::new_root(&filesystem);
         let location = Location::new(
             mountpoint,
@@ -544,10 +547,13 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         reset_drop_metadata_update_attempts();
         let metadata_updates = Arc::new(AtomicUsize::new(0));
-        let filesystem = Filesystem::new(Arc::new(TestFilesystem {
-            name: "writable-file-drop-test",
-            readonly: false,
-        }));
+        let filesystem = Filesystem::new(
+            crate::filesystem_domain(),
+            Arc::new(TestFilesystem {
+                name: "writable-file-drop-test",
+                readonly: false,
+            }),
+        );
         let mountpoint = Mountpoint::new_root(&filesystem);
         let location = Location::new(
             mountpoint,
@@ -568,10 +574,13 @@ mod tests {
 
     #[test]
     fn direct_read_preserves_progress_before_a_later_error() {
-        let filesystem = Filesystem::new(Arc::new(TestFilesystem {
-            name: "direct-read-progress-test",
-            readonly: true,
-        }));
+        let filesystem = Filesystem::new(
+            crate::filesystem_domain(),
+            Arc::new(TestFilesystem {
+                name: "direct-read-progress-test",
+                readonly: true,
+            }),
+        );
         let mut node =
             MetadataTrackingTestFile::new(&READONLY_TEST_FILESYSTEM, Arc::new(AtomicUsize::new(0)));
         node.read_record_size = Some(32);

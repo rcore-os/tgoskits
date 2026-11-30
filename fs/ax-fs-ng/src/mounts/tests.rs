@@ -16,9 +16,9 @@ fn shutdown_retains_failures_in_mount_order_and_retries_only_those() {
     first.fail.store(true, Ordering::Release);
     last.fail.store(true, Ordering::Release);
     registry.filesystems.lock().extend([
-        Filesystem::new(first.clone()),
-        Filesystem::new(middle.clone()),
-        Filesystem::new(last.clone()),
+        Filesystem::new(crate::filesystem_domain(), first.clone()),
+        Filesystem::new(crate::filesystem_domain(), middle.clone()),
+        Filesystem::new(crate::filesystem_domain(), last.clone()),
     ]);
     let middle_lifetime = Arc::downgrade(&middle);
     let first_lifetime = Arc::downgrade(&first);
@@ -64,8 +64,12 @@ fn shutdown_preserves_mounts_registered_by_an_unlocked_callback() {
     let original = test_filesystem("original", &registry, &calls);
     let added = test_filesystem("added", &registry, &calls);
     original.fail.store(true, Ordering::Release);
-    *original.register_on_shutdown.lock().unwrap() = Some(Filesystem::new(added));
-    registry.filesystems.lock().push(Filesystem::new(original));
+    *original.register_on_shutdown.lock().unwrap() =
+        Some(Filesystem::new(crate::filesystem_domain(), added));
+    registry
+        .filesystems
+        .lock()
+        .push(Filesystem::new(crate::filesystem_domain(), original));
 
     assert_eq!(shutdown_registry(&registry), Err(VfsError::Io));
     let retained: Vec<_> = registry

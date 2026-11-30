@@ -19,7 +19,11 @@ fn create_retry_preserves_a_name_created_during_commit() {
 
     probe.finish();
     assert_eq!(
-        root.lookup("contested").unwrap().metadata().unwrap().nlink,
+        root.lookup(ValidatedName::parse("contested").unwrap())
+            .unwrap()
+            .metadata()
+            .unwrap()
+            .nlink,
         1
     );
     assert_admission_released(&filesystem);
@@ -53,10 +57,16 @@ fn removed_retained_parent_cannot_publish_a_child_after_pressure() {
     probe.finish();
     assert_eq!(parent.metadata().unwrap().nlink, 0);
     assert_eq!(
-        parent.lookup("unreachable").unwrap_err(),
+        parent
+            .lookup(ValidatedName::parse("unreachable").unwrap())
+            .unwrap_err(),
         VfsError::NotFound
     );
-    assert_eq!(root.lookup("parent").unwrap_err(), VfsError::NotFound);
+    assert_eq!(
+        root.lookup(ValidatedName::parse("parent").unwrap())
+            .unwrap_err(),
+        VfsError::NotFound
+    );
     assert_admission_released(&filesystem);
 }
 
@@ -89,9 +99,23 @@ fn rename_retry_re_resolves_a_replaced_source_name() {
     .unwrap();
 
     probe.finish();
-    assert_eq!(root.lookup("target").unwrap().inode(), replacement.inode());
-    assert_eq!(root.lookup("saved").unwrap().inode(), original.inode());
-    assert_eq!(root.lookup("source").unwrap_err(), VfsError::NotFound);
+    assert_eq!(
+        root.lookup(ValidatedName::parse("target").unwrap())
+            .unwrap()
+            .inode(),
+        replacement.inode()
+    );
+    assert_eq!(
+        root.lookup(ValidatedName::parse("saved").unwrap())
+            .unwrap()
+            .inode(),
+        original.inode()
+    );
+    assert_eq!(
+        root.lookup(ValidatedName::parse("source").unwrap())
+            .unwrap_err(),
+        VfsError::NotFound
+    );
 }
 
 #[test]
@@ -125,6 +149,11 @@ fn rename_retry_rejects_a_removed_retained_destination_directory() {
     );
 
     probe.finish();
-    assert_eq!(root.lookup("source").unwrap().inode(), source.inode());
+    assert_eq!(
+        root.lookup(ValidatedName::parse("source").unwrap())
+            .unwrap()
+            .inode(),
+        source.inode()
+    );
     assert_eq!(destination.metadata().unwrap().nlink, 0);
 }

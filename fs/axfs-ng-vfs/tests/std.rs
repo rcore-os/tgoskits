@@ -298,7 +298,7 @@ fn axfs_ng_vfs_file_node_defaults_hold() {
     assert_eq!(user_data.get::<Vec<u8>>().unwrap().as_slice(), [1, 2, 3]);
 
     let fs_ops = Arc::new(TestFilesystem);
-    let filesystem = Filesystem::new(fs_ops.clone());
+    let filesystem = Filesystem::new(&axfs_ng_vfs::VfsDomain::new(), fs_ops.clone());
     assert_eq!(filesystem.name(), "coveragefs");
     assert!(!filesystem.is_readonly());
     assert_eq!(filesystem.stat().unwrap().fs_type, 0xCAFE);
@@ -990,15 +990,26 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
         root
     }
 
-    fn new_fs(name: &'static str, readonly: bool, inode: u64, child_dirs: &[&str]) -> Filesystem {
-        Filesystem::new(Arc::new(MountTestFs {
-            name,
-            root: new_root_entry(inode, child_dirs),
-            readonly,
-        }))
+    fn new_fs(
+        domain: &Arc<axfs_ng_vfs::VfsDomain>,
+        name: &'static str,
+        readonly: bool,
+        inode: u64,
+        child_dirs: &[&str],
+    ) -> Filesystem {
+        Filesystem::new(
+            domain,
+            Arc::new(MountTestFs {
+                name,
+                root: new_root_entry(inode, child_dirs),
+                readonly,
+            }),
+        )
     }
 
+    let domain = axfs_ng_vfs::VfsDomain::new();
     let root_fs = new_fs(
+        &domain,
         "rootfs",
         false,
         10,
@@ -1050,7 +1061,7 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
     );
     root_mount.set_readonly(false);
 
-    let child_fs = new_fs("childfs", false, 20, &["put-old", "inside"]);
+    let child_fs = new_fs(&domain, "childfs", false, 20, &["put-old", "inside"]);
     let mnt = root.lookup_no_follow("mnt").unwrap();
     let child_mount = mnt.mount(&child_fs).unwrap();
     assert!(mnt.is_mountpoint());
@@ -1516,34 +1527,78 @@ fn new_more_root(inode: u64, child_dirs: &[&str], child_files: &[&str]) -> axfs_
 }
 
 fn new_more_fs(
+    domain: &Arc<axfs_ng_vfs::VfsDomain>,
     name: &'static str,
     readonly: bool,
     inode: u64,
     child_dirs: &[&str],
     child_files: &[&str],
 ) -> axfs_ng_vfs::Filesystem {
-    axfs_ng_vfs::Filesystem::new(Arc::new(MoreTestFs {
-        name,
-        root: new_more_root(inode, child_dirs, child_files),
-        readonly,
-    }))
+    axfs_ng_vfs::Filesystem::new(
+        domain,
+        Arc::new(MoreTestFs {
+            name,
+            root: new_more_root(inode, child_dirs, child_files),
+            readonly,
+        }),
+    )
+}
+
+#[test]
+fn independent_domains_reject_cross_domain_mounts() {
+    use axfs_ng_vfs::{Mountpoint, VfsDomain, VfsError};
+
+    let first = VfsDomain::new();
+    let second = VfsDomain::new();
+    let first_fs = new_more_fs(&first, "first", false, 100, &["target"], &[]);
+    let second_fs = new_more_fs(&second, "second", false, 200, &[], &[]);
+    let root = Mountpoint::new_root(&first_fs);
+    let detached = Mountpoint::new_root(&second_fs);
+    let target = root.root_location().lookup_no_follow("target").unwrap();
+
+    assert!(matches!(
+        target.mount(&second_fs),
+        Err(VfsError::CrossesDevices)
+    ));
+    assert!(matches!(
+        target.bind_mount(&detached.root_location(), false),
+        Err(VfsError::CrossesDevices)
+    ));
+    assert_eq!(
+        detached.attach_detached(&target),
+        Err(VfsError::CrossesDevices)
+    );
+    root.set_shared();
+    assert_eq!(
+        detached.join_shared_group(&root),
+        Err(VfsError::CrossesDevices)
+    );
+    assert!(root.children().is_empty());
+    assert!(detached.is_root());
+    assert!(!detached.is_shared());
+
+    let same_domain = new_more_fs(&first, "peer", false, 300, &[], &[]);
+    let peer = Mountpoint::new_root(&same_domain);
+    peer.join_shared_group(&root).unwrap();
+    assert_eq!(peer.peer_group_id(), root.peer_group_id());
 }
 
 #[test]
 fn axfs_ng_vfs_shared_mount_propagation_rules_hold() {
     use axfs_ng_vfs::{Mountpoint, NodePermission, NodeType, VfsError};
 
-    let source_fs = new_more_fs("source-root", false, 100, &["target", "left"], &[]);
-    let peer_fs = new_more_fs("peer-root", false, 200, &["target", "left"], &[]);
-    let slave_fs = new_more_fs("slave-root", false, 300, &["target", "left"], &[]);
-    let child_fs = new_more_fs("child", false, 400, &["inside"], &["leaf"]);
+    let domain = axfs_ng_vfs::VfsDomain::new();
+    let source_fs = new_more_fs(&domain, "source-root", false, 100, &["target", "left"], &[]);
+    let peer_fs = new_more_fs(&domain, "peer-root", false, 200, &["target", "left"], &[]);
+    let slave_fs = new_more_fs(&domain, "slave-root", false, 300, &["target", "left"], &[]);
+    let child_fs = new_more_fs(&domain, "child", false, 400, &["inside"], &["leaf"]);
 
     let source_mount = Mountpoint::new_root(&source_fs);
     let peer_mount = Mountpoint::new_root(&peer_fs);
     let slave_mount = Mountpoint::new_root(&slave_fs);
     source_mount.set_shared();
-    peer_mount.join_shared_group(&source_mount);
-    slave_mount.join_shared_group(&source_mount);
+    peer_mount.join_shared_group(&source_mount).unwrap();
+    slave_mount.join_shared_group(&source_mount).unwrap();
     slave_mount.set_slave();
 
     assert!(source_mount.is_shared());
@@ -1623,10 +1678,18 @@ fn axfs_ng_vfs_shared_mount_propagation_rules_hold() {
 fn axfs_ng_vfs_bind_mount_propagation_and_unbindable_rules_hold() {
     use axfs_ng_vfs::{Mountpoint, VfsError};
 
-    let source_fs = new_more_fs("bind-source", false, 500, &["sub", "skip"], &[]);
-    let target_fs = new_more_fs("bind-target", false, 600, &["bind", "recursive"], &[]);
-    let nested_fs = new_more_fs("nested", false, 700, &["deep"], &[]);
-    let skipped_fs = new_more_fs("skipped", false, 800, &["hidden"], &[]);
+    let domain = axfs_ng_vfs::VfsDomain::new();
+    let source_fs = new_more_fs(&domain, "bind-source", false, 500, &["sub", "skip"], &[]);
+    let target_fs = new_more_fs(
+        &domain,
+        "bind-target",
+        false,
+        600,
+        &["bind", "recursive"],
+        &[],
+    );
+    let nested_fs = new_more_fs(&domain, "nested", false, 700, &["deep"], &[]);
+    let skipped_fs = new_more_fs(&domain, "skipped", false, 800, &["hidden"], &[]);
 
     let source_mount = Mountpoint::new_root(&source_fs);
     let source_root = source_mount.root_location();
@@ -1675,7 +1738,7 @@ fn axfs_ng_vfs_bind_mount_propagation_and_unbindable_rules_hold() {
     );
 
     source_mount.set_shared();
-    let shared_target_fs = new_more_fs("shared-bind-target", false, 900, &["bind"], &[]);
+    let shared_target_fs = new_more_fs(&domain, "shared-bind-target", false, 900, &["bind"], &[]);
     let shared_target_mount = Mountpoint::new_root(&shared_target_fs);
     let shared_bind = shared_target_mount
         .root_location()
@@ -1687,7 +1750,7 @@ fn axfs_ng_vfs_bind_mount_propagation_and_unbindable_rules_hold() {
 
     shared_bind.set_slave();
     assert!(shared_bind.is_slave());
-    let slave_target_fs = new_more_fs("slave-bind-target", false, 1000, &["bind"], &[]);
+    let slave_target_fs = new_more_fs(&domain, "slave-bind-target", false, 1000, &["bind"], &[]);
     let slave_target_mount = Mountpoint::new_root(&slave_target_fs);
     let slave_bind = slave_target_mount
         .root_location()
@@ -1716,15 +1779,17 @@ fn axfs_ng_vfs_bind_mount_propagation_and_unbindable_rules_hold() {
 fn axfs_ng_vfs_mount_move_detach_and_error_rules_hold() {
     use axfs_ng_vfs::{Mountpoint, NodePermission, NodeType, VfsError};
 
+    let domain = axfs_ng_vfs::VfsDomain::new();
     let root_fs = new_more_fs(
+        &domain,
         "move-root",
         false,
         1100,
         &["first", "second", "plain", "nested-target"],
         &["file-target"],
     );
-    let child_fs = new_more_fs("move-child", false, 1200, &["inner"], &[]);
-    let busy_fs = new_more_fs("busy-child", false, 1250, &[], &[]);
+    let child_fs = new_more_fs(&domain, "move-child", false, 1200, &["inner"], &[]);
+    let busy_fs = new_more_fs(&domain, "busy-child", false, 1250, &[], &[]);
     let root_mount = Mountpoint::new_root(&root_fs);
     let root = root_mount.root_location();
     let child_mount = root
@@ -1770,7 +1835,7 @@ fn axfs_ng_vfs_mount_move_detach_and_error_rules_hold() {
     moved.detach_mount().unwrap();
     assert!(!root.lookup_no_follow("second").unwrap().is_root_of_mount());
 
-    let readonly_fs = new_more_fs("readonly-root", true, 1300, &["mnt"], &["file"]);
+    let readonly_fs = new_more_fs(&domain, "readonly-root", true, 1300, &["mnt"], &["file"]);
     let readonly_mount = Mountpoint::new_root(&readonly_fs);
     let readonly_root = readonly_mount.root_location();
     assert!(readonly_root.is_readonly());
@@ -1806,15 +1871,17 @@ fn axfs_ng_vfs_mount_move_detach_and_error_rules_hold() {
 fn axfs_ng_vfs_location_link_rename_and_transient_rules_hold() {
     use axfs_ng_vfs::{Mountpoint, NodePermission, NodeType, OpenOptions, VfsError};
 
+    let domain = axfs_ng_vfs::VfsDomain::new();
     let left_fs = new_more_fs(
+        &domain,
         "left-root",
         false,
         1400,
         &["dir", "other", "mount-target"],
         &["file", "replace"],
     );
-    let right_fs = new_more_fs("right-root", false, 1500, &["dir"], &["file"]);
-    let mounted_fs = new_more_fs("mounted-root", false, 1600, &["inside"], &[]);
+    let right_fs = new_more_fs(&domain, "right-root", false, 1500, &["dir"], &["file"]);
+    let mounted_fs = new_more_fs(&domain, "mounted-root", false, 1600, &["inside"], &[]);
     let left_mount = Mountpoint::new_root(&left_fs);
     let right_mount = Mountpoint::new_root(&right_fs);
     let left_root = left_mount.root_location();
@@ -1902,7 +1969,14 @@ fn axfs_ng_vfs_location_link_rename_and_transient_rules_hold() {
         "/"
     );
 
-    let readonly_fs = new_more_fs("transient-root", true, 1700, &["existing"], &["file"]);
+    let readonly_fs = new_more_fs(
+        &domain,
+        "transient-root",
+        true,
+        1700,
+        &["existing"],
+        &["file"],
+    );
     let readonly_mount = Mountpoint::new_root(&readonly_fs);
     let readonly_root = readonly_mount.root_location();
     let existing = readonly_root
