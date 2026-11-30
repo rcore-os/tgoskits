@@ -13,7 +13,7 @@ ifeq ($(origin CC),default)
 CC := aarch64-linux-musl-gcc
 endif
 AXIVC_BENCH_ITERATIONS := $(or $(strip $(AXIVC_BENCH_ITERATIONS)),100)
-AXIVC_BENCH_PREPARED := $(or $(strip $(AXIVC_BENCH_PREPARED)),0)
+AXIVC_BENCH_PREPARED := $(or $(strip $(AXIVC_BENCH_PREPARED)),1)
 ifneq ($(AXIVC_BENCH_PREPARED),0)
 ifneq ($(AXIVC_BENCH_PREPARED),1)
 $(error AXIVC_BENCH_PREPARED must be 0 or 1)

@@ -9,7 +9,9 @@ use super::{
     IVSHMEM_MESSAGE_VERSION, IVSHMEM_SESSION_ACKNOWLEDGED, IVSHMEM_SESSION_INVALID,
     IVSHMEM_SESSION_SEEKING, IvshmemMessageHeaderLayout,
 };
-use crate::{IVC_RING_CAPACITY, IVC_SLOT_SIZE};
+use crate::{
+    IVC_MESSAGE_HEADER_SIZE, IVC_RING_CAPACITY, IVC_SLOT_FRAGMENT_CAPACITY, IVC_SLOT_SIZE,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct IvshmemHeader {
@@ -22,6 +24,8 @@ pub(super) struct IvshmemHeader {
     pub(super) incarnation: u32,
     pub(super) peer_incarnation: u32,
     pub(super) session_state: u32,
+    pub(super) features: u32,
+    pub(super) feature_incarnation: u32,
 }
 
 impl IvshmemHeader {
@@ -83,6 +87,10 @@ impl<'a> IvshmemLocalChannel<'a> {
         }
     }
 
+    pub(super) const fn base(self) -> *const u8 {
+        self.base
+    }
+
     pub(super) fn read_header(self) -> Option<IvshmemHeader> {
         read_header_snapshot(
             || {
@@ -114,7 +122,7 @@ impl<'a> IvshmemLocalChannel<'a> {
         )
     }
 
-    pub(super) fn publish_session(self, incarnation: u32) {
+    pub(super) fn publish_session(self, incarnation: u32, features: u32) {
         // The owner makes the previous generation unusable before resetting
         // cursors. One Release store of SEEKING publishes every field below.
         self.store(
@@ -173,6 +181,39 @@ impl<'a> IvshmemLocalChannel<'a> {
             Ordering::Relaxed,
         );
         self.store(
+            offset_of!(IvshmemMessageHeaderLayout, features),
+            features,
+            Ordering::Relaxed,
+        );
+        // Older writers leave these two words untouched. Binding the bitmap to
+        // this incarnation lets a newer reader reject stale optional bits after
+        // such a writer reuses the same backing with a new incarnation.
+        self.store(
+            offset_of!(IvshmemMessageHeaderLayout, feature_incarnation),
+            incarnation,
+            Ordering::Relaxed,
+        );
+        self.store(
+            offset_of!(IvshmemMessageHeaderLayout, payload_offset),
+            0,
+            Ordering::Relaxed,
+        );
+        self.store(
+            offset_of!(IvshmemMessageHeaderLayout, payload_len),
+            0,
+            Ordering::Relaxed,
+        );
+        self.store(
+            offset_of!(IvshmemMessageHeaderLayout, payload_sequence),
+            0,
+            Ordering::Relaxed,
+        );
+        self.store(
+            offset_of!(IvshmemMessageHeaderLayout, payload_ack_sequence),
+            0,
+            Ordering::Relaxed,
+        );
+        self.store(
             offset_of!(IvshmemMessageHeaderLayout, session_state),
             IVSHMEM_SESSION_SEEKING,
             Ordering::Release,
@@ -220,22 +261,52 @@ impl<'a> IvshmemLocalChannel<'a> {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn write_slot(self, index: usize, slot: &[u8; IVC_SLOT_SIZE]) {
         debug_assert!(index < IVC_RING_CAPACITY);
         let slot_offset = IVSHMEM_MESSAGE_HEADER_SIZE + index * IVC_SLOT_SIZE;
         for (word_index, word) in slot.as_chunks::<4>().0.iter().enumerate() {
-            let value = u32::from_ne_bytes(*word);
-            // SAFETY: slots are 256-byte aligned, word offsets are 4-byte
-            // aligned, and the local output covers the whole channel.
-            unsafe {
-                AtomicU32::from_ptr(
-                    self.base
-                        .add(slot_offset + word_index * 4)
-                        .cast_mut()
-                        .cast::<u32>(),
-                )
-                .store(value, Ordering::Relaxed);
-            }
+            self.store_slot_word(slot_offset + word_index * 4, *word);
+        }
+    }
+
+    pub(super) fn write_slot_frame(
+        self,
+        index: usize,
+        header: &[u8; IVC_MESSAGE_HEADER_SIZE],
+        fragment: &[u8],
+    ) {
+        assert!(index < IVC_RING_CAPACITY);
+        assert!(fragment.len() <= IVC_SLOT_FRAGMENT_CAPACITY);
+        let slot_offset = IVSHMEM_MESSAGE_HEADER_SIZE + index * IVC_SLOT_SIZE;
+
+        for (word_index, word) in header.as_chunks::<4>().0.iter().enumerate() {
+            self.store_slot_word(slot_offset + word_index * 4, *word);
+        }
+
+        let fragment_offset = slot_offset + IVC_MESSAGE_HEADER_SIZE;
+        let (words, remainder) = fragment.as_chunks::<4>();
+        for (word_index, word) in words.iter().enumerate() {
+            self.store_slot_word(fragment_offset + word_index * 4, *word);
+        }
+        if !remainder.is_empty() {
+            let mut word = [0u8; 4];
+            word[..remainder.len()].copy_from_slice(remainder);
+            self.store_slot_word(fragment_offset + words.len() * 4, word);
+        }
+
+        let zero_start = IVC_MESSAGE_HEADER_SIZE + fragment.len().next_multiple_of(4);
+        for offset in (zero_start..IVC_SLOT_SIZE).step_by(4) {
+            self.store_slot_word(slot_offset + offset, [0; 4]);
+        }
+    }
+
+    fn store_slot_word(self, offset: usize, word: [u8; 4]) {
+        // SAFETY: slot offsets start at a 256-byte-aligned base and this helper
+        // is called with 4-byte-aligned offsets covering the local slot.
+        unsafe {
+            AtomicU32::from_ptr(self.base.add(offset).cast_mut().cast::<u32>())
+                .store(u32::from_ne_bytes(word), Ordering::Relaxed);
         }
     }
 
@@ -283,6 +354,10 @@ impl<'a> IvshmemPeerChannel<'a> {
         }
     }
 
+    pub(super) const fn base(self) -> *const u8 {
+        self.base
+    }
+
     pub(super) fn read_header(self) -> Option<IvshmemHeader> {
         read_header_snapshot(
             || self.load_acquire(offset_of!(IvshmemMessageHeaderLayout, session_state)),
@@ -310,6 +385,7 @@ impl<'a> IvshmemPeerChannel<'a> {
         value
     }
 
+    #[cfg(test)]
     pub(super) fn read_slot(self, index: usize, slot: &mut [u8; IVC_SLOT_SIZE]) {
         debug_assert!(index < IVC_RING_CAPACITY);
         let slot_offset = IVSHMEM_MESSAGE_HEADER_SIZE + index * IVC_SLOT_SIZE;
@@ -317,6 +393,21 @@ impl<'a> IvshmemPeerChannel<'a> {
             *word = self
                 .load_relaxed(slot_offset + word_index * 4)
                 .to_ne_bytes();
+        }
+    }
+
+    pub(super) fn read_slot_bytes(self, index: usize, offset: usize, output: &mut [u8]) {
+        assert!(index < IVC_RING_CAPACITY);
+        assert!(offset <= IVC_SLOT_SIZE);
+        assert!(offset.is_multiple_of(4));
+        assert!(output.len() <= IVC_SLOT_SIZE - offset);
+        let slot_offset = IVSHMEM_MESSAGE_HEADER_SIZE + index * IVC_SLOT_SIZE + offset;
+        for (word_index, bytes) in output.chunks_mut(4).enumerate() {
+            let word = self
+                .load_relaxed(slot_offset + word_index * 4)
+                .to_ne_bytes();
+            let byte_count = bytes.len();
+            bytes.copy_from_slice(&word[..byte_count]);
         }
     }
 
@@ -352,6 +443,11 @@ fn read_header_snapshot(
         incarnation: incarnation_before,
         peer_incarnation: load_relaxed(offset_of!(IvshmemMessageHeaderLayout, peer_incarnation)),
         session_state: state_before,
+        features: load_relaxed(offset_of!(IvshmemMessageHeaderLayout, features)),
+        feature_incarnation: load_relaxed(offset_of!(
+            IvshmemMessageHeaderLayout,
+            feature_incarnation
+        )),
     };
     let incarnation_after = load_relaxed(offset_of!(IvshmemMessageHeaderLayout, incarnation));
     let state_after = load_state();

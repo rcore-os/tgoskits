@@ -16,6 +16,8 @@ use ax_runtime::hal::irq::{
 };
 use axfs_ng_vfs::{DeviceId, NodeFlags, SpecialNodeKind, VfsError, VfsResult};
 use axhvc::ivc::{self, IvcGuestPhysAddr};
+#[cfg(feature = "axivc-ivshmem")]
+use axivc::IVSHMEM_LANE_MAX_PEERS;
 use axpoll::{IoEvents, Pollable, SharedRegistrationSink};
 use axpoll_set::PollSet;
 use bytemuck::{AnyBitPattern, NoUninit};
@@ -28,6 +30,8 @@ use super::{
     axivc_ivshmem::{APP_PAYLOAD_LIMIT, AxivcLinkSelection, IvshmemLink},
     ivc_legacy::{self as legacy_ivc, IvcConsumer, IvcMessageKind, IvcProducer, IvcRegion},
 };
+#[cfg(feature = "axivc-ivshmem")]
+use crate::mm::vm_write_slice;
 use crate::{
     device::{DeviceDriver, DeviceNode},
     mm::{SharedMapping, VmMutPtr, VmPtr},
@@ -40,6 +44,10 @@ const MAX_CHANNELS: usize = 16;
 const AXIVC_MANAGER_MINOR: u32 = 240;
 const AXIVC_PUBLISHER_MINOR_BASE: u32 = 241;
 const AXIVC_SUBSCRIBER_MINOR_BASE: u32 = 257;
+#[cfg(feature = "axivc-ivshmem")]
+const AXIVC_PEER_MINOR_BASE: u32 = 273;
+#[cfg(feature = "axivc-ivshmem")]
+const AXIVC_PEER_NODE_COUNT: u32 = IVSHMEM_LANE_MAX_PEERS;
 const REGION_READY_RETRIES: usize = 100;
 const REGION_READY_DELAY_MS: u64 = 10;
 const AXIVC_COMPATIBLES: &[&str] = &["axvisor,ivc-channel"];
@@ -55,11 +63,24 @@ const IVC_CACHE_INVALIDATE: u32 = 0x4010_0005;
 const IVC_PAYLOAD_INFO: u32 = 0x8028_4906;
 #[cfg(feature = "axivc-ivshmem")]
 const PAYLOAD_INFO_VERSION: u64 = 1;
+#[cfg(feature = "axivc-ivshmem")]
+const IVC_LIST_PEERS: u32 = 0xc020_4907;
+#[cfg(feature = "axivc-ivshmem")]
+// _IOWR('I', 8, struct IvcSharedArg), whose stable payload is four u32 fields.
+const IVC_SHARED_ARG: u32 = 0xc010_4908;
+#[cfg(feature = "axivc-ivshmem")]
+const IVC_SHARED_TX_CHECK: u32 = 1;
+#[cfg(feature = "axivc-ivshmem")]
+const IVC_SHARED_TX_COMMIT: u32 = 2;
+#[cfg(feature = "axivc-ivshmem")]
+const IVC_SHARED_RX_POLL: u32 = 3;
+#[cfg(feature = "axivc-ivshmem")]
+const IVC_SHARED_RX_RELEASE: u32 = 4;
 
 #[cfg(feature = "axivc-ivshmem")]
 const AXIVC_AUTO_MINOR: u32 = 239;
-// Private registry keys for the single automatic endpoint. They are not part
-// of the userspace ABI or matched against `axivc.link`; peer ID selects role.
+// Private registry keys for `/dev/axivc0`. They are not part of the userspace
+// ABI or matched against `axivc.link`; peer ID selects role in pair profiles.
 #[cfg(feature = "axivc-ivshmem")]
 const AUTO_CHANNEL_KEY: u64 = 1;
 #[cfg(feature = "axivc-ivshmem")]
@@ -101,6 +122,31 @@ struct IvcPayloadInfo {
 #[cfg(feature = "axivc-ivshmem")]
 const _: () = assert!(core::mem::size_of::<IvcPayloadInfo>() == 0x28);
 
+#[cfg(feature = "axivc-ivshmem")]
+#[repr(C)]
+#[derive(Clone, Copy, AnyBitPattern, NoUninit)]
+struct IvcPeerListArg {
+    peers: u64,
+    capacity: u64,
+    count: u64,
+    local_peer: u32,
+    max_peers: u32,
+}
+#[cfg(feature = "axivc-ivshmem")]
+const _: () = assert!(core::mem::size_of::<IvcPeerListArg>() == 0x20);
+
+#[cfg(feature = "axivc-ivshmem")]
+#[repr(C)]
+#[derive(Clone, Copy, AnyBitPattern, NoUninit)]
+struct IvcSharedArg {
+    operation: u32,
+    offset: u32,
+    len: u32,
+    sequence: u32,
+}
+#[cfg(feature = "axivc-ivshmem")]
+const _: () = assert!(core::mem::size_of::<IvcSharedArg>() == 0x10);
+
 struct AxivcRegistry {
     transport: AxivcLinkSelection,
     #[cfg(feature = "axivc-ivshmem")]
@@ -131,16 +177,23 @@ enum IvshmemAttachmentState {
 struct AutoPayloadLease {
     attachment: Arc<IvshmemAttachment>,
     generation: u64,
-    peer_epoch: u64,
+    target_peer: u32,
+    peer_epoch: Option<u64>,
 }
 
 #[cfg(feature = "axivc-ivshmem")]
 impl AutoPayloadLease {
     fn map(self: &Arc<Self>, peer: bool) -> VfsResult<SharedMapping> {
-        if self.attachment.peer_epoch()? != self.peer_epoch {
+        let current_epoch = self.attachment.target_epoch(self.target_peer)?;
+        if self.peer_epoch.is_some() && current_epoch != self.peer_epoch {
             return Err(VfsError::Io);
         }
-        let range = self.attachment.payload_range(peer)?;
+        let (owner, target) = if peer {
+            (self.target_peer, self.attachment.peer_id())
+        } else {
+            (self.attachment.peer_id(), self.target_peer)
+        };
+        let range = self.attachment.payload_range_to(owner, target)?;
         let capacity = self.attachment.payload_capacity();
         let start = PhysAddr::from_usize(range.start);
         let range = PhysAddrRange::from_start_size(start, capacity);
@@ -158,6 +211,7 @@ impl AutoPayloadLease {
 struct AutoChannel {
     role: ChannelRole,
     index: usize,
+    target_peer: Option<u32>,
     lease: Arc<AutoPayloadLease>,
 }
 
@@ -172,6 +226,7 @@ struct AutoEndpointState {
 struct AxivcAutoEndpoint {
     registry: Arc<AxivcRegistry>,
     state: Mutex<AutoEndpointState>,
+    peer_id: Option<u32>,
 }
 
 impl AxivcRegistry {
@@ -267,9 +322,7 @@ impl AxivcRegistry {
                     if !registry.ivshmem_event_logged.swap(true, Ordering::AcqRel) {
                         info!("axivc ivshmem MSI-X event");
                     }
-                    if registry.advance_ivshmem_sessions() {
-                        continue;
-                    }
+                    registry.advance_ivshmem_sessions();
                 }
                 registry.wake_channel_pollers();
             }
@@ -369,10 +422,19 @@ impl AxivcRegistry {
     }
 
     #[cfg(feature = "axivc-ivshmem")]
+    fn peer_list(self: &Arc<Self>) -> VfsResult<(u32, u32)> {
+        let attachment = self.ivshmem_attachment().map_err(|error| match error {
+            VfsError::NoSuchDevice | VfsError::InvalidInput => VfsError::OperationNotSupported,
+            error => error,
+        })?;
+        Ok((attachment.peer_id(), attachment.max_peers()))
+    }
+
+    #[cfg(feature = "axivc-ivshmem")]
     fn advance_ivshmem_sessions(&self) -> bool {
         let mut inner = self.inner.lock();
         let mut terminal = false;
-        let mut terminal_poll_set = None;
+        let mut terminal_poll_sets = Vec::new();
         let RegistryInner {
             publishers,
             subscribers,
@@ -386,12 +448,12 @@ impl AxivcRegistry {
                 let advance = session.advance();
                 terminal |= advance.lost;
                 if advance.lost {
-                    terminal_poll_set.get_or_insert_with(|| state.poll_set.clone());
+                    terminal_poll_sets.push(state.poll_set.clone());
                 }
             }
         }
         drop(inner);
-        if let Some(poll_set) = terminal_poll_set {
+        for poll_set in terminal_poll_sets {
             // SAFETY: the terminal state was published before the registry lock
             // was released, and this runs in the deferred task-context service.
             // `wake_all` is required for unconditional POLLERR/POLLHUP delivery.
@@ -420,6 +482,9 @@ impl AxivcRegistry {
     fn provision_auto(self: &Arc<Self>, generation: u64) -> VfsResult<AutoChannel> {
         let _transition = self.session_transition.lock();
         let attachment = self.ivshmem_attachment()?;
+        if attachment.is_multi_peer() {
+            return Err(VfsError::InvalidInput);
+        }
         let role = if attachment.role_matches(true) {
             ChannelRole::Publisher
         } else if attachment.role_matches(false) {
@@ -448,16 +513,18 @@ impl AxivcRegistry {
                 (index, poll_set)
             }
         };
-        let peer_epoch = attachment.peer_epoch()?;
+        let target_peer = attachment.peer_id() ^ 1;
+        let peer_epoch = attachment.peer_epoch()?.ok_or(VfsError::NoSuchDevice)?;
         let session = IvshmemChannelState::attach_with_epoch(
             Arc::clone(&attachment),
-            role == ChannelRole::Publisher,
-            peer_epoch,
+            target_peer,
+            Some(peer_epoch),
         )?;
         let lease = Arc::new(AutoPayloadLease {
             attachment,
             generation,
-            peer_epoch,
+            target_peer,
+            peer_epoch: Some(peer_epoch),
         });
         let state = ChannelState {
             publisher_id: AUTO_PUBLISHER_ID,
@@ -472,16 +539,79 @@ impl AxivcRegistry {
             ChannelRole::Publisher => inner.insert_publisher_at(index, state),
             ChannelRole::Subscriber => inner.insert_subscriber_at(index, state),
         }
-        Ok(AutoChannel { role, index, lease })
+        Ok(AutoChannel {
+            role,
+            index,
+            target_peer: None,
+            lease,
+        })
+    }
+
+    #[cfg(feature = "axivc-ivshmem")]
+    fn provision_peer(
+        self: &Arc<Self>,
+        generation: u64,
+        target_peer: u32,
+    ) -> VfsResult<AutoChannel> {
+        let _transition = self.session_transition.lock();
+        let attachment = self.ivshmem_attachment()?;
+        if !attachment.is_multi_peer() {
+            return Err(VfsError::OperationNotSupported);
+        }
+        if target_peer >= attachment.max_peers() || target_peer == attachment.peer_id() {
+            return Err(VfsError::InvalidInput);
+        }
+
+        let mut inner = self.inner.lock();
+        if inner.publisher_lane_exists(target_peer) {
+            return Err(VfsError::ResourceBusy);
+        }
+        let index = inner.free_publisher_index().ok_or(VfsError::NoMemory)?;
+        let poll_set = self
+            .poll_set(ChannelRole::Publisher, index)
+            .ok_or(VfsError::NoMemory)?;
+        let peer_epoch = attachment.target_epoch(target_peer)?;
+        let session = IvshmemChannelState::attach_with_epoch(
+            Arc::clone(&attachment),
+            target_peer,
+            peer_epoch,
+        )?;
+        let lease = Arc::new(AutoPayloadLease {
+            attachment,
+            generation,
+            target_peer,
+            peer_epoch,
+        });
+        inner.insert_publisher_at(
+            index,
+            ChannelState {
+                publisher_id: usize::try_from(target_peer).map_err(|_| VfsError::InvalidInput)?,
+                key: u64::from(target_peer),
+                fd_refs: 0,
+                poll_set,
+                closing: false,
+                visible: true,
+                backend: ChannelBackend::Ivshmem(session),
+            },
+        );
+        Ok(AutoChannel {
+            role: ChannelRole::Publisher,
+            index,
+            target_peer: Some(target_peer),
+            lease,
+        })
     }
 
     #[cfg(feature = "axivc-ivshmem")]
     fn release_auto(&self, channel: &AutoChannel) -> VfsResult<()> {
         let _transition = self.session_transition.lock();
         let mut inner = self.inner.lock();
-        let state = match channel.role {
-            ChannelRole::Publisher => inner.remove_publisher(AUTO_CHANNEL_KEY),
-            ChannelRole::Subscriber => inner.remove_subscriber(AUTO_PUBLISHER_ID, AUTO_CHANNEL_KEY),
+        let state = match (channel.target_peer, channel.role) {
+            (Some(target_peer), _) => inner.remove_publisher_lane(target_peer),
+            (None, ChannelRole::Publisher) => inner.remove_publisher(AUTO_CHANNEL_KEY),
+            (None, ChannelRole::Subscriber) => {
+                inner.remove_subscriber(AUTO_PUBLISHER_ID, AUTO_CHANNEL_KEY)
+            }
         }
         .ok_or(VfsError::NoSuchDevice)?;
         let poll_set = state.poll_set.clone();
@@ -825,7 +955,7 @@ impl AxivcRegistry {
                 .ok_or(VfsError::NoMemory)?;
             (index, poll_set)
         };
-        let session = IvshmemChannelState::attach(attachment, true)?;
+        let session = IvshmemChannelState::attach_pair(attachment)?;
 
         self.inner.lock().insert_publisher_at(
             index,
@@ -889,7 +1019,7 @@ impl AxivcRegistry {
                 .ok_or(VfsError::NoMemory)?;
             (index, poll_set)
         };
-        let session = IvshmemChannelState::attach(attachment, false)?;
+        let session = IvshmemChannelState::attach_pair(attachment)?;
         self.inner.lock().insert_subscriber_at(
             index,
             ChannelState {
@@ -1039,6 +1169,21 @@ impl Drop for AxivcRegistry {
     }
 }
 
+#[cfg(feature = "axivc-ivshmem")]
+fn registry_channel_count(transport: AxivcLinkSelection) -> usize {
+    // Legacy publisher/subscriber nodes retain their historical 16-slot budget.
+    // IVSHMEM peer lanes are independent nodes and need one slot per remote peer.
+    if transport.uses_ivshmem() {
+        return IVSHMEM_LANE_MAX_PEERS as usize;
+    }
+    MAX_CHANNELS
+}
+
+#[cfg(not(feature = "axivc-ivshmem"))]
+const fn registry_channel_count(_transport: AxivcLinkSelection) -> usize {
+    MAX_CHANNELS
+}
+
 fn new_poll_sets(channel_count: usize) -> Vec<Arc<PollSet>> {
     let mut poll_sets = Vec::with_capacity(channel_count);
     for _ in 0..channel_count {
@@ -1140,6 +1285,16 @@ impl RegistryInner {
             .any(|state| matches!(&state.backend, ChannelBackend::Ivshmem(_)))
     }
 
+    #[cfg(feature = "axivc-ivshmem")]
+    fn publisher_lane_exists(&self, target_peer: u32) -> bool {
+        self.publishers.iter().flatten().any(|state| {
+            matches!(
+                &state.backend,
+                ChannelBackend::Ivshmem(session) if session.target_peer() == target_peer
+            )
+        })
+    }
+
     fn free_publisher_index(&self) -> Option<usize> {
         self.publishers.iter().position(Option::is_none)
     }
@@ -1171,6 +1326,19 @@ impl RegistryInner {
             .publishers
             .iter()
             .position(|entry| entry.as_ref().is_some_and(|state| state.key == key))?;
+        self.publishers[index].take()
+    }
+
+    #[cfg(feature = "axivc-ivshmem")]
+    fn remove_publisher_lane(&mut self, target_peer: u32) -> Option<ChannelState> {
+        let index = self.publishers.iter().position(|entry| {
+            entry.as_ref().is_some_and(|state| {
+                matches!(
+                    &state.backend,
+                    ChannelBackend::Ivshmem(session) if session.target_peer() == target_peer
+                )
+            })
+        })?;
         self.publishers[index].take()
     }
 
@@ -1291,7 +1459,10 @@ pub(super) fn register_devices(root: &mut DirSchema, fs: Arc<SimpleFs>) {
             warn!("axivc: malformed or duplicate axivc.link token; HVC fallback disabled");
         }
     }
-    let registry = Arc::new(AxivcRegistry::new(MAX_CHANNELS, transport));
+    let registry = Arc::new(AxivcRegistry::new(
+        registry_channel_count(transport),
+        transport,
+    ));
     if transport.is_legacy() {
         registry.register_notify_irq();
     }
@@ -1321,10 +1492,32 @@ pub(super) fn register_devices(root: &mut DirSchema, fs: Arc<SimpleFs>) {
                     retired: Vec::new(),
                     next_generation: 0,
                 }),
+                peer_id: None,
             }),
         )
         .into_ops(),
     );
+    #[cfg(feature = "axivc-ivshmem")]
+    for peer_id in 0..AXIVC_PEER_NODE_COUNT {
+        root.add(
+            format!("axivc-peer{peer_id}"),
+            DeviceNode::new(
+                fs.clone(),
+                SpecialNodeKind::CharacterDevice,
+                DeviceId::new(10, AXIVC_PEER_MINOR_BASE + peer_id),
+                Arc::new(AxivcAutoEndpoint {
+                    registry: registry.clone(),
+                    state: Mutex::new(AutoEndpointState {
+                        channel: None,
+                        retired: Vec::new(),
+                        next_generation: 0,
+                    }),
+                    peer_id: Some(peer_id),
+                }),
+            )
+            .into_ops(),
+        );
+    }
 
     for index in 0..MAX_CHANNELS {
         root.add(
@@ -1444,6 +1637,49 @@ impl DeviceDriver for AxivcManager {
                 self.registry.unsubscribe(&user_arg)?;
                 Ok(0)
             }
+            #[cfg(feature = "axivc-ivshmem")]
+            IVC_LIST_PEERS => {
+                let mut list_arg = (arg as *mut IvcPeerListArg)
+                    .vm_read(current)
+                    .map_err(vm_error)?;
+                let (local_peer, max_peers) = self.registry.peer_list()?;
+                let count = max_peers.saturating_sub(1);
+                let capacity =
+                    usize::try_from(list_arg.capacity).map_err(|_| VfsError::InvalidInput)?;
+                if list_arg.peers == 0 {
+                    if capacity != 0 {
+                        return Err(VfsError::InvalidInput);
+                    }
+                } else {
+                    if capacity < usize::try_from(count).map_err(|_| VfsError::InvalidInput)? {
+                        return Err(VfsError::StorageFull);
+                    }
+                    let mut peers = [0u16; AXIVC_PEER_NODE_COUNT as usize];
+                    let mut index = 0usize;
+                    for peer in 0..max_peers {
+                        if peer == local_peer {
+                            continue;
+                        }
+                        let peer = u16::try_from(peer).map_err(|_| VfsError::InvalidInput)?;
+                        peers[index] = peer;
+                        index += 1;
+                    }
+                    vm_write_slice(
+                        current,
+                        usize::try_from(list_arg.peers).map_err(|_| VfsError::InvalidInput)?
+                            as *mut u16,
+                        &peers[..index],
+                    )
+                    .map_err(vm_error)?;
+                }
+                list_arg.count = u64::from(count);
+                list_arg.local_peer = local_peer;
+                list_arg.max_peers = max_peers;
+                (arg as *mut IvcPeerListArg)
+                    .vm_write(current, list_arg)
+                    .map_err(vm_error)?;
+                Ok(0)
+            }
             _ => Err(VfsError::NotATty),
         }
     }
@@ -1475,6 +1711,50 @@ impl AxivcAutoEndpoint {
             peer_offset: PAYLOAD_PEER_MMAP_OFFSET,
             payload_size: channel.lease.attachment.payload_capacity() as u64,
         }
+    }
+
+    fn shared_ioctl(&self, current: &crate::task::UserTaskRef, arg: usize) -> VfsResult<usize> {
+        let mut request = (arg as *mut IvcSharedArg)
+            .vm_read(current)
+            .map_err(vm_error)?;
+        if !matches!(
+            request.operation,
+            IVC_SHARED_TX_CHECK | IVC_SHARED_TX_COMMIT | IVC_SHARED_RX_POLL | IVC_SHARED_RX_RELEASE
+        ) {
+            return Err(VfsError::InvalidInput);
+        }
+        (arg as *mut IvcSharedArg)
+            .vm_write(current, request)
+            .map_err(vm_error)?;
+        let channel = self.current_channel()?;
+        if !self.registry.auto_channel_epoch_valid(&channel) {
+            return Err(VfsError::Io);
+        }
+        let channel_ops = self.channel_ops(&channel);
+        match request.operation {
+            IVC_SHARED_TX_CHECK => {
+                channel_ops.payload_tx_check(request.offset, request.len)?;
+            }
+            IVC_SHARED_TX_COMMIT => {
+                channel_ops.payload_tx_commit(request.offset, request.len)?;
+            }
+            IVC_SHARED_RX_POLL => {
+                let Some((offset, len, sequence)) = channel_ops.payload_rx_poll()? else {
+                    return Err(VfsError::WouldBlock);
+                };
+                request.offset = offset;
+                request.len = len;
+                request.sequence = sequence;
+                (arg as *mut IvcSharedArg)
+                    .vm_write(current, request)
+                    .map_err(vm_error)?;
+            }
+            IVC_SHARED_RX_RELEASE => {
+                channel_ops.payload_rx_release(request.offset, request.len, request.sequence)?;
+            }
+            _ => return Err(VfsError::InvalidInput),
+        }
+        Ok(0)
     }
 }
 
@@ -1513,18 +1793,21 @@ impl DeviceDriver for AxivcAutoEndpoint {
     }
 
     fn ioctl(&self, current: &crate::task::UserTaskRef, cmd: u32, arg: usize) -> VfsResult<usize> {
-        if cmd != IVC_PAYLOAD_INFO {
-            return Err(VfsError::NotATty);
+        if cmd == IVC_PAYLOAD_INFO {
+            let channel = self.current_channel()?;
+            if !self.registry.auto_channel_epoch_valid(&channel) {
+                return Err(VfsError::Io);
+            }
+            let info = self.payload_info(&channel);
+            (arg as *mut IvcPayloadInfo)
+                .vm_write(current, info)
+                .map_err(vm_error)?;
+            return Ok(0);
         }
-        let channel = self.current_channel()?;
-        if !self.registry.auto_channel_epoch_valid(&channel) {
-            return Err(VfsError::Io);
+        if cmd == IVC_SHARED_ARG {
+            return self.shared_ioctl(current, arg);
         }
-        let info = self.payload_info(&channel);
-        (arg as *mut IvcPayloadInfo)
-            .vm_write(current, info)
-            .map_err(vm_error)?;
-        Ok(0)
+        Err(VfsError::NotATty)
     }
 
     fn flags(&self) -> NodeFlags {
@@ -1572,7 +1855,10 @@ impl DeviceDriver for AxivcAutoEndpoint {
             .next_generation
             .checked_add(1)
             .ok_or(VfsError::NoMemory)?;
-        let channel = self.registry.provision_auto(generation)?;
+        let channel = match self.peer_id {
+            Some(peer_id) => self.registry.provision_peer(generation, peer_id)?,
+            None => self.registry.provision_auto(generation)?,
+        };
         state.next_generation = generation;
         state.channel = Some(channel);
         Ok(())
@@ -1862,6 +2148,44 @@ impl DeviceDriver for AxivcChannel {
 }
 
 impl AxivcChannel {
+    #[cfg(feature = "axivc-ivshmem")]
+    fn with_ivshmem_session_mut<T>(
+        &self,
+        action: impl FnOnce(&mut IvshmemChannelState) -> VfsResult<T>,
+    ) -> VfsResult<T> {
+        let mut inner = self.registry.inner.lock();
+        let state = inner
+            .channel_mut(self.role, self.index)
+            .ok_or(VfsError::NoSuchDevice)?;
+        if state.closing || !state.visible {
+            return Err(VfsError::WouldBlock);
+        }
+        match &mut state.backend {
+            ChannelBackend::Legacy(_) => Err(VfsError::OperationNotSupported),
+            ChannelBackend::Ivshmem(session) => action(session),
+        }
+    }
+
+    #[cfg(feature = "axivc-ivshmem")]
+    fn payload_tx_check(&self, offset: u32, len: u32) -> VfsResult<()> {
+        self.with_ivshmem_session_mut(|session| session.payload_tx_check(offset, len))
+    }
+
+    #[cfg(feature = "axivc-ivshmem")]
+    fn payload_tx_commit(&self, offset: u32, len: u32) -> VfsResult<u32> {
+        self.with_ivshmem_session_mut(|session| session.payload_tx_commit(offset, len))
+    }
+
+    #[cfg(feature = "axivc-ivshmem")]
+    fn payload_rx_poll(&self) -> VfsResult<Option<(u32, u32, u32)>> {
+        self.with_ivshmem_session_mut(IvshmemChannelState::payload_rx_poll)
+    }
+
+    #[cfg(feature = "axivc-ivshmem")]
+    fn payload_rx_release(&self, offset: u32, len: u32, sequence: u32) -> VfsResult<()> {
+        self.with_ivshmem_session_mut(|session| session.payload_rx_release(offset, len, sequence))
+    }
+
     fn role_name(&self) -> &'static str {
         match self.role {
             ChannelRole::Publisher => "publisher",

@@ -22,6 +22,17 @@ pub(super) struct FrameSpec {
     pub(super) abort: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DecodedHeader {
+    pub(super) message_id: IvcMessageId,
+    pub(super) message_len: u64,
+    pub(super) fragment_len: usize,
+    pub(super) first: bool,
+    pub(super) last: bool,
+    pub(super) abort: bool,
+}
+
+#[cfg(test)]
 #[derive(Debug)]
 pub(super) struct DecodedFrame<'a> {
     pub(super) message_id: IvcMessageId,
@@ -32,48 +43,59 @@ pub(super) struct DecodedFrame<'a> {
     pub(super) abort: bool,
 }
 
+pub(super) fn encode_header(
+    header: &mut [u8; IVC_MESSAGE_HEADER_SIZE],
+    spec: FrameSpec,
+    fragment_len: usize,
+) -> Result<(), IvcMessageError> {
+    validate_outgoing_frame(&spec, fragment_len)?;
+
+    header.fill(0);
+    header[VERSION_OFFSET] = MESSAGE_VERSION_V1;
+    header[FLAGS_OFFSET] = encode_flags(&spec);
+    header[HEADER_LEN_OFFSET..FRAGMENT_LEN_OFFSET]
+        .copy_from_slice(&(IVC_MESSAGE_HEADER_SIZE as u16).to_le_bytes());
+    header[FRAGMENT_LEN_OFFSET..MESSAGE_ID_OFFSET]
+        .copy_from_slice(&(fragment_len as u32).to_le_bytes());
+    header[MESSAGE_ID_OFFSET..MESSAGE_LEN_OFFSET]
+        .copy_from_slice(&spec.message_id.get().to_le_bytes());
+    header[MESSAGE_LEN_OFFSET..IVC_MESSAGE_HEADER_SIZE]
+        .copy_from_slice(&spec.message_len.to_le_bytes());
+    Ok(())
+}
+
+#[cfg(test)]
 pub(super) fn encode_frame(
     slot: &mut [u8; IVC_SLOT_SIZE],
     spec: FrameSpec,
     fragment: &[u8],
 ) -> Result<(), IvcMessageError> {
-    validate_outgoing_frame(&spec, fragment)?;
-
+    let mut header = [0u8; IVC_MESSAGE_HEADER_SIZE];
+    encode_header(&mut header, spec, fragment.len())?;
     slot.fill(0);
-    slot[VERSION_OFFSET] = MESSAGE_VERSION_V1;
-    slot[FLAGS_OFFSET] = encode_flags(&spec);
-    slot[HEADER_LEN_OFFSET..FRAGMENT_LEN_OFFSET]
-        .copy_from_slice(&(IVC_MESSAGE_HEADER_SIZE as u16).to_le_bytes());
-    slot[FRAGMENT_LEN_OFFSET..MESSAGE_ID_OFFSET]
-        .copy_from_slice(&(fragment.len() as u32).to_le_bytes());
-    slot[MESSAGE_ID_OFFSET..MESSAGE_LEN_OFFSET]
-        .copy_from_slice(&spec.message_id.get().to_le_bytes());
-    slot[MESSAGE_LEN_OFFSET..IVC_MESSAGE_HEADER_SIZE]
-        .copy_from_slice(&spec.message_len.to_le_bytes());
+    slot[..IVC_MESSAGE_HEADER_SIZE].copy_from_slice(&header);
     slot[IVC_MESSAGE_HEADER_SIZE..IVC_MESSAGE_HEADER_SIZE + fragment.len()]
         .copy_from_slice(fragment);
     Ok(())
 }
 
-pub(super) fn decode_frame(
-    slot: &[u8; IVC_SLOT_SIZE],
-) -> Result<DecodedFrame<'_>, IvcMessageError> {
-    let version = slot[VERSION_OFFSET];
+pub(super) fn decode_header(header: &[u8]) -> Result<DecodedHeader, IvcMessageError> {
+    let version = header[VERSION_OFFSET];
     if version != MESSAGE_VERSION_V1 {
         return Err(IvcMessageError::UnsupportedVersion { version });
     }
 
-    let flags = slot[FLAGS_OFFSET];
+    let flags = header[FLAGS_OFFSET];
     if flags & !KNOWN_FLAGS != 0 {
         return Err(IvcMessageError::UnknownFlags { flags });
     }
 
-    let header_len = read_u16(slot, HEADER_LEN_OFFSET) as usize;
+    let header_len = read_u16(header, HEADER_LEN_OFFSET) as usize;
     if header_len != IVC_MESSAGE_HEADER_SIZE {
         return Err(IvcMessageError::MalformedHeader);
     }
 
-    let fragment_len = usize::try_from(read_u32(slot, FRAGMENT_LEN_OFFSET))
+    let fragment_len = usize::try_from(read_u32(header, FRAGMENT_LEN_OFFSET))
         .map_err(|_| IvcMessageError::MalformedHeader)?;
     let fragment_capacity = IVC_SLOT_SIZE - header_len;
     if fragment_len > fragment_capacity {
@@ -83,34 +105,49 @@ pub(super) fn decode_frame(
         });
     }
 
-    let raw_message_id = read_u64(slot, MESSAGE_ID_OFFSET);
+    let raw_message_id = read_u64(header, MESSAGE_ID_OFFSET);
     let message_id = IvcMessageId::new(raw_message_id).ok_or(IvcMessageError::MalformedHeader)?;
-    let message_len = read_u64(slot, MESSAGE_LEN_OFFSET);
+    let message_len = read_u64(header, MESSAGE_LEN_OFFSET);
     let first = flags & FLAG_FIRST != 0;
     let last = flags & FLAG_LAST != 0;
     let abort = flags & FLAG_ABORT != 0;
     validate_decoded_flags(message_len, fragment_len, first, last, abort)?;
 
-    Ok(DecodedFrame {
+    Ok(DecodedHeader {
         message_id,
         message_len,
-        fragment: &slot[header_len..header_len + fragment_len],
+        fragment_len,
         first,
         last,
         abort,
     })
 }
 
-fn validate_outgoing_frame(spec: &FrameSpec, fragment: &[u8]) -> Result<(), IvcMessageError> {
-    if fragment.len() > IVC_SLOT_FRAGMENT_CAPACITY {
+#[cfg(test)]
+pub(super) fn decode_frame(
+    slot: &[u8; IVC_SLOT_SIZE],
+) -> Result<DecodedFrame<'_>, IvcMessageError> {
+    let header = decode_header(&slot[..IVC_MESSAGE_HEADER_SIZE])?;
+    Ok(DecodedFrame {
+        message_id: header.message_id,
+        message_len: header.message_len,
+        fragment: &slot[IVC_MESSAGE_HEADER_SIZE..IVC_MESSAGE_HEADER_SIZE + header.fragment_len],
+        first: header.first,
+        last: header.last,
+        abort: header.abort,
+    })
+}
+
+fn validate_outgoing_frame(spec: &FrameSpec, fragment_len: usize) -> Result<(), IvcMessageError> {
+    if fragment_len > IVC_SLOT_FRAGMENT_CAPACITY {
         return Err(IvcMessageError::FragmentTooLarge {
-            length: fragment.len(),
+            length: fragment_len,
             capacity: IVC_SLOT_FRAGMENT_CAPACITY,
         });
     }
     validate_decoded_flags(
         spec.message_len,
-        fragment.len(),
+        fragment_len,
         spec.first,
         spec.last,
         spec.abort,
@@ -148,29 +185,29 @@ fn encode_flags(spec: &FrameSpec) -> u8 {
     first | last | abort
 }
 
-fn read_u16(slot: &[u8; IVC_SLOT_SIZE], offset: usize) -> u16 {
-    u16::from_le_bytes([slot[offset], slot[offset + 1]])
+fn read_u16(bytes: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
 }
 
-fn read_u32(slot: &[u8; IVC_SLOT_SIZE], offset: usize) -> u32 {
+fn read_u32(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes([
-        slot[offset],
-        slot[offset + 1],
-        slot[offset + 2],
-        slot[offset + 3],
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
     ])
 }
 
-fn read_u64(slot: &[u8; IVC_SLOT_SIZE], offset: usize) -> u64 {
+fn read_u64(bytes: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes([
-        slot[offset],
-        slot[offset + 1],
-        slot[offset + 2],
-        slot[offset + 3],
-        slot[offset + 4],
-        slot[offset + 5],
-        slot[offset + 6],
-        slot[offset + 7],
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+        bytes[offset + 4],
+        bytes[offset + 5],
+        bytes[offset + 6],
+        bytes[offset + 7],
     ])
 }
 
@@ -208,6 +245,7 @@ mod tests {
         assert_eq!(frame.fragment, b"abc");
         assert!(frame.first);
         assert!(frame.last);
+        assert!(!frame.abort);
     }
 
     #[test]

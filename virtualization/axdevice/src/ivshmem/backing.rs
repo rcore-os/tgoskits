@@ -188,12 +188,10 @@ impl SharedBarBacking {
         for offset in (0..self.size as usize).step_by(PAGE_SIZE) {
             let _lock = self.lock.lock_irqsave();
             // SAFETY: `try_new` validated the complete allocation extent and
-            // the loop advances in whole pages without leaving it. Volatile
-            // byte stores avoid forming a Rust slice while guest mappings are
-            // being retired; the host lock orders other host-side accesses.
-            for byte in offset..offset + PAGE_SIZE {
-                unsafe { base.add(byte).write_volatile(0) };
-            }
+            // the loop advances in whole pages without leaving it. The
+            // allocation has been retired from every guest view, and the
+            // per-page lock orders other host-side accesses.
+            unsafe { core::ptr::write_bytes(base.add(offset), 0, PAGE_SIZE) };
         }
     }
 

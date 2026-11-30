@@ -26,7 +26,8 @@ pub use error::IvshmemError;
 pub use layout::{Bar2Section, IvshmemMemoryLayout, SectionDesc};
 pub use link::{
     Bar2CachePolicy, IvshmemLink, IvshmemLinkRegistry, LinkGeneration, LinkId, LinkProfile,
-    MAX_PEERS_LIMIT, PeerAttachment, PeerId, PeerReservation,
+    MAX_PEERS_LIMIT, MESSAGE_LANES_MAX_BAR2_SIZE, MESSAGE_LANES_MAX_PEERS, PeerAttachment, PeerId,
+    PeerReservation,
 };
 pub use plan::IvshmemDirectPlan;
 pub use registers::{

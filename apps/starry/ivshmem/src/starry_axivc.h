@@ -17,6 +17,12 @@
 #ifndef TGOS_STARRY_AXIVC_DEVICE
 #define TGOS_STARRY_AXIVC_DEVICE "/dev/axivc0"
 #endif
+#ifndef TGOS_STARRY_AXIVC_MANAGER
+#define TGOS_STARRY_AXIVC_MANAGER "/dev/axivc"
+#endif
+#ifndef TGOS_STARRY_AXIVC_PEER_DEVICE_FORMAT
+#define TGOS_STARRY_AXIVC_PEER_DEVICE_FORMAT "/dev/axivc-peer%u"
+#endif
 
 _Static_assert(IVC_MAX_RECORD_BYTES == TGOS_IVC_FRAME_BYTES,
                "common IVC and application frame record limits must agree");
@@ -26,6 +32,8 @@ _Static_assert(IVC_MAX_TIMEOUT_MS == TGOS_IVC_TIMEOUT_MS,
 /*
  * The view borrows the connection-owned mappings. The local window is
  * writable and the peer window is read-only; both become invalid at ivc_close.
+ * Calls on one IVC handle must be serialized; duplicated descriptors that
+ * resolve to the same session inherit the same serialization requirement.
  */
 struct starry_axivc_payload_view {
   uint64_t generation;

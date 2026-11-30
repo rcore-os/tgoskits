@@ -3,7 +3,9 @@ use core::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
-use crate::{IVC_RING_CAPACITY, IVC_SLOT_SIZE};
+use crate::{
+    IVC_MESSAGE_HEADER_SIZE, IVC_RING_CAPACITY, IVC_SLOT_FRAGMENT_CAPACITY, IVC_SLOT_SIZE,
+};
 
 /// Direction of a one-way IVC ring.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -78,6 +80,7 @@ impl IvcRing {
         self.head.load(Ordering::Relaxed) != self.tail.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
     pub(crate) fn try_push_slot(&self, slot: &[u8; IVC_SLOT_SIZE]) -> Result<(), IvcSlotError> {
         let tail = self.tail.load(Ordering::Relaxed);
         let head = self.head.load(Ordering::Acquire);
@@ -91,11 +94,31 @@ impl IvcRing {
         Ok(())
     }
 
+    pub(crate) fn try_push_frame(
+        &self,
+        header: &[u8; IVC_MESSAGE_HEADER_SIZE],
+        fragment: &[u8],
+    ) -> Result<(), IvcSlotError> {
+        debug_assert!(fragment.len() <= IVC_SLOT_FRAGMENT_CAPACITY);
+        let tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.load(Ordering::Acquire);
+        if tail.wrapping_sub(head) as usize >= IVC_RING_CAPACITY {
+            return Err(IvcSlotError::Full);
+        }
+
+        let slot_index = tail as usize % IVC_RING_CAPACITY;
+        self.slots[slot_index].write_frame(header, fragment);
+        self.tail.store(tail.wrapping_add(1), Ordering::Release);
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(crate) fn try_peek_slot(&self, output: &mut [u8; IVC_SLOT_SIZE]) -> bool {
         self.try_peek_slot_at(0, output)
     }
 
-    pub(crate) fn try_peek_slot_at(&self, offset: usize, output: &mut [u8; IVC_SLOT_SIZE]) -> bool {
+    #[cfg(test)]
+    fn try_peek_slot_at(&self, offset: usize, output: &mut [u8; IVC_SLOT_SIZE]) -> bool {
         let head = self.head.load(Ordering::Relaxed);
         let tail = self.tail.load(Ordering::Acquire);
         if offset >= IVC_RING_CAPACITY || offset >= tail.wrapping_sub(head) as usize {
@@ -107,6 +130,38 @@ impl IvcRing {
         let slot_index = head.wrapping_add(offset as u32) as usize % IVC_RING_CAPACITY;
         self.slots[slot_index].read(output);
         true
+    }
+
+    pub(crate) fn try_peek_header_at(
+        &self,
+        offset: usize,
+        output: &mut [u8; IVC_MESSAGE_HEADER_SIZE],
+    ) -> bool {
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        if offset >= IVC_RING_CAPACITY || offset >= tail.wrapping_sub(head) as usize {
+            return false;
+        }
+
+        let slot_index = head.wrapping_add(offset as u32) as usize % IVC_RING_CAPACITY;
+        self.slots[slot_index].read_header(output);
+        true
+    }
+
+    pub(crate) fn try_copy_fragment(&self, output: &mut [u8]) -> Result<(), IvcSlotError> {
+        debug_assert!(output.len() <= IVC_SLOT_FRAGMENT_CAPACITY);
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        if head == tail {
+            return Err(IvcSlotError::CursorOutOfRange {
+                producer: tail,
+                consumer: head,
+            });
+        }
+
+        let slot_index = head as usize % IVC_RING_CAPACITY;
+        self.slots[slot_index].copy_fragment(output);
+        Ok(())
     }
 
     pub(crate) fn pop_slot(&self) {
@@ -124,16 +179,50 @@ struct IvcSlot {
 }
 
 impl IvcSlot {
+    #[cfg(test)]
     fn write(&self, slot: &[u8; IVC_SLOT_SIZE]) {
         // SAFETY: The sole producer owns this in-bounds slot until `tail`
         // publishes it; acquiring `head` ensures the previous read is done.
         unsafe { self.bytes.get().write(*slot) };
     }
 
+    fn write_frame(&self, header: &[u8; IVC_MESSAGE_HEADER_SIZE], fragment: &[u8]) {
+        // SAFETY: The sole producer owns this in-bounds slot until `tail`
+        // publishes it; acquiring `head` ensures the previous read is done.
+        unsafe {
+            let slot = &mut *self.bytes.get();
+            slot[..IVC_MESSAGE_HEADER_SIZE].copy_from_slice(header);
+            slot[IVC_MESSAGE_HEADER_SIZE..IVC_MESSAGE_HEADER_SIZE + fragment.len()]
+                .copy_from_slice(fragment);
+            slot[IVC_MESSAGE_HEADER_SIZE + fragment.len()..].fill(0);
+        }
+    }
+
+    #[cfg(test)]
     fn read(&self, output: &mut [u8; IVC_SLOT_SIZE]) {
         // SAFETY: Acquiring `tail` makes this initialized slot visible to the
         // sole consumer; `head` is released only after copying all its bytes.
         unsafe { output.copy_from_slice(&*self.bytes.get()) };
+    }
+
+    fn read_header(&self, output: &mut [u8; IVC_MESSAGE_HEADER_SIZE]) {
+        // SAFETY: Acquiring `tail` makes this initialized slot visible to the
+        // sole consumer; `head` is released only after all frame bytes are read.
+        unsafe {
+            let slot = &*self.bytes.get();
+            output.copy_from_slice(&slot[..IVC_MESSAGE_HEADER_SIZE]);
+        }
+    }
+
+    fn copy_fragment(&self, output: &mut [u8]) {
+        // SAFETY: The sole consumer owns this slot until it publishes `head`.
+        // The frame header was already validated, so this range is in-bounds.
+        unsafe {
+            let slot = &*self.bytes.get();
+            output.copy_from_slice(
+                &slot[IVC_MESSAGE_HEADER_SIZE..IVC_MESSAGE_HEADER_SIZE + output.len()],
+            );
+        }
     }
 }
 

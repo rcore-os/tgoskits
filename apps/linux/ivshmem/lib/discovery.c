@@ -85,30 +85,177 @@ static uint32_t read_le32(const uint8_t *bytes)
            ((uint32_t)bytes[2] << 16) | ((uint32_t)bytes[3] << 24);
 }
 
-static int verify_transport_capability_body(const uint8_t *body)
+static int hex_digit(char value)
+{
+    if (value >= '0' && value <= '9') {
+        return value - '0';
+    }
+    if (value >= 'a' && value <= 'f') {
+        return value - 'a' + 10;
+    }
+    if (value >= 'A' && value <= 'F') {
+        return value - 'A' + 10;
+    }
+    return -1;
+}
+
+static int parse_bdf_digits(const char *text, size_t digits,
+                            unsigned *value)
+{
+    unsigned parsed = 0;
+
+    for (size_t index = 0; index < digits; index++) {
+        int digit = hex_digit(text[index]);
+
+        if (digit < 0) {
+            return IVSHMEM_ERR_ARGS;
+        }
+        parsed = (parsed << 4) | (unsigned)digit;
+    }
+    *value = parsed;
+    return IVSHMEM_OK;
+}
+
+/**
+ * Canonicalizes one PCI address and rejects path separators or malformed
+ * fields before the value can be interpolated into sysfs or /dev paths.
+ */
+static int canonical_bdf(const char *bdf, char out[16])
+{
+    unsigned domain;
+    unsigned bus;
+    unsigned device;
+    unsigned function;
+    int result;
+    int written;
+
+    if (bdf == NULL || strlen(bdf) != 12 || bdf[4] != ':' || bdf[7] != ':' ||
+        bdf[10] != '.') {
+        return IVSHMEM_ERR_ARGS;
+    }
+    result = parse_bdf_digits(bdf, 4, &domain);
+    if (result != IVSHMEM_OK) {
+        return result;
+    }
+    result = parse_bdf_digits(bdf + 5, 2, &bus);
+    if (result != IVSHMEM_OK) {
+        return result;
+    }
+    result = parse_bdf_digits(bdf + 8, 2, &device);
+    if (result != IVSHMEM_OK) {
+        return result;
+    }
+    result = parse_bdf_digits(bdf + 11, 1, &function);
+    if (result != IVSHMEM_OK) {
+        return result;
+    }
+    if (device > 0x1f || function > 0x7) {
+        return IVSHMEM_ERR_ARGS;
+    }
+    written = snprintf(out, 16, "%04x:%02x:%02x.%x", domain, bus, device,
+                       function);
+    return written == 12 ? IVSHMEM_OK : IVSHMEM_ERR_ARGS;
+}
+
+static int transport_from_profile(uint8_t revision, uint16_t protocol,
+                                  enum ivshmem_bar2_transport *transport)
+{
+    if (revision == IVSHMEM_REVISION_NC &&
+        protocol == IVSHMEM_TRANSPORT_PROTOCOL_NC) {
+        *transport = IVSHMEM_BAR2_NC;
+        return IVSHMEM_OK;
+    }
+    if (revision == IVSHMEM_REVISION_WB &&
+        protocol == IVSHMEM_TRANSPORT_PROTOCOL_WB) {
+        *transport = IVSHMEM_BAR2_WB;
+        return IVSHMEM_OK;
+    }
+    return IVSHMEM_ERR_PROFILE;
+}
+
+static int validate_message_lane_geometry(uint32_t max_peers,
+                                          uint32_t output_size)
+{
+    uint32_t peer_lanes;
+    uint32_t lane_stride;
+
+    if (max_peers < 3 || max_peers > IVSHMEM_MAX_PROFILE_PEERS) {
+        return 0;
+    }
+    peer_lanes = max_peers - 1U;
+    lane_stride =
+        (output_size / peer_lanes) & ~(uint32_t)(IVSHMEM_REG_PAGE_SIZE - 1U);
+    return lane_stride >= 3U * IVSHMEM_REG_PAGE_SIZE;
+}
+
+static int validate_epoch_layout(uint32_t max_peers, uint32_t epoch_offset,
+                                 uint32_t epoch_stride)
+{
+    uint64_t expected_offset =
+        max_peers < IVSHMEM_STATE_EPOCH_LARGE_PEERS
+            ? IVSHMEM_STATE_EPOCH_OFFSET
+            : IVSHMEM_STATE_EPOCH_OFFSET_LARGE;
+    uint64_t state_bytes = (uint64_t)max_peers * sizeof(uint32_t);
+    uint64_t epoch_end =
+        (uint64_t)epoch_offset +
+        (uint64_t)(max_peers - 1U) * epoch_stride + sizeof(uint64_t);
+
+    return epoch_offset == expected_offset &&
+           epoch_stride == IVSHMEM_STATE_EPOCH_STRIDE &&
+           (epoch_offset % sizeof(uint64_t)) == 0U &&
+           state_bytes <= epoch_offset &&
+           epoch_end <= IVSHMEM_REG_PAGE_SIZE;
+}
+
+static int verify_transport_capability_body(
+    const uint8_t *body, uint8_t revision,
+    struct ivshmem_transport_metadata *metadata)
 {
     uint8_t length = body[0];
     uint8_t version = body[1];
     uint32_t magic = read_le32(body + 2);
-    uint16_t protocol = read_le16(body + 6);
+    uint32_t protocol_and_padding = read_le32(body + 6);
+    uint16_t protocol = (uint16_t)protocol_and_padding;
     uint32_t features = read_le32(body + 10);
     uint32_t epoch_offset = read_le32(body + 14);
     uint32_t epoch_stride = read_le32(body + 18);
     uint32_t common_size = read_le32(body + 22);
     uint32_t output_size = read_le32(body + 26);
     uint32_t max_peers = read_le32(body + 30);
+    enum ivshmem_bar2_transport transport = IVSHMEM_BAR2_NC;
 
     if (length != IVSHMEM_TRANSPORT_CAP_LENGTH ||
         version != IVSHMEM_TRANSPORT_CAP_VERSION ||
         magic != IVSHMEM_TRANSPORT_CAP_MAGIC ||
-        protocol != IVSHMEM_TRANSPORT_PROTOCOL ||
+        (protocol_and_padding >> 16) != 0 ||
         (features & IVSHMEM_TRANSPORT_FEATURE_PEER_EPOCH) == 0 ||
-        epoch_offset != IVSHMEM_STATE_EPOCH_OFFSET ||
-        epoch_stride != IVSHMEM_STATE_EPOCH_STRIDE ||
         common_size % IVSHMEM_REG_PAGE_SIZE != 0 || output_size == 0 ||
         output_size % IVSHMEM_REG_PAGE_SIZE != 0 || max_peers == 0 ||
-        max_peers > IVSHMEM_MAX_PROFILE_PEERS) {
+        max_peers > IVSHMEM_MAX_PROFILE_PEERS ||
+        !validate_epoch_layout(max_peers, epoch_offset, epoch_stride)) {
         return IVSHMEM_ERR_PROFILE;
+    }
+    if (transport_from_profile(revision, protocol, &transport) !=
+        IVSHMEM_OK) {
+        return IVSHMEM_ERR_PROFILE;
+    }
+    if ((features & IVSHMEM_TRANSPORT_FEATURE_MESSAGE_LANES) != 0 &&
+        !validate_message_lane_geometry(max_peers, output_size)) {
+        return IVSHMEM_ERR_PROFILE;
+    }
+    if (transport == IVSHMEM_BAR2_WB) {
+        if (common_size != 0 || max_peers < 2 ||
+            (max_peers != 2 &&
+             (features & IVSHMEM_TRANSPORT_FEATURE_MESSAGE_LANES) == 0)) {
+            return IVSHMEM_ERR_PROFILE;
+        }
+    }
+    if (metadata != NULL) {
+        metadata->features = features;
+        metadata->max_peers = max_peers;
+        metadata->epoch_offset = epoch_offset;
+        metadata->epoch_stride = epoch_stride;
+        metadata->bar2_transport = transport;
     }
     return IVSHMEM_OK;
 }
@@ -120,7 +267,9 @@ static int verify_transport_capability_body(const uint8_t *body)
  * ivshmem. Binding requires this capability because the register, geometry,
  * lifecycle, and Message V1 semantics differ from that device family.
  */
-static int verify_axvisor_capability(const char *dir)
+static int verify_axvisor_capability(
+    const char *dir, uint8_t revision,
+    struct ivshmem_transport_metadata *metadata)
 {
     char path[IVSHMEM_PATH_MAX];
     uint8_t header[2];
@@ -166,7 +315,7 @@ static int verify_axvisor_capability(const char *dir)
                 return IVSHMEM_ERR_PROFILE;
             }
             close(fd);
-            return verify_transport_capability_body(body);
+            return verify_transport_capability_body(body, revision, metadata);
         }
         next = header[1] & IVSHMEM_CAPABILITY_POINTER_MASK;
         if (next == offset || (next != 0 && next < offset + 2)) {
@@ -187,7 +336,8 @@ static int verify_axvisor_capability(const char *dir)
  *         transport capability differ, and
  *         IVSHMEM_ERR_IO when the attributes cannot be read.
  */
-static int verify_profile(const char *dir)
+static int verify_profile(const char *dir,
+                          struct ivshmem_transport_metadata *metadata)
 {
     unsigned long vendor = 0;
     unsigned long device = 0;
@@ -217,10 +367,11 @@ static int verify_profile(const char *dir)
         return IVSHMEM_ERR_PROFILE;
     }
     /* A revision mismatch must surface, not silently bind. */
-    if (revision != IVSHMEM_REVISION) {
+    if (revision != IVSHMEM_REVISION_NC &&
+        revision != IVSHMEM_REVISION_WB) {
         return IVSHMEM_ERR_PROFILE;
     }
-    return verify_axvisor_capability(dir);
+    return verify_axvisor_capability(dir, revision, metadata);
 }
 
 static int device_matches_identity(const char *dir, int *matches)
@@ -245,11 +396,22 @@ static int open_device(const char *devices_root, const char *bdf,
                        struct ivshmem_device **out)
 {
     struct stat directory;
+    struct ivshmem_transport_metadata transport = { 0 };
+    char canonical[16];
     char path[IVSHMEM_PATH_MAX];
     struct ivshmem_device *dev;
+    int written;
     int result;
 
-    snprintf(path, sizeof(path), "%s/%s", devices_root, bdf);
+    result = canonical_bdf(bdf, canonical);
+    if (result != IVSHMEM_OK) {
+        return result;
+    }
+    written =
+        snprintf(path, sizeof(path), "%s/%s", devices_root, canonical);
+    if (written < 0 || (size_t)written >= sizeof(path)) {
+        return IVSHMEM_ERR_ARGS;
+    }
     /* A missing explicit BDF is an absent device, not an IO failure. */
     if (stat(path, &directory) != 0 || !S_ISDIR(directory.st_mode)) {
         return IVSHMEM_ERR_NOT_FOUND;
@@ -263,23 +425,38 @@ static int open_device(const char *devices_root, const char *bdf,
     for (size_t bar = 0; bar < IVSHMEM_MAX_BARS; bar++) {
         dev->bars[bar].fd = -1;
     }
-    snprintf(dev->bdf, sizeof(dev->bdf), "%s", bdf);
-    snprintf(dev->sysfs_dir, sizeof(dev->sysfs_dir), "%s/%s", devices_root,
-             bdf);
+    written = snprintf(dev->bdf, sizeof(dev->bdf), "%s", canonical);
+    if (written < 0 || (size_t)written >= sizeof(dev->bdf)) {
+        free(dev);
+        return IVSHMEM_ERR_ARGS;
+    }
+    written = snprintf(dev->sysfs_dir, sizeof(dev->sysfs_dir), "%s/%s",
+                       devices_root, canonical);
+    if (written < 0 || (size_t)written >= sizeof(dev->sysfs_dir)) {
+        free(dev);
+        return IVSHMEM_ERR_ARGS;
+    }
 
-    result = verify_profile(dev->sysfs_dir);
+    result = verify_profile(dev->sysfs_dir, &transport);
     if (result != IVSHMEM_OK) {
         free(dev);
         return result;
     }
+    dev->transport_features = transport.features;
+    dev->transport_max_peers = transport.max_peers;
+    dev->transport_epoch_offset = transport.epoch_offset;
+    dev->transport_epoch_stride = transport.epoch_stride;
+    dev->bar2_transport = transport.bar2_transport;
     *out = dev;
     return IVSHMEM_OK;
 }
 
 static int name_is_bdf(const char *name)
 {
-    /* PCI BDFs are "dddd:bb:dd.f"; reject dot-prefixed sysfs noise. */
-    return name[0] != '.';
+    char canonical[16];
+
+    return canonical_bdf(name, canonical) == IVSHMEM_OK &&
+           strcmp(name, canonical) == 0;
 }
 
 static int compare_names(const void *left, const void *right)
@@ -347,8 +524,14 @@ static int scan_devices(const char *devices_root, struct ivshmem_device **out)
     for (index = 0; index < count; index++) {
         char path[IVSHMEM_PATH_MAX];
         int identity_matches = 0;
+        int written;
 
-        snprintf(path, sizeof(path), "%s/%s", devices_root, names[index]);
+        written =
+            snprintf(path, sizeof(path), "%s/%s", devices_root, names[index]);
+        if (written < 0 || (size_t)written >= sizeof(path)) {
+            result = IVSHMEM_ERR_ARGS;
+            break;
+        }
         result = device_matches_identity(path, &identity_matches);
         if (result != IVSHMEM_OK) {
             break;
@@ -358,7 +541,7 @@ static int scan_devices(const char *devices_root, struct ivshmem_device **out)
         }
         /* Verify the full profile now so a revision mismatch surfaces even
          * when another matching device follows. */
-        result = verify_profile(path);
+        result = verify_profile(path, NULL);
         if (result != IVSHMEM_OK) {
             break;
         }
@@ -397,6 +580,16 @@ int ivshmem_find_at(const char *devices_root, const char *bdf,
 int ivshmem_find_device(const char *bdf, struct ivshmem_device **out)
 {
     return ivshmem_find_at(IVSHMEM_SYSFS_DEVICES, bdf, out);
+}
+
+uint32_t ivshmem_transport_features(const struct ivshmem_device *dev)
+{
+    return dev == NULL ? 0 : dev->transport_features;
+}
+
+int ivshmem_bar2_is_write_back(const struct ivshmem_device *dev)
+{
+    return dev != NULL && dev->bar2_transport == IVSHMEM_BAR2_WB;
 }
 
 void ivshmem_device_close(struct ivshmem_device *dev)

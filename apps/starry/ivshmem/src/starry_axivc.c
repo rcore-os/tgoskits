@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
 #include "starry_axivc.h"
+#include "ivc_lane_internal.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -26,10 +27,44 @@ struct starry_axivc_payload_info {
 #define TGOS_STARRY_AXIVC_PAYLOAD_INFO                                         \
   _IOR(0x49, 0x06, struct starry_axivc_payload_info)
 
+struct starry_axivc_peer_list {
+  uint64_t peers;
+  uint64_t capacity;
+  uint64_t count;
+  uint32_t local_peer;
+  uint32_t max_peers;
+};
+
+#define TGOS_STARRY_AXIVC_LIST_PEERS                                           \
+  _IOWR(0x49, 0x07, struct starry_axivc_peer_list)
+
+struct starry_axivc_shared_arg {
+  uint32_t operation;
+  uint32_t offset;
+  uint32_t len;
+  uint32_t sequence;
+};
+
+#define TGOS_STARRY_AXIVC_SHARED_ARG                                           \
+  _IOWR(0x49, 0x08, struct starry_axivc_shared_arg)
+
+#define TGOS_STARRY_AXIVC_SHARED_TX_CHECK 1U
+#define TGOS_STARRY_AXIVC_SHARED_TX_COMMIT 2U
+#define TGOS_STARRY_AXIVC_SHARED_RX_POLL 3U
+#define TGOS_STARRY_AXIVC_SHARED_RX_RELEASE 4U
+
 _Static_assert(sizeof(struct starry_axivc_payload_info) == 0x28,
                "payload info ABI must remain 40 bytes");
 _Static_assert((uint32_t)TGOS_STARRY_AXIVC_PAYLOAD_INFO == 0x80284906U,
                "payload info ioctl must remain _IOR(0x49, 6, payload_info)");
+_Static_assert(sizeof(struct starry_axivc_peer_list) == 0x20,
+               "peer list ABI must remain 32 bytes");
+_Static_assert((uint32_t)TGOS_STARRY_AXIVC_LIST_PEERS == 0xC0204907U,
+               "peer list ioctl must remain _IOWR(0x49, 7, peer_list)");
+_Static_assert(sizeof(struct starry_axivc_shared_arg) == 0x10,
+               "shared payload ABI must remain 16 bytes");
+_Static_assert((uint32_t)TGOS_STARRY_AXIVC_SHARED_ARG == 0xC0104908U,
+               "shared payload ioctl must remain _IOWR(0x49, 8, shared_arg)");
 
 struct ivc {
   int fd;
@@ -94,8 +129,46 @@ static int starry_timeout_valid(int32_t timeout_ms) {
   return timeout_ms >= 0 && timeout_ms <= IVC_MAX_TIMEOUT_MS;
 }
 
+static struct ivc *starry_connection_alloc(int fd) {
+  struct ivc *connection = calloc(1U, sizeof(*connection));
+
+  if (connection == NULL) {
+    close(fd);
+    return NULL;
+  }
+  connection->fd = fd;
+  return connection;
+}
+
+int ivc_list_peers(uint16_t *peers, size_t cap) {
+  struct starry_axivc_peer_list list;
+  int fd;
+  int error;
+
+  if (peers == NULL && cap != 0U) {
+    return -EINVAL;
+  }
+  fd = open(TGOS_STARRY_AXIVC_MANAGER, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+  if (fd < 0) {
+    return -errno;
+  }
+  memset(&list, 0, sizeof(list));
+  list.peers = (uint64_t)(uintptr_t)peers;
+  list.capacity = (uint64_t)cap;
+  if (ioctl(fd, (int)(uint32_t)TGOS_STARRY_AXIVC_LIST_PEERS, &list) != 0) {
+    error = errno;
+    close(fd);
+    return -error;
+  }
+  close(fd);
+  if (list.count > (uint64_t)SIZE_MAX) {
+    return -EOVERFLOW;
+  }
+  return (int)list.count;
+}
+
 int ivc_open(struct ivc **out) {
-  struct ivc *connection;
+  int peer_count;
   int fd;
 
   if (out == NULL) {
@@ -103,18 +176,284 @@ int ivc_open(struct ivc **out) {
   }
   *out = NULL;
 
+  peer_count = ivc_list_peers(NULL, 0);
+  if (peer_count > 1) {
+    return -EDESTADDRREQ;
+  }
+  if (peer_count < 0 && peer_count != -ENOTTY && peer_count != -ENOENT) {
+    return peer_count;
+  }
+
   fd = open(TGOS_STARRY_AXIVC_DEVICE, O_RDWR | O_CLOEXEC | O_NONBLOCK);
   if (fd < 0) {
     return -errno;
   }
-  connection = calloc(1U, sizeof(*connection));
-  if (connection == NULL) {
-    close(fd);
+  *out = starry_connection_alloc(fd);
+  if (*out == NULL) {
     return -ENOMEM;
   }
-  connection->fd = fd;
-  *out = connection;
   return 0;
+}
+
+int ivc_open_peer(uint16_t peer_id, struct ivc **out) {
+  uint16_t peers[IVC_LANE_MAX_PEERS];
+  char path[32];
+  int peer_count;
+  int path_len;
+  int index;
+  int found = 0;
+  int fd;
+
+  if (out == NULL) {
+    return -EINVAL;
+  }
+  *out = NULL;
+  peer_count = ivc_list_peers(peers, sizeof(peers) / sizeof(peers[0]));
+  if (peer_count < 0) {
+    return peer_count;
+  }
+  if (peer_count <= 1) {
+    return -EOPNOTSUPP;
+  }
+  if (peer_count > (int)(sizeof(peers) / sizeof(peers[0]))) {
+    return -EINVAL;
+  }
+  for (index = 0; index < peer_count; index++) {
+    if (peers[index] == peer_id) {
+      found = 1;
+      break;
+    }
+  }
+  if (!found) {
+    return -EINVAL;
+  }
+  path_len = snprintf(path, sizeof(path), TGOS_STARRY_AXIVC_PEER_DEVICE_FORMAT,
+                      (unsigned int)peer_id);
+  if (path_len < 0 || (size_t)path_len >= sizeof(path)) {
+    return -EINVAL;
+  }
+  fd = open(path, O_RDWR | O_CLOEXEC | O_NONBLOCK);
+  if (fd < 0) {
+    return -errno;
+  }
+  *out = starry_connection_alloc(fd);
+  if (*out == NULL) {
+    return -ENOMEM;
+  }
+  return 0;
+}
+
+static int starry_shared_ioctl(struct ivc *connection,
+                               struct starry_axivc_shared_arg *request) {
+  if (ioctl(connection->fd, (int)(uint32_t)TGOS_STARRY_AXIVC_SHARED_ARG,
+            request) != 0) {
+    return starry_error_from_errno(connection, errno);
+  }
+  return 0;
+}
+
+static int starry_wait_shared(uint64_t deadline) {
+  struct timespec delay;
+  uint64_t now;
+  uint64_t remaining_us;
+
+  for (;;) {
+    now = starry_now_us();
+    if (now >= deadline) {
+      return -EAGAIN;
+    }
+    remaining_us = deadline - now;
+    if (remaining_us > 1000U) {
+      remaining_us = 1000U;
+    }
+    delay.tv_sec = 0;
+    delay.tv_nsec = (long)remaining_us * 1000L;
+    if (nanosleep(&delay, NULL) == 0) {
+      return 0;
+    }
+    if (errno != EINTR) {
+      return -errno;
+    }
+  }
+}
+
+static int starry_shared_required(uint32_t offset, uint32_t len,
+                                  size_t *required) {
+  uint64_t end;
+
+  if (len == 0U) {
+    return -EINVAL;
+  }
+  end = (uint64_t)offset + (uint64_t)len;
+  if (end > (uint64_t)SIZE_MAX) {
+    return -EINVAL;
+  }
+  *required = (size_t)end;
+  return 0;
+}
+
+static int starry_shared_range_valid(struct ivc *connection, uint32_t offset,
+                                     uint32_t len, size_t *required) {
+  int error = starry_shared_required(offset, len, required);
+
+  if (error != 0) {
+    return error;
+  }
+  if (*required > connection->capacity) {
+    return -EINVAL;
+  }
+  return 0;
+}
+
+int ivc_write_shared(struct ivc *connection, uint32_t offset, uint32_t len,
+                     int32_t timeout_ms, void (*fill)(void *, size_t, void *),
+                     void *context) {
+  struct starry_axivc_shared_arg request;
+  struct starry_axivc_payload_view view;
+  uint64_t deadline;
+  size_t required;
+  int error;
+
+  if (connection == NULL || fill == NULL || len == 0U ||
+      !starry_timeout_valid(timeout_ms)) {
+    return -EINVAL;
+  }
+  if (connection->failed) {
+    return -EPIPE;
+  }
+  deadline = starry_now_us() + (uint64_t)timeout_ms * 1000ULL;
+
+  for (;;) {
+    memset(&request, 0, sizeof(request));
+    request.operation = TGOS_STARRY_AXIVC_SHARED_TX_CHECK;
+    request.offset = offset;
+    request.len = len;
+    error = starry_shared_ioctl(connection, &request);
+    if (error == 0) {
+      break;
+    }
+    if (error != -EAGAIN) {
+      return error;
+    }
+    error = starry_wait_shared(deadline);
+    if (error != 0) {
+      return error;
+    }
+  }
+
+  error = starry_shared_required(offset, len, &required);
+  if (error != 0) {
+    return error;
+  }
+  error = starry_axivc_payload_get(connection, required, &view);
+  if (error != 0) {
+    return error;
+  }
+  error = starry_shared_range_valid(connection, offset, len, &required);
+  if (error != 0) {
+    return error;
+  }
+  if (connection->local_payload == NULL) {
+    return -EPROTO;
+  }
+
+  /*
+   * The callback writes directly into the connection-owned BAR2 alias. No
+   * kernel or cross-lane lock is held while userspace code runs.
+   */
+  fill(connection->local_payload + offset, len, context);
+
+  for (;;) {
+    memset(&request, 0, sizeof(request));
+    request.operation = TGOS_STARRY_AXIVC_SHARED_TX_COMMIT;
+    request.offset = offset;
+    request.len = len;
+    error = starry_shared_ioctl(connection, &request);
+    if (error == 0) {
+      return 0;
+    }
+    if (error != -EAGAIN) {
+      return error;
+    }
+    error = starry_wait_shared(deadline);
+    if (error != 0) {
+      return error;
+    }
+  }
+}
+
+int ivc_read_shared(struct ivc *connection, int32_t timeout_ms,
+                    void (*consume)(const void *, size_t, void *),
+                    void *context) {
+  struct starry_axivc_shared_arg request;
+  struct starry_axivc_payload_view view;
+  uint64_t deadline;
+  size_t required;
+  int error;
+
+  if (connection == NULL || consume == NULL ||
+      !starry_timeout_valid(timeout_ms)) {
+    return -EINVAL;
+  }
+  if (connection->failed) {
+    return -EPIPE;
+  }
+  deadline = starry_now_us() + (uint64_t)timeout_ms * 1000ULL;
+
+  for (;;) {
+    memset(&request, 0, sizeof(request));
+    request.operation = TGOS_STARRY_AXIVC_SHARED_RX_POLL;
+    error = starry_shared_ioctl(connection, &request);
+    if (error == 0) {
+      break;
+    }
+    if (error != -EAGAIN) {
+      return error;
+    }
+    error = starry_wait_shared(deadline);
+    if (error != 0) {
+      return error;
+    }
+  }
+
+  if (request.sequence == 0U) {
+    return -EPROTO;
+  }
+  error = starry_shared_required(request.offset, request.len, &required);
+  if (error != 0) {
+    return error;
+  }
+  error = starry_axivc_payload_get(connection, required, &view);
+  if (error != 0) {
+    return error;
+  }
+  error = starry_shared_range_valid(connection, request.offset, request.len,
+                                    &required);
+  if (error != 0) {
+    return error;
+  }
+  if (connection->peer_payload == NULL) {
+    return -EPROTO;
+  }
+
+  consume(connection->peer_payload + request.offset, request.len, context);
+
+  for (;;) {
+    struct starry_axivc_shared_arg release = request;
+
+    release.operation = TGOS_STARRY_AXIVC_SHARED_RX_RELEASE;
+    error = starry_shared_ioctl(connection, &release);
+    if (error == 0) {
+      return 0;
+    }
+    if (error != -EAGAIN) {
+      return error;
+    }
+    error = starry_wait_shared(deadline);
+    if (error != 0) {
+      return error;
+    }
+  }
 }
 
 int starry_axivc_payload_get(struct ivc *connection,
@@ -390,6 +729,12 @@ const char *starry_error_name(int error) {
     return "timeout";
   case EINVAL:
     return "invalid-argument";
+  case EDESTADDRREQ:
+    return "destination-required";
+  case EOPNOTSUPP:
+    return "unsupported";
+  case EBUSY:
+    return "busy";
   case EPIPE:
     return "peer-closed";
   case ENOSPC:

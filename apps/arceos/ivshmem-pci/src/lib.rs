@@ -22,6 +22,7 @@ pub use arceos::{
 #[cfg(feature = "arceos")]
 pub use ivc::{
     IVC_MAX_RECORD_BYTES, IVC_MAX_TIMEOUT_MS, IvcDevice, IvcDeviceError, IvcDeviceInfo,
-    IvcEndpoint, IvcEndpointInfo, IvcError, IvcPeerRole, IvcPendingEndpoint, IvcPendingInfo,
-    IvcSession, ivc_close, ivc_open, ivc_recv, ivc_send,
+    IvcEndpoint, IvcEndpointInfo, IvcError, IvcPeerList, IvcPeerRole, IvcPendingEndpoint,
+    IvcPendingInfo, IvcSession, ivc_close, ivc_list_peers, ivc_open, ivc_open_peer,
+    ivc_read_shared, ivc_recv, ivc_send, ivc_write_shared,
 };

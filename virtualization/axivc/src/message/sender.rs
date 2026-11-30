@@ -2,10 +2,10 @@ use core::cmp;
 
 use super::{
     IvcMessageError, IvcMessageId, IvcMessageMeta, IvcSendProgress,
-    frame::{FrameSpec, encode_frame},
+    frame::{FrameSpec, encode_header},
 };
 use crate::{
-    IVC_SLOT_FRAGMENT_CAPACITY, IVC_SLOT_SIZE,
+    IVC_MESSAGE_HEADER_SIZE, IVC_SLOT_FRAGMENT_CAPACITY,
     endpoint::{IvcSlotProducer, slot_error},
     ring::IvcSlotError,
 };
@@ -132,8 +132,8 @@ impl<'a> IvcMessageSender<'a> {
             let next_sent = sending.sent + fragment_len as u64;
             let complete = next_sent == sending.meta.len();
             let fragment = &input[consumed..consumed + fragment_len];
-            let slot = encode_message_slot(sending, complete, fragment)?;
-            match self.producer.try_push_slot(&slot) {
+            let header = encode_message_header(sending, complete, fragment.len())?;
+            match self.producer.try_push_frame(&header, fragment) {
                 Ok(()) => {}
                 Err(IvcSlotError::Full) => break,
                 Err(error) => return Err(slot_error(error)),
@@ -175,9 +175,9 @@ impl<'a> IvcMessageSender<'a> {
             return Ok(());
         }
 
-        let mut slot = [0u8; IVC_SLOT_SIZE];
-        encode_frame(
-            &mut slot,
+        let mut header = [0u8; IVC_MESSAGE_HEADER_SIZE];
+        encode_header(
+            &mut header,
             FrameSpec {
                 message_id: sending.meta.id(),
                 message_len: sending.meta.len(),
@@ -185,9 +185,11 @@ impl<'a> IvcMessageSender<'a> {
                 last: false,
                 abort: true,
             },
-            &[],
+            0,
         )?;
-        self.producer.try_push_slot(&slot).map_err(slot_error)?;
+        self.producer
+            .try_push_frame(&header, &[])
+            .map_err(slot_error)?;
         self.state = SendState::Idle;
         Ok(())
     }
@@ -196,8 +198,8 @@ impl<'a> IvcMessageSender<'a> {
         &mut self,
         sending: SendingMessage,
     ) -> Result<IvcSendProgress, IvcMessageError> {
-        let slot = encode_message_slot(sending, true, &[])?;
-        match self.producer.try_push_slot(&slot) {
+        let header = encode_message_header(sending, true, 0)?;
+        match self.producer.try_push_frame(&header, &[]) {
             Ok(()) => {}
             Err(IvcSlotError::Full) => return Ok(IvcSendProgress::new(0, 0, false)),
             Err(error) => return Err(slot_error(error)),
@@ -207,14 +209,14 @@ impl<'a> IvcMessageSender<'a> {
     }
 }
 
-fn encode_message_slot(
+fn encode_message_header(
     sending: SendingMessage,
     complete: bool,
-    fragment: &[u8],
-) -> Result<[u8; IVC_SLOT_SIZE], IvcMessageError> {
-    let mut slot = [0u8; IVC_SLOT_SIZE];
-    encode_frame(
-        &mut slot,
+    fragment_len: usize,
+) -> Result<[u8; IVC_MESSAGE_HEADER_SIZE], IvcMessageError> {
+    let mut header = [0u8; IVC_MESSAGE_HEADER_SIZE];
+    encode_header(
+        &mut header,
         FrameSpec {
             message_id: sending.meta.id(),
             message_len: sending.meta.len(),
@@ -222,9 +224,9 @@ fn encode_message_slot(
             last: complete,
             abort: false,
         },
-        fragment,
+        fragment_len,
     )?;
-    Ok(slot)
+    Ok(header)
 }
 
 #[derive(Clone, Copy)]

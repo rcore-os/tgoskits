@@ -2,9 +2,11 @@
  * BAR mapping, register access, and the polling event backend.
  *
  * All addressing is BAR-relative: the adapter reads each BAR's size from the
- * sysfs `resource` table and maps the corresponding `resourceN` file, so no
- * caller ever stores a hypervisor-assigned absolute address. The polling
- * backend owns the W1C handshake on Event Status so callers cannot get the
+ * sysfs `resource` table, so no caller ever stores a hypervisor-assigned
+ * absolute address. BAR0 always uses sysfs resource0. NC BAR2 uses
+ * resource2_wc, while WB BAR2 uses only the managed-guest misc node named by
+ * the canonical BDF stored in the verified device. The polling backend owns
+ * the W1C handshake on Event Status so callers cannot get the
  * clear-then-recheck order wrong.
  */
 #define _XOPEN_SOURCE 700
@@ -19,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -28,6 +31,7 @@
 
 #define IVSHMEM_UIO_CLASS "/sys/class/uio"
 #define IVSHMEM_DEVICE_ROOT "/dev"
+#define IVSHMEM_WB_DEVICE_PREFIX "tgos-ivshmem-"
 
 struct ivshmem_backend {
     struct ivshmem_device *dev;
@@ -81,16 +85,48 @@ static int is_mappable_bar(uint8_t bar)
     return bar == IVSHMEM_BAR_REGISTERS || bar == IVSHMEM_BAR_SHARED;
 }
 
-static const char *bar_resource_name(uint8_t bar)
+static int open_bar_source(const struct ivshmem_device *dev, uint8_t bar,
+                           const char *wb_device_root, int *fd)
 {
-    static __thread char name[32];
+    char path[IVSHMEM_PATH_MAX];
+    struct stat status;
+    int require_character_device = 0;
+    int flags;
+    int written;
 
-    /* BAR2 is advertised as prefetchable. Linux exposes its write-combining
-     * mapping as resource2_wc, which is Normal non-cacheable on AArch64. Do
-     * not silently fall back to the Device-mapped resource2 file. */
-    snprintf(name, sizeof(name), "resource%u%s", (unsigned)bar,
-             bar == IVSHMEM_BAR_SHARED ? "_wc" : "");
-    return name;
+    if (bar == IVSHMEM_BAR_REGISTERS) {
+        written =
+            snprintf(path, sizeof(path), "%s/resource0", dev->sysfs_dir);
+        flags = O_RDWR | O_SYNC;
+    } else if (dev->bar2_transport == IVSHMEM_BAR2_WB) {
+        if (wb_device_root == NULL) {
+            return IVSHMEM_ERR_ARGS;
+        }
+        written = snprintf(path, sizeof(path), "%s/%s%s", wb_device_root,
+                           IVSHMEM_WB_DEVICE_PREFIX, dev->bdf);
+        flags = O_RDWR | O_CLOEXEC;
+        require_character_device = 1;
+    } else {
+        /* resource2_wc is Normal non-cacheable on AArch64. Never fall back
+         * to the Device-mapped resource2 file when this path is absent. */
+        written = snprintf(path, sizeof(path), "%s/resource2_wc",
+                           dev->sysfs_dir);
+        flags = O_RDWR | O_SYNC;
+    }
+    if (written < 0 || (size_t)written >= sizeof(path)) {
+        return IVSHMEM_ERR_MMAP;
+    }
+    *fd = open(path, flags);
+    if (*fd < 0) {
+        return IVSHMEM_ERR_MMAP;
+    }
+    if (require_character_device &&
+        (fstat(*fd, &status) != 0 || !S_ISCHR(status.st_mode))) {
+        close(*fd);
+        *fd = -1;
+        return IVSHMEM_ERR_MMAP;
+    }
+    return IVSHMEM_OK;
 }
 
 int ivshmem_bar_size(const struct ivshmem_device *dev, uint8_t bar,
@@ -98,6 +134,7 @@ int ivshmem_bar_size(const struct ivshmem_device *dev, uint8_t bar,
 {
     char path[IVSHMEM_PATH_MAX];
     FILE *file;
+    int written;
     unsigned long start = 0;
     unsigned long end = 0;
     unsigned long flags = 0;
@@ -109,7 +146,10 @@ int ivshmem_bar_size(const struct ivshmem_device *dev, uint8_t bar,
     if (dev == NULL || size == NULL || bar >= IVSHMEM_MAX_BARS) {
         return IVSHMEM_ERR_ARGS;
     }
-    snprintf(path, sizeof(path), "%s/resource", dev->sysfs_dir);
+    written = snprintf(path, sizeof(path), "%s/resource", dev->sysfs_dir);
+    if (written < 0 || (size_t)written >= sizeof(path)) {
+        return IVSHMEM_ERR_IO;
+    }
     file = fopen(path, "r");
     if (file == NULL) {
         return IVSHMEM_ERR_IO;
@@ -141,10 +181,9 @@ int ivshmem_bar_size(const struct ivshmem_device *dev, uint8_t bar,
     return IVSHMEM_OK;
 }
 
-int ivshmem_map_bar(struct ivshmem_device *dev, uint8_t bar, void **map,
-                    size_t *size)
+int ivshmem_map_bar_at(struct ivshmem_device *dev, uint8_t bar,
+                       const char *wb_device_root, void **map, size_t *size)
 {
-    char path[IVSHMEM_PATH_MAX];
     struct ivshmem_mapping *mapping;
     size_t bar_bytes = 0;
     int result;
@@ -171,11 +210,9 @@ int ivshmem_map_bar(struct ivshmem_device *dev, uint8_t bar, void **map,
     if (result != IVSHMEM_OK) {
         return result;
     }
-    snprintf(path, sizeof(path), "%s/%s", dev->sysfs_dir,
-             bar_resource_name(bar));
-    mapping->fd = open(path, O_RDWR | O_SYNC);
-    if (mapping->fd < 0) {
-        return IVSHMEM_ERR_MMAP;
+    result = open_bar_source(dev, bar, wb_device_root, &mapping->fd);
+    if (result != IVSHMEM_OK) {
+        return result;
     }
     mapping->map = mmap(NULL, bar_bytes, PROT_READ | PROT_WRITE, MAP_SHARED,
                         mapping->fd, 0);
@@ -188,6 +225,12 @@ int ivshmem_map_bar(struct ivshmem_device *dev, uint8_t bar, void **map,
     *map = mapping->map;
     *size = mapping->size;
     return IVSHMEM_OK;
+}
+
+int ivshmem_map_bar(struct ivshmem_device *dev, uint8_t bar, void **map,
+                    size_t *size)
+{
+    return ivshmem_map_bar_at(dev, bar, IVSHMEM_DEVICE_ROOT, map, size);
 }
 
 static const struct ivshmem_mapping *register_mapping(
@@ -266,16 +309,25 @@ int ivshmem_observe_peer_epoch(const struct ivshmem_device *dev,
     if (dev == NULL || epoch == NULL) {
         return IVSHMEM_ERR_ARGS;
     }
-    if (peer >= IVSHMEM_MAX_PROFILE_PEERS) {
+    if (peer >= dev->transport_max_peers) {
+        return IVSHMEM_ERR_ARGS;
+    }
+    if (dev->transport_epoch_stride == 0) {
         return IVSHMEM_ERR_ARGS;
     }
     mapping = &dev->bars[IVSHMEM_BAR_SHARED];
     if (mapping->map == NULL) {
         return IVSHMEM_ERR_BACKEND;
     }
-    offset = IVSHMEM_STATE_EPOCH_OFFSET +
-             (size_t)peer * IVSHMEM_STATE_EPOCH_STRIDE;
-    if (offset + sizeof(*epoch_value) > mapping->size) {
+    if ((size_t)peer >
+        (SIZE_MAX - dev->transport_epoch_offset) /
+            dev->transport_epoch_stride) {
+        return IVSHMEM_ERR_ARGS;
+    }
+    offset = (size_t)dev->transport_epoch_offset +
+             (size_t)peer * dev->transport_epoch_stride;
+    if (offset > mapping->size ||
+        sizeof(*epoch_value) > mapping->size - offset) {
         return IVSHMEM_ERR_ARGS;
     }
     epoch_value = (const uint64_t *)((const char *)mapping->map + offset);

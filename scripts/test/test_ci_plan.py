@@ -394,9 +394,22 @@ command = "cargo xtask clippy --all"
                     line for line in commands.splitlines()
                     if not line.lstrip().startswith("#")
                 )
-                self.assertRegex(active_commands, r"--test-case[^\n]*qemu/aarch64/general(?:[,\s]|$)")
-                self.assertNotRegex(active_commands, r"--test-case[^\n]*qemu/aarch64/ivc(?:[,\s]|$)")
-                self.assertIn("qemu/aarch64/ivc-local", selected_test_cases(commands))
+                self.assertRegex(
+                    active_commands,
+                    r"--test-case[^\n]*qemu/aarch64/general(?:[,\s]|$)",
+                )
+                obsolete_ivshmem_cases = {
+                    "qemu/aarch64/ivc",
+                    "qemu/aarch64/ivc-local",
+                    "qemu/aarch64/ivc-arceos",
+                    "qemu/aarch64/ivc-starry",
+                    "qemu/aarch64/ivc-group",
+                    "qemu/aarch64/ivshmem-pci",
+                }
+                self.assertTrue(
+                    obsolete_ivshmem_cases.isdisjoint(selected_test_cases(commands))
+                )
+                self.assertIn("qemu/aarch64/ivshmem-mesh", selected_test_cases(commands))
                 # The ordinary CI check keeps the native StarryOS board suite but no
                 # longer registers the single-guest AxVisor smokes.
                 self.assertIn(
@@ -1938,21 +1951,21 @@ node_version = "latest"
                     selection.command,
                 )
 
-    def test_ci_owned_app_inputs_select_their_qemu_cases(self) -> None:
+    def test_ci_owned_app_inputs_route_to_registered_qemu_case(self) -> None:
         scenarios = (
-            ("apps/arceos/ivc_publisher/src/main.rs", {"qemu/aarch64/ivc-local"}),
-            ("apps/arceos/ivc_subscriber/src/main.rs", {"qemu/aarch64/ivc-arceos"}),
+            ("apps/arceos/ivc_publisher/src/main.rs", {"qemu/aarch64/ivshmem-mesh"}),
+            ("apps/arceos/ivc_subscriber/src/main.rs", {"qemu/aarch64/ivshmem-mesh"}),
             (
                 "apps/arceos/ivshmem-pci/src/main.rs",
-                {"qemu/aarch64/ivshmem-pci"},
+                {"qemu/aarch64/ivshmem-mesh"},
             ),
             (
                 "apps/linux/ivshmem/suite/main.c",
-                {"qemu/aarch64/ivshmem-pci"},
+                {"qemu/aarch64/ivshmem-mesh"},
             ),
             (
                 "virtualization/axivc/src/message/receiver.rs",
-                {"qemu/aarch64/ivc-local", "qemu/aarch64/ivc-arceos"},
+                {"qemu/aarch64/ivshmem-mesh"},
             ),
         )
         for path, expected_cases in scenarios:
@@ -1974,6 +1987,25 @@ node_version = "latest"
                 )
                 selected_cases = selected_test_cases(check["command"])
                 self.assertTrue(expected_cases.issubset(selected_cases))
+
+    def test_starry_ivshmem_adapter_routes_to_standard_starry_qemu(self) -> None:
+        path = "os/StarryOS/kernel/src/pseudofs/dev/axivc_ivshmem.rs"
+        impact = ci_impact.analyze_changed_paths(
+            ci_plan.WORKSPACE_ROOT, [Path(path)], {}
+        )
+
+        self.assertFalse(impact.full)
+        self.assertEqual(impact.input_selections, ("starry:qemu:aarch64",))
+        self.assertEqual(impact.targets, ("starry:aarch64",))
+        self.assertNotIn(path, impact.ignored_apps)
+
+        plan = ci_plan.build_main_plan(ci_plan.replace(self.upstream, impact=impact))
+        rows = self.assert_unique_ids(main_test_rows(plan))
+        self.assertEqual(
+            plan["axvisor_matrix"]["include"],
+            [],
+        )
+        self.assertIn("test-starry-aarch64-qemu", rows)
 
     def assert_unique_ids(
         self, rows: list[dict[str, Any]]

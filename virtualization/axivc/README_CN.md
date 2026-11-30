@@ -171,21 +171,44 @@ endpoint 或清除 magic 不能证明该条件。unsafe 初始化与 attach 契�
 
 # 开发验证
 
-使用 workspace 的 `xtask` 流程进行验证。`qemu/aarch64/ivc-local` 从当前源码
-构建 ArceOS publisher，并与 Linux subscriber 互操作；
-`qemu/aarch64/ivc-arceos` 从当前源码构建并运行两个 ArceOS 客户机：
+使用 workspace 的 `xtask` 流程进行验证。活跃的端到端目标是
+`qemu/aarch64/ivshmem-mesh`、只接受已准备输入的 `qemu/aarch64/ivshmem-mix`，以及
+Orange Pi 上的原生 Zephyr→StarryOS benchmark。当前 AxVisor QEMU CI 只选择
+`ivshmem-mesh`；它构建 99 台 ArceOS 客户机，必须覆盖全部 4851 个 peer pair 和
+9702 个有向方向。
 
 ```bash
 cargo fmt
 cargo xtask test
 cargo xtask clippy --package axivc
-cargo xtask axvisor test qemu --arch aarch64 --test-case qemu/aarch64/ivc-local
-cargo xtask axvisor test qemu --arch aarch64 --test-case qemu/aarch64/ivc-arceos
+cargo xtask axvisor test qemu --arch aarch64 \
+  --test-case qemu/aarch64/ivshmem-mesh
 ```
 
-旧用例 `qemu/aarch64/ivc` 从 rootfs 的 `/guest/arceos/arceos-ivc-publisher.bin` 加载
-publisher，而不是使用当前源码。只有 rootfs publisher 和 Linux 对端都同步到 v3
-region 布局及 Message V1 后，才应运行旧用例；它不能验证本地 publisher 源码改动。
+`ivshmem-mix` 同时运行 ArceOS、Linux、StarryOS 和 Zephyr 四个 peer，并检查
+全部 6 个 pair 的双向通信。由于当前 CI 没有经过验证并随仓库提供的配套输入，
+它先保留为手工用例。运行前必须提供 Linux guest 的 Image 和完全匹配的 KDIR，
+用该 KDIR 构建同一内核可加载的 `ivshmem.ko`，并提供与目标架构匹配的 Zephyr
+SDK、Zephyr source 及与当前源码状态一致的 guest artifact。输入缺失或版本
+不匹配时必须在启动客户机前失败：
+
+```bash
+cargo xtask axvisor test qemu --arch aarch64 \
+  --test-case qemu/aarch64/ivshmem-mix
+```
+
+原生板卡 benchmark 需要真实 Orange Pi 5 Plus 以及经过校验的 StarryOS/Zephyr
+配套 artifact。由于所需 tgosimages 产物和 runner 输入尚未进入当前 CI 矩阵，
+该用例保持手工执行：
+
+```bash
+AXIVC_BENCH_ARTIFACT_DIR=/path/to/ivc-stage \
+  cargo xtask axvisor test board \
+  --board orangepi-5-plus-ivshmem-benchmark \
+  --board-type OrangePi-5-Plus
+```
+
+artifact 布局和校验要求见[原生 benchmark 输入契约](../../benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/README.md)。
 
 # 许可证
 

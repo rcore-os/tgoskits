@@ -17,6 +17,8 @@
 #include <zephyr/sw_isr_table.h>
 #include <zephyr/sys/sys_io.h>
 
+#include <ivc_lane_internal.h>
+
 #include "tgos_ivc_backend.h"
 
 #define TGOS_IVC_VENDOR_ID			0x1af4U
@@ -31,18 +33,22 @@
 #define TGOS_IVC_AXVISOR_PROTOCOL_NC		0x4000U
 #define TGOS_IVC_AXVISOR_PROTOCOL_WB		0x4001U
 #define TGOS_IVC_AXVISOR_FEATURE_PEER_EPOCH	BIT(0)
-#define TGOS_IVC_AXVISOR_EPOCH_OFFSET		0x100U
-#define TGOS_IVC_AXVISOR_EPOCH_STRIDE		8U
+#define TGOS_IVC_AXVISOR_FEATURE_MESSAGE_LANES	IVSHMEM_PCI_FEATURE_MESSAGE_LANES
+#define TGOS_IVC_AXVISOR_EPOCH_STRIDE		IVC_LANE_EPOCH_STRIDE
 
 #define TGOS_IVC_REGISTER_BAR			0U
 #define TGOS_IVC_MSIX_BAR			1U
 #define TGOS_IVC_SHARED_BAR			2U
 
-#define TGOS_IVC_PAGE_SIZE			0x1000U
+#define TGOS_IVC_PAGE_SIZE			IVC_LANE_ALIGNMENT
 #define TGOS_IVC_STATE_TABLE_SIZE		TGOS_IVC_PAGE_SIZE
-#define TGOS_IVC_REQUIRED_PEERS			2U
+#define TGOS_IVC_MIN_PEERS			2U
+#define TGOS_IVC_MAX_PEERS			IVC_LANE_MAX_PEERS
+#define TGOS_IVC_LEGACY_PEERS			2U
+#define TGOS_IVC_MESSAGE_CHANNEL_SIZE		IVC_LANE_MESSAGE_SIZE
+#define TGOS_IVC_LANE_PAYLOAD_OFFSET		IVC_LANE_PAYLOAD_OFFSET
 #define TGOS_IVC_MIN_SHARED_SIZE		0x00010000U
-#define TGOS_IVC_MAX_SHARED_SIZE		0x02000000U
+#define TGOS_IVC_MAX_SHARED_SIZE		0x10000000U
 
 #define TGOS_IVC_PEER_ID_OFFSET			0x00U
 #define TGOS_IVC_MAXIMUM_PEERS_OFFSET		0x04U
@@ -60,6 +66,10 @@
 #define TGOS_IVC_CONFIG_SIZE			256U
 #define TGOS_IVC_CONFIG_DWORDS			(TGOS_IVC_CONFIG_SIZE / 4U)
 
+BUILD_ASSERT(TGOS_IVC_LANE_PAYLOAD_OFFSET == 3U * TGOS_IVC_PAGE_SIZE,
+	     "ivshmem lane payload must follow the first three pages");
+BUILD_ASSERT(TGOS_IVC_MESSAGE_CHANNEL_SIZE < TGOS_IVC_LANE_PAYLOAD_OFFSET,
+	     "ivshmem Message V1 channel must fit before payload");
 BUILD_ASSERT(IS_ENABLED(CONFIG_ARM64),
 	     "TGOS_IVC requires the AArch64 MMU attribute set");
 BUILD_ASSERT(DT_HAS_CHOSEN(zephyr_pcie_controller),
@@ -80,25 +90,29 @@ struct tgos_ivc_capability {
 	uint32_t epoch_offset;
 	uint32_t epoch_stride;
 	uint32_t bar2_flags;
+	uint32_t features;
+	uint32_t max_peers;
 };
 
 struct tgos_ivc_scan_result {
 	pcie_bdf_t bdf;
 	size_t matches;
+	int rejected_error;
 	struct tgos_ivc_capability capability;
 };
 
-static struct tgos_ivc_platform_view platform_view;
 static struct tgos_ivc_capability transport;
 static msi_vector_t msi_vector;
 static uint8_t *registers;
 static uint8_t *state_table;
 static uint8_t *local_output;
-static uint8_t *peer_output;
+static uint8_t *peer_outputs[TGOS_IVC_MAX_PEERS];
+static uint8_t *peer_outputs_low;
+static uint8_t *peer_outputs_high;
 static uintptr_t local_epoch;
-static uintptr_t peer_epoch;
 static uint32_t local_peer_id;
-static uint32_t output_size;
+static uint32_t max_peers;
+static size_t output_size;
 static bool prepared;
 static bool attempted;
 static int prepare_error;
@@ -183,16 +197,47 @@ static int read_axvisor_capability(pcie_bdf_t bdf, uint32_t class_revision,
 			if (magic != TGOS_IVC_AXVISOR_CAP_MAGIC ||
 			    (features &
 			     TGOS_IVC_AXVISOR_FEATURE_PEER_EPOCH) == 0U ||
-			    epoch_offset != TGOS_IVC_AXVISOR_EPOCH_OFFSET ||
-			    epoch_stride != TGOS_IVC_AXVISOR_EPOCH_STRIDE ||
 			    (common_size % TGOS_IVC_PAGE_SIZE) != 0U ||
 			    (bar2_flags == K_MEM_CACHE_WB &&
 			     common_size != 0U) ||
 			    advertised_output_size == 0U ||
 			    (advertised_output_size % TGOS_IVC_PAGE_SIZE) !=
-				    0U ||
-			    max_peers != TGOS_IVC_REQUIRED_PEERS) {
+				    0U) {
 				return -EPROTO;
+			}
+			if (max_peers < TGOS_IVC_MIN_PEERS ||
+			    max_peers > TGOS_IVC_MAX_PEERS) {
+				return -EOPNOTSUPP;
+			}
+			if (epoch_offset != ivc_lane_epoch_base(max_peers) ||
+			    epoch_stride != TGOS_IVC_AXVISOR_EPOCH_STRIDE ||
+			    ((uint64_t)max_peers * sizeof(uint32_t) >
+			     epoch_offset) ||
+			    ((uint64_t)epoch_offset +
+			     (uint64_t)(max_peers - 1U) * epoch_stride +
+			     sizeof(uint64_t) >
+			     TGOS_IVC_STATE_TABLE_SIZE)) {
+				return -EPROTO;
+			}
+			if (max_peers != TGOS_IVC_LEGACY_PEERS &&
+			    ((features &
+			      TGOS_IVC_AXVISOR_FEATURE_MESSAGE_LANES) == 0U ||
+			     common_size != 0U)) {
+				return -EOPNOTSUPP;
+			}
+			if ((features &
+			     TGOS_IVC_AXVISOR_FEATURE_MESSAGE_LANES) != 0U) {
+				size_t stride;
+
+				if (max_peers == TGOS_IVC_LEGACY_PEERS ||
+				    ivc_lane_stride(max_peers,
+						    advertised_output_size,
+						    &stride) != 0) {
+					return -EOPNOTSUPP;
+				}
+			} else if (advertised_output_size <
+				   TGOS_IVC_MESSAGE_CHANNEL_SIZE) {
+				return -EOPNOTSUPP;
 			}
 
 			result->common_size = common_size;
@@ -200,6 +245,8 @@ static int read_axvisor_capability(pcie_bdf_t bdf, uint32_t class_revision,
 			result->epoch_offset = epoch_offset;
 			result->epoch_stride = epoch_stride;
 			result->bar2_flags = bar2_flags;
+			result->features = features;
+			result->max_peers = max_peers;
 			return 0;
 		}
 
@@ -323,9 +370,17 @@ static bool scan_endpoint(pcie_bdf_t bdf, pcie_id_t id, void *context)
 {
 	struct tgos_ivc_scan_result *result = context;
 	struct tgos_ivc_capability capability;
+	int error;
 
-	if (id != PCIE_ID(TGOS_IVC_VENDOR_ID, TGOS_IVC_DEVICE_ID) ||
-	    read_strict_profile(bdf, &capability) != 0) {
+	if (id != PCIE_ID(TGOS_IVC_VENDOR_ID, TGOS_IVC_DEVICE_ID)) {
+		return true;
+	}
+	error = read_strict_profile(bdf, &capability);
+	if (error != 0) {
+		if (error == -EOPNOTSUPP && result->matches == 0U &&
+		    result->rejected_error == 0) {
+			result->rejected_error = error;
+		}
 		return true;
 	}
 
@@ -377,13 +432,65 @@ out:
 	return result;
 }
 
-static int fill_platform_view(struct tgos_ivc_platform_view *view)
+static int profile_lane_range(uint32_t owner, uint32_t target,
+			      struct ivc_lane_range *range)
 {
+	if (range == NULL || owner >= max_peers || target >= max_peers ||
+	    owner == target) {
+		return -EINVAL;
+	}
+	if (max_peers == TGOS_IVC_LEGACY_PEERS) {
+		range->offset = 0U;
+		range->length = output_size;
+		return 0;
+	}
+
+	return ivc_lane_range(owner, target, max_peers, output_size, range);
+}
+
+static int fill_platform_view(uint16_t target_peer,
+			      struct tgos_ivc_platform_view *view)
+{
+	struct ivc_lane_range local_lane;
+	struct ivc_lane_range peer_lane;
+	size_t peer_epoch_offset;
+	uintptr_t peer_epoch;
+	int result;
+
 	if (!prepared) {
 		return prepare_error == 0 ? -ENODEV : prepare_error;
 	}
+	if (view == NULL) {
+		return -EINVAL;
+	}
+	if (target_peer >= max_peers || target_peer == local_peer_id) {
+		return -EINVAL;
+	}
+	if (peer_outputs[target_peer] == NULL) {
+		return -ENODEV;
+	}
 
-	*view = platform_view;
+	result = profile_lane_range(local_peer_id, target_peer, &local_lane);
+	if (result != 0) {
+		return -EPROTO;
+	}
+	result = profile_lane_range(target_peer, local_peer_id, &peer_lane);
+	if (result != 0) {
+		return -EPROTO;
+	}
+	if (local_lane.length != peer_lane.length) {
+		return -EPROTO;
+	}
+	peer_epoch_offset = (size_t)transport.epoch_offset +
+			    (size_t)target_peer * transport.epoch_stride;
+	peer_epoch = (uintptr_t)state_table + peer_epoch_offset;
+
+	view->local_output = (uintptr_t)local_output + local_lane.offset;
+	view->peer_output =
+		(uintptr_t)peer_outputs[target_peer] + peer_lane.offset;
+	view->local_epoch = local_epoch;
+	view->peer_epoch = peer_epoch;
+	view->lane_size = local_lane.length;
 	return 0;
 }
 
@@ -406,18 +513,22 @@ static int prepare_once(void)
 	struct pcie_bar bar0;
 	struct pcie_bar bar1;
 	struct pcie_bar bar2;
-	uintptr_t state_physical;
-	uintptr_t output0_physical;
 	uintptr_t local_physical;
-	uintptr_t peer_physical;
-	size_t output0_offset;
-	size_t local_offset;
-	size_t peer_offset;
+	uintptr_t peer_outputs_high_physical;
+	uintptr_t peer_outputs_low_physical;
+	size_t outputs_offset;
+	size_t local_output_offset;
+	size_t peer_outputs_high_offset;
+	size_t peer_outputs_low_size = 0;
+	size_t peer_outputs_high_size = 0;
+	size_t epoch_offset;
 	size_t required;
+	size_t output_bytes;
 	uint32_t peer_id;
-	uint32_t max_peers;
+	uint32_t advertised_max_peers;
 	uint32_t common_size;
 	uint32_t bar_output_size;
+	uint32_t peer;
 	int result;
 
 	if (!device_is_ready(host) || !device_is_ready(msi_parent)) {
@@ -429,7 +540,9 @@ static int prepare_once(void)
 		return result;
 	}
 	if (scan.matches != 1U) {
-		return -ENODEV;
+		return scan.matches == 0U && scan.rejected_error != 0 ?
+		       scan.rejected_error :
+		       -ENODEV;
 	}
 	transport = scan.capability;
 
@@ -448,10 +561,14 @@ static int prepare_once(void)
 	}
 
 	common_size = transport.common_size;
-	output_size = transport.output_size;
-	output0_offset = TGOS_IVC_STATE_TABLE_SIZE + common_size;
-	required = output0_offset;
-	required += (size_t)output_size * TGOS_IVC_REQUIRED_PEERS;
+	output_bytes = transport.output_size;
+	outputs_offset = TGOS_IVC_STATE_TABLE_SIZE + common_size;
+	if ((size_t)transport.max_peers >
+	    (SIZE_MAX - outputs_offset) / output_bytes) {
+		return -EOVERFLOW;
+	}
+	required = outputs_offset +
+		   output_bytes * (size_t)transport.max_peers;
 	if (required > bar2.size) {
 		return -EPROTO;
 	}
@@ -468,15 +585,16 @@ static int prepare_once(void)
 
 	peer_id = sys_read32((mm_reg_t)(uintptr_t)
 			     (registers + TGOS_IVC_PEER_ID_OFFSET));
-	max_peers = sys_read32((mm_reg_t)(uintptr_t)
-			       (registers + TGOS_IVC_MAXIMUM_PEERS_OFFSET));
+	advertised_max_peers =
+		sys_read32((mm_reg_t)(uintptr_t)
+			   (registers + TGOS_IVC_MAXIMUM_PEERS_OFFSET));
 	common_size = sys_read32((mm_reg_t)(uintptr_t)
 				 (registers + TGOS_IVC_COMMON_SIZE_OFFSET));
 	bar_output_size =
 		sys_read32((mm_reg_t)(uintptr_t)
 			   (registers + TGOS_IVC_OUTPUT_SIZE_OFFSET));
-	if (peer_id >= TGOS_IVC_REQUIRED_PEERS ||
-	    max_peers != TGOS_IVC_REQUIRED_PEERS ||
+	if (advertised_max_peers != transport.max_peers ||
+	    peer_id >= advertised_max_peers ||
 	    common_size != transport.common_size ||
 	    bar_output_size != transport.output_size) {
 		result = -EPROTO;
@@ -484,36 +602,55 @@ static int prepare_once(void)
 	}
 
 	local_peer_id = peer_id;
-	state_physical = bar2.phys_addr;
-	if (!checked_phys_add(bar2.phys_addr, output0_offset,
-			      &output0_physical) ||
-	    !checked_phys_add(output0_physical,
-			      (size_t)peer_id * output_size,
+	max_peers = advertised_max_peers;
+	output_size = output_bytes;
+
+	if ((size_t)peer_id > (SIZE_MAX - outputs_offset) / output_size) {
+		result = -EOVERFLOW;
+		goto disable_decode;
+	}
+	local_output_offset = outputs_offset + (size_t)peer_id * output_size;
+	if (local_output_offset > required ||
+	    output_size > required - local_output_offset) {
+		result = -EPROTO;
+		goto disable_decode;
+	}
+	peer_outputs_low_size = local_output_offset - outputs_offset;
+	peer_outputs_high_offset = local_output_offset + output_size;
+	peer_outputs_high_size = required - peer_outputs_high_offset;
+	if (!checked_phys_add(bar2.phys_addr, outputs_offset,
+			      &peer_outputs_low_physical) ||
+	    !checked_phys_add(bar2.phys_addr, local_output_offset,
 			      &local_physical) ||
-	    !checked_phys_add(output0_physical,
-			      (size_t)(peer_id ^ 1U) * output_size,
-			      &peer_physical)) {
+	    !checked_phys_add(bar2.phys_addr, peer_outputs_high_offset,
+			      &peer_outputs_high_physical)) {
 		result = -EOVERFLOW;
 		goto disable_decode;
 	}
 
-	local_offset = transport.epoch_offset +
+	epoch_offset = transport.epoch_offset +
 		       (size_t)peer_id * transport.epoch_stride;
-	peer_offset = transport.epoch_offset +
-		      (size_t)(peer_id ^ 1U) * transport.epoch_stride;
-	if (local_offset > TGOS_IVC_STATE_TABLE_SIZE -
-				   sizeof(uint64_t) ||
-	    peer_offset > TGOS_IVC_STATE_TABLE_SIZE -
-				  sizeof(uint64_t)) {
+	if (epoch_offset > TGOS_IVC_STATE_TABLE_SIZE - sizeof(uint64_t)) {
 		result = -EPROTO;
 		goto disable_decode;
 	}
+	for (peer = 0U; peer < max_peers; peer++) {
+		size_t epoch_offset = (size_t)transport.epoch_offset +
+				      (size_t)peer * transport.epoch_stride;
+
+		if (epoch_offset >
+		    TGOS_IVC_STATE_TABLE_SIZE - sizeof(uint64_t)) {
+			result = -EPROTO;
+			goto disable_decode;
+		}
+	}
 
 	/* BAR2 is CPU-owned shared RAM. Apply the capability-selected cache
-	 * policy to every alias. No Device alias or writable peer alias is
-	 * created; only this peer's output section gets RW.
+	 * policy to every mapping. The low and high read-only windows exclude
+	 * this peer's owner output, so the local RW mapping never aliases another
+	 * output mapping and all aliases use the same cache policy.
 	 */
-	result = map_region(state_physical, TGOS_IVC_STATE_TABLE_SIZE,
+	result = map_region(bar2.phys_addr, TGOS_IVC_STATE_TABLE_SIZE,
 			    transport.bar2_flags, &state_table);
 	if (result != 0) {
 		goto disable_decode;
@@ -524,16 +661,36 @@ static int prepare_once(void)
 	if (result != 0) {
 		goto disable_decode;
 	}
-	result = map_region(peer_physical, output_size,
-			    transport.bar2_flags, &peer_output);
-	if (result != 0) {
-		goto disable_decode;
+	if (peer_outputs_low_size != 0U) {
+		result = map_region(peer_outputs_low_physical,
+				    peer_outputs_low_size,
+				    transport.bar2_flags, &peer_outputs_low);
+		if (result != 0) {
+			goto disable_decode;
+		}
+	}
+	if (peer_outputs_high_size != 0U) {
+		result = map_region(peer_outputs_high_physical,
+				    peer_outputs_high_size,
+				    transport.bar2_flags, &peer_outputs_high);
+		if (result != 0) {
+			goto disable_decode;
+		}
+	}
+	for (peer = 0U; peer < max_peers; peer++) {
+		if (peer == local_peer_id) {
+			continue;
+		}
+		peer_outputs[peer] =
+			peer < local_peer_id
+				? peer_outputs_low + (size_t)peer * output_size
+				: peer_outputs_high +
+					  (size_t)(peer - local_peer_id - 1U) *
+						  output_size;
 	}
 
-	local_epoch = (uintptr_t)state_table + local_offset;
-	peer_epoch = (uintptr_t)state_table + peer_offset;
-	if ((local_epoch & (sizeof(uint64_t) - 1U)) != 0U ||
-	    (peer_epoch & (sizeof(uint64_t) - 1U)) != 0U) {
+	local_epoch = (uintptr_t)state_table + epoch_offset;
+	if ((local_epoch & (sizeof(uint64_t) - 1U)) != 0U) {
 		result = -EPROTO;
 		goto disable_decode;
 	}
@@ -548,23 +705,24 @@ static int prepare_once(void)
 		    (mm_reg_t)(uintptr_t)
 			    (registers + TGOS_IVC_EVENT_STATUS_OFFSET));
 
-	platform_view.local_output = (uintptr_t)local_output;
-	platform_view.peer_output = (uintptr_t)peer_output;
-	platform_view.local_epoch = local_epoch;
-	platform_view.peer_epoch = peer_epoch;
-	platform_view.output_size = output_size;
 	prepared = true;
 	return 0;
 
 disable_decode:
-	unmap_region(peer_output, output_size);
+	for (peer = 0U; peer < TGOS_IVC_MAX_PEERS; peer++) {
+		peer_outputs[peer] = NULL;
+	}
+	unmap_region(peer_outputs_low, peer_outputs_low_size);
+	unmap_region(peer_outputs_high, peer_outputs_high_size);
 	unmap_region(local_output, output_size);
 	unmap_region(state_table, TGOS_IVC_STATE_TABLE_SIZE);
 	unmap_region(registers, bar0.size);
-	peer_output = NULL;
 	local_output = NULL;
+	peer_outputs_low = NULL;
+	peer_outputs_high = NULL;
 	state_table = NULL;
 	registers = NULL;
+	local_epoch = 0;
 	pcie_set_cmd(scan.bdf,
 		     PCIE_CONF_CMDSTAT_MEM | PCIE_CONF_CMDSTAT_MASTER, false);
 	return result;
@@ -587,16 +745,12 @@ void tgos_ivc_backend_unlock(void)
 	(void)k_mutex_unlock(&tgos_ivc_api_mutex);
 }
 
-int tgos_ivc_backend_prepare(struct tgos_ivc_platform_view *view)
+static int ensure_prepared(void)
 {
 	int result;
 
-	if (view == NULL) {
-		return -EINVAL;
-	}
-
 	if (prepared) {
-		return fill_platform_view(view);
+		return 0;
 	}
 	if (attempted) {
 		return prepare_error;
@@ -609,7 +763,62 @@ int tgos_ivc_backend_prepare(struct tgos_ivc_platform_view *view)
 		return result;
 	}
 
-	return fill_platform_view(view);
+	return 0;
+}
+
+int tgos_ivc_backend_device_info(uint16_t *local, uint16_t *peer_count)
+{
+	int result;
+
+	if (local == NULL || peer_count == NULL) {
+		return -EINVAL;
+	}
+
+	result = ensure_prepared();
+	if (result != 0) {
+		return result;
+	}
+
+	*local = (uint16_t)local_peer_id;
+	*peer_count = (uint16_t)max_peers;
+	return 0;
+}
+
+int tgos_ivc_backend_prepare_peer(
+	uint16_t target_peer, struct tgos_ivc_platform_view *view)
+{
+	int result;
+
+	if (view == NULL) {
+		return -EINVAL;
+	}
+
+	result = ensure_prepared();
+	if (result != 0) {
+		return result;
+	}
+
+	return fill_platform_view(target_peer, view);
+}
+
+int tgos_ivc_backend_legacy_peer(uint16_t *target_peer)
+{
+	int result;
+
+	if (target_peer == NULL) {
+		return -EINVAL;
+	}
+
+	result = ensure_prepared();
+	if (result != 0) {
+		return result;
+	}
+	if (max_peers != TGOS_IVC_LEGACY_PEERS) {
+		return -EDESTADDRREQ;
+	}
+
+	*target_peer = (uint16_t)(local_peer_id ^ 1U);
+	return 0;
 }
 
 int tgos_ivc_backend_enable_interrupts(void)
@@ -692,11 +901,21 @@ int64_t tgos_ivc_backend_now_ms(void)
 	return k_uptime_get();
 }
 
-int tgos_ivc_backend_epochs(uint64_t *local, uint64_t *peer)
+int tgos_ivc_backend_epochs(
+	uint16_t target_peer, uint64_t *local, uint64_t *peer)
 {
-	if (!prepared || local == NULL || peer == NULL) {
+	size_t peer_offset;
+	uintptr_t peer_epoch;
+
+	if (!prepared || registers == NULL || local == NULL || peer == NULL) {
 		return -ENODEV;
 	}
+	if (target_peer >= max_peers || target_peer == local_peer_id) {
+		return -EINVAL;
+	}
+	peer_offset = (size_t)transport.epoch_offset +
+		      (size_t)target_peer * transport.epoch_stride;
+	peer_epoch = (uintptr_t)state_table + peer_offset;
 
 	*local = __atomic_load_n((const uint64_t *)local_epoch,
 				 __ATOMIC_ACQUIRE);
@@ -705,10 +924,13 @@ int tgos_ivc_backend_epochs(uint64_t *local, uint64_t *peer)
 	return 0;
 }
 
-int tgos_ivc_backend_ring_peer(void)
+int tgos_ivc_backend_ring_peer(uint16_t target_peer)
 {
 	if (!prepared || registers == NULL) {
 		return -ENODEV;
+	}
+	if (target_peer >= max_peers || target_peer == local_peer_id) {
+		return -EINVAL;
 	}
 
 	/*
@@ -717,7 +939,7 @@ int tgos_ivc_backend_ring_peer(void)
 	 */
 	__atomic_thread_fence(__ATOMIC_SEQ_CST);
 	/* Bits 31:16 select the target peer; bits 15:0 select the vector. */
-	sys_write32((local_peer_id ^ 1U) << TGOS_IVC_DOORBELL_PEER_SHIFT,
+	sys_write32((uint32_t)target_peer << TGOS_IVC_DOORBELL_PEER_SHIFT,
 		    (mm_reg_t)(uintptr_t)
 			    (registers + TGOS_IVC_DOORBELL_OFFSET));
 	return 0;

@@ -208,7 +208,8 @@ impl IvcRegionHeader {
             && self.header_size.load(Ordering::Relaxed) as usize == core::mem::size_of::<Self>()
             && self.region_size.load(Ordering::Relaxed) as usize
                 >= core::mem::size_of::<IvcRegion>()
-            && self.features.load(Ordering::Relaxed) == IVC_REGION_FEATURE_SPSC_OPAQUE_SLOTS
+            && (self.features.load(Ordering::Relaxed) & IVC_REGION_FEATURE_SPSC_OPAQUE_SLOTS)
+                == IVC_REGION_FEATURE_SPSC_OPAQUE_SLOTS
             && self.publisher_to_subscriber_offset.load(Ordering::Relaxed)
                 == PUBLISHER_TO_SUBSCRIBER_RING_OFFSET
             && self.subscriber_to_publisher_offset.load(Ordering::Relaxed)
@@ -306,7 +307,7 @@ mod tests {
             (&header.version.0, 3, 2),
             (&header.header_size.0, 32, 0),
             (&header.region_size, 17152, 2240),
-            (&header.features, 1, 0),
+            (&header.features, 1, 2),
             (&header.publisher_to_subscriber_offset, 256, 64),
             (&header.subscriber_to_publisher_offset, 8704, 1152),
             (&header.ring_size, 8448, 1088),
@@ -316,6 +317,12 @@ mod tests {
             assert!(!region.protocol_header_matches());
             field.store(expected, Ordering::Relaxed);
         }
+        assert!(region.protocol_header_matches());
+
+        header.features.store(
+            IVC_REGION_FEATURE_SPSC_OPAQUE_SLOTS | (1 << 31),
+            Ordering::Relaxed,
+        );
         assert!(region.protocol_header_matches());
     }
 }

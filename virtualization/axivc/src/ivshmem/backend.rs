@@ -1,7 +1,9 @@
 use core::{mem::offset_of, sync::atomic::Ordering};
 
+#[cfg(test)]
+use crate::IVC_SLOT_SIZE;
 use crate::{
-    IVC_RING_CAPACITY, IVC_SLOT_SIZE,
+    IVC_MESSAGE_HEADER_SIZE, IVC_RING_CAPACITY,
     ivshmem::{IvshmemLocalChannel, IvshmemMessageHeaderLayout, IvshmemPeerChannel},
     ring::IvcSlotError,
 };
@@ -42,6 +44,7 @@ impl<'a> IvshmemSlotProducer<'a> {
         IVC_RING_CAPACITY.saturating_sub(pending_slots(tail, head).unwrap_or(IVC_RING_CAPACITY))
     }
 
+    #[cfg(test)]
     pub(crate) fn try_push_slot(&mut self, slot: &[u8; IVC_SLOT_SIZE]) -> Result<(), IvcSlotError> {
         self.validate_session()?;
         let tail = self.local.load(
@@ -57,6 +60,35 @@ impl<'a> IvshmemSlotProducer<'a> {
 
         let slot_index = tail as usize % IVC_RING_CAPACITY;
         self.local.write_slot(slot_index, slot);
+        // Do not publish a frame after the peer has started another session.
+        self.validate_session()?;
+        self.local.store(
+            offset_of!(IvshmemMessageHeaderLayout, tx_tail),
+            tail.wrapping_add(1),
+            Ordering::Release,
+        );
+        Ok(())
+    }
+
+    pub(crate) fn try_push_frame(
+        &mut self,
+        header: &[u8; IVC_MESSAGE_HEADER_SIZE],
+        fragment: &[u8],
+    ) -> Result<(), IvcSlotError> {
+        self.validate_session()?;
+        let tail = self.local.load(
+            offset_of!(IvshmemMessageHeaderLayout, tx_tail),
+            Ordering::Relaxed,
+        );
+        let head = self
+            .peer
+            .load_acquire(offset_of!(IvshmemMessageHeaderLayout, rx_head));
+        if pending_slots(tail, head)? >= IVC_RING_CAPACITY {
+            return Err(IvcSlotError::Full);
+        }
+
+        let slot_index = tail as usize % IVC_RING_CAPACITY;
+        self.local.write_slot_frame(slot_index, header, fragment);
         // Do not publish a frame after the peer has started another session.
         self.validate_session()?;
         self.local.store(
@@ -99,6 +131,7 @@ impl<'a> IvshmemSlotConsumer<'a> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn try_peek_slot(
         &mut self,
         output: &mut [u8; IVC_SLOT_SIZE],
@@ -120,7 +153,8 @@ impl<'a> IvshmemSlotConsumer<'a> {
         pending_slots(tail, head).is_ok_and(|pending| pending != 0)
     }
 
-    pub(crate) fn try_peek_slot_at(
+    #[cfg(test)]
+    fn try_peek_slot_at(
         &self,
         offset: usize,
         output: &mut [u8; IVC_SLOT_SIZE],
@@ -144,6 +178,56 @@ impl<'a> IvshmemSlotConsumer<'a> {
         // the observation before the message state machine accepts any bytes.
         self.validate_session()?;
         Ok(true)
+    }
+
+    pub(crate) fn try_peek_header_at(
+        &self,
+        offset: usize,
+        output: &mut [u8; IVC_MESSAGE_HEADER_SIZE],
+    ) -> Result<bool, IvcSlotError> {
+        self.validate_session()?;
+        let head = self.local.load(
+            offset_of!(IvshmemMessageHeaderLayout, rx_head),
+            Ordering::Relaxed,
+        );
+        let tail = self
+            .peer
+            .load_acquire(offset_of!(IvshmemMessageHeaderLayout, tx_tail));
+        let pending = pending_slots(tail, head)?;
+        if offset >= IVC_RING_CAPACITY || offset >= pending {
+            return Ok(false);
+        }
+
+        let slot_index = head.wrapping_add(offset as u32) as usize % IVC_RING_CAPACITY;
+        self.peer.read_slot_bytes(slot_index, 0, output);
+        // Reject a header whose backing session changed while it was copied.
+        self.validate_session()?;
+        Ok(true)
+    }
+
+    pub(crate) fn try_copy_fragment(&mut self, output: &mut [u8]) -> Result<(), IvcSlotError> {
+        self.validate_session()?;
+        let head = self.local.load(
+            offset_of!(IvshmemMessageHeaderLayout, rx_head),
+            Ordering::Relaxed,
+        );
+        let tail = self
+            .peer
+            .load_acquire(offset_of!(IvshmemMessageHeaderLayout, tx_tail));
+        if pending_slots(tail, head)? == 0 {
+            return Err(IvcSlotError::CursorOutOfRange {
+                producer: tail,
+                consumer: head,
+            });
+        }
+
+        let slot_index = head as usize % IVC_RING_CAPACITY;
+        self.peer
+            .read_slot_bytes(slot_index, IVC_MESSAGE_HEADER_SIZE, output);
+        // The receiver only accepts the bytes after validating the same session
+        // that was current before and after the fragment copy.
+        self.validate_session()?;
+        Ok(())
     }
 
     pub(crate) fn pop_slot(&mut self) -> Result<(), IvcSlotError> {

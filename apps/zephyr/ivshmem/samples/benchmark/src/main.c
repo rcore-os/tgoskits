@@ -4,6 +4,7 @@
 
 #include <errno.h>
 #include <stdint.h>
+#include <string.h>
 
 #include <ivc.h>
 #include <tgos_ivc.h>
@@ -11,6 +12,27 @@
 
 #if AXIVC_BENCH_PREPARED
 static _Alignas(uint64_t) uint8_t prepared_source[TGOS_IVC_PREPARED_MAX_BYTES];
+
+struct prepared_write_context {
+  const uint8_t *source;
+  size_t expected_len;
+  int error;
+};
+
+static void copy_prepared_payload(void *bytes, size_t len, void *context) {
+  struct prepared_write_context *write = context;
+
+  if (write->error != 0) {
+    memset(bytes, 0, len);
+    return;
+  }
+  if (len != write->expected_len) {
+    write->error = -EMSGSIZE;
+    memset(bytes, 0, len);
+    return;
+  }
+  memcpy(bytes, write->source, len);
+}
 #endif
 
 struct producer_state {
@@ -49,7 +71,7 @@ static void log_prepared_sender(uint32_t case_index, size_t datasize,
 
   printk("AXIVC_IVC_PREPARED_TIMING role=sender case=%u datasize=%zu "
          "iterations=%u write_calls_per_iteration=1 "
-         "payload_api=tgos_ivc_write_payload "
+         "payload_api=ivc_write_shared shared_write_copy=1 "
          "bulk_write_sum_us=%llu bulk_write_mib_s=%llu.%02llu "
          "data_to_ack_sum_us=%llu data_to_ack_mib_s=%llu.%02llu "
          "end_to_end_sum_us=%llu end_to_end_mib_s=%llu.%02llu "
@@ -125,8 +147,7 @@ static int receive_ack(struct ivc *connection,
 
 static int send_and_wait(struct ivc *connection,
                          const struct tgos_ivc_frame *frame) {
-  int result =
-      ivc_send(connection, frame, sizeof(*frame), TGOS_IVC_TIMEOUT_MS);
+  int result = ivc_send(connection, frame, sizeof(*frame), TGOS_IVC_TIMEOUT_MS);
 
   if (result != 0) {
     return result;
@@ -139,11 +160,16 @@ int main(void) {
   struct ivc *connection = NULL;
   int result;
 
+#if AXIVC_BENCH_PREPARED
+  result = ivc_open_peer(1U, &connection);
+#else
   result = ivc_open(&connection);
+#endif
   if (result != 0) {
     bench_fail(&state, "open", NULL, result);
     return 1;
   }
+#if !AXIVC_BENCH_PREPARED
   result = tgos_ivc_wait_ready(TGOS_IVC_TIMEOUT_MS);
   if (result != 0) {
     bench_fail(&state, "ready", NULL, result);
@@ -156,14 +182,27 @@ int main(void) {
     (void)ivc_close(connection);
     return 1;
   }
+#endif
 #if AXIVC_BENCH_PREPARED
   tgos_ivc_prepared_prepare(prepared_source);
 #endif
 
 #if AXIVC_BENCH_PREPARED
-  printk("AXIVC Zephyr-Starry benchmark ready iterations=%u prepared=1 "
-         "capacity=%zu\n",
-         (unsigned int)AXIVC_BENCH_ITERATIONS, tgos_ivc_payload_capacity());
+  printk("AXIVC Zephyr-Starry benchmark ready peer=1 iterations=%u prepared=1 "
+         "payload_api=ivc_write_shared\n",
+         (unsigned int)AXIVC_BENCH_ITERATIONS);
+  {
+    struct tgos_ivc_frame hello;
+
+    tgos_ivc_frame_init(&hello, TGOS_IVC_FRAME_PREPARED_HELLO, 0U, 0U, 0U, 0U,
+                        0U, 0U);
+    hello.flags = TGOS_IVC_FRAME_FLAG_PREPARED;
+    result = send_and_wait(connection, &hello);
+    if (result != 0) {
+      bench_fail(&state, "prepared-hello-ack", &hello, result);
+      goto out;
+    }
+  }
 #else
   printk("AXIVC Zephyr-Starry benchmark ready iterations=%u capacity=%zu\n",
          (unsigned int)AXIVC_BENCH_ITERATIONS, tgos_ivc_payload_capacity());
@@ -191,6 +230,12 @@ int main(void) {
       uint64_t data_to_ack_us;
 
 #if AXIVC_BENCH_PREPARED
+      struct prepared_write_context write_context = {
+          .source = prepared_source,
+          .expected_len = datasize,
+          .error = 0,
+      };
+
       tgos_ivc_prepared_mark(prepared_source, state.case_index, state.iteration,
                              datasize);
       checksum = tgos_ivc_prepared_checksum(prepared_source, datasize);
@@ -198,13 +243,15 @@ int main(void) {
       {
         uint64_t write_start_us = k_cyc_to_us_floor64(k_cycle_get_64());
 
-        result = tgos_ivc_write_payload(0U, prepared_source, datasize);
+        result = ivc_write_shared(connection, 0U, (uint32_t)datasize,
+                                  TGOS_IVC_TIMEOUT_MS, copy_prepared_payload,
+                                  &write_context);
         write_us = k_cyc_to_us_floor64(k_cycle_get_64()) - write_start_us;
       }
       elapsed_us = k_cyc_to_us_floor64(k_cycle_get_64()) - iteration_start_us;
-      if (result != 0) {
-        bench_fail(&state, "prepared-payload-write", NULL,
-                   result < 0 ? result : -EIO);
+      if (result != 0 || write_context.error != 0) {
+        bench_fail(&state, "prepared-shared-write", NULL,
+                   result != 0 ? result : write_context.error);
         goto out;
       }
 #else

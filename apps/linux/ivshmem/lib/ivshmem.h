@@ -6,10 +6,12 @@
  * applications never hard-code a BDF, a BAR address, or a sysfs path
  * convention. The legacy QEMU VID:DID 1af4:1110 is retained only as a
  * compatibility alias. The AxVisor transport is identified by class
- * 0xff0000, revision 1, and its vendor-specific 0x09 capability carrying the
- * AXIV signature and protocol 0x4000. Revision 1 is compatible with the fixed
- * upstream uio_ivshmem probe; class and capability exclude classic QEMU. A
- * VID:DID-only match is never enough.
+ * 0xff0000 and its vendor-specific 0x09 capability carrying the AXIV
+ * signature. Revision 1 pairs exclusively with the Normal non-cacheable (NC)
+ * protocol 0x4000; revision 2 pairs exclusively with the managed-guest
+ * Normal write-back (WB) protocol 0x4001. Revision 1 remains compatible with
+ * the fixed upstream uio_ivshmem probe; class and capability exclude classic
+ * QEMU. A VID:DID-only match is never enough.
  * BAR0 is a 4 KiB page of aligned little-endian 32-bit registers: ID and
  * MAX_PEERS and the common/output section sizes are read-only; INTERRUPT_CTRL
  * enables notifications (bit 0); DOORBELL writes encode target peer in bits
@@ -20,13 +22,26 @@
  * output section per peer (writable only by its owner). The two size registers
  * are expressed in bytes. A zero output size means the layout is unavailable,
  * including legacy revision-1 devices, so callers must not infer it from
- * MAX_PEERS. BAR2 is mapped through sysfs resource2_wc so Linux uses its
- * write-combining path, which is Normal non-cacheable on AArch64.
+ * MAX_PEERS. NC BAR2 is mapped through sysfs resource2_wc so Linux uses its
+ * write-combining path, which is Normal non-cacheable on AArch64. WB BAR2 is
+ * mapped only through the managed-guest misc node exported for the same PCI
+ * function, /dev/tgos-ivshmem-<canonical BDF>, which provides a Normal
+ * write-back mapping. BAR2 paths are selected only after the revision and
+ * protocol pair has been validated; neither transport falls back to the
+ * other mapping.
  * The revision byte and AxVisor capability are checked before any of these
  * semantics are used. The reserved tail of the state-table page contains one
- * host-owned 64-bit reset/detach epoch per peer at 0x100 + peer * 8. Guests
- * only read these epochs and must use an acquire observation before accepting
- * Message V1 headers or queued payload after a peer restart.
+ * host-owned 64-bit reset/detach epoch per peer. Epoch capability version 1
+ * uses base 0x100 through 64 peers and base 0x200 for 65 through 100 peers,
+ * always with an 8-byte stride. Guests only read these epochs and must use an
+ * acquire observation before accepting Message V1 headers or queued payload
+ * after a peer restart.
+ * Feature bit 1 marks an owner output partitioned into per-peer message lanes.
+ * NC devices without that bit retain their raw or two-peer-compatible layout.
+ * WB accepts either the legacy two-peer layout with no common section, or a
+ * message-lane layout with 3..100 peers, no common section, and a valid
+ * message-lane stride. A WB raw profile with another peer count, and any
+ * advertised message-lane profile with fewer than three peers, is rejected.
  */
 #ifndef IVSHMEM_H
 #define IVSHMEM_H
@@ -38,13 +53,16 @@
 #define IVSHMEM_VENDOR_ID 0x1af4
 #define IVSHMEM_DEVICE_ID 0x1110
 #define IVSHMEM_CLASS 0xff0000
-#define IVSHMEM_REVISION 0x01
+#define IVSHMEM_REVISION_NC 0x01
+#define IVSHMEM_REVISION_WB 0x02
+/* Compatibility spelling for the pre-WB NC transport. */
+#define IVSHMEM_REVISION IVSHMEM_REVISION_NC
 
 /*
  * Conventional PCI capability list entries used by the transport.
  * The 0x09 capability is 36 bytes including the generic id/next header:
  *   0 id, 1 next, 2 length=36, 3 version=1, 4..8 "AXIV",
- *   8..10 protocol 0x4000, 10..12 reserved,
+ *   8..10 protocol 0x4000 for NC or 0x4001 for WB, 10..12 reserved=0,
  *   then the 34-byte body's remaining fields:
  *   12..16 feature bits, 16..20 epoch base, 20..24 epoch stride,
  *   24..28 common size, 28..32 output size, 32..36 max peers.
@@ -53,8 +71,12 @@
 #define IVSHMEM_TRANSPORT_CAP_LENGTH 0x24
 #define IVSHMEM_TRANSPORT_CAP_VERSION 0x01
 #define IVSHMEM_TRANSPORT_CAP_MAGIC 0x56495841u /* "AXIV" */
-#define IVSHMEM_TRANSPORT_PROTOCOL 0x4000u
+#define IVSHMEM_TRANSPORT_PROTOCOL_NC 0x4000u
+#define IVSHMEM_TRANSPORT_PROTOCOL_WB 0x4001u
+/* Compatibility spelling for the pre-WB NC transport. */
+#define IVSHMEM_TRANSPORT_PROTOCOL IVSHMEM_TRANSPORT_PROTOCOL_NC
 #define IVSHMEM_TRANSPORT_FEATURE_PEER_EPOCH 0x00000001u
+#define IVSHMEM_TRANSPORT_FEATURE_MESSAGE_LANES 0x00000002u
 
 /* BAR-relative register offsets (BAR0, little-endian, 32-bit only). */
 #define IVSHMEM_REG_ID 0x00
@@ -67,10 +89,12 @@
 #define IVSHMEM_REG_OUTPUT_SIZE 0x1c
 #define IVSHMEM_REG_PAGE_SIZE 0x1000
 
-/* BAR2-relative host-owned peer reset/detach epochs. */
+/* BAR2-relative host-owned peer reset/detach epochs (capability version 1). */
 #define IVSHMEM_STATE_EPOCH_OFFSET 0x100u
+#define IVSHMEM_STATE_EPOCH_OFFSET_LARGE 0x200u
+#define IVSHMEM_STATE_EPOCH_LARGE_PEERS 65u
 #define IVSHMEM_STATE_EPOCH_STRIDE 8u
-#define IVSHMEM_MAX_PROFILE_PEERS 15u
+#define IVSHMEM_MAX_PROFILE_PEERS 100u
 
 #define IVSHMEM_BAR_REGISTERS 0
 #define IVSHMEM_BAR_MSIX 1
@@ -98,19 +122,41 @@ struct ivshmem_backend;
 /**
  * Finds one AxVisor ivshmem PCI function.
  *
- * @param bdf  Explicit BDF such as "0000:00:01.0", or NULL to auto-detect.
+ * @param bdf  Explicit canonical BDF such as "0000:00:01.0", or NULL to
+ *             auto-detect. Other path-like or non-canonical values are
+ *             rejected with IVSHMEM_ERR_ARGS.
  * @param out  Receives an opaque device handle on success.
  * @return IVSHMEM_OK, or a negative ivshmem_err value.
  *
  * Auto-detect requires exactly one match: several matches return
  * IVSHMEM_ERR_AMBIGUOUS, no match returns IVSHMEM_ERR_NOT_FOUND. Both
  * explicit and auto-detected devices are verified against vendor, device,
- * class, revision, and the AxVisor 0x09 capability before the handle is
- * returned. A device that matches the legacy VID:DID but not the full profile
- * fails with IVSHMEM_ERR_PROFILE instead of being skipped, so callers can
- * never bind to a device they have not been adapted for.
+ * class, a supported revision/protocol pair, and the AxVisor 0x09 capability
+ * before the handle is returned. A device that matches the legacy VID:DID but
+ * not the full profile fails with IVSHMEM_ERR_PROFILE instead of being
+ * skipped, so callers can never bind to a device they have not been adapted
+ * for.
  */
 int ivshmem_find_device(const char *bdf, struct ivshmem_device **out);
+
+/**
+ * Returns the validated AxVisor transport feature bitmap.
+ *
+ * Discovery accepts the feature word only after the complete 0x09 capability
+ * has passed the version, magic, protocol, length, epoch, and geometry checks.
+ * A NULL device returns zero. The returned value is a snapshot of the device
+ * metadata and remains fixed until the handle is closed.
+ */
+uint32_t ivshmem_transport_features(const struct ivshmem_device *dev);
+
+/**
+ * Reports whether discovery resolved BAR2 to managed write-back transport.
+ *
+ * The result comes from the validated profile snapshot stored in the device
+ * handle; callers do not need to parse config space again. A NULL device
+ * returns zero.
+ */
+int ivshmem_bar2_is_write_back(const struct ivshmem_device *dev);
 
 /**
  * Releases one device handle and all mappings created from it.
@@ -134,11 +180,14 @@ int ivshmem_enable_device(struct ivshmem_device *dev);
  * Maps one memory BAR of the device.
  *
  * @param bar   One of IVSHMEM_BAR_REGISTERS / IVSHMEM_BAR_SHARED.
- *              BAR0 maps resource0 as Device memory. BAR2 maps
- *              resource2_wc as Normal non-cacheable memory on AArch64 and
- *              fails with IVSHMEM_ERR_MMAP when that file is unavailable;
- *              it never falls back to resource2. IVSHMEM_BAR_MSIX remains
- *              kernel-owned and returns IVSHMEM_ERR_BACKEND.
+ *              BAR0 maps sysfs resource0 as Device memory. NC BAR2 maps
+ *              sysfs resource2_wc as Normal non-cacheable memory on AArch64
+ *              and fails with IVSHMEM_ERR_MMAP when that file is unavailable;
+ *              it never falls back to resource2. WB BAR2 maps the full-size
+ *              /dev/tgos-ivshmem-<canonical BDF> node with MAP_SHARED,
+ *              PROT_READ | PROT_WRITE, and offset zero; it never falls back
+ *              to a PCI resource file. IVSHMEM_BAR_MSIX remains kernel-owned
+ *              and returns IVSHMEM_ERR_BACKEND.
  * @param map   Receives the mapping base pointer.
  * @param size  Receives the mapping size in bytes.
  * @return IVSHMEM_OK or a negative error; the mapping stays valid until
@@ -162,10 +211,11 @@ void *ivshmem_shared_memory(const struct ivshmem_device *dev, size_t *size);
  * Observes one peer's host-owned reset/detach epoch.
  *
  * BAR2 must already be mapped. The epoch is read from the read-only state
- * page with acquire ordering, so a changed nonzero value orders the
- * observation after the host's epoch publication. Callers retain the previous
- * value and discard stale Message V1 headers or queued data whenever the
- * observed epoch changes. Peer IDs outside the fixed 15-slot profile fail.
+ * page at the base advertised by the validated transport capability, with
+ * acquire ordering, so a changed nonzero value orders the observation after
+ * the host's epoch publication. Callers retain the previous value and discard
+ * stale Message V1 headers or queued data whenever the observed epoch changes.
+ * Peer IDs outside the advertised profile fail.
  *
  * @return IVSHMEM_OK, IVSHMEM_ERR_BACKEND when BAR2 is not mapped, or
  *         IVSHMEM_ERR_ARGS for an invalid peer/output pointer.

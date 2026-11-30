@@ -195,23 +195,45 @@ consumers on `UnsafeCell` slot bytes.
 
 # Development
 
-Use the workspace `xtask` flow for validation. `qemu/aarch64/ivc-local` builds
-the ArceOS publisher from this workspace and runs it with the Linux subscriber.
-`qemu/aarch64/ivc-arceos` builds and runs both ArceOS peers from this workspace:
+Use the workspace `xtask` flow for validation. The active end-to-end targets are
+`qemu/aarch64/ivshmem-mesh`, the prepared-input-only `qemu/aarch64/ivshmem-mix`, and
+the Orange Pi native Zephyr-to-StarryOS benchmark. `ivshmem-mesh` is the only
+ivshmem end-to-end case selected by the current AxVisor QEMU CI; it builds 99
+ArceOS peers and must cover all 4851 peer pairs and 9702 directed directions.
 
 ```bash
 cargo fmt
 cargo xtask test
 cargo xtask clippy --package axivc
-cargo xtask axvisor test qemu --arch aarch64 --test-case qemu/aarch64/ivc-local
-cargo xtask axvisor test qemu --arch aarch64 --test-case qemu/aarch64/ivc-arceos
+cargo xtask axvisor test qemu --arch aarch64 \
+  --test-case qemu/aarch64/ivshmem-mesh
 ```
 
-The older `qemu/aarch64/ivc` case loads the ArceOS publisher from
-`/guest/arceos/arceos-ivc-publisher.bin` in the rootfs, not from the current
-source. Use it only after the rootfs publisher and Linux peer have been updated
-for the v3 region layout and Message V1; it cannot validate local publisher
-changes.
+`ivshmem-mix` runs ArceOS, Linux, StarryOS, and Zephyr as four peers and checks all
+six peer pairs in both directions. It is a manual case until CI has validated,
+bundled inputs. Before running it, provide an Image and matching KDIR for the
+Linux guest, build `ivshmem.ko` against that exact KDIR, and provide a matching
+Zephyr SDK, Zephyr source tree, and guest artifacts built from the same source
+state. Missing or mismatched prerequisites must fail before guest startup:
+
+```bash
+cargo xtask axvisor test qemu --arch aarch64 \
+  --test-case qemu/aarch64/ivshmem-mix
+```
+
+The native board benchmark requires a physical Orange Pi 5 Plus and prepared,
+checksummed StarryOS/Zephyr artifacts. It remains manual because the required
+tgosimages bundle and runner inputs are not part of the current CI matrix:
+
+```bash
+AXIVC_BENCH_ARTIFACT_DIR=/path/to/ivc-stage \
+  cargo xtask axvisor test board \
+  --board orangepi-5-plus-ivshmem-benchmark \
+  --board-type OrangePi-5-Plus
+```
+
+See the [native benchmark input contract](../../benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/README.md)
+for the required artifact layout and checksums.
 
 # License
 

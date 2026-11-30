@@ -1,9 +1,9 @@
 use super::{
     IvcMessageError, IvcMessageMeta, IvcReceiveProgress,
-    frame::{DecodedFrame, decode_frame},
+    frame::{DecodedHeader, decode_header},
 };
 use crate::{
-    IVC_RING_CAPACITY, IVC_SLOT_SIZE,
+    IVC_MESSAGE_HEADER_SIZE, IVC_RING_CAPACITY,
     endpoint::{IvcSlotConsumer, slot_error},
 };
 
@@ -46,10 +46,11 @@ impl<'a> IvcMessageReceiver<'a> {
 
     /// Checks whether the current or next message can finish without waiting.
     ///
-    /// Inspects at most one ring of frames without consuming slots or changing
-    /// receiver state. A valid ABORT counts as a terminal event. This supports
-    /// all-or-nothing nonblocking device reads; messages larger than the ring
-    /// must instead use streaming reads with backpressure.
+    /// Inspects at most one ring of frame headers without consuming slots,
+    /// copying payloads, or changing receiver state. A valid ABORT counts as a
+    /// terminal event. This supports all-or-nothing nonblocking device reads;
+    /// messages larger than the ring must instead use streaming reads with
+    /// backpressure.
     ///
     /// # Errors
     ///
@@ -64,14 +65,14 @@ impl<'a> IvcMessageReceiver<'a> {
         if let ReceiveState::Failed(error) = state {
             return Err(error);
         }
-        let mut slot = [0; IVC_SLOT_SIZE];
+        let mut header = [0; IVC_MESSAGE_HEADER_SIZE];
         for offset in 0..IVC_RING_CAPACITY {
-            match self.consumer.try_peek_slot_at(offset, &mut slot) {
+            match self.consumer.try_peek_header_at(offset, &mut header) {
                 Ok(true) => {}
                 Ok(false) => return Ok(false),
                 Err(error) => return Err(slot_error(error)),
             }
-            let frame = decode_frame(&slot)?;
+            let frame = decode_header(&header)?;
             let transition = validate_transition(state, &frame)?;
             if transition.complete || transition.aborted {
                 return Ok(true);
@@ -82,7 +83,7 @@ impl<'a> IvcMessageReceiver<'a> {
     }
 
     /// Returns metadata for the current or next message without consuming its
-    /// first slot.
+    /// first slot or copying its payload.
     ///
     /// Callers can use the untrusted declared length to enforce their own
     /// resource policy before reading or discarding the message.
@@ -99,13 +100,13 @@ impl<'a> IvcMessageReceiver<'a> {
             ReceiveState::Idle => {}
         }
 
-        let mut slot = [0u8; IVC_SLOT_SIZE];
-        match self.consumer.try_peek_slot(&mut slot) {
+        let mut header = [0u8; IVC_MESSAGE_HEADER_SIZE];
+        match self.consumer.try_peek_header(&mut header) {
             Ok(true) => {}
             Ok(false) => return Ok(None),
             Err(error) => return self.fail(slot_error(error)),
         }
-        let frame = match decode_frame(&slot) {
+        let frame = match decode_header(&header) {
             Ok(frame) => frame,
             Err(error) => return self.fail(error),
         };
@@ -165,15 +166,15 @@ impl<'a> IvcMessageReceiver<'a> {
         let mut written = 0;
         let mut consumed_slots = 0;
         loop {
-            let mut slot = [0u8; IVC_SLOT_SIZE];
-            match self.consumer.try_peek_slot(&mut slot) {
+            let mut header = [0u8; IVC_MESSAGE_HEADER_SIZE];
+            match self.consumer.try_peek_header(&mut header) {
                 Ok(true) => {}
                 Ok(false) => {
                     return Ok(IvcReceiveProgress::new(written, consumed_slots, false));
                 }
                 Err(error) => return self.fail(slot_error(error)),
             }
-            let frame = match decode_frame(&slot) {
+            let frame = match decode_header(&header) {
                 Ok(frame) => frame,
                 Err(_) if consumed_slots > 0 => {
                     return Ok(IvcReceiveProgress::new(written, consumed_slots, false));
@@ -193,17 +194,22 @@ impl<'a> IvcMessageReceiver<'a> {
 
             if let Some(target) = output.as_deref_mut() {
                 let available = target.len() - written;
-                if frame.fragment.len() > available {
+                if frame.fragment_len > available {
                     if consumed_slots == 0 {
                         return Err(IvcMessageError::BufferTooSmall {
-                            required: frame.fragment.len(),
+                            required: frame.fragment_len,
                             provided: available,
                         });
                     }
                     return Ok(IvcReceiveProgress::new(written, consumed_slots, false));
                 }
-                target[written..written + frame.fragment.len()].copy_from_slice(frame.fragment);
-                written += frame.fragment.len();
+                if frame.fragment_len != 0 {
+                    let fragment = &mut target[written..written + frame.fragment_len];
+                    if let Err(error) = self.consumer.try_copy_fragment(fragment) {
+                        return self.fail(slot_error(error));
+                    }
+                }
+                written += frame.fragment_len;
             }
 
             if let Err(error) = self.consumer.pop_slot() {
@@ -228,7 +234,7 @@ impl<'a> IvcMessageReceiver<'a> {
 
 fn validate_transition(
     state: ReceiveState,
-    frame: &DecodedFrame<'_>,
+    frame: &DecodedHeader,
 ) -> Result<ReceiveTransition, IvcMessageError> {
     let active = match state {
         ReceiveState::Idle => {
@@ -260,7 +266,7 @@ fn validate_transition(
 
     let received = active
         .received
-        .checked_add(frame.fragment.len() as u64)
+        .checked_add(frame.fragment_len as u64)
         .ok_or(IvcMessageError::MessageLengthExceeded {
             declared: active.meta.len(),
             received: u64::MAX,
@@ -306,7 +312,7 @@ fn validate_transition(
 
 fn ensure_frame_matches(
     active: ActiveMessage,
-    frame: &DecodedFrame<'_>,
+    frame: &DecodedHeader,
 ) -> Result<(), IvcMessageError> {
     if frame.message_id != active.meta.id() {
         return Err(IvcMessageError::UnexpectedMessageId {
@@ -346,6 +352,7 @@ struct ReceiveTransition {
 mod tests {
     use super::*;
     use crate::{
+        IVC_SLOT_SIZE,
         endpoint::{IvcSlotConsumer, IvcSlotProducer},
         message::{
             IvcMessageId,

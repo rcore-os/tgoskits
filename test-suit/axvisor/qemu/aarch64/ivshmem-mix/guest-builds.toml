@@ -1,0 +1,10 @@
+# host_prepare builds StarryOS, Zephyr, Linux userspace, the matching
+# ivshmem.ko and the Linux initramfs before AxVisor is built.
+host_prepare = [
+    "/bin/sh",
+    "test-suit/axvisor/qemu/aarch64/ivshmem-mix/prepare-assets.sh",
+]
+
+# ArceOS peer 0 reuses the existing standalone publisher build. Its bootarg
+# selects the four-peer implementation compiled by the mesh worker.
+arceos_build_configs = ["../ivshmem-mesh/guest-build.toml"]

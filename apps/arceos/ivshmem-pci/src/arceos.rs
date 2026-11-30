@@ -2,11 +2,13 @@ use core::{
     fmt,
     marker::PhantomData,
     mem::size_of,
+    ops::Range,
     ptr::NonNull,
     sync::atomic::{self, AtomicU64, Ordering},
 };
 
 use ax_std::os::arceos::modules::ax_hal::{self, mem::PhysAddr};
+use axivc::{IVSHMEM_LANE_MAX_PEERS, IVSHMEM_PCI_FEATURE_MESSAGE_LANES, IvshmemLaneLayout};
 
 const ECAM_SIZE: usize = 0x10_0000;
 const PCI_DEVICE_COUNT: u8 = 32;
@@ -42,20 +44,25 @@ const REGISTER_COMMON_SIZE: usize = 0x18;
 const REGISTER_OUTPUT_SIZE: usize = 0x1c;
 const OUTPUT_SECTION_BASE: usize = STATE_TABLE_SIZE;
 const PEER_EPOCH_OFFSET: usize = 0x100;
+const PEER_EPOCH_OFFSET_LARGE: usize = 0x200;
+const PEER_EPOCH_LARGE_PEERS: u32 = 65;
 const PEER_EPOCH_STRIDE: usize = 8;
-const MAX_PROFILE_PEERS: u32 = 15;
+const MAX_PROFILE_PEERS: u32 = IVSHMEM_LANE_MAX_PEERS;
+const LEGACY_MAX_PEERS: u32 = 15;
 const BASELINE_OUTPUT_SIZE: usize = 0x7000;
 const THREE_PEER_OUTPUT_SIZE: usize = 0x5000;
 const BASELINE_MAX_PEERS: u32 = 2;
 const THREE_PEER_MAX_PEERS: u32 = 3;
 const IVSHMEM_VENDOR_DEVICE: u32 = 0x1110_1af4;
-// Revision 1 is required by upstream uio_ivshmem; class 0xff0000 and the AXIV
-// capability distinguish AxVisor from classic QEMU functions.
-const IVSHMEM_CLASS_REVISION: u32 = 0xff00_0001;
+// Revision 1 remains the upstream uio_ivshmem-compatible non-cacheable profile.
+// Revision 2 selects write-back mappings and must use the matching protocol.
+const IVSHMEM_CLASS_REVISION_NC: u32 = 0xff00_0001;
+const IVSHMEM_CLASS_REVISION_WB: u32 = 0xff00_0002;
 const AXVISOR_CAPABILITY_LENGTH: u8 = 36;
 const AXVISOR_CAPABILITY_VERSION: u8 = 1;
 const AXVISOR_CAPABILITY_MAGIC: u32 = 0x5649_5841; // "AXIV"
-const AXVISOR_TRANSPORT_PROTOCOL: u16 = 0x4000;
+const AXVISOR_TRANSPORT_PROTOCOL_NC: u16 = 0x4000;
+const AXVISOR_TRANSPORT_PROTOCOL_WB: u16 = 0x4001;
 const AXVISOR_TRANSPORT_FEATURE_PEER_EPOCH: u32 = 1 << 0;
 const AXVISOR_TRANSPORT_CAPABILITY_BODY_SIZE: usize = 34;
 
@@ -64,13 +71,16 @@ const AXVISOR_TRANSPORT_CAPABILITY_BODY_SIZE: usize = 34;
 /// The first page is the read-only state table, followed by the optional
 /// common section and one page-aligned output section per peer. Discovery
 /// validates all three sizes against this explicit layout and BAR2 before the
-/// device can expose a section.
+/// device can expose a section. Legacy profiles use each complete output as one
+/// peer channel; message-lane profiles subdivide each output into one channel
+/// per remote peer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IvshmemLayout {
     max_peers: u32,
     common_size: usize,
     output_size: usize,
     bar2_size: usize,
+    message_lanes: bool,
 }
 
 impl IvshmemLayout {
@@ -81,6 +91,7 @@ impl IvshmemLayout {
             common_size: 0,
             output_size: BASELINE_OUTPUT_SIZE,
             bar2_size: BAR2_SIZE,
+            message_lanes: false,
         }
     }
 
@@ -91,6 +102,7 @@ impl IvshmemLayout {
             common_size: 0,
             output_size: BASELINE_OUTPUT_SIZE,
             bar2_size: BAR2_SIZE,
+            message_lanes: false,
         }
     }
 
@@ -101,6 +113,7 @@ impl IvshmemLayout {
             common_size: 0,
             output_size: THREE_PEER_OUTPUT_SIZE,
             bar2_size: BAR2_SIZE,
+            message_lanes: false,
         }
     }
 
@@ -127,11 +140,55 @@ impl IvshmemLayout {
         Ok(())
     }
 
+    /// Builds a layout from capability and BAR aperture discovery.
+    fn from_advertised(
+        max_peers: u32,
+        common_size: u32,
+        output_size: u32,
+        bar2_size: usize,
+        message_lanes: bool,
+    ) -> Result<Self, IvshmemError> {
+        let common_size =
+            usize::try_from(common_size).map_err(|_| IvshmemError::InvalidGeometry {
+                common_size,
+                output_size,
+            })?;
+        let output_size =
+            usize::try_from(output_size).map_err(|_| IvshmemError::InvalidGeometry {
+                common_size: common_size as u32,
+                output_size,
+            })?;
+        if !(1..=MAX_PROFILE_PEERS).contains(&max_peers)
+            || output_size == 0
+            || !common_size.is_multiple_of(STATE_TABLE_SIZE)
+            || !output_size.is_multiple_of(STATE_TABLE_SIZE)
+            || message_lanes && (max_peers < THREE_PEER_MAX_PEERS || common_size != 0)
+        {
+            return Err(IvshmemError::InvalidGeometry {
+                common_size: common_size as u32,
+                output_size: output_size as u32,
+            });
+        }
+        let layout = Self {
+            max_peers,
+            common_size,
+            output_size,
+            bar2_size,
+            message_lanes,
+        };
+        layout.validate_extent()?;
+        if message_lanes {
+            layout.lane_layout()?;
+        }
+        Ok(layout)
+    }
+
     /// Replaces the expected geometry with the validated values advertised by
     /// BAR0. The configured profile remains an explicit compatibility
     /// requirement rather than a source of guessed section boundaries.
     fn with_advertised_geometry(
         self,
+        max_peers: u32,
         common_size: u32,
         output_size: u32,
     ) -> Result<Self, IvshmemError> {
@@ -155,27 +212,72 @@ impl IvshmemLayout {
         {
             return Err(invalid());
         }
-        let max_peers = usize::try_from(self.max_peers).map_err(|_| invalid())?;
-        let section_bytes = max_peers.checked_mul(output_size).ok_or_else(invalid)?;
-        let end = STATE_TABLE_SIZE
-            .checked_add(common_size)
-            .and_then(|offset| offset.checked_add(section_bytes))
-            .ok_or_else(invalid)?;
-        if end > self.bar2_size {
-            return Err(invalid());
+        if max_peers != self.max_peers {
+            return Err(IvshmemError::PeerCountMismatch {
+                advertised: max_peers,
+                configured: self.max_peers,
+            });
         }
-        Ok(Self {
-            common_size,
-            output_size,
-            ..self
-        })
+        self.validate_extent()
     }
+
+    fn validate_extent(self) -> Result<Self, IvshmemError> {
+        let max_peers =
+            usize::try_from(self.max_peers).map_err(|_| IvshmemError::InvalidGeometry {
+                common_size: self.common_size as u32,
+                output_size: self.output_size as u32,
+            })?;
+        let section_bytes =
+            max_peers
+                .checked_mul(self.output_size)
+                .ok_or(IvshmemError::InvalidGeometry {
+                    common_size: self.common_size as u32,
+                    output_size: self.output_size as u32,
+                })?;
+        let end = STATE_TABLE_SIZE
+            .checked_add(self.common_size)
+            .and_then(|offset| offset.checked_add(section_bytes))
+            .ok_or(IvshmemError::InvalidGeometry {
+                common_size: self.common_size as u32,
+                output_size: self.output_size as u32,
+            })?;
+        if end > self.bar2_size {
+            return Err(IvshmemError::InvalidGeometry {
+                common_size: self.common_size as u32,
+                output_size: self.output_size as u32,
+            });
+        }
+        Ok(self)
+    }
+
+    fn lane_layout(self) -> Result<IvshmemLaneLayout, IvshmemError> {
+        if !self.message_lanes {
+            return Err(IvshmemError::InvalidLaneLayout);
+        }
+        IvshmemLaneLayout::new(self.max_peers, self.output_size)
+            .map_err(|_| IvshmemError::InvalidLaneLayout)
+    }
+
+    fn lane_range(self, owner: u32, target: u32) -> Result<Range<usize>, IvshmemError> {
+        self.check_peer(owner)?;
+        self.check_peer(target)?;
+        self.lane_layout()?
+            .lane_range(owner, target)
+            .map_err(|_| IvshmemError::InvalidLaneLayout)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Bar2Policy {
+    NormalNonCacheable,
+    NormalWriteBackInnerShareable,
 }
 
 /// Revisions and PCI function identity used for the ivshmem register model.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IvshmemIdentity {
     device: u8,
+    class_revision: u32,
 }
 
 impl fmt::Display for IvshmemIdentity {
@@ -186,17 +288,19 @@ impl fmt::Display for IvshmemIdentity {
             self.device,
             IVSHMEM_VENDOR_DEVICE as u16,
             (IVSHMEM_VENDOR_DEVICE >> 16) as u16,
-            IVSHMEM_CLASS_REVISION as u8,
-            IVSHMEM_CLASS_REVISION >> 8,
+            self.class_revision as u8,
+            self.class_revision >> 8,
         )
     }
 }
 
 /// One discovered ivshmem function and the mappings owned by it.
 ///
-/// Construction maps ECAM and BAR0 as Device memory and BAR2 as Normal
-/// non-cacheable memory through `ax_mm::iomap_uncached`. The object owns the
-/// local mapping handles. Section and output borrows cannot outlive it.
+/// Construction maps ECAM and BAR0 as Device memory. BAR2 uses the Normal
+/// mapping selected by the class/revision and transport protocol pair:
+/// non-cacheable for the legacy profile, write-back through
+/// `ax_mm::iomap_cached` for the coherent profile. The object owns the local
+/// mapping handles. Section and output borrows cannot outlive it.
 ///
 /// ArceOS does not currently expose an owner-aware `iounmap` for mappings that
 /// may overlap a platform direct map. Dropping this object therefore revokes
@@ -210,6 +314,8 @@ pub struct IvshmemDevice {
     layout: IvshmemLayout,
     peer_id: u32,
     max_peers: u32,
+    peer_epoch_offset: usize,
+    peer_epoch_stride: usize,
 }
 
 impl IvshmemDevice {
@@ -224,6 +330,21 @@ impl IvshmemDevice {
     /// The advertised peer count, common size, and output size must all match
     /// `layout`; a zero output size means geometry is unavailable.
     pub fn discover(layout: IvshmemLayout) -> Result<Self, IvshmemError> {
+        Self::discover_profile(Some(layout))
+    }
+
+    /// Discovers the unique ivshmem function and derives its geometry from the
+    /// validated AXIV transport capability.
+    ///
+    /// The message-lane feature bit distinguishes per-target lane outputs from
+    /// the legacy whole-output layout. No fixed peer count or output size is
+    /// assumed; BAR0 must agree with the capability before any section is
+    /// exposed.
+    pub fn discover_auto() -> Result<Self, IvshmemError> {
+        Self::discover_profile(None)
+    }
+
+    fn discover_profile(expected: Option<IvshmemLayout>) -> Result<Self, IvshmemError> {
         let host = configured_pci_host()?;
         let ecam = Mapping::device(host.ecam_base, ECAM_SIZE, "ECAM")?;
         let mut function = None;
@@ -238,24 +359,63 @@ impl IvshmemDevice {
         let device = function.ok_or(IvshmemError::EndpointNotFound)?;
         let function_offset = usize::from(device) * PCI_FUNCTION_STRIDE;
         let class_revision = ecam.read_u32(function_offset + PCI_CLASS_REVISION_OFFSET)?;
-        if class_revision != IVSHMEM_CLASS_REVISION {
+        if class_revision != IVSHMEM_CLASS_REVISION_NC
+            && class_revision != IVSHMEM_CLASS_REVISION_WB
+        {
             return Err(IvshmemError::ProfileMismatch {
-                expected: IVSHMEM_CLASS_REVISION,
+                expected: IVSHMEM_CLASS_REVISION_NC,
                 actual: class_revision,
             });
         }
-        if !has_axvisor_transport_capability(&ecam, function_offset)? {
-            return Err(IvshmemError::CapabilityMismatch);
+        let capability = read_axvisor_transport_capability(&ecam, function_offset)?
+            .ok_or(IvshmemError::CapabilityMismatch)?;
+        let bar2_policy = transport_policy(class_revision, capability.protocol)?;
+        if !transport_profile_valid(bar2_policy, &capability) {
+            return Err(IvshmemError::InvalidGeometry {
+                common_size: capability.common_size,
+                output_size: capability.output_size,
+            });
+        }
+        if let Some(layout) = expected {
+            if capability.max_peers != layout.max_peers {
+                return Err(IvshmemError::PeerCountMismatch {
+                    advertised: capability.max_peers,
+                    configured: layout.max_peers,
+                });
+            }
+            if capability.common_size as usize != layout.common_size
+                || capability.output_size as usize != layout.output_size
+                || capability.message_lanes != layout.message_lanes
+            {
+                return Err(IvshmemError::InvalidGeometry {
+                    common_size: capability.common_size,
+                    output_size: capability.output_size,
+                });
+            }
         }
 
         let (bar0_bus_address, bar0_size) =
             probe_memory_bar_size(&ecam, function_offset, PCI_BAR0_OFFSET, 0)?;
-        let (bar2_bus_address, bar2_size) =
+        let (bar2_bus_address, probed_bar2_size) =
             probe_memory_bar_size(&ecam, function_offset, PCI_BAR2_OFFSET, 2)?;
         expect_bar_size(0, BAR0_SIZE as u64, bar0_size)?;
-        expect_bar_size(2, layout.bar2_size as u64, bar2_size)?;
+        let bar2_size = usize::try_from(probed_bar2_size)
+            .map_err(|_| IvshmemError::InvalidMemoryBar { bar: 2 })?;
+        let layout = match expected {
+            Some(layout) => {
+                expect_bar_size(2, layout.bar2_size as u64, probed_bar2_size)?;
+                layout
+            }
+            None => IvshmemLayout::from_advertised(
+                capability.max_peers,
+                capability.common_size,
+                capability.output_size,
+                bar2_size,
+                capability.message_lanes,
+            )?,
+        };
         let bar0_address = host.bar_cpu_address(bar0_bus_address, BAR0_SIZE, 0)?;
-        let bar2_address = host.bar_cpu_address(bar2_bus_address, layout.bar2_size, 2)?;
+        let bar2_address = host.bar_cpu_address(bar2_bus_address, bar2_size, 2)?;
 
         let command = ecam.read_u16(function_offset + PCI_COMMAND_OFFSET)?;
         ecam.write_u16(
@@ -268,13 +428,7 @@ impl IvshmemDevice {
         let max_peers = registers.read_u32(REGISTER_MAX_PEERS)?;
         let common_size = registers.read_u32(REGISTER_COMMON_SIZE)?;
         let output_size = registers.read_u32(REGISTER_OUTPUT_SIZE)?;
-        if max_peers != layout.max_peers {
-            return Err(IvshmemError::PeerCountMismatch {
-                advertised: max_peers,
-                configured: layout.max_peers,
-            });
-        }
-        let layout = layout.with_advertised_geometry(common_size, output_size)?;
+        let layout = layout.with_advertised_geometry(max_peers, common_size, output_size)?;
         if peer_id >= max_peers {
             return Err(IvshmemError::PeerOutOfRange {
                 peer: peer_id,
@@ -282,19 +436,31 @@ impl IvshmemDevice {
             });
         }
 
-        // BAR2 is CPU-owned Normal memory, not a Device aperture. Linux maps
-        // the prefetchable BAR through resource2_wc, which is Normal
-        // non-cacheable on AArch64; use the corresponding ArceOS mapping.
-        let shared = Mapping::uncached(bar2_address, layout.bar2_size, "ivshmem BAR2")?;
+        // BAR2 is CPU-owned Normal memory, not a Device aperture. Every output,
+        // epoch, and state alias is a subrange of this one mapping, so select
+        // the same policy for all of them.
+        let shared = match bar2_policy {
+            Bar2Policy::NormalNonCacheable => {
+                Mapping::uncached(bar2_address, layout.bar2_size, "ivshmem BAR2 (NC)")?
+            }
+            Bar2Policy::NormalWriteBackInnerShareable => {
+                Mapping::cached(bar2_address, layout.bar2_size, "ivshmem BAR2 (WB)")?
+            }
+        };
         Ok(Self {
             _ecam: ecam,
             registers,
             shared,
-            identity: IvshmemIdentity { device },
+            identity: IvshmemIdentity {
+                device,
+                class_revision,
+            },
             bar2_bus_address,
             layout,
             peer_id,
             max_peers,
+            peer_epoch_offset: capability.epoch_offset as usize,
+            peer_epoch_stride: capability.epoch_stride as usize,
         })
     }
 
@@ -318,6 +484,12 @@ impl IvshmemDevice {
         self.layout
     }
 
+    /// Whether this profile places one Message V1 channel per remote peer in
+    /// each owner output section.
+    pub const fn uses_message_lanes(&self) -> bool {
+        self.layout.message_lanes
+    }
+
     /// Assigned BAR2 address in PCI memory space.
     pub const fn bar2_bus_address(&self) -> u32 {
         self.bar2_bus_address
@@ -326,23 +498,39 @@ impl IvshmemDevice {
     /// Reads the host-published state-table entry for `peer`.
     pub fn state(&self, peer: u32) -> Result<u32, IvshmemError> {
         self.layout.check_peer(peer)?;
-        self.shared.read_u32(peer as usize * size_of::<u32>())
+        let offset = (peer as usize).checked_mul(size_of::<u32>()).ok_or(
+            IvshmemError::AccessOutOfRange {
+                offset: peer as usize,
+                width: size_of::<u32>(),
+                region_size: STATE_TABLE_SIZE,
+            },
+        )?;
+        self.shared.read_u32(offset)
     }
 
     /// Observes one host-owned reset/detach epoch with acquire ordering.
     ///
-    /// The epoch is in the read-only state page at
-    /// `0x100 + peer_id * 8`. A caller must retain the previous nonzero value
-    /// and discard stale Message V1 headers or queued data when it changes.
+    /// The epoch is in the read-only state page at the validated capability
+    /// base plus `peer_id * 8`. Epoch capability version 1 uses `0x100` through
+    /// 64 peers and `0x200` for profiles with 65 through 100 peers. A caller
+    /// must retain the previous nonzero value and discard stale Message V1
+    /// headers or queued data when it changes.
     pub fn peer_epoch(&self, peer: u32) -> Result<u64, IvshmemError> {
         self.layout.check_peer(peer)?;
-        let offset = PEER_EPOCH_OFFSET
-            .checked_add(peer as usize * PEER_EPOCH_STRIDE)
-            .ok_or(IvshmemError::AccessOutOfRange {
-                offset: PEER_EPOCH_OFFSET,
-                width: PEER_EPOCH_STRIDE,
+        let peer_offset = (peer as usize).checked_mul(self.peer_epoch_stride).ok_or(
+            IvshmemError::AccessOutOfRange {
+                offset: self.peer_epoch_offset,
+                width: self.peer_epoch_stride,
                 region_size: STATE_TABLE_SIZE,
-            })?;
+            },
+        )?;
+        let offset = self.peer_epoch_offset.checked_add(peer_offset).ok_or(
+            IvshmemError::AccessOutOfRange {
+                offset: self.peer_epoch_offset,
+                width: self.peer_epoch_stride,
+                region_size: STATE_TABLE_SIZE,
+            },
+        )?;
         let pointer = self
             .shared
             .subrange(offset, size_of::<u64>())?
@@ -412,7 +600,30 @@ impl IvshmemDevice {
     /// pointer is reserved for the owner selected by [`Self::own_output`].
     pub fn output(&self, peer: u32) -> Result<OutputSection<'_>, IvshmemError> {
         let offset = self.layout.output_offset(peer)?;
-        let size = self.layout.output_size;
+        self.output_at(offset, peer, self.layout.output_size)
+    }
+
+    /// Returns one owner's borrowed lane for traffic to `target`.
+    pub(crate) fn lane_output(
+        &self,
+        owner: u32,
+        target: u32,
+    ) -> Result<OutputSection<'_>, IvshmemError> {
+        let lane = self.layout.lane_range(owner, target)?;
+        let offset = self
+            .layout
+            .output_offset(owner)?
+            .checked_add(lane.start)
+            .ok_or(IvshmemError::InvalidLaneLayout)?;
+        self.output_at(offset, owner, lane.len())
+    }
+
+    fn output_at(
+        &self,
+        offset: usize,
+        peer: u32,
+        size: usize,
+    ) -> Result<OutputSection<'_>, IvshmemError> {
         Ok(OutputSection {
             base: self.shared.subrange(offset, size)?,
             owner: self.peer_id,
@@ -595,6 +806,8 @@ pub enum IvshmemError {
     AmbiguousEndpoint,
     /// The function identity or register revision does not match.
     ProfileMismatch { expected: u32, actual: u32 },
+    /// A class/revision and transport protocol pair is not supported.
+    TransportMismatch { class_revision: u32, protocol: u16 },
     /// The function lacks a valid AxVisor 0x09 transport capability.
     CapabilityMismatch,
     /// A BAR is not an assigned memory32 BAR.
@@ -609,6 +822,8 @@ pub enum IvshmemError {
     PeerCountMismatch { advertised: u32, configured: u32 },
     /// BAR0 geometry is unavailable or incompatible with the explicit layout.
     InvalidGeometry { common_size: u32, output_size: u32 },
+    /// The advertised message-lane geometry cannot describe every peer lane.
+    InvalidLaneLayout,
     /// A peer slot is outside the configured profile.
     PeerOutOfRange { peer: u32, max_peers: u32 },
     /// Mapping a physical aperture failed.
@@ -640,9 +855,18 @@ impl fmt::Display for IvshmemError {
                 formatter,
                 "ivshmem class/revision mismatch: expected {expected:#010x}, got {actual:#010x}"
             ),
-            Self::CapabilityMismatch => {
-                formatter.write_str("ivshmem AxVisor transport capability is missing or invalid")
-            }
+            Self::TransportMismatch {
+                class_revision,
+                protocol,
+            } => write!(
+                formatter,
+                "ivshmem class/revision {class_revision:#010x} and protocol {protocol:#06x} do \
+                 not form the NC (revision 1/0x4000) or WB (revision 2/0x4001) pair"
+            ),
+            Self::CapabilityMismatch => formatter.write_str(
+                "ivshmem AxVisor transport capability is missing or invalid; expected the NC \
+                 revision 1/0x4000 or WB revision 2/0x4001 profile",
+            ),
             Self::InvalidMemoryBar { bar } => {
                 write!(formatter, "PCI BAR{bar} is not an assigned memory32 BAR")
             }
@@ -673,6 +897,9 @@ impl fmt::Display for IvshmemError {
                 "ivshmem geometry is unavailable or incompatible: common_size={common_size:#x} \
                  output_size={output_size:#x}"
             ),
+            Self::InvalidLaneLayout => {
+                formatter.write_str("ivshmem message-lane geometry is invalid")
+            }
             Self::PeerOutOfRange { peer, max_peers } => {
                 write!(formatter, "ivshmem peer {peer} is outside 0..{max_peers}")
             }
@@ -711,6 +938,14 @@ impl Mapping {
     fn uncached(base: usize, size: usize, region: &'static str) -> Result<Self, IvshmemError> {
         Self::from_virt(
             ax_mm::iomap_uncached(PhysAddr::from_usize(base), size),
+            size,
+            region,
+        )
+    }
+
+    fn cached(base: usize, size: usize, region: &'static str) -> Result<Self, IvshmemError> {
+        Self::from_virt(
+            ax_mm::iomap_cached(PhysAddr::from_usize(base), size),
             size,
             region,
         )
@@ -832,13 +1067,86 @@ impl PciHost {
     }
 }
 
-fn has_axvisor_transport_capability(
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct AxvisorTransportCapability {
+    protocol: u16,
+    max_peers: u32,
+    common_size: u32,
+    output_size: u32,
+    epoch_offset: u32,
+    epoch_stride: u32,
+    message_lanes: bool,
+}
+
+fn transport_policy(class_revision: u32, protocol: u16) -> Result<Bar2Policy, IvshmemError> {
+    match (class_revision, protocol) {
+        (IVSHMEM_CLASS_REVISION_NC, AXVISOR_TRANSPORT_PROTOCOL_NC) => {
+            Ok(Bar2Policy::NormalNonCacheable)
+        }
+        (IVSHMEM_CLASS_REVISION_WB, AXVISOR_TRANSPORT_PROTOCOL_WB) => {
+            Ok(Bar2Policy::NormalWriteBackInnerShareable)
+        }
+        _ => Err(IvshmemError::TransportMismatch {
+            class_revision,
+            protocol,
+        }),
+    }
+}
+
+fn transport_profile_valid(policy: Bar2Policy, capability: &AxvisorTransportCapability) -> bool {
+    if capability.message_lanes {
+        return matches!(capability.max_peers, 3..=MAX_PROFILE_PEERS)
+            && capability.common_size == 0;
+    }
+
+    match policy {
+        Bar2Policy::NormalNonCacheable => (1..=LEGACY_MAX_PEERS).contains(&capability.max_peers),
+        Bar2Policy::NormalWriteBackInnerShareable => {
+            capability.max_peers == BASELINE_MAX_PEERS && capability.common_size == 0
+        }
+    }
+}
+
+fn peer_epoch_layout_valid(max_peers: u32, epoch_offset: usize, epoch_stride: usize) -> bool {
+    let Some(state_bytes) = usize::try_from(max_peers)
+        .ok()
+        .and_then(|max_peers| max_peers.checked_mul(size_of::<u32>()))
+    else {
+        return false;
+    };
+    let expected_offset = if max_peers < PEER_EPOCH_LARGE_PEERS {
+        PEER_EPOCH_OFFSET
+    } else {
+        PEER_EPOCH_OFFSET_LARGE
+    };
+    let Some(last_peer_offset) = max_peers
+        .checked_sub(1)
+        .and_then(|last_peer| usize::try_from(last_peer).ok())
+        .and_then(|last_peer| last_peer.checked_mul(epoch_stride))
+    else {
+        return false;
+    };
+    let Some(epoch_end) = epoch_offset
+        .checked_add(last_peer_offset)
+        .and_then(|offset| offset.checked_add(size_of::<u64>()))
+    else {
+        return false;
+    };
+
+    epoch_offset == expected_offset
+        && epoch_stride == PEER_EPOCH_STRIDE
+        && epoch_offset.is_multiple_of(size_of::<u64>())
+        && state_bytes <= epoch_offset
+        && epoch_end <= STATE_TABLE_SIZE
+}
+
+fn read_axvisor_transport_capability(
     ecam: &Mapping,
     function_offset: usize,
-) -> Result<bool, IvshmemError> {
+) -> Result<Option<AxvisorTransportCapability>, IvshmemError> {
     let status = ecam.read_u16(function_offset + PCI_STATUS_OFFSET)?;
     if status & PCI_STATUS_CAPABILITY_LIST == 0 {
-        return Ok(false);
+        return Ok(None);
     }
     let mut offset =
         usize::from(ecam.read_u8(function_offset + PCI_CAPABILITY_POINTER_OFFSET)? & !0b11);
@@ -847,7 +1155,7 @@ fn has_axvisor_transport_capability(
             .checked_add(2)
             .ok_or(IvshmemError::CapabilityMismatch)?;
         if offset == 0 || header_end > PCI_CONFIG_SPACE_SIZE {
-            return Ok(false);
+            return Ok(None);
         }
         let id = ecam.read_u8(function_offset + offset)?;
         let next = usize::from(ecam.read_u8(function_offset + offset + 1)? & !0b11);
@@ -856,37 +1164,61 @@ fn has_axvisor_transport_capability(
                 .checked_add(AXVISOR_TRANSPORT_CAPABILITY_BODY_SIZE)
                 .ok_or(IvshmemError::CapabilityMismatch)?;
             if body_end > PCI_CONFIG_SPACE_SIZE {
-                return Ok(false);
+                return Ok(None);
             }
             let body = function_offset + header_end;
             let length = ecam.read_u8(body)?;
             let version = ecam.read_u8(body + 1)?;
             let magic = ecam.read_u32(body + 2)?;
             let protocol = ecam.read_u16(body + 6)?;
+            let protocol_padding = ecam.read_u16(body + 8)?;
             let features = ecam.read_u32(body + 10)?;
             let epoch_offset = ecam.read_u32(body + 14)?;
             let epoch_stride = ecam.read_u32(body + 18)?;
             let common_size = ecam.read_u32(body + 22)?;
             let output_size = ecam.read_u32(body + 26)?;
             let max_peers = ecam.read_u32(body + 30)?;
-            return Ok(length == AXVISOR_CAPABILITY_LENGTH
+            let message_lanes = features & IVSHMEM_PCI_FEATURE_MESSAGE_LANES != 0;
+            let valid = length == AXVISOR_CAPABILITY_LENGTH
                 && version == AXVISOR_CAPABILITY_VERSION
                 && magic == AXVISOR_CAPABILITY_MAGIC
-                && protocol == AXVISOR_TRANSPORT_PROTOCOL
+                && protocol_padding == 0
                 && features & AXVISOR_TRANSPORT_FEATURE_PEER_EPOCH != 0
-                && epoch_offset as usize == PEER_EPOCH_OFFSET
-                && epoch_stride as usize == PEER_EPOCH_STRIDE
                 && common_size.is_multiple_of(STATE_TABLE_SIZE as u32)
                 && output_size != 0
                 && output_size.is_multiple_of(STATE_TABLE_SIZE as u32)
-                && (1..=MAX_PROFILE_PEERS).contains(&max_peers));
+                && (1..=MAX_PROFILE_PEERS).contains(&max_peers)
+                && usize::try_from(epoch_offset)
+                    .ok()
+                    .zip(usize::try_from(epoch_stride).ok())
+                    .is_some_and(|(epoch_offset, epoch_stride)| {
+                        peer_epoch_layout_valid(max_peers, epoch_offset, epoch_stride)
+                    })
+                && (!message_lanes
+                    || (max_peers >= THREE_PEER_MAX_PEERS
+                        && common_size == 0
+                        && usize::try_from(output_size)
+                            .ok()
+                            .and_then(|output_size| {
+                                IvshmemLaneLayout::new(max_peers, output_size).ok()
+                            })
+                            .is_some()));
+            return Ok(valid.then_some(AxvisorTransportCapability {
+                protocol,
+                max_peers,
+                common_size,
+                output_size,
+                epoch_offset,
+                epoch_stride,
+                message_lanes,
+            }));
         }
         if next == offset || (next != 0 && next < offset + 2) {
-            return Ok(false);
+            return Ok(None);
         }
         offset = next;
     }
-    Ok(false)
+    Ok(None)
 }
 
 fn configured_pci_host() -> Result<PciHost, IvshmemError> {

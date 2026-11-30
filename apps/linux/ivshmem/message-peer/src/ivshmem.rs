@@ -5,14 +5,24 @@ use std::{
     io,
     marker::PhantomData,
     mem,
+    ops::Range,
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     path::Path,
     ptr::{self, NonNull},
-    sync::atomic::{self, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{self, Ordering},
+    },
+    thread,
+    time::Duration,
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use axivc::{IvcEndpoints, IvshmemMessagePort, IvshmemSessionState};
+use axivc::{
+    IVSHMEM_LANE_MAX_PEERS, IVSHMEM_PCI_FEATURE_MESSAGE_LANES, IvcEndpoints,
+    IvshmemFeatureNegotiation, IvshmemFeatures, IvshmemLaneLayout, IvshmemMessagePort,
+    IvshmemPayloadSession, IvshmemSessionState,
+};
 
 use crate::record::{PendingEndpoint, session_lost};
 
@@ -25,12 +35,14 @@ const REGISTER_PAGE_SIZE: usize = 0x1000;
 const REGISTER_COMMON_SIZE: usize = 0x18;
 const REGISTER_OUTPUT_SIZE: usize = 0x1c;
 
-const EXPECTED_MAX_PEERS: u32 = 2;
+const LEGACY_MAX_PEERS: u32 = 2;
+const MAX_PROFILE_PEERS: u32 = IVSHMEM_LANE_MAX_PEERS;
 const DOORBELL_VECTOR: u16 = 0;
 
 const PAGE_SIZE: usize = 0x1000;
 const STATE_TABLE_SIZE: usize = PAGE_SIZE;
 const EXPECTED_COMMON_SIZE: usize = 0;
+const POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 // This advisory lock coordinates every cooperating Linux writer. The guest
 // initramfs fixes /tmp, and those writers must share this exact path and mount
@@ -63,6 +75,8 @@ unsafe extern "C" {
         map: *mut *mut c_void,
         size: *mut usize,
     ) -> c_int;
+    fn ivshmem_transport_features(device: *const FfiDevice) -> u32;
+    fn ivshmem_bar2_is_write_back(device: *const FfiDevice) -> c_int;
     fn ivshmem_observe_peer_epoch(device: *const FfiDevice, peer: u16, epoch: *mut u64) -> c_int;
     fn ivshmem_read_reg32(device: *const FfiDevice, offset: u32) -> u32;
     fn ivshmem_write_reg32(device: *const FfiDevice, offset: u32, value: u32);
@@ -76,11 +90,72 @@ unsafe extern "C" {
     fn ivshmem_strerror(error: c_int) -> *const c_char;
 }
 
+enum MessageProfile {
+    LegacyPair,
+    MessageLanes(IvshmemLaneLayout),
+}
+
+impl MessageProfile {
+    fn from_metadata(features: u32, max_peers: u32, output_size: usize) -> Result<Self> {
+        if features & IVSHMEM_PCI_FEATURE_MESSAGE_LANES != 0 {
+            if max_peers < 3 {
+                return Err(unsupported(
+                    "message-lane capability requires at least three peers",
+                ));
+            }
+            return IvshmemLaneLayout::new(max_peers, output_size)
+                .map(Self::MessageLanes)
+                .map_err(anyhow::Error::new);
+        }
+        if max_peers == LEGACY_MAX_PEERS {
+            Ok(Self::LegacyPair)
+        } else {
+            Err(unsupported(
+                "the ivshmem profile does not advertise message lanes",
+            ))
+        }
+    }
+}
+
+fn unsupported(detail: impl fmt::Display) -> anyhow::Error {
+    anyhow::Error::new(UnsupportedProfile).context(detail.to_string())
+}
+
+struct LaneLeases {
+    claimed: [bool; MAX_PROFILE_PEERS as usize],
+}
+
+impl LaneLeases {
+    const fn new() -> Self {
+        Self {
+            claimed: [false; MAX_PROFILE_PEERS as usize],
+        }
+    }
+
+    fn claim(&mut self, peer: u32) -> Result<()> {
+        let claimed = self
+            .claimed
+            .get_mut(peer as usize)
+            .ok_or_else(|| anyhow::Error::new(InvalidPeer))?;
+        if *claimed {
+            return Err(LaneBusy { peer }.into());
+        }
+        *claimed = true;
+        Ok(())
+    }
+
+    fn release(&mut self, peer: u32) {
+        if let Some(claimed) = self.claimed.get_mut(peer as usize) {
+            *claimed = false;
+        }
+    }
+}
+
 /// One verified ivshmem device with exclusive process-level writer ownership.
 ///
-/// The profile is a two-peer IVC link with this guest as peer 0 or 1. Section
-/// boundaries use the geometry advertised by BAR0, while BAR2 may be larger
-/// than the exact profile requirement for fixed hardware guests.
+/// The legacy profile is a hard-coded two-peer link. A message-lane profile
+/// keeps the same process-wide writer lock while leasing one disjoint owner
+/// output lane for each remote peer.
 pub struct ExclusiveDevice {
     device: Device,
     registers: Mapping,
@@ -89,9 +164,20 @@ pub struct ExclusiveDevice {
     max_peers: u32,
     common_size: usize,
     output_size: usize,
-    session_taken: bool,
+    profile: MessageProfile,
+    lane_leases: Mutex<LaneLeases>,
+    register_lock: Mutex<()>,
     _writer_lock: WriterLock,
 }
+
+// SAFETY: the C device and mappings remain valid until every lane lease and
+// session clone is dropped. Mutable lane ownership is protected by the lane
+// mutex; BAR0 writes are serialized by the register mutex. Each session writes
+// only its distinct owner lane, and peer lanes are consumed read-only.
+unsafe impl Send for ExclusiveDevice {}
+// SAFETY: shared access cannot create two sessions for one lane because the
+// lease mutex is the sole authority for per-peer ownership.
+unsafe impl Sync for ExclusiveDevice {}
 
 impl ExclusiveDevice {
     pub fn open() -> Result<Self> {
@@ -113,24 +199,30 @@ impl ExclusiveDevice {
             .context("ivshmem common size does not fit usize")?;
         let output_size = usize::try_from(device.read_reg32(REGISTER_OUTPUT_SIZE))
             .context("ivshmem output size does not fit usize")?;
-        if peer_id > 1 || max_peers != EXPECTED_MAX_PEERS {
-            bail!(
-                "ivshmem profile mismatch: peer={peer_id} max_peers={max_peers}, expected peer=0 \
-                 or 1 and max_peers={EXPECTED_MAX_PEERS}"
-            );
-        }
-        if output_size == 0 {
-            bail!("ivshmem section geometry is unavailable (output_size=0)");
+        if max_peers == 0
+            || max_peers > MAX_PROFILE_PEERS
+            || peer_id >= max_peers
+            || output_size == 0
+        {
+            return Err(unsupported(format!(
+                "ivshmem profile mismatch: peer={peer_id} max_peers={max_peers} \
+                 output={output_size:#x}"
+            )));
         }
         if !common_size.is_multiple_of(PAGE_SIZE) || !output_size.is_multiple_of(PAGE_SIZE) {
-            bail!(
+            return Err(unsupported(format!(
                 "ivshmem section geometry is not page aligned: common={common_size:#x} \
                  output={output_size:#x}"
-            );
+            )));
         }
         if common_size != EXPECTED_COMMON_SIZE {
-            bail!("ivshmem common size is {common_size:#x}, expected {EXPECTED_COMMON_SIZE:#x}");
+            return Err(unsupported(format!(
+                "ivshmem common size is {common_size:#x}, expected {EXPECTED_COMMON_SIZE:#x}"
+            )));
         }
+
+        let features = device.transport_features();
+        let profile = MessageProfile::from_metadata(features, max_peers, output_size)?;
         let required_bar2_size = STATE_TABLE_SIZE
             .checked_add(common_size)
             .and_then(|size| {
@@ -139,20 +231,20 @@ impl ExclusiveDevice {
                     .and_then(|peers| peers.checked_mul(output_size))
                     .and_then(|outputs| size.checked_add(outputs))
             })
-            .ok_or_else(|| anyhow!("ivshmem section geometry overflows BAR2"))?;
+            .ok_or_else(|| unsupported("ivshmem section geometry overflows BAR2"))?;
 
         let shared = device.map_bar(BAR_SHARED)?;
         if !shared.len.is_power_of_two() || !shared.len.is_multiple_of(PAGE_SIZE) {
-            bail!(
+            return Err(unsupported(format!(
                 "BAR2 size {:#x} is not a page-aligned power of two",
                 shared.len
-            );
+            )));
         }
         if required_bar2_size > shared.len {
-            bail!(
+            return Err(unsupported(format!(
                 "BAR2 is too small for the advertised geometry: {:#x} < {required_bar2_size:#x}",
                 shared.len
-            );
+            )));
         }
 
         Ok(Self {
@@ -163,7 +255,9 @@ impl ExclusiveDevice {
             max_peers,
             common_size,
             output_size,
-            session_taken: false,
+            profile,
+            lane_leases: Mutex::new(LaneLeases::new()),
+            register_lock: Mutex::new(()),
             _writer_lock: writer_lock,
         })
     }
@@ -188,16 +282,64 @@ impl ExclusiveDevice {
         self.shared.len
     }
 
-    pub const fn remote_peer_id(&self) -> u16 {
-        if self.peer_id == 0 { 1 } else { 0 }
+    pub fn supports_message_lanes(&self) -> bool {
+        matches!(&self.profile, MessageProfile::MessageLanes(_))
     }
 
-    /// Creates the process's only event backend and Message V1 port.
-    pub fn take_session<'a>(&'a mut self) -> Result<MessageSession<'a>> {
-        if self.session_taken {
-            bail!("this process already created its ivshmem message session");
+    pub fn legacy_remote_peer(&self) -> Option<u16> {
+        match &self.profile {
+            MessageProfile::LegacyPair => Some(u16::from(self.peer_id == 0)),
+            MessageProfile::MessageLanes(_) => None,
         }
-        self.session_taken = true;
+    }
+
+    /// Creates the legacy profile's single endpoint for the built-in demo.
+    pub fn take_endpoint(&mut self) -> Result<PendingEndpoint<'_>> {
+        let peer = self
+            .legacy_remote_peer()
+            .ok_or_else(|| anyhow::Error::new(PeerSelectionRequired))?;
+        self.take_peer_endpoint(u32::from(peer))
+    }
+
+    fn message_lanes(&self) -> Result<&IvshmemLaneLayout> {
+        match &self.profile {
+            MessageProfile::MessageLanes(layout) => Ok(layout),
+            MessageProfile::LegacyPair => Err(UnsupportedProfile.into()),
+        }
+    }
+
+    pub fn message_peer_slots(&self) -> Result<Vec<u16>> {
+        let _ = self.message_lanes()?;
+        Ok((0..self.max_peers)
+            .filter(|peer| *peer != self.peer_id)
+            .map(|peer| peer as u16)
+            .collect())
+    }
+
+    pub(crate) fn claim_lane(self: &Arc<Self>, peer: u32) -> Result<LaneLease> {
+        if peer >= self.max_peers || peer == self.peer_id {
+            return Err(InvalidPeer.into());
+        }
+        self.lane_leases
+            .lock()
+            .map_err(|_| anyhow!("ivshmem lane lease lock is poisoned"))?
+            .claim(peer)?;
+        Ok(LaneLease {
+            device: Arc::clone(self),
+            peer,
+        })
+    }
+
+    /// Creates one lane endpoint and publishes this Linux peer's incarnation.
+    ///
+    /// The caller must hold the matching lane lease. An NC pair uses the
+    /// UIO/MSI-X path; WB pairs and message-lane profiles poll so the
+    /// managed-guest module needs no interrupt path and one shared vector is
+    /// never consumed for only the first lane handle.
+    pub(crate) fn take_peer_endpoint(&self, peer: u32) -> Result<PendingEndpoint<'_>> {
+        let (local, remote) = self.endpoint_sections(peer)?;
+        let local_pointer = self.shared_pointer(local.clone())?;
+        let remote_pointer = self.shared_pointer(remote.clone())?;
 
         let registers = Registers {
             device: self.device.raw,
@@ -205,51 +347,191 @@ impl ExclusiveDevice {
             max_peers: self.max_peers,
             local_peer_id: u16::try_from(self.peer_id)
                 .context("ivshmem local peer does not fit u16")?,
-            remote_peer_id: self.remote_peer_id(),
+            remote_peer_id: u16::try_from(peer).context("ivshmem peer does not fit u16")?,
+            register_lock: &self.register_lock,
             _device: PhantomData,
         };
         let mut local_epoch = PeerEpoch::default();
         local_epoch.observe(&registers, registers.local_peer_id)?;
         let mut remote_epoch = PeerEpoch::default();
         remote_epoch.observe(&registers, registers.remote_peer_id)?;
-        let shared = SharedBar {
-            base: self.shared.pointer,
-            len: self.shared.len,
-            peer_id: self.peer_id,
-            max_peers: self.max_peers,
-            common_size: self.common_size,
-            output_size: self.output_size,
-            _device: PhantomData,
+
+        let requested_features = match &self.profile {
+            MessageProfile::LegacyPair => IvshmemFeatures::NONE,
+            MessageProfile::MessageLanes(layout) => {
+                let local_payload = layout.payload_range(self.peer_id, peer)?;
+                let peer_payload = layout.payload_range(peer, self.peer_id)?;
+                if local_payload.is_empty() || peer_payload.is_empty() {
+                    IvshmemFeatures::NONE
+                } else {
+                    IvshmemFeatures::PAYLOAD_DESCRIPTOR
+                }
+            }
         };
-        let backend = EventBackend::open(self)?;
-        let port = shared.attach_message_port(u32::from(self.remote_peer_id()))?;
-        Ok(MessageSession {
+
+        // SAFETY: `endpoint_sections` checked both full lane ranges against the
+        // live BAR2 mapping. The lane lease guarantees one local writer; the
+        // remote range is consumed through the port's read-only atomic view.
+        // Direct payloads are requested only for explicit nonempty multi lanes;
+        // the legacy pair retains its original whole-output offsets.
+        let port = unsafe {
+            IvshmemMessagePort::attach_with_features(
+                local_pointer.as_ptr(),
+                local.end - local.start,
+                remote_pointer.as_ptr().cast_const(),
+                remote.end - remote.start,
+                requested_features,
+            )
+        }
+        .context("failed to attach the ivshmem Message V1 port")?;
+        let events = match &self.profile {
+            MessageProfile::LegacyPair if self.device.bar2_is_write_back() => {
+                SessionEvents::Polling
+            }
+            MessageProfile::LegacyPair => SessionEvents::Interrupt(EventBackend::open(self)?),
+            MessageProfile::MessageLanes(_) => SessionEvents::Polling,
+        };
+        let mut session = MessageSession {
             port,
-            backend,
+            events,
             registers,
             local_epoch,
             remote_epoch,
             started: false,
-        })
-    }
-
-    /// Creates the process's single logical endpoint and publishes this
-    /// Linux peer's incarnation before waiting for the other peer.
-    pub fn take_endpoint(&mut self) -> Result<PendingEndpoint<'_>> {
-        let mut session = self.take_session()?;
+        };
         let local_incarnation = session.begin_session()?;
         session.ring_peer()?;
         Ok(PendingEndpoint::new(session, local_incarnation))
     }
+
+    fn endpoint_sections(&self, peer: u32) -> Result<(Range<usize>, Range<usize>)> {
+        if peer >= self.max_peers || peer == self.peer_id {
+            return Err(InvalidPeer.into());
+        }
+        let (local, remote) = match &self.profile {
+            MessageProfile::LegacyPair => {
+                if peer != u32::from(self.peer_id == 0) {
+                    return Err(InvalidPeer.into());
+                }
+                (
+                    self.legacy_output_section(self.peer_id)?,
+                    self.legacy_output_section(peer)?,
+                )
+            }
+            MessageProfile::MessageLanes(_) => (
+                self.message_lane_section(self.peer_id, peer)?,
+                self.message_lane_section(peer, self.peer_id)?,
+            ),
+        };
+        self.checked_section(&local)?;
+        self.checked_section(&remote)?;
+        if local.start < remote.end && remote.start < local.end {
+            bail!("local and peer ivshmem lane ranges overlap");
+        }
+        Ok((local, remote))
+    }
+
+    fn legacy_output_section(&self, peer: u32) -> Result<Range<usize>> {
+        let start = self.owner_output_start(peer)?;
+        let end = start
+            .checked_add(self.output_size)
+            .ok_or_else(|| anyhow!("ivshmem output range overflow"))?;
+        Ok(start..end)
+    }
+
+    fn message_lane_section(&self, owner: u32, target: u32) -> Result<Range<usize>> {
+        let MessageProfile::MessageLanes(layout) = &self.profile else {
+            return Err(UnsupportedProfile.into());
+        };
+        let lane = layout.lane_range(owner, target)?;
+        let owner_start = self.owner_output_start(owner)?;
+        let start = owner_start
+            .checked_add(lane.start)
+            .ok_or_else(|| anyhow!("ivshmem lane offset overflow"))?;
+        let end = owner_start
+            .checked_add(lane.end)
+            .ok_or_else(|| anyhow!("ivshmem lane range overflow"))?;
+        Ok(start..end)
+    }
+
+    fn owner_output_start(&self, owner: u32) -> Result<usize> {
+        let owner = usize::try_from(owner).context("ivshmem owner does not fit usize")?;
+        STATE_TABLE_SIZE
+            .checked_add(self.common_size)
+            .and_then(|base| {
+                owner
+                    .checked_mul(self.output_size)
+                    .and_then(|relative| base.checked_add(relative))
+            })
+            .ok_or_else(|| anyhow!("ivshmem output offset overflow"))
+    }
+
+    fn checked_section(&self, range: &Range<usize>) -> Result<()> {
+        if !range.start.is_multiple_of(PAGE_SIZE)
+            || !range.end.is_multiple_of(PAGE_SIZE)
+            || range.start >= range.end
+            || range.end > self.shared.len
+        {
+            bail!(
+                "ivshmem lane range {:#x}..{:#x} is not a page-aligned BAR2 section",
+                range.start,
+                range.end
+            );
+        }
+        Ok(())
+    }
+
+    fn shared_pointer(&self, range: Range<usize>) -> Result<NonNull<u8>> {
+        self.checked_section(&range)?;
+        // SAFETY: the checked section is wholly inside the live BAR2 mapping.
+        Ok(unsafe { NonNull::new_unchecked(self.shared.pointer.as_ptr().add(range.start)) })
+    }
 }
 
-/// The one interrupt backend and Message V1 port owned by this process.
+pub(crate) struct LaneLease {
+    device: Arc<ExclusiveDevice>,
+    peer: u32,
+}
+
+impl Drop for LaneLease {
+    fn drop(&mut self) {
+        if let Ok(mut leases) = self.device.lane_leases.lock() {
+            leases.release(self.peer);
+        }
+    }
+}
+
+enum SessionEvents<'a> {
+    Interrupt(EventBackend<'a>),
+    Polling,
+}
+
+impl SessionEvents<'_> {
+    fn wait(&self, timeout_ms: c_int) -> Result<WaitResult> {
+        match self {
+            Self::Interrupt(backend) => backend.wait_event(timeout_ms),
+            Self::Polling => {
+                let wait = if timeout_ms < 0 {
+                    POLL_INTERVAL
+                } else {
+                    Duration::from_millis(timeout_ms as u64).min(POLL_INTERVAL)
+                };
+                if !wait.is_zero() {
+                    thread::sleep(wait);
+                }
+                Ok(WaitResult::Timeout)
+            }
+        }
+    }
+}
+
+/// One Message V1 lane and its notification source.
 ///
-/// Fields drop in declaration order, so the port and backend are released
+/// Fields drop in declaration order, so the port and event source are released
 /// before the `ExclusiveDevice` that owns their BAR mappings.
 pub struct MessageSession<'a> {
     port: IvshmemMessagePort<'a>,
-    backend: EventBackend<'a>,
+    events: SessionEvents<'a>,
     registers: Registers<'a>,
     local_epoch: PeerEpoch,
     remote_epoch: PeerEpoch,
@@ -262,8 +544,8 @@ impl<'a> MessageSession<'a> {
             bail!("the ivshmem Message V1 session was already initialized");
         }
         self.started = true;
-        // SAFETY: `take_session` runs once per process and the writer lock is
-        // held by the backing ExclusiveDevice. No endpoint exists yet.
+        // SAFETY: the per-peer lease is held by the enclosing ABI handle and
+        // this port was just attached without an existing endpoint.
         unsafe { self.port.begin_session() }
             .context("failed to publish the ivshmem Message V1 session")
     }
@@ -302,12 +584,30 @@ impl<'a> MessageSession<'a> {
             .context("failed to connect the ivshmem Message V1 session")
     }
 
+    pub fn try_connect_with_features(
+        &mut self,
+    ) -> Result<(IvcEndpoints<'a>, IvshmemFeatureNegotiation)> {
+        self.port
+            .try_connect_with_features()
+            .context("failed to connect the ivshmem Message V1 session")
+    }
+
+    pub fn open_payload_session(&self) -> Result<IvshmemPayloadSession<'a>> {
+        self.port
+            .open_payload_session()
+            .context("failed to open the ivshmem direct-payload session")
+    }
+
+    pub(crate) fn port_mut(&mut self) -> &mut IvshmemMessagePort<'a> {
+        &mut self.port
+    }
+
     pub fn ring_peer(&self) -> Result<()> {
         self.registers.ring_peer()
     }
 
     pub fn wait_event(&self, timeout_ms: c_int) -> Result<WaitResult> {
-        self.backend.wait_event(timeout_ms)
+        self.events.wait(timeout_ms)
     }
 
     pub fn invalidate_session(&mut self) {
@@ -316,8 +616,7 @@ impl<'a> MessageSession<'a> {
         }
         // SAFETY: every endpoint derived from this port is dropped before
         // MessageSession or LinuxMessageEndpoint invalidation runs, and the
-        // writer lock plus single-session flag keep this output exclusively
-        // owned by the process.
+        // per-lane lease keeps this output lane exclusively owned.
         unsafe { self.port.invalidate_session() };
         self.started = false;
         // Best effort: wake the peer after publishing the invalid header.
@@ -370,6 +669,7 @@ struct Registers<'a> {
     max_peers: u32,
     local_peer_id: u16,
     remote_peer_id: u16,
+    register_lock: &'a Mutex<()>,
     _device: PhantomData<&'a ExclusiveDevice>,
 }
 
@@ -395,6 +695,10 @@ impl Registers<'_> {
         }
         let value = (target << 16) | u32::from(DOORBELL_VECTOR);
         self.check_register(REGISTER_DOORBELL, mem::size_of::<u32>())?;
+        let _register_guard = self
+            .register_lock
+            .lock()
+            .map_err(|_| anyhow!("ivshmem register lock is poisoned"))?;
 
         atomic::fence(Ordering::SeqCst);
         // SAFETY: the device and BAR0 mapping are owned by ExclusiveDevice,
@@ -415,113 +719,6 @@ impl Registers<'_> {
         }
         Ok(())
     }
-}
-
-struct SharedBar<'a> {
-    base: NonNull<u8>,
-    len: usize,
-    peer_id: u32,
-    max_peers: u32,
-    common_size: usize,
-    output_size: usize,
-    _device: PhantomData<&'a ExclusiveDevice>,
-}
-
-impl<'a> SharedBar<'a> {
-    /// Attaches the local and ArceOS owner-only output sections.
-    pub fn attach_message_port(&self, peer: u32) -> Result<IvshmemMessagePort<'a>> {
-        if peer >= self.max_peers {
-            bail!("ivshmem peer {peer} is outside 0..{}", self.max_peers);
-        }
-        if peer == self.peer_id {
-            bail!(
-                "ivshmem message peer must differ from local peer {}",
-                self.peer_id
-            );
-        }
-
-        let local = self.output_section(self.peer_id)?;
-        let remote = self.output_section(peer)?;
-        let local_start = local.pointer.as_ptr().addr();
-        let remote_start = remote.pointer.as_ptr().addr();
-        let local_end = local_start
-            .checked_add(local.len)
-            .ok_or_else(|| anyhow!("local output range overflows"))?;
-        let remote_end = remote_start
-            .checked_add(remote.len)
-            .ok_or_else(|| anyhow!("remote output range overflows"))?;
-        if local_start < remote_end && remote_start < local_end {
-            bail!("local and peer ivshmem output sections overlap");
-        }
-
-        // SAFETY: `SharedBar` is created only by a verified ExclusiveDevice.
-        // Its writer lock covers every Linux writer in the guest profile, so
-        // the local output has one protocol writer. Both page-aligned
-        // ranges are checked in the live BAR2 mapping; the local range is
-        // writable and the peer range is consumed through attach's read-only
-        // atomic view. No endpoint from an earlier process can remain after
-        // its own writer lock and address space are gone.
-        unsafe {
-            IvshmemMessagePort::attach(
-                local.pointer.as_ptr(),
-                local.len,
-                remote.pointer.as_ptr().cast_const(),
-                remote.len,
-            )
-        }
-        .context("failed to attach the ivshmem Message V1 port")
-    }
-
-    fn output_section(&self, peer: u32) -> Result<OutputSection<'a>> {
-        if peer >= self.max_peers {
-            bail!("ivshmem peer {peer} is outside 0..{}", self.max_peers);
-        }
-        if !self.output_size.is_multiple_of(PAGE_SIZE) {
-            bail!("ivshmem output section size is not page aligned");
-        }
-        let peer_index = usize::try_from(peer).context("ivshmem peer does not fit usize")?;
-        let relative = peer_index
-            .checked_mul(self.output_size)
-            .ok_or_else(|| anyhow!("ivshmem output offset overflow"))?;
-        let offset = STATE_TABLE_SIZE
-            .checked_add(self.common_size)
-            .ok_or_else(|| anyhow!("ivshmem output offset overflow"))?
-            .checked_add(relative)
-            .ok_or_else(|| anyhow!("ivshmem output offset overflow"))?;
-        let end = offset
-            .checked_add(self.output_size)
-            .ok_or_else(|| anyhow!("ivshmem output range overflow"))?;
-        if !offset.is_multiple_of(PAGE_SIZE) || end > self.len {
-            bail!(
-                "ivshmem peer {peer} output {offset:#x}..{end:#x} is outside BAR2 length {:#x}",
-                self.len
-            );
-        }
-        let pointer = self
-            .base
-            .as_ptr()
-            .addr()
-            .checked_add(offset)
-            .ok_or_else(|| anyhow!("ivshmem output address overflow"))?;
-        if !pointer.is_multiple_of(PAGE_SIZE) {
-            bail!("ivshmem peer {peer} output address is not page aligned");
-        }
-
-        // SAFETY: the checked relative range belongs to the live BAR2 mapping,
-        // whose base is non-null; adding an in-range offset cannot wrap.
-        let pointer = unsafe { NonNull::new_unchecked(self.base.as_ptr().add(offset)) };
-        Ok(OutputSection {
-            pointer,
-            len: self.output_size,
-            _bar: PhantomData,
-        })
-    }
-}
-
-struct OutputSection<'a> {
-    pointer: NonNull<u8>,
-    len: usize,
-    _bar: PhantomData<&'a SharedBar<'a>>,
 }
 
 struct EventBackend<'a> {
@@ -620,12 +817,24 @@ impl Device {
         // lifetime, and the fixed offsets used here are aligned and in range.
         unsafe { ivshmem_read_reg32(self.raw.as_ptr(), offset as u32) }
     }
+
+    fn transport_features(&self) -> u32 {
+        // SAFETY: the handle is live and discovery copied this word only after
+        // validating the complete AxVisor transport capability.
+        unsafe { ivshmem_transport_features(self.raw.as_ptr()) }
+    }
+
+    fn bar2_is_write_back(&self) -> bool {
+        // SAFETY: the handle is live. The query reads the BAR2 transport
+        // snapshot already resolved during discovery and retains no pointer.
+        unsafe { ivshmem_bar2_is_write_back(self.raw.as_ptr()) != 0 }
+    }
 }
 
 impl Drop for Device {
     fn drop(&mut self) {
-        // SAFETY: Device owns this non-null C handle exactly once. EventBackend's
-        // borrow prevents this drop while a backend still references the device.
+        // SAFETY: Device owns this non-null C handle exactly once. Session
+        // phantom borrows and lane leases keep the enclosing Arc alive first.
         unsafe {
             ivshmem_device_close(self.raw.as_ptr());
         }
@@ -734,10 +943,94 @@ impl fmt::Display for WriterLockBusy {
 
 impl std::error::Error for WriterLockBusy {}
 
+#[derive(Debug)]
+pub(crate) struct UnsupportedProfile;
+
+impl fmt::Display for UnsupportedProfile {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("the ivshmem profile does not support that message API")
+    }
+}
+
+impl std::error::Error for UnsupportedProfile {}
+
+#[derive(Debug)]
+pub(crate) struct PeerSelectionRequired;
+
+impl fmt::Display for PeerSelectionRequired {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("the message-lane profile requires an explicit peer")
+    }
+}
+
+impl std::error::Error for PeerSelectionRequired {}
+
+#[derive(Debug)]
+pub(crate) struct InvalidPeer;
+
+impl fmt::Display for InvalidPeer {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("the ivshmem peer is unknown or is the local guest")
+    }
+}
+
+impl std::error::Error for InvalidPeer {}
+
+#[derive(Debug)]
+pub(crate) struct LaneBusy {
+    pub(crate) peer: u32,
+}
+
+impl fmt::Display for LaneBusy {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "another handle already owns ivshmem lane {}",
+            self.peer
+        )
+    }
+}
+
+impl std::error::Error for LaneBusy {}
+
 fn check_adapter(operation: &'static str, code: c_int) -> Result<()> {
     if code == 0 {
         Ok(())
     } else {
         Err(AdapterError::new(operation, code).into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn feature_word_selects_only_explicit_multi_peer_profiles() {
+        assert!(matches!(
+            MessageProfile::from_metadata(IVSHMEM_PCI_FEATURE_MESSAGE_LANES & !1, 2, 0x7000),
+            Err(error) if error.is::<UnsupportedProfile>()
+        ));
+        assert!(matches!(
+            MessageProfile::from_metadata(0, 3, 0x5000),
+            Err(error) if error.is::<UnsupportedProfile>()
+        ));
+        assert!(matches!(
+            MessageProfile::from_metadata(0, 2, 0x7000),
+            Ok(MessageProfile::LegacyPair)
+        ));
+        assert!(matches!(
+            MessageProfile::from_metadata(IVSHMEM_PCI_FEATURE_MESSAGE_LANES, 3, 0x6000),
+            Ok(MessageProfile::MessageLanes(_))
+        ));
+    }
+
+    #[test]
+    fn lane_leases_reject_a_second_handle_for_the_same_peer() {
+        let mut leases = LaneLeases::new();
+        leases.claim(1).unwrap();
+        assert!(leases.claim(1).unwrap_err().is::<LaneBusy>());
+        leases.release(1);
+        leases.claim(1).unwrap();
     }
 }

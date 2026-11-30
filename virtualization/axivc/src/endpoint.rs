@@ -7,8 +7,10 @@
 //!
 //! [`IvcRegion`]: crate::IvcRegion
 
+#[cfg(test)]
+use crate::IVC_SLOT_SIZE;
 use crate::{
-    IVC_SLOT_SIZE,
+    IVC_MESSAGE_HEADER_SIZE,
     ivshmem::{IvshmemLocalChannel, IvshmemPeerChannel, IvshmemSlotConsumer, IvshmemSlotProducer},
     message::{IvcMessageError, IvcMessageReceiver, IvcMessageSender},
     ring::{IvcRing, IvcSlotError},
@@ -93,10 +95,22 @@ impl<'a> IvcSlotProducer<'a> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn try_push_slot(&mut self, slot: &[u8; IVC_SLOT_SIZE]) -> Result<(), IvcSlotError> {
         match &mut self.backend {
             SlotProducerBackend::Ring(ring) => ring.try_push_slot(slot),
             SlotProducerBackend::Ivshmem(producer) => producer.try_push_slot(slot),
+        }
+    }
+
+    pub(crate) fn try_push_frame(
+        &mut self,
+        header: &[u8; IVC_MESSAGE_HEADER_SIZE],
+        fragment: &[u8],
+    ) -> Result<(), IvcSlotError> {
+        match &mut self.backend {
+            SlotProducerBackend::Ring(ring) => ring.try_push_frame(header, fragment),
+            SlotProducerBackend::Ivshmem(producer) => producer.try_push_frame(header, fragment),
         }
     }
 }
@@ -128,6 +142,7 @@ impl<'a> IvcSlotConsumer<'a> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn try_peek_slot(
         &mut self,
         output: &mut [u8; IVC_SLOT_SIZE],
@@ -138,6 +153,13 @@ impl<'a> IvcSlotConsumer<'a> {
         }
     }
 
+    pub(crate) fn try_peek_header(
+        &mut self,
+        output: &mut [u8; IVC_MESSAGE_HEADER_SIZE],
+    ) -> Result<bool, IvcSlotError> {
+        self.try_peek_header_at(0, output)
+    }
+
     pub(crate) fn has_pending_slots(&self) -> bool {
         match &self.backend {
             SlotConsumerBackend::Ring(ring) => ring.has_pending_slots(),
@@ -145,14 +167,21 @@ impl<'a> IvcSlotConsumer<'a> {
         }
     }
 
-    pub(crate) fn try_peek_slot_at(
+    pub(crate) fn try_peek_header_at(
         &self,
         offset: usize,
-        output: &mut [u8; IVC_SLOT_SIZE],
+        output: &mut [u8; IVC_MESSAGE_HEADER_SIZE],
     ) -> Result<bool, IvcSlotError> {
         match &self.backend {
-            SlotConsumerBackend::Ring(ring) => Ok(ring.try_peek_slot_at(offset, output)),
-            SlotConsumerBackend::Ivshmem(consumer) => consumer.try_peek_slot_at(offset, output),
+            SlotConsumerBackend::Ring(ring) => Ok(ring.try_peek_header_at(offset, output)),
+            SlotConsumerBackend::Ivshmem(consumer) => consumer.try_peek_header_at(offset, output),
+        }
+    }
+
+    pub(crate) fn try_copy_fragment(&mut self, output: &mut [u8]) -> Result<(), IvcSlotError> {
+        match &mut self.backend {
+            SlotConsumerBackend::Ring(ring) => ring.try_copy_fragment(output),
+            SlotConsumerBackend::Ivshmem(consumer) => consumer.try_copy_fragment(output),
         }
     }
 

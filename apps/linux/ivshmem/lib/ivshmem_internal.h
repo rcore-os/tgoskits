@@ -49,16 +49,35 @@ struct ivshmem_mapping {
     size_t size;
 };
 
+enum ivshmem_bar2_transport {
+    IVSHMEM_BAR2_NC,
+    IVSHMEM_BAR2_WB,
+};
+
 struct ivshmem_device {
-    /* Canonical BDF, e.g. "0000:00:01.0"; used for diagnostics only. */
+    /* Canonical BDF, e.g. "0000:00:01.0"; also selects the WB misc node. */
     char bdf[16];
     /* sysfs device directory, e.g. "/sys/bus/pci/devices/0000:00:01.0". */
     char sysfs_dir[IVSHMEM_SYSFS_DIR_MAX];
     struct ivshmem_mapping bars[IVSHMEM_MAX_BARS];
+    /* Feature word copied from the fully validated AxVisor capability. */
+    uint32_t transport_features;
+    uint32_t transport_max_peers;
+    uint32_t transport_epoch_offset;
+    uint32_t transport_epoch_stride;
+    enum ivshmem_bar2_transport bar2_transport;
+};
+
+struct ivshmem_transport_metadata {
+    uint32_t features;
+    uint32_t max_peers;
+    uint32_t epoch_offset;
+    uint32_t epoch_stride;
+    enum ivshmem_bar2_transport bar2_transport;
 };
 
 /**
- * Maps the sysfs resource file of one BAR into a guest path.
+ * Discovers one PCI function and validates its complete transport profile.
  *
  * The devices root is injectable so the host-side unit tests can run the
  * discovery logic against a fixture tree; production callers always pass
@@ -77,6 +96,17 @@ int ivshmem_find_at(const char *devices_root, const char *bdf,
  */
 int ivshmem_bar_size(const struct ivshmem_device *dev, uint8_t bar,
                      size_t *size);
+
+/**
+ * Internal BAR mapping entry with an injectable WB misc-device root.
+ *
+ * Production callers use ivshmem_map_bar(), which always passes /dev. This
+ * entry lets host tests prove fail-closed WB behavior without replacing an
+ * arbitrary system directory through the environment. The root is consulted
+ * only for WB BAR2; NC BAR2 continues to use the sysfs resource2_wc file.
+ */
+int ivshmem_map_bar_at(struct ivshmem_device *dev, uint8_t bar,
+                       const char *wb_device_root, void **map, size_t *size);
 
 /**
  * Opens an event backend through injectable UIO roots.

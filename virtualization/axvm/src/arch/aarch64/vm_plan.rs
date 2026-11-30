@@ -57,12 +57,19 @@ impl Aarch64VmPlan {
             replacement_ranges.push(serial_range(config.serial_profile())?);
         }
 
-        let devices = VmDevicePlan::with_optional_pci_host_for_vm(
+        let pci_controller = controller_id.clone();
+        let inherited_reserved = config
+            .reserved_address_ranges()
+            .iter()
+            .map(|range| (range.base_gpa, range.length))
+            .collect::<Vec<_>>();
+        let devices = VmDevicePlan::with_sized_optional_pci_host_for_vm(
             config,
             nodes,
             &replacement_ranges,
             super::resource_pools::create(vgic.config())?,
-            provider(&controller_id)?,
+            host_key(),
+            move |requests| provider_for_requests(&pci_controller, requests, &inherited_reserved),
             super::resource_pools::PCI_AUTO_MMIO_SEARCH_EXTENSION.clone(),
         )?;
         let firmware = Aarch64FirmwarePlan::new(config, vgic.config(), devices.graph())?;

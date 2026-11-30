@@ -37,12 +37,26 @@ mod publisher {
     const SESSION_TIMEOUT: Duration = Duration::from_secs(30);
     const TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
     const MESSAGE_SMOKE_MARKER: &str = "axvisor.ivc_case=arceos-message-smoke";
+    const IVSHMEM_MIX_MARKER: &str = "axvisor.ivc_case=arceos-ivshmem-mix";
+    const IVSHMEM_MESH_MARKER: &str = "axvisor.ivc_case=arceos-ivshmem-mesh";
     const MESSAGE_SMOKE_TIMEOUT_MS: i32 = 30_000;
     const MESSAGE_SMOKE_REQUEST: [u8; 48] = smoke_payload(0x20);
     const MESSAGE_SMOKE_RESPONSE: [u8; 48] = smoke_payload(0x80);
     const MESSAGE_SMOKE_FINAL: [u8; 48] = smoke_payload(0xc0);
 
     pub fn run() {
+        if ivshmem_mix_enabled() {
+            if let Err(error) = super::group::run_mixed() {
+                println!("ivshmem mix failed backend=ivshmem-pci: {error}");
+            }
+            return;
+        }
+        if ivshmem_mesh_enabled() {
+            if let Err(error) = super::group::run_wide() {
+                println!("ivshmem mesh failed backend=ivshmem-pci: {error}");
+            }
+            return;
+        }
         if message_smoke_enabled() {
             if let Err(error) = run_message_smoke() {
                 println!("ivc message smoke failed backend=ivshmem-pci role=publisher: {error}");
@@ -60,7 +74,7 @@ mod publisher {
     }
 
     fn run_inner() -> Result<(), String> {
-        let mut device = IvcDevice::open(IvcPeerRole::Publisher).map_err(stringify)?;
+        let device = IvcDevice::open(IvcPeerRole::Publisher).map_err(stringify)?;
         let device_info = device.info();
         println!(
             "ivc publisher backend=ivshmem-pci peer={} max_peers={} event_mode=event-status-poll \
@@ -131,7 +145,7 @@ mod publisher {
     }
 
     fn run_message_smoke() -> Result<(), String> {
-        let mut device = IvcDevice::discover().map_err(stringify)?;
+        let device = IvcDevice::discover().map_err(stringify)?;
         let info = device.info();
         println!(
             "ivc message smoke start backend=ivshmem-pci role={} peer={} max_peers={}",
@@ -140,7 +154,7 @@ mod publisher {
             info.max_peers()
         );
 
-        let mut session = ivc_open(&mut device).map_err(stringify)?;
+        let mut session = ivc_open(&device).map_err(stringify)?;
         ivc_send(
             &mut session,
             &MESSAGE_SMOKE_REQUEST,
@@ -176,7 +190,7 @@ mod publisher {
             Err(error) => return Err(stringify(error)),
         }
         ivc_close(session).map_err(stringify)?;
-        let reopened = ivc_open(&mut device).map_err(stringify)?;
+        let reopened = ivc_open(&device).map_err(stringify)?;
         ivc_close(reopened).map_err(stringify)?;
 
         println!(
@@ -497,7 +511,20 @@ mod publisher {
             .is_some_and(|bootargs| bootargs.contains(MESSAGE_SMOKE_MARKER))
     }
 
+    fn ivshmem_mesh_enabled() -> bool {
+        ax_std::os::arceos::modules::ax_hal::boot::bootargs()
+            .is_some_and(|bootargs| bootargs.contains(IVSHMEM_MESH_MARKER))
+    }
+
+    fn ivshmem_mix_enabled() -> bool {
+        ax_std::os::arceos::modules::ax_hal::boot::bootargs()
+            .is_some_and(|bootargs| bootargs.contains(IVSHMEM_MIX_MARKER))
+    }
+
     fn stringify(error: impl ToString) -> String {
         error.to_string()
     }
 }
+
+#[cfg(feature = "arceos")]
+mod group;
