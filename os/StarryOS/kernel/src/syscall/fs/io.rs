@@ -776,10 +776,11 @@ impl SendFileSource<'_> {
         .contains(IoEvents::IN)
     }
 
-    fn read(&mut self, mut buf: &mut [u8]) -> StarryResult<usize> {
+    fn read(&mut self, current: &UserTaskRef, mut buf: &mut [u8]) -> StarryResult<usize> {
         match self {
             SendFileSource::Direct(file) => file.read(&mut buf),
             SendFileSource::Offset { file, position, .. } => {
+                file.wait_device_readable(current)?;
                 Ok(file.inner().read_at(&mut buf, **position)?)
             }
         }
@@ -836,7 +837,7 @@ fn do_send(
             }
         }
         let to_read = buf.len().min(remaining);
-        let bytes_read = match src.read(&mut buf[..to_read]) {
+        let bytes_read = match src.read(current, &mut buf[..to_read]) {
             Ok(n) => n,
             Err(StarryError::WouldBlock) if total_written > 0 => break,
             Err(e) => return Err(e),
