@@ -340,6 +340,18 @@ static void test_delegation(void)
     CHECK(stat(procs, &attributes) == 0 && attributes.st_uid == uid && attributes.st_gid == gid,
           "delegated control-file ownership persists across a fresh lookup");
 
+    CHECK(chmod(group, 0751) == 0 && stat(group, &attributes) == 0 &&
+              (attributes.st_mode & 0777) == 0751,
+          "cgroup directory chmod persists across a fresh lookup");
+    int procs_mode_fd = open(procs, O_WRONLY);
+    CHECK(procs_mode_fd >= 0 && fchmod(procs_mode_fd, 0600) == 0 &&
+              stat(procs, &attributes) == 0 && (attributes.st_mode & 0777) == 0600,
+          "control file fchmod persists across a fresh lookup");
+    if (procs_mode_fd >= 0)
+        close(procs_mode_fd);
+    int opened_as_root = open(sibling_procs, O_WRONLY);
+    CHECK(opened_as_root >= 0, "open the migration descriptor before changing credentials");
+
     pid_t pid = fork();
     if (pid == 0) {
         if (join_cgroup(procs) != 0 || setgid(gid) != 0 || setuid(uid) != 0)
@@ -352,12 +364,37 @@ static void test_delegation(void)
             _exit(3);
         if (join_cgroup(sibling_procs) != -1 || errno != EACCES)
             _exit(4);
+        int target = open(CGROUP2_PATH "/delegated-sibling", O_RDONLY | O_DIRECTORY);
+        if (target < 0)
+            _exit(5);
+        struct clone_args args = {
+            .flags = CLONE_INTO_CGROUP,
+            .exit_signal = SIGCHLD,
+            .cgroup = (unsigned long long)target,
+        };
+        pid_t child_pid = (pid_t)syscall(SYS_clone3, &args, sizeof(args));
+        if (child_pid == 0)
+            _exit(99);
+        int clone_errno = errno;
+        close(target);
+        if (child_pid != -1 || clone_errno != EACCES)
+            _exit(6);
+        int no_child_status = 0;
+        if (waitpid(-1, &no_child_status, WNOHANG) != -1 || errno != ECHILD)
+            _exit(7);
+        if (opened_as_root < 0 || write(opened_as_root, "0", 1) != 1)
+            _exit(8);
+        close(opened_as_root);
         _exit(0);
     }
     int status = 0;
     CHECK(pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
               WEXITSTATUS(status) == 0,
-          "delegation allows subgroup management and prevents crossing the common ancestor");
+          "delegation checks fresh opens and clone3 while inherited migration uses opener credentials");
+    if (WIFEXITED(status) && WEXITSTATUS(status) != 0)
+        printf("  OBSERVE | delegation child exit=%d\n", WEXITSTATUS(status));
+    if (opened_as_root >= 0)
+        close(opened_as_root);
 
     rmdir(child);
     rmdir(group);
