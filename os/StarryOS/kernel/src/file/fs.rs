@@ -84,24 +84,26 @@ impl ResolveAtResult {
 
 /// Resolves an actual file descriptor without interpreting AT_FDCWD.
 pub fn resolve_fd(fd: c_int) -> StarryResult<ResolveAtResult> {
-    let file_like = get_file_like(fd)?;
-    let f = file_like.clone();
-    Ok(if let Some(file) = f.downcast_ref::<File>() {
+    Ok(resolve_open_file(get_file_like(fd)?))
+}
+
+pub(crate) fn resolve_open_file(file_like: Arc<dyn FileLike>) -> ResolveAtResult {
+    if let Some(file) = file_like.downcast_ref::<File>() {
         // Use location() directly: backend() rejects PATH-only fds
         // (BadFileDescriptor) which would break fstat(O_PATH-fd).
         // man "O_PATH": fstat(2) is in the allowed-operations list.
         // Fixes bug-open-path-fstat-ebadf.
         ResolveAtResult::File(file.inner().location().clone())
-    } else if let Some(file) = f
+    } else if let Some(file) = file_like
         .downcast_ref::<super::Pipe>()
         .and_then(super::Pipe::named_file)
     {
         ResolveAtResult::File(file.inner().location().clone())
-    } else if let Some(dir) = f.downcast_ref::<Directory>() {
+    } else if let Some(dir) = file_like.downcast_ref::<Directory>() {
         ResolveAtResult::File(dir.inner().clone())
     } else {
         ResolveAtResult::Other(file_like)
-    })
+    }
 }
 
 /// Resolves the same dirfd/empty-path contract with directory search admission.
