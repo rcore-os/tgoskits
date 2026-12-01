@@ -3,6 +3,8 @@
 #include <errno.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <linux/tcp.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -202,10 +204,63 @@ static int recv_without_ttl_cmsg(int fd, int flags)
     return 0;
 }
 
+/*
+ * Linux separates unacknowledged and not-yet-sent bytes. ax-net currently
+ * reports its whole, ACK-retained smoltcp send_queue in notsent_bytes; its
+ * unacked field is not used as evidence of progress. In both cases this
+ * condition requires the actual queued byte to have reached the peer.
+ */
+static int wait_for_data_ack(int fd)
+{
+    struct timespec start, now;
+    if (syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &start) != 0)
+        goto failure;
+    for (;;) {
+        struct tcp_info info = {0};
+        socklen_t len = sizeof(info);
+        if (syscall(SYS_getsockopt, fd, IPPROTO_TCP, TCP_INFO, &info, &len) != 0 ||
+            len < offsetof(struct tcp_info, tcpi_notsent_bytes) +
+                  sizeof(info.tcpi_notsent_bytes))
+            goto failure;
+        if (info.tcpi_state == 1 && info.tcpi_unacked == 0 &&
+            info.tcpi_notsent_bytes == 0)
+            return 1;
+        if (syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &now) != 0 ||
+            now.tv_sec - start.tv_sec >= 5)
+            goto failure;
+        (void)syscall(SYS_sched_yield);
+    }
+failure:
+    note_fail("peer acknowledges the queued TCP byte", strerror(errno));
+    return 0;
+}
+
+static int ready_tcp_client(const struct sockaddr_in *address, in_port_t *port)
+{
+    int fd = (int)syscall(SYS_socket, AF_INET, SOCK_STREAM, 0);
+    const char byte = 'T';
+    struct sockaddr_in local;
+    socklen_t len = sizeof(local);
+    if (fd >= 0 &&
+        syscall(SYS_connect, fd, address, sizeof(*address)) == 0 &&
+        syscall(SYS_sendto, fd, &byte, 1, MSG_NOSIGNAL, NULL, 0) == 1 &&
+        wait_for_data_ack(fd) &&
+        syscall(SYS_getsockname, fd, &local, &len) == 0) {
+        *port = local.sin_port;
+        return fd;
+    }
+    note_fail("establish a completed TCP receive TTL handshake", strerror(errno));
+    if (fd >= 0) close(fd);
+    return -1;
+}
+
 static void test_tcp_receive_ttl_lifecycle(void)
 {
     int listener = -1, duplicate = -1;
-    int client = -1, accepted = -1, child_duplicate = -1;
+    int clients[3] = {-1, -1, -1};
+    int accepted = -1, child_duplicate = -1;
+    in_port_t ports[3];
+    int seen[3] = {0};
     listener = (int)syscall(SYS_socket, AF_INET, SOCK_STREAM, 0);
     if (listener < 0) {
         note_fail("create TCP receive TTL listener", strerror(errno));
@@ -230,26 +285,45 @@ static void test_tcp_receive_ttl_lifecycle(void)
         goto cleanup;
     }
 
-    const int inherited[] = {1, 0, 1};
-    for (unsigned i = 0; i < sizeof(inherited) / sizeof(inherited[0]); ++i) {
-        if (!set_recv_ttl(duplicate, inherited[i]))
+    /* Two pending children preserve different completed-handshake values. */
+    if (!set_recv_ttl(listener, 0))
+        goto cleanup;
+    clients[0] = ready_tcp_client(&address, &ports[0]);
+    if (clients[0] < 0 || !readable(listener) || !set_recv_ttl(duplicate, 1))
+        goto cleanup;
+    clients[1] = ready_tcp_client(&address, &ports[1]);
+    if (clients[1] < 0 || !set_recv_ttl(duplicate, 0))
+        goto cleanup;
+
+    const int inherited[] = {0, 1, 1};
+    for (unsigned i = 0; i < 3; ++i) {
+        if (i == 2) {
+            /* No update after this handshake: exercise the unfrozen path. */
+            if (!set_recv_ttl(listener, 1))
+                goto cleanup;
+            clients[2] = ready_tcp_client(&address, &ports[2]);
+            if (clients[2] < 0)
+                goto cleanup;
+        }
+        if (!readable(listener))
             goto cleanup;
-        client = (int)syscall(SYS_socket, AF_INET, SOCK_STREAM, 0);
-        if (client < 0 ||
-            syscall(SYS_connect, client, &address, sizeof(address)) != 0 ||
-            !readable(listener)) {
-            note_fail("establish TCP receive TTL connection", strerror(errno));
+        struct sockaddr_in peer;
+        socklen_t peer_len = sizeof(peer);
+        accepted = (int)syscall(SYS_accept4, listener, &peer, &peer_len, SOCK_CLOEXEC);
+        if (accepted < 0) {
+            note_fail("accept TCP receive TTL child", strerror(errno));
             goto cleanup;
         }
-        /* Readiness proves the handshake finished before the listener changes. */
-        if (i < 2 &&
-            (!set_recv_ttl(duplicate, !inherited[i]) ||
-             !set_recv_ttl(duplicate, inherited[i]) ||
-             !set_recv_ttl(duplicate, !inherited[i])))
+        int which = -1;
+        for (unsigned j = 0; j < 3; ++j)
+            if (clients[j] >= 0 && ports[j] == peer.sin_port)
+                which = (int)j;
+        if (which < 0 || seen[which]) {
+            note_fail("identify the accepted connection", "unexpected peer port");
             goto cleanup;
-        accepted = (int)syscall(SYS_accept4, listener, NULL, NULL, SOCK_CLOEXEC);
-        if (accepted < 0 ||
-            !expect_recv_ttl(accepted, inherited[i],
+        }
+        seen[which] = 1;
+        if (!expect_recv_ttl(accepted, inherited[which],
                              "accept inherits the completed handshake option"))
             goto cleanup;
         child_duplicate = (int)syscall(SYS_dup, accepted);
@@ -257,23 +331,21 @@ static void test_tcp_receive_ttl_lifecycle(void)
             !set_recv_ttl(child_duplicate, 0) ||
             !expect_recv_ttl(accepted, 0, "accepted dup shares its own option") ||
             !expect_recv_ttl(listener, 1, "accepted option is independent of listener") ||
-            !expect_recv_ttl(client, 0, "receive TTL does not affect the peer") ||
-            !set_recv_ttl(child_duplicate, 1))
-            goto cleanup;
-        const char byte = 'T';
-        if (syscall(SYS_sendto, client, &byte, 1, MSG_NOSIGNAL, NULL, 0) != 1 ||
+            !expect_recv_ttl(clients[which], 0, "receive TTL does not affect the peer") ||
+            !set_recv_ttl(child_duplicate, 1) ||
             !readable(accepted) || !recv_without_ttl_cmsg(accepted, MSG_PEEK) ||
             !recv_without_ttl_cmsg(accepted, 0))
             goto cleanup;
         close(child_duplicate);
         close(accepted);
-        close(client);
-        child_duplicate = accepted = client = -1;
+        close(clients[which]);
+        child_duplicate = accepted = clients[which] = -1;
     }
 cleanup:
     if (child_duplicate >= 0) close(child_duplicate);
     if (accepted >= 0) close(accepted);
-    if (client >= 0) close(client);
+    for (unsigned i = 0; i < 3; ++i)
+        if (clients[i] >= 0) close(clients[i]);
     if (duplicate >= 0) close(duplicate);
     if (listener >= 0) close(listener);
 }
