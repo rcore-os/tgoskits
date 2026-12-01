@@ -222,8 +222,10 @@ mod tests {
         ));
 
         for error in [VfsError::OperationNotSupported, VfsError::Io] {
-            let expected: StarryError = error.into();
-            assert_eq!(require_file_capability_absent(Err(error)), Err(expected));
+            assert!(matches!(
+                require_file_capability_absent(Err(error)),
+                Err(StarryError::Vfs(actual)) if actual == error
+            ));
         }
         assert!(matches!(
             require_file_capability_absent(Ok(vec![0; 20])),
