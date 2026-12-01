@@ -13,7 +13,7 @@ use core::{
 use ax_fs_ng::vfs::{FsContext, current_fs_context, sync_all_cached_files};
 use ax_runtime::hal::time::wall_time;
 use axfs_ng_vfs::{
-    DeviceId, DirectoryCursor, FileExtentTarget, MetadataUpdate, NodePermission, NodeType,
+    CreateAttr, CreateSpec, DeviceId, DirectoryCursor, FileExtentTarget, MetadataUpdate, NodePermission, NodeType,
     RenameOptions, VfsError, path::Path,
 };
 use linux_raw_sys::{
@@ -21,7 +21,7 @@ use linux_raw_sys::{
     ioctl::{FIOASYNC, FIONBIO, FS_IOC_FIEMAP},
 };
 
-use super::mutation_credentials;
+use super::PosixCredPolicy;
 use crate::{
     Errno, StarryError, StarryResult,
     file::{
@@ -278,18 +278,23 @@ pub fn sys_chroot(current: &UserTaskRef, path: *const c_char) -> StarryResult<is
     let path = vm_load_path_string(current, path)?;
     debug!("sys_chroot <= path: {path}");
 
+    let thread = current.as_thread();
+    let credentials = thread.cred();
+    let mutation = PosixCredPolicy(&credentials);
     let fs_context = current_fs_context();
     let mut fs = fs_context.lock();
-    let loc = fs.resolve(path)?;
-    if loc.node_type() != NodeType::Directory {
-        return Err(StarryError::NotADirectory);
+    let check_search = |dir: &axfs_ng_vfs::Location| {
+        FsContext::check_permission(dir, &mutation, NodePermission::OTHER_EXEC)
+    };
+    let loc = fs.resolve_checked(path, check_search)?;
+    loc.check_is_dir()?;
+    check_search(&loc)?;
+    if !credentials.has_cap_sys_chroot() {
+        return Err(StarryError::OperationNotPermitted);
     }
-    *fs = FsContext::new(loc);
-    let root = fs.root_dir().absolute_path()?.to_string();
-    let cwd = fs.current_dir().absolute_path()?.to_string();
-    let proc_data = current.as_thread().proc_data.clone();
-    proc_data.set_root_path(root);
-    proc_data.set_cwd_path(cwd);
+    let root = loc.absolute_path()?.to_string();
+    fs.set_root_dir(loc)?;
+    thread.proc_data.set_root_path(root);
     Ok(0)
 }
 
@@ -345,7 +350,7 @@ pub fn sys_mkdirat(
     let cred = thread.cred();
     let uid = cred.fsuid;
     let gid = cred.fsgid;
-    let mutation_cred = mutation_credentials(&cred);
+    let mutation_cred = PosixCredPolicy(&cred);
 
     // call tp:trace_sys_mkdirat
     trace_sys_mkdirat(&path, mode.bits());
@@ -397,47 +402,33 @@ pub fn sys_mknodat(
     // apply umask like mkdir
     perm &= !thread.proc_data.umask();
 
-    // Linux mknod semantics: S_IFDIR → EPERM, unknown type bits → EINVAL.
-    let node_type = match ftype {
-        0 | S_IFREG => NodeType::RegularFile,
-        S_IFCHR => NodeType::CharacterDevice,
-        S_IFBLK => NodeType::BlockDevice,
-        S_IFIFO => NodeType::Fifo,
-        S_IFSOCK => NodeType::Socket,
+    let device = DeviceId(u64::from(dev as u32));
+    let spec = match ftype {
+        0 | S_IFREG => CreateSpec::Regular,
+        S_IFCHR => CreateSpec::CharacterDevice(device),
+        S_IFBLK => CreateSpec::BlockDevice(device),
+        S_IFIFO => CreateSpec::Fifo,
+        S_IFSOCK => CreateSpec::Socket,
         S_IFDIR => return Err(StarryError::OperationNotPermitted),
         _ => return Err(StarryError::InvalidInput),
     };
 
     let cred = thread.cred();
-    let uid = cred.fsuid;
-    let gid = cred.fsgid;
-    let mutation_cred = mutation_credentials(&cred);
+    let is_whiteout = spec == CreateSpec::CharacterDevice(DeviceId::default());
+    if spec.device().is_some() && !is_whiteout && !cred.has_cap_mknod() {
+        return Err(StarryError::OperationNotPermitted);
+    }
+    let attr = CreateAttr::new(NodePermission::from_bits_truncate(perm as u16), cred.fsuid, cred.fsgid);
+    let mutation_cred = PosixCredPolicy(&cred);
     let resolve_dirfd = if path.starts_with('/') {
         AT_FDCWD
     } else {
         dirfd
     };
-    let res = with_fs(resolve_dirfd, |fs| {
-        let loc = fs.create_node(
-            Path::new(&path),
-            node_type,
-            NodePermission::from_bits_truncate(perm as u16),
-            uid,
-            gid,
-            &mutation_cred,
-        )?;
-
-        // If device node, set rdev via update_metadata
-        if matches!(node_type, NodeType::CharacterDevice | NodeType::BlockDevice) {
-            loc.update_metadata(MetadataUpdate {
-                rdev: Some(DeviceId(dev)),
-                ..Default::default()
-            })?;
-        }
-
+    with_fs(resolve_dirfd, |fs| {
+        fs.create_node(Path::new(&path), spec, attr, &mutation_cred)?;
         Ok(0)
-    })?;
-    Ok(res)
+    })
 }
 
 // Directory buffer for getdents64 syscall.
@@ -580,14 +571,14 @@ pub fn sys_linkat(
     };
 
     let cred = current.as_thread().cred();
-    let mutation_cred = mutation_credentials(&cred);
+    let mutation_cred = PosixCredPolicy(&cred);
     // AT_EMPTY_PATH changes `olddirfd` into an object fd only for the
     // genuinely empty pathname. With a non-empty pathname it is ignored by
     // linkat(), so ordinary path-based linking remains unprivileged.
     if flags & AT_EMPTY_PATH != 0 && old_path.as_deref().is_none_or(|path| path.is_empty()) {
         // Linux requires CAP_DAC_READ_SEARCH for AT_EMPTY_PATH and reports
         // ENOENT when the caller does not have it.
-        if !mutation_cred.cap_dac_read_search {
+        if !cred.has_cap_dac_read_search() {
             return Err(StarryError::NotFound);
         }
     }
@@ -658,7 +649,7 @@ pub fn sys_unlinkat(
 ) -> StarryResult<isize> {
     let path = vm_load_path_string(current, path)?;
     let cred = current.as_thread().cred();
-    let mutation_cred = mutation_credentials(&cred);
+    let mutation_cred = PosixCredPolicy(&cred);
 
     debug!("sys_unlinkat <= dirfd: {dirfd}, path: {path:?}, flags: {flags}");
 
@@ -751,7 +742,7 @@ pub fn sys_symlinkat(
     let cred = current.as_thread().cred();
     let uid = cred.fsuid;
     let gid = cred.fsgid;
-    let mutation_cred = mutation_credentials(&cred);
+    let mutation_cred = PosixCredPolicy(&cred);
     let resolve_dirfd = if linkpath.starts_with('/') {
         AT_FDCWD
     } else {
@@ -1191,7 +1182,7 @@ pub fn sys_renameat2(
     // Check search permissions while resolving each parent, before a missing
     // entry or dangling symlink target can mask EACCES.
     let cred = current.as_thread().cred();
-    let mutation_cred = mutation_credentials(&cred);
+    let mutation_cred = PosixCredPolicy(&cred);
     let (old_dir, old_name, old_boundary, old_search) = with_fs(old_dirfd, |fs| {
         let (old_dir, old_name, searched) = fs
             .resolve_parent_with_search_checked(Path::new(&old_path), |directory| {

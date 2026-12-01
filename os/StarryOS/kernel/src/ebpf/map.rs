@@ -18,7 +18,7 @@ use crate::{
     StarryError, StarryResult,
     ebpf::transform::{EbpfKernelAuxiliary, PerCpuImpl},
     file::{FileLike, Kstat},
-    pseudofs::DeviceMmap,
+    mm::SharedMapping,
     sync::RawSpinLockIrqSaveBackend,
 };
 
@@ -109,7 +109,7 @@ impl FileLike for BpfMap {
         "anon_inode:[bpf_map]".into()
     }
 
-    fn device_mmap(&self, offset: u64, length: u64) -> StarryResult<crate::pseudofs::DeviceMmap> {
+    fn shared_mapping(&self, offset: u64, length: u64) -> StarryResult<Option<SharedMapping>> {
         // for ringbuf maps, userland calls mmap on the map fd to get a pointer to the ringbuf;
         // the kernel must support this. For other map types, mmap is not meaningful and Linux rejects it with EINVAL.
         if !offset.is_multiple_of(PAGE_SIZE_4K as u64)
@@ -128,7 +128,7 @@ impl FileLike for BpfMap {
             .collect::<Vec<_>>();
 
         let retain: Arc<dyn core::any::Any + Send + Sync> = self.unified_map.clone();
-        Ok(DeviceMmap::PhysicalPages(phy_addrs, Some(retain)))
+        Ok(Some(SharedMapping::pages(phy_addrs, Some(retain))))
     }
 }
 

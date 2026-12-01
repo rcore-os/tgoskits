@@ -29,14 +29,13 @@ use self::terminal::{
 pub use self::{
     ptm::Ptmx,
     pts::PtsDir,
-    pty::PtyDriver,
     serial::{arm_console_irq, console_device, serial_tty_entries},
     usb_serial::usb_serial_tty,
 };
 use crate::{
     StarryError, StarryResult,
+    device::DeviceDriver,
     mm::{VmMutPtr, VmPtr},
-    pseudofs::{Device, DeviceOps},
     sync::{Mutex, RawSpinLock},
     task::{
         PgidNumber, PidView, Process, current_user_task, send_signal_to_process_group,
@@ -82,6 +81,12 @@ pub(crate) fn terminal_device(term: &(dyn Any + Send + Sync)) -> Option<Terminal
     }
 }
 
+#[derive(Clone, Copy)]
+enum TtyOrigin {
+    Pty,
+    Hardware,
+}
+
 /// Tty device
 pub struct Tty<R, W> {
     this: Weak<Self>,
@@ -90,12 +95,13 @@ pub struct Tty<R, W> {
     writer: W,
     termios_update: Mutex<()>,
     is_ptm: bool,
+    origin: TtyOrigin,
     open_count: AtomicUsize,
     binding: RawSpinLock<Option<Weak<dyn Any + Send + Sync>>>,
 }
 
 impl<R: TtyRead, W: TtyWrite + Clone> Tty<R, W> {
-    fn new(terminal: Arc<Terminal>, config: TtyConfig<R, W>) -> Arc<Self> {
+    fn new(terminal: Arc<Terminal>, origin: TtyOrigin, config: TtyConfig<R, W>) -> Arc<Self> {
         let writer = config.writer.clone();
         let is_ptm = matches!(&config.process_mode, ProcessMode::Passive(_));
         let ldisc = Mutex::new(LineDiscipline::new(terminal.clone(), config));
@@ -106,6 +112,7 @@ impl<R: TtyRead, W: TtyWrite + Clone> Tty<R, W> {
             writer,
             termios_update: Mutex::new(()),
             is_ptm,
+            origin,
             open_count: AtomicUsize::new(0),
             binding: RawSpinLock::new(None),
         })
@@ -170,9 +177,8 @@ impl<R: TtyRead, W: TtyWrite> Tty<R, W> {
 }
 
 pub(crate) fn bind_pty_at_location(location: Location) -> Option<StarryResult<usize>> {
-    let device = location.entry().downcast::<Device>().ok()?;
-    let pty = device.inner().as_any().downcast_ref::<PtyDriver>()?;
-    Some(pty.bind_current_to_at(location).map(|()| 0))
+    let device = crate::device::driver_at(&location).ok()?;
+    device.bind_pty_terminal(location)
 }
 
 /// Linux `tty_open()` makes a tty opened for reading without `O_NOCTTY` the
@@ -181,7 +187,7 @@ pub(crate) fn set_controlling_terminal_on_open(
     current: &crate::task::UserTaskRef,
     location: &Location,
 ) {
-    let Ok(device) = location.entry().downcast::<Device>() else {
+    let Ok(device) = crate::device::driver_at(location) else {
         return;
     };
     if location
@@ -190,15 +196,7 @@ pub(crate) fn set_controlling_terminal_on_open(
     {
         return;
     }
-    let proc = &current.as_thread().proc_data.proc;
-    let inner = device.inner().as_any();
-    if let Some(pty) = inner.downcast_ref::<PtyDriver>() {
-        pty.acquire_on_open(proc, Some(location.clone()));
-    } else if let Some(tty) = inner.downcast_ref::<serial::SerialTtyDriver>() {
-        tty.acquire_on_open(proc, None);
-    } else if let Some(tty) = inner.downcast_ref::<usb_serial::UsbSerialTtyDriver>() {
-        tty.acquire_on_open(proc, None);
-    }
+    device.acquire_controlling_terminal(&current.as_thread().proc_data.proc, location);
 }
 
 /// The PID namespace the caller sees; Linux resolves job control ids in it.
@@ -206,7 +204,7 @@ fn caller_view(current: &crate::task::UserTaskRef) -> PidView {
     PidView::new(current.as_thread().active_pid_namespace())
 }
 
-impl<R: TtyRead, W: TtyWrite> DeviceOps for Tty<R, W> {
+impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
     fn open(&self, _exclusive: bool) -> VfsResult<()> {
         // The writer accounts for the open before the count moves: a pty refuses
         // an open whose peer is already gone, and a refused open must not count.
@@ -418,8 +416,13 @@ impl<R: TtyRead, W: TtyWrite> DeviceOps for Tty<R, W> {
     }
 
     /// Casts the device operations to a dynamic type.
-    fn as_any(&self) -> &dyn Any {
-        self
+    fn acquire_controlling_terminal(&self, process: &Process, location: &Location) {
+        let location = matches!(self.origin, TtyOrigin::Pty).then(|| location.clone());
+        self.acquire_on_open(process, location);
+    }
+
+    fn bind_pty_terminal(&self, location: Location) -> Option<StarryResult<usize>> {
+        matches!(self.origin, TtyOrigin::Pty).then(|| self.bind_current_to_at(location).map(|()| 0))
     }
 
     fn flags(&self) -> NodeFlags {
@@ -485,7 +488,30 @@ impl<R: TtyRead, W: TtyWrite> Pollable for Tty<R, W> {
 }
 
 pub struct CurrentTty;
-impl DeviceOps for CurrentTty {
+impl DeviceDriver for CurrentTty {
+    fn open_file(
+        &self,
+        current: &crate::task::UserTaskRef,
+        file: ax_fs_ng::File,
+        _flags: u32,
+    ) -> crate::StarryResult<crate::device::DeviceOpenAction> {
+        let terminal = current
+            .as_thread()
+            .proc_data
+            .controlling_terminal()
+            .ok_or(StarryError::NoSuchDeviceOrAddress)?;
+        let target = terminal_device(terminal.as_ref()).ok_or(StarryError::BadState)?;
+        let location = match target {
+            TerminalDevice::Location(location) => location,
+            TerminalDevice::Path(path) => {
+                ax_fs_ng::vfs::current_fs_context().lock().resolve(&path)?
+            }
+        };
+        Ok(crate::device::DeviceOpenAction::Redirect(
+            ax_fs_ng::File::new(ax_fs_ng::vfs::FileBackend::Direct(location), file.flags()),
+        ))
+    }
+
     fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
         unreachable!()
     }
@@ -501,10 +527,6 @@ impl DeviceOps for CurrentTty {
         _arg: usize,
     ) -> VfsResult<usize> {
         unreachable!()
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 }
 

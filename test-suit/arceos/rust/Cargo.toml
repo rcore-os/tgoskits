@@ -62,7 +62,6 @@ nvme-qemu = [
     "ax-std/fatfs",
     "dep:ax-fs-ng",
     "dep:ax-block",
-    "ax-fs-ng/fat",
 ]
 iommu-dma = [
     "ax-std",
@@ -85,7 +84,6 @@ lockdep-baseline = ["ax-std", "dep:axfs-ng-vfs", "ax-std/alloc"]
 lockdep-detect = [
     "ax-std",
     "dep:axfs-ng-vfs",
-    "axfs-ng-vfs/lockdep",
     "ax-std/alloc",
     "ax-std/lockdep",
 ]

@@ -1,14 +1,10 @@
 use alloc::{borrow::Cow, collections::btree_map::BTreeMap, sync::Arc, vec::Vec};
-use core::{
-    any::Any,
-    convert::TryFrom,
-    ffi::CStr,
-    mem,
-};
+use core::{any::Any, convert::TryFrom, ffi::CStr, mem};
 
 use ax_driver::rknpu::{
-    self, GemCachePolicy, GemOwner, RknpuAction, RknpuMemCreate, RknpuMemDestroy, RknpuMemMap, RknpuMemSync,
-    RknpuSubmit, RknpuTask, RKNPU_CORE0_MASK, RKNPU_CORE1_MASK, RKNPU_CORE2_MASK,
+    self, GemCachePolicy, GemOwner, RKNPU_CORE0_MASK, RKNPU_CORE1_MASK, RKNPU_CORE2_MASK,
+    RknpuAction, RknpuMemCreate, RknpuMemDestroy, RknpuMemMap, RknpuMemSync, RknpuSubmit,
+    RknpuTask,
 };
 use ax_memory_addr::{PhysAddr, PhysAddrRange};
 use axfs_ng_vfs::{DeviceId, NodeFlags, VfsError, VfsResult};
@@ -19,19 +15,17 @@ use linux_raw_sys::general::O_CLOEXEC;
 use super::drm::{DrmUnique, DrmVersion};
 use crate::{
     StarryError, StarryResult,
+    device::DeviceDriver,
     file::{
         File as KernelFile, FileLike, IoDst, IoSrc, Kstat, add_file_like, current_fd_table,
-        dma_buf_seek, release_locks_on_close,
+        dma_buf_seek,
         dmabuf::{ContiguousDmaBuf, resolve_contiguous_dmabuf},
+        release_locks_on_close,
     },
-    mm::{vm_load, vm_write_slice},
-    pseudofs::{
-        DeviceOps,
-        dev::drm::{io_size, ioctl_nr, is_driver_ioctl},
-        device::DeviceMmap,
-    },
-    task::UserTaskRef,
+    mm::{SharedMapping, vm_load, vm_write_slice},
+    pseudofs::dev::drm::{io_size, ioctl_nr, is_driver_ioctl},
     sync::Mutex,
+    task::UserTaskRef,
 };
 
 /// Driver name for DRM device
@@ -168,7 +162,16 @@ impl Default for Card1 {
     }
 }
 
-impl DeviceOps for Card1 {
+impl DeviceDriver for Card1 {
+    fn open_file(
+        &self,
+        _current: &crate::task::UserTaskRef,
+        file: ax_fs_ng::File,
+        flags: u32,
+    ) -> StarryResult<crate::device::DeviceOpenAction> {
+        open_card1_file(file, flags).map(crate::device::DeviceOpenAction::Session)
+    }
+
     /// Reads data from the device (not supported for card1)
     fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
         trace!("dri: read_at called");
@@ -184,21 +187,11 @@ impl DeviceOps for Card1 {
     }
 
     /// Handles ioctl commands for the device
-    fn ioctl(
-        &self,
-        _current: &UserTaskRef,
-        _cmd: u32,
-        _arg: usize,
-    ) -> VfsResult<usize> {
+    fn ioctl(&self, _current: &UserTaskRef, _cmd: u32, _arg: usize) -> VfsResult<usize> {
         // A bare device node has no per-open GEM namespace. Opens are wrapped
         // by `Card1File` below, which supplies the Linux `file->private_data`
         // equivalent and owns all handles visible to that open.
         Err(VfsError::NotATty)
-    }
-
-    /// Returns a reference to the object as Any for dynamic type checking
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 
     /// Returns the node flags for the device
@@ -208,25 +201,16 @@ impl DeviceOps for Card1 {
 
     /// The node itself is not mappable because it has no open-file handle
     /// namespace. `Card1File::device_mmap` performs the owned lookup.
-    fn mmap(&self, _offset: u64, _length: u64) -> DeviceMmap {
-        DeviceMmap::None
+    fn shared_mapping(&self, _offset: u64, _length: u64) -> Option<SharedMapping> {
+        None
     }
 }
 
-/// True if `inner` is the `/dev/dri/card1` node.
-pub(crate) fn is_card1_device(inner: &dyn Any) -> bool {
-    inner.is::<Card1>()
-}
-
-/// Build the per-open card1 file. The returned `Arc` is shared by `dup` and
-/// `fork`, so its GEM namespace has the same lifetime as the open file
-/// description rather than a process id.
-pub(crate) fn open_card1_file(
-    file: ax_fs_ng::File,
-    open_flags: u32,
-) -> StarryResult<Arc<dyn FileLike>> {
+fn open_card1_file(file: ax_fs_ng::File, open_flags: u32) -> StarryResult<Arc<dyn FileLike>> {
     retry_deferred_gem_destroys();
-    Ok(Arc::new(Card1File::new(KernelFile::new(file, open_flags))))
+    Ok(Arc::new(Card1File::new(KernelFile::open_device(
+        file, open_flags,
+    )?)))
 }
 
 struct Card1File {
@@ -242,11 +226,7 @@ struct Card1File {
     operation: Mutex<()>,
 }
 
-const RKNPU_CORE_MASKS: [u32; 3] = [
-    RKNPU_CORE0_MASK,
-    RKNPU_CORE1_MASK,
-    RKNPU_CORE2_MASK,
-];
+const RKNPU_CORE_MASKS: [u32; 3] = [RKNPU_CORE0_MASK, RKNPU_CORE1_MASK, RKNPU_CORE2_MASK];
 
 impl Card1File {
     fn new(base: KernelFile) -> Self {
@@ -322,7 +302,9 @@ impl Card1File {
                 return Ok(());
             }
             let start = start as usize;
-            let range_end = start.checked_add(number as usize).ok_or(VfsError::InvalidData)?;
+            let range_end = start
+                .checked_add(number as usize)
+                .ok_or(VfsError::InvalidData)?;
             first = first.min(start);
             end = end.max(range_end);
             Ok(())
@@ -372,11 +354,7 @@ impl Card1File {
             })
     }
 
-    fn load_tasks(
-        &self,
-        args: &RknpuSubmit,
-        core_mask: u32,
-    ) -> VfsResult<(usize, Vec<RknpuTask>)> {
+    fn load_tasks(&self, args: &RknpuSubmit, core_mask: u32) -> VfsResult<(usize, Vec<RknpuTask>)> {
         let (first, end) = Self::submit_task_span(args, core_mask)?;
         let task_size = mem::size_of::<RknpuTask>();
         let byte_offset = first.checked_mul(task_size).ok_or(VfsError::BadAddress)?;
@@ -426,7 +404,9 @@ impl Card1File {
             .filter_map(|handle| rknpu::buffer_info(handle).ok())
             .collect();
         let contains = |address, length| {
-            buffers.iter().any(|info| range_contains(info.dma_addr, info.size, address, length))
+            buffers
+                .iter()
+                .any(|info| range_contains(info.dma_addr, info.size, address, length))
         };
         if args.task_base_addr != 0
             && !task_base_addr_is_valid(
@@ -499,18 +479,24 @@ impl Card1File {
         args.hw_elapse_time = driver_args.hw_elapse_time;
 
         let task_addr = (args.task_obj_addr as usize)
-            .checked_add(first.checked_mul(mem::size_of::<RknpuTask>()).ok_or(VfsError::BadAddress)?)
+            .checked_add(
+                first
+                    .checked_mul(mem::size_of::<RknpuTask>())
+                    .ok_or(VfsError::BadAddress)?,
+            )
             .ok_or(VfsError::BadAddress)?;
         // Only interrupt feedback changes. Do not overwrite shared command
         // descriptors with the earlier snapshot after hardware completion.
         for (index, task) in tasks.iter().enumerate() {
-            let offset = index * mem::size_of::<RknpuTask>()
-                + core::mem::offset_of!(RknpuTask, int_status);
+            let offset =
+                index * mem::size_of::<RknpuTask>() + core::mem::offset_of!(RknpuTask, int_status);
             for (byte, value) in task.int_status.to_ne_bytes().into_iter().enumerate() {
                 // SAFETY: load_tasks validated this complete owned GEM span,
                 // and the same operation mutex is still held. Volatile byte
                 // stores do not require aligned/shared Rust references.
-                unsafe { core::ptr::write_volatile((task_addr as *mut u8).add(offset + byte), value) };
+                unsafe {
+                    core::ptr::write_volatile((task_addr as *mut u8).add(offset + byte), value)
+                };
             }
         }
         Ok(())
@@ -555,12 +541,7 @@ impl FileLike for Card1File {
         self.base.path()
     }
 
-    fn ioctl(
-        &self,
-        current: &UserTaskRef,
-        cmd: u32,
-        arg: usize,
-    ) -> StarryResult<usize> {
+    fn ioctl(&self, current: &UserTaskRef, cmd: u32, arg: usize) -> StarryResult<usize> {
         if arg == 0 {
             return Err(StarryError::BadAddress);
         }
@@ -608,11 +589,13 @@ impl FileLike for Card1File {
         Ok(0)
     }
 
-    fn device_mmap(&self, offset: u64, _length: u64) -> StarryResult<DeviceMmap> {
+    fn shared_mapping(&self, offset: u64, _length: u64) -> StarryResult<Option<SharedMapping>> {
         let _operation = self.operation.lock();
         retry_deferred_gem_destroys();
         let handle = map_handle_from_offset(offset).ok_or(StarryError::InvalidInput)?;
-        Ok(self.exported_gem_buffer(handle)?.device_mmap_kind_resolved())
+        Ok(self
+            .exported_gem_buffer(handle)?
+            .device_mmap_kind_resolved())
     }
 
     fn open_flags(&self) -> u32 {
@@ -653,26 +636,14 @@ impl Card1File {
         match op {
             RknpuCmd::Submit => {
                 let mut submit_args = RknpuSubmit::default();
-                copy_from_user(
-                    current,
-                    bytemuck::bytes_of_mut(&mut submit_args),
-                    arg,
-                )?;
+                copy_from_user(current, bytemuck::bytes_of_mut(&mut submit_args), arg)?;
                 let submit_result = self.handle_submit(current, &mut submit_args);
-                copy_to_user(
-                    current,
-                    arg,
-                    bytemuck::bytes_of(&submit_args),
-                )?;
+                copy_to_user(current, arg, bytemuck::bytes_of(&submit_args))?;
                 submit_result?;
             }
             RknpuCmd::MemCreate => {
                 let mut mem_create_args = RknpuMemCreate::default();
-                copy_from_user(
-                    current,
-                    bytemuck::bytes_of_mut(&mut mem_create_args),
-                    arg,
-                )?;
+                copy_from_user(current, bytemuck::bytes_of_mut(&mut mem_create_args), arg)?;
                 rknpu::mem_create(&self.owner, &mut mem_create_args).map_err(map_rknpu_err)?;
                 let global_handle = mem_create_args.handle;
                 let local_handle = match self.add_handle(global_handle) {
@@ -683,11 +654,8 @@ impl Card1File {
                     }
                 };
                 mem_create_args.handle = local_handle;
-                if let Err(error) = copy_to_user(
-                    current,
-                    arg,
-                    bytemuck::bytes_of(&mem_create_args),
-                ) {
+                if let Err(error) = copy_to_user(current, arg, bytemuck::bytes_of(&mem_create_args))
+                {
                     let global_handle = self.remove_handle(local_handle)?;
                     destroy_gem_or_defer(global_handle);
                     return Err(error);
@@ -695,61 +663,33 @@ impl Card1File {
             }
             RknpuCmd::MemMap => {
                 let mut mem_map = RknpuMemMap::default();
-                copy_from_user(
-                    current,
-                    bytemuck::bytes_of_mut(&mut mem_map),
-                    arg,
-                )?;
+                copy_from_user(current, bytemuck::bytes_of_mut(&mut mem_map), arg)?;
                 self.global_handle(mem_map.handle)?;
                 mem_map.offset = (mem_map.handle as u64) << PAGE_SHIFT;
-                copy_to_user(
-                    current,
-                    arg,
-                    bytemuck::bytes_of(&mem_map),
-                )?;
+                copy_to_user(current, arg, bytemuck::bytes_of(&mem_map))?;
             }
             RknpuCmd::MemDestroy => {
                 let mut mem_destroy = RknpuMemDestroy::default();
-                copy_from_user(
-                    current,
-                    bytemuck::bytes_of_mut(&mut mem_destroy),
-                    arg,
-                )?;
+                copy_from_user(current, bytemuck::bytes_of_mut(&mut mem_destroy), arg)?;
                 let global_handle = self.global_handle(mem_destroy.handle)?;
                 rknpu::mem_destroy(global_handle).map_err(map_rknpu_err)?;
                 self.remove_handle(mem_destroy.handle)?;
             }
             RknpuCmd::MemSync => {
                 let mut mem_sync = RknpuMemSync::default();
-                copy_from_user(
-                    current,
-                    bytemuck::bytes_of_mut(&mut mem_sync),
-                    arg,
-                )?;
+                copy_from_user(current, bytemuck::bytes_of_mut(&mut mem_sync), arg)?;
                 if !self.find_cpu_range(mem_sync.obj_addr, mem_sync.offset, mem_sync.size) {
                     return Err(VfsError::InvalidData);
                 }
                 rknpu::mem_sync(&mut mem_sync).map_err(map_rknpu_err)?;
-                copy_to_user(
-                    current,
-                    arg,
-                    bytemuck::bytes_of(&mem_sync),
-                )?;
+                copy_to_user(current, arg, bytemuck::bytes_of(&mem_sync))?;
             }
             RknpuCmd::Action => {
                 let mut action = RknpuUserAction { flags: 0, value: 0 };
-                copy_from_user(
-                    current,
-                    bytemuck::bytes_of_mut(&mut action),
-                    arg,
-                )?;
+                copy_from_user(current, bytemuck::bytes_of_mut(&mut action), arg)?;
                 let action_kind = decode_rknpu_action(action.flags)?;
                 action.value = rknpu::action(action_kind).map_err(map_rknpu_err)?;
-                copy_to_user(
-                    current,
-                    arg,
-                    bytemuck::bytes_of(&action),
-                )?;
+                copy_to_user(current, arg, bytemuck::bytes_of(&action))?;
             }
         }
         Ok(0)
@@ -964,33 +904,31 @@ impl ExportedGemBuffer {
         }
     }
 
-    fn device_mmap_kind(&self) -> DeviceMmap {
+    fn device_mmap_kind(&self) -> Option<SharedMapping> {
         // Anchor the mapping to the backing allocation so it cannot be freed while
         // still mapped.
         let anchor = Some(self.retainer.clone());
         match self.cache_policy {
-            GemCachePolicy::Cacheable => DeviceMmap::PhysicalCached(self.range, anchor),
+            GemCachePolicy::Cacheable => Some(SharedMapping::linear(
+                self.range,
+                anchor,
+                crate::mm::OffsetMode::Bytes,
+                false,
+            )),
             // Starry does not expose a write-combine PTE mode yet; keep it
             // non-cacheable instead of accidentally upgrading it to cached.
-            GemCachePolicy::NonCacheable | GemCachePolicy::WriteCombine => {
-                DeviceMmap::Physical(self.range, anchor)
-            }
+            GemCachePolicy::NonCacheable | GemCachePolicy::WriteCombine => Some(
+                SharedMapping::linear(self.range, anchor, crate::mm::OffsetMode::Bytes, true),
+            ),
         }
     }
 
     /// Returns a mapping whose physical range has already been selected by the
     /// GEM handle encoded in the file offset. The mmap layer must not add that
     /// selector offset to the physical address a second time.
-    fn device_mmap_kind_resolved(&self) -> DeviceMmap {
+    fn device_mmap_kind_resolved(&self) -> Option<SharedMapping> {
         let anchor = Some(self.retainer.clone());
-        match self.cache_policy {
-            GemCachePolicy::Cacheable => {
-                DeviceMmap::PhysicalCachedResolvedPageCapped(self.range, anchor)
-            }
-            GemCachePolicy::NonCacheable | GemCachePolicy::WriteCombine => {
-                DeviceMmap::PhysicalResolvedPageCapped(self.range, anchor)
-            }
-        }
+        Some(SharedMapping::complete_pages(self.range, anchor))
     }
 }
 
@@ -1007,7 +945,7 @@ impl FileLike for ExportedGemBuffer {
         "anon_inode:[rknpu-gem]".into()
     }
 
-    fn device_mmap(&self, _offset: u64, _length: u64) -> StarryResult<DeviceMmap> {
+    fn shared_mapping(&self, _offset: u64, _length: u64) -> StarryResult<Option<SharedMapping>> {
         Ok(self.device_mmap_kind())
     }
 }
@@ -1266,13 +1204,34 @@ mod tests {
     }
 
     #[test]
-    fn exported_buffer_reports_physical_device_mmap() {
-        let range = PhysAddrRange::from_start_size(0x1234_5000.into(), 0x4000);
-        let exported = ExportedGemBuffer::new(range, GemCachePolicy::Cacheable, Arc::new(()));
+    fn exported_buffer_maps_with_cache_policy_and_retains_its_allocation() {
+        use ax_memory_addr::{MemoryAddr, VirtAddr};
+        use ax_runtime::hal::paging::MappingFlags;
 
-        assert!(
-            matches!(exported.device_mmap(0, 0).unwrap(), DeviceMmap::PhysicalCached(actual, Some(_)) if actual == range)
-        );
+        let range = PhysAddrRange::from_start_size(0x1234_5000.into(), 0x4000);
+        let address = VirtAddr::from(0x1000);
+        for (policy, uncached) in [
+            (GemCachePolicy::Cacheable, false),
+            (GemCachePolicy::NonCacheable, true),
+            (GemCachePolicy::WriteCombine, true),
+        ] {
+            let owner = Arc::new(());
+            let exported = ExportedGemBuffer::new(range, policy, owner.clone());
+            let mapping = exported
+                .shared_mapping(0x1000, 0x4000)
+                .unwrap()
+                .unwrap()
+                .finish(address, 0x1000, 0x4000, 0x1000)
+                .unwrap();
+            drop(exported);
+            assert_eq!(Arc::strong_count(&owner), 2);
+            assert_eq!(mapping.flags.contains(MappingFlags::UNCACHED), uncached);
+            assert_eq!(mapping.length, 0x3000);
+            assert_eq!(
+                mapping.backend.test_linear_physical_address(address),
+                range.start.checked_add(0x1000),
+            );
+        }
     }
 
     #[test]
@@ -1286,34 +1245,23 @@ mod tests {
     }
 
     #[test]
-    fn exported_buffer_defaults_to_uncached_device_mmap() {
-        let range = PhysAddrRange::from_start_size(0x1234_5000.into(), 0x4000);
-        let exported = ExportedGemBuffer::new(range, GemCachePolicy::NonCacheable, Arc::new(()));
+    fn card1_selector_mapping_uses_the_resolved_range_and_caps_incomplete_pages() {
+        use ax_memory_addr::VirtAddr;
 
-        assert!(
-            matches!(exported.device_mmap(0, 0).unwrap(), DeviceMmap::Physical(actual, Some(_)) if actual == range)
-        );
-    }
-
-    #[test]
-    fn exported_buffer_maps_write_combine_as_uncached_without_wc_pte_support() {
-        let range = PhysAddrRange::from_start_size(0x1234_5000.into(), 0x4000);
-        let exported = ExportedGemBuffer::new(range, GemCachePolicy::WriteCombine, Arc::new(()));
-
-        assert!(
-            matches!(exported.device_mmap(0, 0).unwrap(), DeviceMmap::Physical(actual, Some(_)) if actual == range)
-        );
-    }
-
-    #[test]
-    fn card1_selector_mmap_resolves_the_range_without_shifting_it() {
-        let range = PhysAddrRange::from_start_size(0x1234_5000.into(), 0x4000);
+        let range = PhysAddrRange::from_start_size(0x1234_5000.into(), 0x4001);
         let exported = ExportedGemBuffer::new(range, GemCachePolicy::Cacheable, Arc::new(()));
+        let address = VirtAddr::from(0x1000);
 
-        assert!(matches!(
-            exported.device_mmap_kind_resolved(),
-            DeviceMmap::PhysicalCachedResolvedPageCapped(actual, Some(_)) if actual == range
-        ));
+        let mapping = exported
+            .device_mmap_kind_resolved()
+            .unwrap()
+            .finish(address, 0x10000, 0x5000, 0x1000)
+            .unwrap();
+        assert_eq!(
+            mapping.backend.test_linear_physical_address(address),
+            Some(range.start)
+        );
+        assert_eq!(mapping.length, 0x4000);
     }
 
     #[test]

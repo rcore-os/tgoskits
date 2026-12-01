@@ -1,11 +1,12 @@
 use alloc::{string::ToString, sync::Arc, vec::Vec};
-use core::any::Any;
+use core::{any::Any, fmt};
 
-use ax_cgroup::{CgroupError, CgroupNode};
+use ax_cgroup::{CgroupError, CgroupNode, CgroupPin};
 use axfs_ng_vfs::{
-    DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, FileNode, Filesystem,
-    FilesystemOps, Location, Metadata, MetadataUpdate, NodeOps, NodePermission, NodeType,
-    Reference, RenameOptions, VfsError, VfsResult, WeakDirEntry,
+    CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
+    DirectoryCursor, FileNode, Filesystem, FilesystemMountLease, FilesystemOps, Location, Metadata,
+    MetadataUpdate, NodeOps, NodePermission, NodeType, Reference, RenameOptions, VfsError,
+    VfsResult, WeakDirEntry,
     path::{DOT, DOTDOT},
 };
 use inherit_methods_macro::inherit_methods;
@@ -184,11 +185,7 @@ impl CgroupDir {
             kind.permission(),
         );
         let reference = Reference::new(self.this.upgrade(), kind.name().to_string());
-        Ok(DirEntry::new_file(
-            FileNode::new(file),
-            NodeType::RegularFile,
-            reference,
-        ))
+        Ok(DirEntry::new_file(FileNode::new(file), reference))
     }
 
     fn child_dir_entry(&self, name: &str, cgroup: Arc<CgroupNode>) -> DirEntry {
@@ -251,7 +248,8 @@ impl DirNodeOps for CgroupDir {
         Ok(count)
     }
 
-    fn lookup(&self, name: &str) -> VfsResult<DirEntry> {
+    fn lookup(&self, name: axfs_ng_vfs::path::ValidatedName<'_>) -> VfsResult<DirEntry> {
+        let name = name.as_str();
         if let Some(kind) = CgroupFileKind::from_name(name) {
             return self.file_entry(kind);
         }
@@ -271,18 +269,23 @@ impl DirNodeOps for CgroupDir {
         Ok(!self.cgroup.child_names().is_empty())
     }
 
+    fn mut_ops(&self) -> VfsResult<&dyn DirMutOps> {
+        Ok(self)
+    }
+}
+
+impl DirMutOps for CgroupDir {
     fn create(
         &self,
-        name: &str,
-        node_type: NodeType,
-        _permission: NodePermission,
-        _uid: u32,
-        _gid: u32,
+        name: axfs_ng_vfs::path::ValidatedName<'_>,
+        spec: CreateSpec<'_>,
+        _attr: CreateAttr,
     ) -> VfsResult<DirEntry> {
+        let name = name.as_str();
         if crate::cgroup::is_interface_file_name(name) {
             return Err(VfsError::AlreadyExists);
         }
-        if node_type != NodeType::Directory {
+        if spec != CreateSpec::Directory {
             return Err(VfsError::OperationNotPermitted);
         }
 
@@ -291,17 +294,6 @@ impl DirNodeOps for CgroupDir {
             .create_child(name)
             .map_err(cgroup_error_to_vfs_error)?;
         Ok(self.child_dir_entry(name, child))
-    }
-
-    fn create_symlink(
-        &self,
-        _name: &str,
-        _target: &str,
-        _permission: NodePermission,
-        _uid: u32,
-        _gid: u32,
-    ) -> VfsResult<DirEntry> {
-        Err(VfsError::OperationNotPermitted)
     }
 
     fn link(&self, _name: &str, _node: &DirEntry) -> VfsResult<DirEntry> {
@@ -341,11 +333,29 @@ fn cgroup_error_to_vfs_error(error: CgroupError) -> VfsError {
 }
 
 /// Create a cgroup2 filesystem rooted at a stable namespace snapshot.
-pub(crate) fn new_cgroup2fs(root: Arc<CgroupNode>) -> Filesystem {
-    SimpleFs::new_with("cgroup2".into(), CGROUP2_SUPER_MAGIC, move |fs| {
-        CgroupDir::new_maker(fs, root)
-    })
+pub(crate) fn new_cgroup2fs(pin: CgroupPin) -> Filesystem {
+    let root = pin.node();
+    SimpleFs::new_with_mount_lease(
+        ax_fs_ng::filesystem_domain(),
+        "cgroup2".into(),
+        CGROUP2_SUPER_MAGIC,
+        Some(Arc::new(CgroupRootLease(pin))),
+        move |fs| CgroupDir::new_maker(fs, root),
+    )
 }
+
+struct CgroupRootLease(CgroupPin);
+
+impl fmt::Debug for CgroupRootLease {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_tuple("CgroupRootLease")
+            .field(&self.0.node().id())
+            .finish()
+    }
+}
+
+impl FilesystemMountLease for CgroupRootLease {}
 
 /// Return the cgroup node represented by an open cgroup2 directory.
 pub(crate) fn node_from_location(location: &Location) -> Option<Arc<CgroupNode>> {

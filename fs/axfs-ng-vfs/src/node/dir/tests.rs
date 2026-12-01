@@ -126,10 +126,8 @@ fn failed_mutation_invalidates_missing_results_without_losing_positive_owners() 
     assert!(matches!(
         directory.create(
             "created",
-            NodeType::Directory,
-            NodePermission::default(),
-            0,
-            0
+            CreateSpec::Directory,
+            CreateAttr::new(NodePermission::default(), 0, 0)
         ),
         Err(VfsError::Io)
     ));
@@ -185,7 +183,11 @@ fn fixture() -> (Arc<DirNode>, Arc<ScriptedDirectory>) {
 
 fn create_directory(directory: &DirNode, name: &str) -> DirEntry {
     directory
-        .create(name, NodeType::Directory, NodePermission::default(), 0, 0)
+        .create(
+            name,
+            CreateSpec::Directory,
+            CreateAttr::new(NodePermission::default(), 0, 0),
+        )
         .unwrap()
 }
 
@@ -263,7 +265,8 @@ impl DirNodeOps for ScriptedDirectory {
         }
     }
 
-    fn lookup(&self, name: &str) -> VfsResult<DirEntry> {
+    fn lookup(&self, name: crate::path::ValidatedName<'_>) -> VfsResult<DirEntry> {
+        let name = name.as_str();
         self.lookups.fetch_add(1, Ordering::Relaxed);
         let result = self
             .entries
@@ -278,19 +281,29 @@ impl DirNodeOps for ScriptedDirectory {
         result
     }
 
+    fn read_dir(&self, _: DirectoryCursor, _: &mut dyn DirEntrySink) -> VfsResult<usize> {
+        Err(VfsError::Unsupported)
+    }
+
+    fn mut_ops(&self) -> VfsResult<&dyn DirMutOps> {
+        Ok(self)
+    }
+}
+
+impl DirMutOps for ScriptedDirectory {
     fn create(
         &self,
-        name: &str,
-        _: NodeType,
-        _: NodePermission,
-        _: u32,
-        _: u32,
+        name: ValidatedName<'_>,
+        _: CreateSpec<'_>,
+        _: CreateAttr,
     ) -> VfsResult<DirEntry> {
         let entry = DirEntry::new_dir(
             |_| DirNode::new(Arc::new(Self::default())),
             Reference::root(),
         );
-        self.entries.lock().insert(name.into(), entry.clone());
+        self.entries
+            .lock()
+            .insert(name.as_str().into(), entry.clone());
         if let Ok(Some(generation)) = &mut *self.generation.lock() {
             *generation += 1;
         }
@@ -301,25 +314,14 @@ impl DirNodeOps for ScriptedDirectory {
         }
     }
 
-    fn read_dir(&self, _: DirectoryCursor, _: &mut dyn DirEntrySink) -> VfsResult<usize> {
-        Err(VfsError::Unsupported)
-    }
-    fn create_symlink(
-        &self,
-        _: &str,
-        _: &str,
-        _: NodePermission,
-        _: u32,
-        _: u32,
-    ) -> VfsResult<DirEntry> {
-        Err(VfsError::Unsupported)
-    }
     fn link(&self, _: &str, _: &DirEntry) -> VfsResult<DirEntry> {
         Err(VfsError::Unsupported)
     }
+
     fn unlink(&self, _: &str, _: bool) -> VfsResult<()> {
         Err(VfsError::Unsupported)
     }
+
     fn rename(&self, _: &str, _: &DirNode, _: &str, _: RenameOptions) -> VfsResult<()> {
         Err(VfsError::Unsupported)
     }

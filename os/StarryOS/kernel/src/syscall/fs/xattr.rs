@@ -2,7 +2,7 @@
 //!
 //! Only the `user.*` namespace is currently exposed by Starry. Persistent
 //! storage and create/replace atomicity belong to the selected filesystem;
-//! this layer owns userspace validation, overlay copy-up, and Linux ABI sizes.
+//! this layer owns userspace validation and Linux ABI sizes.
 
 use alloc::{string::String, vec::Vec};
 use core::{
@@ -12,7 +12,7 @@ use core::{
 };
 
 use ax_memory_addr::PAGE_SIZE_4K;
-use axfs_ng_vfs::{Location, VfsError, XattrSetMode};
+use axfs_ng_vfs::{Location, XattrSetMode};
 use linux_raw_sys::general::{
     AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW, XATTR_CREATE, XATTR_LIST_MAX, XATTR_NAME_MAX,
     XATTR_REPLACE, XATTR_SIZE_MAX, xattr_args,
@@ -22,7 +22,6 @@ use crate::{
     StarryError, StarryResult,
     file::{fd_is_path, resolve_at},
     mm::{vm_load_path_string, vm_load_string, vm_read_slice, vm_write_slice},
-    pseudofs::overlay,
     task::UserTaskRef,
 };
 
@@ -189,7 +188,6 @@ fn get_xattr(
     size: usize,
 ) -> StarryResult<isize> {
     let name = read_name(current, name)?;
-    let loc = overlay::visible_target(&loc)?;
     let value = loc.get_xattr(name.as_bytes())?;
     copy_value_to_user(current, &value, user_value, size)
 }
@@ -201,28 +199,11 @@ fn list_xattr(
     list: *mut u8,
     size: usize,
 ) -> StarryResult<isize> {
-    let loc = overlay::visible_target(&loc)?;
     let names = serialize_names(&loc.list_xattrs()?)?;
     copy_list_to_user(current, &names, list, size)
 }
 
-fn copy_up_xattrs(source: &Location, target: &Location) -> StarryResult<()> {
-    if source.ptr_eq(target) {
-        return Ok(());
-    }
-    let names = match source.list_xattrs() {
-        Ok(names) => names,
-        Err(VfsError::OperationNotSupported | VfsError::Unsupported) => Vec::new(),
-        Err(error) => return Err(error.into()),
-    };
-    for name in names {
-        let value = source.get_xattr(&name)?;
-        target.set_xattr(&name, &value, XattrSetMode::Upsert)?;
-    }
-    Ok(())
-}
-
-/// Set an xattr, copying lower-backed overlay files up before writing.
+/// Set an xattr with the requested create or replace mode.
 fn set_xattr(
     current: &UserTaskRef,
     loc: Location,
@@ -243,9 +224,6 @@ fn set_xattr(
     if loc.is_readonly() {
         return Err(StarryError::ReadOnlyFilesystem);
     }
-    let source = overlay::visible_target(&loc)?;
-    let target = overlay::ensure_copy_up_target(&loc)?;
-    copy_up_xattrs(&source, &target)?;
     let mode = if flags & XATTR_CREATE != 0 {
         XattrSetMode::Create
     } else if flags & XATTR_REPLACE != 0 {
@@ -253,23 +231,17 @@ fn set_xattr(
     } else {
         XattrSetMode::Upsert
     };
-    target.set_xattr(name.as_bytes(), &value, mode)?;
+    loc.set_xattr(name.as_bytes(), &value, mode)?;
     Ok(0)
 }
 
-/// Remove an xattr, copying lower-backed overlay files up before mutation.
+/// Remove an xattr from the selected inode.
 fn remove_xattr(current: &UserTaskRef, loc: Location, name: *const c_char) -> StarryResult<isize> {
     let name = read_name(current, name)?;
     if loc.is_readonly() {
         return Err(StarryError::ReadOnlyFilesystem);
     }
-    let source = overlay::visible_target(&loc)?;
-    // Probe before copy-up so removing a missing lower attribute does not
-    // materialize an upper inode.
-    source.get_xattr(name.as_bytes())?;
-    let target = overlay::ensure_copy_up_target(&loc)?;
-    copy_up_xattrs(&source, &target)?;
-    target.remove_xattr(name.as_bytes())?;
+    loc.remove_xattr(name.as_bytes())?;
     Ok(0)
 }
 

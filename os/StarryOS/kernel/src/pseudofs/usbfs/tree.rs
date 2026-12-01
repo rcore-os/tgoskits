@@ -1,8 +1,6 @@
 use alloc::{borrow::Cow, boxed::Box, sync::Arc, vec::Vec};
-use core::any::Any;
 
-use axfs_ng_vfs::{NodeFlags, NodeType, VfsError, VfsResult};
-use axpoll::{IoEvents, Pollable};
+use axfs_ng_vfs::{NodeFlags, SpecialNodeKind, VfsError, VfsResult};
 
 use super::{
     descriptor::{
@@ -13,8 +11,9 @@ use super::{
     manager::UsbFsManager,
 };
 use crate::{
+    device::{DeviceDriver, DeviceNode},
     mm::VmMutPtr,
-    pseudofs::{Device, DeviceOps, NodeOpsMux, SimpleDir, SimpleDirOps, SimpleFs},
+    pseudofs::{NodeOpsMux, SimpleDir, SimpleDirOps, SimpleFs},
 };
 
 pub(super) struct UsbRootDir {
@@ -90,9 +89,9 @@ impl SimpleDirOps for UsbBusDir {
             .device_snapshot_with_generation(self.bus_num, device_num)
             .ok_or(VfsError::NotFound)?;
 
-        Ok(NodeOpsMux::File(Device::new(
+        Ok(DeviceNode::new(
             self.fs.clone(),
-            NodeType::CharacterDevice,
+            SpecialNodeKind::CharacterDevice,
             usb_device_id(self.bus_num, device_num),
             Arc::new(UsbDeviceOps {
                 manager: self.manager.clone(),
@@ -100,7 +99,8 @@ impl SimpleDirOps for UsbBusDir {
                 device_num,
                 generation,
             }),
-        )))
+        )
+        .into_ops())
     }
 }
 
@@ -111,7 +111,16 @@ pub(super) struct UsbDeviceOps {
     pub(super) generation: u64,
 }
 
-impl DeviceOps for UsbDeviceOps {
+impl DeviceDriver for UsbDeviceOps {
+    fn open_file(
+        &self,
+        _current: &crate::task::UserTaskRef,
+        file: ax_fs_ng::File,
+        flags: u32,
+    ) -> crate::StarryResult<crate::device::DeviceOpenAction> {
+        super::open_usbfs_file(self, file, flags).map(crate::device::DeviceOpenAction::Session)
+    }
+
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
         let (snapshot, generation) = self
             .manager
@@ -164,34 +173,20 @@ impl DeviceOps for UsbDeviceOps {
             }
             USBDEVFS_CONTROL => self
                 .manager
-                .snapshot_device_ioctl(current, self.bus_num, self.device_num, self.generation, cmd, arg)
+                .snapshot_device_ioctl(
+                    current,
+                    self.bus_num,
+                    self.device_num,
+                    self.generation,
+                    cmd,
+                    arg,
+                )
                 .map_err(Into::into),
             _ => Err(VfsError::Unsupported),
         }
     }
 
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn flags(&self) -> NodeFlags {
         NodeFlags::NON_CACHEABLE | NodeFlags::STREAM
-    }
-
-    fn as_pollable(&self) -> Option<&dyn Pollable> {
-        Some(self)
-    }
-}
-
-impl Pollable for UsbDeviceOps {
-    fn poll(&self) -> IoEvents {
-        IoEvents::IN | IoEvents::OUT
-    }
-
-    unsafe fn register_shared(
-        &self,
-        _sink: &mut dyn axpoll::SharedRegistrationSink,
-        _events: IoEvents,
-    ) {
     }
 }

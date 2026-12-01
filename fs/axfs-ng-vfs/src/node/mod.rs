@@ -14,7 +14,6 @@ use core::{
     ops::Deref,
 };
 
-use axpoll::{IoEvents, Pollable};
 use bitflags::bitflags;
 pub use dir::*;
 pub use file::*;
@@ -131,36 +130,94 @@ pub enum XattrSetMode {
     Replace,
 }
 
-enum Node {
-    File(FileNode),
-    Dir(DirNode),
+/// Reads the target stored by a symbolic-link inode.
+pub trait SymlinkOps: NodeOps {
+    fn read_link(&self) -> VfsResult<String>;
 }
 
-impl Node {
-    pub fn clone_inner(&self) -> Arc<dyn NodeOps> {
-        match self {
-            Node::File(file) => file.inner().clone(),
-            Node::Dir(dir) => dir.inner().clone(),
+/// Special inode kinds whose open semantics are assigned by the operating system.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SpecialNodeKind {
+    Fifo,
+    Socket,
+    CharacterDevice,
+    BlockDevice,
+}
+
+impl TryFrom<NodeType> for SpecialNodeKind {
+    type Error = VfsError;
+
+    fn try_from(kind: NodeType) -> VfsResult<Self> {
+        match kind {
+            NodeType::Fifo => Ok(Self::Fifo),
+            NodeType::Socket => Ok(Self::Socket),
+            NodeType::CharacterDevice => Ok(Self::CharacterDevice),
+            NodeType::BlockDevice => Ok(Self::BlockDevice),
+            NodeType::RegularFile | NodeType::Directory | NodeType::Symlink | NodeType::Unknown => {
+                Err(VfsError::InvalidInput)
+            }
         }
     }
 }
 
-impl Deref for Node {
+impl From<SpecialNodeKind> for NodeType {
+    fn from(kind: SpecialNodeKind) -> Self {
+        match kind {
+            SpecialNodeKind::Fifo => Self::Fifo,
+            SpecialNodeKind::Socket => Self::Socket,
+            SpecialNodeKind::CharacterDevice => Self::CharacterDevice,
+            SpecialNodeKind::BlockDevice => Self::BlockDevice,
+        }
+    }
+}
+
+enum NodeBody {
+    Regular(FileNode),
+    Special(Arc<dyn NodeOps>, SpecialNodeKind),
+    Directory(DirNode),
+    Symlink(Arc<dyn SymlinkOps>),
+}
+
+impl NodeBody {
+    fn node_type(&self) -> NodeType {
+        match self {
+            Self::Regular(_) => NodeType::RegularFile,
+            Self::Special(_, kind) => (*kind).into(),
+            Self::Directory(_) => NodeType::Directory,
+            Self::Symlink(_) => NodeType::Symlink,
+        }
+    }
+
+    pub fn clone_inner(&self) -> Arc<dyn NodeOps> {
+        match self {
+            NodeBody::Regular(file) => file.inner().clone(),
+            NodeBody::Special(node, _) => node.clone(),
+            NodeBody::Directory(dir) => dir.inner().clone(),
+            NodeBody::Symlink(link) => link.clone(),
+        }
+    }
+}
+
+impl Deref for NodeBody {
     type Target = dyn NodeOps;
 
     fn deref(&self) -> &Self::Target {
         match &self {
-            Node::File(file) => file.deref(),
-            Node::Dir(dir) => dir.deref(),
+            NodeBody::Regular(file) => file.deref(),
+            NodeBody::Special(node, _) => node.as_ref(),
+            NodeBody::Directory(dir) => dir.deref(),
+            NodeBody::Symlink(link) => link.as_ref(),
         }
     }
 }
 
-impl fmt::Debug for Node {
+impl fmt::Debug for NodeBody {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Node::File(file) => write!(f, "FileNode({})", file.inode()),
-            Node::Dir(dir) => write!(f, "DirNode({})", dir.inode()),
+            NodeBody::Regular(file) => write!(f, "FileNode({})", file.inode()),
+            NodeBody::Special(node, kind) => write!(f, "{kind:?}({})", node.inode()),
+            NodeBody::Directory(dir) => write!(f, "DirNode({})", dir.inode()),
+            NodeBody::Symlink(link) => write!(f, "Symlink({})", link.inode()),
         }
     }
 }
@@ -227,8 +284,7 @@ impl TypeMap {
 }
 
 struct Inner {
-    node: Node,
-    node_type: NodeType,
+    node: NodeBody,
     reference: Reference,
     user_data: RawSpinLock<TypeMap>,
 }
@@ -237,7 +293,7 @@ impl fmt::Debug for Inner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Inner")
             .field("node", &self.node)
-            .field("node_type", &self.node_type)
+            .field("node_type", &self.node.node_type())
             .field("reference", &self.reference)
             .finish()
     }
@@ -252,15 +308,6 @@ pub struct WeakDirEntry(Weak<Inner>);
 impl WeakDirEntry {
     pub fn upgrade(&self) -> Option<DirEntry> {
         self.0.upgrade().map(DirEntry)
-    }
-}
-
-impl From<Node> for Arc<dyn NodeOps> {
-    fn from(node: Node) -> Self {
-        match node {
-            Node::File(file) => file.into(),
-            Node::Dir(dir) => dir.into(),
-        }
     }
 }
 
@@ -283,19 +330,35 @@ impl DirEntry {
 }
 
 impl DirEntry {
-    pub fn new_file(node: FileNode, node_type: NodeType, reference: Reference) -> Self {
+    pub fn new_file(node: FileNode, reference: Reference) -> Self {
+        Self::new_leaf(NodeBody::Regular(node), reference)
+    }
+
+    /// Creates an inode with FIFO, socket, or device open semantics.
+    pub fn new_special(
+        node: Arc<dyn NodeOps>,
+        kind: SpecialNodeKind,
+        reference: Reference,
+    ) -> Self {
+        Self::new_leaf(NodeBody::Special(node, kind), reference)
+    }
+
+    fn new_leaf(node: NodeBody, reference: Reference) -> Self {
         Self(Arc::new(Inner {
-            node: Node::File(node),
-            node_type,
+            node,
             reference,
             user_data: RawSpinLock::new(TypeMap::default()),
         }))
     }
 
+    /// Creates a symbolic-link entry with its dedicated target capability.
+    pub fn new_symlink(node: Arc<dyn SymlinkOps>, reference: Reference) -> Self {
+        Self::new_leaf(NodeBody::Symlink(node), reference)
+    }
+
     pub fn new_dir(node_fn: impl FnOnce(WeakDirEntry) -> DirNode, reference: Reference) -> Self {
         Self(Arc::new_cyclic(|this| Inner {
-            node: Node::Dir(node_fn(WeakDirEntry(this.clone()))),
-            node_type: NodeType::Directory,
+            node: NodeBody::Directory(node_fn(WeakDirEntry(this.clone()))),
             reference,
             user_data: RawSpinLock::new(TypeMap::default()),
         }))
@@ -303,7 +366,7 @@ impl DirEntry {
 
     pub fn metadata(&self) -> VfsResult<Metadata> {
         self.0.node.metadata().map(|mut metadata| {
-            metadata.node_type = self.0.node_type;
+            metadata.node_type = self.0.node.node_type();
             metadata
         })
     }
@@ -326,7 +389,7 @@ impl DirEntry {
     }
 
     pub fn node_type(&self) -> NodeType {
-        self.0.node_type
+        self.0.node.node_type()
     }
 
     pub fn parent(&self) -> Option<Self> {
@@ -378,23 +441,32 @@ impl DirEntry {
     }
 
     pub fn is_file(&self) -> bool {
-        matches!(self.0.node, Node::File(_))
+        matches!(self.0.node, NodeBody::Regular(_) | NodeBody::Special(..))
     }
 
     pub fn is_dir(&self) -> bool {
-        matches!(self.0.node, Node::Dir(_))
+        matches!(self.0.node, NodeBody::Directory(_))
     }
 
     pub fn as_file(&self) -> VfsResult<&FileNode> {
         match &self.0.node {
-            Node::File(file) => Ok(file),
-            _ => Err(VfsError::IsADirectory),
+            NodeBody::Regular(file) => Ok(file),
+            NodeBody::Directory(_) => Err(VfsError::IsADirectory),
+            NodeBody::Special(..) | NodeBody::Symlink(_) => Err(VfsError::InvalidInput),
+        }
+    }
+
+    /// Returns the special kind independently of backend metadata.
+    pub fn special_kind(&self) -> Option<SpecialNodeKind> {
+        match self.0.node {
+            NodeBody::Special(_, kind) => Some(kind),
+            _ => None,
         }
     }
 
     pub fn as_dir(&self) -> VfsResult<&DirNode> {
         match &self.0.node {
-            Node::Dir(dir) => Ok(dir),
+            NodeBody::Directory(dir) => Ok(dir),
             _ => Err(VfsError::NotADirectory),
         }
     }
@@ -407,21 +479,16 @@ impl DirEntry {
         Arc::as_ptr(&self.0) as usize
     }
 
-    pub fn read_link(&self) -> VfsResult<String> {
-        if self.node_type() != NodeType::Symlink {
-            return Err(VfsError::InvalidData);
+    /// Returns the target capability of a symbolic link.
+    pub fn as_symlink(&self) -> VfsResult<&Arc<dyn SymlinkOps>> {
+        match &self.0.node {
+            NodeBody::Symlink(link) => Ok(link),
+            _ => Err(VfsError::InvalidData),
         }
-        let file = self.as_file()?;
-        let mut buf = vec![0; file.len()? as usize];
-        file.read_at(&mut buf, 0)?;
-        String::from_utf8(buf).map_err(|_| VfsError::InvalidData)
     }
 
-    pub fn ioctl(&self, cmd: u32, arg: usize) -> VfsResult<usize> {
-        match &self.0.node {
-            Node::File(file) => file.ioctl(cmd, arg),
-            Node::Dir(_) => Err(VfsError::NotATty),
-        }
+    pub fn read_link(&self) -> VfsResult<String> {
+        self.as_symlink()?.read_link()
     }
 
     pub fn user_data(&self) -> RawSpinLockGuard<'_, TypeMap> {
@@ -461,36 +528,5 @@ impl DirEntry {
             .xattr_ops()
             .ok_or(VfsError::OperationNotSupported)?
             .remove_xattr(name)
-    }
-}
-
-impl Pollable for DirEntry {
-    fn poll(&self) -> IoEvents {
-        match &self.0.node {
-            Node::File(file) => file.poll(),
-            Node::Dir(_dir) => IoEvents::IN | IoEvents::OUT,
-        }
-    }
-
-    unsafe fn register_shared(
-        &self,
-        sink: &mut dyn axpoll::SharedRegistrationSink,
-        events: IoEvents,
-    ) {
-        match &self.0.node {
-            Node::File(file) => unsafe { file.register_shared(sink, events) },
-            Node::Dir(_) => {}
-        }
-    }
-
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn axpoll::ExclusiveRegistrationSink,
-        events: IoEvents,
-    ) {
-        match &self.0.node {
-            Node::File(file) => unsafe { file.register_exclusive(sink, events) },
-            Node::Dir(_) => {}
-        }
     }
 }

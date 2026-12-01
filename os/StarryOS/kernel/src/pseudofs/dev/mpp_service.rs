@@ -13,15 +13,15 @@
 //! hardware run.
 
 use alloc::{sync::Arc, vec::Vec};
-use core::{any::Any, ffi::c_int, mem::size_of};
+use core::{ffi::c_int, mem::size_of};
 
 use ax_driver::jpeg::{self, ResolvedDmaBuf, mpp, registers};
 use axfs_ng_vfs::{DeviceId, VfsError, VfsResult};
 
 use crate::{
+    device::DeviceDriver,
     file::dmabuf::resolve_contiguous_dmabuf,
     mm::{UserConstPtr, UserPtr},
-    pseudofs::DeviceOps,
     sync::Mutex,
 };
 
@@ -61,17 +61,13 @@ impl Default for MppService {
     }
 }
 
-impl DeviceOps for MppService {
+impl DeviceDriver for MppService {
     fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
         Ok(0)
     }
 
     fn write_at(&self, buf: &[u8], _offset: u64) -> VfsResult<usize> {
         Ok(buf.len())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 
     fn ioctl(&self, current: &crate::task::UserTaskRef, cmd: u32, arg: usize) -> VfsResult<usize> {

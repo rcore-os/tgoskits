@@ -1,8 +1,9 @@
-use alloc::sync::Arc;
+use alloc::{borrow::Cow, sync::Arc};
+use core::{convert::Infallible, ops::ControlFlow};
 
 use axfs_ng_vfs::{
-    Location, MutationCredentials, NodeFlags, NodePermission, NodeType, VfsError, VfsResult,
-    path::Path,
+    AccessPolicy, AllowAllPolicy, Location, MountFlags, NodeFlags, NodePermission, NodeType,
+    OpenCreateKind, VfsError, VfsResult, path::Path,
 };
 
 use super::{
@@ -82,7 +83,7 @@ pub struct OpenOptions {
     direct: bool,
     user: Option<(u32, u32)>,
     path: bool,
-    node_type: NodeType,
+    create_kind: OpenCreateKind,
     // system-specific
     mode: u32,
 }
@@ -103,7 +104,7 @@ impl OpenOptions {
             direct: false,
             user: None,
             path: false,
-            node_type: NodeType::RegularFile,
+            create_kind: OpenCreateKind::Regular,
             // system-specific
             mode: 0o666,
         }
@@ -158,8 +159,7 @@ impl OpenOptions {
         self
     }
 
-    /// Sets the option to open the file with direct I/O.\
-    #[cfg(feature = "vfs")]
+    /// Sets the option to open the file with direct I/O.
     pub fn direct(&mut self, direct: bool) -> &mut Self {
         self.direct = direct;
         self
@@ -183,8 +183,8 @@ impl OpenOptions {
     ///
     /// This will only be used if the file is created.
     #[cfg(feature = "vfs")]
-    pub fn node_type(&mut self, node_type: NodeType) -> &mut Self {
-        self.node_type = node_type;
+    pub fn create_kind(&mut self, kind: OpenCreateKind) -> &mut Self {
+        self.create_kind = kind;
         self
     }
 
@@ -198,7 +198,7 @@ impl OpenOptions {
     fn _open(
         &self,
         loc: Location,
-        credentials: &MutationCredentials<'_>,
+        credentials: &dyn AccessPolicy,
         newly_created: bool,
     ) -> VfsResult<OpenResult> {
         let flags = self.to_flags()?;
@@ -212,7 +212,21 @@ impl OpenOptions {
             return Err(VfsError::IsADirectory);
         }
 
-        if loc.is_readonly()
+        let node_type = loc.node_type();
+        let device = node_type.is_device();
+        if device
+            && !self.path
+            && loc
+                .mountpoint()
+                .mount_options()
+                .flags
+                .contains(MountFlags::NO_DEV)
+        {
+            return Err(VfsError::PermissionDenied);
+        }
+
+        if !device
+            && loc.is_readonly()
             && (flags.intersects(FileFlags::WRITE | FileFlags::APPEND) || self.truncate)
         {
             return Err(VfsError::ReadOnlyFilesystem);
@@ -232,7 +246,7 @@ impl OpenOptions {
         //       path is internal kernel use, not user open(2).
         // Fixes bug-open-unix-socket-no-enxio.
         if !self.path
-            && self.node_type != NodeType::Socket
+            && !matches!(self.create_kind, OpenCreateKind::Socket)
             && loc.metadata()?.node_type == NodeType::Socket
         {
             return Err(VfsError::NoSuchDeviceOrAddress);
@@ -264,21 +278,18 @@ impl OpenOptions {
                 None
             };
             // TODO(mivik): is this correct?
-            let non_cacheable_type = matches!(
-                loc.metadata()?.node_type,
-                NodeType::CharacterDevice | NodeType::Fifo | NodeType::Socket
-            );
-
-            let direct = non_cacheable_type
-                || self.path
-                || self.direct
-                || loc.flags().contains(NodeFlags::NON_CACHEABLE);
-            let backend = if !direct || loc.flags().contains(NodeFlags::ALWAYS_CACHE) {
+            let regular = node_type == NodeType::RegularFile;
+            let node_flags = loc.flags();
+            let cache = regular
+                && !self.path
+                && (node_flags.contains(NodeFlags::ALWAYS_CACHE)
+                    || (!self.direct && !node_flags.contains(NodeFlags::NON_CACHEABLE)));
+            let backend = if cache {
                 FileBackend::new_cached(loc)?
             } else {
                 FileBackend::new_direct(loc)
             };
-            if self.truncate && !self.path {
+            if self.truncate && !self.path && node_type == NodeType::RegularFile {
                 backend.set_len(0)?;
             }
             let mut file = File::new(backend, flags);
@@ -290,17 +301,15 @@ impl OpenOptions {
     }
 
     /// Opens a file at the given [`Location`] using these options.
-    #[cfg(feature = "vfs")]
     pub fn open_loc(&self, loc: Location) -> VfsResult<OpenResult> {
-        self.open_loc_with_credentials(loc, &MutationCredentials::root())
+        self.open_loc_with_credentials(loc, &AllowAllPolicy)
     }
 
     /// Opens an already-resolved location using the supplied DAC credentials.
-    #[cfg(feature = "vfs")]
     pub fn open_loc_with_credentials(
         &self,
         loc: Location,
-        credentials: &MutationCredentials<'_>,
+        credentials: &dyn AccessPolicy,
     ) -> VfsResult<OpenResult> {
         if !self.is_valid() {
             return Err(VfsError::InvalidInput);
@@ -310,7 +319,7 @@ impl OpenOptions {
 
     /// Opens a file at the given path relative to the provided [`FsContext`].
     pub fn open(&self, context: &FsContext, path: impl AsRef<Path>) -> VfsResult<OpenResult> {
-        self.open_with_credentials(context, path, &MutationCredentials::root())
+        self.open_with_credentials(context, path, &AllowAllPolicy)
     }
 
     /// Opens a file while authorizing any file creation against its parent.
@@ -318,152 +327,100 @@ impl OpenOptions {
         &self,
         context: &FsContext,
         path: impl AsRef<Path>,
-        credentials: &MutationCredentials<'_>,
+        credentials: &dyn AccessPolicy,
     ) -> VfsResult<OpenResult> {
+        match self
+            .open_with_link_resolver(context, path, credentials, |_| Ok(None::<Infallible>))?
+        {
+            ControlFlow::Continue(opened) => Ok(opened),
+            ControlFlow::Break(unreachable) => match unreachable {},
+        }
+    }
+
+    /// Lets the caller resolve a terminal link to a typed open target.
+    /// Search and creation checks have already run when the resolver is called.
+    pub fn open_with_link_resolver<T>(
+        &self,
+        context: &FsContext,
+        path: impl AsRef<Path>,
+        credentials: &dyn AccessPolicy,
+        mut resolve: impl FnMut(&Location) -> VfsResult<Option<T>>,
+    ) -> VfsResult<ControlFlow<T, OpenResult>> {
         if !self.is_valid() {
             return Err(VfsError::InvalidInput);
         }
 
-        // Empty pathname → NotFound. man "ENOENT — O_CREAT is not set and
-        // the named file does not exist." resolve_parent("") would otherwise
-        // return cwd itself which lets open() succeed — wrong per POSIX.
-        // openat() does not accept AT_EMPTY_PATH; only specific *at calls do.
-        // Fixes bug-openat-empty-path-no-enoent.
-        if path.as_ref().as_str().is_empty() {
-            return Err(VfsError::NotFound);
-        }
+        let mut context = Cow::Borrowed(context);
+        let mut path = Cow::Borrowed(path.as_ref());
+        let mut followed = 0;
+        let mut must_be_dir = false;
+        loop {
+            must_be_dir |= path.has_trailing_slash() || FsContext::ends_in_dot(&path);
+            let boundary = context.permission_boundary();
+            let (parent, name, searched) =
+                context.resolve_open_parent(&path, &mut followed, |directory| {
+                    context.check_search_path(directory, boundary, credentials)
+                })?;
+            context.check_search_trace(&searched, boundary, credentials)?;
 
-        // Trailing-slash check: man — paths with trailing '/' must refer to
-        // a directory. Components::parse_forward strips the empty trailing
-        // component, so we use Path::has_trailing_slash() to recover the
-        // signal. Captured early; the post-resolution check below enforces
-        // it. Fixes bug-open-trailing-slash.
-        let must_be_dir = path.as_ref().has_trailing_slash();
-
-        let (loc, newly_created) =
-            match context.resolve_parent_with_search_checked(path.as_ref(), |directory| {
-                context.check_search_path(directory, context.permission_boundary(), credentials)
-            }) {
-                Ok((parent, name, searched)) => {
-                    context.check_search_trace(
-                        &searched,
-                        context.permission_boundary(),
-                        credentials,
-                    )?;
-                    // If the path ends with '/', Linux never creates regular
-                    // files via O_CREAT here — the path explicitly requests a
-                    // directory, and open() cannot create directories. Suppress
-                    // create flags BEFORE open_file to avoid creating an inode
-                    // that the post-check would then reject (codex P1: original
-                    // ordering left a stale file on disk for failing calls).
-                    let existing = match parent.lookup_no_follow(&name) {
-                        Ok(_) => true,
-                        Err(VfsError::NotFound) => false,
-                        Err(error) => return Err(error),
-                    };
-                    // A trailing slash prevents creation of a missing regular
-                    // file, but an existing directory must still see the
-                    // original O_CREAT flag so _open() returns EISDIR.
-                    let effective_create = self.create && (!must_be_dir || existing);
-                    let effective_create_new = self.create_new && (!must_be_dir || existing);
-                    if (effective_create || effective_create_new) && !existing {
-                        context.check_mutation_parent_with_search(
-                            &parent,
-                            &searched,
-                            credentials,
-                        )?;
-                    }
-                    let (mut loc, newly_created) = parent.open_file_with_status(
-                        &name,
-                        &axfs_ng_vfs::OpenOptions {
-                            create: effective_create,
-                            create_new: effective_create_new,
-                            node_type: self.node_type,
-                            permission: NodePermission::from_bits_truncate(self.mode as _),
-                            user: self.user,
-                        },
-                    )?;
-                    if !self.no_follow {
-                        // Save the symlink-target path before resolving, so we can
-                        // recurse into create-at-target if the target is dangling.
-                        let was_symlink = loc.node_type() == NodeType::Symlink;
-                        let symlink_target = if was_symlink && self.create {
-                            loc.read_link().ok()
-                        } else {
-                            None
-                        };
-                        let parent_for_resolve = parent.clone();
-                        match context
-                            .with_current_dir(parent_for_resolve)?
-                            .try_resolve_symlink_checked(loc, &mut 0, |directory| {
-                                context.check_search_path(
-                                    directory,
-                                    context.permission_boundary(),
-                                    credentials,
-                                )
-                            }) {
-                            Ok(resolved) => loc = resolved,
-                            Err(VfsError::NotFound) if self.create && symlink_target.is_some() => {
-                                // O_CREAT on a dangling symlink: man — Linux follows
-                                // the symlink and creates the target file (provided
-                                // its parent directory exists). Recurse with the
-                                // symlink target as the new path.
-                                // Fixes bug-open-creat-dangling-no-create.
-                                let target = symlink_target.unwrap();
-                                return self.open_with_credentials(
-                                    &context.with_current_dir(parent)?,
-                                    &target,
-                                    credentials,
-                                );
-                            }
-                            Err(e) => return Err(e),
-                        }
-                    } else if loc.node_type() == NodeType::Symlink && !self.path {
-                        // O_NOFOLLOW + basename is a symlink + not O_PATH:
-                        // man "If the trailing component (i.e., basename) of
-                        // pathname is a symbolic link, then the open fails,
-                        // with the error ELOOP."
-                        //
-                        // Precedence: a trailing slash on the original path
-                        // forces the resolved entry to be a directory; a
-                        // symlink itself is not a directory, so ENOTDIR
-                        // takes priority over ELOOP (Linux behavior verified
-                        // via host gcc: `open("/tmp/sym/", O_NOFOLLOW)` →
-                        // ENOTDIR, not ELOOP). Without this check, starry
-                        // returns ELOOP and diverges from Linux.
-                        if must_be_dir {
-                            return Err(VfsError::NotADirectory);
-                        }
-                        // Fixes bug-open-nofollow-sym.
-                        return Err(VfsError::FilesystemLoop);
-                    }
-                    (loc, newly_created)
+            let Some(name) = name else {
+                if self.create_new {
+                    return Err(VfsError::AlreadyExists);
                 }
-                Err(VfsError::InvalidInput) => {
-                    // `resolve_parent()` has no parent to return for either `/` or
-                    // a relative `.` whose current directory is a detached mount
-                    // root. Resolve the path itself so openat(dirfd, ".") keeps
-                    // the supplied directory instead of falling back to `/`.
-                    (context.resolve(path.as_ref())?, false)
-                }
-                Err(err) => return Err(err),
+                return self
+                    ._open(parent, credentials, false)
+                    .map(ControlFlow::Continue);
             };
 
-        // Trailing-slash post-check: if the original pathname ended with '/'
-        // (other than the root itself), the resolved location MUST be a
-        // directory; otherwise return NotADirectory.
-        if must_be_dir && !loc.is_dir() {
-            return Err(VfsError::NotADirectory);
+            let existing = match parent.lookup_no_follow(name) {
+                Ok(_) => true,
+                Err(VfsError::NotFound) => false,
+                Err(error) => return Err(error),
+            };
+            // A path that requires a directory cannot create a regular inode.
+            let create = self.create && (!must_be_dir || existing);
+            let create_new = self.create_new && (!must_be_dir || existing);
+            if (create || create_new) && !existing {
+                context.check_mutation_parent_with_search(&parent, &searched, credentials)?;
+            }
+            let (location, newly_created) = parent.open_file_with_status(
+                name,
+                &axfs_ng_vfs::OpenOptions {
+                    create,
+                    create_new,
+                    create_kind: self.create_kind,
+                    permission: NodePermission::from_bits_truncate(self.mode as _),
+                    user: self.user,
+                },
+            )?;
+            if location.node_type() == NodeType::Symlink {
+                if !self.no_follow || must_be_dir {
+                    if !must_be_dir && let Some(target) = resolve(&location)? {
+                        FsContext::charge_symlink(&mut followed)?;
+                        return Ok(ControlFlow::Break(target));
+                    }
+                    path = Cow::Owned(FsContext::read_symlink_target(&location, &mut followed)?);
+                    context = Cow::Owned(context.with_current_dir(parent)?);
+                    continue;
+                }
+                if !self.path {
+                    return Err(VfsError::FilesystemLoop);
+                }
+            }
+            if must_be_dir {
+                location.check_is_dir()?;
+            }
+            return self
+                ._open(location, credentials, newly_created)
+                .map(ControlFlow::Continue);
         }
-
-        self._open(loc, credentials, newly_created)
     }
 
     fn check_open_access(
         &self,
         location: &Location,
         flags: &FileFlags,
-        credentials: &MutationCredentials<'_>,
+        credentials: &dyn AccessPolicy,
     ) -> VfsResult<()> {
         // O_PATH obtains a handle without opening the inode for I/O. Path
         // traversal has already checked search permission separately.
@@ -531,10 +488,9 @@ mod tests {
     use core::{any::Any, time::Duration};
 
     use axfs_ng_vfs::{
-        DeviceId, DirEntry, FileNode, FileNodeOps, Filesystem, FilesystemOps, Metadata,
-        MetadataUpdate, Mountpoint, NodeOps, NodePermission, NodeType, Reference, StatFs, VfsError,
+        DeviceId, DirEntry, FileNode, Filesystem, FilesystemOps, Metadata, MetadataUpdate,
+        Mountpoint, NodeOps, NodePermission, NodeType, Reference, RegularFileOps, StatFs, VfsError,
     };
-    use axpoll::{IoEvents, Pollable};
 
     use super::*;
 
@@ -587,20 +543,7 @@ mod tests {
         }
     }
 
-    impl Pollable for TestFile {
-        fn poll(&self) -> IoEvents {
-            IoEvents::IN | IoEvents::OUT
-        }
-
-        unsafe fn register_shared(
-            &self,
-            _sink: &mut dyn axpoll::SharedRegistrationSink,
-            _events: IoEvents,
-        ) {
-        }
-    }
-
-    impl FileNodeOps for TestFile {
+    impl RegularFileOps for TestFile {
         fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
             Ok(0)
         }
@@ -640,24 +583,54 @@ mod tests {
     fn test_entry(metadata: Metadata) -> DirEntry {
         DirEntry::new_file(
             FileNode::new(Arc::new(TestFile { metadata })),
-            NodeType::RegularFile,
             Reference::root(),
         )
     }
 
     fn test_location(metadata: Metadata) -> Location {
-        let filesystem = Filesystem::new(Arc::new(TestFilesystem));
+        let filesystem = Filesystem::new(crate::filesystem_domain(), Arc::new(TestFilesystem));
         Location::new(Mountpoint::new_root(&filesystem), test_entry(metadata))
     }
 
-    fn credentials(fsuid: u32, fsgid: u32, supplementary_gids: &[u32]) -> MutationCredentials<'_> {
-        MutationCredentials {
+    struct TestPolicy<'a> {
+        fsuid: u32,
+        fsgid: u32,
+        supplementary_gids: &'a [u32],
+    }
+
+    impl AccessPolicy for TestPolicy<'_> {
+        fn check_access(&self, node: &Location, required: NodePermission) -> VfsResult<()> {
+            let metadata = node.metadata()?;
+            let shift = if self.fsuid == metadata.uid {
+                6
+            } else if self.fsgid == metadata.gid || self.supplementary_gids.contains(&metadata.gid)
+            {
+                3
+            } else {
+                0
+            };
+            if NodePermission::from_bits_truncate(metadata.mode.bits() >> shift).contains(required)
+            {
+                Ok(())
+            } else {
+                Err(VfsError::PermissionDenied)
+            }
+        }
+
+        fn check_sticky_delete(&self, parent: &Location, node: &Location) -> VfsResult<()> {
+            AllowAllPolicy.check_sticky_delete(parent, node)
+        }
+
+        fn check_hard_link(&self, node: &Location) -> VfsResult<()> {
+            AllowAllPolicy.check_hard_link(node)
+        }
+    }
+
+    fn credentials(fsuid: u32, fsgid: u32, supplementary_gids: &[u32]) -> TestPolicy<'_> {
+        TestPolicy {
             fsuid,
             fsgid,
             supplementary_gids,
-            cap_dac_override: false,
-            cap_dac_read_search: false,
-            cap_fowner: false,
         }
     }
 

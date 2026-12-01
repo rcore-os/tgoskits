@@ -9,7 +9,7 @@ use linux_raw_sys::general::{
     B1500000, B2000000, B2500000, B3000000, B3500000, B4000000, BOTHER, CBAUD, CMSPAR, CREAD, CS5,
     CS6, CS7, CS8, CSIZE, CSTOPB, ECHO, ECHOCTL, ECHOE, ECHOK, ECHOKE, ICANON, ICRNL, IEXTEN, ISIG,
     IXON, ONLCR, OPOST, PARENB, PARODD, VDISCARD, VEOF, VEOL, VEOL2, VERASE, VINTR, VKILL, VLNEXT,
-    VQUIT, VREPRINT, VSUSP, VWERASE, speed_t, tcflag_t,
+    VMIN, VQUIT, VREPRINT, VSTART, VSTOP, VSUSP, VWERASE, speed_t, tcflag_t,
 };
 use starry_signal::Signo;
 
@@ -60,6 +60,9 @@ impl Default for Termios {
             (VLNEXT, ctl(b'V')),
             (VEOL2, b'\0'),
             (VSUSP, ctl(b'Z')),
+            (VSTART, ctl(b'Q')),
+            (VSTOP, ctl(b'S')),
+            (VMIN, 1),
         ] {
             result.c_cc[i as usize] = ch;
         }

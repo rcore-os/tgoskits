@@ -6,7 +6,6 @@ use alloc::{
 };
 use core::ops::Bound::{Excluded, Unbounded};
 
-use axfs_ng_vfs::MountUseGuard;
 use linux_raw_sys::general::{O_ACCMODE, O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY};
 
 use super::{Pipe, PipeAccess, PipeState, Shared};
@@ -54,7 +53,6 @@ static FIFOS: Mutex<FifoRegistry> = Mutex::new(FifoRegistry {
 
 pub(super) struct NamedFile {
     pub(super) file: Arc<File>,
-    _mount_use: MountUseGuard,
     // Linux suppresses HUP on a nonblocking reader until a writer has opened.
     pub(super) initial_writer_generation: Option<u64>,
 }
@@ -77,9 +75,8 @@ impl Pipe {
             _ => return Err(StarryError::InvalidInput),
         };
         let nonblocking = flags & O_NONBLOCK != 0;
-        let mount_use = file.location().mountpoint().acquire_use()?;
         let key = InodeKey::for_location(file.location());
-        let file = Arc::new(File::new(file, flags));
+        let file = Arc::new(File::new(file, flags)?);
         let shared = {
             let mut registry = FIFOS.lock();
             registry.prune_stale();
@@ -120,7 +117,6 @@ impl Pipe {
             non_blocking: core::sync::atomic::AtomicBool::new(nonblocking),
             named: Some(NamedFile {
                 file,
-                _mount_use: mount_use,
                 initial_writer_generation,
             }),
         };

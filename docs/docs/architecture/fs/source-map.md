@@ -35,7 +35,7 @@ sidebar_label: "源码结构"
 
 | 源码 | 负责的事实 | 主要入口 |
 | --- | --- | --- |
-| `fs/ax-fs-ng/src/lib.rs` | facade、文件系统初始化、实例登记与 shutdown | `FilesystemKind`、`shutdown_filesystems()` |
+| `fs/ax-fs-ng/src/lib.rs` | facade、文件系统初始化、实例登记与 shutdown | `BlockFilesystemType`、`shutdown_filesystems()` |
 | `fs/ax-fs-ng/src/fs_core/context.rs` | task 文件系统上下文、路径解析、namespace 和目录 API | `FsContext`、`MountNamespace`、`FS_CONTEXT` |
 | `fs/ax-fs-ng/src/file/open.rs` | open flags 校验、create/no-follow/direct/path 选择 | `OpenOptions`、`OpenResult` |
 | `fs/ax-fs-ng/src/file/handle.rs` | 打开文件对象、游标、访问检查、`ax-io` 适配 | `File`、`FileBackend`、`FileFlags` |

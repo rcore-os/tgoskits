@@ -35,14 +35,18 @@ impl MembershipSnapshot {
             next = node.parent();
             lineage.push(node);
         }
-        Self { lineage: lineage.into() }
+        Self {
+            lineage: lineage.into(),
+        }
     }
 
     pub(crate) fn proc_line(&self, root: &Arc<CgroupNode>) -> String {
         let group = &self.lineage[0];
         let path = relative_path(root, group);
         let removed = self.lineage.get(1).is_some_and(|parent| {
-            !parent.lookup_child(group.name()).is_ok_and(|entry| Arc::ptr_eq(&entry, group))
+            !parent
+                .lookup_child(group.name())
+                .is_ok_and(|entry| Arc::ptr_eq(&entry, group))
         });
         let suffix = if removed { " (deleted)" } else { "" };
         alloc::format!("0::{path}{suffix}\n")

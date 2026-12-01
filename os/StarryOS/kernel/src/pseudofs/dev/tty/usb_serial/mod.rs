@@ -104,6 +104,7 @@ fn new_usb_serial_tty(index: usize) -> Arc<UsbSerialTtyDriver> {
     *terminal.termios.lock() = Arc::new(Termios2::default_b115200());
     Tty::new(
         terminal,
+        super::TtyOrigin::Hardware,
         TtyConfig {
             reader: UsbSerialReader {
                 backend: backend.clone(),

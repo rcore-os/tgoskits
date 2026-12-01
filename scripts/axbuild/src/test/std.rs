@@ -90,22 +90,29 @@ const AX_BLOCK_FEATURE_PROFILES: &[PackageFeatureProfile] = &[
     },
 ];
 
+const AXFS_BACKEND_FEATURE_PROFILES: &[PackageFeatureProfile] = &[
+    PackageFeatureProfile {
+        name: "host-test+vfs",
+        no_default_features: false,
+        features: &["host-test", "vfs"],
+    },
+    PackageFeatureProfile {
+        name: "host-test",
+        no_default_features: false,
+        features: &["host-test"],
+    },
+];
+
 const AX_FS_NG_FEATURE_PROFILES: &[PackageFeatureProfile] = &[
     PackageFeatureProfile {
-        name: "host-test+vfs+fat+ext4",
+        name: "host-test+vfs+native-block",
         no_default_features: false,
-        features: &["host-test", "vfs", "fat", "ext4"],
-    },
-    // FAT write protection must not depend on ext4 enabling write-zeroes.
-    PackageFeatureProfile {
-        name: "host-test+vfs+fat",
-        no_default_features: false,
-        features: &["host-test", "vfs", "fat"],
+        features: &["host-test", "vfs", "native-block"],
     },
     PackageFeatureProfile {
-        name: "host-test+ext4",
+        name: "host-test+native-block",
         no_default_features: false,
-        features: &["host-test", "ext4"],
+        features: &["host-test", "native-block"],
     },
     PackageFeatureProfile {
         name: "host-test",
@@ -416,6 +423,7 @@ fn package_feature_profiles(package: &str) -> Option<&'static [PackageFeaturePro
         | "buddy-slab-allocator" => Some(HOST_TEST_FEATURE_PROFILES),
         "axvm" => Some(AXVM_FEATURE_PROFILES),
         "ax-fs-ng" => Some(AX_FS_NG_FEATURE_PROFILES),
+        "axfs-backends" => Some(AXFS_BACKEND_FEATURE_PROFILES),
         "ax-block" => Some(AX_BLOCK_FEATURE_PROFILES),
         "ax-io" | "axbacktrace" => Some(ALLOC_FEATURE_PROFILES),
         "ax-hal" => Some(AX_HAL_FEATURE_PROFILES),

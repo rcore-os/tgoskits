@@ -12,11 +12,44 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/ioctl.h>
+#include <sys/syscall.h>
+#include <termios.h>
 #include <unistd.h>
 
 #define PASS(msg)  printf("PTY_PASS: %s\n", msg)
 #define FAIL(msg)  printf("PTY_FAIL: %s (errno=%d: %s)\n", msg, errno, strerror(errno))
 #define DIAG(msg)  printf("PTY_DIAG: %s\n", msg)
+
+static int check_initial_termios(int slave)
+{
+    struct termios initial;
+    if (tcgetattr(slave, &initial) != 0) {
+        FAIL("read initial PTY settings");
+        return 1;
+    }
+    if (initial.c_cc[VSTART] != 0x11 || initial.c_cc[VSTOP] != 0x13 ||
+        initial.c_cc[VMIN] != 1 || initial.c_cc[VTIME] != 0) {
+        printf("PTY_FAIL: initial VSTART=%u VSTOP=%u VMIN=%u VTIME=%u\n",
+               initial.c_cc[VSTART], initial.c_cc[VSTOP],
+               initial.c_cc[VMIN], initial.c_cc[VTIME]);
+        return 1;
+    }
+    initial.c_lflag &= ~ICANON;
+    if (tcsetattr(slave, TCSANOW, &initial) != 0 ||
+        fcntl(slave, F_SETFL, O_NONBLOCK) != 0) {
+        FAIL("use default VMIN after leaving canonical mode");
+        return 1;
+    }
+    char byte;
+    errno = 0;
+    if (syscall(SYS_read, slave, &byte, 1) != -1 || errno != EAGAIN) {
+        FAIL("default VMIN waits for input rather than returning EOF");
+        return 1;
+    }
+    PASS("initial flow characters and raw-mode minimum match Linux");
+    return 0;
+}
 
 int main(void)
 {
@@ -100,8 +133,10 @@ int main(void)
         PASS("stat /dev/pts/ exists");
     }
 
+    int settings_failed = check_initial_termios(slave);
     close(slave);
     close(master);
+    if (settings_failed) return 1;
     printf("PTY_ALL_PASSED\n");
     return 0;
 }

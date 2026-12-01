@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -274,6 +275,36 @@ static void expect_clone_into_cgroup(const char *path, const char *msg)
           msg);
 }
 
+struct cgroup_file_handle {
+    unsigned int length;
+    int type;
+    uint64_t id;
+};
+
+static void check_cgroup_handle(const char *path)
+{
+    struct cgroup_file_handle named = {.length = sizeof(named.id)};
+    int mount_id;
+    long ret = syscall(SYS_name_to_handle_at, AT_FDCWD, path, &named, &mount_id, 0);
+    CHECK(ret == 0 && named.length == sizeof(named.id) && named.type == 0xfe && named.id != 0,
+          "cgroup supplies its stable kernfs ID in an eight-byte handle");
+    if (ret != 0) {
+        return;
+    }
+
+    int fd = open(path, O_PATH | O_DIRECTORY);
+    CHECK(fd >= 0, "open cgroup for AT_EMPTY_PATH lookup");
+    if (fd >= 0) {
+        struct cgroup_file_handle empty = {.length = sizeof(empty.id)};
+        int fd_mount_id;
+        ret = syscall(SYS_name_to_handle_at, fd, "", &empty, &fd_mount_id, AT_EMPTY_PATH);
+        CHECK(ret == 0 && empty.length == sizeof(empty.id) && empty.type == named.type &&
+              empty.id == named.id && fd_mount_id == mount_id,
+              "cgroup descriptor and path export the same handle");
+        close(fd);
+    }
+}
+
 int main(void)
 {
     TEST_START("cgroup-basic");
@@ -327,6 +358,7 @@ int main(void)
 
     expect_mkdir_ok(CGROUP2_PATH "/a", "mkdir child cgroup a succeeds");
     expect_path_exists(CGROUP2_PATH "/a", "child cgroup a exists");
+    check_cgroup_handle(CGROUP2_PATH "/a");
     expect_empty_file(CGROUP2_PATH "/a/cgroup.procs",
                       "child cgroup.procs is empty before migration exists");
     expect_empty_file(CGROUP2_PATH "/a/cgroup.controllers",

@@ -626,13 +626,14 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
     };
     let task_generation = ax_cgroup::ProcessId::new(task_identity.id().get())
         .expect("PID identity generation must be non-zero");
-    let (thread_exit, cgroup_exit, cgroup) = thr.proc_data.finish_thread_exit(task_generation, || {
-        process.exit_thread(
-            thr.tid_number(),
-            exit_code,
-            ProcessCpuTime::new(utime, stime),
-        )
-    });
+    let (thread_exit, cgroup_exit, cgroup) =
+        thr.proc_data.finish_thread_exit(task_generation, || {
+            process.exit_thread(
+                thr.tid_number(),
+                exit_code,
+                ProcessCpuTime::new(utime, stime),
+            )
+        });
     super::cgroup_exit_invariant::enforce(cgroup_exit);
     if let ThreadExit::Last(exit_owner) = thread_exit {
         debug_assert!(Arc::ptr_eq(exit_owner.process(), process));

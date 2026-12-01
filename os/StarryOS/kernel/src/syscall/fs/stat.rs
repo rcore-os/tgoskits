@@ -4,7 +4,7 @@ use core::{
 };
 
 use ax_fs_ng::vfs::current_fs_context;
-use axfs_ng_vfs::Location;
+use axfs_ng_vfs::{AtimePolicy, Location, MountFlags};
 use linux_raw_sys::general::{
     __kernel_fsid_t, AT_EACCESS, AT_EMPTY_PATH, AT_NO_AUTOMOUNT, AT_STATX_SYNC_TYPE,
     AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, CAP_DAC_READ_SEARCH, R_OK, S_IFBLK, S_IFCHR, S_IFDIR,
@@ -23,16 +23,16 @@ use crate::{
 const FILE_HANDLE_BYTES: usize = size_of::<u64>() * 2;
 
 const FILE_HANDLE_TYPE_DEV_INO: i32 = 1;
+// Linux kernfs exports the stable 64-bit directory ID as FILEID_KERNFS.
+const FILE_HANDLE_TYPE_KERNFS: i32 = 0xfe;
 
-const MS_NOSUID: u32 = 1 << 1;
+const ST_NOSUID: u32 = 1 << 1;
 
-const MS_NODEV: u32 = 1 << 2;
+const ST_NODEV: u32 = 1 << 2;
 
-const MS_NOEXEC: u32 = 1 << 3;
+const ST_NOEXEC: u32 = 1 << 3;
 
-const MS_NOATIME: u32 = 1 << 10;
-
-const MS_RELATIME: u32 = 1 << 21;
+const ST_NOATIME: u32 = 1 << 10;
 
 const ST_RDONLY: u32 = 1;
 
@@ -232,7 +232,11 @@ pub fn sys_faccessat2(
     if let ResolveAtResult::File(location) = &file {
         if mode & X_OK != 0
             && node_type == S_IFREG
-            && location.mountpoint().mount_flags() & MS_NOEXEC != 0
+            && location
+                .mountpoint()
+                .mount_options()
+                .flags
+                .contains(MountFlags::NO_EXEC)
         {
             return Err(StarryError::PermissionDenied);
         }
@@ -300,19 +304,29 @@ fn statfs(loc: &Location) -> StarryResult<statfs> {
     };
     result.f_namelen = stat.name_length as _;
     result.f_frsize = stat.fragment_size as _;
-    result.f_flags = (stat.mount_flags | statfs_mount_flags(loc)) as _;
+    result.f_flags = statfs_mount_flags(loc) as _;
     Ok(result)
 }
 
 fn statfs_mount_flags(loc: &Location) -> u32 {
-    let mountpoint = loc.mountpoint();
-    let mount_flags = mountpoint.mount_flags();
-    let mut statfs_flags = mount_flags & (MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_NOATIME);
-    if loc.is_readonly() {
-        statfs_flags |= ST_RDONLY;
+    let options = loc.mountpoint().mount_options();
+    let mut statfs_flags = 0;
+    for (flag, abi_bit) in [
+        (MountFlags::NO_SUID, ST_NOSUID),
+        (MountFlags::NO_DEV, ST_NODEV),
+        (MountFlags::NO_EXEC, ST_NOEXEC),
+    ] {
+        if options.flags.contains(flag) {
+            statfs_flags |= abi_bit;
+        }
     }
-    if mount_flags & MS_RELATIME != 0 {
-        statfs_flags |= ST_RELATIME;
+    statfs_flags |= match options.atime {
+        AtimePolicy::Never => ST_NOATIME,
+        AtimePolicy::Relative => ST_RELATIME,
+        AtimePolicy::Strict => 0,
+    };
+    if options.flags.contains(MountFlags::READ_ONLY) || loc.mountpoint().is_filesystem_readonly() {
+        statfs_flags |= ST_RDONLY;
     }
     statfs_flags
 }
@@ -567,27 +581,33 @@ pub fn sys_name_to_handle_at(
     let loc = resolve_at(dirfd, path.as_deref(), resolve_flags)?
         .into_file()
         .ok_or(StarryError::InvalidInput)?;
-    let stat = loc.metadata()?;
+    let mut bytes = [0u8; FILE_HANDLE_BYTES];
+    let (handle_type, bytes) =
+        if let Some(group) = crate::pseudofs::cgroup::node_from_location(&loc) {
+            bytes[..size_of::<u64>()].copy_from_slice(&group.id().to_ne_bytes());
+            (FILE_HANDLE_TYPE_KERNFS, &bytes[..size_of::<u64>()])
+        } else {
+            let stat = loc.metadata()?;
+            bytes[..size_of::<u64>()].copy_from_slice(&stat.device.to_ne_bytes());
+            bytes[size_of::<u64>()..].copy_from_slice(&stat.inode.to_ne_bytes());
+            (FILE_HANDLE_TYPE_DEV_INO, &bytes[..])
+        };
 
     let header_ptr = UserPtr::<FileHandleHeader>::from(handle);
     let mut header = header_ptr.read(current)?;
     let capacity = header.handle_bytes as usize;
-    header.handle_bytes = FILE_HANDLE_BYTES as u32;
-    handle.vm_write(current, header)?;
-    if capacity < FILE_HANDLE_BYTES {
+    header.handle_bytes = bytes.len() as u32;
+    if capacity < bytes.len() {
         header_ptr.write(current, header)?;
-        return Err(crate::StarryError::from(crate::Errno::EOVERFLOW));
+        return Err(Errno::EOVERFLOW.into());
     }
 
-    header.handle_type = FILE_HANDLE_TYPE_DEV_INO;
+    header.handle_type = handle_type;
     header_ptr.write(current, header)?;
-    let mut bytes = [0u8; FILE_HANDLE_BYTES];
-    bytes[..size_of::<u64>()].copy_from_slice(&stat.device.to_ne_bytes());
-    bytes[size_of::<u64>()..].copy_from_slice(&stat.inode.to_ne_bytes());
     let data_ptr = (handle as usize)
         .checked_add(size_of::<FileHandleHeader>())
         .ok_or(crate::StarryError::InvalidInput)? as *mut u8;
-    UserPtr::<u8>::from(data_ptr).write_slice(current, &bytes)?;
+    UserPtr::<u8>::from(data_ptr).write_slice(current, bytes)?;
 
     let resolved_mount_id = c_int::try_from(loc.mountpoint().mount_id())
         .map_err(|_| StarryError::from(Errno::EOVERFLOW))?;

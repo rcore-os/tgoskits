@@ -300,7 +300,11 @@ impl ProcessData {
         &self,
         task: ax_cgroup::ProcessId,
         transition: impl FnOnce() -> ThreadExit,
-    ) -> (ThreadExit, ax_cgroup::CgroupResult<()>, Option<crate::cgroup::MembershipSnapshot>) {
+    ) -> (
+        ThreadExit,
+        ax_cgroup::CgroupResult<()>,
+        Option<crate::cgroup::MembershipSnapshot>,
+    ) {
         self.cgroup.finish_thread_exit(task, transition)
     }
 
@@ -432,7 +436,8 @@ pub(crate) mod process_group_probe {
         ARMED.store(true, Ordering::Release);
         ProbeWindow {
             acquisitions: ACQUISITIONS.load(Ordering::Acquire),
-            acquisitions_with_irqs_disabled: ACQUISITIONS_WITH_IRQS_DISABLED.load(Ordering::Acquire),
+            acquisitions_with_irqs_disabled: ACQUISITIONS_WITH_IRQS_DISABLED
+                .load(Ordering::Acquire),
         }
     }
 

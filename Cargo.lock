@@ -1039,21 +1039,17 @@ dependencies = [
  "ax-runtime",
  "ax-sync",
  "axfs-ng-vfs",
+ "axfs-ramfs",
  "axpoll",
  "bitflags 2.13.2",
- "chrono",
  "dma-api",
- "hashbrown 0.16.1",
  "heapless",
  "irq-framework",
  "log",
  "lru 0.16.4",
  "miniz_oxide 0.9.1",
  "rdif-block",
- "rsext4",
  "scope-local",
- "slab",
- "starry-fatfs",
 ]
 
 [[package]]
@@ -1330,6 +1326,7 @@ dependencies = [
  "ax-sync",
  "ax-task",
  "axbacktrace",
+ "axfs-backends",
  "axfs-ng-vfs",
  "axklib",
  "axpanic",
@@ -1523,18 +1520,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "axfs-backends"
+version = "0.1.0"
+dependencies = [
+ "ax-block",
+ "ax-fs-ng",
+ "ax-runtime",
+ "ax-sync",
+ "axfs-ng-vfs",
+ "axfs-ramfs",
+ "chrono",
+ "log",
+ "rsext4",
+ "slab",
+ "starry-fatfs",
+]
+
+[[package]]
 name = "axfs-ng-vfs"
 version = "0.8.1"
 dependencies = [
- "ax-runtime",
+ "ax-crate-interface",
  "ax-sync",
- "axpoll",
  "bitflags 2.13.2",
  "hashbrown 0.16.1",
  "inherit-methods-macro",
- "log",
+ "slab",
  "smallvec",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "axfs-ramfs"
+version = "0.1.0"
+dependencies = [
+ "ax-sync",
+ "axfs-ng-vfs",
+ "hashbrown 0.16.1",
+ "log",
+ "slab",
 ]
 
 [[package]]
@@ -1753,6 +1777,7 @@ dependencies = [
  "ax-runtime",
  "ax-std",
  "axbuild",
+ "axfs-backends",
  "axfs-ng-vfs",
  "axtest",
  "axum",
@@ -8111,6 +8136,7 @@ dependencies = [
  "ax-sync",
  "ax-tracepoint",
  "axbacktrace",
+ "axfs-backends",
  "axfs-ng-vfs",
  "axhvc",
  "axklib",

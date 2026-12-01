@@ -1,5 +1,5 @@
 use alloc::sync::Arc;
-use core::{any::Any, time::Duration};
+use core::time::Duration;
 
 use ax_memory_addr::{PhysAddr, VirtAddr};
 use ax_runtime::hal::{mem::virt_to_phys, time::busy_wait};
@@ -23,8 +23,8 @@ use tock_registers::interfaces::Writeable;
 use super::cvi_jpu::CviJpu;
 use crate::{
     StarryError, StarryResult,
+    device::DeviceDriver,
     mm::{VmMutPtr, vm_write_slice},
-    pseudofs::DeviceOps,
     sync::Mutex,
 };
 
@@ -375,17 +375,13 @@ impl CviCamera {
     }
 }
 
-impl DeviceOps for CviCamera {
+impl DeviceDriver for CviCamera {
     fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
         Ok(0)
     }
 
     fn write_at(&self, buf: &[u8], _offset: u64) -> VfsResult<usize> {
         Ok(buf.len())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 
     fn flags(&self) -> NodeFlags {

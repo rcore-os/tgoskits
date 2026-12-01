@@ -332,7 +332,7 @@ fn map_elf<'a>(
             ph.offset,
             Some(file_end),
             false,
-        );
+        )?;
         uspace.map(
             seg_start.align_down_4k(),
             seg_align_size,
@@ -887,7 +887,11 @@ pub fn load_user_app(
 fn check_executable_access(loc: &Location, cred: &Cred) -> StarryResult<()> {
     let metadata = loc.metadata()?;
     if metadata.node_type != NodeType::RegularFile
-        || loc.mountpoint().mount_flags() & linux_raw_sys::general::MS_NOEXEC != 0
+        || loc
+            .mountpoint()
+            .mount_options()
+            .flags
+            .contains(axfs_ng_vfs::MountFlags::NO_EXEC)
     {
         return Err(StarryError::PermissionDenied);
     }

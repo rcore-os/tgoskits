@@ -8,9 +8,9 @@ use axfs_ng_vfs::{FileNode, VfsError, VfsResult};
 pub(super) use pending::PendingFills;
 use pending::{FillAdmission, FillOwner};
 
-use super::{CacheMappingEvent, CacheMappingResult, CachedFile, PAGE_SIZE, PageCache};
+use super::{CacheIo, CacheMappingEvent, CacheMappingResult, PAGE_SIZE, PageCache};
 
-impl CachedFile {
+impl CacheIo {
     pub(super) fn populate_page_window(
         &self,
         file: &FileNode,
@@ -22,7 +22,7 @@ impl CachedFile {
     }
 
     pub(super) fn prefetch_page_window(&self, pn: u32, window_pages: usize) -> VfsResult<bool> {
-        let file = self.inner.entry().as_file()?;
+        let file = &self.file;
         let end = (u64::from(pn) + window_pages.min(super::readahead::MAX_READAHEAD_PAGES) as u64)
             .min(self.shared.len().div_ceil(PAGE_SIZE as u64))
             .min(u64::from(u32::MAX) + 1);
@@ -62,7 +62,7 @@ impl CachedFile {
             if self.shared.page_cache.lock().contains(&pn) {
                 return Ok(true);
             }
-            if self.in_memory {
+            if self.in_memory() {
                 self.ensure_page_locked(file, pn, false)?;
                 return Ok(true);
             }

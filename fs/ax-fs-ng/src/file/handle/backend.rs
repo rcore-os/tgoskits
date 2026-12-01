@@ -1,4 +1,5 @@
 //! Positioned data I/O and page-cache integration.
+use alloc::sync::Arc;
 use core::io::BorrowedCursor;
 
 use ax_io::prelude::*;
@@ -12,6 +13,40 @@ use crate::{file::cache::CachedFile, io_error_to_vfs_error, vfs_error_to_io_erro
 /// Bounds the kernel copy of one write to a packet node.
 const MAX_PACKET_RECORD: usize = 1 << 17;
 
+/// I/O selected when an operating system opens a special inode.
+pub trait OpenedFileIo: Send + Sync {
+    fn len(&self) -> VfsResult<u64>;
+    fn is_empty(&self) -> VfsResult<bool> {
+        self.len().map(|len| len == 0)
+    }
+    fn flags(&self) -> NodeFlags;
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize>;
+    fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize>;
+    fn sync(&self, data_only: bool) -> VfsResult<()>;
+}
+
+impl OpenedFileIo for Location {
+    fn len(&self) -> VfsResult<u64> {
+        Location::len(self)
+    }
+
+    fn flags(&self) -> NodeFlags {
+        Location::flags(self)
+    }
+
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+        self.entry().as_file()?.read_at(buf, offset)
+    }
+
+    fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
+        self.entry().as_file()?.write_at(buf, offset)
+    }
+
+    fn sync(&self, data_only: bool) -> VfsResult<()> {
+        self.entry().as_file()?.sync(data_only)
+    }
+}
+
 /// Low-level interface for file operations.
 #[derive(Clone)]
 pub enum FileBackend {
@@ -19,6 +54,11 @@ pub enum FileBackend {
     Cached(CachedFile),
     /// File I/O bypasses the page cache and hits the VFS directly.
     Direct(Location),
+    /// The opened handle has independent I/O, and the location supplies metadata.
+    Opened {
+        location: Location,
+        io: Arc<dyn OpenedFileIo>,
+    },
 }
 
 impl FileBackend {
@@ -35,6 +75,7 @@ impl FileBackend {
         match self {
             Self::Cached(cached) => Ok(cached.len()),
             Self::Direct(loc) => loc.len(),
+            Self::Opened { io, .. } => io.len(),
         }
     }
 
@@ -44,43 +85,47 @@ impl FileBackend {
     }
 
     /// Reads data from the file at `offset` into `dst`.
-    pub fn read_at(&self, mut dst: impl Write + IoBufMut, mut offset: u64) -> VfsResult<usize> {
+    pub fn read_at(&self, dst: impl Write + IoBufMut, offset: u64) -> VfsResult<usize> {
         match self {
             Self::Cached(cached) => cached.read_at(dst, offset),
-            Self::Direct(loc) => {
-                let packet = loc.flags().contains(NodeFlags::PACKET);
-                let mut total = 0;
-                while !dst.is_full() {
-                    let read = match dst
-                        .read_from(&mut ax_io::read_fn(|buf| {
-                            loc.entry()
-                                .as_file()
-                                .map_err(vfs_error_to_io_error)?
-                                .read_at(buf, offset)
-                                .map_err(vfs_error_to_io_error)
-                                .inspect(|read| {
-                                    offset += *read as u64;
-                                })
-                        }))
-                        .map_err(io_error_to_vfs_error)
-                    {
-                        Ok(read) => read,
-                        // Completed reads may already have consumed device data.
-                        // Report that progress before any later read/copy error.
-                        Err(_) if total > 0 => break,
-                        Err(err) => return Err(err),
-                    };
-                    if read == 0 {
-                        break;
-                    }
-                    total += read;
-                    if packet {
-                        break;
-                    }
-                }
-                Ok(total)
+            Self::Direct(location) => Self::read_direct(location, dst, offset),
+            Self::Opened { io, .. } => Self::read_direct(io.as_ref(), dst, offset),
+        }
+    }
+
+    fn read_direct(
+        io: &dyn OpenedFileIo,
+        mut dst: impl Write + IoBufMut,
+        mut offset: u64,
+    ) -> VfsResult<usize> {
+        let packet = io.flags().contains(NodeFlags::PACKET);
+        let mut total = 0;
+        while !dst.is_full() {
+            let read = match dst
+                .read_from(&mut ax_io::read_fn(|buf| {
+                    io.read_at(buf, offset)
+                        .map_err(vfs_error_to_io_error)
+                        .inspect(|read| {
+                            offset += *read as u64;
+                        })
+                }))
+                .map_err(io_error_to_vfs_error)
+            {
+                Ok(read) => read,
+                // Completed reads may already have consumed device data.
+                // Report that progress before any later read/copy error.
+                Err(_) if total > 0 => break,
+                Err(err) => return Err(err),
+            };
+            if read == 0 {
+                break;
+            }
+            total += read;
+            if packet {
+                break;
             }
         }
+        Ok(total)
     }
 
     /// Reads directly into exclusively borrowed, resident kernel storage.
@@ -92,56 +137,59 @@ impl FileBackend {
     pub fn read_buf_at(&self, dst: BorrowedCursor<'_, u8>, offset: u64) -> VfsResult<usize> {
         match self {
             Self::Cached(cached) => cached.read_buf_at(dst, offset),
-            Self::Direct(_) => self.read_at(dst, offset),
+            Self::Direct(_) | Self::Opened { .. } => self.read_at(dst, offset),
         }
     }
 
     /// Writes `src` to the file at `offset`.
-    pub fn write_at(&self, mut src: impl Read + IoBuf, mut offset: u64) -> VfsResult<usize> {
+    pub fn write_at(&self, src: impl Read + IoBuf, offset: u64) -> VfsResult<usize> {
         match self {
             Self::Cached(cached) => cached.write_at_with_completion(src, offset, |written| {
                 Self::finish_cached_write(cached, written)
             }),
-            Self::Direct(loc) => {
-                if loc.flags().contains(NodeFlags::PACKET) {
-                    let len = src.remaining();
-                    if len > MAX_PACKET_RECORD {
-                        return Err(VfsError::InvalidInput);
-                    }
-                    let mut record = alloc::vec![0; len];
-                    src.read_exact(&mut record).map_err(io_error_to_vfs_error)?;
-                    return loc.entry().as_file()?.write_at(&record, offset);
+            Self::Direct(location) => Self::write_direct(location, src, offset),
+            Self::Opened { io, .. } => Self::write_direct(io.as_ref(), src, offset),
+        }
+    }
+
+    fn write_direct(
+        io: &dyn OpenedFileIo,
+        mut src: impl Read + IoBuf,
+        mut offset: u64,
+    ) -> VfsResult<usize> {
+        if io.flags().contains(NodeFlags::PACKET) {
+            let len = src.remaining();
+            if len > MAX_PACKET_RECORD {
+                return Err(VfsError::InvalidInput);
+            }
+            let mut record = alloc::vec![0; len];
+            src.read_exact(&mut record).map_err(io_error_to_vfs_error)?;
+            return io.write_at(&record, offset);
+        }
+        let mut total = 0;
+        let mut buf = [0; ax_io::DEFAULT_BUF_SIZE];
+        while !src.is_empty() {
+            let limit = src.remaining().min(buf.len());
+            let read = src.read(&mut buf[..limit]).map_err(io_error_to_vfs_error)?;
+            if read == 0 {
+                break;
+            }
+            let mut chunk_written = 0;
+            while chunk_written < read {
+                let written = match io.write_at(&buf[chunk_written..read], offset) {
+                    Ok(written) => written,
+                    Err(VfsError::WouldBlock) if total > 0 => return Ok(total),
+                    Err(err) => return Err(err),
+                };
+                if written == 0 {
+                    return Ok(total);
                 }
-                let mut total = 0;
-                let mut buf = [0; ax_io::DEFAULT_BUF_SIZE];
-                while !src.is_empty() {
-                    let limit = src.remaining().min(buf.len());
-                    let read = src.read(&mut buf[..limit]).map_err(io_error_to_vfs_error)?;
-                    if read == 0 {
-                        break;
-                    }
-                    let mut chunk_written = 0;
-                    while chunk_written < read {
-                        let written = match loc
-                            .entry()
-                            .as_file()?
-                            .write_at(&buf[chunk_written..read], offset)
-                        {
-                            Ok(written) => written,
-                            Err(VfsError::WouldBlock) if total > 0 => return Ok(total),
-                            Err(err) => return Err(err),
-                        };
-                        if written == 0 {
-                            return Ok(total);
-                        }
-                        offset += written as u64;
-                        total += written;
-                        chunk_written += written;
-                    }
-                }
-                Ok(total)
+                offset += written as u64;
+                total += written;
+                chunk_written += written;
             }
         }
+        Ok(total)
     }
 
     /// Appends `src` to the end of the file. Returns `(bytes_written, new_end)`.
@@ -149,6 +197,7 @@ impl FileBackend {
         match self {
             Self::Cached(cached) => cached
                 .append_with_completion(src, |written| Self::finish_cached_write(cached, written)),
+            Self::Opened { .. } => Err(VfsError::InvalidInput),
             Self::Direct(loc) => {
                 let mut total = 0;
                 let mut end = loc.entry().as_file()?.len()?;
@@ -209,6 +258,7 @@ impl FileBackend {
         match self {
             Self::Cached(cached) => cached.location(),
             Self::Direct(loc) => loc,
+            Self::Opened { location, .. } => location,
         }
     }
 
@@ -217,6 +267,7 @@ impl FileBackend {
         match self {
             Self::Cached(cached) => cached.sync(data_only),
             Self::Direct(loc) => loc.entry().as_file()?.sync(data_only),
+            Self::Opened { io, .. } => io.sync(data_only),
         }
     }
 
@@ -225,6 +276,7 @@ impl FileBackend {
         match self {
             Self::Cached(cached) => cached.set_len(len),
             Self::Direct(loc) => loc.entry().as_file()?.set_len(len),
+            Self::Opened { .. } => Err(VfsError::InvalidInput),
         }
     }
 
@@ -243,6 +295,7 @@ impl FileBackend {
         match self {
             Self::Cached(cached) => cached.operate_range(offset, len, operation),
             Self::Direct(loc) => loc.entry().as_file()?.operate_range(offset, len, operation),
+            Self::Opened { .. } => Err(VfsError::OperationNotSupported),
         }
     }
 

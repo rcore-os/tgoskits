@@ -98,7 +98,10 @@ fn task_exit_transaction_holds_membership_lock_for_test() -> bool {
             ThreadExit::AlreadyExited
         },
     );
-    matches!(thread_exit, ThreadExit::AlreadyExited) && result.is_ok() && snapshot.is_none() && lock_is_held.get()
+    matches!(thread_exit, ThreadExit::AlreadyExited)
+        && result.is_ok()
+        && snapshot.is_none()
+        && lock_is_held.get()
 }
 
 #[cfg(all(test, axtest))]
