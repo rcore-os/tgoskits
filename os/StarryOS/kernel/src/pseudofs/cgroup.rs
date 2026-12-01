@@ -7,7 +7,6 @@ use axfs_ng_vfs::{
     DirectoryCursor, FileNode, Filesystem, FilesystemMountLease, FilesystemOps, Location, Metadata,
     MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType, Reference, RegularFileOps,
     RenameOptions, VfsError, VfsResult, WeakDirEntry,
-
     path::{DOT, DOTDOT},
 };
 use inherit_methods_macro::inherit_methods;
@@ -508,7 +507,10 @@ impl DirMutOps for CgroupDir {
 
         let child = self
             .cgroup
-            .create_child_with_attachment(name, CgroupInodes::new(attr.mode, attr.uid, attr.gid))
+            .create_child_with_attachment(
+                name,
+                CgroupInodes::new(attr.permission, attr.uid, attr.gid),
+            )
             .map_err(cgroup_error_to_vfs_error)?;
         Ok(self.child_dir_entry(name, child))
     }
