@@ -7,13 +7,13 @@ use core::{
 #[cfg(feature = "vfs")]
 use std::sync::Barrier;
 use std::sync::Mutex as StdMutex;
-#[cfg(all(feature = "ext4", feature = "vfs"))]
+#[cfg(all(feature = "native-block", feature = "vfs"))]
 use std::sync::mpsc;
 
 use axfs_ng_vfs::{
-    DeviceId, DirEntry, FileNodeOps, FileRangeOperation, Filesystem, FilesystemOps, Metadata,
-    MetadataUpdate, Mountpoint, NodeFlags, NodeOps, NodePermission, NodeType, PreallocationMode,
-    Reference, StatFs,
+    DeviceId, DirEntry, FileRangeOperation, Filesystem, FilesystemOps, Metadata, MetadataUpdate,
+    Mountpoint, NodeFlags, NodeOps, NodePermission, NodeType, PreallocationMode, Reference,
+    RegularFileOps, StatFs,
 };
 
 use super::*;
@@ -58,25 +58,31 @@ where
 
 struct CacheTestFilesystem {
     name: &'static str,
+    capabilities: FilesystemCapabilities,
 }
 
-static CACHE_TEST_FILESYSTEM: CacheTestFilesystem = CacheTestFilesystem { name: "cache-test" };
-static TMPFS_CACHE_TEST_FILESYSTEM: CacheTestFilesystem = CacheTestFilesystem { name: "tmpfs" };
-#[cfg(all(feature = "ext4", feature = "vfs"))]
-static EXT4_CACHE_TEST_FILESYSTEM: CacheTestFilesystem = CacheTestFilesystem { name: "ext4" };
+static CACHE_TEST_FILESYSTEM: CacheTestFilesystem = CacheTestFilesystem {
+    name: "cache-test",
+    capabilities: FilesystemCapabilities::empty(),
+};
+#[cfg(all(feature = "native-block", feature = "vfs"))]
+static EXT4_CACHE_TEST_FILESYSTEM: CacheTestFilesystem = CacheTestFilesystem {
+    name: "shared-inode-cache-test",
+    capabilities: FilesystemCapabilities::SHARED_INODE_CACHE,
+};
 
 impl FilesystemOps for CacheTestFilesystem {
+    fn capabilities(&self) -> FilesystemCapabilities {
+        self.capabilities
+    }
+
     fn name(&self) -> &str {
         self.name
     }
 
     fn root_dir(&self) -> DirEntry {
         let backing = Arc::new(CacheTestFile::new(Vec::new()));
-        DirEntry::new_file(
-            FileNode::new(backing),
-            NodeType::RegularFile,
-            Reference::root(),
-        )
+        DirEntry::new_file(FileNode::new(backing), Reference::root())
     }
 
     fn stat(&self) -> VfsResult<StatFs> {
@@ -226,20 +232,7 @@ impl NodeOps for CacheTestFile {
     }
 }
 
-impl axpoll::Pollable for CacheTestFile {
-    fn poll(&self) -> axpoll::IoEvents {
-        axpoll::IoEvents::IN | axpoll::IoEvents::OUT
-    }
-
-    unsafe fn register_shared(
-        &self,
-        _sink: &mut dyn axpoll::SharedRegistrationSink,
-        _events: axpoll::IoEvents,
-    ) {
-    }
-}
-
-impl FileNodeOps for CacheTestFile {
+impl RegularFileOps for CacheTestFile {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
         let observer = self.read_observer.lock().unwrap().clone();
         if let Some(observer) = observer {
@@ -375,13 +368,19 @@ impl FileNodeOps for CacheTestFile {
 }
 
 fn reopen_cached_file(backing: Arc<CacheTestFile>) -> CachedFile {
-    let entry = DirEntry::new_file(
-        FileNode::new(backing),
-        NodeType::RegularFile,
-        Reference::root(),
+    let filesystem = Filesystem::new(
+        crate::filesystem_domain(),
+        Arc::new(CacheTestFilesystem {
+            name: "cache-test",
+            capabilities: FilesystemCapabilities::empty(),
+        }),
     );
-    let filesystem = Filesystem::new(Arc::new(CacheTestFilesystem { name: "cache-test" }));
-    let mountpoint = Mountpoint::new_root(&filesystem);
+    cache_at_new_mount(&filesystem, backing)
+}
+
+fn cache_at_new_mount(filesystem: &Filesystem, backing: Arc<CacheTestFile>) -> CachedFile {
+    let entry = DirEntry::new_file(FileNode::new(backing), Reference::root());
+    let mountpoint = Mountpoint::new_root(filesystem);
     CachedFile::get_or_create(Location::new(mountpoint, entry)).unwrap()
 }
 
@@ -433,13 +432,6 @@ impl Drop for BusyDirtyCachedFile {
     }
 }
 
-#[test]
-fn tmpfs_and_ramfs_use_unbounded_page_cache() {
-    assert!(filesystem_uses_unbounded_page_cache("tmpfs"));
-    assert!(filesystem_uses_unbounded_page_cache("ramfs"));
-    assert!(!filesystem_uses_unbounded_page_cache("ext4"));
-}
-
 #[cfg(feature = "vfs")]
 #[test]
 fn filesystem_sync_does_not_visit_another_filesystems_busy_mapping() {
@@ -456,9 +448,9 @@ fn filesystem_sync_does_not_visit_another_filesystems_busy_mapping() {
                 CacheMappingResult::Protected
             }
         });
-        let unrelated = sync_filesystem_cached_files(&TMPFS_CACHE_TEST_FILESYSTEM);
+        let unrelated = sync_filesystem_cached_files(crate::test_memory::tmpfs().id());
         let unrelated_visits = visits.load(Ordering::Acquire);
-        let own = sync_filesystem_cached_files(&CACHE_TEST_FILESYSTEM);
+        let own = sync_filesystem_cached_files(cached.location().mountpoint().filesystem_id());
         let own_visits = visits.load(Ordering::Acquire);
         drop(endpoint);
         cached.sync(false).unwrap();
@@ -483,15 +475,38 @@ fn cached_file_identity_follows_shared_cache_owner() {
 
 #[test]
 fn in_memory_inode_cache_is_shared_across_independent_dentries() {
-    let backing = Arc::new(CacheTestFile::new_on(
-        vec![0; PAGE_SIZE],
-        &TMPFS_CACHE_TEST_FILESYSTEM,
-    ));
-    let first = reopen_cached_file(backing.clone());
-    let independently_resolved = reopen_cached_file(backing);
+    with_test_page_provider(true, |_| {
+        let filesystem = crate::test_memory::tmpfs();
+        let first_root = Mountpoint::new_root(&filesystem).root_location();
+        let first_entry = first_root
+            .create(
+                "file",
+                axfs_ng_vfs::CreateSpec::Regular,
+                axfs_ng_vfs::CreateAttr::new(NodePermission::default(), 0, 0),
+            )
+            .unwrap();
+        let second_root = Mountpoint::new_root(&filesystem).root_location();
+        let second_entry = second_root.lookup_no_follow("file").unwrap();
+        let inode = first_entry.entry().as_file().unwrap();
+        assert_eq!(inode.write_at(b"page", 16).unwrap(), 4);
+        let mut direct_bytes = [0xff; 5];
+        assert_eq!(inode.read_at(&mut direct_bytes, 15).unwrap(), 5);
+        assert_eq!(&direct_bytes, b"\0page");
 
-    assert!(first.ptr_eq(&independently_resolved));
-    assert_eq!(first.identity(), independently_resolved.identity());
+        let first = CachedFile::get_or_create(first_entry).unwrap();
+        let independently_resolved = CachedFile::get_or_create(second_entry).unwrap();
+
+        let mut cached_bytes = [0xff; 5];
+        assert_eq!(
+            independently_resolved
+                .read_at(&mut cached_bytes[..], 15)
+                .unwrap(),
+            5
+        );
+        assert_eq!(cached_bytes, direct_bytes);
+        assert!(first.ptr_eq(&independently_resolved));
+        assert_eq!(first.identity(), independently_resolved.identity());
+    });
 }
 
 #[test]
@@ -626,7 +641,19 @@ fn disk_cache_retention_tracks_growth_without_forcing_writeback() {
     with_test_page_provider(true, |provider| {
         for (len, expected_pages) in [(0, 512), (4 * 1024 * 1024, 1024), (u64::MAX, 65536)] {
             let backing = FileNode::new(Arc::new(CacheTestFile::new(Vec::new())));
-            let shared = CachedFileShared::new(len, backing);
+            let shared = CachedFileShared::new(
+                len,
+                backing,
+                #[cfg(feature = "vfs")]
+                Filesystem::new(
+                    crate::filesystem_domain(),
+                    Arc::new(CacheTestFilesystem {
+                        name: "cache-capacity-test",
+                        capabilities: FilesystemCapabilities::empty(),
+                    }),
+                )
+                .id(),
+            );
             assert_eq!(shared.page_cache.lock().cap().get(), expected_pages);
             assert_eq!(provider.alloc_count(), 0);
         }
@@ -698,12 +725,18 @@ fn page_cache_paddr_reports_bad_state_when_translation_is_missing() {
 fn pinning_empty_backing_preserves_memory_file_page_identity() {
     with_test_page_provider(true, |_| {
         let backing = Arc::new(CacheTestFile::new(Vec::new()));
-        let mut cached = reopen_cached_file(backing.clone());
+        let disk = reopen_cached_file(backing.clone());
         assert!(matches!(
-            cached.pin_page_or_insert(0),
+            disk.pin_page_or_insert(0),
             Err(VfsError::InvalidInput)
         ));
-        cached.in_memory = true;
+        let (fs, memory) = crate::test_memory::tmpfs_with_handle();
+        let root = Mountpoint::new_root(&fs).root_location();
+        let entry = memory
+            .create_anonymous_file("test", NodePermission::default(), 0, 0)
+            .unwrap();
+        let location = Location::new(root.mountpoint().clone(), entry);
+        let cached = CachedFile::get_or_create(location).unwrap();
         let first = cached.pin_page_or_insert(0).unwrap();
         let second = cached.pin_page_or_insert(0).unwrap();
         assert_eq!(first.paddr(), second.paddr());
@@ -769,11 +802,13 @@ fn invalidate_clean_pages_holds_the_fault_barrier_until_retirement() {
 #[test]
 fn invalidate_clean_pages_preserves_tmpfs_backing_object() {
     with_test_page_provider(true, |_| {
-        let backing = Arc::new(CacheTestFile::new(vec![0x5a; PAGE_SIZE]));
-        let mut cached = reopen_cached_file(backing);
-        // tmpfs and ramfs use this exact CachedFile mode: their cache page is
-        // the backing object, not a discardable copy of another file page.
-        cached.in_memory = true;
+        let (fs, memory) = crate::test_memory::tmpfs_with_handle();
+        let root = Mountpoint::new_root(&fs).root_location();
+        let entry = memory
+            .create_anonymous_file("test", NodePermission::default(), 0, 0)
+            .unwrap();
+        let location = Location::new(root.mountpoint().clone(), entry);
+        let cached = CachedFile::get_or_create(location).unwrap();
         drop(cached.pin_page_or_insert(0).unwrap());
         assert!(cached.is_page_cached(0));
 
@@ -1290,7 +1325,7 @@ fn periodic_writeback_skips_a_retired_registry_snapshot() {
     });
 }
 
-#[cfg(all(feature = "ext4", feature = "vfs"))]
+#[cfg(all(feature = "native-block", feature = "vfs"))]
 #[test]
 fn unlink_wins_before_periodic_writeback_rechecks_the_registry_snapshot() {
     with_test_page_provider(true, |_| {
@@ -1324,7 +1359,7 @@ fn unlink_wins_before_periodic_writeback_rechecks_the_registry_snapshot() {
     });
 }
 
-#[cfg(all(feature = "ext4", feature = "vfs"))]
+#[cfg(all(feature = "native-block", feature = "vfs"))]
 #[test]
 fn retirement_waits_for_periodic_writeback_before_registry_removal() {
     with_test_page_provider(true, |_| {
@@ -1332,12 +1367,14 @@ fn retirement_waits_for_periodic_writeback_before_registry_removal() {
             Vec::new(),
             &EXT4_CACHE_TEST_FILESYSTEM,
         ));
-        let entry = DirEntry::new_file(
-            FileNode::new(backing.clone()),
-            NodeType::RegularFile,
-            Reference::root(),
+        let entry = DirEntry::new_file(FileNode::new(backing.clone()), Reference::root());
+        let filesystem = Filesystem::new(
+            crate::filesystem_domain(),
+            Arc::new(CacheTestFilesystem {
+                name: "shared-inode-cache-test",
+                capabilities: FilesystemCapabilities::SHARED_INODE_CACHE,
+            }),
         );
-        let filesystem = Filesystem::new(Arc::new(CacheTestFilesystem { name: "ext4" }));
         let mountpoint = Mountpoint::new_root(&filesystem);
         let cached = CachedFile::get_or_create(Location::new(mountpoint, entry)).unwrap();
         let initial_data: &[u8] = &[0x81; 64];
@@ -1363,8 +1400,9 @@ fn retirement_waits_for_periodic_writeback_before_registry_removal() {
             .shared
             .set_retirement_observer(Some(Arc::new(move || attempt_tx.send(()).unwrap())));
         let retiring = cached.clone();
-        let retirement =
-            std::thread::spawn(move || retire_filesystem_cache(retiring.inner.filesystem()));
+        let retirement = std::thread::spawn(move || {
+            retire_filesystem_cache(retiring.location().mountpoint().filesystem_id())
+        });
 
         let lock_attempt = attempt_rx.recv_timeout(Duration::from_secs(1));
         assert!(!cached.shared.retired.load(Ordering::Acquire));
@@ -1392,7 +1430,7 @@ fn retirement_waits_for_periodic_writeback_before_registry_removal() {
     });
 }
 
-#[cfg(all(feature = "ext4", feature = "vfs"))]
+#[cfg(all(feature = "native-block", feature = "vfs"))]
 #[test]
 fn failed_retirement_keeps_dirty_file_registered_for_retry() {
     with_test_page_provider(true, |_| {
@@ -1400,12 +1438,14 @@ fn failed_retirement_keeps_dirty_file_registered_for_retry() {
             Vec::new(),
             &EXT4_CACHE_TEST_FILESYSTEM,
         ));
-        let entry = DirEntry::new_file(
-            FileNode::new(backing.clone()),
-            NodeType::RegularFile,
-            Reference::root(),
+        let entry = DirEntry::new_file(FileNode::new(backing.clone()), Reference::root());
+        let filesystem = Filesystem::new(
+            crate::filesystem_domain(),
+            Arc::new(CacheTestFilesystem {
+                name: "shared-inode-cache-test",
+                capabilities: FilesystemCapabilities::SHARED_INODE_CACHE,
+            }),
         );
-        let filesystem = Filesystem::new(Arc::new(CacheTestFilesystem { name: "ext4" }));
         let mountpoint = Mountpoint::new_root(&filesystem);
         let cached = CachedFile::get_or_create(Location::new(mountpoint, entry)).unwrap();
         let data: &[u8] = &[0x91; 64];
@@ -1413,7 +1453,7 @@ fn failed_retirement_keeps_dirty_file_registered_for_retry() {
         backing.fail_next_write();
 
         assert_eq!(
-            retire_filesystem_cache(cached.inner.filesystem()),
+            retire_filesystem_cache(cached.location().mountpoint().filesystem_id()),
             Err(VfsError::Io)
         );
         assert!(!cached.shared.retired.load(Ordering::Acquire));
@@ -1424,7 +1464,10 @@ fn failed_retirement_keeps_dirty_file_registered_for_retry() {
                 .any(|registered| Arc::ptr_eq(registered, &cached.shared))
         );
 
-        assert_eq!(retire_filesystem_cache(cached.inner.filesystem()), Ok(()));
+        assert_eq!(
+            retire_filesystem_cache(cached.location().mountpoint().filesystem_id()),
+            Ok(())
+        );
         assert!(cached.shared.retired.load(Ordering::Acquire));
         assert_eq!(cached.shared.dirty_page_count(), 0);
     });
@@ -1722,6 +1765,11 @@ fn extending_write_cache_miss_zeroes_gap_before_write_offset() {
 
         let cached = reopen_cached_file(backing.clone());
         let write_offset = PAGE_SIZE * 3 / 4;
+        let before_empty = backing.state.lock().unwrap().physical_data.clone();
+        assert_eq!(cached.write_at(&[][..], write_offset as u64), Ok(0));
+        assert_eq!(cached.len(), old_len as u64);
+        assert_eq!(backing.len().unwrap(), old_len as u64);
+        assert_eq!(backing.state.lock().unwrap().physical_data, before_empty);
         assert_eq!(
             cached.write_at(&[0x5a][..], write_offset as u64).unwrap(),
             1

@@ -18,7 +18,7 @@ use ax_memory_addr::PhysAddrRange;
 use ax_runtime::hal::irq::{
     AutoEnable, IrqError, IrqHandle, IrqId, IrqRequest, IrqReturn, ShareMode,
 };
-use axfs_ng_vfs::{DeviceId, NodeFlags, NodeType, VfsError, VfsResult};
+use axfs_ng_vfs::{DeviceId, NodeFlags, SpecialNodeKind, VfsError, VfsResult};
 use axhvc::ivc::{self, IvcGuestPhysAddr};
 use axpoll::{IoEvents, Pollable, SharedRegistrationSink};
 use axpoll_set::PollSet;
@@ -28,8 +28,9 @@ use super::ivc_legacy::{
     self as legacy_ivc, IVC_SLOT_PAYLOAD_SIZE, IvcConsumer, IvcMessageKind, IvcProducer, IvcRegion,
 };
 use crate::{
-    mm::{VmMutPtr, VmPtr},
-    pseudofs::{Device, DeviceMmap, DeviceOps, DirMapping, SimpleFs},
+    device::{DeviceDriver, DeviceNode},
+    mm::{SharedMapping, VmMutPtr, VmPtr},
+    pseudofs::{DirSchema, SimpleFs},
     sync::Mutex,
     task::future::IrqNotify,
 };
@@ -610,47 +611,50 @@ struct ChannelState {
     closing: bool,
 }
 
-pub(super) fn register_devices(root: &mut DirMapping, fs: Arc<SimpleFs>) {
+pub(super) fn register_devices(root: &mut DirSchema, fs: Arc<SimpleFs>) {
     let registry = Arc::new(AxivcRegistry::new(MAX_CHANNELS));
     registry.register_notify_irq();
     root.add(
         "axivc",
-        Device::new(
+        DeviceNode::new(
             fs.clone(),
-            NodeType::CharacterDevice,
+            SpecialNodeKind::CharacterDevice,
             DeviceId::new(10, AXIVC_MANAGER_MINOR),
             Arc::new(AxivcManager {
                 registry: registry.clone(),
             }),
-        ),
+        )
+        .into_ops(),
     );
 
     for index in 0..MAX_CHANNELS {
         root.add(
             format!("axivc_publisher_{index}"),
-            Device::new(
+            DeviceNode::new(
                 fs.clone(),
-                NodeType::CharacterDevice,
+                SpecialNodeKind::CharacterDevice,
                 DeviceId::new(10, AXIVC_PUBLISHER_MINOR_BASE + index as u32),
                 Arc::new(AxivcChannel {
                     registry: registry.clone(),
                     role: ChannelRole::Publisher,
                     index,
                 }),
-            ),
+            )
+            .into_ops(),
         );
         root.add(
             format!("axivc_subscriber_{index}"),
-            Device::new(
+            DeviceNode::new(
                 fs.clone(),
-                NodeType::CharacterDevice,
+                SpecialNodeKind::CharacterDevice,
                 DeviceId::new(10, AXIVC_SUBSCRIBER_MINOR_BASE + index as u32),
                 Arc::new(AxivcChannel {
                     registry: registry.clone(),
                     role: ChannelRole::Subscriber,
                     index,
                 }),
-            ),
+            )
+            .into_ops(),
         );
     }
 }
@@ -659,7 +663,7 @@ struct AxivcManager {
     registry: Arc<AxivcRegistry>,
 }
 
-impl DeviceOps for AxivcManager {
+impl DeviceDriver for AxivcManager {
     fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
         Err(VfsError::InvalidInput)
     }
@@ -726,10 +730,6 @@ impl DeviceOps for AxivcManager {
             _ => Err(VfsError::NotATty),
         }
     }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -744,7 +744,7 @@ struct AxivcChannel {
     index: usize,
 }
 
-impl DeviceOps for AxivcChannel {
+impl DeviceDriver for AxivcChannel {
     fn read_at(&self, buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
         if buf.is_empty() {
             return Ok(0);
@@ -856,23 +856,21 @@ impl DeviceOps for AxivcChannel {
         Some(self)
     }
 
-    fn mmap(&self, offset: u64, length: u64) -> DeviceMmap {
+    fn shared_mapping(&self, offset: u64, length: u64) -> Option<SharedMapping> {
         let Ok(offset) = usize::try_from(offset) else {
-            return DeviceMmap::None;
+            return None;
         };
         let Ok(length) = usize::try_from(length) else {
-            return DeviceMmap::None;
+            return None;
         };
         if length == 0 {
-            return DeviceMmap::None;
+            return None;
         }
 
         let inner = self.registry.inner.lock();
-        let Some(state) = inner.channel(self.role, self.index) else {
-            return DeviceMmap::None;
-        };
+        let state = inner.channel(self.role, self.index)?;
         if state.closing || offset != 0 {
-            return DeviceMmap::None;
+            return None;
         }
         let retainer: Arc<dyn Any + Send + Sync> = state.mmap_anchor.clone();
         let retainer = Some(retainer);
@@ -880,11 +878,12 @@ impl DeviceOps for AxivcChannel {
             PhysAddr::from_usize(state.shm_base_gpa),
             state.shm_size,
         );
-        DeviceMmap::PhysicalCached(range, retainer)
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
+        Some(SharedMapping::linear(
+            range,
+            retainer,
+            crate::mm::OffsetMode::Resolved,
+            false,
+        ))
     }
 
     fn open(&self, _exclusive: bool) -> VfsResult<()> {

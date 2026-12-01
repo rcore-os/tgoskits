@@ -59,7 +59,7 @@ ax-fs-ng = { workspace = true, features = ["vfs"] }
 ax-hal = { workspace = true, features = ["smp"] }
 ax-runtime = { workspace = true, features = ["ext-ld", "paging", "smp", "starry-init"] }
 axplat-dyn = { workspace = true, features = ["smp"] }
-starry-kernel = { workspace = true, features = ["dev-log", "ext4"] }
+starry-kernel = { workspace = true, features = ["dev-log", "ext4", "fat"] }
 
 [target.'cfg(any(windows, all(unix, not(target_env = "musl"))))'.dependencies]
 anyhow = { workspace = true, features = ["std"] }

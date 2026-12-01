@@ -58,12 +58,49 @@ static int mountinfo_entry_count(void) {
     return count;
 }
 
+/* After pivot_root(".", "."), the old root covers the caller's cwd.
+ * umount2 must descend to the top mount even when the path ends in ".". */
+static int verify_umount_follows_stacked_mount(void) {
+    char directory[] = "/tmp/pivot-stack.XXXXXX";
+    if (mkdtemp(directory) == NULL || chdir(directory) < 0) {
+        perror("child: prepare stacked mountpoint");
+        return 1;
+    }
+
+    char marker[sizeof(directory) + sizeof("/top")];
+    snprintf(marker, sizeof(marker), "%s/top", directory);
+    if (syscall(SYS_mount, "tmpfs", directory, "tmpfs", 0, NULL) < 0) {
+        perror("child: mount tmpfs over cwd");
+        return 1;
+    }
+    int fd = open(marker, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    if (fd < 0 || close(fd) < 0) {
+        perror("child: create marker on covering mount");
+        return 1;
+    }
+
+    if (syscall(SYS_umount2, ".", MNT_DETACH) < 0) {
+        perror("child: detach mount covering cwd");
+        return 1;
+    }
+    if (access(marker, F_OK) == 0 || errno != ENOENT) {
+        fprintf(stderr, "child: covering mount still visible after umount2(.)\n");
+        return 1;
+    }
+    if (chdir("/") < 0 || rmdir(directory) < 0) {
+        perror("child: remove uncovered mountpoint");
+        return 1;
+    }
+    return 0;
+}
+
 static int child_body(void) {
     if (unshare(CLONE_NEWNS) < 0) {
         perror("child: unshare(CLONE_NEWNS)");
         return 1;
     }
-    if (verify_regular_directory_is_rejected() != 0) {
+    if (verify_umount_follows_stacked_mount() != 0 ||
+        verify_regular_directory_is_rejected() != 0) {
         return 1;
     }
 

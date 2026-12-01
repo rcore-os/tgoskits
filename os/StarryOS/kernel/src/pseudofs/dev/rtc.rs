@@ -1,10 +1,10 @@
-use core::{any::Any, ffi::c_int};
+use core::ffi::c_int;
 
 use axfs_ng_vfs::{DeviceId, NodeFlags, VfsError, VfsResult};
 use chrono::{Datelike, Timelike};
 use linux_raw_sys::ioctl::RTC_RD_TIME;
 
-use crate::{mm::VmMutPtr, pseudofs::DeviceOps};
+use crate::{device::DeviceDriver, mm::VmMutPtr};
 
 /// The device ID for /dev/rtc0
 pub const RTC0_DEVICE_ID: DeviceId = DeviceId::new(250, 0);
@@ -27,7 +27,7 @@ struct rtc_time {
 /// RTC device
 pub struct Rtc;
 
-impl DeviceOps for Rtc {
+impl DeviceDriver for Rtc {
     fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
         Ok(0)
     }
@@ -62,10 +62,6 @@ impl DeviceOps for Rtc {
             _ => return Err(VfsError::NotATty),
         }
         Ok(0)
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 
     fn flags(&self) -> NodeFlags {

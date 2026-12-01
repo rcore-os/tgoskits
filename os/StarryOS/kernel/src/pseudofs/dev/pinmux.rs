@@ -1,10 +1,10 @@
-use core::{any::Any, str};
+use core::str;
 
 use ax_hal::mem::{PhysAddr, phys_to_virt};
 use axfs_ng_vfs::{NodeFlags, VfsError, VfsResult};
 use bytemuck::AnyBitPattern;
 
-use crate::{mm::VmPtr, pseudofs::DeviceOps};
+use crate::{device::DeviceDriver, mm::VmPtr};
 
 const FMUX_PBASE: usize = 0x0300_1000;
 const FMUX_SIZE: usize = 0x1D8;
@@ -42,7 +42,7 @@ impl PinmuxDev {
     }
 }
 
-impl DeviceOps for PinmuxDev {
+impl DeviceDriver for PinmuxDev {
     fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
         Ok(0)
     }
@@ -75,10 +75,6 @@ impl DeviceOps for PinmuxDev {
             .map_err(|error| VfsError::from(crate::StarryError::from(error)))?;
         Self::write_fmux(op.offset as usize, op.value)?;
         Ok(0)
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 
     fn flags(&self) -> NodeFlags {

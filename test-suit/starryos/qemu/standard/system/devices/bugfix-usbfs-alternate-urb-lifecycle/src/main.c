@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <libusb.h>
@@ -10,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mount.h>
 #include <unistd.h>
 
 #define USB_AUDIO_CLASS 0x01
@@ -405,11 +407,50 @@ cleanup:
     return result;
 }
 
+static int check_usb_mount_alias(const char *filesystem, const char *subtree) {
+    char alias[] = "/tmp/usb-mount-XXXXXX";
+    if (mkdtemp(alias) == NULL) {
+        return failf("create temporary mountpoint: %s", strerror(errno));
+    }
+    if (mount(filesystem, alias, filesystem, 0, NULL) != 0) {
+        int error = errno;
+        rmdir(alias);
+        return failf("mount %s alias: %s", filesystem, strerror(error));
+    }
+
+    char path[128];
+    snprintf(path, sizeof(path), "%s/%s", alias, subtree);
+    DIR *directory = opendir(path);
+    bool found = false;
+    if (directory != NULL) {
+        struct dirent *entry;
+        while ((entry = readdir(directory)) != NULL) {
+            if (entry->d_name[0] != '.') {
+                found = true;
+                break;
+            }
+        }
+        closedir(directory);
+    }
+    if (umount(alias) != 0 || rmdir(alias) != 0) {
+        return failf("remove %s alias: %s", filesystem, strerror(errno));
+    }
+    if (!found) {
+        return failf("%s alias has no entries in %s", filesystem, subtree);
+    }
+    return 0;
+}
+
 int main(void) {
 #if defined(__loongarch__) || defined(__loongarch64)
     puts("usbfs alternate URB lifecycle test skipped without QEMU xHCI");
     return 0;
 #endif
+
+    if (check_usb_mount_alias("devtmpfs", "bus/usb") != 0 ||
+        check_usb_mount_alias("sysfs", "bus/usb/devices") != 0) {
+        return 1;
+    }
 
     libusb_context *context = NULL;
     int result = libusb_init(&context);

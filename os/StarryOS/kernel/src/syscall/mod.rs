@@ -749,6 +749,12 @@ pub fn handle_syscall(
             uctx.arg1() as _,
             uctx.arg2() as _,
         ),
+        Sysno::open_tree => sys_open_tree(
+            current,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+        ),
         Sysno::move_mount => sys_move_mount(
             current,
             uctx.arg0() as _,
@@ -1491,9 +1497,7 @@ pub fn handle_syscall(
             uctx.arg3() as _,
         ),
 
-        // fspick/open_tree remain unsupported. Report ENOSYS instead of a
-        // dummy fd so callers can select their classic-mount fallback.
-        Sysno::fspick | Sysno::open_tree => Err(StarryError::Unsupported),
+        Sysno::fspick => Err(StarryError::Unsupported),
 
         // dummy fds
         Sysno::userfaultfd | Sysno::memfd_secret => sys_dummy_fd(current, sysno),

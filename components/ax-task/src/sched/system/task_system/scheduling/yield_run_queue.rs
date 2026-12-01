@@ -50,9 +50,9 @@ impl TaskSystem {
             && !transaction
                 .has_selectable_higher_class(SchedulerClass::Realtime, RtEligibility::Runnable)
         {
-            // `yield_task_rt()` has just rotated the retained current node.
-            // With the static higher-class prefix proved empty, Linux enters
-            // `pick_next_task_rt()` directly and selects that class head.
+            // Rotation already resolved the highest-priority RT head.
+            // Only RT eligibility and the higher scheduling classes can
+            // override that candidate.
             self.pick_owner_realtime_after_yield_in_rq(
                 cpu.owner(),
                 &mut transaction,

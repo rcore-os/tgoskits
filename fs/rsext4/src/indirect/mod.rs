@@ -158,7 +158,7 @@ pub(crate) fn collect_legacy_inode_ownership<B: BlockIo>(
         data_blocks: Vec::new(),
         metadata_blocks: Vec::new(),
     };
-    if is_fast_symlink(filesystem, inode) {
+    if has_inline_legacy_payload(filesystem, inode) {
         return Ok(ownership);
     }
 
@@ -190,10 +190,14 @@ pub(crate) fn collect_legacy_inode_ownership<B: BlockIo>(
 /// Returns whether a legacy inode owns indirect metadata blocks.
 pub(crate) fn has_legacy_indirect_mapping(filesystem: &Ext4FileSystem, inode: &Ext4Inode) -> bool {
     !inode.uses_extents()
-        && !is_fast_symlink(filesystem, inode)
+        && !has_inline_legacy_payload(filesystem, inode)
         && inode.i_block[DIRECT_BLOCKS..]
             .iter()
             .any(|&block| block != 0)
+}
+
+fn has_inline_legacy_payload(filesystem: &Ext4FileSystem, inode: &Ext4Inode) -> bool {
+    inode.is_character_device() || inode.is_block_device() || is_fast_symlink(filesystem, inode)
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -143,6 +143,7 @@ struct drm_event_vblank {
 #define DRM_MODE_PROP_ENUM          (1 << 3)
 #define DRM_EVENT_FLIP_COMPLETE     0x02
 #define DRM_FORMAT_XRGB8888         0x34325258
+#define DRM_FORMAT_ARGB8888         0x34325241
 
 /* CRTC vblank sequence clock uapi（include/uapi/drm/drm.h，Linux 4.12+）。 */
 struct drm_crtc_get_sequence {
@@ -383,19 +384,44 @@ static void check_vblank_timeout(int fd)
           WEXITSTATUS(status) == 0, "WAIT_VBLANK has a 3-second EBUSY deadline");
 }
 
-static int vblank_wait_child(int fd, int ready_fd, int expect_disable_wake)
+static long query_vblank(int fd, union drm_wait_vblank *query)
 {
+    *query = (union drm_wait_vblank){0};
+    query->req.type = _DRM_VBLANK_RELATIVE;
+    return syscall(SYS_ioctl, fd, DRM_IOCTL_WAIT_VBLANK, query);
+}
+
+static long queue_immediate_sequence(int fd, uint32_t crtc_id, uint64_t user_data)
+{
+    struct drm_crtc_queue_sequence event = {
+        .crtc_id = crtc_id, .flags = DRM_CRTC_SEQUENCE_RELATIVE,
+        .user_data = user_data, .sequence = 0,
+    };
+    return syscall(SYS_ioctl, fd, DRM_IOCTL_CRTC_QUEUE_SEQUENCE, &event);
+}
+
+static int vblank_wait_child(int fd, uint32_t crtc_id, int ready_fd,
+                             int expect_disable_wake)
+{
+    struct drm_crtc_get_sequence before = { .crtc_id = crtc_id };
+    if (syscall(SYS_ioctl, fd, DRM_IOCTL_CRTC_GET_SEQUENCE, &before) != 0)
+        return 1;
     union drm_wait_vblank wait = {0};
     wait.req.type = _DRM_VBLANK_RELATIVE;
     wait.req.sequence = 100000;
     if (write(ready_fd, "R", 1) != 1)
         return 1;
-    close(ready_fd);
+    if (!expect_disable_wake)
+        close(ready_fd);
     alarm(5);
     long result = syscall(SYS_ioctl, fd, DRM_IOCTL_WAIT_VBLANK, &wait);
     alarm(0);
-    if (expect_disable_wake)
-        return result == 0 && wait.reply.sequence < 100000 ? 0 : 1;
+    if (expect_disable_wake) {
+        ssize_t copied = write(ready_fd, &wait.reply, sizeof(wait.reply));
+        close(ready_fd);
+        return result == 0 && copied == (ssize_t)sizeof(wait.reply) &&
+               (uint32_t)(wait.reply.sequence - (uint32_t)before.sequence) < 100000 ? 0 : 1;
+    }
     return result < 0 && errno == EBUSY ? 0 : 1;
 }
 
@@ -436,7 +462,7 @@ static void check_vblank_disable_reenable(int fd, uint32_t crtc_id,
     }
     if (waiter == 0) {
         close(ready_pipe[0]);
-        _exit(vblank_wait_child(fd, ready_pipe[1], 0));
+        _exit(vblank_wait_child(fd, crtc_id, ready_pipe[1], 0));
     }
     close(ready_pipe[1]);
     char ready;
@@ -644,7 +670,13 @@ int main(void)
         .handles = { cdumb.handle, 0, 0, 0 },
         .pitches = { cdumb.pitch, 0, 0, 0 },
     };
-    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &fb), 0, "ADDFB2");
+    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &fb), 0, "ADDFB2 XRGB view");
+    uint32_t xrgb_fb_id = fb.fb_id;
+    /* Keep the XRGB view live while using ARGB views of the same allocation. */
+    fb.fb_id = 0;
+    fb.pixel_format = DRM_FORMAT_ARGB8888;
+    CHECK_RET(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_ADDFB2, &fb), 0,
+              "ADDFB2 ARGB view of the same dumb buffer");
     struct drm_mode_crtc setcrtc = {
         .crtc_id = crtc_ids[0], .fb_id = fb.fb_id,
         .mode_valid = 1, .mode = modes[0],
@@ -659,7 +691,7 @@ int main(void)
      * detect stale bindings. Both framebuffers may share the same GEM pages. */
     struct drm_mode_fb_cmd2 next_fb = fb;
     next_fb.fb_id = 0;
-    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &next_fb), 0, "ADDFB2 flip target");
+    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &next_fb), 0, "ADDFB2 ARGB flip target");
 
     struct drm_crtc_get_sequence before_flip = { .crtc_id = crtc_ids[0] };
     CHECK_RET(ioctl(fd, DRM_IOCTL_CRTC_GET_SEQUENCE, &before_flip), 0,
@@ -702,12 +734,11 @@ int main(void)
     char buf[64] = {0};
     CHECK_ERR(read(fd, buf, sizeof(buf)), EAGAIN, "empty read returns EAGAIN");
 
-    /* --- WAIT_VBLANK 查询不回退 ---
-     * type=0（absolute，target=0）是纯查询：真实时钟下同一周期内两次
-     * 查询返回相同序列号，跨周期则 +1，因此只要求不回退。 */
+    /* A relative zero request queries the current sequence. Absolute zero
+     * can instead name a distant target once the 32-bit counter has advanced. */
     union drm_wait_vblank wv1 = {0}, wv2 = {0};
-    CHECK_RET(ioctl(fd, DRM_IOCTL_WAIT_VBLANK, &wv1), 0, "WAIT_VBLANK 1");
-    CHECK_RET(ioctl(fd, DRM_IOCTL_WAIT_VBLANK, &wv2), 0, "WAIT_VBLANK 2");
+    CHECK_RET(query_vblank(fd, &wv1), 0, "WAIT_VBLANK 1");
+    CHECK_RET(query_vblank(fd, &wv2), 0, "WAIT_VBLANK 2");
     CHECK(wv2.reply.sequence >= wv1.reply.sequence, "vblank seq monotonic");
     CHECK(wv2.reply.sequence >= seq1, "vblank seq >= flip seq");
 
@@ -831,9 +862,10 @@ int main(void)
     int other = open("/dev/dri/card0", O_RDWR | O_CLOEXEC | O_NONBLOCK);
     CHECK(other >= 0, "open independent card0 file");
     struct drm_crtc_queue_sequence immediate = {
-        .crtc_id = crtc_ids[0], .user_data = 0xace0, .sequence = 0,
+        .crtc_id = crtc_ids[0], .flags = DRM_CRTC_SEQUENCE_RELATIVE,
+        .user_data = 0xace0, .sequence = 0,
     };
-    CHECK_RET(ioctl(other, DRM_IOCTL_CRTC_QUEUE_SEQUENCE, &immediate), 0,
+    CHECK_RET(queue_immediate_sequence(other, crtc_ids[0], 0xace0), 0,
               "queue immediate event on other open");
     CHECK_ERR(read(fd, buf, sizeof(buf)), EAGAIN, "other open's event is isolated");
     n = read(other, &seq_ev, sizeof(seq_ev));
@@ -858,15 +890,9 @@ int main(void)
     struct pollfd isolated = { .fd = fd, .events = POLLIN };
     CHECK(poll(&isolated, 1, 100) == 0, "closing other open cancels its events");
 
-    struct drm_crtc_queue_sequence first_ready = {
-        .crtc_id = crtc_ids[0], .sequence = 0, .user_data = 0xface01,
-    };
-    struct drm_crtc_queue_sequence second_ready = {
-        .crtc_id = crtc_ids[0], .sequence = 0, .user_data = 0xface02,
-    };
-    CHECK_RET(syscall(SYS_ioctl, fd, DRM_IOCTL_CRTC_QUEUE_SEQUENCE, &first_ready), 0,
+    CHECK_RET(queue_immediate_sequence(fd, crtc_ids[0], 0xface01), 0,
               "queue first immediate event for partial read");
-    CHECK_RET(syscall(SYS_ioctl, fd, DRM_IOCTL_CRTC_QUEUE_SEQUENCE, &second_ready), 0,
+    CHECK_RET(queue_immediate_sequence(fd, crtc_ids[0], 0xface02), 0,
               "queue second immediate event for partial read");
     void *guard = mmap(NULL, sizeof(seq_ev), PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     CHECK(guard != MAP_FAILED, "map inaccessible destination for partial read");
@@ -1104,13 +1130,12 @@ int main(void)
     CHECK(waiter >= 0, "fork waiter for concurrent CRTC disable");
     if (waiter == 0) {
         close(ready_pipe[0]);
-        _exit(vblank_wait_child(fd, ready_pipe[1], 1));
+        _exit(vblank_wait_child(fd, crtc_ids[0], ready_pipe[1], 1));
     }
     close(ready_pipe[1]);
     char ready;
     int blocked = read(ready_pipe[0], &ready, 1) == 1 && ready == 'R' &&
                   wait_for_vblank_sleep(waiter) == 0;
-    close(ready_pipe[0]);
     CHECK(blocked, "WAIT_VBLANK is blocked before CRTC disable");
     struct drm_mode_crtc disable = { .crtc_id = crtc_ids[0] };
     CHECK_RET(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_SETCRTC, &disable), 0, "disable CRTC");
@@ -1118,6 +1143,9 @@ int main(void)
     CHECK(waitpid(waiter, &wait_status, 0) == waiter && WIFEXITED(wait_status) &&
           WEXITSTATUS(wait_status) == 0,
           "concurrent disable completes WAIT_VBLANK with frozen sequence");
+    struct drm_wait_vblank_reply completed_wait = {0};
+    ssize_t completed_wait_bytes = read(ready_pipe[0], &completed_wait, sizeof(completed_wait));
+    close(ready_pipe[0]);
     check_binding(fd, plane_ids[0], crtc_ids[0], 0);
     struct drm_mode_crtc disabled_crtc = { .crtc_id = crtc_ids[0] };
     CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_GETCRTC, &disabled_crtc), 0,
@@ -1132,7 +1160,11 @@ int main(void)
     CHECK(n == (ssize_t)sizeof(resumed_event) &&
           resumed_event.user_data == 0xadd00ff &&
           resumed_event.sequence >= before_disable.sequence &&
-          resumed_event.sequence < suspended.sequence,
+          resumed_event.sequence < suspended.sequence &&
+          completed_wait_bytes == (ssize_t)sizeof(completed_wait) &&
+          completed_wait.sequence == (uint32_t)resumed_event.sequence &&
+          completed_wait.tv_sec * 1000000000LL + completed_wait.tv_usec * 1000 <= resumed_event.tv_ns &&
+          resumed_event.tv_ns - (completed_wait.tv_sec * 1000000000LL + completed_wait.tv_usec * 1000) < 1000,
           "disabled event carries the current rather than target sequence");
     struct pollfd other_pfd = { .fd = other_disable, .events = POLLIN };
     CHECK(poll(&other_pfd, 1, 1000) == 1,
@@ -1217,6 +1249,9 @@ int main(void)
     };
     CHECK_ERR(ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &bad_fb), ENOENT,
               "SETCRTC rejects nonexistent fb_id");
+
+    CHECK_RET(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_RMFB, &xrgb_fb_id), 0,
+              "release the independent XRGB view");
 
     /* Linux lastclose restores an in-kernel DRM client when one exists, but
      * does not promise to reset user KMS state on drivers without such a client. */

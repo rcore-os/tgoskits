@@ -62,6 +62,20 @@ int main(void)
     }
 
     close(reopened_fd);
+    int fd_dir = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd_dir < 0 || snprintf(procfd_path, sizeof(procfd_path), "%d", path_fd) < 0) {
+        close(path_fd);
+        return fail("prepare relative procfd open");
+    }
+    reopened_fd = openat(fd_dir, procfd_path, O_RDONLY | O_CLOEXEC);
+    close(fd_dir);
+    if (reopened_fd < 0 || read(reopened_fd, &byte, sizeof(byte)) != 1 || byte != 'M') {
+        if (reopened_fd >= 0)
+            close(reopened_fd);
+        close(path_fd);
+        return fail("reopen unlinked file relative to its procfd directory");
+    }
+    close(reopened_fd);
     close(path_fd);
     puts("PASS: procfd reopens an unlinked O_PATH regular file");
     return 0;

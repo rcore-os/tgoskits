@@ -301,7 +301,7 @@ cargo xtask arceos test qemu --arch riscv64 -g rust -c task-yield
 
 | 子命令 | 额外参数 |
 |--------|----------|
-| `qemu` | `--qemu-config <PATH>`、`--rootfs <IMAGE>` |
+| `qemu` | `--qemu-config <PATH>`、`--rootfs <IMAGE>`、`--rootfs-write-policy <discard\|persist>` |
 | `uboot` | `--uboot-config <PATH>` |
 | `board` | `--board-config <PATH>`、`-b/--board-type <TYPE>`、`--server <HOST>`、`--port <PORT>` |
 

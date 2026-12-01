@@ -1,4 +1,4 @@
-#[cfg(test)]
+#[cfg(any(test, feature = "host-test"))]
 use core::sync::atomic::AtomicU64;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -16,7 +16,7 @@ pub trait FsPageProvider: Send + Sync {
 #[derive(Debug)]
 pub struct FsPage {
     addr: usize,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "host-test"))]
     generation: u64,
 }
 
@@ -28,7 +28,7 @@ impl FsPage {
     pub const unsafe fn from_raw(addr: usize) -> Self {
         Self {
             addr,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "host-test"))]
             generation: 0,
         }
     }
@@ -78,7 +78,7 @@ pub fn has_page_provider() -> bool {
     PAGE_PROVIDER_READY.load(Ordering::Acquire)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "host-test"))]
 pub mod test_support {
     use core::sync::atomic::AtomicUsize;
     use std::{

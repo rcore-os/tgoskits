@@ -1,6 +1,5 @@
 use alloc::{collections::VecDeque, format, string::ToString, sync::Arc, vec, vec::Vec};
 use core::{
-    any::Any,
     mem::offset_of,
     sync::atomic::{AtomicU8, AtomicU32, Ordering},
     time::Duration,
@@ -26,7 +25,7 @@ use ax_std::os::arceos::{
         irq::{IrqWaitCell, IrqWaitRegistration},
     },
 };
-use axfs_ng_vfs::{DeviceId, NodeFlags, NodeType, VfsError, VfsResult};
+use axfs_ng_vfs::{DeviceId, NodeFlags, SpecialNodeKind, VfsError, VfsResult};
 use axpoll::{ExclusiveRegistrationSink, IoEvents, Pollable, SharedRegistrationSink};
 use axpoll_set::PollSet;
 use bitmaps::Bitmap;
@@ -37,10 +36,9 @@ use linux_raw_sys::{
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 use crate::{
+    device::{DeviceDriver, DeviceNode},
     mm::UserPtr,
-    pseudofs::{
-        Device, DeviceOps, DirMapping, SimpleFs, dev::irq_service::complete_irq_service_cycle,
-    },
+    pseudofs::{DirSchema, SimpleFs, dev::irq_service::complete_irq_service_cycle},
     sync::RawSpinLock,
 };
 const KEY_CNT: usize = EventType::Key.bits_count();
@@ -435,7 +433,7 @@ pub extern "C" fn ongkey() {
     core::hint::black_box(());
 }
 
-impl DeviceOps for EventDev {
+impl DeviceDriver for EventDev {
     fn read_at(&self, buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
         if buf.is_empty() {
             return Ok(0);
@@ -477,10 +475,6 @@ impl DeviceOps for EventDev {
 
     fn flags(&self) -> NodeFlags {
         NodeFlags::NON_CACHEABLE | NodeFlags::STREAM
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 
     fn as_pollable(&self) -> Option<&dyn Pollable> {
@@ -688,8 +682,8 @@ impl Pollable for EventDev {
     }
 }
 
-pub fn input_devices(fs: Arc<SimpleFs>) -> DirMapping {
-    let mut inputs = DirMapping::new();
+pub fn input_devices(fs: Arc<SimpleFs>) -> DirSchema {
+    let mut inputs = DirSchema::new();
     let mut mice_alias: Option<Arc<EventDev>> = None;
     let mut input_id: u32 = 0;
     let input_devices = ax_input::take_inputs();
@@ -702,13 +696,13 @@ pub fn input_devices(fs: Arc<SimpleFs>) -> DirMapping {
 
         let event_dev = Arc::new(EventDev::new(device));
         event_dev.register_irq();
-        let dev = Device::new(
+        let dev = DeviceNode::new(
             fs.clone(),
-            NodeType::CharacterDevice,
+            SpecialNodeKind::CharacterDevice,
             DeviceId::new(13, 64 + input_id),
             event_dev.clone(),
         );
-        inputs.add(format!("event{input_id}"), dev);
+        inputs.add(format!("event{input_id}"), dev.into_ops());
         input_id += 1;
 
         if is_mouse && mice_alias.is_none() {
@@ -719,12 +713,13 @@ pub fn input_devices(fs: Arc<SimpleFs>) -> DirMapping {
     if let Some(event_dev) = mice_alias {
         inputs.add(
             "mice",
-            Device::new(
+            DeviceNode::new(
                 fs,
-                NodeType::CharacterDevice,
+                SpecialNodeKind::CharacterDevice,
                 DeviceId::new(13, 63),
                 event_dev,
-            ),
+            )
+            .into_ops(),
         );
     }
 

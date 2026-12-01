@@ -20,12 +20,12 @@ impl ax_net::unix::UnixNamespace for AxFsUnixNamespace {
 
     fn bind(&self, path: &str) -> ax_net::NetResult<alloc::sync::Arc<ax_net::unix::BindSlot>> {
         use ax_fs_ng::vfs::OpenOptions;
-        use axfs_ng_vfs::NodeType;
+        use axfs_ng_vfs::{NodeType, OpenCreateKind};
 
         let loc = OpenOptions::new()
             .write(true)
             .create(true)
-            .node_type(NodeType::Socket)
+            .create_kind(OpenCreateKind::Socket)
             .open(&ax_fs_ng::vfs::current_fs_context().lock(), path)
             .map_err(namespace_vfs_error)?
             .into_location();
@@ -38,11 +38,11 @@ impl ax_net::unix::UnixNamespace for AxFsUnixNamespace {
     }
 
     fn unbind(&self, path: &str) -> ax_net::NetResult<()> {
-        use axfs_ng_vfs::MutationCredentials;
+        use axfs_ng_vfs::AllowAllPolicy;
 
         ax_fs_ng::vfs::current_fs_context()
             .lock()
-            .remove_file(path, &MutationCredentials::root())
+            .remove_file(path, &AllowAllPolicy)
             .map_err(namespace_vfs_error)
     }
 }
@@ -74,6 +74,7 @@ fn namespace_vfs_error(error: axfs_ng_vfs::VfsError) -> ax_net::NetError {
         VfsError::NoMemory => NetError::NoMemory,
         VfsError::NoSuchDevice => NetError::NoSuchDevice,
         VfsError::NoSuchDeviceOrAddress => NetError::NoSuchDeviceOrAddress,
+        VfsError::NotABlockDevice => NetError::InvalidInput,
         VfsError::NotADirectory => NetError::NotADirectory,
         VfsError::NotATty => NetError::NotATty,
         VfsError::NotFound => NetError::NotFound,
@@ -88,7 +89,6 @@ fn namespace_vfs_error(error: axfs_ng_vfs::VfsError) -> ax_net::NetError {
         VfsError::TimedOut => NetError::TimedOut,
         // Unix socket path operations never surface the deadline flavor
         // (DRM-only); fold it into the plain timeout at this edge.
-        VfsError::TimerExpired => NetError::TimedOut,
         VfsError::TooManyLinks => NetError::OperationNotSupported,
         VfsError::Unsupported => NetError::Unsupported,
         VfsError::ValueOverflow => NetError::InvalidInput,

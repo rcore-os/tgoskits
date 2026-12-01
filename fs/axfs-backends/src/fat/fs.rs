@@ -1,0 +1,168 @@
+use alloc::{
+    boxed::Box,
+    sync::{Arc, Weak},
+};
+use core::marker::PhantomPinned;
+
+use ax_block::{BlockDevice, block::BlockRegion};
+use ax_sync::{Mutex, MutexGuard};
+use axfs_ng_vfs::{
+    DirEntry, Filesystem, FilesystemOps, Reference, StatFs, VfsDomain, VfsResult, WeakDirEntry,
+    path::MAX_NAME_LEN,
+};
+use slab::Slab;
+
+use super::{
+    dir::FatDirNode,
+    disk::{SeekableDisk, SeekableDiskFlusher},
+    ff,
+    util::into_vfs_err,
+};
+
+pub struct FatFilesystemInner {
+    pub inner: ff::FileSystem,
+    inode_allocator: Slab<()>,
+    _pinned: PhantomPinned,
+}
+
+impl FatFilesystemInner {
+    pub(crate) fn alloc_inode(&mut self) -> u64 {
+        self.inode_allocator.insert(()) as u64 + 1
+    }
+
+    pub(crate) fn release_inode(&mut self, ino: u64) {
+        self.inode_allocator.remove(ino as usize - 1);
+    }
+}
+
+pub struct FatFilesystem {
+    inner: Mutex<FatFilesystemInner>,
+    disk_flusher: SeekableDiskFlusher,
+    self_ref: Weak<Self>,
+    root_dir: Mutex<Option<WeakDirEntry>>,
+    /// Original device authority, retained while current writes are revoked.
+    permissions: Option<ax_block::VolumePermissions>,
+}
+
+impl FatFilesystem {
+    pub fn mount(
+        domain: &Arc<VfsDomain>,
+        dev: Box<dyn BlockDevice>,
+        region: BlockRegion,
+        permissions: Option<ax_block::VolumePermissions>,
+    ) -> VfsResult<Filesystem> {
+        let disk = SeekableDisk::new(dev, region);
+        let disk_flusher = disk.flusher();
+        let inner = FatFilesystemInner {
+            inner: ff::FileSystem::new(disk, fatfs::FsOptions::new()).map_err(into_vfs_err)?,
+            inode_allocator: Slab::new(),
+            _pinned: PhantomPinned,
+        };
+        let result = Arc::new_cyclic(|self_ref| Self {
+            inner: Mutex::new(inner),
+            disk_flusher,
+            self_ref: self_ref.clone(),
+            root_dir: Mutex::new(None),
+            permissions,
+        });
+        Ok(Filesystem::new(domain, result))
+    }
+}
+
+impl FatFilesystem {
+    /// Locks the shared FAT state.
+    ///
+    /// FAT operations may block on channel-backed block completion while this
+    /// guard is held, so this state must never use an IRQ-disabling lock.
+    pub(crate) fn lock(&self) -> MutexGuard<'_, FatFilesystemInner> {
+        self.inner.lock()
+    }
+}
+
+impl FilesystemOps for FatFilesystem {
+    fn name(&self) -> &str {
+        "vfat"
+    }
+
+    fn is_readonly(&self) -> bool {
+        self.disk_flusher.is_read_only()
+    }
+
+    fn remount_read_write(&self) -> VfsResult<()> {
+        // Every FAT operation holds this mutex. Keep permission restoration
+        // serialized with disk I/O; publish VFS write access only on success.
+        let _state = self.inner.lock();
+        if !self.disk_flusher.is_read_only() {
+            return Ok(());
+        }
+        let permissions = self
+            .permissions
+            .as_ref()
+            .ok_or(axfs_ng_vfs::VfsError::PermissionDenied)?;
+        permissions
+            .restore_read_write()
+            .map_err(|error| match error {
+                ax_block::BlockError::Unsupported => axfs_ng_vfs::VfsError::PermissionDenied,
+                error => ax_fs_ng::block_error_to_vfs_error(error),
+            })?;
+        if let Err(error) = self.disk_flusher.flush() {
+            // Failed reconfiguration must retain the old read-only backend,
+            // matching the caller's unchanged VFS state.
+            permissions
+                .restrict_read_only()
+                .map_err(ax_fs_ng::block_error_to_vfs_error)?;
+            return Err(ax_fs_ng::block_error_to_vfs_error(error));
+        }
+        Ok(())
+    }
+
+    fn root_dir(&self) -> DirEntry {
+        // The cache must not own the filesystem through its root inode.
+        // Serialize publication so every live mount sees the same root.
+        let mut root_dir = self.root_dir.lock();
+        if let Some(root) = root_dir.as_ref().and_then(WeakDirEntry::upgrade) {
+            return root;
+        }
+
+        let filesystem = self.self_ref.upgrade().expect("live filesystem owner");
+        let root = {
+            let mut inner = self.lock();
+            let inode = inner.alloc_inode();
+            DirEntry::new_dir(
+                |entry| FatDirNode::into_dir_node(filesystem, inner.inner.root_dir(), inode, entry),
+                Reference::root(),
+            )
+        };
+        *root_dir = Some(root.downgrade());
+        root
+    }
+
+    fn stat(&self) -> VfsResult<StatFs> {
+        let fs = self.inner.lock();
+        let stats = fs.inner.stats().map_err(into_vfs_err)?;
+        Ok(StatFs {
+            fs_type: 0x65735546, // fuse
+            block_size: stats.cluster_size() as _,
+            blocks: stats.total_clusters() as _,
+            blocks_free: stats.free_clusters() as _,
+            blocks_available: stats.free_clusters() as _,
+
+            file_count: 0,
+            free_file_count: 0,
+
+            name_length: MAX_NAME_LEN as _,
+            fragment_size: 0,
+        })
+    }
+
+    fn flush(&self) -> VfsResult<()> {
+        let _state = self.inner.lock();
+        self.disk_flusher
+            .flush()
+            .map_err(ax_fs_ng::block_error_to_vfs_error)
+    }
+
+    fn shutdown(&self) -> VfsResult<()> {
+        self.flush()
+    }
+}

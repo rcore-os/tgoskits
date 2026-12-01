@@ -2,7 +2,7 @@ use alloc::vec::Vec;
 
 use axfs_ng_vfs::{FileNode, FileRangeOperation, PreallocationMode, VfsError, VfsResult};
 
-use super::{CacheMappingEvent, CacheMappingResult, CachedFile, PAGE_SIZE, PageCache};
+use super::{CacheIo, CacheMappingEvent, CacheMappingResult, PAGE_SIZE, PageCache};
 
 struct PreparedPageWrite {
     page_number: u32,
@@ -55,7 +55,7 @@ impl DetachedPageBatch {
         })
     }
 
-    fn restore(mut self, cached: &CachedFile) {
+    fn restore(mut self, cached: &CacheIo) {
         let mut guard = cached.shared.page_cache.lock();
         while let Some((page_number, page)) = self.pages.pop() {
             if let Some(page) = guard.put(page_number, page) {
@@ -89,7 +89,7 @@ impl DetachedPageBatch {
 }
 
 impl RetiredPageBatch {
-    fn restore(mut self, cached: &CachedFile) {
+    fn restore(mut self, cached: &CacheIo) {
         let mut guard = cached.shared.page_cache.lock();
         while let Some((page_number, page)) = self.pages.pop() {
             if let Some(page) = guard.put(page_number, page) {
@@ -109,19 +109,18 @@ impl RetiredPageBatch {
     }
 }
 
-impl CachedFile {
+impl CacheIo {
     /// Reserves backing storage and keeps the cached length coherent.
     pub fn preallocate(&self, offset: u64, len: u64, mode: PreallocationMode) -> VfsResult<()> {
-        let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.inner.filesystem())?;
+        let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.file.filesystem())?;
         let end = offset.checked_add(len).ok_or(VfsError::FileTooLarge)?;
-        let file = self.inner.entry().as_file()?;
         let _layout = self.shared.mapping_layout_lock.lock();
         let _writeback = self.shared.writeback_lock.lock();
         let _io = self.shared.io_lock.lock();
         let next_epoch = (mode == PreallocationMode::ExtendSize && end > self.shared.len())
             .then(|| self.shared.prepare_mapping_epoch())
             .transpose()?;
-        file.preallocate(offset, len, mode)?;
+        self.operate_backing(offset, len, FileRangeOperation::Allocate(mode))?;
         if let Some(next_epoch) = next_epoch {
             self.shared.update_len_max(end);
             self.shared.publish_mapping_epoch(next_epoch);
@@ -140,7 +139,7 @@ impl CachedFile {
         if let FileRangeOperation::Allocate(mode) = operation {
             return self.preallocate(offset, len, mode);
         }
-        let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.inner.filesystem())?;
+        let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.file.filesystem())?;
         if matches!(
             operation,
             FileRangeOperation::CollapseRange | FileRangeOperation::InsertRange
@@ -148,8 +147,6 @@ impl CachedFile {
             return self.operate_shifted_range(offset, len, operation);
         }
         let end = offset.checked_add(len).ok_or(VfsError::FileTooLarge)?;
-        let file = self.inner.entry().as_file()?;
-
         loop {
             // Fault invalidation callbacks may re-enter the page cache through
             // an address space, so this must stay separate from the I/O lock.
@@ -174,7 +171,7 @@ impl CachedFile {
 
             self.shared
                 .protect_dirty_pages_before_writeback(&affected_pages)?;
-            if !self.in_memory && !affected_pages.is_empty() {
+            if !self.in_memory() && !affected_pages.is_empty() {
                 self.writeback_pages(&affected_pages)?;
             }
 
@@ -188,7 +185,7 @@ impl CachedFile {
                 // second snapshot as an invariant check before backing change.
                 continue;
             }
-            if !self.in_memory {
+            if !self.in_memory() {
                 let mut guard = self.shared.page_cache.lock();
                 if affected_pages
                     .iter()
@@ -199,7 +196,7 @@ impl CachedFile {
             }
 
             let next_epoch = self.shared.prepare_mapping_epoch()?;
-            file.operate_range(offset, len, operation)?;
+            self.operate_backing(offset, len, operation)?;
             let mut guard = self.shared.page_cache.lock();
             for page_number in affected_pages {
                 let Some(mut page) = guard.get_mut(&page_number) else {
@@ -230,7 +227,9 @@ impl CachedFile {
         len: u64,
         operation: FileRangeOperation,
     ) -> VfsResult<()> {
-        let file = self.inner.entry().as_file()?;
+        if self.in_memory() {
+            return Err(VfsError::OperationNotSupported);
+        }
         let start_page = offset / PAGE_SIZE as u64;
         let range_end = offset.checked_add(len).ok_or(VfsError::FileTooLarge)?;
         if len == 0 {
@@ -267,7 +266,7 @@ impl CachedFile {
 
             self.shared
                 .protect_dirty_pages_before_writeback(&affected_pages)?;
-            if !self.in_memory && !affected_pages.is_empty() {
+            if !self.in_memory() && !affected_pages.is_empty() {
                 self.writeback_pages(&affected_pages)?;
             }
 
@@ -285,7 +284,7 @@ impl CachedFile {
                 affected_pages.iter().any(|page_number| {
                     guard
                         .get(page_number)
-                        .is_some_and(|page| page.pins != 0 || (!self.in_memory && page.dirty))
+                        .is_some_and(|page| page.pins != 0 || (!self.in_memory() && page.dirty))
                 })
             };
             if cache_busy {
@@ -313,7 +312,7 @@ impl CachedFile {
                 retired.restore(self);
                 continue;
             }
-            if let Err(error) = file.operate_range(offset, len, operation) {
+            if let Err(error) = self.operate_backing(offset, len, operation) {
                 drop(io);
                 retired.restore(self);
                 return Err(error);
@@ -405,7 +404,7 @@ impl CachedFile {
         self.shared.ensure_writeback_owner_active()?;
         self.with_page_or_insert(file, page_number, true, |page, _| {
             page.data()[zero_start..zero_end].fill(0);
-            if !self.in_memory {
+            if !self.in_memory() {
                 page.mark_dirty();
             }
         })
@@ -441,7 +440,7 @@ impl CachedFile {
                 let was_dirty = page.dirty;
                 original_data.extend_from_slice(&page.data()[zero_start..zero_end]);
                 page.data()[zero_start..zero_end].fill(0);
-                if !self.in_memory {
+                if !self.in_memory() {
                     page.mark_dirty();
                 }
                 let generation = page.dirty_generation;
@@ -467,7 +466,7 @@ impl CachedFile {
         file: &FileNode,
         prepared: &PreparedPageWrite,
     ) -> VfsResult<()> {
-        if self.in_memory {
+        if self.in_memory() {
             return Ok(());
         }
         if file.write_at(&prepared.zeroed_data, Self::prepared_offset(prepared))?
@@ -479,7 +478,7 @@ impl CachedFile {
     }
 
     fn finish_prepared_page(&self, prepared: &PreparedPageWrite) {
-        if self.in_memory || prepared.was_dirty {
+        if self.in_memory() || prepared.was_dirty {
             return;
         }
         let mut guard = self.shared.page_cache.lock();
@@ -499,12 +498,12 @@ impl CachedFile {
             let end = prepared.page_offset + prepared.original_data.len();
             page.data()[prepared.page_offset..end].copy_from_slice(&prepared.original_data);
             page.dirty_generation = page.dirty_generation.wrapping_add(1);
-            page.dirty = prepared.was_dirty || (!self.in_memory && !backing_restored);
+            page.dirty = prepared.was_dirty || (!self.in_memory() && !backing_restored);
         }
     }
 
     fn rollback_prepared_backing(&self, file: &FileNode, prepared: &PreparedPageWrite) -> bool {
-        if self.in_memory {
+        if self.in_memory() {
             return true;
         }
         let original_backing_data = &prepared.original_data[..prepared.zeroed_data.len()];
@@ -530,7 +529,7 @@ impl CachedFile {
         old_len: u64,
         fallback_len: u64,
     ) -> bool {
-        match file.set_len(old_len) {
+        match self.resize_backing(old_len) {
             Ok(()) => true,
             Err(err) => {
                 warn!(
@@ -591,8 +590,8 @@ impl CachedFile {
 
     /// Truncates or extends the file to `len` bytes.
     pub fn set_len(&self, len: u64) -> VfsResult<()> {
-        let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.inner.filesystem())?;
-        let file = self.inner.entry().as_file()?;
+        let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.file.filesystem())?;
+        let file = &self.file;
         loop {
             let observed_len = self.shared.len();
             // Reserve the infallible publication value before callbacks,
@@ -709,7 +708,7 @@ impl CachedFile {
                     None
                 };
 
-                if let Err(err) = file.set_len(len) {
+                if let Err(err) = self.resize_backing(len) {
                     let length_restored =
                         self.restore_backing_length_after_error(file, old_len, old_len);
                     if length_restored && let Some(prepared) = prepared.as_ref() {
@@ -789,7 +788,7 @@ impl CachedFile {
                     }
                     return Err(err);
                 }
-                if let Err(err) = file.set_len(len) {
+                if let Err(err) = self.resize_backing(len) {
                     let length_restored =
                         self.restore_backing_length_after_error(file, old_len, old_len);
                     if let Some(prepared) = prepared.as_ref() {
@@ -815,7 +814,7 @@ impl CachedFile {
                 return Ok(());
             }
 
-            file.set_len(len)?;
+            self.resize_backing(len)?;
             self.shared.set_len(len);
             drop(io);
             return Ok(());

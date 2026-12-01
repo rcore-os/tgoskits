@@ -6,7 +6,7 @@
 
 ### 1.1 工作量与单位
 
-`SWITCH_ROUNDS = 30`、`SWITCHES_PER_ROUND = 10_000_000` 保持不变。每个采样区间包含两次切换，PMU 周期和系统计数器时间按两次切换均摊。`TASK_SWITCH_SUMMARY` 的 `avg_cycles` 是平均每次切换的周期数，800 周期目标按此量判定；逐轮均值和最小、最大值必须同时保留，平均达标不代表最坏时延小于 800 周期。
+常规运行保留 30 轮，每轮 10,000,000 次切换。专用时延配置运行 3 轮，每轮的切换次数和计时区间相同。每个采样区间包含两次切换，PMU 周期和系统计数器时间按两次切换均摊。`TASK_SWITCH_SUMMARY` 的 `avg_cycles` 是平均每次切换的周期数，800 周期目标按此量判定；逐轮均值和最小、最大值必须同时保留，平均达标不代表最坏时延小于 800 周期。
 
 `AXTEST_SUITE_OK` 目前只证明客户机完成了约定工作量并给出有效测量，不包含性能上限承诺。报告必须把功能通过与性能达标分开，不能以成功标记替代周期数据。
 
@@ -29,6 +29,8 @@
 ### 2.2 优化边界
 
 普通 FIFO yield 已采用 linked RT 节点和跨切换 rq baton。任何后续调整都必须保留 task→rq 锁序、唤醒请求不丢失、previous 在裸切换完成后才释放物理所有权、current 发布至裸切换之间不可失败、RT 带宽记账与 RR quantum 等不变量。
+
+`RealtimeRunQueue::yield_current()` 在同一个 rq 临界区内轮转当前优先级并取最高优先级的 RT 队首。即使高优先级任务在进入 yield 前刚就绪，也按优先级选择。上层继续检查 Stop、Deadline 与 RT 限流，入选节点由 rq 持有至切换尾部。同优先级链已有其他任务时，`realtime_current_remains_selected()` 直接进入切换选择，选队首时再读最高优先级位图。
 
 配置选择必须对应可解释的部署能力，不按测试名、固定优先级或门槛选择隐藏路径。关闭通用能力的成本与功能影响须明确记录，不能静默改变默认行为。涉及 CPU binding、安全检查或 FPU 策略的契约变化需要单独设计确认，不以性能目标替代健全性证明。
 
@@ -67,3 +69,19 @@ Linux v7.1 `drivers/gpio/gpio-rockchip.c` 的 `rockchip_gpio_writel_bit()` 对 V
 ### 3.2 基准入口
 
 `benchmarks/axvisor/board-orangepi-5-plus/task-switch/` 维护持续集成性能入口。其 `guest-build.toml`、`task-switch.toml` 与应用入口保持相同的工作量、客户机构建参数和测量语义；板卡类型及相对资源路径按基准场景配置，不从服务名称推断硬件兼容性。
+
+### 3.3 专用时延配置
+
+`benchmarks/axvisor/board-orangepi-5-plus/task-switch/latency/` 提供独立宿主和客户机构建，用于复现实板短窗口的 FIFO 切换峰值。两份构建都显式选择 `task-switch-latency` 并把 `runtime.scheduler_tick_ms` 设为 60000。设备与任务的一次性定时器仍由原有 clockevent 管理。该周期也影响常规任务的调度与均衡，因此配置只用于固定到 A76 的单 vCPU 基准。
+
+从仓库根目录执行以下命令。主线配置的镜像与完整 30 轮用例仍可按上一节运行。
+
+```bash
+profile=benchmarks/axvisor/board-orangepi-5-plus/task-switch/latency
+cargo xtask ktest board -p axvm --test task_switch -b orangepi-5-plus \
+  --config "$profile/host.toml" --board-config "$profile/run.toml"
+```
+
+进行对照时，在同一板卡上只把 `host.toml` 与 `guest-build.toml` 的 `runtime.scheduler_tick_ms` 都改为 10，再用相同的运行命令。需要固定物理板时可用单板注册类型，例如实验室的 `--board-type OrangePi-5-Plus-robot`。两次运行均先执行 1 亿次读计数器和 100 次线程创建，再由宿主用例检查 3 轮各 1,000 万次切换。每轮的 `TASK_SWITCH_TIMER_IRQS` 记录客户机计时中断次数，最大 `max_cycles` 用于比较观测峰值。
+
+Linux v7.1 的 `sched_can_stop_tick()` 使用运行队列状态决定是否需要周期 tick。此配置保留周期计时，只延长间隔，适合测量第一个周期到期前的短窗口。常驻场景需要在宿主和客户机分别根据本地调度状态停启 tick，并在跨核状态更新时重新检查计时要求。

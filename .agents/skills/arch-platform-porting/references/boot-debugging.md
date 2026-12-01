@@ -365,6 +365,8 @@ cargo xtask starry board \
 
 ## LoongArch 经验
 
+- EIOINTC 在 `EioIntcCpuInterface::claim()` 内先确认返回的锁存事件，再交给设备处理器。平台 `ActiveIrq` 不再持有 EIO 延后清除责任；设备处理期间同来源的新 pending 必须留给下一次 claim。宿主回归的 IOCSR 后端必须模拟 W1 清零，不能把 ISR 写入当成普通赋值；复用 EIO 功能旅程验证同来源再次到达、相邻 vector 保留和最终排空，再执行原始 LoongArch QEMU 检查。不要把旧实现的偶发通过或带调试选项的通过认作修复证明。
+
 - LoongArch QEMU virt 的 PCI I/O aperture 为 `0x1800_0000..0x1801_0000`，必须与 ECAM、memory aperture 一同由设备图封存并发布到 FDT／ACPI。仅支持 memory BAR 的 root 对未实现的 I/O 设备返回 open bus、忽略写；只有设备实际接管访问后才提交指令推进，不能跳过未处理的 MMIO fault。宿主物理 IRQ 使用 ACPI GSI，客户机 PCH-PIC 使用 input，两者通过 VM 资源计划中的不可变路由关联；全虚拟化设备不据固件默认 UART／PCI INTx 注册宿主物理来源。
 
 - Linux 客户机不经过 UEFI 固件、由虚拟机监控器直接装载时，仍需遵守 LoongArch Linux 的直接启动 ABI：`a0 = 1` 表示 EFI boot，`a1` 指向命令行，`a2` 指向最小 EFI system table；配置表至少提供 Linux EFI boot memory map 和设备树指针，没有初始内存文件系统时省略 initrd media 表与设备树的 `linux,initrd-*` 属性。这里的 EFI system table 是 Linux 启动参数，不表示执行了 UEFI 固件。`axvm::arch::loongarch64::boot::linux` 在客户机高端 RAM 起点 `0x8000_0000` 构造启动信息，避免与 FDT、内核和 initramfs 装载区间重叠；`a1`、`a2` 和 EFI 配置表内部指针必须使用搬移后的客户机物理地址，不能改用 UHI 的 `a0 = -2`、`a1 = fdt` 约定。
@@ -420,6 +422,13 @@ docker run --rm -v "$PWD:/workspace" -w /workspace \
 - 输出到 `Exiting UEFI boot services...` 后停止时，在 `ExitBootServices`、内存映射交接、退出后第一次控制台调用和内存管理单元或陷阱设置前后立即插桩。
 - 容器通过后，如果持续集成或开发流程依赖该映像，仍需编写与宿主无关的文档。
 - 客户机控制台失败时区分宿主串口和机器所有客户机串口。宿主串口不得进入客户机直通集合。先检查固定 LoongArch 客户机资源、生成的扁平设备树或固件表、虚拟 PCH-PIC 电平状态和 Axvisor 控制台多路复用器，再修改宿主中断路由。
+
+LoongArch CI 使用 `scripts/test/qemu_state_capture.py` 保存每十秒一次的 QMP
+运行状态、各 CPU 寄存器和中断控制器状态，失败后输出最后三份快照。
+`TGOS_QEMU_CAPTURE_REAL` 明确选择真实模拟器，`TGOS_QEMU_CAPTURE_DIR` 指定记录
+目录；通过 `AXBUILD_QEMU_SYSTEM_LOONGARCH64` 选择同名启动链接。启动器直接
+exec QEMU，旁路观察者随该 PID 退出，保留原串口、退出码、SMP 与超时。
+这些无暂停采样用于定位运行期停顿，不计入性能比较，也不作为缺陷已修复的证明。
 
 LVZ 客户机运行时，宿主 clockevent 必须能独立于客户机中断屏蔽触发退出。
 `components/axcpu/src/arch/loongarch64/entry/guest.S::PREPARE_GUEST_ENTRY` 保留宿主
@@ -684,6 +693,19 @@ OUT2 与所需 IER 来源，不能为此调用完整 startup 或重设波特率�
 采样；紧急接管只作终结性取证，不与普通运行时并行访问。
 
 #### LoongArch EFI 目标启动与通用交接
+
+原生固件启动时，`Arch::efi_enter_kernel` 与 `kernel_entry` 保持镜像自有启动栈的
+固件身份映射，直到 `ExitBootServices` 完成；`relocate_kernel_to_vm_code` 再安装
+永久直映栈。固件函数可能用自己的栈帧进行设备传输，不能提前把该栈换成内核
+专有地址形式。安装启动根表前，按 `__cpu0_stack` 到 `__cpu0_stack_top` 保留
+完整的内核专用、不可执行的身份栈映射。最终跳转使用永久直映栈。身份映射随
+`set_boot_table` 保存的启动页表保留，次处理器启动仍会取得该表的根地址；
+当前实现没有在跳转后单独解除这段映射。
+`ax_cpu::boot::install_boot_page_table` 为上下两侧根保留独立寄存器，
+所有 `CSRWR` 交换操作都声明输入输出；不能把交换回来的旧值再次写入另一侧根。
+`inherited_handoff()` 为真时保留调用方交接的直映上下文，不能
+假定已经退出服务的继承路径仍有固件身份映射。定位这类停顿时保留同一 ELF、
+固件及设备配置；用实际目标程序完成判据验收，不通过移除显示设备或修改超时绕过。
 
 - PE 数据段的文件区间须满足 FileAlignment，并实际包含全部 RawData 字节。
 - 目标退出 Boot Services 后的虚拟地址图不能假设只有 32 项；保留 descriptor stride、version 和尾随字节，避免早期堆分配。

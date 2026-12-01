@@ -17,6 +17,10 @@ use rsext4::{
     *,
 };
 
+/// The most bytes a test accepts from `read_file`: larger than any file these
+/// tests write, so only a recorded size that a test sets on purpose reaches it.
+const MAXIMUM_READ_BYTES: usize = 32 << 20;
+
 /// Simple in-memory block device used by the integration tests.
 struct TestBlockDevice {
     data: Vec<u8>,
@@ -1146,17 +1150,19 @@ fn observer_receives_typed_mount_and_unmount_transitions() {
 }
 
 #[test]
-fn owned_special_inode_persists_modern_device_number() {
+fn owned_special_inode_preserves_device_number_until_reap() {
     let mut filesystem = owned_test_filesystem();
     let root = filesystem.root_inode();
     let context = MutationContext::new(1000, 1001, 0, 0o022);
     let device = DeviceNumber::new(259, 65_537).expect("valid modern device number");
 
+    let name = FileName::new(b"modern-device").expect("valid raw name");
+    let free_before = filesystem.statfs();
     let inode = filesystem
         .create_special_inode(
             context,
             root,
-            FileName::new(b"modern-device").expect("valid raw name"),
+            name,
             FilePermissions::new(0o666).expect("valid permissions"),
             SpecialInodeKind::CharacterDevice(device),
         )
@@ -1169,6 +1175,19 @@ fn owned_special_inode_persists_modern_device_number() {
     assert_eq!(inode.device_number, Some(device));
     assert_eq!(inode.size, 0);
     assert_eq!(inode.blocks, 0);
+
+    let removed = filesystem.unlink(root, name).expect("unlink special inode");
+    assert!(removed.requires_reap());
+    assert_eq!(
+        filesystem.inode(inode.number).unwrap().device_number,
+        Some(device)
+    );
+    filesystem
+        .reap_unlinked_inode(inode.number)
+        .expect("reap special inode");
+    assert!(filesystem.lookup_child(root, name).unwrap().is_none());
+    assert_eq!(filesystem.statfs().free_blocks, free_before.free_blocks);
+    assert_eq!(filesystem.statfs().free_inodes, free_before.free_inodes);
 }
 
 #[test]
@@ -1194,6 +1213,48 @@ fn owned_empty_metadata_update_is_a_noop() {
         filesystem.inode(inode.number).expect("inspect inode"),
         inode
     );
+}
+
+#[test]
+fn owned_metadata_update_reports_whole_times() {
+    let mut filesystem = owned_test_filesystem();
+    let root = filesystem.root_inode();
+    let context = MutationContext::new(1000, 1001, 0, 0);
+    let inode = filesystem
+        .create_regular_file(
+            context,
+            root,
+            FileName::new(b"metadata-times").expect("valid raw name"),
+            FilePermissions::new(0o644).expect("valid permissions"),
+        )
+        .expect("create regular file");
+    assert_eq!(inode.btime, Some(inode.ctime));
+
+    let before_1970 = Ext4Timestamp::new(-86_400, 123_456_789);
+    let after_2106 = Ext4Timestamp::new(5_000_000_000, 999_999_999);
+    let updated = filesystem
+        .update_inode_metadata(
+            inode.number,
+            InodeMetadataUpdate {
+                atime: Some(before_1970),
+                mtime: Some(after_2106),
+                ..Default::default()
+            },
+        )
+        .expect("set access and modification times");
+    assert_eq!(updated.atime, before_1970);
+    assert_eq!(updated.mtime, after_2106);
+
+    filesystem.sync().expect("sync times before remount");
+    let read_only = MountOptions {
+        readonly: true,
+        ..filesystem.options()
+    };
+    filesystem.remount(read_only).expect("remount read-only");
+    let reread = filesystem.inode(inode.number).expect("inspect inode");
+    assert_eq!(reread.atime, before_1970);
+    assert_eq!(reread.mtime, after_2106);
+    assert_eq!(reread.btime, inode.btime);
 }
 
 #[test]
@@ -1389,6 +1450,153 @@ fn owned_symlink_create_uses_linux_fast_boundary() {
 }
 
 #[test]
+fn owned_symlink_target_and_its_terminating_zero_fit_in_one_block() {
+    let mut filesystem = owned_test_filesystem();
+    let root = filesystem.root_inode();
+    let context = MutationContext::new(1000, 1001, 0, 0);
+    let longest = vec![b'c'; rsext4::BLOCK_SIZE - 1];
+    let one_block = vec![b'd'; rsext4::BLOCK_SIZE];
+
+    let link = filesystem
+        .create_symlink(
+            context,
+            root,
+            FileName::new(b"longest-link").expect("valid raw name"),
+            &longest,
+        )
+        .expect("a target one byte short of a block fits");
+    let refused = filesystem
+        .create_symlink(
+            context,
+            root,
+            FileName::new(b"one-block-link").expect("valid raw name"),
+            &one_block,
+        )
+        .expect_err("a target as long as a block leaves no room for its terminating zero");
+    assert_eq!(refused.kind(), Ext4ErrorKind::InvalidInput);
+    assert!(
+        filesystem
+            .lookup_child(
+                root,
+                FileName::new(b"one-block-link").expect("valid raw name")
+            )
+            .expect("lookup refused link")
+            .is_none()
+    );
+
+    let mut output = vec![0u8; rsext4::BLOCK_SIZE];
+    let read = filesystem
+        .read_inode(link.number, 0, &mut output)
+        .expect("read longest symlink");
+    assert_eq!(&output[..read], &longest[..]);
+}
+
+#[test]
+fn symlink_whose_recorded_size_passes_one_block_is_refused_before_reading() {
+    let device = TestBlockDevice::new(100 * 1024 * 1024);
+    let mut jbd2_dev = Jbd2Dev::initial_jbd2dev(0, device, true);
+
+    mkfs(&mut jbd2_dev).expect("mkfs failed");
+    let mut fs = Ext4FileSystem::mount(&mut jbd2_dev).expect("mount failed");
+    let target = format!("/{}", "t".repeat(70));
+    mkfile(&mut jbd2_dev, &mut fs, &target, None, None).expect("target creation failed");
+    create_symbol_link(&mut jbd2_dev, &mut fs, &target, "/slow-link")
+        .expect("symlink creation failed");
+    let (link, _) = dir::get_inode_with_num(&mut fs, &mut jbd2_dev, "/slow-link")
+        .unwrap()
+        .expect("symlink exists");
+
+    for recorded_size in [BLOCK_SIZE as u64, 1 << 40, u64::MAX] {
+        fs.modify_inode(&mut jbd2_dev, link, |inode| inode.set_size(recorded_size))
+            .unwrap();
+        let mut output = [0u8; 128];
+        let refused = read_inode_data_into(&mut jbd2_dev, &mut fs, link, 0, &mut output)
+            .expect_err("a symlink target never fills a whole block");
+        assert_eq!(refused.kind(), Ext4ErrorKind::Corrupted);
+        let refused = read_file(&mut jbd2_dev, &mut fs, "/slow-link", MAXIMUM_READ_BYTES)
+            .expect_err("following the symlink reads its target first");
+        assert_eq!(refused.kind(), Ext4ErrorKind::Corrupted);
+    }
+
+    fs.modify_inode(&mut jbd2_dev, link, |inode| {
+        inode.set_size(target.len() as u64)
+    })
+    .unwrap();
+    let mut output = [0u8; 128];
+    let read = read_inode_data_into(&mut jbd2_dev, &mut fs, link, 0, &mut output).unwrap();
+    assert_eq!(&output[..read], target.as_bytes());
+}
+
+#[test]
+fn read_file_refuses_a_recorded_size_past_the_bound_or_unreservable_and_reads_a_sparse_tail() {
+    let device = TestBlockDevice::new(100 * 1024 * 1024);
+    let mut jbd2_dev = Jbd2Dev::initial_jbd2dev(0, device, true);
+
+    mkfs(&mut jbd2_dev).expect("mkfs failed");
+    let mut fs = Ext4FileSystem::mount(&mut jbd2_dev).expect("mount failed");
+    mkfile(&mut jbd2_dev, &mut fs, "/sized", Some(b"hello"), None).expect("file creation failed");
+    let (file, _) = dir::get_inode_with_num(&mut fs, &mut jbd2_dev, "/sized")
+        .unwrap()
+        .expect("file exists");
+    let past_the_bound = Some(ErrorContext::Operation {
+        op: "read_file:maximum_bytes",
+    });
+
+    // With a bound of `usize::MAX` on a 64-bit target, a buffer whose size
+    // overflows `usize` is refused before the allocator is asked. Below that,
+    // no allocator holds four exbibytes, and none reserves more than
+    // `isize::MAX`, so the fallible reservation fails. On a 32-bit target each
+    // of these sizes is past `usize::MAX`, so the bound refuses it. Either way
+    // the call returns an error.
+    let wide = cfg!(target_pointer_width = "64");
+    let no_memory = if wide {
+        Ext4ErrorKind::NoMemory
+    } else {
+        Ext4ErrorKind::FileTooLarge
+    };
+    for (recorded_size, expected) in [
+        (u64::MAX, Ext4ErrorKind::FileTooLarge),
+        (1 << 63, no_memory),
+        (1 << 62, no_memory),
+    ] {
+        fs.modify_inode(&mut jbd2_dev, file, |inode| inode.set_size(recorded_size))
+            .unwrap();
+        let refused = read_file(&mut jbd2_dev, &mut fs, "/sized", usize::MAX)
+            .expect_err("no buffer of this size can be reserved");
+        assert_eq!(refused.kind(), expected, "recorded size {recorded_size}");
+        assert_eq!(
+            refused.context() == past_the_bound,
+            !wide,
+            "recorded size {recorded_size} is past a bound of usize::MAX only on a 32-bit target"
+        );
+
+        // A caller's bound refuses the same size before the allocator is asked.
+        let refused = read_file(&mut jbd2_dev, &mut fs, "/sized", MAXIMUM_READ_BYTES)
+            .expect_err("the size is past the caller's bound");
+        assert_eq!(refused.kind(), Ext4ErrorKind::FileTooLarge);
+        assert_eq!(refused.context(), past_the_bound);
+    }
+
+    // A recorded size past the last mapped block is a hole, and reads as zeros.
+    // A bound one byte short refuses it, though the allocator would grant
+    // the buffer; a bound equal to the size reads it.
+    let sparse_size = 3 * BLOCK_SIZE + 7;
+    fs.modify_inode(&mut jbd2_dev, file, |inode| {
+        inode.set_size(sparse_size as u64)
+    })
+    .unwrap();
+    let refused = read_file(&mut jbd2_dev, &mut fs, "/sized", sparse_size - 1)
+        .expect_err("the size is one byte past the caller's bound");
+    assert_eq!(refused.kind(), Ext4ErrorKind::FileTooLarge);
+    assert_eq!(refused.context(), past_the_bound);
+    let contents =
+        read_file(&mut jbd2_dev, &mut fs, "/sized", sparse_size).expect("read sparse file");
+    assert_eq!(contents.len(), sparse_size);
+    assert_eq!(&contents[..5], b"hello");
+    assert!(contents[5..].iter().all(|&byte| byte == 0));
+}
+
+#[test]
 fn test_basic_mount_mkfs() {
     let device = TestBlockDevice::new(100 * 1024 * 1024); // 100MB
     let mut jbd2_dev = Jbd2Dev::initial_jbd2dev(0, device, true);
@@ -1404,7 +1612,13 @@ fn test_basic_mount_mkfs() {
     let data = b"Hello, world!";
     mkfile(&mut jbd2_dev, &mut fs, "/test/hello.txt", Some(data), None).expect("mkfile failed");
 
-    let read_data = read_file(&mut jbd2_dev, &mut fs, "/test/hello.txt").expect("read_file failed");
+    let read_data = read_file(
+        &mut jbd2_dev,
+        &mut fs,
+        "/test/hello.txt",
+        MAXIMUM_READ_BYTES,
+    )
+    .expect("read_file failed");
     assert_eq!(read_data, data.to_vec());
 
     umount(fs, &mut jbd2_dev).expect("umount failed");
@@ -1503,9 +1717,14 @@ fn test_file_operations() {
     .expect("write_file failed");
 
     // Append through the path-based helper and verify the concatenated content.
-    let file_len = read_file(&mut jbd2_dev, &mut fs, "/filetest/empty.txt")
-        .expect("read_file failed")
-        .len();
+    let file_len = read_file(
+        &mut jbd2_dev,
+        &mut fs,
+        "/filetest/empty.txt",
+        MAXIMUM_READ_BYTES,
+    )
+    .expect("read_file failed")
+    .len();
     write_file(
         &mut jbd2_dev,
         &mut fs,
@@ -1515,7 +1734,13 @@ fn test_file_operations() {
     )
     .expect("write_file failed");
 
-    let data = read_file(&mut jbd2_dev, &mut fs, "/filetest/empty.txt").expect("read_file failed");
+    let data = read_file(
+        &mut jbd2_dev,
+        &mut fs,
+        "/filetest/empty.txt",
+        MAXIMUM_READ_BYTES,
+    )
+    .expect("read_file failed");
     assert_eq!(data, b"First line\nSecond line".to_vec());
 
     umount(fs, &mut jbd2_dev).expect("umount failed");
@@ -1540,7 +1765,8 @@ fn large_sequential_write_uses_one_contiguous_extent() {
 
     write_file(&mut jbd2_dev, &mut fs, "/large/run.bin", 0, &data).expect("large write failed");
 
-    let read_back = read_file(&mut jbd2_dev, &mut fs, "/large/run.bin").expect("read failed");
+    let read_back = read_file(&mut jbd2_dev, &mut fs, "/large/run.bin", MAXIMUM_READ_BYTES)
+        .expect("read failed");
     assert_eq!(read_back.len(), data.len());
     assert_eq!(&read_back[..BLOCK_SIZE], &data[..BLOCK_SIZE]);
     assert_eq!(
