@@ -305,57 +305,8 @@ static void check_cgroup_handle(const char *path)
     }
 }
 
-int main(void)
+static void test_directory_lifecycle(void)
 {
-    TEST_START("cgroup-basic");
-
-    expect_mkdir_errno("/sys", EEXIST,
-                       "mkdir existing sysfs mount root fails with EEXIST");
-    expect_mkdir_errno("/sys/fs", EEXIST,
-                       "mkdir existing static sysfs directory fails with EEXIST");
-    expect_mkdir_errno("/sys/fs/cgroup", EEXIST,
-                       "mkdir existing sysfs cgroup mountpoint fails with EEXIST");
-
-    check_mkdir(CGROUP2_PATH, "mkdir cgroup2 mountpoint");
-
-    errno = 0;
-    int ret = mount("none", CGROUP2_PATH, "cgroup2", 0, NULL);
-    int mount_errno = errno;
-    errno = mount_errno;
-    CHECK(ret == 0, "mount cgroup2 succeeds");
-    if (ret != 0) {
-        printf("  OBSERVE | mount cgroup2 failed errno=%d (%s)\n",
-               mount_errno, strerror(mount_errno));
-        TEST_DONE();
-    }
-
-    expect_mkdir_errno(CGROUP2_PATH, EEXIST,
-                       "mkdir cgroup2 mount root fails with EEXIST");
-
-    char buf[4096];
-    ssize_t nread = read_text_file(CGROUP2_PATH "/cgroup.procs", buf, sizeof(buf));
-    CHECK(nread >= 0, "read root cgroup.procs");
-    if (nread >= 0) {
-        CHECK(buffer_contains_pid(buf, getpid()),
-              "root cgroup.procs contains current process");
-    }
-
-    nread = read_text_file(CGROUP2_PATH "/cgroup.controllers", buf, sizeof(buf));
-    CHECK(nread >= 0, "read root cgroup.controllers");
-    if (nread >= 0) {
-        CHECK(strstr(buf, "pids") != NULL,
-              "root cgroup.controllers advertises the pids controller");
-    }
-
-    nread = read_text_file(CGROUP2_PATH "/cgroup.subtree_control", buf, sizeof(buf));
-    CHECK(nread >= 0, "read root cgroup.subtree_control");
-    if (nread >= 0) {
-        CHECK(nread == 0, "root cgroup.subtree_control is initially empty");
-    }
-
-    expect_write_errno(CGROUP2_PATH "/cgroup.subtree_control", "+not-a-controller",
-                       EINVAL, "unknown controller is rejected with EINVAL");
-
     expect_mkdir_ok(CGROUP2_PATH "/a", "mkdir child cgroup a succeeds");
     expect_path_exists(CGROUP2_PATH "/a", "child cgroup a exists");
     check_cgroup_handle(CGROUP2_PATH "/a");
@@ -385,6 +336,71 @@ int main(void)
     expect_path_missing(CGROUP2_PATH "/a/b", "removed nested cgroup is missing");
     expect_rmdir_ok(CGROUP2_PATH "/a", "rmdir empty child cgroup succeeds");
     expect_path_missing(CGROUP2_PATH "/a", "removed child cgroup is missing");
+}
+
+int main(int argc, char **argv)
+{
+    int directory_only = argc == 2 && strcmp(argv[1], "--directory-lifecycle") == 0;
+    if (argc != 1 && !directory_only) {
+        fprintf(stderr, "usage: %s [--directory-lifecycle]\n", argv[0]);
+        return 2;
+    }
+
+    TEST_START("cgroup-basic");
+
+    expect_mkdir_errno("/sys", EEXIST,
+                       "mkdir existing sysfs mount root fails with EEXIST");
+    expect_mkdir_errno("/sys/fs", EEXIST,
+                       "mkdir existing static sysfs directory fails with EEXIST");
+    expect_mkdir_errno("/sys/fs/cgroup", EEXIST,
+                       "mkdir existing sysfs cgroup mountpoint fails with EEXIST");
+
+    check_mkdir(CGROUP2_PATH, "mkdir cgroup2 mountpoint");
+
+    errno = 0;
+    int ret = mount("none", CGROUP2_PATH, "cgroup2", 0, NULL);
+    int mount_errno = errno;
+    errno = mount_errno;
+    CHECK(ret == 0, "mount cgroup2 succeeds");
+    if (ret != 0) {
+        printf("  OBSERVE | mount cgroup2 failed errno=%d (%s)\n",
+               mount_errno, strerror(mount_errno));
+        TEST_DONE();
+    }
+
+    expect_mkdir_errno(CGROUP2_PATH, EEXIST,
+                       "mkdir cgroup2 mount root fails with EEXIST");
+
+    if (directory_only) {
+        test_directory_lifecycle();
+        TEST_DONE();
+    }
+
+    char buf[4096];
+    ssize_t nread = read_text_file(CGROUP2_PATH "/cgroup.procs", buf, sizeof(buf));
+    CHECK(nread >= 0, "read root cgroup.procs");
+    if (nread >= 0) {
+        CHECK(buffer_contains_pid(buf, getpid()),
+              "root cgroup.procs contains current process");
+    }
+
+    nread = read_text_file(CGROUP2_PATH "/cgroup.controllers", buf, sizeof(buf));
+    CHECK(nread >= 0, "read root cgroup.controllers");
+    if (nread >= 0) {
+        CHECK(strstr(buf, "pids") != NULL,
+              "root cgroup.controllers advertises the pids controller");
+    }
+
+    nread = read_text_file(CGROUP2_PATH "/cgroup.subtree_control", buf, sizeof(buf));
+    CHECK(nread >= 0, "read root cgroup.subtree_control");
+    if (nread >= 0) {
+        CHECK(nread == 0, "root cgroup.subtree_control is initially empty");
+    }
+
+    expect_write_errno(CGROUP2_PATH "/cgroup.subtree_control", "+not-a-controller",
+                       EINVAL, "unknown controller is rejected with EINVAL");
+
+    test_directory_lifecycle();
 
     expect_mkdir_ok(CGROUP2_PATH "/into",
                     "mkdir clone3 target cgroup succeeds");
