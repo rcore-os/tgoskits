@@ -450,7 +450,7 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
     }
 
     fn flags(&self) -> NodeFlags {
-        NodeFlags::NON_CACHEABLE | NodeFlags::STREAM
+        NodeFlags::NON_CACHEABLE | NodeFlags::STREAM | NodeFlags::READ_ONCE
     }
 }
 

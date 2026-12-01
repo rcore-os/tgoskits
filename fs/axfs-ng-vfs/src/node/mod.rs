@@ -32,9 +32,7 @@ bitflags! {
         ///
         /// Presence of this flag could inform the higher layers to omit
         /// maintaining a position for this file. `read_at` and `write_at` would
-        /// be called with zero offset instead. A successful read also completes
-        /// the request: callers must not join it with another device read.
-        /// Writes retain byte-stream semantics rather than record semantics.
+        /// be called with zero offset instead.
         const STREAM = 0x0001;
 
         /// Indicates that this file should not be cached.
@@ -60,6 +58,12 @@ bitflags! {
         /// The direct backend then calls the node once per request instead
         /// of filling or draining the caller's buffer across records.
         const PACKET = 0x0010;
+
+        /// Indicates that one node read completes the caller's read request.
+        ///
+        /// This preserves device-defined read boundaries, such as PTY control
+        /// notifications, without imposing record semantics on writes.
+        const READ_ONCE = 0x0020;
     }
 }
 
