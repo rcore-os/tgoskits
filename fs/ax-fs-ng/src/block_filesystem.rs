@@ -177,6 +177,7 @@ pub fn register(
     Ok(())
 }
 
+#[cfg(feature = "native-block")]
 pub(crate) fn lookup(kind: BlockFilesystemType) -> Option<&'static dyn BlockFilesystemBackend> {
     crate::filesystem_domain()
         .extension::<BlockBackends>()

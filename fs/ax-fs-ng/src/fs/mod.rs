@@ -122,11 +122,8 @@ pub(crate) fn new_from_handle_with_kind_readonly(
     let lease = dev
         .open_volume(descriptor, preparation_access)
         .map_err(block_error_to_vfs_error)?;
-    let access = crate::block_filesystem::BlockFilesystemAccess::volume(
-        kind,
-        readonly,
-        lease.permissions(),
-    )?;
+    let access =
+        crate::block_filesystem::BlockFilesystemAccess::volume(readonly, lease.permissions())?;
     let backend: Box<dyn FsBlockDevice> = Box::new(lease);
     let filesystem = block_backend(kind)?.mount(
         crate::filesystem_domain(),
