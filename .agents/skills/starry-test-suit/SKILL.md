@@ -92,6 +92,13 @@ ArceOS Rust QEMU 的发现与 runner 契约见 [`arceos-test-adapter`](../arceos
 
 命令步骤使用 `[[shell_check_steps]]`。当前 ostool 配置解析器拒绝顶层的 `shell_prefix`、`shell_init_cmd` 和 `shell_init_steps`。较长命令优先使用多行 TOML 字符串。失败匹配规则要收窄，成功标记应稳定且唯一。具体配置见 [Starry 测试套件指南](../../../test-suit/starryos/GUIDE.md)。
 
+真实输入需要客户机先发布准备标记，再由配置中的 `qmp_steps` 发送宿主 QMP 命令。
+分组交互声明真实 `subcase`，由 `prepare_configured_checks()` 按同一子用例选择过滤；
+不得在所有定向测试中等待一个未选择程序的输入标记。交互与结果共用原 QEMU 截止时间，
+不增加启动或关闭原失败匹配；只配合客户机自行启动的被动结果检查，不能与主动
+shell 命令、单步超时或 `shell_check_groups` 的成员预算混用。
+系统测试应读取真实事件并断言内容，不以 ioctl 或 QMP 接受命令替代功能结果。
+
 ## 失败传播
 
 - 本节主要约束 Starry QEMU 测试。板卡测试继续使用 `board-<board>.toml` 和板卡运行器，并通过 `shell_check_steps` 中的 `success_regex` 和顶层 `fail_regex` 判断结果；板卡用例可以复用 C 文件构建器填充会话上传根目录。

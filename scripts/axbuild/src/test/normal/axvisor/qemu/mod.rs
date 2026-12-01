@@ -555,7 +555,7 @@ impl Axvisor {
             &mut self.app,
             cargo,
             qemu,
-            &case.case.case.qemu_config_path,
+            &case.case.case,
             prepared_assets,
             test_case::RunPreparedQemuCaseOptions {
                 prepare_elapsed: prepare_started.elapsed(),
