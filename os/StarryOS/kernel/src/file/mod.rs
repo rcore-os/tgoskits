@@ -78,7 +78,10 @@ use crate::{
 /// numbers remain metadata only and must not split locks or FIFO channels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum InodeKey {
-    Filesystem { filesystem: FilesystemId, inode: u64 },
+    Filesystem {
+        filesystem: FilesystemId,
+        inode: u64,
+    },
     Socket(u64),
 }
 
@@ -94,7 +97,9 @@ impl InodeKey {
 fn allocate_socket_inode() -> u64 {
     static NEXT_INODE: AtomicU64 = AtomicU64::new(1);
     NEXT_INODE
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| next.checked_add(1))
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+            next.checked_add(1)
+        })
         .expect("socket inode space exhausted")
 }
 
