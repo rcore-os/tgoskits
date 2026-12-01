@@ -78,10 +78,17 @@ pub fn begin_task(
 
 /// Reserve a process task directly in an explicit target cgroup.
 pub fn begin_process_at(
+    current: &UserTaskRef,
     target: Arc<CgroupNode>,
     child: &Arc<PidIdentity>,
-) -> Result<CgroupForkGuard, CgroupError> {
-    ax_cgroup::begin_process_at(target, process_id(child))
+) -> crate::StarryResult<CgroupForkGuard> {
+    let thread = current.as_thread();
+    let cred = thread.cred();
+    thread
+        .proc_data
+        .begin_cgroup_process_at(process_id(child), target, |source, destination| {
+            crate::pseudofs::cgroup::authorize_clone(&cred, source, destination)
+        })
 }
 
 /// Rename one exact task generation after execve de-threading.
@@ -140,6 +147,7 @@ pub fn write_procs(
     current: &UserTaskRef,
     node: Arc<CgroupNode>,
     data: &[u8],
+    authorize: impl FnOnce(&CgroupNode, &CgroupNode) -> crate::StarryResult,
 ) -> Result<(), StarryError> {
     let local_pid = core::str::from_utf8(data)
         .map_err(|_| StarryError::InvalidInput)?
@@ -155,8 +163,7 @@ pub fn write_procs(
     identity
         .live_data()
         .ok_or(StarryError::NoSuchProcess)?
-        .migrate_cgroup(node)
-        .map_err(StarryError::from)
+        .migrate_cgroup(node, authorize)
 }
 
 pub fn write_subtree_control(node: &CgroupNode, data: &[u8]) -> Result<(), StarryError> {

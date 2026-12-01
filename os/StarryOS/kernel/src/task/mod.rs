@@ -282,8 +282,19 @@ impl ProcessData {
     pub(crate) fn migrate_cgroup(
         &self,
         target: Arc<ax_cgroup::CgroupNode>,
-    ) -> ax_cgroup::CgroupResult<()> {
-        self.cgroup.migrate(target)
+        authorize: impl FnOnce(&ax_cgroup::CgroupNode, &ax_cgroup::CgroupNode) -> crate::StarryResult,
+    ) -> crate::StarryResult {
+        self.cgroup.migrate(target, authorize)
+    }
+
+    /// Authorize and reserve a process in an explicitly selected target.
+    pub(crate) fn begin_cgroup_process_at(
+        &self,
+        child: ax_cgroup::ProcessId,
+        target: Arc<ax_cgroup::CgroupNode>,
+        authorize: impl FnOnce(&ax_cgroup::CgroupNode, &ax_cgroup::CgroupNode) -> crate::StarryResult,
+    ) -> crate::StarryResult<ax_cgroup::CgroupForkGuard> {
+        self.cgroup.begin_process_at(child, target, authorize)
     }
 
     /// Reserve one child task charge under this process transaction.
