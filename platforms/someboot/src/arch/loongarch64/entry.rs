@@ -187,7 +187,8 @@ fn rust_main() -> ! {
 
 fn efi_entry() {
     unsafe {
-        crate::efi_stub::setup_service(FW_ARG2 as _);
+        crate::efi_stub::setup_service(FW_ARG2 as _)
+            .expect("failed to prepare EFI service context");
         println!("UEFI setup.");
     }
 }

@@ -16,7 +16,7 @@ pub(crate) mod handoff;
 
 static INHERITED_EFI_HANDOFF: AtomicBool = AtomicBool::new(false);
 
-pub(super) fn prepare_service_context(_system_table: *const c_void) -> bool {
+pub(super) fn prepare_service_context(_system_table: *const c_void) -> uefi::Result<bool> {
     let inherited_handoff = inherited_handoff_available();
     #[cfg(feature = "boot-resources")]
     if inherited_handoff {
@@ -30,21 +30,22 @@ pub(super) fn prepare_service_context(_system_table: *const c_void) -> bool {
             .expect("inherited resource plan is not satisfied");
         }
     } else {
-        crate::boot_resources::prepare_static_plan();
+        crate::boot_resources::prepare_static_plan()?;
     }
     #[cfg(feature = "efi-handoff")]
     handoff::prepare_context(_system_table, inherited_handoff);
-    inherited_handoff
+    Ok(inherited_handoff)
 }
 
-pub(super) fn prepare_entry_payload(image_handle: Handle) {
+pub(super) fn prepare_entry_payload(image_handle: Handle) -> uefi::Result {
     let inherited_handoff = inherited_handoff_available();
     INHERITED_EFI_HANDOFF.store(inherited_handoff, Ordering::Release);
     if inherited_handoff {
         load_host_boot_payload();
     } else {
-        super::load_firmware_entry_payload(image_handle);
+        super::load_firmware_entry_payload(image_handle)?;
     }
+    Ok(())
 }
 
 pub(super) fn runtime_system_table(system_table: *mut SystemTable) -> *mut SystemTable {

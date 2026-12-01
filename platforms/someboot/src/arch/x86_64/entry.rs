@@ -21,7 +21,7 @@ pub extern "C" fn kernel_entry(
     }
 
     if efi_boot != 0 {
-        crate::efi_stub::setup_service(systemtable);
+        crate::efi_stub::setup_service(systemtable).expect("failed to prepare EFI service context");
         println!("UEFI setup.");
     }
 
