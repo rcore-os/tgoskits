@@ -41,7 +41,7 @@ const MAXIMUM_JOURNAL_SUPERBLOCK_WRITES_PER_RING_FILL: usize = 8;
 /// before mounting anything.
 const MAXIMUM_CUTS: usize = 200;
 
-/// The journal superblock magic and its two version-2 block types.
+/// The journal superblock magic and its two block types, version 1 and version 2.
 const JOURNAL_MAGIC: [u8; 4] = [0xc0, 0x3b, 0x39, 0x98];
 const JOURNAL_SUPERBLOCK_TYPES: [u8; 2] = [3, 4];
 /// Byte offset of `s_maxlen` in the journal superblock (big-endian).
