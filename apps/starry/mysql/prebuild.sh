@@ -13,7 +13,7 @@ mysql_tarball_name="${mysql_package_dir}.tar.xz"
 mysql_tarball_url="${MYSQL_TARBALL_URL:-https://dev.mysql.com/get/Downloads/MySQL-8.4/$mysql_tarball_name}"
 mysql_cache_dir="${MYSQL_CACHE_DIR:-$workspace/target/mysql}"
 mysql_rootfs_size="${MYSQL_ROOTFS_SIZE:-5G}"
-rootfs_release="${MYSQL_ROOTFS_RELEASE:-v0.0.5}"
+rootfs_release="${MYSQL_ROOTFS_RELEASE:-v0.0.15}"
 base_rootfs_archive_name="rootfs-${arch}-debian.img.tar.xz"
 base_rootfs_archive="${MYSQL_BASE_ROOTFS_ARCHIVE:-$workspace/target/axbuild/rootfs/$base_rootfs_archive_name}"
 base_rootfs_archive_url="${MYSQL_BASE_ROOTFS_ARCHIVE_URL:-https://github.com/rcore-os/tgosimages/releases/download/$rootfs_release/$base_rootfs_archive_name}"
@@ -178,7 +178,13 @@ prepare_debian_rootfs_archive() {
     fi
 
     mkdir -p "$(dirname "$base_rootfs_archive")"
-    wget --no-check-certificate -c -O "$base_rootfs_archive" "$base_rootfs_archive_url"
+    if ! wget --no-check-certificate -c -O "$base_rootfs_archive" "$base_rootfs_archive_url"; then
+        echo "error: failed to download $base_rootfs_archive_name from release $rootfs_release" >&2
+        echo "error: URL: $base_rootfs_archive_url" >&2
+        echo "error: set MYSQL_ROOTFS_RELEASE to an existing tgosimages tag, or pre-place" >&2
+        echo "error: the archive and set MYSQL_BASE_ROOTFS_ARCHIVE to its path" >&2
+        exit 1
+    fi
 }
 
 prepare_mysql_rootfs_image() {
