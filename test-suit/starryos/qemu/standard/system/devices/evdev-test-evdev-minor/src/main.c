@@ -6,6 +6,7 @@
 #include <sys/ioctl.h>
 #include <sys/syscall.h>
 #include <stdint.h>
+#include <string.h>
 #include <sys/time.h>
 #include <poll.h>
 #include <time.h>
@@ -31,6 +32,8 @@ struct input_id {
 #define EVIOCREVOKE _IOW('E', 0x91, int)
 #define EVIOCSCLOCKID _IOW('E', 0xa0, int)
 
+static const char *timestamp_device = "/dev/input/event0";
+
 static int64_t clock_nanoseconds(int clock)
 {
     struct timespec now = {0};
@@ -47,7 +50,7 @@ static void check_event_timestamps(void)
     int64_t before[4];
     unsigned observed = 0;
     for (size_t i = 0; i < 4; ++i) {
-        clients[i].fd = open("/dev/input/event0", O_RDONLY | O_NONBLOCK);
+        clients[i].fd = open(timestamp_device, O_RDONLY | O_NONBLOCK);
         clients[i].events = POLLIN;
         clients[i].revents = 0;
         CHECK(clients[i].fd >= 0, "open an independent input timestamp client");
@@ -183,8 +186,15 @@ static void check_open_clients(int first)
     close(alias);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    if (argc == 3 && strcmp(argv[1], "--clock-events-only") == 0) {
+        timestamp_device = argv[2];
+        TEST_START("evdev-clock-events");
+        check_event_timestamps();
+        TEST_DONE();
+    }
+
     TEST_START("evdev-minor");
 
     struct stat st;
