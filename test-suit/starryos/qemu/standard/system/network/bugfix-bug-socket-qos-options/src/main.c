@@ -242,7 +242,10 @@ static void test_tcp_receive_ttl_lifecycle(void)
             goto cleanup;
         }
         /* Readiness proves the handshake finished before the listener changes. */
-        if (i < 2 && !set_recv_ttl(duplicate, !inherited[i]))
+        if (i < 2 &&
+            (!set_recv_ttl(duplicate, !inherited[i]) ||
+             !set_recv_ttl(duplicate, inherited[i]) ||
+             !set_recv_ttl(duplicate, !inherited[i])))
             goto cleanup;
         accepted = (int)syscall(SYS_accept4, listener, NULL, NULL, SOCK_CLOEXEC);
         if (accepted < 0 ||
