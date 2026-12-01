@@ -20,11 +20,11 @@ use crate::{
     StarryError, StarryResult,
     file::{ResolveAtResult, memfd::Memfd, resolve_at, resolve_fd},
     mm::{
-        MAX_EXEC_ARG_BYTES, MmHandle, UserImageCredentials, load_user_app, new_user_image_builder,
+        MAX_EXEC_ARG_BYTES, MmHandle, load_exec_user_app, new_user_image_builder,
         validate_exec_arg_size, vm_load_string, vm_load_until_nul,
     },
     sync::{InterruptibleMutexExt, Mutex},
-    task::{TidNumber, future::block_on, zap_thread},
+    task::{ExecCredentialContext, TidNumber, future::block_on, zap_thread},
 };
 
 fn commit_address_space_handoff<OldAddressSpace>(
@@ -248,12 +248,12 @@ fn do_execve(
     // pinned now, so the post-teardown commit phase doesn't re-resolve
     // the pathname (the FS could change while siblings are being reaped).
     let mut image_builder = new_user_image_builder()?;
-    let cred = thr.cred();
-    let namespaces = proc_data.namespace_snapshot();
-    let credentials = UserImageCredentials::new(&cred, &namespaces.user_ns.lock_irqsave());
-    let loaded_image = load_user_app(&mut image_builder, loc, &path, &args, &envs, credentials)?;
+    let credentials = ExecCredentialContext::capture(thr);
+    let loaded_image =
+        load_exec_user_app(&mut image_builder, loc, &path, &args, &envs, &credentials)?;
     let prepared_image = image_builder.finish(loaded_image)?;
-    let (new_aspace, entry_point, user_stack_base, auxv) = prepared_image.into_parts();
+    let (new_aspace, entry_point, user_stack_base, auxv, prepared_credentials) =
+        prepared_image.into_parts();
 
     // Registration, runtime ownership and process metadata must all be ready
     // before the first sibling is killed, which is already irreversible.
@@ -368,15 +368,9 @@ fn do_execve(
         |old_memory| old_memory.retire(),
     );
 
-    // PR_SET_KEEPCAPS is deliberately not inherited by a new executable
-    // image. Do this only after crossing the point of no return so a failed
-    // exec leaves the caller's credential state untouched.
-    let old_cred = thr.cred();
-    if old_cred.keep_capabilities() {
-        let mut new_cred = (*old_cred).clone();
-        new_cred.set_keep_capabilities(false);
-        thr.set_cred(new_cred);
-    }
+    // Allocation and file validation finished before sibling teardown. Publish
+    // the prepared snapshot only after the new MM is installed.
+    thr.set_cred(prepared_credentials.into_cred());
 
     curr.set_name(&new_name);
     proc_data.set_exe_path(new_exe_path);

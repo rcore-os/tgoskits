@@ -201,7 +201,7 @@ fn commit_cred_with_id_rules(
     mut new: crate::task::Cred,
 ) {
     new.apply_id_change_capability_rules(old);
-    thread.set_cred(new);
+    thread.set_cred(Arc::new(new));
 }
 
 fn project_uid(current: &crate::task::UserTaskRef, id: u32) -> u32 {
@@ -776,7 +776,7 @@ pub fn sys_setgroups(
     let groups: Arc<[u32]> = Arc::from(groups.into_boxed_slice());
     let mut new = (*old).clone();
     new.groups = groups;
-    thread.set_cred(new);
+    thread.set_cred(Arc::new(new));
     Ok(0)
 }
 

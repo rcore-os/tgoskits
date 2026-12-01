@@ -20,7 +20,7 @@ use crate::{
     },
     namespace::UserNamespace,
     sync::Mutex,
-    task::Cred,
+    task::{Cred, ExecCredentialContext, PreparedExecCredentials},
 };
 
 /// Credential input for one unpublished image load.
@@ -30,6 +30,11 @@ use crate::{
 /// the ELF cache never owns process identity.
 pub struct UserImageCredentials<'a> {
     cred: &'a Cred,
+    identity: UserImageIdentity,
+}
+
+#[derive(Clone, Copy)]
+struct UserImageIdentity {
     uid: u32,
     euid: u32,
     gid: u32,
@@ -42,18 +47,29 @@ impl<'a> UserImageCredentials<'a> {
     pub fn new(cred: &'a Cred, user_namespace: &UserNamespace) -> Self {
         Self {
             cred,
-            uid: user_namespace.project_kernel_uid(cred.uid).unwrap_or(65534),
-            euid: user_namespace.project_kernel_uid(cred.euid).unwrap_or(65534),
-            gid: user_namespace.project_kernel_gid(cred.gid).unwrap_or(65534),
-            egid: user_namespace.project_kernel_gid(cred.egid).unwrap_or(65534),
-            // Linux in_group_p() uses fsgid and supplementary groups. A
-            // distinct fsgid can therefore require AT_SECURE even if the
-            // real and effective IDs are otherwise equal.
-            secure: cred.uid != cred.euid
-                || cred.gid != cred.egid
-                || (cred.egid != cred.fsgid && !cred.groups.contains(&cred.egid)),
+            identity: UserImageIdentity {
+                uid: user_namespace.project_kernel_uid(cred.uid).unwrap_or(65534),
+                euid: user_namespace
+                    .project_kernel_uid(cred.euid)
+                    .unwrap_or(65534),
+                gid: user_namespace.project_kernel_gid(cred.gid).unwrap_or(65534),
+                egid: user_namespace
+                    .project_kernel_gid(cred.egid)
+                    .unwrap_or(65534),
+                // Linux in_group_p() uses fsgid and supplementary groups. A
+                // distinct fsgid can therefore require AT_SECURE even if the
+                // real and effective IDs are otherwise equal.
+                secure: cred.uid != cred.euid
+                    || cred.gid != cred.egid
+                    || (cred.egid != cred.fsgid && !cred.groups.contains(&cred.egid)),
+            },
         }
     }
+}
+
+struct ImageCredentialPolicy<'a, F> {
+    access: &'a Cred,
+    prepare: F,
 }
 
 /// Largest argv/envp stack image accepted by execve.
@@ -127,35 +143,43 @@ pub struct UserImageBuilder {
 /// loader steps.  Identity and epoch bind the token to that exact attempt, so
 /// a token from an earlier ENOEXEC retry cannot publish a later image.
 #[must_use = "a loaded image token must be consumed by UserImageBuilder::finish"]
-pub struct LoadedUserImage {
+pub struct LoadedUserImage<P = ()> {
     space_id: AddressSpaceId,
     epoch: VmEpoch,
     entry: VirtAddr,
     stack: VirtAddr,
     auxv: Vec<AuxEntry>,
+    credentials: P,
 }
 
 /// A fully loaded image that has not yet crossed exec's point of no return.
 #[must_use = "a prepared user image must be installed or explicitly discarded"]
-pub struct PreparedUserImage {
+pub struct PreparedUserImage<P = ()> {
     aspace: AddrSpace,
     entry: VirtAddr,
     stack: VirtAddr,
     auxv: Vec<AuxEntry>,
+    credentials: P,
 }
 
-impl PreparedUserImage {
+impl<P> PreparedUserImage<P> {
     /// Consumes the unpublished typestate immediately before the caller creates
     /// the first [`super::MmHandle`] and installs it in a process transaction.
-    pub fn into_parts(self) -> (AddrSpace, VirtAddr, VirtAddr, Vec<AuxEntry>) {
-        (self.aspace, self.entry, self.stack, self.auxv)
+    pub fn into_parts(self) -> (AddrSpace, VirtAddr, VirtAddr, Vec<AuxEntry>, P) {
+        (
+            self.aspace,
+            self.entry,
+            self.stack,
+            self.auxv,
+            self.credentials,
+        )
     }
 }
 
 impl UserImageBuilder {
     /// Consumes a successfully loaded attempt after verifying that no later
     /// retry changed the builder contents represented by `loaded`.
-    pub fn finish(self, loaded: LoadedUserImage) -> StarryResult<PreparedUserImage> {
+    pub fn finish<P>(self, loaded: LoadedUserImage<P>) -> StarryResult<PreparedUserImage<P>> {
         if self.aspace.address_space_id() != loaded.space_id
             || self.aspace.vm_epoch() != loaded.epoch
         {
@@ -166,6 +190,7 @@ impl UserImageBuilder {
             entry: loaded.entry,
             stack: loaded.stack,
             auxv: loaded.auxv,
+            credentials: loaded.credentials,
         })
     }
 }
@@ -718,19 +743,23 @@ impl ElfCacheEntry {
 
 struct ElfLoader(LRUCache<ElfCacheEntry, 32>);
 
-type LoadResult = Result<(VirtAddr, Vec<AuxEntry>), Vec<u8>>;
+type LoadResult<P> = Result<(VirtAddr, Vec<AuxEntry>, P), Vec<u8>>;
 
 impl ElfLoader {
     const fn new() -> Self {
         Self(LRUCache::new())
     }
 
-    fn load(
+    fn load<P, F>(
         &mut self,
         uspace: &mut AddrSpace,
         loc: Location,
-        credentials: &UserImageCredentials<'_>,
-    ) -> StarryResult<LoadResult> {
+        policy: &ImageCredentialPolicy<'_, F>,
+    ) -> StarryResult<LoadResult<P>>
+    where
+        F: Fn(&Location) -> StarryResult<(UserImageIdentity, P)>,
+    {
+        let executable = loc.clone();
         if !self.0.touch(|e| e.borrow_cache().location().ptr_eq(&loc)) {
             match ElfCacheEntry::load(loc)? {
                 Ok(e) => {
@@ -741,6 +770,8 @@ impl ElfLoader {
                 }
             }
         }
+
+        let (identity, prepared_credentials) = (policy.prepare)(&executable)?;
 
         uspace.reset_uninstalled_for_loader()?;
         map_trampoline(uspace)?;
@@ -782,7 +813,7 @@ impl ElfLoader {
         let _interpreter_access;
         let (elf, ldso) = if let Some(ldso) = ldso {
             let loc = ax_fs_ng::vfs::current_fs_context().lock().resolve(ldso)?;
-            check_executable_access(&loc, credentials.cred)?;
+            check_executable_access(&loc, policy.access)?;
             _interpreter_access = ax_fs_ng::file::ExecutableFile::acquire(loc.clone())?;
             if !self.0.touch(|e| e.borrow_cache().location().ptr_eq(&loc)) {
                 let e = ElfCacheEntry::load(loc)?.map_err(|_| StarryError::InvalidInput)?;
@@ -824,11 +855,11 @@ impl ElfLoader {
             AuxType::HWCAP,
             crate::cpu_capabilities::elf_hwcap(),
         ));
-        auxv.push(AuxEntry::new(AuxType::UID, credentials.uid as _));
-        auxv.push(AuxEntry::new(AuxType::EUID, credentials.euid as _));
-        auxv.push(AuxEntry::new(AuxType::GID, credentials.gid as _));
-        auxv.push(AuxEntry::new(AuxType::EGID, credentials.egid as _));
-        auxv.push(AuxEntry::new(AuxType::SECURE, credentials.secure as _));
+        auxv.push(AuxEntry::new(AuxType::UID, identity.uid as _));
+        auxv.push(AuxEntry::new(AuxType::EUID, identity.euid as _));
+        auxv.push(AuxEntry::new(AuxType::GID, identity.gid as _));
+        auxv.push(AuxEntry::new(AuxType::EGID, identity.egid as _));
+        auxv.push(AuxEntry::new(AuxType::SECURE, identity.secure as _));
 
         debug!(
             "loader: entry={:#x} auxv_len={} has_ldso={} auxv_last_type={}",
@@ -840,7 +871,7 @@ impl ElfLoader {
                 .unwrap_or(usize::MAX),
         );
 
-        Ok(Ok((entry, auxv)))
+        Ok(Ok((entry, auxv, prepared_credentials)))
     }
 }
 
@@ -887,16 +918,59 @@ pub fn load_user_app(
     envs: &[String],
     credentials: UserImageCredentials<'_>,
 ) -> StarryResult<LoadedUserImage> {
+    let identity = credentials.identity;
+    let policy = ImageCredentialPolicy {
+        access: credentials.cred,
+        prepare: move |_: &Location| Ok((identity, ())),
+    };
+    load_user_app_with_credentials(builder, loc, path, args, envs, policy)
+}
+
+/// Loads an exec image with a credential plan prepared for its final ELF.
+pub(crate) fn load_exec_user_app(
+    builder: &mut UserImageBuilder,
+    loc: Location,
+    path: &str,
+    args: &[String],
+    envs: &[String],
+    context: &ExecCredentialContext,
+) -> StarryResult<LoadedUserImage<PreparedExecCredentials>> {
+    let policy = ImageCredentialPolicy {
+        access: context.old(),
+        prepare: |location: &Location| {
+            let prepared = context.prepare(location)?;
+            let identity = {
+                let namespace = context.user_namespace().lock_irqsave();
+                UserImageCredentials::new(prepared.cred(), &namespace).identity
+            };
+            Ok((identity, prepared))
+        },
+    };
+    load_user_app_with_credentials(builder, loc, path, args, envs, policy)
+}
+
+fn load_user_app_with_credentials<P, F>(
+    builder: &mut UserImageBuilder,
+    loc: Location,
+    path: &str,
+    args: &[String],
+    envs: &[String],
+    policy: ImageCredentialPolicy<'_, F>,
+) -> StarryResult<LoadedUserImage<P>>
+where
+    F: Fn(&Location) -> StarryResult<(UserImageIdentity, P)>,
+{
     let result = validate_exec_arg_size(args, envs).and_then(|()| {
-        load_user_app_with_depth(&mut builder.aspace, loc, path, args, envs, &credentials, 0)
+        load_user_app_with_depth(&mut builder.aspace, loc, path, args, envs, &policy, 0)
     });
     match result {
-        Ok((entry, stack, auxv)) => Ok(LoadedUserImage {
+        Ok((entry, stack, auxv, prepared_credentials)) => Ok(LoadedUserImage {
             space_id: builder.aspace.address_space_id(),
             epoch: builder.aspace.vm_epoch(),
             entry,
             stack,
             auxv,
+            credentials: prepared_credentials,
         }),
         Err(load_error) => {
             // This is an explicit, fallible abort in process context.  Drop is
@@ -945,20 +1019,24 @@ fn check_executable_access(loc: &Location, cred: &Cred) -> StarryResult<()> {
     }
 }
 
-fn load_user_app_with_depth(
+fn load_user_app_with_depth<P, F>(
     uspace: &mut AddrSpace,
     loc: Location,
     path: &str,
     args: &[String],
     envs: &[String],
-    credentials: &UserImageCredentials<'_>,
+    policy: &ImageCredentialPolicy<'_, F>,
     interpreter_depth: usize,
-) -> StarryResult<(VirtAddr, VirtAddr, Vec<AuxEntry>)> {
-    check_executable_access(&loc, credentials.cred)?;
+) -> StarryResult<(VirtAddr, VirtAddr, Vec<AuxEntry>, P)>
+where
+    F: Fn(&Location) -> StarryResult<(UserImageIdentity, P)>,
+{
+    check_executable_access(&loc, policy.access)?;
     let executable_file = ax_fs_ng::file::ExecutableFile::acquire(loc.clone())?;
 
-    let (entry, auxv) = match { ELF_LOADER.lock().load(uspace, loc, credentials)? } {
-        Ok((entry, auxv)) => (entry, auxv),
+    let (entry, auxv, prepared_credentials) = match { ELF_LOADER.lock().load(uspace, loc, policy)? }
+    {
+        Ok((entry, auxv, prepared_credentials)) => (entry, auxv, prepared_credentials),
         Err(data) => {
             if data.starts_with(b"#!") {
                 if interpreter_depth >= MAX_INTERPRETER_RECURSION {
@@ -989,7 +1067,7 @@ fn load_user_app_with_depth(
                     &new_args[0],
                     &new_args,
                     envs,
-                    credentials,
+                    policy,
                     interpreter_depth + 1,
                 );
             }
@@ -1032,5 +1110,5 @@ fn load_user_app_with_depth(
         MappingOperation::new_alloc(heap_start, PAGE_SIZE_4K, "[heap]"),
     )?;
 
-    Ok((entry, user_sp, auxv))
+    Ok((entry, user_sp, auxv, prepared_credentials))
 }
