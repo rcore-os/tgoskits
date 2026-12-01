@@ -59,6 +59,7 @@ use alloc::{
     vec::Vec,
 };
 
+#[cfg(feature = "sg2002")]
 use ax_lazyinit::OnceLock;
 use axfs_ng_vfs::{DeviceId, Filesystem, NodeFlags, SpecialNodeKind, VfsError, VfsResult};
 
