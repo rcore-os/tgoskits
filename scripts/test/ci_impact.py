@@ -617,19 +617,26 @@ def _affected_axtest_runs_in_arceos_ci(
 
 def _package_axtest_arches(package: dict) -> set[str]:
     package_metadata = package.get("metadata") or {}
-    docs_metadata = package_metadata.get("docs") or {}
-    if not isinstance(docs_metadata, dict):
-        raise ImpactError(f"invalid docs metadata for `{package['name']}`")
-    rustdoc_metadata = docs_metadata.get("rs") or {}
-    if not isinstance(rustdoc_metadata, dict):
-        raise ImpactError(f"invalid docs.rs metadata for `{package['name']}`")
-    declared_targets = rustdoc_metadata.get("targets")
+    axtest_metadata = package_metadata.get("axtest") or {}
+    if not isinstance(axtest_metadata, dict):
+        raise ImpactError(f"invalid axtest metadata for `{package['name']}`")
+    declared_targets = axtest_metadata.get("target_triples")
+    target_source = "axtest target_triples"
     if declared_targets is None:
-        return {"x86_64"}
+        docs_metadata = package_metadata.get("docs") or {}
+        if not isinstance(docs_metadata, dict):
+            raise ImpactError(f"invalid docs metadata for `{package['name']}`")
+        rustdoc_metadata = docs_metadata.get("rs") or {}
+        if not isinstance(rustdoc_metadata, dict):
+            raise ImpactError(f"invalid docs.rs metadata for `{package['name']}`")
+        if "targets" not in rustdoc_metadata:
+            return {"x86_64"}
+        declared_targets = rustdoc_metadata["targets"]
+        target_source = "docs.rs targets"
     if not isinstance(declared_targets, list) or any(
         not isinstance(target, str) for target in declared_targets
     ):
-        raise ImpactError(f"invalid docs.rs targets for `{package['name']}`")
+        raise ImpactError(f"invalid {target_source} for `{package['name']}`")
     target_to_arch = {target: arch for arch, target in ARCH_TARGETS.items()}
     supported_arches = {
         target_to_arch[target]
