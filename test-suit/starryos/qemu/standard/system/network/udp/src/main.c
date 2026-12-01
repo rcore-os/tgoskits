@@ -317,9 +317,138 @@ static int loopback_round_trip(void)
     return failed ? -1 : 0;
 }
 
+/* A configured loopback prefix owns its aliases, independently of exact host IPs. */
+static int loopback_alias_round_trip(void)
+{
+    static const unsigned int aliases[] = {0x7f000035, 0x7f000036};
+    struct sockaddr_in local = {
+        .sin_family = AF_INET,
+        .sin_addr.s_addr = htonl(0x7f172d43),
+    };
+    int servers[2] = {-1, -1};
+    int client = -1;
+    int failed = 1;
+    unsigned short shared_port = 0;
+    client = socket(AF_INET, SOCK_DGRAM, 0);
+    if (client < 0 || syscall(SYS_bind, client, &local, sizeof(local)) < 0) {
+        printf("UDP alias client bind: errno=%d\n", errno);
+        goto out;
+    }
+    socklen_t len = sizeof(local);
+    if (syscall(SYS_getsockname, client, &local, &len) < 0 ||
+        len != sizeof(local) || local.sin_addr.s_addr != htonl(0x7f172d43) ||
+        local.sin_port == 0) {
+        printf("UDP alias client local identity failed\n");
+        goto out;
+    }
+    for (int i = 0; i < 2; i++) {
+        struct sockaddr_in addr = {
+            .sin_family = AF_INET,
+            .sin_port = shared_port,
+            .sin_addr.s_addr = htonl(aliases[i]),
+        };
+        servers[i] = socket(AF_INET, SOCK_DGRAM, 0);
+        if (servers[i] < 0 || syscall(SYS_bind, servers[i], &addr, sizeof(addr)) < 0) {
+            printf("UDP alias server %d bind: errno=%d\n", i, errno);
+            goto out;
+        }
+        len = sizeof(addr);
+        if (syscall(SYS_getsockname, servers[i], &addr, &len) < 0 ||
+            len != sizeof(addr) || addr.sin_addr.s_addr != htonl(aliases[i]) ||
+            addr.sin_port == 0 || (i && addr.sin_port != shared_port)) {
+            printf("UDP alias server %d local identity failed\n", i);
+            goto out;
+        }
+        shared_port = addr.sin_port;
+    }
+    for (int i = 0; i < 2; i++) {
+        const char payload[] = "loopback alias";
+        struct sockaddr_in dst = {
+            .sin_family = AF_INET,
+            .sin_port = shared_port,
+            .sin_addr.s_addr = htonl(aliases[i]),
+        };
+        if (syscall(SYS_sendto, client, payload, sizeof(payload), 0, &dst, sizeof(dst)) !=
+            (long)sizeof(payload)) {
+            printf("UDP alias request %d failed: errno=%d\n", i, errno);
+            goto out;
+        }
+        struct pollfd ready[2] = {
+            {.fd = servers[i], .events = POLLIN},
+            {.fd = servers[1 - i], .events = POLLIN},
+        };
+        if (syscall(SYS_poll, ready, 2, 1000) != 1 ||
+            ready[0].revents != POLLIN || ready[1].revents != 0) {
+            printf("UDP alias request %d delivery failed: events=%#x/%#x\n",
+                   i, ready[0].revents, ready[1].revents);
+            goto out;
+        }
+        char buffer[32] = {0};
+        struct sockaddr_in peer = {0};
+        len = sizeof(peer);
+        if (syscall(SYS_recvfrom, servers[i], buffer, sizeof(buffer), MSG_DONTWAIT,
+                    &peer, &len) != (long)sizeof(payload) ||
+            memcmp(buffer, payload, sizeof(payload)) != 0 || len != sizeof(peer) ||
+            peer.sin_family != AF_INET || peer.sin_addr.s_addr != local.sin_addr.s_addr ||
+            peer.sin_port != local.sin_port) {
+            printf("UDP alias request %d peer or payload failed\n", i);
+            goto out;
+        }
+        if (syscall(SYS_sendto, servers[i], buffer, sizeof(payload), 0, &peer, len) !=
+            (long)sizeof(payload)) {
+            printf("UDP alias reply %d send failed: errno=%d\n", i, errno);
+            goto out;
+        }
+        struct pollfd reply = {.fd = client, .events = POLLIN};
+        if (syscall(SYS_poll, &reply, 1, 1000) != 1 || reply.revents != POLLIN) {
+            printf("UDP alias reply %d delivery failed: events=%#x\n", i, reply.revents);
+            goto out;
+        }
+        memset(buffer, 0, sizeof(buffer));
+        len = sizeof(peer);
+        if (syscall(SYS_recvfrom, client, buffer, sizeof(buffer), MSG_DONTWAIT,
+                    &peer, &len) != (long)sizeof(payload) ||
+            memcmp(buffer, payload, sizeof(payload)) != 0 || len != sizeof(peer) ||
+            peer.sin_family != AF_INET || peer.sin_addr.s_addr != dst.sin_addr.s_addr ||
+            peer.sin_port != dst.sin_port || local_port(client) != ntohs(local.sin_port)) {
+            printf("UDP alias reply %d source or local identity failed\n", i);
+            goto out;
+        }
+        printf("UDP alias %d round trip: exact addresses, shared server port, isolated delivery\n", i);
+    }
+    /* A connected Ethernet subnet is not a local-address prefix. */
+    struct sockaddr_in nonlocal = {
+        .sin_family = AF_INET,
+        .sin_addr.s_addr = htonl(0xc0000263),
+    };
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        goto out;
+    }
+    int accepted = syscall(SYS_bind, fd, &nonlocal, sizeof(nonlocal)) == 0;
+    close(fd);
+    if (accepted) {
+        printf("UDP nonlocal address incorrectly accepted\n");
+        goto out;
+    }
+    printf("UDP nonlocal address rejected\n");
+    failed = 0;
+out:
+    for (int i = 0; i < 2; i++) {
+        if (servers[i] >= 0) {
+            close(servers[i]);
+        }
+    }
+    if (client >= 0) {
+        close(client);
+    }
+    return failed ? -1 : 0;
+}
+
 int main(void)
 {
     int failed = loopback_round_trip() < 0;
+    failed |= loopback_alias_round_trip() < 0;
     failed |= ephemeral_bind_skips_busy_ports() < 0;
     if (failed) {
         printf("UDP_TEST_FAILED\n");
