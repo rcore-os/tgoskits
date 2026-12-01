@@ -140,9 +140,23 @@ class PlanContext:
     event_name: str
     head_repository: str = ""
     base_ref: str = ""
+    git_ref: str = ""
     enabled_boolean_inputs: frozenset[str] = frozenset()
     impact: CiImpact | None = None
     include_nightly: bool = False
+
+    @property
+    def uses_change_verification(self) -> bool:
+        """Topic pushes own the same incremental command as pull requests.
+
+        Mainline and tag pushes keep the complete manifest command. An absent
+        ref is conservative because it cannot establish a topic branch.
+        """
+        return self.event_name == "pull_request" or (
+            self.event_name == "push"
+            and self.git_ref.startswith("refs/heads/")
+            and self.git_ref not in {"refs/heads/dev", "refs/heads/main"}
+        )
 
 
 def load_catalog(manifests: Iterable[Path]) -> list[dict[str, Any]]:
@@ -767,7 +781,7 @@ def _normalize_suite_selection(
     # `pull_request_command` instead of the exact suite command. Both commands
     # already contain their own prerequisites, so the normalized command is kept
     # as-is instead of being replaced or concatenated with the selection.
-    if not _pull_request_command_override(template, context):
+    if not _incremental_command_override(template, context):
         row["command"] = selection.command
     row.update(
         {
@@ -890,16 +904,16 @@ def _suite_path_os(path: str) -> str | None:
     return None
 
 
-def _pull_request_command_override(
+def _incremental_command_override(
     check: dict[str, Any], context: PlanContext
 ) -> str | None:
-    """Returns a check's incremental pull-request command, if it applies.
+    """Returns the complete change-verification command, if it applies.
 
     The declared value is a complete replacement for the check's regular
     `command`, not a prefix to be combined with another command.
     """
     if (
-        context.event_name != "pull_request"
+        not context.uses_change_verification
         or context.impact is None
         or context.impact.full
     ):
@@ -935,7 +949,7 @@ def _normalize_check(check: dict[str, Any], context: PlanContext) -> dict[str, A
         download_xtask = True
 
     command = check["command"]
-    pull_request_command = _pull_request_command_override(check, context)
+    pull_request_command = _incremental_command_override(check, context)
     if pull_request_command:
         command = pull_request_command
 
@@ -1028,6 +1042,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--event-name", required=True)
     parser.add_argument("--head-repository", default="")
     parser.add_argument("--base-ref", default="")
+    parser.add_argument("--git-ref", default="")
     parser.add_argument("--since-ref", default="")
     parser.add_argument("--boolean-input", action="append", default=[])
     parser.add_argument("--apps", default="", help="Comma-separated Starry app names (manual starry-apps mode only)")
@@ -1064,17 +1079,20 @@ def _selection_names(raw: str) -> tuple[str, ...]:
 def main() -> int:
     args = _parse_args()
     impact = None
-    if args.mode == "main" and args.event_name == "pull_request":
-        impact = analyze_pull_request(WORKSPACE_ROOT, args.since_ref)
     context = PlanContext(
         repository=args.repository,
         repository_owner=args.repository_owner,
         event_name=args.event_name,
         head_repository=args.head_repository,
         base_ref=args.base_ref,
+        git_ref=args.git_ref,
         enabled_boolean_inputs=frozenset(args.boolean_input),
         impact=impact,
     )
+    if args.mode == "main" and context.uses_change_verification:
+        context = replace(
+            context, impact=analyze_pull_request(WORKSPACE_ROOT, args.since_ref)
+        )
     try:
         if args.mode == "main":
             checks = load_catalog(MAIN_PLAN_MANIFESTS)
