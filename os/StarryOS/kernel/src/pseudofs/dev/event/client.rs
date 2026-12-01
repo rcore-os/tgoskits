@@ -133,7 +133,7 @@ pub(crate) fn open_event_file(
         device.clients.retain(|client| client.strong_count() != 0);
         device.clients.push(Arc::downgrade(&client));
     }
-    let base = KernelFile::new(file, flags);
+    let base = KernelFile::new(file, flags)?;
     base.set_nonblocking(flags & O_NONBLOCK != 0)?;
     Ok(Arc::new(EventFile {
         base,

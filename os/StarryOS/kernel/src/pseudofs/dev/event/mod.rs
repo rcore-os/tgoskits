@@ -382,7 +382,7 @@ pub fn input_devices(fs: Arc<SimpleFs>) -> DirSchema {
         const BTN_MOUSE: usize = 0x110;
         let is_mouse = keys[BTN_MOUSE / 8] & (1 << (BTN_MOUSE % 8)) != 0;
 
-        let event_dev = Arc::new(EventDeviceNode::new(device));
+        let event_dev = Arc::new(EventDevice::new(device));
         event_dev.register_irq();
         let dev = DeviceNode::new(
             fs.clone(),
