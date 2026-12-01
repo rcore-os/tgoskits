@@ -6,6 +6,7 @@ int __skip = 0;
 int __observe = 0;
 
 extern int parts_dup_dup3_fcntl(void);
+extern int parts_kcmp(void);
 extern int parts_flock_basic(void);
 extern int parts_fcntl_lock(void);
 extern int parts_fcntl_rdlck(void);
@@ -17,6 +18,7 @@ int main(void)
     TEST_START("dup/dup3/fcntl/flock: full semantic validation v4");
 
     parts_dup_dup3_fcntl();
+    parts_kcmp();
     parts_flock_basic();
     parts_fcntl_lock();
     parts_fcntl_rdlck();
