@@ -340,6 +340,7 @@ static void check_opening_user_owns_slaves(void)
             fail("mount devpts for complete owner and terminal lifecycle");
             continue;
         }
+        fflush(NULL);
         pid_t child = fork();
         if (child == 0) {
             if (cases[i].filesystem_ids) {
