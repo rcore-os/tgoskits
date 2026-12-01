@@ -1010,10 +1010,11 @@ impl SimpleDirOps for DeviceAttributesDir {
                     format!("DEVNAME={devname}"),
                     format!("SUBSYSTEM={subsystem}"),
                 ];
-                if subsystem == "drm"
-                    && let Some(identity) = gpu_identity()
-                {
-                    body.push(format!("DRIVER={}", identity.driver_name));
+                if subsystem == "drm" {
+                    body.push("DEVTYPE=drm_minor".to_owned());
+                    if let Some(identity) = gpu_identity() {
+                        body.push(format!("DRIVER={}", identity.driver_name));
+                    }
                 }
                 if subsystem == "input" && devname.starts_with("input/event") {
                     body.extend(EVDEV_TAGS.iter().map(|tag| format!("{tag}=1")));
