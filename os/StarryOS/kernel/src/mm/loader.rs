@@ -18,9 +18,43 @@ use crate::{
         UserVirtualAddressLayout,
         aspace::{AddrSpace, AddressSpaceId, MappingOperation, VmEpoch},
     },
+    namespace::UserNamespace,
     sync::Mutex,
     task::Cred,
 };
+
+/// Credential input for one unpublished image load.
+///
+/// DAC checks keep the stable kernel IDs. The auxiliary vector carries their
+/// projection into the executing user namespace, captured before loading so
+/// the ELF cache never owns process identity.
+pub struct UserImageCredentials<'a> {
+    cred: &'a Cred,
+    uid: u32,
+    euid: u32,
+    gid: u32,
+    egid: u32,
+    secure: bool,
+}
+
+impl<'a> UserImageCredentials<'a> {
+    /// Captures identity for an exec that retains the current effective IDs.
+    pub fn new(cred: &'a Cred, user_namespace: &UserNamespace) -> Self {
+        Self {
+            cred,
+            uid: user_namespace.project_kernel_uid(cred.uid).unwrap_or(65534),
+            euid: user_namespace.project_kernel_uid(cred.euid).unwrap_or(65534),
+            gid: user_namespace.project_kernel_gid(cred.gid).unwrap_or(65534),
+            egid: user_namespace.project_kernel_gid(cred.egid).unwrap_or(65534),
+            // Linux in_group_p() uses fsgid and supplementary groups. A
+            // distinct fsgid can therefore require AT_SECURE even if the
+            // real and effective IDs are otherwise equal.
+            secure: cred.uid != cred.euid
+                || cred.gid != cred.egid
+                || (cred.egid != cred.fsgid && !cred.groups.contains(&cred.egid)),
+        }
+    }
+}
 
 /// Largest argv/envp stack image accepted by execve.
 ///
@@ -695,7 +729,7 @@ impl ElfLoader {
         &mut self,
         uspace: &mut AddrSpace,
         loc: Location,
-        cred: &Cred,
+        credentials: &UserImageCredentials<'_>,
     ) -> StarryResult<LoadResult> {
         if !self.0.touch(|e| e.borrow_cache().location().ptr_eq(&loc)) {
             match ElfCacheEntry::load(loc)? {
@@ -748,7 +782,7 @@ impl ElfLoader {
         let _interpreter_access;
         let (elf, ldso) = if let Some(ldso) = ldso {
             let loc = ax_fs_ng::vfs::current_fs_context().lock().resolve(ldso)?;
-            check_executable_access(&loc, cred)?;
+            check_executable_access(&loc, credentials.cred)?;
             _interpreter_access = ax_fs_ng::file::ExecutableFile::acquire(loc.clone())?;
             if !self.0.touch(|e| e.borrow_cache().location().ptr_eq(&loc)) {
                 let e = ElfCacheEntry::load(loc)?.map_err(|_| StarryError::InvalidInput)?;
@@ -790,11 +824,11 @@ impl ElfLoader {
             AuxType::HWCAP,
             crate::cpu_capabilities::elf_hwcap(),
         ));
-        auxv.push(AuxEntry::new(AuxType::UID, 0));
-        auxv.push(AuxEntry::new(AuxType::EUID, 0));
-        auxv.push(AuxEntry::new(AuxType::GID, 0));
-        auxv.push(AuxEntry::new(AuxType::EGID, 0));
-        auxv.push(AuxEntry::new(AuxType::SECURE, 0));
+        auxv.push(AuxEntry::new(AuxType::UID, credentials.uid as _));
+        auxv.push(AuxEntry::new(AuxType::EUID, credentials.euid as _));
+        auxv.push(AuxEntry::new(AuxType::GID, credentials.gid as _));
+        auxv.push(AuxEntry::new(AuxType::EGID, credentials.egid as _));
+        auxv.push(AuxEntry::new(AuxType::SECURE, credentials.secure as _));
 
         debug!(
             "loader: entry={:#x} auxv_len={} has_ldso={} auxv_last_type={}",
@@ -851,10 +885,10 @@ pub fn load_user_app(
     path: &str,
     args: &[String],
     envs: &[String],
-    cred: &Cred,
+    credentials: UserImageCredentials<'_>,
 ) -> StarryResult<LoadedUserImage> {
     let result = validate_exec_arg_size(args, envs).and_then(|()| {
-        load_user_app_with_depth(&mut builder.aspace, loc, path, args, envs, cred, 0)
+        load_user_app_with_depth(&mut builder.aspace, loc, path, args, envs, &credentials, 0)
     });
     match result {
         Ok((entry, stack, auxv)) => Ok(LoadedUserImage {
@@ -917,13 +951,13 @@ fn load_user_app_with_depth(
     path: &str,
     args: &[String],
     envs: &[String],
-    cred: &Cred,
+    credentials: &UserImageCredentials<'_>,
     interpreter_depth: usize,
 ) -> StarryResult<(VirtAddr, VirtAddr, Vec<AuxEntry>)> {
-    check_executable_access(&loc, cred)?;
+    check_executable_access(&loc, credentials.cred)?;
     let executable_file = ax_fs_ng::file::ExecutableFile::acquire(loc.clone())?;
 
-    let (entry, auxv) = match { ELF_LOADER.lock().load(uspace, loc, cred)? } {
+    let (entry, auxv) = match { ELF_LOADER.lock().load(uspace, loc, credentials)? } {
         Ok((entry, auxv)) => (entry, auxv),
         Err(data) => {
             if data.starts_with(b"#!") {
@@ -955,7 +989,7 @@ fn load_user_app_with_depth(
                     &new_args[0],
                     &new_args,
                     envs,
-                    cred,
+                    credentials,
                     interpreter_depth + 1,
                 );
             }

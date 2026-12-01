@@ -8,8 +8,8 @@ use ax_runtime::hal::cpu::user::UserContext;
 
 use crate::{
     file::{FD_TABLE, FileTable, new_file_table_scope},
-    mm::{MmHandle, load_user_app, new_user_image_builder},
-    namespace::NsProxy,
+    mm::{MmHandle, UserImageCredentials, load_user_app, new_user_image_builder},
+    namespace::{NsProxy, ROOT_USER_NS},
     pseudofs::{self, dev::tty},
     sync::{Mutex, RawSpinRwLock},
     task::{
@@ -54,6 +54,7 @@ pub fn init_candidates(paths: &[String], init_args: &[String], envs: &[String]) 
     ax_alloc::register_page_reclaim_fn(ax_fs_ng::vfs::page_cache_reclaim);
 
     let mut selected = None;
+    let root_cred = crate::task::Cred::root();
     for candidate in paths {
         let Ok(loc) = current_fs_context().lock().resolve(candidate) else {
             continue;
@@ -62,13 +63,14 @@ pub fn init_candidates(paths: &[String], init_args: &[String], envs: &[String]) 
             new_user_image_builder().expect("Failed to create unpublished user address space");
         let mut args = alloc::vec![candidate.clone()];
         args.extend_from_slice(init_args);
+        let credentials = UserImageCredentials::new(&root_cred, &ROOT_USER_NS.lock_irqsave());
         match load_user_app(
             &mut builder,
             loc.clone(),
             candidate,
             &args,
             envs,
-            &crate::task::Cred::root(),
+            credentials,
         ) {
             Ok(image) => {
                 selected = Some((loc, builder, image, args));
