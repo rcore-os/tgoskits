@@ -2239,7 +2239,13 @@ mod file_functional_tests {
             .expect_err("inode finalize failure must abort the extent truncate");
         assert_eq!(error.kind(), Ext4ErrorKind::Io);
 
-        let data = read_file(&mut jbd2_dev, &mut fs, "/extent-truncate-tail").unwrap();
+        let data = read_file(
+            &mut jbd2_dev,
+            &mut fs,
+            "/extent-truncate-tail",
+            MAXIMUM_READ_BYTES,
+        )
+        .unwrap();
         assert_eq!(data.len(), original.len());
         let first_changed = data.iter().zip(&original).position(|(now, was)| now != was);
         assert_eq!(
@@ -2277,7 +2283,13 @@ mod file_functional_tests {
             .expect_err("a failed tail zeroing write must abort the truncate");
         assert_eq!(error.kind(), Ext4ErrorKind::Io);
 
-        let data = read_file(&mut jbd2_dev, &mut fs, "/tail-zeroing-write").unwrap();
+        let data = read_file(
+            &mut jbd2_dev,
+            &mut fs,
+            "/tail-zeroing-write",
+            MAXIMUM_READ_BYTES,
+        )
+        .unwrap();
         assert_eq!(data.len(), original.len());
         let first_changed = data.iter().zip(&original).position(|(now, was)| now != was);
         assert_eq!(
