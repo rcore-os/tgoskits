@@ -36,7 +36,7 @@
 _Static_assert(BALLPICK_IVSHMEM_WIRE_CHECKSUM_OFFSET +
 		       sizeof(uint32_t) ==
 	       BALLPICK_IVSHMEM_WIRE_BYTES,
-	       "wire layout must fill one IVC record");
+	       "wire layout must fill one IVSHMEM record");
 _Static_assert(BALLPICK_IVSHMEM_WIRE_PAYLOAD_OFFSET +
 		       BALLPICK_IVSHMEM_PAYLOAD_BYTES ==
 	       BALLPICK_IVSHMEM_WIRE_CHECKSUM_OFFSET,
@@ -64,7 +64,7 @@ enum ballpick_ivshmem_io_result {
 };
 
 struct ballpick_ivshmem_run_state {
-	struct ivc *connection;
+	struct ivshmem *connection;
 	const struct ballpick_ivshmem_runtime *runtime;
 	uint16_t local_peer;
 	uint16_t peer;
@@ -260,7 +260,7 @@ send_frame(struct ballpick_ivshmem_run_state *state,
 		}
 		current = now_us(state);
 		slice_ms = io_slice_ms(current, deadline);
-		result = ivc_send(state->connection, frame,
+		result = ivshmem_send(state->connection, frame,
 				  BALLPICK_IVSHMEM_WIRE_BYTES, slice_ms);
 		if (result == 0) {
 			return BALLPICK_IVSHMEM_IO_OK;
@@ -295,7 +295,7 @@ receive_frame(struct ballpick_ivshmem_run_state *state,
 		}
 		current = now_us(state);
 		slice_ms = io_slice_ms(current, deadline);
-		result = ivc_recv(state->connection, frame,
+		result = ivshmem_recv(state->connection, frame,
 				  BALLPICK_IVSHMEM_WIRE_BYTES, slice_ms);
 		if (result == (int)BALLPICK_IVSHMEM_WIRE_BYTES) {
 			return BALLPICK_IVSHMEM_IO_OK;
@@ -332,7 +332,7 @@ wait_for_peer_close(struct ballpick_ivshmem_run_state *state)
 			return BALLPICK_IVSHMEM_IO_CANCELED;
 		}
 		slice_ms = io_slice_ms(now_us(state), deadline);
-		result = ivc_recv(state->connection, frame,
+		result = ivshmem_recv(state->connection, frame,
 				  BALLPICK_IVSHMEM_WIRE_BYTES, slice_ms);
 		if (result == -EPIPE) {
 			return BALLPICK_IVSHMEM_IO_OK;
@@ -586,13 +586,13 @@ ballpick_ivshmem_run(uint16_t local_peer, uint16_t peer,
 	    runtime->report == NULL ||
 	    (mode != BALLPICK_IVSHMEM_MODE_SEND &&
 	     mode != BALLPICK_IVSHMEM_MODE_REPLY) ||
-	    timeout_ms < 0 || timeout_ms > IVC_MAX_TIMEOUT_MS ||
+	    timeout_ms < 0 || timeout_ms > IVSHMEM_MAX_TIMEOUT_MS ||
 	    local_peer > 2U || peer == local_peer) {
 		return BALLPICK_IVSHMEM_RESULT_FAIL;
 	}
 
 	state.started_us = now_us(&state);
-	count = ivc_list_peers(peers, sizeof(peers) / sizeof(peers[0]));
+	count = ivshmem_list_peers(peers, sizeof(peers) / sizeof(peers[0]));
 	if (count != (int)(sizeof(peers) / sizeof(peers[0])) - 1) {
 		state.error = count < 0 ? count : -EINVAL;
 		result = BALLPICK_IVSHMEM_RESULT_FAIL;
@@ -619,7 +619,7 @@ ballpick_ivshmem_run(uint16_t local_peer, uint16_t peer,
 		goto report;
 	}
 
-	state.error = ivc_open_peer(peer, &state.connection);
+	state.error = ivshmem_open_peer(peer, &state.connection);
 	if (state.error != 0) {
 		result = BALLPICK_IVSHMEM_RESULT_FAIL;
 		goto report;
@@ -632,7 +632,7 @@ ballpick_ivshmem_run(uint16_t local_peer, uint16_t peer,
 
 report:
 	if (opened) {
-		close_result = ivc_close(state.connection);
+		close_result = ivshmem_close(state.connection);
 		state.connection = NULL;
 		if (result == BALLPICK_IVSHMEM_RESULT_PASS && close_result != 0) {
 			state.error = close_result;
@@ -711,7 +711,7 @@ int ballpick_ivshmem_parse_timeout_ms(const char *text, int32_t *timeout_ms)
 	if (timeout_ms == NULL) {
 		return -EINVAL;
 	}
-	result = parse_decimal(text, IVC_MAX_TIMEOUT_MS, &value);
+	result = parse_decimal(text, IVSHMEM_MAX_TIMEOUT_MS, &value);
 	if (result != 0) {
 		return result;
 	}

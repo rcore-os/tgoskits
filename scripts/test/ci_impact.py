@@ -63,25 +63,22 @@ CI_OWNED_APP_INPUTS = (
     (Path("apps/arceos/virtio-blk-test"), "axvisor:qemu:aarch64"),
     (Path("apps/arceos/pci-memory-test"), "axvisor:qemu:aarch64"),
     (Path("apps/arceos/ivshmem-pci"), "axvisor:qemu:aarch64"),
-    (Path("apps/arceos/ivc_publisher"), "axvisor:qemu:aarch64"),
-    (Path("apps/arceos/ivc_subscriber"), "axvisor:qemu:aarch64"),
+    (Path("apps/arceos/ivshmem_publisher"), "axvisor:qemu:aarch64"),
+    (Path("apps/arceos/ivshmem_subscriber"), "axvisor:qemu:aarch64"),
     # These heterogeneous peer sources feed the managed mix image bundle. A
     # source change selects the QEMU check, but the runtime uses the release.
-    (Path("apps/common/ivc"), "axvisor:qemu:aarch64"),
+    (Path("apps/common/ivshmem"), "axvisor:qemu:aarch64"),
     (Path("apps/linux/ivshmem"), "axvisor:qemu:aarch64"),
     (Path("apps/starry/ivshmem"), "axvisor:qemu:aarch64"),
     (Path("apps/zephyr/ivshmem"), "axvisor:qemu:aarch64"),
-    # StarryOS now owns its local v2 implementation, so changes to the Message
-    # V1 transport no longer reach AxVisor through the StarryOS dependency graph.
-    (Path("virtualization/axivc"), "axvisor:qemu:aarch64"),
 )
 
-# The mixed-OS QEMU case uses a managed guest image. Its StarryOS device-adapter
-# inputs still need normal package impact in addition to selecting that case.
+# These StarryOS device adapters and the shared transport crate feed the mixed
+# QEMU guests. Their other Cargo consumers also need normal package routing.
 STARRY_IVSHMEM_DEVICE_INPUTS = frozenset(
     {
-        Path("os/StarryOS/kernel/src/pseudofs/dev/axivc.rs"),
-        Path("os/StarryOS/kernel/src/pseudofs/dev/axivc_ivshmem.rs"),
+        Path("os/StarryOS/kernel/src/pseudofs/dev/ivshmem.rs"),
+        Path("os/StarryOS/kernel/src/pseudofs/dev/ivshmem_session.rs"),
     }
 )
 
@@ -299,7 +296,9 @@ def analyze_changed_paths(
         unknown_paths: list[Path] = []
 
         for path in impact_paths:
-            if path in STARRY_IVSHMEM_DEVICE_INPUTS:
+            if path in STARRY_IVSHMEM_DEVICE_INPUTS or _is_prefix(
+                path, Path("virtualization/axivshmem")
+            ):
                 input_selections.add("axvisor:qemu:aarch64")
             if _test_suite_os(path) is not None:
                 test_suite_paths.add(path.as_posix())

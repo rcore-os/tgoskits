@@ -2,7 +2,7 @@
 # common C workload as /init after this kernel build completes.
 target = "aarch64-unknown-none-softfloat"
 features = [
-    "starry-kernel/axivc-ivshmem",
+    "starry-kernel/ivshmem",
     "ax-driver/serial",
 ]
 log = "Info"

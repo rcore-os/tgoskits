@@ -1,4 +1,4 @@
-name: tgos_ivc
+name: tgos_ivshmem
 
 build:
   cmake: .

@@ -385,7 +385,7 @@ command = "cargo xtask clippy --all"
                 axvisor_rows = plan["axvisor_matrix"]["include"]
                 commands = "\n".join(row["command"] for row in axvisor_rows)
                 self.assertNotIn("timer-stress", commands)
-                self.assertNotIn("ivc-benchmark", commands)
+                self.assertNotIn("ivshmem-benchmark", commands)
                 self.assertNotIn("orangepi-5-plus-vcpu-perf", commands)
                 self.assertNotIn("--test-case ping", commands)
                 self.assertNotIn(
@@ -496,7 +496,7 @@ command = "cargo xtask clippy --all"
         # Only registered nightly suites route here; disabled suites fail planning.
         for path in (
             "apps/axvisor/normal/qemu-timer-stress/gicv3-timer-stress/qemu-aarch64.toml",
-            "benchmarks/axvisor/board-orangepi-5-plus/ivc-benchmark/benchmark/board-orangepi-5-plus-ivc-benchmark.toml",
+            "benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/board-orangepi-5-plus-ivshmem-benchmark.toml",
             "benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/performance/board-orangepi-5-plus-vcpu-perf.toml",
             "benchmarks/axvisor/board-orangepi-5-plus/task-switch/board-orangepi-5-plus-task-switch.toml",
             "benchmarks/starry/block-rw-bench/board-orangepi-5-plus.toml",
@@ -1371,7 +1371,7 @@ command = "true"
         )
         self.assertNotIn("test-orangepi-5-plus-dualguest-robot", nightly_rows)
         self.assertNotIn(
-            "test-axvisor-self-hosted-board-orangepi-5-plus-ivc-benchmark",
+            "test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem-benchmark",
             nightly_rows,
         )
         benchmark_rows = self.assert_unique_ids(
@@ -1381,7 +1381,7 @@ command = "true"
         )
         self.assertNotIn("test-orangepi-5-plus-dualguest-robot", benchmark_rows)
         self.assertIn(
-            "test-axvisor-self-hosted-board-orangepi-5-plus-ivc-benchmark",
+            "test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem-benchmark",
             benchmark_rows,
         )
 
@@ -1424,88 +1424,44 @@ command = "true"
                 self.assertTrue(any(re.search(pattern, f"DUAL_PICK_CI_FAIL guest={guest} status=1\n")
                                     for pattern in step["fail_regex"]))
 
-    def test_ivc_benchmark_board_runs_benchmark_from_guest_shell(self) -> None:
-        root = MODULE_PATH.parents[2]
+    def test_ivshmem_board_requires_complete_guest_results(self) -> None:
         case_dir = (
-            root / "benchmarks/axvisor/board-orangepi-5-plus/ivc-benchmark"
+            MODULE_PATH.parents[2]
+            / "benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark"
         )
-        vm_config = tomllib.loads(
-            (case_dir / "starry-axivc-benchmark.toml").read_text()
+        config = tomllib.loads(
+            (case_dir / "board-orangepi-5-plus-ivshmem-benchmark.toml").read_text()
         )
-        board_config = tomllib.loads(
-            (
-                case_dir / "benchmark/board-orangepi-5-plus-ivc-benchmark.toml"
-            ).read_text()
+        starry, exit_starry, zephyr, exit_zephyr = config["shell_check_steps"]
+        self.assertEqual(starry["shell_cmd"], "vm console 1")
+        self.assertEqual(
+            exit_starry["shell_prefix"], "IVSHMEM_STARRY_INIT BENCHMARK_EXIT=0 stable=idle"
         )
+        self.assertEqual(zephyr["shell_cmd"], "vm console 2")
+        self.assertEqual(exit_zephyr["shell_prefix"], "IVSHMEM Zephyr benchmark producer pass")
 
-        benchmark = "/usr/bin/ivc-starry-bench"
-        cmdline = vm_config["kernel"]["cmdline"]
-        # Avoid the rootfs systemd init: it cannot finish booting without
-        # kernel uevent netlink on this board.  Keep an interactive /bin/sh as
-        # PID 1 and run the benchmark from the guest shell as its child.
-        self.assertNotIn(benchmark, cmdline)
-        self.assertIn("init=/bin/sh", cmdline)
-        self.assertIn(
-            '-- -c "cd /root; export PS1=$USER@$HOSTNAME:~#; exec /bin/sh -i"',
-            cmdline,
-        )
-
-        steps = board_config["shell_check_steps"]
-        attach_indices = [
-            index
-            for index, step in enumerate(steps)
-            if step.get("shell_cmd", "").strip() == "vm console 1"
-        ]
-        launch_indices = [
-            index
-            for index, step in enumerate(steps)
-            if benchmark in step.get("shell_cmd", "")
-        ]
-        self.assertEqual(len(attach_indices), 1)
-        self.assertEqual(len(launch_indices), 1)
-        self.assertLess(attach_indices[0], launch_indices[0])
-
-        launch = steps[launch_indices[0]]
-        self.assertEqual(launch["shell_prefix"], "root@starry:")
-        pass_pattern = (
-            "(?m)^(?:\\[VM 1\\] )?AXVISOR_IVC_BENCH_RESULT=PASS "
-            "cases=4 testTime=100 bytes=1232076800 chunks=400\\s*$"
-        )
-        self.assertEqual(launch["success_regex"], [pass_pattern])
-        for pattern in launch["success_regex"]:
-            self.assertIsNone(re.search(pattern, launch["shell_cmd"]))
         marker = (
-            "AXVISOR_IVC_BENCH_RESULT=PASS cases=4 testTime=100 "
+            "AXVISOR_IVSHMEM_BENCH_RESULT=PASS cases=4 testTime=100 "
             "bytes=1232076800 chunks=400"
         )
-        self.assertTrue(
-            any(
-                re.search(pattern, f"{marker}\n")
-                for pattern in launch["success_regex"]
-            )
-        )
-        self.assertTrue(
-            any(
-                re.search(pattern, f"[VM 1] {marker}\n")
-                for pattern in launch["success_regex"]
-            )
-        )
-        mismatch = marker.replace("bytes=1232076800", "bytes=1232076799")
-        self.assertIsNone(re.search(pass_pattern, f"{mismatch}\n"))
-
-        fail_patterns = board_config["fail_regex"]
-        for sample in (
-            "Kernel panic - not syncing\n",
-            "panicked at kernel/src/task/exit.rs: Attempted to kill init!\n",
-            "AXIVC Starry benchmark peer ready failed\n",
-            "AXIVC Starry benchmark send failed\n",
-            "AXIVC Starry benchmark recv failed\n",
-            "AXIVC Zephyr-Starry benchmark failed\n",
+        patterns = starry["success_regex"]
+        for prefix in ("", "[VM 1] "):
+            line = prefix + marker + "\r\n"
+            self.assertTrue(any(re.search(pattern, line) for pattern in patterns), line)
+        for line in (
+            "echo " + marker,
+            marker.replace("chunks=400", "chunks=399"),
+            "[VM 2] " + marker,
         ):
-            with self.subTest(sample=sample):
-                self.assertTrue(
-                    any(re.search(pattern, sample) for pattern in fail_patterns)
-                )
+            self.assertFalse(any(re.search(pattern, line) for pattern in patterns), line)
+
+        for line in (
+            "Kernel panic - not syncing",
+            "[VM 1] IVSHMEM_STARRY_INIT FAIL reason=benchmark-exit",
+            "AXVISOR_IVSHMEM_BENCH_FAIL reason=timeout case=0 iteration=0",
+            "[VM 2] AXVISOR_IVSHMEM_BENCH_RESULT=FAIL reason=payload",
+        ):
+            self.assertTrue(any(re.search(pattern, line) for pattern in config["fail_regex"]), line)
 
     def test_single_client_robot_check_routing(self) -> None:
         root = MODULE_PATH.parents[2]
@@ -2066,7 +2022,7 @@ node_version = "latest"
                 )
 
     def test_ci_owned_app_inputs_route_to_registered_qemu_case(self) -> None:
-        path = "apps/common/ivc/include/ivc.h"
+        path = "apps/common/ivshmem/include/ivshmem.h"
         impact = ci_impact.analyze_changed_paths(
             ci_plan.WORKSPACE_ROOT, [Path(path)], {}
         )
@@ -2087,7 +2043,7 @@ node_version = "latest"
         )
 
     def test_starry_ivshmem_adapter_routes_to_starry_and_mix_qemu(self) -> None:
-        path = "os/StarryOS/kernel/src/pseudofs/dev/axivc_ivshmem.rs"
+        path = "os/StarryOS/kernel/src/pseudofs/dev/ivshmem_session.rs"
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             package_dirs = {

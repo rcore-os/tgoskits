@@ -10,8 +10,8 @@ from pathlib import Path
 VCPU_SAMPLE_PATTERN = re.compile(r"VCPU_PERF_SAMPLE\s+(?P<fields>.+)")
 VCPU_RESULT_PATTERN = re.compile(r"VCPU_PERF_RESULT\s+(?P<fields>.+)")
 TASK_SWITCH_PATTERN = re.compile(r"AXVISOR_TASK_SWITCH_GROUP_SUMMARY\s+(?P<fields>.+)")
-IVC_RESULT_PATTERN = re.compile(r"AXVISOR_IVC_BENCH_RESULT=(?P<status>\S+)\s*(?P<fields>.*)")
-IVC_CASE_PATTERN = re.compile(
+IVSHMEM_RESULT_PATTERN = re.compile(r"AXVISOR_IVSHMEM_BENCH_RESULT=(?P<status>\S+)\s*(?P<fields>.*)")
+IVSHMEM_CASE_PATTERN = re.compile(
     r"average\s+sendBandwidth\s*=\s*(?P<send>[\d.]+)\s*MB/s\s*,\s*"
     r"average\s+receiveBandwidth\s*=\s*(?P<receive>[\d.]+)\s*MB/s\s*,\s*"
     r"testTime\s*=\s*(?P<test_time>\d+)\s*,\s*"
@@ -121,7 +121,7 @@ def human_datasize(value: int) -> str:
     return str(value)
 
 
-def ivc_case_table(cases: list[dict[str, str]]) -> str:
+def ivshmem_case_table(cases: list[dict[str, str]]) -> str:
     headers = ["datasize", "sendBandwidth (MB/s)", "receiveBandwidth (MB/s)", "testTime"]
     rows = [
         [
@@ -132,11 +132,11 @@ def ivc_case_table(cases: list[dict[str, str]]) -> str:
         ]
         for case in sorted(cases, key=lambda case: int(case["datasize"]))
     ]
-    return markdown_table("AXIVC benchmark per-case bandwidth", headers, rows)
+    return markdown_table("IVSHMEM benchmark per-case bandwidth", headers, rows)
 
 
 def render_report(check_id: str, check_name: str, log_text: str) -> str:
-    vcpu_samples, vcpu_results, ivc_cases, ivc_results, task_switch_groups = parse_log(
+    vcpu_samples, vcpu_results, ivshmem_cases, ivshmem_results, task_switch_groups = parse_log(
         log_text
     )
     starry_metrics = render_starry_benchmarks(log_text)
@@ -153,9 +153,9 @@ def render_report(check_id: str, check_name: str, log_text: str) -> str:
             key_value_table("vCPU throughput result", vcpu_results)
             if vcpu_results
             else "",
-            ivc_case_table(ivc_cases) if ivc_cases else "",
-            key_value_table("AXIVC benchmark result", ivc_results)
-            if ivc_results
+            ivshmem_case_table(ivshmem_cases) if ivshmem_cases else "",
+            key_value_table("IVSHMEM benchmark result", ivshmem_results)
+            if ivshmem_results
             else "",
             markdown_table(
                 "Starry benchmark metrics",
@@ -189,8 +189,8 @@ def parse_log(log_text: str) -> tuple[
 ]:
     vcpu_samples: list[dict[str, str]] = []
     vcpu_results: list[dict[str, str]] = []
-    ivc_cases: list[dict[str, str]] = []
-    ivc_results: list[dict[str, str]] = []
+    ivshmem_cases: list[dict[str, str]] = []
+    ivshmem_results: list[dict[str, str]] = []
     task_switch_groups: list[dict[str, str]] = []
     for raw_line in log_text.splitlines():
         line = strip_line_prefixes(raw_line)
@@ -200,8 +200,8 @@ def parse_log(log_text: str) -> tuple[
             vcpu_samples.append(parse_fields(match.group("fields")))
         if match := VCPU_RESULT_PATTERN.search(line):
             vcpu_results.append(parse_fields(match.group("fields")))
-        if match := IVC_CASE_PATTERN.search(line):
-            ivc_cases.append(
+        if match := IVSHMEM_CASE_PATTERN.search(line):
+            ivshmem_cases.append(
                 {
                     "datasize": match.group("datasize"),
                     "send": match.group("send"),
@@ -209,11 +209,11 @@ def parse_log(log_text: str) -> tuple[
                     "test_time": match.group("test_time"),
                 }
             )
-        if match := IVC_RESULT_PATTERN.search(line):
+        if match := IVSHMEM_RESULT_PATTERN.search(line):
             fields = {"status": match.group("status")}
             fields.update(parse_fields(match.group("fields")))
-            ivc_results.append(fields)
-    return vcpu_samples, vcpu_results, ivc_cases, ivc_results, task_switch_groups
+            ivshmem_results.append(fields)
+    return vcpu_samples, vcpu_results, ivshmem_cases, ivshmem_results, task_switch_groups
 
 
 def metric_datasize(datasize: str) -> str:
@@ -222,7 +222,7 @@ def metric_datasize(datasize: str) -> str:
 
 def render_benchmarks(log_text: str) -> list[dict[str, object]]:
     """Metrics in github-action-benchmark's customBiggerIsBetter JSON format."""
-    _, vcpu_results, ivc_cases, _, task_switch_groups = parse_log(log_text)
+    _, vcpu_results, ivshmem_cases, _, task_switch_groups = parse_log(log_text)
     benchmarks: list[dict[str, object]] = []
     for result in vcpu_results:
         if "blocks_per_second" in result:
@@ -233,14 +233,14 @@ def render_benchmarks(log_text: str) -> list[dict[str, object]]:
                     "value": float(result["blocks_per_second"]),
                 }
             )
-    for case in sorted(ivc_cases, key=lambda case: int(case["datasize"])):
+    for case in sorted(ivshmem_cases, key=lambda case: int(case["datasize"])):
         label = metric_datasize(case["datasize"])
         benchmarks.append(
-            {"name": f"ivc-bench/send/{label}", "unit": "MB/s", "value": float(case["send"])}
+            {"name": f"ivshmem-bench/send/{label}", "unit": "MB/s", "value": float(case["send"])}
         )
         benchmarks.append(
             {
-                "name": f"ivc-bench/receive/{label}",
+                "name": f"ivshmem-bench/receive/{label}",
                 "unit": "MB/s",
                 "value": float(case["receive"]),
             }

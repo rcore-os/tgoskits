@@ -9,6 +9,6 @@ project(ballpick_ivshmem_roundtrip)
 target_include_directories(
   app PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/..
-  ${CMAKE_CURRENT_SOURCE_DIR}/../../../../../../../common/ivc/include)
+  ${CMAKE_CURRENT_SOURCE_DIR}/../../../../../../../common/ivshmem/include)
 target_sources(app PRIVATE src/main.c ../roundtrip.c)
 target_compile_definitions(app PRIVATE BALLPICK_LOCAL_PEER_ID=2)

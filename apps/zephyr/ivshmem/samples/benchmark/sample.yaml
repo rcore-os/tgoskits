@@ -1,6 +1,6 @@
 sample:
-  name: TGOS IVC Starry benchmark producer
+  name: TGOS IVSHMEM Starry benchmark producer
 tests:
-  sample.tgos_ivc.starry_benchmark:
-    tags: ivc
+  sample.tgos_ivshmem.starry_benchmark:
+    tags: ivshmem
     platform_allow: orangepi_5_plus_rk3588

@@ -1,6 +1,6 @@
 [base]
 id = 1
-name = "linux-ivc-publisher"
+name = "linux-ivshmem-publisher"
 guest_type = "virtualized"
 cpu_num = 1
 phys_cpu_ids = [0x00]
@@ -20,7 +20,7 @@ passthrough = []
 disabled = []
 
 [[devices.virtual]]
-id = "ivc0"
+id = "ivshmem0"
 model = "ivshmem-pci"
 group_id = 9
 peer_id = 0

@@ -1,6 +1,6 @@
 # AxVisor ivshmem 实现总览
 
-AxVisor 的 `ivshmem-pci` 虚拟设备让同一通信组内的客户机通过共享内存交换消息和载荷。宿主分配共享页并控制各客户机的写权限。客户机通过 PCI 发现设备，经共享环发送消息，并用门铃通知对端。应用通过各操作系统的 IVC 接口打开会话。
+AxVisor 的 `ivshmem-pci` 虚拟设备让同一通信组内的客户机通过共享内存交换消息和载荷。宿主分配共享页并控制各客户机的写权限。客户机通过 PCI 发现设备，经共享环发送消息，并用门铃通知对端。应用通过各操作系统的 ivshmem 接口打开会话。
 
 ## 1. 设备与共享内存
 
@@ -8,15 +8,15 @@ AxVisor 的 `ivshmem-pci` 虚拟设备让同一通信组内的客户机通过共
 
 ### 1.1 整体架构
 
-图中取同一通信组的两个客户机，展示从应用到共享页的路径。`axvm` 把每个客户机的 PCI 端点与 `axdevice` 管理的共享链路接起来。每个客户机内的适配层建立 BAR 映射并接入 `axivc`，由 `axivc` 管理应用使用的会话。
+图中取同一通信组的两个客户机，展示从应用到共享页的路径。`axvm` 把每个客户机的 PCI 端点与 `axdevice` 管理的共享链路接起来。每个客户机内的适配层建立 BAR 映射并接入 `axivshmem`，由 `axivshmem` 管理应用使用的会话。
 
 ```mermaid
 flowchart TB
     subgraph A["客户机 A"]
-        AppA["应用"] --> IvcA["客户机适配与 axivc 会话"]
+        AppA["应用"] --> GuestA["客户机适配与 axivshmem 会话"]
     end
     subgraph B["客户机 B"]
-        AppB["应用"] --> IvcB["客户机适配与 axivc 会话"]
+        AppB["应用"] --> GuestB["客户机适配与 axivshmem 会话"]
     end
     subgraph Host["AxVisor"]
         PciA["A 的 PCI 端点"]
@@ -24,13 +24,13 @@ flowchart TB
         Link["axdevice 共享链路"]
         Mem["BAR2 共享页：状态与各端输出区"]
     end
-    IvcA <-->|"BAR0 / BAR1"| PciA
-    IvcB <-->|"BAR0 / BAR1"| PciB
+    GuestA <-->|"BAR0 / BAR1"| PciA
+    GuestB <-->|"BAR0 / BAR1"| PciB
     PciA <-->|"门铃与事件"| Link
     PciB <-->|"门铃与事件"| Link
     Link -->|"分配共享页、管理代际"| Mem
-    IvcA <-->|"BAR2：写 A、读 B"| Mem
-    IvcB <-->|"BAR2：写 B、读 A"| Mem
+    GuestA <-->|"BAR2：写 A、读 B"| Mem
+    GuestB <-->|"BAR2：写 B、读 A"| Mem
 ```
 
 客户机直接读写 BAR2 中的消息和载荷。BAR0 用于敲门铃与查看待处理事件，BAR1 中的 MSI-X 表用于配置中断投递。中断可用时，AxVisor 经目标客户机的虚拟 ITS 投递 MSI-X。轮询后端也可以读取事件寄存器和协议状态来推进会话。[设备资源与中断](../../virtualization/axvm/src/configured/devices/ivshmem_pci.rs) · [轮询后端](../../apps/linux/ivshmem/lib/backend_polling.c)
@@ -77,19 +77,19 @@ BAR0 是一页 4 KiB 的独立寄存器空间。客户机读取槽位号和区�
 
 `IvshmemLinkRegistry` 为每个组管理共享链路和槽位预留。运行端持有预留，退出时先撤销 BAR2 映射，再分离端点。最后一个预留释放后，`IvshmemLink` 清理该槽位的状态项和输出区、递增 `peer_epoch`，再将槽位归还为 `Vacant`。对端据此识别失效会话，同号重建的客户机可以在清理后接管槽位。[链路与槽位管理](../../virtualization/axdevice/src/ivshmem/link.rs)
 
-宿主在设备复位时也会清除状态项并更新代际，此时槽位仍由当前客户机持有。普通应用关闭并重开一条 lane 时，Message V1 用协议头里的会话代际（`incarnation`）识别新旧会话。宿主 `peer_epoch` 记录设备槽位的生命周期，协议 `incarnation` 记录这个设备上各条会话的生命周期。[槽位复位](../../virtualization/axdevice/src/ivshmem/link.rs) · [会话状态](../../virtualization/axivc/src/ivshmem/mod.rs)
+宿主在设备复位时也会清除状态项并更新代际，此时槽位仍由当前客户机持有。普通应用关闭并重开一条 lane 时，Message V1 用协议头里的会话代际（`incarnation`）识别新旧会话。宿主 `peer_epoch` 记录设备槽位的生命周期，协议 `incarnation` 记录这个设备上各条会话的生命周期。[槽位复位](../../virtualization/axdevice/src/ivshmem/link.rs) · [会话状态](../../virtualization/axivshmem/src/ivshmem/mod.rs)
 
 ## 2. 消息与应用接口
 
-`axivc` 在共享输出区上实现 Message V1 的会话、消息环和载荷描述符。设备发现、页表映射和通知由客户机适配层负责。采用这种分工后，各客户机可以使用同一套环布局和会话语义。[axivc 协议包](../../virtualization/axivc/README_CN.md)
+`axivshmem` 在共享输出区上实现 Message V1 的会话、消息环和载荷描述符。设备发现、页表映射和通知由客户机适配层负责。采用这种分工后，各客户机可以使用同一套环布局和会话语义。[axivshmem 协议包](../../virtualization/axivshmem/README_CN.md)
 
 ### 2.1 通道与会话
 
-启用 `message_lanes` 时，`IvshmemLaneLayout` 在每个本端输出区为每个远端划出一条独立 lane。每条 lane 的前 8192 字节包含 256 字节协议头和 31 个 256 字节槽。共享载荷窗口从偏移 8192 开始，大小取决于 lane 步长。双节点配置也可以关闭 lanes，以各自的整个输出区建立一条会话。[lane 布局](../../virtualization/axivc/src/ivshmem/lanes.rs) · [Message V1 布局](../../virtualization/axivc/src/ivshmem/mod.rs)
+启用 `message_lanes` 时，`IvshmemLaneLayout` 在每个本端输出区为每个远端划出一条独立 lane。每条 lane 的前 8192 字节包含 256 字节协议头和 31 个 256 字节槽。共享载荷窗口从偏移 8192 开始，大小取决于 lane 步长。双节点配置也可以关闭 lanes，以各自的整个输出区建立一条会话。[lane 布局](../../virtualization/axivshmem/src/ivshmem/lanes.rs) · [Message V1 布局](../../virtualization/axivshmem/src/ivshmem/mod.rs)
 
-每个所有者的 lane 按远端 `peer_id` 递增排列，跳过本端槽位号。一对客户机的双向会话占用两条 lane，每端的输出区各有一条。以 A 发给 B 为例，发送槽和发送游标在 A 的 lane，B 对这些消息的消费游标在 B 的 lane。发送方根据对端发布的消费进度判断哪些槽可以复用。[lane 定位](../../virtualization/axivc/src/ivshmem/lanes.rs) · [共享环实现](../../virtualization/axivc/src/ivshmem/channel.rs)
+每个所有者的 lane 按远端 `peer_id` 递增排列，跳过本端槽位号。一对客户机的双向会话占用两条 lane，每端的输出区各有一条。以 A 发给 B 为例，发送槽和发送游标在 A 的 lane，B 对这些消息的消费游标在 B 的 lane。发送方根据对端发布的消费进度判断哪些槽可以复用。[lane 定位](../../virtualization/axivshmem/src/ivshmem/lanes.rs) · [共享环实现](../../virtualization/axivshmem/src/ivshmem/channel.rs)
 
-`IvshmemMessagePort::begin_session()` 发布本端会话代际，双方各自确认对端代际后，`IvshmemSessionState` 进入 `Ready`。下图展示会话就绪后，一条普通记录的发布与消费顺序。图中的 BAR2 参与者代表两端直接访问的一组共享页。[会话实现](../../virtualization/axivc/src/ivshmem/mod.rs)
+`IvshmemMessagePort::begin_session()` 发布本端会话代际，双方各自确认对端代际后，`IvshmemSessionState` 进入 `Ready`。下图展示会话就绪后，一条普通记录的发布与消费顺序。图中的 BAR2 参与者代表两端直接访问的一组共享页。[会话实现](../../virtualization/axivshmem/src/ivshmem/mod.rs)
 
 ```mermaid
 sequenceDiagram
@@ -103,19 +103,19 @@ sequenceDiagram
     A->>Mem: 读取 B 的消费游标，确认可复用的槽
 ```
 
-接收端由中断唤醒或主动轮询环。协议检查双方会话代际，如果本端或远端代际变化、对端撤回确认，旧会话随之失效。应用关闭旧句柄并重新打开，由收发操作推进下一轮握手。[会话状态判定](../../virtualization/axivc/src/ivshmem/mod.rs)
+接收端由中断唤醒或主动轮询环。协议检查双方会话代际，如果本端或远端代际变化、对端撤回确认，旧会话随之失效。应用关闭旧句柄并重新打开，由收发操作推进下一轮握手。[会话状态判定](../../virtualization/axivshmem/src/ivshmem/mod.rs)
 
 ### 2.2 应用记录与共享载荷
 
-公共 C ABI `ivc.h` 提供 `ivc_list_peers()` 和 `ivc_open_peer()`，分别用于查询可寻址的远端槽位和按槽位打开会话。双端应用可用 `ivc_open()`。`ivc_send()` 和 `ivc_recv()` 交换 1 至 48 字节的完整应用记录。收发调用的超时包含握手，确认会话失效后返回 `-EPIPE`。[应用接口](../../apps/common/ivc/include/ivc.h)
+公共 C ABI `ivshmem.h` 提供 `ivshmem_list_peers()` 和 `ivshmem_open_peer()`，分别用于查询可寻址的远端槽位和按槽位打开会话。双端应用可用 `ivshmem_open()`。`ivshmem_send()` 和 `ivshmem_recv()` 交换 1 至 48 字节的完整应用记录。收发调用的超时包含握手，确认会话失效后返回 `-EPIPE`。[应用接口](../../apps/common/ivshmem/include/ivshmem.h)
 
-需要传输大块数据时，双方按会话协商载荷描述符功能。`ivc_write_shared()` 获得发送额度后在本端载荷窗口写入数据，再发布偏移、长度和序号。`ivc_read_shared()` 校验描述符，消费载荷并在本端输出区确认。发送方收到确认后可以复用载荷窗口。Rust 的 `IvshmemPayloadWriter::write_bytes()` 和 `IvshmemPayloadView::read_bytes()` 提供有界访问。[载荷协议](../../virtualization/axivc/src/ivshmem/payload.rs) · [C 载荷接口](../../apps/common/ivc/include/ivc.h)
+需要传输大块数据时，双方按会话协商载荷描述符功能。`ivshmem_write_shared()` 获得发送额度后在本端载荷窗口写入数据，再发布偏移、长度和序号。`ivshmem_read_shared()` 校验描述符，消费载荷并在本端输出区确认。发送方收到确认后可以复用载荷窗口。Rust 的 `IvshmemPayloadWriter::write_bytes()` 和 `IvshmemPayloadView::read_bytes()` 提供有界访问。[载荷协议](../../virtualization/axivshmem/src/ivshmem/payload.rs) · [C 载荷接口](../../apps/common/ivshmem/include/ivshmem.h)
 
-`ivc_list_peers()` 包含尚未上线的可寻址槽位，`ivc_open_peer()` 可以先返回句柄，收发调用再等待握手。C ABI 的 `timeout_ms = 0` 表示尝试一次，正值最多为 `60000`。同一个句柄上的调用应串行执行，载荷回调中的共享内存指针只在当次回调内有效。[句柄和超时契约](../../apps/common/ivc/include/ivc.h)
+`ivshmem_list_peers()` 包含尚未上线的可寻址槽位，`ivshmem_open_peer()` 可以先返回句柄，收发调用再等待握手。C ABI 的 `timeout_ms = 0` 表示尝试一次，正值最多为 `60000`。同一个句柄上的调用应串行执行，载荷回调中的共享内存指针只在当次回调内有效。[句柄和超时契约](../../apps/common/ivshmem/include/ivshmem.h)
 
 | 应用侧返回值 | 如何处理 |
 | --- | --- |
-| `-EDESTADDRREQ` | 当前配置有多个远端槽位，选择目标后调用 `ivc_open_peer()`。 |
+| `-EDESTADDRREQ` | 当前配置有多个远端槽位，选择目标后调用 `ivshmem_open_peer()`。 |
 | `-EAGAIN` | 握手、发送额度或待接收数据在限时内未就绪，可按应用的超时策略再次尝试。 |
 | `-ENOSPC`（接收记录） | 下一条记录仍在队列中，扩大接收缓冲后再次读取。 |
 | `-EPIPE` | 会话已失效，关闭并重开。若错误发生在发布之后，应由应用按自身的消息语义判断是否重发。 |
@@ -126,10 +126,10 @@ sequenceDiagram
 
 | 客户机 | 应用入口与设备职责 |
 | --- | --- |
-| ArceOS | `IvcDevice::discover()` 探测端点，Rust `ivc_*` 接口提供槽位查询、会话和载荷操作。[ArceOS 适配](../../apps/arceos/ivshmem-pci/src/ivc.rs) |
-| StarryOS | 内核通过 `/dev/axivc*` 提供会话，并限制载荷 `mmap` 的范围和权限。C 适配层实现 `ivc.h`。[内核设备接口](../../os/StarryOS/kernel/src/pseudofs/dev/axivc.rs) · [C 适配](../../apps/starry/ivshmem/src/starry_axivc.c) |
-| Zephyr | `tgos_ivc_zephyr.c` 绑定 PCI、MMU 和 MSI-X，`ivc_zephyr.c` 提供公共 C ABI。[设备驱动](../../apps/zephyr/ivshmem/src/tgos_ivc_zephyr.c) · [C 适配](../../apps/zephyr/ivshmem/src/ivc_zephyr.c) |
-| Linux | 应用链接 `liblinux_ivc.a`，用户态轮询推进会话。WB 由 `ivshmem.ko` 提供 `/dev/tgos-ivshmem-<BDF>` 映射。[轮询后端](../../apps/linux/ivshmem/lib/backend_polling.c) · [WB 模块](../../apps/linux/ivshmem/bar2-wb/ivshmem.c) |
+| ArceOS | `IvshmemDevice::discover()` 探测端点，Rust `ivshmem_*` 接口提供槽位查询、会话和载荷操作。[ArceOS 适配](../../apps/arceos/ivshmem-pci/src/ivshmem.rs) |
+| StarryOS | 内核通过 `/dev/ivshmem*` 提供会话，并限制载荷 `mmap` 的范围和权限。C 适配层实现 `ivshmem.h`。[内核设备接口](../../os/StarryOS/kernel/src/pseudofs/dev/ivshmem.rs) · [C 适配](../../apps/starry/ivshmem/src/starry_ivshmem.c) |
+| Zephyr | `tgos_ivshmem_zephyr.c` 绑定 PCI、MMU 和 MSI-X，`ivshmem_zephyr.c` 提供公共 C ABI。[设备驱动](../../apps/zephyr/ivshmem/src/tgos_ivshmem_zephyr.c) · [C 适配](../../apps/zephyr/ivshmem/src/ivshmem_zephyr.c) |
+| Linux | 应用链接 `liblinux_ivshmem.a`，用户态轮询推进会话。WB 由 `ivshmem.ko` 提供 `/dev/tgos-ivshmem-<BDF>` 映射。[轮询后端](../../apps/linux/ivshmem/lib/backend_polling.c) · [WB 模块](../../apps/linux/ivshmem/bar2-wb/ivshmem.c) |
 
 ## 3. 配置与运行
 
@@ -198,4 +198,4 @@ cargo xtask axvisor test board \
 | --- | --- |
 | 找不到设备或驱动拒绝绑定 | 核对客户机清单、PCI 根总线、revision `3` 和 `AXIV` 版本 `2`。Zephyr 同时核对编译期和运行时的 PCI 资源。[PCI 探测](../../drivers/ax-driver/src/pci/ivshmem.rs) · [平台配置约束](../../.agents/skills/arch-platform-porting/SKILL.md) |
 | 已枚举但 BAR2 无法访问 | 核对 `Memory Space`、BAR 放置、访问区间及输出区所有者。Linux WB 客户机还应确认 `ivshmem.ko` 已绑定且使用对应字符设备。[映射计划](../../virtualization/axdevice/src/ivshmem/plan.rs) · [Linux 映射选择](../../apps/linux/ivshmem/lib/discovery.c) |
-| 设备已就绪但收发超时 | 核对 `group_id`、槽位号和匹配的几何，确认对端打开了对应 lane。检查 `peer_epoch` 和双方游标，使用中断时再核对 MSI-X 配置和门铃来源位图。[槽位管理](../../virtualization/axdevice/src/ivshmem/link.rs) · [会话状态](../../virtualization/axivc/src/ivshmem/mod.rs) |
+| 设备已就绪但收发超时 | 核对 `group_id`、槽位号和匹配的几何，确认对端打开了对应 lane。检查 `peer_epoch` 和双方游标，使用中断时再核对 MSI-X 配置和门铃来源位图。[槽位管理](../../virtualization/axdevice/src/ivshmem/link.rs) · [会话状态](../../virtualization/axivshmem/src/ivshmem/mod.rs) |

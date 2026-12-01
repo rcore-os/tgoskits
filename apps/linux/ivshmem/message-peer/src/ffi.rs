@@ -9,9 +9,10 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow};
-use axivc::{
-    IVC_SLOT_FRAGMENT_CAPACITY, IvcMessageError, IvshmemLaneError, IvshmemMessageError,
-    IvshmemPayloadDescriptor, IvshmemPayloadError, MessageRecordEndpoint,
+use axivshmem::{
+    IVSHMEM_SLOT_FRAGMENT_CAPACITY, IvshmemLaneError, IvshmemMessageError,
+    IvshmemMessageTransferError, IvshmemPayloadDescriptor, IvshmemPayloadError,
+    MessageRecordEndpoint,
 };
 
 use crate::{
@@ -25,13 +26,13 @@ use crate::{
 const MAX_RECORD_BYTES: usize = 48;
 const MAX_TIMEOUT_MS: i32 = 60_000;
 const EVENT_WAIT: Duration = Duration::from_millis(25);
-const _: () = assert!(MAX_RECORD_BYTES <= IVC_SLOT_FRAGMENT_CAPACITY);
+const _: () = assert!(MAX_RECORD_BYTES <= IVSHMEM_SLOT_FRAGMENT_CAPACITY);
 
 /// One process-local Linux ivshmem Message V1 connection.
 ///
-/// The C header exposes this type as `struct ivc`. A handle owns one peer lane
+/// The C header exposes this type as `struct ivshmem`. A handle owns one peer lane
 /// and shares the process-wide mapping owner with other lane handles.
-pub struct LinuxIvc {
+pub struct LinuxIvshmem {
     session: Option<Session>,
     lost: bool,
     _lane: Option<LaneLease>,
@@ -114,7 +115,7 @@ fn shared_device() -> Result<Arc<ExclusiveDevice>> {
     Ok(device)
 }
 
-impl LinuxIvc {
+impl LinuxIvshmem {
     fn open() -> Result<Self> {
         let device = shared_device()?;
         let peer = device
@@ -127,7 +128,7 @@ impl LinuxIvc {
         let device = shared_device()?;
         if !device.supports_message_lanes() {
             return Err(anyhow::Error::new(UnsupportedProfile)
-                .context("ivc_open_peer requires the message-lane profile"));
+                .context("ivshmem_open_peer requires the message-lane profile"));
         }
         Self::from_device(device, peer)
     }
@@ -331,7 +332,7 @@ fn send_record(
 ) -> SendOutcome {
     if let Err(error) = endpoint
         .start_record(input.len() as u64)
-        .context("failed to start a Linux IVC message")
+        .context("failed to start a Linux IVSHMEM message")
     {
         return SendOutcome::Fatal(error);
     }
@@ -345,7 +346,7 @@ fn send_record(
             Some(consumed) if consumed <= input.len() => consumed,
             _ => {
                 return SendOutcome::Fatal(anyhow!(
-                    "Linux IVC sender reported invalid progress: consumed={consumed} \
+                    "Linux IVSHMEM sender reported invalid progress: consumed={consumed} \
                      transferred={} total={}",
                     progress.transferred(),
                     input.len()
@@ -357,7 +358,7 @@ fn send_record(
                 SendOutcome::Complete
             } else {
                 SendOutcome::Fatal(anyhow!(
-                    "Linux IVC sender completed {consumed} of {} bytes",
+                    "Linux IVSHMEM sender completed {consumed} of {} bytes",
                     input.len()
                 ))
             };
@@ -367,7 +368,7 @@ fn send_record(
         if remaining.is_zero() {
             return match endpoint
                 .abort_record()
-                .context("failed to abort a timed-out Linux IVC message")
+                .context("failed to abort a timed-out Linux IVSHMEM message")
             {
                 Ok(()) => SendOutcome::Error(-libc::EAGAIN),
                 Err(error) => SendOutcome::Fatal(error),
@@ -424,7 +425,7 @@ fn receive_record(
                 ReceiveOutcome::Length(record_len as c_int)
             } else {
                 ReceiveOutcome::Fatal(anyhow!(
-                    "Linux IVC receiver completed={} transferred={} expected={record_len}",
+                    "Linux IVSHMEM receiver completed={} transferred={} expected={record_len}",
                     progress.is_complete(),
                     progress.transferred()
                 ))
@@ -559,22 +560,22 @@ fn receive_buffer_len(buffer: *mut c_void, cap: usize) -> Result<usize, c_int> {
 
 /// Opens the provisioned native two-peer ivshmem-pci endpoint.
 ///
-/// A message-lane profile requires [`ivc_open_peer`] and returns
+/// A message-lane profile requires [`ivshmem_open_peer`] and returns
 /// `-EDESTADDRREQ` here.
 ///
 /// # Safety
 ///
 /// `out` must point to writable storage for one handle pointer. The caller
-/// must eventually pass a successful handle to exactly one `ivc_close`.
+/// must eventually pass a successful handle to exactly one `ivshmem_close`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ivc_open(out: *mut *mut LinuxIvc) -> c_int {
+pub unsafe extern "C" fn ivshmem_open(out: *mut *mut LinuxIvshmem) -> c_int {
     if out.is_null() {
         return -libc::EINVAL;
     }
     // SAFETY: the caller supplied one writable pointer slot.
     unsafe { out.write(ptr::null_mut()) };
 
-    match catch_unwind(AssertUnwindSafe(LinuxIvc::open)) {
+    match catch_unwind(AssertUnwindSafe(LinuxIvshmem::open)) {
         Ok(Ok(handle)) => {
             // SAFETY: the caller supplied one writable pointer slot.
             unsafe { out.write(Box::into_raw(Box::new(handle))) };
@@ -590,16 +591,16 @@ pub unsafe extern "C" fn ivc_open(out: *mut *mut LinuxIvc) -> c_int {
 /// # Safety
 ///
 /// `out` must point to writable storage for one handle pointer. The caller
-/// must eventually pass a successful handle to exactly one `ivc_close`.
+/// must eventually pass a successful handle to exactly one `ivshmem_close`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ivc_open_peer(peer_id: u16, out: *mut *mut LinuxIvc) -> c_int {
+pub unsafe extern "C" fn ivshmem_open_peer(peer_id: u16, out: *mut *mut LinuxIvshmem) -> c_int {
     if out.is_null() {
         return -libc::EINVAL;
     }
     // SAFETY: the caller supplied one writable pointer slot.
     unsafe { out.write(ptr::null_mut()) };
 
-    match catch_unwind(AssertUnwindSafe(|| LinuxIvc::open_peer(peer_id))) {
+    match catch_unwind(AssertUnwindSafe(|| LinuxIvshmem::open_peer(peer_id))) {
         Ok(Ok(handle)) => {
             // SAFETY: the caller supplied one writable pointer slot.
             unsafe { out.write(Box::into_raw(Box::new(handle))) };
@@ -620,7 +621,7 @@ pub unsafe extern "C" fn ivc_open_peer(peer_id: u16, out: *mut *mut LinuxIvc) ->
 ///
 /// When `peers` is non-NULL, it must address `cap` writable `uint16_t` slots.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ivc_list_peers(peers: *mut u16, cap: usize) -> c_int {
+pub unsafe extern "C" fn ivshmem_list_peers(peers: *mut u16, cap: usize) -> c_int {
     if peers.is_null() && cap != 0 {
         return -libc::EINVAL;
     }
@@ -655,12 +656,12 @@ pub unsafe extern "C" fn ivc_list_peers(peers: *mut u16, cap: usize) -> c_int {
 ///
 /// # Safety
 ///
-/// `handle` must be a live handle from `ivc_open` or `ivc_open_peer`. `bytes` must reference
+/// `handle` must be a live handle from `ivshmem_open` or `ivshmem_open_peer`. `bytes` must reference
 /// `len` readable bytes that remain valid and immutable for the duration of
 /// this potentially blocking call. Calls on one handle must be serialized.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ivc_send(
-    handle: *mut LinuxIvc,
+pub unsafe extern "C" fn ivshmem_send(
+    handle: *mut LinuxIvshmem,
     bytes: *const c_void,
     len: usize,
     timeout_ms: c_int,
@@ -700,12 +701,12 @@ pub unsafe extern "C" fn ivc_send(
 ///
 /// # Safety
 ///
-/// `handle` must be a live handle from `ivc_open` or `ivc_open_peer`. `buffer` must reference
+/// `handle` must be a live handle from `ivshmem_open` or `ivshmem_open_peer`. `buffer` must reference
 /// `min(cap, 48)` writable bytes that remain valid until this potentially
 /// blocking call returns. Calls on one handle must be serialized.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ivc_recv(
-    handle: *mut LinuxIvc,
+pub unsafe extern "C" fn ivshmem_recv(
+    handle: *mut LinuxIvshmem,
     buffer: *mut c_void,
     cap: usize,
     timeout_ms: c_int,
@@ -755,8 +756,8 @@ pub unsafe extern "C" fn ivc_recv(
 /// `connection` must be a live, exclusively used handle. `fill` must be a valid
 /// callback for the duration of the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ivc_write_shared(
-    connection: *mut LinuxIvc,
+pub unsafe extern "C" fn ivshmem_write_shared(
+    connection: *mut LinuxIvshmem,
     offset: u32,
     len: u32,
     timeout_ms: c_int,
@@ -800,8 +801,8 @@ pub unsafe extern "C" fn ivc_write_shared(
 /// `connection` must be a live, exclusively used handle. `consume` must be a
 /// valid callback for the duration of the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ivc_read_shared(
-    connection: *mut LinuxIvc,
+pub unsafe extern "C" fn ivshmem_read_shared(
+    connection: *mut LinuxIvshmem,
     timeout_ms: c_int,
     consume: Option<unsafe extern "C" fn(*const c_void, usize, *mut c_void)>,
     context: *mut c_void,
@@ -835,18 +836,18 @@ pub unsafe extern "C" fn ivc_read_shared(
 ///
 /// # Safety
 ///
-/// `handle` must be a live handle from `ivc_open` or `ivc_open_peer`, and no other call may
+/// `handle` must be a live handle from `ivshmem_open` or `ivshmem_open_peer`, and no other call may
 /// be using it. The handle is invalid when this function returns, including
 /// after an error.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ivc_close(handle: *mut LinuxIvc) -> c_int {
+pub unsafe extern "C" fn ivshmem_close(handle: *mut LinuxIvshmem) -> c_int {
     if handle.is_null() {
         return -libc::EINVAL;
     }
 
     match catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: the caller transfers the single raw ownership created by
-        // ivc_open and guarantees no concurrent use.
+        // ivshmem_open and guarantees no concurrent use.
         drop(unsafe { Box::from_raw(handle) });
     })) {
         Ok(()) => 0,
@@ -922,8 +923,8 @@ fn operation_errno(error: &anyhow::Error) -> c_int {
     let session_lost = error.chain().any(|cause| {
         cause.downcast_ref::<SessionLost>().is_some()
             || cause
-                .downcast_ref::<IvcMessageError>()
-                .is_some_and(|error| *error == IvcMessageError::SessionLost)
+                .downcast_ref::<IvshmemMessageTransferError>()
+                .is_some_and(|error| *error == IvshmemMessageTransferError::SessionLost)
             || cause
                 .downcast_ref::<IvshmemPayloadError>()
                 .is_some_and(|error| {
@@ -998,7 +999,7 @@ mod tests {
     #[test]
     fn lost_handle_returns_epipe_for_every_operation() {
         let deadline = OperationDeadline::new(0).unwrap();
-        let mut handle = LinuxIvc {
+        let mut handle = LinuxIvshmem {
             session: None,
             lost: true,
             _lane: None,
@@ -1015,8 +1016,8 @@ mod tests {
     fn peer_list_api_validates_output_slots_before_device_access() {
         // SAFETY: both invalid calls return before dereferencing any pointer.
         unsafe {
-            assert_eq!(ivc_open_peer(0, ptr::null_mut()), -libc::EINVAL);
-            assert_eq!(ivc_list_peers(ptr::null_mut(), 1), -libc::EINVAL);
+            assert_eq!(ivshmem_open_peer(0, ptr::null_mut()), -libc::EINVAL);
+            assert_eq!(ivshmem_list_peers(ptr::null_mut(), 1), -libc::EINVAL);
         }
     }
 

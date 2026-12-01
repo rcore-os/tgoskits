@@ -8,8 +8,7 @@
 #
 # The fixture boots the generic Linux image and read-only Alpine root disk already
 # used by other filesystem-backed guests in this suite. It stays alive for the
-# pool lifecycle checks without carrying an IVC application or sharing an
-# ivshmem link with the protocol test.
+# pool lifecycle checks.
 [base]
 id = 5
 name = "pool-guest"

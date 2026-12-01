@@ -2,7 +2,7 @@
  * Internal adapter state shared by the ivshmem library translation units.
  *
  * Nothing here is part of the public ABI: applications only see the opaque
- * handles declared in ivshmem.h. The device handle owns every mapping, so
+ * handles declared in ivshmem_pci.h. The device handle owns every mapping, so
  * closing it releases all BARs at once.
  */
 #ifndef IVSHMEM_INTERNAL_H
@@ -11,7 +11,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "ivshmem.h"
+#include "ivshmem_pci.h"
 
 /* PCI config-space byte holding the device revision (PCI 3.0, offset 0x08). */
 #define IVSHMEM_CONFIG_REVISION_OFFSET 0x08

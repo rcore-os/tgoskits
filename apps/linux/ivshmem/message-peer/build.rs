@@ -13,7 +13,7 @@ fn main() {
     for source in &sources {
         println!("cargo:rerun-if-changed={}", source.display());
     }
-    for header in ["ivshmem.h", "ivshmem_internal.h"] {
+    for header in ["ivshmem_pci.h", "ivshmem_internal.h"] {
         println!(
             "cargo:rerun-if-changed={}",
             adapter_dir.join(header).display()

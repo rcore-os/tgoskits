@@ -2,7 +2,7 @@
 
 ## 1. 功能
 
-本目录提供 Linux、StarryOS 与 Zephyr 共用的五次 IVC 请求/回复工作负载。Linux 和 StarryOS 构建静态用户态程序 `/usr/bin/ivshmem-roundtrip`，Zephyr 构建带 `ivshmem` shell 命令的样例。所有传输都只调用[公共 IVC 头文件](../../../../../../common/ivc/include/ivc.h)的 `ivc_list_peers()`、`ivc_open_peer()`、`ivc_send()`、`ivc_recv()` 和 `ivc_close()`。
+本目录提供 Linux、StarryOS 与 Zephyr 共用的五次 IVSHMEM 请求/回复工作负载。Linux 和 StarryOS 构建静态用户态程序 `/usr/bin/ivshmem-roundtrip`，Zephyr 构建带 `ivshmem` shell 命令的样例。所有传输都只调用[公共 IVSHMEM 头文件](../../../../../../common/ivshmem/include/ivshmem.h)的 `ivshmem_list_peers()`、`ivshmem_open_peer()`、`ivshmem_send()`、`ivshmem_recv()` 和 `ivshmem_close()`。
 
 运行前必须提供三个 peer slot。Linux 的本地 slot 固定为 0，StarryOS 固定为 1，Zephyr 固定为 2；命令只接受列表中的另外两个 peer。`roundtrip.c` 将请求和回复编码为同一种 48 字节小端线格式，并逐次检查 magic、版本、类型、源/目标身份、序号、确定性 payload 和整帧 checksum。
 
@@ -26,11 +26,11 @@ ivshmem reply <peer-id> [timeout-ms]
 
 ### 1.2 生命周期
 
-`ballpick_ivshmem_run()` 是共享状态机的入口。它先核对 peer 列表，再打开指定 lane，并在 PASS、超时、取消、协议错误或关闭错误的所有路径上调用一次 `ivc_close()`。五次请求/回复之后，发送端发出 `FINISH` 并等待 `FINISH_ACK`，回复端确认后才允许发送端关闭；回复端再等待观察到发送端关闭产生的预期 `-EPIPE`，然后释放自己的句柄。这个终态握手避免最后一条已提交回复与 invalid-session 发布发生竞态。
+`ballpick_ivshmem_run()` 是共享状态机的入口。它先核对 peer 列表，再打开指定 lane，并在 PASS、超时、取消、协议错误或关闭错误的所有路径上调用一次 `ivshmem_close()`。五次请求/回复之后，发送端发出 `FINISH` 并等待 `FINISH_ACK`，回复端确认后才允许发送端关闭；回复端再等待观察到发送端关闭产生的预期 `-EPIPE`，然后释放自己的句柄。这个终态握手避免最后一条已提交回复与 invalid-session 发布发生竞态。
 
 公共头文件规定 close 会消费句柄，因此关闭后不重试或复用旧指针；重复命令会重新 open/close 同一条 lane。
 
-Zephyr shell handler 只启动一个工作线程。工作线程通过最长 50 ms 的 `ivc_recv()` 分片等待，shell 线程使用 `shell_readline()` 接收 Ctrl+C；取消标志只由工作线程观察，句柄也只由工作线程关闭。这样避免中断或 shell 上下文并发关闭正在接收的连接。
+Zephyr shell handler 只启动一个工作线程。工作线程通过最长 50 ms 的 `ivshmem_recv()` 分片等待，shell 线程使用 `shell_readline()` 接收 Ctrl+C；取消标志只由工作线程观察，句柄也只由工作线程关闭。这样避免中断或 shell 上下文并发关闭正在接收的连接。
 
 ## 2. 构建与板级假设
 
@@ -48,6 +48,6 @@ Zephyr shell handler 只启动一个工作线程。工作线程通过最长 50 m
 
 ### 2.3 Zephyr 镜像
 
-[zephyr/CMakeLists.txt](zephyr/CMakeLists.txt) 复用 `apps/zephyr/ivshmem` 模块和 sample Kconfig，[zephyr/prj.conf](zephyr/prj.conf) 启用 TGOS IVC、PCIe MSI/MSI-X、PL011 控制台、NS16550 UART6 与 shell metakeys。PL011 仅用于 shell，其 serial backend 通过 `CONFIG_SHELL_BACKEND_SERIAL_INTERRUPT_DRIVEN=n` 选择轮询；IVC 传输继续使用独立的 MSI-X 中断路径，不受 shell 输入轮询影响。
+[zephyr/CMakeLists.txt](zephyr/CMakeLists.txt) 复用 `apps/zephyr/ivshmem` 模块和 sample Kconfig，[zephyr/prj.conf](zephyr/prj.conf) 启用 TGOS IVSHMEM、PCIe MSI/MSI-X、PL011 控制台、NS16550 UART6 与 shell metakeys。PL011 仅用于 shell，其 serial backend 通过 `CONFIG_SHELL_BACKEND_SERIAL_INTERRUPT_DRIVEN=n` 选择轮询；IVSHMEM 传输继续使用独立的 MSI-X 中断路径，不受 shell 输入轮询影响。
 
 [板级 overlay](zephyr/boards/orangepi_5_plus_rk3588.overlay) 是唯一的 Orange Pi 设备树说明位置。它把 VM 配置中的 PL011 `0x09000000` 作为轮询 shell 控制台，将 RK3588 UART6 `0xfeb90000` 保留为 `robot-uart` 直通节点，并把 guest RAM 固定为配置声明的 128 MiB。继承的 UART2 节点继续保留用于资产结构检查，但设为 disabled，避免 ns16550 探测未映射地址。共享 PCIe ECAM、aperture 与 GICv3 ITS 描述来自[共享 Orange Pi AxVisor DTSI](../../../../../../zephyr/ivshmem/samples/common/boards/orangepi_5_plus_rk3588_axvisor.dtsi)。改变[父目录 Zephyr guest 配置](../configs/zephyr-smp1.toml)的控制台、串口直通、内存或 PCI 窗口时，必须同步修改该 overlay。

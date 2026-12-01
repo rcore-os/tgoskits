@@ -1,7 +1,6 @@
 //! AxVM-owned configurable virtual-device models.
 
 mod guest_cpufreq;
-mod ivc;
 mod ivshmem_pci;
 mod pci_memory_test;
 mod virtio_blk;
@@ -17,13 +16,9 @@ pub(crate) mod virtio_pci;
 /// different page.
 pub(super) const EMULATED_MMIO_PLACEMENT_ALIGNMENT: u64 = ax_memory_addr::PAGE_SIZE_4K as u64;
 
-#[cfg(test)]
-pub(super) use ivc::IVC_CHANNEL_SHARED_RANGE_SIZE;
-
 pub(super) fn register_devices(
     catalog: &mut crate::ConfiguredDeviceCatalog,
 ) -> Result<(), crate::ConfiguredDeviceError> {
-    ivc::register(catalog)?;
     guest_cpufreq::register(catalog)?;
     pci_memory_test::register(catalog)?;
     ivshmem_pci::register(catalog)?;

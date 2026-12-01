@@ -156,7 +156,6 @@ struct Owner {
     deferred: VecDeque<Command>,
     guest_stop: Option<RunId>,
     preparing_ports: Option<Arc<DevicePorts>>,
-    ivc_bindings: Vec<crate::runtime::ivc::IvcBinding>,
     cpu_freq_backend: Option<Arc<dyn crate::GuestCpuFreqBackend>>,
 }
 
@@ -211,7 +210,6 @@ pub(crate) fn run(
         deferred: VecDeque::new(),
         guest_stop: None,
         preparing_ports: Some(ports.clone()),
-        ivc_bindings: Vec::new(),
         cpu_freq_backend: plan.cpu_freq_backend,
     };
     match owner.prepare_run(first_run, signals, ports) {
@@ -274,19 +272,6 @@ pub(crate) fn run(
 
 impl Owner {
     fn command(&mut self, command: Command, exit: &ControlExit) -> bool {
-        // Reject before accepting a stop/reset/delete or replying to a guest
-        // reset. A policy refusal must not close admission or retire producers.
-        if matches!(
-            &command,
-            Command::Stop(..)
-                | Command::Reset(..)
-                | Command::GuestReset { .. }
-                | Command::Destroy(..)
-        ) && let Err(error) = self.require_stop_supported()
-        {
-            command.reject(error);
-            return false;
-        }
         let operation = command.id();
         self.current_operation = Some(operation);
         self.publish();

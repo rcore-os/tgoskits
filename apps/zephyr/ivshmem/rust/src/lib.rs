@@ -8,7 +8,7 @@
 //! device interface.
 //!
 //! Message encoding, incarnation handling, and slot ownership stay in
-//! `axivc`. The C backend only supplies permanent PCI/MMU mappings, MSI-X
+//! `axivshmem`. The C backend only supplies permanent PCI/MMU mappings, MSI-X
 //! notification, raw epoch loads, and Zephyr synchronization primitives.
 
 use core::{
@@ -17,11 +17,11 @@ use core::{
     ptr, slice,
 };
 
-use axivc::{
+use axivshmem::{
     IVSHMEM_LANE_MAX_PEERS, IVSHMEM_LANE_PAYLOAD_OFFSET, IVSHMEM_MESSAGE_CHANNEL_SIZE,
-    IvcMessageError, IvcMessageReceiver, IvcMessageSender, IvshmemFeatures, IvshmemLaneLayout,
-    IvshmemMessageError, IvshmemMessagePort, IvshmemPayloadError, IvshmemPayloadMetadata,
-    IvshmemSessionState, PeerEpochTracker,
+    IvshmemFeatures, IvshmemLaneLayout, IvshmemMessageError, IvshmemMessagePort,
+    IvshmemMessageReceiver, IvshmemMessageSender, IvshmemMessageTransferError, IvshmemPayloadError,
+    IvshmemPayloadMetadata, IvshmemSessionState, PeerEpochTracker,
 };
 
 const EIO: c_int = 5;
@@ -99,29 +99,32 @@ unsafe fn copy_payload_bytes(source: *const u8, destination: *mut u8, len: usize
 }
 
 unsafe extern "C" {
-    fn tgos_ivc_backend_lock() -> c_int;
-    fn tgos_ivc_backend_unlock();
-    fn tgos_ivc_backend_device_info(local: *mut u16, max_peers: *mut u16) -> c_int;
-    fn tgos_ivc_backend_prepare_peer(target_peer: u16, view: *mut PlatformView) -> c_int;
-    fn tgos_ivc_backend_legacy_peer(target_peer: *mut u16) -> c_int;
-    fn tgos_ivc_backend_enable_interrupts() -> c_int;
-    fn tgos_ivc_backend_disable_interrupts();
-    fn tgos_ivc_backend_reset_event();
-    fn tgos_ivc_backend_take_events();
-    fn tgos_ivc_backend_wait_event(timeout_ms: i32) -> c_int;
-    fn tgos_ivc_backend_now_ms() -> i64;
-    fn tgos_ivc_backend_epochs(target_peer: u16, local: *mut u64, peer: *mut u64) -> c_int;
-    fn tgos_ivc_backend_ring_peer(target_peer: u16) -> c_int;
+    fn tgos_ivshmem_backend_lock() -> c_int;
+    fn tgos_ivshmem_backend_unlock();
+    fn tgos_ivshmem_backend_device_info(local: *mut u16, max_peers: *mut u16) -> c_int;
+    fn tgos_ivshmem_backend_prepare_peer(target_peer: u16, view: *mut PlatformView) -> c_int;
+    fn tgos_ivshmem_backend_legacy_peer(target_peer: *mut u16) -> c_int;
+    fn tgos_ivshmem_backend_enable_interrupts() -> c_int;
+    fn tgos_ivshmem_backend_disable_interrupts();
+    fn tgos_ivshmem_backend_reset_event();
+    fn tgos_ivshmem_backend_take_events();
+    fn tgos_ivshmem_backend_wait_event(timeout_ms: i32) -> c_int;
+    fn tgos_ivshmem_backend_now_ms() -> i64;
+    fn tgos_ivshmem_backend_epochs(target_peer: u16, local: *mut u64, peer: *mut u64) -> c_int;
+    fn tgos_ivshmem_backend_ring_peer(target_peer: u16) -> c_int;
     /// Reached only from the freestanding panic handler below.
     #[cfg(target_os = "none")]
-    fn tgos_ivc_backend_abort() -> !;
+    fn tgos_ivshmem_backend_abort() -> !;
 }
 
 struct Session {
     target_peer: u16,
     view: PlatformView,
     port: Option<IvshmemMessagePort<'static>>,
-    endpoints: Option<(IvcMessageSender<'static>, IvcMessageReceiver<'static>)>,
+    endpoints: Option<(
+        IvshmemMessageSender<'static>,
+        IvshmemMessageReceiver<'static>,
+    )>,
     previous_session: Option<IvshmemSessionState>,
     local_epoch: u64,
     peer_epoch: Option<PeerEpochTracker>,
@@ -151,7 +154,8 @@ impl Session {
         let mut peer = 0;
         // SAFETY: both output pointers reference initialized locals, and the
         // backend only writes one u64 through each valid pointer.
-        let result = unsafe { tgos_ivc_backend_epochs(self.target_peer, &mut local, &mut peer) };
+        let result =
+            unsafe { tgos_ivshmem_backend_epochs(self.target_peer, &mut local, &mut peer) };
         if result < 0 {
             return self.lose();
         }
@@ -218,7 +222,7 @@ impl Session {
                     Ok(endpoints) => self.endpoints = Some(endpoints.into_parts()),
                     Err(_) => return self.lose(),
                 }
-                if unsafe { tgos_ivc_backend_ring_peer(self.target_peer) } < 0 {
+                if unsafe { tgos_ivshmem_backend_ring_peer(self.target_peer) } < 0 {
                     return self.lose();
                 }
                 0
@@ -229,7 +233,7 @@ impl Session {
             ) => {
                 let progressed = self.previous_session != Some(state);
                 self.previous_session = Some(state);
-                if progressed && unsafe { tgos_ivc_backend_ring_peer(self.target_peer) } < 0 {
+                if progressed && unsafe { tgos_ivshmem_backend_ring_peer(self.target_peer) } < 0 {
                     return self.lose();
                 }
                 -EAGAIN
@@ -252,7 +256,7 @@ impl Session {
             // above, and the public API mutex makes this the sole local
             // protocol access for this session generation.
             unsafe { port.invalidate_session() };
-            let _ = unsafe { tgos_ivc_backend_ring_peer(self.target_peer) };
+            let _ = unsafe { tgos_ivshmem_backend_ring_peer(self.target_peer) };
         }
         -EPIPE
     }
@@ -264,7 +268,7 @@ impl Session {
             // SAFETY: endpoints are dropped above and the public API mutex
             // excludes every other local access to this output section.
             unsafe { port.invalidate_session() };
-            let _ = unsafe { tgos_ivc_backend_ring_peer(self.target_peer) };
+            let _ = unsafe { tgos_ivshmem_backend_ring_peer(self.target_peer) };
         }
     }
 
@@ -292,12 +296,12 @@ impl Session {
 
         match sender.try_write(input) {
             Ok(progress) if progress.is_complete() && progress.consumed() == input.len() => {
-                if unsafe { tgos_ivc_backend_ring_peer(self.target_peer) } < 0 {
+                if unsafe { tgos_ivshmem_backend_ring_peer(self.target_peer) } < 0 {
                     return SendStep::Immediate(self.lose());
                 }
                 SendStep::Complete
             }
-            Ok(_) | Err(IvcMessageError::SlotFull) => SendStep::Wait,
+            Ok(_) | Err(IvshmemMessageTransferError::SlotFull) => SendStep::Wait,
             Err(_) => SendStep::Immediate(self.lose()),
         }
     }
@@ -348,13 +352,13 @@ impl Session {
                             Ok(progress)
                                 if progress.is_complete() && progress.written() == length =>
                             {
-                                if unsafe { tgos_ivc_backend_ring_peer(self.target_peer) } < 0 {
+                                if unsafe { tgos_ivshmem_backend_ring_peer(self.target_peer) } < 0 {
                                     ReceiveStep::Immediate(self.lose())
                                 } else {
                                     ReceiveStep::Complete(length)
                                 }
                             }
-                            Err(IvcMessageError::BufferTooSmall { .. }) => {
+                            Err(IvshmemMessageTransferError::BufferTooSmall { .. }) => {
                                 ReceiveStep::Immediate(-ENOSPC)
                             }
                             Ok(_) | Err(_) => ReceiveStep::Immediate(self.lose()),
@@ -517,7 +521,7 @@ impl Session {
         if let Err(error) = writer.commit() {
             return map_payload_error(error);
         }
-        if unsafe { tgos_ivc_backend_ring_peer(self.target_peer) } < 0 {
+        if unsafe { tgos_ivshmem_backend_ring_peer(self.target_peer) } < 0 {
             return self.lose();
         }
         0
@@ -588,7 +592,7 @@ impl Session {
         if let Err(error) = payload.release_payload(port, view) {
             return map_payload_error(error);
         }
-        if unsafe { tgos_ivc_backend_ring_peer(self.target_peer) } < 0 {
+        if unsafe { tgos_ivshmem_backend_ring_peer(self.target_peer) } < 0 {
             return self.lose();
         }
         0
@@ -679,7 +683,7 @@ fn deadline_from(timeout_ms: i32) -> Option<i64> {
     if timeout_ms < 0 {
         None
     } else {
-        let now = unsafe { tgos_ivc_backend_now_ms() };
+        let now = unsafe { tgos_ivshmem_backend_now_ms() };
         Some(now.saturating_add(i64::from(timeout_ms)))
     }
 }
@@ -688,7 +692,7 @@ fn wait_for_event(deadline: Option<i64>) -> c_int {
     let timeout_ms = match deadline {
         None => EVENT_WAIT_SLICE_MS,
         Some(deadline) => {
-            let now = unsafe { tgos_ivc_backend_now_ms() };
+            let now = unsafe { tgos_ivshmem_backend_now_ms() };
             if now >= deadline {
                 return -EAGAIN;
             }
@@ -696,9 +700,9 @@ fn wait_for_event(deadline: Option<i64>) -> c_int {
         }
     };
 
-    let result = unsafe { tgos_ivc_backend_wait_event(timeout_ms) };
+    let result = unsafe { tgos_ivshmem_backend_wait_event(timeout_ms) };
     if result == 0 {
-        unsafe { tgos_ivc_backend_take_events() };
+        unsafe { tgos_ivshmem_backend_take_events() };
     }
     if result == 0 || result == -EAGAIN {
         0
@@ -714,7 +718,8 @@ fn abort_unsent(session: &mut Session) {
     };
     if matches!(
         result,
-        Err(IvcMessageError::SessionLost) | Err(IvcMessageError::CursorOutOfRange { .. })
+        Err(IvshmemMessageTransferError::SessionLost)
+            | Err(IvshmemMessageTransferError::CursorOutOfRange { .. })
     ) {
         let _ = session.lose();
     }
@@ -751,14 +756,14 @@ struct ApiGuard;
 
 impl ApiGuard {
     fn lock() -> Result<Self, c_int> {
-        let result = unsafe { tgos_ivc_backend_lock() };
+        let result = unsafe { tgos_ivshmem_backend_lock() };
         if result == 0 { Ok(Self) } else { Err(result) }
     }
 }
 
 impl Drop for ApiGuard {
     fn drop(&mut self) {
-        unsafe { tgos_ivc_backend_unlock() };
+        unsafe { tgos_ivshmem_backend_unlock() };
     }
 }
 
@@ -781,7 +786,7 @@ fn with_session_mut<R>(
 fn legacy_peer() -> Result<u16, c_int> {
     let _guard = ApiGuard::lock()?;
     let mut target = 0;
-    let result = unsafe { tgos_ivc_backend_legacy_peer(&mut target) };
+    let result = unsafe { tgos_ivshmem_backend_legacy_peer(&mut target) };
     if result == 0 { Ok(target) } else { Err(result) }
 }
 
@@ -795,7 +800,7 @@ fn open_peer_locked(slots: &mut [Option<Session>; MAX_PEERS], target_peer: u16) 
     }
 
     let mut view = PlatformView::empty();
-    let result = unsafe { tgos_ivc_backend_prepare_peer(target_peer, &mut view) };
+    let result = unsafe { tgos_ivshmem_backend_prepare_peer(target_peer, &mut view) };
     if result != 0 {
         return result;
     }
@@ -807,7 +812,8 @@ fn open_peer_locked(slots: &mut [Option<Session>; MAX_PEERS], target_peer: u16) 
 
     let mut local_epoch = 0;
     let mut peer_epoch = 0;
-    let result = unsafe { tgos_ivc_backend_epochs(target_peer, &mut local_epoch, &mut peer_epoch) };
+    let result =
+        unsafe { tgos_ivshmem_backend_epochs(target_peer, &mut local_epoch, &mut peer_epoch) };
     if result != 0 {
         return -EIO;
     }
@@ -867,16 +873,16 @@ fn open_peer_locked(slots: &mut [Option<Session>; MAX_PEERS], target_peer: u16) 
     }
 
     if first_session {
-        unsafe { tgos_ivc_backend_reset_event() };
+        unsafe { tgos_ivshmem_backend_reset_event() };
     }
-    let result = unsafe { tgos_ivc_backend_enable_interrupts() };
+    let result = unsafe { tgos_ivshmem_backend_enable_interrupts() };
     if result != 0 {
         unsafe { port.invalidate_session() };
-        let _ = unsafe { tgos_ivc_backend_ring_peer(target_peer) };
+        let _ = unsafe { tgos_ivshmem_backend_ring_peer(target_peer) };
         return result;
     }
 
-    if unsafe { tgos_ivc_backend_ring_peer(target_peer) } < 0 {
+    if unsafe { tgos_ivshmem_backend_ring_peer(target_peer) } < 0 {
         unsafe { port.invalidate_session() };
         return -EIO;
     }
@@ -903,7 +909,7 @@ fn open_peer_locked(slots: &mut [Option<Session>; MAX_PEERS], target_peer: u16) 
 /// stay valid for the duration of the call, and `cap` must cover every listed
 /// peer or the call returns `-ENOSPC` before writing anything.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tgos_ivc_list_peers(peers: *mut u16, cap: usize) -> c_int {
+pub unsafe extern "C" fn tgos_ivshmem_list_peers(peers: *mut u16, cap: usize) -> c_int {
     if peers.is_null() && cap != 0 {
         return -EINVAL;
     }
@@ -914,7 +920,7 @@ pub unsafe extern "C" fn tgos_ivc_list_peers(peers: *mut u16, cap: usize) -> c_i
     };
     let mut local = 0;
     let mut max = 0;
-    let result = unsafe { tgos_ivc_backend_device_info(&mut local, &mut max) };
+    let result = unsafe { tgos_ivshmem_backend_device_info(&mut local, &mut max) };
     if result != 0 {
         return result;
     }
@@ -943,14 +949,14 @@ pub unsafe extern "C" fn tgos_ivc_list_peers(peers: *mut u16, cap: usize) -> c_i
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn tgos_ivc_open_peer(peer_id: u16) -> c_int {
+pub extern "C" fn tgos_ivshmem_open_peer(peer_id: u16) -> c_int {
     let _guard = match ApiGuard::lock() {
         Ok(guard) => guard,
         Err(error) => return error,
     };
     let mut local = 0;
     let mut max = 0;
-    let result = unsafe { tgos_ivc_backend_device_info(&mut local, &mut max) };
+    let result = unsafe { tgos_ivshmem_backend_device_info(&mut local, &mut max) };
     if result != 0 {
         return result;
     }
@@ -967,14 +973,14 @@ pub extern "C" fn tgos_ivc_open_peer(peer_id: u16) -> c_int {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn tgos_ivc_open() -> c_int {
+pub extern "C" fn tgos_ivshmem_open() -> c_int {
     let _guard = match ApiGuard::lock() {
         Ok(guard) => guard,
         Err(error) => return error,
     };
     let mut local = 0;
     let mut max = 0;
-    let result = unsafe { tgos_ivc_backend_device_info(&mut local, &mut max) };
+    let result = unsafe { tgos_ivshmem_backend_device_info(&mut local, &mut max) };
     if result != 0 {
         return result;
     }
@@ -1008,12 +1014,12 @@ fn ensure_ready(target_peer: u16, deadline: Option<i64>) -> c_int {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn tgos_ivc_wait_ready_peer(peer_id: u16, timeout_ms: i32) -> c_int {
+pub extern "C" fn tgos_ivshmem_wait_ready_peer(peer_id: u16, timeout_ms: i32) -> c_int {
     ensure_ready(peer_id, deadline_from(timeout_ms))
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn tgos_ivc_wait_ready(timeout_ms: i32) -> c_int {
+pub extern "C" fn tgos_ivshmem_wait_ready(timeout_ms: i32) -> c_int {
     match legacy_peer() {
         Ok(target) => ensure_ready(target, deadline_from(timeout_ms)),
         Err(error) => error,
@@ -1026,7 +1032,7 @@ fn abort_target(target_peer: u16) {
 
 fn send_on(target_peer: u16, input: &[u8], timeout_ms: i32) -> c_int {
     let deadline = deadline_from(timeout_ms);
-    unsafe { tgos_ivc_backend_take_events() };
+    unsafe { tgos_ivshmem_backend_take_events() };
     let mut started = false;
 
     loop {
@@ -1083,7 +1089,7 @@ unsafe fn send_pointer(
 /// caller. When `len` is nonzero, `data` must reference `len` readable bytes
 /// that stay valid and immutable until this potentially blocking call returns.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tgos_ivc_send_peer(
+pub unsafe extern "C" fn tgos_ivshmem_send_peer(
     peer_id: u16,
     data: *const c_void,
     len: usize,
@@ -1100,7 +1106,11 @@ pub unsafe extern "C" fn tgos_ivc_send_peer(
 /// caller. When `len` is nonzero, `data` must reference `len` readable bytes
 /// that stay valid and immutable until this potentially blocking call returns.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tgos_ivc_send(data: *const c_void, len: usize, timeout_ms: i32) -> c_int {
+pub unsafe extern "C" fn tgos_ivshmem_send(
+    data: *const c_void,
+    len: usize,
+    timeout_ms: i32,
+) -> c_int {
     match legacy_peer() {
         Ok(target) => unsafe { send_pointer(target, data, len, timeout_ms) },
         Err(error) => error,
@@ -1115,7 +1125,7 @@ fn receive_on(
     minimum_record_bytes: usize,
 ) -> c_int {
     let deadline = deadline_from(timeout_ms);
-    unsafe { tgos_ivc_backend_take_events() };
+    unsafe { tgos_ivshmem_backend_take_events() };
 
     loop {
         let step = match with_session_mut(target_peer, |session| {
@@ -1164,7 +1174,7 @@ unsafe fn receive_pointer(
 /// caller. When `cap` is nonzero, `data` must reference `cap` writable bytes
 /// that stay valid until this potentially blocking call returns.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tgos_ivc_recv_peer(
+pub unsafe extern "C" fn tgos_ivshmem_recv_peer(
     peer_id: u16,
     data: *mut c_void,
     cap: usize,
@@ -1181,7 +1191,11 @@ pub unsafe extern "C" fn tgos_ivc_recv_peer(
 /// caller. When `cap` is nonzero, `data` must reference `cap` writable bytes
 /// that stay valid until this potentially blocking call returns.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tgos_ivc_recv(data: *mut c_void, cap: usize, timeout_ms: i32) -> c_int {
+pub unsafe extern "C" fn tgos_ivshmem_recv(
+    data: *mut c_void,
+    cap: usize,
+    timeout_ms: i32,
+) -> c_int {
     match legacy_peer() {
         Ok(target) => unsafe { receive_pointer(target, data, cap, timeout_ms, 0) },
         Err(error) => error,
@@ -1192,10 +1206,10 @@ pub unsafe extern "C" fn tgos_ivc_recv(data: *mut c_void, cap: usize, timeout_ms
 ///
 /// # Safety
 ///
-/// Same contract as [`tgos_ivc_recv_peer`]: the handle must be open and
+/// Same contract as [`tgos_ivshmem_recv_peer`]: the handle must be open and
 /// serialized, and `data` must reference `cap` writable bytes for the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tgos_ivc_recv_record_peer(
+pub unsafe extern "C" fn tgos_ivshmem_recv_record_peer(
     peer_id: u16,
     data: *mut c_void,
     cap: usize,
@@ -1212,16 +1226,16 @@ pub unsafe extern "C" fn tgos_ivc_recv_record_peer(
 ///
 /// # Safety
 ///
-/// Same contract as [`tgos_ivc_recv`]: the pair handle must be open and
+/// Same contract as [`tgos_ivshmem_recv`]: the pair handle must be open and
 /// serialized, and `data` must reference `cap` writable bytes for the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tgos_ivc_recv_record(
+pub unsafe extern "C" fn tgos_ivshmem_recv_record(
     data: *mut c_void,
     cap: usize,
     timeout_ms: i32,
 ) -> c_int {
     match legacy_peer() {
-        Ok(target) => unsafe { tgos_ivc_recv_record_peer(target, data, cap, timeout_ms) },
+        Ok(target) => unsafe { tgos_ivshmem_recv_record_peer(target, data, cap, timeout_ms) },
         Err(error) => error,
     }
 }
@@ -1235,15 +1249,15 @@ fn close_peer_locked(slots: &mut [Option<Session>; MAX_PEERS], target_peer: u16)
     }
     if slots.iter().all(Option::is_none) {
         unsafe {
-            tgos_ivc_backend_disable_interrupts();
-            tgos_ivc_backend_reset_event();
+            tgos_ivshmem_backend_disable_interrupts();
+            tgos_ivshmem_backend_reset_event();
         }
     }
     0
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn tgos_ivc_close_peer_result(peer_id: u16) -> c_int {
+pub extern "C" fn tgos_ivshmem_close_peer_result(peer_id: u16) -> c_int {
     let _guard = match ApiGuard::lock() {
         Ok(guard) => guard,
         Err(error) => return error,
@@ -1254,16 +1268,16 @@ pub extern "C" fn tgos_ivc_close_peer_result(peer_id: u16) -> c_int {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn tgos_ivc_close_result() -> c_int {
+pub extern "C" fn tgos_ivshmem_close_result() -> c_int {
     match legacy_peer() {
-        Ok(target) => tgos_ivc_close_peer_result(target),
+        Ok(target) => tgos_ivshmem_close_peer_result(target),
         Err(error) => error,
     }
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn tgos_ivc_close() {
-    let _ = tgos_ivc_close_result();
+pub extern "C" fn tgos_ivshmem_close() {
+    let _ = tgos_ivshmem_close_result();
 }
 
 fn payload_capacity_on(target_peer: u16) -> usize {
@@ -1271,12 +1285,12 @@ fn payload_capacity_on(target_peer: u16) -> usize {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn tgos_ivc_payload_capacity_peer(peer_id: u16) -> usize {
+pub extern "C" fn tgos_ivshmem_payload_capacity_peer(peer_id: u16) -> usize {
     payload_capacity_on(peer_id)
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn tgos_ivc_payload_capacity() -> usize {
+pub extern "C" fn tgos_ivshmem_payload_capacity() -> usize {
     match legacy_peer() {
         Ok(target) => payload_capacity_on(target),
         Err(_) => 0,
@@ -1293,7 +1307,7 @@ unsafe fn write_payload_on(
         return -EINVAL;
     }
 
-    let result = ensure_ready(target_peer, Some(unsafe { tgos_ivc_backend_now_ms() }));
+    let result = ensure_ready(target_peer, Some(unsafe { tgos_ivshmem_backend_now_ms() }));
     if result != 0 {
         return result;
     }
@@ -1314,7 +1328,7 @@ unsafe fn write_payload_on(
 /// caller. `offset + len` must stay inside the lane payload window, and when
 /// `len` is nonzero, `data` must reference `len` readable bytes for the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tgos_ivc_write_payload_peer(
+pub unsafe extern "C" fn tgos_ivshmem_write_payload_peer(
     peer_id: u16,
     offset: usize,
     data: *const c_void,
@@ -1331,7 +1345,7 @@ pub unsafe extern "C" fn tgos_ivc_write_payload_peer(
 /// must stay inside the payload window, and when `len` is nonzero, `data` must
 /// reference `len` readable bytes for the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tgos_ivc_write_payload(
+pub unsafe extern "C" fn tgos_ivshmem_write_payload(
     offset: usize,
     data: *const c_void,
     len: usize,
@@ -1347,7 +1361,7 @@ unsafe fn read_payload_on(target_peer: u16, offset: usize, data: *mut c_void, le
         return -EINVAL;
     }
 
-    let result = ensure_ready(target_peer, Some(unsafe { tgos_ivc_backend_now_ms() }));
+    let result = ensure_ready(target_peer, Some(unsafe { tgos_ivshmem_backend_now_ms() }));
     if result != 0 {
         return result;
     }
@@ -1368,7 +1382,7 @@ unsafe fn read_payload_on(target_peer: u16, offset: usize, data: *mut c_void, le
 /// caller. `offset + len` must stay inside the lane payload window, and when
 /// `len` is nonzero, `data` must reference `len` writable bytes for the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tgos_ivc_read_payload_peer(
+pub unsafe extern "C" fn tgos_ivshmem_read_payload_peer(
     peer_id: u16,
     offset: usize,
     data: *mut c_void,
@@ -1385,7 +1399,7 @@ pub unsafe extern "C" fn tgos_ivc_read_payload_peer(
 /// must stay inside the payload window, and when `len` is nonzero, `data` must
 /// reference `len` writable bytes for the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn tgos_ivc_read_payload(
+pub unsafe extern "C" fn tgos_ivshmem_read_payload(
     offset: usize,
     data: *mut c_void,
     len: usize,
@@ -1459,7 +1473,7 @@ unsafe fn write_shared_on(
 /// `peer_id` must name a live serialized handle. `fill` must initialize its
 /// complete range, must not retain the pointer, and must not reenter the same
 /// handle. `context` must remain valid for the callback.
-pub unsafe extern "C" fn tgos_ivc_write_shared_peer(
+pub unsafe extern "C" fn tgos_ivshmem_write_shared_peer(
     peer_id: u16,
     offset: u32,
     len: u32,
@@ -1533,7 +1547,7 @@ unsafe fn read_shared_on(
 /// `peer_id` must name a live serialized handle. `consume` must not retain its
 /// pointer or reenter the same handle. `context` must remain valid for the
 /// callback.
-pub unsafe extern "C" fn tgos_ivc_read_shared_peer(
+pub unsafe extern "C" fn tgos_ivshmem_read_shared_peer(
     peer_id: u16,
     timeout_ms: i32,
     consume: Option<SharedReadFn>,
@@ -1548,5 +1562,5 @@ pub unsafe extern "C" fn tgos_ivc_read_shared_peer(
 #[cfg(target_os = "none")]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
-    unsafe { tgos_ivc_backend_abort() }
+    unsafe { tgos_ivshmem_backend_abort() }
 }

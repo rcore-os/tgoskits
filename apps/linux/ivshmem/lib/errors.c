@@ -5,7 +5,7 @@
  * distinguishes "device absent" (NOT_FOUND), "mapping failed" (MMAP), and
  * "event never arrived" (TIMEOUT) without a debugger.
  */
-#include "ivshmem.h"
+#include "ivshmem_pci.h"
 
 const char *ivshmem_strerror(int err)
 {

@@ -26,7 +26,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include "ivshmem.h"
+#include "ivshmem_pci.h"
 #include "ivshmem_internal.h"
 
 static int checks_run;

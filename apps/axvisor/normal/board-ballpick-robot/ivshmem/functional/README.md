@@ -177,7 +177,7 @@ ivshmem reply 0
 
 ### 4.3 复位恢复
 
-同一 lane 的取消恢复通过后，自动流程返回宿主，要求三台 VM 均为 `running`，再复位 Zephyr。`reset_vm_by_id()` 的成功输出固定为 `✓ VM[3] reset and started successfully`；fixture 要求该成功标记，不匹配旧 `IvcManager` refusal 文本。
+同一 lane 的取消恢复通过后，自动流程返回宿主，要求三台 VM 均为 `running`，再复位 Zephyr。板卡配置等待 `reset_vm_by_id()` 输出 `✓ VM[3] reset and started successfully` 后才继续检查通信。
 
 ```text
 vm list

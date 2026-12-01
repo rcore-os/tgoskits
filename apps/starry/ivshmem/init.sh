@@ -1,7 +1,7 @@
 #!/bin/sh
 
-if [ "${IVC_RUN_BENCH:-0}" = "1" ]; then
-	exec /usr/bin/ivc-starry-bench
+if [ "${IVSHMEM_RUN_BENCH:-0}" = "1" ]; then
+	exec /usr/bin/ivshmem-starry-bench
 fi
 
-exec /usr/bin/ivc-demo
+exec /usr/bin/ivshmem-demo

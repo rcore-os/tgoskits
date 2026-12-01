@@ -18,8 +18,8 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use axivc::{
-    IVSHMEM_LANE_MAX_PEERS, IVSHMEM_PCI_FEATURE_MESSAGE_LANES, IvcEndpoints,
+use axivshmem::{
+    IVSHMEM_LANE_MAX_PEERS, IVSHMEM_PCI_FEATURE_MESSAGE_LANES, IvshmemEndpoints,
     IvshmemFeatureNegotiation, IvshmemFeatures, IvshmemLaneLayout, IvshmemMessagePort,
     IvshmemPayloadSession, IvshmemSessionState, PeerEpochTracker,
 };
@@ -597,7 +597,7 @@ impl<'a> MessageSession<'a> {
                 .is_current(&self.registers, self.registers.remote_peer_id)?)
     }
 
-    pub fn try_connect(&mut self) -> Result<IvcEndpoints<'a>> {
+    pub fn try_connect(&mut self) -> Result<IvshmemEndpoints<'a>> {
         self.port
             .try_connect()
             .context("failed to connect the ivshmem Message V1 session")
@@ -605,7 +605,7 @@ impl<'a> MessageSession<'a> {
 
     pub fn try_connect_with_features(
         &mut self,
-    ) -> Result<(IvcEndpoints<'a>, IvshmemFeatureNegotiation)> {
+    ) -> Result<(IvshmemEndpoints<'a>, IvshmemFeatureNegotiation)> {
         self.port
             .try_connect_with_features()
             .context("failed to connect the ivshmem Message V1 session")

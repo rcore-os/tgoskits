@@ -6,7 +6,7 @@ publish = false
 build = "build.rs"
 
 [lib]
-name = "linux_ivc"
+name = "linux_ivshmem"
 crate-type = ["rlib", "staticlib"]
 
 [[bin]]
@@ -15,8 +15,8 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = { workspace = true, features = ["std"] }
-axivc.workspace = true
-ivc-demo-protocol = { path = "../../../common/ivc/demo-protocol" }
+axivshmem.workspace = true
+ivshmem-demo-protocol = { path = "../../../common/ivshmem/demo-protocol" }
 libc.workspace = true
 
 [build-dependencies]
