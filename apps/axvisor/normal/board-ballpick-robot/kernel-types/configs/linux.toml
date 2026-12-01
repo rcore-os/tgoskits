@@ -11,8 +11,8 @@ entry_point = 0x4008_0000
 kernel_load_addr = 0x4008_0000
 kernel_path = "/guest/linux/orangepi-5-plus"
 dtb_load_addr = 0x4000_0000
-cmdline = 'root=/dev/vda rw console=ttyS0,1500000 earlycon=uart8250,mmio32,0xfeb50000 rootwait rootfstype=ext4 devtmpfs.mount=1 init=/bin/sh HOME=/root USER=root HOSTNAME=ubuntu -- -c "cd /root; export PS1=$USER@$HOSTNAME:~#; exec /bin/sh -i"'
-memory_regions = [[0x4000_0000, 0x4000_0000, 0x7, 0]]
+cmdline = "root=/dev/vda rw rootwait console=ttyS0,1500000 init=/sbin/init"
+memory_regions = [[0x4000_0000, 0x8000_0000, 0x7, 0]]
 
 [devices]
 passthrough = []

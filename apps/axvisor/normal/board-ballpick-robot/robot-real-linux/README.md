@@ -107,7 +107,7 @@ cargo xtask axvisor board \
 ```
 
 `vm_configs` 打包 VM1 的配置，`axvisor.vm_start=1` 自动创建并启动它。
-客户机资源为1 vCPU，MPIDR `0x400`，合计 3 GiB 客户机内存，设备树采用宿主基线，不附加 UART6 专用设备树或初始化命令。
+客户机资源为 1 vCPU，MPIDR `0x400`，合计 2 GiB 客户机内存，设备树采用宿主基线，不附加 UART6 专用设备树或初始化命令。
 
 ### 3.2 进入客户机
 

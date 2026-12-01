@@ -1,4 +1,4 @@
-# Package the guest configuration; start it manually with `vm start --console 1`.
+# Package the guest configuration; start it manually with `vm start 1`.
 # Leave the host `axvisor.vm_start` selector unset to boot only the AxVisor shell.
 features = [
     "ax-driver/rk3588-cpufreq", 

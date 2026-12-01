@@ -88,10 +88,12 @@ vm pool
 手工创建并启动该 builtin 客户机，接入其控制台：
 
 ```text
-vm start --console 1
+vm start 1
+vm list
+vm console 1
 ```
 
-该命令使用打包的配置完成创建和启动；以下命令中的 `1` 对应 `configs/arceos.toml` 的 `id = 1`。
+`vm start 1` 使用打包的配置创建并启动 VM1。`vm list` 应显示其状态为 `running`。
 
 看到 ArceOS 启动日志及 `arceos:/$` 提示符后，执行下面的检查。
 创建或启动失败时先处理错误，不继续使用其他已有 VM 的输出。
@@ -154,7 +156,7 @@ arceos:/$
 exit
 ```
 
-预期输出 `Bye~`。按 **Ctrl+X**，再按 **h** 返回 AxVisor，查看客户机是否已经停止：
+预期输出 `Bye~`，随后自动返回 AxVisor。看到 `axvisor:/$` 后，查看客户机是否已停止。若仍在客户机串口，按 Ctrl+X、h 返回。
 
 ```text
 vm list
