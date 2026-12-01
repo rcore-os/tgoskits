@@ -15,6 +15,7 @@
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #ifndef AF_NETLINK
@@ -111,6 +112,45 @@ struct rtattr_inl {
 #define IFLA_RTA(r) ((struct rtattr_inl *)(((char *)(r)) + NLMSG_ALIGN(sizeof(struct ifinfomsg_inl))))
 #define RTM_RTA(r) ((struct rtattr_inl *)(((char *)(r)) + NLMSG_ALIGN(sizeof(struct rtmsg_inl))))
 
+static void check_route_frame_bounds(int fd) {
+    const struct {
+        const char *name;
+        size_t supplied;
+        unsigned int declared;
+    } frames[] = {
+        {"truncated netlink header", sizeof(struct nlmsghdr_inl) - 1,
+         sizeof(struct nlmsghdr_inl) + sizeof(struct rtmsg_inl)},
+        {"declared frame exceeds datagram", NLMSG_LENGTH(1),
+         sizeof(struct nlmsghdr_inl) + sizeof(struct rtmsg_inl)},
+        {"missing route family", sizeof(struct nlmsghdr_inl),
+         sizeof(struct nlmsghdr_inl)},
+    };
+    for (size_t i = 0; i < sizeof(frames) / sizeof(frames[0]); i++) {
+        struct {
+            struct nlmsghdr_inl header;
+            struct rtmsg_inl route;
+        } request = {0};
+        request.header.nlmsg_len = frames[i].declared;
+        request.header.nlmsg_type = RTM_GETROUTE;
+        request.header.nlmsg_flags = NLMSG_REQUEST | NLMSG_DUMP;
+        request.header.nlmsg_seq = 0x4000 + (unsigned int)i;
+        request.route.rtm_family = AF_INET_INL;
+        printf("route frame %s: supplied=%zu declared=%u\n", frames[i].name,
+               frames[i].supplied, frames[i].declared);
+        CHECK_RET(syscall(SYS_sendto, fd, &request, frames[i].supplied, 0, NULL, 0),
+                  (ssize_t)frames[i].supplied,
+                  "netlink send consumes an incomplete frame without parsing it");
+        struct pollfd ready = {.fd = fd, .events = POLLIN};
+        int result = poll(&ready, 1, 0);
+        CHECK(result == 0, "incomplete route frame does not enqueue a reply");
+        if (result > 0) {
+            unsigned char discard[8192];
+            (void)syscall(SYS_recvfrom, fd, discard, sizeof(discard), MSG_DONTWAIT,
+                          NULL, NULL);
+        }
+    }
+}
+
 struct route_dump_case {
     const char *name;
     size_t payload_length;
@@ -138,7 +178,13 @@ static void check_getroute_dump(int fd, const struct route_dump_case *test) {
            test->name, test->payload_length, test->family, test->table,
            test->route_flags);
 
-    ssize_t sent = syscall(SYS_sendto, fd, &req, request_length, 0, NULL, 0);
+    struct iovec payload = {.iov_base = &req, .iov_len = request_length};
+    struct msghdr message = {.msg_iov = &payload, .msg_iovlen = 1};
+    /* NetworkManager sends rtgenmsg through sendmsg; keep full-header sendto
+     * coverage alongside that actual vectored request boundary. */
+    ssize_t sent = test->payload_length == 1
+        ? syscall(SYS_sendmsg, fd, &message, 0)
+        : syscall(SYS_sendto, fd, &req, request_length, 0, NULL, 0);
     CHECK(sent == (ssize_t)request_length, "send(RTM_GETROUTE) accepts the request");
     if (sent != (ssize_t)request_length) {
         return;
@@ -301,6 +347,8 @@ int main(void) {
     CHECK(saw_link, "RTM_GETLINK returns at least one RTM_NEWLINK");
     CHECK(saw_lo, "RTM_GETLINK includes loopback ifname");
     CHECK(saw_done, "RTM_GETLINK dump ends with NLMSG_DONE");
+
+    check_route_frame_bounds(fd);
 
     /* Fresh netlink sockets use Linux's non-strict dump contract. A family
      * byte is sufficient; optional rtmsg fields only supply legacy flags. */
