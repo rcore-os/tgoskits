@@ -579,13 +579,12 @@ impl SocketOps for UdpSocket {
     }
 
     fn local_addr(&self) -> NetResult<SocketAddrEx> {
-        match self.local_addr.try_lock() {
-            Some(addr) => addr
-                .map(Into::into)
-                .map(SocketAddrEx::Ip)
-                .ok_or(NetError::NotConnected),
-            None => Err(NetError::NotConnected),
-        }
+        let endpoint = *self.local_addr.lock();
+        // A name query must not bind the socket or allocate an ephemeral port.
+        let addr = endpoint
+            .map(Into::into)
+            .unwrap_or_else(|| SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0));
+        Ok(SocketAddrEx::Ip(addr))
     }
 
     fn peer_addr(&self) -> NetResult<SocketAddrEx> {
