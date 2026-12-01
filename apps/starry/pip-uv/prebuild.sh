@@ -9,13 +9,121 @@ overlay_dir="${STARRY_OVERLAY_DIR:-}"
 workspace="${STARRY_WORKSPACE:-$(cd "$app_dir/../../.." && pwd)}"
 apk_cache="$workspace/target/pip-uv-apk-cache"
 
-# Offline asset locations (downloaded ahead of time; no network at build time).
+# Asset locations. Missing pip/uv wheels are downloaded from their pinned sources.
 # Override via env if the assets live elsewhere.
-#   PIPUV_DOWNLOAD_DIR : pip wheel + per-arch uv binaries (download/pip-uv/)
+#   PIPUV_DOWNLOAD_DIR : per-arch uv binaries and loongarch64 libbz2 apk (download/pip-uv/)
 #   PIPUV_WHEELS_DIR   : offline build-backend wheels (setuptools/wheel/packaging/six/pip)
 pipuv_download_dir="${PIPUV_DOWNLOAD_DIR:-$HOME/rcore/download/pip-uv}"
 pipuv_wheels_dir="${PIPUV_WHEELS_DIR:-$HOME/rcore/pipuv-work/offline-wheels}"
-pipuv_uvbins_dir="${PIPUV_UVBINS_DIR:-$HOME/rcore/pipuv-work/uvbins}"
+
+# 固定的资产版本与 SHA-256；uv 版本必须与 test_pipuv.sh 中的检查保持一致。
+# PyPI 哈希来自发布元数据，uv tarball 哈希来自 astral-sh 发布的 .sha256 文件，
+# 两个 Alpine apk 哈希为按 Alpine v3.24 当前修订版固定（修订号升级时需同步更新）。
+UV_VERSION="0.11.19"
+UV_LOONGARCH_APK_VERSION="0.11.19-r2"
+UV_LOONGARCH_APK_SHA256="e26d81811ea1dee69892abaeb553254a214f80022a2423a9614e1eae1f788989"
+LIBBZ2_LOONGARCH_APK_VERSION="1.0.8-r6"
+LIBBZ2_LOONGARCH_APK_SHA256="8e475780ed57f81d63b50ca8d8aba6524f154ccd41dd2195ad45d8dbc5fe5f09"
+
+uv_tarball_sha256() {
+    case "$1" in
+        x86_64-unknown-linux-musl)    printf '%s\n' "c4c0d0a383413261af5f0f0743e1292f4aafbe907987ed83bd0ac66f0a3d7e20" ;;
+        aarch64-unknown-linux-musl)   printf '%s\n' "767629b64cdf078c32e42819db28d5ca868b8dc7e3a879967fadc3e4f7f66be3" ;;
+        riscv64gc-unknown-linux-musl) printf '%s\n' "184232b4e0de4d6a674d57b1d6d8c39a3c5a5dbc27f95ed972c46974d21b0115" ;;
+        *) echo "error: no pinned SHA-256 for uv triple $1" >&2; return 1 ;;
+    esac
+}
+
+wheel_sha256() {
+    case "$1" in
+        pip-26.1.2)       printf '%s\n' "382ff9f685ee3bc25864f820aa50505825f10f5458ffff07e30a6d96e5715cab" ;;
+        setuptools-82.0.1) printf '%s\n' "a59e362652f08dcd477c78bb6e7bd9d80a7995bc73ce773050228a348ce2e5bb" ;;
+        wheel-0.47.0)     printf '%s\n' "212281cab4dff978f6cedd499cd893e1f620791ca6ff7107cf270781e587eced" ;;
+        packaging-26.4)   printf '%s\n' "81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2" ;;
+        six-1.17.0)       printf '%s\n' "4721f391ed90541fddacab5acf947aa0d3dc7d27b2e1e8eda2be8970586c3274" ;;
+        *) echo "error: no pinned SHA-256 for wheel $1" >&2; return 1 ;;
+    esac
+}
+
+# 校验文件 SHA-256，不匹配时输出错误并返回非零。
+verify_sha256() {
+    local path="$1" expected="$2" actual _
+    read -r actual _ < <(sha256sum "$path")
+    if [[ "$actual" != "$expected" ]]; then
+        echo "error: SHA-256 mismatch for $path" >&2
+        echo "  expected: $expected" >&2
+        echo "  actual:   $actual" >&2
+        return 1
+    fi
+}
+
+# 去除首尾空白字符，语义对齐 apk.rs 的 str::trim（POSIX 空白类）。
+trim_whitespace() {
+    local value="$1"
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    printf '%s' "$value"
+}
+
+# 解析 Alpine 镜像基地址，与 axbuild 的 apk 区域机制（scripts/axbuild/src/starry/apk.rs）
+# 保持一致，优先级从高到低：PIPUV_APK_MIRROR（本应用单独覆盖）、STARRY_APK_MIRROR、
+# STARRY_APK_REGION 区域表（china/cn、local/lan、us/usa）、默认 dl-cdn。
+# 非法的 STARRY_APK_REGION 与 apk.rs 一样直接报错，不静默回退。
+# 与 apk.rs 的已知差异（pathological 输入，两边最终都失败、仅报错时机不同）：
+# mirror 缺少 http(s) scheme 或含内部空白时不做前置校验，由下载环节报错。
+alpine_mirror_base() {
+    # 与 apk.rs 一致：只要 STARRY_APK_REGION 设置了非空值就先验证（大小写不敏感），
+    # 非法值无论是否配置了显式镜像都报错；空白值视为未设置。
+    local region mirror
+    region="$(trim_whitespace "${STARRY_APK_REGION:-}")"
+    if [[ -n "$region" ]]; then
+        region="${region,,}"
+        case "$region" in
+            china|cn|local|lan|us|usa) ;;
+            *)
+                echo "error: unsupported STARRY_APK_REGION: ${STARRY_APK_REGION}; supported values: china, cn, local, lan, us, usa" >&2
+                return 1
+                ;;
+        esac
+    fi
+
+    for mirror in "${PIPUV_APK_MIRROR:-}" "${STARRY_APK_MIRROR:-}"; do
+        mirror="$(trim_whitespace "$mirror")"
+        while [[ "$mirror" == */ ]]; do mirror="${mirror%/}"; done
+        if [[ -n "$mirror" ]]; then
+            printf '%s\n' "$mirror"
+            return 0
+        fi
+    done
+
+    case "${region:-us}" in
+        china|cn)  printf '%s\n' "https://mirrors.cernet.edu.cn/alpine" ;;
+        local|lan) printf '%s\n' "http://192.168.1.2:3143/alpine" ;;
+        us|usa)    printf '%s\n' "https://dl-cdn.alpinelinux.org/alpine" ;;
+    esac
+}
+
+rewrite_apk_repositories() {
+    local mirror="$1"
+    python3 - "$staging_root/etc/apk/repositories" "$mirror" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+mirror = sys.argv[2]
+lines = []
+for line in path.read_text().splitlines(keepends=True):
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#") or "/alpine/" not in stripped:
+        lines.append(line)
+        continue
+    leading = line[: len(line) - len(line.lstrip())]
+    trailing = line[len(line.rstrip()) :]
+    suffix = stripped.split("/alpine/", 1)[1]
+    lines.append(f"{leading}{mirror}/{suffix}{trailing}")
+path.write_text("".join(lines))
+PY
+}
 
 require_env() {
     local name="$1"
@@ -67,8 +175,11 @@ ensure_host_packages() {
 
     command -v debugfs >/dev/null 2>&1 || missing+=(e2fsprogs)
     command -v install >/dev/null 2>&1 || missing+=(coreutils)
+    command -v sha256sum >/dev/null 2>&1 || missing+=(coreutils)
     command -v readelf >/dev/null 2>&1 || missing+=(binutils)
     command -v tar >/dev/null 2>&1 || missing+=(tar)
+    # 检查是否有Python3
+    command -v python3 >/dev/null 2>&1 || missing+=(python3)
 
     if [[ ${#missing[@]} -eq 0 ]]; then
         return
@@ -94,8 +205,10 @@ extract_base_rootfs() {
 }
 
 install_python_packages() {
-    local qemu_runner
+    local qemu_runner mirror_base
     qemu_runner="$(find_qemu_runner)"
+    mirror_base="$(alpine_mirror_base)" || return 1
+    rewrite_apk_repositories "$mirror_base"
 
     # Copy host DNS config so apk can resolve hostnames inside qemu-user.
     if [[ -f /etc/resolv.conf ]]; then
@@ -167,12 +280,16 @@ copy_runtime_dependencies() {
         while IFS= read -r library; do
             local library_path
             if ! library_path="$(find_library_path "$library")"; then
+                # staging_root 是基础 rootfs 解压加 apk 安装的超集，这里找不到的库
+                # guest 里同样没有，运行时必然加载失败，因此必须显式告警。
+                echo "[pip-uv prebuild] warning: DT_NEEDED library $library (needed by $guest_path) not found in staging root" >&2
                 continue
             fi
             copy_file_to_overlay "$library_path" 0644
             pending+=("$library_path")
         done < <(
-            readelf -d "$staging_root$guest_path" 2>/dev/null |
+            # readelf localizes "Shared library", so force C output for sed parsing.
+            LC_ALL=C readelf -d "$staging_root$guest_path" 2>/dev/null |
                 sed -n 's/.*Shared library: \[\(.*\)\].*/\1/p'
         )
     done
@@ -180,7 +297,7 @@ copy_runtime_dependencies() {
 
 # Resolve the offline uv binary for this arch and stage it into a temp file.
 # x86_64/aarch64/riscv64: astral-sh static-musl release tarballs.
-# loongarch64: Alpine edge community apk (astral-sh ships no loong binary).
+# loongarch64: 固定版本的 Alpine v3.24 community apk（astral-sh 不提供 loong 二进制）。
 extract_uv_binary() {
     local out="$1"
     rm -f "$out"
@@ -193,20 +310,10 @@ extract_uv_binary() {
         *) echo "error: unsupported arch for uv: $arch" >&2; exit 1 ;;
     esac
 
-    # Fast path: a pre-extracted per-arch uv binary in pipuv-work/uvbins/.
-    local prebuilt="$pipuv_uvbins_dir/uv-$arch"
-    if [[ -s "$prebuilt" ]]; then
-        cp "$prebuilt" "$out"
-        chmod 0755 "$out"
-        echo "[pip-uv prebuild] using prebuilt uv: $prebuilt"
-        return
-    fi
-
     if [[ "$arch" == "loongarch64" ]]; then
         # Alpine apk is a gzip tar; uv lives at usr/bin/uv.
         local apk
-        apk="$(first_glob "$pipuv_download_dir/uv-loongarch64-*.apk")"
-        [[ -n "$apk" ]] || { echo "error: missing loongarch64 uv apk in $pipuv_download_dir" >&2; exit 1; }
+        apk="$(ensure_alpine_apk community uv uv-loongarch64 "$UV_LOONGARCH_APK_VERSION" "$UV_LOONGARCH_APK_SHA256")" || return 1
         local tmpd; tmpd="$(mktemp -d)"
         tar -xzf "$apk" -C "$tmpd" 2>/dev/null || true
         local found
@@ -216,7 +323,19 @@ extract_uv_binary() {
         rm -rf "$tmpd"
     else
         local tgz="$pipuv_download_dir/uv-$uv_triple.tar.gz"
-        [[ -f "$tgz" ]] || { echo "error: missing uv tarball: $tgz" >&2; exit 1; }
+        local tgz_sha256
+        tgz_sha256="$(uv_tarball_sha256 "$uv_triple")" || return 1
+        # 缓存命中同样校验固定哈希；损坏则删除重下。
+        if [[ -s "$tgz" ]]; then
+            if ! verify_sha256 "$tgz" "$tgz_sha256"; then
+                echo "[pip-uv prebuild] cached $(basename "$tgz") failed integrity check, re-downloading" >&2
+                rm -f "$tgz"
+            fi
+        fi
+        if [[ ! -s "$tgz" ]]; then
+            download_url "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-$uv_triple.tar.gz" "$tgz" || return 1
+            verify_sha256 "$tgz" "$tgz_sha256" || { rm -f "$tgz"; return 1; }
+        fi
         local tmpd; tmpd="$(mktemp -d)"
         tar -xzf "$tgz" -C "$tmpd"
         local found
@@ -230,19 +349,167 @@ extract_uv_binary() {
     [[ -s "$out" ]] || { echo "error: extracted uv binary is empty for $arch" >&2; exit 1; }
 }
 
+download_url() {
+    local url="$1"
+    local path="$2"
+    python3 - "$url" "$path" <<'PY'
+import os
+import sys
+import tempfile
+import urllib.request
+
+url, path = sys.argv[1:]
+os.makedirs(os.path.dirname(path), exist_ok=True)
+fd, temporary = tempfile.mkstemp(prefix=".download-", dir=os.path.dirname(path))
+try:
+    with urllib.request.urlopen(url, timeout=60) as response, os.fdopen(fd, "wb") as output:
+        while chunk := response.read(1024 * 1024):
+            output.write(chunk)
+    os.replace(temporary, path)
+except Exception as error:
+    print(f"error: failed to download {url}: {error}", file=sys.stderr)
+    raise SystemExit(1)
+finally:
+    if os.path.exists(temporary):
+        os.unlink(temporary)
+PY
+}
+
+ensure_pypi_wheel() {
+    local package="$1"
+    local version="$2"
+    local tag="${3:-py3}"
+    local filename="${package}-${version}-${tag}-none-any.whl"
+    local path="$pipuv_wheels_dir/$filename"
+    local expected
+    expected="$(wheel_sha256 "${package}-${version}")" || return 1
+
+    # 缓存命中也校验固定哈希；校验失败视为损坏，删除后重新下载。
+    if [[ -s "$path" ]]; then
+        if verify_sha256 "$path" "$expected"; then
+            printf '%s\n' "$path"
+            return 0
+        fi
+        echo "[pip-uv prebuild] cached $filename failed integrity check, re-downloading" >&2
+        rm -f "$path"
+    fi
+
+    echo "[pip-uv prebuild] downloading $filename from PyPI..." >&2
+    python3 - "$package" "$version" "$tag" "$path" "$expected" <<'PY' || return 1
+import hashlib
+import json
+import os
+import sys
+import tempfile
+import urllib.request
+
+package, version, tag, path, expected = sys.argv[1:]
+filename = f"{package}-{version}-{tag}-none-any.whl"
+metadata_url = f"https://pypi.org/pypi/{package}/{version}/json"
+os.makedirs(os.path.dirname(path), exist_ok=True)
+fd, temporary = tempfile.mkstemp(prefix=".wheel-", dir=os.path.dirname(path))
+try:
+    with urllib.request.urlopen(metadata_url, timeout=30) as response:
+        metadata = json.load(response)
+    release = next(item for item in metadata["urls"] if item["filename"] == filename)
+    with urllib.request.urlopen(release["url"], timeout=60) as response:
+        data = response.read()
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != expected or digest != release["digests"]["sha256"]:
+        raise ValueError(f"SHA-256 mismatch: {digest}")
+    with os.fdopen(fd, "wb") as output:
+        output.write(data)
+    os.replace(temporary, path)
+except Exception as error:
+    print(f"error: failed to download {filename}: {error}", file=sys.stderr)
+    raise SystemExit(1)
+finally:
+    if os.path.exists(temporary):
+        os.unlink(temporary)
+PY
+
+    printf '%s\n' "$path"
+}
+
+# 通过 Alpine v3.24 仓库的 APKINDEX 确认精确版本仍然存在后下载 apk。
+# 版本与 SHA-256 都固定：缓存命中时校验哈希直接复用；APKINDEX 中版本消失
+# （Alpine 升级或下架）时在构建期给出明确错误，而不是静默产出与
+# test_pipuv.sh 版本检查不符的 guest。
+ensure_alpine_apk() {
+    local repo="$1"
+    local package="$2"
+    local cache_prefix="$3"
+    local expected_version="$4"
+    local expected_sha256="$5"
+    local apk="$pipuv_download_dir/${cache_prefix}-${expected_version}.apk"
+
+    if [[ -s "$apk" ]]; then
+        if verify_sha256 "$apk" "$expected_sha256"; then
+            printf '%s\n' "$apk"
+            return 0
+        fi
+        echo "[pip-uv prebuild] cached $(basename "$apk") failed integrity check, re-downloading" >&2
+        rm -f "$apk"
+    fi
+
+    local mirror_base base_url
+    mirror_base="$(alpine_mirror_base)" || return 1
+    base_url="${mirror_base}/v3.24/${repo}/loongarch64"
+    python3 - "${base_url}/APKINDEX.tar.gz" "$package" "$expected_version" <<'PY' || return 1
+import io
+import sys
+import tarfile
+import urllib.request
+
+index_url, package, expected = sys.argv[1:]
+try:
+    with urllib.request.urlopen(index_url, timeout=60) as response:
+        data = response.read()
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+        apkindex = archive.extractfile("APKINDEX").read().decode()
+except Exception as error:
+    print(f"error: failed to read {index_url}: {error}", file=sys.stderr)
+    raise SystemExit(1)
+
+for stanza in apkindex.split("\n\n"):
+    fields = {}
+    for line in stanza.strip().split("\n"):
+        key, separator, value = line.partition(":")
+        if separator:
+            fields[key] = value
+    if fields.get("P") == package:
+        if fields.get("V") == expected:
+            raise SystemExit(0)
+        print(
+            f"error: pinned {package} {expected} no longer in Alpine index"
+            f" (current: {fields.get('V', 'none')}); update the pinned version"
+            f" and SHA-256 in prebuild.sh together with test_pipuv.sh",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+
+print(f"error: package {package} not found in {index_url}", file=sys.stderr)
+raise SystemExit(1)
+PY
+
+    echo "[pip-uv prebuild] downloading ${package}-${expected_version}.apk from Alpine v3.24..." >&2
+    download_url "${base_url}/${package}-${expected_version}.apk" "$apk" || return 1
+    verify_sha256 "$apk" "$expected_sha256" || { rm -f "$apk"; return 1; }
+    printf '%s\n' "$apk"
+}
+
 inject_offline_assets() {
     local wheels_dst="$overlay_dir/opt/wheels"
     mkdir -p "$wheels_dst"
 
     # 1) pip wheel (26.1.2) -> /opt/wheels and ensurepip bundled dir (for self-bootstrap)
     local pip_whl
-    pip_whl="$(first_glob "$pipuv_download_dir/pip-*.whl")"
-    [[ -n "$pip_whl" ]] || { echo "error: missing pip wheel in $pipuv_download_dir" >&2; exit 1; }
+    pip_whl="$(ensure_pypi_wheel pip 26.1.2)" || exit 1
     install -Dm0644 "$pip_whl" "$wheels_dst/$(basename "$pip_whl")"
 
     # Replace the ensurepip bundled pip wheel so the guest self-bootstraps pip 26.1.2.
     local pyver pydir
-    pydir="$(first_glob "$staging_root/usr/lib/python3*")"
+    pydir="$(first_glob "$staging_root/usr/lib/python3.[0-9]*")"
     pyver=""
     [[ -n "$pydir" ]] && pyver="$(basename "$pydir")"
     if [[ -n "$pyver" && -d "$staging_root/usr/lib/$pyver/ensurepip/_bundled" ]]; then
@@ -252,29 +519,12 @@ inject_offline_assets() {
         install -Dm0644 "$pip_whl" "$overlay_dir/usr/lib/$pyver/ensurepip/_bundled/$(basename "$pip_whl")"
     fi
 
-    # 2) build-backend wheels (setuptools/wheel/packaging/six, + a redundant pip) -> /opt/wheels.
-    # Guest stages 5 and 15 install `setuptools wheel` offline from /opt/wheels, so validate the
-    # required wheels here and fail BEFORE entering the guest with the missing item — otherwise a
-    # missing/empty/incomplete PIPUV_WHEELS_DIR would only surface as a late in-QEMU failure,
-    # breaking the app workflow's reproducibility.
-    if [[ ! -d "$pipuv_wheels_dir" ]]; then
-        echo "error: offline build-backend wheels dir not found: $pipuv_wheels_dir" >&2
-        echo "       set PIPUV_WHEELS_DIR (must contain at least setuptools-*.whl and wheel-*.whl)" >&2
-        exit 1
-    fi
-    local w
-    for w in "$pipuv_wheels_dir"/*.whl; do
-        [[ -e "$w" ]] || continue
-        install -Dm0644 "$w" "$wheels_dst/$(basename "$w")"
-    done
-    local required
-    for required in setuptools wheel; do
-        if [[ -z "$(first_glob "$wheels_dst/${required}-*.whl")" ]]; then
-            echo "error: required build-backend wheel '${required}-*.whl' missing from \
-$pipuv_wheels_dir" >&2
-            echo "       (the guest installs '${required}' offline from /opt/wheels at stages 5/15)" >&2
-            exit 1
-        fi
+    # 2) Pinned build-backend wheels -> /opt/wheels.
+    local spec package version tag wheel_path
+    for spec in "setuptools 82.0.1" "wheel 0.47.0" "packaging 26.4" "six 1.17.0 py2.py3"; do
+        read -r package version tag <<< "$spec"
+        wheel_path="$(ensure_pypi_wheel "$package" "$version" "$tag")" || exit 1
+        install -Dm0644 "$wheel_path" "$wheels_dst/$(basename "$wheel_path")"
     done
 
     # 3) per-arch uv binary -> /usr/local/bin/uv
@@ -283,16 +533,14 @@ $pipuv_wheels_dir" >&2
     install -Dm0755 "$uv_tmp" "$overlay_dir/usr/local/bin/uv"
     rm -f "$uv_tmp"
 
-    # 3b) loongarch64 uv is the Alpine-edge *dynamically-linked* build (astral-sh
-    # ships no loong static binary), so it NEEDs libbz2.so.1 at runtime. libc.musl
-    # and libgcc_s.so.1 are already in the base Alpine loong rootfs, but libbz2 is
-    # not — without it `uv --version` fails with "Error loading shared library
-    # libbz2.so.1". Stage libbz2 from the pinned Alpine loong apk so uv runs
-    # on-target. x86_64 / aarch64 / riscv64 use the astral static-musl uv and need
-    # nothing extra here.
+    # 3b) loongarch64 的 uv 是 Alpine v3.24 的*动态链接*构建（astral-sh 不提供
+    # loong 静态二进制），运行时依赖 libbz2.so.1。libc.musl 与 libgcc_s.so.1 已在
+    # loong 基础 rootfs 中，但 libbz2 不在——缺失时 `uv --version` 报
+    # "Error loading shared library libbz2.so.1"。这里从固定版本的 Alpine apk
+    # 提取 libbz2 注入 overlay。x86_64 / aarch64 / riscv64 用静态 musl uv，无需处理。
     if [[ "$arch" == "loongarch64" ]]; then
-        local bz2_apk; bz2_apk="$(first_glob "$pipuv_download_dir/libbz2-loongarch64-*.apk")"
-        [[ -n "$bz2_apk" ]] || { echo "error: missing loongarch64 libbz2 apk (dynamic uv NEEDs libbz2.so.1) in $pipuv_download_dir" >&2; exit 1; }
+        local bz2_apk
+        bz2_apk="$(ensure_alpine_apk main libbz2 libbz2-loongarch64 "$LIBBZ2_LOONGARCH_APK_VERSION" "$LIBBZ2_LOONGARCH_APK_SHA256")" || exit 1
         local bz2_tmp; bz2_tmp="$(mktemp -d)"
         tar -xzf "$bz2_apk" -C "$bz2_tmp" 2>/dev/null || true
         mkdir -p "$overlay_dir/usr/lib"
@@ -307,17 +555,29 @@ $pipuv_wheels_dir" >&2
 
 populate_overlay() {
     copy_file_to_overlay /usr/bin/python3 0755
-    copy_runtime_dependencies /usr/bin/python3
 
     # Copy Python standard library (versioned dir, e.g. python3.14)
-    local pyver pydir
-    pydir="$(first_glob "$staging_root/usr/lib/python3*")"
+    local pyver pydir ext ext_paths=()
+    pydir="$(first_glob "$staging_root/usr/lib/python3.[0-9]*")"
     pyver=""
     [[ -n "$pydir" ]] && pyver="$(basename "$pydir")"
     if [[ -n "$pyver" && -d "$staging_root/usr/lib/$pyver" ]]; then
         mkdir -p "$overlay_dir/usr/lib/$pyver"
         cp -a "$staging_root/usr/lib/$pyver/." "$overlay_dir/usr/lib/$pyver/"
+
+        # 标准库里的 lib-dynload/*.so 是 Python 扩展模块，它们也会依赖外部共享库
+        # （例如 pyexpat 依赖 libexpat.so.1）。这些 .so 是整目录复制进来的，不会
+        # 自动经过 copy_runtime_dependencies() 的 DT_NEEDED 递归解析；如果不补这一步，
+        # guest 会用到 base rootfs 中的旧版 libexpat 并报
+        # "XML_GetCurrentColumnNumber64: symbol not found"。
+        for ext in "$staging_root/usr/lib/$pyver/lib-dynload"/*.so; do
+            [[ -e "$ext" ]] || continue
+            ext_paths+=("/usr/lib/$pyver/lib-dynload/$(basename "$ext")")
+        done
     fi
+
+    # python3 与全部扩展模块合并为单次调用，公共依赖（libpython/libc.musl）只遍历一次。
+    copy_runtime_dependencies /usr/bin/python3 "${ext_paths[@]}"
 
     # Copy any unversioned python3 site dir if present.
     if [[ -d "$staging_root/usr/lib/python3" ]]; then
