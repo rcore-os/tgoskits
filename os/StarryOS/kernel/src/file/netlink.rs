@@ -813,11 +813,10 @@ impl NetlinkSocket {
                 continue;
             }
             let address = socket.local_addr();
-            if address.nl_pid == 0 {
-                continue;
-            }
             let unicast = destination.nl_pid != 0 && address.nl_pid == destination.nl_pid;
-            let multicast = address.nl_pid != port && address.nl_groups & groups != 0;
+            let multicast = address.nl_pid != port
+                && address.nl_pid != destination.nl_pid
+                && address.nl_groups & groups != 0;
             if unicast || multicast {
                 socket.enqueue(datagram.clone());
             }
