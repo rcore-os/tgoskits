@@ -1,8 +1,7 @@
-# Package the guest configuration; start it manually with `vm start 1`.
-# Leave the host `axvisor.vm_start` selector unset to boot only the AxVisor shell.
+# Package the VM configuration. AxVisor loads the guest image from the board's eMMC.
 features = [
-    "ax-driver/rk3588-cpufreq", 
-    "ax-driver/rockchip-sdhci", 
+    "ax-driver/rk3588-cpufreq",
+    "ax-driver/rockchip-sdhci",
     "fs"
 ]
 log = "Error"

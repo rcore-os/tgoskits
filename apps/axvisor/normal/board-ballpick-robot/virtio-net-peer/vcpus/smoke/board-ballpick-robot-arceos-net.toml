@@ -5,26 +5,34 @@ fail_regex = ['(?i)\bpanic(?:ked)?\b', 'failed to initialize default VMs', '(?m)
 
 [[shell_check_steps]]
 shell_prefix = "axvisor:/$"
+shell_cmd = "vm list"
+success_regex = ['(?m)^65\s+linux-net-observer\s+running\b']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
 shell_cmd = "vm console 65\n:"
 success_regex = ['Attached VM\[65\] console']
 timeout = 180
 
 [[shell_check_steps]]
-shell_prefix = "root@linux-observer:~#"
+shell_prefix = "job control turned off"
 shell_cmd = '''
-if sh -s <<'LINUX_PREPARE'
+PS1='root@linux-observer:~# '
+if sh -s <<'LINUX_PREPARE_OBSERVER'
 set -eu
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-mkdir -p /proc /sys /dev
-mount -t proc proc /proc 2>/dev/null || grep -q ' /proc proc ' /proc/mounts
+test -r /proc/self/mountinfo || mount -t proc proc /proc
 test -d /sys/class/net || mount -t sysfs sysfs /sys
-ip link set lo up
 ip link set eth0 up
 ip addr replace 10.0.2.2/24 dev eth0
 ip addr replace 10.0.2.79/24 dev eth0
-ip -4 -o addr show dev eth0
+addresses=$(ip -4 -o addr show dev eth0)
+printf '%s\n' "$addresses"
+printf '%s\n' "$addresses" | grep -Fq 'inet 10.0.2.2/24 '
+printf '%s\n' "$addresses" | grep -Fq 'inet 10.0.2.79/24 '
 test "$(cat /sys/class/net/eth0/carrier)" = 1
-LINUX_PREPARE
+LINUX_PREPARE_OBSERVER
 then printf '\nSCALE_OBSERVER_%s\n' READY
 else printf '\nSCALE_OBSERVER_%s\n' FAILED
 fi
@@ -1140,14 +1148,6 @@ set -eu
 phase=$1
 count=$2
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-mkdir -p /proc /sys /dev
-mount -t proc proc /proc 2>/dev/null || grep -q ' /proc proc ' /proc/mounts
-test -d /sys/class/net || mount -t sysfs sysfs /sys
-ip link set lo up
-ip link set eth0 up
-ip addr replace 10.0.2.2/24 dev eth0
-# Own the tail peer address so its retries do not target an unanswered ARP entry.
-ip addr replace "10.0.2.$((15 + count))/24" dev eth0
 ip -4 -o addr show dev eth0
 command -v ping >/dev/null
 test "$(cat /sys/class/net/eth0/carrier)" = 1
@@ -1959,14 +1959,6 @@ set -eu
 phase=$1
 count=$2
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-mkdir -p /proc /sys /dev
-mount -t proc proc /proc 2>/dev/null || grep -q ' /proc proc ' /proc/mounts
-test -d /sys/class/net || mount -t sysfs sysfs /sys
-ip link set lo up
-ip link set eth0 up
-ip addr replace 10.0.2.2/24 dev eth0
-# Own the tail peer address so its retries do not target an unanswered ARP entry.
-ip addr replace "10.0.2.$((15 + count))/24" dev eth0
 ip -4 -o addr show dev eth0
 command -v ping >/dev/null
 test "$(cat /sys/class/net/eth0/carrier)" = 1
@@ -2034,14 +2026,6 @@ set -eu
 phase=$1
 count=$2
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-mkdir -p /proc /sys /dev
-mount -t proc proc /proc 2>/dev/null || grep -q ' /proc proc ' /proc/mounts
-test -d /sys/class/net || mount -t sysfs sysfs /sys
-ip link set lo up
-ip link set eth0 up
-ip addr replace 10.0.2.2/24 dev eth0
-# Own the tail peer address so its retries do not target an unanswered ARP entry.
-ip addr replace "10.0.2.$((15 + count))/24" dev eth0
 ip -4 -o addr show dev eth0
 command -v ping >/dev/null
 test "$(cat /sys/class/net/eth0/carrier)" = 1

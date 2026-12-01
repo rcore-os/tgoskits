@@ -5,7 +5,7 @@
 在板卡上通过 AxVisor 启动单个 ArceOS 客户机，由测试者手工输入命令，
 检查客户机能否启动、Shell 能否列出命令、查询版本并正常退出。
 
-仓库提供客户机源码、构建配置和本文档。按下文依次编译客户机、启动和检查，结果由测试者记录。
+AxVisor 从板卡 eMMC 读取预置的 Shell 镜像并启动 VM1。测试者进入客户机串口执行检查并记录结果。
 
 ## 边界
 
@@ -19,51 +19,13 @@
 `aarch64-linux-musl-cc` 和 `aarch64-linux-musl-ar`。
 本页工作站命令均从 TGOSKits 仓库根目录执行；所有板卡连接使用同一组板卡类型、服务地址和端口。
 
-板卡根文件系统使用标准镜像 `orangepi-5-plus.img.tar.xz`。其中的
-`/guest/arceos/orangepi-5-plus` 是网络程序，不提供本用例的 Shell 命令。
-本用例需额外编译下面的 Shell 固件。`configs/arceos.toml` 使用 `${workspace}` 引用工作站编译产物，
-构建 AxVisor 时将 BIN 和客户机配置一起打包，无需向板端复制文件。
-
-### 首次准备
-
-启动前先在工作站编译 Shell 固件；修改客户机源码后，重新编译并重新启动 AxVisor。
-
-#### 1. 编译客户机并确认产物
-
-```bash
-cargo xtask arceos build -p arceos-vm-shell \
-  --target aarch64-unknown-none-softfloat \
-  --config apps/axvisor/normal/board-ballpick-robot/kernel-types/arceos/configs/guest-build.toml
-```
-
-确认镜像和配置文件存在，且大小非零：
-
-```bash
-ls -lh target/aarch64-unknown-linux-musl/release/arceos-vm-shell.bin \
-  apps/axvisor/normal/board-ballpick-robot/kernel-types/arceos/configs/arceos.toml
-```
-
-#### 2. 确认镜像打包方式
-
-`configs/arceos.toml` 使用 `${workspace}` 表示仓库根目录：
-
-```toml
-kernel_path = "${workspace}/target/aarch64-unknown-linux-musl/release/arceos-vm-shell.bin"
-```
-
-该路径指向工作站编译产物，不随配置文件的目录层级改变。
-先确认上一步的 BIN 已生成，再执行下文的 AxVisor 启动命令。
-构建工具会将 BIN 打包到 `/guest/builtin/images/`，并改写打包配置中的镜像路径。
+本用例使用板卡预置的 ArceOS Shell 镜像 `/guest/arceos/arceos-vm-shell.bin`。
 
 ### 配置说明
 
-- `configs/guest-build.toml`：单 CPU 客户机构建，生成 bin 镜像。
-- `configs/arceos.toml`：1 个 vCPU、128 MiB 内存，通过 `${workspace}/target/...` 引用工作站编译的 Shell BIN。
-- `configs/build.toml`：通过 `vm_configs` 选择上述配置并打包其引用的 BIN，进入 AxVisor 后手工启动。
-- `configs/uboot-shell.toml`：空自动检查步骤，保留人工串口会话。
-
-修改客户机配置或重新编译 BIN 后，重新执行下文的 AxVisor 启动命令，将配置与镜像一起重新打包。
-主机启动参数中应保持 `axvisor.vm_start` 未设置，避免客户机开机自动启动。
+- `configs/arceos.toml`：VM1，1 个 vCPU、128 MiB 内存，`kernel_path` 指向板端 Shell BIN。
+- `configs/build.toml`：构建 AxVisor 并打包 VM1 的配置。
+- `configs/uboot-shell.toml`：由 AxVisor 挂载板卡 eMMC 的 `/dev/mmcblk0p2`，通过 `axvisor.vm_start=1` 启动 VM1，测试命令由测试者输入。
 
 ## 启动
 
@@ -76,27 +38,15 @@ cargo xtask axvisor board \
   --board-type <板卡类型> --server <服务地址> --port <端口>
 ```
 
-看到 `axvisor:/$` 后，查看可用配置：
+看到 `axvisor:/$` 后，确认 VM1（`arceos-vm-test`）处于 `running`，再接入客户机串口。
 
 ```text
-vm pool
-```
-
-应在 `Builtin VM catalog:` 下看到 ID 为 `1`、名称为 `arceos-vm-test` 的条目，状态为
-`not-created`。此时 `vm list` 为空是正常的，因为客户机尚未创建。
-
-手工创建并启动该 builtin 客户机，接入其控制台：
-
-```text
-vm start 1
 vm list
 vm console 1
 ```
 
-`vm start 1` 使用打包的配置创建并启动 VM1。`vm list` 应显示其状态为 `running`。
-
 看到 ArceOS 启动日志及 `arceos:/$` 提示符后，执行下面的检查。
-创建或启动失败时先处理错误，不继续使用其他已有 VM 的输出。
+如果 VM1 未启动，先查看 AxVisor 的启动日志，并核对板端镜像路径。
 
 按键约定：**Ctrl+X** 后按 **h** 返回 AxVisor 控制台；**Ctrl+A** 后按 **x** 结束 ostool
 串口会话。返回 AxVisor 控制台后若需重新进入本客户机，执行 `vm console 1`。

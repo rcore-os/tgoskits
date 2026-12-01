@@ -1,6 +1,7 @@
 # Required by the board config loader; --board-type can override this value.
 # The server and port are supplied at runtime.
 board_type = "BallPick-Robot"
+uboot_cmd = ["setenv bootargs root=/dev/mmcblk0p2 rw console=ttyS2,1500000 earlycon=uart8250,mmio32,0xfeb50000 rootwait rootfstype=ext4 axvisor.vm_start=1"]
 
 shell_check_steps = []
 fail_regex = []

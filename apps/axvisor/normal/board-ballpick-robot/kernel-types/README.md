@@ -2,10 +2,11 @@
 
 ## 测试用途
 
-通过 AxVisor 分别启动 StarryOS、Linux（Ubuntu 用户空间）、Zephyr 和 openEuler Embedded，检查启动、CPU、网络、文件读写及客户机工具运行。每个子测例独立启动一个客户机，可单独执行。
+通过 AxVisor 分别启动 ArceOS、StarryOS、Linux（Ubuntu 用户空间）、Zephyr 和 openEuler Embedded，检查启动、Shell、CPU、网络、文件读写及客户机工具运行。每个子测例独立启动一个客户机，可单独执行。
 
 | 子测例                | 客户机        | 检查内容                             |
 | --------------------- | ------------- | ------------------------------------ |
+| [`arceos`](arceos/README.md) | ArceOS，VM1 | Shell 命令列表、版本和退出 |
 | `starry/functional` | StarryOS，VM1 | 系统信息、文件读写、网络 ping |
 | `linux/functional`  | Ubuntu，VM1   | CPU、网络、文件读写、APT 安装并运行 hello |
 | `linux/lmbench`     | Ubuntu，VM1   | 六类固定 LMBench 子项                |
@@ -13,8 +14,6 @@
 | `zephyr/functional` | Zephyr，VM1   | 版本、线程、设备列表                 |
 | `openeuler-embedded/functional` | openEuler Embedded，VM1 | 4 vCPU 信息、公网域名 ping、VirtIO 根盘读写 |
 | `openeuler-embedded/cyclictest` | openEuler Embedded，VM1 | cyclictest 1.00、CPU 2 亲和与 100 万次唤醒 |
-
-ArceOS Shell 检查位于 [arceos](arceos/README.md)，提供 `help`、`uname` 和 `exit` 的手工验证，包含客户机源码及独立构建配置。下文的统一启动命令不适用于该手工用例。
 
 cyclictest、LMBench 和 IOZone 记录实际结果，不设置性能数值门槛。
 
@@ -24,7 +23,7 @@ cyclictest、LMBench 和 IOZone 记录实际结果，不设置性能数值门槛
 
 ## 运行前确认
 
-StarryOS、Ubuntu 和 Zephyr 的镜像和测试工具由 tgosimages 构建并部署到板卡。openEuler Embedded 的镜像按下文单独准备。
+ArceOS 功能用例使用板端预置的 `/guest/arceos/arceos-vm-shell.bin`。StarryOS、Ubuntu 和 Zephyr 的镜像和测试工具由 tgosimages 构建并部署到板卡。openEuler Embedded 的镜像按下文单独准备。
 
 ### 构建和部署镜像
 
@@ -98,6 +97,12 @@ cargo xtask board ls --server <服务地址> --port <端口>
 根据需要选择下面的一条启动命令，每次只执行一个子测例。各命令直接指定宿主构建配置和对应操作系统的交互配置：
 
 ```bash
+# ArceOS 功能
+cargo xtask axvisor board \
+  --config apps/axvisor/normal/board-ballpick-robot/kernel-types/arceos/configs/build.toml \
+  --board-config apps/axvisor/normal/board-ballpick-robot/kernel-types/arceos/configs/uboot-shell.toml \
+  --board-type <板卡类型> --server <服务地址> --port <端口>
+
 # StarryOS 功能
 cargo xtask axvisor board \
   --config apps/axvisor/normal/board-ballpick-robot/kernel-types/starry/functional/build-aarch64-unknown-none-softfloat.toml \
@@ -148,6 +153,7 @@ cargo xtask axvisor board \
 
 | 客户机   | AxVisor 命令     | 客户机提示符       |
 | -------- | ---------------- | ------------------ |
+| ArceOS | `vm console 1` | `arceos:/$` |
 | Ubuntu 功能、LMBench、IOZone | `vm console 1` | `root@<主机名>:~#` |
 | StarryOS | `vm console 1` | `root@starry:~#` |
 | Zephyr   | `vm console 1` | `zephyr:~$`      |

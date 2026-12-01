@@ -6,13 +6,13 @@ cpu_num = 1
 phys_cpu_ids = [0x100]
 
 [kernel]
-# Use a virtualized kernel with 16550, VirtIO block and ext4 support.
-entry_point = 0x8020_0000
-kernel_load_addr = 0x8020_0000
+# Keep the 2 GiB RAM range below the RK3588 GIC and UART MMIO.
+entry_point = 0x4008_0000
+kernel_load_addr = 0x4008_0000
 kernel_path = "/guest/linux/orangepi-5-plus"
 cmdline = "root=/dev/vda rw console=ttyS0 earlycon=uart8250,mmio32,0xfeb50000 rootwait rootfstype=ext4 devtmpfs.mount=1 init=/bin/sh ignore_loglevel loglevel=8"
-dtb_load_addr = 0x8000_0000
-memory_regions = [[0x8000_0000, 0x4000_0000, 0x7, 0]]
+dtb_load_addr = 0x4000_0000
+memory_regions = [[0x4000_0000, 0x8000_0000, 0x7, 0]]
 
 [devices]
 passthrough = []

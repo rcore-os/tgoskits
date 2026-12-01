@@ -19,9 +19,9 @@
 | 客户机             | 资源                        | 地址                 |
 | ------------------ | --------------------------- | -------------------- |
 | VM1～VM64，ArceOS  | 每台1 vCPU、64 MiB，共4 GiB | 10.0.2.15～10.0.2.78 |
-| VM65，Linux 观察端 | 1 vCPU、1 GiB               | 10.0.2.2、10.0.2.79   |
+| VM65，Linux 观察端 | 1 vCPU、2 GiB               | 10.0.2.2、10.0.2.79   |
 
-ArceOS 轮流固定到 RK3588 的8个物理核，每核8台；Linux 固定到物理核7并共享调度。默认共65个 vCPU、5 GiB客户机内存，板卡至少需要8 GiB内存。
+ArceOS 轮流固定到 RK3588 的 8 个物理核，每核 8 台。Linux 固定到物理核 7 并共享调度。默认共 65 个 vCPU、6 GiB 客户机内存，板卡至少需要 8 GiB 内存。
 
 64台 ArceOS 共用一份镜像，由独立 MAC 确定身份：`52:54:00:20:01:N` 对应 VMN 和 `10.0.2.(14+N)`。每台有独立内存和虚拟网卡，不挂载磁盘。Linux 使用独立 MAC `52:54:00:20:02:01` 和独立客户机 ext4。
 
@@ -45,7 +45,7 @@ ArceOS 客户机随宿主打包，Linux 观察端使用板端内核和独立磁�
 └── rootfs-aarch64-orangepi-jammy-0.img
 ```
 
-这两项需提前构建并部署到板卡。客户机 ext4 内需有 `ip`、`ping` 和基本 shell 工具。`-0.img` 只供本例 Linux 使用，不能同时挂给其他客户机。
+Linux 观察端直接使用板上现有的根盘。客户机 ext4 内需有 `ip`、`ping` 和基本 Shell 工具。运行时用例独占该可写根盘。
 
 ### VM 配置准备
 
@@ -72,7 +72,7 @@ cargo xtask axvisor board \
   --board-type <板卡类型> --server <服务地址> --port <端口>
 ```
 
-该配置只通过 `axvisor.vm_start=65` 自动启动 Linux 观察端，不注入检查命令、不设置终端总超时。看到 `axvisor:/$` 后先按「配置观察端并启动 ArceOS」节配置观察端，再启动 ArceOS。交互命令退出为0只表示会话结束，各功能项按后面的检查判定；需要自动准备和运行完整用例时使用「自动执行与判定（可选）」节命令。
+该配置通过 `axvisor.vm_start=65` 启动 Linux 观察端。先进入观察端配置网络，再启动 ArceOS。交互命令退出为 0 表示会话结束，各功能项按后面的检查判定。自动运行入口见「自动执行与判定（可选）」。
 
 ## 场景 1：虚拟网络通信
 
@@ -80,22 +80,28 @@ cargo xtask axvisor board \
 
 ### 配置观察端并启动 ArceOS
 
-返回 AxVisor，输入 `vm console 65`。PID 1 是交互 shell，先手工挂载 proc 和 sysfs，再配置观察地址和链尾对端地址：
+在 AxVisor 确认 VM65 正在运行并进入串口。
+
+```text
+vm list
+vm console 65
+```
+
+在 Linux 观察端挂载尚未挂载的 `/proc` 和 `/sys`，然后配置本用例需要的两个地址。
 
 ```bash
-mkdir -p /proc /sys
-mount -t proc proc /proc 2>/dev/null || grep ' /proc proc ' /proc/mounts
-test -d /sys/class/net || mount -t sysfs sysfs /sys
-ip link set lo up
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
 ip link set eth0 up
 ip addr replace 10.0.2.2/24 dev eth0
 ip addr replace 10.0.2.79/24 dev eth0
+ip -br addr show dev eth0
 cat /sys/class/net/eth0/carrier
 ```
 
-carrier 应为1。
+`eth0` 应显示 `10.0.2.2/24`、`10.0.2.79/24`，carrier 应为1。
 
-正式 smoke 配置在 `SCALE_BEFORE`、`SCALE_PARTIAL` 和 `SCALE_AFTER` 检查前配置 `10.0.2.79/24`，避免观察窗口内向无人持有的链尾地址反复发送 ARP。自动用例先用 `axvisor.vm_start` 启动 Linux 观察端，配置两个地址并确认链路，再通过管理 shell 按 VM64→VM1 的顺序启动 ArceOS，缩短下游尚未启动的时间。`vm start` 返回不代表客户机网络服务已就绪，短暂重试仍可能发生；链尾地址则在 ArceOS 启动前已由观察端持有。手工启动全部客户机时，观察端完成配置之前仍可能发生链尾 ARP 重试。
+手工和自动用例均先确认观察端持有链尾地址，再按 VM64→VM1 的顺序启动 ArceOS。先启动下游可缩短对端尚未上线时的重试时间。
 
 配置完成后按 `Ctrl+X`、`h` 返回 AxVisor。在构建机另一个终端生成启动清单，并将输出逐行输入 AxVisor，每条确认成功后继续：
 
