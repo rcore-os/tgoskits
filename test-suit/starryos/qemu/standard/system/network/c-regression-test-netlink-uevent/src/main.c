@@ -108,6 +108,33 @@ static void test_membership_before_autobind(void) {
               "query the automatically assigned sender port");
     CHECK(address.nl_pid != 0 && address.nl_groups == 2,
           "automatic port allocation preserves existing memberships");
+    int target = socket(AF_NETLINK, SOCK_RAW, NETLINK_KOBJECT_UEVENT);
+    CHECK(target >= 0, "open an addressed multicast recipient");
+    if (target >= 0) {
+        struct sockaddr_nl_inl destination = {.nl_family = AF_NETLINK, .nl_groups = 2};
+        CHECK_RET(bind(target, (struct sockaddr *)&destination, sizeof(destination)), 0,
+                  "bind the addressed multicast recipient");
+        socklen_t destination_len = sizeof(destination);
+        CHECK_RET(getsockname(target, (struct sockaddr *)&destination, &destination_len), 0,
+                  "query the multicast unicast destination");
+        CHECK_RET(sendto(sender, message, sizeof(message), 0,
+                         (const struct sockaddr *)&destination, sizeof(destination)), sizeof(message),
+                  "send to a nonzero unicast port and multicast group together");
+        struct sockaddr_nl_inl source = {0};
+        socklen_t source_len = sizeof(source);
+        n = recvfrom(receiver, buffer, sizeof(buffer), MSG_DONTWAIT,
+                     (struct sockaddr *)&source, &source_len);
+        CHECK(n == sizeof(message) && memcmp(buffer, message, sizeof(message)) == 0,
+              "an unbound subscriber receives multicast when the excluded port is nonzero");
+        CHECK(source_len == sizeof(source) && source.nl_pid == address.nl_pid &&
+              source.nl_groups == 2, "unbound subscriber receives source port and group");
+        CHECK_RET(recv(target, buffer, sizeof(buffer), MSG_DONTWAIT), sizeof(message),
+                  "the addressed recipient receives one datagram");
+        CHECK_ERR(recv(target, buffer, sizeof(buffer), MSG_DONTWAIT), EAGAIN,
+                  "unicast and multicast do not duplicate the addressed datagram");
+        close(target);
+    }
+
     CHECK_RET(sendto(receiver, message, sizeof(message), 0,
                      (const struct sockaddr *)&group, sizeof(group)), sizeof(message),
               "reply from the second automatically bound subscriber");
