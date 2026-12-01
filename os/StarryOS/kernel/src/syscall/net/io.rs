@@ -166,7 +166,13 @@ fn send_impl(
         if control.credentials.is_some() {
             return Err(StarryError::InvalidInput);
         }
-        let sent = netlink.write(&mut src)?;
+        let sent = if addr.is_null() {
+            netlink.write(&mut src)?
+        } else {
+            let destination =
+                super::addr::read_netlink_addr(current, UserConstPtr::from(addr), addrlen)?;
+            netlink.send_to(&mut src, destination)?
+        };
         return Ok(sent as isize);
     }
 
@@ -305,13 +311,25 @@ fn recv_impl(
                 None
             };
             let credentials = netlink.passcred().then(|| {
-                let namespaces = current.as_thread().proc_data.namespace_snapshot();
-                let user_ns = namespaces.user_ns.lock_irqsave();
-                ucred {
-                    pid: 0,
-                    uid: user_ns.project_kernel_uid(0).unwrap_or(65534),
-                    gid: user_ns.project_kernel_gid(0).unwrap_or(65534),
-                }
+                received.credentials.map_or_else(
+                    || {
+                        let namespaces = current.as_thread().proc_data.namespace_snapshot();
+                        let user_ns = namespaces.user_ns.lock_irqsave();
+                        ucred {
+                            pid: 0,
+                            uid: user_ns.project_kernel_uid(0).unwrap_or(65534),
+                            gid: user_ns.project_kernel_gid(0).unwrap_or(65534),
+                        }
+                    },
+                    |credentials| {
+                        let credentials = Socket::project_unix_credentials(&credentials);
+                        ucred {
+                            pid: credentials.pid as _,
+                            uid: credentials.uid,
+                            gid: credentials.gid,
+                        }
+                    },
+                )
             });
             let pktinfo = netlink.pktinfo();
             match cmsg_builder.take() {
