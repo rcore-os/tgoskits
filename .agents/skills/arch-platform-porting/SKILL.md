@@ -32,6 +32,8 @@ Starry perf 使用 `ax_cpu::pmu::Pmu` 的有作用域会话；Linux event/cache 
 
 ## 对称多处理前的运行时控制台
 
+显式 `console=ttyS<N>` 的 `<N>` 属于运行时串口编号。`ax-runtime::console::activate_before_smp` 在完成 alias 保留和空号分配后，把编号到 `DeviceId` 的查询交给 `ax-hal::console::device_id_with_serial_index`；动态平台再调用 somehal 的命令行解析器。不得把编号推导为固定 COM I/O 地址，ACPI 枚举顺序与 legacy 地址顺序可以不同。没有匹配运行时编号时保持 `DeviceNotFound`，不能改用另一个地址；显式 `uart8250,io/mmio,<address>` 仍按硬件资源地址解析。
+
 派生客户机设备树过滤 CPU 依赖节点时，同时移除失效的 `cpu-idle-states` 与 `next-level-cache` 引用。客户机已有有效 `stdout-path` 时，不根据 runtime 自动分配的 ttyS 编号硬编码 `console=ttyS<n>`；显式串口参数需要对应的固件 serial 别名或可精确查询的硬件资源，解析失败不应由操作系统侧单串口兜底掩盖。
 
 带直通设备的 IVC 客户机仅允许不覆盖现有地址的新增映射；撤销映射仍需要驱动或 IOMMU 的 DMA 停稳证明。应用逻辑关闭后，由原有管理器端点和映射 lease 保留地址区域与 backing，不能另建第二份退休状态或把逻辑关闭当作物理回收。映射事务恢复执行后发布最新 VM 状态；缺少安全回收能力时使用板级复位重跑；停止、重置和删除必须在关闭运行入口或拆除设备前拒绝，不能只凭 Stopping 状态绕过 DMA 保护。
@@ -241,5 +243,3 @@ Build Config 需要在 axbuild 默认参数上追加 CPU 或代码生成选项�
 - `qemu-<arch>.toml`、`build-*.toml` 和操作系统配置只声明实际验证过的体系结构。
 - 新目标、容器或固件要求已写入相关技能、测试套件指南或文档。
 - 修改体系结构启动、someboot 启动顺序、统一可扩展固件接口交接、对称多处理调通、动态平台契约、目标 JSON 假设或推荐调试流程时，在同一修改中更新本技能或 `references/boot-debugging.md`。
-
-显式 `console=ttyS<N>` 的 `<N>` 属于运行时串口编号。`ax-runtime::console::activate_before_smp` 在完成 alias 保留和空号分配后，把编号到 `DeviceId` 的查询交给 `ax-hal::console::device_id_with_serial_index`；动态平台再调用 somehal 的命令行解析器。不得把编号推导为固定 COM I/O 地址，ACPI 枚举顺序与 legacy 地址顺序可以不同。没有匹配运行时编号时保持 `DeviceNotFound`，不能改用另一个地址；显式 `uart8250,io/mmio,<address>` 仍按硬件资源地址解析。
