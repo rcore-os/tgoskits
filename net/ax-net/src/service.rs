@@ -1096,10 +1096,10 @@ impl Service {
                 router,
                 dns_servers,
             } => {
-                warn!("{ifname}: DHCP acquired address {address}");
+                info!("{ifname}: DHCP acquired address {address}");
                 match router {
-                    Some(router) => warn!("{ifname}: DHCP router {router}"),
-                    None => warn!("{ifname}: DHCP router not provided"),
+                    Some(router) => info!("{ifname}: DHCP router {router}"),
+                    None => info!("{ifname}: DHCP router not provided"),
                 }
                 for dns in &dns_servers {
                     info!("{ifname}: DHCP DNS {dns}");
