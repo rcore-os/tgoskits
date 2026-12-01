@@ -3,6 +3,8 @@
 use std::{vec, vec::Vec};
 
 use fdt_edit::{Node, Property};
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+use fdt_raw::RegInfo;
 
 #[derive(Clone, Copy)]
 pub(super) enum InterruptBinding {
@@ -38,6 +40,17 @@ impl InterruptBinding {
         match self {
             Self::GicSpi => vec![0, source, 4],
             Self::Plic => vec![source],
+        }
+    }
+
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+    pub(super) fn controller_registers(self) -> Vec<RegInfo> {
+        match self {
+            Self::GicSpi => vec![
+                RegInfo::new(0x0800_0000, Some(0x1_0000)),
+                RegInfo::new(0x080a_0000, Some(0xf6_0000)),
+            ],
+            Self::Plic => vec![RegInfo::new(0x0c00_0000, Some(0x0400_0000))],
         }
     }
 }
