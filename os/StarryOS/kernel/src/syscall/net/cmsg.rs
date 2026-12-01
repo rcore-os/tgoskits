@@ -72,6 +72,18 @@ pub(super) fn parse_unix_credentials(
         return Err(StarryError::InvalidInput);
     }
     let thread = current.as_thread();
+    let namespaces = thread.proc_data.namespace_snapshot();
+    let (uid, gid) = {
+        let user_ns = namespaces.user_ns.lock_irqsave();
+        (
+            user_ns
+                .to_kernel_uid(uid)
+                .ok_or(StarryError::InvalidInput)?,
+            user_ns
+                .to_kernel_gid(gid)
+                .ok_or(StarryError::InvalidInput)?,
+        )
+    };
     let credentials = thread.cred();
     let identity = thread.proc_data.identity();
     let view = current_pid_view();
