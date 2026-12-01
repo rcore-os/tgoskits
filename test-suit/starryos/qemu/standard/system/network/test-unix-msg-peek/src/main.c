@@ -16,7 +16,113 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
+#include <sys/ioctl.h>
+#include <sys/syscall.h>
+#include <sys/un.h>
+#include <stddef.h>
+#include <poll.h>
+#include <time.h>
 #include <unistd.h>
+
+static void check_available(int fd, int expected)
+{
+    int available = -1;
+    long result = syscall(SYS_ioctl, fd, FIONREAD, &available);
+    if (result != 0 || available != expected)
+        printf("  INFO | FIONREAD result=%ld bytes=%d expected=%d errno=%d\n",
+               result, available, expected, errno);
+    CHECK(result == 0 && available == expected,
+          "FIONREAD reports queued bytes without consuming data");
+}
+
+static void check_readable(int fd, int expected)
+{
+    struct pollfd descriptor = {.fd = fd, .events = POLLIN};
+    struct timespec timeout = {0};
+    CHECK(syscall(SYS_ppoll, &descriptor, 1, &timeout, NULL, 0) == expected &&
+          !!(descriptor.revents & POLLIN) == expected,
+          "receive readiness agrees with the retained queue");
+}
+
+static void check_receive_queue(int type)
+{
+    int fresh = syscall(SYS_socket, AF_UNIX, type, 0);
+    CHECK(fresh >= 0, "create unconnected Unix socket");
+    if (fresh >= 0) {
+        check_available(fresh, 0);
+        close(fresh);
+    }
+    int pair[2];
+    long result = syscall(SYS_socketpair, AF_UNIX, type, 0, pair);
+    CHECK_RET(result, 0, "create Unix socketpair for receive queue observation");
+    if (result < 0) return;
+
+    check_available(pair[0], 0);
+    check_available(pair[1], 0);
+    CHECK_RET(syscall(SYS_sendto, pair[0], "abcdef", 6, 0, NULL, 0), 6,
+              "queue first Unix message");
+    check_available(pair[1], 6);
+    check_readable(pair[1], 1);
+    CHECK_RET(syscall(SYS_sendto, pair[0], "XYZ", 3, 0, NULL, 0), 3,
+              "queue second Unix message");
+    int expected = type == SOCK_STREAM ? 9 : 6;
+    check_available(pair[1], expected);
+    check_available(pair[1], expected);
+    check_available(pair[0], 0);
+
+    char buffer[16] = {0};
+    CHECK(syscall(SYS_recvfrom, pair[1], buffer, 2, MSG_PEEK | MSG_DONTWAIT, NULL, NULL) == 2 &&
+          memcmp(buffer, "ab", 2) == 0, "short peek observes the first message");
+    check_available(pair[1], expected);
+    CHECK(syscall(SYS_recvfrom, pair[1], buffer, 2, MSG_DONTWAIT, NULL, NULL) == 2 &&
+          memcmp(buffer, "ab", 2) == 0, "short receive consumes stream bytes or one datagram");
+    expected = type == SOCK_STREAM ? 7 : 3;
+    check_available(pair[1], expected);
+    CHECK_RET(syscall(SYS_recvfrom, pair[1], buffer, sizeof(buffer), MSG_DONTWAIT, NULL, NULL),
+              expected, "drain remaining Unix receive data");
+    check_available(pair[1], 0);
+    check_readable(pair[1], 0);
+
+    if (type == SOCK_DGRAM) {
+        CHECK_RET(syscall(SYS_sendto, pair[0], "", 0, 0, NULL, 0), 0,
+                  "queue an empty datagram");
+        CHECK_RET(syscall(SYS_sendto, pair[0], "XYZ", 3, 0, NULL, 0), 3,
+                  "queue data after an empty datagram");
+        check_available(pair[1], 0);
+        check_available(pair[1], 0);
+        check_readable(pair[1], 1);
+        CHECK_RET(syscall(SYS_recvfrom, pair[1], buffer, sizeof(buffer), MSG_DONTWAIT, NULL, NULL),
+                  0, "consume the empty first datagram");
+        check_available(pair[1], 3);
+        CHECK_RET(syscall(SYS_recvfrom, pair[1], buffer, sizeof(buffer), MSG_DONTWAIT, NULL, NULL),
+                  3, "consume the following datagram");
+        check_available(pair[1], 0);
+    }
+    close(pair[0]);
+    close(pair[1]);
+}
+
+static void check_listener_queue(void)
+{
+    int fd = syscall(SYS_socket, AF_UNIX, SOCK_STREAM, 0);
+    CHECK(fd >= 0, "create Unix stream listener");
+    if (fd < 0) return;
+    struct sockaddr_un address = {.sun_family = AF_UNIX};
+    int length = snprintf(address.sun_path + 1, sizeof(address.sun_path) - 1,
+                          "starry-inq-%d", getpid());
+    long bound = syscall(SYS_bind, fd, &address,
+                         offsetof(struct sockaddr_un, sun_path) + 1 + length);
+    CHECK_RET(bound, 0, "bind Unix receive queue listener");
+    if (bound == 0) {
+        check_available(fd, 0);
+        CHECK_RET(syscall(SYS_listen, fd, 1), 0, "listen on Unix socket");
+        int available = -1;
+        errno = 0;
+        CHECK(syscall(SYS_ioctl, fd, FIONREAD, &available) == -1 && errno == EINVAL,
+              "FIONREAD rejects a listening Unix socket with EINVAL");
+    }
+    close(fd);
+}
 
 static ssize_t send_with_cmsg(int s, const char *buf, size_t len, int fd)
 {
@@ -52,7 +158,11 @@ static ssize_t recvmsg_with_cmsg(int s, char *buf, size_t len,
 
 int main(void)
 {
-    TEST_START("AF_UNIX stream MSG_PEEK: non-consuming peek, delivers duplicated rights");
+    TEST_START("Unix receive queues and non-consuming stream MSG_PEEK with rights");
+
+    check_receive_queue(SOCK_STREAM);
+    check_receive_queue(SOCK_DGRAM);
+    check_listener_queue();
 
     int sv[2];
     CHECK_RET(socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0, "socketpair");
