@@ -931,35 +931,43 @@ fn retiring_lr_notifies_the_backend_once() {
 }
 
 #[test]
-fn active_lr_merges_redelivery_into_the_hardware_state() {
-    let (controller, backend) = controller(1, 1);
-    let binding = attach(&controller, 0, GicAffinity::new(0, 0, 0, 0));
-    let spi = SpiId::new(32).unwrap();
-    enable_spi(&controller, spi);
-    controller
-        .configure_spi_input(spi, TriggerMode::Edge)
-        .unwrap();
+fn inflight_lr_merges_redelivery_into_the_hardware_state() {
+    for active_before_pulse in [false, true] {
+        let (controller, backend) = controller(1, 1);
+        let binding = attach(&controller, 0, GicAffinity::new(0, 0, 0, 0));
+        let spi = SpiId::new(32).unwrap();
+        enable_spi(&controller, spi);
+        controller
+            .configure_spi_input(spi, TriggerMode::Edge)
+            .unwrap();
 
-    controller.pulse_spi(spi).unwrap();
-    binding.load().unwrap();
-    backend.activate_all(0);
-    binding.save().unwrap();
+        controller.pulse_spi(spi).unwrap();
+        binding.load().unwrap();
+        if active_before_pulse {
+            backend.activate_all(0);
+            binding.save().unwrap();
+        }
+        controller.pulse_spi(spi).unwrap();
+        binding.synchronize().unwrap();
 
-    controller.pulse_spi(spi).unwrap();
-    binding.synchronize().unwrap();
+        let merged = if active_before_pulse {
+            InterruptState::ActivePending
+        } else {
+            InterruptState::Pending
+        };
+        assert_eq!(backend.loaded_states(0), vec![merged]);
 
-    assert_eq!(
-        backend.loaded_states(0),
-        vec![InterruptState::ActivePending]
-    );
-
-    backend.complete_all(0);
-    binding.synchronize().unwrap();
-    assert!(backend.loaded_intids(0).is_empty());
-    assert_eq!(
-        controller.interrupt_state(None, IntId::Spi(spi)).unwrap(),
-        InterruptState::Inactive
-    );
+        backend.complete_all(0);
+        binding.synchronize().unwrap();
+        assert!(
+            backend.loaded_intids(0).is_empty(),
+            "retiring the merged {merged:?} LR must not replay its edge"
+        );
+        assert_eq!(
+            controller.interrupt_state(None, IntId::Spi(spi)).unwrap(),
+            InterruptState::Inactive
+        );
+    }
 }
 
 #[test]
