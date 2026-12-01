@@ -25,7 +25,7 @@ use super::PosixCredPolicy;
 use crate::{
     Errno, StarryError, StarryResult,
     file::{
-        Directory, FileLike, current_fd_table, fd_is_path, get_file_like, resolve_at,
+        Directory, FileLike, current_fd_table, get_file_like, resolve_at,
         resolve_at_with_boundary_checked, resolve_open_file, with_fs,
     },
     mm::{VmMutPtr, VmPtr, vm_load_path_string, vm_load_string, vm_write_slice},
@@ -925,19 +925,6 @@ pub fn sys_fchmodat(
 
     // fchmodat2 requires a readable pathname even with AT_EMPTY_PATH.
     let path = vm_load_path_string(current, path)?;
-
-    // man 2 open §"O_PATH": "other file operations (e.g., read(2), write(2),
-    // fchmod(2), fchown(2), fgetxattr(2), ioctl(2), mmap(2)) fail with the
-    // error EBADF." Fixes bug-open-path-fchmod-bypass.
-    //
-    // Preserve the descriptor restriction for the libc fchmod fallback.
-    // fchmodat2 with AT_EMPTY_PATH instead uses the descriptor for path lookup.
-    if let Some(rest) = path.strip_prefix("/proc/self/fd/")
-        && let Ok(n) = rest.parse::<i32>()
-        && fd_is_path(n)
-    {
-        return Err(StarryError::BadFileDescriptor);
-    }
 
     let loc = resolve_at(dirfd, Some(&path), flags)?
         .into_file()
