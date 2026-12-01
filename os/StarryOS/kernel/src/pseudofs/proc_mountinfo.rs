@@ -99,9 +99,6 @@ fn render_options(options: MountOptions, filesystem_readonly: bool) -> String {
     if options.atime == AtimePolicy::Never {
         opts.push("noatime");
     }
-    if options.flags.contains(MountFlags::NO_DIR_ATIME) {
-        opts.push("nodiratime");
-    }
     if options.atime == AtimePolicy::Relative {
         opts.push("relatime");
     }

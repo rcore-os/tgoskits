@@ -32,8 +32,6 @@ const ST_NOEXEC: u32 = 1 << 3;
 
 const ST_NOATIME: u32 = 1 << 10;
 
-const ST_NODIRATIME: u32 = 1 << 11;
-
 const ST_RDONLY: u32 = 1;
 
 const ST_RELATIME: u32 = 1 << 12;
@@ -315,7 +313,6 @@ fn statfs_mount_flags(loc: &Location) -> u32 {
         (MountFlags::NO_SUID, ST_NOSUID),
         (MountFlags::NO_DEV, ST_NODEV),
         (MountFlags::NO_EXEC, ST_NOEXEC),
-        (MountFlags::NO_DIR_ATIME, ST_NODIRATIME),
     ] {
         if options.flags.contains(flag) {
             statfs_flags |= abi_bit;

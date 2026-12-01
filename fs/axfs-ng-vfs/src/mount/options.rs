@@ -6,7 +6,6 @@ bitflags::bitflags! {
         const NO_SUID = 1 << 1;
         const NO_DEV = 1 << 2;
         const NO_EXEC = 1 << 3;
-        const NO_DIR_ATIME = 1 << 4;
     }
 }
 

@@ -33,7 +33,6 @@ const MS_NOSUID: i32 = 2;
 const MS_NODEV: i32 = 4;
 const MS_NOEXEC: i32 = 8;
 const MS_NOATIME: i32 = 1 << 10;
-const MS_NODIRATIME: i32 = 1 << 11;
 const MS_RELATIME: i32 = 1 << 21;
 const MS_STRICTATIME: i32 = 1 << 24;
 const MS_REMOUNT: i32 = 1 << 5;
@@ -46,7 +45,7 @@ const MS_PRIVATE: i32 = 1 << 18;
 const MS_SLAVE: i32 = 1 << 19;
 const MS_SHARED: i32 = 1 << 20;
 
-const LEGACY_ATIME_FLAGS: i32 = MS_NOATIME | MS_NODIRATIME | MS_RELATIME | MS_STRICTATIME;
+const LEGACY_ATIME_FLAGS: i32 = MS_NOATIME | MS_RELATIME | MS_STRICTATIME;
 
 const PROPAGATION_FLAGS: i32 = MS_SHARED | MS_PRIVATE | MS_SLAVE | MS_UNBINDABLE;
 const VALID_UMOUNT_FLAGS: i32 = MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW;
@@ -84,7 +83,6 @@ fn legacy_mount_options(flags: i32, readonly: bool) -> MountOptions {
     restrictions.set(MountFlags::NO_SUID, flags & MS_NOSUID != 0);
     restrictions.set(MountFlags::NO_DEV, flags & MS_NODEV != 0);
     restrictions.set(MountFlags::NO_EXEC, flags & MS_NOEXEC != 0);
-    restrictions.set(MountFlags::NO_DIR_ATIME, flags & MS_NODIRATIME != 0);
     let atime = if flags & MS_STRICTATIME != 0 {
         AtimePolicy::Strict
     } else if flags & MS_NOATIME != 0 {
@@ -102,7 +100,7 @@ fn remount_legacy(mount: &Mountpoint, flags: i32) {
     let requested = legacy_mount_options(flags, flags & MS_RDONLY != 0);
     mount.update_mount_options(|options| {
         if flags & LEGACY_ATIME_FLAGS == 0 {
-            options.flags = requested.flags | (options.flags & MountFlags::NO_DIR_ATIME);
+            options.flags = requested.flags;
         } else {
             *options = requested;
         }

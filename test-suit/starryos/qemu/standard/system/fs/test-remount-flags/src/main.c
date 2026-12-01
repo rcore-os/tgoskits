@@ -56,12 +56,12 @@ static int verify_remount_readonly_transition(void) {
 
 static int verify_remount_atime_preservation(void) {
     struct statvfs stat;
-    if (remount_tmp(MS_NOATIME | MS_NODIRATIME) < 0 || remount_tmp(MS_NOSUID) < 0
+    if (remount_tmp(MS_NOATIME) < 0 || remount_tmp(MS_NOSUID) < 0
         || statvfs("/tmp", &stat) < 0) {
         perror("remount /tmp and query access-time policy");
         return 1;
     }
-    unsigned long expected = ST_NOSUID | ST_NOATIME | ST_NODIRATIME;
+    unsigned long expected = ST_NOSUID | ST_NOATIME;
     if ((stat.f_flag & expected) != expected || (stat.f_flag & ST_RELATIME) != 0) {
         fprintf(stderr, "FAIL: remount discarded the existing atime policy (flags=%#lx)\n",
                 stat.f_flag);
