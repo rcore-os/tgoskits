@@ -8,7 +8,7 @@ use linux_raw_sys::general::{MFD_CLOEXEC, O_RDWR};
 
 pub(crate) use crate::file::memfd::{
     apply_shared_writable_deltas as memfd_apply_shared_writable_deltas,
-    check_write_seal_for_shared_file_backend as memfd_check_write_seal_for_shared_file_backend,
+    collect_metas_for_replacement as memfd_collect_metas_for_replacement,
     collect_metas_touching_mprotect_range as memfd_collect_metas_touching_mprotect_range,
     on_after_map as memfd_on_after_map,
     prepare_aspace_replace_deltas as memfd_prepare_aspace_replace_deltas,
