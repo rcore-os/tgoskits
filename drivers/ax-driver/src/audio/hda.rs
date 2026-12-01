@@ -6,7 +6,8 @@ use intel_hda::{Clock, Controller, MappedHdaIo, identify};
 use pcie::CommandRegister;
 use rdrive::probe::{OnProbeError, pci::ProbePci};
 
-use super::PlatformDevicePlayback;
+use super::PlatformDeviceAudio;
+use crate::{PciIrqRequirement, binding_info_from_pci};
 
 struct PlatformClock;
 impl Clock for PlatformClock {
@@ -19,7 +20,7 @@ impl Clock for PlatformClock {
 }
 
 crate::model_register!(
-    name: "Intel HDA analog playback",
+    name: "Intel HDA audio",
     level: ProbeLevel::PostKernel,
     priority: ProbePriority::DEFAULT,
     probe_kinds: &[ProbeKind::Pci { on_probe: probe_pci }],
@@ -45,11 +46,11 @@ fn probe_pci(mut probe: ProbePci<'_>) -> Result<(), OnProbeError> {
         .checked_sub(bar.start)
         .filter(|&size| size != 0)
         .ok_or_else(|| OnProbeError::other("HDA BAR0 is empty"))?;
+    let binding = binding_info_from_pci(probe.info(), PciIrqRequirement::Required)?;
     let dma = crate::pci::device_dma(probe.info(), u64::MAX)?;
     let mmio = axklib::mmio::ioremap(bar.start.into(), size)
         .map_err(|error| OnProbeError::other(format!("HDA mapping failed: {error}")))?;
-    // The controller core polls completions. Both PCI INTx and its INTCTL remain
-    // masked; no interrupt is enabled without an owned registration.
+    // Keep INTx masked during controller reset and synchronous codec discovery.
     probe.endpoint_mut().update_command(|mut command| {
         command.insert(
             CommandRegister::MEMORY_ENABLE
@@ -60,7 +61,18 @@ fn probe_pci(mut probe: ProbePci<'_>) -> Result<(), OnProbeError> {
     });
     let controller = Controller::new(MappedHdaIo::new(mmio, PlatformClock), device, dma)
         .map_err(|error| OnProbeError::other(format!("HDA initialization failed: {error}")))?;
-    log::info!("registered HDA PCM playback at {}", probe.info().address);
-    probe.into_platform_device().register_playback(controller);
+    // The initialized controller has all INTCTL sources masked. The runtime
+    // installs its action before starting a stream and unmasking its source.
+    probe.endpoint_mut().update_command(|mut command| {
+        command.remove(CommandRegister::INTERRUPT_DISABLE);
+        command
+    });
+    log::info!(
+        "registered HDA audio with PCI INTx at {}",
+        probe.info().address
+    );
+    probe
+        .into_platform_device()
+        .register_audio(controller, binding);
     Ok(())
 }

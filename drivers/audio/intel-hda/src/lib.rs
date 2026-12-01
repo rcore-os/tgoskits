@@ -5,7 +5,7 @@
 //! The adapter transfers an owned mmio_api::Mmio into MappedHdaIo, supplies
 //! a delay/time capability, and passes the device-scoped DMA capability to
 //! Controller. Construction is hardware-active and may reset the controller,
-//! enumerate codecs, and configure a playback route; it must be called only
+//! enumerate codecs, and configure analog routes; it must be called only
 //! after the owner has admitted the device and acquired its resources.
 
 extern crate alloc;
@@ -85,17 +85,19 @@ impl RegisterWidth {
 /// Controller I/O and time capability.
 ///
 /// Implementations must use device/MMIO access semantics, honor the supplied
-/// access width, and keep all registers within the reported window. Callers
-/// must serialize access to a single controller; the core does not add locks.
+/// access width, and keep all registers within the reported window. After
+/// endpoint separation, register access and time reads can run concurrently.
+/// The driver coordinates accesses to registers with side effects.
+/// Reads, writes and time reads must be bounded and callable in hard IRQ context.
 pub trait HdaIo {
     /// Length of the currently mapped register window.
     fn mapped_len(&self) -> usize;
 
     /// Reads one HDA register with its specified width.
-    fn read(&mut self, offset: usize, width: RegisterWidth) -> u32;
+    fn read(&self, offset: usize, width: RegisterWidth) -> u32;
 
     /// Writes one HDA register with its specified width.
-    fn write(&mut self, offset: usize, width: RegisterWidth, value: u32);
+    fn write(&self, offset: usize, width: RegisterWidth, value: u32);
 
     /// Delays for at least the requested duration.
     fn delay_us(&mut self, micros: u32);
@@ -104,7 +106,7 @@ pub trait HdaIo {
     fn now_ns(&self) -> u64;
 }
 
-/// Platform timing source required by HDA reset and playback lifecycle.
+/// Platform timing source required by HDA reset and PCM progress tracking.
 pub trait Clock {
     /// Delays for at least the requested duration.
     fn delay_us(&mut self, micros: u32);
@@ -133,7 +135,7 @@ impl<C: Clock> HdaIo for MappedHdaIo<C> {
         self.mmio.size()
     }
 
-    fn read(&mut self, offset: usize, width: RegisterWidth) -> u32 {
+    fn read(&self, offset: usize, width: RegisterWidth) -> u32 {
         assert!(checked_register_range(self.mmio.size(), offset, width).is_ok());
         match width {
             RegisterWidth::Byte => u32::from(self.mmio.read::<u8>(offset)),
@@ -142,7 +144,7 @@ impl<C: Clock> HdaIo for MappedHdaIo<C> {
         }
     }
 
-    fn write(&mut self, offset: usize, width: RegisterWidth, value: u32) {
+    fn write(&self, offset: usize, width: RegisterWidth, value: u32) {
         assert!(checked_register_range(self.mmio.size(), offset, width).is_ok());
         match width {
             RegisterWidth::Byte => self.mmio.write(offset, value as u8),
@@ -170,7 +172,7 @@ fn checked_register_range(size: usize, offset: usize, width: RegisterWidth) -> R
     Ok(())
 }
 
-/// Errors from HDA setup, codec discovery, stream operations, and capabilities.
+/// Errors from controller setup and codec discovery.
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
 pub enum Error {
     /// The PCI function, controller capability, codec route, or PCM mode is unsupported.
@@ -188,12 +190,6 @@ pub enum Error {
     /// The controller has entered a state where safe reuse is not proven.
     #[error("HDA controller state is no longer usable")]
     BadState,
-    /// The requested operation conflicts with outstanding playback periods.
-    #[error("HDA playback resources are busy")]
-    ResourceBusy,
-    /// No playback period is currently available.
-    #[error("HDA playback queue has no available period")]
-    Again,
     /// The DMA capability rejected an allocation or violated its constraints.
     #[error(transparent)]
     Dma(#[from] DmaError),
@@ -213,3 +209,6 @@ mod tests;
 
 #[cfg(feature = "rdif")]
 mod rdif;
+
+#[cfg(feature = "rdif")]
+mod pcm;

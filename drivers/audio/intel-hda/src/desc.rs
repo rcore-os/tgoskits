@@ -1,7 +1,7 @@
 //! BDL and command wire formats, stereo 16-bit PCM at 48000 Hz.
 pub const FORMAT: u16 = 0x11;
-pub const PERIOD: usize = 4096;
-pub const PERIODS: usize = 4;
+
+#[cfg(feature = "rdif")]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct BufferDescriptor {

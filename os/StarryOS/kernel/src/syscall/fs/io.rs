@@ -144,8 +144,9 @@ pub fn sys_readv(
 ) -> StarryResult<isize> {
     debug!("sys_readv <= fd: {fd}, iovcnt: {iovcnt}");
     let f = get_file_like(fd)?;
-    f.read(&mut IoVectorBuf::new(current, iov, iovcnt)?.into_io())
-        .map(|n| n as _)
+    let destination = IoVectorBuf::new(current, iov, iovcnt)?;
+    f.validate_vectored_io(destination.byte_len())?;
+    f.read(&mut destination.into_io()).map(|n| n as _)
 }
 
 /// Write data to the file indicated by `fd`.
@@ -178,6 +179,7 @@ pub fn sys_writev(
     let source = IoVectorBuf::new_with_len_validator(current, iov, iovcnt, |len| {
         file_like.validate_write_len(len)
     })?;
+    file_like.validate_vectored_io(source.byte_len())?;
     memfd_checks_before_stream_write(&file_like, source.byte_len() as u64)?;
     if let Some(pipe) = file_like.downcast_ref::<Pipe>() {
         // Pipe writes account for committed chunks before reporting copy faults.

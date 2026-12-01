@@ -1269,6 +1269,22 @@ fn take_virtio_transport_with_intx_policy(
     expected: DeviceType,
     mask_intx_after_match: bool,
 ) -> Result<(PciTransport, EndpointConfigAccess), OnProbeError> {
+    let (bdf, config_access) = take_virtio_pci_endpoint(endpoint, expected, mask_intx_after_match)?;
+    let mut root = PciRoot::new(config_access.clone_for_handoff());
+    let transport = PciTransport::new::<VirtIoHalImpl, _>(&mut root, bdf).map_err(|err| {
+        OnProbeError::other(format!(
+            "failed to create VirtIO PCI transport at {bdf}: {err:?}"
+        ))
+    })?;
+    Ok((transport, config_access))
+}
+
+#[cfg(virtio_dev)]
+pub(crate) fn take_virtio_pci_endpoint(
+    endpoint: &mut EndpointRc,
+    expected: DeviceType,
+    mask_intx_after_match: bool,
+) -> Result<(DeviceFunction, EndpointConfigAccess), OnProbeError> {
     match (endpoint.vendor_id(), endpoint.device_id()) {
         (0x1af4, 0x1000..=0x107f) => {}
         _ => return Err(OnProbeError::NotMatch),
@@ -1296,13 +1312,7 @@ fn take_virtio_transport_with_intx_policy(
     let config_access = EndpointConfigAccess::new(bdf, endpoint.take());
     remember_taken_endpoint_config(&config_access);
 
-    let mut root = PciRoot::new(config_access.clone_for_handoff());
-    let transport = PciTransport::new::<VirtIoHalImpl, _>(&mut root, bdf).map_err(|err| {
-        OnProbeError::other(format!(
-            "failed to create VirtIO PCI transport at {bdf}: {err:?}"
-        ))
-    })?;
-    Ok((transport, config_access))
+    Ok((bdf, config_access))
 }
 
 #[cfg(virtio_dev)]
@@ -1378,7 +1388,7 @@ struct TakenEndpointConfig {
 }
 
 #[cfg(virtio_dev)]
-struct EndpointConfigAccess {
+pub(crate) struct EndpointConfigAccess {
     bdf: DeviceFunction,
     endpoint: Arc<RawSpinLock<Endpoint>>,
 }
