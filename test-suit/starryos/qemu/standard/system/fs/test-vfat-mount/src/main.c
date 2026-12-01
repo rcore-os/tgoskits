@@ -19,6 +19,7 @@
 #define BLOCK_NODE FIXTURE "/block"
 #define MOUNTPOINT FIXTURE "/mnt"
 #define DATA_FILE MOUNTPOINT "/value.txt"
+#define OTHER_MOUNT FIXTURE "/other"
 
 #define LOOP_SET_FD 0x4c00
 #define LOOP_CLR_FD 0x4c01
@@ -106,7 +107,8 @@ static void check_registry(void)
 int main(void)
 {
     check_registry();
-    require(mkdir(FIXTURE, 0700) == 0 && mkdir(MOUNTPOINT, 0700) == 0,
+    require(mkdir(FIXTURE, 0700) == 0 && mkdir(MOUNTPOINT, 0700) == 0 &&
+                mkdir(OTHER_MOUNT, 0700) == 0,
             "create mount fixture directory");
     int image = open(VOLUME, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     require(image >= 0, "create sparse FAT image");
@@ -127,6 +129,10 @@ int main(void)
     require(syscall(SYS_mount, BLOCK_NODE, MOUNTPOINT, "vfat", MS_RDONLY, NULL) == 0,
             "mount VFAT readonly through the registered block driver");
     check_volume_identity(block_stat.st_rdev);
+    errno = 0;
+    require(syscall(SYS_mount, BLOCK_NODE, OTHER_MOUNT, "ext4", MS_RDONLY, NULL) == -1 &&
+                errno == EBUSY,
+            "another filesystem cannot reuse the mounted loop device");
     errno = 0;
     require(open(DATA_FILE, O_CREAT | O_WRONLY, 0600) == -1 && errno == EROFS,
             "readonly VFAT rejects file creation");
@@ -165,7 +171,8 @@ int main(void)
     close(loop);
     close(image);
     require(unlink(VOLUME) == 0 && unlink(BLOCK_NODE) == 0 &&
-                rmdir(MOUNTPOINT) == 0 && rmdir(FIXTURE) == 0,
+                rmdir(MOUNTPOINT) == 0 && rmdir(OTHER_MOUNT) == 0 &&
+                rmdir(FIXTURE) == 0,
             "remove VFAT test fixture");
     puts("VFAT mount APIs and registry passed");
     return 0;
