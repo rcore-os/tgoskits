@@ -204,6 +204,7 @@ static void test_memfd_reopen(void) {
     CHECK_ERR(syscall(SYS_pwrite64, writable, "X", 1, 0), EPERM,
               "shared seal owner guards writes through every reopened descriptor");
     errno = 0;
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", pathfd);
     int truncated = (int)syscall(SYS_openat, AT_FDCWD, path, O_RDWR | O_TRUNC, 0);
     CHECK(truncated == -1 && errno == EPERM,
           "procfd reopen with truncation cannot bypass inode seals");
