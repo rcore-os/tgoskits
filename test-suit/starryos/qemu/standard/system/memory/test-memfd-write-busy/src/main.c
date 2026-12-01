@@ -189,11 +189,58 @@ static void test_fork_inheritance(void) {
     }
     close(ready[0]); close(release[1]); close(fd);
 }
+static void test_replacement_and_permission_prefix(void) {
+    int a = create_memfd("replacement-original", 3);
+    int b = create_memfd("replacement-new", 1);
+    if (a < 0 || b < 0) { if (a >= 0) close(a); if (b >= 0) close(b); return; }
+    char *p = map_file(a, 3, PROT_READ, MAP_SHARED);
+    if (p == MAP_FAILED) { close(a); close(b); return; }
+    void *middle = (void *)syscall(SYS_mmap, p + page, page, PROT_READ,
+                                  MAP_SHARED | MAP_FIXED, b, 0);
+    CHECK(middle == p + page, "replace interior page with another inode mapping");
+    if (middle != p + page) { munmap(p, 3 * page); close(a); close(b); return; }
+    CHECK_ERR(syscall(SYS_fcntl, a, F_ADD_SEALS, F_SEAL_WRITE), EBUSY,
+              "replacement retains original inode eligibility on both sides");
+    CHECK_ERR(syscall(SYS_fcntl, b, F_ADD_SEALS, F_SEAL_WRITE), EBUSY,
+              "replacement registers new inode eligibility");
+    CHECK_RET(syscall(SYS_fcntl, b, F_ADD_SEALS, F_SEAL_FUTURE_WRITE), 0,
+              "add future-write seal before same-inode replacement");
+    middle = (void *)syscall(SYS_mmap, p + page, page, PROT_READ,
+                             MAP_SHARED | MAP_FIXED, b, 0);
+    CHECK(middle == p + page, "replace old eligible view with a post-seal view");
+    CHECK_RET(syscall(SYS_fcntl, b, F_ADD_SEALS, F_SEAL_WRITE), 0,
+              "same-inode replacement removes only its former eligibility");
+    CHECK_ERR(syscall(SYS_mprotect, p, 3 * page, PROT_READ | PROT_WRITE), EACCES,
+              "mixed permission range stops at noneligible middle VMA");
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) { p[0] = 'P'; _exit(0); }
+    CHECK(child >= 0, "inspect committed protection prefix in independent child");
+    if (child > 0) {
+        int status = 0;
+        CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+              "earlier VMA remains writable after later mprotect denial");
+        char value = 0;
+        CHECK(syscall(SYS_pread64, a, &value, 1, 0) == 1 && value == 'P',
+              "committed prefix writes original shared inode");
+    }
+    CHECK_RET(syscall(SYS_munmap, p, page), 0, "remove writable prefix");
+    CHECK_ERR(syscall(SYS_fcntl, a, F_ADD_SEALS, F_SEAL_WRITE), EBUSY,
+              "untouched read-only suffix still owns write eligibility");
+    CHECK_RET(syscall(SYS_munmap, p + 2 * page, page), 0, "remove original read-only suffix");
+    CHECK_RET(syscall(SYS_fcntl, a, F_ADD_SEALS, F_SEAL_WRITE), 0,
+              "unmapped original inode has no stale replacement count");
+    CHECK_ERR(syscall(SYS_mprotect, p + page, page, PROT_READ | PROT_WRITE), EACCES,
+              "sealed replacement keeps its own permission envelope");
+    CHECK_RET(syscall(SYS_munmap, p + page, page), 0, "remove final replacement view");
+    close(a); close(b);
+}
 int main(void) {
     TEST_START("memfd-write-busy");
     test_write_eligibility();
     test_readonly_description();
     test_future_write_and_relocation();
     test_fork_inheritance();
+    test_replacement_and_permission_prefix();
     TEST_DONE();
 }
