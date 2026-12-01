@@ -35,6 +35,7 @@ use axfs_ng_vfs::{Filesystem, VfsError, VfsResult};
 use rdif_gpu::{BusIdentity, GpuIdentity};
 
 mod block;
+mod network;
 mod uevent;
 
 use crate::pseudofs::{
@@ -81,6 +82,7 @@ pub fn new_sysfs() -> Filesystem {
 fn builder(fs: Arc<SimpleFs>) -> DirMaker {
     let mut root = DirSchema::new();
     let block = block::BlockTree::new(&fs);
+    let network = network::NetworkTree::new(&fs);
     root.add("block", block.whole_disks);
     root.add(
         "class",
@@ -89,6 +91,7 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
             Arc::new(ClassDir {
                 fs: fs.clone(),
                 block: block.class,
+                network: network.class,
             }),
         ),
     );
@@ -100,6 +103,7 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
             Arc::new(DevicesDir {
                 fs: fs.clone(),
                 block: block.devices,
+                network: network.devices,
             }),
         ),
     );
@@ -197,11 +201,12 @@ impl SimpleDirOps for DevCharDir {
 struct ClassDir {
     fs: Arc<SimpleFs>,
     block: DirMaker,
+    network: DirMaker,
 }
 
 impl SimpleDirOps for ClassDir {
     fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
-        let names: &'static [&'static str] = &["block", "drm", "graphics", "input", "pwm"];
+        let names: &'static [&'static str] = &["block", "drm", "graphics", "input", "net", "pwm"];
         Box::new(names.iter().copied().map(Cow::Borrowed))
     }
 
@@ -209,6 +214,7 @@ impl SimpleDirOps for ClassDir {
         let fs = self.fs.clone();
         Ok(NodeOpsMux::Dir(match name {
             "block" => self.block.clone(),
+            "net" => self.network.clone(),
             "drm" => {
                 let names = if gpu_present() {
                     &["card0", "renderD128"][..]
@@ -626,6 +632,7 @@ fn event_source_probe_format(fs: Arc<SimpleFs>) -> DirMaker {
 struct DevicesDir {
     fs: Arc<SimpleFs>,
     block: DirMaker,
+    network: DirMaker,
 }
 
 impl SimpleDirOps for DevicesDir {
@@ -652,6 +659,7 @@ impl SimpleDirOps for DevicesDir {
                 Arc::new(VirtualDir {
                     fs,
                     block: self.block.clone(),
+                    network: self.network.clone(),
                 }),
             ),
             #[cfg(target_arch = "aarch64")]
@@ -780,12 +788,13 @@ fn cpu_range_string() -> String {
 struct VirtualDir {
     fs: Arc<SimpleFs>,
     block: DirMaker,
+    network: DirMaker,
 }
 
 impl SimpleDirOps for VirtualDir {
     fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
         Box::new(
-            ["block", "drm", "graphics", "input"]
+            ["block", "drm", "graphics", "input", "net"]
                 .into_iter()
                 .map(Cow::Borrowed),
         )
@@ -795,6 +804,7 @@ impl SimpleDirOps for VirtualDir {
         let fs = self.fs.clone();
         Ok(NodeOpsMux::Dir(match name {
             "block" => self.block.clone(),
+            "net" => self.network.clone(),
             "drm" => {
                 let entries = if gpu_present() {
                     &[
