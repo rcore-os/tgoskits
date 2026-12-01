@@ -348,7 +348,7 @@ impl NetlinkSocket {
                 Err(StarryError::InvalidInput)
             };
         }
-        if self.protocol == NETLINK_KOBJECT_UEVENT {
+        {
             sockets.retain(|weak| weak.strong_count() != 0);
             let port_used = |port| {
                 sockets.iter().filter_map(Weak::upgrade).any(|socket| {
@@ -376,8 +376,6 @@ impl NetlinkSocket {
             } else if port_used(addr.nl_pid) {
                 return Err(Errno::EADDRINUSE.into());
             }
-        } else if addr.nl_pid == 0 {
-            addr.nl_pid = Socket::current_unix_credentials().pid;
         }
         state.addr = Some(addr);
         sockets.push(Arc::downgrade(self));
@@ -850,11 +848,12 @@ fn link_infos() -> Vec<LinkInfo> {
                     IF_OPER_UNKNOWN
                 },
                 link_addresses: (info.kind != InterfaceKind::Tun).then(|| {
-                    let broadcast = if matches!(info.kind, InterfaceKind::Ethernet | InterfaceKind::Tap) {
-                        [0xff; 6]
-                    } else {
-                        [0; 6]
-                    };
+                    let broadcast =
+                        if matches!(info.kind, InterfaceKind::Ethernet | InterfaceKind::Tap) {
+                            [0xff; 6]
+                        } else {
+                            [0; 6]
+                        };
                     (address, broadcast)
                 }),
             }
@@ -868,15 +867,16 @@ fn addr_infos() -> Vec<AddrInfo> {
         .filter_map(|info| {
             let ipv4 = info.ipv4?;
             let local = ipv4.address.address().octets();
-            let broadcast = matches!(info.kind, InterfaceKind::Ethernet | InterfaceKind::Tap).then(|| {
-                let ip = u32::from_be_bytes(local);
-                let mask = if ipv4.address.prefix_len() == 0 {
-                    0
-                } else {
-                    !0u32 << (32 - ipv4.address.prefix_len())
-                };
-                (ip | !mask).to_be_bytes()
-            });
+            let broadcast =
+                matches!(info.kind, InterfaceKind::Ethernet | InterfaceKind::Tap).then(|| {
+                    let ip = u32::from_be_bytes(local);
+                    let mask = if ipv4.address.prefix_len() == 0 {
+                        0
+                    } else {
+                        !0u32 << (32 - ipv4.address.prefix_len())
+                    };
+                    (ip | !mask).to_be_bytes()
+                });
             Some(AddrInfo {
                 index: info.id.get(),
                 label: info.name,
