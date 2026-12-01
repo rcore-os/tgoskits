@@ -513,11 +513,7 @@ mod tests {
     }
 
     fn test_entry(node: Arc<MetadataTrackingTestFile>) -> DirEntry {
-        DirEntry::new_file(
-            FileNode::new(node),
-            NodeType::RegularFile,
-            Reference::root(),
-        )
+        DirEntry::new_file(FileNode::new(node), Reference::root())
     }
 
     #[cfg(feature = "vfs")]
