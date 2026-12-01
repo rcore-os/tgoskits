@@ -657,7 +657,7 @@ command = "cargo xtask clippy --all"
             all(row["group"] in {"Workspace", "AxVisor"} for row in main_test_rows(plan))
         )
 
-    def test_incremental_pr_uses_std_since_but_full_pr_does_not(self) -> None:
+    def test_std_plan_partitions_full_and_incremental_runs_without_repeating_auxiliary_checks(self) -> None:
         incremental = ci_plan.PlanContext(
             repository="rcore-os/tgoskits",
             repository_owner="rcore-os",
@@ -677,23 +677,43 @@ command = "cargo xtask clippy --all"
             impact=ci_plan.CiImpact.full_selection("fixture"),
         )
 
-        incremental_rows = self.assert_unique_ids(
-            main_test_rows(ci_plan.build_main_plan(incremental))
-        )
-        full_rows = self.assert_unique_ids(
-            main_test_rows(ci_plan.build_main_plan(full))
-        )
-
-        incremental_std = [
-            row for row in incremental_rows.values() if '--since "$SINCE_REF"' in row["command"]
-        ]
-        full_std = [
-            row
-            for row in full_rows.values()
-            if row["id"] == "test-with-std" and "--since" in row["command"]
-        ]
-        self.assertTrue(incremental_std)
-        self.assertFalse(full_std)
+        for context, uses_since in [(full, False), (incremental, True)]:
+            with self.subTest(incremental=uses_since):
+                rows = self.assert_unique_ids(
+                    main_test_rows(ci_plan.build_main_plan(context))
+                )
+                std_commands = []
+                auxiliary_owners = 0
+                for row in rows.values():
+                    commands = [
+                        shlex.split(line, comments=True)
+                        for line in row["command"].splitlines()
+                        if line.strip().startswith(("cargo xtask test", "bash scripts/test/ci_std.sh"))
+                    ]
+                    std = [
+                        args for args in commands
+                        if args[:3] == ["cargo", "xtask", "test"]
+                        or args[:2] == ["bash", "scripts/test/ci_std.sh"]
+                    ]
+                    if not std:
+                        continue
+                    self.assertEqual(len(std), 1)
+                    self.assertEqual(row["timeout_minutes"], 60)
+                    self.assertEqual(row["cache_key"], "")
+                    self.assertEqual("--since" in std[0], uses_since)
+                    if uses_since:
+                        self.assertEqual(std[0][std[0].index("--since") + 1], "$SINCE_REF")
+                    self.assertIn("--shard", std[0], "the full std batch needs independent job budgets")
+                    std_commands.append(std[0])
+                    auxiliary_owners += "--with-auxiliary-checks" in std[0]
+                self.assertGreater(len(std_commands), 1)
+                partitions = [
+                    tuple(map(int, args[args.index("--shard") + 1].split("/")))
+                    for args in std_commands
+                ]
+                self.assertEqual({count for _, count in partitions}, {len(partitions)})
+                self.assertEqual(sorted(index for index, _ in partitions), list(range(1, len(partitions) + 1)))
+                self.assertEqual(auxiliary_owners, 1)
 
     def test_app_only_impact_does_not_select_runtime_checks(self) -> None:
         context = ci_plan.PlanContext(
