@@ -950,7 +950,7 @@ mod tests {
 
         assert_eq!(
             sanitize_bootargs(bootargs),
-            "root=/dev/mmcblk0p2 rw rootwait rootfstype=ext4 fsckfix"
+            "root=/dev/mmcblk0p2 ro rootwait rootfstype=ext4 fsckfix"
         );
     }
 
@@ -981,7 +981,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_patch_can_leave_missing_chosen_for_host_copy() {
+    fn runtime_patch_preserves_chosen_creation_and_guest_cmdline() {
         let (dtb, gic, plic) = runtime_controller_fixture();
         let cfg = GuestConfig::default();
 
@@ -1035,6 +1035,56 @@ mod tests {
         let reparsed = Fdt::from_bytes(&patched).unwrap();
 
         assert!(reparsed.get_by_path_id("/chosen").is_some());
+
+        for (cmdline, expected) in [
+            (
+                "root=/dev/vdb ro rootwait",
+                "root=/dev/vdb ro rootwait fsck.repair=yes",
+            ),
+            (
+                "root=/dev/vdb rw rootwait",
+                "root=/dev/vdb rw rootwait fsck.repair=yes",
+            ),
+            (
+                "root=/dev/vdb rw ro rootwait fsck.repair=no",
+                "root=/dev/vdb rw ro rootwait fsck.repair=no",
+            ),
+            (
+                "root=/dev/vdb ro rw rootwait fsck.mode=skip",
+                "root=/dev/vdb ro rw rootwait fsck.mode=skip",
+            ),
+        ] {
+            let mut explicit_cfg = cfg.clone();
+            explicit_cfg.kernel.cmdline = Some(cmdline.into());
+            let patched = super::patch_guest_fdt_for_runtime(super::GuestFdtRuntimePatch {
+                fdt_bytes: &dtb,
+                memory_regions: &[],
+                devices: &[],
+                crate_config: &explicit_cfg,
+                serial_profile: serial,
+                serial_identity: None,
+                additional_serials: &[],
+                gic_profile: gic.as_ref(),
+                plic_profile: plic.as_ref(),
+                pci_host: None,
+                timer_profile: None,
+                initrd_start_size: None,
+                create_chosen: false,
+            })
+            .unwrap();
+            let reparsed = Fdt::from_bytes(&patched).unwrap();
+            assert_eq!(
+                reparsed
+                    .get_by_path("/chosen")
+                    .unwrap()
+                    .as_node()
+                    .get_property("bootargs")
+                    .unwrap()
+                    .as_str(),
+                Some(expected),
+                "guest root mount policy must survive FDT publication: {cmdline}",
+            );
+        }
     }
 
     #[test]
