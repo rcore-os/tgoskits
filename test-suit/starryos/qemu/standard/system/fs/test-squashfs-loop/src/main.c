@@ -102,11 +102,28 @@ static int check_image(const unsigned char *image, size_t size, int source_reado
     loopfd = open(loop, O_RDWR | O_CLOEXEC);
     if (loopfd < 0 || ioctl(loopfd, LOOP_SET_FD, source_readonly ? readonly_backing : backing) != 0)
         goto remove_mountpoint;
-    if (mount(loop, mountpoint, "squashfs", 0, NULL) == 0) {
+    if (source_readonly) {
+        errno = 0;
+        long rejected = syscall(SYS_mount, loop, mountpoint, "squashfs", 0, NULL);
+        if (rejected != -1 || errno != EACCES) {
+            if (rejected == 0)
+                umount(mountpoint);
+            result = 18;
+            goto clear_loop;
+        }
+        struct statfs unchanged;
+        if (statfs(mountpoint, &unchanged) != 0 || unchanged.f_type == SQUASHFS_MAGIC) {
+            result = 19;
+            goto clear_loop;
+        }
+    }
+    unsigned long flags = source_readonly ? MS_RDONLY : 0;
+    if (syscall(SYS_mount, loop, mountpoint, "squashfs", flags, NULL) == 0) {
         result = verify(mountpoint, source_readonly, loopfd);
         if (umount(mountpoint) != 0)
             result = 10;
     }
+clear_loop:
     if (ioctl(loopfd, LOOP_CLR_FD, 0) != 0)
         result = 11;
 remove_mountpoint:

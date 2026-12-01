@@ -154,7 +154,6 @@ impl BlockDeviceDriver for LoopDevice {
         kind: BlockFilesystemType,
         readonly: bool,
     ) -> VfsResult<Filesystem> {
-        let readonly = kind.mount_read_only(readonly)?;
         let lease = crate::device::DeviceOpen::new(self.clone(), false)?;
         let source_access = if self.is_read_only()? {
             ax_block::VolumeAccess::ReadOnly
@@ -162,7 +161,7 @@ impl BlockDeviceDriver for LoopDevice {
             ax_block::VolumeAccess::ReadWrite
         };
         if !readonly && source_access == ax_block::VolumeAccess::ReadOnly {
-            return Err(VfsError::ReadOnlyFilesystem);
+            return Err(VfsError::PermissionDenied);
         }
         let mut mounted = self.filesystem.lock();
         if let Some((mounted_kind, filesystem)) = mounted

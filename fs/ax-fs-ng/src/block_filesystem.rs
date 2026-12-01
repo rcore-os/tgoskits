@@ -19,18 +19,10 @@ impl BlockFilesystemType {
     pub const fn name(self) -> &'static str {
         self.0
     }
-
-    /// Resolves write admission before an operating system opens the device.
-    /// Immutable formats require a read-only mount even without a user flag.
-    pub fn mount_read_only(self, requested: bool) -> VfsResult<bool> {
-        lookup(self)
-            .map(|backend| requested || backend.requires_read_only())
-            .ok_or(VfsError::OperationNotSupported)
-    }
 }
 
 /// Mount admission together with the retained source's original write authority.
-/// Format-imposed protection never changes the source grant used by remount.
+/// Format-imposed protection never widens the request or changes source authority.
 pub struct BlockFilesystemAccess {
     access: VolumeAccess,
     source: SourceAuthority,
@@ -43,25 +35,17 @@ enum SourceAuthority {
 
 impl BlockFilesystemAccess {
     /// Resolves mount admission from a retained file source's original grant.
-    pub fn file(
-        kind: BlockFilesystemType,
-        readonly: bool,
-        source: VolumeAccess,
-    ) -> VfsResult<Self> {
-        Self::new(kind, readonly, SourceAuthority::File(source))
+    pub fn file(readonly: bool, source: VolumeAccess) -> VfsResult<Self> {
+        Self::new(readonly, SourceAuthority::File(source))
     }
 
     /// Resolves admission from an existing physical lease's permission owner.
-    pub fn volume(
-        kind: BlockFilesystemType,
-        readonly: bool,
-        permissions: VolumePermissions,
-    ) -> VfsResult<Self> {
-        Self::new(kind, readonly, SourceAuthority::Volume(permissions))
+    pub fn volume(readonly: bool, permissions: VolumePermissions) -> VfsResult<Self> {
+        Self::new(readonly, SourceAuthority::Volume(permissions))
     }
 
-    fn new(kind: BlockFilesystemType, readonly: bool, source: SourceAuthority) -> VfsResult<Self> {
-        let access = if kind.mount_read_only(readonly)? {
+    fn new(readonly: bool, source: SourceAuthority) -> VfsResult<Self> {
+        let access = if readonly {
             VolumeAccess::ReadOnly
         } else {
             VolumeAccess::ReadWrite
@@ -73,7 +57,7 @@ impl BlockFilesystemAccess {
         Ok(mount)
     }
 
-    /// Reports effective mount admission after applying the format's policy.
+    /// Reports the caller's requested access, before the format is opened.
     pub fn is_read_only(&self) -> bool {
         self.access == VolumeAccess::ReadOnly
     }
@@ -108,11 +92,6 @@ impl BlockFilesystemAccess {
 
 /// Mounts and identifies a filesystem on an already scoped block device.
 pub trait BlockFilesystemBackend: Send + Sync {
-    /// Reports a format requirement independent of a particular mount's flags.
-    fn requires_read_only(&self) -> bool {
-        false
-    }
-
     /// Checks the on-disk format without acquiring a mount.
     fn probe(&self, device: &mut dyn BlockDevice, region: BlockRegion) -> BlockResult<bool>;
 

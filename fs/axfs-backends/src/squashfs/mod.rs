@@ -28,10 +28,6 @@ use self::{
 struct SquashfsBackend;
 
 impl BlockFilesystemBackend for SquashfsBackend {
-    fn requires_read_only(&self) -> bool {
-        true
-    }
-
     fn probe(&self, device: &mut dyn BlockDevice, region: BlockRegion) -> BlockResult<bool> {
         if region.num_blocks() == 0 || device.block_size() < 96 {
             return Ok(false);

@@ -115,16 +115,15 @@ pub(crate) fn mount_test_volume(
     readonly: bool,
     permissions: Option<ax_block::VolumePermissions>,
 ) -> VfsResult<Filesystem> {
-    test_register_ext4();
     let access = if let Some(permissions) = permissions {
-        BlockFilesystemAccess::volume(BlockFilesystemType::new("ext4"), readonly, permissions)?
+        BlockFilesystemAccess::volume(readonly, permissions)?
     } else {
         let source = if device.is_read_only() {
             ax_block::VolumeAccess::ReadOnly
         } else {
             ax_block::VolumeAccess::ReadWrite
         };
-        BlockFilesystemAccess::file(BlockFilesystemType::new("ext4"), readonly, source)?
+        BlockFilesystemAccess::file(readonly, source)?
     };
     Ext4Backend.mount(
         ax_fs_ng::filesystem_domain(),

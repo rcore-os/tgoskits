@@ -57,8 +57,7 @@ pub fn new_from_file(
     source_access: ax_block::VolumeAccess,
     read_only: bool,
 ) -> VfsResult<Filesystem> {
-    let access =
-        crate::block_filesystem::BlockFilesystemAccess::file(kind, read_only, source_access)?;
+    let access = crate::block_filesystem::BlockFilesystemAccess::file(read_only, source_access)?;
     let device = crate::block::file_image::FileImageDevice::new(backend, access.is_read_only())?;
     let region = BlockRegion::from_num_blocks(device.num_blocks());
     block_backend(kind)?.mount(
@@ -89,7 +88,6 @@ pub(crate) fn new_from_handle_with_kind_readonly(
     let region = descriptor.region();
     dev.validate_volume_descriptor(descriptor)
         .map_err(block_error_to_vfs_error)?;
-    let readonly = kind.mount_read_only(readonly)?;
     let device = Arc::downgrade(&dev);
     let mounted = {
         let mut registry = NATIVE_FILESYSTEMS.lock();
