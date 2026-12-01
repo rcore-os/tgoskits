@@ -449,6 +449,17 @@ impl TransportOps for StreamTransport {
         result
     }
 
+    fn recv_available(&self) -> NetResult<usize> {
+        if self.is_listening() {
+            return Err(NetError::InvalidInput);
+        }
+        Ok(self
+            .channel
+            .lock()
+            .as_ref()
+            .map_or(0, |channel| channel.rx.occupied_len()))
+    }
+
     fn try_recv(&self, mut dst: impl Write, options: &mut RecvOptions) -> NetResult<usize> {
         let peek = options.flags.contains(crate::RecvFlags::PEEK);
         let recv_count = {

@@ -88,6 +88,9 @@ pub trait TransportOps: Configurable + Pollable + Send + Sync {
     /// Receive data from the transport.
     fn try_recv(&self, dst: impl Write, options: &mut RecvOptions<'_>) -> NetResult<usize>;
 
+    /// Reports queued receive bytes using this transport's message boundaries.
+    fn recv_available(&self) -> NetResult<usize>;
+
     /// Shutdown the transport.
     fn shutdown(&self, _how: Shutdown) -> NetResult {
         Ok(())
@@ -317,6 +320,10 @@ impl SocketOps for UnixSocket {
             return Ok(received);
         }
         self.transport.try_recv(dst, options)
+    }
+
+    fn recv_available(&self) -> NetResult<usize> {
+        self.transport.recv_available()
     }
 
     fn local_addr(&self) -> NetResult<SocketAddrEx> {
