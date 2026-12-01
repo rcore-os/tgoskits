@@ -1089,7 +1089,7 @@ fn push_link_message(out: &mut Vec<u8>, seq: u32, pid: u32, link: &LinkInfo) {
         push_attr(&mut body, IFLA_BROADCAST, broadcast);
     }
     push_attr(&mut body, IFLA_MTU, &link.mtu.to_ne_bytes());
-    push_attr(&mut body, IFLA_QDISC, link.qdisc.as_bytes());
+    push_attr_string(&mut body, IFLA_QDISC, link.qdisc);
     push_attr(&mut body, IFLA_TXQLEN, &link.qlen.to_ne_bytes());
     push_attr(&mut body, IFLA_OPERSTATE, &[link.operstate]);
 
