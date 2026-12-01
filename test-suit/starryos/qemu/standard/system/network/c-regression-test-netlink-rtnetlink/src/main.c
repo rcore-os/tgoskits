@@ -12,6 +12,9 @@
 
 #include <fcntl.h>
 #include <poll.h>
+#include <sched.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -175,7 +178,7 @@ static void check_getroute_dump(int fd) {
     CHECK(saw_done, "RTM_GETROUTE dump ends with NLMSG_DONE");
 }
 
-static void check_kernel_sender(int fd) {
+static void check_kernel_sender(int fd, uid_t uid, gid_t gid) {
     const int enabled = 1;
     CHECK_RET(setsockopt(fd, SOL_SOCKET, SO_PASSCRED, &enabled, sizeof(enabled)),
               0, "enable receive credentials on route netlink");
@@ -211,7 +214,7 @@ static void check_kernel_sender(int fd) {
     if (has_credentials) {
         struct ucred cred;
         memcpy(&cred, CMSG_DATA(header), sizeof(cred));
-        CHECK(cred.pid == 0 && cred.uid == 0 && cred.gid == 0,
+        CHECK(cred.pid == 0 && cred.uid == uid && cred.gid == gid,
               "route reply carries kernel credentials");
     }
 }
@@ -254,7 +257,35 @@ int main(void) {
     ssize_t sent = send(fd, &req, sizeof(req), 0);
     CHECK(sent == (ssize_t)sizeof(req), "send(RTM_GETLINK) drained by kernel");
 
-    check_kernel_sender(fd);
+    check_kernel_sender(fd, 0, 0);
+    for (socklen_t length = 0; length <= sizeof(int); length++) {
+        unsigned char value[sizeof(int) + 1];
+        memset(value, 0xa5, sizeof(value));
+        socklen_t actual = length;
+        CHECK_RET(syscall(SYS_getsockopt, fd, SOL_SOCKET, SO_PASSCRED,
+                          value, &actual), 0, "SO_PASSCRED accepts a short output");
+        CHECK(actual == length, "SO_PASSCRED reports the copied length");
+        const int enabled = 1;
+        CHECK(memcmp(value, &enabled, length) == 0 && value[length] == 0xa5,
+              "SO_PASSCRED copies only the requested bytes");
+    }
+    fflush(NULL);
+    const pid_t child = fork();
+    CHECK(child >= 0, "fork credential namespace observer");
+    if (child == 0) {
+        __fail = 0;
+        CHECK_RET(syscall(SYS_unshare, CLONE_NEWUSER), 0,
+                  "enter an unmapped user namespace");
+        check_kernel_sender(fd, 65534, 65534);
+        fflush(NULL);
+        _exit(__fail ? 1 : 0);
+    }
+    if (child > 0) {
+        int status = 0;
+        CHECK_RET(waitpid(child, &status, 0), child, "reap namespace observer");
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+              "unmapped receiver sees overflow kernel credentials");
+    }
 
     char buf[4096];
     int saw_link = 0;

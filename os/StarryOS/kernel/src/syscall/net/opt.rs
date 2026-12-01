@@ -464,7 +464,12 @@ pub fn sys_getsockopt(
             _ => None,
         };
         if let Some(value) = value {
-            write_fixed(current, optval, optlen_ptr, optlen, value)?;
+            if (optlen as i32) < 0 {
+                return Err(StarryError::InvalidInput);
+            }
+            let copied = (optlen as usize).min(size_of::<i32>());
+            vm_write_slice(current, optval.as_ptr(), &value.to_ne_bytes()[..copied])?;
+            optlen_ptr.write(current, copied as socklen_t)?;
             return Ok(0);
         }
     }

@@ -283,10 +283,14 @@ fn recv_impl(
             } else {
                 None
             };
-            let credentials = netlink.passcred().then_some(ucred {
-                pid: 0,
-                uid: 0,
-                gid: 0,
+            let credentials = netlink.passcred().then(|| {
+                let namespaces = current.as_thread().proc_data.namespace_snapshot();
+                let user_ns = namespaces.user_ns.lock_irqsave();
+                ucred {
+                    pid: 0,
+                    uid: if user_ns.uid_mapped { 0 } else { 65534 },
+                    gid: if user_ns.gid_mapped { 0 } else { 65534 },
+                }
             });
             match (cmsg_builder.take(), credentials) {
                 (Some(mut builder), credentials) => {
