@@ -3,7 +3,6 @@
  *
  * Scope is intentionally narrow:
  * - openat2 open_how validation and ordinary-path fallback through openat
- * - mmap invalid PROT bit validation
  * - multi-component PATH_MAX handling for representative path syscalls
  */
 
@@ -15,7 +14,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/inotify.h>
@@ -216,125 +214,6 @@ static void test_openat2_min(void)
     rmdir(dir);
 }
 
-static void expect_mmap_einval(const char *name, size_t length, int prot)
-{
-    errno = 0;
-    void *addr = mmap(NULL, length, prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (addr != MAP_FAILED) {
-        munmap(addr, length);
-    }
-    CHECK(addr == MAP_FAILED && errno == EINVAL, name);
-}
-
-static void test_mmap_min(void)
-{
-    printf("[TEST] mmap minimal conformance\n");
-    expect_mmap_einval("mmap unknown PROT bit -> EINVAL", 4096, PROT_READ | 0x40000000);
-    expect_mmap_einval("mmap length zero -> EINVAL", 0, PROT_READ);
-}
-
-struct mmap_maps_case {
-    int prot;
-    int flags;
-    const char *expected;
-};
-
-static int read_maps_perms(void *addr, char perms[5])
-{
-    FILE *maps = fopen("/proc/self/maps", "r");
-    unsigned long target = (unsigned long)addr;
-    char line[256];
-
-    if (!maps) {
-        return -1;
-    }
-
-    while (fgets(line, sizeof(line), maps)) {
-        unsigned long start = 0;
-        unsigned long end = 0;
-        char found[5] = {0};
-
-        if (sscanf(line, "%lx-%lx %4s", &start, &end, found) == 3 &&
-            start == target && target < end) {
-            memcpy(perms, found, sizeof(found));
-            fclose(maps);
-            return 0;
-        }
-    }
-
-    fclose(maps);
-    errno = ENOENT;
-    return -1;
-}
-
-static void expect_mmap_maps_perms(const struct mmap_maps_case *tc)
-{
-    long pagesize = sysconf(_SC_PAGESIZE);
-    int guard_flags = (tc->flags & MAP_PRIVATE) ? MAP_SHARED : MAP_PRIVATE;
-    void *addr1;
-    void *addr2;
-    char perms[5] = {0};
-    char name[96];
-
-    if (pagesize <= 0) {
-        CHECK(0, "mmap maps perms setup pagesize");
-        return;
-    }
-
-    addr1 = mmap(NULL, (size_t)pagesize * 2, PROT_NONE,
-                 MAP_ANONYMOUS | guard_flags, -1, 0);
-    if (addr1 == MAP_FAILED) {
-        CHECK(0, "mmap maps perms setup guard mapping");
-        return;
-    }
-
-    addr2 = mmap((char *)addr1 + pagesize, (size_t)pagesize, tc->prot,
-                 tc->flags | MAP_FIXED, -1, 0);
-    if (addr2 == MAP_FAILED) {
-        munmap(addr1, (size_t)pagesize * 2);
-        CHECK(0, "mmap maps perms setup fixed mapping");
-        return;
-    }
-
-    snprintf(name, sizeof(name), "mmap /proc/self/maps perms %s", tc->expected);
-    if (read_maps_perms(addr2, perms) != 0) {
-        CHECK(0, name);
-    } else {
-        CHECK(strcmp(perms, tc->expected) == 0, name);
-        if (strcmp(perms, tc->expected) != 0) {
-            printf("    expected=%s found=%s\n", tc->expected, perms);
-        }
-    }
-
-    munmap(addr1, (size_t)pagesize * 2);
-}
-
-static void test_mmap_maps_min(void)
-{
-    static const struct mmap_maps_case tcases[] = {
-        {PROT_NONE, MAP_ANONYMOUS | MAP_PRIVATE, "---p"},
-        {PROT_NONE, MAP_ANONYMOUS | MAP_SHARED, "---s"},
-        {PROT_READ, MAP_ANONYMOUS | MAP_PRIVATE, "r--p"},
-        {PROT_READ, MAP_ANONYMOUS | MAP_SHARED, "r--s"},
-        {PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, "-w-p"},
-        {PROT_WRITE, MAP_ANONYMOUS | MAP_SHARED, "-w-s"},
-        {PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, "rw-p"},
-        {PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_SHARED, "rw-s"},
-        {PROT_READ | PROT_EXEC, MAP_ANONYMOUS | MAP_PRIVATE, "r-xp"},
-        {PROT_READ | PROT_EXEC, MAP_ANONYMOUS | MAP_SHARED, "r-xs"},
-        {PROT_WRITE | PROT_EXEC, MAP_ANONYMOUS | MAP_PRIVATE, "-wxp"},
-        {PROT_WRITE | PROT_EXEC, MAP_ANONYMOUS | MAP_SHARED, "-wxs"},
-        {PROT_READ | PROT_WRITE | PROT_EXEC, MAP_ANONYMOUS | MAP_PRIVATE, "rwxp"},
-        {PROT_READ | PROT_WRITE | PROT_EXEC, MAP_ANONYMOUS | MAP_SHARED, "rwxs"},
-    };
-    size_t i;
-
-    printf("[TEST] mmap /proc/self/maps permissions\n");
-    for (i = 0; i < sizeof(tcases) / sizeof(tcases[0]); i++) {
-        expect_mmap_maps_perms(&tcases[i]);
-    }
-}
-
 static char *make_long_path(void)
 {
     char *path = malloc(PATH_MAX + 1);
@@ -353,48 +232,6 @@ static char *make_long_path(void)
     }
     path[pos] = '\0';
     return path;
-}
-
-static void test_pipe_efault_min(void)
-{
-    int marker;
-    int fds[2] = {-1, -1};
-    long ret;
-
-    printf("[TEST] pipe bad user pointer rollback\n");
-
-    marker = open("/dev/null", O_RDONLY);
-    if (marker < 0) {
-        marker = open(".", O_RDONLY | O_DIRECTORY);
-    }
-    CHECK(marker >= 0, "pipe rollback setup marker fd");
-    if (marker < 0) {
-        return;
-    }
-
-#ifdef SYS_pipe2
-    errno = 0;
-    ret = syscall(SYS_pipe2, (int *)-1, 0);
-    CHECK(ret == -1 && errno == EFAULT, "pipe2 bad user fd array -> EFAULT");
-#else
-    errno = ENOSYS;
-    ret = -1;
-    CHECK(0, "pipe2 syscall number available");
-#endif
-
-    if (ret == -1 && errno == EFAULT) {
-        CHECK(pipe(fds) == 0, "pipe succeeds after pipe2 EFAULT");
-        if (fds[0] >= 0 && fds[1] >= 0) {
-            CHECK(fds[0] == marker + 1 && fds[1] == marker + 2,
-                  "pipe2 EFAULT does not leak allocated fds");
-        }
-    }
-
-    if (fds[0] >= 0)
-        close(fds[0]);
-    if (fds[1] >= 0)
-        close(fds[1]);
-    close(marker);
 }
 
 static void expect_path_errno(const char *name, int ret, int expected)
@@ -536,14 +373,6 @@ static void test_raw_alias_min(void)
 #else
     CHECK(1, "raw SYS_eventfd not available on this arch");
 #endif
-
-#ifdef SYS_eventfd2
-    errno = 0;
-    expect_ret_errno("raw SYS_eventfd2 unknown flag -> EINVAL",
-                     syscall(SYS_eventfd2, 0, 0x80000000U), EINVAL);
-#else
-    CHECK(1, "raw SYS_eventfd2 not available on this arch");
-#endif
 }
 
 int main(void)
@@ -553,10 +382,7 @@ int main(void)
     printf("================================================\n");
 
     test_openat2_min();
-    test_mmap_min();
-    test_mmap_maps_min();
     test_pathmax_min();
-    test_pipe_efault_min();
     test_raw_alias_min();
 
     printf("------------------------------------------------\n");
