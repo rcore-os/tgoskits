@@ -14,8 +14,8 @@ use core::{
 use ax_io::{Cursor, IoBuf, IoBufMut, Read, Write};
 use ax_net::{
     ConnectStatus, InterfaceFlags, InterfaceId, InterfaceInfo, InterfaceKind, NetError, RecvFlags,
-    RecvOptions, SendFlags, SendOptions, Socket as SocketInner, SocketAddrEx, SocketOps,
-    SocketWaitPolicy,
+    RecvOptions, SendCredentials, SendFlags, SendOptions, Socket as SocketInner, SocketAddrEx,
+    SocketOps, SocketWaitPolicy,
     options::{Configurable, GetSocketOption, SetSocketOption, UnixCredentials},
     poll_socket_io,
 };
@@ -196,6 +196,10 @@ impl Socket {
         self.ip_domain
     }
 
+    pub(crate) fn is_unix(&self) -> bool {
+        matches!(&self.inner, SocketInner::Unix(_))
+    }
+
     /// Captures the current process generation for Unix socket ownership.
     pub(crate) fn current_unix_credentials() -> UnixCredentials {
         let current = current_user_task();
@@ -233,7 +237,9 @@ impl Socket {
     }
 
     pub(crate) fn with_current_sender_credentials(mut options: SendOptions) -> SendOptions {
-        options.sender_credentials = Some(Self::current_unix_credentials());
+        options
+            .sender_credentials
+            .get_or_insert_with(|| SendCredentials::Implicit(Self::current_unix_credentials()));
         options
     }
 }

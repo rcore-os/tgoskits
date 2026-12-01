@@ -1,12 +1,13 @@
 use alloc::{sync::Arc, vec, vec::Vec};
 
+use ax_net::options::UnixCredentials;
 use linux_raw_sys::net::{SCM_RIGHTS, SOL_SOCKET, cmsghdr};
 
 use crate::{
     StarryError, StarryResult,
     file::{FileLike, get_file_like, prepare_file_like},
     mm::{UserPtr, vm_write_slice},
-    task::UserTaskRef,
+    task::{PidNumber, UserTaskRef, current_pid_view},
 };
 
 pub fn cmsg_space(len: usize) -> Option<usize> {
@@ -60,6 +61,58 @@ impl CMsg {
             }
         }))
     }
+}
+
+pub(super) fn parse_unix_credentials(
+    current: &UserTaskRef,
+    data: &[u8],
+) -> StarryResult<UnixCredentials> {
+    let ([pid, uid, gid], []) = data.as_chunks::<4>() else {
+        return Err(StarryError::InvalidInput);
+    };
+    let pid = i32::from_ne_bytes(*pid);
+    let uid = u32::from_ne_bytes(*uid);
+    let gid = u32::from_ne_bytes(*gid);
+    if uid == u32::MAX || gid == u32::MAX {
+        return Err(StarryError::InvalidInput);
+    }
+    let thread = current.as_thread();
+    let namespaces = thread.proc_data.namespace_snapshot();
+    let (uid, gid) = {
+        let user_ns = namespaces.user_ns.lock_irqsave();
+        (
+            user_ns
+                .to_kernel_uid(uid)
+                .ok_or(StarryError::InvalidInput)?,
+            user_ns
+                .to_kernel_gid(gid)
+                .ok_or(StarryError::InvalidInput)?,
+        )
+    };
+    let credentials = thread.cred();
+    let identity = thread.proc_data.identity();
+    let view = current_pid_view();
+    let own_pid = view
+        .visible_number(&identity)
+        .map(|number| number.get() as i32);
+    if (Some(pid) != own_pid && !credentials.has_cap_sys_admin())
+        || (![credentials.uid, credentials.euid, credentials.suid].contains(&uid)
+            && !credentials.has_cap_setuid())
+        || (![credentials.gid, credentials.egid, credentials.sgid].contains(&gid)
+            && !credentials.has_cap_setgid())
+    {
+        return Err(StarryError::OperationNotPermitted);
+    }
+    let pid = u32::try_from(pid)
+        .ok()
+        .and_then(PidNumber::new)
+        .ok_or(StarryError::NoSuchProcess)?;
+    let identity = if Some(pid.get() as i32) == own_pid {
+        identity
+    } else {
+        view.resolve_identity(pid)?
+    };
+    Ok(UnixCredentials::from_parts(pid.get(), uid, gid).with_identity(identity))
 }
 
 pub struct CMsgBuilder<'task, 'a> {

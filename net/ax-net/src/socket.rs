@@ -144,12 +144,17 @@ bitflags! {
 pub trait CMsgPayload: Any + Send + Sync {
     /// Duplicate into a fresh payload for peek delivery.
     fn clone_box(&self) -> Box<dyn CMsgPayload>;
+    /// Borrow the payload for protocol-specific inspection.
+    fn as_any(&self) -> &dyn Any;
     /// Recover a `Box<dyn Any>` for owned downcast at the syscall layer.
     fn into_any(self: Box<Self>) -> Box<dyn Any + Send + Sync>;
 }
 impl<T: Any + Send + Sync + Clone> CMsgPayload for T {
     fn clone_box(&self) -> Box<dyn CMsgPayload> {
         Box::new(self.clone())
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
     }
     fn into_any(self: Box<Self>) -> Box<dyn Any + Send + Sync> {
         self
@@ -187,6 +192,24 @@ pub enum SocketCmsg {
     Timestamp(Duration),
 }
 
+/// The validated sender identity to associate with a Unix message.
+#[derive(Debug, Clone)]
+pub enum SendCredentials {
+    /// The current sender, attached when the transport requests credentials.
+    Implicit(UnixCredentials),
+    /// Credentials supplied and authorized by the caller of the transport.
+    Explicit(UnixCredentials),
+}
+
+impl SendCredentials {
+    pub(crate) fn for_peer(&self, receive_credentials: bool) -> Option<&UnixCredentials> {
+        match self {
+            Self::Explicit(credentials) => Some(credentials),
+            Self::Implicit(credentials) => receive_credentials.then_some(credentials),
+        }
+    }
+}
+
 /// Options for sending data to a socket.
 ///
 /// See [`SocketOps::send`].
@@ -198,8 +221,8 @@ pub struct SendOptions {
     pub flags: SendFlags,
     /// Ancillary control messages.
     pub cmsg: Vec<CMsgData>,
-    /// Real credentials of the task performing this send operation.
-    pub sender_credentials: Option<UnixCredentials>,
+    /// Sender credentials for Unix message delivery.
+    pub sender_credentials: Option<SendCredentials>,
 }
 
 /// Options for receiving data from a socket.
