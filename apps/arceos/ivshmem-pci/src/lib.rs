@@ -17,7 +17,8 @@ mod ivc;
 
 #[cfg(feature = "arceos")]
 pub use arceos::{
-    EVENT_VECTOR_0, IvshmemDevice, IvshmemError, IvshmemIdentity, IvshmemLayout, OutputSection,
+    DOORBELL_SOURCE_BITMAP_WORDS, EVENT_STATUS_DOORBELL, EVENT_STATUS_PEER_EPOCH, IvshmemDevice,
+    IvshmemError, IvshmemIdentity, IvshmemLayout, OutputSection,
 };
 #[cfg(feature = "arceos")]
 pub use ivc::{

@@ -6,7 +6,7 @@ cpu_num = 1
 phys_cpu_ids = [0]
 
 [kernel]
-entry_point = 0x4000c4cc
+entry_point = 0x4000c51c
 kernel_path = "${workspace}/target/axbuild/images/qemu-aarch64/ivshmem-mix/zephyr/zephyr.bin"
 kernel_load_addr = 0x4000_0000
 dtb_load_addr = 0x4700_0000

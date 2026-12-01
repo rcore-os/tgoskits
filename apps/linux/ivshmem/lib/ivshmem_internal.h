@@ -23,6 +23,19 @@
 #define IVSHMEM_CAPABILITY_POINTER_MASK 0xfcu
 #define IVSHMEM_TRANSPORT_CAPABILITY_BODY_SIZE 34u
 
+/* MSI-X capability (ID 0x11). Its message control word encodes the vector
+ * count as `vectors - 1`, and the two following dwords each hold a
+ * BAR-relative window offset plus the BAR indicator (BIR) of the table and of
+ * the pending-bit array. */
+#define IVSHMEM_CAP_ID_MSIX 0x11
+#define IVSHMEM_MSIX_MESSAGE_CONTROL 0x02
+#define IVSHMEM_MSIX_TABLE 0x04
+#define IVSHMEM_MSIX_PBA 0x08
+#define IVSHMEM_MSIX_TABLE_SIZE_MASK 0x000007ffu
+#define IVSHMEM_MSIX_BIR_MASK 0x00000007u
+#define IVSHMEM_MSIX_WINDOW_OFFSET_MASK 0xfffffff8u
+#define IVSHMEM_MSIX_TABLE_ENTRY_SIZE 16u
+
 /* PCI config-space Command register (offset 0x04) and its Memory Space
  * Enable bit; the polling adapter turns it on explicitly. */
 #define IVSHMEM_CONFIG_COMMAND_OFFSET 0x04
@@ -96,6 +109,15 @@ int ivshmem_find_at(const char *devices_root, const char *bdf,
  */
 int ivshmem_bar_size(const struct ivshmem_device *dev, uint8_t bar,
                      size_t *size);
+
+/**
+ * Reads one BAR's assigned size from one sysfs device directory.
+ *
+ * Discovery proves the MSI-X windows before a device handle exists, so the
+ * directory path is the input here; ivshmem_bar_size() is the handle-based
+ * wrapper over the same parsing.
+ */
+int ivshmem_resource_bar_size(const char *dir, uint8_t bar, size_t *size);
 
 /**
  * Internal BAR mapping entry with an injectable WB misc-device root.

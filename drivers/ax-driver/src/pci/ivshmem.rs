@@ -22,30 +22,41 @@ use super::PciIrqLease;
 
 const VENDOR_ID: u16 = 0x1af4;
 const DEVICE_ID: u16 = 0x1110;
-// Both transports expose the same vendor-specific PCI class. Revision 1 is
-// paired only with the existing Normal-NC protocol so old UIO auto-binds do
-// not claim the coherent profile; the coherent profile uses revision 2.
+// One vendor-specific PCI class carries every cache profile. Revision 3 pairs
+// with AxVisor transport capability version 2, whose `protocol` field alone
+// selects the BAR2 cache policy; revisions 1 and 2 encoded that policy in the
+// revision number and are not admitted.
 const IVSHMEM_CLASS_CODE: u32 = 0xff00_0000;
-const NORMAL_NC_CLASS_REVISION: u32 = IVSHMEM_CLASS_CODE | 1;
-const NORMAL_WB_CLASS_REVISION: u32 = IVSHMEM_CLASS_CODE | 2;
+const IVSHMEM_REVISION: u32 = 3;
+const IVSHMEM_CLASS_REVISION: u32 = IVSHMEM_CLASS_CODE | IVSHMEM_REVISION;
 const AXVISOR_CAPABILITY_ID: u8 = 0x09;
 const AXVISOR_CAPABILITY_LENGTH: u8 = 36;
-const AXVISOR_CAPABILITY_VERSION: u8 = 1;
+const AXVISOR_CAPABILITY_VERSION: u8 = 2;
 const AXVISOR_CAPABILITY_MAGIC: u32 = 0x5649_5841; // "AXIV"
 const AXVISOR_TRANSPORT_PROTOCOL_NC: u16 = 0x4000;
 const AXVISOR_TRANSPORT_PROTOCOL_WB: u16 = 0x4001;
 const AXVISOR_TRANSPORT_FEATURE_PEER_EPOCH: u32 = 1 << 0;
 const AXVISOR_TRANSPORT_FEATURE_MESSAGE_LANES: u32 = 1 << 1;
+const AXVISOR_TRANSPORT_FEATURE_DOORBELL_BITMAP: u32 = 1 << 2;
+/// Feature bits every conforming transport must publish.
+const AXVISOR_TRANSPORT_REQUIRED_FEATURES: u32 =
+    AXVISOR_TRANSPORT_FEATURE_PEER_EPOCH | AXVISOR_TRANSPORT_FEATURE_DOORBELL_BITMAP;
 const MAX_PEERS_LIMIT: u32 = 100;
-const MESSAGE_LANE_MIN_STRIDE: u64 = 0x3000;
+/// Smallest owner-output share each remote peer lane must reserve: the two-page
+/// Message V1 channel plus its first payload page.
+const MESSAGE_LANE_MIN_STRIDE: u64 = 8 * 1024;
+/// BAR0 event bit set when a peer rings this endpoint's doorbell.
+pub const EVENT_STATUS_DOORBELL: u32 = 1 << 0;
+/// BAR0 event bit set when a peer publishes a different slot epoch.
+pub const EVENT_STATUS_PEER_EPOCH: u32 = 1 << 1;
+/// BAR0-relative base of the write-1-to-clear doorbell source words.
+pub const DOORBELL_SOURCE_BITMAP_OFFSET: usize = 0x40;
+/// Number of 32-bit words in the doorbell source bitmap (128 peer bits).
+pub const DOORBELL_SOURCE_BITMAP_WORDS: usize = 4;
 /// BAR2-relative base of the host-owned per-peer reset/detach epoch table.
-pub const STATE_EPOCH_OFFSET: u64 = 0x100;
-/// BAR2-relative epoch base for profiles with more than 64 peers.
-pub const STATE_EPOCH_EXTENDED_OFFSET: u64 = 0x200;
+pub const STATE_EPOCH_OFFSET: u64 = 0x200;
 /// Spacing between adjacent peer epoch entries.
 pub const STATE_EPOCH_STRIDE: u64 = 8;
-const STATE_EPOCH_SMALL_PEER_LIMIT: u32 = 64;
-const STATE_EPOCH_EXTENDED_PEER_START: u32 = STATE_EPOCH_SMALL_PEER_LIMIT + 1;
 const STATE_TABLE_SIZE: u64 = 0x1000;
 const REGISTER_BAR: u8 = 0;
 const MSIX_BAR: u8 = 1;
@@ -222,12 +233,11 @@ fn probe(mut probe: ProbePci<'_>) -> Result<(), OnProbeError> {
         | (u32::from(class.interface) << 8)
         | u32::from(class.revision_id);
     let transport = parse_axvisor_transport_capability(endpoint)?;
-    let Some(bar2_policy) = policy_for_profile(class_revision, transport.protocol) else {
+    let Some(bar2_policy) = admit_profile(class_revision, transport.protocol) else {
         return Err(OnProbeError::other(format!(
             "ivshmem PCI endpoint {} has unsupported class/revision {class_revision:#010x} and \
-             AxVisor protocol {:#06x}; expected {NORMAL_NC_CLASS_REVISION:#010x} with \
-             {AXVISOR_TRANSPORT_PROTOCOL_NC:#06x}, or {NORMAL_WB_CLASS_REVISION:#010x} with \
-             {AXVISOR_TRANSPORT_PROTOCOL_WB:#06x}",
+             AxVisor protocol {:#06x}; expected {IVSHMEM_CLASS_REVISION:#010x} with \
+             {AXVISOR_TRANSPORT_PROTOCOL_NC:#06x} or {AXVISOR_TRANSPORT_PROTOCOL_WB:#06x}",
             endpoint.address(),
             transport.protocol
         )));
@@ -326,7 +336,7 @@ fn parse_axvisor_transport_capability(
             peer_geometry_valid(policy, max_peers, common_size, output_size, features);
         let epoch_geometry_valid = state_epoch_range_valid(max_peers, epoch_offset, epoch_stride);
         if magic == AXVISOR_CAPABILITY_MAGIC
-            && features & AXVISOR_TRANSPORT_FEATURE_PEER_EPOCH != 0
+            && transport_features_valid(features)
             && epoch_geometry_valid
             && common_size.is_multiple_of(0x1000)
             && output_size != 0
@@ -355,26 +365,19 @@ fn parse_axvisor_transport_capability(
     )))
 }
 
-const fn state_epoch_offset(max_peers: u32) -> Option<u64> {
-    match max_peers {
-        1..=STATE_EPOCH_SMALL_PEER_LIMIT => Some(STATE_EPOCH_OFFSET),
-        STATE_EPOCH_EXTENDED_PEER_START..=MAX_PEERS_LIMIT => Some(STATE_EPOCH_EXTENDED_OFFSET),
-        _ => None,
+const fn state_epoch_range_valid(max_peers: u32, offset: u32, stride: u32) -> bool {
+    // One fixed base serves every peer count: the state entries never exceed
+    // 100 u32 words, so 0x200 can never overlap them and clients need no
+    // peer-count branch.
+    if offset as u64 != STATE_EPOCH_OFFSET || stride as u64 != STATE_EPOCH_STRIDE {
+        return false;
     }
+    let end = STATE_EPOCH_OFFSET + max_peers as u64 * STATE_EPOCH_STRIDE;
+    end <= STATE_TABLE_SIZE
 }
 
-const fn state_epoch_range_valid(max_peers: u32, offset: u32, stride: u32) -> bool {
-    if stride != STATE_EPOCH_STRIDE as u32 {
-        return false;
-    }
-    let Some(expected_offset) = state_epoch_offset(max_peers) else {
-        return false;
-    };
-    if offset != expected_offset as u32 {
-        return false;
-    }
-    let end = expected_offset + max_peers as u64 * STATE_EPOCH_STRIDE;
-    end <= STATE_TABLE_SIZE
+const fn transport_features_valid(features: u32) -> bool {
+    features & AXVISOR_TRANSPORT_REQUIRED_FEATURES == AXVISOR_TRANSPORT_REQUIRED_FEATURES
 }
 
 fn peer_geometry_valid(
@@ -404,16 +407,15 @@ const fn transport_policy(protocol: u16) -> Option<IvshmemBar2Policy> {
     }
 }
 
-const fn policy_for_profile(class_revision: u32, protocol: u16) -> Option<IvshmemBar2Policy> {
-    match (class_revision, protocol) {
-        (NORMAL_NC_CLASS_REVISION, AXVISOR_TRANSPORT_PROTOCOL_NC) => {
-            Some(IvshmemBar2Policy::NormalNonCacheable)
-        }
-        (NORMAL_WB_CLASS_REVISION, AXVISOR_TRANSPORT_PROTOCOL_WB) => {
-            Some(IvshmemBar2Policy::NormalWriteBackInnerShareable)
-        }
-        _ => None,
+/// Returns the BAR2 policy of an admitted profile.
+///
+/// Revision 3 is the only admitted revision, and the capability protocol alone
+/// selects the policy; an unknown protocol is never a policy guess.
+const fn admit_profile(class_revision: u32, protocol: u16) -> Option<IvshmemBar2Policy> {
+    if class_revision != IVSHMEM_CLASS_REVISION {
+        return None;
     }
+    transport_policy(protocol)
 }
 
 fn configure(
@@ -590,30 +592,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn transport_policy_requires_the_exact_class_revision_protocol_pair() {
+    fn only_revision_three_is_admitted_and_the_protocol_selects_the_policy() {
+        assert_eq!(AXVISOR_CAPABILITY_VERSION, 2);
+        assert_eq!(IVSHMEM_CLASS_REVISION, 0xff00_0003);
         assert_eq!(
-            policy_for_profile(NORMAL_NC_CLASS_REVISION, AXVISOR_TRANSPORT_PROTOCOL_NC),
+            admit_profile(IVSHMEM_CLASS_REVISION, AXVISOR_TRANSPORT_PROTOCOL_NC),
             Some(IvshmemBar2Policy::NormalNonCacheable)
         );
         assert_eq!(
-            policy_for_profile(NORMAL_WB_CLASS_REVISION, AXVISOR_TRANSPORT_PROTOCOL_WB),
+            admit_profile(IVSHMEM_CLASS_REVISION, AXVISOR_TRANSPORT_PROTOCOL_WB),
             Some(IvshmemBar2Policy::NormalWriteBackInnerShareable)
         );
+        // The retired revision-per-policy profiles are rejected in either
+        // protocol, and an unknown protocol is never a policy guess.
         assert_eq!(
-            policy_for_profile(NORMAL_NC_CLASS_REVISION, AXVISOR_TRANSPORT_PROTOCOL_WB),
+            admit_profile(IVSHMEM_CLASS_CODE | 1, AXVISOR_TRANSPORT_PROTOCOL_NC),
             None
         );
         assert_eq!(
-            policy_for_profile(NORMAL_WB_CLASS_REVISION, AXVISOR_TRANSPORT_PROTOCOL_NC),
+            admit_profile(IVSHMEM_CLASS_CODE | 2, AXVISOR_TRANSPORT_PROTOCOL_WB),
             None
         );
         assert_eq!(
-            policy_for_profile(IVSHMEM_CLASS_CODE, AXVISOR_TRANSPORT_PROTOCOL_NC),
+            admit_profile(IVSHMEM_CLASS_CODE | 2, AXVISOR_TRANSPORT_PROTOCOL_NC),
+            None
+        );
+        assert_eq!(admit_profile(IVSHMEM_CLASS_REVISION, 0x4002), None);
+        assert_eq!(
+            admit_profile(IVSHMEM_CLASS_CODE, AXVISOR_TRANSPORT_PROTOCOL_NC),
             None
         );
         assert_eq!(
-            policy_for_profile(
-                IVSHMEM_CLASS_CODE | 0x80_0000,
+            admit_profile(
+                IVSHMEM_CLASS_REVISION | 0x80_0000,
                 AXVISOR_TRANSPORT_PROTOCOL_WB
             ),
             None
@@ -621,7 +632,27 @@ mod tests {
     }
 
     #[test]
-    fn peer_geometry_matches_legacy_and_message_lane_profiles() {
+    fn mandatory_features_need_peer_epoch_and_doorbell_bitmap() {
+        assert!(transport_features_valid(
+            AXVISOR_TRANSPORT_FEATURE_PEER_EPOCH | AXVISOR_TRANSPORT_FEATURE_DOORBELL_BITMAP
+        ));
+        assert!(transport_features_valid(
+            AXVISOR_TRANSPORT_FEATURE_PEER_EPOCH
+                | AXVISOR_TRANSPORT_FEATURE_MESSAGE_LANES
+                | AXVISOR_TRANSPORT_FEATURE_DOORBELL_BITMAP
+        ));
+        assert!(!transport_features_valid(
+            AXVISOR_TRANSPORT_FEATURE_PEER_EPOCH
+        ));
+        assert!(!transport_features_valid(
+            AXVISOR_TRANSPORT_FEATURE_MESSAGE_LANES | AXVISOR_TRANSPORT_FEATURE_DOORBELL_BITMAP
+        ));
+        assert!(!transport_features_valid(0));
+    }
+
+    #[test]
+    fn peer_geometry_matches_pair_and_message_lane_profiles() {
+        assert_eq!(MESSAGE_LANE_MIN_STRIDE, 0x2000);
         assert!(peer_geometry_valid(
             IvshmemBar2Policy::NormalNonCacheable,
             2,
@@ -647,7 +678,7 @@ mod tests {
             IvshmemBar2Policy::NormalNonCacheable,
             3,
             0,
-            0x6000,
+            0x4000,
             AXVISOR_TRANSPORT_FEATURE_MESSAGE_LANES
         ));
         assert!(peer_geometry_valid(
@@ -682,7 +713,7 @@ mod tests {
             IvshmemBar2Policy::NormalNonCacheable,
             3,
             0,
-            0x5000,
+            0x3000,
             AXVISOR_TRANSPORT_FEATURE_MESSAGE_LANES
         ));
         assert!(peer_geometry_valid(
@@ -695,22 +726,22 @@ mod tests {
         assert!(!peer_geometry_valid(
             IvshmemBar2Policy::NormalWriteBackInnerShareable,
             3,
-            0,
-            0x6000,
-            0
+            0x1000,
+            0x4000,
+            AXVISOR_TRANSPORT_FEATURE_MESSAGE_LANES
         ));
         assert!(!peer_geometry_valid(
             IvshmemBar2Policy::NormalWriteBackInnerShareable,
             3,
-            0x1000,
-            0x6000,
+            0,
+            0x3000,
             AXVISOR_TRANSPORT_FEATURE_MESSAGE_LANES
         ));
         assert!(peer_geometry_valid(
             IvshmemBar2Policy::NormalWriteBackInnerShareable,
             3,
             0,
-            0x6000,
+            0x4000,
             AXVISOR_TRANSPORT_FEATURE_MESSAGE_LANES
         ));
         assert!(peer_geometry_valid(
@@ -730,37 +761,24 @@ mod tests {
     }
 
     #[test]
-    fn epoch_table_base_moves_after_the_sixty_four_peer_profile() {
-        assert_eq!(state_epoch_offset(2), Some(STATE_EPOCH_OFFSET));
-        assert_eq!(state_epoch_offset(64), Some(STATE_EPOCH_OFFSET));
-        assert_eq!(state_epoch_offset(65), Some(STATE_EPOCH_EXTENDED_OFFSET));
-        assert_eq!(state_epoch_offset(100), Some(STATE_EPOCH_EXTENDED_OFFSET));
-        assert_eq!(state_epoch_offset(101), None);
+    fn epoch_table_keeps_one_fixed_base_for_every_peer_count() {
+        assert_eq!(STATE_EPOCH_OFFSET, 0x200);
+        assert_eq!(STATE_EPOCH_STRIDE, 8);
+        assert_eq!(EVENT_STATUS_DOORBELL, 1 << 0);
+        assert_eq!(EVENT_STATUS_PEER_EPOCH, 1 << 1);
+        assert_eq!(DOORBELL_SOURCE_BITMAP_OFFSET, 0x40);
+        assert_eq!(DOORBELL_SOURCE_BITMAP_WORDS, 4);
 
-        assert!(state_epoch_range_valid(
-            64,
-            STATE_EPOCH_OFFSET as u32,
-            STATE_EPOCH_STRIDE as u32
-        ));
-        assert!(!state_epoch_range_valid(
-            64,
-            STATE_EPOCH_EXTENDED_OFFSET as u32,
-            STATE_EPOCH_STRIDE as u32
-        ));
-        assert!(state_epoch_range_valid(
-            100,
-            STATE_EPOCH_EXTENDED_OFFSET as u32,
-            STATE_EPOCH_STRIDE as u32
-        ));
-        assert!(!state_epoch_range_valid(
-            100,
-            STATE_EPOCH_OFFSET as u32,
-            STATE_EPOCH_STRIDE as u32
-        ));
-        assert!(!state_epoch_range_valid(
-            100,
-            STATE_EPOCH_EXTENDED_OFFSET as u32,
-            STATE_EPOCH_STRIDE as u32 * 2
-        ));
+        // Two peers and the largest supported profile share the same base, and
+        // the hundredth entry still ends inside the state page.
+        assert!(state_epoch_range_valid(2, 0x200, 8));
+        assert!(state_epoch_range_valid(100, 0x200, 8));
+        // The retired split bases and compact stride are rejected for every
+        // peer count, including small profiles that used the old 0x100 base.
+        assert!(!state_epoch_range_valid(2, 0x100, 8));
+        assert!(!state_epoch_range_valid(100, 0x100, 8));
+        assert!(!state_epoch_range_valid(2, 0x200, 16));
+        // The epoch table must never leave the first BAR2 page.
+        assert!(!state_epoch_range_valid(449, 0x200, 8));
     }
 }

@@ -4,6 +4,8 @@
  * Discovery reads the standard PCI sysfs attributes (vendor, device, class),
  * the revision byte, and the AxVisor 0x09 capability from config space, then
  * verifies the complete transport profile before handing out a device handle.
+ * Only class 0xff0000 revision 3 with capability version 2 is admitted; the
+ * capability protocol word alone selects the BAR2 cache policy.
  * The devices root is a parameter so host-side tests can exercise the same
  * code against a fixture tree; ivshmem_find_device() always passes the real
  * sysfs mount.
@@ -47,30 +49,6 @@ static int attr_hex_value(const char *dir, const char *name,
     if (errno != 0) {
         return IVSHMEM_ERR_IO;
     }
-    return IVSHMEM_OK;
-}
-
-static int config_revision(const char *dir, uint8_t *revision)
-{
-    char path[IVSHMEM_PATH_MAX];
-    FILE *file;
-    int byte;
-
-    snprintf(path, sizeof(path), "%s/config", dir);
-    file = fopen(path, "rb");
-    if (file == NULL) {
-        return IVSHMEM_ERR_IO;
-    }
-    if (fseek(file, IVSHMEM_CONFIG_REVISION_OFFSET, SEEK_SET) != 0) {
-        fclose(file);
-        return IVSHMEM_ERR_IO;
-    }
-    byte = fgetc(file);
-    fclose(file);
-    if (byte == EOF) {
-        return IVSHMEM_ERR_IO;
-    }
-    *revision = (uint8_t)byte;
     return IVSHMEM_OK;
 }
 
@@ -157,22 +135,30 @@ static int canonical_bdf(const char *bdf, char out[16])
     return written == 12 ? IVSHMEM_OK : IVSHMEM_ERR_ARGS;
 }
 
-static int transport_from_profile(uint8_t revision, uint16_t protocol,
-                                  enum ivshmem_bar2_transport *transport)
+/*
+ * Maps the transport protocol to the BAR2 cache policy. The revision no longer
+ * participates: discovery already required revision 3, and the capability
+ * protocol word alone decides whether BAR2 is Normal non-cacheable (0x4000) or
+ * Normal write-back (0x4001).
+ */
+static int transport_from_protocol(uint16_t protocol,
+                                   enum ivshmem_bar2_transport *transport)
 {
-    if (revision == IVSHMEM_REVISION_NC &&
-        protocol == IVSHMEM_TRANSPORT_PROTOCOL_NC) {
+    if (protocol == IVSHMEM_TRANSPORT_PROTOCOL_NC) {
         *transport = IVSHMEM_BAR2_NC;
         return IVSHMEM_OK;
     }
-    if (revision == IVSHMEM_REVISION_WB &&
-        protocol == IVSHMEM_TRANSPORT_PROTOCOL_WB) {
+    if (protocol == IVSHMEM_TRANSPORT_PROTOCOL_WB) {
         *transport = IVSHMEM_BAR2_WB;
         return IVSHMEM_OK;
     }
     return IVSHMEM_ERR_PROFILE;
 }
 
+/*
+ * A message-lane output must give every remote peer a page-multiple lane that
+ * reaches at least the 8192-byte payload offset.
+ */
 static int validate_message_lane_geometry(uint32_t max_peers,
                                           uint32_t output_size)
 {
@@ -185,22 +171,28 @@ static int validate_message_lane_geometry(uint32_t max_peers,
     peer_lanes = max_peers - 1U;
     lane_stride =
         (output_size / peer_lanes) & ~(uint32_t)(IVSHMEM_REG_PAGE_SIZE - 1U);
-    return lane_stride >= 3U * IVSHMEM_REG_PAGE_SIZE;
+    if (lane_stride < IVSHMEM_MESSAGE_LANE_MIN_STRIDE) {
+        return 0;
+    }
+    /*
+     * The page-multiple stride rule above already implies the advertised
+     * `(max_peers - 1) * 8192 <= output_size` bound; checking the product
+     * explicitly keeps this adapter and the machine-level driver on the same
+     * admission rule.
+     */
+    return (uint64_t)peer_lanes * IVSHMEM_MESSAGE_LANE_MIN_STRIDE <=
+           (uint64_t)output_size;
 }
 
 static int validate_epoch_layout(uint32_t max_peers, uint32_t epoch_offset,
                                  uint32_t epoch_stride)
 {
-    uint64_t expected_offset =
-        max_peers < IVSHMEM_STATE_EPOCH_LARGE_PEERS
-            ? IVSHMEM_STATE_EPOCH_OFFSET
-            : IVSHMEM_STATE_EPOCH_OFFSET_LARGE;
     uint64_t state_bytes = (uint64_t)max_peers * sizeof(uint32_t);
     uint64_t epoch_end =
         (uint64_t)epoch_offset +
         (uint64_t)(max_peers - 1U) * epoch_stride + sizeof(uint64_t);
 
-    return epoch_offset == expected_offset &&
+    return epoch_offset == IVSHMEM_STATE_EPOCH_OFFSET &&
            epoch_stride == IVSHMEM_STATE_EPOCH_STRIDE &&
            (epoch_offset % sizeof(uint64_t)) == 0U &&
            state_bytes <= epoch_offset &&
@@ -208,8 +200,7 @@ static int validate_epoch_layout(uint32_t max_peers, uint32_t epoch_offset,
 }
 
 static int verify_transport_capability_body(
-    const uint8_t *body, uint8_t revision,
-    struct ivshmem_transport_metadata *metadata)
+    const uint8_t *body, struct ivshmem_transport_metadata *metadata)
 {
     uint8_t length = body[0];
     uint8_t version = body[1];
@@ -228,27 +219,28 @@ static int verify_transport_capability_body(
         version != IVSHMEM_TRANSPORT_CAP_VERSION ||
         magic != IVSHMEM_TRANSPORT_CAP_MAGIC ||
         (protocol_and_padding >> 16) != 0 ||
-        (features & IVSHMEM_TRANSPORT_FEATURE_PEER_EPOCH) == 0 ||
+        (features & IVSHMEM_TRANSPORT_REQUIRED_FEATURES) !=
+            IVSHMEM_TRANSPORT_REQUIRED_FEATURES ||
         common_size % IVSHMEM_REG_PAGE_SIZE != 0 || output_size == 0 ||
         output_size % IVSHMEM_REG_PAGE_SIZE != 0 || max_peers == 0 ||
         max_peers > IVSHMEM_MAX_PROFILE_PEERS ||
         !validate_epoch_layout(max_peers, epoch_offset, epoch_stride)) {
         return IVSHMEM_ERR_PROFILE;
     }
-    if (transport_from_profile(revision, protocol, &transport) !=
-        IVSHMEM_OK) {
+    if (transport_from_protocol(protocol, &transport) != IVSHMEM_OK) {
         return IVSHMEM_ERR_PROFILE;
     }
-    if ((features & IVSHMEM_TRANSPORT_FEATURE_MESSAGE_LANES) != 0 &&
-        !validate_message_lane_geometry(max_peers, output_size)) {
-        return IVSHMEM_ERR_PROFILE;
-    }
-    if (transport == IVSHMEM_BAR2_WB) {
-        if (common_size != 0 || max_peers < 2 ||
-            (max_peers != 2 &&
-             (features & IVSHMEM_TRANSPORT_FEATURE_MESSAGE_LANES) == 0)) {
+    if ((features & IVSHMEM_TRANSPORT_FEATURE_MESSAGE_LANES) != 0) {
+        if (common_size != 0 ||
+            !validate_message_lane_geometry(max_peers, output_size)) {
             return IVSHMEM_ERR_PROFILE;
         }
+    } else if (max_peers != 2) {
+        /* Without lanes the only admitted shape is the two-peer link. */
+        return IVSHMEM_ERR_PROFILE;
+    } else if (transport == IVSHMEM_BAR2_WB && common_size != 0) {
+        /* Write-back requires a private output per peer; no shared common. */
+        return IVSHMEM_ERR_PROFILE;
     }
     if (metadata != NULL) {
         metadata->features = features;
@@ -261,29 +253,23 @@ static int verify_transport_capability_body(
 }
 
 /**
- * Walks the conventional capability list for the AxVisor 0x09 transport.
+ * Walks the conventional capability list for one capability ID.
  *
- * VID:DID 1af4:1110 is deliberately only an alias shared with classic QEMU
- * ivshmem. Binding requires this capability because the register, geometry,
- * lifecycle, and Message V1 semantics differ from that device family.
+ * The walk is bounded by the 256-byte config space, a 64-entry depth limit,
+ * and a strictly increasing next pointer, so a malformed list can never loop
+ * or be read past the end.
+ *
+ * @param found Receives the capability's config-space byte offset.
+ * @return IVSHMEM_OK when the capability exists, otherwise
+ *         IVSHMEM_ERR_PROFILE.
  */
-static int verify_axvisor_capability(
-    const char *dir, uint8_t revision,
-    struct ivshmem_transport_metadata *metadata)
+static int find_capability(int fd, uint8_t id, size_t *found)
 {
-    char path[IVSHMEM_PATH_MAX];
-    uint8_t header[2];
-    uint8_t body[IVSHMEM_TRANSPORT_CAPABILITY_BODY_SIZE];
     uint8_t status_bytes[2];
     uint8_t pointer = 0;
+    uint8_t header[2];
     size_t offset;
-    int fd;
 
-    snprintf(path, sizeof(path), "%s/config", dir);
-    fd = open(path, O_RDONLY);
-    if (fd < 0) {
-        return IVSHMEM_ERR_IO;
-    }
     if (pread(fd, status_bytes, sizeof(status_bytes),
               IVSHMEM_CONFIG_STATUS_OFFSET) != (ssize_t)sizeof(status_bytes) ||
         (read_le16(status_bytes) & IVSHMEM_CONFIG_STATUS_CAPABILITY_LIST) ==
@@ -291,7 +277,6 @@ static int verify_axvisor_capability(
         pread(fd, &pointer, sizeof(pointer),
               IVSHMEM_CONFIG_CAPABILITY_POINTER_OFFSET) !=
             (ssize_t)sizeof(pointer)) {
-        close(fd);
         return IVSHMEM_ERR_PROFILE;
     }
     offset = pointer & IVSHMEM_CAPABILITY_POINTER_MASK;
@@ -301,31 +286,113 @@ static int verify_axvisor_capability(
         if (offset + IVSHMEM_CAPABILITY_HEADER_SIZE > 0x100 ||
             pread(fd, header, sizeof(header), (off_t)offset) !=
                 (ssize_t)sizeof(header)) {
-            close(fd);
             return IVSHMEM_ERR_PROFILE;
         }
-        if (header[0] == IVSHMEM_CAP_ID_VENDOR) {
-            if (offset + IVSHMEM_CAPABILITY_HEADER_SIZE +
-                    IVSHMEM_TRANSPORT_CAPABILITY_BODY_SIZE >
-                0x100 ||
-                pread(fd, body, sizeof(body),
-                      (off_t)(offset + IVSHMEM_CAPABILITY_HEADER_SIZE)) !=
-                    (ssize_t)sizeof(body)) {
-                close(fd);
-                return IVSHMEM_ERR_PROFILE;
-            }
-            close(fd);
-            return verify_transport_capability_body(body, revision, metadata);
+        if (header[0] == id) {
+            *found = offset;
+            return IVSHMEM_OK;
         }
         next = header[1] & IVSHMEM_CAPABILITY_POINTER_MASK;
         if (next == offset || (next != 0 && next < offset + 2)) {
-            close(fd);
             return IVSHMEM_ERR_PROFILE;
         }
         offset = next;
     }
-    close(fd);
     return IVSHMEM_ERR_PROFILE;
+}
+
+/**
+ * Verifies the AxVisor 0x09 transport capability at one config-space offset.
+ *
+ * VID:DID 1af4:1110 is deliberately only an alias shared with classic QEMU
+ * ivshmem. Binding requires this capability because the register, geometry,
+ * lifecycle, and Message V1 semantics differ from that device family.
+ */
+static int verify_transport_capability(
+    int fd, size_t capability, struct ivshmem_transport_metadata *metadata)
+{
+    uint8_t body[IVSHMEM_TRANSPORT_CAPABILITY_BODY_SIZE];
+
+    if (capability + IVSHMEM_CAPABILITY_HEADER_SIZE + sizeof(body) > 0x100 ||
+        pread(fd, body, sizeof(body),
+              (off_t)(capability + IVSHMEM_CAPABILITY_HEADER_SIZE)) !=
+            (ssize_t)sizeof(body)) {
+        return IVSHMEM_ERR_PROFILE;
+    }
+    return verify_transport_capability_body(body, metadata);
+}
+
+/**
+ * Verifies the BAR1 MSI-X table and pending-bit array windows.
+ *
+ * The guest never maps BAR1: the Linux kernel owns the table and the PBA, and
+ * this adapter keeps polling. It still proves the windows the kernel will
+ * program, because an endpoint whose table or PBA does not sit inside its own
+ * BAR cannot deliver the doorbell vector. Both BAR indicators must select
+ * BAR1, the vector count encoded in the message control word sizes the table
+ * and the PBA, and both windows must stay inside the assigned BAR1 range
+ * without overlapping each other.
+ *
+ * @return IVSHMEM_OK, or IVSHMEM_ERR_PROFILE when the windows cannot be
+ *         proven. A missing or unassigned BAR1 is a profile outcome too: no
+ *         caller argument can make such an endpoint usable.
+ */
+static int verify_msix_windows(int fd, const char *dir, size_t capability)
+{
+    uint8_t message_control[2];
+    uint8_t table_bytes[4];
+    uint8_t pba_bytes[4];
+    uint32_t table;
+    uint32_t pba;
+    uint32_t entries;
+    uint64_t table_start;
+    uint64_t table_end;
+    uint64_t pba_start;
+    uint64_t pba_end;
+    size_t bar1 = 0;
+    int result;
+
+    if (capability + IVSHMEM_MSIX_PBA + sizeof(pba_bytes) > 0x100 ||
+        pread(fd, message_control, sizeof(message_control),
+              (off_t)(capability + IVSHMEM_MSIX_MESSAGE_CONTROL)) !=
+            (ssize_t)sizeof(message_control) ||
+        pread(fd, table_bytes, sizeof(table_bytes),
+              (off_t)(capability + IVSHMEM_MSIX_TABLE)) !=
+            (ssize_t)sizeof(table_bytes) ||
+        pread(fd, pba_bytes, sizeof(pba_bytes),
+              (off_t)(capability + IVSHMEM_MSIX_PBA)) !=
+            (ssize_t)sizeof(pba_bytes)) {
+        return IVSHMEM_ERR_PROFILE;
+    }
+    table = read_le32(table_bytes);
+    pba = read_le32(pba_bytes);
+    if ((table & IVSHMEM_MSIX_BIR_MASK) != IVSHMEM_BAR_MSIX ||
+        (pba & IVSHMEM_MSIX_BIR_MASK) != IVSHMEM_BAR_MSIX) {
+        return IVSHMEM_ERR_PROFILE;
+    }
+
+    /* The encoded table size is `vectors - 1`, so an advertised vector count
+     * is always at least one and always sizes a non-empty table. */
+    entries = (uint32_t)(read_le16(message_control) &
+                         IVSHMEM_MSIX_TABLE_SIZE_MASK) +
+              1u;
+    table_start = table & IVSHMEM_MSIX_WINDOW_OFFSET_MASK;
+    table_end =
+        table_start + (uint64_t)entries * IVSHMEM_MSIX_TABLE_ENTRY_SIZE;
+    pba_start = pba & IVSHMEM_MSIX_WINDOW_OFFSET_MASK;
+    pba_end = pba_start + ((uint64_t)entries + 7u) / 8u;
+
+    result = ivshmem_resource_bar_size(dir, IVSHMEM_BAR_MSIX, &bar1);
+    if (result != IVSHMEM_OK) {
+        return IVSHMEM_ERR_PROFILE;
+    }
+    if (table_end > (uint64_t)bar1 || pba_end > (uint64_t)bar1) {
+        return IVSHMEM_ERR_PROFILE;
+    }
+    if (table_start < pba_end && pba_start < table_end) {
+        return IVSHMEM_ERR_PROFILE;
+    }
+    return IVSHMEM_OK;
 }
 
 /**
@@ -343,6 +410,10 @@ static int verify_profile(const char *dir,
     unsigned long device = 0;
     unsigned long class = 0;
     uint8_t revision = 0;
+    char path[IVSHMEM_PATH_MAX];
+    size_t capability = 0;
+    int written;
+    int fd;
     int result;
 
     result = attr_hex_value(dir, "vendor", &vendor);
@@ -357,21 +428,42 @@ static int verify_profile(const char *dir,
     if (result != IVSHMEM_OK) {
         return result;
     }
-    result = config_revision(dir, &revision);
-    if (result != IVSHMEM_OK) {
-        return result;
-    }
-
     if (vendor != IVSHMEM_VENDOR_ID || device != IVSHMEM_DEVICE_ID ||
         class != IVSHMEM_CLASS) {
         return IVSHMEM_ERR_PROFILE;
     }
+
+    written = snprintf(path, sizeof(path), "%s/config", dir);
+    if (written < 0 || (size_t)written >= sizeof(path)) {
+        return IVSHMEM_ERR_ARGS;
+    }
+    /* Read the revision and both capabilities from the same config file. */
+    fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        return IVSHMEM_ERR_IO;
+    }
+    if (pread(fd, &revision, sizeof(revision),
+              IVSHMEM_CONFIG_REVISION_OFFSET) != (ssize_t)sizeof(revision)) {
+        close(fd);
+        return IVSHMEM_ERR_IO;
+    }
     /* A revision mismatch must surface, not silently bind. */
-    if (revision != IVSHMEM_REVISION_NC &&
-        revision != IVSHMEM_REVISION_WB) {
+    if (revision != IVSHMEM_REVISION) {
+        close(fd);
         return IVSHMEM_ERR_PROFILE;
     }
-    return verify_axvisor_capability(dir, revision, metadata);
+    result = find_capability(fd, IVSHMEM_CAP_ID_MSIX, &capability);
+    if (result == IVSHMEM_OK) {
+        result = verify_msix_windows(fd, dir, capability);
+    }
+    if (result == IVSHMEM_OK) {
+        result = find_capability(fd, IVSHMEM_CAP_ID_VENDOR, &capability);
+    }
+    if (result == IVSHMEM_OK) {
+        result = verify_transport_capability(fd, capability, metadata);
+    }
+    close(fd);
+    return result;
 }
 
 static int device_matches_identity(const char *dir, int *matches)

@@ -20,14 +20,17 @@ $(error AXIVC_BENCH_PREPARED must be 0 or 1)
 endif
 endif
 
-COMMON_DIR := $(abspath $(APP_DIR)/../../zephyr/ivshmem/samples/common)
-COMMON_HEADER := $(COMMON_DIR)/tgos_ivc_app.h
+# The IVC geometry and application frame headers live with the protocol in the
+# shared include directory, so the StarryOS client never reaches into the Zephyr
+# sample tree for them.
 IVC_DIR := $(abspath $(APP_DIR)/../../common/ivc/include)
 IVC_HEADER := $(IVC_DIR)/ivc.h
+LANE_HEADER := $(IVC_DIR)/ivc_lane_internal.h
+APP_FRAME_HEADER := $(IVC_DIR)/tgos_ivc_app.h
 DEVICE_HEADER := $(APP_DIR)/src/starry_axivc.h
 
 CPPFLAGS += -D_POSIX_C_SOURCE=200809L
-CPPFLAGS += -I$(APP_DIR)/src -I$(COMMON_DIR) -I$(IVC_DIR)
+CPPFLAGS += -I$(APP_DIR)/src -I$(IVC_DIR)
 CPPFLAGS += -DAXIVC_BENCH_ITERATIONS=$(AXIVC_BENCH_ITERATIONS)
 CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Wpedantic -fno-common
 LDFLAGS ?= -static -no-pie -Wl,--gc-sections
@@ -51,7 +54,7 @@ $(DEMO_BIN): $(DEMO_OBJ) $(DEVICE_OBJ)
 $(BENCH_BIN): $(BENCH_OBJ) $(DEVICE_OBJ)
 	$(CC) $(LDFLAGS) -o $@ $^
 
-$(OBJ_DIR)/%.o: $(APP_DIR)/src/%.c $(COMMON_HEADER) $(IVC_HEADER) $(DEVICE_HEADER)
+$(OBJ_DIR)/%.o: $(APP_DIR)/src/%.c $(APP_FRAME_HEADER) $(IVC_HEADER) $(LANE_HEADER) $(DEVICE_HEADER)
 	@mkdir -p $(OBJ_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
 

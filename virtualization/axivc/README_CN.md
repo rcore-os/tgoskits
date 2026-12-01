@@ -43,9 +43,10 @@ ring 不解释 slot；Message frame 编解码也不依赖 hypercall 或具体 ru
 # ivshmem Output Region
 
 每个 ivshmem peer 提供自己的可写 output section，并以只读方式映射对端的
-output section。每个 section 的前 8448 字节沿用 Message V1 的 slot 大小和容量：
-256 字节原子 header 后接 32 个按 256 字节对齐的 slot。owner 只在自己的 section
-中写 TX tail、RX head 和 slots；对端 section 只原子读取对应字段和 slots。
+output section。每个 section 的前 8192 字节构成消息通道：256 字节原子 header
+后接 31 个按 256 字节对齐的 slot。该通道恰好占满两个 4 KiB 页且内部没有空洞，
+因此按页对齐的 lane 步长不会在通道与 payload 之间留下空隙。owner 只在自己的
+section 中写 TX tail、RX head 和 slots；对端 section 只原子读取对应字段和 slots。
 
 ```rust
 # use axivc::{IvshmemMessageError, IvshmemMessagePort};
@@ -64,10 +65,14 @@ unsafe fn connect<'a>(
 ```
 
 `begin_session` 发布非零 incarnation；同一 backing 重启时从旧值递增且拒绝回绕到
-零。双方确认稳定的对端 incarnation 后，`try_connect` 才返回 Message V1 endpoints。
-endpoint 每次 producer/consumer 操作都会核对双方 incarnation 与相互确认；
-对端重启后返回 `IvcMessageError::SessionLost`，不会把旧游标或 slot 当作新会话。
-PCI discovery、BAR 映射、doorbell、State 变化和非一致内存维护仍由设备层/OS 负责。
+零。`begin_session_with_epoch` 还会发布设备层的 slot epoch，因此对端把
+incarnation 重置回 1 时仍能被识别为不同会话。双方确认稳定的「incarnation +
+对端 epoch」后，`try_connect` 才返回 Message V1 endpoints。之后每次
+producer/consumer 操作都会核对双方 incarnation、相互确认、双方已发布 epoch 以及
+两个 ring 的游标窗口；对端重启或游标损坏时返回 `IvcMessageError::SessionLost`
+或 `IvcMessageError::CursorOutOfRange`，不会把旧游标或 slot 当作新会话，也不会
+伪装成空 ring。端口仍持有会话时，`Drop` 会将其置为失效。PCI discovery、BAR
+映射、doorbell、State 变化和非一致内存维护仍由设备层/OS 负责。
 
 # Message V1
 
@@ -109,7 +114,8 @@ fn send_step(
 ```
 
 ring 满时，`try_write` 返回零进度并保留发送状态，调用方可以等待后重试。因此一条
-消息可以同时大于单个 slot 和全部 32 个在途 slots。
+消息可以同时大于单个 slot 和其 ring 的全部在途 slots（HVC ring 为 32，ivshmem
+lane 为 31）。
 
 receiver 可以在不消费 `FIRST` 的情况下检查不可信 metadata：
 
@@ -164,10 +170,23 @@ endpoint 或清除 magic 不能证明该条件。unsafe 初始化与 attach 契�
   `IvcRing` 大小为 8448 字节，slots 从 ring 内偏移 256 开始。
 - Message V1 不支持消息交错、重传、乱序重排，也不进行分配。
 - 通信双方必须使用相同的 region 布局和 slot 参数，仅 region 版本相同不足以保证兼容。
-- ivshmem message layout 版本 1 每个 peer output pair 支持一个 SPSC lane；
-  对端只读视图要求平台提供 32 位原子操作及小尺寸 Relaxed 原子读只读内存保证；
-  Acquire 采用 Relaxed load 后接 Acquire fence。PCI BAR、doorbell、MSI-X、映射和
-  State 生命周期不属于本次协议。
+- ivshmem message layout 版本 2 每个 peer output pair 支持一个 SPSC lane；
+  lane 通道为 8192 字节（`IVSHMEM_MESSAGE_CHANNEL_SIZE`），包含
+  `IVSHMEM_RING_CAPACITY` = 31 个 slot，payload 窗口固定从字节 8192
+  （`IVSHMEM_LANE_PAYLOAD_OFFSET`）开始，因此 16 KiB lane 步长会得到 8 KiB
+  payload 窗口。
+- 多 peer 配置使用 `IvshmemMessagePort::attach_lane` 准入：传入长度必须恰好等于
+  `IvshmemLaneLayout::lane_stride`，否则拒绝，避免把整个 owner output 当作单条
+  lane 挂载。
+- 直接 payload 只能通过有界的健全方法访问（`IvshmemPayloadWriter::write_bytes`、
+  `fill_bytes`、`IvshmemPayloadView::read_bytes`）；任何 API 都不会对 peer 可见
+  内存交出 `&[u8]` 或 `&mut [u8]`，`as_ptr` / `as_mut_ptr` 仍为 C 零拷贝调用方的
+  unsafe 入口。对端只读视图要求平台提供 32 位原子操作及小尺寸 Relaxed 原子读
+  只读内存保证；Acquire 采用 Relaxed load 后接 Acquire fence。PCI BAR、doorbell、
+  MSI-X、映射和 State 生命周期不属于本次协议。
+- `PeerEpochTracker`、`MessageRecordEndpoint`、`RecordProgress` 统一从 `axivc`
+  导出，各客户机适配层共用一个 epoch tracker 与一套 record 流接口，不再依赖
+  其他应用 crate。
 
 # 开发验证
 

@@ -18,6 +18,7 @@ arceos = [
 [dependencies]
 ax-std = { workspace = true, optional = true, features = ["default"] }
 arceos-ivshmem-pci = { path = "../ivshmem-pci", default-features = false }
+ivc-demo-protocol = { path = "../../common/ivc/demo-protocol" }
 
 [lib]
 name = "arceos_ivc_subscriber"

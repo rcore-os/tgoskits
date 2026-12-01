@@ -3,7 +3,7 @@ use super::{
     frame::{DecodedHeader, decode_header},
 };
 use crate::{
-    IVC_MESSAGE_HEADER_SIZE, IVC_RING_CAPACITY,
+    IVC_MESSAGE_HEADER_SIZE,
     endpoint::{IvcSlotConsumer, slot_error},
 };
 
@@ -41,7 +41,24 @@ impl<'a> IvcMessageReceiver<'a> {
     /// newly detected ivshmem session loss reports `false`; the next receive
     /// records and reports [`IvcMessageError::SessionLost`].
     pub fn can_receive(&self) -> bool {
-        matches!(self.state, ReceiveState::Failed(_)) || self.consumer.has_pending_slots()
+        matches!(self.state, ReceiveState::Failed(_))
+            || self.consumer.has_pending_slots().unwrap_or(false)
+    }
+
+    /// Reports whether this receiver can still accept queued frames.
+    ///
+    /// A ring transport is always healthy. An ivshmem lane reports
+    /// [`IvcMessageError::SessionLost`] after its peer restarted or invalidated
+    /// the shared session, and [`IvcMessageError::CursorOutOfRange`] when a
+    /// shared cursor left the one-ring window. Both are hard errors: waiting for
+    /// data that can never arrive must instead surface the loss.
+    pub fn check_health(&self) -> Result<(), IvcMessageError> {
+        self.consumer.check_health().map_err(slot_error)
+    }
+
+    /// Returns the slot capacity of the underlying transport ring.
+    pub fn capacity(&self) -> usize {
+        self.consumer.capacity()
     }
 
     /// Checks whether the current or next message can finish without waiting.
@@ -66,7 +83,7 @@ impl<'a> IvcMessageReceiver<'a> {
             return Err(error);
         }
         let mut header = [0; IVC_MESSAGE_HEADER_SIZE];
-        for offset in 0..IVC_RING_CAPACITY {
+        for offset in 0..self.consumer.capacity() {
             match self.consumer.try_peek_header_at(offset, &mut header) {
                 Ok(true) => {}
                 Ok(false) => return Ok(false),

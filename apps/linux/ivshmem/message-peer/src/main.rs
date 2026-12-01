@@ -4,7 +4,7 @@ use std::{
 };
 
 use anyhow::{Result, anyhow, bail};
-use arceos_ivc_subscriber::{MessageDemoEvent, MessageDemoSubscriber};
+use ivc_demo_protocol::{MessageDemoEvent, MessageDemoSubscriber};
 use linux_ivc::ivshmem::ExclusiveDevice;
 
 const ACK_BODY: &[u8] = b"ack from linux subscriber";

@@ -12,12 +12,15 @@
 //! The first 256 bytes of every output region contain `u32` atomics at these
 //! byte offsets: magic 0, version 4, header size 8, channel size 12, slot size
 //! 16, slot count 20, incarnation 24, peer incarnation 28, session state 32,
-//! TX tail 36, RX head 40, optional feature bitmap 44, and the bitmap-owning
-//! incarnation 48. Direct-payload descriptors optionally use bytes 64..76.
-//! Message V1 slots begin at byte 256. Each slot is 256-byte aligned, so the
-//! channel occupies 8448 bytes. Payload bytes start at byte 12288. Control
-//! words use the peers' common native byte order; Message V1 frame fields
-//! remain little-endian.
+//! TX tail 36, RX head 40, optional feature bitmap 44, the bitmap-owning
+//! incarnation 48, and the publishing epoch at 52 (low word) and 56 (high
+//! word). Direct-payload descriptors optionally use bytes 64..76. Message V1
+//! slots begin at byte 256. Each slot is 256-byte aligned and the channel holds
+//! [`IVSHMEM_RING_CAPACITY`] of them, so the channel occupies
+//! [`IVSHMEM_MESSAGE_CHANNEL_SIZE`] (8192) bytes: exactly two 4 KiB pages with
+//! no internal hole. Payload bytes start at byte 8192. Control words use the
+//! peers' common native byte order; Message V1 frame fields remain
+//! little-endian.
 
 mod backend;
 mod channel;
@@ -30,7 +33,7 @@ use core::{
     num::NonZeroU32,
 };
 
-pub(crate) use backend::{IvshmemSlotConsumer, IvshmemSlotProducer};
+pub(crate) use backend::{IvshmemSessionGuard, IvshmemSlotConsumer, IvshmemSlotProducer};
 pub(crate) use channel::{IvshmemLocalChannel, IvshmemPeerChannel};
 pub use error::{IvshmemMessageError, IvshmemRegionRole};
 pub use lanes::{
@@ -42,7 +45,10 @@ pub use payload::{
     IvshmemPayloadWriter,
 };
 
-use crate::{IVC_RING_CAPACITY, IVC_SLOT_SIZE, IvcEndpoints, ivshmem::channel::IvshmemHeader};
+use crate::{
+    IVC_SLOT_SIZE, IVSHMEM_MESSAGE_CHANNEL_SIZE, IVSHMEM_RING_CAPACITY, IvcEndpoints,
+    ivshmem::channel::IvshmemHeader,
+};
 
 /// Wire header shape used only for compile-time offsets and size/alignment.
 /// Mapped bytes are always accessed field-by-field through atomics.
@@ -61,7 +67,9 @@ struct IvshmemMessageHeaderLayout {
     rx_head: u32,
     features: u32,
     feature_incarnation: u32,
-    _payload_reserved_52_60: [u32; 3],
+    local_epoch_lo: u32,
+    local_epoch_hi: u32,
+    _payload_reserved_60: u32,
     payload_offset: u32,
     payload_len: u32,
     payload_sequence: u32,
@@ -72,7 +80,7 @@ struct IvshmemMessageHeaderLayout {
 /// Magic identifying this ivshmem message-channel layout.
 const IVSHMEM_MESSAGE_MAGIC: u32 = 0x4956_5348;
 /// Version of the ivshmem message-channel layout and handshake.
-const IVSHMEM_MESSAGE_VERSION: u32 = 1;
+const IVSHMEM_MESSAGE_VERSION: u32 = 2;
 /// Wire value for an unpublished or invalid session.
 const IVSHMEM_SESSION_INVALID: u32 = 0;
 /// Wire value for a local incarnation waiting for a peer.
@@ -83,9 +91,6 @@ const IVSHMEM_SESSION_ACKNOWLEDGED: u32 = 2;
 const IVSHMEM_MESSAGE_ALIGNMENT: usize = align_of::<IvshmemMessageHeaderLayout>();
 /// Fixed header bytes at the start of each owner output region.
 const IVSHMEM_MESSAGE_HEADER_SIZE: usize = size_of::<IvshmemMessageHeaderLayout>();
-/// Bytes used at the start of each ivshmem peer output section.
-const IVSHMEM_MESSAGE_CHANNEL_SIZE: usize =
-    IVSHMEM_MESSAGE_HEADER_SIZE + IVC_RING_CAPACITY * IVC_SLOT_SIZE;
 
 const _: () = {
     assert!(offset_of!(IvshmemMessageHeaderLayout, magic) == 0);
@@ -101,7 +106,9 @@ const _: () = {
     assert!(offset_of!(IvshmemMessageHeaderLayout, rx_head) == 40);
     assert!(offset_of!(IvshmemMessageHeaderLayout, features) == 44);
     assert!(offset_of!(IvshmemMessageHeaderLayout, feature_incarnation) == 48);
-    assert!(offset_of!(IvshmemMessageHeaderLayout, _payload_reserved_52_60) == 52);
+    assert!(offset_of!(IvshmemMessageHeaderLayout, local_epoch_lo) == 52);
+    assert!(offset_of!(IvshmemMessageHeaderLayout, local_epoch_hi) == 56);
+    assert!(offset_of!(IvshmemMessageHeaderLayout, _payload_reserved_60) == 60);
     assert!(offset_of!(IvshmemMessageHeaderLayout, payload_offset) == 64);
     assert!(offset_of!(IvshmemMessageHeaderLayout, payload_len) == 68);
     assert!(offset_of!(IvshmemMessageHeaderLayout, payload_sequence) == 72);
@@ -109,7 +116,11 @@ const _: () = {
     assert!(offset_of!(IvshmemMessageHeaderLayout, _payload_reserved_80_92) == 80);
     assert!(IVSHMEM_MESSAGE_ALIGNMENT == 256);
     assert!(IVSHMEM_MESSAGE_HEADER_SIZE == 256);
-    assert!(IVSHMEM_MESSAGE_CHANNEL_SIZE == 8448);
+    assert!(
+        IVSHMEM_MESSAGE_CHANNEL_SIZE
+            == IVSHMEM_MESSAGE_HEADER_SIZE + IVSHMEM_RING_CAPACITY * IVC_SLOT_SIZE
+    );
+    assert!(IVSHMEM_MESSAGE_CHANNEL_SIZE == 2 * 4096);
 };
 
 /// Optional Message V1 capabilities that both peers can negotiate explicitly.
@@ -245,19 +256,38 @@ pub enum IvshmemSessionState {
         /// Peer incarnation previously acknowledged.
         peer: NonZeroU32,
     },
+    /// The two regions no longer describe one consistent session.
+    ///
+    /// The reciprocal incarnation fields may still match, but the peer's
+    /// published epoch changed after this port connected, or the shared ring
+    /// cursors left the single-capacity window both sides maintain. Both cases
+    /// mean the backing was rebuilt or corrupted outside this session, so the
+    /// port must never report [`Self::Ready`] again; callers discard their
+    /// endpoints and start a new session.
+    SessionLost {
+        /// Local incarnation published by this port.
+        local: NonZeroU32,
+        /// Peer incarnation previously acknowledged.
+        peer: NonZeroU32,
+    },
 }
 
 /// One side of a full-duplex Message V1 connection over two ivshmem outputs.
 ///
 /// The local output must be writable and the peer output must be mapped
 /// read-only. The pair is not cloneable. Construct one port per peer lane and
-/// use [`Self::try_connect`] once both peers are ready. At explicit close, drop
-/// every local endpoint derived from this port, call
-/// [`Self::invalidate_session`], and then drop the port. Peer endpoints do not
-/// need to quiesce: their owner-only atomic reads observe the invalid header
-/// and reject the old generation. A later port over the persisted backing
-/// advances the preserved local incarnation in [`Self::begin_session`]. A port
-/// that issued endpoints never acknowledges a different incarnation.
+/// use [`Self::try_connect`] once both peers are ready. At close, drop every
+/// local endpoint derived from this port and then drop the port: `Drop`
+/// invalidates a session the port still owns, and
+/// [`Self::invalidate_session`] remains the explicit form when the caller needs
+/// to observe the transition itself. Peer endpoints do not need to quiesce:
+/// their owner-only atomic reads observe the invalid header and reject the old
+/// generation. A later port over the persisted backing advances the preserved
+/// local incarnation in [`Self::begin_session`], which is how a lane that ended
+/// its session - explicitly, by timeout, or by dropping the session handle -
+/// starts the next one; the peer learns from the new incarnation that it must
+/// reopen its own session. A port that issued endpoints never acknowledges a
+/// different incarnation.
 pub struct IvshmemMessagePort<'a> {
     local: IvshmemLocalChannel<'a>,
     peer: IvshmemPeerChannel<'a>,
@@ -265,6 +295,8 @@ pub struct IvshmemMessagePort<'a> {
     peer_output_len: usize,
     requested_features: IvshmemFeatures,
     local_incarnation: Option<NonZeroU32>,
+    local_epoch: u64,
+    peer_epoch: Option<u64>,
     connected: bool,
 }
 
@@ -275,10 +307,10 @@ impl<'a> IvshmemMessagePort<'a> {
     /// [`Self::attach_with_features`] when a device adapter explicitly enables
     /// an extension.
     ///
-    /// The base Message V1 transport interprets only the first 8448 bytes.
-    /// When the payload-descriptor feature is negotiated, bytes from 12288
-    /// through the end of both attached ranges form the bounded direct-payload
-    /// window. Other bytes remain outside this protocol.
+    /// The base transport interprets only the first 8192 bytes, the zero-hole
+    /// two-page channel. When the payload-descriptor feature is negotiated,
+    /// bytes from 8192 through the end of both attached ranges form the bounded
+    /// direct-payload window. Other bytes remain outside this protocol.
     ///
     /// # Safety
     ///
@@ -343,10 +375,10 @@ impl<'a> IvshmemMessagePort<'a> {
     /// peer must request the same feature before it appears in
     /// [`IvshmemFeatureNegotiation::enabled`]. Unknown peer bits are ignored.
     ///
-    /// The base Message V1 transport interprets only the first 8448 bytes.
-    /// When the payload-descriptor feature is negotiated, bytes from 12288
-    /// through the end of both attached ranges form the bounded direct-payload
-    /// window. Other bytes remain outside this protocol.
+    /// The base transport interprets only the first 8192 bytes, the zero-hole
+    /// two-page channel. When the payload-descriptor feature is negotiated,
+    /// bytes from 8192 through the end of both attached ranges form the bounded
+    /// direct-payload window. Other bytes remain outside this protocol.
     ///
     /// # Safety
     ///
@@ -414,8 +446,58 @@ impl<'a> IvshmemMessagePort<'a> {
             peer_output_len,
             requested_features,
             local_incarnation: None,
+            local_epoch: 0,
+            peer_epoch: None,
             connected: false,
         })
+    }
+
+    /// Attaches exactly one per-peer lane of two multi-peer owner outputs.
+    ///
+    /// This is the guarded entry point for [`IvshmemLaneLayout`] profiles. It
+    /// replaces the raw lengths of [`Self::attach_with_features`] with the
+    /// layout's lane stride, so a caller that passes the whole owner output
+    /// range by mistake is rejected instead of attaching several lanes as one
+    /// channel.
+    ///
+    /// # Safety
+    ///
+    /// The contract is the same as [`Self::attach_with_features`], with two
+    /// additions:
+    ///
+    /// - `local_output` and `peer_output` are the starts of the two directed
+    ///   lane ranges of this pair inside their owner outputs, as returned by
+    ///   [`IvshmemLaneLayout::lane_range`], and both ranges belong to the same
+    ///   link profile that produced `layout`.
+    /// - Both lane ranges remain mapped for `'a`, and this peer remains the
+    ///   sole writer of its own lane.
+    pub unsafe fn attach_lane(
+        local_output: *mut u8,
+        local_lane_len: usize,
+        peer_output: *const u8,
+        peer_lane_len: usize,
+        layout: IvshmemLaneLayout,
+        requested_features: IvshmemFeatures,
+    ) -> Result<Self, IvshmemMessageError> {
+        let lane_stride = layout.lane_stride();
+        if local_lane_len != lane_stride || peer_lane_len != lane_stride {
+            return Err(IvshmemMessageError::LaneLengthMismatch {
+                local: local_lane_len,
+                peer: peer_lane_len,
+                lane_stride,
+            });
+        }
+        // SAFETY: the caller supplies the `attach_with_features` contract for
+        // both lane mappings after the lane-length check above bounded them.
+        unsafe {
+            Self::attach_with_features(
+                local_output,
+                local_lane_len,
+                peer_output,
+                peer_lane_len,
+                requested_features,
+            )
+        }
     }
 
     /// Publishes a new nonzero incarnation, requested feature bitmap, and
@@ -434,6 +516,25 @@ impl<'a> IvshmemMessagePort<'a> {
     /// through owner-only atomic reads. No other code may concurrently update
     /// the local header, cursors, or slots.
     pub unsafe fn begin_session(&mut self) -> Result<NonZeroU32, IvshmemMessageError> {
+        // SAFETY: this forwards the caller's initialization contract unchanged.
+        unsafe { self.begin_session_with_epoch(0) }
+    }
+
+    /// Publishes a new nonzero incarnation together with `local_epoch`.
+    ///
+    /// The epoch is the peer-slot generation the device layer observed for
+    /// this output, or `0` when the device does not publish one. Publishing it
+    /// in the channel header lets the peer reject a rebuilt slot that restarts
+    /// its incarnation counter, because a restarted peer almost never keeps the
+    /// same epoch. [`Self::begin_session`] is the zero-epoch wrapper.
+    ///
+    /// # Safety
+    ///
+    /// The contract is the same as [`Self::begin_session`].
+    pub unsafe fn begin_session_with_epoch(
+        &mut self,
+        local_epoch: u64,
+    ) -> Result<NonZeroU32, IvshmemMessageError> {
         if self.connected {
             return Err(IvshmemMessageError::SessionAlreadyConnected);
         }
@@ -441,8 +542,10 @@ impl<'a> IvshmemMessagePort<'a> {
         let next = NonZeroU32::new(current.wrapping_add(1))
             .ok_or(IvshmemMessageError::IncarnationExhausted { current })?;
         self.local
-            .publish_session(next.get(), self.requested_features.bits());
+            .publish_session(next.get(), self.requested_features.bits(), local_epoch);
         self.local_incarnation = Some(next);
+        self.local_epoch = local_epoch;
+        self.peer_epoch = None;
         Ok(next)
     }
 
@@ -468,6 +571,7 @@ impl<'a> IvshmemMessagePort<'a> {
     pub unsafe fn invalidate_session(&mut self) {
         self.local.invalidate_session();
         self.local_incarnation = None;
+        self.peer_epoch = None;
         self.connected = false;
     }
 
@@ -490,6 +594,13 @@ impl<'a> IvshmemMessagePort<'a> {
         };
         validate_header(IvshmemRegionRole::LocalOutput, local)?;
         if local.incarnation != expected_local.get() {
+            return Ok(IvshmemSessionState::LocalChanged {
+                expected: expected_local,
+                observed: NonZeroU32::new(local.incarnation),
+            });
+        }
+
+        if local.local_epoch != self.local_epoch {
             return Ok(IvshmemSessionState::LocalChanged {
                 expected: expected_local,
                 observed: NonZeroU32::new(local.incarnation),
@@ -520,8 +631,16 @@ impl<'a> IvshmemMessagePort<'a> {
             });
         }
 
-        if peer.peer_incarnation == expected_local.get() && peer.acknowledged() {
+        if peer.peer_incarnation == expected_local.get()
+            && peer.acknowledged()
+            && cursor_windows_match(local.tx_tail, peer.rx_head, peer.tx_tail, local.rx_head)
+        {
             Ok(IvshmemSessionState::Ready {
+                local: expected_local,
+                peer: peer_incarnation,
+            })
+        } else if peer.peer_incarnation == expected_local.get() && peer.acknowledged() {
+            Ok(IvshmemSessionState::SessionLost {
                 local: expected_local,
                 peer: peer_incarnation,
             })
@@ -569,6 +688,17 @@ impl<'a> IvshmemMessagePort<'a> {
                 local: expected_local,
                 expected_peer,
                 observed_peer: NonZeroU32::new(peer.incarnation),
+            });
+        }
+        if local.local_epoch != self.local_epoch
+            || self
+                .peer_epoch
+                .is_some_and(|epoch| peer.local_epoch != epoch)
+            || !cursor_windows_match(local.tx_tail, peer.rx_head, peer.tx_tail, local.rx_head)
+        {
+            return Ok(IvshmemSessionState::SessionLost {
+                local: expected_local,
+                peer: expected_peer,
             });
         }
         if peer.peer_incarnation == expected_local.get() && peer.acknowledged() {
@@ -642,9 +772,25 @@ impl<'a> IvshmemMessagePort<'a> {
         let negotiation = self
             .feature_negotiation_for(local, peer)?
             .ok_or(IvshmemMessageError::SessionNotReady { state })?;
+        let Some(peer_epoch) = self
+            .peer
+            .read_session()
+            .filter(|header| header.incarnation == peer.get())
+            .map(|header| header.local_epoch)
+        else {
+            return Err(IvshmemMessageError::SessionNotReady { state });
+        };
+        self.peer_epoch = Some(peer_epoch);
         self.connected = true;
         Ok((
-            IvcEndpoints::new_ivshmem(self.local, self.peer, local.get(), peer.get()),
+            IvcEndpoints::new_ivshmem(
+                self.local,
+                self.peer,
+                local.get(),
+                peer.get(),
+                self.local_epoch,
+                peer_epoch,
+            ),
             negotiation,
         ))
     }
@@ -658,7 +804,10 @@ impl<'a> IvshmemMessagePort<'a> {
             return Ok(None);
         };
         validate_header(IvshmemRegionRole::PeerOutput, second)?;
-        Ok((first.incarnation == second.incarnation).then_some(second))
+        Ok(
+            (first.incarnation == second.incarnation && first.local_epoch == second.local_epoch)
+                .then_some(second),
+        )
     }
 
     fn connected_state(
@@ -689,6 +838,17 @@ impl<'a> IvshmemMessagePort<'a> {
                 local: local_incarnation,
                 expected_peer,
                 observed_peer: NonZeroU32::new(peer.incarnation),
+            });
+        }
+        if local.local_epoch != self.local_epoch
+            || self
+                .peer_epoch
+                .is_some_and(|epoch| peer.local_epoch != epoch)
+            || !cursor_windows_match(local.tx_tail, peer.rx_head, peer.tx_tail, local.rx_head)
+        {
+            return Ok(IvshmemSessionState::SessionLost {
+                local: local_incarnation,
+                peer: expected_peer,
             });
         }
         if peer.peer_incarnation != local_incarnation.get() || !peer.acknowledged() {
@@ -744,6 +904,24 @@ impl<'a> IvshmemMessagePort<'a> {
     }
 }
 
+impl Drop for IvshmemMessagePort<'_> {
+    /// Invalidates this port's published session when it is still current.
+    ///
+    /// Dropping a port without an explicit [`Self::invalidate_session`] would
+    /// otherwise leave a `SEEKING`/`ACKNOWLEDGED` header behind, and the peer
+    /// would keep reading cursors that this side no longer maintains. The drop
+    /// only revokes the session: it never advances the incarnation, resets the
+    /// cursors, or clears slots, so a later port over the same backing still
+    /// observes and increments the preserved incarnation.
+    fn drop(&mut self) {
+        if let Some(incarnation) = self.local_incarnation.take() {
+            self.local.invalidate_if_current(incarnation.get());
+        }
+        self.peer_epoch = None;
+        self.connected = false;
+    }
+}
+
 fn validate_region(
     role: IvshmemRegionRole,
     pointer: *const u8,
@@ -770,6 +948,24 @@ fn validate_region(
         .checked_add(length)
         .ok_or(IvshmemMessageError::RegionRangeOverflow { role })?;
     Ok(address)
+}
+
+/// Returns whether both ring cursor pairs stay inside one channel capacity.
+///
+/// Each side writes only its own TX tail and reads only the peer's TX tail, so
+/// a healthy session never publishes more than [`IVSHMEM_RING_CAPACITY`] slots
+/// in either direction. A rebuilt peer that restarts its incarnation counter
+/// from one while a stale cursor survives into the new session breaks this
+/// window immediately, which lets both peers reject the impostor session
+/// instead of reporting [`IvshmemSessionState::Ready`].
+fn cursor_windows_match(
+    local_tx_tail: u32,
+    peer_rx_head: u32,
+    peer_tx_tail: u32,
+    local_rx_head: u32,
+) -> bool {
+    local_tx_tail.wrapping_sub(peer_rx_head) as usize <= IVSHMEM_RING_CAPACITY
+        && peer_tx_tail.wrapping_sub(local_rx_head) as usize <= IVSHMEM_RING_CAPACITY
 }
 
 fn validate_header(

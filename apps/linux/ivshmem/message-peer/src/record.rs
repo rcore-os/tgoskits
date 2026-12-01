@@ -5,10 +5,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use arceos_ivshmem_pci::{MessageRecordEndpoint, RecordProgress};
 use axivc::{
-    IVC_RING_CAPACITY, IvshmemFeatures, IvshmemPayloadSession, IvshmemPayloadView,
-    IvshmemSessionState,
+    IvshmemFeatures, IvshmemPayloadSession, IvshmemPayloadView, IvshmemSessionState,
+    MessageRecordEndpoint, RecordProgress,
 };
 
 use crate::ivshmem::{MessageSession, UnsupportedProfile, WaitResult};
@@ -100,6 +99,11 @@ impl<'a> PendingEndpoint<'a> {
                     previous_state: Some(state),
                 }))
             }
+            // A rebuilt or corrupted backing ends this generation: the caller
+            // must close and reopen instead of polling again.
+            IvshmemSessionState::SessionLost { .. } => Err(session_lost(format!(
+                "ivshmem Message V1 session was lost: {state:?}"
+            ))),
             state => Err(session_lost(format!(
                 "ivshmem Message V1 handshake left the waiting path: {state:?}"
             ))),
@@ -418,7 +422,9 @@ impl MessageRecordEndpoint for LinuxMessageEndpoint<'_> {
             .sender
             .as_ref()
             .ok_or_else(|| anyhow!("Linux IVC sender is closed"))?;
-        if sender.available_slots() == IVC_RING_CAPACITY {
+        // Compare against this transport's own ring capacity: an ivshmem lane
+        // holds one slot fewer than the hypercall ring.
+        if sender.available_slots() == sender.capacity() {
             return Ok(true);
         }
         self.session.observe_epochs()?;

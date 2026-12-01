@@ -18,6 +18,9 @@ struct tgos_ivc_platform_view {
 	uintptr_t local_epoch;
 	uintptr_t peer_epoch;
 	size_t lane_size;
+	/* Owner output geometry, so the Rust side can rebuild the lane layout. */
+	size_t output_size;
+	uint32_t max_peers;
 };
 
 int tgos_ivc_backend_lock(void);
@@ -31,6 +34,13 @@ int tgos_ivc_backend_enable_interrupts(void);
 void tgos_ivc_backend_disable_interrupts(void);
 void tgos_ivc_backend_reset_event(void);
 void tgos_ivc_backend_take_events(void);
+/*
+ * Reads and clears the BAR0 doorbell-source bitmap. `sources` receives
+ * IVSHMEM_DOORBELL_BITMAP_WORDS u32 words where bit `source % 32` of word
+ * `source / 32` belongs to peer `source`. Returns 0, -EINVAL for a NULL
+ * output, or -ENODEV before the endpoint is prepared.
+ */
+int tgos_ivc_backend_take_doorbell_sources(uint32_t *sources);
 int tgos_ivc_backend_wait_event(int32_t timeout_ms);
 int64_t tgos_ivc_backend_now_ms(void);
 int tgos_ivc_backend_epochs(

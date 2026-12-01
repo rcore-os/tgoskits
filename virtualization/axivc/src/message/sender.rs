@@ -54,10 +54,29 @@ impl<'a> IvcMessageSender<'a> {
     /// that an identifier remains available. A new message of `len` bytes
     /// needs `max(1, len.div_ceil(IVC_SLOT_FRAGMENT_CAPACITY))` slots when each
     /// call supplies a full fragment except for the last one. An ivshmem
-    /// endpoint whose session is no longer current reports zero capacity; its
-    /// next slot publication returns [`IvcMessageError::SessionLost`].
+    /// endpoint whose session is no longer current or whose peer cursor left
+    /// the ring window reports zero capacity. Use [`Self::check_health`] to tell
+    /// that state apart from a genuinely full ring: the next
+    /// [`Self::start_message`] or [`Self::try_write`] reports the concrete
+    /// error.
     pub fn available_slots(&self) -> usize {
-        self.producer.available_slots()
+        self.producer.available_slots().unwrap_or(0)
+    }
+
+    /// Reports whether this sender can still publish on its transport.
+    ///
+    /// A ring transport is always healthy. An ivshmem lane reports
+    /// [`IvcMessageError::SessionLost`] after its peer restarted or invalidated
+    /// the shared session, and [`IvcMessageError::CursorOutOfRange`] when a
+    /// shared cursor left the one-ring window. Both are hard errors: the sender
+    /// must stop publishing instead of waiting for capacity that never appears.
+    pub fn check_health(&self) -> Result<(), IvcMessageError> {
+        self.producer.check_health().map_err(slot_error)
+    }
+
+    /// Returns the slot capacity of the underlying transport ring.
+    pub fn capacity(&self) -> usize {
+        self.producer.capacity()
     }
 
     /// Starts one logical message and returns its transport identifier.
@@ -73,6 +92,7 @@ impl<'a> IvcMessageSender<'a> {
     /// [`IvcMessageError::MessageIdExhausted`] after all V1 identifiers have
     /// been assigned.
     pub fn start_message(&mut self, message_len: u64) -> Result<IvcMessageId, IvcMessageError> {
+        self.check_health()?;
         if !matches!(self.state, SendState::Idle) {
             return Err(IvcMessageError::SendInProgress);
         }

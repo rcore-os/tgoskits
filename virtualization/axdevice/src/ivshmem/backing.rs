@@ -182,17 +182,65 @@ impl SharedBarBacking {
     /// lock. Pages are serialized against every previously issued `Arc` one
     /// at a time, keeping each IRQ-off critical section bounded to 4 KiB.
     pub fn zero(&self) {
-        const PAGE_SIZE: usize = 0x1000;
-        debug_assert!(self.size.is_multiple_of(PAGE_SIZE as u64));
-        let base = self.allocation().virtual_base();
-        for offset in (0..self.size as usize).step_by(PAGE_SIZE) {
-            let _lock = self.lock.lock_irqsave();
-            // SAFETY: `try_new` validated the complete allocation extent and
-            // the loop advances in whole pages without leaving it. The
-            // allocation has been retired from every guest view, and the
-            // per-page lock orders other host-side accesses.
-            unsafe { core::ptr::write_bytes(base.add(offset), 0, PAGE_SIZE) };
+        // The construction path admits only non-zero page-multiple extents, so
+        // the full-extent range is always valid; a rejection would be a
+        // construction bug rather than a caller error.
+        let zeroed = self.zero_range(0, self.size).is_ok();
+        debug_assert!(zeroed, "a constructed backing extent must be zeroable");
+    }
+
+    /// Clears `len` bytes starting at `offset` through the permanent virtual
+    /// view.
+    ///
+    /// Single-slot release uses this to drop one peer's output payload after
+    /// its reservation ends, so a later owner of the same slot cannot observe
+    /// the previous tenant's bytes. Pages are serialized against every
+    /// previously issued `Arc` one at a time, keeping each IRQ-off critical
+    /// section bounded to 4 KiB.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IvshmemError::UnalignedSharedMemoryAccess`] when `offset` or
+    /// `len` is not a 4 KiB multiple, and
+    /// [`IvshmemError::SharedMemoryOutOfRange`] when the range leaves the
+    /// backing.
+    pub fn zero_range(&self, offset: u64, len: u64) -> Result<(), IvshmemError> {
+        const PAGE_SIZE: u64 = 0x1000;
+        let width = usize::try_from(len).unwrap_or(usize::MAX);
+        if !offset.is_multiple_of(PAGE_SIZE) || !len.is_multiple_of(PAGE_SIZE) {
+            return Err(IvshmemError::UnalignedSharedMemoryAccess { offset, width });
         }
+        if !offset.checked_add(len).is_some_and(|end| end <= self.size) {
+            return Err(IvshmemError::SharedMemoryOutOfRange {
+                offset,
+                width,
+                size: self.size,
+            });
+        }
+        // `try_new` rejected any extent that does not fit `usize`, so the
+        // proved in-bounds range converts without loss.
+        let start = usize::try_from(offset).map_err(|_| IvshmemError::SharedMemoryOutOfRange {
+            offset,
+            width,
+            size: self.size,
+        })?;
+        let page_count = usize::try_from(len / PAGE_SIZE).unwrap_or(0);
+        let base = self.allocation().virtual_base();
+        for page in 0..page_count {
+            let _lock = self.lock.lock_irqsave();
+            // SAFETY: `end` was proved to stay inside the live allocation and
+            // every iteration advances by one whole page, so the 4 KiB store
+            // stays within it. The per-page lock orders the burst against
+            // every other host-side access to the same bytes.
+            unsafe {
+                core::ptr::write_bytes(
+                    base.add(start + page * PAGE_SIZE as usize),
+                    0,
+                    PAGE_SIZE as usize,
+                )
+            };
+        }
+        Ok(())
     }
 
     /// Returns the backing size in bytes.
@@ -574,5 +622,50 @@ mod tests {
             assert_eq!(allocator.live.lock_irqsave().len(), 1);
         }
         assert_eq!(allocator.live.lock_irqsave().len(), 0);
+    }
+
+    #[test]
+    fn zero_range_clears_exactly_the_requested_pages() {
+        let backing = SharedBarBacking::try_new(0x4000, test_allocator()).unwrap();
+        for page in 0..4u64 {
+            backing
+                .write(page * 0x1000, 8, 0x1122_3344_5566_7788 + page)
+                .unwrap();
+        }
+
+        backing.zero_range(0x1000, 0x2000).unwrap();
+        assert_eq!(backing.read(0, 8).unwrap(), 0x1122_3344_5566_7788);
+        assert_eq!(backing.read(0x1000, 8).unwrap(), 0);
+        assert_eq!(backing.read(0x1ff8, 8).unwrap(), 0);
+        assert_eq!(backing.read(0x3000, 8).unwrap(), 0x1122_3344_5566_7788 + 3);
+
+        // An empty range is a no-op, and a rejected request leaves the bytes
+        // untouched.
+        backing.zero_range(0, 0).unwrap();
+        assert_eq!(backing.read(0, 8).unwrap(), 0x1122_3344_5566_7788);
+        assert_eq!(
+            backing.zero_range(0x800, 0x1000),
+            Err(IvshmemError::UnalignedSharedMemoryAccess {
+                offset: 0x800,
+                width: 0x1000,
+            })
+        );
+        assert_eq!(
+            backing.zero_range(0x3000, 0x2000),
+            Err(IvshmemError::SharedMemoryOutOfRange {
+                offset: 0x3000,
+                width: 0x2000,
+                size: 0x4000,
+            })
+        );
+        assert_eq!(backing.read(0x3000, 8).unwrap(), 0x1122_3344_5566_7788 + 3);
+    }
+
+    #[test]
+    fn zero_clears_the_whole_backing() {
+        let backing = backing();
+        backing.write(0, 8, 0xdead_beef_dead_beef).unwrap();
+        backing.zero();
+        assert_eq!(backing.read(0, 8).unwrap(), 0);
     }
 }

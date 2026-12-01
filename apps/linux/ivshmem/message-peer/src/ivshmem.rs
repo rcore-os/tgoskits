@@ -21,7 +21,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use axivc::{
     IVSHMEM_LANE_MAX_PEERS, IVSHMEM_PCI_FEATURE_MESSAGE_LANES, IvcEndpoints,
     IvshmemFeatureNegotiation, IvshmemFeatures, IvshmemLaneLayout, IvshmemMessagePort,
-    IvshmemPayloadSession, IvshmemSessionState,
+    IvshmemPayloadSession, IvshmemSessionState, PeerEpochTracker,
 };
 
 use crate::record::{PendingEndpoint, session_lost};
@@ -351,10 +351,10 @@ impl ExclusiveDevice {
             register_lock: &self.register_lock,
             _device: PhantomData,
         };
-        let mut local_epoch = PeerEpoch::default();
-        local_epoch.observe(&registers, registers.local_peer_id)?;
-        let mut remote_epoch = PeerEpoch::default();
-        remote_epoch.observe(&registers, registers.remote_peer_id)?;
+        let local_epoch_value = registers.observe_epoch(registers.local_peer_id)?;
+        let remote_epoch_value = registers.observe_epoch(registers.remote_peer_id)?;
+        let local_epoch = PeerEpoch::from_epoch(local_epoch_value);
+        let remote_epoch = PeerEpoch::from_epoch(remote_epoch_value);
 
         let requested_features = match &self.profile {
             MessageProfile::LegacyPair => IvshmemFeatures::NONE,
@@ -374,16 +374,30 @@ impl ExclusiveDevice {
         // remote range is consumed through the port's read-only atomic view.
         // Direct payloads are requested only for explicit nonempty multi lanes;
         // the legacy pair retains its original whole-output offsets.
-        let port = unsafe {
-            IvshmemMessagePort::attach_with_features(
-                local_pointer.as_ptr(),
-                local.end - local.start,
-                remote_pointer.as_ptr().cast_const(),
-                remote.end - remote.start,
-                requested_features,
-            )
-        }
-        .context("failed to attach the ivshmem Message V1 port")?;
+        // `attach_lane` re-checks both ranges against the profile lane stride,
+        // so a whole owner output can never be attached as one lane channel.
+        let attached = match &self.profile {
+            MessageProfile::MessageLanes(layout) => unsafe {
+                IvshmemMessagePort::attach_lane(
+                    local_pointer.as_ptr(),
+                    local.end - local.start,
+                    remote_pointer.as_ptr().cast_const(),
+                    remote.end - remote.start,
+                    *layout,
+                    requested_features,
+                )
+            },
+            MessageProfile::LegacyPair => unsafe {
+                IvshmemMessagePort::attach_with_features(
+                    local_pointer.as_ptr(),
+                    local.end - local.start,
+                    remote_pointer.as_ptr().cast_const(),
+                    remote.end - remote.start,
+                    requested_features,
+                )
+            },
+        };
+        let port = attached.context("failed to attach the ivshmem Message V1 port")?;
         let events = match &self.profile {
             MessageProfile::LegacyPair if self.device.bar2_is_write_back() => {
                 SessionEvents::Polling
@@ -399,7 +413,7 @@ impl ExclusiveDevice {
             remote_epoch,
             started: false,
         };
-        let local_incarnation = session.begin_session()?;
+        let local_incarnation = session.begin_session_with_epoch(local_epoch_value)?;
         session.ring_peer()?;
         Ok(PendingEndpoint::new(session, local_incarnation))
     }
@@ -539,14 +553,19 @@ pub struct MessageSession<'a> {
 }
 
 impl<'a> MessageSession<'a> {
-    pub fn begin_session(&mut self) -> Result<std::num::NonZeroU32> {
+    /// Publishes this lane's session with the observed local slot epoch.
+    ///
+    /// The epoch travels in the channel header, so a peer that observes a
+    /// rebuilt slot rejects the session even when the incarnation counter
+    /// restarted from the same value.
+    pub fn begin_session_with_epoch(&mut self, local_epoch: u64) -> Result<std::num::NonZeroU32> {
         if self.started {
             bail!("the ivshmem Message V1 session was already initialized");
         }
         self.started = true;
         // SAFETY: the per-peer lease is held by the enclosing ABI handle and
         // this port was just attached without an existing endpoint.
-        unsafe { self.port.begin_session() }
+        unsafe { self.port.begin_session_with_epoch(local_epoch) }
             .context("failed to publish the ivshmem Message V1 session")
     }
 
@@ -630,34 +649,47 @@ impl Drop for MessageSession<'_> {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct PeerEpoch {
-    baseline: Option<u64>,
+    tracker: Option<PeerEpochTracker>,
 }
 
 impl PeerEpoch {
+    /// Seeds the tracker from the epoch observed when the session began.
+    ///
+    /// Zero means this peer's host epoch has not been published yet, which is
+    /// not a generation and therefore not a baseline.
+    fn from_epoch(epoch: u64) -> Self {
+        Self {
+            tracker: (epoch != 0).then(|| PeerEpochTracker::new(epoch)),
+        }
+    }
+
     fn observe(&mut self, registers: &Registers<'_>, peer_id: u16) -> Result<()> {
         let observed = registers.observe_epoch(peer_id)?;
         // Zero means this peer's host epoch has not been published yet.
         if observed == 0 {
             return Ok(());
         }
-        match self.baseline {
-            Some(expected) if observed != expected => Err(session_lost(format!(
-                "ivshmem peer epoch changed from {expected:#x} to {observed:#x}"
-            ))),
-            Some(_) => Ok(()),
-            None => {
-                self.baseline = Some(observed);
-                Ok(())
-            }
+        let Some(tracker) = self.tracker.as_mut() else {
+            self.tracker = Some(PeerEpochTracker::new(observed));
+            return Ok(());
+        };
+        if tracker.observe(observed) {
+            return Ok(());
         }
+        Err(session_lost(format!(
+            "ivshmem peer epoch changed from {:#x} to {observed:#x}",
+            tracker.initial()
+        )))
     }
 
     fn is_current(&self, registers: &Registers<'_>, peer_id: u16) -> Result<bool> {
         let observed = registers.observe_epoch(peer_id)?;
-        Ok(match self.baseline {
-            Some(expected) => observed == 0 || observed == expected,
+        // `PeerEpochTracker` is `Copy`, so this probe never latches loss; the
+        // next `observe` call reports the change through its own path.
+        Ok(match self.tracker {
+            Some(mut tracker) => observed == 0 || tracker.observe(observed),
             None => true,
         })
     }

@@ -28,6 +28,9 @@ ivshmem link 向另外三个 peer 发布 DATA、接收 DATA、返回 ACK 并收�
 lanes 并选择 Write-Back。每个 owner output 为 `0x18000`，按三个远端 lane
 划分后，每个 lane 为 `0x8000` 字节。
 
+ArceOS 在交换数据前丢弃一个尚未握手的会话，再在同一设备上重新打开该通道。
+随后的 DATA 和 ACK 交换也验证了该通道可重新使用。
+
 ### 1.2 成功判定
 
 测试不依赖启动日志级别。主机逐个接入客户机 console，并要求各端输出包含完整 peer
@@ -51,6 +54,10 @@ checked-in VM 配置中的
 `${workspace}/target/axbuild/images/qemu-aarch64/ivshmem-mix/` 路径后自动拉取并
 校验 bundle，不再执行仓库内 `host_prepare`。
 
+平台归档也在 `arceos/` 中提供 `arceos-ivc-publisher.bin` 和
+`arceos-ivc-subscriber.bin`。验收本地归档时，将其中的 publisher 和
+`guest-builds.toml` 实际为四端用例构建的 publisher 比较校验值。
+
 ### 2.1 操作输入
 
 使用包含 `ivshmem-mix/` 子树的 `qemu-aarch64` release 时，普通 CI 和本地运行都
@@ -64,7 +71,7 @@ cargo xtask axvisor test qemu --arch aarch64 \
 `.github/ci/checks/axvisor.toml` 的合并 qcs 作业
 `test-axvisor-aarch64-qemu-http-ivshmem` 使用一条 `cargo xtask` 调用依次选择
 HTTP control-plane、`ivshmem-mesh` 和 `ivshmem-mix`，不设置
-`pull_request_command` 或专用准备环境。当前公开 tgosimages v0.0.16 的既有
+`pull_request_command` 或专用准备环境。当前公开 tgosimages v0.0.15 的既有
 `qemu-aarch64` 发布没有 `ivshmem-mix/` 子树。发布方把下列六个 payload 放入归档根
 `ivshmem-mix/{linux,starry,zephyr}/` 后，升级已有 `qemu-aarch64` 发布条目；不新增
 其他独立 image 名称。发布前可在 ignored 的 `tmp/axbuild/.image.toml` 中把
@@ -78,7 +85,8 @@ HTTP control-plane、`ivshmem-mesh` 和 `ivshmem-mix`，不设置
 | `ivshmem-mix/starry/starryos.bin`、`ivshmem-mix/starry/initramfs.cpio.gz` | StarryOS peer |
 | `ivshmem-mix/zephyr/zephyr.bin`、`ivshmem-mix/zephyr/zephyr-runtime.dtb` | Zephyr peer |
 
-Zephyr 的固定加载地址是 `0x4000_0000`，入口地址是 `0x4000c4cc`。
+Zephyr 的加载和入口地址由 `configs/peer-1-zephyr.toml` 声明。镜像构建时用 ELF
+入口和首个 `LOAD` 段核对这两项配置。
 
 ### 2.2 Rust 与 StarryOS 客户机
 

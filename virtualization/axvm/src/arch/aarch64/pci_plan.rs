@@ -319,6 +319,8 @@ mod tests {
         its: ItsId,
     }
     struct TestLargeEndpointModel {
+        register_bar_size: u64,
+        msix_bar_size: u64,
         bar2_size: u64,
     }
     struct TestFunction;
@@ -405,8 +407,8 @@ mod tests {
 
     impl DeviceModel for TestLargeEndpointModel {
         fn requirements(&self) -> DeviceManagerResult<DeviceRequirements> {
-            let register = PciMemoryBar::new(PciBarIndex::new(0)?, 0x1000)?;
-            let msix = PciMemoryBar::new(PciBarIndex::new(1)?, 0x4000)?;
+            let register = PciMemoryBar::new(PciBarIndex::new(0)?, self.register_bar_size)?;
+            let msix = PciMemoryBar::new(PciBarIndex::new(1)?, self.msix_bar_size)?;
             let shared = PciMemoryBar::new(PciBarIndex::new(2)?, self.bar2_size)?.prefetchable();
             let function = PciFunctionRequirement::new(
                 host_key(),
@@ -595,13 +597,27 @@ mod tests {
         bar2_size: u64,
         inherited_reserved: &[(usize, usize)],
     ) -> VmDevicePlan {
+        pci_endpoint_plan(0x1000, 0x4000, bar2_size, inherited_reserved)
+    }
+
+    /// Plans one PCI host for an endpoint with the given BAR inventory.
+    fn pci_endpoint_plan(
+        register_bar_size: u64,
+        msix_bar_size: u64,
+        bar2_size: u64,
+        inherited_reserved: &[(usize, usize)],
+    ) -> VmDevicePlan {
         let config = config(true);
         let controller = DeviceNodeId::new("vgic").unwrap();
         let nodes = std::vec![
             DeviceNodeSpec::firmware_only(controller.clone()),
             DeviceNodeSpec::virtual_device(
                 DeviceNodeId::new("large-endpoint").unwrap(),
-                Arc::new(TestLargeEndpointModel { bar2_size }),
+                Arc::new(TestLargeEndpointModel {
+                    register_bar_size,
+                    msix_bar_size,
+                    bar2_size,
+                }),
             ),
         ];
         let pools = super::super::resource_pools::create_auto_mmio_pools().unwrap();
@@ -690,6 +706,160 @@ mod tests {
         runtime.finish(graph.resource_plan()).unwrap();
     }
 
+    /// Shared Orange Pi 5 Plus AxVisor guest profile.
+    const ZEPHYR_BOARD_FRAGMENT: &str = include_str!(concat!(
+        "../../../../../apps/zephyr/ivshmem/samples/common/boards/",
+        "orangepi_5_plus_rk3588_axvisor.dtsi"
+    ));
+    /// QEMU Cortex-A53 test-suit guest overlay.
+    const ZEPHYR_QEMU_OVERLAY: &str = include_str!(concat!(
+        "../../../../../test-suit/axvisor/qemu/aarch64/ivshmem-mix/zephyr/",
+        "qemu_cortex_a53_axvisor.overlay"
+    ));
+    /// Benchmark sample overlay: it widens the shared profile's memory window.
+    const ZEPHYR_BENCHMARK_OVERLAY: &str = include_str!(concat!(
+        "../../../../../apps/zephyr/ivshmem/samples/benchmark/boards/",
+        "orangepi_5_plus_rk3588.overlay"
+    ));
+
+    /// Zephyr guests link their devicetree before AxVisor builds the runtime
+    /// FDT, so their fragments hardcode the guest-visible PCI windows. Both the
+    /// ECAM window and the memory aperture of every fragment must equal what the
+    /// AArch64 auto-MMIO planning hands to the first PCI root of that VM.
+    #[test]
+    fn zephyr_guest_pci_windows_match_the_planned_windows() {
+        let devices = device_plan(true, &[]).unwrap();
+        let (ecam_base, ecam_size, memory_base, memory_size) = planned_pci_windows(devices.graph());
+        // A single 0x1_0000 BAR2 keeps the default 64 MiB aperture.
+        assert_eq!(ecam_base, 0x0b00_0000);
+        assert_eq!(ecam_size, PCI_BUS_ZERO_ECAM_SIZE);
+        assert_eq!(memory_base, 0x0c00_0000);
+        assert_eq!(memory_size, PCI_MEMORY_APERTURE_SIZE);
+
+        // The board fragment declares both windows with two cells per entry.
+        assert_eq!(
+            dts_property_cells(
+                ZEPHYR_BOARD_FRAGMENT,
+                "axvisor_pci_ecam: pci@b000000",
+                "reg"
+            ),
+            [ecam_base, ecam_size]
+        );
+        assert_eq!(
+            dts_property_cells(
+                ZEPHYR_BOARD_FRAGMENT,
+                "axvisor_pci_ecam: pci@b000000",
+                "ranges"
+            ),
+            [0x0200_0000, 0x0, memory_base, memory_base, 0x0, memory_size]
+        );
+        // The QEMU overlay patches the stock node with 64-bit cells.
+        assert_eq!(
+            dts_property_cells(ZEPHYR_QEMU_OVERLAY, "&pcie {", "reg"),
+            [0, ecam_base, 0, ecam_size]
+        );
+        assert_eq!(
+            dts_property_cells(ZEPHYR_QEMU_OVERLAY, "&pcie {", "ranges"),
+            [
+                0x0200_0000,
+                0x0,
+                memory_base,
+                0x0,
+                memory_base,
+                0x0,
+                memory_size
+            ]
+        );
+    }
+
+    /// The Orange Pi 5 Plus benchmark guest describes three message-lane peers
+    /// with a `0x0140_6000` owner output, so its real endpoint exposes a 64 MiB
+    /// BAR2. BAR0 and BAR1 no longer fit beside that BAR2 inside the default
+    /// 64 MiB aperture, so the planner derives a 128 MiB aperture from the
+    /// PCI-only extension window. The benchmark overlay must declare exactly
+    /// that widened window instead of the shared profile's 0x0c00_0000 one.
+    #[test]
+    fn benchmark_topology_widens_the_pci_memory_aperture() {
+        let profile = LinkProfile::new_message_lanes(3, 0, 0x0140_6000).unwrap();
+        assert_eq!(profile.bar2_size(), 0x0400_0000);
+        // The benchmark guest's devicetree owns a machine interrupt provider far
+        // above the aperture; inheriting it as a reserved range must not move
+        // the widened window.
+        let inherited_reserved = [(0xfe60_0000usize, 0x1_0000usize)];
+        let devices = pci_endpoint_plan(
+            REGISTER_PAGE_SIZE,
+            MSIX_BAR_SIZE,
+            profile.bar2_size(),
+            &inherited_reserved,
+        );
+        let graph = devices.graph();
+        let topology = graph.pci_topology(&host_key()).unwrap();
+        let aperture = topology.memory_aperture();
+        assert_eq!(aperture.start, 0x1000_0000);
+        assert_eq!(aperture.end, 0x1800_0000);
+
+        let function = topology
+            .function(&DeviceNodeId::new("large-endpoint").unwrap())
+            .unwrap();
+        let shared = function.bar(PciBarIndex::new(2).unwrap()).unwrap();
+        assert_eq!(shared.address(), aperture.start);
+        assert_eq!(shared.size(), profile.bar2_size());
+
+        let resolved = resolve_plan(&config(true), graph).unwrap().unwrap();
+        let (ecam_base, ecam_size, memory_base, memory_size) = {
+            let firmware = resolved.firmware();
+            (
+                firmware.ecam_base(),
+                firmware.ecam_size(),
+                firmware.memory_base(),
+                firmware.memory_size(),
+            )
+        };
+        assert_eq!(ecam_base, 0x0b00_0000);
+        assert_eq!(ecam_size, PCI_BUS_ZERO_ECAM_SIZE);
+        assert_eq!(memory_base, aperture.start);
+        assert_eq!(memory_size, 0x0800_0000);
+
+        // The benchmark overlay keeps the shared ECAM and overrides only the
+        // memory window of the shared profile.
+        assert_eq!(
+            dts_property_cells(ZEPHYR_BENCHMARK_OVERLAY, "&axvisor_pci_ecam {", "ranges"),
+            [0x0200_0000, 0x0, memory_base, memory_base, 0x0, memory_size]
+        );
+    }
+
+    /// Returns the ECAM and memory-aperture windows planned for the PCI host.
+    fn planned_pci_windows(graph: &ResolvedDeviceGraph) -> (u64, u64, u64, u64) {
+        let resources = graph
+            .resources_for(&DeviceNodeId::new(PCI_HOST_ID).unwrap())
+            .unwrap();
+        let (ecam_base, ecam_size) = resources
+            .mmio(&ResourceSlot::new(ECAM_SLOT).unwrap())
+            .unwrap();
+        let (memory_base, memory_size) = resources
+            .mmio(&ResourceSlot::new(MEMORY_SLOT).unwrap())
+            .unwrap();
+        (ecam_base, ecam_size, memory_base, memory_size)
+    }
+
+    /// Returns the hexadecimal cells of the first `property = <...>` that
+    /// follows `anchor`.
+    fn dts_property_cells(source: &str, anchor: &str, property: &str) -> std::vec::Vec<u64> {
+        let open = format!("{property} = <");
+        let block = &source[source.find(anchor).expect("the anchor exists")..];
+        let cells = &block[block
+            .find(open.as_str())
+            .expect("the block declares the property")..];
+        let cells = &cells[open.len()..];
+        cells[..cells.find('>').expect("the property is closed")]
+            .split_whitespace()
+            .map(|cell| {
+                u64::from_str_radix(cell.trim_start_matches("0x"), 16)
+                    .expect("the fragment uses hexadecimal cells")
+            })
+            .collect()
+    }
+
     #[test]
     fn typed_bar_inventory_sizes_large_pci_apertures_below_four_gib() {
         for (bar2_size, expected_size) in [
@@ -733,9 +903,14 @@ mod tests {
 
         assert_eq!(aperture.start, 0x4000_0000);
         assert_eq!(aperture.end, 0x6000_0000);
+        let reserved_base = inherited_reserved[0].0 as u64;
+        let reserved_end = reserved_base + inherited_reserved[0].1 as u64;
         assert!(
-            aperture.end <= inherited_reserved[0].0
-                || inherited_reserved[0].0 + inherited_reserved[0].1 <= aperture.start
+            aperture.end <= reserved_base || reserved_end <= aperture.start,
+            "the expanded aperture {:#x}..{:#x} must avoid the inherited reserved window \
+             {reserved_base:#x}..{reserved_end:#x}",
+            aperture.start,
+            aperture.end,
         );
         let function = topology
             .function(&DeviceNodeId::new("large-endpoint").unwrap())

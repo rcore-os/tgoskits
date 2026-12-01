@@ -10,7 +10,7 @@ use super::{
     IVSHMEM_SESSION_SEEKING, IvshmemMessageHeaderLayout,
 };
 use crate::{
-    IVC_MESSAGE_HEADER_SIZE, IVC_RING_CAPACITY, IVC_SLOT_FRAGMENT_CAPACITY, IVC_SLOT_SIZE,
+    IVC_MESSAGE_HEADER_SIZE, IVC_SLOT_FRAGMENT_CAPACITY, IVC_SLOT_SIZE, IVSHMEM_RING_CAPACITY,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -24,8 +24,11 @@ pub(super) struct IvshmemHeader {
     pub(super) incarnation: u32,
     pub(super) peer_incarnation: u32,
     pub(super) session_state: u32,
+    pub(super) tx_tail: u32,
+    pub(super) rx_head: u32,
     pub(super) features: u32,
     pub(super) feature_incarnation: u32,
+    pub(super) local_epoch: u64,
 }
 
 impl IvshmemHeader {
@@ -35,7 +38,7 @@ impl IvshmemHeader {
             && self.header_size as usize == IVSHMEM_MESSAGE_HEADER_SIZE
             && self.channel_size as usize == IVSHMEM_MESSAGE_CHANNEL_SIZE
             && self.slot_size as usize == IVC_SLOT_SIZE
-            && self.slot_count as usize == IVC_RING_CAPACITY
+            && self.slot_count as usize == IVSHMEM_RING_CAPACITY
             && matches!(
                 self.session_state,
                 IVSHMEM_SESSION_SEEKING | IVSHMEM_SESSION_ACKNOWLEDGED
@@ -52,6 +55,9 @@ pub(super) struct IvshmemSessionHeader {
     pub(super) incarnation: u32,
     pub(super) peer_incarnation: u32,
     pub(super) session_state: u32,
+    pub(super) tx_tail: u32,
+    pub(super) rx_head: u32,
+    pub(super) local_epoch: u64,
 }
 
 impl IvshmemSessionHeader {
@@ -72,8 +78,24 @@ pub(crate) struct IvshmemLocalChannel<'a> {
 }
 
 // SAFETY: the attach contract keeps the mapping valid for `'a` and assigns one
-// writer. Sender and receiver operations update disjoint cursor/slot fields;
-// release/acquire atomics prevent slot reuse while a consumer holds credit.
+// writer. Concurrent handles are limited to one ring sender, one ring receiver,
+// and the payload session owned by the port, and they touch disjoint words:
+//
+// - the ring sender writes `tx_tail` and the slot selected by the previous
+//   value of `tx_tail`, and reads `rx_head`;
+// - the ring receiver writes `rx_head`, and reads `tx_tail` and the slots in
+//   `rx_head..tx_tail`;
+// - the payload writer writes `payload_offset`, `payload_len`, and
+//   `payload_sequence`, and the payload reader writes `payload_ack_sequence`;
+//   both require `&mut IvshmemMessagePort` and the payload window never
+//   overlaps a slot;
+// - session publication and invalidation write the remaining header words and
+//   both cursors, and the caller contract forbids them while any endpoint from
+//   the same generation is live.
+//
+// Slot reuse is ordered by the Release store of `tx_tail` and the Release store
+// of `rx_head`, so a consumer-held credit keeps its slot out of the producer's
+// reach.
 unsafe impl<'a> Send for IvshmemLocalChannel<'a> {}
 // SAFETY: shared use is limited to atomic accesses on disjoint fields and the
 // sole producer/consumer slot protocol described above.
@@ -122,7 +144,7 @@ impl<'a> IvshmemLocalChannel<'a> {
         )
     }
 
-    pub(super) fn publish_session(self, incarnation: u32, features: u32) {
+    pub(super) fn publish_session(self, incarnation: u32, features: u32, local_epoch: u64) {
         // The owner makes the previous generation unusable before resetting
         // cursors. One Release store of SEEKING publishes every field below.
         self.store(
@@ -157,7 +179,7 @@ impl<'a> IvshmemLocalChannel<'a> {
         );
         self.store(
             offset_of!(IvshmemMessageHeaderLayout, slot_count),
-            IVC_RING_CAPACITY as u32,
+            IVSHMEM_RING_CAPACITY as u32,
             Ordering::Relaxed,
         );
         self.store(
@@ -191,6 +213,19 @@ impl<'a> IvshmemLocalChannel<'a> {
         self.store(
             offset_of!(IvshmemMessageHeaderLayout, feature_incarnation),
             incarnation,
+            Ordering::Relaxed,
+        );
+        // The epoch is the device-level generation of this output section. It is
+        // stored before the final Release publication of `SEEKING`, so the peer
+        // reads the epoch of the incarnation it just observed.
+        self.store(
+            offset_of!(IvshmemMessageHeaderLayout, local_epoch_lo),
+            local_epoch as u32,
+            Ordering::Relaxed,
+        );
+        self.store(
+            offset_of!(IvshmemMessageHeaderLayout, local_epoch_hi),
+            (local_epoch >> 32) as u32,
             Ordering::Relaxed,
         );
         self.store(
@@ -230,6 +265,21 @@ impl<'a> IvshmemLocalChannel<'a> {
         );
     }
 
+    /// Revokes the published session only while it still carries `incarnation`.
+    ///
+    /// This is the `Drop` path of a port: a header that another port already
+    /// advanced or invalidated belongs to that port and must not be touched here.
+    pub(super) fn invalidate_if_current(self, incarnation: u32) {
+        // The owner-only mapping contract allows ordinary atomic updates, and a
+        // concurrent peer restart publishes a different incarnation before it
+        // becomes observable, so a stale match can only revoke our own session.
+        if let Some(header) = self.read_session()
+            && header.incarnation == incarnation
+        {
+            self.invalidate_session();
+        }
+    }
+
     pub(super) fn acknowledge_peer(self, peer_incarnation: u32) {
         self.reset_cursors();
         self.store(
@@ -263,7 +313,7 @@ impl<'a> IvshmemLocalChannel<'a> {
 
     #[cfg(test)]
     pub(super) fn write_slot(self, index: usize, slot: &[u8; IVC_SLOT_SIZE]) {
-        debug_assert!(index < IVC_RING_CAPACITY);
+        debug_assert!(index < IVSHMEM_RING_CAPACITY);
         let slot_offset = IVSHMEM_MESSAGE_HEADER_SIZE + index * IVC_SLOT_SIZE;
         for (word_index, word) in slot.as_chunks::<4>().0.iter().enumerate() {
             self.store_slot_word(slot_offset + word_index * 4, *word);
@@ -276,7 +326,7 @@ impl<'a> IvshmemLocalChannel<'a> {
         header: &[u8; IVC_MESSAGE_HEADER_SIZE],
         fragment: &[u8],
     ) {
-        assert!(index < IVC_RING_CAPACITY);
+        assert!(index < IVSHMEM_RING_CAPACITY);
         assert!(fragment.len() <= IVC_SLOT_FRAGMENT_CAPACITY);
         let slot_offset = IVSHMEM_MESSAGE_HEADER_SIZE + index * IVC_SLOT_SIZE;
 
@@ -293,11 +343,6 @@ impl<'a> IvshmemLocalChannel<'a> {
             let mut word = [0u8; 4];
             word[..remainder.len()].copy_from_slice(remainder);
             self.store_slot_word(fragment_offset + words.len() * 4, word);
-        }
-
-        let zero_start = IVC_MESSAGE_HEADER_SIZE + fragment.len().next_multiple_of(4);
-        for offset in (zero_start..IVC_SLOT_SIZE).step_by(4) {
-            self.store_slot_word(slot_offset + offset, [0; 4]);
         }
     }
 
@@ -387,7 +432,7 @@ impl<'a> IvshmemPeerChannel<'a> {
 
     #[cfg(test)]
     pub(super) fn read_slot(self, index: usize, slot: &mut [u8; IVC_SLOT_SIZE]) {
-        debug_assert!(index < IVC_RING_CAPACITY);
+        debug_assert!(index < IVSHMEM_RING_CAPACITY);
         let slot_offset = IVSHMEM_MESSAGE_HEADER_SIZE + index * IVC_SLOT_SIZE;
         for (word_index, word) in slot.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             *word = self
@@ -397,7 +442,7 @@ impl<'a> IvshmemPeerChannel<'a> {
     }
 
     pub(super) fn read_slot_bytes(self, index: usize, offset: usize, output: &mut [u8]) {
-        assert!(index < IVC_RING_CAPACITY);
+        assert!(index < IVSHMEM_RING_CAPACITY);
         assert!(offset <= IVC_SLOT_SIZE);
         assert!(offset.is_multiple_of(4));
         assert!(output.len() <= IVC_SLOT_SIZE - offset);
@@ -443,11 +488,14 @@ fn read_header_snapshot(
         incarnation: incarnation_before,
         peer_incarnation: load_relaxed(offset_of!(IvshmemMessageHeaderLayout, peer_incarnation)),
         session_state: state_before,
+        tx_tail: load_relaxed(offset_of!(IvshmemMessageHeaderLayout, tx_tail)),
+        rx_head: load_relaxed(offset_of!(IvshmemMessageHeaderLayout, rx_head)),
         features: load_relaxed(offset_of!(IvshmemMessageHeaderLayout, features)),
         feature_incarnation: load_relaxed(offset_of!(
             IvshmemMessageHeaderLayout,
             feature_incarnation
         )),
+        local_epoch: read_local_epoch(&mut load_relaxed),
     };
     let incarnation_after = load_relaxed(offset_of!(IvshmemMessageHeaderLayout, incarnation));
     let state_after = load_state();
@@ -472,6 +520,9 @@ fn read_session_snapshot(
         incarnation: incarnation_before,
         peer_incarnation: load_relaxed(offset_of!(IvshmemMessageHeaderLayout, peer_incarnation)),
         session_state: state_before,
+        tx_tail: load_relaxed(offset_of!(IvshmemMessageHeaderLayout, tx_tail)),
+        rx_head: load_relaxed(offset_of!(IvshmemMessageHeaderLayout, rx_head)),
+        local_epoch: read_local_epoch(&mut load_relaxed),
     };
     let incarnation_after = load_relaxed(offset_of!(IvshmemMessageHeaderLayout, incarnation));
     let state_after = load_state();
@@ -479,4 +530,22 @@ fn read_session_snapshot(
         && incarnation_before == incarnation_after
         && header.incarnation == incarnation_after)
         .then_some(header)
+}
+
+/// Reassembles the epoch words published next to the incarnation.
+///
+/// The two `u32` half-words are separate aligned atomics, so only the enclosing
+/// snapshot's state/incarnation re-check can validate them. A peer that changes
+/// either word also publishes a different session state, which makes the
+/// snapshot fail and the caller retry.
+fn read_local_epoch(mut load_relaxed: impl FnMut(usize) -> u32) -> u64 {
+    let low = u64::from(load_relaxed(offset_of!(
+        IvshmemMessageHeaderLayout,
+        local_epoch_lo
+    )));
+    let high = u64::from(load_relaxed(offset_of!(
+        IvshmemMessageHeaderLayout,
+        local_epoch_hi
+    )));
+    (high << 32) | low
 }

@@ -424,6 +424,7 @@ version = "0.1.0"
 dependencies = [
  "arceos-ivshmem-pci",
  "ax-std",
+ "ivc-demo-protocol",
 ]
 
 [[package]]
@@ -4650,6 +4651,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
+name = "ivc-demo-protocol"
+version = "0.1.0"
+dependencies = [
+ "axivc",
+]
+
+[[package]]
 name = "jiff"
 version = "0.2.38"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5115,10 +5123,9 @@ name = "linux-ivshmem-subscriber"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "arceos-ivc-subscriber",
- "arceos-ivshmem-pci",
  "axivc",
  "cc",
+ "ivc-demo-protocol",
  "libc",
 ]
 
@@ -8659,6 +8666,13 @@ dependencies = [
  "anyhow",
  "axbuild",
  "tokio",
+]
+
+[[package]]
+name = "tgos-ivc-zephyr"
+version = "0.1.0"
+dependencies = [
+ "axivc",
 ]
 
 [[package]]

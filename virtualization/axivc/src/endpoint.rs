@@ -10,8 +10,11 @@
 #[cfg(test)]
 use crate::IVC_SLOT_SIZE;
 use crate::{
-    IVC_MESSAGE_HEADER_SIZE,
-    ivshmem::{IvshmemLocalChannel, IvshmemPeerChannel, IvshmemSlotConsumer, IvshmemSlotProducer},
+    IVC_MESSAGE_HEADER_SIZE, IVC_RING_CAPACITY, IVSHMEM_RING_CAPACITY,
+    ivshmem::{
+        IvshmemLocalChannel, IvshmemPeerChannel, IvshmemSessionGuard, IvshmemSlotConsumer,
+        IvshmemSlotProducer,
+    },
     message::{IvcMessageError, IvcMessageReceiver, IvcMessageSender},
     ring::{IvcRing, IvcSlotError},
 };
@@ -38,19 +41,27 @@ impl<'a> IvcEndpoints<'a> {
         peer: IvshmemPeerChannel<'a>,
         local_incarnation: u32,
         peer_incarnation: u32,
+        local_epoch: u64,
+        peer_epoch: u64,
     ) -> Self {
         Self {
-            sender: IvcMessageSender::new(IvcSlotProducer::new_ivshmem(
+            sender: IvcMessageSender::new(IvcSlotProducer::new_ivshmem(IvshmemSessionGuard::new(
                 local,
                 peer,
                 local_incarnation,
                 peer_incarnation,
-            )),
+                local_epoch,
+                peer_epoch,
+            ))),
             receiver: IvcMessageReceiver::new(IvcSlotConsumer::new_ivshmem(
-                local,
-                peer,
-                local_incarnation,
-                peer_incarnation,
+                IvshmemSessionGuard::new(
+                    local,
+                    peer,
+                    local_incarnation,
+                    peer_incarnation,
+                    local_epoch,
+                    peer_epoch,
+                ),
             )),
         }
     }
@@ -72,26 +83,33 @@ impl<'a> IvcSlotProducer<'a> {
         }
     }
 
-    pub(crate) const fn new_ivshmem(
-        local: IvshmemLocalChannel<'a>,
-        peer: IvshmemPeerChannel<'a>,
-        local_incarnation: u32,
-        peer_incarnation: u32,
-    ) -> Self {
+    pub(crate) const fn new_ivshmem(session: IvshmemSessionGuard<'a>) -> Self {
         Self {
-            backend: SlotProducerBackend::Ivshmem(IvshmemSlotProducer::new(
-                local,
-                peer,
-                local_incarnation,
-                peer_incarnation,
-            )),
+            backend: SlotProducerBackend::Ivshmem(IvshmemSlotProducer::new(session)),
         }
     }
 
-    pub(crate) fn available_slots(&self) -> usize {
+    /// Returns the free slot count or the reason this endpoint cannot publish.
+    pub(crate) fn available_slots(&self) -> Result<usize, IvcSlotError> {
         match &self.backend {
-            SlotProducerBackend::Ring(ring) => ring.available_slots(),
+            SlotProducerBackend::Ring(ring) => Ok(ring.available_slots()),
             SlotProducerBackend::Ivshmem(producer) => producer.available_slots(),
+        }
+    }
+
+    /// Reports whether this endpoint can still publish slots.
+    pub(crate) fn check_health(&self) -> Result<(), IvcSlotError> {
+        match &self.backend {
+            SlotProducerBackend::Ring(_) => Ok(()),
+            SlotProducerBackend::Ivshmem(producer) => producer.check_health(),
+        }
+    }
+
+    /// Returns the number of slots one ring holds for this backend.
+    pub(crate) fn capacity(&self) -> usize {
+        match &self.backend {
+            SlotProducerBackend::Ring(_) => IVC_RING_CAPACITY,
+            SlotProducerBackend::Ivshmem(_) => IVSHMEM_RING_CAPACITY,
         }
     }
 
@@ -126,19 +144,25 @@ impl<'a> IvcSlotConsumer<'a> {
         }
     }
 
-    pub(crate) const fn new_ivshmem(
-        local: IvshmemLocalChannel<'a>,
-        peer: IvshmemPeerChannel<'a>,
-        local_incarnation: u32,
-        peer_incarnation: u32,
-    ) -> Self {
+    pub(crate) const fn new_ivshmem(session: IvshmemSessionGuard<'a>) -> Self {
         Self {
-            backend: SlotConsumerBackend::Ivshmem(IvshmemSlotConsumer::new(
-                local,
-                peer,
-                local_incarnation,
-                peer_incarnation,
-            )),
+            backend: SlotConsumerBackend::Ivshmem(IvshmemSlotConsumer::new(session)),
+        }
+    }
+
+    /// Returns the number of slots one ring holds for this backend.
+    pub(crate) fn capacity(&self) -> usize {
+        match &self.backend {
+            SlotConsumerBackend::Ring(_) => IVC_RING_CAPACITY,
+            SlotConsumerBackend::Ivshmem(_) => IVSHMEM_RING_CAPACITY,
+        }
+    }
+
+    /// Reports whether this endpoint can still accept queued slots.
+    pub(crate) fn check_health(&self) -> Result<(), IvcSlotError> {
+        match &self.backend {
+            SlotConsumerBackend::Ring(_) => Ok(()),
+            SlotConsumerBackend::Ivshmem(consumer) => consumer.check_health(),
         }
     }
 
@@ -160,9 +184,9 @@ impl<'a> IvcSlotConsumer<'a> {
         self.try_peek_header_at(0, output)
     }
 
-    pub(crate) fn has_pending_slots(&self) -> bool {
+    pub(crate) fn has_pending_slots(&self) -> Result<bool, IvcSlotError> {
         match &self.backend {
-            SlotConsumerBackend::Ring(ring) => ring.has_pending_slots(),
+            SlotConsumerBackend::Ring(ring) => Ok(ring.has_pending_slots()),
             SlotConsumerBackend::Ivshmem(consumer) => consumer.has_pending_slots(),
         }
     }

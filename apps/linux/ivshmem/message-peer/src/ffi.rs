@@ -9,10 +9,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow};
-use arceos_ivshmem_pci::MessageRecordEndpoint;
 use axivc::{
     IVC_SLOT_FRAGMENT_CAPACITY, IvcMessageError, IvshmemLaneError, IvshmemMessageError,
-    IvshmemPayloadDescriptor, IvshmemPayloadError,
+    IvshmemPayloadDescriptor, IvshmemPayloadError, MessageRecordEndpoint,
 };
 
 use crate::{

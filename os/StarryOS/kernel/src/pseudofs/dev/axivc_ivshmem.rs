@@ -6,10 +6,15 @@
 //! boundary for the legacy manager path: malformed, duplicate or unavailable
 //! attachments never fall back to HVC.
 //!
-//! Multi-peer profiles expose one `/dev/axivc-peerN` node per logical peer.
-//! Every open node owns one lane in the local output and maps the reciprocal
-//! lane from its target's output read-only. All nodes share one BAR mapping,
-//! state table, and MSI-X handler.
+//! Multi-peer profiles expose one `/dev/axivc-peerN` node for every remote peer
+//! the probed link actually supports, and no peer node otherwise. Every open
+//! node owns one lane in the local output and maps the reciprocal lane from its
+//! target's output read-only. All nodes share one BAR mapping, state table, and
+//! MSI-X handler.
+//!
+//! The MSI-X handler collects BAR0 `EVENT_STATUS` with the write-1-to-clear
+//! doorbell source bitmap, so the deferred service advances only the lanes whose
+//! peers rang instead of rescanning every lane.
 //!
 //! The ivshmem backend rejects cache-maintenance ioctls with `ENOTTY`.
 //! Userspace may map only the payload area after the page-aligned Message V1
@@ -22,7 +27,10 @@ use alloc::sync::Arc;
 use core::{mem::size_of, ops::Range, sync::atomic};
 
 #[cfg(feature = "axivc-ivshmem")]
-use ax_driver::pci::ivshmem::{IvshmemBar2Policy, IvshmemPciEndpoint, take_single_endpoint};
+use ax_driver::pci::ivshmem::{
+    DOORBELL_SOURCE_BITMAP_OFFSET, DOORBELL_SOURCE_BITMAP_WORDS, EVENT_STATUS_DOORBELL,
+    EVENT_STATUS_PEER_EPOCH, IvshmemBar2Policy, IvshmemPciEndpoint, take_single_endpoint,
+};
 #[cfg(feature = "axivc-ivshmem")]
 use ax_hal::mem::PhysAddr;
 #[cfg(feature = "axivc-ivshmem")]
@@ -30,9 +38,9 @@ use axfs_ng_vfs::{VfsError, VfsResult};
 #[cfg(feature = "axivc-ivshmem")]
 use axivc::{
     IVC_SLOT_FRAGMENT_CAPACITY, IVSHMEM_LANE_MAX_PEERS, IVSHMEM_LANE_PAYLOAD_OFFSET,
-    IVSHMEM_PCI_FEATURE_MESSAGE_LANES, IvcMessageError, IvcMessageReceiver, IvcMessageSender,
-    IvshmemFeatures, IvshmemLaneLayout, IvshmemMessagePort, IvshmemPayloadDescriptor,
-    IvshmemPayloadError, IvshmemSessionState,
+    IVSHMEM_MESSAGE_CHANNEL_SIZE, IVSHMEM_PCI_FEATURE_MESSAGE_LANES, IvcMessageError,
+    IvcMessageReceiver, IvcMessageSender, IvshmemFeatures, IvshmemLaneLayout, IvshmemMessagePort,
+    IvshmemPayloadDescriptor, IvshmemPayloadError, IvshmemSessionState, PeerEpochTracker,
 };
 #[cfg(feature = "axivc-ivshmem")]
 use axpoll::IoEvents;
@@ -51,15 +59,14 @@ const PAGE_SIZE: usize = 0x1000;
 #[cfg(feature = "axivc-ivshmem")]
 const STATE_TABLE_SIZE: usize = PAGE_SIZE;
 #[cfg(feature = "axivc-ivshmem")]
-const MESSAGE_REGION_SIZE: usize = 0x2100;
-#[cfg(feature = "axivc-ivshmem")]
 const PAYLOAD_OFFSET: usize = IVSHMEM_LANE_PAYLOAD_OFFSET;
 /// Read-only peer-payload selector returned by `IVC_PAYLOAD_INFO`; it is an
 /// mmap namespace value, not an address inside BAR2.
 #[cfg(feature = "axivc-ivshmem")]
 pub(super) const PAYLOAD_PEER_MMAP_OFFSET: u64 = 0x1000_0000;
+// The Message V1 channel of a lane and its payload window are separate pages.
 #[cfg(feature = "axivc-ivshmem")]
-const _: () = assert!(MESSAGE_REGION_SIZE <= PAYLOAD_OFFSET);
+const _: () = assert!(IVSHMEM_MESSAGE_CHANNEL_SIZE <= PAYLOAD_OFFSET);
 #[cfg(feature = "axivc-ivshmem")]
 const MIN_SHARED_SIZE: usize = 0x1_0000;
 #[cfg(feature = "axivc-ivshmem")]
@@ -85,7 +92,7 @@ const OUTPUT_SIZE_OFFSET: usize = 0x1c;
 #[cfg(feature = "axivc-ivshmem")]
 const NOTIFICATIONS_ENABLE: u32 = 1;
 #[cfg(feature = "axivc-ivshmem")]
-const EVENT_VECTOR_0: u32 = 1;
+const EVENT_STATUS_IMPLEMENTED: u32 = EVENT_STATUS_DOORBELL | EVENT_STATUS_PEER_EPOCH;
 
 /// Legacy manager transport selected from the kernel command line.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -182,6 +189,64 @@ enum MappedRegionKind {
     Shared(IvshmemBar2Policy),
 }
 
+/// BAR0 events collected by one write-1-to-clear read pass.
+///
+/// `status` keeps the observed `EVENT_STATUS` bits and `sources` holds the
+/// four doorbell source words, so a consumer can tell which peers rang without
+/// inspecting every lane. A nonzero status with an empty bitmap means a doorbell
+/// arrived without an attributable source and must be treated as "every peer
+/// may have news".
+#[cfg(feature = "axivc-ivshmem")]
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+pub(super) struct IvshmemEvents {
+    status: u32,
+    sources: [u32; DOORBELL_SOURCE_BITMAP_WORDS],
+}
+
+#[cfg(feature = "axivc-ivshmem")]
+impl IvshmemEvents {
+    /// Builds one snapshot from observed status bits and source words.
+    pub(super) const fn new(status: u32, sources: [u32; DOORBELL_SOURCE_BITMAP_WORDS]) -> Self {
+        Self { status, sources }
+    }
+
+    /// Returns whether this snapshot reported any event.
+    pub(super) const fn is_empty(self) -> bool {
+        self.status == 0
+    }
+
+    /// Returns the observed `EVENT_STATUS` bits for accumulation.
+    pub(super) const fn status_bits(self) -> u32 {
+        self.status
+    }
+
+    /// Returns whether a peer published a different slot epoch.
+    pub(super) const fn peer_epoch(self) -> bool {
+        self.status & EVENT_STATUS_PEER_EPOCH != 0
+    }
+
+    /// Returns the observed doorbell source words.
+    pub(super) const fn source_words(self) -> [u32; DOORBELL_SOURCE_BITMAP_WORDS] {
+        self.sources
+    }
+
+    /// Returns whether any source peer is named by the bitmap.
+    pub(super) fn has_sources(self) -> bool {
+        self.sources.iter().any(|word| *word != 0)
+    }
+
+    /// Returns whether `peer` is named as a doorbell source.
+    pub(super) fn names(self, peer: u32) -> bool {
+        let Ok(peer) = usize::try_from(peer) else {
+            return false;
+        };
+        let Some(word) = self.sources.get(peer / 32) else {
+            return false;
+        };
+        word & (1u32 << (peer % 32)) != 0
+    }
+}
+
 #[cfg(feature = "axivc-ivshmem")]
 impl MappedRegion {
     fn device(range: Range<usize>) -> VfsResult<Self> {
@@ -264,12 +329,37 @@ impl MappedRegion {
         Ok(u64::from_le(value))
     }
 
-    fn take_events(&self) -> VfsResult<u32> {
-        let pending = self.read_u32(EVENT_STATUS_OFFSET)? & EVENT_VECTOR_0;
-        if pending != 0 {
-            self.write_u32(EVENT_STATUS_OFFSET, pending)?;
+    /// Collects and acknowledges the pending BAR0 events.
+    ///
+    /// Only the implemented status bits are read and written back, so a device
+    /// that publishes more events later neither confuses this client nor loses
+    /// them. The status word is acknowledged before the source words are read: a
+    /// doorbell that arrives after that write re-asserts `EVENT_STATUS`, so its
+    /// source can never be cleared by this snapshot without a pending event that
+    /// reports it. When a doorbell was reported, the four write-1-to-clear source
+    /// words name the peers that rang.
+    fn take_events(&self) -> VfsResult<IvshmemEvents> {
+        let status = self.read_u32(EVENT_STATUS_OFFSET)? & EVENT_STATUS_IMPLEMENTED;
+        if status == 0 {
+            return Ok(IvshmemEvents::default());
         }
-        Ok(pending)
+
+        self.write_u32(EVENT_STATUS_OFFSET, status)?;
+        let mut sources = [0u32; DOORBELL_SOURCE_BITMAP_WORDS];
+        if status & EVENT_STATUS_DOORBELL != 0 {
+            for (index, word) in sources.iter_mut().enumerate() {
+                *word = self.read_u32(DOORBELL_SOURCE_BITMAP_OFFSET + index * size_of::<u32>())?;
+            }
+            for (index, word) in sources.iter().copied().enumerate() {
+                if word != 0 {
+                    self.write_u32(
+                        DOORBELL_SOURCE_BITMAP_OFFSET + index * size_of::<u32>(),
+                        word,
+                    )?;
+                }
+            }
+        }
+        Ok(IvshmemEvents::new(status, sources))
     }
 
     fn enable_notifications(&self) -> VfsResult<()> {
@@ -320,7 +410,7 @@ pub(super) struct IvshmemIrqRegisters(MappedRegion);
 
 #[cfg(feature = "axivc-ivshmem")]
 impl IvshmemIrqRegisters {
-    pub(super) fn take_events(self) -> VfsResult<u32> {
+    pub(super) fn take_events(self) -> VfsResult<IvshmemEvents> {
         self.0.take_events()
     }
 }
@@ -545,6 +635,15 @@ impl IvshmemAttachment {
         self.target_epoch(self.peer_id ^ 1)
     }
 
+    /// Returns the epoch this endpoint's own output slot publishes.
+    ///
+    /// The device bumps this value whenever the slot is reset or rebuilt, so
+    /// publishing it in the local message header lets every peer reject a slot
+    /// that restarted its incarnation counter.
+    pub(super) fn local_epoch(&self) -> VfsResult<Option<u64>> {
+        self.target_epoch(self.peer_id)
+    }
+
     pub(super) fn target_epoch(&self, target: u32) -> VfsResult<Option<u64>> {
         if target >= self.max_peers {
             return Err(VfsError::InvalidInput);
@@ -570,20 +669,24 @@ impl IvshmemAttachment {
             return Err(VfsError::InvalidInput);
         }
         let local_peer = self.peer_id;
-        let (local_lane, peer_lane) = if self.is_multi_peer() {
-            let layout = IvshmemLaneLayout::new(self.max_peers, self.output_size)
-                .map_err(|_| VfsError::InvalidInput)?;
-            (
-                layout
-                    .lane_range(local_peer, target)
-                    .map_err(|_| VfsError::InvalidInput)?,
-                layout
-                    .lane_range(target, local_peer)
+        let layout = if self.is_multi_peer() {
+            Some(
+                IvshmemLaneLayout::new(self.max_peers, self.output_size)
                     .map_err(|_| VfsError::InvalidInput)?,
             )
         } else {
-            (0..self.output_size, 0..self.output_size)
+            None
         };
+        let lane_of = |owner: u32, lane_target: u32| -> VfsResult<Range<usize>> {
+            match layout {
+                Some(layout) => layout
+                    .lane_range(owner, lane_target)
+                    .map_err(|_| VfsError::InvalidInput),
+                None => Ok(0..self.output_size),
+            }
+        };
+        let local_lane = lane_of(local_peer, target)?;
+        let peer_lane = lane_of(target, local_peer)?;
         let local = self
             .output_address(local_peer)?
             .checked_add(local_lane.start)
@@ -600,21 +703,33 @@ impl IvshmemAttachment {
         } else {
             IvshmemFeatures::NONE
         };
-        // SAFETY: both page-aligned output ranges were checked against the
-        // live BAR2 mapping selected by the transport capability, local
-        // protocol ownership is serialized by the session mutex, and the peer
-        // range is passed read-only. The kernel mapping is never unmapped while
-        // the registry exists, satisfying the port's lifetime requirement.
-        unsafe {
-            IvshmemMessagePort::attach_with_features(
-                local as *mut u8,
-                local_lane.len(),
-                peer as *const u8,
-                peer_lane.len(),
-                requested_features,
-            )
-        }
-        .map_err(|error| {
+        // SAFETY: both page-aligned lane ranges were checked against the live
+        // BAR2 mapping selected by the transport capability, local protocol
+        // ownership is serialized by the session mutex, and the peer range is
+        // passed read-only. A lane profile also hands its own layout to
+        // `attach_lane`, which rejects any range that is not exactly one lane.
+        // The kernel mapping is never unmapped while the registry exists,
+        // satisfying the port's lifetime requirement.
+        let port = unsafe {
+            match layout {
+                Some(layout) => IvshmemMessagePort::attach_lane(
+                    local as *mut u8,
+                    local_lane.len(),
+                    peer as *const u8,
+                    peer_lane.len(),
+                    layout,
+                    requested_features,
+                ),
+                None => IvshmemMessagePort::attach_with_features(
+                    local as *mut u8,
+                    local_lane.len(),
+                    peer as *const u8,
+                    peer_lane.len(),
+                    requested_features,
+                ),
+            }
+        };
+        port.map_err(|error| {
             warn!("axivc: failed to attach ivshmem Message V1 port: {error:?}");
             VfsError::InvalidInput
         })
@@ -670,7 +785,8 @@ struct ReadOutcome {
 pub(super) struct IvshmemChannelState {
     attachment: Arc<IvshmemAttachment>,
     target_peer: u32,
-    peer_epoch: Option<u64>,
+    peer_epoch: Option<PeerEpochTracker>,
+    peer_incarnation: Option<PeerEpochTracker>,
     port: Option<IvshmemMessagePort<'static>>,
     endpoints: Option<(IvcMessageSender<'static>, IvcMessageReceiver<'static>)>,
     previous_session: Option<IvshmemSessionState>,
@@ -690,18 +806,22 @@ impl IvshmemChannelState {
         target_peer: u32,
         peer_epoch: Option<u64>,
     ) -> VfsResult<Self> {
+        // Publish this endpoint's own slot epoch so a peer can tell a rebuilt
+        // local slot from a restarted incarnation counter.
+        let local_epoch = attachment.local_epoch()?.unwrap_or(0);
         let mut port = attachment.open_port(target_peer)?;
         // SAFETY: the session mutex makes this the sole initializer of the
         // local output section for this generation, and no old endpoint from
         // this role remains live.
-        unsafe { port.begin_session() }.map_err(|error| {
+        unsafe { port.begin_session_with_epoch(local_epoch) }.map_err(|error| {
             warn!("axivc: failed to begin ivshmem session: {error:?}");
             VfsError::Io
         })?;
         let mut state = Self {
             attachment,
             target_peer,
-            peer_epoch,
+            peer_epoch: peer_epoch.map(PeerEpochTracker::new),
+            peer_incarnation: None,
             port: Some(port),
             endpoints: None,
             previous_session: None,
@@ -854,29 +974,31 @@ impl IvshmemChannelState {
         if self.failed {
             return false;
         }
-        match (
-            self.peer_epoch,
-            self.attachment.target_epoch(self.target_peer),
-        ) {
-            (_, Err(error)) => {
+        let current = match self.attachment.target_epoch(self.target_peer) {
+            Ok(current) => current,
+            Err(error) => {
                 warn!("axivc: ivshmem peer epoch became unavailable: {error:?}");
                 self.failed = true;
-                false
+                return false;
             }
-            (None, Ok(epoch)) => {
-                self.peer_epoch = epoch;
-                true
-            }
-            (Some(expected), Ok(epoch)) if Some(expected) == epoch => true,
-            (Some(expected), Ok(epoch)) => {
-                warn!(
-                    "axivc: ivshmem peer epoch changed from {expected:#x} to {epoch:?}; ending \
-                     session"
-                );
-                self.failed = true;
-                false
-            }
+        };
+        let Some(mut tracker) = self.peer_epoch else {
+            // The slot published no epoch when this session started. Adopt the
+            // first epoch the device reports and keep it for this session.
+            self.peer_epoch = current.map(PeerEpochTracker::new);
+            return true;
+        };
+        if current.is_some_and(|epoch| tracker.observe(epoch)) {
+            self.peer_epoch = Some(tracker);
+            return true;
         }
+        warn!(
+            "axivc: ivshmem peer epoch left {:#x} for {current:?}; ending session",
+            tracker.initial()
+        );
+        self.peer_epoch = Some(tracker);
+        self.failed = true;
+        false
     }
 
     pub(super) fn write(&mut self, input: &[u8]) -> VfsResult<(usize, IoEvents)> {
@@ -1109,7 +1231,17 @@ impl IvshmemChannelState {
         if self.endpoints.is_some() {
             let state = match port.session_state() {
                 Ok(state @ IvshmemSessionState::Ready { .. }) => state,
-                Ok(_) => {
+                Ok(state @ IvshmemSessionState::SessionLost { .. }) => {
+                    warn!("axivc: ivshmem session lost {state:?}; ending session");
+                    self.failed = true;
+                    return IvshmemAdvance {
+                        ready: false,
+                        lost: true,
+                        progressed: false,
+                    };
+                }
+                Ok(other) => {
+                    warn!("axivc: ivshmem session is no longer ready: {other:?}");
                     self.failed = true;
                     return IvshmemAdvance {
                         ready: false,
@@ -1146,9 +1278,13 @@ impl IvshmemChannelState {
         }
 
         let next = port.poll_handshake();
-        if let Ok(next_state) = next
-            && peer_session_regressed(self.previous_session, next_state)
-        {
+        let next_peer = next
+            .as_ref()
+            .ok()
+            .copied()
+            .and_then(handshake_peer_incarnation);
+        if !observe_peer_incarnation(&mut self.peer_incarnation, next_peer) {
+            warn!("axivc: ivshmem peer started a different session; ending session");
             self.failed = true;
             return IvshmemAdvance {
                 ready: false,
@@ -1191,6 +1327,15 @@ impl IvshmemChannelState {
                     progressed,
                 }
             }
+            Ok(IvshmemSessionState::WaitingForPeer { .. }) if self.peer_incarnation.is_some() => {
+                warn!("axivc: ivshmem peer withdrew its published incarnation; ending session");
+                self.failed = true;
+                IvshmemAdvance {
+                    ready: false,
+                    lost: true,
+                    progressed: false,
+                }
+            }
             Ok(
                 state @ (IvshmemSessionState::WaitingForPeer { .. }
                 | IvshmemSessionState::WaitingForPeerAcknowledgement { .. }),
@@ -1212,7 +1357,17 @@ impl IvshmemChannelState {
                     progressed,
                 }
             }
-            Ok(_) => {
+            Ok(state @ IvshmemSessionState::SessionLost { .. }) => {
+                warn!("axivc: ivshmem session lost {state:?}; ending session");
+                self.failed = true;
+                IvshmemAdvance {
+                    ready: false,
+                    lost: true,
+                    progressed: false,
+                }
+            }
+            Ok(other) => {
+                warn!("axivc: ivshmem handshake entered {other:?}; ending session");
                 self.failed = true;
                 IvshmemAdvance {
                     ready: false,
@@ -1259,24 +1414,38 @@ fn payload_error(error: IvshmemPayloadError) -> IoFailure {
     }
 }
 
+/// Returns the peer incarnation carried by a handshake state, if any.
 #[cfg(feature = "axivc-ivshmem")]
-fn peer_session_regressed(
-    previous: Option<IvshmemSessionState>,
-    next: IvshmemSessionState,
-) -> bool {
-    let Some(previous) = previous else {
-        return false;
-    };
-    let IvshmemSessionState::WaitingForPeerAcknowledgement {
-        peer: previous_peer,
-        ..
-    } = previous
-    else {
-        return false;
-    };
-    match next {
-        IvshmemSessionState::WaitingForPeer { .. } => true,
-        IvshmemSessionState::WaitingForPeerAcknowledgement { peer, .. } => peer != previous_peer,
-        _ => false,
+const fn handshake_peer_incarnation(state: IvshmemSessionState) -> Option<u32> {
+    match state {
+        IvshmemSessionState::Ready { peer, .. }
+        | IvshmemSessionState::WaitingForPeerAcknowledgement { peer, .. } => Some(peer.get()),
+        IvshmemSessionState::NotStarted
+        | IvshmemSessionState::WaitingForPeer { .. }
+        | IvshmemSessionState::LocalChanged { .. }
+        | IvshmemSessionState::PeerChanged { .. }
+        | IvshmemSessionState::PeerAcknowledgementLost { .. }
+        | IvshmemSessionState::SessionLost { .. } => None,
     }
+}
+
+/// Records the peer incarnation of this session and reports whether it still
+/// describes the same peer session.
+///
+/// The first incarnation seen is recorded; a later observation of a different
+/// one means the peer restarted and published a new session, so the cached
+/// endpoints must not be reused. The tracker latches the loss, so later
+/// observations cannot resurrect the stale session.
+#[cfg(feature = "axivc-ivshmem")]
+fn observe_peer_incarnation(slot: &mut Option<PeerEpochTracker>, observed: Option<u32>) -> bool {
+    let Some(observed) = observed else {
+        return true;
+    };
+    let Some(mut tracker) = *slot else {
+        *slot = Some(PeerEpochTracker::new(u64::from(observed)));
+        return true;
+    };
+    let matched = tracker.observe(u64::from(observed));
+    *slot = Some(tracker);
+    matched
 }

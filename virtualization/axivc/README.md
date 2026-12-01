@@ -47,11 +47,12 @@ runtime service.
 # ivshmem Output Regions
 
 Each ivshmem peer supplies its own writable output section and maps the peer's
-output section read-only. The first 8448 bytes of each section use the Message
-V1 slot size and capacity: a 256-byte atomic header followed by 32
-256-byte-aligned slots. The owner writes its TX tail, RX head, and slots in its
-own section; reads of the peer section are restricted to its corresponding
-atomic fields and slots.
+output section read-only. The first 8192 bytes of each section form the message
+channel: a 256-byte atomic header followed by 31 256-byte-aligned slots. That
+channel fills exactly two 4 KiB pages with no internal hole, so a page-multiple
+lane stride never leaves a gap between the channel and its payload window. The
+owner writes its TX tail, RX head, and slots in its own section; reads of the
+peer section are restricted to its corresponding atomic fields and slots.
 
 ```rust
 # use axivc::{IvshmemMessageError, IvshmemMessagePort};
@@ -72,13 +73,18 @@ unsafe fn connect<'a>(
 ```
 
 `begin_session` publishes a nonzero incarnation, incrementing the persisted
-value and refusing wrap to zero. Each side acknowledges a stable peer
-incarnation before `try_connect` returns Message V1 endpoints. Endpoints check
-both incarnations and reciprocal acknowledgements before every producer or
-consumer operation; a restarted peer therefore yields
-`IvcMessageError::SessionLost` instead of reusing old cursors or slots. PCI
-discovery, BAR mapping, doorbells, State transitions, and non-coherent cache
-maintenance remain device/OS responsibilities.
+value and refusing wrap to zero. `begin_session_with_epoch` also publishes the
+device-level slot epoch, so a rebuilt peer that restarts its incarnation counter
+at one is still recognised as a different session. Each side acknowledges a
+stable `(incarnation, peer epoch)` before `try_connect` returns Message V1
+endpoints. Every producer or consumer operation then checks both incarnations,
+both reciprocal acknowledgements, both published epochs, and the two ring cursor
+windows; a restarted or corrupted peer therefore yields
+`IvcMessageError::SessionLost` or `IvcMessageError::CursorOutOfRange` instead of
+reusing old cursors or slots, and never a silently empty ring. `Drop` invalidates
+a session that the port still owns. PCI discovery, BAR mapping, doorbells,
+State transitions, and non-coherent cache maintenance remain device/OS
+responsibilities.
 
 # Message V1
 
@@ -123,7 +129,7 @@ fn send_step(
 
 `try_write` returns zero progress when the ring is full and preserves sender
 state for a later retry. A message can therefore exceed both one slot and all
-32 in-flight slots.
+in-flight slots of its ring (32 for an HVC ring, 31 for an ivshmem lane).
 
 A receiver may inspect untrusted metadata without consuming `FIRST`:
 
@@ -187,11 +193,25 @@ consumers on `UnsafeCell` slot bytes.
 - Message V1 does not interleave messages, retransmit, reorder, or allocate.
 - Peers must use the same region layout and slot parameters; matching region
   versions alone does not guarantee compatibility.
-- ivshmem message layout version 1 supports one SPSC lane per peer output pair.
-  Its read-only peer view requires 32-bit atomics and the documented
-  read-only-memory guarantee for small Relaxed atomic loads; Acquire loads use
-  a Relaxed load followed by an Acquire fence. PCI BARs, doorbells, MSI-X,
-  mapping, and State lifecycle are outside this protocol revision.
+- ivshmem message layout version 2 supports one SPSC lane per peer output pair.
+  A lane channel is 8192 bytes (`IVSHMEM_MESSAGE_CHANNEL_SIZE`) with
+  `IVSHMEM_RING_CAPACITY` = 31 slots, and every lane reserves its payload window
+  at byte 8192 (`IVSHMEM_LANE_PAYLOAD_OFFSET`). A 16 KiB lane stride therefore
+  offers an 8 KiB payload window.
+- `IvshmemMessagePort::attach_lane` is the guarded entry point for multi-peer
+  profiles: it rejects any range that is not exactly `IvshmemLaneLayout::lane_stride`
+  bytes, so a whole owner output cannot be attached as one lane.
+- Direct payloads are accessed only through bounded safe methods
+  (`IvshmemPayloadWriter::write_bytes`, `fill_bytes`, `IvshmemPayloadView::read_bytes`).
+  No API hands out `&[u8]` or `&mut [u8]` over peer-visible memory; `as_ptr` and
+  `as_mut_ptr` stay `unsafe` for zero-copy C callers. The raw read-only peer view
+  requires 32-bit atomics and the documented read-only-memory guarantee for
+  small Relaxed atomic loads; Acquire loads use a Relaxed load followed by an
+  Acquire fence. PCI BARs, doorbells, MSI-X, mapping, and State lifecycle are
+  outside this protocol revision.
+- `PeerEpochTracker`, `MessageRecordEndpoint`, and `RecordProgress` are exported
+  so every guest adapter shares one epoch tracker and one record-streaming trait
+  instead of importing another application crate.
 
 # Development
 

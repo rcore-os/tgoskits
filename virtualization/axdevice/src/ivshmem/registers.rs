@@ -1,11 +1,13 @@
 //! BAR0 register page state of one ivshmem endpoint.
 //!
 //! The offsets follow the Jailhouse v2 base order and freeze one AxVisor
-//! extension: `Event Status` lets the polling path and the later MSI-X
-//! backend confirm where an event came from, while the adjacent Common Size
-//! and Output Size registers publish the frozen BAR2 geometry in bytes. All
-//! registers accept only aligned 32-bit accesses; unknown offsets read as zero
-//! and ignore writes.
+//! extension: `Event Status` separates a data doorbell from a peer lifecycle
+//! epoch change, and the four `Doorbell Source Bitmap` words name up to 128
+//! distinct senders so a polling endpoint can drain per-source work without
+//! re-reading the whole state page. The adjacent Common Size and Output Size
+//! registers publish the frozen BAR2 geometry in bytes. All registers accept
+//! only aligned 32-bit accesses; unknown offsets read as zero and ignore
+//! writes.
 
 use super::{
     error::IvshmemError,
@@ -37,6 +39,24 @@ pub const COMMON_SIZE_OFFSET: u64 = 0x18;
 /// Offset of the read-only per-peer output-section size register in bytes.
 pub const OUTPUT_SIZE_OFFSET: u64 = 0x1c;
 
+/// First read-only doorbell-source bitmap word.
+///
+/// Four adjacent write-one-to-clear words cover the 128 peer identities of the
+/// largest supported profile: bit `source % 32` of word `source / 32` records
+/// that `source` rang this endpoint's doorbell at least once since the guest
+/// last cleared it.
+pub const DOORBELL_SOURCE_BITMAP_OFFSET: u64 = 0x40;
+/// Number of 32-bit words in the doorbell-source bitmap (128 sources).
+pub const DOORBELL_SOURCE_BITMAP_WORDS: usize = 4;
+
+/// Event-status bit: a data doorbell arrived from another peer.
+pub const EVENT_STATUS_DOORBELL: u32 = 1 << 0;
+/// Event-status bit: another peer's lifecycle epoch changed.
+pub const EVENT_STATUS_PEER_EPOCH: u32 = 1 << 1;
+
+/// Every implemented event-status bit; a guest write clears exactly these.
+const EVENT_STATUS_IMPLEMENTED: u32 = EVENT_STATUS_DOORBELL | EVENT_STATUS_PEER_EPOCH;
+
 const INTERRUPT_CONTROL_ENABLE: u32 = 1;
 
 /// Mutable BAR0 register state of one endpoint.
@@ -49,6 +69,8 @@ pub struct IvshmemRegisters {
     interrupt_control: u32,
     state: u32,
     event_status: u32,
+    /// Per-source doorbell bits, indexed by `source / 32`.
+    doorbell_sources: [u32; DOORBELL_SOURCE_BITMAP_WORDS],
 }
 
 impl IvshmemRegisters {
@@ -59,6 +81,7 @@ impl IvshmemRegisters {
             interrupt_control: 0,
             state: 0,
             event_status: 0,
+            doorbell_sources: [0; DOORBELL_SOURCE_BITMAP_WORDS],
         }
     }
 
@@ -72,23 +95,36 @@ impl IvshmemRegisters {
         self.interrupt_control & INTERRUPT_CONTROL_ENABLE != 0
     }
 
-    /// Sets the pending bit (bit 0) of the event status register.
+    /// Records one doorbell from `source`.
     ///
-    /// Multiple pending doorbells merge into this single bit by design;
-    /// shared-memory protocol state remains the source of truth. A plain
-    /// write suffices: the release-order contract requires producers to
-    /// finish shared-memory writes before ringing the doorbell, so no
-    /// register-level atomic is needed here.
-    pub fn record_event(&mut self) {
-        self.event_status |= 1;
+    /// The endpoint sets the shared pending bit and the sender's own bitmap
+    /// bit, so a guest that only consumes the bitmap still observes the event.
+    /// Sources outside the bitmap therefore keep the pending bit but gain no
+    /// bitmap entry; the link profile never routes those. A plain write
+    /// suffices: the release-order contract requires producers to finish
+    /// shared-memory writes before ringing the doorbell, so no register-level
+    /// atomic is needed here.
+    pub fn record_doorbell(&mut self, source: PeerId) {
+        let source = usize::from(source.value());
+        let word = source / 32;
+        if let Some(bits) = self.doorbell_sources.get_mut(word) {
+            *bits |= 1 << (source % 32);
+        }
+        self.event_status |= EVENT_STATUS_DOORBELL;
+    }
+
+    /// Records one peer lifecycle epoch change observed by this endpoint.
+    ///
+    /// Multiple epoch changes merge into this single bit by design; the state
+    /// page epoch table remains the source of truth for which peer changed.
+    pub fn record_epoch_change(&mut self) {
+        self.event_status |= EVENT_STATUS_PEER_EPOCH;
     }
 
     /// Reads one aligned Dword of the BAR0 register page.
     ///
-    /// A zero output size means section geometry is unavailable. Revision-1
-    /// devices written before the geometry extension also read zero at the
-    /// geometry offsets, so clients must not infer section boundaries from the
-    /// peer count alone.
+    /// A zero output size means section geometry is unavailable, so clients
+    /// must not infer section boundaries from the peer count alone.
     pub fn read(
         &self,
         offset: u64,
@@ -114,7 +150,10 @@ impl IvshmemRegisters {
                     detail: "output size does not fit the BAR0 geometry register".into(),
                 })?
             }
-            _ => 0,
+            offset => match Self::doorbell_source_word(offset) {
+                Some(word) => self.doorbell_sources[word],
+                None => 0,
+            },
         })
     }
 
@@ -128,11 +167,26 @@ impl IvshmemRegisters {
         match offset {
             INTERRUPT_CONTROL_OFFSET => self.interrupt_control = value & INTERRUPT_CONTROL_ENABLE,
             STATE_OFFSET => self.state = value,
-            EVENT_STATUS_OFFSET => self.event_status &= !value,
-            // Read-only registers and unknown offsets ignore writes.
-            _ => {}
+            EVENT_STATUS_OFFSET => self.event_status &= !(value & EVENT_STATUS_IMPLEMENTED),
+            // Read-only registers and unknown offsets ignore writes; the
+            // doorbell-source words are write-one-to-clear like Event Status.
+            offset => {
+                if let Some(word) = Self::doorbell_source_word(offset) {
+                    self.doorbell_sources[word] &= !value;
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Maps one BAR0 offset to its doorbell-source bitmap word index.
+    const fn doorbell_source_word(offset: u64) -> Option<usize> {
+        let relative = offset.wrapping_sub(DOORBELL_SOURCE_BITMAP_OFFSET);
+        if relative.is_multiple_of(4) && (relative / 4) < DOORBELL_SOURCE_BITMAP_WORDS as u64 {
+            Some((relative / 4) as usize)
+        } else {
+            None
+        }
     }
 
     const fn validate_access(offset: u64) -> Result<(), IvshmemError> {
@@ -241,16 +295,16 @@ mod tests {
             registers.read(EVENT_STATUS_OFFSET, PEER, PROFILE).unwrap(),
             0
         );
-        registers.record_event();
+        registers.record_doorbell(PeerId::new(0));
         assert_eq!(
             registers.read(EVENT_STATUS_OFFSET, PEER, PROFILE).unwrap(),
-            1
+            EVENT_STATUS_DOORBELL
         );
         // Writing zero does not clear the pending bit (W1C semantics).
         registers.write(EVENT_STATUS_OFFSET, 0).unwrap();
         assert_eq!(
             registers.read(EVENT_STATUS_OFFSET, PEER, PROFILE).unwrap(),
-            1
+            EVENT_STATUS_DOORBELL
         );
         registers.write(EVENT_STATUS_OFFSET, 0xffff_ffff).unwrap();
         assert_eq!(
@@ -260,24 +314,134 @@ mod tests {
     }
 
     #[test]
-    fn recorded_events_merge_into_one_pending_bit() {
+    fn repeated_doorbells_merge_into_one_pending_bit() {
         let mut registers = IvshmemRegisters::new();
-        registers.record_event();
-        registers.record_event();
+        registers.record_doorbell(PeerId::new(1));
+        registers.record_doorbell(PeerId::new(1));
         assert_eq!(
             registers.read(EVENT_STATUS_OFFSET, PEER, PROFILE).unwrap(),
-            1
+            EVENT_STATUS_DOORBELL
         );
         // Recording after a W1C clear pends the bit again.
-        registers.write(EVENT_STATUS_OFFSET, 1).unwrap();
+        registers
+            .write(EVENT_STATUS_OFFSET, EVENT_STATUS_DOORBELL)
+            .unwrap();
         assert_eq!(
             registers.read(EVENT_STATUS_OFFSET, PEER, PROFILE).unwrap(),
             0
         );
-        registers.record_event();
+        registers.record_doorbell(PeerId::new(1));
         assert_eq!(
             registers.read(EVENT_STATUS_OFFSET, PEER, PROFILE).unwrap(),
-            1
+            EVENT_STATUS_DOORBELL
+        );
+    }
+
+    #[test]
+    fn doorbell_and_epoch_events_are_independent_status_bits() {
+        let mut registers = IvshmemRegisters::new();
+        registers.record_epoch_change();
+        assert_eq!(
+            registers.read(EVENT_STATUS_OFFSET, PEER, PROFILE).unwrap(),
+            EVENT_STATUS_PEER_EPOCH
+        );
+        registers.record_doorbell(PeerId::new(0));
+        assert_eq!(
+            registers.read(EVENT_STATUS_OFFSET, PEER, PROFILE).unwrap(),
+            EVENT_STATUS_PEER_EPOCH | EVENT_STATUS_DOORBELL
+        );
+
+        // W1C keeps a bit the guest did not acknowledge.
+        registers
+            .write(EVENT_STATUS_OFFSET, EVENT_STATUS_DOORBELL)
+            .unwrap();
+        assert_eq!(
+            registers.read(EVENT_STATUS_OFFSET, PEER, PROFILE).unwrap(),
+            EVENT_STATUS_PEER_EPOCH
+        );
+        // Unimplemented status bits are not writable: only defined bits clear.
+        registers.write(EVENT_STATUS_OFFSET, 0xffff_fffc).unwrap();
+        assert_eq!(
+            registers.read(EVENT_STATUS_OFFSET, PEER, PROFILE).unwrap(),
+            EVENT_STATUS_PEER_EPOCH
+        );
+        registers.write(EVENT_STATUS_OFFSET, 0xffff_ffff).unwrap();
+        assert_eq!(
+            registers.read(EVENT_STATUS_OFFSET, PEER, PROFILE).unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn doorbell_sources_name_each_sender_in_its_bitmap_word() {
+        let mut registers = IvshmemRegisters::new();
+        for offset in [0x40, 0x44, 0x48, 0x4c] {
+            assert_eq!(registers.read(offset, PEER, PROFILE).unwrap(), 0);
+        }
+
+        // Source 0 lives in word 0 bit 0; source 31 in the same word's top bit;
+        // source 32 opens word 1; the largest profile peer (99) fits word 3.
+        for source in [0u16, 31, 32, 63, 99] {
+            registers.record_doorbell(PeerId::new(source));
+        }
+        assert_eq!(
+            registers
+                .read(DOORBELL_SOURCE_BITMAP_OFFSET, PEER, PROFILE)
+                .unwrap(),
+            1 | (1 << 31)
+        );
+        assert_eq!(
+            registers
+                .read(DOORBELL_SOURCE_BITMAP_OFFSET + 4, PEER, PROFILE)
+                .unwrap(),
+            1 | (1 << 31)
+        );
+        assert_eq!(
+            registers
+                .read(DOORBELL_SOURCE_BITMAP_OFFSET + 8, PEER, PROFILE)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            registers
+                .read(DOORBELL_SOURCE_BITMAP_OFFSET + 12, PEER, PROFILE)
+                .unwrap(),
+            1 << (99 % 32)
+        );
+        // The same doorbell also pends the shared status bit.
+        assert_eq!(
+            registers.read(EVENT_STATUS_OFFSET, PEER, PROFILE).unwrap(),
+            EVENT_STATUS_DOORBELL
+        );
+
+        // Each word clears independently and only on write-one.
+        registers.write(DOORBELL_SOURCE_BITMAP_OFFSET, 0).unwrap();
+        assert_eq!(
+            registers
+                .read(DOORBELL_SOURCE_BITMAP_OFFSET, PEER, PROFILE)
+                .unwrap(),
+            1 | (1 << 31)
+        );
+        registers.write(DOORBELL_SOURCE_BITMAP_OFFSET, 1).unwrap();
+        assert_eq!(
+            registers
+                .read(DOORBELL_SOURCE_BITMAP_OFFSET, PEER, PROFILE)
+                .unwrap(),
+            1 << 31
+        );
+        registers
+            .write(DOORBELL_SOURCE_BITMAP_OFFSET + 4, 0xffff_ffff)
+            .unwrap();
+        assert_eq!(
+            registers
+                .read(DOORBELL_SOURCE_BITMAP_OFFSET + 4, PEER, PROFILE)
+                .unwrap(),
+            0
+        );
+        // A cleared bitmap word does not disturb the shared status bit.
+        assert_eq!(
+            registers.read(EVENT_STATUS_OFFSET, PEER, PROFILE).unwrap(),
+            EVENT_STATUS_DOORBELL
         );
     }
 
@@ -320,11 +484,18 @@ mod tests {
         let mut registers = IvshmemRegisters::new();
         registers.write(INTERRUPT_CONTROL_OFFSET, 1).unwrap();
         registers.write(STATE_OFFSET, 0x1234).unwrap();
-        registers.record_event();
+        registers.record_doorbell(PeerId::new(7));
+        registers.record_epoch_change();
         registers.reset();
         assert_eq!(registers, IvshmemRegisters::new());
         assert_eq!(
             registers.read(EVENT_STATUS_OFFSET, PEER, PROFILE).unwrap(),
+            0
+        );
+        assert_eq!(
+            registers
+                .read(DOORBELL_SOURCE_BITMAP_OFFSET, PEER, PROFILE)
+                .unwrap(),
             0
         );
     }

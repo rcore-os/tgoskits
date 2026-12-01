@@ -2,13 +2,17 @@ use core::ops::Range;
 
 use thiserror::Error;
 
-use super::IVSHMEM_MESSAGE_CHANNEL_SIZE;
+use crate::IVSHMEM_MESSAGE_CHANNEL_SIZE;
 
 /// AXIV PCI capability feature bit selecting per-peer Message V1 lanes.
 pub const IVSHMEM_PCI_FEATURE_MESSAGE_LANES: u32 = 1 << 1;
 
 /// Byte offset of the payload window within each ivshmem Message V1 lane.
-pub const IVSHMEM_LANE_PAYLOAD_OFFSET: usize = 12 * 1024;
+///
+/// The channel control window is exactly two 4 KiB pages, so a 16 KiB lane
+/// stride leaves an 8 KiB payload window and a page-multiple stride never
+/// leaves an unused hole between the channel and its payload.
+pub const IVSHMEM_LANE_PAYLOAD_OFFSET: usize = 8 * 1024;
 
 /// Maximum number of ivshmem peers with IDs in `0..IVSHMEM_LANE_MAX_PEERS`.
 pub const IVSHMEM_LANE_MAX_PEERS: u32 = 100;
@@ -18,7 +22,10 @@ const IVSHMEM_LANE_MIN_PEERS: u32 = 3;
 
 const _: () = {
     assert!(IVSHMEM_LANE_ALIGNMENT.is_power_of_two());
-    assert!(IVSHMEM_LANE_PAYLOAD_OFFSET >= IVSHMEM_MESSAGE_CHANNEL_SIZE);
+    // Zero-hole layout: the channel occupies exactly the bytes before the
+    // payload window, so a lane stride may not leave an unused gap between the
+    // two and a payload window may not start inside the channel.
+    assert!(IVSHMEM_LANE_PAYLOAD_OFFSET == IVSHMEM_MESSAGE_CHANNEL_SIZE);
     assert!(IVSHMEM_LANE_PAYLOAD_OFFSET.is_multiple_of(IVSHMEM_LANE_ALIGNMENT));
     assert!(IVSHMEM_LANE_MAX_PEERS >= IVSHMEM_LANE_MIN_PEERS);
 };
@@ -82,9 +89,9 @@ pub enum IvshmemLaneError {
 /// Checked geometry for per-peer Message V1 lanes in one owner output.
 ///
 /// Each owner output is divided into one lane for every other configured peer.
-/// A lane starts with the 8448-byte Message V1 channel, leaves its payload
-/// window at byte 12288, and ends at [`Self::lane_stride`]. Any rounded-down
-/// tail beyond the lanes remains outside this layout.
+/// A lane starts with the 8192-byte message channel, leaves its payload window
+/// at byte 8192, and ends at [`Self::lane_stride`]. Any rounded-down tail beyond
+/// the lanes remains outside this layout.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IvshmemLaneLayout {
     max_peers: u32,
@@ -98,7 +105,7 @@ impl IvshmemLaneLayout {
     /// `max_peers` must be in `3..=100`, and `output_size` must be page aligned.
     /// The stride is the largest whole 4 KiB multiple no greater than an equal
     /// share of the output across the `max_peers - 1` remote peers. Every lane
-    /// must reach the 12288-byte payload offset; its payload window may be
+    /// must reach the 8192-byte payload offset; its payload window may be
     /// empty.
     pub fn new(max_peers: u32, output_size: usize) -> Result<Self, IvshmemLaneError> {
         if !(IVSHMEM_LANE_MIN_PEERS..=IVSHMEM_LANE_MAX_PEERS).contains(&max_peers) {
@@ -272,7 +279,7 @@ mod tests {
 
     #[test]
     fn invalid_peer_geometry_and_local_lane_are_rejected() {
-        let layout = IvshmemLaneLayout::new(3, 0x6000).unwrap();
+        let layout = IvshmemLaneLayout::new(3, 0x4000).unwrap();
         assert_eq!(layout.lane_stride(), IVSHMEM_LANE_PAYLOAD_OFFSET);
         assert_eq!(
             layout.payload_range(0, 1),
@@ -304,7 +311,7 @@ mod tests {
             Err(IvshmemLaneError::OutputSizeNotAligned { .. })
         ));
         assert!(matches!(
-            IvshmemLaneLayout::new(3, 0x5000),
+            IvshmemLaneLayout::new(3, 0x3000),
             Err(IvshmemLaneError::LaneStrideTooSmall { .. })
         ));
         assert!(matches!(

@@ -42,18 +42,20 @@ BAR0/BAR1 仍为 Device 语义。相关客户机映射分别由
 和 [`tgos_ivc_zephyr.c`](../../../../apps/zephyr/ivshmem/src/tgos_ivc_zephyr.c#L106)
 维护。
 
-write-back 正式严格匹配 PCI revision 2 和 transport protocol `0x4001`。
-原有 non-cacheable 路径继续严格匹配 revision 1 和 `0x4000`。身份映射由
-[`bar2_transport()`](../../../../virtualization/axvm/src/configured/devices/ivshmem_pci.rs#L73)
-生成，并由 [`policy_for_profile()`](../../../../drivers/ax-driver/src/pci/ivshmem.rs#L318)
-双向校验。Message V1 的帧格式和应用接口不变。策略不通过 guest bootarg、
+设备统一暴露 PCI revision 3 与 `AXIV` capability version 2，缓存策略仅由
+capability 内的 transport protocol 选择：write-back 严格匹配 `0x4001`，
+non-cacheable 严格匹配 `0x4000`（宿主 Stage-2 同步下发 `UNCACHED`）。身份映射由
+[`transport_protocol()`](../../../../virtualization/axvm/src/configured/devices/ivshmem_pci.rs#L66)
+生成，并由 [`admit_profile()`](../../../../drivers/ax-driver/src/pci/ivshmem.rs#L414)
+双向校验。通道使用零空洞双页布局（版本 2：31 个槽位共 8,192 字节，载荷偏移 8 KiB），
+上层应用接口不变。策略不通过 guest bootarg、
 init 脚本或应用开关传递，因此 Starry 的现有 cmdline 和 Zephyr 启动方式都
 无需增加参数。
 
 ## 镜像配对
 
 write-back 要求 Starry、Zephyr 及其设备后端来自同一源码状态并打包为配套
-artifact，且两者都实现 revision 2 与 `0x4001` 的严格组合。
+artifact，且两者都实现 PCI revision 3、`AXIV` capability version 2 与 `0x4001` 的严格组合。
 tgosimages 镜像归档必须覆盖下面列出的整套输入，并保留其构建清单与校验和。
 不能把一个模式的新 guest 镜像与另一个模式或旧源码构建的镜像混用。
 
@@ -67,17 +69,16 @@ DMA alias 访问。仓库不会从任意板卡自动发现这些硬件前提，�
 
 该原生 board fixture 使用 `max_peers = 3`、2 个 active peer，并省略
 `common_size`（默认 0），默认启用 `message_lanes` 与 payload descriptor。每个
-owner 有 2 条 remote lane；为容纳精确 10 MiB payload 和每条 lane 的 12 KiB
-控制区，一个 owner output 为 `2 * (10 MiB + 12 KiB) = 0x01406000`。状态页
-加 3 个 output 向上取整后，BAR2 为 64 MiB，而不是临时 fixture 验证时的
-128 MiB。host PCI aperture 必须完整覆盖这个 64 MiB BAR2；BAR0/BAR1 也占用
-同一 aperture，最终窗口可能因对齐而大于 64 MiB。所有映射仍须保持与
-write-back 兼容。
+owner 有 2 条 remote lane；配置保持一个 owner output 为 `2 * (10 MiB + 12 KiB) = 0x01406000`，
+在当前 8 KiB 零空洞控制区之后每条 lane 可提供 `10 MiB + 4 KiB` 共享载荷窗口，足以容纳精确 10 MiB payload。状态页
+加 3 个 output 向上取整后，BAR2 为 64 MiB。BAR0 和 BAR1 也占用同一 PCI 窗口，
+因此 AxVisor 为该配置分配从 `0x1000_0000` 起的 128 MiB 窗口。Zephyr 的
+benchmark overlay 使用同一基址和大小。所有映射仍须保持与 write-back 兼容。
 
 `VID:DID = 1af4:1110` 只是兼容 QEMU ivshmem 的 PCI alias，单独匹配它不足以
-绑定设备。驱动还必须验证 vendor-specific class、revision 2、AXIV
-capability 和 protocol `0x4001`。旧 Linux UIO 路径通过 `resource2_wc`
-映射 BAR2，只服务显式 non-cacheable 或旧 revision 1 fixture，不能连接
+绑定设备。驱动还必须验证 vendor-specific class、revision 3、AXIV
+capability version 2 和 protocol `0x4001`。Linux UIO/polling 路径通过 `resource2_wc`
+映射 BAR2，只服务显式 non-cacheable（protocol `0x4000`），不能连接
 write-back endpoint。Linux write-back 路径位于
 `apps/linux/ivshmem/bar2-wb`，以 out-of-tree module `ivshmem.ko`
 提供按 BDF 命名的 `/dev/tgos-ivshmem-<BDF>`；它只支持 arm64 managed
@@ -118,16 +119,17 @@ aperture；四个尺寸各运行 100 轮，共 400 次完整校验通过。正�
 
 ## 输入
 
-镜像由 tgosimages 的
-[`scripts/apps/ivshmem-board-artifacts.sh`](https://github.com/rcore-os/tgosimages/blob/main/scripts/apps/ivshmem-board-artifacts.sh)
-从指定的 TGOSKits Git ref 构建。Starry benchmark 用户态、Zephyr module/sample
-和 `guest-init.c` 的源码仍保存在 TGOSKits；builder 必须检出包含这些源码的
-ref，不能依赖 TGOSKits 执行机上的本地构建环境。
+镜像由 tgosimages 从指定的 TGOSKits Git ref 构建，随 `orangepi.tar.xz` 交付。
+归档的 `ivshmem-rk3588/` 子树保存 StarryOS 和 Zephyr 的同批产物、构建清单和
+`SHA256SUMS`。构建器从该 ref 读取 Starry benchmark 用户态、Zephyr module/sample
+和 `guest-init.c` 源码。[镜像构建脚本](https://github.com/rcore-os/tgosimages/blob/main/scripts/apps/ivshmem-board-artifacts.sh)
 
-在板卡原生 Linux 中手动把归档的 `guest` 子树复制到板卡根文件系统：
+解包平台归档后，在 `ivshmem-rk3588/` 下运行 `sha256sum -c SHA256SUMS`。将其中的
+`guest/ivshmem/benchmark` 复制到板卡原生 Linux 的根文件系统：
 
 ```sh
-cp -a <archive-root>/guest/. /guest/
+mkdir -p /guest/ivshmem
+cp -a <archive-root>/ivshmem-rk3588/guest/ivshmem/benchmark /guest/ivshmem/
 ```
 
 复制后必须存在：
@@ -176,7 +178,7 @@ cargo xtask axvisor test board \
 该用例由 `cargo xtask axvisor test board` 发现并使用上述命令运行；TGOSKits
 执行机不运行 tgosimages builder，也不执行 shell host preparation。
 复测 write-back 时必须重新生成同一源码状态的配套归档，不能沿用
-不支持 revision 2 与 `0x4001` 的旧镜像。接收完整校验、BAR2 搬运和端到端吞吐分别
+旧版 revision 1/2 镜像。接收完整校验、BAR2 搬运和端到端吞吐分别
 以 `ivc_read_shared()` 回调内的全量比较、共享 descriptor 写入段和端到端
 应用 ACK 累计时间为准。prepared 模式的发送和接收计时分别由
 [`main.c`](../../../../apps/zephyr/ivshmem/samples/benchmark/src/main.c#L60)

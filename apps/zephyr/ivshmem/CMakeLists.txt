@@ -19,15 +19,16 @@ if(CONFIG_TGOS_IVC)
 
   find_program(TGOS_IVC_CARGO NAMES cargo REQUIRED)
 
-  # The root rust-toolchain.toml is the single toolchain source. The nested
-  # Cargo.lock is generated once by the integration owner and then enforced by
-  # --locked for every firmware build.
+  # The root rust-toolchain.toml and root Cargo.lock are the single toolchain
+  # and dependency sources: this package is a member of the TGOSKits workspace
+  # and never keeps a private lock file. --locked keeps firmware builds pinned
+  # to the committed root lock.
   file(GLOB_RECURSE TGOS_IVC_RUST_INPUTS CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_LIST_DIR}/rust/src/*.rs"
     "${TGOSKITS_ROOT}/virtualization/axivc/src/*.rs")
   list(APPEND TGOS_IVC_RUST_INPUTS
     "${TGOS_IVC_RUST_MANIFEST}"
-    "${CMAKE_CURRENT_LIST_DIR}/rust/Cargo.lock"
+    "${TGOSKITS_ROOT}/Cargo.lock"
     "${TGOSKITS_ROOT}/rust-toolchain.toml"
     "${TGOSKITS_ROOT}/virtualization/axivc/Cargo.toml"
     "${TGOSKITS_ROOT}/Cargo.toml")

@@ -85,13 +85,17 @@ impl DoorbellEvent {
 
 /// One peer's ability to receive link events.
 ///
-/// F3's only implementation records the event in the target endpoint's
-/// registers; the later MSI-X feature adds a message-transport
-/// implementation behind the same boundary. Implementations must not call
-/// back into the link and must not take the link peer-table lock: the link
-/// invokes them after releasing that lock.
+/// The two event kinds stay separate methods so a target endpoint can publish
+/// them into different BAR0 status bits: a doorbell names its sender through
+/// [`DoorbellEvent::source`], while an epoch change reports whose lifecycle
+/// epoch moved. Implementations must not call back into the link and must not
+/// take the link peer-table lock: the link invokes them after releasing that
+/// lock.
 pub trait IvshmemEventSink: Send + Sync {
     /// Records one doorbell event on the target endpoint.
+    ///
+    /// The sender identity comes from [`DoorbellEvent::source`], never from the
+    /// written doorbell value, so a guest cannot forge it.
     ///
     /// # Errors
     ///

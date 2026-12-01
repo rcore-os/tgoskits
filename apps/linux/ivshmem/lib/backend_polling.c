@@ -129,8 +129,7 @@ static int open_bar_source(const struct ivshmem_device *dev, uint8_t bar,
     return IVSHMEM_OK;
 }
 
-int ivshmem_bar_size(const struct ivshmem_device *dev, uint8_t bar,
-                     size_t *size)
+int ivshmem_resource_bar_size(const char *dir, uint8_t bar, size_t *size)
 {
     char path[IVSHMEM_PATH_MAX];
     FILE *file;
@@ -143,10 +142,10 @@ int ivshmem_bar_size(const struct ivshmem_device *dev, uint8_t bar,
     unsigned long line_flags = 0;
     unsigned long index;
 
-    if (dev == NULL || size == NULL || bar >= IVSHMEM_MAX_BARS) {
+    if (dir == NULL || size == NULL || bar >= IVSHMEM_MAX_BARS) {
         return IVSHMEM_ERR_ARGS;
     }
-    written = snprintf(path, sizeof(path), "%s/resource", dev->sysfs_dir);
+    written = snprintf(path, sizeof(path), "%s/resource", dir);
     if (written < 0 || (size_t)written >= sizeof(path)) {
         return IVSHMEM_ERR_IO;
     }
@@ -179,6 +178,15 @@ int ivshmem_bar_size(const struct ivshmem_device *dev, uint8_t bar,
     }
     *size = (size_t)(end - start) + 1;
     return IVSHMEM_OK;
+}
+
+int ivshmem_bar_size(const struct ivshmem_device *dev, uint8_t bar,
+                     size_t *size)
+{
+    if (dev == NULL) {
+        return IVSHMEM_ERR_ARGS;
+    }
+    return ivshmem_resource_bar_size(dev->sysfs_dir, bar, size);
 }
 
 int ivshmem_map_bar_at(struct ivshmem_device *dev, uint8_t bar,
@@ -280,6 +288,35 @@ void ivshmem_write_reg32(const struct ivshmem_device *dev, uint32_t offset,
     register_value =
         (volatile uint32_t *)((char *)mapping->map + offset);
     *register_value = value;
+}
+
+int ivshmem_take_doorbell_sources(const struct ivshmem_device *dev,
+                                  uint32_t *sources)
+{
+    size_t index;
+
+    if (dev == NULL || sources == NULL) {
+        return IVSHMEM_ERR_ARGS;
+    }
+    for (index = 0; index < IVSHMEM_DOORBELL_SOURCE_WORDS; index++) {
+        sources[index] = ivshmem_read_reg32(
+            dev, (uint32_t)(IVSHMEM_REG_DOORBELL_SOURCE_BITMAP +
+                            index * sizeof(uint32_t)));
+    }
+    /*
+     * Write-one-to-clear each word with exactly the snapshot, so a peer that
+     * rings between the read and this write keeps its new bit for the next
+     * poll instead of having it retired unseen.
+     */
+    for (index = 0; index < IVSHMEM_DOORBELL_SOURCE_WORDS; index++) {
+        if (sources[index] != 0U) {
+            ivshmem_write_reg32(
+                dev, (uint32_t)(IVSHMEM_REG_DOORBELL_SOURCE_BITMAP +
+                                index * sizeof(uint32_t)),
+                sources[index]);
+        }
+    }
+    return IVSHMEM_OK;
 }
 
 void *ivshmem_shared_memory(const struct ivshmem_device *dev, size_t *size)
@@ -478,13 +515,17 @@ static void sleep_poll_interval(void)
 static int wait_polling(struct ivshmem_backend *backend, int timeout_ms)
 {
     long deadline = timeout_ms < 0 ? 0 : monotonic_ms() + timeout_ms;
+    const uint32_t events =
+        IVSHMEM_EVENT_STATUS_DOORBELL | IVSHMEM_EVENT_STATUS_PEER_EPOCH;
 
     for (;;) {
-        uint32_t status = ivshmem_read_reg32(backend->dev,
-                                             IVSHMEM_REG_EVENT_STATUS);
+        uint32_t pending = ivshmem_read_reg32(backend->dev,
+                                              IVSHMEM_REG_EVENT_STATUS) &
+                           events;
 
-        if (status & 1) {
-            ivshmem_write_reg32(backend->dev, IVSHMEM_REG_EVENT_STATUS, 1);
+        if (pending != 0U) {
+            ivshmem_write_reg32(backend->dev, IVSHMEM_REG_EVENT_STATUS,
+                                pending);
             return 1;
         }
         if (timeout_ms >= 0 && monotonic_ms() >= deadline) {
@@ -500,6 +541,8 @@ static int wait_interrupt(struct ivshmem_backend *backend, int timeout_ms)
         .fd = backend->interrupt_fd,
         .events = POLLIN,
     };
+    const uint32_t events =
+        IVSHMEM_EVENT_STATUS_DOORBELL | IVSHMEM_EVENT_STATUS_PEER_EPOCH;
     uint32_t event_count;
     uint32_t rearm = 1;
     int result;
@@ -515,7 +558,7 @@ static int wait_interrupt(struct ivshmem_backend *backend, int timeout_ms)
     }
     /* UIO masks the vector in its handler. Clear protocol state before
      * rearming so a new interrupt cannot race with stale Event Status. */
-    ivshmem_write_reg32(backend->dev, IVSHMEM_REG_EVENT_STATUS, 1);
+    ivshmem_write_reg32(backend->dev, IVSHMEM_REG_EVENT_STATUS, events);
     if (write(backend->interrupt_fd, &rearm, sizeof(rearm)) !=
         (ssize_t)sizeof(rearm)) {
         return IVSHMEM_ERR_IO;

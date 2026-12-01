@@ -194,7 +194,7 @@ fn malformed_frame_is_reported_and_not_silently_consumed() {
     assert!(receiver.can_receive());
     assert_eq!(receiver.complete_message_available(), Err(expected));
     assert_eq!(receiver.try_discard(), Err(expected));
-    assert_eq!(raw_producer.available_slots(), IVC_RING_CAPACITY - 1);
+    assert_eq!(raw_producer.available_slots(), Ok(IVC_RING_CAPACITY - 1));
     assert_eq!(receiver.peek_message_meta(), Err(expected));
     assert!(receiver.can_receive());
 }
@@ -225,7 +225,7 @@ fn oversized_fragment_header_is_rejected_without_advancing_the_ring_head() {
     };
     assert_eq!(receiver.complete_message_available(), Err(expected));
     assert_eq!(receiver.try_discard(), Err(expected));
-    assert_eq!(raw_producer.available_slots(), IVC_RING_CAPACITY - 1);
+    assert_eq!(raw_producer.available_slots(), Ok(IVC_RING_CAPACITY - 1));
     assert_eq!(receiver.peek_message_meta(), Err(expected));
 }
 

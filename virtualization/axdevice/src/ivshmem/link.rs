@@ -3,15 +3,27 @@
 //! The registry is the only cross-VM entry point. It is created once by the
 //! AxVisor assembly and injected explicitly into every VM configuration
 //! build; links are shared by `Arc` and disappear when the last reservation
-//! or attachment drops. Peer slots never return to vacant inside one link:
-//! a released reservation retires the slot until the whole link is
-//! recreated, which also recreates the zeroed backing.
+//! or attachment drops. A reservation and every attachment derived from it
+//! share one ownership value, so the slot stays reserved while any of them
+//! lives: dropping the configuration identity before the endpoint detaches
+//! never frees the peer id for reuse. Releasing the last owner returns the slot
+//! to vacant in the same lifecycle: the slot's state entry and its private
+//! output payload are cleared, its host-owned epoch advances, and a later
+//! reservation may take the slot again without recreating the link. The
+//! registry prunes a link whose last peer left, so a long-lived process cannot
+//! accumulate idle skeletons.
 //!
 //! Lock order is registry -> link state -> peer epochs -> backing. Shared
 //! backing allocation and retirement scrubbing happen outside the registry
 //! and link state locks; sink callbacks run after every lock is released.
 
-use alloc::{boxed::Box, collections::BTreeMap, string::String, sync::Arc, vec::Vec};
+use alloc::{
+    boxed::Box,
+    collections::BTreeMap,
+    string::String,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
 use core::{
     fmt,
     sync::atomic::{AtomicU32, Ordering},
@@ -98,9 +110,10 @@ const PEER_SLOT_CAPACITY: usize = MESSAGE_LANES_MAX_PEERS as usize;
 /// Largest BAR2 retained by the legacy raw-profile contract.
 const MAX_RAW_BAR2_SIZE: u64 = 0x0200_0000;
 
-/// Minimum owner-output stride that can hold one Message V1 lane and the
-/// shared payload window. This matches the transport's 12 KiB payload offset.
-const MESSAGE_LANE_MIN_STRIDE: u64 = 12_288;
+/// Minimum owner-output stride that can hold one version-2 message lane and
+/// the shared payload window. The channel control area is exactly 8 KiB with
+/// no hole, so a lane needs one aligned 8 KiB stride.
+const MESSAGE_LANE_MIN_STRIDE: u64 = 8 * 1024;
 
 /// Guest cache policy of the BAR2 shared-memory transport.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -122,6 +135,7 @@ pub struct LinkProfile {
     max_peers: u16,
     common_size: u64,
     output_size: u64,
+    sections_size: u64,
     bar2_size: u64,
     bar2_cache_policy: Bar2CachePolicy,
     message_lanes: bool,
@@ -136,6 +150,7 @@ impl LinkProfile {
             max_peers: 2,
             common_size: 0,
             output_size: 0x7000,
+            sections_size: 0x1000 + 2 * 0x7000,
             bar2_size: 0x1_0000,
             bar2_cache_policy: Bar2CachePolicy::NonCacheable,
             message_lanes: false,
@@ -223,7 +238,7 @@ impl LinkProfile {
         }
         let sections_size = u64::from(max_peers)
             .checked_mul(output_size)
-            .and_then(|outputs_size| PAGE.checked_add(common_size)?.checked_add(outputs_size))
+            .and_then(|outputs| PAGE.checked_add(common_size)?.checked_add(outputs))
             .ok_or_else(|| reject("BAR2 section sizes overflow u64".into()))?;
         let bar2_size = sections_size
             .checked_next_power_of_two()
@@ -243,11 +258,12 @@ impl LinkProfile {
         if message_lanes {
             Self::validate_message_lane_geometry(max_peers, common_size, output_size)?;
         }
-        Self::validate_bar2_cache_policy(max_peers, common_size, message_lanes, bar2_cache_policy)?;
+        Self::validate_bar2_cache_policy(common_size, bar2_cache_policy)?;
         Ok(Self {
             max_peers,
             common_size,
             output_size,
+            sections_size,
             bar2_size,
             bar2_cache_policy,
             message_lanes,
@@ -256,11 +272,12 @@ impl LinkProfile {
 
     /// Selects the BAR2 guest cache policy for this profile.
     ///
-    /// Write-back is available to message-lane profiles and to legacy profiles
-    /// with exactly two peers and no common section. The host administrator is
-    /// responsible for provisioning a coherent host and managed guests with
-    /// compatible Normal Inner Shareable Write-Back mappings; this device
-    /// boundary has no reliable host-coherence query.
+    /// Write-back requires no common section: a shared read/write region would
+    /// let several writers alias the same cache lines. Every other geometry is
+    /// admissible. The host administrator is responsible for provisioning a
+    /// coherent host and managed guests with compatible Normal Inner Shareable
+    /// Write-Back mappings; this device boundary has no reliable host-coherence
+    /// query.
     ///
     /// # Errors
     ///
@@ -270,12 +287,7 @@ impl LinkProfile {
         mut self,
         bar2_cache_policy: Bar2CachePolicy,
     ) -> Result<Self, IvshmemError> {
-        Self::validate_bar2_cache_policy(
-            self.max_peers,
-            self.common_size,
-            self.message_lanes,
-            bar2_cache_policy,
-        )?;
+        Self::validate_bar2_cache_policy(self.common_size, bar2_cache_policy)?;
         self.bar2_cache_policy = bar2_cache_policy;
         Ok(self)
     }
@@ -305,21 +317,11 @@ impl LinkProfile {
     }
 
     fn validate_bar2_cache_policy(
-        max_peers: u16,
         common_size: u64,
-        message_lanes: bool,
         bar2_cache_policy: Bar2CachePolicy,
     ) -> Result<(), IvshmemError> {
         if bar2_cache_policy != Bar2CachePolicy::WriteBack {
             return Ok(());
-        }
-        if !message_lanes && max_peers != 2 {
-            return Err(IvshmemError::InvalidProfile {
-                detail: alloc::format!(
-                    "write-back BAR2 without message lanes requires exactly 2 peers, but the \
-                     profile has {max_peers}"
-                ),
-            });
         }
         if common_size != 0 {
             return Err(IvshmemError::InvalidProfile {
@@ -396,8 +398,23 @@ impl LinkProfile {
     }
 
     /// Returns the power-of-two BAR2 size derived from this profile.
+    ///
+    /// This is the guest-visible address capacity: a BAR needs a power-of-two
+    /// size for address decoding. The host allocation uses
+    /// [`Self::sections_size`] instead, which is the exact extent of the state
+    /// page, the optional common section and every output section.
     pub const fn bar2_size(self) -> u64 {
         self.bar2_size
+    }
+
+    /// Returns the exact byte extent of the derived BAR2 sections.
+    ///
+    /// `0x1000 + common_size + max_peers * output_size`: everything the layout
+    /// can hand to a guest, without the power-of-two padding that only the
+    /// address decoder needs. The shared backing is allocated with this size so
+    /// a 100-peer profile reserves about 154 MiB instead of 256 MiB.
+    pub const fn sections_size(self) -> u64 {
+        self.sections_size
     }
 
     /// Returns the BAR2 guest cache policy.
@@ -470,15 +487,16 @@ impl fmt::Display for PeerId {
 /// Lifecycle state of one peer slot.
 #[derive(Clone, Copy, Debug)]
 enum PeerSlot {
-    /// Never reserved by any configuration.
+    /// Free for a new reservation.
+    ///
+    /// A released reservation also lands here after its state entry, output
+    /// payload and host-owned epoch have been reconciled, so the slot is
+    /// immediately reusable.
     Vacant,
     /// Held by one configuration identity; no runtime attached yet.
     Reserved,
     /// Bound to one runtime endpoint build.
     Attached { generation: u64 },
-    /// The reservation was released; the slot blocks until the link is
-    /// destroyed.
-    Retired,
 }
 
 /// Peer-slot table protected by one link-local lock.
@@ -521,9 +539,9 @@ impl SinkBatch {
 
 /// Lifecycle state of one link object.
 enum LinkState {
-    /// No reservations and no attachments. The retired backing is detached
-    /// for zeroing outside this lock; the skeleton (id, profile, generation)
-    /// stays in the registry for reattach validation.
+    /// No reservations and no attachments. The detached backing is zeroed
+    /// outside this lock; the registry drops an idle skeleton so a long-lived
+    /// process does not accumulate them.
     Inactive { generation: LinkGeneration },
     /// At least one reservation or attachment; backing allocated.
     Active {
@@ -545,6 +563,8 @@ pub struct IvshmemLink {
     peer_epochs: RawSpinLock<[u64; PEER_SLOT_CAPACITY]>,
     allocator: Arc<dyn SharedBackingAllocator>,
     ignored_doorbell: IgnoredDoorbellCounters,
+    /// Registry entry that owns this link; pruning an idle link needs it.
+    table: Weak<LinkTable>,
 }
 
 impl IvshmemLink {
@@ -552,6 +572,7 @@ impl IvshmemLink {
         id: LinkId,
         profile: LinkProfile,
         allocator: Arc<dyn SharedBackingAllocator>,
+        table: &Arc<LinkTable>,
     ) -> Result<Self, IvshmemError> {
         let layout = IvshmemMemoryLayout::derive(profile.bar2_size(), profile)?;
         Ok(Self {
@@ -564,6 +585,7 @@ impl IvshmemLink {
             peer_epochs: RawSpinLock::new([1; PEER_SLOT_CAPACITY]),
             allocator,
             ignored_doorbell: IgnoredDoorbellCounters::default(),
+            table: Arc::downgrade(table),
         })
     }
 
@@ -616,6 +638,12 @@ impl IvshmemLink {
     /// Returns the frozen BAR2 layout of this link.
     pub const fn layout(&self) -> &IvshmemMemoryLayout {
         &self.layout
+    }
+
+    /// Returns whether this link holds neither a reservation nor an
+    /// attachment.
+    fn is_idle(&self) -> bool {
+        matches!(&*self.state.lock_irqsave(), LinkState::Inactive { .. })
     }
 
     /// Publishes the peer's BAR0 State value into its state-table entry.
@@ -787,8 +815,11 @@ impl IvshmemLink {
         }
 
         let peers = self.vacant_peers(peer)?;
+        // Only the derived sections are allocated: the power-of-two BAR2 size
+        // exists for address decoding, not for storage. A 100-peer message-lane
+        // profile therefore reserves about 154 MiB instead of 256 MiB.
         let backing = Arc::new(SharedBarBacking::try_new(
-            self.profile.bar2_size(),
+            self.profile.sections_size(),
             Arc::clone(&self.allocator),
         )?);
 
@@ -856,10 +887,6 @@ impl IvshmemLink {
                     peer: peer.value(),
                 })
             }
-            PeerSlot::Retired => Err(IvshmemError::PeerRetired {
-                link: self.id.value(),
-                peer: peer.value(),
-            }),
         }
     }
 
@@ -876,12 +903,6 @@ impl IvshmemLink {
             Some(PeerSlot::Reserved) => {}
             Some(PeerSlot::Attached { .. }) => {
                 return Err(IvshmemError::PeerAlreadyAttached {
-                    link: self.id.value(),
-                    peer: peer.value(),
-                });
-            }
-            Some(PeerSlot::Retired) => {
-                return Err(IvshmemError::PeerRetired {
                     link: self.id.value(),
                     peer: peer.value(),
                 });
@@ -904,7 +925,7 @@ impl IvshmemLink {
     }
 
     fn detach_slot(&self, peer: PeerId, attachment_generation: u64) {
-        let (retired, epoch_change) = {
+        let (ended, epoch_change) = {
             let mut state = self.state.lock_irqsave();
             let current_generation = match &*state {
                 LinkState::Active { generation, .. } => *generation,
@@ -918,20 +939,23 @@ impl IvshmemLink {
                 Some(PeerSlot::Attached {
                     generation: current,
                 }) if *current == attachment_generation => true,
-                Some(PeerSlot::Attached { .. }) => return,
-                Some(PeerSlot::Retired) => false,
-                Some(PeerSlot::Reserved) | Some(PeerSlot::Vacant) | None => return,
+                // Defensive: the attachment owns the reservation, so the final
+                // release cannot run before this detach. Only the attachment
+                // bookkeeping is reconciled if that invariant is ever broken.
+                Some(PeerSlot::Vacant) => false,
+                // A stale handle must not consume a newer attachment's count.
+                Some(PeerSlot::Attached { .. }) | Some(PeerSlot::Reserved) | None => return,
             };
             // Every attach pairs with exactly one detach: the count tracks the
-            // attachment object, not the slot state (a released reservation
-            // retires the slot before its endpoint detaches).
+            // attachment object, not the slot state.
             peers.attached = peers.attached.saturating_sub(1);
-            // This attachment owns one sink entry even when its reservation
-            // already retired the slot before the endpoint drop. A stale
-            // handle must not remove a newer attachment's sink.
+            // This attachment owns one sink entry; a stale handle must not
+            // remove a newer attachment's sink.
             peers.sinks.remove(&peer);
             if is_current {
                 // A stale attachment must not clear a newer attachment's state.
+                // The slot returns to reserved: the shared reservation ownership
+                // this attachment held keeps it until the last owner releases.
                 peers.slots[index] = PeerSlot::Reserved;
             }
             if let LinkState::Active { backing, .. } = &*state {
@@ -954,8 +978,8 @@ impl IvshmemLink {
                 );
                 return;
             };
-            let retired = self.maybe_deactivate(&mut state, &current_generation);
-            let epoch_change = if retired.is_some() {
+            let ended = self.maybe_deactivate(&mut state, &current_generation);
+            let epoch_change = if ended.is_some() {
                 None
             } else {
                 match self.publish_epoch_change(&state, peer, epoch) {
@@ -970,9 +994,10 @@ impl IvshmemLink {
                     }
                 }
             };
-            (retired, epoch_change)
+            (ended, epoch_change)
         };
-        if let Some(backing) = retired {
+        self.prune_if_idle();
+        if let Some(backing) = ended {
             backing.zero();
         }
         if let Some((sinks, epoch)) = epoch_change {
@@ -980,43 +1005,69 @@ impl IvshmemLink {
         }
     }
 
+    /// Returns the slot of its last released owner to vacant.
+    ///
+    /// Runs once every owner of the reservation dropped, that is, the
+    /// configuration identity and any attachment derived from it. The slot keeps
+    /// nothing from the ended reservation: its state entry is cleared, the
+    /// owner's output payload is zeroed, and the host-owned epoch advances
+    /// before survivors are notified. The slot then becomes vacant in the same
+    /// lifecycle, so a restarted configuration reuses the link and the shared
+    /// backing instead of recreating both.
     fn release_slot(&self, peer: PeerId) {
-        let (retired, epoch_change) = {
+        let (ended, epoch_change) = {
             let mut state = self.state.lock_irqsave();
-            let generation = match &mut *state {
+            let generation = match &*state {
                 LinkState::Active { generation, .. } => *generation,
                 LinkState::Inactive { .. } => return,
             };
-            let LinkState::Active { peers, .. } = &mut *state else {
-                return;
-            };
-            match peers.slots.get_mut(usize::from(peer.value())) {
-                Some(PeerSlot::Retired) => return,
-                Some(slot) => *slot = PeerSlot::Retired,
-                None => return,
-            }
-            if let LinkState::Active { backing, .. } = &*state {
-                match self
+            let index = usize::from(peer.value());
+            let epoch;
+            {
+                let LinkState::Active { peers, backing, .. } = &mut *state else {
+                    return;
+                };
+                match peers.slots.get(index) {
+                    Some(PeerSlot::Reserved) | Some(PeerSlot::Attached { .. }) => {}
+                    // A repeated release must not clear a newer reservation.
+                    Some(PeerSlot::Vacant) | None => return,
+                }
+                if let Err(error) = self
                     .layout
                     .state_entry_offset(peer, self.profile.max_peers())
                     .and_then(|offset| backing.write_u32_release(offset, 0))
                 {
-                    Ok(()) => {}
-                    Err(error) => warn!(
+                    warn!(
                         "ivshmem link {} could not clear peer {peer} state on release: {error}",
                         self.id
-                    ),
+                    );
                 }
+                // The output section is this peer's private write area: clearing
+                // it prevents a later owner of the slot from observing the
+                // previous tenant's payload.
+                if let Some(output) = self.layout.outputs().get(index)
+                    && let Err(error) = backing.zero_range(output.offset(), output.size())
+                {
+                    warn!(
+                        "ivshmem link {} could not clear peer {peer} output payload on release: \
+                         {error}",
+                        self.id
+                    );
+                }
+                epoch = match self.advance_epoch(peer) {
+                    Ok(epoch) => epoch,
+                    Err(error) => {
+                        warn!(
+                            "ivshmem link {} could not advance peer {peer} release epoch: {error}",
+                            self.id
+                        );
+                        return;
+                    }
+                };
+                peers.slots[index] = PeerSlot::Vacant;
             }
-            let Ok(epoch) = self.advance_epoch(peer) else {
-                warn!(
-                    "ivshmem link {} could not advance peer {peer} release epoch",
-                    self.id
-                );
-                return;
-            };
-            let retired = self.maybe_deactivate(&mut state, &generation);
-            let epoch_change = if retired.is_some() {
+            let ended = self.maybe_deactivate(&mut state, &generation);
+            let epoch_change = if ended.is_some() {
                 None
             } else {
                 match self.publish_epoch_change(&state, peer, epoch) {
@@ -1031,14 +1082,26 @@ impl IvshmemLink {
                     }
                 }
             };
-            (retired, epoch_change)
+            (ended, epoch_change)
         };
-        if let Some(backing) = retired {
+        self.prune_if_idle();
+        if let Some(backing) = ended {
             backing.zero();
         }
         if let Some((sinks, epoch)) = epoch_change {
             self.notify_epoch_change(sinks, peer, epoch);
         }
+    }
+
+    /// Drops this link's registry entry once nothing but this call owns it.
+    ///
+    /// Called after the lifecycle locks are released: the registry lock is
+    /// outer to the link state lock, so pruning must not run underneath it.
+    fn prune_if_idle(&self) {
+        let Some(table) = self.table.upgrade() else {
+            return;
+        };
+        table.prune_idle_entry(self.id);
     }
 
     fn advance_epoch(&self, peer: PeerId) -> Result<u64, IvshmemError> {
@@ -1117,7 +1180,7 @@ impl IvshmemLink {
                     && peers
                         .slots
                         .iter()
-                        .all(|slot| matches!(slot, PeerSlot::Vacant | PeerSlot::Retired))
+                        .all(|slot| matches!(slot, PeerSlot::Vacant))
             }
             LinkState::Inactive { .. } => false,
         };
@@ -1148,24 +1211,43 @@ impl fmt::Debug for IvshmemLink {
     }
 }
 
-/// Exclusive configuration identity of one `(link, peer)` pair.
+/// Shared ownership of one reserved peer slot.
 ///
-/// The endpoint model owns the reservation for the VM lifetime; dropping it
-/// retires the peer slot until the whole link is destroyed.
-pub struct PeerReservation {
+/// The configuration identity and every runtime attachment hold this value, so
+/// the slot stays reserved for exactly as long as one of them lives: a device
+/// model that drops its [`PeerReservation`] while an endpoint is still attached
+/// cannot hand the peer id to another configuration. The last owner releases
+/// the slot, which clears its state entry and private output payload, advances
+/// its host-owned epoch, and returns the slot to vacant.
+struct PeerReservationInner {
     link: Arc<IvshmemLink>,
     peer: PeerId,
+}
+
+impl Drop for PeerReservationInner {
+    fn drop(&mut self) {
+        self.link.release_slot(self.peer);
+    }
+}
+
+/// Exclusive configuration identity of one `(link, peer)` pair.
+///
+/// The endpoint model owns the reservation for the VM lifetime. A live
+/// [`PeerAttachment`] shares the same ownership, so dropping this handle while
+/// an endpoint is attached defers the release until that endpoint detaches.
+pub struct PeerReservation {
+    inner: Arc<PeerReservationInner>,
 }
 
 impl PeerReservation {
     /// Returns the link this reservation belongs to.
     pub fn link(&self) -> &Arc<IvshmemLink> {
-        &self.link
+        &self.inner.link
     }
 
     /// Returns the reserved peer identity.
-    pub const fn peer_id(&self) -> PeerId {
-        self.peer
+    pub fn peer_id(&self) -> PeerId {
+        self.inner.peer
     }
 
     /// Attaches one runtime endpoint to the reserved peer.
@@ -1179,18 +1261,11 @@ impl PeerReservation {
     /// Returns [`IvshmemError::PeerAlreadyAttached`] while another endpoint is
     /// still attached.
     pub fn attach(&self) -> Result<PeerAttachment, IvshmemError> {
-        let generation = self.link.attach_slot(self.peer)?;
+        let generation = self.inner.link.attach_slot(self.inner.peer)?;
         Ok(PeerAttachment {
-            link: Arc::clone(&self.link),
-            peer: self.peer,
+            reservation: Arc::clone(&self.inner),
             generation,
         })
-    }
-}
-
-impl Drop for PeerReservation {
-    fn drop(&mut self) {
-        self.link.release_slot(self.peer);
     }
 }
 
@@ -1198,41 +1273,42 @@ impl fmt::Debug for PeerReservation {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("PeerReservation")
-            .field("link", &self.link.id())
-            .field("peer", &self.peer)
+            .field("link", &self.inner.link.id())
+            .field("peer", &self.inner.peer)
             .finish()
     }
 }
 
 /// Runtime binding of one endpoint to its reserved peer slot.
 pub struct PeerAttachment {
-    link: Arc<IvshmemLink>,
-    peer: PeerId,
+    /// Keeps the reserved slot owned for this attachment's whole lifetime.
+    reservation: Arc<PeerReservationInner>,
     generation: u64,
 }
 
 impl PeerAttachment {
     /// Returns the attached link.
     pub fn link(&self) -> &Arc<IvshmemLink> {
-        &self.link
+        &self.reservation.link
     }
 
     /// Returns the attached peer identity.
-    pub const fn peer_id(&self) -> PeerId {
-        self.peer
+    pub fn peer_id(&self) -> PeerId {
+        self.reservation.peer
     }
 
     /// Returns whether this attachment still owns the current peer slot.
     ///
-    /// A released reservation or a replacement attachment makes the handle
-    /// stale. Stale handles must not publish resets or epochs.
+    /// The attachment holds the reservation ownership, so only a loss of the
+    /// link lifecycle makes a live handle stale. Stale handles must not publish
+    /// resets or epochs.
     pub fn is_current(&self) -> bool {
-        let state = self.link.state.lock_irqsave();
+        let state = self.reservation.link.state.lock_irqsave();
         let LinkState::Active { peers, .. } = &*state else {
             return false;
         };
         matches!(
-            peers.slots.get(usize::from(self.peer.value())),
+            peers.slots.get(usize::from(self.reservation.peer.value())),
             Some(PeerSlot::Attached { generation }) if *generation == self.generation
         )
     }
@@ -1244,7 +1320,9 @@ impl PeerAttachment {
     /// Returns [`IvshmemError::PeerNotReserved`] when this attachment is stale
     /// or the link is no longer active.
     pub fn reset(&self) -> Result<(), IvshmemError> {
-        self.link.reset_peer(self.peer, self.generation)
+        self.reservation
+            .link
+            .reset_peer(self.reservation.peer, self.generation)
     }
 
     /// Registers this peer's event sink on the attached link.
@@ -1258,30 +1336,32 @@ impl PeerAttachment {
     /// Returns [`IvshmemError::PeerNotReserved`] when this attachment is no
     /// longer the current generation of its peer slot.
     pub fn set_event_sink(&self, sink: Arc<dyn IvshmemEventSink>) -> Result<(), IvshmemError> {
-        let mut state = self.link.state.lock_irqsave();
+        let mut state = self.reservation.link.state.lock_irqsave();
         let LinkState::Active { peers, .. } = &mut *state else {
             return Err(IvshmemError::PeerNotReserved {
-                link: self.link.id.value(),
-                peer: self.peer.value(),
+                link: self.reservation.link.id.value(),
+                peer: self.reservation.peer.value(),
             });
         };
-        match peers.slots.get(usize::from(self.peer.value())) {
+        match peers.slots.get(usize::from(self.reservation.peer.value())) {
             Some(PeerSlot::Attached { generation }) if *generation == self.generation => {}
             _ => {
                 return Err(IvshmemError::PeerNotReserved {
-                    link: self.link.id.value(),
-                    peer: self.peer.value(),
+                    link: self.reservation.link.id.value(),
+                    peer: self.reservation.peer.value(),
                 });
             }
         }
-        peers.sinks.insert(self.peer, sink);
+        peers.sinks.insert(self.reservation.peer, sink);
         Ok(())
     }
 }
 
 impl Drop for PeerAttachment {
     fn drop(&mut self) {
-        self.link.detach_slot(self.peer, self.generation);
+        self.reservation
+            .link
+            .detach_slot(self.reservation.peer, self.generation);
     }
 }
 
@@ -1289,8 +1369,8 @@ impl fmt::Debug for PeerAttachment {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("PeerAttachment")
-            .field("link", &self.link.id())
-            .field("peer", &self.peer)
+            .field("link", &self.reservation.link.id())
+            .field("peer", &self.reservation.peer)
             .finish()
     }
 }
@@ -1301,10 +1381,46 @@ impl fmt::Debug for PeerAttachment {
 /// VM configuration builds. Locking stays on the configuration path with the
 /// `registry -> link` order; runtime BAR access never touches the registry.
 pub struct IvshmemLinkRegistry {
-    /// Link skeletons stay alive for the registry lifetime so reattach
-    /// validation can compare generations after every peer left.
-    links: RawSpinLock<BTreeMap<LinkId, Arc<IvshmemLink>>>,
+    table: Arc<LinkTable>,
     allocator: Arc<dyn SharedBackingAllocator>,
+}
+
+/// One registry-wide link index.
+///
+/// The table is shared with every link it owns so a link that returns to idle
+/// can drop its own entry under the same lock that guards lookups. That keeps
+/// the process-level registry bounded by the number of live links instead of
+/// every link id ever configured.
+struct LinkTable {
+    links: RawSpinLock<BTreeMap<LinkId, Arc<IvshmemLink>>>,
+}
+
+impl LinkTable {
+    /// Removes one idle entry whose only owners are this table and the calling
+    /// link.
+    ///
+    /// The caller must not hold the link state lock: this method takes the
+    /// table lock first and then inspects the link, matching the documented
+    /// `registry -> link` order. Any extra `Arc` owner - a live reservation, an
+    /// attachment, or a concurrent lookup that already cloned the entry -
+    /// keeps the entry, so a busy link is never removed.
+    fn prune_idle_entry(&self, id: LinkId) {
+        let removed = {
+            let mut links = self.links.lock_irqsave();
+            let Some(entry) = links.get(&id) else {
+                return;
+            };
+            // The calling link holds one strong reference and this table holds
+            // the other; any further owner belongs to a live configuration.
+            if Arc::strong_count(entry) != 2 || !entry.is_idle() {
+                return;
+            }
+            links.remove(&id)
+        };
+        // The entry is released outside the registry lock so its allocator and
+        // epoch fields cannot run user code while lookups are blocked.
+        drop(removed);
+    }
 }
 
 impl IvshmemLinkRegistry {
@@ -1315,7 +1431,9 @@ impl IvshmemLinkRegistry {
     /// registry guarantees by holding one clone itself.
     pub fn new(allocator: Arc<dyn SharedBackingAllocator>) -> Self {
         Self {
-            links: RawSpinLock::new(BTreeMap::new()),
+            table: Arc::new(LinkTable {
+                links: RawSpinLock::new(BTreeMap::new()),
+            }),
             allocator,
         }
     }
@@ -1326,9 +1444,8 @@ impl IvshmemLinkRegistry {
     ///
     /// Returns [`IvshmemError::PeerOutOfProfile`] for peers outside the link
     /// profile, [`IvshmemError::PeerAlreadyReserved`] when another
-    /// configuration holds the slot, [`IvshmemError::PeerRetired`] when the
-    /// slot was released earlier, and [`IvshmemError::AllocationFailed`] when
-    /// the link backing cannot be allocated.
+    /// configuration holds the slot, and [`IvshmemError::AllocationFailed`]
+    /// when the link backing cannot be allocated.
     pub fn reserve(&self, link_id: u32, peer_id: u16) -> Result<PeerReservation, IvshmemError> {
         self.reserve_with_profile(link_id, peer_id, LinkProfile::baseline())
     }
@@ -1370,22 +1487,29 @@ impl IvshmemLinkRegistry {
             })
         };
         let existing = {
-            let links = self.links.lock_irqsave();
+            let links = self.table.links.lock_irqsave();
             links.get(&id).cloned()
         };
         if let Some(link) = existing {
             check_profile(&link)?;
             link.reserve_peer(peer)?;
-            return Ok(PeerReservation { link, peer });
+            return Ok(PeerReservation {
+                inner: Arc::new(PeerReservationInner { link, peer }),
+            });
         }
 
         // A new link becomes visible only after its first backing and peer
         // reservation are valid. An allocation failure therefore leaves no
         // frozen profile in the registry and a later call may retry.
-        let candidate = Arc::new(IvshmemLink::new(id, profile, Arc::clone(&self.allocator))?);
+        let candidate = Arc::new(IvshmemLink::new(
+            id,
+            profile,
+            Arc::clone(&self.allocator),
+            &self.table,
+        )?);
         candidate.reserve_peer(peer)?;
         let (link, already_reserved) = {
-            let mut links = self.links.lock_irqsave();
+            let mut links = self.table.links.lock_irqsave();
             match links.get(&id).cloned() {
                 Some(link) => (link, false),
                 None => {
@@ -1398,7 +1522,15 @@ impl IvshmemLinkRegistry {
             check_profile(&link)?;
             link.reserve_peer(peer)?;
         }
-        Ok(PeerReservation { link, peer })
+        Ok(PeerReservation {
+            inner: Arc::new(PeerReservationInner { link, peer }),
+        })
+    }
+
+    /// Returns the number of links currently registered.
+    #[cfg(test)]
+    fn registered_links(&self) -> usize {
+        self.table.links.lock_irqsave().len()
     }
 }
 
@@ -1481,13 +1613,13 @@ mod tests {
     }
 
     impl IvshmemEventSink for RegisterSink {
-        fn deliver(&self, _event: DoorbellEvent) -> Result<(), IvshmemError> {
-            self.0.lock().unwrap().record_event();
+        fn deliver(&self, event: DoorbellEvent) -> Result<(), IvshmemError> {
+            self.0.lock().unwrap().record_doorbell(event.source());
             Ok(())
         }
 
         fn peer_epoch_changed(&self, _peer: PeerId, _epoch: u64) -> Result<(), IvshmemError> {
-            self.0.lock().unwrap().record_event();
+            self.0.lock().unwrap().record_epoch_change();
             Ok(())
         }
     }
@@ -1626,7 +1758,7 @@ mod tests {
     }
 
     #[test]
-    fn recreating_a_dead_link_retires_the_old_backing() {
+    fn a_finished_lifecycle_zeroes_its_backing_and_reallocates_it() {
         let registry = registry();
         let peer = registry.reserve(1, 0).unwrap();
         let stale = peer.link().backing().unwrap();
@@ -1644,20 +1776,22 @@ mod tests {
     }
 
     #[test]
-    fn retired_peer_blocks_reservation_until_the_link_is_destroyed() {
+    fn a_released_slot_is_immediately_reusable() {
         let registry = registry();
         let peer0 = registry.reserve(1, 0).unwrap();
         let peer1 = registry.reserve(1, 1).unwrap();
         drop(peer0);
-        assert_eq!(
-            registry.reserve(1, 0).unwrap_err(),
-            IvshmemError::PeerRetired { link: 1, peer: 0 }
-        );
         // The surviving peer keeps the link alive.
         assert!(registry.reserve(1, 1).is_err());
+
+        let reused = registry.reserve(1, 0).unwrap();
+        assert!(Arc::ptr_eq(reused.link(), peer1.link()));
+        assert_eq!(reused.peer_id().value(), 0);
+        assert_eq!(reused.link().max_peers(), MAX_PEERS);
+
         drop(peer1);
-        let recreated = registry.reserve(1, 0).unwrap();
-        assert_eq!(recreated.peer_id().value(), 0);
+        drop(reused);
+        assert_eq!(registry.registered_links(), 0);
     }
 
     #[test]
@@ -1678,21 +1812,165 @@ mod tests {
     }
 
     #[test]
+    fn releasing_a_slot_clears_its_entry_payload_and_advances_its_epoch() {
+        let registry = registry();
+        let peer0 = registry.reserve(1, 0).unwrap();
+        let peer1 = registry.reserve(1, 1).unwrap();
+        let attachment1 = peer1.attach().unwrap();
+        let sink1 = EventRecorder::new();
+        attachment1.set_event_sink(sink1.clone()).unwrap();
+
+        let link = Arc::clone(peer0.link());
+        let peer0_id = peer0.peer_id();
+        let epoch_offset = link
+            .layout()
+            .peer_epoch_offset(peer0_id, link.max_peers())
+            .unwrap();
+        let output = link.layout().outputs()[usize::from(peer0_id.value())];
+        let initial_epoch = link
+            .backing()
+            .unwrap()
+            .read_u64_acquire(epoch_offset)
+            .unwrap();
+        link.publish_state(peer0_id, 0x1111).unwrap();
+        link.backing()
+            .unwrap()
+            .write(output.offset(), 8, 0xdead_beef_dead_beef)
+            .unwrap();
+
+        drop(peer0);
+
+        // The surviving reservation keeps the link active, so every release
+        // side effect is visible through the same backing.
+        let backing = link.backing().unwrap();
+        assert_eq!(backing.read(0, 4).unwrap(), 0);
+        assert_eq!(backing.read(output.offset(), 8).unwrap(), 0);
+        assert_eq!(
+            backing.read_u64_acquire(epoch_offset).unwrap(),
+            initial_epoch + 1
+        );
+        assert_eq!(sink1.epochs(), vec![(peer0_id, initial_epoch + 1)]);
+        // The first 8 KiB section is peer 1's own output and stays untouched.
+        assert_eq!(backing.read(0x8000, 8).unwrap(), 0);
+
+        // The slot is vacant again inside the same link lifetime.
+        let reused = registry.reserve(1, 0).unwrap();
+        assert!(Arc::ptr_eq(reused.link(), &link));
+        assert_eq!(registry.registered_links(), 1);
+    }
+
+    #[test]
+    fn an_idle_link_is_pruned_from_the_registry() {
+        let allocator = Arc::new(TestAllocator::default());
+        let registry = IvshmemLinkRegistry::new(allocator.clone());
+
+        let first = registry.reserve(1, 0).unwrap();
+        let first_backing = first.link().backing().unwrap();
+        assert_eq!(registry.registered_links(), 1);
+        drop(first);
+        // The whole lifecycle ended, so the registry entry is gone and the next
+        // reservation allocates fresh frames.
+        assert_eq!(registry.registered_links(), 0);
+        assert_eq!(first_backing.read(0, 4).unwrap(), 0);
+
+        // A handle that outlives its reservation keeps the entry, so the next
+        // reservation continues in the same link and reuses its backing.
+        let retained = registry.reserve(1, 0).unwrap();
+        let retained_link = Arc::clone(retained.link());
+        let retained_backing = retained.link().backing().unwrap();
+        assert!(!Arc::ptr_eq(&first_backing, &retained_backing));
+        drop(retained);
+        assert_eq!(registry.registered_links(), 1);
+
+        let resumed = registry.reserve(1, 0).unwrap();
+        assert!(Arc::ptr_eq(resumed.link(), &retained_link));
+        // The link object survives, but each lifecycle owns a freshly zeroed
+        // backing of its own.
+        assert!(!Arc::ptr_eq(
+            &resumed.link().backing().unwrap(),
+            &retained_backing
+        ));
+        drop(resumed);
+        assert_eq!(registry.registered_links(), 1);
+        let retained_link_id = retained_link.id();
+        drop(retained_link);
+        assert_eq!(registry.registered_links(), 1);
+
+        // The retained entry is still reusable, and releasing that reuse prunes
+        // it because nothing else owns the link any more.
+        let last = registry.reserve(1, 0).unwrap();
+        assert_eq!(last.link().id(), retained_link_id);
+        drop(last);
+        assert_eq!(registry.registered_links(), 0);
+        // Every activation allocated the exact section extent of the profile.
+        let expected = LinkProfile::baseline().sections_size();
+        assert!(
+            allocator
+                .allocated_sizes()
+                .iter()
+                .all(|size| *size == expected)
+        );
+        assert!(!allocator.allocated_sizes().is_empty());
+    }
+
+    #[test]
     fn reservation_drop_while_attached_stays_consistent() {
         let registry = registry();
-        let attachment = {
-            let reservation = registry.reserve(1, 0).unwrap();
-            reservation.attach().unwrap()
-        };
-        // The dropped reservation retired the slot; the stale attachment must
-        // not resurrect it, and the link stays alive through the attachment.
+        let reservation = registry.reserve(1, 0).unwrap();
+        let peer = reservation.peer_id();
+        let max_peers = reservation.link().max_peers();
+        let state_offset = reservation
+            .link()
+            .layout()
+            .state_entry_offset(peer, max_peers)
+            .unwrap();
+        let epoch_offset = reservation
+            .link()
+            .layout()
+            .peer_epoch_offset(peer, max_peers)
+            .unwrap();
+        let output = reservation.link().layout().outputs()[usize::from(peer.value())];
+        let backing = reservation.link().backing().unwrap();
+        reservation.link().publish_state(peer, 0x1111).unwrap();
+        backing.write(output.offset(), 8, 0xfeed_face).unwrap();
+        let epoch = backing.read_u64_acquire(epoch_offset).unwrap();
+        let attachment = reservation.attach().unwrap();
+
+        drop(reservation);
+
+        // The live attachment inherits the reservation's ownership: the slot
+        // stays attached, so its state entry and private payload survive and no
+        // new configuration identity may take the same peer id while the
+        // endpoint is still running.
+        assert!(attachment.is_current());
         assert_eq!(
             registry.reserve(1, 0).unwrap_err(),
-            IvshmemError::PeerRetired { link: 1, peer: 0 }
+            IvshmemError::PeerAlreadyReserved { link: 1, peer: 0 }
         );
+        assert_eq!(backing.read(state_offset, 4).unwrap(), 0x1111);
+        assert_eq!(backing.read(output.offset(), 8).unwrap(), 0xfeed_face);
+        assert_eq!(
+            backing.read_u64_acquire(epoch_offset).unwrap(),
+            epoch,
+            "a reservation drop must not release the attached slot"
+        );
+        // The endpoint still owns a usable attachment generation.
+        attachment.reset().unwrap();
+        assert_eq!(backing.read(state_offset, 4).unwrap(), 0);
+
         drop(attachment);
+
+        // The last holder released the slot: only now does the link go idle, and
+        // a restarted configuration may reuse the identity in a fresh lifecycle.
+        assert_eq!(registry.registered_links(), 0);
         let recreated = registry.reserve(1, 0).unwrap();
-        recreated.attach().unwrap();
+        let recreated_attachment = recreated.attach().unwrap();
+        // The restarted configuration runs in a fresh lifecycle: its own zeroed
+        // backing, not the ended one.
+        let recreated_backing = recreated.link().backing().unwrap();
+        assert!(!Arc::ptr_eq(&backing, &recreated_backing));
+        assert_eq!(recreated_backing.read(state_offset, 4).unwrap(), 0);
+        drop(recreated_attachment);
     }
 
     #[test]
@@ -1827,8 +2105,7 @@ mod tests {
         // are neither Clone nor re-attachable while held. This white-box
         // handle exercises the generation guard on purpose.
         let stale = PeerAttachment {
-            link: Arc::clone(reservation.link()),
-            peer: reservation.peer_id(),
+            reservation: Arc::clone(&reservation.inner),
             generation: current.generation.wrapping_sub(1),
         };
         let epoch_offset = reservation
@@ -2007,19 +2284,34 @@ mod tests {
             .peer_epoch_offset(attachment3.peer_id(), link.max_peers())
             .unwrap();
         let initial = link.backing().unwrap().read_u64_acquire(offset).unwrap();
-        link.publish_state(attachment3.peer_id(), 0x66).unwrap();
+        let peer3_id = attachment3.peer_id();
+        link.publish_state(peer3_id, 0x66).unwrap();
 
+        // The reservation drop alone releases nothing while its endpoint is
+        // still attached: the attachment owns the reservation.
         drop(peer3);
+        assert_eq!(
+            link.backing().unwrap().read_u64_acquire(offset).unwrap(),
+            initial
+        );
+        assert!(sink2.epochs().is_empty());
+
+        // Detaching ends the endpoint generation and the last owner then
+        // releases the slot, so both publish to the surviving peer.
+        drop(attachment3);
         let after_release = link.backing().unwrap().read_u64_acquire(offset).unwrap();
-        assert_eq!(after_release, initial + 1);
-        assert_eq!(sink2.epochs(), vec![(attachment3.peer_id(), after_release)]);
+        assert_eq!(after_release, initial + 2);
+        assert_eq!(
+            sink2.epochs(),
+            vec![(peer3_id, initial + 1), (peer3_id, after_release)]
+        );
         assert!(sink3.epochs().is_empty());
         assert_eq!(
             link.backing()
                 .unwrap()
                 .read(
                     link.layout()
-                        .state_entry_offset(attachment3.peer_id(), link.max_peers())
+                        .state_entry_offset(peer3_id, link.max_peers())
                         .unwrap(),
                     4,
                 )
@@ -2087,11 +2379,16 @@ mod tests {
             .with_bar2_cache_policy(Bar2CachePolicy::WriteBack)
             .unwrap();
         assert_eq!(write_back.bar2_cache_policy(), Bar2CachePolicy::WriteBack);
-        assert!(
-            LinkProfile::new(3, 0, 0x1000)
-                .unwrap()
-                .with_bar2_cache_policy(Bar2CachePolicy::WriteBack)
-                .is_err()
+        // Write-back is no longer tied to the two-peer profile; only a shared
+        // common section keeps it out, because several writers would alias the
+        // same cache lines there.
+        let three_peer_write_back = LinkProfile::new(3, 0, 0x1000)
+            .unwrap()
+            .with_bar2_cache_policy(Bar2CachePolicy::WriteBack)
+            .unwrap();
+        assert_eq!(
+            three_peer_write_back.bar2_cache_policy(),
+            Bar2CachePolicy::WriteBack
         );
         assert!(
             LinkProfile::new(2, 0x1000, 0x1000)
@@ -2143,8 +2440,15 @@ mod tests {
                 .with_message_lanes()
                 .is_err()
         );
+        // Two remote lanes of 0x2800 each round down to one 8 KiB stride per
+        // lane, which is exactly the version-2 zero-hole channel size.
+        let dense = LinkProfile::new(3, 0, 0x5000)
+            .unwrap()
+            .with_message_lanes()
+            .unwrap();
+        assert!(dense.message_lanes());
         assert!(
-            LinkProfile::new(3, 0, 0x5000)
+            LinkProfile::new(3, 0, 0x3000)
                 .unwrap()
                 .with_message_lanes()
                 .is_err()
@@ -2168,7 +2472,7 @@ mod tests {
     #[test]
     fn message_lane_bar2_has_checked_empty_and_payload_minima() {
         const REMOTE_PEERS: u64 = 99;
-        const EMPTY_LANE: u64 = 12 * 1024;
+        const EMPTY_LANE: u64 = 8 * 1024;
         const PAYLOAD_LANE: u64 = 16 * 1024;
 
         let empty =
@@ -2182,6 +2486,16 @@ mod tests {
                 .unwrap();
         assert_eq!(with_payload.bar2_size(), MESSAGE_LANES_MAX_BAR2_SIZE);
         assert!(LinkProfile::new_message_lanes(MESSAGE_LANES_MAX_PEERS, 0, 0x29_0000).is_err());
+        // The allocation is the exact section extent, not the power-of-two BAR.
+        assert_eq!(
+            empty.sections_size(),
+            0x1000 + 100 * REMOTE_PEERS * EMPTY_LANE
+        );
+        assert_eq!(
+            with_payload.sections_size(),
+            0x1000 + 100 * REMOTE_PEERS * PAYLOAD_LANE
+        );
+        assert!(empty.sections_size() < empty.bar2_size());
         assert!(
             LinkProfile::new_message_lanes(
                 MESSAGE_LANES_MAX_PEERS + 1,
@@ -2241,7 +2555,8 @@ mod tests {
             .reserve_with_profile(1, 0, LinkProfile::new(1, 0, 0x2000).unwrap())
             .unwrap();
         assert_eq!(reservation.link().profile().output_size(), 0x2000);
-        assert!(allocator.allocated_sizes().contains(&SHARED_MEMORY_SIZE));
+        // The backing covers the state page plus the single output section.
+        assert_eq!(allocator.allocated_sizes(), vec![0x3000]);
     }
 
     #[test]
@@ -2260,8 +2575,10 @@ mod tests {
         assert_eq!(second.link().layout().bar2_size(), profile.bar2_size());
         assert_eq!(
             allocator.allocated_sizes(),
-            vec![profile.bar2_size(), profile.bar2_size()]
+            vec![profile.sections_size(), profile.sections_size()]
         );
+        assert_eq!(profile.sections_size(), 0x1000 + 2 * 0x7000);
+        assert!(profile.sections_size() < profile.bar2_size());
     }
 
     #[test]
