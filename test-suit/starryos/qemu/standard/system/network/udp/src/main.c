@@ -317,9 +317,139 @@ static int loopback_round_trip(void)
     return failed ? -1 : 0;
 }
 
+static int send_with_ttl(int fd, const struct sockaddr_in *destination, char payload,
+                         int ttl)
+{
+    if (syscall(SYS_setsockopt, fd, IPPROTO_IP, IP_TTL, &ttl, sizeof(ttl)) < 0 ||
+        syscall(SYS_sendto, fd, &payload, 1, 0, destination, sizeof(*destination)) != 1) {
+        printf("UDP TTL send: ttl=%d errno=%d\n", ttl, errno);
+        return -1;
+    }
+    return 0;
+}
+
+static int receive_with_ttl(int fd, char expected_payload, int expected_ttl,
+                            int expected_tos, int flags, int short_control)
+{
+    struct pollfd pending = { .fd = fd, .events = POLLIN };
+    if (syscall(SYS_poll, &pending, 1, 1000) != 1 || pending.revents != POLLIN) {
+        printf("UDP TTL poll: errno=%d events=%x\n", errno, pending.revents);
+        return -1;
+    }
+    union {
+        struct cmsghdr alignment;
+        char bytes[CMSG_SPACE(sizeof(int)) + CMSG_SPACE(1)];
+    } control = {0};
+    char payload = 0;
+    struct iovec iov = { .iov_base = &payload, .iov_len = sizeof(payload) };
+    struct msghdr msg = {
+        .msg_iov = &iov,
+        .msg_iovlen = 1,
+        .msg_control = control.bytes,
+        .msg_controllen = short_control ? CMSG_LEN(0) : sizeof(control.bytes),
+    };
+    long received = syscall(SYS_recvmsg, fd, &msg, flags | MSG_DONTWAIT);
+    if (received != 1 || payload != expected_payload ||
+        !!(msg.msg_flags & MSG_CTRUNC) != short_control || (msg.msg_flags & MSG_TRUNC)) {
+        printf("UDP TTL recv: bytes=%ld payload=%d flags=%x errno=%d\n",
+               received, payload, msg.msg_flags, errno);
+        return -1;
+    }
+    if (short_control) {
+        return 0;
+    }
+    int got_ttl = -1;
+    int got_tos = -1;
+    for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg;
+         cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+        if (cmsg->cmsg_level != IPPROTO_IP) {
+            return -1;
+        }
+        if (cmsg->cmsg_type == IP_TTL && cmsg->cmsg_len == CMSG_LEN(sizeof(int))) {
+            memcpy(&got_ttl, CMSG_DATA(cmsg), sizeof(got_ttl));
+        } else if (cmsg->cmsg_type == IP_TOS && cmsg->cmsg_len == CMSG_LEN(1)) {
+            got_tos = *(unsigned char *)CMSG_DATA(cmsg);
+        } else {
+            return -1;
+        }
+    }
+    if (got_ttl != expected_ttl || got_tos != expected_tos) {
+        printf("UDP TTL metadata: ttl=%d/%d tos=%d/%d\n", got_ttl, expected_ttl,
+               got_tos, expected_tos);
+        return -1;
+    }
+    return 0;
+}
+
+/* Metadata belongs to each queued packet; the receive switch belongs to the
+ * socket shared by dup, and must not enable it on an independent socket. */
+static int received_ttl_tracks_datagrams(void)
+{
+    int rx = socket(AF_INET, SOCK_DGRAM, 0);
+    int tx = socket(AF_INET, SOCK_DGRAM, 0);
+    int other = socket(AF_INET, SOCK_DGRAM, 0);
+    int duplicate = -1;
+    int failed = 1;
+    if (rx < 0 || tx < 0 || other < 0 || bind_any(rx, 0) < 0 ||
+        bind_any(tx, 0) < 0 || bind_any(other, 0) < 0) {
+        goto out;
+    }
+    duplicate = dup(rx);
+    int one = 1;
+    int tos = 0x28;
+    if (duplicate < 0 ||
+        syscall(SYS_setsockopt, duplicate, IPPROTO_IP, IP_RECVTTL, &one, sizeof(one)) < 0) {
+        printf("UDP TTL enable: errno=%d\n", errno);
+        goto out;
+    }
+    int enabled = -1;
+    socklen_t length = sizeof(enabled);
+    if (syscall(SYS_getsockopt, rx, IPPROTO_IP, IP_RECVTTL, &enabled, &length) < 0 ||
+        enabled != 1 || length != sizeof(enabled) ||
+        syscall(SYS_setsockopt, rx, IPPROTO_IP, IP_RECVTOS, &one, sizeof(one)) < 0 ||
+        syscall(SYS_setsockopt, tx, IPPROTO_IP, IP_TOS, &tos, sizeof(tos)) < 0) {
+        goto out;
+    }
+    struct sockaddr_in destination = {
+        .sin_family = AF_INET,
+        .sin_port = htons(local_port(rx)),
+        .sin_addr = { .s_addr = htonl(INADDR_LOOPBACK) },
+    };
+    if (send_with_ttl(tx, &destination, 'a', 37) < 0 ||
+        send_with_ttl(tx, &destination, 'b', 91) < 0 ||
+        receive_with_ttl(rx, 'a', 37, tos, MSG_PEEK, 0) < 0 ||
+        receive_with_ttl(duplicate, 'a', 37, tos, 0, 0) < 0 ||
+        receive_with_ttl(rx, 'b', 91, tos, 0, 0) < 0 ||
+        send_with_ttl(tx, &destination, 'c', 63) < 0 ||
+        receive_with_ttl(rx, 'c', 63, tos, MSG_PEEK, 1) < 0 ||
+        receive_with_ttl(rx, 'c', 63, tos, 0, 0) < 0) {
+        goto out;
+    }
+    int zero = 0;
+    if (syscall(SYS_setsockopt, rx, IPPROTO_IP, IP_RECVTTL, &zero, sizeof(zero)) < 0 ||
+        send_with_ttl(tx, &destination, 'd', 123) < 0 ||
+        receive_with_ttl(rx, 'd', -1, tos, 0, 0) < 0) {
+        goto out;
+    }
+    destination.sin_port = htons(local_port(other));
+    if (send_with_ttl(tx, &destination, 'e', 17) < 0 ||
+        receive_with_ttl(other, 'e', -1, -1, 0, 0) < 0) {
+        goto out;
+    }
+    failed = 0;
+    printf("UDP TTL: queued hop limits, PEEK/CTRUNC, dup, disable and TOS coexistence\n");
+out:
+    if (duplicate >= 0) close(duplicate);
+    if (other >= 0) close(other);
+    if (tx >= 0) close(tx);
+    if (rx >= 0) close(rx);
+    return failed ? -1 : 0;
+}
+
 int main(void)
 {
     int failed = loopback_round_trip() < 0;
+    failed |= received_ttl_tracks_datagrams() < 0;
     failed |= ephemeral_bind_skips_busy_ports() < 0;
     if (failed) {
         printf("UDP_TEST_FAILED\n");
