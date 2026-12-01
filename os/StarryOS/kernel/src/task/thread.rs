@@ -996,12 +996,11 @@ impl Thread {
         self.security.cred.lock().clone()
     }
 
-    /// Publishes a credential snapshot for this thread only.
+    /// Publishes an already allocated credential snapshot for this thread only.
     ///
     /// Linux raw credential syscalls affect their calling thread. C library
     /// set-ID wrappers coordinate any required process-wide synchronization.
-    pub fn set_cred(&self, new_cred: Cred) {
-        let new_cred = Arc::new(new_cred);
+    pub fn set_cred(&self, new_cred: Arc<Cred>) {
         let previous = {
             let mut current = self.security.cred.lock();
             core::mem::replace(&mut *current, new_cred)

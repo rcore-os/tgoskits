@@ -90,7 +90,7 @@ pub fn init_candidates(paths: &[String], init_args: &[String], envs: &[String]) 
     let prepared_image = image_builder
         .finish(loaded_image)
         .expect("loaded init image token no longer matches its address space");
-    let (uspace, entry_vaddr, ustack_top, auxv) = prepared_image.into_parts();
+    let (uspace, entry_vaddr, ustack_top, auxv, ()) = prepared_image.into_parts();
 
     let uctx = UserContext::new(entry_vaddr.into(), ustack_top, 0);
 

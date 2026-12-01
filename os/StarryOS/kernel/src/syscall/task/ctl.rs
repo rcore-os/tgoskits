@@ -5,6 +5,7 @@
 //! translate between userspace's split `u32` capability arrays and StarryOS's
 //! internal `Cred` bitmap fields.
 
+use alloc::sync::Arc;
 use core::mem::{offset_of, size_of};
 
 use ax_io::Read;
@@ -278,7 +279,7 @@ pub fn sys_capset(
     new.cap_permitted = permitted;
     new.cap_inheritable = inheritable;
     new.sanitize_capabilities();
-    thread.set_cred(new);
+    thread.set_cred(Arc::new(new));
     Ok(0)
 }
 
@@ -512,7 +513,7 @@ pub fn sys_prctl(
             let thread = current.as_thread();
             let mut new = (*thread.cred()).clone();
             new.set_keep_capabilities(arg2 != 0);
-            thread.set_cred(new);
+            thread.set_cred(Arc::new(new));
         }
         PR_CAPBSET_READ => {
             // Query whether a capability is still present in the bounding set.
@@ -541,7 +542,7 @@ pub fn sys_prctl(
             new.cap_bounding &= !bit;
             new.cap_ambient &= !bit;
             new.sanitize_capabilities();
-            thread.set_cred(new);
+            thread.set_cred(Arc::new(new));
         }
         PR_CAP_AMBIENT => {
             // Manage the ambient capability set.  Ambient capabilities are
@@ -571,7 +572,7 @@ pub fn sys_prctl(
                     let mut new = (*old).clone();
                     new.cap_ambient |= bit;
                     new.sanitize_capabilities();
-                    thread.set_cred(new);
+                    thread.set_cred(Arc::new(new));
                 }
                 PR_CAP_AMBIENT_LOWER => {
                     if arg3 > CAP_LAST_CAP as usize || arg4 != 0 || arg5 != 0 {
@@ -580,7 +581,7 @@ pub fn sys_prctl(
                     let bit = cap_bit(arg3 as u32)?;
                     let mut new = (*old).clone();
                     new.cap_ambient &= !bit;
-                    thread.set_cred(new);
+                    thread.set_cred(Arc::new(new));
                 }
                 PR_CAP_AMBIENT_CLEAR_ALL => {
                     if arg3 != 0 || arg4 != 0 || arg5 != 0 {
@@ -588,7 +589,7 @@ pub fn sys_prctl(
                     }
                     let mut new = (*old).clone();
                     new.cap_ambient = 0;
-                    thread.set_cred(new);
+                    thread.set_cred(Arc::new(new));
                 }
                 _ => return Err(StarryError::InvalidInput),
             }
@@ -618,7 +619,7 @@ pub fn sys_prctl(
 
             let mut new = (*old).clone();
             new.securebits = requested;
-            thread.set_cred(new);
+            thread.set_cred(Arc::new(new));
         }
         PR_GET_DUMPABLE => {
             // man 2 prctl PR_GET_DUMPABLE: returns current dumpable value
@@ -769,8 +770,6 @@ fn mempolicy_validation_rules_hold_for_test() -> bool {
 
 #[cfg(all(test, not(axtest)))]
 fn capability_data_conversion_rules_hold_for_test() -> bool {
-    use alloc::sync::Arc;
-
     // cap_bit: rejects out-of-range cap numbers, returns the correct bit otherwise.
     matches!(cap_bit(0), Ok(value) if value == 1u64 << 0)
         && matches!(cap_bit(1), Ok(value) if value == 1u64 << 1)

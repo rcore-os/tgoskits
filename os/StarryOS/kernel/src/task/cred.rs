@@ -12,8 +12,8 @@ use linux_raw_sys::general::CAP_SYS_RAWIO;
 use linux_raw_sys::general::{
     CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER, CAP_IPC_LOCK, CAP_KILL,
     CAP_LAST_CAP, CAP_MKNOD, CAP_NET_RAW, CAP_PERFMON, CAP_SETGID, CAP_SETPCAP, CAP_SETUID,
-    CAP_SYS_ADMIN, CAP_SYS_BOOT, CAP_SYS_CHROOT, CAP_SYS_MODULE, CAP_SYS_NICE, CAP_SYS_PTRACE, CAP_SYS_RESOURCE,
-    CAP_SYS_TIME,
+    CAP_SYS_ADMIN, CAP_SYS_BOOT, CAP_SYS_CHROOT, CAP_SYS_MODULE, CAP_SYS_NICE, CAP_SYS_PTRACE,
+    CAP_SYS_RESOURCE, CAP_SYS_TIME,
 };
 
 const CAP_MASK: u64 = (1u64 << (CAP_LAST_CAP + 1)) - 1;
@@ -320,6 +320,15 @@ impl Cred {
         self.keep_capabilities
     }
 
+    /// Clears the exec-inherited KEEP_CAPS value without changing its lock bit.
+    /// Returns whether either stored representation changed.
+    pub(crate) fn clear_exec_keep_capabilities(&mut self) -> bool {
+        let changed = self.keep_capabilities || self.securebits & SECBIT_KEEP_CAPS != 0;
+        self.keep_capabilities = false;
+        self.securebits &= !SECBIT_KEEP_CAPS;
+        changed
+    }
+
     /// Update the per-credential `PR_SET_KEEPCAPS` state.
     pub fn set_keep_capabilities(&mut self, enabled: bool) {
         self.keep_capabilities = enabled;
@@ -454,7 +463,7 @@ fn credential_capability_rules_hold_for_test() -> bool {
 
 #[cfg(all(test, not(axtest)))]
 mod tests {
-    use super::{Cred, SECBIT_NO_SETUID_FIXUP};
+    use super::{Cred, SECBIT_KEEP_CAPS, SECBIT_NO_SETUID_FIXUP};
 
     #[test]
     fn real_id_access_applies_identity_and_capability_fixups() {
@@ -479,6 +488,17 @@ mod tests {
         let access = setuid_root.for_real_id_access();
         assert_eq!((access.fsuid, access.fsgid), (1000, 100));
         assert_eq!(access.cap_effective, setuid_root.cap_effective);
+    }
+
+    #[test]
+    fn exec_clears_keep_caps_value_without_unlocking_policy() {
+        let mut cred = Cred::root();
+        let preserved = SECBIT_NO_SETUID_FIXUP | (SECBIT_KEEP_CAPS << 1);
+        cred.securebits = preserved | SECBIT_KEEP_CAPS;
+        cred.set_keep_capabilities(true);
+        cred.clear_exec_keep_capabilities();
+        assert!(!cred.keep_capabilities());
+        assert_eq!(cred.securebits, preserved);
     }
 
     #[test]
