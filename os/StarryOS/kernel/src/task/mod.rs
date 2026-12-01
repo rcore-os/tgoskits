@@ -28,6 +28,7 @@ mod signal;
 mod signal_publication;
 mod stat;
 mod thread;
+mod thread_scheduling;
 mod timer;
 #[cfg(target_arch = "loongarch64")]
 mod unaligned;
@@ -428,7 +429,8 @@ pub(crate) mod process_group_probe {
         ARMED.store(true, Ordering::Release);
         ProbeWindow {
             acquisitions: ACQUISITIONS.load(Ordering::Acquire),
-            acquisitions_with_irqs_disabled: ACQUISITIONS_WITH_IRQS_DISABLED.load(Ordering::Acquire),
+            acquisitions_with_irqs_disabled: ACQUISITIONS_WITH_IRQS_DISABLED
+                .load(Ordering::Acquire),
         }
     }
 
