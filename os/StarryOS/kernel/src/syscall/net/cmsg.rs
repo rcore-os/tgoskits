@@ -22,17 +22,22 @@ pub enum CMsg {
     Rights { fds: Vec<Arc<dyn FileLike>> },
 }
 impl CMsg {
-    pub fn parse(hdr: &cmsghdr, data: &[u8]) -> StarryResult<Self> {
+    /// A valid empty rights message has no ancillary effect, like Linux
+    /// scm_fp_copy(), and must not create a transport control-message mark.
+    pub fn parse(hdr: &cmsghdr, data: &[u8]) -> StarryResult<Option<Self>> {
         if hdr.cmsg_len < size_of::<cmsghdr>() {
             return Err(StarryError::InvalidInput);
         }
         if data.len() != hdr.cmsg_len - size_of::<cmsghdr>() {
             return Err(StarryError::InvalidInput);
         }
-        Ok(match (hdr.cmsg_level as u32, hdr.cmsg_type as u32) {
+        Ok(Some(match (hdr.cmsg_level as u32, hdr.cmsg_type as u32) {
             (SOL_SOCKET, SCM_RIGHTS) => {
                 if !data.len().is_multiple_of(size_of::<i32>()) {
                     return Err(StarryError::InvalidInput);
+                }
+                if data.is_empty() {
+                    return Ok(None);
                 }
                 // Linux caps a single SCM_RIGHTS at SCM_MAX_FD (253) fds;
                 // more fails with EINVAL (net/core/scm.c scm_fp_copy).
@@ -53,7 +58,7 @@ impl CMsg {
             _ => {
                 return Err(StarryError::InvalidInput);
             }
-        })
+        }))
     }
 }
 
