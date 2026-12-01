@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include "test_framework.h"
 
 #include <elf.h>
@@ -5,8 +6,12 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
-#include <sys/auxv.h>
+#include <fcntl.h>
+#include <sched.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
+#include <sys/auxv.h>
 #include <unistd.h>
 
 #ifndef AT_SECURE
@@ -149,14 +154,24 @@ static void check_at_random(const char *self)
     CHECK(memcmp(own, first, 16) != 0, "AT_RANDOM differs from the parent's");
 }
 
-int main(int argc, char **argv)
+static void check_extended_auxv(const char *self)
 {
-    if (argc == 2 && strcmp(argv[1], PRINT_AT_RANDOM) == 0) {
-        const unsigned char *bytes = (const unsigned char *)getauxval(AT_RANDOM);
-        return bytes != NULL && write(STDOUT_FILENO, bytes, 16) == 16 ? 0 : 1;
-    }
+    unsigned long clktck = 0;
+    CHECK(find_auxv_value(AT_CLKTCK, &clktck) == 1, "AT_CLKTCK is present");
+    CHECK(clktck == 100, "AT_CLKTCK is USER_HZ");
+    CHECK(sysconf(_SC_CLK_TCK) == 100, "sysconf(_SC_CLK_TCK) is USER_HZ");
 
-    TEST_START("ELF auxiliary vector process ABI");
+    unsigned long flags = 1;
+    CHECK(find_auxv_value(AT_FLAGS, &flags) == 1, "AT_FLAGS is present");
+    CHECK(flags == 0, "AT_FLAGS is zero for a normal exec");
+
+    check_at_random(self);
+
+}
+
+static int check_current_identity(unsigned long expected_secure)
+{
+    TEST_START("ELF auxiliary vector process identity ABI");
 
     check_auxv_terminator();
 
@@ -164,8 +179,9 @@ int main(int argc, char **argv)
     int secure_found = find_auxv_value(AT_SECURE, &secure);
     CHECK(secure_found == 1, "AT_SECURE is present in initial auxv");
     if (secure_found == 1) {
-        CHECK(secure == 0, "normal non-setuid exec has AT_SECURE=0");
-        check_getauxval_entry(AT_SECURE, 0, "getauxval(AT_SECURE) == 0");
+        CHECK(secure == expected_secure, "AT_SECURE matches the exec identity rule");
+        check_getauxval_entry(AT_SECURE, expected_secure,
+                             "getauxval(AT_SECURE) matches the initial stack");
     }
 
     unsigned long uid = 0;
@@ -187,16 +203,131 @@ int main(int argc, char **argv)
     check_getauxval_entry(AT_GID, (unsigned long)getgid(), "getauxval(AT_GID) matches getgid()");
     check_getauxval_entry(AT_EGID, (unsigned long)getegid(), "getauxval(AT_EGID) matches getegid()");
 
-    unsigned long clktck = 0;
-    CHECK(find_auxv_value(AT_CLKTCK, &clktck) == 1, "AT_CLKTCK is present");
-    CHECK(clktck == 100, "AT_CLKTCK is USER_HZ");
-    CHECK(sysconf(_SC_CLK_TCK) == 100, "sysconf(_SC_CLK_TCK) is USER_HZ");
+    TEST_DONE();
+}
 
-    unsigned long flags = 1;
-    CHECK(find_auxv_value(AT_FLAGS, &flags) == 1, "AT_FLAGS is present");
-    CHECK(flags == 0, "AT_FLAGS is zero for a normal exec");
 
-    check_at_random(argv[0]);
+static int write_map(const char *path, const char *mapping)
+{
+    int fd = open(path, O_WRONLY);
+    if (fd < 0) {
+        return -1;
+    }
+    size_t length = strlen(mapping);
+    ssize_t written = write(fd, mapping, length);
+    int result = written == (ssize_t)length ? 0 : -1;
+    if (close(fd) != 0) {
+        result = -1;
+    }
+    return result;
+}
 
+enum identity_case {
+    MATCHED_IDS,
+    DISTINCT_EFFECTIVE_IDS,
+    DISTINCT_FSUID,
+    DISTINCT_FSGID,
+    FSGID_WITH_SUPPLEMENTARY_GROUP,
+    UNMAPPED_NAMESPACE,
+    MAPPED_NAMESPACE,
+};
+
+/* Each child loads the same cached ELF with a different credential snapshot. */
+static void check_reexec_identity(const char *self, enum identity_case identity,
+                                  int use_execveat)
+{
+    fflush(NULL);
+    pid_t child = fork();
+    CHECK(child >= 0, "fork one auxiliary-vector identity case");
+    if (child < 0) {
+        return;
+    }
+    if (child == 0) {
+        if (identity <= FSGID_WITH_SUPPLEMENTARY_GROUP) {
+            gid_t effective_gid = identity == DISTINCT_EFFECTIVE_IDS ? 2001 : 2000;
+            uid_t effective_uid = identity == DISTINCT_EFFECTIVE_IDS ? 1001 : 1000;
+            gid_t group = 2000;
+            if (identity == FSGID_WITH_SUPPLEMENTARY_GROUP &&
+                syscall(SYS_setgroups, 1, &group) != 0) {
+                perror("prepare supplementary exec group");
+                _exit(125);
+            }
+            if (syscall(SYS_setresgid, 2000, effective_gid, 2002) != 0 ||
+                syscall(SYS_setresuid, 1000, effective_uid, 1002) != 0) {
+                perror("prepare exec identity");
+                _exit(125);
+            }
+            if (identity == DISTINCT_FSUID) {
+                syscall(SYS_setfsuid, 1002);
+                if ((uid_t)syscall(SYS_setfsuid, (uid_t)-1) != 1002) { _exit(125); }
+            }
+            if (identity == DISTINCT_FSGID || identity == FSGID_WITH_SUPPLEMENTARY_GROUP) {
+                syscall(SYS_setfsgid, 2002);
+                if ((gid_t)syscall(SYS_setfsgid, (gid_t)-1) != 2002) { _exit(125); }
+            }
+        } else {
+            if (unshare(CLONE_NEWUSER) != 0) {
+                perror("prepare exec user namespace");
+                _exit(125);
+            }
+            if (identity == MAPPED_NAMESPACE &&
+                (write_map("/proc/self/uid_map", "1234 0 1\n") != 0 ||
+                 write_map("/proc/self/setgroups", "deny\n") != 0 ||
+                 write_map("/proc/self/gid_map", "2345 0 1\n") != 0)) {
+                perror("configure exec identity maps");
+                _exit(125);
+            }
+        }
+        char *const args[] = {(char *)self, "--identity-child",
+            (identity == DISTINCT_EFFECTIVE_IDS || identity == DISTINCT_FSGID) ? "1" : "0", NULL};
+        if (use_execveat) {
+            int fd = open(self, O_PATH);
+            if (fd < 0) {
+                perror("open execveat identity image");
+                _exit(125);
+            }
+            syscall(SYS_execveat, fd, "", args, environ, AT_EMPTY_PATH);
+        } else {
+            syscall(SYS_execve, self, args, environ);
+        }
+        perror("reexec auxiliary-vector identity image");
+        _exit(126);
+    }
+    int status = 0;
+    CHECK(waitpid(child, &status, 0) == child, "collect the reexecuted identity case");
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "exec identity entries and AT_SECURE agree with the resulting process");
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 2 && strcmp(argv[1], PRINT_AT_RANDOM) == 0) {
+        const unsigned char *bytes = (const unsigned char *)getauxval(AT_RANDOM);
+        return bytes != NULL && write(STDOUT_FILENO, bytes, 16) == 16 ? 0 : 1;
+    }
+
+    if (argc == 3 && strcmp(argv[1], "--identity-child") == 0) {
+        return check_current_identity(strtoul(argv[2], NULL, 10));
+    }
+    TEST_START("ELF auxiliary vector process ABI");
+    CHECK(geteuid() == 0, "identity conformance cases start with root credentials");
+    if (geteuid() != 0) {
+        TEST_DONE();
+    }
+    CHECK(check_current_identity(0) == 0, "initial root identity vector is valid");
+    check_extended_auxv(argv[0]);
+    char self[4096];
+    ssize_t length = readlink("/proc/self/exe", self, sizeof(self) - 1);
+    CHECK(length > 0 && (size_t)length < sizeof(self) - 1,
+          "resolve the same executable for every identity case");
+    if (length <= 0 || (size_t)length >= sizeof(self) - 1) {
+        TEST_DONE();
+    }
+    self[length] = '\0';
+    for (int api = 0; api < 2; api++) {
+        for (int identity = MATCHED_IDS; identity <= MAPPED_NAMESPACE; identity++) {
+            check_reexec_identity(self, (enum identity_case)identity, api);
+        }
+    }
     TEST_DONE();
 }
