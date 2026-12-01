@@ -609,14 +609,7 @@ impl SocketOps for UdpSocket {
 impl Pollable for UdpSocket {
     fn poll(&self) -> IoEvents {
         request_poll();
-        let Some(local_addr) = self.local_addr.try_lock() else {
-            return IoEvents::empty();
-        };
-        if local_addr.is_none() {
-            return IoEvents::empty();
-        }
-        drop(local_addr);
-
+        // A first send can bind implicitly; writability only needs TX space.
         let mut events = IoEvents::empty();
         self.with_smol_socket(|socket| {
             events.set(IoEvents::IN, socket.can_recv());
