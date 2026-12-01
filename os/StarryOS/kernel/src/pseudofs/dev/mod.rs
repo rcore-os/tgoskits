@@ -1,6 +1,7 @@
 //! Special devices
 
 mod axivc;
+mod block;
 pub(crate) mod card0;
 #[cfg(feature = "rknpu")]
 pub(crate) mod card1;
@@ -236,8 +237,16 @@ impl BlockDeviceDriver for PhysicalBlock {
 }
 
 impl DeviceDriver for PhysicalBlock {
+    fn ioctl(&self, current: &crate::task::UserTaskRef, cmd: u32, arg: usize) -> VfsResult<usize> {
+        block::ioctl(self, current, cmd, arg)
+    }
+
     fn len(&self) -> VfsResult<u64> {
-        Ok(self.0.region.num_blocks() * self.0.handle.device_info().logical_block_size as u64)
+        self.0
+            .region
+            .num_blocks()
+            .checked_mul(self.0.handle.device_info().logical_block_size as u64)
+            .ok_or(VfsError::ValueOverflow)
     }
 
     fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
