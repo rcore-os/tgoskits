@@ -685,6 +685,23 @@ pub fn current_fd_table() -> Arc<RawSpinRwLock<FileTable>> {
     FD_TABLE.clone_current().table
 }
 
+/// Pins one open description from the named thread's actual file table.
+///
+/// Scope access ends before taking the table lock. Remote inspection must not
+/// use the active task's lookup cache, especially after `unshare(CLONE_FILES)`.
+pub(crate) fn task_file_description(
+    task: &crate::task::UserTaskRef,
+    fd: u32,
+) -> StarryResult<Arc<dyn FileLike>> {
+    let table = task.as_thread().clone_scope_item(&FD_TABLE).table;
+    let description = table
+        .read()
+        .get(fd as usize)
+        .map(|descriptor| Arc::clone(&descriptor.inner))
+        .ok_or(StarryError::BadFileDescriptor)?;
+    Ok(description)
+}
+
 #[cfg(all(test, axtest))]
 static FD_TABLE_LOOKUP_READ_LOCKS: AtomicUsize = AtomicUsize::new(0);
 

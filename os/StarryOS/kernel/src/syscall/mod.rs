@@ -1238,6 +1238,14 @@ pub fn handle_syscall(
             uctx.arg2() as _,
             uctx.arg3(),
         ),
+        Sysno::kcmp => sys_kcmp(
+            current,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+            uctx.arg3(),
+            uctx.arg4(),
+        ),
         Sysno::getrandom => sys_getrandom(
             current,
             uctx.arg0() as _,
