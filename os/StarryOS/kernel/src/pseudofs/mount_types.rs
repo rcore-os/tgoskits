@@ -226,8 +226,21 @@ impl MountConfigContext for DevPtsMount {
             // Linux accepts this historical spelling; every mount is a fresh instance.
             MountParameter::Flag("newinstance") => {}
             MountParameter::Value { key: "mode", value } => self.0.slave_mode = parse_mode(value)?,
-            MountParameter::Value { key: "gid", value } => {
-                self.0.slave_gid = value.parse().map_err(|_| VfsError::InvalidInput)?;
+            MountParameter::Value {
+                key: key @ ("uid" | "gid"),
+                value,
+            } => {
+                let id = parse_mount_id(value)?;
+                let task = current_user_task();
+                let namespaces = task.as_thread().proc_data.namespace_snapshot();
+                let namespace = namespaces.user_ns.lock();
+                if key == "uid" {
+                    self.0.slave_uid =
+                        Some(namespace.to_kernel_uid(id).ok_or(VfsError::InvalidInput)?);
+                } else {
+                    self.0.slave_gid =
+                        Some(namespace.to_kernel_gid(id).ok_or(VfsError::InvalidInput)?);
+                }
             }
             MountParameter::Value {
                 key: "ptmxmode",
@@ -248,4 +261,30 @@ impl MountConfigContext for DevPtsMount {
 fn parse_mode(value: &str) -> VfsResult<NodePermission> {
     let mode = u16::from_str_radix(value, 8).map_err(|_| VfsError::InvalidInput)?;
     NodePermission::from_bits(mode).ok_or(VfsError::InvalidInput)
+}
+
+fn parse_mount_id(value: &str) -> VfsResult<u32> {
+    // Linux fs_param_is_uid/gid uses kstrtouint with base zero: one optional
+    // plus and final newline, hexadecimal prefix, or octal leading zero.
+    let value = value.strip_suffix('\n').unwrap_or(value);
+    let value = value.strip_prefix('+').unwrap_or(value);
+    let (digits, radix) = if let Some(hex) = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+    {
+        (hex, 16)
+    } else if value.starts_with('0') {
+        (value, 8)
+    } else {
+        (value, 10)
+    };
+    // from_str_radix also accepts a plus; only the leading one above is valid.
+    if digits.starts_with('+') {
+        return Err(VfsError::InvalidInput);
+    }
+    let id = u32::from_str_radix(digits, radix).map_err(|_| VfsError::InvalidInput)?;
+    if id == u32::MAX {
+        return Err(VfsError::InvalidInput);
+    }
+    Ok(id)
 }

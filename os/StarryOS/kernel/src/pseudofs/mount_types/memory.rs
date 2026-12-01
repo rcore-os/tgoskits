@@ -9,7 +9,7 @@ use axfs_ng_vfs::{
     VfsError, VfsResult,
 };
 
-use super::parse_mode;
+use super::{parse_mode, parse_mount_id};
 use crate::{namespace::UserNamespace, sync::RawSpinLock, task::current_user_task};
 
 #[derive(Default)]
@@ -145,7 +145,7 @@ impl TmpfsRootOptions {
                 self.mode = NodePermission::from_bits_truncate((bits & 0o7777) as u16);
             }
             "uid" => {
-                let id = parse_tmpfs_id(value)?;
+                let id = parse_mount_id(value)?;
                 let uid = caller_namespace
                     .lock()
                     .to_kernel_uid(id)
@@ -161,7 +161,7 @@ impl TmpfsRootOptions {
                 self.uid = uid;
             }
             "gid" => {
-                let id = parse_tmpfs_id(value)?;
+                let id = parse_mount_id(value)?;
                 let gid = caller_namespace
                     .lock()
                     .to_kernel_gid(id)
@@ -189,32 +189,6 @@ impl TmpfsRootOptions {
         })?;
         Ok(())
     }
-}
-
-fn parse_tmpfs_id(value: &str) -> VfsResult<u32> {
-    // Linux fs_param_is_uid/gid uses kstrtouint with base zero: one optional
-    // plus and final newline, hexadecimal prefix, or octal leading zero.
-    let value = value.strip_suffix('\n').unwrap_or(value);
-    let value = value.strip_prefix('+').unwrap_or(value);
-    let (digits, radix) = if let Some(hex) = value
-        .strip_prefix("0x")
-        .or_else(|| value.strip_prefix("0X"))
-    {
-        (hex, 16)
-    } else if value.starts_with('0') {
-        (value, 8)
-    } else {
-        (value, 10)
-    };
-    // from_str_radix also accepts a plus; only the leading one above is valid.
-    if digits.starts_with('+') {
-        return Err(VfsError::InvalidInput);
-    }
-    let id = u32::from_str_radix(digits, radix).map_err(|_| VfsError::InvalidInput)?;
-    if id == u32::MAX {
-        return Err(VfsError::InvalidInput);
-    }
-    Ok(id)
 }
 
 fn parse_tmpfs_size(value: &str) -> VfsResult<u64> {
