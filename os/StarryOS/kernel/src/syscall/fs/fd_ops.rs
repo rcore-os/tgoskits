@@ -129,7 +129,11 @@ fn add_to_fd(
                 }
                 Arc::new(File::new_device(file, flags, device)?)
             } else {
-                Arc::new(File::new(file, flags)?)
+                let file = Arc::new(File::new(file, flags)?);
+                match Memfd::from_open_file(file.clone()) {
+                    Some(memfd) => memfd,
+                    None => file,
+                }
             }
         }
         OpenResult::Dir(dir) => Arc::new(Directory::new(dir, flags)?),
@@ -152,6 +156,7 @@ fn install_open_file(file: Arc<dyn FileLike>, flags: u32) -> StarryResult<i32> {
 
 enum ProcOpen {
     Location(Location),
+    Memfd(Arc<Memfd>),
     Pipe(Arc<dyn FileLike>),
 }
 
@@ -175,12 +180,22 @@ fn proc_fd_target(
     if let Some(dir) = file.downcast_ref::<Directory>() {
         return Ok(Some(ProcOpen::Location(dir.inner().clone())));
     }
-    let target = file
-        .downcast_ref::<File>()
-        .map(|file| file.inner().location());
-    Ok(target
-        .filter(|location| location.node_type() == NodeType::RegularFile)
-        .map(|location| ProcOpen::Location(location.clone())))
+    if let Ok(memfd) = file.clone().downcast_arc::<Memfd>() {
+        return Ok(Some(ProcOpen::Memfd(memfd)));
+    }
+    let Ok(file) = file.downcast_arc::<File>() else {
+        return Ok(None);
+    };
+    let location = file.inner().location();
+    if location.node_type() != NodeType::RegularFile {
+        return Ok(None);
+    }
+    // O_PATH describes the inode too; reopening it must retain the same
+    // memfd checks as reopening an I/O description.
+    Ok(Some(match Memfd::from_open_file(file.clone()) {
+        Some(memfd) => ProcOpen::Memfd(memfd),
+        None => ProcOpen::Location(location.clone()),
+    }))
 }
 
 fn reopen_proc_pipe(file: &dyn FileLike, flags: u32) -> StarryResult<i32> {
@@ -362,6 +377,11 @@ pub fn sys_openat(
         ControlFlow::Continue(opened) => add_to_fd(current, opened, uflags)?,
         ControlFlow::Break(ProcOpen::Location(location)) => {
             let opened = options.open_loc_with_credentials(location, &mutation_cred)?;
+            add_to_fd(current, opened, uflags)?
+        }
+        ControlFlow::Break(ProcOpen::Memfd(memfd)) => {
+            let truncate = uflags & (O_TRUNC | O_PATH) == O_TRUNC;
+            let opened = memfd.reopen(&options, &mutation_cred, truncate)?;
             add_to_fd(current, opened, uflags)?
         }
         ControlFlow::Break(ProcOpen::Pipe(pipe)) => reopen_proc_pipe(pipe.as_ref(), uflags)?,

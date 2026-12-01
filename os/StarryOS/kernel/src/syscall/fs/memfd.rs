@@ -20,7 +20,7 @@ use crate::{
     StarryError, StarryResult,
     file::{
         File, FileLike, add_file_like,
-        memfd::{Memfd, MemfdRef},
+        memfd::{Memfd, MemfdInode, MemfdRef},
     },
     mm::vm_load_string,
 };
@@ -91,13 +91,12 @@ pub fn sys_memfd_create(
 
     let inner = Arc::new(File::new(file, O_RDWR)?);
     let memfd = Memfd::new(inner, name_str, allow_sealing);
-    loc.user_data().insert(MemfdRef(memfd.clone()));
     add_file_like(memfd, cloexec).map(|fd| fd as _)
 }
 
-fn memfd_from_file_like(file_like: &Arc<dyn FileLike>) -> Option<Arc<Memfd>> {
+fn memfd_from_file_like(file_like: &Arc<dyn FileLike>) -> Option<Arc<MemfdInode>> {
     if let Ok(memfd) = file_like.clone().downcast_arc::<Memfd>() {
-        return Some(memfd);
+        return Some(memfd.inode().clone());
     }
     let file = file_like.downcast_ref::<File>()?;
     file.inner()
