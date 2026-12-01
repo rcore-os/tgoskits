@@ -10,6 +10,7 @@
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
@@ -250,6 +251,124 @@ static void check_private_controlling_tty(const char *mountpoint,
     pass("/dev/tty reopens the private devpts controlling terminal");
 }
 
+
+static int owner_pty_roundtrip(const char *mountpoint, uid_t uid, gid_t gid,
+                               mode_t mode)
+{
+    char path[160];
+    snprintf(path, sizeof(path), "%s/ptmx", mountpoint);
+    int master = syscall(SYS_openat, AT_FDCWD, path, O_RDWR | O_NOCTTY, 0);
+    if (master < 0) {
+        fail("ordinary user opens the private ptmx");
+        return -1;
+    }
+    unsigned int number;
+    int unlocked = 0;
+    int slave = -1;
+    int result = -1;
+    if (syscall(SYS_ioctl, master, TIOCGPTN, &number) != 0 ||
+        syscall(SYS_ioctl, master, TIOCSPTLCK, &unlocked) != 0) {
+        fail("ordinary user queries and unlocks its PTY");
+        goto out;
+    }
+    snprintf(path, sizeof(path), "%s/%u", mountpoint, number);
+    struct stat metadata;
+    if (stat(path, &metadata) != 0 || metadata.st_uid != uid ||
+        metadata.st_gid != gid || (metadata.st_mode & 07777) != mode) {
+        fprintf(stderr, "devpts owner mismatch at %s, expected %u:%u mode %o\n",
+                path, (unsigned)uid, (unsigned)gid, (unsigned)mode);
+        fail("allocated slave uses the opener identity and mount overrides");
+        goto out;
+    }
+    slave = syscall(SYS_openat, AT_FDCWD, path, O_RDWR | O_NOCTTY, 0);
+    if (slave < 0) {
+        fail("ordinary user opens its allocated slave");
+        goto out;
+    }
+    struct termios terminal;
+    if (tcgetattr(slave, &terminal) != 0) {
+        fail("read ordinary-user slave terminal settings");
+        goto out;
+    }
+    cfmakeraw(&terminal);
+    if (tcsetattr(slave, TCSANOW, &terminal) != 0) {
+        fail("configure ordinary-user PTY for byte transfer");
+        goto out;
+    }
+    struct pollfd input = { .fd = slave, .events = POLLIN };
+    struct pollfd output = { .fd = master, .events = POLLIN };
+    char byte = 0;
+    if (syscall(SYS_write, master, "M", 1) != 1 ||
+        poll(&input, 1, 5000) != 1 ||
+        syscall(SYS_read, slave, &byte, 1) != 1 || byte != 'M' ||
+        syscall(SYS_write, slave, "S", 1) != 1 ||
+        poll(&output, 1, 5000) != 1 ||
+        syscall(SYS_read, master, &byte, 1) != 1 || byte != 'S') {
+        fail("ordinary-user master and slave transfer in both directions");
+        goto out;
+    }
+    result = 0;
+out:
+    if (slave >= 0 && syscall(SYS_close, slave) != 0)
+        result = -1;
+    if (syscall(SYS_close, master) != 0)
+        result = -1;
+    return result;
+}
+
+static void check_opening_user_owns_slaves(void)
+{
+    static const struct {
+        const char *path;
+        const char *options;
+        uid_t uid;
+        gid_t gid;
+        mode_t mode;
+        int filesystem_ids;
+    } cases[] = {
+        {"/tmp/devpts-owner-default", "newinstance,ptmxmode=0666", 1000, 1001, 0600, 0},
+        {"/tmp/devpts-owner-group", "newinstance,ptmxmode=0666,gid=5", 1000, 5, 0600, 0},
+        {"/tmp/devpts-owner-user", "newinstance,ptmxmode=0666,mode=0666,uid=2000", 2000, 1001, 0666, 0},
+        {"/tmp/devpts-owner-both", "newinstance,ptmxmode=0666,mode=0666,uid=+0x7d0,gid=05670", 2000, 3000, 0666, 0},
+        {"/tmp/devpts-owner-zero", "newinstance,ptmxmode=0666,mode=0666,uid=0,gid=0", 0, 0, 0666, 0},
+        {"/tmp/devpts-owner-fsids", "newinstance,ptmxmode=0666", 1100, 1200, 0600, 1},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        if (mkdir(cases[i].path, 0755) != 0 ||
+            syscall(SYS_mount, "none", cases[i].path, "devpts", 0,
+                    cases[i].options) != 0) {
+            fail("mount devpts for complete owner and terminal lifecycle");
+            continue;
+        }
+        pid_t child = fork();
+        if (child == 0) {
+            if (cases[i].filesystem_ids) {
+                syscall(SYS_setfsgid, 1200);
+                syscall(SYS_setfsuid, 1100);
+                if (syscall(SYS_setfsgid, -1) != 1200 ||
+                    syscall(SYS_setfsuid, -1) != 1100)
+                    _exit(2);
+            } else if (syscall(SYS_setresgid, 1001, 1001, 1001) != 0 ||
+                       syscall(SYS_setresuid, 1000, 1000, 1000) != 0) {
+                _exit(3);
+            }
+            int result = owner_pty_roundtrip(cases[i].path, cases[i].uid,
+                                             cases[i].gid, cases[i].mode);
+            fflush(NULL);
+            _exit(result == 0 ? 0 : 4);
+        }
+        int status = 0;
+        if (child < 0 || waitpid(child, &status, 0) != child ||
+            !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            fail("opener credentials and independent devpts uid/gid overrides");
+        } else {
+            pass("opener credentials and independent devpts uid/gid overrides");
+        }
+        if (umount2(cases[i].path, 0) != 0 || rmdir(cases[i].path) != 0)
+            fail("release the owner test devpts instance");
+    }
+}
+
 static void check_dev_ptmx_uses_mounted_instance(void)
 {
     if (unshare(CLONE_NEWNS) != 0 ||
@@ -400,6 +519,7 @@ int main(void)
     rmdir(second_mount);
     rmdir(first_mount);
 
+    check_opening_user_owns_slaves();
     check_default_mounts_are_private();
     check_dev_ptmx_uses_mounted_instance();
 
