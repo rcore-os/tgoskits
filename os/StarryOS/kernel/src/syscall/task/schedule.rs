@@ -290,6 +290,7 @@ pub fn sys_sched_setaffinity(
     if !any_cpu {
         return Err(crate::StarryError::InvalidInput);
     }
+    // Keep the commit on the same generation whose Linux state is locked.
     scheduler::thread::ThreadHandle::lookup(task.id())
         .and_then(|thread| thread.set_affinity_and_wait(affinity))
         .map_err(map_task_error)?;
@@ -463,8 +464,7 @@ fn apply_scheduler_update(
         update.reset_on_fork,
     )?;
 
-    let thread = scheduler_thread_id(current, pid)?;
-    scheduler::thread::ThreadHandle::lookup(thread)
+    scheduler::thread::ThreadHandle::lookup(task.id())
         .and_then(|thread| thread.set_policy(update.policy))
         .map_err(map_task_error)?;
     scheduling.policy_committed(update.policy);
