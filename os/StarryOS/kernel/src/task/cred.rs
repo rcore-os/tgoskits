@@ -321,6 +321,7 @@ impl Cred {
     }
 
     /// Clears the exec-inherited KEEP_CAPS value without changing its lock bit.
+    /// Returns whether either stored representation changed.
     pub(crate) fn clear_exec_keep_capabilities(&mut self) -> bool {
         let changed = self.keep_capabilities || self.securebits & SECBIT_KEEP_CAPS != 0;
         self.keep_capabilities = false;

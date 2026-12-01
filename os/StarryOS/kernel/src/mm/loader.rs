@@ -26,8 +26,8 @@ use crate::{
 /// Credential input for one unpublished image load.
 ///
 /// DAC checks keep the stable kernel IDs. The auxiliary vector carries their
-/// projection into the executing user namespace, captured before loading so
-/// the ELF cache never owns process identity.
+/// projection into the executing user namespace. Exec derives that identity
+/// from its prepared credentials; the ELF cache never owns process identity.
 pub struct UserImageCredentials<'a> {
     cred: &'a Cred,
     identity: UserImageIdentity,
@@ -141,7 +141,8 @@ pub struct UserImageBuilder {
 
 /// Proof that the current contents of one [`UserImageBuilder`] completed all
 /// loader steps.  Identity and epoch bind the token to that exact attempt, so
-/// a token from an earlier ENOEXEC retry cannot publish a later image.
+/// a token from an earlier ENOEXEC retry cannot publish a later image. `P`
+/// retains the matching publish state: unit for bootstrap, credentials for exec.
 #[must_use = "a loaded image token must be consumed by UserImageBuilder::finish"]
 pub struct LoadedUserImage<P = ()> {
     space_id: AddressSpaceId,
@@ -153,6 +154,7 @@ pub struct LoadedUserImage<P = ()> {
 }
 
 /// A fully loaded image that has not yet crossed exec's point of no return.
+/// Its preparation payload is committed by the same caller as the new MM.
 #[must_use = "a prepared user image must be installed or explicitly discarded"]
 pub struct PreparedUserImage<P = ()> {
     aspace: AddrSpace,

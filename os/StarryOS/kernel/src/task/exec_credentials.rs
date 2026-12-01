@@ -66,9 +66,12 @@ impl ExecCredentialContext {
             changed = true;
         }
 
-        Ok(PreparedExecCredentials {
-            cred: try_arc(new)?,
-        })
+        let cred = if changed {
+            try_arc(new)?
+        } else {
+            self.old.clone()
+        };
+        Ok(PreparedExecCredentials { cred })
     }
 
     fn check_ordinary_transition(&self, executable: &Location) -> StarryResult<()> {
