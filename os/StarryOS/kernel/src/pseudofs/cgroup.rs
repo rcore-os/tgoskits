@@ -226,6 +226,15 @@ fn check_procs_write(cred: &crate::task::Cred, inodes: &CgroupInodes) -> crate::
     }
 }
 
+fn control_file_error(error: crate::StarryError) -> VfsError {
+    match error {
+        // Removal can win after the initial online snapshot. Existing kernfs
+        // control descriptions report ENODEV instead of path lookup's ENOENT.
+        crate::StarryError::Cgroup(CgroupError::NotFound) => VfsError::NoSuchDevice,
+        other => other.into(),
+    }
+}
+
 struct CgroupFile {
     cgroup: Arc<CgroupNode>,
     kind: CgroupFileKind,
@@ -249,20 +258,27 @@ impl CgroupFile {
             CgroupFileKind::SubtreeControl => crate::cgroup::subtree_control_text(&self.cgroup)
                 .as_bytes()
                 .to_vec(),
-            CgroupFileKind::PidsMax => crate::cgroup::pids_max_text(&self.cgroup)?.into_bytes(),
-            CgroupFileKind::PidsCurrent => {
-                crate::cgroup::pids_current_text(&self.cgroup)?.into_bytes()
-            }
-            CgroupFileKind::PidsPeak => crate::cgroup::pids_peak_text(&self.cgroup)?.into_bytes(),
-            CgroupFileKind::PidsEvents => {
-                crate::cgroup::pids_events_text(&self.cgroup)?.into_bytes()
-            }
+            CgroupFileKind::PidsMax => crate::cgroup::pids_max_text(&self.cgroup)
+                .map_err(control_file_error)?
+                .into_bytes(),
+            CgroupFileKind::PidsCurrent => crate::cgroup::pids_current_text(&self.cgroup)
+                .map_err(control_file_error)?
+                .into_bytes(),
+            CgroupFileKind::PidsPeak => crate::cgroup::pids_peak_text(&self.cgroup)
+                .map_err(control_file_error)?
+                .into_bytes(),
+            CgroupFileKind::PidsEvents => crate::cgroup::pids_events_text(&self.cgroup)
+                .map_err(control_file_error)?
+                .into_bytes(),
         })
     }
 }
 
 impl DirectRwFsFileOps for CgroupFile {
     fn open(&self) -> VfsResult<Option<Self>> {
+        if !self.cgroup.is_online() {
+            return Err(VfsError::NoSuchDevice);
+        }
         if !matches!(self.kind, CgroupFileKind::Procs) {
             return Ok(None);
         }
@@ -312,12 +328,7 @@ impl DirectRwFsFileOps for CgroupFile {
                 return Err(VfsError::OperationNotPermitted);
             }
         };
-        result.map_err(|error| match error {
-            // Removal may win after the initial online snapshot. An opened
-            // kernfs control file reports ENODEV, unlike a new path lookup.
-            crate::StarryError::Cgroup(CgroupError::NotFound) => VfsError::NoSuchDevice,
-            other => other.into(),
-        })?;
+        result.map_err(control_file_error)?;
         Ok(buf.len())
     }
 }
@@ -579,7 +590,7 @@ pub(crate) fn new_cgroup2fs(root: Arc<CgroupNode>) -> VfsResult<Filesystem> {
     if !root.is_online() {
         return Err(VfsError::NotFound);
     }
-    Ok(SimpleFs::new(
+    Ok(SimpleFs::new_with(
         ax_fs_ng::filesystem_domain(),
         "cgroup2".into(),
         CGROUP2_SUPER_MAGIC,
