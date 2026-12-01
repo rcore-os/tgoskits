@@ -269,15 +269,19 @@ pub fn sys_times(current: &crate::task::UserTaskRef, tms: *mut Tms) -> crate::St
     // ticks (glibc/musl hardcode _SC_CLK_TCK = 100, so one tick is 10 ms), the
     // same jiffies unit as the /proc/[pid]/stat writer in task::stat.
     let ticks = |d: TimeValue| (d.as_millis() / 10) as usize;
-    tms.vm_write(
-        current,
-        Tms {
-            tms_utime: ticks(utime),
-            tms_stime: ticks(stime),
-            tms_cutime: ticks(cutime),
-            tms_cstime: ticks(cstime),
-        },
-    )?;
+    // Linux skips the copy entirely when tbuf is NULL and still reports the
+    // tick count; only a non-NULL pointer must pass the user-range check.
+    if let Some(tms) = tms.nullable() {
+        tms.vm_write(
+            current,
+            Tms {
+                tms_utime: ticks(utime),
+                tms_stime: ticks(stime),
+                tms_cutime: ticks(cutime),
+                tms_cstime: ticks(cstime),
+            },
+        )?;
+    }
     Ok((monotonic_time().as_millis() / 10) as _)
 }
 
