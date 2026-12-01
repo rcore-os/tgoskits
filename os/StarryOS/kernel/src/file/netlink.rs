@@ -12,7 +12,7 @@
 //!   transport that genl userspace can drive.
 //!
 //! The kernel calls [`broadcast`] with a protocol id, a group bit, and a
-//! byte payload; every bound socket subscribed to that protocol + group
+//! byte payload; every socket subscribed to that protocol + group
 //! gets the payload pushed into its receive queue and its pollers woken.
 //! Queue full → drop (matches Linux `sock_queue_rcv_skb_reason()`).
 
@@ -38,7 +38,9 @@ use axpoll_set::PollSet;
 use linux_raw_sys::{
     general::{CAP_NET_ADMIN, O_RDWR, S_IFSOCK},
     net::AF_NETLINK,
-    netlink::{NETLINK_GENERIC, NETLINK_ROUTE, sockaddr_nl},
+    netlink::{
+        NETLINK_GENERIC, NETLINK_KOBJECT_UEVENT, NETLINK_ROUTE, rtnetlink_groups, sockaddr_nl,
+    },
 };
 
 use super::{InodeKey, allocate_socket_inode};
@@ -272,6 +274,8 @@ impl AddrFilter {
 #[derive(Clone, Copy, Default)]
 struct NetlinkState {
     addr: Option<sockaddr_nl>,
+    memberships: Option<u64>,
+    registered: bool,
     receive_buffer_size: usize,
     passcred: bool,
     pktinfo: bool,
@@ -304,7 +308,7 @@ pub struct NetlinkRead {
     pub credentials: Option<UnixCredentials>,
 }
 
-/// Global registry of bound netlink sockets, used by [`broadcast`] to dispatch
+/// Global registry of bound or subscribed netlink sockets, used by [`broadcast`] to dispatch
 /// kernel-side messages. Holds weak refs so socket close drops naturally; dead
 /// entries are pruned on each broadcast.
 static NETLINK_SOCKETS: LazyLock<Mutex<Vec<Weak<NetlinkSocket>>>> =
@@ -348,7 +352,7 @@ impl NetlinkSocket {
             return if autobind
                 || (addr.nl_pid != 0
                     && bound.nl_pid == addr.nl_pid
-                    && bound.nl_groups == addr.nl_groups)
+                    && state.memberships.unwrap_or_default() as u32 == addr.nl_groups)
             {
                 Ok(())
             } else {
@@ -359,7 +363,8 @@ impl NetlinkSocket {
             sockets.retain(|weak| weak.strong_count() != 0);
             let port_used = |port| {
                 sockets.iter().filter_map(Weak::upgrade).any(|socket| {
-                    socket.protocol == self.protocol
+                    !Arc::ptr_eq(&socket, self)
+                        && socket.protocol == self.protocol
                         && socket.net_namespace == self.net_namespace
                         && socket
                             .state
@@ -384,18 +389,65 @@ impl NetlinkSocket {
                 return Err(Errno::EADDRINUSE.into());
             }
         }
+        if !autobind && (state.memberships.is_some() || addr.nl_groups != 0) {
+            let groups = state.memberships.get_or_insert(0);
+            *groups = (*groups & !(u32::MAX as u64)) | u64::from(addr.nl_groups);
+        }
         state.addr = Some(addr);
-        sockets.push(Arc::downgrade(self));
+        self.register(&mut sockets, &mut state);
         Ok(())
     }
 
+    fn register(self: &Arc<Self>, sockets: &mut Vec<Weak<Self>>, state: &mut NetlinkState) {
+        if !state.registered {
+            sockets.retain(|socket| socket.strong_count() != 0);
+            sockets.push(Arc::downgrade(self));
+            state.registered = true;
+        }
+    }
+
+    fn group_count(&self) -> u32 {
+        match self.protocol {
+            NETLINK_ROUTE => rtnetlink_groups::__RTNLGRP_MAX as u32 - 1,
+            _ => u32::BITS,
+        }
+    }
+
+    pub fn set_membership(self: &Arc<Self>, group: u32, join: bool) -> StarryResult {
+        let mut sockets = NETLINK_SOCKETS.lock();
+        let mut state = self.state.lock();
+        let groups = state.memberships.get_or_insert(0);
+        if !(1..=self.group_count()).contains(&group) {
+            return Err(StarryError::InvalidInput);
+        }
+        let mask = 1_u64 << (group - 1);
+        if join {
+            *groups |= mask;
+            self.register(&mut sockets, &mut state);
+        } else {
+            *groups &= !mask;
+        }
+        Ok(())
+    }
+
+    pub fn membership_words(&self) -> ([u32; 2], usize) {
+        match self.state.lock().memberships {
+            Some(groups) => (
+                [groups as u32, (groups >> u32::BITS) as u32],
+                self.group_count().div_ceil(u32::BITS) as usize,
+            ),
+            None => ([0; 2], 0),
+        }
+    }
+
     pub fn local_addr(&self) -> sockaddr_nl {
-        self.state.lock().addr.unwrap_or(sockaddr_nl {
+        let state = self.state.lock();
+        sockaddr_nl {
             nl_family: AF_NETLINK as _,
             nl_pad: 0,
-            nl_pid: 0,
-            nl_groups: 0,
-        })
+            nl_pid: state.addr.map_or(0, |address| address.nl_pid),
+            nl_groups: state.memberships.unwrap_or_default() as u32,
+        }
     }
 
     pub fn set_receive_buffer_size(&self, size: usize) {
@@ -675,7 +727,7 @@ impl NetlinkSocket {
     }
 }
 
-/// Push `payload` onto every currently-bound netlink socket that matches
+/// Push `payload` onto every netlink socket that matches
 /// `protocol` and has any of the bits in `group_mask` set in its
 /// subscribed-groups bitmask.  Kernel-side broadcast entry point — call
 /// this from uevent emission / rtnetlink event generators.
@@ -700,8 +752,13 @@ pub fn broadcast(protocol: u32, group_mask: u32, payload: &[u8]) {
         {
             continue;
         }
-        let subscribed = sock.state.lock().addr.map(|a| a.nl_groups).unwrap_or(0);
-        if group_mask != 0 && subscribed & group_mask == 0 {
+        let state = sock.state.lock();
+        if state.addr.is_none() {
+            continue;
+        }
+        let subscribed = state.memberships.unwrap_or_default();
+        drop(state);
+        if group_mask != 0 && subscribed & u64::from(group_mask) == 0 {
             continue;
         }
         sock.enqueue(datagram.clone());
@@ -765,11 +822,11 @@ impl NetlinkSocket {
             if socket.protocol != self.protocol || socket.net_namespace != self.net_namespace {
                 continue;
             }
-            let Some(address) = socket.state.lock().addr else {
-                continue;
-            };
+            let address = socket.local_addr();
             let unicast = destination.nl_pid != 0 && address.nl_pid == destination.nl_pid;
-            let multicast = address.nl_pid != port && address.nl_groups & groups != 0;
+            let multicast = address.nl_pid != port
+                && address.nl_pid != destination.nl_pid
+                && address.nl_groups & groups != 0;
             if unicast || multicast {
                 socket.enqueue(datagram.clone());
             }
