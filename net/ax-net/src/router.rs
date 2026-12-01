@@ -401,6 +401,7 @@ impl RouteTable {
     }
 
     /// Selects the best route to `dst` that preserves an already chosen source.
+    /// A loopback route owns every source in its configured local prefix.
     pub fn select_route_for_source(
         &self,
         dst: &IpAddress,
@@ -408,11 +409,16 @@ impl RouteTable {
     ) -> Option<RouteDecision> {
         self.rules
             .iter()
-            .find(|rule| rule.filter.contains_addr(dst) && &rule.src == source)
+            .find(|rule| {
+                rule.filter.contains_addr(dst)
+                    && (&rule.src == source
+                        || (rule.interface_id == InterfaceId::LOOPBACK
+                            && rule.filter.contains_addr(source)))
+            })
             .map(|rule| RouteDecision {
                 dev: rule.dev,
                 interface_id: rule.interface_id,
-                source: rule.src,
+                source: *source,
                 next_hop: rule.via.unwrap_or(*dst),
                 metric: rule.metric,
             })
@@ -515,6 +521,21 @@ impl Router {
             devices: Vec::new(),
             table,
         }
+    }
+
+    /// Reports the ingress interface of the next packet consumed by smoltcp.
+    /// Both queues have the same priority here and in `Device::receive`.
+    pub(crate) fn next_rx_is_loopback(&mut self) -> bool {
+        self.rx_buffer
+            .peek()
+            .map(|(metadata, _)| metadata.interface_id)
+            .ok()
+            .or_else(|| {
+                self.ready_rx
+                    .front()
+                    .map(|packet| packet.metadata.interface_id)
+            })
+            == Some(InterfaceId::LOOPBACK)
     }
 
     /// Adds a route to the shared route table.
@@ -1214,6 +1235,72 @@ mod tests {
         assert_ne!(udp.checksum(), 0, "ordinary UDP must generate a checksum");
         assert!(udp.verify_checksum(&ip.src_addr().into(), &ip.dst_addr().into()));
         assert_eq!(udp.payload(), b"checksum");
+    }
+
+    #[test]
+    fn loopback_alias_does_not_relax_physical_ingress() {
+        use smoltcp::{socket::udp, wire::IpListenEndpoint};
+
+        use crate::service::{NetControl, Service};
+
+        let routes = Arc::new(RawSpinRwLock::new(RouteTable::new()));
+        let mut router = Router::new(routes.clone());
+        let alias = Ipv4Address::new(127, 0, 0, 53);
+        let ethernet = Ipv4Address::new(10, 0, 2, 15);
+        // Interleave loopback, a nonlocal physical destination and an exact
+        // physical destination in the same protocol-owner batch.
+        for (interface, destination, payload) in [
+            (InterfaceId::LOOPBACK, alias, *b"loop"),
+            (IF0, alias, *b"drop"),
+            (IF0, ethernet, *b"phys"),
+        ] {
+            let mut bytes = [0u8; 32];
+            bytes[0] = 0x45;
+            bytes[2..4].copy_from_slice(&32u16.to_be_bytes());
+            bytes[8] = 64;
+            bytes[9] = 17;
+            let source = if interface == InterfaceId::LOOPBACK {
+                [127, 0, 0, 1]
+            } else {
+                [10, 0, 2, 2]
+            };
+            bytes[12..16].copy_from_slice(&source);
+            bytes[16..20].copy_from_slice(&destination.octets());
+            bytes[20..22].copy_from_slice(&4321u16.to_be_bytes());
+            bytes[22..24].copy_from_slice(&1234u16.to_be_bytes());
+            bytes[24..26].copy_from_slice(&12u16.to_be_bytes());
+            bytes[28..].copy_from_slice(&payload);
+            Ipv4Packet::new_unchecked(&mut bytes[..]).fill_checksum();
+            router
+                .rx_buffer
+                .enqueue(bytes.len(), rx_metadata(interface, &bytes))
+                .unwrap()
+                .copy_from_slice(&bytes);
+        }
+        let control = Arc::new(NetControl::new(Vec::new(), routes, Vec::new()));
+        let mut service = Service::new(router, control);
+        service.iface.update_ip_addrs(|addrs| {
+            addrs.push(ipv4_cidr(Ipv4Address::LOCALHOST, 8)).unwrap();
+            addrs.push(ipv4_cidr(ethernet, 24)).unwrap();
+        });
+        let mut socket = udp::Socket::new(
+            udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 3], vec![0; 64]),
+            udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 1], vec![0; 64]),
+        );
+        socket
+            .bind(IpListenEndpoint {
+                addr: None,
+                port: 1234,
+            })
+            .unwrap();
+        let mut sockets = SocketSet::new(vec![]);
+        let handle = sockets.add(socket);
+        assert!(service.poll(&mut sockets));
+        let socket = sockets.get_mut::<udp::Socket>(handle);
+        assert_eq!(socket.recv().unwrap().0, b"loop");
+        assert_eq!(socket.recv().unwrap().0, b"phys");
+        assert!(!socket.can_recv());
+        assert!(!service.iface.any_ip());
     }
 
     #[test]
