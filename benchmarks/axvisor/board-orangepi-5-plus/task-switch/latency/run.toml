@@ -1,0 +1,20 @@
+# Explicit board runner for the dedicated FIFO task-switch benchmark.
+board_type = "OrangePi-5-Plus"
+cmdline = "root=/dev/mmcblk0p2 rw console=ttyS2,1500000 earlycon=uart8250,mmio32,0xfeb50000 rootwait rootfstype=ext4"
+timeout = 300
+fail_regex = [
+  "(?i)\\bpanic(?:ked)?\\b",
+  "Failed to initialize guest VM",
+  "VM\\[1\\] run VCpu\\[0\\] get error",
+  # The guest prints this and stops before measuring when the GPIO3_C6 pin the
+  # benchmark times against cannot be mapped or configured.
+  "(?m)^(?:\\[VM 1\\] )?BENCHER_GPIO_FAILED reason=[a-z0-9-]+\\s*$",
+  # The guest prints this and stops before `Bencher end` when a PMU/timer round
+  # reads or converts to a zero or otherwise invalid value.
+  "(?m)^(?:\\[VM 1\\] )?BENCHER_MEASUREMENT_FAILED reason=[a-z0-9-]+(?: round=[0-9]+)?\\s*$",
+  "AXTEST_SUITE_FAIL",
+  "AXTEST_CASE status=fail",
+]
+
+[[shell_check_steps]]
+success_regex = ["(?m)^AXTEST_SUITE_OK\\s*$"]

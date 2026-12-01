@@ -668,30 +668,37 @@ impl RealtimeRunQueue {
     }
 
     pub(super) fn select(&self) -> Option<LinkedRqTaskRef> {
-        let priority = self.highest_rt_priority()?;
-        let index = rt_priority_index(priority);
-        self.active[index]
-            .head
-            .as_deref()
-            .map(RealtimeNode::thread)
-            .map(LinkedRqTaskRef::from)
+        self.select_node()
+            .map(|node| LinkedRqTaskRef::from(node.thread()))
+    }
+
+    #[inline(always)]
+    fn select_node(&self) -> Option<&RealtimeNode> {
+        // The bitmap uses the same priority ordering as the active lists.
+        let index = self.active_bitmap.trailing_zeros() as usize;
+        self.active.get(index)?.head.as_deref()
     }
 
     pub(super) fn put_prev_current(&mut self, key: RealtimeQueueKey) -> Option<SchedulingEntity> {
         self.get(key).map(QueuedThread::entity_snapshot)
     }
 
-    /// Linux `yield_task_rt()`: rotates only the current priority list.
+    /// Rotates the current priority list, then selects the highest RT priority.
     #[inline(always)]
     pub(super) fn yield_current(&mut self, key: RealtimeQueueKey) -> Option<LinkedRqTaskRef> {
+        self.yield_current_node(key)
+            .map(|node| LinkedRqTaskRef::from(node.thread()))
+    }
+
+    #[inline(always)]
+    fn yield_current_node(&mut self, key: RealtimeQueueKey) -> Option<&RealtimeNode> {
         let index = key.index();
-        self.active[index].move_to_back(key.node).then(|| {
-            let head = self.active[index]
-                .head
-                .as_deref()
-                .expect("a rotated RT current must retain its priority list");
-            LinkedRqTaskRef::from(RealtimeNode::thread(head))
-        })
+        if !self.active[index].move_to_back(key.node) {
+            return None;
+        }
+        // A higher-priority wakeup may already be runnable when explicit
+        // yield reaches the rq lock. Rotation does not change the bitmap.
+        self.select_node()
     }
 
     /// Linux `requeue_task_rt(..., head = 1)` for an already linked wakee.
@@ -803,5 +810,36 @@ impl RealtimeRunQueue {
             key.node.as_mut()
         };
         (node.thread().id == key.thread).then_some(node)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn yield_rotates_its_own_priority_and_picks_the_highest_runnable_priority() {
+        let mut rq = RealtimeRunQueue::new();
+        let low = rt_priority_index(10);
+        let high = rt_priority_index(80);
+        // This test exercises priority selection and list linkage, before
+        // the selected node's task payload is used to install rq->curr.
+        let current = rq.active[low].push_back(RealtimeNode::empty().unwrap());
+        let peer = rq.active[low].push_back(RealtimeNode::empty().unwrap());
+        let urgent = rq.active[high].push_back(RealtimeNode::empty().unwrap());
+        rq.active_bitmap = (1_u128 << low) | (1_u128 << high);
+        let current_key = RealtimeQueueKey {
+            priority: 10,
+            thread: ThreadId::from_parts(0, 1),
+            node: current,
+        };
+
+        assert_eq!(
+            rq.yield_current_node(current_key).map(NonNull::from),
+            Some(urgent)
+        );
+        rq.active[high].remove(urgent).unwrap();
+        rq.active_bitmap &= !(1_u128 << high);
+        assert_eq!(rq.select_node().map(NonNull::from), Some(peer));
     }
 }
