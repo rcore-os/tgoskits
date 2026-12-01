@@ -38,8 +38,8 @@ use super::{File, FileLike, IoDst, IoSrc, Kstat, get_file_like};
 use crate::{
     StarryError, StarryResult,
     mm::{
-        AddrSpace, AddressSpaceId, MappingOperation, SharedFileMappingLease, SharedFileVmaRecord,
-        is_address_space_live,
+        AddrSpace, AddressSpaceId, MappingOperation, MappingPermissions, SharedFileMappingLease,
+        SharedFileVmaRecord, is_address_space_live,
     },
     sync::Mutex,
 };
@@ -64,19 +64,28 @@ pub const F_SEAL_ANY_WRITE: u32 = F_SEAL_WRITE | F_SEAL_FUTURE_WRITE;
 #[derive(Clone)]
 pub(crate) struct MemfdRef(pub Arc<MemfdInode>);
 
+#[derive(Default)]
+struct SharedWriteMappings {
+    /// Published VMA fragments with VM_MAYWRITE, grouped by their owning MM.
+    published: BTreeMap<AddressSpaceId, u32>,
+    /// Admitted mappings retain their permission envelope until publication
+    /// or rollback. No inode lock is held across filesystem/MM callbacks.
+    admitted: usize,
+}
+
 /// Inode-owned state shared by independent opens and file-backed mappings.
 /// It does not retain a File or Location, so inode extensions cannot form an
 /// inode -> open description -> inode reference cycle.
 pub(crate) struct MemfdInode {
     seals: AtomicU32,
-    /// Writable shared VMA fragments grouped by their owning address space.
+    /// Potentially writable shared VMAs and in-flight mapping admissions.
     ///
     /// The lifecycle registry decides whether an owner is still Linux-visible;
     /// a retiring MM therefore stops blocking `F_SEAL_WRITE` before its PTE
     /// frames are asynchronously reclaimed.  This mirrors Linux `exit_mmap()`
     /// without making a CPU activation or a temporary kernel pin look like a
     /// userspace mapping owner.
-    shared_writable_mmaps: Mutex<BTreeMap<AddressSpaceId, u32>>,
+    shared_write_mappings: Mutex<SharedWriteMappings>,
     /// Userspace-visible name (the `name` arg to `memfd_create`). Included
     /// in the reported path so `/proc/*/fd/*` matches Linux's
     /// `/memfd:<name>` convention.
@@ -120,30 +129,27 @@ impl MemfdInode {
         // intended to forbid. Linux's memfd_fcntl takes inode_lock here
         // for the same reason.
         let _trunc = self.truncate_mtx.lock();
-        let mut prev = self.seals.load(Ordering::Acquire);
-        loop {
-            if prev & F_SEAL_SEAL != 0 {
-                return Err(StarryError::OperationNotPermitted);
-            }
-            if add & F_SEAL_WRITE != 0
-                && prev & F_SEAL_WRITE == 0
-                && self
-                    .shared_writable_mmaps
-                    .lock()
-                    .iter()
-                    .any(|(mm_id, count)| *count != 0 && is_address_space_live(*mm_id))
-            {
-                return Err(StarryError::ResourceBusy);
-            }
-            let new = prev | add;
-            match self
-                .seals
-                .compare_exchange_weak(prev, new, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => break,
-                Err(actual) => prev = actual,
-            }
+        // Mapping admission takes only this short lock. Truncate/cache
+        // callbacks may acquire MM locks, so admission must never wait for
+        // truncate_mtx while its caller owns an MM lock.
+        let mappings = self.shared_write_mappings.lock();
+        let prev = self.get_seals();
+        if prev & F_SEAL_SEAL != 0 {
+            return Err(StarryError::OperationNotPermitted);
         }
+        if add & F_SEAL_WRITE != 0
+            && prev & F_SEAL_WRITE == 0
+            && (mappings.admitted != 0
+                || mappings
+                    .published
+                    .iter()
+                    .any(|(mm_id, count)| *count != 0 && is_address_space_live(*mm_id)))
+        {
+            return Err(StarryError::ResourceBusy);
+        }
+        // truncate_mtx serializes all seal writers; the mapping lock also
+        // orders this publication against new mapping permission capture.
+        self.seals.store(prev | add, Ordering::Release);
         Ok(())
     }
 
@@ -161,6 +167,63 @@ impl MemfdInode {
     }
 }
 
+/// A new mapping's permission envelope and its temporary seal admission.
+/// The MM publishes its own authoritative VMA/count before this lease drops.
+/// Failure drops only the admission, leaving existing mappings unchanged.
+pub(crate) struct MemfdMappingAdmission {
+    inode: Option<Arc<MemfdInode>>,
+    permissions: MappingPermissions,
+}
+
+impl MemfdMappingAdmission {
+    pub(crate) fn new(
+        backend: &MappingOperation,
+        mut permissions: MappingPermissions,
+    ) -> StarryResult<Self> {
+        let Some(inode) = memfd_from_file_backend(backend) else {
+            return Ok(Self {
+                inode: None,
+                permissions,
+            });
+        };
+        let mut mappings = inode.shared_write_mappings.lock();
+        if inode.get_seals() & F_SEAL_ANY_WRITE != 0 {
+            if permissions.current.contains(MappingFlags::WRITE) {
+                return Err(StarryError::OperationNotPermitted);
+            }
+            permissions.maximum.remove(MappingFlags::WRITE);
+        }
+        let eligible = permissions.maximum.contains(MappingFlags::WRITE);
+        if eligible {
+            mappings.admitted = mappings
+                .admitted
+                .checked_add(1)
+                .ok_or(StarryError::NoMemory)?;
+        }
+        drop(mappings);
+        Ok(Self {
+            inode: eligible.then_some(inode),
+            permissions,
+        })
+    }
+
+    pub(crate) fn permissions(&self) -> MappingPermissions {
+        self.permissions
+    }
+}
+
+impl Drop for MemfdMappingAdmission {
+    fn drop(&mut self) {
+        if let Some(inode) = &self.inode {
+            let mut mappings = inode.shared_write_mappings.lock();
+            mappings.admitted = mappings
+                .admitted
+                .checked_sub(1)
+                .expect("a live memfd admission owns one pending mapping");
+        }
+    }
+}
+
 /// One open description. Dup/fork share this object; procfd opens create a new
 /// File while retaining the same inode state.
 pub struct Memfd {
@@ -172,7 +235,7 @@ impl Memfd {
     pub fn new(inner: Arc<File>, name: String, allow_sealing: bool) -> Arc<Self> {
         let inode = Arc::new(MemfdInode {
             seals: AtomicU32::new(if allow_sealing { 0 } else { F_SEAL_SEAL }),
-            shared_writable_mmaps: Mutex::new(BTreeMap::new()),
+            shared_write_mappings: Mutex::new(SharedWriteMappings::default()),
             name,
             truncate_mtx: Mutex::new(()),
         });
@@ -339,14 +402,15 @@ fn memfd_from_shared_file(file: &SharedFileMappingLease) -> Option<Arc<MemfdInod
 }
 
 fn memfd_from_shared_writable_area(area: &SharedFileVmaRecord) -> Option<Arc<MemfdInode>> {
-    if !area.rights.contains(MappingFlags::WRITE) {
+    if !area.max_rights.contains(MappingFlags::WRITE) {
         return None;
     }
     memfd_from_shared_file(&area.file)
 }
 
 fn apply_shared_writable_count_delta(memfd: &MemfdInode, mm_id: AddressSpaceId, delta: i32) {
-    let mut mappings = memfd.shared_writable_mmaps.lock();
+    let mut state = memfd.shared_write_mappings.lock();
+    let mappings = &mut state.published;
     if delta > 0 {
         let count = mappings.entry(mm_id).or_default();
         let add = delta as u32;
@@ -401,13 +465,6 @@ pub(crate) fn apply_shared_writable_deltas(deltas: &[SharedWritableDelta]) {
     for delta in deltas {
         apply_shared_writable_count_delta(delta.memfd.as_ref(), delta.mm_id, delta.delta);
     }
-}
-
-pub fn check_write_seal_for_shared_file_backend(file: &SharedFileMappingLease) -> StarryResult {
-    let Some(memfd) = memfd_from_shared_file(file) else {
-        return Ok(());
-    };
-    memfd.check_write_seal()
 }
 
 /// Applies Linux `MADV_REMOVE` to one VMA fragment.
@@ -516,6 +573,22 @@ pub(crate) fn collect_metas_touching_mprotect_range(
     memfds
 }
 
+/// Includes both old and new inode owners before MAP_FIXED publication.
+pub(crate) fn collect_metas_for_replacement(
+    aspace: &AddrSpace,
+    start: VirtAddr,
+    size: usize,
+    backend: &MappingOperation,
+) -> Vec<Arc<MemfdInode>> {
+    let mut memfds = collect_metas_touching_mprotect_range(aspace, start, size);
+    if let Some(inode) = memfd_from_file_backend(backend)
+        && !memfds.iter().any(|old| Arc::ptr_eq(old, &inode))
+    {
+        memfds.push(inode);
+    }
+    memfds
+}
+
 pub(crate) fn resync_shared_writable_counts_after_mprotect(
     aspace: &AddrSpace,
     touched: &[Arc<MemfdInode>],
@@ -531,7 +604,8 @@ pub(crate) fn resync_shared_writable_counts_after_mprotect(
             }
         }
         let mm_id = aspace.address_space_id();
-        let mut mappings = memfd.shared_writable_mmaps.lock();
+        let mut state = memfd.shared_write_mappings.lock();
+        let mappings = &mut state.published;
         if count == 0 {
             mappings.remove(&mm_id);
         } else {
@@ -544,10 +618,10 @@ pub(crate) fn resync_shared_writable_counts_after_mprotect(
 /// The caller applies it only after publishing the new VMA.
 pub(crate) fn prepare_new_mapping_delta(
     mm_id: AddressSpaceId,
-    flags: MappingFlags,
+    maximum: MappingFlags,
     backend: &MappingOperation,
 ) -> Option<SharedWritableDelta> {
-    if !flags.contains(MappingFlags::WRITE) {
+    if !maximum.contains(MappingFlags::WRITE) {
         return None;
     }
     memfd_from_file_backend(backend).map(|memfd| SharedWritableDelta {
@@ -563,26 +637,12 @@ pub(crate) fn prepare_aspace_replace_deltas(
     aspace: &AddrSpace,
     ustart: VirtAddr,
     ulen: usize,
-    new_flags: MappingFlags,
+    new_maximum: MappingFlags,
     new_backend: &MappingOperation,
 ) -> Vec<SharedWritableDelta> {
-    let mut deltas = Vec::new();
-    let Some(uend) = ustart.checked_add(ulen) else {
-        return deltas;
-    };
-    for old in aspace.shared_file_vmas_in(VirtAddrRange::new(ustart, uend)) {
-        if let Some(memfd) = memfd_from_shared_file(&old.file)
-            && old.rights.contains(MappingFlags::WRITE)
-        {
-            deltas.push(SharedWritableDelta {
-                memfd,
-                mm_id: aspace.address_space_id(),
-                delta: -1,
-            });
-        }
-    }
+    let mut deltas = prepare_aspace_unmap_deltas(aspace, ustart, ulen);
     if let Some(delta) =
-        prepare_new_mapping_delta(aspace.address_space_id(), new_flags, new_backend)
+        prepare_new_mapping_delta(aspace.address_space_id(), new_maximum, new_backend)
     {
         deltas.push(delta);
     }
