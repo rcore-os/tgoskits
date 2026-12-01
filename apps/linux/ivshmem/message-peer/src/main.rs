@@ -4,8 +4,8 @@ use std::{
 };
 
 use anyhow::{Result, anyhow, bail};
-use ivc_demo_protocol::{MessageDemoEvent, MessageDemoSubscriber};
-use linux_ivc::ivshmem::ExclusiveDevice;
+use ivshmem_demo_protocol::{MessageDemoEvent, MessageDemoSubscriber};
+use linux_ivshmem::ivshmem::ExclusiveDevice;
 
 const ACK_BODY: &[u8] = b"ack from linux subscriber";
 const SESSION_TIMEOUT: Duration = Duration::from_secs(30);
@@ -16,7 +16,7 @@ fn main() -> ExitCode {
     match run_demo() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("linux ivc demo failed: {error:#}");
+            eprintln!("linux ivshmem demo failed: {error:#}");
             ExitCode::FAILURE
         }
     }
@@ -30,13 +30,13 @@ fn run_demo() -> Result<()> {
     let output_size = device.output_size();
     let bar2_size = device.bar2_size();
     println!(
-        "linux ivc profile backend=ivshmem-pci peer={peer_id} max_peers={max_peers} \
+        "linux ivshmem profile backend=ivshmem-pci peer={peer_id} max_peers={max_peers} \
          bar2={bar2_size:#x} common={common_size:#x} output={output_size:#x}"
     );
 
     let pending = device.take_endpoint()?;
     println!(
-        "linux ivc session marker=waiting backend=ivshmem-pci role=subscriber peer={} \
+        "linux ivshmem session marker=waiting backend=ivshmem-pci role=subscriber peer={} \
          local_incarnation={}",
         peer_id,
         pending.local_incarnation()
@@ -48,11 +48,11 @@ fn run_demo() -> Result<()> {
     let mut observed_events = endpoint.observed_events();
     let mut event_reported = false;
     println!(
-        "linux ivc session marker=ready backend=ivshmem-pci role=subscriber peer={peer_id} \
+        "linux ivshmem session marker=ready backend=ivshmem-pci role=subscriber peer={peer_id} \
          local_incarnation={local_incarnation} peer_incarnation={peer_incarnation}"
     );
     if observed_events > 0 {
-        println!("linux ivc irq backend=ivshmem-pci source=uio-msix actual=1");
+        println!("linux ivshmem irq backend=ivshmem-pci source=uio-msix actual=1");
         event_reported = true;
     }
 
@@ -94,7 +94,7 @@ fn run_demo() -> Result<()> {
         {
             observed_events += 1;
             if !event_reported {
-                println!("linux ivc irq backend=ivshmem-pci source=uio-msix actual=1");
+                println!("linux ivshmem irq backend=ivshmem-pci source=uio-msix actual=1");
                 event_reported = true;
             }
         }
@@ -118,7 +118,7 @@ fn run_demo() -> Result<()> {
         {
             observed_events += 1;
             if !event_reported {
-                println!("linux ivc irq backend=ivshmem-pci source=uio-msix actual=1");
+                println!("linux ivshmem irq backend=ivshmem-pci source=uio-msix actual=1");
                 event_reported = true;
             }
         }
@@ -129,10 +129,10 @@ fn run_demo() -> Result<()> {
     }
 
     println!(
-        "linux ivc session marker=complete backend=ivshmem-pci role=subscriber peer={peer_id} \
+        "linux ivshmem session marker=complete backend=ivshmem-pci role=subscriber peer={peer_id} \
          local_incarnation={local_incarnation}"
     );
-    println!("linux ivc demo pass backend=ivshmem-pci");
+    println!("linux ivshmem demo pass backend=ivshmem-pci");
     Ok(())
 }
 
@@ -144,13 +144,13 @@ fn print_event(event: MessageDemoEvent<'_>) {
             body,
         } => {
             let text = core::str::from_utf8(body).unwrap_or("<non-utf8>");
-            println!("linux ivc recv request seq={sequence} len={len} msg={text}");
+            println!("linux ivshmem recv request seq={sequence} len={len} msg={text}");
         }
         MessageDemoEvent::DataSent { sequence, len } => {
-            println!("linux ivc send data seq={sequence} len={len}");
+            println!("linux ivshmem send data seq={sequence} len={len}");
         }
         MessageDemoEvent::AckSent { sequence } => {
-            println!("linux ivc send ack seq={sequence}");
+            println!("linux ivshmem send ack seq={sequence}");
         }
     }
 }

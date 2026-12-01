@@ -2,7 +2,7 @@
 
 module_path=/lib/modules/ivshmem.ko
 pairwise=/bin/ivshmem-pairwise-linux
-release_path=/etc/ivc-linux-release
+release_path=/etc/ivshmem-linux-release
 
 fail() {
     echo "IVSHMEM_PAIRWISE_FAIL stage=linux-init reason=$*"

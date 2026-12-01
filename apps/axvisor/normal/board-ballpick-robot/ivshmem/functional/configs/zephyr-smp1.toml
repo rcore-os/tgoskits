@@ -21,7 +21,7 @@ passthrough = [{ path = "/serial@feb90000" }]
 disabled = []
 
 [[devices.virtual]]
-id = "ivc0"
+id = "ivshmem0"
 model = "ivshmem-pci"
 group_id = 9
 peer_id = 2

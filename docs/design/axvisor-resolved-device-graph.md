@@ -59,7 +59,7 @@ filesystem = "ext4"
 
 `VirtualDeviceRequest` 只保留稳定 ID、规范 model 名和剩余 TOML table。它禁止用户填写 MMIO、PIO、IRQ、MSI 或 LPI 数字。catalog 中的 `ConfiguredModelRegistration` 保存规范 model 名和普通构造函数指针；构造函数使用带 `deny_unknown_fields` 的类型化结构解析 options，并直接返回 `DeviceNodeSpec`。未知 model、重复注册、重复设备 ID 和未知选项都明确失败，不存在额外 factory trait 或 instance 包装层。
 
-catalog 由代码显式构造；`ConfiguredDeviceCatalog::new()` 始终为空，不隐藏任何默认 model。`axvm::machine::register_devices()` 通过普通 Rust `mod` 和函数调用注册 AxVM 拥有的 serial、IVC、virtio-blk 与 virtio-net，并以事务方式提交整批 registration；任一 model 冲突时 catalog 保持调用前状态。应用只把 VM 请求和必填 catalog 传入 `AxVMConfigParams`。注册记录 `module_path!()` owner，重复 model 会同时报告原 owner 与冲突 owner。不使用 linker section、全局静态发现、宏扫描、动态库或外部插件。
+catalog 由代码显式构造；`ConfiguredDeviceCatalog::new()` 始终为空，不隐藏任何默认 model。`axvm::machine::register_devices()` 通过普通 Rust `mod` 和函数调用注册 AxVM 拥有的 serial、ivshmem-pci、virtio-blk 与 virtio-net，并以事务方式提交整批 registration；任一 model 冲突时 catalog 保持调用前状态。应用只把 VM 请求和必填 catalog 传入 `AxVMConfigParams`。注册记录 `module_path!()` owner，重复 model 会同时报告原 owner 与冲突 owner。不使用 linker section、全局静态发现、宏扫描、动态库或外部插件。
 
 通用设备实现位于 `virtualization/axvm/src/configured/devices/`。新增只使用现有资源类型和固件 contribution 的通用设备时，只增加设备模块，并在该目录的显式注册文件添加 `mod` 与 `register()` 调用；不修改 Axvisor、VM config assembly、四架构 VM-exit 或 FDT/ACPI composer。
 
@@ -142,7 +142,7 @@ AArch64 使用同一个 typed provider 和 root binding。没有 endpoint 时，
 
 ECAM frontend 和 aperture frontend 只委托同一 `PciRootState`。host model 显式声明 `FdtContributionSpec::PciHostBridge`，`Aarch64FirmwarePlan` 按贡献类别消费已解析的 ECAM 与 memory aperture，并验证贡献所有者和 PCI topology 一致，不按固定节点 ID 另行发现固件资源。架构固件适配器据此生成 `pci-host-ecam-generic` 节点。`pci::registers::cpu_registers` 将各层总线 `ranges` 逐层转换到根地址空间，再检查整个 MMIO 窗口；空 `ranges` 表示恒等映射，缺失表示该总线没有 CPU 地址映射，畸形、歧义或无法完整映射的窗口明确失败。已有 PCI bridge、冲突 `reg`、无 DTB endpoint、4 GiB 以下无合法窗口或 host range 契约无效时明确失败，不覆盖或猜测 fallback。ArceOS `pci-memory-test` 客户机从 DTB 发现 ECAM、bus-range 和 memory window，并验证私有 64 KiB BAR2 位于该窗口内，不依赖默认分配地址。该端点使用仓库内部 PCI 测试占位身份 `1234:5678`，数值来自现有测试先例，不是 PCI-SIG 正式分配，也不声明 ivshmem 兼容能力；客户机显式拒绝原 `1af4:1110` 身份。
 
-ivshmem endpoint 复用同一 typed PCI host 和 `ResolvedDeviceGraph`。`IvshmemPciModel` 的 BAR2 由 link reservation 尺寸决定，BAR assignment 或 relocation 通过 `Stage2Remap` 写入客户机 stage-2，不建立第二份 PCI 路由表。单向量 MSI-X 由 endpoint 的 `MsiResourceRequest` 解析；固件计划只在 guest ITS 唯一且可用时向 PCI host 写入 requester `msi-map`，设备语义和 Message V1 协议仍分别归 `axdevice::ivshmem` 与 `axivc` 所有。
+ivshmem endpoint 复用同一 typed PCI host 和 `ResolvedDeviceGraph`。`IvshmemPciModel` 的 BAR2 由 link reservation 尺寸决定，BAR assignment 或 relocation 通过 `Stage2Remap` 写入客户机 stage-2，不建立第二份 PCI 路由表。单向量 MSI-X 由 endpoint 的 `MsiResourceRequest` 解析；固件计划只在 guest ITS 唯一且可用时向 PCI host 写入 requester `msi-map`，设备语义和 Message V1 协议仍分别归 `axdevice::ivshmem` 与 `axivshmem` 所有。
 
 runtime 注册时，host bundle 必须恰好发布一个 `PciRootBinding` 服务，runtime 校验其 host node id 与 `Arc` 身份均匹配本节点 resolved topology；endpoint bundle 声明 bundle-local device index 实现 resolved function，runtime 只沿冻结的 host dependency 取得该 binding，分配最终 endpoint `DeviceId` 并生成不可伪造的 `EndpointRouteToken`。token 同时携带 `DeviceId`、`EndpointBindingGeneration` 和当前 `RoutedAdmissionEpoch` 快照，不携带任何 capability；经 binding 原子写入 root 后把 lease 保存在 runtime 中。缺失、重复、owner 不匹配、来自非 dependency 节点的 root service 或 bind 失败都会回滚整个 bundle 注册。route publication 之前 endpoint、validated contract、routed grant、`DmaGrant` 和 `IrqLine` 均不可达；只有全部资源就绪后才发布 route。
 

@@ -1,6 +1,6 @@
 [base]
 id = 2
-name = "starry-ivc-peer"
+name = "starry-ivshmem-peer"
 guest_type = "virtualized"
 cpu_num = 1
 phys_cpu_ids = [0x400]
@@ -32,7 +32,7 @@ disabled = [
 ]
 
 [[devices.virtual]]
-id = "ivc0"
+id = "ivshmem0"
 model = "ivshmem-pci"
 group_id = 9
 peer_id = 1

@@ -293,7 +293,7 @@ fn fixed_wired_irq_outside_controller_domain_is_rejected() {
     let controller = InterruptControllerId::new(0);
     let error = VmResourcePlanner::new(irq_pools(&[controller]))
         .plan([fixed_irq_request(
-            "ivc0",
+            "sensor0",
             controller,
             ControllerInputId::new(160),
             InterruptTrigger::EdgeTriggered,
@@ -307,7 +307,7 @@ fn fixed_wired_irq_outside_controller_domain_is_rejected() {
             namespace: ResourceNamespace::ControllerInput(found),
             requester,
             ..
-        } if found == controller && requester == "ivc0"
+        } if found == controller && requester == "sensor0"
     ));
 }
 

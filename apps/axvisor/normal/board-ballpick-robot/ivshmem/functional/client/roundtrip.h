@@ -5,11 +5,11 @@
 
 #include <stdint.h>
 
-#include <ivc.h>
+#include <ivshmem.h>
 
 #define BALLPICK_IVSHMEM_DEFAULT_TIMEOUT_MS 30000
 #define BALLPICK_IVSHMEM_EXCHANGE_COUNT 5U
-#define BALLPICK_IVSHMEM_WIRE_BYTES IVC_MAX_RECORD_BYTES
+#define BALLPICK_IVSHMEM_WIRE_BYTES IVSHMEM_MAX_RECORD_BYTES
 
 enum ballpick_ivshmem_mode {
 	BALLPICK_IVSHMEM_MODE_SEND = 0,
@@ -56,7 +56,7 @@ struct ballpick_ivshmem_runtime {
 };
 
 /*
- * Run all five exchanges through the public IVC interface. The function owns
+ * Run all five exchanges through the public IVSHMEM interface. The function owns
  * every handle it opens and closes it before returning for every outcome.
  */
 enum ballpick_ivshmem_result

@@ -13,17 +13,18 @@ pub use record::{MessageRecordEndpoint, RecordProgress};
 #[cfg(feature = "arceos")]
 mod arceos;
 #[cfg(feature = "arceos")]
-mod ivc;
+mod ivshmem;
 
 #[cfg(feature = "arceos")]
 pub use arceos::{
-    DOORBELL_SOURCE_BITMAP_WORDS, EVENT_STATUS_DOORBELL, EVENT_STATUS_PEER_EPOCH, IvshmemDevice,
-    IvshmemError, IvshmemIdentity, IvshmemLayout, OutputSection,
+    DOORBELL_SOURCE_BITMAP_WORDS, EVENT_STATUS_DOORBELL, EVENT_STATUS_PEER_EPOCH, IvshmemIdentity,
+    IvshmemLayout, IvshmemPciDevice, IvshmemPciError, OutputSection,
 };
 #[cfg(feature = "arceos")]
-pub use ivc::{
-    IVC_MAX_RECORD_BYTES, IVC_MAX_TIMEOUT_MS, IvcDevice, IvcDeviceError, IvcDeviceInfo,
-    IvcEndpoint, IvcEndpointInfo, IvcError, IvcPeerList, IvcPeerRole, IvcPendingEndpoint,
-    IvcPendingInfo, IvcSession, ivc_close, ivc_list_peers, ivc_open, ivc_open_peer,
-    ivc_read_shared, ivc_recv, ivc_send, ivc_write_shared,
+pub use ivshmem::{
+    IVSHMEM_MAX_RECORD_BYTES, IVSHMEM_MAX_TIMEOUT_MS, IvshmemDevice, IvshmemDeviceError,
+    IvshmemDeviceInfo, IvshmemEndpoint, IvshmemEndpointInfo, IvshmemError, IvshmemPeerList,
+    IvshmemPeerRole, IvshmemPendingEndpoint, IvshmemPendingInfo, IvshmemSession, ivshmem_close,
+    ivshmem_list_peers, ivshmem_open, ivshmem_open_peer, ivshmem_read_shared, ivshmem_recv,
+    ivshmem_send, ivshmem_write_shared,
 };

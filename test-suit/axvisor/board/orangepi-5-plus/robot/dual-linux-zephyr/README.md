@@ -1,6 +1,6 @@
 # Orange Pi 5 Plus Linux 与 Zephyr 双客户机场景
 
-该场景在 SD 版 Orange Pi 5 Plus 上通过 Axvisor 同时运行 Linux 感知客户机和 Zephyr 控制客户机。Linux 使用 USB 摄像头和 RKNPU 生成感知结果，通过 `robot-ivc` 发送给 Zephyr；Zephyr 独占 UART6，负责底盘、机械臂和输入看门狗。仓库只保留已验证的 SD 配置；eMMC 迁移要求见第6节。
+该场景在 SD 版 Orange Pi 5 Plus 上通过 Axvisor 同时运行 Linux 感知客户机和 Zephyr 控制客户机。Linux 使用 USB 摄像头和 RKNPU 生成感知结果，通过 `robot-ivshmem` 发送给 Zephyr；Zephyr 独占 UART6，负责底盘、机械臂和输入看门狗。仓库保留 SD 配置；eMMC 迁移要求见第6节。
 
 ## 1. 工作负载与资产
 
@@ -8,12 +8,12 @@
 
 ### 1.1 客户机职责
 
-两个客户机通过同名 `robot-ivc` 虚拟设备建立通道，通道身份和大小由 IVC 模型统一管理。客户机名称来自各自 TOML 的 `base.name`，也用于网页窗格标题。
+两个客户机通过 `ivshmem-pci` group 9 交换数据，Linux 为 peer 0，Zephyr 为 peer 1。客户机名称来自各自 TOML 的 `base.name`，也用于网页窗格标题。
 
 | 客户机 | 主要职责 | 关键设备 |
 | --- | --- | --- |
-| Linux | 摄像头采集、RKNPU 推理、发布感知结果 | `/usbdrd3_1`、RKNPU、根存储、`robot-ivc` |
-| Zephyr | 接收感知结果、控制底盘和机械臂 | UART6 `/serial@feb90000`、`robot-ivc` |
+| Linux | 摄像头采集、RKNPU 推理、发布感知结果 | `/usbdrd3_1`、RKNPU、根存储、`robot-ivshmem` |
+| Zephyr | 接收感知结果、控制底盘和机械臂 | UART6 `/serial@feb90000`、`robot-ivshmem` |
 | Axvisor | VM 管理、物理串口、可选网页控制台 | RTL8125、宿主 PCIe 路径 |
 
 两个客户机都使用 A55。Linux 的一个 vCPU 固定在 CPU0：`phys_cpu_ids = [0x00]`
@@ -25,6 +25,8 @@
 Linux 配置保留 `clk_ignore_unused` 和 `pd_ignore_unused`，防止启动末尾的通用清理关闭其他系统仍在使用的资源。这两个参数不能阻止已绑定驱动主动复位设备或关闭时钟，因此不能代替第 2 节的设备所有权隔离。
 
 ### 1.2 客户机镜像
+
+下面保留原有板端部署路径。感知程序、Linux 内核及配套 BAR2 驱动、Zephyr 控制固件和 DTB 均须由外部工程提供。原镜像使用旧发布/订阅接口，当前缺少按 `ivshmem.h` 迁移并通过本场景验收的配套产物。
 
 Axvisor 从宿主文件系统加载 Linux 内核、initramfs 和 Zephyr 镜像。`prepare_guest_payload()` 在构建机本地存在对应文件时把启动资源复制进宿主 initramfs；板端已提供的绝对路径保留原值，由 CI 与板端宿主环境在宿主文件系统上在位提供。这两个客户机配置统一引用板端 `/guest` 路径：
 
@@ -53,9 +55,7 @@ IMAGES/orangepi/zephyr/orangepi-robot-control-sdk
 IMAGES/orangepi/zephyr/orangepi-robot-control-sdk.dtb
 ```
 
-Linux 根文件系统还应包含与当前内核版本匹配的 `axvisor.ko`、感知程序、模型和运行脚本。
-这些内容由 Linux 客户机发布包负责安装；本场景只约定 Guest 中的运行接口，不固化某台
-开发板的部署目录。
+Linux 根文件系统应包含用当前内核构建树编译的 `ivshmem.ko`、已迁移的感知程序、模型和运行脚本。客户机发布包负责安装这些内容。内核文件名沿用板端已有的部署路径，启用这个场景仍要求替换为配套产物。
 
 ### 1.3 SD 存储约定
 
@@ -98,7 +98,7 @@ Linux 使用 `guest_type = "passthrough"` 且 `passthrough = []`，因此从整�
 | `/usbdrd3_0` | 未用于机器人摄像头的 USB0 DWC3/OTG 控制器 | 防止 Linux 在启动和 USB gadget 服务阶段切换该实体控制器状态 |
 | `/phy@fed80000` | USB0 使用的 USB3/DisplayPort Combo PHY | 防止 Linux 修改其 PLL、lane mux、GRF、时钟和批量复位状态 |
 
-`/usbdrd3_0` 与 `/phy@fed80000` 是控制器和 PHY 的完整所有权单元，应同时排除。只移除控制器仍可能让独立 PHY 节点被驱动探测；只移除 PHY 会给 DWC3 留下不完整依赖。机器人摄像头实际连接在 `/usbdrd3_1/usb@fc400000`，上述隔离不影响摄像头、RKNPU、根存储、IVC 或 UART6。
+`/usbdrd3_0` 与 `/phy@fed80000` 是控制器和 PHY 的完整所有权单元，应同时排除。只移除控制器仍可能让独立 PHY 节点被驱动探测；只移除 PHY 会给 DWC3 留下不完整依赖。机器人摄像头实际连接在 `/usbdrd3_1/usb@fc400000`，上述隔离不影响摄像头、RKNPU、根存储、ivshmem 或 UART6。
 
 即使以后关闭网络 Shell，也应保留 Linux TOML 中的这些排除项，避免同一场景
 因网页功能开关改变实体设备所有权。
@@ -109,7 +109,7 @@ Linux 使用 `guest_type = "passthrough"` 且 `passthrough = []`，因此从整�
 
 第一阶段保护 PCIe PHY 后，网页能够越过 Linux 早期设备初始化，但仍在 systemd 的 `Manage USB device functions` 附近失联。继续把 `/usbdrd3_0` 与 `/phy@fed80000` 作为一组排除后，eMMC 和 SD 均完成 Linux 启动、三路 WebSocket 与完整机器人验收。当前证据确认的是设备组冲突；若需要定位到单个 CRU、GRF、复位或 IRQ 位，还需增加寄存器和中断状态采样。
 
-最终实测中，eMMC 在网页就绪后完成 300 次连续 HTTP `200` 探测，SD 完成 229 次连续 HTTP `200` 探测，均无永久失联。两块板上的 Linux 都完成 1860 次推理和 IVC 发送且丢包为零，Zephyr 完成一轮抓取、放置和看门狗停车验证。
+迁移前的实测中，eMMC 在网页就绪后完成 300 次连续 HTTP `200` 探测，SD 完成 229 次连续 HTTP `200` 探测，均无永久失联。两块板上的 Linux 都完成 1860 次推理和 旧通道发送且丢包为零，Zephyr 完成一轮抓取、放置和看门狗停车验证。
 
 ## 3. 构建与启动流程
 
@@ -147,7 +147,7 @@ Axvisor network ready:
 
 ## 4. 验收与退出
 
-验收需要同时证明 Linux 感知、IVC 传输、Zephyr 控制和宿主网页服务；单独看到客户机登录提示符或网页首页不能证明完整场景可用。
+验收需要同时证明 Linux 感知、ivshmem 传输、Zephyr 控制和宿主网页服务；单独看到客户机登录提示符或网页首页不能证明完整场景可用。
 
 ### 4.1 机器人验收
 
@@ -177,7 +177,7 @@ Axvisor: exit
 
 这是 Linux + Zephyr 的实体板集成回归测试：检查内核或驱动更新后，是否出现
 “能够启动，但摄像头/NPU 变慢、两客户机失联或执行器没完成动作”的问题。
-这些真实设备与时序无法仅由主机单元测试证明。AxVisor 提供 IVC 和设备隔离，Linux
+这些真实设备与时序无法仅由主机单元测试证明。AxVisor 提供 ivshmem 和设备隔离，Linux
 负责感知，Zephyr 独占 UART6，负责决策、底盘及机械臂。
 
 Linux 登录 Shell 出现 `orangepi@orangepi5plus:~` 提示符后，由本目录的 board 配置运行：
@@ -189,7 +189,7 @@ sudo -n /home/orangepi/robot-ci/aka-rk3588-dual/run_dual_pick_ci_once.sh --min-f
 宿主 cmdline 以 `axvisor.vm_start=1` 启动 Linux、以 `axvisor.vm_prepare=2` 在开机时
 完成 Zephyr 的创建但不启动（直通 Linux 会接管宿主存储，延迟启动的 guest 必须先
 完成镜像加载，之后的 `vm start` 不再需要宿主文件 I/O）。原校验脚本放到后台并把
-输出记入临时文件。当日志出现 `ROBOT_CONFIG_WAIT type=1` 时，发布端已经完成 IVC
+输出记入临时文件。当日志出现 `ROBOT_CONFIG_WAIT type=1` 时，发布端已经完成 ivshmem
 发布及共享区初始化，board runner 才切回宿主用 `vm start 2` 启动已就绪的 Zephyr，
 再返回 Linux 等待原校验脚本退出。就绪标记的轮询
 预算为 300×0.1 秒；轮询期间进程提前退出或预算内未见标记都判失败，失败收尾仍会等待
@@ -198,12 +198,12 @@ sudo -n /home/orangepi/robot-ci/aka-rk3588-dual/run_dual_pick_ci_once.sh --min-f
 因直通 VM 的关闭映射被保留而无法再次取得订阅槽。启动顺序不代替配置交换和完整动作验收。
 感知阶段不实时回放串口日志，防止串口反压耗尽控制器输入期限；结束后回放并保留原退出码。
 
-消息和失败处理按以下顺序进行；IVC 通道 key 为 `0x49564301`：
+感知端和控制端按以下顺序处理消息和失败：
 
 1. **配置。** Linux 读取本板标定与控制参数，发送带 session、配置 CRC 的 `BEGIN`、
    9 条 `CHUNK`、`COMMIT`。Zephyr 逐条返回 `ACK`，校验并应用配置后返回 `APPLIED`。
    回复错误、拒绝或超时均失败；BEGIN 最多等 90 秒。配置完成后才开始性能计时。
-2. **感知与动作。** Linux 每帧真实采集、解码、运行 NPU 和红桶检测，经 IVC 发送
+2. **感知与动作。** Linux 每帧真实采集、解码、运行 NPU 和红桶检测，经 ivshmem 发送
    48 字节 `PerceptionResultV2`：序号、时间戳及球/桶的可见性、位置、大小、置信度。
    Zephyr 取最新有效结果决定底盘动作，以独立的 50 ms 周期推进机械臂；逐帧结果
    **没有 ACK**。前两个约 10 秒窗口各须达到 28 FPS。约第 20 秒起仍真实推理，
@@ -216,12 +216,12 @@ sudo -n /home/orangepi/robot-ci/aka-rk3588-dual/run_dual_pick_ci_once.sh --min-f
    期间继续发送末尾场景，避免输入断流。Zephyr 返回 `CONTROL_RESULT`，状态为
    `pending`、`failed` 或 `success`，附本次 session、配置 CRC、完成周期、检查位和错误码。
    旧会话回复不能充当成功；失败回复、错误检查位或等不到成功回复都会使 CI 失败。
-5. **最终判定。** Linux 关闭摄像头、释放模型并关闭 IVC 后，才生成唯一的
+5. **最终判定。** Linux 关闭摄像头、释放模型并关闭 ivshmem 后，才生成唯一的
    `DUAL_PICK_APPLICATION_PASS`。脚本核对两个窗口、匹配的控制结果、至少 62 秒时长、
    清理及零退出码；board 入口还须 `sync` 成功，才输出独占一行的
    `DUAL_PICK_CI_PASS guest=linux-zephyr`。中间日志和 Zephyr 串口文字不能代替最终结果。
 
-NPU 调用错误、IVC 发送失败或丢帧、执行器读写/反馈错误都会失败；进入 CI 控制模式后，
+NPU 调用错误、ivshmem 发送失败或丢帧、执行器读写/反馈错误都会失败；进入 CI 控制模式后，
 未完成时约 350 ms 输入断流也会停车并锁定失败。少量坏帧允许剔除并记录，连续采集/解码
 失败达到 10 次则退出，坏帧不计入有效 FPS。这项测试验证真实感知性能、双向通信和
 受控执行器反馈；预设场景允许模拟夹持成功，不能证明识别准确率、真实抓球入桶、
@@ -242,7 +242,7 @@ wrapper 中。
 ### 6.1 Linux VM 配置
 
 复制 `guest.toml` 为 `emmc/linux-smp1-emmc.toml`。保留内存布局、镜像路径、
-`disabled` 资源和 `robot-ivc` 不变，只修改 `[kernel].cmdline` 中的 Linux 客户机
+`disabled` 资源和 `robot-ivshmem` 不变，只修改 `[kernel].cmdline` 中的 Linux 客户机
 根设备：
 
 ```toml

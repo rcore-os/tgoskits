@@ -7,7 +7,7 @@ from pathlib import Path
 
 PEER_COUNT = 99
 MAX_PEERS = PEER_COUNT
-KERNEL_SUFFIX = "aarch64-unknown-linux-musl/release/arceos-ivc-publisher.bin"
+KERNEL_SUFFIX = "aarch64-unknown-linux-musl/release/arceos-ivshmem-publisher.bin"
 # 99 guests consume about 3.2 GiB, leaving the QEMU 8 GiB budget for the
 # hypervisor, page tables, console state, and the per-guest ivshmem mappings.
 GUEST_MEMORY_SIZE = 0x0200_0000
@@ -42,7 +42,7 @@ entry_point = 0x8020_0000
 kernel_path = "{kernel_path}"
 kernel_load_addr = 0x8020_0000
 dtb_load_addr = 0x8000_0000
-cmdline = "axvisor.ivc_case=arceos-ivshmem-mesh"
+cmdline = "axvisor.ivshmem_case=arceos-ivshmem-mesh"
 memory_regions = [
   [0x8000_0000, {GUEST_MEMORY_SIZE:#x}, 0x7, 0],
 ]

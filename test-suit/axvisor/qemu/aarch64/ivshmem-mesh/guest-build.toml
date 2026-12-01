@@ -1,4 +1,4 @@
-package = "arceos-ivc-publisher"
+package = "arceos-ivshmem-publisher"
 target = "aarch64-unknown-none-softfloat"
 features = ["arceos"]
 log = "Warn"

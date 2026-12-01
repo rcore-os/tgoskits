@@ -1,4 +1,4 @@
-# VM IDs 1..=99 map to IVC peers 0..=98.
+# VM IDs 1..=99 map to IVSHMEM peers 0..=98.
 features = []
 log = "Warn"
 target = "aarch64-unknown-none-softfloat"

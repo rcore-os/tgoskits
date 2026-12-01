@@ -1,9 +1,0 @@
-[package]
-name = "ivc-demo-protocol"
-version = "0.1.0"
-edition.workspace = true
-authors = ["AxVisor Team"]
-publish = false
-
-[dependencies]
-axivc.workspace = true

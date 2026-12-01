@@ -5,7 +5,7 @@
  *
  * Zephyr, StarryOS, and Linux each run this file with their fixed peer ID.
  * ArceOS has a separate implementation of the same wire protocol. The common
- * IVC API carries the protocol while this file keeps only the clock, sleep, and
+ * IVSHMEM API carries the protocol while this file keeps only the clock, sleep, and
  * console differences for the three userspace systems.
  */
 
@@ -16,7 +16,7 @@
 #include <stdint.h>
 #include <string.h>
 
-#include <ivc.h>
+#include <ivshmem.h>
 
 #ifdef __ZEPHYR__
 #include <zephyr/kernel.h>
@@ -33,21 +33,21 @@
 #define PAIRWISE_KIND_DATA 1U
 #define PAIRWISE_KIND_ACK 2U
 
-#ifndef IVC_LOCAL_PEER_ID
-#error "IVC_LOCAL_PEER_ID must identify this guest as 0, 1, 2, or 3"
+#ifndef IVSHMEM_LOCAL_PEER_ID
+#error "IVSHMEM_LOCAL_PEER_ID must identify this guest as 0, 1, 2, or 3"
 #endif
 
-#if IVC_LOCAL_PEER_ID < 0 || IVC_LOCAL_PEER_ID >= PAIRWISE_PEER_COUNT
-#error "IVC_LOCAL_PEER_ID must be in the range 0..3"
+#if IVSHMEM_LOCAL_PEER_ID < 0 || IVSHMEM_LOCAL_PEER_ID >= PAIRWISE_PEER_COUNT
+#error "IVSHMEM_LOCAL_PEER_ID must be in the range 0..3"
 #endif
 
 #ifndef IVSHMEM_PAIRWISE_TIMEOUT_MS
-#define IVSHMEM_PAIRWISE_TIMEOUT_MS IVC_MAX_TIMEOUT_MS
+#define IVSHMEM_PAIRWISE_TIMEOUT_MS IVSHMEM_MAX_TIMEOUT_MS
 #endif
 
 #if IVSHMEM_PAIRWISE_TIMEOUT_MS <= 0 ||                                        \
-    IVSHMEM_PAIRWISE_TIMEOUT_MS > IVC_MAX_TIMEOUT_MS
-#error "IVSHMEM_PAIRWISE_TIMEOUT_MS must be in the common IVC timeout range"
+    IVSHMEM_PAIRWISE_TIMEOUT_MS > IVSHMEM_MAX_TIMEOUT_MS
+#error "IVSHMEM_PAIRWISE_TIMEOUT_MS must be in the common IVSHMEM timeout range"
 #endif
 
 _Static_assert(PAIRWISE_RECORD_BYTES == 16U,
@@ -59,7 +59,7 @@ _Static_assert(PAIRWISE_REMOTE_COUNT == 3U, "four guests imply three peers");
 
 struct pairwise_lane {
   uint16_t peer;
-  struct ivc *connection;
+  struct ivshmem *connection;
   bool data_sent;
   bool data_seen;
   bool ack_sent;
@@ -152,7 +152,7 @@ static void
 pairwise_close_lanes(struct pairwise_lane lanes[PAIRWISE_REMOTE_COUNT]) {
   for (size_t index = 0U; index < PAIRWISE_REMOTE_COUNT; index++) {
     if (lanes[index].connection != NULL) {
-      (void)ivc_close(lanes[index].connection);
+      (void)ivshmem_close(lanes[index].connection);
       lanes[index].connection = NULL;
     }
   }
@@ -167,13 +167,13 @@ pairwise_init_peers(struct pairwise_lane lanes[PAIRWISE_REMOTE_COUNT],
   int result;
 
   for (uint16_t peer = 0U; peer < PAIRWISE_PEER_COUNT; peer++) {
-    if (peer != (uint16_t)IVC_LOCAL_PEER_ID) {
+    if (peer != (uint16_t)IVSHMEM_LOCAL_PEER_ID) {
       expected[expected_index++] = peer;
     }
   }
 
   for (;;) {
-    result = ivc_list_peers(listed, PAIRWISE_REMOTE_COUNT);
+    result = ivshmem_list_peers(listed, PAIRWISE_REMOTE_COUNT);
     if (result == (int)PAIRWISE_REMOTE_COUNT) {
       break;
     }
@@ -215,14 +215,14 @@ pairwise_open_lanes(struct pairwise_lane lanes[PAIRWISE_REMOTE_COUNT],
     bool progressed = false;
 
     for (size_t index = 0U; index < PAIRWISE_REMOTE_COUNT; index++) {
-      struct ivc *connection = NULL;
+      struct ivshmem *connection = NULL;
       int result;
 
       if (lanes[index].connection != NULL) {
         continue;
       }
       all_open = false;
-      result = ivc_open_peer(lanes[index].peer, &connection);
+      result = ivshmem_open_peer(lanes[index].peer, &connection);
       if (result == 0) {
         if (connection == NULL) {
           return -EIO;
@@ -272,9 +272,9 @@ static int pairwise_exchange(struct pairwise_lane lanes[PAIRWISE_REMOTE_COUNT],
       if (!lane->data_sent) {
         uint8_t data[PAIRWISE_RECORD_BYTES];
 
-        pairwise_record_init(data, (uint16_t)IVC_LOCAL_PEER_ID, lane->peer,
+        pairwise_record_init(data, (uint16_t)IVSHMEM_LOCAL_PEER_ID, lane->peer,
                              PAIRWISE_KIND_DATA);
-        result = ivc_send(lane->connection, data, sizeof(data), 0);
+        result = ivshmem_send(lane->connection, data, sizeof(data), 0);
         if (result == 0) {
           lane->data_sent = true;
           progressed = true;
@@ -286,9 +286,9 @@ static int pairwise_exchange(struct pairwise_lane lanes[PAIRWISE_REMOTE_COUNT],
       if (lane->data_seen && !lane->ack_sent) {
         uint8_t ack[PAIRWISE_RECORD_BYTES];
 
-        pairwise_record_init(ack, (uint16_t)IVC_LOCAL_PEER_ID, lane->peer,
+        pairwise_record_init(ack, (uint16_t)IVSHMEM_LOCAL_PEER_ID, lane->peer,
                              PAIRWISE_KIND_ACK);
-        result = ivc_send(lane->connection, ack, sizeof(ack), 0);
+        result = ivshmem_send(lane->connection, ack, sizeof(ack), 0);
         if (result == 0) {
           lane->ack_sent = true;
           progressed = true;
@@ -297,21 +297,21 @@ static int pairwise_exchange(struct pairwise_lane lanes[PAIRWISE_REMOTE_COUNT],
         }
       }
 
-      result = ivc_recv(lane->connection, incoming, sizeof(incoming), 0);
+      result = ivshmem_recv(lane->connection, incoming, sizeof(incoming), 0);
       if (result > 0) {
         progressed = true;
         if (result != (int)PAIRWISE_RECORD_BYTES) {
           return -EBADMSG;
         }
         if (pairwise_record_matches(incoming, lane->peer,
-                                    (uint16_t)IVC_LOCAL_PEER_ID,
+                                    (uint16_t)IVSHMEM_LOCAL_PEER_ID,
                                     PAIRWISE_KIND_DATA)) {
           if (lane->data_seen) {
             return -EPROTO;
           }
           lane->data_seen = true;
         } else if (pairwise_record_matches(incoming, lane->peer,
-                                           (uint16_t)IVC_LOCAL_PEER_ID,
+                                           (uint16_t)IVSHMEM_LOCAL_PEER_ID,
                                            PAIRWISE_KIND_ACK)) {
           if (lane->ack_seen) {
             return -EPROTO;
@@ -355,13 +355,13 @@ int main(void) {
 
   if (result == 0) {
     pairwise_printf("IVSHMEM_PAIRWISE_PASS peer=%u peers=%u rx=%u ack=%u\n",
-                    (unsigned int)IVC_LOCAL_PEER_ID,
+                    (unsigned int)IVSHMEM_LOCAL_PEER_ID,
                     (unsigned int)PAIRWISE_PEER_COUNT,
                     (unsigned int)PAIRWISE_REMOTE_COUNT,
                     (unsigned int)PAIRWISE_REMOTE_COUNT);
     pairwise_flush();
     pairwise_printf("IVSHMEM_PAIRWISE_READY peer=%u\n",
-                    (unsigned int)IVC_LOCAL_PEER_ID);
+                    (unsigned int)IVSHMEM_LOCAL_PEER_ID);
     pairwise_flush();
     for (;;) {
       pairwise_sleep_ms(1000U);
@@ -370,7 +370,7 @@ int main(void) {
 
   pairwise_close_lanes(lanes);
   pairwise_printf("IVSHMEM_PAIRWISE_FAIL peer=%u error=%d stage=%s\n",
-                  (unsigned int)IVC_LOCAL_PEER_ID, result, stage);
+                  (unsigned int)IVSHMEM_LOCAL_PEER_ID, result, stage);
   pairwise_flush();
   return 1;
 }

@@ -15,17 +15,17 @@
 | StarryOS | 2 |
 | Linux | 3 |
 
-每个客户机必须准确列出其余三个 peer ID。夹具通过 `IVC_LOCAL_PEER_ID` 传入本机身份，Zephyr 目标在 `CMakeLists.txt` 中固定为 1。
+每个客户机必须准确列出其余三个 peer ID。夹具通过 `IVSHMEM_LOCAL_PEER_ID` 传入本机身份，Zephyr 目标在 `CMakeLists.txt` 中固定为 1。
 
 ### 1.2 公共 API
 
-客户端只使用 `ivc.h` 暴露的五个操作：
+客户端只使用 `ivshmem.h` 暴露的五个操作：
 
-- `ivc_list_peers`
-- `ivc_open_peer`
-- `ivc_send`
-- `ivc_recv`
-- `ivc_close`
+- `ivshmem_list_peers`
+- `ivshmem_open_peer`
+- `ivshmem_send`
+- `ivshmem_recv`
+- `ivshmem_close`
 
 成功完成交换后，三个已打开的连接保持存活，客户端随后休眠。
 
@@ -37,7 +37,7 @@
 
 | 偏移 | 长度 | 内容 |
 | --- | ---: | --- |
-| 0 | 4 | ASCII `IVCP` |
+| 0 | 4 | 固定字节 `49 56 43 50`（十六进制） |
 | 4 | 2 | 源 peer ID |
 | 6 | 2 | 目的 peer ID |
 | 8 | 1 | 类型：1 为 DATA，2 为 ACK |
@@ -53,7 +53,7 @@
 
 每个客户机向其余三端各发送一条 DATA。每条连接只接受一条来自对端的合法 DATA，随后发送一条 ACK，并只接受一条合法 ACK。重复、格式错误或不符合该连接的记录都会使客户端失败。
 
-收发按连接轮转，`ivc_send` 和 `ivc_recv` 使用非阻塞调用。`EAGAIN` 和 `EINTR` 在 60 秒期限内重试；完整一轮没有进展时，客户端休眠 1 ms 再继续。
+收发按连接轮转，`ivshmem_send` 和 `ivshmem_recv` 使用非阻塞调用。`EAGAIN` 和 `EINTR` 在 60 秒期限内重试；完整一轮没有进展时，客户端休眠 1 ms 再继续。
 
 成功时客户端依次输出以下两行，然后保持连接并休眠：
 

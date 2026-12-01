@@ -7,7 +7,7 @@
 # used by the filesystem-backed guests elsewhere in this suite. The disk is
 # mounted read-only because the hypervisor roots from the same managed image.
 # Only id, name and pinned host CPU differ, so the case can start them side by
-# side on one machine without carrying an IVC application as a pool fixture.
+# side on one machine.
 [base]
 id = 12
 name = "pool-guest-1"

@@ -8,7 +8,7 @@ use core::{
 };
 
 use ax_std::os::arceos::modules::ax_hal::{self, mem::PhysAddr};
-use axivc::{IVSHMEM_LANE_MAX_PEERS, IVSHMEM_PCI_FEATURE_MESSAGE_LANES, IvshmemLaneLayout};
+use axivshmem::{IVSHMEM_LANE_MAX_PEERS, IVSHMEM_PCI_FEATURE_MESSAGE_LANES, IvshmemLaneLayout};
 
 const ECAM_SIZE: usize = 0x10_0000;
 const PCI_DEVICE_COUNT: u8 = 32;
@@ -64,7 +64,7 @@ const MESSAGE_LANE_MIN_PEERS: u32 = 3;
 /// Smallest page-multiple lane stride a message lane may have.
 const MESSAGE_LANE_MIN_STRIDE: usize = 8192;
 const IVSHMEM_VENDOR_DEVICE: u32 = 0x1110_1af4;
-// IVC transport revision 3. The BAR2 cache policy is selected by the capability
+// IVSHMEM transport revision 3. The BAR2 cache policy is selected by the capability
 // protocol word alone, so one revision serves both policies.
 const IVSHMEM_CLASS_REVISION: u32 = 0xff00_0003;
 const AXVISOR_CAPABILITY_LENGTH: u8 = 36;
@@ -121,9 +121,9 @@ impl IvshmemLayout {
     }
 
     /// Start offset of one peer's output section.
-    pub fn output_offset(self, peer: u32) -> Result<usize, IvshmemError> {
+    pub fn output_offset(self, peer: u32) -> Result<usize, IvshmemPciError> {
         self.check_peer(peer)?;
-        let peer = usize::try_from(peer).map_err(|_| IvshmemError::AccessOutOfRange {
+        let peer = usize::try_from(peer).map_err(|_| IvshmemPciError::AccessOutOfRange {
             offset: self.bar2_size,
             width: self.output_size,
             region_size: self.bar2_size,
@@ -133,9 +133,9 @@ impl IvshmemLayout {
         Ok(OUTPUT_SECTION_BASE + self.common_size + peer * self.output_size)
     }
 
-    fn check_peer(self, peer: u32) -> Result<(), IvshmemError> {
+    fn check_peer(self, peer: u32) -> Result<(), IvshmemPciError> {
         if peer >= self.max_peers {
-            return Err(IvshmemError::PeerOutOfRange {
+            return Err(IvshmemPciError::PeerOutOfRange {
                 peer,
                 max_peers: self.max_peers,
             });
@@ -150,14 +150,14 @@ impl IvshmemLayout {
         output_size: u32,
         bar2_size: usize,
         message_lanes: bool,
-    ) -> Result<Self, IvshmemError> {
+    ) -> Result<Self, IvshmemPciError> {
         let common_size =
-            usize::try_from(common_size).map_err(|_| IvshmemError::InvalidGeometry {
+            usize::try_from(common_size).map_err(|_| IvshmemPciError::InvalidGeometry {
                 common_size,
                 output_size,
             })?;
         let output_size =
-            usize::try_from(output_size).map_err(|_| IvshmemError::InvalidGeometry {
+            usize::try_from(output_size).map_err(|_| IvshmemPciError::InvalidGeometry {
                 common_size: common_size as u32,
                 output_size,
             })?;
@@ -167,7 +167,7 @@ impl IvshmemLayout {
             || !output_size.is_multiple_of(STATE_TABLE_SIZE)
             || message_lanes && (max_peers < MESSAGE_LANE_MIN_PEERS || common_size != 0)
         {
-            return Err(IvshmemError::InvalidGeometry {
+            return Err(IvshmemPciError::InvalidGeometry {
                 common_size: common_size as u32,
                 output_size: output_size as u32,
             });
@@ -194,15 +194,15 @@ impl IvshmemLayout {
         max_peers: u32,
         common_size: u32,
         output_size: u32,
-    ) -> Result<Self, IvshmemError> {
+    ) -> Result<Self, IvshmemPciError> {
         let advertised_common_size = common_size;
         let advertised_output_size = output_size;
-        let invalid = || IvshmemError::InvalidGeometry {
+        let invalid = || IvshmemPciError::InvalidGeometry {
             common_size: advertised_common_size,
             output_size: advertised_output_size,
         };
         let common_size =
-            usize::try_from(common_size).map_err(|_| IvshmemError::InvalidGeometry {
+            usize::try_from(common_size).map_err(|_| IvshmemPciError::InvalidGeometry {
                 common_size,
                 output_size,
             })?;
@@ -216,7 +216,7 @@ impl IvshmemLayout {
             return Err(invalid());
         }
         if max_peers != self.max_peers {
-            return Err(IvshmemError::PeerCountMismatch {
+            return Err(IvshmemPciError::PeerCountMismatch {
                 advertised: max_peers,
                 configured: self.max_peers,
             });
@@ -224,28 +224,28 @@ impl IvshmemLayout {
         self.validate_extent()
     }
 
-    fn validate_extent(self) -> Result<Self, IvshmemError> {
+    fn validate_extent(self) -> Result<Self, IvshmemPciError> {
         let max_peers =
-            usize::try_from(self.max_peers).map_err(|_| IvshmemError::InvalidGeometry {
+            usize::try_from(self.max_peers).map_err(|_| IvshmemPciError::InvalidGeometry {
                 common_size: self.common_size as u32,
                 output_size: self.output_size as u32,
             })?;
         let section_bytes =
             max_peers
                 .checked_mul(self.output_size)
-                .ok_or(IvshmemError::InvalidGeometry {
+                .ok_or(IvshmemPciError::InvalidGeometry {
                     common_size: self.common_size as u32,
                     output_size: self.output_size as u32,
                 })?;
         let end = STATE_TABLE_SIZE
             .checked_add(self.common_size)
             .and_then(|offset| offset.checked_add(section_bytes))
-            .ok_or(IvshmemError::InvalidGeometry {
+            .ok_or(IvshmemPciError::InvalidGeometry {
                 common_size: self.common_size as u32,
                 output_size: self.output_size as u32,
             })?;
         if end > self.bar2_size {
-            return Err(IvshmemError::InvalidGeometry {
+            return Err(IvshmemPciError::InvalidGeometry {
                 common_size: self.common_size as u32,
                 output_size: self.output_size as u32,
             });
@@ -254,20 +254,20 @@ impl IvshmemLayout {
     }
 
     /// Returns the validated per-peer lane geometry of a message-lane profile.
-    pub(crate) fn lane_layout(self) -> Result<IvshmemLaneLayout, IvshmemError> {
+    pub(crate) fn lane_layout(self) -> Result<IvshmemLaneLayout, IvshmemPciError> {
         if !self.message_lanes {
-            return Err(IvshmemError::InvalidLaneLayout);
+            return Err(IvshmemPciError::InvalidLaneLayout);
         }
         IvshmemLaneLayout::new(self.max_peers, self.output_size)
-            .map_err(|_| IvshmemError::InvalidLaneLayout)
+            .map_err(|_| IvshmemPciError::InvalidLaneLayout)
     }
 
-    fn lane_range(self, owner: u32, target: u32) -> Result<Range<usize>, IvshmemError> {
+    fn lane_range(self, owner: u32, target: u32) -> Result<Range<usize>, IvshmemPciError> {
         self.check_peer(owner)?;
         self.check_peer(target)?;
         self.lane_layout()?
             .lane_range(owner, target)
-            .map_err(|_| IvshmemError::InvalidLaneLayout)
+            .map_err(|_| IvshmemPciError::InvalidLaneLayout)
     }
 }
 
@@ -309,7 +309,7 @@ impl fmt::Display for IvshmemIdentity {
 /// ArceOS does not currently expose an owner-aware `iounmap` for mappings that
 /// may overlap a platform direct map. Dropping this object therefore revokes
 /// local Rust access but does not tear down the underlying kernel mapping.
-pub struct IvshmemDevice {
+pub struct IvshmemPciDevice {
     _ecam: Mapping,
     registers: Mapping,
     shared: Mapping,
@@ -322,7 +322,7 @@ pub struct IvshmemDevice {
     peer_epoch_stride: usize,
 }
 
-impl IvshmemDevice {
+impl IvshmemPciDevice {
     /// Discovers the unique ivshmem function on PCI bus zero and maps its
     /// register and shared-memory BARs.
     ///
@@ -333,7 +333,7 @@ impl IvshmemDevice {
     /// BAR size, restores the original config dwords, and then enables decode.
     /// The advertised peer count, common size, and output size must all match
     /// `layout`; a zero output size means geometry is unavailable.
-    pub fn discover(layout: IvshmemLayout) -> Result<Self, IvshmemError> {
+    pub fn discover(layout: IvshmemLayout) -> Result<Self, IvshmemPciError> {
         Self::discover_profile(Some(layout))
     }
 
@@ -344,11 +344,11 @@ impl IvshmemDevice {
     /// the legacy whole-output layout. No fixed peer count or output size is
     /// assumed; BAR0 must agree with the capability before any section is
     /// exposed.
-    pub fn discover_auto() -> Result<Self, IvshmemError> {
+    pub fn discover_auto() -> Result<Self, IvshmemPciError> {
         Self::discover_profile(None)
     }
 
-    fn discover_profile(expected: Option<IvshmemLayout>) -> Result<Self, IvshmemError> {
+    fn discover_profile(expected: Option<IvshmemLayout>) -> Result<Self, IvshmemPciError> {
         let host = configured_pci_host()?;
         let ecam = Mapping::device(host.ecam_base, ECAM_SIZE, "ECAM")?;
         let mut function = None;
@@ -357,30 +357,30 @@ impl IvshmemDevice {
             if ecam.read_u32(offset + PCI_ID_OFFSET)? == IVSHMEM_VENDOR_DEVICE
                 && function.replace(device).is_some()
             {
-                return Err(IvshmemError::AmbiguousEndpoint);
+                return Err(IvshmemPciError::AmbiguousEndpoint);
             }
         }
-        let device = function.ok_or(IvshmemError::EndpointNotFound)?;
+        let device = function.ok_or(IvshmemPciError::EndpointNotFound)?;
         let function_offset = usize::from(device) * PCI_FUNCTION_STRIDE;
         let class_revision = ecam.read_u32(function_offset + PCI_CLASS_REVISION_OFFSET)?;
         if class_revision != IVSHMEM_CLASS_REVISION {
-            return Err(IvshmemError::ProfileMismatch {
+            return Err(IvshmemPciError::ProfileMismatch {
                 expected: IVSHMEM_CLASS_REVISION,
                 actual: class_revision,
             });
         }
         let capability = read_axvisor_transport_capability(&ecam, function_offset)?
-            .ok_or(IvshmemError::CapabilityMismatch)?;
+            .ok_or(IvshmemPciError::CapabilityMismatch)?;
         let bar2_policy = transport_policy(capability.protocol)?;
         if !transport_profile_valid(bar2_policy, &capability) {
-            return Err(IvshmemError::InvalidGeometry {
+            return Err(IvshmemPciError::InvalidGeometry {
                 common_size: capability.common_size,
                 output_size: capability.output_size,
             });
         }
         if let Some(layout) = expected {
             if capability.max_peers != layout.max_peers {
-                return Err(IvshmemError::PeerCountMismatch {
+                return Err(IvshmemPciError::PeerCountMismatch {
                     advertised: capability.max_peers,
                     configured: layout.max_peers,
                 });
@@ -389,7 +389,7 @@ impl IvshmemDevice {
                 || capability.output_size as usize != layout.output_size
                 || capability.message_lanes != layout.message_lanes
             {
-                return Err(IvshmemError::InvalidGeometry {
+                return Err(IvshmemPciError::InvalidGeometry {
                     common_size: capability.common_size,
                     output_size: capability.output_size,
                 });
@@ -404,10 +404,10 @@ impl IvshmemDevice {
             probe_memory_bar_size(&ecam, function_offset, PCI_BAR2_OFFSET, 2)?;
         expect_bar_size(0, BAR0_SIZE as u64, bar0_size)?;
         let msix = read_msix_capability(&ecam, function_offset)?
-            .ok_or(IvshmemError::CapabilityMismatch)?;
+            .ok_or(IvshmemPciError::CapabilityMismatch)?;
         validate_msix_extents(msix, probed_bar1_size)?;
         let bar2_size = usize::try_from(probed_bar2_size)
-            .map_err(|_| IvshmemError::InvalidMemoryBar { bar: 2 })?;
+            .map_err(|_| IvshmemPciError::InvalidMemoryBar { bar: 2 })?;
         let layout = match expected {
             Some(layout) => {
                 expect_bar_size(2, layout.bar2_size as u64, probed_bar2_size)?;
@@ -437,7 +437,7 @@ impl IvshmemDevice {
         let output_size = registers.read_u32(REGISTER_OUTPUT_SIZE)?;
         let layout = layout.with_advertised_geometry(max_peers, common_size, output_size)?;
         if peer_id >= max_peers {
-            return Err(IvshmemError::PeerOutOfRange {
+            return Err(IvshmemPciError::PeerOutOfRange {
                 peer: peer_id,
                 max_peers,
             });
@@ -503,10 +503,10 @@ impl IvshmemDevice {
     }
 
     /// Reads the host-published state-table entry for `peer`.
-    pub fn state(&self, peer: u32) -> Result<u32, IvshmemError> {
+    pub fn state(&self, peer: u32) -> Result<u32, IvshmemPciError> {
         self.layout.check_peer(peer)?;
         let offset = (peer as usize).checked_mul(size_of::<u32>()).ok_or(
-            IvshmemError::AccessOutOfRange {
+            IvshmemPciError::AccessOutOfRange {
                 offset: peer as usize,
                 width: size_of::<u32>(),
                 region_size: STATE_TABLE_SIZE,
@@ -521,17 +521,17 @@ impl IvshmemDevice {
     /// base `0x200` plus `peer_id * 8`; the base is peer-count independent.
     /// A caller must retain the previous nonzero value and discard stale
     /// Message V1 headers or queued data when it changes.
-    pub fn peer_epoch(&self, peer: u32) -> Result<u64, IvshmemError> {
+    pub fn peer_epoch(&self, peer: u32) -> Result<u64, IvshmemPciError> {
         self.layout.check_peer(peer)?;
         let peer_offset = (peer as usize).checked_mul(self.peer_epoch_stride).ok_or(
-            IvshmemError::AccessOutOfRange {
+            IvshmemPciError::AccessOutOfRange {
                 offset: self.peer_epoch_offset,
                 width: self.peer_epoch_stride,
                 region_size: STATE_TABLE_SIZE,
             },
         )?;
         let offset = self.peer_epoch_offset.checked_add(peer_offset).ok_or(
-            IvshmemError::AccessOutOfRange {
+            IvshmemPciError::AccessOutOfRange {
                 offset: self.peer_epoch_offset,
                 width: self.peer_epoch_stride,
                 region_size: STATE_TABLE_SIZE,
@@ -554,7 +554,7 @@ impl IvshmemDevice {
     /// Publishes this peer's value through BAR0 State.
     ///
     /// The host copies the value into this peer's readable BAR2 state entry.
-    pub fn publish_state(&self, value: u32) -> Result<(), IvshmemError> {
+    pub fn publish_state(&self, value: u32) -> Result<(), IvshmemPciError> {
         self.registers.write_u32(REGISTER_STATE, value)
     }
 
@@ -563,7 +563,7 @@ impl IvshmemDevice {
     /// This performs a process-wide release fence before the Device register
     /// write, ordering prior BAR2 publications before the doorbell. A vector
     /// outside the device profile is accepted and is a hardware-defined no-op.
-    pub fn ring_doorbell(&self, target: u32, vector: u16) -> Result<(), IvshmemError> {
+    pub fn ring_doorbell(&self, target: u32, vector: u16) -> Result<(), IvshmemPciError> {
         self.layout.check_peer(target)?;
         atomic::fence(Ordering::SeqCst);
         self.registers
@@ -574,12 +574,12 @@ impl IvshmemDevice {
     ///
     /// [`EVENT_STATUS_DOORBELL`] reports a peer data doorbell and
     /// [`EVENT_STATUS_PEER_EPOCH`] reports a peer epoch change.
-    pub fn event_status(&self) -> Result<u32, IvshmemError> {
+    pub fn event_status(&self) -> Result<u32, IvshmemPciError> {
         self.registers.read_u32(REGISTER_EVENT_STATUS)
     }
 
     /// Clears every Event Status bit set in `events` with write-one-to-clear.
-    pub fn acknowledge_events(&self, events: u32) -> Result<(), IvshmemError> {
+    pub fn acknowledge_events(&self, events: u32) -> Result<(), IvshmemPciError> {
         self.registers.write_u32(REGISTER_EVENT_STATUS, events)
     }
 
@@ -588,7 +588,7 @@ impl IvshmemDevice {
     /// This snapshots the masked bits and writes exactly that snapshot back as
     /// W1C. Callers that need an ISR-side acknowledgement instead can split
     /// [`Self::event_status`] and [`Self::acknowledge_events`] explicitly.
-    pub fn take_events(&self, mask: u32) -> Result<u32, IvshmemError> {
+    pub fn take_events(&self, mask: u32) -> Result<u32, IvshmemPciError> {
         let pending = self.event_status()? & mask;
         if pending != 0 {
             self.acknowledge_events(pending)?;
@@ -603,7 +603,7 @@ impl IvshmemDevice {
     /// attribute wakeups to peers instead of treating one shared vector as an
     /// anonymous hint. Peer ids of `128` and above cannot be represented and
     /// are never reported by this register.
-    pub fn doorbell_sources(&self) -> Result<[u32; DOORBELL_SOURCE_BITMAP_WORDS], IvshmemError> {
+    pub fn doorbell_sources(&self) -> Result<[u32; DOORBELL_SOURCE_BITMAP_WORDS], IvshmemPciError> {
         let mut sources = [0; DOORBELL_SOURCE_BITMAP_WORDS];
         for (index, word) in sources.iter_mut().enumerate() {
             *word = self
@@ -621,7 +621,7 @@ impl IvshmemDevice {
     pub fn acknowledge_doorbell_sources(
         &self,
         sources: [u32; DOORBELL_SOURCE_BITMAP_WORDS],
-    ) -> Result<(), IvshmemError> {
+    ) -> Result<(), IvshmemPciError> {
         for (index, word) in sources.iter().copied().enumerate() {
             if word == 0 {
                 continue;
@@ -635,7 +635,7 @@ impl IvshmemDevice {
     }
 
     /// Returns this peer's writable BAR2 output section.
-    pub fn own_output(&self) -> Result<OutputSection<'_>, IvshmemError> {
+    pub fn own_output(&self) -> Result<OutputSection<'_>, IvshmemPciError> {
         self.output(self.peer_id)
     }
 
@@ -645,7 +645,7 @@ impl IvshmemDevice {
     /// unless `peer` is this guest's own peer slot.
     /// Remote callers must use [`OutputSection::as_const_ptr`]; the mutable
     /// pointer is reserved for the owner selected by [`Self::own_output`].
-    pub fn output(&self, peer: u32) -> Result<OutputSection<'_>, IvshmemError> {
+    pub fn output(&self, peer: u32) -> Result<OutputSection<'_>, IvshmemPciError> {
         let offset = self.layout.output_offset(peer)?;
         self.output_at(offset, peer, self.layout.output_size)
     }
@@ -655,13 +655,13 @@ impl IvshmemDevice {
         &self,
         owner: u32,
         target: u32,
-    ) -> Result<OutputSection<'_>, IvshmemError> {
+    ) -> Result<OutputSection<'_>, IvshmemPciError> {
         let lane = self.layout.lane_range(owner, target)?;
         let offset = self
             .layout
             .output_offset(owner)?
             .checked_add(lane.start)
-            .ok_or(IvshmemError::InvalidLaneLayout)?;
+            .ok_or(IvshmemPciError::InvalidLaneLayout)?;
         self.output_at(offset, owner, lane.len())
     }
 
@@ -670,7 +670,7 @@ impl IvshmemDevice {
         offset: usize,
         peer: u32,
         size: usize,
-    ) -> Result<OutputSection<'_>, IvshmemError> {
+    ) -> Result<OutputSection<'_>, IvshmemPciError> {
         Ok(OutputSection {
             base: self.shared.subrange(offset, size)?,
             owner: self.peer_id,
@@ -684,8 +684,8 @@ impl IvshmemDevice {
 /// Borrowed view of one peer's BAR2 output section.
 ///
 /// All offsets are relative to the start of the peer's own section. The view
-/// cannot outlive its [`IvshmemDevice`]. The raw range is intended for a
-/// consumer such as `axivc::IvshmemMessagePort::attach`.
+/// cannot outlive its [`IvshmemPciDevice`]. The raw range is intended for a
+/// consumer such as `axivshmem::IvshmemMessagePort::attach`.
 ///
 /// Shared bytes may be accessed concurrently by the device and peer address
 /// spaces. Callers must not create ordinary references or exclusive borrows
@@ -734,7 +734,7 @@ impl OutputSection<'_> {
     }
 
     /// Reads one aligned 32-bit word from this section.
-    pub fn read_u32(&self, offset: usize) -> Result<u32, IvshmemError> {
+    pub fn read_u32(&self, offset: usize) -> Result<u32, IvshmemPciError> {
         self.check_scalar(offset, size_of::<u32>())?;
         // SAFETY: the range and natural alignment were checked, and the
         // section borrow keeps the mapping alive.
@@ -742,7 +742,7 @@ impl OutputSection<'_> {
     }
 
     /// Writes one aligned 32-bit word to this guest's own section.
-    pub fn write_u32(&self, offset: usize, value: u32) -> Result<(), IvshmemError> {
+    pub fn write_u32(&self, offset: usize, value: u32) -> Result<(), IvshmemPciError> {
         self.check_write_scalar(offset, size_of::<u32>())?;
         // SAFETY: ownership, range, and natural alignment were checked.
         unsafe {
@@ -752,7 +752,7 @@ impl OutputSection<'_> {
     }
 
     /// Reads one aligned 64-bit word from this section.
-    pub fn read_u64(&self, offset: usize) -> Result<u64, IvshmemError> {
+    pub fn read_u64(&self, offset: usize) -> Result<u64, IvshmemPciError> {
         self.check_scalar(offset, size_of::<u64>())?;
         // SAFETY: the range and natural alignment were checked, and the
         // section borrow keeps the mapping alive.
@@ -760,7 +760,7 @@ impl OutputSection<'_> {
     }
 
     /// Writes one aligned 64-bit word to this guest's own section.
-    pub fn write_u64(&self, offset: usize, value: u64) -> Result<(), IvshmemError> {
+    pub fn write_u64(&self, offset: usize, value: u64) -> Result<(), IvshmemPciError> {
         self.check_write_scalar(offset, size_of::<u64>())?;
         // SAFETY: ownership, range, and natural alignment were checked.
         unsafe {
@@ -770,7 +770,7 @@ impl OutputSection<'_> {
     }
 
     /// Copies bytes out of this section.
-    pub fn read_bytes(&self, offset: usize, output: &mut [u8]) -> Result<(), IvshmemError> {
+    pub fn read_bytes(&self, offset: usize, output: &mut [u8]) -> Result<(), IvshmemPciError> {
         self.check_bounds(offset, output.len())?;
         for (index, byte) in output.iter_mut().enumerate() {
             // SAFETY: the complete destination range was checked once.
@@ -780,7 +780,7 @@ impl OutputSection<'_> {
     }
 
     /// Copies bytes into this guest's own section.
-    pub fn write_bytes(&self, offset: usize, input: &[u8]) -> Result<(), IvshmemError> {
+    pub fn write_bytes(&self, offset: usize, input: &[u8]) -> Result<(), IvshmemPciError> {
         self.check_write_bounds(offset, input.len())?;
         for (index, byte) in input.iter().copied().enumerate() {
             // SAFETY: ownership and the complete destination range were
@@ -792,33 +792,33 @@ impl OutputSection<'_> {
         Ok(())
     }
 
-    fn check_write_bounds(&self, offset: usize, width: usize) -> Result<(), IvshmemError> {
+    fn check_write_bounds(&self, offset: usize, width: usize) -> Result<(), IvshmemPciError> {
         if !self.is_owned_by_self() {
-            return Err(IvshmemError::NotOutputOwner { peer: self.peer });
+            return Err(IvshmemPciError::NotOutputOwner { peer: self.peer });
         }
         self.check_bounds(offset, width)
     }
 
-    fn check_write_scalar(&self, offset: usize, width: usize) -> Result<(), IvshmemError> {
+    fn check_write_scalar(&self, offset: usize, width: usize) -> Result<(), IvshmemPciError> {
         self.check_write_bounds(offset, width)?;
         self.check_alignment(offset, width)
     }
 
-    fn check_scalar(&self, offset: usize, width: usize) -> Result<(), IvshmemError> {
+    fn check_scalar(&self, offset: usize, width: usize) -> Result<(), IvshmemPciError> {
         self.check_bounds(offset, width)?;
         self.check_alignment(offset, width)
     }
 
-    fn check_bounds(&self, offset: usize, width: usize) -> Result<(), IvshmemError> {
+    fn check_bounds(&self, offset: usize, width: usize) -> Result<(), IvshmemPciError> {
         let end = offset
             .checked_add(width)
-            .ok_or(IvshmemError::AccessOutOfRange {
+            .ok_or(IvshmemPciError::AccessOutOfRange {
                 offset,
                 width,
                 region_size: self.size,
             })?;
         if end > self.size {
-            return Err(IvshmemError::AccessOutOfRange {
+            return Err(IvshmemPciError::AccessOutOfRange {
                 offset,
                 width,
                 region_size: self.size,
@@ -827,12 +827,12 @@ impl OutputSection<'_> {
         Ok(())
     }
 
-    fn check_alignment(&self, offset: usize, width: usize) -> Result<(), IvshmemError> {
+    fn check_alignment(&self, offset: usize, width: usize) -> Result<(), IvshmemPciError> {
         let address = (self.base.as_ptr() as usize)
             .checked_add(offset)
-            .ok_or(IvshmemError::UnalignedAccess { offset, width })?;
+            .ok_or(IvshmemPciError::UnalignedAccess { offset, width })?;
         if width != 0 && !address.is_multiple_of(width) {
-            return Err(IvshmemError::UnalignedAccess { offset, width });
+            return Err(IvshmemPciError::UnalignedAccess { offset, width });
         }
         Ok(())
     }
@@ -840,7 +840,7 @@ impl OutputSection<'_> {
 
 /// Errors reported while discovering or accessing the ivshmem endpoint.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum IvshmemError {
+pub enum IvshmemPciError {
     /// The boot FDT is unavailable.
     NoBootFdt,
     /// More than one generic ECAM host exists.
@@ -889,7 +889,7 @@ pub enum IvshmemError {
     NotOutputOwner { peer: u32 },
 }
 
-impl fmt::Display for IvshmemError {
+impl fmt::Display for IvshmemPciError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoBootFdt => formatter.write_str("boot FDT is unavailable"),
@@ -976,7 +976,7 @@ impl fmt::Display for IvshmemError {
     }
 }
 
-impl core::error::Error for IvshmemError {}
+impl core::error::Error for IvshmemPciError {}
 
 struct Mapping {
     ptr: NonNull<u8>,
@@ -984,11 +984,11 @@ struct Mapping {
 }
 
 impl Mapping {
-    fn device(base: usize, size: usize, region: &'static str) -> Result<Self, IvshmemError> {
+    fn device(base: usize, size: usize, region: &'static str) -> Result<Self, IvshmemPciError> {
         Self::from_virt(ax_mm::iomap(PhysAddr::from_usize(base), size), size, region)
     }
 
-    fn uncached(base: usize, size: usize, region: &'static str) -> Result<Self, IvshmemError> {
+    fn uncached(base: usize, size: usize, region: &'static str) -> Result<Self, IvshmemPciError> {
         Self::from_virt(
             ax_mm::iomap_uncached(PhysAddr::from_usize(base), size),
             size,
@@ -996,7 +996,7 @@ impl Mapping {
         )
     }
 
-    fn cached(base: usize, size: usize, region: &'static str) -> Result<Self, IvshmemError> {
+    fn cached(base: usize, size: usize, region: &'static str) -> Result<Self, IvshmemPciError> {
         Self::from_virt(
             ax_mm::iomap_cached(PhysAddr::from_usize(base), size),
             size,
@@ -1008,28 +1008,29 @@ impl Mapping {
         mapping: Result<ax_hal::mem::VirtAddr, ax_mm::MmError>,
         size: usize,
         region: &'static str,
-    ) -> Result<Self, IvshmemError> {
-        let address = mapping.map_err(|_| IvshmemError::MapFailed { region })?;
-        let ptr = NonNull::new(address.as_mut_ptr()).ok_or(IvshmemError::MapFailed { region })?;
+    ) -> Result<Self, IvshmemPciError> {
+        let address = mapping.map_err(|_| IvshmemPciError::MapFailed { region })?;
+        let ptr =
+            NonNull::new(address.as_mut_ptr()).ok_or(IvshmemPciError::MapFailed { region })?;
         Ok(Self { ptr, size })
     }
 
-    fn subrange(&self, offset: usize, width: usize) -> Result<NonNull<u8>, IvshmemError> {
+    fn subrange(&self, offset: usize, width: usize) -> Result<NonNull<u8>, IvshmemPciError> {
         self.check_bounds(offset, width)?;
         // SAFETY: the checked range is contained in the live mapping.
         Ok(unsafe { NonNull::new_unchecked(self.ptr.as_ptr().add(offset)) })
     }
 
-    fn check_bounds(&self, offset: usize, width: usize) -> Result<(), IvshmemError> {
+    fn check_bounds(&self, offset: usize, width: usize) -> Result<(), IvshmemPciError> {
         let end = offset
             .checked_add(width)
-            .ok_or(IvshmemError::AccessOutOfRange {
+            .ok_or(IvshmemPciError::AccessOutOfRange {
                 offset,
                 width,
                 region_size: self.size,
             })?;
         if end > self.size {
-            return Err(IvshmemError::AccessOutOfRange {
+            return Err(IvshmemPciError::AccessOutOfRange {
                 offset,
                 width,
                 region_size: self.size,
@@ -1038,43 +1039,43 @@ impl Mapping {
         Ok(())
     }
 
-    fn check_scalar(&self, offset: usize, width: usize) -> Result<(), IvshmemError> {
+    fn check_scalar(&self, offset: usize, width: usize) -> Result<(), IvshmemPciError> {
         self.check_bounds(offset, width)?;
         let address = (self.ptr.as_ptr() as usize)
             .checked_add(offset)
-            .ok_or(IvshmemError::UnalignedAccess { offset, width })?;
+            .ok_or(IvshmemPciError::UnalignedAccess { offset, width })?;
         if width != 0 && !address.is_multiple_of(width) {
-            return Err(IvshmemError::UnalignedAccess { offset, width });
+            return Err(IvshmemPciError::UnalignedAccess { offset, width });
         }
         Ok(())
     }
 
-    fn read_u16(&self, offset: usize) -> Result<u16, IvshmemError> {
+    fn read_u16(&self, offset: usize) -> Result<u16, IvshmemPciError> {
         self.check_scalar(offset, size_of::<u16>())?;
         // SAFETY: the range check proves natural alignment and mapping bounds.
         Ok(unsafe { core::ptr::read_volatile(self.ptr.as_ptr().add(offset).cast::<u16>()) })
     }
 
-    fn read_u8(&self, offset: usize) -> Result<u8, IvshmemError> {
+    fn read_u8(&self, offset: usize) -> Result<u8, IvshmemPciError> {
         self.check_bounds(offset, size_of::<u8>())?;
         // SAFETY: the byte access is contained in the live mapping.
         Ok(unsafe { core::ptr::read_volatile(self.ptr.as_ptr().add(offset)) })
     }
 
-    fn write_u16(&self, offset: usize, value: u16) -> Result<(), IvshmemError> {
+    fn write_u16(&self, offset: usize, value: u16) -> Result<(), IvshmemPciError> {
         self.check_scalar(offset, size_of::<u16>())?;
         // SAFETY: the range check proves natural alignment and mapping bounds.
         unsafe { core::ptr::write_volatile(self.ptr.as_ptr().add(offset).cast::<u16>(), value) };
         Ok(())
     }
 
-    fn read_u32(&self, offset: usize) -> Result<u32, IvshmemError> {
+    fn read_u32(&self, offset: usize) -> Result<u32, IvshmemPciError> {
         self.check_scalar(offset, size_of::<u32>())?;
         // SAFETY: the range check proves natural alignment and mapping bounds.
         Ok(unsafe { core::ptr::read_volatile(self.ptr.as_ptr().add(offset).cast::<u32>()) })
     }
 
-    fn write_u32(&self, offset: usize, value: u32) -> Result<(), IvshmemError> {
+    fn write_u32(&self, offset: usize, value: u32) -> Result<(), IvshmemPciError> {
         self.check_scalar(offset, size_of::<u32>())?;
         // SAFETY: the range check proves natural alignment and mapping bounds.
         unsafe { core::ptr::write_volatile(self.ptr.as_ptr().add(offset).cast::<u32>(), value) };
@@ -1095,28 +1096,28 @@ impl PciHost {
         bus_address: u32,
         size: usize,
         bar: u8,
-    ) -> Result<usize, IvshmemError> {
+    ) -> Result<usize, IvshmemPciError> {
         if bus_address == 0 {
-            return Err(IvshmemError::InvalidMemoryBar { bar });
+            return Err(IvshmemPciError::InvalidMemoryBar { bar });
         }
-        let size = u64::try_from(size).map_err(|_| IvshmemError::BarOutsideWindow { bar })?;
+        let size = u64::try_from(size).map_err(|_| IvshmemPciError::BarOutsideWindow { bar })?;
         if !u64::from(bus_address).is_multiple_of(size) {
-            return Err(IvshmemError::MisalignedBar { bar });
+            return Err(IvshmemPciError::MisalignedBar { bar });
         }
         let offset = u64::from(bus_address)
             .checked_sub(self.memory_bus)
-            .ok_or(IvshmemError::BarOutsideWindow { bar })?;
+            .ok_or(IvshmemPciError::BarOutsideWindow { bar })?;
         if offset
             .checked_add(size)
             .is_none_or(|end| end > self.memory_size)
         {
-            return Err(IvshmemError::BarOutsideWindow { bar });
+            return Err(IvshmemPciError::BarOutsideWindow { bar });
         }
         let address = self
             .memory_cpu
             .checked_add(offset)
-            .ok_or(IvshmemError::BarOutsideWindow { bar })?;
-        usize::try_from(address).map_err(|_| IvshmemError::BarOutsideWindow { bar })
+            .ok_or(IvshmemPciError::BarOutsideWindow { bar })?;
+        usize::try_from(address).map_err(|_| IvshmemPciError::BarOutsideWindow { bar })
     }
 }
 
@@ -1136,11 +1137,11 @@ struct AxvisorTransportCapability {
 /// The PCI revision no longer participates: revision 3 is the only admitted
 /// revision, and the capability protocol word alone selects non-cacheable
 /// (`0x4000`) or write-back (`0x4001`) shared memory.
-fn transport_policy(protocol: u16) -> Result<Bar2Policy, IvshmemError> {
+fn transport_policy(protocol: u16) -> Result<Bar2Policy, IvshmemPciError> {
     match protocol {
         AXVISOR_TRANSPORT_PROTOCOL_NC => Ok(Bar2Policy::NormalNonCacheable),
         AXVISOR_TRANSPORT_PROTOCOL_WB => Ok(Bar2Policy::NormalWriteBackInnerShareable),
-        protocol => Err(IvshmemError::TransportMismatch {
+        protocol => Err(IvshmemPciError::TransportMismatch {
             class_revision: IVSHMEM_CLASS_REVISION,
             protocol,
         }),
@@ -1218,7 +1219,7 @@ fn peer_epoch_layout_valid(max_peers: u32, epoch_offset: usize, epoch_stride: us
 fn read_axvisor_transport_capability(
     ecam: &Mapping,
     function_offset: usize,
-) -> Result<Option<AxvisorTransportCapability>, IvshmemError> {
+) -> Result<Option<AxvisorTransportCapability>, IvshmemPciError> {
     let status = ecam.read_u16(function_offset + PCI_STATUS_OFFSET)?;
     if status & PCI_STATUS_CAPABILITY_LIST == 0 {
         return Ok(None);
@@ -1228,7 +1229,7 @@ fn read_axvisor_transport_capability(
     for _ in 0..PCI_CAPABILITY_LIST_LIMIT {
         let header_end = offset
             .checked_add(2)
-            .ok_or(IvshmemError::CapabilityMismatch)?;
+            .ok_or(IvshmemPciError::CapabilityMismatch)?;
         if offset == 0 || header_end > PCI_CONFIG_SPACE_SIZE {
             return Ok(None);
         }
@@ -1237,7 +1238,7 @@ fn read_axvisor_transport_capability(
         if id == PCI_CAPABILITY_ID_VENDOR {
             let body_end = header_end
                 .checked_add(AXVISOR_TRANSPORT_CAPABILITY_BODY_SIZE)
-                .ok_or(IvshmemError::CapabilityMismatch)?;
+                .ok_or(IvshmemPciError::CapabilityMismatch)?;
             if body_end > PCI_CONFIG_SPACE_SIZE {
                 return Ok(None);
             }
@@ -1306,7 +1307,7 @@ struct MsixCapability {
 fn read_msix_capability(
     ecam: &Mapping,
     function_offset: usize,
-) -> Result<Option<MsixCapability>, IvshmemError> {
+) -> Result<Option<MsixCapability>, IvshmemPciError> {
     let status = ecam.read_u16(function_offset + PCI_STATUS_OFFSET)?;
     if status & PCI_STATUS_CAPABILITY_LIST == 0 {
         return Ok(None);
@@ -1314,7 +1315,7 @@ fn read_msix_capability(
     let mut offset =
         usize::from(ecam.read_u8(function_offset + PCI_CAPABILITY_POINTER_OFFSET)? & !0b11);
     for _ in 0..PCI_CAPABILITY_LIST_LIMIT {
-        let header_end = offset.checked_add(2).ok_or(IvshmemError::MsixMismatch)?;
+        let header_end = offset.checked_add(2).ok_or(IvshmemPciError::MsixMismatch)?;
         if offset == 0 || header_end > PCI_CONFIG_SPACE_SIZE {
             return Ok(None);
         }
@@ -1324,7 +1325,7 @@ fn read_msix_capability(
             // Message control (u16), table offset/BIR, then PBA offset/BIR.
             let body_end = header_end
                 .checked_add(MSIX_CAPABILITY_BODY_SIZE)
-                .ok_or(IvshmemError::MsixMismatch)?;
+                .ok_or(IvshmemPciError::MsixMismatch)?;
             if body_end > PCI_CONFIG_SPACE_SIZE {
                 return Ok(None);
             }
@@ -1351,88 +1352,90 @@ fn read_msix_capability(
 /// array are the same function's BAR1 subranges, so a capability that points
 /// them at another BAR, past the end of the aperture, or at each other is
 /// rejected before the guest configures a vector.
-fn validate_msix_extents(msix: MsixCapability, bar1_size: u64) -> Result<(), IvshmemError> {
+fn validate_msix_extents(msix: MsixCapability, bar1_size: u64) -> Result<(), IvshmemPciError> {
     if msix.entries == 0 {
-        return Err(IvshmemError::MsixMismatch);
+        return Err(IvshmemPciError::MsixMismatch);
     }
     let entries = u64::from(msix.entries);
     let table_len = entries
         .checked_mul(MSIX_TABLE_ENTRY_SIZE)
-        .ok_or(IvshmemError::MsixMismatch)?;
+        .ok_or(IvshmemPciError::MsixMismatch)?;
     let pba_len = entries.div_ceil(u64::from(u8::BITS)).max(1);
     let table = msix_field_range(msix.table, table_len, bar1_size)?;
     let pba = msix_field_range(msix.pba, pba_len, bar1_size)?;
     if table.start < pba.end && pba.start < table.end {
-        return Err(IvshmemError::MsixMismatch);
+        return Err(IvshmemPciError::MsixMismatch);
     }
     Ok(())
 }
 
 /// Resolves one MSI-X offset/BIR field into a BAR1-relative range.
-fn msix_field_range(field: u32, len: u64, bar1_size: u64) -> Result<Range<u64>, IvshmemError> {
+fn msix_field_range(field: u32, len: u64, bar1_size: u64) -> Result<Range<u64>, IvshmemPciError> {
     if field & MSIX_BIR_MASK != u32::from(MSIX_BAR) {
-        return Err(IvshmemError::MsixMismatch);
+        return Err(IvshmemPciError::MsixMismatch);
     }
     let start = u64::from(field & !MSIX_BIR_MASK);
-    let end = start.checked_add(len).ok_or(IvshmemError::MsixMismatch)?;
+    let end = start
+        .checked_add(len)
+        .ok_or(IvshmemPciError::MsixMismatch)?;
     if end > bar1_size {
-        return Err(IvshmemError::MsixMismatch);
+        return Err(IvshmemPciError::MsixMismatch);
     }
     Ok(start..end)
 }
 
-fn configured_pci_host() -> Result<PciHost, IvshmemError> {
-    let fdt = ax_hal::dtb::get_fdt().ok_or(IvshmemError::NoBootFdt)?;
+fn configured_pci_host() -> Result<PciHost, IvshmemPciError> {
+    let fdt = ax_hal::dtb::get_fdt().ok_or(IvshmemPciError::NoBootFdt)?;
     let mut hosts = fdt.find_compatible(&["pci-host-ecam-generic"]);
-    let node = hosts.next().ok_or(IvshmemError::InvalidPciHost)?;
+    let node = hosts.next().ok_or(IvshmemPciError::InvalidPciHost)?;
     if hosts.next().is_some() {
-        return Err(IvshmemError::MultiplePciHosts);
+        return Err(IvshmemPciError::MultiplePciHosts);
     }
-    let mut registers = node.reg().ok_or(IvshmemError::InvalidPciHost)?;
-    let ecam = registers.next().ok_or(IvshmemError::InvalidPciHost)?;
+    let mut registers = node.reg().ok_or(IvshmemPciError::InvalidPciHost)?;
+    let ecam = registers.next().ok_or(IvshmemPciError::InvalidPciHost)?;
     if registers.next().is_some()
         || ecam.size != Some(ECAM_SIZE)
         || !ecam.address.is_multiple_of(ECAM_SIZE as u64)
     {
-        return Err(IvshmemError::InvalidPciHost);
+        return Err(IvshmemPciError::InvalidPciHost);
     }
-    let pci = node.into_pci().ok_or(IvshmemError::InvalidPciHost)?;
+    let pci = node.into_pci().ok_or(IvshmemPciError::InvalidPciHost)?;
     if pci.bus_range() != Some(0..0) {
-        return Err(IvshmemError::InvalidPciHost);
+        return Err(IvshmemPciError::InvalidPciHost);
     }
-    let mut ranges = pci.ranges().map_err(|_| IvshmemError::InvalidPciHost)?;
-    let memory = ranges.next().ok_or(IvshmemError::InvalidPciHost)?;
+    let mut ranges = pci.ranges().map_err(|_| IvshmemPciError::InvalidPciHost)?;
+    let memory = ranges.next().ok_or(IvshmemPciError::InvalidPciHost)?;
     if ranges.next().is_some()
         || memory.space != fdt_parser::PciSpace::Memory32
         || memory.prefetchable
         || memory.size == 0
     {
-        return Err(IvshmemError::InvalidPciHost);
+        return Err(IvshmemPciError::InvalidPciHost);
     }
     memory
         .bus_address
         .checked_add(memory.size)
         .filter(|end| *end <= 1 << 32)
-        .ok_or(IvshmemError::InvalidPciHost)?;
+        .ok_or(IvshmemPciError::InvalidPciHost)?;
     memory
         .cpu_address
         .checked_add(memory.size)
-        .ok_or(IvshmemError::InvalidPciHost)?;
+        .ok_or(IvshmemPciError::InvalidPciHost)?;
     Ok(PciHost {
-        ecam_base: usize::try_from(ecam.address).map_err(|_| IvshmemError::InvalidPciHost)?,
+        ecam_base: usize::try_from(ecam.address).map_err(|_| IvshmemPciError::InvalidPciHost)?,
         memory_bus: memory.bus_address,
         memory_cpu: memory.cpu_address,
         memory_size: memory.size,
     })
 }
 
-fn checked_memory_bar(value: u32, bar: u8) -> Result<u32, IvshmemError> {
+fn checked_memory_bar(value: u32, bar: u8) -> Result<u32, IvshmemPciError> {
     if value & PCI_BAR_IO_SPACE != 0 || value & PCI_BAR_TYPE_MASK != 0 {
-        return Err(IvshmemError::InvalidMemoryBar { bar });
+        return Err(IvshmemPciError::InvalidMemoryBar { bar });
     }
     let address = value & PCI_BAR_ADDRESS_MASK;
     if address == 0 {
-        return Err(IvshmemError::InvalidMemoryBar { bar });
+        return Err(IvshmemPciError::InvalidMemoryBar { bar });
     }
     Ok(address)
 }
@@ -1442,7 +1445,7 @@ fn probe_memory_bar_size(
     function_offset: usize,
     bar_offset: usize,
     bar: u8,
-) -> Result<(u32, u64), IvshmemError> {
+) -> Result<(u32, u64), IvshmemPciError> {
     let command_offset = function_offset + PCI_COMMAND_OFFSET;
     let register_offset = function_offset + bar_offset;
     let original_command = ecam.read_u16(command_offset)?;
@@ -1469,9 +1472,9 @@ fn probe_memory_bar_size(
     Ok((original_address, size))
 }
 
-fn expect_bar_size(bar: u8, expected: u64, actual: u64) -> Result<(), IvshmemError> {
+fn expect_bar_size(bar: u8, expected: u64, actual: u64) -> Result<(), IvshmemPciError> {
     if expected != actual {
-        return Err(IvshmemError::BarSizeMismatch {
+        return Err(IvshmemPciError::BarSizeMismatch {
             bar,
             expected,
             actual,

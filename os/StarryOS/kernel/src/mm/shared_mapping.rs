@@ -118,7 +118,7 @@ impl SharedMapping {
     }
 
     /// Maps an already resolved device range with a persistent permission ceiling.
-    #[cfg(feature = "axivc-ivshmem")]
+    #[cfg(feature = "ivshmem")]
     pub(crate) fn restricted_device(
         range: PhysAddrRange,
         owner: BackingOwner,

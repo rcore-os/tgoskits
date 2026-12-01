@@ -1,4 +1,4 @@
-# AArch64 AxVisor 四客户机 IVC 成对消息用例
+# AArch64 AxVisor 四客户机 IVSHMEM 成对消息用例
 
 本用例在一次 AxVisor 宿主启动中运行四个异构客户机，验证每个客户机都能通过同一
 ivshmem link 向另外三个 peer 发布 DATA、接收 DATA、返回 ACK 并收到 ACK。用例不在
@@ -9,7 +9,7 @@ ivshmem link 向另外三个 peer 发布 DATA、接收 DATA、返回 ACK 并收�
 
 客户机分别覆盖 Rust unikernel、Zephyr、StarryOS 和 Linux 用户态。ArceOS 使用仓库内
 已有的四 peer mesh 实现，其余三个客户机编译 `client/pairwise.c`，只使用公共
-`ivc.h` 的 peer 列举、打开、发送、接收和关闭接口。
+`ivshmem.h` 的 peer 列举、打开、发送、接收和关闭接口。
 
 ### 1.1 客户机拓扑
 
@@ -18,10 +18,10 @@ ivshmem link 向另外三个 peer 发布 DATA、接收 DATA、返回 ACK 并收�
 
 | VM | Peer | 客户机 | 源码与适配 |
 | --- | ---: | --- | --- |
-| 1 | 0 | ArceOS | `arceos-ivc-publisher`，启动参数 `axvisor.ivc_case=arceos-ivshmem-mix` |
+| 1 | 0 | ArceOS | `arceos-ivshmem-publisher`，启动参数 `axvisor.ivshmem_case=arceos-ivshmem-mix` |
 | 2 | 1 | Zephyr | `client/pairwise.c` 与 `apps/zephyr/ivshmem` 模块 |
-| 3 | 2 | StarryOS | `client/pairwise.c` 与 `starry_axivc.c` |
-| 4 | 3 | Linux | `client/pairwise.c`、`liblinux_ivc.a` 与 `ivshmem.ko` |
+| 3 | 2 | StarryOS | `client/pairwise.c` 与 `starry_ivshmem.c` |
+| 4 | 3 | Linux | `client/pairwise.c`、`liblinux_ivshmem.a` 与 `ivshmem.ko` |
 
 四个 `ivshmem-pci` 设备都设置 `max_peers = 4`，并省略 `common_size`、
 `message_lanes` 与 `bar2_cache`；默认 profile 将 common 区设为 0、启用 message
@@ -54,8 +54,8 @@ checked-in VM 配置中的
 `${workspace}/target/axbuild/images/qemu-aarch64/ivshmem-mix/` 路径后自动拉取并
 校验 bundle，不再执行仓库内 `host_prepare`。
 
-平台归档也在 `arceos/` 中提供 `arceos-ivc-publisher.bin` 和
-`arceos-ivc-subscriber.bin`。验收本地归档时，将其中的 publisher 和
+平台归档也在 `arceos/` 中提供 `arceos-ivshmem-publisher.bin` 和
+`arceos-ivshmem-subscriber.bin`。验收本地归档时，将其中的 publisher 和
 `guest-builds.toml` 实际为四端用例构建的 publisher 比较校验值。
 
 ### 2.1 操作输入
@@ -91,14 +91,14 @@ Zephyr 的加载和入口地址由 `configs/peer-1-zephyr.toml` 声明。镜像�
 ### 2.2 Rust 与 StarryOS 客户机
 
 ArceOS 复用保留的 `../ivshmem-mesh/guest-build.toml`，仍构建独立的
-`arceos-ivc-publisher` flat binary。peer 0 的行为由
-`axvisor.ivc_case=arceos-ivshmem-mix` 选择，四 peer 超时和交换检查位于 ArceOS mesh
+`arceos-ivshmem-publisher` flat binary。peer 0 的行为由
+`axvisor.ivshmem_case=arceos-ivshmem-mix` 选择，四 peer 超时和交换检查位于 ArceOS mesh
 实现中。
 
 StarryOS 内核和 initramfs 来自 `qemu-aarch64` 的 `ivshmem-mix/` 子树。生产方使用
 本目录的源码启用
-`starry-kernel/axivc-ivshmem` 和 `ax-driver/serial`，再用同一份
-`client/pairwise.c` 与 `starry_axivc.c` 生成静态 `/init`。修改这些源码后必须在
+`starry-kernel/ivshmem` 和 `ax-driver/serial`，再用同一份
+`client/pairwise.c` 与 `starry_ivshmem.c` 生成静态 `/init`。修改这些源码后必须在
 tgosimages 重新生成 bundle；TGOSKits 当前运行仍使用已发布资产。
 
 ### 2.3 Zephyr 构建与设备树
@@ -185,7 +185,7 @@ passive shell step。全局失败规则仍包含 `IVSHMEM_PAIRWISE_FAIL`。
 
 ## 5. 维护约束
 
-本用例维护的是四类客户机同时使用公共 IVC ABI 和同一 message-lane profile 的真实
+本用例维护的是四类客户机同时使用公共 IVSHMEM ABI 和同一 message-lane profile 的真实
 装配。修改客户机构建方式、BAR2 几何或 console 检查步骤时，必须保持四端 peer 身份、
 Linux kernel/module 配对和 DTB 转换顺序一致。
 

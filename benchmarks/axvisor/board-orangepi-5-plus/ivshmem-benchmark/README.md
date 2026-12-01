@@ -9,11 +9,11 @@ API 向 StarryOS consumer 发送数据，StarryOS 在 descriptor 回调内完成
 全量比较，随后返回应用层 DATA ACK。该场景固定测量 256 KiB、512 KiB、
 1 MiB 和 10 MiB 四档，每档 100 次；不会同时运行另一套生成式发送路径。
 
-producer 必须先输出 `AXIVC Zephyr benchmark producer pass`。最终成功门槛是
-StarryOS 输出：
+板卡运行器先进入 VM 1 核对 StarryOS 的完整传输计数和 `/init` 报告的正常退出状态，
+再进入 VM 2 等待 `IVSHMEM Zephyr benchmark producer pass`。VM 1 的计数行如下。
 
 ```text
-AXVISOR_IVC_BENCH_RESULT=PASS cases=4 testTime=100 bytes=1232076800 chunks=400
+AXVISOR_IVSHMEM_BENCH_RESULT=PASS cases=4 testTime=100 bytes=1232076800 chunks=400
 ```
 
 ## 缓存模式
@@ -26,9 +26,9 @@ checked-in 的 [`guest-starry.toml`](./guest-starry.toml) 和
 
 Starry 与 Zephyr 必须由同一次 tgosimages 构建产生。Starry 侧由
 [`Makefile`](../../../../apps/starry/ivshmem/Makefile#L15)
-把 `AXIVC_BENCH_PREPARED` 和 `AXIVC_BENCH_ITERATIONS` 传给编译，Zephyr 侧由
+把 `IVSHMEM_BENCH_PREPARED` 和 `IVSHMEM_BENCH_ITERATIONS` 传给编译，Zephyr 侧由
 [`CMakeLists.txt`](../../../../apps/zephyr/ivshmem/samples/benchmark/CMakeLists.txt#L5)
-执行相同约束。正式镜像使用 `AXIVC_BENCH_PREPARED=1` 和
+执行相同约束。正式镜像使用 `IVSHMEM_BENCH_PREPARED=1` 和
 100 次迭代构建；显式设置为 `0` 只保留历史生成式构建，不能与正式成功规则
 或共享 descriptor fixture 混用。
 
@@ -38,8 +38,8 @@ AxVisor 从
 reservation 必须解析出相同策略。write-back 下 BAR2 经 host RAM、stage-2、
 Starry 内核及用户映射和 Zephyr 映射使用 Normal Inner Shareable Write-Back，
 BAR0/BAR1 仍为 Device 语义。相关客户机映射分别由
-[`axivc_ivshmem.rs`](../../../../os/StarryOS/kernel/src/pseudofs/dev/axivc_ivshmem.rs#L186)
-和 [`tgos_ivc_zephyr.c`](../../../../apps/zephyr/ivshmem/src/tgos_ivc_zephyr.c#L106)
+[`ivshmem_session.rs`](../../../../os/StarryOS/kernel/src/pseudofs/dev/ivshmem_session.rs)
+和 [`tgos_ivshmem_zephyr.c`](../../../../apps/zephyr/ivshmem/src/tgos_ivshmem_zephyr.c#L106)
 维护。
 
 设备统一暴露 PCI revision 3 与 `AXIV` capability version 2，缓存策略仅由
@@ -88,11 +88,11 @@ CPU-coherent guest，不执行 DMA。
 active peer、`common_size = 0`、共享 RAM 无 DMA alias，以及足以容纳
 128 MiB 临时 BAR2 的扩大 aperture。该配置完成 4 个尺寸、每个 100 次、
 共 400 次传输和 1232076800 字节的判定；正式 64 MiB BAR2 仍需在目标
-板卡重新验收。每次传输先由 `ivc_write_shared()` 发布本地 owner output，再由
-`ivc_read_shared()` 读取 peer owner output；接收回调对长度、checksum 和全部
+板卡重新验收。每次传输先由 `ivshmem_write_shared()` 发布本地 owner output，再由
+`ivshmem_read_shared()` 读取 peer owner output；接收回调对长度、checksum 和全部
 字节做校验，并通过普通应用 DATA ACK 完成端到端闭环。成功仍以上面的
-`AXVISOR_IVC_BENCH_RESULT=PASS` 行为准，吞吐由运行日志中的
-`AXIVC_IVC_PREPARED_TIMING` 分段记录计算。
+`AXVISOR_IVSHMEM_BENCH_RESULT=PASS` 行为准，吞吐由运行日志中的
+`IVSHMEM_PREPARED_TIMING` 分段记录计算。
 
 迁移或回退按整个 link 执行：所有 peer 必须一起切换缓存策略、重新生成或
 选择同批 guest artifact，并从同一次 link teardown/startup 生效。不得让
@@ -179,9 +179,9 @@ cargo xtask axvisor test board \
 执行机不运行 tgosimages builder，也不执行 shell host preparation。
 复测 write-back 时必须重新生成同一源码状态的配套归档，不能沿用
 旧版 revision 1/2 镜像。接收完整校验、BAR2 搬运和端到端吞吐分别
-以 `ivc_read_shared()` 回调内的全量比较、共享 descriptor 写入段和端到端
+以 `ivshmem_read_shared()` 回调内的全量比较、共享 descriptor 写入段和端到端
 应用 ACK 累计时间为准。prepared 模式的发送和接收计时分别由
 [`main.c`](../../../../apps/zephyr/ivshmem/samples/benchmark/src/main.c#L60)
 与
-[`ivc_starry_bench.c`](../../../../apps/starry/ivshmem/src/ivc_starry_bench.c#L195)
+[`ivshmem_starry_bench.c`](../../../../apps/starry/ivshmem/src/ivshmem_starry_bench.c#L195)
 输出。其批量写不包含 payload 生成，不能当作严格生成路径的含生成吞吐。

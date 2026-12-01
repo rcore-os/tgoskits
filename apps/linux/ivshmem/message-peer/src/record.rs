@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use axivc::{
+use axivshmem::{
     IvshmemFeatures, IvshmemPayloadSession, IvshmemPayloadView, IvshmemSessionState,
     MessageRecordEndpoint, RecordProgress,
 };
@@ -145,8 +145,8 @@ pub enum PendingReady<'a> {
 
 /// Connected Linux logical-record endpoint.
 pub struct LinuxMessageEndpoint<'a> {
-    sender: Option<axivc::IvcMessageSender<'a>>,
-    receiver: Option<axivc::IvcMessageReceiver<'a>>,
+    sender: Option<axivshmem::IvshmemMessageSender<'a>>,
+    receiver: Option<axivshmem::IvshmemMessageReceiver<'a>>,
     payload: Option<IvshmemPayloadSession<'a>>,
     session: MessageSession<'a>,
     local_incarnation: NonZeroU32,
@@ -304,17 +304,17 @@ impl<'a> LinuxMessageEndpoint<'a> {
     pub fn complete_record_available(&self) -> Result<bool> {
         self.receiver
             .as_ref()
-            .ok_or_else(|| anyhow!("Linux IVC receiver is closed"))?
+            .ok_or_else(|| anyhow!("Linux IVSHMEM receiver is closed"))?
             .complete_message_available()
-            .context("failed to inspect a Linux IVC record")
+            .context("failed to inspect a Linux IVSHMEM record")
     }
 
     pub fn abort_record(&mut self) -> Result<()> {
         self.sender
             .as_mut()
-            .ok_or_else(|| anyhow!("Linux IVC sender is closed"))?
+            .ok_or_else(|| anyhow!("Linux IVSHMEM sender is closed"))?
             .try_abort()
-            .context("failed to abort a Linux IVC record")
+            .context("failed to abort a Linux IVSHMEM record")
     }
 
     pub fn wait_for_progress_timeout(&mut self, timeout: Duration) -> Result<bool> {
@@ -352,10 +352,10 @@ impl MessageRecordEndpoint for LinuxMessageEndpoint<'_> {
     fn start_record(&mut self, record_len: u64) -> Result<(), Self::Error> {
         self.sender
             .as_mut()
-            .ok_or_else(|| anyhow!("Linux IVC sender is closed"))?
+            .ok_or_else(|| anyhow!("Linux IVSHMEM sender is closed"))?
             .start_message(record_len)
             .map(|_| ())
-            .context("failed to start a Linux IVC record")
+            .context("failed to start a Linux IVSHMEM record")
     }
 
     fn write_record(&mut self, input: &[u8]) -> Result<RecordProgress, Self::Error> {
@@ -363,9 +363,9 @@ impl MessageRecordEndpoint for LinuxMessageEndpoint<'_> {
         let progress = self
             .sender
             .as_mut()
-            .ok_or_else(|| anyhow!("Linux IVC sender is closed"))?
+            .ok_or_else(|| anyhow!("Linux IVSHMEM sender is closed"))?
             .try_write(input)
-            .context("failed to write a Linux IVC record")?;
+            .context("failed to write a Linux IVSHMEM record")?;
         self.session.observe_epochs()?;
         let progressed = progress.published_slots() > 0;
         if progressed {
@@ -383,10 +383,10 @@ impl MessageRecordEndpoint for LinuxMessageEndpoint<'_> {
         let record_len = self
             .receiver
             .as_mut()
-            .ok_or_else(|| anyhow!("Linux IVC receiver is closed"))?
+            .ok_or_else(|| anyhow!("Linux IVSHMEM receiver is closed"))?
             .peek_message_meta()
             .map(|meta| meta.map(|meta| meta.len()))
-            .context("failed to inspect a Linux IVC record")?;
+            .context("failed to inspect a Linux IVSHMEM record")?;
         self.session.observe_epochs()?;
         Ok(record_len)
     }
@@ -396,9 +396,9 @@ impl MessageRecordEndpoint for LinuxMessageEndpoint<'_> {
         let progress = self
             .receiver
             .as_mut()
-            .ok_or_else(|| anyhow!("Linux IVC receiver is closed"))?
+            .ok_or_else(|| anyhow!("Linux IVSHMEM receiver is closed"))?
             .try_read(output)
-            .context("failed to read a Linux IVC record")?;
+            .context("failed to read a Linux IVSHMEM record")?;
         let progressed = progress.consumed_slots() > 0;
         // A completed read already owns the copied data and released its slots.
         // If the publisher stops after publishing that credit, the epoch change
@@ -421,7 +421,7 @@ impl MessageRecordEndpoint for LinuxMessageEndpoint<'_> {
         let sender = self
             .sender
             .as_ref()
-            .ok_or_else(|| anyhow!("Linux IVC sender is closed"))?;
+            .ok_or_else(|| anyhow!("Linux IVSHMEM sender is closed"))?;
         // Compare against this transport's own ring capacity: an ivshmem lane
         // holds one slot fewer than the hypercall ring.
         if sender.available_slots() == sender.capacity() {

@@ -204,7 +204,7 @@ shell_cmd = "\u0018hvm list"
 [[shell_check_steps]]
 shell_prefix = "axvisor:/$"
 shell_cmd = "vm list"
-success_regex = ["(?sm)^1\\s+linux-ivc-publisher\\s+running\\s+0\\s+1GB\\s+Rdy:1\\s*$.*?^2\\s+starry-ivc-peer\\s+running\\s+0\\s+1GB\\s+Rdy:1\\s*$.*?^3\\s+zephyr-orangepi-shell\\s+running\\s+0\\s+128MB\\s+Rdy:1\\s*$"]
+success_regex = ["(?sm)^1\\s+linux-ivshmem-publisher\\s+running\\s+0\\s+1GB\\s+Rdy:1\\s*$.*?^2\\s+starry-ivshmem-peer\\s+running\\s+0\\s+1GB\\s+Rdy:1\\s*$.*?^3\\s+zephyr-orangepi-shell\\s+running\\s+0\\s+128MB\\s+Rdy:1\\s*$"]
 
 [[shell_check_steps]]
 shell_prefix = "axvisor:/$"
@@ -216,7 +216,7 @@ timeout = 90
 [[shell_check_steps]]
 shell_prefix = "axvisor:/$"
 shell_cmd = "vm list"
-success_regex = ["(?sm)^1\\s+linux-ivc-publisher\\s+running\\s+0\\s+1GB\\s+Rdy:1\\s*$.*?^2\\s+starry-ivc-peer\\s+running\\s+0\\s+1GB\\s+Rdy:1\\s*$.*?^3\\s+zephyr-orangepi-shell\\s+running\\s+0\\s+128MB\\s+Rdy:1\\s*$"]
+success_regex = ["(?sm)^1\\s+linux-ivshmem-publisher\\s+running\\s+0\\s+1GB\\s+Rdy:1\\s*$.*?^2\\s+starry-ivshmem-peer\\s+running\\s+0\\s+1GB\\s+Rdy:1\\s*$.*?^3\\s+zephyr-orangepi-shell\\s+running\\s+0\\s+128MB\\s+Rdy:1\\s*$"]
 
 [[shell_check_steps]]
 shell_prefix = "axvisor:/$"
