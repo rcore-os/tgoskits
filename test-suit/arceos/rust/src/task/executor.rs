@@ -5,7 +5,7 @@ use core::{
     task::{Context, Poll, Waker},
 };
 use std::{
-    rc::Rc,
+    rc::{Rc, Weak},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -51,6 +51,99 @@ impl Future for RemoteCompletion {
     }
 }
 
+#[derive(Default)]
+struct DeferredWakeState {
+    polls: Cell<usize>,
+    drops: Cell<usize>,
+    can_resume: Cell<bool>,
+}
+
+struct DeferredWake {
+    executor: Weak<LocalExecutor>,
+    first_result: Poll<()>,
+    state: Rc<DeferredWakeState>,
+}
+
+impl Future for DeferredWake {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        let polls = self.state.polls.get();
+        self.state.polls.set(polls + 1);
+        if polls != 0 {
+            assert!(
+                self.state.can_resume.get(),
+                "the active coroutine must wait for the next outer batch"
+            );
+            assert_eq!(polls, 1, "the deferred wake must resume exactly once");
+            return Poll::Ready(());
+        }
+
+        let executor = self.executor.upgrade().unwrap();
+        context.waker().wake_by_ref();
+        executor.spawn(async {});
+
+        let nested = executor.run_ready_batch();
+        assert_eq!(nested.polled(), 1, "only the peer may be polled");
+        assert_eq!(nested.completed(), 1, "the peer must complete");
+        assert_eq!(
+            self.state.polls.get(),
+            1,
+            "the active poll must be deferred"
+        );
+        assert_eq!(self.state.drops.get(), 0);
+        self.first_result
+    }
+}
+
+impl Drop for DeferredWake {
+    fn drop(&mut self) {
+        self.state.drops.set(self.state.drops.get() + 1);
+    }
+}
+
+fn spawn_deferred_wake(first_result: Poll<()>) -> (Rc<LocalExecutor>, Rc<DeferredWakeState>) {
+    let owner = current_thread_handle().unwrap();
+    let executor = Rc::new(LocalExecutor::new(owner.wake_handle()).unwrap());
+    let state = Rc::new(DeferredWakeState::default());
+    executor.spawn(DeferredWake {
+        executor: Rc::downgrade(&executor),
+        first_result,
+        state: Rc::clone(&state),
+    });
+    (executor, state)
+}
+
+fn deferred_wake_is_discarded_on_completion() {
+    let (executor, state) = spawn_deferred_wake(Poll::Ready(()));
+
+    let outer = executor.run_ready_batch();
+    assert_eq!(outer.polled(), 1);
+    assert_eq!(outer.completed(), 1);
+    assert_eq!(state.polls.get(), 1);
+    assert_eq!(state.drops.get(), 1);
+    assert!(!outer.has_more(), "completion must clear the deferred wake");
+}
+
+fn deferred_wake_resumes_pending_coroutine() {
+    let (executor, state) = spawn_deferred_wake(Poll::Pending);
+
+    let outer = executor.run_ready_batch();
+    assert_eq!(outer.polled(), 1);
+    assert_eq!(outer.completed(), 0);
+    assert_eq!(state.polls.get(), 1);
+    assert_eq!(state.drops.get(), 0);
+    assert!(outer.has_more(), "the deferred wake must remain ready");
+
+    state.can_resume.set(true);
+    let next = executor.run_ready_batch();
+    assert_eq!(next.polled(), 1);
+    assert_eq!(next.completed(), 1);
+    assert_eq!(state.polls.get(), 2);
+    assert_eq!(state.drops.get(), 1);
+    assert!(!next.has_more());
+}
+
 fn nested_batch_retains_unfinished_work() {
     let owner = current_thread_handle().unwrap();
     let executor = LocalExecutor::new(owner.wake_handle()).unwrap();
@@ -82,6 +175,8 @@ fn nested_batch_retains_unfinished_work() {
 
 pub fn run() -> crate::TestResult {
     nested_batch_retains_unfinished_work();
+    deferred_wake_is_discarded_on_completion();
+    deferred_wake_resumes_pending_coroutine();
 
     // Completion wins when the first poll is ready at an elapsed deadline.
     assert_eq!(
