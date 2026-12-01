@@ -360,26 +360,27 @@ mod tests {
         );
     }
 
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[test]
-    fn explicit_legacy_pc_console_uses_its_registered_io_slot() {
+    fn runtime_serial_number_does_not_imply_a_legacy_port() {
         let com2 = DeviceId::from(42);
-        let resolve = |console| {
+        let nonlegacy = DeviceId::from(43);
+        assert_eq!(
             device_id_from_bootargs_with(
-                Some(console),
+                Some("console=ttyS1"),
                 |_| None,
                 |_| None,
                 |address| (address == AcpiResourceAddress::io(0x2f8)).then_some(com2),
-            )
-        };
-        assert_eq!(resolve("console=ttyS1"), Ok(com2));
-        assert_eq!(
-            resolve("console=ttyS0"),
-            Err(ConsoleDeviceIdError::DeviceNotFound)
+            ),
+            Err(ConsoleDeviceIdError::DeviceNotFound),
         );
         assert_eq!(
-            resolve("console=ttyAMA1"),
-            Err(ConsoleDeviceIdError::DeviceNotFound)
+            device_id_from_bootargs_with(
+                Some("console=ttyS1"),
+                |number| [Some(com2), Some(nonlegacy)].get(number).copied().flatten(),
+                |_| None,
+                |address| (address == AcpiResourceAddress::io(0x2f8)).then_some(com2),
+            ),
+            Ok(nonlegacy),
         );
     }
 
