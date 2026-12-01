@@ -1,7 +1,7 @@
-use alloc::boxed::Box;
+use alloc::{boxed::Box, sync::Arc};
 use core::num::NonZeroU64;
 
-use ax_cgroup::CgroupPin;
+use ax_cgroup::CgroupNode;
 use ax_lazyinit::LazyInit;
 use axfs_backends::{memory, overlay::OverlayMount};
 use axfs_ng_vfs::{
@@ -68,7 +68,7 @@ static PSEUDO_FILESYSTEMS: &[PseudoFilesystemType] = &[
         create_context: || {
             let task = current_user_task();
             let snapshot = task.as_thread().proc_data.namespace_snapshot();
-            let root = snapshot.cgroup_ns.lock_irqsave().pin_root();
+            let root = snapshot.cgroup_ns.lock_irqsave().root();
             Ok(Box::new(NamespaceMount::Cgroup(root)))
         },
     },
@@ -184,7 +184,7 @@ impl MountConfigContext for BlockMount {
 
 enum NamespaceMount {
     Proc(PidNamespaceRef),
-    Cgroup(CgroupPin),
+    Cgroup(Arc<CgroupNode>),
 }
 
 impl MountConfigContext for NamespaceMount {
@@ -195,7 +195,7 @@ impl MountConfigContext for NamespaceMount {
     fn create(self: Box<Self>, request: MountRequest<'_>) -> VfsResult<Filesystem> {
         let filesystem = match *self {
             Self::Proc(namespace) => new_procfs(namespace),
-            Self::Cgroup(root) => new_cgroup2fs(root),
+            Self::Cgroup(root) => new_cgroup2fs(root)?,
         };
         filesystem.set_readonly(request.readonly);
         Ok(filesystem)
