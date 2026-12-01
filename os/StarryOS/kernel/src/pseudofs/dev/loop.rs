@@ -172,7 +172,7 @@ impl BlockDeviceDriver for LoopDevice {
             .and_then(|(kind, mounted)| mounted.upgrade().map(|fs| (*kind, fs)))
         {
             if mounted_kind != kind {
-                return Err(VfsError::InvalidInput);
+                return Err(VfsError::ResourceBusy);
             }
             if filesystem.is_readonly() != readonly {
                 return Err(VfsError::ResourceBusy);
