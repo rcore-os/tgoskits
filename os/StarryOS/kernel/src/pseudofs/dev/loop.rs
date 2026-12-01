@@ -229,7 +229,8 @@ impl BlockDeviceDriver for LoopDevice {
             location: source,
             io: lease,
         };
-        let filesystem = ax_fs_ng::vfs::new_filesystem_from_file(backend, kind, readonly)?;
+        let filesystem = ax_fs_ng::vfs::new_filesystem_from_file(backend, kind, readonly)?
+            .with_device(self.dev_id)?;
         *mounted = Some((kind, filesystem.downgrade()));
         Ok(filesystem)
     }
