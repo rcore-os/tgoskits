@@ -107,14 +107,11 @@ impl InterruptRecord {
         if self.redelivery_pending {
             self.pending = true;
         }
-        let merged = self.state();
-        if merged == InterruptState::ActivePending {
-            // The pending delivery is now represented by the LR. Keeping a
-            // software copy would enqueue the same interrupt again when that
-            // LR is retired.
-            self.redelivery_pending = false;
-        }
-        merged
+        // The merged pending bit is now represented by the LR, whether or not
+        // it is also active. Keeping a software copy would enqueue the same
+        // edge again when that LR is retired.
+        self.redelivery_pending = false;
+        self.state()
     }
 
     pub(crate) fn cancel_inflight(&mut self) {
