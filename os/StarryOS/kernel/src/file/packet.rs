@@ -15,7 +15,7 @@ use linux_raw_sys::{
 };
 
 use super::{
-    FileLike, Kstat,
+    FileLike, InodeKey, Kstat, allocate_socket_inode,
     net::{ARPHRD_ETHER, first_visible_ethernet, in_root_net_ns, visible_interface_by_id},
 };
 use crate::{
@@ -111,6 +111,7 @@ struct PacketSocketState {
 }
 
 pub struct PacketSocket {
+    inode: u64,
     state: Mutex<PacketSocketState>,
     non_blocking: AtomicBool,
     poll_rx: PollSet,
@@ -123,6 +124,7 @@ impl PacketSocket {
         }
         let info = first_visible_ethernet()?;
         Ok(Self {
+            inode: allocate_socket_inode(),
             state: Mutex::new(PacketSocketState {
                 bound: SockAddrLl::from_interface(&info, protocol)?,
                 pending: None,
@@ -254,14 +256,19 @@ impl FileLike for PacketSocket {
 
     fn stat(&self) -> StarryResult<Kstat> {
         Ok(Kstat {
+            ino: self.inode,
             mode: S_IFSOCK | 0o777u32,
             blksize: 4096,
             ..Default::default()
         })
     }
 
+    fn inode_key(&self) -> Option<InodeKey> {
+        Some(InodeKey::Socket(self.inode))
+    }
+
     fn path(&self) -> Cow<'_, str> {
-        format!("packet:[{}]", self as *const _ as usize).into()
+        format!("socket:[{}]", self.inode).into()
     }
 
     fn open_flags(&self) -> u32 {

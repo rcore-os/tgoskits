@@ -31,7 +31,7 @@ use linux_raw_sys::{
     net::{AF_INET, ifreq},
 };
 
-use super::{FileLike, Kstat};
+use super::{FileLike, InodeKey, Kstat, allocate_socket_inode};
 use crate::{
     Errno, StarryError, StarryResult,
     file::{IoDst, IoSrc, get_file_like},
@@ -75,6 +75,7 @@ const SOCKET_RECEIVE_STAGING_LIMIT: usize = 64 * 1024;
 
 pub struct Socket {
     inner: SocketInner,
+    inode: u64,
     ip_domain: u32,
     async_mode: AtomicBool,
     owner: AtomicI32,
@@ -84,6 +85,7 @@ impl Socket {
     pub fn new(inner: SocketInner, ip_domain: u32) -> Self {
         Self {
             inner,
+            inode: allocate_socket_inode(),
             ip_domain,
             async_mode: AtomicBool::new(false),
             owner: AtomicI32::new(0),
@@ -819,10 +821,15 @@ impl FileLike for Socket {
 
     fn stat(&self) -> StarryResult<Kstat> {
         Ok(Kstat {
+            ino: self.inode,
             mode: S_IFSOCK | 0o777u32,
             blksize: 4096,
             ..Default::default()
         })
+    }
+
+    fn inode_key(&self) -> Option<InodeKey> {
+        Some(InodeKey::Socket(self.inode))
     }
 
     fn nonblocking(&self) -> bool {
@@ -861,7 +868,7 @@ impl FileLike for Socket {
     }
 
     fn path(&self) -> Cow<'_, str> {
-        format!("socket:[{}]", self as *const _ as usize).into()
+        format!("socket:[{}]", self.inode).into()
     }
 
     fn open_flags(&self) -> u32 {
