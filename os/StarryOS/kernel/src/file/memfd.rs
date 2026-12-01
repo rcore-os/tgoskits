@@ -1,6 +1,6 @@
 //! `memfd_create` backing object.
 //!
-//! A `Memfd` wraps a regular tmpfs-backed `File` and adds a per-fd seal mask
+//! A `Memfd` wraps a regular tmpfs-backed `File` and shares an inode-wide seal mask
 //! so userspace can call `fcntl(F_ADD_SEALS, F_GET_SEALS)` and see Linux
 //! semantics. The backing file is an anonymous tmpfs inode, so it has no
 //! directory entry and `fstat(fd).st_nlink == 0` matches Linux's anonymous-inode
@@ -25,11 +25,13 @@
 use alloc::{borrow::Cow, collections::BTreeMap, format, string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use ax_fs_ng::vfs::FileFlags;
+use ax_fs_ng::vfs::{FileFlags, OpenOptions, OpenResult};
 use ax_io::{IoBuf, SeekFrom, prelude::*};
 use ax_memory_addr::{MemoryAddr, VirtAddr, VirtAddrRange};
 use ax_runtime::hal::paging::MappingFlags;
-use axfs_ng_vfs::FileRangeOperation;
+use axfs_ng_vfs::{
+    AccessPolicy, FileRangeOperation, Location, NodePermission, VfsError, VfsResult,
+};
 use axpoll::{IoEvents, Pollable};
 
 use super::{File, FileLike, IoDst, IoSrc, Kstat, get_file_like};
@@ -60,10 +62,12 @@ pub const F_SEAL_ALL: u32 =
 pub const F_SEAL_ANY_WRITE: u32 = F_SEAL_WRITE | F_SEAL_FUTURE_WRITE;
 
 #[derive(Clone)]
-pub struct MemfdRef(pub Arc<Memfd>);
+pub(crate) struct MemfdRef(pub Arc<MemfdInode>);
 
-pub struct Memfd {
-    inner: Arc<File>,
+/// Inode-owned state shared by independent opens and file-backed mappings.
+/// It does not retain a File or Location, so inode extensions cannot form an
+/// inode -> open description -> inode reference cycle.
+pub(crate) struct MemfdInode {
     seals: AtomicU32,
     /// Writable shared VMA fragments grouped by their owning address space.
     ///
@@ -82,28 +86,8 @@ pub struct Memfd {
     truncate_mtx: Mutex<()>,
 }
 
-impl Memfd {
-    /// Build a Memfd around an already-open backing file.
-    ///
-    /// `allow_sealing` — when false, `F_SEAL_SEAL` is set immediately so any
-    /// `F_ADD_SEALS` fails with `EPERM`, matching Linux behavior for
-    /// `memfd_create` without `MFD_ALLOW_SEALING`.
-    pub fn new(inner: Arc<File>, name: String, allow_sealing: bool) -> Arc<Self> {
-        let initial = if allow_sealing { 0 } else { F_SEAL_SEAL };
-        Arc::new(Self {
-            inner,
-            seals: AtomicU32::new(initial),
-            shared_writable_mmaps: Mutex::new(BTreeMap::new()),
-            name,
-            truncate_mtx: Mutex::new(()),
-        })
-    }
-
-    pub fn inner(&self) -> &Arc<File> {
-        &self.inner
-    }
-
-    pub fn name(&self) -> &str {
+impl MemfdInode {
+    pub(crate) fn name(&self) -> &str {
         &self.name
     }
 
@@ -165,15 +149,95 @@ impl Memfd {
 
     /// Check `F_SEAL_SHRINK`/`F_SEAL_GROW` against a proposed new size.
     /// Returns `Err(OperationNotPermitted)` if the operation is disallowed.
-    fn check_truncate(&self, current_len: u64, new_len: u64) -> StarryResult {
+    fn check_truncate(&self, current_len: u64, new_len: u64) -> VfsResult {
         let seals = self.get_seals();
         if new_len < current_len && seals & F_SEAL_SHRINK != 0 {
-            return Err(StarryError::OperationNotPermitted);
+            return Err(VfsError::OperationNotPermitted);
         }
         if new_len > current_len && seals & F_SEAL_GROW != 0 {
-            return Err(StarryError::OperationNotPermitted);
+            return Err(VfsError::OperationNotPermitted);
         }
         Ok(())
+    }
+}
+
+/// One open description. Dup/fork share this object; procfd opens create a new
+/// File while retaining the same inode state.
+pub struct Memfd {
+    inner: Arc<File>,
+    inode: Arc<MemfdInode>,
+}
+
+impl Memfd {
+    pub fn new(inner: Arc<File>, name: String, allow_sealing: bool) -> Arc<Self> {
+        let inode = Arc::new(MemfdInode {
+            seals: AtomicU32::new(if allow_sealing { 0 } else { F_SEAL_SEAL }),
+            shared_writable_mmaps: Mutex::new(BTreeMap::new()),
+            name,
+            truncate_mtx: Mutex::new(()),
+        });
+        inner
+            .inner()
+            .location()
+            .user_data()
+            .insert(MemfdRef(inode.clone()));
+        Arc::new(Self { inner, inode })
+    }
+
+    /// Wraps a fresh open description without copying inode state.
+    pub(crate) fn from_open_file(inner: Arc<File>) -> Option<Arc<Self>> {
+        let inode = inner
+            .inner()
+            .location()
+            .user_data()
+            .get::<MemfdRef>()?
+            .0
+            .clone();
+        Some(Arc::new(Self { inner, inode }))
+    }
+
+    pub fn inner(&self) -> &Arc<File> {
+        &self.inner
+    }
+    pub(crate) fn inode(&self) -> &Arc<MemfdInode> {
+        &self.inode
+    }
+    pub fn name(&self) -> &str {
+        self.inode.name()
+    }
+    pub fn get_seals(&self) -> u32 {
+        self.inode.get_seals()
+    }
+    pub fn check_write_seal(&self) -> StarryResult {
+        self.inner.validate_write_access()?;
+        self.inode.check_write_seal()
+    }
+    pub fn add_seals(&self, add: u32) -> StarryResult {
+        if !self.inner.inner().flags().contains(FileFlags::WRITE) {
+            return Err(StarryError::OperationNotPermitted);
+        }
+        self.inode.add_seals(add)
+    }
+
+    /// Reopens the pinned inode. The VFS still owns access/type checks and the
+    /// write lease. A truncating open holds the same transaction lock as seal
+    /// publication until the VFS has completed the truncation.
+    pub(crate) fn reopen(
+        &self,
+        options: &OpenOptions,
+        policy: &dyn AccessPolicy,
+        truncate: bool,
+    ) -> StarryResult<OpenResult> {
+        let location = self.inner.inner().location().clone();
+        if !truncate {
+            return Ok(options.open_loc_with_credentials(location, policy)?);
+        }
+        let _guard = self.inode.truncate_mtx.lock();
+        let policy = TruncatingMemfdAccess {
+            policy,
+            inode: &self.inode,
+        };
+        Ok(options.open_loc_with_credentials(location, &policy)?)
     }
 
     /// Seal-aware `ftruncate`. Holds `truncate_mtx` across the length
@@ -182,9 +246,12 @@ impl Memfd {
     /// both read the pre-shrink size, both pass `check_truncate`, and
     /// both race on `set_len`, with only the last write observed.
     pub fn set_len_sealed(&self, new_len: u64) -> StarryResult {
-        let _guard = self.truncate_mtx.lock();
+        if !self.inner.inner().flags().contains(FileFlags::WRITE) {
+            return Err(StarryError::from(syscalls::Errno::EINVAL));
+        }
+        let _guard = self.inode.truncate_mtx.lock();
         let current_len = self.inner.inner().backend()?.location().len()?;
-        self.check_truncate(current_len, new_len)?;
+        self.inode.check_truncate(current_len, new_len)?;
         self.inner
             .inner()
             .access(FileFlags::WRITE)?
@@ -205,6 +272,7 @@ impl Memfd {
     /// the unsealed fast path could escape into a write that grows
     /// the file after the seal landed.
     pub fn write_at(&self, data: &[u8], offset: u64) -> StarryResult<usize> {
+        self.inner.validate_write_access()?;
         // Zero-length pwrite/pwritev succeeds unconditionally on Linux,
         // even on a sealed memfd, and does not advance the file size.
         // Short-circuit before any seal check (verified against
@@ -214,7 +282,7 @@ impl Memfd {
             return Ok(0);
         }
         let f = self.inner.inner().access(FileFlags::WRITE)?;
-        let _guard = self.truncate_mtx.lock();
+        let _guard = self.inode.truncate_mtx.lock();
         let seals = self.get_seals();
         if seals & F_SEAL_ANY_WRITE != 0 {
             return Err(StarryError::OperationNotPermitted);
@@ -240,25 +308,44 @@ impl Memfd {
     }
 }
 
-fn memfd_from_file_backend(backend: &MappingOperation) -> Option<Arc<Memfd>> {
+/// Adds the inode truncation check at the VFS's existing final access gate.
+/// Search, type, mount flags and DAC keep their normal VFS ordering.
+struct TruncatingMemfdAccess<'a> {
+    policy: &'a dyn AccessPolicy,
+    inode: &'a MemfdInode,
+}
+impl AccessPolicy for TruncatingMemfdAccess<'_> {
+    fn check_access(&self, node: &Location, required: NodePermission) -> VfsResult<()> {
+        self.policy.check_access(node, required)?;
+        self.inode.check_truncate(node.len()?, 0)
+    }
+    fn check_sticky_delete(&self, parent: &Location, node: &Location) -> VfsResult<()> {
+        self.policy.check_sticky_delete(parent, node)
+    }
+    fn check_hard_link(&self, node: &Location) -> VfsResult<()> {
+        self.policy.check_hard_link(node)
+    }
+}
+
+fn memfd_from_file_backend(backend: &MappingOperation) -> Option<Arc<MemfdInode>> {
     memfd_from_shared_file(&backend.shared_file_lease()?)
 }
 
-fn memfd_from_shared_file(file: &SharedFileMappingLease) -> Option<Arc<Memfd>> {
+fn memfd_from_shared_file(file: &SharedFileMappingLease) -> Option<Arc<MemfdInode>> {
     file.cache_location()
         .user_data()
         .get::<MemfdRef>()
         .map(|memfd| memfd.0.clone())
 }
 
-fn memfd_from_shared_writable_area(area: &SharedFileVmaRecord) -> Option<Arc<Memfd>> {
+fn memfd_from_shared_writable_area(area: &SharedFileVmaRecord) -> Option<Arc<MemfdInode>> {
     if !area.rights.contains(MappingFlags::WRITE) {
         return None;
     }
     memfd_from_shared_file(&area.file)
 }
 
-fn apply_shared_writable_count_delta(memfd: &Memfd, mm_id: AddressSpaceId, delta: i32) {
+fn apply_shared_writable_count_delta(memfd: &MemfdInode, mm_id: AddressSpaceId, delta: i32) {
     let mut mappings = memfd.shared_writable_mmaps.lock();
     if delta > 0 {
         let count = mappings.entry(mm_id).or_default();
@@ -305,7 +392,7 @@ fn apply_shared_writable_count_delta(memfd: &Memfd, mm_id: AddressSpaceId, delta
 /// mapping that a failed `munmap`/`mremap` left behind.
 #[derive(Clone)]
 pub(crate) struct SharedWritableDelta {
-    memfd: Arc<Memfd>,
+    memfd: Arc<MemfdInode>,
     mm_id: AddressSpaceId,
     delta: i32,
 }
@@ -410,7 +497,7 @@ pub(crate) fn collect_metas_touching_mprotect_range(
     aspace: &AddrSpace,
     ustart: VirtAddr,
     ulen: usize,
-) -> Vec<Arc<Memfd>> {
+) -> Vec<Arc<MemfdInode>> {
     let Some(uend) = ustart.checked_add(ulen) else {
         return Vec::new();
     };
@@ -419,7 +506,10 @@ pub(crate) fn collect_metas_touching_mprotect_range(
         let Some(memfd) = memfd_from_shared_file(&area.file) else {
             continue;
         };
-        if !memfds.iter().any(|x: &Arc<Memfd>| Arc::ptr_eq(x, &memfd)) {
+        if !memfds
+            .iter()
+            .any(|x: &Arc<MemfdInode>| Arc::ptr_eq(x, &memfd))
+        {
             memfds.push(memfd);
         }
     }
@@ -428,7 +518,7 @@ pub(crate) fn collect_metas_touching_mprotect_range(
 
 pub(crate) fn resync_shared_writable_counts_after_mprotect(
     aspace: &AddrSpace,
-    touched: &[Arc<Memfd>],
+    touched: &[Arc<MemfdInode>],
 ) {
     for memfd in touched {
         let mut count: u32 = 0;
@@ -509,6 +599,7 @@ impl FileLike for Memfd {
     }
 
     fn write(&self, src: &mut IoSrc) -> StarryResult<usize> {
+        self.inner.validate_write_access()?;
         // Zero-length write(2)/writev(2) (including pwritev2 with an
         // empty iov, sys_splice's zero-byte output probe, and similar)
         // succeeds unconditionally on Linux even against a sealed memfd
@@ -524,7 +615,7 @@ impl FileLike for Memfd {
         // and let an unsealed write grow the file after the seal was
         // supposed to land. `add_seals` also takes this lock when
         // publishing.
-        let _guard = self.truncate_mtx.lock();
+        let _guard = self.inode.truncate_mtx.lock();
         let seals = self.get_seals();
         if seals & F_SEAL_ANY_WRITE != 0 {
             return Err(StarryError::OperationNotPermitted);
@@ -584,7 +675,7 @@ impl FileLike for Memfd {
         // `readlink /proc/<pid>/fd/<n>`. We drop the " (deleted)" suffix
         // since callers here are primarily internal `path()` consumers
         // not readlink.
-        format!("/memfd:{}", self.name).into()
+        format!("/memfd:{}", self.name()).into()
     }
 
     fn file_mmap(&self) -> StarryResult<(ax_fs_ng::vfs::FileBackend, ax_fs_ng::vfs::FileFlags)> {
@@ -632,16 +723,13 @@ impl FileLike for Memfd {
         if let Ok(memfd) = any.clone().downcast_arc::<Memfd>() {
             return Ok(memfd);
         }
-        let Some(file) = any.downcast_ref::<File>() else {
-            return Err(StarryError::InvalidInput);
-        };
-        file.inner()
-            .backend()?
-            .location()
-            .user_data()
-            .get::<MemfdRef>()
-            .map(|memfd| memfd.0.clone())
-            .ok_or(StarryError::InvalidInput)
+        if any
+            .downcast_ref::<File>()
+            .is_some_and(|file| file.inner().is_path())
+        {
+            return Err(StarryError::BadFileDescriptor);
+        }
+        Err(StarryError::InvalidInput)
     }
 }
 
