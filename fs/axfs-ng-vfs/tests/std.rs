@@ -1614,6 +1614,43 @@ fn axfs_ng_vfs_shared_mount_propagation_rules_hold() {
 }
 
 #[test]
+fn detached_file_mount_propagates_only_after_all_targets_are_validated() {
+    use axfs_ng_vfs::{Mountpoint, VfsError};
+
+    let domain = axfs_ng_vfs::VfsDomain::new();
+    let files = new_more_fs(&domain, "files", false, 100, &[], &["source", "target"]);
+    let directories = new_more_fs(&domain, "directories", false, 200, &["target"], &[]);
+    let source = Mountpoint::new_root(&files);
+    let peer = Mountpoint::new_root(&files);
+    let mismatched = Mountpoint::new_root(&directories);
+    source.set_shared();
+    mismatched.join_shared_group(&source).unwrap();
+    peer.join_shared_group(&source).unwrap();
+
+    let from = source.root_location().lookup_no_follow("source").unwrap();
+    let target = source.root_location().lookup_no_follow("target").unwrap();
+    let peer_target = peer.root_location().lookup_no_follow("target").unwrap();
+    let detached = from.clone_detached_mount(false).unwrap();
+
+    assert_eq!(detached.attach(&target), Err(VfsError::NotADirectory));
+    assert!(!target.is_mountpoint());
+    assert!(!peer_target.is_mountpoint());
+    assert!(mismatched.children().is_empty());
+    assert!(detached.root_location().mountpoint().is_root());
+
+    mismatched.set_private();
+    detached.attach(&target).unwrap();
+    for parent in [&source, &peer] {
+        let mounted = parent.root_location().lookup_no_follow("target").unwrap();
+        assert!(mounted.is_root_of_mount());
+        assert!(mounted.entry().ptr_eq(from.entry()));
+    }
+    drop(detached);
+    target.resolve_mountpoint().detach_mount().unwrap();
+    assert!(!peer_target.is_mountpoint());
+}
+
+#[test]
 fn axfs_ng_vfs_bind_mount_propagation_and_unbindable_rules_hold() {
     use axfs_ng_vfs::{Mountpoint, VfsError};
 

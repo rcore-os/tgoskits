@@ -1,5 +1,4 @@
 use hashbrown::HashSet;
-use log::warn;
 
 use super::*;
 
@@ -294,21 +293,15 @@ impl Mountpoint {
         Ok(())
     }
 
-    fn attach_child(parent: &Arc<Self>, location: Location, child: &Arc<Self>) -> VfsResult<()> {
-        location.check_is_dir()?;
-        parent
-            .children
-            .lock()
-            .insert(location.entry.key(), child.clone());
-        Ok(())
-    }
-
-    pub(super) fn propagate_new_child(
-        source_parent: &Arc<Self>,
+    /// Resolves every destination before the topology transaction publishes any mount.
+    pub(super) fn plan_child_propagation(
         source_location: &Location,
-        child: &Arc<Self>,
-        topology: &mut TopologyUpdate<'_>,
-    ) -> VfsResult<()> {
+        child: &Self,
+    ) -> VfsResult<Vec<Location>> {
+        let source_parent = source_location.mountpoint();
+        if !source_parent.is_shared() {
+            return Ok(Vec::new());
+        }
         let path_components = Self::relative_path_from_mount_root(source_location)?;
 
         // Walk the entire downstream propagation graph so the child reaches
@@ -320,56 +313,54 @@ impl Mountpoint {
         visited.insert(source_parent.mount_id());
         let mut frontier: Vec<Arc<Self>> = source_parent.propagation_targets();
 
+        let mut destinations = Vec::new();
         while let Some(target_parent) = frontier.pop() {
             if !visited.insert(target_parent.mount_id()) {
                 continue;
             }
 
-            for receiver in target_parent.propagation_targets() {
-                frontier.push(receiver);
-            }
-
-            let mut location = target_parent.root_location();
+            frontier.extend(target_parent.propagation_targets());
+            let mut entry = target_parent.root.clone();
             for component in &path_components {
-                location = location.lookup_no_follow(component)?;
+                entry = entry.as_dir()?.lookup(component)?;
             }
-            let inserted_key = location.entry.key();
+            if entry.is_dir() != child.root.is_dir() {
+                return Err(VfsError::NotADirectory);
+            }
+            let location = Location::new(target_parent, entry);
+            if location.is_mountpoint() {
+                return Err(VfsError::ResourceBusy);
+            }
+            destinations.push(location);
+        }
+        Ok(destinations)
+    }
+
+    /// Publishes the validated copies while the topology lock is still held.
+    pub(super) fn publish_child_propagation(
+        child: &Arc<Self>,
+        destinations: Vec<Location>,
+        topology: &mut TopologyUpdate<'_>,
+    ) {
+        for location in destinations {
+            let parent = location.mountpoint();
+            if !child.is_shared() {
+                child.set_shared_locked();
+            }
             let propagated = Self::clone_shallow(child, Some(location.clone()));
-            if target_parent.is_slave() {
-                if !child.is_shared() {
-                    child.set_shared_locked();
-                }
-                propagated.join_shared_group_locked(child);
-                propagated.leave_propagation_relations_locked();
+            if parent.is_slave() {
                 *propagated.propagation.lock() = PropagationType::Slave;
                 propagated.peer_group_id.store(0, Ordering::Release);
                 Self::attach_master_locked(&propagated, child);
             } else {
-                if !child.is_shared() {
-                    child.set_shared_locked();
-                }
                 propagated.join_shared_group_locked(child);
             }
-            Self::attach_child(&target_parent, location, &propagated)?;
-            topology.changed_at(&target_parent);
-            let mut resolved = target_parent.root_location();
-            for component in &path_components {
-                resolved = resolved.lookup_no_follow(component)?;
-            }
-            if !Arc::ptr_eq(resolved.mountpoint(), &propagated) {
-                warn!(
-                    "mount propagation mismatch path={:?} inserted_key={:?} resolved_key={:?} \
-                     resolved_is_root={} resolved_mp_device={} replicated_device={}",
-                    path_components,
-                    inserted_key,
-                    resolved.entry.key(),
-                    resolved.is_root_of_mount(),
-                    resolved.mountpoint().device(),
-                    child.device(),
-                );
-            }
+            parent
+                .children
+                .lock()
+                .insert(location.entry.key(), propagated);
+            topology.changed_at(parent);
         }
-        Ok(())
     }
 
     pub(super) fn propagation_targets(self: &Arc<Self>) -> Vec<Arc<Self>> {

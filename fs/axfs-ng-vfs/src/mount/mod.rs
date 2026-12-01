@@ -854,6 +854,7 @@ impl Mountpoint {
             current = location.parent();
         }
 
+        let destinations = Self::plan_child_propagation(new_location, self)?;
         *self.location.lock() = Some(new_location.clone());
         new_location
             .mountpoint
@@ -862,14 +863,7 @@ impl Mountpoint {
             .insert(new_location.entry.key(), self.clone());
         self.domain().topology_changed();
         topology.changed_at(new_location.mountpoint());
-        if new_location.mountpoint.is_shared() {
-            Self::propagate_new_child(
-                new_location.mountpoint(),
-                new_location,
-                self,
-                &mut topology,
-            )?;
-        }
+        Self::publish_child_propagation(self, destinations, &mut topology);
         Ok(())
     }
 }
@@ -1317,8 +1311,8 @@ impl Location {
         let result = Mountpoint::new_with_device_source(fs, Some(self.clone()), device, source);
         result.set_mount_options(options);
         let mut topology = TopologyUpdate::new(self.mountpoint.domain());
-        let should_propagate = self.mountpoint.is_shared();
         self.check_is_dir()?;
+        let destinations = Mountpoint::plan_child_propagation(self, &result)?;
         {
             let mut children = self.mountpoint.children.lock();
             if children.contains_key(&self.entry.key()) {
@@ -1328,9 +1322,7 @@ impl Location {
         }
         self.mountpoint.domain().topology_changed();
         topology.changed_at(self.mountpoint());
-        if should_propagate {
-            Mountpoint::propagate_new_child(self.mountpoint(), self, &result, &mut topology)?;
-        }
+        Mountpoint::publish_child_propagation(&result, destinations, &mut topology);
         Ok(result)
     }
 
@@ -2530,8 +2522,8 @@ mod tests {
             .insert(source_location.entry.key(), child.clone());
 
         let mut topology = TopologyUpdate::new(source_parent.domain());
-        Mountpoint::propagate_new_child(&source_parent, &source_location, &child, &mut topology)
-            .expect("propagation succeeds");
+        let destinations = Mountpoint::plan_child_propagation(&source_location, &child).unwrap();
+        Mountpoint::publish_child_propagation(&child, destinations, &mut topology);
         assert_eq!(peer_events.0.load(Ordering::Relaxed), 0);
         drop(topology);
         assert_eq!(peer_events.0.load(Ordering::Relaxed), 1);
@@ -2578,8 +2570,8 @@ mod tests {
             .insert(source_location.entry.key(), child.clone());
 
         let mut topology = TopologyUpdate::new(source_parent.domain());
-        Mountpoint::propagate_new_child(&source_parent, &source_location, &child, &mut topology)
-            .expect("propagation succeeds");
+        let destinations = Mountpoint::plan_child_propagation(&source_location, &child).unwrap();
+        Mountpoint::publish_child_propagation(&child, destinations, &mut topology);
         drop(topology);
 
         let middle_child = middle_parent
