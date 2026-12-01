@@ -2,7 +2,6 @@
  * Minimal dynamic confirmation for LTP-derived syscall conformance fixes.
  *
  * Scope is intentionally narrow:
- * - openat2 open_how validation and ordinary-path fallback through openat
  * - multi-component PATH_MAX handling for representative path syscalls
  */
 
@@ -21,40 +20,13 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
-#ifndef SYS_openat2
-#define SYS_openat2 437
-#endif
-
 #ifndef STATX_BASIC_STATS
 #define STATX_BASIC_STATS 0x000007ffU
-#endif
-
-#ifndef RESOLVE_NO_XDEV
-#define RESOLVE_NO_XDEV        0x01
-#define RESOLVE_NO_MAGICLINKS  0x02
-#define RESOLVE_NO_SYMLINKS    0x04
-#define RESOLVE_BENEATH        0x08
-#define RESOLVE_IN_ROOT        0x10
-#endif
-
-#ifndef RESOLVE_CACHED
-#define RESOLVE_CACHED         0x20
 #endif
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
 #endif
-
-struct open_how {
-    uint64_t flags;
-    uint64_t mode;
-    uint64_t resolve;
-};
-
-struct open_how_pad {
-    struct open_how how;
-    uint64_t pad;
-};
 
 static int pass_count;
 static int fail_count;
@@ -69,150 +41,6 @@ static int fail_count;
         fail_count++;                                                   \
     }                                                                   \
 } while (0)
-
-static long do_openat2(int dirfd, const char *path, const struct open_how *how,
-                       size_t size)
-{
-    return syscall(SYS_openat2, dirfd, path, how, size);
-}
-
-static void expect_openat2_errno(const char *name, int dirfd, const char *path,
-                                 struct open_how how, size_t size, int expected)
-{
-    errno = 0;
-    long ret = do_openat2(dirfd, path, &how, size);
-    if (ret >= 0) {
-        close((int)ret);
-    }
-    CHECK(ret == -1 && errno == expected, name);
-}
-
-static void expect_openat2_padded_e2big(void)
-{
-    struct open_how_pad padded = {
-        .how = {
-            .flags = O_RDWR | O_CREAT,
-            .mode = 0700,
-            .resolve = 0,
-        },
-        .pad = 0xdead,
-    };
-
-    errno = 0;
-    long ret = do_openat2(AT_FDCWD, "openat2-e2big", &padded.how, sizeof(padded));
-    if (ret >= 0) {
-        close((int)ret);
-    }
-    CHECK(ret == -1 && errno == E2BIG, "openat2 nonzero extension bytes -> E2BIG");
-}
-
-static void expect_openat2_oversized_how_e2big(void)
-{
-    struct open_how how = {
-        .flags = O_RDONLY,
-        .mode = 0,
-        .resolve = 0,
-    };
-
-    errno = 0;
-    long ret = do_openat2(AT_FDCWD, "file", &how, SIZE_MAX);
-    if (ret >= 0) {
-        close((int)ret);
-    }
-    CHECK(ret == -1 && errno == E2BIG,
-          "openat2 oversized how size returns E2BIG before user-memory import");
-}
-
-static void expect_openat2_success(const char *name, int dirfd, const char *path,
-                                   uint64_t flags, uint64_t resolve)
-{
-    struct open_how how = {
-        .flags = flags | O_CREAT,
-        .mode = 0600,
-        .resolve = resolve,
-    };
-    struct stat st;
-
-    errno = 0;
-    long ret = do_openat2(dirfd, path, &how, sizeof(how));
-    if (ret < 0) {
-        CHECK(0, name);
-        return;
-    }
-
-    CHECK(fstat((int)ret, &st) == 0 && st.st_size == 0, name);
-    close((int)ret);
-    unlinkat(dirfd, path, 0);
-}
-
-static void test_openat2_min(void)
-{
-    const char *dir = "openat2-min-dir";
-    int dirfd;
-
-    printf("[TEST] openat2 minimal conformance\n");
-    unlink("openat2-e2big");
-    rmdir(dir);
-    CHECK(mkdir(dir, 0700) == 0 || errno == EEXIST, "openat2 setup mkdir");
-    dirfd = open(dir, O_RDONLY | O_DIRECTORY);
-    CHECK(dirfd >= 0, "openat2 setup open dir");
-    if (dirfd < 0) {
-        return;
-    }
-
-    expect_openat2_errno("openat2 invalid dirfd -> EBADF", -1, "file",
-                         (struct open_how){ O_RDWR | O_CREAT, 0700, 0 },
-                         sizeof(struct open_how), EBADF);
-    expect_openat2_errno("openat2 NULL pathname -> EFAULT", AT_FDCWD, NULL,
-                         (struct open_how){ O_RDONLY | O_CREAT, 0400, 0 },
-                         sizeof(struct open_how), EFAULT);
-    expect_openat2_errno("openat2 mode without create -> EINVAL", AT_FDCWD, "file",
-                         (struct open_how){ O_RDONLY, 0200, 0 },
-                         sizeof(struct open_how), EINVAL);
-    expect_openat2_errno("openat2 invalid mode -> EINVAL", AT_FDCWD, "file",
-                         (struct open_how){ O_RDWR | O_CREAT, UINT64_MAX, 0 },
-                         sizeof(struct open_how), EINVAL);
-    expect_openat2_errno("openat2 invalid resolve -> EINVAL", AT_FDCWD, "file",
-                         (struct open_how){ O_RDWR | O_CREAT, 0700, UINT64_MAX },
-                         sizeof(struct open_how), EINVAL);
-    expect_openat2_errno("openat2 size zero -> EINVAL", AT_FDCWD, "file",
-                         (struct open_how){ O_RDWR | O_CREAT, 0700, 0 },
-                         0, EINVAL);
-    expect_openat2_errno("openat2 size small -> EINVAL", AT_FDCWD, "file",
-                         (struct open_how){ O_RDWR | O_CREAT, 0700, 0 },
-                         sizeof(struct open_how) - 1, EINVAL);
-    expect_openat2_oversized_how_e2big();
-    expect_openat2_padded_e2big();
-
-    expect_openat2_success("openat2 ordinary path succeeds", dirfd, "basic", O_RDWR, 0);
-    expect_openat2_errno("openat2 unsupported RESOLVE_NO_XDEV -> EOPNOTSUPP",
-                         dirfd, "resolve-xdev",
-                         (struct open_how){ O_RDWR | O_CREAT, 0600, RESOLVE_NO_XDEV },
-                         sizeof(struct open_how), EOPNOTSUPP);
-    expect_openat2_errno("openat2 unsupported RESOLVE_NO_MAGICLINKS -> EOPNOTSUPP",
-                         dirfd, "resolve-magic",
-                         (struct open_how){ O_RDWR | O_CREAT, 0600, RESOLVE_NO_MAGICLINKS },
-                         sizeof(struct open_how), EOPNOTSUPP);
-    expect_openat2_errno("openat2 unsupported RESOLVE_NO_SYMLINKS -> EOPNOTSUPP",
-                         dirfd, "resolve-symlink",
-                         (struct open_how){ O_RDWR | O_CREAT, 0600, RESOLVE_NO_SYMLINKS },
-                         sizeof(struct open_how), EOPNOTSUPP);
-    expect_openat2_errno("openat2 unsupported RESOLVE_BENEATH -> EOPNOTSUPP",
-                         dirfd, "resolve-beneath",
-                         (struct open_how){ O_RDWR | O_CREAT, 0600, RESOLVE_BENEATH },
-                         sizeof(struct open_how), EOPNOTSUPP);
-    expect_openat2_errno("openat2 unsupported RESOLVE_IN_ROOT -> EOPNOTSUPP",
-                         dirfd, "resolve-in-root",
-                         (struct open_how){ O_RDWR | O_CREAT, 0600, RESOLVE_IN_ROOT },
-                         sizeof(struct open_how), EOPNOTSUPP);
-    expect_openat2_errno("openat2 unsupported RESOLVE_CACHED -> EOPNOTSUPP",
-                         dirfd, "resolve-cached",
-                         (struct open_how){ O_RDWR | O_CREAT, 0600, RESOLVE_CACHED },
-                         sizeof(struct open_how), EOPNOTSUPP);
-
-    close(dirfd);
-    rmdir(dir);
-}
 
 static char *make_long_path(void)
 {
@@ -381,7 +209,6 @@ int main(void)
     printf("  TEST: LTP-derived syscall pilot minimal checks\n");
     printf("================================================\n");
 
-    test_openat2_min();
     test_pathmax_min();
     test_raw_alias_min();
 

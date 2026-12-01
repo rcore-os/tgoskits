@@ -36,6 +36,10 @@ int main(void)
                       "nbytes=0 表示到 EOF，返回 0");
             CHECK_ERR(call_sync_file_range(fd, 0, 10, 0xff), EINVAL,
                       "合法文件 fd + 非法 flags 返回 EINVAL");
+            CHECK_ERR(call_sync_file_range(fd, -1, 10, SYNC_FILE_RANGE_WRITE), EINVAL,
+                      "负 offset 返回 EINVAL");
+            CHECK_ERR(call_sync_file_range(fd, 0, -1, SYNC_FILE_RANGE_WRITE), EINVAL,
+                      "负 nbytes 返回 EINVAL");
             close(fd);
             unlink(tmpl);
         }

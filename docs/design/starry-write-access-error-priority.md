@@ -172,7 +172,10 @@ test, and this document restores the previous behavior.
 
 ### Regression effectiveness
 
-Command:
+The following command was used for the original regression. The active gate
+now uses LTP `write01`, `write03`, `writev07`, and `pwritev201` for these syscall
+entry points. The original special-descriptor and precedence assertions were
+retired with the native probe.
 
 ```bash
 cargo xtask starry test qemu --arch x86_64 \
@@ -236,8 +239,8 @@ required runtime validation.
 
 ### Reviewer follow-up validation
 
-The follow-up regression adds `test-special-fd-write-precedence` to
-`qemu/system/syscall-test-vectored-io`. It calls `write`, `writev`, and
+The follow-up regression added `test-special-fd-write-precedence` to
+`qemu/system/syscall-test-vectored-io`. It called `write`, `writev`, and
 `pwritev2(offset=-1)` with an invalid data address on Timerfd, Inotify, PidFd,
 and read-only and read-write POSIX message-queue descriptors. The expected
 result is the descriptor-level `EINVAL` or `EBADF`, never `EFAULT`.

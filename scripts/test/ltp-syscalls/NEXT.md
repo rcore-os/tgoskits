@@ -213,12 +213,26 @@ x86_64 修复前日志为 `/tmp/starry-ltp-next-evidence/` 中本轮基线输出
 
 ## 6. 按系统调用接管
 
-本轮从 `origin/dev 893317d7a4` 开始，处理 `qemu/system` 下以 `syscall-test` 命名的 C 测试。固定 LTP 仍为 `20260529`。逐程序的对应关系和覆盖差异记录在 [`migration.csv`](migration.csv)。
+本轮从 `origin/dev 893317d7a4` 开始，提交前变基到 `9120e2ca1c`，处理 `qemu/system` 下以 `syscall-test` 命名的 C 测试。固定 LTP 仍为 `20260529`。逐程序的对应关系和覆盖差异记录在 [`migration.csv`](migration.csv)。
 
 ### 6.1 现有正式用例
 
-当正式集合中已有通过的同一 syscall 用例时，删除相应的原生程序，旧程序中 LTP 未覆盖的输入和后置条件随之退出门禁。已有正式 LTP 用例接管 15 个原生程序。三个同时测试其他 syscall 的程序去掉已接管的子段，继续执行其余 syscall。硬件用例和 procfs 内容用例按各自的验证目标保留。
+当正式集合中已有通过的同一 syscall 用例时，删除相应的原生程序，旧程序中 LTP 未覆盖的输入和后置条件随之退出门禁。已有正式 LTP 用例接管 15 个原生程序。三个同时测试其他 syscall 的程序去掉已接管的子段，继续执行其余 syscall。Orange Pi 5 Plus 的指令缓存板测把共享源文件移入板测目录。它仍通过 `exec-cache` 验证实板结果。
 
 ### 6.2 新候选
 
-新候选沿用 `ltp-syscalls` 的版本检查、退出状态、逐断言完成数和文件系统完成数。`probe-cases.txt` 记录探测范围，只有四架构均通过的候选可以进入 `cases.txt`。仍失败的接口继续由原生程序执行。
+新候选沿用 `ltp-syscalls` 的版本检查、退出状态、逐断言完成数和文件系统完成数。`probe-cases.txt` 记录探测范围。x86_64 探测了 39 个用例，其中 12 个尚未接入正式集合的用例通过。四架构共同通过的 11 个用例进入 `cases.txt`，接管另外 11 个原生程序及原混合程序的 `openat2` 子段。共同 LTP 集合从 176 增至 187 个用例，共用现有启动批次。
+
+这些用例在 x86_64、AArch64、RISC-V 和 LoongArch 上均达到下列完成数量。`minimum-passes.txt` 取自固定上游源码，`filesystem-passes.txt` 要求 `fsync01` 在 ext4、tmpfs、vfat 各完成 10 项断言。
+
+| LTP 用例 | 每架构 TPASS | 接管的 syscall |
+| --- | ---: | --- |
+| `capget02` | 5 | `capget` |
+| `clock_settime01` | 4 | `clock_settime` |
+| `fsync01`、`fsync03` | 30、5 | `fsync` |
+| `mq_notify01`、`mq_timedsend01`、`mq_unlink01` | 7、34、4 | `mq_notify`、`mq_timedsend`、`mq_unlink` |
+| `openat203` | 9 | `openat2` |
+| `rt_sigqueueinfo02`、`rt_sigtimedwait01` | 3、19 | `rt_sigqueueinfo`、`rt_sigtimedwait` |
+| `setrlimit02` | 2 | musl `setrlimit` 进入 `prlimit64` |
+
+`getrlimit03` 在 x86_64、AArch64 和 RISC-V 各通过 16 项断言，在 LoongArch 上因上游所选旧入口返回 `ENOSYS` 而被 wrapper 判为失败。原生的 `syscall-test-getrlimit-legacy` 保留。其他候选中的失败包括 `accept4_01` 的 `socketcall` 变体缺失、`clock_getres01` 的报警时钟不可用，以及 `sync_file_range01` 在 `/dev/null` 上意外返回成功。相关原生程序仍由原路径执行。
