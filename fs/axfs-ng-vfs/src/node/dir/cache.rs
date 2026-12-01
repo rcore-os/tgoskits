@@ -120,16 +120,18 @@ impl DirNode {
     /// Open locations remain valid. In-flight lookups cannot republish entries
     /// observed before this clear and recreate parent/child reference cycles.
     pub fn clear_cached_entries(&self) {
-        let children = {
-            let mut cache = self.cache.lock();
-            cache.invalidate_missing();
-            mem::take(&mut cache.entries)
-        };
-        for (_, child) in children {
+        for child in self.take_cached_entries() {
             if let Ok(dir) = child.as_dir() {
                 dir.clear_cached_entries();
             }
         }
+    }
+
+    // Detach one level without running any descendant destructors under the lock.
+    pub(crate) fn take_cached_entries(&self) -> impl Iterator<Item = DirEntry> + use<> {
+        let mut cache = self.cache.lock();
+        cache.invalidate_missing();
+        mem::take(&mut cache.entries).into_values()
     }
 }
 
