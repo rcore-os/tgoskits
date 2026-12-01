@@ -19,11 +19,15 @@ pub struct DirectMapping {
     hpa_base: u64,
     size: u64,
     writable: bool,
+    uncached: bool,
     label: &'static str,
 }
 
 impl DirectMapping {
     /// Creates one page-aligned mapping.
+    ///
+    /// The mapping is cacheable by default; a device range that must not be
+    /// cached in the guest marks itself with [`Self::with_uncached`].
     ///
     /// # Errors
     ///
@@ -58,8 +62,19 @@ impl DirectMapping {
             hpa_base,
             size,
             writable,
+            uncached: false,
             label,
         })
+    }
+
+    /// Marks the mapping as non-cacheable in the guest stage-2.
+    ///
+    /// A device range whose producer and consumer only agree through explicit
+    /// memory ordering cannot rely on cache maintenance, so the guest must not
+    /// cache it in the first place.
+    pub const fn with_uncached(mut self, uncached: bool) -> Self {
+        self.uncached = uncached;
+        self
     }
 
     /// Returns the guest-physical base of the mapping.
@@ -80,6 +95,11 @@ impl DirectMapping {
     /// Returns whether the guest may write the mapped range.
     pub const fn writable(self) -> bool {
         self.writable
+    }
+
+    /// Returns whether the guest must access the range non-cacheably.
+    pub const fn uncached(self) -> bool {
+        self.uncached
     }
 
     /// Returns the stable section name used in fault diagnostics.
@@ -197,7 +217,21 @@ mod tests {
         assert_eq!(mapping.hpa_base(), 0x5000);
         assert_eq!(mapping.size(), 0x2000);
         assert!(mapping.writable());
+        assert!(!mapping.uncached());
         assert_eq!(mapping.label(), "output section");
+    }
+
+    #[test]
+    fn mappings_carry_the_requested_cache_attribute() {
+        let mapping = DirectMapping::new(0x1000, 0x5000, 0x1000, false, "state table")
+            .unwrap()
+            .with_uncached(true);
+        assert!(mapping.uncached());
+        assert!(!mapping.writable());
+        // The attribute only affects the cache policy, never the address range.
+        assert_eq!(mapping.gpa_base(), 0x1000);
+        assert_eq!(mapping.hpa_base(), 0x5000);
+        assert_eq!(mapping.size(), 0x1000);
     }
 
     #[test]

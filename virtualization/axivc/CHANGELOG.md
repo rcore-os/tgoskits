@@ -17,6 +17,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ArceOS full-duplex coverage.
 - Added `IvshmemMessagePort`, an owner-writable/peer-read-only ivshmem
   transport that reuses Message V1 with incarnation-based session validation.
+- Added `IVSHMEM_RING_CAPACITY` (31) and `IVSHMEM_MESSAGE_CHANNEL_SIZE` (8192),
+  `IvshmemMessagePort::attach_lane`, `begin_session_with_epoch`, `Drop`
+  invalidation, and the bounded `write_bytes`/`fill_bytes`/`read_bytes` payload
+  accessors that replace the former slice callbacks.
+- Added `PeerEpochTracker`, `MessageRecordEndpoint`, and `RecordProgress` so every
+  guest adapter shares one epoch tracker and one record-streaming trait.
 
 ### Changed
 
@@ -27,11 +33,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Migrated the ArceOS publisher and subscriber demos to application-owned
   Request/Ack/Data payloads with strict sequence, length, and body validation
   across fragment, ring-capacity, and backpressure boundaries.
+- Upgraded the ivshmem message channel to layout version 2: a 256-byte header
+  plus 31 slots fills two 4 KiB pages with no internal hole, and the lane
+  payload offset moves from 12288 to 8192.
+- Reduced hot-path validation to one session check per send or receive call and
+  removed the unused tail zero-fill from slot publication.
+- Session validation now also compares the published epochs and both ring
+  cursor windows, and reports `SessionLost`/`CursorOutOfRange` instead of an
+  empty-looking ring.
 
 ### Removed
 
 - Removed the fixed 48-byte `IvcProducer`/`IvcConsumer` API and
   `IvcMessageKind` application protocol from the transport crate.
+- Removed `IvshmemPayloadView::with_bytes` and
+  `IvshmemPayloadWriter::with_bytes_mut`, which built `&[u8]`/`&mut [u8]` over
+  memory another virtual machine writes.
 
 ### Compatibility
 
@@ -39,6 +56,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   17152 字节；两个 ring 的偏移为 256、8704，各占 8448 字节。region layout 版本
   从 v2 升级到 v3，与旧 v2 固定 Request/Ack slot 格式不兼容；通信双方在升级或
   回滚时必须使用一致的 region 版本和布局参数，仅版本相同不足以保证兼容。
+- ivshmem message 通道使用 layout 版本 2：256 字节 header + 31 个 slot 恰好占满
+  两个 4 KiB 页，payload 偏移从 12288 改为 8192。版本 1 的对端会被明确拒绝。
 
 ## [0.1.1](https://github.com/rcore-os/tgoskits/compare/axivc-v0.1.0...axivc-v0.1.1) - 2026-09-09
 

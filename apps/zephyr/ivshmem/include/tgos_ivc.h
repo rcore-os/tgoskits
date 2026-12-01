@@ -97,10 +97,11 @@ size_t tgos_ivc_payload_capacity(void);
  * Copy into the local owner-only payload window.
  *
  * The peer may read the payload through tgos_ivc_read_payload(). Per-peer
- * lanes reserve the first 8448 bytes for Message V1 and begin payload at byte
- * 12288. The remaining bytes in each lane are available to that session. The
- * application must use a Message V1 record to publish readiness and carry
- * the corresponding acknowledgement or credit.
+ * lanes reserve the first 8192 bytes for the Message V1 channel, which is one
+ * 256-byte header plus 31 256-byte slots and fills exactly two 4 KiB pages, and
+ * begin payload at byte 8192. The remaining bytes in each lane are available to
+ * that session. The application must use a Message V1 record to publish
+ * readiness and carry the corresponding acknowledgement or credit.
  *
  * @return 0 on success, or a negative errno value.
  */

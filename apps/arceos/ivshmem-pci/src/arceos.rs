@@ -18,19 +18,23 @@ const PCI_COMMAND_OFFSET: usize = 0x04;
 const PCI_STATUS_OFFSET: usize = 0x06;
 const PCI_CLASS_REVISION_OFFSET: usize = 0x08;
 const PCI_BAR0_OFFSET: usize = 0x10;
+const PCI_BAR1_OFFSET: usize = 0x14;
 const PCI_BAR2_OFFSET: usize = 0x18;
 const PCI_CAPABILITY_POINTER_OFFSET: usize = 0x34;
 const PCI_COMMAND_MEMORY_ENABLE: u16 = 1 << 1;
 const PCI_STATUS_CAPABILITY_LIST: u16 = 1 << 4;
 const PCI_CAPABILITY_ID_VENDOR: u8 = 0x09;
+const PCI_CAPABILITY_ID_MSIX: u8 = 0x11;
 const PCI_CAPABILITY_LIST_LIMIT: usize = 64;
 const PCI_CONFIG_SPACE_SIZE: usize = 0x100;
 const PCI_BAR_IO_SPACE: u32 = 1 << 0;
 const PCI_BAR_TYPE_MASK: u32 = 0b110;
 const PCI_BAR_ADDRESS_MASK: u32 = 0xffff_fff0;
 
-/// Event Status bit asserted for the profile's supported MSI-X vector.
-pub const EVENT_VECTOR_0: u32 = 1 << 0;
+/// BAR0 Event Status bit: a peer doorbell reached this endpoint.
+pub const EVENT_STATUS_DOORBELL: u32 = 1 << 0;
+/// BAR0 Event Status bit: the peer's published epoch changed.
+pub const EVENT_STATUS_PEER_EPOCH: u32 = 1 << 1;
 
 const BAR0_SIZE: usize = 0x1000;
 const BAR2_SIZE: usize = 0x1_0000;
@@ -42,38 +46,59 @@ const REGISTER_STATE: usize = 0x10;
 const REGISTER_EVENT_STATUS: usize = 0x14;
 const REGISTER_COMMON_SIZE: usize = 0x18;
 const REGISTER_OUTPUT_SIZE: usize = 0x1c;
+const REGISTER_DOORBELL_SOURCE_BITMAP: usize = 0x40;
+/// Number of `u32` words in the BAR0 doorbell-source bitmap.
+pub const DOORBELL_SOURCE_BITMAP_WORDS: usize = 4;
 const OUTPUT_SECTION_BASE: usize = STATE_TABLE_SIZE;
-const PEER_EPOCH_OFFSET: usize = 0x100;
-const PEER_EPOCH_OFFSET_LARGE: usize = 0x200;
-const PEER_EPOCH_LARGE_PEERS: u32 = 65;
+/// BAR2-relative base of the host-owned per-peer reset/detach epoch table.
+///
+/// The read-only state entries never exceed 100 `u32` words, so one fixed base
+/// can never overlap them and no client needs a peer-count branch.
+const PEER_EPOCH_OFFSET: usize = 0x200;
 const PEER_EPOCH_STRIDE: usize = 8;
 const MAX_PROFILE_PEERS: u32 = IVSHMEM_LANE_MAX_PEERS;
-const LEGACY_MAX_PEERS: u32 = 15;
 const BASELINE_OUTPUT_SIZE: usize = 0x7000;
-const THREE_PEER_OUTPUT_SIZE: usize = 0x5000;
 const BASELINE_MAX_PEERS: u32 = 2;
-const THREE_PEER_MAX_PEERS: u32 = 3;
+/// Smallest peer count a message-lane profile may advertise.
+const MESSAGE_LANE_MIN_PEERS: u32 = 3;
+/// Smallest page-multiple lane stride a message lane may have.
+const MESSAGE_LANE_MIN_STRIDE: usize = 8192;
 const IVSHMEM_VENDOR_DEVICE: u32 = 0x1110_1af4;
-// Revision 1 remains the upstream uio_ivshmem-compatible non-cacheable profile.
-// Revision 2 selects write-back mappings and must use the matching protocol.
-const IVSHMEM_CLASS_REVISION_NC: u32 = 0xff00_0001;
-const IVSHMEM_CLASS_REVISION_WB: u32 = 0xff00_0002;
+// IVC transport revision 3. The BAR2 cache policy is selected by the capability
+// protocol word alone, so one revision serves both policies.
+const IVSHMEM_CLASS_REVISION: u32 = 0xff00_0003;
 const AXVISOR_CAPABILITY_LENGTH: u8 = 36;
-const AXVISOR_CAPABILITY_VERSION: u8 = 1;
+const AXVISOR_CAPABILITY_VERSION: u8 = 2;
 const AXVISOR_CAPABILITY_MAGIC: u32 = 0x5649_5841; // "AXIV"
 const AXVISOR_TRANSPORT_PROTOCOL_NC: u16 = 0x4000;
 const AXVISOR_TRANSPORT_PROTOCOL_WB: u16 = 0x4001;
 const AXVISOR_TRANSPORT_FEATURE_PEER_EPOCH: u32 = 1 << 0;
+const AXVISOR_TRANSPORT_FEATURE_MESSAGE_LANES: u32 = IVSHMEM_PCI_FEATURE_MESSAGE_LANES;
+const AXVISOR_TRANSPORT_FEATURE_DOORBELL_BITMAP: u32 = 1 << 2;
+/// Features every client must observe before admitting the endpoint.
+const AXVISOR_TRANSPORT_REQUIRED_FEATURES: u32 =
+    AXVISOR_TRANSPORT_FEATURE_PEER_EPOCH | AXVISOR_TRANSPORT_FEATURE_DOORBELL_BITMAP;
 const AXVISOR_TRANSPORT_CAPABILITY_BODY_SIZE: usize = 34;
+/// Message control (u16), table offset/BIR, and PBA offset/BIR.
+const MSIX_CAPABILITY_BODY_SIZE: usize = 10;
+/// Lower 11 bits of message control encode `entries - 1`.
+const MSIX_TABLE_SIZE_MASK: u16 = 0x07ff;
+/// One MSI-X table entry is an address, a data word, and a control word.
+const MSIX_TABLE_ENTRY_SIZE: u64 = 16;
+/// Bits 2:0 of an MSI-X offset field select the BAR (BIR).
+const MSIX_BIR_MASK: u32 = 0b111;
+/// BAR1 is the MSI-X table and PBA aperture of this profile.
+const MSIX_BAR: u8 = 1;
 
 /// BAR2 layout advertised by one AxVisor ivshmem link profile.
 ///
 /// The first page is the read-only state table, followed by the optional
 /// common section and one page-aligned output section per peer. Discovery
 /// validates all three sizes against this explicit layout and BAR2 before the
-/// device can expose a section. Legacy profiles use each complete output as one
-/// peer channel; message-lane profiles subdivide each output into one channel
-/// per remote peer.
+/// device can expose a section. A two-peer profile uses each complete output as
+/// one peer channel; a message-lane profile subdivides every output into one
+/// channel per remote peer. Those are the only two admitted shapes, so there is
+/// no single-peer or lane-less three-peer constructor.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IvshmemLayout {
     max_peers: u32,
@@ -84,34 +109,12 @@ pub struct IvshmemLayout {
 }
 
 impl IvshmemLayout {
-    /// Layout used by the single-peer compatibility smoke.
-    pub const fn single_peer() -> Self {
-        Self {
-            max_peers: 1,
-            common_size: 0,
-            output_size: BASELINE_OUTPUT_SIZE,
-            bar2_size: BAR2_SIZE,
-            message_lanes: false,
-        }
-    }
-
     /// Two-peer baseline with 28 KiB output sections.
     pub const fn two_peer() -> Self {
         Self {
             max_peers: BASELINE_MAX_PEERS,
             common_size: 0,
             output_size: BASELINE_OUTPUT_SIZE,
-            bar2_size: BAR2_SIZE,
-            message_lanes: false,
-        }
-    }
-
-    /// Three-peer suite profile with 20 KiB output sections.
-    pub const fn three_peer() -> Self {
-        Self {
-            max_peers: THREE_PEER_MAX_PEERS,
-            common_size: 0,
-            output_size: THREE_PEER_OUTPUT_SIZE,
             bar2_size: BAR2_SIZE,
             message_lanes: false,
         }
@@ -162,7 +165,7 @@ impl IvshmemLayout {
             || output_size == 0
             || !common_size.is_multiple_of(STATE_TABLE_SIZE)
             || !output_size.is_multiple_of(STATE_TABLE_SIZE)
-            || message_lanes && (max_peers < THREE_PEER_MAX_PEERS || common_size != 0)
+            || message_lanes && (max_peers < MESSAGE_LANE_MIN_PEERS || common_size != 0)
         {
             return Err(IvshmemError::InvalidGeometry {
                 common_size: common_size as u32,
@@ -250,7 +253,8 @@ impl IvshmemLayout {
         Ok(self)
     }
 
-    fn lane_layout(self) -> Result<IvshmemLaneLayout, IvshmemError> {
+    /// Returns the validated per-peer lane geometry of a message-lane profile.
+    pub(crate) fn lane_layout(self) -> Result<IvshmemLaneLayout, IvshmemError> {
         if !self.message_lanes {
             return Err(IvshmemError::InvalidLaneLayout);
         }
@@ -359,17 +363,15 @@ impl IvshmemDevice {
         let device = function.ok_or(IvshmemError::EndpointNotFound)?;
         let function_offset = usize::from(device) * PCI_FUNCTION_STRIDE;
         let class_revision = ecam.read_u32(function_offset + PCI_CLASS_REVISION_OFFSET)?;
-        if class_revision != IVSHMEM_CLASS_REVISION_NC
-            && class_revision != IVSHMEM_CLASS_REVISION_WB
-        {
+        if class_revision != IVSHMEM_CLASS_REVISION {
             return Err(IvshmemError::ProfileMismatch {
-                expected: IVSHMEM_CLASS_REVISION_NC,
+                expected: IVSHMEM_CLASS_REVISION,
                 actual: class_revision,
             });
         }
         let capability = read_axvisor_transport_capability(&ecam, function_offset)?
             .ok_or(IvshmemError::CapabilityMismatch)?;
-        let bar2_policy = transport_policy(class_revision, capability.protocol)?;
+        let bar2_policy = transport_policy(capability.protocol)?;
         if !transport_profile_valid(bar2_policy, &capability) {
             return Err(IvshmemError::InvalidGeometry {
                 common_size: capability.common_size,
@@ -396,9 +398,14 @@ impl IvshmemDevice {
 
         let (bar0_bus_address, bar0_size) =
             probe_memory_bar_size(&ecam, function_offset, PCI_BAR0_OFFSET, 0)?;
+        let (_, probed_bar1_size) =
+            probe_memory_bar_size(&ecam, function_offset, PCI_BAR1_OFFSET, 1)?;
         let (bar2_bus_address, probed_bar2_size) =
             probe_memory_bar_size(&ecam, function_offset, PCI_BAR2_OFFSET, 2)?;
         expect_bar_size(0, BAR0_SIZE as u64, bar0_size)?;
+        let msix = read_msix_capability(&ecam, function_offset)?
+            .ok_or(IvshmemError::CapabilityMismatch)?;
+        validate_msix_extents(msix, probed_bar1_size)?;
         let bar2_size = usize::try_from(probed_bar2_size)
             .map_err(|_| IvshmemError::InvalidMemoryBar { bar: 2 })?;
         let layout = match expected {
@@ -511,10 +518,9 @@ impl IvshmemDevice {
     /// Observes one host-owned reset/detach epoch with acquire ordering.
     ///
     /// The epoch is in the read-only state page at the validated capability
-    /// base plus `peer_id * 8`. Epoch capability version 1 uses `0x100` through
-    /// 64 peers and `0x200` for profiles with 65 through 100 peers. A caller
-    /// must retain the previous nonzero value and discard stale Message V1
-    /// headers or queued data when it changes.
+    /// base `0x200` plus `peer_id * 8`; the base is peer-count independent.
+    /// A caller must retain the previous nonzero value and discard stale
+    /// Message V1 headers or queued data when it changes.
     pub fn peer_epoch(&self, peer: u32) -> Result<u64, IvshmemError> {
         self.layout.check_peer(peer)?;
         let peer_offset = (peer as usize).checked_mul(self.peer_epoch_stride).ok_or(
@@ -565,6 +571,9 @@ impl IvshmemDevice {
     }
 
     /// Returns the raw BAR0 Event Status bitmap without clearing it.
+    ///
+    /// [`EVENT_STATUS_DOORBELL`] reports a peer data doorbell and
+    /// [`EVENT_STATUS_PEER_EPOCH`] reports a peer epoch change.
     pub fn event_status(&self) -> Result<u32, IvshmemError> {
         self.registers.read_u32(REGISTER_EVENT_STATUS)
     }
@@ -585,6 +594,44 @@ impl IvshmemDevice {
             self.acknowledge_events(pending)?;
         }
         Ok(pending)
+    }
+
+    /// Reads the BAR0 doorbell-source bitmap without clearing it.
+    ///
+    /// Bit `source % 32` of word `source / 32` is set when peer `source`
+    /// delivered a doorbell to this endpoint. The result lets an adapter
+    /// attribute wakeups to peers instead of treating one shared vector as an
+    /// anonymous hint. Peer ids of `128` and above cannot be represented and
+    /// are never reported by this register.
+    pub fn doorbell_sources(&self) -> Result<[u32; DOORBELL_SOURCE_BITMAP_WORDS], IvshmemError> {
+        let mut sources = [0; DOORBELL_SOURCE_BITMAP_WORDS];
+        for (index, word) in sources.iter_mut().enumerate() {
+            *word = self
+                .registers
+                .read_u32(REGISTER_DOORBELL_SOURCE_BITMAP + index * size_of::<u32>())?;
+        }
+        Ok(sources)
+    }
+
+    /// Clears the doorbell sources selected in `sources` with write-one-to-clear.
+    ///
+    /// Only bits set here are retired, so a source that rings again between the
+    /// read and this write keeps its new bit set for the next poll. Sources
+    /// already cleared are not rewritten.
+    pub fn acknowledge_doorbell_sources(
+        &self,
+        sources: [u32; DOORBELL_SOURCE_BITMAP_WORDS],
+    ) -> Result<(), IvshmemError> {
+        for (index, word) in sources.iter().copied().enumerate() {
+            if word == 0 {
+                continue;
+            }
+            self.registers.write_u32(
+                REGISTER_DOORBELL_SOURCE_BITMAP + index * size_of::<u32>(),
+                word,
+            )?;
+        }
+        Ok(())
     }
 
     /// Returns this peer's writable BAR2 output section.
@@ -810,6 +857,8 @@ pub enum IvshmemError {
     TransportMismatch { class_revision: u32, protocol: u16 },
     /// The function lacks a valid AxVisor 0x09 transport capability.
     CapabilityMismatch,
+    /// The function lacks a usable MSI-X table or PBA inside BAR1.
+    MsixMismatch,
     /// A BAR is not an assigned memory32 BAR.
     InvalidMemoryBar { bar: u8 },
     /// A BAR is not naturally aligned for the requested size.
@@ -860,12 +909,16 @@ impl fmt::Display for IvshmemError {
                 protocol,
             } => write!(
                 formatter,
-                "ivshmem class/revision {class_revision:#010x} and protocol {protocol:#06x} do \
-                 not form the NC (revision 1/0x4000) or WB (revision 2/0x4001) pair"
+                "ivshmem class/revision {class_revision:#010x} and transport protocol \
+                 {protocol:#06x} do not form the NC (0x4000) or WB (0x4001) profile"
             ),
             Self::CapabilityMismatch => formatter.write_str(
-                "ivshmem AxVisor transport capability is missing or invalid; expected the NC \
-                 revision 1/0x4000 or WB revision 2/0x4001 profile",
+                "ivshmem AxVisor transport capability is missing or invalid; expected class \
+                 0xff0000 revision 3 with 0x09 capability version 2, protocol 0x4000/0x4001, \
+                 PEER_EPOCH and DOORBELL_BITMAP features, epoch base 0x200 and stride 8",
+            ),
+            Self::MsixMismatch => formatter.write_str(
+                "ivshmem MSI-X table and PBA must both live inside BAR1 and must not overlap",
             ),
             Self::InvalidMemoryBar { bar } => {
                 write!(formatter, "PCI BAR{bar} is not an assigned memory32 BAR")
@@ -1078,33 +1131,60 @@ struct AxvisorTransportCapability {
     message_lanes: bool,
 }
 
-fn transport_policy(class_revision: u32, protocol: u16) -> Result<Bar2Policy, IvshmemError> {
-    match (class_revision, protocol) {
-        (IVSHMEM_CLASS_REVISION_NC, AXVISOR_TRANSPORT_PROTOCOL_NC) => {
-            Ok(Bar2Policy::NormalNonCacheable)
-        }
-        (IVSHMEM_CLASS_REVISION_WB, AXVISOR_TRANSPORT_PROTOCOL_WB) => {
-            Ok(Bar2Policy::NormalWriteBackInnerShareable)
-        }
-        _ => Err(IvshmemError::TransportMismatch {
-            class_revision,
+/// Maps the advertised transport protocol to the BAR2 cache policy.
+///
+/// The PCI revision no longer participates: revision 3 is the only admitted
+/// revision, and the capability protocol word alone selects non-cacheable
+/// (`0x4000`) or write-back (`0x4001`) shared memory.
+fn transport_policy(protocol: u16) -> Result<Bar2Policy, IvshmemError> {
+    match protocol {
+        AXVISOR_TRANSPORT_PROTOCOL_NC => Ok(Bar2Policy::NormalNonCacheable),
+        AXVISOR_TRANSPORT_PROTOCOL_WB => Ok(Bar2Policy::NormalWriteBackInnerShareable),
+        protocol => Err(IvshmemError::TransportMismatch {
+            class_revision: IVSHMEM_CLASS_REVISION,
             protocol,
         }),
     }
 }
 
+/// Applies the shared admission rule for the two supported link shapes.
 fn transport_profile_valid(policy: Bar2Policy, capability: &AxvisorTransportCapability) -> bool {
     if capability.message_lanes {
-        return matches!(capability.max_peers, 3..=MAX_PROFILE_PEERS)
-            && capability.common_size == 0;
+        return message_lane_geometry_valid(
+            capability.max_peers,
+            capability.common_size,
+            capability.output_size,
+        );
     }
 
     match policy {
-        Bar2Policy::NormalNonCacheable => (1..=LEGACY_MAX_PEERS).contains(&capability.max_peers),
+        Bar2Policy::NormalNonCacheable => capability.max_peers == BASELINE_MAX_PEERS,
         Bar2Policy::NormalWriteBackInnerShareable => {
             capability.max_peers == BASELINE_MAX_PEERS && capability.common_size == 0
         }
     }
+}
+
+/// Returns whether a message-lane capability can describe every peer lane.
+///
+/// A lane reserves the whole message channel plus its payload window, so the
+/// advertised output must hold one full 8 KiB stride for every remote peer.
+fn message_lane_geometry_valid(max_peers: u32, common_size: u32, output_size: u32) -> bool {
+    let Some(remote_peers) = max_peers
+        .checked_sub(1)
+        .filter(|_| (MESSAGE_LANE_MIN_PEERS..=MAX_PROFILE_PEERS).contains(&max_peers))
+    else {
+        return false;
+    };
+    let Some(required) = usize::try_from(remote_peers)
+        .ok()
+        .and_then(|remote_peers| remote_peers.checked_mul(MESSAGE_LANE_MIN_STRIDE))
+    else {
+        return false;
+    };
+
+    common_size == 0
+        && usize::try_from(output_size).is_ok_and(|output_size| required <= output_size)
 }
 
 fn peer_epoch_layout_valid(max_peers: u32, epoch_offset: usize, epoch_stride: usize) -> bool {
@@ -1113,11 +1193,6 @@ fn peer_epoch_layout_valid(max_peers: u32, epoch_offset: usize, epoch_stride: us
         .and_then(|max_peers| max_peers.checked_mul(size_of::<u32>()))
     else {
         return false;
-    };
-    let expected_offset = if max_peers < PEER_EPOCH_LARGE_PEERS {
-        PEER_EPOCH_OFFSET
-    } else {
-        PEER_EPOCH_OFFSET_LARGE
     };
     let Some(last_peer_offset) = max_peers
         .checked_sub(1)
@@ -1133,7 +1208,7 @@ fn peer_epoch_layout_valid(max_peers: u32, epoch_offset: usize, epoch_stride: us
         return false;
     };
 
-    epoch_offset == expected_offset
+    epoch_offset == PEER_EPOCH_OFFSET
         && epoch_stride == PEER_EPOCH_STRIDE
         && epoch_offset.is_multiple_of(size_of::<u64>())
         && state_bytes <= epoch_offset
@@ -1178,12 +1253,13 @@ fn read_axvisor_transport_capability(
             let common_size = ecam.read_u32(body + 22)?;
             let output_size = ecam.read_u32(body + 26)?;
             let max_peers = ecam.read_u32(body + 30)?;
-            let message_lanes = features & IVSHMEM_PCI_FEATURE_MESSAGE_LANES != 0;
+            let message_lanes = features & AXVISOR_TRANSPORT_FEATURE_MESSAGE_LANES != 0;
             let valid = length == AXVISOR_CAPABILITY_LENGTH
                 && version == AXVISOR_CAPABILITY_VERSION
                 && magic == AXVISOR_CAPABILITY_MAGIC
                 && protocol_padding == 0
-                && features & AXVISOR_TRANSPORT_FEATURE_PEER_EPOCH != 0
+                && features & AXVISOR_TRANSPORT_REQUIRED_FEATURES
+                    == AXVISOR_TRANSPORT_REQUIRED_FEATURES
                 && common_size.is_multiple_of(STATE_TABLE_SIZE as u32)
                 && output_size != 0
                 && output_size.is_multiple_of(STATE_TABLE_SIZE as u32)
@@ -1195,14 +1271,7 @@ fn read_axvisor_transport_capability(
                         peer_epoch_layout_valid(max_peers, epoch_offset, epoch_stride)
                     })
                 && (!message_lanes
-                    || (max_peers >= THREE_PEER_MAX_PEERS
-                        && common_size == 0
-                        && usize::try_from(output_size)
-                            .ok()
-                            .and_then(|output_size| {
-                                IvshmemLaneLayout::new(max_peers, output_size).ok()
-                            })
-                            .is_some()));
+                    || message_lane_geometry_valid(max_peers, common_size, output_size));
             return Ok(valid.then_some(AxvisorTransportCapability {
                 protocol,
                 max_peers,
@@ -1219,6 +1288,97 @@ fn read_axvisor_transport_capability(
         offset = next;
     }
     Ok(None)
+}
+
+/// MSI-X capability fields this adapter validates before enabling decode.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct MsixCapability {
+    entries: u16,
+    table: u32,
+    pba: u32,
+}
+
+/// Walks the capability list for the MSI-X capability (`0x11`).
+///
+/// A device without an MSI-X capability is reported as absent. A capability
+/// whose fields do not fit config space is rejected instead of being silently
+/// ignored, because an accepted capability is what authorizes vector setup.
+fn read_msix_capability(
+    ecam: &Mapping,
+    function_offset: usize,
+) -> Result<Option<MsixCapability>, IvshmemError> {
+    let status = ecam.read_u16(function_offset + PCI_STATUS_OFFSET)?;
+    if status & PCI_STATUS_CAPABILITY_LIST == 0 {
+        return Ok(None);
+    }
+    let mut offset =
+        usize::from(ecam.read_u8(function_offset + PCI_CAPABILITY_POINTER_OFFSET)? & !0b11);
+    for _ in 0..PCI_CAPABILITY_LIST_LIMIT {
+        let header_end = offset.checked_add(2).ok_or(IvshmemError::MsixMismatch)?;
+        if offset == 0 || header_end > PCI_CONFIG_SPACE_SIZE {
+            return Ok(None);
+        }
+        let id = ecam.read_u8(function_offset + offset)?;
+        let next = usize::from(ecam.read_u8(function_offset + offset + 1)? & !0b11);
+        if id == PCI_CAPABILITY_ID_MSIX {
+            // Message control (u16), table offset/BIR, then PBA offset/BIR.
+            let body_end = header_end
+                .checked_add(MSIX_CAPABILITY_BODY_SIZE)
+                .ok_or(IvshmemError::MsixMismatch)?;
+            if body_end > PCI_CONFIG_SPACE_SIZE {
+                return Ok(None);
+            }
+            let control = ecam.read_u16(function_offset + header_end)?;
+            let table = ecam.read_u32(function_offset + header_end + 2)?;
+            let pba = ecam.read_u32(function_offset + header_end + 6)?;
+            return Ok(Some(MsixCapability {
+                entries: (control & MSIX_TABLE_SIZE_MASK).wrapping_add(1),
+                table,
+                pba,
+            }));
+        }
+        if next == offset || (next != 0 && next < offset + 2) {
+            return Ok(None);
+        }
+        offset = next;
+    }
+    Ok(None)
+}
+
+/// Verifies the MSI-X table and PBA lie in BAR1 and do not overlap.
+///
+/// This mirrors the machine-level driver rule: the table and its pending-bit
+/// array are the same function's BAR1 subranges, so a capability that points
+/// them at another BAR, past the end of the aperture, or at each other is
+/// rejected before the guest configures a vector.
+fn validate_msix_extents(msix: MsixCapability, bar1_size: u64) -> Result<(), IvshmemError> {
+    if msix.entries == 0 {
+        return Err(IvshmemError::MsixMismatch);
+    }
+    let entries = u64::from(msix.entries);
+    let table_len = entries
+        .checked_mul(MSIX_TABLE_ENTRY_SIZE)
+        .ok_or(IvshmemError::MsixMismatch)?;
+    let pba_len = entries.div_ceil(u64::from(u8::BITS)).max(1);
+    let table = msix_field_range(msix.table, table_len, bar1_size)?;
+    let pba = msix_field_range(msix.pba, pba_len, bar1_size)?;
+    if table.start < pba.end && pba.start < table.end {
+        return Err(IvshmemError::MsixMismatch);
+    }
+    Ok(())
+}
+
+/// Resolves one MSI-X offset/BIR field into a BAR1-relative range.
+fn msix_field_range(field: u32, len: u64, bar1_size: u64) -> Result<Range<u64>, IvshmemError> {
+    if field & MSIX_BIR_MASK != u32::from(MSIX_BAR) {
+        return Err(IvshmemError::MsixMismatch);
+    }
+    let start = u64::from(field & !MSIX_BIR_MASK);
+    let end = start.checked_add(len).ok_or(IvshmemError::MsixMismatch)?;
+    if end > bar1_size {
+        return Err(IvshmemError::MsixMismatch);
+    }
+    Ok(start..end)
 }
 
 fn configured_pci_host() -> Result<PciHost, IvshmemError> {

@@ -5,15 +5,15 @@ use ax_std::{
     time::{Duration, Instant},
 };
 use axivc::{
-    IVC_DEFAULT_FALLBACK_POLL_ROUNDS, IVC_RING_CAPACITY, IVSHMEM_LANE_MAX_PEERS,
-    IVSHMEM_LANE_PAYLOAD_OFFSET, IvcMessageError, IvcMessageReceiver, IvcMessageSender,
-    IvshmemFeatures, IvshmemMessageError, IvshmemMessagePort, IvshmemPayloadError,
-    IvshmemPayloadSession, IvshmemPayloadView, IvshmemSessionState,
+    IVC_DEFAULT_FALLBACK_POLL_ROUNDS, IVSHMEM_LANE_MAX_PEERS, IVSHMEM_LANE_PAYLOAD_OFFSET,
+    IvcMessageError, IvcMessageReceiver, IvcMessageSender, IvshmemFeatures, IvshmemMessageError,
+    IvshmemMessagePort, IvshmemPayloadError, IvshmemPayloadSession, IvshmemPayloadView,
+    IvshmemSessionState, PeerEpochTracker,
 };
 use thiserror::Error;
 
 use crate::{
-    EVENT_VECTOR_0, IvshmemDevice, IvshmemError, IvshmemLayout,
+    EVENT_STATUS_DOORBELL, EVENT_STATUS_PEER_EPOCH, IvshmemDevice, IvshmemError, IvshmemLayout,
     record::{MessageRecordEndpoint, RecordProgress},
 };
 
@@ -26,6 +26,8 @@ const HANDSHAKE_POLL_DELAY: Duration = Duration::from_millis(1);
 const RECORD_POLL_DELAY: Duration = Duration::from_millis(1);
 const SHARED_POLL_BUDGET: usize = IVC_DEFAULT_FALLBACK_POLL_ROUNDS;
 const _: () = assert!(SHARED_POLL_BUDGET >= IVC_MAX_TIMEOUT_MS as usize);
+/// Event Status bits that can wake a session: peer data and peer epoch.
+const WAKE_EVENTS: u32 = EVENT_STATUS_DOORBELL | EVENT_STATUS_PEER_EPOCH;
 
 /// Maximum payload carried by one unified IVC message.
 pub const IVC_MAX_RECORD_BYTES: usize = 48;
@@ -73,61 +75,43 @@ impl IvcPeerRole {
     }
 }
 
-/// Ownership state of one logical peer lane.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SessionState {
-    Unused,
-    Active,
-    Published,
-    Closed,
-}
-
-/// Releases one logical peer lane without invalidating shared state.
+/// Exclusive ownership of one logical peer lane.
 ///
-/// A published session becomes permanently closed when its owner drops. The
-/// shared channel remains readable so the peer can consume the last published
-/// ACK; a later device generation is detected through the host reset epoch.
+/// The lane belongs to exactly one writable Message V1 session at a time
+/// because this guest is the sole writer of that output section. `Drop` frees
+/// the lane, and its owner releases the lane only after dropping the endpoints
+/// derived from the port and withdrawing the published generation, so a later
+/// open publishes the next incarnation instead of inheriting the old session.
 struct SessionLease<'a> {
-    state: &'a Cell<SessionState>,
+    in_use: &'a Cell<bool>,
 }
 
 impl<'a> SessionLease<'a> {
-    fn acquire(state: &'a Cell<SessionState>) -> Result<Self, IvcDeviceError> {
-        match state.get() {
-            SessionState::Unused => {
-                state.set(SessionState::Active);
-                Ok(Self { state })
-            }
-            SessionState::Active | SessionState::Published => {
-                Err(IvcDeviceError::SessionAlreadyOpen)
-            }
-            SessionState::Closed => Err(IvcDeviceError::SessionClosed),
+    fn acquire(in_use: &'a Cell<bool>) -> Result<Self, IvcDeviceError> {
+        if in_use.replace(true) {
+            return Err(IvcDeviceError::SessionAlreadyOpen);
         }
-    }
-
-    fn mark_published(&self) {
-        self.state.set(SessionState::Published);
-    }
-
-    fn mark_reusable(&self) {
-        self.state.set(SessionState::Unused);
+        Ok(Self { in_use })
     }
 }
 
 impl Drop for SessionLease<'_> {
     fn drop(&mut self) {
-        self.state.set(match self.state.get() {
-            SessionState::Unused => SessionState::Unused,
-            SessionState::Active => SessionState::Unused,
-            SessionState::Published | SessionState::Closed => SessionState::Closed,
-        });
+        self.in_use.set(false);
     }
 }
 
-/// Message V1 port plus the device-session ownership lease.
+/// Message V1 port plus the device lane lease that owns its output section.
+///
+/// The port is the only writer of its lane and the lease frees that lane again,
+/// so a session ends in one order: the owner drops the sender and receiver
+/// derived from the port, [`Self::release`] withdraws the published generation
+/// and wakes the peer, and dropping `_lease` lets the lane start the next
+/// session. The `_lease` field is held for that release only.
 struct IvcPortSession<'a> {
     port: IvshmemMessagePort<'a>,
     _lease: SessionLease<'a>,
+    released: bool,
 }
 
 impl<'a> IvcPortSession<'a> {
@@ -135,6 +119,7 @@ impl<'a> IvcPortSession<'a> {
         Self {
             port,
             _lease: lease,
+            released: false,
         }
     }
 
@@ -145,13 +130,35 @@ impl<'a> IvcPortSession<'a> {
     fn port_mut(&mut self) -> &mut IvshmemMessagePort<'a> {
         &mut self.port
     }
+
+    /// Withdraws the generation this session published and wakes the peer.
+    ///
+    /// Callers drop the Message V1 endpoints derived from the port first. Only a
+    /// generation this port owns is withdrawn, because the lane lease admits one
+    /// session per lane. The doorbell wakes the peer, which then re-reads the
+    /// withdrawn header; it is a hint, so a failing doorbell is reported to the
+    /// caller and never keeps the lane.
+    fn release(&mut self, device: &IvcDevice, peer_id: u16) -> Result<(), IvshmemError> {
+        if self.released {
+            return Ok(());
+        }
+        self.released = true;
+        // SAFETY: both callers drop every endpoint derived from this port before
+        // releasing, and this session owns the sole local protocol handle.
+        unsafe { self.port.invalidate_session() };
+        device.ring_peer(peer_id)
+    }
 }
 
 /// Observes the host-owned peer epoch while tolerating a peer that has not
 /// attached yet.
+///
+/// The comparison rule is the shared [`PeerEpochTracker`]: the first nonzero
+/// value becomes the accepted epoch, and any later different value latches the
+/// session as lost.
 #[derive(Clone, Copy, Default)]
 struct PeerEpoch {
-    baseline: Option<u64>,
+    tracker: Option<PeerEpochTracker>,
 }
 
 impl PeerEpoch {
@@ -164,22 +171,25 @@ impl PeerEpoch {
         if observed == 0 {
             return Ok(());
         }
-        match self.baseline {
-            Some(expected) if observed != expected => {
-                Err(IvcDeviceError::PeerEpochChanged { expected, observed })
-            }
-            Some(_) => Ok(()),
-            None => {
-                self.baseline = Some(observed);
-                Ok(())
-            }
+        let Some(tracker) = self.tracker.as_mut() else {
+            self.tracker = Some(PeerEpochTracker::new(observed));
+            return Ok(());
+        };
+        if tracker.observe(observed) {
+            return Ok(());
         }
+        Err(IvcDeviceError::PeerEpochChanged {
+            expected: tracker.initial(),
+            observed,
+        })
     }
 
     fn is_current(&self, device: &IvcDevice, peer_id: u16) -> Result<bool, IvcDeviceError> {
         let observed = device.peer_epoch(peer_id)?;
-        Ok(match self.baseline {
-            Some(expected) => observed == 0 || observed == expected,
+        // `PeerEpochTracker` is `Copy`, so a probe never latches loss here; the
+        // next `observe` call reports the change through its own path.
+        Ok(match self.tracker {
+            Some(mut tracker) => observed == 0 || tracker.observe(observed),
             None => true,
         })
     }
@@ -187,15 +197,17 @@ impl PeerEpoch {
 
 /// Configured ArceOS IVC device.
 ///
-/// Each remote logical peer has an independent ownership cell. Multiple
-/// immutable borrows of this device may create sessions for different peers,
-/// while a second session for the same peer is rejected. `Cell` deliberately
-/// keeps the device local to one execution context; this does not make IVC
-/// handles shareable across threads.
+/// Each remote logical peer has an independent lane lease. Multiple immutable
+/// borrows of this device may create sessions for different peers, while a
+/// second session for the same peer is rejected. A lane is released whenever its
+/// session ends - explicitly, on a handshake timeout, or by dropping the session
+/// handle - so the next open publishes the following incarnation and the peer
+/// reopens its own session. `Cell` deliberately keeps the device local to one
+/// execution context; this does not make IVC handles shareable across threads.
 pub struct IvcDevice {
     device: IvshmemDevice,
     role: IvcPeerRole,
-    lanes: [Cell<SessionState>; MAX_PROFILE_PEERS],
+    lanes: [Cell<bool>; MAX_PROFILE_PEERS],
 }
 
 impl IvcDevice {
@@ -226,7 +238,7 @@ impl IvcDevice {
         Self {
             device,
             role,
-            lanes: core::array::from_fn(|_| Cell::new(SessionState::Unused)),
+            lanes: core::array::from_fn(|_| Cell::new(false)),
         }
     }
 
@@ -328,25 +340,29 @@ impl IvcDevice {
         } else {
             IvshmemFeatures::NONE
         };
+        let lane_layout = self
+            .device
+            .uses_message_lanes()
+            .then(|| self.device.layout().lane_layout())
+            .transpose()?;
         // SAFETY: `IvcDevice` owns the BAR2 mapping. The lease selects exactly
         // one target lane, the local view is writable and exclusively owned by
         // this guest, and the target view is consumed read-only. Lane ranges
-        // are disjoint and both views stay alive for `'a`.
-        let mut port = if requested_features.is_empty() {
-            // SAFETY: same mapping and ownership contract as the feature-aware
-            // attach below; this path requests no optional capability.
-            unsafe {
-                IvshmemMessagePort::attach(
+        // are disjoint and both views stay alive for `'a`. `attach_lane`
+        // re-checks both views against the profile's lane stride so a whole
+        // owner output can never be attached as one lane channel.
+        let mut port = match lane_layout {
+            Some(layout) => unsafe {
+                IvshmemMessagePort::attach_lane(
                     local_output.as_ptr(),
                     local_output.len(),
                     peer_output.as_const_ptr(),
                     peer_output.len(),
+                    layout,
+                    requested_features,
                 )
-            }
-        } else {
-            // SAFETY: only multi-peer lane outputs with a nonempty payload
-            // window request the descriptor extension.
-            unsafe {
+            },
+            None => unsafe {
                 IvshmemMessagePort::attach_with_features(
                     local_output.as_ptr(),
                     local_output.len(),
@@ -354,12 +370,15 @@ impl IvcDevice {
                     peer_output.len(),
                     requested_features,
                 )
-            }
+            },
         }?;
+        // The header epoch is the host-owned generation of this guest's own
+        // slot, so a peer that observes a rebuilt slot rejects this session
+        // even when the incarnation counter restarted.
+        let local_epoch = self.device.peer_epoch(local_peer_id)?;
         // SAFETY: the attach contract above established exclusive local output
         // ownership for this target lane and no endpoint exists for the lane.
-        let local_incarnation = unsafe { port.begin_session() }?;
-        lease.mark_published();
+        let local_incarnation = unsafe { port.begin_session_with_epoch(local_epoch) }?;
         Ok(IvcPendingEndpoint {
             device: self,
             peer_id,
@@ -495,6 +514,12 @@ impl<'a> IvcPendingEndpoint<'a> {
 
     /// Polls the handshake, device events, and peer wakeups until both sides
     /// share a ready session or `timeout` expires.
+    ///
+    /// The call consumes the pending handshake. When `timeout` expires, the
+    /// incarnation this side published is withdrawn and the lane is released, so
+    /// a caller that retries after [`IvcDeviceError::SessionTimeout`] can open
+    /// the same peer again instead of finding the lane closed for the rest of the
+    /// device generation.
     pub fn wait_ready(mut self, timeout: Duration) -> Result<IvcEndpoint<'a>, IvcDeviceError> {
         let started = Instant::now();
         loop {
@@ -524,11 +549,12 @@ impl<'a> IvcPendingEndpoint<'a> {
                 let endpoints = match session.port_mut().try_connect() {
                     Ok(endpoints) => endpoints,
                     Err(error) => {
-                        // SAFETY: no Message V1 endpoint was created, and this
-                        // pending session still owns the sole local port.
-                        unsafe { session.port_mut().invalidate_session() };
-                        session._lease.mark_reusable();
-                        let _ = self.device.ring_peer(self.peer_id);
+                        // A failed connect created no Message V1 endpoint, so
+                        // the pending session can withdraw the generation it
+                        // published and release the lane before the connect
+                        // failure reaches the caller.
+                        let _ = session.release(self.device, self.peer_id);
+                        drop(session);
                         return Err(error.into());
                     }
                 };
@@ -554,9 +580,12 @@ impl<'a> IvcPendingEndpoint<'a> {
                     self.device.ring_peer(self.peer_id)?;
                     self.previous_state = Some(state);
                 }
-                self.observed_event |= self.device.take_events(EVENT_VECTOR_0)? != 0;
+                self.observed_event |= self.device.take_events(WAKE_EVENTS)? != 0;
                 Ok(None)
             }
+            // The backing was rebuilt or corrupted outside this session, so
+            // this pending handshake can never complete.
+            IvshmemSessionState::SessionLost { .. } => Err(IvcDeviceError::SessionLost),
             state => Err(IvcDeviceError::UnexpectedSessionState { state }),
         }
     }
@@ -565,12 +594,9 @@ impl<'a> IvcPendingEndpoint<'a> {
         let Some(mut session) = self.session.take() else {
             return Ok(());
         };
-        // SAFETY: a pending session has not created any Message V1 endpoint,
-        // and `close_session` consumes its sole local protocol handle.
-        unsafe { session.port_mut().invalidate_session() };
-        session._lease.mark_reusable();
-        self.device.ring_peer(self.peer_id)?;
-        Ok(())
+        let released = session.release(self.device, self.peer_id);
+        drop(session);
+        released.map_err(IvcDeviceError::from)
     }
 
     fn port_mut(&mut self) -> Result<&mut IvshmemMessagePort<'a>, IvcDeviceError> {
@@ -581,11 +607,30 @@ impl<'a> IvcPendingEndpoint<'a> {
     }
 }
 
+impl Drop for IvcPendingEndpoint<'_> {
+    /// Releases the lane of a handshake that ends without connecting.
+    ///
+    /// A timeout, a lost session, or an abandoned session handle all reach this
+    /// point: the pending handshake owns no Message V1 endpoint, so it only
+    /// withdraws the incarnation it published, wakes the peer, and lets the
+    /// lease free the lane. The next open on this lane therefore publishes the
+    /// following incarnation instead of finding the lane closed for the rest of
+    /// the device generation. A failing doorbell cannot be reported from `Drop`
+    /// and does not keep the lane, because the peer re-reads the withdrawn
+    /// header on its own poll.
+    fn drop(&mut self) {
+        if let Some(mut session) = self.session.take() {
+            let _ = session.release(self.device, self.peer_id);
+        }
+    }
+}
+
 /// Connected logical Message V1 endpoint.
 ///
-/// Fields drop in declaration order: local sender and receiver endpoints are
-/// released before the session lease. The lease closes the device slot without
-/// invalidating the shared channel, allowing the peer to consume the last ACK.
+/// Dropping this endpoint ends its session like [`Self::close_session`] does:
+/// the sender and receiver are released first, then the port withdraws the
+/// generation it published and the lane becomes reopenable. The shared channel
+/// stays readable for the peer, which keeps any published ACK.
 pub struct IvcEndpoint<'a> {
     sender: Option<IvcMessageSender<'a>>,
     receiver: Option<IvcMessageReceiver<'a>>,
@@ -635,7 +680,7 @@ impl<'a> IvcEndpoint<'a> {
         // callers check their own lane ring and epoch before waiting again, so
         // one session acknowledging the vector cannot consume another lane's
         // progress.
-        Ok(self.device.take_events(EVENT_VECTOR_0)? != 0)
+        Ok(self.device.take_events(WAKE_EVENTS)? != 0)
     }
 
     fn ensure_session_current(&mut self) -> Result<(), IvcDeviceError> {
@@ -748,12 +793,27 @@ impl<'a> IvcEndpoint<'a> {
     fn close_session(mut self) -> Result<(), IvcDeviceError> {
         self.sender = None;
         self.receiver = None;
-        // SAFETY: both Message V1 endpoints derived from this port were dropped
-        // above, and the session owns the sole local protocol handle. No safe
-        // borrow of this endpoint remains because `close_session` consumes it.
-        unsafe { self.session.port_mut().invalidate_session() };
-        self.session._lease.mark_reusable();
-        self.wake_peer()
+        // The endpoints above are gone, so this is the withdrawal point. The
+        // lane itself is freed when `self` drops at the end of this call.
+        self.session
+            .release(self.device, self.peer_id)
+            .map_err(IvcDeviceError::from)
+    }
+}
+
+impl Drop for IvcEndpoint<'_> {
+    /// Ends the session of an endpoint handle that is dropped without closing.
+    ///
+    /// The order matches [`Self::close_session`]: the local sender and receiver
+    /// leave first, then the port withdraws the generation it published and the
+    /// peer is woken, and only then does the lease free the lane. A caller that
+    /// never closes its handle therefore cannot leave the lane unusable for the
+    /// rest of the device generation, and a failing doorbell stays unreported
+    /// because `Drop` has no caller to report it to.
+    fn drop(&mut self) {
+        self.sender = None;
+        self.receiver = None;
+        let _ = self.session.release(self.device, self.peer_id);
     }
 }
 
@@ -833,13 +893,11 @@ impl MessageRecordEndpoint for IvcEndpoint<'_> {
     }
 
     fn outbound_drained(&mut self) -> Result<bool, Self::Error> {
-        if self
-            .sender
-            .as_ref()
-            .ok_or(IvcDeviceError::SessionReset)?
-            .available_slots()
-            == IVC_RING_CAPACITY
-        {
+        let sender = self.sender.as_ref().ok_or(IvcDeviceError::SessionReset)?;
+        // Compare against this transport's own ring capacity: an ivshmem lane
+        // holds one slot fewer than the hypercall ring, so a fixed constant
+        // would never report a fully drained outbound ring there.
+        if sender.available_slots() == sender.capacity() {
             // Recovered credit is the delivery linearization point. A peer may
             // stop immediately after its final read, so this evidence outranks
             // a later epoch change.
@@ -1124,45 +1182,43 @@ pub fn ivc_recv(
 /// Publishes one descriptor-backed payload through the session's local lane.
 ///
 /// The operation waits for sender credit before reserving the payload, fills
-/// the checked local shared window through `fill`, commits the descriptor, and
+/// the checked local shared window from `input`, commits the descriptor, and
 /// rings the peer doorbell. It returns after the descriptor is published; it
 /// does not wait for the peer acknowledgement in the same call. The next write
 /// observes credit again before publishing.
 ///
 /// `timeout_ms == 0` performs one nonblocking attempt. Positive values are
 /// bounded by [`IVC_MAX_TIMEOUT_MS`] and include handshake and credit polling,
-/// but not work performed by `fill` after a writer is reserved.
+/// but not the payload copy itself.
 ///
-/// # Safety
-///
-/// The peer and host must be trusted to preserve the ivshmem ownership and
-/// session protocol. The caller must ensure that:
-///
-/// - No other local access aliases the shared payload range while `fill` runs
-///   or until sender credit is recovered.
-/// - The peer does not write this guest's owner payload window during the
-///   write sequence.
-/// - `fill` initializes every byte that the receiver may read and does not
-///   retain the slice, a derived reference, or a raw pointer after it returns.
-/// - A reset, detach, malicious peer, or external writer cannot occur while
-///   Rust references derived from the shared mapping are live.
-///
-/// Callers that require volatile or direct access can derive a raw pointer from
-/// the callback slice, but that pointer may only be used before `fill` returns.
+/// The copy runs through `IvshmemPayloadWriter::write_bytes`, so this entry
+/// point never builds a Rust reference over memory the peer may read: the
+/// bytes are written with volatile stores inside the descriptor this writer
+/// reserved.
 ///
 /// If `commit` succeeds but the doorbell or post-commit session validation
 /// fails, the descriptor is already visible to a polling peer while this
 /// function reports the error.
-pub unsafe fn ivc_write_shared(
+pub fn ivc_write_shared(
     session: &mut IvcSession<'_>,
     offset: u32,
     len: u32,
     timeout_ms: i32,
-    fill: impl for<'bytes> FnOnce(&'bytes mut [u8]),
+    input: &[u8],
 ) -> Result<(), IvcError> {
     if len == 0 {
         return Err(IvcError::InvalidArgument {
             argument: "shared payload length must be nonzero",
+        });
+    }
+    let Ok(expected) = usize::try_from(len) else {
+        return Err(IvcError::InvalidArgument {
+            argument: "shared payload length overflows usize",
+        });
+    };
+    if input.len() != expected {
+        return Err(IvcError::InvalidArgument {
+            argument: "shared payload length does not match the provided bytes",
         });
     }
     let deadline = OperationDeadline::new(timeout_ms)?;
@@ -1197,13 +1253,10 @@ pub unsafe fn ivc_write_shared(
     let commit = match session.endpoint_mut() {
         Ok(endpoint) => match endpoint.ensure_session_current() {
             Ok(()) => match payload.publish_payload(endpoint.session.port_mut(), offset, len) {
-                // SAFETY: this module's public caller contract requires
-                // exclusive access to the local shared bytes and forbids the
-                // closure from retaining a reference or pointer.
-                Ok(mut writer) => {
-                    unsafe { writer.with_bytes_mut(fill) };
-                    writer.commit().map_err(map_payload_error)
-                }
+                Ok(mut writer) => match writer.write_bytes(0, input) {
+                    Ok(()) => writer.commit().map_err(map_payload_error),
+                    Err(error) => Err(map_payload_error(error)),
+                },
                 Err(error) => Err(map_payload_error(error)),
             },
             Err(error) => Err(map_device_error(error)),
@@ -1220,40 +1273,23 @@ pub unsafe fn ivc_write_shared(
 /// Receives one descriptor-backed payload and consumes it before release.
 ///
 /// The peer payload window is polled until one descriptor is available. The
-/// checked read-only window is passed to `consume`; only after it returns does
+/// checked read-only window is copied into `output`; only after the copy does
 /// the function acknowledge the descriptor and ring the peer doorbell.
 ///
 /// `timeout_ms == 0` performs one nonblocking attempt. Positive values are
 /// bounded by [`IVC_MAX_TIMEOUT_MS`] and use a fixed poll budget in addition to
-/// the deadline. Work performed by `consume` is not included in the timeout.
+/// the deadline. The copy itself is not included in the timeout.
 ///
-/// # Safety
-///
-/// The peer and host must be trusted to preserve the ivshmem ownership and
-/// session protocol. The caller must ensure that:
-///
-/// - The sender initialized every byte covered by the descriptor before
-///   publishing it.
-/// - The peer does not rewrite the payload window until the release and
-///   doorbell are complete.
-/// - No other local access aliases the peer payload range while `consume` runs.
-/// - `consume` does not retain the slice, a derived reference, or a raw pointer
-///   after it returns.
-/// - A reset, detach, malicious peer, or external writer cannot occur while
-///   Rust references derived from the shared mapping are live.
-///
-/// Callers that require volatile or direct access can derive a raw pointer from
-/// the callback slice, but that pointer may only be used before `consume`
-/// returns.
-///
-/// `consume` is invoked before the acknowledgement. If acknowledgement fails,
-/// the function reports that error after `consume` has already observed the
-/// bytes and may have completed caller side effects.
-pub unsafe fn ivc_read_shared<R>(
+/// An `output` smaller than the published descriptor returns
+/// [`IvcError::BufferTooSmall`] without acknowledging it, so the caller can
+/// retry with a larger buffer. The copy runs through
+/// `IvshmemPayloadView::read_bytes`, so this entry point never builds a Rust
+/// reference over memory the peer may still rewrite.
+pub fn ivc_read_shared(
     session: &mut IvcSession<'_>,
+    output: &mut [u8],
     timeout_ms: i32,
-    consume: impl for<'bytes> FnOnce(&'bytes [u8]) -> R,
-) -> Result<R, IvcError> {
+) -> Result<usize, IvcError> {
     let deadline = OperationDeadline::new(timeout_ms)?;
     session.ensure_ready(deadline)?;
 
@@ -1282,10 +1318,16 @@ pub unsafe fn ivc_read_shared<R>(
         shared_wait(session, deadline)?;
     };
 
-    // SAFETY: `shared_poll` validated the descriptor and live session. The
-    // public caller contract requires an initialized, unmodified peer window
-    // and forbids retaining a reference or pointer derived from this slice.
-    let consumed = unsafe { view.with_bytes(consume) };
+    let len = view.len();
+    if len > output.len() {
+        return Err(IvcError::BufferTooSmall {
+            required: len,
+            available: output.len(),
+        });
+    }
+    if let Err(error) = view.read_bytes(0, &mut output[..len]) {
+        return Err(session.record_error(map_payload_error(error)));
+    }
 
     let released = match session.endpoint_mut() {
         Ok(endpoint) => match endpoint.ensure_session_current() {
@@ -1302,14 +1344,16 @@ pub unsafe fn ivc_read_shared<R>(
     }
 
     shared_notify(session)?;
-    Ok(consumed)
+    Ok(len)
 }
 
 /// Closes and consumes one unified IVC session.
 ///
 /// Safe Rust makes a null or reused handle unrepresentable. The consumed
 /// endpoint invalidates the shared session and releases the device slot for a
-/// later open. A doorbell failure is reported after the handle is consumed.
+/// later open: the peer observes a changed incarnation and must reopen its own
+/// session. A doorbell failure is reported after the handle is consumed and does
+/// not keep the lane, because the peer re-reads the withdrawn header.
 pub fn ivc_close(session: IvcSession<'_>) -> Result<(), IvcError> {
     session.close()
 }
@@ -1469,13 +1513,21 @@ pub enum IvcDeviceError {
     /// The selected logical lane already has an endpoint.
     #[error("the selected ivshmem peer lane is already open")]
     SessionAlreadyOpen,
-    /// A previous endpoint on this lane closed without invalidating its
-    /// peer-readable session, so this lane cannot start another session.
+    /// The selected lane cannot start another session.
+    ///
+    /// Kept part of the public error surface for existing consumers. A lane that
+    /// ended its session is no longer reported this way: dropping or closing the
+    /// endpoint withdraws its generation and releases the lane, so the next open
+    /// publishes the following incarnation.
     #[error("the selected ivshmem peer lane is closed")]
     SessionClosed,
     /// The shared Message V1 incarnation no longer belongs to this endpoint.
     #[error("the configured ivshmem endpoint session was reset")]
     SessionReset,
+    /// The peer epoch changed or the shared ring cursors left the single
+    /// capacity window, so this session generation is unrecoverable.
+    #[error("the configured ivshmem endpoint session was lost")]
+    SessionLost,
     /// The peer did not join before the session timeout.
     #[error("peer did not join the ivshmem Message V1 session")]
     SessionTimeout,
@@ -1576,6 +1628,7 @@ fn is_session_reset(error: &IvcDeviceError) -> bool {
         error,
         IvcDeviceError::SessionClosed
             | IvcDeviceError::SessionReset
+            | IvcDeviceError::SessionLost
             | IvcDeviceError::PeerEpochChanged { .. }
             | IvcDeviceError::Message(
                 IvcMessageError::SessionLost | IvcMessageError::CursorOutOfRange { .. }

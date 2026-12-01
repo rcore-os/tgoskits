@@ -25,27 +25,30 @@ use axvmconfig::VirtualDeviceRequest;
 use crate::{ConfiguredDeviceError, ConfiguredModelRegistration, DeviceInstantiationContext};
 
 const MODEL: &str = "ivshmem-pci";
-const HOST_KEY: &str = "aarch64-ecam";
 /// Legacy QEMU ivshmem VID:DID retained as an explicit compatibility alias.
 /// Drivers must additionally verify the AxVisor class, revision, and 0x09
 /// transport capability before binding.
 const IVSHMEM_VENDOR_ID: u16 = 0x1af4;
 const IVSHMEM_DEVICE_ID: u16 = 0x1110;
 const IVSHMEM_CLASS: PciClass = PciClass::new(0xff, 0x00, 0x00);
-/// The fixed upstream `uio_ivshmem` module requires revision 1 and does not
-/// inspect the AXIV capability. Write-back therefore pairs revision 2 with its
-/// distinct protocol so the old probe fails before touching BAR2.
-const IVSHMEM_REVISION_NC: u8 = 1;
-const IVSHMEM_REVISION_WB: u8 = 2;
+/// The single AxVisor ivshmem transport revision.
+///
+/// One revision covers both cache policies: the capability `protocol` field
+/// selects non-cacheable (`0x4000`) or write-back (`0x4001`), so a driver never
+/// has to branch on the revision. The fixed upstream `uio_ivshmem` module
+/// requires revision 1 and fails the probe before touching BAR2.
+const IVSHMEM_REVISION: u8 = 3;
 const AXVISOR_TRANSPORT_CAPABILITY_ID: u8 = 0x09;
 const AXVISOR_TRANSPORT_CAPABILITY_LENGTH: u8 = 36;
-const AXVISOR_TRANSPORT_CAPABILITY_VERSION: u8 = 1;
+const AXVISOR_TRANSPORT_CAPABILITY_VERSION: u8 = 2;
 const AXVISOR_TRANSPORT_CAPABILITY_MAGIC: u32 = 0x5649_5841; // "AXIV"
 const AXVISOR_TRANSPORT_PROTOCOL_NC: u16 = 0x4000;
 const AXVISOR_TRANSPORT_PROTOCOL_WB: u16 = 0x4001;
 const AXVISOR_TRANSPORT_FEATURE_PEER_EPOCH: u32 = 1 << 0;
 /// Wire bit documented by `axivc::IVSHMEM_PCI_FEATURE_MESSAGE_LANES`.
 const AXVISOR_TRANSPORT_FEATURE_MESSAGE_LANES: u32 = 1 << 1;
+/// The endpoint publishes the 128-bit BAR0 doorbell-source bitmap.
+const AXVISOR_TRANSPORT_FEATURE_DOORBELL_BITMAP: u32 = 1 << 2;
 const AXVISOR_TRANSPORT_CAPABILITY_BODY_SIZE: usize = 34;
 /// BAR0 is the ivshmem register page. BAR1 carries the MSI-X table/PBA
 /// window, and BAR2 is the prefetchable shared memory of one link.
@@ -59,29 +62,11 @@ const MSIX_MESSAGE_CONTROL_OFFSET: u8 = 2;
 const REGISTER_ACCESS_WIDTH_DETAIL: &str =
     "ivshmem BAR0 registers only accept aligned 32-bit accesses";
 
-fn host_key() -> PciHostKey {
-    // This module is architecture-neutral while the provider is AArch64-only.
-    // A mismatch fails during typed graph declaration rather than silently
-    // attaching the endpoint to another host.
-    PciHostKey::new(HOST_KEY).expect("static AArch64 PCI host key is valid")
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Bar2Transport {
-    revision: u8,
-    protocol: u16,
-}
-
-const fn bar2_transport(profile: LinkProfile) -> Bar2Transport {
+/// Returns the capability protocol value of the profile's cache policy.
+const fn transport_protocol(profile: LinkProfile) -> u16 {
     match profile.bar2_cache_policy() {
-        Bar2CachePolicy::NonCacheable => Bar2Transport {
-            revision: IVSHMEM_REVISION_NC,
-            protocol: AXVISOR_TRANSPORT_PROTOCOL_NC,
-        },
-        Bar2CachePolicy::WriteBack => Bar2Transport {
-            revision: IVSHMEM_REVISION_WB,
-            protocol: AXVISOR_TRANSPORT_PROTOCOL_WB,
-        },
+        Bar2CachePolicy::NonCacheable => AXVISOR_TRANSPORT_PROTOCOL_NC,
+        Bar2CachePolicy::WriteBack => AXVISOR_TRANSPORT_PROTOCOL_WB,
     }
 }
 
@@ -97,8 +82,9 @@ fn axvisor_transport_capability(
     let epoch_stride = u32::try_from(epoch_stride).map_err(|_| invalid("epoch stride"))?;
     let common_size = u32::try_from(profile.common_size()).map_err(|_| invalid("common size"))?;
     let output_size = u32::try_from(profile.output_size()).map_err(|_| invalid("output size"))?;
-    let protocol = bar2_transport(profile).protocol;
+    let protocol = transport_protocol(profile);
     let features = AXVISOR_TRANSPORT_FEATURE_PEER_EPOCH
+        | AXVISOR_TRANSPORT_FEATURE_DOORBELL_BITMAP
         | if profile.message_lanes() {
             AXVISOR_TRANSPORT_FEATURE_MESSAGE_LANES
         } else {
@@ -217,6 +203,16 @@ fn create_device_node(
             model: request.model.clone(),
             detail: error.to_string(),
         })?;
+    // The endpoint must attach to whatever PCI root this architecture builds
+    // for the VM; a missing default means the VM has no PCI host at all, which
+    // is a configuration error rather than a silent fallback.
+    let pci_host = context.default_pci_host_key().cloned().ok_or_else(|| {
+        ConfiguredDeviceError::Instantiation {
+            device: request.id.clone(),
+            model: request.model.clone(),
+            detail: "ivshmem-pci requires a configured PCI host for this architecture".into(),
+        }
+    })?;
     let registry =
         context
             .ivshmem_registry()
@@ -263,6 +259,7 @@ fn create_device_node(
             reservation,
             message_controller,
             its,
+            pci_host,
         }),
     )
     .with_dependency(message_controller_node))
@@ -272,12 +269,13 @@ struct IvshmemPciModel {
     reservation: PeerReservation,
     message_controller: InterruptControllerId,
     its: ItsId,
+    /// Architecture-selected default PCI root bus of this VM.
+    pci_host: PciHostKey,
 }
 
 impl DeviceModel for IvshmemPciModel {
     fn requirements(&self) -> DeviceManagerResult<DeviceRequirements> {
         let profile = self.reservation.link().profile();
-        let transport = bar2_transport(profile);
         let register_bar =
             PciMemoryBar::new(PciBarIndex::new(REGISTER_BAR_INDEX)?, REGISTER_PAGE_SIZE)?;
         let msix_bar = PciMemoryBar::new(PciBarIndex::new(MSIX_BAR_INDEX)?, MSIX_BAR_SIZE)?;
@@ -287,9 +285,9 @@ impl DeviceModel for IvshmemPciModel {
         )?
         .prefetchable();
         let function = PciFunctionRequirement::new(
-            host_key(),
+            self.pci_host.clone(),
             PciEndpointIdentity::new(IVSHMEM_VENDOR_ID, IVSHMEM_DEVICE_ID, IVSHMEM_CLASS)
-                .with_revision(transport.revision),
+                .with_revision(IVSHMEM_REVISION),
         )
         .with_bar(register_bar)?
         .with_bar(msix_bar)?
@@ -395,20 +393,43 @@ struct IvshmemPciFunction {
 
 /// Transactional owner of one endpoint's directly mapped BAR2 plan.
 ///
-/// `transition` orders complete plan replacements and final revocation. The
-/// stage-2 port is a leaf service for this lock: it performs page-table work
-/// and never calls back into the endpoint, binding lifecycle, or root. Holding
-/// the transition gate across that call therefore cannot form a callback cycle
-/// or retain a blocking host lock.
+/// A BAR2 direct mapping is only meaningful while the guest has memory-space
+/// decoding enabled: firmware enumerates BARs with decoding off and sets
+/// `Command.MemorySpace` afterwards, and a guest may clear that bit again to
+/// quiesce the device. The manager therefore records the last derived plan
+/// together with the gate state and reconciles the guest stage-2 only when both
+/// agree.
+///
+/// `transition` orders complete plan replacements, gate transitions and final
+/// revocation. The stage-2 port is a leaf service for this lock: it performs
+/// page-table work and never calls back into the endpoint, binding lifecycle,
+/// or root. Holding the transition gate across that call therefore cannot form
+/// a callback cycle or retain a blocking host lock.
 struct DirectPlanManager {
     owner: DeviceNodeId,
     stage2_remap: Arc<dyn Stage2Remap>,
     online: Arc<AtomicBool>,
     transition: RawSpinLock<()>,
-    current: RawSpinLock<Option<IvshmemDirectPlan>>,
-    latest_revision: RawSpinLock<Option<PciBarRevision>>,
+    state: RawSpinLock<DirectPlanState>,
+}
+
+/// Recorded BAR2 plan of one endpoint.
+///
+/// `plan` always describes the currently assigned BAR2 GPA, whether or not it
+/// is installed, so the VM address-space build can reserve the range before the
+/// guest enables decoding.
+struct DirectPlanState {
+    plan: Option<IvshmemDirectPlan>,
+    /// Whether `plan` is currently installed in the guest stage-2.
+    installed: bool,
+    /// Newest accepted BAR relocation; older callbacks are ignored.
+    latest_revision: Option<PciBarRevision>,
+    /// Newest accepted command snapshot; older callbacks are ignored.
+    latest_command_revision: Option<PciCommandRevision>,
+    /// Guest `Command.MemorySpace` decode gate.
+    memory_space_enabled: bool,
     /// BAR2 GPA restored by a PCI lifecycle reset.
-    bound_gpa: RawSpinLock<Option<u64>>,
+    bound_gpa: Option<u64>,
 }
 
 impl DirectPlanManager {
@@ -422,108 +443,229 @@ impl DirectPlanManager {
             stage2_remap,
             online,
             transition: RawSpinLock::new(()),
-            current: RawSpinLock::new(None),
-            latest_revision: RawSpinLock::new(None),
-            bound_gpa: RawSpinLock::new(None),
+            state: RawSpinLock::new(DirectPlanState {
+                plan: None,
+                installed: false,
+                latest_revision: None,
+                latest_command_revision: None,
+                memory_space_enabled: false,
+                bound_gpa: None,
+            }),
         }
     }
 
-    /// Installs the bind-time plan and remembers its power-on BAR2 GPA.
+    /// Records the bind-time plan and its power-on BAR2 GPA.
+    ///
+    /// Firmware has not enabled memory-space decoding yet at bind time, so the
+    /// plan is usually recorded without touching stage-2. It is still reported
+    /// through [`Self::mappings`] so the VM address-space build reserves the
+    /// BAR2 GPA range before the first guest access.
     fn bind(&self, new_plan: IvshmemDirectPlan) -> DeviceResult {
         let bound_gpa = new_plan.bar2_gpa();
         let _transition = self.transition.lock_irqsave();
-        self.commit_locked(new_plan)?;
-        *self.latest_revision.lock_irqsave() = Some(PciBarRevision::initial());
-        *self.bound_gpa.lock_irqsave() = Some(bound_gpa);
+        self.ensure_online()?;
+        self.reconcile(Some(new_plan))?;
+        let mut state = self.state.lock_irqsave();
+        state.latest_revision = Some(PciBarRevision::initial());
+        state.bound_gpa = Some(bound_gpa);
         Ok(())
     }
 
-    /// Commits one plan and only then publishes it as the current plan.
-    ///
-    /// A stage-2 failure leaves both the current plan and its revocation range
-    /// untouched, so a later transition still revokes the last successfully
-    /// committed GPA range.
-    fn replace(&self, new_plan: IvshmemDirectPlan) -> DeviceResult {
-        let _transition = self.transition.lock_irqsave();
-        self.commit_locked(new_plan)
-    }
-
+    /// Records one accepted BAR2 relocation, ignoring stale callbacks.
     fn replace_ordered(
         &self,
         revision: PciBarRevision,
         new_plan: IvshmemDirectPlan,
     ) -> DeviceResult {
         let _transition = self.transition.lock_irqsave();
+        self.ensure_online()?;
         if self
-            .latest_revision
+            .state
             .lock_irqsave()
+            .latest_revision
             .is_some_and(|latest| revision <= latest)
         {
             return Ok(());
         }
-        self.commit_locked(new_plan)?;
-        *self.latest_revision.lock_irqsave() = Some(revision);
+        self.reconcile(Some(new_plan))?;
+        self.state.lock_irqsave().latest_revision = Some(revision);
         Ok(())
     }
 
-    fn commit_locked(&self, new_plan: IvshmemDirectPlan) -> DeviceResult {
-        if !self.online.load(Ordering::Acquire) {
-            return Err(DeviceError::InvalidState {
-                operation: "commit ivshmem direct mappings",
-                detail: "ivshmem endpoint is stopped".into(),
-            });
-        }
-        let (needs_update, revoke) = {
-            let current = self.current.lock_irqsave();
-            match current.as_ref() {
-                Some(plan) if plan.bar2_gpa() == new_plan.bar2_gpa() => (false, Vec::new()),
-                Some(plan) => (true, std::vec![plan.revocation_range()]),
-                None => (true, Vec::new()),
-            }
+    /// Restores the power-on BAR2 plan after a PCI lifecycle reset.
+    ///
+    /// The root restored its power-on config too, so the command snapshot that
+    /// comes with the reset decides the gate: a power-on `Command` keeps
+    /// decoding disabled until the guest enables it again. The BAR revision
+    /// keeps advancing across the reset, so the plan is replaced
+    /// unconditionally just like the root's own BAR route.
+    fn reset(&self, new_plan: IvshmemDirectPlan, command: PciCommandState) -> DeviceResult {
+        let _transition = self.transition.lock_irqsave();
+        self.ensure_online()?;
+        let previous_gate = {
+            let mut state = self.state.lock_irqsave();
+            let previous = state.memory_space_enabled;
+            state.memory_space_enabled = command.memory_space_enable();
+            previous
         };
-        if needs_update {
-            self.stage2_remap
-                .update(&self.owner, &revoke, new_plan.mappings())
-                .map_err(|error| DeviceError::Backend {
-                    operation: "commit ivshmem direct mappings",
-                    detail: error.to_string(),
-                })?;
+        if let Err(error) = self.reconcile(Some(new_plan)) {
+            self.state.lock_irqsave().memory_space_enabled = previous_gate;
+            return Err(error);
         }
-        *self.current.lock_irqsave() = Some(new_plan);
+        self.state.lock_irqsave().latest_command_revision = Some(command.revision());
         Ok(())
     }
 
-    /// Closes the endpoint and revokes its committed BAR2 mapping.
+    /// Applies one command snapshot to the memory-space gate.
+    fn command_changed(
+        &self,
+        memory_space_enabled: bool,
+        revision: PciCommandRevision,
+    ) -> DeviceResult {
+        let _transition = self.transition.lock_irqsave();
+        self.ensure_online()?;
+        let previous_gate = {
+            let mut state = self.state.lock_irqsave();
+            if state
+                .latest_command_revision
+                .is_some_and(|latest| revision <= latest)
+            {
+                return Ok(());
+            }
+            let previous = state.memory_space_enabled;
+            state.memory_space_enabled = memory_space_enabled;
+            previous
+        };
+        match self.reconcile(None) {
+            Ok(()) => {
+                self.state.lock_irqsave().latest_command_revision = Some(revision);
+                Ok(())
+            }
+            Err(error) => {
+                // A rejected stage-2 update must not leave the gate claiming a
+                // state the guest stage-2 does not implement.
+                self.state.lock_irqsave().memory_space_enabled = previous_gate;
+                Err(error)
+            }
+        }
+    }
+
+    /// Reconciles the guest stage-2 with the recorded plan and gate.
+    ///
+    /// Runs with `transition` held. `next_plan` replaces the recorded plan; the
+    /// ranges of the previously installed plan are revoked in the same update,
+    /// so a relocation never exposes a window with no mapping.
+    fn reconcile(&self, next_plan: Option<IvshmemDirectPlan>) -> DeviceResult {
+        let (revoke, commit, installed) = {
+            let state = self.state.lock_irqsave();
+            let effective = next_plan.as_ref().or(state.plan.as_ref());
+            let desired = state.memory_space_enabled && effective.is_some();
+            let replacing = state.installed
+                && next_plan.as_ref().is_some_and(|next| {
+                    state
+                        .plan
+                        .as_ref()
+                        .is_none_or(|current| current.bar2_gpa() != next.bar2_gpa())
+                });
+            let revoke = if state.installed && (!desired || replacing) {
+                state
+                    .plan
+                    .as_ref()
+                    .map(|plan| std::vec![plan.revocation_range()])
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let commit = if desired && (!state.installed || replacing) {
+                effective
+                    .map(|plan| plan.mappings().to_vec())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            (revoke, commit, desired)
+        };
+        if revoke.is_empty() && commit.is_empty() {
+            let mut state = self.state.lock_irqsave();
+            if let Some(plan) = next_plan {
+                state.plan = Some(plan);
+            }
+            state.installed = installed;
+            return Ok(());
+        }
+        self.ensure_online()?;
+        self.stage2_remap
+            .update(&self.owner, &revoke, &commit)
+            .map_err(|error| DeviceError::Backend {
+                operation: "commit ivshmem direct mappings",
+                detail: error.to_string(),
+            })?;
+        let mut state = self.state.lock_irqsave();
+        if let Some(plan) = next_plan {
+            state.plan = Some(plan);
+        }
+        state.installed = installed;
+        Ok(())
+    }
+
+    /// Closes the endpoint and revokes its installed BAR2 mapping.
     ///
     /// The online gate and plan transition share this lock, so no replacement
     /// can commit after stop has closed the endpoint. A failed stage-2 revoke
-    /// keeps the old plan recorded for lifecycle teardown to retry.
+    /// keeps the plan recorded for lifecycle teardown to retry.
     fn close(&self) -> DeviceResult {
         let _transition = self.transition.lock_irqsave();
-        self.online.store(false, Ordering::Release);
+        // Closing is final: the gate stays shut so no later callback can
+        // reinstall the mapping.
         let revoke = {
-            let current = self.current.lock_irqsave();
-            current
-                .as_ref()
-                .map(|plan| std::vec![plan.revocation_range()])
-                .unwrap_or_default()
+            let mut state = self.state.lock_irqsave();
+            state.memory_space_enabled = false;
+            if state.installed {
+                state
+                    .plan
+                    .as_ref()
+                    .map(|plan| std::vec![plan.revocation_range()])
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
         };
-        if revoke.is_empty() {
-            return Ok(());
+        if !revoke.is_empty() {
+            self.stage2_remap
+                .update(&self.owner, &revoke, &[])
+                .map_err(|error| DeviceError::Backend {
+                    operation: "revoke ivshmem direct mappings",
+                    detail: error.to_string(),
+                })?;
         }
-        self.stage2_remap
-            .update(&self.owner, &revoke, &[])
-            .map_err(|error| DeviceError::Backend {
-                operation: "revoke ivshmem direct mappings",
-                detail: error.to_string(),
-            })?;
-        *self.current.lock_irqsave() = None;
+        {
+            let mut state = self.state.lock_irqsave();
+            state.installed = false;
+            state.plan = None;
+        }
+        self.online.store(false, Ordering::Release);
         Ok(())
     }
 
+    fn ensure_online(&self) -> DeviceResult {
+        if self.online.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        Err(DeviceError::InvalidState {
+            operation: "commit ivshmem direct mappings",
+            detail: "ivshmem endpoint is stopped".into(),
+        })
+    }
+
+    /// Returns the mappings of the currently assigned BAR2 plan.
+    ///
+    /// The plan is reported even while the memory-space gate is closed, so the
+    /// VM address-space build reserves the BAR2 GPA range before the guest can
+    /// reach it.
     fn mappings(&self) -> std::vec::Vec<DirectMapping> {
-        self.current
+        self.state
             .lock_irqsave()
+            .plan
             .as_ref()
             .map(|plan| plan.mappings().to_vec())
             .unwrap_or_default()
@@ -531,14 +673,15 @@ impl DirectPlanManager {
 
     #[cfg(test)]
     fn bar2_gpa(&self) -> Option<u64> {
-        self.current
+        self.state
             .lock_irqsave()
+            .plan
             .as_ref()
             .map(IvshmemDirectPlan::bar2_gpa)
     }
 
     fn bound_gpa(&self) -> Option<u64> {
-        *self.bound_gpa.lock_irqsave()
+        self.state.lock_irqsave().bound_gpa
     }
 }
 
@@ -620,23 +763,42 @@ impl MsixDoorbellSink {
             })
     }
 
-    fn raise_event(&self, operation: &'static str) -> Result<(), IvshmemError> {
+    /// Records one doorbell for `source` and injects the planned message.
+    ///
+    /// The endpoint keeps the shared pending bit and the sender's own bitmap
+    /// bit, so a guest can tell which peer rang it instead of scanning the
+    /// state page.
+    fn record_doorbell(&self, source: PeerId) -> Result<(), IvshmemError> {
         if !self.online.load(Ordering::Acquire) {
             return Ok(());
         }
-        self.lock_registers(operation)?.record_event();
+        self.lock_registers("record doorbell event")?
+            .record_doorbell(source);
+        self.lock_msix("queue ivshmem MSI-X event")?.set_pending(0);
+        self.redeliver_pending()
+    }
+
+    /// Records one peer lifecycle epoch change and injects the planned message.
+    fn record_epoch_change(&self) -> Result<(), IvshmemError> {
+        if !self.online.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.lock_registers("record peer epoch event")?
+            .record_epoch_change();
         self.lock_msix("queue ivshmem MSI-X event")?.set_pending(0);
         self.redeliver_pending()
     }
 }
 
 impl IvshmemEventSink for MsixDoorbellSink {
-    fn deliver(&self, _event: DoorbellEvent) -> Result<(), IvshmemError> {
-        self.raise_event("record doorbell event")
+    fn deliver(&self, event: DoorbellEvent) -> Result<(), IvshmemError> {
+        // The source identity comes from the writing endpoint's attachment, so
+        // a guest cannot forge the bitmap bit.
+        self.record_doorbell(event.source())
     }
 
     fn peer_epoch_changed(&self, _peer: PeerId, _epoch: u64) -> Result<(), IvshmemError> {
-        self.raise_event("record peer epoch event")
+        self.record_epoch_change()
     }
 }
 
@@ -763,6 +925,7 @@ impl IvshmemPciFunction {
             bar2_gpa,
             backing,
             self.attachment.peer_id(),
+            self.attachment.link().profile().bar2_cache_policy(),
         )
         .map_err(|error| DeviceError::InvalidState {
             operation: "derive ivshmem direct-mapping plan",
@@ -770,9 +933,14 @@ impl IvshmemPciFunction {
         })
     }
 
-    /// Submits one BAR2 plan through the transactional plan owner.
-    fn replace_direct_plan(&self, new_plan: IvshmemDirectPlan) -> DeviceResult {
-        self.direct_plans.replace(new_plan)
+    /// Submits one BAR2 plan through the transactional plan owner after a PCI
+    /// lifecycle reset restored the power-on BAR route.
+    fn restore_direct_plan(
+        &self,
+        new_plan: IvshmemDirectPlan,
+        command: PciCommandState,
+    ) -> DeviceResult {
+        self.direct_plans.reset(new_plan, command)
     }
 }
 
@@ -841,6 +1009,24 @@ impl Device for IvshmemPciFunction {
 impl PciFunction for IvshmemPciFunction {
     fn supported_config_effects(&self) -> &[PciConfigEffectId] {
         &SUPPORTED_CONFIG_EFFECTS
+    }
+
+    /// Tracks the guest `Command.MemorySpace` gate of the BAR2 direct mapping.
+    ///
+    /// Real PCI firmware enumerates BARs with decoding disabled and only then
+    /// sets `Command.MemorySpace`, so the bind-time plan is usually recorded
+    /// without a stage-2 mapping. Enabling the bit installs the current plan;
+    /// clearing it revokes the mapping while keeping `bound_gpa` so a later
+    /// re-enable can restore it. A snapshot older than the newest accepted one
+    /// is ignored, because callbacks run outside the root lock.
+    fn command_changed(
+        &self,
+        command: PciCommandState,
+        _context: &mut dyn PciEndpointContext,
+    ) -> DeviceResult {
+        self.ensure_online("apply ivshmem PCI command state")?;
+        self.direct_plans
+            .command_changed(command.memory_space_enable(), command.revision())
     }
 
     fn notify_bar_assignment(&self, bars: &[BarAssignment]) -> DeviceResult {
@@ -941,6 +1127,14 @@ impl PciFunction for IvshmemPciFunction {
                     .map(u64::from)
             }
             SHARED_MEMORY_BAR_INDEX => {
+                // The reserved tail belongs to the power-of-two BAR but not to
+                // the allocated sections: it reads as zero, matching the write
+                // path that ignores it without touching the backing.
+                if self.attachment.link().layout().classify(access.offset())
+                    == Bar2Section::Reserved
+                {
+                    return Ok(0);
+                }
                 let backing = self.attachment.link().backing().map_err(bar_access_error)?;
                 backing
                     .read(access.offset(), access.width().size())
@@ -1051,13 +1245,15 @@ impl PciFunction for IvshmemPciFunction {
         }
     }
 
-    fn reset(&self, _command: PciCommandState) -> DeviceResult {
+    fn reset(&self, command: PciCommandState) -> DeviceResult {
         // Endpoint reset clears the local registers, the MSI-X capability
         // state, zeroes this peer's state-table entry, and publishes a new
         // lifecycle epoch before notifying surviving peers. The rest of the
         // shared backing stays intact for the other peers. The root has already
         // restored its power-on BAR route, so the endpoint atomically restores
-        // the matching bind-time direct mapping before admissions reopen.
+        // the matching bind-time plan; the power-on `Command` decides whether
+        // that plan is mapped immediately or waits for the guest to enable
+        // memory-space decoding again.
         self.ensure_online("reset ivshmem endpoint")?;
         let result = self
             .reset_endpoint_state("reset ivshmem endpoint")
@@ -1069,7 +1265,7 @@ impl PciFunction for IvshmemPciFunction {
                         operation: "reset ivshmem direct mappings",
                         detail: "the endpoint has no bind-time BAR2 assignment".into(),
                     })?;
-                self.replace_direct_plan(self.derive_plan(bound_gpa)?)
+                self.restore_direct_plan(self.derive_plan(bound_gpa)?, command)
             });
         if result.is_err() {
             self.online.store(false, Ordering::Release);
@@ -1108,6 +1304,30 @@ mod tests {
     use axvmconfig::VirtualDeviceRequest;
 
     use super::*;
+
+    /// PCI root key of the test host.
+    ///
+    /// The adapter only uses the key the instantiation context selected, so the
+    /// tests build their own root under this name instead of depending on an
+    /// architecture-specific key.
+    const TEST_HOST_KEY: &str = "test-ecam";
+
+    fn test_host_key() -> PciHostKey {
+        PciHostKey::new(TEST_HOST_KEY).expect("static test PCI host key is valid")
+    }
+
+    impl DirectPlanManager {
+        /// Test harness: opens the guest memory-space gate and reconciles.
+        ///
+        /// Only the PCI runtime can mint the root-owned command revision that
+        /// [`DirectPlanManager::command_changed`] orders against, so a
+        /// plan-manager unit test drives the gate directly.
+        fn open_memory_space_for_test(&self) {
+            let _transition = self.transition.lock_irqsave();
+            self.state.lock_irqsave().memory_space_enabled = true;
+            self.reconcile(None).unwrap();
+        }
+    }
 
     /// Page-aligned heap allocator for adapter tests: the returned HPA is
     /// the virtual address, which pure derivation paths never dereference.
@@ -1316,6 +1536,7 @@ mod tests {
     fn test_context(registry: &Arc<IvshmemLinkRegistry>) -> DeviceInstantiationContext {
         DeviceInstantiationContext::new()
             .with_ivshmem_registry(Some(registry.clone()))
+            .with_default_pci_host_key(test_host_key())
             .with_default_message_controller(
                 id("vgic"),
                 InterruptControllerId::new(0),
@@ -1344,6 +1565,7 @@ mod tests {
             reservation,
             message_controller: InterruptControllerId::new(0),
             its: ItsId::new(0),
+            pci_host: test_host_key(),
         }
     }
 
@@ -1355,13 +1577,13 @@ mod tests {
         let profile = LinkProfile::baseline();
         let layout = IvshmemMemoryLayout::derive(profile.bar2_size(), profile).unwrap();
         let expected = PciFunctionRequirement::new(
-            host_key(),
+            test_host_key(),
             PciEndpointIdentity::new(
                 IVSHMEM_VENDOR_ID,
                 IVSHMEM_DEVICE_ID,
                 PciClass::new(0xff, 0, 0),
             )
-            .with_revision(IVSHMEM_REVISION_NC),
+            .with_revision(IVSHMEM_REVISION),
         )
         .with_bar(
             PciMemoryBar::new(
@@ -1408,7 +1630,7 @@ mod tests {
     }
 
     #[test]
-    fn transport_capability_selects_cache_protocol_without_changing_v1_layout() {
+    fn transport_capability_selects_cache_protocol_and_publishes_required_features() {
         let non_cacheable = LinkProfile::baseline();
         let write_back = non_cacheable
             .with_bar2_cache_policy(Bar2CachePolicy::WriteBack)
@@ -1442,8 +1664,13 @@ mod tests {
         assert_eq!(&nc.body()[8..], &wb.body()[8..]);
         assert_eq!(protocol(nc.body()), 0x4000);
         assert_eq!(protocol(wb.body()), 0x4001);
-        assert_eq!(features(nc.body()), AXVISOR_TRANSPORT_FEATURE_PEER_EPOCH);
-        assert_eq!(features(wb.body()), AXVISOR_TRANSPORT_FEATURE_PEER_EPOCH);
+        // Both mandatory features are always advertised; message lanes add the
+        // third bit only for lane profiles.
+        let required =
+            AXVISOR_TRANSPORT_FEATURE_PEER_EPOCH | AXVISOR_TRANSPORT_FEATURE_DOORBELL_BITMAP;
+        assert_eq!(features(nc.body()), required);
+        assert_eq!(features(wb.body()), required);
+        assert_eq!(nc.body()[1], 2);
         assert_eq!(nc.write_mask(), wb.write_mask());
         assert!(nc.write_mask().iter().all(|byte| *byte == 0));
     }
@@ -1464,8 +1691,8 @@ mod tests {
             Bar2CachePolicy::WriteBack
         );
         assert_eq!(
-            bar2_transport(enabled_profile).revision,
-            IVSHMEM_REVISION_WB
+            transport_protocol(enabled_profile),
+            AXVISOR_TRANSPORT_PROTOCOL_WB
         );
         let layout =
             IvshmemMemoryLayout::derive(enabled_profile.bar2_size(), enabled_profile).unwrap();
@@ -1488,7 +1715,9 @@ mod tests {
         assert_eq!(protocol(enabled_capability.body()), 0x4001);
         assert_eq!(
             features(enabled_capability.body()),
-            AXVISOR_TRANSPORT_FEATURE_PEER_EPOCH | AXVISOR_TRANSPORT_FEATURE_MESSAGE_LANES
+            AXVISOR_TRANSPORT_FEATURE_PEER_EPOCH
+                | AXVISOR_TRANSPORT_FEATURE_DOORBELL_BITMAP
+                | AXVISOR_TRANSPORT_FEATURE_MESSAGE_LANES
         );
 
         let benchmark =
@@ -1503,8 +1732,8 @@ mod tests {
             Bar2CachePolicy::NonCacheable
         );
         assert_eq!(
-            bar2_transport(benchmark_profile).revision,
-            IVSHMEM_REVISION_NC
+            transport_protocol(benchmark_profile),
+            AXVISOR_TRANSPORT_PROTOCOL_NC
         );
         let benchmark_layout =
             IvshmemMemoryLayout::derive(benchmark_profile.bar2_size(), benchmark_profile).unwrap();
@@ -1517,7 +1746,9 @@ mod tests {
         assert_eq!(protocol(benchmark_capability.body()), 0x4000);
         assert_eq!(
             features(benchmark_capability.body()),
-            AXVISOR_TRANSPORT_FEATURE_PEER_EPOCH | AXVISOR_TRANSPORT_FEATURE_MESSAGE_LANES
+            AXVISOR_TRANSPORT_FEATURE_PEER_EPOCH
+                | AXVISOR_TRANSPORT_FEATURE_DOORBELL_BITMAP
+                | AXVISOR_TRANSPORT_FEATURE_MESSAGE_LANES
         );
 
         let raw_three = request_with_raw_profile("raw-three", 22, 0, 3, 0, OUTPUT_SIZE);
@@ -1536,7 +1767,7 @@ mod tests {
         assert_eq!(protocol(raw_capability.body()), 0x4000);
         assert_eq!(
             features(raw_capability.body()),
-            AXVISOR_TRANSPORT_FEATURE_PEER_EPOCH
+            AXVISOR_TRANSPORT_FEATURE_PEER_EPOCH | AXVISOR_TRANSPORT_FEATURE_DOORBELL_BITMAP
         );
 
         let registry = test_registry();
@@ -1559,7 +1790,9 @@ mod tests {
             request_with_bar2_cache("ivshmem1", 21, 1, 3, 0, OUTPUT_SIZE, "non-cacheable");
         catalog.instantiate_node(&compatible, &context).unwrap();
 
-        let invalid_geometry = request_with_default_profile("invalid", 23, 0, 3, 0, 0x5000);
+        // Two remote lanes inside 0x3000 bytes leave 4 KiB each, which cannot
+        // hold the 8 KiB version-2 channel control area.
+        let invalid_geometry = request_with_default_profile("invalid", 23, 0, 3, 0, 0x3000);
         let Err(error) = catalog.instantiate_node(&invalid_geometry, &context) else {
             panic!("message lanes must reject output sections without a complete lane");
         };
@@ -1696,16 +1929,30 @@ mod tests {
     }
 
     #[test]
-    fn instantiation_requires_an_injected_registry() {
+    fn instantiation_requires_an_injected_registry_and_a_pci_host() {
         let catalog = registered_catalog();
-        let context = DeviceInstantiationContext::new();
-        let Err(error) = catalog.instantiate_node(&request("ivshmem0", 1, 0), &context) else {
+        let no_registry =
+            DeviceInstantiationContext::new().with_default_pci_host_key(test_host_key());
+        let Err(error) = catalog.instantiate_node(&request("ivshmem0", 1, 0), &no_registry) else {
             panic!("a missing registry must fail instantiation");
         };
         let ConfiguredDeviceError::Instantiation { detail, .. } = error else {
             panic!("expected an instantiation error");
         };
         assert!(detail.contains("ivshmem link registry"));
+
+        // The endpoint never hardcodes a PCI root: without an architecture
+        // default it must fail instead of attaching to a guessed host.
+        let no_host = DeviceInstantiationContext::new();
+        let registry = test_registry();
+        let no_host = no_host.with_ivshmem_registry(Some(registry));
+        let Err(error) = catalog.instantiate_node(&request("ivshmem0", 1, 0), &no_host) else {
+            panic!("a missing PCI host must fail instantiation");
+        };
+        let ConfiguredDeviceError::Instantiation { detail, .. } = error else {
+            panic!("expected an instantiation error");
+        };
+        assert!(detail.contains("PCI host"));
     }
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1882,13 +2129,19 @@ mod tests {
 
     impl TestEndpoint {
         fn enable_memory(&self) {
-            // Command register bit 1 is Memory Space Enable.
-            self.root
+            // Command register bit 1 is Memory Space Enable. Real PCI firmware
+            // writes it through the binding after assigning BARs, so the
+            // endpoint's command callback must run here too.
+            self.set_memory_space(true);
+        }
+
+        fn set_memory_space(&self, enabled: bool) {
+            self.binding
                 .write_config(
                     self.bdf,
                     ConfigOffset::new(4).unwrap(),
                     AccessWidth::Word,
-                    2,
+                    u64::from(enabled) << 1,
                 )
                 .unwrap();
         }
@@ -1973,7 +2226,7 @@ mod tests {
     ) -> TestEndpoint {
         let root_slot = Arc::new(Mutex::new(None));
         let provider = PciHostProvider::new(
-            host_key(),
+            test_host_key(),
             DeviceNodeSpec::virtual_device(
                 id("pci-host"),
                 Arc::new(HostModel {
@@ -2032,7 +2285,7 @@ mod tests {
             .next()
             .unwrap();
         let root = root_slot.lock().unwrap().clone().unwrap();
-        let resolved = graph.pci_topology(&host_key()).unwrap();
+        let resolved = graph.pci_topology(&test_host_key()).unwrap();
         let memory_aperture = resolved.memory_aperture().clone();
         let resolved_function = resolved.function(&id(node_id)).unwrap();
         let bdf = resolved_function.bdf();
@@ -2258,7 +2511,7 @@ mod tests {
             );
         }
         for (endpoint, node_id) in [(&peer0, "ivshmem0"), (&peer1, "ivshmem1")] {
-            let resolved = endpoint._graph.pci_topology(&host_key()).unwrap();
+            let resolved = endpoint._graph.pci_topology(&test_host_key()).unwrap();
             let bar2 = resolved
                 .function(&id(node_id))
                 .unwrap()
@@ -2619,7 +2872,7 @@ mod tests {
                     AccessWidth::Dword,
                 )
                 .unwrap(),
-            0xff00_0001,
+            0xff00_0003,
         );
         assert_eq!(
             peer0
@@ -2677,6 +2930,21 @@ mod tests {
                 .unwrap(),
             u64::from(AXVISOR_TRANSPORT_PROTOCOL_NC),
         );
+        // Features: the mandatory peer-epoch and doorbell-bitmap bits; this
+        // raw profile carries no message lanes.
+        assert_eq!(
+            peer0
+                .root
+                .read_config(
+                    peer0.bdf,
+                    ConfigOffset::new(0x58).unwrap(),
+                    AccessWidth::Dword,
+                )
+                .unwrap(),
+            u64::from(
+                AXVISOR_TRANSPORT_FEATURE_PEER_EPOCH | AXVISOR_TRANSPORT_FEATURE_DOORBELL_BITMAP
+            ),
+        );
         // Message Control: table size 0 (one vector), disabled by default.
         assert_eq!(peer0.read_msix_control(), 0);
         // Table BIR/offset and PBA BIR/offset are frozen to BAR 1.
@@ -2709,27 +2977,20 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_revision_and_protocol_are_selected_as_one_pair() {
+    fn endpoint_fixes_one_revision_and_selects_the_protocol_by_cache_policy() {
         let registry = test_registry();
         let non_cacheable = LinkProfile::baseline();
         let write_back = non_cacheable
             .with_bar2_cache_policy(Bar2CachePolicy::WriteBack)
             .unwrap();
-        for (node_id, link_id, profile, expected_revision, protocol) in [
+        for (node_id, link_id, profile, protocol) in [
             (
                 "ivshmem-nc",
                 7,
                 non_cacheable,
-                IVSHMEM_REVISION_NC,
                 AXVISOR_TRANSPORT_PROTOCOL_NC,
             ),
-            (
-                "ivshmem-wb",
-                8,
-                write_back,
-                IVSHMEM_REVISION_WB,
-                AXVISOR_TRANSPORT_PROTOCOL_WB,
-            ),
+            ("ivshmem-wb", 8, write_back, AXVISOR_TRANSPORT_PROTOCOL_WB),
         ] {
             let endpoint = build_endpoint(
                 node_id,
@@ -2746,7 +3007,10 @@ mod tests {
                     AccessWidth::Dword,
                 )
                 .unwrap();
-            assert_eq!(identity, 0xff00_0000 | u64::from(expected_revision));
+            // One revision covers both cache policies; only the capability
+            // protocol distinguishes them.
+            assert_eq!(identity, 0xff00_0003);
+            assert_eq!(identity & 0xff, u64::from(IVSHMEM_REVISION));
             assert_eq!(
                 endpoint
                     .root
@@ -2914,6 +3178,145 @@ mod tests {
     }
 
     #[test]
+    fn memory_space_gate_installs_and_revokes_the_bar2_mapping() {
+        let registry = test_registry();
+        let stage2 = Arc::new(TestStage2Remap::default());
+        let peer = build_endpoint("ivshmem0", model_for(&registry, 1, 0), Arc::clone(&stage2));
+
+        // Bind happens with `Command == 0`, as in real PCI enumeration: the
+        // plan is reserved for the address-space build but not mapped yet.
+        assert!(stage2.updates().is_empty());
+        assert!(peer._graph.pci_topology(&test_host_key()).is_some());
+
+        // Enabling memory-space decoding installs every section.
+        peer.enable_memory();
+        let updates = stage2.updates();
+        assert_eq!(updates.len(), 1);
+        assert!(updates[0].revoke.is_empty());
+        assert_eq!(updates[0].commit.len(), 3);
+        assert_eq!(updates[0].commit[0].gpa_base(), peer.shared_bar);
+
+        // Clearing the bit revokes the mapping but keeps the BAR2 GPA, so the
+        // guest can re-enable decoding without re-assigning the BAR.
+        peer.set_memory_space(false);
+        let updates = stage2.updates();
+        assert_eq!(updates.len(), 2);
+        assert_eq!(
+            updates[1].revoke,
+            vec![GpaRange::new(peer.shared_bar, SHARED_MEMORY_SIZE)]
+        );
+        assert!(updates[1].commit.is_empty());
+        // The BAR route is gone with decoding: BAR2 accesses no longer resolve.
+        assert!(matches!(
+            peer.binding
+                .read_bar(peer.shared_bar + TEST_OFFSET, AccessWidth::Qword),
+            Err(DeviceError::NotFound)
+        ));
+
+        // Re-enabling restores the same plan from the retained assignment.
+        peer.enable_memory();
+        let updates = stage2.updates();
+        assert_eq!(updates.len(), 3);
+        assert!(updates[2].revoke.is_empty());
+        assert_eq!(updates[2].commit[0].gpa_base(), peer.shared_bar);
+        assert_eq!(
+            peer.binding
+                .read_bar(peer.shared_bar + TEST_OFFSET, AccessWidth::Qword)
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn doorbell_events_publish_the_source_bitmap_and_epoch_status() {
+        let registry = test_registry();
+        let profile = LinkProfile::new(3, 0, 0x2000).unwrap();
+        let peer0 = build_endpoint(
+            "ivshmem0",
+            model_for_profile(&registry, 1, 0, profile),
+            Arc::new(TestStage2Remap::default()),
+        );
+        let peer1 = build_endpoint(
+            "ivshmem1",
+            model_for_profile(&registry, 1, 1, profile),
+            Arc::new(TestStage2Remap::default()),
+        );
+        let peer2 = build_endpoint(
+            "ivshmem2",
+            model_for_profile(&registry, 1, 2, profile),
+            Arc::new(TestStage2Remap::default()),
+        );
+        for endpoint in [&peer0, &peer1, &peer2] {
+            endpoint.enable_memory();
+        }
+
+        // Peer 0 rings peer 1: word 0 bit 0 names source 0, and the shared
+        // doorbell bit is set as well.
+        peer0
+            .write_register(DOORBELL_OFFSET, doorbell(1, 0))
+            .unwrap();
+        assert_eq!(
+            peer1
+                .read_register(DOORBELL_SOURCE_BITMAP_OFFSET, AccessWidth::Dword)
+                .unwrap(),
+            1
+        );
+        assert_eq!(event_status(&peer1), u64::from(EVENT_STATUS_DOORBELL));
+        // Unrelated peers and other bitmap words stay clear.
+        assert_eq!(
+            peer2
+                .read_register(DOORBELL_SOURCE_BITMAP_OFFSET, AccessWidth::Dword)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            peer1
+                .read_register(DOORBELL_SOURCE_BITMAP_OFFSET + 4, AccessWidth::Dword)
+                .unwrap(),
+            0
+        );
+
+        // Peer 2 rings peer 1: its own bit in the same word is added.
+        peer2
+            .write_register(DOORBELL_OFFSET, doorbell(1, 0))
+            .unwrap();
+        assert_eq!(
+            peer1
+                .read_register(DOORBELL_SOURCE_BITMAP_OFFSET, AccessWidth::Dword)
+                .unwrap(),
+            0b101
+        );
+
+        // W1C acknowledges one source without disturbing the other.
+        peer1
+            .write_register(DOORBELL_SOURCE_BITMAP_OFFSET, 0b1)
+            .unwrap();
+        assert_eq!(
+            peer1
+                .read_register(DOORBELL_SOURCE_BITMAP_OFFSET, AccessWidth::Dword)
+                .unwrap(),
+            0b100
+        );
+        assert_eq!(event_status(&peer1), u64::from(EVENT_STATUS_DOORBELL));
+
+        // A peer epoch change raises its own status bit on the survivors.
+        peer1
+            .write_register(EVENT_STATUS_OFFSET, 0xffff_ffff)
+            .unwrap();
+        peer0.binding.reset().unwrap();
+        peer0.enable_memory();
+        assert_eq!(event_status(&peer1), u64::from(EVENT_STATUS_PEER_EPOCH));
+        assert_eq!(event_status(&peer2), u64::from(EVENT_STATUS_PEER_EPOCH));
+        // A doorbell never clears or fakes an epoch notification.
+        assert_eq!(
+            peer1
+                .read_register(DOORBELL_SOURCE_BITMAP_OFFSET, AccessWidth::Dword)
+                .unwrap(),
+            0b100
+        );
+    }
+
+    #[test]
     fn failed_direct_plan_replacement_preserves_the_last_committed_plan() {
         const INITIAL: u64 = 0x0c00_0000;
         const FAILED: u64 = 0x0c20_0000;
@@ -2932,11 +3335,29 @@ mod tests {
             Arc::clone(&online),
         );
         let plan = |gpa| {
-            IvshmemDirectPlan::derive(&layout, gpa, Arc::clone(&backing), PeerId::new(0)).unwrap()
+            IvshmemDirectPlan::derive(
+                &layout,
+                gpa,
+                Arc::clone(&backing),
+                PeerId::new(0),
+                Bar2CachePolicy::NonCacheable,
+            )
+            .unwrap()
         };
 
+        // Bind happens with decoding disabled, as real PCI firmware enumerates
+        // BARs; the plan is only reported, not installed.
         direct_plans.bind(plan(INITIAL)).unwrap();
         assert_eq!(direct_plans.bound_gpa(), Some(INITIAL));
+        assert_eq!(direct_plans.mappings().len(), 3);
+        assert!(stage2.updates().is_empty());
+
+        direct_plans.open_memory_space_for_test();
+        let updates = stage2.updates();
+        assert_eq!(updates.len(), 1);
+        assert!(updates[0].revoke.is_empty());
+        assert_eq!(updates[0].commit[0].gpa_base(), INITIAL);
+
         let failed_revision = PciBarRevision::initial().next().unwrap();
         let replacement_revision = failed_revision.next().unwrap();
         stage2.fail_next_update();
@@ -2954,7 +3375,6 @@ mod tests {
         assert_eq!(direct_plans.bound_gpa(), Some(INITIAL));
         let updates = stage2.updates();
         assert_eq!(updates.len(), 3);
-        assert!(updates[0].revoke.is_empty());
         assert_eq!(updates[1].commit[0].gpa_base(), FAILED);
         assert_eq!(
             updates[2].revoke,
@@ -2967,37 +3387,24 @@ mod tests {
         assert_eq!(direct_plans.bar2_gpa(), Some(REPLACEMENT));
         assert_eq!(stage2.updates().len(), 3);
 
-        // PCI reset restores the bind-time BAR route and the same transactional
-        // path revokes the relocated mapping. Repeating that plan is a no-op.
-        direct_plans.replace(plan(INITIAL)).unwrap();
-        assert_eq!(direct_plans.bar2_gpa(), Some(INITIAL));
+        // Closing revokes the installed range and forgets the plan.
+        direct_plans.close().unwrap();
+        assert!(!online.load(Ordering::Acquire));
+        assert_eq!(direct_plans.bar2_gpa(), None);
+        assert!(direct_plans.mappings().is_empty());
         let updates = stage2.updates();
         assert_eq!(updates.len(), 4);
         assert_eq!(
             updates[3].revoke,
             vec![GpaRange::new(REPLACEMENT, SHARED_MEMORY_SIZE)]
         );
-        assert_eq!(updates[3].commit[0].gpa_base(), INITIAL);
-        direct_plans.replace(plan(INITIAL)).unwrap();
+        assert!(updates[3].commit.is_empty());
+
+        // Repeating close with no installed plan must not issue a stage-2
+        // update, and a stopped endpoint must reject a later bind.
+        direct_plans.close().unwrap();
         assert_eq!(stage2.updates().len(), 4);
-
-        direct_plans.close().unwrap();
-        assert!(!online.load(Ordering::Acquire));
-        assert_eq!(direct_plans.bar2_gpa(), None);
-        assert!(direct_plans.mappings().is_empty());
-        let updates = stage2.updates();
-        assert_eq!(updates.len(), 5);
-        assert_eq!(
-            updates[4].revoke,
-            vec![GpaRange::new(INITIAL, SHARED_MEMORY_SIZE)]
-        );
-        assert!(updates[4].commit.is_empty());
-
-        // Repeating close with no committed plan must not issue a stage-2
-        // update, and a stopped endpoint must reject a later relocation.
-        direct_plans.close().unwrap();
-        assert_eq!(stage2.updates().len(), 5);
-        assert!(direct_plans.replace(plan(INITIAL)).is_err());
+        assert!(direct_plans.bind(plan(INITIAL)).is_err());
     }
 
     #[test]
@@ -3248,7 +3655,8 @@ mod tests {
     #[test]
     fn reset_advances_epoch_and_notifies_masked_and_live_survivors() {
         const OUTPUT_SIZE: u64 = 0x5000;
-        const EPOCH_OFFSET: u64 = 0x100;
+        // One fixed epoch base for every peer count.
+        const EPOCH_OFFSET: u64 = PEER_EPOCH_OFFSET;
 
         let registry = test_registry();
         let profile = LinkProfile::new(3, 0, OUTPUT_SIZE).unwrap();
@@ -3312,8 +3720,10 @@ mod tests {
                 .unwrap(),
             TEST_VALUE
         );
-        assert_eq!(event_status(&peer1), 1);
-        assert_eq!(event_status(&peer2), 1);
+        // A peer reset notifies survivors through the epoch status bit, not the
+        // doorbell bit.
+        assert_eq!(event_status(&peer1), u64::from(EVENT_STATUS_PEER_EPOCH));
+        assert_eq!(event_status(&peer2), u64::from(EVENT_STATUS_PEER_EPOCH));
         assert!(peer1.msi_deliveries().is_empty());
         assert_eq!(peer1.read_msix(MSIX_PBA_OFFSET).unwrap(), 1);
         let live_deliveries = peer2.msi_deliveries();
@@ -3330,7 +3740,7 @@ mod tests {
     }
 
     #[test]
-    fn highest_message_lane_peer_uses_extended_epoch_doorbell_and_large_bar_assignment() {
+    fn highest_message_lane_peer_uses_the_unified_epoch_table_and_large_bar_assignment() {
         const HIGHEST_PEER: u16 = 99;
         const REMOTE_PEERS: u64 = 99;
         const LANE_STRIDE: u64 = 16 * 1024;
@@ -3338,10 +3748,10 @@ mod tests {
         const BAR2_SIZE: u64 = 0x1000_0000;
         const LARGE_APERTURE_BASE: u64 = 0x1000_0000;
         const LARGE_APERTURE_SIZE: u64 = BAR2_SIZE + 0x5000;
-        const EXTENDED_EPOCH_BASE: u64 = 0x200;
+        const EPOCH_BASE: u64 = PEER_EPOCH_OFFSET;
         const HIGHEST_STATE_OFFSET: u64 = HIGHEST_PEER as u64 * 4;
-        const HIGHEST_EPOCH_OFFSET: u64 = EXTENDED_EPOCH_BASE + HIGHEST_PEER as u64 * 8;
-        const LOCAL_EPOCH_OFFSET: u64 = EXTENDED_EPOCH_BASE;
+        const HIGHEST_EPOCH_OFFSET: u64 = EPOCH_BASE + HIGHEST_PEER as u64 * PEER_EPOCH_STRIDE;
+        const LOCAL_EPOCH_OFFSET: u64 = EPOCH_BASE;
 
         let registry = test_registry();
         let profile =
@@ -3438,7 +3848,7 @@ mod tests {
             0
         );
         assert_eq!(event_status(&highest), 0);
-        assert_eq!(event_status(&peer0), 1);
+        assert_eq!(event_status(&peer0), u64::from(EVENT_STATUS_PEER_EPOCH));
     }
 
     #[test]

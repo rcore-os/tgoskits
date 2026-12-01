@@ -14,6 +14,15 @@ use super::{
     link::{LinkProfile, PeerId},
 };
 
+/// Fixed BAR2-relative base of the host-owned peer lifecycle epoch table.
+///
+/// Every peer count uses this one base, so guest software needs no compact /
+/// extended split: the published capability epoch base is always `0x200` and
+/// one peer's word is `PEER_EPOCH_OFFSET + peer_id * PEER_EPOCH_STRIDE`.
+pub const PEER_EPOCH_OFFSET: u64 = 0x200;
+/// Spacing between adjacent peer lifecycle epochs (one 64-bit LE word).
+pub const PEER_EPOCH_STRIDE: u64 = 8;
+
 /// Owner-aware classification of one BAR2 offset.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Bar2Section {
@@ -142,18 +151,6 @@ impl fmt::Debug for IvshmemMemoryLayout {
 impl IvshmemMemoryLayout {
     /// Size of one peer's state-table entry in bytes.
     const STATE_ENTRY_SIZE: u64 = 4;
-    /// First byte of the host-owned peer lifecycle epoch table.
-    ///
-    /// The table lives in the otherwise reserved tail of the read-only state
-    /// page, so guests can observe it but cannot write it through BAR2.
-    const COMPACT_PEER_LIMIT: u16 = 64;
-    /// Legacy epoch base retained by every profile with at most 64 peers.
-    const COMPACT_PEER_EPOCH_OFFSET: u64 = 0x100;
-    /// Epoch base used by larger profiles so readers cannot confuse the
-    /// extended table with the compact contract.
-    const EXTENDED_PEER_EPOCH_OFFSET: u64 = 0x200;
-    /// Size of one peer lifecycle epoch.
-    const PEER_EPOCH_STRIDE: u64 = 8;
 
     /// Derives the layout from the link profile.
     ///
@@ -199,11 +196,11 @@ impl IvshmemMemoryLayout {
                 state_table.size()
             )));
         }
-        let peer_epoch_base = Self::peer_epoch_base_for(max_peers);
+        let peer_epoch_base = PEER_EPOCH_OFFSET;
         let peer_epoch_end = peer_epoch_base
             .checked_add(
                 u64::from(max_peers)
-                    .checked_mul(Self::PEER_EPOCH_STRIDE)
+                    .checked_mul(PEER_EPOCH_STRIDE)
                     .ok_or_else(|| reject("peer epoch table size overflows u64".into()))?,
             )
             .ok_or_else(|| reject("peer epoch table range overflows u64".into()))?;
@@ -249,7 +246,7 @@ impl IvshmemMemoryLayout {
             outputs: outputs.into_boxed_slice(),
             bar2_size,
             peer_epoch_base,
-            peer_epoch_stride: Self::PEER_EPOCH_STRIDE,
+            peer_epoch_stride: PEER_EPOCH_STRIDE,
         })
     }
 
@@ -347,14 +344,6 @@ impl IvshmemMemoryLayout {
         Ok(offset)
     }
 
-    const fn peer_epoch_base_for(max_peers: u16) -> u64 {
-        if max_peers <= Self::COMPACT_PEER_LIMIT {
-            Self::COMPACT_PEER_EPOCH_OFFSET
-        } else {
-            Self::EXTENDED_PEER_EPOCH_OFFSET
-        }
-    }
-
     /// Classifies one BAR2 offset into its owning section.
     ///
     /// Pure lookup: no locking, no allocation, and the same result for every
@@ -409,12 +398,12 @@ impl IvshmemMemoryLayout {
                     .ok_or_else(|| reject("peer epoch table size overflows u64".into()))?,
             )
             .ok_or_else(|| reject("peer epoch table range overflows u64".into()))?;
-        if self.peer_epoch_base_offset() != Self::peer_epoch_base_for(max_peers)
-            || self.peer_epoch_stride() != Self::PEER_EPOCH_STRIDE
+        if self.peer_epoch_base_offset() != PEER_EPOCH_OFFSET
+            || self.peer_epoch_stride() != PEER_EPOCH_STRIDE
         {
             return Err(reject(format!(
-                "peer epoch geometry base {:#x} stride {:#x} does not match the {max_peers}-peer \
-                 profile",
+                "peer epoch geometry base {:#x} stride {:#x} does not match the frozen \
+                 {PEER_EPOCH_OFFSET:#x}/{PEER_EPOCH_STRIDE:#x} contract",
                 self.peer_epoch_base_offset(),
                 self.peer_epoch_stride(),
             )));
@@ -552,12 +541,13 @@ mod tests {
     #[test]
     fn peer_epochs_use_the_reserved_read_only_state_page_tail() {
         let layout = two_peer_layout();
-        assert_eq!(layout.peer_epoch_base_offset(), 0x100);
+        assert_eq!(layout.peer_epoch_base_offset(), PEER_EPOCH_OFFSET);
+        assert_eq!(layout.peer_epoch_base_offset(), 0x200);
         assert_eq!(layout.peer_epoch_stride(), 8);
-        assert_eq!(layout.peer_epoch_offset(PeerId::new(0), 2).unwrap(), 0x100);
-        assert_eq!(layout.peer_epoch_offset(PeerId::new(1), 2).unwrap(), 0x108);
-        assert_eq!(layout.classify(0x100), Bar2Section::StateTable);
-        assert_eq!(layout.classify(0x10f), Bar2Section::StateTable);
+        assert_eq!(layout.peer_epoch_offset(PeerId::new(0), 2).unwrap(), 0x200);
+        assert_eq!(layout.peer_epoch_offset(PeerId::new(1), 2).unwrap(), 0x208);
+        assert_eq!(layout.classify(0x200), Bar2Section::StateTable);
+        assert_eq!(layout.classify(0x20f), Bar2Section::StateTable);
         assert!(matches!(
             layout.peer_epoch_offset(PeerId::new(2), 2),
             Err(IvshmemError::PeerOutOfProfile { .. })
@@ -565,7 +555,7 @@ mod tests {
     }
 
     #[test]
-    fn maximum_message_lane_layout_uses_the_extended_epoch_table() {
+    fn maximum_message_lane_layout_uses_the_unified_epoch_table() {
         const REMOTE_PEERS: u64 = 99;
         const PAYLOAD_STRIDE: u64 = 16 * 1024;
         let output_size = REMOTE_PEERS * PAYLOAD_STRIDE;
@@ -590,17 +580,23 @@ mod tests {
     }
 
     #[test]
-    fn epoch_table_switches_base_exactly_above_sixty_four_peers() {
-        for (peer_count, expected_base) in [(64u16, 0x100u64), (65u16, 0x200u64)] {
+    fn every_peer_count_uses_the_same_epoch_base() {
+        // One fixed base removes the former 64-peer compact/extended split, so
+        // guest software never has to branch on the peer count.
+        let baseline =
+            IvshmemMemoryLayout::derive(SHARED_MEMORY_SIZE, LinkProfile::baseline()).unwrap();
+        assert_eq!(baseline.peer_epoch_base_offset(), PEER_EPOCH_OFFSET);
+        assert_eq!(baseline.peer_epoch_stride(), PEER_EPOCH_STRIDE);
+        for peer_count in [3u16, 64, 65, 100] {
             let output_size = u64::from(peer_count - 1) * 12 * 1024;
             let profile = LinkProfile::new_message_lanes(peer_count, 0, output_size).unwrap();
             let layout = IvshmemMemoryLayout::derive(profile.bar2_size(), profile).unwrap();
             let last_peer = PeerId::new(peer_count - 1);
-            assert_eq!(layout.peer_epoch_base_offset(), expected_base);
+            assert_eq!(layout.peer_epoch_base_offset(), PEER_EPOCH_OFFSET);
             assert_eq!(layout.peer_epoch_stride(), 8);
             assert_eq!(
                 layout.peer_epoch_offset(last_peer, peer_count).unwrap(),
-                expected_base + u64::from(peer_count - 1) * 8
+                PEER_EPOCH_OFFSET + u64::from(peer_count - 1) * PEER_EPOCH_STRIDE
             );
             layout.validate().unwrap();
         }
@@ -712,7 +708,7 @@ mod tests {
             ]
             .into_boxed_slice(),
             bar2_size: SHARED_MEMORY_SIZE,
-            peer_epoch_base: 0x100,
+            peer_epoch_base: PEER_EPOCH_OFFSET,
             peer_epoch_stride: 8,
         };
         let error = layout.validate().unwrap_err();
@@ -725,7 +721,7 @@ mod tests {
             common: Some(SectionDesc::new(0x1000, 0x2000).unwrap()),
             outputs: vec![SectionDesc::new(0x2000, 0x1000).unwrap()].into_boxed_slice(),
             bar2_size: SHARED_MEMORY_SIZE,
-            peer_epoch_base: 0x100,
+            peer_epoch_base: PEER_EPOCH_OFFSET,
             peer_epoch_stride: 8,
         };
         let error = layout.validate().unwrap_err();
@@ -743,7 +739,7 @@ mod tests {
             ]
             .into_boxed_slice(),
             bar2_size: SHARED_MEMORY_SIZE,
-            peer_epoch_base: 0x100,
+            peer_epoch_base: PEER_EPOCH_OFFSET,
             peer_epoch_stride: 8,
         };
         layout.validate().unwrap();
@@ -754,5 +750,19 @@ mod tests {
 
     fn peer(value: u16) -> PeerId {
         PeerId::new(value)
+    }
+
+    #[test]
+    fn validate_rejects_a_layout_with_a_stale_epoch_base() {
+        let layout = IvshmemMemoryLayout {
+            state_table: SectionDesc::new(0, 0x1000).unwrap(),
+            common: None,
+            outputs: vec![SectionDesc::new(0x1000, 0x1000).unwrap()].into_boxed_slice(),
+            bar2_size: SHARED_MEMORY_SIZE,
+            peer_epoch_base: 0x100,
+            peer_epoch_stride: 8,
+        };
+        let error = layout.validate().unwrap_err();
+        assert!(error.to_string().contains("0x200/0x8"));
     }
 }

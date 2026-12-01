@@ -1,4 +1,8 @@
-#![no_std]
+// The firmware artifact is a freestanding static library, so `no_std` applies
+// to the bare-metal target only. Host-side `cargo clippy` type-checks the same
+// sources with `std` because a freestanding definition cannot expose a panic
+// handler to a host profile that links the unwinding runtime.
+#![cfg_attr(target_os = "none", no_std)]
 
 //! Private Rust implementation of the TGOSKits Zephyr ivshmem Message V1
 //! device interface.
@@ -14,9 +18,10 @@ use core::{
 };
 
 use axivc::{
-    IVSHMEM_LANE_MAX_PEERS, IVSHMEM_LANE_PAYLOAD_OFFSET, IvcMessageError, IvcMessageReceiver,
-    IvcMessageSender, IvshmemFeatures, IvshmemMessageError, IvshmemMessagePort,
-    IvshmemPayloadError, IvshmemPayloadMetadata, IvshmemSessionState,
+    IVSHMEM_LANE_MAX_PEERS, IVSHMEM_LANE_PAYLOAD_OFFSET, IVSHMEM_MESSAGE_CHANNEL_SIZE,
+    IvcMessageError, IvcMessageReceiver, IvcMessageSender, IvshmemFeatures, IvshmemLaneLayout,
+    IvshmemMessageError, IvshmemMessagePort, IvshmemPayloadError, IvshmemPayloadMetadata,
+    IvshmemSessionState, PeerEpochTracker,
 };
 
 const EIO: c_int = 5;
@@ -34,9 +39,11 @@ const EOPNOTSUPP: c_int = 95;
 const MAX_RECORD_BYTES: usize = 48;
 const MAX_TIMEOUT_MS: i32 = 60_000;
 const MAX_PEERS: usize = IVSHMEM_LANE_MAX_PEERS as usize;
-const MESSAGE_CHANNEL_BYTES: usize = 8448;
+/// The channel is one 256-byte header plus 31 256-byte slots, exactly two pages.
+const MESSAGE_CHANNEL_BYTES: usize = IVSHMEM_MESSAGE_CHANNEL_SIZE;
 const PAGE_SIZE: usize = 0x1000;
 const EVENT_WAIT_SLICE_MS: i32 = 1;
+const MIN_LANE_PEERS: u32 = 3;
 
 type SharedWriteFn = unsafe extern "C" fn(*mut c_void, usize, *mut c_void);
 type SharedReadFn = unsafe extern "C" fn(*const c_void, usize, *mut c_void);
@@ -49,6 +56,8 @@ struct PlatformView {
     local_epoch: usize,
     peer_epoch: usize,
     lane_size: usize,
+    output_size: usize,
+    max_peers: u32,
 }
 
 impl PlatformView {
@@ -59,6 +68,8 @@ impl PlatformView {
             local_epoch: 0,
             peer_epoch: 0,
             lane_size: 0,
+            output_size: 0,
+            max_peers: 0,
         }
     }
 }
@@ -101,6 +112,8 @@ unsafe extern "C" {
     fn tgos_ivc_backend_now_ms() -> i64;
     fn tgos_ivc_backend_epochs(target_peer: u16, local: *mut u64, peer: *mut u64) -> c_int;
     fn tgos_ivc_backend_ring_peer(target_peer: u16) -> c_int;
+    /// Reached only from the freestanding panic handler below.
+    #[cfg(target_os = "none")]
     fn tgos_ivc_backend_abort() -> !;
 }
 
@@ -111,7 +124,7 @@ struct Session {
     endpoints: Option<(IvcMessageSender<'static>, IvcMessageReceiver<'static>)>,
     previous_session: Option<IvshmemSessionState>,
     local_epoch: u64,
-    peer_epoch: Option<u64>,
+    peer_epoch: Option<PeerEpochTracker>,
     peer_online: bool,
     lost: bool,
 }
@@ -153,13 +166,14 @@ impl Session {
             return 0;
         }
         self.peer_online = true;
-        match self.peer_epoch {
-            Some(expected) if peer != expected => self.lose(),
-            Some(_) => 0,
-            None => {
-                self.peer_epoch = Some(peer);
-                0
-            }
+        let Some(tracker) = self.peer_epoch.as_mut() else {
+            self.peer_epoch = Some(PeerEpochTracker::new(peer));
+            return 0;
+        };
+        if tracker.observe(peer) {
+            0
+        } else {
+            self.lose()
         }
     }
 
@@ -220,6 +234,9 @@ impl Session {
                 }
                 -EAGAIN
             }
+            // A rebuilt or corrupted backing ends this generation for good:
+            // the caller must close and reopen instead of polling again.
+            Ok(IvshmemSessionState::SessionLost { .. }) => self.lose(),
             Ok(_) | Err(_) => self.lose(),
         }
     }
@@ -464,7 +481,6 @@ impl Session {
         // serialization contract prevents another operation on this lane.
         let pointer = unsafe { writer.as_mut_ptr() };
         let metadata = writer.metadata();
-        drop(writer);
         SharedWriteStep::Reserved(SharedWriteReservation { pointer, metadata })
     }
 
@@ -496,7 +512,6 @@ impl Session {
         if writer.metadata() != reservation.metadata
             || unsafe { writer.as_mut_ptr() } != reservation.pointer
         {
-            drop(writer);
             return self.lose();
         }
         if let Err(error) = writer.commit() {
@@ -611,6 +626,7 @@ fn map_payload_error(error: IvshmemPayloadError) -> c_int {
             -EOPNOTSUPP
         }
         IvshmemPayloadError::Descriptor(_) | IvshmemPayloadError::AddressOverflow => -EINVAL,
+        IvshmemPayloadError::OutOfBounds { .. } => -EINVAL,
         IvshmemPayloadError::Message(_)
         | IvshmemPayloadError::NotReady { .. }
         | IvshmemPayloadError::SessionChanged
@@ -714,6 +730,9 @@ fn validate_view(view: &PlatformView) -> c_int {
     }
     if view.lane_size < MESSAGE_CHANNEL_BYTES
         || !view.lane_size.is_multiple_of(PAGE_SIZE)
+        || view.output_size < view.lane_size
+        || !view.output_size.is_multiple_of(PAGE_SIZE)
+        || !(2..=IVSHMEM_LANE_MAX_PEERS).contains(&view.max_peers)
         || !view.local_output.is_multiple_of(PAGE_SIZE)
         || !view.peer_output.is_multiple_of(PAGE_SIZE)
         || !view.local_epoch.is_multiple_of(8)
@@ -766,11 +785,7 @@ fn legacy_peer() -> Result<u16, c_int> {
     if result == 0 { Ok(target) } else { Err(result) }
 }
 
-fn open_peer_locked(
-    slots: &mut [Option<Session>; MAX_PEERS],
-    target_peer: u16,
-    explicit_message_lanes: bool,
-) -> c_int {
+fn open_peer_locked(slots: &mut [Option<Session>; MAX_PEERS], target_peer: u16) -> c_int {
     let first_session = slots.iter().all(Option::is_none);
     let Some(slot) = slots.get_mut(usize::from(target_peer)) else {
         return -EINVAL;
@@ -797,32 +812,57 @@ fn open_peer_locked(
         return -EIO;
     }
 
-    let requested_features =
-        if explicit_message_lanes && view.lane_size > IVSHMEM_LANE_PAYLOAD_OFFSET {
-            IvshmemFeatures::PAYLOAD_DESCRIPTOR
-        } else {
-            IvshmemFeatures::NONE
-        };
+    let message_lanes = view.max_peers >= MIN_LANE_PEERS;
+    let requested_features = if message_lanes && view.lane_size > IVSHMEM_LANE_PAYLOAD_OFFSET {
+        IvshmemFeatures::PAYLOAD_DESCRIPTOR
+    } else {
+        IvshmemFeatures::NONE
+    };
     // SAFETY: the backend owns permanent page-aligned mappings of the selected
     // lane. The local range is writable and exclusively owned by this session,
     // while the peer range is read-only. Only an explicit multi-peer lane with
     // a nonempty payload window requests the descriptor extension.
-    let mut port: IvshmemMessagePort<'static> = match unsafe {
-        IvshmemMessagePort::attach_with_features(
-            view.local_output as *mut u8,
-            view.lane_size,
-            view.peer_output as *const u8,
-            view.lane_size,
-            requested_features,
-        )
-    } {
+    // `attach_lane` additionally re-derives the profile's lane stride, so a
+    // whole owner output can never be attached as one lane channel.
+    let attached = if message_lanes {
+        let Ok(layout) = IvshmemLaneLayout::new(view.max_peers, view.output_size) else {
+            return -EOPNOTSUPP;
+        };
+        // SAFETY: same mapping and ownership contract as the pair path below,
+        // with both ranges equal to the profile lane stride.
+        unsafe {
+            IvshmemMessagePort::attach_lane(
+                view.local_output as *mut u8,
+                view.lane_size,
+                view.peer_output as *const u8,
+                view.lane_size,
+                layout,
+                requested_features,
+            )
+        }
+    } else {
+        // SAFETY: the pair profile owns its whole output section per peer.
+        unsafe {
+            IvshmemMessagePort::attach_with_features(
+                view.local_output as *mut u8,
+                view.lane_size,
+                view.peer_output as *const u8,
+                view.lane_size,
+                requested_features,
+            )
+        }
+    };
+    let mut port: IvshmemMessagePort<'static> = match attached {
         Ok(port) => port,
         Err(_) => return -EIO,
     };
 
+    // The header epoch is the host-owned generation of this guest's own slot,
+    // so a peer that observes a rebuilt slot rejects this session even when the
+    // incarnation counter restarted.
     // SAFETY: no endpoint from this output exists yet, and the public API
     // mutex excludes every other local session initializer.
-    if unsafe { port.begin_session() }.is_err() {
+    if unsafe { port.begin_session_with_epoch(local_epoch) }.is_err() {
         return -EIO;
     }
 
@@ -848,15 +888,22 @@ fn open_peer_locked(
         endpoints: None,
         previous_session: None,
         local_epoch,
-        peer_epoch: (peer_epoch != 0).then_some(peer_epoch),
+        peer_epoch: (peer_epoch != 0).then(|| PeerEpochTracker::new(peer_epoch)),
         peer_online: peer_epoch != 0,
         lost: false,
     });
     0
 }
 
+/// Writes the addressable remote peer list into a caller-provided array.
+///
+/// # Safety
+///
+/// When `peers` is non-null it must address `cap` writable `u16` entries that
+/// stay valid for the duration of the call, and `cap` must cover every listed
+/// peer or the call returns `-ENOSPC` before writing anything.
 #[unsafe(no_mangle)]
-pub extern "C" fn tgos_ivc_list_peers(peers: *mut u16, cap: usize) -> c_int {
+pub unsafe extern "C" fn tgos_ivc_list_peers(peers: *mut u16, cap: usize) -> c_int {
     if peers.is_null() && cap != 0 {
         return -EINVAL;
     }
@@ -916,7 +963,7 @@ pub extern "C" fn tgos_ivc_open_peer(peer_id: u16) -> c_int {
 
     // SAFETY: the backend mutex is held for this session-slot transaction.
     let slots = unsafe { &mut *STATE.0.get() };
-    open_peer_locked(slots, peer_id, max >= 3)
+    open_peer_locked(slots, peer_id)
 }
 
 #[unsafe(no_mangle)]
@@ -937,7 +984,7 @@ pub extern "C" fn tgos_ivc_open() -> c_int {
 
     // SAFETY: the backend mutex is held for this session-slot transaction.
     let slots = unsafe { &mut *STATE.0.get() };
-    open_peer_locked(slots, local ^ 1, false)
+    open_peer_locked(slots, local ^ 1)
 }
 
 fn ensure_ready(target_peer: u16, deadline: Option<i64>) -> c_int {
@@ -1028,6 +1075,13 @@ unsafe fn send_pointer(
     send_on(target_peer, input, timeout_ms)
 }
 
+/// Sends one Message V1 record through the selected peer session.
+///
+/// # Safety
+///
+/// `peer_id` must name an open handle whose calls are serialized by the
+/// caller. When `len` is nonzero, `data` must reference `len` readable bytes
+/// that stay valid and immutable until this potentially blocking call returns.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tgos_ivc_send_peer(
     peer_id: u16,
@@ -1038,6 +1092,13 @@ pub unsafe extern "C" fn tgos_ivc_send_peer(
     unsafe { send_pointer(peer_id, data, len, timeout_ms) }
 }
 
+/// Sends one Message V1 record through the legacy pair session.
+///
+/// # Safety
+///
+/// The pair handle must be opened and every call on it serialized by the
+/// caller. When `len` is nonzero, `data` must reference `len` readable bytes
+/// that stay valid and immutable until this potentially blocking call returns.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tgos_ivc_send(data: *const c_void, len: usize, timeout_ms: i32) -> c_int {
     match legacy_peer() {
@@ -1095,6 +1156,13 @@ unsafe fn receive_pointer(
     )
 }
 
+/// Receives one complete record from the selected peer session.
+///
+/// # Safety
+///
+/// `peer_id` must name an open handle whose calls are serialized by the
+/// caller. When `cap` is nonzero, `data` must reference `cap` writable bytes
+/// that stay valid until this potentially blocking call returns.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tgos_ivc_recv_peer(
     peer_id: u16,
@@ -1105,6 +1173,13 @@ pub unsafe extern "C" fn tgos_ivc_recv_peer(
     unsafe { receive_pointer(peer_id, data, cap, timeout_ms, 1) }
 }
 
+/// Receives one complete record from the legacy pair session.
+///
+/// # Safety
+///
+/// The pair handle must be opened and every call on it serialized by the
+/// caller. When `cap` is nonzero, `data` must reference `cap` writable bytes
+/// that stay valid until this potentially blocking call returns.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tgos_ivc_recv(data: *mut c_void, cap: usize, timeout_ms: i32) -> c_int {
     match legacy_peer() {
@@ -1113,6 +1188,12 @@ pub unsafe extern "C" fn tgos_ivc_recv(data: *mut c_void, cap: usize, timeout_ms
     }
 }
 
+/// Receives one record that must carry at least one payload byte.
+///
+/// # Safety
+///
+/// Same contract as [`tgos_ivc_recv_peer`]: the handle must be open and
+/// serialized, and `data` must reference `cap` writable bytes for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tgos_ivc_recv_record_peer(
     peer_id: u16,
@@ -1127,6 +1208,12 @@ pub unsafe extern "C" fn tgos_ivc_recv_record_peer(
     unsafe { receive_pointer(peer_id, data, cap, timeout_ms, 1) }
 }
 
+/// Receives one nonempty record from the legacy pair session.
+///
+/// # Safety
+///
+/// Same contract as [`tgos_ivc_recv`]: the pair handle must be open and
+/// serialized, and `data` must reference `cap` writable bytes for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tgos_ivc_recv_record(
     data: *mut c_void,
@@ -1180,10 +1267,7 @@ pub extern "C" fn tgos_ivc_close() {
 }
 
 fn payload_capacity_on(target_peer: u16) -> usize {
-    match with_session_mut(target_peer, Session::payload_capacity) {
-        Ok(capacity) => capacity,
-        Err(_) => 0,
-    }
+    with_session_mut(target_peer, Session::payload_capacity).unwrap_or_default()
 }
 
 #[unsafe(no_mangle)]
@@ -1222,6 +1306,13 @@ unsafe fn write_payload_on(
     }
 }
 
+/// Copies application bytes into the selected lane's payload window.
+///
+/// # Safety
+///
+/// `peer_id` must name an open handle whose calls are serialized by the
+/// caller. `offset + len` must stay inside the lane payload window, and when
+/// `len` is nonzero, `data` must reference `len` readable bytes for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tgos_ivc_write_payload_peer(
     peer_id: u16,
@@ -1232,6 +1323,13 @@ pub unsafe extern "C" fn tgos_ivc_write_payload_peer(
     unsafe { write_payload_on(peer_id, offset, data, len) }
 }
 
+/// Copies application bytes into the legacy pair payload window.
+///
+/// # Safety
+///
+/// The pair handle must be open and serialized by the caller. `offset + len`
+/// must stay inside the payload window, and when `len` is nonzero, `data` must
+/// reference `len` readable bytes for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tgos_ivc_write_payload(
     offset: usize,
@@ -1262,6 +1360,13 @@ unsafe fn read_payload_on(target_peer: u16, offset: usize, data: *mut c_void, le
     }
 }
 
+/// Copies bytes from the selected peer's payload window into the caller buffer.
+///
+/// # Safety
+///
+/// `peer_id` must name an open handle whose calls are serialized by the
+/// caller. `offset + len` must stay inside the lane payload window, and when
+/// `len` is nonzero, `data` must reference `len` writable bytes for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tgos_ivc_read_payload_peer(
     peer_id: u16,
@@ -1272,6 +1377,13 @@ pub unsafe extern "C" fn tgos_ivc_read_payload_peer(
     unsafe { read_payload_on(peer_id, offset, data, len) }
 }
 
+/// Copies bytes from the legacy pair's peer payload window.
+///
+/// # Safety
+///
+/// The pair handle must be open and serialized by the caller. `offset + len`
+/// must stay inside the payload window, and when `len` is nonzero, `data` must
+/// reference `len` writable bytes for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tgos_ivc_read_payload(
     offset: usize,
@@ -1433,6 +1545,7 @@ pub unsafe extern "C" fn tgos_ivc_read_shared_peer(
     unsafe { read_shared_on(peer_id, timeout_ms, consume, context) }
 }
 
+#[cfg(target_os = "none")]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
     unsafe { tgos_ivc_backend_abort() }

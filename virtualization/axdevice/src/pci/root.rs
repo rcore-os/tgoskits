@@ -420,8 +420,13 @@ impl PciRootState {
                     state.functions[function_index].bump_command_revision()?;
                 }
                 let command = state.functions[function_index].command_state();
+                // Every endpoint-visible command transition is dispatched: a
+                // direct-mapped BAR must be installed when the guest enables
+                // memory-space decoding and revoked when it disables it again,
+                // and DMA/INTx endpoints watch the other two bits.
                 let command_changed = previous.bus_master_enable() != command.bus_master_enable()
-                    || previous.interrupt_disable() != command.interrupt_disable();
+                    || previous.interrupt_disable() != command.interrupt_disable()
+                    || previous.memory_space_enable() != command.memory_space_enable();
                 if command_changed {
                     return Ok(PciConfigWriteOutcome::CommandChanged {
                         token: state

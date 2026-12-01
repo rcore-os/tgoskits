@@ -23,22 +23,31 @@
 
 #define TGOS_IVC_VENDOR_ID			0x1af4U
 #define TGOS_IVC_DEVICE_ID			0x1110U
-#define TGOS_IVC_CLASS_REVISION_NC		0xff000001U
-#define TGOS_IVC_CLASS_REVISION_WB		0xff000002U
+/* Revision 3 is the only admitted profile; the protocol selects the cache. */
+#define TGOS_IVC_CLASS_REVISION			IVSHMEM_PCI_CLASS_REVISION_V3
 
 #define TGOS_IVC_AXVISOR_CAP_ID			0x09U
 #define TGOS_IVC_AXVISOR_CAP_LENGTH		36U
-#define TGOS_IVC_AXVISOR_CAP_VERSION		1U
+#define TGOS_IVC_AXVISOR_CAP_VERSION		IVSHMEM_TRANSPORT_CAP_VERSION
 #define TGOS_IVC_AXVISOR_CAP_MAGIC		0x56495841U
 #define TGOS_IVC_AXVISOR_PROTOCOL_NC		0x4000U
 #define TGOS_IVC_AXVISOR_PROTOCOL_WB		0x4001U
-#define TGOS_IVC_AXVISOR_FEATURE_PEER_EPOCH	BIT(0)
 #define TGOS_IVC_AXVISOR_FEATURE_MESSAGE_LANES	IVSHMEM_PCI_FEATURE_MESSAGE_LANES
+/* Both required feature bits must be observed before the endpoint is admitted. */
+#define TGOS_IVC_AXVISOR_REQUIRED_FEATURES				\
+	(IVSHMEM_PCI_FEATURE_PEER_EPOCH | IVSHMEM_PCI_FEATURE_DOORBELL_BITMAP)
 #define TGOS_IVC_AXVISOR_EPOCH_STRIDE		IVC_LANE_EPOCH_STRIDE
 
 #define TGOS_IVC_REGISTER_BAR			0U
 #define TGOS_IVC_MSIX_BAR			1U
 #define TGOS_IVC_SHARED_BAR			2U
+/* MSI-X capability fields and window masks. The message control word is the
+ * upper half of the capability's first dword and encodes the vector count as
+ * `vectors - 1`; the table and PBA dwords each hold a BAR-relative window
+ * offset plus the BAR indicator (BIR). */
+#define TGOS_IVC_MSIX_TABLE_SIZE_MASK		0x000007ffU
+#define TGOS_IVC_MSIX_WINDOW_OFFSET_MASK	0xfffffff8U
+#define TGOS_IVC_MSIX_TABLE_ENTRY_SIZE		16U
 
 #define TGOS_IVC_PAGE_SIZE			IVC_LANE_ALIGNMENT
 #define TGOS_IVC_STATE_TABLE_SIZE		TGOS_IVC_PAGE_SIZE
@@ -59,16 +68,18 @@
 #define TGOS_IVC_COMMON_SIZE_OFFSET		0x18U
 #define TGOS_IVC_OUTPUT_SIZE_OFFSET		0x1cU
 #define TGOS_IVC_NOTIFICATIONS_ENABLE		BIT(0)
-#define TGOS_IVC_EVENT_VECTOR_0			BIT(0)
+/* Either a peer doorbell or a peer epoch change wakes this endpoint. */
+#define TGOS_IVC_EVENT_STATUS_BITS					\
+	(IVSHMEM_EVENT_STATUS_DOORBELL | IVSHMEM_EVENT_STATUS_PEER_EPOCH)
 #define TGOS_IVC_CMD_INTX_DISABLE		0x00000400U
 #define TGOS_IVC_BAR_PREFETCHABLE		BIT(3)
 #define TGOS_IVC_CAPABILITY_SCAN_LIMIT		48U
 #define TGOS_IVC_CONFIG_SIZE			256U
 #define TGOS_IVC_CONFIG_DWORDS			(TGOS_IVC_CONFIG_SIZE / 4U)
 
-BUILD_ASSERT(TGOS_IVC_LANE_PAYLOAD_OFFSET == 3U * TGOS_IVC_PAGE_SIZE,
-	     "ivshmem lane payload must follow the first three pages");
-BUILD_ASSERT(TGOS_IVC_MESSAGE_CHANNEL_SIZE < TGOS_IVC_LANE_PAYLOAD_OFFSET,
+BUILD_ASSERT(TGOS_IVC_LANE_PAYLOAD_OFFSET == 2U * TGOS_IVC_PAGE_SIZE,
+	     "ivshmem lane payload must follow the two-page message channel");
+BUILD_ASSERT(TGOS_IVC_MESSAGE_CHANNEL_SIZE <= TGOS_IVC_LANE_PAYLOAD_OFFSET,
 	     "ivshmem Message V1 channel must fit before payload");
 BUILD_ASSERT(IS_ENABLED(CONFIG_ARM64),
 	     "TGOS_IVC requires the AArch64 MMU attribute set");
@@ -117,16 +128,23 @@ static bool prepared;
 static bool attempted;
 static int prepare_error;
 
-static bool decode_transport_policy(uint32_t class_revision,
-				    uint32_t protocol, uint32_t *bar2_flags)
+/*
+ * Maps the transport protocol to the BAR2 cache policy. The PCI revision no
+ * longer participates: discovery already required revision 3, and the
+ * capability protocol word alone selects Normal non-cacheable (0x4000) or
+ * Normal write-back (0x4001) shared memory.
+ */
+static bool decode_transport_policy(uint32_t protocol_and_padding,
+				    uint32_t *bar2_flags)
 {
-	if (class_revision == TGOS_IVC_CLASS_REVISION_NC &&
-	    (protocol & 0xffffU) == TGOS_IVC_AXVISOR_PROTOCOL_NC) {
+	if ((protocol_and_padding >> 16) != 0U) {
+		return false;
+	}
+	if (protocol_and_padding == TGOS_IVC_AXVISOR_PROTOCOL_NC) {
 		*bar2_flags = K_MEM_ARM_NORMAL_NC;
 		return true;
 	}
-	if (class_revision == TGOS_IVC_CLASS_REVISION_WB &&
-	    (protocol & 0xffffU) == TGOS_IVC_AXVISOR_PROTOCOL_WB) {
+	if (protocol_and_padding == TGOS_IVC_AXVISOR_PROTOCOL_WB) {
 		*bar2_flags = K_MEM_CACHE_WB;
 		return true;
 	}
@@ -134,7 +152,7 @@ static bool decode_transport_policy(uint32_t class_revision,
 	return false;
 }
 
-static int read_axvisor_capability(pcie_bdf_t bdf, uint32_t class_revision,
+static int read_axvisor_capability(pcie_bdf_t bdf,
 				   struct tgos_ivc_capability *result)
 {
 	uint32_t command = pcie_conf_read(bdf, PCIE_CONF_CMDSTAT);
@@ -190,13 +208,12 @@ static int read_axvisor_capability(pcie_bdf_t bdf, uint32_t class_revision,
 				pcie_conf_read(bdf, pointer + 7U);
 			max_peers = pcie_conf_read(bdf, pointer + 8U);
 
-			if (!decode_transport_policy(class_revision, protocol,
-						     &bar2_flags)) {
+			if (!decode_transport_policy(protocol, &bar2_flags)) {
 				return -EPROTO;
 			}
 			if (magic != TGOS_IVC_AXVISOR_CAP_MAGIC ||
-			    (features &
-			     TGOS_IVC_AXVISOR_FEATURE_PEER_EPOCH) == 0U ||
+			    (features & TGOS_IVC_AXVISOR_REQUIRED_FEATURES) !=
+				    TGOS_IVC_AXVISOR_REQUIRED_FEATURES ||
 			    (common_size % TGOS_IVC_PAGE_SIZE) != 0U ||
 			    (bar2_flags == K_MEM_CACHE_WB &&
 			     common_size != 0U) ||
@@ -219,24 +236,24 @@ static int read_axvisor_capability(pcie_bdf_t bdf, uint32_t class_revision,
 			     TGOS_IVC_STATE_TABLE_SIZE)) {
 				return -EPROTO;
 			}
-			if (max_peers != TGOS_IVC_LEGACY_PEERS &&
-			    ((features &
-			      TGOS_IVC_AXVISOR_FEATURE_MESSAGE_LANES) == 0U ||
-			     common_size != 0U)) {
-				return -EOPNOTSUPP;
-			}
 			if ((features &
 			     TGOS_IVC_AXVISOR_FEATURE_MESSAGE_LANES) != 0U) {
 				size_t stride;
 
-				if (max_peers == TGOS_IVC_LEGACY_PEERS ||
+				if (common_size != 0U ||
+				    max_peers < IVC_LANE_MIN_PEERS ||
 				    ivc_lane_stride(max_peers,
 						    advertised_output_size,
-						    &stride) != 0) {
+						    &stride) != 0 ||
+				    (uint64_t)(max_peers - 1U) *
+						    IVC_LANE_PAYLOAD_OFFSET >
+					    advertised_output_size) {
 					return -EOPNOTSUPP;
 				}
-			} else if (advertised_output_size <
-				   TGOS_IVC_MESSAGE_CHANNEL_SIZE) {
+			} else if (max_peers != TGOS_IVC_LEGACY_PEERS ||
+				   advertised_output_size <
+					   TGOS_IVC_MESSAGE_CHANNEL_SIZE) {
+				/* Without lanes the only admitted shape is the pair. */
 				return -EOPNOTSUPP;
 			}
 
@@ -321,20 +338,57 @@ static void unmap_region(uint8_t *mapped, size_t size)
 	}
 }
 
+/*
+ * Proves the BAR1 MSI-X table and PBA windows during admission, before
+ * anything programs them.
+ *
+ * This client never maps BAR1: the Zephyr PCIe host owns the table and PBA.
+ * It still proves the windows the host will program, because an endpoint whose
+ * table or PBA does not sit inside its own BAR cannot deliver the doorbell
+ * vector. Both BAR indicators must select BAR1, the vector count in the
+ * message control word sizes the table and PBA, and both windows must stay
+ * inside the assigned BAR1 range without overlapping each other.
+ */
 static int validate_msix_bar(pcie_bdf_t bdf)
 {
+	struct pcie_bar bar1;
 	uint32_t capability = pcie_get_cap(bdf, PCI_CAP_ID_MSIX);
+	uint32_t control;
 	uint32_t table;
 	uint32_t pba;
+	uint32_t entries;
+	uint64_t table_start;
+	uint64_t table_end;
+	uint64_t pba_start;
+	uint64_t pba_end;
 
 	if (capability == 0U) {
 		return -ENODEV;
 	}
+	/* The platform already resolves the BAR1 aperture; reuse it instead of
+	 * re-deriving a range from the BAR registers. */
+	if (!pcie_get_mbar(bdf, TGOS_IVC_MSIX_BAR, &bar1)) {
+		return -ENODEV;
+	}
 
+	control = pcie_conf_read(bdf, capability) >> 16;
 	table = pcie_conf_read(bdf, capability + PCIE_MSIX_TR);
 	pba = pcie_conf_read(bdf, capability + PCIE_MSIX_PBA);
 	if ((table & PCIE_MSIX_TR_BIR) != TGOS_IVC_MSIX_BAR ||
 	    (pba & PCIE_MSIX_PBA_BIR) != TGOS_IVC_MSIX_BAR) {
+		return -EPROTO;
+	}
+
+	/* The encoded table size is `vectors - 1`, so the advertised vector
+	 * count is always at least one and always sizes a non-empty table. */
+	entries = (control & TGOS_IVC_MSIX_TABLE_SIZE_MASK) + 1U;
+	table_start = (uint64_t)(table & TGOS_IVC_MSIX_WINDOW_OFFSET_MASK);
+	table_end = table_start +
+		    (uint64_t)entries * TGOS_IVC_MSIX_TABLE_ENTRY_SIZE;
+	pba_start = (uint64_t)(pba & TGOS_IVC_MSIX_WINDOW_OFFSET_MASK);
+	pba_end = pba_start + ((uint64_t)entries + 7U) / 8U;
+	if (table_end > (uint64_t)bar1.size || pba_end > (uint64_t)bar1.size ||
+	    (table_start < pba_end && pba_start < table_end)) {
 		return -EPROTO;
 	}
 
@@ -347,7 +401,11 @@ static int read_strict_profile(pcie_bdf_t bdf,
 	uint32_t class_revision = pcie_conf_read(bdf, PCIE_CONF_CLASSREV);
 	int result;
 
-	result = read_axvisor_capability(bdf, class_revision, capability);
+	/* A revision mismatch is another device, never a silently bound one. */
+	if (class_revision != TGOS_IVC_CLASS_REVISION) {
+		return -ENODEV;
+	}
+	result = read_axvisor_capability(bdf, capability);
 	if (result != 0) {
 		return result;
 	}
@@ -491,6 +549,8 @@ static int fill_platform_view(uint16_t target_peer,
 	view->local_epoch = local_epoch;
 	view->peer_epoch = peer_epoch;
 	view->lane_size = local_lane.length;
+	view->output_size = output_size;
+	view->max_peers = max_peers;
 	return 0;
 }
 
@@ -701,7 +761,7 @@ static int prepare_once(void)
 	}
 
 	k_sem_reset(&tgos_ivc_event_sem);
-	sys_write32(TGOS_IVC_EVENT_VECTOR_0,
+	sys_write32(TGOS_IVC_EVENT_STATUS_BITS,
 		    (mm_reg_t)(uintptr_t)
 			    (registers + TGOS_IVC_EVENT_STATUS_OFFSET));
 
@@ -847,7 +907,7 @@ void tgos_ivc_backend_reset_event(void)
 {
 	k_sem_reset(&tgos_ivc_event_sem);
 	if (prepared && registers != NULL) {
-		sys_write32(TGOS_IVC_EVENT_VECTOR_0,
+		sys_write32(TGOS_IVC_EVENT_STATUS_BITS,
 			    (mm_reg_t)(uintptr_t)
 				    (registers +
 				     TGOS_IVC_EVENT_STATUS_OFFSET));
@@ -863,12 +923,12 @@ void tgos_ivc_backend_take_events(void)
 	}
 
 	pending = sys_read32((mm_reg_t)(uintptr_t)
-			     (registers + TGOS_IVC_EVENT_STATUS_OFFSET));
-	if ((pending & TGOS_IVC_EVENT_VECTOR_0) != 0U) {
-		sys_write32(pending & TGOS_IVC_EVENT_VECTOR_0,
-			    (mm_reg_t)(uintptr_t)
-				    (registers +
-				     TGOS_IVC_EVENT_STATUS_OFFSET));
+			     (registers + TGOS_IVC_EVENT_STATUS_OFFSET)) &
+		  TGOS_IVC_EVENT_STATUS_BITS;
+	if (pending != 0U) {
+		sys_write32(pending, (mm_reg_t)(uintptr_t)
+					     (registers +
+					      TGOS_IVC_EVENT_STATUS_OFFSET));
 	}
 }
 
@@ -899,6 +959,39 @@ int tgos_ivc_backend_wait_event(int32_t timeout_ms)
 int64_t tgos_ivc_backend_now_ms(void)
 {
 	return k_uptime_get();
+}
+
+int tgos_ivc_backend_take_doorbell_sources(uint32_t *sources)
+{
+	if (sources == NULL) {
+		return -EINVAL;
+	}
+	if (!prepared || registers == NULL) {
+		return -ENODEV;
+	}
+
+	for (uint32_t index = 0U; index < IVSHMEM_DOORBELL_BITMAP_WORDS;
+	     index++) {
+		sources[index] = sys_read32(
+			(mm_reg_t)(uintptr_t)(registers +
+					     IVSHMEM_DOORBELL_BITMAP_OFFSET +
+					     index * sizeof(uint32_t)));
+	}
+	/*
+	 * Write-one-to-clear exactly the observed snapshot so a peer that rings
+	 * between the read and this write keeps its new bit for the next call.
+	 */
+	for (uint32_t index = 0U; index < IVSHMEM_DOORBELL_BITMAP_WORDS;
+	     index++) {
+		if (sources[index] != 0U) {
+			sys_write32(sources[index],
+				    (mm_reg_t)(uintptr_t)(registers +
+							 IVSHMEM_DOORBELL_BITMAP_OFFSET +
+							 index *
+								 sizeof(uint32_t)));
+		}
+	}
+	return 0;
 }
 
 int tgos_ivc_backend_epochs(

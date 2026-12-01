@@ -47,6 +47,19 @@ pub enum IvshmemMessageError {
     /// The two direct-mapped output ranges overlap.
     #[error("the local and peer output regions overlap")]
     OverlappingRegions,
+    /// A lane attachment did not use the layout's exact lane stride.
+    #[error(
+        "ivshmem lane attachment requires the {lane_stride}-byte lane stride, got local={local}, \
+         peer={peer}"
+    )]
+    LaneLengthMismatch {
+        /// Local range length supplied by the caller.
+        local: usize,
+        /// Peer range length supplied by the caller.
+        peer: usize,
+        /// Lane stride required by the negotiated lane layout.
+        lane_stride: usize,
+    },
     /// A published channel header describes a different shared-memory layout.
     #[error(
         "the {role:?} region has an unsupported ivshmem message layout: magic={magic:#x}, \

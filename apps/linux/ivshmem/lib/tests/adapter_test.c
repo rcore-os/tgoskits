@@ -81,37 +81,67 @@ static void put_le32(uint8_t *bytes, size_t offset, uint32_t value)
     bytes[offset + 3] = (uint8_t)(value >> 24);
 }
 
+/* Offsets inside the fixture config image. */
+#define CONFIG_REVISION_OFFSET 0x08
+#define CONFIG_MSIX_CAPABILITY 0x40
+#define CONFIG_TRANSPORT_CAPABILITY 0x4c
+#define CONFIG_TRANSPORT_BODY (CONFIG_TRANSPORT_CAPABILITY + 2)
+/* MSI-X capability fields, relative to the capability header. */
+#define MSIX_MESSAGE_CONTROL 0x02
+#define MSIX_TABLE 0x04
+#define MSIX_PBA 0x08
+/* Fixture MSI-X geometry: two vectors in a 4 KiB BAR1, table then PBA. */
+#define FIXTURE_MSIX_ENTRIES 2u
+#define FIXTURE_MSIX_TABLE_OFFSET 0x000u
+#define FIXTURE_MSIX_PBA_OFFSET 0x800u
+#define FIXTURE_BAR1_SIZE 0x1000u
+/* Body-relative offsets of the transport capability fields. */
+#define BODY_LENGTH 0x00
+#define BODY_VERSION 0x01
+#define BODY_MAGIC 0x02
+#define BODY_PROTOCOL 0x06
+#define BODY_FEATURES 0x0a
+#define BODY_EPOCH_OFFSET 0x0e
+#define BODY_EPOCH_STRIDE 0x12
+#define BODY_COMMON_SIZE 0x16
+#define BODY_OUTPUT_SIZE 0x1a
+#define BODY_MAX_PEERS 0x1e
+
 /* Builds a Type-0 config image with MSI-X first and the AxVisor transport
  * capability second. The VID:DID is intentionally the QEMU alias, so these
- * fixtures also prove that discovery requires the full AxVisor signature. */
-static void write_config(const char *dir, uint8_t revision)
+ * fixtures also prove that discovery requires the full AxVisor signature.
+ * The MSI-X capability declares its two windows inside BAR1: the table at
+ * FIXTURE_MSIX_TABLE_OFFSET and the PBA at FIXTURE_MSIX_PBA_OFFSET. */
+static void write_config(const char *dir, uint16_t protocol)
 {
     char path[512];
     FILE *file;
     uint8_t config[256] = { 0 };
-    const size_t transport = 0x4c;
-    const size_t body = transport + IVSHMEM_CAPABILITY_HEADER_SIZE;
-    const uint16_t protocol = revision == IVSHMEM_REVISION_WB
-                                  ? IVSHMEM_TRANSPORT_PROTOCOL_WB
-                                  : IVSHMEM_TRANSPORT_PROTOCOL_NC;
+    const size_t body = CONFIG_TRANSPORT_BODY;
 
-    config[8] = revision;
+    config[CONFIG_REVISION_OFFSET] = IVSHMEM_REVISION;
     config[IVSHMEM_CONFIG_STATUS_OFFSET] |=
         (uint8_t)IVSHMEM_CONFIG_STATUS_CAPABILITY_LIST;
-    config[IVSHMEM_CONFIG_CAPABILITY_POINTER_OFFSET] = 0x40;
-    config[0x40] = 0x11;
-    config[0x41] = (uint8_t)transport;
-    config[transport] = IVSHMEM_CAP_ID_VENDOR;
-    config[body] = IVSHMEM_TRANSPORT_CAP_LENGTH;
-    config[body + 1] = IVSHMEM_TRANSPORT_CAP_VERSION;
-    put_le32(config, body + 2, IVSHMEM_TRANSPORT_CAP_MAGIC);
-    put_le16(config, body + 6, protocol);
-    put_le32(config, body + 10, IVSHMEM_TRANSPORT_FEATURE_PEER_EPOCH);
-    put_le32(config, body + 14, IVSHMEM_STATE_EPOCH_OFFSET);
-    put_le32(config, body + 18, IVSHMEM_STATE_EPOCH_STRIDE);
-    put_le32(config, body + 22, 0);
-    put_le32(config, body + 26, 0x7000);
-    put_le32(config, body + 30, 2);
+    config[IVSHMEM_CONFIG_CAPABILITY_POINTER_OFFSET] = CONFIG_MSIX_CAPABILITY;
+    config[CONFIG_MSIX_CAPABILITY] = 0x11;
+    config[CONFIG_MSIX_CAPABILITY + 1] = (uint8_t)CONFIG_TRANSPORT_CAPABILITY;
+    put_le16(config, CONFIG_MSIX_CAPABILITY + MSIX_MESSAGE_CONTROL,
+             FIXTURE_MSIX_ENTRIES - 1u);
+    put_le32(config, CONFIG_MSIX_CAPABILITY + MSIX_TABLE,
+             FIXTURE_MSIX_TABLE_OFFSET | IVSHMEM_BAR_MSIX);
+    put_le32(config, CONFIG_MSIX_CAPABILITY + MSIX_PBA,
+             FIXTURE_MSIX_PBA_OFFSET | IVSHMEM_BAR_MSIX);
+    config[CONFIG_TRANSPORT_CAPABILITY] = IVSHMEM_CAP_ID_VENDOR;
+    config[body + BODY_LENGTH] = IVSHMEM_TRANSPORT_CAP_LENGTH;
+    config[body + BODY_VERSION] = IVSHMEM_TRANSPORT_CAP_VERSION;
+    put_le32(config, body + BODY_MAGIC, IVSHMEM_TRANSPORT_CAP_MAGIC);
+    put_le16(config, body + BODY_PROTOCOL, protocol);
+    put_le32(config, body + BODY_FEATURES, IVSHMEM_TRANSPORT_REQUIRED_FEATURES);
+    put_le32(config, body + BODY_EPOCH_OFFSET, IVSHMEM_STATE_EPOCH_OFFSET);
+    put_le32(config, body + BODY_EPOCH_STRIDE, IVSHMEM_STATE_EPOCH_STRIDE);
+    put_le32(config, body + BODY_COMMON_SIZE, 0);
+    put_le32(config, body + BODY_OUTPUT_SIZE, 0x7000);
+    put_le32(config, body + BODY_MAX_PEERS, 2);
     snprintf(path, sizeof(path), "%s/config", dir);
     file = fopen(path, "wb");
     if (file == NULL) {
@@ -122,16 +152,11 @@ static void write_config(const char *dir, uint8_t revision)
     fclose(file);
 }
 
-static void patch_config_u32(const char *dir, long offset, uint32_t value)
+static void patch_config(const char *dir, long offset, const uint8_t *bytes,
+                         size_t len)
 {
     char path[512];
     FILE *file;
-    uint8_t bytes[4] = {
-        (uint8_t)value,
-        (uint8_t)(value >> 8),
-        (uint8_t)(value >> 16),
-        (uint8_t)(value >> 24),
-    };
 
     snprintf(path, sizeof(path), "%s/config", dir);
     file = fopen(path, "r+b");
@@ -140,25 +165,65 @@ static void patch_config_u32(const char *dir, long offset, uint32_t value)
         exit(2);
     }
     if (fseek(file, offset, SEEK_SET) != 0 ||
-        fwrite(bytes, 1, sizeof(bytes), file) != sizeof(bytes)) {
+        fwrite(bytes, 1, len, file) != len) {
         fprintf(stderr, "cannot patch %s\n", path);
         exit(2);
     }
     fclose(file);
 }
 
-static void make_device(const char *root, const char *bdf, uint8_t revision,
+static void patch_config_u8(const char *dir, long offset, uint8_t value)
+{
+    patch_config(dir, offset, &value, sizeof(value));
+}
+
+static void patch_config_u32(const char *dir, long offset, uint32_t value)
+{
+    const uint8_t bytes[4] = {
+        (uint8_t)value,
+        (uint8_t)(value >> 8),
+        (uint8_t)(value >> 16),
+        (uint8_t)(value >> 24),
+    };
+
+    patch_config(dir, offset, bytes, sizeof(bytes));
+}
+
+static void patch_config_u16(const char *dir, long offset, uint16_t value)
+{
+    const uint8_t bytes[2] = {
+        (uint8_t)value,
+        (uint8_t)(value >> 8),
+    };
+
+    patch_config(dir, offset, bytes, sizeof(bytes));
+}
+
+static void write_resource(const char *dir, const unsigned long bars[6][3]);
+
+/* Default BAR layout of one fixture: BAR0 registers, the BAR1 MSI-X window
+ * declared by write_config(), and a prefetchable BAR2 shared window. */
+static const unsigned long fixture_bars[6][3] = {
+    { 0x0c000000, 0x0c000fff, 0x200 }, /* BAR0: 4 KiB register page */
+    { 0x0c080000, 0x0c080000 + FIXTURE_BAR1_SIZE - 1u, 0x200 }, /* BAR1 */
+    { 0x0c100000, 0x0c10ffff, 0x2200 }, /* BAR2: prefetchable shared RAM */
+    { 0, 0, 0 },
+    { 0, 0, 0 },
+    { 0, 0, 0 },
+};
+
+static void make_device(const char *root, const char *bdf, uint16_t protocol,
                         uint16_t vendor, uint16_t device, unsigned long class)
 {
     char dir[256];
+    char path[512];
+    char value[32];
 
     snprintf(dir, sizeof(dir), "%s/%s", root, bdf);
     if (mkdir(dir, 0755) != 0 && errno != EEXIST) {
         perror(dir);
         exit(2);
     }
-    char path[512];
-    char value[32];
     snprintf(path, sizeof(path), "%s/vendor", dir);
     snprintf(value, sizeof(value), "0x%04x\n", vendor);
     write_file(path, value);
@@ -168,7 +233,8 @@ static void make_device(const char *root, const char *bdf, uint8_t revision,
     snprintf(path, sizeof(path), "%s/class", dir);
     snprintf(value, sizeof(value), "0x%06lx\n", class);
     write_file(path, value);
-    write_config(dir, revision);
+    write_config(dir, protocol);
+    write_resource(dir, fixture_bars);
 }
 
 /* Writes the six-line sysfs resource table: start end flags per BAR. */
@@ -215,18 +281,9 @@ static void make_full_ivshmem(const char *root, const char *bdf)
 {
     char dir[256];
 
-    make_device(root, bdf, IVSHMEM_REVISION, IVSHMEM_VENDOR_ID,
+    make_device(root, bdf, IVSHMEM_TRANSPORT_PROTOCOL_NC, IVSHMEM_VENDOR_ID,
                 IVSHMEM_DEVICE_ID, IVSHMEM_CLASS);
     snprintf(dir, sizeof(dir), "%s/%s", root, bdf);
-    const unsigned long bars[6][3] = {
-        { 0x0c000000, 0x0c000fff, 0x200 }, /* BAR0: 4 KiB register page */
-        { 0, 0, 0 },
-        { 0x0c100000, 0x0c10ffff, 0x2200 }, /* BAR2: prefetchable shared RAM */
-        { 0, 0, 0 },
-        { 0, 0, 0 },
-        { 0, 0, 0 },
-    };
-    write_resource(dir, bars);
     make_resource_file(dir, "resource0", 0x1000);
     make_resource_file(dir, "resource2_wc", 0x10000);
 }
@@ -253,8 +310,9 @@ static void test_single_device_is_found(char *root)
 
         CHECK_EQ(strcmp(dev->bdf, "0000:00:01.0"), 0);
         CHECK_EQ(ivshmem_transport_features(dev),
-                 IVSHMEM_TRANSPORT_FEATURE_PEER_EPOCH);
+                 IVSHMEM_TRANSPORT_REQUIRED_FEATURES);
         CHECK_EQ(ivshmem_transport_features(NULL), 0);
+        /* The non-cacheable protocol is selected by the capability alone. */
         CHECK_EQ(ivshmem_bar2_is_write_back(dev), 0);
         CHECK_EQ(ivshmem_bar2_is_write_back(NULL), 0);
         CHECK(input >= 0);
@@ -276,42 +334,42 @@ static void test_single_device_is_found(char *root)
     }
 }
 
-static void test_transport_features_are_published_after_validation(char *root)
+static void test_write_back_protocol_selects_the_wb_transport(char *root)
 {
     struct ivshmem_device *dev = NULL;
-    char dir[256];
-    const uint32_t features = IVSHMEM_TRANSPORT_FEATURE_PEER_EPOCH |
-                              IVSHMEM_TRANSPORT_FEATURE_MESSAGE_LANES;
 
-    make_full_ivshmem(root, "0000:00:01.0");
-    snprintf(dir, sizeof(dir), "%s/0000:00:01.0", root);
-    patch_config_u32(dir, 0x58, features);
-    patch_config_u32(dir, 0x68, 0x6000);
-    patch_config_u32(dir, 0x6c, 3);
-
+    make_device(root, "0000:00:01.0", IVSHMEM_TRANSPORT_PROTOCOL_WB,
+                IVSHMEM_VENDOR_ID, IVSHMEM_DEVICE_ID, IVSHMEM_CLASS);
     CHECK_EQ(ivshmem_find_at(root, "0000:00:01.0", &dev), IVSHMEM_OK);
     CHECK(dev != NULL);
     if (dev != NULL) {
-        CHECK_EQ(ivshmem_transport_features(dev), features);
+        CHECK_EQ(ivshmem_bar2_is_write_back(dev), 1);
+        CHECK_EQ(ivshmem_transport_features(dev),
+                 IVSHMEM_TRANSPORT_REQUIRED_FEATURES);
         ivshmem_device_close(dev);
     }
 }
 
-static void test_featureless_three_peer_raw_profile_is_discovered(char *root)
+static void test_message_lane_profile_is_discovered(char *root)
 {
     struct ivshmem_device *dev = NULL;
     char dir[256];
+    const uint32_t lane_features =
+        IVSHMEM_TRANSPORT_REQUIRED_FEATURES |
+        IVSHMEM_TRANSPORT_FEATURE_MESSAGE_LANES;
 
     make_full_ivshmem(root, "0000:00:01.0");
     snprintf(dir, sizeof(dir), "%s/0000:00:01.0", root);
-    patch_config_u32(dir, 0x68, 0x5000);
-    patch_config_u32(dir, 0x6c, 3);
+    patch_config_u32(dir, CONFIG_TRANSPORT_BODY + BODY_FEATURES,
+                     lane_features);
+    /* Three peers need two lanes: 2 * 8192 fits a 16 KiB output exactly. */
+    patch_config_u32(dir, CONFIG_TRANSPORT_BODY + BODY_OUTPUT_SIZE, 0x4000);
+    patch_config_u32(dir, CONFIG_TRANSPORT_BODY + BODY_MAX_PEERS, 3);
 
     CHECK_EQ(ivshmem_find_at(root, "0000:00:01.0", &dev), IVSHMEM_OK);
     CHECK(dev != NULL);
     if (dev != NULL) {
-        CHECK_EQ(ivshmem_transport_features(dev),
-                 IVSHMEM_TRANSPORT_FEATURE_PEER_EPOCH);
+        CHECK_EQ(ivshmem_transport_features(dev), lane_features);
         ivshmem_device_close(dev);
     }
 }
@@ -342,117 +400,231 @@ static void test_two_devices_require_an_explicit_bdf(char *root)
     }
 }
 
-static void test_unsupported_revision_fails_the_profile(char *root)
+static void test_legacy_revisions_are_rejected(char *root)
 {
+    static const uint8_t legacy[] = { 0x01, 0x02, 0x00, 0x04 };
     struct ivshmem_device *dev = NULL;
+    char dir[256];
 
-    /* Identity matches but the revision byte belongs to another profile. */
-    make_device(root, "0000:00:03.0", 0x03, IVSHMEM_VENDOR_ID,
-                IVSHMEM_DEVICE_ID, IVSHMEM_CLASS);
-    CHECK_EQ(ivshmem_find_at(root, NULL, &dev), IVSHMEM_ERR_PROFILE);
-    CHECK_EQ(ivshmem_find_at(root, "0000:00:03.0", &dev), IVSHMEM_ERR_PROFILE);
-    CHECK(dev == NULL);
+    for (size_t index = 0; index < sizeof(legacy); index++) {
+        char bdf[16];
+
+        snprintf(bdf, sizeof(bdf), "0000:00:%02x.0", (unsigned)(index + 1));
+        make_full_ivshmem(root, bdf);
+        snprintf(dir, sizeof(dir), "%s/%s", root, bdf);
+        patch_config_u8(dir, CONFIG_REVISION_OFFSET, legacy[index]);
+        CHECK_EQ(ivshmem_find_at(root, bdf, &dev), IVSHMEM_ERR_PROFILE);
+        CHECK(dev == NULL);
+    }
 }
 
-static void test_revision_and_protocol_are_strictly_paired(char *root)
+static void test_capability_version_and_protocol_are_enforced(char *root)
 {
     struct ivshmem_device *dev = NULL;
     char dir[256];
 
-    make_device(root, "0000:00:01.0", IVSHMEM_REVISION_NC,
-                IVSHMEM_VENDOR_ID, IVSHMEM_DEVICE_ID, IVSHMEM_CLASS);
+    /* Capability version 1 belongs to the retired profile. */
+    make_full_ivshmem(root, "0000:00:01.0");
     snprintf(dir, sizeof(dir), "%s/0000:00:01.0", root);
-    patch_config_u32(dir, 0x54, IVSHMEM_TRANSPORT_PROTOCOL_WB);
+    patch_config_u8(dir, CONFIG_TRANSPORT_BODY + BODY_VERSION, 0x01);
     CHECK_EQ(ivshmem_find_at(root, "0000:00:01.0", &dev),
              IVSHMEM_ERR_PROFILE);
     CHECK(dev == NULL);
 
-    make_device(root, "0000:00:02.0", IVSHMEM_REVISION_WB,
-                IVSHMEM_VENDOR_ID, IVSHMEM_DEVICE_ID, IVSHMEM_CLASS);
+    /* An unknown protocol word is rejected. */
+    make_full_ivshmem(root, "0000:00:02.0");
     snprintf(dir, sizeof(dir), "%s/0000:00:02.0", root);
-    patch_config_u32(dir, 0x54, IVSHMEM_TRANSPORT_PROTOCOL_NC);
+    patch_config_u32(dir, CONFIG_TRANSPORT_BODY + BODY_PROTOCOL, 0x4002);
     CHECK_EQ(ivshmem_find_at(root, "0000:00:02.0", &dev),
              IVSHMEM_ERR_PROFILE);
     CHECK(dev == NULL);
 
-    make_device(root, "0000:00:03.0", IVSHMEM_REVISION_NC,
-                IVSHMEM_VENDOR_ID, IVSHMEM_DEVICE_ID, IVSHMEM_CLASS);
+    /* The protocol half-word has a reserved upper word. */
+    make_full_ivshmem(root, "0000:00:03.0");
     snprintf(dir, sizeof(dir), "%s/0000:00:03.0", root);
-    patch_config_u32(dir, 0x54,
+    patch_config_u32(dir, CONFIG_TRANSPORT_BODY + BODY_PROTOCOL,
                      IVSHMEM_TRANSPORT_PROTOCOL_NC | (1u << 16));
     CHECK_EQ(ivshmem_find_at(root, "0000:00:03.0", &dev),
              IVSHMEM_ERR_PROFILE);
     CHECK(dev == NULL);
+
+    /* A truncated capability length is rejected. */
+    make_full_ivshmem(root, "0000:00:04.0");
+    snprintf(dir, sizeof(dir), "%s/0000:00:04.0", root);
+    patch_config_u8(dir, CONFIG_TRANSPORT_BODY + BODY_LENGTH, 0x20);
+    CHECK_EQ(ivshmem_find_at(root, "0000:00:04.0", &dev),
+             IVSHMEM_ERR_PROFILE);
+    CHECK(dev == NULL);
 }
 
-static void test_wb_profile_rules(char *root)
+static void test_required_feature_bits_are_enforced(char *root)
 {
-    const uint32_t lane_features = IVSHMEM_TRANSPORT_FEATURE_PEER_EPOCH |
-                                   IVSHMEM_TRANSPORT_FEATURE_MESSAGE_LANES;
+    static const uint32_t missing[] = {
+        0,
+        IVSHMEM_TRANSPORT_FEATURE_PEER_EPOCH,
+        IVSHMEM_TRANSPORT_FEATURE_DOORBELL_BITMAP,
+        IVSHMEM_TRANSPORT_FEATURE_MESSAGE_LANES,
+    };
     struct ivshmem_device *dev = NULL;
     char dir[256];
 
-    make_device(root, "0000:00:01.0", IVSHMEM_REVISION_WB,
-                IVSHMEM_VENDOR_ID, IVSHMEM_DEVICE_ID, IVSHMEM_CLASS);
-    CHECK_EQ(ivshmem_find_at(root, "0000:00:01.0", &dev), IVSHMEM_OK);
-    CHECK(dev != NULL);
-    if (dev != NULL) {
-        CHECK_EQ(ivshmem_bar2_is_write_back(dev), 1);
-    }
-    ivshmem_device_close(dev);
-    dev = NULL;
+    for (size_t index = 0; index < sizeof(missing) / sizeof(missing[0]);
+         index++) {
+        char bdf[16];
 
-    /* A non-pair WB profile must advertise message lanes. */
-    make_device(root, "0000:00:02.0", IVSHMEM_REVISION_WB,
-                IVSHMEM_VENDOR_ID, IVSHMEM_DEVICE_ID, IVSHMEM_CLASS);
+        snprintf(bdf, sizeof(bdf), "0000:00:%02x.0", (unsigned)(index + 1));
+        make_full_ivshmem(root, bdf);
+        snprintf(dir, sizeof(dir), "%s/%s", root, bdf);
+        patch_config_u32(dir, CONFIG_TRANSPORT_BODY + BODY_FEATURES,
+                         missing[index]);
+        CHECK_EQ(ivshmem_find_at(root, bdf, &dev), IVSHMEM_ERR_PROFILE);
+        CHECK(dev == NULL);
+    }
+}
+
+static void test_epoch_layout_is_fixed(char *root)
+{
+    struct ivshmem_device *dev = NULL;
+    char dir[256];
+
+    /* The retired 0x100 base is no longer accepted. */
+    make_full_ivshmem(root, "0000:00:01.0");
+    snprintf(dir, sizeof(dir), "%s/0000:00:01.0", root);
+    patch_config_u32(dir, CONFIG_TRANSPORT_BODY + BODY_EPOCH_OFFSET, 0x100);
+    CHECK_EQ(ivshmem_find_at(root, "0000:00:01.0", &dev),
+             IVSHMEM_ERR_PROFILE);
+    CHECK(dev == NULL);
+
+    /* The stride is fixed at eight bytes for every peer count. */
+    make_full_ivshmem(root, "0000:00:02.0");
     snprintf(dir, sizeof(dir), "%s/0000:00:02.0", root);
-    patch_config_u32(dir, 0x68, 0x6000);
-    patch_config_u32(dir, 0x6c, 3);
+    patch_config_u32(dir, CONFIG_TRANSPORT_BODY + BODY_EPOCH_STRIDE, 16);
+    CHECK_EQ(ivshmem_find_at(root, "0000:00:02.0", &dev),
+             IVSHMEM_ERR_PROFILE);
+    CHECK(dev == NULL);
+}
+
+static void test_geometry_rules(char *root)
+{
+    const uint32_t lane_features =
+        IVSHMEM_TRANSPORT_REQUIRED_FEATURES |
+        IVSHMEM_TRANSPORT_FEATURE_MESSAGE_LANES;
+    struct ivshmem_device *dev = NULL;
+    char dir[256];
+
+    /* Without lanes only the two-peer link is admitted. */
+    make_full_ivshmem(root, "0000:00:01.0");
+    snprintf(dir, sizeof(dir), "%s/0000:00:01.0", root);
+    patch_config_u32(dir, CONFIG_TRANSPORT_BODY + BODY_OUTPUT_SIZE, 0x5000);
+    patch_config_u32(dir, CONFIG_TRANSPORT_BODY + BODY_MAX_PEERS, 3);
+    CHECK_EQ(ivshmem_find_at(root, "0000:00:01.0", &dev),
+             IVSHMEM_ERR_PROFILE);
+    CHECK(dev == NULL);
+
+    /* A single peer is not an admitted shape either. */
+    make_full_ivshmem(root, "0000:00:02.0");
+    snprintf(dir, sizeof(dir), "%s/0000:00:02.0", root);
+    patch_config_u32(dir, CONFIG_TRANSPORT_BODY + BODY_MAX_PEERS, 1);
     CHECK_EQ(ivshmem_find_at(root, "0000:00:02.0", &dev),
              IVSHMEM_ERR_PROFILE);
     CHECK(dev == NULL);
 
-    /* A legacy pair cannot claim the lane layout. */
-    make_device(root, "0000:00:03.0", IVSHMEM_REVISION_WB,
+    /* Write-back requires a private output, so no common section. */
+    make_device(root, "0000:00:03.0", IVSHMEM_TRANSPORT_PROTOCOL_WB,
                 IVSHMEM_VENDOR_ID, IVSHMEM_DEVICE_ID, IVSHMEM_CLASS);
     snprintf(dir, sizeof(dir), "%s/0000:00:03.0", root);
-    patch_config_u32(dir, 0x58, lane_features);
+    patch_config_u32(dir, CONFIG_TRANSPORT_BODY + BODY_COMMON_SIZE, 0x1000);
     CHECK_EQ(ivshmem_find_at(root, "0000:00:03.0", &dev),
              IVSHMEM_ERR_PROFILE);
     CHECK(dev == NULL);
 
-    /* WB lane profiles require no common section and a 12 KiB lane stride. */
-    make_device(root, "0000:00:04.0", IVSHMEM_REVISION_WB,
+    /* Lanes require no common section. */
+    make_device(root, "0000:00:04.0", IVSHMEM_TRANSPORT_PROTOCOL_WB,
                 IVSHMEM_VENDOR_ID, IVSHMEM_DEVICE_ID, IVSHMEM_CLASS);
     snprintf(dir, sizeof(dir), "%s/0000:00:04.0", root);
-    patch_config_u32(dir, 0x58, lane_features);
-    patch_config_u32(dir, 0x68, 0x6000);
-    patch_config_u32(dir, 0x6c, 3);
-    CHECK_EQ(ivshmem_find_at(root, "0000:00:04.0", &dev), IVSHMEM_OK);
-    CHECK(dev != NULL);
-    ivshmem_device_close(dev);
-    dev = NULL;
+    patch_config_u32(dir, CONFIG_TRANSPORT_BODY + BODY_FEATURES,
+                     lane_features);
+    patch_config_u32(dir, CONFIG_TRANSPORT_BODY + BODY_COMMON_SIZE, 0x1000);
+    patch_config_u32(dir, CONFIG_TRANSPORT_BODY + BODY_OUTPUT_SIZE, 0x4000);
+    patch_config_u32(dir, CONFIG_TRANSPORT_BODY + BODY_MAX_PEERS, 3);
+    CHECK_EQ(ivshmem_find_at(root, "0000:00:04.0", &dev),
+             IVSHMEM_ERR_PROFILE);
+    CHECK(dev == NULL);
 
-    make_device(root, "0000:00:05.0", IVSHMEM_REVISION_WB,
-                IVSHMEM_VENDOR_ID, IVSHMEM_DEVICE_ID, IVSHMEM_CLASS);
+    /* Two peers cannot advertise lanes. */
+    make_full_ivshmem(root, "0000:00:05.0");
     snprintf(dir, sizeof(dir), "%s/0000:00:05.0", root);
-    patch_config_u32(dir, 0x58, lane_features);
-    patch_config_u32(dir, 0x64, IVSHMEM_REG_PAGE_SIZE);
-    patch_config_u32(dir, 0x68, 0x6000);
-    patch_config_u32(dir, 0x6c, 3);
+    patch_config_u32(dir, CONFIG_TRANSPORT_BODY + BODY_FEATURES,
+                     lane_features);
     CHECK_EQ(ivshmem_find_at(root, "0000:00:05.0", &dev),
              IVSHMEM_ERR_PROFILE);
     CHECK(dev == NULL);
 
-    make_device(root, "0000:00:06.0", IVSHMEM_REVISION_WB,
-                IVSHMEM_VENDOR_ID, IVSHMEM_DEVICE_ID, IVSHMEM_CLASS);
+    /* 101 peers exceed the profile limit. */
+    make_full_ivshmem(root, "0000:00:06.0");
     snprintf(dir, sizeof(dir), "%s/0000:00:06.0", root);
-    patch_config_u32(dir, 0x58, lane_features);
-    patch_config_u32(dir, 0x68, 0x5000);
-    patch_config_u32(dir, 0x6c, 3);
+    patch_config_u32(dir, CONFIG_TRANSPORT_BODY + BODY_FEATURES,
+                     lane_features);
+    patch_config_u32(dir, CONFIG_TRANSPORT_BODY + BODY_OUTPUT_SIZE, 0x1a1000);
+    patch_config_u32(dir, CONFIG_TRANSPORT_BODY + BODY_MAX_PEERS, 101);
     CHECK_EQ(ivshmem_find_at(root, "0000:00:06.0", &dev),
              IVSHMEM_ERR_PROFILE);
     CHECK(dev == NULL);
+
+    /* 100 peers with a 4 KiB page rounded 8 KiB lane are admitted. */
+    make_full_ivshmem(root, "0000:00:07.0");
+    snprintf(dir, sizeof(dir), "%s/0000:00:07.0", root);
+    patch_config_u32(dir, CONFIG_TRANSPORT_BODY + BODY_FEATURES,
+                     lane_features);
+    patch_config_u32(dir, CONFIG_TRANSPORT_BODY + BODY_OUTPUT_SIZE, 0x1a0000);
+    patch_config_u32(dir, CONFIG_TRANSPORT_BODY + BODY_MAX_PEERS, 100);
+    CHECK_EQ(ivshmem_find_at(root, "0000:00:07.0", &dev), IVSHMEM_OK);
+    CHECK(dev != NULL);
+    ivshmem_device_close(dev);
+    dev = NULL;
+}
+
+static void test_message_lane_stride_floor_is_eight_kib(char *root)
+{
+    const uint32_t lane_features =
+        IVSHMEM_TRANSPORT_REQUIRED_FEATURES |
+        IVSHMEM_TRANSPORT_FEATURE_MESSAGE_LANES;
+    struct ivshmem_device *dev = NULL;
+    char dir[256];
+
+    /* 0x3000 over two lanes is a 4 KiB stride, below the channel size. */
+    make_full_ivshmem(root, "0000:00:01.0");
+    snprintf(dir, sizeof(dir), "%s/0000:00:01.0", root);
+    patch_config_u32(dir, CONFIG_TRANSPORT_BODY + BODY_FEATURES,
+                     lane_features);
+    patch_config_u32(dir, CONFIG_TRANSPORT_BODY + BODY_OUTPUT_SIZE, 0x3000);
+    patch_config_u32(dir, CONFIG_TRANSPORT_BODY + BODY_MAX_PEERS, 3);
+    CHECK_EQ(ivshmem_find_at(root, "0000:00:01.0", &dev),
+             IVSHMEM_ERR_PROFILE);
+    CHECK(dev == NULL);
+
+    /* A 16 KiB output over two lanes is exactly the 8 KiB floor. */
+    make_full_ivshmem(root, "0000:00:02.0");
+    snprintf(dir, sizeof(dir), "%s/0000:00:02.0", root);
+    patch_config_u32(dir, CONFIG_TRANSPORT_BODY + BODY_FEATURES,
+                     lane_features);
+    patch_config_u32(dir, CONFIG_TRANSPORT_BODY + BODY_OUTPUT_SIZE, 0x4000);
+    patch_config_u32(dir, CONFIG_TRANSPORT_BODY + BODY_MAX_PEERS, 3);
+    CHECK_EQ(ivshmem_find_at(root, "0000:00:02.0", &dev), IVSHMEM_OK);
+    CHECK(dev != NULL);
+    ivshmem_device_close(dev);
+    dev = NULL;
+
+    /* A 20 KiB output over two lanes keeps an 8 KiB page-rounded stride. */
+    make_full_ivshmem(root, "0000:00:03.0");
+    snprintf(dir, sizeof(dir), "%s/0000:00:03.0", root);
+    patch_config_u32(dir, CONFIG_TRANSPORT_BODY + BODY_FEATURES,
+                     lane_features);
+    patch_config_u32(dir, CONFIG_TRANSPORT_BODY + BODY_OUTPUT_SIZE, 0x5000);
+    patch_config_u32(dir, CONFIG_TRANSPORT_BODY + BODY_MAX_PEERS, 3);
+    CHECK_EQ(ivshmem_find_at(root, "0000:00:03.0", &dev), IVSHMEM_OK);
+    CHECK(dev != NULL);
+    ivshmem_device_close(dev);
 }
 
 static void test_missing_axvisor_capability_fails_the_profile(char *root)
@@ -471,7 +643,7 @@ static void test_missing_axvisor_capability_fails_the_profile(char *root)
     }
     /* Unlink the second capability while leaving VID:DID, class, revision,
      * and the first capability intact. */
-    if (fseek(file, 0x41, SEEK_SET) != 0 ||
+    if (fseek(file, CONFIG_MSIX_CAPABILITY + 1, SEEK_SET) != 0 ||
         fwrite(&next, 1, sizeof(next), file) != sizeof(next)) {
         fprintf(stderr, "cannot edit %s\n", path);
         exit(2);
@@ -484,14 +656,121 @@ static void test_missing_axvisor_capability_fails_the_profile(char *root)
     CHECK(dev == NULL);
 }
 
+/*
+ * BAR1 carries only the MSI-X table and PBA, and the Linux kernel owns both,
+ * so the adapter never maps or enables them. Discovery still proves the
+ * windows the kernel will program: both BAR indicators must select BAR1, the
+ * vector count encoded in the message control word sizes the table and PBA,
+ * and both windows must stay inside the assigned BAR1 range without
+ * overlapping each other.
+ */
+static void test_msix_windows_stay_inside_bar1(char *root)
+{
+    const unsigned long unassigned_bar1[6][3] = {
+        { 0x0c000000, 0x0c000fff, 0x200 },
+        { 0, 0, 0 },
+        { 0x0c100000, 0x0c10ffff, 0x2200 },
+        { 0, 0, 0 },
+        { 0, 0, 0 },
+        { 0, 0, 0 },
+    };
+    struct ivshmem_device *dev = NULL;
+    char dir[256];
+
+    /* The window the default fixture declares is admitted. */
+    make_full_ivshmem(root, "0000:00:01.0");
+    CHECK_EQ(ivshmem_find_at(root, "0000:00:01.0", &dev), IVSHMEM_OK);
+    CHECK(dev != NULL);
+    ivshmem_device_close(dev);
+    dev = NULL;
+
+    /* A table whose BAR indicator is BAR0 is not in BAR1 at all. */
+    make_full_ivshmem(root, "0000:00:02.0");
+    snprintf(dir, sizeof(dir), "%s/0000:00:02.0", root);
+    patch_config_u32(dir, CONFIG_MSIX_CAPABILITY + MSIX_TABLE,
+                     FIXTURE_MSIX_TABLE_OFFSET | IVSHMEM_BAR_REGISTERS);
+    CHECK_EQ(ivshmem_find_at(root, "0000:00:02.0", &dev),
+             IVSHMEM_ERR_PROFILE);
+    CHECK(dev == NULL);
+
+    /* The PBA BAR indicator is checked the same way. */
+    make_full_ivshmem(root, "0000:00:03.0");
+    snprintf(dir, sizeof(dir), "%s/0000:00:03.0", root);
+    patch_config_u32(dir, CONFIG_MSIX_CAPABILITY + MSIX_PBA,
+                     FIXTURE_MSIX_PBA_OFFSET | IVSHMEM_BAR_SHARED);
+    CHECK_EQ(ivshmem_find_at(root, "0000:00:03.0", &dev),
+             IVSHMEM_ERR_PROFILE);
+    CHECK(dev == NULL);
+
+    /* Two 16-byte entries at 0xFF8 run past the 4 KiB BAR1 end. */
+    make_full_ivshmem(root, "0000:00:04.0");
+    snprintf(dir, sizeof(dir), "%s/0000:00:04.0", root);
+    patch_config_u32(dir, CONFIG_MSIX_CAPABILITY + MSIX_TABLE,
+                     0xff8u | IVSHMEM_BAR_MSIX);
+    CHECK_EQ(ivshmem_find_at(root, "0000:00:04.0", &dev),
+             IVSHMEM_ERR_PROFILE);
+    CHECK(dev == NULL);
+
+    /* 65 vectors need nine PBA bytes, so 0xFF8 no longer ends inside BAR1
+     * while the 0x410-byte table still starts at 0x800. */
+    make_full_ivshmem(root, "0000:00:05.0");
+    snprintf(dir, sizeof(dir), "%s/0000:00:05.0", root);
+    patch_config_u16(dir, CONFIG_MSIX_CAPABILITY + MSIX_MESSAGE_CONTROL,
+                     64u);
+    patch_config_u32(dir, CONFIG_MSIX_CAPABILITY + MSIX_TABLE,
+                     0x800u | IVSHMEM_BAR_MSIX);
+    patch_config_u32(dir, CONFIG_MSIX_CAPABILITY + MSIX_PBA,
+                     0xff8u | IVSHMEM_BAR_MSIX);
+    CHECK_EQ(ivshmem_find_at(root, "0000:00:05.0", &dev),
+             IVSHMEM_ERR_PROFILE);
+    CHECK(dev == NULL);
+
+    /* The table and the PBA must not describe shared bytes. */
+    make_full_ivshmem(root, "0000:00:06.0");
+    snprintf(dir, sizeof(dir), "%s/0000:00:06.0", root);
+    patch_config_u32(dir, CONFIG_MSIX_CAPABILITY + MSIX_TABLE,
+                     0x800u | IVSHMEM_BAR_MSIX);
+    patch_config_u32(dir, CONFIG_MSIX_CAPABILITY + MSIX_PBA,
+                     0x800u | IVSHMEM_BAR_MSIX);
+    CHECK_EQ(ivshmem_find_at(root, "0000:00:06.0", &dev),
+             IVSHMEM_ERR_PROFILE);
+    CHECK(dev == NULL);
+
+    /* The vector count, not the BAR size, sizes the table: 2048 vectors need
+     * 32 KiB and cannot fit any 4 KiB BAR1. */
+    make_full_ivshmem(root, "0000:00:07.0");
+    snprintf(dir, sizeof(dir), "%s/0000:00:07.0", root);
+    patch_config_u16(dir, CONFIG_MSIX_CAPABILITY + MSIX_MESSAGE_CONTROL,
+                     0x7ffu);
+    CHECK_EQ(ivshmem_find_at(root, "0000:00:07.0", &dev),
+             IVSHMEM_ERR_PROFILE);
+    CHECK(dev == NULL);
+
+    /* A function without an MSI-X capability cannot be this endpoint. */
+    make_full_ivshmem(root, "0000:00:08.0");
+    snprintf(dir, sizeof(dir), "%s/0000:00:08.0", root);
+    patch_config_u8(dir, CONFIG_MSIX_CAPABILITY, 0x10);
+    CHECK_EQ(ivshmem_find_at(root, "0000:00:08.0", &dev),
+             IVSHMEM_ERR_PROFILE);
+    CHECK(dev == NULL);
+
+    /* An unassigned BAR1 has no range the windows could fit into. */
+    make_full_ivshmem(root, "0000:00:09.0");
+    snprintf(dir, sizeof(dir), "%s/0000:00:09.0", root);
+    write_resource(dir, unassigned_bar1);
+    CHECK_EQ(ivshmem_find_at(root, "0000:00:09.0", &dev),
+             IVSHMEM_ERR_PROFILE);
+    CHECK(dev == NULL);
+}
+
 static void test_wrong_identity_is_not_a_match(char *root)
 {
     struct ivshmem_device *dev = NULL;
 
     /* Another vendor's function is skipped by auto-detect, and an explicit
      * BDF fails the profile check instead of binding. */
-    make_device(root, "0000:00:04.0", IVSHMEM_REVISION, 0x8086, 0x1234,
-                0x060000);
+    make_device(root, "0000:00:04.0", IVSHMEM_TRANSPORT_PROTOCOL_NC, 0x8086,
+                0x1234, 0x060000);
     CHECK_EQ(ivshmem_find_at(root, NULL, &dev), IVSHMEM_ERR_NOT_FOUND);
     CHECK_EQ(ivshmem_find_at(root, "0000:00:04.0", &dev), IVSHMEM_ERR_PROFILE);
     CHECK(dev == NULL);
@@ -558,6 +837,7 @@ static void test_bar_mapping_and_register_access(char *root)
     void *again = NULL;
     size_t register_size = 0;
     size_t shared_size = 0;
+    uint32_t doorbell_sources[IVSHMEM_DOORBELL_SOURCE_WORDS];
     uint64_t epoch = 0;
     const uint64_t guest_epoch = 7;
 
@@ -596,6 +876,29 @@ static void test_bar_mapping_and_register_access(char *root)
     ivshmem_write_reg32(dev, IVSHMEM_REG_STATE, 0x12345678);
     CHECK_EQ(ivshmem_read_reg32(dev, IVSHMEM_REG_STATE), 0x12345678);
     CHECK_EQ(ivshmem_read_reg32(NULL, IVSHMEM_REG_STATE), 0);
+
+    /* Both Event Status bits are readable and write-one-to-clear. */
+    ivshmem_write_reg32(dev, IVSHMEM_REG_EVENT_STATUS,
+                        IVSHMEM_EVENT_STATUS_DOORBELL |
+                            IVSHMEM_EVENT_STATUS_PEER_EPOCH);
+    CHECK_EQ(ivshmem_read_reg32(dev, IVSHMEM_REG_EVENT_STATUS),
+             IVSHMEM_EVENT_STATUS_DOORBELL | IVSHMEM_EVENT_STATUS_PEER_EPOCH);
+    ivshmem_write_reg32(dev, IVSHMEM_REG_EVENT_STATUS, 0);
+
+    /* The doorbell-source bitmap covers 128 source peers in four words. */
+    CHECK_EQ(IVSHMEM_DOORBELL_SOURCE_WORDS, 4u);
+    ivshmem_write_reg32(dev, IVSHMEM_REG_DOORBELL_SOURCE_BITMAP, 0x1u);
+    ivshmem_write_reg32(dev, IVSHMEM_REG_DOORBELL_SOURCE_BITMAP + 4, 0x80u);
+    ivshmem_write_reg32(dev, IVSHMEM_REG_DOORBELL_SOURCE_BITMAP + 8, 0u);
+    ivshmem_write_reg32(dev, IVSHMEM_REG_DOORBELL_SOURCE_BITMAP + 12, 0u);
+    CHECK_EQ(ivshmem_take_doorbell_sources(NULL, doorbell_sources),
+             IVSHMEM_ERR_ARGS);
+    CHECK_EQ(ivshmem_take_doorbell_sources(dev, NULL), IVSHMEM_ERR_ARGS);
+    CHECK_EQ(ivshmem_take_doorbell_sources(dev, doorbell_sources), IVSHMEM_OK);
+    CHECK_EQ(doorbell_sources[0], 0x1u);
+    CHECK_EQ(doorbell_sources[1], 0x80u);
+    CHECK_EQ(doorbell_sources[2], 0u);
+    CHECK_EQ(doorbell_sources[3], 0u);
 
     /* The shared-memory helper returns the write-combining mapping. */
     CHECK(ivshmem_shared_memory(dev, &shared_size) == shared);
@@ -638,7 +941,7 @@ static void test_wb_mapping_does_not_fall_back_to_nc_resource(char *root)
 {
     const unsigned long bars[6][3] = {
         { 0x0c000000, 0x0c000fff, 0x200 },
-        { 0, 0, 0 },
+        { 0x0c080000, 0x0c080fff, 0x200 },
         { 0x0c100000, 0x0c10ffff, 0x2200 },
         { 0, 0, 0 },
         { 0, 0, 0 },
@@ -652,7 +955,7 @@ static void test_wb_mapping_does_not_fall_back_to_nc_resource(char *root)
     char device_dir[256];
     char wb_device_root[256];
 
-    make_device(root, "0000:00:01.0", IVSHMEM_REVISION_WB,
+    make_device(root, "0000:00:01.0", IVSHMEM_TRANSPORT_PROTOCOL_WB,
                 IVSHMEM_VENDOR_ID, IVSHMEM_DEVICE_ID, IVSHMEM_CLASS);
     snprintf(device_dir, sizeof(device_dir), "%s/0000:00:01.0", root);
     snprintf(wb_device_root, sizeof(wb_device_root), "%s/wb-dev", root);
@@ -712,9 +1015,14 @@ static void test_backends_are_explicit(char *root)
      * the shared QEMU case. */
     *event_status = 0;
     CHECK_EQ(ivshmem_backend_wait_event(backend, 30), 0);
-    *event_status = 1;
+    *event_status = IVSHMEM_EVENT_STATUS_PEER_EPOCH;
     CHECK_EQ(ivshmem_backend_wait_event(backend, 100), 1);
-    CHECK_EQ(*event_status, 1);
+    CHECK_EQ(*event_status, IVSHMEM_EVENT_STATUS_PEER_EPOCH);
+    *event_status = IVSHMEM_EVENT_STATUS_DOORBELL |
+                    IVSHMEM_EVENT_STATUS_PEER_EPOCH;
+    CHECK_EQ(ivshmem_backend_wait_event(backend, 100), 1);
+    CHECK_EQ(*event_status, IVSHMEM_EVENT_STATUS_DOORBELL |
+                                IVSHMEM_EVENT_STATUS_PEER_EPOCH);
 
     CHECK_EQ(ivshmem_backend_wait_event(NULL, 100), IVSHMEM_ERR_ARGS);
     ivshmem_backend_close(backend);
@@ -802,11 +1110,11 @@ int main(void)
     make_root("single", root, sizeof(root));
     test_single_device_is_found(root);
 
-    make_root("features", root, sizeof(root));
-    test_transport_features_are_published_after_validation(root);
+    make_root("wb-protocol", root, sizeof(root));
+    test_write_back_protocol_selects_the_wb_transport(root);
 
-    make_root("raw-three", root, sizeof(root));
-    test_featureless_three_peer_raw_profile_is_discovered(root);
+    make_root("lanes", root, sizeof(root));
+    test_message_lane_profile_is_discovered(root);
 
     make_root("missing", root, sizeof(root));
     test_missing_device_reports_not_found(root);
@@ -814,17 +1122,29 @@ int main(void)
     make_root("ambiguous", root, sizeof(root));
     test_two_devices_require_an_explicit_bdf(root);
 
-    make_root("revision", root, sizeof(root));
-    test_unsupported_revision_fails_the_profile(root);
+    make_root("revisions", root, sizeof(root));
+    test_legacy_revisions_are_rejected(root);
 
-    make_root("strict-pair", root, sizeof(root));
-    test_revision_and_protocol_are_strictly_paired(root);
+    make_root("capability-version", root, sizeof(root));
+    test_capability_version_and_protocol_are_enforced(root);
 
-    make_root("wb-profile", root, sizeof(root));
-    test_wb_profile_rules(root);
+    make_root("features", root, sizeof(root));
+    test_required_feature_bits_are_enforced(root);
+
+    make_root("epoch", root, sizeof(root));
+    test_epoch_layout_is_fixed(root);
+
+    make_root("geometry", root, sizeof(root));
+    test_geometry_rules(root);
+
+    make_root("stride", root, sizeof(root));
+    test_message_lane_stride_floor_is_eight_kib(root);
 
     make_root("capability", root, sizeof(root));
     test_missing_axvisor_capability_fails_the_profile(root);
+
+    make_root("msix", root, sizeof(root));
+    test_msix_windows_stay_inside_bar1(root);
 
     make_root("identity", root, sizeof(root));
     test_wrong_identity_is_not_a_match(root);

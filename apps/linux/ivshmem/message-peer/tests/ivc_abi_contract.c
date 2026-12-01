@@ -11,9 +11,12 @@
 #include <stdio.h>
 
 #include <ivc.h>
+#include <ivc_lane_internal.h>
 
 _Static_assert(IVC_MAX_RECORD_BYTES == 48U, "record limit changed");
 _Static_assert(IVC_MAX_TIMEOUT_MS == 60000, "timeout limit changed");
+_Static_assert(IVSHMEM_PCI_CLASS_REVISION_V3 == 0xff000003U,
+               "PCI 32-bit CLASSREV word changed");
 
 typedef int (*open_fn)(struct ivc **);
 typedef int (*open_peer_fn)(uint16_t, struct ivc **);

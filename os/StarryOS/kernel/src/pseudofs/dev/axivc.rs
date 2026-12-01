@@ -1,6 +1,8 @@
 #[cfg(feature = "axivc-ivshmem")]
 use alloc::sync::Weak;
 use alloc::{boxed::Box, format, string::String, sync::Arc, vec::Vec};
+#[cfg(feature = "axivc-ivshmem")]
+use core::sync::atomic::AtomicU32;
 use core::{
     any::Any,
     cell::UnsafeCell,
@@ -8,6 +10,8 @@ use core::{
     time::Duration,
 };
 
+#[cfg(feature = "axivc-ivshmem")]
+use ax_driver::pci::ivshmem::DOORBELL_SOURCE_BITMAP_WORDS;
 use ax_hal::mem::{DCacheOp, PhysAddr, VirtAddr, dcache_range, virt_to_phys};
 use ax_lazyinit::OnceLock;
 use ax_memory_addr::PhysAddrRange;
@@ -25,7 +29,9 @@ use bytemuck::{AnyBitPattern, NoUninit};
 #[cfg(feature = "axivc-ivshmem")]
 use super::axivc_ivshmem::LEGACY_PUBLISH_SIZE;
 #[cfg(feature = "axivc-ivshmem")]
-use super::axivc_ivshmem::{IvshmemAttachment, IvshmemChannelState, PAYLOAD_PEER_MMAP_OFFSET};
+use super::axivc_ivshmem::{
+    IvshmemAttachment, IvshmemChannelState, IvshmemEvents, PAYLOAD_PEER_MMAP_OFFSET,
+};
 use super::{
     axivc_ivshmem::{APP_PAYLOAD_LIMIT, AxivcLinkSelection, IvshmemLink},
     ivc_legacy::{self as legacy_ivc, IvcConsumer, IvcMessageKind, IvcProducer, IvcRegion},
@@ -162,6 +168,12 @@ struct AxivcRegistry {
     notify_service_started: AtomicBool,
     #[cfg(feature = "axivc-ivshmem")]
     ivshmem_event_logged: AtomicBool,
+    // Hard-IRQ context cannot take the registry mutex, so the observed BAR0
+    // events accumulate in atomics that the deferred service drains.
+    #[cfg(feature = "axivc-ivshmem")]
+    ivshmem_event_status: AtomicU32,
+    #[cfg(feature = "axivc-ivshmem")]
+    ivshmem_doorbell_sources: [AtomicU32; DOORBELL_SOURCE_BITMAP_WORDS],
     #[cfg(feature = "axivc-ivshmem")]
     ivshmem_attachment: Mutex<IvshmemAttachmentState>,
 }
@@ -256,6 +268,10 @@ impl AxivcRegistry {
             #[cfg(feature = "axivc-ivshmem")]
             ivshmem_event_logged: AtomicBool::new(false),
             #[cfg(feature = "axivc-ivshmem")]
+            ivshmem_event_status: AtomicU32::new(0),
+            #[cfg(feature = "axivc-ivshmem")]
+            ivshmem_doorbell_sources: [const { AtomicU32::new(0) }; DOORBELL_SOURCE_BITMAP_WORDS],
+            #[cfg(feature = "axivc-ivshmem")]
             ivshmem_attachment: Mutex::new(IvshmemAttachmentState::Unattempted),
         }
     }
@@ -319,10 +335,13 @@ impl AxivcRegistry {
                     );
                 #[cfg(feature = "axivc-ivshmem")]
                 if ivshmem_active {
-                    if !registry.ivshmem_event_logged.swap(true, Ordering::AcqRel) {
+                    let events = registry.take_ivshmem_events();
+                    if !events.is_empty()
+                        && !registry.ivshmem_event_logged.swap(true, Ordering::AcqRel)
+                    {
                         info!("axivc ivshmem MSI-X event");
                     }
-                    registry.advance_ivshmem_sessions();
+                    registry.advance_ivshmem_sessions(events);
                 }
                 registry.wake_channel_pollers();
             }
@@ -380,10 +399,16 @@ impl AxivcRegistry {
 
         let irq_registers = attachment.irq_registers();
         let notify = Arc::clone(&self.deferred_notify);
+        let registry = Arc::downgrade(self);
         let request = IrqRequest::new(move |_| {
-            match irq_registers.take_events() {
-                Ok(0) | Err(_) => return IrqReturn::Unhandled,
-                Ok(_) => {}
+            let events = match irq_registers.take_events() {
+                Ok(events) if !events.is_empty() => events,
+                Ok(_) | Err(_) => return IrqReturn::Unhandled,
+            };
+            // Record which peers signalled before waking the service, so it can
+            // skip lanes that reported no event instead of rescanning them all.
+            if let Some(registry) = registry.upgrade() {
+                registry.record_ivshmem_events(events);
             }
             notify.notify_irq();
             IrqReturn::Wake
@@ -431,7 +456,42 @@ impl AxivcRegistry {
     }
 
     #[cfg(feature = "axivc-ivshmem")]
-    fn advance_ivshmem_sessions(&self) -> bool {
+    /// Accumulates BAR0 events observed in hard-IRQ context.
+    fn record_ivshmem_events(&self, events: IvshmemEvents) {
+        self.ivshmem_event_status
+            .fetch_or(events.status_bits(), Ordering::AcqRel);
+        for (word, observed) in self
+            .ivshmem_doorbell_sources
+            .iter()
+            .zip(events.source_words())
+        {
+            if observed != 0 {
+                word.fetch_or(observed, Ordering::AcqRel);
+            }
+        }
+    }
+
+    #[cfg(feature = "axivc-ivshmem")]
+    /// Drains the accumulated BAR0 events for the deferred service.
+    fn take_ivshmem_events(&self) -> IvshmemEvents {
+        let mut sources = [0u32; DOORBELL_SOURCE_BITMAP_WORDS];
+        for (word, pending) in self.ivshmem_doorbell_sources.iter().zip(sources.iter_mut()) {
+            *pending = word.swap(0, Ordering::AcqRel);
+        }
+        let status = self.ivshmem_event_status.swap(0, Ordering::AcqRel);
+        IvshmemEvents::new(status, sources)
+    }
+
+    #[cfg(feature = "axivc-ivshmem")]
+    fn advance_ivshmem_sessions(&self, events: IvshmemEvents) -> bool {
+        if events.is_empty() {
+            return false;
+        }
+        // An epoch change can invalidate any lane, and a doorbell without an
+        // attributable source cannot narrow the scan; both fall back to every
+        // lane. Otherwise only the peers that rang are advanced, which keeps
+        // idle lanes out of the interrupt path.
+        let advance_all = events.peer_epoch() || !events.has_sources();
         let mut inner = self.inner.lock();
         let mut terminal = false;
         let mut terminal_poll_sets = Vec::new();
@@ -445,6 +505,9 @@ impl AxivcRegistry {
             .flatten()
         {
             if let ChannelBackend::Ivshmem(session) = &mut state.backend {
+                if !advance_all && !events.names(session.target_peer()) {
+                    continue;
+                }
                 let advance = session.advance();
                 terminal |= advance.lost;
                 if advance.lost {
@@ -533,7 +596,7 @@ impl AxivcRegistry {
             poll_set,
             closing: false,
             visible: true,
-            backend: ChannelBackend::Ivshmem(session),
+            backend: ChannelBackend::Ivshmem(Box::new(session)),
         };
         match role {
             ChannelRole::Publisher => inner.insert_publisher_at(index, state),
@@ -591,7 +654,7 @@ impl AxivcRegistry {
                 poll_set,
                 closing: false,
                 visible: true,
-                backend: ChannelBackend::Ivshmem(session),
+                backend: ChannelBackend::Ivshmem(Box::new(session)),
             },
         );
         Ok(AutoChannel {
@@ -966,7 +1029,7 @@ impl AxivcRegistry {
                 poll_set,
                 closing: false,
                 visible: false,
-                backend: ChannelBackend::Ivshmem(session),
+                backend: ChannelBackend::Ivshmem(Box::new(session)),
             },
         );
         write_device_name(
@@ -1029,7 +1092,7 @@ impl AxivcRegistry {
                 poll_set,
                 closing: false,
                 visible: false,
-                backend: ChannelBackend::Ivshmem(session),
+                backend: ChannelBackend::Ivshmem(Box::new(session)),
             },
         );
         write_device_name(
@@ -1413,8 +1476,11 @@ struct ChannelState {
 
 enum ChannelBackend {
     Legacy(LegacyChannelState),
+    // One live ivshmem lane carries a port, two message endpoints and its
+    // session trackers, so the variant is boxed instead of inlining several
+    // hundred bytes into every channel slot.
     #[cfg(feature = "axivc-ivshmem")]
-    Ivshmem(IvshmemChannelState),
+    Ivshmem(Box<IvshmemChannelState>),
 }
 
 struct LegacyChannelState {
@@ -1498,7 +1564,7 @@ pub(super) fn register_devices(root: &mut DirSchema, fs: Arc<SimpleFs>) {
         .into_ops(),
     );
     #[cfg(feature = "axivc-ivshmem")]
-    for peer_id in 0..AXIVC_PEER_NODE_COUNT {
+    for peer_id in ivshmem_peer_nodes(&registry) {
         root.add(
             format!("axivc-peer{peer_id}"),
             DeviceNode::new(
@@ -1549,6 +1615,28 @@ pub(super) fn register_devices(root: &mut DirSchema, fs: Arc<SimpleFs>) {
             .into_ops(),
         );
     }
+}
+
+/// Returns the remote peer IDs this link exposes as `/dev/axivc-peer<N>`.
+///
+/// PCI probing completes before the pseudofs mounts, so the lane profile is
+/// already known here and the node set follows the device instead of the
+/// protocol limit: a pair profile or an absent device exposes no peer node, and
+/// a message-lane profile exposes exactly its own remote peers. The registry
+/// still validates every open, so an impossible peer ID is rejected even when a
+/// node exists.
+#[cfg(feature = "axivc-ivshmem")]
+fn ivshmem_peer_nodes(registry: &Arc<AxivcRegistry>) -> Vec<u32> {
+    let Ok(attachment) = registry.ivshmem_attachment() else {
+        return Vec::new();
+    };
+    if !attachment.is_multi_peer() {
+        return Vec::new();
+    }
+    let local_peer = attachment.peer_id();
+    (0..attachment.max_peers())
+        .filter(|peer| *peer != local_peer)
+        .collect()
 }
 
 struct AxivcManager {

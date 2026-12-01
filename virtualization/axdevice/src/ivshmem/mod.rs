@@ -23,7 +23,9 @@ mod registers;
 pub use backing::{BackingAllocation, SharedBackingAllocator, SharedBarBacking};
 pub use doorbell::{Doorbell, DoorbellEvent, IvshmemEventSink};
 pub use error::IvshmemError;
-pub use layout::{Bar2Section, IvshmemMemoryLayout, SectionDesc};
+pub use layout::{
+    Bar2Section, IvshmemMemoryLayout, PEER_EPOCH_OFFSET, PEER_EPOCH_STRIDE, SectionDesc,
+};
 pub use link::{
     Bar2CachePolicy, IvshmemLink, IvshmemLinkRegistry, LinkGeneration, LinkId, LinkProfile,
     MAX_PEERS_LIMIT, MESSAGE_LANES_MAX_BAR2_SIZE, MESSAGE_LANES_MAX_PEERS, PeerAttachment, PeerId,
@@ -31,8 +33,10 @@ pub use link::{
 };
 pub use plan::IvshmemDirectPlan;
 pub use registers::{
-    COMMON_SIZE_OFFSET, DOORBELL_OFFSET, EVENT_STATUS_OFFSET, ID_OFFSET, INTERRUPT_CONTROL_OFFSET,
-    IvshmemRegisters, MAXIMUM_PEERS_OFFSET, OUTPUT_SIZE_OFFSET, REGISTER_PAGE_SIZE, STATE_OFFSET,
+    COMMON_SIZE_OFFSET, DOORBELL_OFFSET, DOORBELL_SOURCE_BITMAP_OFFSET,
+    DOORBELL_SOURCE_BITMAP_WORDS, EVENT_STATUS_DOORBELL, EVENT_STATUS_OFFSET,
+    EVENT_STATUS_PEER_EPOCH, ID_OFFSET, INTERRUPT_CONTROL_OFFSET, IvshmemRegisters,
+    MAXIMUM_PEERS_OFFSET, OUTPUT_SIZE_OFFSET, REGISTER_PAGE_SIZE, STATE_OFFSET,
 };
 
 /// Shared-memory BAR size of the current device profile.

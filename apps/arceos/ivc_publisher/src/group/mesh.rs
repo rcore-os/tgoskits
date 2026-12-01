@@ -18,6 +18,7 @@ const NONBLOCKING_TIMEOUT_MS: i32 = 0;
 pub(super) struct Topology {
     pub(super) max_peers: u32,
     pub(super) timeout: Duration,
+    pub(super) reopen_pending_lane: bool,
 }
 
 pub(super) fn run(topology: Topology) -> Result<(), String> {
@@ -47,6 +48,16 @@ fn run_inner(topology: Topology) -> Result<(), String> {
         return Err(format!(
             "peer list mismatch local={local_peer} listed={listed:?} expected={expected:?}"
         ));
+    }
+
+    if topology.reopen_pending_lane {
+        let peer_id = *expected.first().ok_or_else(|| {
+            format!("no remote peer available for the reopen check on peer {local_peer}")
+        })?;
+        // Opening does not poll the handshake. Dropping this pending handle
+        // must let the exchange below reopen the same lane on this device.
+        let pending = ivc_open_peer(&device, peer_id).map_err(stringify)?;
+        drop(pending);
     }
 
     let mut lanes = MeshLanes::open(&device, &expected)?;

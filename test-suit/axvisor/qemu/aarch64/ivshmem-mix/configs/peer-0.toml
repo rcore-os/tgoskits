@@ -3,7 +3,7 @@ id = 1
 name = "arceos-ivshmem-mix-peer-0"
 guest_type = "virtualized"
 cpu_num = 1
-phys_cpu_ids = [0]
+phys_cpu_ids = [1]
 
 [kernel]
 entry_point = 0x8020_0000

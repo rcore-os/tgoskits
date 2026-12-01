@@ -68,15 +68,20 @@ impl AxStage2Remap {
         self.committed.lock_irqsave().clear();
     }
 
-    fn stage2_flags(writable: bool) -> MappingFlags {
+    fn stage2_flags(writable: bool, uncached: bool) -> MappingFlags {
         // Stage-2 has no privilege distinction; guests reach these mappings
-        // from their own stage-1 translations.
-        let flags = MappingFlags::READ | MappingFlags::USER;
+        // from their own stage-1 translations. A device range whose producer
+        // and consumer only agree through explicit memory ordering must stay
+        // non-cacheable, so the guest never has to run cache maintenance on
+        // shared-memory transport bytes.
+        let mut flags = MappingFlags::READ | MappingFlags::USER;
         if writable {
-            flags | MappingFlags::WRITE
-        } else {
-            flags
+            flags |= MappingFlags::WRITE;
         }
+        if uncached {
+            flags |= MappingFlags::UNCACHED;
+        }
+        flags
     }
 
     fn map_one(&self, mapping: &DirectMapping) -> AxVmResult {
@@ -86,7 +91,7 @@ impl AxStage2Remap {
                 GuestPhysAddr::from(mapping.gpa_base() as usize),
                 HostPhysAddr::from(mapping.hpa_base() as usize),
                 mapping.size() as usize,
-                Self::stage2_flags(mapping.writable()),
+                Self::stage2_flags(mapping.writable(), mapping.uncached()),
             )
             .map_err(|error| AxVmError::from_addrspace("map direct device mapping", error))?;
         Ok(())

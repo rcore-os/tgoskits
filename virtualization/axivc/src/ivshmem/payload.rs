@@ -6,7 +6,7 @@
 //! [`IVSHMEM_LANE_PAYLOAD_OFFSET`] reservation and stay within the lengths
 //! retained by [`IvshmemMessagePort::attach`].
 
-use core::{marker::PhantomData, mem::offset_of, num::NonZeroU32, slice, sync::atomic::Ordering};
+use core::{marker::PhantomData, mem::offset_of, num::NonZeroU32, sync::atomic::Ordering};
 
 use thiserror::Error;
 
@@ -73,6 +73,16 @@ pub enum IvshmemPayloadError {
     /// A payload address calculation overflowed.
     #[error("payload address calculation overflowed")]
     AddressOverflow,
+    /// A bounded access exceeded this writer's or view's descriptor range.
+    #[error("payload access offset={offset}, len={len} exceeds the {capacity}-byte payload")]
+    OutOfBounds {
+        /// Payload-window-relative byte offset of the access.
+        offset: usize,
+        /// Access length in bytes.
+        len: usize,
+        /// Payload length reserved by the descriptor.
+        capacity: usize,
+    },
 }
 
 /// Metadata for one checked direct-payload descriptor.
@@ -368,29 +378,65 @@ impl<'port, 'mapping> IvshmemPayloadWriter<'port, 'mapping> {
         self.metadata
     }
 
+    /// Returns the reserved payload length in bytes.
+    pub const fn len(&self) -> usize {
+        self.metadata.descriptor.len() as usize
+    }
+
+    /// Returns whether the descriptor reserves no payload bytes.
+    ///
+    /// Descriptors are always nonempty, so this is `false`; the accessor keeps
+    /// the `len`/`is_empty` pair complete for callers that size buffers.
+    pub const fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Copies `src` into the reserved payload at `offset`.
+    ///
+    /// The copy uses volatile word- or byte-sized stores on the shared window,
+    /// so it never creates a mutable reference into memory that the peer reads
+    /// concurrently. Every byte is written before [`Self::commit`] publishes
+    /// the descriptor with a Release store.
+    pub fn write_bytes(&mut self, offset: usize, src: &[u8]) -> Result<(), IvshmemPayloadError> {
+        check_bounds(offset, src.len(), self.len())?;
+        // SAFETY: `check_bounds` proved the range lies inside the descriptor this
+        // writer reserved, and `publish_payload` proved that descriptor lies
+        // inside the mapped payload window. The port is borrowed mutably, so no
+        // other writer can touch these bytes.
+        unsafe {
+            write_volatile_bytes(self.pointer.add(offset), src);
+        }
+        Ok(())
+    }
+
+    /// Fills `len` payload bytes at `offset` with `value`.
+    pub fn fill_bytes(
+        &mut self,
+        offset: usize,
+        value: u8,
+        len: usize,
+    ) -> Result<(), IvshmemPayloadError> {
+        check_bounds(offset, len, self.len())?;
+        // SAFETY: same bounded, exclusively borrowed range as `write_bytes`.
+        unsafe {
+            fill_volatile_bytes(self.pointer.add(offset), value, len);
+        }
+        Ok(())
+    }
+
     /// Returns the bounded mutable payload pointer for a C zero-copy writer.
     ///
     /// # Safety
     ///
     /// The caller must access at most the descriptor length, initialize every
     /// byte that the receiver will read, and retain the pointer no longer than
-    /// this writer. The port borrow prevents a second safe writer.
+    /// this writer. The port borrow prevents a second safe writer. The
+    /// underlying bytes are shared with another virtual machine, so the caller
+    /// may only use volatile or atomic accesses, must never build
+    /// `&`/`&mut [u8]` or a `Vec`/slice over the range, and must not hand the
+    /// pointer to code that performs ordinary non-atomic typed accesses.
     pub unsafe fn as_mut_ptr(&mut self) -> *mut u8 {
         self.pointer
-    }
-
-    /// Invokes a callback with the bounded mutable payload slice.
-    ///
-    /// # Safety
-    ///
-    /// The callback must initialize the complete descriptor range and must not
-    /// retain the slice or a derived pointer after it returns.
-    pub unsafe fn with_bytes_mut<R>(&mut self, write: impl FnOnce(&mut [u8]) -> R) -> R {
-        let len = self.metadata.descriptor.len() as usize;
-        // SAFETY: publish_payload validated the descriptor against the shared
-        // attached windows, and the port remains exclusively borrowed here.
-        let bytes = unsafe { slice::from_raw_parts_mut(self.pointer, len) };
-        write(bytes)
     }
 
     /// Publishes the descriptor with Release after payload bytes are prepared.
@@ -449,30 +495,48 @@ impl<'a> IvshmemPayloadView<'a> {
         self.metadata
     }
 
+    /// Returns the descriptor length in bytes.
+    pub const fn len(&self) -> usize {
+        self.metadata.descriptor.len() as usize
+    }
+
+    /// Returns whether the descriptor reserves no payload bytes.
+    ///
+    /// Descriptors are always nonempty, so this is `false`.
+    pub const fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Copies `dst.len()` payload bytes starting at `offset` into `dst`.
+    ///
+    /// The copy uses volatile word- or byte-sized loads from the sender's shared
+    /// window, so it never creates a slice reference into memory another virtual
+    /// machine may rewrite. A successful call does not by itself acknowledge the
+    /// payload; use [`IvshmemPayloadSession::release_payload`] for that.
+    pub fn read_bytes(&self, offset: usize, dst: &mut [u8]) -> Result<(), IvshmemPayloadError> {
+        check_bounds(offset, dst.len(), self.len())?;
+        // SAFETY: `check_bounds` proved the range lies inside the descriptor that
+        // `poll_payload` validated against both mapped payload windows. The
+        // volatile copy keeps the shared bytes out of a Rust reference.
+        unsafe {
+            read_volatile_bytes(self.pointer.add(offset), dst);
+        }
+        Ok(())
+    }
+
     /// Returns the bounded read-only payload pointer for a C zero-copy view.
     ///
     /// # Safety
     ///
     /// The session and mappings must remain unchanged, the sender must not
     /// rewrite the range before acknowledgement, and the caller must access at
-    /// most the descriptor length.
+    /// most the descriptor length. The bytes belong to the peer's shared output
+    /// window, so the caller must only perform volatile or atomic reads, must
+    /// never build a `&[u8]`/`&mut [u8]` or an owned copy through the pointer,
+    /// and may use ordinary non-atomic accesses only under a foreign-function
+    /// contract that keeps the peer silent for the whole borrow.
     pub unsafe fn as_ptr(&self) -> *const u8 {
         self.pointer
-    }
-
-    /// Invokes a callback with the checked read-only payload bytes.
-    ///
-    /// # Safety
-    ///
-    /// The sender must have initialized the complete range and neither the
-    /// session nor payload may change until the callback returns and the token
-    /// is released.
-    pub unsafe fn with_bytes<R>(&self, read: impl FnOnce(&[u8]) -> R) -> R {
-        let len = self.metadata.descriptor.len() as usize;
-        // SAFETY: poll_payload validated this range against both attached
-        // windows and the caller supplies the shared-memory access contract.
-        let bytes = unsafe { slice::from_raw_parts(self.pointer, len) };
-        read(bytes)
     }
 }
 
@@ -482,6 +546,127 @@ fn ready_incarnations(
     match port.session_state()? {
         IvshmemSessionState::Ready { local, peer } => Ok((local, peer)),
         state => Err(IvshmemPayloadError::NotReady { state }),
+    }
+}
+
+/// Rejects an access that leaves the descriptor range of one payload transfer.
+fn check_bounds(offset: usize, len: usize, capacity: usize) -> Result<(), IvshmemPayloadError> {
+    let end = offset
+        .checked_add(len)
+        .ok_or(IvshmemPayloadError::AddressOverflow)?;
+    if end > capacity {
+        return Err(IvshmemPayloadError::OutOfBounds {
+            offset,
+            len,
+            capacity,
+        });
+    }
+    Ok(())
+}
+
+/// Copies `src` into `dst` with volatile stores only.
+///
+/// Eight-byte words are used while the destination is naturally aligned and a
+/// whole word fits, and single bytes cover the unaligned head and tail. Each
+/// store is volatile so the compiler cannot fold the shared-memory copy into a
+/// typed access, and no reference is ever created over the destination.
+///
+/// # Safety
+///
+/// `dst..dst + src.len()` must be live and writable for the whole call, must
+/// support eight-byte volatile stores at eight-byte-aligned addresses, and must
+/// not be accessed through a Rust reference while this call runs.
+unsafe fn write_volatile_bytes(mut dst: *mut u8, src: &[u8]) {
+    let mut index = 0;
+    while index < src.len() && !(dst as usize).is_multiple_of(8) {
+        // SAFETY: the caller proved the whole range is writable, and `index`
+        // stays below `src.len()`.
+        unsafe { dst.write_volatile(src[index]) };
+        // SAFETY: the remaining bytes stay inside the caller's range.
+        dst = unsafe { dst.add(1) };
+        index += 1;
+    }
+    while src.len() - index >= 8 {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(&src[index..index + 8]);
+        // SAFETY: the loop condition keeps eight destination bytes available
+        // and the head loop left `dst` eight-byte aligned.
+        unsafe { dst.cast::<u64>().write_volatile(u64::from_ne_bytes(word)) };
+        // SAFETY: eight bytes were just consumed from the caller's range.
+        dst = unsafe { dst.add(8) };
+        index += 8;
+    }
+    while index < src.len() {
+        // SAFETY: remaining bytes of the caller's writable range.
+        unsafe { dst.write_volatile(src[index]) };
+        // SAFETY: remaining bytes of the caller's range.
+        dst = unsafe { dst.add(1) };
+        index += 1;
+    }
+}
+
+/// Fills `len` bytes at `dst` with `value` using volatile stores only.
+///
+/// # Safety
+///
+/// `dst..dst + len` must meet the same requirements as
+/// [`write_volatile_bytes`].
+unsafe fn fill_volatile_bytes(mut dst: *mut u8, value: u8, len: usize) {
+    let word = u64::from_ne_bytes([value; 8]);
+    let mut index = 0;
+    while index < len && !(dst as usize).is_multiple_of(8) {
+        // SAFETY: the caller proved the whole range is writable.
+        unsafe { dst.write_volatile(value) };
+        // SAFETY: the remaining bytes stay inside the caller's range.
+        dst = unsafe { dst.add(1) };
+        index += 1;
+    }
+    while len - index >= 8 {
+        // SAFETY: eight aligned destination bytes remain.
+        unsafe { dst.cast::<u64>().write_volatile(word) };
+        // SAFETY: eight bytes were just consumed from the caller's range.
+        dst = unsafe { dst.add(8) };
+        index += 8;
+    }
+    while index < len {
+        // SAFETY: remaining bytes of the caller's writable range.
+        unsafe { dst.write_volatile(value) };
+        // SAFETY: remaining bytes of the caller's range.
+        dst = unsafe { dst.add(1) };
+        index += 1;
+    }
+}
+
+/// Copies the shared bytes at `src` into `dst` with volatile loads only.
+///
+/// # Safety
+///
+/// `src..src + dst.len()` must be live for the whole call and must support
+/// eight-byte volatile loads at eight-byte-aligned addresses. The peer must not
+/// use a Rust reference for those bytes, and this call creates none.
+unsafe fn read_volatile_bytes(mut src: *const u8, dst: &mut [u8]) {
+    let mut index = 0;
+    while index < dst.len() && !(src as usize).is_multiple_of(8) {
+        // SAFETY: the caller proved the whole range is readable.
+        dst[index] = unsafe { src.read_volatile() };
+        // SAFETY: the remaining bytes stay inside the caller's range.
+        src = unsafe { src.add(1) };
+        index += 1;
+    }
+    while dst.len() - index >= 8 {
+        // SAFETY: eight aligned readable bytes remain.
+        let word = unsafe { src.cast::<u64>().read_volatile() };
+        dst[index..index + 8].copy_from_slice(&word.to_ne_bytes());
+        // SAFETY: eight bytes were just consumed from the caller's range.
+        src = unsafe { src.add(8) };
+        index += 8;
+    }
+    while index < dst.len() {
+        // SAFETY: remaining bytes of the caller's readable range.
+        dst[index] = unsafe { src.read_volatile() };
+        // SAFETY: remaining bytes of the caller's range.
+        src = unsafe { src.add(1) };
+        index += 1;
     }
 }
 

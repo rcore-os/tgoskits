@@ -43,7 +43,9 @@ impl Aarch64VmPlan {
             &mut nodes,
             &controller_id,
             vgic.config().controller_id(),
-            None,
+            // PCI-backed configured models resolve their BARs against this
+            // architecture's single generic-ECAM host.
+            Some(host_key()),
             default_message_controller,
         )?;
 
