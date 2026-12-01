@@ -3,11 +3,19 @@
 import json
 import os
 import re
+import shlex
+import signal
 import shutil
+
+
 import socket
+
+
 import subprocess
 import tempfile
 import textwrap
+import time
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -83,6 +91,141 @@ class MirroredPayloadTests(unittest.TestCase):
             errors = check_mirrored_payload_consistency(root)
             self.assertEqual(len(errors), 1)
             self.assertIn("missing mirrored benchmark payload file", errors[0])
+
+
+class GuestCommandBudgetTests(unittest.TestCase):
+    def _guest_commands(self):
+        manifest = WORKSPACE_ROOT / ".github/ci/checks/axvisor.toml"
+        with manifest.open("rb") as source:
+            checks = tomllib.load(source)["check"]
+        commands = []
+        for check in checks:
+            for line in check["command"].splitlines():
+                if "apps/arceos/" not in line or "/run.sh" not in line:
+                    continue
+                for argument in shlex.split(line, comments=True):
+                    if argument.startswith("apps/arceos/") and argument.endswith("/run.sh"):
+                        commands.append((line, Path(argument)))
+        return commands
+
+    def _run_guest_command(self, command, script, build_exit, run_exit):
+        import socket
+
+        with tempfile.TemporaryDirectory(prefix="guest-budget-") as temporary:
+            root = Path(temporary)
+            entry = root / script
+            entry.parent.mkdir(parents=True)
+            entry.write_bytes((WORKSPACE_ROOT / script).read_bytes())
+            entry.chmod(0o755)
+            tools = root / "bin"
+            tools.mkdir()
+            cargo = tools / "cargo"
+            cargo.write_text(textwrap.dedent("""\
+                #!/usr/bin/env python3
+                import json, os, pathlib, socket, sys
+                args = sys.argv[1:]
+                phase = "build" if args[:3] == ["xtask", "arceos", "build"] else "run"
+                with socket.socket(socket.AF_UNIX) as connection:
+                    connection.connect(os.environ["GUEST_BUDGET_SOCKET"])
+                    connection.sendall((json.dumps({"phase": phase, "pid": os.getpid(), "args": args}) + "\\n").encode())
+                    assert connection.recv(1) == b"G"
+                code = int(os.environ["BUILD_EXIT" if phase == "build" else "RUN_EXIT"])
+                if code:
+                    raise SystemExit(code)
+                if phase == "build":
+                    package = args[args.index("-p") + 1]
+                    output = pathlib.Path("target/aarch64-unknown-linux-musl/release") / package
+                    output.parent.mkdir(parents=True, exist_ok=True)
+                    output.write_bytes(b"fixture guest artifact")
+                else:
+                    assert args[:3] == ["xtask", "axvisor", "qemu"], args
+                """))
+            cargo.chmod(0o755)
+            objcopy = tools / "objcopy"
+            objcopy.write_text(
+                "#!/usr/bin/env python3\nimport shutil, sys\n"
+                "shutil.copyfile(sys.argv[-2], sys.argv[-1])\n"
+            )
+            objcopy.chmod(0o755)
+            address = root / "control.sock"
+            events = []
+            with socket.socket(socket.AF_UNIX) as listener:
+                listener.bind(str(address))
+                listener.listen()
+                listener.settimeout(0.1)
+                process = subprocess.Popen(
+                    ["bash", "-e", "-o", "pipefail", "-c", command], cwd=root,
+                    env=dict(os.environ, PATH=f"{tools}:{os.environ['PATH']}",
+                             LLVM_OBJCOPY=str(objcopy), GUEST_BUDGET_SOCKET=str(address),
+                             BUILD_EXIT=str(build_exit), RUN_EXIT=str(run_exit)),
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                    start_new_session=True,
+                )
+                groups = {process.pid}
+                deadline = time.monotonic() + 15
+                try:
+                    while process.poll() is None:
+                        self.assertLess(time.monotonic(), deadline, "guest command did not finish")
+                        try:
+                            connection, _ = listener.accept()
+                        except TimeoutError:
+                            continue
+                        with connection:
+                            connection.settimeout(5)
+                            with connection.makefile("rb") as stream:
+                                event = json.loads(stream.readline())
+                            events.append(event)
+                            if event["phase"] == "build":
+                                # Hold the real entry script at its external builder boundary.
+                                # Inspect only this private session while the builder is parked;
+                                # no scheduling delay or compiler-cache state is needed to expose
+                                # a command timer that incorrectly encloses source preparation.
+                                pid = event["pid"]
+                                timers = []
+                                while True:
+                                    proc = Path("/proc") / str(pid)
+                                    argv = (proc / "cmdline").read_bytes().split(b"\0")
+                                    self.assertEqual(os.getsid(pid), process.pid)
+                                    groups.add(os.getpgid(pid))
+                                    if argv and Path(os.fsdecode(argv[0])).name == "timeout":
+                                        timers.append(pid)
+                                    if pid == process.pid:
+                                        break
+                                    pid = int((proc / "stat").read_text().rsplit(")", 1)[1].split()[1])
+                                self.assertEqual(timers, [], "guest build is inside an outer command timeout")
+                            else:
+                                arguments = event["args"]
+                                config = WORKSPACE_ROOT / arguments[arguments.index("--qemu-config") + 1]
+                                with config.open("rb") as source:
+                                    runtime = tomllib.load(source)
+                                self.assertGreater(runtime["timeout"], 0,
+                                                   "guest execution must keep its own finite QEMU budget")
+                            connection.sendall(b"G")
+                    stdout, stderr = process.communicate(timeout=5)
+                    return process.returncode, events, stdout + stderr
+                finally:
+                    for group in groups:
+                        try:
+                            os.killpg(group, signal.SIGTERM)
+                        except ProcessLookupError:
+                            pass
+                    process.communicate(timeout=5)
+
+    @unittest.skipUnless(Path("/proc/self/stat").is_file(), "requires Linux process ancestry")
+    def test_guest_builds_are_outside_runtime_timers_and_failures_propagate(self):
+        commands = self._guest_commands()
+        self.assertTrue(commands, "no source-guest CI entry scripts were exercised")
+        for command, script in commands:
+            for build_exit, run_exit in ((0, 0), (17, 0), (0, 23)):
+                with self.subTest(script=str(script), build_exit=build_exit, run_exit=run_exit):
+                    code, events, output = self._run_guest_command(
+                        command, script, build_exit, run_exit
+                    )
+                    self.assertEqual(code, build_exit or run_exit, output)
+                    self.assertTrue(events)
+                    self.assertEqual(events[0]["phase"], "build")
+                    runs = [event for event in events if event["phase"] == "run"]
+                    self.assertEqual(len(runs), 0 if build_exit else 1, output)
 
 
 class ReleasePrerequisiteTests(unittest.TestCase):
