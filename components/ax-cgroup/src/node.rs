@@ -137,7 +137,14 @@ impl CgroupNode {
         self.pids.set_maximum(data)
     }
 
-    /// Return the adaptation state shared by every view of this node.
+    /// Returns the adaptation state shared by every view of this node.
+    ///
+    /// The OS adapter chooses one attachment type per node. Initializers run
+    /// outside node locks and may run concurrently; only one result is retained.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this node already has an attachment of a different type.
     pub fn attachment<T: Any + Send + Sync>(&self, initialize: impl FnOnce() -> Arc<T>) -> Arc<T> {
         if let Some(attachment) = self.attachment.lock_irqsave().clone() {
             return attachment

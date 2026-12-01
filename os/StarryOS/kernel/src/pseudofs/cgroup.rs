@@ -7,13 +7,13 @@ use axfs_ng_vfs::{
     DirectoryCursor, FileNode, Filesystem, FilesystemMountLease, FilesystemOps, Location, Metadata,
     MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType, Reference, RegularFileOps,
     RenameOptions, VfsError, VfsResult, WeakDirEntry,
+
     path::{DOT, DOTDOT},
 };
 use inherit_methods_macro::inherit_methods;
 
-use crate::sync::RawSpinLock;
-
 use super::{DirMaker, DirectRwFsFileOps, SimpleFs, SimpleFsNode, SpecialFsFile};
+use crate::sync::RawSpinLock;
 
 const CGROUP2_SUPER_MAGIC: u32 = 0x6367_7270;
 
@@ -92,7 +92,13 @@ struct InodeAttributes {
 
 impl InodeAttributes {
     fn new(mode: NodePermission, uid: u32, gid: u32) -> Self {
-        Self { mode, uid, gid, atime: Duration::ZERO, mtime: Duration::ZERO }
+        Self {
+            mode,
+            uid,
+            gid,
+            atime: Duration::ZERO,
+            mtime: Duration::ZERO,
+        }
     }
 }
 
@@ -105,7 +111,8 @@ impl CgroupInodes {
     fn new(mode: NodePermission, uid: u32, gid: u32) -> Arc<Self> {
         Arc::new(Self {
             directory: RawSpinLock::new(InodeAttributes::new(mode, uid, gid)),
-            files: CGROUP_FILES.map(|kind| RawSpinLock::new(InodeAttributes::new(kind.permission(), uid, gid))),
+            files: CGROUP_FILES
+                .map(|kind| RawSpinLock::new(InodeAttributes::new(kind.permission(), uid, gid))),
         })
     }
 
@@ -218,6 +225,8 @@ fn check_procs_write(cred: &crate::task::Cred, inodes: &CgroupInodes) -> crate::
 struct CgroupFile {
     cgroup: Arc<CgroupNode>,
     kind: CgroupFileKind,
+    // Registration has no opener; open descriptions retain immutable credentials.
+    opener: Option<Arc<crate::task::Cred>>,
 }
 
 impl CgroupFile {
@@ -246,6 +255,17 @@ impl CgroupFile {
 }
 
 impl DirectRwFsFileOps for CgroupFile {
+    fn open(&self) -> VfsResult<Option<Self>> {
+        if !matches!(self.kind, CgroupFileKind::Procs) {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            cgroup: self.cgroup.clone(),
+            kind: self.kind,
+            opener: Some(crate::task::current_user_task().as_thread().cred()),
+        }))
+    }
+
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
         let content = self.read_content()?;
         let offset = offset as usize;
@@ -266,10 +286,13 @@ impl DirectRwFsFileOps for CgroupFile {
             }
             CgroupFileKind::Procs => {
                 let current = crate::task::current_user_task();
-                let cred = current.as_thread().cred();
-                crate::cgroup::write_procs(&current, self.cgroup.clone(), buf, |source, destination| {
-                    authorize_migration(&cred, source, destination)
-                })?
+                let cred = self.opener.as_deref().ok_or(VfsError::BadFileDescriptor)?;
+                crate::cgroup::write_procs(
+                    &current,
+                    self.cgroup.clone(),
+                    buf,
+                    |source, destination| authorize_migration(cred, source, destination),
+                )?
             }
             CgroupFileKind::SubtreeControl => {
                 crate::cgroup::write_subtree_control(&self.cgroup, buf)?
@@ -314,6 +337,7 @@ impl NodeOps for CgroupControlFile {
 
 #[inherit_methods(from = "self.inner")]
 impl RegularFileOps for CgroupControlFile {
+    fn open(&self) -> VfsResult<Option<FileNode>>;
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize>;
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize>;
     fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)>;
@@ -360,6 +384,7 @@ impl CgroupDir {
             CgroupFile {
                 cgroup: self.cgroup.clone(),
                 kind,
+                opener: None,
             },
             kind.permission(),
         );

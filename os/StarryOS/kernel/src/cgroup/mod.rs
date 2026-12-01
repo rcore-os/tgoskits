@@ -52,9 +52,11 @@ pub fn begin_process_at(
 ) -> crate::StarryResult<CgroupForkGuard> {
     let thread = current.as_thread();
     let cred = thread.cred();
-    thread.proc_data.begin_cgroup_process_at(process_id(child), target, |source, destination| {
-        crate::pseudofs::cgroup::authorize_clone(&cred, source, destination)
-    })
+    thread
+        .proc_data
+        .begin_cgroup_process_at(process_id(child), target, |source, destination| {
+            crate::pseudofs::cgroup::authorize_clone(&cred, source, destination)
+        })
 }
 
 /// Rename one exact task generation after execve de-threading.
