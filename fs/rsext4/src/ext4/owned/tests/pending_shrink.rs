@@ -9,7 +9,7 @@ use core::cell::Cell;
 
 use super::*;
 use crate::{
-    PreallocationOptions, RenameOptions,
+    PreallocationOptions, RangeOperation, RenameOptions, ZeroRangeOptions,
     bmalloc::AbsoluteBN,
     jbd2::jbdstruct::{JBD2_BLOCKTYPE_SUPERBLOCK_V1, JournalSuperBlock},
 };
@@ -26,6 +26,9 @@ const FILE_BLOCKS: u64 = 650;
 const KEPT: usize = 100;
 const LATER_OFFSET: u64 = BLOCK + 500;
 const LATER: &[u8] = b"later";
+/// Where a hole punch or a zeroed range starts that ends at the published
+/// size.
+const RANGE_OFFSET: u64 = 50;
 /// Forces the shrink to restart.
 const SMALL_JOURNAL_BLOCKS: u32 = 30;
 /// Holds the worst-case reservations of a rename over the file and of an
@@ -285,6 +288,8 @@ fn install_journal(mount: &mut TestMount, maxlen: u32) {
 enum Retry {
     GrowingWrite,
     ResumedResize,
+    /// A range operation from `RANGE_OFFSET` to the published size.
+    Range(RangeOperation),
 }
 
 #[test]
@@ -295,6 +300,29 @@ fn growing_write_after_a_failed_shrink_commit_waits_for_the_commit() {
 #[test]
 fn resumed_resize_after_a_failed_shrink_commit_waits_for_the_commit() {
     assert_retry_waits_for_the_commit(Retry::ResumedResize);
+}
+
+#[test]
+fn hole_punch_after_a_failed_shrink_commit_waits_for_the_commit() {
+    assert_retry_waits_for_the_commit(Retry::Range(RangeOperation::PunchHole));
+}
+
+#[test]
+fn zeroed_range_after_a_failed_shrink_commit_waits_for_the_commit() {
+    assert_retry_waits_for_the_commit(Retry::Range(RangeOperation::Zero(
+        ZeroRangeOptions::KEEP_SIZE,
+    )));
+}
+
+/// Applies `operation` from `RANGE_OFFSET` to the published size. A hole
+/// punch that reaches the size zeroes its EOF block up to the block's end,
+/// past the published size.
+fn to_the_size(
+    mount: &mut TestMount,
+    number: InodeNumber,
+    operation: RangeOperation,
+) -> Ext4Result<()> {
+    mount.operate_inode_range(number, RANGE_OFFSET, KEPT as u64 - RANGE_OFFSET, operation)
 }
 
 /// The error of a commit whose time no commit record can hold.
@@ -312,10 +340,11 @@ fn assert_commit_time_rejected(error: Ext4Error) {
 /// commit record, so the journal keeps running with the new size and the
 /// orphan record in its running transaction, and retries while the clock is
 /// still invalid. Nothing may zero the old tail before that commit: a power
-/// loss must find the old size over the old bytes. Once the clock is valid,
+/// loss must find the old size over the old bytes, including those a hole
+/// punch that reaches the size would zero past it. Once the clock is valid,
 /// a resumed resize commits the new size itself and finishes the shrink. A
-/// growing write first needs a larger journal, and installing it commits
-/// the new size.
+/// growing write and a range operation first need a larger journal, and
+/// installing it commits the new size.
 fn assert_retry_waits_for_the_commit(retry: Retry) {
     let (mut mount, number, first) = fragmented_shared_file();
     install_journal(&mut mount, SMALL_JOURNAL_BLOCKS);
@@ -333,10 +362,11 @@ fn assert_retry_waits_for_the_commit(retry: Retry) {
             .prepare_inode_write(number, LATER_OFFSET, LATER)
             .map(drop),
         Retry::ResumedResize => mount.resize_inode(&mut resize),
+        Retry::Range(operation) => to_the_size(&mut mount, number, operation),
     };
-    assert_commit_time_rejected(retried.unwrap_err());
     INVALID_CLOCK.with(|invalid| invalid.set(false));
     assert_power_loss_keeps(&mut mount, number, &original);
+    assert_commit_time_rejected(retried.unwrap_err());
 
     let mut expected = first[..KEPT].to_vec();
     match retry {
@@ -350,6 +380,11 @@ fn assert_retry_waits_for_the_commit(retry: Retry) {
             mount.finish_inode_write(&mut completed).unwrap();
             expected.resize(LATER_OFFSET as usize, 0);
             expected.extend_from_slice(LATER);
+        }
+        Retry::Range(operation) => {
+            install_journal(&mut mount, LATER_JOURNAL_BLOCKS);
+            to_the_size(&mut mount, number, operation).unwrap();
+            expected[RANGE_OFFSET as usize..].fill(0);
         }
         Retry::ResumedResize => {
             assert!(mount.device.has_running_updates());
