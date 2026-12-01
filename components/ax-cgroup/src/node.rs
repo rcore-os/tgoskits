@@ -179,7 +179,7 @@ impl CgroupNode {
             .lock_irqsave_nested(NESTED_CHILDREN_LOCK_SUBCLASS)
             .is_empty()
         {
-            return Err(CgroupError::DirectoryNotEmpty);
+            return Err(CgroupError::ResourceBusy);
         }
         if !child.members.lock_irqsave().is_empty() || child.pins.load(Ordering::Acquire) != 0 {
             return Err(CgroupError::ResourceBusy);
