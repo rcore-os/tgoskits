@@ -28,7 +28,7 @@ use alloc::{
 use core::{
     mem::size_of,
     net::Ipv4Addr,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
 use ax_lazyinit::LazyLock;
@@ -44,7 +44,7 @@ use linux_raw_sys::{
 use super::{InodeKey, allocate_socket_inode};
 use crate::{
     Errno, StarryError, StarryResult,
-    file::{FileLike, IoDst, IoSrc, net::in_root_net_ns},
+    file::{FileLike, IoDst, IoSrc, Socket, net::in_root_net_ns},
     sync::Mutex,
     task::{
         current_user_task,
@@ -280,6 +280,7 @@ struct NetlinkState {
 pub struct NetlinkSocket {
     inode: u64,
     protocol: u32,
+    net_namespace: u64,
     socket_type: u32,
     non_blocking: AtomicBool,
     poll_rx: PollSet,
@@ -305,11 +306,22 @@ pub struct NetlinkRead {
 static NETLINK_SOCKETS: LazyLock<Mutex<Vec<Weak<NetlinkSocket>>>> =
     LazyLock::new(|| Mutex::new(Vec::new()));
 
+static NEXT_AUTOBIND_PORT: AtomicU32 = AtomicU32::new(u32::MAX);
+
 impl NetlinkSocket {
     pub fn new(protocol: u32, socket_type: u32) -> Arc<Self> {
+        let task = current_user_task();
+        let net_namespace = task
+            .as_thread()
+            .proc_data
+            .namespace_snapshot()
+            .net_ns
+            .lock_irqsave()
+            .ns_id;
         Arc::new(Self {
             inode: allocate_socket_inode(),
             protocol,
+            net_namespace,
             socket_type,
             non_blocking: AtomicBool::new(false),
             poll_rx: PollSet::new(),
@@ -322,14 +334,54 @@ impl NetlinkSocket {
         if addr.nl_family as u32 != AF_NETLINK {
             return Err(StarryError::InvalidInput);
         }
-        {
-            let mut state = self.state.lock();
-            if state.addr.is_some() {
-                return Err(StarryError::InvalidInput);
-            }
-            state.addr = Some(addr);
+        self.bind_address(addr, false)
+    }
+
+    fn bind_address(self: &Arc<Self>, mut addr: sockaddr_nl, autobind: bool) -> StarryResult {
+        let mut sockets = NETLINK_SOCKETS.lock();
+        let mut state = self.state.lock();
+        if let Some(bound) = state.addr {
+            return if autobind
+                || (addr.nl_pid != 0
+                    && bound.nl_pid == addr.nl_pid
+                    && bound.nl_groups == addr.nl_groups)
+            {
+                Ok(())
+            } else {
+                Err(StarryError::InvalidInput)
+            };
         }
-        NETLINK_SOCKETS.lock().push(Arc::downgrade(self));
+        {
+            sockets.retain(|weak| weak.strong_count() != 0);
+            let port_used = |port| {
+                sockets.iter().filter_map(Weak::upgrade).any(|socket| {
+                    socket.protocol == self.protocol
+                        && socket.net_namespace == self.net_namespace
+                        && socket
+                            .state
+                            .lock()
+                            .addr
+                            .is_some_and(|bound| bound.nl_pid == port)
+                })
+            };
+            if addr.nl_pid == 0 {
+                let preferred = Socket::current_unix_credentials().pid;
+                addr.nl_pid = if preferred != 0 && !port_used(preferred) {
+                    preferred
+                } else {
+                    loop {
+                        let port = NEXT_AUTOBIND_PORT.fetch_sub(1, Ordering::Relaxed);
+                        if port != 0 && !port_used(port) {
+                            break port;
+                        }
+                    }
+                };
+            } else if port_used(addr.nl_pid) {
+                return Err(Errno::EADDRINUSE.into());
+            }
+        }
+        state.addr = Some(addr);
+        sockets.push(Arc::downgrade(self));
         Ok(())
     }
 
@@ -800,11 +852,12 @@ fn link_infos() -> Vec<LinkInfo> {
                     IF_OPER_UNKNOWN
                 },
                 link_addresses: (info.kind != InterfaceKind::Tun).then(|| {
-                    let broadcast = if matches!(info.kind, InterfaceKind::Ethernet | InterfaceKind::Tap) {
-                        [0xff; 6]
-                    } else {
-                        [0; 6]
-                    };
+                    let broadcast =
+                        if matches!(info.kind, InterfaceKind::Ethernet | InterfaceKind::Tap) {
+                            [0xff; 6]
+                        } else {
+                            [0; 6]
+                        };
                     (address, broadcast)
                 }),
             }
@@ -818,15 +871,16 @@ fn addr_infos() -> Vec<AddrInfo> {
         .filter_map(|info| {
             let ipv4 = info.ipv4?;
             let local = ipv4.address.address().octets();
-            let broadcast = matches!(info.kind, InterfaceKind::Ethernet | InterfaceKind::Tap).then(|| {
-                let ip = u32::from_be_bytes(local);
-                let mask = if ipv4.address.prefix_len() == 0 {
-                    0
-                } else {
-                    !0u32 << (32 - ipv4.address.prefix_len())
-                };
-                (ip | !mask).to_be_bytes()
-            });
+            let broadcast =
+                matches!(info.kind, InterfaceKind::Ethernet | InterfaceKind::Tap).then(|| {
+                    let ip = u32::from_be_bytes(local);
+                    let mask = if ipv4.address.prefix_len() == 0 {
+                        0
+                    } else {
+                        !0u32 << (32 - ipv4.address.prefix_len())
+                    };
+                    (ip | !mask).to_be_bytes()
+                });
             Some(AddrInfo {
                 index: info.id.get(),
                 label: info.name,
