@@ -43,7 +43,7 @@ use crate::{
         FileDescriptor, FileDescriptorReservation, FileLike, IoDst, IoSrc, Kstat, current_fd_table,
         dma_buf_seek, get_file_like,
     },
-    pseudofs::DeviceMmap,
+    mm::SharedMapping,
     sync::Mutex,
     task::{UserTaskRef, try_current_user_task},
 };
@@ -502,7 +502,7 @@ impl FileLike for KapiFile {
         }
     }
 
-    fn device_mmap(&self, offset: u64, length: u64) -> StarryResult<DeviceMmap> {
+    fn shared_mapping(&self, offset: u64, length: u64) -> StarryResult<Option<SharedMapping>> {
         let raw = self.raw();
         if raw.is_null() {
             return Err(StarryError::BadFileDescriptor);
@@ -513,16 +513,16 @@ impl FileLike for KapiFile {
         // SAFETY: `raw` is checked non-null and points to a valid `LinuxKpiFile`.
         let Some(dmabuf) = (unsafe { kdrm_core::drm_dma_buf_upstream::drm_dma_buf_from_file(raw) })
         else {
-            return Ok(DeviceMmap::None);
+            return Ok(None);
         };
         let Some(device) = ax_drm::device() else {
-            return Ok(DeviceMmap::None);
+            return Ok(None);
         };
         // SAFETY: `device.raw()` and `dmabuf` are non-null and valid for query.
         if !unsafe {
             kdrm_core::drm_prime_upstream::drm_gem_is_prime_exported_dma_buf(device.raw(), dmabuf)
         } {
-            return Ok(DeviceMmap::None);
+            return Ok(None);
         }
         // The DMA-BUF file reference pins `dmabuf` and its GEM object for the
         // synchronous lease creation; the lease takes its own GEM reference.
@@ -543,9 +543,19 @@ impl FileLike for KapiFile {
         let cached = lease.cached();
         let retainer = Some(Arc::new(lease) as Arc<dyn core::any::Any + Send + Sync>);
         Ok(if cached {
-            DeviceMmap::PhysicalCachedResolved(range, retainer)
+            Some(SharedMapping::linear(
+                range,
+                retainer,
+                crate::mm::OffsetMode::Resolved,
+                false,
+            ))
         } else {
-            DeviceMmap::PhysicalResolved(range, retainer)
+            Some(SharedMapping::linear(
+                range,
+                retainer,
+                crate::mm::OffsetMode::Resolved,
+                true,
+            ))
         })
     }
 
@@ -660,7 +670,8 @@ unsafe extern "C" fn register_poll_wait(
         return;
     }
     // SAFETY: Zeroed memory creates an initial unlinked WaitQueueEntry.
-    let Ok(entry) = Box::try_new(UnsafeCell::new(unsafe { mem::zeroed::<WaitQueueEntry>() })) else {
+    let Ok(entry) = Box::try_new(UnsafeCell::new(unsafe { mem::zeroed::<WaitQueueEntry>() }))
+    else {
         return;
     };
     // SAFETY: The Box gives stable storage, not yet published. UnsafeCell
@@ -705,7 +716,11 @@ unsafe extern "C" fn wake_poll_waiters(
         // SAFETY: The embedded PollSet stays pinned until this wait entry is
         // detached, and ax-drm sends completion/vblank events from
         // task/deferred context.
-        let events = if key.is_null() { IoEvents::IN | IoEvents::RDNORM } else { super::card0::linux_poll_events(key as usize as u32) };
+        let events = if key.is_null() {
+            IoEvents::IN | IoEvents::RDNORM
+        } else {
+            super::card0::linux_poll_events(key as usize as u32)
+        };
         unsafe { (&*poll).wake_all(events) };
     }
     1

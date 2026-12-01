@@ -2,7 +2,7 @@
 //! software-bpf / uprobe perf event types, the file-like `PerfEvent`
 //! wrapper, and the ringbuf output path used by the `bpf_perf_event_output`
 //! helper. The `mmap(perf_fd, ...)` path is wired through
-//! `FileLike::device_mmap` → `PerfEventOps::device_mmap`, which allocates
+//! `FileLike::shared_mapping` → `PerfEventOps::device_mmap`, which allocates
 //! the backing pages and asks `kbpf_basic` to initialize the
 //! `perf_event_mmap_page` header.
 
@@ -119,8 +119,7 @@ use crate::{
     StarryError, StarryResult,
     ebpf::{error::BpfResultExt, transform::EbpfKernelAuxiliary},
     file::{FileLike, Kstat, add_file_like, get_file_like},
-    mm::VmBytesMut,
-    pseudofs::DeviceMmap,
+    mm::{SharedMapping, VmBytesMut},
     sync::{Mutex, RawSpinLock},
 };
 
@@ -205,12 +204,15 @@ pub trait PerfEventOps: Pollable + Send + Sync + Debug {
     /// Allocate the user-visible ringbuf and return its physical start
     /// address (length is the user-supplied mmap length, page-aligned)
     /// together with a retainer that owns the backing pages. The caller
-    /// threads the retainer into `DeviceMmap::Physical(.., Some(anchor))`
+    /// threads the retainer into `Some(SharedMapping::linear(.., Some(anchor), crate::mm::OffsetMode::Bytes, true))`
     /// so the pages stay live for as long as the user mapping exists, even
     /// after `close(perf_fd)`. Only `bpf::BpfPerfEventWrapper` overrides
     /// this; the other variants (kprobe/tracepoint/raw-tp/uprobe wrappers)
     /// reject `mmap(perf_fd)`.
-    fn device_mmap(&mut self, _len: usize) -> StarryResult<(PhysAddr, Arc<dyn Any + Send + Sync>)> {
+    fn device_mmap(
+        &mut self,
+        _len: usize,
+    ) -> StarryResult<(PhysAddr, Arc<dyn Any + Send + Sync>)> {
         Err(StarryError::Unsupported)
     }
 
@@ -864,7 +866,7 @@ impl FileLike for PerfEvent {
         Ok(0)
     }
 
-    fn device_mmap(&self, offset: u64, length: u64) -> StarryResult<DeviceMmap> {
+    fn shared_mapping(&self, offset: u64, length: u64) -> StarryResult<Option<SharedMapping>> {
         // libbpf calls mmap with offset == 0; non-zero offsets address into
         // the ringbuf, which has no meaningful sub-region exposed as a fd
         // offset (data_offset lives inside the header page).
@@ -880,10 +882,12 @@ impl FileLike for PerfEvent {
         // Anchor the ringbuf pages to the VMA: the retainer keeps them alive
         // until `munmap`/exit, so closing the perf fd can't free memory the
         // user address space still maps. See `BpfPerfEventWrapper::pages`.
-        Ok(DeviceMmap::PhysicalCached(
+        Ok(Some(SharedMapping::linear(
             PhysAddrRange::from_start_size(paddr, len),
             Some(anchor),
-        ))
+            crate::mm::OffsetMode::Bytes,
+            false,
+        )))
     }
 
     fn nonblocking(&self) -> bool {

@@ -6,7 +6,6 @@
 
 use alloc::{borrow::Cow, sync::Arc};
 use core::{
-    any::Any,
     cell::UnsafeCell,
     ffi::{c_int, c_ulong, c_void},
     mem, ptr,
@@ -17,27 +16,28 @@ use ax_fs_ng::vfs::{OpenOptions, OpenResult};
 use axfs_ng_vfs::{DeviceId, NodeFlags, VfsError, VfsResult};
 use axpoll::{IoEvents, Pollable};
 use axpoll_set::PollSet;
-use kdrm_core::{
-    drm_file_types::DrmFile,
-    drm_file_upstream::{drm_open_minor_index, drm_poll, drm_read_kernel_to, drm_release},
-    drm_ioctl_upstream::drm_ioctl,
-    drm_lease_upstream::{LeaseFileOps, LesseeFileSetup, install_lease_file_ops},
-};
 use drm_kapi::{
     config::EFAULT,
     list::init_list_head,
     types::{File as LinuxFile, WaitQueueEntry},
     wait::{add_wait_queue, remove_wait_queue},
 };
+use kdrm_core::{
+    drm_file_types::DrmFile,
+    drm_file_upstream::{drm_open_minor_index, drm_poll, drm_read_kernel_to, drm_release},
+    drm_ioctl_upstream::drm_ioctl,
+    drm_lease_upstream::{LeaseFileOps, LesseeFileSetup, install_lease_file_ops},
+};
 use linux_raw_sys::general::{O_ACCMODE, O_CLOEXEC, O_NONBLOCK, O_RDONLY, O_WRONLY};
 
 use crate::{
     StarryError, StarryResult,
+    device::DeviceDriver,
     file::{
         File as KernelFile, FileDescriptor, FileDescriptorReservation, FileLike, IoDst, IoSrc,
         Kstat,
     },
-    pseudofs::{DeviceMmap, DeviceOps},
+    mm::SharedMapping,
     sync::Mutex,
     task::{
         UserTaskRef, current_user_task,
@@ -64,20 +64,11 @@ impl Card0 {
     }
 }
 
-/// True if `inner` is the node marker for the registered shared DRM device.
-pub(crate) fn is_card0_device(inner: &dyn Any) -> bool {
-    inner.is::<Card0>()
-}
-
-/// Create one Linux DRM open-file description for a primary or render node.
-pub(crate) fn open_card0_file(
-    inner: &dyn Any,
+fn open_card0_file(
+    card: &Card0,
     file: ax_fs_ng::File,
     open_flags: u32,
 ) -> StarryResult<Arc<dyn FileLike>> {
-    let card = inner
-        .downcast_ref::<Card0>()
-        .ok_or(StarryError::NoSuchDevice)?;
     let rdev = file.location().metadata()?.rdev;
     let primary = card.device.primary_minor_index();
     let render = card.device.render_minor_index();
@@ -90,7 +81,7 @@ pub(crate) fn open_card0_file(
     // Allocate the adapter first: kdrm-core stores `filp` inside `drm_file`,
     // so the embedded Linux file must not move after `drm_open_minor_index`.
     let mut opened = Arc::new(Card0File::new(
-        KernelFile::new(file, open_flags),
+        KernelFile::open_device(file, open_flags)?,
         card.device.clone(),
         open_flags,
     ));
@@ -134,7 +125,16 @@ unsafe extern "C" fn open_lessee_fd(
     }
 }
 
-impl DeviceOps for Card0 {
+impl DeviceDriver for Card0 {
+    fn open_file(
+        &self,
+        _current: &crate::task::UserTaskRef,
+        file: ax_fs_ng::File,
+        flags: u32,
+    ) -> StarryResult<crate::device::DeviceOpenAction> {
+        open_card0_file(self, file, flags).map(crate::device::DeviceOpenAction::Session)
+    }
+
     fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
         Err(VfsError::BadFileDescriptor)
     }
@@ -149,12 +149,8 @@ impl DeviceOps for Card0 {
         Err(VfsError::NotATty)
     }
 
-    fn mmap(&self, _offset: u64, _length: u64) -> DeviceMmap {
-        DeviceMmap::None
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
+    fn shared_mapping(&self, _offset: u64, _length: u64) -> Option<SharedMapping> {
+        None
     }
 
     fn flags(&self) -> NodeFlags {
@@ -240,13 +236,12 @@ impl Card0File {
         let access = open_flags & O_ACCMODE;
         let mut options = OpenOptions::new();
         options.read(access != O_WRONLY).write(access != O_RDONLY);
-        let OpenResult::File(file) = options.open_loc(self.base.inner().location().clone())?
-        else {
+        let OpenResult::File(file) = options.open_loc(self.base.inner().location().clone())? else {
             return Err(StarryError::NoSuchDevice);
         };
 
         let mut opened = Arc::new(Card0File::new(
-            KernelFile::new(file, open_flags),
+            KernelFile::open_device(file, open_flags)?,
             self.device.clone(),
             open_flags,
         ));
@@ -288,7 +283,10 @@ impl Card0File {
             (*entry).private = (&self.poll as *const PollSet).cast_mut().cast();
             (*entry).func = Some(wake_poll_waiters);
             init_list_head(ptr::addr_of_mut!((*entry).entry));
-            add_wait_queue(ptr::addr_of_mut!((*private).event_wait), ptr::addr_of_mut!(*entry));
+            add_wait_queue(
+                ptr::addr_of_mut!((*private).event_wait),
+                ptr::addr_of_mut!(*entry),
+            );
         }
         Ok(())
     }
@@ -379,7 +377,11 @@ pub(super) unsafe extern "C" fn wake_poll_waiters(
         // SAFETY: The embedded PollSet is pinned until this wait entry is
         // removed, and ax-drm invokes DRM event wakeups from task/deferred
         // context.
-        let events = if key.is_null() { IoEvents::IN | IoEvents::RDNORM } else { linux_poll_events(key as usize as u32) };
+        let events = if key.is_null() {
+            IoEvents::IN | IoEvents::RDNORM
+        } else {
+            linux_poll_events(key as usize as u32)
+        };
         unsafe { (&*poll).wake_all(events) };
     }
     1
@@ -497,7 +499,7 @@ impl FileLike for Card0File {
         }
     }
 
-    fn device_mmap(&self, offset: u64, length: u64) -> StarryResult<DeviceMmap> {
+    fn shared_mapping(&self, offset: u64, length: u64) -> StarryResult<Option<SharedMapping>> {
         // SAFETY: `private_data` is the live per-open drm_file installed by
         // the successful open path and is released only in this object's Drop.
         let private = unsafe { (*self.raw()).private_data.cast::<DrmFile>() };
@@ -512,9 +514,19 @@ impl FileLike for Card0File {
         let cached = lease.cached();
         let retainer = Some(Arc::new(lease) as Arc<dyn core::any::Any + Send + Sync>);
         Ok(if cached {
-            DeviceMmap::PhysicalCachedResolved(range, retainer)
+            Some(SharedMapping::linear(
+                range,
+                retainer,
+                crate::mm::OffsetMode::Resolved,
+                false,
+            ))
         } else {
-            DeviceMmap::PhysicalResolved(range, retainer)
+            Some(SharedMapping::linear(
+                range,
+                retainer,
+                crate::mm::OffsetMode::Resolved,
+                true,
+            ))
         })
     }
 
@@ -548,7 +560,10 @@ impl Drop for Card0File {
             let private = (*self.raw()).private_data.cast::<DrmFile>();
             if !private.is_null() {
                 let entry = self.wait_entry.get();
-                remove_wait_queue(ptr::addr_of_mut!((*private).event_wait), ptr::addr_of_mut!(*entry));
+                remove_wait_queue(
+                    ptr::addr_of_mut!((*private).event_wait),
+                    ptr::addr_of_mut!(*entry),
+                );
                 drm_release(ptr::null_mut(), self.raw());
             }
         }

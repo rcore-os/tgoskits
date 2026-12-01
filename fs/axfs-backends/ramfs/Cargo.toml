@@ -1,0 +1,14 @@
+[package]
+name = "axfs-ramfs"
+version = "0.1.0"
+description = "In-memory directory and inode model with pluggable file storage"
+repository.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axfs-ng-vfs.workspace = true
+ax-sync = { workspace = true, features = ["sleep"] }
+hashbrown = "0.16"
+log.workspace = true
+slab = { version = "0.4", default-features = false }

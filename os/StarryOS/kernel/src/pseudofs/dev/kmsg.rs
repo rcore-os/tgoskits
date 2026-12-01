@@ -8,12 +8,10 @@
 //! The read side (history replay) is not implemented yet; `read_at` returns
 //! EOF.
 
-use core::any::Any;
-
 use axfs_ng_vfs::{NodeFlags, VfsResult};
 use axpoll::{IoEvents, Pollable};
 
-use crate::pseudofs::DeviceOps;
+use crate::device::DeviceDriver;
 
 /// Level used when a record carries no valid `<priority>` prefix. Linux falls
 /// back to `default_message_loglevel`; `6` (`LOG_INFO`) is the closest sane
@@ -49,7 +47,7 @@ impl Kmsg {
     }
 }
 
-impl DeviceOps for Kmsg {
+impl DeviceDriver for Kmsg {
     fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
         Ok(0)
     }
@@ -72,10 +70,6 @@ impl DeviceOps for Kmsg {
         }
         // Always report the whole record consumed, as Linux does.
         Ok(buf.len())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 
     fn as_pollable(&self) -> Option<&dyn Pollable> {

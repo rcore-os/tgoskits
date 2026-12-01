@@ -133,6 +133,7 @@ axvm-types.workspace = true
 ax-driver = { workspace = true, optional = true }
 
 [dev-dependencies]
+axfs-backends = { workspace = true, features = ["memory"] }
 axtest = { path = "../../components/axtest/axtest" }
 ax-hal = { path = "../arceos/modules/axhal" }
 

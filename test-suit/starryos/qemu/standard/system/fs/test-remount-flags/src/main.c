@@ -7,7 +7,9 @@
 #include <sys/mount.h>
 #include <sys/syscall.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/sysmacros.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define BUF_SIZE 65536
@@ -49,6 +51,26 @@ static int verify_remount_readonly_transition(void) {
     }
     close(fd);
     unlink(path);
+    return 0;
+}
+
+static int verify_remount_atime_preservation(void) {
+    struct statvfs stat;
+    if (remount_tmp(MS_NOATIME) < 0 || remount_tmp(MS_NOSUID) < 0
+        || statvfs("/tmp", &stat) < 0) {
+        perror("remount /tmp and query access-time policy");
+        return 1;
+    }
+    unsigned long expected = ST_NOSUID | ST_NOATIME;
+    if ((stat.f_flag & expected) != expected || (stat.f_flag & ST_RELATIME) != 0) {
+        fprintf(stderr, "FAIL: remount discarded the existing atime policy (flags=%#lx)\n",
+                stat.f_flag);
+        return 1;
+    }
+    if (remount_tmp(MS_RELATIME) < 0) {
+        perror("restore /tmp relatime");
+        return 1;
+    }
     return 0;
 }
 
@@ -314,6 +336,93 @@ cleanup:
     return failed;
 }
 
+static int verify_device_mount_permissions(void)
+{
+    const char *dir = "/tmp/device-mount-check";
+    const char *node = "/tmp/device-mount-check/zero";
+    const char *disk_node = "/device-mount-check-null";
+    unsigned char value = 1;
+    if (mkdir(dir, 0700) != 0 || mount("tmpfs", dir, "tmpfs", 0, NULL) != 0 ||
+        mknod(node, S_IFCHR | 0600, makedev(1, 5)) != 0 ||
+        syscall(SYS_mknodat, AT_FDCWD, disk_node, S_IFCHR | 0600,
+                (1ULL << 32) | makedev(1, 3)) != 0) {
+        perror("create tmpfs and ext4 device inodes");
+        return 1;
+    }
+
+    struct stat st, disk;
+    int fd = open(disk_node, O_RDWR | O_CLOEXEC);
+    if (fd < 0 || fstat(fd, &st) != 0 || stat("/", &disk) != 0 ||
+        st.st_dev != disk.st_dev || st.st_rdev != makedev(1, 3) ||
+        read(fd, &value, 1) != 0 || write(fd, &value, 1) != 1) {
+        perror("use ext4 device inode for /dev/null");
+        return 1;
+    }
+    close(fd);
+
+    if (chmod(dir, 0777) != 0) {
+        perror("make tmpfs directory writable for the unprivileged check");
+        return 1;
+    }
+    pid_t child = fork();
+    if (child == 0) {
+        if (setuid(65534) != 0) _exit(2);
+        errno = 0;
+        int rc = mknod("/tmp/device-mount-check/denied", S_IFCHR | 0600,
+                       makedev(1, 3));
+        _exit(rc == -1 && errno == EPERM ? 0 : 1);
+    }
+    int status;
+    if (child < 0 || waitpid(child, &status, 0) != child ||
+        !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "FAIL: mknod without CAP_MKNOD must return EPERM\n");
+        return 1;
+    }
+
+    if (mount(NULL, dir, NULL, MS_REMOUNT | MS_RDONLY, NULL) != 0) {
+        perror("remount tmpfs read-only");
+        return 1;
+    }
+    fd = open(node, O_RDWR | O_TRUNC | O_CLOEXEC);
+    if (fd < 0 || read(fd, &value, 1) != 1 || value != 0 ||
+        write(fd, &value, 1) != 1) {
+        perror("use tmpfs device inode on a read-only mount");
+        return 1;
+    }
+    close(fd);
+
+    if (mount(NULL, dir, NULL, MS_REMOUNT | MS_NODEV, NULL) != 0) {
+        perror("remount tmpfs with nodev");
+        return 1;
+    }
+    errno = 0;
+    if (open(node, O_RDONLY | O_CLOEXEC) != -1 || errno != EACCES) {
+        fprintf(stderr, "FAIL: nodev device access errno=%d, expected EACCES\n", errno);
+        return 1;
+    }
+
+    fd = open(node, O_PATH | O_CLOEXEC);
+    if (fd < 0 || fstat(fd, &st) != 0 || !S_ISCHR(st.st_mode) ||
+        st.st_rdev != makedev(1, 5)) {
+        perror("stat device inode via O_PATH on a nodev mount");
+        return 1;
+    }
+    close(fd);
+    if (umount(dir) != 0) {
+        perror("unmount device test tmpfs");
+        return 1;
+    }
+    if (rmdir(dir) != 0) {
+        perror("remove device test mountpoint");
+        return 1;
+    }
+    if (unlink(disk_node) != 0) {
+        perror("remove device test ext4 node");
+        return 1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && (strcmp(argv[1], "--readonly-root") == 0
                      || strcmp(argv[1], "--physical-readonly-root") == 0)) {
@@ -340,7 +449,9 @@ int main(int argc, char **argv) {
     }
     if (verify_physical_readonly_mount() != 0 || verify_native_superblock_policy() != 0
         || verify_writable_backend_promotion() != 0
-        || verify_remount_readonly_transition() != 0) {
+        || verify_remount_readonly_transition() != 0
+        || verify_remount_atime_preservation() != 0
+        || verify_device_mount_permissions() != 0) {
         return 1;
     }
 

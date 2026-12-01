@@ -32,12 +32,20 @@ struct UnmountTarget {
 
 #[derive(Debug)]
 pub struct UnmountPlan {
+    domain: Arc<VfsDomain>,
     kind: UnmountKind,
     topology_version: u64,
     targets: Vec<UnmountTarget>,
 }
 
 impl UnmountPlan {
+    /// Checks whether the planned attachments can be removed before expensive
+    /// preparation. Commit repeats admission while excluding new mount uses.
+    pub fn check_admission(&self) -> Result<(), UnmountCommitError> {
+        let _topology = self.domain.topology.lock();
+        self.revalidate_targets_locked()
+    }
+
     pub fn targets(&self) -> impl Iterator<Item = &Arc<Mountpoint>> {
         self.targets.iter().map(|target| &target.mountpoint)
     }
@@ -64,7 +72,7 @@ impl UnmountPlan {
     }
 
     fn revalidate_locked(&self) -> Result<(), UnmountCommitError> {
-        if MOUNT_TOPOLOGY_VERSION.load(Ordering::Acquire) != self.topology_version {
+        if self.domain.topology_version() != self.topology_version {
             return Err(UnmountCommitError::TopologyChanged);
         }
         self.revalidate_targets_locked()
@@ -92,42 +100,41 @@ impl UnmountPlan {
         Ok(())
     }
 
-    fn commit_locked(&self) -> Result<Vec<Arc<dyn Any + Send + Sync>>, UnmountCommitError> {
+    fn commit_locked(&self, topology: &mut TopologyUpdate<'_>) -> Result<(), UnmountCommitError> {
         self.revalidate_locked()?;
-        self.detach_targets_locked()
+        self.detach_targets_locked(topology)
     }
 
-    fn commit_current_locked(&self) -> Result<Vec<Arc<dyn Any + Send + Sync>>, UnmountCommitError> {
+    fn commit_current_locked(
+        &self,
+        topology: &mut TopologyUpdate<'_>,
+    ) -> Result<(), UnmountCommitError> {
         self.revalidate_targets_locked()?;
-        self.detach_targets_locked()
+        self.detach_targets_locked(topology)
     }
 
-    fn detach_targets_locked(&self) -> Result<Vec<Arc<dyn Any + Send + Sync>>, UnmountCommitError> {
+    fn detach_targets_locked(
+        &self,
+        topology: &mut TopologyUpdate<'_>,
+    ) -> Result<(), UnmountCommitError> {
         for target in &self.targets {
             Mountpoint::detach_from_parent_locked(&target.mountpoint)
                 .map_err(|_| UnmountCommitError::TopologyChanged)?;
+            topology.changed_at(target.location.mountpoint());
             if self.kind == UnmountKind::Normal {
                 target.mountpoint.active_uses.lock().normally_unmounted = true;
             }
         }
-        let mut retired = Vec::new();
         for target in &self.targets {
             target.mountpoint.leave_propagation_relations_locked();
-            if let Some(guard) = target.mountpoint.lifetime_guard.lock().take() {
-                retired.push(guard);
-            }
         }
-        MOUNT_TOPOLOGY_VERSION.fetch_add(1, Ordering::AcqRel);
-        Ok(retired)
+        self.domain.topology_changed();
+        Ok(())
     }
 
     pub fn commit(self) -> Result<(), UnmountCommitError> {
-        let retired = {
-            let _topology = MOUNT_TOPOLOGY_MUTATION.lock();
-            self.commit_locked()?
-        };
-        drop(retired);
-        Ok(())
+        let mut topology = TopologyUpdate::new(&self.domain);
+        self.commit_locked(&mut topology)
     }
 }
 
@@ -142,10 +149,10 @@ impl Mountpoint {
         if plan.kind != UnmountKind::Normal {
             return Err(VfsError::InvalidInput);
         }
-        let retired = {
-            let _topology = MOUNT_TOPOLOGY_MUTATION.lock();
+        {
+            let mut topology = TopologyUpdate::new(self.domain());
             plan.revalidate_targets_locked()?;
-            if MOUNT_TOPOLOGY_VERSION.load(Ordering::Acquire) != plan.topology_version {
+            if self.domain().topology_version() != plan.topology_version {
                 let current_plan = self.plan_unmount_locked(UnmountKind::Normal)?;
                 // A changed propagation set has not passed the caller's busy
                 // checks and cannot join (or leave) this admitted transaction.
@@ -153,14 +160,14 @@ impl Mountpoint {
                     return Err(UnmountCommitError::TopologyChanged.into());
                 }
             }
-            plan.detach_targets_locked().map_err(VfsError::from)?
-        };
-        drop(retired);
+            plan.detach_targets_locked(&mut topology)
+                .map_err(VfsError::from)?;
+        }
         Ok(())
     }
 
     pub fn plan_unmount(self: &Arc<Self>, kind: UnmountKind) -> VfsResult<UnmountPlan> {
-        let _topology = MOUNT_TOPOLOGY_MUTATION.lock();
+        let _topology = self.domain().topology.lock();
         self.plan_unmount_locked(kind)
     }
 
@@ -193,8 +200,9 @@ impl Mountpoint {
             });
         }
         let plan = UnmountPlan {
+            domain: self.domain().clone(),
             kind,
-            topology_version: MOUNT_TOPOLOGY_VERSION.load(Ordering::Acquire),
+            topology_version: self.domain().topology_version(),
             targets,
         };
         if kind == UnmountKind::Normal && (plan.has_children() || plan.has_active_uses()) {
@@ -263,13 +271,11 @@ impl Mountpoint {
         // Keep detached targets alive until after topology exclusion ends:
         // their final filesystem lease can flush and destroy cached inodes.
         let plan;
-        let retired;
         {
-            let _topology = MOUNT_TOPOLOGY_MUTATION.lock();
+            let mut topology = TopologyUpdate::new(self.domain());
             plan = self.plan_unmount_locked(UnmountKind::Detach)?;
-            retired = plan.commit_current_locked()?;
+            plan.commit_current_locked(&mut topology)?;
         }
-        drop(retired);
         Ok(())
     }
 

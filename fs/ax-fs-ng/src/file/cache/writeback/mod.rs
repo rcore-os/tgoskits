@@ -1,6 +1,6 @@
 //! File-scoped writeback rounds with lock-external owned I/O batches.
 
-#[cfg(all(feature = "ext4", feature = "vfs"))]
+#[cfg(all(feature = "native-block", feature = "vfs"))]
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -22,7 +22,7 @@ struct WritebackPage {
     protected: bool,
 }
 
-#[cfg(any(feature = "vfs", feature = "ext4"))]
+#[cfg(any(feature = "vfs", feature = "native-block"))]
 enum WritebackProtection {
     Required,
     Opportunistic,
@@ -130,19 +130,19 @@ impl CachedFileShared {
         self.writeback_registered_pages(Some(&selected), WritebackProtection::Opportunistic)
     }
 
-    #[cfg(any(feature = "vfs", feature = "ext4"))]
+    #[cfg(any(feature = "vfs", feature = "native-block"))]
     pub(super) fn writeback_dirty_for_periodic(&self) -> VfsResult<()> {
         let _writeback = self.writeback_lock.lock();
         self.writeback_registered_pages(None, WritebackProtection::Opportunistic)
     }
 
-    #[cfg(any(feature = "vfs", feature = "ext4"))]
+    #[cfg(any(feature = "vfs", feature = "native-block"))]
     pub(super) fn writeback_dirty_for_global_sync(&self) -> VfsResult<()> {
         let _writeback = self.writeback_lock.lock();
         self.writeback_registered_pages(None, WritebackProtection::Required)
     }
 
-    #[cfg(any(feature = "vfs", feature = "ext4"))]
+    #[cfg(any(feature = "vfs", feature = "native-block"))]
     fn writeback_registered_pages(
         &self,
         requested: Option<&[u32]>,
@@ -191,7 +191,7 @@ impl CachedFileShared {
         self.backing()?.sync(data_only)
     }
 
-    #[cfg(all(feature = "ext4", feature = "vfs"))]
+    #[cfg(all(feature = "native-block", feature = "vfs"))]
     pub(super) fn retire_from_writeback_registry(self: &Arc<Self>) -> VfsResult<()> {
         #[cfg(test)]
         self.notify_retirement_lock_attempt();

@@ -1,25 +1,24 @@
 use alloc::sync::Arc;
 
-use axfs_ng_vfs::{Location, Mountpoint, NodePermission, NodeType, UnmountKind, VfsError};
-
-use crate::pseudofs::MemoryFs;
+use axfs_backends::memory;
+use axfs_ng_vfs::{
+    CreateAttr, CreateSpec, Location, Mountpoint, NodePermission, UnmountKind, VfsError,
+};
 
 fn directory(parent: &Location, name: &str) -> Location {
     parent
         .create(
             name,
-            NodeType::Directory,
-            NodePermission::from_bits_truncate(0o755),
-            0,
-            0,
+            CreateSpec::Directory,
+            CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0),
         )
         .expect("create mount directory")
 }
 
 fn mounted_tree() -> (Location, Arc<Mountpoint>) {
-    let root = Mountpoint::new_root(&MemoryFs::new()).root_location();
+    let root = Mountpoint::new_root(&memory::tmpfs()).root_location();
     let mounted = directory(&root, "mnt")
-        .mount(&MemoryFs::new())
+        .mount(&memory::tmpfs())
         .expect("mount tmpfs");
     (root, mounted)
 }
@@ -33,7 +32,7 @@ fn admitted_unmount_survives_unrelated_namespace_clone() {
 
     // Reproduce the exact plan/commit interleaving without scheduling luck.
     // This is a separate tree with no propagation relationship to the target.
-    let unrelated = Mountpoint::new_root(&MemoryFs::new());
+    let unrelated = Mountpoint::new_root(&memory::tmpfs());
     let cloned_namespace = unrelated.clone_tree();
     mounted
         .root_location()
@@ -102,7 +101,7 @@ fn admitted_unmount_rejects_new_child_mount() {
     let plan = mounted
         .plan_unmount(UnmountKind::Normal)
         .expect("admit unmount");
-    let child = child_dir.mount(&MemoryFs::new()).expect("mount child");
+    let child = child_dir.mount(&memory::tmpfs()).expect("mount child");
 
     assert_eq!(
         mounted.root_location().commit_unmount(plan),

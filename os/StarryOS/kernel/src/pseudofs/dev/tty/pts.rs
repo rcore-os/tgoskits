@@ -2,15 +2,16 @@ use alloc::{borrow::Cow, boxed::Box, string::ToString, sync::Arc, vec::Vec};
 use core::sync::atomic::Ordering;
 
 use axfs_ng_vfs::{
-    DeviceId, DirEntry, FileNode, Location, MetadataUpdate, NodeOps, NodePermission, NodeType,
-    Reference, VfsResult,
+    DeviceId, DirEntry, Location, MetadataUpdate, NodeOps, NodePermission, Reference,
+    SpecialNodeKind, VfsResult,
 };
 use flatten_objects::FlattenObjects;
 
 use crate::{
     StarryError, StarryResult,
+    device::DeviceNode,
     pseudofs::{
-        Device, NodeOpsMux, SimpleDirOps, SimpleFs,
+        NodeOpsMux, SimpleDirOps, SimpleFs,
         dev::tty::{Ptmx, pty::PtyDriver},
     },
     sync::RawSpinLock,
@@ -50,7 +51,7 @@ const PTY_SLOTS: usize = 16;
 /// PTY index space and mount options owned by one devpts filesystem instance.
 pub(crate) struct PtsInstance {
     options: DevPtsOptions,
-    table: RawSpinLock<FlattenObjects<Arc<Device>, PTY_SLOTS>>,
+    table: RawSpinLock<FlattenObjects<Arc<DeviceNode>, PTY_SLOTS>>,
     /// Slaves that outlived their master: the node is gone, the index is not
     /// yet free.
     hidden: RawSpinLock<[bool; PTY_SLOTS]>,
@@ -88,7 +89,12 @@ impl PtsInstance {
     pub(crate) fn add_slave(&self, fs: Arc<SimpleFs>, pty: Arc<PtyDriver>) -> StarryResult<u32> {
         let options = self.options;
         let terminal = pty.terminal.clone();
-        let device = Device::new(fs, NodeType::CharacterDevice, DeviceId::default(), pty);
+        let device = DeviceNode::new(
+            fs,
+            SpecialNodeKind::CharacterDevice,
+            DeviceId::default(),
+            pty,
+        );
         device.update_metadata(MetadataUpdate {
             mode: Some(options.slave_mode),
             owner: Some((0, options.slave_gid)),
@@ -107,11 +113,11 @@ impl PtsInstance {
         Ok(pty_number)
     }
 
-    fn ptmx(&self, fs: Arc<SimpleFs>) -> VfsResult<Arc<Device>> {
+    fn ptmx(&self, fs: Arc<SimpleFs>) -> VfsResult<Arc<DeviceNode>> {
         let options = self.options;
-        let device = Device::new(
+        let device = DeviceNode::new(
             fs,
-            NodeType::CharacterDevice,
+            SpecialNodeKind::CharacterDevice,
             DeviceId::new(5, 2),
             Arc::new(Ptmx::Devpts),
         );
@@ -138,15 +144,15 @@ impl PtsDir {
         let (master, slave, link) = super::pty::create_pty_pair();
         let number = self.instance.add_slave(self.fs.clone(), slave)?;
         link.bind(&self.instance, number);
-        let master = Device::new(
+        let master = DeviceNode::new(
             self.fs.clone(),
-            NodeType::CharacterDevice,
+            SpecialNodeKind::CharacterDevice,
             DeviceId::new(128, number),
             master,
         );
-        let entry = DirEntry::new_file(
-            FileNode::new(master),
-            NodeType::CharacterDevice,
+        let entry = DirEntry::new_special(
+            master,
+            SpecialNodeKind::CharacterDevice,
             Reference::new(Some(location.entry().clone()), number.to_string()),
         );
         Ok(Location::new(location.mountpoint().clone(), entry))
@@ -179,7 +185,7 @@ impl SimpleDirOps for PtsDir {
             return self
                 .instance
                 .ptmx(self.fs.clone())
-                .map(|device| NodeOpsMux::File(device));
+                .map(DeviceNode::into_ops);
         }
 
         let id = name
@@ -202,6 +208,6 @@ impl SimpleDirOps for PtsDir {
             .get(id)
             .ok_or(StarryError::NotFound)?
             .clone();
-        Ok(NodeOpsMux::File(pty))
+        Ok(pty.into_ops())
     }
 }

@@ -5,7 +5,7 @@ enum WritebackEntry {
     All,
     Selected,
     Sync,
-    #[cfg(any(feature = "ext4", feature = "vfs"))]
+    #[cfg(any(feature = "native-block", feature = "vfs"))]
     Global,
     #[cfg(feature = "vfs")]
     Periodic,
@@ -16,7 +16,7 @@ fn entries() -> Vec<WritebackEntry> {
         WritebackEntry::All,
         WritebackEntry::Selected,
         WritebackEntry::Sync,
-        #[cfg(any(feature = "ext4", feature = "vfs"))]
+        #[cfg(any(feature = "native-block", feature = "vfs"))]
         WritebackEntry::Global,
         #[cfg(feature = "vfs")]
         WritebackEntry::Periodic,
@@ -28,7 +28,7 @@ fn run_entry(cached: &CachedFile, entry: WritebackEntry) -> VfsResult<()> {
         WritebackEntry::All => cached.writeback().map(|_| ()),
         WritebackEntry::Selected => cached.writeback_pages(&[0]),
         WritebackEntry::Sync => cached.sync(false),
-        #[cfg(any(feature = "ext4", feature = "vfs"))]
+        #[cfg(any(feature = "native-block", feature = "vfs"))]
         WritebackEntry::Global => cached.shared.writeback_dirty_for_global_sync(),
         #[cfg(feature = "vfs")]
         WritebackEntry::Periodic => cached.shared.writeback_dirty_for_periodic(),

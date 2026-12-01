@@ -4,24 +4,16 @@ use alloc::{
     vec::Vec,
 };
 
-use ax_fs_ng::vfs::FsContext;
-use axfs_ng_vfs::DeviceId;
+use axfs_ng_vfs::{AtimePolicy, DeviceId, Location, MountFlags, MountNamespace, MountOptions};
 
-const MS_NOSUID: u32 = 2;
-const MS_NODEV: u32 = 4;
-const MS_NOEXEC: u32 = 8;
-const MS_NOATIME: u32 = 1 << 10;
-const MS_RELATIME: u32 = 1 << 21;
-const MS_STRICTATIME: u32 = 1 << 24;
-
-pub fn render_mountinfo(fs_context: &FsContext) -> String {
-    let entries = fs_context.mount_namespace().walk_tree();
+pub fn render_mountinfo(namespace: &MountNamespace, root: &Location) -> String {
+    let entries = namespace.walk_tree();
     let mut buf = String::new();
     for (mount_id, parent_id, mp) in entries {
         let root_loc = mp.root_location();
         // Like Linux seq_path_root() / SEQ_SKIP, omit mounts outside the
         // process root instead of misreporting their mountpoint as "/".
-        let Ok(mount_point) = root_loc.path_from(fs_context.root_dir()) else {
+        let Ok(mount_point) = root_loc.path_from(root) else {
             continue;
         };
         let mount_root = root_loc
@@ -34,8 +26,12 @@ pub fn render_mountinfo(fs_context: &FsContext) -> String {
         let source = mp.source();
         let dev = DeviceId(mp.device());
 
-        let options = render_options(mp.is_readonly(), mp.mount_flags());
-        let super_options = render_options(mp.is_filesystem_readonly(), 0);
+        let options = render_options(mp.mount_options(), false);
+        let super_options = if mp.is_filesystem_readonly() {
+            "ro"
+        } else {
+            "rw"
+        };
 
         let optional_fields = if mp.is_shared() {
             let gid = mp.peer_group_id();
@@ -58,8 +54,8 @@ pub fn render_mountinfo(fs_context: &FsContext) -> String {
 
         let _ = writeln!(
             &mut buf,
-            "{mount_id} {parent_id} {}:{} {mount_root} {mount_point} {options}{optional_fields} - {fstype} \
-             {source} {super_options}",
+            "{mount_id} {parent_id} {}:{} {mount_root} {mount_point} {options}{optional_fields} - \
+             {fstype} {source} {super_options}",
             dev.major(),
             dev.minor(),
         );
@@ -67,46 +63,44 @@ pub fn render_mountinfo(fs_context: &FsContext) -> String {
     buf
 }
 
-pub fn render_mounts(fs_context: &FsContext) -> String {
-    let entries = fs_context.mount_namespace().walk_tree();
+pub fn render_mounts(namespace: &MountNamespace, root: &Location) -> String {
+    let entries = namespace.walk_tree();
     let mut buf = String::new();
     for (_, _, mp) in entries {
         let root_loc = mp.root_location();
         // Like Linux seq_path_root() / SEQ_SKIP, omit mounts outside the
         // process root instead of misreporting their mountpoint as "/".
-        let Ok(mount_point) = root_loc.path_from(fs_context.root_dir()) else {
+        let Ok(mount_point) = root_loc.path_from(root) else {
             continue;
         };
 
         let fstype = root_loc.filesystem().name();
         let source = mp.source();
-        let options = render_options(root_loc.is_readonly(), mp.mount_flags());
+        let options = render_options(mp.mount_options(), mp.is_filesystem_readonly());
 
         let _ = writeln!(&mut buf, "{source} {mount_point} {fstype} {options} 0 0",);
     }
     buf
 }
 
-fn render_options(readonly: bool, flags: u32) -> String {
-    let mut opts: Vec<&str> = Vec::new();
+fn render_options(options: MountOptions, filesystem_readonly: bool) -> String {
+    let mut opts = Vec::new();
+    let readonly = filesystem_readonly || options.flags.contains(MountFlags::READ_ONLY);
     opts.push(if readonly { "ro" } else { "rw" });
-    if flags & MS_NOSUID != 0 {
-        opts.push("nosuid");
+    for (flag, name) in [
+        (MountFlags::NO_SUID, "nosuid"),
+        (MountFlags::NO_DEV, "nodev"),
+        (MountFlags::NO_EXEC, "noexec"),
+    ] {
+        if options.flags.contains(flag) {
+            opts.push(name);
+        }
     }
-    if flags & MS_NODEV != 0 {
-        opts.push("nodev");
-    }
-    if flags & MS_NOEXEC != 0 {
-        opts.push("noexec");
-    }
-    if flags & MS_NOATIME != 0 {
+    if options.atime == AtimePolicy::Never {
         opts.push("noatime");
     }
-    if flags & MS_RELATIME != 0 {
+    if options.atime == AtimePolicy::Relative {
         opts.push("relatime");
-    }
-    if flags & MS_STRICTATIME != 0 {
-        opts.push("strictatime");
     }
     opts.join(",")
 }

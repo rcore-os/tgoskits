@@ -1150,17 +1150,19 @@ fn observer_receives_typed_mount_and_unmount_transitions() {
 }
 
 #[test]
-fn owned_special_inode_persists_modern_device_number() {
+fn owned_special_inode_preserves_device_number_until_reap() {
     let mut filesystem = owned_test_filesystem();
     let root = filesystem.root_inode();
     let context = MutationContext::new(1000, 1001, 0, 0o022);
     let device = DeviceNumber::new(259, 65_537).expect("valid modern device number");
 
+    let name = FileName::new(b"modern-device").expect("valid raw name");
+    let free_before = filesystem.statfs();
     let inode = filesystem
         .create_special_inode(
             context,
             root,
-            FileName::new(b"modern-device").expect("valid raw name"),
+            name,
             FilePermissions::new(0o666).expect("valid permissions"),
             SpecialInodeKind::CharacterDevice(device),
         )
@@ -1173,6 +1175,19 @@ fn owned_special_inode_persists_modern_device_number() {
     assert_eq!(inode.device_number, Some(device));
     assert_eq!(inode.size, 0);
     assert_eq!(inode.blocks, 0);
+
+    let removed = filesystem.unlink(root, name).expect("unlink special inode");
+    assert!(removed.requires_reap());
+    assert_eq!(
+        filesystem.inode(inode.number).unwrap().device_number,
+        Some(device)
+    );
+    filesystem
+        .reap_unlinked_inode(inode.number)
+        .expect("reap special inode");
+    assert!(filesystem.lookup_child(root, name).unwrap().is_none());
+    assert_eq!(filesystem.statfs().free_blocks, free_before.free_blocks);
+    assert_eq!(filesystem.statfs().free_inodes, free_before.free_inodes);
 }
 
 #[test]

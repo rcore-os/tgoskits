@@ -17,7 +17,6 @@ use linux_raw_sys::general::{
 
 use crate::mm::VmPtr;
 
-pub(super) const USBFS_MAGIC: u32 = 0x9fa2;
 const USB_MAJOR: u32 = 189;
 pub(super) const USBDEVFS_CAP_BULK_CONTINUATION: u32 = 0x02;
 

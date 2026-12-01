@@ -7,7 +7,7 @@
 //! wire-compatible with `/dev/cvi_vc_dec0`.
 
 use alloc::{sync::Arc, vec::Vec};
-use core::{any::Any, mem::size_of};
+use core::mem::size_of;
 
 use axfs_ng_vfs::{NodeFlags, VfsError, VfsResult};
 use cvi_vdec_uapi::{
@@ -29,8 +29,8 @@ use sg200x_jpu::{
 use super::cvi_jpu::{CviJpu, DecodedJpuFrame};
 use crate::{
     StarryError, StarryResult,
+    device::DeviceDriver,
     mm::{VmMutPtr, VmPtr, vm_read_slice},
-    pseudofs::DeviceOps,
     sync::Mutex,
 };
 
@@ -331,7 +331,7 @@ impl CviVdec {
     }
 }
 
-impl DeviceOps for CviVdec {
+impl DeviceDriver for CviVdec {
     fn read_at(&self, destination: &mut [u8], offset: u64) -> VfsResult<usize> {
         self.read_frame(destination, offset).map_err(VfsError::from)
     }
@@ -355,10 +355,6 @@ impl DeviceOps for CviVdec {
         if state.phase != ChannelPhase::Uncreated {
             let _ = state.destroy(&self.jpu);
         }
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 
     fn flags(&self) -> NodeFlags {

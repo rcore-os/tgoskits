@@ -33,6 +33,8 @@ arceos = [
 # The FIFO scope only exists in the ArceOS guest build, so this feature always
 # carries the guest capability set with it.
 bench-fifo-policy = ["arceos", "dep:ax-runtime"]
+# Short workload paired with the dedicated AxVisor latency build profile.
+task-switch-latency = ["bench-fifo-policy"]
 
 [dependencies]
 ax-std = { workspace = true, optional = true, features = ["default"] }

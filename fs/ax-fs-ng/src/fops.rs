@@ -441,7 +441,7 @@ mod directory_tests {
     }
 
     fn test_location() -> Location {
-        axfs_ng_vfs::Mountpoint::new_root(&crate::MemoryFs::new()).root_location()
+        axfs_ng_vfs::Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location()
     }
 
     #[test]

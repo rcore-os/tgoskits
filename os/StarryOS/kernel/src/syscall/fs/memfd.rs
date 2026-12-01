@@ -1,7 +1,9 @@
 use alloc::{string::String, sync::Arc};
 use core::ffi::c_char;
 
-use ax_fs_ng::vfs::{CachedFile, FileBackend, FileFlags, current_fs_context};
+use ax_fs_ng::vfs::{CachedFile, FileBackend, FileFlags};
+use ax_lazyinit::OnceLock;
+use axfs_ng_vfs::Mountpoint;
 use linux_raw_sys::general::{MFD_CLOEXEC, O_RDWR};
 
 pub(crate) use crate::file::memfd::{
@@ -9,9 +11,9 @@ pub(crate) use crate::file::memfd::{
     check_write_seal_for_shared_file_backend as memfd_check_write_seal_for_shared_file_backend,
     collect_metas_touching_mprotect_range as memfd_collect_metas_touching_mprotect_range,
     on_after_map as memfd_on_after_map,
-    prepare_new_mapping_delta as memfd_prepare_new_mapping_delta,
     prepare_aspace_replace_deltas as memfd_prepare_aspace_replace_deltas,
     prepare_aspace_unmap_deltas as memfd_prepare_aspace_unmap_deltas,
+    prepare_new_mapping_delta as memfd_prepare_new_mapping_delta,
     resync_shared_writable_counts_after_mprotect as memfd_resync_shared_writable_counts_after_mprotect,
 };
 use crate::{
@@ -21,8 +23,10 @@ use crate::{
         memfd::{Memfd, MemfdRef},
     },
     mm::vm_load_string,
-    pseudofs,
 };
+
+// Anonymous shmem files live on an internal mount outside process namespaces.
+static SHMEM: OnceLock<(Arc<Mountpoint>, Arc<axfs_backends::memory::MemoryFs>)> = OnceLock::new();
 
 /// `MFD_ALLOW_SEALING` — bit 1. `linux-raw-sys` does not export it on every
 /// target, so define locally.
@@ -58,16 +62,10 @@ pub fn sys_memfd_create(
         return Err(StarryError::InvalidInput);
     }
 
-    let (mount_path, tmpfs) = if fs_has_dir("/dev/shm") {
-        ("/dev/shm", pseudofs::shm_tmpfs())
-    } else {
-        ("/tmp", pseudofs::tmp_tmpfs())
-    };
-    let tmpfs = tmpfs.ok_or(StarryError::NotFound)?;
-
-    let fs_context = current_fs_context();
-    let fs = fs_context.lock();
-    let mountpoint = fs.resolve(mount_path)?.mountpoint().clone();
+    let (mountpoint, tmpfs) = SHMEM.call_once(|| {
+        let (filesystem, tmpfs) = axfs_backends::memory::tmpfs_with_handle();
+        (Mountpoint::new_root(&filesystem), tmpfs)
+    });
     let cred = current.as_thread().cred();
     // Linux shmem_file_setup creates an executable anonymous inode; the
     // explicit no-exec flag removes its execute bits before publication.
@@ -81,8 +79,8 @@ pub fn sys_memfd_create(
         axfs_ng_vfs::NodePermission::from_bits_truncate(mode),
         cred.fsuid,
         cred.fsgid,
-    );
-    let loc = axfs_ng_vfs::Location::new(mountpoint, entry);
+    )?;
+    let loc = axfs_ng_vfs::Location::new(mountpoint.clone(), entry);
 
     // Like Linux alloc_file_pseudo(), the initial anonymous file does not
     // acquire pathname-open write access. A later open of its procfs fd does.
@@ -91,14 +89,10 @@ pub fn sys_memfd_create(
         FileFlags::READ | FileFlags::WRITE,
     );
 
-    let inner = Arc::new(File::new(file, O_RDWR));
+    let inner = Arc::new(File::new(file, O_RDWR)?);
     let memfd = Memfd::new(inner, name_str, allow_sealing);
     loc.user_data().insert(MemfdRef(memfd.clone()));
     add_file_like(memfd, cloexec).map(|fd| fd as _)
-}
-
-fn fs_has_dir(path: &str) -> bool {
-    current_fs_context().lock().resolve(path).is_ok()
 }
 
 fn memfd_from_file_like(file_like: &Arc<dyn FileLike>) -> Option<Arc<Memfd>> {

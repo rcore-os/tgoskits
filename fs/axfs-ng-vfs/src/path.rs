@@ -8,15 +8,27 @@ pub const DOTDOT: &str = "..";
 
 pub const MAX_NAME_LEN: usize = 255;
 
-pub(crate) fn verify_entry_name(name: &str) -> VfsResult<()> {
-    let is_reserved = name == DOT || name == DOTDOT;
-    if name.is_empty() || is_reserved || name.contains('/') || name.contains('\0') {
-        return Err(VfsError::InvalidInput);
+/// A single, ordinary directory entry name.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ValidatedName<'a>(&'a str);
+
+impl<'a> ValidatedName<'a> {
+    /// Validates a name before it reaches a directory backend.
+    pub fn parse(name: &'a str) -> VfsResult<Self> {
+        let is_reserved = name == DOT || name == DOTDOT;
+        if name.is_empty() || is_reserved || name.contains('/') || name.contains('\0') {
+            return Err(VfsError::InvalidInput);
+        }
+        if name.len() > MAX_NAME_LEN {
+            return Err(VfsError::NameTooLong);
+        }
+        Ok(Self(name))
     }
-    if name.len() > MAX_NAME_LEN {
-        return Err(VfsError::NameTooLong);
+
+    /// Returns the validated name in its original spelling.
+    pub const fn as_str(self) -> &'a str {
+        self.0
     }
-    Ok(())
 }
 
 /// A single component of a [`Path`].
@@ -420,21 +432,24 @@ mod test {
     }
 
     #[test]
-    fn verify_entry_name_rejects_invalid_components() {
+    fn validated_name_rejects_invalid_components() {
         for name in ["", DOT, DOTDOT, "a/b", "a\0b"] {
-            assert_eq!(verify_entry_name(name), Err(VfsError::InvalidInput));
+            assert_eq!(ValidatedName::parse(name), Err(VfsError::InvalidInput));
         }
     }
 
     #[test]
-    fn verify_entry_name_rejects_overlong_component() {
+    fn validated_name_rejects_overlong_component() {
         let name = "a".repeat(MAX_NAME_LEN + 1);
 
-        assert_eq!(verify_entry_name(&name), Err(VfsError::NameTooLong));
+        assert_eq!(ValidatedName::parse(&name), Err(VfsError::NameTooLong));
     }
 
     #[test]
-    fn verify_entry_name_accepts_regular_component() {
-        assert_eq!(verify_entry_name("file"), Ok(()));
+    fn validated_name_accepts_regular_component() {
+        assert_eq!(
+            ValidatedName::parse("file").map(ValidatedName::as_str),
+            Ok("file")
+        );
     }
 }

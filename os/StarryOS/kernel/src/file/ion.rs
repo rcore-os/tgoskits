@@ -9,10 +9,7 @@ use axpoll::{IoEvents, Pollable};
 use sg2002_tpu::ion::IonBuffer;
 
 use super::{FileLike, Kstat};
-use crate::{
-    StarryError, StarryResult,
-    pseudofs::{DeviceMmap, dev::ION_DEVICE},
-};
+use crate::{StarryError, StarryResult, mm::SharedMapping, pseudofs::dev::ION_DEVICE};
 
 /// Ion Buffer 文件
 ///
@@ -83,8 +80,13 @@ impl FileLike for IonBufferFile {
         Cow::Borrowed("/dev/ion_buffer")
     }
 
-    fn device_mmap(&self, _offset: u64, _length: u64) -> StarryResult<DeviceMmap> {
-        Ok(DeviceMmap::Physical(self.phys_range(), None))
+    fn shared_mapping(&self, _offset: u64, _length: u64) -> StarryResult<Option<SharedMapping>> {
+        Ok(Some(SharedMapping::linear(
+            self.phys_range(),
+            None,
+            crate::mm::OffsetMode::Bytes,
+            true,
+        )))
     }
 }
 

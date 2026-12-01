@@ -325,6 +325,7 @@ pub(crate) fn create_pty_pair() -> (Arc<PtyDriver>, Arc<PtyDriver>, Arc<PtyLink>
 
     let master = Tty::new(
         terminal.clone(),
+        super::TtyOrigin::Pty,
         TtyConfig {
             reader: PtyReader::new(slave_to_master_consumer.clone(), slave_closed.clone()),
             writer: PtyWriter::new(
@@ -340,6 +341,7 @@ pub(crate) fn create_pty_pair() -> (Arc<PtyDriver>, Arc<PtyDriver>, Arc<PtyLink>
 
     let slave = Tty::new(
         terminal,
+        super::TtyOrigin::Pty,
         TtyConfig {
             reader: PtyReader::new(master_to_slave_consumer, master_closed),
             writer: PtyWriter::new(
