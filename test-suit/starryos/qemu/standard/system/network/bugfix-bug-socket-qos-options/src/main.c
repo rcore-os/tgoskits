@@ -2,10 +2,13 @@
 
 #include <errno.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef IPV6_TCLASS
@@ -137,6 +140,141 @@ static void test_so_priority(void)
     close(fd);
 }
 
+static int expect_recv_ttl(int fd, int expected, const char *name)
+{
+    int value = -1;
+    socklen_t len = sizeof(value);
+    if (syscall(SYS_getsockopt, fd, IPPROTO_IP, IP_RECVTTL,
+                &value, &len) == 0 && value == expected &&
+        len == sizeof(value)) {
+        note_pass(name);
+        return 1;
+    }
+    char detail[128];
+    snprintf(detail, sizeof(detail), "value=%d len=%u errno=%d expected=%d",
+             value, (unsigned)len, errno, expected);
+    note_fail(name, detail);
+    return 0;
+}
+
+static int set_recv_ttl(int fd, int value)
+{
+    if (syscall(SYS_setsockopt, fd, IPPROTO_IP, IP_RECVTTL,
+                &value, sizeof(value)) == 0)
+        return 1;
+    note_fail("TCP IP_RECVTTL update", strerror(errno));
+    return 0;
+}
+
+static int readable(int fd)
+{
+    struct pollfd pending = {.fd = fd, .events = POLLIN};
+    struct timespec timeout = {.tv_sec = 5};
+    if (syscall(SYS_ppoll, &pending, 1, &timeout, NULL, 0) == 1 &&
+        (pending.revents & POLLIN))
+        return 1;
+    note_fail("TCP connection becomes readable", strerror(errno));
+    return 0;
+}
+
+static int recv_without_ttl_cmsg(int fd, int flags)
+{
+    char byte = 0;
+    struct iovec vector = {.iov_base = &byte, .iov_len = 1};
+    union {
+        struct cmsghdr align;
+        unsigned char bytes[CMSG_SPACE(sizeof(int))];
+    } control;
+    memset(&control, 0xa5, sizeof(control));
+    struct msghdr message = {
+        .msg_iov = &vector,
+        .msg_iovlen = 1,
+        .msg_control = control.bytes,
+        .msg_controllen = sizeof(control.bytes),
+    };
+    if (syscall(SYS_recvmsg, fd, &message, flags) == 1 && byte == 'T' &&
+        message.msg_controllen == 0 && !(message.msg_flags & MSG_CTRUNC)) {
+        note_pass(flags ? "TCP PEEK has no IP_TTL cmsg" :
+                         "TCP receive has no IP_TTL cmsg");
+        return 1;
+    }
+    note_fail("TCP receive preserves stream ancillary semantics", strerror(errno));
+    return 0;
+}
+
+static void test_tcp_receive_ttl_lifecycle(void)
+{
+    int listener = -1, duplicate = -1;
+    int client = -1, accepted = -1, child_duplicate = -1;
+    listener = (int)syscall(SYS_socket, AF_INET, SOCK_STREAM, 0);
+    if (listener < 0) {
+        note_fail("create TCP receive TTL listener", strerror(errno));
+        goto cleanup;
+    }
+    if (!expect_recv_ttl(listener, 0, "fresh TCP receive TTL is disabled"))
+        goto cleanup;
+    duplicate = (int)syscall(SYS_dup, listener);
+    if (duplicate < 0 || !set_recv_ttl(duplicate, -7) ||
+        !expect_recv_ttl(listener, 1, "dup shares TCP receive TTL state"))
+        goto cleanup;
+
+    struct sockaddr_in address = {
+        .sin_family = AF_INET,
+        .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+    };
+    socklen_t address_len = sizeof(address);
+    if (syscall(SYS_bind, listener, &address, sizeof(address)) != 0 ||
+        syscall(SYS_listen, listener, 4) != 0 ||
+        syscall(SYS_getsockname, listener, &address, &address_len) != 0) {
+        note_fail("listen for TCP receive TTL inheritance", strerror(errno));
+        goto cleanup;
+    }
+
+    const int inherited[] = {1, 0, 1};
+    for (unsigned i = 0; i < sizeof(inherited) / sizeof(inherited[0]); ++i) {
+        if (!set_recv_ttl(duplicate, inherited[i]))
+            goto cleanup;
+        client = (int)syscall(SYS_socket, AF_INET, SOCK_STREAM, 0);
+        if (client < 0 ||
+            syscall(SYS_connect, client, &address, sizeof(address)) != 0 ||
+            !readable(listener)) {
+            note_fail("establish TCP receive TTL connection", strerror(errno));
+            goto cleanup;
+        }
+        /* Readiness proves the handshake finished before the listener changes. */
+        if (i < 2 && !set_recv_ttl(duplicate, !inherited[i]))
+            goto cleanup;
+        accepted = (int)syscall(SYS_accept4, listener, NULL, NULL, SOCK_CLOEXEC);
+        if (accepted < 0 ||
+            !expect_recv_ttl(accepted, inherited[i],
+                             "accept inherits the completed handshake option"))
+            goto cleanup;
+        child_duplicate = (int)syscall(SYS_dup, accepted);
+        if (child_duplicate < 0 || !set_recv_ttl(listener, 1) ||
+            !set_recv_ttl(child_duplicate, 0) ||
+            !expect_recv_ttl(accepted, 0, "accepted dup shares its own option") ||
+            !expect_recv_ttl(listener, 1, "accepted option is independent of listener") ||
+            !expect_recv_ttl(client, 0, "receive TTL does not affect the peer") ||
+            !set_recv_ttl(child_duplicate, 1))
+            goto cleanup;
+        const char byte = 'T';
+        if (syscall(SYS_sendto, client, &byte, 1, MSG_NOSIGNAL, NULL, 0) != 1 ||
+            !readable(accepted) || !recv_without_ttl_cmsg(accepted, MSG_PEEK) ||
+            !recv_without_ttl_cmsg(accepted, 0))
+            goto cleanup;
+        close(child_duplicate);
+        close(accepted);
+        close(client);
+        child_duplicate = accepted = client = -1;
+    }
+cleanup:
+    if (child_duplicate >= 0) close(child_duplicate);
+    if (accepted >= 0) close(accepted);
+    if (client >= 0) close(client);
+    if (duplicate >= 0) close(duplicate);
+    if (listener >= 0) close(listener);
+}
+
 int main(void)
 {
     printf("=== bug-socket-qos-options ===\n");
@@ -144,6 +282,7 @@ int main(void)
     test_ipv4_tos();
     test_ipv6_tclass();
     test_so_priority();
+    test_tcp_receive_ttl_lifecycle();
 
     printf("=== Results: %d passed, %d failed ===\n", passed, failed);
     if (failed == 0) {
