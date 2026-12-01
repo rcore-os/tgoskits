@@ -1,12 +1,21 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/epoll.h>
+#include <sys/select.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <unistd.h>
+
+/* Linux assigns 441 on all architectures supported by this suite. */
+#ifndef SYS_epoll_pwait2
+#define SYS_epoll_pwait2 441
+#endif
 
 /* Ports occupied right after the allocator's last pick in each round. */
 #define BUSY_PORTS 256
@@ -162,6 +171,76 @@ static int ephemeral_bind_skips_busy_ports(void)
     return failed ? -1 : 0;
 }
 
+static int check_writable(const char *name, long result, unsigned int events)
+{
+    if (result != 1 || events != POLLOUT) {
+        printf("UDP readiness %s: result=%ld events=%#x errno=%d\n",
+               name, result, events, errno);
+        return -1;
+    }
+    printf("UDP readiness %s: writable without input\n", name);
+    return 0;
+}
+
+/* Timeout-based senders wait for writability before their first sendto. */
+static int unbound_writable(int fd)
+{
+    int failed = 0;
+    struct pollfd pfd = { .fd = fd, .events = POLLIN | POLLOUT };
+    long result = syscall(SYS_poll, &pfd, 1, 100);
+    failed |= check_writable("poll", result, pfd.revents) < 0;
+    struct timespec zero = {0};
+    pfd.revents = 0;
+    result = syscall(SYS_ppoll, &pfd, 1, &zero, NULL, 0);
+    failed |= check_writable("ppoll", result, pfd.revents) < 0;
+
+    for (int use_pselect = 0; use_pselect < 2; use_pselect++) {
+        fd_set readfds, writefds;
+        FD_ZERO(&readfds);
+        FD_ZERO(&writefds);
+        FD_SET(fd, &readfds);
+        FD_SET(fd, &writefds);
+        struct timeval timeout = {0};
+        zero = (struct timespec){0};
+        if (use_pselect) {
+            result = syscall(SYS_pselect6, fd + 1, &readfds, &writefds, NULL, &zero, NULL);
+        } else {
+            result = syscall(SYS_select, fd + 1, &readfds, &writefds, NULL, &timeout);
+        }
+        unsigned int events = (FD_ISSET(fd, &readfds) ? POLLIN : 0) |
+                              (FD_ISSET(fd, &writefds) ? POLLOUT : 0);
+        failed |= check_writable(use_pselect ? "pselect6" : "select", result, events) < 0;
+    }
+
+    int epfd = epoll_create1(EPOLL_CLOEXEC);
+    if (epfd < 0) {
+        return -1;
+    }
+    struct epoll_event event = { .events = EPOLLIN | EPOLLOUT, .data.fd = fd };
+    if (syscall(SYS_epoll_ctl, epfd, EPOLL_CTL_ADD, fd, &event) < 0) {
+        close(epfd);
+        return -1;
+    }
+    static const char *const names[] = { "epoll_wait", "epoll_pwait", "epoll_pwait2" };
+    for (int i = 0; i < 3; i++) {
+        memset(&event, 0, sizeof(event));
+        zero = (struct timespec){0};
+        if (i == 0) {
+            result = syscall(SYS_epoll_wait, epfd, &event, 1, 0);
+        } else if (i == 1) {
+            result = syscall(SYS_epoll_pwait, epfd, &event, 1, 0, NULL, 0);
+        } else {
+            result = syscall(SYS_epoll_pwait2, epfd, &event, 1, &zero, NULL, 0);
+        }
+        failed |= check_writable(names[i], result, event.events) < 0;
+        if (result == 1 && event.data.fd != fd) {
+            failed = 1;
+        }
+    }
+    close(epfd);
+    return failed ? -1 : 0;
+}
+
 static int loopback_round_trip(void)
 {
     int server = socket(AF_INET, SOCK_DGRAM, 0);
@@ -169,12 +248,14 @@ static int loopback_round_trip(void)
     if (server < 0 || client < 0) {
         return -1;
     }
+    int failed = unbound_writable(server) < 0;
 
     struct sockaddr_in bind_addr = {
         .sin_family = AF_INET,
         .sin_port = 0,
         .sin_addr = { .s_addr = htonl(INADDR_ANY) },
     };
+    /* Readiness queries must leave the socket available for an explicit bind. */
     if (bind(server, (struct sockaddr *)&bind_addr, sizeof(bind_addr)) < 0) {
         return -1;
     }
@@ -189,6 +270,9 @@ static int loopback_round_trip(void)
         .sin_port = bind_addr.sin_port,
         .sin_addr = { .s_addr = htonl(INADDR_LOOPBACK) },
     };
+    struct pollfd first_send = { .fd = client, .events = POLLIN | POLLOUT };
+    long ready = syscall(SYS_poll, &first_send, 1, 100);
+    failed |= check_writable("first-send poll", ready, first_send.revents) < 0;
     const char payload[] = "ping";
     if (sendto(client, payload, sizeof(payload), 0, (struct sockaddr *)&dst, sizeof(dst)) !=
         (ssize_t)sizeof(payload)) {
@@ -206,15 +290,38 @@ static int loopback_round_trip(void)
         ntohs(peer.sin_port) == 0) {
         return -1;
     }
+    int port = local_port(client);
+    if (port <= 0 || port != ntohs(peer.sin_port)) {
+        return -1;
+    }
+
+    /* The implicit bind must also make replies reach the same socket. */
+    if (sendto(server, payload, sizeof(payload), 0, (struct sockaddr *)&peer, peer_len) !=
+        (ssize_t)sizeof(payload)) {
+        return -1;
+    }
+    struct pollfd reply = { .fd = client, .events = POLLIN };
+    if (syscall(SYS_poll, &reply, 1, 1000) != 1 || reply.revents != POLLIN) {
+        return -1;
+    }
+    memset(buffer, 0, sizeof(buffer));
+    n = recvfrom(client, buffer, sizeof(buffer), 0, NULL, NULL);
+    if (n != (ssize_t)sizeof(payload) || memcmp(buffer, payload, sizeof(payload)) != 0 ||
+        local_port(client) != port) {
+        return -1;
+    }
+    printf("UDP implicit bind round trip: stable nonzero local port, reply received\n");
 
     close(client);
     close(server);
-    return 0;
+    return failed ? -1 : 0;
 }
 
 int main(void)
 {
-    if (loopback_round_trip() < 0 || ephemeral_bind_skips_busy_ports() < 0) {
+    int failed = loopback_round_trip() < 0;
+    failed |= ephemeral_bind_skips_busy_ports() < 0;
+    if (failed) {
         printf("UDP_TEST_FAILED\n");
         return 1;
     }
