@@ -68,6 +68,7 @@ struct rtattr_inl {
 
 #define NLMSG_REQUEST 0x01
 #define NLMSG_DUMP    0x300
+#define NLMSG_ACK     0x04
 #define NLMSG_ERROR   2
 #define NLMSG_DONE    3
 #define RTM_GETLINK   18
@@ -147,6 +148,36 @@ static void check_route_frame_bounds(int fd) {
             unsigned char discard[8192];
             (void)syscall(SYS_recvfrom, fd, discard, sizeof(discard), MSG_DONTWAIT,
                           NULL, NULL);
+        }
+    }
+
+    struct nlmsghdr_inl empty = {
+        .nlmsg_len = sizeof(empty),
+        .nlmsg_type = RTM_GETROUTE,
+        .nlmsg_flags = NLMSG_REQUEST | NLMSG_DUMP | NLMSG_ACK,
+        .nlmsg_seq = 0x4003,
+    };
+    CHECK_RET(syscall(SYS_sendto, fd, &empty, sizeof(empty), 0, NULL, 0),
+              sizeof(empty), "send a family-less route request with ACK");
+    struct pollfd ready = {.fd = fd, .events = POLLIN};
+    int result = poll(&ready, 1, 2000);
+    CHECK(result == 1 && (ready.revents & POLLIN),
+          "a family-less request still receives its requested ACK");
+    if (result == 1 && (ready.revents & POLLIN)) {
+        union {
+            struct nlmsghdr_inl alignment;
+            unsigned char bytes[256];
+        } reply;
+        ssize_t count = syscall(SYS_recvfrom, fd, reply.bytes, sizeof(reply.bytes),
+                                MSG_DONTWAIT, NULL, NULL);
+        CHECK(count >= (ssize_t)NLMSG_LENGTH(sizeof(int)), "ACK contains its result");
+        if (count >= (ssize_t)NLMSG_LENGTH(sizeof(int))) {
+            struct nlmsghdr_inl *header = (struct nlmsghdr_inl *)reply.bytes;
+            int error;
+            memcpy(&error, NLMSG_DATA(header), sizeof(error));
+            CHECK(header->nlmsg_type == NLMSG_ERROR && error == 0 &&
+                  header->nlmsg_seq == empty.nlmsg_seq,
+                  "family-less route request is ignored with a successful ACK");
         }
     }
 }
