@@ -71,5 +71,5 @@ ax-lazyinit.workspace = true
 x86-apic-driver = { workspace = true, features = ["rdif"] }
 
 [dev-dependencies]
-ax-runtime = { workspace = true, features = ["host-test"] }
-ax-sync = { path = "../../os/arceos/modules/axsync", features = ["host-test"] }
+ax-crate-interface.workspace = true
+ax-sync = { workspace = true, features = ["host-test"] }

@@ -13,7 +13,7 @@ extern crate log;
 extern crate std;
 
 #[cfg(test)]
-extern crate ax_runtime as _;
+mod host_test;
 
 mod boot_console;
 #[cfg(not(target_arch = "x86_64"))]
