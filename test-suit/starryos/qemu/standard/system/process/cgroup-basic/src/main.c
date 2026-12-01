@@ -324,11 +324,13 @@ static void test_delegation(void)
     const char *child = CGROUP2_PATH "/delegated/child";
     const char *child_procs = CGROUP2_PATH "/delegated/child/cgroup.procs";
     const char *sibling_procs = CGROUP2_PATH "/delegated-sibling/cgroup.procs";
+    const char *blocked = CGROUP2_PATH "/delegated/blocked-target";
     const uid_t uid = 120;
     const gid_t gid = 127;
     struct stat attributes = {0};
 
-    if (mkdir(group, 0755) != 0 || mkdir(CGROUP2_PATH "/delegated-sibling", 0755) != 0) {
+    if (mkdir(group, 0755) != 0 || mkdir(CGROUP2_PATH "/delegated-sibling", 0755) != 0 ||
+        mkdir(blocked, 0755) != 0) {
         CHECK(0, "create the cgroups for the delegation test");
         return;
     }
@@ -364,24 +366,46 @@ static void test_delegation(void)
             _exit(3);
         if (join_cgroup(sibling_procs) != -1 || errno != EACCES)
             _exit(4);
-        int target = open(CGROUP2_PATH "/delegated-sibling", O_RDONLY | O_DIRECTORY);
-        if (target < 0)
-            _exit(5);
-        struct clone_args args = {
-            .flags = CLONE_INTO_CGROUP,
-            .exit_signal = SIGCHLD,
-            .cgroup = (unsigned long long)target,
+        const struct {
+            const char *path;
+            const char *procs;
+        } clone_targets[] = {
+            {group, procs},
+            {CGROUP2_PATH "/delegated-sibling", NULL},
+            {blocked, NULL},
         };
-        pid_t child_pid = (pid_t)syscall(SYS_clone3, &args, sizeof(args));
-        if (child_pid == 0)
-            _exit(99);
-        int clone_errno = errno;
-        close(target);
-        if (child_pid != -1 || clone_errno != EACCES)
-            _exit(6);
-        int no_child_status = 0;
-        if (waitpid(-1, &no_child_status, WNOHANG) != -1 || errno != ECHILD)
-            _exit(7);
+        for (size_t i = 0; i < sizeof(clone_targets) / sizeof(clone_targets[0]); i++) {
+            int target = open(clone_targets[i].path, O_RDONLY | O_DIRECTORY);
+            if (target < 0)
+                _exit(5 + (int)i * 10);
+            struct clone_args args = {
+                .flags = CLONE_INTO_CGROUP,
+                .exit_signal = SIGCHLD,
+                .cgroup = (unsigned long long)target,
+            };
+            pid_t child_pid = (pid_t)syscall(SYS_clone3, &args, sizeof(args));
+            if (child_pid == 0) {
+                if (clone_targets[i].procs == NULL)
+                    _exit(99);
+                char buf[128];
+                ssize_t nread = read_text_file(clone_targets[i].procs, buf, sizeof(buf));
+                _exit(nread >= 0 && buffer_contains_pid(buf, getpid()) ? 0 : 98);
+            }
+            int clone_errno = errno;
+            close(target);
+            int clone_status = 0;
+            if (clone_targets[i].procs != NULL) {
+                int waited = child_pid > 0 ? waitpid(child_pid, &clone_status, 0) : -1;
+                if (child_pid <= 0 || waited != child_pid || !WIFEXITED(clone_status) ||
+                    WEXITSTATUS(clone_status) != 0)
+                    _exit(12);
+            } else {
+                if (child_pid != -1 || clone_errno != EACCES)
+                    _exit(6 + ((int)i - 1) * 10);
+                if (waitpid(-1, &clone_status, WNOHANG) != -1 || errno != ECHILD)
+                    _exit(7 + ((int)i - 1) * 10);
+            }
+        }
         if (opened_as_root < 0 || write(opened_as_root, "0", 1) != 1)
             _exit(8);
         close(opened_as_root);
@@ -397,6 +421,7 @@ static void test_delegation(void)
         close(opened_as_root);
 
     rmdir(child);
+    rmdir(blocked);
     rmdir(group);
     rmdir(CGROUP2_PATH "/delegated-sibling");
 }
