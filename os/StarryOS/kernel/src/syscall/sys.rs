@@ -192,20 +192,13 @@ fn dumpable_should_reset(old: &crate::task::Cred, new: &crate::task::Cred) -> bo
     old.euid != new.euid || old.egid != new.egid || old.fsuid != new.fsuid || old.fsgid != new.fsgid
 }
 
-fn commit_cred_with_id_rules(thread: &crate::task::Thread, new: crate::task::Cred) {
-    thread.update_process_creds(|old| {
-        let mut target = old.clone();
-        target.uid = new.uid;
-        target.gid = new.gid;
-        target.euid = new.euid;
-        target.egid = new.egid;
-        target.suid = new.suid;
-        target.sgid = new.sgid;
-        target.fsuid = new.fsuid;
-        target.fsgid = new.fsgid;
-        target.apply_id_change_capability_rules(old);
-        target
-    });
+fn commit_cred_with_id_rules(
+    thread: &crate::task::Thread,
+    old: &crate::task::Cred,
+    mut new: crate::task::Cred,
+) {
+    new.apply_id_change_capability_rules(old);
+    thread.set_cred(new);
 }
 
 fn project_uid(current: &crate::task::UserTaskRef, id: u32) -> u32 {
@@ -352,7 +345,7 @@ pub fn sys_setresuid(
     // fsuid always tracks euid.
     new.fsuid = new.euid;
     let reset_dumpable = dumpable_should_reset(&old, &new);
-    commit_cred_with_id_rules(thread, new);
+    commit_cred_with_id_rules(thread, &old, new);
     if reset_dumpable {
         thread.proc_data.set_dumpable(0);
     }
@@ -420,7 +413,7 @@ pub fn sys_setresgid(
 
     new.fsgid = new.egid;
     let reset_dumpable = dumpable_should_reset(&old, &new);
-    commit_cred_with_id_rules(thread, new);
+    commit_cred_with_id_rules(thread, &old, new);
     if reset_dumpable {
         thread.proc_data.set_dumpable(0);
     }
@@ -457,7 +450,7 @@ pub fn sys_setuid(current: &crate::task::UserTaskRef, uid: u32) -> crate::Starry
 
     new.fsuid = new.euid;
     let reset_dumpable = dumpable_should_reset(&old, &new);
-    commit_cred_with_id_rules(thread, new);
+    commit_cred_with_id_rules(thread, &old, new);
     if reset_dumpable {
         thread.proc_data.set_dumpable(0);
     }
@@ -489,7 +482,7 @@ pub fn sys_setgid(current: &crate::task::UserTaskRef, gid: u32) -> crate::Starry
 
     new.fsgid = new.egid;
     let reset_dumpable = dumpable_should_reset(&old, &new);
-    commit_cred_with_id_rules(thread, new);
+    commit_cred_with_id_rules(thread, &old, new);
     if reset_dumpable {
         thread.proc_data.set_dumpable(0);
     }
@@ -553,7 +546,7 @@ pub fn sys_setreuid(
 
     new.fsuid = new.euid;
     let reset_dumpable = dumpable_should_reset(&old, &new);
-    commit_cred_with_id_rules(thread, new);
+    commit_cred_with_id_rules(thread, &old, new);
     if reset_dumpable {
         thread.proc_data.set_dumpable(0);
     }
@@ -609,7 +602,7 @@ pub fn sys_setregid(
 
     new.fsgid = new.egid;
     let reset_dumpable = dumpable_should_reset(&old, &new);
-    commit_cred_with_id_rules(thread, new);
+    commit_cred_with_id_rules(thread, &old, new);
     if reset_dumpable {
         thread.proc_data.set_dumpable(0);
     }
@@ -657,7 +650,7 @@ pub fn sys_setfsuid(current: &crate::task::UserTaskRef, fsuid: u32) -> crate::St
         let mut new = (*old).clone();
         new.fsuid = fsuid;
         let reset_dumpable = dumpable_should_reset(&old, &new);
-        commit_cred_with_id_rules(thread, new);
+        commit_cred_with_id_rules(thread, &old, new);
         if reset_dumpable {
             thread.proc_data.set_dumpable(0);
         }
@@ -691,7 +684,7 @@ pub fn sys_setfsgid(current: &crate::task::UserTaskRef, fsgid: u32) -> crate::St
         let mut new = (*old).clone();
         new.fsgid = fsgid;
         let reset_dumpable = dumpable_should_reset(&old, &new);
-        commit_cred_with_id_rules(thread, new);
+        commit_cred_with_id_rules(thread, &old, new);
         if reset_dumpable {
             thread.proc_data.set_dumpable(0);
         }
@@ -778,11 +771,9 @@ pub fn sys_setgroups(
         .map(|id| resolve_gid(current, id))
         .collect::<crate::StarryResult<Vec<_>>>()?;
     let groups: Arc<[u32]> = Arc::from(groups.into_boxed_slice());
-    thread.update_process_creds(|old| {
-        let mut new = old.clone();
-        new.groups = groups.clone();
-        new
-    });
+    let mut new = (*old).clone();
+    new.groups = groups;
+    thread.set_cred(new);
     Ok(0)
 }
 

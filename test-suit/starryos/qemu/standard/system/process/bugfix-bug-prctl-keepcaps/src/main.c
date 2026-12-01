@@ -22,6 +22,8 @@
 #endif
 
 #define LINUX_CAPABILITY_VERSION_3 0x20080522U
+#define CAP_CHOWN 0
+#define SECBIT_NO_CAP_AMBIENT_RAISE (1UL << 6)
 
 struct capability_header {
     uint32_t version;
@@ -215,7 +217,89 @@ static int setuid_child_adapter(const char *unused)
     return verify_setuid_transition();
 }
 
+/* Exercise the other credential writers while retaining CAP_SETUID for the
+ * final raw setuid. The controlling thread must retain its entire snapshot. */
+static int mutate_raw_thread_credentials(void)
+{
+    struct capability_header header = {
+        .version = LINUX_CAPABILITY_VERSION_3,
+        .pid = 0,
+    };
+    struct capability_data caps[2];
+    if (read_capabilities(caps) != 0) {
+        return -1;
+    }
+    caps[0].inheritable |= 1U << CAP_CHOWN;
+    if (syscall(SYS_capset, &header, caps) != 0 ||
+        syscall(SYS_prctl, PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, CAP_CHOWN, 0, 0) != 0 ||
+        prctl_raw(PR_CAPBSET_DROP, CAP_CHOWN) != 0 ||
+        prctl_raw(PR_SET_SECUREBITS, SECBIT_NO_CAP_AMBIENT_RAISE) != 0) {
+        return -1;
+    }
+    gid_t groups[] = {1001, 1002};
+    if (syscall(SYS_setgroups, 2, groups) != 0 ||
+        syscall(SYS_setregid, 1001, 1002) != 0 ||
+        syscall(SYS_setresgid, 1003, 1004, 1005) != 0 ||
+        syscall(SYS_setgid, 1006) != 0) {
+        return -1;
+    }
+    syscall(SYS_setfsgid, 1007);
+    syscall(SYS_setfsuid, 1008);
+    if (syscall(SYS_setfsgid, -1) != 1007 ||
+        syscall(SYS_setfsuid, -1) != 1008) {
+        errno = EINVAL;
+        return -1;
+    }
+    return 0;
+}
+
+struct sibling_credential_snapshot {
+    gid_t gids[3];
+    gid_t groups[64];
+    int group_count;
+    uid_t fsuid;
+    gid_t fsgid;
+    struct capability_data caps[2];
+    long bounding_chown;
+    long ambient_chown;
+    long securebits;
+};
+
+static int snapshot_sibling_credentials(struct sibling_credential_snapshot *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (getresgid(&out->gids[0], &out->gids[1], &out->gids[2]) != 0 ||
+        (out->group_count = getgroups(64, out->groups)) < 0 ||
+        read_capabilities(out->caps) != 0) {
+        return -1;
+    }
+    out->fsuid = syscall(SYS_setfsuid, -1);
+    out->fsgid = syscall(SYS_setfsgid, -1);
+    out->bounding_chown = prctl_raw(PR_CAPBSET_READ, CAP_CHOWN);
+    out->ambient_chown = syscall(SYS_prctl, PR_CAP_AMBIENT,
+                                 PR_CAP_AMBIENT_IS_SET, CAP_CHOWN, 0, 0);
+    out->securebits = prctl_raw(PR_GET_SECUREBITS, 0);
+    return out->bounding_chown < 0 || out->ambient_chown < 0 ||
+                   out->securebits < 0 ? -1 : 0;
+}
+
+static int sibling_credentials_match(const struct sibling_credential_snapshot *a,
+                                     const struct sibling_credential_snapshot *b)
+{
+    return memcmp(a->gids, b->gids, sizeof(a->gids)) == 0 &&
+           a->group_count == b->group_count &&
+           memcmp(a->groups, b->groups,
+                  (size_t)a->group_count * sizeof(gid_t)) == 0 &&
+           a->fsuid == b->fsuid && a->fsgid == b->fsgid &&
+           memcmp(a->caps, b->caps, sizeof(a->caps)) == 0 &&
+           a->bounding_chown == b->bounding_chown &&
+           a->ambient_chown == b->ambient_chown &&
+           a->securebits == b->securebits;
+}
+
 struct sibling_keepcaps_state {
+    int use_libc_setuid;
+    int raw_mutators_result;
     atomic_int ready;
     atomic_int start;
     long keepcaps;
@@ -250,8 +334,14 @@ static void *sibling_keepcaps_worker(void *argument)
         state->permitted_before = capability_mask(before, 1);
     }
 
+    if (!state->use_libc_setuid &&
+        (state->raw_mutators_result = mutate_raw_thread_credentials()) != 0) {
+        perror("raw sibling credential mutation");
+        return NULL;
+    }
+
     errno = 0;
-    state->setuid_result = syscall(SYS_setuid, 65534);
+    state->setuid_result = state->use_libc_setuid ? setuid(65534) : syscall(SYS_setuid, 65534);
     state->setuid_errno = errno;
 
     struct capability_data after[2];
@@ -264,9 +354,9 @@ static void *sibling_keepcaps_worker(void *argument)
     return NULL;
 }
 
-static int verify_sibling_thread_isolation(const char *unused)
+static int verify_sibling_thread_isolation(const char *mode)
 {
-    (void)unused;
+    int use_libc = strcmp(mode, "libc") == 0;
     if (geteuid() != 0) {
         fprintf(stderr, "thread-local keepcaps test requires euid 0\n");
         return 1;
@@ -285,7 +375,14 @@ static int verify_sibling_thread_isolation(const char *unused)
         return 1;
     }
 
+    uint64_t controlling_effective_before = capability_mask(controlling_before, 0);
+    uid_t ids_before[3];
+    if (getresuid(&ids_before[0], &ids_before[1], &ids_before[2]) != 0) {
+        perror("controlling thread getresuid before mutation");
+        return 1;
+    }
     struct sibling_keepcaps_state state = {0};
+    state.use_libc_setuid = use_libc;
     atomic_init(&state.ready, 0);
     atomic_init(&state.start, 0);
 
@@ -306,11 +403,22 @@ static int verify_sibling_thread_isolation(const char *unused)
         pthread_join(sibling, NULL);
         return 1;
     }
+    struct sibling_credential_snapshot snapshot_before;
+    if (snapshot_sibling_credentials(&snapshot_before) != 0) {
+        perror("controlling credential snapshot before mutation");
+        atomic_store_explicit(&state.start, 1, memory_order_release);
+        pthread_join(sibling, NULL);
+        return 1;
+    }
     atomic_store_explicit(&state.start, 1, memory_order_release);
 
     int join_result = pthread_join(sibling, NULL);
     if (join_result != 0) {
         fprintf(stderr, "pthread_join failed: %s\n", strerror(join_result));
+        return 1;
+    }
+    if (state.raw_mutators_result != 0) {
+        fprintf(stderr, "raw sibling credential operations failed\n");
         return 1;
     }
     if (state.keepcaps != 0) {
@@ -372,12 +480,35 @@ static int verify_sibling_thread_isolation(const char *unused)
                 (unsigned long long)controlling_permitted_after);
         return 1;
     }
-    if (controlling_effective_after != 0) {
+    uint64_t expected_effective = use_libc ? 0 : controlling_effective_before;
+    if (controlling_effective_after != expected_effective) {
         fprintf(stderr,
-                "sibling setuid did not clear controlling effective "
-                "capabilities: %#llx\n",
-                (unsigned long long)controlling_effective_after);
+                "sibling %s setuid changed controlling effective capabilities: "
+                "got=%#llx expected=%#llx\n", mode,
+                (unsigned long long)controlling_effective_after,
+                (unsigned long long)expected_effective);
         return 1;
+    }
+    uid_t ids_after[3];
+    if (getresuid(&ids_after[0], &ids_after[1], &ids_after[2]) != 0) {
+        perror("controlling thread getresuid after mutation");
+        return 1;
+    }
+    for (unsigned int i = 0; i < 3; i++) {
+        uid_t expected = use_libc ? 65534 : ids_before[i];
+        if (ids_after[i] != expected) {
+            fprintf(stderr, "%s setuid changed another thread ID[%u]: got=%u expected=%u\n",
+                    mode, i, ids_after[i], expected);
+            return 1;
+        }
+    }
+    if (!use_libc) {
+        struct sibling_credential_snapshot snapshot_after;
+        if (snapshot_sibling_credentials(&snapshot_after) != 0 ||
+            !sibling_credentials_match(&snapshot_before, &snapshot_after)) {
+            fprintf(stderr, "raw credential writers changed sibling groups, filesystem IDs or capability state\n");
+            return 1;
+        }
     }
     return 0;
 }
@@ -404,8 +535,11 @@ int main(int argc, char **argv)
         "keepcaps preserves permitted and clears effective caps across setuid",
         setuid_child_adapter, NULL);
     expect_child_success(
-        "PR_SET_KEEPCAPS stays local to the calling thread",
-        verify_sibling_thread_isolation, NULL);
+        "raw setuid updates only its calling thread and retains sibling credentials",
+        verify_sibling_thread_isolation, "raw");
+    expect_child_success(
+        "libc setuid synchronizes process identities while preserving per-thread KEEP_CAPS",
+        verify_sibling_thread_isolation, "libc");
     expect_child_success("exec resets the keepcaps flag", verify_exec_reset,
                          argv[0]);
 
