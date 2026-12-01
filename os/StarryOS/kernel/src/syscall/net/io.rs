@@ -288,8 +288,8 @@ fn recv_impl(
                 let user_ns = namespaces.user_ns.lock_irqsave();
                 ucred {
                     pid: 0,
-                    uid: if user_ns.uid_mapped { 0 } else { 65534 },
-                    gid: if user_ns.gid_mapped { 0 } else { 65534 },
+                    uid: user_ns.project_kernel_uid(0).unwrap_or(65534),
+                    gid: user_ns.project_kernel_gid(0).unwrap_or(65534),
                 }
             });
             match (cmsg_builder.take(), credentials) {
