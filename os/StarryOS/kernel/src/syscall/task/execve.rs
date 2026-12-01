@@ -20,7 +20,7 @@ use crate::{
     StarryError, StarryResult,
     file::{ResolveAtResult, memfd::Memfd, resolve_at, resolve_fd},
     mm::{
-        MAX_EXEC_ARG_BYTES, MmHandle, load_user_app, new_user_image_builder,
+        MAX_EXEC_ARG_BYTES, MmHandle, UserImageCredentials, load_user_app, new_user_image_builder,
         validate_exec_arg_size, vm_load_string, vm_load_until_nul,
     },
     sync::{InterruptibleMutexExt, Mutex},
@@ -248,7 +248,10 @@ fn do_execve(
     // pinned now, so the post-teardown commit phase doesn't re-resolve
     // the pathname (the FS could change while siblings are being reaped).
     let mut image_builder = new_user_image_builder()?;
-    let loaded_image = load_user_app(&mut image_builder, loc, &path, &args, &envs, &thr.cred())?;
+    let cred = thr.cred();
+    let namespaces = proc_data.namespace_snapshot();
+    let credentials = UserImageCredentials::new(&cred, &namespaces.user_ns.lock_irqsave());
+    let loaded_image = load_user_app(&mut image_builder, loc, &path, &args, &envs, credentials)?;
     let prepared_image = image_builder.finish(loaded_image)?;
     let (new_aspace, entry_point, user_stack_base, auxv) = prepared_image.into_parts();
 
