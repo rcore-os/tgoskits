@@ -852,9 +852,9 @@ mod tests {
     use fdt_raw::RegInfo;
 
     use super::{
-        align_reserved_region_4k, host_affinity_mask, parse_passthrough_devices_address,
-        parse_vm_interrupt, reserve_excluded_device_ranges, resolve_phys_cpu_sets,
-        setup_guest_fdt_from_vmm,
+        super::test_support::TEST_INTERRUPTS, align_reserved_region_4k, host_affinity_mask,
+        parse_passthrough_devices_address, parse_vm_interrupt, reserve_excluded_device_ranges,
+        resolve_phys_cpu_sets, setup_guest_fdt_from_vmm,
     };
     use crate::config::{AxVMConfig, AxVMConfigParams, PhysCpuList};
 
@@ -1017,19 +1017,10 @@ mod tests {
         fdt.view_typed_mut(cpu0)
             .unwrap()
             .set_regs(&[RegInfo::new(0, None)]);
-        let intc = fdt.add_node(root, Node::new("interrupt-controller@0"));
-        fdt.node_mut(intc)
-            .unwrap()
-            .set_property(fdt_edit::Property::new("interrupt-controller", std::vec![]));
-        fdt.node_mut(intc)
-            .unwrap()
-            .set_property(prop_u32("#interrupt-cells", 1));
-        fdt.node_mut(intc)
-            .unwrap()
-            .set_property(prop_u32("phandle", 1));
-        fdt.node_mut(intc)
-            .unwrap()
-            .set_property(super::super::tree::prop_string("compatible", "riscv,plic0"));
+        fdt.add_node(
+            root,
+            TEST_INTERRUPTS.controller_node("interrupt-controller@0", 1),
+        );
         let soc = fdt.add_node(root, Node::new("soc"));
         let pci = fdt.add_node(soc, Node::new("pci@30000000"));
         fdt.node_mut(pci)
@@ -1044,7 +1035,7 @@ mod tests {
             .set_property(prop_u32("interrupt-parent", 1));
         fdt.node_mut(nvme)
             .unwrap()
-            .set_property(prop_u32_list("interrupts", &[11]));
+            .set_property(prop_u32_list("interrupts", &TEST_INTERRUPTS.specifier(11)));
         // A second host bridge on a window that does not touch the first one:
         // the baseline strip has to remove every bridge the guest does not name,
         // and touching windows would merge into a single reserved range. Its
@@ -1063,7 +1054,7 @@ mod tests {
             .set_property(prop_u32("interrupt-parent", 1));
         fdt.node_mut(ethernet)
             .unwrap()
-            .set_property(prop_u32_list("interrupts", &[12]));
+            .set_property(prop_u32_list("interrupts", &TEST_INTERRUPTS.specifier(12)));
         let virtio = fdt.add_node(soc, Node::new("virtio_mmio@10001000"));
         fdt.node_mut(virtio)
             .unwrap()
@@ -1073,7 +1064,7 @@ mod tests {
             .set_property(prop_u32("interrupt-parent", 1));
         fdt.node_mut(virtio)
             .unwrap()
-            .set_property(prop_u32_list("interrupts", &[11]));
+            .set_property(prop_u32_list("interrupts", &TEST_INTERRUPTS.specifier(11)));
         fdt.view_typed_mut(virtio)
             .unwrap()
             .set_regs(&[RegInfo::new(0x1000_1000, Some(0x1000))]);
@@ -1083,16 +1074,10 @@ mod tests {
     fn fdt_with_serial_and_device_interrupts() -> Vec<u8> {
         let mut fdt = Fdt::new();
         let root = fdt.root_id();
-        let intc = fdt.add_node(root, Node::new("interrupt-controller@0"));
-        fdt.node_mut(intc)
-            .unwrap()
-            .set_property(fdt_edit::Property::new("interrupt-controller", std::vec![]));
-        fdt.node_mut(intc)
-            .unwrap()
-            .set_property(prop_u32("#interrupt-cells", 1));
-        fdt.node_mut(intc)
-            .unwrap()
-            .set_property(prop_u32("phandle", 1));
+        fdt.add_node(
+            root,
+            TEST_INTERRUPTS.controller_node("interrupt-controller@0", 1),
+        );
 
         for (name, compatible, irq) in [
             ("serial@10000000", "ns16550a", 10),
@@ -1107,7 +1092,7 @@ mod tests {
                 .set_property(prop_u32("interrupt-parent", 1));
             fdt.node_mut(node)
                 .unwrap()
-                .set_property(prop_u32_list("interrupts", &[irq]));
+                .set_property(prop_u32_list("interrupts", &TEST_INTERRUPTS.specifier(irq)));
         }
 
         fdt.encode().as_ref().to_vec()
@@ -1127,16 +1112,10 @@ mod tests {
             .unwrap()
             .set_property(prop_u32("#size-cells", 2));
 
-        let intc = fdt.add_node(root, Node::new("interrupt-controller@0"));
-        fdt.node_mut(intc)
-            .unwrap()
-            .set_property(fdt_edit::Property::new("interrupt-controller", std::vec![]));
-        fdt.node_mut(intc)
-            .unwrap()
-            .set_property(prop_u32("#interrupt-cells", 1));
-        fdt.node_mut(intc)
-            .unwrap()
-            .set_property(prop_u32("phandle", 1));
+        fdt.add_node(
+            root,
+            TEST_INTERRUPTS.controller_node("interrupt-controller@0", 1),
+        );
 
         for (name, base, irq) in [
             ("serial@10000000", 0x1000_0000, 10),
@@ -1151,7 +1130,7 @@ mod tests {
                 .set_property(prop_u32("interrupt-parent", 1));
             fdt.node_mut(node)
                 .unwrap()
-                .set_property(prop_u32_list("interrupts", &[irq]));
+                .set_property(prop_u32_list("interrupts", &TEST_INTERRUPTS.specifier(irq)));
             fdt.view_typed_mut(node)
                 .unwrap()
                 .set_regs(&[RegInfo::new(base, Some(0x100))]);
@@ -1177,16 +1156,10 @@ mod tests {
             .unwrap()
             .set_property(prop_u32("#size-cells", 2));
 
-        let intc = fdt.add_node(root, Node::new("interrupt-controller@0"));
-        fdt.node_mut(intc)
-            .unwrap()
-            .set_property(fdt_edit::Property::new("interrupt-controller", std::vec![]));
-        fdt.node_mut(intc)
-            .unwrap()
-            .set_property(prop_u32("#interrupt-cells", 1));
-        fdt.node_mut(intc)
-            .unwrap()
-            .set_property(prop_u32("phandle", 1));
+        fdt.add_node(
+            root,
+            TEST_INTERRUPTS.controller_node("interrupt-controller@0", 1),
+        );
 
         let console_bus = fdt.add_node(root, Node::new("console-bus"));
         let peripheral_bus = fdt.add_node(root, Node::new("peripherals"));
@@ -1214,7 +1187,7 @@ mod tests {
                 .set_property(prop_u32("interrupt-parent", 1));
             fdt.node_mut(node)
                 .unwrap()
-                .set_property(prop_u32_list("interrupts", &[irq]));
+                .set_property(prop_u32_list("interrupts", &TEST_INTERRUPTS.specifier(irq)));
             fdt.view_typed_mut(node)
                 .unwrap()
                 .set_regs(&[RegInfo::new(base, Some(0x100))]);
@@ -1240,16 +1213,10 @@ mod tests {
             .unwrap()
             .set_property(prop_u32("#size-cells", 2));
 
-        let intc = fdt.add_node(root, Node::new("interrupt-controller@0"));
-        fdt.node_mut(intc)
-            .unwrap()
-            .set_property(fdt_edit::Property::new("interrupt-controller", std::vec![]));
-        fdt.node_mut(intc)
-            .unwrap()
-            .set_property(prop_u32("#interrupt-cells", 1));
-        fdt.node_mut(intc)
-            .unwrap()
-            .set_property(prop_u32("phandle", 1));
+        fdt.add_node(
+            root,
+            TEST_INTERRUPTS.controller_node("interrupt-controller@0", 1),
+        );
 
         for (name, compatible, base, irq) in [
             ("timer@10002000", "vendor,soc-timer", 0x1000_2000, 12),
@@ -1265,7 +1232,7 @@ mod tests {
                 .set_property(prop_u32("interrupt-parent", 1));
             fdt.node_mut(node)
                 .unwrap()
-                .set_property(prop_u32_list("interrupts", &[irq]));
+                .set_property(prop_u32_list("interrupts", &TEST_INTERRUPTS.specifier(irq)));
             fdt.view_typed_mut(node)
                 .unwrap()
                 .set_regs(&[RegInfo::new(base, Some(0x1000))]);

@@ -34,6 +34,8 @@ pub(crate) mod timer;
 pub(crate) mod tree;
 
 #[cfg(test)]
+mod test_support;
+#[cfg(test)]
 mod tree_tests;
 
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]

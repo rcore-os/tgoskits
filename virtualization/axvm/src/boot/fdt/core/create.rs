@@ -660,6 +660,7 @@ mod tests {
     use super::{
         super::{
             device::find_all_passthrough_devices,
+            test_support::TEST_INTERRUPTS,
             tree::{FdtTree, prop_string, sanitize_bootargs},
         },
         initrd_range_from_image_config, u32_property,
@@ -1276,8 +1277,8 @@ mod tests {
     fn generated_fdt_selects_peripheral_interrupt_controllers_by_configuration() {
         let mut fdt = test_fdt("cpu@0=0");
         let root = fdt.root_id();
+        fdt.add_node(root, TEST_INTERRUPTS.controller_node("machine", 9));
         for (name, compatible) in [
-            ("machine", "riscv,plic0"),
             ("interrupt-controller@1000", "brcm,bcm2711-l2-intc"),
             ("peripheral", "example,gic-peripheral"),
         ] {
@@ -1289,19 +1290,12 @@ mod tests {
                 .unwrap()
                 .set_property(Property::new("interrupt-controller", std::vec![]));
         }
-        let machine = fdt.get_by_path_id("/machine").unwrap();
-        fdt.node_mut(machine)
-            .unwrap()
-            .set_property(prop_u32("phandle", 9));
-        fdt.node_mut(machine)
-            .unwrap()
-            .set_property(prop_u32("#interrupt-cells", 1));
         let peripheral = fdt.get_by_path_id("/interrupt-controller@1000").unwrap();
         fdt.node_mut(peripheral)
             .unwrap()
             .set_property(prop_u32("interrupt-parent", 9));
         let mut interrupts = Property::new("interrupts", std::vec![]);
-        interrupts.set_u32_ls(&[45]);
+        interrupts.set_u32_ls(&TEST_INTERRUPTS.specifier(45));
         fdt.node_mut(peripheral).unwrap().set_property(interrupts);
         let mut vm_cfg = AxVMConfig::new(AxVMConfigParams {
             pass_through_devices: std::vec![HostDeviceAssignment {
