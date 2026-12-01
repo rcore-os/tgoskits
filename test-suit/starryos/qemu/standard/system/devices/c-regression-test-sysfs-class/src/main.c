@@ -10,6 +10,11 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/sysmacros.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <net/if.h>
+#include <errno.h>
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
@@ -30,6 +35,137 @@ static int read_file(const char *path, char *buf, size_t cap)
     if (n < 0) return -1;
     buf[n] = '\0';
     return 0;
+}
+
+static int net_attribute(const char *name, const char *attribute,
+                         char *text, size_t capacity)
+{
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "/sys/class/net/%s/%s", name, attribute);
+    int fd = syscall(SYS_openat, AT_FDCWD, path, O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    if (strcmp(attribute, "uevent")) {
+        struct stat metadata;
+        int have_metadata = syscall(SYS_fstat, fd, &metadata) == 0;
+        CHECK(have_metadata, "fstat the opened network attribute");
+        if (have_metadata) {
+            mode_t expected_mode = !strcmp(attribute, "mtu") ||
+                !strcmp(attribute, "flags") || !strcmp(attribute, "carrier") ?
+                0644 : 0444;
+            long page_size = sysconf(_SC_PAGESIZE);
+            if (metadata.st_uid != 0 || metadata.st_gid != 0 ||
+                !S_ISREG(metadata.st_mode) ||
+                (metadata.st_mode & 07777) != expected_mode ||
+                page_size <= 0 || metadata.st_size != page_size) {
+                fprintf(stderr, "%s: uid=%lu gid=%lu mode=%#lo size=%lld; "
+                        "expected root:root mode=%#lo size=%ld\n", path,
+                        (unsigned long)metadata.st_uid, (unsigned long)metadata.st_gid,
+                        (unsigned long)metadata.st_mode, (long long)metadata.st_size,
+                        (unsigned long)expected_mode, page_size);
+            }
+            CHECK(metadata.st_uid == 0 && metadata.st_gid == 0,
+                  "network attribute is owned by root:root");
+            CHECK(S_ISREG(metadata.st_mode) &&
+                  (metadata.st_mode & 07777) == expected_mode,
+                  "network attribute mode matches the Linux sysfs access policy");
+            CHECK(page_size > 0 && metadata.st_size == page_size,
+                  "network attribute reports one page of sysfs metadata size");
+        }
+    }
+    ssize_t count = syscall(SYS_read, fd, text, capacity - 1);
+    int error = errno;
+    syscall(SYS_close, fd);
+    errno = error;
+    if (count < 0) return -1;
+    text[count] = '\0';
+    return 0;
+}
+
+static int net_number(const char *name, const char *attribute, unsigned long *value)
+{
+    char text[128], *end;
+    if (net_attribute(name, attribute, text, sizeof(text))) return -1;
+    errno = 0;
+    *value = strtoul(text, &end, 0);
+    return errno == 0 && end != text && !strcmp(end, "\n") ? 0 : -1;
+}
+
+static void check_net_tree(void)
+{
+    struct if_nameindex *interfaces = if_nameindex();
+    CHECK(interfaces != NULL, "enumerate the real network interfaces");
+    if (!interfaces) return;
+    int socket_fd = syscall(SYS_socket, AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    CHECK(socket_fd >= 0, "open a network configuration query socket");
+    if (socket_fd < 0) { if_freenameindex(interfaces); return; }
+    unsigned observed = 0, ethernet = 0;
+    for (struct if_nameindex *entry = interfaces; entry->if_index; ++entry) {
+        char path[PATH_MAX], resolved[PATH_MAX], text[1024] = {0}, expected[256];
+        struct stat link, direct, through_class;
+        snprintf(path, sizeof(path), "/sys/class/net/%s", entry->if_name);
+        CHECK(syscall(SYS_newfstatat, AT_FDCWD, path, &link,
+                      AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(link.st_mode),
+              "network class entry is a symbolic link");
+        int have_path = realpath(path, resolved) != NULL;
+        CHECK(have_path && !strncmp(resolved, "/sys/devices/", 13),
+              "network class entry resolves into the real devices tree");
+        if (!have_path) continue;
+        ++observed;
+        CHECK(stat(path, &through_class) == 0 && stat(resolved, &direct) == 0 &&
+              through_class.st_dev == direct.st_dev && through_class.st_ino == direct.st_ino,
+              "class and devices paths name the same network object");
+        unsigned long value;
+        CHECK(net_number(entry->if_name, "ifindex", &value) == 0 &&
+              value == entry->if_index, "sysfs ifindex matches network enumeration");
+        CHECK(net_number(entry->if_name, "iflink", &value) == 0 &&
+              value == entry->if_index, "the unstacked fixture interface links to itself");
+        snprintf(path, sizeof(path), "/sys/class/net/%s/subsystem", entry->if_name);
+        CHECK(realpath(path, resolved) != NULL && !strcmp(resolved, "/sys/class/net"),
+              "network subsystem resolves to its class directory");
+        CHECK(net_attribute(entry->if_name, "uevent", text, sizeof(text)) == 0,
+              "network uevent is readable");
+        snprintf(expected, sizeof(expected), "INTERFACE=%s\n", entry->if_name);
+        CHECK(strstr(text, expected) != NULL, "network uevent identifies the interface");
+        snprintf(expected, sizeof(expected), "IFINDEX=%u\n", entry->if_index);
+        CHECK(strstr(text, expected) != NULL, "network uevent preserves the stable ifindex");
+
+        struct ifreq request = {0};
+        snprintf(request.ifr_name, sizeof(request.ifr_name), "%s", entry->if_name);
+        int have_mtu = syscall(SYS_ioctl, socket_fd, SIOCGIFMTU, &request) == 0;
+        CHECK(have_mtu && net_number(entry->if_name, "mtu", &value) == 0 &&
+              value == (unsigned)request.ifr_mtu, "sysfs MTU matches the live interface");
+        int have_flags = syscall(SYS_ioctl, socket_fd, SIOCGIFFLAGS, &request) == 0;
+        unsigned flags = (unsigned short)request.ifr_flags;
+        CHECK(have_flags && net_number(entry->if_name, "flags", &value) == 0 &&
+              value == (flags & ~IFF_RUNNING),
+              "sysfs flags preserve administrative flags without derived RUNNING");
+        int have_address = syscall(SYS_ioctl, socket_fd, SIOCGIFHWADDR, &request) == 0;
+        CHECK(have_address && net_number(entry->if_name, "type", &value) == 0 &&
+              value == request.ifr_hwaddr.sa_family,
+              "sysfs hardware type matches the interface query");
+        if (have_address && (request.ifr_hwaddr.sa_family == 1 ||
+                             request.ifr_hwaddr.sa_family == 772)) {
+            unsigned char *address = (unsigned char *)request.ifr_hwaddr.sa_data;
+            snprintf(expected, sizeof(expected), "%02x:%02x:%02x:%02x:%02x:%02x\n",
+                     address[0], address[1], address[2], address[3], address[4], address[5]);
+            CHECK(net_attribute(entry->if_name, "address", text, sizeof(text)) == 0 &&
+                  !strcmp(text, expected), "sysfs address matches the real link address");
+            CHECK(net_number(entry->if_name, "addr_len", &value) == 0 && value == 6,
+                  "sysfs address length matches the published link address");
+            ethernet += request.ifr_hwaddr.sa_family == 1;
+        }
+        int carrier = net_number(entry->if_name, "carrier", &value);
+        CHECK((flags & IFF_UP) ? (carrier == 0 && value == !!(flags & IFF_RUNNING)) :
+              (carrier == -1 && errno == EINVAL),
+              "carrier reports the active link and rejects administratively down links");
+        CHECK(net_attribute(entry->if_name, "operstate", text, sizeof(text)) == 0 &&
+              ((flags & IFF_UP) ? (!strcmp(text, "up\n") || !strcmp(text, "unknown\n")) :
+               !strcmp(text, "down\n")), "operstate describes the fixture's live link state");
+    }
+    syscall(SYS_close, socket_fd);
+    if_freenameindex(interfaces);
+    CHECK(observed > 0 && ethernet > 0, "the fixture exercises loopback and a real Ethernet link");
+    printf("NETWORK_SYSFS_OBSERVED: interfaces=%u ethernet=%u\n", observed, ethernet);
 }
 
 static int block_number(const char *directory, const char *attribute,
@@ -162,6 +298,11 @@ static void check_block_tree(int require_partitions)
 int main(int argc, char **argv)
 {
     TEST_START("sysfs-class");
+    if (argc > 1 && !strcmp(argv[1], "--net-only")) {
+        check_net_tree();
+        TEST_DONE();
+    }
+    if (!(argc > 1 && !strcmp(argv[1], "--block-only"))) check_net_tree();
     check_block_tree(argc > 2 && !strcmp(argv[2], "--require-partitions"));
     if (argc > 1 && !strcmp(argv[1], "--block-only")) {
         TEST_DONE();
