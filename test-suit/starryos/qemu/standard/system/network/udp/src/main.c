@@ -417,7 +417,11 @@ static int received_ttl_tracks_datagrams(void)
         .sin_port = htons(local_port(rx)),
         .sin_addr = { .s_addr = htonl(INADDR_LOOPBACK) },
     };
+    /* Observe ingress before changing the sender default. The receiver must
+     * retain the first packet's metadata while later packets are queued. */
+    struct pollfd first_packet = { .fd = rx, .events = POLLIN };
     if (send_with_ttl(tx, &destination, 'a', 37) < 0 ||
+        syscall(SYS_poll, &first_packet, 1, 1000) != 1 || first_packet.revents != POLLIN ||
         send_with_ttl(tx, &destination, 'b', 91) < 0 ||
         receive_with_ttl(rx, 'a', 37, tos, MSG_PEEK, 0) < 0 ||
         receive_with_ttl(duplicate, 'a', 37, tos, 0, 0) < 0 ||
