@@ -115,7 +115,26 @@ Starry、AxVisor 的资产层还会选择 `CasePipeline` 并准备 rootfs、over
 cpu-local/ax-cpu 的 feature 传播和 rustc cfg，不替代另一 profile 的真实 QEMU runtime
 验证。
 
-### 3.2 运行与判定
+### 3.2 标准库分片
+
+完整白名单的标准库测试由 `run_std_test_command()` 选择软件包，再由
+`StdTestShard` 按已选集合的顺序分片；同一软件包的全部 feature profiles
+仍由原 `run_std_tests()` 执行。未指定分片时，`cargo xtask test` 保持完整串行执行。
+增量与分片组合时先应用 `--since`，因此各份必须使用相同源码与比较基准。
+
+`cargo xtask test --shard 1/4` 选择四份中的第一份，编号从1开始。
+`INDEX/TOTAL` 要求两个正整数且 `INDEX <= TOTAL`；非法参数在执行前拒绝。
+第一个已选包进入第一份，之后轮流分配；原顺序在每份内保留。
+合法空分片打印说明并成功退出，未运行测试的 feature profile 仍按原规则判为失败。
+
+`.github/ci/checks/workspace.toml` 声明全部四份，每份保留60分钟 job 期限。
+`scripts/test/ci_std.sh` 只准备原 sfdisk 前置条件并转交任务工具，第一份显式启用
+`--with-auxiliary-checks`，独立执行原下载、cross-test、qperf 与 prebuild 检查一次。
+分片不省略白名单成员、增长测试的故障切点或持久化屏障；Workspace 门禁继续要求
+全部分片成功，失败或取消不能被其他份的成功代替。独立 job 需要各自构建，实际耗时
+取决于调度、编译和共享 I/O；分片不承诺减少累计计算开销。
+
+### 3.3 运行与判定
 
 测试配置里的 `success_regex`、`fail_regex` 和 `timeout` 属于用例协议。比如 Starry 分组系统测试要求最终的 `STARRY_GROUPED_TESTS_PASSED`，并把 panic、锁依赖致命错误和 `STARRY_GROUPED_TEST_FAILED:` 作为失败信号；看到前面某个子测试打印成功，不能代替最终分组结果。
 
