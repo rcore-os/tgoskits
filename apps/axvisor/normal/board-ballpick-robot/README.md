@@ -20,8 +20,9 @@
 | `robot-real-linux`、`robot-real-starry` | 单个客户机通过 USB 运行摄像头、NPU 与完整捡球程序 | [Linux 机器人检查](robot-real-linux/README.md)、[StarryOS 机器人检查](robot-real-starry/README.md) |
 | `linux-guest-checks` | 单个直通 Linux 的 NPU、图片推理及基础功能 | [Linux 交互检查](linux-guest-checks/README.md) |
 | `triple-vm-test` | Linux、StarryOS、Zephyr 同次启动下的功能和性能检查 | [三客户机交互检查](triple-vm-test/README.md) |
+| `four-vm-test` | openEuler Embedded、Linux、Zephyr、ArceOS 同次启动下的功能和并发性能检查 | [四客户机交互检查](four-vm-test/README.md) |
 
-`linux-guest-checks`、`kernel-types/arceos` 和 `triple-vm-test` 只提供手工检查，不通过自动用例发现和判定。AKA 还要求相机、控制设备和真实校准文件；其他场景通过不代表机器人业务可用。
+`linux-guest-checks`、`kernel-types/arceos`、`triple-vm-test` 和 `four-vm-test` 只提供手工检查，不通过自动用例发现和判定。AKA 还要求相机、控制设备和真实校准文件；其他场景通过不代表机器人业务可用。
 
 ### 基准测量
 
