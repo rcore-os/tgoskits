@@ -304,7 +304,8 @@ fn recv_impl(
                         } else {
                             group_mask.trailing_zeros() + 1
                         };
-                        *control_truncated_out |= !builder.push_sized(
+                        // Netlink preserves payload success when ancillary user copies fault.
+                        if let Ok(copied) = builder.push_sized(
                             SOL_NETLINK,
                             NETLINK_PKTINFO,
                             size_of::<u32>(),
@@ -312,10 +313,14 @@ fn recv_impl(
                                 data.copy_from_slice(&group.to_ne_bytes());
                                 Ok(size_of::<u32>())
                             },
-                        )?;
+                        ) {
+                            *control_truncated_out |= !copied;
+                        }
                     }
-                    if let Some(credentials) = credentials {
-                        *control_truncated_out |= !push_credentials(&mut builder, credentials)?;
+                    if let Some(credentials) = credentials
+                        && let Ok(copied) = push_credentials(&mut builder, credentials)
+                    {
+                        *control_truncated_out |= !copied;
                     }
                     builder.finish();
                 }
