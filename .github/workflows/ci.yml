@@ -329,7 +329,10 @@ jobs:
         id: since
         if: steps.route.outputs.should_run == 'true'
         env:
+          GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
+          GIT_REF: ${{ github.ref }}
+          HEAD_SHA: ${{ github.sha }}
           SINCE_SHA: ${{ inputs.since_sha || '' }}
           PUSH_BEFORE_SHA: ${{ github.event.before || '' }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
@@ -341,8 +344,25 @@ jobs:
             [ -z "$value" ] || [ "$value" = "0000000000000000000000000000000000000000" ]
           }
 
-          if [ "$EVENT_NAME" = "pull_request" ]; then
-            since_ref="$PR_BASE_SHA"
+          topic_pr_base=""
+          if [ "$EVENT_NAME" = "push" ] \
+            && [[ "$GIT_REF" == refs/heads/* ]] \
+            && [ "$GIT_REF" != "refs/heads/dev" ] \
+            && [ "$GIT_REF" != "refs/heads/main" ]; then
+            if pull_requests="$(gh api --method GET --paginate --slurp \
+              "repos/${GITHUB_REPOSITORY}/pulls" \
+              -f state=open \
+              -f head="${GITHUB_REPOSITORY_OWNER}:${GIT_REF#refs/heads/}" \
+              -f per_page=100)"; then
+              topic_pr_base="$(printf '%s\n' "$pull_requests" | python3 scripts/test/ci_push_base.py \
+                --repository "$GITHUB_REPOSITORY" --git-ref "$GIT_REF" --head-sha "$HEAD_SHA")"
+            else
+              echo "::warning::Cannot resolve the topic pull request base; retaining push revision selection"
+            fi
+          fi
+
+          if [ "$EVENT_NAME" = "pull_request" ] || [ -n "$topic_pr_base" ]; then
+            since_ref="${topic_pr_base:-$PR_BASE_SHA}"
             if ! git rev-parse --verify "${since_ref}^{commit}" >/dev/null 2>&1; then
               git fetch --no-tags --depth=1 origin "$since_ref" >/dev/null 2>&1 || true
             fi
