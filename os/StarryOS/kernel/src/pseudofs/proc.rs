@@ -19,7 +19,7 @@ use ax_std::os::arceos::task::{
     sched::{CpuId, CpuSet},
     thread::ThreadState,
 };
-use axfs_ng_vfs::{DeviceId, Filesystem, NodePermission, VfsError, VfsResult};
+use axfs_ng_vfs::{DeviceId, Filesystem, NodeOps, NodePermission, VfsError, VfsResult};
 use kernel_elf_parser::{AuxEntry, AuxType};
 use zerocopy::IntoBytes;
 
@@ -32,8 +32,7 @@ use crate::{
     },
     task::{
         Cred, PidNamespaceRef, PidNumber, PidView, Process, ProcessData, ROOT_PID_NS, TaskStat,
-        TgidNumber, Thread, TidNumber, UserTaskRef, WeakUserTaskRef, current_user_task, processes,
-        tasks,
+        TgidNumber, TidNumber, UserTaskRef, WeakUserTaskRef, current_user_task, processes, tasks,
     },
 };
 
@@ -45,20 +44,232 @@ fn mount_table_node(
     SimpleFile::new_regular_with_data(fs, || Ok(""), MountTableSource { task, format })
 }
 
-/// Linux `new_idmap_permitted`: without the capability in the initial user
-/// namespace, a writer may map only its own id.
-fn may_map_id(
-    outside: u32,
-    count: u32,
-    own_id: impl Fn(&Cred) -> u32,
-    privileged: impl Fn(&Cred) -> bool,
-) -> bool {
-    let writer = current_user_task();
-    let thread = writer.as_thread();
-    let cred = thread.cred();
-    let cred: &Cred = &cred;
-    (count == 1 && outside == own_id(cred))
-        || (privileged(cred) && thread.proc_data.namespace_snapshot().in_initial_user_ns())
+fn read_user_id_map(
+    target: &Arc<crate::sync::RawSpinLock<crate::namespace::UserNamespace>>,
+    reader: &Arc<crate::sync::RawSpinLock<crate::namespace::UserNamespace>>,
+    snapshot: fn(&crate::namespace::UserNamespace) -> crate::namespace::UserIdMapSnapshot,
+) -> Vec<u8> {
+    let (map, observer) = {
+        let ns = target.lock_irqsave();
+        let observer = if Arc::ptr_eq(target, reader) {
+            ns.parent().unwrap_or_else(|| reader.clone())
+        } else {
+            reader.clone()
+        };
+        (snapshot(&ns), observer)
+    };
+    let extents = map.project_into(&observer.lock_irqsave());
+    let mut output = String::new();
+    for extent in extents {
+        use core::fmt::Write;
+        writeln!(
+            output,
+            "{:10} {:10} {:10}",
+            extent.inside, extent.outside, extent.count
+        )
+        .expect("writing a String cannot fail");
+    }
+    output.into_bytes()
+}
+
+#[derive(Clone, Copy)]
+enum ProcIdMapKind {
+    Uid,
+    Gid,
+    Setgroups,
+}
+
+struct ProcIdMapOpen {
+    target: Arc<crate::sync::RawSpinLock<crate::namespace::UserNamespace>>,
+    observer: Arc<crate::sync::RawSpinLock<crate::namespace::UserNamespace>>,
+    credentials: Arc<Cred>,
+}
+
+struct ProcIdMapFile {
+    task: WeakUserTaskRef,
+    kind: ProcIdMapKind,
+    opened: Option<ProcIdMapOpen>,
+}
+
+impl DirectRwFsFileOps for ProcIdMapFile {
+    fn open(&self) -> VfsResult<Option<Self>> {
+        let target = require_proc_task(&self.task)?
+            .as_thread()
+            .proc_data
+            .namespace_snapshot()
+            .user_ns
+            .clone();
+        let opener = current_user_task();
+        let thread = opener.as_thread();
+        Ok(Some(Self {
+            task: self.task,
+            kind: self.kind,
+            opened: Some(ProcIdMapOpen {
+                target,
+                observer: thread.proc_data.namespace_snapshot().user_ns.clone(),
+                credentials: thread.cred(),
+            }),
+        }))
+    }
+
+    fn read_at(&self, buffer: &mut [u8], offset: u64) -> VfsResult<usize> {
+        let opened = self.opened.as_ref().ok_or(VfsError::BadFileDescriptor)?;
+        let content = match self.kind {
+            ProcIdMapKind::Uid => read_user_id_map(
+                &opened.target,
+                &opened.observer,
+                crate::namespace::UserNamespace::uid_map_snapshot,
+            ),
+            ProcIdMapKind::Gid => read_user_id_map(
+                &opened.target,
+                &opened.observer,
+                crate::namespace::UserNamespace::gid_map_snapshot,
+            ),
+            ProcIdMapKind::Setgroups => {
+                if opened.target.lock_irqsave().setgroups_policy_allows() {
+                    b"allow\n".to_vec()
+                } else {
+                    b"deny\n".to_vec()
+                }
+            }
+        };
+        if offset >= content.len() as u64 {
+            return Ok(0);
+        }
+        let content = &content[offset as usize..];
+        let count = buffer.len().min(content.len());
+        buffer[..count].copy_from_slice(&content[..count]);
+        Ok(count)
+    }
+
+    fn write_at(&self, input: &[u8], offset: u64) -> VfsResult<usize> {
+        // map_write accepts one complete transaction, never a content edit.
+        if offset != 0 || input.is_empty() || input.len() >= 4096 {
+            return Err(VfsError::InvalidInput);
+        }
+        let opened = self.opened.as_ref().ok_or(VfsError::BadFileDescriptor)?;
+        if matches!(self.kind, ProcIdMapKind::Setgroups) {
+            if input.len() >= 8 {
+                return Err(VfsError::InvalidInput);
+            }
+            // The Linux parser treats the bounded buffer as a C string.
+            let mut policy = input.split(|&byte| byte == 0).next().unwrap_or_default();
+            // Linux isspace() also includes vertical tab.
+            while policy
+                .last()
+                .is_some_and(|byte| byte.is_ascii_whitespace() || *byte == 0x0b)
+            {
+                policy = &policy[..policy.len() - 1];
+            }
+            let allow = match policy {
+                b"allow" => true,
+                b"deny" => false,
+                _ => return Err(VfsError::InvalidInput),
+            };
+            opened
+                .target
+                .lock_irqsave()
+                .configure_setgroups(allow)
+                .map_err(VfsError::from)?;
+            return Ok(input.len());
+        }
+        let already_set = {
+            let namespace = opened.target.lock_irqsave();
+            match self.kind {
+                ProcIdMapKind::Uid => namespace.uid_map_is_set(),
+                ProcIdMapKind::Gid => namespace.gid_map_is_set(),
+                ProcIdMapKind::Setgroups => unreachable!("policy writes return above"),
+            }
+        };
+        if already_set {
+            return Err(VfsError::OperationNotPermitted);
+        }
+        let parent = opened
+            .target
+            .lock_irqsave()
+            .parent()
+            .ok_or(VfsError::OperationNotPermitted)?;
+        if !Arc::ptr_eq(&opened.observer, &opened.target) && !Arc::ptr_eq(&opened.observer, &parent)
+        {
+            return Err(VfsError::OperationNotPermitted);
+        }
+        let extents = parse_user_id_map(input)?;
+        let namespace_owner = opened.target.lock_irqsave().owner_uid();
+        let credentials = &opened.credentials;
+        let writer = current_user_task();
+        let writer = writer.as_thread();
+        let writer_credentials = writer.cred();
+        let initial_context = Arc::ptr_eq(&opened.observer, &crate::namespace::ROOT_USER_NS)
+            && Arc::ptr_eq(
+                &writer.proc_data.namespace_snapshot().user_ns,
+                &crate::namespace::ROOT_USER_NS,
+            );
+        for extent in &extents {
+            let outside = {
+                let parent = parent.lock_irqsave();
+                match self.kind {
+                    ProcIdMapKind::Uid => parent.to_kernel_uid(extent.outside),
+                    ProcIdMapKind::Gid => parent.to_kernel_gid(extent.outside),
+                    ProcIdMapKind::Setgroups => unreachable!("policy writes return above"),
+                }
+                .ok_or(VfsError::OperationNotPermitted)?
+            };
+            let (own_id, privileged) = match self.kind {
+                ProcIdMapKind::Uid => (
+                    credentials.euid,
+                    credentials.has_cap_setuid() && writer_credentials.has_cap_setuid(),
+                ),
+                ProcIdMapKind::Gid => (
+                    credentials.egid,
+                    credentials.has_cap_setgid() && writer_credentials.has_cap_setgid(),
+                ),
+                ProcIdMapKind::Setgroups => unreachable!("policy writes return above"),
+            };
+            let single_own_mapping =
+                (extent.count == 1 && outside == own_id && namespace_owner == credentials.euid)
+                    && (!matches!(self.kind, ProcIdMapKind::Gid)
+                        || !opened.target.lock_irqsave().setgroups_policy_allows());
+            let allowed = single_own_mapping || (initial_context && privileged);
+            if !allowed {
+                return Err(VfsError::OperationNotPermitted);
+            }
+        }
+        let mut namespace = opened.target.lock_irqsave();
+        match self.kind {
+            ProcIdMapKind::Uid => namespace.install_uid_map(extents),
+            ProcIdMapKind::Gid => namespace.install_gid_map(extents),
+            ProcIdMapKind::Setgroups => unreachable!("policy writes return above"),
+        }
+        .map_err(VfsError::from)?;
+        Ok(input.len())
+    }
+}
+
+fn parse_user_id_map(data: &[u8]) -> VfsResult<Vec<crate::namespace::IdMapExtent>> {
+    use crate::namespace::IdMapExtent;
+    let input = core::str::from_utf8(data).map_err(|_| VfsError::InvalidInput)?;
+    let mut extents = Vec::new();
+    for line in input.lines() {
+        let mut fields = line.split_whitespace();
+        let mut next_id = || {
+            fields
+                .next()
+                .ok_or(VfsError::InvalidInput)?
+                .parse::<u32>()
+                .map_err(|_| VfsError::InvalidInput)
+        };
+        let extent = IdMapExtent {
+            inside: next_id()?,
+            outside: next_id()?,
+            count: next_id()?,
+        };
+        if fields.next().is_some() {
+            return Err(VfsError::InvalidInput);
+        }
+        extents.push(extent);
+    }
+    IdMapExtent::validate(&extents).map_err(VfsError::from)?;
+    Ok(extents)
 }
 
 fn upgrade_proc_task(task: &WeakUserTaskRef) -> VfsResult<Option<UserTaskRef>> {
@@ -1719,154 +1930,29 @@ impl SimpleDirOps for ThreadDir {
                     }),
                 )
                 .into(),
-                ThreadEntry::UidMap => SimpleFile::new_regular(
-                    fs,
-                    RwFile::new(move |req| match req {
-                        SimpleFileOperation::Read => {
-                            let thr = task.as_thread();
-                            let cred = thr.cred();
-                            let content = if thr.uid_map_written() || cred.euid != 65534 {
-                                format!("         0  {:>10} 4294967295\n", cred.uid)
+                ThreadEntry::UidMap | ThreadEntry::GidMap | ThreadEntry::Setgroups => {
+                    let credentials = task.as_thread().cred();
+                    let file = SpecialFsFile::new_regular_with_perm(
+                        fs,
+                        ProcIdMapFile {
+                            task: task.downgrade(),
+                            opened: None,
+                            kind: if name == "uid_map" {
+                                ProcIdMapKind::Uid
+                            } else if name == "gid_map" {
+                                ProcIdMapKind::Gid
                             } else {
-                                "\n".to_string()
-                            };
-                            Ok(Some(content.into_bytes()))
-                        }
-                        SimpleFileOperation::Write(data) => {
-                            let input =
-                                core::str::from_utf8(data).map_err(|_| VfsError::InvalidInput)?;
-                            // Linux uid_map format: <lower_uid> <upper_uid> <count>
-                            // Maps UIDs in the parent namespace (lower_uid..lower_uid+count)
-                            // to UIDs in this namespace (upper_uid..upper_uid+count).
-                            //
-                            // StarryOS simplified semantics: we do not maintain namespace
-                            // UID mappings; instead we directly set the thread's credentials
-                            // to the upper_uid value (the UID this namespace wants to see).
-                            // For the common `0 0 1` case (map root to root) this is correct.
-                            // For non-trivial mappings this is an intentional simplification
-                            // — StarryOS does not implement full user namespacing.
-                            let parts: Vec<&str> = input.split_whitespace().collect();
-                            if parts.len() >= 3 {
-                                let _mapped: u32 =
-                                    parts[0].parse().map_err(|_| VfsError::InvalidInput)?;
-                                let orig: u32 =
-                                    parts[1].parse().map_err(|_| VfsError::InvalidInput)?;
-                                let count: u32 =
-                                    parts[2].parse().map_err(|_| VfsError::InvalidInput)?;
-                                if !may_map_id(orig, count, |cred| cred.euid, Cred::has_cap_setuid)
-                                {
-                                    return Err(VfsError::OperationNotPermitted);
-                                }
-                                let thr = task.as_thread();
-                                let mut cred = (*thr.cred()).clone();
-                                cred.uid = orig;
-                                cred.euid = orig;
-                                cred.suid = orig;
-                                cred.fsuid = orig;
-                                if orig == 0 {
-                                    let mask = Cred::cap_mask();
-                                    cred.cap_permitted = mask;
-                                    cred.cap_effective = mask;
-                                    cred.cap_bounding = mask;
-                                } else {
-                                    cred.cap_permitted = 0;
-                                    cred.cap_effective = 0;
-                                    cred.cap_ambient = 0;
-                                }
-                                cred.sanitize_capabilities();
-                                Thread::set_cred(thr, cred);
-                                thr.set_uid_map_written(true);
-                                // Mark the user namespace as UID-mapped so
-                                // getuid/geteuid/getresuid return the mapped
-                                // value instead of 65534 (nobody).
-                                let proc_data = &thr.proc_data;
-                                let update = proc_data.namespace_update();
-                                let nsproxy = update.snapshot();
-                                nsproxy.user_ns.lock_irqsave().uid_mapped = true;
-                            }
-                            Ok(None)
-                        }
-                    }),
-                )
-                .into(),
-                ThreadEntry::GidMap => SimpleFile::new_regular(
-                    fs,
-                    RwFile::new(move |req| match req {
-                        SimpleFileOperation::Read => {
-                            let thr = task.as_thread();
-                            let cred = thr.cred();
-                            let content = if thr.gid_map_written() || cred.egid != 65534 {
-                                format!("         0  {:>10} 4294967295\n", cred.gid)
-                            } else {
-                                "\n".to_string()
-                            };
-                            Ok(Some(content.into_bytes()))
-                        }
-                        SimpleFileOperation::Write(data) => {
-                            let input =
-                                core::str::from_utf8(data).map_err(|_| VfsError::InvalidInput)?;
-                            // Linux gid_map format: <lower_gid> <upper_gid> <count>
-                            // Same simplified semantics as uid_map above.
-                            //
-                            // StarryOS does not maintain namespace GID mappings;
-                            // it directly sets the thread's credentials to upper_gid.
-                            let parts: Vec<&str> = input.split_whitespace().collect();
-                            if parts.len() >= 3 {
-                                let _mapped: u32 =
-                                    parts[0].parse().map_err(|_| VfsError::InvalidInput)?;
-                                let orig: u32 =
-                                    parts[1].parse().map_err(|_| VfsError::InvalidInput)?;
-                                let count: u32 =
-                                    parts[2].parse().map_err(|_| VfsError::InvalidInput)?;
-                                if !may_map_id(orig, count, |cred| cred.egid, Cred::has_cap_setgid)
-                                {
-                                    return Err(VfsError::OperationNotPermitted);
-                                }
-                                let thr = task.as_thread();
-                                let mut cred = (*thr.cred()).clone();
-                                cred.gid = orig;
-                                cred.egid = orig;
-                                cred.sgid = orig;
-                                cred.fsgid = orig;
-                                cred.sanitize_capabilities();
-                                Thread::set_cred(thr, cred);
-                                thr.set_gid_map_written(true);
-                                let proc_data = &thr.proc_data;
-                                let update = proc_data.namespace_update();
-                                let nsproxy = update.snapshot();
-                                nsproxy.user_ns.lock_irqsave().gid_mapped = true;
-                            }
-                            Ok(None)
-                        }
-                    }),
-                )
-                .into(),
-                ThreadEntry::Setgroups => SimpleFile::new_regular(
-                    fs,
-                    RwFile::new(move |req| match req {
-                        SimpleFileOperation::Read => {
-                            let thr = task.as_thread();
-                            let content = if thr.setgroups_deny() {
-                                "deny\n"
-                            } else {
-                                "allow\n"
-                            };
-                            Ok(Some(content.as_bytes().to_vec()))
-                        }
-                        SimpleFileOperation::Write(data) => {
-                            let input = core::str::from_utf8(data)
-                                .map_err(|_| VfsError::InvalidInput)?
-                                .trim();
-                            if input == "deny" {
-                                task.as_thread().set_setgroups_deny(true);
-                            } else if input == "allow" {
-                                task.as_thread().set_setgroups_deny(false);
-                            }
-                            Ok(None)
-                        }
-                    }),
-                )
-                .into(),
+                                ProcIdMapKind::Setgroups
+                            },
+                        },
+                        NodePermission::from_bits_truncate(0o644),
+                    );
+                    file.update_metadata(axfs_ng_vfs::MetadataUpdate {
+                        owner: Some((credentials.euid, credentials.egid)),
+                        ..Default::default()
+                    })?;
+                    file.into()
+                }
                 ThreadEntry::Cgroup => SimpleFile::new_regular(fs, move || {
                     let reader = current_user_task();
                     let reader_cgroup_ns = reader

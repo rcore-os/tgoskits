@@ -209,7 +209,8 @@ impl Socket {
     }
 
     /// Projects a transport-owned process generation into the caller's active
-    /// PID namespace while retaining numeric credentials for generic users.
+    /// PID and user namespaces. Transport UID/GID values retain their stable
+    /// initial-namespace identity until this Linux ABI projection.
     pub(crate) fn project_unix_credentials(credentials: &UnixCredentials) -> UnixCredentials {
         let pid = credentials.identity::<crate::task::PidIdentity>().map_or(
             credentials.pid,
@@ -219,7 +220,14 @@ impl Socket {
                     .map_or(0, |number| number.get())
             },
         );
-        UnixCredentials::from_parts(pid, credentials.uid, credentials.gid)
+        let current = current_user_task();
+        let namespaces = current.as_thread().proc_data.namespace_snapshot();
+        let user_ns = namespaces.user_ns.lock_irqsave();
+        UnixCredentials::from_parts(
+            pid,
+            user_ns.project_kernel_uid(credentials.uid).unwrap_or(65534),
+            user_ns.project_kernel_gid(credentials.gid).unwrap_or(65534),
+        )
     }
 
     pub(crate) fn with_current_sender_credentials(mut options: SendOptions) -> SendOptions {
