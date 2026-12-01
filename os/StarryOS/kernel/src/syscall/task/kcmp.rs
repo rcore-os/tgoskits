@@ -49,7 +49,7 @@ pub fn sys_kcmp(
         // Cross-process READ_REALCREDS needs credential and MM namespace
         // ownership not represented by the current process model. Do not
         // substitute the attach/kill policy or grant access from nsproxy.
-        return Err(StarryError::Unsupported);
+        return Err(StarryError::OperationNotSupported);
     }
 
     // Linux's ptrace read check permits inspection within one thread group.
@@ -64,7 +64,7 @@ pub fn sys_kcmp(
         return Err(StarryError::InvalidInput);
     }
     if comparison != KCMP_FILE {
-        return Err(StarryError::Unsupported);
+        return Err(StarryError::OperationNotSupported);
     }
 
     // Linux converts unsigned-long indices to unsigned-int file descriptors.
