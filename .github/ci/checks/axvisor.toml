@@ -16,10 +16,12 @@ node_version = "24"
 command = '''
 echo "==> axvisor aarch64 shared general boot (five CI checks)"
 cargo xtask axvisor test qemu --arch aarch64 --test-case qemu/aarch64/general
+# Each selected QEMU config owns the runtime budget after source preparation;
+# the job deadline bounds the guest and host builds.
 echo "==> axvisor aarch64 virtio-blk ArceOS guest"
-timeout 240s apps/arceos/virtio-blk-test/run.sh
+apps/arceos/virtio-blk-test/run.sh
 echo "==> axvisor aarch64 five virtio-net guest vCPUs on two host CPUs"
-timeout 600s apps/arceos/virtio-net-peer/run.sh --vcpus
+apps/arceos/virtio-net-peer/run.sh --vcpus
 echo "==> axvisor aarch64 PCI memory test ArceOS guest"
 cargo xtask axvisor test qemu --arch aarch64 --test-case qemu/aarch64/pci-memory-test
 echo "==> axvisor aarch64 axtest"
