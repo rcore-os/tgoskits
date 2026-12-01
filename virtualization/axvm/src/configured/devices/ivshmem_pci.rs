@@ -136,23 +136,26 @@ pub(super) fn register(
 #[derive(Clone, Copy, Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct IvshmemPciOptions {
-    /// Shared-link identity; peers of one link must use the same value.
-    link_id: u32,
+    /// Communication-group identity; peers of one group must use the same value.
+    group_id: u32,
     /// Peer slot inside the link; dense IDs within `0..max_peers`.
     peer_id: u16,
     /// Peer count of the link; every peer of one link declares the same
     /// value.
     max_peers: u16,
-    /// Common-section size in bytes (0 in the current profile).
+    /// Common-section size in bytes; omitted values default to 0.
+    /// Message-lane profiles require 0.
+    #[serde(default)]
     common_size: u64,
     /// Per-peer output-section size in bytes.
     output_size: u64,
-    /// Opt into per-peer Message V1 lanes in every owner output section.
-    /// This requires 3..=100 peers, no common section, and enough output space
-    /// for a complete lane to every other peer.
+    /// Use per-peer Message V1 lanes in every owner output section.
+    /// This is enabled by default; legacy raw/pair profiles must disable it
+    /// explicitly. Message lanes require 3..=100 peers, no common section, and
+    /// enough output space for a complete lane to every other peer.
     /// Message-lane BAR2 defaults to write-back unless `bar2_cache` explicitly
     /// selects non-cacheable.
-    #[serde(default)]
+    #[serde(default = "default_message_lanes")]
     message_lanes: bool,
     /// BAR2 guest cache policy. Write-back is an administrator assertion that
     /// the host and every attached managed guest provide coherent Normal
@@ -162,6 +165,10 @@ struct IvshmemPciOptions {
     /// write-back.
     #[serde(default)]
     bar2_cache: Option<Bar2CacheOption>,
+}
+
+fn default_message_lanes() -> bool {
+    true
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize)]
@@ -241,7 +248,7 @@ fn create_device_node(
         });
     }
     let reservation = registry
-        .reserve_with_profile(options.link_id, options.peer_id, profile)
+        .reserve_with_profile(options.group_id, options.peer_id, profile)
         .map_err(|error| ConfiguredDeviceError::Instantiation {
             device: request.id.clone(),
             model: request.model.clone(),
@@ -1230,20 +1237,16 @@ mod tests {
         ResourceSlot::new(value).unwrap()
     }
 
-    fn request(id: &str, link_id: u32, peer_id: u16) -> VirtualDeviceRequest {
-        request_with_profile(id, link_id, u32::from(peer_id), 2, 0, 0x7000)
-    }
-
-    fn request_with_profile(
+    fn request_with_default_profile(
         id: &str,
-        link_id: u32,
+        group_id: u32,
         peer_id: u32,
         max_peers: i64,
         common_size: i64,
         output_size: i64,
     ) -> VirtualDeviceRequest {
         let mut options = toml::Table::new();
-        options.insert("link_id".into(), toml::Value::Integer(link_id.into()));
+        options.insert("group_id".into(), toml::Value::Integer(group_id.into()));
         options.insert("peer_id".into(), toml::Value::Integer(peer_id as i64));
         options.insert("max_peers".into(), toml::Value::Integer(max_peers));
         options.insert("common_size".into(), toml::Value::Integer(common_size));
@@ -1255,33 +1258,49 @@ mod tests {
         }
     }
 
-    fn request_with_message_lanes(
+    fn request_with_raw_profile(
         id: &str,
-        link_id: u32,
+        group_id: u32,
         peer_id: u32,
         max_peers: i64,
         common_size: i64,
         output_size: i64,
     ) -> VirtualDeviceRequest {
-        let mut request =
-            request_with_profile(id, link_id, peer_id, max_peers, common_size, output_size);
+        let mut request = request_with_default_profile(
+            id,
+            group_id,
+            peer_id,
+            max_peers,
+            common_size,
+            output_size,
+        );
         request
             .options
-            .insert("message_lanes".into(), toml::Value::Boolean(true));
+            .insert("message_lanes".into(), toml::Value::Boolean(false));
         request
     }
 
-    fn request_with_message_lanes_and_cache(
+    fn request(id: &str, group_id: u32, peer_id: u16) -> VirtualDeviceRequest {
+        request_with_raw_profile(id, group_id, u32::from(peer_id), 2, 0, 0x7000)
+    }
+
+    fn request_with_bar2_cache(
         id: &str,
-        link_id: u32,
+        group_id: u32,
         peer_id: u32,
         max_peers: i64,
         common_size: i64,
         output_size: i64,
         bar2_cache: &str,
     ) -> VirtualDeviceRequest {
-        let mut request =
-            request_with_message_lanes(id, link_id, peer_id, max_peers, common_size, output_size);
+        let mut request = request_with_default_profile(
+            id,
+            group_id,
+            peer_id,
+            max_peers,
+            common_size,
+            output_size,
+        );
         request
             .options
             .insert("bar2_cache".into(), toml::Value::String(bar2_cache.into()));
@@ -1433,10 +1452,17 @@ mod tests {
     fn message_lanes_configuration_sets_feature_and_requires_identical_peer_profiles() {
         const OUTPUT_SIZE: i64 = 0x7000;
 
-        let enabled = request_with_message_lanes("ivshmem0", 21, 0, 3, 0, OUTPUT_SIZE);
+        let mut enabled = request_with_default_profile("ivshmem0", 21, 0, 3, 0, OUTPUT_SIZE);
+        let _ = enabled.options.remove("common_size");
         let enabled_options = enabled.deserialize_options::<IvshmemPciOptions>().unwrap();
+        assert_eq!(enabled_options.group_id, 21);
+        assert_eq!(enabled_options.common_size, 0);
         let enabled_profile = profile_from_options(&enabled_options).unwrap();
         assert!(enabled_profile.message_lanes());
+        assert_eq!(
+            enabled_profile.bar2_cache_policy(),
+            Bar2CachePolicy::WriteBack
+        );
         assert_eq!(
             bar2_transport(enabled_profile).revision,
             IVSHMEM_REVISION_WB
@@ -1465,15 +1491,8 @@ mod tests {
             AXVISOR_TRANSPORT_FEATURE_PEER_EPOCH | AXVISOR_TRANSPORT_FEATURE_MESSAGE_LANES
         );
 
-        let benchmark = request_with_message_lanes_and_cache(
-            "ivshmem-nc",
-            24,
-            0,
-            3,
-            0,
-            OUTPUT_SIZE,
-            "non-cacheable",
-        );
+        let benchmark =
+            request_with_bar2_cache("ivshmem-nc", 24, 0, 3, 0, OUTPUT_SIZE, "non-cacheable");
         let benchmark_options = benchmark
             .deserialize_options::<IvshmemPciOptions>()
             .unwrap();
@@ -1501,7 +1520,7 @@ mod tests {
             AXVISOR_TRANSPORT_FEATURE_PEER_EPOCH | AXVISOR_TRANSPORT_FEATURE_MESSAGE_LANES
         );
 
-        let raw_three = request_with_profile("raw-three", 22, 0, 3, 0, OUTPUT_SIZE);
+        let raw_three = request_with_raw_profile("raw-three", 22, 0, 3, 0, OUTPUT_SIZE);
         let raw_options = raw_three
             .deserialize_options::<IvshmemPciOptions>()
             .unwrap();
@@ -1523,19 +1542,12 @@ mod tests {
         let registry = test_registry();
         let catalog = registered_catalog();
         let context = test_context(&registry);
-        let non_cacheable_peer0 = request_with_message_lanes_and_cache(
-            "ivshmem0",
-            21,
-            0,
-            3,
-            0,
-            OUTPUT_SIZE,
-            "non-cacheable",
-        );
+        let non_cacheable_peer0 =
+            request_with_bar2_cache("ivshmem0", 21, 0, 3, 0, OUTPUT_SIZE, "non-cacheable");
         let _peer0 = catalog
             .instantiate_node(&non_cacheable_peer0, &context)
             .unwrap();
-        let incompatible = request_with_profile("ivshmem1", 21, 1, 3, 0, OUTPUT_SIZE);
+        let incompatible = request_with_raw_profile("ivshmem1", 21, 1, 3, 0, OUTPUT_SIZE);
         let Err(error) = catalog.instantiate_node(&incompatible, &context) else {
             panic!("a peer without message_lanes must not join the multi-lane link");
         };
@@ -1543,18 +1555,11 @@ mod tests {
             panic!("expected a reservation profile mismatch");
         };
         assert!(detail.contains("profile mismatch"));
-        let compatible = request_with_message_lanes_and_cache(
-            "ivshmem1",
-            21,
-            1,
-            3,
-            0,
-            OUTPUT_SIZE,
-            "non-cacheable",
-        );
+        let compatible =
+            request_with_bar2_cache("ivshmem1", 21, 1, 3, 0, OUTPUT_SIZE, "non-cacheable");
         catalog.instantiate_node(&compatible, &context).unwrap();
 
-        let invalid_geometry = request_with_message_lanes("invalid", 23, 0, 3, 0, 0x5000);
+        let invalid_geometry = request_with_default_profile("invalid", 23, 0, 3, 0, 0x5000);
         let Err(error) = catalog.instantiate_node(&invalid_geometry, &context) else {
             panic!("message lanes must reject output sections without a complete lane");
         };
@@ -1569,7 +1574,7 @@ mod tests {
         const REMOTE_PEERS: i64 = 99;
         const PAYLOAD_LANE: i64 = 16 * 1024;
 
-        let request = request_with_message_lanes(
+        let request = request_with_default_profile(
             "ivshmem99",
             31,
             99,
@@ -1582,6 +1587,7 @@ mod tests {
         assert_eq!(profile.max_peers(), 100);
         assert_eq!(profile.bar2_size(), MESSAGE_LANES_MAX_BAR2_SIZE);
         assert!(profile.message_lanes());
+        assert_eq!(profile.bar2_cache_policy(), Bar2CachePolicy::WriteBack);
 
         let layout = IvshmemMemoryLayout::derive(profile.bar2_size(), profile).unwrap();
         assert_eq!(layout.peer_epoch_base_offset(), 0x200);
@@ -1592,7 +1598,7 @@ mod tests {
     }
 
     #[test]
-    fn options_require_link_and_peer_identity() {
+    fn options_require_group_and_peer_identity() {
         let registry = test_registry();
         let catalog = registered_catalog();
         let context = test_context(&registry);
@@ -1607,27 +1613,28 @@ mod tests {
         ) else {
             panic!("empty options must be rejected");
         };
-        assert!(matches!(
-            missing,
-            ConfiguredDeviceError::InvalidOptions { .. }
-        ));
+        let ConfiguredDeviceError::InvalidOptions { detail, .. } = missing else {
+            panic!("expected an options error");
+        };
+        assert!(detail.contains("missing field `group_id`"));
 
-        let mut unknown_options = request("ignored", 1, 0).options;
-        unknown_options.insert("peer_count".into(), toml::Value::Integer(2));
+        let mut legacy_options = request("legacy", 1, 0).options;
+        let _ = legacy_options.remove("group_id");
+        legacy_options.insert("link_id".into(), toml::Value::Integer(1));
         let Err(unknown) = catalog.instantiate_node(
             &VirtualDeviceRequest {
                 id: "ivshmem0".into(),
                 model: MODEL.into(),
-                options: unknown_options,
+                options: legacy_options,
             },
             &context,
         ) else {
-            panic!("unknown option keys must be rejected");
+            panic!("the retired link_id option key must be rejected");
         };
-        assert!(matches!(
-            unknown,
-            ConfiguredDeviceError::InvalidOptions { .. }
-        ));
+        let ConfiguredDeviceError::InvalidOptions { detail, .. } = unknown else {
+            panic!("expected an options error");
+        };
+        assert!(detail.contains("unknown field `link_id`"));
 
         let Err(out_of_profile) = catalog.instantiate_node(&request("ivshmem0", 1, 2), &context)
         else {
@@ -1659,7 +1666,7 @@ mod tests {
         };
         assert!(detail.contains("AArch64"));
 
-        let default_message_lanes = request_with_message_lanes("ivshmem1", 2, 0, 3, 0, 0x7000);
+        let default_message_lanes = request_with_default_profile("ivshmem1", 2, 0, 3, 0, 0x7000);
         let Err(error) = catalog.instantiate_node(&default_message_lanes, &context) else {
             panic!("the default message-lane policy must not silently degrade off AArch64");
         };

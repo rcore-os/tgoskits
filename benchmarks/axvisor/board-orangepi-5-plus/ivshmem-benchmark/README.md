@@ -19,9 +19,10 @@ AXVISOR_IVC_BENCH_RESULT=PASS cases=4 testTime=100 bytes=1232076800 chunks=400
 ## 缓存模式
 
 checked-in 的 [`guest-starry.toml`](./guest-starry.toml) 和
-[`guest-zephyr.toml`](./guest-zephyr.toml) 固定使用 `write-back`。canonical
-板卡用例不再通过环境变量或本地 shell 准备脚本选择缓存策略，也不在
-TGOSKits 执行机上运行 tgosimages 构建流程。
+[`guest-zephyr.toml`](./guest-zephyr.toml) 省略 `message_lanes` 与
+`bar2_cache`，使用默认的 message-lane Write-Back profile。canonical 板卡
+用例不再通过环境变量或本地 shell 准备脚本选择缓存策略，也不在 TGOSKits
+执行机上运行 tgosimages 构建流程。
 
 Starry 与 Zephyr 必须由同一次 tgosimages 构建产生。Starry 侧由
 [`Makefile`](../../../../apps/starry/ivshmem/Makefile#L15)
@@ -32,11 +33,12 @@ Starry 与 Zephyr 必须由同一次 tgosimages 构建产生。Starry 侧由
 或共享 descriptor fixture 混用。
 
 AxVisor 从
-[`IvshmemPciOptions`](../../../../virtualization/axvm/src/configured/devices/ivshmem_pci.rs#L130)
-解析该字段。同一 link 的两个 reservation 必须携带相同策略。write-back 下
-BAR2 经 host RAM、stage-2、Starry 内核及用户映射和 Zephyr 映射使用
-Normal Inner Shareable Write-Back，BAR0/BAR1 仍为 Device 语义。相关客户机
-映射分别由 [`axivc_ivshmem.rs`](../../../../os/StarryOS/kernel/src/pseudofs/dev/axivc_ivshmem.rs#L186)
+[`IvshmemPciOptions`](../../../../virtualization/axvm/src/configured/devices/ivshmem_pci.rs#L138)
+解析可选字段；省略时启用 message lanes 并选择 Write-Back。同一 link 的两个
+reservation 必须解析出相同策略。write-back 下 BAR2 经 host RAM、stage-2、
+Starry 内核及用户映射和 Zephyr 映射使用 Normal Inner Shareable Write-Back，
+BAR0/BAR1 仍为 Device 语义。相关客户机映射分别由
+[`axivc_ivshmem.rs`](../../../../os/StarryOS/kernel/src/pseudofs/dev/axivc_ivshmem.rs#L186)
 和 [`tgos_ivc_zephyr.c`](../../../../apps/zephyr/ivshmem/src/tgos_ivc_zephyr.c#L106)
 维护。
 
@@ -63,9 +65,9 @@ DMA alias 访问。仓库不会从任意板卡自动发现这些硬件前提，�
 拒绝非 AArch64 host、错误 profile 和错误 PCI 身份，不能证明管理员选择的
 设备、guest 与映射真的保持缓存一致。
 
-该原生 board fixture 使用 `max_peers = 3`、2 个 active peer 和
-`common_size = 0`，开启 `message_lanes` 与 payload descriptor。每个 owner
-有 2 条 remote lane；为容纳精确 10 MiB payload 和每条 lane 的 12 KiB
+该原生 board fixture 使用 `max_peers = 3`、2 个 active peer，并省略
+`common_size`（默认 0），默认启用 `message_lanes` 与 payload descriptor。每个
+owner 有 2 条 remote lane；为容纳精确 10 MiB payload 和每条 lane 的 12 KiB
 控制区，一个 owner output 为 `2 * (10 MiB + 12 KiB) = 0x01406000`。状态页
 加 3 个 output 向上取整后，BAR2 为 64 MiB，而不是临时 fixture 验证时的
 128 MiB。host PCI aperture 必须完整覆盖这个 64 MiB BAR2；BAR0/BAR1 也占用
