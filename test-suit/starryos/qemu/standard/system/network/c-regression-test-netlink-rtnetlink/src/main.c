@@ -7,10 +7,14 @@
 // We inline the netlink uapi structs because musl does not ship
 // <linux/netlink.h> / <linux/rtnetlink.h>.
 
+#define _GNU_SOURCE
 #include "test_framework.h"
 
 #include <fcntl.h>
 #include <poll.h>
+#include <sched.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -174,6 +178,47 @@ static void check_getroute_dump(int fd) {
     CHECK(saw_done, "RTM_GETROUTE dump ends with NLMSG_DONE");
 }
 
+static void check_kernel_sender(int fd, uid_t uid, gid_t gid) {
+    const int enabled = 1;
+    CHECK_RET(setsockopt(fd, SOL_SOCKET, SO_PASSCRED, &enabled, sizeof(enabled)),
+              0, "enable receive credentials on route netlink");
+
+    struct sockaddr_nl_inl sender = {0};
+    unsigned char buffer[4096];
+    union {
+        struct cmsghdr align;
+        unsigned char bytes[CMSG_SPACE(sizeof(struct ucred))];
+    } control = {0};
+    struct iovec iov = {.iov_base = buffer, .iov_len = sizeof(buffer)};
+    struct msghdr msg = {
+        .msg_name = &sender,
+        .msg_namelen = sizeof(sender),
+        .msg_iov = &iov,
+        .msg_iovlen = 1,
+        .msg_control = control.bytes,
+        .msg_controllen = sizeof(control.bytes),
+    };
+    const ssize_t count = recvmsg(fd, &msg, MSG_PEEK | MSG_DONTWAIT);
+    CHECK(count > 0, "peek at a route reply");
+    if (count <= 0) {
+        return;
+    }
+    CHECK(sender.nl_family == AF_NETLINK && sender.nl_pid == 0 && sender.nl_groups == 0,
+          "unicast response has the kernel sender address");
+    CHECK((msg.msg_flags & MSG_CTRUNC) == 0, "credentials fit the receive buffer");
+    const struct cmsghdr *header = CMSG_FIRSTHDR(&msg);
+    const int has_credentials = header && header->cmsg_level == SOL_SOCKET &&
+                                header->cmsg_type == SCM_CREDENTIALS &&
+                                header->cmsg_len == CMSG_LEN(sizeof(struct ucred));
+    CHECK(has_credentials, "route reply supplies SCM_CREDENTIALS");
+    if (has_credentials) {
+        struct ucred cred;
+        memcpy(&cred, CMSG_DATA(header), sizeof(cred));
+        CHECK(cred.pid == 0 && cred.uid == uid && cred.gid == gid,
+              "route reply carries kernel credentials");
+    }
+}
+
 int main(void) {
     TEST_START("netlink rtnetlink");
 
@@ -211,6 +256,36 @@ int main(void) {
 
     ssize_t sent = send(fd, &req, sizeof(req), 0);
     CHECK(sent == (ssize_t)sizeof(req), "send(RTM_GETLINK) drained by kernel");
+
+    check_kernel_sender(fd, 0, 0);
+    for (socklen_t length = 0; length <= sizeof(int); length++) {
+        unsigned char value[sizeof(int) + 1];
+        memset(value, 0xa5, sizeof(value));
+        socklen_t actual = length;
+        CHECK_RET(syscall(SYS_getsockopt, fd, SOL_SOCKET, SO_PASSCRED,
+                          value, &actual), 0, "SO_PASSCRED accepts a short output");
+        CHECK(actual == length, "SO_PASSCRED reports the copied length");
+        const int enabled = 1;
+        CHECK(memcmp(value, &enabled, length) == 0 && value[length] == 0xa5,
+              "SO_PASSCRED copies only the requested bytes");
+    }
+    fflush(NULL);
+    const pid_t child = fork();
+    CHECK(child >= 0, "fork credential namespace observer");
+    if (child == 0) {
+        __fail = 0;
+        CHECK_RET(syscall(SYS_unshare, CLONE_NEWUSER), 0,
+                  "enter an unmapped user namespace");
+        check_kernel_sender(fd, 65534, 65534);
+        fflush(NULL);
+        _exit(__fail ? 1 : 0);
+    }
+    if (child > 0) {
+        int status = 0;
+        CHECK_RET(waitpid(child, &status, 0), child, "reap namespace observer");
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+              "unmapped receiver sees overflow kernel credentials");
+    }
 
     char buf[4096];
     int saw_link = 0;

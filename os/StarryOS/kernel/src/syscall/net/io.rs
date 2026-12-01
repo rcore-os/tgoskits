@@ -264,7 +264,7 @@ fn recv_impl(
             // MSG_PEEK (do not consume the dump — getifaddrs/dnsmasq peek-then-
             // read to size their buffer), MSG_TRUNC (full datagram length),
             // MSG_DONTWAIT (non-blocking).
-            let (recv, truncated) = netlink.recv(
+            let received = netlink.recv(
                 &mut dst,
                 flags & MSG_PEEK != 0,
                 flags & MSG_TRUNC != 0,
@@ -272,12 +272,12 @@ fn recv_impl(
             )?;
             // Surface MSG_TRUNC in the returned `msg_flags` when the datagram
             // did not fit (Linux sets it; getifaddrs sizes its buffer from it).
-            *truncated_out = truncated;
+            *truncated_out = received.truncated;
             let name_len = if let Some(name) = name {
                 let mut len = name.capacity.read(current)?;
                 super::addr::write_netlink_addr(
                     current,
-                    &netlink.kernel_addr(),
+                    &received.source,
                     UserPtr::from(name.addr),
                     &mut len,
                 )?;
@@ -285,11 +285,27 @@ fn recv_impl(
             } else {
                 None
             };
-            if let Some(builder) = cmsg_builder.take() {
-                builder.finish();
+            let credentials = netlink.passcred().then(|| {
+                let namespaces = current.as_thread().proc_data.namespace_snapshot();
+                let user_ns = namespaces.user_ns.lock_irqsave();
+                ucred {
+                    pid: 0,
+                    uid: user_ns.project_kernel_uid(0).unwrap_or(65534),
+                    gid: user_ns.project_kernel_gid(0).unwrap_or(65534),
+                }
+            });
+            match (cmsg_builder.take(), credentials) {
+                (Some(mut builder), credentials) => {
+                    if let Some(credentials) = credentials {
+                        *control_truncated_out = !push_credentials(&mut builder, credentials)?;
+                    }
+                    builder.finish();
+                }
+                (None, Some(_)) => *control_truncated_out = true,
+                (None, None) => {}
             }
             return Ok(RecvOutcome {
-                received: recv as isize,
+                received: received.len as isize,
                 name_len,
             });
         }
@@ -383,25 +399,12 @@ fn recv_impl(
                         Ok(cmsg) => match *cmsg {
                             SocketCmsg::Credentials(credentials) => {
                                 let credentials = Socket::project_unix_credentials(&credentials);
-                                builder.push_sized(
-                                    SOL_SOCKET,
-                                    SCM_CREDENTIALS,
-                                    size_of::<ucred>(),
-                                    |data| {
-                                        let credentials = ucred {
-                                            pid: credentials.pid as _,
-                                            uid: credentials.uid,
-                                            gid: credentials.gid,
-                                        };
-                                        // SAFETY: `credentials` lives through the
-                                        // copy, and `ucred` is a plain C ABI record.
-                                        data.copy_from_slice(unsafe {
-                                            core::slice::from_raw_parts(
-                                                (&credentials as *const ucred).cast::<u8>(),
-                                                size_of::<ucred>(),
-                                            )
-                                        });
-                                        Ok(size_of::<ucred>())
+                                push_credentials(
+                                    &mut builder,
+                                    ucred {
+                                        pid: credentials.pid as _,
+                                        uid: credentials.uid,
+                                        gid: credentials.gid,
                                     },
                                 )?
                             }
@@ -444,6 +447,16 @@ fn recv_impl(
     Ok(RecvOutcome {
         received: recv as isize,
         name_len,
+    })
+}
+
+fn push_credentials(builder: &mut CMsgBuilder<'_, '_>, credentials: ucred) -> StarryResult<bool> {
+    builder.push_sized(SOL_SOCKET, SCM_CREDENTIALS, size_of::<ucred>(), |data| {
+        // SAFETY: ucred is an initialized C ABI record of three 32-bit integers.
+        data.copy_from_slice(unsafe {
+            core::slice::from_raw_parts((&credentials as *const ucred).cast(), size_of::<ucred>())
+        });
+        Ok(size_of::<ucred>())
     })
 }
 

@@ -452,18 +452,26 @@ pub fn sys_getsockopt(
 
     if let Ok(socket) = NetlinkSocket::from_fd(fd) {
         use linux_raw_sys::net::{
-            AF_NETLINK, SO_DOMAIN, SO_PROTOCOL, SO_REUSEADDR, SO_TYPE, SOL_SOCKET,
+            AF_NETLINK, SO_DOMAIN, SO_PASSCRED, SO_PROTOCOL, SO_REUSEADDR, SO_TYPE, SOL_SOCKET,
         };
 
         let value = match (level, optname) {
             (SOL_SOCKET, SO_REUSEADDR) => Some(i32::from(socket.reuse_address())),
+            (SOL_SOCKET, SO_PASSCRED) => Some(i32::from(socket.passcred())),
             (SOL_SOCKET, SO_TYPE) => Some(socket.socket_type() as i32),
             (SOL_SOCKET, SO_DOMAIN) => Some(AF_NETLINK as i32),
             (SOL_SOCKET, SO_PROTOCOL) => Some(socket.protocol() as i32),
             _ => None,
         };
         if let Some(value) = value {
-            write_fixed(current, optval, optlen_ptr, optlen, value)?;
+            if (optlen as i32) < 0 {
+                return Err(StarryError::InvalidInput);
+            }
+            let copied = (optlen as usize).min(size_of::<i32>());
+            if copied != 0 {
+                vm_write_slice(current, optval.as_ptr(), &value.to_ne_bytes()[..copied])?;
+            }
+            optlen_ptr.write(current, copied as socklen_t)?;
             return Ok(0);
         }
     }
