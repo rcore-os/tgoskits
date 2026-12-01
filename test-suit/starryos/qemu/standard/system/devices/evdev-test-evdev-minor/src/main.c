@@ -6,6 +6,7 @@
 #include <sys/ioctl.h>
 #include <sys/syscall.h>
 #include <stdint.h>
+#include <string.h>
 #include <sys/time.h>
 #include <poll.h>
 #include <time.h>
@@ -29,6 +30,101 @@ struct input_id {
 #define EVIOCGID _IOR('E', 0x02, struct input_id)
 #define EVIOCGRAB _IOW('E', 0x90, int)
 #define EVIOCREVOKE _IOW('E', 0x91, int)
+#define EVIOCSCLOCKID _IOW('E', 0xa0, int)
+
+static const char *timestamp_device = "/dev/input/event0";
+
+static int64_t clock_nanoseconds(int clock)
+{
+    struct timespec now = {0};
+    CHECK_RET(syscall(SYS_clock_gettime, clock, &now), 0,
+              "sample the clock used by the input client");
+    return (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
+}
+
+/* A ready marker lets the host inject one real F10 press through QMP. */
+static void check_event_timestamps(void)
+{
+    int clocks[4] = {CLOCK_REALTIME, CLOCK_MONOTONIC, CLOCK_BOOTTIME, CLOCK_MONOTONIC};
+    struct pollfd clients[4];
+    int64_t before[4];
+    unsigned observed = 0;
+    for (size_t i = 0; i < 4; ++i) {
+        clients[i].fd = open(timestamp_device, O_RDONLY | O_NONBLOCK);
+        clients[i].events = POLLIN;
+        clients[i].revents = 0;
+        CHECK(clients[i].fd >= 0, "open an independent input timestamp client");
+        if (clients[i].fd >= 0)
+            CHECK_RET(syscall(SYS_ioctl, clients[i].fd, EVIOCSCLOCKID, &clocks[i]), 0,
+                      "select an independent input timestamp domain");
+    }
+    int alias = dup(clients[3].fd);
+    CHECK(alias >= 0, "duplicate a timestamp client");
+    clocks[3] = CLOCK_REALTIME;
+    if (alias >= 0) {
+        CHECK_RET(syscall(SYS_ioctl, alias, EVIOCSCLOCKID, &clocks[3]), 0,
+                  "change the original client's clock through its duplicate");
+        close(alias);
+    }
+    int invalid = CLOCK_PROCESS_CPUTIME_ID;
+    CHECK_ERR(syscall(SYS_ioctl, clients[1].fd, EVIOCSCLOCKID, &invalid), EINVAL,
+              "an invalid clock preserves the selected event domain");
+    for (size_t i = 0; i < 4; ++i) before[i] = clock_nanoseconds(clocks[i]);
+    int64_t deadline = clock_nanoseconds(CLOCK_MONOTONIC) + 20000000000LL;
+    puts("EVDEV_CLOCK_READY");
+    fflush(stdout);
+    while (observed != 15) {
+        int64_t remaining = deadline - clock_nanoseconds(CLOCK_MONOTONIC);
+        if (remaining <= 0) break;
+        struct timespec timeout = {.tv_sec = remaining / 1000000000,
+                                   .tv_nsec = remaining % 1000000000};
+        int ready = syscall(SYS_ppoll, clients, 4, &timeout, NULL, 8);
+        CHECK(ready > 0, "the injected key reaches input clients before the deadline");
+        if (ready <= 0) break;
+        for (size_t i = 0; i < 4; ++i) {
+            if (!(clients[i].revents & POLLIN)) continue;
+            struct input_event events[16];
+            ssize_t bytes = syscall(SYS_read, clients[i].fd, events, sizeof(events));
+            CHECK(bytes > 0 && bytes % sizeof(events[0]) == 0,
+                  "read complete input_event records through the syscall ABI");
+            if (bytes <= 0) continue;
+            int64_t after = clock_nanoseconds(clocks[i]);
+            for (size_t j = 0; j < (size_t)bytes / sizeof(events[0]); ++j) {
+                if (events[j].type != 1 || events[j].code != 68 || events[j].value != 1)
+                    continue;
+                int64_t timestamp = (int64_t)events[j].time.tv_sec * 1000000000 +
+                                    events[j].time.tv_usec * 1000;
+                CHECK(timestamp >= before[i] - 1000 && timestamp <= after,
+                      "the actual key timestamp lies within its client's clock bounds");
+                observed |= 1U << i;
+            }
+        }
+    }
+    CHECK(observed == 15, "independent opens and dup all receive the real key event");
+    for (size_t i = 0; i < 4; ++i)
+        if (clients[i].fd >= 0) close(clients[i].fd);
+}
+
+/* Clock selection is private to one open description and shared by dup. */
+static void check_clock_selection(int fd)
+{
+    int alias = dup(fd);
+    CHECK(alias >= 0, "duplicate the input client for clock selection");
+    if (alias < 0) return;
+    const int clocks[] = {CLOCK_REALTIME, CLOCK_MONOTONIC, CLOCK_BOOTTIME};
+    for (size_t i = 0; i < sizeof(clocks) / sizeof(clocks[0]); ++i) {
+        CHECK_RET(syscall(SYS_ioctl, alias, EVIOCSCLOCKID, &clocks[i]), 0,
+                  "an evdev client accepts a supported timestamp clock");
+        CHECK_RET(syscall(SYS_ioctl, fd, EVIOCSCLOCKID, &clocks[i]), 0,
+                  "the same clock can be selected repeatedly through dup");
+    }
+    int invalid = CLOCK_PROCESS_CPUTIME_ID;
+    CHECK_ERR(syscall(SYS_ioctl, fd, EVIOCSCLOCKID, &invalid), EINVAL,
+              "unsupported event clocks are rejected");
+    CHECK_ERR(syscall(SYS_ioctl, fd, EVIOCSCLOCKID, NULL), EFAULT,
+              "clock selection checks the input pointer");
+    close(alias);
+}
 
 static void check_open_clients(int first)
 {
@@ -53,6 +149,10 @@ static void check_open_clients(int first)
               "only the owner can release a grab");
     CHECK_RET(syscall(SYS_ioctl, alias, EVIOCREVOKE, 0), 0,
               "revoke applies to the shared open description");
+
+    int clock = CLOCK_MONOTONIC;
+    CHECK_ERR(syscall(SYS_ioctl, alias, EVIOCSCLOCKID, &clock), ENODEV,
+              "revoked clients cannot change timestamp clocks");
 
     struct input_event event;
     struct input_id id;
@@ -86,8 +186,15 @@ static void check_open_clients(int first)
     close(alias);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    if (argc == 3 && strcmp(argv[1], "--clock-events-only") == 0) {
+        timestamp_device = argv[2];
+        TEST_START("evdev-clock-events");
+        check_event_timestamps();
+        TEST_DONE();
+    }
+
     TEST_START("evdev-minor");
 
     struct stat st;
@@ -108,6 +215,8 @@ int main(void)
     int fd = open("/dev/input/event0", O_RDONLY | O_NONBLOCK);
     CHECK(fd >= 0, "/dev/input/event0 可用 O_RDONLY|O_NONBLOCK 打开");
     if (fd >= 0) {
+        check_clock_selection(fd);
+        check_event_timestamps();
         check_open_clients(fd);
         close(fd);
     }
