@@ -21,7 +21,6 @@ pub(crate) fn register_char(id: DeviceId, driver: Arc<dyn DeviceDriver>) -> VfsR
 }
 
 pub(crate) trait BlockDeviceDriver: DeviceDriver {
-    #[cfg(any(feature = "ext4", feature = "fat"))]
     fn mount(
         self: Arc<Self>,
         source: Location,
@@ -48,7 +47,6 @@ fn insert_driver<T: ?Sized>(
     Ok(())
 }
 
-#[cfg(any(feature = "ext4", feature = "fat"))]
 pub(crate) fn lookup_block(id: DeviceId) -> VfsResult<Arc<dyn BlockDeviceDriver>> {
     DEVICES
         .block

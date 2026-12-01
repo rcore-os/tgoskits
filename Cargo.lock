@@ -1531,9 +1531,13 @@ dependencies = [
  "axfs-ramfs",
  "chrono",
  "log",
+ "lru 0.16.4",
+ "lzokay",
+ "miniz_oxide 0.9.1",
  "rsext4",
  "slab",
  "starry-fatfs",
+ "xz4rust",
 ]
 
 [[package]]
@@ -5225,6 +5229,15 @@ dependencies = [
  "cc",
  "libc",
  "pkg-config",
+]
+
+[[package]]
+name = "lzokay"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "953d350dc065718bb00b61ea2118274ffe2fdf6488f32f720422bcd1c9d6025f"
+dependencies = [
+ "zerocopy",
 ]
 
 [[package]]
@@ -10181,6 +10194,12 @@ checksum = "388c44dc09d76f1536602ead6d325eb532f5c122f17782bd57fb47baeeb767e2"
 dependencies = [
  "lzma-sys",
 ]
+
+[[package]]
+name = "xz4rust"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "606930b71bad6379f366994e4e6252a3462fa28bfc3695c33b07bef8f967d6d6"
 
 [[package]]
 name = "yansi"

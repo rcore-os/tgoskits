@@ -1396,9 +1396,8 @@ mod tests {
                 _domain: &Arc<VfsDomain>,
                 _device: Box<dyn FsBlockDevice>,
                 _region: BlockRegion,
-                _readonly: bool,
+                _access: crate::block_filesystem::BlockFilesystemAccess,
                 _cache: Arc<dyn CacheHost>,
-                _permissions: Option<ax_block::VolumePermissions>,
             ) -> VfsResult<Filesystem> {
                 Err(VfsError::OperationNotSupported)
             }

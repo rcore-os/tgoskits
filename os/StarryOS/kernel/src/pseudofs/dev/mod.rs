@@ -216,13 +216,13 @@ struct RootBlk;
 pub(crate) struct PhysicalBlock(pub ax_fs_ng::root::BlockDeviceNode);
 
 impl BlockDeviceDriver for PhysicalBlock {
-    #[cfg(any(feature = "ext4", feature = "fat"))]
     fn mount(
         self: Arc<Self>,
         _source: axfs_ng_vfs::Location,
         kind: ax_fs_ng::BlockFilesystemType,
         readonly: bool,
     ) -> VfsResult<Filesystem> {
+        let readonly = kind.mount_read_only(readonly)?;
         if !readonly && self.0.handle.device_info().read_only {
             return Err(VfsError::PermissionDenied);
         }

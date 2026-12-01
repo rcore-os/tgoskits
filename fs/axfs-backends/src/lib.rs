@@ -6,7 +6,8 @@
     feature = "fat",
     feature = "ext4",
     feature = "overlay",
-    feature = "memory"
+    feature = "memory",
+    feature = "squashfs"
 ))]
 extern crate alloc;
 #[cfg(test)]
@@ -28,3 +29,9 @@ pub mod overlay;
 
 #[cfg(feature = "memory")]
 pub mod memory;
+
+#[cfg(feature = "squashfs")]
+mod squashfs;
+
+#[cfg(feature = "squashfs")]
+pub use squashfs::register_squashfs;

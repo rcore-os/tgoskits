@@ -110,20 +110,21 @@ pub(super) fn register(
     for filesystem in PSEUDO_FILESYSTEMS {
         registry.register(filesystem)?;
     }
-    #[cfg(any(feature = "ext4", feature = "fat"))]
+    axfs_backends::register_squashfs()?;
     for filesystem in BLOCK_FILESYSTEMS {
         registry.register(filesystem)?;
     }
     Ok(())
 }
 
-#[cfg(any(feature = "ext4", feature = "fat"))]
 struct BlockMountType {
     kind: ax_fs_ng::BlockFilesystemType,
 }
 
-#[cfg(any(feature = "ext4", feature = "fat"))]
 static BLOCK_FILESYSTEMS: &[BlockMountType] = &[
+    BlockMountType {
+        kind: ax_fs_ng::BlockFilesystemType::new("squashfs"),
+    },
     #[cfg(feature = "ext4")]
     BlockMountType {
         kind: ax_fs_ng::BlockFilesystemType::new("ext4"),
@@ -134,7 +135,6 @@ static BLOCK_FILESYSTEMS: &[BlockMountType] = &[
     },
 ];
 
-#[cfg(any(feature = "ext4", feature = "fat"))]
 impl FilesystemType for BlockMountType {
     fn name(&self) -> &'static str {
         self.kind.name()
@@ -149,10 +149,8 @@ impl FilesystemType for BlockMountType {
     }
 }
 
-#[cfg(any(feature = "ext4", feature = "fat"))]
 struct BlockMount(ax_fs_ng::BlockFilesystemType);
 
-#[cfg(any(feature = "ext4", feature = "fat"))]
 impl MountConfigContext for BlockMount {
     fn configure(&mut self, _parameter: MountParameter<'_>) -> VfsResult<()> {
         Err(VfsError::InvalidInput)

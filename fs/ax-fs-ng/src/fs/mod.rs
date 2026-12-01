@@ -47,22 +47,26 @@ pub fn new_from_handle(
 ///
 /// A device backend must retain its own open reference so the source remains
 /// bound until the final filesystem I/O owner has released it.
-/// I/O and flush errors propagate through the filesystem's block-I/O boundary.
+/// `source_access` is the grant of the retained opened backend, independently
+/// of the requested mount protection. I/O and flush errors propagate through
+/// the filesystem's block-I/O boundary.
 #[cfg(all(feature = "native-block", feature = "vfs"))]
 pub fn new_from_file(
     backend: crate::file::FileBackend,
     kind: BlockFilesystemType,
+    source_access: ax_block::VolumeAccess,
     read_only: bool,
 ) -> VfsResult<Filesystem> {
-    let device = crate::block::file_image::FileImageDevice::new(backend, read_only)?;
+    let access =
+        crate::block_filesystem::BlockFilesystemAccess::file(kind, read_only, source_access)?;
+    let device = crate::block::file_image::FileImageDevice::new(backend, access.is_read_only())?;
     let region = BlockRegion::from_num_blocks(device.num_blocks());
     block_backend(kind)?.mount(
         crate::filesystem_domain(),
         Box::new(device),
         region,
-        read_only,
+        access,
         crate::block_filesystem::page_cache_host(),
-        None,
     )
 }
 
@@ -85,6 +89,7 @@ pub(crate) fn new_from_handle_with_kind_readonly(
     let region = descriptor.region();
     dev.validate_volume_descriptor(descriptor)
         .map_err(block_error_to_vfs_error)?;
+    let readonly = kind.mount_read_only(readonly)?;
     let device = Arc::downgrade(&dev);
     let mounted = {
         let mut registry = NATIVE_FILESYSTEMS.lock();
@@ -119,15 +124,18 @@ pub(crate) fn new_from_handle_with_kind_readonly(
     let lease = dev
         .open_volume(descriptor, preparation_access)
         .map_err(block_error_to_vfs_error)?;
-    let permissions = lease.permissions();
+    let access = crate::block_filesystem::BlockFilesystemAccess::volume(
+        kind,
+        readonly,
+        lease.permissions(),
+    )?;
     let backend: Box<dyn FsBlockDevice> = Box::new(lease);
     let filesystem = block_backend(kind)?.mount(
         crate::filesystem_domain(),
         backend,
         region,
-        readonly,
+        access,
         crate::block_filesystem::page_cache_host(),
-        Some(permissions),
     )?;
     filesystem.set_readonly(readonly || filesystem.is_readonly());
     let mut registry = NATIVE_FILESYSTEMS.lock();

@@ -1,16 +1,11 @@
-#[cfg(any(feature = "ext4", feature = "fat"))]
 use alloc::sync::Arc;
 use core::{
     mem::offset_of,
     sync::atomic::{AtomicU32, Ordering},
 };
 
-#[cfg(any(feature = "ext4", feature = "fat"))]
-use ax_fs_ng::BlockFilesystemType;
-use ax_fs_ng::vfs::FileBackend;
-use axfs_ng_vfs::{DeviceId, NodeFlags, VfsError, VfsResult};
-#[cfg(any(feature = "ext4", feature = "fat"))]
-use axfs_ng_vfs::{Filesystem, Location, WeakFilesystem};
+use ax_fs_ng::{BlockFilesystemType, vfs::FileBackend};
+use axfs_ng_vfs::{DeviceId, Filesystem, Location, NodeFlags, VfsError, VfsResult, WeakFilesystem};
 use linux_raw_sys::{
     general::{O_ACCMODE, O_RDONLY},
     ioctl::{
@@ -47,7 +42,6 @@ pub struct LoopDevice {
     state: Mutex<LoopState>,
     // This sleeping lock serializes superblock creation, outside the binding
     // lock. A weak reference cannot keep a detached mount or its lease alive.
-    #[cfg(any(feature = "ext4", feature = "fat"))]
     filesystem: Mutex<Option<(BlockFilesystemType, WeakFilesystem)>>,
     ra: AtomicU32,
 }
@@ -88,7 +82,6 @@ impl LoopDevice {
             number,
             dev_id,
             state: Mutex::new(LoopState::default()),
-            #[cfg(any(feature = "ext4", feature = "fat"))]
             filesystem: Mutex::new(None),
             ra: AtomicU32::new(512),
         }
@@ -155,15 +148,20 @@ impl LoopDevice {
 }
 
 impl BlockDeviceDriver for LoopDevice {
-    #[cfg(any(feature = "ext4", feature = "fat"))]
     fn mount(
         self: Arc<Self>,
         source: Location,
         kind: BlockFilesystemType,
         readonly: bool,
     ) -> VfsResult<Filesystem> {
+        let readonly = kind.mount_read_only(readonly)?;
         let lease = crate::device::DeviceOpen::new(self.clone(), false)?;
-        if !readonly && self.is_read_only()? {
+        let source_access = if self.is_read_only()? {
+            ax_block::VolumeAccess::ReadOnly
+        } else {
+            ax_block::VolumeAccess::ReadWrite
+        };
+        if !readonly && source_access == ax_block::VolumeAccess::ReadOnly {
             return Err(VfsError::ReadOnlyFilesystem);
         }
         let mut mounted = self.filesystem.lock();
@@ -184,8 +182,9 @@ impl BlockDeviceDriver for LoopDevice {
             location: source,
             io: lease,
         };
-        let filesystem = ax_fs_ng::vfs::new_filesystem_from_file(backend, kind, readonly)?
-            .with_device(self.dev_id)?;
+        let filesystem =
+            ax_fs_ng::vfs::new_filesystem_from_file(backend, kind, source_access, readonly)?
+                .with_device(self.dev_id)?;
         *mounted = Some((kind, filesystem.downgrade()));
         Ok(filesystem)
     }

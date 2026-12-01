@@ -41,6 +41,15 @@ pub struct VolumePermissions {
 }
 
 impl VolumePermissions {
+    /// Returns the original grant, independently of temporary owner restrictions.
+    pub fn original_access(&self) -> VolumeAccess {
+        if self.writable {
+            VolumeAccess::ReadWrite
+        } else {
+            VolumeAccess::ReadOnly
+        }
+    }
+
     /// Revokes write access from every endpoint derived from this owner.
     /// The caller must finish exclusive recovery before publishing readers.
     pub fn restrict_read_only(&self) -> BlockResult<()> {
