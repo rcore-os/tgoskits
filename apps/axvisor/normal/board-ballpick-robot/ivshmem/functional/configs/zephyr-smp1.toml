@@ -23,13 +23,10 @@ disabled = []
 [[devices.virtual]]
 id = "ivc0"
 model = "ivshmem-pci"
-link_id = 9
+group_id = 9
 peer_id = 2
 max_peers = 3
-common_size = 0
 output_size = 0x18000
-message_lanes = true
-bar2_cache = "write-back"
 
 # Match the unified AKA shell's compiled PL011 virtual console.
 [[devices.virtual]]

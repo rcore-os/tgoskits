@@ -53,13 +53,10 @@ memory_regions = [
 [[devices.virtual]]
 id = "ivshmem0"
 model = "ivshmem-pci"
-link_id = 8
+group_id = 8
 peer_id = {peer_id}
 max_peers = {MAX_PEERS}
-common_size = 0
 output_size = {IVSHMEM_OUTPUT_SIZE:#x}
-message_lanes = true
-bar2_cache = "write-back"
 """
 
 

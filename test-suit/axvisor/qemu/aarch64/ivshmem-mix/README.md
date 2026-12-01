@@ -13,7 +13,7 @@ ivshmem link 向另外三个 peer 发布 DATA、接收 DATA、返回 ACK 并收�
 
 ### 1.1 客户机拓扑
 
-四个客户机共享同一个 `link_id = 9`，并通过固定 `peer_id` 确定测试角色。每个客户机
+四个客户机共享同一个 `group_id = 9`，并通过固定 `peer_id` 确定测试角色。每个客户机
 都有三个远端 lane，因此各端预期接收三条 DATA 和三条 ACK。
 
 | VM | Peer | 客户机 | 源码与适配 |
@@ -23,9 +23,10 @@ ivshmem link 向另外三个 peer 发布 DATA、接收 DATA、返回 ACK 并收�
 | 3 | 2 | StarryOS | `client/pairwise.c` 与 `starry_axivc.c` |
 | 4 | 3 | Linux | `client/pairwise.c`、`liblinux_ivc.a` 与 `ivshmem.ko` |
 
-四个 `ivshmem-pci` 设备都设置 `max_peers = 4`、`common_size = 0`、
-`message_lanes = true` 和 `bar2_cache = "write-back"`。每个 owner output 为
-`0x18000`，按三个远端 lane 划分后，每个 lane 为 `0x8000` 字节。
+四个 `ivshmem-pci` 设备都设置 `max_peers = 4`，并省略 `common_size`、
+`message_lanes` 与 `bar2_cache`；默认 profile 将 common 区设为 0、启用 message
+lanes 并选择 Write-Back。每个 owner output 为 `0x18000`，按三个远端 lane
+划分后，每个 lane 为 `0x8000` 字节。
 
 ### 1.2 成功判定
 
@@ -182,10 +183,12 @@ Linux kernel/module 配对和 DTB 转换顺序一致。
 
 ### 5.1 配置同步
 
-四个 guest 配置必须保持相同的 `link_id`、`max_peers`、`common_size`、
-`output_size`、`message_lanes` 和 `bar2_cache`。Zephyr 编译期 PCI 地址、AxVisor
-运行时 ECAM/memory aperture 与 guest 配置之间不能各自维护不同数字；相关地址变更时
-应同时更新 overlay、运行时 DTB 检查和本文档。
+四个 guest 配置必须保持相同的 `group_id`、`max_peers` 和 `output_size`，并解析
+出相同的 common 区大小、message-lane 与 cache profile。当前配置省略
+`common_size`、`message_lanes` 和 `bar2_cache`，由默认值得到 0、lanes 和
+Write-Back。Zephyr 编译期 PCI 地址、AxVisor 运行时 ECAM/memory aperture 与
+guest 配置之间不能各自维护不同数字；相关地址变更时应同时更新 overlay、运行时
+DTB 检查和本文档。
 
 ### 5.2 已知边界
 

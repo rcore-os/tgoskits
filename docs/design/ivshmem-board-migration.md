@@ -126,9 +126,9 @@ Zephyr 在编译期链接自己的 DTS，而 AxVisor 在运行时生成最终 gu
 | 设备层的测试范围 | [`bar2_smoke --three-peer`](../../apps/linux/ivshmem/bar2_smoke/main.c#L31) 使用测试自己的 mailbox，检查 peer 0 定向通知 peer 1、peer 2 不串收，以及共享状态和 payload 可见性，见 [`three_peer_exchange()`](../../apps/linux/ivshmem/bar2_smoke/main.c#L480) | 属于目标路由与布局测试，没有调用 `ivc_*`，也没有运行 Message V1，不能记为三方公共 API 或 Message V1 通过 |
 | guest Message V1 与 ABI | [`IvshmemMessagePort`](../../virtualization/axivc/src/ivshmem/mod.rs#L264) 对应一条 per-peer lane；ArceOS 已实现 `ivc_list_peers()`、`ivc_open_peer()` 和多个 handle 并存 | `ivshmem-mesh` 负责 ArceOS 全互联；`ivshmem-mix` 负责四端适配器与公共入口组合。两者未运行时，源码实现和标准库测试不能替代系统运行证据 |
 
-下文用 A[B] 表示 A 侧面向 B 的会话。A 与 B 的双向通信构成一组双向会话，A[B] 与 B[A] 分别写各自 host 映射的 owner output，各有 TX ring，并各自记录来自对方的接收 credit。A[B] 与 A[C] 是独立会话。A 与 B 各自持有一个面向对方的 `IvshmemMessagePort` 实例，分别承载 A[B] 与 B[A]。`ivshmem-mesh` 把该规则扩展到 99 个 peer：每个 peer 都保留 99 个会话身份，全部 4851 个 pair 必须分别完成正向和反向收发。
+下文用 A[B] 表示 A 侧面向 B 的会话。A 与 B 的双向通信构成一组双向会话，A[B] 与 B[A] 分别写各自 host 映射的 owner output，各有 TX ring，并各自记录来自对方的接收 credit。A[B] 与 A[C] 是独立会话。A 与 B 各自持有一个面向对方的 `IvshmemMessagePort` 实例，分别承载 A[B] 与 B[A]。`ivshmem-mesh` 把该规则扩展到 99 个 peer：每个 peer 都保留 98 个远端会话身份，全部 4851 个 pair 必须分别完成正向和反向收发。
 
-主方案复用 Message V1，为每个有向 peer pair 分配独立 ring，并保留各自的 credit、incarnation 与设备 epoch 校验状态。仅提高 `max_peers`，或给一个共享 ring 增加 destination 字段，都不足以维持现有 SPSC 读进度、背压和会话失效语义。`ivshmem-mesh` 使用同一个 `max_peers=100`、`message_lanes=true` link，99 台客户机分别持有 99 个远端会话。无论分配多少 lane，host 映射仍保持 owner 写入，其他 peer 只读。
+主方案复用 Message V1，为每个有向 peer pair 分配独立 ring，并保留各自的 credit、incarnation 与设备 epoch 校验状态。仅提高 `max_peers`，或给一个共享 ring 增加 destination 字段，都不足以维持现有 SPSC 读进度、背压和会话失效语义。`ivshmem-mesh` 使用同一个 `max_peers = 99` link，默认启用 lane，99 台客户机分别持有 98 个远端会话。无论分配多少 lane，host 映射仍保持 owner 写入，其他 peer 只读。
 
 doorbell 的 BAR0 写入只携带 target 和 vector，不携带 source；source 由 host 按写入 attachment 注入。当前通知又合并到单个 Event Status 位，因此接收端不能靠 vector 判断来源。多 peer 实现必须允许一次通知对应多个就绪会话，由就绪状态或队列定位来源并扫描处理，且不能把通知合并误当成丢包或重复消息。
 
@@ -191,15 +191,15 @@ flowchart LR
 
 #### 3.4.3 host profile 与 PCI 能力
 
-多 peer 是 host 显式选择的 profile，不由 guest 请求隐式创建。`IvshmemPciOptions` 的 [`message_lanes`](../../virtualization/axvm/src/configured/devices/ivshmem_pci.rs#L149) 默认为 `false`；设为 `true` 且省略 `bar2_cache` 时，[`profile_from_options()`](../../virtualization/axvm/src/configured/devices/ivshmem_pci.rs#L184) 通过 [`LinkProfile::new_message_lanes()`](../../virtualization/axdevice/src/ivshmem/link.rs#L181) 选择 Normal Inner Shareable Write-Back。旧 raw/pair 继续通过 `LinkProfile::new()` 省略策略时使用历史 Normal-NC；显式 `bar2_cache = "non-cacheable"` 可让 lane profile 回到 NC，但只应在整条 link 的每个 peer 都明确选择 NC 时使用。显式 WB pair 继续使用同一严格 pair 能力门禁，不因 lane 默认变化而改动。
+Message V1 的 lane profile 是 `IvshmemPciOptions` 的当前默认选择，但 host 仍须配置 link 的 peer 数和共享区几何。省略 [`message_lanes`](../../virtualization/axvm/src/configured/devices/ivshmem_pci.rs#L157) 时默认为 `true`，[`profile_from_options()`](../../virtualization/axvm/src/configured/devices/ivshmem_pci.rs#L188) 通过 [`LinkProfile::new_message_lanes()`](../../virtualization/axdevice/src/ivshmem/link.rs#L181) 选择 lane profile；同时省略 `bar2_cache` 时使用该构造器的 Normal Inner Shareable Write-Back 默认。旧 native pair 和 raw legacy 必须显式写入 `message_lanes = false`，再通过 `LinkProfile::new()` 保持历史 Normal-NC 和旧 layout。`bar2_cache` 的显式 NC/WB override 保持原语义；显式 NC 只应在整条 link 的每个 peer 都一致选择时使用。
 
-同一 link 的所有 guest 必须声明完全相同的 `max_peers`、`output_size`、`common_size`、cache policy 和 `message_lanes`；第一次 reservation 固定 profile，后续任何字段不一致都会在启动时失败。message-lane profile 运行时最多接受 100 个配置 slot，每个 owner 最多有 99 个远端 lane；旧 raw 链路上限保持 15 个 peer 和 32 MiB BAR2。活跃 `ivshmem-mesh` 夹具配置 99 个 slot 并启动 99 台 ArceOS 客户机，每台与其余 98 台建立远端会话。
+同一 `group_id` 的所有 guest 必须解析出完全相同的 `max_peers`、`output_size`、`common_size`、cache policy 和 lane 选择；第一次 reservation 固定 profile，后续任何差异都会在启动时失败。当前 Message V1 配置可以省略 `message_lanes` 和 `bar2_cache`，由默认值得到 lanes 与 Write-Back。message-lane profile 运行时最多接受 100 个配置 slot，每个 owner 最多有 99 个远端 lane；旧 raw 链路上限保持 15 个 peer 和 32 MiB BAR2。活跃 `ivshmem-mesh` 夹具配置 99 个 slot 并启动 99 台 ArceOS 客户机，每台与其余 98 台建立远端会话。
 
 | profile | host 选择 | PCI feature bit 1 | 兼容目标 |
 | --- | --- | --- | --- |
-| 旧 native pair | 默认双 peer、`message_lanes=false`、现有 output geometry，省略 cache 时为 Normal-NC | 不发布 | 旧 `ivc_open()`、现有 Message V1 双端和已记录 benchmark 保持原语义 |
-| raw legacy | 最多 15 个 peer、BAR2 不超过 32 MiB，使用既有 raw output/mailbox 布局，`message_lanes=false` | 不发布 | 既有 `bar2_smoke --three-peer`、raw3 测试和旧设备语义继续可用 |
-| message lanes | `message_lanes=true`，3 至 100 个配置 slot、每个 owner 99 个远端、BAR2 不超过 256 MiB、无 common section；省略 cache 时默认 Normal-WB，显式 Normal-NC 仅在整条 link 有意选择时允许 | 发布 | `ivc_list_peers()`/`ivc_open_peer()` 由 `ivshmem-mesh` 验收；该夹具配置 99 个 slot、99 台 active ArceOS 客户机，每台连接其余 98 台，运行时 profile 上限仍为 100 个 slot；旧 3-active-peer smoke 和旧三端默认策略结果仅作为历史记录，不证明 99 台客户机同时在线 |
+| 旧 native pair | 显式 `message_lanes=false`、现有 output geometry，省略 cache 时为 Normal-NC | 不发布 | 旧 `ivc_open()`、现有 Message V1 双端和已记录 benchmark 保持原语义 |
+| raw legacy | 最多 15 个 peer、BAR2 不超过 32 MiB，使用既有 raw output/mailbox 布局，显式 `message_lanes=false` | 不发布 | 既有 `bar2_smoke --three-peer`、raw3 测试和旧设备语义继续可用 |
+| message lanes | 省略 `message_lanes` 时默认启用；3 至 100 个配置 slot、每个 owner 99 个远端、BAR2 不超过 256 MiB、无 common section；省略 cache 时默认 Normal-WB，显式 Normal-NC 仅在整条 link 有意选择时允许 | 发布 | `ivc_list_peers()`/`ivc_open_peer()` 由 `ivshmem-mesh` 验收；该夹具配置 99 个 slot、99 台 active ArceOS 客户机，每台连接其余 98 台，运行时 profile 上限仍为 100 个 slot；旧 3-active-peer smoke 和旧三端默认策略结果仅作为历史记录，不证明 99 台客户机同时在线 |
 
 write-back lane 依赖整条 link 的 parallel publication 假设：所有 owner output 经过同一套 CPU coherent host backing，host 与每个 managed guest 的映射都使用兼容的 Normal Inner Shareable Write-Back 属性，且共享 RAM 不存在 DMA 或 non-coherent alias。发送方以 Release 发布 ring cursor、descriptor seq 和 payload ACK，接收方以 Acquire 读取；不同 peer 可并行发布各自 owner output。该内存顺序不能修复缓存属性不一致、DMA 别名或不在同一 coherent domain 的 peer，因此仓库只检查 AArch64 host 和配置一致性，实际硬件前提由管理员负责。
 
@@ -223,7 +223,7 @@ AXIV PCI capability 的 feature bit 1 由 [`IVSHMEM_PCI_FEATURE_MESSAGE_LANES`](
 
 shared payload 入口已在四端落地：ArceOS 的 [`ivc_write_shared()`](../../apps/arceos/ivshmem-pci/src/ivc.rs#L1156) 与 [`ivc_read_shared()`](../../apps/arceos/ivshmem-pci/src/ivc.rs#L1252)，Zephyr 的 [`ivc_write_shared()`](../../apps/zephyr/ivshmem/src/ivc_zephyr.c#L128) 与 [`ivc_read_shared()`](../../apps/zephyr/ivshmem/src/ivc_zephyr.c#L143)，StarryOS 的 [`ivc_write_shared()`](../../apps/starry/ivshmem/src/starry_axivc.c#L307) 与 [`ivc_read_shared()`](../../apps/starry/ivshmem/src/starry_axivc.c#L384)，以及 Linux FFI 的 [`ivc_write_shared()`](../../apps/linux/ivshmem/message-peer/src/ffi.rs#L759) 与 [`ivc_read_shared()`](../../apps/linux/ivshmem/message-peer/src/ffi.rs#L804)。四端双向 shared payload 的当前端到端证据必须由 `ivshmem-mix` 产生；Zephyr 新 descriptor 的实体板数据见 4.10，但它不是四端组合证据。
 
-旧 [`ivc_open()`](../../apps/common/ivc/include/ivc.h#L49) 继续选择双 peer profile 的唯一对端。多 peer profile 调用该入口返回 `-EDESTADDRREQ`，迫使应用显式选择；这样旧应用在默认 pair 镜像上无需修改，新应用也不能因 locale 或启动顺序把“第一个可见 peer”误当固定对端。每个 handle 只绑定一条有向会话及其反向 ACK lane，同一 guest 可以同时持有 A[B] 和 A[C] 两个 handle，没有“切换当前 peer”的共享游标。
+旧 [`ivc_open()`](../../apps/common/ivc/include/ivc.h#L49) 继续选择双 peer profile 的唯一对端。多 peer profile 调用该入口返回 `-EDESTADDRREQ`，迫使应用显式选择；这样旧应用在显式 `message_lanes=false` 的 pair 镜像上无需修改，新应用也不能因 locale 或启动顺序把“第一个可见 peer”误当固定对端。每个 handle 只绑定一条有向会话及其反向 ACK lane，同一 guest 可以同时持有 A[B] 和 A[C] 两个 handle，没有“切换当前 peer”的共享游标。
 
 peer 清单表示 provisioned slot，不表示对端此刻在线。`ivc_open_peer()` 可以在目标 guest 启动前成功，实际 handshake 由 `ivc_send()` 或 `ivc_recv()` 的 timeout 覆盖；目标离线时返回 `-EAGAIN`，不能伪造空 record。关闭一个 handle 只使该 lane 的 session 失效，不能改变其他 handle 的 cursor、incarnation 或 ACK 状态。`ivshmem-mesh` 必须验证任一 handle 关闭后，其余 98 个会话仍保持独立。
 
@@ -317,7 +317,7 @@ cargo xtask axvisor test board \
 
 [`board-orangepi-5-plus-ivshmem-benchmark.toml`](../../benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/board-orangepi-5-plus-ivshmem-benchmark.toml#L1) 先等待 Zephyr 输出 producer 成功标记，再切到 StarryOS 等待完整的四档统计。该用例暂不进入 CI selector，因为它依赖的 tgosimages builder 和 artifact 变更尚未形成公开配套发布。
 
-该 fixture 保留 native geometry：`max_peers = 3`、2 个 active peer、`common_size = 0`、message lanes 和 `output_size = 0x01406000`。两份 checked-in guest 配置固定 `bar2_cache = "write-back"`，因此 canonical 板卡入口不使用环境变量选择缓存策略。Starry 使用已验证的 `0x4008_0000` entry/load 和 `0x5000_0000` ramdisk；Zephyr 二进制为 bootable ARM64 Image header，在 `CONFIG_ARM_MMU` 默认配置下 entry/load 均为 `0x4000_0000`，runtime DTB GPA 固定为 `0x4700_0000`。两端必须来自同一源码状态并通过 revision/protocol 成对校验。
+该 fixture 保留 native geometry：`max_peers = 3`、2 个 active peer、`common_size = 0`、message lanes 和 `output_size = 0x01406000`。两份 checked-in guest 配置省略 `message_lanes` 和 `bar2_cache`，由默认值启用 lanes 并选择 Write-Back；canonical 板卡入口不使用环境变量选择缓存策略。Starry 使用已验证的 `0x4008_0000` entry/load 和 `0x5000_0000` ramdisk；Zephyr 二进制为 bootable ARM64 Image header，在 `CONFIG_ARM_MMU` 默认配置下 entry/load 均为 `0x4000_0000`，runtime DTB GPA 固定为 `0x4700_0000`。两端必须来自同一源码状态并通过 revision/protocol 成对校验。
 
 ### 4.3 成功信号
 
@@ -501,7 +501,7 @@ Orange Pi 实体板卡的 Normal-NC A/B 另见 4.10。已记录的 `1213.16 MiB/
 
 迁移切换依赖 tgosimages 发布新产物，以及默认 board fixture 和外部 AKA 应用切到该接口。当前没有与新的 AKA source 配套发布的归档；公开 AKA `dual@f2554db` 仍使用旧接口，因此不能把本地补丁或未发布 SHA 当作稳定发行物。
 
-多 peer 切换保持 host opt-in：未设置 `message_lanes=true` 的旧 native pair 和 raw3 继续走原 profile，不因新 public symbol 自动发布 bit 1。回退新 message-lane 镜像时，同一 link 的所有 peer 必须一起恢复 `message_lanes=false` 和匹配的旧 output geometry，并换回同批 guest 产物；不能让部分 peer 使用 lane、另一部分仍按 raw output 解释同一 BAR2。
+Message V1 的 lane profile 现在是默认选择；旧 native pair 和 raw3 必须显式设置 `message_lanes=false`，才能继续走原 profile 且不发布 bit 1。回退新 message-lane 镜像时，同一 link 的所有 peer 必须一起恢复显式 `message_lanes=false` 和匹配的旧 output geometry，并换回同批 guest 产物；不能让部分 peer 使用 lane、另一部分仍按 raw output 解释同一 BAR2。
 
 缓存策略也按整条 link 迁移，而不是按单台 guest 或单个进程切换。lane 默认 WB 要求同一 link 的所有 peer 同时使用兼容的 AArch64 managed CPU-coherent 映射和同一批 revision 2 产物；需要 NC 时，必须在切换前让每个 peer 显式写入 `bar2_cache = "non-cacheable"`，并换用匹配的 revision 1 或支持 NC 的同批产物。运行中的 backing 不能原地降级，也不能把一个 WB peer 与一个 NC peer 留在同一 link；混合配置应在启动或首次 reservation 时失败，而不是继续使用部分映射。
 

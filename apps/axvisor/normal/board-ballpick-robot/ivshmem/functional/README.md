@@ -14,7 +14,7 @@
 | 2 | StarryOS | 1 | BusyBox `sh`，`root@starry-ivshmem:~#` | `/usr/bin/ivshmem-roundtrip` |
 | 3 | Zephyr | 2 | Zephyr shell，`zephyr:~$` | `ivshmem` |
 
-`configs/linux-smp1.toml`、`configs/starry-smp1.toml` 和 `configs/zephyr-smp1.toml` 都声明 `max_peers = 3`、`common_size = 0`、`output_size = 0x18000`、`message_lanes = true` 和 `bar2_cache = "write-back"`。`IvshmemPciOptions` 在首次 reservation 时固定这组 profile，后续 peer 只要出现字段差异就会拒绝启动。
+`configs/linux-smp1.toml`、`configs/starry-smp1.toml` 和 `configs/zephyr-smp1.toml` 都声明 `max_peers = 3` 和 `output_size = 0x18000`，并省略 `common_size`、`message_lanes` 与 `bar2_cache`；`common_size` 默认取 0，默认 profile 启用 message lanes 并选择 Write-Back。`IvshmemPciOptions` 在首次 reservation 时固定这组 profile，后续 peer 只要解析结果不同就会拒绝启动。
 
 ### 1.2 命令与 RTT
 
@@ -83,7 +83,7 @@ Zephyr `.bin` 是 bootable ARM64 Image header，首条指令为 32-bit branch，
 | [configs/starry-smp1.toml](configs/starry-smp1.toml) | VM2，peer 1，StarryOS kernel 与 initramfs |
 | [configs/zephyr-smp1.toml](configs/zephyr-smp1.toml) | VM3，peer 2，Zephyr BIN/DTB、UART6 直通和虚拟 PL011 |
 
-三个 guest 配置中的 `link_id`、`max_peers`、`common_size`、`output_size`、`message_lanes` 和 `bar2_cache` 必须保持一致。修改任一字段时，应同时替换整条 link 的三端产物，不能只迁移一台 guest。
+三个 guest 配置中的 `group_id`、`max_peers` 和 `output_size` 必须保持一致，并解析出相同的 common 区大小、message-lane 与 cache profile。当前配置省略 `common_size`、`message_lanes` 和 `bar2_cache`，由默认值得到 0、lanes 和 Write-Back。修改任一字段时，应同时替换整条 link 的三端产物，不能只迁移一台 guest。
 
 ## 3. 运行方法
 

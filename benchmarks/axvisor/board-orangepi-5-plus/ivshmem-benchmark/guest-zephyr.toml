@@ -22,10 +22,7 @@ disabled = []
 [[devices.virtual]]
 id = "ivshmem0"
 model = "ivshmem-pci"
-link_id = 6
+group_id = 6
 peer_id = 0
 max_peers = 3
-common_size = 0
 output_size = 0x01406000
-message_lanes = true
-bar2_cache = "write-back"
