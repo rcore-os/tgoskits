@@ -80,6 +80,12 @@ jobs:
     defaults:
       run:
         shell: bash
+    # Checkout's gc.auto=0 does not disable geometric maintenance. Apply this
+    # before its first fetch so a detached repack cannot race later history fetches.
+    env:
+      GIT_CONFIG_COUNT: "1"
+      GIT_CONFIG_KEY_0: maintenance.auto
+      GIT_CONFIG_VALUE_0: "false"
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -178,6 +184,25 @@ jobs:
               command -v "${arch}-linux-musl-cc"
             done
           fi
+
+      - name: Prepare incremental Git history
+        if: inputs.since_ref != '' && contains(matrix.command, 'SINCE_REF')
+        env:
+          SINCE_REF: ${{ inputs.since_ref }}
+        run: |
+          set -euo pipefail
+          head="$(git rev-parse HEAD)"
+          if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
+            # Fetch both tips with complete ancestry. Fetching only the base
+            # object leaves shallow boundaries that can hide the merge-base.
+            git fetch --no-tags --unshallow -- origin "$head" "$SINCE_REF"
+          elif ! git rev-parse --verify "${SINCE_REF}^{commit}" >/dev/null 2>&1; then
+            git fetch --no-tags -- origin "$SINCE_REF"
+          fi
+          base="$(git rev-parse --verify "${SINCE_REF}^{commit}")"
+          merge_base="$(git merge-base HEAD "$base")"
+          test "$(git rev-parse HEAD)" = "$head"
+          echo "Incremental history ready: base=$base merge_base=$merge_base head=$head"
 
       - name: Measure disk before cache restore
         if: runner.environment == 'github-hosted' && matrix.group == 'Starry'
