@@ -32,7 +32,8 @@ use crate::{
     },
     task::{
         Cred, PidNamespaceRef, PidNumber, PidView, Process, ProcessData, ROOT_PID_NS, TaskStat,
-        TgidNumber, TidNumber, UserTaskRef, WeakUserTaskRef, current_user_task, processes, tasks,
+        TgidNumber, Tid, TidNumber, UserTaskRef, WeakUserTaskRef, current_user_task,
+        processes, tasks,
     },
 };
 
@@ -1391,7 +1392,9 @@ impl SimpleDirOps for ThreadFdInfoDir {
         };
 
         Ok(SimpleFile::new_regular(fs, move || {
-            let pids: Vec<i32> = if identity.is_exited() {
+            // Linux pidfd_show_fdinfo reports the PID while PIDTYPE_PID is
+            // attached, including a zombie that has not been reaped yet.
+            let pids: Vec<i32> = if !identity.has_role::<Tid>() {
                 vec![-1]
             } else {
                 let observer_pid_ns = task.as_thread().active_pid_namespace();
