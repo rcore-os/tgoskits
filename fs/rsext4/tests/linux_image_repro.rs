@@ -373,6 +373,9 @@ fn run_command(mut command: Command, context: &str) -> Output {
     output
 }
 
+/// Longest a scripted debugfs run may take before the test fails instead of hanging.
+const DEBUGFS_TIMEOUT: Duration = Duration::from_secs(300);
+
 fn run_debugfs_script(image: &Path, script: &str, context: &str) {
     let mut child = Command::new("debugfs")
         .arg("-w")
@@ -383,21 +386,45 @@ fn run_debugfs_script(image: &Path, script: &str, context: &str) {
         .spawn()
         .unwrap_or_else(|err| panic!("failed to spawn debugfs for {context}: {err}"));
 
-    {
-        let mut stdin = child.stdin.take().expect("debugfs stdin");
-        stdin
-            .write_all(script.as_bytes())
-            .unwrap_or_else(|err| panic!("failed to write debugfs script for {context}: {err}"));
-    }
-
-    let output = child
-        .wait_with_output()
-        .unwrap_or_else(|err| panic!("failed to wait for debugfs {context}: {err}"));
+    // Feed stdin from its own thread while another thread drains stdout and stderr. Writing the
+    // whole script first would block once debugfs filled its stdout pipe, and neither process
+    // would ever move again. The write result is checked after the exit status: a debugfs that
+    // fails closes the pipe, so its status and output are reported first, and a write error
+    // with a successful exit still fails the test.
+    let mut stdin = child.stdin.take().expect("debugfs stdin");
+    let script_bytes = script.as_bytes().to_vec();
+    let writer = std::thread::spawn(move || stdin.write_all(&script_bytes));
+    let pid = child.id();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        let _ = sender.send(child.wait_with_output());
+    });
+    let output = match receiver.recv_timeout(DEBUGFS_TIMEOUT) {
+        Ok(result) => {
+            result.unwrap_or_else(|err| panic!("failed to wait for debugfs {context}: {err}"))
+        }
+        Err(_) => {
+            let _ = Command::new("kill")
+                .args(["-KILL", &pid.to_string()])
+                .status();
+            let _ = waiter.join();
+            let _ = writer.join();
+            panic!(
+                "debugfs {context} did not finish within {} seconds",
+                DEBUGFS_TIMEOUT.as_secs()
+            );
+        }
+    };
+    waiter.join().expect("debugfs waiter thread");
+    let written = writer.join().expect("debugfs writer thread");
     assert!(
         output.status.success(),
         "debugfs {context} failed\n{}",
         command_text(&output)
     );
+    if let Err(err) = written {
+        panic!("failed to write debugfs script for {context}: {err}");
+    }
 }
 
 fn debugfs_query(image: &Path, request: &str) -> String {
