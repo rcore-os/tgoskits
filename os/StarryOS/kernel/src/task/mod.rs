@@ -28,6 +28,7 @@ mod signal;
 mod signal_publication;
 mod stat;
 mod thread;
+mod thread_scheduling;
 mod timer;
 #[cfg(target_arch = "loongarch64")]
 mod unaligned;

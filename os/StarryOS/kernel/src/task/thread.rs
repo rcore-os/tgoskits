@@ -21,10 +21,11 @@ use super::{
     interruption::{InterruptSnapshot, InterruptState},
     ops,
     scheduler_identity::SchedulerIdentity,
+    thread_scheduling::ThreadSchedulingState,
     user_memory_access::{UserMemoryAccessDepth, UserMemoryAccessGuard},
     wait_on_pollset,
 };
-use crate::sync::{Mutex, PreemptIrqSaveGuard, RawSpinLock};
+use crate::sync::{Mutex, MutexGuard, PreemptIrqSaveGuard, RawSpinLock};
 
 const KRETPROBE_STACK_CAPACITY: usize = 16;
 const SYSCALL_WORK_SECCOMP: u32 = 1 << 0;
@@ -340,6 +341,7 @@ pub struct Thread {
     wait: ThreadWaitState,
     signals: ThreadSignals,
     security: ThreadSecurity,
+    scheduling: Mutex<ThreadSchedulingState>,
     trace: ThreadTrace,
     /// Per-task software perf bindings. Inherited tasks own slice-local state.
     pub(crate) perf_sw_counters: Arc<crate::perf::sw::SwTaskContext>,
@@ -445,6 +447,7 @@ impl Thread {
             work: ThreadWork::new(),
             wait: ThreadWaitState::new(),
             security: ThreadSecurity::new(parent_cred)?,
+            scheduling: Mutex::new(ThreadSchedulingState::default()),
             trace: ThreadTrace::new(),
             perf_sw_counters: super::allocation::try_arc(Default::default())?,
             perf_sw_last_cpu: AtomicU32::new(crate::perf::sw::CPU_UNSET),
@@ -453,6 +456,20 @@ impl Thread {
         };
         identity.bind_thread_pidfd(&process_identity, thread.exit_flag());
         Ok(thread)
+    }
+
+    /// Copies the caller's effective slack into this unpublished child's default.
+    pub(crate) fn with_inherited_timer_slack(mut self, nanoseconds: u64) -> Self {
+        self.scheduling = Mutex::new(ThreadSchedulingState::inherited(nanoseconds));
+        self
+    }
+
+    /// Serializes Linux policy commits, timer-slack writes, and clone snapshots.
+    ///
+    /// Acquire this sleepable task-context lock before runtime scheduling locks;
+    /// runtime callbacks must not acquire it in the reverse direction.
+    pub(crate) fn scheduling_state(&self) -> MutexGuard<'_, ThreadSchedulingState> {
+        self.scheduling.lock()
     }
 
     pub(super) const fn wait_state(&self) -> &ThreadWaitState {
