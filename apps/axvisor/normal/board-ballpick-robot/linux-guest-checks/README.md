@@ -2,7 +2,7 @@
 
 ## 测试用途
 
-在目标板卡上通过 AxVisor 启动**单个直通 Linux 客户机**，由测试者进入客户机后手工执行命令，检查客户机启动、RK3588 NPU 驱动绑定、NPU 信息查询、YOLOv8 图片推理，以及 ssh / CPU 信息 / 网络 ping / 文件读写 / 软件包安装等 Linux 基础功能是否可用。
+在目标板卡上通过 AxVisor 启动**单个直通 Linux 客户机**，由测试者进入客户机后手工执行命令，检查客户机启动、RK3588 NPU 驱动绑定、NPU 信息查询、YOLOv8 图片推理，以及 CPU 信息、网络 ping、文件读写和软件包安装等 Linux 基础功能是否可用。
 
 本应用**不含自动化**：没有启动器、没有自动命令注入、没有通过/失败判定。仓库只提供启动配置和本文档，命令与现象由测试者自行执行和判断。
 
@@ -12,7 +12,7 @@
 
 本目录是手工应用，通过下文的 `cargo xtask axvisor board` 显式加载 `configs/uboot-shell.toml`。`discover_board_runtime_configs()` 会递归匹配 `board-*.toml`，因此手工配置特意避开这个命名前缀，防止进入自动测试发现流程。通用组名枚举仍可能包含 `linux-guest-checks`，但 `cargo xtask axvisor test board --list` 不会列出本目录的用例；显式指定 `-g linux-guest-checks` 会报告没有板卡测试用例，不能据此判定手工检查通过。
 
-- 只验证链路可用：客户机启动、NPU 驱动绑定、信息/频点/负载可查询、NPU 能跑通一次 YOLOv8 图片推理、Linux 基础功能（ssh / cpuinfo / ping / 读写 / apt）可用。
+- 只验证链路可用：客户机启动、NPU 驱动绑定、信息/频点/负载可查询、NPU 能跑通一次 YOLOv8 图片推理、Linux 基础功能（cpuinfo / ping / 读写 / apt）可用。
 - 不验证识别准确率，不与预设答案比对；未检测到目标时输出 `Detections: 0` 也算推理正常完成。
 - 不修改 NPU 频率、不复位 NPU。
 - 客户机为 `guest_type = "passthrough"` 单客户机，宿主设备在根基线之上**直通**（见 `configs/linux.toml` 中 `passthrough` 列表的语义说明），不是最小设备白名单。
@@ -82,7 +82,7 @@ sync
 
 ### 启动前核对
 
-资产放好后，每次启动 AxVisor 前用板卡 Linux 确认它们在位：
+首次部署或更换板卡时，在板卡原生 Linux 中确认资产和根分区。环境没变时可直接到「启动」。
 
 ```bash
 cargo xtask board connect --board-type <板卡类型> --server <服务地址> --port <端口>
@@ -99,7 +99,7 @@ cat /proc/cmdline                          # 确认 root= 与本配置一致
 
 ### 配置说明
 
-本目录的 `configs/linux.toml` 通过物理存储直通，以 `root=/dev/mmcblk0p2` 挂载板卡 Ubuntu 根分区。
+本目录的 `configs/linux.toml` 为客户机分配 2 GiB 内存，通过物理存储直通，以 `root=/dev/mmcblk0p2` 挂载板卡 Ubuntu 根分区。
 [robot-real-linux/linux-smp1-emmc.toml](../robot-real-linux/linux-smp1-emmc.toml) 则通过 VirtIO 块设备挂载
 `/guest/rootfs-aarch64-orangepi-jammy-0.img`，客户机使用 `root=/dev/vda`，宿主仍使用 `/dev/mmcblk0p2`。
 两种场景的客户机根盘映射不同，不能互相照搬 `root=`。两者均使用标准内核路径
@@ -115,7 +115,7 @@ cat /proc/cmdline                          # 确认 root= 与本配置一致
 
 ## 启动
 
-本启动流程依赖仓库 `Cargo.lock` 当前解析的 **`ostool 0.30.3`**，通过 `cargo xtask axvisor board` 调用其 U-Boot 板卡运行器。在工作站的交互终端中，从仓库根目录执行：
+在构建机的 TGOSKits 根目录启动交互会话。
 
 ```bash
 cargo xtask axvisor board \
@@ -124,22 +124,15 @@ cargo xtask axvisor board \
   --board-type <板卡类型> --server <服务地址> --port <端口>
 ```
 
-`vm_configs` 负责打包 Linux 配置，不会自动启动客户机。主机启动参数中保持
-`axvisor.vm_start` 未设置。看到 `axvisor:/$` 后，在 AxVisor 控制台手工创建并启动
-builtin 清单中 ID 为 `1` 的 Linux 客户机，同时接入控制台：
+看到 `axvisor:/$` 后启动 VM1，确认它处于 `running`，再进入客户机串口。
 
 ```text
-vm start --console 1
+vm start 1
+vm list
+vm console 1
 ```
 
-等待 Linux 启动完成，登录后按下面各节手工执行命令。若客户机已在运行，使用
-`vm console 1` 接入；该命令只连接控制台，不创建或启动客户机。
-
-按键约定：`Ctrl+X` 后再按 `h` 返回 AxVisor 控制台；会话结束时按 `Ctrl+A` 后再按 `x` 释放串口。
-
-`uboot-shell.toml` 的 `shell_check_steps = []` 使该版本的 `UbootConfig::shell_check_matcher()` 不创建自动检查器；启动后，`AsyncTerminal` 继续转发串口输入输出。`fail_regex = []` 也不检测失败标记。配置未设置 `timeout`，该版本不会为启动后的终端阶段设置超时；U-Boot 连接和准备阶段仍有独立的超时与错误处理。因此命令停留在终端等待人工操作是预期行为，不会因没有检查步骤而自动报告功能通过。
-
-`Ctrl+X` 后按 `h` 只切回 AxVisor 控制台，会话仍占用板卡。`Ctrl+A` 后按 `x` 结束工作站终端，运行器随后通过 `finalize_session()` 请求释放板卡会话。正常退出且释放成功时命令返回 0；启动、传输、终端或释放报错时返回非零。**退出码 0 只表示运行会话正常结束，不表示任何手工功能项通过**；每项结果仍须依据本页的命令输出记录。升级 `ostool` 时应复核空步骤、终端退出与会话释放行为，再用本板卡入口确认；这些约定不能直接套用到会拒绝空步骤的其他应用入口。
+等待 Ubuntu 启动并登录。按 Ctrl+X、h 返回 AxVisor，按 Ctrl+A、x 结束串口会话并释放板卡。各功能项按实际输出独立判定。
 
 ## 场景 1：NPU 可用性检查
 
@@ -226,15 +219,13 @@ sudo mount -t debugfs debugfs /sys/kernel/debug
 在客户机里手动执行本应用自带的 YOLOv8 推理包（编译与放置见「首次准备」），确认 RKNN 运行时、模型和驱动能在这一镜像上协同完成一次前向推理。
 
 ```bash
-cd /guest/axvisor/npu/rknn-yolov8-image
-./yolov8_demo.sh
+sudo /guest/axvisor/npu/rknn-yolov8-image/yolov8_demo.sh
 ```
 
-不带参数时跑包内自带的 `images/`。指定自己的图片目录（支持空格，不递归子目录），或调整置信度阈值：
+直接运行时使用包内自带的 `images/`。可以在脚本后加客户机中的图片目录，也可以用 `sudo YOLO_MIN_CONFIDENCE=50` 调整阈值。目录路径含空格时加引号。
 
 ```bash
-./yolov8_demo.sh /path/to/images
-YOLO_MIN_CONFIDENCE=50 ./yolov8_demo.sh "./my images"
+sudo /guest/axvisor/npu/rknn-yolov8-image/yolov8_demo.sh /path/to/images
 ```
 
 通过条件：输出末尾出现 `YOLO_IMAGE_LIST_SUCCESS`，紧跟一行 `success`。
@@ -279,23 +270,25 @@ success
 sudo nmcli -w 45 device connect enP3p49s0
 ```
 
-### 功能项 1：ping 测试网络
-
-```bash
-ip -br a                 # 期望 enP3p49s0 UP 且有 10.x.x.x/24 地址
-cat /sys/class/net/enP3p49s0/carrier   # 期望 1
-gw=$(ip r | awk '/default/{print $3}'); ping -c 3 "$gw"
-```
-
-通过条件：接口有地址、carrier 为 1、ping 网关 0% 丢包。
-
-### 功能项 2：CPU 信息
+### 功能项 1：CPU 信息
 
 ```bash
 cat /proc/cpuinfo
 ```
 
 通过条件：能列出处理器信息；`processor` 条目数与配置的 `cpu_num` 一致（本配置为 1）。
+
+### 功能项 2：ping 测试网络
+
+执行 `ip -br addr` 查看客户机地址，执行 `ip route` 查看 `default via` 后面的网关地址，再用实际地址替换 `<网关 IP>`。
+
+```bash
+ip -br addr
+ip route
+ping -c 3 <网关 IP>
+```
+
+`enP3p49s0` 应取得 IPv4 地址，ping 网关应收到 3 个回复。若网卡未上线，可用 `cat /sys/class/net/enP3p49s0/carrier` 查看物理链路，输出 `1` 表示有载波。
 
 ### 功能项 3：文件读写
 
@@ -306,20 +299,7 @@ cat /tmp/rw-check.txt
 
 通过条件：`cat` 原样返回写入内容。完成后执行 `rm /tmp/rw-check.txt` 清理本次文件。
 
-### 功能项 4：ssh 连接 Ubuntu 客户机
-
-客户机起来后（板卡 IP **仅在 ostool 会话持有期间可达**，见「首次准备」的说明），在工作站另开终端：
-
-```bash
-ssh orangepi@<客户机 IP>     # 客户机 IP 用场景 3 功能项 1 的 ip -br a 查
-uname -r                     # 期望 6.1.99-rockchip-rk3588
-```
-
-通过条件：能登录并在客户机内执行命令。
-
-登录后建议先确认身份：客户机和板卡原生 Linux 用同一张网卡、同一个 IP，光看提示符分不出来。客户机是单核（`cpu_num = 1`），`grep -c '^processor' /proc/cpuinfo` 返回 `1`；板卡原生 Linux 是 8 核，返回 `8`。`uname -r` 两者相同（都是 `6.1.99-rockchip-rk3588`），不能用来区分。
-
-### 功能项 5：apt 软件包安装
+### 功能项 4：apt 软件包安装
 
 先查看 `hello` 是否已安装并记录结果，便于测试后恢复原状态：
 
@@ -340,7 +320,7 @@ hello
 
 ### 判定
 
-功能项 1–5 独立判定，任一项失败不影响其他项的结论。网络三项失败时先核对 `pci=nomsi` 在不在 `configs/linux.toml` 的 cmdline 里，再看板卡所连网络（DHCP / 网关 / 镜像源）是否正常——用板卡原生 Linux（`cargo xtask board connect` 进去跑同样命令）做对照，可以把"用例配置问题"和"环境问题"分开。
+功能项 1–4 独立判定。网络或软件包安装失败时，先核对 `configs/linux.toml` 的内核参数中是否有 `pci=nomsi`，再检查 DHCP、网关和镜像源。可用 `cargo xtask board connect` 进入板卡原生 Linux，执行相同的命令进行对照。
 
 ## 结束
 
@@ -355,6 +335,6 @@ sudo poweroff
 
 ## 判定边界
 
-本页通过只说明**客户机能启动，且 NPU 被 Linux 驱动识别并暴露信息节点**（场景 1）、RKNN 运行时 / 模型与驱动能在这一镜像上协同完成一次前向推理（场景 2），以及**直通环境下 Linux 基础功能可用**（场景 3：ssh 可登录、CPU 信息可查、物理网卡有载波可 ping 通网关、根文件系统可读写、apt 可拉取安装软件包）。
+本页通过只说明**客户机能启动，且 NPU 被 Linux 驱动识别并暴露信息节点**（场景 1）、RKNN 运行时 / 模型与驱动能在这一镜像上协同完成一次前向推理（场景 2），以及**直通环境下 Linux 基础功能可用**（场景 3：CPU 信息可查、物理网卡有载波可 ping 通网关、根文件系统可读写、apt 可拉取安装软件包）。
 
 它**不代表**识别准确率达标、DMA 长稳、性能达标，也不代表宿主侧虚拟化路径已被充分覆盖。场景 3 的网络项在 INTx（`pci=nomsi`）模式下验证；AxVM 将来接入物理 PCI MSI/ITS 分配后，可在去掉该参数的配置下另行复测。

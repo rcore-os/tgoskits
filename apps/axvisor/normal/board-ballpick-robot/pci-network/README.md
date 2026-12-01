@@ -74,109 +74,58 @@ vm list
 vm console 1
 ```
 
-等待 `root@ubuntu:~#`，以下网络操作都在这个 Linux 客户机内执行。
+等待 `#` 提示符，以下网络操作都在这个 Linux 客户机内执行。
 
 交互配置不设置终端总超时，空的 `shell_check_steps` 和 `fail_regex` 将输入与结果判定交给测试者。`Ctrl+X` 后按 `h` 返回 AxVisor；`Ctrl+A` 后按 `x` 释放板卡。外层命令返回 0 仅表示会话正常结束，不替代后续功能判定。
 
 ## 场景 1：物理网卡通信
 
-整个验证都在 Linux 客户机内完成，依次挂载伪文件系统、加载驱动、选择接线接口并 ping。
+整个验证都在 Linux 客户机内完成，依次加载驱动、选择接线接口并 ping。
 
-### 挂载伪文件系统
+如果 `/proc` 或 `/sys` 尚未挂载，先执行对应命令：
 
-PID 1 是交互 shell，需要手工挂载 proc 和 sysfs：
-
-```bash
-mkdir -p /proc /sys
-mount -t proc proc /proc 2>/dev/null || grep ' /proc proc ' /proc/mounts
-test -d /sys/class/net || mount -t sysfs sysfs /sys
+```sh
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
 ```
 
-### 加载 RTL8125 驱动
+### 确认驱动与接线
 
-先确认模块树与当前内核版本一致，再不依赖 udev、按 PCI ID 找出未绑定的 RTL8125，用内核 modalias 加载驱动：
+在客户机中列出 PCI 设备，选出厂商和设备编号为 `0x10ec`、`0x8125` 的条目。把下例的 `<PCI 地址>` 替换为实际地址。
 
-```bash
-uname -r
-ls -ld /lib/modules/$(uname -r)
-for p in /sys/bus/pci/devices/*; do
-  if [ "$(cat "$p/vendor" 2>/dev/null)" = 0x10ec ] &&
-     [ "$(cat "$p/device" 2>/dev/null)" = 0x8125 ] &&
-     [ ! -e "$p/driver" ]; then
-    modprobe "$(cat "$p/modalias")"
-    echo MODPROBE_EXIT=$?
-  fi
-done
+```sh
+ls /sys/bus/pci/devices
+d='/sys/bus/pci/devices/<PCI 地址>'
+cat "$d/vendor" "$d/device"
+ls -l "$d/driver"
 ```
 
-正常绑定的 PCI 设备具有 `driver` 链接。若模块加载返回非零，先检查模块版本和依赖；不要强制加载其他内核版本的模块。
+如果驱动尚未绑定，加载该设备的驱动，再查看绑定结果。
 
-### 选择已接线的 RTL8125 接口
-
-按 PCI vendor/device ID 找到 RTL8125 接口，再从中选择有载波的端口，不依赖接口编号恰好固定。
-
-```bash
-# 按真实 PCI ID 找出全部 RTL8125 接口，逐个拉起
-candidates=
-for p in /sys/class/net/*; do
-  d=$p/device
-  if [ "$(cat "$d/vendor" 2>/dev/null)" = 0x10ec ] &&
-     [ "$(cat "$d/device" 2>/dev/null)" = 0x8125 ]; then
-    candidate=$(basename "$p")
-    if ip link set "$candidate" up; then
-      candidates="$candidates $candidate"
-    fi
-  fi
-done
-
-# 最多等待10秒，选择第一个 carrier=1 的已接线接口
-n=
-for attempt in 1 2 3 4 5 6 7 8 9 10; do
-  for candidate in $candidates; do
-    if [ "$(cat /sys/class/net/$candidate/carrier 2>/dev/null)" = 1 ]; then
-      n=$candidate
-      break
-    fi
-  done
-  [ -z "$n" ] || break
-  sleep 1
-done
-echo NET_DEVICE=$n
+```sh
+modprobe "$(cat "$d/modalias")"
+ls -l "$d/driver"
 ```
 
-`NET_DEVICE` 必须非空。没有候选接口时检查 PCI 设备和驱动；有接口但 carrier 始终为0时检查接线。找到接口后才进行下一步。
+查看该设备对应的接口。将 `<接口名>` 替换为实际接口，启用后检查载波，选择输出为 `1` 的已接线接口。
+
+```sh
+ls "$d/net"
+n='<接口名>'
+ip link set "$n" up
+cat "/sys/class/net/$n/carrier"
+```
 
 ### 取得地址并 ping
 
-为选定的物理接口取得 IPv4 地址，再显式从该接口 ping 目标，避免流量经由其他网卡而产生错误的通过结论。
+接口尚未获得 IPv4 地址时，执行 `timeout 45 dhclient -1 "$n"`。然后显式从该接口 ping 局域网目标。
 
-```bash
-# 复核设备身份：vendor 0x10ec、device 0x8125，驱动已绑定
-d=/sys/class/net/$n/device
-cat "$d/vendor"
-cat "$d/device"
-readlink -f "$d"
-readlink -f "$d/driver"
-
-# 没有全局 IPv4 地址时向 DHCP 申请
-ip link set "$n" up
-if ! ip -4 -o addr show dev "$n" scope global | grep -q ' inet '; then
-  timeout 45 /sbin/dhclient -1 "$n"
-  echo DHCP_EXIT=$?
-fi
-
-ip -brief address
-ip route
-# ping 必须从选中的物理网口发出
-PING_TARGET='<reachable-lan-ip>'
-ping -n -I "$n" -c 5 -w 10 -W 2 "$PING_TARGET"
-echo PING_EXIT=$?
-sync
+```sh
+ip -4 addr show dev "$n"
+ping -I "$n" -c 5 -w 10 10.3.10.60
 ```
 
-预期 PCI ID 为 `10ec:8125`，驱动已绑定，接口具有 IPv4 地址。ping 必须从选中的接口发出，返回0、收到5个回复且丢包率为0%。
-
-更换目标时，手动执行修改 `PING_TARGET`，自动测例修改 [板卡配置](ping/board-ballpick-robot-linux.toml) 中的地址；构建机命令的 `--server` 和 `--port` 只用于连接板卡服务。
+预期接口有 IPv4 地址，ping 返回 0、5 发 5 收且丢包率为 0%。如需更换目标，手工调整 ping 地址，自动用例调整板卡配置中的地址。
 
 ## 判定
 

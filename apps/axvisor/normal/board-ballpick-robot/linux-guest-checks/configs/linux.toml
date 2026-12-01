@@ -28,7 +28,7 @@ cmdline = "root=/dev/mmcblk0p2 rw console=ttyS2,1500000 earlycon=uart8250,mmio32
 memory_regions = [
   [0xb000_0000, 0x1000_0000, 0x7, 2],
   [0xc000_0000, 0x3000_0000, 0x7, 2],
-  [0x2_4000_0000, 0x8000_0000, 0x7, 1],
+  [0x2_4000_0000, 0x4000_0000, 0x7, 1],
 ]
 
 [devices]

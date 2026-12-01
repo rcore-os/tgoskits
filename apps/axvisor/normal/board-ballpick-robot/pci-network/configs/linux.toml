@@ -14,7 +14,7 @@ kernel_path = "/guest/linux/orangepi-5-plus"
 dtb_load_addr = 0x2_4000_0000
 # Physical PCI MSI/ITS assignment is not wired into the AxVM host backend.
 # This case exercises the PCIe controller's physical INTx cascade instead.
-cmdline = 'root=/dev/vda rw console=ttyS2,1500000 earlycon=uart8250,mmio32,0xfeb50000 rootwait rootfstype=ext4 devtmpfs.mount=1 clk_ignore_unused pci=nomsi init=/bin/sh HOME=/root USER=root HOSTNAME=ubuntu -- -c "cd /root; export PS1=$USER@$HOSTNAME:~#; exec /bin/sh -i"'
+cmdline = "root=/dev/vda rw console=ttyS2,1500000 earlycon=uart8250,mmio32,0xfeb50000 rootwait rootfstype=ext4 devtmpfs.mount=1 clk_ignore_unused pci=nomsi init=/bin/sh"
 # MapIdentical allocates RAM owned by this VM and preserves physical DMA
 # addresses. Do not reuse old fixed MapReserved ranges from another host.
 memory_regions = [

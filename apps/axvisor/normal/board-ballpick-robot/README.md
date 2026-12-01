@@ -36,7 +36,7 @@
 
 ## 配置布局
 
-各应用的 `configs/` 集中保存客户机描述、客户机构建参数和手动启动配置。文件只调整位置，客户机资源和测试参数保持原样；已有的 `linux-guest-checks/configs/` 沿用原布局。
+各应用的 `configs/` 集中保存客户机描述、客户机构建参数和手动启动配置。客户机按现有镜像的启动方式运行。手工测试进入串口后，按各场景的说明补齐所需的挂载和联网操作。
 
 | 文件类型 | 位置 | 原因 |
 | --- | --- | --- |
@@ -71,7 +71,7 @@ cargo xtask axvisor app board -g normal -t board-ballpick-robot --list \
 
 各应用的 `vm_configs` 决定打包的客户机描述；`/guest` 绝对路径由板卡 AxVisor 宿主读取。Linux 和 StarryOS 常用的独立磁盘分别是 `rootfs-aarch64-orangepi-jammy-0.img` 和 `-1.img`。部署时先备份原文件，再配套替换内核、DTB 和 rootfs，执行 `sync` 后释放原生 Linux 会话。
 
-`linux-guest-checks` 使用 `/guest/axvisor/` 下的独立内核、initramfs 和推理包，并让 Linux 访问板卡原生根分区，资源准备以该文档为准。ArceOS 网络与 task-switch 客户机由本仓库构建；其余发布资源和工具由 tgosimages 提供。
+`linux-guest-checks` 使用 `/guest/linux/orangepi-5-plus`、板卡原生 Ubuntu 根分区和 `/guest/axvisor/npu/` 下的推理包。ArceOS 网络与 task-switch 客户机由本仓库构建。openEuler Embedded 使用官方内核和独立根盘，详见[镜像准备](kernel-types/README.md#openeuler-embedded-镜像)。其他发布资源和工具由 tgosimages 提供。
 
 ## 结果与会话
 
@@ -89,7 +89,7 @@ cargo xtask axvisor app board -g normal -t board-ballpick-robot --list \
 
 ### 板卡复核入口
 
-从仓库根目录使用仓库内的 StarryOS 交互配置启动宿主，直接指定配置路径和板卡连接参数。该配置启动 VM2，但不会注入客户机测试命令。
+从仓库根目录使用仓库内的 StarryOS 交互配置启动宿主，直接指定配置路径和板卡连接参数。该配置启动 VM1，测试命令由测试者手动输入。
 
 ```bash
 cargo xtask axvisor board \
@@ -98,29 +98,13 @@ cargo xtask axvisor board \
   --board-type <板卡类型> --server <服务地址> --port <端口>
 ```
 
-在宿主执行 `vm console 2`，等待真正的 `root@starry:~#` 后，在客户机执行以下功能检查。命令在独立 shell 中运行，失败时不打印通过标记。
+在 AxVisor Shell 中确认 VM1 正在运行并进入串口。
 
-```sh
-sh -eu <<'GUEST_CHECK'
-mkdir -p /proc /sys /tmp
-mount -t proc proc /proc 2>/dev/null || grep -q ' /proc proc ' /proc/mounts
-[ -d /sys/class/net ] || mount -t sysfs sysfs /sys
-uname -a
-grep '^processor' /proc/cpuinfo
-printf '%s\n' AXVISOR_RESET_RW > /tmp/axvisor-reset-rw
-test "$(cat /tmp/axvisor-reset-rw)" = AXVISOR_RESET_RW
-ping -n -c 5 -W 2 -w 15 10.3.10.60
-sync
-printf '\nVM_RESET_FUNCTIONAL_PASSED\n'
-GUEST_CHECK
+```text
+vm list
+vm console 1
 ```
 
-看到通过标记后，按 `Ctrl+X`、`h` 返回宿主，执行 `vm reset 2`、`vm console 2`，再等待客户机 shell 并重复检查，共复位三轮。`reset and started successfully` 只表示宿主完成了复位与启动请求，不能代替重启后的功能结果；示例 ping 地址应与当前网络中的可达测试目标一致。
+看到 StarryOS 的 `root@starry:~#` 提示符后，按 [StarryOS 功能](kernel-types/README.md#场景-1starryos-功能) 依次检查系统信息、文件读写和网络。
 
-冷启动 cyclictest 使用已有自动用例；其判定仍要求完整采样、用例成功标记和外层退出码，不放宽失败匹配或启动截止时间。
-
-```bash
-cargo xtask axvisor app board -g normal \
-  -t board-ballpick-robot/kernel-types/starry/cyclictest \
-  --board-type <板卡类型> --server <服务地址> --port <端口>
-```
+通过后按 Ctrl+X、h 返回宿主，执行 `vm reset 1`。确认 VM1 恢复为 `running` 后再次进入串口并重复三项检查，共复位三轮。

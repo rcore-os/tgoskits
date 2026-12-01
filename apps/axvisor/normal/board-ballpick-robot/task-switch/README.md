@@ -18,13 +18,7 @@
 
 ### 构建输入
 
-[configs/guest-build.toml](configs/guest-build.toml) 选择 `task-switch` 软件包、`bench-fifo-policy` 和单 CPU；[guest-builds.toml](guest-builds.toml) 让正式入口在宿主之前构建客户机。需要单独检查构建时执行：
-
-以下命令从 TGOSKits 仓库根目录执行，配置文件直接使用仓库内路径。
-
-```bash
-cargo xtask arceos build --config apps/axvisor/normal/board-ballpick-robot/task-switch/configs/guest-build.toml
-```
+[configs/guest-build.toml](configs/guest-build.toml) 选择 `task-switch` 软件包、`bench-fifo-policy` 和单 CPU。[guest-builds.toml](guest-builds.toml) 让正式入口在宿主之前自动构建客户机。
 
 [build-aarch64-unknown-none-softfloat.toml](build-aarch64-unknown-none-softfloat.toml) 包含 `host-fs` 和存储驱动，宿主仍依赖板卡启动配置中的根分区。客户机固定单 vCPU、MPIDR `0x400`，两个测量任务在同一物理核上切换。
 

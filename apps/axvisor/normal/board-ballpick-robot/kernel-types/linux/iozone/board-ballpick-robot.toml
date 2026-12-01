@@ -1,32 +1,22 @@
 board_type = "BallPick-Robot"
 timeout = 3600
 uboot_cmd = ["setenv bootargs root=/dev/mmcblk0p2 rw console=ttyS2,1500000 earlycon=uart8250,mmio32,0xfeb50000 rootwait rootfstype=ext4 axvisor.vm_start=1"]
-fail_regex = ["exited with a fault", "panicked at", "Kernel panic - not syncing", "Failed to initialize guest VM", "Failed to start VM", "(?m)^CASE_FAILED\\b", "(?m)^KERNEL_TYPES_SETUP_FAILED\\s*$"]
+fail_regex = ["exited with a fault", "panicked at", "Kernel panic - not syncing", "Failed to initialize guest VM", "Failed to start VM", "(?m)^CASE_FAILED\\b"]
 
 [[shell_check_steps]]
 shell_prefix = "axvisor:/$"
-shell_cmd = '''
-vm console 1
-'''
+shell_cmd = "vm list"
+success_regex = ['(?m)^1[ \t]+ubuntu[ \t]+running\b']
+timeout = 30
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 1"
+success_regex = ['Attached VM\[1\] console']
 timeout = 60
 
 [[shell_check_steps]]
-shell_prefix = "root@ubuntu:~#"
-shell_cmd = '''
-{
-mkdir -p /proc /sys /dev /tmp &&
-(mount -t proc proc /proc 2>/dev/null || grep -q ' /proc proc ' /proc/mounts) &&
-{ [ -d /sys/class/net ] || mount -t sysfs sysfs /sys; } &&
-ip link set lo up &&
-setup=KERNEL_TYPES_SETUP &&
-printf '\n%s_READY\n' "$setup" || printf '\n%s_FAILED\n' "$setup"
-}
-'''
-success_regex = ["(?m)^KERNEL_TYPES_SETUP_READY\\s*$"]
-timeout = 120
-
-[[shell_check_steps]]
-shell_prefix = "root@ubuntu:~#"
+shell_prefix = ":~#"
 shell_cmd = '''
 sh -s -- linux-iozone 512 <<'GUEST_CASE'
 #!/bin/sh
@@ -64,6 +54,8 @@ trap on_exit EXIT
 trap 'exit 130' INT
 trap 'exit 143' HUP TERM
 
+mountpoint /proc
+
 # Write to the guest ext4, never a tmpfs or the host block device.
 iozone_mib=${2:-512}
 case "$iozone_mib" in ''|*[!0-9]*) exit 2 ;; esac
@@ -85,3 +77,8 @@ GUEST_CASE
 '''
 success_regex = ["(?m)^CASE_PASSED case=linux-iozone results="]
 timeout = 2400
+
+[[shell_check_steps]]
+shell_cmd = "poweroff"
+success_regex = ['reboot: Power down']
+timeout = 45

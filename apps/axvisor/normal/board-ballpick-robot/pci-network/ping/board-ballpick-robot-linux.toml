@@ -12,12 +12,15 @@ shell_prefix = "axvisor:/$"
 shell_cmd = "vm console 1"
 
 [[shell_check_steps]]
-shell_prefix = "root@ubuntu:~#"
+shell_prefix = "job control turned off"
 shell_cmd = '''
+PS1='root@ubuntu:~# '
 uname -a
 release=$(uname -r)
 printf 'PCI_NET_KERNEL_RELEASE=%s expected=6.1.99-rockchip-rk3588\n' "$release"
-if [ "$release" = 6.1.99-rockchip-rk3588 ]; then
+if [ "$release" = 6.1.99-rockchip-rk3588 ] &&
+   { test -r /proc/self/mountinfo || mount -t proc proc /proc; } &&
+   { test -d /sys/class/net || mount -t sysfs sysfs /sys; }; then
     printf '\nAXVISOR_PCI_NET_KERNEL_OK\n'
 else
     printf '\nAXVISOR_PCI_NET_PING_FAILED\n'
@@ -30,9 +33,6 @@ shell_prefix = "root@ubuntu:~#"
 # Discover the assigned RTL8125 instead of relying on a fixed interface name.
 shell_cmd = '''
 m=AXVISOR_PCI_NET_PING
-mkdir -p /proc /sys
-mount -t proc proc /proc 2>/dev/null || grep -q ' /proc proc ' /proc/mounts
-test -d /sys/class/net || mount -t sysfs sysfs /sys
 # A PID 1 shell does not run udev; use the kernel's PCI modalias to load drivers.
 for p in /sys/bus/pci/devices/*; do
     if [ "$(cat "$p/vendor" 2>/dev/null)" = 0x10ec ] &&

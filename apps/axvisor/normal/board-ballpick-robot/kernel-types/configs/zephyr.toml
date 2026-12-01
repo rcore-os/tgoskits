@@ -1,5 +1,5 @@
 [base]
-id = 3
+id = 1
 name = "zephyr"
 guest_type = "virtualized"
 cpu_num = 1
