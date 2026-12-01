@@ -80,6 +80,12 @@ jobs:
     defaults:
       run:
         shell: bash
+    # Checkout's gc.auto=0 does not disable geometric maintenance. Apply this
+    # before its first fetch so a detached repack cannot race later history fetches.
+    env:
+      GIT_CONFIG_COUNT: "1"
+      GIT_CONFIG_KEY_0: maintenance.auto
+      GIT_CONFIG_VALUE_0: "false"
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
