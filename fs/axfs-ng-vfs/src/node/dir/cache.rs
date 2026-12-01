@@ -103,7 +103,13 @@ impl DirNode {
         }
     }
 
-    pub(super) fn remove_cache_after_mutation(&self, name: &str) -> Option<DirEntry> {
+    /// Invalidates a name after the backend commits a namespace mutation.
+    ///
+    /// Backends that mutate outside `DirMutOps` must call this while their
+    /// namespace is still serialized. No backend operation or destructor runs
+    /// under the cache lock. Drop the returned owner after releasing backend
+    /// locks; inode state must survive eviction independently of the cache.
+    pub fn remove_cache_after_mutation(&self, name: &str) -> Option<DirEntry> {
         let mut cache = self.cache.lock();
         cache.invalidate_missing();
         cache.entries.remove(name)
