@@ -214,24 +214,34 @@ fn read_volume_bytes(
     let mut scratch = Vec::new();
 
     while !buffer.is_empty() {
-        let count = if within == 0 && buffer.len() >= block_size {
-            let aligned = buffer.len() - buffer.len() % block_size;
-            backend.read_block(block, &mut buffer[..aligned])?;
-            block += (aligned / block_size) as u64;
-            aligned
-        } else {
-            if scratch.is_empty() {
-                scratch
-                    .try_reserve_exact(block_size)
-                    .map_err(|_| BlockError::NoMemory)?;
-                scratch.resize(block_size, 0);
-            }
-            backend.read_block(block, &mut scratch)?;
-            let count = (block_size - within).min(buffer.len());
-            buffer[..count].copy_from_slice(&scratch[within..within + count]);
-            within = 0;
-            block += 1;
-            count
+        let read: BlockResult<usize> = (|| {
+            let count = if within == 0 && buffer.len() >= block_size {
+                let aligned = buffer.len() - buffer.len() % block_size;
+                backend.read_block(block, &mut buffer[..aligned])?;
+                block += (aligned / block_size) as u64;
+                aligned
+            } else {
+                if scratch.is_empty() {
+                    scratch
+                        .try_reserve_exact(block_size)
+                        .map_err(|_| BlockError::NoMemory)?;
+                    scratch.resize(block_size, 0);
+                }
+                backend.read_block(block, &mut scratch)?;
+                let count = (block_size - within).min(buffer.len());
+                buffer[..count].copy_from_slice(&scratch[within..within + count]);
+                within = 0;
+                block += 1;
+                count
+            };
+            Ok(count)
+        })();
+        let count = match read {
+            Ok(count) => count,
+            // A failed operation may have touched kernel storage, but only
+            // previously completed operations are known to be deliverable.
+            Err(_) if buffer.len() < size => return Ok(size - buffer.len()),
+            Err(error) => return Err(error),
         };
         buffer = &mut buffer[count..];
     }
