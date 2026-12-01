@@ -412,20 +412,86 @@ static void test_namespace_and_mount_lifetime(int restore_nsfd)
         fail("restore parent cgroup namespace");
     }
 
+    int directory_fd = open(LIFETIME_GROUP, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int read_fd = open(LIFETIME_MOUNT "/cgroup.procs", O_RDONLY | O_CLOEXEC);
+    int write_fd = open(LIFETIME_MOUNT "/cgroup.procs", O_WRONLY | O_CLOEXEC);
+    struct stat old_mount;
+    struct stat old_directory;
+    if (directory_fd < 0 || read_fd < 0 || write_fd < 0 ||
+        stat(LIFETIME_MOUNT, &old_mount) != 0 || fstat(directory_fd, &old_directory) != 0) {
+        fail("retain the directory and control file descriptions");
+    }
+    require_true(rmdir(LIFETIME_GROUP) == 0,
+                 "empty cgroup removal succeeds while namespace and mount retain references");
+    struct stat current;
     errno = 0;
-    require_true(rmdir(LIFETIME_GROUP) == -1 && errno == EBUSY,
-                 "namespace fd and mount pin cgroup root");
+    require_true(stat(LIFETIME_GROUP, &current) == -1 && errno == ENOENT,
+                 "removed cgroup is absent from the hierarchy");
+    require_true(stat(LIFETIME_MOUNT, &current) == 0 && current.st_nlink == 0 &&
+                     current.st_dev == old_mount.st_dev && current.st_ino == old_mount.st_ino,
+                 "old mount retains the removed root identity with zero links");
+    require_true(fstat(directory_fd, &current) == 0 && current.st_nlink == 0 &&
+                     current.st_dev == old_directory.st_dev &&
+                     current.st_ino == old_directory.st_ino,
+                 "old directory descriptor retains its removed identity");
+    errno = 0;
+    require_true(stat(LIFETIME_MOUNT "/cgroup.procs", &current) == -1 && errno == ENOENT,
+                 "removed root does not expose new control file lookups");
+    char content[64];
+    errno = 0;
+    require_true(read(read_fd, content, sizeof(content)) == -1 && errno == ENODEV,
+                 "already opened removed control file rejects reads");
+    errno = 0;
+    require_true(write(write_fd, "0", 1) == -1 && errno == ENODEV,
+                 "already opened removed control file rejects migration");
+    errno = 0;
+    require_true(mkdir(LIFETIME_MOUNT "/new-child", 0755) == -1 && errno == ENOENT,
+                 "removed root rejects child creation");
+    struct {
+        unsigned long long flags, pidfd, child_tid, parent_tid, exit_signal;
+        unsigned long long stack, stack_size, tls, set_tid, set_tid_size, cgroup;
+    } clone_into = {
+        .flags = 1ULL << 33,
+        .exit_signal = SIGCHLD,
+        .cgroup = (unsigned long long)directory_fd,
+    };
+    errno = 0;
+    pid_t cloned = (pid_t)syscall(SYS_clone3, &clone_into, sizeof(clone_into));
+    int clone_errno = errno;
+    if (cloned == 0) {
+        _exit(99);
+    }
+    if (cloned > 0) {
+        waitpid(cloned, NULL, 0);
+    }
+    require_true(cloned == -1 && clone_errno == ENOENT,
+                 "removed directory descriptor rejects clone admission");
+    require_true(setns(lifetime_nsfd, CLONE_NEWCGROUP) == 0,
+                 "namespace descriptor keeps a usable historical view");
+    ensure_dir("/tmp/cgroup-ns-removed-root-retry");
+    errno = 0;
+    require_true(mount("none", "/tmp/cgroup-ns-removed-root-retry", "cgroup2", 0, NULL) == -1 &&
+                     errno == ENOENT,
+                 "removed namespace root cannot create a new mount");
+    require_true(setns(restore_nsfd, CLONE_NEWCGROUP) == 0,
+                 "restore the live namespace after inspecting its removed peer");
+    require_true(mkdir(LIFETIME_GROUP, 0755) == 0 && stat(LIFETIME_GROUP, &current) == 0 &&
+                     current.st_ino != old_directory.st_ino,
+                 "recreating the same name creates an independent live cgroup");
+    require_true(stat(LIFETIME_MOUNT, &current) == 0 && current.st_nlink == 0 &&
+                     current.st_ino == old_mount.st_ino,
+                 "same-name recreation does not revive the old mount root");
+    close(read_fd);
+    close(write_fd);
+    close(directory_fd);
     close(lifetime_nsfd);
-    errno = 0;
-    require_true(rmdir(LIFETIME_GROUP) == -1 && errno == EBUSY,
-                 "live mount keeps cgroup root pinned");
     if (umount2(LIFETIME_MOUNT, 0) != 0) {
-        fail("unmount lifetime cgroup2");
+        fail("unmount removed cgroup root");
     }
     if (rmdir(LIFETIME_GROUP) != 0) {
-        fail("remove released lifetime cgroup");
+        fail("remove the independently recreated cgroup");
     }
-    printf("PASS: final close and unmount release cgroup root\n");
+    printf("PASS: last references release the removed cgroup identity\n");
 }
 
 int main(int argc, char **argv)

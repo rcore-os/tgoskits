@@ -1,12 +1,12 @@
 use alloc::{string::ToString, sync::Arc, vec::Vec};
-use core::{any::Any, fmt, time::Duration};
+use core::{any::Any, time::Duration};
 
-use ax_cgroup::{CgroupError, CgroupNode, CgroupPin};
+use ax_cgroup::{CgroupError, CgroupNode};
 use axfs_ng_vfs::{
     CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
-    DirectoryCursor, FileNode, Filesystem, FilesystemMountLease, FilesystemOps, Location, Metadata,
-    MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType, Reference, RegularFileOps,
-    RenameOptions, VfsError, VfsResult, WeakDirEntry,
+    DirectoryCursor, FileNode, Filesystem, FilesystemOps, Location, Metadata, MetadataUpdate,
+    NodeFlags, NodeOps, NodePermission, NodeType, Reference, RegularFileOps, RenameOptions,
+    VfsError, VfsResult, WeakDirEntry,
     path::{DOT, DOTDOT},
 };
 use inherit_methods_macro::inherit_methods;
@@ -128,20 +128,25 @@ struct CgroupInode {
     inodes: Arc<CgroupInodes>,
     kind: Option<CgroupFileKind>,
     number: u64,
+    cgroup: Arc<CgroupNode>,
 }
 
 impl CgroupInode {
-    fn new(cgroup: &CgroupNode, kind: Option<CgroupFileKind>) -> Self {
+    fn new(cgroup: &Arc<CgroupNode>, kind: Option<CgroupFileKind>) -> Self {
         Self {
             inodes: CgroupInodes::get(cgroup),
             kind,
             number: cgroup.id() * 8 + kind.map_or(0, |kind| kind as u64 + 1),
+            cgroup: cgroup.clone(),
         }
     }
 
     fn metadata(&self, mut metadata: Metadata) -> Metadata {
         let attributes = *self.inodes.for_node(self.kind).lock_irqsave();
         metadata.inode = self.number;
+        if !self.cgroup.is_online() {
+            metadata.nlink = 0;
+        }
         metadata.mode = attributes.mode;
         metadata.uid = attributes.uid;
         metadata.gid = attributes.gid;
@@ -221,6 +226,15 @@ fn check_procs_write(cred: &crate::task::Cred, inodes: &CgroupInodes) -> crate::
     }
 }
 
+fn control_file_error(error: crate::StarryError) -> VfsError {
+    match error {
+        // Removal can win after the initial online snapshot. Existing kernfs
+        // control descriptions report ENODEV instead of path lookup's ENOENT.
+        crate::StarryError::Cgroup(CgroupError::NotFound) => VfsError::NoSuchDevice,
+        other => other.into(),
+    }
+}
+
 struct CgroupFile {
     cgroup: Arc<CgroupNode>,
     kind: CgroupFileKind,
@@ -230,6 +244,9 @@ struct CgroupFile {
 
 impl CgroupFile {
     fn read_content(&self) -> VfsResult<Vec<u8>> {
+        if !self.cgroup.is_online() {
+            return Err(VfsError::NoSuchDevice);
+        }
         Ok(match self.kind {
             CgroupFileKind::Controllers => crate::cgroup::controllers_text(&self.cgroup)
                 .as_bytes()
@@ -241,20 +258,27 @@ impl CgroupFile {
             CgroupFileKind::SubtreeControl => crate::cgroup::subtree_control_text(&self.cgroup)
                 .as_bytes()
                 .to_vec(),
-            CgroupFileKind::PidsMax => crate::cgroup::pids_max_text(&self.cgroup)?.into_bytes(),
-            CgroupFileKind::PidsCurrent => {
-                crate::cgroup::pids_current_text(&self.cgroup)?.into_bytes()
-            }
-            CgroupFileKind::PidsPeak => crate::cgroup::pids_peak_text(&self.cgroup)?.into_bytes(),
-            CgroupFileKind::PidsEvents => {
-                crate::cgroup::pids_events_text(&self.cgroup)?.into_bytes()
-            }
+            CgroupFileKind::PidsMax => crate::cgroup::pids_max_text(&self.cgroup)
+                .map_err(control_file_error)?
+                .into_bytes(),
+            CgroupFileKind::PidsCurrent => crate::cgroup::pids_current_text(&self.cgroup)
+                .map_err(control_file_error)?
+                .into_bytes(),
+            CgroupFileKind::PidsPeak => crate::cgroup::pids_peak_text(&self.cgroup)
+                .map_err(control_file_error)?
+                .into_bytes(),
+            CgroupFileKind::PidsEvents => crate::cgroup::pids_events_text(&self.cgroup)
+                .map_err(control_file_error)?
+                .into_bytes(),
         })
     }
 }
 
 impl DirectRwFsFileOps for CgroupFile {
     fn open(&self) -> VfsResult<Option<Self>> {
+        if !self.cgroup.is_online() {
+            return Err(VfsError::NoSuchDevice);
+        }
         if !matches!(self.kind, CgroupFileKind::Procs) {
             return Ok(None);
         }
@@ -279,7 +303,10 @@ impl DirectRwFsFileOps for CgroupFile {
     }
 
     fn write_at(&self, buf: &[u8], _offset: u64) -> VfsResult<usize> {
-        match self.kind {
+        if !self.cgroup.is_online() {
+            return Err(VfsError::NoSuchDevice);
+        }
+        let result = match self.kind {
             CgroupFileKind::Controllers => {
                 return Err(VfsError::PermissionDenied);
             }
@@ -291,16 +318,17 @@ impl DirectRwFsFileOps for CgroupFile {
                     self.cgroup.clone(),
                     buf,
                     |source, destination| authorize_migration(cred, source, destination),
-                )?
+                )
             }
             CgroupFileKind::SubtreeControl => {
-                crate::cgroup::write_subtree_control(&self.cgroup, buf)?
+                crate::cgroup::write_subtree_control(&self.cgroup, buf)
             }
-            CgroupFileKind::PidsMax => crate::cgroup::write_pids_max(&self.cgroup, buf)?,
+            CgroupFileKind::PidsMax => crate::cgroup::write_pids_max(&self.cgroup, buf),
             CgroupFileKind::PidsCurrent | CgroupFileKind::PidsPeak | CgroupFileKind::PidsEvents => {
                 return Err(VfsError::OperationNotPermitted);
             }
-        }
+        };
+        result.map_err(control_file_error)?;
         Ok(buf.len())
     }
 }
@@ -430,6 +458,9 @@ impl NodeOps for CgroupDir {
 
 impl DirNodeOps for CgroupDir {
     fn read_dir(&self, cursor: DirectoryCursor, sink: &mut dyn DirEntrySink) -> VfsResult<usize> {
+        if !self.cgroup.is_online() {
+            return Err(VfsError::NotFound);
+        }
         let mut names = Vec::new();
         names.push(DOT.to_string());
         names.push(DOTDOT.to_string());
@@ -465,6 +496,9 @@ impl DirNodeOps for CgroupDir {
     }
 
     fn lookup(&self, name: axfs_ng_vfs::path::ValidatedName<'_>) -> VfsResult<DirEntry> {
+        if !self.cgroup.is_online() {
+            return Err(VfsError::NotFound);
+        }
         let name = name.as_str();
         if let Some(kind) = CgroupFileKind::from_name(name) {
             return self.file_entry(kind);
@@ -551,30 +585,18 @@ fn cgroup_error_to_vfs_error(error: CgroupError) -> VfsError {
     }
 }
 
-/// Create a cgroup2 filesystem rooted at a stable namespace snapshot.
-pub(crate) fn new_cgroup2fs(pin: CgroupPin) -> Filesystem {
-    let root = pin.node();
-    SimpleFs::new_with_mount_lease(
+/// Creates a new cgroup2 mount from a retained, still-online namespace root.
+pub(crate) fn new_cgroup2fs(root: Arc<CgroupNode>) -> VfsResult<Filesystem> {
+    if !root.is_online() {
+        return Err(VfsError::NotFound);
+    }
+    Ok(SimpleFs::new_with(
         ax_fs_ng::filesystem_domain(),
         "cgroup2".into(),
         CGROUP2_SUPER_MAGIC,
-        Some(Arc::new(CgroupRootLease(pin))),
         move |fs| CgroupDir::new_maker(fs, root),
-    )
+    ))
 }
-
-struct CgroupRootLease(CgroupPin);
-
-impl fmt::Debug for CgroupRootLease {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_tuple("CgroupRootLease")
-            .field(&self.0.node().id())
-            .finish()
-    }
-}
-
-impl FilesystemMountLease for CgroupRootLease {}
 
 /// Return the cgroup node represented by an open cgroup2 directory.
 pub(crate) fn node_from_location(location: &Location) -> Option<Arc<CgroupNode>> {

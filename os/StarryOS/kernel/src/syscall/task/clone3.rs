@@ -119,10 +119,12 @@ pub fn sys_clone3(
             ResolveAtResult::File(location) => location,
             ResolveAtResult::Other(_) => return Err(StarryError::InvalidInput),
         };
-        Some(
-            crate::pseudofs::cgroup::node_from_location(&location)
-                .ok_or(StarryError::InvalidInput)?,
-        )
+        let cgroup = crate::pseudofs::cgroup::node_from_location(&location)
+            .ok_or(StarryError::InvalidInput)?;
+        if !cgroup.is_online() {
+            return Err(StarryError::NotFound);
+        }
+        Some(cgroup)
     } else {
         if clone3_args.cgroup != 0 {
             return Err(StarryError::InvalidInput);

@@ -6,13 +6,14 @@ use alloc::{
 };
 use core::{
     any::Any,
-    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use crate::{CgroupError, CgroupResult, ProcessId, pids::PidsState, sync::RawSpinLock};
 
 static NEXT_CGROUP_ID: AtomicU64 = AtomicU64::new(2);
 const NESTED_CHILDREN_LOCK_SUBCLASS: u32 = 1;
+const NESTED_MEMBERS_LOCK_SUBCLASS: u32 = 1;
 const PIDS_CONTROLLER: &[&str] = &["pids"];
 const NO_CONTROLLERS: &[&str] = &[];
 
@@ -24,16 +25,18 @@ pub struct CgroupNode {
     name: String,
     parent: Option<Weak<Self>>,
     children: RawSpinLock<BTreeMap<String, Arc<Self>>>,
-    members: RawSpinLock<BTreeSet<ProcessId>>,
+    members: RawSpinLock<NodeMembers>,
     pids: PidsState,
     pids_enabled_for_children: AtomicBool,
-    pins: AtomicUsize,
     attachment: RawSpinLock<Option<Attachment>>,
 }
 
-/// An ownership reference that prevents removal of a cgroup hierarchy node.
-pub struct CgroupPin {
-    node: Arc<CgroupNode>,
+enum NodeMembers {
+    Online(BTreeSet<ProcessId>),
+    Offline {
+        // Retain the historical ancestry after the tree releases this node.
+        _parent_owner: Arc<CgroupNode>,
+    },
 }
 
 impl CgroupNode {
@@ -43,10 +46,9 @@ impl CgroupNode {
             name: String::new(),
             parent: None,
             children: RawSpinLock::new(BTreeMap::new()),
-            members: RawSpinLock::new(BTreeSet::new()),
+            members: RawSpinLock::new(NodeMembers::Online(BTreeSet::new())),
             pids: PidsState::new(),
             pids_enabled_for_children: AtomicBool::new(false),
-            pins: AtomicUsize::new(0),
             attachment: RawSpinLock::new(None),
         })
     }
@@ -94,6 +96,9 @@ impl CgroupNode {
     /// Other controller updates remain unsupported until their domain behavior
     /// is implemented and independently validated.
     pub fn write_subtree_control(&self, data: &str) -> CgroupResult<()> {
+        if !self.is_online() {
+            return Err(CgroupError::NotFound);
+        }
         if data.trim() != "+pids" || !self.available_controllers().contains(&"pids") {
             return Err(CgroupError::InvalidInput);
         }
@@ -186,6 +191,10 @@ impl CgroupNode {
         }
 
         let mut children = self.children.lock_irqsave();
+        let members = self.members.lock_irqsave();
+        if !matches!(&*members, NodeMembers::Online(_)) {
+            return Err(CgroupError::NotFound);
+        }
         if children.contains_key(name) {
             return Err(CgroupError::AlreadyExists);
         }
@@ -194,10 +203,9 @@ impl CgroupNode {
             name: name.to_string(),
             parent: Some(Arc::downgrade(self)),
             children: RawSpinLock::new(BTreeMap::new()),
-            members: RawSpinLock::new(BTreeSet::new()),
+            members: RawSpinLock::new(NodeMembers::Online(BTreeSet::new())),
             pids: PidsState::new(),
             pids_enabled_for_children: AtomicBool::new(false),
-            pins: AtomicUsize::new(0),
             attachment: RawSpinLock::new(attachment),
         });
         children.insert(name.to_string(), Arc::clone(&child));
@@ -218,44 +226,127 @@ impl CgroupNode {
         self.children.lock_irqsave().keys().cloned().collect()
     }
 
-    /// Remove an empty, unpinned direct child.
+    /// Removes an empty child from the hierarchy while retaining old views.
+    ///
+    /// A namespace, mount, or descriptor owns the node's identity, not its
+    /// admission state. Child creation and membership publication serialize
+    /// with this transition before the parent link is released.
     pub fn remove_child(&self, name: &str) -> CgroupResult<()> {
         let mut children = self.children.lock_irqsave();
         let child = children.get(name).cloned().ok_or(CgroupError::NotFound)?;
-        // Parent and child nodes share the `children` lock class. Hierarchy
-        // removal always acquires the direct child's lock below its parent's.
-        if !child
+        let grandchildren = child
             .children
-            .lock_irqsave_nested(NESTED_CHILDREN_LOCK_SUBCLASS)
-            .is_empty()
-        {
+            .lock_irqsave_nested(NESTED_CHILDREN_LOCK_SUBCLASS);
+        if !grandchildren.is_empty() {
             return Err(CgroupError::DirectoryNotEmpty);
         }
-        if !child.members.lock_irqsave().is_empty() || child.pins.load(Ordering::Acquire) != 0 {
-            return Err(CgroupError::ResourceBusy);
+        let mut members = child.members.lock_irqsave();
+        match &*members {
+            NodeMembers::Online(active) if active.is_empty() => {}
+            NodeMembers::Online(_) => return Err(CgroupError::ResourceBusy),
+            NodeMembers::Offline { .. } => return Err(CgroupError::NotFound),
         }
-        children.remove(name);
+        let parent_owner = child.parent().expect("a linked cgroup retains its parent");
+        let removed = children.remove(name);
+        let retired_members = core::mem::replace(
+            &mut *members,
+            NodeMembers::Offline {
+                _parent_owner: parent_owner,
+            },
+        );
+        drop(members);
+        drop(grandchildren);
+        drop(children);
+        // Final references can destroy OS adaptation state; do so outside locks.
+        drop(retired_members);
+        drop(removed);
         Ok(())
     }
 
-    /// Return a sorted snapshot of member process IDs.
-    pub fn members(&self) -> Vec<ProcessId> {
-        self.members.lock_irqsave().iter().copied().collect()
+    /// Returns whether this identity can still accept members or children.
+    /// The result is a snapshot; mutating operations recheck under their locks.
+    pub fn is_online(&self) -> bool {
+        matches!(&*self.members.lock_irqsave(), NodeMembers::Online(_))
     }
 
-    pub(crate) fn add_member(&self, pid: ProcessId) -> bool {
-        self.members.lock_irqsave().insert(pid)
+    /// Returns a sorted snapshot of active process IDs.
+    pub fn members(&self) -> Vec<ProcessId> {
+        match &*self.members.lock_irqsave() {
+            NodeMembers::Online(active) => active.iter().copied().collect(),
+            NodeMembers::Offline { .. } => Vec::new(),
+        }
+    }
+
+    pub(crate) fn add_member(&self, pid: ProcessId) -> CgroupResult<()> {
+        let mut members = self.members.lock_irqsave();
+        let NodeMembers::Online(active) = &mut *members else {
+            return Err(CgroupError::NotFound);
+        };
+        if active.insert(pid) {
+            Ok(())
+        } else {
+            Err(CgroupError::ResourceBusy)
+        }
     }
 
     pub(crate) fn remove_member(&self, pid: ProcessId) -> bool {
-        self.members.lock_irqsave().remove(&pid)
+        match &mut *self.members.lock_irqsave() {
+            NodeMembers::Online(active) => active.remove(&pid),
+            NodeMembers::Offline { .. } => false,
+        }
     }
 
     pub(crate) fn has_member(&self, pid: ProcessId) -> bool {
-        self.members.lock_irqsave().contains(&pid)
+        match &*self.members.lock_irqsave() {
+            NodeMembers::Online(active) => active.contains(&pid),
+            NodeMembers::Offline { .. } => false,
+        }
+    }
+
+    pub(crate) fn move_member_to(&self, target: &Self, pid: ProcessId) -> CgroupResult<()> {
+        if core::ptr::eq(self, target) {
+            return self
+                .has_member(pid)
+                .then_some(())
+                .ok_or(CgroupError::NoSuchProcess);
+        }
+        if self.id == target.id {
+            return Err(CgroupError::InvalidInput);
+        }
+        let source_first = self.id < target.id;
+        let (first, second) = if source_first {
+            (self, target)
+        } else {
+            (target, self)
+        };
+        let mut first_members = first.members.lock_irqsave();
+        let mut second_members = second
+            .members
+            .lock_irqsave_nested(NESTED_MEMBERS_LOCK_SUBCLASS);
+        let (source, destination) = if source_first {
+            (&mut *first_members, &mut *second_members)
+        } else {
+            (&mut *second_members, &mut *first_members)
+        };
+        let (NodeMembers::Online(source), NodeMembers::Online(destination)) = (source, destination)
+        else {
+            return Err(CgroupError::NotFound);
+        };
+        if !source.contains(&pid) {
+            return Err(CgroupError::NoSuchProcess);
+        }
+        if destination.contains(&pid) {
+            return Err(CgroupError::ResourceBusy);
+        }
+        source.remove(&pid);
+        destination.insert(pid);
+        Ok(())
     }
 
     pub(crate) fn try_charge_pids(&self) -> CgroupResult<()> {
+        if !self.is_online() {
+            return Err(CgroupError::NotFound);
+        }
         self.pids.try_charge()
     }
 
@@ -271,32 +362,10 @@ impl CgroupNode {
         self.pids.record_max_event();
     }
 
-    /// Pin this node as a namespace or mounted hierarchy root.
-    pub fn pin(self: &Arc<Self>) -> CgroupPin {
-        self.pins.fetch_add(1, Ordering::AcqRel);
-        CgroupPin {
-            node: Arc::clone(self),
-        }
-    }
-
     fn require_pids_interface(&self) -> CgroupResult<()> {
-        self.has_pids_interface()
+        (self.is_online() && self.has_pids_interface())
             .then_some(())
             .ok_or(CgroupError::NotFound)
-    }
-}
-
-impl CgroupPin {
-    /// Clone the pinned node handle without creating another logical pin.
-    pub fn node(&self) -> Arc<CgroupNode> {
-        Arc::clone(&self.node)
-    }
-}
-
-impl Drop for CgroupPin {
-    fn drop(&mut self) {
-        let previous = self.node.pins.fetch_sub(1, Ordering::AcqRel);
-        debug_assert!(previous > 0, "cgroup pin count underflow");
     }
 }
 
@@ -361,18 +430,38 @@ mod tests {
     }
 
     #[test]
-    fn rejects_removal_while_node_is_pinned() {
+    fn namespace_retains_removed_identity_without_preserving_admission() {
         let root = CgroupNode::new_root();
-        let child = root.create_child("child").unwrap();
-        let incidental_reference = child.clone();
-        let pin = child.pin();
+        let parent = root.create_child("parent").unwrap();
+        let child = parent.create_child("child").unwrap();
+        let namespace = crate::CgroupNamespace::new(child.clone());
+        let retired = Arc::downgrade(&child);
+        let old_id = child.id();
+        parent.remove_child("child").unwrap();
+        root.remove_child("parent").unwrap();
         drop(child);
+        drop(parent);
 
-        assert_eq!(root.remove_child("child"), Err(CgroupError::ResourceBusy));
-
-        drop(pin);
-        assert_eq!(root.remove_child("child"), Ok(()));
-        assert_eq!(incidental_reference.name(), "child");
+        let historical = namespace.root();
+        assert!(!historical.is_online());
+        assert_eq!(relative_path(&historical, &root), "/../..");
+        assert!(matches!(
+            historical.create_child("late"),
+            Err(CgroupError::NotFound)
+        ));
+        let replacement = root
+            .create_child("parent")
+            .unwrap()
+            .create_child("child")
+            .unwrap();
+        assert_ne!(replacement.id(), old_id);
+        assert!(replacement.is_online());
+        drop(historical);
+        drop(namespace);
+        assert!(
+            retired.upgrade().is_none(),
+            "last owner releases the unlinked identity"
+        );
     }
 
     #[test]
