@@ -15,9 +15,10 @@ use ax_fs_ng::{
 };
 use axfs_ng_vfs::{
     CacheHost, DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, FileNode, Filesystem,
-    FilesystemId, FilesystemMountLease, FilesystemOps, Metadata, MetadataUpdate, NodeFlags,
-    NodeOps, NodeType, RawSpinLock, Reference, RegularFileOps, StatFs, SymlinkOps, VfsDomain,
-    VfsError, VfsResult, WeakDirEntry, XattrOps, XattrSetMode, path::ValidatedName,
+    FilesystemCapabilities, FilesystemId, FilesystemMountLease, FilesystemOps, Metadata,
+    MetadataUpdate, NodeFlags, NodeOps, NodeType, RawSpinLock, Reference, RegularFileOps, StatFs,
+    SymlinkOps, VfsDomain, VfsError, VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
+    path::ValidatedName,
 };
 
 use self::{
@@ -134,6 +135,11 @@ impl Drop for SquashFsMountLease {
 impl FilesystemOps for SquashFs {
     fn name(&self) -> &str {
         "squashfs"
+    }
+
+    fn capabilities(&self) -> FilesystemCapabilities {
+        // On-disk inode numbers identify the same data through every hard link.
+        FilesystemCapabilities::SHARED_INODE_CACHE
     }
 
     fn is_readonly(&self) -> bool {
