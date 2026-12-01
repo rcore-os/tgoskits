@@ -7,10 +7,8 @@ pub use entropy::{FsEntropyProvider, fill_entropy, has_entropy_provider, set_ent
 pub use memory::{
     FsPage, FsPageProvider, alloc_page, has_page_provider, install_page_provider, virt_to_phys,
 };
-#[cfg(feature = "ext4")]
-pub(crate) use task::has_runtime_ops;
 pub(crate) use task::{BlockNotification, BlockRuntimeOps, BlockThread, runtime_ops};
-#[cfg(any(feature = "ext4", feature = "vfs"))]
+#[cfg(feature = "vfs")]
 pub(crate) use time::monotonic_time;
 pub(crate) use time::wall_time;
 

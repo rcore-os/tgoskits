@@ -74,9 +74,13 @@ const SWITCH_TURN_MAIN: u8 = 0;
 #[cfg(feature = "bench-fifo-policy")]
 const SWITCH_TURN_PEER: u8 = 1;
 
-/// Number of measured task-switch rounds, kept at the original workload.
+/// Number of measured task-switch rounds for the selected workload.
 #[cfg(all(feature = "arceos", target_arch = "aarch64"))]
-const SWITCH_ROUNDS: u64 = 30;
+const SWITCH_ROUNDS: u64 = if cfg!(feature = "task-switch-latency") {
+    3
+} else {
+    30
+};
 
 /// Task switches measured in every round, kept at the original workload.
 #[cfg(all(feature = "arceos", target_arch = "aarch64"))]
@@ -115,7 +119,11 @@ fn spawn_switch_peer(
 #[cfg(all(feature = "arceos", target_arch = "aarch64"))]
 fn bench_spawn() {
     let warmup = 0;
-    let iter = 500_000;
+    let iter = if cfg!(feature = "task-switch-latency") {
+        100
+    } else {
+        500_000
+    };
 
     let mut b = Bencher::new("spawn");
     for _ in 0..warmup {
@@ -340,8 +348,15 @@ fn main() {
             round, SWITCHES_PER_ROUND
         );
 
+        #[cfg(feature = "task-switch-latency")]
+        let timer_irqs_before = ax_runtime::diagnostics::timer_irq_count();
         let (round_tsc, round_cpu_cycle, round_samples, round_min_cycles, round_max_cycles) =
             bench_switch(SWITCHES_PER_ROUND);
+        #[cfg(feature = "task-switch-latency")]
+        println!(
+            "TASK_SWITCH_TIMER_IRQS round={round} count={}",
+            ax_runtime::diagnostics::timer_irq_count() - timer_irqs_before
+        );
 
         let Some(round_avg_cycles) = convert::div_round(round_cpu_cycle, round_samples) else {
             println!("BENCHER_MEASUREMENT_FAILED reason=round-cycles round={round}");

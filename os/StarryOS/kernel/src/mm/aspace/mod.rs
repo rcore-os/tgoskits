@@ -833,21 +833,20 @@ impl AddrSpace {
         self.executable_file = Some(Arc::new(file));
     }
 
-    /// Ends file exclusion at last-user exit, separately from physical reclaim.
+    /// Ends VMA mount use and file exclusion independently of physical reclaim.
     /// Returned leases must be destroyed after releasing the MM metadata lock.
     fn take_file_accesses(
         &mut self,
     ) -> (
         Option<Arc<ax_fs_ng::file::ExecutableFile>>,
-        Vec<Arc<ax_fs_ng::file::WriteAccess>>,
+        Vec<backend::MappingFileUse>,
     ) {
-        let mut writers = Vec::new();
-        for entry in self.vma_root.iter_entries() {
-            if let Some(access) = entry.operation().take_write_access() {
-                writers.push(access);
-            }
-        }
-        (self.executable_file.take(), writers)
+        let leases = self
+            .vma_root
+            .iter_entries()
+            .filter_map(|entry| entry.operation().take_file_use())
+            .collect();
+        (self.executable_file.take(), leases)
     }
 
     /// Publishes the main executable's Linux `start_data`/`end_data` pair.

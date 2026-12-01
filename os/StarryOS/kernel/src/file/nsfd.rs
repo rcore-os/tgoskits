@@ -1,6 +1,6 @@
 use alloc::{borrow::Cow, sync::Arc};
 
-use ax_fs_ng::MountNamespace as FsMountNamespace;
+use axfs_ng_vfs::MountNamespace;
 use axpoll::{IoEvents, Pollable};
 use linux_raw_sys::general::{
     CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUSER,
@@ -10,10 +10,7 @@ use linux_raw_sys::general::{
 use super::FileLike;
 use crate::{
     StarryResult,
-    namespace::{
-        CgroupNamespace, IpcNamespace, MntNamespace as ProxyMntNamespace, NetNamespace,
-        UserNamespace, UtNamespace,
-    },
+    namespace::{CgroupNamespace, IpcNamespace, NetNamespace, UserNamespace, UtNamespace},
     sync::RawSpinLock,
 };
 
@@ -24,10 +21,7 @@ use crate::{
 pub enum NsFd {
     Uts(Arc<RawSpinLock<UtNamespace>>),
     Ipc(Arc<RawSpinLock<IpcNamespace>>),
-    Mnt {
-        ns: Arc<RawSpinLock<ProxyMntNamespace>>,
-        fs_ns: Arc<FsMountNamespace>,
-    },
+    Mnt(Arc<MountNamespace>),
     Pid(crate::namespace::PidNamespaceRef),
     Net(Arc<RawSpinLock<NetNamespace>>),
     User(Arc<RawSpinLock<UserNamespace>>),
@@ -35,12 +29,24 @@ pub enum NsFd {
 }
 
 impl NsFd {
+    pub(crate) fn inode(&self) -> u64 {
+        match self {
+            NsFd::Uts(ns) => ns.lock_irqsave().id,
+            NsFd::Ipc(ns) => ns.lock_irqsave().ns_id,
+            NsFd::Mnt(ns) => ns.id().get(),
+            NsFd::Pid(ns) => ns.id().get(),
+            NsFd::Net(ns) => ns.lock_irqsave().ns_id,
+            NsFd::User(ns) => ns.lock_irqsave().id,
+            NsFd::Cgroup(ns) => ns.lock_irqsave().id(),
+        }
+    }
+
     /// Return the `CLONE_NEW*` constant for this namespace.
     pub fn ns_type(&self) -> u32 {
         match self {
             NsFd::Uts(_) => CLONE_NEWUTS,
             NsFd::Ipc(_) => CLONE_NEWIPC,
-            NsFd::Mnt { .. } => CLONE_NEWNS,
+            NsFd::Mnt(_) => CLONE_NEWNS,
             NsFd::Pid(_) => CLONE_NEWPID,
             NsFd::Net(_) => CLONE_NEWNET,
             NsFd::User(_) => CLONE_NEWUSER,
@@ -58,7 +64,7 @@ impl FileLike for NsFd {
         match self {
             NsFd::Uts(_) => "anon_inode:[uts_ns]".into(),
             NsFd::Ipc(_) => "anon_inode:[ipc_ns]".into(),
-            NsFd::Mnt { .. } => "anon_inode:[mnt_ns]".into(),
+            NsFd::Mnt(_) => "anon_inode:[mnt_ns]".into(),
             NsFd::Pid(_) => "anon_inode:[pid_ns]".into(),
             NsFd::Net(_) => "anon_inode:[net_ns]".into(),
             NsFd::User(_) => "anon_inode:[user_ns]".into(),
@@ -67,17 +73,8 @@ impl FileLike for NsFd {
     }
 
     fn stat(&self) -> StarryResult<super::Kstat> {
-        let ino = match self {
-            NsFd::Uts(ns) => ns.lock_irqsave().id,
-            NsFd::Ipc(ns) => ns.lock_irqsave().ns_id,
-            NsFd::Mnt { ns, .. } => ns.lock_irqsave().id(),
-            NsFd::Pid(ns) => ns.id().get(),
-            NsFd::Net(ns) => ns.lock_irqsave().ns_id,
-            NsFd::User(ns) => ns.lock_irqsave().id,
-            NsFd::Cgroup(ns) => ns.lock_irqsave().id(),
-        };
         Ok(super::Kstat {
-            ino,
+            ino: self.inode(),
             mode: 0o100_444, // S_IFREG | 0444
             nlink: 1,
             blksize: 4096,

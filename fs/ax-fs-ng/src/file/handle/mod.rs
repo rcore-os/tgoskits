@@ -17,7 +17,7 @@ use super::{
 use crate::{fs_core::FsContext, os::sync::Mutex, vfs_error_to_io_error};
 
 mod backend;
-pub use backend::FileBackend;
+pub use backend::{FileBackend, OpenedFileIo};
 
 /// Provides `std::fs::File`-like interface.
 pub struct File {
@@ -29,6 +29,17 @@ pub struct File {
 }
 
 impl File {
+    /// Binds an opened driver's I/O while retaining the inode used for lookup,
+    /// permission checks and file metadata.
+    pub fn bind_opened_io(mut self, io: Arc<dyn OpenedFileIo>) -> Self {
+        self.position = (!io.flags().contains(NodeFlags::STREAM)).then(|| Mutex::new(0));
+        self.inner = FileBackend::Opened {
+            location: self.location().clone(),
+            io,
+        };
+        self
+    }
+
     /// Creates a low-level file without registering inode write access.
     ///
     /// Use [`OpenOptions`] for ordinary opens. Anonymous pseudo files such as
@@ -82,7 +93,8 @@ impl File {
     /// Checks that the file has the required `flags` and returns the backend.
     pub fn access(&self, flags: FileFlags) -> VfsResult<&FileBackend> {
         if self.flags().contains(flags) && !self.is_path() {
-            if self.inner.location().is_readonly()
+            if !self.location().node_type().is_device()
+                && self.inner.location().is_readonly()
                 && flags.intersects(FileFlags::WRITE | FileFlags::APPEND)
             {
                 return Err(VfsError::ReadOnlyFilesystem);
@@ -209,7 +221,9 @@ impl File {
             .map_err(vfs_error_to_io_error)?;
         if let Some(pos) = self.position.as_ref() {
             let mut pos = pos.lock();
-            if let Ok(f) = self.access(FileFlags::APPEND) {
+            if !self.location().node_type().is_device()
+                && let Ok(f) = self.access(FileFlags::APPEND)
+            {
                 let (written, new_size) = f.append(src).map_err(vfs_error_to_io_error)?;
                 if written != 0 {
                     *pos = new_size;
@@ -279,23 +293,14 @@ impl Seek for &File {
 
 impl Pollable for File {
     fn poll(&self) -> IoEvents {
-        self.inner.location().poll()
+        IoEvents::IN | IoEvents::OUT
     }
 
     unsafe fn register_shared(
         &self,
-        sink: &mut dyn axpoll::SharedRegistrationSink,
-        events: IoEvents,
+        _sink: &mut dyn axpoll::SharedRegistrationSink,
+        _events: IoEvents,
     ) {
-        unsafe { self.inner.location().register_shared(sink, events) }
-    }
-
-    unsafe fn register_exclusive(
-        &self,
-        sink: &mut dyn axpoll::ExclusiveRegistrationSink,
-        events: IoEvents,
-    ) {
-        unsafe { self.inner.location().register_exclusive(sink, events) }
     }
 }
 
@@ -336,10 +341,9 @@ mod tests {
     };
 
     use axfs_ng_vfs::{
-        DeviceId, DirEntry, FileNode, FileNodeOps, Filesystem, FilesystemOps, Metadata,
-        MetadataUpdate, Mountpoint, NodeOps, NodePermission, NodeType, Reference, StatFs,
+        DeviceId, DirEntry, FileNode, Filesystem, FilesystemOps, Metadata, MetadataUpdate,
+        Mountpoint, NodeOps, NodePermission, NodeType, Reference, RegularFileOps, StatFs,
     };
-    use axpoll::{IoEvents, Pollable};
 
     use super::*;
 
@@ -447,20 +451,7 @@ mod tests {
         }
     }
 
-    impl Pollable for MetadataTrackingTestFile {
-        fn poll(&self) -> IoEvents {
-            IoEvents::IN | IoEvents::OUT
-        }
-
-        unsafe fn register_shared(
-            &self,
-            _sink: &mut dyn axpoll::SharedRegistrationSink,
-            _events: IoEvents,
-        ) {
-        }
-    }
-
-    impl FileNodeOps for MetadataTrackingTestFile {
+    impl RegularFileOps for MetadataTrackingTestFile {
         fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
             if let Some(record_size) = self.read_record_size {
                 let record = offset as usize / record_size;
@@ -497,11 +488,7 @@ mod tests {
     }
 
     fn test_entry(node: Arc<MetadataTrackingTestFile>) -> DirEntry {
-        DirEntry::new_file(
-            FileNode::new(node),
-            NodeType::RegularFile,
-            Reference::root(),
-        )
+        DirEntry::new_file(FileNode::new(node), Reference::root())
     }
 
     fn reset_drop_metadata_update_attempts() {
@@ -515,10 +502,13 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         reset_drop_metadata_update_attempts();
         let metadata_updates = Arc::new(AtomicUsize::new(0));
-        let filesystem = Filesystem::new(Arc::new(TestFilesystem {
-            name: "readonly-file-drop-test",
-            readonly: true,
-        }));
+        let filesystem = Filesystem::new(
+            crate::filesystem_domain(),
+            Arc::new(TestFilesystem {
+                name: "readonly-file-drop-test",
+                readonly: true,
+            }),
+        );
         let mountpoint = Mountpoint::new_root(&filesystem);
         let location = Location::new(
             mountpoint,
@@ -544,10 +534,13 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         reset_drop_metadata_update_attempts();
         let metadata_updates = Arc::new(AtomicUsize::new(0));
-        let filesystem = Filesystem::new(Arc::new(TestFilesystem {
-            name: "writable-file-drop-test",
-            readonly: false,
-        }));
+        let filesystem = Filesystem::new(
+            crate::filesystem_domain(),
+            Arc::new(TestFilesystem {
+                name: "writable-file-drop-test",
+                readonly: false,
+            }),
+        );
         let mountpoint = Mountpoint::new_root(&filesystem);
         let location = Location::new(
             mountpoint,
@@ -568,10 +561,13 @@ mod tests {
 
     #[test]
     fn direct_read_preserves_progress_before_a_later_error() {
-        let filesystem = Filesystem::new(Arc::new(TestFilesystem {
-            name: "direct-read-progress-test",
-            readonly: true,
-        }));
+        let filesystem = Filesystem::new(
+            crate::filesystem_domain(),
+            Arc::new(TestFilesystem {
+                name: "direct-read-progress-test",
+                readonly: true,
+            }),
+        );
         let mut node =
             MetadataTrackingTestFile::new(&READONLY_TEST_FILESYSTEM, Arc::new(AtomicUsize::new(0)));
         node.read_record_size = Some(32);

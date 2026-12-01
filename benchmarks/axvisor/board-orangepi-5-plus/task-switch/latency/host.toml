@@ -1,0 +1,14 @@
+# Dedicated FIFO task-switch benchmark host.
+features = [
+  "host-fs",
+  "task-switch-latency",
+  "ax-driver/rockchip-sdhci",
+]
+log = "Info"
+target = "aarch64-unknown-none-softfloat"
+vm_configs = [
+  "benchmarks/axvisor/board-orangepi-5-plus/task-switch/task-switch.toml",
+]
+
+[runtime]
+scheduler_tick_ms = 60000

@@ -11,9 +11,9 @@ use std::{
 
 use ax_std::os::arceos::sync::{Mutex, RawSpinLock};
 use axfs_ng_vfs::{
-    DeviceId, DirEntry, DirEntrySink, DirNode, DirNodeOps, DirectoryCursor, FilesystemOps,
-    Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType, Reference,
-    RenameOptions, StatFs, VfsError, VfsResult, WeakDirEntry,
+    CreateAttr, CreateSpec, DeviceId, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
+    DirectoryCursor, FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission,
+    NodeType, Reference, RenameOptions, StatFs, VfsError, VfsResult, WeakDirEntry,
 };
 
 const WAIT_UNTIL_RETRY_LIMIT: usize = 10_000_000;
@@ -355,31 +355,25 @@ impl DirNodeOps for TestDir {
         Ok(0)
     }
 
-    fn lookup(&self, name: &str) -> VfsResult<DirEntry> {
+    fn lookup(&self, name: axfs_ng_vfs::path::ValidatedName<'_>) -> VfsResult<DirEntry> {
+        let name = name.as_str();
         if name == "new" && !self.renamed.load(Ordering::Acquire) {
             return Err(VfsError::NotFound);
         }
         Ok(self.new_child(name))
     }
 
+    fn mut_ops(&self) -> VfsResult<&dyn DirMutOps> {
+        Ok(self)
+    }
+}
+
+impl DirMutOps for TestDir {
     fn create(
         &self,
-        _name: &str,
-        _node_type: NodeType,
-        _permission: NodePermission,
-        _uid: u32,
-        _gid: u32,
-    ) -> VfsResult<DirEntry> {
-        Err(VfsError::Unsupported)
-    }
-
-    fn create_symlink(
-        &self,
-        _name: &str,
-        _target: &str,
-        _permission: NodePermission,
-        _uid: u32,
-        _gid: u32,
+        _name: axfs_ng_vfs::path::ValidatedName<'_>,
+        _spec: CreateSpec<'_>,
+        _attr: CreateAttr,
     ) -> VfsResult<DirEntry> {
         Err(VfsError::Unsupported)
     }

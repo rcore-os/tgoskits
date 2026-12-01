@@ -567,10 +567,10 @@ mod tests {
     use axfs_ng_vfs::Mountpoint;
 
     use super::*;
-    use crate::MemoryFs;
+    use crate::test_memory;
 
     fn context() -> FsContext {
-        FsContext::new(Mountpoint::new_root(&MemoryFs::new()).root_location())
+        FsContext::new(Mountpoint::new_root(&test_memory::tmpfs()).root_location()).unwrap()
     }
 
     #[test]

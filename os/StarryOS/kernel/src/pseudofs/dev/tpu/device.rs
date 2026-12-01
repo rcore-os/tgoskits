@@ -59,12 +59,10 @@ use sg2002_tpu::{
 };
 
 use crate::{
+    device::DeviceDriver,
     file::{get_file_like, ion::IonBufferFile},
     mm::{UserConstPtr, UserPtr},
-    pseudofs::{
-        DeviceOps,
-        dev::{IrqRegistration, request_shared_disabled},
-    },
+    pseudofs::dev::{IrqRegistration, request_shared_disabled},
     sync::RawSpinLock,
 };
 
@@ -569,7 +567,7 @@ impl TpuDevice {
     }
 }
 
-impl DeviceOps for TpuDevice {
+impl DeviceDriver for TpuDevice {
     fn read_at(&self, _buf: &mut [u8], _offset: u64) -> axfs_ng_vfs::VfsResult<usize> {
         Ok(0)
     }
@@ -614,9 +612,5 @@ impl DeviceOps for TpuDevice {
                 Err(crate::StarryError::from(e).into())
             }
         }
-    }
-
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
     }
 }

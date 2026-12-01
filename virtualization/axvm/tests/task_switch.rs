@@ -17,6 +17,12 @@ mod tests {
     }
 }
 
+const SWITCH_ROUNDS: u64 = if cfg!(feature = "task-switch-latency") {
+    3
+} else {
+    30
+};
+
 fn run() -> anyhow::Result<()> {
     use std::time::Duration;
 
@@ -36,7 +42,7 @@ fn run() -> anyhow::Result<()> {
             output.lines().any(|line| line.trim() == "Bencher end")
         })?;
         fixture.validate_console(|output| {
-            for index in 0..30 {
+            for index in 0..SWITCH_ROUNDS {
                 ensure!(
                     output
                         .lines()
@@ -54,7 +60,7 @@ fn run() -> anyhow::Result<()> {
                 .find(|line| line.starts_with("TASK_SWITCH_SUMMARY "))
                 .context("guest omitted the aggregate measurement")?;
             for (field, expected) in [
-                ("rounds", Some(30)),
+                ("rounds", Some(SWITCH_ROUNDS)),
                 ("samples_per_round", Some(10_000_000)),
                 ("avg_ns", None),
                 ("avg_cycles", None),

@@ -1,8 +1,6 @@
 use alloc::sync::Arc;
 use core::ops::Deref;
 
-use axpoll::Pollable;
-
 use super::NodeOps;
 use crate::{VfsError, VfsResult};
 
@@ -58,7 +56,7 @@ pub struct FileExtentMap {
     pub complete: bool,
 }
 
-pub trait FileNodeOps: NodeOps + Pollable {
+pub trait RegularFileOps: NodeOps {
     /// Reads a number of bytes starting from a given offset.
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize>;
 
@@ -99,19 +97,14 @@ pub trait FileNodeOps: NodeOps + Pollable {
     ) -> VfsResult<FileExtentMap> {
         Err(VfsError::OperationNotSupported)
     }
-
-    /// Manipulates the underlying device parameters of special files.
-    fn ioctl(&self, _cmd: u32, _arg: usize) -> VfsResult<usize> {
-        Err(VfsError::NotATty)
-    }
 }
 
 #[derive(Clone)]
 #[repr(transparent)]
-pub struct FileNode(Arc<dyn FileNodeOps>);
+pub struct FileNode(Arc<dyn RegularFileOps>);
 
 impl Deref for FileNode {
-    type Target = dyn FileNodeOps;
+    type Target = dyn RegularFileOps;
 
     fn deref(&self) -> &Self::Target {
         &*self.0
@@ -125,15 +118,15 @@ impl From<FileNode> for Arc<dyn NodeOps> {
 }
 
 impl FileNode {
-    pub fn new(ops: Arc<dyn FileNodeOps>) -> Self {
+    pub fn new(ops: Arc<dyn RegularFileOps>) -> Self {
         Self(ops)
     }
 
-    pub fn inner(&self) -> &Arc<dyn FileNodeOps> {
+    pub fn inner(&self) -> &Arc<dyn RegularFileOps> {
         &self.0
     }
 
-    pub fn downcast<T: FileNodeOps>(self: &Arc<Self>) -> VfsResult<Arc<T>> {
+    pub fn downcast<T: RegularFileOps>(self: &Arc<Self>) -> VfsResult<Arc<T>> {
         self.0
             .clone()
             .into_any()
