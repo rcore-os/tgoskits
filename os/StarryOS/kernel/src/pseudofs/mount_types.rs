@@ -1,5 +1,4 @@
 use alloc::{boxed::Box, sync::Arc};
-use core::num::NonZeroU64;
 
 use ax_cgroup::CgroupNode;
 use ax_lazyinit::LazyInit;
