@@ -104,6 +104,15 @@ pub trait HdaIo {
 
     /// Monotonic elapsed time in nanoseconds.
     fn now_ns(&self) -> u64;
+
+    /// Executes one bounded, nonblocking playback DMA commit in task context.
+    ///
+    /// A platform may suppress local preemption and ordinary interrupts for
+    /// the callback. Device DMA, non-maskable events and host stalls can
+    /// continue, so the driver still validates both ends of the DMA window.
+    fn with_playback_dma_commit<T>(&self, commit: impl FnOnce() -> T) -> T {
+        commit()
+    }
 }
 
 /// Platform timing source required by HDA reset and PCM progress tracking.
@@ -112,6 +121,9 @@ pub trait Clock {
     fn delay_us(&mut self, micros: u32);
     /// Returns monotonic elapsed time in nanoseconds.
     fn now_ns(&self) -> u64;
+
+    /// Runs the bounded commit with local preemption and ordinary IRQs masked.
+    fn with_playback_dma_commit<T>(&self, commit: impl FnOnce() -> T) -> T;
 }
 
 /// HDA MMIO capability backed by the TGOSKits MMIO mapping API.
@@ -159,6 +171,10 @@ impl<C: Clock> HdaIo for MappedHdaIo<C> {
 
     fn now_ns(&self) -> u64 {
         self.clock.now_ns()
+    }
+
+    fn with_playback_dma_commit<T>(&self, commit: impl FnOnce() -> T) -> T {
+        self.clock.with_playback_dma_commit(commit)
     }
 }
 

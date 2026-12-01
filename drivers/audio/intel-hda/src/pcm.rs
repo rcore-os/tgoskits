@@ -1,6 +1,9 @@
 //! Per-descriptor DMA and copy accounting for the HDA cyclic buffer.
 use alloc::{boxed::Box, vec};
-use core::sync::atomic::{Ordering, fence};
+use core::{
+    ops::Range,
+    sync::atomic::{Ordering, fence},
+};
 
 use dma_api::CoherentArray;
 use rdif_audio::{Config, Direction, Error, Finish, Format, Progress, Run};
@@ -14,7 +17,7 @@ pub const CONFIG: Config = Config {
     rate_hz: 48_000,
     channels: 2,
     period_frames: 1024,
-    periods: 4,
+    periods: 8,
 };
 const FRAME_BYTES: usize = 4;
 const PERIOD_FRAMES: u64 = CONFIG.period_frames as u64;
@@ -26,6 +29,17 @@ pub const BUFFER_BYTES: usize = BUFFER_FRAMES as usize * FRAME_BYTES;
 pub const CODEC_QUEUE_FRAMES: u64 = 8192 / FRAME_BYTES as u64;
 const UNWRITTEN_CAPTURE_FRAME: u32 = 0xa5a5_a5a5;
 pub const NO_DMA_POSITION: u32 = u32::MAX;
+const COMMIT_FRAMES: u64 = 256;
+
+struct PlaybackWindow {
+    retired_through: u64,
+    next_access: u64,
+}
+
+enum PlaybackContents {
+    Silence,
+    Staging,
+}
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum Phase {
@@ -353,13 +367,22 @@ impl Pcm {
             let start = self.recycled_frames;
             let end = start + PERIOD_FRAMES;
             if start < self.published_frames {
-                let until = start.checked_add(BUFFER_FRAMES).ok_or(Error::Xrun)?;
-                let before = self.playback_window(io, sd, end, until)?;
-                for frame in start..end {
-                    self.store_frame(frame, 0);
+                let window = PlaybackWindow {
+                    retired_through: end,
+                    next_access: start.checked_add(BUFFER_FRAMES).ok_or(Error::Xrun)?,
+                };
+                let mut chunk = start;
+                while chunk < end {
+                    let chunk_end = end.min(chunk + COMMIT_FRAMES);
+                    self.commit_playback(
+                        io,
+                        sd,
+                        chunk..chunk_end,
+                        &window,
+                        PlaybackContents::Silence,
+                    )?;
+                    chunk = chunk_end;
                 }
-                fence(Ordering::SeqCst);
-                self.check_window(io, sd, before, end, until)?;
             }
             self.recycled_frames = end;
         }
@@ -371,19 +394,44 @@ impl Pcm {
             let start = self.published_frames;
             let end = self
                 .application_frame
-                .min(start.saturating_add(PERIOD_FRAMES));
-            let retired = end.saturating_sub(BUFFER_FRAMES);
-            let before = self.playback_window(io, sd, retired, start)?;
-            for frame in start..end {
-                let index = (frame % BUFFER_FRAMES) as usize;
-                let staged = self.playback_staging.as_ref().ok_or(Error::BadState)?[index];
-                self.store_frame(frame, staged);
-            }
-            fence(Ordering::SeqCst);
-            self.check_window(io, sd, before, retired, start)?;
+                .min(start.saturating_add(COMMIT_FRAMES));
+            let window = PlaybackWindow {
+                retired_through: end.saturating_sub(BUFFER_FRAMES),
+                next_access: start,
+            };
+            self.commit_playback(io, sd, start..end, &window, PlaybackContents::Staging)?;
             self.published_frames = end;
         }
         Ok(())
+    }
+
+    fn commit_playback(
+        &mut self,
+        io: &impl HdaIo,
+        sd: usize,
+        frames: Range<u64>,
+        window: &PlaybackWindow,
+        contents: PlaybackContents,
+    ) -> Result<(), Error> {
+        // The platform can exclude guest scheduling across these two samples
+        // and at most COMMIT_FRAMES raw stores. DMA does not acquire this guard.
+        io.with_playback_dma_commit(|| {
+            let before =
+                self.playback_window(io, sd, window.retired_through, window.next_access)?;
+            for frame in frames {
+                let value = match contents {
+                    PlaybackContents::Silence => 0,
+                    PlaybackContents::Staging => {
+                        let staging = self.playback_staging.as_ref().ok_or(Error::BadState)?;
+                        staging[(frame % BUFFER_FRAMES) as usize]
+                    }
+                };
+                self.store_frame(frame, value);
+            }
+            fence(Ordering::SeqCst);
+            self.check_window(io, sd, before, window.retired_through, window.next_access)?;
+            Ok(())
+        })
     }
 
     fn playback_window(

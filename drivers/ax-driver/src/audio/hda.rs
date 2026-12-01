@@ -16,6 +16,11 @@ impl Clock for PlatformClock {
     fn now_ns(&self) -> u64 {
         axklib::time::monotonic_nanos()
     }
+
+    fn with_playback_dma_commit<T>(&self, commit: impl FnOnce() -> T) -> T {
+        let _guard = ax_sync::PreemptIrqSaveGuard::new();
+        commit()
+    }
 }
 
 crate::model_register!(

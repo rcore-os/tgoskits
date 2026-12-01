@@ -152,6 +152,10 @@ impl<B: HdaIo> Controller<B> {
             wp: 0,
             rp: 0,
         });
+        #[cfg(feature = "rdif")]
+        if descriptors[1].is_some() {
+            controller.enable_positions()?;
+        }
         controller.initialize_rings_and_routes()?;
         Ok(controller)
     }
@@ -190,9 +194,10 @@ impl<B: HdaIo> Controller<B> {
 
         self.io.write(regs::CORBCTL, Byte, 0);
         self.io.write(regs::RIRBCTL, Byte, 0);
-        self.io.write(regs::DPLBASE, Dword, 0);
         self.wait_for(regs::CORBCTL, Byte, COMMAND_DMA, 0)?;
         self.wait_for(regs::RIRBCTL, Byte, COMMAND_DMA, 0)?;
+        let position_base = self.io.read(regs::DPLBASE, Dword) & !regs::DP_ENABLE;
+        self.io.write(regs::DPLBASE, Dword, position_base);
         self.wait_for(regs::DPLBASE, Dword, regs::DP_ENABLE, 0)?;
         Ok(())
     }
@@ -285,7 +290,7 @@ impl<B: HdaIo> Controller<B> {
     }
 
     #[cfg(feature = "rdif")]
-    pub(crate) fn enable_positions(&mut self) -> Result {
+    fn enable_positions(&mut self) -> Result {
         let positions = coherent::<u32>(&self.dma, POSITION_DWORDS)?;
         let address = positions.dma_addr().as_u64();
         self.positions = Some(positions);
@@ -334,12 +339,17 @@ impl<B: HdaIo> Controller<B> {
     }
 
     #[cfg(feature = "rdif")]
+    /// The caller must have confirmed every stream and command DMA stopped.
     pub(crate) fn disable_positions(&self) -> bool {
         if !self.positions_active.load(Ordering::Acquire) {
             return true;
         }
-        self.io.write(regs::DPLBASE, Dword, 0);
-        if !wait_register(&*self.io, regs::DPLBASE, Dword, regs::DP_ENABLE, 0) {
+        let Some(positions) = &self.positions else {
+            return false;
+        };
+        let base = positions.dma_addr().as_u64() as u32;
+        self.io.write(regs::DPLBASE, Dword, base);
+        if !wait_register(&*self.io, regs::DPLBASE, Dword, u32::MAX, base) {
             return false;
         }
         self.positions_active.store(false, Ordering::Release);
@@ -434,8 +444,9 @@ impl<B: HdaIo> Drop for Controller<B> {
         }
         #[cfg(feature = "rdif")]
         let commands_stopped = {
-            let positions_stopped =
-                !self.mapping_quarantined.load(Ordering::Acquire) && self.disable_positions();
+            let positions_stopped = commands_stopped
+                && !self.mapping_quarantined.load(Ordering::Acquire)
+                && self.disable_positions();
             if !positions_stopped {
                 forget(self.positions.take());
             }

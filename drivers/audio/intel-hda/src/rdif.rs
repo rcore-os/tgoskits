@@ -39,7 +39,7 @@ impl<B: HdaIo + Send + 'static> DriverGeneric for Controller<B> {
 }
 
 impl<B: HdaIo + Send + Sync + 'static> AudioDevice for Controller<B> {
-    fn into_parts(mut self: Box<Self>) -> Result<Parts, Error> {
+    fn into_parts(self: Box<Self>) -> Result<Parts, Error> {
         let mut streams = Vec::new();
         let mut slots = [None, None];
         // QEMU's analog codec can transfer its entire timer queue in one
@@ -74,9 +74,6 @@ impl<B: HdaIo + Send + Sync + 'static> AudioDevice for Controller<B> {
                 group,
                 configs: Box::new([CONFIG]),
             });
-        }
-        if slots[1].is_some() {
-            self.enable_positions().map_err(setup_error)?;
         }
         let shared = Arc::new(Shared {
             controller: *self,
@@ -243,10 +240,7 @@ impl<B: HdaIo> Lifecycle<'_, B> {
 
     fn service_revocations(&self, pending: u32) {
         if pending & DEVICE_REVOKED != 0 {
-            if self.stop_all() {
-                self.shared.controller.disable_positions();
-            }
-            self.shared.controller.stop_commands();
+            self.shutdown();
         } else if pending & IRQ_REVOKED != 0 {
             self.stop_all();
         } else {
@@ -258,6 +252,12 @@ impl<B: HdaIo> Lifecycle<'_, B> {
                 }
             }
         }
+    }
+
+    fn shutdown(&self) -> bool {
+        let streams_stopped = self.stop_all();
+        let commands_stopped = self.shared.controller.stop_commands();
+        streams_stopped && commands_stopped && self.shared.controller.disable_positions()
     }
 }
 
@@ -587,13 +587,11 @@ impl<B: HdaIo + Send + Sync + 'static> Control for ControlPort<B> {
         self.shared
             .lifecycle
             .fetch_or(DEVICE_REVOKED, Ordering::AcqRel);
-        let streams_stopped = lifecycle.stop_all();
-        let positions_stopped = streams_stopped && self.shared.controller.disable_positions();
-        let commands_stopped = self.shared.controller.stop_commands();
+        let stopped = lifecycle.shutdown();
         self.shared
             .serviced
             .fetch_or(DEVICE_REVOKED, Ordering::Relaxed);
-        if positions_stopped && commands_stopped {
+        if stopped {
             Ok(ControlStep::Ready(()))
         } else {
             Err(Error::ShutdownUnconfirmed)

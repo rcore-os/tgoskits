@@ -192,6 +192,8 @@ mod duplex {
         codec_vendor: Option<u32>,
         playback_positions: VecDeque<u32>,
         refuse_position_disable: bool,
+        refuse_command_stop: Option<usize>,
+        commit_windows: usize,
         unconfirmed_stop: Option<usize>,
         mapping_drops: usize,
     }
@@ -333,8 +335,20 @@ mod duplex {
                 assert!(!regs.enable_master);
                 regs.gctl_reset_seen = true;
             }
-            if offset == regs::DPLBASE && value == 0 && regs.refuse_position_disable {
+            if regs.refuse_command_stop == Some(offset) && value == 0 {
                 return;
+            }
+            if matches!(offset, regs::DPLBASE | regs::DPUBASE) {
+                assert_eq!(regs.get(regs::CORBCTL) & 2, 0);
+                assert_eq!(regs.get(regs::RIRBCTL) & 2, 0);
+                assert_eq!(regs.get(PLAYBACK + regs::SD_CTL) & regs::RUN, 0);
+                assert_eq!(regs.get(CAPTURE + regs::SD_CTL) & regs::RUN, 0);
+                if offset == regs::DPLBASE
+                    && value & regs::DP_ENABLE == 0
+                    && regs.refuse_position_disable
+                {
+                    return;
+                }
             }
             match offset {
                 regs::RIRBSTS => {
@@ -388,6 +402,11 @@ mod duplex {
 
         fn now_ns(&self) -> u64 {
             self.0.lock().unwrap().time_ns
+        }
+
+        fn with_playback_dma_commit<T>(&self, commit: impl FnOnce() -> T) -> T {
+            self.0.lock().unwrap().commit_windows += 1;
+            commit()
         }
     }
 
@@ -601,14 +620,14 @@ mod duplex {
         registers
             .lock()
             .unwrap()
-            .advance(PERIOD_NS, &[(PLAYBACK, BUFFER_BYTES)]);
+            .advance(PERIOD_NS, &[(PLAYBACK, 4 * PERIOD_BYTES)]);
         parts.irqs[0].handler.ack();
         assert_eq!(parts.groups[0].service(), Ok(true));
         assert_eq!(parts.control.finish(output, Finish::Drain), Ok(DRAIN_WAIT));
         registers
             .lock()
             .unwrap()
-            .advance(PERIOD_NS, &[(PLAYBACK, BUFFER_BYTES + PERIOD_BYTES)]);
+            .advance(PERIOD_NS, &[(PLAYBACK, 5 * PERIOD_BYTES)]);
         parts.irqs[0].handler.ack();
         ready(parts.control.finish(output, Finish::Drain));
         assert_eq!(
@@ -649,10 +668,10 @@ mod duplex {
         );
         ready(parts.control.start(run));
         assert_eq!(parts.control.finish(run, Finish::Drain), Ok(DRAIN_WAIT));
-        registers
-            .lock()
-            .unwrap()
-            .advance(4 * PERIOD_NS, &[(PLAYBACK, BUFFER_BYTES)]);
+        registers.lock().unwrap().advance(
+            u64::from(CONFIG.periods) * PERIOD_NS,
+            &[(PLAYBACK, BUFFER_BYTES)],
+        );
         assert!(parts.irqs[0].handler.ack().handled);
         assert_eq!(parts.groups[0].service(), Err(AudioError::Xrun));
         assert_eq!(parts.groups[0].progress(run), Err(AudioError::Xrun));
@@ -772,15 +791,22 @@ mod duplex {
             Err(AudioError::Again)
         );
         assert_eq!(parts.groups[0].service(), Ok(true));
+        let guarded_windows = registers.lock().unwrap().commit_windows;
         assert_eq!(parts.groups[0].write(run, &[0x4d; 4]), Ok(1));
+        assert_eq!(
+            registers.lock().unwrap().commit_windows,
+            guarded_windows + 1
+        );
         // SAFETY: Fake playback and service run in deterministic sequence.
         assert_eq!(unsafe { audio.read() }, 0x4d, "no additional IOC is needed");
-        registers
-            .lock()
-            .unwrap()
-            .advance(PERIOD_NS, &[(PLAYBACK, 2 * PERIOD_BYTES)]);
-        assert!(parts.irqs[0].handler.ack().handled);
-        assert_eq!(parts.groups[0].service(), Ok(true));
+        for period in 2..=usize::from(CONFIG.periods) - 2 {
+            registers
+                .lock()
+                .unwrap()
+                .advance(PERIOD_NS, &[(PLAYBACK, period * PERIOD_BYTES)]);
+            assert!(parts.irqs[0].handler.ack().handled);
+            assert_eq!(parts.groups[0].service(), Ok(true));
+        }
         assert_eq!(
             parts.groups[0].write(run, &[0x5e; 4]),
             Err(AudioError::Xrun)
@@ -841,32 +867,41 @@ mod duplex {
     }
 
     #[test]
-    fn unconfirmed_position_disable_keeps_only_the_position_table_and_mapping() {
-        let registers = Arc::new(Mutex::new(Registers::default()));
-        let dma = Arc::new(FakeDma::default());
-        let mut parts = Box::new(controller(&registers, &dma).unwrap())
-            .into_parts()
-            .unwrap();
-        let input = configure(&mut parts, 1);
-        ready(parts.control.start(input));
-        let position = {
-            let mut regs = registers.lock().unwrap();
-            regs.refuse_position_disable = true;
-            regs.address(regs::DPLBASE) & !u64::from(regs::DP_ENABLE)
-        };
-        assert_eq!(
-            parts.control.shutdown(),
-            Err(AudioError::ShutdownUnconfirmed)
-        );
-        assert_eq!(
-            registers.lock().unwrap().get(CAPTURE + regs::SD_CTL) & regs::RUN,
-            0
-        );
-        drop(parts);
-        let freed = dma.freed.lock().unwrap();
-        assert_eq!(freed.len() + 1, dma.allocations.load(Ordering::Relaxed));
-        assert!(!freed.contains(&position));
-        assert_eq!(registers.lock().unwrap().mapping_drops, 0);
+    fn position_table_stays_programmed_if_any_dma_owner_cannot_stop() {
+        for command_unconfirmed in [false, true] {
+            let registers = Arc::new(Mutex::new(Registers::default()));
+            let dma = Arc::new(FakeDma::default());
+            let mut parts = Box::new(controller(&registers, &dma).unwrap())
+                .into_parts()
+                .unwrap();
+            let input = configure(&mut parts, 1);
+            ready(parts.control.start(input));
+            let position_registers = {
+                let mut regs = registers.lock().unwrap();
+                regs.refuse_position_disable = !command_unconfirmed;
+                regs.refuse_command_stop = command_unconfirmed.then_some(regs::CORBCTL);
+                regs.address(regs::DPLBASE)
+            };
+            assert_eq!(
+                parts.control.shutdown(),
+                Err(AudioError::ShutdownUnconfirmed)
+            );
+            assert_eq!(
+                registers.lock().unwrap().get(CAPTURE + regs::SD_CTL) & regs::RUN,
+                0
+            );
+            drop(parts);
+            let freed = dma.freed.lock().unwrap();
+            let quarantined = if command_unconfirmed { 3 } else { 1 };
+            assert_eq!(
+                freed.len() + quarantined,
+                dma.allocations.load(Ordering::Relaxed)
+            );
+            assert!(!freed.contains(&(position_registers & !u64::from(regs::DP_ENABLE))));
+            let regs = registers.lock().unwrap();
+            assert_eq!(regs.address(regs::DPLBASE), position_registers);
+            assert_eq!(regs.mapping_drops, 0);
+        }
     }
 
     #[test]
@@ -927,7 +962,10 @@ mod duplex {
             let regs = registers.lock().unwrap();
             assert!(regs.verbs.is_empty());
             assert_eq!(regs.mapping_drops, 1);
-            assert_eq!(dma.freed.lock().unwrap().len(), 2);
+            assert_eq!(
+                dma.freed.lock().unwrap().len(),
+                dma.allocations.load(Ordering::Relaxed)
+            );
         }
     }
 }

@@ -68,19 +68,17 @@ fn write_all(
 
 #[cfg(driver_case = "intel-hda")]
 fn exercise_waveform(rig: &mut AudioRig, stream: StreamInfo) {
+    const WAVEFORM_FRAMES: usize = 4096;
     let config = shared_stereo_config(core::slice::from_ref(&stream));
     assert_eq!(config.rate_hz, 48_000);
-    assert_eq!(config.period_frames, 1024);
-    assert_eq!(config.periods, 4);
-    assert_eq!(
-        config.period_frames as usize * config.periods as usize,
-        4096
-    );
+    let period_frames = config.period_frames as usize;
+    assert!(period_frames * usize::from(config.periods) >= WAVEFORM_FRAMES);
     let run = prepare(rig, &stream, config);
     let group = stream.group;
 
-    for period in 0..4 {
-        let mut pcm = payload(config, period * 1024, 1024);
+    for first in (0..WAVEFORM_FRAMES).step_by(period_frames) {
+        let frames = period_frames.min(WAVEFORM_FRAMES - first);
+        let mut pcm = payload(config, first, frames);
         write_all(rig, group, run, &mut pcm);
     }
     let group_irq_before_start = rig.group_irq_count(group);
