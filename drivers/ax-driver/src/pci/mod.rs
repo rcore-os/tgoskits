@@ -1269,7 +1269,18 @@ fn take_virtio_transport_with_intx_policy(
     expected: DeviceType,
     mask_intx_after_match: bool,
 ) -> Result<(PciTransport, EndpointConfigAccess), OnProbeError> {
-    let (bdf, config_access) = take_virtio_pci_endpoint(endpoint, expected, mask_intx_after_match)?;
+    let (bdf, config_access) = take_virtio_pci_endpoint(endpoint, expected)?;
+    config_access.update_command(|mut command| {
+        command.insert(
+            CommandRegister::IO_ENABLE
+                | CommandRegister::MEMORY_ENABLE
+                | CommandRegister::BUS_MASTER_ENABLE,
+        );
+        if mask_intx_after_match {
+            command.insert(CommandRegister::INTERRUPT_DISABLE);
+        }
+        command
+    });
     remember_taken_endpoint_config(&config_access);
     let mut root = PciRoot::new(config_access.clone_for_handoff());
     let transport = PciTransport::new::<VirtIoHalImpl, _>(&mut root, bdf).map_err(|err| {
@@ -1284,7 +1295,6 @@ fn take_virtio_transport_with_intx_policy(
 pub(crate) fn take_virtio_pci_endpoint(
     endpoint: &mut EndpointRc,
     expected: DeviceType,
-    mask_intx_after_match: bool,
 ) -> Result<(DeviceFunction, EndpointConfigAccess), OnProbeError> {
     match (endpoint.vendor_id(), endpoint.device_id()) {
         (0x1af4, 0x1000..=0x107f) => {}
@@ -1304,11 +1314,6 @@ pub(crate) fn take_virtio_pci_endpoint(
              support"
         )));
     }
-
-    if mask_intx_after_match {
-        mask_intx(endpoint);
-    }
-    enable_virtio_pci_command(endpoint);
 
     let config_access = EndpointConfigAccess::new(bdf, endpoint.take());
     Ok((bdf, config_access))
@@ -1334,26 +1339,6 @@ fn remember_taken_endpoint_config(access: &EndpointConfigAccess) {
             access.bdf
         );
     }
-}
-
-#[cfg(virtio_dev)]
-fn mask_intx(endpoint: &mut EndpointRc) {
-    endpoint.update_command(|mut command| {
-        command.insert(CommandRegister::INTERRUPT_DISABLE);
-        command
-    });
-}
-
-#[cfg(virtio_dev)]
-fn enable_virtio_pci_command(endpoint: &mut EndpointRc) {
-    endpoint.update_command(|mut command| {
-        command.insert(
-            CommandRegister::IO_ENABLE
-                | CommandRegister::MEMORY_ENABLE
-                | CommandRegister::BUS_MASTER_ENABLE,
-        );
-        command
-    });
 }
 
 #[cfg(virtio_dev)]

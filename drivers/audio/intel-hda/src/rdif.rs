@@ -19,14 +19,17 @@ use crate::{
     RegisterWidth::{Byte, Dword, Word},
     bringup::{Descriptor, wait_mmio, write_address},
     desc::FORMAT,
-    pcm::{BUFFER_BYTES, CONFIG, PERIOD_BYTES, Pcm, Phase, Sample},
+    pcm::{BUFFER_BYTES, CODEC_QUEUE_FRAMES, CONFIG, PERIOD_BYTES, Pcm, Phase, Sample},
     regs,
 };
 
 const RETRY: ControlStep<()> = ControlStep::RetryAfter(Duration::from_micros(50));
+const DRAIN_RETRY: ControlStep<()> = ControlStep::RetryAfter(Duration::from_millis(1));
 const DIRECTIONS: [Direction; 2] = [Direction::Playback, Direction::Capture];
 const IRQ_REVOKED: u32 = 1 << 2;
 const DEVICE_REVOKED: u32 = 1 << 3;
+const REVOCATIONS: u32 = (1 << 4) - 1;
+const FAULTS: u32 = 0b11 << 4;
 const LIFECYCLE_OWNED: u32 = 1 << 31;
 
 impl<B: HdaIo + Send + 'static> DriverGeneric for Controller<B> {
@@ -36,14 +39,26 @@ impl<B: HdaIo + Send + 'static> DriverGeneric for Controller<B> {
 }
 
 impl<B: HdaIo + Send + Sync + 'static> AudioDevice for Controller<B> {
-    fn into_parts(self: Box<Self>) -> Result<Parts, Error> {
+    fn into_parts(mut self: Box<Self>) -> Result<Parts, Error> {
         let mut streams = Vec::new();
         let mut slots = [None, None];
+        // QEMU's analog codec can transfer its entire timer queue in one
+        // catch-up burst. Physical controllers are bounded by SDnFIFOS.
+        let playback_burst = if self.routes()[0].is_some_and(|route| {
+            matches!(
+                route.vendor,
+                0x1af4_0011 | 0x1af4_0012 | 0x1af4_0021 | 0x1af4_0022 | 0x1af4_0031 | 0x1af4_0032
+            )
+        }) {
+            CODEC_QUEUE_FRAMES
+        } else {
+            0
+        };
         for (index, sd) in self.descriptors().into_iter().enumerate() {
             let Some(sd) = sd else { continue };
             let direction = DIRECTIONS[index];
             let group = GroupId(index as u16);
-            let pcm = Pcm::new(&self.dma, direction).map_err(setup_error)?;
+            let pcm = Pcm::new(&self.dma, direction, playback_burst).map_err(setup_error)?;
             slots[index] = Some(Stream {
                 sd,
                 group,
@@ -59,6 +74,9 @@ impl<B: HdaIo + Send + Sync + 'static> AudioDevice for Controller<B> {
                 group,
                 configs: Box::new([CONFIG]),
             });
+        }
+        if slots[1].is_some() {
+            self.enable_positions().map_err(setup_error)?;
         }
         let shared = Arc::new(Shared {
             controller: *self,
@@ -107,8 +125,8 @@ fn setup_error(error: crate::Error) -> Error {
 struct Shared<B: HdaIo> {
     controller: Controller<B>,
     streams: [Option<Stream>; 2],
-    // Sticky endpoint revocations share the ownership word. The MMIO owner
-    // applies every revocation before it releases the ownership bit.
+    // Sticky endpoint revocations and per-run stop requests share ownership.
+    // The MMIO owner applies all requests before releasing ownership.
     lifecycle: AtomicU32,
     serviced: AtomicU32,
     irq_mask: AtomicU32,
@@ -139,12 +157,32 @@ impl<B: HdaIo> Shared<B> {
         (old & LIFECYCLE_OWNED == 0).then(|| Lifecycle { shared: self })
     }
 
-    fn revoke(&self, endpoints: u32) {
-        self.lifecycle.fetch_or(endpoints, Ordering::AcqRel);
+    fn request_stop(&self, requests: u32) {
+        self.lifecycle.fetch_or(requests, Ordering::AcqRel);
         // If an operation already owns the registers, it retains the DMA and
         // services this request before releasing ownership. Drop never spins
         // waiting for a preempted control operation.
         drop(self.try_own_lifecycle());
+    }
+
+    fn stop_on_xrun<T>(&self, stream: &Stream, result: Result<T, Error>) -> Result<T, Error> {
+        if matches!(result, Err(Error::Xrun)) && stream.running.load(Ordering::Acquire) {
+            // Called with this stream's PCM loan held: a later generation
+            // cannot be installed before this fault reaches the MMIO owner.
+            self.request_stop(stream.fault_bit());
+        }
+        result
+    }
+
+    fn service_pcm(&self, stream: &Stream, pcm: &mut Pcm) -> Result<bool, Error> {
+        let Some((sequence, status, sample)) = stream.mailbox.snapshot(pcm.irq_sequence) else {
+            return Ok(false);
+        };
+        pcm.irq_sequence = sequence;
+        self.stop_on_xrun(
+            stream,
+            pcm.service(self.controller.io(), stream.sd.offset(), status, sample),
+        )
     }
 }
 
@@ -205,13 +243,17 @@ impl<B: HdaIo> Lifecycle<'_, B> {
 
     fn service_revocations(&self, pending: u32) {
         if pending & DEVICE_REVOKED != 0 {
-            self.stop_all();
+            if self.stop_all() {
+                self.shared.controller.disable_positions();
+            }
             self.shared.controller.stop_commands();
         } else if pending & IRQ_REVOKED != 0 {
             self.stop_all();
         } else {
             for stream in self.shared.streams.iter().flatten() {
-                if pending & stream.owner_bit() != 0 && stream.running.load(Ordering::Acquire) {
+                if pending & (stream.owner_bit() | stream.fault_bit()) != 0
+                    && stream.running.load(Ordering::Acquire)
+                {
                     self.stop(stream);
                 }
             }
@@ -222,12 +264,16 @@ impl<B: HdaIo> Lifecycle<'_, B> {
 impl<B: HdaIo> Drop for Lifecycle<'_, B> {
     fn drop(&mut self) {
         let mut state = self.shared.lifecycle.load(Ordering::Acquire);
+        let mut faults_serviced = 0;
         loop {
-            let revoked = state & !LIFECYCLE_OWNED;
-            let pending = revoked & !self.shared.serviced.load(Ordering::Relaxed);
+            let revoked = state & REVOCATIONS;
+            let faults = state & FAULTS;
+            let pending = (revoked & !self.shared.serviced.load(Ordering::Relaxed))
+                | (faults & !faults_serviced);
             if pending != 0 {
                 self.service_revocations(pending);
                 self.shared.serviced.store(revoked, Ordering::Relaxed);
+                faults_serviced |= faults;
             }
             // Each endpoint can add one sticky bit. CAS failure retries at
             // most once per new revocation and cannot lose a late request.
@@ -261,6 +307,10 @@ struct Stream {
 impl Stream {
     fn owner_bit(&self) -> u32 {
         1 << self.group.0
+    }
+
+    fn fault_bit(&self) -> u32 {
+        self.owner_bit() << 4
     }
 
     fn pcm(&self) -> Option<LoanGuard<'_, Pcm>> {
@@ -319,6 +369,7 @@ impl Drop for Stream {
 struct Mailbox {
     sequence: AtomicU64,
     position_bytes: AtomicU32,
+    dma_position_bytes: AtomicU32,
     earliest_ns: AtomicU64,
     latest_ns: AtomicU64,
     status: AtomicU32,
@@ -337,6 +388,8 @@ impl Mailbox {
         self.sequence.fetch_add(1, Ordering::SeqCst);
         self.position_bytes
             .store(sample.position_bytes, Ordering::SeqCst);
+        self.dma_position_bytes
+            .store(sample.dma_position_bytes, Ordering::SeqCst);
         self.earliest_ns.store(sample.earliest_ns, Ordering::SeqCst);
         self.latest_ns.store(sample.latest_ns, Ordering::SeqCst);
         self.status.fetch_or(status, Ordering::SeqCst);
@@ -351,6 +404,7 @@ impl Mailbox {
         let status = self.status.load(Ordering::SeqCst);
         let sample = Sample {
             position_bytes: self.position_bytes.load(Ordering::SeqCst),
+            dma_position_bytes: self.dma_position_bytes.load(Ordering::SeqCst),
             earliest_ns: self.earliest_ns.load(Ordering::SeqCst),
             latest_ns: self.latest_ns.load(Ordering::SeqCst),
         };
@@ -410,6 +464,7 @@ impl<B: HdaIo + Send + Sync + 'static> Control for ControlPort<B> {
         }
         stream_slot.ack_status(io, stream_slot.read_status(io));
         stream_slot.mailbox.reset();
+        self.shared.controller.clear_position(stream_slot.sd);
         io.write(sd + regs::SD_FMT, Word, u32::from(FORMAT));
         pcm.prepare(run, stream_slot.fifo_bytes(io)?)?;
         write_address(io, sd + regs::SD_BDL, pcm.bdl_address());
@@ -493,7 +548,13 @@ impl<B: HdaIo + Send + Sync + 'static> Control for ControlPort<B> {
             return Err(Error::BadState);
         }
         if how == Finish::Drain && !pcm.drain()? {
-            return Ok(ControlStep::WaitIrq);
+            // A synchronous control caller may also own the data scheduler.
+            // Consume one IRQ publication through the same PCM owner, then
+            // return a bounded timer retry independent of a control epoch.
+            shared.service_pcm(stream, &mut pcm)?;
+            if !pcm.drain()? {
+                return Ok(DRAIN_RETRY);
+            }
         }
         if !lifecycle.stop(stream) {
             pcm.phase = Phase::Gone;
@@ -527,11 +588,12 @@ impl<B: HdaIo + Send + Sync + 'static> Control for ControlPort<B> {
             .lifecycle
             .fetch_or(DEVICE_REVOKED, Ordering::AcqRel);
         let streams_stopped = lifecycle.stop_all();
+        let positions_stopped = streams_stopped && self.shared.controller.disable_positions();
         let commands_stopped = self.shared.controller.stop_commands();
         self.shared
             .serviced
             .fetch_or(DEVICE_REVOKED, Ordering::Relaxed);
-        if streams_stopped && commands_stopped {
+        if positions_stopped && commands_stopped {
             Ok(ControlStep::Ready(()))
         } else {
             Err(Error::ShutdownUnconfirmed)
@@ -541,7 +603,7 @@ impl<B: HdaIo + Send + Sync + 'static> Control for ControlPort<B> {
 
 impl<B: HdaIo> Drop for ControlPort<B> {
     fn drop(&mut self) {
-        self.shared.revoke(DEVICE_REVOKED);
+        self.shared.request_stop(DEVICE_REVOKED);
     }
 }
 
@@ -574,19 +636,24 @@ impl<B: HdaIo + Send + Sync + 'static> DataGroup for Group<B> {
 
     fn write(&mut self, run: Run, pcm: &[u8]) -> Result<u32, Error> {
         self.validate_route(run)?;
-        self.stream().pcm().ok_or(Error::Again)?.write(run, pcm)
+        let stream = self.stream();
+        let mut owner = stream.pcm().ok_or(Error::Again)?;
+        let result = owner.write(self.shared.controller.io(), stream.sd.offset(), run, pcm);
+        self.shared.stop_on_xrun(stream, result)
     }
 
     fn read(&mut self, run: Run, pcm: &mut [u8]) -> Result<u32, Error> {
         self.validate_route(run)?;
         let stream = self.shared.stream(run.stream())?;
-        stream.pcm().ok_or(Error::Again)?.read(
+        let mut owner = stream.pcm().ok_or(Error::Again)?;
+        let result = owner.read(
             self.shared.controller.io(),
             stream.sd.offset(),
             run,
             pcm,
             &mut self.staging,
-        )
+        );
+        self.shared.stop_on_xrun(stream, result)
     }
 
     fn progress(&self, run: Run) -> Result<Progress, Error> {
@@ -600,22 +667,13 @@ impl<B: HdaIo + Send + Sync + 'static> DataGroup for Group<B> {
         let Some(mut pcm) = stream.pcm() else {
             return Err(Error::Again);
         };
-        let Some((sequence, status, sample)) = stream.mailbox.snapshot(pcm.irq_sequence) else {
-            return Ok(false);
-        };
-        pcm.irq_sequence = sequence;
-        pcm.service(
-            self.shared.controller.io(),
-            stream.sd.offset(),
-            status,
-            sample,
-        )
+        self.shared.service_pcm(stream, &mut pcm)
     }
 }
 
 impl<B: HdaIo> Drop for Group<B> {
     fn drop(&mut self) {
-        self.shared.revoke(self.stream().owner_bit());
+        self.shared.request_stop(self.stream().owner_bit());
     }
 }
 
@@ -648,7 +706,11 @@ impl<B: HdaIo + Send + Sync + 'static> HardIrq for Intx<B> {
             if status == 0 {
                 continue;
             }
-            let sample = Sample::read(io, stream.sd.offset());
+            let sample = Sample::with_dma_position(io, stream.sd.offset(), || {
+                (stream.group == GroupId(1))
+                    .then(|| self.shared.controller.capture_position(stream.sd))
+                    .flatten()
+            });
             stream.ack_status(io, status);
             ack.handled = true;
             if self.shared.is_revoked(stream.owner_bit()) {
@@ -665,7 +727,7 @@ impl<B: HdaIo + Send + Sync + 'static> HardIrq for Intx<B> {
 
 impl<B: HdaIo> Drop for Intx<B> {
     fn drop(&mut self) {
-        self.shared.revoke(IRQ_REVOKED);
+        self.shared.request_stop(IRQ_REVOKED);
     }
 }
 

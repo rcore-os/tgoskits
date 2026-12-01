@@ -8,10 +8,9 @@
 
 ## 会话文件运行
 
-两个板型共用 `board-sg2002/audio` 选择器和同一诊断程序。设置运行环境的 `STARRY_WIFI_SSID` 与 `STARRY_WIFI_PASSWORD` 后，运行器会构建 C 程序，并通过板卡会话 HTTP 服务传输。缺少所需环境变量时，测试记录为跳过。
+`board-sg2002/audio` 在 LicheeRV Nano 上运行。设置 `STARRY_WIFI_SSID` 与 `STARRY_WIFI_PASSWORD` 后，运行器会构建 C 程序，并通过板卡会话 HTTP 服务传输。缺少所需环境变量时，测试记录为跳过。
 
 ```sh
-cargo xtask starry test board --board aka-00-sg2002 -c board-sg2002/audio
 cargo xtask starry test board --board licheerv-nano-sg2002 -c board-sg2002/audio
 ```
 
@@ -23,7 +22,6 @@ cargo xtask starry test board --board licheerv-nano-sg2002 -c board-sg2002/audio
 output_dir=target/sg2002-audio-initramfs
 bash apps/starry/sg2002-audio/prepare-board-initramfs.sh "$output_dir"
 build_config=test-suit/starryos/board/sg2002/audio/build-riscv64gc-unknown-none-elf.toml
-cargo xtask starry board -c "$build_config" --board-config "$output_dir/board-aka-00-sg2002.toml"
 cargo xtask starry board -c "$build_config" --board-config "$output_dir/board-licheerv-nano-sg2002.toml"
 ```
 

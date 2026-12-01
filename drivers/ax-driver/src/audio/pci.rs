@@ -6,13 +6,16 @@ const COMMAND: u16 = 0x04;
 
 /// Selects INTx with PCI delivery masked until the driver is ready.
 pub(super) fn select_intx(endpoint: &mut Endpoint) -> Result<(), OnProbeError> {
-    let command = endpoint.command() | CommandRegister::INTERRUPT_DISABLE;
+    let command =
+        endpoint.command() | CommandRegister::INTERRUPT_DISABLE | CommandRegister::MEMORY_ENABLE;
     endpoint.write(COMMAND, command.bits().into());
-    if !endpoint
-        .command()
-        .contains(CommandRegister::INTERRUPT_DISABLE)
+    let active = endpoint.command();
+    if !active.contains(CommandRegister::INTERRUPT_DISABLE | CommandRegister::MEMORY_ENABLE)
+        || active.contains(CommandRegister::BUS_MASTER_ENABLE)
     {
-        return Err(OnProbeError::other("PCI function could not mask INTx"));
+        return Err(OnProbeError::other(
+            "PCI function could not enable memory decoding with INTx masked",
+        ));
     }
     let mut next = endpoint.capabilities_pointer();
     let mut visited = 0u64;
@@ -45,6 +48,7 @@ pub(super) fn select_intx(endpoint: &mut Endpoint) -> Result<(), OnProbeError> {
 
 /// Sizes memory BARs before handing the function to a driver. The caller owns
 /// the endpoint under the PCI enumeration lock and firmware has released it.
+/// The original decode settings are restored while DMA and INTx stay disabled.
 pub(super) fn probe_memory_bars(
     endpoint: &mut Endpoint,
 ) -> Result<[Option<(u64, u64)>; 6], OnProbeError> {
@@ -62,8 +66,27 @@ pub(super) fn probe_memory_bars(
     } else {
         read_memory_bars(endpoint)
     };
-    endpoint.write(COMMAND, original.bits().into());
+    let disabled =
+        (original - CommandRegister::BUS_MASTER_ENABLE) | CommandRegister::INTERRUPT_DISABLE;
+    endpoint.write(COMMAND, disabled.bits().into());
     result
+}
+
+#[cfg(feature = "intel-hda")]
+pub(super) fn set_bus_master(endpoint: &mut Endpoint, enabled: bool) -> bool {
+    let mut command = endpoint.command();
+    command.set(CommandRegister::BUS_MASTER_ENABLE, enabled);
+    endpoint.write(COMMAND, command.bits().into());
+    endpoint
+        .command()
+        .contains(CommandRegister::BUS_MASTER_ENABLE)
+        == enabled
+}
+
+#[cfg(feature = "intel-hda")]
+pub(super) fn unmask_intx(endpoint: &mut Endpoint) {
+    let command = endpoint.command() - CommandRegister::INTERRUPT_DISABLE;
+    endpoint.write(COMMAND, command.bits().into());
 }
 
 fn read_memory_bars(endpoint: &Endpoint) -> Result<[Option<(u64, u64)>; 6], OnProbeError> {

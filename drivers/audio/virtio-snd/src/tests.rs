@@ -615,7 +615,7 @@ impl ConfigurationAccess for TestConfig {
 fn pci_probe_uses_assigned_bars_without_writing_config_space() {
     let mut words = [0; 64];
     words[0] = 0x1059_1af4;
-    words[1] = 0x0010_0406;
+    words[1] = 0x0010_0402;
     words[0x24 / 4] = 4; // An unrelated BAR5 encoding which cannot be sized as 64-bit.
     words[0x34 / 4] = 0x40;
     words[0x40 / 4..0x50 / 4].copy_from_slice(&[0x0110_5009, 0, 0, 56]);

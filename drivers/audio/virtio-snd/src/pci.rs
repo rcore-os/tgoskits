@@ -111,8 +111,8 @@ impl<C: ConfigurationAccess> Pci<C> {
         let mut regions = [None; 4];
         let mut multiplier = 0;
         let command = Command::from_bits_truncate(config.read_word(bdf, 4) as u16);
-        if !command
-            .contains(Command::MEMORY_SPACE | Command::BUS_MASTER | Command::INTERRUPT_DISABLE)
+        if !command.contains(Command::MEMORY_SPACE | Command::INTERRUPT_DISABLE)
+            || command.contains(Command::BUS_MASTER)
         {
             return Err(Error::BadState);
         }
@@ -236,6 +236,17 @@ impl<C: ConfigurationAccess> Pci<C> {
         self.config.set_command(self.bdf, command);
         let (_, command) = self.config.get_status_command(self.bdf);
         if command.contains(Command::INTERRUPT_DISABLE) != masked {
+            return Err(Error::Device);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn enable_bus_master(&mut self) -> Result<(), Error> {
+        let (_, command) = self.config.get_status_command(self.bdf);
+        self.config
+            .set_command(self.bdf, command | Command::BUS_MASTER);
+        let (_, command) = self.config.get_status_command(self.bdf);
+        if !command.contains(Command::BUS_MASTER) {
             return Err(Error::Device);
         }
         Ok(())

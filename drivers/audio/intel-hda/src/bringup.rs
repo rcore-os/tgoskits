@@ -23,6 +23,8 @@ const COMMAND_DMA: u32 = 2;
 const RESPONSE_IRQ: u32 = 1;
 const RESPONSE_OVERRUN: u32 = 4;
 const CORB_READ_POINTER_RESET: u32 = 1 << 15;
+#[cfg(feature = "rdif")]
+const POSITION_DWORDS: usize = 64 * 2;
 
 struct CommandRings {
     corb: CoherentArray<u32>,
@@ -43,6 +45,11 @@ impl Descriptor {
     pub(crate) const fn irq_bit(self) -> u32 {
         1 << self.0
     }
+
+    #[cfg(feature = "rdif")]
+    fn position_index(self) -> usize {
+        usize::from(self.0) * 2
+    }
 }
 
 /// An initialized Intel HDA controller with device interrupts masked.
@@ -52,6 +59,10 @@ pub struct Controller<B: HdaIo> {
     commands_active: AtomicBool,
     #[cfg(feature = "rdif")]
     mapping_quarantined: AtomicBool,
+    #[cfg(feature = "rdif")]
+    positions: Option<CoherentArray<u32>>,
+    #[cfg(feature = "rdif")]
+    positions_active: AtomicBool,
     descriptors: [Option<Descriptor>; 2],
     routes: [Option<Route>; 2],
     #[cfg(feature = "rdif")]
@@ -68,18 +79,25 @@ impl<B: HdaIo> Controller<B> {
     /// faithful model that accesses only the supplied test DMA allocations.
     /// Every reported register access must have HDA width, ordering and side
     /// effects. The BAR must stay mapped until the driver releases it.
+    /// BAR memory decoding must be on and PCI Bus Master Enable must be off
+    /// on entry. `enable_dma` must enable bus mastering only for this function
+    /// and return true only after confirming the change.
     ///
     /// `dma` must be a coherent DMA capability for this same PCI function.
     /// The controller must access only addresses published by the driver. Its
     /// reset and DMA-stop readbacks must reflect the actual engine state:
     /// a confirmed stop ends access to the corresponding DMA allocation.
-    /// Stream FIFOS must bound the lag between capture link and memory positions.
     ///
     /// Keep all other register writers and DMA owners away from the function,
     /// including after an unconfirmed shutdown until external quiescence is
     /// established. A quarantined mapping or allocation remains owned by the
     /// driver even after all endpoints have been dropped.
-    pub unsafe fn new(io: B, device: HdaDevice, dma: DeviceDma) -> Result<Self> {
+    pub unsafe fn new(
+        io: B,
+        device: HdaDevice,
+        dma: DeviceDma,
+        enable_dma: impl FnOnce() -> bool,
+    ) -> Result<Self> {
         if device.vendor_id() != 0x8086 || io.mapped_len() < FIRST_DESCRIPTOR {
             return Err(Error::Unsupported);
         }
@@ -109,24 +127,32 @@ impl<B: HdaIo> Controller<B> {
             return Err(Error::DmaAddress);
         }
         let dma = dma.with_constraints(constraints);
-        let rings = CommandRings {
+        let mut controller = Self {
+            io: ManuallyDrop::new(io),
+            rings: None,
+            commands_active: AtomicBool::new(false),
+            #[cfg(feature = "rdif")]
+            mapping_quarantined: AtomicBool::new(false),
+            #[cfg(feature = "rdif")]
+            positions: None,
+            #[cfg(feature = "rdif")]
+            positions_active: AtomicBool::new(false),
+            descriptors,
+            routes: [None, None],
+            #[cfg(feature = "rdif")]
+            dma: dma.clone(),
+        };
+        controller.reset_transport()?;
+        if !enable_dma() {
+            return Err(Error::Io);
+        }
+        controller.rings = Some(CommandRings {
             corb: coherent(&dma, RING_ENTRIES)?,
             rirb: coherent(&dma, RING_ENTRIES)?,
             wp: 0,
             rp: 0,
-        };
-        let mut controller = Self {
-            io: ManuallyDrop::new(io),
-            rings: Some(rings),
-            commands_active: AtomicBool::new(false),
-            #[cfg(feature = "rdif")]
-            mapping_quarantined: AtomicBool::new(false),
-            descriptors,
-            routes: [None, None],
-            #[cfg(feature = "rdif")]
-            dma,
-        };
-        controller.initialize()?;
+        });
+        controller.initialize_rings_and_routes()?;
         Ok(controller)
     }
 
@@ -152,7 +178,7 @@ impl<B: HdaIo> Controller<B> {
         self.io.read(regs::INTCTL, Dword);
     }
 
-    fn initialize(&mut self) -> Result {
+    fn reset_transport(&mut self) -> Result {
         self.set_interrupts(0);
         self.io.write(regs::GCTL, Dword, 0);
         self.wait_for(regs::GCTL, Dword, 1, 0)?;
@@ -164,8 +190,14 @@ impl<B: HdaIo> Controller<B> {
 
         self.io.write(regs::CORBCTL, Byte, 0);
         self.io.write(regs::RIRBCTL, Byte, 0);
+        self.io.write(regs::DPLBASE, Dword, 0);
         self.wait_for(regs::CORBCTL, Byte, COMMAND_DMA, 0)?;
         self.wait_for(regs::RIRBCTL, Byte, COMMAND_DMA, 0)?;
+        self.wait_for(regs::DPLBASE, Dword, regs::DP_ENABLE, 0)?;
+        Ok(())
+    }
+
+    fn initialize_rings_and_routes(&mut self) -> Result {
         if self.io.read(regs::CORBSIZE, Byte) & 64 == 0
             || self.io.read(regs::RIRBSIZE, Byte) & 64 == 0
         {
@@ -250,6 +282,68 @@ impl<B: HdaIo> Controller<B> {
     #[cfg(feature = "rdif")]
     pub(crate) fn quarantine_mapping(&self) {
         self.mapping_quarantined.store(true, Ordering::Release);
+    }
+
+    #[cfg(feature = "rdif")]
+    pub(crate) fn enable_positions(&mut self) -> Result {
+        let positions = coherent::<u32>(&self.dma, POSITION_DWORDS)?;
+        let address = positions.dma_addr().as_u64();
+        self.positions = Some(positions);
+        self.positions_active.store(true, Ordering::Relaxed);
+        fence(Ordering::SeqCst);
+        let upper = (address >> 32) as u32;
+        self.io.write(regs::DPUBASE, Dword, upper);
+        self.wait_for(regs::DPUBASE, Dword, u32::MAX, upper)?;
+        self.io
+            .write(regs::DPLBASE, Dword, address as u32 | regs::DP_ENABLE);
+        self.wait_for(
+            regs::DPLBASE,
+            Dword,
+            u32::MAX,
+            address as u32 | regs::DP_ENABLE,
+        )
+    }
+
+    #[cfg(feature = "rdif")]
+    pub(crate) fn clear_position(&self, descriptor: Descriptor) {
+        if let Some(positions) = &self.positions {
+            // SAFETY: The index is in the controller-wide position table.
+            // The selected descriptor is stopped and its status owner is held.
+            unsafe {
+                positions
+                    .as_ptr()
+                    .add(descriptor.position_index())
+                    .write_volatile(0)
+            };
+        }
+    }
+
+    #[cfg(feature = "rdif")]
+    pub(crate) fn capture_position(&self, descriptor: Descriptor) -> Option<u32> {
+        let positions = self.positions.as_ref()?;
+        // SAFETY: Each live 8-byte descriptor slot starts with an aligned
+        // little-endian DMA position. Use raw volatile access while DMA runs.
+        let position = unsafe {
+            positions
+                .as_ptr()
+                .add(descriptor.position_index())
+                .read_volatile()
+        };
+        fence(Ordering::SeqCst);
+        Some(u32::from_le(position))
+    }
+
+    #[cfg(feature = "rdif")]
+    pub(crate) fn disable_positions(&self) -> bool {
+        if !self.positions_active.load(Ordering::Acquire) {
+            return true;
+        }
+        self.io.write(regs::DPLBASE, Dword, 0);
+        if !wait_register(&*self.io, regs::DPLBASE, Dword, regs::DP_ENABLE, 0) {
+            return false;
+        }
+        self.positions_active.store(false, Ordering::Release);
+        true
     }
 
     /// The caller owns INTCTL and has already stopped the PCM streams.
@@ -339,8 +433,14 @@ impl<B: HdaIo> Drop for Controller<B> {
             forget(self.rings.take());
         }
         #[cfg(feature = "rdif")]
-        let commands_stopped =
-            commands_stopped && !self.mapping_quarantined.load(Ordering::Acquire);
+        let commands_stopped = {
+            let positions_stopped =
+                !self.mapping_quarantined.load(Ordering::Acquire) && self.disable_positions();
+            if !positions_stopped {
+                forget(self.positions.take());
+            }
+            commands_stopped && positions_stopped
+        };
         if commands_stopped {
             // SAFETY: The final controller owner releases the BAR exactly once,
             // after all published DMA engines were confirmed stopped.
@@ -367,10 +467,25 @@ pub(crate) fn write_address(io: &impl HdaIo, offset: usize, address: u64) {
 }
 
 pub(crate) fn wait_mmio(io: &impl HdaIo, offset: usize, mask: u32, value: u32) -> bool {
+    wait_register(io, offset, Byte, mask, value)
+}
+
+fn wait_register(
+    io: &impl HdaIo,
+    offset: usize,
+    width: crate::RegisterWidth,
+    mask: u32,
+    value: u32,
+) -> bool {
     let start = io.now_ns();
     for _ in 0..100_000 {
-        let status = io.read(offset, Byte);
-        if status != 0xff && status & mask == value {
+        let status = io.read(offset, width);
+        let absent = match width {
+            Byte => u32::from(u8::MAX),
+            Word => u32::from(u16::MAX),
+            Dword => u32::MAX,
+        };
+        if status != absent && status & mask == value {
             return true;
         }
         if io.now_ns().saturating_sub(start) >= 1_000_000 {

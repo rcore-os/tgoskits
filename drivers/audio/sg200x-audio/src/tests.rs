@@ -306,8 +306,8 @@ impl Fixture {
         };
         resources.crg.write(0x808, 0x0548_8101u32);
         resources.crg.write(0x80c, 0x0012_8201u32);
-        resources.crg.write(0x840, 1u32);
-        resources.crg.write(0x854, 614_400_000u32);
+        resources.crg.write(0x840, 0x3fu32);
+        resources.crg.write(0x854, 614_440_960u32);
         resources.i2s.write(0x40, 1u32 << 23);
         let dma = (*resources.dma).clone();
         let i2s = (*resources.i2s).clone();

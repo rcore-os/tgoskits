@@ -43,7 +43,8 @@ esac
 
 case ",${STARRY_GROUPED_C_SUBCASES:-}," in
     *,alsa-pcm,*)
-        if [ "$(apk --print-arch)" = x86_64 ]; then
+        IFS= read -r staging_arch < "$STARRY_STAGING_ROOT/etc/apk/arch"
+        if [ "$staging_arch" = x86_64 ]; then
             if [ ! -f "$STARRY_STAGING_ROOT/usr/include/sound/asound.h" ]; then
                 apk_add_with_retry linux-headers
             fi

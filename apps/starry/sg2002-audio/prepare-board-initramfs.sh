@@ -30,27 +30,27 @@ from pathlib import Path
 import sys
 
 workspace, output = map(Path, sys.argv[1:])
-for board in ('aka-00-sg2002', 'licheerv-nano-sg2002'):
-    template = workspace / 'os/StarryOS/configs/board' / f'{board}-board.toml'
-    names = ('board_type', 'dtb_file', 'kernel_load_addr', 'fit_load_addr', 'bootm_addr')
-    settings = {
-        key.strip(): json.loads(value)
-        for key, _, value in (line.partition('=') for line in template.read_text().splitlines())
-        if key.strip() in names
-    }
-    if set(settings) != set(names):
-        raise SystemExit(f'Missing board settings in {template}')
-    settings['dtb_file'] = str(workspace / settings['dtb_file'])
-    settings['initramfs'] = str(output / 'sg2002-audio.cpio')
-    settings['cmdline'] = (
-        'console=ttyS0,115200 earlycon=sbi riscv.fwsz=0x80000 '
-        'rdinit=/bin/sg2002-audio-check -- --initramfs'
-    )
-    settings['timeout'] = 600
-    settings['fail_regex'] = [r'\bSG2002_AUDIO_FAILED(?:\s|:|$)', r'(?i)\bpanic(?:ked)?\b']
-    lines = [f'{name} = {json.dumps(value)}' for name, value in settings.items()]
-    lines += ['', '[[shell_check_steps]]', r"success_regex = ['\bSG2002_AUDIO_BOTH_RATES_PASSED\b']"]
-    config = output / f'board-{board}.toml'
-    config.write_text('\n'.join(lines) + '\n')
-    print(config)
+board = 'licheerv-nano-sg2002'
+template = workspace / 'os/StarryOS/configs/board' / f'{board}-board.toml'
+names = ('board_type', 'dtb_file', 'kernel_load_addr', 'fit_load_addr', 'bootm_addr')
+settings = {
+    key.strip(): json.loads(value)
+    for key, _, value in (line.partition('=') for line in template.read_text().splitlines())
+    if key.strip() in names
+}
+if set(settings) != set(names):
+    raise SystemExit(f'Missing board settings in {template}')
+settings['dtb_file'] = str(workspace / settings['dtb_file'])
+settings['initramfs'] = str(output / 'sg2002-audio.cpio')
+settings['cmdline'] = (
+    'console=ttyS0,115200 earlycon=sbi riscv.fwsz=0x80000 '
+    'rdinit=/bin/sg2002-audio-check -- --initramfs'
+)
+settings['timeout'] = 600
+settings['fail_regex'] = [r'SG2002_AUDIO_FAILED(?:\s|:|$)', r'(?i)\bpanic(?:ked)?\b']
+lines = [f'{name} = {json.dumps(value)}' for name, value in settings.items()]
+lines += ['', '[[shell_check_steps]]', r"success_regex = ['SG2002_AUDIO_BOTH_RATES_PASSED\b']"]
+config = output / f'board-{board}.toml'
+config.write_text('\n'.join(lines) + '\n')
+print(config)
 PY

@@ -23,10 +23,9 @@ pub const PERIOD_BYTES: usize = PERIOD_FRAMES as usize * FRAME_BYTES;
 const BUFFER_FRAMES: u64 = PERIOD_FRAMES * PERIODS as u64;
 pub const BUFFER_BYTES: usize = BUFFER_FRAMES as usize * FRAME_BYTES;
 // QEMU's timer-driven codec has an additional 8192-byte queue in each direction.
-const CODEC_QUEUE_FRAMES: u64 = 8192 / FRAME_BYTES as u64;
-// A DMA period doubles as the minimum scheduling lead for live playback commits.
-const PLAYBACK_COMMIT_LEAD: u64 = PERIOD_FRAMES;
+pub const CODEC_QUEUE_FRAMES: u64 = 8192 / FRAME_BYTES as u64;
 const UNWRITTEN_CAPTURE_FRAME: u32 = 0xa5a5_a5a5;
+pub const NO_DMA_POSITION: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum Phase {
@@ -41,17 +40,29 @@ pub enum Phase {
 #[derive(Clone, Copy)]
 pub struct Sample {
     pub position_bytes: u32,
+    pub dma_position_bytes: u32,
     pub earliest_ns: u64,
     pub latest_ns: u64,
 }
 
 impl Sample {
     pub fn read(io: &impl HdaIo, sd: usize) -> Self {
+        Self::with_dma_position(io, sd, || None)
+    }
+
+    pub fn with_dma_position(
+        io: &impl HdaIo,
+        sd: usize,
+        read_position: impl FnOnce() -> Option<u32>,
+    ) -> Self {
         let earliest_ns = io.now_ns();
+        // Read the DMA witness first so the later link position bounds it.
+        let dma_position_bytes = read_position().unwrap_or(NO_DMA_POSITION);
         let position_bytes = io.read(sd + regs::SD_LPIB, Dword);
         let latest_ns = io.now_ns();
         Self {
             position_bytes,
+            dma_position_bytes,
             earliest_ns,
             latest_ns,
         }
@@ -60,6 +71,7 @@ impl Sample {
     pub fn origin(earliest_ns: u64) -> Self {
         Self {
             position_bytes: 0,
+            dma_position_bytes: 0,
             earliest_ns,
             latest_ns: earliest_ns,
         }
@@ -73,6 +85,13 @@ struct Cursor {
 }
 
 impl Cursor {
+    fn origin(now_ns: u64) -> Self {
+        Self {
+            frames: 0,
+            sample: Sample::origin(now_ns),
+        }
+    }
+
     fn observe(self, sample: Sample, fifo_frames: u64) -> Result<Self, Error> {
         if sample.position_bytes as usize > BUFFER_BYTES
             || sample.latest_ns < self.sample.earliest_ns
@@ -103,17 +122,23 @@ pub struct Pcm {
     run: Option<Run>,
     pub phase: Phase,
     cursor: Cursor,
+    capture_dma: Cursor,
     // Playback copies at application_frame and recycles retired periods in order.
-    // Capture copies from application_frame up to the last complete period.
+    // Capture copies from application_frame up to the observed DMA position.
     application_frame: u64,
     published_frames: u64,
     recycled_frames: u64,
     fifo_frames: u64,
+    playback_burst_frames: u64,
     pub irq_sequence: u64,
 }
 
 impl Pcm {
-    pub fn new(dma: &DeviceDma, direction: Direction) -> crate::Result<Self> {
+    pub fn new(
+        dma: &DeviceDma,
+        direction: Direction,
+        playback_burst_frames: u64,
+    ) -> crate::Result<Self> {
         let audio = coherent::<u32>(dma, BUFFER_FRAMES as usize)?;
         let mut bdl = coherent::<BufferDescriptor>(dma, PERIODS)?;
         let base = audio.dma_addr().as_u64();
@@ -135,14 +160,13 @@ impl Pcm {
             direction,
             run: None,
             phase: Phase::Idle,
-            cursor: Cursor {
-                frames: 0,
-                sample: Sample::origin(0),
-            },
+            cursor: Cursor::origin(0),
+            capture_dma: Cursor::origin(0),
             application_frame: 0,
             published_frames: 0,
             recycled_frames: 0,
             fifo_frames: 0,
+            playback_burst_frames,
             irq_sequence: 0,
         })
     }
@@ -179,10 +203,8 @@ impl Pcm {
         self.published_frames = 0;
         self.recycled_frames = 0;
         self.irq_sequence = 0;
-        self.cursor = Cursor {
-            frames: 0,
-            sample: Sample::origin(0),
-        };
+        self.cursor = Cursor::origin(0);
+        self.capture_dma = Cursor::origin(0);
         // The descriptor is confirmed stopped before prepare. Unfilled
         // playback is silence, and capture starts with a nonzero pattern so
         // a false hardware completion cannot pass a silence check.
@@ -201,7 +223,8 @@ impl Pcm {
         if self.direction == Direction::Playback && self.application_frame == 0 {
             return Err(Error::Again);
         }
-        self.cursor.sample = Sample::origin(now_ns);
+        self.cursor = Cursor::origin(now_ns);
+        self.capture_dma = Cursor::origin(now_ns);
         self.phase = Phase::Running;
         Ok(())
     }
@@ -240,8 +263,8 @@ impl Pcm {
                 self.writable(),
             ),
             Direction::Capture => (
-                self.capture_visible_frames(),
-                self.capture_visible_frames() - self.application_frame,
+                self.capture_dma.frames,
+                self.capture_dma.frames - self.application_frame,
             ),
         };
         if self.phase == Phase::Xrun {
@@ -263,12 +286,6 @@ impl Pcm {
 
     fn completed_frames(&self) -> u64 {
         self.cursor.frames / PERIOD_FRAMES * PERIOD_FRAMES
-    }
-
-    fn capture_visible_frames(&self) -> u64 {
-        // LPIB advances on the link. Up to one full programmed FIFO may
-        // still be waiting to reach coherent capture memory.
-        self.cursor.frames.saturating_sub(self.fifo_frames)
     }
 
     pub fn service(
@@ -305,6 +322,20 @@ impl Pcm {
             if next.frames - self.application_frame >= BUFFER_FRAMES {
                 return Err(Error::Xrun);
             }
+            // HDA 1.0a §3.3.32 publishes capture position after the
+            // corresponding writes reach globally visible memory. LPIB
+            // can bound overwrite but cannot publish any readable bytes.
+            let dma = self.capture_dma.observe(
+                Sample {
+                    position_bytes: sample.dma_position_bytes,
+                    ..sample
+                },
+                self.fifo_frames,
+            )?;
+            if dma.frames > next.frames {
+                return Err(Error::Xrun);
+            }
+            self.capture_dma = dma;
             return Ok(true);
         }
         if next.frames > self.published_frames
@@ -365,7 +396,7 @@ impl Pcm {
         let live = self.check_window(io, sd, self.cursor, after, until)?;
         if live
             .frames
-            .saturating_add(self.fifo_frames + PLAYBACK_COMMIT_LEAD)
+            .saturating_add(self.fifo_frames + self.playback_burst_frames + 1)
             >= until
         {
             return Err(Error::Xrun);
@@ -373,13 +404,27 @@ impl Pcm {
         Ok(live)
     }
 
-    pub fn write(&mut self, run: Run, pcm: &[u8]) -> Result<u32, Error> {
+    pub fn write(
+        &mut self,
+        io: &impl HdaIo,
+        sd: usize,
+        run: Run,
+        pcm: &[u8],
+    ) -> Result<u32, Error> {
         self.validate(run)?;
-        let result = self.write_pcm(pcm);
+        let result = self.stage_pcm(pcm).and_then(|accepted| {
+            if accepted != 0 && self.phase == Phase::Running && self.irq_sequence != 0 {
+                // Previously consumed IOC work already authorized the
+                // retired space. Copy the caller's bytes into staging before
+                // taking a fresh hardware window, then commit immediately.
+                self.publish_playback(io, sd)?;
+            }
+            Ok(accepted)
+        });
         self.record_xrun(result)
     }
 
-    fn write_pcm(&mut self, pcm: &[u8]) -> Result<u32, Error> {
+    fn stage_pcm(&mut self, pcm: &[u8]) -> Result<u32, Error> {
         if self.direction != Direction::Playback || !pcm.len().is_multiple_of(FRAME_BYTES) {
             return Err(Error::Invalid);
         }
@@ -406,7 +451,7 @@ impl Pcm {
             self.published_frames = end;
         } else {
             // The caller can reuse its slice immediately. IRQ service alone
-            // owns the live DMA commit, after a fresh retirement witness.
+            // must already have been consumed before live DMA commit.
             let staging = self.playback_staging.as_mut().ok_or(Error::BadState)?;
             for (frame, sample) in samples {
                 staging[(frame % BUFFER_FRAMES) as usize] = u32::from_ne_bytes(*sample);
@@ -448,7 +493,7 @@ impl Pcm {
         if pcm.is_empty() {
             return Ok(0);
         }
-        let frames = (self.capture_visible_frames() - self.application_frame)
+        let frames = (self.capture_dma.frames - self.application_frame)
             .min((pcm.len() / FRAME_BYTES) as u64)
             .min(PERIOD_FRAMES);
         if frames == 0 {
@@ -457,8 +502,7 @@ impl Pcm {
         let start = self.application_frame;
         let end = start + frames;
         let until = start.checked_add(BUFFER_FRAMES).ok_or(Error::Xrun)?;
-        let after = end.checked_add(self.fifo_frames).ok_or(Error::Xrun)?;
-        let before = self.check_window(io, sd, self.cursor, after, until)?;
+        let before = self.check_window(io, sd, self.cursor, end, until)?;
         let bytes = frames as usize * FRAME_BYTES;
         fence(Ordering::SeqCst);
         for (frame, sample) in
@@ -467,7 +511,7 @@ impl Pcm {
             *sample = self.load_frame(frame).to_ne_bytes();
         }
         fence(Ordering::SeqCst);
-        self.check_window(io, sd, before, after, until)?;
+        self.check_window(io, sd, before, end, until)?;
         pcm[..bytes].copy_from_slice(&staging[..bytes]);
         self.application_frame = end;
         Ok(frames as u32)

@@ -27,6 +27,8 @@ mod irq;
 #[cfg(test)]
 mod tests;
 
+pub use frontend::AudioClockRegisters;
+
 const STREAM: StreamId = StreamId(0);
 const GROUP: GroupId = GroupId(0);
 const CONTROL_RETRY: Duration = Duration::from_micros(100);
@@ -79,6 +81,13 @@ pub struct Sg200xAudio {
 }
 
 impl Sg200xAudio {
+    /// Reads the clock registers without changing firmware configuration.
+    ///
+    /// Use this before transferring the device to its endpoint owners.
+    pub fn clock_registers(&self) -> AudioClockRegisters {
+        self.capture.frontend.clock_registers()
+    }
+
     /// Binds stopped hardware and keeps its register mappings alive.
     ///
     /// `now_ns` is a monotonic nanosecond clock usable from either task owner.
@@ -182,6 +191,13 @@ impl AudioDevice for Sg200xAudio {
             route,
             fifo,
         } = *self;
+        let clocks = capture.frontend.clock_registers();
+        let configs: Box<[_]> = configurations()
+            .filter(|config| clocks.divider(config.rate_hz).is_some())
+            .collect();
+        if configs.is_empty() {
+            return Err(Error::Unsupported);
+        }
         let registers = capture.registers.clone();
         let irqs = registers.endpoints();
         let capture = Arc::new(SharedCapture {
@@ -193,7 +209,7 @@ impl AudioDevice for Sg200xAudio {
                 id: STREAM,
                 direction: Direction::Capture,
                 group: GROUP,
-                configs: configurations().collect(),
+                configs,
             }]),
             control: Box::new(ControlPort {
                 capture: capture.clone(),

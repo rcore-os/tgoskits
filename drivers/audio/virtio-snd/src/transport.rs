@@ -273,6 +273,7 @@ impl<C: ConfigurationAccess + Send> TaskTransport for Pci<C> {
         if !self.reset() {
             return Err(Error::ShutdownUnconfirmed);
         }
+        self.enable_bus_master()?;
         let status = DeviceStatus::ACKNOWLEDGE | DeviceStatus::DRIVER;
         self.set_status(status);
         let offered = Feature::from_bits_truncate(self.read_device_features());

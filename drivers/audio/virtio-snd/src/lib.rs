@@ -50,9 +50,9 @@ struct Pcm<H: Hal> {
 }
 
 impl<H: Hal + 'static> VirtioSound<H> {
-    /// Probes an assigned modern VirtIO-Sound PCI function with memory decoding and bus
-    /// mastering enabled, MSI-X disabled and INTx masked. `bars` gives the assigned
-    /// memory BAR `(base, size)` pairs indexed by PCI BAR number. Use `None` for I/O
+    /// Resets and probes an assigned modern VirtIO-Sound PCI function.
+    /// `bars` gives the assigned memory BAR `(base, size)` pairs indexed by
+    /// PCI BAR number. Use `None` for I/O
     /// BARs, unused slots and the upper slots of 64-bit BARs.
     /// `map` returns owning mappings for those memory BARs. `now_ns` provides a
     /// monotonic nanosecond clock for the one-second control command deadline.
@@ -69,6 +69,9 @@ impl<H: Hal + 'static> VirtioSound<H> {
     /// that preserves the VirtIO transport and DMA state. `config` must describe that
     /// function, `bars` must describe its currently assigned memory BARs, and `map` must
     /// map those ranges with device memory attributes.
+    /// The function must have memory decoding enabled. Bus mastering, MSI-X
+    /// and other interrupt delivery must be disabled. The driver enables bus
+    /// mastering after reset and unmasks INTx after the handler is installed.
     /// The HAL must supply coherent DMA allocations addressable by this function. Queue
     /// rings and PCM packets use the bus addresses from `Hal::dma_alloc` directly.
     pub unsafe fn new_pci<C: ConfigurationAccess + Send + 'static>(

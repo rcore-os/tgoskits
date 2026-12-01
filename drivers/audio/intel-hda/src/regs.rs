@@ -14,6 +14,10 @@ pub const RINTCNT: usize = 0x5a;
 pub const RIRBCTL: usize = 0x5c;
 pub const RIRBSTS: usize = 0x5d;
 pub const RIRBSIZE: usize = 0x5e;
+pub const DPLBASE: usize = 0x70;
+#[cfg(feature = "rdif")]
+pub const DPUBASE: usize = 0x74;
+pub const DP_ENABLE: u32 = 1;
 
 pub const GIE: u32 = 1 << 31;
 pub const CIE: u32 = 1 << 30;

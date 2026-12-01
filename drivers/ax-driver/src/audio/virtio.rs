@@ -24,15 +24,15 @@ fn probe_pci(mut probe: ProbePci<'_>) -> Result<(), OnProbeError> {
     let info = probe.info();
     let binding = binding_info_from_pci(info, PciIrqRequirement::Required)?;
     // The shared VirtIO HAL uses direct DMA without cache maintenance.
-    if !info.dma_coherent {
+    if !info.dma_coherent || info.iommu.is_some() {
         return Err(OnProbeError::other(
-            "VirtIO Sound requires coherent PCI DMA",
+            "VirtIO Sound requires direct and coherent PCI DMA",
         ));
     }
     let endpoint = probe.endpoint_mut();
     let bars = super::pci::probe_memory_bars(endpoint)?;
     super::pci::select_intx(endpoint)?;
-    let (bdf, config) = crate::pci::take_virtio_pci_endpoint(endpoint, DeviceType::Sound, true)?;
+    let (bdf, config) = crate::pci::take_virtio_pci_endpoint(endpoint, DeviceType::Sound)?;
     // SAFETY: The sequenced PCI probe has taken the matched function and the
     // retained config access is exclusive to this driver. BAR sizing ran with
     // decoding disabled and restored the assigned ranges. ioremap uses device

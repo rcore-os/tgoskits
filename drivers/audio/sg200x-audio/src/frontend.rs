@@ -3,6 +3,46 @@
 // Copyright 2020 CVITEK Inc.; Copyright 2018 CVITEK (author: EthanChen).
 use crate::{Error, Mmio, io_fence};
 
+const PLL_G2_UPDATING_MIPIMPLL_APLL0: u32 = 3;
+const SYNTH_FULL_RATE: u32 = 1;
+const APLL_SYNTH_ENABLE: u32 = 1 << 2;
+const PLL_RATE_FIELDS: u32 = (0x7f << 17) | (0x7f << 8) | 0x7f;
+
+/// Read-only snapshot of the firmware clock configuration used by SG2002 capture.
+#[derive(Clone, Copy, Debug)]
+pub struct AudioClockRegisters {
+    pub oscillator_hz: u32,
+    pub pll_g2_status: u32,
+    pub mipimpll_csr: u32,
+    pub apll0_csr: u32,
+    pub pll_g2_synth_control: u32,
+    pub apll_synth_control: u32,
+    pub apll_synth_set: u32,
+    pub sdma_aud0_divider: u32,
+    pub sdma_aud3_divider: u32,
+}
+
+impl AudioClockRegisters {
+    pub(super) fn divider(self, rate: u32) -> Option<u32> {
+        if self.pll_g2_status & PLL_G2_UPDATING_MIPIMPLL_APLL0 != 0 {
+            return None;
+        }
+        let source = match rate {
+            16_000 => 16_384_000,
+            48_000 => 24_576_000,
+            _ => return None,
+        };
+        audio_divider(
+            self.oscillator_hz,
+            self.mipimpll_csr,
+            self.apll0_csr,
+            self.pll_g2_synth_control,
+            self.apll_synth_set,
+            source,
+        )
+    }
+}
+
 pub(super) struct Frontend {
     adc: Mmio,
     dac: Mmio,
@@ -41,25 +81,26 @@ impl Frontend {
         }
     }
 
+    pub fn clock_registers(&self) -> AudioClockRegisters {
+        AudioClockRegisters {
+            oscillator_hz: self.oscillator_hz,
+            pll_g2_status: self.crg.read(0x804),
+            mipimpll_csr: self.crg.read(0x808),
+            apll0_csr: self.crg.read(0x80c),
+            pll_g2_synth_control: self.crg.read(0x840),
+            apll_synth_control: self.crg.read(0x850),
+            apll_synth_set: self.crg.read(0x854),
+            sdma_aud0_divider: self.crg.read(0x98),
+            sdma_aud3_divider: self.crg.read(0xa4),
+        }
+    }
+
     pub fn begin_prepare(&self, i2s: &Mmio, rate: u32) -> Result<(), Error> {
         self.disable();
-        let source = match rate {
-            16_000 => 16_384_000,
-            48_000 => 24_576_000,
-            _ => return Err(Error::Invalid),
-        };
-        if self.crg.read::<u32>(0x804) & 3 != 0 {
-            return Err(Error::Unsupported);
-        }
-        let div = audio_divider(
-            self.oscillator_hz,
-            self.crg.read(0x808),
-            self.crg.read(0x80c),
-            self.crg.read(0x840),
-            self.crg.read(0x854),
-            source,
-        )
-        .ok_or(Error::Unsupported)?;
+        let div = self
+            .clock_registers()
+            .divider(rate)
+            .ok_or(Error::Unsupported)?;
         for offset in [0x98, 0xa4] {
             update(&self.crg, offset, 0x00ff_0308, (div << 16) | 8);
         }
@@ -140,15 +181,29 @@ fn audio_divider(
     synth_set: u32,
     source: u32,
 ) -> Option<u32> {
-    let parent = pll_rate(u64::from(oscillator), mipi)?;
-    let reference = if synth_control & 1 == 0 {
-        parent / 2
+    let oscillator = u64::from(oscillator);
+    let reference = if synth_control & APLL_SYNTH_ENABLE == 0 {
+        oscillator
     } else {
-        parent
+        let parent = pll_rate(oscillator, mipi)?;
+        let full_rate = synth_control & SYNTH_FULL_RATE != 0;
+        if full_rate
+            && parent == 900_000_000
+            && synth_set == 614_440_960
+            && matches!(apll & PLL_RATE_FIELDS, 0x0012_0201 | 0x0020_0201)
+        {
+            // The Sophgo SG200x FSBL programs this value in both ND and OD
+            // and specifies 98.304 MHz nominal. The programmed reference
+            // is about 66.7 ppm below nominal. Use the firmware's nominal
+            // reference solely to pick the corresponding audio divisor.
+            98_304_000
+        } else {
+            let synth_clock = if full_rate { parent } else { parent / 2 };
+            synth_clock
+                .checked_mul(1 << 26)?
+                .checked_div(u64::from(synth_set))?
+        }
     };
-    let reference = reference
-        .checked_mul(1 << 26)?
-        .checked_div(u64::from(synth_set))?;
     let rate = pll_rate(reference, apll)?;
     let divisor = rate.checked_div(u64::from(source))?;
     (rate.is_multiple_of(u64::from(source)) && (1..=255).contains(&divisor))
@@ -162,24 +217,38 @@ mod tests {
     #[test]
     fn dividers_follow_both_firmware_pll_profiles_without_reprogramming_pll() {
         for (apll, expected) in [(0x0012_8201, [27, 18]), (0x0020_8201, [48, 32])] {
-            for (source, div) in [16_384_000, 24_576_000].into_iter().zip(expected) {
-                assert_eq!(
-                    audio_divider(25_000_000, 0x0548_8101, apll, 1, 614_400_000, source),
-                    Some(div)
-                );
+            for synth_set in [614_400_000, 614_440_960] {
+                for (source, div) in [16_384_000, 24_576_000].into_iter().zip(expected) {
+                    assert_eq!(
+                        audio_divider(25_000_000, 0x0548_8101, apll, 0x3f, synth_set, source),
+                        Some(div),
+                    );
+                }
             }
         }
+        for (oscillator_hz, apll, synth_control, synth_set) in [
+            (24_000_000, 0x0012_8201, 0x3f, 614_440_960),
+            (25_000_000, 0x0010_8201, 0x3f, 614_440_960),
+            (25_000_000, 0x0012_8201, 0x3b, 614_400_000),
+            (25_000_000, 0x0012_8201, 0x3f, 614_440_961),
+            (25_000_000, 0x0012_8201, 0x3f, 0),
+        ] {
+            assert_eq!(
+                audio_divider(
+                    oscillator_hz,
+                    0x0548_8101,
+                    apll,
+                    synth_control,
+                    synth_set,
+                    16_384_000
+                ),
+                None
+            );
+        }
+        // In integer mode the APLL takes its reference directly from XTAL.
         assert_eq!(
-            audio_divider(
-                24_000_000,
-                0x0548_8101,
-                0x0012_8201,
-                1,
-                614_400_000,
-                16_384_000
-            ),
-            None
+            audio_divider(24_576_000, 0, (18 << 17) | 0x101, 0, 0, 16_384_000),
+            Some(27)
         );
-        assert_eq!(audio_divider(25_000_000, 0, 0, 0, 0, 16_384_000), None);
     }
 }

@@ -6,6 +6,8 @@
 
 平台映射 `Resources`、分配 `DmaRoute` 对应的通道和握手、初始化共享路由，再调用 `Sg200xAudio::new(resources, route, allocator, now_ns)`。`now_ns` 返回单调纳秒计数。平台负责串行化共享 DMAC、CRG、复位和 AIAO 寄存器的探测配置，并保证使用期间的音频时钟及 DMAC 全局使能和 IRQ 门控稳定。
 
+平台可在设备登记前通过 `clock_registers()` 读取固件留下的晶振频率、PLL 状态、APLL synthesizer 和 AUD0/AUD3 分频寄存器。Sophgo SG200x FSBL 的 ND 和 OD 都用 `0x249fa000` 表示标称 98.304 MHz 的 APLL 合成参考，按寄存器公式计算约低 66.7 ppm。驱动识别该配置并按固件标称分频，其他时钟配置仍须满足整比分频。驱动只设置本设备使用的 AUD0/AUD3 分频。[Sophgo SG200x FSBL](https://github.com/sophgo/fsbl/blob/sg200x-dev/plat/cv181x/platform.c) · [Sipeed SDK FSBL](https://github.com/sipeed/LicheeRV-Nano-Build/blob/d4003f15b35d43ad4842f427050ab2bba0114fa5/fsbl/plat/cv181x/platform.c)
+
 `AudioDevice::into_parts()` 返回一个 capture stream、一个 capture data group，以及两个可移动的 `HardIrq`。平台按下表注册不可重入的回调，并在开始采集前启用注册。物理 DMAC IRQ 可以由多个通道共享，每个消费者只确认自己占用的通道状态。
 
 | `IrqSourceId` | 固件中断 | 硬中断处理 |
@@ -31,4 +33,4 @@
 
 寄存器配置参考 Sipeed SDK 提交 `d4003f15b35d43ad4842f427050ab2bba0114fa5`。[ADC](https://github.com/sipeed/LicheeRV-Nano-Build/blob/d4003f15b35d43ad4842f427050ab2bba0114fa5/linux_5.10/sound/soc/cvitek/cv181xadc.c) · [I²S](https://github.com/sipeed/LicheeRV-Nano-Build/blob/d4003f15b35d43ad4842f427050ab2bba0114fa5/linux_5.10/sound/soc/cvitek/cv1835_i2s.c) · [DMA](https://github.com/sipeed/LicheeRV-Nano-Build/blob/d4003f15b35d43ad4842f427050ab2bba0114fa5/linux_5.10/drivers/dma/cvitek/cvitek-dma.c)
 
-#2497 记录了 LicheeRV Nano 上的两档 `arecord` 采集和生命周期诊断，以及首次录音约两秒的启动瞬态。当前 `rdif-audio` v0.2 接入仍需以实体板卡结果确认两档采集、故障通知和停止行为。
+#2497 记录了 LicheeRV Nano 上的两档 `arecord` 采集和生命周期诊断，以及首次录音约两秒的启动瞬态。本次迁移在 LicheeRV Nano 上通过 StarryOS PCM 运行两档诊断。测试从临时 FIT initramfs 启动，覆盖采集、停止与重新打开。 [录音诊断](../../../apps/starry/sg2002-audio/README.md)

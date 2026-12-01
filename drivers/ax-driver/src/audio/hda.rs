@@ -3,7 +3,6 @@ use alloc::format;
 use core::time::Duration;
 
 use intel_hda::{Clock, Controller, MappedHdaIo, identify};
-use pcie::CommandRegister;
 use rdrive::probe::{OnProbeError, pci::ProbePci};
 
 use super::PlatformDeviceAudio;
@@ -53,28 +52,24 @@ fn probe_pci(mut probe: ProbePci<'_>) -> Result<(), OnProbeError> {
         .map_err(|error| OnProbeError::other(format!("HDA mapping failed: {error}")))?;
     super::pci::select_intx(probe.endpoint_mut())?;
     let mut endpoint = probe.take_endpoint();
-    // Keep INTx masked during controller reset and synchronous codec discovery.
-    endpoint.update_command(|mut command| {
-        command.insert(
-            CommandRegister::MEMORY_ENABLE
-                | CommandRegister::BUS_MASTER_ENABLE
-                | CommandRegister::INTERRUPT_DISABLE,
-        );
-        command
-    });
     // SAFETY: PCI enumeration transferred this supported HDA function to this
     // driver. The device mapping covers its assigned BAR0, and MappedHdaIo
     // owns it and performs the required register accesses. The coherent DMA
     // capability belongs to this function. HDA reset and stop readbacks grant
-    // ownership of the DMA memory, and an unconfirmed stop retains it.
-    let controller = unsafe { Controller::new(MappedHdaIo::new(mmio, PlatformClock), device, dma) }
-        .map_err(|error| OnProbeError::other(format!("HDA initialization failed: {error}")))?;
+    // ownership of the DMA memory, and an unconfirmed stop retains it. PCI
+    // bus mastering remains disabled until the controller confirms reset.
+    let controller = unsafe {
+        Controller::new(MappedHdaIo::new(mmio, PlatformClock), device, dma, || {
+            super::pci::set_bus_master(&mut endpoint, true)
+        })
+    }
+    .map_err(|error| {
+        super::pci::set_bus_master(&mut endpoint, false);
+        OnProbeError::other(format!("HDA initialization failed: {error}"))
+    })?;
     // The initialized controller has all INTCTL sources masked. The runtime
     // installs its action before starting a stream and unmasking its source.
-    endpoint.update_command(|mut command| {
-        command.remove(CommandRegister::INTERRUPT_DISABLE);
-        command
-    });
+    super::pci::unmask_intx(&mut endpoint);
     log::info!(
         "registered HDA audio with PCI INTx at {}",
         probe.info().address
