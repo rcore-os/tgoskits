@@ -1,7 +1,7 @@
 use alloc::sync::Arc;
 use core::ops::DerefMut;
 
-use ax_fs_ng::{FS_CONTEXT, FsContext};
+use ax_fs_ng::{FS_CONTEXT, FsContextScope, exclusive_fs_context};
 use linux_raw_sys::general::{
     CLONE_FILES, CLONE_FS, CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID,
     CLONE_NEWUSER, CLONE_NEWUTS,
@@ -33,11 +33,24 @@ fn may_join(thread: &Thread) -> bool {
     thread.cred().has_cap_sys_admin() && thread.proc_data.namespace_snapshot().in_initial_user_ns()
 }
 
+fn join_mount_namespace(
+    thread: &Thread,
+    namespace: Arc<axfs_ng_vfs::MountNamespace>,
+) -> crate::StarryResult<()> {
+    if !thread.cred().has_cap_sys_chroot() {
+        return Err(StarryError::OperationNotPermitted);
+    }
+    exclusive_fs_context()?.lock().set_mount_namespace(namespace)?;
+    thread.proc_data.set_root_path("/".into());
+    thread.proc_data.set_cwd_path("/".into());
+    Ok(())
+}
+
 type SharedFileTable = Arc<RawSpinRwLock<FileTable>>;
 
 struct PreparedUnshare {
     file_table: Option<SharedFileTable>,
-    fs_context: Option<Arc<ax_block::os::sync::Mutex<FsContext>>>,
+    fs_context: Option<FsContextScope>,
     nsproxy: Option<NsProxy>,
 }
 
@@ -82,11 +95,8 @@ impl PreparedUnshare {
             let mut fs_context = ax_fs_ng::vfs::current_fs_context().lock().clone();
             if want_mount_namespace {
                 fs_context.unshare_mount_namespace()?;
-                if let Some(nsproxy) = &mut nsproxy {
-                    nsproxy.unshare_mnt();
-                }
             }
-            Some(fs_context.into_shared())
+            Some(FsContextScope::new(fs_context))
         } else {
             None
         };
@@ -245,11 +255,9 @@ fn setns_via_nsfd(
     match nsfd {
         NsFd::Uts(ns) => nsproxy.set_ns_uts(ns.clone()),
         NsFd::Ipc(ns) => nsproxy.set_ns_ipc(ns.clone()),
-        NsFd::Mnt { ns, fs_ns } => {
-            ax_fs_ng::vfs::current_fs_context()
-                .lock()
-                .set_mount_namespace(fs_ns.clone())?;
-            nsproxy.set_ns_mnt(ns.clone());
+        NsFd::Mnt(ns) => {
+            join_mount_namespace(thread, ns.clone())?;
+            return Ok(0);
         }
         NsFd::Pid(ns) => nsproxy.set_ns_pid(ns.clone()),
         NsFd::Net(ns) => nsproxy.set_ns_net(ns.clone()),
@@ -292,7 +300,7 @@ fn setns_via_pidfd(
             .ok_or(StarryError::NoSuchProcess)?;
         let fs_context = task
             .as_thread()
-            .clone_scope_item(&FS_CONTEXT)
+            .fs_context()
             .ok_or(StarryError::NoSuchProcess)?;
         Some(fs_context.lock().mount_namespace().clone())
     } else {
@@ -333,11 +341,8 @@ fn setns_via_pidfd(
     if nstype & CLONE_NEWIPC != 0 {
         nsproxy.set_ns_ipc(target_nsproxy.ipc_ns.clone());
     }
-    if nstype & CLONE_NEWNS != 0 {
-        ax_fs_ng::vfs::current_fs_context()
-            .lock()
-            .set_mount_namespace(target_mnt_fs_ns.expect("target mount namespace captured"))?;
-        nsproxy.set_ns_mnt(target_nsproxy.mnt_ns.clone());
+    if let Some(namespace) = target_mnt_fs_ns {
+        join_mount_namespace(thread, namespace)?;
     }
     if nstype & CLONE_NEWPID != 0 {
         nsproxy.set_ns_pid(target_proc.identity().active_namespace());

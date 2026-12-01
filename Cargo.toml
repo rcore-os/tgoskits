@@ -56,6 +56,8 @@ members = [
     "components/ctor_bare/ctor_bare",
     "components/ctor_bare/ctor_bare_macros",
     "fs/ax-fs-ng",
+    "fs/axfs-backends",
+    "fs/axfs-backends/ramfs",
     "fs/ax-block",
     "fs/axfs-ng-vfs",
     "fs/rsext4",
@@ -170,6 +172,8 @@ virtio-drivers = { version = "0.13.0", default-features = false }
 virtio-gpu = { version = "0.1", path = "drivers/gpu/virtio-gpu" }
 ax-block = { version = "0.1", path = "fs/ax-block" }
 ax-fs-ng = { version = "0.11", path = "fs/ax-fs-ng" }
+axfs-backends = { version = "0.1", path = "fs/axfs-backends" }
+axfs-ramfs = { version = "0.1", path = "fs/axfs-backends/ramfs" }
 ax-hal = { version = "0.8.4", path = "os/arceos/modules/axhal" }
 irq-framework = { version = "0.5", path = "components/irq-framework" }
 ax-input = { version = "0.7", path = "os/arceos/modules/axinput" }

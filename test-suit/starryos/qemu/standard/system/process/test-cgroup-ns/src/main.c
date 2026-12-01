@@ -10,6 +10,7 @@
 #include <string.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -24,6 +25,11 @@
 #define CHILD_GROUP PARENT_GROUP "/child"
 #define SIBLING_GROUP GLOBAL_MOUNT "/sibling"
 #define LIFETIME_GROUP GLOBAL_MOUNT "/lifetime"
+
+#define FSOPEN_CLOEXEC 0x00000001
+#define FSCONFIG_CMD_CREATE 6
+#define FSMOUNT_CLOEXEC 0x00000001
+#define MOVE_MOUNT_F_EMPTY_PATH 0x00000004
 
 struct clone_check {
     unsigned long long parent_ns_id;
@@ -327,7 +333,34 @@ static void test_namespace_and_mount_lifetime(int restore_nsfd)
         if (unshare(CLONE_NEWCGROUP) != 0) {
             fail("unshare lifetime cgroup namespace");
         }
-        mount_cgroup2(LIFETIME_MOUNT);
+        int own_nsfd = open("/proc/self/ns/cgroup", O_RDONLY | O_CLOEXEC);
+        if (own_nsfd < 0) {
+            fail("open own cgroup namespace");
+        }
+        int fsfd = syscall(SYS_fsopen, "cgroup2", FSOPEN_CLOEXEC);
+        if (fsfd < 0) {
+            fail("fsopen cgroup2");
+        }
+        if (setns(restore_nsfd, CLONE_NEWCGROUP) != 0) {
+            fail("switch namespace before cgroup2 CREATE");
+        }
+        if (syscall(SYS_fsconfig, fsfd, FSCONFIG_CMD_CREATE, NULL, NULL, 0) != 0) {
+            fail("fsconfig CREATE cgroup2");
+        }
+        int mfd = syscall(SYS_fsmount, fsfd, FSMOUNT_CLOEXEC, 0);
+        if (mfd < 0) {
+            fail("fsmount cgroup2");
+        }
+        close(fsfd);
+        if (syscall(SYS_move_mount, mfd, "", AT_FDCWD, LIFETIME_MOUNT,
+                    MOVE_MOUNT_F_EMPTY_PATH) != 0) {
+            fail("move_mount cgroup2");
+        }
+        close(mfd);
+        if (setns(own_nsfd, CLONE_NEWCGROUP) != 0) {
+            fail("restore lifetime cgroup namespace");
+        }
+        close(own_nsfd);
         expect_proc_path("0::/\n");
         if (write(ready_pipe[1], "R", 1) != 1) {
             fail("signal lifetime ready");
@@ -346,6 +379,7 @@ static void test_namespace_and_mount_lifetime(int restore_nsfd)
         fail("read lifetime ready");
     }
     close(ready_pipe[0]);
+    expect_pid_membership(LIFETIME_MOUNT "/cgroup.procs", pid, 1);
 
     char namespace_path[64];
     if (snprintf(namespace_path, sizeof(namespace_path),

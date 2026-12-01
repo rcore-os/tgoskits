@@ -2,7 +2,7 @@
 
 use alloc::{boxed::Box, collections::VecDeque, string::String, sync::Arc};
 
-use super::{CachedFile, readahead::PrefetchRequest};
+use super::{CacheIo, readahead::PrefetchRequest};
 use crate::{
     BlockError, BlockResult,
     os::{BlockNotification, BlockRuntimeOps, BlockThread, runtime_ops, sync::Mutex},
@@ -11,7 +11,7 @@ use crate::{
 const MAX_QUEUED_WINDOWS: usize = 16;
 
 struct PrefetchJob {
-    file: CachedFile,
+    file: CacheIo,
     attempt: PrefetchRequest,
 }
 
@@ -122,9 +122,9 @@ pub(crate) fn start_background_readahead(runtime: &'static dyn BlockRuntimeOps) 
     PREFETCH.start(runtime).map(|_| ())
 }
 
-impl CachedFile {
+impl CacheIo {
     pub(super) fn prefetch_after_read(&self, number: u32) {
-        if self.in_memory {
+        if self.in_memory() {
             return;
         }
         let Ok(runtime) = runtime_ops() else {

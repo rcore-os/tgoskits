@@ -6,7 +6,6 @@
 //! interface's [`TunShared`] queues.
 
 use alloc::sync::Arc;
-use core::any::Any;
 
 use ax_net::{InterfaceKind, TunShared};
 use axfs_ng_vfs::{NodeFlags, VfsError, VfsResult};
@@ -16,8 +15,8 @@ use linux_raw_sys::general::CAP_NET_ADMIN;
 
 use crate::{
     StarryError,
+    device::DeviceDriver,
     mm::UserPtr,
-    pseudofs::DeviceOps,
     sync::{Mutex, RawSpinLock},
     task::UserTaskRef,
 };
@@ -214,7 +213,7 @@ fn frame_protocol(kind: InterfaceKind, frame: &[u8]) -> u16 {
     }
 }
 
-impl DeviceOps for TunFile {
+impl DeviceDriver for TunFile {
     fn read_at(&self, buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
         let attachment = self.attached()?;
         let frame = attachment.shared.pop_tx().ok_or(VfsError::WouldBlock)?;
@@ -283,10 +282,6 @@ impl DeviceOps for TunFile {
                 }
             }
         }
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 
     fn as_pollable(&self) -> Option<&dyn Pollable> {

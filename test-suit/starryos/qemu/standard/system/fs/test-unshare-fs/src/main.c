@@ -7,7 +7,7 @@
  * Scenarios:
  *   1. unshare(CLONE_FS) on independent task → returns 0.
  *   2. unshare(CLONE_FILES) in one thread leaves sibling fd tables unchanged.
- *   3. a failed combined unshare leaves FD, FS, and namespace state unchanged.
+ *   3. combined unshare preserves the cwd even after its directory name is removed.
  *   4. a pending CLONE_NEWPID survives a later namespace unshare.
  *   5. clone(CLONE_FS) → share cwd → child unshare(CLONE_FS) → cwd
  *      isolation: child chdir must not affect parent cwd.
@@ -62,17 +62,17 @@ struct files_unshare_arg {
     int close_rc;
 };
 
-struct rollback_arg {
+struct unshare_observer {
     pthread_mutex_t mutex;
     pthread_cond_t condition;
     int fd;
     int ready;
     int check_fd;
-    int fd_is_closed;
+    int fd_is_open;
     int observer_wait_error;
 };
 
-static int wait_for_rollback_flag(pthread_cond_t *condition,
+static int wait_for_observer_flag(pthread_cond_t *condition,
                                   pthread_mutex_t *mutex,
                                   const int *flag)
 {
@@ -128,13 +128,13 @@ static void test_thread_unshare_files_isolation(void) {
     printf("UNSHARE_FILES_THREAD_ISOLATION_PASSED\n");
 }
 
-static void *check_shared_fd_after_failed_unshare(void *opaque) {
-    struct rollback_arg *arg = opaque;
+static void *check_sibling_fd(void *opaque) {
+    struct unshare_observer *arg = opaque;
 
     pthread_mutex_lock(&arg->mutex);
     arg->ready = 1;
     pthread_cond_signal(&arg->condition);
-    arg->observer_wait_error = wait_for_rollback_flag(
+    arg->observer_wait_error = wait_for_observer_flag(
         &arg->condition, &arg->mutex, &arg->check_fd);
     pthread_mutex_unlock(&arg->mutex);
 
@@ -142,7 +142,7 @@ static void *check_shared_fd_after_failed_unshare(void *opaque) {
         return NULL;
 
     errno = 0;
-    arg->fd_is_closed = fcntl(arg->fd, F_GETFD) == -1 && errno == EBADF;
+    arg->fd_is_open = fcntl(arg->fd, F_GETFD) >= 0;
     return NULL;
 }
 
@@ -155,74 +155,76 @@ static ino_t current_uts_inode(void) {
     return st.st_ino;
 }
 
-static void test_failed_unshare_rolls_back_all_state(void) {
+static void test_combined_unshare_preserves_deleted_cwd(void) {
     ino_t original_uts_inode = current_uts_inode();
     int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
-    check(fd >= 0, "open fd shared across failed unshare");
+    check(fd >= 0, "open fd shared before combined unshare");
 
-    struct rollback_arg arg = {
+    struct unshare_observer arg = {
         .mutex = PTHREAD_MUTEX_INITIALIZER,
         .fd = fd,
     };
     pthread_condattr_t condition_attr;
     check(pthread_condattr_init(&condition_attr) == 0,
-          "initialize rollback observer condition attributes");
+          "initialize observer condition attributes");
     check(pthread_condattr_setclock(&condition_attr, CLOCK_MONOTONIC) == 0,
-          "select monotonic rollback observer timeout clock");
+          "select monotonic observer timeout clock");
     check(pthread_cond_init(&arg.condition, &condition_attr) == 0,
-          "initialize rollback observer condition");
+          "initialize observer condition");
     check(pthread_condattr_destroy(&condition_attr) == 0,
-          "destroy rollback observer condition attributes");
+          "destroy observer condition attributes");
     pthread_t worker;
-    check(pthread_create(&worker, NULL, check_shared_fd_after_failed_unshare, &arg) == 0,
-          "create failed-unshare rollback observer");
+    check(pthread_create(&worker, NULL, check_sibling_fd, &arg) == 0,
+          "create combined-unshare observer");
 
     pthread_mutex_lock(&arg.mutex);
-    int observer_ready_error = wait_for_rollback_flag(
+    int observer_ready_error = wait_for_observer_flag(
         &arg.condition, &arg.mutex, &arg.ready);
     pthread_mutex_unlock(&arg.mutex);
     check(observer_ready_error == 0,
-          "rollback observer reaches ready phase (wait_error=%d, ready=%d)",
+          "observer reaches ready phase (wait_error=%d, ready=%d)",
           observer_ready_error, arg.ready);
 
     char deleted_cwd[128];
     int length = snprintf(deleted_cwd, sizeof(deleted_cwd),
-                          "/tmp/unshare-rollback-%ld", (long)getpid());
+                          "/tmp/unshare-deleted-cwd-%ld", (long)getpid());
     check(length > 0 && (size_t)length < sizeof(deleted_cwd),
           "build deleted cwd path");
     rmdir(deleted_cwd);
-    check(mkdir(deleted_cwd, 0700) == 0, "create cwd for failed mount unshare");
+    check(mkdir(deleted_cwd, 0700) == 0, "create cwd for mount unshare");
     check(chdir(deleted_cwd) == 0, "enter cwd before deleting it");
-    check(rmdir(deleted_cwd) == 0, "delete current cwd to force ENOENT");
+    check(rmdir(deleted_cwd) == 0, "remove current cwd from the directory tree");
 
-    errno = 0;
-    int rc = unshare(CLONE_FILES | CLONE_NEWNS | CLONE_NEWUTS);
-    int unshare_errno = errno;
-    check(rc == -1 && unshare_errno == ENOENT,
-          "combined unshare fails with ENOENT before commit");
-    check(chdir("/tmp") == 0, "leave deleted cwd after failed unshare");
+    struct stat cwd_before, cwd_after;
+    check(stat(".", &cwd_before) == 0, "stat deleted cwd before unshare");
+    check(unshare(CLONE_FILES | CLONE_NEWNS | CLONE_NEWUTS) == 0,
+          "combined unshare succeeds with a deleted cwd");
+    check(stat(".", &cwd_after) == 0, "stat deleted cwd after unshare");
+    check(cwd_after.st_dev == cwd_before.st_dev && cwd_after.st_ino == cwd_before.st_ino,
+          "combined unshare retains the deleted directory");
+    check(chdir("/tmp") == 0, "leave deleted cwd");
 
-    check(close(fd) == 0, "close fd after failed unshare");
+    check(close(fd) == 0, "close fd after combined unshare");
     pthread_mutex_lock(&arg.mutex);
     arg.check_fd = 1;
     pthread_cond_signal(&arg.condition);
     pthread_mutex_unlock(&arg.mutex);
     int join_error = pthread_join(worker, NULL);
     check(join_error == 0,
-          "join failed-unshare rollback observer (rc=%d)", join_error);
+          "join combined-unshare observer (rc=%d)", join_error);
     check(arg.observer_wait_error == 0,
-          "rollback observer receives fd-check release (wait_error=%d, check_fd=%d)",
+          "observer receives fd-check release (wait_error=%d, check_fd=%d)",
           arg.observer_wait_error, arg.check_fd);
-    check(arg.fd_is_closed,
-          "failed unshare keeps caller and sibling on the shared fd table");
+    check(arg.fd_is_open,
+          "combined unshare leaves the sibling fd open");
 
     ino_t current_inode = current_uts_inode();
-    check(current_inode == original_uts_inode,
-          "failed unshare preserves the original UTS namespace");
+    check(current_inode != original_uts_inode,
+          "combined unshare installs the new UTS namespace");
     pthread_cond_destroy(&arg.condition);
     pthread_mutex_destroy(&arg.mutex);
 
-    printf("UNSHARE_FAILURE_ROLLBACK_PASSED\n");
+    printf("UNSHARE_DELETED_CWD_PASSED\n");
 }
 
 static void test_unshare_preserves_pending_pid_namespace(void) {
@@ -372,7 +374,7 @@ static void test_unshare_invalid_flags(void) {
 
 int main(void) {
     test_thread_unshare_files_isolation();
-    test_failed_unshare_rolls_back_all_state();
+    test_combined_unshare_preserves_deleted_cwd();
     test_unshare_preserves_pending_pid_namespace();
     test_unshare_fs_basic();
     test_clone_fs_unshare_isolation();

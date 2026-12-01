@@ -2,11 +2,11 @@ pub use ax_block::{BlockError, BlockResult};
 use ax_io::IoError;
 use axfs_ng_vfs::VfsError;
 use irq_framework::IrqError;
-#[cfg(all(test, any(feature = "ext4", feature = "fat")))]
+#[cfg(all(test, feature = "native-block"))]
 use rdif_block::{BlkError, RequestOp};
 
 /// Adapt a block-runtime failure at the VFS implementation boundary.
-pub(crate) fn block_error_to_vfs_error(error: BlockError) -> VfsError {
+pub fn block_error_to_vfs_error(error: BlockError) -> VfsError {
     match error {
         BlockError::InvalidRequest => VfsError::InvalidInput,
         BlockError::InvalidState | BlockError::RuntimeUnavailable => VfsError::BadState,
@@ -55,6 +55,7 @@ pub(crate) fn vfs_error_to_io_error(error: VfsError) -> IoError {
         VfsError::NoMemory => IoError::NoMemory,
         VfsError::NoSuchDevice => IoError::NoSuchDevice,
         VfsError::NoSuchDeviceOrAddress => IoError::NoSuchDeviceOrAddress,
+        VfsError::NotABlockDevice => IoError::InvalidInput,
         VfsError::NotADirectory => IoError::NotADirectory,
         VfsError::NotATty => IoError::NotATty,
         VfsError::NotFound => IoError::NotFound,
@@ -70,7 +71,6 @@ pub(crate) fn vfs_error_to_io_error(error: VfsError) -> IoError {
         // The ETIME/ETIMEDOUT split only matters to direct VFS consumers
         // (DRM syncobj waits); `ax-io` has no separate category, so the
         // deadline flavor folds into the plain timeout here.
-        VfsError::TimerExpired => IoError::TimedOut,
         VfsError::TooManyLinks => IoError::Io,
         VfsError::Unsupported => IoError::Unsupported,
         VfsError::ValueOverflow => IoError::OutOfRange,
@@ -113,7 +113,7 @@ pub(crate) fn io_error_to_vfs_error(error: IoError) -> VfsError {
     }
 }
 
-#[cfg(all(test, any(feature = "ext4", feature = "fat")))]
+#[cfg(all(test, feature = "native-block"))]
 mod tests {
     use super::*;
 

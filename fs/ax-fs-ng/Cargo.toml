@@ -9,10 +9,8 @@ license.workspace = true
 
 [features]
 host-test = ["ax-block/host-test", "ax-sync/host-test", "axfs-ng-vfs/host-test"]
-fat = ["dep:fatfs", "dep:chrono", "ax-block/cache"]
-ext4 = ["dep:rsext4", "ax-block/cache", "ax-block/write-zeroes"]
+native-block = ["ax-block/cache", "ax-block/write-zeroes"]
 vfs = ["ax-sync/sleep", "ax-block/reclaim"]
-lockdep = ["axfs-ng-vfs/lockdep"]
 
 [dependencies]
 ax-block.workspace = true
@@ -22,9 +20,7 @@ ax-lazyinit.workspace = true
 axpoll.workspace = true
 ax-sync = { workspace = true, features = ["sleep"] }
 bitflags = "2.10"
-chrono = { workspace = true, optional = true }
 dma-api = { workspace = true }
-hashbrown = "0.16"
 heapless.workspace = true
 irq-framework = { workspace = true }
 log = { workspace = true }
@@ -32,20 +28,9 @@ miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-a
 lru = "0.16"
 rdif-block = { workspace = true }
 scope-local = { workspace = true }
-slab = { version = "0.4", default-features = false }
-
-[dependencies.rsext4]
-workspace = true
-optional = true
-
-[dependencies.fatfs]
-package = "starry-fatfs"
-version = "0.4.1-preview.2"
-default-features = false
-optional = true
-features = ["alloc", "lfn", "log_level_trace", "unicode"]
 
 [target.'cfg(not(target_os = "none"))'.dev-dependencies]
+axfs-ramfs.workspace = true
 ax-block = { workspace = true, features = ["host-test"] }
 ax-sync = { workspace = true, features = ["host-test"] }
 # Runtime integration is tested from the workspace. A published version here

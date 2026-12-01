@@ -1,21 +1,31 @@
 #![no_std]
 extern crate alloc;
-#[cfg(all(test, not(target_os = "none")))]
-extern crate ax_runtime as _;
+#[cfg(test)]
+#[path = "../tests/support/host_sync.rs"]
+mod host_sync;
 #[cfg(test)]
 extern crate std;
 
+mod domain;
 mod fs;
 mod mount;
 mod node;
 pub mod path;
+mod policy;
+mod registry;
+pub mod tree;
 mod types;
 mod write_admission;
 mod writeback_policy;
 
+pub use domain::VfsDomain;
 pub use fs::*;
 pub use mount::*;
 pub use node::*;
+pub use policy::{AccessPolicy, AllowAllPolicy};
+pub use registry::{
+    FilesystemRegistry, FilesystemType, MountConfigContext, MountParameter, MountRequest,
+};
 pub use types::*;
 pub use write_admission::*;
 pub use writeback_policy::*;
@@ -61,6 +71,8 @@ pub enum VfsError {
     NoSuchDevice,
     #[error("filesystem device or address does not exist")]
     NoSuchDeviceOrAddress,
+    #[error("filesystem object is not a block device")]
+    NotABlockDevice,
     #[error("filesystem object is not a directory")]
     NotADirectory,
     #[error("filesystem object is not a tty")]
@@ -85,11 +97,6 @@ pub enum VfsError {
     TextFileBusy,
     #[error("filesystem operation timed out")]
     TimedOut,
-    /// Deadline-based wait expired — maps to Linux `ETIME` (used by DRM
-    /// syncobj waits whose UAPI passes an absolute monotonic deadline and
-    /// reports expiry with `ETIME`, not `ETIMEDOUT`).
-    #[error("deadline expired")]
-    TimerExpired,
     #[error("filesystem object has too many links")]
     TooManyLinks,
     #[error("filesystem operation is not implemented")]

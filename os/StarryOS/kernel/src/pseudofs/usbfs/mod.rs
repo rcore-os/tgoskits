@@ -12,7 +12,6 @@ use alloc::{
     vec::Vec,
 };
 use core::{
-    any::Any,
     cell::Cell,
     future::poll_fn,
     mem::size_of,
@@ -22,7 +21,6 @@ use core::{
 };
 
 use ax_std::os::arceos::task::{executor::LocalExecutor, thread::current::current_thread_handle};
-use axfs_ng_vfs::Filesystem;
 use axpoll::{ExclusiveRegistrationSink, IoEvents, Pollable, SharedRegistrationSink};
 use axpoll_set::PollSet;
 use crab_usb::usb_if::endpoint::{
@@ -36,33 +34,20 @@ use crate::{
     Errno, StarryError, StarryResult,
     file::{File as KernelFile, FileLike, IoDst, IoSrc, Kstat},
     mm::{VmMutPtr, VmPtr, vm_load, vm_write_slice},
-    pseudofs::{SimpleDir, SimpleFs},
+    pseudofs::{DirMaker, SimpleDir, SimpleFs},
     sync::{Mutex, RawSpinLock},
 };
 
-fn create_filesystem(manager: Arc<UsbFsManager>) -> Filesystem {
-    info!("usbfs: creating filesystem instance");
-    SimpleFs::new_with("usbfs".into(), descriptor::USBFS_MAGIC, move |fs| {
-        SimpleDir::new_maker(
-            fs.clone(),
-            Arc::new(UsbRootDir {
-                fs: fs.clone(),
-                manager: manager.clone(),
-            }),
-        )
-    })
-}
-
-pub(crate) fn new_usbfs() -> StarryResult<Option<Filesystem>> {
-    if let Some(manager) = manager() {
-        return Ok(Some(create_filesystem(manager)));
+pub(super) fn init() {
+    if manager().is_some() {
+        return;
     }
 
     info!("usbfs: initializing manager");
     let (hosts, irq_slots) = manager::discover_hosts();
     if hosts.is_empty() {
-        info!("usbfs: no USB host found, skip mounting usbfs");
-        return Ok(None);
+        info!("usbfs: no USB hosts found");
+        return;
     }
 
     let manager = Arc::new(UsbFsManager::new(hosts));
@@ -94,8 +79,8 @@ pub(crate) fn new_usbfs() -> StarryResult<Option<Filesystem>> {
 
     let initialized_hosts = report.initialized > 0;
     if !initialized_hosts {
-        info!("usbfs: no USB host initialized, skip mounting usbfs");
-        return Ok(None);
+        info!("usbfs: no USB hosts initialized");
+        return;
     }
 
     info!("usbfs: spawning refresh task");
@@ -103,20 +88,26 @@ pub(crate) fn new_usbfs() -> StarryResult<Option<Filesystem>> {
     crate::task::kernel_thread_builder("usbfs-refresh".to_owned())
         .spawn(move || manager::usbfs_refresh_task(refresh_manager.clone()))
         .expect("failed to spawn kernel thread");
-
-    Ok(Some(create_filesystem(manager)))
-}
-
-pub(crate) fn has_manager() -> bool {
-    manager().is_some_and(|manager| manager.has_hosts())
 }
 
 pub(crate) fn start_event_pump() {
     irq::start_event_pump();
 }
 
-pub(crate) fn new_bus_usb_sysfs() -> Filesystem {
-    sysfs::new_bus_usb_sysfs()
+/// Builds the live USB subtree directly in each mounted devtmpfs instance.
+pub(super) fn devtmpfs_directory(fs: Arc<SimpleFs>) -> Option<DirMaker> {
+    let manager = manager().filter(|manager| manager.has_hosts())?;
+    Some(devtmpfs_tree(fs, manager))
+}
+
+fn devtmpfs_tree(fs: Arc<SimpleFs>, manager: Arc<UsbFsManager>) -> DirMaker {
+    SimpleDir::new_maker(fs.clone(), Arc::new(UsbRootDir { fs, manager }))
+}
+
+/// Builds USB enumeration nodes as part of sysfs.
+pub(super) fn sysfs_directory(fs: Arc<SimpleFs>) -> Option<DirMaker> {
+    let manager = manager().filter(|manager| manager.has_hosts())?;
+    Some(sysfs::usb_directory(fs, manager))
 }
 
 #[derive(Clone)]
@@ -217,19 +208,12 @@ pub(crate) fn acquire_usb_device_generation(
         .map(|lease| UsbDeviceHandle { lease })
 }
 
-pub(crate) fn is_usbfs_device(inner: &dyn Any) -> bool {
-    inner.is::<tree::UsbDeviceOps>()
-}
-
-pub(crate) fn open_usbfs_file(
-    inner: &dyn Any,
+fn open_usbfs_file(
+    ops: &tree::UsbDeviceOps,
     file: ax_fs_ng::File,
     open_flags: u32,
 ) -> StarryResult<Arc<dyn FileLike>> {
-    let ops = inner
-        .downcast_ref::<tree::UsbDeviceOps>()
-        .ok_or(crate::StarryError::InvalidInput)?;
-    let manager = manager().ok_or(crate::StarryError::NoSuchDevice)?;
+    let manager = ops.manager.clone();
     let (snapshot, generation) = manager
         .device_snapshot_with_generation(ops.bus_num, ops.device_num)
         .ok_or(crate::StarryError::NoSuchDevice)?;
@@ -237,7 +221,7 @@ pub(crate) fn open_usbfs_file(
         return Err(StarryError::NoSuchDevice);
     }
     Ok(Arc::new(UsbDeviceFile {
-        base: KernelFile::new(file, open_flags),
+        base: KernelFile::open_device(file, open_flags)?,
         manager,
         bus_num: ops.bus_num,
         device_num: ops.device_num,
@@ -2189,12 +2173,18 @@ mod reap_tests {
             next_device_num: 2,
             stable_id_to_device_num: Default::default(),
         }]));
-        let fs = create_filesystem(manager.clone());
-        let context = FsContext::new(Mountpoint::new_root(&fs).root_location());
-        let base = KernelFile::new(
+        let fs = SimpleFs::new_with(
+            ax_fs_ng::filesystem_domain(),
+            "devtmpfs".into(),
+            0x0102_1994,
+            |fs| devtmpfs_tree(fs, manager.clone()),
+        );
+        let context = FsContext::new(Mountpoint::new_root(&fs).root_location()).unwrap();
+        let base = KernelFile::open_device(
             ax_fs_ng::File::open(&context, "/001/001").unwrap(),
             O_RDONLY,
-        );
+        )
+        .unwrap();
         let (snapshot, generation) = manager.device_snapshot_with_generation(1, 1).unwrap();
         Arc::new(UsbDeviceFile {
             base,

@@ -1,84 +1,85 @@
-#[cfg(any(feature = "ext4", feature = "fat"))]
+#[cfg(feature = "native-block")]
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 
-pub mod memory;
-
 use axfs_ng_vfs::{Filesystem, VfsResult};
 
+#[cfg(feature = "native-block")]
+use crate::BlockFilesystemType;
 use crate::DeviceRef;
-#[cfg(any(feature = "ext4", feature = "fat"))]
-use crate::FilesystemKind;
-#[cfg(any(feature = "ext4", feature = "fat"))]
+#[cfg(feature = "native-block")]
 use crate::block::BlockRegion;
-#[cfg(any(feature = "ext4", feature = "fat"))]
+#[cfg(feature = "native-block")]
 use crate::block::FsBlockDevice;
-#[cfg(any(feature = "ext4", feature = "fat"))]
+#[cfg(feature = "native-block")]
 use crate::block_error_to_vfs_error;
 
-#[cfg(any(feature = "ext4", feature = "fat"))]
+#[cfg(feature = "native-block")]
 struct NativeFilesystem {
     device: alloc::sync::Weak<DeviceRef>,
     region: BlockRegion,
+    kind: BlockFilesystemType,
     filesystem: axfs_ng_vfs::WeakFilesystem,
 }
 
 // This weak lookup only deduplicates published filesystems. Physical leases
 // arbitrate construction and maintenance. Never hold this lock across device I/O.
-#[cfg(any(feature = "ext4", feature = "fat"))]
+#[cfg(feature = "native-block")]
 static NATIVE_FILESYSTEMS: crate::os::sync::Mutex<alloc::vec::Vec<NativeFilesystem>> =
     crate::os::sync::Mutex::new(alloc::vec::Vec::new());
 
-#[cfg(feature = "ext4")]
-mod ext4;
-#[cfg(feature = "fat")]
-mod fat;
-
-/// Opens a physical ext4 volume described by a current layout observation.
+/// Opens a physical volume described by a current layout observation.
 ///
 /// The descriptor must belong to `dev`; stale layouts and conflicting access
 /// owners are rejected before filesystem construction. Read-only publication
 /// may first perform journal recovery under exclusive write access.
-#[cfg(all(feature = "vfs", any(feature = "ext4", feature = "fat")))]
+#[cfg(all(feature = "vfs", feature = "native-block"))]
 pub fn new_from_handle(
     dev: Arc<DeviceRef>,
     descriptor: &ax_block::VolumeDescriptor,
+    kind: BlockFilesystemType,
     readonly: bool,
 ) -> VfsResult<Filesystem> {
-    new_from_handle_with_kind_readonly(dev, descriptor, FilesystemKind::Ext4, readonly)
+    new_from_handle_with_kind_readonly(dev, descriptor, kind, readonly)
 }
 
-/// Creates an ext4 filesystem using on-demand file I/O.
+/// Creates a filesystem using on-demand file I/O.
 ///
-/// The filesystem owns `lease` until its final references are released. Device
-/// callers must provide an open lease that keeps the source binding stable;
-/// detaching a mount must not release that lease while files remain open.
+/// A device backend must retain its own open reference so the source remains
+/// bound until the final filesystem I/O owner has released it.
 /// I/O and flush errors propagate through the filesystem's block-I/O boundary.
-#[cfg(all(feature = "ext4", feature = "vfs"))]
-pub fn new_from_file<L: Send + 'static>(
+#[cfg(all(feature = "native-block", feature = "vfs"))]
+pub fn new_from_file(
     backend: crate::file::FileBackend,
+    kind: BlockFilesystemType,
     read_only: bool,
-    lease: L,
 ) -> VfsResult<Filesystem> {
-    let device = crate::block::file_image::FileImageDevice::new(backend, read_only, lease)?;
+    let device = crate::block::file_image::FileImageDevice::new(backend, read_only)?;
     let region = BlockRegion::from_num_blocks(device.num_blocks());
-    new_ext4(Box::new(device), region)
+    block_backend(kind)?.mount(
+        crate::filesystem_domain(),
+        Box::new(device),
+        region,
+        read_only,
+        crate::block_filesystem::page_cache_host(),
+        None,
+    )
 }
 
-#[cfg(any(feature = "ext4", feature = "fat"))]
+#[cfg(feature = "native-block")]
 pub(crate) fn new_from_handle_with_kind(
     dev: Arc<DeviceRef>,
     descriptor: &ax_block::VolumeDescriptor,
-    kind: FilesystemKind,
+    kind: BlockFilesystemType,
 ) -> VfsResult<Filesystem> {
     new_from_handle_with_kind_readonly(dev, descriptor, kind, false)
 }
 
-#[cfg(any(feature = "ext4", feature = "fat"))]
+#[cfg(feature = "native-block")]
 pub(crate) fn new_from_handle_with_kind_readonly(
     dev: Arc<DeviceRef>,
     descriptor: &ax_block::VolumeDescriptor,
-    kind: FilesystemKind,
+    kind: BlockFilesystemType,
     readonly: bool,
 ) -> VfsResult<Filesystem> {
     let region = descriptor.region();
@@ -91,11 +92,16 @@ pub(crate) fn new_from_handle_with_kind_readonly(
         registry
             .iter()
             .find(|entry| entry.region == region && entry.device.ptr_eq(&device))
-            .map(|entry| entry.filesystem.clone())
+            .map(|entry| (entry.kind, entry.filesystem.clone()))
     };
     // A failed upgrade can release a partially retained backend; its final
     // destructor must also run after releasing the registry lock.
-    if let Some(filesystem) = mounted.and_then(|mounted| mounted.upgrade()) {
+    if let Some((mounted_kind, filesystem)) =
+        mounted.and_then(|(kind, mounted)| mounted.upgrade().map(|fs| (kind, fs)))
+    {
+        if mounted_kind != kind {
+            return Err(axfs_ng_vfs::VfsError::InvalidInput);
+        }
         // Remount updates this shared superblock state. A construction-time
         // snapshot would accept or reject later mounts using stale policy.
         if filesystem.is_readonly() != readonly {
@@ -115,96 +121,71 @@ pub(crate) fn new_from_handle_with_kind_readonly(
         .map_err(block_error_to_vfs_error)?;
     let permissions = lease.permissions();
     let backend: Box<dyn FsBlockDevice> = Box::new(lease);
-    let filesystem = match kind {
-        FilesystemKind::Ext4 => {
-            #[cfg(feature = "ext4")]
-            {
-                ext4::Ext4Filesystem::new_with_access(backend, region, readonly, Some(permissions))?
-            }
-            #[cfg(not(feature = "ext4"))]
-            {
-                return Err(axfs_ng_vfs::VfsError::OperationNotSupported);
-            }
-        }
-        FilesystemKind::Fat => {
-            if readonly {
-                permissions
-                    .restrict_read_only()
-                    .map_err(block_error_to_vfs_error)?;
-            }
-            new_fat(backend, region, Some(permissions))?
-        }
-    };
+    let filesystem = block_backend(kind)?.mount(
+        crate::filesystem_domain(),
+        backend,
+        region,
+        readonly,
+        crate::block_filesystem::page_cache_host(),
+        Some(permissions),
+    )?;
     filesystem.set_readonly(readonly || filesystem.is_readonly());
     let mut registry = NATIVE_FILESYSTEMS.lock();
     registry.push(NativeFilesystem {
         device,
         region,
+        kind,
         filesystem: filesystem.downgrade(),
     });
     Ok(filesystem)
 }
 
-#[cfg(not(any(feature = "ext4", feature = "fat")))]
+#[cfg(not(feature = "native-block"))]
 pub(crate) fn new_from_handle_with_kind(
     _dev: Arc<DeviceRef>,
     _descriptor: &ax_block::VolumeDescriptor,
-    _kind: crate::FilesystemKind,
+    _kind: crate::BlockFilesystemType,
 ) -> VfsResult<Filesystem> {
-    panic!("No filesystem feature enabled");
+    Err(axfs_ng_vfs::VfsError::OperationNotSupported)
 }
 
-#[cfg(not(any(feature = "ext4", feature = "fat")))]
+#[cfg(not(feature = "native-block"))]
 pub(crate) fn new_from_handle_with_kind_readonly(
     _dev: Arc<DeviceRef>,
     _descriptor: &ax_block::VolumeDescriptor,
-    _kind: crate::FilesystemKind,
+    _kind: crate::BlockFilesystemType,
     _readonly: bool,
 ) -> VfsResult<Filesystem> {
     Err(axfs_ng_vfs::VfsError::OperationNotSupported)
 }
 
-#[cfg(all(feature = "ext4", feature = "vfs"))]
-fn new_ext4(dev: Box<dyn FsBlockDevice>, region: BlockRegion) -> VfsResult<Filesystem> {
-    ext4::Ext4Filesystem::new(dev, region)
-}
-
-#[cfg(feature = "fat")]
-fn new_fat(
-    dev: Box<dyn FsBlockDevice>,
-    region: BlockRegion,
-    permissions: Option<ax_block::VolumePermissions>,
-) -> VfsResult<Filesystem> {
-    fat::FatFilesystem::new(dev, region, permissions)
-}
-
-#[cfg(all(any(feature = "ext4", feature = "fat"), not(feature = "fat")))]
-fn new_fat(
-    _dev: Box<dyn FsBlockDevice>,
-    _region: BlockRegion,
-    _permissions: Option<ax_block::VolumePermissions>,
-) -> VfsResult<Filesystem> {
-    Err(axfs_ng_vfs::VfsError::Unsupported)
+#[cfg(feature = "native-block")]
+fn block_backend(
+    kind: BlockFilesystemType,
+) -> VfsResult<&'static dyn crate::block_filesystem::BlockFilesystemBackend> {
+    crate::block_filesystem::lookup(kind).ok_or(axfs_ng_vfs::VfsError::OperationNotSupported)
 }
 
 /// Publishes an already prepared mount; disk recovery and GPT I/O finish before
 /// entering the registry. Physical access admission owns geometry exclusion.
-#[cfg(feature = "ext4")]
-pub(crate) fn new_from_prepared_ext4(
+#[cfg(feature = "native-block")]
+pub(crate) fn publish_prepared_block(
     dev: Arc<DeviceRef>,
     region: BlockRegion,
-    mounted: MountedExt4,
+    kind: BlockFilesystemType,
+    mounted: Box<dyn crate::block_filesystem::PreparedBlockFilesystem>,
 ) -> VfsResult<Filesystem> {
-    let filesystem = ext4::Ext4Filesystem::from_mounted(mounted)?;
+    let filesystem = mounted.into_filesystem(
+        crate::filesystem_domain(),
+        crate::block_filesystem::page_cache_host(),
+    )?;
     let mut registry = NATIVE_FILESYSTEMS.lock();
     registry.retain(|entry| entry.filesystem.is_alive());
     registry.push(NativeFilesystem {
         device: Arc::downgrade(&dev),
         region,
+        kind,
         filesystem: filesystem.downgrade(),
     });
     Ok(filesystem)
 }
-
-#[cfg(feature = "ext4")]
-pub(crate) use ext4::{MountedExt4, ext4_error_to_vfs_error, prepare_root_growth};

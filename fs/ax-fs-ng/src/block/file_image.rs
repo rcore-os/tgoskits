@@ -9,17 +9,16 @@ use crate::{BlockError, BlockResult, file::FileBackend};
 
 const SECTOR_SIZE: usize = 512;
 
-pub(crate) struct FileImageDevice<L> {
+pub(crate) struct FileImageDevice {
+    // An opened backend retains the source binding even after a lazy detach.
     backend: FileBackend,
     name: String,
     num_blocks: u64,
     read_only: bool,
-    // Keep the source binding alive even after a lazy mount detach.
-    _lease: L,
 }
 
-impl<L> FileImageDevice<L> {
-    pub(crate) fn new(backend: FileBackend, read_only: bool, lease: L) -> VfsResult<Self> {
+impl FileImageDevice {
+    pub(crate) fn new(backend: FileBackend, read_only: bool) -> VfsResult<Self> {
         let num_blocks = backend.len()? / SECTOR_SIZE as u64;
         if num_blocks == 0 {
             return Err(VfsError::InvalidInput);
@@ -30,7 +29,6 @@ impl<L> FileImageDevice<L> {
             name,
             num_blocks,
             read_only,
-            _lease: lease,
         })
     }
 
@@ -51,7 +49,7 @@ impl<L> FileImageDevice<L> {
     }
 }
 
-impl<L: Send> FsBlockDevice for FileImageDevice<L> {
+impl FsBlockDevice for FileImageDevice {
     fn name(&self) -> &str {
         &self.name
     }

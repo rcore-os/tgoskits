@@ -1,8 +1,6 @@
 use alloc::string::{String, ToString};
 
-use axfs_ng_vfs::{
-    MutationCredentials, NodePermission, RenameOptions, VfsError, VfsResult, path::Path,
-};
+use axfs_ng_vfs::{AllowAllPolicy, NodePermission, RenameOptions, VfsError, VfsResult, path::Path};
 
 use crate::{
     fops::{DirHandle, FileAttr},
@@ -35,13 +33,7 @@ pub(crate) fn with_at_context<R>(
 /// Creates a new, empty directory relative to `dir` (or cwd when `None`).
 pub fn create_dir_at(dir: Option<&DirHandle>, path: &str) -> VfsResult {
     with_at_context(dir, path, |ctx| {
-        ctx.create_dir(
-            path,
-            NodePermission::default(),
-            0,
-            0,
-            &MutationCredentials::root(),
-        )?;
+        ctx.create_dir(path, NodePermission::default(), 0, 0, &AllowAllPolicy)?;
         Ok(())
     })
 }
@@ -52,9 +44,7 @@ pub fn create_dir(path: &str) -> VfsResult {
 
 /// Removes an empty directory relative to `dir` (or cwd when `None`).
 pub fn remove_dir_at(dir: Option<&DirHandle>, path: &str) -> VfsResult {
-    with_at_context(dir, path, |ctx| {
-        ctx.remove_dir(path, &MutationCredentials::root())
-    })
+    with_at_context(dir, path, |ctx| ctx.remove_dir(path, &AllowAllPolicy))
 }
 
 pub fn remove_dir(path: &str) -> VfsResult {
@@ -63,9 +53,7 @@ pub fn remove_dir(path: &str) -> VfsResult {
 
 /// Removes a file relative to `dir` (or cwd when `None`).
 pub fn remove_file_at(dir: Option<&DirHandle>, path: &str) -> VfsResult {
-    with_at_context(dir, path, |ctx| {
-        ctx.remove_file(path, &MutationCredentials::root())
-    })
+    with_at_context(dir, path, |ctx| ctx.remove_file(path, &AllowAllPolicy))
 }
 
 pub fn remove_file(path: &str) -> VfsResult {
@@ -81,7 +69,7 @@ pub fn rename_at(
     new_path: &str,
 ) -> VfsResult {
     let base = current_fs_context().lock().clone();
-    let creds = MutationCredentials::root();
+    let creds = AllowAllPolicy;
     let src_ctx = context_for_at(&base, old_dir, old_path)?;
     let (src_dir, src_name, src_searched) = src_ctx
         .resolve_parent_with_search_checked(Path::new(old_path), |directory| {

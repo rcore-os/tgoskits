@@ -1,26 +1,17 @@
 use alloc::{borrow::Cow, boxed::Box, format, string::String, sync::Arc, vec::Vec};
 
-use axfs_ng_vfs::{Filesystem, NodeType, VfsError, VfsResult};
+use axfs_ng_vfs::{VfsError, VfsResult};
 
 use super::{
     descriptor::{UsbDeviceSnapshot, bus_name, device_name},
-    irq,
     manager::UsbFsManager,
 };
-use crate::pseudofs::{NodeOpsMux, SimpleDir, SimpleDirOps, SimpleFile, SimpleFs};
+use crate::pseudofs::{
+    DirMaker, NodeOpsMux, SimpleDir, SimpleDirOps, SimpleFile, SimpleFs, SimpleSymlink,
+};
 
-const SYSFS_MAGIC: u32 = 0x6265_6572;
-
-pub(super) fn new_bus_usb_sysfs() -> Filesystem {
-    SimpleFs::new_with("sysfs".into(), SYSFS_MAGIC, |fs| {
-        SimpleDir::new_maker(
-            fs.clone(),
-            Arc::new(SysUsbDir {
-                fs,
-                manager: irq::manager(),
-            }),
-        )
-    })
+pub(super) fn usb_directory(fs: Arc<SimpleFs>, manager: Arc<UsbFsManager>) -> DirMaker {
+    SimpleDir::new_maker(fs.clone(), Arc::new(SysUsbDir { fs, manager }))
 }
 
 fn dir(fs: Arc<SimpleFs>, ops: impl SimpleDirOps) -> NodeOpsMux {
@@ -34,15 +25,12 @@ fn text_file(fs: Arc<SimpleFs>, text: impl Into<Vec<u8>>) -> NodeOpsMux {
 
 fn symlink(fs: Arc<SimpleFs>, target: impl Into<String>) -> NodeOpsMux {
     let target = target.into().into_bytes();
-    SimpleFile::new(fs, NodeType::Symlink, move || -> VfsResult<Vec<u8>> {
-        Ok(target.clone())
-    })
-    .into()
+    SimpleSymlink::new(fs, move || -> VfsResult<Vec<u8>> { Ok(target.clone()) }).into()
 }
 
 struct SysUsbDir {
     fs: Arc<SimpleFs>,
-    manager: Option<Arc<UsbFsManager>>,
+    manager: Arc<UsbFsManager>,
 }
 
 impl SimpleDirOps for SysUsbDir {
@@ -73,14 +61,12 @@ impl SimpleDirOps for SysUsbDir {
 
 struct SysUsbDevicesDir {
     fs: Arc<SimpleFs>,
-    manager: Option<Arc<UsbFsManager>>,
+    manager: Arc<UsbFsManager>,
 }
 
 impl SysUsbDevicesDir {
     fn snapshots(&self) -> Vec<UsbDeviceSnapshot> {
-        let Some(manager) = &self.manager else {
-            return Vec::new();
-        };
+        let manager = &self.manager;
         let mut snapshots = Vec::new();
         for bus_num in manager.bus_numbers() {
             for device_num in manager.device_numbers(bus_num) {
@@ -118,14 +104,12 @@ impl SimpleDirOps for SysUsbDevicesDir {
 
 struct SysUsbDeviceNodesDir {
     fs: Arc<SimpleFs>,
-    manager: Option<Arc<UsbFsManager>>,
+    manager: Arc<UsbFsManager>,
 }
 
 impl SysUsbDeviceNodesDir {
     fn snapshots(&self) -> Vec<UsbDeviceSnapshot> {
-        let Some(manager) = &self.manager else {
-            return Vec::new();
-        };
+        let manager = &self.manager;
         let mut snapshots = Vec::new();
         for bus_num in manager.bus_numbers() {
             for device_num in manager.device_numbers(bus_num) {

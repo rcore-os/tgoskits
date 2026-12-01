@@ -70,7 +70,10 @@ impl SimpleDirOps for MqueueDir {
 
 /// Build the mqueuefs filesystem for mounting at `/dev/mqueue`.
 pub fn new_mqueuefs() -> Filesystem {
-    SimpleFs::new_with("mqueue".into(), MQUEUE_MAGIC, |fs| {
-        SimpleDir::new_maker(fs.clone(), Arc::new(MqueueDir { fs }))
-    })
+    SimpleFs::new_with(
+        ax_fs_ng::filesystem_domain(),
+        "mqueue".into(),
+        MQUEUE_MAGIC,
+        |fs| SimpleDir::new_maker(fs.clone(), Arc::new(MqueueDir { fs })),
+    )
 }

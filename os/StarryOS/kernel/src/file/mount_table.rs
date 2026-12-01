@@ -1,49 +1,21 @@
-use alloc::{
-    borrow::Cow,
-    collections::btree_map::BTreeMap,
-    sync::{Arc, Weak},
-};
+use alloc::{borrow::Cow, string::String, sync::Arc};
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use ax_fs_ng::vfs::{FileBackend, FileFlags, MountNamespace};
-use ax_lazyinit::OnceLock;
+use ax_fs_ng::vfs::{FileBackend, FileFlags};
+use axfs_ng_vfs::{
+    Location, MountEventObserver, MountNamespace, NodeFlags, PinnedLocation, VfsError, VfsResult,
+};
 use axpoll::{IoEvents, Pollable};
 use axpoll_set::PollSet;
 
 use super::{File, FileLike, InodeKey, IoDst, IoSrc, Kstat};
-use crate::{StarryResult, sync::RawSpinLock};
+use crate::{
+    StarryError, StarryResult,
+    pseudofs::proc_mountinfo,
+    task::{UserTaskRef, WeakUserTaskRef},
+};
 
 const MOUNT_CHANGE_EVENTS: IoEvents = IoEvents::PRI.union(IoEvents::ERR);
-
-static MOUNT_NAMESPACE_EVENTS: OnceLock<RawSpinLock<BTreeMap<u64, Weak<MountNamespaceEvent>>>> =
-    OnceLock::new();
-
-fn event_registry() -> &'static RawSpinLock<BTreeMap<u64, Weak<MountNamespaceEvent>>> {
-    MOUNT_NAMESPACE_EVENTS.call_once(|| RawSpinLock::new(BTreeMap::new()))
-}
-
-fn event_for_open(namespace: &MountNamespace) -> Arc<MountNamespaceEvent> {
-    let mut registry = event_registry().lock_irqsave();
-    registry.retain(|_, event| event.strong_count() != 0);
-    if let Some(event) = registry.get(&namespace.id()).and_then(Weak::upgrade) {
-        return event;
-    }
-
-    let event = Arc::new(MountNamespaceEvent::new());
-    registry.insert(namespace.id(), Arc::downgrade(&event));
-    event
-}
-
-/// Reports a mount table change to files opened in `namespace`.
-pub(crate) fn notify_mount_namespace_changed(namespace: &MountNamespace) {
-    let event = event_registry()
-        .lock_irqsave()
-        .get(&namespace.id())
-        .and_then(Weak::upgrade);
-    if let Some(event) = event {
-        event.notify();
-    }
-}
 
 struct MountNamespaceEvent {
     generation: AtomicU64,
@@ -62,15 +34,6 @@ impl MountNamespaceEvent {
         self.generation.load(Ordering::Acquire)
     }
 
-    fn notify(&self) {
-        self.generation.fetch_add(1, Ordering::Release);
-        // SAFETY: mount syscalls run in task context after releasing filesystem
-        // and namespace locks. The generation is published before waking.
-        unsafe {
-            self.waiters.wake(MOUNT_CHANGE_EVENTS);
-        }
-    }
-
     unsafe fn register_shared(
         &self,
         sink: &mut dyn axpoll::SharedRegistrationSink,
@@ -84,6 +47,79 @@ impl MountNamespaceEvent {
     }
 }
 
+impl MountEventObserver for MountNamespaceEvent {
+    fn mount_changed(&self) {
+        self.generation.fetch_add(1, Ordering::Release);
+        // SAFETY: VFS observers run in task context after releasing topology
+        // locks. Starry poll wakers schedule the waiting tasks.
+        unsafe {
+            self.waiters.wake(MOUNT_CHANGE_EVENTS);
+        }
+    }
+}
+
+/// The process and format selected by a proc inode, independent of its pathname.
+pub(crate) struct MountTableSource {
+    pub(crate) task: Option<WeakUserTaskRef>,
+    pub(crate) format: MountTableFormat,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum MountTableFormat {
+    Mounts,
+    MountInfo,
+}
+
+impl MountTableFormat {
+    fn render(self, namespace: &MountNamespace, root: &Location) -> String {
+        match self {
+            Self::Mounts => proc_mountinfo::render_mounts(namespace, root),
+            Self::MountInfo => proc_mountinfo::render_mountinfo(namespace, root),
+        }
+    }
+}
+
+struct OpenedMountTable {
+    format: MountTableFormat,
+    namespace: Arc<MountNamespace>,
+    root: PinnedLocation,
+}
+
+impl OpenedMountTable {
+    fn render(&self) -> String {
+        self.format.render(&self.namespace, &self.root)
+    }
+}
+
+impl ax_fs_ng::vfs::OpenedFileIo for OpenedMountTable {
+    fn len(&self) -> VfsResult<u64> {
+        Ok(self.render().len() as u64)
+    }
+
+    fn flags(&self) -> NodeFlags {
+        NodeFlags::NON_CACHEABLE
+    }
+
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+        let content = self.render();
+        let data = usize::try_from(offset)
+            .ok()
+            .and_then(|offset| content.as_bytes().get(offset..))
+            .unwrap_or_default();
+        let read = data.len().min(buf.len());
+        buf[..read].copy_from_slice(&data[..read]);
+        Ok(read)
+    }
+
+    fn write_at(&self, _buf: &[u8], _offset: u64) -> VfsResult<usize> {
+        Err(VfsError::BadFileDescriptor)
+    }
+
+    fn sync(&self, _data_only: bool) -> VfsResult<()> {
+        Ok(())
+    }
+}
+
 /// One open file description for `/proc/.../{mountinfo,mounts}`.
 pub(crate) struct MountTableFile {
     file: Arc<File>,
@@ -92,8 +128,36 @@ pub(crate) struct MountTableFile {
 }
 
 impl MountTableFile {
-    pub(crate) fn new(file: Arc<File>, namespace: &MountNamespace) -> Arc<Self> {
-        let event = event_for_open(namespace);
+    pub(crate) fn open(
+        current: &UserTaskRef,
+        source: &MountTableSource,
+        file: ax_fs_ng::File,
+        flags: u32,
+    ) -> StarryResult<Arc<Self>> {
+        let scope = match source.task {
+            Some(task) => task
+                .upgrade()
+                .map_err(|_| StarryError::BadState)?
+                .and_then(|task| task.as_thread().fs_context()),
+            None => current.as_thread().fs_context(),
+        }
+        .ok_or(StarryError::NotFound)?;
+        let opened = {
+            let context = scope.lock();
+            Arc::new(OpenedMountTable {
+                format: source.format,
+                namespace: context.mount_namespace().clone(),
+                root: PinnedLocation::new(context.root_dir().clone())?,
+            })
+        };
+        let namespace = opened.namespace.clone();
+        let file = Arc::new(File::new(file.bind_opened_io(opened), flags)?);
+        Ok(Self::new(file, &namespace))
+    }
+
+    fn new(file: Arc<File>, namespace: &MountNamespace) -> Arc<Self> {
+        let event = Arc::new(MountNamespaceEvent::new());
+        namespace.observe(&(event.clone() as Arc<dyn MountEventObserver>));
         let observed_generation = AtomicU64::new(event.generation());
         Arc::new(Self {
             file,

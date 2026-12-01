@@ -47,9 +47,12 @@ use linux_raw_sys::general::{
     STATX_BASIC_STATS, stat, statx, statx_timestamp,
 };
 
-pub(crate) use self::mount_table::{MountTableFile, notify_mount_namespace_changed};
 #[cfg(feature = "qperf-metrics")]
 pub(crate) use self::pipe::qperf_metrics_snapshot as pipe_qperf_metrics_snapshot;
+pub(crate) use self::{
+    fs::with_fs_snapshot,
+    mount_table::{MountTableFile, MountTableFormat, MountTableSource},
+};
 pub use self::{
     fs::{
         Directory, File, ResolveAtResult, metadata_to_kstat, resolve_at, resolve_at_checked,
@@ -64,7 +67,7 @@ pub use self::{
 };
 use crate::{
     StarryError, StarryResult,
-    pseudofs::DeviceMmap,
+    mm::SharedMapping,
     sync::RawSpinRwLock,
     task::{AX_FILE_LIMIT, PidIdentityId, current_user_task, tasks},
 };
@@ -268,11 +271,9 @@ pub trait FileLike: Pollable + DowncastSync {
         Err(StarryError::NoSuchDevice)
     }
 
-    fn device_mmap(&self, _offset: u64, _length: u64) -> StarryResult<DeviceMmap> {
-        // `None` is the typed probe result for an ordinary file: `sys_mmap`
-        // must continue through `file_mmap`. An error from an implementation
-        // that owns a device mapping is committed and must reach userspace.
-        Ok(DeviceMmap::None)
+    /// Prepares a shared mapping owned by this open file.
+    fn shared_mapping(&self, _offset: u64, _length: u64) -> StarryResult<Option<SharedMapping>> {
+        Ok(None)
     }
 
     fn ioctl(
@@ -1028,10 +1029,10 @@ pub fn add_stdio(fd_table: &mut FileTable) -> StarryResult<()> {
     let fs_context = current_fs_context();
     let cx = fs_context.lock();
     let open = |options: &mut OpenOptions, flags| {
-        StarryResult::Ok(Arc::new(File::new(
+        StarryResult::Ok(Arc::new(File::open_device(
             options.open(&cx, "/dev/console")?.into_file()?,
             flags,
-        )))
+        )?))
     };
 
     let tty_in = open(OpenOptions::new().read(true).write(false), O_RDONLY as _)?;

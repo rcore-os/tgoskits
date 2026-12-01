@@ -15,20 +15,20 @@ use core::{any::Any, ffi::c_void, mem::size_of, ptr};
 use ax_memory_addr::{PAGE_SIZE_4K, PhysAddr, PhysAddrRange};
 use axpoll::{IoEvents, Pollable};
 use dma_api::{CoherentArray, DmaError};
-use kdrm_core::{
-    drm_dma_buf_upstream::dma_buf_export,
-    drm_prime_upstream::{DmaBuf, DmaBufAttachment, DmaBufExportInfo, DmaBufOps},
-};
 use drm_kapi::{
-    config::{err_ptr, GFP_KERNEL, is_err},
+    config::{GFP_KERNEL, err_ptr, is_err},
     memory::{kfree, kmalloc},
     shmem::{self, File as LinuxKpiFile},
     types::{Scatterlist, SgTable},
 };
+use kdrm_core::{
+    drm_dma_buf_upstream::dma_buf_export,
+    drm_prime_upstream::{DmaBuf, DmaBufAttachment, DmaBufExportInfo, DmaBufOps},
+};
 use linux_raw_sys::general::O_RDWR;
 
 use super::{FileLike, Kstat, dma_buf_seek};
-use crate::{StarryError, StarryResult, pseudofs::DeviceMmap, sync::Mutex};
+use crate::{StarryError, StarryResult, mm::SharedMapping, sync::Mutex};
 
 const DMA_BUF_MASK: u64 = u32::MAX as u64;
 
@@ -371,11 +371,16 @@ impl FileLike for DmaBufFile {
         O_RDWR
     }
 
-    fn device_mmap(&self, _offset: u64, _length: u64) -> StarryResult<DeviceMmap> {
+    fn shared_mapping(&self, _offset: u64, _length: u64) -> StarryResult<Option<SharedMapping>> {
         // Retain the allocation for the lifetime of the mapping so the pages are
         // not freed if userspace closes the fd while it is still mapped.
         let retainer: Arc<dyn Any + Send + Sync> = self.alloc.clone();
-        Ok(DeviceMmap::Physical(self.phys_range(), Some(retainer)))
+        Ok(Some(SharedMapping::linear(
+            self.phys_range(),
+            Some(retainer),
+            crate::mm::OffsetMode::Bytes,
+            true,
+        )))
     }
 }
 
