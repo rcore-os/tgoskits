@@ -90,6 +90,7 @@ const RTM_NEWADDR: u16 = 20;
 const RTM_DELADDR: u16 = 21;
 const RTM_NEWROUTE: u16 = 24;
 const RTM_GETROUTE: u16 = 26;
+const RTM_F_PREFIX: u32 = 0x800;
 
 const AF_UNSPEC: u8 = 0;
 const AF_INET: u8 = 2;
@@ -131,7 +132,6 @@ const IF_OPER_UP: u8 = 6;
 const RT_SCOPE_UNIVERSE: u8 = 0;
 const RT_SCOPE_HOST: u8 = 254;
 
-const RT_TABLE_UNSPEC: u8 = 0;
 const RT_TABLE_MAIN: u8 = 254;
 
 const RTPROT_BOOT: u8 = 3;
@@ -578,13 +578,19 @@ impl NetlinkSocket {
         Ok(response)
     }
 
-    fn build_route_response(&self, request: &[u8]) -> StarryResult<Vec<u8>> {
+    fn build_route_response(&self, request: &[u8]) -> Option<Vec<u8>> {
+        let pid = self.local_pid();
         if request.len() < size_of::<NlMsgHdr>() {
-            return Err(StarryError::InvalidInput);
+            return None;
         }
 
+        // SAFETY: The fixed-width integer header is inside the checked slice;
+        // read_unaligned permits the request buffer's byte alignment.
         let header = unsafe { request.as_ptr().cast::<NlMsgHdr>().read_unaligned() };
-        let pid = self.local_pid();
+        let message_len = header.len as usize;
+        if message_len < size_of::<NlMsgHdr>() || message_len > request.len() {
+            return None;
+        }
         let in_root = in_root_net_ns();
         let mut response = Vec::new();
         match header.ty {
@@ -608,7 +614,7 @@ impl NetlinkSocket {
                         pid,
                         StarryError::NoSuchDevice,
                     );
-                    return Ok(response);
+                    return Some(response);
                 }
             }
             RTM_GETADDR => {
@@ -631,24 +637,22 @@ impl NetlinkSocket {
                         pid,
                         StarryError::NoSuchDevice,
                     );
-                    return Ok(response);
+                    return Some(response);
                 }
             }
             RTM_GETROUTE => {
                 if !is_dump_request(header.flags) {
                     push_nlmsg_error(&mut response, request, pid, -libc_EOPNOTSUPP);
-                    return Ok(response);
+                    return Some(response);
                 }
-                let route = match parse_route_request(request) {
+                let route = match parse_route_request(request, &header) {
                     Ok(route) => route,
                     Err(err) => {
                         push_nlmsg_error_from_ax(&mut response, request, pid, err);
-                        return Ok(response);
+                        return Some(response);
                     }
                 };
-                if matches!(route.family, AF_UNSPEC | AF_INET)
-                    && matches!(route.table, RT_TABLE_UNSPEC | RT_TABLE_MAIN)
-                {
+                if matches!(route.family, AF_UNSPEC | AF_INET) && route.flags & RTM_F_PREFIX == 0 {
                     for route in ax_net::default_routes() {
                         if !in_root && route.interface_id != InterfaceId::LOOPBACK {
                             continue;
@@ -663,7 +667,7 @@ impl NetlinkSocket {
                     Err(err) => -err.linux_errno().into_raw(),
                 };
                 push_nlmsg_error(&mut response, request, pid, error);
-                return Ok(response);
+                return Some(response);
             }
             RTM_DELADDR => {
                 let error = match handle_deladdr_request(request) {
@@ -675,12 +679,12 @@ impl NetlinkSocket {
                     Err(err) => -err.linux_errno().into_raw(),
                 };
                 push_nlmsg_error(&mut response, request, pid, error);
-                return Ok(response);
+                return Some(response);
             }
             _ => {}
         }
         push_done_message(&mut response, header.seq, pid);
-        Ok(response)
+        Some(response)
     }
 
     /// Drain at most one queued message into `dst`.  Returns `WouldBlock`
@@ -898,7 +902,7 @@ impl FileLike for NetlinkSocket {
         request.truncate(total);
 
         let response = match self.protocol {
-            NETLINK_ROUTE => Some(self.build_route_response(&request)?),
+            NETLINK_ROUTE => self.build_route_response(&request),
             NETLINK_GENERIC => Some(self.build_genl_response(&request)?),
             _ => None,
         };
@@ -1308,26 +1312,25 @@ fn parse_addr_filter(request: &[u8]) -> AddrFilter {
     }
 }
 
-fn parse_route_request(request: &[u8]) -> StarryResult<RtMsg> {
-    if request.len() < size_of::<NlMsgHdr>() + size_of::<RtMsg>() {
-        return Err(StarryError::InvalidInput);
-    }
-    // SAFETY: The length check above covers a complete header, and
-    // `read_unaligned` accepts the byte alignment of the request buffer.
-    let header = unsafe { request.as_ptr().cast::<NlMsgHdr>().read_unaligned() };
-    let msg_len = (header.len as usize).min(request.len());
-    if msg_len < size_of::<NlMsgHdr>() + size_of::<RtMsg>() {
-        return Err(StarryError::InvalidInput);
-    }
-    // SAFETY: `msg_len` proves that the request contains a complete `RtMsg`
-    // after the header, and `read_unaligned` accepts the buffer alignment.
-    Ok(unsafe {
-        request
-            .as_ptr()
-            .add(size_of::<NlMsgHdr>())
-            .cast::<RtMsg>()
-            .read_unaligned()
-    })
+struct RouteDumpRequest {
+    family: u8,
+    flags: u32,
+}
+
+fn parse_route_request(request: &[u8], header: &NlMsgHdr) -> StarryResult<RouteDumpRequest> {
+    let message_len = header.len as usize;
+    let payload = request
+        .get(size_of::<NlMsgHdr>()..message_len)
+        .ok_or(StarryError::InvalidInput)?;
+    let &family = payload.first().ok_or(StarryError::InvalidInput)?;
+    // Legacy FIB dumps require only rtgenmsg's family byte. Linux reads
+    // flags only from a complete rtmsg; table and attributes are filters
+    // only with NETLINK_GET_STRICT_CHK, which is not exposed here.
+    let flags = match payload.get(core::mem::offset_of!(RtMsg, flags)..) {
+        Some([a, b, c, d, ..]) => u32::from_ne_bytes([*a, *b, *c, *d]),
+        _ => 0,
+    };
+    Ok(RouteDumpRequest { family, flags })
 }
 
 fn parse_link_filter(request: &[u8]) -> LinkFilter {
