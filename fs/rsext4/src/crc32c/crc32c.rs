@@ -309,8 +309,10 @@ mod tests {
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     fn x86_64_hardware_crc_on_one_cpu() {
+        // `sched_getcpu` takes no arguments and only reads state, so any call
+        // is sound and it is declared `safe`.
         unsafe extern "C" {
-            fn sched_getcpu() -> i32;
+            safe fn sched_getcpu() -> i32;
             fn sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const CpuSet) -> i32;
         }
 
@@ -326,8 +328,7 @@ mod tests {
         // SSE4.2.
         const SKIPPED: &str = "RSEXT4_X86_64_HARDWARE_CRC32C_TEST_SKIPPED";
 
-        // SAFETY: `sched_getcpu` takes no arguments and only reads state.
-        let Ok(cpu) = usize::try_from(unsafe { sched_getcpu() }) else {
+        let Ok(cpu) = usize::try_from(sched_getcpu()) else {
             let error = std::io::Error::last_os_error();
             std::println!("{SKIPPED} reason=cannot-pin-cpu sched_getcpu: {error}");
             return;
