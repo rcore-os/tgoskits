@@ -23,6 +23,8 @@ use crate::{
 const FILE_HANDLE_BYTES: usize = size_of::<u64>() * 2;
 
 const FILE_HANDLE_TYPE_DEV_INO: i32 = 1;
+// Linux kernfs exports the stable 64-bit directory ID as FILEID_KERNFS.
+const FILE_HANDLE_TYPE_KERNFS: i32 = 0xfe;
 
 const MS_NOSUID: u32 = 1 << 1;
 
@@ -567,27 +569,33 @@ pub fn sys_name_to_handle_at(
     let loc = resolve_at(dirfd, path.as_deref(), resolve_flags)?
         .into_file()
         .ok_or(StarryError::InvalidInput)?;
-    let stat = loc.metadata()?;
+    let mut bytes = [0u8; FILE_HANDLE_BYTES];
+    let (handle_type, bytes) =
+        if let Some(group) = crate::pseudofs::cgroup::node_from_location(&loc) {
+            bytes[..size_of::<u64>()].copy_from_slice(&group.id().to_ne_bytes());
+            (FILE_HANDLE_TYPE_KERNFS, &bytes[..size_of::<u64>()])
+        } else {
+            let stat = loc.metadata()?;
+            bytes[..size_of::<u64>()].copy_from_slice(&stat.device.to_ne_bytes());
+            bytes[size_of::<u64>()..].copy_from_slice(&stat.inode.to_ne_bytes());
+            (FILE_HANDLE_TYPE_DEV_INO, &bytes[..])
+        };
 
     let header_ptr = UserPtr::<FileHandleHeader>::from(handle);
     let mut header = header_ptr.read(current)?;
     let capacity = header.handle_bytes as usize;
-    header.handle_bytes = FILE_HANDLE_BYTES as u32;
-    handle.vm_write(current, header)?;
-    if capacity < FILE_HANDLE_BYTES {
+    header.handle_bytes = bytes.len() as u32;
+    if capacity < bytes.len() {
         header_ptr.write(current, header)?;
-        return Err(crate::StarryError::from(crate::Errno::EOVERFLOW));
+        return Err(Errno::EOVERFLOW.into());
     }
 
-    header.handle_type = FILE_HANDLE_TYPE_DEV_INO;
+    header.handle_type = handle_type;
     header_ptr.write(current, header)?;
-    let mut bytes = [0u8; FILE_HANDLE_BYTES];
-    bytes[..size_of::<u64>()].copy_from_slice(&stat.device.to_ne_bytes());
-    bytes[size_of::<u64>()..].copy_from_slice(&stat.inode.to_ne_bytes());
     let data_ptr = (handle as usize)
         .checked_add(size_of::<FileHandleHeader>())
         .ok_or(crate::StarryError::InvalidInput)? as *mut u8;
-    UserPtr::<u8>::from(data_ptr).write_slice(current, &bytes)?;
+    UserPtr::<u8>::from(data_ptr).write_slice(current, bytes)?;
 
     let resolved_mount_id = c_int::try_from(loc.mountpoint().mount_id())
         .map_err(|_| StarryError::from(Errno::EOVERFLOW))?;
