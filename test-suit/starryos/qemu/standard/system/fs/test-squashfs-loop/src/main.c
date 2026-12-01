@@ -94,7 +94,10 @@ static int check_image(const unsigned char *image, size_t size, int source_reado
 
     if (backing < 0)
         goto out;
-    if (write(backing, image, size) != (ssize_t)size || !mkdtemp(mountpoint))
+    /* The embedded fixture omits the producer's zero-filled block padding. */
+    off_t padded_size = (off_t)((size + 4095) / 4096 * 4096);
+    if (write(backing, image, size) != (ssize_t)size ||
+        ftruncate(backing, padded_size) != 0 || !mkdtemp(mountpoint))
         goto out;
     readonly_backing = open(backing_path, O_RDONLY | O_CLOEXEC);
     if (readonly_backing < 0)
