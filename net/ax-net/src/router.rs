@@ -1259,7 +1259,12 @@ mod tests {
             bytes[2..4].copy_from_slice(&32u16.to_be_bytes());
             bytes[8] = 64;
             bytes[9] = 17;
-            bytes[12..16].copy_from_slice(&[127, 0, 0, 1]);
+            let source = if interface == InterfaceId::LOOPBACK {
+                [127, 0, 0, 1]
+            } else {
+                [10, 0, 2, 2]
+            };
+            bytes[12..16].copy_from_slice(&source);
             bytes[16..20].copy_from_slice(&destination.octets());
             bytes[20..22].copy_from_slice(&4321u16.to_be_bytes());
             bytes[22..24].copy_from_slice(&1234u16.to_be_bytes());

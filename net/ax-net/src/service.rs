@@ -1482,7 +1482,7 @@ mod tests {
             state.interfaces[0].flags.remove(InterfaceFlags::UP);
         }
         assert!(service.control.local_binding_for(&alias).is_err());
-        // The exact host address remains local even while its interface is down.
+        // Preserve exact-address binding independently of prefix eligibility.
         assert!(
             service
                 .control
