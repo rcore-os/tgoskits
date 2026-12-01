@@ -513,6 +513,36 @@ static int verify_sibling_thread_isolation(const char *mode)
     return 0;
 }
 
+static int verify_last_root_identity_drop(const char *root_slot)
+{
+    unsigned int slot = (unsigned int)strtoul(root_slot, NULL, 10);
+    if (slot > 2 || prctl_raw(PR_SET_KEEPCAPS, 0) != 0) {
+        return 1;
+    }
+    uid_t ids[3] = {1000, 1000, 1000};
+    ids[slot] = 0;
+    if (syscall(SYS_setresuid, ids[0], ids[1], ids[2]) != 0) {
+        perror("prepare one remaining root identity");
+        return 1;
+    }
+    struct capability_data before[2], after[2];
+    if (read_capabilities(before) != 0 || capability_mask(before, 1) == 0) {
+        fprintf(stderr, "mixed root identity must retain permitted capabilities before final drop\n");
+        return 1;
+    }
+    if (syscall(SYS_setresuid, 1000, 1000, 1000) != 0 || read_capabilities(after) != 0) {
+        perror("drop the final root identity");
+        return 1;
+    }
+    if (capability_mask(after, 1) != 0 || capability_mask(after, 0) != 0) {
+        fprintf(stderr, "last root ID slot %u left P=%#llx E=%#llx after all IDs became ordinary\n",
+                slot, (unsigned long long)capability_mask(after, 1),
+                (unsigned long long)capability_mask(after, 0));
+        return 1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--verify-exec-reset") == 0) {
@@ -540,6 +570,12 @@ int main(int argc, char **argv)
     expect_child_success(
         "libc setuid synchronizes process identities while preserving per-thread KEEP_CAPS",
         verify_sibling_thread_isolation, "libc");
+    expect_child_success("dropping the last real root ID clears permitted capabilities",
+                         verify_last_root_identity_drop, "0");
+    expect_child_success("dropping the last effective root ID clears permitted capabilities",
+                         verify_last_root_identity_drop, "1");
+    expect_child_success("dropping the last saved root ID clears permitted capabilities",
+                         verify_last_root_identity_drop, "2");
     expect_child_success("exec resets the keepcaps flag", verify_exec_reset,
                          argv[0]);
 

@@ -140,8 +140,8 @@ impl Cred {
 
     /// Recompute capability state after UID/GID credential changes.
     ///
-    /// This models the usual Linux setxid transitions: leaving all-root UID
-    /// state drops permitted/effective/ambient caps, losing euid 0 clears the
+    /// This models the usual Linux setxid transitions: leaving the final root
+    /// UID drops permitted/effective/ambient caps, losing euid 0 clears the
     /// effective set, and regaining euid 0 restores effective from permitted.
     pub fn apply_id_change_capability_rules(&mut self, old: &Self) {
         if old.securebits & SECBIT_NO_SETUID_FIXUP != 0 {
@@ -149,10 +149,10 @@ impl Cred {
             return;
         }
 
-        let old_all_root = old.uid == 0 && old.euid == 0 && old.suid == 0;
+        let old_has_root = old.uid == 0 || old.euid == 0 || old.suid == 0;
         let new_all_nonroot = self.uid != 0 && self.euid != 0 && self.suid != 0;
 
-        if old_all_root && new_all_nonroot {
+        if old_has_root && new_all_nonroot {
             if old.securebits & SECBIT_KEEP_CAPS == 0 && !old.keep_capabilities {
                 self.cap_permitted = 0;
             }
@@ -336,6 +336,18 @@ impl Default for Cred {
 fn credential_capability_rules_hold_for_test() -> bool {
     let root = Cred::root();
     let mut unprivileged = Cred::unprivileged(1000, 100);
+    let last_root_identity_clears_caps = [(0, 1000, 1000), (1000, 0, 1000), (1000, 1000, 0)]
+        .into_iter()
+        .all(|(uid, euid, suid)| {
+            let mut previous = root.clone();
+            (previous.uid, previous.euid, previous.suid) = (uid, euid, suid);
+            let mut ordinary = previous.clone();
+            ordinary.uid = 1000;
+            ordinary.euid = 1000;
+            ordinary.suid = 1000;
+            ordinary.apply_id_change_capability_rules(&previous);
+            ordinary.cap_permitted == 0 && ordinary.cap_effective == 0
+        });
     let old_root = root.clone();
     let mut dropped = root.clone();
     dropped.uid = 1000;
@@ -421,6 +433,7 @@ fn credential_capability_rules_hold_for_test() -> bool {
 
     // The original root/unprivileged rules must still hold.
     root_capability_helpers
+        && last_root_identity_clears_caps
         && root_ptrace
         && !Cred::unprivileged(1000, 100).has_cap_setuid()
         && selective_capability_helpers
