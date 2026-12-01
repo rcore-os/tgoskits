@@ -47,13 +47,8 @@ use linux_raw_sys::general::{
     STATX_BASIC_STATS, stat, statx, statx_timestamp,
 };
 
-pub(crate) use self::fs::resolve_open_file;
 #[cfg(feature = "qperf-metrics")]
 pub(crate) use self::pipe::qperf_metrics_snapshot as pipe_qperf_metrics_snapshot;
-pub(crate) use self::{
-    fs::with_fs_snapshot,
-    mount_table::{MountTableFile, MountTableFormat, MountTableSource},
-};
 pub use self::{
     fs::{
         Directory, File, ResolveAtResult, metadata_to_kstat, resolve_at, resolve_at_checked,
@@ -65,6 +60,10 @@ pub use self::{
     packet::{PacketSocket, SockAddrLl},
     pidfd::PidFd,
     pipe::Pipe,
+};
+pub(crate) use self::{
+    fs::{resolve_open_file, with_fs_snapshot},
+    mount_table::{MountTableFile, MountTableFormat, MountTableSource},
 };
 use crate::{
     StarryError, StarryResult,

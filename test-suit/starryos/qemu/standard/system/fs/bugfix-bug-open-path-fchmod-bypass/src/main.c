@@ -66,6 +66,14 @@ int main(void)
         ok = 0;
     }
 
+    errno = 0;
+    if (syscall(SYS_fchmodat2, fd, NULL, 0640, AT_EMPTY_PATH) != -1 ||
+        errno != EFAULT || fstat(fd, &st) != 0 ||
+        (st.st_mode & 0777) != 0600) {
+        printf("FAIL: NULL fchmodat2 pathname must return EFAULT without changing mode\n");
+        ok = 0;
+    }
+
     close(fd);
     unlink(file);
     return ok ? 0 : 1;

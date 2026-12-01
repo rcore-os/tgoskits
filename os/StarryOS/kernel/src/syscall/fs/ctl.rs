@@ -13,8 +13,8 @@ use core::{
 use ax_fs_ng::vfs::{FsContext, current_fs_context, sync_all_cached_files};
 use ax_runtime::hal::time::wall_time;
 use axfs_ng_vfs::{
-    CreateAttr, CreateSpec, DeviceId, DirectoryCursor, FileExtentTarget, Location, MetadataUpdate, NodePermission, NodeType,
-    RenameOptions, VfsError, path::Path,
+    CreateAttr, CreateSpec, DeviceId, DirectoryCursor, FileExtentTarget, Location, MetadataUpdate,
+    NodePermission, NodeType, RenameOptions, VfsError, path::Path,
 };
 use linux_raw_sys::{
     general::*,
@@ -418,7 +418,11 @@ pub fn sys_mknodat(
     if spec.device().is_some() && !is_whiteout && !cred.has_cap_mknod() {
         return Err(StarryError::OperationNotPermitted);
     }
-    let attr = CreateAttr::new(NodePermission::from_bits_truncate(perm as u16), cred.fsuid, cred.fsgid);
+    let attr = CreateAttr::new(
+        NodePermission::from_bits_truncate(perm as u16),
+        cred.fsuid,
+        cred.fsgid,
+    );
     let mutation_cred = PosixCredPolicy(&cred);
     let resolve_dirfd = if path.starts_with('/') {
         AT_FDCWD
@@ -919,10 +923,8 @@ pub fn sys_fchmodat(
         return Err(StarryError::InvalidInput);
     }
 
-    let path = path
-        .nullable()
-        .map(|path| vm_load_path_string(current, path))
-        .transpose()?;
+    // fchmodat2 requires a readable pathname even with AT_EMPTY_PATH.
+    let path = vm_load_path_string(current, path)?;
 
     // man 2 open §"O_PATH": "other file operations (e.g., read(2), write(2),
     // fchmod(2), fchown(2), fgetxattr(2), ioctl(2), mmap(2)) fail with the
@@ -930,15 +932,14 @@ pub fn sys_fchmodat(
     //
     // Preserve the descriptor restriction for the libc fchmod fallback.
     // fchmodat2 with AT_EMPTY_PATH instead uses the descriptor for path lookup.
-    if let Some(p) = path.as_deref()
-        && let Some(rest) = p.strip_prefix("/proc/self/fd/")
+    if let Some(rest) = path.strip_prefix("/proc/self/fd/")
         && let Ok(n) = rest.parse::<i32>()
         && fd_is_path(n)
     {
         return Err(StarryError::BadFileDescriptor);
     }
 
-    let loc = resolve_at(dirfd, path.as_deref(), flags)?
+    let loc = resolve_at(dirfd, Some(&path), flags)?
         .into_file()
         .ok_or(StarryError::BadFileDescriptor)?;
     chmod_location(current, loc, mode)
