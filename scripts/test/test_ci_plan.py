@@ -683,13 +683,18 @@ command = "cargo xtask clippy --all"
                     main_test_rows(ci_plan.build_main_plan(context))
                 )
                 std_commands = []
-                auxiliary_commands = []
+                auxiliary_owners = 0
                 for row in rows.values():
                     commands = [
                         shlex.split(line, comments=True)
                         for line in row["command"].splitlines()
+                        if line.strip().startswith(("cargo xtask test", "bash scripts/test/ci_std.sh"))
                     ]
-                    std = [args for args in commands if args[:3] == ["cargo", "xtask", "test"]]
+                    std = [
+                        args for args in commands
+                        if args[:3] == ["cargo", "xtask", "test"]
+                        or args[:2] == ["bash", "scripts/test/ci_std.sh"]
+                    ]
                     if not std:
                         continue
                     self.assertEqual(len(std), 1)
@@ -700,12 +705,7 @@ command = "cargo xtask clippy --all"
                         self.assertEqual(std[0][std[0].index("--since") + 1], "$SINCE_REF")
                     self.assertIn("--shard", std[0], "the full std batch needs independent job budgets")
                     std_commands.append(std[0])
-                    auxiliary_commands.extend(
-                        args for args in commands
-                        if args[:2] in (["bash", "apps/starry/linux-perf/test-download.sh"],
-                                        ["cargo", "xtask"], ["cargo", "test"], ["python3", "tools/qperf/tests/prebuild.py"])
-                        and args[:3] != ["cargo", "xtask", "test"]
-                    )
+                    auxiliary_owners += "--with-auxiliary-checks" in std[0]
                 self.assertGreater(len(std_commands), 1)
                 partitions = [
                     tuple(map(int, args[args.index("--shard") + 1].split("/")))
@@ -713,12 +713,7 @@ command = "cargo xtask clippy --all"
                 ]
                 self.assertEqual({count for _, count in partitions}, {len(partitions)})
                 self.assertEqual(sorted(index for index, _ in partitions), list(range(1, len(partitions) + 1)))
-                self.assertCountEqual(auxiliary_commands, [
-                    ["bash", "apps/starry/linux-perf/test-download.sh"],
-                    ["cargo", "xtask", "cross-test", "--arch", "aarch64", "-p", "task-switch", "--no-default-features"],
-                    ["cargo", "test", "-p", "qperf", "--test", "reg"],
-                    ["python3", "tools/qperf/tests/prebuild.py"],
-                ])
+                self.assertEqual(auxiliary_owners, 1)
 
     def test_app_only_impact_does_not_select_runtime_checks(self) -> None:
         context = ci_plan.PlanContext(
