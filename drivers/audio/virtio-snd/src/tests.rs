@@ -4,6 +4,7 @@ extern crate std;
 
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 use core::{
+    cell::Cell,
     ptr::NonNull,
     sync::atomic::{AtomicU16, Ordering},
 };
@@ -11,13 +12,17 @@ use std::alloc::{Layout, alloc_zeroed, dealloc};
 
 use rdif_audio::{Control, ControlStep, DataGroup, Error, Finish, Progress, Run, StreamId};
 use spin::Mutex;
-use virtio_drivers::{BufferDirection, PhysAddr, transport::DeviceStatus};
+use virtio_drivers::{
+    BufferDirection, PhysAddr,
+    transport::{DeviceStatus, InterruptStatus},
+};
 
 use crate::{
-    Hal, Pcm, Session,
+    ConfigurationAccess, DeviceFunction, Hal, MapError, Pcm, Session,
+    pci::Pci,
     protocol::{CONFIG, INFO_BYTES, PCM_STATUS, PERIOD_BYTES, PERIOD_FRAMES},
     queue::Addresses,
-    transport::{QueueIndex, Shared, TaskTransport},
+    transport::{InterruptSource, Irq, QueueIndex, Shared, TaskTransport},
 };
 
 struct HostDma;
@@ -166,6 +171,8 @@ struct Device {
     commands: Vec<(u32, u32)>,
     masked: bool,
     refuses_reset: bool,
+    stall_control: bool,
+    reset_count: usize,
 }
 
 impl Device {
@@ -233,7 +240,7 @@ impl TaskTransport for Transport {
     fn notify(&mut self, index: QueueIndex) {
         let mut device = self.0.lock();
         device.queues[index as usize].take_avail();
-        if matches!(index, QueueIndex::Control) {
+        if matches!(index, QueueIndex::Control) && !device.stall_control {
             device.handle_control();
         }
     }
@@ -242,8 +249,20 @@ impl TaskTransport for Transport {
         Ok(())
     }
     fn reset(&mut self) -> bool {
-        !self.0.lock().refuses_reset
+        let mut device = self.0.lock();
+        device.reset_count += 1;
+        !device.refuses_reset
     }
+}
+
+std::thread_local! {
+    static NOW_NS: Cell<u64> = const { Cell::new(0) };
+}
+
+const NS_IN_SECOND: u64 = 1_000_000_000;
+
+fn now_ns() -> u64 {
+    NOW_NS.with(Cell::get)
 }
 
 fn fixture() -> (Arc<Mutex<Device>>, Arc<Shared>, Pcm<HostDma>) {
@@ -252,7 +271,7 @@ fn fixture() -> (Arc<Mutex<Device>>, Arc<Shared>, Pcm<HostDma>) {
         ..Device::default()
     }));
     let shared = Shared::new(Transport(Arc::clone(&device)));
-    let pcm = Pcm::new(&shared).unwrap();
+    let pcm = Pcm::new(&shared, now_ns).unwrap();
     (device, shared, pcm)
 }
 
@@ -462,9 +481,23 @@ fn delayed_old_generation_cannot_reclaim_a_reopened_runs_slot_count() {
     assert_eq!(state.outstanding, 0);
 }
 
+struct TestIsr;
+
+impl InterruptSource for TestIsr {
+    fn ack(&mut self) -> InterruptStatus {
+        InterruptStatus::empty()
+    }
+}
+
 #[test]
-fn dropping_an_endpoint_with_unconfirmed_reset_quarantines_all_dma() {
-    let (device, _shared, pcm) = fixture();
+fn dropping_irq_masks_intx_and_unconfirmed_reset_quarantines_all_dma() {
+    let (device, shared, pcm) = fixture();
+    let irq = Irq {
+        isr: TestIsr,
+        shared: Arc::clone(&shared),
+    };
+    shared.enable_irqs().unwrap();
+    assert!(!device.lock().masked);
     let Pcm {
         mut control,
         playback,
@@ -479,9 +512,13 @@ fn dropping_an_endpoint_with_unconfirmed_reset_quarantines_all_dma() {
             .each_ref()
             .map(|queue| queue.ring.as_ref().unwrap().desc)
     };
+    drop(irq);
+    assert!(device.lock().masked);
+    assert_eq!(device.lock().reset_count, 0);
+    assert_eq!(control.configure(StreamId(0), CONFIG), Err(Error::Gone));
     drop(playback);
     assert_eq!(control.shutdown(), Err(Error::ShutdownUnconfirmed));
-    assert!(device.lock().masked);
+    assert_eq!(device.lock().reset_count, 1);
     drop(control);
     drop(capture);
     for phys in regions {
@@ -490,4 +527,115 @@ fn dropping_an_endpoint_with_unconfirmed_reset_quarantines_all_dma() {
         // Reclaim the deliberately quarantined test allocation after observing it.
         unsafe { HostDma::dma_dealloc(phys, NonNull::new(phys as *mut u8).unwrap(), pages) };
     }
+}
+
+#[test]
+fn unanswered_control_command_resets_at_its_deadline_and_remains_terminal() {
+    let (device, shared, mut pcm) = fixture();
+    let first = configure(&mut pcm, &shared, StreamId(0));
+    let stream = StreamId(1);
+    device.lock().stall_control = true;
+    assert_eq!(
+        pcm.control.configure(stream, CONFIG),
+        Ok(ControlStep::WaitIrq)
+    );
+    NOW_NS.with(|now| now.set(NS_IN_SECOND - 1));
+    assert_eq!(
+        pcm.control.configure(stream, CONFIG),
+        Ok(ControlStep::WaitIrq)
+    );
+    NOW_NS.with(|now| now.set(NS_IN_SECOND));
+    assert_eq!(pcm.control.service(), Err(Error::TimedOut));
+    assert_eq!(pcm.control.configure(stream, CONFIG), Err(Error::TimedOut));
+    assert_eq!(pcm.playback.progress(first), Err(Error::Gone));
+    let device = device.lock();
+    assert!(device.masked);
+    assert_eq!(device.reset_count, 1);
+}
+
+#[test]
+fn unclaimed_control_response_does_not_keep_another_stream_busy() {
+    let (device, shared, mut pcm) = fixture();
+    let first = configure(&mut pcm, &shared, StreamId(0));
+    assert_eq!(pcm.control.start(first), Ok(ControlStep::WaitIrq));
+    complete_control(&mut pcm, &shared);
+
+    let before_deadline = NS_IN_SECOND - 1;
+    NOW_NS.with(|now| now.set(before_deadline));
+    assert_eq!(pcm.control.start(first), Ok(ControlStep::Ready(())));
+    assert_eq!(device.lock().reset_count, 0);
+
+    let abandoned = StreamId(1);
+    assert_eq!(
+        pcm.control.configure(abandoned, CONFIG),
+        Ok(ControlStep::WaitIrq)
+    );
+    complete_control(&mut pcm, &shared);
+    // The device has completed SET_PARAMS, but its caller never collects the result.
+    NOW_NS.with(|now| now.set(before_deadline + NS_IN_SECOND + 1));
+    assert_eq!(
+        pcm.control.configure(StreamId(2), CONFIG),
+        Err(Error::TimedOut)
+    );
+    assert_eq!(
+        pcm.control.configure(abandoned, CONFIG),
+        Err(Error::TimedOut)
+    );
+    assert_eq!(pcm.playback.progress(first), Err(Error::Gone));
+    let device = device.lock();
+    assert!(device.masked);
+    assert_eq!(device.reset_count, 1);
+}
+
+#[derive(Clone)]
+struct TestConfig(Arc<Mutex<ConfigSpace>>);
+
+struct ConfigSpace {
+    words: [u32; 64],
+    writes: usize,
+}
+
+impl ConfigurationAccess for TestConfig {
+    fn read_word(&self, _: DeviceFunction, offset: u8) -> u32 {
+        self.0.lock().words[usize::from(offset) / 4]
+    }
+
+    fn write_word(&mut self, _: DeviceFunction, offset: u8, data: u32) {
+        let mut config = self.0.lock();
+        config.writes += 1;
+        config.words[usize::from(offset) / 4] = data;
+    }
+
+    unsafe fn unsafe_clone(&self) -> Self {
+        self.clone()
+    }
+}
+
+#[test]
+fn pci_probe_uses_assigned_bars_without_writing_config_space() {
+    let mut words = [0; 64];
+    words[0] = 0x1059_1af4;
+    words[1] = 0x0010_0406;
+    words[0x24 / 4] = 4; // An unrelated BAR5 encoding which cannot be sized as 64-bit.
+    words[0x34 / 4] = 0x40;
+    words[0x40 / 4..0x50 / 4].copy_from_slice(&[0x0110_5009, 0, 0, 56]);
+    words[0x50 / 4..0x64 / 4].copy_from_slice(&[0x0214_6409, 0, 0x100, 8, 2]);
+    words[0x64 / 4..0x74 / 4].copy_from_slice(&[0x0310_7409, 0, 0x200, 1]);
+    words[0x74 / 4..0x84 / 4].copy_from_slice(&[0x0410_0009, 0, 0x300, 12]);
+    let space = Arc::new(Mutex::new(ConfigSpace { words, writes: 0 }));
+    let config = TestConfig(Arc::clone(&space));
+    let bdf = DeviceFunction {
+        bus: 0,
+        device: 1,
+        function: 0,
+    };
+    let bars = [Some((0x1000, 0x1000)), None, None, None, None, None];
+    let result = Pci::new(config, bdf, bars, |base, len| {
+        assert_eq!((base.as_usize(), len), (0x1000, 0x1000));
+        Err(MapError::Busy)
+    });
+    assert!(matches!(result, Err(Error::Busy)));
+    let config = space.lock();
+    assert_eq!(config.writes, 0);
+    assert_eq!(config.words, words);
 }

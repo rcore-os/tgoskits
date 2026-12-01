@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Register sequences derived from the CVITEK ADC/I2S drivers:
 // Copyright 2020 CVITEK Inc.; Copyright 2018 CVITEK (author: EthanChen).
-use crate::{Error, Mmio};
+use crate::{Error, Mmio, io_fence};
 
 pub(super) struct Frontend {
     adc: Mmio,
@@ -26,7 +26,7 @@ impl Frontend {
         update(&crg, 0x004, 0, (1 << 1) | (1 << 2) | (1 << 5));
         update(&crg, 0x030, (1 << 11) | (1 << 14), 0);
         update(&reset, 8, 1 << 29, 0);
-        mbarrier::mb();
+        io_fence();
         update(&reset, 8, 0, 1 << 29);
         for offset in [0, 4, 8] {
             update(&aiao, offset, 7, 4);

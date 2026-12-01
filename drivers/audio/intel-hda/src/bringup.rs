@@ -22,6 +22,7 @@ const DESCRIPTOR_SIZE: usize = 0x20;
 const COMMAND_DMA: u32 = 2;
 const RESPONSE_IRQ: u32 = 1;
 const RESPONSE_OVERRUN: u32 = 4;
+const CORB_READ_POINTER_RESET: u32 = 1 << 15;
 
 struct CommandRings {
     corb: CoherentArray<u32>,
@@ -61,9 +62,24 @@ impl<B: HdaIo> Controller<B> {
     /// Resets an admitted HDA function, starts its command rings and sets up
     /// analog routes. No PCM stream or device interrupt delivery is started.
     ///
-    /// The caller must own the mapped BAR and give the controller exclusive
-    /// access to the function and its coherent device DMA domain.
-    pub fn new(io: B, device: HdaDevice, dma: DeviceDma) -> Result<Self> {
+    /// # Safety
+    ///
+    /// `io` must exclusively own the real HDA BAR of `device`, or provide a
+    /// faithful model that accesses only the supplied test DMA allocations.
+    /// Every reported register access must have HDA width, ordering and side
+    /// effects. The BAR must stay mapped until the driver releases it.
+    ///
+    /// `dma` must be a coherent DMA capability for this same PCI function.
+    /// The controller must access only addresses published by the driver. Its
+    /// reset and DMA-stop readbacks must reflect the actual engine state:
+    /// a confirmed stop ends access to the corresponding DMA allocation.
+    /// Stream FIFOS must bound the lag between capture link and memory positions.
+    ///
+    /// Keep all other register writers and DMA owners away from the function,
+    /// including after an unconfirmed shutdown until external quiescence is
+    /// established. A quarantined mapping or allocation remains owned by the
+    /// driver even after all endpoints have been dropped.
+    pub unsafe fn new(io: B, device: HdaDevice, dma: DeviceDma) -> Result<Self> {
         if device.vendor_id() != 0x8086 || io.mapped_len() < FIRST_DESCRIPTOR {
             return Err(Error::Unsupported);
         }
@@ -162,11 +178,15 @@ impl<B: HdaIo> Controller<B> {
         write_address(&*self.io, regs::CORB, rings.corb.dma_addr().as_u64());
         write_address(&*self.io, regs::RIRB, rings.rirb.dma_addr().as_u64());
         self.io.write(regs::CORBWP, Word, 0);
-        self.io.write(regs::CORBRP, Word, 0x8000);
-        if self.io.read(regs::CORBRP, Word) & 0x8000 != 0 {
-            self.io.write(regs::CORBRP, Word, 0);
-        }
-        self.wait_for(regs::CORBRP, Word, 0xffff, 0)?;
+        self.io.write(regs::CORBRP, Word, CORB_READ_POINTER_RESET);
+        self.wait_for(
+            regs::CORBRP,
+            Word,
+            CORB_READ_POINTER_RESET,
+            CORB_READ_POINTER_RESET,
+        )?;
+        self.io.write(regs::CORBRP, Word, 0);
+        self.wait_for(regs::CORBRP, Word, CORB_READ_POINTER_RESET | 0xff, 0)?;
         self.io.write(regs::RIRBWP, Word, 0x8000);
         // QEMU gates CORB after RINTCNT responses until RIRBSTS.RINTFL is cleared.
         self.io.write(regs::RINTCNT, Word, 1);

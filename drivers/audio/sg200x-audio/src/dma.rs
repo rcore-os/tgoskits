@@ -1,34 +1,47 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 use dma_api::{CoherentArray, DeviceDma, DmaError};
 
-use crate::{Config, DmaRoute, Error, Mmio};
+use crate::{Config, DmaRoute, Error, Mmio, io_fence};
 
 pub(super) const BLOCK_FRAMES: u32 = 64;
 const BLOCK_BYTES: usize = BLOCK_FRAMES as usize * 2;
 const FIFO_OFFSET: usize = 0x80;
 const CONFIG: usize = 0x10;
 const CHANNEL_ENABLE: usize = 0x18;
+const ENABLE_WRITE_SHIFT: u32 = 8;
+const ABORT_SHIFT: u32 = 32;
+// Only the enable, suspend and abort request bits read back on the 8-channel DMAC.
+const CHANNEL_READ_MASK: u64 = 0x00ff_00ff_00ff;
 const GLOBAL_CONFIG_MASK: u64 = 3;
 const STATUS_ENABLE: usize = 0x80;
 const STATUS: usize = 0x88;
 const SIGNAL_ENABLE: usize = 0x90;
 const CLEAR: usize = 0x98;
-// Channel error status, excluding transfer completion and suspend.
-const ERRORS: u64 = 0x0001_7fe0 | (1 << 31);
+const DISABLED: u64 = 1 << 30;
+const ABORTED: u64 = 1 << 31;
+// Leave stop evidence to the task owner. INTCLEAR[31] is reserved.
+const ERRORS: u64 = 0x0001_7fe0;
 
 pub(super) struct Channel {
     mmio: Mmio,
     route: DmaRoute,
+    #[cfg(test)]
+    pub(crate) controls: Option<alloc::sync::Arc<crate::tests::RegisterModel>>,
 }
 
 impl Channel {
     pub fn new(mmio: Mmio, route: DmaRoute) -> Result<Self, Error> {
-        let channel = Self { mmio, route };
-        let enabled = channel.mmio.read::<u64>(CHANNEL_ENABLE);
-        if enabled == u64::MAX {
+        let channel = Self {
+            mmio,
+            route,
+            #[cfg(test)]
+            controls: None,
+        };
+        let enabled = channel.read_enable();
+        if enabled & !CHANNEL_READ_MASK != 0 {
             return Err(Error::Device);
         }
-        if enabled & channel.bit() != 0 {
+        if enabled & (channel.bit() | (channel.bit() << ABORT_SHIFT)) != 0 {
             return Err(Error::Busy);
         }
         Ok(channel)
@@ -45,6 +58,7 @@ impl Channel {
         // operations affect only the reserved channel and keep both bits set.
         if config != GLOBAL_CONFIG_MASK {
             self.mmio.write(CONFIG, config | GLOBAL_CONFIG_MASK);
+            io_fence();
         }
         if self.mmio.read::<u64>(CONFIG) != GLOBAL_CONFIG_MASK {
             return Err(Error::Device);
@@ -60,18 +74,30 @@ impl Channel {
         self.mmio.write(self.reg(SIGNAL_ENABLE), ERRORS);
     }
 
-    pub fn clear_status(&self) {
-        self.mmio.write(self.reg(CLEAR), ERRORS);
+    pub fn prepare_status(&self) -> Result<(), Error> {
+        // Arm status latches without routing DISABLED or ABORTED to the IRQ.
+        self.mmio
+            .write(self.reg(STATUS_ENABLE), ERRORS | DISABLED | ABORTED);
+        io_fence();
+        self.clear_status(ERRORS | DISABLED);
+        io_fence();
+        let status = self.read_status();
+        if self.mmio.read::<u64>(self.reg(STATUS_ENABLE)) & DISABLED == 0
+            || status & (!u64::from(u32::MAX) | DISABLED | ABORTED) != 0
+        {
+            return Err(Error::Device);
+        }
+        Ok(())
     }
 
     pub fn ack_irq(&self) -> Result<bool, Error> {
-        let status = self.mmio.read::<u64>(self.reg(STATUS));
+        let status = self.read_status();
         if status == u64::MAX {
             return Err(Error::Device);
         }
         let faults = status & ERRORS;
         if faults != 0 {
-            self.mmio.write(self.reg(CLEAR), faults);
+            self.clear_status(faults);
         }
         Ok(faults != 0)
     }
@@ -88,38 +114,45 @@ impl Channel {
             .write(self.reg(0x28), ring.descriptors.dma_addr().as_u64());
         self.mmio
             .write(self.reg(0x08), ring.samples.dma_addr().as_u64());
-        // Latch errors before unmasking this channel's signal.
-        self.mmio.write(self.reg(STATUS_ENABLE), ERRORS);
-        mbarrier::mb();
-        self.mmio
-            .write(CHANNEL_ENABLE, self.bit() | (self.bit() << 8));
+        io_fence();
+        self.write_enable(self.bit() | (self.bit() << ENABLE_WRITE_SHIFT));
     }
 
     pub fn check_started(&self) -> Result<(), Error> {
-        let enabled = self.mmio.read::<u64>(CHANNEL_ENABLE);
-        if !self.controller_enabled() || enabled == u64::MAX || enabled & self.bit() == 0 {
+        io_fence();
+        let enabled = self.read_enable();
+        if !self.controller_enabled()
+            || !self.valid_enable_readback(enabled)
+            || enabled & self.bit() == 0
+        {
             return Err(Error::Device);
         }
         Ok(())
     }
 
-    pub fn request_stop(&self) {
-        // The write-enable bits select only this channel. Do not RMW CH_EN.
-        let bit = self.bit();
-        self.mmio
-            .write(CHANNEL_ENABLE, (bit << 8) | (bit << 32) | (bit << 40));
+    pub fn request_disable(&self) {
+        // Select just this channel, writing CH_EN=0. CH_ABORT bypasses the
+        // graceful disable sequence and can leave AXI transactions outstanding.
+        self.write_enable(self.bit() << ENABLE_WRITE_SHIFT);
     }
 
-    pub fn poll_stop(&self) -> Result<bool, Error> {
-        // CH_EN clears after outstanding AXI transfers finish. A disabled or
-        // unreadable controller cannot attest that those transfers completed.
-        let enabled = self.mmio.read::<u64>(CHANNEL_ENABLE);
-        if !self.controller_enabled() || enabled == u64::MAX {
+    pub fn poll_disabled(&self) -> Result<bool, Error> {
+        io_fence();
+        let enabled = self.read_enable();
+        // Observe abort status after CH_EN. The IRQ path keeps this bit latched.
+        io_fence();
+        let status = self.read_status();
+        if !self.controller_enabled()
+            || !self.valid_enable_readback(enabled)
+            || status & (!u64::from(u32::MAX) | ABORTED) != 0
+        {
             return Err(Error::ShutdownUnconfirmed);
         }
-        let stopped = enabled & self.bit() == 0;
+        // The current run must have latched CH_DISABLED after draining its AXI
+        // tail (Databook §2.15.4). CH_EN can independently read as zero.
+        let stopped = enabled & self.bit() == 0 && status & DISABLED != 0;
         if stopped {
-            mbarrier::mb();
+            io_fence();
         }
         Ok(stopped)
     }
@@ -133,13 +166,51 @@ impl Channel {
         if offset > bytes as u64 || !offset.is_multiple_of(size_of::<u32>() as u64) {
             return Err(Error::Xrun);
         }
-        mbarrier::mb();
+        io_fence();
         // Exclude the current block, including its outstanding AXI writes.
         Ok(((offset as usize / BLOCK_BYTES * BLOCK_BYTES) % bytes / 2) as u32)
     }
 
     fn controller_enabled(&self) -> bool {
         matches!(self.mmio.read::<u64>(CONFIG), 1 | 3)
+    }
+
+    fn valid_enable_readback(&self, enabled: u64) -> bool {
+        enabled & (!CHANNEL_READ_MASK | (self.bit() << ABORT_SHIFT)) == 0
+    }
+
+    fn read_enable(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(controls) = &self.controls {
+            return controls.read_dma_enable();
+        }
+        self.mmio.read(CHANNEL_ENABLE)
+    }
+
+    fn write_enable(&self, command: u64) {
+        #[cfg(test)]
+        if let Some(controls) = &self.controls {
+            controls.write_dma_enable(command, self.mmio.read(self.reg(STATUS_ENABLE)));
+            return;
+        }
+        self.mmio.write(CHANNEL_ENABLE, command);
+    }
+
+    fn read_status(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(controls) = &self.controls {
+            return controls.read_dma_status();
+        }
+        self.mmio.read(self.reg(STATUS))
+    }
+
+    fn clear_status(&self, mask: u64) {
+        #[cfg(test)]
+        if let Some(controls) = &self.controls {
+            controls.clear_dma_status(mask);
+            return;
+        }
+        self.mmio.write(self.reg(CLEAR), mask);
     }
 
     fn bit(&self) -> u64 {
@@ -233,7 +304,7 @@ impl Ring {
             let start = (index % 2) * 2;
             output.copy_from_slice(&word[start..start + 2]);
         }
-        mbarrier::mb();
+        io_fence();
     }
 }
 

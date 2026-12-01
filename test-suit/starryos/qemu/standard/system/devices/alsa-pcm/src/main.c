@@ -116,6 +116,8 @@ int main(void)
     struct iovec vector = { .iov_base = samples, .iov_len = bytes };
     REQUIRE(syscall(SYS_readv, capture, &vector, 1) == -1 && errno == EINVAL);
     REQUIRE(syscall(SYS_writev, playback, &vector, 1) == -1 && errno == EINVAL);
+    REQUIRE(syscall(SYS_preadv2, capture, &vector, 1, -1L, 0UL, 0U) == -1 && errno == EINVAL);
+    REQUIRE(syscall(SYS_pwritev2, playback, &vector, 1, -1L, 0UL, 0U) == -1 && errno == EINVAL);
     REQUIRE(syscall(SYS_read, capture, samples, bytes) == -1 && errno == EAGAIN);
 
     int alias = (int)syscall(SYS_dup, capture);

@@ -25,6 +25,20 @@ use crate::{StarryError, StarryResult, sync::Mutex};
 const POLL_INTERVAL: Duration = Duration::from_millis(1);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
 
+pub(super) enum DriveError {
+    Driver(Error),
+    Deadline,
+}
+
+impl From<DriveError> for StarryError {
+    fn from(error: DriveError) -> Self {
+        match error {
+            DriveError::Driver(error) => map_error(error),
+            DriveError::Deadline => Self::TimedOut,
+        }
+    }
+}
+
 pub(super) struct Card {
     pub(super) index: u8,
     pub(super) name: String,
@@ -282,8 +296,16 @@ impl Card {
     pub(super) fn drive<T>(
         &self,
         group: usize,
-        mut operation: impl FnMut(&mut dyn Control) -> Result<ControlStep<T>, Error>,
+        operation: impl FnMut(&mut dyn Control) -> Result<ControlStep<T>, Error>,
     ) -> StarryResult<T> {
+        self.drive_control(group, operation).map_err(Into::into)
+    }
+
+    pub(super) fn drive_control<T>(
+        &self,
+        group: usize,
+        mut operation: impl FnMut(&mut dyn Control) -> Result<ControlStep<T>, Error>,
+    ) -> Result<T, DriveError> {
         let deadline = ax_runtime::hal::time::monotonic_time() + CONTROL_TIMEOUT;
         loop {
             let epoch = self.work.control_epoch.load(Ordering::Acquire);
@@ -295,8 +317,8 @@ impl Card {
                 Err(Error::Busy) if !remaining.is_zero() => {
                     ax_std::thread::sleep(POLL_INTERVAL.min(remaining));
                 }
-                Err(error) => return Err(map_error(error)),
-                Ok(_) if remaining.is_zero() => return Err(StarryError::TimedOut),
+                Err(error) => return Err(DriveError::Driver(error)),
+                Ok(_) if remaining.is_zero() => return Err(DriveError::Deadline),
                 Ok(ControlStep::WaitIrq) => {
                     self.work.control_wait.wait_timeout_until(remaining, || {
                         self.work.control_epoch.load(Ordering::Acquire) != epoch

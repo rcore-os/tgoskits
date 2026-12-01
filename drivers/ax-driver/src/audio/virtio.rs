@@ -29,14 +29,24 @@ fn probe_pci(mut probe: ProbePci<'_>) -> Result<(), OnProbeError> {
             "VirtIO Sound requires coherent PCI DMA",
         ));
     }
-    let (bdf, config) =
-        crate::pci::take_virtio_pci_endpoint(probe.endpoint_mut(), DeviceType::Sound, true)?;
+    let endpoint = probe.endpoint_mut();
+    let bars = super::pci::probe_memory_bars(endpoint)?;
+    super::pci::select_intx(endpoint)?;
+    let (bdf, config) = crate::pci::take_virtio_pci_endpoint(endpoint, DeviceType::Sound, true)?;
     // SAFETY: The sequenced PCI probe has taken the matched function and the
-    // retained config access serializes platform reads. The platform maps its
-    // assigned BARs as owned device MMIO. PCI DMA is direct and coherent.
-    let device =
-        unsafe { VirtioSound::<VirtIoHalImpl>::new_pci(config, bdf, axklib::mmio::ioremap) }
-            .map_err(|error| OnProbeError::other(format!("VirtIO Sound at {bdf}: {error}")))?;
+    // retained config access is exclusive to this driver. BAR sizing ran with
+    // decoding disabled and restored the assigned ranges. ioremap uses device
+    // memory attributes. The platform checked direct and coherent PCI DMA.
+    let device = unsafe {
+        VirtioSound::<VirtIoHalImpl>::new_pci(
+            config,
+            bdf,
+            bars,
+            axklib::mmio::ioremap,
+            axklib::time::monotonic_nanos,
+        )
+    }
+    .map_err(|error| OnProbeError::other(format!("VirtIO Sound at {bdf}: {error}")))?;
     log::info!("registered VirtIO Sound with PCI INTx at {bdf}");
     probe.into_platform_device().register_audio(device, binding);
     Ok(())

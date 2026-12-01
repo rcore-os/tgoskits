@@ -1,4 +1,5 @@
 //! Per-descriptor DMA and copy accounting for the HDA cyclic buffer.
+use alloc::{boxed::Box, vec};
 use core::sync::atomic::{Ordering, fence};
 
 use dma_api::CoherentArray;
@@ -23,6 +24,9 @@ const BUFFER_FRAMES: u64 = PERIOD_FRAMES * PERIODS as u64;
 pub const BUFFER_BYTES: usize = BUFFER_FRAMES as usize * FRAME_BYTES;
 // QEMU's timer-driven codec has an additional 8192-byte queue in each direction.
 const CODEC_QUEUE_FRAMES: u64 = 8192 / FRAME_BYTES as u64;
+// A DMA period doubles as the minimum scheduling lead for live playback commits.
+const PLAYBACK_COMMIT_LEAD: u64 = PERIOD_FRAMES;
+const UNWRITTEN_CAPTURE_FRAME: u32 = 0xa5a5_a5a5;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum Phase {
@@ -94,6 +98,7 @@ impl Cursor {
 pub struct Pcm {
     bdl: CoherentArray<BufferDescriptor>,
     audio: CoherentArray<u32>,
+    playback_staging: Option<Box<[u32]>>,
     direction: Direction,
     run: Option<Run>,
     pub phase: Phase,
@@ -101,6 +106,7 @@ pub struct Pcm {
     // Playback copies at application_frame and recycles retired periods in order.
     // Capture copies from application_frame up to the last complete period.
     application_frame: u64,
+    published_frames: u64,
     recycled_frames: u64,
     fifo_frames: u64,
     pub irq_sequence: u64,
@@ -124,6 +130,8 @@ impl Pcm {
         Ok(Self {
             bdl,
             audio,
+            playback_staging: (direction == Direction::Playback)
+                .then(|| vec![0; BUFFER_FRAMES as usize].into_boxed_slice()),
             direction,
             run: None,
             phase: Phase::Idle,
@@ -132,6 +140,7 @@ impl Pcm {
                 sample: Sample::origin(0),
             },
             application_frame: 0,
+            published_frames: 0,
             recycled_frames: 0,
             fifo_frames: 0,
             irq_sequence: 0,
@@ -140,6 +149,12 @@ impl Pcm {
 
     pub fn bdl_address(&self) -> u64 {
         self.bdl.dma_addr().as_u64()
+    }
+
+    pub fn quarantine_dma(self) {
+        // The descriptor may still access these two allocations. The staging
+        // buffer is CPU-only and is released normally.
+        core::mem::forget((self.bdl, self.audio));
     }
 
     pub fn validate(&self, run: Run) -> Result<(), Error> {
@@ -154,21 +169,29 @@ impl Pcm {
 
     pub fn prepare(&mut self, run: Run, fifo_bytes: u32) -> Result<(), Error> {
         let fifo_frames = u64::from(fifo_bytes).div_ceil(FRAME_BYTES as u64);
-        if fifo_frames >= PERIOD_FRAMES {
+        if fifo_frames >= PERIOD_FRAMES
+            || (self.direction == Direction::Capture && fifo_bytes < FRAME_BYTES as u32)
+        {
             return Err(Error::Unsupported);
         }
         self.fifo_frames = fifo_frames;
         self.application_frame = 0;
+        self.published_frames = 0;
         self.recycled_frames = 0;
         self.irq_sequence = 0;
         self.cursor = Cursor {
             frames: 0,
             sample: Sample::origin(0),
         };
-        // The descriptor is confirmed stopped before prepare. Audio is zeroed
-        // anew so an unfilled playback tail cannot replay a former generation.
+        // The descriptor is confirmed stopped before prepare. Unfilled
+        // playback is silence, and capture starts with a nonzero pattern so
+        // a false hardware completion cannot pass a silence check.
+        let initial = match self.direction {
+            Direction::Playback => 0,
+            Direction::Capture => UNWRITTEN_CAPTURE_FRAME,
+        };
         self.audio
-            .write_with_cpu(BUFFER_FRAMES as usize, |buffer| buffer.fill(0));
+            .write_with_cpu(BUFFER_FRAMES as usize, |buffer| buffer.fill(initial));
         self.run = Some(run);
         self.phase = Phase::Prepared;
         Ok(())
@@ -206,19 +229,19 @@ impl Pcm {
         let tail = self
             .application_frame
             .saturating_add(CODEC_QUEUE_FRAMES + self.fifo_frames);
-        Ok(self.cursor.frames >= tail)
+        Ok(self.published_frames == self.application_frame && self.cursor.frames >= tail)
     }
 
     pub fn progress(&self, run: Run) -> Result<Progress, Error> {
         self.validate(run)?;
         let (hw_frames, available) = match self.direction {
             Direction::Playback => (
-                self.cursor.frames.min(self.application_frame),
+                self.cursor.frames.min(self.published_frames),
                 self.writable(),
             ),
             Direction::Capture => (
-                self.completed_frames(),
-                self.completed_frames() - self.application_frame,
+                self.capture_visible_frames(),
+                self.capture_visible_frames() - self.application_frame,
             ),
         };
         if self.phase == Phase::Xrun {
@@ -240,6 +263,12 @@ impl Pcm {
 
     fn completed_frames(&self) -> u64 {
         self.cursor.frames / PERIOD_FRAMES * PERIOD_FRAMES
+    }
+
+    fn capture_visible_frames(&self) -> u64 {
+        // LPIB advances on the link. Up to one full programmed FIFO may
+        // still be waiting to reach coherent capture memory.
+        self.cursor.frames.saturating_sub(self.fifo_frames)
     }
 
     pub fn service(
@@ -278,15 +307,23 @@ impl Pcm {
             }
             return Ok(true);
         }
-        if self.phase == Phase::Running && next.frames > self.application_frame {
+        if next.frames > self.published_frames
+            && (self.phase == Phase::Running || self.published_frames < self.application_frame)
+        {
             return Err(Error::Xrun);
         }
+        self.recycle_playback(io, sd)?;
+        self.publish_playback(io, sd)?;
+        Ok(true)
+    }
+
+    fn recycle_playback(&mut self, io: &impl HdaIo, sd: usize) -> Result<(), Error> {
         while self.recycled_frames < self.completed_frames() {
             let start = self.recycled_frames;
             let end = start + PERIOD_FRAMES;
-            if start < self.application_frame {
+            if start < self.published_frames {
                 let until = start.checked_add(BUFFER_FRAMES).ok_or(Error::Xrun)?;
-                let before = self.check_window(io, sd, self.cursor, end, until)?;
+                let before = self.playback_window(io, sd, end, until)?;
                 for frame in start..end {
                     self.store_frame(frame, 0);
                 }
@@ -295,22 +332,54 @@ impl Pcm {
             }
             self.recycled_frames = end;
         }
-        Ok(true)
+        Ok(())
     }
 
-    pub fn write(
-        &mut self,
+    fn publish_playback(&mut self, io: &impl HdaIo, sd: usize) -> Result<(), Error> {
+        while self.published_frames < self.application_frame {
+            let start = self.published_frames;
+            let end = self
+                .application_frame
+                .min(start.saturating_add(PERIOD_FRAMES));
+            let retired = end.saturating_sub(BUFFER_FRAMES);
+            let before = self.playback_window(io, sd, retired, start)?;
+            for frame in start..end {
+                let index = (frame % BUFFER_FRAMES) as usize;
+                let staged = self.playback_staging.as_ref().ok_or(Error::BadState)?[index];
+                self.store_frame(frame, staged);
+            }
+            fence(Ordering::SeqCst);
+            self.check_window(io, sd, before, retired, start)?;
+            self.published_frames = end;
+        }
+        Ok(())
+    }
+
+    fn playback_window(
+        &self,
         io: &impl HdaIo,
         sd: usize,
-        run: Run,
-        pcm: &[u8],
-    ) -> Result<u32, Error> {
+        after: u64,
+        until: u64,
+    ) -> Result<Cursor, Error> {
+        let live = self.check_window(io, sd, self.cursor, after, until)?;
+        if live
+            .frames
+            .saturating_add(self.fifo_frames + PLAYBACK_COMMIT_LEAD)
+            >= until
+        {
+            return Err(Error::Xrun);
+        }
+        Ok(live)
+    }
+
+    pub fn write(&mut self, run: Run, pcm: &[u8]) -> Result<u32, Error> {
         self.validate(run)?;
-        let result = self.write_pcm(io, sd, pcm);
+        let result = self.write_pcm(pcm);
         self.record_xrun(result)
     }
 
-    fn write_pcm(&mut self, io: &impl HdaIo, sd: usize, pcm: &[u8]) -> Result<u32, Error> {
+    fn write_pcm(&mut self, pcm: &[u8]) -> Result<u32, Error> {
         if self.direction != Direction::Playback || !pcm.len().is_multiple_of(FRAME_BYTES) {
             return Err(Error::Invalid);
         }
@@ -322,33 +391,26 @@ impl Pcm {
         if pcm.is_empty() {
             return Ok(0);
         }
-        let mut frames = self.writable().min((pcm.len() / FRAME_BYTES) as u64);
+        let frames = self.writable().min((pcm.len() / FRAME_BYTES) as u64);
         let start = self.application_frame;
-        let running = self.phase == Phase::Running;
-        let before = if running {
-            frames = frames.min(PERIOD_FRAMES);
-            let live = self.live(io, sd, self.cursor)?;
-            if live.frames > start {
-                return Err(Error::Xrun);
-            }
-            if live.frames + self.fifo_frames + 1 >= start {
-                return Err(Error::Again);
-            }
-            Some(live)
-        } else {
-            None
-        };
         if frames == 0 {
             return Err(Error::Again);
         }
         let end = start.checked_add(frames).ok_or(Error::Xrun)?;
         let bytes = frames as usize * FRAME_BYTES;
-        for (frame, sample) in (start..end).zip(pcm[..bytes].as_chunks::<FRAME_BYTES>().0.iter()) {
-            self.store_frame(frame, u32::from_ne_bytes(*sample));
-        }
-        fence(Ordering::SeqCst);
-        if let Some(before) = before {
-            self.check_window(io, sd, before, end.saturating_sub(BUFFER_FRAMES), start)?;
+        let samples = (start..end).zip(pcm[..bytes].as_chunks::<FRAME_BYTES>().0.iter());
+        if self.phase == Phase::Prepared {
+            for (frame, sample) in samples {
+                self.store_frame(frame, u32::from_ne_bytes(*sample));
+            }
+            self.published_frames = end;
+        } else {
+            // The caller can reuse its slice immediately. IRQ service alone
+            // owns the live DMA commit, after a fresh retirement witness.
+            let staging = self.playback_staging.as_mut().ok_or(Error::BadState)?;
+            for (frame, sample) in samples {
+                staging[(frame % BUFFER_FRAMES) as usize] = u32::from_ne_bytes(*sample);
+            }
         }
         self.application_frame = end;
         Ok(frames as u32)
@@ -386,7 +448,7 @@ impl Pcm {
         if pcm.is_empty() {
             return Ok(0);
         }
-        let frames = (self.completed_frames() - self.application_frame)
+        let frames = (self.capture_visible_frames() - self.application_frame)
             .min((pcm.len() / FRAME_BYTES) as u64)
             .min(PERIOD_FRAMES);
         if frames == 0 {
@@ -395,7 +457,8 @@ impl Pcm {
         let start = self.application_frame;
         let end = start + frames;
         let until = start.checked_add(BUFFER_FRAMES).ok_or(Error::Xrun)?;
-        let before = self.check_window(io, sd, self.cursor, end, until)?;
+        let after = end.checked_add(self.fifo_frames).ok_or(Error::Xrun)?;
+        let before = self.check_window(io, sd, self.cursor, after, until)?;
         let bytes = frames as usize * FRAME_BYTES;
         fence(Ordering::SeqCst);
         for (frame, sample) in
@@ -404,7 +467,7 @@ impl Pcm {
             *sample = self.load_frame(frame).to_ne_bytes();
         }
         fence(Ordering::SeqCst);
-        self.check_window(io, sd, before, end, until)?;
+        self.check_window(io, sd, before, after, until)?;
         pcm[..bytes].copy_from_slice(&staging[..bytes]);
         self.application_frame = end;
         Ok(frames as u32)
@@ -439,8 +502,9 @@ impl Pcm {
     fn store_frame(&mut self, frame: u64, value: u32) {
         let index = (frame % BUFFER_FRAMES) as usize;
         // SAFETY: The aligned u32 index is inside the live coherent allocation.
-        // The task owns CPU access. Volatile raw accesses avoid borrowing the DMA
-        // storage, and the position checks bracket accesses while RUN is set.
+        // The task owns CPU access, and a volatile raw store creates no reference
+        // into the cyclic DMA memory. A live commit relies on a scheduling lead;
+        // a missed deadline is an Xrun and cannot undo PCM already read by DMA.
         unsafe { self.audio.as_ptr().add(index).write_volatile(value) };
     }
 

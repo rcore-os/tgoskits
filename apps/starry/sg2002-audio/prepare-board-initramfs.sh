@@ -44,12 +44,12 @@ for board in ('aka-00-sg2002', 'licheerv-nano-sg2002'):
     settings['initramfs'] = str(output / 'sg2002-audio.cpio')
     settings['cmdline'] = (
         'console=ttyS0,115200 earlycon=sbi riscv.fwsz=0x80000 '
-        'rdinit=/bin/sg2002-audio-check -- --board'
+        'rdinit=/bin/sg2002-audio-check -- --initramfs'
     )
     settings['timeout'] = 600
-    settings['fail_regex'] = [r'(?m)^SG2002_AUDIO_FAILED(?:\s|:|$)', r'(?i)\bpanic(?:ked)?\b']
+    settings['fail_regex'] = [r'\bSG2002_AUDIO_FAILED(?:\s|:|$)', r'(?i)\bpanic(?:ked)?\b']
     lines = [f'{name} = {json.dumps(value)}' for name, value in settings.items()]
-    lines += ['', '[[shell_check_steps]]', r"success_regex = ['(?m)^SG2002_AUDIO_BOTH_RATES_PASSED\s*$']"]
+    lines += ['', '[[shell_check_steps]]', r"success_regex = ['\bSG2002_AUDIO_BOTH_RATES_PASSED\b']"]
     config = output / f'board-{board}.toml'
     config.write_text('\n'.join(lines) + '\n')
     print(config)

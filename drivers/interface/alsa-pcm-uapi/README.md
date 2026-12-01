@@ -22,6 +22,6 @@
 
 ## 2. 使用约束
 
-本包限定 64 位小端布局，ioctl 编码采用 RISC-V64 使用的 asm-generic 形式。`Pod` 派生验证结构无隐式填充；保留字段应在响应构造时清零，协议值应在消费时检查，而不是直接转换为 Rust 枚举。
+本包限定 64 位小端布局，ioctl 编码采用 x86-64 和 RISC-V64 等目标使用的 asm-generic 形式。`Pod` 派生验证结构无隐式填充。构造响应时清零保留字段，消费协议值时先按其语义校验。
 
 具体 ioctl 的支持范围由设备后端决定。Linux UAPI 的许可和来源声明保留在源文件及 Cargo 清单中。`apps/starry/sg2002-audio/audio-check.c` 使用 Linux 系统头文件校验结构布局。

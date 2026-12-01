@@ -40,3 +40,14 @@ case ",${STARRY_GROUPED_C_SUBCASES:-}," in
         test -f "$STARRY_STAGING_ROOT/usr/include/linux/mman.h"
         ;;
 esac
+
+case ",${STARRY_GROUPED_C_SUBCASES:-}," in
+    *,alsa-pcm,*)
+        if [ "$(apk --print-arch)" = x86_64 ]; then
+            if [ ! -f "$STARRY_STAGING_ROOT/usr/include/sound/asound.h" ]; then
+                apk_add_with_retry linux-headers
+            fi
+            test -f "$STARRY_STAGING_ROOT/usr/include/sound/asound.h"
+        fi
+        ;;
+esac

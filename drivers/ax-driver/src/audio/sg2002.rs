@@ -102,6 +102,7 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         unsafe { Sg200xAudio::new(resources, route, allocator, axklib::time::monotonic_nanos) }
             .map_err(|error| OnProbeError::other(format!("audio: {error}")))?;
     device.register_audio(audio, binding);
+    log::info!("registered SG2002 audio capture with DMA and I2S fault interrupts");
     Ok(())
 }
 

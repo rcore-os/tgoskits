@@ -19,10 +19,12 @@ use crate::{
 
 const RETRY: Duration = Duration::from_millis(1);
 const QUERY_POLLS: usize = 1_000_000;
+const COMMAND_TIMEOUT_NS: u64 = 1_000_000_000;
 
 struct Pending {
     stream: StreamId,
     command: Command,
+    deadline_ns: u64,
     result: Option<Result<(), Error>>,
 }
 
@@ -32,10 +34,12 @@ pub(crate) struct SoundControl<H: Hal> {
     events: Queue<H>,
     streams: [Option<(Arc<Stream>, Direction)>; MAX_STREAMS],
     pending: Option<Pending>,
+    now_ns: fn() -> u64,
+    terminal_error: Option<Error>,
 }
 
 impl<H: Hal> SoundControl<H> {
-    pub(crate) fn new(shared: &Arc<Shared>) -> Result<Self, Error> {
+    pub(crate) fn new(shared: &Arc<Shared>, now_ns: fn() -> u64) -> Result<Self, Error> {
         let commands = Queue::new(shared, QueueIndex::Control, 1)?;
         let events = Queue::new(shared, QueueIndex::Event, MAX_SLOTS)?;
         Ok(Self {
@@ -44,6 +48,8 @@ impl<H: Hal> SoundControl<H> {
             events,
             streams: Default::default(),
             pending: None,
+            now_ns,
+            terminal_error: None,
         })
     }
 
@@ -73,14 +79,39 @@ impl<H: Hal> SoundControl<H> {
         self.streams[index] = Some((stream, direction));
     }
 
-    fn get(&self, id: StreamId) -> Result<(Arc<Stream>, Direction), Error> {
-        self.shared.signals.ensure_live()?;
+    fn get(&mut self, id: StreamId) -> Result<(Arc<Stream>, Direction), Error> {
+        self.check_command_deadline()?;
         let (stream, direction) = self
             .streams
             .get(usize::from(id.0))
             .and_then(Option::as_ref)
             .ok_or(Error::Invalid)?;
         Ok((Arc::clone(stream), *direction))
+    }
+
+    fn check_command_deadline(&mut self) -> Result<(), Error> {
+        if let Some(error) = self.terminal_error {
+            return Err(error);
+        }
+        self.shared.signals.ensure_live()?;
+        let expired = self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| (self.now_ns)() >= pending.deadline_ns);
+        if !expired {
+            return Ok(());
+        }
+        // Reaping a response does not finish the stream transition. Until the caller
+        // consumes the result, the pending command still reserves the control slot.
+        // VirtIO Sound has no command cancellation, so close and reset the device.
+        // Queue DMA stays owned until reset is confirmed, or is quarantined on failure.
+        let error = match self.shared.reset() {
+            Ok(()) => Error::TimedOut,
+            Err(error) => error,
+        };
+        self.pending = None;
+        self.terminal_error = Some(error);
+        Err(error)
     }
 
     fn submit(&mut self, request: &[u8], response_len: usize) -> Result<(), Error> {
@@ -122,10 +153,12 @@ impl<H: Hal> SoundControl<H> {
         }
         let mut buffer = [0; 24];
         let request = command.encode(stream, &mut buffer);
+        let deadline_ns = (self.now_ns)().saturating_add(COMMAND_TIMEOUT_NS);
         self.submit(request, RESPONSE_HEADER)?;
         self.pending = Some(Pending {
             stream,
             command,
+            deadline_ns,
             result: None,
         });
         Ok(ControlStep::WaitIrq)
@@ -328,7 +361,7 @@ impl<H: Hal + 'static> Control for SoundControl<H> {
     }
 
     fn service(&mut self) -> Result<bool, Error> {
-        self.shared.signals.ensure_live()?;
+        self.check_command_deadline()?;
         let mut work = false;
         if self.shared.signals.take_config_change() {
             self.shared.check_status()?;

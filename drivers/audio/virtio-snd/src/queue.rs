@@ -4,7 +4,7 @@ use alloc::sync::Arc;
 use core::{
     mem::ManuallyDrop,
     ptr::{self, NonNull},
-    sync::atomic::{AtomicU16, Ordering, fence},
+    sync::atomic::{AtomicU16, Ordering},
 };
 
 use rdif_audio::Error;
@@ -132,6 +132,7 @@ impl<H: Hal> Queue<H> {
             avail: desc + AVAIL as u64,
             used: desc + USED as u64,
         };
+        dma_before_mmio();
         shared.setup_queue(index, addresses)?;
         Ok(Self {
             dma: ManuallyDrop::new(dma),
@@ -165,7 +166,7 @@ impl<H: Hal> Queue<H> {
     pub(crate) fn read(&self, slot: usize, offset: usize, bytes: &mut [u8]) {
         assert!(!self.in_flight(slot));
         let base = self.packet_offset(slot, offset, bytes.len());
-        // SAFETY: A successful used-ring acquire has returned this packet to the driver.
+        // SAFETY: `pop` has returned this packet to the driver after a DMA read barrier.
         // The range is checked and the destination belongs to the caller.
         unsafe {
             ptr::copy_nonoverlapping(
@@ -208,14 +209,16 @@ impl<H: Hal> Queue<H> {
         };
         self.pending |= 1 << slot;
         self.avail = self.avail.wrapping_add(1);
-        fence(Ordering::SeqCst);
+        // The device may see avail.idx before it observes the doorbell. Publish the
+        // payload, descriptor chain and avail entry to DMA before updating the index.
+        mbarrier::wmb();
         self.index_at(AVAIL + 2)
             .store(self.avail.to_le(), Ordering::Release);
     }
 
     pub(crate) fn notify(&self) -> Result<(), Error> {
         // Order the available-ring memory writes before the notification MMIO write.
-        fence(Ordering::SeqCst);
+        dma_before_mmio();
         self.shared.notify(self.index)
     }
 
@@ -228,13 +231,16 @@ impl<H: Hal> Queue<H> {
         if u32::from(written) > self.pending.count_ones() {
             return Err(Error::Device);
         }
+        // After observing used.idx, order device DMA writes to the used element
+        // and payload before the CPU reads either, even outside the inner shareable domain.
+        mbarrier::rmb();
         let used = self
             .dma
             .vaddr(USED + 4 + 8 * (usize::from(self.used) % SIZE))
             .as_ptr()
             .cast::<u32>();
-        // SAFETY: The acquire above observes publication of this aligned used entry; the
-        // device cannot wrap back to it before the driver reuses its descriptor chain.
+        // SAFETY: The observed index and DMA barrier make this aligned used entry
+        // visible. The device cannot wrap back to it before the driver reuses its chain.
         let (head, len) = unsafe {
             (
                 u32::from_le(used.read_volatile()),
@@ -283,4 +289,14 @@ impl<H: Hal> Drop for Queue<H> {
             unsafe { ManuallyDrop::drop(&mut self.dma) };
         }
     }
+}
+
+fn dma_before_mmio() {
+    #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
+    // SAFETY: This orders normal memory writes before device outputs, with no direct memory access.
+    unsafe {
+        core::arch::asm!("fence w,o", options(nostack));
+    }
+    #[cfg(not(any(target_arch = "riscv32", target_arch = "riscv64")))]
+    mbarrier::mb();
 }

@@ -4,7 +4,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use rdif_audio::{GroupMask, HardIrq, IrqAck, IrqEndpoint, IrqSourceId};
 
-use crate::{Error, GROUP, Mmio, dma::Channel};
+use crate::{Error, GROUP, Mmio, dma::Channel, io_fence};
 
 pub(super) const I2S_ENABLE: usize = 0x18;
 const I2S_IRQ_ENABLE: usize = 0x20;
@@ -20,6 +20,8 @@ pub(super) struct Registers {
     faults: AtomicU8,
     dma_ack: AckGate,
     i2s_ack: AckGate,
+    #[cfg(test)]
+    pub(crate) controls: Option<Arc<crate::tests::RegisterModel>>,
 }
 
 impl Registers {
@@ -31,6 +33,8 @@ impl Registers {
             faults: AtomicU8::new(0),
             dma_ack: AckGate::default(),
             i2s_ack: AckGate::default(),
+            #[cfg(test)]
+            controls: None,
         }
     }
 
@@ -56,26 +60,27 @@ impl Registers {
         self.channel.mask_irq();
     }
 
-    pub fn prepare_irqs(&self) -> bool {
+    pub fn prepare_irqs(&self) -> Result<bool, Error> {
         // Sources are masked here. An in-flight callback from the old run
         // must finish before either W1C register or the fault latch is reset.
         let Some(_dma) = self.dma_ack.try_enter() else {
-            return false;
+            return Ok(false);
         };
         let Some(_i2s) = self.i2s_ack.try_enter() else {
-            return false;
+            return Ok(false);
         };
-        self.channel.clear_status();
+        self.channel.prepare_status()?;
         self.i2s.write(FIFO_STATUS, FIFO_ERRORS);
+        io_fence();
         self.faults.store(0, Ordering::Relaxed);
-        true
+        Ok(true)
     }
 
     pub fn arm(&self) {
         // Enable only after releasing both ack gates, so a newly asserted
         // level IRQ can be acknowledged immediately.
         self.armed.store(true, Ordering::Release);
-        mbarrier::mb();
+        io_fence();
         self.channel.unmask_irq();
         self.i2s.write(I2S_IRQ_ENABLE, 0x106u32);
     }
@@ -89,6 +94,23 @@ impl Registers {
             return Err(Error::Xrun);
         }
         Ok(())
+    }
+
+    pub fn set_capture_enabled(&self, enabled: bool) {
+        #[cfg(test)]
+        if let Some(controls) = &self.controls {
+            controls.write_i2s_enable(enabled);
+            return;
+        }
+        self.i2s.write(I2S_ENABLE, u32::from(enabled));
+    }
+
+    pub fn capture_enable(&self) -> u32 {
+        #[cfg(test)]
+        if let Some(controls) = &self.controls {
+            return controls.read_i2s_enable();
+        }
+        self.i2s.read(I2S_ENABLE)
     }
 
     fn ack_i2s(&self) -> Result<bool, Error> {
@@ -135,7 +157,7 @@ impl HardIrq for Endpoint {
         match fault {
             Ok(false) => return IrqAck::NONE,
             Ok(true) => {
-                mbarrier::mb();
+                io_fence();
                 registers.faults.fetch_or(XRUN, Ordering::Release);
             }
             Err(_) => {

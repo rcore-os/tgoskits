@@ -1270,6 +1270,7 @@ fn take_virtio_transport_with_intx_policy(
     mask_intx_after_match: bool,
 ) -> Result<(PciTransport, EndpointConfigAccess), OnProbeError> {
     let (bdf, config_access) = take_virtio_pci_endpoint(endpoint, expected, mask_intx_after_match)?;
+    remember_taken_endpoint_config(&config_access);
     let mut root = PciRoot::new(config_access.clone_for_handoff());
     let transport = PciTransport::new::<VirtIoHalImpl, _>(&mut root, bdf).map_err(|err| {
         OnProbeError::other(format!(
@@ -1310,8 +1311,6 @@ pub(crate) fn take_virtio_pci_endpoint(
     enable_virtio_pci_command(endpoint);
 
     let config_access = EndpointConfigAccess::new(bdf, endpoint.take());
-    remember_taken_endpoint_config(&config_access);
-
     Ok((bdf, config_access))
 }
 

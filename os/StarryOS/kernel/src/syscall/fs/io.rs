@@ -646,14 +646,17 @@ pub fn sys_preadv2(
     if offset < -1 {
         return Err(StarryError::InvalidInput);
     }
-    let mut io_buf = IoVectorBuf::new(current, iov, iovcnt)?.into_io();
+    let destination = IoVectorBuf::new(current, iov, iovcnt)?;
     if offset == -1 {
         // offset == -1: use current file position (like readv)
         let f = get_file_like(fd)?;
-        f.read(&mut io_buf).map(|n| n as _)
+        f.validate_vectored_io(destination.byte_len())?;
+        f.read(&mut destination.into_io()).map(|n| n as _)
     } else {
         let f = file_or_espipe(fd)?;
-        Ok(f.inner().read_at(io_buf, offset as _).map(|n| n as _)?)
+        Ok(f.inner()
+            .read_at(destination.into_io(), offset as _)
+            .map(|n| n as _)?)
     }
 }
 
@@ -679,6 +682,7 @@ pub fn sys_pwritev2(
         let source = IoVectorBuf::new_with_len_validator(current, iov, iovcnt, |len| {
             file_like.validate_write_len(len)
         })?;
+        file_like.validate_vectored_io(source.byte_len())?;
         memfd_checks_before_stream_write(&file_like, source.byte_len() as u64)?;
         let data = copy_user_iov_read_buf(source)?;
         file_like.write(&mut data.as_slice()).map(|n| n as _)

@@ -27,10 +27,10 @@ pub use virtio_drivers::{
 use crate::{
     control::SoundControl,
     data::SoundGroup,
-    pci::Pci,
+    pci::{Pci, PciIsr},
     protocol::MAX_STREAMS,
     queue::Queue,
-    transport::{Irq, QueueIndex, Shared},
+    transport::{InterruptSource, Irq, QueueIndex, Shared},
 };
 
 const PLAYBACK_GROUP: GroupId = GroupId(0);
@@ -39,7 +39,7 @@ const CAPTURE_GROUP: GroupId = GroupId(1);
 /// A modern PCI VirtIO-Sound device, ready to transfer its endpoints to the runtime.
 pub struct VirtioSound<H: Hal> {
     pcm: Pcm<H>,
-    irq: Irq,
+    irq: Irq<PciIsr>,
 }
 
 struct Pcm<H: Hal> {
@@ -51,31 +51,37 @@ struct Pcm<H: Hal> {
 
 impl<H: Hal + 'static> VirtioSound<H> {
     /// Probes an assigned modern VirtIO-Sound PCI function with memory decoding and bus
-    /// mastering enabled, MSI-X disabled and INTx masked. `map` maps the device's BARs
-    /// with device memory attributes and returns owning mappings.
+    /// mastering enabled, MSI-X disabled and INTx masked. `bars` gives the assigned
+    /// memory BAR `(base, size)` pairs indexed by PCI BAR number. Use `None` for I/O
+    /// BARs, unused slots and the upper slots of 64-bit BARs.
+    /// `map` returns owning mappings for those memory BARs. `now_ns` provides a
+    /// monotonic nanosecond clock for the one-second control command deadline.
     ///
     /// The runtime must install the non-reentrant handler for source 0 before calling
     /// `configure`, which enables INTx just before its first asynchronous request.
+    /// Retry the control operation or call `Control::service` when an IRQ wait times
+    /// out so the driver can retire a stalled command, even without an interrupt.
+    /// Disable and synchronize the IRQ action before dropping the handler in task context.
     ///
     /// # Safety
     /// The caller must own the PCI function exclusively for the lifetime of the returned
     /// device and all its parts, except for read-only or serialized platform config access
     /// that preserves the VirtIO transport and DMA state. `config` must describe that
-    /// function and `map` must map its real PCI memory BARs with device memory attributes.
+    /// function, `bars` must describe its currently assigned memory BARs, and `map` must
+    /// map those ranges with device memory attributes.
     /// The HAL must supply coherent DMA allocations addressable by this function. Queue
     /// rings and PCM packets use the bus addresses from `Hal::dma_alloc` directly.
     pub unsafe fn new_pci<C: ConfigurationAccess + Send + 'static>(
         config: C,
         bdf: DeviceFunction,
+        bars: [Option<(u64, u64)>; 6],
         map: impl FnMut(MmioAddr, usize) -> Result<Mmio, MapError>,
+        now_ns: fn() -> u64,
     ) -> Result<Self, Error> {
-        let (pci, isr) = Pci::new(config, bdf, map)?;
+        let (pci, isr) = Pci::new(config, bdf, bars, map)?;
         let shared = Shared::new(pci);
-        let pcm = Pcm::new(&shared)?;
-        let mut irq = Irq {
-            isr,
-            signals: Arc::clone(&shared.signals),
-        };
+        let pcm = Pcm::new(&shared, now_ns)?;
+        let mut irq = Irq { isr, shared };
         // The synchronous probe owns and clears its ISR before the callback is installed.
         irq.isr.ack();
         Ok(Self { pcm, irq })
@@ -83,12 +89,12 @@ impl<H: Hal + 'static> VirtioSound<H> {
 }
 
 impl<H: Hal> Pcm<H> {
-    fn new(shared: &Arc<Shared>) -> Result<Self, Error> {
+    fn new(shared: &Arc<Shared>, now_ns: fn() -> u64) -> Result<Self, Error> {
         let count = shared.negotiate()? as usize;
         if !(1..=MAX_STREAMS).contains(&count) {
             return Err(Error::Unsupported);
         }
-        let mut control = SoundControl::new(shared)?;
+        let mut control = SoundControl::new(shared, now_ns)?;
         let tx = Queue::new(shared, QueueIndex::Tx, queue::MAX_SLOTS)?;
         let rx = Queue::new(shared, QueueIndex::Rx, queue::MAX_SLOTS)?;
         shared.driver_ok();

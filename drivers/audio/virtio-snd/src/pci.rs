@@ -14,7 +14,7 @@ use virtio_drivers::{
 };
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
-use crate::{ConfigurationAccess, DeviceFunction};
+use crate::{ConfigurationAccess, DeviceFunction, transport::InterruptSource};
 
 const COMMON: u8 = 1;
 const NOTIFY: u8 = 2;
@@ -81,8 +81,8 @@ impl Region {
 
 pub(crate) struct PciIsr(Region);
 
-impl PciIsr {
-    pub(crate) fn ack(&mut self) -> InterruptStatus {
+impl InterruptSource for PciIsr {
+    fn ack(&mut self) -> InterruptStatus {
         InterruptStatus::from_bits_retain(u32::from(self.0.read_u8(0)))
     }
 }
@@ -102,6 +102,7 @@ impl<C: ConfigurationAccess> Pci<C> {
     pub(crate) fn new(
         config: C,
         bdf: DeviceFunction,
+        bars: [Option<(u64, u64)>; 6],
         mut map: impl FnMut(MmioAddr, usize) -> Result<Mmio, MapError>,
     ) -> Result<(Self, PciIsr), Error> {
         if !bdf.valid() || config.read_word(bdf, 0) != 0x1059_1af4 {
@@ -158,16 +159,11 @@ impl<C: ConfigurationAccess> Pci<C> {
         if !multiplier.is_multiple_of(2) {
             return Err(Error::Device);
         }
-        let mut root = PciRoot::new(config);
-        let bars = root.bars(bdf).map_err(|_| Error::Device)?;
         let mut addresses = [(0, 0); 4];
         let mut mappings: [Option<Arc<Mmio>>; 6] = Default::default();
         let mut region = |index: usize, min_len, alignment| {
             let cap = regions[index].ok_or(Error::Unsupported)?;
-            let (base, size) = bars[cap.bar]
-                .as_ref()
-                .and_then(|bar| bar.memory_address_size())
-                .ok_or(Error::Device)?;
+            let (base, size) = bars[cap.bar].ok_or(Error::Device)?;
             if base == 0
                 || cap.len < min_len
                 || cap.offset.checked_add(cap.len).is_none_or(|end| end > size)
@@ -221,7 +217,7 @@ impl<C: ConfigurationAccess> Pci<C> {
         let isr_mapping = Arc::clone(&isr.mapping);
         Ok((
             Self {
-                config: root,
+                config: PciRoot::new(config),
                 bdf,
                 common,
                 doorbells,

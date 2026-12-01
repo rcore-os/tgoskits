@@ -9,15 +9,17 @@ use core::{
 
 use rdif_audio::{Error, GroupMask, HardIrq, IrqAck};
 use spin::Mutex;
-use virtio_drivers::transport::{DeviceStatus, InterruptStatus, Transport};
+use virtio_drivers::{
+    device::common::Feature,
+    transport::{DeviceStatus, InterruptStatus, Transport},
+};
 
 use crate::{
     CAPTURE_GROUP, ConfigurationAccess, PLAYBACK_GROUP,
-    pci::{Pci, PciIsr},
+    pci::Pci,
     queue::{Addresses, SIZE},
 };
 
-const VERSION_1: u64 = 1 << 32;
 const RESET_POLLS: usize = 100_000;
 
 #[derive(Clone, Copy)]
@@ -85,12 +87,16 @@ impl Signals {
     }
 }
 
-pub(crate) struct Irq {
-    pub isr: PciIsr,
-    pub signals: Arc<Signals>,
+pub(crate) trait InterruptSource: Send {
+    fn ack(&mut self) -> InterruptStatus;
 }
 
-impl HardIrq for Irq {
+pub(crate) struct Irq<I: InterruptSource> {
+    pub isr: I,
+    pub shared: Arc<Shared>,
+}
+
+impl<I: InterruptSource + 'static> HardIrq for Irq<I> {
     fn ack(&mut self) -> IrqAck {
         let interrupt = self.isr.ack();
         if interrupt.is_empty() {
@@ -100,7 +106,8 @@ impl HardIrq for Irq {
             handled: true,
             ..IrqAck::NONE
         };
-        if self.signals.ensure_live().is_err() {
+        let signals = &self.shared.signals;
+        if signals.ensure_live().is_err() {
             return ack;
         }
         if interrupt.contains(InterruptStatus::QUEUE_INTERRUPT) {
@@ -112,7 +119,7 @@ impl HardIrq for Irq {
                 QueueIndex::Tx,
                 QueueIndex::Rx,
             ] {
-                self.signals.publish(queue);
+                signals.publish(queue);
             }
             ack.control_work = true;
             ack.groups = GroupMask::for_group(PLAYBACK_GROUP)
@@ -120,21 +127,25 @@ impl HardIrq for Irq {
                 .union(GroupMask::for_group(CAPTURE_GROUP).unwrap_or_default());
         }
         if interrupt.contains(InterruptStatus::DEVICE_CONFIGURATION_INTERRUPT) {
-            self.signals.config_changed.store(true, Ordering::Release);
+            signals.config_changed.store(true, Ordering::Release);
             ack.control_work = true;
         }
         ack
     }
 }
 
-impl Drop for Irq {
+impl<I: InterruptSource> Drop for Irq<I> {
     fn drop(&mut self) {
-        self.signals.close();
+        // The platform has disabled and synchronized the callback. Serialize INTx
+        // masking against task-side unmask and notification before the ISR is lost.
+        if self.shared.quiesce().is_err() {
+            let _ = self.shared.reset();
+        }
     }
 }
 
 pub(crate) struct Shared {
-    pub signals: Arc<Signals>,
+    pub signals: Signals,
     // Task owners serialize short transport operations. IRQ never takes this lock.
     device: Mutex<Device>,
 }
@@ -165,7 +176,7 @@ pub(crate) trait TaskTransport: Send {
 impl Shared {
     pub(crate) fn new(transport: impl TaskTransport + 'static) -> Arc<Self> {
         Arc::new(Self {
-            signals: Arc::new(Signals::new()),
+            signals: Signals::new(),
             device: Mutex::new(Device {
                 transport: ManuallyDrop::new(Box::new(transport)),
                 reset: Reset::Pending,
@@ -264,11 +275,13 @@ impl<C: ConfigurationAccess + Send> TaskTransport for Pci<C> {
         }
         let status = DeviceStatus::ACKNOWLEDGE | DeviceStatus::DRIVER;
         self.set_status(status);
-        if self.read_device_features() & VERSION_1 == 0 {
+        let offered = Feature::from_bits_truncate(self.read_device_features());
+        if !offered.contains(Feature::VERSION_1) {
             return Err(Error::Unsupported);
         }
-        // Message-based PCM with direct split-ring descriptors, no event-index or PCM features.
-        self.write_driver_features(VERSION_1);
+        // The split rings always use device barriers, even if ORDER_PLATFORM is absent.
+        let accepted = offered & (Feature::VERSION_1 | Feature::ORDER_PLATFORM);
+        self.write_driver_features(accepted.bits());
         self.set_status(status | DeviceStatus::FEATURES_OK);
         if !self.get_status().contains(DeviceStatus::FEATURES_OK) {
             return Err(Error::Unsupported);

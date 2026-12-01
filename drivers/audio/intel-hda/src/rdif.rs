@@ -3,7 +3,6 @@ use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
     cell::UnsafeCell,
     marker::PhantomData,
-    mem::forget,
     ops::{Deref, DerefMut},
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence},
     time::Duration,
@@ -26,6 +25,9 @@ use crate::{
 
 const RETRY: ControlStep<()> = ControlStep::RetryAfter(Duration::from_micros(50));
 const DIRECTIONS: [Direction; 2] = [Direction::Playback, Direction::Capture];
+const IRQ_REVOKED: u32 = 1 << 2;
+const DEVICE_REVOKED: u32 = 1 << 3;
+const LIFECYCLE_OWNED: u32 = 1 << 31;
 
 impl<B: HdaIo + Send + 'static> DriverGeneric for Controller<B> {
     fn name(&self) -> &str {
@@ -50,7 +52,6 @@ impl<B: HdaIo + Send + Sync + 'static> AudioDevice for Controller<B> {
                 irq_armed: AtomicBool::new(false),
                 mailbox: Mailbox::default(),
                 running: AtomicBool::new(false),
-                group_alive: AtomicBool::new(true),
             });
             streams.push(StreamInfo {
                 id: StreamId(group.0),
@@ -62,8 +63,9 @@ impl<B: HdaIo + Send + Sync + 'static> AudioDevice for Controller<B> {
         let shared = Arc::new(Shared {
             controller: *self,
             streams: slots,
-            closing: AtomicBool::new(false),
-            irq_alive: AtomicBool::new(true),
+            lifecycle: AtomicU32::new(0),
+            serviced: AtomicU32::new(0),
+            irq_mask: AtomicU32::new(0),
         });
         let groups = streams
             .iter()
@@ -83,9 +85,7 @@ impl<B: HdaIo + Send + Sync + 'static> AudioDevice for Controller<B> {
             streams: streams.into_boxed_slice(),
             control: Box::new(ControlPort {
                 shared: shared.clone(),
-                irq_mask: 0,
                 masked: false,
-                shutdown: None,
             }),
             groups,
             irqs: Box::new([IrqEndpoint {
@@ -107,8 +107,11 @@ fn setup_error(error: crate::Error) -> Error {
 struct Shared<B: HdaIo> {
     controller: Controller<B>,
     streams: [Option<Stream>; 2],
-    closing: AtomicBool,
-    irq_alive: AtomicBool,
+    // Sticky endpoint revocations share the ownership word. The MMIO owner
+    // applies every revocation before it releases the ownership bit.
+    lifecycle: AtomicU32,
+    serviced: AtomicU32,
+    irq_mask: AtomicU32,
 }
 
 impl<B: HdaIo> Shared<B> {
@@ -120,10 +123,123 @@ impl<B: HdaIo> Shared<B> {
     }
 
     fn check_live(&self) -> Result<(), Error> {
-        if self.closing.load(Ordering::Acquire) {
+        if self.is_revoked(IRQ_REVOKED | DEVICE_REVOKED) {
             Err(Error::Gone)
         } else {
             Ok(())
+        }
+    }
+
+    fn is_revoked(&self, mask: u32) -> bool {
+        self.lifecycle.load(Ordering::Acquire) & mask != 0
+    }
+
+    fn try_own_lifecycle(&self) -> Option<Lifecycle<'_, B>> {
+        let old = self.lifecycle.fetch_or(LIFECYCLE_OWNED, Ordering::AcqRel);
+        (old & LIFECYCLE_OWNED == 0).then(|| Lifecycle { shared: self })
+    }
+
+    fn revoke(&self, endpoints: u32) {
+        self.lifecycle.fetch_or(endpoints, Ordering::AcqRel);
+        // If an operation already owns the registers, it retains the DMA and
+        // services this request before releasing ownership. Drop never spins
+        // waiting for a preempted control operation.
+        drop(self.try_own_lifecycle());
+    }
+}
+
+impl<B: HdaIo> Drop for Shared<B> {
+    fn drop(&mut self) {
+        if self
+            .streams
+            .iter()
+            .flatten()
+            .any(|stream| stream.running.load(Ordering::Acquire))
+        {
+            self.controller.quarantine_mapping();
+        }
+    }
+}
+
+/// Serializes task-context IRQ mask and stream RUN transitions, including Drop.
+/// Hard IRQ acknowledgement never takes this ownership.
+struct Lifecycle<'a, B: HdaIo> {
+    shared: &'a Shared<B>,
+}
+
+impl<B: HdaIo> Lifecycle<'_, B> {
+    fn mask(&self) -> u32 {
+        self.shared.irq_mask.load(Ordering::Relaxed)
+    }
+
+    fn set_mask(&self, mask: u32) {
+        self.shared.irq_mask.store(mask, Ordering::Relaxed);
+        self.shared
+            .controller
+            .set_interrupts(if mask == 0 { 0 } else { regs::GIE | mask });
+    }
+
+    fn stop(&self, stream: &Stream) -> bool {
+        self.set_mask(self.mask() & !stream.sd.irq_bit());
+        stream.irq_armed.store(false, Ordering::Release);
+        let io = self.shared.controller.io();
+        if !stream.stop(io) {
+            return false;
+        }
+        if let Some(_status) = stream.status_owner.try_borrow() {
+            stream.ack_status(io, stream.read_status(io));
+        }
+        true
+    }
+
+    fn stop_all(&self) -> bool {
+        self.set_mask(0);
+        let mut stopped = true;
+        for stream in self.shared.streams.iter().flatten() {
+            if stream.running.load(Ordering::Acquire) {
+                stopped &= self.stop(stream);
+            }
+        }
+        stopped
+    }
+
+    fn service_revocations(&self, pending: u32) {
+        if pending & DEVICE_REVOKED != 0 {
+            self.stop_all();
+            self.shared.controller.stop_commands();
+        } else if pending & IRQ_REVOKED != 0 {
+            self.stop_all();
+        } else {
+            for stream in self.shared.streams.iter().flatten() {
+                if pending & stream.owner_bit() != 0 && stream.running.load(Ordering::Acquire) {
+                    self.stop(stream);
+                }
+            }
+        }
+    }
+}
+
+impl<B: HdaIo> Drop for Lifecycle<'_, B> {
+    fn drop(&mut self) {
+        let mut state = self.shared.lifecycle.load(Ordering::Acquire);
+        loop {
+            let revoked = state & !LIFECYCLE_OWNED;
+            let pending = revoked & !self.shared.serviced.load(Ordering::Relaxed);
+            if pending != 0 {
+                self.service_revocations(pending);
+                self.shared.serviced.store(revoked, Ordering::Relaxed);
+            }
+            // Each endpoint can add one sticky bit. CAS failure retries at
+            // most once per new revocation and cannot lose a late request.
+            match self.shared.lifecycle.compare_exchange(
+                state,
+                revoked,
+                Ordering::Release,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(next) => state = next,
+            }
         }
     }
 }
@@ -140,10 +256,13 @@ struct Stream {
     mailbox: Mailbox,
     // Set before RUN is written. Only a successful stop can clear this claim.
     running: AtomicBool,
-    group_alive: AtomicBool,
 }
 
 impl Stream {
+    fn owner_bit(&self) -> u32 {
+        1 << self.group.0
+    }
+
     fn pcm(&self) -> Option<LoanGuard<'_, Pcm>> {
         self.pcm.as_ref()?.try_borrow()
     }
@@ -167,13 +286,31 @@ impl Stream {
             io.write(self.sd.offset() + regs::SD_STS, Byte, status);
         }
     }
+
+    fn fifo_bytes(&self, io: &impl HdaIo) -> Result<u32, Error> {
+        let start = io.now_ns();
+        for _ in 0..100_000 {
+            // Some controllers publish FIFO depth asynchronously after FMT.
+            let encoded = io.read(self.sd.offset() + regs::SD_FIFOS, Word);
+            if encoded != 0 && encoded < u32::from(u16::MAX) {
+                return Ok(encoded + 1);
+            }
+            if io.now_ns().saturating_sub(start) >= 1_000_000 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        Err(Error::TimedOut)
+    }
 }
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        if self.running.load(Ordering::Acquire) {
+        if self.running.load(Ordering::Acquire)
+            && let Some(pcm) = self.pcm.take()
+        {
             // No CPU endpoint survives this drop. The descriptor may still DMA.
-            forget(self.pcm.take());
+            pcm.value.into_inner().quarantine_dma();
         }
     }
 }
@@ -224,50 +361,14 @@ impl Mailbox {
 
 struct ControlPort<B: HdaIo> {
     shared: Arc<Shared<B>>,
-    irq_mask: u32,
     masked: bool,
-    shutdown: Option<Result<(), Error>>,
-}
-
-impl<B: HdaIo> ControlPort<B> {
-    fn set_mask(&mut self, mask: u32) {
-        self.irq_mask = mask;
-        self.shared
-            .controller
-            .set_interrupts(if mask == 0 { 0 } else { regs::GIE | mask });
-    }
-
-    fn close(&mut self) -> Result<(), Error> {
-        if let Some(result) = self.shutdown {
-            return result;
-        }
-        self.shared.closing.store(true, Ordering::Release);
-        self.masked = true;
-        self.set_mask(0);
-        let io = self.shared.controller.io();
-        let mut stopped = true;
-        for stream in self.shared.streams.iter().flatten() {
-            if stream.running.load(Ordering::Acquire) {
-                stopped &= stream.stop(io);
-            }
-        }
-        // Closing is terminal. A data operation already in progress still owns
-        // an Arc, so neither its DMA storage nor the BAR can disappear under it.
-        let controller = &self.shared.controller;
-        stopped &= controller.stop_commands();
-        let result = if stopped {
-            Ok(())
-        } else {
-            controller.quarantine_mapping();
-            Err(Error::ShutdownUnconfirmed)
-        };
-        self.shutdown = Some(result);
-        result
-    }
 }
 
 impl<B: HdaIo + Send + Sync + 'static> Control for ControlPort<B> {
     fn configure(&mut self, stream: StreamId, config: Config) -> Result<ControlStep<Run>, Error> {
+        let Some(_lifecycle) = self.shared.try_own_lifecycle() else {
+            return Ok(ControlStep::RetryAfter(Duration::from_micros(50)));
+        };
         self.shared.check_live()?;
         if self.masked {
             return Err(Error::Gone);
@@ -276,7 +377,7 @@ impl<B: HdaIo + Send + Sync + 'static> Control for ControlPort<B> {
         if config != CONFIG {
             return Err(Error::Unsupported);
         }
-        if !stream_slot.group_alive.load(Ordering::Acquire) {
+        if self.shared.is_revoked(stream_slot.owner_bit()) {
             return Err(Error::Gone);
         }
         let Some(mut pcm) = stream_slot.pcm() else {
@@ -298,32 +399,38 @@ impl<B: HdaIo + Send + Sync + 'static> Control for ControlPort<B> {
             return Err(Error::ShutdownUnconfirmed);
         }
         io.write(sd + regs::SD_CTL, Byte, regs::SRST);
-        let asserted = wait_mmio(io, sd + regs::SD_CTL, regs::SRST, regs::SRST);
+        if !wait_mmio(io, sd + regs::SD_CTL, regs::SRST, regs::SRST) {
+            pcm.phase = Phase::Gone;
+            return Err(Error::TimedOut);
+        }
         io.write(sd + regs::SD_CTL, Byte, 0);
-        if !asserted || !wait_mmio(io, sd + regs::SD_CTL, regs::SRST, 0) {
+        if !wait_mmio(io, sd + regs::SD_CTL, regs::SRST, 0) {
             pcm.phase = Phase::Gone;
             return Err(Error::TimedOut);
         }
         stream_slot.ack_status(io, stream_slot.read_status(io));
         stream_slot.mailbox.reset();
-        let fifo = io.read(sd + regs::SD_FIFOS, Word) + 1;
-        pcm.prepare(run, fifo)?;
+        io.write(sd + regs::SD_FMT, Word, u32::from(FORMAT));
+        pcm.prepare(run, stream_slot.fifo_bytes(io)?)?;
         write_address(io, sd + regs::SD_BDL, pcm.bdl_address());
         io.write(sd + regs::SD_CBL, Dword, BUFFER_BYTES as u32);
         io.write(sd + regs::SD_LVI, Word, u32::from(CONFIG.periods - 1));
-        io.write(sd + regs::SD_FMT, Word, u32::from(FORMAT));
         io.write(sd + regs::SD_TAG, Byte, u32::from(stream.0 + 1) << 4);
         Ok(ControlStep::Ready(run))
     }
 
     fn start(&mut self, run: Run) -> Result<ControlStep<()>, Error> {
+        let Some(lifecycle) = self.shared.try_own_lifecycle() else {
+            return Ok(RETRY);
+        };
         self.shared.check_live()?;
-        if self.masked || !self.shared.irq_alive.load(Ordering::Acquire) {
+        if self.masked {
             return Err(Error::Gone);
         }
-        let shared = self.shared.clone();
+        let shared = &self.shared;
         let stream = shared.stream(run.stream())?;
-        if !stream.group_alive.load(Ordering::Acquire) {
+        let revocations = stream.owner_bit() | IRQ_REVOKED | DEVICE_REVOKED;
+        if shared.is_revoked(revocations) {
             return Err(Error::Gone);
         }
         let Some(mut pcm) = stream.pcm() else {
@@ -344,28 +451,40 @@ impl<B: HdaIo + Send + Sync + 'static> Control for ControlPort<B> {
             stream.ack_status(io, stream.read_status(io));
             stream.irq_armed.store(true, Ordering::Release);
         }
-        self.set_mask(self.irq_mask | stream.sd.irq_bit());
+        if shared.is_revoked(revocations) {
+            stream.irq_armed.store(false, Ordering::Release);
+            pcm.retire(Finish::Abort);
+            return Err(Error::Gone);
+        }
+        lifecycle.set_mask(lifecycle.mask() | stream.sd.irq_bit());
         stream.running.store(true, Ordering::Release);
         fence(Ordering::SeqCst);
         let ctl = stream.sd.offset() + regs::SD_CTL;
         io.write(ctl, Byte, regs::RUN | regs::STREAM_EVENTS);
         if !wait_mmio(io, ctl, regs::RUN, regs::RUN) {
-            self.set_mask(self.irq_mask & !stream.sd.irq_bit());
-            stream.irq_armed.store(false, Ordering::Release);
-            if stream.stop(io) {
+            if lifecycle.stop(stream) {
                 pcm.retire(Finish::Abort);
                 return Err(Error::TimedOut);
             }
             pcm.phase = Phase::Gone;
             return Err(Error::ShutdownUnconfirmed);
         }
+        if shared.is_revoked(revocations) {
+            return Err(Error::Gone);
+        }
         Ok(ControlStep::Ready(()))
     }
 
     fn finish(&mut self, run: Run, how: Finish) -> Result<ControlStep<()>, Error> {
+        let Some(lifecycle) = self.shared.try_own_lifecycle() else {
+            return Ok(RETRY);
+        };
         self.shared.check_live()?;
-        let shared = self.shared.clone();
+        let shared = &self.shared;
         let stream = shared.stream(run.stream())?;
+        if shared.is_revoked(stream.owner_bit()) {
+            return Err(Error::Gone);
+        }
         let Some(mut pcm) = stream.pcm() else {
             return Ok(RETRY);
         };
@@ -374,24 +493,11 @@ impl<B: HdaIo + Send + Sync + 'static> Control for ControlPort<B> {
             return Err(Error::BadState);
         }
         if how == Finish::Drain && !pcm.drain()? {
-            if !stream.group_alive.load(Ordering::Acquire)
-                || !shared.irq_alive.load(Ordering::Acquire)
-            {
-                return Err(Error::Gone);
-            }
             return Ok(ControlStep::WaitIrq);
         }
-        self.set_mask(self.irq_mask & !stream.sd.irq_bit());
-        stream.irq_armed.store(false, Ordering::Release);
-        let io = shared.controller.io();
-        if !stream.stop(io) {
+        if !lifecycle.stop(stream) {
             pcm.phase = Phase::Gone;
             return Err(Error::ShutdownUnconfirmed);
-        }
-        // A callback that sampled the old generation can still own SDnSTS.
-        // The next configure must acquire that ownership before resetting.
-        if let Some(_status) = stream.status_owner.try_borrow() {
-            stream.ack_status(io, stream.read_status(io));
         }
         pcm.retire(how);
         Ok(ControlStep::Ready(()))
@@ -403,22 +509,39 @@ impl<B: HdaIo + Send + Sync + 'static> Control for ControlPort<B> {
     }
 
     fn quiesce_irqs(&mut self) -> Result<(), Error> {
-        if self.irq_mask != 0 {
+        let lifecycle = self.shared.try_own_lifecycle().ok_or(Error::Busy)?;
+        if lifecycle.mask() != 0 {
             return Err(Error::Busy);
         }
         self.masked = true;
-        self.set_mask(0);
+        lifecycle.set_mask(0);
         Ok(())
     }
 
     fn shutdown(&mut self) -> Result<ControlStep<()>, Error> {
-        self.close().map(ControlStep::Ready)
+        let Some(lifecycle) = self.shared.try_own_lifecycle() else {
+            return Ok(RETRY);
+        };
+        self.masked = true;
+        self.shared
+            .lifecycle
+            .fetch_or(DEVICE_REVOKED, Ordering::AcqRel);
+        let streams_stopped = lifecycle.stop_all();
+        let commands_stopped = self.shared.controller.stop_commands();
+        self.shared
+            .serviced
+            .fetch_or(DEVICE_REVOKED, Ordering::Relaxed);
+        if streams_stopped && commands_stopped {
+            Ok(ControlStep::Ready(()))
+        } else {
+            Err(Error::ShutdownUnconfirmed)
+        }
     }
 }
 
 impl<B: HdaIo> Drop for ControlPort<B> {
     fn drop(&mut self) {
-        let _ = self.close();
+        self.shared.revoke(DEVICE_REVOKED);
     }
 }
 
@@ -451,13 +574,7 @@ impl<B: HdaIo + Send + Sync + 'static> DataGroup for Group<B> {
 
     fn write(&mut self, run: Run, pcm: &[u8]) -> Result<u32, Error> {
         self.validate_route(run)?;
-        let stream = self.stream();
-        stream.pcm().ok_or(Error::Again)?.write(
-            self.shared.controller.io(),
-            stream.sd.offset(),
-            run,
-            pcm,
-        )
+        self.stream().pcm().ok_or(Error::Again)?.write(run, pcm)
     }
 
     fn read(&mut self, run: Run, pcm: &mut [u8]) -> Result<u32, Error> {
@@ -498,7 +615,7 @@ impl<B: HdaIo + Send + Sync + 'static> DataGroup for Group<B> {
 
 impl<B: HdaIo> Drop for Group<B> {
     fn drop(&mut self) {
-        self.stream().group_alive.store(false, Ordering::Release);
+        self.shared.revoke(self.stream().owner_bit());
     }
 }
 
@@ -509,7 +626,7 @@ struct Intx<B: HdaIo> {
 impl<B: HdaIo + Send + Sync + 'static> HardIrq for Intx<B> {
     fn ack(&mut self) -> IrqAck {
         let mut ack = IrqAck::NONE;
-        if self.shared.closing.load(Ordering::Acquire) {
+        if self.shared.check_live().is_err() {
             return ack;
         }
         let io = self.shared.controller.io();
@@ -533,8 +650,11 @@ impl<B: HdaIo + Send + Sync + 'static> HardIrq for Intx<B> {
             }
             let sample = Sample::read(io, stream.sd.offset());
             stream.ack_status(io, status);
-            stream.mailbox.publish(sample, status);
             ack.handled = true;
+            if self.shared.is_revoked(stream.owner_bit()) {
+                continue;
+            }
+            stream.mailbox.publish(sample, status);
             if let Some(group) = GroupMask::for_group(stream.group) {
                 ack.groups = ack.groups.union(group);
             }
@@ -545,7 +665,7 @@ impl<B: HdaIo + Send + Sync + 'static> HardIrq for Intx<B> {
 
 impl<B: HdaIo> Drop for Intx<B> {
     fn drop(&mut self) {
-        self.shared.irq_alive.store(false, Ordering::Release);
+        self.shared.revoke(IRQ_REVOKED);
     }
 }
 

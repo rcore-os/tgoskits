@@ -178,8 +178,12 @@ pub struct Progress {
 /// A control operation can remain in flight while data owners continue servicing queues.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ControlStep<T> {
+    /// The control operation completed.
     Ready(T),
+    /// Service the work published by an interrupt before retrying.
     WaitIrq,
+    /// Give the affected data group an opportunity to service task-side work,
+    /// then retry the same control operation after this interval.
     RetryAfter(Duration),
 }
 
@@ -231,6 +235,8 @@ pub enum Error {
 /// After a wait result, drive the indicated work and retry the same operation.
 pub trait Control: Send + 'static {
     /// Validates and prepares a stream, leaving it stopped on success.
+    /// A returned `Error::TimedOut` ends the attempt without reserving a run
+    /// for it. A caller deadline while waiting for progress has no such guarantee.
     fn configure(&mut self, stream: StreamId, config: Config) -> Result<ControlStep<Run>, Error>;
     /// Explicitly starts a prepared stream.
     fn start(&mut self, run: Run) -> Result<ControlStep<()>, Error>;

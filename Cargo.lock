@@ -9538,6 +9538,7 @@ dependencies = [
 name = "virtio-snd"
 version = "0.1.0"
 dependencies = [
+ "mbarrier",
  "mmio-api",
  "rdif-audio",
  "spin",

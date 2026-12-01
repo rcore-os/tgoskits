@@ -38,20 +38,23 @@ fn probe_pci(mut probe: ProbePci<'_>) -> Result<(), OnProbeError> {
     ) else {
         return Err(OnProbeError::NotMatch);
     };
-    let bar = endpoint
-        .bar_mmio(0)
+    let info = probe.info();
+    let binding = binding_info_from_pci(info, PciIrqRequirement::Required)?;
+    if !info.dma_coherent {
+        return Err(OnProbeError::other("HDA requires coherent PCI DMA"));
+    }
+    let dma = crate::pci::device_dma(info, u64::MAX)?;
+    let (base, size) = super::pci::probe_memory_bars(probe.endpoint_mut())?[0]
         .ok_or_else(|| OnProbeError::other("HDA BAR0 missing"))?;
-    let size = bar
-        .end
-        .checked_sub(bar.start)
-        .filter(|&size| size != 0)
-        .ok_or_else(|| OnProbeError::other("HDA BAR0 is empty"))?;
-    let binding = binding_info_from_pci(probe.info(), PciIrqRequirement::Required)?;
-    let dma = crate::pci::device_dma(probe.info(), u64::MAX)?;
-    let mmio = axklib::mmio::ioremap(bar.start.into(), size)
+    let base =
+        usize::try_from(base).map_err(|_| OnProbeError::other("HDA BAR address overflow"))?;
+    let size = usize::try_from(size).map_err(|_| OnProbeError::other("HDA BAR size overflow"))?;
+    let mmio = axklib::mmio::ioremap(base.into(), size)
         .map_err(|error| OnProbeError::other(format!("HDA mapping failed: {error}")))?;
+    super::pci::select_intx(probe.endpoint_mut())?;
+    let mut endpoint = probe.take_endpoint();
     // Keep INTx masked during controller reset and synchronous codec discovery.
-    probe.endpoint_mut().update_command(|mut command| {
+    endpoint.update_command(|mut command| {
         command.insert(
             CommandRegister::MEMORY_ENABLE
                 | CommandRegister::BUS_MASTER_ENABLE
@@ -59,11 +62,16 @@ fn probe_pci(mut probe: ProbePci<'_>) -> Result<(), OnProbeError> {
         );
         command
     });
-    let controller = Controller::new(MappedHdaIo::new(mmio, PlatformClock), device, dma)
+    // SAFETY: PCI enumeration transferred this supported HDA function to this
+    // driver. The device mapping covers its assigned BAR0, and MappedHdaIo
+    // owns it and performs the required register accesses. The coherent DMA
+    // capability belongs to this function. HDA reset and stop readbacks grant
+    // ownership of the DMA memory, and an unconfirmed stop retains it.
+    let controller = unsafe { Controller::new(MappedHdaIo::new(mmio, PlatformClock), device, dma) }
         .map_err(|error| OnProbeError::other(format!("HDA initialization failed: {error}")))?;
     // The initialized controller has all INTCTL sources masked. The runtime
     // installs its action before starting a stream and unmasking its source.
-    probe.endpoint_mut().update_command(|mut command| {
+    endpoint.update_command(|mut command| {
         command.remove(CommandRegister::INTERRUPT_DISABLE);
         command
     });

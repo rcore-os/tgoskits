@@ -19,9 +19,11 @@
 
 每个周期为 64 帧的倍数，范围 64 到 8192 帧。缓冲区有 2 到 16 个完整周期，最多 32768 帧，且大于一个周期加一个 DMA 块。描述符按 64 字节对齐，音频 DMA 缓冲区使用 32 位对齐的存储和完整的 32 位传输，每个 DMA 块搬运 128 字节。`DataGroup::read` 可向字节切片写入完整的 16 位帧，返回值以帧计数。它在复制前后确认采集进度，复制失败时调用方应丢弃该次输出。
 
-`configure` 预备已停止的会话，`start` 开始采集，`finish(Abort)` 确认停止并使该 `Run` 失效。设备和会话分别持有自己的状态，旧代际和其他设备的 `Run` 会被拒绝。平台正常卸载时先停止会话，再调用 `quiesce_irqs()`，禁用、同步并释放自己的 IRQ 注册，最后重试 `shutdown()` 至完成。控制端点或队列端点先被丢弃时，也会请求设备停止。硬件寄存器映射保持有效，直到最后一个可能访问它的端点被释放。
+`configure` 预备已停止的会话，`start` 开始采集，`finish(Abort)` 确认停止并使该 `Run` 失效。启动失败且硬件已确认停稳时，驱动保留失败的 `Run`，供上层执行 `finish(Abort)` 后重新配置。设备和会话分别持有自己的状态，旧代际和其他设备的 `Run` 会被拒绝。平台正常卸载时先停止会话，再调用 `quiesce_irqs()`，禁用、同步并释放自己的 IRQ 注册，最后重试 `shutdown()` 至完成。控制端点或队列端点先被丢弃时，也会请求设备停止。硬件寄存器映射保持有效，直到最后一个可能访问它的端点被释放。
 
-停止时只中止本通道。采集入口和 DMAC 回读确认停止后，可释放 DMA 环。回读无效或停止超时时，驱动返回 `ShutdownUnconfirmed` 并隔离仍可能由设备访问的音频缓冲区及描述符。平台必须继续保留该通道，直到能够独立证实硬件停止。
+停止时只为本通道写入 `CH_EN=0` 和对应的写使能，保持 I2S 可用直到 DMA 停稳。Synopsys Databook §2.15.4 规定，正常禁用在完成在途 AXI 访问并排空通道后置 `CH_DISABLED`，随后清除 `CH_EN`。CVITEK Linux SDK 的 `dwc_chan_disable` 同时请求 `CH_ABORT`，而 SG2002 TRM 第 11 章明确指出强制中止可能留下在途 AXI 事务。驱动走正常禁用路径。[SG2002 TRM](https://github.com/sophgo/sophgo-doc/releases/tag/sg2002-trm-v1.02) · [Synopsys DW_axi_dmac Databook 1.02a](https://picture.iczhiku.com/resource/eetop/wyKEEOUFJDggQnvB.pdf#page=91) · [CVITEK Linux SDK](https://github.com/sipeed/LicheeRV-Nano-Build/blob/d4003f15b35d43ad4842f427050ab2bba0114fa5/linux_5.10/drivers/dma/cvitek/cvitek-dma.c#L513)
+
+启动前，驱动启用 `CH_DISABLED` 状态锁存，清除并核对上一代留下的状态。该位的硬中断信号始终屏蔽，故障回调只清除错误位。对已经发出启用命令的会话，停稳须同时满足当前代的 `CH_DISABLED` 已锁存、`CH_EN` 有效回读为零、DMAC 仍使能，以及无中止请求或 `CH_ABORTED`。`CH_ABORTED` 仅用于读诊断，`CHx_INTCLEARREG[31]` 是保留位。确认 DMA 停稳后，驱动关闭 I2S 并校验回读。证据缺失超时或回读失效时，驱动返回 `ShutdownUnconfirmed` 并隔离音频缓冲区及描述符，平台须继续保留该通道。未发出启用命令的会话可直接回收。RV64 的 `fence iorw, iorw` 将寄存器访问和内存访问按序约束。[SG2002 TRM §11.5.4 表 11.46、11.50、11.58](https://github.com/sophgo/sophgo-doc/releases/tag/sg2002-trm-v1.02)
 
 ## 来源和验证
 

@@ -108,6 +108,7 @@ mod duplex {
     const CAPTURE: usize = 0x80;
     const PLAYBACK: usize = 0x100;
     const PERIOD_NS: u64 = 21_333_333;
+    const FIFO_BYTES: usize = 256;
 
     #[derive(Default)]
     struct FakeDma {
@@ -179,6 +180,9 @@ mod duplex {
         time_ns: u64,
         verbs: Vec<(u8, u32)>,
         ignored_enable: Option<usize>,
+        ignored_reset_edge: Option<(usize, u32)>,
+        drop_on_playback_run: Option<Box<dyn FnOnce() + Send>>,
+        fifo_pending: [bool; 2],
         unconfirmed_stop: Option<usize>,
         mapping_drops: usize,
     }
@@ -275,10 +279,18 @@ mod duplex {
         }
 
         fn read(&self, offset: usize, width: RegisterWidth) -> u32 {
-            let regs = self.0.lock().unwrap();
+            let mut regs = self.0.lock().unwrap();
             if offset == regs::INTSTS {
                 assert_eq!(width, Dword);
                 return regs.interrupt_status();
+            }
+            for (index, sd) in [CAPTURE, PLAYBACK].into_iter().enumerate() {
+                if offset == sd + regs::SD_FIFOS {
+                    assert_eq!(regs.get(sd + regs::SD_FMT), u32::from(crate::desc::FORMAT));
+                    if core::mem::replace(&mut regs.fifo_pending[index], false) {
+                        return 0;
+                    }
+                }
             }
             regs.get(offset)
         }
@@ -286,7 +298,9 @@ mod duplex {
         fn write(&self, offset: usize, width: RegisterWidth, value: u32) {
             let mut regs = self.0.lock().unwrap();
             assert_ne!(offset, regs::INTSTS, "INTSTS is a read-only summary");
-            if regs.ignored_enable == Some(offset) && value != 0 {
+            if (regs.ignored_enable == Some(offset) && value != 0)
+                || regs.ignored_reset_edge == Some((offset, value))
+            {
                 return;
             }
             match offset {
@@ -295,11 +309,14 @@ mod duplex {
                     regs.values.insert(offset, old & !value);
                 }
                 regs::CORBWP if value != 0 => regs.command(value),
-                regs::CORBRP | regs::RIRBWP if value == 0x8000 => {
+                regs::RIRBWP if value == 0x8000 => {
                     regs.values.insert(offset, 0);
                 }
                 _ => {
-                    for sd in [CAPTURE, PLAYBACK] {
+                    for (index, sd) in [CAPTURE, PLAYBACK].into_iter().enumerate() {
+                        if offset == sd + regs::SD_FMT {
+                            regs.fifo_pending[index] = true;
+                        }
                         if [sd + regs::SD_CTL, sd + regs::SD_TAG, sd + regs::SD_STS]
                             .contains(&offset)
                         {
@@ -321,6 +338,13 @@ mod duplex {
                         }
                     }
                     regs.values.insert(offset, value);
+                    if offset == PLAYBACK + regs::SD_CTL && value & regs::RUN != 0 {
+                        let drop_endpoint = regs.drop_on_playback_run.take();
+                        drop(regs);
+                        if let Some(drop_endpoint) = drop_endpoint {
+                            drop_endpoint();
+                        }
+                    }
                 }
             }
         }
@@ -349,8 +373,8 @@ mod duplex {
             (regs::CORBSIZE, 64),
             (regs::RIRBSIZE, 64),
             (regs::STATESTS, 1),
-            (CAPTURE + regs::SD_FIFOS, 255),
-            (PLAYBACK + regs::SD_FIFOS, 255),
+            (CAPTURE + regs::SD_FIFOS, FIFO_BYTES as u32 - 1),
+            (PLAYBACK + regs::SD_FIFOS, FIFO_BYTES as u32 - 1),
         ]);
         let dma = DeviceDma::new_shared(
             DmaDeviceInfo::new(
@@ -362,7 +386,9 @@ mod duplex {
         )
         .unwrap();
         let device = identify(0x8086, 0x2668, 4, 3, 0).unwrap();
-        Controller::new(FakeIo(registers.clone()), device, dma)
+        // SAFETY: The fake owns its simulated BAR and only dereferences the
+        // coherent addresses published by this instance's DMA capability.
+        unsafe { Controller::new(FakeIo(registers.clone()), device, dma) }
     }
 
     fn ready<T>(result: core::result::Result<ControlStep<T>, AudioError>) -> T {
@@ -422,10 +448,9 @@ mod duplex {
             assert_eq!(unsafe { playback.add(pcm.len() - 1).read() }, 0x5a);
             // SAFETY: The partial period leaves a byte of zero padding at pcm.len().
             assert_eq!(unsafe { playback.add(pcm.len()).read() }, 0);
-            let capture = regs.audio_address(CAPTURE) as *mut u8;
-            // SAFETY: The configured fake owns a live capture allocation; the
-            // controlled fake writes this frame before announcing its IOC.
-            unsafe { capture.write_bytes(0x36, 4) };
+            let capture = regs.audio_address(CAPTURE) as *const u8;
+            // SAFETY: The stopped fake capture buffer is initialized and live.
+            assert_eq!(unsafe { capture.read() }, 0xa5);
         }
         ready(parts.control.start(output));
         ready(parts.control.start(input));
@@ -437,10 +462,18 @@ mod duplex {
             parts.groups[0].write(output, &[0; 4]),
             Err(AudioError::BadState)
         );
-        registers.lock().unwrap().advance(
-            2 * PERIOD_NS,
-            &[(PLAYBACK, 2 * PERIOD_BYTES), (CAPTURE, 2 * PERIOD_BYTES)],
-        );
+        {
+            let mut regs = registers.lock().unwrap();
+            let capture = regs.audio_address(CAPTURE) as *mut u8;
+            let committed = 2 * PERIOD_BYTES - FIFO_BYTES;
+            // SAFETY: The fake device owns this prefix of the live ring while
+            // RUN is set. No group operation executes during the DMA write.
+            unsafe { capture.write_bytes(0x36, committed) };
+            regs.advance(
+                2 * PERIOD_NS,
+                &[(PLAYBACK, 2 * PERIOD_BYTES), (CAPTURE, 2 * PERIOD_BYTES)],
+            );
+        }
         assert_eq!(
             parts.groups[0].service(),
             Ok(false),
@@ -458,9 +491,36 @@ mod duplex {
         assert_eq!(parts.groups[0].service(), Ok(true));
         assert_eq!(parts.groups[1].service(), Ok(true));
         assert_eq!(parts.groups[0].progress(output).unwrap().hw_frames, 2048);
-        let mut read = [0xa5; 8];
-        assert_eq!(parts.groups[1].read(input, &mut read[..4]), Ok(1));
-        assert_eq!(read, [0x36, 0x36, 0x36, 0x36, 0xa5, 0xa5, 0xa5, 0xa5]);
+        let visible_frames = 2 * CONFIG.period_frames - FIFO_BYTES as u32 / 4;
+        assert_eq!(
+            parts.groups[1].progress(input).unwrap().hw_frames,
+            u64::from(visible_frames)
+        );
+        let mut read = [0x7f; PERIOD_BYTES];
+        assert_eq!(
+            parts.groups[1].read(input, &mut read),
+            Ok(CONFIG.period_frames)
+        );
+        assert!(read.iter().all(|&byte| byte == 0x36));
+        read.fill(0x7f);
+        assert_eq!(
+            parts.groups[1].read(input, &mut read),
+            Ok(visible_frames - CONFIG.period_frames)
+        );
+        assert!(
+            read[..PERIOD_BYTES - FIFO_BYTES]
+                .iter()
+                .all(|&byte| byte == 0x36)
+        );
+        assert!(
+            read[PERIOD_BYTES - FIFO_BYTES..]
+                .iter()
+                .all(|&byte| byte == 0x7f)
+        );
+        assert_eq!(
+            parts.groups[1].read(input, &mut read),
+            Err(AudioError::Again)
+        );
 
         registers.lock().unwrap().advance(
             PERIOD_NS,
@@ -586,19 +646,132 @@ mod duplex {
             parts.control.finish(input, Finish::Abort),
             Err(AudioError::ShutdownUnconfirmed)
         );
+        drop(parts.irqs);
+        assert_eq!(registers.lock().unwrap().get(regs::INTCTL), 0);
         assert_eq!(parts.groups[1].progress(input), Err(AudioError::Gone));
         assert_eq!(
             parts.control.shutdown(),
             Err(AudioError::ShutdownUnconfirmed)
         );
         drop(parts.groups);
-        drop(parts.irqs);
         assert!(dma.freed.lock().unwrap().is_empty());
         drop(parts.control);
         let freed = dma.freed.lock().unwrap();
         assert_eq!(freed.len() + 2, dma.allocations.load(Ordering::Relaxed));
         assert!(!freed.contains(&bdl) && !freed.contains(&audio));
         assert_eq!(registers.lock().unwrap().mapping_drops, 0);
+    }
+
+    #[test]
+    fn group_revocation_during_start_stops_only_that_stream_and_control_can_shutdown() {
+        let registers = Arc::new(Mutex::new(Registers::default()));
+        let dma = Arc::new(FakeDma::default());
+        let mut parts = Box::new(controller(&registers, &dma).unwrap())
+            .into_parts()
+            .unwrap();
+        let output = configure(&mut parts, 0);
+        let input = configure(&mut parts, 1);
+        assert_eq!(parts.groups[0].write(output, &[1; 4]), Ok(1));
+        ready(parts.control.start(input));
+        let mut groups = core::mem::take(&mut parts.groups).into_vec();
+        let group = groups.remove(0);
+        registers.lock().unwrap().drop_on_playback_run = Some(Box::new(move || drop(group)));
+        assert_eq!(parts.control.start(output), Err(AudioError::Gone));
+        {
+            let regs = registers.lock().unwrap();
+            assert_eq!(regs.get(PLAYBACK + regs::SD_CTL) & regs::RUN, 0);
+            assert_ne!(regs.get(CAPTURE + regs::SD_CTL) & regs::RUN, 0);
+            assert_eq!(regs.get(regs::INTCTL), regs::GIE | 1);
+        }
+        drop(parts.irqs);
+        {
+            let regs = registers.lock().unwrap();
+            assert_eq!(regs.get(regs::INTCTL), 0);
+            assert_eq!(regs.get(CAPTURE + regs::SD_CTL) & regs::RUN, 0);
+            assert_ne!(regs.get(regs::CORBCTL), 0);
+        }
+        ready(parts.control.shutdown());
+        assert_eq!(registers.lock().unwrap().get(regs::CORBCTL), 0);
+        drop(parts.control);
+        drop(groups);
+        assert_eq!(registers.lock().unwrap().mapping_drops, 1);
+        assert_eq!(
+            dma.freed.lock().unwrap().len(),
+            dma.allocations.load(Ordering::Relaxed)
+        );
+    }
+
+    #[test]
+    fn running_playback_commits_staged_pcm_only_after_retirement_and_before_lookahead_expires() {
+        let registers = Arc::new(Mutex::new(Registers::default()));
+        let dma = Arc::new(FakeDma::default());
+        let mut parts = Box::new(controller(&registers, &dma).unwrap())
+            .into_parts()
+            .unwrap();
+        let run = configure(&mut parts, 0);
+        let audio = registers.lock().unwrap().audio_address(PLAYBACK) as *const u8;
+        assert_eq!(
+            parts.groups[0].write(run, &[0x3c; BUFFER_BYTES]),
+            Ok((BUFFER_BYTES / 4) as u32)
+        );
+        ready(parts.control.start(run));
+        registers
+            .lock()
+            .unwrap()
+            .advance(PERIOD_NS, &[(PLAYBACK, PERIOD_BYTES)]);
+        assert!(parts.irqs[0].handler.ack().handled);
+        assert_eq!(parts.groups[0].service(), Ok(true));
+        assert_eq!(parts.groups[0].write(run, &[0x4d; 4]), Ok(1));
+        // SAFETY: The fake does not read asynchronously and owns the live buffer.
+        assert_eq!(unsafe { audio.read() }, 0, "running write must stage");
+        registers
+            .lock()
+            .unwrap()
+            .advance(PERIOD_NS, &[(PLAYBACK, 2 * PERIOD_BYTES)]);
+        assert!(parts.irqs[0].handler.ack().handled);
+        assert_eq!(parts.groups[0].service(), Ok(true));
+        // SAFETY: Fake play and service run in deterministic sequence.
+        assert_eq!(unsafe { audio.read() }, 0x4d);
+        assert_eq!(parts.groups[0].write(run, &[0x5e; 4]), Ok(1));
+        registers
+            .lock()
+            .unwrap()
+            .advance(PERIOD_NS, &[(PLAYBACK, 3 * PERIOD_BYTES)]);
+        assert!(parts.irqs[0].handler.ack().handled);
+        assert_eq!(parts.groups[0].service(), Err(AudioError::Xrun));
+        // SAFETY: The second frame is in the same live allocation.
+        assert_eq!(
+            unsafe { audio.add(4).read() },
+            0,
+            "late commit must fail before touching DMA"
+        );
+        ready(parts.control.finish(run, Finish::Abort));
+    }
+
+    #[test]
+    fn both_reset_edges_are_confirmed_before_command_or_stream_start() {
+        for ignored in [0x8000, 0] {
+            let registers = Arc::new(Mutex::new(Registers {
+                ignored_reset_edge: Some((regs::CORBRP, ignored)),
+                ..Registers::default()
+            }));
+            let dma = Arc::new(FakeDma::default());
+            assert!(matches!(controller(&registers, &dma), Err(Error::Io)));
+            assert!(registers.lock().unwrap().verbs.is_empty());
+        }
+        for ignored in [regs::SRST, 0] {
+            let registers = Arc::new(Mutex::new(Registers::default()));
+            let dma = Arc::new(FakeDma::default());
+            let mut parts = Box::new(controller(&registers, &dma).unwrap())
+                .into_parts()
+                .unwrap();
+            registers.lock().unwrap().ignored_reset_edge = Some((PLAYBACK + regs::SD_CTL, ignored));
+            assert_eq!(
+                parts.control.configure(parts.streams[0].id, CONFIG),
+                Err(AudioError::TimedOut)
+            );
+            assert_eq!(registers.lock().unwrap().get(PLAYBACK + regs::SD_BDL), 0);
+        }
     }
 
     #[test]

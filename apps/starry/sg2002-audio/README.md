@@ -4,6 +4,8 @@
 
 `--board` 连续检查 16 kHz 和 48 kHz。每档覆盖 control 发现、参数约束、DMA 环回绕、阻塞与非阻塞切换、信号中断、参数变更唤醒、溢出恢复以及最后一个 `dup`/`fork` 引用释放。两档均成功才输出 `SG2002_AUDIO_BOTH_RATES_PASSED`。
 
+`controlC0` 提供声卡和 PCM 设备查询。当前驱动接口公开 PCM 流，控制元素列表为空。
+
 ## 会话文件运行
 
 两个板型共用 `board-sg2002/audio` 选择器和同一诊断程序。设置运行环境的 `STARRY_WIFI_SSID` 与 `STARRY_WIFI_PASSWORD` 后，运行器会构建 C 程序，并通过板卡会话 HTTP 服务传输。缺少所需环境变量时，测试记录为跳过。
@@ -15,7 +17,7 @@ cargo xtask starry test board --board licheerv-nano-sg2002 -c board-sg2002/audio
 
 ## 通过 U-Boot FIT 运行
 
-缺少板端 Wi-Fi 时，可用板卡运行器已有的 FIT initramfs 路径启动同一诊断。脚本需要 `riscv64-linux-musl-gcc` 和 `cpio`，可用 `SG2002_AUDIO_CC` 指定其他支持静态链接的 RISC-V64 Linux 编译器。运行器从 RAM 根文件系统启动诊断，并从串口检查同一个成功标记。
+缺少板端 Wi-Fi 时，可用板卡运行器已有的 FIT initramfs 路径启动同一诊断。脚本需要 `riscv64-linux-musl-gcc` 和 `cpio`，可用 `SG2002_AUDIO_CC` 指定其他支持静态链接的 RISC-V64 Linux 编译器。RAM 根文件系统中的 PID 1 启动诊断子进程，并通过 `/dev/kmsg` 或继承的串口输出启动和结果标记。PID 1 在回收子进程后继续运行，板卡运行器从串口判定结果。
 
 ```sh
 output_dir=target/sg2002-audio-initramfs

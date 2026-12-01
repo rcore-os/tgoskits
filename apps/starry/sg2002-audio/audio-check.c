@@ -18,6 +18,7 @@
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 #include <sound/asound.h>
@@ -26,10 +27,45 @@
 #define CTL_PATH "/dev/snd/controlC0"
 #define PERIOD_FRAMES 1024
 #define BUFFER_FRAMES (8 * PERIOD_FRAMES)
+
+static int initramfs_diagnostic;
+
+static void report(int fd, const char *line)
+{
+    size_t length = strlen(line);
+    if (initramfs_diagnostic) {
+        // Publish the record through the kernel console even if PID 1's
+        // inherited terminal has no functioning output yet.
+        int log = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
+        if (log >= 0) {
+            ssize_t result;
+            do { result = write(log, line, length); } while (result < 0 && errno == EINTR);
+            close(log);
+            if (result == (ssize_t)length)
+                return;
+        }
+    }
+    while (length != 0) {
+        ssize_t result = write(fd, line, length);
+        if (result < 0 && errno == EINTR)
+            continue;
+        if (result <= 0)
+            break;
+        line += result;
+        length -= (size_t)result;
+    }
+    if (initramfs_diagnostic)
+        (void)tcdrain(fd);
+}
+
 #define CHECK(condition) do { \
     if (!(condition)) { \
-        fprintf(stderr, "SG2002_AUDIO_FAILED: line %d: %s (errno=%d)\n", \
-                __LINE__, #condition, errno); \
+        int error = errno; \
+        char diagnostic[512]; \
+        snprintf(diagnostic, sizeof(diagnostic), "%s: line %d: %s (errno=%d)\n", \
+                 initramfs_diagnostic ? "SG2002_AUDIO_CHECK_ERROR" : "SG2002_AUDIO_FAILED", \
+                 __LINE__, #condition, error); \
+        report(STDERR_FILENO, diagnostic); \
         exit(1); \
     } \
 } while (0)
@@ -439,15 +475,64 @@ static void lifecycle(unsigned rate)
     close(fd);
 }
 
+static void board_rates(void)
+{
+    lifecycle(16000);
+    lifecycle(48000);
+}
+
+static _Noreturn void supervise_initramfs(void)
+{
+    initramfs_diagnostic = 1;
+    report(STDERR_FILENO, "SG2002_AUDIO_INIT_STARTED\n");
+    pid_t worker = fork();
+    if (worker == 0) {
+        board_rates();
+        _exit(0);
+    }
+
+    int status = 0;
+    pid_t waited = worker;
+    if (worker > 0)
+        do { waited = waitpid(worker, &status, 0); } while (waited < 0 && errno == EINTR);
+    char diagnostic[128];
+    if (waited < 0) {
+        snprintf(diagnostic, sizeof(diagnostic),
+                 "SG2002_AUDIO_FAILED: cannot run or reap diagnostic (errno=%d)\n", errno);
+    } else if (WIFSIGNALED(status)) {
+        snprintf(diagnostic, sizeof(diagnostic),
+                 "SG2002_AUDIO_FAILED: diagnostic killed by signal %d\n", WTERMSIG(status));
+    } else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        snprintf(diagnostic, sizeof(diagnostic),
+                 "SG2002_AUDIO_FAILED: diagnostic status 0x%x\n", (unsigned int)status);
+    } else {
+        snprintf(diagnostic, sizeof(diagnostic), "SG2002_AUDIO_BOTH_RATES_PASSED\n");
+    }
+    report(STDERR_FILENO, diagnostic);
+
+    // The board runner owns the session after it sees the result. Keep PID 1
+    // alive and reap any test children orphaned by an early assertion failure.
+    for (;;) {
+        if (waitpid(-1, NULL, 0) < 0 && errno != EINTR)
+            pause();
+    }
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 2 && strcmp(argv[1], "--initramfs") == 0) {
+        if (getpid() != 1) {
+            fputs("The --initramfs mode must run as PID 1\n", stderr);
+            return 2;
+        }
+        supervise_initramfs();
+    }
     if (argc == 2 && strcmp(argv[1], "--abi-check") == 0) {
         puts("ALSA_LP64_LAYOUT_OK");
         return 0;
     }
     if (argc == 2 && strcmp(argv[1], "--board") == 0) {
-        lifecycle(16000);
-        lifecycle(48000);
+        board_rates();
         puts("SG2002_AUDIO_BOTH_RATES_PASSED");
         return 0;
     }

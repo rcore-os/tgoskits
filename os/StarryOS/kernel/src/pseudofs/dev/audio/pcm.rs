@@ -4,9 +4,9 @@ use alsa_pcm_uapi::{
     HwParams, SYNC_APPL, SYNC_AVAIL_MIN, SYNC_HWSYNC, Status, SwParams, SyncPtr, XferI, ioctl,
 };
 use bytemuck::Zeroable;
-use rdif_audio::Direction;
+use rdif_audio::{Direction, Error};
 
-use super::{AudioFile, Card, Session, State, Stream, Transfer, params};
+use super::{AudioFile, Card, Session, State, Stream, Transfer, params, runtime::DriveError};
 use crate::{
     Errno, StarryError, StarryResult,
     file::FileLike,
@@ -308,18 +308,19 @@ impl Session {
         stream: &Stream,
         config: rdif_audio::Config,
     ) -> StarryResult<rdif_audio::Run> {
-        let result = card.drive(stream.group, |control| {
+        let result = card.drive_control(stream.group, |control| {
             control.configure(stream.info.id, config)
         });
         if matches!(
             result,
-            Err(StarryError::TimedOut | StarryError::NoSuchDevice | StarryError::Io)
+            Err(DriveError::Deadline
+                | DriveError::Driver(Error::Gone | Error::ShutdownUnconfirmed | Error::Device))
         ) {
             // A lost configuration completion can leave hardware reserved
             // without a Run to abort. Do not publish a reusable stream.
             self.state = State::Disconnected;
         }
-        result
+        result.map_err(Into::into)
     }
 
     fn prepare(&mut self, card: &Card, stream: &Stream) -> StarryResult {

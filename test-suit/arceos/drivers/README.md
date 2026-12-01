@@ -55,7 +55,7 @@ VirtIO Sound 根据四条实际 `StreamInfo` 选取共同支持的48kHz立体声
 在tgoskits根目录：
 
 ```bash
-# 默认整套：四个启动环境；ACPICA与HDA波形成员在同一启动中
+# x86_64 的三种启动环境，ACPICA 与 HDA 波形共用一次启动
 cargo xtask arceos test qemu --arch x86_64 --test-group drivers
 
 # 显式批次或单项

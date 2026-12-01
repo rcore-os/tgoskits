@@ -8,6 +8,7 @@ license = "Apache-2.0"
 description = "Portable VirtIO sound PCM driver"
 
 [dependencies]
+mbarrier.workspace = true
 mmio-api.workspace = true
 rdif-audio.workspace = true
 spin.workspace = true

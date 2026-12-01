@@ -24,8 +24,8 @@ use spin::{Mutex, MutexGuard};
 mod dma;
 mod frontend;
 mod irq;
-
-use irq::I2S_ENABLE;
+#[cfg(test)]
+mod tests;
 
 const STREAM: StreamId = StreamId(0);
 const GROUP: GroupId = GroupId(0);
@@ -33,6 +33,19 @@ const CONTROL_RETRY: Duration = Duration::from_micros(100);
 const CONTROL_TIMEOUT_NS: u64 = 10_000_000;
 
 const SERVICE_INTERVAL: Duration = Duration::from_millis(1);
+
+#[inline]
+fn io_fence() {
+    #[cfg(target_arch = "riscv64")]
+    // SAFETY: The fence has no operands and orders both MMIO and memory accesses.
+    unsafe {
+        core::arch::asm!("fence iorw, iorw", options(nostack));
+    }
+
+    // SG2002 hardware uses RV64. Other architectures also build the host model.
+    #[cfg(not(target_arch = "riscv64"))]
+    mbarrier::mb();
+}
 
 /// Owned mappings of the SG2002 audio and system DMA registers.
 pub struct Resources {
@@ -129,11 +142,12 @@ impl Sg200xAudio {
         } = resources;
         let fifo = dma::fifo_address(&i2s)?;
         let channel = dma::Channel::new(dma, route)?;
-        if i2s.read::<u32>(I2S_ENABLE) != 0 || adc.read::<u32>(0) & 3 != 0 {
+        if i2s.read::<u32>(irq::I2S_ENABLE) != 0 || adc.read::<u32>(0) & 3 != 0 {
             return Err(Error::Busy);
         }
         let registers = Arc::new(irq::Registers::new(i2s, channel));
         registers.disarm();
+        io_fence();
         registers.channel.initialize()?;
         let frontend = frontend::Frontend::new(adc, dac, mclk, aiao, crg, reset, oscillator_hz);
         let mut constraints = allocator.info().constraints();
@@ -369,7 +383,7 @@ impl Control for ControlPort {
         // work, which can only disable the same sources during fault recovery.
         self.irqs_quiesced = true;
         self.registers.disarm();
-        mbarrier::mb();
+        io_fence();
         Ok(())
     }
 
@@ -435,8 +449,10 @@ enum Phase {
     Preparing(u64),
     Prepared,
     Running,
-    Faulted(Error),
+    Faulted { error: Error, stopping_since: u64 },
     Stopping(u64),
+    RollingBackStart(u64),
+    StoppedWithError(Error),
 }
 
 struct Session {
@@ -454,8 +470,10 @@ impl Session {
                 hw_frames: self.cursor.frames,
                 available_frames: (self.cursor.frames - self.delivered) as u32,
             }),
-            Phase::Faulted(error) => Err(error),
-            Phase::Preparing(_) | Phase::Stopping(_) => Err(Error::BadState),
+            Phase::Faulted { error, .. } | Phase::StoppedWithError(error) => Err(error),
+            Phase::Preparing(_) | Phase::Stopping(_) | Phase::RollingBackStart(_) => {
+                Err(Error::BadState)
+            }
         }
     }
 }
@@ -515,10 +533,12 @@ impl Capture {
     }
 
     fn start(&mut self, run: Run) -> Result<ControlStep<()>, Error> {
-        if !matches!(self.validate_run(run)?.phase, Phase::Prepared) {
-            return Err(Error::BadState);
+        match self.validate_run(run)?.phase {
+            Phase::Prepared => (),
+            Phase::RollingBackStart(since) => return self.finish_start_rollback(since),
+            _ => return Err(Error::BadState),
         }
-        if !self.registers.prepare_irqs() {
+        if !self.registers.prepare_irqs()? {
             return Ok(ControlStep::RetryAfter(CONTROL_RETRY));
         }
         let session = self.session.as_mut().ok_or(Error::Invalid)?;
@@ -527,12 +547,23 @@ impl Capture {
         self.registers.channel.start(&session.ring);
         if self.registers.channel.check_started().is_ok() {
             self.registers.arm();
-            self.registers.i2s.write(I2S_ENABLE, 1u32);
-            if self.registers.i2s.read::<u32>(I2S_ENABLE) == 1 {
+            self.registers.set_capture_enabled(true);
+            io_fence();
+            if self.registers.capture_enable() == 1 {
                 return Ok(ControlStep::Ready(()));
             }
         }
-        self.stop_without_retry()?;
+        let since = self.request_hardware_stop();
+        self.session.as_mut().ok_or(Error::Invalid)?.phase = Phase::RollingBackStart(since);
+        self.finish_start_rollback(since)
+    }
+
+    fn finish_start_rollback(&mut self, since: u64) -> Result<ControlStep<()>, Error> {
+        if !self.confirm_stop(since)? {
+            return Ok(ControlStep::RetryAfter(CONTROL_RETRY));
+        }
+        // The caller still owns this Run and must be able to abort it.
+        self.session.as_mut().ok_or(Error::Invalid)?.phase = Phase::StoppedWithError(Error::Device);
         Err(Error::Device)
     }
 
@@ -540,7 +571,7 @@ impl Capture {
         let session = self.validate_run(run)?;
         match session.phase {
             Phase::Running => (),
-            Phase::Faulted(error) => return Err(error),
+            Phase::Faulted { error, .. } | Phase::StoppedWithError(error) => return Err(error),
             _ => return Err(Error::BadState),
         }
         if !pcm.len().is_multiple_of(2) {
@@ -574,13 +605,28 @@ impl Capture {
         };
         match session.phase {
             Phase::Running => (),
-            Phase::Faulted(error) => return Err(error),
+            Phase::Faulted {
+                error,
+                stopping_since,
+            } => {
+                if self.confirm_stop(stopping_since)? {
+                    self.session.as_mut().ok_or(Error::BadState)?.phase =
+                        Phase::StoppedWithError(error);
+                }
+                return Err(error);
+            }
+            Phase::StoppedWithError(error) => return Err(error),
             _ => return Ok(false),
         }
         let result = Self::observe_running(&self.registers, self.now_ns, session);
         if let Err(error) = result {
-            session.phase = Phase::Faulted(error);
-            self.stop_hardware();
+            let stopping_since = self.request_hardware_stop();
+            if let Some(session) = &mut self.session {
+                session.phase = Phase::Faulted {
+                    error,
+                    stopping_since,
+                };
+            }
         }
         result
     }
@@ -592,7 +638,7 @@ impl Capture {
     ) -> Result<bool, Error> {
         registers.check_faults()?;
         registers.channel.check_started()?;
-        if registers.i2s.read::<u32>(I2S_ENABLE) != 1 {
+        if registers.capture_enable() != 1 {
             return Err(Error::Device);
         }
         let previous = session.cursor.frames;
@@ -607,54 +653,66 @@ impl Capture {
         Ok(session.cursor.frames != previous)
     }
 
-    fn stop_hardware(&self) {
+    fn request_hardware_stop(&self) -> u64 {
         self.registers.disarm();
-        self.registers.i2s.write(I2S_ENABLE, 0u32);
-        self.registers.channel.request_stop();
-        self.frontend.disable();
-        mbarrier::mb();
+        io_fence();
+        // Keep I2S available while the DMAC drains its outstanding bus accesses.
+        self.registers.channel.request_disable();
+        (self.now_ns)()
     }
 
-    fn request_stop(&mut self) {
-        if let Some(session) = &mut self.session {
-            session.phase = Phase::Stopping((self.now_ns)());
-            self.stop_hardware();
-        }
+    fn disable_frontend(&self) {
+        self.registers.set_capture_enabled(false);
+        io_fence();
+        self.frontend.disable();
+        io_fence();
     }
 
     fn stop_session(&mut self) -> Result<ControlStep<()>, Error> {
-        match self.session.as_ref().map(|session| session.phase) {
+        let since = match self.session.as_ref().map(|session| session.phase) {
             None => return Ok(ControlStep::Ready(())),
             Some(Phase::Preparing(_) | Phase::Prepared) => {
                 self.frontend.cancel_prepare(&self.registers.i2s);
                 self.session = None;
                 return Ok(ControlStep::Ready(()));
             }
-            Some(Phase::Running | Phase::Faulted(_)) => self.request_stop(),
-            Some(Phase::Stopping(_)) => (),
-        }
-        match self.poll_stop() {
-            Ok(true) => {
+            Some(Phase::StoppedWithError(_)) => {
                 self.session = None;
-                Ok(ControlStep::Ready(()))
+                return Ok(ControlStep::Ready(()));
             }
-            Ok(false) => Ok(ControlStep::RetryAfter(CONTROL_RETRY)),
+            Some(Phase::Running) => {
+                let since = self.request_hardware_stop();
+                self.session.as_mut().ok_or(Error::BadState)?.phase = Phase::Stopping(since);
+                since
+            }
+            Some(Phase::Stopping(since) | Phase::RollingBackStart(since)) => since,
+            Some(Phase::Faulted { stopping_since, .. }) => stopping_since,
+        };
+        if !self.confirm_stop(since)? {
+            return Ok(ControlStep::RetryAfter(CONTROL_RETRY));
+        }
+        self.session = None;
+        Ok(ControlStep::Ready(()))
+    }
+
+    fn confirm_stop(&mut self, since: u64) -> Result<bool, Error> {
+        match self.poll_stop(since) {
+            Ok(stopped) => Ok(stopped),
             Err(error) => {
+                self.disable_frontend();
                 self.quarantine();
                 Err(error)
             }
         }
     }
 
-    fn poll_stop(&self) -> Result<bool, Error> {
-        let Some(Phase::Stopping(since)) = self.session.as_ref().map(|session| session.phase)
-        else {
-            return Err(Error::ShutdownUnconfirmed);
-        };
-        if self.registers.i2s.read::<u32>(I2S_ENABLE) != 0 {
-            return Err(Error::ShutdownUnconfirmed);
-        }
-        if self.registers.channel.poll_stop()? {
+    fn poll_stop(&self, since: u64) -> Result<bool, Error> {
+        if self.registers.channel.poll_disabled()? {
+            self.disable_frontend();
+            if self.registers.capture_enable() != 0 {
+                return Err(Error::ShutdownUnconfirmed);
+            }
+            io_fence();
             return Ok(true);
         }
         if (self.now_ns)().saturating_sub(since) >= CONTROL_TIMEOUT_NS {
@@ -695,14 +753,15 @@ impl Capture {
     }
 
     fn stop_without_retry(&mut self) -> Result<(), Error> {
-        // Drop and failed start have no caller to retry. Give posted stop
-        // writes a bounded chance to complete before quarantining the ring.
+        // Drop has no caller to retry. Give the DMAC a bounded chance to
+        // drain before quarantining the ring.
         for _ in 0..100_000 {
             if self.stop_session()? == ControlStep::Ready(()) {
                 return Ok(());
             }
             core::hint::spin_loop();
         }
+        self.disable_frontend();
         self.quarantine();
         Err(Error::ShutdownUnconfirmed)
     }
