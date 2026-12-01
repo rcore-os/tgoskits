@@ -351,8 +351,7 @@ fn reap_fcntl_state(key: InodeKey, state: &FcntlLockState) {
 /// conflicting lock is released. Wakers are called from every code path
 /// that may shrink an inode's `FCNTL_LOCKS` entries (explicit `F_UNLCK`,
 /// process exit, close-eats-locks, OFD release on last close).
-static LOCK_WAITERS: RawSpinRwLock<BTreeMap<InodeKey, Arc<WaitQueue>>> =
-    RawSpinRwLock::new(BTreeMap::new());
+static LOCK_WAITERS: LockWaitQueues = LockWaitQueues::new();
 
 /// POSIX `F_SETLKW` requests that are actually parked on a wait queue.
 /// These entries form the dynamic wait-for graph used for Linux-compatible
@@ -518,8 +517,7 @@ fn reap_flock_state(key: InodeKey, state: &FlockLockState) {
 /// separate conflict spaces (Linux `fs/locks.c`: `FL_POSIX` vs `FL_FLOCK`).
 /// Wakers fire from every path that shrinks [`FLOCK_LOCKS`] — explicit
 /// `LOCK_UN`, downgrades, and OFD release on last close.
-static FLOCK_WAITERS: RawSpinRwLock<BTreeMap<InodeKey, Arc<WaitQueue>>> =
-    RawSpinRwLock::new(BTreeMap::new());
+static FLOCK_WAITERS: LockWaitQueues = LockWaitQueues::new();
 
 // ─── helpers ───────────────────────────────────────────────────────────
 
@@ -784,50 +782,80 @@ fn posix_lock_deadlock_would_occur(
 
     false
 }
-/// Get-or-create the wait queue for a single inode. We never garbage
-/// collect entries from `LOCK_WAITERS`: a wait queue carries no per-task
-/// state once it is empty, and waiters always re-check conflict after
-/// being woken, so a stale (but empty) queue costs nothing.
-fn lock_waiters(key: InodeKey) -> Arc<WaitQueue> {
-    if let Some(wq) = LOCK_WAITERS.read().get(&key) {
-        return wq.clone();
-    }
-    LOCK_WAITERS
-        .write()
-        .entry(key)
-        .or_insert_with(|| Arc::new(WaitQueue::new()))
-        .clone()
+/// Registry entries live only while a blocking operation holds a queue lease.
+/// A waker may retain an Arc after removal: a new waiter always checks the
+/// published lock state while registering with its own queue before sleeping.
+struct LockWaitQueues {
+    entries: RawSpinRwLock<BTreeMap<InodeKey, LockWaitQueue>>,
 }
 
-/// Wake every task parked on `key`. MUST be called after releasing the
-/// graph and inode locks: waiters take the wait-queue mutex before those
-/// locks in `wait_if`'s condition closure.
+struct LockWaitQueue {
+    queue: Arc<WaitQueue>,
+    leases: usize,
+}
+
+struct LockWaitLease<'a> {
+    registry: &'a LockWaitQueues,
+    key: InodeKey,
+    queue: Arc<WaitQueue>,
+}
+
+impl LockWaitQueues {
+    const fn new() -> Self {
+        Self {
+            entries: RawSpinRwLock::new(BTreeMap::new()),
+        }
+    }
+
+    fn lease(&self, key: InodeKey) -> LockWaitLease<'_> {
+        let mut entries = self.entries.write();
+        let entry = entries.entry(key).or_insert_with(|| LockWaitQueue {
+            queue: Arc::new(WaitQueue::new()),
+            leases: 0,
+        });
+        entry.leases += 1;
+        LockWaitLease {
+            registry: self,
+            key,
+            queue: entry.queue.clone(),
+        }
+    }
+
+    fn wake(&self, key: InodeKey) {
+        let queue = self
+            .entries
+            .read()
+            .get(&key)
+            .map(|entry| entry.queue.clone());
+        // Never nest the registry lock with the queue lock or inode locks.
+        if let Some(queue) = queue {
+            queue.wake(usize::MAX, !0);
+        }
+    }
+}
+
+impl Drop for LockWaitLease<'_> {
+    fn drop(&mut self) {
+        let mut entries = self.registry.entries.write();
+        let entry = entries
+            .get_mut(&self.key)
+            .expect("an active queue lease remains registered");
+        entry.leases -= 1;
+        if entry.leases == 0 {
+            entries.remove(&self.key);
+        }
+        // self.queue keeps the removed queue alive until after this guard drops.
+    }
+}
+
+/// Wake after publishing the new inode lock state and releasing its locks.
 pub fn wake_lock_waiters(key: InodeKey) {
-    let wq = LOCK_WAITERS.read().get(&key).cloned();
-    if let Some(wq) = wq {
-        wq.wake(usize::MAX, !0);
-    }
+    LOCK_WAITERS.wake(key);
 }
 
-/// Same as [`lock_waiters`] but for blocking `flock(2)`.
-fn flock_waiters(key: InodeKey) -> Arc<WaitQueue> {
-    if let Some(wq) = FLOCK_WAITERS.read().get(&key) {
-        return wq.clone();
-    }
-    FLOCK_WAITERS
-        .write()
-        .entry(key)
-        .or_insert_with(|| Arc::new(WaitQueue::new()))
-        .clone()
-}
-
-/// Wake every task parked on `key` waiting for a flock(2) lock. Same
-/// lock-order rules as [`wake_lock_waiters`].
+/// Wake after publishing the new flock state and releasing its inode lock.
 pub fn wake_flock_waiters(key: InodeKey) {
-    let wq = FLOCK_WAITERS.read().get(&key).cloned();
-    if let Some(wq) = wq {
-        wq.wake(usize::MAX, !0);
-    }
+    FLOCK_WAITERS.wake(key);
 }
 
 // ─── fcntl entry points ────────────────────────────────────────────────
@@ -982,8 +1010,8 @@ pub fn fcntl_setlk(
                 // and the sleep. POSIX waiters are registered only after
                 // this re-check says they will really sleep, avoiding stale
                 // graph edges for conflicts that already cleared.
-                let wq = lock_waiters(key);
-                wq.wait_if(current, !0u32, None, || {
+                let wq = LOCK_WAITERS.lease(key);
+                wq.queue.wait_if(current, !0u32, None, || {
                     let owner = make_owner(current, ofd, &file);
                     if let Some(waiter) = waiter {
                         match PosixLockWaitGuard::try_new(waiter, waiting, &owner) {
@@ -1433,8 +1461,8 @@ pub fn flock_op(
                 // FLOCK_LOCKS), so any wake landing between our outer
                 // attempt and the sleep is not lost.
                 let want = kind.unwrap();
-                let wq = flock_waiters(key);
-                wq.wait_if(current, !0u32, None, || {
+                let wq = FLOCK_WAITERS.lease(key);
+                wq.queue.wait_if(current, !0u32, None, || {
                     let Some(state) = existing_flock_state(key) else {
                         return false;
                     };
@@ -1462,6 +1490,24 @@ mod tests {
     };
 
     use super::{DEFERRED_REAP_BIT, LockIndex, LockState, PIN_UNIT, RawSpinRwLock};
+
+    #[test]
+    fn queue_leases_release_the_registry_even_with_an_in_flight_waker() {
+        let registry = super::LockWaitQueues::new();
+        let key = crate::file::InodeKey::Socket(1);
+        let first = registry.lease(key);
+        let second = registry.lease(key);
+        assert!(Arc::ptr_eq(&first.queue, &second.queue));
+        let waker = first.queue.clone();
+        drop(first);
+        assert_eq!(registry.entries.read().len(), 1);
+        drop(second);
+        assert!(registry.entries.read().is_empty());
+        let next = registry.lease(key);
+        assert!(!Arc::ptr_eq(&waker, &next.queue));
+        drop(next);
+        assert!(registry.entries.read().is_empty());
+    }
 
     #[test]
     fn deferred_reap_and_last_pin_cannot_both_miss() {
