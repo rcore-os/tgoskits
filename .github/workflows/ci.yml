@@ -392,6 +392,7 @@ jobs:
         uses: ./.github/actions/ci-plan
         with:
           mode: main
+          git-ref: ${{ github.ref }}
           repository: ${{ github.repository }}
           repository-owner: ${{ github.repository_owner }}
           event-name: ${{ github.event_name }}
