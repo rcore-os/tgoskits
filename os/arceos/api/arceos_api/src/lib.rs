@@ -264,7 +264,9 @@ pub mod net {
         // TCP socket
 
         /// Creates a new TCP socket.
-        pub fn ax_tcp_socket() -> AxTcpSocketHandle;
+        ///
+        /// Returns an error if the TCP stream buffers cannot be allocated.
+        pub fn ax_tcp_socket() -> ApiResult<AxTcpSocketHandle>;
         /// Returns the local address and port of the TCP socket.
         pub fn ax_tcp_socket_addr(socket: &AxTcpSocketHandle) -> ApiResult<SocketAddr>;
         /// Returns the remote address and port of the TCP socket.

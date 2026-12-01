@@ -25,7 +25,7 @@
 //! - `LISTEN_TABLE` owns passive-open child sockets and accept wakeups.
 //! - `orphan` keeps dropped sockets alive long enough for FIN/TIME-WAIT cleanup.
 
-use alloc::{sync::Arc, vec, vec::Vec};
+use alloc::{sync::Arc, vec::Vec};
 use core::{
     net::{Ipv4Addr, SocketAddr},
     sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering},
@@ -117,12 +117,17 @@ unsafe impl Sync for TcpSocket {}
 
 impl TcpSocket {
     /// Creates a new TCP socket.
-    pub fn new() -> Self {
-        Self {
+    ///
+    /// Returns [`NetError::NoMemory`] if either stream buffer cannot be
+    /// allocated. Both buffers are acquired before registering the socket.
+    pub fn new() -> NetResult<Self> {
+        let rx_buffer = allocate_stream_buffer(TCP_RX_BUF_LEN)?;
+        let tx_buffer = allocate_stream_buffer(TCP_TX_BUF_LEN)?;
+        Ok(Self {
             state: StateLock::new(State::Idle),
             handle: SOCKET_SET.add(smol::Socket::new(
-                smol::SocketBuffer::new(vec![0; TCP_RX_BUF_LEN]),
-                smol::SocketBuffer::new(vec![0; TCP_TX_BUF_LEN]),
+                smol::SocketBuffer::new(rx_buffer),
+                smol::SocketBuffer::new(tx_buffer),
             )),
             bound_endpoint: RawSpinLock::new(empty_endpoint()),
             peer_endpoint: RawSpinLock::new(None),
@@ -140,7 +145,7 @@ impl TcpSocket {
             poll_tx: Arc::new(PollSet::new()),
             poll_rx_closed: PollSet::new(),
             readiness_version: ReadinessVersion::new(),
-        }
+        })
     }
 
     /// Restricts this socket to one interface for route selection.
@@ -199,10 +204,13 @@ impl TcpSocket {
     }
 }
 
-impl Default for TcpSocket {
-    fn default() -> Self {
-        Self::new()
-    }
+fn allocate_stream_buffer(len: usize) -> NetResult<Vec<u8>> {
+    let mut buffer = Vec::new();
+    buffer
+        .try_reserve_exact(len)
+        .map_err(|_| NetError::NoMemory)?;
+    buffer.resize(len, 0);
+    Ok(buffer)
 }
 
 /// Private methods
@@ -1172,7 +1180,7 @@ mod tests {
     #[test]
     fn half_shutdown_keeps_connected_public_state() {
         for how in [Shutdown::Read, Shutdown::Write] {
-            let socket = TcpSocket::new();
+            let socket = TcpSocket::new().unwrap();
             socket.state.set(State::Connected);
 
             socket.shutdown(how).unwrap();
