@@ -66,7 +66,7 @@ use core::{
 use ax_hal::time::{NANOS_PER_MICROS, monotonic_time_nanos, wall_time_nanos};
 use ax_sync::RawSpinRwLock;
 use smoltcp::{
-    iface::{Interface, PollResult, SocketSet},
+    iface::{Interface, PollIngressSingleResult, PollResult, SocketSet},
     phy::ChecksumCapabilities,
     time::{Duration as SmolDuration, Instant},
     wire::{
@@ -226,10 +226,15 @@ impl NetControl {
             Some(addr) => {
                 let state = self.state.read();
                 let bound_if = state.interfaces.iter().find_map(|interface| {
-                    (interface
+                    interface
                         .ipv4
-                        .is_some_and(|ipv4| IpAddress::Ipv4(ipv4.address()) == addr))
-                    .then_some(interface.id)
+                        .is_some_and(|ipv4| {
+                            IpAddress::Ipv4(ipv4.address()) == addr
+                                || (interface.kind == InterfaceKind::Loopback
+                                    && interface.flags.contains(InterfaceFlags::UP)
+                                    && IpCidr::Ipv4(ipv4).contains_addr(&addr))
+                        })
+                        .then_some(interface.id)
                 });
                 bound_if
                     .map(|interface_id| DeviceBinding {
@@ -1042,8 +1047,7 @@ impl Service {
         dhcp_server_replies.clear();
         self.dhcp_events = dhcp_events;
         self.dhcp_server_replies = dhcp_server_replies;
-        let socket_state_changed =
-            self.iface.poll(timestamp, &mut self.router, sockets) == PollResult::SocketStateChanged;
+        let socket_state_changed = self.poll_protocol(timestamp, sockets);
         let dhcp_poll_next = self.poll_dhcp(timestamp);
 
         // Reap orphaned TCP sockets using the SocketSet already held by poll_until_idle().
@@ -1054,6 +1058,40 @@ impl Service {
             || dhcp_server_sent
             || socket_state_changed
             || router_rx_pending
+    }
+
+    fn poll_protocol(&mut self, timestamp: Instant, sockets: &mut SocketSet) -> bool {
+        self.iface.poll_maintenance(timestamp);
+        let mut changed = false;
+        loop {
+            match self.poll_ingress(timestamp, sockets) {
+                PollIngressSingleResult::None => break,
+                PollIngressSingleResult::PacketProcessed => {}
+                PollIngressSingleResult::SocketStateChanged => changed = true,
+            }
+        }
+        while self.iface.poll_egress(timestamp, &mut self.router, sockets)
+            == PollResult::SocketStateChanged
+        {
+            changed = true;
+        }
+        changed
+    }
+
+    fn poll_ingress(
+        &mut self,
+        timestamp: Instant,
+        sockets: &mut SocketSet,
+    ) -> PollIngressSingleResult {
+        // Only a packet already routed to loopback may use a local-prefix alias.
+        // The protocol owner consumes exactly this next packet synchronously;
+        // restore strict matching before returning or processing any egress.
+        self.iface.set_any_ip(self.router.next_rx_is_loopback());
+        let result = self
+            .iface
+            .poll_ingress_single(timestamp, &mut self.router, sockets);
+        self.iface.set_any_ip(false);
+        result
     }
 
     pub fn next_poll_at(&mut self, sockets: &SocketSet) -> Option<Instant> {
@@ -1387,6 +1425,70 @@ mod tests {
         let lo = Ipv4Cidr::new(Ipv4Address::new(127, 0, 0, 1), 8);
         let eth0 = Ipv4Cidr::new(Ipv4Address::new(10, 0, 2, 15), 24);
         let eth1 = Ipv4Cidr::new(Ipv4Address::new(10, 0, 3, 15), 24);
+        for (id, kind, address) in [
+            (InterfaceId::LOOPBACK, InterfaceKind::Loopback, lo),
+            (InterfaceId::new(2), InterfaceKind::Ethernet, eth0),
+            (InterfaceId::new(3), InterfaceKind::Ethernet, eth1),
+        ] {
+            service.control.add_interface(NetInterface {
+                id,
+                name: format!("if{}", id.get()),
+                kind,
+                mac: None,
+                ipv4: Some(address),
+                gateway: None,
+                mtu: STANDARD_MTU,
+                metric: 0,
+                flags: InterfaceFlags::UP,
+            });
+        }
+        let endpoint = |address| IpListenEndpoint {
+            addr: Some(IpAddress::Ipv4(address)),
+            port: 12345,
+        };
+        let alias = endpoint(Ipv4Address::new(127, 0, 0, 53));
+        assert_eq!(
+            service.control.local_binding_for(&alias).unwrap().bound_if,
+            Some(InterfaceId::LOOPBACK)
+        );
+        assert_eq!(
+            service
+                .control
+                .local_binding_for(&endpoint(eth0.address()))
+                .unwrap()
+                .bound_if,
+            Some(InterfaceId::new(2))
+        );
+        assert!(
+            service
+                .control
+                .local_binding_for(&endpoint(Ipv4Address::new(10, 0, 2, 99)))
+                .is_err()
+        );
+        assert!(
+            service
+                .control
+                .local_binding_for(&endpoint(Ipv4Address::new(128, 0, 0, 53)))
+                .is_err()
+        );
+        {
+            let mut state = service.control.state.write();
+            state.interfaces[0].ipv4 = Some(Ipv4Cidr::new(lo.address(), 32));
+        }
+        assert!(service.control.local_binding_for(&alias).is_err());
+        {
+            let mut state = service.control.state.write();
+            state.interfaces[0].ipv4 = Some(lo);
+            state.interfaces[0].flags.remove(InterfaceFlags::UP);
+        }
+        assert!(service.control.local_binding_for(&alias).is_err());
+        // The exact host address remains local even while its interface is down.
+        assert!(
+            service
+                .control
+                .local_binding_for(&endpoint(lo.address()))
+                .is_ok()
+        );
 
         service.iface.update_ip_addrs(|ip_addrs| {
             ip_addrs.push(lo.into()).unwrap();
