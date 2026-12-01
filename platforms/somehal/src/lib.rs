@@ -12,6 +12,9 @@ extern crate log;
 #[cfg(test)]
 extern crate std;
 
+#[cfg(test)]
+extern crate ax_runtime as _;
+
 mod boot_console;
 #[cfg(not(target_arch = "x86_64"))]
 pub mod boot_timer;
