@@ -9,6 +9,7 @@ use axfs_ng_vfs::{
     NodePermission, VfsError, VfsResult,
     tree::{RwFile, SimpleFileOperation},
 };
+use linux_raw_sys::net::net_device_flags as LinuxInterfaceFlags;
 
 use super::uevent::UeventFile;
 use crate::pseudofs::{
@@ -171,12 +172,21 @@ fn administrative_flags(flags: InterfaceFlags) -> u32 {
     // this field omits the derived RUNNING and LOWER_UP bits.
     let mut result = 0;
     for (flag, linux_flag) in [
-        (InterfaceFlags::UP, libc::IFF_UP),
-        (InterfaceFlags::BROADCAST, libc::IFF_BROADCAST),
-        (InterfaceFlags::LOOPBACK, libc::IFF_LOOPBACK),
-        (InterfaceFlags::POINTOPOINT, libc::IFF_POINTOPOINT),
-        (InterfaceFlags::NOARP, libc::IFF_NOARP),
-        (InterfaceFlags::MULTICAST, libc::IFF_MULTICAST),
+        (InterfaceFlags::UP, LinuxInterfaceFlags::IFF_UP),
+        (
+            InterfaceFlags::BROADCAST,
+            LinuxInterfaceFlags::IFF_BROADCAST,
+        ),
+        (InterfaceFlags::LOOPBACK, LinuxInterfaceFlags::IFF_LOOPBACK),
+        (
+            InterfaceFlags::POINTOPOINT,
+            LinuxInterfaceFlags::IFF_POINTOPOINT,
+        ),
+        (InterfaceFlags::NOARP, LinuxInterfaceFlags::IFF_NOARP),
+        (
+            InterfaceFlags::MULTICAST,
+            LinuxInterfaceFlags::IFF_MULTICAST,
+        ),
     ] {
         if flags.contains(flag) {
             result |= linux_flag as u32;
