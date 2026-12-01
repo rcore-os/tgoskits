@@ -369,6 +369,20 @@ jobs:
             if ! git rev-parse --verify "${since_ref}^{commit}" >/dev/null 2>&1; then
               git fetch --no-tags --depth=1 origin "$since_ref" >/dev/null 2>&1 || true
             fi
+            # Having both commit objects does not provide the ancestry needed
+            # by the planner's three-dot diff in a shallow checkout.
+            if ! git merge-base HEAD "$since_ref" >/dev/null 2>&1; then
+              fetch_args=(--no-tags)
+              if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
+                fetch_args+=(--unshallow)
+              fi
+              if ! git fetch "${fetch_args[@]}" origin "$HEAD_SHA" "$since_ref" \
+                >/dev/null 2>&1 \
+                || ! git merge-base HEAD "$since_ref" >/dev/null 2>&1; then
+                echo "::warning::Cannot resolve the PR merge base; using the full CI plan"
+                since_ref=""
+              fi
+            fi
           elif [ "$topic_push" = "true" ]; then
             # With no current PR base, include the complete topic branch.
             # HEAD~1 and the previous push can both omit unvalidated commits.
