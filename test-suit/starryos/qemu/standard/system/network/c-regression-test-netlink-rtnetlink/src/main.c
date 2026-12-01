@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <sched.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <sys/socket.h>
@@ -182,6 +183,67 @@ static void check_getroute_dump(int fd) {
     CHECK(saw_done, "RTM_GETROUTE dump ends with NLMSG_DONE");
 }
 
+static void check_ancillary_copy_fault(int body_fault) {
+    int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+    CHECK(fd >= 0, "open an isolated netlink ancillary receiver");
+    if (fd < 0) return;
+    struct sockaddr_nl_inl address = {.nl_family = AF_NETLINK};
+    CHECK_RET(bind(fd, (struct sockaddr *)&address, sizeof(address)), 0,
+              "bind the ancillary receiver");
+    int enabled = 1;
+    CHECK_RET(setsockopt(fd, SOL_SOCKET, SO_PASSCRED, &enabled, sizeof(enabled)), 0,
+              "enable ancillary credentials for the copy-boundary case");
+    CHECK_RET(setsockopt(fd, SOL_NETLINK, NETLINK_PKTINFO, &enabled, sizeof(enabled)), 0,
+              "enable ancillary packet info for the copy-boundary case");
+    long page_size = sysconf(_SC_PAGESIZE);
+    CHECK(page_size > (long)sizeof(struct cmsghdr), "obtain a usable page size");
+    if (page_size <= (long)sizeof(struct cmsghdr)) { close(fd); return; }
+    size_t page = (size_t)page_size;
+    void *mapping = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(mapping != MAP_FAILED, "allocate the ancillary copy boundary");
+    if (mapping == MAP_FAILED) { close(fd); return; }
+    int protected = mprotect((char *)mapping + (body_fault ? page : 0), page, PROT_NONE);
+    CHECK_RET(protected, 0, "protect the ancillary header or body page");
+    if (protected != 0) { munmap(mapping, 2 * page); close(fd); return; }
+    struct {
+        struct nlmsghdr_inl header;
+        struct ifinfomsg_inl link;
+    } request = {0};
+    request.header.nlmsg_len = sizeof(request);
+    request.header.nlmsg_type = RTM_GETLINK;
+    request.header.nlmsg_flags = NLMSG_REQUEST | NLMSG_DUMP;
+    request.header.nlmsg_seq = 0x7300 + (unsigned)body_fault;
+    CHECK_RET(send(fd, &request, sizeof(request), 0), sizeof(request),
+              "request payload for an ancillary copy boundary");
+    unsigned char first[4096], payload[4096], next[4096];
+    struct iovec baseline_iov = {.iov_base = first, .iov_len = sizeof(first)};
+    struct msghdr baseline = {.msg_iov = &baseline_iov, .msg_iovlen = 1};
+    ssize_t expected = syscall(SYS_recvmsg, fd, &baseline, MSG_PEEK | MSG_DONTWAIT);
+    CHECK(expected > 0, "peek at the queued payload before the control copy");
+    struct iovec data = {.iov_base = payload, .iov_len = sizeof(payload)};
+    struct msghdr message = {
+        .msg_iov = &data, .msg_iovlen = 1,
+        .msg_control = (char *)mapping + (body_fault ? page - sizeof(struct cmsghdr) : 0),
+        .msg_controllen = CMSG_SPACE(sizeof(unsigned int)) + CMSG_SPACE(sizeof(struct ucred)),
+    };
+    ssize_t received = syscall(SYS_recvmsg, fd, &message, MSG_DONTWAIT);
+    CHECK(received > 0 && received == expected &&
+          memcmp(payload, first, (size_t)received) == 0,
+          "ancillary copy failure preserves the received payload and byte count");
+    CHECK(message.msg_controllen == 0 && !(message.msg_flags & MSG_CTRUNC),
+          "a control copy fault neither advances control output nor reports capacity truncation");
+    if (received > 0) {
+        ssize_t following = recv(fd, next, sizeof(next), MSG_DONTWAIT);
+        CHECK((following < 0 && errno == EAGAIN) ||
+              (following > 0 && (following != received ||
+               memcmp(next, payload, (size_t)received) != 0)),
+              "a successful non-peek receive consumes the payload exactly once");
+    }
+    CHECK_RET(munmap(mapping, 2 * page), 0, "release the ancillary boundary mapping");
+    close(fd);
+}
+
 static void check_kernel_sender(int fd, uid_t uid, gid_t gid) {
     const int enabled = 1;
     CHECK_RET(setsockopt(fd, SOL_SOCKET, SO_PASSCRED, &enabled, sizeof(enabled)),
@@ -245,6 +307,8 @@ static void check_kernel_sender(int fd, uid_t uid, gid_t gid) {
 
 int main(void) {
     TEST_START("netlink rtnetlink");
+    check_ancillary_copy_fault(0);
+    check_ancillary_copy_fault(1);
 
     int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
     CHECK(fd >= 0, "socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE)");
