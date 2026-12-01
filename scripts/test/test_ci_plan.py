@@ -1857,6 +1857,47 @@ node_version = "latest"
                 )
                 self.assertEqual(ci_plan._is_enabled(check, context), expected)
 
+    def test_change_commands_preserve_full_pushes_and_use_incremental_topic_pushes(self):
+        regular = "prepare-synthetic && run-full && verify-synthetic"
+        incremental = "prepare-synthetic && run-since && verify-synthetic"
+        check = {
+            "id": "synthetic-change-check",
+            "name": "Synthetic change check",
+            "group": "Workspace",
+            "phase": "test",
+            "runs_on": ["ubuntu-latest"],
+            "environment": "host",
+            "command": regular,
+            "pull_request_command": incremental,
+            "source": "synthetic.toml",
+        }
+        for event, git_ref, full, expected in (
+            ("pull_request", "refs/pull/1/merge", False, incremental),
+            ("push", "refs/heads/topic", False, incremental),
+            ("push", "refs/heads/dev", False, regular),
+            ("push", "refs/heads/main", False, regular),
+            ("push", "refs/tags/v1", False, regular),
+            ("push", "", False, regular),
+            ("workflow_dispatch", "refs/heads/topic", False, regular),
+            ("push", "refs/heads/topic", True, regular),
+        ):
+            with self.subTest(event=event, git_ref=git_ref, full=full):
+                context = ci_plan.PlanContext(
+                    repository="example/project",
+                    repository_owner="example",
+                    event_name=event,
+                    git_ref=git_ref,
+                    impact=ci_plan.CiImpact(
+                        full=full,
+                        reason="synthetic source change",
+                        changed_paths=("components/synthetic/src/lib.rs",),
+                    ),
+                )
+                row = ci_plan._normalize_check(check, context)
+                self.assertEqual(row["command"], expected)
+                self.assertEqual(row["command"].count("prepare-synthetic"), 1)
+                self.assertEqual(row["command"].count("verify-synthetic"), 1)
+
     def test_suite_selection_uses_the_complete_pull_request_override(self) -> None:
         suite_command = "cargo xtask example test board --test-case synthetic-case"
         override = f"build-synthetic-guest --config synthetic-guest-build.toml && {suite_command}"
