@@ -1,24 +1,33 @@
-# Starry node-lang App — Node.js 22 language + stdlib carpet suite
+# Starry node-lang App — Node.js 24 language + stdlib carpet suite
 
-This app runs an industrial, carpet-coverage **Node.js 22 (V8)** language + core
+This app runs an industrial, carpet-coverage **Node.js 24 (V8)** language + core
 API test suite inside StarryOS QEMU, across `x86_64 / aarch64 / riscv64 /
 loongarch64`. It validates the *language/runtime layer* (V8, the ES2023+ language
 surface and the `node:*` core modules). The `node` CLI option surface is
 separately validated as host-side auxiliary evidence. This app does NOT cover
 third-party npm packages or native addons (vite/astro/npm/… are separate cases).
 
-## Node.js 22
+## Node.js 24
 
-Node v22 (LTS) is musl-native in Alpine **v3.22 main** (no gcompat). `prebuild.sh`
-provisions it portably (mirrors the merged `python-lang` app): it extracts the
-base rootfs to a staging tree, `apk add nodejs icu-data-full` from Alpine v3.22
-into it via `qemu-<arch>-static` (so it works for every target arch on an x86
-build host), enforces a hard ≥22 version gate, then copies the `node` binary, its
+Node v24 (LTS) is musl-native in Alpine **v3.23 main** (no gcompat), and 24 is the
+floor for newer AI coding harnesses — DSH requires Node ≥ 24.9 (24.22.3+ in
+current releases), and ZCode runs on top of DSH.
+Alpine v3.23 ships **nodejs 24.22.3-r0**, so `prebuild.sh` provisions it portably
+(mirrors the merged `python-lang` app): it extracts the base rootfs to a staging
+tree, `apk add nodejs icu-data-full` from Alpine v3.23 into it via
+`qemu-<arch>-static` (so it works for every target arch on an x86 build host),
+enforces a hard version gate matching the selected major (24 by default), then
+copies the `node` binary, its
 shared-library closure (icu-libs/libssl3/libcrypto3/libstdc++/c-ares/brotli/
 simdjson/…), and the ICU data table into the app overlay alongside the two carpet
 sources under `/usr/bin`. If the build host has no network, the prebuild falls
 back to a documented pre-fetched apk cache (`download/nodejs-apks/<arch>/`,
 overridable via `NODE_APK_CACHE`) and installs the same closure offline.
+
+Set `NODE_LANG_NODE_MAJOR=22` to provision the previous Node 22 closure (Alpine
+v3.22) and run the very same carpet against it — useful for cross-major
+compatibility evidence: the same carpet is expected to stay green on both Node 22
+and Node 24. The default remains Node 24.
 
 > **`icu-data-full` is required.** Alpine's `icu-libs` ships only a data-less stub
 > `libicudata`; the real 31.8 MB `icudt76l.dat` is in the separate
@@ -31,12 +40,12 @@ overridable via `NODE_APK_CACHE`) and installs the same closure offline.
 
 ```text
 apps/starry/node-lang/
-  prebuild.sh                  # install Node 22 + ICU data + stage carpets (overlay)
+  prebuild.sh                  # install Node 24 + ICU data + stage carpets (overlay)
   build-<target>.toml          # StarryOS build config (4 targets)
   qemu-<arch>.toml             # QEMU run config (4 arches)
   node/
     run_node_carpet.sh         # on-target gate: runs node-carpet.js, prints TEST PASSED iff it printed NODE_CARPET_OK
-    node-carpet.js             # language + stdlib carpet (the on-target gate; 367 checks on node v22.22.2 — a few are version-gated for newer majors; prints NODE_CARPET_OK)
+    node-carpet.js             # language + stdlib carpet (the on-target gate; 367 checks on node v24.22.3 — a few are version-gated for newer majors; prints NODE_CARPET_OK)
     node-cli-carpet.sh         # 184-check `node` CLI option-surface carpet — host-validated auxiliary, staged for inspection (NOT part of the on-target gate)
 ```
 
@@ -49,7 +58,8 @@ both logged. It prints `NODE_CARPET_OK` on its final line iff zero failures.
 
 `node-cli-carpet.sh` exercises **every** documented `node` CLI option and
 `NODE_*` env var (`node --help` / cli.html), each with an observable assertion or
-an explicit, reasoned skip; v22-only flags are gated. It is **host-validated** and
+an explicit, reasoned skip; version-specific flags are gated against the running
+major. It is **host-validated** and
 staged into the rootfs for inspection, but is NOT part of the StarryOS on-target
 gate: a few options (e.g. `--watch`) drive fork/exec of a child node + fs-watch
 (inotify), which are known StarryOS process-model gaps, so its full surface is
@@ -79,8 +89,10 @@ Success criterion: `run_node_carpet.sh` prints `TEST PASSED` on its final line i
 > and the carpet is green under qemu-user; whether V8 initializes under the
 > StarryOS kernel mmap path is verified by the on-target run.
 
-> x86_64 requires OVMF/UEFI for StarryOS boot; the local app-qemu path
-> (`-kernel`, no PVH note) cannot boot it. The current CI matrix skips
-> `apps/starry/*` QEMU jobs by path filter (same as merged python-lang #1257),
-> so x86_64 on-target evidence is not covered by CI. aarch64/riscv64/loongarch64
-> boot locally via qemu-system-<arch>.
+> x86_64 and loongarch64 boot through UEFI (the app runner fetches the OVMF
+> firmware automatically); riscv64/aarch64 use the direct `-kernel` path.
+> LoongArch64's UEFI path needs a QEMU with LoongArch pflash support (QEMU >= 9;
+> the repo's CI uses 11.1.1) — QEMU 8.2.2's `virt` machine rejects the pflash
+> drives. The current CI matrix skips `apps/starry/*` QEMU jobs by path filter
+> (same as merged python-lang #1257), so x86_64 on-target evidence is not covered
+> by CI.

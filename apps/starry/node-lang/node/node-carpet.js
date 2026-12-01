@@ -5,7 +5,7 @@
  *
  * Doc-grounded against https://nodejs.org/api/ (full module index) and the ES2023+ language
  * surface. Every assertion is observable; every version-gated feature is guarded against the
- * running Node major (host golden = v20; target = v22). Pass/skip are both logged.
+ * running Node major (host golden = v20; target = v24). Pass/skip are both logged.
  *
  * OK token printed at the very end iff zero failures: NODE_CARPET_OK
  *
@@ -13,7 +13,7 @@
  * Memory: pure JS, no heavy runtime; works under tight heaps.
  *
  * Run:  node node-carpet.js
- *       node --experimental-sqlite node-carpet.js   (to also exercise node:sqlite on v22)
+ *       node --experimental-sqlite node-carpet.js   (to also exercise node:sqlite on v22/v24)
  */
 
 const os = require('node:os');
