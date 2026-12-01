@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.10)
+project(test-zombie-cgroup C)
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Os -static -Wall -Wextra")
+add_executable(test-zombie-cgroup src/main.c)
+install(TARGETS test-zombie-cgroup RUNTIME DESTINATION usr/bin/starry-test-suit)
