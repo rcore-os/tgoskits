@@ -98,7 +98,11 @@ impl FileBackend {
         mut dst: impl Write + IoBufMut,
         mut offset: u64,
     ) -> VfsResult<usize> {
-        let packet = io.flags().contains(NodeFlags::PACKET);
+        // Record-bearing reads preserve a device boundary; STREAM alone also
+        // covers byte devices such as /dev/zero that fill the requested buffer.
+        let read_once = io
+            .flags()
+            .intersects(NodeFlags::PACKET | NodeFlags::READ_ONCE);
         let mut total = 0;
         while !dst.is_full() {
             let read = match dst
@@ -121,7 +125,7 @@ impl FileBackend {
                 break;
             }
             total += read;
-            if packet {
+            if read_once {
                 break;
             }
         }
