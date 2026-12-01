@@ -1,10 +1,10 @@
 //! Sysfs projection of the registered block devices and their partitions.
 
 use alloc::{format, string::String, sync::Arc};
-use core::fmt::Write;
 
 use ax_fs_ng::root::{BlockDeviceNode, block_device_nodes};
 
+use super::uevent::UeventFile;
 use crate::pseudofs::{DirMaker, DirSchema, SimpleDir, SimpleFile, SimpleFs, SimpleSymlink};
 
 pub(super) struct BlockTree {
@@ -26,7 +26,7 @@ impl BlockTree {
         let mut devices = DirSchema::new();
         for disk in nodes.iter().filter(|node| node.partition.is_none()) {
             let name = device_name(disk);
-            let mut disk_dir = attributes(fs, disk, "../../../..");
+            let mut disk_dir = attributes(fs, disk, name, "../../../..");
             add_device_links(fs, &mut class, &mut devnum, disk, name);
             whole_disks.add(name, link(fs, format!("../devices/virtual/block/{name}")));
             for node in nodes.iter().filter(|node| {
@@ -35,18 +35,13 @@ impl BlockTree {
                     .is_some_and(|part| part.disk == disk.device)
             }) {
                 let part_name = device_name(node);
-                add_device_links(
-                    fs,
-                    &mut class,
-                    &mut devnum,
-                    node,
-                    &format!("{name}/{part_name}"),
-                );
+                let path = format!("{name}/{part_name}");
+                add_device_links(fs, &mut class, &mut devnum, node, &path);
                 disk_dir.add(
                     part_name,
                     SimpleDir::new_maker(
                         fs.clone(),
-                        Arc::new(attributes(fs, node, "../../../../..")),
+                        Arc::new(attributes(fs, node, &path, "../../../../..")),
                     ),
                 );
             }
@@ -89,7 +84,12 @@ fn text(fs: &Arc<SimpleFs>, value: String) -> Arc<SimpleFile> {
     SimpleFile::new_regular(fs.clone(), move || Ok(value.clone()))
 }
 
-fn attributes(fs: &Arc<SimpleFs>, node: &BlockDeviceNode, sysfs_root: &str) -> DirSchema {
+fn attributes(
+    fs: &Arc<SimpleFs>,
+    node: &BlockDeviceNode,
+    device_path: &str,
+    sysfs_root: &str,
+) -> DirSchema {
     let mut dir = DirSchema::new();
     let info = node.handle.device_info();
     // The sysfs block ABI uses 512-byte sectors for both size and start.
@@ -109,12 +109,12 @@ fn attributes(fs: &Arc<SimpleFs>, node: &BlockDeviceNode, sysfs_root: &str) -> D
     } else {
         "disk"
     };
-    let mut uevent = format!(
-        "MAJOR={}\nMINOR={}\nDEVNAME={}\nDEVTYPE={devtype}\n",
-        node.device.major(),
-        node.device.minor(),
-        device_name(node)
-    );
+    let mut uevent = alloc::vec![
+        format!("MAJOR={}", node.device.major()),
+        format!("MINOR={}", node.device.minor()),
+        format!("DEVNAME={}", device_name(node)),
+        format!("DEVTYPE={devtype}"),
+    ];
     if let Some(part) = &node.partition {
         dir.add("partition", text(fs, format!("{}\n", part.number)));
         dir.add(
@@ -124,14 +124,22 @@ fn attributes(fs: &Arc<SimpleFs>, node: &BlockDeviceNode, sysfs_root: &str) -> D
                 format!("{}\n", node.region.start_lba * sectors_per_block),
             ),
         );
-        writeln!(uevent, "PARTN={}", part.number).expect("writing to a string");
+        uevent.push(format!("PARTN={}", part.number));
         if let Some(name) = &part.name {
-            writeln!(uevent, "PARTNAME={name}").expect("writing to a string");
+            uevent.push(format!("PARTNAME={name}"));
         }
         if let Some(uuid) = &part.uuid {
-            writeln!(uevent, "PARTUUID={uuid}").expect("writing to a string");
+            uevent.push(format!("PARTUUID={uuid}"));
         }
     }
-    dir.add("uevent", text(fs, uevent));
+    dir.add(
+        "uevent",
+        UeventFile::new_node(
+            fs.clone(),
+            format!("/devices/virtual/block/{device_path}"),
+            "block",
+            uevent,
+        ),
+    );
     dir
 }

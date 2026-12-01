@@ -204,6 +204,12 @@ int main(int argc, char **argv)
           "card0/uevent 应含 MAJOR=226");
     CHECK(strstr(buf, "DEVNAME=") != NULL,
           "card0/uevent 应含 DEVNAME=");
+    CHECK(strstr(buf, "DEVTYPE=drm_minor\n") != NULL,
+          "card0 reports the DRM minor device type");
+    CHECK_RET(read_file("/sys/class/drm/renderD128/uevent", buf, sizeof(buf)), 0,
+              "renderD128/uevent is readable");
+    CHECK(strstr(buf, "DEVTYPE=drm_minor\n") != NULL,
+          "renderD128 reports the DRM minor device type");
 
     /* /sys/dev/char/<maj>:<min> 必须存在且解析到设备目录 -- libinput
      * 的 evdev_device_have_same_syspath 把 fstat().st_rdev 反查靠它 */
