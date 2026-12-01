@@ -17,7 +17,19 @@ pub enum ConsoleDeviceIdError {
 }
 
 pub fn device_id() -> Result<DeviceId, ConsoleDeviceIdError> {
-    match device_id_from_bootargs(someboot::cmdline()) {
+    device_id_with_serial_index(device_id_from_serial_index)
+}
+
+/// Resolves serial console names through the caller's assigned runtime numbers.
+pub fn device_id_with_serial_index(
+    serial_device_id: impl Fn(usize) -> Option<DeviceId>,
+) -> Result<DeviceId, ConsoleDeviceIdError> {
+    match device_id_from_bootargs_with(
+        someboot::cmdline(),
+        serial_device_id,
+        device_id_from_rockchip_fiq_index,
+        rdrive::acpi_resource_address_to_device_id,
+    ) {
         Ok(device_id) => Ok(device_id),
         Err(ConsoleDeviceIdError::NotSpecified) => device_id_from_acpi_spcr()
             .or_else(device_id_from_fdt_stdout)
@@ -28,6 +40,7 @@ pub fn device_id() -> Result<DeviceId, ConsoleDeviceIdError> {
     }
 }
 
+#[cfg(test)]
 fn device_id_from_bootargs(cmdline: Option<&str>) -> Result<DeviceId, ConsoleDeviceIdError> {
     device_id_from_bootargs_with(
         cmdline,
@@ -54,10 +67,7 @@ fn device_id_from_bootargs_with(
                 last_hardware_device = Some(serial_device_id(index));
             }
             ConsoleSpec::Serial8250(index) => {
-                last_hardware_device =
-                    Some(serial_device_id(index).or_else(|| {
-                        legacy_pc_serial_address(index).and_then(&acpi_address_device_id)
-                    }));
+                last_hardware_device = Some(serial_device_id(index));
             }
             ConsoleSpec::RockchipFiq(index) => {
                 last_hardware_device = Some(rockchip_fiq_device_id(index));
@@ -103,15 +113,6 @@ fn parse_console_spec(spec: &str) -> Option<ConsoleSpec> {
         .map(ConsoleSpec::Serial8250)
         .or_else(|| parse_number_suffix(name, "ttyAMA").map(ConsoleSpec::HardwareSerial))
         .or_else(|| parse_number_suffix(name, "ttyFIQ").map(ConsoleSpec::RockchipFiq))
-}
-
-fn legacy_pc_serial_address(index: usize) -> Option<AcpiResourceAddress> {
-    if !cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
-        return None;
-    }
-    // The x86 8250 driver's legacy ttyS slots have fixed ISA I/O addresses.
-    const PORTS: [u64; 4] = [0x3f8, 0x2f8, 0x3e8, 0x2e8];
-    PORTS.get(index).copied().map(AcpiResourceAddress::io)
 }
 
 fn parse_acpi_serial_address(spec: &str) -> Option<AcpiResourceAddress> {

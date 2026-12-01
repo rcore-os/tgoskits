@@ -7995,6 +7995,7 @@ dependencies = [
  "ax-lazyinit",
  "ax-percpu",
  "ax-riscv-plic",
+ "ax-runtime",
  "ax-sync",
  "cpu-local",
  "irq-framework",

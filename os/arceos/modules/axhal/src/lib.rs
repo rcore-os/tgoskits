@@ -71,6 +71,16 @@ pub mod console {
         device_id, fail_runtime_handoff_closed, handle_irq, irq_num, read_bytes,
         rollback_runtime_handoff, set_input_irq_enabled, write_bytes, write_text_bytes,
     };
+    #[cfg(all(axplat_dynamic, not(any(test, feature = "host-test"))))]
+    pub use axplat_dyn::console_device_id_with_serial_index as device_id_with_serial_index;
+
+    /// Static platforms resolve hardware identity without runtime serial numbering.
+    #[cfg(not(all(axplat_dynamic, not(any(test, feature = "host-test")))))]
+    pub fn device_id_with_serial_index(
+        _serial_device_id: impl Fn(usize) -> Option<ConsoleDeviceId>,
+    ) -> ConsoleDeviceIdResult {
+        device_id()
+    }
 }
 
 /// CPU power management.
