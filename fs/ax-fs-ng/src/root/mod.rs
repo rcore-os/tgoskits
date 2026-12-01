@@ -309,7 +309,7 @@ impl AutomaticFilesystems {
     fn includes(self, kind: Option<BlockFilesystemType>) -> bool {
         match self {
             Self::All => true,
-            Self::Only(required) => kind.is_none_or(|kind| kind == required),
+            Self::Only(required) => kind == Some(required),
         }
     }
 }
@@ -1799,6 +1799,16 @@ mod tests {
                 ["additional", "root"]
             );
         });
+    }
+
+    #[test]
+    fn restricted_automatic_root_requires_a_detected_matching_filesystem() {
+        let ext4 = BlockFilesystemType::new("ext4");
+        let restricted = AutomaticFilesystems::Only(ext4);
+
+        assert!(!restricted.includes(None));
+        assert!(!restricted.includes(Some(BlockFilesystemType::new("vfat"))));
+        assert!(restricted.includes(Some(ext4)));
     }
 
     #[test]
