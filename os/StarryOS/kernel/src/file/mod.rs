@@ -1320,7 +1320,7 @@ mod flock_close_tests {
     fn unlocked_close_does_not_inspect_other_descriptor_tables() {
         let filesystem = axfs_backends::memory::ramfs();
         let location = axfs_ng_vfs::Mountpoint::new_root(&filesystem).root_location();
-        let file: Arc<dyn FileLike> = Arc::new(Directory::new(location, 0).expect("open directory fixture"));
+        let file: Arc<dyn FileLike> = Arc::new(Directory::new(location, 0).unwrap());
         let key = file.inode_key().unwrap();
         crate::syscall::release_flock_lock_on_close(key, &file, || {
             panic!("an unlocked close must not inspect unrelated descriptor tables")
