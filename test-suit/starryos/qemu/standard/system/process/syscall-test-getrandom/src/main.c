@@ -5,6 +5,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/random.h>
+#include <sys/sendfile.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
@@ -129,11 +130,33 @@ int main(void)
     /* Linux random_read_iter() waits through wait_for_random_bytes(), which
      * gathers entropy itself, so a blocking read returns even as the first
      * consumer on a platform that boots unseeded. */
-    printf("  CRNG %s before the first blocking read\n",
-           getrandom(a, 1, GRND_NONBLOCK) == 1 ? "ready" : "not ready");
+    ssize_t initial = getrandom(a, 1, GRND_NONBLOCK);
+    int unseeded = initial == -1 && errno == EAGAIN;
+    CHECK(initial == 1 || unseeded, "initial getrandom is ready or returns EAGAIN");
+    printf("  CRNG %s before the first blocking read\n", unseeded ? "not ready" : "ready");
     int rnd = open("/dev/random", O_RDONLY);
     CHECK(rnd >= 0, "open /dev/random for blocking reads");
     if (rnd >= 0) {
+        int transfer[2] = {-1, -1};
+        CHECK_RET(pipe(transfer), 0, "create random transfer pipe");
+        if (transfer[0] >= 0 && transfer[1] >= 0) {
+            if (unseeded) {
+                int nonblock = open("/dev/random", O_RDONLY | O_NONBLOCK);
+                CHECK(nonblock >= 0, "open unseeded random device O_NONBLOCK");
+                if (nonblock >= 0) {
+                    off_t offset = 0;
+                    CHECK_ERR(sendfile(transfer[1], nonblock, &offset, 16), EAGAIN,
+                              "nonblocking offset sendfile preserves EAGAIN before readiness");
+                    close(nonblock);
+                }
+            }
+            off_t offset = 0;
+            CHECK_RET(sendfile(transfer[1], rnd, &offset, 16), 16,
+                      "blocking offset sendfile waits for /dev/random");
+            close(transfer[1]);
+            CHECK_RET(read(transfer[0], a, 16), 16, "read the transferred random bytes");
+            close(transfer[0]);
+        }
         CHECK_RET(read(rnd, a, 16), 16, "a blocking /dev/random read returns the full request");
         CHECK_RET(pread(rnd, a, 16, 0), 16, "pread on /dev/random returns the full request");
         close(rnd);
