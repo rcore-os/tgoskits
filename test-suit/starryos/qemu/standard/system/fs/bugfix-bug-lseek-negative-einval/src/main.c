@@ -1,48 +1,45 @@
-/*
- * bug-lseek-negative-einval: lseek with negative offset from SEEK_SET
- * should fail with EINVAL.
- *
- * Linux behavior: lseek(fd, -1, SEEK_SET) returns -1 with errno=EINVAL.
- * StarryOS bug: Returns -1 but sets errno=EPERM (1) instead of EINVAL (22).
- */
 #define _GNU_SOURCE
 #include <errno.h>
-#include <fcntl.h>
+#include <inttypes.h>
 #include <stdio.h>
-#include <string.h>
+#include <stdlib.h>
 #include <unistd.h>
+
+static int check_lseek(int fd, off_t offset, int expected_errno)
+{
+    errno = 0;
+    off_t pos = lseek(fd, offset, SEEK_SET);
+    int saved_errno = errno;
+    int failed = pos != (off_t)-1 || saved_errno != expected_errno;
+
+    printf("%s: lseek(%d, %jd, SEEK_SET) returned %jd, errno=%d (expected -1, errno=%d)\n",
+           failed ? "FAIL" : "PASS", fd, (intmax_t)offset, (intmax_t)pos,
+           saved_errno, expected_errno);
+    return failed;
+}
 
 int main(void)
 {
-    printf("=== bug-lseek-negative-einval ===\n");
-    printf("Expected: lseek(fd, -1, SEEK_SET) fails with EINVAL\n\n");
-
-    int fd = open("/tmp/lseek_test", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    char path[] = "/tmp/lseek_test-XXXXXX";
+    int fd = mkstemp(path);
     if (fd < 0) {
-        printf("FAIL: cannot create test file: %s\n", strerror(errno));
-        printf("TEST FAILED\n");
+        perror("mkstemp");
+        puts("TEST FAILED");
         return 1;
     }
-    write(fd, "data", 4);
+    if (write(fd, "data", 4) != 4) {
+        puts("FAIL: could not prepare four-byte file\nTEST FAILED");
+        close(fd);
+        unlink(path);
+        return 1;
+    }
 
-    errno = 0;
-    off_t pos = lseek(fd, -1, SEEK_SET);
+    int failures = check_lseek(fd, -1, EINVAL);
+    failures += check_lseek(-1, 0, EBADF);
+    failures += check_lseek(-1, -1, EBADF);
 
     close(fd);
-    unlink("/tmp/lseek_test");
-
-    if (pos == (off_t)-1 && errno == EINVAL) {
-        printf("PASS: lseek returned -1, errno=EINVAL (%d)\n", errno);
-        printf("TEST PASSED\n");
-        return 0;
-    }
-
-    if (pos != (off_t)-1) {
-        printf("FAIL: lseek returned %ld (should have failed)\n", (long)pos);
-    } else {
-        printf("FAIL: lseek returned -1 but errno=%d (%s), expected EINVAL (%d)\n",
-               errno, strerror(errno), EINVAL);
-    }
-    printf("TEST FAILED\n");
-    return 1;
+    unlink(path);
+    puts(failures ? "TEST FAILED" : "TEST PASSED");
+    return failures != 0;
 }
