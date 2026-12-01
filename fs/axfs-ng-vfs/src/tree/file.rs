@@ -6,8 +6,8 @@ use inherit_methods_macro::inherit_methods;
 
 use super::fs::{SimpleFs, SimpleFsNode};
 use crate::{
-    FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType,
-    RawSpinLock, RegularFileOps, SymlinkOps, TypeMap, VfsError, VfsResult,
+    FileNode, FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission,
+    NodeType, RawSpinLock, RegularFileOps, SymlinkOps, TypeMap, VfsError, VfsResult,
 };
 
 /// Operations for a simple file.
@@ -309,11 +309,19 @@ impl RegularFileOps for SimpleFile {
 /// A special file that directly implements file operations without caching content in the kernel.
 /// It is used for files in procfs and debugfs that need to reflect real-time data.
 pub struct SpecialFsFile<T: DirectRwFsFileOps> {
-    node: SimpleFsNode,
+    node: Arc<SimpleFsNode>,
     ops: Arc<T>,
 }
 
 pub trait DirectRwFsFileOps: Send + Sync + 'static {
+    /// Captures state for a new open description, retaining the inode metadata.
+    fn open(&self) -> VfsResult<Option<Self>>
+    where
+        Self: Sized,
+    {
+        Ok(None)
+    }
+
     /// Reads a number of bytes starting from a given offset.
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize>;
     /// Writes a number of bytes starting from a given offset.
@@ -330,7 +338,7 @@ impl<T: DirectRwFsFileOps> SpecialFsFile<T> {
         obj: T,
         perm: NodePermission,
     ) -> Arc<Self> {
-        let node = SimpleFsNode::new(fs, ty, perm);
+        let node = Arc::new(SimpleFsNode::new(fs, ty, perm));
         Arc::new(Self {
             node,
             ops: Arc::new(obj),
@@ -369,6 +377,17 @@ impl<T: DirectRwFsFileOps> NodeOps for SpecialFsFile<T> {
 }
 
 impl<T: DirectRwFsFileOps> RegularFileOps for SpecialFsFile<T> {
+    fn open(&self) -> VfsResult<Option<FileNode>> {
+        self.ops.open().map(|opened| {
+            opened.map(|ops| {
+                FileNode::new(Arc::new(Self {
+                    node: self.node.clone(),
+                    ops: Arc::new(ops),
+                }))
+            })
+        })
+    }
+
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
         self.ops.read_at(buf, offset)
     }

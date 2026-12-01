@@ -51,7 +51,7 @@ impl File {
         // `write()` via the `access(FileFlags::APPEND)` branch). Setting
         // initial position to EOF would break read() on RDONLY|APPEND
         // (read sees EOF immediately) — see bug-open-rdonly-append-promotes-rw.
-        let position = if inner.location().flags().contains(NodeFlags::STREAM) {
+        let position = if inner.flags().contains(NodeFlags::STREAM) {
             None
         } else {
             Some(Mutex::new(0))
@@ -389,6 +389,8 @@ mod tests {
         filesystem: &'static dyn FilesystemOps,
         metadata_updates: Arc<AtomicUsize>,
         read_record_size: Option<usize>,
+        open_sequence: Option<Arc<AtomicUsize>>,
+        open_state: Option<Arc<AtomicUsize>>,
     }
 
     impl MetadataTrackingTestFile {
@@ -397,6 +399,8 @@ mod tests {
                 filesystem,
                 metadata_updates,
                 read_record_size: None,
+                open_sequence: None,
+                open_state: None,
             }
         }
     }
@@ -443,7 +447,7 @@ mod tests {
         }
 
         fn flags(&self) -> NodeFlags {
-            if self.read_record_size.is_some() {
+            if self.read_record_size.is_some() || self.open_state.is_some() {
                 NodeFlags::NON_CACHEABLE
             } else {
                 NodeFlags::empty()
@@ -452,6 +456,17 @@ mod tests {
     }
 
     impl RegularFileOps for MetadataTrackingTestFile {
+        fn open(&self) -> VfsResult<Option<FileNode>> {
+            let Some(sequence) = &self.open_sequence else {
+                return Ok(None);
+            };
+            let mut opened = Self::new(self.filesystem, self.metadata_updates.clone());
+            opened.open_state = Some(Arc::new(AtomicUsize::new(
+                sequence.fetch_add(1, Ordering::Relaxed) + 1,
+            )));
+            Ok(Some(FileNode::new(Arc::new(opened))))
+        }
+
         fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
             if let Some(record_size) = self.read_record_size {
                 let record = offset as usize / record_size;
@@ -467,15 +482,25 @@ mod tests {
             if offset == 0
                 && let Some(byte) = buf.first_mut()
             {
-                *byte = 0;
+                *byte = self
+                    .open_state
+                    .as_ref()
+                    .map_or(0, |state| state.load(Ordering::Relaxed) as u8);
                 Ok(1)
             } else {
                 Ok(0)
             }
         }
 
-        fn write_at(&self, _buf: &[u8], _offset: u64) -> VfsResult<usize> {
-            Err(VfsError::ReadOnlyFilesystem)
+        fn write_at(&self, buf: &[u8], _offset: u64) -> VfsResult<usize> {
+            if let Some(state) = &self.open_state {
+                if let Some(byte) = buf.first() {
+                    state.store(*byte as usize, Ordering::Relaxed);
+                }
+                Ok(buf.len())
+            } else {
+                Err(VfsError::ReadOnlyFilesystem)
+            }
         }
 
         fn append(&self, _buf: &[u8]) -> VfsResult<(usize, u64)> {
@@ -488,7 +513,82 @@ mod tests {
     }
 
     fn test_entry(node: Arc<MetadataTrackingTestFile>) -> DirEntry {
-        DirEntry::new_file(FileNode::new(node), Reference::root())
+        DirEntry::new_file(
+            FileNode::new(node),
+            NodeType::RegularFile,
+            Reference::root(),
+        )
+    }
+
+    #[cfg(feature = "vfs")]
+    #[test]
+    fn direct_opens_bind_io_state_without_replacing_location_identity() {
+        let sequence = Arc::new(AtomicUsize::new(0));
+        let mut factory =
+            MetadataTrackingTestFile::new(&WRITABLE_TEST_FILESYSTEM, Arc::new(AtomicUsize::new(0)));
+        factory.open_sequence = Some(sequence.clone());
+        let filesystem = Filesystem::new(
+            crate::filesystem_domain(),
+            Arc::new(TestFilesystem {
+                name: "per-open-file-test",
+                readonly: false,
+            }),
+        );
+        let location = Location::new(
+            Mountpoint::new_root(&filesystem),
+            test_entry(Arc::new(factory)),
+        );
+        let open = || {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open_loc(location.clone())
+                .unwrap()
+                .into_file()
+                .unwrap()
+        };
+        let first = open();
+        let second = open();
+        assert_eq!(sequence.load(Ordering::Relaxed), 2);
+        assert!(Arc::ptr_eq(
+            first.location().entry().as_file().unwrap().inner(),
+            location.entry().as_file().unwrap().inner()
+        ));
+        assert_eq!(
+            first.location().metadata().unwrap().inode,
+            second.location().metadata().unwrap().inode
+        );
+        first.write_at(&[42][..], 0).unwrap();
+        let shared = first.backend().unwrap().clone();
+        let mut byte = [0];
+        shared.read_at(&mut byte[..], 0).unwrap();
+        assert_eq!(byte, [42]);
+        second.read_at(&mut byte[..], 0).unwrap();
+        assert_eq!(byte, [2]);
+        let path = OpenOptions::new()
+            .read(true)
+            .path(true)
+            .open_loc(location)
+            .unwrap()
+            .into_file()
+            .unwrap();
+        assert!(path.is_path());
+        assert_eq!(sequence.load(Ordering::Relaxed), 2);
+        let FileBackend::OpenedRegular { operations, .. } = &shared else {
+            panic!("regular open must retain bound operations");
+        };
+        let opened = operations
+            .inner()
+            .clone()
+            .into_any()
+            .downcast::<MetadataTrackingTestFile>()
+            .unwrap();
+        let state = Arc::downgrade(opened.open_state.as_ref().unwrap());
+        drop(opened);
+        drop(first);
+        assert!(state.upgrade().is_some());
+        drop(shared);
+        assert!(state.upgrade().is_none());
     }
 
     fn reset_drop_metadata_update_attempts() {
