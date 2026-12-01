@@ -229,7 +229,6 @@ struct RootBlk;
 pub(crate) struct PhysicalBlock(pub ax_fs_ng::root::BlockDeviceNode);
 
 impl BlockDeviceDriver for PhysicalBlock {
-    #[cfg(any(feature = "ext4", feature = "fat"))]
     fn mount(
         self: Arc<Self>,
         _source: axfs_ng_vfs::Location,

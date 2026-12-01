@@ -68,9 +68,10 @@ pub trait FilesystemOps: Send + Sync {
         false
     }
 
-    /// Reconfigures a native read-only backend before VFS publishes write access.
-    /// Implementations retain the same filesystem and backing owner. A failure
-    /// must keep write protection; devices without writable authority refuse it.
+    /// Accepts a read-write reconfiguration before VFS publishes its effective state.
+    /// After success, callers must query `is_readonly`: immutable formats may
+    /// accept the request while retaining write protection. Implementations keep
+    /// the same backing owner, and failures preserve the old protection.
     fn remount_read_write(&self) -> VfsResult<()> {
         if self.is_readonly() {
             Err(crate::VfsError::PermissionDenied)

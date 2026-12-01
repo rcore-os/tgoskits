@@ -2,10 +2,25 @@
 
 use alloc::{boxed::Box, collections::BTreeMap, string::String, sync::Arc};
 
+pub use ax_block::VolumeAccess;
 use ax_block::{BlockDevice, BlockResult, VolumePermissions, block::BlockRegion};
 use axfs_ng_vfs::{CacheHost, Filesystem, VfsDomain, VfsError, VfsResult};
 
 use crate::os::sync::Mutex;
+
+/// Access query owned by a retained filesystem image source.
+/// Implementations combine the original grant with current device restrictions,
+/// without performing I/O or invoking a filesystem callback under their lock.
+pub trait BlockSourceAccess: Send + Sync {
+    /// Returns current access, or the source's state error if no longer bound.
+    fn access(&self) -> VfsResult<VolumeAccess>;
+}
+
+impl BlockSourceAccess for VolumeAccess {
+    fn access(&self) -> VfsResult<VolumeAccess> {
+        Ok(*self)
+    }
+}
 
 /// Name under which a block-backed filesystem adapter is registered.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -18,6 +33,75 @@ impl BlockFilesystemType {
 
     pub const fn name(self) -> &'static str {
         self.0
+    }
+}
+
+/// Mount admission together with the retained source's original write authority.
+/// Format-imposed protection never widens the request or changes source authority.
+pub struct BlockFilesystemAccess {
+    access: VolumeAccess,
+    source: SourceAuthority,
+}
+
+enum SourceAuthority {
+    File(Arc<dyn BlockSourceAccess>),
+    Volume(VolumePermissions),
+}
+
+impl BlockFilesystemAccess {
+    /// Resolves admission using the retained file source's current access query.
+    pub fn file(readonly: bool, source: Arc<dyn BlockSourceAccess>) -> VfsResult<Self> {
+        Self::new(readonly, SourceAuthority::File(source))
+    }
+
+    /// Resolves admission from an existing physical lease's permission owner.
+    pub fn volume(readonly: bool, permissions: VolumePermissions) -> VfsResult<Self> {
+        Self::new(readonly, SourceAuthority::Volume(permissions))
+    }
+
+    fn new(readonly: bool, source: SourceAuthority) -> VfsResult<Self> {
+        let access = if readonly {
+            VolumeAccess::ReadOnly
+        } else {
+            VolumeAccess::ReadWrite
+        };
+        let mount = Self { access, source };
+        if access == VolumeAccess::ReadWrite && mount.source_read_only()? {
+            return Err(VfsError::PermissionDenied);
+        }
+        Ok(mount)
+    }
+
+    /// Reports the caller's requested access, before the format is opened.
+    pub fn is_read_only(&self) -> bool {
+        self.access == VolumeAccess::ReadOnly
+    }
+
+    /// Queries source authority independently of filesystem write protection.
+    pub fn source_read_only(&self) -> VfsResult<bool> {
+        let access = match &self.source {
+            SourceAuthority::File(source) => source.access()?,
+            SourceAuthority::Volume(permissions) => permissions.original_access(),
+        };
+        Ok(access == VolumeAccess::ReadOnly)
+    }
+
+    /// Narrows a physical owner without discarding its original authority.
+    pub fn restrict_read_only(&self) -> VfsResult<()> {
+        if let SourceAuthority::Volume(permissions) = &self.source {
+            permissions
+                .restrict_read_only()
+                .map_err(crate::block_error_to_vfs_error)?;
+        }
+        Ok(())
+    }
+
+    /// Transfers physical permission control to a mutable filesystem backend.
+    pub fn into_permissions(self) -> Option<VolumePermissions> {
+        match self.source {
+            SourceAuthority::File(_) => None,
+            SourceAuthority::Volume(permissions) => Some(permissions),
+        }
     }
 }
 
@@ -39,9 +123,8 @@ pub trait BlockFilesystemBackend: Send + Sync {
         domain: &Arc<VfsDomain>,
         device: Box<dyn BlockDevice>,
         region: BlockRegion,
-        readonly: bool,
+        access: BlockFilesystemAccess,
         cache: Arc<dyn CacheHost>,
-        permissions: Option<VolumePermissions>,
     ) -> VfsResult<Filesystem>;
 
     /// Returns the backend's boot-volume growth capability.
