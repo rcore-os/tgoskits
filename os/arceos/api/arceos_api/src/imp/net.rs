@@ -20,8 +20,8 @@ pub struct AxUdpSocketHandle(UdpSocket);
 // TCP socket
 ////////////////////////////////////////////////////////////////////////////////
 
-pub fn ax_tcp_socket() -> AxTcpSocketHandle {
-    AxTcpSocketHandle(TcpSocket::new())
+pub fn ax_tcp_socket() -> ApiResult<AxTcpSocketHandle> {
+    Ok(AxTcpSocketHandle(TcpSocket::new()?))
 }
 
 pub fn ax_tcp_socket_addr(socket: &AxTcpSocketHandle) -> ApiResult<SocketAddr> {
