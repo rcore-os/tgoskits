@@ -401,11 +401,11 @@ impl Pollable for EventFile {
     }
 }
 
-#[cfg(all(test, not(target_os = "none")))]
+#[cfg(all(test, axtest))]
 mod tests {
     use super::*;
 
-    #[test]
+    #[axtest::axtest]
     fn clock_selection_preserves_client_domains_and_packet_boundaries() {
         let times = EventTimes {
             realtime: Duration::from_secs(1_000),
