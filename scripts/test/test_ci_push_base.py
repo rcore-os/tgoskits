@@ -3,12 +3,14 @@
 import copy
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
 
 from scripts.test.ci_push_base import select_base
+from scripts.test import ci_impact
 from scripts.test.test_ci_routing import workflow_step_script
 
 
@@ -68,6 +70,80 @@ class PushBaseTests(unittest.TestCase):
                                     capture_output=True, cwd=Path(__file__).resolve().parents[2])
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual((root / "output").read_text(), "since_ref=" + base + "\n")
+
+    def test_unmatched_topic_push_covers_every_commit_or_keeps_the_full_plan(self):
+        script = workflow_step_script("Resolve incremental base revision")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            upstream, checkout, binaries = [root / name for name in ("upstream", "checkout", "bin")]
+            binaries.mkdir()
+            (binaries / "gh").write_text("#!/bin/sh\nprintf '[[]]\\n'\n")
+            (binaries / "gh").chmod(0o755)
+
+            def git(*args, cwd=upstream):
+                return subprocess.check_output(["git", *args], cwd=cwd, stderr=subprocess.PIPE,
+                                               text=True).strip()
+
+            upstream.mkdir()
+            git("init", "-b", "dev")
+            git("config", "user.email", "ci-test@example.invalid")
+            git("config", "user.name", "CI fixture")
+            for name in ("early", "late"):
+                directory = upstream / "components" / name
+                (directory / "src").mkdir(parents=True)
+                (directory / "Cargo.toml").write_text("[package]\n")
+                (directory / "src/lib.rs").write_text("// baseline\n")
+            git("add", ".")
+            git("commit", "-m", "baseline")
+            base = git("rev-parse", "HEAD")
+            git("switch", "-c", "topic")
+            for name in ("early", "late"):
+                (upstream / "components" / name / "src/lib.rs").write_text("// changed\n")
+                git("commit", "-am", name)
+                if name == "early":
+                    previous_push = git("rev-parse", "HEAD")
+            head = git("rev-parse", "HEAD")
+
+            for default, before in [("dev", "0" * 40), ("dev", previous_push),
+                                    ("unavailable", "0" * 40)]:
+                with self.subTest(default=default, before=before):
+                    if checkout.exists():
+                        shutil.rmtree(checkout)
+                    git("clone", "--depth=2", "--branch=topic", upstream.as_uri(), str(checkout),
+                        cwd=root)
+                    helper = checkout / "scripts/test/ci_push_base.py"
+                    helper.parent.mkdir(parents=True)
+                    shutil.copyfile(Path(__file__).with_name("ci_push_base.py"), helper)
+                    output = root / "output"
+                    output.unlink(missing_ok=True)
+                    env = dict(os.environ, PATH=str(binaries) + os.pathsep + os.environ["PATH"],
+                               EVENT_NAME="push", GIT_REF="refs/heads/topic", HEAD_SHA=head,
+                               DEFAULT_BRANCH=default, GITHUB_REPOSITORY="owner/project",
+                               GITHUB_REPOSITORY_OWNER="owner", PUSH_BEFORE_SHA=before,
+                               PR_BASE_SHA="", SINCE_SHA="", GITHUB_OUTPUT=str(output))
+                    result = subprocess.run(["bash", "-c", script], cwd=checkout, env=env,
+                                            text=True, capture_output=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    since = output.read_text().removeprefix("since_ref=").strip()
+                    if default == "unavailable":
+                        self.assertEqual(since, "")
+                        impact = ci_impact.analyze_pull_request(checkout, since)
+                        self.assertTrue(impact.full, impact.reason)
+                        continue
+                    self.assertEqual(since, base)
+                    paths = ci_impact.changed_paths_since(checkout, since)
+                    names = ["early", "late", *ci_impact.OS_ROOT_PACKAGES.values(), "axtest"]
+                    packages = [{"id": name, "name": name,
+                                 "manifest_path": str(checkout / "components" / name / "Cargo.toml")}
+                                for name in names]
+                    metadata = {"packages": packages, "workspace_members": names,
+                                "resolve": {"nodes": [{"id": name, "deps": []}
+                                                      for name in names]}}
+                    impact = ci_impact.analyze_changed_paths(
+                        checkout, paths, {arch: metadata for arch in ci_impact.ARCH_TARGETS})
+                    self.assertFalse(impact.full, impact.reason)
+                    self.assertEqual(set(impact.changed_packages), {"early", "late"})
+                    self.assertEqual(set(impact.affected_packages), {"early", "late"})
 
 
 if __name__ == "__main__":
