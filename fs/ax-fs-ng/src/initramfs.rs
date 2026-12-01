@@ -11,11 +11,15 @@ use miniz_oxide::{
     DataFormat, MZFlush, MZStatus,
     inflate::stream::{InflateState, inflate},
 };
+use ruzstd::{decoding::StreamingDecoder, io::Read};
 
 use crate::{file::OpenOptions, highlevel::FsContext};
 
 const CPIO_HEADER_LEN: usize = 110;
 const MAX_NAME: usize = 4096;
+const ZSTD_MAGIC: &[u8] = b"\x28\xb5\x2f\xfd";
+// Bound history separately from total unpacked bytes on boot-memory budgets.
+const MAX_ZSTD_WINDOW_SIZE: usize = 32 * 1024 * 1024;
 const MAX_INFLATED_SIZE: usize = 1024 * 1024 * 1024;
 
 #[derive(Debug)]
@@ -111,6 +115,13 @@ fn unpack_stream(
             let (inflated, consumed) = inflate_gzip(&input[position..])?;
             unpack_stream(&inflated, context, report, true)?;
             position += consumed;
+        } else if input[position..].starts_with(ZSTD_MAGIC) {
+            if compressed {
+                return Err(InitramfsError::Corrupt("nested zstd archive"));
+            }
+            let (inflated, consumed) = inflate_zstd(&input[position..])?;
+            unpack_stream(&inflated, context, report, true)?;
+            position += consumed;
         } else {
             return Err(InitramfsError::UnsupportedCompression);
         }
@@ -131,6 +142,7 @@ fn parse_newc<'a>(
         if pos == input.len()
             || input.get(pos) == Some(&0)
             || input[pos..].starts_with(&[0x1f, 0x8b])
+            || input[pos..].starts_with(ZSTD_MAGIC)
         {
             return Ok((pos, entries));
         }
@@ -417,6 +429,75 @@ fn create_entry(
     Ok(location)
 }
 
+/// Validate the advertised window before the decoder allocates its history.
+fn zstd_window_size(input: &[u8]) -> Result<u64, InitramfsError> {
+    let truncated = InitramfsError::Corrupt("truncated zstd frame header");
+    let descriptor = *input.get(ZSTD_MAGIC.len()).ok_or(truncated)?;
+    let field_start = ZSTD_MAGIC.len() + 1;
+    if descriptor & (1 << 5) == 0 {
+        let window = *input
+            .get(field_start)
+            .ok_or(InitramfsError::Corrupt("truncated zstd window descriptor"))?;
+        let base = 1u64 << (10 + (window >> 3));
+        return Ok(base + (base / 8) * u64::from(window & 7));
+    }
+
+    // Single-segment frames use the decoded content size as their window.
+    let dict_len = [0, 1, 2, 4][usize::from(descriptor & 3)];
+    let size_len = [1, 2, 4, 8][usize::from(descriptor >> 6)];
+    let size_offset = field_start + dict_len;
+    let size = input
+        .get(size_offset..size_offset + size_len)
+        .ok_or(InitramfsError::Corrupt("truncated zstd content size"))?;
+    let mut value = [0; 8];
+    value[..size_len].copy_from_slice(size);
+    Ok(u64::from_le_bytes(value) + if size_len == 2 { 256 } else { 0 })
+}
+
+fn inflate_zstd(input: &[u8]) -> Result<(Vec<u8>, usize), InitramfsError> {
+    if zstd_window_size(input)? > MAX_ZSTD_WINDOW_SIZE as u64 {
+        return Err(InitramfsError::TooLarge);
+    }
+    let mut decoder =
+        StreamingDecoder::new_with_max_window_size(input, MAX_ZSTD_WINDOW_SIZE as u64)
+            .map_err(|_| InitramfsError::Corrupt("invalid zstd frame header"))?;
+    let expected_size = decoder.decoder.content_size();
+    if expected_size > MAX_INFLATED_SIZE as u64 {
+        return Err(InitramfsError::TooLarge);
+    }
+    let mut inflated = Vec::new();
+    let mut chunk = [0; 16 * 1024];
+    loop {
+        let count = decoder
+            .read(&mut chunk)
+            .map_err(|_| InitramfsError::Corrupt("invalid zstd frame body"))?;
+        if count == 0 {
+            break;
+        }
+        if inflated
+            .len()
+            .checked_add(count)
+            .is_none_or(|len| len > MAX_INFLATED_SIZE)
+        {
+            return Err(InitramfsError::TooLarge);
+        }
+        inflated
+            .try_reserve(count)
+            .map_err(|_| VfsError::NoMemory)?;
+        inflated.extend_from_slice(&chunk[..count]);
+    }
+    if expected_size != 0 && expected_size != inflated.len() as u64 {
+        return Err(InitramfsError::Corrupt("zstd content size mismatch"));
+    }
+    if let Some(checksum) = decoder.decoder.get_checksum_from_data()
+        && decoder.decoder.get_calculated_checksum() != Some(checksum)
+    {
+        return Err(InitramfsError::Corrupt("zstd checksum mismatch"));
+    }
+    let consumed = input.len() - decoder.into_inner().len();
+    Ok((inflated, consumed))
+}
+
 fn inflate_gzip(input: &[u8]) -> Result<(Vec<u8>, usize), InitramfsError> {
     if input.len() < 18 || input[..2] != [0x1f, 0x8b] || input[2] != 8 || input[3] & 0xe0 != 0 {
         return Err(InitramfsError::Corrupt("invalid gzip header"));
@@ -631,6 +712,68 @@ mod tests {
             let alias = context.resolve_no_follow("/bin-alias-2").unwrap();
             assert_eq!(alias.metadata().unwrap().node_type, NodeType::Symlink);
             assert_eq!(alias.read_link().unwrap(), "bin");
+        });
+    }
+
+    #[test]
+    fn zstd_frame_between_cpio_archives_preserves_member_boundaries() {
+        with_test_page_provider(true, |_| {
+            let mut cpio = Vec::new();
+            add_entry(&mut cpio, "init", 0o100755, 1, 1, b"hello", false);
+            finish(&mut cpio, false);
+
+            // Single-segment Zstandard frame with a four-byte content size.
+            // Store the small cpio as one final raw block, with no dictionary.
+            let mut compressed = Vec::from([0x28, 0xb5, 0x2f, 0xfd, 0xa0]);
+            compressed.extend_from_slice(&(cpio.len() as u32).to_le_bytes());
+            let block_header = (cpio.len() as u32) << 3 | 1;
+            compressed.extend_from_slice(&block_header.to_le_bytes()[..3]);
+            compressed.extend_from_slice(&cpio);
+            let mut mixed = cpio.clone();
+            mixed.extend_from_slice(&compressed);
+            while !mixed.len().is_multiple_of(4) {
+                mixed.push(0);
+            }
+            mixed.extend_from_slice(&cpio);
+            assert_eq!(
+                unpack(&mixed).unwrap().1,
+                UnpackReport {
+                    archives: 3,
+                    entries: 3
+                }
+            );
+
+            compressed.pop();
+            assert!(matches!(
+                unpack(&compressed),
+                Err(InitramfsError::Corrupt(_))
+            ));
+            // A raw block may not exceed its frame's 1 KiB history window.
+            // The cpio is otherwise valid, so accepting it would bypass the
+            // decoder's block bound rather than fail in the archive parser.
+            let mut large_cpio = Vec::new();
+            add_entry(
+                &mut large_cpio,
+                "data",
+                0o100644,
+                2,
+                1,
+                &vec![0; 2048],
+                false,
+            );
+            finish(&mut large_cpio, false);
+            let mut oversized_block = Vec::from([0x28, 0xb5, 0x2f, 0xfd, 0, 0]);
+            let block_header = ((large_cpio.len() as u32) << 3) | 1;
+            oversized_block.extend_from_slice(&block_header.to_le_bytes()[..3]);
+            oversized_block.extend_from_slice(&large_cpio);
+            let block_rejected = matches!(
+                unpack(&oversized_block),
+                Err(InitramfsError::Corrupt("invalid zstd frame body"))
+            );
+            let oversized_window = [0x28, 0xb5, 0x2f, 0xfd, 0, 0x80];
+            let window_rejected =
+                matches!(unpack(&oversized_window), Err(InitramfsError::TooLarge));
+            assert_eq!((block_rejected, window_rejected), (true, true));
         });
     }
 
