@@ -19,7 +19,7 @@ const KCMP_TYPES: c_int = 8;
 // Linux uses the same XOR/odd-multiply permutation in kernel/kcmp.c.
 static FILE_ORDER: LazyLock<[usize; 2]> = LazyLock::new(|| {
     let mut bytes = [0u8; size_of::<usize>() * 2];
-    crate::pseudofs::dev::fill_random_bytes(&mut bytes);
+    crate::random::random_stream().fill(&mut bytes);
     let mut first = [0u8; size_of::<usize>()];
     let mut second = first;
     first.copy_from_slice(&bytes[..size_of::<usize>()]);
