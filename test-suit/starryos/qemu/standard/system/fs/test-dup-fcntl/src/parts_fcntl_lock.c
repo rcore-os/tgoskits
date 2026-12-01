@@ -29,7 +29,7 @@ static void query_socket_lock_from_child(const int pair[2], int expect_conflict)
 
 static void check_socket_identity(int fd, ino_t inode)
 {
-    struct stat status;
+    struct stat status = {0};
     CHECK_RET(fstat(fd, &status), 0, "stat a socket descriptor");
     CHECK(status.st_ino == inode && inode != 0, "socket inode identity is stable");
     char path[64], expected[64], target[128];
