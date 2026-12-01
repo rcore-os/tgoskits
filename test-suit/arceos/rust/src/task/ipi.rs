@@ -129,6 +129,11 @@ fn exercise_irq_masked_idle_wake(target_cpu: usize, sender_cpu: usize) {
                 IDLE_REARM_PROGRESS.notify_all();
                 IDLE_REARM_PROGRESS.wait_until(|| IDLE_IPI_ACKNOWLEDGED.load(Ordering::Acquire));
                 ax_cpu::interrupt::disable_irqs();
+                // An ACK between the sample and this mask ends the wait.
+                // Restore only the IRQ mask installed by our own rearm path.
+                if IDLE_IPI_ACKNOWLEDGED.load(Ordering::Acquire) {
+                    ax_cpu::interrupt::enable_irqs();
+                }
             }
         }
 
