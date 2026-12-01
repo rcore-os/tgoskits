@@ -428,8 +428,12 @@ static void test_namespace_and_mount_lifetime(int restore_nsfd)
     printf("PASS: final close and unmount release cgroup root\n");
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    int mount_view_only = argc == 2 && strcmp(argv[1], "--mount-view") == 0;
+    if (argc != 1 && !mount_view_only) {
+        fail_message("usage: test-cgroup-ns [--mount-view]");
+    }
     mount_cgroup2(GLOBAL_MOUNT);
     ensure_dir(PARENT_GROUP);
     ensure_dir(CHILD_GROUP);
@@ -460,6 +464,11 @@ int main(void)
     test_fork_and_clone(parent_namespace_id);
     test_descendant_view();
     test_mount_view();
+    if (mount_view_only) {
+        close(parent_nsfd);
+        puts("TEST_CGROUP_MOUNT_VIEW_PASSED");
+        return 0;
+    }
     test_setns_preserves_membership(parent_nsfd);
     test_namespace_and_mount_lifetime(parent_nsfd);
 
