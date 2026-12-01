@@ -12,6 +12,7 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "exec_capabilities.h"
 
 #ifndef PR_SET_KEEPCAPS
 #define PR_SET_KEEPCAPS 8
@@ -545,6 +546,10 @@ static int verify_last_root_identity_drop(const char *root_slot)
 
 int main(int argc, char **argv)
 {
+    int ordinary_result = ordinary_exec_probe(argc, argv);
+    if (ordinary_result >= 0) {
+        return ordinary_result;
+    }
     if (argc == 2 && strcmp(argv[1], "--verify-exec-reset") == 0) {
         return prctl_raw(PR_GET_KEEPCAPS, 0) == 0 ? 0 : 1;
     }
@@ -578,6 +583,8 @@ int main(int argc, char **argv)
                          verify_last_root_identity_drop, "2");
     expect_child_success("exec resets the keepcaps flag", verify_exec_reset,
                          argv[0]);
+    expect_child_success("ordinary exec carries only ambient capabilities into P/E",
+                         ordinary_exec_cases, argv[0]);
 
     printf("=== Results: %d passed, %d failed ===\n", passed, failed);
     if (failed == 0) {
