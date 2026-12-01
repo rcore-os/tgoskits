@@ -3,8 +3,8 @@
 //!
 //! Small transactions fill the journal ring several times over. Each time
 //! the ring runs short, a checkpoint writes home blocks and then moves the
-//! durable log tail in the journal superblock. The first test pins how many
-//! times the workload writes that superblock. The second records every write
+//! durable log tail in the journal superblock. The first test bounds how
+//! many times the workload writes that superblock. The second records every write
 //! and cuts power at points around each tail update, then mounts what is
 //! left and reads every file back.
 
@@ -26,11 +26,20 @@ const STEPS: u64 = 3000;
 const RECREATE_EVERY: u64 = 40;
 /// The blocks of each file that the workload rewrites.
 const FILE_BLOCKS: u64 = 4;
-/// The journal superblock writes the workload makes, from mount to its last
-/// sync. The workload fills the ring more than twice. Each due checkpoint
-/// empties it with one tail update, and the next commit records the new
-/// tail. A checkpoint of only the shortfall made 2101 writes here.
-const JOURNAL_SUPERBLOCK_WRITES: usize = 9;
+/// The most journal superblock writes allowed per fill of the journal ring,
+/// from mount to the last sync. Each due checkpoint empties the ring with
+/// one tail update, and the next commit records the new tail, so a fill
+/// costs about two writes besides those of mount: the workload makes 9 over
+/// 3 fills. Eight per fill leaves room for a policy that checkpoints
+/// somewhat earlier and still fails one that checkpoints for nearly every
+/// transaction, as a checkpoint of only the shortfall did with 2101 writes.
+const MAXIMUM_JOURNAL_SUPERBLOCK_WRITES_PER_RING_FILL: usize = 8;
+/// The most cut points the power-cut test mounts. It cuts around every
+/// journal superblock write, so its cuts grow with them: 57 with a checkpoint
+/// of every committed transaction, 8141 with a checkpoint of only the
+/// shortfall, which took about 35 minutes. Past this cap the test stops
+/// before mounting anything.
+const MAXIMUM_CUTS: usize = 200;
 
 /// The journal superblock magic and its two version-2 block types.
 const JOURNAL_MAGIC: [u8; 4] = [0xc0, 0x3b, 0x39, 0x98];
@@ -301,9 +310,12 @@ fn journal_superblock_writes_stay_few_while_the_ring_wraps() {
         journal_writes > 2 * journal_length,
         "the workload must wrap the ring: {journal_writes} writes, ring of {journal_length}"
     );
-    assert_eq!(
-        superblock_writes, JOURNAL_SUPERBLOCK_WRITES,
-        "journal superblock writes over {journal_writes} journal writes"
+    let ring_fills = journal_writes.div_ceil(journal_length);
+    let maximum = MAXIMUM_JOURNAL_SUPERBLOCK_WRITES_PER_RING_FILL * ring_fills;
+    assert!(
+        superblock_writes <= maximum,
+        "{superblock_writes} journal superblock writes over {journal_writes} journal writes \
+         ({ring_fills} ring fills); at most {maximum} allowed"
     );
 }
 
@@ -323,10 +335,10 @@ fn journal_ring(log: &[Write]) -> Range<usize> {
 }
 
 /// The write counts at which the power-cut test stops the device. Around
-/// each journal superblock write, it takes every count from the last log
-/// write before it, the end of the previous commit, to just after it: so
-/// every prefix of each checkpoint, home blocks and tail update. Elsewhere
-/// it takes a sparse sample.
+/// every journal superblock write, those of mount included, it takes every
+/// count from the last log write before it to just after it: for a tail
+/// update, every prefix of its checkpoint, home blocks and the update
+/// itself. Elsewhere it takes a sparse sample.
 fn cut_points(log: &[Write]) -> Vec<usize> {
     const SAMPLE_EVERY: usize = 1009;
     let ring = journal_ring(log);
@@ -349,9 +361,16 @@ fn power_cut_around_journal_tail_updates_keeps_every_synced_file() {
     let states = model_states(&operations);
     let synced = synced_prefixes(&operations);
     let (pristine, log) = recorded_workload(&operations);
+    let cuts = cut_points(&log);
+    assert!(
+        cuts.len() <= MAXIMUM_CUTS,
+        "{} cut points exceed the cap of {MAXIMUM_CUTS}: the workload rewrites the journal \
+         superblock too often, see journal_superblock_writes_stay_few_while_the_ring_wraps",
+        cuts.len()
+    );
     let mut image = pristine;
     let mut landed = 0;
-    for cut in cut_points(&log) {
+    for cut in cuts {
         for write in &log[landed..cut] {
             let start = write.block * BLOCK_SIZE;
             image[start..start + BLOCK_SIZE].copy_from_slice(&write.bytes);
