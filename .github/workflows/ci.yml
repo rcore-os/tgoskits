@@ -336,6 +336,7 @@ jobs:
           SINCE_SHA: ${{ inputs.since_sha || '' }}
           PUSH_BEFORE_SHA: ${{ github.event.before || '' }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
 
@@ -345,10 +346,12 @@ jobs:
           }
 
           topic_pr_base=""
+          topic_push=false
           if [ "$EVENT_NAME" = "push" ] \
             && [[ "$GIT_REF" == refs/heads/* ]] \
             && [ "$GIT_REF" != "refs/heads/dev" ] \
             && [ "$GIT_REF" != "refs/heads/main" ]; then
+            topic_push=true
             if pull_requests="$(gh api --method GET --paginate --slurp \
               "repos/${GITHUB_REPOSITORY}/pulls" \
               -f state=open \
@@ -357,7 +360,7 @@ jobs:
               topic_pr_base="$(printf '%s\n' "$pull_requests" | python3 scripts/test/ci_push_base.py \
                 --repository "$GITHUB_REPOSITORY" --git-ref "$GIT_REF" --head-sha "$HEAD_SHA")"
             else
-              echo "::warning::Cannot resolve the topic pull request base; retaining push revision selection"
+              echo "::warning::Cannot resolve the topic pull request base; using the fork-point fallback"
             fi
           fi
 
@@ -365,6 +368,22 @@ jobs:
             since_ref="${topic_pr_base:-$PR_BASE_SHA}"
             if ! git rev-parse --verify "${since_ref}^{commit}" >/dev/null 2>&1; then
               git fetch --no-tags --depth=1 origin "$since_ref" >/dev/null 2>&1 || true
+            fi
+          elif [ "$topic_push" = "true" ]; then
+            # With no current PR base, include the complete topic branch.
+            # HEAD~1 and the previous push can both omit unvalidated commits.
+            since_ref=""
+            fetch_args=(--no-tags)
+            if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
+              fetch_args+=(--unshallow)
+            fi
+            if [ -n "$DEFAULT_BRANCH" ] && git fetch "${fetch_args[@]}" origin \
+              "$HEAD_SHA" "+refs/heads/${DEFAULT_BRANCH}:refs/remotes/origin/${DEFAULT_BRANCH}" \
+              >/dev/null 2>&1; then
+              since_ref="$(git merge-base HEAD "refs/remotes/origin/${DEFAULT_BRANCH}" 2>/dev/null || true)"
+            fi
+            if [ -z "$since_ref" ]; then
+              echo "::warning::Cannot resolve the topic fork point; using the full CI plan"
             fi
           elif [ "$EVENT_NAME" = "push" ] && ! is_empty_or_zero_sha "$PUSH_BEFORE_SHA"; then
             since_ref="$PUSH_BEFORE_SHA"
