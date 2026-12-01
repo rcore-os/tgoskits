@@ -19,7 +19,6 @@ use super::{
     futex::ThreadWaitState,
     future,
     interruption::{InterruptSnapshot, InterruptState},
-    ops,
     scheduler_identity::SchedulerIdentity,
     user_memory_access::{UserMemoryAccessDepth, UserMemoryAccessGuard},
     wait_on_pollset,
