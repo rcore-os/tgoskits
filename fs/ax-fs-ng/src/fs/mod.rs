@@ -100,7 +100,7 @@ pub(crate) fn new_from_handle_with_kind_readonly(
         mounted.and_then(|(kind, mounted)| mounted.upgrade().map(|fs| (kind, fs)))
     {
         if mounted_kind != kind {
-            return Err(axfs_ng_vfs::VfsError::InvalidInput);
+            return Err(axfs_ng_vfs::VfsError::ResourceBusy);
         }
         // Remount updates this shared superblock state. A construction-time
         // snapshot would accept or reject later mounts using stale policy.
