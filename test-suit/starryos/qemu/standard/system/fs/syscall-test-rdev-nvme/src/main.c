@@ -1,16 +1,7 @@
 /*
- * test-rdev-nvme — root block device node /dev/nvme0n1.
- *
- * starry has no real block backend for the root mount, but tools that resolve
- * the root device by scanning /dev (notably busybox `rdev`, which stats "/",
- * takes its st_dev, then looks for a block node in /dev whose st_rdev matches)
- * need such a node to exist. The kernel exposes /dev/nvme0n1 as a placeholder
- * block device whose rdev equals the root filesystem's st_dev. Real I/O is
- * unsupported (read/write return EIO) so it never masquerades as a working
- * disk.
- *
- * This is the kernel-side regression for busybox_rdev printing
- * `/dev/nvme0n1 /`.
+ * Verify that the NVMe node represents the ext4 root device. Tools such as
+ * busybox rdev find it by comparing the mount's st_dev with the device node's
+ * st_rdev. The same node also permits read-only access to its on-disk data.
  */
 
 #include "test_framework.h"
@@ -84,6 +75,49 @@ static void check_geometry(const char *path)
     close(fd);
 }
 
+/* The x86 QEMU profile provides a 1 MiB zero disk whose LBA 8 always fails.
+ * Start 17 bytes before that page boundary so the first successful transfer
+ * remains distinguishable from a later media error, including through the cache. */
+static void check_read_failure_prefix(const char *path)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    CHECK(fd >= 0, "open physical disk with a deterministic later read error");
+    if (fd < 0)
+        return;
+    uint64_t size = 0;
+    CHECK(syscall(SYS_ioctl, fd, BLKGETSIZE64, &size) == 0 && size == 1048576,
+          "fault disk capacity matches the declared QEMU fixture");
+    unsigned char buffer[64];
+    memset(buffer, 0xa5, sizeof buffer);
+    ssize_t count = syscall(SYS_pread64, fd, buffer, sizeof buffer, 4096 - 17);
+    CHECK(count == 17, "pread returns the completed prefix before the failed block");
+    int prefix_zero = 1, tail_untouched = 1;
+    for (size_t i = 0; i < sizeof buffer; i++) {
+        if (i < 17 && buffer[i] != 0) prefix_zero = 0;
+        if (i >= 17 && buffer[i] != 0xa5) tail_untouched = 0;
+    }
+    CHECK(prefix_zero && tail_untouched,
+          "pread copies exactly the known zero prefix, preserving the failed suffix");
+    CHECK(syscall(SYS_lseek, fd, 0, SEEK_CUR) == 0,
+          "positioned partial reads preserve the descriptor cursor");
+    errno = 0;
+    CHECK(syscall(SYS_pread64, fd, buffer, sizeof buffer, 4096) == -1 && errno == EIO,
+          "a failure before any progress returns EIO");
+    CHECK(syscall(SYS_lseek, fd, 4096 - 17, SEEK_SET) == 4096 - 17,
+          "seek to the last successful prefix");
+    memset(buffer, 0xa5, sizeof buffer);
+    count = syscall(SYS_read, fd, buffer, sizeof buffer);
+    CHECK(count == 17, "read reports the same completed prefix");
+    CHECK(syscall(SYS_lseek, fd, 0, SEEK_CUR) == 4096,
+          "sequential partial read advances only by the delivered prefix");
+    errno = 0;
+    CHECK(syscall(SYS_read, fd, buffer, sizeof buffer) == -1 && errno == EIO,
+          "the next sequential read reports the media failure");
+    CHECK(syscall(SYS_lseek, fd, 0, SEEK_CUR) == 4096,
+          "a failed sequential read does not advance the cursor");
+    close(fd);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 3 && strcmp(argv[1], "--geometry-only") == 0) {
@@ -92,7 +126,16 @@ int main(int argc, char **argv)
         TEST_DONE();
     }
 
+    if (argc == 3 && strcmp(argv[1], "--fault-only") == 0) {
+        TEST_START("physical block partial read");
+        check_read_failure_prefix(argv[2]);
+        TEST_DONE();
+    }
+
     TEST_START("rdev: /dev/nvme0n1 root block device");
+#ifdef __x86_64__
+    check_read_failure_prefix("/dev/nvme1n1");
+#endif
 
     struct stat root_st, nvme_st;
     CHECK(stat("/", &root_st) == 0, "stat / (root mount)");
@@ -121,16 +164,21 @@ int main(int argc, char **argv)
                   "statx and stat expose the same root device");
         }
 
-        /* RootBlk returns EIO on real I/O — it is a resolver placeholder, not a
-         * working disk; it must not silently succeed for dd/blkid/fsck. */
         int fd = open("/dev/nvme0n1", O_RDONLY);
         CHECK(fd >= 0, "open /dev/nvme0n1 O_RDONLY");
         if (fd >= 0) {
-            char buf[16];
-            errno = 0;
-            ssize_t n = read(fd, buf, sizeof buf);
-            CHECK(n < 0 && errno == EIO,
-                  "read /dev/nvme0n1 returns EIO (placeholder, no fake disk I/O)");
+            unsigned char aligned[512];
+            unsigned char magic[2];
+            // The ext4 superblock begins at 1024; s_magic is at byte 56.
+            ssize_t count = pread(fd, aligned, sizeof(aligned), 1024);
+            CHECK(count == (ssize_t)sizeof(aligned), "read one full root device sector");
+            ssize_t short_count = pread(fd, magic, sizeof(magic), 1024 + 56);
+            CHECK(short_count == (ssize_t)sizeof(magic) && magic[0] == 0x53 && magic[1] == 0xef,
+                  "unaligned read returns ext4 superblock magic");
+            if (count == (ssize_t)sizeof(aligned) && short_count == (ssize_t)sizeof(magic)) {
+                CHECK(magic[0] == aligned[56] && magic[1] == aligned[57],
+                      "aligned and unaligned reads agree");
+            }
             close(fd);
         }
     }
