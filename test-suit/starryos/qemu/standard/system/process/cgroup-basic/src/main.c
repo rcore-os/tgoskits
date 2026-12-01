@@ -328,8 +328,8 @@ static void test_directory_lifecycle(void)
                        "duplicate mkdir child cgroup fails with EEXIST");
 
     expect_mkdir_ok(CGROUP2_PATH "/a/b", "mkdir nested child cgroup succeeds");
-    expect_rmdir_errno(CGROUP2_PATH "/a", ENOTEMPTY,
-                       "rmdir cgroup with child fails with ENOTEMPTY");
+    expect_rmdir_errno(CGROUP2_PATH "/a", EBUSY,
+                       "rmdir cgroup with child fails with EBUSY");
     expect_path_exists(CGROUP2_PATH "/a", "parent cgroup remains after failed rmdir");
     expect_path_exists(CGROUP2_PATH "/a/b", "child cgroup remains after failed parent rmdir");
     expect_rmdir_ok(CGROUP2_PATH "/a/b", "rmdir empty nested cgroup succeeds");
