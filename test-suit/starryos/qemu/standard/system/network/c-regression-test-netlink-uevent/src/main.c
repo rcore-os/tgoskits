@@ -34,8 +34,43 @@ struct sockaddr_nl_inl {
     unsigned int   nl_groups;
 };
 
+static void check_protocol_ports(int protocol) {
+    int first = socket(AF_NETLINK, SOCK_RAW, protocol);
+    int second = socket(AF_NETLINK, SOCK_RAW, protocol);
+    int duplicate = socket(AF_NETLINK, SOCK_RAW, protocol);
+    CHECK(first >= 0 && second >= 0 && duplicate >= 0, "open protocol binding peers");
+    if (first >= 0 && second >= 0 && duplicate >= 0) {
+        struct sockaddr_nl_inl address = {.nl_family = AF_NETLINK};
+        CHECK_RET(bind(first, (struct sockaddr *)&address, sizeof(address)), 0,
+                  "automatically bind the first protocol socket");
+        CHECK_RET(bind(second, (struct sockaddr *)&address, sizeof(address)), 0,
+                  "automatically bind the second protocol socket");
+        struct sockaddr_nl_inl peer = {0};
+        socklen_t length = sizeof(address);
+        CHECK_RET(getsockname(first, (struct sockaddr *)&address, &length), 0,
+                  "query first protocol port");
+        length = sizeof(peer);
+        CHECK_RET(getsockname(second, (struct sockaddr *)&peer, &length), 0,
+                  "query second protocol port");
+        CHECK(address.nl_pid && peer.nl_pid && address.nl_pid != peer.nl_pid,
+              "every supported protocol assigns distinct automatic ports");
+        CHECK_ERR(bind(duplicate, (struct sockaddr *)&address, sizeof(address)), EADDRINUSE,
+                  "every supported protocol rejects an occupied explicit port");
+        close(first);
+        first = -1;
+        CHECK_RET(bind(duplicate, (struct sockaddr *)&address, sizeof(address)), 0,
+                  "closing the socket releases its protocol port");
+    }
+    if (first >= 0) close(first);
+    if (second >= 0) close(second);
+    if (duplicate >= 0) close(duplicate);
+}
+
 int main(void) {
     TEST_START("netlink uevent");
+    check_protocol_ports(0);
+    check_protocol_ports(16);
+    check_protocol_ports(NETLINK_KOBJECT_UEVENT);
 
     int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_KOBJECT_UEVENT);
     CHECK(fd >= 0,
