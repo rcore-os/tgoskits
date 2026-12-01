@@ -941,6 +941,49 @@ static void test_tun_mtu_egress(void) {
     close(fd);
 }
 
+
+static void test_open_description_lifetime(void) {
+    int fd = open_tun();
+    if (fd < 0)
+        return;
+    CHECK_RET(tun_setiff(fd, "tstofd0", IFF_TUN | IFF_NO_PI, NULL), 0,
+              "attach the original open description");
+    int duplicate = dup(fd);
+    CHECK(duplicate >= 0, "duplicate the TUN open description");
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    CHECK_RET(ioctl(duplicate, TUNGETIFF, &ifr), 0, "dup shares the attached queue");
+    CHECK(strcmp(ifr.ifr_name, "tstofd0") == 0, "dup preserves the attached interface");
+
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+    int reopened = open(path, O_RDWR | O_NONBLOCK);
+    CHECK(reopened >= 0, "reopen the same device inode through procfs");
+    if (reopened >= 0) {
+        errno = 0;
+        CHECK(ioctl(reopened, TUNGETIFF, &ifr) == -1 && (errno == EBADFD || errno == EBADF),
+              "a new open of the same inode starts unattached");
+        CHECK_RET(tun_setiff(reopened, "tstofd1", IFF_TUN | IFF_NO_PI, NULL), 0,
+                  "the reopened inode owns an independent queue");
+    }
+    close(fd);
+    memset(&ifr, 0, sizeof(ifr));
+    CHECK_RET(ioctl(duplicate, TUNGETIFF, &ifr), 0,
+              "the queue survives while a duplicated description remains");
+    close(duplicate);
+    errno = 0;
+    CHECK(get_mtu("tstofd0") == -1 && errno == ENODEV,
+          "the last duplicate closes only its own interface");
+    if (reopened >= 0) {
+        memset(&ifr, 0, sizeof(ifr));
+        CHECK_RET(ioctl(reopened, TUNGETIFF, &ifr), 0,
+                  "closing the original description preserves the reopened queue");
+        CHECK(strcmp(ifr.ifr_name, "tstofd1") == 0,
+              "the reopened description retains its own interface");
+        close(reopened);
+    }
+}
+
 int main(void) {
     setbuf(stdout, NULL);
     TEST_START("tun-tap-abi");
@@ -951,6 +994,7 @@ int main(void) {
         TEST_DONE();
     }
 
+    test_open_description_lifetime();
     test_attach();
     test_unattached();
     test_names();

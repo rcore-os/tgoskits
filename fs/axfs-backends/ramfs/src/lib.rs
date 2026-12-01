@@ -5,6 +5,8 @@
 
 extern crate alloc;
 
+mod registration;
+
 use alloc::{
     borrow::ToOwned,
     boxed::Box,
@@ -114,6 +116,7 @@ pub type StorageFactory = fn(QuotaCharge, &mut TypeMap) -> Box<dyn FileStorage>;
 /// The supported RAM filesystem configurations.
 pub enum MemoryKind {
     Ramfs,
+    Devtmpfs,
     Tmpfs {
         bytes: Option<u64>,
         inodes: Option<NonZeroU64>,
@@ -173,6 +176,7 @@ impl MemoryFs {
     ) -> (Filesystem, Arc<Self>) {
         let (name, fs_type, size_limit, inode_limit) = match kind {
             MemoryKind::Ramfs => ("ramfs", RAMFS_MAGIC, None, None),
+            MemoryKind::Devtmpfs => ("devtmpfs", TMPFS_MAGIC, None, None),
             MemoryKind::Tmpfs { bytes, inodes } => ("tmpfs", TMPFS_MAGIC, bytes, inodes),
         };
         let handle = Arc::new_cyclic(|this| Self {
