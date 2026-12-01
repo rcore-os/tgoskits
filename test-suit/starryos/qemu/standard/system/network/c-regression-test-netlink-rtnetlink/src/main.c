@@ -313,8 +313,8 @@ int main(void) {
          AF_INET_INL, 255, 0, 1},
         {"prefix dump excludes IPv4 routes", sizeof(struct rtmsg_inl),
          AF_INET_INL, 0, RTM_F_PREFIX, 0},
-        {"cloned dump excludes ordinary routes", sizeof(struct rtmsg_inl),
-         AF_INET_INL, 0, RTM_F_CLONED, 0},
+        {"legacy cloned flag preserves ordinary routes", sizeof(struct rtmsg_inl),
+         AF_INET_INL, 0, RTM_F_CLONED, 1},
     };
     for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {
         check_getroute_dump(fd, &routes[i]);
