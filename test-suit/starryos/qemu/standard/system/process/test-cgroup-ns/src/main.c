@@ -270,16 +270,22 @@ static void test_mount_view(void)
 
     struct stat root;
     struct stat parent;
+    struct stat outside;
     require_true(stat(VIEW_MOUNT "/child", &root) == 0,
                  "namespace-rooted mount exposes descendants");
     require_true(stat(VIEW_MOUNT "/sibling", &root) == -1 && errno == ENOENT,
                  "namespace-rooted mount hides global siblings");
     if (stat(VIEW_MOUNT, &root) != 0 ||
-        stat(VIEW_MOUNT "/..", &parent) != 0) {
+        stat(VIEW_MOUNT "/child/..", &parent) != 0) {
         fail("stat cgroup mount root");
     }
-    require_true(root.st_ino == parent.st_ino,
-                 "dotdot at cgroup namespace root cannot escape");
+    require_true(root.st_dev == parent.st_dev && root.st_ino == parent.st_ino,
+                 "dotdot within cgroup mount returns to its namespace root");
+    if (stat(VIEW_MOUNT "/..", &parent) != 0 || stat("/tmp", &outside) != 0) {
+        fail("stat parent of cgroup mount");
+    }
+    require_true(parent.st_dev == outside.st_dev && parent.st_ino == outside.st_ino,
+                 "dotdot at cgroup mount root reaches its external parent");
 }
 
 static void test_setns_preserves_membership(int parent_nsfd)
