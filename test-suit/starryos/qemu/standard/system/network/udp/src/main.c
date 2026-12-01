@@ -360,9 +360,10 @@ static int receive_with_ttl(int fd, char expected_payload, int expected_ttl,
     }
     int got_ttl = -1;
     int got_tos = -1;
-    for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg;
-         cmsg = CMSG_NXTHDR(&msg, cmsg)) {
-        if (cmsg->cmsg_level != IPPROTO_IP) {
+    for (size_t offset = 0; offset + sizeof(struct cmsghdr) <= msg.msg_controllen;) {
+        struct cmsghdr *cmsg = (struct cmsghdr *)(control.bytes + offset);
+        if (cmsg->cmsg_len < CMSG_LEN(0) || cmsg->cmsg_len > msg.msg_controllen - offset ||
+            cmsg->cmsg_level != IPPROTO_IP) {
             return -1;
         }
         if (cmsg->cmsg_type == IP_TTL && cmsg->cmsg_len == CMSG_LEN(sizeof(int))) {
@@ -372,6 +373,7 @@ static int receive_with_ttl(int fd, char expected_payload, int expected_ttl,
         } else {
             return -1;
         }
+        offset += CMSG_SPACE(cmsg->cmsg_len - CMSG_LEN(0));
     }
     if (got_ttl != expected_ttl || got_tos != expected_tos) {
         printf("UDP TTL metadata: ttl=%d/%d tos=%d/%d\n", got_ttl, expected_ttl,
@@ -425,15 +427,16 @@ static int received_ttl_tracks_datagrams(void)
         receive_with_ttl(rx, 'c', 63, tos, 0, 0) < 0) {
         goto out;
     }
+    destination.sin_port = htons(local_port(other));
+    if (send_with_ttl(tx, &destination, 'e', 17) < 0 ||
+        receive_with_ttl(other, 'e', -1, -1, 0, 0) < 0) {
+        goto out;
+    }
+    destination.sin_port = htons(local_port(rx));
     int zero = 0;
     if (syscall(SYS_setsockopt, rx, IPPROTO_IP, IP_RECVTTL, &zero, sizeof(zero)) < 0 ||
         send_with_ttl(tx, &destination, 'd', 123) < 0 ||
         receive_with_ttl(rx, 'd', -1, tos, 0, 0) < 0) {
-        goto out;
-    }
-    destination.sin_port = htons(local_port(other));
-    if (send_with_ttl(tx, &destination, 'e', 17) < 0 ||
-        receive_with_ttl(other, 'e', -1, -1, 0, 0) < 0) {
         goto out;
     }
     failed = 0;
