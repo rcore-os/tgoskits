@@ -32,6 +32,8 @@ static EXECUTED_HARD_CALLS: AtomicUsize = AtomicUsize::new(0);
 static IDLE_TARGET_MASKED: AtomicBool = AtomicBool::new(false);
 static IDLE_IPI_ARMED: AtomicBool = AtomicBool::new(false);
 static IDLE_IPI_ACKNOWLEDGED: AtomicBool = AtomicBool::new(false);
+static IDLE_REARM_REQUESTED: AtomicBool = AtomicBool::new(false);
+static IDLE_REARM_PROGRESS: WaitQueue = WaitQueue::new();
 static POST_IPI_WAITERS: WaitQueue = WaitQueue::new();
 static POST_IPI_PROGRESS: WaitQueue = WaitQueue::new();
 static POST_IPI_READY_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -93,6 +95,7 @@ fn exercise_irq_masked_idle_wake(target_cpu: usize, sender_cpu: usize) {
     IDLE_TARGET_MASKED.store(false, Ordering::Release);
     IDLE_IPI_ARMED.store(false, Ordering::Release);
     IDLE_IPI_ACKNOWLEDGED.store(false, Ordering::Release);
+    IDLE_REARM_REQUESTED.store(false, Ordering::Release);
 
     let target = thread::spawn(move || {
         pin_current_to_cpu(target_cpu);
@@ -114,7 +117,17 @@ fn exercise_irq_masked_idle_wake(target_cpu: usize, sender_cpu: usize) {
             // interrupt-masked boundary while allowing the emulator to run
             // another vCPU.
             ax_cpu::interrupt::wait_for_irqs_disabled();
+            assert!(
+                ax_cpu::interrupt::irqs_enabled(),
+                "IRQ-masked idle wait must enable IRQ delivery before task-context work"
+            );
             if !IDLE_IPI_ACKNOWLEDGED.load(Ordering::Acquire) {
+                // Place the real ACK between this false sample and our next
+                // IRQ mask. A task wait lets the sender progress even when
+                // the emulator runs only one vCPU at a time.
+                IDLE_REARM_REQUESTED.store(true, Ordering::Release);
+                IDLE_REARM_PROGRESS.notify_all();
+                IDLE_REARM_PROGRESS.wait_until(|| IDLE_IPI_ACKNOWLEDGED.load(Ordering::Acquire));
                 ax_cpu::interrupt::disable_irqs();
             }
         }
@@ -133,6 +146,7 @@ fn exercise_irq_masked_idle_wake(target_cpu: usize, sender_cpu: usize) {
         }
         IDLE_IPI_ARMED.store(true, Ordering::Release);
         ax_ipi::notify_cpu(CpuId(target_cpu)).expect("idle-wake IPI notification failed");
+        IDLE_REARM_PROGRESS.wait_until(|| IDLE_REARM_REQUESTED.load(Ordering::Acquire));
         // SAFETY: the callback uses only static atomics and performs bounded
         // hard-IRQ work. The handshake is published before the physical
         // notification, and the target's masked wait handles either ordering
@@ -142,6 +156,9 @@ fn exercise_irq_masked_idle_wake(target_cpu: usize, sender_cpu: usize) {
             ax_ipi::call_on_cpu(CpuId(target_cpu), idle_wake_callback, core::ptr::null_mut())
         }
         .expect("idle-wake hard call failed");
+        // The callback only publishes atomics. Ordinary task context owns
+        // this queue notification after the synchronous hard call completes.
+        IDLE_REARM_PROGRESS.notify_all();
         assert!(
             IDLE_IPI_ACKNOWLEDGED.load(Ordering::Acquire),
             "idle-wake hard call must complete before the sender returns"
