@@ -83,6 +83,8 @@ flowchart TD
 
 `fetch_depth` 来自矩阵。配置中的 `full` 会由 planner 转为托管环境的完整历史或自托管环境的浅历史策略，不能仅从单词 `full` 推断 checkout 实际参数。需要增量历史的检查应结合其实际深度和基线日志确认。
 
+`run.env` 通过 Git 的 `GIT_CONFIG_COUNT` 配置环境把 `maintenance.auto` 设为 `false`，从 `Checkout code` 的第一次 fetch 起覆盖整个 job。Git 2.54 默认采用 geometric 维护策略，checkout 设置的 `gc.auto=0` 无法阻止该策略的后台 repack；后台进程会改写 `.git/shallow`，可能与后续取历史操作冲突。在后续步骤才禁用维护不能收回已经派生的后台进程，因此配置放在 job 环境中。这里保留原来的历史范围与错误传播，不依赖重试或忽略 fetch 错误。
+
 ### 2.2 命令与凭据
 
 `Run command` 将 `matrix.command` 写入 runner 临时目录的脚本，用 `bash -e -o pipefail` 执行。脚本失败后打印展开后的命令并返回相同退出码，不把错误转换成绿色步骤。

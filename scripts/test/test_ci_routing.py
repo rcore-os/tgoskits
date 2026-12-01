@@ -3,6 +3,8 @@
 import json
 import os
 import re
+import shutil
+import socket
 import subprocess
 import tempfile
 import textwrap
@@ -98,6 +100,140 @@ class ReleasePrerequisiteTests(unittest.TestCase):
             r"sudo apt-get install --yes (?:pkg-config libudev-dev|libudev-dev pkg-config)",
         )
         self.assertLess(job.index(setup), job.index("- name: Run release-plz"))
+
+
+class CheckoutMaintenanceTests(unittest.TestCase):
+    def test_checkout_fetch_cannot_race_with_incremental_history(self):
+        # Exercise the job environment from the first checkout fetch onward.
+        job = mapping_block(REUSABLE_CHECK_MATRIX.read_text(), "run", 2)
+        job_env = mapping_block(job, "env", 4)
+        git_env = dict(re.findall(
+            r"(?m)^      (GIT_CONFIG_\w+): [\"']?([^\"'\n]+)", job_env
+        ))
+        real_git = shutil.which("git")
+        self.assertIsNotNone(real_git)
+        fixture_env = dict(os.environ, GIT_CONFIG_COUNT="1",
+                           GIT_CONFIG_KEY_0="maintenance.auto",
+                           GIT_CONFIG_VALUE_0="false")
+
+        def git(directory, *arguments):
+            return subprocess.run(
+                [real_git, "-C", str(directory), *arguments],
+                env=fixture_env, text=True, capture_output=True,
+                check=True, timeout=20,
+            ).stdout.strip()
+
+        with tempfile.TemporaryDirectory(prefix="ci-history-") as temporary:
+            root = Path(temporary)
+            upstream, checkout, shim = (root / name for name in (
+                "upstream", "checkout", "shim"
+            ))
+            git(root, "init", "--quiet", str(upstream))
+            git(upstream, "config", "user.name", "History test")
+            git(upstream, "config", "user.email", "history@example.invalid")
+            for name in ("early", "late"):
+                (upstream / name).write_text("baseline\n")
+            git(upstream, "add", ".")
+            git(upstream, "commit", "--quiet", "-m", "baseline")
+            base = git(upstream, "rev-parse", "HEAD")
+            for name in ("early", "late"):
+                (upstream / name).write_text("changed\n")
+                git(upstream, "commit", "--quiet", "-am", name)
+            head = git(upstream, "rev-parse", "HEAD")
+            git(root, "init", "--quiet", str(checkout))
+            git(checkout, "remote", "add", "origin", upstream.as_uri())
+            # Reach the real maintenance condition with a tiny fixture. Explicit
+            # configuration also covers runners with a different default strategy.
+            for key, value in (
+                ("gc.auto", "0"), ("maintenance.auto", "true"),
+                ("maintenance.strategy", "geometric"),
+                ("maintenance.geometric-repack.auto", "-1"),
+                ("core.multiPackIndex", "false"),
+            ):
+                git(checkout, "config", key, value)
+
+            # The wrappers only schedule real Git commands. A repack spawned by
+            # checkout waits until the next fetch has read .git/shallow, then
+            # finishes before that fetch receives the remote's shallow response.
+            shim.mkdir()
+            wrapper = textwrap.dedent("""\
+                #!/usr/bin/env python3
+                import os, socket, subprocess, sys
+                args = sys.argv[1:]
+                if os.path.basename(sys.argv[0]) == "git-upload-pack":
+                    args.insert(0, "upload-pack")
+                role = ("repack" if args[0] == "repack" else
+                        "upload" if args[0] == "upload-pack" and
+                        os.getenv("BLOCK_UPLOAD") else None)
+                if role:
+                    with socket.socket(socket.AF_UNIX) as connection:
+                        connection.settimeout(20)
+                        connection.connect(os.environ["HISTORY_BARRIER"])
+                        connection.sendall((role + "\\n").encode())
+                        if connection.recv(1) != b"x":
+                            raise RuntimeError("barrier was not released")
+                        if role == "repack":
+                            result = subprocess.run([os.environ["REAL_GIT"], *args])
+                            connection.sendall(str(result.returncode).encode())
+                            sys.exit(result.returncode)
+                os.execv(os.environ["REAL_GIT"], [os.environ["REAL_GIT"], *args])
+            """)
+            for name in ("git", "git-upload-pack"):
+                (shim / name).write_text(wrapper)
+                (shim / name).chmod(0o755)
+            with socket.socket(socket.AF_UNIX) as server:
+                barrier = str(root / "barrier.sock")
+                server.bind(barrier)
+                server.listen()
+                server.settimeout(20)
+                trace = root / "trace.jsonl"
+                env = {key: value for key, value in os.environ.items()
+                       if not key.startswith("GIT_CONFIG_")}
+                env.update(
+                    git_env, GIT_EXEC_PATH=str(shim), REAL_GIT=real_git,
+                    HISTORY_BARRIER=barrier, GIT_TRACE2_EVENT=str(trace),
+                    GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull,
+                )
+                subprocess.run(
+                    [real_git, "-C", str(checkout), "-c", "protocol.version=2",
+                     "fetch", "--no-tags", "--prune", "--no-recurse-submodules",
+                     "--depth=1", "origin", head],
+                    env=env, text=True, capture_output=True, check=True, timeout=20,
+                )
+                git(checkout, "checkout", "--quiet", "--detach", head)
+                events = [json.loads(line) for line in trace.read_text().splitlines()]
+                maintenance = any(
+                    event.get("event") == "child_start" and
+                    event.get("argv", [])[:3] == ["git", "maintenance", "run"]
+                    for event in events
+                )
+                repack = None
+                if maintenance:
+                    repack, _ = server.accept()
+                    repack.settimeout(20)
+                    self.assertEqual(repack.recv(20), b"repack\n")
+                env.update(BLOCK_UPLOAD="1")
+                with subprocess.Popen(
+                    [real_git, "-C", str(checkout), "fetch", "--no-tags",
+                     "--unshallow", "--", "origin", head, base],
+                    env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                ) as fetch:
+                    with server.accept()[0] as upload:
+                        upload.settimeout(20)
+                        self.assertEqual(upload.recv(20), b"upload\n")
+                        if repack:
+                            with repack:
+                                repack.sendall(b"x")
+                                self.assertEqual(repack.recv(20), b"0")
+                        upload.sendall(b"x")
+                    _, stderr = fetch.communicate(timeout=20)
+                    self.assertEqual(fetch.returncode, 0, stderr)
+                self.assertEqual(git(checkout, "rev-parse", "HEAD"), head)
+                self.assertEqual(git(checkout, "rev-parse", "--is-shallow-repository"), "false")
+                self.assertEqual(
+                    set(git(checkout, "diff", "--name-only", f"{base}...HEAD").splitlines()),
+                    {"early", "late"},
+                )
 
 
 class RunnerTrustTests(unittest.TestCase):
