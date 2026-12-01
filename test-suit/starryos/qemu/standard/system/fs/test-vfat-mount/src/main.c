@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -72,6 +73,13 @@ static void make_volume(int fd)
             "initialize reserved entries in both FAT copies");
 }
 
+static void check_device_identity(dev_t expected)
+{
+    struct stat root;
+    require(stat(MOUNTPOINT, &root) == 0 && root.st_dev == expected,
+            "VFAT root uses the backing block device identity");
+}
+
 static void check_registry(void)
 {
     FILE *types = fopen("/proc/filesystems", "r");
@@ -104,11 +112,16 @@ int main(void)
     require(loop >= 0 && ioctl(loop, LOOP_SET_FD, image) == 0,
             "bind the image through the alternate block inode");
 
+    struct stat block_stat;
+    require(fstat(loop, &block_stat) == 0 && S_ISBLK(block_stat.st_mode) &&
+                block_stat.st_rdev == makedev(7, 15),
+            "loop descriptor retains the alternate node's device identity");
     errno = 0;
     require(mount(VOLUME, MOUNTPOINT, "vfat", 0, NULL) == -1 && errno == ENOTBLK,
             "vfat rejects a regular file as a block source");
     require(mount(BLOCK_NODE, MOUNTPOINT, "vfat", 0, NULL) == 0,
             "mount VFAT through the registered block driver");
+    check_device_identity(block_stat.st_rdev);
     int file = open(DATA_FILE, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
     require(file >= 0 && write(file, "vfat", 4) == 4, "write file through legacy mount");
     close(file);
@@ -126,6 +139,7 @@ int main(void)
                     MOVE_MOUNT_F_EMPTY_PATH) == 0,
             "attach detached VFAT mount");
     close(mountfd);
+    check_device_identity(block_stat.st_rdev);
     char buf[4];
     file = open(DATA_FILE, O_RDONLY | O_CLOEXEC);
     require(file >= 0 && read(file, buf, sizeof buf) == sizeof buf &&

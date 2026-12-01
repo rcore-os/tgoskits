@@ -3,7 +3,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use inherit_methods_macro::inherit_methods;
 
-use crate::{CachedWriteAdmission, DirEntry, VfsResult};
+use crate::{CachedWriteAdmission, DirEntry, RawSpinLock, VfsResult};
 
 pub struct StatFs {
     pub fs_type: u32,
@@ -172,6 +172,7 @@ pub(crate) struct FilesystemMountState {
     pub(crate) anonymous_device: u64,
     readonly: AtomicBool,
     _instance_lease: Option<Arc<dyn FilesystemMountLease>>,
+    device: RawSpinLock<Option<u64>>,
     cache: ax_sync::Mutex<MountedCache>,
     #[cfg(test)]
     retirement_barriers:
@@ -210,6 +211,7 @@ impl FilesystemMountState {
             anonymous_device: domain.next_device_number.fetch_add(1, Ordering::Relaxed),
             readonly: AtomicBool::new(readonly),
             _instance_lease: lease,
+            device: RawSpinLock::new(None),
             cache: ax_sync::Mutex::default(),
             #[cfg(test)]
             retirement_barriers: std::sync::Mutex::default(),
@@ -223,6 +225,20 @@ impl FilesystemMountState {
         }
         cache.mounts += 1;
         MountedCacheLease(self.clone())
+    }
+
+    /// Selects the device identity on first publication, shared by all mounts.
+    pub(crate) fn device(&self, suggested: u64) -> u64 {
+        *self.device.lock().get_or_insert(suggested)
+    }
+
+    fn select_device(&self, device: crate::DeviceId) -> VfsResult<()> {
+        let mut selected = self.device.lock();
+        if selected.is_some_and(|current| current != device.0) {
+            return Err(crate::VfsError::ResourceBusy);
+        }
+        *selected = Some(device.0);
+        Ok(())
     }
 
     pub(crate) fn is_readonly(&self) -> bool {
@@ -352,6 +368,17 @@ impl Filesystem {
             None,
         ));
         Ok(Self { ops, mount_state })
+    }
+
+    /// Selects the device identity before publishing this filesystem's mounts.
+    ///
+    /// Block adapters supply their source device here. Anonymous filesystems
+    /// retain the domain-allocated identity when first mounted. Selecting the
+    /// same identity again is allowed; replacing a selected identity returns
+    /// `ResourceBusy`, including after any mount has published it.
+    pub fn with_device(self, device: crate::DeviceId) -> VfsResult<Self> {
+        self.mount_state.select_device(device)?;
+        Ok(self)
     }
 
     /// Returns the identity shared by every mount of this filesystem instance.
