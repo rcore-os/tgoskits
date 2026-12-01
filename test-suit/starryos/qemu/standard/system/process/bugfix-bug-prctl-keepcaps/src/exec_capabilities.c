@@ -199,6 +199,7 @@ int ordinary_exec_cases(const char *self)
             }
         }
     printf("ORDINARY_EXEC_CAPABILITIES: passed=%u failed=%u\n", passed, failed);
+    fflush(stdout);
     return failed != 0;
 }
 
