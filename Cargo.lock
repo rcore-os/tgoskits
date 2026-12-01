@@ -8027,6 +8027,7 @@ dependencies = [
  "anyhow",
  "arm-gic-driver",
  "ax-cpu",
+ "ax-crate-interface",
  "ax-lazyinit",
  "ax-percpu",
  "ax-riscv-plic",
