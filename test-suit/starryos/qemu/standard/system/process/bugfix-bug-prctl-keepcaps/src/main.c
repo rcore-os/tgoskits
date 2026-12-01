@@ -216,6 +216,7 @@ static int setuid_child_adapter(const char *unused)
 }
 
 struct sibling_keepcaps_state {
+    int use_libc_setuid;
     atomic_int ready;
     atomic_int start;
     long keepcaps;
@@ -251,7 +252,7 @@ static void *sibling_keepcaps_worker(void *argument)
     }
 
     errno = 0;
-    state->setuid_result = syscall(SYS_setuid, 65534);
+    state->setuid_result = state->use_libc_setuid ? setuid(65534) : syscall(SYS_setuid, 65534);
     state->setuid_errno = errno;
 
     struct capability_data after[2];
@@ -264,9 +265,9 @@ static void *sibling_keepcaps_worker(void *argument)
     return NULL;
 }
 
-static int verify_sibling_thread_isolation(const char *unused)
+static int verify_sibling_thread_isolation(const char *mode)
 {
-    (void)unused;
+    int use_libc = strcmp(mode, "libc") == 0;
     if (geteuid() != 0) {
         fprintf(stderr, "thread-local keepcaps test requires euid 0\n");
         return 1;
@@ -285,7 +286,14 @@ static int verify_sibling_thread_isolation(const char *unused)
         return 1;
     }
 
+    uint64_t controlling_effective_before = capability_mask(controlling_before, 0);
+    uid_t ids_before[3];
+    if (getresuid(&ids_before[0], &ids_before[1], &ids_before[2]) != 0) {
+        perror("controlling thread getresuid before mutation");
+        return 1;
+    }
     struct sibling_keepcaps_state state = {0};
+    state.use_libc_setuid = use_libc;
     atomic_init(&state.ready, 0);
     atomic_init(&state.start, 0);
 
@@ -372,12 +380,27 @@ static int verify_sibling_thread_isolation(const char *unused)
                 (unsigned long long)controlling_permitted_after);
         return 1;
     }
-    if (controlling_effective_after != 0) {
+    uint64_t expected_effective = use_libc ? 0 : controlling_effective_before;
+    if (controlling_effective_after != expected_effective) {
         fprintf(stderr,
-                "sibling setuid did not clear controlling effective "
-                "capabilities: %#llx\n",
-                (unsigned long long)controlling_effective_after);
+                "sibling %s setuid changed controlling effective capabilities: "
+                "got=%#llx expected=%#llx\n", mode,
+                (unsigned long long)controlling_effective_after,
+                (unsigned long long)expected_effective);
         return 1;
+    }
+    uid_t ids_after[3];
+    if (getresuid(&ids_after[0], &ids_after[1], &ids_after[2]) != 0) {
+        perror("controlling thread getresuid after mutation");
+        return 1;
+    }
+    for (unsigned int i = 0; i < 3; i++) {
+        uid_t expected = use_libc ? 65534 : ids_before[i];
+        if (ids_after[i] != expected) {
+            fprintf(stderr, "%s setuid changed another thread ID[%u]: got=%u expected=%u\n",
+                    mode, i, ids_after[i], expected);
+            return 1;
+        }
     }
     return 0;
 }
@@ -404,8 +427,11 @@ int main(int argc, char **argv)
         "keepcaps preserves permitted and clears effective caps across setuid",
         setuid_child_adapter, NULL);
     expect_child_success(
-        "PR_SET_KEEPCAPS stays local to the calling thread",
-        verify_sibling_thread_isolation, NULL);
+        "raw setuid updates only its calling thread and retains sibling credentials",
+        verify_sibling_thread_isolation, "raw");
+    expect_child_success(
+        "libc setuid synchronizes process identities while preserving per-thread KEEP_CAPS",
+        verify_sibling_thread_isolation, "libc");
     expect_child_success("exec resets the keepcaps flag", verify_exec_reset,
                          argv[0]);
 
