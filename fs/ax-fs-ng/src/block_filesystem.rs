@@ -2,10 +2,25 @@
 
 use alloc::{boxed::Box, collections::BTreeMap, string::String, sync::Arc};
 
-use ax_block::{BlockDevice, BlockResult, VolumeAccess, VolumePermissions, block::BlockRegion};
+pub use ax_block::VolumeAccess;
+use ax_block::{BlockDevice, BlockResult, VolumePermissions, block::BlockRegion};
 use axfs_ng_vfs::{CacheHost, Filesystem, VfsDomain, VfsError, VfsResult};
 
 use crate::os::sync::Mutex;
+
+/// Access query owned by a retained filesystem image source.
+/// Implementations combine the original grant with current device restrictions,
+/// without performing I/O or invoking a filesystem callback under their lock.
+pub trait BlockSourceAccess: Send + Sync {
+    /// Returns current access, or the source's state error if no longer bound.
+    fn access(&self) -> VfsResult<VolumeAccess>;
+}
+
+impl BlockSourceAccess for VolumeAccess {
+    fn access(&self) -> VfsResult<VolumeAccess> {
+        Ok(*self)
+    }
+}
 
 /// Name under which a block-backed filesystem adapter is registered.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -29,13 +44,13 @@ pub struct BlockFilesystemAccess {
 }
 
 enum SourceAuthority {
-    File(VolumeAccess),
+    File(Arc<dyn BlockSourceAccess>),
     Volume(VolumePermissions),
 }
 
 impl BlockFilesystemAccess {
-    /// Resolves mount admission from a retained file source's original grant.
-    pub fn file(readonly: bool, source: VolumeAccess) -> VfsResult<Self> {
+    /// Resolves admission using the retained file source's current access query.
+    pub fn file(readonly: bool, source: Arc<dyn BlockSourceAccess>) -> VfsResult<Self> {
         Self::new(readonly, SourceAuthority::File(source))
     }
 
@@ -51,7 +66,7 @@ impl BlockFilesystemAccess {
             VolumeAccess::ReadWrite
         };
         let mount = Self { access, source };
-        if access == VolumeAccess::ReadWrite && mount.source_read_only() {
+        if access == VolumeAccess::ReadWrite && mount.source_read_only()? {
             return Err(VfsError::PermissionDenied);
         }
         Ok(mount)
@@ -62,13 +77,13 @@ impl BlockFilesystemAccess {
         self.access == VolumeAccess::ReadOnly
     }
 
-    /// Reports the retained source's grant before filesystem write protection.
-    pub fn source_read_only(&self) -> bool {
+    /// Queries source authority independently of filesystem write protection.
+    pub fn source_read_only(&self) -> VfsResult<bool> {
         let access = match &self.source {
-            SourceAuthority::File(access) => *access,
+            SourceAuthority::File(source) => source.access()?,
             SourceAuthority::Volume(permissions) => permissions.original_access(),
         };
-        access == VolumeAccess::ReadOnly
+        Ok(access == VolumeAccess::ReadOnly)
     }
 
     /// Narrows a physical owner without discarding its original authority.

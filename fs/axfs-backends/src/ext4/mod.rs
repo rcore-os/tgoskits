@@ -123,7 +123,7 @@ pub(crate) fn mount_test_volume(
         } else {
             ax_block::VolumeAccess::ReadWrite
         };
-        BlockFilesystemAccess::file(readonly, source)?
+        BlockFilesystemAccess::file(readonly, Arc::new(source))?
     };
     Ext4Backend.mount(
         ax_fs_ng::filesystem_domain(),

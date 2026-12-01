@@ -142,7 +142,7 @@ impl FilesystemOps for SquashFs {
 
     fn remount_read_write(&self) -> VfsResult<()> {
         // Linux checks source authority before the immutable format's callback.
-        if self.access.source_read_only() {
+        if self.access.source_read_only()? {
             Err(VfsError::PermissionDenied)
         } else {
             Ok(())

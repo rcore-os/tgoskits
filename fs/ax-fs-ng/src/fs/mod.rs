@@ -47,14 +47,14 @@ pub fn new_from_handle(
 ///
 /// A device backend must retain its own open reference so the source remains
 /// bound until the final filesystem I/O owner has released it.
-/// `source_access` is the grant of the retained opened backend, independently
-/// of the requested mount protection. I/O and flush errors propagate through
-/// the filesystem's block-I/O boundary.
+/// `source_access` queries the same retained binding as `backend`, combining
+/// its original grant with current source restrictions independently of mount
+/// protection. I/O and flush errors propagate through the block-I/O boundary.
 #[cfg(all(feature = "native-block", feature = "vfs"))]
 pub fn new_from_file(
     backend: crate::file::FileBackend,
     kind: BlockFilesystemType,
-    source_access: ax_block::VolumeAccess,
+    source_access: Arc<dyn crate::block_filesystem::BlockSourceAccess>,
     read_only: bool,
 ) -> VfsResult<Filesystem> {
     let access = crate::block_filesystem::BlockFilesystemAccess::file(read_only, source_access)?;
