@@ -1,4 +1,4 @@
-# Default layout: 64 ArceOS peers (4 GiB) and one Linux observer (1 GiB).
+# Default layout: 64 ArceOS peers (4 GiB) and one Linux observer (2 GiB).
 # Run orangepi-arceos-virtio-net-test.sh gen before building to prepare the VM configs.
 features = ["ax-driver/rk3588-cpufreq", "ax-driver/rockchip-dwmmc", "ax-driver/rockchip-sdhci"]
 log = "Error"

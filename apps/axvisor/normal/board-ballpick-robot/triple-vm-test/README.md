@@ -25,8 +25,7 @@ Orange Pi 5 Plus。将 `<板卡类型>`、`<服务地址>`、`<端口>` 替换�
 ### 1. 标准镜像
 
 板卡根文件系统使用标准镜像 `orangepi-5-plus.img.tar.xz`。镜像中已有客户机内核、
-Zephyr DTB、两份 ext4 根盘，以及根盘内的 cyclictest 和 IOZone，无需另外编译或传输这些文件。
-配置直接读取以下路径，不复制、不重命名：
+Zephyr DTB、两份 ext4 根盘，以及根盘内的 cyclictest 和 IOZone。配置直接使用以下镜像：
 
 | 资源 | 板端路径 |
 | --- | --- |
@@ -44,7 +43,7 @@ Zephyr DTB、两份 ext4 根盘，以及根盘内的 cyclictest 和 IOZone，无
 
 | ID | 客户机 | 物理 CPU | 内存 | 根盘 |
 | --- | --- | --- | --- | --- |
-| 1 | Linux | CPU1，MPIDR `0x100` | 1 GiB | `/guest/rootfs-aarch64-orangepi-jammy-0.img`，客户机 `/dev/vda` |
+| 1 | Linux | CPU1，MPIDR `0x100` | 2 GiB | `/guest/rootfs-aarch64-orangepi-jammy-0.img`，客户机 `/dev/vda` |
 | 2 | StarryOS | CPU3，MPIDR `0x300` | 1 GiB | `/guest/rootfs-aarch64-orangepi-jammy-1.img`，客户机 `/dev/sda` |
 | 3 | Zephyr | CPU2，MPIDR `0x200` | 128 MiB | 无磁盘 |
 
@@ -83,32 +82,17 @@ cargo xtask axvisor board \
 vm pool
 ```
 
-此时尚未创建客户机，`vm list` 为空是正常的。先启动 Linux 并接入控制台，等待 `#` 提示符：
+依次启动三个客户机，然后查看运行状态。VM1、VM2 和 VM3 都应显示 `running`。
 
 ```text
-vm start --console 1
-```
-
-按 **Ctrl+X** 再按 **h** 返回 AxVisor，启动 StarryOS，等待 `root@starry:~#`：
-
-```text
-vm start --console 2
-```
-
-再次按 **Ctrl+X**、**h** 返回 AxVisor，启动 Zephyr，观察启动信息并等待 `zephyr:~$`：
-
-```text
-vm start --console 3
-```
-
-返回 AxVisor 后查看三个客户机是否均为 `running`：
-
-```text
+vm start 1
+vm start 2
+vm start 3
 vm list
 ```
 
 检查期间保持三者运行。每次切换客户机前，先按 **Ctrl+X**、**h** 返回 AxVisor，
-再输入对应的 `vm console <ID>`。
+再输入对应的 `vm console <ID>`。重新连接后若没有新的 Shell 提示符，按一次 Enter。
 
 仅做功能检查时按场景 1、2、3 依次执行；做性能检查时按场景 4 启动负载，
 StarryOS、Linux 的功能命令可在各自负载运行期间执行，Zephyr 的功能查询在其本轮测量结束后执行。
@@ -153,22 +137,7 @@ uname -a
 vm console 1
 ```
 
-### 准备：挂载 proc
-
-Linux 使用 `init=/bin/sh`，查看 CPU 信息前需要挂载 proc。先查看当前挂载：
-
-```sh
-mount
-```
-
-如果 `/proc` 尚未挂载，执行以下命令；已经挂载时跳过：
-
-```sh
-mount -t proc proc /proc
-```
-
-首次执行 `mount` 若报告无法读取 mtab，也先执行上述 proc 挂载，再查看挂载列表。
-该命令使 `/proc/cpuinfo` 等内核信息文件可用。StarryOS 已提供相应文件系统，无需此步骤。
+看到 Linux 的 `#` 提示符后，如果 `/proc` 尚未挂载，执行 `mount -t proc proc /proc`。
 
 ### 功能项 1：文件读写
 
@@ -246,21 +215,21 @@ Linux 根盘应包含 `/guest-tests/iozone/iozone`。
 vm console 2
 ```
 
-看到 `root@starry:~#` 后执行。StarryOS 已挂载 proc 和 sysfs，无需额外挂载：
+看到 StarryOS 的 `#` 提示符后执行。StarryOS 已挂载 proc 和 sysfs：
 
 ```sh
 /guest-tests/cyclictest/cyclictest \
   --default-system -S -p 90 -i 1000 -d 0 -D 600 -u \
-  2>&1 | tee /tmp/latency-ssh.log &
+  > /root/latency-ssh.log 2>&1 &
+cyclictest_pid=$!
 ```
 
 本命令使用 rt-tests 2.11 的 cyclictest。`-S` 在单 vCPU 客户机上创建一个测试线程，
 `-p 90` 设置 FIFO 优先级，`-i 1000 -d 0` 设置 1000 微秒唤醒间隔，`-D 600` 最多运行 600 秒。
-`-u` 使输出及时刷新，`tee` 同时显示并保存日志，末尾的 `&` 使测试在后台继续运行。
+`-u` 使输出及时刷新，末尾的 `&` 使测试在后台继续运行，输出保存到 `/root/latency-ssh.log`。
 未使用 `-m`，因此结果是在未锁定内存条件下测得的唤醒时延。
 
-观察输出中的采样计数 `C` 持续增长，以及 `Min`、`Avg`、`Max` 时延，单位为微秒。
-切换到 Linux 后，cyclictest 继续运行。
+运行 `tail /root/latency-ssh.log` 查看采样计数 `C` 和时延统计，单位为微秒。切换到 Linux 后，cyclictest 继续运行。
 
 ### 2. Linux 启动 IOZone
 
@@ -270,8 +239,7 @@ vm console 2
 vm console 1
 ```
 
-看到 Linux 的 `#` 提示符后，先按场景 2 的准备步骤确认 proc 已挂载；已完成时跳过。
-检查 Linux 根盘的空闲空间：
+看到 Linux 的 `#` 提示符后，如果 `/proc` 尚未挂载，执行 `mount -t proc proc /proc`，然后查看根盘空闲空间。
 
 ```sh
 df -Pk /root
@@ -284,14 +252,15 @@ df -Pk /root
 /guest-tests/iozone/iozone \
   -a -n 512m -g 512m -i 0 -i 1 -i 2 \
   -f /root/iozone.tmp -Rb /root/test.xls \
-  2>&1 | tee /root/iozone-live.log &
+  > /root/iozone-live.log 2>&1 &
+iozone_pid=$!
 ```
 
 `-a` 自动选择记录大小，`-n 512m -g 512m` 将文件大小固定为 512 MiB。
 `-i 0` 测顺序写/重写，`-i 1` 测读/重读，`-i 2` 测随机读写。
-`-f` 指定工作文件，`-R -b` 将报告保存到 `/root/test.xls`；`tee` 同时显示并保存文本输出。
+`-f` 指定工作文件，`-R -b` 将报告保存到 `/root/test.xls`，文本输出保存到 `/root/iozone-live.log`。
 
-看到 IOZone 开始输出后，在测试仍运行时进入下一节，使三个负载重叠。
+运行 `tail /root/iozone-live.log` 确认 IOZone 已开始输出，再进入下一节，使三个负载重叠。
 
 ### 3. Zephyr 执行中断时延测量
 
@@ -324,12 +293,12 @@ StarryOS、Linux 的功能检查可在各自负载运行时执行；Zephyr 的�
 按 Ctrl+X、h 返回 AxVisor，执行 `vm console 1` 进入 Linux。等待 IOZone 完成及后台输出写完：
 
 ```sh
-wait
+wait "$iozone_pid"
 tail -n 20 /root/iozone-live.log
 ls -lh /root/test.xls
 ```
 
-检查末尾出现 `iozone test complete`，数据行文件大小为 `524288` KiB，实际测试的顺序及随机读写有数值，且 `test.xls` 非空。
+`wait` 应返回成功，日志末尾应出现 `iozone test complete`，数据行文件大小为 `524288` KiB，实际测试的顺序及随机读写有数值，且 `test.xls` 非空。
 IOZone 自动模式可能跳过部分记录大小；`Error writing block`、`interrupted` 或只有零值的报告表示本轮未完成。
 这些结果包含客户机页缓存和文件后端开销。保存日志和报告后，删除本次工作文件：
 
@@ -341,33 +310,15 @@ sync
 ### 5. StarryOS 保存 cyclictest 结果
 
 按 Ctrl+X、h 返回 AxVisor，执行 `vm console 2` 进入 StarryOS。
-等待 cyclictest 达到 `-D 600` 指定的时长并自行结束，再保存结果。
-需要提前结束时，先使用 Shell 内置命令查看本终端启动的后台任务：
+等待 cyclictest 达到 `-D 600` 指定的时长并自行结束，再查看已经保存到根盘的结果：
 
 ```sh
-jobs -l
-```
-
-将 `<PID>` 替换为 cyclictest 进程的编号，向它发送 SIGINT；不要结束同一管道中的 `tee`：
-
-本页管道的前一个进程是 cyclictest，后一个是 tee。`jobs -l` 没有显示程序名时，
-按这个顺序识别两个进程号。
-
-```sh
-kill -INT <PID>
-```
-
-等待后台输出写完，查看最终统计并复制日志：
-
-```sh
-wait
-tail -n 10 /tmp/latency-ssh.log
-cp /tmp/latency-ssh.log /root/latency-ssh.log
+wait "$cyclictest_pid"
+tail -n 10 /root/latency-ssh.log
 sync
 ```
 
-记录采样数、Min/Avg/Max 及是否提前停止。StarryOS 的 `/tmp` 在 VM 停止后消失，
-因此停止 VM 前需完成上述复制；持久化日志为客户机内的 `/root/latency-ssh.log`。
+`wait` 应返回成功。记录采样数、Min/Avg/Max 及是否提前停止。需要提前结束时，先执行 `kill -INT "$cyclictest_pid"`，再查看日志。
 
 ### 6. 结果文件与问题处理
 
@@ -383,9 +334,7 @@ sync
 工具缺失时检查是否使用标准镜像及正确根盘。cyclictest 报不支持选项或 NUMA 错误时，
 执行 `/guest-tests/cyclictest/cyclictest --help` 核对版本和参数支持，再使用本页的测试参数。
 
-需要提前取消 IOZone 时，在 Linux 中执行 `ps -C iozone -o pid,comm` 查看进程号，
-再执行 `kill -TERM <PID>`。随后执行 `wait` 等待后台输出结束，清理 `/root/iozone.tmp` 并 `sync`；
-取消后的报告可能不完整，应记录为未完成。Zephyr 需要取消时，在其测量控制台按 Ctrl+C，等待返回 Shell。
+需要提前取消 IOZone 时，在 Linux 中执行 `kill -TERM "$iozone_pid"`，等待进程结束后清理 `/root/iozone.tmp` 并执行 `sync`，本轮记录为未完成。Zephyr 需要取消时，在其测量控制台按 Ctrl+C，等待返回 Shell。
 
 人工检查工具输出中的错误、采样统计和完成状态，并保存对应结果文件。
 三个工具的统计分别覆盖各自的运行区间；记录实际重叠范围和测量数值，本用例不设置性能数值门槛。
