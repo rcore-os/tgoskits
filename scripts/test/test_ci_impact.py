@@ -164,17 +164,55 @@ class CiImpactTests(unittest.TestCase):
         self.assertEqual(impact.targets, ())
 
     def test_standalone_axtest_package_selects_its_ci_architectures(self) -> None:
-        impact = ci_impact.analyze_changed_paths(
-            self.workspace_root,
-            [Path("components/ktest-only/src/lib.rs")],
-            self.metadata_by_arch,
-        )
-
-        self.assertFalse(impact.full)
-        self.assertEqual(
-            impact.targets,
-            ("arceos:aarch64", "arceos:x86_64"),
-        )
+        arm = ci_impact.ARCH_TARGETS["aarch64"]
+        loongarch = ci_impact.ARCH_TARGETS["loongarch64"]
+        host = "x86_64-unknown-linux-gnu"
+        x86 = ci_impact.ARCH_TARGETS["x86_64"]
+        riscv = ci_impact.ARCH_TARGETS["riscv64"]
+        package = next(p for p in self.packages if p["name"] == "ktest-only")
+        cases = [
+            ({}, ("x86_64",)),
+            ({"docs": {"rs": {"targets": [arm, loongarch]}}},
+             ("aarch64", "loongarch64")),
+            ({"axtest": {"target_triples": [loongarch]},
+              "docs": {"rs": {"targets": [host]}}}, ("loongarch64",)),
+            ({"axtest": {"target_triples": [arm, loongarch, arm, host, x86, riscv]},
+              "docs": {"rs": {"targets": [host]}}},
+             ("aarch64", "x86_64", "riscv64", "loongarch64")),
+            ({"axtest": {"target_triples": [arm]},
+              "docs": {"rs": {"targets": "ignored"}}}, ("aarch64",)),
+            ({"axtest": {"target_triples": None},
+              "docs": {"rs": {"targets": [arm]}}}, ("aarch64",)),
+            ({"axtest": {"target_triples": []},
+              "docs": {"rs": {"targets": [arm]}}}, None),
+            ({"axtest": {"target_triples": [host]},
+              "docs": {"rs": {"targets": [arm]}}}, None),
+            ({"axtest": {"target_triples": arm}}, None),
+            ({"axtest": {"target_triples": False}}, None),
+            ({"axtest": {"target_triples": [1]}}, None),
+            ({"docs": {"rs": {"targets": []}}}, None),
+            ({"docs": {"rs": {"targets": [host]}}}, None),
+            ({"docs": {"rs": {"targets": None}}}, None),
+            ({"docs": {"rs": {"targets": arm}}}, None),
+            ({"docs": {"rs": {"targets": [1]}}}, None),
+        ]
+        for metadata, expected_arches in cases:
+            with self.subTest(metadata=metadata):
+                package["metadata"] = metadata
+                impact = ci_impact.analyze_changed_paths(
+                    self.workspace_root,
+                    [Path("components/ktest-only/src/lib.rs")],
+                    self.metadata_by_arch,
+                )
+                if expected_arches is None:
+                    self.assertTrue(impact.full)
+                    self.assertIn("invalid cargo metadata", impact.reason)
+                else:
+                    self.assertFalse(impact.full, impact.reason)
+                    self.assertEqual(
+                        impact.targets,
+                        tuple(f"arceos:{arch}" for arch in expected_arches),
+                    )
 
     def test_markdown_and_apps_do_not_expand_runtime_impact(self) -> None:
         impact = ci_impact.analyze_changed_paths(
