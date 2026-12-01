@@ -55,7 +55,7 @@ pub fn sys_kcmp(
     // Linux's ptrace read check permits inspection within one thread group.
     // Reuse exec's serialization and cancellation boundary so a sibling exec
     // can still request this blocked thread's exit before waiting for it.
-    let _exec = process
+    let exec_guard = process
         .exec_lock()
         .lock_interruptible(|| caller_thread.has_exit_request())
         .map_err(|_| StarryError::Interrupted)?;
@@ -68,8 +68,13 @@ pub fn sys_kcmp(
     }
 
     // Linux converts unsigned-long indices to unsigned-int file descriptors.
-    let first = task_file_description(&first, first_index as u32)?;
-    let second = task_file_description(&second, second_index as u32)?;
+    let first_description = task_file_description(&first, first_index as u32);
+    let second_description = task_file_description(&second, second_index as u32);
+    // Both descriptions are pinned before exec may replace their tables.
+    // Release even on a failed lookup before a last file reference can drop.
+    drop(exec_guard);
+    let first = first_description?;
+    let second = second_description?;
     Ok(compare_descriptions(&first, &second))
 }
 
