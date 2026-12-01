@@ -23,9 +23,13 @@
 #include <errno.h>
 #include <stdint.h>
 #include <string.h>
-#include <linux/fs.h>
-#include <linux/blkzoned.h>
-#include <linux/stat.h>
+#include <sys/ioctl.h>
+#include <sys/mount.h>
+
+/* These Linux block requests are absent from some libc headers. */
+#define TEST_BLKPBSZGET _IO(0x12, 123)
+#define TEST_BLKGETZONESZ _IOR(0x12, 132, uint32_t)
+#define TEST_BLKGETNRZONES _IOR(0x12, 133, uint32_t)
 
 /* Query the real physical node through the syscall boundary. Sentinels catch
  * writing bytes with the wrong ABI width, independently of the returned value. */
@@ -48,8 +52,8 @@ static void check_geometry(const char *path)
           "byte capacity equals the unsigned-long count of 512-byte sectors");
 
     struct { uint32_t value, guard; } query[5];
-    const unsigned long requests[] = {BLKSSZGET, BLKPBSZGET, BLKROGET,
-                                      BLKGETZONESZ, BLKGETNRZONES};
+    const unsigned long requests[] = {BLKSSZGET, TEST_BLKPBSZGET, BLKROGET,
+                                      TEST_BLKGETZONESZ, TEST_BLKGETNRZONES};
     for (size_t i = 0; i < sizeof requests / sizeof requests[0]; i++) {
         query[i].value = UINT32_MAX;
         query[i].guard = UINT32_C(0x89abcdef);
