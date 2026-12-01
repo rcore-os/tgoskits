@@ -20,7 +20,7 @@
 #define LOOP_CLR_FD 0x4C01
 #define SQUASHFS_MAGIC 0x73717368
 
-static int verify(const char *mountpoint, int source_readonly)
+static int verify(const char *mountpoint, int source_readonly, int loopfd)
 {
     struct statfs stats;
     char path[128];
@@ -51,6 +51,21 @@ static int verify(const char *mountpoint, int source_readonly)
     for (size_t i = 0; i < sizeof(bytes); ++i)
         if (bytes[i] != (4040 + i) % 19 + 'A')
             return 7;
+
+    int readonly = source_readonly ? 0 : 1;
+    if (syscall(SYS_ioctl, loopfd, BLKROSET, &readonly) != 0)
+        return 14;
+    if (!source_readonly) {
+        errno = 0;
+        if (syscall(SYS_mount, NULL, mountpoint, NULL, MS_REMOUNT, NULL) != -1 ||
+            errno != EACCES)
+            return 15;
+        if (statfs(mountpoint, &stats) != 0 || (stats.f_flags & ST_RDONLY) == 0)
+            return 16;
+        readonly = 0;
+        if (syscall(SYS_ioctl, loopfd, BLKROSET, &readonly) != 0)
+            return 17;
+    }
 
     errno = 0;
     long remount = syscall(SYS_mount, NULL, mountpoint, NULL, MS_REMOUNT, NULL);
@@ -88,7 +103,7 @@ static int check_image(const unsigned char *image, size_t size, int source_reado
     if (loopfd < 0 || ioctl(loopfd, LOOP_SET_FD, source_readonly ? readonly_backing : backing) != 0)
         goto remove_mountpoint;
     if (mount(loop, mountpoint, "squashfs", 0, NULL) == 0) {
-        result = verify(mountpoint, source_readonly);
+        result = verify(mountpoint, source_readonly, loopfd);
         if (umount(mountpoint) != 0)
             result = 10;
     }
