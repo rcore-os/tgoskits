@@ -66,6 +66,12 @@ pub fn mount_all() -> StarryResult<()> {
     let root_mount_device = fs.root_dir().mountpoint().device();
     let devtmpfs = dev::new_devfs(root_mount_device)?;
     mount_at(&fs, "/dev", devtmpfs.clone())?;
+    // PTY allocation and slave lookup belong to the mounted devpts instance.
+    mount_at(
+        &fs,
+        "/dev/pts",
+        dev::new_devptsfs(dev::tty::DevPtsOptions::root()),
+    )?;
 
     mount_at(&fs, "/dev/shm", shared_tmpfs()?)?;
     mount_at(&fs, "/tmp", shared_tmpfs()?)?;
