@@ -16,7 +16,7 @@ use axpoll_set::PollSet;
 use linux_raw_sys::{
     general::{
         IN_ALL_EVENTS, IN_CLOSE_WRITE, IN_CREATE, IN_DELETE, IN_DELETE_SELF, IN_IGNORED, IN_ISDIR,
-        IN_MASK_ADD, IN_MASK_CREATE, IN_MODIFY, IN_MOVED_FROM, IN_MOVED_TO,
+        IN_MODIFY, IN_MOVED_FROM, IN_MOVED_TO,
     },
     ioctl::FIONREAD,
 };
@@ -38,7 +38,7 @@ const MAX_QUEUED_EVENTS: usize = 1024;
 #[derive(Clone)]
 struct Watch {
     inode: InodeKey,
-    paths: Vec<String>,
+    path: String,
     mask: u32,
 }
 
@@ -73,45 +73,23 @@ impl Inotify {
     }
 
     pub fn add_watch(&self, inode: InodeKey, path: String, mask: u32) -> StarryResult<i32> {
-        if mask & IN_ALL_EVENTS == 0
-            || mask & (IN_MASK_ADD | IN_MASK_CREATE) == (IN_MASK_ADD | IN_MASK_CREATE)
-        {
+        if mask == 0 {
             return Err(StarryError::InvalidInput);
         }
-        let add_mask = mask & IN_MASK_ADD != 0;
-        let create_only = mask & IN_MASK_CREATE != 0;
-        let mask = mask & !(IN_MASK_ADD | IN_MASK_CREATE);
 
         let mut state = self.state.lock();
         if let Some((wd, watch)) = state
             .watches
             .iter_mut()
-            .find(|(_, watch)| watch.inode == inode)
+            .find(|(_, watch)| watch.inode == inode && watch.path == path)
         {
-            if create_only {
-                return Err(StarryError::AlreadyExists);
-            }
-            if add_mask {
-                watch.mask |= mask;
-            } else {
-                watch.mask = mask;
-            }
-            if !watch.paths.contains(&path) {
-                watch.paths.push(path);
-            }
+            watch.mask = mask;
             return Ok(*wd);
         }
 
         let wd = state.next_wd;
         state.next_wd = state.next_wd.checked_add(1).ok_or(StarryError::NoMemory)?;
-        state.watches.insert(
-            wd,
-            Watch {
-                inode,
-                paths: alloc::vec![path],
-                mask,
-            },
-        );
+        state.watches.insert(wd, Watch { inode, path, mask });
         Ok(wd)
     }
 
@@ -134,14 +112,14 @@ impl Inotify {
             .iter()
             .filter_map(|(wd, watch)| match parent {
                 _ if exact_mask != 0
-                    && watch.paths.iter().any(|candidate| candidate == path)
+                    && watch.path == path
                     && watch.mask & (exact_mask & IN_ALL_EVENTS) != 0 =>
                 {
                     Some((*wd, exact_mask, None))
                 }
                 Some((parent, name))
                     if parent_mask != 0
-                        && watch.paths.iter().any(|candidate| candidate == parent)
+                        && watch.path == parent
                         && watch.mask & (parent_mask & IN_ALL_EVENTS) != 0 =>
                 {
                     Some((*wd, parent_mask, Some(String::from(name))))
@@ -168,15 +146,10 @@ impl Inotify {
             .watches
             .iter()
             .filter_map(|(wd, watch)| match parent {
-                _ if watch.paths.iter().any(|candidate| candidate == path)
-                    && watch.mask & IN_DELETE_SELF != 0 =>
-                {
+                _ if watch.path == path && watch.mask & IN_DELETE_SELF != 0 => {
                     Some((*wd, IN_DELETE_SELF | dir_mask, None))
                 }
-                Some((parent, name))
-                    if watch.paths.iter().any(|candidate| candidate == parent)
-                        && watch.mask & IN_DELETE != 0 =>
-                {
+                Some((parent, name)) if watch.path == parent && watch.mask & IN_DELETE != 0 => {
                     Some((*wd, IN_DELETE | dir_mask, Some(String::from(name))))
                 }
                 _ => None,
@@ -189,9 +162,7 @@ impl Inotify {
         for (wd, mask, name) in events {
             Self::push_event(&mut state.queue, wd, mask, 0, name.as_deref());
         }
-        state
-            .watches
-            .retain(|_, watch| !watch.paths.iter().any(|candidate| candidate == path));
+        state.watches.retain(|_, watch| watch.path != path);
         drop(state);
         self.wake_readers();
     }
