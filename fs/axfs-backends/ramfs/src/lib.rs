@@ -5,6 +5,8 @@
 
 extern crate alloc;
 
+mod registration;
+
 use alloc::{
     borrow::ToOwned,
     boxed::Box,
@@ -114,6 +116,7 @@ pub type StorageFactory = fn(QuotaCharge, &mut TypeMap) -> Box<dyn FileStorage>;
 /// The supported RAM filesystem configurations.
 pub enum MemoryKind {
     Ramfs,
+    Devtmpfs,
     Tmpfs {
         bytes: Option<u64>,
         inodes: Option<NonZeroU64>,
@@ -141,7 +144,7 @@ pub struct MemoryFs {
 
 #[derive(Debug)]
 struct MemoryMountLease {
-    filesystem: Arc<MemoryFs>,
+    _filesystem: Arc<MemoryFs>,
 }
 
 impl core::fmt::Debug for MemoryFs {
@@ -153,26 +156,6 @@ impl core::fmt::Debug for MemoryFs {
 }
 
 impl FilesystemMountLease for MemoryMountLease {}
-
-impl Drop for MemoryMountLease {
-    fn drop(&mut self) {
-        let last_lease = self.filesystem.mount_lease.lock_irqsave().strong_count() == 0;
-        if !last_lease {
-            return;
-        }
-        let root = self
-            .filesystem
-            .root
-            .lock_irqsave()
-            .as_ref()
-            .and_then(WeakDirEntry::upgrade);
-        if let Some(root) = root {
-            root.as_dir()
-                .expect("memory root directory")
-                .clear_cached_entries();
-        }
-    }
-}
 
 impl Drop for MemoryFs {
     fn drop(&mut self) {
@@ -193,6 +176,7 @@ impl MemoryFs {
     ) -> (Filesystem, Arc<Self>) {
         let (name, fs_type, size_limit, inode_limit) = match kind {
             MemoryKind::Ramfs => ("ramfs", RAMFS_MAGIC, None, None),
+            MemoryKind::Devtmpfs => ("devtmpfs", TMPFS_MAGIC, None, None),
             MemoryKind::Tmpfs { bytes, inodes } => ("tmpfs", TMPFS_MAGIC, bytes, inodes),
         };
         let handle = Arc::new_cyclic(|this| Self {
@@ -302,7 +286,7 @@ impl FilesystemOps for MemoryFs {
             return Some(lease);
         }
         let lease = Arc::new(MemoryMountLease {
-            filesystem: self.self_ref.upgrade().expect("live memory filesystem"),
+            _filesystem: self.self_ref.upgrade().expect("live memory filesystem"),
         });
         *installed = Arc::downgrade(&lease);
         Some(lease)

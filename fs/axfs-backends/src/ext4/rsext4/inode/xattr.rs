@@ -1,4 +1,4 @@
-//! Persistent user xattrs and ext4-to-VFS error translation.
+//! Persistent xattr reads, user-namespace mutations and VFS error translation.
 
 use alloc::vec::Vec;
 
@@ -9,11 +9,18 @@ use super::{Inode, into_vfs_err};
 
 impl XattrOps for Inode {
     fn get_xattr(&self, name: &[u8]) -> VfsResult<Vec<u8>> {
-        let name = Self::user_xattr_name(name)?;
+        let (namespace, name) = if let Some(component) = name.strip_prefix(b"security.") {
+            if component.is_empty() {
+                return Err(VfsError::InvalidInput);
+            }
+            (XattrNamespace::Security, component)
+        } else {
+            (XattrNamespace::User, Self::user_xattr_name(name)?)
+        };
         let mut state = self.fs().lock();
         state
             .ext4
-            .get_xattr(self.number(), XattrNamespace::User, name)
+            .get_xattr(self.number(), namespace, name)
             .map_err(Self::xattr_error)
     }
 

@@ -27,6 +27,7 @@ log = { workspace = true }
 miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
 lru = "0.16"
 rdif-block = { workspace = true }
+ruzstd = { version = "0.9.1", default-features = false, features = ["hash"] }
 scope-local = { workspace = true }
 
 [target.'cfg(not(target_os = "none"))'.dev-dependencies]

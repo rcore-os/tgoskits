@@ -28,13 +28,14 @@ use crab_usb::usb_if::endpoint::{
 };
 #[cfg(feature = "uvc")]
 pub(crate) use manager::{SubmittedTransfer, SubmittedTransferInner};
+pub(super) use tree::DevNamespace;
 
-use self::{irq::manager, manager::UsbFsManager, tree::UsbRootDir};
+use self::{irq::manager, manager::UsbFsManager};
 use crate::{
     Errno, StarryError, StarryResult,
     file::{File as KernelFile, FileLike, IoDst, IoSrc, Kstat},
     mm::{VmMutPtr, VmPtr, vm_load, vm_write_slice},
-    pseudofs::{DirMaker, SimpleDir, SimpleFs},
+    pseudofs::{DirMaker, SimpleFs},
     sync::{Mutex, RawSpinLock},
 };
 
@@ -94,14 +95,10 @@ pub(crate) fn start_event_pump() {
     irq::start_event_pump();
 }
 
-/// Builds the live USB subtree directly in each mounted devtmpfs instance.
-pub(super) fn devtmpfs_directory(fs: Arc<SimpleFs>) -> Option<DirMaker> {
+/// Creates the USB node publisher for the shared writable device namespace.
+pub(super) fn devtmpfs_namespace(fs: Arc<SimpleFs>) -> Option<DevNamespace> {
     let manager = manager().filter(|manager| manager.has_hosts())?;
-    Some(devtmpfs_tree(fs, manager))
-}
-
-fn devtmpfs_tree(fs: Arc<SimpleFs>, manager: Arc<UsbFsManager>) -> DirMaker {
-    SimpleDir::new_maker(fs.clone(), Arc::new(UsbRootDir { fs, manager }))
+    Some(DevNamespace::new(fs, manager))
 }
 
 /// Builds USB enumeration nodes as part of sysfs.
@@ -2173,15 +2170,24 @@ mod reap_tests {
             next_device_num: 2,
             stable_id_to_device_num: Default::default(),
         }]));
-        let fs = SimpleFs::new_with(
+        let mut publisher = None;
+        let _seed = SimpleFs::new_with(
             ax_fs_ng::filesystem_domain(),
-            "devtmpfs".into(),
+            "device-seed".into(),
             0x0102_1994,
-            |fs| devtmpfs_tree(fs, manager.clone()),
+            |fs| {
+                publisher = Some(DevNamespace::new(fs.clone(), manager.clone()));
+                crate::pseudofs::SimpleDir::new_maker(
+                    fs,
+                    Arc::new(crate::pseudofs::DirSchema::new()),
+                )
+            },
         );
+        let (fs, memory) = axfs_backends::memory::devtmpfs_with_handle();
+        publisher.unwrap().sync(&memory, &fs.root_dir());
         let context = FsContext::new(Mountpoint::new_root(&fs).root_location()).unwrap();
         let base = KernelFile::open_device(
-            ax_fs_ng::File::open(&context, "/001/001").unwrap(),
+            ax_fs_ng::File::open(&context, "/bus/usb/001/001").unwrap(),
             O_RDONLY,
         )
         .unwrap();

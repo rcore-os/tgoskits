@@ -305,6 +305,15 @@ pub trait DirNodeOps: NodeOps {
         Ok(has_children)
     }
 
+    /// Classifies a nonempty directory encountered by `rmdir` preflight.
+    ///
+    /// This is queried only after [`Self::has_children`] reports children. It
+    /// does not authorize removal: the parent mutation backend must still
+    /// recheck its own removal conditions when unlinking the entry.
+    fn nonempty_rmdir_error(&self) -> VfsError {
+        VfsError::DirectoryNotEmpty
+    }
+
     /// Returns the directory's mutation operations or the reason it cannot be changed.
     fn mut_ops(&self) -> VfsResult<&dyn DirMutOps> {
         Err(VfsError::OperationNotPermitted)
@@ -326,8 +335,9 @@ pub trait DirMutOps: Send + Sync {
 
     /// Unlinks a directory entry by name.
     ///
-    /// If the entry is a non-empty directory, it should return `ENOTEMPTY`
-    /// error.
+    /// The backend must check directory removal conditions together with the
+    /// mutation and reject nonempty directories with its filesystem-specific
+    /// error. The caller's preflight snapshot is not an atomic admission grant.
     fn unlink(&self, name: &str, is_dir: bool) -> VfsResult<()>;
 
     /// Renames a directory entry, replacing the original entry (dst) if it
@@ -510,6 +520,11 @@ impl DirNode {
     /// Returns whether the directory contains children.
     pub fn has_children(&self) -> VfsResult<bool> {
         self.ops.has_children()
+    }
+
+    /// Classifies a nonempty target for directory-removal preflight.
+    pub fn nonempty_rmdir_error(&self) -> VfsError {
+        self.ops.nonempty_rmdir_error()
     }
 
     /// Creates a directory entry with all of its inode-specific information.

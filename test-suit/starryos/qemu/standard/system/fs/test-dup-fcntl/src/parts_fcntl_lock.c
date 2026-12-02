@@ -2,14 +2,146 @@
 #include "test_helpers.h"
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <string.h>
 #include <errno.h>
+#include <sched.h>
+#include <time.h>
+
+static void query_socket_lock_from_child(const int pair[2], int expect_conflict)
+{
+    pid_t child = fork();
+    if (child == 0) {
+        struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_END};
+        int rc = fcntl(pair[0], F_SETLK, &lock);
+        int expected = expect_conflict ? rc == -1 && (errno == EAGAIN || errno == EACCES)
+                                       : rc == 0;
+        _exit(expected && fcntl(pair[1], F_SETLK, &lock) == 0 ? 0 : 1);
+    }
+
+    int status;
+    CHECK(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0, "POSIX locks follow socket inode identity across fork");
+}
+
+static void check_socket_identity(int fd, ino_t inode)
+{
+    struct stat status = {0};
+    CHECK_RET(fstat(fd, &status), 0, "stat a socket descriptor");
+    CHECK(status.st_ino == inode && inode != 0, "socket inode identity is stable");
+    char path[64], expected[64], target[128];
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+    int length = snprintf(expected, sizeof(expected), "socket:[%llu]", (unsigned long long)inode);
+    ssize_t count = readlink(path, target, sizeof(target));
+    CHECK(count == length && memcmp(target, expected, (size_t)length) == 0,
+          "proc-fd socket link agrees with fstat inode");
+}
+
+static int child_is_sleeping(pid_t child)
+{
+    char path[64], content[512];
+    snprintf(path, sizeof(path), "/proc/%d/stat", child);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    ssize_t count = read(fd, content, sizeof(content) - 1);
+    close(fd);
+    if (count <= 0) return 0;
+    content[count] = 0;
+    char *name_end = strrchr(content, ')');
+    return name_end && name_end[1] == ' ' && name_end[2] == 'S';
+}
+
+static void check_blocked_socket_lock(int fd)
+{
+    struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+    CHECK_RET(fcntl(fd, F_SETLK, &lock), 0, "hold the socket record lock");
+    int ready[2];
+    int pipe_result = pipe(ready);
+    CHECK_RET(pipe_result, 0, "create socket waiter synchronization pipe");
+    if (pipe_result < 0) {
+        lock.l_type = F_UNLCK;
+        fcntl(fd, F_SETLK, &lock);
+        return;
+    }
+    pid_t child = fork();
+    if (child < 0) {
+        CHECK(0, "fork socket record-lock waiter");
+        close(ready[0]);
+        close(ready[1]);
+        lock.l_type = F_UNLCK;
+        fcntl(fd, F_SETLK, &lock);
+        return;
+    }
+    if (child == 0) {
+        close(ready[0]);
+        char value = 'r';
+        int ok = write(ready[1], &value, 1) == 1;
+        close(ready[1]);
+        ok = ok && fcntl(fd, F_SETLKW, &lock) == 0;
+        _exit(ok ? 0 : 1);
+    }
+    close(ready[1]);
+    char value;
+    CHECK(child > 0 && read(ready[0], &value, 1) == 1, "socket lock waiter is ready");
+    close(ready[0]);
+    struct timespec start, now;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    int blocked = 0;
+    do {
+        blocked = child_is_sleeping(child);
+        if (blocked) break;
+        sched_yield();
+        clock_gettime(CLOCK_MONOTONIC, &now);
+    } while (now.tv_sec - start.tv_sec < 3);
+    CHECK(blocked, "socket waiter actually parks before the owner releases its lock");
+    lock.l_type = F_UNLCK;
+    CHECK_RET(fcntl(fd, F_SETLK, &lock), 0, "release the socket lock and wake its waiter");
+    int status = 0;
+    CHECK(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0, "blocking socket lock waiter makes progress");
+}
+
+static void test_socket_record_locks(void)
+{
+    int pair[2];
+    int rc = socketpair(AF_UNIX, SOCK_DGRAM, 0, pair);
+    CHECK_RET(rc, 0, "create a Unix socketpair for record locking");
+    if (rc < 0)
+        return;
+
+    struct stat endpoints[2] = {{0}};
+    CHECK_RET(fstat(pair[0], &endpoints[0]), 0, "stat first socketpair endpoint");
+    CHECK_RET(fstat(pair[1], &endpoints[1]), 0, "stat second socketpair endpoint");
+    CHECK(endpoints[0].st_ino != 0 && endpoints[1].st_ino != 0 &&
+          endpoints[0].st_ino != endpoints[1].st_ino, "socketpair endpoint inodes differ");
+    check_socket_identity(pair[0], endpoints[0].st_ino);
+    check_socket_identity(pair[1], endpoints[1].st_ino);
+    struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_CUR};
+    rc = fcntl(pair[0], F_SETLKW, &lock);
+    CHECK_RET(rc, 0, "F_SETLKW locks a Unix socket inode");
+    if (rc == 0) {
+        query_socket_lock_from_child(pair, 1);
+        int duplicate = dup(pair[0]);
+        CHECK(duplicate >= 0, "duplicate socket descriptor");
+        if (duplicate >= 0) {
+            check_socket_identity(duplicate, endpoints[0].st_ino);
+            close(duplicate);
+            query_socket_lock_from_child(pair, 0);
+        }
+    }
+    check_blocked_socket_lock(pair[0]);
+    close(pair[0]);
+    close(pair[1]);
+}
 
 int parts_fcntl_lock(void)
 {
+    for (int round = 0; round < 3; round++)
+        test_socket_record_locks();
+
     int fd;
     struct flock flk;
 

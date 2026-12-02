@@ -616,14 +616,19 @@ pub fn sys_mount(
         return Ok(0);
     }
 
+    // Copy option bytes before target lookup; semantic parsing follows lookup.
+    let parameters = if data.is_null() {
+        None
+    } else {
+        Some(vm_load_string(current, data.cast())?)
+    };
     let filesystem = ax_fs_ng::filesystem_domain()
         .filesystem_types()
         .find(&fs_type)
         .ok_or(StarryError::NoSuchDevice)?;
     let target = fs_context.lock().resolve(target)?;
     let mut backend = filesystem.create_context()?;
-    if !data.is_null() {
-        let parameters = vm_load_string(current, data.cast())?;
+    if let Some(parameters) = parameters {
         backend.configure_legacy(&parameters)?;
     }
     let filesystem = backend.create(MountRequest {

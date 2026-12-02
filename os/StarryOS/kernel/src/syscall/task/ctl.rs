@@ -445,6 +445,16 @@ pub fn sys_prctl(
     debug!("sys_prctl <= option: {option}, args: {arg2}, {arg3}, {arg4}, {arg5}");
 
     match option {
+        PR_GET_TIMERSLACK => {
+            let scheduling = current.as_thread().scheduling_state();
+            return Ok(scheduling.timer_slack_ns().min(usize::MAX as u64) as isize);
+        }
+        PR_SET_TIMERSLACK => {
+            current
+                .as_thread()
+                .scheduling_state()
+                .set_timer_slack_ns(arg2, current.base_policy());
+        }
         PR_SET_NAME => {
             let mut name = [0u8; 15];
             let mut user_name = VmBytes::new(current, arg2 as *const u8, name.len());

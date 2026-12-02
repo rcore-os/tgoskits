@@ -1,6 +1,7 @@
 //! Special devices
 
 mod axivc;
+mod block;
 pub(crate) mod card0;
 #[cfg(feature = "rknpu")]
 pub(crate) mod card1;
@@ -24,6 +25,7 @@ pub(crate) mod r#loop;
 mod memtrack;
 #[cfg(feature = "jpeg")]
 mod mpp_service;
+mod namespace;
 mod net;
 #[cfg(feature = "sg2002")]
 mod pinmux;
@@ -61,7 +63,10 @@ use alloc::{
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use ax_lazyinit::OnceLock;
-use axfs_ng_vfs::{DeviceId, Filesystem, NodeFlags, SpecialNodeKind, VfsError, VfsResult};
+use axfs_ng_vfs::{
+    DeviceId, Filesystem, MetadataUpdate, NodeFlags, NodeOps, NodePermission, SpecialNodeKind,
+    VfsError, VfsResult,
+};
 
 use crate::{device::BlockDeviceDriver, sync::Mutex};
 
@@ -131,16 +136,32 @@ pub(crate) fn new_devfs(root_mount_device: u64) -> VfsResult<Filesystem> {
     for (_, id, driver) in &memory_devices {
         crate::device::register_char(*id, driver.clone())?;
     }
-    let block_nodes = registered_block_nodes()?;
-    Ok(SimpleFs::new_with(
-        ax_fs_ng::filesystem_domain(),
-        "devtmpfs".into(),
-        0x01021994,
-        move |fs| builder(fs, root_mount_device, memory_devices, block_nodes),
-    ))
+    let (block_nodes, loop_control) = registered_block_nodes()?;
+    namespace::create(move |fs| {
+        builder(
+            fs,
+            root_mount_device,
+            memory_devices,
+            block_nodes,
+            loop_control,
+        )
+    })
 }
 
-fn registered_block_nodes() -> VfsResult<Vec<BlockNode>> {
+pub(crate) fn sync_device_nodes() {
+    namespace::sync();
+}
+
+fn seed_devfs(builder: impl FnOnce(Arc<SimpleFs>) -> DirMaker) -> Filesystem {
+    SimpleFs::new_with(
+        ax_fs_ng::filesystem_domain(),
+        "device-seed".into(),
+        0x01021994,
+        builder,
+    )
+}
+
+fn registered_block_nodes() -> VfsResult<(Vec<BlockNode>, Arc<r#loop::LoopControl>)> {
     let mut nodes = Vec::new();
     for volume in ax_fs_ng::root::block_device_nodes()? {
         let name = volume
@@ -155,18 +176,15 @@ fn registered_block_nodes() -> VfsResult<Vec<BlockNode>> {
             Arc::new(PhysicalBlock(volume)) as Arc<dyn BlockDeviceDriver>,
         ));
     }
-    for minor in 0..16 {
-        let id = DeviceId::new(7, minor);
-        nodes.push((
-            format!("loop{minor}"),
-            id,
-            Arc::new(r#loop::LoopDevice::new(minor, id)),
-        ));
+    let loop_control = r#loop::LoopControl::new();
+    for (index, id, driver) in loop_control.devices() {
+        nodes.push((format!("loop{index}"), id, driver));
     }
+    crate::device::register_char(DeviceId::new(10, 237), loop_control.clone())?;
     for (_, id, driver) in &nodes {
         crate::device::register_block(*id, driver.clone())?;
     }
-    Ok(nodes)
+    Ok((nodes, loop_control))
 }
 
 pub(crate) fn init_drm_kapi() {
@@ -231,17 +249,26 @@ impl BlockDeviceDriver for PhysicalBlock {
             &self.0.descriptor,
             kind,
             readonly,
-        )
+        )?
+        .with_device(self.0.device)
     }
 }
 
 impl DeviceDriver for PhysicalBlock {
-    fn len(&self) -> VfsResult<u64> {
-        Ok(self.0.region.num_blocks() * self.0.handle.device_info().logical_block_size as u64)
+    fn ioctl(&self, current: &crate::task::UserTaskRef, cmd: u32, arg: usize) -> VfsResult<usize> {
+        block::ioctl(self, current, cmd, arg)
     }
 
-    fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
-        Err(VfsError::Io)
+    fn len(&self) -> VfsResult<u64> {
+        self.0
+            .region
+            .num_blocks()
+            .checked_mul(self.0.handle.device_info().logical_block_size as u64)
+            .ok_or(VfsError::ValueOverflow)
+    }
+
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+        self.0.read_at(offset, buf)
     }
 
     fn write_at(&self, _buf: &[u8], _offset: u64) -> VfsResult<usize> {
@@ -249,7 +276,7 @@ impl DeviceDriver for PhysicalBlock {
     }
 
     fn flags(&self) -> NodeFlags {
-        NodeFlags::NON_CACHEABLE
+        NodeFlags::NON_CACHEABLE | NodeFlags::BLOCKING
     }
 }
 
@@ -512,6 +539,7 @@ fn builder(
     root_mount_device: u64,
     memory_devices: impl IntoIterator<Item = MemoryDevice>,
     block_nodes: Vec<BlockNode>,
+    loop_control: Arc<r#loop::LoopControl>,
 ) -> DirMaker {
     let mut root = DirSchema::new();
     let pts_instance = tty::PtsInstance::new(tty::DevPtsOptions::root());
@@ -555,10 +583,13 @@ fn builder(
         );
     }
     for (name, id, driver) in block_nodes {
-        root.add(
-            name,
-            DeviceNode::new(fs.clone(), SpecialNodeKind::BlockDevice, id, driver).into_ops(),
-        );
+        let node = DeviceNode::new(fs.clone(), SpecialNodeKind::BlockDevice, id, driver);
+        node.update_metadata(MetadataUpdate {
+            mode: Some(NodePermission::from_bits_truncate(0o600)),
+            ..Default::default()
+        })
+        .expect("block node metadata");
+        root.add(name, node.into_ops());
     }
     if ax_display::has_display() {
         root.add(
@@ -777,11 +808,6 @@ fn builder(
         "net",
         SimpleDir::new_maker(fs.clone(), Arc::new(net::net_dir(fs.clone()))),
     );
-    if let Some(usb) = super::usbfs::devtmpfs_directory(fs.clone()) {
-        let mut bus_dir = DirSchema::new();
-        bus_dir.add("usb", usb);
-        root.add("bus", SimpleDir::new_maker(fs.clone(), Arc::new(bus_dir)));
-    }
 
     let mut dri_dir = DirSchema::new();
     if let Some(drm) = ax_drm::device() {
@@ -861,6 +887,20 @@ fn builder(
     }
     root.add("dri", SimpleDir::new_maker(fs.clone(), Arc::new(dri_dir)));
 
+    let control = DeviceNode::new(
+        fs.clone(),
+        SpecialNodeKind::CharacterDevice,
+        DeviceId::new(10, 237),
+        loop_control,
+    );
+    control
+        .update_metadata(MetadataUpdate {
+            mode: Some(NodePermission::from_bits_truncate(0o600)),
+            ..Default::default()
+        })
+        .expect("loop control metadata");
+    root.add("loop-control", control.into_ops());
+
     // Input devices
     root.add(
         "input",
@@ -928,15 +968,7 @@ fn builder(
             );
         }
     }
-    #[cfg(feature = "uvc")]
-    {
-        SimpleDir::new_maker(fs.clone(), Arc::new(video_dir::UvcDevRoot::new(root, fs)))
-    }
-
-    #[cfg(not(feature = "uvc"))]
-    {
-        SimpleDir::new_maker(fs, Arc::new(root))
-    }
+    SimpleDir::new_maker(fs, Arc::new(root))
 }
 
 fn descriptor_symlink(fs: Arc<SimpleFs>, target: &'static str) -> Arc<SimpleSymlink> {

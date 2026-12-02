@@ -28,6 +28,7 @@ mod signal;
 mod signal_publication;
 mod stat;
 mod thread;
+mod thread_scheduling;
 mod timer;
 #[cfg(target_arch = "loongarch64")]
 mod unaligned;
@@ -274,6 +275,10 @@ impl ProcessData {
         self.cgroup.current()
     }
 
+    pub(crate) fn cgroup_snapshot(&self) -> crate::cgroup::MembershipSnapshot {
+        self.cgroup.snapshot()
+    }
+
     /// Moves this live process under its per-generation transaction.
     pub(crate) fn migrate_cgroup(
         &self,
@@ -296,7 +301,11 @@ impl ProcessData {
         &self,
         task: ax_cgroup::ProcessId,
         transition: impl FnOnce() -> ThreadExit,
-    ) -> (ThreadExit, ax_cgroup::CgroupResult<()>) {
+    ) -> (
+        ThreadExit,
+        ax_cgroup::CgroupResult<()>,
+        Option<crate::cgroup::MembershipSnapshot>,
+    ) {
         self.cgroup.finish_thread_exit(task, transition)
     }
 
@@ -428,7 +437,8 @@ pub(crate) mod process_group_probe {
         ARMED.store(true, Ordering::Release);
         ProbeWindow {
             acquisitions: ACQUISITIONS.load(Ordering::Acquire),
-            acquisitions_with_irqs_disabled: ACQUISITIONS_WITH_IRQS_DISABLED.load(Ordering::Acquire),
+            acquisitions_with_irqs_disabled: ACQUISITIONS_WITH_IRQS_DISABLED
+                .load(Ordering::Acquire),
         }
     }
 
