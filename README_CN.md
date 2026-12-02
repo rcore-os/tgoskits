@@ -110,9 +110,9 @@ cargo xtask axvisor qemu --arch aarch64
 
 欢迎通过 Issue 和 Pull Request 参与 TGOSKits，贡献时请遵循以下规则：
 
-1. 认领已纳入当季计划的 Issue，并在 `Assignees` 中设置实际负责人。
-2. 基于 `dev` 开发，每个 PR 关联一个执行 Issue；未关联 Issue 的 PR 不予处理。
-3. PR 正文包含“当前问题、修改方案、测试验证”，当前问题可以适当引用 Issue 内容。
+1. 缺陷修复 PR 可以不关联 Issue。其他改动先认领已纳入当季计划的执行 Issue，在 `Assignees` 中设置实际负责人，并在 PR 中关联该 Issue。
+2. 基于 `dev` 开发。
+3. PR 正文包含“当前问题、修改方案、测试验证”。缺陷修复还应写清触发条件、影响和复现或回归证据。
 4. 按改动范围完成必要验证，在 PR 中记录实际结果和未验证范围。
 
 季度规划、Issue 拆分、检查命令和稳定版本发布的完整要求见[贡献指南](./docs/community/contributing.md)。
