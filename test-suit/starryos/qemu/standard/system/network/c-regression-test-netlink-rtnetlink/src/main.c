@@ -7,12 +7,15 @@
 // We inline the netlink uapi structs because musl does not ship
 // <linux/netlink.h> / <linux/rtnetlink.h>.
 
+#define _GNU_SOURCE
 #include "test_framework.h"
 
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #ifndef AF_NETLINK
@@ -65,6 +68,7 @@ struct rtattr_inl {
 
 #define NLMSG_REQUEST 0x01
 #define NLMSG_DUMP    0x300
+#define NLMSG_ERROR   2
 #define NLMSG_DONE    3
 #define RTM_GETLINK   18
 #define RTM_NEWLINK   16
@@ -75,6 +79,8 @@ struct rtattr_inl {
 #define AF_INET_INL   2
 #define RT_TABLE_MAIN 254
 #define RTN_UNICAST   1
+#define RTM_F_CLONED  0x200
+#define RTM_F_PREFIX  0x800
 
 #define RTA_GATEWAY   5
 #define RTA_OIF       4
@@ -106,44 +112,132 @@ struct rtattr_inl {
 #define IFLA_RTA(r) ((struct rtattr_inl *)(((char *)(r)) + NLMSG_ALIGN(sizeof(struct ifinfomsg_inl))))
 #define RTM_RTA(r) ((struct rtattr_inl *)(((char *)(r)) + NLMSG_ALIGN(sizeof(struct rtmsg_inl))))
 
-static void check_getroute_dump(int fd) {
+static void check_route_frame_bounds(int fd) {
+    const struct {
+        const char *name;
+        size_t supplied;
+        unsigned int declared;
+    } frames[] = {
+        {"truncated netlink header", sizeof(struct nlmsghdr_inl) - 1,
+         sizeof(struct nlmsghdr_inl) + sizeof(struct rtmsg_inl)},
+        {"declared frame exceeds datagram", NLMSG_LENGTH(1),
+         sizeof(struct nlmsghdr_inl) + sizeof(struct rtmsg_inl)},
+    };
+    for (size_t i = 0; i < sizeof(frames) / sizeof(frames[0]); i++) {
+        struct {
+            struct nlmsghdr_inl header;
+            struct rtmsg_inl route;
+        } request = {0};
+        request.header.nlmsg_len = frames[i].declared;
+        request.header.nlmsg_type = RTM_GETROUTE;
+        request.header.nlmsg_flags = NLMSG_REQUEST | NLMSG_DUMP;
+        request.header.nlmsg_seq = 0x4000 + (unsigned int)i;
+        request.route.rtm_family = AF_INET_INL;
+        printf("route frame %s: supplied=%zu declared=%u\n", frames[i].name,
+               frames[i].supplied, frames[i].declared);
+        CHECK_RET(syscall(SYS_sendto, fd, &request, frames[i].supplied, 0, NULL, 0),
+                  (ssize_t)frames[i].supplied,
+                  "netlink send consumes an incomplete frame without parsing it");
+        struct pollfd ready = {.fd = fd, .events = POLLIN};
+        int result = poll(&ready, 1, 0);
+        CHECK(result == 0, "incomplete route frame does not enqueue a reply");
+        if (result > 0) {
+            unsigned char discard[8192];
+            (void)syscall(SYS_recvfrom, fd, discard, sizeof(discard), MSG_DONTWAIT,
+                          NULL, NULL);
+        }
+    }
+
+
+}
+
+struct route_dump_case {
+    const char *name;
+    size_t payload_length;
+    unsigned char family;
+    unsigned char table;
+    unsigned int route_flags;
+    int expect_default;
+};
+
+static void check_getroute_dump(int fd, const struct route_dump_case *test) {
+    static unsigned int sequence = 0x4100;
     struct {
         struct nlmsghdr_inl nh;
         struct rtmsg_inl rtm;
     } req = {0};
-    req.nh.nlmsg_len = sizeof(req);
+    const size_t request_length = NLMSG_LENGTH(test->payload_length);
+    req.nh.nlmsg_len = request_length;
     req.nh.nlmsg_type = RTM_GETROUTE;
     req.nh.nlmsg_flags = NLMSG_REQUEST | NLMSG_DUMP;
-    req.nh.nlmsg_seq = 2;
-    req.rtm.rtm_family = AF_INET_INL;
+    req.nh.nlmsg_seq = ++sequence;
+    req.rtm.rtm_family = test->family;
+    req.rtm.rtm_table = test->table;
+    req.rtm.rtm_flags = test->route_flags;
+    printf("route dump %s: payload=%zu family=%u table=%u flags=%u\n",
+           test->name, test->payload_length, test->family, test->table,
+           test->route_flags);
 
-    ssize_t sent = send(fd, &req, sizeof(req), 0);
-    CHECK(sent == (ssize_t)sizeof(req), "send(RTM_GETROUTE) drained by kernel");
+    struct iovec payload = {.iov_base = &req, .iov_len = request_length};
+    struct msghdr message = {.msg_iov = &payload, .msg_iovlen = 1};
+    /* NetworkManager sends rtgenmsg through sendmsg; keep full-header sendto
+     * coverage alongside that actual vectored request boundary. */
+    ssize_t sent = test->payload_length == 1
+        ? syscall(SYS_sendmsg, fd, &message, 0)
+        : syscall(SYS_sendto, fd, &req, request_length, 0, NULL, 0);
+    CHECK(sent == (ssize_t)request_length, "send(RTM_GETROUTE) accepts the request");
+    if (sent != (ssize_t)request_length) {
+        return;
+    }
 
-    char buf[4096];
+    union {
+        struct nlmsghdr_inl alignment;
+        unsigned char bytes[8192];
+    } buf;
     int saw_default = 0;
     int saw_gateway = 0;
     int saw_oif = 0;
     int saw_priority = 0;
     int saw_done = 0;
-    while (!saw_done) {
-        errno = 0;
-        ssize_t n = read(fd, buf, sizeof(buf));
+    int saw_error = 0;
+    for (int batch = 0; batch < 16 && !saw_done && !saw_error; batch++) {
+        struct pollfd ready = {.fd = fd, .events = POLLIN};
+        int result = poll(&ready, 1, 2000);
+        CHECK(result == 1 && (ready.revents & POLLIN), "route dump response becomes readable");
+        if (result != 1 || !(ready.revents & POLLIN)) {
+            break;
+        }
+        ssize_t n = syscall(SYS_recvfrom, fd, buf.bytes, sizeof(buf.bytes),
+                            MSG_DONTWAIT, NULL, NULL);
         CHECK(n > 0, "read(RTM_GETROUTE response) returns data");
         if (n <= 0) {
             break;
         }
         int remaining = (int)n;
-        for (struct nlmsghdr_inl *nh = (struct nlmsghdr_inl *)buf; NLMSG_OK(nh, remaining);
-             nh = NLMSG_NEXT(nh, remaining)) {
+        for (struct nlmsghdr_inl *nh = (struct nlmsghdr_inl *)buf.bytes;
+             NLMSG_OK(nh, remaining); nh = NLMSG_NEXT(nh, remaining)) {
+            CHECK(nh->nlmsg_seq == sequence, "route dump preserves the request sequence");
             if (nh->nlmsg_type == NLMSG_DONE) {
                 saw_done = 1;
+                break;
+            }
+            if (nh->nlmsg_type == NLMSG_ERROR) {
+                int error = 0;
+                if (nh->nlmsg_len >= NLMSG_LENGTH(sizeof(error))) {
+                    memcpy(&error, NLMSG_DATA(nh), sizeof(error));
+                }
+                printf("route dump %s: NLMSG_ERROR=%d\n", test->name, error);
+                saw_error = 1;
                 break;
             }
             if (nh->nlmsg_type != RTM_NEWROUTE) {
                 continue;
             }
-
+            CHECK(nh->nlmsg_len >= NLMSG_LENGTH(sizeof(struct rtmsg_inl)),
+                  "route reply contains a complete route header");
+            if (nh->nlmsg_len < NLMSG_LENGTH(sizeof(struct rtmsg_inl))) {
+                continue;
+            }
             struct rtmsg_inl *rtm = NLMSG_DATA(nh);
             if (rtm->rtm_family != AF_INET_INL || rtm->rtm_dst_len != 0 ||
                 rtm->rtm_table != RT_TABLE_MAIN || rtm->rtm_type != RTN_UNICAST) {
@@ -167,10 +261,14 @@ static void check_getroute_dump(int fd) {
             }
         }
     }
-    CHECK(saw_default, "RTM_GETROUTE reports an IPv4 main-table default route");
-    CHECK(saw_gateway, "default route includes RTA_GATEWAY");
-    CHECK(saw_oif, "default route includes RTA_OIF");
-    CHECK(saw_priority, "default route includes RTA_PRIORITY");
+    CHECK(!saw_error, "a legacy route dump is not rejected with NLMSG_ERROR");
+    CHECK(saw_default == test->expect_default,
+          "route dump applies legacy default-route selection");
+    if (test->expect_default) {
+        CHECK(saw_gateway, "default route includes RTA_GATEWAY");
+        CHECK(saw_oif, "default route includes RTA_OIF");
+        CHECK(saw_priority, "default route includes RTA_PRIORITY");
+    }
     CHECK(saw_done, "RTM_GETROUTE dump ends with NLMSG_DONE");
 }
 
@@ -250,7 +348,25 @@ int main(void) {
     CHECK(saw_lo, "RTM_GETLINK includes loopback ifname");
     CHECK(saw_done, "RTM_GETLINK dump ends with NLMSG_DONE");
 
-    check_getroute_dump(fd);
+    check_route_frame_bounds(fd);
+
+    /* Fresh netlink sockets use Linux's non-strict dump contract. A family
+     * byte is sufficient; optional rtmsg fields only supply legacy flags. */
+    const struct route_dump_case routes[] = {
+        {"full IPv4", sizeof(struct rtmsg_inl), AF_INET_INL, 0, 0, 1},
+        {"rtgenmsg IPv4", 1, AF_INET_INL, 0, 0, 1},
+        {"rtgenmsg all families", 1, AF_UNSPEC, 0, 0, 1},
+        {"padded family header", 4, AF_INET_INL, 0, 0, 1},
+        {"legacy table field is not a filter", sizeof(struct rtmsg_inl),
+         AF_INET_INL, 255, 0, 1},
+        {"prefix dump excludes IPv4 routes", sizeof(struct rtmsg_inl),
+         AF_INET_INL, 0, RTM_F_PREFIX, 0},
+        {"legacy cloned flag preserves ordinary routes", sizeof(struct rtmsg_inl),
+         AF_INET_INL, 0, RTM_F_CLONED, 1},
+    };
+    for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {
+        check_getroute_dump(fd, &routes[i]);
+    }
 
     int fl = fcntl(fd, F_GETFL, 0);
     CHECK_RET(fcntl(fd, F_SETFL, fl | O_NONBLOCK), 0, "F_SETFL O_NONBLOCK");
