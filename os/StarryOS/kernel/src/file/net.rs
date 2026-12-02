@@ -196,6 +196,13 @@ impl Socket {
         self.ip_domain
     }
 
+    pub(crate) fn is_inet(&self) -> bool {
+        matches!(
+            &self.inner,
+            SocketInner::Tcp(_) | SocketInner::Udp(_) | SocketInner::Raw(_)
+        )
+    }
+
     pub(crate) fn is_unix(&self) -> bool {
         matches!(&self.inner, SocketInner::Unix(_))
     }

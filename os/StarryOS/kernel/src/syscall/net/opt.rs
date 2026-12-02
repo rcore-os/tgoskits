@@ -623,10 +623,7 @@ pub fn sys_getsockopt(
     }
 
     if level == PROTO_IP && optname == linux_raw_sys::net::IP_PKTINFO {
-        if !matches!(
-            socket.ip_domain(),
-            linux_raw_sys::net::AF_INET | linux_raw_sys::net::AF_INET6
-        ) {
+        if !socket.is_inet() {
             return Err(StarryError::OperationNotSupported);
         }
         let mut enabled = false;
@@ -845,10 +842,7 @@ pub fn sys_setsockopt(
     }
 
     if level == PROTO_IP && optname == linux_raw_sys::net::IP_PKTINFO {
-        if !matches!(
-            socket.ip_domain(),
-            linux_raw_sys::net::AF_INET | linux_raw_sys::net::AF_INET6
-        ) {
+        if !socket.is_inet() {
             return Err(StarryError::OperationNotSupported);
         }
         let enabled = match optlen as i32 {

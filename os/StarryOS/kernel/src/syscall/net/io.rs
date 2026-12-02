@@ -151,12 +151,7 @@ fn send_impl(
         if control.credentials.is_some() && !socket.is_unix() {
             return Err(StarryError::InvalidInput);
         }
-        if control.ipv4_packet_info.is_some()
-            && !matches!(
-                socket.ip_domain(),
-                linux_raw_sys::net::AF_INET | linux_raw_sys::net::AF_INET6
-            )
-        {
+        if control.ipv4_packet_info.is_some() && !socket.is_inet() {
             return Err(StarryError::InvalidInput);
         }
         let addr = if addr.is_null() {
