@@ -175,6 +175,11 @@ impl GeneralOptions {
         self.recv_packet_info.load(Ordering::Relaxed)
     }
 
+    /// Updates the socket's IPv4 packet-information receive policy.
+    pub fn set_recv_packet_info(&self, enabled: bool) {
+        self.recv_packet_info.store(enabled, Ordering::Relaxed);
+    }
+
     /// Returns whether IPv6 traffic-class ancillary data is enabled for receive calls.
     pub fn recv_traffic_class(&self) -> bool {
         self.recv_traffic_class.load(Ordering::Relaxed)
@@ -314,7 +319,7 @@ impl Configurable for GeneralOptions {
                 self.set_recv_tos(*enabled);
             }
             O::RecvPacketInfo(enabled) => {
-                self.recv_packet_info.store(*enabled, Ordering::Relaxed);
+                self.set_recv_packet_info(*enabled);
             }
             O::RecvTrafficClass(enabled) => {
                 self.set_recv_traffic_class(*enabled);

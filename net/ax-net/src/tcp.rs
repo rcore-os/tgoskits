@@ -95,7 +95,7 @@ pub struct TcpSocket {
     bound_registered: AtomicBool,
 
     /// Shared socket options and blocking helpers.
-    general: GeneralOptions,
+    general: Arc<GeneralOptions>,
     /// IPv4 option state shared only with this socket's listener registration.
     ip_options: Arc<TcpIpOptions>,
     /// Pending Linux errno-style connection error.
@@ -130,6 +130,8 @@ impl TcpSocket {
     pub fn new() -> NetResult<Self> {
         let rx_buffer = allocate_stream_buffer(TCP_RX_BUF_LEN)?;
         let tx_buffer = allocate_stream_buffer(TCP_TX_BUF_LEN)?;
+        let general = Arc::new(GeneralOptions::new(1, 2, 6));
+        let ip_options = Arc::new(TcpIpOptions::new(Default::default(), general.clone()));
         Ok(Self {
             state: StateLock::new(State::Idle),
             handle: SOCKET_SET.add(smol::Socket::new(
@@ -141,8 +143,8 @@ impl TcpSocket {
             tos_key: RawSpinLock::new(None),
             bound_registered: AtomicBool::new(false),
 
-            general: GeneralOptions::new(1, 2, 6), // SOCK_STREAM
-            ip_options: Arc::default(),
+            general,
+            ip_options,
             pending_error: AtomicI32::new(0),
             keep_idle_secs: AtomicU32::new(TCP_KEEPIDLE_DEFAULT_SECS),
             keep_interval_secs: AtomicU32::new(TCP_KEEPINTVL_DEFAULT_SECS),
@@ -169,6 +171,8 @@ impl TcpSocket {
 
     /// Creates a new TCP socket that is already connected.
     fn new_connected(accepted: AcceptedTcp) -> Self {
+        let general = Arc::new(GeneralOptions::new(1, 2, 6));
+        let ip_options = Arc::new(TcpIpOptions::new(accepted.ip_options, general.clone()));
         let result = Self {
             state: StateLock::new(State::Connected),
             handle: accepted.handle,
@@ -177,8 +181,8 @@ impl TcpSocket {
             tos_key: RawSpinLock::new(None),
             bound_registered: AtomicBool::new(false),
 
-            general: GeneralOptions::new(1, 2, 6), // SOCK_STREAM
-            ip_options: Arc::new(TcpIpOptions::new(accepted.ip_options)),
+            general,
+            ip_options,
             pending_error: AtomicI32::new(0),
             keep_idle_secs: AtomicU32::new(TCP_KEEPIDLE_DEFAULT_SECS),
             keep_interval_secs: AtomicU32::new(TCP_KEEPINTVL_DEFAULT_SECS),
@@ -440,6 +444,13 @@ impl Configurable for TcpSocket {
         if let O::IpTos(tos) = option {
             self.general.set_ip_tos(*tos);
             self.sync_egress_ip_tos();
+            return Ok(true);
+        }
+
+        if let O::RecvPacketInfo(enabled) = option {
+            let sockets = SOCKET_SET.inner.lock();
+            LISTEN_TABLE.freeze_ready_ip_options(&self.ip_options, &sockets);
+            self.general.set_recv_packet_info(*enabled);
             return Ok(true);
         }
 
