@@ -31,9 +31,9 @@ use crate::{
         SimpleDirOps, SimpleFile, SimpleFileOperation, SimpleFs, SimpleSymlink, SpecialFsFile,
     },
     task::{
-        Cred, PidNamespaceRef, PidNumber, PidView, Process, ProcessData, ROOT_PID_NS, TaskStat,
-        TgidNumber, Thread, TidNumber, UserTaskRef, WeakUserTaskRef, current_user_task, processes,
-        tasks,
+        Cred, PidIdentity, PidNamespaceRef, PidNumber, PidView, Process, ProcessData, ROOT_PID_NS,
+        TaskStat, TgidNumber, Thread, TidNumber, UserTaskRef, WeakUserTaskRef, current_user_task,
+        processes, tasks,
     },
 };
 
@@ -1265,6 +1265,45 @@ impl SimpleDirOps for NsDir {
     }
 }
 
+fn proc_cgroup_file(fs: Arc<SimpleFs>, identity: Arc<PidIdentity>) -> NodeOpsMux {
+    SimpleFile::new_regular(fs, move || {
+        let reader = current_user_task();
+        let namespaces = reader.as_thread().proc_data.namespace_snapshot();
+        let reader_root = namespaces.cgroup_ns.lock().root();
+        let membership = identity.cgroup_snapshot().ok_or(VfsError::NotFound)?;
+        Ok(membership.proc_line(&reader_root))
+    })
+    .into()
+}
+
+// The zombie retains generation-owned attributes without a live thread or MM.
+struct ZombieDir {
+    fs: Arc<SimpleFs>,
+    identity: Arc<PidIdentity>,
+}
+
+impl SimpleDirOps for ZombieDir {
+    fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
+        if self.identity.is_zombie() {
+            Box::new(iter::once(Cow::Borrowed("cgroup")))
+        } else {
+            Box::new(iter::empty())
+        }
+    }
+
+    fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux> {
+        if name == "cgroup" && self.identity.is_zombie() {
+            Ok(proc_cgroup_file(self.fs.clone(), self.identity.clone()))
+        } else {
+            Err(VfsError::NotFound)
+        }
+    }
+
+    fn is_cacheable(&self) -> bool {
+        false
+    }
+}
+
 /// The /proc/[pid] directory
 struct ThreadDir {
     fs: Arc<SimpleFs>,
@@ -1544,6 +1583,9 @@ impl SimpleDirOps for ThreadDir {
 
     fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux> {
         let fs = self.fs.clone();
+        if name == "cgroup" {
+            return Ok(proc_cgroup_file(fs, self.proc_data.identity()));
+        }
         let task = require_proc_task(&self.task)?;
         Ok(
             match name
@@ -1867,20 +1909,7 @@ impl SimpleDirOps for ThreadDir {
                     }),
                 )
                 .into(),
-                ThreadEntry::Cgroup => SimpleFile::new_regular(fs, move || {
-                    let reader = current_user_task();
-                    let reader_cgroup_ns = reader
-                        .as_thread()
-                        .proc_data
-                        .namespace_snapshot()
-                        .cgroup_ns
-                        .clone();
-                    let reader_root = reader_cgroup_ns.lock().root();
-                    let target_membership = task.as_thread().proc_data.cgroup_node();
-                    let path = crate::cgroup::relative_path(&reader_root, &target_membership);
-                    Ok(format!("0::{path}\n"))
-                })
-                .into(),
+                ThreadEntry::Cgroup => proc_cgroup_file(fs, self.proc_data.identity()),
                 ThreadEntry::Ns => SimpleDir::new_maker(
                     fs.clone(),
                     Arc::new(NsDir {
@@ -1930,8 +1959,18 @@ impl SimpleDirOps for ProcFsHandler {
                 .view
                 .resolve_process(TgidNumber::try_from(pid).map_err(|_| VfsError::NotFound)?)
                 .map_err(|_| VfsError::NotFound)?;
-            let proc_data = identity.live_data().ok_or(VfsError::NotFound)?;
-            let task = identity.live_task().ok_or(VfsError::NotFound)?;
+            let (Some(proc_data), Some(task)) = (identity.live_data(), identity.live_task()) else {
+                if identity.is_zombie() {
+                    return Ok(NodeOpsMux::Dir(SimpleDir::new_maker(
+                        self.fs.clone(),
+                        Arc::new(ZombieDir {
+                            fs: self.fs.clone(),
+                            identity,
+                        }),
+                    )));
+                }
+                return Err(VfsError::NotFound);
+            };
             let procfs_pid = Some(pid);
             (task, pid, procfs_pid, proc_data)
         };
