@@ -19,7 +19,6 @@ use super::{
     futex::ThreadWaitState,
     future,
     interruption::{InterruptSnapshot, InterruptState},
-    ops,
     scheduler_identity::SchedulerIdentity,
     user_memory_access::{UserMemoryAccessDepth, UserMemoryAccessGuard},
     wait_on_pollset,
@@ -980,53 +979,17 @@ impl Thread {
         self.security.cred.lock().clone()
     }
 
-    fn set_cred_single(&self, new_cred: Arc<Cred>) {
+    /// Publishes a credential snapshot for this thread only.
+    ///
+    /// Linux raw credential syscalls affect their calling thread. C library
+    /// set-ID wrappers coordinate any required process-wide synchronization.
+    pub fn set_cred(&self, new_cred: Cred) {
+        let new_cred = Arc::new(new_cred);
         let previous = {
             let mut current = self.security.cred.lock();
             core::mem::replace(&mut *current, new_cred)
         };
         drop(previous);
-    }
-
-    /// Replaces credentials for this thread only.
-    pub(crate) fn set_thread_cred(&self, new_cred: Cred) {
-        self.set_cred_single(Arc::new(new_cred));
-    }
-
-    /// Replaces credentials for every thread in this process.
-    pub fn set_cred(&self, new_cred: Cred) {
-        let new_arc = Arc::new(new_cred);
-        self.set_cred_single(new_arc.clone());
-
-        let mut tids = self.proc_data.proc.threads();
-        tids.sort_unstable();
-        for tid in &tids {
-            if let Ok(task) = ops::get_task_by_number(*tid) {
-                task.as_thread().set_cred_single(new_arc.clone());
-            }
-        }
-    }
-
-    /// Updates every thread from its own credential snapshot.
-    ///
-    /// Process-wide set-ID transitions must preserve thread-local state such
-    /// as `PR_SET_KEEPCAPS` while publishing the shared ID change.
-    pub(crate) fn update_process_creds(&self, update: impl Fn(&Cred) -> Cred) {
-        let old_cred = self.cred();
-        self.set_cred_single(Arc::new(update(&old_cred)));
-
-        let mut tids = self.proc_data.proc.threads();
-        tids.sort_unstable();
-        for tid in &tids {
-            if let Ok(task) = ops::get_task_by_number(*tid) {
-                let thread = task.as_thread();
-                if core::ptr::eq(thread, self) {
-                    continue;
-                }
-                let old_cred = thread.cred();
-                thread.set_cred_single(Arc::new(update(&old_cred)));
-            }
-        }
     }
 
     pub(crate) fn claim_fault_dump(&self, signo: u8) -> bool {
