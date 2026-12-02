@@ -11,7 +11,7 @@ sidebar_label: "检查规划"
 
 ## 1. 基线与输入
 
-工作流的 `Resolve incremental base revision` 产生 `since_ref`，它既用于 PR 影响分析，也传给支持增量检查的命令。二者使用同一输入，但不是同一个选择过程。
+工作流的 `Resolve incremental base revision` 产生 `since_ref`。规划器用它决定 PR 的检查矩阵，Std 和 Clippy 再按各自的规则选择软件包。
 
 ### 1.1 基线解析
 
@@ -19,19 +19,19 @@ sidebar_label: "检查规划"
 
 | 情况 | `since_ref` 来源 |
 | --- | --- |
-| PR | 事件中的 `pull_request.base.sha`，必要时尝试 fetch |
+| PR | 事件中的 `pull_request.base.sha` |
 | push 且 `before` 非空、非全零 | 事件中的 `before` SHA |
 | 手动运行且指定有效的 `since_sha` 字符串 | 用户输入 |
 | 其他情况且存在父提交 | `HEAD~1` |
-| 无可用父提交 | 尝试取得 `origin/dev` 并计算 merge base，最后回退到 `HEAD` |
+| 无可用父提交 | 空基线，增量检查回退到全量 |
 
-这里的“有效”首先是排除空值和全零值，不意味着所有引用已经由每个下游命令验证。历史不完整或引用无法解析时，要检查实际日志中的后续回退或错误。
+`CI_INCREMENTAL_FETCH_DEPTH` 统一设置规划 job、Std 和 Clippy 的浅检出深度，当前为 50 层。缺少基线或共同祖先时，规划器保留完整 PR 矩阵，`scripts/test/ci_workspace.sh` 记录原因并执行相应的全量检查。
 
 ### 1.2 两种增量范围
 
 `changed_paths_since()` 使用 `git diff --name-only --no-renames -z "${since_ref}...HEAD"` 取得 PR 变更，按三点 diff 计算，而不是只看最后一个提交。
 
-push 和手动运行的 `_matches_impact()` 不缩小矩阵，但选中的 Clippy、sync-lint 等命令仍可带 `--since "$SINCE_REF"`。因此“运行完整矩阵”不等于“每一项命令都忽略增量参数”。`workspace.toml` 的 std 测试则在普通运行使用 `cargo xtask test`，在非全量 PR 选择中通过 `pull_request_command` 使用 `--since`。
+push 和手动运行保留完整矩阵。Clippy 在基线可验证时仍按 `--since` 选包。`workspace.toml` 仅在增量 PR 的 `pull_request_command` 中向 `ci_workspace.sh std` 传入基线，其他情况执行完整 Std 白名单。脚本统一准备宿主工具，并在 Std 通过后运行 Linux perf、task-switch 和 qperf 检查。
 
 ## 2. 软件包影响
 

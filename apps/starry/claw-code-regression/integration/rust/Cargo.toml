@@ -8,3 +8,6 @@ edition = "2021"
 [[bin]]
 name = "claw-test"
 path = "src/main.rs"
+
+[dependencies]
+mock-anthropic = { path = "../../mock-anthropic" }

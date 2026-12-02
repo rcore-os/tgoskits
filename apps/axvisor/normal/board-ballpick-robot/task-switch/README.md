@@ -12,7 +12,7 @@
 
 ## 运行前确认
 
-客户机 CPU 与短复制参数由 `configs/guest-build.toml` 的根级 `rustflags` 数组追加；栈保护由 axbuild 自动计算，不在配置中重复。需要调试信息时可在 `[env]` 中设置 `DWARF = "y"`，只需要帧指针时设置 `BACKTRACE = "y"`。不要再设置会覆盖生成参数的 `[env] RUSTFLAGS`，详见 [构建参数追加契约](../../../../../design/axbuild-rustflags.md)。
+客户机 CPU 与短复制参数由 `configs/guest-build.toml` 的根级 `rustflags` 数组追加；栈保护由 axbuild 自动计算，不在配置中重复。需要调试信息时可在 `[env]` 中设置 `DWARF = "y"`，只需要帧指针时设置 `BACKTRACE = "y"`。不要再设置会覆盖生成参数的 `[env] RUSTFLAGS`，详见 [构建参数追加契约](../../../../../docs/design/axbuild-rustflags.md)。
 
 从 TGOSKits 仓库根目录执行，使用仓库固定工具链及 AArch64 musl 交叉工具链。客户机由本次源码构建，随宿主打包，不需要预装板端 task-switch BIN。
 
@@ -71,7 +71,7 @@ AXTEST_SUITE_OK
 
 ## 判定
 
-30轮全部完成、汇总值非零、出现 `AXTEST_SUITE_OK` 且外层命令返回0才表示取得完整有效测量；这不是性能达标结论。性能目标是聚合 `avg_cycles < 800`，并同时报告逐轮最大值及其他统计量。测量边界与设计约束见[任务切换测量契约](../../../../../design/task-switch-measurement.md)。`BENCHER_GPIO_FAILED`、`BENCHER_MEASUREMENT_FAILED`、panic、提前退出或超时均不通过。
+30轮全部完成、汇总值非零、出现 `AXTEST_SUITE_OK` 且外层命令返回0才表示取得完整有效测量；这不是性能达标结论。性能目标是聚合 `avg_cycles < 800`，并同时报告逐轮最大值及其他统计量。测量边界与设计约束见[任务切换测量契约](../../../../../docs/design/task-switch-measurement.md)。`BENCHER_GPIO_FAILED`、`BENCHER_MEASUREMENT_FAILED`、panic、提前退出或超时均不通过。
 
 测量区间中的 GPIO 信号必须保留；GPIO 单引脚访问优化只减少仪器成本，通用 `memcpy` 的变化属于客户机通用运行成本，两类收益须与调度收益分开归因。不得以删除信号或扣除观测开销改写正式测量结果。
 

@@ -9,6 +9,7 @@ pub fn into_vfs_err(err: Ext4Error) -> VfsError {
         Ext4ErrorKind::NotDirectory => VfsError::NotADirectory,
         Ext4ErrorKind::NotEmpty => VfsError::DirectoryNotEmpty,
         Ext4ErrorKind::PermissionDenied => VfsError::PermissionDenied,
+        Ext4ErrorKind::NameTooLong => VfsError::NameTooLong,
         Ext4ErrorKind::InvalidInput
         | Ext4ErrorKind::BadSuperblock
         | Ext4ErrorKind::InvalidMagic => VfsError::InvalidInput,
@@ -64,6 +65,10 @@ mod tests {
         );
         assert_eq!(into_vfs_err(Ext4Error::overflow()), VfsError::ValueOverflow,);
         assert_eq!(into_vfs_err(Ext4Error::no_memory()), VfsError::NoMemory,);
+        assert_eq!(
+            into_vfs_err(Ext4Error::name_too_long()),
+            VfsError::NameTooLong,
+        );
         assert_eq!(into_vfs_err(Ext4Error::journal_aborted()), VfsError::Io,);
         assert_eq!(
             into_vfs_err(Ext4Error::too_many_links()),
