@@ -235,7 +235,8 @@ impl BlockDeviceDriver for PhysicalBlock {
             &self.0.descriptor,
             kind,
             readonly,
-        )
+        )?
+        .with_device(self.0.device)
     }
 }
 

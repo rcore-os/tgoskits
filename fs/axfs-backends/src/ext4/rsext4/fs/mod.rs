@@ -179,7 +179,11 @@ impl core::fmt::Debug for Ext4MountLease {
     }
 }
 
-impl FilesystemMountLease for Ext4MountLease {}
+impl FilesystemMountLease for Ext4MountLease {
+    fn directory_cache_ownership(&self) -> axfs_ng_vfs::DirectoryCacheOwnership {
+        axfs_ng_vfs::DirectoryCacheOwnership::BackendLease
+    }
+}
 
 impl Drop for Ext4MountLease {
     fn drop(&mut self) {

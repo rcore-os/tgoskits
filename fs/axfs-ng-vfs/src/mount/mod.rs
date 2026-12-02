@@ -23,6 +23,7 @@ use crate::{
     FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType,
     OpenOptions, RawSpinLock, RawSpinLockGuard, Reference, ReferenceKey, RenameOptions, TypeMap,
     VfsDomain, VfsError, VfsResult, WeakDirEntry, XattrSetMode,
+    fs::MountedCacheLease,
     path::{DOT, DOTDOT, PathBuf, ValidatedName},
 };
 
@@ -309,6 +310,7 @@ pub struct Mountpoint {
     masters: RawSpinLock<Vec<Weak<Self>>>,
     /// Resource ownership tied to the active mount rather than the cached
     /// lifetime of this mountpoint object.
+    _cache_lease: Option<MountedCacheLease>,
     // Declared last: dentries retire before the filesystem drains its caches.
     _filesystem_lease: Option<Arc<dyn FilesystemMountLease>>,
 }
@@ -375,6 +377,18 @@ impl Mountpoint {
         filesystem_state: Arc<FilesystemMountState>,
     ) -> Arc<Self> {
         let filesystem_lease = root.filesystem().mount_lease();
+        // Backing-resource ownership alone does not retire VFS caches. Only
+        // backends with an explicit writeback/retirement contract can delegate it.
+        let cache_owner = filesystem_lease
+            .as_ref()
+            .map_or(crate::DirectoryCacheOwnership::Vfs, |lease| {
+                lease.directory_cache_ownership()
+            });
+        let cache_lease = match cache_owner {
+            crate::DirectoryCacheOwnership::Vfs => Some(filesystem_state.retain_cache(&root)),
+            crate::DirectoryCacheOwnership::BackendLease => None,
+        };
+        let device = filesystem_state.device(device);
         Arc::new(Self {
             root,
             location: RawSpinLock::new(location_in_parent),
@@ -395,6 +409,7 @@ impl Mountpoint {
             peers: RawSpinLock::default(),
             slaves: RawSpinLock::default(),
             masters: RawSpinLock::default(),
+            _cache_lease: cache_lease,
             _filesystem_lease: filesystem_lease,
         })
     }
@@ -413,8 +428,8 @@ impl Mountpoint {
         )
     }
 
-    /// Creates a mountpoint with an explicitly selected filesystem device
-    /// number. The mount identifier remains independently allocated.
+    /// Selects a filesystem device number on the instance's first publication.
+    /// Later mounts retain that identity; mount identifiers remain independent.
     fn new_with_device_source(
         fs: &Filesystem,
         location_in_parent: Option<Location>,
@@ -1283,8 +1298,8 @@ impl Location {
         self.mount_with_device_options(fs, fs.mount_state.anonymous_device, source, options)
     }
 
-    /// Mounts a filesystem with an explicitly selected device number and
-    /// source name. Bind mounts keep the source mount's device number.
+    /// Mounts a filesystem, proposing its device number on first publication.
+    /// An already published instance and bind mounts keep their existing number.
     pub fn mount_with_device_source(
         &self,
         fs: &Filesystem,
@@ -1412,15 +1427,8 @@ impl Location {
         }
         self.filesystem().flush()?;
         self.mountpoint.commit_normal_after_flush(plan)?;
-        self.finish_unmount();
-        Ok(())
-    }
-
-    fn finish_unmount(&self) {
         self.mountpoint.clear_expired();
-        if let Ok(directory) = self.entry.as_dir() {
-            directory.clear_cached_entries();
-        }
+        Ok(())
     }
 
     pub fn detach_mount(&self) -> VfsResult<()> {
@@ -1443,7 +1451,7 @@ impl Location {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use alloc::{
         boxed::Box,
         string::{String, ToString},
@@ -1458,7 +1466,18 @@ mod tests {
 
     struct MockFs;
     struct ContextCheckingFs(Arc<VfsDomain>);
-    struct MockNode;
+    enum MockNode {
+        Plain,
+        Leased,
+        Metadata,
+    }
+    struct MetadataMockFs;
+    static METADATA_MOCK_FS: MetadataMockFs = MetadataMockFs;
+    struct LeasedMockFs;
+    #[derive(Debug)]
+    struct MockBackendLease;
+    impl FilesystemMountLease for MockBackendLease {}
+    static LEASED_MOCK_FS: LeasedMockFs = LeasedMockFs;
     struct SymlinkDir {
         symlink_create_calls: Arc<AtomicUsize>,
     }
@@ -1491,11 +1510,40 @@ mod tests {
             "mock"
         }
         fn root_dir(&self) -> DirEntry {
-            let node: Arc<dyn DirNodeOps> = Arc::new(MockNode);
+            let node: Arc<dyn DirNodeOps> = Arc::new(MockNode::Plain);
             DirEntry::new_dir(|_| DirNode::new(node), Reference::root())
         }
         fn stat(&self) -> VfsResult<StatFs> {
             Err(VfsError::InvalidInput)
+        }
+    }
+
+    impl FilesystemOps for MetadataMockFs {
+        fn name(&self) -> &str {
+            "metadata-mock"
+        }
+        fn root_dir(&self) -> DirEntry {
+            let node: Arc<dyn DirNodeOps> = Arc::new(MockNode::Metadata);
+            DirEntry::new_dir(|_| DirNode::new(node), Reference::root())
+        }
+        fn stat(&self) -> VfsResult<StatFs> {
+            Err(VfsError::InvalidInput)
+        }
+    }
+
+    impl FilesystemOps for LeasedMockFs {
+        fn name(&self) -> &str {
+            "leased-mock"
+        }
+        fn root_dir(&self) -> DirEntry {
+            let node: Arc<dyn DirNodeOps> = Arc::new(MockNode::Leased);
+            DirEntry::new_dir(|_| DirNode::new(node), Reference::root())
+        }
+        fn stat(&self) -> VfsResult<StatFs> {
+            Err(VfsError::InvalidInput)
+        }
+        fn mount_lease(&self) -> Option<Arc<dyn FilesystemMountLease>> {
+            Some(Arc::new(MockBackendLease))
         }
     }
 
@@ -1548,13 +1596,20 @@ mod tests {
             0
         }
         fn metadata(&self) -> VfsResult<Metadata> {
-            Err(VfsError::InvalidInput)
+            match self {
+                Self::Metadata => Ok(mock_metadata(0, NodeType::Directory, 0)),
+                Self::Plain | Self::Leased => Err(VfsError::InvalidInput),
+            }
         }
         fn update_metadata(&self, _update: MetadataUpdate) -> VfsResult<()> {
             Err(VfsError::InvalidInput)
         }
         fn filesystem(&self) -> &dyn FilesystemOps {
-            &MOCK_FS
+            match self {
+                Self::Plain => &MOCK_FS,
+                Self::Leased => &LEASED_MOCK_FS,
+                Self::Metadata => &METADATA_MOCK_FS,
+            }
         }
         fn sync(&self, _data_only: bool) -> VfsResult<()> {
             Err(VfsError::InvalidInput)
@@ -1770,8 +1825,8 @@ mod tests {
         make_child_dir_entry(None, name)
     }
 
-    fn make_child_dir_entry(parent: Option<DirEntry>, name: &str) -> DirEntry {
-        let node: Arc<dyn DirNodeOps> = Arc::new(MockNode);
+    pub(crate) fn make_child_dir_entry(parent: Option<DirEntry>, name: &str) -> DirEntry {
+        let node: Arc<dyn DirNodeOps> = Arc::new(MockNode::Plain);
         DirEntry::new_dir(
             |_| DirNode::new(node),
             Reference::new(parent, name.to_string()),
@@ -1816,6 +1871,92 @@ mod tests {
             "/complete-target"
         );
         assert_eq!(symlink_create_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn filesystem_mounts_share_device_identity_independently_of_mount_ids() {
+        let domain = VfsDomain::new();
+        let device = DeviceId::new(7, 15);
+        let filesystem = Filesystem::new(&domain, Arc::new(MetadataMockFs))
+            .with_device(device)
+            .unwrap();
+        let first = Mountpoint::new_root(&filesystem);
+        assert_eq!(first.root_location().metadata().unwrap().device, device.0);
+        assert!(filesystem.clone().with_device(device).is_ok());
+        assert!(matches!(
+            filesystem.clone().with_device(DeviceId::new(7, 16)),
+            Err(VfsError::ResourceBusy),
+        ));
+        let second = Mountpoint::new_root(&filesystem.clone());
+        assert_eq!(
+            first.root_location().metadata().unwrap().device,
+            second.root_location().metadata().unwrap().device,
+            "mounts of one filesystem must report the same device"
+        );
+        assert_ne!(first.mount_id(), second.mount_id());
+        let independent = Mountpoint::new_root(&Filesystem::new(&domain, Arc::new(MetadataMockFs)));
+        assert_ne!(
+            first.root_location().metadata().unwrap().device,
+            independent.root_location().metadata().unwrap().device
+        );
+    }
+
+    #[test]
+    fn shared_mount_leases_release_backend_owned_directory_cache() {
+        let domain = VfsDomain::new();
+        let fs = Filesystem::new(&domain, Arc::new(LeasedMockFs));
+        let first = Mountpoint::new_root(&fs);
+        let second = Mountpoint::new_root(&fs);
+        let root = first.root_location().entry().clone();
+        let child = make_child_dir_entry(Some(root.clone()), "child");
+        let weak_root = root.downgrade();
+        let weak_child = child.downgrade();
+        root.as_dir()
+            .unwrap()
+            .insert_cache("child".into(), child.clone());
+        drop(child);
+        drop(root);
+        drop(first);
+        assert!(weak_root.upgrade().is_some());
+        assert!(weak_child.upgrade().is_some());
+        drop(second);
+        assert!(weak_root.upgrade().is_none());
+        assert!(weak_child.upgrade().is_none());
+    }
+
+    #[test]
+    fn unmounting_bind_alias_preserves_nested_mount_lookup() {
+        let root = Mountpoint::new_root(&mock_filesystem());
+        let root_location = root.root_location();
+        let parent = make_child_dir_entry(Some(root_location.entry().clone()), "parent");
+        let anchor = make_child_dir_entry(Some(parent.clone()), "anchor");
+        root_location
+            .entry()
+            .as_dir()
+            .unwrap()
+            .insert_cache("parent".into(), parent.clone());
+        parent
+            .as_dir()
+            .unwrap()
+            .insert_cache("anchor".into(), anchor.clone());
+        let nested = Location::new(root.clone(), anchor)
+            .mount(&Filesystem::new(root.domain(), Arc::new(MockFs)))
+            .unwrap();
+        let alias = make_child_dir_entry(Some(root_location.entry().clone()), "alias");
+        let bound = Location::new(root, alias)
+            .bind_mount(&root_location, false)
+            .unwrap();
+
+        bound.root_location().unmount().unwrap();
+        drop(bound);
+
+        let reached = root_location
+            .lookup_no_follow("parent")
+            .unwrap()
+            .lookup_no_follow("anchor")
+            .unwrap();
+        assert!(reached.ptr_eq(&nested.root_location()));
+        reached.unmount().unwrap();
     }
 
     #[test]
