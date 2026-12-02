@@ -566,6 +566,7 @@ pub fn sys_pwrite64(
     // as they do to seq writes; otherwise `pwrite64` would silently
     // bypass the seal by writing straight to the inner file.
     if let Ok(memfd) = Memfd::from_fd(fd) {
+        memfd.validate_write_access()?;
         if len == 0 {
             return Ok(0);
         }

@@ -440,7 +440,7 @@ pub(crate) struct VmaAdviceFragment {
 #[derive(Clone)]
 pub(crate) struct SharedFileVmaRecord {
     pub range: VirtAddrRange,
-    pub rights: MappingRights,
+    pub max_rights: MappingRights,
     pub file: SharedFileMappingLease,
 }
 
@@ -757,7 +757,7 @@ impl VmaEntry {
     pub(super) fn shared_file_record(&self) -> Option<SharedFileVmaRecord> {
         Some(SharedFileVmaRecord {
             range: self.range(),
-            rights: self.rights(),
+            max_rights: self.max_rights(),
             file: self.operation.shared_file_lease()?,
         })
     }
@@ -1555,13 +1555,10 @@ impl VmaMap {
             first = previous;
         }
         let mut ordered = Vec::new();
-        self.for_each_overlapping_entry(
-            VirtAddrRange::new(first.start(), changed.end),
-            |entry| {
-                ordered.push(entry.clone());
-                true
-            },
-        );
+        self.for_each_overlapping_entry(VirtAddrRange::new(first.start(), changed.end), |entry| {
+            ordered.push(entry.clone());
+            true
+        });
         while let Some(last) = ordered.last() {
             let Some(next) = self.lookup_entry(last.end()) else {
                 break;
@@ -2054,13 +2051,25 @@ mod tests {
         let map = insert(&map_of(64), base, 0x4000).unwrap();
 
         // Left edge, right edge, middle, and the whole VMA.
-        for (offset, size) in [(0usize, 0x1000usize), (0x3000, 0x1000), (0x1000, 0x2000), (0, 0x4000)] {
-            let changed =
-                VirtAddrRange::from_start_size(VirtAddr::from_usize(base + offset), size);
-            let split = map.with_lock_mode(changed, VmaLockMode::LockOnFault).unwrap();
-            let restored = split.with_lock_mode(changed, VmaLockMode::Unlocked).unwrap();
+        for (offset, size) in [
+            (0usize, 0x1000usize),
+            (0x3000, 0x1000),
+            (0x1000, 0x2000),
+            (0, 0x4000),
+        ] {
+            let changed = VirtAddrRange::from_start_size(VirtAddr::from_usize(base + offset), size);
+            let split = map
+                .with_lock_mode(changed, VmaLockMode::LockOnFault)
+                .unwrap();
+            let restored = split
+                .with_lock_mode(changed, VmaLockMode::Unlocked)
+                .unwrap();
 
-            assert_eq!(restored.len(), map.len(), "offset {offset:#x} size {size:#x}");
+            assert_eq!(
+                restored.len(),
+                map.len(),
+                "offset {offset:#x} size {size:#x}"
+            );
             assert_eq!(
                 restored.lookup(VirtAddr::from_usize(base)).unwrap().range,
                 VirtAddrRange::from_start_size(VirtAddr::from_usize(base), 0x4000),
@@ -2074,7 +2083,9 @@ mod tests {
         let split = neighboured
             .with_lock_mode(changed, VmaLockMode::LockOnFault)
             .unwrap();
-        let restored = split.with_lock_mode(changed, VmaLockMode::Unlocked).unwrap();
+        let restored = split
+            .with_lock_mode(changed, VmaLockMode::Unlocked)
+            .unwrap();
         assert_eq!(restored.len(), neighboured.len());
         assert_eq!(
             restored
