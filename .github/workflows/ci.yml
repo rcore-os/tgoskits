@@ -57,6 +57,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  CI_INCREMENTAL_FETCH_DEPTH: '50'
 
 concurrency:
   group: >-
@@ -300,7 +301,7 @@ jobs:
         if: steps.route.outputs.should_run == 'true'
         uses: actions/checkout@v6
         with:
-          fetch-depth: 2
+          fetch-depth: ${{ env.CI_INCREMENTAL_FETCH_DEPTH }}
 
       - name: Set up uv for CI configuration
         if: steps.route.outputs.should_run == 'true'
@@ -343,18 +344,12 @@ jobs:
 
           if [ "$EVENT_NAME" = "pull_request" ]; then
             since_ref="$PR_BASE_SHA"
-            if ! git rev-parse --verify "${since_ref}^{commit}" >/dev/null 2>&1; then
-              git fetch --no-tags --depth=1 origin "$since_ref" >/dev/null 2>&1 || true
-            fi
           elif [ "$EVENT_NAME" = "push" ] && ! is_empty_or_zero_sha "$PUSH_BEFORE_SHA"; then
             since_ref="$PUSH_BEFORE_SHA"
           elif [ "$EVENT_NAME" = "workflow_dispatch" ] && ! is_empty_or_zero_sha "$SINCE_SHA"; then
             since_ref="$SINCE_SHA"
-          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
-            since_ref="$(git rev-parse HEAD~1)"
           else
-            git fetch --no-tags --depth=1 origin dev:refs/remotes/origin/dev >/dev/null 2>&1 || true
-            since_ref="$(git merge-base HEAD origin/dev 2>/dev/null || git rev-parse HEAD)"
+            since_ref="$(git rev-parse --verify HEAD^ 2>/dev/null)" || since_ref=""
           fi
 
           echo "since_ref=${since_ref}" >> "$GITHUB_OUTPUT"

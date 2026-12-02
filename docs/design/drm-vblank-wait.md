@@ -5,7 +5,7 @@
 `DRM_IOCTL_WAIT_VBLANK` 等待的是显示序列，不是调用者可观察的固定睡眠时长。
 Starry 的 `sys_ioctl()` 经 `Card0File::ioctl()`、`drm_ioctl()` 进入
 `drm_wait_vblank_ioctl()`；共享核心拥有每个 CRTC 的 vblank 计数和对应边沿时间戳。
-分层及定时器精度限制沿用[共享 DRM 核心接入](../docs/design/shared-drm.md)。
+分层及定时器精度限制沿用[共享 DRM 核心接入](shared-drm.md)。
 
 ### 1.1 目标与回包
 
