@@ -494,11 +494,11 @@ def _validate_check(
 
     fetch_depth = str(check.get("fetch_depth", "1"))
     if (
-        fetch_depth != "full"
+        fetch_depth not in {"full", "incremental"}
         and re.fullmatch(r"0|[1-9][0-9]*", fetch_depth) is None
     ):
         raise PlanError(
-            f"{location} fetch_depth must be 'full' or a non-negative integer"
+            f"{location} fetch_depth must be 'full', 'incremental', or a non-negative integer"
         )
 
     preflight = check.get("container_preflight")
@@ -924,6 +924,10 @@ def _normalize_check(check: dict[str, Any], context: PlanContext) -> dict[str, A
     fetch_depth = str(check.get("fetch_depth", "1"))
     if fetch_depth == "full":
         fetch_depth = "2" if "self-hosted" in runs_on and not fallback else "0"
+    elif fetch_depth == "incremental":
+        fetch_depth = os.environ.get("CI_INCREMENTAL_FETCH_DEPTH", "50")
+        if re.fullmatch(r"[1-9][0-9]*", fetch_depth) is None:
+            raise PlanError("CI_INCREMENTAL_FETCH_DEPTH must be a positive integer")
 
     container_image = _container_image(environment, context.repository)
     preflight = check.get("container_preflight")
