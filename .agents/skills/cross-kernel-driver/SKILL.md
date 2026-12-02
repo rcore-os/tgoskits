@@ -133,8 +133,6 @@ cargo xtask clippy --package axplat-dyn
 cargo xtask clippy --package ax-driver-net
 ```
 
-驱动软件包现已通过静态检查，但不在 `scripts/test/clippy_crates.csv` 中时，在同一修改中加入。
-
 `drivers/*/tests` 下的板卡或裸机测试可能需要软件包专用运行器或实体硬件，应视为目标特定验证，不默认认定为可在持续集成中安全执行。
 
 ## 参考资料
