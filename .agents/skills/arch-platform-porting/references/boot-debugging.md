@@ -295,7 +295,7 @@ StarryOS 的 x86_64 裸机产物是位置无关可执行映像，不带 QEMU 直
 不再次 `open()`、等待 TX 排空、清 FIFO 或改变 UART 配置；stdout-path 与
 `earlycon=pl011` 必须走同一所有权判断。首次初始化失败不能被当作已接管，
 更换物理串口也不能复用前一个设备的成功状态。具体契约见
-[启动前进性设计](../../../../design/axvisor-aarch64-boot-progress.md)。
+[启动前进性设计](../../../../docs/design/axvisor-aarch64-boot-progress.md)。
 
 Axvisor 中最后可见的 `Setting up table registers...` 或部分 `MMU Entry point...`
 不证明 guest 停在 MMU 指令。虚拟 UART 可能保留尚未输出的字节，guest 却已进入
@@ -458,7 +458,7 @@ timer 是否 pending、是否仍允许打断 guest，再判断该日志对应的
 LoongArch IOCSR 未建模地址不能默认转发宿主。Linux 初始化 `MISC_FUNC 0x420`
 可能设置宿主中断硬件；先核对 AxVM 的 VM 自有寄存器集合、完整指令解码、
 无副作用拒绝与最终 Fault 诊断，再继续不含直通授权的客户机运行。契约见
-[`design/axvm-loongarch-iocsr.md`](../../../../design/axvm-loongarch-iocsr.md)。
+[`docs/design/axvm-loongarch-iocsr.md`](../../../../docs/design/axvm-loongarch-iocsr.md)。
 CPU 可信 guest-entry 的退出调查可独立进行，不受该软件后备路径影响。
 
 依赖真实启动、逐处理器或异常表装配的 AxVM 私有行为测试，若 cross-test 在
@@ -502,7 +502,7 @@ AxVM 在 `wait_for_event()` 的任务上下文以保存的剩余时间武装现�
 不在 CPU 绑定、关抢占或 IRQ-off 路径调用注册与取消服务，不用轮询代替休眠。
 
 LVZ 缺目录不能直接把旧 `ESTAT/BADI` 当成本次访问返回 Rust。按
-[`design/loongarch-lvz-refill-exit.md`](../../../../design/loongarch-lvz-refill-exit.md)
+[`docs/design/loongarch-lvz-refill-exit.md`](../../../../docs/design/loongarch-lvz-refill-exit.md)
 清零两个 `TLBRELO`，保留 fault VPPN 并设置 4 KiB PS，经 `TLBFILL/ERTN`
 重试，由普通 page-invalid 异常报告真实 load/store/fetch 与 BADI。普通异常
 再归还客户机 ID、页表和宿主现场，不手工从 refill 模式跳分页 Rust。
@@ -628,7 +628,7 @@ staging、case 和工作目录执行 `prebuild.sh`。排查时区分启动、网
 该参数只选择设备，不创建资源或重新配置线路；无效或未匹配的显式选择必须拒绝，
 不能回退到其他串口。`ttyS0` 的 FDT 别名或 SPCR 解析不能替代按地址选择。
 Loongson 3A6000 的资源和独立客户机板测契约见
-[`design/axvisor-loongson-3a6000-linux.md`](../../../../design/axvisor-loongson-3a6000-linux.md)。
+[`docs/design/axvisor-loongson-3a6000-linux.md`](../../../../docs/design/axvisor-loongson-3a6000-linux.md)。
 
 ACPI 统一使用发布的 `7.0.0-pre2`。适配 `Handler` 时返回
 `RawPhysicalMapping`，直接读取表的调用方用 `PhysicalMapping::new()` 保留
@@ -654,7 +654,7 @@ HTTP 上传默认上限为 64 MiB，是服务的 `upload_limits.session_file_max
 如果 USB、显示和 SATA 被枚举为 `00:00.x`，先检查布局和配置窗口映射，再检查
 网卡驱动。客户机 Linux 板测不覆盖宿主实体网卡；Web 验收还要证明真实 IP、
 HTTP 和终端连接。设计和 Linux 7.1 对照见
-[`design/loongson-pci-config-space.md`](../../../../design/loongson-pci-config-space.md)。
+[`docs/design/loongson-pci-config-space.md`](../../../../docs/design/loongson-pci-config-space.md)。
 
 实际端点 `1f0a:6801` 使用 `ax-driver/motorcomm-yt6801`，不是 Realtek。
 YT6801 的原生 INTx 需将 `DMA_MODE.INTM` 设为电平模式；复位的脉冲模式会使

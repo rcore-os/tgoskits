@@ -109,7 +109,7 @@ DWARF = "y"
 | `[runtime]` | 两项均未指定 | `task_stack_size` 和 `scheduler_tick_ms` 分别控制任务栈字节数及调度 tick 毫秒数 |
 | `[env]` | 空表 | 原样加入 Cargo 环境；保留的日志和 runtime 参数必须使用 typed 字段 |
 
-根级 `rustflags` 复用 `append_cargo_rustflags()`：没有显式环境覆盖时保留 target 配置中的栈保护、调试和链接参数。显式 `CARGO_ENCODED_RUSTFLAGS` 或 `RUSTFLAGS` 仍按 Cargo 的原优先级覆盖配置来源，追加项进入该有效来源，不会自动恢复被遮蔽的默认值。需要在默认参数之上扩展时使用根级数组；完整契约见 [axbuild 构建参数追加](https://github.com/rcore-os/tgoskits/blob/dev/design/axbuild-rustflags.md)。
+根级 `rustflags` 复用 `append_cargo_rustflags()`：没有显式环境覆盖时保留 target 配置中的栈保护、调试和链接参数。显式 `CARGO_ENCODED_RUSTFLAGS` 或 `RUSTFLAGS` 仍按 Cargo 的原优先级覆盖配置来源，追加项进入该有效来源，不会自动恢复被遮蔽的默认值。需要在默认参数之上扩展时使用根级数组；完整契约见 [axbuild 构建参数追加](https://github.com/rcore-os/tgoskits/blob/dev/docs/design/axbuild-rustflags.md)。
 
 只有显式 `defconfig` 导出使用 `default_build_info_path_in_workspace()` 生成的默认输出路径：
 

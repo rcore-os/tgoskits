@@ -1,6 +1,6 @@
 # StarryOS 原生周期计数器采样
 
-本文约束 [议题 #2673](https://github.com/rcore-os/tgoskits/issues/2673) 的 AArch64 内核修复，补充[现有 perf 设计](../docs/design/starry-aarch64-linux-perf.md)。内核应按已解析的事件选择可用 PMU 资源，让周期事件使用原生周期计数器采样；修复不修改 QEMU、容器或运行环境，也不能仅凭一次绿色运行推断间歇失败已经解决。
+本文约束 [议题 #2673](https://github.com/rcore-os/tgoskits/issues/2673) 的 AArch64 内核修复，补充[现有 perf 设计](starry-aarch64-linux-perf.md)。内核应按已解析的事件选择可用 PMU 资源，让周期事件使用原生周期计数器采样；修复不修改 QEMU、容器或运行环境，也不能仅凭一次绿色运行推断间歇失败已经解决。
 
 ## 1. 采样语义
 

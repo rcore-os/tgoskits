@@ -24,7 +24,7 @@
 
 调度语义以 Linux v7.1、提交 `8cd9520d35a6c38db6567e97dd93b1f11f185dc6` 为对照。`kernel/sched/rt.c::yield_task_rt()` 仅轮转当前优先级链，之后 `pick_task_rt()` 经全局优先级位图选择最高可运行 RT 任务；不能在存在更高 RT 优先级任务时直接复用当前链的队首。
 
-`kernel/sched/core.c::__schedule()` 的 rq 所有权、时钟更新和 `finish_task_switch()` 的 release-before-unlock 顺序继续约束共享实现。已有契约见 [ax-task RT 审计](../docs/design/ax-task-linux-v7.1-rt-audit.md)。
+`kernel/sched/core.c::__schedule()` 的 rq 所有权、时钟更新和 `finish_task_switch()` 的 release-before-unlock 顺序继续约束共享实现。已有契约见 [ax-task RT 审计](ax-task-linux-v7.1-rt-audit.md)。
 
 ### 2.2 优化边界
 
@@ -52,7 +52,7 @@ Linux v7.1 `drivers/gpio/gpio-rockchip.c` 的 `rockchip_gpio_writel_bit()` 对 V
 
 此场景的单 vCPU 固定在 RK3588 的 Cortex-A76 核 `cpu@400`。显式选择 `target-cpu=cortex-a76` 可以让编译器使用该 CPU 的指令能力和代价模型；该镜像不能再当作可迁移到任意 ARMv8-A CPU 的通用产物。此选择只属于客户机构建配置，不传递给在其他物理核上启动的 AxVisor 宿主，也不改变工作区的通用 AArch64 目标 JSON。
 
-性能模式保留 `-Zstack-protector=strong`、`-Ctarget-feature=-neon`、共享目标 JSON 中的 `+strict-align` 和既有 soft-float ABI，并采用裸机路径已经使用的 `-Cllvm-args=--max-store-memcpy=16` 短复制代价策略。后者不改变访问对齐是否合法，也不新增运行期分支，相关约束见 [短复制内联设计](../docs/design/aarch64-inline-copy.md)。不在命令行重复传递会触发不稳定特性警告的 `+strict-align`。
+性能模式保留 `-Zstack-protector=strong`、`-Ctarget-feature=-neon`、共享目标 JSON 中的 `+strict-align` 和既有 soft-float ABI，并采用裸机路径已经使用的 `-Cllvm-args=--max-store-memcpy=16` 短复制代价策略。后者不改变访问对齐是否合法，也不新增运行期分支，相关约束见 [短复制内联设计](aarch64-inline-copy.md)。不在命令行重复传递会触发不稳定特性警告的 `+strict-align`。
 
 两份客户机构建配置通过根级 `CommonConfig.rustflags` 数组追加 CPU、NEON 与短复制参数，不使用 `[env] RUSTFLAGS` 替换 axbuild 生成的 target 参数。栈保护由 `toolchain_rustflags_for_mmu()` 提供，`DWARF=y` 的调试信息和帧指针、`BACKTRACE=y` 的帧指针保持生效；显式环境覆盖仍遵守 Cargo 的既有优先级。共享接口及兼容边界见 [构建参数追加契约](axbuild-rustflags.md)。
 

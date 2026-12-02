@@ -2,7 +2,7 @@
 
 ## 1. 启动契约
 
-客户机启动不能以输出到达物理串口的时间代替执行进度。`someboot` 的分页入口、AxVM 的 vCPU 执行边界和 Axvisor 的控制台是三个不同的所有者，诊断与修复必须区分它们。本文补充 [AArch64 通用定时器设计](../docs/design/axvisor-aarch64-generic-timer.md)，不改变其 world-switch、PPI 退休或 WFI 唤醒契约。
+客户机启动不能以输出到达物理串口的时间代替执行进度。`someboot` 的分页入口、AxVM 的 vCPU 执行边界和 Axvisor 的控制台是三个不同的所有者，诊断与修复必须区分它们。本文补充 [AArch64 通用定时器设计](axvisor-aarch64-generic-timer.md)，不改变其 world-switch、PPI 退休或 WFI 唤醒契约。
 
 ### 1.1 客户机执行
 

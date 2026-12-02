@@ -110,12 +110,12 @@ If you only want the shortest path to a successful run, start with the default A
 
 Contributions through issues and pull requests should follow these rules:
 
-1. Bug-fix PRs may omit an issue link. For other changes, claim an implementation issue in the approved quarterly plan, set its owner in `Assignees`, and link it in the PR.
+1. Open a PR directly for a small, clearly scoped bug fix. If you only want to report a bug, open an issue. For a larger fix or a new feature, discuss and agree on the approach in an issue before implementing it or opening a PR.
 2. Develop from `dev`.
 3. Include "current problem", "proposed changes", and "validation" in the PR body. For bug fixes, describe the trigger, impact, and reproduction or regression evidence.
 4. Run the checks needed for the change and record actual results and any unverified scope in the PR.
 
-See the [contribution guide](./docs/community/contributing.md) for quarterly planning, issue decomposition, validation commands, and stable release requirements.
+See the [contribution guide](./docs/community/contributing.md) for reporting issues, preparing changes, and following up on PR reviews.
 
 ## 5. License
 
