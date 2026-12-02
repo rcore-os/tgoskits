@@ -187,23 +187,26 @@ impl UdpSocket {
         &self,
         options: &SendOptions,
     ) -> NetResult<(IpEndpoint, IpAddress, Option<InterfaceId>)> {
-        if let Some(address) = options.to.clone() {
-            let endpoint = IpEndpoint::from(address.into_ip()?);
-            let (source, interface) =
-                self.send_route_for_remote(endpoint.addr, options.ipv4_packet_info)?;
-            Ok((endpoint, source, interface))
+        let (endpoint, cached_source) = if let Some(address) = options.to.clone() {
+            (IpEndpoint::from(address.into_ip()?), None)
         } else {
-            let (endpoint, cached_source) = self
+            let (endpoint, source) = self
                 .remote_endpoint()
                 .map_err(|_| NetError::DestAddrRequired)?;
-            if options.ipv4_packet_info.is_some() {
-                let (source, interface) =
-                    self.send_route_for_remote(endpoint.addr, options.ipv4_packet_info)?;
-                Ok((endpoint, source, interface))
-            } else {
-                Ok((endpoint, cached_source, None))
-            }
+            (endpoint, Some(source))
+        };
+        // Destination validation precedes per-message source/interface lookup.
+        if endpoint.port == 0 || endpoint.addr.is_unspecified() {
+            return Err(NetError::InvalidInput);
         }
+        if let Some(source) = cached_source
+            && options.ipv4_packet_info.is_none()
+        {
+            return Ok((endpoint, source, None));
+        }
+        let (source, interface) =
+            self.send_route_for_remote(endpoint.addr, options.ipv4_packet_info)?;
+        Ok((endpoint, source, interface))
     }
 
     /// Returns the connected peer and cached source address.
@@ -427,11 +430,6 @@ impl SocketOps for UdpSocket {
             } else {
                 None
             };
-            if let Some((remote, ..)) = route
-                && (remote.port == 0 || remote.addr.is_unspecified())
-            {
-                return Err(NetError::InvalidInput);
-            }
             let len = src.remaining();
             let existing = cork_guard.as_ref().map_or(0, |cork| cork.buf.len());
             if existing.checked_add(len).ok_or(NetError::MessageTooLong)? > CORK_MAX {
@@ -464,9 +462,6 @@ impl SocketOps for UdpSocket {
                 (cork.remote, Some(cork.source), cork.interface, total)
             } else {
                 let (remote, source, interface) = self.send_destination(options)?;
-                if remote.port == 0 || remote.addr.is_unspecified() {
-                    return Err(NetError::InvalidInput);
-                }
                 (remote, Some(source), interface, src.remaining())
             };
         let mut packet_meta = PacketMeta::default();
