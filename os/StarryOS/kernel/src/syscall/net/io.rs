@@ -310,15 +310,39 @@ fn recv_impl(
                     },
                 )
             });
-            match (cmsg_builder.take(), credentials) {
-                (Some(mut builder), credentials) => {
-                    if let Some(credentials) = credentials {
-                        *control_truncated_out = !push_credentials(&mut builder, credentials)?;
+            let pktinfo = netlink.pktinfo();
+            match cmsg_builder.take() {
+                Some(mut builder) => {
+                    if pktinfo {
+                        use linux_raw_sys::{net::SOL_NETLINK, netlink::NETLINK_PKTINFO};
+
+                        let group_mask = received.source.nl_groups;
+                        let group = if group_mask == 0 {
+                            0
+                        } else {
+                            group_mask.trailing_zeros() + 1
+                        };
+                        // Netlink preserves payload success when ancillary user copies fault.
+                        if let Ok(copied) = builder.push_sized(
+                            SOL_NETLINK,
+                            NETLINK_PKTINFO,
+                            size_of::<u32>(),
+                            |data| {
+                                data.copy_from_slice(&group.to_ne_bytes());
+                                Ok(size_of::<u32>())
+                            },
+                        ) {
+                            *control_truncated_out |= !copied;
+                        }
+                    }
+                    if let Some(credentials) = credentials
+                        && let Ok(copied) = push_credentials(&mut builder, credentials)
+                    {
+                        *control_truncated_out |= !copied;
                     }
                     builder.finish();
                 }
-                (None, Some(_)) => *control_truncated_out = true,
-                (None, None) => {}
+                None => *control_truncated_out = pktinfo || credentials.is_some(),
             }
             return Ok(RecvOutcome {
                 received: received.len as isize,

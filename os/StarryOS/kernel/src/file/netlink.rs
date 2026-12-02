@@ -277,6 +277,7 @@ struct NetlinkState {
     registered: bool,
     receive_buffer_size: usize,
     passcred: bool,
+    pktinfo: bool,
     reuse_address: bool,
 }
 
@@ -454,6 +455,12 @@ impl NetlinkSocket {
     }
     pub fn set_passcred(&self, enabled: bool) {
         self.state.lock().passcred = enabled;
+    }
+    pub fn pktinfo(&self) -> bool {
+        self.state.lock().pktinfo
+    }
+    pub fn set_pktinfo(&self, enabled: bool) {
+        self.state.lock().pktinfo = enabled;
     }
     pub fn reuse_address(&self) -> bool {
         self.state.lock().reuse_address
