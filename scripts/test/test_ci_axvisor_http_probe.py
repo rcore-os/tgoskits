@@ -7,6 +7,7 @@ import socket
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 
@@ -31,17 +32,41 @@ def text_frame(body):
     return bytes([0x81, len(payload)]) + payload
 
 
+class ObservedDeadlineSocket(socket.socket):
+    """Keep real socket I/O; record its budget before each receive."""
+
+    def __init__(self, stream, clock):
+        super().__init__(fileno=stream.detach())
+        self.clock = clock
+        self.read_budgets = []
+
+    def recv(self, *args, **kwargs):
+        self.read_budgets.append((self.clock[0], self.gettimeout()))
+        try:
+            chunk = super().recv(*args, **kwargs)
+        except TimeoutError:
+            # Model a scheduling gap after the real read has timed out.
+            self.clock[0] += 2
+            raise
+        self.clock[0] += 0.02
+        return chunk
+
+
 class EventReaderTests(unittest.TestCase):
     def test_dashboard_consumes_buffered_frames_and_bounds_partial_frames(self):
         client, _server = self.socket_pair()
         snapshot = {"type": "snapshot", "vms": []}
         stream = dashboard.WebSocket(client, text_frame(snapshot) + b"\x81")
         self.assertEqual(dashboard.receive_text(stream, time.monotonic() + 0.05), snapshot)
+        clock = [0.0]
+        client = ObservedDeadlineSocket(client, clock)
+        self.addCleanup(client.close)
         client.settimeout(10)
-        started = time.monotonic()
-        with self.assertRaises((AssertionError, TimeoutError)):
-            dashboard.receive_text(stream, started + 0.05)
-        self.assertLess(time.monotonic() - started, 1)
+        stream.stream = client
+        with patch.object(dashboard, "time", SimpleNamespace(monotonic=lambda: clock[0])):
+            with self.assertRaises((AssertionError, TimeoutError)):
+                dashboard.receive_text(stream, 0.05)
+        self.assert_read_deadline(client, 0.05)
 
         greeting = b"browser console attached"
         prompt = b"~ #"
@@ -62,18 +87,31 @@ class EventReaderTests(unittest.TestCase):
                 self.assertEqual(websocket.buffered, b"")
 
             with self.subTest(reader=reader, delivery="partial-frame"):
-                client, _server = self.socket_pair()
+                client, server = self.socket_pair()
+                clock = [0.0]
+                client = ObservedDeadlineSocket(client, clock)
+                self.addCleanup(client.close)
                 client.settimeout(10)
                 websocket = dashboard.WebSocket(client, b"\x82")
-                started = time.monotonic()
-                with self.assertRaisesRegex(TimeoutError, "(?:WebSocket frame|timed out)"):
-                    self.read_console(reader, websocket)
-                self.assertLess(time.monotonic() - started, 1)
+                # Complete the header and one payload byte. The missing byte
+                # must use what remains of the same absolute frame deadline.
+                server.sendall(b"\x02x")
+                with patch.object(dashboard, "time", SimpleNamespace(monotonic=lambda: clock[0])):
+                    with self.assertRaisesRegex(TimeoutError, "(?:WebSocket frame|timed out)"):
+                        self.read_console(reader, websocket)
+                self.assertGreater(len(client.read_budgets), 1)
+                self.assert_read_deadline(client, 0.05)
 
     def read_console(self, reader, websocket):
         if reader == "console":
-            return dashboard.receive_some(websocket, time.monotonic() + 0.05)
+            return dashboard.receive_some(websocket, dashboard.time.monotonic() + 0.05)
         return dashboard.drain_available(websocket, 0.05)
+
+    def assert_read_deadline(self, stream, deadline):
+        self.assertTrue(stream.read_budgets)
+        for received_at, timeout in stream.read_budgets:
+            self.assertAlmostEqual(timeout, deadline - received_at)
+        self.assertEqual(stream.gettimeout(), 10)
 
     def socket_pair(self):
         client, server = socket.socketpair()
