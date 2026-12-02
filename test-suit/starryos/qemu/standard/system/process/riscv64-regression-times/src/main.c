@@ -15,6 +15,7 @@
  */
 
 #include "test_framework.h"
+#include <sys/syscall.h>
 #include <sys/times.h>
 #include <unistd.h>
 #include <string.h>
@@ -125,6 +126,14 @@ int main(void) {
           "cutime 不应等于当前 utime（除非 utime 本身就是 0）");
     CHECK(buf.tms_cstime != stime_now || buf.tms_stime == 0,
           "cstime 不应等于当前 stime（除非 stime 本身就是 0）");
+
+    /* ===== 测试 7: tms 为 NULL 时必须成功（Linux/POSIX 允许） ===== */
+    printf("\n--- Test 7: NULL tms Pointer Allowed ---\n");
+    errno = 0;
+    long null_ret = syscall(SYS_times, NULL);
+    CHECK(null_ret != -1,
+          "syscall(SYS_times, NULL) 应成功（Linux/POSIX 允许 tms 为 NULL）");
+    printf("  INFO | times(NULL) returned: %ld, errno=%d\n", null_ret, errno);
 
     TEST_DONE();
 }
