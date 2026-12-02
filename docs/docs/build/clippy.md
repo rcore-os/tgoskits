@@ -74,11 +74,11 @@ Clippy 的代码按选择、展开、执行和报告划分，避免参数解析�
 |------|----------|------|
 | 全量 | `--all` 或不带任何参数 | 对全部 workspace 成员执行完整检查矩阵 |
 | 显式 | `--package <name>`（可多次） | 仅指定包，未知包名直接报错 |
-| 增量 | `--since <git-ref>` | 选择直接变更包，以及受影响的 `ax-std` / `starryos` OS 根 |
+| 增量 | `--since <git-ref>` | 选择直接变更包，以及受影响的 `ax-std`、`starry-kernel` 和 `starryos` |
 
-`--since` 模式先通过 `support::git::select_incremental_packages` 计算直接变更包和完整反向依赖闭包，再选择 `changed ∪ (affected ∩ {ax-std, starryos})`。中间路径和其他顶层包不会进入 Clippy 计划；直接变更的 OS 根会去重。所有选中包都使用 `--no-deps` 并展开完整 feature、target 和命名配置矩阵。当 git diff 失败或路径越出 workspace 时回退到全量扫描，并在终端打印回退原因。
+`--since` 模式先通过 `support::git::select_incremental_packages` 计算直接变更包和反向依赖闭包，再从中选出直接变更包与受影响的 OS 根。Git 差异包含重命名的来源和目标路径，跨软件包移动文件时两侧都参与选择。所有选中包都使用 `--no-deps` 并展开完整 feature、target 和命名配置矩阵。Git 差异读取失败或遇到全局输入时，选择器按回退规则打印原因并全量检查。
 
-CI 为 Incremental Clippy 单独获取最近 100 层 Git 历史。增量基线或 merge-base 超出该范围，或者 force-push 使历史断开时，Clippy 会保守回退到全 workspace 扫描；其他 CI 检查保持各自的 checkout 深度。
+Incremental Clippy 与 Std 和 CI 规划共用 50 层的浅检出设置。`ci_workspace.sh` 在当前检出中验证基线及其与 `HEAD` 的共同祖先。历史超出范围或 force-push 断开历史时，脚本记录原因并运行全 workspace Clippy。
 
 `--no-deps` 只禁止 Clippy 检查依赖 crate；Cargo 仍会编译选中包完成类型检查所需的依赖。
 
