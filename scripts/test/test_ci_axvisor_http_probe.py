@@ -32,7 +32,7 @@ def text_frame(body):
 
 
 class EventReaderTests(unittest.TestCase):
-    def test_dashboard_consumes_buffered_snapshot_and_bounds_partial_frames(self):
+    def test_dashboard_consumes_buffered_frames_and_bounds_partial_frames(self):
         client, _server = self.socket_pair()
         snapshot = {"type": "snapshot", "vms": []}
         stream = dashboard.WebSocket(client, text_frame(snapshot) + b"\x81")
@@ -42,6 +42,38 @@ class EventReaderTests(unittest.TestCase):
         with self.assertRaises((AssertionError, TimeoutError)):
             dashboard.receive_text(stream, started + 0.05)
         self.assertLess(time.monotonic() - started, 1)
+
+        greeting = b"browser console attached"
+        prompt = b"~ #"
+        for reader in ("console", "drain"):
+            with self.subTest(reader=reader, delivery="upgrade-buffer"):
+                client, server = self.socket_pair()
+                server.sendall(
+                    b"HTTP/1.1 101 Switching Protocols\r\n\r\n"
+                    + bytes([0x82, len(greeting)]) + greeting
+                    + bytes([0x82, len(prompt)]) + prompt
+                )
+                with patch.object(dashboard.socket, "create_connection", return_value=client):
+                    websocket, response = dashboard.open_websocket("/ws/vm-7")
+                self.assertTrue(response.startswith(b"HTTP/1.1 101"))
+                dashboard.receive_until(websocket, greeting)
+                self.assertTrue(websocket.buffered)
+                self.assertEqual(self.read_console(reader, websocket), prompt)
+                self.assertEqual(websocket.buffered, b"")
+
+            with self.subTest(reader=reader, delivery="partial-frame"):
+                client, _server = self.socket_pair()
+                client.settimeout(10)
+                websocket = dashboard.WebSocket(client, b"\x82")
+                started = time.monotonic()
+                with self.assertRaisesRegex(TimeoutError, "(?:WebSocket frame|timed out)"):
+                    self.read_console(reader, websocket)
+                self.assertLess(time.monotonic() - started, 1)
+
+    def read_console(self, reader, websocket):
+        if reader == "console":
+            return dashboard.receive_some(websocket, time.monotonic() + 0.05)
+        return dashboard.drain_available(websocket, 0.05)
 
     def socket_pair(self):
         client, server = socket.socketpair()
