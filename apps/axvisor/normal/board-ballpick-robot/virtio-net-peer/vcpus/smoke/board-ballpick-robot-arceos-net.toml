@@ -1,18 +1,18 @@
 board_type = "BallPick-Robot"
 timeout = 3600
-cmdline = "root=/dev/mmcblk0p2 rw console=ttyS2,1500000 earlycon=uart8250,mmio32,0xfeb50000 rootwait rootfstype=ext4 axvisor.vm_start=65"
+cmdline = "root=/dev/mmcblk0p2 rw console=ttyS2,1500000 earlycon=uart8250,mmio32,0xfeb50000 rootwait rootfstype=ext4 axvisor.vm_start=129"
 fail_regex = ['(?i)\bpanic(?:ked)?\b', 'failed to initialize default VMs', '(?m)^SCALE_[A-Z_]*FAILED\r?$', 'Failed to stop VM', 'Failed to remove VM', 'VM[0-9]*_VIRTIO_NET_FAIL']
 
 [[shell_check_steps]]
 shell_prefix = "axvisor:/$"
 shell_cmd = "vm list"
-success_regex = ['(?m)^65\s+linux-net-observer\s+running\b']
+success_regex = ['(?m)^129\s+linux-net-observer\s+running\b']
 timeout = 180
 
 [[shell_check_steps]]
 shell_prefix = "axvisor:/$"
-shell_cmd = "vm console 65\n:"
-success_regex = ['Attached VM\[65\] console']
+shell_cmd = "vm console 129\n:"
+success_regex = ['Attached VM\[129\] console']
 timeout = 180
 
 [[shell_check_steps]]
@@ -26,11 +26,11 @@ test -r /proc/self/mountinfo || mount -t proc proc /proc
 test -d /sys/class/net || mount -t sysfs sysfs /sys
 ip link set eth0 up
 ip addr replace 10.0.2.2/24 dev eth0
-ip addr replace 10.0.2.79/24 dev eth0
+ip addr replace 10.0.2.143/24 dev eth0
 addresses=$(ip -4 -o addr show dev eth0)
 printf '%s\n' "$addresses"
 printf '%s\n' "$addresses" | grep -Fq 'inet 10.0.2.2/24 '
-printf '%s\n' "$addresses" | grep -Fq 'inet 10.0.2.79/24 '
+printf '%s\n' "$addresses" | grep -Fq 'inet 10.0.2.143/24 '
 test "$(cat /sys/class/net/eth0/carrier)" = 1
 LINUX_PREPARE_OBSERVER
 then printf '\nSCALE_OBSERVER_%s\n' READY
@@ -44,6 +44,390 @@ timeout = 300
 shell_prefix = "root@linux-observer:~#"
 shell_cmd = "\u0018h"
 timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 128"
+success_regex = ['VM\[128\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 127"
+success_regex = ['VM\[127\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 126"
+success_regex = ['VM\[126\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 125"
+success_regex = ['VM\[125\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 124"
+success_regex = ['VM\[124\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 123"
+success_regex = ['VM\[123\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 122"
+success_regex = ['VM\[122\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 121"
+success_regex = ['VM\[121\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 120"
+success_regex = ['VM\[120\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 119"
+success_regex = ['VM\[119\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 118"
+success_regex = ['VM\[118\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 117"
+success_regex = ['VM\[117\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 116"
+success_regex = ['VM\[116\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 115"
+success_regex = ['VM\[115\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 114"
+success_regex = ['VM\[114\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 113"
+success_regex = ['VM\[113\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 112"
+success_regex = ['VM\[112\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 111"
+success_regex = ['VM\[111\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 110"
+success_regex = ['VM\[110\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 109"
+success_regex = ['VM\[109\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 108"
+success_regex = ['VM\[108\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 107"
+success_regex = ['VM\[107\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 106"
+success_regex = ['VM\[106\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 105"
+success_regex = ['VM\[105\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 104"
+success_regex = ['VM\[104\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 103"
+success_regex = ['VM\[103\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 102"
+success_regex = ['VM\[102\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 101"
+success_regex = ['VM\[101\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 100"
+success_regex = ['VM\[100\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 99"
+success_regex = ['VM\[99\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 98"
+success_regex = ['VM\[98\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 97"
+success_regex = ['VM\[97\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 96"
+success_regex = ['VM\[96\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 95"
+success_regex = ['VM\[95\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 94"
+success_regex = ['VM\[94\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 93"
+success_regex = ['VM\[93\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 92"
+success_regex = ['VM\[92\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 91"
+success_regex = ['VM\[91\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 90"
+success_regex = ['VM\[90\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 89"
+success_regex = ['VM\[89\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 88"
+success_regex = ['VM\[88\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 87"
+success_regex = ['VM\[87\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 86"
+success_regex = ['VM\[86\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 85"
+success_regex = ['VM\[85\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 84"
+success_regex = ['VM\[84\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 83"
+success_regex = ['VM\[83\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 82"
+success_regex = ['VM\[82\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 81"
+success_regex = ['VM\[81\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 80"
+success_regex = ['VM\[80\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 79"
+success_regex = ['VM\[79\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 78"
+success_regex = ['VM\[78\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 77"
+success_regex = ['VM\[77\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 76"
+success_regex = ['VM\[76\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 75"
+success_regex = ['VM\[75\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 74"
+success_regex = ['VM\[74\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 73"
+success_regex = ['VM\[73\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 72"
+success_regex = ['VM\[72\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 71"
+success_regex = ['VM\[71\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 70"
+success_regex = ['VM\[70\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 69"
+success_regex = ['VM\[69\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 68"
+success_regex = ['VM\[68\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 67"
+success_regex = ['VM\[67\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 66"
+success_regex = ['VM\[66\] started successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 65"
+success_regex = ['VM\[65\] started successfully']
+timeout = 180
 
 [[shell_check_steps]]
 shell_prefix = "axvisor:/$"
@@ -1135,15 +1519,719 @@ timeout = 120
 
 [[shell_check_steps]]
 shell_prefix = "axvisor:/$"
-shell_cmd = "vm console 65\n:"
-success_regex = ['Attached VM\[65\] console']
+shell_cmd = "vm console 65"
+success_regex = ['VM65_VIRTIO_NET_HB_RX.*payload="HB VM64 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM65_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 66"
+success_regex = ['VM66_VIRTIO_NET_HB_RX.*payload="HB VM65 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM66_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 67"
+success_regex = ['VM67_VIRTIO_NET_HB_RX.*payload="HB VM66 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM67_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 68"
+success_regex = ['VM68_VIRTIO_NET_HB_RX.*payload="HB VM67 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM68_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 69"
+success_regex = ['VM69_VIRTIO_NET_HB_RX.*payload="HB VM68 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM69_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 70"
+success_regex = ['VM70_VIRTIO_NET_HB_RX.*payload="HB VM69 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM70_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 71"
+success_regex = ['VM71_VIRTIO_NET_HB_RX.*payload="HB VM70 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM71_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 72"
+success_regex = ['VM72_VIRTIO_NET_HB_RX.*payload="HB VM71 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM72_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 73"
+success_regex = ['VM73_VIRTIO_NET_HB_RX.*payload="HB VM72 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM73_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 74"
+success_regex = ['VM74_VIRTIO_NET_HB_RX.*payload="HB VM73 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM74_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 75"
+success_regex = ['VM75_VIRTIO_NET_HB_RX.*payload="HB VM74 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM75_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 76"
+success_regex = ['VM76_VIRTIO_NET_HB_RX.*payload="HB VM75 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM76_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 77"
+success_regex = ['VM77_VIRTIO_NET_HB_RX.*payload="HB VM76 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM77_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 78"
+success_regex = ['VM78_VIRTIO_NET_HB_RX.*payload="HB VM77 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM78_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 79"
+success_regex = ['VM79_VIRTIO_NET_HB_RX.*payload="HB VM78 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM79_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 80"
+success_regex = ['VM80_VIRTIO_NET_HB_RX.*payload="HB VM79 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM80_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 81"
+success_regex = ['VM81_VIRTIO_NET_HB_RX.*payload="HB VM80 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM81_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 82"
+success_regex = ['VM82_VIRTIO_NET_HB_RX.*payload="HB VM81 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM82_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 83"
+success_regex = ['VM83_VIRTIO_NET_HB_RX.*payload="HB VM82 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM83_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 84"
+success_regex = ['VM84_VIRTIO_NET_HB_RX.*payload="HB VM83 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM84_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 85"
+success_regex = ['VM85_VIRTIO_NET_HB_RX.*payload="HB VM84 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM85_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 86"
+success_regex = ['VM86_VIRTIO_NET_HB_RX.*payload="HB VM85 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM86_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 87"
+success_regex = ['VM87_VIRTIO_NET_HB_RX.*payload="HB VM86 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM87_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 88"
+success_regex = ['VM88_VIRTIO_NET_HB_RX.*payload="HB VM87 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM88_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 89"
+success_regex = ['VM89_VIRTIO_NET_HB_RX.*payload="HB VM88 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM89_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 90"
+success_regex = ['VM90_VIRTIO_NET_HB_RX.*payload="HB VM89 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM90_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 91"
+success_regex = ['VM91_VIRTIO_NET_HB_RX.*payload="HB VM90 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM91_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 92"
+success_regex = ['VM92_VIRTIO_NET_HB_RX.*payload="HB VM91 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM92_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 93"
+success_regex = ['VM93_VIRTIO_NET_HB_RX.*payload="HB VM92 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM93_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 94"
+success_regex = ['VM94_VIRTIO_NET_HB_RX.*payload="HB VM93 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM94_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 95"
+success_regex = ['VM95_VIRTIO_NET_HB_RX.*payload="HB VM94 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM95_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 96"
+success_regex = ['VM96_VIRTIO_NET_HB_RX.*payload="HB VM95 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM96_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 97"
+success_regex = ['VM97_VIRTIO_NET_HB_RX.*payload="HB VM96 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM97_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 98"
+success_regex = ['VM98_VIRTIO_NET_HB_RX.*payload="HB VM97 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM98_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 99"
+success_regex = ['VM99_VIRTIO_NET_HB_RX.*payload="HB VM98 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM99_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 100"
+success_regex = ['VM100_VIRTIO_NET_HB_RX.*payload="HB VM99 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM100_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 101"
+success_regex = ['VM101_VIRTIO_NET_HB_RX.*payload="HB VM100 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM101_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 102"
+success_regex = ['VM102_VIRTIO_NET_HB_RX.*payload="HB VM101 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM102_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 103"
+success_regex = ['VM103_VIRTIO_NET_HB_RX.*payload="HB VM102 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM103_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 104"
+success_regex = ['VM104_VIRTIO_NET_HB_RX.*payload="HB VM103 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM104_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 105"
+success_regex = ['VM105_VIRTIO_NET_HB_RX.*payload="HB VM104 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM105_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 106"
+success_regex = ['VM106_VIRTIO_NET_HB_RX.*payload="HB VM105 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM106_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 107"
+success_regex = ['VM107_VIRTIO_NET_HB_RX.*payload="HB VM106 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM107_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 108"
+success_regex = ['VM108_VIRTIO_NET_HB_RX.*payload="HB VM107 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM108_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 109"
+success_regex = ['VM109_VIRTIO_NET_HB_RX.*payload="HB VM108 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM109_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 110"
+success_regex = ['VM110_VIRTIO_NET_HB_RX.*payload="HB VM109 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM110_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 111"
+success_regex = ['VM111_VIRTIO_NET_HB_RX.*payload="HB VM110 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM111_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 112"
+success_regex = ['VM112_VIRTIO_NET_HB_RX.*payload="HB VM111 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM112_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 113"
+success_regex = ['VM113_VIRTIO_NET_HB_RX.*payload="HB VM112 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM113_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 114"
+success_regex = ['VM114_VIRTIO_NET_HB_RX.*payload="HB VM113 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM114_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 115"
+success_regex = ['VM115_VIRTIO_NET_HB_RX.*payload="HB VM114 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM115_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 116"
+success_regex = ['VM116_VIRTIO_NET_HB_RX.*payload="HB VM115 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM116_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 117"
+success_regex = ['VM117_VIRTIO_NET_HB_RX.*payload="HB VM116 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM117_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 118"
+success_regex = ['VM118_VIRTIO_NET_HB_RX.*payload="HB VM117 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM118_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 119"
+success_regex = ['VM119_VIRTIO_NET_HB_RX.*payload="HB VM118 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM119_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 120"
+success_regex = ['VM120_VIRTIO_NET_HB_RX.*payload="HB VM119 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM120_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 121"
+success_regex = ['VM121_VIRTIO_NET_HB_RX.*payload="HB VM120 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM121_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 122"
+success_regex = ['VM122_VIRTIO_NET_HB_RX.*payload="HB VM121 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM122_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 123"
+success_regex = ['VM123_VIRTIO_NET_HB_RX.*payload="HB VM122 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM123_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 124"
+success_regex = ['VM124_VIRTIO_NET_HB_RX.*payload="HB VM123 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM124_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 125"
+success_regex = ['VM125_VIRTIO_NET_HB_RX.*payload="HB VM124 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM125_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 126"
+success_regex = ['VM126_VIRTIO_NET_HB_RX.*payload="HB VM125 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM126_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 127"
+success_regex = ['VM127_VIRTIO_NET_HB_RX.*payload="HB VM126 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM127_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 128"
+success_regex = ['VM128_VIRTIO_NET_HB_RX.*payload="HB VM127 seq=']
+timeout = 300
+
+[[shell_check_steps]]
+shell_prefix = "VM128_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+timeout = 120
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 129\n:"
+success_regex = ['Attached VM\[129\] console']
 timeout = 180
 
 [[shell_check_steps]]
 shell_prefix = "root@linux-observer:~#"
 shell_cmd = '''
 {
-if sh -s -- before 64 <<'LINUX_CHECK'
+if sh -s -- before 128 <<'LINUX_CHECK'
 set -eu
 phase=$1
 count=$2
@@ -1946,15 +3034,783 @@ timeout = 180
 
 [[shell_check_steps]]
 shell_prefix = "axvisor:/$"
-shell_cmd = "vm console 65\n:"
-success_regex = ['Attached VM\[65\] console']
+shell_cmd = "vm stop 64"
+success_regex = ['VM\[64\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 64"
+success_regex = ['VM\[64\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 65"
+success_regex = ['VM\[65\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 65"
+success_regex = ['VM\[65\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 66"
+success_regex = ['VM\[66\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 66"
+success_regex = ['VM\[66\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 67"
+success_regex = ['VM\[67\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 67"
+success_regex = ['VM\[67\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 68"
+success_regex = ['VM\[68\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 68"
+success_regex = ['VM\[68\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 69"
+success_regex = ['VM\[69\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 69"
+success_regex = ['VM\[69\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 70"
+success_regex = ['VM\[70\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 70"
+success_regex = ['VM\[70\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 71"
+success_regex = ['VM\[71\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 71"
+success_regex = ['VM\[71\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 72"
+success_regex = ['VM\[72\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 72"
+success_regex = ['VM\[72\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 73"
+success_regex = ['VM\[73\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 73"
+success_regex = ['VM\[73\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 74"
+success_regex = ['VM\[74\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 74"
+success_regex = ['VM\[74\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 75"
+success_regex = ['VM\[75\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 75"
+success_regex = ['VM\[75\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 76"
+success_regex = ['VM\[76\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 76"
+success_regex = ['VM\[76\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 77"
+success_regex = ['VM\[77\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 77"
+success_regex = ['VM\[77\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 78"
+success_regex = ['VM\[78\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 78"
+success_regex = ['VM\[78\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 79"
+success_regex = ['VM\[79\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 79"
+success_regex = ['VM\[79\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 80"
+success_regex = ['VM\[80\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 80"
+success_regex = ['VM\[80\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 81"
+success_regex = ['VM\[81\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 81"
+success_regex = ['VM\[81\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 82"
+success_regex = ['VM\[82\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 82"
+success_regex = ['VM\[82\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 83"
+success_regex = ['VM\[83\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 83"
+success_regex = ['VM\[83\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 84"
+success_regex = ['VM\[84\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 84"
+success_regex = ['VM\[84\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 85"
+success_regex = ['VM\[85\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 85"
+success_regex = ['VM\[85\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 86"
+success_regex = ['VM\[86\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 86"
+success_regex = ['VM\[86\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 87"
+success_regex = ['VM\[87\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 87"
+success_regex = ['VM\[87\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 88"
+success_regex = ['VM\[88\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 88"
+success_regex = ['VM\[88\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 89"
+success_regex = ['VM\[89\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 89"
+success_regex = ['VM\[89\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 90"
+success_regex = ['VM\[90\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 90"
+success_regex = ['VM\[90\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 91"
+success_regex = ['VM\[91\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 91"
+success_regex = ['VM\[91\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 92"
+success_regex = ['VM\[92\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 92"
+success_regex = ['VM\[92\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 93"
+success_regex = ['VM\[93\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 93"
+success_regex = ['VM\[93\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 94"
+success_regex = ['VM\[94\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 94"
+success_regex = ['VM\[94\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 95"
+success_regex = ['VM\[95\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 95"
+success_regex = ['VM\[95\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 96"
+success_regex = ['VM\[96\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 96"
+success_regex = ['VM\[96\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 97"
+success_regex = ['VM\[97\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 97"
+success_regex = ['VM\[97\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 98"
+success_regex = ['VM\[98\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 98"
+success_regex = ['VM\[98\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 99"
+success_regex = ['VM\[99\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 99"
+success_regex = ['VM\[99\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 100"
+success_regex = ['VM\[100\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 100"
+success_regex = ['VM\[100\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 101"
+success_regex = ['VM\[101\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 101"
+success_regex = ['VM\[101\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 102"
+success_regex = ['VM\[102\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 102"
+success_regex = ['VM\[102\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 103"
+success_regex = ['VM\[103\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 103"
+success_regex = ['VM\[103\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 104"
+success_regex = ['VM\[104\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 104"
+success_regex = ['VM\[104\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 105"
+success_regex = ['VM\[105\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 105"
+success_regex = ['VM\[105\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 106"
+success_regex = ['VM\[106\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 106"
+success_regex = ['VM\[106\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 107"
+success_regex = ['VM\[107\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 107"
+success_regex = ['VM\[107\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 108"
+success_regex = ['VM\[108\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 108"
+success_regex = ['VM\[108\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 109"
+success_regex = ['VM\[109\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 109"
+success_regex = ['VM\[109\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 110"
+success_regex = ['VM\[110\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 110"
+success_regex = ['VM\[110\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 111"
+success_regex = ['VM\[111\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 111"
+success_regex = ['VM\[111\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 112"
+success_regex = ['VM\[112\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 112"
+success_regex = ['VM\[112\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 113"
+success_regex = ['VM\[113\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 113"
+success_regex = ['VM\[113\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 114"
+success_regex = ['VM\[114\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 114"
+success_regex = ['VM\[114\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 115"
+success_regex = ['VM\[115\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 115"
+success_regex = ['VM\[115\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 116"
+success_regex = ['VM\[116\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 116"
+success_regex = ['VM\[116\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 117"
+success_regex = ['VM\[117\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 117"
+success_regex = ['VM\[117\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 118"
+success_regex = ['VM\[118\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 118"
+success_regex = ['VM\[118\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 119"
+success_regex = ['VM\[119\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 119"
+success_regex = ['VM\[119\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 120"
+success_regex = ['VM\[120\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 120"
+success_regex = ['VM\[120\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 121"
+success_regex = ['VM\[121\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 121"
+success_regex = ['VM\[121\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 122"
+success_regex = ['VM\[122\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 122"
+success_regex = ['VM\[122\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 123"
+success_regex = ['VM\[123\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 123"
+success_regex = ['VM\[123\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 124"
+success_regex = ['VM\[124\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 124"
+success_regex = ['VM\[124\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 125"
+success_regex = ['VM\[125\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 125"
+success_regex = ['VM\[125\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 126"
+success_regex = ['VM\[126\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 126"
+success_regex = ['VM\[126\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 127"
+success_regex = ['VM\[127\] stopped successfully']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete 127"
+success_regex = ['VM\[127\] removed from VM list']
+timeout = 180
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 129\n:"
+success_regex = ['Attached VM\[129\] console']
 timeout = 180
 
 [[shell_check_steps]]
 shell_prefix = "root@linux-observer:~#"
 shell_cmd = '''
 {
-if sh -s -- partial 64 <<'LINUX_CHECK'
+if sh -s -- partial 128 <<'LINUX_CHECK'
 set -eu
 phase=$1
 count=$2
@@ -2001,27 +3857,27 @@ timeout = 120
 
 [[shell_check_steps]]
 shell_prefix = "axvisor:/$"
-shell_cmd = "vm stop 64"
-success_regex = ['VM\[64\] stopped successfully']
+shell_cmd = "vm stop 128"
+success_regex = ['VM\[128\] stopped successfully']
 timeout = 180
 
 [[shell_check_steps]]
 shell_prefix = "axvisor:/$"
-shell_cmd = "vm delete 64"
-success_regex = ['VM\[64\] removed from VM list']
+shell_cmd = "vm delete 128"
+success_regex = ['VM\[128\] removed from VM list']
 timeout = 180
 
 [[shell_check_steps]]
 shell_prefix = "axvisor:/$"
-shell_cmd = "vm console 65\n:"
-success_regex = ['Attached VM\[65\] console']
+shell_cmd = "vm console 129\n:"
+success_regex = ['Attached VM\[129\] console']
 timeout = 180
 
 [[shell_check_steps]]
 shell_prefix = "root@linux-observer:~#"
 shell_cmd = '''
 {
-if sh -s -- after 64 <<'LINUX_CHECK'
+if sh -s -- after 128 <<'LINUX_CHECK'
 set -eu
 phase=$1
 count=$2
@@ -2068,14 +3924,14 @@ timeout = 120
 
 [[shell_check_steps]]
 shell_prefix = "axvisor:/$"
-shell_cmd = "vm stop 65"
-success_regex = ['VM\[65\] stopped successfully']
+shell_cmd = "vm stop 129"
+success_regex = ['VM\[129\] stopped successfully']
 timeout = 180
 
 [[shell_check_steps]]
 shell_prefix = "axvisor:/$"
-shell_cmd = "vm delete 65"
-success_regex = ['VM\[65\] removed from VM list']
+shell_cmd = "vm delete 129"
+success_regex = ['VM\[129\] removed from VM list']
 timeout = 180
 
 [[shell_check_steps]]
