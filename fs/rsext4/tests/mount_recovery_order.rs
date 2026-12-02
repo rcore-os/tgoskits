@@ -407,8 +407,8 @@ fn writable_mount_publishes_recover_before_the_first_journal_write() {
 }
 
 /// The medium already holds `RECOVER` from the mount that crashed. A mount
-/// that replays the log must not write a superblock without it, and must hold
-/// it durably before the first new journal write.
+/// that replays the log must not write a superblock without it, and must write
+/// it durably again before the first new journal write.
 #[test]
 fn replaying_mount_publishes_recover_before_the_first_journal_write() {
     const NAME: &[u8] = b"replayed-name";
