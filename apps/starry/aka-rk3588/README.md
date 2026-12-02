@@ -29,7 +29,7 @@ USB 控制器仍可能在系统中呈现 USB 串口节点。VM 配置也不注�
 ## 2. CI 矩阵
 
 本目录相关的最终矩阵把同一块板上的 Starry 原生 board suite 注册到普通 CI；
-AxVisor Linux 和 AxVisor Starry guest 由三客户机功能检查、机器人 guest 链路与
+AxVisor Linux 和 AxVisor Starry guest 由机器人 guest 链路与
 AxVisor Nightly 覆盖，普通 CI 的 Starry 检查不再重复运行单客户机 AxVisor smoke：
 
 | check id | 调度 | board selector | board_type | 入口 |
