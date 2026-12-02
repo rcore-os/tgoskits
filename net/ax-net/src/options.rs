@@ -263,6 +263,7 @@ define_options! {
     Ttl(Option<NonZeroU8>),
     IpTos(u8),
     RecvTtl(bool),
+    RecvPacketInfo(bool),
     RecvTos(bool),
     RecvTrafficClass(bool),
     RecvErr(bool),

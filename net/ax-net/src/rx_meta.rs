@@ -1,13 +1,32 @@
 //! Ingress packet metadata carried through smoltcp.
 //!
 //! smoltcp exposes only a small packet metadata id. ax-net uses that id to
-//! carry Linux-visible receive-side IP metadata from the router RX token to
-//! datagram sockets without keeping a side table.
+//! carry receive-side TTL and traffic class from the router RX token without
+//! keeping a packet-id table. Full interface/address metadata is handed off
+//! synchronously into the UDP adapter's owned datagram queue.
+
+use core::net::Ipv4Addr;
 
 use smoltcp::{
     phy::PacketMeta,
     wire::{IpVersion, Ipv4Packet, Ipv6Packet},
 };
+
+use crate::InterfaceId;
+
+/// IPv4 local-address classification captured by the protocol owner.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Ipv4IngressPacketInfo {
+    pub local_address: Ipv4Addr,
+    pub destination: Ipv4Addr,
+}
+
+/// Context of exactly one packet consumed by `poll_ingress_single`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct IngressPacketMetadata {
+    pub interface: InterfaceId,
+    pub ipv4: Option<Ipv4IngressPacketInfo>,
+}
 
 const RX_QOS_META_MARK: u32 = 0xa7 << 24;
 const RX_QOS_META_MARK_MASK: u32 = 0xff << 24;

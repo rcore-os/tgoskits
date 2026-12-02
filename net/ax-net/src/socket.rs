@@ -22,7 +22,7 @@ use alloc::{boxed::Box, vec::Vec};
 use core::{
     any::Any,
     fmt::{self, Debug},
-    net::SocketAddr,
+    net::{Ipv4Addr, SocketAddr},
     time::Duration,
 };
 
@@ -34,7 +34,7 @@ use enum_dispatch::enum_dispatch;
 #[cfg(feature = "vsock")]
 use crate::vsock::{VsockAddr, VsockSocket};
 use crate::{
-    NetError, NetResult,
+    InterfaceId, NetError, NetResult,
     options::{Configurable, GetSocketOption, SetSocketOption, UnixCredentials},
     raw::RawSocket,
     tcp::TcpSocket,
@@ -174,12 +174,34 @@ pub type CMsgData = Box<dyn CMsgPayload>;
 /// IP ancillary data reported through `recvmsg`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IpCmsg {
+    /// IPv4 destination and ingress interface for `IP_PKTINFO`.
+    Ipv4PacketInfo {
+        /// The interface captured at admission, or absent if collection was disabled.
+        interface: Option<InterfaceId>,
+        /// The local address selected when the packet entered the receive queue.
+        local_address: Ipv4Addr,
+        /// The actual destination from the received IPv4 header.
+        destination: Ipv4Addr,
+    },
     /// IPv4 hop limit for `IP_RECVTTL`.
     Ipv4Ttl(u8),
     /// IPv4 TOS byte for `IP_RECVTOS`.
     Ipv4Tos(u8),
     /// IPv6 traffic-class byte for `IPV6_RECVTCLASS`.
     Ipv6TrafficClass(u8),
+}
+
+/// Per-message IPv4 source and output-interface selection.
+///
+/// An absent interface retains the socket's output-interface binding. An absent
+/// source explicitly requests route-based selection, even for an address-bound
+/// socket. The selection never changes the socket's persistent bind.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Ipv4SendPacketInfo {
+    /// Output interface override; this is independent of the source address owner.
+    pub interface: Option<InterfaceId>,
+    /// Explicit local source address; an unspecified address selects it by route.
+    pub source: Option<Ipv4Addr>,
 }
 
 /// Transport-independent socket-level ancillary data reported through
@@ -223,6 +245,8 @@ pub struct SendOptions {
     pub cmsg: Vec<CMsgData>,
     /// Sender credentials for Unix message delivery.
     pub sender_credentials: Option<SendCredentials>,
+    /// Validated IPv4 `IP_PKTINFO` source/interface override for one datagram.
+    pub ipv4_packet_info: Option<Ipv4SendPacketInfo>,
 }
 
 /// Options for receiving data from a socket.
