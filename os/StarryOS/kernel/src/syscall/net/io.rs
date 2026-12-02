@@ -90,7 +90,9 @@ fn parse_send_cmsgs(
             (ptr + size_of::<cmsghdr>()) as *const u8,
             hdr.cmsg_len - size_of::<cmsghdr>(),
         )?;
-        cmsg.push(Box::new(CMsg::parse(&hdr, &body)?) as CMsgData);
+        if let Some(message) = CMsg::parse(&hdr, &body)? {
+            cmsg.push(Box::new(message) as CMsgData);
+        }
         ptr = next_ptr;
     }
 
