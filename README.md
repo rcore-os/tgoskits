@@ -110,9 +110,9 @@ If you only want the shortest path to a successful run, start with the default A
 
 Contributions through issues and pull requests should follow these rules:
 
-1. Claim an issue in the approved quarterly plan and select its owner in `Assignees`.
-2. Develop from `dev` and link each PR to one implementation issue. PRs without a linked issue will not be processed.
-3. Include "current problem", "proposed changes", and "validation" in the PR body. The current problem may quote relevant issue content.
+1. Bug-fix PRs may omit an issue link. For other changes, claim an implementation issue in the approved quarterly plan, set its owner in `Assignees`, and link it in the PR.
+2. Develop from `dev`.
+3. Include "current problem", "proposed changes", and "validation" in the PR body. For bug fixes, describe the trigger, impact, and reproduction or regression evidence.
 4. Run the checks needed for the change and record actual results and any unverified scope in the PR.
 
 See the [contribution guide](./docs/community/contributing.md) for quarterly planning, issue decomposition, validation commands, and stable release requirements.
