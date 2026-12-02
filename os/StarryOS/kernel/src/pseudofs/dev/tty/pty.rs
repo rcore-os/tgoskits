@@ -401,7 +401,15 @@ impl TtyWrite for PtyWriter {
         if drain {
             self.drain()?;
         }
+        self.termios_changed(old, new)?;
         publish();
+        if self.endpoint.master() {
+            // The peer input pump shares the published termios. This is task
+            // context, after publication released its guard and without a
+            // link, buffer or line-discipline lock that the waker can re-enter.
+            // Leaving canonical mode must release an already-buffered line.
+            unsafe { self.endpoint.peer_readable.wake(IoEvents::IN) };
+        }
         let standard_flow = |term: &Termios2| {
             term.has_iflag(IXON)
                 && term.special_char(VSTOP) == 0x13
@@ -425,27 +433,6 @@ impl TtyWrite for PtyWriter {
     fn close(&self) {
         // `closing()` published the hangup before the peer can observe it.
         unsafe { self.endpoint.peer_readable.wake(IoEvents::IN) };
-    }
-
-    fn update_termios(
-        &self,
-        old: &Termios2,
-        new: &Termios2,
-        drain: bool,
-        publish: &mut dyn FnMut(),
-    ) -> crate::StarryResult<()> {
-        if drain {
-            self.drain()?;
-        }
-        self.termios_changed(old, new)?;
-        publish();
-        if self.4 {
-            // The master shares `Terminal::termios` with the slave's
-            // interrupt-driven line discipline; wake its input pump so a
-            // canonical -> non-canonical update flushes any buffered line.
-            unsafe { self.2.wake(IoEvents::IN) };
-        }
-        Ok(())
     }
 }
 
