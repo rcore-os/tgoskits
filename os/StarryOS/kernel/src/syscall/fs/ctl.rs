@@ -29,6 +29,7 @@ use crate::{
         resolve_at_with_boundary_checked, with_fs,
     },
     mm::{VmMutPtr, VmPtr, vm_load_path_string, vm_load_string, vm_write_slice},
+    sync::Mutex,
     task::UserTaskRef,
     time::TimeValueLike,
 };
@@ -1211,6 +1212,11 @@ pub fn sys_renameat2(
             searched,
         ))
     })?;
+
+    // Serialize userspace renames through event publication so a dependent
+    // rename cannot publish its events before the operation it depends on.
+    static RENAME_NOTIFICATION_LOCK: Mutex<()> = Mutex::new(());
+    let _rename_notification_guard = RENAME_NOTIFICATION_LOCK.lock();
 
     // Propagate the filesystem errno directly to match renameat2 callers.
     let outcome = with_fs(AT_FDCWD, |fs| {

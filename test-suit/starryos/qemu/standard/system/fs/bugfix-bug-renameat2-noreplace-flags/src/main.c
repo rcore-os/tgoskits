@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/inotify.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -154,6 +155,38 @@ static void check_move_events(const char *dir, const char *old_path,
     close(fd);
 }
 
+/* Two mount paths to one inode must share one watch in an instance. */
+static void check_bind_alias_watch(const char *dir, const char *old_path,
+                                   const char *new_path, const char *alias)
+{
+    int fd = -1;
+    CHECK(mkdir(alias, 0700) == 0, "create bind mount target");
+    if (mount(dir, alias, NULL, MS_BIND, NULL) != 0) {
+        CHECK(0, "bind mount watched directory");
+        rmdir(alias);
+        return;
+    }
+    CHECK(renameat2_sys(new_path, old_path, 0) == 0, "prepare source for alias watch");
+    fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    int wd = fd >= 0 ? inotify_add_watch(fd, dir, IN_MOVED_FROM) : -1;
+    int alias_wd = fd >= 0 ? inotify_add_watch(fd, alias, IN_MOVED_TO | IN_MASK_ADD) : -1;
+    CHECK(wd >= 0 && wd == alias_wd, "bind aliases reuse the same watch descriptor");
+    errno = 0;
+    CHECK(inotify_add_watch(fd, alias, IN_MOVED_TO | IN_MASK_CREATE) == -1 && errno == EEXIST,
+          "IN_MASK_CREATE rejects an existing inode watch");
+    errno = 0;
+    CHECK(inotify_add_watch(fd, alias, IN_MOVED_TO | IN_MASK_ADD | IN_MASK_CREATE) == -1 &&
+              errno == EINVAL, "incompatible watch update flags are rejected");
+    if (wd >= 0 && alias_wd >= 0) {
+        CHECK(renameat2_sys(old_path, new_path, 0) == 0, "rename child under bind aliases");
+        check_move_pair(fd, wd, wd, 0);
+    }
+    if (fd >= 0)
+        close(fd);
+    CHECK(umount(alias) == 0, "unmount bind alias");
+    CHECK(rmdir(alias) == 0, "remove bind mount target");
+}
+
 int main(void)
 {
     const char *base = "/tmp/bug_renameat2_noreplace_flags";
@@ -283,6 +316,7 @@ int main(void)
               strcmp(buf, "replace-data") == 0,
           "flags=0 replacement writes source content to destination");
 
+    check_bind_alias_watch(base, old_path, new_path, target_path);
     cleanup(base, old_path, new_path, target_path);
 
     printf("\n=== result: %d passed, %d failed ===\n", passed, failed);
