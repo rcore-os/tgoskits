@@ -49,9 +49,11 @@ rockchip-npu
 rockchip-pwm
 rockchip-rga
 rockchip-soc
+sg200x-audio
 sg200x-pwm
 some-serial
 virtio-gpu
+virtio-snd
 ax-arm-pl031
 someboot
 ranges-ext
@@ -81,6 +83,7 @@ axvmconfig
 riscv-h
 virtualization-tests
 acpica-interpreter
+alsa-pcm-uapi
 ax-media
 media-uvc
 sg200x-jpu

@@ -6,14 +6,23 @@ publish = false
 [features]
 default = ["ax-std"]
 ax-std = ["dep:ax-std"]
+acpica = ["dep:acpica-interpreter"]
+intel-hda = ["ax-driver/intel-hda"]
+virtio-snd = ["ax-driver/virtio-snd"]
 [dependencies]
-acpica-interpreter.workspace = true
 ax-alloc = { workspace = true, features = ["global-allocator"] }
-ax-driver = { workspace = true, features = ["intel-hda", "list-pci-devices"] }
+ax-driver = { workspace = true, features = ["list-pci-devices"] }
 ax-hal.workspace = true
+ax-runtime.workspace = true
 ax-std = { workspace = true, optional = true, default-features = false, features = ["alloc", "ipi", "paging"] }
+
+# The ACPICA interpreter has an x86-only build script and is used only by the
+# x86-q35 batch; keeping it target-gated lets the shared test package build on ARM.
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+acpica-interpreter = { workspace = true, optional = true }
+
 [package.metadata.docs.rs]
-targets = ["x86_64-unknown-none"]
+targets = ["x86_64-unknown-none", "aarch64-unknown-none-softfloat"]
 features = ["ax-std"]
 
 [build-dependencies]

@@ -203,6 +203,13 @@ impl<R: TtyRead, W: TtyWrite> InputReader<R, W> {
         let term = self.terminal.load_termios();
         let mut sent = 0;
         let mut echo = Vec::new();
+        // Match Linux n_tty_set_termios(): switching from canonical to
+        // non-canonical mode immediately commits any buffered partial line so
+        // it is delivered in FIFO order ahead of subsequent input rather than
+        // stranded in `line_buf`.
+        if !term.canonical() && self.line_read.is_none() && !self.line_buf.is_empty() {
+            self.line_read = Some(0);
+        }
         loop {
             if let Some(offset) = &mut self.line_read {
                 let read = self.buf_tx.push_slice(&self.line_buf[*offset..]);
@@ -468,8 +475,7 @@ pub struct LineDiscipline<R, W> {
 }
 
 impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
-    fn drive_input(reader: &Mutex<InputReader<R, W>>, input_ready: &PollSet) -> bool {
-        let mut reader = reader.lock();
+    fn drive_input_locked(reader: &mut InputReader<R, W>, input_ready: &PollSet) -> bool {
         let mut progressed = false;
         progressed |= reader.echo.drain_available();
         while reader.drain_source_into_line_buffer() {
@@ -480,6 +486,11 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
         }
         progressed |= reader.echo.drain_available();
         progressed
+    }
+
+    fn drive_input(reader: &Mutex<InputReader<R, W>>, input_ready: &PollSet) -> bool {
+        let mut reader = reader.lock();
+        Self::drive_input_locked(&mut reader, input_ready)
     }
 
     fn spawn_interrupt_driven_reader(
@@ -592,6 +603,32 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
             reader.lock().echo.discard_pending();
         }
         writer.discard_output()
+    }
+
+    fn sync_termios_update_locked(&mut self, reader: &mut InputReader<R, W>) {
+        Self::drive_input_locked(reader, self.input_ready.as_ref());
+        let term = self.terminal.load_termios();
+        let noncanon_zero_vmin =
+            !term.canonical() && term.special_char(VMIN) == 0 && term.special_char(VTIME) == 0;
+        if self.poll_read() || noncanon_zero_vmin {
+            unsafe { self.input_ready.wake(IoEvents::IN) };
+        }
+    }
+
+    /// Synchronizes line-discipline input state after a termios update
+    /// (`TCSETS*` and `TCSETS*2`).
+    ///
+    /// Leaving `ICANON` must release any partial line buffered in `line_buf`
+    /// before returning to userspace, and lowering `VMIN` (including down to
+    /// `VMIN=0, VTIME=0` with an empty buffer) or releasing buffered bytes
+    /// must wake waiting readers immediately.
+    pub fn on_termios_updated(&mut self) {
+        let Processor::InterruptDriven(reader) = &self.processor else {
+            return;
+        };
+        let reader = Arc::clone(reader);
+        let mut reader = reader.lock();
+        self.sync_termios_update_locked(&mut reader);
     }
 
     pub fn poll_read(&mut self) -> bool {
@@ -1123,5 +1160,227 @@ mod tests {
         }
 
         assert_eq!(received, payload);
+    }
+
+    fn noncanonical_termios() -> super::Termios2 {
+        let term = super::Termios2::default().with_canonical(false);
+        assert!(!term.canonical());
+        term
+    }
+
+    struct ChunkedReader {
+        chunks: alloc::collections::VecDeque<Vec<u8>>,
+    }
+
+    impl ChunkedReader {
+        fn new(chunks: &[&[u8]]) -> Self {
+            Self {
+                chunks: chunks.iter().map(|c| c.to_vec()).collect(),
+            }
+        }
+
+        fn push(&mut self, chunk: &[u8]) {
+            self.chunks.push_back(chunk.to_vec());
+        }
+    }
+
+    impl TtyRead for ChunkedReader {
+        fn read(&mut self, buf: &mut [u8]) -> usize {
+            let Some(mut front) = self.chunks.pop_front() else {
+                return 0;
+            };
+            let n = front.len().min(buf.len());
+            buf[..n].copy_from_slice(&front[..n]);
+            if n < front.len() {
+                self.chunks.push_front(front.split_off(n));
+            }
+            n
+        }
+
+        fn discard_input(&mut self) -> StarryResult<()> {
+            self.chunks.clear();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn leaving_canonical_mode_flushes_partial_line_in_fifo_order() {
+        let terminal = Arc::new(Terminal::default());
+        let (buf_tx, mut rx) = ReadBuf::default().split();
+        let mut reader = InputReader {
+            terminal: terminal.clone(),
+            reader: ChunkedReader::new(&[b"echo \"SQLITE"]),
+            echo: EchoQueue::new(MockWriter, Arc::new(PollSet::new())),
+            buf_tx,
+            read_buf: [0; BUF_SIZE],
+            read_range: 0..0,
+            line_buf: Vec::new(),
+            line_read: None,
+            eof_ready: Arc::new(AtomicBool::new(false)),
+        };
+
+        // Arrives in canonical mode with no newline: stays buffered in line_buf.
+        assert!(reader.drain_source_into_line_buffer());
+        assert_eq!(rx.occupied_len(), 0);
+
+        // Switch to non-canonical mode and supply the rest of the line.
+        *terminal.termios.lock_irqsave() = Arc::new(noncanonical_termios());
+        reader.reader.push(b"_OK\"\n");
+        assert!(reader.drain_source_into_line_buffer());
+
+        let mut out = vec![0u8; 64];
+        let n = ringbuf::traits::Consumer::pop_slice(&mut rx, &mut out);
+        assert_eq!(&out[..n], b"echo \"SQLITE_OK\"\n");
+
+        // Switch back to canonical mode: line_buf must be empty (no stale prefix).
+        *terminal.termios.lock_irqsave() = Arc::new(super::Termios2::default());
+        reader.reader.push(b"next\n");
+        assert!(reader.drain_source_into_line_buffer());
+        let n = ringbuf::traits::Consumer::pop_slice(&mut rx, &mut out);
+        assert_eq!(&out[..n], b"next\n");
+    }
+
+    #[test]
+    fn leaving_canonical_mode_flushes_without_new_input_and_respects_backpressure() {
+        let terminal = Arc::new(Terminal::default());
+        let (buf_tx, mut rx) = ReadBuf::default().split();
+        let mut reader = InputReader {
+            terminal: terminal.clone(),
+            reader: ChunkedReader::new(&[b"prefix-data"]),
+            echo: EchoQueue::new(MockWriter, Arc::new(PollSet::new())),
+            buf_tx,
+            read_buf: [0; BUF_SIZE],
+            read_range: 0..0,
+            line_buf: Vec::new(),
+            line_read: None,
+            eof_ready: Arc::new(AtomicBool::new(false)),
+        };
+
+        // Pre-fill buf_tx so only 4 bytes of room remain.
+        let filler = vec![b'x'; BUF_SIZE - 4];
+        assert_eq!(
+            ringbuf::traits::Producer::push_slice(&mut reader.buf_tx, &filler),
+            BUF_SIZE - 4
+        );
+
+        // Read prefix into line_buf under canonical mode.
+        assert!(reader.drain_source_into_line_buffer());
+        assert_eq!(rx.occupied_len(), BUF_SIZE - 4);
+
+        // Switch to non-canonical mode with NO new bytes from the reader.
+        *terminal.termios.lock_irqsave() = Arc::new(noncanonical_termios());
+        assert!(reader.drain_source_into_line_buffer());
+        assert_eq!(rx.occupied_len(), BUF_SIZE);
+
+        // Drain the filler and first 4 bytes of the prefix.
+        let mut scratch = vec![0u8; BUF_SIZE];
+        assert_eq!(
+            ringbuf::traits::Consumer::pop_slice(&mut rx, &mut scratch),
+            BUF_SIZE
+        );
+        assert_eq!(&scratch[BUF_SIZE - 4..], b"pref");
+
+        // Even if canonical mode is re-enabled before the remainder drains,
+        // the already-committed line_read offset finishes in FIFO order.
+        *terminal.termios.lock_irqsave() = Arc::new(super::Termios2::default());
+        assert!(reader.drain_source_into_line_buffer());
+        let n = ringbuf::traits::Consumer::pop_slice(&mut rx, &mut scratch);
+        assert_eq!(&scratch[..n], b"ix-data");
+    }
+
+    struct FlagWaker(AtomicBool);
+
+    impl alloc::task::Wake for FlagWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn on_termios_updated_flushes_line_buf_and_wakes_vmin_zero() {
+        let terminal = Arc::new(Terminal::default());
+        let (buf_tx, buf_rx) = ReadBuf::default().split();
+        let eof_ready = Arc::new(AtomicBool::new(false));
+        let input_ready = Arc::new(PollSet::new());
+        let worker_source = Arc::new(PollSet::new());
+        let mut reader = InputReader {
+            terminal: terminal.clone(),
+            reader: ChunkedReader::new(&[b"pending-prefix"]),
+            echo: EchoQueue::new(MockWriter, worker_source.clone()),
+            buf_tx,
+            read_buf: [0; BUF_SIZE],
+            read_range: 0..0,
+            line_buf: Vec::new(),
+            line_read: None,
+            eof_ready: eof_ready.clone(),
+        };
+        // Construct a dummy placeholder for the InterruptDriven variant so
+        // host unit tests (which have no ax-task runtime) can exercise
+        // `sync_termios_update_locked` directly without locking `ax_sync::Mutex`.
+        let (dummy_tx, _) = ReadBuf::default().split();
+        let placeholder = Arc::new(crate::sync::Mutex::new(InputReader {
+            terminal: terminal.clone(),
+            reader: ChunkedReader::new(&[]),
+            echo: EchoQueue::new(MockWriter, worker_source.clone()),
+            buf_tx: dummy_tx,
+            read_buf: [0; BUF_SIZE],
+            read_range: 0..0,
+            line_buf: Vec::new(),
+            line_read: None,
+            eof_ready: eof_ready.clone(),
+        }));
+        let mut ldisc = LineDiscipline {
+            terminal: terminal.clone(),
+            buf_rx,
+            input_ready: input_ready.clone(),
+            worker_source,
+            eof_ready,
+            processor: super::Processor::InterruptDriven(placeholder),
+        };
+
+        // Ingest unterminated prefix while canonical: nothing readable yet.
+        assert!(reader.drain_source_into_line_buffer());
+        assert!(!ldisc.poll_read());
+
+        let flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let waker = core::task::Waker::from(flag.clone());
+        let mut registrar = axpoll::PollRegistrar::<axpoll::SharedObserver>::new(&waker);
+        unsafe { registrar.register(input_ready.as_ref(), axpoll::IoEvents::IN) };
+
+        // Leave ICANON and synchronize: prefix is flushed and waiter wakes.
+        *terminal.termios.lock_irqsave() = Arc::new(noncanonical_termios().with_vmin_vtime(1, 0));
+        ldisc.sync_termios_update_locked(&mut reader);
+        assert!(flag.0.swap(false, Ordering::AcqRel));
+        let mut out = [0u8; 32];
+        let n = ldisc.read(&mut out).unwrap();
+        assert_eq!(&out[..n], b"pending-prefix");
+
+        // Re-register on empty buffer, lower VMIN to 0: blocked reader wakes.
+        registrar.reset(&waker);
+        unsafe { registrar.register(input_ready.as_ref(), axpoll::IoEvents::IN) };
+        *terminal.termios.lock_irqsave() = Arc::new(noncanonical_termios().with_vmin_vtime(0, 0));
+        ldisc.sync_termios_update_locked(&mut reader);
+        assert!(flag.0.load(Ordering::Acquire));
+        assert_eq!(ldisc.read(&mut out).unwrap(), 0);
+
+        // Passive line disciplines must ignore on_termios_updated without waking input_ready.
+        let passive_flag = Arc::new(FlagWaker(AtomicBool::new(false)));
+        let passive_waker = core::task::Waker::from(passive_flag.clone());
+        let mut passive_ldisc = LineDiscipline::new(
+            Arc::new(Terminal::default()),
+            TtyConfig {
+                reader: MockReader::new(b"abc".to_vec()),
+                writer: MockWriter,
+                process_mode: ProcessMode::Passive(Arc::new(PollSet::new())),
+            },
+        );
+        let mut passive_reg = axpoll::PollRegistrar::<axpoll::SharedObserver>::new(&passive_waker);
+        unsafe { passive_reg.register(passive_ldisc.input_ready.as_ref(), axpoll::IoEvents::IN) };
+        passive_ldisc.on_termios_updated();
+        assert!(!passive_flag.0.load(Ordering::Acquire));
     }
 }

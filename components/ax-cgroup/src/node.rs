@@ -238,7 +238,7 @@ impl CgroupNode {
             .children
             .lock_irqsave_nested(NESTED_CHILDREN_LOCK_SUBCLASS);
         if !grandchildren.is_empty() {
-            return Err(CgroupError::DirectoryNotEmpty);
+            return Err(CgroupError::ResourceBusy);
         }
         let mut members = child.members.lock_irqsave();
         match &*members {
@@ -482,13 +482,15 @@ mod tests {
     }
 
     #[test]
-    fn removes_empty_child_from_dynamic_parent() {
+    fn directory_removal_rejects_children_without_changing_hierarchy() {
         let root = CgroupNode::new_root();
         let parent = root.create_child("parent").unwrap();
         let child = parent.create_child("child").unwrap();
-        assert!(parent.child_names().contains(&"child".to_string()));
-        assert!(child.child_names().is_empty());
 
+        assert_eq!(root.remove_child("parent"), Err(CgroupError::ResourceBusy));
+        assert!(Arc::ptr_eq(&root.lookup_child("parent").unwrap(), &parent));
+        assert!(Arc::ptr_eq(&parent.lookup_child("child").unwrap(), &child));
         assert_eq!(parent.remove_child("child"), Ok(()));
+        assert_eq!(root.remove_child("parent"), Ok(()));
     }
 }

@@ -401,7 +401,15 @@ impl TtyWrite for PtyWriter {
         if drain {
             self.drain()?;
         }
+        self.termios_changed(old, new)?;
         publish();
+        if self.endpoint.master() {
+            // The peer input pump shares the published termios. This is task
+            // context, after publication released its guard and without a
+            // link, buffer or line-discipline lock that the waker can re-enter.
+            // Leaving canonical mode must release an already-buffered line.
+            unsafe { self.endpoint.peer_readable.wake(IoEvents::IN) };
+        }
         let standard_flow = |term: &Termios2| {
             term.has_iflag(IXON)
                 && term.special_char(VSTOP) == 0x13

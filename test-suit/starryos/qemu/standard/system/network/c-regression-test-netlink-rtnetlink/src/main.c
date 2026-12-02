@@ -88,6 +88,7 @@ struct rtattr_inl {
 #define RTM_NEWROUTE  24
 #define RTM_GETROUTE  26
 #define IFLA_IFNAME   3
+#define IFLA_QDISC    6
 
 #define AF_INET_INL   2
 #define RT_TABLE_MAIN 254
@@ -515,7 +516,7 @@ int main(void) {
               "unmapped receiver sees overflow kernel credentials");
     }
 
-    char buf[4096];
+    _Alignas(struct nlmsghdr_inl) char buf[4096];
     int saw_link = 0;
     int saw_lo = 0;
     int saw_done = 0;
@@ -538,15 +539,37 @@ int main(void) {
             }
 
             saw_link = 1;
+            CHECK(nh->nlmsg_len >= NLMSG_LENGTH(sizeof(struct ifinfomsg_inl)),
+                  "RTM_NEWLINK includes its fixed interface header");
+            if (nh->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifinfomsg_inl))) {
+                continue;
+            }
             struct ifinfomsg_inl *ifi = NLMSG_DATA(nh);
             int len = (int)nh->nlmsg_len - NLMSG_LENGTH(sizeof(*ifi));
+            int saw_qdisc = 0;
             for (struct rtattr_inl *attr = IFLA_RTA(ifi); RTA_OK(attr, len);
                  attr = RTA_NEXT(attr, len)) {
-                if (attr->rta_type == IFLA_IFNAME &&
-                    strcmp((const char *)RTA_DATA(attr), "lo") == 0) {
-                    saw_lo = 1;
+                if (attr->rta_type == IFLA_IFNAME || attr->rta_type == IFLA_QDISC) {
+                    const unsigned char *text = RTA_DATA(attr);
+                    size_t size = attr->rta_len - RTA_LENGTH(0);
+                    size_t maximum = attr->rta_type == IFLA_IFNAME ? 16 : 32;
+                    /* Linux nla_put_string includes NUL in rta_len.
+                     * NM1.46's NLA_STRING policy checks this final payload
+                     * byte; alignment padding is outside the attribute. */
+                    int valid = size > 0 && size <= maximum && text[size - 1] == 0;
+                    CHECK(valid, "link string terminator is inside its attribute length");
+                    if (attr->rta_type == IFLA_IFNAME && valid &&
+                        strcmp((const char *)text, "lo") == 0) {
+                        saw_lo = 1;
+                    }
+                    if (attr->rta_type == IFLA_QDISC) {
+                        saw_qdisc = 1;
+                        printf("RTNL_QDISC ifindex=%d payload_len=%zu last_byte=%u valid=%d\n",
+                               ifi->ifi_index, size, size ? text[size - 1] : 0, valid);
+                    }
                 }
             }
+            CHECK(saw_qdisc, "RTM_NEWLINK retains the queue discipline attribute");
         }
     }
     CHECK(saw_link, "RTM_GETLINK returns at least one RTM_NEWLINK");
@@ -595,7 +618,7 @@ int main(void) {
         CHECK(send(qfd, &req, sizeof(req), 0) == (ssize_t)sizeof(req),
               "second RTM_GETLINK send (queue test)");
 
-        unsigned char rb[4096];
+        _Alignas(struct nlmsghdr_inl) unsigned char rb[4096];
         ssize_t r_first = read(qfd, rb, sizeof(rb));
         CHECK(r_first > 0, "first response survives second send");
         if (r_first > 0) {

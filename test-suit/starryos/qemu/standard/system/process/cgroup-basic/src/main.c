@@ -426,8 +426,47 @@ static void test_delegation(void)
     rmdir(CGROUP2_PATH "/delegated-sibling");
 }
 
-int main(void)
+static void test_directory_lifecycle(void)
 {
+    expect_mkdir_ok(CGROUP2_PATH "/a", "mkdir child cgroup a succeeds");
+    expect_path_exists(CGROUP2_PATH "/a", "child cgroup a exists");
+    check_cgroup_handle(CGROUP2_PATH "/a");
+    expect_empty_file(CGROUP2_PATH "/a/cgroup.procs",
+                      "child cgroup.procs is empty before migration exists");
+    expect_empty_file(CGROUP2_PATH "/a/cgroup.controllers",
+                      "child cgroup.controllers is empty before pids is enabled");
+    expect_empty_file(CGROUP2_PATH "/a/cgroup.subtree_control",
+                      "child cgroup.subtree_control is initially empty");
+    expect_path_missing(CGROUP2_PATH "/a/pids.max",
+                        "child pids.max is hidden before parent enables pids");
+    expect_path_missing(CGROUP2_PATH "/a/pids.current",
+                        "child pids.current is hidden before parent enables pids");
+    expect_path_missing(CGROUP2_PATH "/a/pids.peak",
+                        "child pids.peak is hidden before parent enables pids");
+    expect_path_missing(CGROUP2_PATH "/a/pids.events",
+                        "child pids.events is hidden before parent enables pids");
+    expect_mkdir_errno(CGROUP2_PATH "/a", EEXIST,
+                       "duplicate mkdir child cgroup fails with EEXIST");
+
+    expect_mkdir_ok(CGROUP2_PATH "/a/b", "mkdir nested child cgroup succeeds");
+    expect_rmdir_errno(CGROUP2_PATH "/a", EBUSY,
+                       "rmdir cgroup with child fails with EBUSY");
+    expect_path_exists(CGROUP2_PATH "/a", "parent cgroup remains after failed rmdir");
+    expect_path_exists(CGROUP2_PATH "/a/b", "child cgroup remains after failed parent rmdir");
+    expect_rmdir_ok(CGROUP2_PATH "/a/b", "rmdir empty nested cgroup succeeds");
+    expect_path_missing(CGROUP2_PATH "/a/b", "removed nested cgroup is missing");
+    expect_rmdir_ok(CGROUP2_PATH "/a", "rmdir empty child cgroup succeeds");
+    expect_path_missing(CGROUP2_PATH "/a", "removed child cgroup is missing");
+}
+
+int main(int argc, char **argv)
+{
+    int directory_only = argc == 2 && strcmp(argv[1], "--directory-lifecycle") == 0;
+    if (argc != 1 && !directory_only) {
+        fprintf(stderr, "usage: %s [--directory-lifecycle]\n", argv[0]);
+        return 2;
+    }
+
     TEST_START("cgroup-basic");
 
     expect_mkdir_errno("/sys", EEXIST,
@@ -452,6 +491,10 @@ int main(void)
 
     expect_mkdir_errno(CGROUP2_PATH, EEXIST,
                        "mkdir cgroup2 mount root fails with EEXIST");
+    if (directory_only) {
+        test_directory_lifecycle();
+        TEST_DONE();
+    }
     test_delegation();
 
     char buf[4096];
@@ -478,35 +521,7 @@ int main(void)
     expect_write_errno(CGROUP2_PATH "/cgroup.subtree_control", "+not-a-controller",
                        EINVAL, "unknown controller is rejected with EINVAL");
 
-    expect_mkdir_ok(CGROUP2_PATH "/a", "mkdir child cgroup a succeeds");
-    expect_path_exists(CGROUP2_PATH "/a", "child cgroup a exists");
-    check_cgroup_handle(CGROUP2_PATH "/a");
-    expect_empty_file(CGROUP2_PATH "/a/cgroup.procs",
-                      "child cgroup.procs is empty before migration exists");
-    expect_empty_file(CGROUP2_PATH "/a/cgroup.controllers",
-                      "child cgroup.controllers is empty before pids is enabled");
-    expect_empty_file(CGROUP2_PATH "/a/cgroup.subtree_control",
-                      "child cgroup.subtree_control is initially empty");
-    expect_path_missing(CGROUP2_PATH "/a/pids.max",
-                        "child pids.max is hidden before parent enables pids");
-    expect_path_missing(CGROUP2_PATH "/a/pids.current",
-                        "child pids.current is hidden before parent enables pids");
-    expect_path_missing(CGROUP2_PATH "/a/pids.peak",
-                        "child pids.peak is hidden before parent enables pids");
-    expect_path_missing(CGROUP2_PATH "/a/pids.events",
-                        "child pids.events is hidden before parent enables pids");
-    expect_mkdir_errno(CGROUP2_PATH "/a", EEXIST,
-                       "duplicate mkdir child cgroup fails with EEXIST");
-
-    expect_mkdir_ok(CGROUP2_PATH "/a/b", "mkdir nested child cgroup succeeds");
-    expect_rmdir_errno(CGROUP2_PATH "/a", ENOTEMPTY,
-                       "rmdir cgroup with child fails with ENOTEMPTY");
-    expect_path_exists(CGROUP2_PATH "/a", "parent cgroup remains after failed rmdir");
-    expect_path_exists(CGROUP2_PATH "/a/b", "child cgroup remains after failed parent rmdir");
-    expect_rmdir_ok(CGROUP2_PATH "/a/b", "rmdir empty nested cgroup succeeds");
-    expect_path_missing(CGROUP2_PATH "/a/b", "removed nested cgroup is missing");
-    expect_rmdir_ok(CGROUP2_PATH "/a", "rmdir empty child cgroup succeeds");
-    expect_path_missing(CGROUP2_PATH "/a", "removed child cgroup is missing");
+    test_directory_lifecycle();
 
     expect_mkdir_ok(CGROUP2_PATH "/into",
                     "mkdir clone3 target cgroup succeeds");

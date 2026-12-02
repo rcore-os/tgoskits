@@ -440,7 +440,7 @@ def main() -> int:
             (f"name: {display_name}", "must expose the expected group name"),
             ("- plan_ci", "must depend on Plan CI"),
             ("- static_checks", "must depend on Preflight"),
-            ("always()", "must evaluate after Preflight finishes"),
+            ("!cancelled()", "must stop when the workflow is cancelled"),
             (
                 "needs.plan_ci.result == 'success'",
                 "must require successful planning",

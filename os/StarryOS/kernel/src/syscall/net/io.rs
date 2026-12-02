@@ -101,7 +101,7 @@ fn parse_send_cmsgs(
         if hdr.cmsg_level as u32 == SOL_SOCKET && hdr.cmsg_type as u32 == SCM_CREDENTIALS {
             control.credentials = Some(parse_unix_credentials(current, &body)?);
         } else if let Some(message) = CMsg::parse(&hdr, &body)? {
-            control.messages.push(Box::new(message));
+            control.messages.push(Box::new(message) as CMsgData);
         }
         ptr = next_ptr;
     }

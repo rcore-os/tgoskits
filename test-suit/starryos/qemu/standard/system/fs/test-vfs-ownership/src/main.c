@@ -66,6 +66,70 @@ static int check_owner_fd(int fd, uid_t expected_uid, gid_t expected_gid) {
     return 0;
 }
 
+static int shared_tmpfs_file(const char *directory) {
+    char path[128];
+    snprintf(path, sizeof(path), "%s/starry-shared-%ld", directory, (long)getpid());
+    int fd = syscall(SYS_openat, AT_FDCWD, path,
+                     O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        fprintf(stderr, "shared tmpfs create %s: %s\n", path, strerror(errno));
+        return 1;
+    }
+    const char value[] = "shared tmpfs";
+    char contents[sizeof(value)];
+    struct stat metadata = {0};
+    int failed = syscall(SYS_write, fd, value, sizeof(value)) != (ssize_t)sizeof(value)
+        || syscall(SYS_lseek, fd, 0, SEEK_SET) != 0
+        || syscall(SYS_read, fd, contents, sizeof(contents)) != (ssize_t)sizeof(contents)
+        || memcmp(contents, value, sizeof(value)) != 0
+        || fstat(fd, &metadata) != 0
+        || metadata.st_uid != 1000 || metadata.st_gid != 1000;
+    if (failed)
+        fprintf(stderr, "shared tmpfs file contents/owner %s: %s\n", path, strerror(errno));
+    int closed = syscall(SYS_close, fd);
+    int removed = syscall(SYS_unlinkat, AT_FDCWD, path, 0);
+    if (closed != 0 || removed != 0)
+        failed = 1;
+    return failed;
+}
+
+static void check_bootstrap_shared_tmpfs(void) {
+    const char *directories[] = {"/dev/shm", "/tmp"};
+    for (size_t i = 0; i < sizeof(directories) / sizeof(directories[0]); ++i) {
+        struct stat metadata = {0};
+        int result = stat(directories[i], &metadata);
+        CHECK_RET(result, 0, "stat bootstrap shared tmpfs root");
+        if (result == 0) {
+            CHECK(metadata.st_uid == 0 && metadata.st_gid == 0 &&
+                  (metadata.st_mode & 07777) == 01777,
+                  "bootstrap shared tmpfs root is 0:0 mode 01777");
+        }
+    }
+
+    pid_t child = fork();
+    CHECK(child >= 0, "fork an ordinary shared-memory file user");
+    if (child == 0) {
+        if (syscall(SYS_setresgid, 1000, 1000, 1000) != 0 ||
+            syscall(SYS_setresuid, 1000, 1000, 1000) != 0)
+            _exit(2);
+        for (size_t i = 0; i < sizeof(directories) / sizeof(directories[0]); ++i)
+            if (shared_tmpfs_file(directories[i]) != 0)
+                _exit(3 + (int)i);
+        _exit(0);
+    }
+    if (child > 0) {
+        int status = 0;
+        pid_t waited = waitpid(child, &status, 0);
+        CHECK_RET(waited, child, "wait for ordinary shared-memory file user");
+        if (waited == child) {
+            if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+                fprintf(stderr, "shared tmpfs child status=%d\n", status);
+            CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                  "bootstrap shared tmpfs permits uid 1000 file creation and I/O");
+        }
+    }
+}
+
 #define FSCONFIG_SET_STRING 1
 #define FSCONFIG_CMD_CREATE 6
 
@@ -257,6 +321,7 @@ static void check_tmpfs_root(const char *mountpoint) {
 
 int main(void) {
     TEST_START("vfs-ownership");
+    check_bootstrap_shared_tmpfs();
 
     char path_buf[256];
     int fd;

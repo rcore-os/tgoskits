@@ -1,5 +1,7 @@
 //! Special devices
 
+#[cfg(feature = "audio")]
+mod audio;
 mod axivc;
 mod block;
 pub(crate) mod card0;
@@ -406,7 +408,10 @@ fn builder(
     loop_control: Arc<r#loop::LoopControl>,
 ) -> DirMaker {
     let mut root = DirSchema::new();
-    let pts_instance = tty::PtsInstance::new(tty::DevPtsOptions::root());
+    #[cfg(feature = "audio")]
+    if let Some(snd) = audio::devices(fs.clone()) {
+        root.add("snd", SimpleDir::new_maker(fs.clone(), Arc::new(snd)));
+    }
 
     // Linux environments conventionally expose descriptor paths through
     // these links into procfs (proc_pid_fd(5)). Bash process substitution and
@@ -524,13 +529,6 @@ fn builder(
             Arc::new(tty::Ptmx::Devfs),
         )
         .into_ops(),
-    );
-    root.add(
-        "pts",
-        SimpleDir::new_maker(
-            fs.clone(),
-            Arc::new(tty::PtsDir::new(fs.clone(), pts_instance)),
-        ),
     );
     #[cfg(feature = "dev-log")]
     root.add(

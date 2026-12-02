@@ -941,7 +941,7 @@ impl FsContext {
         policy.check_sticky_delete(&directory, &entry)?;
         let dir = entry.entry().as_dir()?;
         if dir.has_children()? {
-            return Err(VfsError::DirectoryNotEmpty);
+            return Err(dir.nonempty_rmdir_error());
         }
         directory.unlink(&entry.name(), true)
     }

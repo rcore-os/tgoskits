@@ -519,6 +519,10 @@ impl DirNodeOps for CgroupDir {
         Ok(!self.cgroup.child_names().is_empty())
     }
 
+    fn nonempty_rmdir_error(&self) -> VfsError {
+        VfsError::ResourceBusy
+    }
+
     fn mut_ops(&self) -> VfsResult<&dyn DirMutOps> {
         Ok(self)
     }
