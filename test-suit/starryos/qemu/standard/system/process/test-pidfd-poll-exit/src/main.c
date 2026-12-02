@@ -36,6 +36,29 @@ static int x_pidfd_open(pid_t pid, unsigned int flags) {
     return (int)syscall(__NR_pidfd_open, pid, flags);
 }
 
+static int pidfd_info_has_pid(int fd, pid_t expected) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", fd);
+    FILE *file = fopen(path, "r");
+    if (!file) {
+        return 0;
+    }
+
+    char line[128];
+    int pid_found = 0;
+    int nspid_found = 0;
+    while (fgets(line, sizeof(line), file)) {
+        int number;
+        if (sscanf(line, "Pid: %d", &number) == 1) {
+            pid_found = number == expected;
+        } else if (sscanf(line, "NSpid: %d", &number) == 1) {
+            nspid_found = number == expected;
+        }
+    }
+    fclose(file);
+    return pid_found && nspid_found;
+}
+
 static void test_pidfd_poll_exit_readiness(void) {
     printf("Test 1: pidfd poll becomes readable only after child exit\n");
 
@@ -74,10 +97,17 @@ static void test_pidfd_poll_exit_readiness(void) {
     fprintf(stderr, "  INFO: pidfd revents=0x%x (POLLIN=0x%x)\n", p.revents,
             POLLIN);
 
+    siginfo_t info = {0};
+    TEST(waitid(P_PID, child, &info, WEXITED | WNOWAIT) == 0 &&
+             info.si_pid == child && info.si_code == CLD_EXITED && info.si_status == 42,
+         "waitid observes the exited child without reaping");
+    TEST(pidfd_info_has_pid(pfd, child), "pidfd fdinfo retains the unreaped child's PID");
+
     int status = 0;
     TEST(waitpid(child, &status, 0) == child, "waitpid reaped child");
     TEST(WIFEXITED(status) && WEXITSTATUS(status) == 42,
          "child exit status preserved");
+    TEST(pidfd_info_has_pid(pfd, -1), "pidfd fdinfo reports -1 after the child is reaped");
 
     close(pfd);
 }

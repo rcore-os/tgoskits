@@ -123,16 +123,39 @@ pub(crate) unsafe extern "C" fn fb_create(
     }
 }
 
-fn pixel_format_from_fourcc(format: u32) -> Option<PixelFormat> {
-    match format {
-        DRM_FORMAT_XRGB8888 => Some(PixelFormat::Xrgb8888),
-        DRM_FORMAT_ARGB8888 => Some(PixelFormat::Argb8888),
-        DRM_FORMAT_XBGR8888 => Some(PixelFormat::Xbgr8888),
-        DRM_FORMAT_RGB565 => Some(PixelFormat::Rgb565),
-        DRM_FORMAT_RGB888 => Some(PixelFormat::Rgb888),
-        DRM_FORMAT_BGR888 => Some(PixelFormat::Bgr888),
-        _ => None,
+const DRM_PIXEL_FORMATS: [(u32, PixelFormat); 6] = [
+    (DRM_FORMAT_XRGB8888, PixelFormat::Xrgb8888),
+    (DRM_FORMAT_ARGB8888, PixelFormat::Argb8888),
+    (DRM_FORMAT_XBGR8888, PixelFormat::Xbgr8888),
+    (DRM_FORMAT_RGB565, PixelFormat::Rgb565),
+    (DRM_FORMAT_RGB888, PixelFormat::Rgb888),
+    (DRM_FORMAT_BGR888, PixelFormat::Bgr888),
+];
+
+/// Advertise only formats understood by both the output and this DRM adapter.
+pub(crate) fn scanout_formats(output: OutputId) -> Result<Vec<u32>, i32> {
+    let output = ax_gpu::with_display(|display| display.output(output))
+        .and_then(core::convert::identity)
+        .map_err(display_error_to_errno)?;
+    let formats: Vec<_> = output
+        .formats
+        .into_iter()
+        .filter_map(|format| {
+            DRM_PIXEL_FORMATS
+                .iter()
+                .find_map(|(fourcc, pixel)| (*pixel == format).then_some(*fourcc))
+        })
+        .collect();
+    if formats.is_empty() {
+        return Err(NEG_EOPNOTSUPP);
     }
+    Ok(formats)
+}
+
+fn pixel_format_from_fourcc(format: u32) -> Option<PixelFormat> {
+    DRM_PIXEL_FORMATS
+        .iter()
+        .find_map(|(fourcc, pixel)| (*fourcc == format).then_some(*pixel))
 }
 
 /// # Safety
@@ -950,10 +973,10 @@ unsafe fn framebuffer_resource(fb: &DrmFramebuffer) -> Result<(PixelFormat, Scan
     // The simple pipe accepts one framebuffer plane for the supported linear
     // formats; modifiers and multi-plane layouts are rejected by core setup.
     let object = fb.obj[0];
-    let buffer = if gem::is_imported(object) {
-        ScanoutBuffer::Gpu(gem::framebuffer_scanout_resource(fb).ok_or(NEG_EOPNOTSUPP)?)
-    } else {
-        gem::scanout_buffer(object).ok_or(NEG_EINVAL)?
+    let buffer = match gem::framebuffer_scanout_resource(fb) {
+        Some(resource) => ScanoutBuffer::Gpu(resource),
+        None if gem::is_imported(object) => return Err(NEG_EOPNOTSUPP),
+        None => gem::scanout_buffer(object).ok_or(NEG_EINVAL)?,
     };
     Ok((format, buffer))
 }

@@ -191,6 +191,7 @@ pub fn sys_writev(
 
 pub fn sys_lseek(fd: c_int, offset: __kernel_off_t, whence: c_int) -> StarryResult<isize> {
     debug!("sys_lseek <= {fd} {offset} {whence}");
+    let any_file = get_file_like(fd)?;
     let pos = match whence {
         0 => {
             if offset < 0 {
@@ -202,7 +203,6 @@ pub fn sys_lseek(fd: c_int, offset: __kernel_off_t, whence: c_int) -> StarryResu
         2 => SeekFrom::End(offset as _),
         _ => return Err(StarryError::InvalidInput),
     };
-    let any_file = get_file_like(fd)?;
 
     // File::from_fd transparently unwraps Memfd onto its backing File, so
     // memfd fds take this branch and get regular-file seek semantics
