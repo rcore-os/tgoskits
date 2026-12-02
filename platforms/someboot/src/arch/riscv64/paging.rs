@@ -1,11 +1,13 @@
 use core::arch::asm;
 
-use num_align::NumAlign;
 use page_table_generic::MapConfig;
+use ranges_ext::RangeOp;
 
 use crate::{
     console::print_mapping,
-    mem::{__kimage_va, __va, MB, MemAttributes, PageTableInfo, PteConfig, cpu_area_phys_to_virt},
+    mem::{
+        __io, __kimage_va, __va, MemAttributes, PageTableInfo, PteConfig, cpu_area_phys_to_virt,
+    },
     smp::PerCpuMeta,
 };
 
@@ -77,7 +79,8 @@ pub fn enable_mmu_secondary(cpu_boot_info_paddr: usize) -> ! {
 fn setup_page_table() -> anyhow::Result<()> {
     println!("Mapping early memory regions...");
 
-    let k_start = crate::mem::kimage_range().start;
+    let kimage = crate::mem::kimage_range();
+    let k_start = kimage.start;
     let mut table = crate::mem::mmu::new_boot_table();
 
     let ram_pte = PteConfig {
@@ -88,7 +91,16 @@ fn setup_page_table() -> anyhow::Result<()> {
         ..Default::default()
     };
 
-    for memory in crate::fdt::memories() {
+    let console = crate::console::debug_to_memory_desc();
+    let uart = console.as_ref().map_or(0..0, RangeOp::range);
+    // A firmware reservation can place the UART inside a /memory range.
+    // Exclude its pages from both normal-memory aliases before mapping the device.
+    for memory in crate::fdt::memories().flat_map(|ram| {
+        [
+            ram.start..ram.end.min(uart.start),
+            ram.start.max(uart.end)..ram.end,
+        ]
+    }) {
         let start = memory.start;
         let size = memory.len();
         if size == 0 {
@@ -120,8 +132,32 @@ fn setup_page_table() -> anyhow::Result<()> {
         }
     }
 
+    if let Some(console) = console {
+        let start = console.physical_start;
+        let io_vaddr = __io(start) as usize;
+        // Keep the current register window across SATP, and map the window
+        // that earlycon will use after entering the relocated kernel.
+        for vaddr in core::iter::once(start).chain((io_vaddr != start).then_some(io_vaddr)) {
+            print_mapping("Console", vaddr, start, console.size_in_bytes);
+            table.map(&MapConfig {
+                vaddr: vaddr.into(),
+                paddr: start.into(),
+                size: console.size_in_bytes,
+                pte: PteConfig {
+                    read: true,
+                    writable: true,
+                    mem_attr: MemAttributes::Device,
+                    ..Default::default()
+                },
+                allow_huge: false,
+                flush: false,
+            })?;
+        }
+    }
+
     let v_start = __kimage_va(k_start) as usize;
-    let size = crate::mem::kimage_range().len().align_up(2 * MB);
+    // Map only owned image pages; the next page may belong to the UART.
+    let size = kimage.len();
 
     if !is_ram_alias(v_start, k_start) {
         print_mapping("KImage", v_start, k_start, size);

@@ -19,8 +19,10 @@ arch = "x86_64"
 [[check]]
 id = "test-arceos-riscv64-qemu"
 impact_targets = ["arceos:riscv64"]
-name = "QEMU riscv64 · Suites + task IPI"
+name = "QEMU riscv64 · Early console + suites + task IPI"
 command = '''
+cargo xtask arceos qemu -p arceos-helloworld --arch riscv64 --smp 1 \
+  --qemu-config apps/arceos/helloworld/qemu-riscv64-earlycon.toml
 cargo xtask arceos test qemu --arch riscv64 --test-group rust
 cargo xtask arceos test qemu --arch riscv64 --test-group c
 taskset -c 0 cargo xtask arceos test qemu --arch riscv64 \

@@ -2,9 +2,12 @@ mod capacity;
 pub(crate) use capacity::{CPU_CAPACITY_SCALE, CpuCapacities};
 mod earlycon;
 mod memory;
-
-pub use earlycon::setup_earlycon;
+#[cfg(target_arch = "riscv64")]
+pub(crate) use earlycon::confirms_uart;
+pub(crate) use earlycon::setup_earlycon;
 use kernutil::StaticCell;
+#[cfg(target_arch = "riscv64")]
+pub(crate) use memory::console_shares_reserved_page;
 #[allow(unused)]
 pub use memory::{init_memory_map, memories};
 

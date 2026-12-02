@@ -11,12 +11,12 @@ use kernutil::memory::{MemoryDescriptor, MemoryType};
 use some_serial::ns16550::Port;
 use some_serial::{
     ConfigError, PollingUart, SerialEvent, TransferError,
-    ns16550::{self, Mmio, Ns16550},
+    ns16550::{self, Mmio, MmioLayout, Ns16550},
     pl011,
 };
 
 use crate::{
-    cmdline::EarlyconConfig,
+    cmdline::{EarlyconConfig, EarlyconIo},
     mem::{_fixmap_io, page_size},
 };
 
@@ -51,6 +51,12 @@ pub const CONSOLE_IRQ_RX_ERROR: u32 = 1 << 1;
 pub const CONSOLE_IRQ_OVERRUN: u32 = 1 << 2;
 
 pub(crate) fn debug_to_memory_desc() -> Option<MemoryDescriptor> {
+    if let Some(mmio) = EARLYCON.0.with_lock(|state| state.ns16550_mmio.clone()) {
+        return Some(mmio.region);
+    }
+    if cfg!(target_arch = "riscv64") {
+        return None;
+    }
     let debug_base = unsafe { DEBUG_BASE };
     let debug_is_mmio = unsafe { DEBUG_IS_MMIO };
     if debug_base == 0 || !debug_is_mmio {
@@ -62,6 +68,16 @@ pub(crate) fn debug_to_memory_desc() -> Option<MemoryDescriptor> {
         100,
         MemoryType::Mmio,
         page_size(),
+    ))
+}
+
+fn early_mmio_region(paddr: usize, len: usize) -> Option<MemoryDescriptor> {
+    let align = page_size();
+    let start = paddr & !(align - 1);
+    let end = paddr.checked_add(len)?.checked_next_multiple_of(align)?;
+    Some(MemoryDescriptor::new_with_range(
+        start..end,
+        MemoryType::Mmio,
     ))
 }
 
@@ -366,8 +382,90 @@ pub(crate) fn bind_earlycon_pl011(paddr: usize, clock: u32) -> Result<(), Pl011B
     Ok(())
 }
 
+/// Initializes an MMIO UART or moves its register window after relocation.
+///
+/// # Safety
+/// The boot source must identify a mapped UART with the specified register
+/// spacing and access width. The early console must own access to this UART.
+pub(crate) unsafe fn bind_earlycon_ns16550(
+    paddr: usize,
+    resource_len: Option<usize>,
+    clock: u32,
+    layout: MmioLayout,
+    variant: ns16550::UartVariant,
+) -> Result<(), &'static str> {
+    let len = layout.required_len();
+    if let Some(resource_len) = resource_len
+        && (resource_len < len || paddr.checked_add(resource_len).is_none())
+    {
+        return Err("Invalid ns16550 MMIO resource range");
+    }
+    let region = early_mmio_region(paddr, len).ok_or("Invalid ns16550 MMIO address range")?;
+    let registers =
+        NonNull::new(_fixmap_io(paddr)).ok_or("Invalid base address for ns16550 earlycon")?;
+    let Some(_access) = handoff::try_enter_early() else {
+        return Ok(());
+    };
+    // SAFETY: the boot source describes this UART. The platform retains the
+    // register window across translation changes using `region`, and the
+    // early console lock serializes access to the UART.
+    let serial = unsafe { Ns16550::new_mmio_with_layout(registers, len, clock, layout, variant) }
+        .map_err(|_| "Invalid ns16550 MMIO register layout")?;
+    let binding = Ns16550Binding {
+        paddr,
+        region,
+        clock,
+        layout,
+        variant,
+    };
+    EARLYCON
+        .0
+        .with_lock(|state| state.bind_ns16550(binding, serial, Ns16550Binding::reserve_window))?;
+    // SAFETY: the static early console owns the serial. The handoff guard
+    // prevents publishing it after runtime ownership begins.
+    unsafe { set_out(&EARLYCON) };
+    Ok(())
+}
+
+/// Discover the early console at entry and rebind a saved UART after relocation.
+pub(crate) fn setup_earlycon() {
+    let Some(mmio) = EARLYCON.0.with_lock(|state| state.ns16550_mmio.clone()) else {
+        crate::fdt::setup_earlycon();
+        let _ = crate::acpi::earlycon::acpi_setup_earlycon();
+        return;
+    };
+    // SAFETY: the initial binding validated the layout and the boot page
+    // table retains its span across the switch to the relocated I/O address.
+    if unsafe {
+        bind_earlycon_ns16550(
+            mmio.paddr,
+            Some(mmio.layout.required_len()),
+            mmio.clock,
+            mmio.layout,
+            mmio.variant,
+        )
+    }
+    .is_err()
+    {
+        EARLYCON.0.with_lock(|state| {
+            state.ns16550_mmio = None;
+            state.serial = None;
+        });
+        // SAFETY: the primary boot CPU still owns the console at relocation.
+        unsafe { set_out(&NoCon) };
+    }
+}
+
 pub fn read_byte() -> Option<u8> {
     let _access = handoff::try_enter_early()?;
+    #[cfg(target_arch = "riscv64")]
+    if let Some(byte) = EARLYCON
+        .0
+        .with_lock(|state| state.ns16550_mmio.is_some().then(|| state.read_byte()))
+    {
+        // An explicitly selected UART owns input even when its FIFO is empty.
+        return byte;
+    }
     if let Some(byte) = <crate::arch::Arch as crate::ArchTrait>::Console::read_byte() {
         return Some(byte);
     }
@@ -446,8 +544,31 @@ impl<T> EarlyconMutex<T> {
     }
 }
 
+#[derive(Clone)]
+struct Ns16550Binding {
+    paddr: usize,
+    region: MemoryDescriptor,
+    clock: u32,
+    layout: MmioLayout,
+    variant: ns16550::UartVariant,
+}
+
+impl Ns16550Binding {
+    fn reserve_window(&self) -> Result<(), &'static str> {
+        #[cfg(target_arch = "riscv64")]
+        crate::arch::console::reserve_uart_window(
+            self.region.clone(),
+            self.paddr,
+            self.layout,
+            self.variant,
+        )?;
+        Ok(())
+    }
+}
+
 /// Early console state owned by this boot owner.
 struct EarlyconState {
+    ns16550_mmio: Option<Ns16550Binding>,
     serial: Option<EarlySerial>,
     /// Physical base of the PL011 whose hardware initialization succeeded.
     ///
@@ -462,7 +583,33 @@ impl EarlyconState {
         Self {
             serial: None,
             initialized_pl011_paddr: None,
+            ns16550_mmio: None,
         }
+    }
+
+    fn read_byte(&mut self) -> Option<u8> {
+        let mut byte = [0];
+        match self.serial.as_mut()?.try_read(&mut byte) {
+            Ok(1) => Some(byte[0]),
+            Err(err) if err.bytes_transferred == 1 => Some(byte[0]),
+            _ => None,
+        }
+    }
+
+    fn bind_ns16550(
+        &mut self,
+        binding: Ns16550Binding,
+        mut serial: Ns16550<Mmio>,
+        reserve_window: impl FnOnce(&Ns16550Binding) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        if self.ns16550_mmio.as_ref().map(|mmio| mmio.paddr) != Some(binding.paddr) {
+            reserve_window(&binding)?;
+            serial.open();
+        }
+        // Reopening the same UART would clear its FIFOs across the MMU switch.
+        self.serial = Some(EarlySerial::new(EarlySerialRaw::Ns16550Mmio(serial)));
+        self.ns16550_mmio = Some(binding);
+        Ok(())
     }
 
     /// Binds the early console to the PL011 register block at `registers`.
@@ -485,6 +632,7 @@ impl EarlyconState {
             self.initialized_pl011_paddr = Some(paddr);
         }
         self.serial = Some(EarlySerial::new(EarlySerialRaw::Pl011(serial)));
+        self.ns16550_mmio = None;
         Ok(())
     }
 }
@@ -493,7 +641,10 @@ struct EarlyconCell(EarlyconMutex<EarlyconState>);
 
 impl EarlyconCell {
     fn set_serial(&self, serial: EarlySerial) {
-        self.0.with_lock(|earlycon| earlycon.serial = Some(serial));
+        self.0.with_lock(|earlycon| {
+            earlycon.serial = Some(serial);
+            earlycon.ns16550_mmio = None;
+        });
     }
 
     /// Initializes or rebinds the PL011 and publishes the result.
@@ -512,16 +663,7 @@ impl EarlyconCell {
     }
 
     fn read_byte(&self) -> Option<u8> {
-        self.0.with_lock(|earlycon| {
-            let serial = earlycon.serial.as_mut()?;
-
-            let mut byte = [0];
-            match serial.try_read(&mut byte) {
-                Ok(1) => Some(byte[0]),
-                Err(err) if err.bytes_transferred == 1 => Some(byte[0]),
-                _ => None,
-            }
-        })
+        self.0.with_lock(EarlyconState::read_byte)
     }
 
     fn try_write(&self, bytes: &[u8]) -> Option<usize> {
@@ -702,25 +844,26 @@ pub fn set_earlycon_by_cmdline() -> Result<(), &'static str> {
     let config = crate::cmdline::earlycon().ok_or("No earlycon parameter found")?;
     let debug_is_mmio = match config.uart_type {
         "ns16550" => match config.io_type {
-            "io" => {
-                #[cfg(target_arch = "x86_64")]
-                {
-                    let base = config.base_addr.ok_or("missing io base address")? as u16;
-                    let mut uart = some_serial::ns16550::Ns16550::new_port(base, 1_843_200);
-                    uart.open();
-                    set_earlycon_serial(EarlySerial::new(EarlySerialRaw::Ns16550Port(uart)));
-                    false
-                }
-                #[cfg(not(target_arch = "x86_64"))]
-                {
-                    return Err("io type not supported on this architecture");
-                }
+            #[cfg(target_arch = "x86_64")]
+            None | Some(EarlyconIo::Io) => {
+                // Keep the traditional x86 COM-port shorthand (e.g. uart,0x3f8).
+                let base = config.base_addr.ok_or("missing io base address")? as u16;
+                let mut uart = some_serial::ns16550::Ns16550::new_port(base, 1_843_200);
+                uart.open();
+                set_earlycon_serial(EarlySerial::new(EarlySerialRaw::Ns16550Port(uart)));
+                false
             }
+            #[cfg(not(target_arch = "x86_64"))]
+            Some(EarlyconIo::Io) => return Err("io type not supported on this architecture"),
             _ => {
-                set_16550_mmio(&config)?;
+                set_16550_mmio(&config, ns16550::UartVariant::Standard)?;
                 true
             }
         },
+        "xscale" => {
+            set_16550_mmio(&config, ns16550::UartVariant::XScale)?;
+            true
+        }
         "pl011" => {
             set_pl011(&config)?;
             true
@@ -744,22 +887,36 @@ fn set_pl011(config: &EarlyconConfig) -> Result<(), &'static str> {
     bind_earlycon_pl011(base_addr, 0).map_err(Pl011BindError::message)
 }
 
-fn set_16550_mmio(config: &EarlyconConfig) -> Result<(), &'static str> {
+fn set_16550_mmio(
+    config: &EarlyconConfig,
+    variant: ns16550::UartVariant,
+) -> Result<(), &'static str> {
+    let layout = ns16550_cmdline_layout(config.io_type, variant)?;
     let base_addr = earlycon_base_addr(config, "No base address specified for ns16550 earlycon")?;
-    let base_addr =
-        NonNull::new(_fixmap_io(base_addr)).ok_or("Invalid base address for ns16550 earlycon")?;
-    let width = match config.io_type {
-        "mmio" => 1,
-        "mmio16" => 2,
-        "mmio32" => 4,
-        _ => return Err("Invalid io_type for ns16550 earlycon"),
+    // SAFETY: the explicit earlycon boot option supplies the platform UART and
+    // declares the hardware access form via its I/O mode.
+    unsafe { bind_earlycon_ns16550(base_addr, None, 0, layout, variant) }
+}
+
+fn ns16550_cmdline_layout(
+    io_type: Option<EarlyconIo>,
+    variant: ns16550::UartVariant,
+) -> Result<MmioLayout, &'static str> {
+    let (shift, width) = match io_type {
+        // The legacy MMIO shorthand uses byte accesses to four-byte-spaced registers.
+        None => (2, 1),
+        Some(EarlyconIo::Mmio) => (0, 1),
+        Some(EarlyconIo::Mmio16) => (1, 2),
+        Some(EarlyconIo::Mmio32) => (2, 4),
+        Some(EarlyconIo::Io) => return Err("Invalid io_type for ns16550 earlycon"),
     };
-
-    let mut serial = ns16550::Ns16550::new_mmio(base_addr, 0, width);
-    serial.open();
-    set_earlycon_serial(EarlySerial::new(EarlySerialRaw::Ns16550Mmio(serial)));
-
-    Ok(())
+    let register_shift = match variant {
+        ns16550::UartVariant::Standard => Some(shift),
+        ns16550::UartVariant::XScale => None,
+    };
+    variant
+        .mmio_layout(register_shift, Some(width))
+        .map_err(|_| "Invalid ns16550 MMIO register layout")
 }
 
 fn earlycon_base_addr(
@@ -773,7 +930,7 @@ fn earlycon_base_addr(
 }
 
 #[cfg(test)]
-mod pl011_binding_tests {
+mod binding_tests {
     extern crate std;
 
     use core::{cell::UnsafeCell, ptr};
@@ -816,6 +973,34 @@ mod pl011_binding_tests {
     const OTHER_PL011_PADDR: usize = 0x0900_1000;
     const RETRY_PL011_PADDR: usize = 0x0900_2000;
     const CLOCK: u32 = 24_000_000;
+
+    #[test]
+    fn ns16550_cmdline_uses_variant_register_spacing() {
+        assert_eq!(
+            ns16550_cmdline_layout(Some(EarlyconIo::Mmio), ns16550::UartVariant::XScale),
+            Ok(MmioLayout::new(4, 1).unwrap())
+        );
+        assert_eq!(
+            ns16550_cmdline_layout(Some(EarlyconIo::Mmio), ns16550::UartVariant::Standard),
+            Ok(MmioLayout::new(1, 1).unwrap())
+        );
+        for (mode, width) in [(EarlyconIo::Mmio16, 2), (EarlyconIo::Mmio32, 4)] {
+            assert_eq!(
+                ns16550_cmdline_layout(Some(mode), ns16550::UartVariant::Standard),
+                Ok(MmioLayout::new(width, width).unwrap())
+            );
+            assert_eq!(
+                ns16550_cmdline_layout(Some(mode), ns16550::UartVariant::XScale),
+                Ok(MmioLayout::new(4, width).unwrap())
+            );
+        }
+        for variant in [ns16550::UartVariant::Standard, ns16550::UartVariant::XScale] {
+            assert_eq!(
+                ns16550_cmdline_layout(None, variant),
+                Ok(MmioLayout::new(4, 1).unwrap())
+            );
+        }
+    }
 
     #[repr(align(4096))]
     struct Pl011Window {
@@ -868,6 +1053,67 @@ mod pl011_binding_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn rebinding_initialized_ns16550_keeps_the_running_device() {
+        const PADDR: usize = 0xd401_7000;
+        const IER: usize = 1;
+        const FCR: usize = 2;
+        let mut boot_registers = [0_u32; 8];
+        let mut relocated_registers = [u32::from(b'R'), 0x45, 1, 3, 0x0b, 1, 0, 0];
+        let running = relocated_registers;
+        let make_uart = |registers: &mut [u32; 8]| {
+            let base = NonNull::new(registers.as_mut_ptr().cast()).unwrap();
+            // SAFETY: both aligned fixtures remain live across the bindings.
+            // Only the selected UART touches each fixture while bound.
+            unsafe {
+                Ns16550::new_mmio_with_layout(
+                    base,
+                    core::mem::size_of_val(registers),
+                    CLOCK,
+                    MmioLayout::new(4, 4).unwrap(),
+                    ns16550::UartVariant::XScale,
+                )
+            }
+            .unwrap()
+        };
+
+        {
+            let mut state = EarlyconState::new();
+            let binding = Ns16550Binding {
+                paddr: PADDR,
+                region: MemoryDescriptor::new_with_range(
+                    PADDR..PADDR + WINDOW_SIZE,
+                    MemoryType::Mmio,
+                ),
+                clock: CLOCK,
+                layout: MmioLayout::new(4, 4).unwrap(),
+                variant: ns16550::UartVariant::XScale,
+            };
+            assert!(
+                state
+                    .bind_ns16550(binding.clone(), make_uart(&mut boot_registers), |_| Err(
+                        "reserved"
+                    ))
+                    .is_err()
+            );
+            assert_eq!(boot_registers, [0; 8]);
+            assert!(state.serial.is_none() && state.ns16550_mmio.is_none());
+            state
+                .bind_ns16550(binding.clone(), make_uart(&mut boot_registers), |_| Ok(()))
+                .unwrap();
+            state
+                .bind_ns16550(binding, make_uart(&mut relocated_registers), |_| {
+                    panic!("window already reserved")
+                })
+                .unwrap();
+            assert_eq!(state.read_byte(), Some(b'R'));
+        }
+
+        assert_eq!(boot_registers[IER], 0x40);
+        assert_eq!(boot_registers[FCR], 0x07);
+        assert_eq!(relocated_registers, running);
     }
 
     #[test]
