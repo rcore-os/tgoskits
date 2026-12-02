@@ -13,8 +13,8 @@ use core::{
 use ax_fs_ng::vfs::{FsContext, current_fs_context, sync_all_cached_files};
 use ax_runtime::hal::time::wall_time;
 use axfs_ng_vfs::{
-    CreateAttr, CreateSpec, DeviceId, DirectoryCursor, FileExtentTarget, MetadataUpdate, NodePermission, NodeType,
-    RenameOptions, VfsError, path::Path,
+    CreateAttr, CreateSpec, DeviceId, DirectoryCursor, FileExtentTarget, Location, MetadataUpdate,
+    NodePermission, NodeType, RenameOptions, VfsError, path::Path,
 };
 use linux_raw_sys::{
     general::*,
@@ -25,8 +25,8 @@ use super::PosixCredPolicy;
 use crate::{
     Errno, StarryError, StarryResult,
     file::{
-        Directory, FileLike, current_fd_table, fd_is_path, get_file_like, resolve_at,
-        resolve_at_with_boundary_checked, with_fs,
+        Directory, FileLike, current_fd_table, get_file_like, resolve_at,
+        resolve_at_with_boundary_checked, resolve_open_file, with_fs,
     },
     mm::{VmMutPtr, VmPtr, vm_load_path_string, vm_load_string, vm_write_slice},
     task::UserTaskRef,
@@ -418,7 +418,11 @@ pub fn sys_mknodat(
     if spec.device().is_some() && !is_whiteout && !cred.has_cap_mknod() {
         return Err(StarryError::OperationNotPermitted);
     }
-    let attr = CreateAttr::new(NodePermission::from_bits_truncate(perm as u16), cred.fsuid, cred.fsgid);
+    let attr = CreateAttr::new(
+        NodePermission::from_bits_truncate(perm as u16),
+        cred.fsuid,
+        cred.fsgid,
+    );
     let mutation_cred = PosixCredPolicy(&cred);
     let resolve_dirfd = if path.starts_with('/') {
         AT_FDCWD
@@ -897,10 +901,14 @@ pub fn sys_chmod(current: &UserTaskRef, path: *const c_char, mode: u32) -> Starr
 }
 
 pub fn sys_fchmod(current: &UserTaskRef, fd: i32, mode: u32) -> StarryResult<isize> {
-    if fd < 0 {
+    let file = get_file_like(fd)?;
+    if file.open_flags() & O_PATH != 0 {
         return Err(StarryError::BadFileDescriptor);
     }
-    sys_fchmodat(current, fd, core::ptr::null(), mode, AT_EMPTY_PATH)
+    let loc = resolve_open_file(file)
+        .into_file()
+        .ok_or(StarryError::BadFileDescriptor)?;
+    chmod_location(current, loc, mode)
 }
 
 pub fn sys_fchmodat(
@@ -915,39 +923,16 @@ pub fn sys_fchmodat(
         return Err(StarryError::InvalidInput);
     }
 
-    let path = path
-        .nullable()
-        .map(|path| vm_load_path_string(current, path))
-        .transpose()?;
+    // fchmodat2 requires a readable pathname even with AT_EMPTY_PATH.
+    let path = vm_load_path_string(current, path)?;
 
-    // man 2 open §"O_PATH": "other file operations (e.g., read(2), write(2),
-    // fchmod(2), fchown(2), fgetxattr(2), ioctl(2), mmap(2)) fail with the
-    // error EBADF." Fixes bug-open-path-fchmod-bypass.
-    //
-    // Three paths reach fchmod on a PATH fd; all three must be rejected to
-    // match Linux:
-    //   (1) Direct: SYS_fchmod(fd) — implemented as fchmodat(fd, NULL,
-    //       mode, AT_EMPTY_PATH).
-    //   (2) musl libc fallback: when (1) returns EBADF, musl re-tries
-    //       fchmodat(AT_FDCWD, "/proc/self/fd/<n>", mode, 0). Linux's procfs
-    //       propagates the PATH-handle restriction through the symlink.
-    //   (3) (theoretical) Direct user use of /proc/self/fd/<n>.
-    let path_is_empty = path.as_deref().is_none_or(|s| s.is_empty());
-    if path_is_empty && flags & AT_EMPTY_PATH != 0 && fd_is_path(dirfd) {
-        return Err(StarryError::BadFileDescriptor); // (1)
-    }
-    if let Some(p) = path.as_deref()
-        && let Some(rest) = p.strip_prefix("/proc/self/fd/")
-        && let Ok(n) = rest.parse::<i32>()
-        && fd_is_path(n)
-    {
-        return Err(StarryError::BadFileDescriptor); // (2) and (3)
-    }
-
-    let loc = resolve_at(dirfd, path.as_deref(), flags)?
+    let loc = resolve_at(dirfd, Some(&path), flags)?
         .into_file()
         .ok_or(StarryError::BadFileDescriptor)?;
+    chmod_location(current, loc, mode)
+}
 
+fn chmod_location(current: &UserTaskRef, loc: Location, mode: u32) -> StarryResult<isize> {
     // Only the file owner or a process with CAP_FOWNER may change mode bits.
     let cred = current.as_thread().cred();
     if !cred.has_cap_fowner() {
