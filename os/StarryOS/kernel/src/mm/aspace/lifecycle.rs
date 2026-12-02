@@ -556,6 +556,8 @@ type MmRegistry = BTreeMap<AddressSpaceId, Weak<MmInner>>;
 static MM_REGISTRY: Mutex<MmRegistry> = Mutex::new(BTreeMap::new());
 static LAZY_FREE_SCAN_CURSOR: AtomicU64 = AtomicU64::new(0);
 static SWAP_SCAN_CURSOR: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static RMAP_MM_REGISTRY_LOOKUPS: AtomicUsize = AtomicUsize::new(0);
 
 fn next_registry_id_after<V>(
     registry: &BTreeMap<AddressSpaceId, V>,
@@ -678,7 +680,14 @@ pub(crate) fn is_address_space_live(id: AddressSpaceId) -> bool {
 /// Resolves one rmap identity into a short-lived kernel pin.  A retiring MM is
 /// deliberately reported as Busy: an eviction must not assume that a missing
 /// new pin means its stale PTE has already disappeared.
+#[cfg(test)]
+pub(super) fn rmap_mm_registry_lookup_count_for_test() -> usize {
+    RMAP_MM_REGISTRY_LOOKUPS.load(Ordering::Relaxed)
+}
+
 pub(crate) fn pin_mm_for_rmap(id: AddressSpaceId) -> Result<MmPin, RmapMmLookupError> {
+    #[cfg(test)]
+    RMAP_MM_REGISTRY_LOOKUPS.fetch_add(1, Ordering::Relaxed);
     let weak = registered_mm(id);
     let Some(weak) = weak else {
         return Err(RmapMmLookupError::Gone);
@@ -996,6 +1005,24 @@ impl MmPin {
         self.0.state()
     }
 
+    /// Confirms that this existing kernel pin still proves `id` is registered
+    /// and `Live` for reverse-mapped read-cache publication without acquiring
+    /// the global `MM_REGISTRY` lock.
+    pub(crate) fn check_for_rmap(&self, id: AddressSpaceId) -> Result<(), RmapMmLookupError> {
+        debug_assert_eq!(self.id(), id);
+        if self.id() != id {
+            return Err(RmapMmLookupError::Gone);
+        }
+        match self.state() {
+            MmState::Live => Ok(()),
+            MmState::Freed => Err(RmapMmLookupError::Gone),
+            MmState::Retiring
+            | MmState::Retired
+            | MmState::Reclaiming
+            | MmState::NeedsRepair => Err(RmapMmLookupError::Busy),
+        }
+    }
+
     /// Returns the process policy attached to the pinned MM identity.
     pub fn transparent_huge_page_mode(&self) -> TransparentHugePageMode {
         self.0.transparent_huge_page_mode()
@@ -1059,7 +1086,7 @@ impl MmPin {
         let base_epoch = plan.base_epoch;
         let range_start = plan.range.start;
         let preimage = plan.preimage;
-        let prepared = { AddrSpace::prepare_page_fault(plan) };
+        let prepared = { AddrSpace::prepare_page_fault_with_pin(plan, Some(self)) };
         let prepared = match prepared {
             Ok(prepared) => prepared,
             Err(result) => {

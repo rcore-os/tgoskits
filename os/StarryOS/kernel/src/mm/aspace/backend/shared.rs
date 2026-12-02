@@ -483,6 +483,7 @@ impl MappingExecution for SharedBackend {
     fn prepare_fault(
         &self,
         _space_id: super::super::AddressSpaceId,
+        _mm_pin: Option<&super::super::MmPin>,
         request: super::PopulateRequest,
         flags: MappingFlags,
         access_flags: MappingFlags,
