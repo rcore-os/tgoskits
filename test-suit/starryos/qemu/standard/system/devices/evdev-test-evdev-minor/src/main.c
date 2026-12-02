@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "test_framework.h"
+#include "test_control.h"
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -71,8 +72,10 @@ static void check_event_timestamps(void)
               "an invalid clock preserves the selected event domain");
     for (size_t i = 0; i < 4; ++i) before[i] = clock_nanoseconds(clocks[i]);
     int64_t deadline = clock_nanoseconds(CLOCK_MONOTONIC) + 20000000000LL;
-    puts("EVDEV_CLOCK_READY");
-    fflush(stdout);
+    if (test_control_ready("EVDEV_CLOCK_READY\n") != 0) {
+        CHECK(0, "publish the live input readiness signal");
+        goto close_clients;
+    }
     while (observed != 15) {
         int64_t remaining = deadline - clock_nanoseconds(CLOCK_MONOTONIC);
         if (remaining <= 0) break;
@@ -101,6 +104,7 @@ static void check_event_timestamps(void)
         }
     }
     CHECK(observed == 15, "independent opens and dup all receive the real key event");
+close_clients:
     for (size_t i = 0; i < 4; ++i)
         if (clients[i].fd >= 0) close(clients[i].fd);
 }

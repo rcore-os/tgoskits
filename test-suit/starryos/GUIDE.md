@@ -173,6 +173,13 @@ system runner 即使使用 `--capture-failures`，也会回放 LTP 阶段成功�
 命名空间前清空输出并回绕偏移，防止启动失败时混入前一程序的日志；创建、重置或
 回放失败均使运行器返回错误。
 
+需要宿主交互的原生 C 程序可用 `--live-control <binary-name>` 显式取得实时控制通道；
+该选择只作用于本批次实际包含的同名程序，不改变其他程序的文件描述符。
+运行器在该子进程 exec 前复制原 stdout，通过 `STARRY_TEST_CONTROL_FD` 传递描述符，
+普通 stdout/stderr 仍按原策略写入 memfd。程序调用 `test_control.h` 的
+`test_control_ready()` 发送准备标记并关闭这条一次性通道，使宿主能在程序等待期间响应。
+直接运行时没有该环境变量则使用 stdout；显式但无效的变量会报错，不会退回捕获输出。
+
 system runner 固定分成两个顺序阶段：先按名称执行剩余的原生 C binary，再执行所有
 `ltp-syscalls-*` wrapper。两个阶段仍对每个 binary 分配独立 PID/mount namespace，日志用
 以下 marker 明确阶段边界；只有全部 binary 返回 0 后才打印
