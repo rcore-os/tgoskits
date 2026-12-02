@@ -312,13 +312,9 @@ impl File {
 
 impl File {
     fn is_blocking(&self) -> bool {
-        self.device
-            .as_ref()
-            .map_or_else(
-                || self.inner.location().flags(),
-                |device| device.driver.flags(),
-            )
-            .contains(NodeFlags::BLOCKING)
+        self.inner
+            .backend()
+            .is_ok_and(|backend| backend.flags().contains(NodeFlags::BLOCKING))
     }
 }
 

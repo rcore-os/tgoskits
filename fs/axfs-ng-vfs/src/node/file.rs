@@ -57,6 +57,15 @@ pub struct FileExtentMap {
 }
 
 pub trait RegularFileOps: NodeOps {
+    /// Creates operations for one new open file description after access checks.
+    ///
+    /// The original location keeps pathname, mount and inode identity. New opens
+    /// get independent operations; duplicated handles share them. `None` keeps
+    /// inode-owned operations. Path-only opens never invoke this hook.
+    fn open(&self) -> VfsResult<Option<FileNode>> {
+        Ok(None)
+    }
+
     /// Reads a number of bytes starting from a given offset.
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize>;
 

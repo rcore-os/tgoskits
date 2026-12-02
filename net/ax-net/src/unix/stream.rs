@@ -421,12 +421,12 @@ impl TransportOps for StreamTransport {
             if count == 0 {
                 Err(NetError::WouldBlock)
             } else {
-                if chan.peer_receive_credentials.load(Ordering::Acquire)
-                    && let Some(credentials) = options.sender_credentials.clone()
-                {
-                    options
-                        .cmsg
-                        .push(Box::new(crate::SocketCmsg::Credentials(credentials)));
+                if let Some(credentials) = options.sender_credentials.as_ref().and_then(|sender| {
+                    sender.for_peer(chan.peer_receive_credentials.load(Ordering::Acquire))
+                }) {
+                    options.cmsg.push(Box::new(crate::SocketCmsg::Credentials(
+                        credentials.clone(),
+                    )));
                 }
                 let cmsg = core::mem::take(&mut options.cmsg);
                 if !cmsg.is_empty() {

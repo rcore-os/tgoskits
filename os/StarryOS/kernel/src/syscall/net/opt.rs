@@ -451,19 +451,46 @@ pub fn sys_getsockopt(
     }
 
     if let Ok(socket) = NetlinkSocket::from_fd(fd) {
-        use linux_raw_sys::net::{
-            AF_NETLINK, SO_DOMAIN, SO_PROTOCOL, SO_REUSEADDR, SO_TYPE, SOL_SOCKET,
+        use linux_raw_sys::{
+            net::{
+                AF_NETLINK, SO_DOMAIN, SO_PASSCRED, SO_PROTOCOL, SO_REUSEADDR, SO_TYPE,
+                SOL_NETLINK, SOL_SOCKET,
+            },
+            netlink::{NETLINK_LIST_MEMBERSHIPS, NETLINK_PKTINFO},
         };
 
+        if (level, optname) == (SOL_NETLINK, NETLINK_LIST_MEMBERSHIPS) {
+            let (words, count) = socket.membership_words();
+            let copied = count.min(optlen as usize / size_of::<u32>());
+            if copied != 0 {
+                vm_write_slice(
+                    current,
+                    optval.as_ptr(),
+                    bytemuck::cast_slice(&words[..copied]),
+                )?;
+            }
+            optlen_ptr.write(current, (count * size_of::<u32>()) as socklen_t)?;
+            return Ok(0);
+        }
+
         let value = match (level, optname) {
+            (SOL_NETLINK, NETLINK_PKTINFO) => Some(i32::from(socket.pktinfo())),
             (SOL_SOCKET, SO_REUSEADDR) => Some(i32::from(socket.reuse_address())),
+            (SOL_SOCKET, SO_PASSCRED) => Some(i32::from(socket.passcred())),
             (SOL_SOCKET, SO_TYPE) => Some(socket.socket_type() as i32),
             (SOL_SOCKET, SO_DOMAIN) => Some(AF_NETLINK as i32),
             (SOL_SOCKET, SO_PROTOCOL) => Some(socket.protocol() as i32),
             _ => None,
         };
         if let Some(value) = value {
-            write_fixed(current, optval, optlen_ptr, optlen, value)?;
+            if (optlen as i32) < 0 {
+                return Err(StarryError::InvalidInput);
+            }
+            let copied = (optlen as usize).min(size_of::<i32>());
+            if copied != 0 {
+                vm_write_slice(current, optval.as_ptr(), &value.to_ne_bytes()[..copied])?;
+            }
+            optlen_ptr.write(current, copied as socklen_t)?;
             return Ok(0);
         }
     }
@@ -611,12 +638,26 @@ pub fn sys_setsockopt(
     );
 
     if let Ok(socket) = NetlinkSocket::from_fd(fd) {
-        use linux_raw_sys::net::{
-            SO_ATTACH_FILTER, SO_LOCK_FILTER, SO_PASSCRED, SO_RCVBUF, SO_RCVBUFFORCE, SO_REUSEADDR,
-            SO_SNDBUF, SO_SNDBUFFORCE, SOL_SOCKET,
+        use linux_raw_sys::{
+            net::{
+                SO_ATTACH_FILTER, SO_LOCK_FILTER, SO_PASSCRED, SO_RCVBUF, SO_RCVBUFFORCE,
+                SO_REUSEADDR, SO_SNDBUF, SO_SNDBUFFORCE, SOL_NETLINK, SOL_SOCKET,
+            },
+            netlink::{NETLINK_ADD_MEMBERSHIP, NETLINK_DROP_MEMBERSHIP, NETLINK_PKTINFO},
         };
 
         match (level, optname) {
+            (SOL_NETLINK, NETLINK_ADD_MEMBERSHIP | NETLINK_DROP_MEMBERSHIP) => {
+                let group = read_int_sockopt(current, optval, optlen)? as u32;
+                socket.set_membership(group, optname == NETLINK_ADD_MEMBERSHIP)?;
+                return Ok(0);
+            }
+            (SOL_NETLINK, NETLINK_PKTINFO) => {
+                let enabled = optlen as usize >= size_of::<i32>()
+                    && read_int_sockopt(current, optval, optlen)? != 0;
+                socket.set_pktinfo(enabled);
+                return Ok(0);
+            }
             (SOL_SOCKET, SO_ATTACH_FILTER | SO_LOCK_FILTER) => {
                 return Ok(0);
             }

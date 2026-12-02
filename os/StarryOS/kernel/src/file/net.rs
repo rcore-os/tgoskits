@@ -14,8 +14,8 @@ use core::{
 use ax_io::{Cursor, IoBuf, IoBufMut, Read, Write};
 use ax_net::{
     ConnectStatus, InterfaceFlags, InterfaceId, InterfaceInfo, InterfaceKind, NetError, RecvFlags,
-    RecvOptions, SendFlags, SendOptions, Socket as SocketInner, SocketAddrEx, SocketOps,
-    SocketWaitPolicy,
+    RecvOptions, SendCredentials, SendFlags, SendOptions, Socket as SocketInner, SocketAddrEx,
+    SocketOps, SocketWaitPolicy,
     options::{Configurable, GetSocketOption, SetSocketOption, UnixCredentials},
     poll_socket_io,
 };
@@ -196,6 +196,10 @@ impl Socket {
         self.ip_domain
     }
 
+    pub(crate) fn is_unix(&self) -> bool {
+        matches!(&self.inner, SocketInner::Unix(_))
+    }
+
     /// Captures the current process generation for Unix socket ownership.
     pub(crate) fn current_unix_credentials() -> UnixCredentials {
         let current = current_user_task();
@@ -211,7 +215,8 @@ impl Socket {
     }
 
     /// Projects a transport-owned process generation into the caller's active
-    /// PID namespace while retaining numeric credentials for generic users.
+    /// PID and user namespaces. Transport UID/GID values retain their stable
+    /// initial-namespace identity until this Linux ABI projection.
     pub(crate) fn project_unix_credentials(credentials: &UnixCredentials) -> UnixCredentials {
         let pid = credentials.identity::<crate::task::PidIdentity>().map_or(
             credentials.pid,
@@ -221,11 +226,20 @@ impl Socket {
                     .map_or(0, |number| number.get())
             },
         );
-        UnixCredentials::from_parts(pid, credentials.uid, credentials.gid)
+        let current = current_user_task();
+        let namespaces = current.as_thread().proc_data.namespace_snapshot();
+        let user_ns = namespaces.user_ns.lock_irqsave();
+        UnixCredentials::from_parts(
+            pid,
+            user_ns.project_kernel_uid(credentials.uid).unwrap_or(65534),
+            user_ns.project_kernel_gid(credentials.gid).unwrap_or(65534),
+        )
     }
 
     pub(crate) fn with_current_sender_credentials(mut options: SendOptions) -> SendOptions {
-        options.sender_credentials = Some(Self::current_unix_credentials());
+        options
+            .sender_credentials
+            .get_or_insert_with(|| SendCredentials::Implicit(Self::current_unix_credentials()));
         options
     }
 }

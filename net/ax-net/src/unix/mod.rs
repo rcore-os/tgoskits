@@ -39,7 +39,7 @@ pub use self::{
 };
 use crate::{
     ConnectStatus, NetError, NetResult, RecvOptions, SendOptions, Shutdown, Socket, SocketAddrEx,
-    SocketOps,
+    SocketCmsg, SocketOps,
     options::{Configurable, GetSocketOption, SetSocketOption},
 };
 
@@ -309,17 +309,34 @@ impl SocketOps for UnixSocket {
     }
 
     fn try_recv(&self, dst: impl Write, options: &mut RecvOptions<'_>) -> NetResult<usize> {
+        let mut pass_credentials = false;
+        let previous_cmsgs = options.cmsg.as_deref().map_or(0, |messages| messages.len());
+        if options.cmsg.is_some() {
+            self.transport
+                .get_option(GetSocketOption::PassCredentials(&mut pass_credentials))?;
+        }
+        let received = self.transport.try_recv(dst, options)?;
+        if !pass_credentials && let Some(messages) = options.cmsg.as_deref_mut() {
+            let mut index = 0;
+            messages.retain(|message| {
+                let keep = index < previous_cmsgs
+                    || !matches!(
+                        message.as_ref().as_any().downcast_ref::<SocketCmsg>(),
+                        Some(SocketCmsg::Credentials(_))
+                    );
+                index += 1;
+                keep
+            });
+        }
         // Linux reports the connected peer in recvfrom/recvmsg for Unix
         // stream sockets.  StreamTransport only moves bytes and ancillary
         // data, so populate the address at the facade where the connection's
         // logical peer identity is tracked.  Datagram-like transports keep
         // filling this from each packet's sender below.
         if matches!(&self.transport, Transport::Stream(_)) {
-            let received = self.transport.try_recv(dst, options)?;
             self.write_connected_peer_address(options.from.as_deref_mut());
-            return Ok(received);
         }
-        self.transport.try_recv(dst, options)
+        Ok(received)
     }
 
     fn recv_available(&self) -> NetResult<usize> {

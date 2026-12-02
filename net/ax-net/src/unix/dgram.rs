@@ -515,7 +515,7 @@ impl TransportOps for DgramTransport {
         let len = message.len();
         let sender = self.local_addr.read().clone();
         let mut cmsg = core::mem::take(&mut options.cmsg);
-        let sender_credentials = options.sender_credentials.clone();
+        let sender_credentials = options.sender_credentials.as_ref();
         // Declared before any socket guard: a packet rejected by a full or
         // closed queue is parked here and dropped after the guards are
         // released, because its control messages may hold the last references
@@ -526,10 +526,10 @@ impl TransportOps for DgramTransport {
             let addr = addr.into_unix()?;
             with_slot(&addr, |slot| {
                 if let Some(bind) = slot.dgram.lock().as_ref() {
-                    if bind.receive_credentials.load(Ordering::Acquire)
-                        && let Some(credentials) = sender_credentials.clone()
-                    {
-                        cmsg.push(Box::new(SocketCmsg::Credentials(credentials)));
+                    if let Some(credentials) = sender_credentials.and_then(|sender| {
+                        sender.for_peer(bind.receive_credentials.load(Ordering::Acquire))
+                    }) {
+                        cmsg.push(Box::new(SocketCmsg::Credentials(credentials.clone())));
                     }
                     let packet = Packet {
                         data: message,
@@ -550,10 +550,10 @@ impl TransportOps for DgramTransport {
                 }
             })?
         } else if let Some(chan) = self.connected.read().as_ref() {
-            if chan.receive_credentials.load(Ordering::Acquire)
-                && let Some(credentials) = sender_credentials.clone()
-            {
-                cmsg.push(Box::new(SocketCmsg::Credentials(credentials)));
+            if let Some(credentials) = sender_credentials.and_then(|sender| {
+                sender.for_peer(chan.receive_credentials.load(Ordering::Acquire))
+            }) {
+                cmsg.push(Box::new(SocketCmsg::Credentials(credentials.clone())));
             }
             let packet = Packet {
                 data: message,

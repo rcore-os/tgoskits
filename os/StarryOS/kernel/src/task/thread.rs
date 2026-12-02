@@ -233,9 +233,6 @@ struct ThreadSecurity {
     no_new_privs: AtomicBool,
     seccomp: SeccompStateStore,
     cred: Mutex<Arc<Cred>>,
-    uid_map_written: AtomicBool,
-    gid_map_written: AtomicBool,
-    setgroups_deny: AtomicBool,
 }
 
 impl ThreadSecurity {
@@ -249,9 +246,6 @@ impl ThreadSecurity {
                 Some(cred) => cred,
                 None => super::allocation::try_arc(Cred::root())?,
             }),
-            uid_map_written: AtomicBool::new(false),
-            gid_map_written: AtomicBool::new(false),
-            setgroups_deny: AtomicBool::new(false),
         })
     }
 }
@@ -1050,36 +1044,6 @@ impl Thread {
                 thread.set_cred_single(Arc::new(update(&old_cred)));
             }
         }
-    }
-
-    /// Returns whether `uid_map` has been written.
-    pub fn uid_map_written(&self) -> bool {
-        self.security.uid_map_written.load(Ordering::Relaxed)
-    }
-
-    /// Updates the `uid_map` publication state.
-    pub fn set_uid_map_written(&self, val: bool) {
-        self.security.uid_map_written.store(val, Ordering::Relaxed);
-    }
-
-    /// Returns whether `gid_map` has been written.
-    pub fn gid_map_written(&self) -> bool {
-        self.security.gid_map_written.load(Ordering::Relaxed)
-    }
-
-    /// Updates the `gid_map` publication state.
-    pub fn set_gid_map_written(&self, val: bool) {
-        self.security.gid_map_written.store(val, Ordering::Relaxed);
-    }
-
-    /// Returns whether `setgroups` is denied.
-    pub fn setgroups_deny(&self) -> bool {
-        self.security.setgroups_deny.load(Ordering::Relaxed)
-    }
-
-    /// Updates the `setgroups` deny state.
-    pub fn set_setgroups_deny(&self, val: bool) {
-        self.security.setgroups_deny.store(val, Ordering::Relaxed);
     }
 
     pub(crate) fn claim_fault_dump(&self, signo: u8) -> bool {

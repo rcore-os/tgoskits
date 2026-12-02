@@ -284,7 +284,20 @@ impl OpenOptions {
                 && !self.path
                 && (node_flags.contains(NodeFlags::ALWAYS_CACHE)
                     || (!self.direct && !node_flags.contains(NodeFlags::NON_CACHEABLE)));
-            let backend = if cache {
+            let operations = if regular && !self.path {
+                loc.entry().as_file()?.open()?
+            } else {
+                None
+            };
+            let backend = if let Some(operations) = operations {
+                if node_flags.contains(NodeFlags::ALWAYS_CACHE) {
+                    return Err(VfsError::OperationNotSupported);
+                }
+                FileBackend::OpenedRegular {
+                    location: loc,
+                    operations,
+                }
+            } else if cache {
                 FileBackend::new_cached(loc)?
             } else {
                 FileBackend::new_direct(loc)
