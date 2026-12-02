@@ -12,7 +12,7 @@ use crate::{
     Errno, StarryError, StarryResult,
     file::{FD_TABLE, FileLike, PidFd, add_file_like, current_fd_table},
     mm::VmPtr,
-    syscall::signal::check_kill_permission_identity,
+    syscall::signal::{check_kill_permission_identity, parse_signo},
     task::{
         PidIdentity, PidView, Tgid, TgidNumber, Tid, TidNumber, UserTaskRef,
         send_signal_to_process_data, send_signal_to_process_group_ref, send_signal_to_task,
@@ -73,10 +73,6 @@ impl PidFdOpenTarget {
             Ok(Self::Process(TgidNumber::try_from(pid)?))
         }
     }
-}
-
-fn parse_signo(signo: u32) -> StarryResult<Signo> {
-    Signo::from_repr(signo as u8).ok_or(StarryError::InvalidInput)
 }
 
 fn make_pidfd_siginfo(
@@ -298,6 +294,11 @@ fn pidfd_flags_and_signal_validation_rules_hold_for_test() -> bool {
     assert!(parse_signo(9).is_ok()); // SIGKILL
     assert!(parse_signo(0).is_err()); // Invalid signo
     assert!(parse_signo(255).is_err()); // Out of range
+    assert!(parse_signo(65).is_err());
+    assert!(parse_signo(256).is_err());
+    assert!(parse_signo(257).is_err()); // 256 + SIGHUP must not truncate
+    assert!(parse_signo(265).is_err()); // 256 + SIGKILL must not truncate
+    assert!(parse_signo((-247i32) as u32).is_err()); // negative i32 with low byte SIGKILL
 
     true
 }

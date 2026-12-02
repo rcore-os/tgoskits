@@ -29,8 +29,11 @@ pub(crate) fn check_sigset_size(size: usize) -> StarryResult<()> {
     Ok(())
 }
 
-fn parse_signo(signo: u32) -> StarryResult<Signo> {
-    Signo::from_repr(signo as u8).ok_or(StarryError::InvalidInput)
+pub(crate) fn parse_signo(signo: u32) -> StarryResult<Signo> {
+    u8::try_from(signo)
+        .ok()
+        .and_then(Signo::from_repr)
+        .ok_or(StarryError::InvalidInput)
 }
 
 pub fn sys_rt_sigprocmask(
@@ -567,15 +570,28 @@ fn signal_sigset_size_and_signo_validation_rules_hold_for_test() -> bool {
     let too_big = check_sigset_size(correct_size + 1).is_err();
     let zero = check_sigset_size(0).is_err();
 
-    // parse_signo: valid signos (1-31 typically) parse, 0 and out-of-range fail.
-    // SIGKILL=9, SIGSTOP=19 on Linux x86_64.
+    // parse_signo: valid signos (1-64) parse; 0, >64, and >255 (including
+    // values whose low byte aliases 1..=64) must fail without u8 truncation.
     let valid_signo = parse_signo(9).is_ok(); // SIGKILL
     let valid_signo2 = parse_signo(19).is_ok(); // SIGSTOP
     let zero_signo = parse_signo(0).is_err(); // 0 is not a valid signo
-    // Signo::from_repr uses u8, so values > 255 fail
-    let overflow = parse_signo(256).is_err();
+    let above_rtmax = parse_signo(65).is_err(); // > SIGRT32 (64)
+    let overflow_zero = parse_signo(256).is_err();
+    let overflow_sighup = parse_signo(257).is_err(); // 256 + SIGHUP
+    let overflow_sigkill = parse_signo(265).is_err(); // 256 + SIGKILL
+    let negative_sigkill = parse_signo((-247i32) as u32).is_err(); // (-247) & 0xff == SIGKILL
 
-    ok && too_small && too_big && zero && valid_signo && valid_signo2 && zero_signo && overflow
+    ok && too_small
+        && too_big
+        && zero
+        && valid_signo
+        && valid_signo2
+        && zero_signo
+        && above_rtmax
+        && overflow_zero
+        && overflow_sighup
+        && overflow_sigkill
+        && negative_sigkill
 }
 
 #[cfg(all(test, not(axtest)))]

@@ -261,6 +261,10 @@ static void test_send_signal_invalid_signo(void)
     if (pfd >= 0) {
         CHECK_ERR(x_pidfd_send_signal(pfd, -1, NULL, 0), EINVAL, "signo=-1 -> EINVAL");
         CHECK_ERR(x_pidfd_send_signal(pfd, 999, NULL, 0), EINVAL, "signo=999 -> EINVAL");
+        CHECK_ERR(x_pidfd_send_signal(pfd, 256 + SIGUSR1, NULL, 0), EINVAL,
+                  "signo=256+SIGUSR1 -> EINVAL");
+        CHECK_ERR(x_pidfd_send_signal(pfd, -256 + SIGUSR1, NULL, 0), EINVAL,
+                  "signo=-256+SIGUSR1 -> EINVAL");
         close(pfd);
     }
 }

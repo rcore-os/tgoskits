@@ -10,17 +10,86 @@
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
+#ifndef SI_QUEUE
+#define SI_QUEUE (-1)
+#endif
+
 static volatile sig_atomic_t got_signal = 0;
 static void handler(int sig) { (void)sig; got_signal = 1; }
+
+static int check_einval(const char *name, int sig, long ret)
+{
+    int saved_errno = errno;
+    if (ret == -1 && saved_errno == EINVAL) {
+        return 0;
+    }
+    printf("FAIL: %s(sig=%d) returned %ld errno=%d, expected -1 EINVAL\n",
+           name, sig, ret, saved_errno);
+    return 1;
+}
+
+static int test_truncated_invalid_signo(void)
+{
+    struct sigaction ign = {0};
+    struct sigaction prev = {0};
+    ign.sa_handler = SIG_IGN;
+    sigemptyset(&ign.sa_mask);
+    if (sigaction(SIGUSR1, &ign, &prev) != 0) {
+        printf("FAIL: sigaction(SIGUSR1, SIG_IGN): %s\n", strerror(errno));
+        return 1;
+    }
+
+    pid_t self_pid = getpid();
+    pid_t self_tid = (pid_t)syscall(SYS_gettid);
+    siginfo_t si;
+    memset(&si, 0, sizeof(si));
+    si.si_signo = SIGUSR1;
+    si.si_code = SI_QUEUE;
+
+    int failed = 0;
+    int bad_sigs[] = { 256 + SIGUSR1, -256 + SIGUSR1 };
+    for (size_t i = 0; i < sizeof(bad_sigs) / sizeof(bad_sigs[0]); i++) {
+        int sig = bad_sigs[i];
+
+        errno = 0;
+        failed |= check_einval("kill", sig, syscall(SYS_kill, self_pid, sig));
+
+        errno = 0;
+        failed |= check_einval("tkill", sig, syscall(SYS_tkill, self_tid, sig));
+
+        errno = 0;
+        failed |= check_einval("tgkill", sig, syscall(SYS_tgkill, self_pid, self_tid, sig));
+
+        errno = 0;
+        failed |= check_einval("rt_sigqueueinfo", sig,
+                               syscall(SYS_rt_sigqueueinfo, self_pid, sig, &si));
+
+        errno = 0;
+        failed |= check_einval("rt_tgsigqueueinfo", sig,
+                               syscall(SYS_rt_tgsigqueueinfo, self_pid, self_tid, sig, &si));
+    }
+
+    if (sigaction(SIGUSR1, &prev, NULL) != 0) {
+        printf("FAIL: restore SIGUSR1 disposition: %s\n", strerror(errno));
+        return 1;
+    }
+    return failed;
+}
 
 int main(void)
 {
     printf("=== bug-signal-to-child ===\n");
     printf("Expected: parent kill(child, SIGUSR1) wakes child from pause()\n\n");
+
+    if (test_truncated_invalid_signo() != 0) {
+        printf("TEST FAILED\n");
+        return 1;
+    }
 
     int sync_pipe[2];
     if (pipe(sync_pipe) != 0) {
