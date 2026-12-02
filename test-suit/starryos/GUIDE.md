@@ -610,7 +610,7 @@ nightly 性能用例在 `benchmarks/starry/network-throughput` 提供完整 HTTP
 app 的 `init.sh` 追加到该步骤中，下载 bootstrap、测试脚本和辅助程序后运行，
 不依赖固定网卡、固定 IP、固定网段或额外的板测启动脚本。
 
-`board-common/network-test` 的 `upload-source.c` 以 128 KiB 固定块生成零数据，
+`common/network` 的 `upload-source.c` 以 128 KiB 固定块生成零数据，
 按单调时钟运行指定时长，不落盘；CMake 将其编译并把脚本安装到每次运行的 session
 upload root。AKA 板测的 CMake 同时从 staging root 打包 curl 的目标 ELF 依赖。
 板端从 `${sessionFile:bin/...}` 和 `${sessionFile:share/curl-bundle.tar.gz}` 下载资产，使用 `${boardServerIp}:3000`
