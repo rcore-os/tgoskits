@@ -22,6 +22,8 @@ const DEVICE_BYTES: usize = 64 * 1024 * 1024;
 const JOURNAL_MAGIC: u32 = 0xC03B_3998;
 /// Journal block types 3 and 4 are the version 1 and version 2 superblocks.
 const JOURNAL_SUPERBLOCK_TYPES: [u32; 2] = [3, 4];
+/// Byte offset of `s_maxlen`, the journal's length in blocks (big-endian).
+const JOURNAL_LENGTH_OFFSET: usize = 16;
 /// Byte offset of `s_start` in the journal superblock (big-endian).
 const JOURNAL_START_OFFSET: usize = 28;
 const SUPERBLOCK_RANGE: std::ops::Range<usize> =
@@ -35,6 +37,8 @@ struct Order {
     recovery_durable: bool,
     /// Superblock writes carrying `RECOVER` that were sent with FUA.
     recovery_fua_writes: usize,
+    /// Superblock writes without `RECOVER`.
+    clean_writes: usize,
     /// Writes into the journal that came before `recovery_durable`.
     early_journal_writes: Vec<String>,
     /// Journal writes seen while recording, so a test cannot pass vacuously.
@@ -177,6 +181,7 @@ impl TraceDevice {
             if let Some(recover) = recover {
                 order.recovery_written = recover;
                 order.recovery_durable = recover && (order.recovery_durable || fua);
+                order.clean_writes += usize::from(!recover);
                 order.recovery_fua_writes += usize::from(recover && fua);
             }
             for (index, block) in input.chunks(sector_size).enumerate() {
@@ -369,6 +374,14 @@ fn create_and_sync(filesystem: &mut Owned, name: &[u8]) -> Ext4Result<()> {
     filesystem.sync()
 }
 
+fn has_file(filesystem: &mut Owned, name: &[u8]) -> bool {
+    let root = filesystem.root_inode();
+    filesystem
+        .lookup_child_number(root, FileName::new(name).unwrap())
+        .unwrap()
+        .is_some()
+}
+
 /// Runs on a device without FUA, on one with FUA, and on a volume with
 /// 1 KiB blocks, where the superblock is block 1, not block 0.
 #[test]
@@ -393,13 +406,15 @@ fn writable_mount_publishes_recover_before_the_first_journal_write() {
     }
 }
 
-/// The medium already holds `RECOVER` from the mount that crashed; a replay
-/// must not leave a window without it before the new log.
+/// The medium already holds `RECOVER` from the mount that crashed. A mount
+/// that replays the log must not write a superblock without it, and must hold
+/// it durably before the first new journal write.
 #[test]
 fn replaying_mount_publishes_recover_before_the_first_journal_write() {
+    const NAME: &[u8] = b"replayed-name";
     let (device, journal_superblock) = clean_volume();
     let mut crashed = mount_owned(&device, MountOptions::read_write());
-    create_and_sync(&mut crashed, b"before").unwrap();
+    create_and_sync(&mut crashed, NAME).unwrap();
     let image = device.copy();
     assert_ne!(
         journal_start(&image, journal_superblock),
@@ -408,11 +423,25 @@ fn replaying_mount_publishes_recover_before_the_first_journal_write() {
     );
     assert!(has_recover(&image.superblock()));
 
+    // Before the mount, no block outside the journal holds the new name, so
+    // finding the file afterwards shows that the mount replayed the log.
+    let bytes = image.bytes();
+    let journal_end = journal_superblock
+        + be32(&bytes, journal_superblock + JOURNAL_LENGTH_OFFSET) as usize * BLOCK_SIZE;
+    for home in [&bytes[..journal_superblock], &bytes[journal_end..]] {
+        assert!(!home.windows(NAME.len()).any(|window| window == NAME));
+    }
+
     image.record();
-    let mut journal = Jbd2Dev::initial_jbd2dev(0, image.clone(), true);
-    let filesystem = Ext4FileSystem::mount(&mut journal).unwrap();
-    assert_recovery_published_first(&image.finish());
-    umount(filesystem, &mut journal).unwrap();
+    let mut filesystem = mount_owned(&image, MountOptions::read_write());
+    let order = image.finish();
+    assert_recovery_published_first(&order);
+    assert_eq!(
+        order.clean_writes, 0,
+        "a replaying mount must not write a superblock without RECOVER"
+    );
+    assert!(has_file(&mut filesystem, NAME));
+    filesystem.unmount().unwrap();
 }
 
 #[test]
