@@ -108,9 +108,10 @@ pub fn truncate_inode<B: BlockIo>(
 /// zeroing never reached the device.
 /// The inode stays in `pending_shrinks` until the shrink finishes, whether
 /// it is still linked or only held open. Orphan recovery finishes it at the
-/// next mount. On a mounted filesystem, truncate, writes that grow the file
-/// and preallocation call this first, so those bytes are zero or unmapped
-/// before they can become part of the file.
+/// next mount. On a mounted filesystem, truncate, writes that grow the file,
+/// preallocation and hole punching call this first, so those bytes are zero
+/// or unmapped before they can become part of the file, and a hole punch
+/// never zeroes them in place before the new size is durable.
 pub(crate) fn finish_pending_truncate<B: BlockIo>(
     device: &mut Jbd2Dev<B>,
     fs: &mut Ext4FileSystem,
@@ -247,8 +248,9 @@ fn truncate_inode_mapping<B: BlockIo>(
                 // the old bytes past the new size must never come back: a
                 // failed zeroing is not undone, orphan recovery zeroes the
                 // tail after a crash, and on a mounted filesystem a later
-                // truncate, growing write or preallocation finishes the
-                // shrink first, even after the inode loses its last name.
+                // truncate, growing write, preallocation or hole punch
+                // finishes the shrink first, even after the inode loses its
+                // last name.
                 // Recovery and reap shrink an inode whose size is already
                 // published.
                 if purpose == TruncatePurpose::UserResize {
