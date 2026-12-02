@@ -82,7 +82,7 @@ fn tree_patches_chosen_bootargs_and_initrd() {
 
     assert_eq!(
         chosen_node.get_property("bootargs").unwrap().as_str(),
-        Some("root=/dev/vda rw console=ttyS0 rootwait fsck.repair=yes")
+        Some("root=/dev/vda ro console=ttyS0 rootwait fsck.repair=yes")
     );
     assert_eq!(
         chosen_node

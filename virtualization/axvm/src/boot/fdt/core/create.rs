@@ -660,6 +660,7 @@ mod tests {
     use super::{
         super::{
             device::find_all_passthrough_devices,
+            test_support::TEST_INTERRUPTS,
             tree::{FdtTree, prop_string, sanitize_bootargs},
         },
         initrd_range_from_image_config, u32_property,
@@ -950,7 +951,7 @@ mod tests {
 
         assert_eq!(
             sanitize_bootargs(bootargs),
-            "root=/dev/mmcblk0p2 rw rootwait rootfstype=ext4 fsckfix"
+            "root=/dev/mmcblk0p2 ro rootwait rootfstype=ext4 fsckfix"
         );
     }
 
@@ -981,7 +982,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_patch_can_leave_missing_chosen_for_host_copy() {
+    fn runtime_patch_preserves_chosen_creation_and_guest_cmdline() {
         let (dtb, gic, plic) = runtime_controller_fixture();
         let cfg = GuestConfig::default();
 
@@ -1035,6 +1036,56 @@ mod tests {
         let reparsed = Fdt::from_bytes(&patched).unwrap();
 
         assert!(reparsed.get_by_path_id("/chosen").is_some());
+
+        for (cmdline, expected) in [
+            (
+                "root=/dev/vdb ro rootwait",
+                "root=/dev/vdb ro rootwait fsck.repair=yes",
+            ),
+            (
+                "root=/dev/vdb rw rootwait",
+                "root=/dev/vdb rw rootwait fsck.repair=yes",
+            ),
+            (
+                "root=/dev/vdb rw ro rootwait fsck.repair=no",
+                "root=/dev/vdb rw ro rootwait fsck.repair=no",
+            ),
+            (
+                "root=/dev/vdb ro rw rootwait fsck.mode=skip",
+                "root=/dev/vdb ro rw rootwait fsck.mode=skip",
+            ),
+        ] {
+            let mut explicit_cfg = cfg.clone();
+            explicit_cfg.kernel.cmdline = Some(cmdline.into());
+            let patched = super::patch_guest_fdt_for_runtime(super::GuestFdtRuntimePatch {
+                fdt_bytes: &dtb,
+                memory_regions: &[],
+                devices: &[],
+                crate_config: &explicit_cfg,
+                serial_profile: serial,
+                serial_identity: None,
+                additional_serials: &[],
+                gic_profile: gic.as_ref(),
+                plic_profile: plic.as_ref(),
+                pci_host: None,
+                timer_profile: None,
+                initrd_start_size: None,
+                create_chosen: false,
+            })
+            .unwrap();
+            let reparsed = Fdt::from_bytes(&patched).unwrap();
+            assert_eq!(
+                reparsed
+                    .get_by_path("/chosen")
+                    .unwrap()
+                    .as_node()
+                    .get_property("bootargs")
+                    .unwrap()
+                    .as_str(),
+                Some(expected),
+                "guest root mount policy must survive FDT publication: {cmdline}",
+            );
+        }
     }
 
     #[test]
@@ -1276,8 +1327,8 @@ mod tests {
     fn generated_fdt_selects_peripheral_interrupt_controllers_by_configuration() {
         let mut fdt = test_fdt("cpu@0=0");
         let root = fdt.root_id();
+        fdt.add_node(root, TEST_INTERRUPTS.controller_node("machine", 9));
         for (name, compatible) in [
-            ("machine", "riscv,plic0"),
             ("interrupt-controller@1000", "brcm,bcm2711-l2-intc"),
             ("peripheral", "example,gic-peripheral"),
         ] {
@@ -1289,19 +1340,12 @@ mod tests {
                 .unwrap()
                 .set_property(Property::new("interrupt-controller", std::vec![]));
         }
-        let machine = fdt.get_by_path_id("/machine").unwrap();
-        fdt.node_mut(machine)
-            .unwrap()
-            .set_property(prop_u32("phandle", 9));
-        fdt.node_mut(machine)
-            .unwrap()
-            .set_property(prop_u32("#interrupt-cells", 1));
         let peripheral = fdt.get_by_path_id("/interrupt-controller@1000").unwrap();
         fdt.node_mut(peripheral)
             .unwrap()
             .set_property(prop_u32("interrupt-parent", 9));
         let mut interrupts = Property::new("interrupts", std::vec![]);
-        interrupts.set_u32_ls(&[45]);
+        interrupts.set_u32_ls(&TEST_INTERRUPTS.specifier(45));
         fdt.node_mut(peripheral).unwrap().set_property(interrupts);
         let mut vm_cfg = AxVMConfig::new(AxVMConfigParams {
             pass_through_devices: std::vec![HostDeviceAssignment {
