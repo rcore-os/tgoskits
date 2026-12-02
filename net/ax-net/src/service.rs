@@ -331,21 +331,30 @@ impl NetControl {
                     interface.id == id && interface.flags.contains(InterfaceFlags::UP)
                 })
         });
-        if let Some(route) = route
+        let (source, output) = if let Some(route) = route
             && let IpAddress::Ipv4(preferred) = route.source
         {
-            return Ok((source.unwrap_or(preferred), route.interface_id));
-        }
-        // An explicit output interface permits Linux's on-link route fallback.
-        // The router carries this exact ifindex with the datagram until dispatch.
-        if let Some(interface) = requested {
+            (source.unwrap_or(preferred), route.interface_id)
+        } else if let Some(interface) = requested {
+            // An explicit output permits Linux's on-link route fallback.
             let preferred = interface.ipv4.map(|address| address.address());
-            return Ok((
+            (
                 source.or(preferred).unwrap_or(Ipv4Addr::UNSPECIFIED),
                 interface.id,
-            ));
+            )
+        } else {
+            return Err(NetError::NetworkUnreachable);
+        };
+        // Like Linux's default route_localnet=0, local-prefix sources must not
+        // escape through a non-loopback output. This check follows oif lookup.
+        if source.is_loopback()
+            && !state.interfaces.iter().any(|interface| {
+                interface.id == output && interface.kind == InterfaceKind::Loopback
+            })
+        {
+            return Err(NetError::InvalidInput);
         }
-        Err(NetError::NetworkUnreachable)
+        Ok((source, output))
     }
 
     fn commit_interface_update(
