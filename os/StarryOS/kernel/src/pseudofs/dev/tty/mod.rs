@@ -236,7 +236,22 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
 
     fn read_at(&self, buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
         if self.is_ptm || self.terminal.job_control.current_in_foreground() {
-            self.ldisc.lock().read(buf).map_err(VfsError::from)
+            let mut ldisc = self.ldisc.lock();
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            match self
+                .writer
+                .packet_mode()
+                .and_then(|packet| packet.read_status())
+            {
+                Some(0) => ldisc.read_packet(buf).map_err(VfsError::from),
+                Some(status) => {
+                    buf[0] = status;
+                    Ok(1)
+                }
+                None => ldisc.read(buf).map_err(VfsError::from),
+            }
         } else {
             Err(VfsError::WouldBlock)
         }
@@ -357,6 +372,15 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
                     }
                     _ => return Err(StarryError::InvalidInput),
                 },
+                TIOCPKT => {
+                    let packet = self.writer.packet_mode().ok_or(StarryError::NotATty)?;
+                    let enabled = (arg as *const i32).vm_read(current)?;
+                    packet.set_enabled(enabled != 0);
+                }
+                TIOCGPKT => {
+                    let packet = self.writer.packet_mode().ok_or(StarryError::NotATty)?;
+                    (arg as *mut i32).vm_write(current, i32::from(packet.enabled()))?;
+                }
                 TIOCSPTLCK => {}
                 TIOCGPTN => {
                     (arg as *mut u32).vm_write(current, self.pty_number())?;
@@ -426,7 +450,7 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
     }
 
     fn flags(&self) -> NodeFlags {
-        NodeFlags::NON_CACHEABLE | NodeFlags::STREAM
+        NodeFlags::NON_CACHEABLE | NodeFlags::STREAM | NodeFlags::READ_ONCE
     }
 }
 
@@ -449,6 +473,13 @@ impl<R: TtyRead, W: TtyWrite> Pollable for Tty<R, W> {
         if self.is_ptm || events.contains(IoEvents::IN) {
             events.set(IoEvents::IN, self.ldisc.lock().poll_read());
         }
+        if self
+            .writer
+            .packet_mode()
+            .is_some_and(|packet| packet.status_ready())
+        {
+            events |= IoEvents::IN | IoEvents::PRI;
+        }
         events
     }
 
@@ -461,9 +492,11 @@ impl<R: TtyRead, W: TtyWrite> Pollable for Tty<R, W> {
         if !self.is_ptm {
             unsafe { self.terminal.job_control.register_shared(sink, events) };
         }
-        if events.contains(IoEvents::IN) {
+        let read_events = events & (IoEvents::IN | IoEvents::PRI);
+        if !read_events.is_empty() {
             let source = self.ldisc.lock().rx_poll_source();
-            unsafe { sink.register_shared(&source, IoEvents::IN) };
+            // The line discipline owns this source for the full registration.
+            unsafe { sink.register_shared(&source, read_events) };
         }
     }
 
@@ -480,9 +513,11 @@ impl<R: TtyRead, W: TtyWrite> Pollable for Tty<R, W> {
                     .register_shared(sink.as_shared(), events)
             };
         }
-        if events.contains(IoEvents::IN) {
+        let read_events = events & (IoEvents::IN | IoEvents::PRI);
+        if !read_events.is_empty() {
             let source = self.ldisc.lock().rx_poll_source();
-            unsafe { sink.register_exclusive(&source, IoEvents::IN) };
+            // The line discipline owns this source for the full registration.
+            unsafe { sink.register_exclusive(&source, read_events) };
         }
     }
 }

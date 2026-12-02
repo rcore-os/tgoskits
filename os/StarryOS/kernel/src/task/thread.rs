@@ -21,10 +21,11 @@ use super::{
     interruption::{InterruptSnapshot, InterruptState},
     ops,
     scheduler_identity::SchedulerIdentity,
+    thread_scheduling::ThreadSchedulingState,
     user_memory_access::{UserMemoryAccessDepth, UserMemoryAccessGuard},
     wait_on_pollset,
 };
-use crate::sync::{Mutex, PreemptIrqSaveGuard, RawSpinLock};
+use crate::sync::{Mutex, MutexGuard, PreemptIrqSaveGuard, RawSpinLock};
 
 const KRETPROBE_STACK_CAPACITY: usize = 16;
 const SYSCALL_WORK_SECCOMP: u32 = 1 << 0;
@@ -232,9 +233,6 @@ struct ThreadSecurity {
     no_new_privs: AtomicBool,
     seccomp: SeccompStateStore,
     cred: Mutex<Arc<Cred>>,
-    uid_map_written: AtomicBool,
-    gid_map_written: AtomicBool,
-    setgroups_deny: AtomicBool,
 }
 
 impl ThreadSecurity {
@@ -248,9 +246,6 @@ impl ThreadSecurity {
                 Some(cred) => cred,
                 None => super::allocation::try_arc(Cred::root())?,
             }),
-            uid_map_written: AtomicBool::new(false),
-            gid_map_written: AtomicBool::new(false),
-            setgroups_deny: AtomicBool::new(false),
         })
     }
 }
@@ -346,6 +341,7 @@ pub struct Thread {
     wait: ThreadWaitState,
     signals: ThreadSignals,
     security: ThreadSecurity,
+    scheduling: Mutex<ThreadSchedulingState>,
     trace: ThreadTrace,
     /// Per-task software perf bindings. Inherited tasks own slice-local state.
     pub(crate) perf_sw_counters: Arc<crate::perf::sw::SwTaskContext>,
@@ -451,6 +447,7 @@ impl Thread {
             work: ThreadWork::new(),
             wait: ThreadWaitState::new(),
             security: ThreadSecurity::new(parent_cred)?,
+            scheduling: Mutex::new(ThreadSchedulingState::default()),
             trace: ThreadTrace::new(),
             perf_sw_counters: super::allocation::try_arc(Default::default())?,
             perf_sw_last_cpu: AtomicU32::new(crate::perf::sw::CPU_UNSET),
@@ -459,6 +456,20 @@ impl Thread {
         };
         identity.bind_thread_pidfd(&process_identity, thread.exit_flag());
         Ok(thread)
+    }
+
+    /// Copies the caller's effective slack into this unpublished child's default.
+    pub(crate) fn with_inherited_timer_slack(mut self, nanoseconds: u64) -> Self {
+        self.scheduling = Mutex::new(ThreadSchedulingState::inherited(nanoseconds));
+        self
+    }
+
+    /// Serializes Linux policy commits, timer-slack writes, and clone snapshots.
+    ///
+    /// Acquire this sleepable task-context lock before runtime scheduling locks;
+    /// runtime callbacks must not acquire it in the reverse direction.
+    pub(crate) fn scheduling_state(&self) -> MutexGuard<'_, ThreadSchedulingState> {
+        self.scheduling.lock()
     }
 
     pub(super) const fn wait_state(&self) -> &ThreadWaitState {
@@ -1033,36 +1044,6 @@ impl Thread {
                 thread.set_cred_single(Arc::new(update(&old_cred)));
             }
         }
-    }
-
-    /// Returns whether `uid_map` has been written.
-    pub fn uid_map_written(&self) -> bool {
-        self.security.uid_map_written.load(Ordering::Relaxed)
-    }
-
-    /// Updates the `uid_map` publication state.
-    pub fn set_uid_map_written(&self, val: bool) {
-        self.security.uid_map_written.store(val, Ordering::Relaxed);
-    }
-
-    /// Returns whether `gid_map` has been written.
-    pub fn gid_map_written(&self) -> bool {
-        self.security.gid_map_written.load(Ordering::Relaxed)
-    }
-
-    /// Updates the `gid_map` publication state.
-    pub fn set_gid_map_written(&self, val: bool) {
-        self.security.gid_map_written.store(val, Ordering::Relaxed);
-    }
-
-    /// Returns whether `setgroups` is denied.
-    pub fn setgroups_deny(&self) -> bool {
-        self.security.setgroups_deny.load(Ordering::Relaxed)
-    }
-
-    /// Updates the `setgroups` deny state.
-    pub fn set_setgroups_deny(&self, val: bool) {
-        self.security.setgroups_deny.store(val, Ordering::Relaxed);
     }
 
     pub(crate) fn claim_fault_dump(&self, signo: u8) -> bool {

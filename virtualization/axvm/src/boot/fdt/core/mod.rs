@@ -34,6 +34,8 @@ pub(crate) mod timer;
 pub(crate) mod tree;
 
 #[cfg(test)]
+mod test_support;
+#[cfg(test)]
 mod tree_tests;
 
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
@@ -500,7 +502,10 @@ mod tests {
         use fdt_edit::{Node, Property};
         use fdt_raw::RegInfo;
 
-        use super::tree::{FdtTree, prop_string};
+        use super::{
+            test_support::TEST_INTERRUPTS,
+            tree::{FdtTree, prop_string},
+        };
 
         fn prop_u32(name: &str, value: u32) -> Property {
             let mut prop = Property::new(name, std::vec![]);
@@ -521,18 +526,13 @@ mod tests {
         tree.set_property(root, prop_u32("#size-cells", 2)).unwrap();
         tree.set_property(root, prop_u32("interrupt-parent", 7))
             .unwrap();
-        let gic = tree.add_node(root, Node::new("intc@8000000"));
-        tree.set_property(gic, prop_string("compatible", "arm,gic-v3"))
-            .unwrap();
-        tree.set_property(gic, Property::new("interrupt-controller", std::vec![]))
-            .unwrap();
-        tree.set_property(gic, prop_u32("#interrupt-cells", 3))
-            .unwrap();
-        tree.set_property(gic, prop_u32("phandle", 7)).unwrap();
-        tree.inner_mut().view_typed_mut(gic).unwrap().set_regs(&[
-            RegInfo::new(0x0800_0000, Some(0x1_0000)),
-            RegInfo::new(0x080a_0000, Some(0xf6_0000)),
-        ]);
+        let registers = TEST_INTERRUPTS.controller_registers();
+        let name = format!("intc@{:x}", registers[0].address);
+        let controller = tree.add_node(root, TEST_INTERRUPTS.controller_node(&name, 7));
+        tree.inner_mut()
+            .view_typed_mut(controller)
+            .unwrap()
+            .set_regs(&registers);
         let serial = tree.add_node(root, Node::new("pl011@fe000000"));
         tree.set_property(
             serial,
@@ -543,8 +543,11 @@ mod tests {
             .view_typed_mut(serial)
             .unwrap()
             .set_regs(&[RegInfo::new(0xfe00_0000, Some(0x1000))]);
-        tree.set_property(serial, prop_u32_list("interrupts", &[0, 1, 4]))
-            .unwrap();
+        tree.set_property(
+            serial,
+            prop_u32_list("interrupts", &TEST_INTERRUPTS.specifier(1)),
+        )
+        .unwrap();
         let chosen = tree.ensure_path("/chosen").unwrap();
         tree.set_property(chosen, prop_string("stdout-path", "/pl011@fe000000"))
             .unwrap();
@@ -569,10 +572,11 @@ mod tests {
                 ..Default::default()
             })
         };
-        // The fixture's own GIC geometry doubles as the per-VM baseline, so this
-        // test isolates console priority rather than controller layout.
+        // The fixture's controller geometry doubles as the per-VM baseline, so
+        // this test isolates console priority rather than controller layout.
         let supplied_fdt = fdt_edit::Fdt::from_bytes(&supplied).unwrap();
         let baseline_gic = super::interrupt::host_gic_profile(&supplied_fdt).unwrap();
+        let baseline_plic = super::interrupt::host_plic_profile(&supplied_fdt).unwrap();
 
         // Control: without an explicit console0 the supplied firmware owns the
         // virtual UART, which is what makes the assertion below meaningful.
@@ -583,7 +587,7 @@ mod tests {
             None,
             Some(&supplied),
             baseline_gic.clone(),
-            None,
+            baseline_plic.clone(),
         )
         .expect("supplied firmware must be adoptable");
         assert_ne!(
@@ -596,7 +600,14 @@ mod tests {
         // profile must stay the source of truth for the console resolution.
         let mut explicit = config_with(vec![request()]);
         let original = explicit.serial_profile();
-        resolve_console_profile(&mut explicit, None, Some(&supplied), baseline_gic, None).unwrap();
+        resolve_console_profile(
+            &mut explicit,
+            None,
+            Some(&supplied),
+            baseline_gic,
+            baseline_plic,
+        )
+        .unwrap();
         assert_eq!(explicit.serial_profile(), original);
     }
 

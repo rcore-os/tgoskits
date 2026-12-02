@@ -245,6 +245,95 @@ class ReleasePrerequisiteTests(unittest.TestCase):
         self.assertLess(job.index(setup), job.index("- name: Run release-plz"))
 
 
+class IncrementalHistoryTests(unittest.TestCase):
+    def _git(self, directory, *arguments, check=True):
+        return subprocess.run(
+            ["git", "-C", str(directory), *arguments],
+            text=True, capture_output=True, check=check,
+        )
+
+    def _upstream(self, root):
+        upstream = root / "upstream"
+        upstream.mkdir()
+        self._git(upstream, "init", "--quiet", "--initial-branch=dev")
+        self._git(upstream, "config", "user.name", "History test")
+        self._git(upstream, "config", "user.email", "history@example.invalid")
+        for name in ("early", "late", "unrelated"):
+            (upstream / name).write_text("baseline\n")
+        self._git(upstream, "add", ".")
+        self._git(upstream, "commit", "--quiet", "-m", "baseline")
+        base = self._git(upstream, "rev-parse", "HEAD").stdout.strip()
+        self._git(upstream, "switch", "--quiet", "-c", "topic")
+        for name in ("early", "late"):
+            (upstream / name).write_text("changed\n")
+            self._git(upstream, "commit", "--quiet", "-am", name)
+        self._git(upstream, "switch", "--quiet", "dev")
+        (upstream / "unrelated").write_text("base branch advanced\n")
+        self._git(upstream, "commit", "--quiet", "-am", "advance base")
+        divergent = self._git(upstream, "rev-parse", "HEAD").stdout.strip()
+        return upstream, base, divergent
+
+    def _prepare(self, checkout, base):
+        workflow = REUSABLE_CHECK_MATRIX.read_text()
+        name = "Prepare incremental Git history"
+        script = (
+            workflow_step_script_in(workflow, name)
+            if named_step_block(workflow, name) else ""
+        )
+        return subprocess.run(
+            ["bash", "-c", script], cwd=checkout,
+            env=dict(os.environ, SINCE_REF=base),
+            text=True, capture_output=True,
+        )
+
+    def test_consumers_recover_the_complete_range_from_shallow_checkouts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            upstream, base, divergent = self._upstream(root)
+            for depth, since in ((1, base), (2, divergent)):
+                with self.subTest(depth=depth):
+                    checkout = root / f"checkout-{depth}"
+                    self._git(
+                        root, "clone", "--quiet", f"--depth={depth}",
+                        "--branch=topic", upstream.as_uri(), str(checkout),
+                    )
+                    if depth == 2:
+                        # Having the base object alone does not restore its ancestry.
+                        self._git(
+                            checkout, "fetch", "--quiet", "--depth=1", "origin", since
+                        )
+                    head = self._git(checkout, "rev-parse", "HEAD").stdout
+                    before = self._git(
+                        checkout, "diff", "--name-only", f"{since}...HEAD", check=False
+                    )
+                    self.assertNotEqual(before.returncode, 0)
+                    prepared = self._prepare(checkout, since)
+                    self.assertEqual(prepared.returncode, 0, prepared.stderr)
+                    after = self._git(
+                        checkout, "diff", "--name-only", f"{since}...HEAD", check=False
+                    )
+                    self.assertEqual(after.returncode, 0, after.stderr)
+                    self.assertEqual(set(after.stdout.splitlines()), {"early", "late"})
+                    self.assertEqual(
+                        self._git(checkout, "rev-parse", "HEAD").stdout, head
+                    )
+
+    def test_complete_history_needs_no_network_and_missing_base_fails(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            upstream, base, _ = self._upstream(root)
+            checkout = root / "checkout"
+            self._git(
+                root, "clone", "--quiet", "--branch=topic",
+                upstream.as_uri(), str(checkout),
+            )
+            self._git(checkout, "remote", "set-url", "origin", str(root / "unavailable"))
+            head = self._git(checkout, "rev-parse", "HEAD").stdout
+            self.assertEqual(self._prepare(checkout, base).returncode, 0)
+            self.assertNotEqual(self._prepare(checkout, "12" * 20).returncode, 0)
+            self.assertEqual(self._git(checkout, "rev-parse", "HEAD").stdout, head)
+
+
 class CheckoutMaintenanceTests(unittest.TestCase):
     def test_checkout_fetch_cannot_race_with_incremental_history(self):
         # Exercise the job environment from the first checkout fetch onward.

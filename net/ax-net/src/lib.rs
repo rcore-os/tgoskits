@@ -145,8 +145,8 @@ pub use self::{
     readiness::poll_socket_io,
     router::NetDevStats,
     socket::{
-        CMsgData, ConnectStatus, IpCmsg, RecvFlags, RecvOptions, SendFlags, SendOptions, Shutdown,
-        Socket, SocketAddrEx, SocketCmsg, SocketOps, SocketWaitPolicy,
+        CMsgData, ConnectStatus, IpCmsg, RecvFlags, RecvOptions, SendCredentials, SendFlags,
+        SendOptions, Shutdown, Socket, SocketAddrEx, SocketCmsg, SocketOps, SocketWaitPolicy,
     },
 };
 

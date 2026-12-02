@@ -72,7 +72,8 @@ AxVisor+StarryOS、AxVisor+Linux 真机器人场景各使用独立矩阵行。�
 ```mermaid
 flowchart TD
     checkout[Checkout code] --> preflight[自托管或容器环境检查]
-    preflight --> cache[按需恢复 Rust cache]
+    preflight --> history[增量命令按需补齐 Git 历史]
+    history --> cache[按需恢复 Rust cache]
     cache --> artifact[按需下载和恢复 tg-xtask]
     artifact --> command[Run command]
     command -->|成功且为 producer| upload[打包并上传 tg-xtask artifact]
@@ -81,7 +82,7 @@ flowchart TD
 
 自托管预检确认 `rustc`、`cargo` 可用；KVM 行还检查 `/dev/kvm` 的读写权限。容器预检按 `container_preflight` 检查 Git、用户态 QEMU 和交叉编译器；它不等于已经执行了内核 QEMU 测试。
 
-`fetch_depth` 来自矩阵。配置中的 `full` 会由 planner 转为托管环境的完整历史或自托管环境的浅历史策略，不能仅从单词 `full` 推断 checkout 实际参数。需要增量历史的检查应结合其实际深度和基线日志确认。
+`fetch_depth` 来自矩阵。配置中的 `full` 会由 planner 转为托管环境的完整历史或自托管环境的浅历史策略，不能仅从单词 `full` 推断 checkout 实际参数。使用 `SINCE_REF` 的增量命令在执行前还会经过 `Prepare incremental Git history`：浅检出取回当前提交和基准的完整祖先，完整检出只补取缺失的基准，再确认二者的合并基准。准备失败会直接终止任务，避免因缺少历史而意外扩大为全量检查；这一步不改变检出的提交。
 
 `run.env` 通过 Git 的 `GIT_CONFIG_COUNT` 配置环境把 `maintenance.auto` 设为 `false`，从 `Checkout code` 的第一次 fetch 起覆盖整个 job。Git 2.54 默认采用 geometric 维护策略，checkout 设置的 `gc.auto=0` 无法阻止该策略的后台 repack；后台进程会改写 `.git/shallow`，可能与后续取历史操作冲突。在后续步骤才禁用维护不能收回已经派生的后台进程，因此配置放在 job 环境中。这里保留原来的历史范围与错误传播，不依赖重试或忽略 fetch 错误。
 

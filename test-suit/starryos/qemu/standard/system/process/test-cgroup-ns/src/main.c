@@ -270,16 +270,22 @@ static void test_mount_view(void)
 
     struct stat root;
     struct stat parent;
+    struct stat outside;
     require_true(stat(VIEW_MOUNT "/child", &root) == 0,
                  "namespace-rooted mount exposes descendants");
     require_true(stat(VIEW_MOUNT "/sibling", &root) == -1 && errno == ENOENT,
                  "namespace-rooted mount hides global siblings");
     if (stat(VIEW_MOUNT, &root) != 0 ||
-        stat(VIEW_MOUNT "/..", &parent) != 0) {
+        stat(VIEW_MOUNT "/child/..", &parent) != 0) {
         fail("stat cgroup mount root");
     }
-    require_true(root.st_ino == parent.st_ino,
-                 "dotdot at cgroup namespace root cannot escape");
+    require_true(root.st_dev == parent.st_dev && root.st_ino == parent.st_ino,
+                 "dotdot within cgroup mount returns to its namespace root");
+    if (stat(VIEW_MOUNT "/..", &parent) != 0 || stat("/tmp", &outside) != 0) {
+        fail("stat parent of cgroup mount");
+    }
+    require_true(parent.st_dev == outside.st_dev && parent.st_ino == outside.st_ino,
+                 "dotdot at cgroup mount root reaches its external parent");
 }
 
 static void test_setns_preserves_membership(int parent_nsfd)
@@ -422,8 +428,12 @@ static void test_namespace_and_mount_lifetime(int restore_nsfd)
     printf("PASS: final close and unmount release cgroup root\n");
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    int mount_view_only = argc == 2 && strcmp(argv[1], "--mount-view") == 0;
+    if (argc != 1 && !mount_view_only) {
+        fail_message("usage: test-cgroup-ns [--mount-view]");
+    }
     mount_cgroup2(GLOBAL_MOUNT);
     ensure_dir(PARENT_GROUP);
     ensure_dir(CHILD_GROUP);
@@ -454,6 +464,11 @@ int main(void)
     test_fork_and_clone(parent_namespace_id);
     test_descendant_view();
     test_mount_view();
+    if (mount_view_only) {
+        close(parent_nsfd);
+        puts("TEST_CGROUP_MOUNT_VIEW_PASSED");
+        return 0;
+    }
     test_setns_preserves_membership(parent_nsfd);
     test_namespace_and_mount_lifetime(parent_nsfd);
 

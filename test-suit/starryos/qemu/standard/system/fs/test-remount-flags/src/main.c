@@ -138,6 +138,46 @@ static int verify_readonly_promotion(const char *target, const char *path,
     return 0;
 }
 
+/* FatRootFixture boots the FAT root while the MBR payload partition is
+ * mounted by the real discovery/probe/automatic-mount path before PID 1. */
+static int verify_automounted_partition_identity(void) {
+    const char *device = "/dev/vdb1";
+    const char *target = "/tmp/automount-device-identity";
+    struct stat source, original, alias;
+    if (stat(device, &source) < 0 || !S_ISBLK(source.st_mode)
+        || stat("/partition", &original) < 0
+        || original.st_dev != source.st_rdev) {
+        fprintf(stderr, "FAIL: automatic partition mount uses a different device identity\n");
+        return 1;
+    }
+    if (mkdir(target, 0700) < 0) {
+        perror("create automatic partition alias");
+        return 1;
+    }
+    if (syscall(SYS_mount, device, target, "ext4", 0, NULL) < 0) {
+        perror("reuse automatically mounted partition");
+        rmdir(target);
+        return 1;
+    }
+    int failed = stat(target, &alias) < 0 || alias.st_dev != source.st_rdev;
+    char header[4];
+    int fd = open("/tmp/automount-device-identity/init", O_RDONLY);
+    if (fd < 0 || read(fd, header, sizeof(header)) != (ssize_t)sizeof(header)
+        || memcmp(header, "\177ELF", sizeof(header)) != 0)
+        failed = 1;
+    if (fd >= 0) close(fd);
+    if (syscall(SYS_umount2, target, 0) < 0 || rmdir(target) < 0)
+        failed = 1;
+    if (stat("/partition", &alias) < 0 || alias.st_dev != original.st_dev)
+        failed = 1;
+    if (failed) {
+        fprintf(stderr, "FAIL: automatic partition alias lost identity or payload\n");
+        return 1;
+    }
+    puts("AUTOMOUNT_DEVICE_IDENTITY_PASSED");
+    return 0;
+}
+
 /* The dedicated QEMU profile supplies a real readonly VirtIO block backend.
  * Other profiles still exercise the existing tmpfs transition below. */
 static int verify_physical_readonly_mount(void) {
@@ -427,6 +467,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && (strcmp(argv[1], "--readonly-root") == 0
                      || strcmp(argv[1], "--physical-readonly-root") == 0)) {
         int physically_readonly = strcmp(argv[1], "--physical-readonly-root") == 0;
+        if (verify_automounted_partition_identity() != 0) return 1;
         if (verify_readonly_promotion("/", "/remount-payload", physically_readonly) != 0) return 1;
         puts(physically_readonly ? "PHYSICAL_READONLY_ROOT_PASSED" : "READONLY_ROOT_PROMOTION_PASSED");
         fflush(stdout);

@@ -1185,13 +1185,6 @@ impl MappingOperation {
         }
     }
 
-    pub(crate) fn check_mprotect_flags(&self, flags: MappingFlags) -> StarryResult {
-        match &self.kind {
-            MappingOperationKind::File(file) => file.check_flags(flags),
-            _ => Ok(()),
-        }
-    }
-
     pub(crate) fn validate_discard_fragment(&self, range: VirtAddrRange) -> StarryResult {
         match &self.kind {
             MappingOperationKind::Linear(_) => Err(StarryError::InvalidInput),

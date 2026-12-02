@@ -485,8 +485,8 @@ pub(crate) fn host_fdt_bytes_from_ptr(ptr: *const u8) -> Option<&'static [u8]> {
 pub(crate) fn sanitize_bootargs(bootargs: &str) -> String {
     const FSCK_REPAIR_BOOTARG: &str = "fsck.repair=yes";
 
-    let rewritten = bootargs.replace(" ro ", " rw ");
-    let tokens = rewritten.split_whitespace().collect::<Vec<_>>();
+    // Linux resolves ro/rw in order; filesystem repair must not override that policy.
+    let tokens = bootargs.split_whitespace().collect::<Vec<_>>();
     let has_fsck_policy = tokens.iter().any(|token| {
         matches!(
             *token,
