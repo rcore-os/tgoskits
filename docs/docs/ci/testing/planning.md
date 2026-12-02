@@ -5,13 +5,13 @@ sidebar_label: "检查规划"
 
 # 检查规划
 
-`scripts/test/ci_impact.py` 回答“改动影响哪些能力”，`ci_suite.py` 回答“具体套件对应哪些运行入口”，`ci_plan.py` 再把这两类结果与检查清单组合成矩阵。影响分析只收缩需要单独执行的 PR 矩阵，push 和手动运行不按路径收缩矩阵。
+`scripts/test/ci_impact.py` 回答“改动影响哪些能力”，`ci_suite.py` 回答“具体套件对应哪些运行入口”，`ci_plan.py` 再把这两类结果与检查清单组合成矩阵。PR 和 topic push 都会分析变更范围，但只有需要单独执行的 PR 按路径收缩矩阵；push 和手动运行保留完整矩阵。topic push 使用分析结果为选中的检查采用增量命令。
 
 规划器测试验证能力规则和失败边界，不复制当前 manifest 中的 case 名称、数量或命令参数。新增 suite case 应只更新运行目录和对应 `[[check.suite]]` 注册；通用测试通过临时 manifest 和等价类路径验证发现、选择、去重及缺失注册时的失败。
 
 ## 1. 基线与输入
 
-工作流的 `Resolve incremental base revision` 产生 `since_ref`，它既用于 PR 影响分析，也传给支持增量检查的命令。二者使用同一输入，但不是同一个选择过程。
+工作流的 `Resolve incremental base revision` 产生 `since_ref`，它既用于变更影响分析，也传给支持增量检查的命令。二者使用同一输入，但不是同一个选择过程。
 
 ### 1.1 基线解析
 
@@ -20,18 +20,24 @@ sidebar_label: "检查规划"
 | 情况 | `since_ref` 来源 |
 | --- | --- |
 | PR | 事件中的 `pull_request.base.sha`，必要时尝试 fetch |
-| push 且 `before` 非空、非全零 | 事件中的 `before` SHA |
+| topic push 且能确定唯一匹配的开放 PR 基准 | 该 PR 的 `base.sha`，必要时尝试 fetch |
+| topic push 无可靠 PR 基准 | 取回本次 HEAD 和默认分支的完整祖先，计算两者的 merge base；无法取得时留空 |
+| 其他 push 且 `before` 非空、非全零 | 事件中的 `before` SHA |
 | 手动运行且指定有效的 `since_sha` 字符串 | 用户输入 |
 | 其他情况且存在父提交 | `HEAD~1` |
 | 无可用父提交 | 尝试取得 `origin/dev` 并计算 merge base，最后回退到 `HEAD` |
 
-这里的“有效”首先是排除空值和全零值，不意味着所有引用已经由每个下游命令验证。历史不完整或引用无法解析时，要检查实际日志中的后续回退或错误。
+topic push 指 `refs/heads/` 下除 `dev` 和 `main` 以外的分支 push。`ci_push_base.py` 复核分页记录中的仓库、分支、当前 head 和开放状态，只在这些记录确定同一个基准时返回 SHA；API 查询失败、没有匹配记录或基准有歧义时，工作流计算默认分支的分叉点。topic push 不使用 `before` 或 `HEAD~1`，避免漏掉更早提交但尚未验证的改动。分叉点仍不可用时，空 `since_ref` 让影响分析回退完整检查。
+
+其他事件中“有效”的 SHA 首先是排除空值和全零值，不意味着所有引用已经由每个下游命令验证。历史不完整或引用无法解析时，要检查实际日志中的后续回退或错误。
 
 ### 1.2 两种增量范围
 
-`changed_paths_since()` 使用 `git diff --name-only --no-renames -z "${since_ref}...HEAD"` 取得 PR 变更，按三点 diff 计算，而不是只看最后一个提交。
+`changed_paths_since()` 使用 `git diff --name-only --no-renames -z "${since_ref}...HEAD"` 取得 PR 或 topic 分支变更，按三点 diff 计算，而不是只看最后一个提交。
 
-push 和手动运行的 `_matches_impact()` 不缩小矩阵，但选中的 Clippy、sync-lint 等命令仍可带 `--since "$SINCE_REF"`。因此“运行完整矩阵”不等于“每一项命令都忽略增量参数”。`workspace.toml` 的 std 测试则在普通运行使用 `cargo xtask test`，在非全量 PR 选择中通过 `pull_request_command` 使用 `--since`。
+`PlanContext.uses_change_verification` 对 PR 和 topic push 生效。影响分析不是全量回退时，`_incremental_command_override()` 使用检查声明的整个 `pull_request_command` 替换 `command`，准备步骤与后置验证都保留。例如 `workspace.toml` 的 std 测试会使用带 `--since "$SINCE_REF"` 的完整命令；真正全量影响、主线或 tag push、缺少 ref 的 push 和手动运行继续使用原 `command`。
+
+矩阵选择仍由 `_matches_impact()` 单独控制：push 和手动运行不按路径缩小矩阵。因此 topic push 的 summary 即使显示只影响 Starry，也会保留其他 OS 的检查行；被选中的命令是否使用增量参数要按上一段判断。读取日志时应同时核对影响范围、所选矩阵和最终命令，不能把三者当成同一个结果。
 
 ## 2. 软件包影响
 
