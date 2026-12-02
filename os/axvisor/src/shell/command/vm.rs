@@ -148,7 +148,8 @@ fn vm_help(_cmd: &ParsedCommand) {
     println!("  suspend   Suspend (pause) a running virtual machine");
     println!("  resume    Resume a suspended virtual machine");
     println!("  reset     Reset and restart a virtual machine");
-    println!("  delete    Delete a virtual machine");
+    println!("  delete    Delete virtual machines in order, stopping on the first failure");
+    println!("  start, stop and delete accept ID ranges such as 1-3 or 3-1.");
     println!();
     println!("Information commands:");
     println!("  list      Show table of all VMs");
@@ -206,6 +207,41 @@ fn vm_create(cmd: &ParsedCommand) {
     }
 }
 
+fn parse_vm_ids(args: &[String]) -> anyhow::Result<Vec<usize>> {
+    // Bound the work a short shell input can request through range expansion.
+    const MAX_BATCH_IDS: usize = 1024;
+    let mut ids = Vec::new();
+
+    for arg in args {
+        let Some((from, to)) = arg.split_once('-') else {
+            ids.push(
+                arg.parse()
+                    .with_context(|| format!("Invalid VM ID: {arg}"))?,
+            );
+            continue;
+        };
+
+        let (Ok(from), Ok(to)) = (from.parse::<usize>(), to.parse::<usize>()) else {
+            anyhow::bail!("Invalid VM ID range: {arg}");
+        };
+        let remaining = MAX_BATCH_IDS.saturating_sub(ids.len());
+        anyhow::ensure!(
+            from.abs_diff(to) < remaining,
+            "Too many VM IDs (maximum {MAX_BATCH_IDS})"
+        );
+        if from <= to {
+            ids.extend(from..=to);
+        } else {
+            ids.extend((to..=from).rev());
+        }
+    }
+    anyhow::ensure!(
+        ids.len() <= MAX_BATCH_IDS,
+        "Too many VM IDs (maximum {MAX_BATCH_IDS})"
+    );
+    Ok(ids)
+}
+
 fn vm_start(cmd: &ParsedCommand) {
     let args = &cmd.positional_args;
     let detach = cmd.flags.contains("detach");
@@ -215,13 +251,20 @@ fn vm_start(cmd: &ParsedCommand) {
         println!("Error: --detach and --console cannot be used together");
         return;
     }
-    if attach_console && args.len() != 1 {
+    let vm_ids = match parse_vm_ids(args) {
+        Ok(ids) => ids,
+        Err(err) => {
+            println!("Error: {err}");
+            return;
+        }
+    };
+    if attach_console && vm_ids.len() != 1 {
         println!("Error: --console requires exactly one VM_ID");
         println!("Usage: vm start --console <VM_ID>");
         return;
     }
 
-    if args.is_empty() {
+    if vm_ids.is_empty() {
         // Start every VM that is already registered; an empty registry stays empty.
         info!("VMM starting, booting all registered VMs...");
         let mut started_count = 0;
@@ -249,16 +292,8 @@ fn vm_start(cmd: &ParsedCommand) {
         }
         println!("Started {} VM(s)", started_count);
     } else {
-        // Start specified VMs
-        for vm_name in args {
-            // Try to parse as VM ID or lookup VM name
-            if let Ok(vm_id) = vm_name.parse::<usize>() {
-                start_vm_by_id(vm_id, attach_console);
-            } else {
-                println!("Error: VM name lookup not implemented. Use VM ID instead.");
-                println!("Available VMs:");
-                vm_list_simple();
-            }
+        for vm_id in vm_ids {
+            start_vm_by_id(vm_id, attach_console);
         }
     }
 
@@ -355,16 +390,19 @@ fn vm_stop(cmd: &ParsedCommand) {
 
     if args.is_empty() {
         println!("Error: No VM specified");
-        println!("Usage: vm stop [OPTIONS] <VM_ID>");
+        println!("Usage: vm stop [OPTIONS] <VM_ID|FROM-TO>...");
         return;
     }
 
-    for vm_name in args {
-        if let Ok(vm_id) = vm_name.parse::<usize>() {
-            stop_vm_by_id(vm_id, force);
-        } else {
-            println!("Error: Invalid VM ID: {}", vm_name);
+    let vm_ids = match parse_vm_ids(args) {
+        Ok(ids) => ids,
+        Err(err) => {
+            println!("Error: {err}");
+            return;
         }
+    };
+    for vm_id in vm_ids {
+        stop_vm_by_id(vm_id, force);
     }
 }
 
@@ -546,76 +584,70 @@ fn vm_delete(cmd: &ParsedCommand) {
 
     if args.is_empty() {
         println!("Error: No VM specified");
-        println!("Usage: vm delete [OPTIONS] <VM_ID>");
+        println!("Usage: vm delete [OPTIONS] <VM_ID|FROM-TO>...");
         return;
     }
 
-    let vm_name = &args[0];
-
-    if let Ok(vm_id) = vm_name.parse::<usize>() {
-        // Check if VM exists and get its status first
-        let Some(status) = crate::manager::manager()
-            .get(vm_id)
-            .map(|vm| vm.snapshot().state)
-        else {
-            println!("✗ VM[{}] not found", vm_id);
+    let vm_ids = match parse_vm_ids(args) {
+        Ok(ids) => ids,
+        Err(err) => {
+            println!("Error: {err}");
             return;
-        };
-
-        // Check if VM is running
-        match status {
-            VmStatus::Running => {
-                if !force {
-                    println!("✗ VM[{}] is currently running", vm_id);
-                    println!(
-                        "  Use 'vm stop {}' first, or use '--force' to force delete",
-                        vm_id
-                    );
-                    return;
-                }
-                println!("⚠ Force deleting running VM[{}]...", vm_id);
-            }
-            VmStatus::Stopping => {
-                if !force {
-                    println!("⚠ VM[{}] is currently stopping", vm_id);
-                    println!("  Wait for it to stop completely, or use '--force' to force delete");
-                    return;
-                }
-                println!("⚠ Force deleting stopping VM[{}]...", vm_id);
-            }
-            VmStatus::Stopped => {
-                println!("Deleting stopped VM[{}]...", vm_id);
-            }
-            _ => {
-                println!("⚠ VM[{}] is in {:?} state", vm_id, status);
-                if !force {
-                    println!("Use --force to force delete");
-                    return;
-                }
-            }
         }
-
-        delete_vm_by_id(vm_id, keep_data);
-    } else {
-        println!("Error: Invalid VM ID: {}", vm_name);
+    };
+    for (deleted, &vm_id) in vm_ids.iter().enumerate() {
+        if let Err(err) = delete_vm_by_id(vm_id, force, keep_data) {
+            println!("✗ {err:#}");
+            if vm_ids.len() > 1 {
+                println!("Batch delete stopped at VM[{vm_id}] after deleting {deleted} VM(s)");
+            }
+            return;
+        }
     }
 }
 
-fn delete_vm_by_id(vm_id: usize, keep_data: bool) {
-    match crate::manager::manager().destroy_vm(vm_id) {
-        Ok(()) => {
-            println!("✓ VM[{}] removed from VM list", vm_id);
+fn delete_vm_by_id(vm_id: usize, force: bool, keep_data: bool) -> anyhow::Result<()> {
+    let manager = crate::manager::manager();
+    let status = manager
+        .get(vm_id)
+        .map(|vm| vm.snapshot().state)
+        .with_context(|| format!("VM[{vm_id}] not found"))?;
 
-            if keep_data {
-                println!("✓ VM[{}] deleted (configuration and data preserved)", vm_id);
-            } else {
-                println!("✓ VM[{}] deleted completely", vm_id);
-            }
+    match status {
+        VmStatus::Running => {
+            anyhow::ensure!(
+                force,
+                "VM[{vm_id}] is currently running\n  Use 'vm stop {vm_id}' first, or use '--force' to force delete"
+            );
+            println!("⚠ Force deleting running VM[{vm_id}]...");
         }
-        Err(err) => {
-            println!("✗ Failed to remove VM[{vm_id}] from list: {err:#}");
+        VmStatus::Stopping => {
+            anyhow::ensure!(
+                force,
+                "VM[{vm_id}] is currently stopping\n  Wait for it to stop completely, or use '--force' to force delete"
+            );
+            println!("⚠ Force deleting stopping VM[{vm_id}]...");
+        }
+        VmStatus::Stopped => println!("Deleting stopped VM[{vm_id}]..."),
+        _ => {
+            anyhow::ensure!(
+                force,
+                "VM[{vm_id}] is in {status:?} state\n  Use --force to force delete"
+            );
+            println!("⚠ VM[{vm_id}] is in {status:?} state");
         }
     }
+
+    manager
+        .destroy_vm(vm_id)
+        .with_context(|| format!("Failed to remove VM[{vm_id}] from list"))?;
+    println!("✓ VM[{vm_id}] removed from VM list");
+    if keep_data {
+        println!("✓ VM[{vm_id}] deleted (configuration and data preserved)");
+    } else {
+        println!("✓ VM[{vm_id}] deleted completely");
+    }
+    Ok(())
 }
 
 fn vm_console(cmd: &ParsedCommand) {
@@ -638,23 +670,6 @@ fn vm_console(cmd: &ParsedCommand) {
             println!("✓ Replayed buffered VM[{vm_id}] console output");
         }
         Err(error) => println!("✗ Failed to attach VM[{vm_id}] console: {error:#}"),
-    }
-}
-
-fn vm_list_simple() {
-    let vms = crate::manager::manager().list();
-    println!("ID    NAME           STATE      VCPU   MEMORY");
-    println!("----  -----------    -------    ----   ------");
-    for vm in vms {
-        let snapshot = vm.snapshot();
-        println!(
-            "{:<4}  {:<11}    {:<7}    {:<4}   {}",
-            snapshot.vm_id,
-            snapshot.name,
-            snapshot.state.as_str(),
-            snapshot.cpu.vcpu_num,
-            format_memory_size(snapshot.memory.total_bytes)
-        );
     }
 }
 
@@ -1107,7 +1122,7 @@ pub fn build_vm_cmd(tree: &mut BTreeMap<String, CommandNode>) {
 
     let start_cmd = CommandNode::new("Start a virtual machine")
         .with_handler(vm_start)
-        .with_usage("vm start [OPTIONS] [VM_ID...]")
+        .with_usage("vm start [OPTIONS] [VM_ID|FROM-TO]...")
         .with_flag(
             FlagDef::new("detach", "Start in background")
                 .with_short('d')
@@ -1121,7 +1136,7 @@ pub fn build_vm_cmd(tree: &mut BTreeMap<String, CommandNode>) {
 
     let stop_cmd = CommandNode::new("Stop a virtual machine")
         .with_handler(vm_stop)
-        .with_usage("vm stop [OPTIONS] <VM_ID>...")
+        .with_usage("vm stop [OPTIONS] <VM_ID|FROM-TO>...")
         .with_flag(
             FlagDef::new("force", "Force stop")
                 .with_short('f')
@@ -1149,11 +1164,11 @@ pub fn build_vm_cmd(tree: &mut BTreeMap<String, CommandNode>) {
         .with_handler(vm_resume)
         .with_usage("vm resume <VM_ID>...");
 
-    let delete_cmd = CommandNode::new("Delete a virtual machine")
+    let delete_cmd = CommandNode::new("Delete in ID order and stop on the first failure")
         .with_handler(vm_delete)
-        .with_usage("vm delete [OPTIONS] <VM_ID>")
+        .with_usage("vm delete [OPTIONS] <VM_ID|FROM-TO>...")
         .with_flag(
-            FlagDef::new("force", "Skip confirmation")
+            FlagDef::new("force", "Allow deletion of a VM that has not stopped")
                 .with_short('f')
                 .with_long("force"),
         )
