@@ -450,13 +450,34 @@ pub(crate) unsafe fn create_framebuffer(
         return err_ptr::<DrmFramebuffer>(ret);
     }
 
-    // Same-device PRIME imports returned by kdrm-core's cache already have
-    // this driver's GPU resource and bypass import_sg_table. Only foreign
-    // DMA-BUF objects need a framebuffer-scoped 2D VirtGPU resource.
+    // The GEM allocation and each framebuffer are separate views. A dumb
+    // buffer can back both XRGB and ARGB framebuffers without changing the
+    // original resource used by another live framebuffer. Foreign PRIME
+    // imports also need a framebuffer-scoped 2D resource.
     // SAFETY: `base` is initialized and `obj[0]` holds the primary plane GEM object.
     let obj = unsafe { (*base).obj[0] };
-    if is_imported(obj) {
-        let resource = match create_imported_scanout_resource(base, pixel_format) {
+    let needs_resource = if is_imported(obj) {
+        true
+    } else {
+        // SAFETY: successful ax_gem_fb_init pins this driver's GEM object.
+        let Some(private) = (unsafe { private_from_object(obj) }) else {
+            // SAFETY: this initialized framebuffer owns all GEM references.
+            unsafe { drm_framebuffer_put(base) };
+            return err_ptr::<DrmFramebuffer>(NEG_EINVAL);
+        };
+        let state = private.state.lock();
+        // SAFETY: base is fully initialized above and retained in this call.
+        let fb = unsafe { &*base };
+        state.resource.is_some()
+            && state.resource_3d.is_none()
+            && !state.is_blob
+            && (state.width != fb.width
+                || state.height != fb.height
+                || state.stride != fb.pitches[0]
+                || state.format != Some(pixel_format))
+    };
+    if needs_resource {
+        let resource = match create_framebuffer_scanout_resource(base, pixel_format) {
             Ok(resource) => resource,
             Err(error) => {
                 // SAFETY: Release framebuffer references on error.
@@ -566,7 +587,7 @@ unsafe fn ax_gem_fb_init(
     ret
 }
 
-fn create_imported_scanout_resource(
+fn create_framebuffer_scanout_resource(
     framebuffer: *mut DrmFramebuffer,
     pixel_format: PixelFormat,
 ) -> Result<BufferHandle, i32> {

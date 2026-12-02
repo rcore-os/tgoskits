@@ -1330,18 +1330,28 @@ fn try_flock_once(
     (outcome, mutated)
 }
 
-/// Release the flock(2) entry held by `file` on `key`. Called from the
-/// close/fd-release path when the last file descriptor referring to this
-/// open file description is dropping its reference — at that point the OFD
-/// is gone, so any flock it held must be released and waiters woken.
-/// POSIX fcntl locks are handled by [`release_inode_posix_locks`] (pid-scoped,
-/// not OFD-scoped).
-pub fn release_flock_lock(key: InodeKey, file: &Arc<dyn FileLike>) {
+/// Performs close-time flock cleanup, consulting descriptor tables only if
+/// this open file description currently owns a flock record.
+///
+/// The caller supplies the descriptor-liveness query. No lock-index or
+/// per-inode state lock is held while it runs; its fd-table reads would
+/// otherwise invert the close/lock acquisition order.
+pub fn release_flock_lock_on_close(
+    key: InodeKey,
+    file: &Arc<dyn FileLike>,
+    is_still_open: impl FnOnce() -> bool,
+) {
     let addr = ofd_addr(file);
+    let Some(state) = existing_flock_state(key) else {
+        return;
+    };
+    // The pin keeps this inode's state alive across the external lookup,
+    // but its read guard must be gone before acquiring any descriptor table.
+    let owns_flock = state.read().iter().any(|entry| entry.addr == addr);
+    if !owns_flock || is_still_open() {
+        return;
+    }
     let mutated = {
-        let Some(state) = existing_flock_state(key) else {
-            return;
-        };
         let mut entries = state.write();
         let before = entries.len();
         entries.retain(|e| e.addr != addr);
