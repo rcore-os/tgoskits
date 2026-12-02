@@ -185,7 +185,9 @@ cargo xtask axvisor test qemu --list --arch <arch>
 cargo xtask axvisor test qemu --arch loongarch64 --test-case qemu/loongarch64/smoke
 ```
 
-`ktest qemu --arch <arch>` 按 `[package.metadata.docs.rs].targets` 中匹配的裸机目标筛选 Cargo 元数据执行计划。没有文档目标的软件包有意只在 x86_64 执行，`[package.metadata.axtest] runtime = "board"` 从 QEMU 排除。同一体系结构中选中的 ArceOS 内核测试软件包可放在一次串行 `ktest` 调用中；它不能替代受影响的 ArceOS Rust 与 C 测试套件用例。
+`ktest qemu --arch <arch>` 的目标声明由 [discovery.rs](../../../scripts/axbuild/src/test/ktest/discovery.rs) 中的 `axtest_metadata()` 解析：优先使用 `[package.metadata.axtest].target_triples`，仅缺省时回退到 `[package.metadata.docs.rs].targets`。两者都缺省时默认 x86_64；有待执行测试的软件包，其已声明集合由 [plan.rs](../../../scripts/axbuild/src/test/ktest/plan.rs) 中的 `supported_targets()` 筛选、排序和去重，空集合或过滤后没有受支持裸机目标会报错，不回退到默认架构。
+
+`[package.metadata.axtest] runtime = "board"` 的软件包不加入隐式 QEMU 计划，显式选中该软件包时会要求使用 `ktest board`。`[package.metadata.axtest.targets.<test>].board_only` 按 Cargo 测试名标记仅板卡目标，不是架构支持列表；默认 QEMU 不选中它，显式选中该测试时会给出同样提示。同一体系结构中选中的 ArceOS 内核测试软件包可放在一次串行 `ktest` 调用中；它不能替代受影响的 ArceOS Rust 与 C 测试套件用例。
 
 LoongArch Axvisor 虚拟化扩展验证使用仓库容器，并在容器内构建 `xtask`：
 
