@@ -388,6 +388,7 @@ impl Mountpoint {
             crate::DirectoryCacheOwnership::Vfs => Some(filesystem_state.retain_cache(&root)),
             crate::DirectoryCacheOwnership::BackendLease => None,
         };
+        let device = filesystem_state.device(device);
         Arc::new(Self {
             root,
             location: RawSpinLock::new(location_in_parent),
@@ -427,8 +428,8 @@ impl Mountpoint {
         )
     }
 
-    /// Creates a mountpoint with an explicitly selected filesystem device
-    /// number. The mount identifier remains independently allocated.
+    /// Selects a filesystem device number on the instance's first publication.
+    /// Later mounts retain that identity; mount identifiers remain independent.
     fn new_with_device_source(
         fs: &Filesystem,
         location_in_parent: Option<Location>,
@@ -1297,8 +1298,8 @@ impl Location {
         self.mount_with_device_options(fs, fs.mount_state.anonymous_device, source, options)
     }
 
-    /// Mounts a filesystem with an explicitly selected device number and
-    /// source name. Bind mounts keep the source mount's device number.
+    /// Mounts a filesystem, proposing its device number on first publication.
+    /// An already published instance and bind mounts keep their existing number.
     pub fn mount_with_device_source(
         &self,
         fs: &Filesystem,
@@ -1468,7 +1469,10 @@ pub(crate) mod tests {
     enum MockNode {
         Plain,
         Leased,
+        Metadata,
     }
+    struct MetadataMockFs;
+    static METADATA_MOCK_FS: MetadataMockFs = MetadataMockFs;
     struct LeasedMockFs;
     #[derive(Debug)]
     struct MockBackendLease;
@@ -1507,6 +1511,19 @@ pub(crate) mod tests {
         }
         fn root_dir(&self) -> DirEntry {
             let node: Arc<dyn DirNodeOps> = Arc::new(MockNode::Plain);
+            DirEntry::new_dir(|_| DirNode::new(node), Reference::root())
+        }
+        fn stat(&self) -> VfsResult<StatFs> {
+            Err(VfsError::InvalidInput)
+        }
+    }
+
+    impl FilesystemOps for MetadataMockFs {
+        fn name(&self) -> &str {
+            "metadata-mock"
+        }
+        fn root_dir(&self) -> DirEntry {
+            let node: Arc<dyn DirNodeOps> = Arc::new(MockNode::Metadata);
             DirEntry::new_dir(|_| DirNode::new(node), Reference::root())
         }
         fn stat(&self) -> VfsResult<StatFs> {
@@ -1579,7 +1596,10 @@ pub(crate) mod tests {
             0
         }
         fn metadata(&self) -> VfsResult<Metadata> {
-            Err(VfsError::InvalidInput)
+            match self {
+                Self::Metadata => Ok(mock_metadata(0, NodeType::Directory, 0)),
+                Self::Plain | Self::Leased => Err(VfsError::InvalidInput),
+            }
         }
         fn update_metadata(&self, _update: MetadataUpdate) -> VfsResult<()> {
             Err(VfsError::InvalidInput)
@@ -1588,6 +1608,7 @@ pub(crate) mod tests {
             match self {
                 Self::Plain => &MOCK_FS,
                 Self::Leased => &LEASED_MOCK_FS,
+                Self::Metadata => &METADATA_MOCK_FS,
             }
         }
         fn sync(&self, _data_only: bool) -> VfsResult<()> {
@@ -1850,6 +1871,34 @@ pub(crate) mod tests {
             "/complete-target"
         );
         assert_eq!(symlink_create_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn filesystem_mounts_share_device_identity_independently_of_mount_ids() {
+        let domain = VfsDomain::new();
+        let device = DeviceId::new(7, 15);
+        let filesystem = Filesystem::new(&domain, Arc::new(MetadataMockFs))
+            .with_device(device)
+            .unwrap();
+        let first = Mountpoint::new_root(&filesystem);
+        assert_eq!(first.root_location().metadata().unwrap().device, device.0);
+        assert!(filesystem.clone().with_device(device).is_ok());
+        assert!(matches!(
+            filesystem.clone().with_device(DeviceId::new(7, 16)),
+            Err(VfsError::ResourceBusy),
+        ));
+        let second = Mountpoint::new_root(&filesystem.clone());
+        assert_eq!(
+            first.root_location().metadata().unwrap().device,
+            second.root_location().metadata().unwrap().device,
+            "mounts of one filesystem must report the same device"
+        );
+        assert_ne!(first.mount_id(), second.mount_id());
+        let independent = Mountpoint::new_root(&Filesystem::new(&domain, Arc::new(MetadataMockFs)));
+        assert_ne!(
+            first.root_location().metadata().unwrap().device,
+            independent.root_location().metadata().unwrap().device
+        );
     }
 
     #[test]
