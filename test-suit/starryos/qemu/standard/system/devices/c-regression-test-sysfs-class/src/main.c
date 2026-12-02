@@ -37,6 +37,44 @@ static int read_file(const char *path, char *buf, size_t cap)
     return 0;
 }
 
+static int raw_metadata_at(int dirfd, const char *path, int flags,
+                           struct stat *metadata)
+{
+#ifdef SYS_newfstatat
+    return syscall(SYS_newfstatat, dirfd, path, metadata, flags);
+#else
+    /* Newer ABIs expose statx instead of the legacy stat syscalls. */
+    struct statx extended = {0};
+    unsigned int required = STATX_TYPE | STATX_MODE | STATX_UID | STATX_GID |
+                            STATX_INO | STATX_SIZE;
+    if (syscall(SYS_statx, dirfd, path, flags, required, &extended) < 0)
+        return -1;
+    if ((extended.stx_mask & required) != required) {
+        errno = EPROTO;
+        return -1;
+    }
+    /* Normalize the fields inspected by this test, including device identity. */
+    memset(metadata, 0, sizeof(*metadata));
+    metadata->st_dev = makedev(extended.stx_dev_major, extended.stx_dev_minor);
+    metadata->st_rdev = makedev(extended.stx_rdev_major, extended.stx_rdev_minor);
+    metadata->st_ino = extended.stx_ino;
+    metadata->st_mode = extended.stx_mode;
+    metadata->st_uid = extended.stx_uid;
+    metadata->st_gid = extended.stx_gid;
+    metadata->st_size = extended.stx_size;
+    return 0;
+#endif
+}
+
+static int raw_metadata_fd(int fd, struct stat *metadata)
+{
+#ifdef SYS_fstat
+    return syscall(SYS_fstat, fd, metadata);
+#else
+    return raw_metadata_at(fd, "", AT_EMPTY_PATH, metadata);
+#endif
+}
+
 static int net_attribute(const char *name, const char *attribute,
                          char *text, size_t capacity)
 {
@@ -46,7 +84,7 @@ static int net_attribute(const char *name, const char *attribute,
     if (fd < 0) return -1;
     if (strcmp(attribute, "uevent")) {
         struct stat metadata;
-        int have_metadata = syscall(SYS_fstat, fd, &metadata) == 0;
+        int have_metadata = raw_metadata_fd(fd, &metadata) == 0;
         CHECK(have_metadata, "fstat the opened network attribute");
         if (have_metadata) {
             mode_t expected_mode = !strcmp(attribute, "mtu") ||
@@ -103,8 +141,8 @@ static void check_net_tree(void)
         char path[PATH_MAX], resolved[PATH_MAX], text[1024] = {0}, expected[256];
         struct stat link, direct, through_class;
         snprintf(path, sizeof(path), "/sys/class/net/%s", entry->if_name);
-        CHECK(syscall(SYS_newfstatat, AT_FDCWD, path, &link,
-                      AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(link.st_mode),
+        CHECK(raw_metadata_at(AT_FDCWD, path, AT_SYMLINK_NOFOLLOW, &link) == 0 &&
+              S_ISLNK(link.st_mode),
               "network class entry is a symbolic link");
         int have_path = realpath(path, resolved) != NULL;
         CHECK(have_path && !strncmp(resolved, "/sys/devices/", 13),
