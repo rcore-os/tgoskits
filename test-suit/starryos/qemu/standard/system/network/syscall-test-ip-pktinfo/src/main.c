@@ -4,6 +4,7 @@
 #include <arpa/inet.h>
 #include <net/if.h>
 #include <poll.h>
+#include <limits.h>
 #include <sys/syscall.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -37,8 +38,10 @@
     } \
 } while (0)
 
+enum control_mode { CONTROL_FULL, CONTROL_TRUNCATED, CONTROL_DISABLED };
+
 static int read_packet(int fd, int flags, char expected, const char *destination,
-                       unsigned int ifindex, int short_control)
+                       unsigned int ifindex, enum control_mode mode)
 {
     struct pollfd ready = { .fd = fd, .events = POLLIN };
     union { struct cmsghdr align; unsigned char bytes[CMSG_SPACE(sizeof(struct in_pktinfo))]; } control;
@@ -49,14 +52,17 @@ static int read_packet(int fd, int flags, char expected, const char *destination
         .msg_name = &peer, .msg_namelen = sizeof(peer),
         .msg_iov = &iov, .msg_iovlen = 1,
         .msg_control = control.bytes,
-        .msg_controllen = short_control ? CMSG_LEN(0) : sizeof(control.bytes),
+        .msg_controllen = mode == CONTROL_TRUNCATED ? CMSG_LEN(0) : sizeof(control.bytes),
     };
     int result = -1;
     memset(&control, 0, sizeof(control));
     REQUIRE(poll(&ready, 1, 3000) == 1 && (ready.revents & POLLIN));
-    REQUIRE(syscall(SYS_recvmsg, fd, &message, flags) == 1);
-    REQUIRE(payload == expected && peer.sin_family == AF_INET);
-    if (short_control) {
+    REQUIRE(syscall(SYS_recvmsg, fd, &message, flags) == (expected == 0 ? 0 : 1));
+    REQUIRE(payload == expected && peer.sin_family == AF_INET
+            && peer.sin_addr.s_addr == htonl(INADDR_LOOPBACK));
+    if (mode == CONTROL_DISABLED) {
+        REQUIRE(message.msg_controllen == 0 && !(message.msg_flags & MSG_CTRUNC));
+    } else if (mode == CONTROL_TRUNCATED) {
         REQUIRE(message.msg_flags & MSG_CTRUNC);
     } else {
         struct cmsghdr *header = CMSG_FIRSTHDR(&message);
@@ -69,9 +75,9 @@ static int read_packet(int fd, int flags, char expected, const char *destination
         memcpy(&info, CMSG_DATA(header), sizeof(info));
         REQUIRE(inet_pton(AF_INET, destination, &wanted) == 1);
         REQUIRE(info.ipi_ifindex == (int)ifindex
-                && info.ipi_spec_dst.s_addr == wanted.s_addr
+                && info.ipi_spec_dst.s_addr == (ifindex == 0 ? htonl(INADDR_ANY) : wanted.s_addr)
                 && info.ipi_addr.s_addr == wanted.s_addr);
-        REQUIRE(CMSG_NXTHDR(&message, header) == NULL);
+        REQUIRE(message.msg_controllen == CMSG_SPACE(sizeof(info)));
     }
     result = 0;
 out:
@@ -90,6 +96,17 @@ static int ipv4_packet_info_contract(void)
     receiver = syscall(SYS_socket, AF_INET, SOCK_DGRAM, 0);
     sender = syscall(SYS_socket, AF_INET, SOCK_DGRAM, 0);
     REQUIRE(receiver >= 0 && sender >= 0);
+    unsigned char tiny = 1;
+    REQUIRE(syscall(SYS_setsockopt, receiver, IPPROTO_IP, IP_PKTINFO, &tiny, 1) == 0);
+    unsigned char small[4] = { 0xa5, 0xa5, 0xa5, 0xa5 };
+    length = 3;
+    REQUIRE(syscall(SYS_getsockopt, receiver, IPPROTO_IP, IP_PKTINFO, small, &length) == 0
+            && length == 1 && small[0] == 1 && small[1] == 0xa5);
+    REQUIRE(syscall(SYS_setsockopt, receiver, IPPROTO_IP, IP_PKTINFO, NULL, 0) == 0);
+    length = sizeof(value);
+    REQUIRE(syscall(SYS_getsockopt, receiver, IPPROTO_IP, IP_PKTINFO, &value, &length) == 0 && value == 0);
+    int wide[2] = { 1, 0 };
+    REQUIRE(syscall(SYS_setsockopt, receiver, IPPROTO_IP, IP_PKTINFO, wide, sizeof(wide)) == 0);
     REQUIRE(syscall(SYS_setsockopt, receiver, IPPROTO_IP, IP_PKTINFO, &one, sizeof(one)) == 0);
     length = sizeof(value);
     REQUIRE(syscall(SYS_getsockopt, sender, IPPROTO_IP, IP_PKTINFO, &value, &length) == 0 && value == 0);
@@ -105,9 +122,25 @@ static int ipv4_packet_info_contract(void)
     REQUIRE(syscall(SYS_sendto, sender, "A", 1, 0, &destination, sizeof(destination)) == 1);
     REQUIRE(inet_pton(AF_INET, "127.0.0.53", &destination.sin_addr) == 1);
     REQUIRE(syscall(SYS_sendto, sender, "B", 1, 0, &destination, sizeof(destination)) == 1);
-    REQUIRE(read_packet(receiver, MSG_PEEK, 'A', "127.0.0.1", lo, 0) == 0);
-    REQUIRE(read_packet(receiver, 0, 'A', "127.0.0.1", lo, 1) == 0);
-    REQUIRE(read_packet(receiver, 0, 'B', "127.0.0.53", lo, 0) == 0);
+    REQUIRE(read_packet(receiver, MSG_PEEK, 'A', "127.0.0.1", lo, CONTROL_FULL) == 0);
+    REQUIRE(read_packet(receiver, 0, 'A', "127.0.0.1", lo, CONTROL_TRUNCATED) == 0);
+    REQUIRE(read_packet(receiver, 0, 'B', "127.0.0.53", lo, CONTROL_FULL) == 0);
+
+    /* poll acknowledges actual arrival before changing the option. Linux
+     * prepares ifindex/spec_dst at enqueue, then gates cmsg delivery at recv.
+     */
+    value = 0;
+    REQUIRE(syscall(SYS_setsockopt, receiver, IPPROTO_IP, IP_PKTINFO, &value, sizeof(value)) == 0);
+    REQUIRE(syscall(SYS_sendto, sender, "C", 1, 0, &destination, sizeof(destination)) == 1);
+    REQUIRE(read_packet(receiver, 0, 'C', "127.0.0.53", 0, CONTROL_DISABLED) == 0);
+    REQUIRE(syscall(SYS_sendto, sender, "L", 1, 0, &destination, sizeof(destination)) == 1);
+    struct pollfd arrived = { .fd = receiver, .events = POLLIN };
+    REQUIRE(poll(&arrived, 1, 3000) == 1 && (arrived.revents & POLLIN));
+    REQUIRE(syscall(SYS_setsockopt, receiver, IPPROTO_IP, IP_PKTINFO, &one, sizeof(one)) == 0);
+    REQUIRE(read_packet(receiver, 0, 'L', "127.0.0.53", 0, CONTROL_FULL) == 0);
+    REQUIRE(syscall(SYS_sendto, sender, NULL, 0, 0, &destination, sizeof(destination)) == 0);
+    REQUIRE(read_packet(receiver, MSG_PEEK, 0, "127.0.0.53", lo, CONTROL_FULL) == 0);
+    REQUIRE(read_packet(receiver, 0, 0, "127.0.0.53", lo, CONTROL_FULL) == 0);
 
     union { struct cmsghdr align; unsigned char bytes[CMSG_SPACE(sizeof(struct in_pktinfo))]; } control;
     char reply = 'R';
@@ -135,10 +168,52 @@ static int ipv4_packet_info_contract(void)
     REQUIRE(syscall(SYS_getsockname, receiver, &destination, &length) == 0
             && destination.sin_addr.s_addr == htonl(INADDR_ANY));
 
+    /* Explicit interface and source affect this message only. */
+    info.ipi_ifindex = (int)lo;
+    memcpy(CMSG_DATA(header), &info, sizeof(info));
+    REQUIRE(syscall(SYS_sendmsg, receiver, &message, 0) == 1);
+    REQUIRE(poll(&ready, 1, 3000) == 1 && (ready.revents & POLLIN));
+    length = sizeof(from);
+    REQUIRE(syscall(SYS_recvfrom, sender, &reply, 1, 0, &from, &length) == 1
+            && from.sin_addr.s_addr == info.ipi_spec_dst.s_addr);
+    REQUIRE(syscall(SYS_sendto, receiver, "D", 1, 0, &client, sizeof(client)) == 1);
+    REQUIRE(poll(&ready, 1, 3000) == 1 && (ready.revents & POLLIN));
+    length = sizeof(from);
+    REQUIRE(syscall(SYS_recvfrom, sender, &reply, 1, 0, &from, &length) == 1
+            && reply == 'D' && from.sin_addr.s_addr == htonl(INADDR_LOOPBACK));
+
+    info.ipi_ifindex = INT_MAX;
+    REQUIRE(inet_pton(AF_INET, "198.51.100.77", &info.ipi_spec_dst) == 1);
+    memcpy(CMSG_DATA(header), &info, sizeof(info));
+    errno = 0;
+    REQUIRE(syscall(SYS_sendmsg, receiver, &message, 0) == -1 && errno == ENETUNREACH);
+    info.ipi_spec_dst.s_addr = htonl(INADDR_ANY);
+    memcpy(CMSG_DATA(header), &info, sizeof(info));
+    errno = 0;
+    REQUIRE(syscall(SYS_sendmsg, receiver, &message, 0) == -1 && errno == ENODEV);
+    header->cmsg_len = CMSG_LEN(sizeof(info) - 1);
+    errno = 0;
+    REQUIRE(syscall(SYS_sendmsg, receiver, &message, 0) == -1 && errno == EINVAL);
+    errno = 0;
+    REQUIRE(syscall(SYS_recvfrom, sender, &reply, 1, MSG_DONTWAIT, NULL, NULL) == -1
+            && (errno == EAGAIN || errno == EWOULDBLOCK));
+
     value = 0;
     REQUIRE(syscall(SYS_setsockopt, receiver, IPPROTO_IP, IP_PKTINFO, &value, sizeof(value)) == 0);
     value = -1; length = sizeof(value);
     REQUIRE(syscall(SYS_getsockopt, receiver, IPPROTO_IP, IP_PKTINFO, &value, &length) == 0 && value == 0);
+    int local = syscall(SYS_socket, AF_UNIX, SOCK_DGRAM, 0);
+    REQUIRE(local >= 0);
+    errno = 0;
+    int set_local = syscall(SYS_setsockopt, local, IPPROTO_IP, IP_PKTINFO, &one, sizeof(one));
+    int set_error = errno;
+    value = -1; length = sizeof(value); errno = 0;
+    int get_local = syscall(SYS_getsockopt, local, IPPROTO_IP, IP_PKTINFO, &value, &length);
+    int get_error = errno;
+    close(local);
+    REQUIRE(set_local == -1 && set_error == ENOPROTOOPT);
+    REQUIRE(get_local == -1 && get_error == EOPNOTSUPP);
+
     result = 0;
 out:
     if (receiver >= 0) close(receiver);
