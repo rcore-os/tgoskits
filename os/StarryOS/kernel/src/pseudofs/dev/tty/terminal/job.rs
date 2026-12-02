@@ -49,10 +49,21 @@ impl JobControl {
     }
 
     pub fn set_foreground(&self, pg: &Arc<ProcessGroup>) -> StarryResult<()> {
+        if self.publish_foreground(pg)? {
+            self.notify_foreground();
+        }
+        Ok(())
+    }
+
+    /// Publishes the foreground group without invoking external wake callbacks.
+    pub(in crate::pseudofs::dev::tty) fn publish_foreground(
+        &self,
+        pg: &Arc<ProcessGroup>,
+    ) -> StarryResult<bool> {
         let mut state = self.state.lock_irqsave();
         let weak = Arc::downgrade(pg);
         if Weak::ptr_eq(&weak, &state.foreground) {
-            return Ok(());
+            return Ok(false);
         }
 
         let Some(session) = state.session.upgrade() else {
@@ -64,9 +75,13 @@ impl JobControl {
 
         state.foreground = weak;
         drop(state);
-        // Foreground process-group state is published before waking waiters.
+        Ok(true)
+    }
+
+    /// Wakes readers after the complete terminal acquisition has been published.
+    pub(in crate::pseudofs::dev::tty) fn notify_foreground(&self) {
+        // Callers have released both the job-control and session binding locks.
         unsafe { self.poll_fg.wake(IoEvents::IN) };
-        Ok(())
     }
 
     pub fn set_session(&self, session: &Arc<Session>) -> StarryResult<()> {
