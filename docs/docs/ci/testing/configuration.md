@@ -23,8 +23,8 @@ manifest 使用 `schema_version = 3`，声明 `phase`、`group` 和非空 `check
 | `default_runner`、`runner` | 文件默认 profile 和单项覆盖；省略时使用 `ubuntu-base` |
 | `group` | 可选的单项覆盖，覆盖清单级分组；共享 `benchmarks.toml` 用它区分 `AxVisor` 与 `Starry Apps` 的 bench case 和结果矩阵 |
 | `impact_targets`、`impact_packages` | 声明平台或软件包影响；非 Workspace 的 OS 测试必须至少声明一类 |
-| `pull_request_command` | 非全量 PR 选择时替换普通命令，不影响 push 的命令 |
-| `fetch_depth` | 非负深度或 `full`；默认 `1` |
+| `pull_request_command` | PR 或同仓普通分支 push 的影响分析为非全量时，完整替换普通命令；`dev`、`main`、tag、手动运行及全量回退不使用此覆盖 |
+| `fetch_depth` | 默认 `1`，可用非负深度、`full` 或 `incremental`。`incremental` 使用主 CI 的 `CI_INCREMENTAL_FETCH_DEPTH` |
 | `timeout_minutes` | 整个 job 的正整数超时；默认 `360` |
 | `cache_key` | 默认空；自托管行不允许非空值 |
 | `upload_xtask_bin_artifact`、`download_xtask_bin_artifact` | 任务工具 producer/consumer，单项不能同时启用两者 |

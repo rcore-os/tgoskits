@@ -15,9 +15,9 @@ direct loader 已有 QEMU 消费者，本次首先复用这些实现。QEMU 用�
 与 Linux 客户机的 direct boot 属于不同启动边界。
 
 相关实现入口是
-[`arch/loongarch64`](../virtualization/axvm/src/arch/loongarch64/mod.rs)、
-[`boot/linux.rs`](../virtualization/axvm/src/arch/loongarch64/boot/linux.rs) 和
-[`virtualization`](../components/axcpu/src/arch/loongarch64/virtualization/mod.rs)。
+[`arch/loongarch64`](../../virtualization/axvm/src/arch/loongarch64/mod.rs)、
+[`boot/linux.rs`](../../virtualization/axvm/src/arch/loongarch64/boot/linux.rs) 和
+[`virtualization`](../../components/axcpu/src/arch/loongarch64/virtualization/mod.rs)。
 这些代码的存在不表示已经通过本机 LVZ 或客户机验证。
 
 ### 1.2 首轮范围
@@ -180,7 +180,7 @@ UART 的寄存器布局与 GSI 继续来自 `AcpiInfo`，经 NS16550 探测注�
 LIO 接线后的短诊断确认，固件以 `MCR=0`、`IER=0`、`LCR=3` 和 16 字节
 TX FIFO 状态交接 COMA。运行时不能把“已有可用输出”当成“IRQ 输出门控已打开”；
 NS16550 的来源重新使能遵循
-[串口运行时所有权设计](../docs/design/serial-owner-affine-runtime.md)，补齐 OUT2
+[串口运行时所有权设计](serial-owner-affine-runtime.md)，补齐 OUT2
 门控而不重做线路配置。该样本不单独证明输出停顿的根因，仍须以清除探针后的
 完整板测验证实际中断输入、客户机进展和全部后置条件。
 

@@ -6,39 +6,18 @@ default_runner = "qcs"
 [[check]]
 id = "run-clippy"
 name = "Incremental Clippy"
-fetch_depth = "100"
+fetch_depth = "incremental"
 download_xtask_bin_artifact = true
-command = '''
-cargo xtask clippy --since "$SINCE_REF"
-'''
+command = "bash scripts/test/ci_workspace.sh clippy"
 
 [[check]]
-id = "test-with-std-1"
-name = "std tests 1/4"
+id = "test-with-std"
+name = "std tests"
+fetch_depth = "incremental"
+download_xtask_bin_artifact = true
 timeout_minutes = 60
-command = "bash scripts/test/ci_std.sh --with-auxiliary-checks --shard 1/4"
-pull_request_command = 'bash scripts/test/ci_std.sh --with-auxiliary-checks --since "$SINCE_REF" --shard 1/4'
-
-[[check]]
-id = "test-with-std-2"
-name = "std tests 2/4"
-timeout_minutes = 60
-command = "bash scripts/test/ci_std.sh --shard 2/4"
-pull_request_command = 'bash scripts/test/ci_std.sh --since "$SINCE_REF" --shard 2/4'
-
-[[check]]
-id = "test-with-std-3"
-name = "std tests 3/4"
-timeout_minutes = 60
-command = "bash scripts/test/ci_std.sh --shard 3/4"
-pull_request_command = 'bash scripts/test/ci_std.sh --since "$SINCE_REF" --shard 3/4'
-
-[[check]]
-id = "test-with-std-4"
-name = "std tests 4/4"
-timeout_minutes = 60
-command = "bash scripts/test/ci_std.sh --shard 4/4"
-pull_request_command = 'bash scripts/test/ci_std.sh --since "$SINCE_REF" --shard 4/4'
+command = "bash scripts/test/ci_workspace.sh std"
+pull_request_command = 'bash scripts/test/ci_workspace.sh std "$SINCE_REF"'
 
 [[check]]
 id = "test-axbuild-independent"

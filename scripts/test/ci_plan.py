@@ -147,15 +147,16 @@ class PlanContext:
 
     @property
     def uses_change_verification(self) -> bool:
-        """Topic pushes own the same incremental command as pull requests.
+        """Use the PR impact policy for its canonical topic push as well.
 
-        Mainline and tag pushes keep the complete manifest command. An absent
-        ref is conservative because it cannot establish a topic branch.
+        Mainline, tags and unknown refs retain full verification. Runner trust
+        is checked separately and is not changed by incremental selection.
         """
         return self.event_name == "pull_request" or (
             self.event_name == "push"
             and self.git_ref.startswith("refs/heads/")
             and self.git_ref not in {"refs/heads/dev", "refs/heads/main"}
+            and (not self.head_repository or self.head_repository == self.repository)
         )
 
 
@@ -223,7 +224,7 @@ def _build_main_plan(
     checks: list[dict[str, Any]], context: PlanContext
 ) -> dict[str, Any]:
     suite_only = bool(
-        context.event_name == "pull_request"
+        context.uses_change_verification
         and context.impact is not None
         and context.impact.exclusive
         and context.impact.test_suite_paths
@@ -508,11 +509,11 @@ def _validate_check(
 
     fetch_depth = str(check.get("fetch_depth", "1"))
     if (
-        fetch_depth != "full"
+        fetch_depth not in {"full", "incremental"}
         and re.fullmatch(r"0|[1-9][0-9]*", fetch_depth) is None
     ):
         raise PlanError(
-            f"{location} fetch_depth must be 'full' or a non-negative integer"
+            f"{location} fetch_depth must be 'full', 'incremental', or a non-negative integer"
         )
 
     preflight = check.get("container_preflight")
@@ -735,7 +736,7 @@ def _plan_suite_rows(
 ) -> list[dict[str, Any]]:
     impact = context.impact
     if (
-        context.event_name != "pull_request"
+        not context.uses_change_verification
         or impact is None
         or impact.full
         or not impact.test_suite_paths
@@ -777,7 +778,7 @@ def _normalize_suite_selection(
     context: PlanContext,
 ) -> dict[str, Any]:
     row = _normalize_check(template, context)
-    # An incremental pull request runs the check's complete
+    # Change verification runs the check's complete
     # `pull_request_command` instead of the exact suite command. Both commands
     # already contain their own prerequisites, so the normalized command is kept
     # as-is instead of being replaced or concatenated with the selection.
@@ -862,7 +863,7 @@ def _allows_self_hosted(check: dict[str, Any], context: PlanContext) -> bool:
 
 def _matches_impact(check: dict[str, Any], context: PlanContext) -> bool:
     impact = context.impact
-    if context.event_name != "pull_request" or impact is None or impact.full:
+    if not context.uses_change_verification or impact is None or impact.full:
         return True
 
     impact_targets = set(check.get("impact_targets", ()))
@@ -907,7 +908,7 @@ def _suite_path_os(path: str) -> str | None:
 def _incremental_command_override(
     check: dict[str, Any], context: PlanContext
 ) -> str | None:
-    """Returns the complete change-verification command, if it applies.
+    """Returns a check's complete change-verification command, if it applies.
 
     The declared value is a complete replacement for the check's regular
     `command`, not a prefix to be combined with another command.
@@ -938,6 +939,10 @@ def _normalize_check(check: dict[str, Any], context: PlanContext) -> dict[str, A
     fetch_depth = str(check.get("fetch_depth", "1"))
     if fetch_depth == "full":
         fetch_depth = "2" if "self-hosted" in runs_on and not fallback else "0"
+    elif fetch_depth == "incremental":
+        fetch_depth = os.environ.get("CI_INCREMENTAL_FETCH_DEPTH", "50")
+        if re.fullmatch(r"[1-9][0-9]*", fetch_depth) is None:
+            raise PlanError("CI_INCREMENTAL_FETCH_DEPTH must be a positive integer")
 
     container_image = _container_image(environment, context.repository)
     preflight = check.get("container_preflight")
@@ -1042,7 +1047,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--event-name", required=True)
     parser.add_argument("--head-repository", default="")
     parser.add_argument("--base-ref", default="")
-    parser.add_argument("--git-ref", default="")
+    parser.add_argument("--git-ref", default=os.environ.get("GITHUB_REF", ""))
     parser.add_argument("--since-ref", default="")
     parser.add_argument("--boolean-input", action="append", default=[])
     parser.add_argument("--apps", default="", help="Comma-separated Starry app names (manual starry-apps mode only)")

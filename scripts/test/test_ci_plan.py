@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 
+import contextlib
 import importlib.util
+import io
 import itertools
 import json
 import os
@@ -20,6 +22,7 @@ sys.path.insert(0, str(MODULE_PATH.parent))
 
 from ci_impact import analyze_changed_paths
 from ci_suite import SUITE_ROOTS
+from check_ci_routing import mapping_block, named_step_block
 IMPACT_SPEC = importlib.util.spec_from_file_location(
     "ci_impact", MODULE_PATH.with_name("ci_impact.py")
 )
@@ -657,63 +660,95 @@ command = "cargo xtask clippy --all"
             all(row["group"] in {"Workspace", "AxVisor"} for row in main_test_rows(plan))
         )
 
-    def test_std_plan_partitions_full_and_incremental_runs_without_repeating_auxiliary_checks(self) -> None:
-        incremental = ci_plan.PlanContext(
-            repository="rcore-os/tgoskits",
-            repository_owner="rcore-os",
-            event_name="pull_request",
-            head_repository="rcore-os/tgoskits",
-            impact=ci_plan.CiImpact(
-                full=False,
-                reason="fixture",
-                changed_paths=("components/shared/src/lib.rs",),
-            ),
+    def test_change_verification_cli_shares_topic_scope_and_keeps_full_branches(self) -> None:
+        incremental = ci_plan.CiImpact(
+            full=False,
+            reason="fixture",
+            changed_paths=("components/shared/src/lib.rs",),
         )
-        full = ci_plan.PlanContext(
-            repository="rcore-os/tgoskits",
-            repository_owner="rcore-os",
-            event_name="pull_request",
-            head_repository="rcore-os/tgoskits",
-            impact=ci_plan.CiImpact.full_selection("fixture"),
+        whitelist = analyze_changed_paths(
+            ci_plan.WORKSPACE_ROOT, [Path("scripts/test/std_crates.csv")], {}
         )
+        self.assertTrue(whitelist.full)
 
-        for context, uses_since in [(full, False), (incremental, True)]:
-            with self.subTest(incremental=uses_since):
-                rows = self.assert_unique_ids(
-                    main_test_rows(ci_plan.build_main_plan(context))
+        reference = None
+        for event, git_ref, impact, uses_since in (
+            ("pull_request", "refs/pull/1/merge", incremental, True),
+            ("push", "refs/heads/topic", incremental, True),
+            ("push", "refs/heads/topic", whitelist, False),
+            ("push", "refs/heads/dev", incremental, False),
+            ("push", "refs/heads/main", incremental, False),
+            ("push", "refs/tags/v1", incremental, False),
+            ("push", "", incremental, False),
+            ("workflow_dispatch", "refs/heads/topic", incremental, False),
+        ):
+            with self.subTest(event=event, git_ref=git_ref, uses_since=uses_since):
+                with tempfile.TemporaryDirectory() as temporary:
+                    output = Path(temporary) / "outputs"
+                    argv = [
+                        "ci_plan.py", "--mode", "main",
+                        "--repository", "rcore-os/tgoskits",
+                        "--repository-owner", "rcore-os",
+                        "--head-repository", "rcore-os/tgoskits",
+                        "--event-name", event, "--base-ref", "dev",
+                        "--since-ref", "fixture-base", "--output-file", str(output),
+                    ]
+                    with (
+                        patch.dict(os.environ, {"GITHUB_REF": git_ref}),
+                        patch.object(sys, "argv", argv),
+                        patch.object(ci_plan, "analyze_pull_request", return_value=impact),
+                        contextlib.redirect_stdout(io.StringIO()),
+                        contextlib.redirect_stderr(io.StringIO()),
+                    ):
+                        self.assertEqual(ci_plan.main(), 0)
+                    plan = {
+                        name: json.loads(value)
+                        for name, value in (
+                            line.split("=", 1) for line in output.read_text().splitlines()
+                        )
+                    }
+                rows = self.assert_unique_ids(plan["workspace_matrix"]["include"])
+                self.assertEqual(
+                    "$SINCE_REF" in shlex.split(rows["test-with-std"]["command"], comments=True),
+                    uses_since,
                 )
-                std_commands = []
-                auxiliary_owners = 0
-                for row in rows.values():
-                    commands = [
-                        shlex.split(line, comments=True)
-                        for line in row["command"].splitlines()
-                        if line.strip().startswith(("cargo xtask test", "bash scripts/test/ci_std.sh"))
-                    ]
-                    std = [
-                        args for args in commands
-                        if args[:3] == ["cargo", "xtask", "test"]
-                        or args[:2] == ["bash", "scripts/test/ci_std.sh"]
-                    ]
-                    if not std:
-                        continue
-                    self.assertEqual(len(std), 1)
-                    self.assertEqual(row["timeout_minutes"], 60)
-                    self.assertEqual(row["cache_key"], "")
-                    self.assertEqual("--since" in std[0], uses_since)
-                    if uses_since:
-                        self.assertEqual(std[0][std[0].index("--since") + 1], "$SINCE_REF")
-                    self.assertIn("--shard", std[0], "the full std batch needs independent job budgets")
-                    std_commands.append(std[0])
-                    auxiliary_owners += "--with-auxiliary-checks" in std[0]
-                self.assertGreater(len(std_commands), 1)
-                partitions = [
-                    tuple(map(int, args[args.index("--shard") + 1].split("/")))
-                    for args in std_commands
-                ]
-                self.assertEqual({count for _, count in partitions}, {len(partitions)})
-                self.assertEqual(sorted(index for index, _ in partitions), list(range(1, len(partitions) + 1)))
-                self.assertEqual(auxiliary_owners, 1)
+                selected = {(row["id"], row["command"]) for row in main_test_rows(plan)}
+                if event == "pull_request":
+                    reference = selected
+                elif event == "push" and git_ref == "refs/heads/topic" and not impact.full:
+                    self.assertEqual(selected, reference)
+
+    def test_workspace_checks_share_the_planner_checkout_depth_and_artifact(self) -> None:
+        workflow = (ci_plan.WORKSPACE_ROOT / ".github/workflows/ci.yml").read_text(
+            encoding="utf-8"
+        )
+        depth = re.search(
+            r"(?m)^  CI_INCREMENTAL_FETCH_DEPTH: '([1-9][0-9]*)'$",
+            mapping_block(workflow, "env", 0),
+        )
+        self.assertIsNotNone(depth)
+        checkout = named_step_block(mapping_block(workflow, "plan_ci", 2), "Checkout code")
+        self.assertIn("fetch-depth: ${{ env.CI_INCREMENTAL_FETCH_DEPTH }}", checkout)
+
+        with patch.dict(os.environ):
+            os.environ.pop("CI_INCREMENTAL_FETCH_DEPTH", None)
+            default = ci_plan.build_main_plan(self.upstream)
+            os.environ["CI_INCREMENTAL_FETCH_DEPTH"] = "37"
+            configured = ci_plan.build_main_plan(self.upstream)
+
+        for plan, expected_depth in ((default, depth[1]), (configured, "37")):
+            rows = self.assert_unique_ids(plan["workspace_matrix"]["include"])
+            producers = [
+                row["xtask_bin_artifact_name"]
+                for row in plan["static_matrix"]["include"]
+                if row["upload_xtask_bin_artifact"]
+            ]
+            for check_id in ("run-clippy", "test-with-std"):
+                row = rows[check_id]
+                with self.subTest(check=check_id, depth=expected_depth):
+                    self.assertEqual(row["fetch_depth"], expected_depth)
+                    self.assertTrue(row["download_xtask_bin_artifact"])
+                    self.assertEqual(producers, [row["xtask_bin_artifact_name"]])
 
     def test_app_only_impact_does_not_select_runtime_checks(self) -> None:
         context = ci_plan.PlanContext(
@@ -1876,47 +1911,6 @@ node_version = "latest"
                     enabled_boolean_inputs=enabled,
                 )
                 self.assertEqual(ci_plan._is_enabled(check, context), expected)
-
-    def test_change_commands_preserve_full_pushes_and_use_incremental_topic_pushes(self):
-        regular = "prepare-synthetic && run-full && verify-synthetic"
-        incremental = "prepare-synthetic && run-since && verify-synthetic"
-        check = {
-            "id": "synthetic-change-check",
-            "name": "Synthetic change check",
-            "group": "Workspace",
-            "phase": "test",
-            "runs_on": ["ubuntu-latest"],
-            "environment": "host",
-            "command": regular,
-            "pull_request_command": incremental,
-            "source": "synthetic.toml",
-        }
-        for event, git_ref, full, expected in (
-            ("pull_request", "refs/pull/1/merge", False, incremental),
-            ("push", "refs/heads/topic", False, incremental),
-            ("push", "refs/heads/dev", False, regular),
-            ("push", "refs/heads/main", False, regular),
-            ("push", "refs/tags/v1", False, regular),
-            ("push", "", False, regular),
-            ("workflow_dispatch", "refs/heads/topic", False, regular),
-            ("push", "refs/heads/topic", True, regular),
-        ):
-            with self.subTest(event=event, git_ref=git_ref, full=full):
-                context = ci_plan.PlanContext(
-                    repository="example/project",
-                    repository_owner="example",
-                    event_name=event,
-                    git_ref=git_ref,
-                    impact=ci_plan.CiImpact(
-                        full=full,
-                        reason="synthetic source change",
-                        changed_paths=("components/synthetic/src/lib.rs",),
-                    ),
-                )
-                row = ci_plan._normalize_check(check, context)
-                self.assertEqual(row["command"], expected)
-                self.assertEqual(row["command"].count("prepare-synthetic"), 1)
-                self.assertEqual(row["command"].count("verify-synthetic"), 1)
 
     def test_suite_selection_uses_the_complete_pull_request_override(self) -> None:
         suite_command = "cargo xtask example test board --test-case synthetic-case"

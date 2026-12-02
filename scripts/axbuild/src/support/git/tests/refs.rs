@@ -1,7 +1,46 @@
 use super::common::{git_stdout, run_git, test_workspace};
 use crate::support::git::{
-    IncrementalPackageSelection, refs::resolve_since_diff_base, select_incremental_packages,
+    IncrementalPackageSelection, changed_paths_since, refs::resolve_since_diff_base,
+    select_incremental_packages,
 };
+
+#[test]
+fn cross_package_move_selects_both_packages_and_preserves_paths() {
+    let (root, metadata, workspace_packages) = test_workspace();
+    let source = "crates/alpha/src/ shared 文件.rs ";
+    let destination = "crates/gamma/src/ shared 文件.rs ";
+    run_git(root.path(), &["init"]);
+    run_git(root.path(), &["config", "user.email", "test@example.com"]);
+    run_git(root.path(), &["config", "user.name", "Test User"]);
+    run_git(root.path(), &["config", "diff.renames", "true"]);
+    run_git(root.path(), &["config", "core.quotePath", "true"]);
+    std::fs::write(root.path().join(source), "pub fn shared() {}\n").unwrap();
+    run_git(root.path(), &["add", "."]);
+    run_git(root.path(), &["commit", "-m", "base"]);
+    let base = git_stdout(root.path(), &["rev-parse", "HEAD"]);
+
+    std::fs::rename(root.path().join(source), root.path().join(destination)).unwrap();
+    run_git(root.path(), &["add", "-A"]);
+    run_git(root.path(), &["commit", "-m", "move shared source"]);
+
+    let selected =
+        select_incremental_packages(root.path(), &metadata, &workspace_packages, &base).unwrap();
+
+    assert_eq!(
+        selected,
+        IncrementalPackageSelection::Packages {
+            changed: vec!["alpha".into(), "gamma".into()],
+            affected: vec!["alpha".into(), "beta".into(), "gamma".into()],
+        }
+    );
+    assert_eq!(
+        changed_paths_since(root.path(), &base).unwrap(),
+        vec![
+            std::path::PathBuf::from(source),
+            std::path::PathBuf::from(destination),
+        ]
+    );
+}
 
 #[test]
 fn since_tag_resolves_to_commit() {

@@ -23,7 +23,7 @@ inputs:
     required: false
     default: ''
   git-ref:
-    description: Full Git ref used to distinguish topic, mainline, and tag pushes.
+    description: Full Git ref used to distinguish topic pushes from mainline and tags.
     required: false
     default: ''
   since-ref:
@@ -108,8 +108,8 @@ runs:
         EVENT_NAME: ${{ inputs.event-name }}
         HEAD_REPOSITORY: ${{ inputs.head-repository }}
         BASE_REF: ${{ inputs.base-ref }}
-        SINCE_REF: ${{ inputs.since-ref }}
         GIT_REF: ${{ inputs.git-ref }}
+        SINCE_REF: ${{ inputs.since-ref }}
         BOOLEAN_INPUTS: ${{ inputs.boolean-inputs }}
         STARRY_APPS: ${{ inputs.starry-apps }}
         STARRY_ARCHES: ${{ inputs.starry-arches }}
@@ -128,7 +128,9 @@ runs:
         if [[ -n "$BASE_REF" ]]; then
           args+=(--base-ref "$BASE_REF")
         fi
-        args+=(--git-ref "$GIT_REF")
+        if [[ -n "$GIT_REF" ]]; then
+          args+=(--git-ref "$GIT_REF")
+        fi
         if [[ -n "$SINCE_REF" ]]; then
           args+=(--since-ref "$SINCE_REF")
         fi

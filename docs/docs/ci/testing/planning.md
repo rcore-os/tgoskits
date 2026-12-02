@@ -5,13 +5,13 @@ sidebar_label: "检查规划"
 
 # 检查规划
 
-`scripts/test/ci_impact.py` 回答“改动影响哪些能力”，`ci_suite.py` 回答“具体套件对应哪些运行入口”，`ci_plan.py` 再把这两类结果与检查清单组合成矩阵。PR 和 topic push 都会分析变更范围，但只有需要单独执行的 PR 按路径收缩矩阵；push 和手动运行保留完整矩阵。topic push 使用分析结果为选中的检查采用增量命令。
+`scripts/test/ci_impact.py` 回答“改动影响哪些能力”，`ci_suite.py` 回答“具体套件对应哪些运行入口”，`ci_plan.py` 再把这两类结果与检查清单组合成矩阵。`PlanContext.uses_change_verification` 让 PR 与同仓普通分支 push 共用影响分析；同一 head 的 PR 事件复用 push 时，由 push 真正执行这份增量矩阵。`dev`、`main` 的 push、tag 和手动运行保留完整矩阵。
 
 规划器测试验证能力规则和失败边界，不复制当前 manifest 中的 case 名称、数量或命令参数。新增 suite case 应只更新运行目录和对应 `[[check.suite]]` 注册；通用测试通过临时 manifest 和等价类路径验证发现、选择、去重及缺失注册时的失败。
 
 ## 1. 基线与输入
 
-工作流的 `Resolve incremental base revision` 产生 `since_ref`，它既用于变更影响分析，也传给支持增量检查的命令。二者使用同一输入，但不是同一个选择过程。
+工作流的 `Resolve incremental base revision` 产生 `since_ref`。规划器用它决定 PR 或同仓普通分支 push 的检查矩阵，Std 和 Clippy 再按各自的规则选择软件包。
 
 ### 1.1 基线解析
 
@@ -19,25 +19,24 @@ sidebar_label: "检查规划"
 
 | 情况 | `since_ref` 来源 |
 | --- | --- |
-| PR | 事件中的 `pull_request.base.sha`，必要时尝试 fetch |
-| topic push 且能确定唯一匹配的开放 PR 基准 | 该 PR 的 `base.sha`，必要时尝试 fetch |
-| topic push 无可靠 PR 基准 | 取回本次 HEAD 和默认分支的完整祖先，计算两者的 merge base；无法取得时留空 |
-| 其他 push 且 `before` 非空、非全零 | 事件中的 `before` SHA |
+| PR | 事件中的 `pull_request.base.sha` |
+| 同仓普通分支 push，存在精确匹配的 open PR | `ci_push_base.select_base()` 验证当前仓库、分支和 head SHA 后，取得唯一可确定的 `base.sha` |
+| 同仓普通分支 push，已确认查询结果没有 open PR | GitHub compare API 返回的默认分支 fork point；必须在当前检出中验证为 HEAD 的祖先 |
+| 同仓普通分支 push，元数据不匹配、含糊、查询失败或 fork point 不可验证 | 空基线，回退完整矩阵和全量命令 |
+| 其他 push 且 `before` 非空、非全零 | 事件中的 `before` SHA；不用于普通分支的完整 topic 范围 |
 | 手动运行且指定有效的 `since_sha` 字符串 | 用户输入 |
-| 其他情况且存在父提交 | `HEAD~1` |
-| 无可用父提交 | 尝试取得 `origin/dev` 并计算 merge base，最后回退到 `HEAD` |
+| 非普通分支 push 的其他事件，未提供上述有效基线且存在父提交 | `HEAD^` |
+| 无可用父提交 | 空基线，增量检查回退到全量 |
 
-topic push 指 `refs/heads/` 下除 `dev` 和 `main` 以外的分支 push。`ci_push_base.py` 复核分页记录中的仓库、分支、当前 head 和开放状态，只在这些记录确定同一个基准时返回 SHA；API 查询失败、没有匹配记录或基准有歧义时，工作流计算默认分支的分叉点。topic push 不使用 `before` 或 `HEAD~1`，避免漏掉更早提交但尚未验证的改动。分叉点仍不可用时，空 `since_ref` 让影响分析回退完整检查。
+普通分支指 `refs/heads/*` 中除 `dev`、`main` 外的分支。`ci_push_base.select_base()` 读取分页 PR 元数据，要求 head 与 base 仓库均为当前仓库、head 分支及 SHA 与本次 push 一致，并且匹配记录只指向一个有效的 base SHA。只有成功查询且全部页面为空时，工作流才尝试默认分支的 fork point；陈旧、含糊或无法解析的 PR 元数据不能证明这个默认目标。普通分支始终验证整个 topic，不能退化为只看 `before` 或最后一个提交。
 
-其他事件中“有效”的 SHA 首先是排除空值和全零值，不意味着所有引用已经由每个下游命令验证。历史不完整或引用无法解析时，要检查实际日志中的后续回退或错误。
+`CI_INCREMENTAL_FETCH_DEPTH` 统一设置规划 job、Std 和 Clippy 的浅检出深度，当前为 50 层。基线解析不会补抓历史。缺少基线或共同祖先时，`analyze_pull_request()` 保留完整矩阵；命令层的 `scripts/test/ci_workspace.sh` 也会记录不可验证的原因并执行相应全量检查。
 
 ### 1.2 两种增量范围
 
-`changed_paths_since()` 使用 `git diff --name-only --no-renames -z "${since_ref}...HEAD"` 取得 PR 或 topic 分支变更，按三点 diff 计算，而不是只看最后一个提交。
+`changed_paths_since()` 使用 `git diff --name-only --no-renames -z "${since_ref}...HEAD"` 取得 PR 或普通分支的完整 topic 变更，按三点 diff 计算，而不是只看最后一个提交。
 
-`PlanContext.uses_change_verification` 对 PR 和 topic push 生效。影响分析不是全量回退时，`_incremental_command_override()` 使用检查声明的整个 `pull_request_command` 替换 `command`，准备步骤与后置验证都保留。例如 `workspace.toml` 的 std 测试会使用带 `--since "$SINCE_REF"` 的完整命令；真正全量影响、主线或 tag push、缺少 ref 的 push 和手动运行继续使用原 `command`。
-
-矩阵选择仍由 `_matches_impact()` 单独控制：push 和手动运行不按路径缩小矩阵。因此 topic push 的 summary 即使显示只影响 Starry，也会保留其他 OS 的检查行；被选中的命令是否使用增量参数要按上一段判断。读取日志时应同时核对影响范围、所选矩阵和最终命令，不能把三者当成同一个结果。
+矩阵选择与命令内选包是两层判断。PR 或普通分支的影响分析为非全量时，`_incremental_command_override()` 使用 manifest 的 `pull_request_command` 完整替换 `command`；`workspace.toml` 因此会向 `ci_workspace.sh std` 传入基线，再由脚本执行 `cargo xtask test --since`。若分析触发全量回退，或者事件为 `dev`、`main` 的 push、tag、手动运行，则不使用该覆盖，Std 执行完整白名单。Clippy 在基线可验证时仍可按 `--since` 选包。脚本统一准备宿主工具，并在 Std 通过后运行 Linux perf、task-switch 和 qperf 检查。
 
 ## 2. 软件包影响
 

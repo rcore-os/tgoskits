@@ -72,13 +72,18 @@ class PushBaseTests(unittest.TestCase):
             self.assertEqual((root / "output").read_text(), "since_ref=" + base + "\n")
 
 
-    def test_topic_history_covers_every_commit_or_keeps_the_full_plan(self):
+    def test_topic_history_covers_all_commits_or_conservatively_keeps_full(self):
         script = workflow_step_script("Resolve incremental base revision")
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             upstream, checkout, binaries = [root / name for name in ("upstream", "checkout", "bin")]
             binaries.mkdir()
-            (binaries / "gh").write_text('#!/bin/sh\ncat "$PR_FIXTURE"\n')
+            (binaries / "gh").write_text(
+                '#!/bin/sh\ncase "$*" in\n'
+                '  *"/pulls"*) cat "$PR_FIXTURE" ;;\n'
+                '  *"/compare/"*) [ "$COMPARE_OK" = 1 ] || exit 1; printf "%s\\n" "$COMPARE_BASE" ;;\n'
+                '  *) exit 1 ;;\nesac\n'
+            )
             (binaries / "gh").chmod(0o755)
 
             def git(*args, cwd=upstream):
@@ -92,7 +97,6 @@ class PushBaseTests(unittest.TestCase):
             for name in ("early", "late"):
                 directory = upstream / "components" / name
                 (directory / "src").mkdir(parents=True)
-                (directory / "Cargo.toml").write_text("[package]\n")
                 (directory / "src/lib.rs").write_text("// baseline\n")
             git("add", ".")
             git("commit", "-m", "baseline")
@@ -104,63 +108,54 @@ class PushBaseTests(unittest.TestCase):
                 if name == "early":
                     previous_push = git("rev-parse", "HEAD")
             head = git("rev-parse", "HEAD")
-
-            fixture = root / "pulls.json"
             request = {"state": "open", "head": {"ref": "topic", "sha": head,
                        "repo": {"full_name": "owner/project"}},
                        "base": {"sha": base, "repo": {"full_name": "owner/project"}}}
-            scenarios = [
-                ("push", False, False, "dev", "0" * 40),
-                ("push", False, False, "dev", previous_push),
-                ("push", False, False, "unavailable", "0" * 40),
-                ("push", True, False, "dev", previous_push),
-                ("push", True, True, "dev", previous_push),
-                ("pull_request", False, True, "dev", "0" * 40),
-            ]
-            for event, matched, preloaded, default, before in scenarios:
-                with self.subTest(event=event, matched=matched, preloaded=preloaded,
-                                  default=default, before=before):
+            fixture = root / "pulls.json"
+            for depth, request_state, compare_ok, before in (
+                (3, "current", True, previous_push),
+                (3, "none", True, "0" * 40),
+                (2, "none", True, previous_push),
+                (3, "none", False, previous_push),
+                (3, "stale", True, previous_push),
+            ):
+                with self.subTest(depth=depth, request_state=request_state, compare_ok=compare_ok):
                     if checkout.exists():
                         shutil.rmtree(checkout)
-                    git("clone", "--depth=2", "--branch=topic", upstream.as_uri(), str(checkout),
-                        cwd=root)
-                    if preloaded:
-                        git("fetch", "--no-tags", "--depth=1", "origin", base, cwd=checkout)
-                    fixture.write_text(json.dumps([[request]] if matched else [[]]))
+                    git("clone", f"--depth={depth}", "--branch=topic", upstream.as_uri(),
+                        str(checkout), cwd=root)
+                    shallow = (checkout / ".git/shallow").read_bytes()
                     helper = checkout / "scripts/test/ci_push_base.py"
                     helper.parent.mkdir(parents=True)
                     shutil.copyfile(Path(__file__).with_name("ci_push_base.py"), helper)
+                    record = copy.deepcopy(request)
+                    if request_state == "stale":
+                        record["head"]["sha"] = previous_push
+                    fixture.write_text(json.dumps([[]] if request_state == "none" else [[record]]))
                     output = root / "output"
                     output.unlink(missing_ok=True)
                     env = dict(os.environ, PATH=str(binaries) + os.pathsep + os.environ["PATH"],
-                               EVENT_NAME=event, GIT_REF="refs/heads/topic", HEAD_SHA=head,
-                               DEFAULT_BRANCH=default, GITHUB_REPOSITORY="owner/project",
+                               EVENT_NAME="push", GIT_REF="refs/heads/topic", HEAD_SHA=head,
+                               DEFAULT_BRANCH="dev", GITHUB_REPOSITORY="owner/project",
                                GITHUB_REPOSITORY_OWNER="owner", PUSH_BEFORE_SHA=before,
-                               PR_BASE_SHA=base if event == "pull_request" else "", SINCE_SHA="",
-                               PR_FIXTURE=str(fixture), GITHUB_OUTPUT=str(output))
+                               PR_BASE_SHA="", SINCE_SHA="", PR_FIXTURE=str(fixture),
+                               COMPARE_OK="1" if compare_ok else "0", COMPARE_BASE=base,
+                               GITHUB_OUTPUT=str(output))
                     result = subprocess.run(["bash", "-c", script], cwd=checkout, env=env,
                                             text=True, capture_output=True)
                     self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual((checkout / ".git/shallow").read_bytes(), shallow)
                     since = output.read_text().removeprefix("since_ref=").strip()
-                    if default == "unavailable":
+                    if request_state == "stale" or (request_state == "none" and (depth < 3 or not compare_ok)):
                         self.assertEqual(since, "")
                         impact = ci_impact.analyze_pull_request(checkout, since)
                         self.assertTrue(impact.full, impact.reason)
-                        continue
-                    self.assertEqual(since, base)
-                    paths = ci_impact.changed_paths_since(checkout, since)
-                    names = ["early", "late", *ci_impact.OS_ROOT_PACKAGES.values(), "axtest"]
-                    packages = [{"id": name, "name": name,
-                                 "manifest_path": str(checkout / "components" / name / "Cargo.toml")}
-                                for name in names]
-                    metadata = {"packages": packages, "workspace_members": names,
-                                "resolve": {"nodes": [{"id": name, "deps": []}
-                                                      for name in names]}}
-                    impact = ci_impact.analyze_changed_paths(
-                        checkout, paths, {arch: metadata for arch in ci_impact.ARCH_TARGETS})
-                    self.assertFalse(impact.full, impact.reason)
-                    self.assertEqual(set(impact.changed_packages), {"early", "late"})
-                    self.assertEqual(set(impact.affected_packages), {"early", "late"})
+                    else:
+                        self.assertEqual(since, base)
+                        self.assertEqual(
+                            {str(path) for path in ci_impact.changed_paths_since(checkout, since)},
+                            {"components/early/src/lib.rs", "components/late/src/lib.rs"},
+                        )
 
 
 if __name__ == "__main__":

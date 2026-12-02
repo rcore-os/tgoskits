@@ -57,6 +57,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  CI_INCREMENTAL_FETCH_DEPTH: '50'
 
 concurrency:
   group: >-
@@ -300,7 +301,7 @@ jobs:
         if: steps.route.outputs.should_run == 'true'
         uses: actions/checkout@v6
         with:
-          fetch-depth: 2
+          fetch-depth: ${{ env.CI_INCREMENTAL_FETCH_DEPTH }}
 
       - name: Set up uv for CI configuration
         if: steps.route.outputs.should_run == 'true'
@@ -333,10 +334,10 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           GIT_REF: ${{ github.ref }}
           HEAD_SHA: ${{ github.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           SINCE_SHA: ${{ inputs.since_sha || '' }}
           PUSH_BEFORE_SHA: ${{ github.event.before || '' }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
 
@@ -345,69 +346,50 @@ jobs:
             [ -z "$value" ] || [ "$value" = "0000000000000000000000000000000000000000" ]
           }
 
-          topic_pr_base=""
-          topic_push=false
           if [ "$EVENT_NAME" = "push" ] \
-            && [[ "$GIT_REF" == refs/heads/* ]] \
+            && [[ "${GIT_REF:-}" == refs/heads/* ]] \
             && [ "$GIT_REF" != "refs/heads/dev" ] \
             && [ "$GIT_REF" != "refs/heads/main" ]; then
-            topic_push=true
+            since_ref=""
+            no_open_pr=false
             if pull_requests="$(gh api --method GET --paginate --slurp \
               "repos/${GITHUB_REPOSITORY}/pulls" \
               -f state=open \
               -f head="${GITHUB_REPOSITORY_OWNER}:${GIT_REF#refs/heads/}" \
               -f per_page=100)"; then
-              topic_pr_base="$(printf '%s\n' "$pull_requests" | python3 scripts/test/ci_push_base.py \
-                --repository "$GITHUB_REPOSITORY" --git-ref "$GIT_REF" --head-sha "$HEAD_SHA")"
-            else
-              echo "::warning::Cannot resolve the topic pull request base; using the fork-point fallback"
-            fi
-          fi
-
-          if [ "$EVENT_NAME" = "pull_request" ] || [ -n "$topic_pr_base" ]; then
-            since_ref="${topic_pr_base:-$PR_BASE_SHA}"
-            if ! git rev-parse --verify "${since_ref}^{commit}" >/dev/null 2>&1; then
-              git fetch --no-tags --depth=1 origin "$since_ref" >/dev/null 2>&1 || true
-            fi
-            # Having both commit objects does not provide the ancestry needed
-            # by the planner's three-dot diff in a shallow checkout.
-            if ! git merge-base HEAD "$since_ref" >/dev/null 2>&1; then
-              fetch_args=(--no-tags)
-              if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
-                fetch_args+=(--unshallow)
-              fi
-              if ! git fetch "${fetch_args[@]}" origin "$HEAD_SHA" "$since_ref" \
-                >/dev/null 2>&1 \
-                || ! git merge-base HEAD "$since_ref" >/dev/null 2>&1; then
-                echo "::warning::Cannot resolve the PR merge base; using the full CI plan"
+              if ! since_ref="$(printf '%s\n' "$pull_requests" | python3 scripts/test/ci_push_base.py \
+                --repository "$GITHUB_REPOSITORY" --git-ref "$GIT_REF" --head-sha "$HEAD_SHA")"; then
+                echo "::warning::Cannot parse the topic PR metadata; using full CI"
                 since_ref=""
+              elif printf '%s\n' "$pull_requests" | jq -e 'all(.[]; type == "array" and length == 0)' >/dev/null; then
+                no_open_pr=true
               fi
             fi
-          elif [ "$topic_push" = "true" ]; then
-            # With no current PR base, include the complete topic branch.
-            # HEAD~1 and the previous push can both omit unvalidated commits.
-            since_ref=""
-            fetch_args=(--no-tags)
-            if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
-              fetch_args+=(--unshallow)
-            fi
-            if [ -n "$DEFAULT_BRANCH" ] && git fetch "${fetch_args[@]}" origin \
-              "$HEAD_SHA" "+refs/heads/${DEFAULT_BRANCH}:refs/remotes/origin/${DEFAULT_BRANCH}" \
-              >/dev/null 2>&1; then
-              since_ref="$(git merge-base HEAD "refs/remotes/origin/${DEFAULT_BRANCH}" 2>/dev/null || true)"
+            # A new topic must cover its entire branch, not just its last push.
+            # Keep the bounded checkout: unavailable ancestry means full CI.
+            # Stale or ambiguous PR metadata is not evidence of a default-branch
+            # target. Only a confirmed empty query may use that fork point.
+            if [ "$no_open_pr" = true ] && [ -n "${DEFAULT_BRANCH:-}" ]; then
+              if candidate="$(gh api --method GET \
+                "repos/${GITHUB_REPOSITORY}/compare/${DEFAULT_BRANCH}...${HEAD_SHA}" \
+                --jq '.merge_base_commit.sha')" \
+                && [[ "$candidate" =~ ^[0-9a-fA-F]{40}$ ]] \
+                && verified="$(git merge-base HEAD "$candidate" 2>/dev/null)" \
+                && [ "$verified" = "$candidate" ]; then
+                since_ref="$candidate"
+              fi
             fi
             if [ -z "$since_ref" ]; then
-              echo "::warning::Cannot resolve the topic fork point; using the full CI plan"
+              echo "::warning::Cannot verify the complete topic range; using full CI"
             fi
+          elif [ "$EVENT_NAME" = "pull_request" ]; then
+            since_ref="$PR_BASE_SHA"
           elif [ "$EVENT_NAME" = "push" ] && ! is_empty_or_zero_sha "$PUSH_BEFORE_SHA"; then
             since_ref="$PUSH_BEFORE_SHA"
           elif [ "$EVENT_NAME" = "workflow_dispatch" ] && ! is_empty_or_zero_sha "$SINCE_SHA"; then
             since_ref="$SINCE_SHA"
-          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
-            since_ref="$(git rev-parse HEAD~1)"
           else
-            git fetch --no-tags --depth=1 origin dev:refs/remotes/origin/dev >/dev/null 2>&1 || true
-            since_ref="$(git merge-base HEAD origin/dev 2>/dev/null || git rev-parse HEAD)"
+            since_ref="$(git rev-parse --verify HEAD^ 2>/dev/null)" || since_ref=""
           fi
 
           echo "since_ref=${since_ref}" >> "$GITHUB_OUTPUT"

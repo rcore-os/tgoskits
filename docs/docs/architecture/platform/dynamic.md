@@ -254,7 +254,7 @@ pub fn probe_all_devices() -> Result<(), PlatformProbeError> {
 
 - `INCLUDE "link.x"` 引入 somehal/someboot 提供的脚本。
 - 定义 `boot_stack`、`boot_stack_top`，启动栈保持启动层所有权。
-- runtime 与 HAL 的容量由 `ax-config` 构建 helper 统一校验，实际 CPU 拓扑与 CPU-local 区域仍由固件发现结果决定，见[分层配置契约](https://github.com/rcore-os/tgoskits/blob/dev/design/layered-build-config.md)。
+- runtime 与 HAL 的容量由 `ax-config` 构建 helper 统一校验，实际 CPU 拓扑与 CPU-local 区域仍由固件发现结果决定，见[分层配置契约](https://github.com/rcore-os/tgoskits/blob/dev/docs/design/layered-build-config.md)。
 - CPU-local 输出节和中性边界符号由 include 的 someboot 脚本统一提供；x86 trap 通过 `__CPU_LOCAL_TSS_OFFSET` 取得相对 CPU-area prefix 的 TSS 偏移。
 
 ## 约束

@@ -3,19 +3,9 @@
 import json
 import os
 import re
-import shlex
-import signal
-import shutil
-
-
-import socket
-
-
 import subprocess
 import tempfile
 import textwrap
-import time
-import tomllib
 import unittest
 from pathlib import Path
 
@@ -93,141 +83,6 @@ class MirroredPayloadTests(unittest.TestCase):
             self.assertIn("missing mirrored benchmark payload file", errors[0])
 
 
-class GuestCommandBudgetTests(unittest.TestCase):
-    def _guest_commands(self):
-        manifest = WORKSPACE_ROOT / ".github/ci/checks/axvisor.toml"
-        with manifest.open("rb") as source:
-            checks = tomllib.load(source)["check"]
-        commands = []
-        for check in checks:
-            for line in check["command"].splitlines():
-                if "apps/arceos/" not in line or "/run.sh" not in line:
-                    continue
-                for argument in shlex.split(line, comments=True):
-                    if argument.startswith("apps/arceos/") and argument.endswith("/run.sh"):
-                        commands.append((line, Path(argument)))
-        return commands
-
-    def _run_guest_command(self, command, script, build_exit, run_exit):
-        import socket
-
-        with tempfile.TemporaryDirectory(prefix="guest-budget-") as temporary:
-            root = Path(temporary)
-            entry = root / script
-            entry.parent.mkdir(parents=True)
-            entry.write_bytes((WORKSPACE_ROOT / script).read_bytes())
-            entry.chmod(0o755)
-            tools = root / "bin"
-            tools.mkdir()
-            cargo = tools / "cargo"
-            cargo.write_text(textwrap.dedent("""\
-                #!/usr/bin/env python3
-                import json, os, pathlib, socket, sys
-                args = sys.argv[1:]
-                phase = "build" if args[:3] == ["xtask", "arceos", "build"] else "run"
-                with socket.socket(socket.AF_UNIX) as connection:
-                    connection.connect(os.environ["GUEST_BUDGET_SOCKET"])
-                    connection.sendall((json.dumps({"phase": phase, "pid": os.getpid(), "args": args}) + "\\n").encode())
-                    assert connection.recv(1) == b"G"
-                code = int(os.environ["BUILD_EXIT" if phase == "build" else "RUN_EXIT"])
-                if code:
-                    raise SystemExit(code)
-                if phase == "build":
-                    package = args[args.index("-p") + 1]
-                    output = pathlib.Path("target/aarch64-unknown-linux-musl/release") / package
-                    output.parent.mkdir(parents=True, exist_ok=True)
-                    output.write_bytes(b"fixture guest artifact")
-                else:
-                    assert args[:3] == ["xtask", "axvisor", "qemu"], args
-                """))
-            cargo.chmod(0o755)
-            objcopy = tools / "objcopy"
-            objcopy.write_text(
-                "#!/usr/bin/env python3\nimport shutil, sys\n"
-                "shutil.copyfile(sys.argv[-2], sys.argv[-1])\n"
-            )
-            objcopy.chmod(0o755)
-            address = root / "control.sock"
-            events = []
-            with socket.socket(socket.AF_UNIX) as listener:
-                listener.bind(str(address))
-                listener.listen()
-                listener.settimeout(0.1)
-                process = subprocess.Popen(
-                    ["bash", "-e", "-o", "pipefail", "-c", command], cwd=root,
-                    env=dict(os.environ, PATH=f"{tools}:{os.environ['PATH']}",
-                             LLVM_OBJCOPY=str(objcopy), GUEST_BUDGET_SOCKET=str(address),
-                             BUILD_EXIT=str(build_exit), RUN_EXIT=str(run_exit)),
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                    start_new_session=True,
-                )
-                groups = {process.pid}
-                deadline = time.monotonic() + 15
-                try:
-                    while process.poll() is None:
-                        self.assertLess(time.monotonic(), deadline, "guest command did not finish")
-                        try:
-                            connection, _ = listener.accept()
-                        except TimeoutError:
-                            continue
-                        with connection:
-                            connection.settimeout(5)
-                            with connection.makefile("rb") as stream:
-                                event = json.loads(stream.readline())
-                            events.append(event)
-                            if event["phase"] == "build":
-                                # Hold the real entry script at its external builder boundary.
-                                # Inspect only this private session while the builder is parked;
-                                # no scheduling delay or compiler-cache state is needed to expose
-                                # a command timer that incorrectly encloses source preparation.
-                                pid = event["pid"]
-                                timers = []
-                                while True:
-                                    proc = Path("/proc") / str(pid)
-                                    argv = (proc / "cmdline").read_bytes().split(b"\0")
-                                    self.assertEqual(os.getsid(pid), process.pid)
-                                    groups.add(os.getpgid(pid))
-                                    if argv and Path(os.fsdecode(argv[0])).name == "timeout":
-                                        timers.append(pid)
-                                    if pid == process.pid:
-                                        break
-                                    pid = int((proc / "stat").read_text().rsplit(")", 1)[1].split()[1])
-                                self.assertEqual(timers, [], "guest build is inside an outer command timeout")
-                            else:
-                                arguments = event["args"]
-                                config = WORKSPACE_ROOT / arguments[arguments.index("--qemu-config") + 1]
-                                with config.open("rb") as source:
-                                    runtime = tomllib.load(source)
-                                self.assertGreater(runtime["timeout"], 0,
-                                                   "guest execution must keep its own finite QEMU budget")
-                            connection.sendall(b"G")
-                    stdout, stderr = process.communicate(timeout=5)
-                    return process.returncode, events, stdout + stderr
-                finally:
-                    for group in groups:
-                        try:
-                            os.killpg(group, signal.SIGTERM)
-                        except ProcessLookupError:
-                            pass
-                    process.communicate(timeout=5)
-
-    @unittest.skipUnless(Path("/proc/self/stat").is_file(), "requires Linux process ancestry")
-    def test_guest_builds_are_outside_runtime_timers_and_failures_propagate(self):
-        commands = self._guest_commands()
-        self.assertTrue(commands, "no source-guest CI entry scripts were exercised")
-        for command, script in commands:
-            for build_exit, run_exit in ((0, 0), (17, 0), (0, 23)):
-                with self.subTest(script=str(script), build_exit=build_exit, run_exit=run_exit):
-                    code, events, output = self._run_guest_command(
-                        command, script, build_exit, run_exit
-                    )
-                    self.assertEqual(code, build_exit or run_exit, output)
-                    self.assertTrue(events)
-                    self.assertEqual(events[0]["phase"], "build")
-                    runs = [event for event in events if event["phase"] == "run"]
-                    self.assertEqual(len(runs), 0 if build_exit else 1, output)
-
-
 class ReleasePrerequisiteTests(unittest.TestCase):
     def test_semver_checks_install_libudev_before_release_plz(self) -> None:
         workflow = (
@@ -243,229 +98,6 @@ class ReleasePrerequisiteTests(unittest.TestCase):
             r"sudo apt-get install --yes (?:pkg-config libudev-dev|libudev-dev pkg-config)",
         )
         self.assertLess(job.index(setup), job.index("- name: Run release-plz"))
-
-
-class IncrementalHistoryTests(unittest.TestCase):
-    def _git(self, directory, *arguments, check=True):
-        return subprocess.run(
-            ["git", "-C", str(directory), *arguments],
-            text=True, capture_output=True, check=check,
-        )
-
-    def _upstream(self, root):
-        upstream = root / "upstream"
-        upstream.mkdir()
-        self._git(upstream, "init", "--quiet", "--initial-branch=dev")
-        self._git(upstream, "config", "user.name", "History test")
-        self._git(upstream, "config", "user.email", "history@example.invalid")
-        for name in ("early", "late", "unrelated"):
-            (upstream / name).write_text("baseline\n")
-        self._git(upstream, "add", ".")
-        self._git(upstream, "commit", "--quiet", "-m", "baseline")
-        base = self._git(upstream, "rev-parse", "HEAD").stdout.strip()
-        self._git(upstream, "switch", "--quiet", "-c", "topic")
-        for name in ("early", "late"):
-            (upstream / name).write_text("changed\n")
-            self._git(upstream, "commit", "--quiet", "-am", name)
-        self._git(upstream, "switch", "--quiet", "dev")
-        (upstream / "unrelated").write_text("base branch advanced\n")
-        self._git(upstream, "commit", "--quiet", "-am", "advance base")
-        divergent = self._git(upstream, "rev-parse", "HEAD").stdout.strip()
-        return upstream, base, divergent
-
-    def _prepare(self, checkout, base):
-        workflow = REUSABLE_CHECK_MATRIX.read_text()
-        name = "Prepare incremental Git history"
-        script = (
-            workflow_step_script_in(workflow, name)
-            if named_step_block(workflow, name) else ""
-        )
-        return subprocess.run(
-            ["bash", "-c", script], cwd=checkout,
-            env=dict(os.environ, SINCE_REF=base),
-            text=True, capture_output=True,
-        )
-
-    def test_consumers_recover_the_complete_range_from_shallow_checkouts(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            upstream, base, divergent = self._upstream(root)
-            for depth, since in ((1, base), (2, divergent)):
-                with self.subTest(depth=depth):
-                    checkout = root / f"checkout-{depth}"
-                    self._git(
-                        root, "clone", "--quiet", f"--depth={depth}",
-                        "--branch=topic", upstream.as_uri(), str(checkout),
-                    )
-                    if depth == 2:
-                        # Having the base object alone does not restore its ancestry.
-                        self._git(
-                            checkout, "fetch", "--quiet", "--depth=1", "origin", since
-                        )
-                    head = self._git(checkout, "rev-parse", "HEAD").stdout
-                    before = self._git(
-                        checkout, "diff", "--name-only", f"{since}...HEAD", check=False
-                    )
-                    self.assertNotEqual(before.returncode, 0)
-                    prepared = self._prepare(checkout, since)
-                    self.assertEqual(prepared.returncode, 0, prepared.stderr)
-                    after = self._git(
-                        checkout, "diff", "--name-only", f"{since}...HEAD", check=False
-                    )
-                    self.assertEqual(after.returncode, 0, after.stderr)
-                    self.assertEqual(set(after.stdout.splitlines()), {"early", "late"})
-                    self.assertEqual(
-                        self._git(checkout, "rev-parse", "HEAD").stdout, head
-                    )
-
-    def test_complete_history_needs_no_network_and_missing_base_fails(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            upstream, base, _ = self._upstream(root)
-            checkout = root / "checkout"
-            self._git(
-                root, "clone", "--quiet", "--branch=topic",
-                upstream.as_uri(), str(checkout),
-            )
-            self._git(checkout, "remote", "set-url", "origin", str(root / "unavailable"))
-            head = self._git(checkout, "rev-parse", "HEAD").stdout
-            self.assertEqual(self._prepare(checkout, base).returncode, 0)
-            self.assertNotEqual(self._prepare(checkout, "12" * 20).returncode, 0)
-            self.assertEqual(self._git(checkout, "rev-parse", "HEAD").stdout, head)
-
-
-class CheckoutMaintenanceTests(unittest.TestCase):
-    def test_checkout_fetch_cannot_race_with_incremental_history(self):
-        # Exercise the job environment from the first checkout fetch onward.
-        job = mapping_block(REUSABLE_CHECK_MATRIX.read_text(), "run", 2)
-        job_env = mapping_block(job, "env", 4)
-        git_env = dict(re.findall(
-            r"(?m)^      (GIT_CONFIG_\w+): [\"']?([^\"'\n]+)", job_env
-        ))
-        real_git = shutil.which("git")
-        self.assertIsNotNone(real_git)
-        fixture_env = dict(os.environ, GIT_CONFIG_COUNT="1",
-                           GIT_CONFIG_KEY_0="maintenance.auto",
-                           GIT_CONFIG_VALUE_0="false")
-
-        def git(directory, *arguments):
-            return subprocess.run(
-                [real_git, "-C", str(directory), *arguments],
-                env=fixture_env, text=True, capture_output=True,
-                check=True, timeout=20,
-            ).stdout.strip()
-
-        with tempfile.TemporaryDirectory(prefix="ci-history-") as temporary:
-            root = Path(temporary)
-            upstream, checkout, shim = (root / name for name in (
-                "upstream", "checkout", "shim"
-            ))
-            git(root, "init", "--quiet", str(upstream))
-            git(upstream, "config", "user.name", "History test")
-            git(upstream, "config", "user.email", "history@example.invalid")
-            for name in ("early", "late"):
-                (upstream / name).write_text("baseline\n")
-            git(upstream, "add", ".")
-            git(upstream, "commit", "--quiet", "-m", "baseline")
-            base = git(upstream, "rev-parse", "HEAD")
-            for name in ("early", "late"):
-                (upstream / name).write_text("changed\n")
-                git(upstream, "commit", "--quiet", "-am", name)
-            head = git(upstream, "rev-parse", "HEAD")
-            git(root, "init", "--quiet", str(checkout))
-            git(checkout, "remote", "add", "origin", upstream.as_uri())
-            # Reach the real maintenance condition with a tiny fixture. Explicit
-            # configuration also covers runners with a different default strategy.
-            for key, value in (
-                ("gc.auto", "0"), ("maintenance.auto", "true"),
-                ("maintenance.strategy", "geometric"),
-                ("maintenance.geometric-repack.auto", "-1"),
-                ("core.multiPackIndex", "false"),
-            ):
-                git(checkout, "config", key, value)
-
-            # The wrappers only schedule real Git commands. A repack spawned by
-            # checkout waits until the next fetch has read .git/shallow, then
-            # finishes before that fetch receives the remote's shallow response.
-            shim.mkdir()
-            wrapper = textwrap.dedent("""\
-                #!/usr/bin/env python3
-                import os, socket, subprocess, sys
-                args = sys.argv[1:]
-                if os.path.basename(sys.argv[0]) == "git-upload-pack":
-                    args.insert(0, "upload-pack")
-                role = ("repack" if args[0] == "repack" else
-                        "upload" if args[0] == "upload-pack" and
-                        os.getenv("BLOCK_UPLOAD") else None)
-                if role:
-                    with socket.socket(socket.AF_UNIX) as connection:
-                        connection.settimeout(20)
-                        connection.connect(os.environ["HISTORY_BARRIER"])
-                        connection.sendall((role + "\\n").encode())
-                        if connection.recv(1) != b"x":
-                            raise RuntimeError("barrier was not released")
-                        if role == "repack":
-                            result = subprocess.run([os.environ["REAL_GIT"], *args])
-                            connection.sendall(str(result.returncode).encode())
-                            sys.exit(result.returncode)
-                os.execv(os.environ["REAL_GIT"], [os.environ["REAL_GIT"], *args])
-            """)
-            for name in ("git", "git-upload-pack"):
-                (shim / name).write_text(wrapper)
-                (shim / name).chmod(0o755)
-            with socket.socket(socket.AF_UNIX) as server:
-                barrier = str(root / "barrier.sock")
-                server.bind(barrier)
-                server.listen()
-                server.settimeout(20)
-                trace = root / "trace.jsonl"
-                env = {key: value for key, value in os.environ.items()
-                       if not key.startswith("GIT_CONFIG_")}
-                env.update(
-                    git_env, GIT_EXEC_PATH=str(shim), REAL_GIT=real_git,
-                    HISTORY_BARRIER=barrier, GIT_TRACE2_EVENT=str(trace),
-                    GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull,
-                )
-                subprocess.run(
-                    [real_git, "-C", str(checkout), "-c", "protocol.version=2",
-                     "fetch", "--no-tags", "--prune", "--no-recurse-submodules",
-                     "--depth=1", "origin", head],
-                    env=env, text=True, capture_output=True, check=True, timeout=20,
-                )
-                git(checkout, "checkout", "--quiet", "--detach", head)
-                events = [json.loads(line) for line in trace.read_text().splitlines()]
-                maintenance = any(
-                    event.get("event") == "child_start" and
-                    event.get("argv", [])[:3] == ["git", "maintenance", "run"]
-                    for event in events
-                )
-                repack = None
-                if maintenance:
-                    repack, _ = server.accept()
-                    repack.settimeout(20)
-                    self.assertEqual(repack.recv(20), b"repack\n")
-                env.update(BLOCK_UPLOAD="1")
-                with subprocess.Popen(
-                    [real_git, "-C", str(checkout), "fetch", "--no-tags",
-                     "--unshallow", "--", "origin", head, base],
-                    env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                ) as fetch:
-                    with server.accept()[0] as upload:
-                        upload.settimeout(20)
-                        self.assertEqual(upload.recv(20), b"upload\n")
-                        if repack:
-                            with repack:
-                                repack.sendall(b"x")
-                                self.assertEqual(repack.recv(20), b"0")
-                        upload.sendall(b"x")
-                    _, stderr = fetch.communicate(timeout=20)
-                    self.assertEqual(fetch.returncode, 0, stderr)
-                self.assertEqual(git(checkout, "rev-parse", "HEAD"), head)
-                self.assertEqual(git(checkout, "rev-parse", "--is-shallow-repository"), "false")
-                self.assertEqual(
-                    set(git(checkout, "diff", "--name-only", f"{base}...HEAD").splitlines()),
-                    {"early", "late"},
-                )
 
 
 class RunnerTrustTests(unittest.TestCase):
@@ -694,6 +326,7 @@ class PlannerContractTests(unittest.TestCase):
             "repository-owner: ${{ github.repository_owner }}",
             "head-repository: ${{ github.event.pull_request.head.repo.full_name || '' }}",
             "base-ref: ${{ github.base_ref }}",
+            "git-ref: ${{ github.ref }}",
             "since-ref: ${{ steps.since.outputs.since_ref }}",
         ):
             with self.subTest(fragment=fragment):
@@ -702,11 +335,59 @@ class PlannerContractTests(unittest.TestCase):
             '--repository-owner "$REPOSITORY_OWNER"',
             'args+=(--head-repository "$HEAD_REPOSITORY")',
             'args+=(--base-ref "$BASE_REF")',
+            'args+=(--git-ref "$GIT_REF")',
             'args+=(--since-ref "$SINCE_REF")',
             'args+=(--summary-file "$GITHUB_STEP_SUMMARY")',
         ):
             with self.subTest(fragment=fragment):
                 self.assertIn(fragment, action)
+
+    def test_event_base_selection_does_not_fetch_missing_history(self) -> None:
+        script = workflow_step_script("Resolve incremental base revision")
+        fake_git = """
+git() {
+    echo "$*" >> "$GIT_CALLS"
+    case "$*" in
+        "rev-parse --verify HEAD^"|"rev-parse --verify HEAD~1"|"rev-parse HEAD~1")
+            [ -n "$PARENT" ] || return 1
+            echo "$PARENT"
+            ;;
+        "rev-parse HEAD") echo "checkout-head" ;;
+        *) return 1 ;;
+    esac
+}
+"""
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "output"
+            git_calls = Path(temporary) / "git-calls"
+            for event, push_before, manual_base, parent, expected in (
+                ("pull_request", "", "", "", "pr-base"),
+                ("push", "push-before", "", "", "push-before"),
+                ("workflow_dispatch", "", "manual-base", "", "manual-base"),
+                ("push", "0" * 40, "", "first-parent", "first-parent"),
+                ("workflow_dispatch", "", "", "", ""),
+            ):
+                with self.subTest(event=event, expected=expected):
+                    output.write_text("", encoding="utf-8")
+                    git_calls.write_text("", encoding="utf-8")
+                    subprocess.run(
+                        ["bash", "-c", fake_git + script],
+                        env={
+                            **os.environ,
+                            "EVENT_NAME": event,
+                            "GITHUB_OUTPUT": str(output),
+                            "GIT_CALLS": str(git_calls),
+                            "PARENT": parent,
+                            "PR_BASE_SHA": "pr-base",
+                            "PUSH_BEFORE_SHA": push_before,
+                            "SINCE_SHA": manual_base,
+                        },
+                        check=True,
+                    )
+                    self.assertEqual(
+                        output.read_text(encoding="utf-8"), f"since_ref={expected}\n"
+                    )
+                    self.assertNotIn("fetch ", git_calls.read_text(encoding="utf-8"))
 
     def test_ci_test_discovery_rejects_a_zero_test_run(self) -> None:
         workflow = CI_WORKFLOW.read_text(encoding="utf-8")

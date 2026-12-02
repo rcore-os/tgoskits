@@ -72,8 +72,7 @@ AxVisor+StarryOS、AxVisor+Linux 真机器人场景各使用独立矩阵行。�
 ```mermaid
 flowchart TD
     checkout[Checkout code] --> preflight[自托管或容器环境检查]
-    preflight --> history[增量命令按需补齐 Git 历史]
-    history --> cache[按需恢复 Rust cache]
+    preflight --> cache[按需恢复 Rust cache]
     cache --> artifact[按需下载和恢复 tg-xtask]
     artifact --> command[Run command]
     command -->|成功且为 producer| upload[打包并上传 tg-xtask artifact]
@@ -82,9 +81,7 @@ flowchart TD
 
 自托管预检确认 `rustc`、`cargo` 可用；KVM 行还检查 `/dev/kvm` 的读写权限。容器预检按 `container_preflight` 检查 Git、用户态 QEMU 和交叉编译器；它不等于已经执行了内核 QEMU 测试。
 
-`fetch_depth` 来自矩阵。配置中的 `full` 会由 planner 转为托管环境的完整历史或自托管环境的浅历史策略，不能仅从单词 `full` 推断 checkout 实际参数。使用 `SINCE_REF` 的增量命令在执行前还会经过 `Prepare incremental Git history`：浅检出取回当前提交和基准的完整祖先，完整检出只补取缺失的基准，再确认二者的合并基准。准备失败会直接终止任务，避免因缺少历史而意外扩大为全量检查；这一步不改变检出的提交。
-
-`run.env` 通过 Git 的 `GIT_CONFIG_COUNT` 配置环境把 `maintenance.auto` 设为 `false`，从 `Checkout code` 的第一次 fetch 起覆盖整个 job。Git 2.54 默认采用 geometric 维护策略，checkout 设置的 `gc.auto=0` 无法阻止该策略的后台 repack；后台进程会改写 `.git/shallow`，可能与后续取历史操作冲突。在后续步骤才禁用维护不能收回已经派生的后台进程，因此配置放在 job 环境中。这里保留原来的历史范围与错误传播，不依赖重试或忽略 fetch 错误。
+`fetch_depth` 来自矩阵。配置中的 `full` 在 GitHub 托管环境使用完整历史，在自托管环境使用两层历史。Std 和 Clippy 使用 `incremental`，由 planner 按主工作流的 `CI_INCREMENTAL_FETCH_DEPTH` 展开为 50 层。
 
 ### 2.2 命令与凭据
 
@@ -96,7 +93,7 @@ flowchart TD
 
 `run-sync-lint` 成功后，把 `target/debug/tg-xtask` 打包成 `tg-xtask-bin` artifact。声明 `download_xtask_bin_artifact` 的后续行下载、解包并检查可执行文件；这与 `Swatinem/rust-cache` 的依赖缓存不是同一个机制。
 
-当消费者命令是单行 `cargo xtask ...` 时，执行器可以改写为 `target/debug/tg-xtask ...`。多行命令不会自动逐行改写，因此 Starry 等清单会显式写出二进制路径。新增消费者时要同时核对 producer、job 依赖和命令形态。
+当消费者命令是单行 `cargo xtask ...` 时，执行器可以改写为 `target/debug/tg-xtask ...`。Std 和 Clippy 的共享脚本通过 `USE_XTASK_BIN` 使用已下载的二进制。多行命令由消费者显式调用 artifact 中的二进制，例如 Starry 清单中的部分检查。
 
 exclusive 套件行禁用 artifact 依赖并直接调用 `cargo xtask`。自托管行的 `cache_key` 始终为空；只有显式非空键才启用 Rust cache，主 CI 只在 `main` 或 `dev` 的 push 下允许保存该缓存。
 
@@ -116,26 +113,7 @@ Starry、AxVisor 的资产层还会选择 `CasePipeline` 并准备 rootfs、over
 cpu-local/ax-cpu 的 feature 传播和 rustc cfg，不替代另一 profile 的真实 QEMU runtime
 验证。
 
-### 3.2 标准库分片
-
-完整白名单的标准库测试由 `run_std_test_command()` 选择软件包，再由
-`StdTestShard` 按已选集合的顺序分片；同一软件包的全部 feature profiles
-仍由原 `run_std_tests()` 执行。未指定分片时，`cargo xtask test` 保持完整串行执行。
-增量与分片组合时先应用 `--since`，因此各份必须使用相同源码与比较基准。
-
-`cargo xtask test --shard 1/4` 选择四份中的第一份，编号从1开始。
-`INDEX/TOTAL` 要求两个正整数且 `INDEX <= TOTAL`；非法参数在执行前拒绝。
-第一个已选包进入第一份，之后轮流分配；原顺序在每份内保留。
-合法空分片打印说明并成功退出，未运行测试的 feature profile 仍按原规则判为失败。
-
-`.github/ci/checks/workspace.toml` 声明全部四份，每份保留60分钟 job 期限。
-`scripts/test/ci_std.sh` 只准备原 sfdisk 前置条件并转交任务工具，第一份显式启用
-`--with-auxiliary-checks`，独立执行原下载、cross-test、qperf 与 prebuild 检查一次。
-分片不省略白名单成员、增长测试的故障切点或持久化屏障；Workspace 门禁继续要求
-全部分片成功，失败或取消不能被其他份的成功代替。独立 job 需要各自构建，实际耗时
-取决于调度、编译和共享 I/O；分片不承诺减少累计计算开销。
-
-### 3.3 运行与判定
+### 3.2 运行与判定
 
 测试配置里的 `success_regex`、`fail_regex` 和 `timeout` 属于用例协议。比如 Starry 分组系统测试要求最终的 `STARRY_GROUPED_TESTS_PASSED`，并把 panic、锁依赖致命错误和 `STARRY_GROUPED_TEST_FAILED:` 作为失败信号；看到前面某个子测试打印成功，不能代替最终分组结果。
 
