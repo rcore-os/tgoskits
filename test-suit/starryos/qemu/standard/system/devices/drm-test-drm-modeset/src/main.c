@@ -365,20 +365,23 @@ static int timed_vblank_child(int fd)
     union drm_wait_vblank wait = {0};
     wait.req.type = _DRM_VBLANK_RELATIVE;
     wait.req.sequence = 100000;
-    struct timespec start, end;
-    clock_gettime(CLOCK_MONOTONIC, &start);
+    uint64_t start_ns, end_ns;
+    if (!monotonic_time_ns(&start_ns))
+        return 1;
     alarm(6);
     errno = 0;
     long result = syscall(SYS_ioctl, fd, DRM_IOCTL_WAIT_VBLANK, &wait);
     int err = errno;
     alarm(0);
-    clock_gettime(CLOCK_MONOTONIC, &end);
-    long elapsed_ms = (end.tv_sec - start.tv_sec) * 1000
-                      + (end.tv_nsec - start.tv_nsec) / 1000000;
-    if (result == -1 && err == EBUSY && elapsed_ms >= 2500 && elapsed_ms < 5500)
+    if (!monotonic_time_ns(&end_ns) || end_ns < start_ns)
+        return 1;
+    uint64_t elapsed_ns = end_ns - start_ns;
+    /* The kernel's three-second timeout bounds its wait, not when this
+     * process next runs. Keep the early-timeout check and hang guard. */
+    if (result == -1 && err == EBUSY && elapsed_ns >= 2500000000ULL)
         return 0;
-    printf("  INFO | timed WAIT_VBLANK result=%ld errno=%d elapsed_ms=%ld\n",
-           result, err, elapsed_ms);
+    printf("  INFO | timed WAIT_VBLANK result=%ld errno=%d elapsed_ns=%llu\n",
+           result, err, (unsigned long long)elapsed_ns);
     fflush(stdout);
     return 1;
 }
@@ -776,7 +779,11 @@ int main(void)
     CHECK(expected_edge_ns >= flip_edge_ns && expected_edge_ns - flip_edge_ns < 1000,
           "flip timestamp identifies its sequence's vblank edge");
 
-    usleep(120000); /* 约 7 个 vblank 周期 */
+    union drm_wait_vblank rate_wait = {0};
+    rate_wait.req.type = _DRM_VBLANK_RELATIVE;
+    rate_wait.req.sequence = 8;
+    CHECK_RET(syscall(SYS_ioctl, fd, DRM_IOCTL_WAIT_VBLANK, &rate_wait), 0,
+              "wait for eight vblank sequences before the second rate sample");
     struct drm_crtc_get_sequence gseq2 = { .crtc_id = crtc_ids[0] };
     uint64_t second_before_ns = 0, second_after_ns = 0;
     sequence_clock_ok &= monotonic_time_ns(&second_before_ns);
@@ -788,8 +795,8 @@ int main(void)
         second_before_ns <= second_after_ns;
     CHECK(sequence_window_valid, "sequence queries have monotonic timing bounds");
     if (sequence_window_valid) {
-        /* Each ioctl samples an instant inside its monotonic bracket. Use
-         * those bounds instead of assuming that usleep resumes on time.
+        /* Each ioctl samples an instant inside its monotonic bracket. The
+         * wait completes at an actual vblank, with no scheduling-time bound.
          * Floor/ceil cover the unknown phase within one vblank period. */
         uint64_t elapsed_min_ns = second_before_ns - first_after_ns;
         uint64_t elapsed_max_ns = second_after_ns - first_before_ns;
@@ -808,6 +815,8 @@ int main(void)
         CHECK(seq_delta >= minimum_delta && seq_delta <= maximum_delta,
               "sequence advances at the advertised mode rate over measured time");
     }
+    CHECK(gseq2.sequence >= gseq1.sequence + 8,
+          "the completed relative wait advances at least eight sequences");
     CHECK(gseq2.sequence_ns > gseq1.sequence_ns, "sequence_ns monotonic");
 
     struct drm_crtc_get_sequence gseq_bad = { .crtc_id = 0xdeadbeef };
