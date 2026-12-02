@@ -19,10 +19,21 @@ pub fn enumerate_by_controller_with_info<'a>(
     controller: &'a mut PcieController,
     range: Option<core::ops::Range<usize>>,
 ) -> impl Iterator<Item = EnumeratedEndpoint> + 'a {
+    enumerate_by_controller_skipping(controller, range, |_| false)
+}
+
+/// Enumerates endpoints while leaving claimed functions' BARs intact.
+/// Bridge traversal and multifunction discovery still use all headers.
+pub fn enumerate_by_controller_skipping<'a>(
+    controller: &'a mut PcieController,
+    range: Option<core::ops::Range<usize>>,
+    skip_endpoint: impl FnMut(PciAddress) -> bool + 'a,
+) -> impl Iterator<Item = EnumeratedEndpoint> + 'a {
     let range = range.unwrap_or(0..0x100);
 
     PciIterator {
         root: controller,
+        skip_endpoint,
         segment: 0,
         bus_max: (range.end - 1) as _,
         next_bus: range.start + 1,
@@ -46,8 +57,9 @@ pub struct PciIntxRoute {
     pub root_pin: u8,
 }
 
-pub(crate) struct PciIterator<'a> {
+struct PciIterator<'a, F> {
     root: &'a mut PcieController,
+    skip_endpoint: F,
     segment: u16,
     stack: Vec<Bridge>,
     bus_max: u8,
@@ -57,7 +69,7 @@ pub(crate) struct PciIterator<'a> {
     is_finish: bool,
 }
 
-impl<'a> Iterator for PciIterator<'a> {
+impl<F: FnMut(PciAddress) -> bool> Iterator for PciIterator<'_, F> {
     type Item = EnumeratedEndpoint;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -89,7 +101,7 @@ impl<'a> Iterator for PciIterator<'a> {
     }
 }
 
-impl<'a> PciIterator<'a> {
+impl<F: FnMut(PciAddress) -> bool> PciIterator<'_, F> {
     fn get_current_valid(&mut self) -> Option<PciConfigSpace> {
         let address = self.address();
         let header_base = PciHeaderBase::new(self.root, address)?;
@@ -97,6 +109,9 @@ impl<'a> PciIterator<'a> {
 
         match header_base.header_type() {
             pci_types::HeaderType::Endpoint => {
+                if (self.skip_endpoint)(address) {
+                    return None;
+                }
                 let bl = self.root.bar_allocator.as_mut();
                 let ep = Endpoint::new(header_base, bl);
                 Some(PciConfigSpace::Endpoint(ep))

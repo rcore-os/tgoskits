@@ -293,9 +293,11 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
                         termios,
                         matches!(cmd, TCSETSF | TCSETSW),
                     )?;
+                    let mut ldisc = self.ldisc.lock();
                     if cmd == TCSETSF {
-                        self.ldisc.lock().drain_input()?;
+                        ldisc.drain_input()?;
                     }
+                    ldisc.on_termios_updated();
                 }
                 TCSETS2 | TCSETSF2 | TCSETSW2 => {
                     let termios = Arc::new((arg as *const Termios2).vm_read(current)?);
@@ -306,9 +308,11 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
                         termios,
                         matches!(cmd, TCSETSF2 | TCSETSW2),
                     )?;
+                    let mut ldisc = self.ldisc.lock();
                     if cmd == TCSETSF2 {
-                        self.ldisc.lock().drain_input()?;
+                        ldisc.drain_input()?;
                     }
+                    ldisc.on_termios_updated();
                 }
                 TIOCGPGRP => {
                     let foreground = self

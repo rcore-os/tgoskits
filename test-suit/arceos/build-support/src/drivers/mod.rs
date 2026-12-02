@@ -27,6 +27,17 @@ pub fn generate_bindings() {
     if let Some(batch) = batch {
         assert_eq!(selected[0].id, batch, "batch and member selection disagree");
     }
+    let case_values = suite
+        .batches
+        .values()
+        .flat_map(|batch| &batch.tests)
+        .map(|test| format!("{:?}", test.id))
+        .collect::<Vec<_>>()
+        .join(", ");
+    println!("cargo::rustc-check-cfg=cfg(driver_case, values({case_values}))");
+    for test in &selected[0].tests {
+        println!("cargo::rustc-cfg=driver_case={:?}", test.id);
+    }
     let output = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
     fs::write(output.join("selected_drivers.rs"), generate(&selected[0]))
         .expect("write driver calls");

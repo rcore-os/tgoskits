@@ -243,9 +243,9 @@ preserve Linux's distinction between elapsed-time and calendar-time semantics.
 
 ## Validation
 
-The deterministic regression is
-`qemu/system/syscall-test-clock-settime`. It directly invokes
-`SYS_clock_settime` and verifies:
+The original deterministic regression was
+`qemu/system/syscall-test-clock-settime`. It directly invoked
+`SYS_clock_settime` and verified the following behavior.
 
 - `EINVAL` wins over `EFAULT` for a non-settable clock;
 - a bad realtime pointer returns `EFAULT`;
@@ -272,11 +272,13 @@ The deterministic regression is
 - the original clock is restored using monotonic elapsed time.
 
 Before implementation, the AArch64 run failed deterministically with
-`Unimplemented syscall: clock_settime`. The required command is:
+`Unimplemented syscall: clock_settime`. The current gate runs `clock_settime01`
+from LTP for forward and backward adjustments in the libc and raw syscall
+variants. The other assertions above describe the original test.
 
 ```sh
 cargo xtask starry test qemu --arch aarch64 \
-  -c qemu/system/syscall-test-clock-settime
+  -c qemu/system/ltp-syscalls/clock_settime01
 ```
 
 The physical-board acceptance flow booted Linux, prepared and deployed a native
