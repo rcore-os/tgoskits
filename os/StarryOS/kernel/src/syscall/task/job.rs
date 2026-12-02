@@ -59,10 +59,7 @@ pub fn sys_setsid(current: &UserTaskRef) -> StarryResult<isize> {
     // Linux clears signal->tty when a process successfully creates a new
     // session; the previous session's terminal relationship remains owned by
     // that session until its last member leaves or explicitly detaches it.
-    current
-        .as_thread()
-        .proc_data
-        .clear_controlling_terminal();
+    current.as_thread().proc_data.clear_controlling_terminal();
     Ok(current_view(current)
         .visible_session_number(&session.identity())
         .expect("new session is visible to its creator")
@@ -100,6 +97,16 @@ pub fn sys_setpgid(
         .transpose()?;
 
     let proc = target.resolve(current)?;
+    let caller_proc = &current.as_thread().proc_data.proc;
+    let is_self = alloc::sync::Arc::ptr_eq(&proc, caller_proc);
+    if !is_self {
+        let is_direct_child = proc
+            .parent()
+            .is_some_and(|parent| alloc::sync::Arc::ptr_eq(&parent, caller_proc));
+        if !is_direct_child {
+            return Err(StarryError::NoSuchProcess);
+        }
+    }
     // Linux setpgid(): a session leader keeps the group it leads.
     if proc.group().session().sid().pid_number() == proc.pid().pid_number() {
         return Err(StarryError::OperationNotPermitted);
