@@ -27,6 +27,7 @@
 use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
 use core::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::atomic::{AtomicBool, Ordering},
     task::Waker,
 };
 
@@ -54,7 +55,7 @@ use crate::{
     ip_tos::{EgressIpTosKey, clear_egress_ip_tos, set_egress_ip_tos},
     options::{Configurable, GetSocketOption, SetSocketOption},
     request_poll,
-    rx_meta::{ReceivedTrafficClass, received_traffic_class},
+    rx_meta::{ReceivedTrafficClass, received_ipv4_ttl, received_traffic_class},
 };
 
 /// Buffered state for MSG_MORE corking: captures the target endpoint
@@ -80,6 +81,8 @@ pub struct UdpSocket {
 
     /// Shared socket options and blocking helpers.
     general: GeneralOptions,
+    /// Standalone receive switch; packet publication uses the socket-set lock.
+    recv_ttl: AtomicBool,
     /// Multiplexes protocol and timer wakeups to owned poll registrations.
     poll_state: Arc<PollSet>,
     /// Generation published for each socket readiness wake.
@@ -107,6 +110,7 @@ impl UdpSocket {
             peer_addr: Mutex::new(None),
 
             general: GeneralOptions::new(2, 2, 17), // SOCK_DGRAM
+            recv_ttl: AtomicBool::new(false),
             poll_state: Arc::new(PollSet::new()),
             readiness_version: ReadinessVersion::new(),
             tos_keys: RawSpinLock::new(Vec::new()),
@@ -220,6 +224,9 @@ impl Configurable for UdpSocket {
             return Ok(true);
         }
         match option {
+            O::RecvTtl(enabled) => {
+                **enabled = self.recv_ttl.load(Ordering::Relaxed);
+            }
             O::Ttl(ttl) => {
                 self.with_smol_socket(|socket| {
                     **ttl = socket.hop_limit().unwrap_or(64);
@@ -249,6 +256,9 @@ impl Configurable for UdpSocket {
             return Ok(true);
         }
         match option {
+            O::RecvTtl(enabled) => {
+                self.recv_ttl.store(*enabled, Ordering::Relaxed);
+            }
             O::Ttl(ttl) => {
                 self.with_smol_socket(|socket| {
                     socket.set_hop_limit(Some(*ttl));
@@ -542,24 +552,29 @@ impl SocketOps for UdpSocket {
                             }
                         }
 
-                        if let Some(cmsg) = options.cmsg.as_deref_mut()
-                            && let Some(traffic_class) = received_traffic_class(meta.meta)
-                        {
-                            match traffic_class {
-                                ReceivedTrafficClass::Ipv4(tos)
-                                    if self.general.recv_traffic_class() =>
-                                {
-                                    cmsg.push(Box::new(IpCmsg::Ipv6TrafficClass(tos)));
+                        if let Some(cmsg) = options.cmsg.as_deref_mut() {
+                            if self.recv_ttl.load(Ordering::Relaxed)
+                                && let Some(ttl) = received_ipv4_ttl(meta.meta)
+                            {
+                                cmsg.push(Box::new(IpCmsg::Ipv4Ttl(ttl)));
+                            }
+                            if let Some(traffic_class) = received_traffic_class(meta.meta) {
+                                match traffic_class {
+                                    ReceivedTrafficClass::Ipv4(tos)
+                                        if self.general.recv_traffic_class() =>
+                                    {
+                                        cmsg.push(Box::new(IpCmsg::Ipv6TrafficClass(tos)));
+                                    }
+                                    ReceivedTrafficClass::Ipv4(tos) if self.general.recv_tos() => {
+                                        cmsg.push(Box::new(IpCmsg::Ipv4Tos(tos)));
+                                    }
+                                    ReceivedTrafficClass::Ipv6(tclass)
+                                        if self.general.recv_traffic_class() =>
+                                    {
+                                        cmsg.push(Box::new(IpCmsg::Ipv6TrafficClass(tclass)));
+                                    }
+                                    _ => {}
                                 }
-                                ReceivedTrafficClass::Ipv4(tos) if self.general.recv_tos() => {
-                                    cmsg.push(Box::new(IpCmsg::Ipv4Tos(tos)));
-                                }
-                                ReceivedTrafficClass::Ipv6(tclass)
-                                    if self.general.recv_traffic_class() =>
-                                {
-                                    cmsg.push(Box::new(IpCmsg::Ipv6TrafficClass(tclass)));
-                                }
-                                _ => {}
                             }
                         }
 
@@ -608,14 +623,7 @@ impl SocketOps for UdpSocket {
 impl Pollable for UdpSocket {
     fn poll(&self) -> IoEvents {
         request_poll();
-        let Some(local_addr) = self.local_addr.try_lock() else {
-            return IoEvents::empty();
-        };
-        if local_addr.is_none() {
-            return IoEvents::empty();
-        }
-        drop(local_addr);
-
+        // A first send can bind implicitly; writability only needs TX space.
         let mut events = IoEvents::empty();
         self.with_smol_socket(|socket| {
             events.set(IoEvents::IN, socket.can_recv());
