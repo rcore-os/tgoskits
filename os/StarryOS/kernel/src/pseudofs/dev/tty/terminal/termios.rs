@@ -212,6 +212,23 @@ impl Termios2 {
         }
         baudrate_from_constant(self.cflag() & CBAUD)
     }
+
+    #[cfg(all(test, not(axtest)))]
+    pub(crate) fn with_canonical(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.termios.c_lflag |= ICANON;
+        } else {
+            self.termios.c_lflag &= !ICANON;
+        }
+        self
+    }
+
+    #[cfg(all(test, not(axtest)))]
+    pub(crate) fn with_vmin_vtime(mut self, vmin: u8, vtime: u8) -> Self {
+        self.termios.c_cc[linux_raw_sys::general::VMIN as usize] = vmin;
+        self.termios.c_cc[linux_raw_sys::general::VTIME as usize] = vtime;
+        self
+    }
 }
 
 fn baudrate_from_constant(speed: speed_t) -> Option<u32> {

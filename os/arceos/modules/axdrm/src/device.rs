@@ -34,7 +34,7 @@ use kdrm_core::{
     drm_simple_kms_helper_types_upstream::{DrmSimpleDisplayPipe, DrmSimpleDisplayPipeFuncs},
     drm_simple_kms_helper_upstream::drm_simple_display_pipe_init,
     drm_vblank_upstream::drm_vblank_init,
-    uapi_drm_consts::{DRM_FORMAT_XRGB8888, DRM_MODE_CONNECTOR_VIRTUAL},
+    uapi_drm_consts::DRM_MODE_CONNECTOR_VIRTUAL,
 };
 
 use crate::backend::{fence, gem, kms, virtgpu};
@@ -476,6 +476,10 @@ unsafe fn init_drm_device(drm: *mut DrmDevice, private: &DriverPrivate) -> i32 {
     if drm.is_null() {
         return -drm_kapi::config::EINVAL;
     }
+    let formats = match kms::scanout_formats(private.output) {
+        Ok(formats) => formats,
+        Err(error) => return error,
+    };
     // SAFETY: `drm` is verified non-null and points to a newly allocated `DrmDevice`.
     // KMS records inside `private` have stable addresses for the device's lifetime.
     unsafe {
@@ -508,7 +512,6 @@ unsafe fn init_drm_device(drm: *mut DrmDevice, private: &DriverPrivate) -> i32 {
         }
         (*connector).helper_private = ptr::addr_of!(CONNECTOR_HELPER_FUNCS) as *mut _;
 
-        let formats = [DRM_FORMAT_XRGB8888];
         let ret = drm_simple_display_pipe_init(
             drm,
             private.pipe.get(),

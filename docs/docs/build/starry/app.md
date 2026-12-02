@@ -74,6 +74,8 @@ cargo xtask starry app qemu [options]
 
 `--all` 与 `-t` 互斥，且不包含 `benchmarks/starry/` 下的 nightly 性能用例。每个选中的应用使用其目录内的 `qemu-{arch}.toml` 和 `build-*.toml` 配置，复用 StarryOS 测试的资产准备流程（rootfs 注入、ELF 依赖同步、Grouped runner 生成）。
 
+`pip` 应用的 `prebuild.sh` 从安装 Python 的同一份 Alpine 根目录复制 `libexpat.so.1`，供 `ensurepip` 导入 `pyexpat` 时使用。运行 `cargo xtask starry app qemu -t pip --arch x86_64`，看到 `STARRY_PIP_STAGE_3: venv-pip OK` 即表示默认虚拟环境已创建，且其中的 pip 可以启动。
+
 ## 5. App Board
 
 `app board` 选择单个板端应用，并通过 ostool-server 完成部署和运行。
