@@ -163,6 +163,9 @@ impl UdpReceiver {
     pub(super) fn close(&self) {
         self.closed.store(true, Ordering::Release);
         self.clear();
+        // Closing smoltcp used to notify its public receive registration.
+        // That registration is private now, so the owned queue must notify it.
+        self.notify_readers();
     }
 
     /// Discards unpublished data when a bind transaction rolls back.
@@ -213,13 +216,17 @@ impl UdpReceiver {
                 }
             };
             if accepted {
-                self.readiness_version.publish();
-                // The existing deferred notifier wakes applications only after
-                // the outer protocol/socket locks have been released.
-                defer_poll_wake(self.poll_state.clone(), IoEvents::IN);
+                self.notify_readers();
             }
         }
         debug_assert!(!socket.can_recv());
+    }
+
+    fn notify_readers(&self) {
+        self.readiness_version.publish();
+        // Only the existing deferred notifier runs here; application wakes
+        // execute after the outer protocol/socket locks have been released.
+        defer_poll_wake(self.poll_state.clone(), IoEvents::IN);
     }
 }
 
