@@ -1269,6 +1269,33 @@ fn take_virtio_transport_with_intx_policy(
     expected: DeviceType,
     mask_intx_after_match: bool,
 ) -> Result<(PciTransport, EndpointConfigAccess), OnProbeError> {
+    let (bdf, config_access) = take_virtio_pci_endpoint(endpoint, expected)?;
+    config_access.update_command(|mut command| {
+        command.insert(
+            CommandRegister::IO_ENABLE
+                | CommandRegister::MEMORY_ENABLE
+                | CommandRegister::BUS_MASTER_ENABLE,
+        );
+        if mask_intx_after_match {
+            command.insert(CommandRegister::INTERRUPT_DISABLE);
+        }
+        command
+    });
+    remember_taken_endpoint_config(&config_access);
+    let mut root = PciRoot::new(config_access.clone_for_handoff());
+    let transport = PciTransport::new::<VirtIoHalImpl, _>(&mut root, bdf).map_err(|err| {
+        OnProbeError::other(format!(
+            "failed to create VirtIO PCI transport at {bdf}: {err:?}"
+        ))
+    })?;
+    Ok((transport, config_access))
+}
+
+#[cfg(virtio_dev)]
+pub(crate) fn take_virtio_pci_endpoint(
+    endpoint: &mut EndpointRc,
+    expected: DeviceType,
+) -> Result<(DeviceFunction, EndpointConfigAccess), OnProbeError> {
     match (endpoint.vendor_id(), endpoint.device_id()) {
         (0x1af4, 0x1000..=0x107f) => {}
         _ => return Err(OnProbeError::NotMatch),
@@ -1288,21 +1315,8 @@ fn take_virtio_transport_with_intx_policy(
         )));
     }
 
-    if mask_intx_after_match {
-        mask_intx(endpoint);
-    }
-    enable_virtio_pci_command(endpoint);
-
     let config_access = EndpointConfigAccess::new(bdf, endpoint.take());
-    remember_taken_endpoint_config(&config_access);
-
-    let mut root = PciRoot::new(config_access.clone_for_handoff());
-    let transport = PciTransport::new::<VirtIoHalImpl, _>(&mut root, bdf).map_err(|err| {
-        OnProbeError::other(format!(
-            "failed to create VirtIO PCI transport at {bdf}: {err:?}"
-        ))
-    })?;
-    Ok((transport, config_access))
+    Ok((bdf, config_access))
 }
 
 #[cfg(virtio_dev)]
@@ -1325,26 +1339,6 @@ fn remember_taken_endpoint_config(access: &EndpointConfigAccess) {
             access.bdf
         );
     }
-}
-
-#[cfg(virtio_dev)]
-fn mask_intx(endpoint: &mut EndpointRc) {
-    endpoint.update_command(|mut command| {
-        command.insert(CommandRegister::INTERRUPT_DISABLE);
-        command
-    });
-}
-
-#[cfg(virtio_dev)]
-fn enable_virtio_pci_command(endpoint: &mut EndpointRc) {
-    endpoint.update_command(|mut command| {
-        command.insert(
-            CommandRegister::IO_ENABLE
-                | CommandRegister::MEMORY_ENABLE
-                | CommandRegister::BUS_MASTER_ENABLE,
-        );
-        command
-    });
 }
 
 #[cfg(virtio_dev)]
@@ -1378,7 +1372,7 @@ struct TakenEndpointConfig {
 }
 
 #[cfg(virtio_dev)]
-struct EndpointConfigAccess {
+pub(crate) struct EndpointConfigAccess {
     bdf: DeviceFunction,
     endpoint: Arc<RawSpinLock<Endpoint>>,
 }

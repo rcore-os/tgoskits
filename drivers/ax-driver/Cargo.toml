@@ -20,8 +20,10 @@ iommu-dma-test = ["arm-smmu-v3"]
 
 block = ["dep:ax-sync", "dep:rdif-block"]
 net = ["dep:ax-sync", "dep:rd-net"]
-audio-playback = ["dep:rdif-audio"]
-intel-hda = ["audio-playback", "pci", "dep:intel-hda", "intel-hda/rdif"]
+audio = ["dep:rdif-audio"]
+intel-hda = ["audio", "pci", "dep:intel-hda", "intel-hda/rdif"]
+sg200x-audio = ["audio", "dep:sg200x-audio"]
+virtio-snd = ["audio", "pci", "virtio", "dep:virtio-snd"]
 display = ["dep:rdif-display", "dep:rdif-gpu"]
 gpu = ["display"]
 input = ["dep:rdif-input"]
@@ -221,6 +223,7 @@ rockchip-soc = { workspace = true, optional = true }
 sdhci-host = { workspace = true, optional = true }
 sdmmc-host = { workspace = true, optional = true }
 sdmmc-protocol = { workspace = true, default-features = false, optional = true }
+sg200x-audio = { workspace = true, optional = true }
 sg200x-bsp = { workspace = true, optional = true }
 sha1 = { workspace = true, optional = true }
 some-serial = { workspace = true, optional = true }
@@ -229,6 +232,7 @@ tock-registers = { workspace = true, optional = true }
 thiserror.workspace = true
 virtio-gpu = { workspace = true, optional = true }
 virtio-drivers = { workspace = true, optional = true }
+virtio-snd = { workspace = true, optional = true }
 zerocopy = { workspace = true, optional = true }
 
 [dev-dependencies]

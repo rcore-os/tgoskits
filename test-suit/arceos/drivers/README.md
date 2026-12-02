@@ -1,6 +1,6 @@
 # ArceOS驱动集成测试
 
-本目录是normal方式的驱动测试程序，实际驱动实现位于仓库根drivers目录。当前仅x86_64 QEMU；Q35、cpu=max、UEFI、512MiB、SMP1、freestanding/无内核TLS。默认一次启动执行两项功能，保留两个单项诊断名称。
+本目录是normal方式的驱动测试程序，实际驱动实现位于仓库根drivers目录。Intel HDA 使用 x86_64 Q35、cpu=max、UEFI、512MiB、SMP1；VirtIO Sound 分别运行于 x86_64 Q35 与 aarch64 `virt`。所有镜像均为 freestanding，不启用内核 TLS。ACPICA 与 HDA 输出验收共用一次启动；HDA 双工采集及两个 VirtIO 架构因设备后端或目标架构不同而独立启动。
 
 ```text
 drivers/
@@ -10,19 +10,31 @@ drivers/
 ├── src/
 │   ├── main.rs                 唯一薄入口，整批结束后退出
 │   ├── acpica.rs               原ACPICA测试，run入口
-│   └── intel_hda.rs            原HDA测试，run入口
+│   ├── audio.rs                真实IRQ注册和事件驱动service辅助
+│   ├── intel_hda.rs            HDA播放波形与双工采集
+│   └── virtio_snd.rs           VirtIO四流共享队列与流间隔离
 ├── build-x86_64-unknown-none.toml
-├── qemu-x86_64.toml             共同运行环境及波形捕获
+├── build-aarch64-unknown-none-softfloat.toml
+├── qemu-*.toml                  各批次运行环境及音频后端
 └── README.md
 
 x86-q35                         1次启动，2项
 ├── acpica-interpreter           AML解释、通知、退出同步
-└── intel-hda                    播放、取消、关闭及4096帧输出
+└── intel-hda                    PCI INTx、显式播放、排空及4096帧输出
+
+x86-q35-hda-duplex               1次独立启动
+└── hda-duplex                   双工跨DMA环、采集哨兵、单侧停止与重开
+
+virtio-snd-x86_64                1次启动，virtio-sound-pci streams=4
+└── virtio-snd                    两播放/两采集共享队列、pending Abort与重开
+
+aarch64-virtio-sound             1次启动，virtio-sound-pci streams=4
+└── virtio-snd-aarch64            与x86相同的跨架构流隔离验收
 ```
 
 ## 登记与执行
 
-suite.toml顶部run_order决定启动顺序，batches下嵌套tests决定批内顺序。tests登记ID、名称、唯一函数入口及追加features；pcm_waveform声明该成员需要宿主验证输出。Cargo维护真实依赖：目前共同包启用两项所需依赖并集，单项选择只改变生成调用，不取消共同运行能力或设备。
+suite.toml顶部run_order决定启动顺序，batches下嵌套tests决定批内顺序。tests登记ID、名称、唯一函数入口及追加features；pcm_waveform声明该成员需要宿主验证输出。Cargo维护真实依赖：批次启用所选成员所需的依赖。宿主按清单配置 QEMU，构建脚本只生成所选成员的调用和条件编译标记。
 
 Cargo.toml的package.metadata.axbuild.qemu_suite显式选择axbuild的通用declared执行器，package、features、环境与完成协议由suite.toml提供。目标build.rs通过arceos-test-build构建依赖生成绑定，不引用axbuild私有源码。AX_DRIVERS_BATCH/CASES进入构建身份，避免单项/整批混用产物；批次顺序和单项名称只有清单一处登记。
 
@@ -32,22 +44,27 @@ Cargo.toml的package.metadata.axbuild.qemu_suite显式选择axbuild的通用decl
 
 ACPICA运行真实解释器和ArceOS线程/分配器/计时，输入为合成ACPI表/AML，检查初始化唯一性、设备ID/资源解析、Notify回调与退出排空。它不验证真实主板固件或实际ACPI IO/PCI/SCI操作。Engine退出及后台工作排空完成后才开始HDA。
 
-HDA通过公共Playback接口运行QEMU设备，保留配置、提交拷贝、完成顺序、排空、取消和shutdown后的状态检查。原48kHz、双声道、1024帧/周期、4周期保持。内核打印INTEL_HDA_QEMU_OK后，宿主还须检查完整4096帧WAV的格式、声道、内容和顺序，输出PCM_WAVEFORM_OK；只看内核标记不能认定整项成功。
+HDA 通过新 `rdif-audio` 能力接口运行真实 QEMU 设备。WAV 工况要求 PCI INTx、显式 `start`、写入后立即清零调用方缓冲、全部4096帧硬件进度和 `Drain`；宿主还校验完整 WAV 格式、声道、内容、顺序和静音边界。QEMU 配置明确使用 `msi=off`，防止测试误走 MSI。双工工况使用 `-audiodev none`，播放与采集都跨越 DMA 环；采集要求真实组 IRQ、有效静音帧和有效区间外的哨兵不变，然后单独停止采集、确认播放继续，再重开采集。
 
-单项ACPICA仍保留共同音频设备和捕获后端，但不调用HDA，不要求不存在的音频输出；选择HDA或整批必须有有效host_pcm_waveform配置并验证。临时WAV在target下独占创建，成功/失败后均清理，不手写第二个-audiodev。波形验证不代表物理声卡可听效果，无需扬声器。
+VirtIO Sound 根据四条实际 `StreamInfo` 选取共同支持的48kHz立体声S16配置，要求两条播放流共享TX组、两条采集流共享RX组。测试交错不同长度的流数据，pending 时 Abort 并重开一路，逐流核对帧进度，确认同组其他流继续推进。x86_64 和 aarch64 各运行一次。
+
+单项 ACPICA 仍保留共同 HDA 设备和 WAV 捕获后端，但不调用 HDA，不要求不存在的音频输出；选择 `intel-hda` 或整批时，必须验证 `host_pcm_waveform`。临时 WAV 在 target 下独占创建，成功/失败后均清理，不手写第二个 `-audiodev`。波形验证不代表物理声卡可听效果，无需扬声器。
 
 ## 命令
 
 在tgoskits根目录：
 
 ```bash
-# 默认整批，两项共一次启动
+# x86_64 的三种启动环境，ACPICA 与 HDA 波形共用一次启动
 cargo xtask arceos test qemu --arch x86_64 --test-group drivers
 
 # 显式批次或单项
 cargo xtask arceos test qemu --arch x86_64 --test-group drivers --test-case x86-q35
 cargo xtask arceos test qemu --arch x86_64 --test-group drivers --test-case acpica-interpreter
 cargo xtask arceos test qemu --arch x86_64 --test-group drivers --test-case intel-hda
+cargo xtask arceos test qemu --arch x86_64 --test-group drivers --test-case hda-duplex
+cargo xtask arceos test qemu --arch x86_64 --test-group drivers --test-case virtio-snd
+cargo xtask arceos test qemu --arch aarch64 --test-group drivers --test-case virtio-snd-aarch64
 
 # 多选去重，执行顺序仍由清单决定，只启动一次
 cargo xtask arceos test qemu --arch x86_64 --test-group drivers --test-case intel-hda,acpica-interpreter,intel-hda
@@ -58,7 +75,7 @@ cargo xtask arceos test qemu --arch x86_64 --test-group drivers --plan
 
 plan输出JSON，展示架构、所选成员、features、生成环境/构建身份、配置及是否验证波形。保存文件请写已忽略的target目录。未知、空和不支持架构的显式选择报错，不静默跳过。
 
-CI的drivers组仍使用原ubuntu-base runner和空cache_key，只执行一个共同批次，不重复跑单项。PCI/音频轮询的时间要求不放宽，不改模拟器制造通过；共享宿主长停顿导致的真实失败须记录首错。
+CI的drivers组使用原ubuntu-base runner和空cache_key，按声明运行各目标批次，不重复跑单项。PCI/音频中断进度必须来自真实 IRQ 回调；超时失败不通过轮询或放宽时间门限掩盖。
 
 ## 新增、修改和删除
 
