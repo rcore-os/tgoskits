@@ -250,3 +250,25 @@ writev07 8
 clone05 1
 # LTP 20260529 testcases/kernel/syscalls/write/write01.c: complete upstream assertions.
 write01 1
+# capget02.c: five invalid inputs.
+capget02 5
+# clock_settime01.c: forward and backward steps in both libc and raw variants.
+clock_settime01 4
+# fsync01.c: ten writes on each of ext4, tmpfs and vfat.
+fsync01 30
+# fsync03.c: five descriptor and file-type errors.
+fsync03 5
+# mq_notify01.c: seven notification and error scenarios.
+mq_notify01 7
+# mq_timedsend01.c: seventeen send scenarios in both libc and raw variants.
+mq_timedsend01 34
+# mq_unlink01.c: four success and error scenarios.
+mq_unlink01 4
+# openat203.c: nine invalid open_how and path inputs.
+openat203 9
+# rt_sigqueueinfo02.c: invalid signal, si_code and target.
+rt_sigqueueinfo02 3
+# rt_sigtimedwait01.c and libs/sigwait/tse_sigwait.c: thirteen scenarios, nineteen checks.
+rt_sigtimedwait01 19
+# setrlimit02.c: invalid resource and unprivileged hard-limit increase.
+setrlimit02 2

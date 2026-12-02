@@ -159,6 +159,8 @@ populate_overlay() {
     fi
 
     copy_runtime_dependencies /usr/bin/python3
+    # ensurepip imports pyexpat, which loads Expat separately from the interpreter.
+    copy_file_to_overlay /usr/lib/libexpat.so.1 0644
 
     # Copy Python standard library
     local pyver

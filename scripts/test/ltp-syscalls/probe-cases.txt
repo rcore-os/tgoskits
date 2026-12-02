@@ -6,12 +6,14 @@ alarm02
 alarm05
 alarm06
 arch_prctl01
+bind01
 bind04
 bpf_map01
 bpf_prog01
 brk01
 cap_bounds
 capget01
+capget02
 capset02
 check_keepcaps01
 chmod01
@@ -22,6 +24,7 @@ clock_nanosleep01
 clock_nanosleep02
 clock_nanosleep03
 clock_nanosleep04
+clock_settime01
 clock_settime02
 clone01
 clone02
@@ -114,6 +117,7 @@ fork14
 fsopen01
 fstat02
 fstatfs01
+fsync01
 fsync03
 ftruncate03
 futex_cmp_requeue01
@@ -153,6 +157,7 @@ io_pgetevents02
 io_setup02
 io_submit03
 io_uring03
+ioctl01
 ioctl_fiemap01
 kill03
 landlock06
@@ -190,8 +195,11 @@ mprotect03
 mprotect04
 mprotect05
 mq_notify01
+mq_timedsend01
+mq_unlink01
 msgctl12
 msgget01
+msgget03
 msgrcv07
 msgsnd02
 nanosleep01
@@ -204,7 +212,9 @@ open08
 open11
 open13
 openat01
+openat201
 openat202
+openat203
 pause01
 perf_event_open01
 perf_event_open02
@@ -271,6 +281,7 @@ read04
 readdir01
 readlinkat01
 readlinkat02
+recvfrom01
 recvmsg01
 recvmsg02
 rename03
@@ -284,6 +295,8 @@ rmdir02
 rt_sigaction01
 rt_sigprocmask01
 rt_sigqueueinfo01
+rt_sigqueueinfo02
+rt_sigtimedwait01
 rt_tgsigqueueinfo01
 sched_get_priority_max01
 sched_get_priority_max02
@@ -313,6 +326,7 @@ sched_setscheduler04
 sched_yield01
 seccomp01
 sendmmsg01
+sendmsg01
 sendto01
 set_mempolicy01
 setns01
@@ -323,9 +337,13 @@ setpgid03
 setpriority01
 setresuid01
 setreuid01
+setrlimit01
+setrlimit02
 setsid01
+setsockopt01
 setuid01
 shmat01
+shmctl02
 shmctl03
 sigaltstack01
 signalfd01

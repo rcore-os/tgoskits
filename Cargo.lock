@@ -211,6 +211,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 
 [[package]]
+name = "alsa-pcm-uapi"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+]
+
+[[package]]
 name = "android_system_properties"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -367,6 +374,7 @@ dependencies = [
  "ax-alloc",
  "ax-driver",
  "ax-hal",
+ "ax-runtime",
  "ax-std",
 ]
 
@@ -985,6 +993,7 @@ dependencies = [
  "sdhci-host",
  "sdmmc-host",
  "sdmmc-protocol",
+ "sg200x-audio",
  "sg200x-bsp",
  "sg200x-pwm",
  "sha1 0.11.0",
@@ -995,6 +1004,7 @@ dependencies = [
  "tock-registers 0.10.1",
  "virtio-drivers",
  "virtio-gpu",
+ "virtio-snd",
  "x86",
  "zerocopy",
 ]
@@ -6709,7 +6719,7 @@ dependencies = [
 
 [[package]]
 name = "rdif-audio"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rdif-base",
  "thiserror 2.0.21",
@@ -7760,6 +7770,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sg200x-audio"
+version = "0.1.0"
+dependencies = [
+ "dma-api",
+ "mbarrier",
+ "mmio-api",
+ "rdif-audio",
+ "spin",
+]
+
+[[package]]
 name = "sg200x-bsp"
 version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8110,6 +8131,7 @@ dependencies = [
 name = "starry-kernel"
 version = "0.12.1"
 dependencies = [
+ "alsa-pcm-uapi",
  "anyhow",
  "ax-alloc",
  "ax-block",
@@ -8178,6 +8200,7 @@ dependencies = [
  "ouroboros",
  "rand 0.10.3",
  "rbpf",
+ "rdif-audio",
  "rdif-block",
  "rdif-gpu",
  "rdif-pinctrl",
@@ -9507,6 +9530,18 @@ dependencies = [
  "rdif-display",
  "rdif-gpu",
  "thiserror 2.0.21",
+ "virtio-drivers",
+ "zerocopy",
+]
+
+[[package]]
+name = "virtio-snd"
+version = "0.1.0"
+dependencies = [
+ "mbarrier",
+ "mmio-api",
+ "rdif-audio",
+ "spin",
  "virtio-drivers",
  "zerocopy",
 ]

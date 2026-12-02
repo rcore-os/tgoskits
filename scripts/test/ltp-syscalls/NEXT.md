@@ -1,5 +1,7 @@
 # Starry syscall 测试续迁记录
 
+最新一轮按 syscall 接管的记录见[第 6 节](#6-按系统调用接管)。
+
 ## 1. 范围与基准
 
 本轮从 `origin/dev e8c2e66466682528d64e4b8102d5940333beaabb` 开始，继续上一轮已合入的 PR #2322。LTP 固定为 `20260529`、提交 `3a64d78f58bdceba93ed321e91215fb969a047ed`；Linux 对照仍为 v7.1、提交 `8cd9520d35a6c38db6567e97dd93b1f11f185dc6`。本轮先按名称审计 `bugfix-*`，首个可在现有功能内修复的普通缺陷为 `linkat` 绝对目标路径错误校验 `newdirfd`；完成该修复及此前成功迁移后停止新增候选。
@@ -208,3 +210,29 @@ x86_64 修复前日志为 `/tmp/starry-ltp-next-evidence/` 中本轮基线输出
 `final-system-audit.json` 确认完整运行没有重复程序、已删除原程序残留或普通安装目录中的保留项遗漏。本轮保留的 161 个原程序中，155 个在普通套件实际执行，另 6 个维持既有 `starry-known-fail` 安装位置，不属于默认 system 执行集合。loongarch64 的 termios 测试在成功标记前输出 NUL 字节，离线核对解析时仅去除该前导字节，不修改原日志或运行器判定。
 
 `integrity-audit.json` 核对全部 295 条本轮处置、293 个原目录和 466 个删除文件的初始源码哈希；保留源文件、混合目录构建引用和正式清单一致。`git diff --check` 与文档站点 `npm run build` 通过。最终累计验证没有失败，不需要撤销已通过迁移；重基前的 aarch64 perf 失败保留为阶段记录，本次新基线完整验证通过。
+
+## 6. 按系统调用接管
+
+本轮从 `origin/dev 893317d7a4` 开始，提交前变基到 `9120e2ca1c`，处理 `qemu/system` 下以 `syscall-test` 命名的 C 测试。固定 LTP 仍为 `20260529`。逐程序的对应关系和覆盖差异记录在 [`migration.csv`](migration.csv)。
+
+### 6.1 现有正式用例
+
+当正式集合中已有通过的同一 syscall 用例时，删除相应的原生程序，旧程序中 LTP 未覆盖的输入和后置条件随之退出门禁。已有正式 LTP 用例接管 15 个原生程序。三个同时测试其他 syscall 的程序去掉已接管的子段，继续执行其余 syscall。Orange Pi 5 Plus 的指令缓存板测把共享源文件移入板测目录。它仍通过 `exec-cache` 验证实板结果。
+
+### 6.2 新候选
+
+新候选沿用 `ltp-syscalls` 的版本检查、退出状态、逐断言完成数和文件系统完成数。`probe-cases.txt` 记录探测范围。x86_64 探测了 39 个用例，其中 12 个尚未接入正式集合的用例通过。四架构共同通过的 11 个用例进入 `cases.txt`，接管另外 11 个原生程序及原混合程序的 `openat2` 子段。共同 LTP 集合从 176 增至 187 个用例，共用现有启动批次。
+
+这些用例在 x86_64、AArch64、RISC-V 和 LoongArch 上均达到下列完成数量。`minimum-passes.txt` 取自固定上游源码，`filesystem-passes.txt` 要求 `fsync01` 在 ext4、tmpfs、vfat 各完成 10 项断言。
+
+| LTP 用例 | 每架构 TPASS | 接管的 syscall |
+| --- | ---: | --- |
+| `capget02` | 5 | `capget` |
+| `clock_settime01` | 4 | `clock_settime` |
+| `fsync01`、`fsync03` | 30、5 | `fsync` |
+| `mq_notify01`、`mq_timedsend01`、`mq_unlink01` | 7、34、4 | `mq_notify`、`mq_timedsend`、`mq_unlink` |
+| `openat203` | 9 | `openat2` |
+| `rt_sigqueueinfo02`、`rt_sigtimedwait01` | 3、19 | `rt_sigqueueinfo`、`rt_sigtimedwait` |
+| `setrlimit02` | 2 | musl `setrlimit` 进入 `prlimit64` |
+
+`getrlimit03` 在 x86_64、AArch64 和 RISC-V 各通过 16 项断言，在 LoongArch 上因上游所选旧入口返回 `ENOSYS` 而被 wrapper 判为失败。原生的 `syscall-test-getrlimit-legacy` 保留。其他候选中的失败包括 `accept4_01` 的 `socketcall` 变体缺失、`clock_getres01` 的报警时钟不可用，以及 `sync_file_range01` 在 `/dev/null` 上意外返回成功。相关原生程序仍由原路径执行。
