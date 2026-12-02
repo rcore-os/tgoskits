@@ -33,6 +33,8 @@ qperf-metrics = ["ax-runtime/qperf-metrics"]
 uaccess-lock-regression = []
 rknpu = ["ax-driver/rknpu"]
 jpeg = ["ax-driver/jpeg"]
+audio = ["ax-driver/audio", "dep:alsa-pcm-uapi", "dep:rdif-audio"]
+sg2002-audio = ["audio", "sg2002", "ax-driver/sg200x-audio"]
 rga = ["ax-driver/rga", "dep:rockchip-rga"]
 k230-kpu = ["ax-hal/riscv-thead-mae", "dep:k230-kpu"]
 dynamic_debug = []
@@ -56,6 +58,8 @@ axtest-coverage = ["ax-alloc/alloc-audit", "dep:axtest", "axtest/coverage"]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(axtest)', 'cfg(axtest_coverage)', 'cfg(feature, values("ax-std"))'] }
 
 [dependencies]
+alsa-pcm-uapi = { workspace = true, optional = true }
+rdif-audio = { workspace = true, optional = true }
 ax-block = { workspace = true, features = ["cache"] }
 axtest = { workspace = true, optional = true }
 ax-alloc = { workspace = true }

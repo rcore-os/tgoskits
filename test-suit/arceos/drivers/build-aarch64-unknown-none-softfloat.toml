@@ -1,0 +1,5 @@
+package = "arceos-driver-tests"
+target = "aarch64-unknown-none-softfloat"
+freestanding = true
+features = ["ax-std"]
+max_cpu_num = 4

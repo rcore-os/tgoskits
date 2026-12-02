@@ -257,6 +257,11 @@ pub trait FileLike: Pollable + DowncastSync {
         Err(StarryError::InvalidInput)
     }
 
+    /// Rejects vectored I/O for devices with a different vector wire format.
+    fn validate_vectored_io(&self, _len: usize) -> StarryResult {
+        Ok(())
+    }
+
     fn stat(&self) -> StarryResult<Kstat> {
         Ok(Kstat::default())
     }

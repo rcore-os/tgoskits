@@ -16,7 +16,8 @@ thiserror.workspace = true
 rdif-audio = { workspace = true, optional = true }
 
 [package.metadata.clippy]
-configurations = [{ name = "x86_64-none", target = "x86_64-unknown-none" }]
+configurations = [{ name = "x86_64-none", target = "x86_64-unknown-none", features = ["rdif"] }]
 
 [features]
+default = ["rdif"]
 rdif = ["dep:rdif-audio"]
