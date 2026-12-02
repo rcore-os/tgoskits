@@ -269,6 +269,8 @@ impl CloneArgs {
         if flags.contains(CloneFlags::NEWCGROUP) && !curr_thread.cred().has_cap_sys_admin() {
             return Err(StarryError::OperationNotPermitted);
         }
+        let scheduling = curr_thread.scheduling_state();
+        let child_timer_slack_ns = scheduling.timer_slack_ns();
         let (child_policy, child_reset_on_fork) =
             fork_schedule_policy(curr.base_policy(), curr.reset_on_fork())?;
         let child_nice = match child_policy {
@@ -282,6 +284,7 @@ impl CloneArgs {
             curr.affinity(),
             child_reset_on_fork,
         );
+        drop(scheduling);
 
         #[cfg(target_arch = "riscv64")]
         let child_fp_state = {
@@ -487,7 +490,8 @@ impl CloneArgs {
             parent_cred,
             curr_thread.signal().blocked(),
             scope,
-        )?;
+        )?
+        .with_inherited_timer_slack(child_timer_slack_ns);
         thr.set_nice(child_nice);
         if flags.contains(CloneFlags::CHILD_CLEARTID) {
             thr.set_clear_child_tid(child_tid);
