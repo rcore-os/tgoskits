@@ -426,6 +426,27 @@ impl TtyWrite for PtyWriter {
         // `closing()` published the hangup before the peer can observe it.
         unsafe { self.endpoint.peer_readable.wake(IoEvents::IN) };
     }
+
+    fn update_termios(
+        &self,
+        old: &Termios2,
+        new: &Termios2,
+        drain: bool,
+        publish: &mut dyn FnMut(),
+    ) -> crate::StarryResult<()> {
+        if drain {
+            self.drain()?;
+        }
+        self.termios_changed(old, new)?;
+        publish();
+        if self.4 {
+            // The master shares `Terminal::termios` with the slave's
+            // interrupt-driven line discipline; wake its input pump so a
+            // canonical -> non-canonical update flushes any buffered line.
+            unsafe { self.2.wake(IoEvents::IN) };
+        }
+        Ok(())
+    }
 }
 
 fn read_pty_buffer(consumer: &mut Cons<Buffer>, buf: &mut [u8]) -> usize {

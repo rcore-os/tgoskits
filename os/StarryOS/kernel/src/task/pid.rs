@@ -1125,13 +1125,6 @@ impl PidIdentity {
         )
     }
 
-    pub(crate) fn is_exited(&self) -> bool {
-        matches!(
-            self.state.lock_irqsave().process_lifecycle,
-            ProcessLifecycle::Zombie(_) | ProcessLifecycle::Reaping | ProcessLifecycle::Reaped
-        )
-    }
-
     pub(crate) fn is_reaped(&self) -> bool {
         matches!(
             self.state.lock_irqsave().process_lifecycle,

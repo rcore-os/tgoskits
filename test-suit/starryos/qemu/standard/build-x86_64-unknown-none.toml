@@ -1,6 +1,8 @@
 target = "x86_64-unknown-none"
 log = "Warn"
 features = [
+  "starry-kernel/audio",
+  "ax-driver/virtio-snd",
   "ax-runtime/display",
   "ax-driver/ahci",
   "ax-driver/intel-net",

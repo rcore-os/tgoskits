@@ -138,17 +138,33 @@ impl<R: TtyRead, W: TtyWrite> Tty<R, W> {
             location,
         });
         let session = pg.session();
-        if !session.try_set_terminal_with(|| {
-            self.terminal.job_control.set_session(&pg.session())?;
-            *self.binding.lock_irqsave() = Some(Arc::downgrade(&binding));
-            Ok::<_, StarryError>(binding.clone())
-        })? {
-            return Err(StarryError::ResourceBusy);
+        let mut foreground_changed = false;
+        if !session.try_acquire_terminal_with(
+            |existing| {
+                existing
+                    .downcast_ref::<BoundTty<R, W>>()
+                    .is_some_and(|bound| Arc::ptr_eq(&bound.tty.terminal, &self.terminal))
+            },
+            || {
+                self.terminal
+                    .job_control
+                    .set_session(&session)
+                    .map_err(|error| match error {
+                        StarryError::ResourceBusy => StarryError::OperationNotPermitted,
+                        other => other,
+                    })?;
+                foreground_changed = self.terminal.job_control.publish_foreground(&pg)?;
+                *self.binding.lock_irqsave() = Some(Arc::downgrade(&binding));
+                if let Some(proc_data) = proc.identity().live_data() {
+                    proc_data.set_controlling_terminal(binding.clone());
+                }
+                Ok::<_, StarryError>(binding.clone())
+            },
+        )? {
+            return Err(StarryError::OperationNotPermitted);
         }
-
-        self.terminal.job_control.set_foreground(&pg).unwrap();
-        if let Some(proc_data) = proc.identity().live_data() {
-            proc_data.set_controlling_terminal(binding);
+        if foreground_changed {
+            self.terminal.job_control.notify_foreground();
         }
         Ok(())
     }
@@ -292,9 +308,11 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
                         termios,
                         matches!(cmd, TCSETSF | TCSETSW),
                     )?;
+                    let mut ldisc = self.ldisc.lock();
                     if cmd == TCSETSF {
-                        self.ldisc.lock().drain_input()?;
+                        ldisc.drain_input()?;
                     }
+                    ldisc.on_termios_updated();
                 }
                 TCSETS2 | TCSETSF2 | TCSETSW2 => {
                     let termios = Arc::new((arg as *const Termios2).vm_read(current)?);
@@ -305,9 +323,11 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
                         termios,
                         matches!(cmd, TCSETSF2 | TCSETSW2),
                     )?;
+                    let mut ldisc = self.ldisc.lock();
                     if cmd == TCSETSF2 {
-                        self.ldisc.lock().drain_input()?;
+                        ldisc.drain_input()?;
                     }
+                    ldisc.on_termios_updated();
                 }
                 TIOCGPGRP => {
                     let foreground = self

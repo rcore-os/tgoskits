@@ -143,6 +143,7 @@ struct drm_event_vblank {
 #define DRM_MODE_PROP_ENUM          (1 << 3)
 #define DRM_EVENT_FLIP_COMPLETE     0x02
 #define DRM_FORMAT_XRGB8888         0x34325258
+#define DRM_FORMAT_ARGB8888         0x34325241
 
 /* CRTC vblank sequence clock uapi（include/uapi/drm/drm.h，Linux 4.12+）。 */
 struct drm_crtc_get_sequence {
@@ -669,7 +670,13 @@ int main(void)
         .handles = { cdumb.handle, 0, 0, 0 },
         .pitches = { cdumb.pitch, 0, 0, 0 },
     };
-    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &fb), 0, "ADDFB2");
+    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &fb), 0, "ADDFB2 XRGB view");
+    uint32_t xrgb_fb_id = fb.fb_id;
+    /* Keep the XRGB view live while using ARGB views of the same allocation. */
+    fb.fb_id = 0;
+    fb.pixel_format = DRM_FORMAT_ARGB8888;
+    CHECK_RET(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_ADDFB2, &fb), 0,
+              "ADDFB2 ARGB view of the same dumb buffer");
     struct drm_mode_crtc setcrtc = {
         .crtc_id = crtc_ids[0], .fb_id = fb.fb_id,
         .mode_valid = 1, .mode = modes[0],
@@ -684,7 +691,7 @@ int main(void)
      * detect stale bindings. Both framebuffers may share the same GEM pages. */
     struct drm_mode_fb_cmd2 next_fb = fb;
     next_fb.fb_id = 0;
-    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &next_fb), 0, "ADDFB2 flip target");
+    CHECK_RET(ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &next_fb), 0, "ADDFB2 ARGB flip target");
 
     struct drm_crtc_get_sequence before_flip = { .crtc_id = crtc_ids[0] };
     CHECK_RET(ioctl(fd, DRM_IOCTL_CRTC_GET_SEQUENCE, &before_flip), 0,
@@ -1242,6 +1249,9 @@ int main(void)
     };
     CHECK_ERR(ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &bad_fb), ENOENT,
               "SETCRTC rejects nonexistent fb_id");
+
+    CHECK_RET(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_RMFB, &xrgb_fb_id), 0,
+              "release the independent XRGB view");
 
     /* Linux lastclose restores an in-kernel DRM client when one exists, but
      * does not promise to reset user KMS state on drivers without such a client. */
