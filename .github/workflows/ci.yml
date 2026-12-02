@@ -422,7 +422,7 @@ jobs:
       - plan_ci
       - static_checks
     if: >-
-      always() &&
+      !cancelled() &&
       needs.plan_ci.result == 'success' &&
       needs.plan_ci.outputs.should_run == 'true' &&
       needs.plan_ci.outputs.workspace_required == 'true' &&
@@ -445,7 +445,7 @@ jobs:
       - plan_ci
       - static_checks
     if: >-
-      always() &&
+      !cancelled() &&
       needs.plan_ci.result == 'success' &&
       needs.plan_ci.outputs.should_run == 'true' &&
       needs.plan_ci.outputs.arceos_required == 'true' &&
@@ -468,7 +468,7 @@ jobs:
       - plan_ci
       - static_checks
     if: >-
-      always() &&
+      !cancelled() &&
       needs.plan_ci.result == 'success' &&
       needs.plan_ci.outputs.should_run == 'true' &&
       needs.plan_ci.outputs.starry_required == 'true' &&
@@ -494,7 +494,7 @@ jobs:
       - plan_ci
       - static_checks
     if: >-
-      always() &&
+      !cancelled() &&
       needs.plan_ci.result == 'success' &&
       needs.plan_ci.outputs.should_run == 'true' &&
       needs.plan_ci.outputs.axvisor_required == 'true' &&
