@@ -75,6 +75,9 @@ pub enum NetError {
     /// No interface owns the address, or no route reaches the destination.
     #[error("network device or address does not exist")]
     NoSuchDeviceOrAddress,
+    /// No usable route exists for the requested source and destination.
+    #[error("network is unreachable")]
+    NetworkUnreachable,
     /// The socket has no connected peer.
     #[error("socket is not connected")]
     NotConnected,
@@ -164,6 +167,7 @@ impl From<NetError> for IoError {
             NetError::NoMemory => Self::NoMemory,
             NetError::NoSuchDevice => Self::NoSuchDevice,
             NetError::NoSuchDeviceOrAddress => Self::NoSuchDeviceOrAddress,
+            NetError::NetworkUnreachable => Self::NoSuchDeviceOrAddress,
             NetError::NotConnected => Self::NotConnected,
             NetError::NotFound => Self::NotFound,
             NetError::NotADirectory => Self::NotADirectory,

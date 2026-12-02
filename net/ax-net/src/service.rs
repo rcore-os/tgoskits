@@ -58,6 +58,7 @@
 
 use alloc::{boxed::Box, format, string::String, sync::Arc, vec, vec::Vec};
 use core::{
+    net::Ipv4Addr,
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
     task::Waker,
     time::Duration,
@@ -77,7 +78,7 @@ use smoltcp::{
 };
 
 use crate::{
-    NetError, NetResult,
+    Ipv4SendPacketInfo, NetError, NetResult,
     addr::mask_from_prefix,
     config::{
         DeviceBinding, DnsServerEntry, DnsSource, InterfaceFlags, InterfaceId, InterfaceInfo,
@@ -87,6 +88,7 @@ use crate::{
     device::{ArpEntry, Device, TunShared, create_tap, create_tun, tap_mac},
     dhcp_server::{DhcpServer, parse_dhcp_packet},
     router::{NetDevStats, RouteDecision, Router, Rule, SharedRouteTable},
+    udp::receive::UdpIngress,
 };
 
 /// `IFNAMSIZ`, including the terminating NUL.
@@ -281,6 +283,69 @@ impl NetControl {
             debug_assert_eq!(interface.metric, route.metric);
         }
         Ok(route)
+    }
+
+    /// Validates one IPv4 datagram override without modifying socket defaults.
+    /// Linux validates an explicit source before looking up the output ifindex;
+    /// a source can belong to a different local interface than the chosen output.
+    pub(crate) fn ipv4_datagram_source(
+        &self,
+        destination: Ipv4Addr,
+        binding: DeviceBinding,
+        packet_info: Ipv4SendPacketInfo,
+    ) -> NetResult<(Ipv4Addr, InterfaceId)> {
+        let state = self.state.read();
+        let source = packet_info.source.filter(|source| !source.is_unspecified());
+        if let Some(source) = source {
+            if source.is_multicast() || source.is_broadcast() {
+                return Err(NetError::InvalidInput);
+            }
+            let local = state.interfaces.iter().any(|interface| {
+                interface.ipv4.is_some_and(|address| {
+                    address.address() == source
+                        || (interface.kind == InterfaceKind::Loopback
+                            && address.contains_addr(&source))
+                })
+            });
+            if !local {
+                return Err(NetError::NetworkUnreachable);
+            }
+        }
+        let output = packet_info.interface.or(binding.bound_if);
+        let requested = output
+            .map(|id| {
+                state
+                    .interfaces
+                    .iter()
+                    .find(|interface| interface.id == id)
+                    .ok_or(NetError::NoSuchDevice)
+            })
+            .transpose()?;
+        if requested.is_some_and(|interface| !interface.flags.contains(InterfaceFlags::UP)) {
+            return Err(NetError::NetworkUnreachable);
+        }
+        let routes = self.routes.read();
+        let route = routes.select_route_if(&destination.into(), |id| {
+            output.is_none_or(|output| output == id)
+                && state.interfaces.iter().any(|interface| {
+                    interface.id == id && interface.flags.contains(InterfaceFlags::UP)
+                })
+        });
+        if let Some(route) = route
+            && let IpAddress::Ipv4(preferred) = route.source
+        {
+            return Ok((source.unwrap_or(preferred), route.interface_id));
+        }
+        // An explicit output interface permits Linux's on-link route fallback.
+        // The router carries this exact ifindex with the datagram until dispatch.
+        if let Some(interface) = requested {
+            let preferred = interface.ipv4.map(|address| address.address());
+            return Ok((
+                source.or(preferred).unwrap_or(Ipv4Addr::UNSPECIFIED),
+                interface.id,
+            ));
+        }
+        Err(NetError::NetworkUnreachable)
     }
 
     fn commit_interface_update(
@@ -1006,7 +1071,7 @@ impl Service {
         self.dhcp.iter().any(|state| state.address.is_some())
     }
 
-    pub fn poll(&mut self, sockets: &mut SocketSet) -> bool {
+    pub fn poll(&mut self, sockets: &mut SocketSet, udp_ingress: &UdpIngress) -> bool {
         let timestamp = now();
         let mut dhcp_events = core::mem::take(&mut self.dhcp_events);
         let mut dhcp_server_replies = core::mem::take(&mut self.dhcp_server_replies);
@@ -1047,7 +1112,7 @@ impl Service {
         dhcp_server_replies.clear();
         self.dhcp_events = dhcp_events;
         self.dhcp_server_replies = dhcp_server_replies;
-        let socket_state_changed = self.poll_protocol(timestamp, sockets);
+        let socket_state_changed = self.poll_protocol(timestamp, sockets, udp_ingress);
         let dhcp_poll_next = self.poll_dhcp(timestamp);
 
         // Reap orphaned TCP sockets using the SocketSet already held by poll_until_idle().
@@ -1060,11 +1125,16 @@ impl Service {
             || router_rx_pending
     }
 
-    fn poll_protocol(&mut self, timestamp: Instant, sockets: &mut SocketSet) -> bool {
+    fn poll_protocol(
+        &mut self,
+        timestamp: Instant,
+        sockets: &mut SocketSet,
+        udp_ingress: &UdpIngress,
+    ) -> bool {
         self.iface.poll_maintenance(timestamp);
         let mut changed = false;
         loop {
-            match self.poll_ingress(timestamp, sockets) {
+            match self.poll_ingress(timestamp, sockets, udp_ingress) {
                 PollIngressSingleResult::None => break,
                 PollIngressSingleResult::PacketProcessed => {}
                 PollIngressSingleResult::SocketStateChanged => changed = true,
@@ -1082,15 +1152,19 @@ impl Service {
         &mut self,
         timestamp: Instant,
         sockets: &mut SocketSet,
+        udp_ingress: &UdpIngress,
     ) -> PollIngressSingleResult {
         // Only a packet already routed to loopback may use a local-prefix alias.
         // The protocol owner consumes exactly this next packet synchronously;
         // restore strict matching before returning or processing any egress.
         self.iface.set_any_ip(self.router.next_rx_is_loopback());
+        self.router.begin_ingress();
+        udp_ingress.begin();
         let result = self
             .iface
             .poll_ingress_single(timestamp, &mut self.router, sockets);
         self.iface.set_any_ip(false);
+        udp_ingress.finish(sockets, self.router.take_ingress_context());
         result
     }
 
