@@ -79,6 +79,16 @@ Success criterion: `run_node_carpet.sh` prints `TEST PASSED` on its final line i
 (`success_regex = (?m)^TEST PASSED\s*$`); any failure prints `TEST FAILED` (a
 `fail_regex`, so the run fails fast).
 
+> **On-target watchdog budget.** `run_node_carpet.sh` exports
+> `NODE_CARPET_WATCHDOG_MS=180000` before running the carpet. The carpet's global
+> watchdog is a hang detector, not a speed grade: the 367 checks run much slower
+> under the TCG-emulated guest (measured on riscv64: 43 s for the Node 24 carpet
+> process, 33 s for Node 22), and the 60 s JS default left only ~1.4x headroom,
+> so a slower host could fail a carpet that completes. Three minutes stays
+> bounded — a genuinely wedged run still fails the gate — while covering V8 and
+> host-speed variance. Native host runs of `node-carpet.js` keep the 60 s
+> default.
+
 > **Known risk — StarryOS V8 mmap pressure (#242).** Node/V8 reserves a large
 > virtual-memory "cage" at startup and is sensitive to the kernel `mmap` policy;
 > StarryOS issue #242 tracks V8 mmap pressure that has blocked heavier Node
