@@ -139,6 +139,8 @@ static void test_so_domain(void) {
     close(fd_udp);
 }
 
+int test_tcp_ipv4_ttl(void);
+
 /* ---- Main ---- */
 
 int main(void) {
@@ -148,6 +150,8 @@ int main(void) {
     /* P1: protocol / domain */
     test_so_protocol();
     test_so_domain();
+
+    CHECK_RET(test_tcp_ipv4_ttl(), 0, "TCP IPv4 TTL complete lifecycle");
 
     TEST_DONE();
 }

@@ -27,6 +27,7 @@
 use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
 use core::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    num::NonZeroU8,
     sync::atomic::{AtomicBool, Ordering},
     task::Waker,
 };
@@ -228,9 +229,12 @@ impl Configurable for UdpSocket {
                 **enabled = self.recv_ttl.load(Ordering::Relaxed);
             }
             O::Ttl(ttl) => {
-                self.with_smol_socket(|socket| {
-                    **ttl = socket.hop_limit().unwrap_or(64);
-                });
+                **ttl = self.with_smol_socket(|socket| {
+                    socket
+                        .hop_limit()
+                        .map(|value| NonZeroU8::new(value).ok_or(NetError::InvalidInput))
+                        .transpose()
+                })?;
             }
             O::SendBuffer(size) => {
                 **size = UDP_TX_BUF_LEN;
@@ -261,7 +265,7 @@ impl Configurable for UdpSocket {
             }
             O::Ttl(ttl) => {
                 self.with_smol_socket(|socket| {
-                    socket.set_hop_limit(Some(*ttl));
+                    socket.set_hop_limit(ttl.map(NonZeroU8::get));
                 });
             }
             _ => return Ok(false),

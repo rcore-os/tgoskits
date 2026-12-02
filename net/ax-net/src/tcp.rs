@@ -30,6 +30,7 @@ pub(crate) mod ip_options;
 use alloc::{sync::Arc, vec::Vec};
 use core::{
     net::{Ipv4Addr, SocketAddr},
+    num::NonZeroU8,
     sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering},
     task::Waker,
 };
@@ -44,7 +45,7 @@ use smoltcp::{
     iface::SocketHandle,
     socket::tcp as smol,
     time::Duration,
-    wire::{IpEndpoint, IpListenEndpoint, IpProtocol},
+    wire::{IpAddress, IpEndpoint, IpListenEndpoint, IpProtocol},
 };
 
 use self::ip_options::TcpIpOptions;
@@ -385,6 +386,9 @@ impl Configurable for TcpSocket {
         }
 
         match option {
+            O::Ttl(ttl) => {
+                **ttl = self.ip_options.ttl();
+            }
             O::RecvTtl(enabled) => {
                 **enabled = self.ip_options.recv_ttl();
             }
@@ -444,6 +448,19 @@ impl Configurable for TcpSocket {
         }
 
         match option {
+            O::Ttl(ttl) => {
+                let mut sockets = SOCKET_SET.inner.lock();
+                LISTEN_TABLE.freeze_ready_ip_options(&self.ip_options, &sockets);
+                self.ip_options.set_ttl(*ttl);
+                let socket: &mut smol::Socket = sockets.get_mut(self.handle);
+                if socket
+                    .remote_endpoint()
+                    .is_some_and(|peer| matches!(peer.addr, IpAddress::Ipv4(_)))
+                {
+                    socket.set_hop_limit(ttl.map(NonZeroU8::get));
+                }
+                LISTEN_TABLE.sync_pending_ipv4_ttl(&self.ip_options, &mut sockets);
+            }
             O::RecvTtl(enabled) => {
                 let sockets = SOCKET_SET.inner.lock();
                 LISTEN_TABLE.freeze_ready_ip_options(&self.ip_options, &sockets);
@@ -1054,6 +1071,9 @@ impl TcpSocket {
                     let mut service = get_service();
                     let context = service.iface.context();
                     self.with_smol_socket(|socket| {
+                        if matches!(remote_endpoint.addr, IpAddress::Ipv4(_)) {
+                            socket.set_hop_limit(self.ip_options.ttl().map(NonZeroU8::get));
+                        }
                         socket
                             .connect(context, remote_endpoint, bound_endpoint)
                             .map_err(|e| match e {

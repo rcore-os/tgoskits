@@ -1,16 +1,17 @@
 use alloc::vec;
+use core::num::NonZeroU8;
 
 use ax_net::{
     InterfaceId, SocketOps,
     options::{
-        Configurable, GetSocketOption, SetSocketOption, TcpCongestionControl, TcpInfo,
-        TcpInfoOptions, TcpState,
+        Configurable, DEFAULT_IP_TTL, GetSocketOption, SetSocketOption, TcpCongestionControl,
+        TcpInfo, TcpInfoOptions, TcpState,
     },
 };
 use bytemuck::AnyBitPattern;
 use linux_raw_sys::net::{
-    AF_INET6, IP_TOS, IPPROTO_IPV6, IPV6_RECVTCLASS, IPV6_TCLASS, IPV6_V6ONLY, TCP_CONGESTION,
-    TCP_INFO, TCPI_OPT_ECN, TCPI_OPT_ECN_SEEN, TCPI_OPT_SACK, TCPI_OPT_SYN_DATA,
+    AF_INET6, IP_TOS, IP_TTL, IPPROTO_IPV6, IPV6_RECVTCLASS, IPV6_TCLASS, IPV6_V6ONLY,
+    TCP_CONGESTION, TCP_INFO, TCPI_OPT_ECN, TCPI_OPT_ECN_SEEN, TCPI_OPT_SACK, TCPI_OPT_SYN_DATA,
     TCPI_OPT_TIMESTAMPS, TCPI_OPT_WSCALE, socklen_t, tcp_info,
 };
 
@@ -39,6 +40,58 @@ fn read_int_sockopt(
         return Err(StarryError::InvalidInput);
     }
     optval.cast::<i32>().read(current)
+}
+
+fn read_ip_ttl(
+    current: &crate::task::UserTaskRef,
+    optval: UserConstPtr<u8>,
+    optlen: socklen_t,
+) -> StarryResult<Option<NonZeroU8>> {
+    if (optlen as i32) <= 0 {
+        return Err(StarryError::InvalidInput);
+    }
+    let value = if optlen as usize >= size_of::<i32>() {
+        optval.cast::<i32>().read(current)?
+    } else {
+        i32::from(optval.read(current)?)
+    };
+    if value == -1 {
+        return Ok(None);
+    }
+    u8::try_from(value)
+        .ok()
+        .and_then(NonZeroU8::new)
+        .map(Some)
+        .ok_or(StarryError::InvalidInput)
+}
+
+fn write_ip_ttl(
+    current: &crate::task::UserTaskRef,
+    socket: &Socket,
+    optval: UserPtr<u8>,
+    optlen: UserPtr<socklen_t>,
+) -> StarryResult<()> {
+    let length = optlen.read(current)? as i32;
+    if length < 0 {
+        return Err(StarryError::InvalidInput);
+    }
+    let mut configured = None;
+    socket.get_option(GetSocketOption::Ttl(&mut configured))?;
+    let value = configured.map_or(DEFAULT_IP_TTL, NonZeroU8::get);
+    let written = match length {
+        0 => 0,
+        1..=3 => 1,
+        _ => size_of::<i32>() as socklen_t,
+    };
+    // Linux commits the output length before the value, including overlapping
+    // buffers and a value copy that faults after the length has been written.
+    optlen.write(current, written)?;
+    match written {
+        0 => Ok(()),
+        1 => optval.write(current, value),
+        _ => vm_write_slice(current, optval.as_ptr(), &i32::from(value).to_ne_bytes())
+            .map_err(Into::into),
+    }
 }
 
 fn normalize_ip_tos(value: i32) -> u8 {
@@ -380,7 +433,6 @@ macro_rules! call_dispatch {
             (PROTO_TCP, TCP_KEEPCNT) => TcpKeepCount as Int<u32>,
             (PROTO_TCP, TCP_USER_TIMEOUT) => TcpUserTimeout as Int<u32>,
 
-            (PROTO_IP, IP_TTL) => Ttl as Int<u8>,
             (PROTO_IP, IP_RECVTTL) => RecvTtl as IntBool,
             (PROTO_IP, linux_raw_sys::net::IP_RECVTOS) => RecvTos as IntBool,
             (PROTO_IP, IP_RECVERR) => RecvErr as IntBool,  // TODO: hardcoded false, no errqueue support
@@ -424,6 +476,11 @@ pub fn sys_getsockopt(
     optval: UserPtr<u8>,
     optlen: UserPtr<socklen_t>,
 ) -> crate::StarryResult<isize> {
+    if level == PROTO_IP && optname == IP_TTL {
+        let socket = Socket::from_fd(fd)?;
+        write_ip_ttl(current, &socket, optval, optlen)?;
+        return Ok(0);
+    }
     let optlen_ptr = optlen;
     let initial_optlen = optlen_ptr.read(current)?;
     let mut optlen = initial_optlen;
@@ -733,6 +790,11 @@ pub fn sys_setsockopt(
     }
 
     let socket = Socket::from_fd(fd)?;
+    if level == PROTO_IP && optname == IP_TTL {
+        let ttl = read_ip_ttl(current, optval, optlen)?;
+        socket.set_option(SetSocketOption::Ttl(&ttl))?;
+        return Ok(0);
+    }
     if level == PROTO_TCP && optname == TCP_INFO {
         return Err(StarryError::from(Errno::ENOPROTOOPT));
     }
