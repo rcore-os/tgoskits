@@ -293,6 +293,11 @@ impl Drop for UnpublishedThreadGuard<'_> {
 }
 
 impl TaskSystem {
+    /// Whether a saved scheduler continuation may resume on another CPU.
+    pub(crate) const fn has_multiple_cpus(&self) -> bool {
+        self.config.cpu_count() > 1
+    }
+
     /// Creates an empty scheduler instance for a fixed topology.
     ///
     /// # Errors

@@ -73,6 +73,7 @@ impl RunQueueClock {
         }
     }
 
+    #[inline]
     pub(crate) fn update(&mut self, sample: RqClockSample) -> RunQueueClockSnapshot {
         let source = sample.clock();
         let (Some(wall), Some(task)) = (self.wall, self.task) else {
@@ -98,6 +99,18 @@ impl RunQueueClock {
         }
 
         let irq_time_ns = sample.hardirq_time_ns();
+        if self.prev_irq_time_ns.is_none() && irq_time_ns.is_none() {
+            // No IRQ accounting was active in either interval. The PELT
+            // signal is already clear, and any past wall/task gap persists.
+            let task = task.advance(delta);
+            self.wall = Some(source);
+            self.task = Some(task);
+            return RunQueueClockSnapshot {
+                wall: source,
+                task,
+                irq_util_avg: 0,
+            };
+        }
         let irq_delta = match (self.prev_irq_time_ns, irq_time_ns) {
             (Some(previous), Some(current)) => current.wrapping_sub(previous).min(delta),
             _ => 0,

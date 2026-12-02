@@ -41,19 +41,20 @@ impl YieldOutcome {
 /// CPU-local borrow, while retaining the scheduler's local IRQ exclusion.
 #[doc(hidden)]
 pub struct SwitchInCompletion {
-    thread: Option<ThreadId>,
-    policy: Option<SchedulePolicy>,
-    extension: Option<ThreadExtensionView>,
-    charged_runtime_ns: u64,
+    hook: Option<SwitchInHook>,
     trace_wake: Option<fn()>,
+}
+
+struct SwitchInHook {
+    thread: ThreadId,
+    policy: SchedulePolicy,
+    extension: ThreadExtensionView,
+    charged_runtime_ns: u64,
 }
 
 impl SwitchInCompletion {
     pub(crate) const NONE: Self = Self {
-        thread: None,
-        policy: None,
-        extension: None,
-        charged_runtime_ns: 0,
+        hook: None,
         trace_wake: None,
     };
 
@@ -62,11 +63,14 @@ impl SwitchInCompletion {
         policy: SchedulePolicy,
         charged_runtime_ns: u64,
     ) -> Self {
-        Self {
-            thread: Some(core.id()),
-            policy: Some(policy),
-            extension: core.extension_view(),
+        let hook = core.extension_view().map(|extension| SwitchInHook {
+            thread: core.id(),
+            policy,
+            extension,
             charged_runtime_ns,
+        });
+        Self {
+            hook,
             trace_wake: None,
         }
     }
@@ -78,20 +82,19 @@ impl SwitchInCompletion {
 
     #[doc(hidden)]
     pub fn finish(self) {
-        if let (Some(thread), Some(policy), Some(extension)) =
-            (self.thread, self.policy, self.extension)
+        if let Some(SwitchInHook {
+            thread,
+            policy,
+            extension,
+            charged_runtime_ns,
+        }) = self.hook
         {
             // SAFETY: TaskSystem creates this token after current publication,
             // previous-binding withdrawal and handoff consumption. The facade
             // drops its CpuLocal borrow before finishing this token, while
             // retaining the scheduler IRQ baton.
             unsafe {
-                (extension.ops().on_switch_in)(
-                    extension.data(),
-                    thread,
-                    policy,
-                    self.charged_runtime_ns,
-                )
+                (extension.ops().on_switch_in)(extension.data(), thread, policy, charged_runtime_ns)
             };
         }
         // Kernel-only incoming threads must also complete the notification.

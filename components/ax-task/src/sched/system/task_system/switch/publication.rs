@@ -10,9 +10,10 @@ impl TaskSystem {
     /// yield. Keeping their tail common prevents a tickless CPU from retaining
     /// the outgoing thread's budget or service deadline after the switch plan
     /// has already committed a different scheduling class.
+    #[inline]
     pub(in crate::sched::system::task_system) fn finish_owner_selection(
         &self,
-        mut cpu: Pin<&mut CpuLocal>,
+        cpu: Pin<&mut CpuLocal>,
         previous: Option<ThreadId>,
         next: ThreadId,
         previous_urgency: Option<SchedulingUrgency>,
@@ -27,7 +28,7 @@ impl TaskSystem {
         // initial drain already owns a sticky scheduler request, so a plain
         // FIFO-to-FIFO rotation does not scan unrelated idle/Fair/Deadline
         // balance state before returning to the selected task.
-        if matches!(scheduler_deadline, OwnerSchedulerDeadline::Unchanged) {
+        let OwnerSchedulerDeadline::Reevaluate(rq_observation) = scheduler_deadline else {
             if previous_urgency != Some(next_urgency) {
                 self.notify_overloaded_owners_after_priority_drop(
                     cpu.owner(),
@@ -36,7 +37,26 @@ impl TaskSystem {
                 );
             }
             return;
-        }
+        };
+        self.finish_owner_selection_with_deadline(
+            cpu,
+            previous,
+            next,
+            previous_urgency,
+            next_urgency,
+            rq_observation,
+        );
+    }
+
+    fn finish_owner_selection_with_deadline(
+        &self,
+        mut cpu: Pin<&mut CpuLocal>,
+        previous: Option<ThreadId>,
+        next: ThreadId,
+        previous_urgency: Option<SchedulingUrgency>,
+        next_urgency: SchedulingUrgency,
+        rq_observation: SchedulerDeadlineRqObservation,
+    ) {
         self.notify_overloaded_owners_after_priority_drop(
             cpu.owner(),
             previous_urgency,
@@ -89,18 +109,17 @@ impl TaskSystem {
         // Shared timer heads can remain unchanged while the selected task's
         // hrtick changes. Let the publication layer reuse only the shared
         // deadline and independently commit the selected runtime deadline.
-        let timer_result = match (run_queue_changed, scheduler_deadline) {
-            (true, _) => self.program_local_timer(
+        let timer_result = if run_queue_changed {
+            self.program_local_timer(
                 cpu.as_mut(),
                 SchedulerDeadlineDerivationSource::ScheduleSelection,
-            ),
-            (false, OwnerSchedulerDeadline::Unchanged) => unreachable!(),
-            (false, OwnerSchedulerDeadline::Reevaluate(rq_observation)) => self
-                .program_local_timer_from_rq_observation(
-                    cpu.as_mut(),
-                    rq_observation,
-                    SchedulerDeadlineDerivationSource::ScheduleSelection,
-                ),
+            )
+        } else {
+            self.program_local_timer_from_rq_observation(
+                cpu.as_mut(),
+                rq_observation,
+                SchedulerDeadlineDerivationSource::ScheduleSelection,
+            )
         };
         if timer_result.is_err() {
             task_runtime::fatal_invariant(0x5343_0002, next.as_u64() as usize);
