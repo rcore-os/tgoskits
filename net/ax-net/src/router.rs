@@ -155,6 +155,13 @@ struct TxPacket {
     interface: Option<InterfaceId>,
 }
 
+struct UnicastPacket<'a> {
+    src_addr: IpAddress,
+    dst_addr: IpAddress,
+    bytes: &'a [u8],
+    output_interface: Option<InterfaceId>,
+}
+
 impl TxPacket {
     fn as_bytes(&self) -> &[u8] {
         &self.bytes[..self.len]
@@ -893,11 +900,13 @@ impl Router {
                             rx_buffer,
                             devices,
                             table,
-                            src_addr,
-                            dst_addr,
-                            packet.into_inner(),
                             sockets,
-                            output_interface,
+                            UnicastPacket {
+                                src_addr,
+                                dst_addr,
+                                bytes: packet.into_inner(),
+                                output_interface,
+                            },
                         )
                     }
                 }
@@ -919,11 +928,13 @@ impl Router {
                             rx_buffer,
                             devices,
                             table,
-                            src_addr,
-                            dst_addr,
-                            packet.into_inner(),
                             sockets,
-                            output_interface,
+                            UnicastPacket {
+                                src_addr,
+                                dst_addr,
+                                bytes: packet.into_inner(),
+                                output_interface,
+                            },
                         )
                     }
                 }
@@ -1005,12 +1016,15 @@ fn dispatch_unicast_packet(
     rx_buffer: &mut RouterPacketBuffer,
     devices: &mut [Option<DeviceHandle>],
     table: &SharedRouteTable,
-    src_addr: IpAddress,
-    dst_addr: IpAddress,
-    packet: &[u8],
     sockets: &mut SocketSet<'_>,
-    output_interface: Option<InterfaceId>,
+    packet: UnicastPacket<'_>,
 ) -> DispatchOutcome {
+    let UnicastPacket {
+        src_addr,
+        dst_addr,
+        bytes: packet,
+        output_interface,
+    } = packet;
     let route = {
         let routes = table.read();
         let selected = if let Some(output) = output_interface {
@@ -2175,11 +2189,13 @@ mod tests {
             &mut rx_buffer,
             &mut devices,
             &shared_table,
-            src_addr,
-            dst_addr,
-            &packet,
             &mut sockets,
-            None,
+            UnicastPacket {
+                src_addr,
+                dst_addr,
+                bytes: &packet,
+                output_interface: None,
+            },
         );
 
         assert_eq!(
