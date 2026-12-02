@@ -26,11 +26,8 @@ done
 case "$mode" in gen|run) ;; -h|--help) usage; exit 0 ;; *) usage >&2; exit 2 ;; esac
 
 gen_configs() {
-    # The runner builds this shared guest before packaging the host initramfs.
     mkdir -p "$output"
-    local n cpu cpu_id cpu_mask image_path
-    image_path=$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1]))' \
-        "${AXBUILD_TARGET_DIR:-$workspace/target}/aarch64-unknown-linux-musl/release/arceos-virtio-net-peer.bin")
+    local n cpu cpu_id cpu_mask
     for ((n=1; n<=count; n++)); do
         cpu=$(((n - 1) % 8))
         cpu_id=$((cpu * 256))
@@ -48,7 +45,7 @@ phys_cpu_sets = [$cpu_mask]
 [kernel]
 entry_point = 0x80200000
 kernel_load_addr = 0x80200000
-kernel_path = $image_path
+kernel_path = "/guest/arceos/arceos-virtio-net-peer-mac.bin"
 dtb_load_addr = 0x80000000
 memory_regions = [[0x80000000, $((guest_memory_mib * 1024 * 1024)), 7, 0]]
 
