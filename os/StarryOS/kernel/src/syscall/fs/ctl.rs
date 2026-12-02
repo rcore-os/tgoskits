@@ -29,6 +29,7 @@ use crate::{
         resolve_at_with_boundary_checked, with_fs,
     },
     mm::{VmMutPtr, VmPtr, vm_load_path_string, vm_load_string, vm_write_slice},
+    sync::Mutex,
     task::UserTaskRef,
     time::TimeValueLike,
 };
@@ -1207,6 +1208,11 @@ pub fn sys_renameat2(
             searched,
         ))
     })?;
+
+    // Renames from different FsContexts must share the same order through
+    // event enqueueing, so a dependent rename cannot publish first.
+    static RENAME_EVENT_ORDER: Mutex<()> = Mutex::new(());
+    let _rename_event_order = RENAME_EVENT_ORDER.lock();
 
     // Propagate the filesystem errno directly to match renameat2 callers.
     let outcome = with_fs(AT_FDCWD, |fs| {

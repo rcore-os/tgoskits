@@ -16,7 +16,7 @@ use axpoll_set::PollSet;
 use linux_raw_sys::{
     general::{
         IN_ALL_EVENTS, IN_CLOSE_WRITE, IN_CREATE, IN_DELETE, IN_DELETE_SELF, IN_IGNORED, IN_ISDIR,
-        IN_MODIFY, IN_MOVED_FROM, IN_MOVED_TO,
+        IN_MASK_ADD, IN_MASK_CREATE, IN_MODIFY, IN_MOVED_FROM, IN_MOVED_TO,
     },
     ioctl::FIONREAD,
 };
@@ -73,17 +73,26 @@ impl Inotify {
     }
 
     pub fn add_watch(&self, inode: InodeKey, path: String, mask: u32) -> StarryResult<i32> {
-        if mask == 0 {
+        let update_flags = mask & (IN_MASK_ADD | IN_MASK_CREATE);
+        if mask == 0 || update_flags == (IN_MASK_ADD | IN_MASK_CREATE) {
             return Err(StarryError::InvalidInput);
         }
+        let mask = mask & !(IN_MASK_ADD | IN_MASK_CREATE);
 
         let mut state = self.state.lock();
         if let Some((wd, watch)) = state
             .watches
             .iter_mut()
-            .find(|(_, watch)| watch.inode == inode && watch.path == path)
+            .find(|(_, watch)| watch.inode == inode)
         {
-            watch.mask = mask;
+            if update_flags == IN_MASK_CREATE {
+                return Err(StarryError::AlreadyExists);
+            }
+            if update_flags == IN_MASK_ADD {
+                watch.mask |= mask;
+            } else {
+                watch.mask = mask;
+            }
             return Ok(*wd);
         }
 
