@@ -5,6 +5,8 @@
 #include <net/if.h>
 #include <poll.h>
 #include <limits.h>
+#include <stdint.h>
+#include <time.h>
 #include <sys/syscall.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -83,6 +85,178 @@ static int read_packet(int fd, int flags, char expected, const char *destination
 out:
     return result;
 }
+
+#define QUEUE_REQUIRE(expression) do { \
+    if (!(expression)) { \
+        fprintf(stderr, "pktinfo queue: line %d: %s errno=%d\n", \
+                __LINE__, #expression, errno); \
+        goto out; \
+    } \
+} while (0)
+
+struct queue_payload {
+    uint32_t sequence;
+    unsigned char pattern[1020];
+};
+_Static_assert(sizeof(struct queue_payload) == 1024, "ordinary 1KiB datagrams");
+
+static int queue_readable(int fd)
+{
+    struct pollfd ready = { .fd = fd, .events = POLLIN };
+    struct timespec timeout = { .tv_sec = 3 };
+    return syscall(SYS_ppoll, &ready, 1, &timeout, NULL, 0) == 1 && (ready.revents & POLLIN);
+}
+
+static int queue_send(int sender, struct sockaddr_in destination, uint32_t sequence)
+{
+    struct queue_payload payload;
+    payload.sequence = sequence;
+    memset(payload.pattern, (int)(sequence % 251), sizeof(payload.pattern));
+    if (inet_pton(AF_INET, (sequence & 1) ? "127.0.0.53" : "127.0.0.1",
+                  &destination.sin_addr) != 1)
+        return -1;
+    return syscall(SYS_sendto, sender, &payload, sizeof(payload), 0,
+                   &destination, sizeof(destination)) == sizeof(payload) ? 0 : -1;
+}
+
+/* 0: one verified datagram, 1: actual EAGAIN, -1: invalid data or control. */
+static int queue_receive(int fd, in_port_t sender_port, unsigned int lo,
+                         uint32_t *sequence)
+{
+    struct queue_payload payload;
+    struct sockaddr_in peer = {0};
+    union {
+        struct cmsghdr align;
+        unsigned char bytes[CMSG_SPACE(sizeof(struct in_pktinfo))];
+    } control = {0};
+    struct iovec vector = { .iov_base = &payload, .iov_len = sizeof(payload) };
+    struct msghdr message = {
+        .msg_name = &peer, .msg_namelen = sizeof(peer),
+        .msg_iov = &vector, .msg_iovlen = 1,
+        .msg_control = control.bytes, .msg_controllen = sizeof(control.bytes),
+    };
+    ssize_t received = syscall(SYS_recvmsg, fd, &message, MSG_DONTWAIT);
+    if (received < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+        return 1;
+    if (received != sizeof(payload) || peer.sin_family != AF_INET ||
+        peer.sin_addr.s_addr != htonl(INADDR_LOOPBACK) || peer.sin_port != sender_port ||
+        (message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
+        message.msg_controllen != CMSG_SPACE(sizeof(struct in_pktinfo)))
+        return -1;
+    struct cmsghdr *header = CMSG_FIRSTHDR(&message);
+    if (!header || header->cmsg_level != IPPROTO_IP || header->cmsg_type != IP_PKTINFO ||
+        header->cmsg_len != CMSG_LEN(sizeof(struct in_pktinfo)))
+        return -1;
+    struct in_pktinfo info;
+    memcpy(&info, CMSG_DATA(header), sizeof(info));
+    struct in_addr wanted;
+    if (inet_pton(AF_INET, (payload.sequence & 1) ? "127.0.0.53" : "127.0.0.1",
+                  &wanted) != 1 || info.ipi_ifindex != (int)lo ||
+        info.ipi_addr.s_addr != wanted.s_addr || info.ipi_spec_dst.s_addr != wanted.s_addr)
+        return -1;
+    for (size_t i = 0; i < sizeof(payload.pattern); ++i)
+        if (payload.pattern[i] != payload.sequence % 251)
+            return -1;
+    *sequence = payload.sequence;
+    return 0;
+}
+
+static int ipv4_packet_info_queue_lifecycle(void)
+{
+    int receiver = -1, sender = -1, control = -1, result = -1;
+    int one = 1, requested = 64 * 1024, actual = 0;
+    unsigned int lo = if_nametoindex("lo");
+    struct sockaddr_in data_address = { .sin_family = AF_INET };
+    struct sockaddr_in sender_address = {
+        .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+    };
+    struct sockaddr_in control_address = sender_address;
+    socklen_t length;
+    QUEUE_REQUIRE(lo != 0);
+    receiver = (int)syscall(SYS_socket, AF_INET, SOCK_DGRAM, 0);
+    sender = (int)syscall(SYS_socket, AF_INET, SOCK_DGRAM, 0);
+    control = (int)syscall(SYS_socket, AF_INET, SOCK_DGRAM, 0);
+    QUEUE_REQUIRE(receiver >= 0 && sender >= 0 && control >= 0);
+    QUEUE_REQUIRE(syscall(SYS_setsockopt, receiver, SOL_SOCKET, SO_RCVBUF,
+                          &requested, sizeof(requested)) == 0);
+    length = sizeof(actual);
+    QUEUE_REQUIRE(syscall(SYS_getsockopt, receiver, SOL_SOCKET, SO_RCVBUF,
+                          &actual, &length) == 0 && length == sizeof(actual));
+    QUEUE_REQUIRE(actual >= 1024 && actual <= 1024 * 1024);
+    QUEUE_REQUIRE(syscall(SYS_setsockopt, receiver, IPPROTO_IP, IP_PKTINFO,
+                          &one, sizeof(one)) == 0);
+    QUEUE_REQUIRE(syscall(SYS_bind, receiver, &data_address, sizeof(data_address)) == 0);
+    length = sizeof(data_address);
+    QUEUE_REQUIRE(syscall(SYS_getsockname, receiver, &data_address, &length) == 0);
+    QUEUE_REQUIRE(syscall(SYS_bind, sender, &sender_address, sizeof(sender_address)) == 0);
+    length = sizeof(sender_address);
+    QUEUE_REQUIRE(syscall(SYS_getsockname, sender, &sender_address, &length) == 0);
+    QUEUE_REQUIRE(syscall(SYS_bind, control, &control_address, sizeof(control_address)) == 0);
+    length = sizeof(control_address);
+    QUEUE_REQUIRE(syscall(SYS_getsockname, control, &control_address, &length) == 0);
+
+    /* The amount is derived from the observed byte bound, not an internal
+     * datagram-descriptor count. Linux accounts overhead and may retain fewer.
+     */
+    uint32_t attempts = (uint32_t)actual / (uint32_t)sizeof(struct queue_payload) + 16;
+    for (uint32_t i = 0; i < attempts; ++i)
+        QUEUE_REQUIRE(queue_send(sender, data_address, i) == 0);
+    /* Same sender TX FIFO, followed by an independent control receive queue.
+     * In Starry this marker passes the unique loopback protocol owner only
+     * after all prior data packets have been admitted or discarded.
+     */
+    char marker = 'M', observed = 0;
+    QUEUE_REQUIRE(syscall(SYS_sendto, sender, &marker, 1, 0,
+                          &control_address, sizeof(control_address)) == 1);
+    QUEUE_REQUIRE(queue_readable(control));
+    struct sockaddr_in peer = {0};
+    length = sizeof(peer);
+    QUEUE_REQUIRE(syscall(SYS_recvfrom, control, &observed, 1, MSG_DONTWAIT,
+                          &peer, &length) == 1 && observed == marker &&
+                  peer.sin_port == sender_address.sin_port &&
+                  peer.sin_addr.s_addr == sender_address.sin_addr.s_addr);
+
+    uint32_t count = 0, sequence = 0;
+    int drained = 0;
+    for (uint32_t i = 0; i <= attempts; ++i) {
+        int status = queue_receive(receiver, sender_address.sin_port, lo, &sequence);
+        if (status == 1) { drained = 1; break; }
+        QUEUE_REQUIRE(status == 0 && sequence == count);
+        ++count;
+    }
+    QUEUE_REQUIRE(drained && count > 0 && count < attempts);
+
+    /* Capacity is usable again; the metadata must belong to this new packet. */
+    QUEUE_REQUIRE(queue_send(sender, data_address, attempts + 1) == 0);
+    QUEUE_REQUIRE(queue_readable(receiver));
+    QUEUE_REQUIRE(queue_receive(receiver, sender_address.sin_port, lo, &sequence) == 0 &&
+                  sequence == attempts + 1);
+    QUEUE_REQUIRE(queue_receive(receiver, sender_address.sin_port, lo, &sequence) == 1);
+
+    /* Admit one old packet before closing, then bind a new socket to its port. */
+    QUEUE_REQUIRE(queue_send(sender, data_address, attempts + 2) == 0);
+    QUEUE_REQUIRE(queue_readable(receiver));
+    QUEUE_REQUIRE(syscall(SYS_close, receiver) == 0);
+    receiver = -1;
+    receiver = (int)syscall(SYS_socket, AF_INET, SOCK_DGRAM, 0);
+    QUEUE_REQUIRE(receiver >= 0);
+    QUEUE_REQUIRE(syscall(SYS_setsockopt, receiver, IPPROTO_IP, IP_PKTINFO,
+                          &one, sizeof(one)) == 0);
+    QUEUE_REQUIRE(syscall(SYS_bind, receiver, &data_address, sizeof(data_address)) == 0);
+    QUEUE_REQUIRE(queue_receive(receiver, sender_address.sin_port, lo, &sequence) == 1);
+    QUEUE_REQUIRE(queue_send(sender, data_address, attempts + 3) == 0);
+    QUEUE_REQUIRE(queue_readable(receiver));
+    QUEUE_REQUIRE(queue_receive(receiver, sender_address.sin_port, lo, &sequence) == 0 &&
+                  sequence == attempts + 3);
+    QUEUE_REQUIRE(queue_receive(receiver, sender_address.sin_port, lo, &sequence) == 1);
+    result = 0;
+out:
+    if (receiver >= 0 && syscall(SYS_close, receiver) != 0) result = -1;
+    if (sender >= 0 && syscall(SYS_close, sender) != 0) result = -1;
+    if (control >= 0 && syscall(SYS_close, control) != 0) result = -1;
+    return result;
+}
+
 
 static int ipv4_packet_info_contract(void)
 {
@@ -234,6 +408,7 @@ static int ipv4_packet_info_contract(void)
     REQUIRE(set_local == -1 && set_error == EOPNOTSUPP);
     REQUIRE(get_local == -1 && get_error == EOPNOTSUPP);
 
+    REQUIRE(ipv4_packet_info_queue_lifecycle() == 0);
     result = 0;
 out:
     if (receiver >= 0) close(receiver);

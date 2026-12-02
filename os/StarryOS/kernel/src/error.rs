@@ -212,6 +212,7 @@ impl StarryError {
             Self::Alloc(error) => alloc_errno(*error),
             Self::Cgroup(error) => cgroup_errno(*error),
             Self::IoDomain(error) => io_errno(*error),
+            Self::Net(NetError::NetworkUnreachable) => Errno::ENETUNREACH,
             Self::Net(error) => io_errno((*error).into()),
             Self::Task(error) => task_errno(*error),
             Self::Runtime(error) => runtime_errno(error),

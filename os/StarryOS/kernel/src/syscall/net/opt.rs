@@ -78,6 +78,19 @@ fn write_ip_ttl(
     let mut configured = None;
     socket.get_option(GetSocketOption::Ttl(&mut configured))?;
     let value = configured.map_or(DEFAULT_IP_TTL, NonZeroU8::get);
+    write_ip_byte_option(current, optval, optlen, length, value)
+}
+
+fn write_ip_byte_option(
+    current: &crate::task::UserTaskRef,
+    optval: UserPtr<u8>,
+    optlen: UserPtr<socklen_t>,
+    length: i32,
+    value: u8,
+) -> StarryResult<()> {
+    if length < 0 {
+        return Err(StarryError::InvalidInput);
+    }
     let written = match length {
         0 => 0,
         1..=3 => 1,
@@ -609,15 +622,29 @@ pub fn sys_getsockopt(
         return Ok(0);
     }
 
-    // IP_PKTINFO / IPV6_RECVPKTINFO / IPV6_PKTINFO are accepted on set (see sys_setsockopt);
-    // report them as disabled on get so a probing client sees a coherent value instead of
-    // ENOPROTOOPT.
-    {
-        use linux_raw_sys::net::{IP_PKTINFO, IPV6_PKTINFO, IPV6_RECVPKTINFO};
-        if level == PROTO_IP && optname == IP_PKTINFO {
-            write_fixed(current, optval, optlen_ptr, optlen, 0_i32)?;
-            return Ok(0);
+    if level == PROTO_IP && optname == linux_raw_sys::net::IP_PKTINFO {
+        if !matches!(
+            socket.ip_domain(),
+            linux_raw_sys::net::AF_INET | linux_raw_sys::net::AF_INET6
+        ) {
+            return Err(StarryError::OperationNotSupported);
         }
+        let mut enabled = false;
+        socket.get_option(GetSocketOption::RecvPacketInfo(&mut enabled))?;
+        write_ip_byte_option(
+            current,
+            optval,
+            optlen_ptr,
+            optlen as i32,
+            u8::from(enabled),
+        )?;
+        return Ok(0);
+    }
+
+    // Native IPv6 packet-info delivery is not implemented. Keep its existing
+    // option handling separate from the implemented IPv4 receive flag.
+    {
+        use linux_raw_sys::net::{IPV6_PKTINFO, IPV6_RECVPKTINFO};
         if level == IPPROTO_IPV6 as u32 && (optname == IPV6_RECVPKTINFO || optname == IPV6_PKTINFO)
         {
             ensure_ipv6_socket(&socket)?;
@@ -817,17 +844,26 @@ pub fn sys_setsockopt(
         return Ok(0);
     }
 
-    // IP_PKTINFO / IPV6_RECVPKTINFO / IPV6_PKTINFO request ancillary destination-address
-    // delivery on datagram sockets (consul's DNS server via miekg/dns and serf/memberlist
-    // enable them). The socket stays functional without cmsg delivery when bound to a single
-    // loopback address, so accept the request like Linux instead of failing the whole socket
-    // with ENOPROTOOPT.
-    {
-        use linux_raw_sys::net::{IP_PKTINFO, IPV6_PKTINFO, IPV6_RECVPKTINFO};
-        if level == PROTO_IP && optname == IP_PKTINFO {
-            let _ = read_int_sockopt(current, optval, optlen)?;
-            return Ok(0);
+    if level == PROTO_IP && optname == linux_raw_sys::net::IP_PKTINFO {
+        if !matches!(
+            socket.ip_domain(),
+            linux_raw_sys::net::AF_INET | linux_raw_sys::net::AF_INET6
+        ) {
+            return Err(StarryError::OperationNotSupported);
         }
+        let enabled = match optlen as i32 {
+            length if length < 0 => return Err(StarryError::InvalidInput),
+            0 => false,
+            1..=3 => optval.read(current)? != 0,
+            _ => optval.cast::<i32>().read(current)? != 0,
+        };
+        socket.set_option(SetSocketOption::RecvPacketInfo(&enabled))?;
+        return Ok(0);
+    }
+
+    // Native IPv6 packet-info delivery remains outside the IPv4 implementation.
+    {
+        use linux_raw_sys::net::{IPV6_PKTINFO, IPV6_RECVPKTINFO};
         if level == IPPROTO_IPV6 as u32 && (optname == IPV6_RECVPKTINFO || optname == IPV6_PKTINFO)
         {
             ensure_ipv6_socket(&socket)?;

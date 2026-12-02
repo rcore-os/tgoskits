@@ -3,16 +3,16 @@ use core::{net::Ipv4Addr, time::Duration};
 
 use ax_io::prelude::*;
 use ax_net::{
-    CMsgData, IpCmsg, RecvFlags, RecvOptions, SendCredentials, SendFlags, SendOptions,
-    SocketAddrEx, SocketCmsg, options::UnixCredentials,
+    CMsgData, InterfaceId, IpCmsg, Ipv4SendPacketInfo, RecvFlags, RecvOptions, SendCredentials,
+    SendFlags, SendOptions, SocketAddrEx, SocketCmsg, options::UnixCredentials,
 };
 use ax_runtime::hal::time::monotonic_time;
 use linux_raw_sys::{
     general::{timespec, timeval},
     net::{
-        IP_TOS, IP_TTL, IPPROTO_IPV6, IPV6_TCLASS, MSG_CMSG_CLOEXEC, MSG_CTRUNC, MSG_DONTWAIT,
-        MSG_OOB, MSG_PEEK, MSG_TRUNC, SCM_CREDENTIALS, SCM_TIMESTAMP, SOL_SOCKET, cmsghdr, mmsghdr,
-        msghdr, sockaddr, socklen_t, ucred,
+        IP_PKTINFO, IP_TOS, IP_TTL, IPPROTO_IPV6, IPV6_TCLASS, MSG_CMSG_CLOEXEC, MSG_CTRUNC,
+        MSG_DONTWAIT, MSG_OOB, MSG_PEEK, MSG_TRUNC, SCM_CREDENTIALS, SCM_TIMESTAMP, SOL_SOCKET,
+        cmsghdr, mmsghdr, msghdr, sockaddr, socklen_t, ucred,
     },
 };
 
@@ -59,6 +59,26 @@ fn parse_recvmmsg_timeout(
 struct SendControl {
     messages: Vec<CMsgData>,
     credentials: Option<UnixCredentials>,
+    ipv4_packet_info: Option<Ipv4SendPacketInfo>,
+}
+
+// Linux in_pktinfo has a native 32-bit interface index followed by two
+// network-order IPv4 addresses on every supported syscall ABI.
+const IPV4_PACKET_INFO_LEN: usize = size_of::<linux_raw_sys::net::in_pktinfo>();
+const _: () = assert!(IPV4_PACKET_INFO_LEN == 12);
+
+fn parse_ipv4_packet_info(body: &[u8]) -> StarryResult<Ipv4SendPacketInfo> {
+    if body.len() != IPV4_PACKET_INFO_LEN {
+        return Err(StarryError::InvalidInput);
+    }
+    let index = u32::from_ne_bytes([body[0], body[1], body[2], body[3]]);
+    let source = Ipv4Addr::new(body[4], body[5], body[6], body[7]);
+    // Preserve all ifindex bits. The route owner validates the requested
+    // source before looking up the interface, matching Linux error ordering.
+    Ok(Ipv4SendPacketInfo {
+        interface: (index != 0).then(|| InterfaceId::new(index)),
+        source: (!source.is_unspecified()).then_some(source),
+    })
 }
 
 fn parse_send_cmsgs(
@@ -100,6 +120,8 @@ fn parse_send_cmsgs(
         )?;
         if hdr.cmsg_level as u32 == SOL_SOCKET && hdr.cmsg_type as u32 == SCM_CREDENTIALS {
             control.credentials = Some(parse_unix_credentials(current, &body)?);
+        } else if hdr.cmsg_level as u32 == PROTO_IP && hdr.cmsg_type as u32 == IP_PKTINFO {
+            control.ipv4_packet_info = Some(parse_ipv4_packet_info(&body)?);
         } else if let Some(message) = CMsg::parse(&hdr, &body)? {
             control.messages.push(Box::new(message) as CMsgData);
         }
@@ -119,7 +141,7 @@ fn send_impl(
     control: SendControl,
 ) -> StarryResult<isize> {
     if let Ok(packet) = PacketSocket::from_fd(fd) {
-        if control.credentials.is_some() {
+        if control.credentials.is_some() || control.ipv4_packet_info.is_some() {
             return Err(StarryError::InvalidInput);
         }
         return Ok(packet.send_packet(&mut src)? as isize);
@@ -127,6 +149,14 @@ fn send_impl(
 
     if let Ok(socket) = Socket::from_fd(fd) {
         if control.credentials.is_some() && !socket.is_unix() {
+            return Err(StarryError::InvalidInput);
+        }
+        if control.ipv4_packet_info.is_some()
+            && !matches!(
+                socket.ip_domain(),
+                linux_raw_sys::net::AF_INET | linux_raw_sys::net::AF_INET6
+            )
+        {
             return Err(StarryError::InvalidInput);
         }
         let addr = if addr.is_null() {
@@ -156,6 +186,7 @@ fn send_impl(
                 flags: send_flags,
                 cmsg: control.messages,
                 sender_credentials: control.credentials.map(SendCredentials::Explicit),
+                ipv4_packet_info: control.ipv4_packet_info,
             }),
         )?;
 
@@ -163,7 +194,7 @@ fn send_impl(
     }
 
     if let Ok(netlink) = NetlinkSocket::from_fd(fd) {
-        if control.credentials.is_some() {
+        if control.credentials.is_some() || control.ipv4_packet_info.is_some() {
             return Err(StarryError::InvalidInput);
         }
         let sent = if addr.is_null() {
@@ -434,6 +465,22 @@ fn recv_impl(
                 },
                 Err(cmsg) => match cmsg.downcast::<IpCmsg>() {
                     Ok(cmsg) => match *cmsg {
+                        IpCmsg::Ipv4PacketInfo {
+                            interface,
+                            local_address,
+                            destination,
+                        } => builder.push_sized(
+                            PROTO_IP,
+                            IP_PKTINFO,
+                            IPV4_PACKET_INFO_LEN,
+                            |data| {
+                                let index = interface.map_or(0, InterfaceId::to_linux_ifindex);
+                                data[..4].copy_from_slice(&index.to_ne_bytes());
+                                data[4..8].copy_from_slice(&local_address.octets());
+                                data[8..12].copy_from_slice(&destination.octets());
+                                Ok(IPV4_PACKET_INFO_LEN)
+                            },
+                        )?,
                         IpCmsg::Ipv4Ttl(ttl) => {
                             builder.push_sized(PROTO_IP, IP_TTL, size_of::<i32>(), |data| {
                                 data.copy_from_slice(&i32::from(ttl).to_ne_bytes());
