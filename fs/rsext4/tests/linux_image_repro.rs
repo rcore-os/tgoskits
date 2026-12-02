@@ -3499,7 +3499,7 @@ fn linux_uninit_bg_image_mounts_writable_and_remains_clean() {
             "-O",
             "^metadata_csum,uninit_bg",
             "-E",
-            "lazy_itable_init=1,assume_storage_prezeroed=1",
+            "lazy_itable_init=1,assume_storage_prezeroed=1,nodiscard",
         ],
     );
     let dump = run_command(
