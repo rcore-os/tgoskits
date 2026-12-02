@@ -1,32 +1,18 @@
 #define _GNU_SOURCE
 #include "test_framework.h"
 #include <netinet/in.h>
+#include <arpa/inet.h>
+#include <net/if.h>
+#include <poll.h>
+#include <sys/syscall.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <errno.h>
 
-/*
- * IP_PKTINFO / IPV6_RECVPKTINFO / IPV6_PKTINFO setsockopt 被接受的回归测试。
- *
- * 触发背景 (为什么写这个测例):
- *   consul 的 UDP DNS 服务器 (miekg/dns) 与 serf/memberlist 会对数据报套接字
- *   开启 IP_PKTINFO / IPV6_RECVPKTINFO 以获取辅助的目的地址投递。starry 的
- *   setsockopt 白名单 (syscall/net/opt.rs) 旧实现对这些 optname 返回
- *   ENOPROTOOPT, 导致 consul agent 在 DNS 服务器刚启动后即被杀掉。
- *
- *   根因修复: 像 Linux 一样接受这些选项 (在单一 loopback 地址上无需 cmsg 投递
- *   即可正常工作); getsockopt 侧报告为 "已接受但禁用" (返回 0 而非 ENOPROTOOPT),
- *   让探测客户端看到一致的值。
- *
- * 断言 (旧内核在 set 断言上 FAIL=ENOPROTOOPT, 修复后全 PASS):
- *   1. IPv4 数据报套接字创建成功。
- *   2. setsockopt(IPPROTO_IP, IP_PKTINFO) 返回 0。
- *   3. getsockopt(IPPROTO_IP, IP_PKTINFO) 返回 0。
- *   4. getsockopt 报告值为 0 (accepted-but-disabled 契约)。
- *   5. IPv6 数据报套接字创建成功。
- *   6. setsockopt(IPPROTO_IPV6, IPV6_RECVPKTINFO) 返回 0。
- *   7. setsockopt(IPPROTO_IPV6, IPV6_PKTINFO) 返回 0。
- *   8. getsockopt(IPPROTO_IPV6, IPV6_RECVPKTINFO) 返回 0。
+/* IPv4 packet-info must report real per-datagram addresses and support replies.
+ * IPV6_RECVPKTINFO retains its existing acceptance checks; native IPv6 packet
+ * delivery is outside this case. IPV6_PKTINFO requires struct in6_pktinfo, so
+ * the former int-sized success expectation was not a Linux contract.
  */
 
 #ifndef IP_PKTINFO
@@ -39,9 +25,130 @@
 #define IPV6_PKTINFO 50
 #endif
 
+
+/* A failed operation aborts this contract with the exact expression and errno.
+ * poll only bounds failure; a readable descriptor releases every receive.
+ */
+#define REQUIRE(expr) do { \
+    if (!(expr)) { \
+        printf("IPv4 packet-info contract: line %d: %s (errno=%d)\n", \
+               __LINE__, #expr, errno); \
+        goto out; \
+    } \
+} while (0)
+
+static int read_packet(int fd, int flags, char expected, const char *destination,
+                       unsigned int ifindex, int short_control)
+{
+    struct pollfd ready = { .fd = fd, .events = POLLIN };
+    union { struct cmsghdr align; unsigned char bytes[CMSG_SPACE(sizeof(struct in_pktinfo))]; } control;
+    struct sockaddr_in peer = { 0 };
+    char payload = 0;
+    struct iovec iov = { .iov_base = &payload, .iov_len = sizeof(payload) };
+    struct msghdr message = {
+        .msg_name = &peer, .msg_namelen = sizeof(peer),
+        .msg_iov = &iov, .msg_iovlen = 1,
+        .msg_control = control.bytes,
+        .msg_controllen = short_control ? CMSG_LEN(0) : sizeof(control.bytes),
+    };
+    int result = -1;
+    memset(&control, 0, sizeof(control));
+    REQUIRE(poll(&ready, 1, 3000) == 1 && (ready.revents & POLLIN));
+    REQUIRE(syscall(SYS_recvmsg, fd, &message, flags) == 1);
+    REQUIRE(payload == expected && peer.sin_family == AF_INET);
+    if (short_control) {
+        REQUIRE(message.msg_flags & MSG_CTRUNC);
+    } else {
+        struct cmsghdr *header = CMSG_FIRSTHDR(&message);
+        struct in_pktinfo info;
+        struct in_addr wanted;
+        REQUIRE(!(message.msg_flags & MSG_CTRUNC));
+        REQUIRE(header && header->cmsg_level == IPPROTO_IP
+                && header->cmsg_type == IP_PKTINFO
+                && header->cmsg_len == CMSG_LEN(sizeof(info)));
+        memcpy(&info, CMSG_DATA(header), sizeof(info));
+        REQUIRE(inet_pton(AF_INET, destination, &wanted) == 1);
+        REQUIRE(info.ipi_ifindex == (int)ifindex
+                && info.ipi_spec_dst.s_addr == wanted.s_addr
+                && info.ipi_addr.s_addr == wanted.s_addr);
+        REQUIRE(CMSG_NXTHDR(&message, header) == NULL);
+    }
+    result = 0;
+out:
+    return result;
+}
+
+static int ipv4_packet_info_contract(void)
+{
+    int receiver = -1, sender = -1, result = -1;
+    int one = 1, value = -1;
+    unsigned int lo = if_nametoindex("lo");
+    struct sockaddr_in destination = { .sin_family = AF_INET };
+    struct sockaddr_in client = { .sin_family = AF_INET };
+    socklen_t length = sizeof(destination);
+    REQUIRE(lo != 0);
+    receiver = syscall(SYS_socket, AF_INET, SOCK_DGRAM, 0);
+    sender = syscall(SYS_socket, AF_INET, SOCK_DGRAM, 0);
+    REQUIRE(receiver >= 0 && sender >= 0);
+    REQUIRE(syscall(SYS_setsockopt, receiver, IPPROTO_IP, IP_PKTINFO, &one, sizeof(one)) == 0);
+    length = sizeof(value);
+    REQUIRE(syscall(SYS_getsockopt, sender, IPPROTO_IP, IP_PKTINFO, &value, &length) == 0 && value == 0);
+    REQUIRE(syscall(SYS_bind, receiver, &destination, sizeof(destination)) == 0);
+    length = sizeof(destination);
+    REQUIRE(syscall(SYS_getsockname, receiver, &destination, &length) == 0 && destination.sin_port != 0);
+    client.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    REQUIRE(syscall(SYS_bind, sender, &client, sizeof(client)) == 0);
+    length = sizeof(client);
+    REQUIRE(syscall(SYS_getsockname, sender, &client, &length) == 0);
+
+    REQUIRE(inet_pton(AF_INET, "127.0.0.1", &destination.sin_addr) == 1);
+    REQUIRE(syscall(SYS_sendto, sender, "A", 1, 0, &destination, sizeof(destination)) == 1);
+    REQUIRE(inet_pton(AF_INET, "127.0.0.53", &destination.sin_addr) == 1);
+    REQUIRE(syscall(SYS_sendto, sender, "B", 1, 0, &destination, sizeof(destination)) == 1);
+    REQUIRE(read_packet(receiver, MSG_PEEK, 'A', "127.0.0.1", lo, 0) == 0);
+    REQUIRE(read_packet(receiver, 0, 'A', "127.0.0.1", lo, 1) == 0);
+    REQUIRE(read_packet(receiver, 0, 'B', "127.0.0.53", lo, 0) == 0);
+
+    union { struct cmsghdr align; unsigned char bytes[CMSG_SPACE(sizeof(struct in_pktinfo))]; } control;
+    char reply = 'R';
+    struct iovec iov = { .iov_base = &reply, .iov_len = 1 };
+    struct msghdr message = {
+        .msg_name = &client, .msg_namelen = sizeof(client),
+        .msg_iov = &iov, .msg_iovlen = 1,
+        .msg_control = control.bytes, .msg_controllen = sizeof(control.bytes),
+    };
+    memset(&control, 0, sizeof(control));
+    struct cmsghdr *header = CMSG_FIRSTHDR(&message);
+    header->cmsg_level = IPPROTO_IP; header->cmsg_type = IP_PKTINFO;
+    header->cmsg_len = CMSG_LEN(sizeof(struct in_pktinfo));
+    struct in_pktinfo info = { 0 };
+    REQUIRE(inet_pton(AF_INET, "127.0.0.53", &info.ipi_spec_dst) == 1);
+    memcpy(CMSG_DATA(header), &info, sizeof(info));
+    REQUIRE(syscall(SYS_sendmsg, receiver, &message, 0) == 1);
+    struct pollfd ready = { .fd = sender, .events = POLLIN };
+    REQUIRE(poll(&ready, 1, 3000) == 1 && (ready.revents & POLLIN));
+    struct sockaddr_in from = { 0 };
+    length = sizeof(from);
+    REQUIRE(syscall(SYS_recvfrom, sender, &reply, 1, 0, &from, &length) == 1 && reply == 'R');
+    REQUIRE(from.sin_addr.s_addr == info.ipi_spec_dst.s_addr);
+    length = sizeof(destination);
+    REQUIRE(syscall(SYS_getsockname, receiver, &destination, &length) == 0
+            && destination.sin_addr.s_addr == htonl(INADDR_ANY));
+
+    value = 0;
+    REQUIRE(syscall(SYS_setsockopt, receiver, IPPROTO_IP, IP_PKTINFO, &value, sizeof(value)) == 0);
+    value = -1; length = sizeof(value);
+    REQUIRE(syscall(SYS_getsockopt, receiver, IPPROTO_IP, IP_PKTINFO, &value, &length) == 0 && value == 0);
+    result = 0;
+out:
+    if (receiver >= 0) close(receiver);
+    if (sender >= 0) close(sender);
+    return result;
+}
+
 int main(void)
 {
-    TEST_START("IP_PKTINFO / IPV6_(RECV)PKTINFO setsockopt must be accepted");
+    TEST_START("IPv4 packet-info receive and per-message reply contract");
 
     int one = 1;
 
@@ -55,15 +162,13 @@ int main(void)
     socklen_t l4 = sizeof v4;
     CHECK(getsockopt(s4, IPPROTO_IP, IP_PKTINFO, &v4, &l4) == 0,
           "getsockopt(IP_PKTINFO) 返回 0");
-    CHECK(v4 == 0, "getsockopt(IP_PKTINFO) 报告已接受但禁用 (值=0)");
+    CHECK(v4 == 1, "getsockopt(IP_PKTINFO) reports the enabled receive option");
 
     int s6 = socket(AF_INET6, SOCK_DGRAM, 0);
     CHECK(s6 >= 0, "创建 AF_INET6 SOCK_DGRAM 套接字");
 
     CHECK(setsockopt(s6, IPPROTO_IPV6, IPV6_RECVPKTINFO, &one, sizeof one) == 0,
           "setsockopt(IPV6_RECVPKTINFO) 返回 0 (非 ENOPROTOOPT)");
-    CHECK(setsockopt(s6, IPPROTO_IPV6, IPV6_PKTINFO, &one, sizeof one) == 0,
-          "setsockopt(IPV6_PKTINFO) 返回 0 (非 ENOPROTOOPT)");
 
     int v6 = -1;
     socklen_t l6 = sizeof v6;
@@ -82,6 +187,8 @@ int main(void)
     CHECK(getsockopt(s4, IPPROTO_IPV6, IPV6_RECVPKTINFO, &vx, &lx) == -1
               && errno == ENOPROTOOPT,
           "getsockopt(AF_INET, IPV6_RECVPKTINFO) 返回 ENOPROTOOPT");
+
+    CHECK(ipv4_packet_info_contract() == 0, "IPv4 per-datagram metadata, peek, truncation and reply source");
 
     if (s4 >= 0)
         close(s4);
