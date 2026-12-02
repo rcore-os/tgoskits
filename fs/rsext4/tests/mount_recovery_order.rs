@@ -393,6 +393,28 @@ fn writable_mount_publishes_recover_before_the_first_journal_write() {
     }
 }
 
+/// The medium already holds `RECOVER` from the mount that crashed; a replay
+/// must not leave a window without it before the new log.
+#[test]
+fn replaying_mount_publishes_recover_before_the_first_journal_write() {
+    let (device, journal_superblock) = clean_volume();
+    let mut crashed = mount_owned(&device, MountOptions::read_write());
+    create_and_sync(&mut crashed, b"before").unwrap();
+    let image = device.copy();
+    assert_ne!(
+        journal_start(&image, journal_superblock),
+        0,
+        "the crash image must hold a log to replay"
+    );
+    assert!(has_recover(&image.superblock()));
+
+    image.record();
+    let mut journal = Jbd2Dev::initial_jbd2dev(0, image.clone(), true);
+    let filesystem = Ext4FileSystem::mount(&mut journal).unwrap();
+    assert_recovery_published_first(&image.finish());
+    umount(filesystem, &mut journal).unwrap();
+}
+
 #[test]
 fn remount_read_write_publishes_recover_before_the_first_journal_write() {
     let (device, _) = clean_volume();
