@@ -1,5 +1,7 @@
-use ax_net::SocketOps;
-use linux_raw_sys::net::{sockaddr, socklen_t};
+use core::net::{Ipv6Addr, SocketAddr};
+
+use ax_net::{SocketAddrEx, SocketOps};
+use linux_raw_sys::net::{AF_INET6, sockaddr, socklen_t};
 
 use super::addr::{SocketAddrExt, socket_addr_ex_for_user_name};
 use crate::{
@@ -31,7 +33,15 @@ pub fn sys_getsockname(
     }
 
     let socket = Socket::from_fd(fd)?;
-    let local_addr = socket_addr_ex_for_user_name(socket.ip_domain(), socket.local_addr()?);
+    let local_addr = match socket.local_addr()? {
+        SocketAddrEx::Ip(SocketAddr::V4(addr))
+            if socket.ip_domain() == AF_INET6 && addr.ip().is_unspecified() && addr.port() == 0 =>
+        {
+            // The unbound name is native IPv6 even when the stack uses IPv4 endpoints.
+            SocketAddrEx::Ip(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)))
+        }
+        addr => socket_addr_ex_for_user_name(socket.ip_domain(), addr),
+    };
     let mut addrlen_value = addrlen.read(current)?;
     debug!("sys_getsockname <= fd: {fd}, addr: {local_addr:?}");
 
