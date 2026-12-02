@@ -202,6 +202,26 @@ static int ipv4_packet_info_contract(void)
     REQUIRE(syscall(SYS_setsockopt, receiver, IPPROTO_IP, IP_PKTINFO, &value, sizeof(value)) == 0);
     value = -1; length = sizeof(value);
     REQUIRE(syscall(SYS_getsockopt, receiver, IPPROTO_IP, IP_PKTINFO, &value, &length) == 0 && value == 0);
+    /* Default Linux route_localnet forbids a loopback source on a physical
+     * output interface. Rejection must not change the socket's next send.
+     */
+    unsigned int ethernet = if_nametoindex("eth0");
+    REQUIRE(ethernet != 0);
+    struct sockaddr_in external = client;
+    REQUIRE(inet_pton(AF_INET, "10.0.2.100", &external.sin_addr) == 1);
+    message.msg_name = &external;
+    header->cmsg_len = CMSG_LEN(sizeof(info));
+    info.ipi_ifindex = (int)ethernet;
+    info.ipi_spec_dst.s_addr = htonl(INADDR_LOOPBACK);
+    memcpy(CMSG_DATA(header), &info, sizeof(info));
+    errno = 0;
+    REQUIRE(syscall(SYS_sendmsg, receiver, &message, 0) == -1 && errno == EINVAL);
+    REQUIRE(syscall(SYS_sendto, receiver, "E", 1, 0, &client, sizeof(client)) == 1);
+    REQUIRE(poll(&ready, 1, 3000) == 1 && (ready.revents & POLLIN));
+    length = sizeof(from);
+    REQUIRE(syscall(SYS_recvfrom, sender, &reply, 1, 0, &from, &length) == 1
+            && reply == 'E' && from.sin_addr.s_addr == htonl(INADDR_LOOPBACK));
+
     int local = syscall(SYS_socket, AF_UNIX, SOCK_DGRAM, 0);
     REQUIRE(local >= 0);
     errno = 0;
