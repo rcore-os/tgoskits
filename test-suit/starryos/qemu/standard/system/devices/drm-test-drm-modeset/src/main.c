@@ -243,6 +243,18 @@ static int is_primary_plane(int fd, uint32_t plane_id)
     return 0;
 }
 
+static int monotonic_time_ns(uint64_t *ns)
+{
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+        return 0;
+    if (now.tv_sec < 0 || now.tv_nsec < 0 || now.tv_nsec >= 1000000000L ||
+        (uint64_t)now.tv_sec > (UINT64_MAX - (uint64_t)now.tv_nsec) / 1000000000ULL)
+        return 0;
+    *ns = (uint64_t)now.tv_sec * 1000000000ULL + (uint64_t)now.tv_nsec;
+    return 1;
+}
+
 static volatile sig_atomic_t vblank_signal_seen;
 
 static void vblank_signal_handler(int signo)
@@ -744,8 +756,11 @@ int main(void)
 
     /* --- CRTC_GET_SEQUENCE：active 报告 + 序列号推进率 --- */
     struct drm_crtc_get_sequence gseq1 = { .crtc_id = crtc_ids[0] };
+    uint64_t first_before_ns = 0, first_after_ns = 0;
+    int sequence_clock_ok = monotonic_time_ns(&first_before_ns);
     CHECK_RET(ioctl(fd, DRM_IOCTL_CRTC_GET_SEQUENCE, &gseq1), 0,
               "CRTC_GET_SEQUENCE works");
+    sequence_clock_ok &= monotonic_time_ns(&first_after_ns);
     CHECK(gseq1.active == 1, "GET_SEQUENCE active == 1 after SETCRTC");
     CHECK(gseq1.sequence_ns > 0, "GET_SEQUENCE timestamp positive");
     CHECK(gseq1.sequence >= seq1, "GET_SEQUENCE sequence >= flip seq");
@@ -763,12 +778,36 @@ int main(void)
 
     usleep(120000); /* 约 7 个 vblank 周期 */
     struct drm_crtc_get_sequence gseq2 = { .crtc_id = crtc_ids[0] };
+    uint64_t second_before_ns = 0, second_after_ns = 0;
+    sequence_clock_ok &= monotonic_time_ns(&second_before_ns);
     CHECK_RET(ioctl(fd, DRM_IOCTL_CRTC_GET_SEQUENCE, &gseq2), 0,
               "CRTC_GET_SEQUENCE second query");
-    uint64_t seq_delta = gseq2.sequence - gseq1.sequence;
-    uint64_t expected_delta = 120000000ULL / period_ns;
-    CHECK(seq_delta + 2 >= expected_delta && seq_delta <= expected_delta + 3,
-          "sequence advances at the advertised mode rate over 120 ms");
+    sequence_clock_ok &= monotonic_time_ns(&second_after_ns);
+    int sequence_window_valid = sequence_clock_ok &&
+        first_before_ns <= first_after_ns && first_after_ns <= second_before_ns &&
+        second_before_ns <= second_after_ns;
+    CHECK(sequence_window_valid, "sequence queries have monotonic timing bounds");
+    if (sequence_window_valid) {
+        /* Each ioctl samples an instant inside its monotonic bracket. Use
+         * those bounds instead of assuming that usleep resumes on time.
+         * Floor/ceil cover the unknown phase within one vblank period. */
+        uint64_t elapsed_min_ns = second_before_ns - first_after_ns;
+        uint64_t elapsed_max_ns = second_after_ns - first_before_ns;
+        uint64_t minimum_delta = elapsed_min_ns / period_ns;
+        uint64_t maximum_delta = elapsed_max_ns / period_ns +
+                                 (elapsed_max_ns % period_ns != 0);
+        uint64_t seq_delta = gseq2.sequence - gseq1.sequence;
+        printf("  INFO | CRTC rate elapsed_ns=[%llu,%llu] period_ns=%llu "
+               "sequence_delta=%llu expected=[%llu,%llu]\n",
+               (unsigned long long)elapsed_min_ns,
+               (unsigned long long)elapsed_max_ns,
+               (unsigned long long)period_ns,
+               (unsigned long long)seq_delta,
+               (unsigned long long)minimum_delta,
+               (unsigned long long)maximum_delta);
+        CHECK(seq_delta >= minimum_delta && seq_delta <= maximum_delta,
+              "sequence advances at the advertised mode rate over measured time");
+    }
     CHECK(gseq2.sequence_ns > gseq1.sequence_ns, "sequence_ns monotonic");
 
     struct drm_crtc_get_sequence gseq_bad = { .crtc_id = 0xdeadbeef };
