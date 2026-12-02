@@ -25,6 +25,7 @@ pub(crate) mod r#loop;
 mod memtrack;
 #[cfg(feature = "jpeg")]
 mod mpp_service;
+mod namespace;
 mod net;
 #[cfg(feature = "sg2002")]
 mod pinmux;
@@ -136,12 +137,20 @@ pub(crate) fn new_devfs(root_mount_device: u64) -> VfsResult<Filesystem> {
         crate::device::register_char(*id, driver.clone())?;
     }
     let block_nodes = registered_block_nodes()?;
-    Ok(SimpleFs::new_with(
+    namespace::create(move |fs| builder(fs, root_mount_device, memory_devices, block_nodes))
+}
+
+pub(crate) fn sync_device_nodes() {
+    namespace::sync();
+}
+
+fn seed_devfs(builder: impl FnOnce(Arc<SimpleFs>) -> DirMaker) -> Filesystem {
+    SimpleFs::new_with(
         ax_fs_ng::filesystem_domain(),
-        "devtmpfs".into(),
+        "device-seed".into(),
         0x01021994,
-        move |fs| builder(fs, root_mount_device, memory_devices, block_nodes),
-    ))
+        builder,
+    )
 }
 
 fn registered_block_nodes() -> VfsResult<Vec<BlockNode>> {
@@ -793,11 +802,6 @@ fn builder(
         "net",
         SimpleDir::new_maker(fs.clone(), Arc::new(net::net_dir(fs.clone()))),
     );
-    if let Some(usb) = super::usbfs::devtmpfs_directory(fs.clone()) {
-        let mut bus_dir = DirSchema::new();
-        bus_dir.add("usb", usb);
-        root.add("bus", SimpleDir::new_maker(fs.clone(), Arc::new(bus_dir)));
-    }
 
     let mut dri_dir = DirSchema::new();
     if let Some(drm) = ax_drm::device() {
@@ -944,15 +948,7 @@ fn builder(
             );
         }
     }
-    #[cfg(feature = "uvc")]
-    {
-        SimpleDir::new_maker(fs.clone(), Arc::new(video_dir::UvcDevRoot::new(root, fs)))
-    }
-
-    #[cfg(not(feature = "uvc"))]
-    {
-        SimpleDir::new_maker(fs, Arc::new(root))
-    }
+    SimpleDir::new_maker(fs, Arc::new(root))
 }
 
 fn descriptor_symlink(fs: Arc<SimpleFs>, target: &'static str) -> Arc<SimpleSymlink> {
