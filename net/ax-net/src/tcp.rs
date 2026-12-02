@@ -25,6 +25,8 @@
 //! - `LISTEN_TABLE` owns passive-open child sockets and accept wakeups.
 //! - `orphan` keeps dropped sockets alive long enough for FIN/TIME-WAIT cleanup.
 
+pub(crate) mod ip_options;
+
 use alloc::{sync::Arc, vec::Vec};
 use core::{
     net::{Ipv4Addr, SocketAddr},
@@ -45,6 +47,7 @@ use smoltcp::{
     wire::{IpEndpoint, IpListenEndpoint, IpProtocol},
 };
 
+use self::ip_options::TcpIpOptions;
 use crate::{
     ConnectStatus, LISTEN_TABLE, NetError, NetResult, ReadinessVersion, RecvFlags, RecvOptions,
     SOCKET_SET, SendOptions, Shutdown, Socket, SocketAddrEx, SocketDeferPollWake, SocketOps,
@@ -54,6 +57,7 @@ use crate::{
     general::GeneralOptions,
     get_control, get_service, interface_by_id,
     ip_tos::{EgressIpTosKey, clear_egress_ip_tos, set_egress_ip_tos},
+    listen_table::AcceptedTcp,
     options::{
         Configurable, GetSocketOption, SetSocketOption, TcpCongestionControl, TcpInfo,
         TcpInfoOptions, TcpState,
@@ -91,6 +95,8 @@ pub struct TcpSocket {
 
     /// Shared socket options and blocking helpers.
     general: GeneralOptions,
+    /// IPv4 option state shared only with this socket's listener registration.
+    ip_options: Arc<TcpIpOptions>,
     /// Pending Linux errno-style connection error.
     pending_error: AtomicI32,
     /// TCP_KEEPIDLE value in seconds.
@@ -135,6 +141,7 @@ impl TcpSocket {
             bound_registered: AtomicBool::new(false),
 
             general: GeneralOptions::new(1, 2, 6), // SOCK_STREAM
+            ip_options: Arc::default(),
             pending_error: AtomicI32::new(0),
             keep_idle_secs: AtomicU32::new(TCP_KEEPIDLE_DEFAULT_SECS),
             keep_interval_secs: AtomicU32::new(TCP_KEEPINTVL_DEFAULT_SECS),
@@ -160,20 +167,17 @@ impl TcpSocket {
     }
 
     /// Creates a new TCP socket that is already connected.
-    fn new_connected(
-        handle: SocketHandle,
-        local_endpoint: IpEndpoint,
-        remote_endpoint: IpEndpoint,
-    ) -> Self {
+    fn new_connected(accepted: AcceptedTcp) -> Self {
         let result = Self {
             state: StateLock::new(State::Connected),
-            handle,
+            handle: accepted.handle,
             bound_endpoint: RawSpinLock::new(empty_endpoint()),
-            peer_endpoint: RawSpinLock::new(Some(remote_endpoint)),
+            peer_endpoint: RawSpinLock::new(Some(accepted.remote_endpoint)),
             tos_key: RawSpinLock::new(None),
             bound_registered: AtomicBool::new(false),
 
             general: GeneralOptions::new(1, 2, 6), // SOCK_STREAM
+            ip_options: Arc::new(TcpIpOptions::new(accepted.ip_options)),
             pending_error: AtomicI32::new(0),
             keep_idle_secs: AtomicU32::new(TCP_KEEPIDLE_DEFAULT_SECS),
             keep_interval_secs: AtomicU32::new(TCP_KEEPINTVL_DEFAULT_SECS),
@@ -186,8 +190,8 @@ impl TcpSocket {
             readiness_version: ReadinessVersion::new(),
         };
         let endpoint = IpListenEndpoint {
-            addr: Some(local_endpoint.addr),
-            port: local_endpoint.port,
+            addr: Some(accepted.local_endpoint.addr),
+            port: accepted.local_endpoint.port,
         };
         *result.bound_endpoint.lock() = endpoint;
         result.general.set_device_binding(
@@ -381,6 +385,9 @@ impl Configurable for TcpSocket {
         }
 
         match option {
+            O::RecvTtl(enabled) => {
+                **enabled = self.ip_options.recv_ttl();
+            }
             O::NoDelay(no_delay) => {
                 **no_delay = self.with_smol_socket(|socket| !socket.nagle_enabled());
             }
@@ -437,6 +444,11 @@ impl Configurable for TcpSocket {
         }
 
         match option {
+            O::RecvTtl(enabled) => {
+                let sockets = SOCKET_SET.inner.lock();
+                LISTEN_TABLE.freeze_ready_ip_options(&self.ip_options, &sockets);
+                self.ip_options.set_recv_ttl(*enabled);
+            }
             O::NoDelay(no_delay) => {
                 self.with_smol_socket(|socket| {
                     socket.set_nagle_enabled(!no_delay);
@@ -563,7 +575,12 @@ impl SocketOps for TcpSocket {
                 }
                 let binding = get_control().local_binding_for(&bound_endpoint)?;
                 self.with_bound_endpoint_registered(bound_endpoint, || {
-                    LISTEN_TABLE.listen(bound_endpoint, backlog, self.general.reuse_port())
+                    LISTEN_TABLE.listen(
+                        bound_endpoint,
+                        backlog,
+                        self.general.reuse_port(),
+                        self.ip_options.clone(),
+                    )
                 })?;
                 *self.bound_endpoint.lock() = bound_endpoint;
                 self.sync_egress_ip_tos();
@@ -604,17 +621,13 @@ impl SocketOps for TcpSocket {
             accepted
         };
         Ok({
-            let socket = TcpSocket::new_connected(
-                accepted.handle,
-                accepted.local_endpoint,
-                accepted.remote_endpoint,
-            );
-            socket.general.set_ip_tos(self.general.ip_tos());
-            socket.sync_egress_ip_tos();
             debug!(
                 "accepted connection from {}, {}",
                 accepted.handle, accepted.remote_endpoint
             );
+            let socket = TcpSocket::new_connected(accepted);
+            socket.general.set_ip_tos(self.general.ip_tos());
+            socket.sync_egress_ip_tos();
             socket.into()
         })
     }
