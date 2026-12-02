@@ -344,6 +344,7 @@ impl SocketOps for UdpSocket {
             addr: (!local_endpoint.addr.is_unspecified()).then_some(local_endpoint.addr),
             port: local_endpoint.port,
         };
+        // Address ownership is validation, not an SO_BINDTODEVICE request.
         get_control().local_binding_for(&endpoint)?;
 
         self.with_smol_socket(|socket| {

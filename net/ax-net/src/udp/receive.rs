@@ -60,16 +60,25 @@ impl UdpIngress {
 
     /// Called with the socket-set lock held, before exactly one ingress poll.
     pub(crate) fn begin(&self) {
-        let mut candidate = self.candidate.lock();
-        candidate.receiver = None;
-        candidate.active = true;
+        let previous = {
+            let mut candidate = self.candidate.lock();
+            candidate.active = true;
+            candidate.receiver.take()
+        };
+        // Do not release a possibly final Weak allocation under the spin lock.
+        drop(previous);
     }
 
     fn mark(&self, receiver: &Weak<UdpReceiver>) {
-        let mut candidate = self.candidate.lock();
-        if candidate.active {
-            candidate.receiver = Some(receiver.clone());
-        }
+        let previous = {
+            let mut candidate = self.candidate.lock();
+            if candidate.active {
+                candidate.receiver.replace(receiver.clone())
+            } else {
+                None
+            }
+        };
+        drop(previous);
     }
 
     /// Completes the handoff before the next ingress or any egress processing.
@@ -78,14 +87,12 @@ impl UdpIngress {
         sockets: &mut SocketSet<'_>,
         context: Option<IngressPacketMetadata>,
     ) {
-        let receiver = {
+        let candidate = {
             let mut candidate = self.candidate.lock();
             candidate.active = false;
-            candidate
-                .receiver
-                .take()
-                .and_then(|receiver| receiver.upgrade())
+            candidate.receiver.take()
         };
+        let receiver = candidate.and_then(|receiver| receiver.upgrade());
         if let Some(receiver) = receiver {
             // Removal and this handoff share the socket-set lock. The socket
             // is removed before its owning receiver can be destroyed, so a
