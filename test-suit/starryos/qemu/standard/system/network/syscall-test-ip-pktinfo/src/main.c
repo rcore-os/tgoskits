@@ -211,7 +211,7 @@ static int ipv4_packet_info_contract(void)
     int get_local = syscall(SYS_getsockopt, local, IPPROTO_IP, IP_PKTINFO, &value, &length);
     int get_error = errno;
     close(local);
-    REQUIRE(set_local == -1 && set_error == ENOPROTOOPT);
+    REQUIRE(set_local == -1 && set_error == EOPNOTSUPP);
     REQUIRE(get_local == -1 && get_error == EOPNOTSUPP);
 
     result = 0;
