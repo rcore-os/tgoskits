@@ -1653,13 +1653,18 @@ fn capacity_writeback_revalidates_a_mapping_installed_during_the_writeback() {
             }));
         })));
 
-        assert_eq!(
-            cached.write_at(
-                &data[INITIAL_PAGE_COUNT * PAGE_SIZE..],
-                (INITIAL_PAGE_COUNT * PAGE_SIZE) as u64,
-            ),
-            Ok(PAGE_SIZE)
-        );
+        // Exercise synchronous capacity writeback. An already running global
+        // worker may otherwise own writeback_lock and legally defer this call
+        // before the observer has published the competing mapping.
+        super::writeback_worker::tests::with_forced_worker_result(false, || {
+            assert_eq!(
+                cached.write_at(
+                    &data[INITIAL_PAGE_COUNT * PAGE_SIZE..],
+                    (INITIAL_PAGE_COUNT * PAGE_SIZE) as u64,
+                ),
+                Ok(PAGE_SIZE)
+            );
+        });
         backing.set_write_observer(None);
         assert!(cached.is_page_cached(0));
         assert!(
