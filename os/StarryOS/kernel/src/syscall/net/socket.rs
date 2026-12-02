@@ -75,7 +75,7 @@ pub fn sys_socket(
             if proto != 0 && proto != IPPROTO_TCP as _ {
                 return Err(StarryError::from(Errno::EPROTONOSUPPORT));
             }
-            TcpSocket::new().into()
+            TcpSocket::new()?.into()
         }
         (AF_INET, SOCK_DGRAM) if proto == IPPROTO_ICMP as u32 => {
             // StarryOS does not expose Linux's per-network-namespace
