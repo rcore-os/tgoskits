@@ -881,6 +881,8 @@ class MatrixParallelismTests(unittest.TestCase):
                 needs = mapping_block(job, "needs", 4)
                 self.assertIn("- plan_ci", needs)
                 self.assertIn("- static_checks", needs)
+                condition = mapping_block(job.replace("if: >-", "if:"), "if", 4)
+                self.assertRegex(condition, r"^\s*!cancelled\(\)\s*&&")
 
         reusable_workflow = REUSABLE_CHECK_MATRIX.read_text(encoding="utf-8")
         strategy = mapping_block(reusable_workflow, "strategy", 4)
