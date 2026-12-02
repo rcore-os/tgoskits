@@ -38,9 +38,10 @@ use axpoll_set::PollSet;
 use linux_raw_sys::{
     general::{O_RDWR, S_IFSOCK},
     net::AF_NETLINK,
-    netlink::{NETLINK_GENERIC, NETLINK_KOBJECT_UEVENT, NETLINK_ROUTE, sockaddr_nl},
+    netlink::{NETLINK_GENERIC, NETLINK_ROUTE, sockaddr_nl},
 };
 
+use super::{InodeKey, allocate_socket_inode};
 use crate::{
     Errno, StarryError, StarryResult,
     file::{FileLike, IoDst, IoSrc, net::in_root_net_ns},
@@ -277,6 +278,7 @@ struct NetlinkState {
 }
 
 pub struct NetlinkSocket {
+    inode: u64,
     protocol: u32,
     socket_type: u32,
     non_blocking: AtomicBool,
@@ -294,6 +296,7 @@ static NETLINK_SOCKETS: LazyLock<Mutex<Vec<Weak<NetlinkSocket>>>> =
 impl NetlinkSocket {
     pub fn new(protocol: u32, socket_type: u32) -> Arc<Self> {
         Arc::new(Self {
+            inode: allocate_socket_inode(),
             protocol,
             socket_type,
             non_blocking: AtomicBool::new(false),
@@ -709,10 +712,15 @@ impl FileLike for NetlinkSocket {
 
     fn stat(&self) -> StarryResult<crate::file::Kstat> {
         Ok(crate::file::Kstat {
+            ino: self.inode,
             mode: S_IFSOCK | 0o777,
             blksize: 4096,
             ..Default::default()
         })
+    }
+
+    fn inode_key(&self) -> Option<InodeKey> {
+        Some(InodeKey::Socket(self.inode))
     }
 
     fn nonblocking(&self) -> bool {
@@ -725,11 +733,7 @@ impl FileLike for NetlinkSocket {
     }
 
     fn path(&self) -> Cow<'_, str> {
-        if self.protocol == NETLINK_KOBJECT_UEVENT {
-            "socket:[netlink]".into()
-        } else {
-            format!("netlink:{}:[{}]", self.protocol, self as *const _ as usize).into()
-        }
+        format!("socket:[{}]", self.inode).into()
     }
 
     fn open_flags(&self) -> u32 {
