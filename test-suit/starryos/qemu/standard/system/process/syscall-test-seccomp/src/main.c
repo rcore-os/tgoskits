@@ -226,8 +226,197 @@ static void check_action_availability(void)
 
     action = SECCOMP_RET_TRAP;
     errno = 0;
-    expect_syscall_ret(seccomp_raw(SECCOMP_GET_ACTION_AVAIL, 0, &action), -1,
-                       ENOTSUP, "GET_ACTION_AVAIL rejects TRAP");
+    expect_syscall_ret(seccomp_raw(SECCOMP_GET_ACTION_AVAIL, 0, &action), 0,
+                       0, "GET_ACTION_AVAIL accepts TRAP");
+}
+
+static _Thread_local volatile sig_atomic_t trap_count;
+static _Thread_local volatile sig_atomic_t trap_signo;
+static _Thread_local volatile sig_atomic_t trap_code;
+static _Thread_local volatile sig_atomic_t trap_reason;
+static _Thread_local volatile sig_atomic_t trap_syscall;
+static _Thread_local volatile sig_atomic_t trap_arch;
+static _Thread_local volatile sig_atomic_t trap_tid;
+static _Thread_local volatile sig_atomic_t trap_ip_low;
+static _Thread_local volatile sig_atomic_t trap_ip_high;
+
+static void syscall_trap_handler(int signo, siginfo_t *info, void *context)
+{
+    (void)context;
+    uintptr_t ip = (uintptr_t)info->si_call_addr;
+
+    trap_signo = signo;
+    trap_code = info->si_code;
+    trap_reason = info->si_errno;
+    trap_syscall = info->si_syscall;
+    trap_arch = (sig_atomic_t)info->si_arch;
+    trap_tid = (sig_atomic_t)syscall(SYS_gettid);
+    trap_ip_low = (sig_atomic_t)(uint32_t)ip;
+    trap_ip_high = (sig_atomic_t)(uint32_t)(ip >> 32);
+    trap_count++;
+}
+
+static int install_query_action(unsigned int action)
+{
+    struct sock_filter filter[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, SECCOMP_DATA_NR_OFF),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_getpgid, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, action),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+
+    return install_filter(filter, sizeof(filter) / sizeof(filter[0]), 0);
+}
+
+static long trapped_query(uintptr_t *return_ip)
+{
+#if defined(__x86_64__)
+    long result;
+    uintptr_t continuation;
+
+    /* Keep the post-syscall PC independent of any libc wrapper. */
+    __asm__ volatile("leaq 1f(%%rip), %0\n\t"
+                     "syscall\n"
+                     "1:"
+                     : "=&r"(continuation), "=a"(result)
+                     : "a"((long)SYS_getpgid), "D"(0x1234L)
+                     : "rcx", "r11", "cc", "memory");
+    *return_ip = continuation;
+    return result;
+#else
+    *return_ip = 0;
+    return syscall(SYS_getpgid, 0x1234L);
+#endif
+}
+
+static void expect_query_notification(unsigned int reason, pid_t tid,
+                                       sig_atomic_t expected_count)
+{
+    uintptr_t return_ip;
+    long result = trapped_query(&return_ip);
+    uintptr_t reported_ip = (uintptr_t)(uint32_t)trap_ip_low
+                            | ((uintptr_t)(uint32_t)trap_ip_high << 32);
+
+#if defined(__x86_64__)
+    long original_register = SYS_getpgid;
+#else
+    /* Linux syscall_rollback restores the original first argument. */
+    long original_register = 0x1234L;
+#endif
+    expect_true(trap_count == expected_count && result == original_register,
+                "TRAP delivers once and preserves the original return register");
+    expect_true(trap_signo == SIGSYS && trap_code == 1
+                    && (unsigned int)trap_reason == reason
+                    && trap_syscall == SYS_getpgid
+                    && (unsigned int)trap_arch == EXPECTED_AUDIT_ARCH,
+                "TRAP publishes SYS_SECCOMP metadata and filter reason");
+    expect_true(trap_tid == tid && reported_ip != 0
+                    && (return_ip == 0 || reported_ip == return_ip),
+                "TRAP identifies the calling thread and post-syscall address");
+}
+
+static void *query_notification_worker(void *unused)
+{
+    (void)unused;
+    expect_query_notification(0xffffU, (pid_t)syscall(SYS_gettid), 1);
+    return NULL;
+}
+
+static void check_trap_notifications(void)
+{
+    struct sigaction action = {
+        .sa_sigaction = syscall_trap_handler,
+        .sa_flags = SA_SIGINFO | SA_RESTART,
+    };
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGSYS, &action, NULL) != 0 || set_no_new_privs() != 0) {
+        note_fail("prepare TRAP handler", strerror(errno));
+        return;
+    }
+    pid_t tid = (pid_t)syscall(SYS_gettid);
+
+    /* TRAP outranks ERRNO; the newest equal-priority filter supplies data. */
+    if (install_query_action(SECCOMP_RET_ERRNO | EACCES) != 0
+        || install_query_action(SECCOMP_RET_TRAP | 23) != 0) {
+        note_fail("install query notification filters", strerror(errno));
+        return;
+    }
+    expect_query_notification(23, tid, 1);
+    if (install_query_action(SECCOMP_RET_TRAP | 0xffffU) != 0) {
+        note_fail("append query notification filter", strerror(errno));
+        return;
+    }
+    expect_query_notification(0xffffU, tid, 2);
+    pthread_t worker;
+    int error = pthread_create(&worker, NULL, query_notification_worker, NULL);
+    if (error != 0) {
+        note_fail("create calling-thread notification worker", strerror(error));
+        return;
+    }
+    error = pthread_join(worker, NULL);
+    if (error != 0) {
+        note_fail("join calling-thread notification worker", strerror(error));
+    }
+}
+
+static void check_unhandled_trap(int disposition, const char *name)
+{
+    int pipefd[2];
+    if (pipe(pipefd) != 0) {
+        note_fail(name, strerror(errno));
+        return;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(pipefd[0]);
+        struct sigaction action = {0};
+        sigemptyset(&action.sa_mask);
+        if (disposition == 1) {
+            action.sa_handler = SIG_IGN;
+        } else if (disposition == 2) {
+            action.sa_sigaction = syscall_trap_handler;
+            action.sa_flags = SA_SIGINFO;
+        } else {
+            action.sa_handler = SIG_DFL;
+        }
+        if (sigaction(SIGSYS, &action, NULL) != 0) {
+            _exit(2);
+        }
+        if (disposition == 2) {
+            sigset_t blocked;
+            sigemptyset(&blocked);
+            sigaddset(&blocked, SIGSYS);
+            if (sigprocmask(SIG_BLOCK, &blocked, NULL) != 0) {
+                _exit(3);
+            }
+        }
+        if (set_no_new_privs() != 0
+            || install_query_action(SECCOMP_RET_TRAP | 23) != 0) {
+            _exit(4);
+        }
+        if (write(pipefd[1], "R", 1) != 1) {
+            _exit(5);
+        }
+        syscall(SYS_getpgid, 0x1234L);
+        _exit(0);
+    }
+    close(pipefd[1]);
+    if (pid < 0) {
+        close(pipefd[0]);
+        note_fail(name, strerror(errno));
+        return;
+    }
+    char marker = 0;
+    ssize_t count = read(pipefd[0], &marker, 1);
+    close(pipefd[0]);
+    int status;
+    if (waitpid(pid, &status, 0) != pid) {
+        note_fail(name, strerror(errno));
+        return;
+    }
+    expect_true(count == 1 && marker == 'R'
+                    && WIFSIGNALED(status) && WTERMSIG(status) == SIGSYS,
+                name);
 }
 
 static void check_invalid_seccomp_args(void)
@@ -827,6 +1016,10 @@ int main(void)
                  "PR_SET_SECCOMP filter mode isolated test");
     run_isolated(check_errno_filter, "ERRNO filter isolated test");
     run_isolated(check_errno_zero_returns_zero, "ERRNO zero isolated test");
+    run_isolated(check_trap_notifications, "TRAP notification isolated test");
+    check_unhandled_trap(0, "default TRAP terminates with SIGSYS");
+    check_unhandled_trap(1, "ignored TRAP terminates with SIGSYS");
+    check_unhandled_trap(2, "blocked TRAP handler terminates with SIGSYS");
     run_isolated(check_arch_and_arg_filter, "arch and arg filter isolated test");
     run_isolated(check_fork_inherits_filter, "fork inheritance isolated test");
     run_isolated(check_tsync_filter, "TSYNC isolated test");
