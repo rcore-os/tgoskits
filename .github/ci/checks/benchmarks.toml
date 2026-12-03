@@ -79,12 +79,15 @@ board_config = "benchmarks/axvisor/board-orangepi-5-plus/task-switch/board-orang
 # Starry Apps performance checks (group = "Starry Apps")
 # ---------------------------------------------------------------------------
 
+# QCS job limits include checkout, image and firmware preparation, and a cold
+# kernel build before the QEMU timeout starts. Allow 30 minutes for those
+# stages on the x86 checks that hit the job limit in run 46623898778.
 [[check]]
 id = "starry-performance-block-io-x86-64"
 group = "Starry Apps"
 name = "Starry performance · block I/O"
 runner = "qcs"
-timeout_minutes = 15
+timeout_minutes = 35
 download_xtask_bin_artifact = true
 command = '''
 target/debug/tg-xtask starry app qemu -t benchmark/block-io-bench --arch x86_64
@@ -119,7 +122,7 @@ id = "starry-performance-ltp-hackbench"
 group = "Starry Apps"
 name = "Starry performance · LTP hackbench"
 runner = "qcs"
-timeout_minutes = 20
+timeout_minutes = 60
 download_xtask_bin_artifact = true
 command = '''
 target/debug/tg-xtask starry app qemu \
@@ -138,7 +141,7 @@ id = "starry-performance-ltp-netstress"
 group = "Starry Apps"
 name = "Starry performance · LTP netstress"
 runner = "qcs"
-timeout_minutes = 20
+timeout_minutes = 45
 download_xtask_bin_artifact = true
 command = '''
 target/debug/tg-xtask starry app qemu \
@@ -157,7 +160,7 @@ id = "starry-performance-wakeup-latency"
 group = "Starry Apps"
 name = "Starry performance · wakeup latency"
 runner = "qcs"
-timeout_minutes = 15
+timeout_minutes = 35
 download_xtask_bin_artifact = true
 command = '''
 target/debug/tg-xtask starry app qemu -t benchmark/wakeup-latency-bench --arch x86_64
