@@ -231,6 +231,9 @@ impl Configurable for UdpSocket {
             O::ReceiveBuffer(size) => {
                 **size = UDP_RX_BUF_LEN;
             }
+            // TCP_INFO is a TCP-only option: a UDP socket must report
+            // EOPNOTSUPP (as Linux does), not the generic ENOPROTOOPT.
+            O::TcpInfo(_) => return Err(NetError::OperationNotSupported),
             _ => return Ok(false),
         }
         Ok(true)
