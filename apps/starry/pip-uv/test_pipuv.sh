@@ -109,6 +109,18 @@ python3 --version || fail "python3 --version"
 echo "  INFO | $(python3 --version 2>&1) (app 框架 apk python3; pip/uv 为离线本地包)"
 python3 -c 'import sys; raise SystemExit(0 if sys.version_info[:2] >= (3, 9) else 1)' \
     || fail "python3 < 3.9 (pip 26.1.2 / setuptools 82 需 >= 3.9)"
+# 读取列号会调用 pyexpat 依赖的 Expat 接口，旧版共享库可能缺少该符号。
+python3 - <<'PY' || fail "pyexpat import or XML column check"
+from xml.parsers import expat
+
+xml = b"<root/>"
+parser = expat.ParserCreate()
+parser.Parse(xml, True)
+column = parser.CurrentColumnNumber
+if column != len(xml):
+    raise SystemExit(f"unexpected XML column: {column}")
+print("  INFO | pyexpat parsed XML and reported the expected column")
+PY
 next "python-sanity"
 
 # ---------- Stage 2: bootstrap pip 26.1.2 from the bundled wheel (offline, in-process) ----------
