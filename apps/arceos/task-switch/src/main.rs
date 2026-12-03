@@ -208,40 +208,67 @@ fn bench_switch(iter: u64) -> (u64, u64, u64, u64, u64) {
         thread::yield_now();
     }
 
-    for _i in 0..iter / 2 {
-        // Wait outside the measured interval until the peer has handed the turn
-        // back, so the interval covers a full main->peer, peer->main pair.
-        #[cfg(feature = "bench-fifo-policy")]
-        while turn.load(Ordering::Acquire) != SWITCH_TURN_MAIN {
+    let mut measure = || {
+        for _i in 0..iter / 2 {
+            // Wait outside the measured interval until the peer has handed the turn
+            // back, so the interval covers a full main->peer, peer->main pair.
+            #[cfg(feature = "bench-fifo-policy")]
+            while turn.load(Ordering::Acquire) != SWITCH_TURN_MAIN {
+                thread::yield_now();
+            }
+
+            let tsc_start = now_tsc();
+            let cpu_cycle_start = cycle::cpu_cycle();
+
+            #[cfg(feature = "bench-fifo-policy")]
+            turn.store(SWITCH_TURN_PEER, Ordering::Release);
+
+            // The current task yields the CPU, switching to the other ready task.
             thread::yield_now();
+
+            #[cfg(feature = "bench-fifo-policy")]
+            while turn.load(Ordering::Acquire) != SWITCH_TURN_MAIN {
+                thread::yield_now();
+            }
+
+            let cpu_cycle_end = cycle::cpu_cycle();
+            let tsc_end = now_tsc();
+
+            // GPIO output: high level.
+            gpio::gpio3_output_high();
+
+            let cpu_cycle = cpu_cycle_end - cpu_cycle_start;
+            let tsc = tsc_end - tsc_start;
+            sum_cpu_cycle += cpu_cycle;
+            sum_tsc += tsc;
+            bencher_switch.set_a_cpu_cycle(cpu_cycle / 2);
+            bencher_switch.set_max_tsc(tsc / 2);
         }
+    };
 
-        let tsc_start = now_tsc();
-        let cpu_cycle_start = cycle::cpu_cycle();
+    #[cfg(not(feature = "bench-pause-scheduler-tick"))]
+    measure();
 
-        #[cfg(feature = "bench-fifo-policy")]
-        turn.store(SWITCH_TURN_PEER, Ordering::Release);
+    #[cfg(feature = "bench-pause-scheduler-tick")]
+    {
+        use ax_runtime::diagnostics::{
+            periodic_scheduler_tick_count, timer_irq_count, with_scheduler_tick_paused,
+        };
 
-        // The current task yields the CPU, switching to the other ready task.
-        thread::yield_now();
-
-        #[cfg(feature = "bench-fifo-policy")]
-        while turn.load(Ordering::Acquire) != SWITCH_TURN_MAIN {
-            thread::yield_now();
-        }
-
-        let cpu_cycle_end = cycle::cpu_cycle();
-        let tsc_end = now_tsc();
-
-        // GPIO output: high level.
-        gpio::gpio3_output_high();
-
-        let cpu_cycle = cpu_cycle_end - cpu_cycle_start;
-        let tsc = tsc_end - tsc_start;
-        sum_cpu_cycle += cpu_cycle;
-        sum_tsc += tsc;
-        bencher_switch.set_a_cpu_cycle(cpu_cycle / 2);
-        bencher_switch.set_max_tsc(tsc / 2);
+        let (periodic, timer_irqs) = with_scheduler_tick_paused(|| {
+            let periodic_before = periodic_scheduler_tick_count().unwrap();
+            let timer_irqs_before = timer_irq_count();
+            measure();
+            (
+                periodic_scheduler_tick_count()
+                    .unwrap()
+                    .wrapping_sub(periodic_before),
+                timer_irq_count().wrapping_sub(timer_irqs_before),
+            )
+        })
+        .expect("task-switch tick pause requires an exclusive single-CPU guest without nohz_full");
+        assert_eq!(periodic, 0, "periodic tick fired in the task-switch window");
+        println!("TASK_SWITCH_WINDOW_IRQS periodic={periodic} timer={timer_irqs}");
     }
 
     let min_cycles = bencher_switch.min_cpu_cycle();

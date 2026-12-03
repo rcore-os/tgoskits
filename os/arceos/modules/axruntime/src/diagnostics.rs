@@ -1,5 +1,7 @@
 //! Runtime observations for scheduler and execution-context diagnostics.
 
+#[cfg(feature = "scheduler-tick-pause")]
+pub use crate::clock_event_runtime::{SchedulerTickPauseError, with_scheduler_tick_paused};
 #[cfg(feature = "qperf-metrics")]
 pub use crate::thread::scheduler_events::{
     QperfRuntimeSchedulerMetricsSnapshot, qperf_runtime_scheduler_metrics_snapshot,

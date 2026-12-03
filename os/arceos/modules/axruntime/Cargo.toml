@@ -23,6 +23,7 @@ host-test = [
 ]
 fault-injection = ["ax-task/fault-injection"]
 irq-time-accounting = []
+scheduler-tick-pause = []
 ipi = ["dep:ax-ipi", "ax-hal/ipi"]
 # Scheduler-only users still share ax-ipi's typed, coalescible physical edge;
 # logical pending state remains in ax-task.

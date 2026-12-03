@@ -35,6 +35,8 @@ arceos = [
 bench-fifo-policy = ["arceos", "dep:ax-runtime"]
 # Short workload paired with the dedicated AxVisor latency build profile.
 task-switch-latency = ["bench-fifo-policy", "dep:log", "log/release_max_level_info"]
+# Pause the guest's periodic scheduler tick only during each sampled round.
+bench-pause-scheduler-tick = ["task-switch-latency", "ax-runtime/scheduler-tick-pause"]
 
 [dependencies]
 ax-std = { workspace = true, optional = true, features = ["default"] }

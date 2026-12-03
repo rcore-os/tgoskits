@@ -100,6 +100,8 @@ enum SchedulerTickState {
 enum TickStopReason {
     Idle,
     Active,
+    #[cfg(any(test, feature = "scheduler-tick-pause"))]
+    Paused,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -156,6 +158,10 @@ impl LocalClockEvent {
             self.phase,
             ClockEventPhase::Offline | ClockEventPhase::Firing | ClockEventPhase::Deferred
         ));
+        #[cfg(any(test, feature = "scheduler-tick-pause"))]
+        if self.scheduler_tick_paused() {
+            return ClockEventAction::None;
+        }
         self.stop_scheduler_tick(TickStopReason::Idle)
     }
 
@@ -181,7 +187,45 @@ impl LocalClockEvent {
             self.phase,
             ClockEventPhase::Offline | ClockEventPhase::Firing
         ));
+        #[cfg(any(test, feature = "scheduler-tick-pause"))]
+        if self.scheduler_tick_paused() {
+            return ClockEventAction::None;
+        }
         self.restart_scheduler_tick(now, interval_ns)
+    }
+
+    #[cfg(any(test, feature = "scheduler-tick-pause"))]
+    pub(crate) fn pause_scheduler_tick(&mut self) -> Option<ClockEventAction> {
+        if self.phase == ClockEventPhase::Firing
+            || !matches!(self.scheduler_tick, SchedulerTickState::Running { .. })
+        {
+            return None;
+        }
+        Some(self.stop_scheduler_tick(TickStopReason::Paused))
+    }
+
+    #[cfg(any(test, feature = "scheduler-tick-pause"))]
+    pub(crate) fn resume_paused_scheduler_tick(
+        &mut self,
+        now: MonotonicInstant,
+        interval_ns: u64,
+    ) -> ClockEventAction {
+        if self.scheduler_tick_paused() {
+            self.restart_scheduler_tick(now, interval_ns)
+        } else {
+            ClockEventAction::None
+        }
+    }
+
+    #[cfg(any(test, feature = "scheduler-tick-pause"))]
+    fn scheduler_tick_paused(&self) -> bool {
+        matches!(
+            self.scheduler_tick,
+            SchedulerTickState::Stopped {
+                reason: TickStopReason::Paused,
+                ..
+            }
+        )
     }
 
     fn restart_scheduler_tick(
@@ -704,6 +748,37 @@ mod tests {
             ClockEventAction::Resume(deadline(150))
         );
         assert_eq!(event.armed_deadline(), Some(deadline(150)));
+    }
+
+    #[test]
+    fn scoped_tick_pause_preserves_one_shots_and_survives_idle_exit() {
+        let mut event = LocalClockEvent::offline();
+        event.online(deadline(100));
+        event.publish_scheduler(1, Some(scheduler_deadline(140)));
+
+        assert_eq!(
+            event.pause_scheduler_tick(),
+            Some(ClockEventAction::Program(deadline(140)))
+        );
+        assert_eq!(event.pause_scheduler_tick(), None);
+        assert_eq!(event.stop_scheduler_tick_for_idle(), ClockEventAction::None);
+        assert_eq!(
+            event.restart_scheduler_tick_after_idle(instant(120), 25),
+            ClockEventAction::None
+        );
+        let firing = fire_due(&mut event, 140);
+        assert!(firing.logical_deadline_elapsed());
+        assert!(!event.advance_periodic(instant(140), 25));
+        event.publish_scheduler(2, None);
+        assert_eq!(
+            event.finish_firing(firing, ClockEventRearm::Immediate),
+            ClockEventAction::None
+        );
+        assert_eq!(
+            event.resume_paused_scheduler_tick(instant(149), 25),
+            ClockEventAction::Resume(deadline(150))
+        );
+        assert!(event.advance_periodic(instant(150), 25));
     }
 
     #[test]

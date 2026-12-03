@@ -8,10 +8,12 @@
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 static PERIODIC_TICKS: AtomicU64 = AtomicU64::new(0);
+const COUNT_PERIODIC_TICKS: bool =
+    crate::build_info::NOHZ_FULL_MASK != 0 || cfg!(feature = "scheduler-tick-pause");
 
-/// Returns the system-wide periodic tick count when adaptive ticks are configured.
+/// Returns the system-wide periodic tick count when tick suppression is enabled.
 pub fn periodic_scheduler_tick_count() -> Option<u64> {
-    (crate::build_info::NOHZ_FULL_MASK != 0).then(|| PERIODIC_TICKS.load(Ordering::Relaxed))
+    COUNT_PERIODIC_TICKS.then(|| PERIODIC_TICKS.load(Ordering::Relaxed))
 }
 
 pub(crate) fn monotonic_now() -> ax_task::time::MonotonicInstant {
@@ -340,6 +342,67 @@ pub fn active_scheduler_tick_stopped() -> bool {
     })
 }
 
+/// Reasons why a scoped scheduler-tick pause cannot be acquired.
+#[cfg(feature = "scheduler-tick-pause")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum SchedulerTickPauseError {
+    /// The scheduler has more than one CPU.
+    #[error("a scoped tick pause requires a single scheduler CPU")]
+    MultipleCpus,
+    /// Adaptive ticks own the periodic tick policy.
+    #[error("a scoped tick pause requires runtime.nohz_full to be empty")]
+    AdaptiveTicksEnabled,
+    /// The caller cannot enter a yielding measurement window.
+    #[error("a scoped tick pause requires local interrupts to be enabled")]
+    InterruptsDisabled,
+    /// The local clockevent has no running tick available to pause.
+    #[error("the local scheduler tick is not available to pause")]
+    TickUnavailable,
+}
+
+/// Runs a dedicated single-CPU benchmark with its periodic scheduler tick paused.
+///
+/// Call from task context on a dedicated FIFO workload. The closure may yield
+/// to its FIFO peers. Sleep and one-shot deadline interrupts remain armed.
+/// Other runnable work on this CPU also runs without periodic scheduler service
+/// for the duration of the closure. Adaptive ticks and nested pauses are rejected.
+/// The original tick cadence is restored on return or unwind.
+#[cfg(feature = "scheduler-tick-pause")]
+pub fn with_scheduler_tick_paused<R>(
+    run: impl FnOnce() -> R,
+) -> Result<R, SchedulerTickPauseError> {
+    if ax_hal::cpu_num() != 1 {
+        return Err(SchedulerTickPauseError::MultipleCpus);
+    }
+    if crate::build_info::NOHZ_FULL_MASK != 0 {
+        return Err(SchedulerTickPauseError::AdaptiveTicksEnabled);
+    }
+    if !ax_cpu::interrupt::irqs_enabled() {
+        return Err(SchedulerTickPauseError::InterruptsDisabled);
+    }
+
+    struct ResumeTick;
+    impl Drop for ResumeTick {
+        fn drop(&mut self) {
+            commit_local_clock_event(|clockevent| {
+                let action = clockevent
+                    .resume_paused_scheduler_tick(monotonic_now(), periodic_interval_nanos());
+                ((), action)
+            });
+        }
+    }
+
+    commit_local_clock_event(|clockevent| match clockevent.pause_scheduler_tick() {
+        Some(action) => (Ok(()), action),
+        None => (
+            Err(SchedulerTickPauseError::TickUnavailable),
+            crate::clock_event::ClockEventAction::None,
+        ),
+    })?;
+    let _resume_tick = ResumeTick;
+    Ok(run())
+}
+
 pub(crate) fn init_timer() {
     run_clock_event_transaction(
         crate::task::sync::IrqSaveGuard::new,
@@ -434,7 +497,7 @@ pub(crate) fn timer_irq_handler(ctx: ax_hal::irq::IrqContext) -> ax_hal::irq::Ir
     );
     let outcome = crate::thread::on_clock_event(now, scheduler_event);
     if let Some(tick_ns) = periodic_tick_ns {
-        if crate::build_info::NOHZ_FULL_MASK != 0 {
+        if COUNT_PERIODIC_TICKS {
             PERIODIC_TICKS.fetch_add(1, Ordering::Relaxed);
         }
         crate::thread::publish_scheduler_tick(
