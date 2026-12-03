@@ -283,9 +283,37 @@ static void run_ordinary_exec_case(void)
     CHECK(0, "normal executable transition succeeds");
 }
 
+static void run_group_exec_case(void)
+{
+    CHECK_RET(syscall(SYS_setgroups, 0, NULL), 0, "prepare an empty supplementary group list");
+    CHECK_RET(syscall(SYS_setfsgid, 1000), 0, "prepare a filesystem group distinct from effective group");
+    struct capability_header header = {.version = 0x20080522};
+    struct capability_word words[2] = {0};
+    CHECK_RET(syscall(SYS_capget, &header, words), 0, "read ordinary group-exec capabilities");
+    words[0].inheritable |= 1u;
+    CHECK_RET(syscall(SYS_capset, &header, words), 0, "prepare an inheritable capability within the existing set");
+    CHECK_RET(syscall(SYS_prctl, PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, 0, 0, 0), 0,
+              "prepare ambient state before the group transition");
+    char *args[] = {"test-user-namespace-ids", "--exec-secure-group", NULL};
+    char *environment[] = {NULL};
+    syscall(SYS_execve, "/proc/self/exe", args, environment);
+    CHECK(0, "ordinary group-sensitive executable transition succeeds");
+}
+
 static int check_exec_state(const char *mode)
 {
     TEST_START("namespace normal executable credential");
+    if (strcmp(mode, "--exec-secure-group") == 0) {
+        CHECK(getauxval(AT_UID) == (unsigned long)syscall(SYS_getuid) &&
+              getauxval(AT_GID) == (unsigned long)syscall(SYS_getgid),
+              "group-sensitive exec retains its real identity");
+        CHECK_RET(getauxval(AT_SECURE), 1, "group membership change marks the ordinary ELF secure");
+        CHECK_RET(syscall(SYS_prctl, PR_CAP_AMBIENT, PR_CAP_AMBIENT_IS_SET, 0, 0, 0), 0,
+                  "ordinary group transition clears ambient state");
+        CHECK_RET(syscall(SYS_setfsgid, -1), syscall(SYS_getegid),
+                  "exec filesystem group is reset to the effective group");
+        TEST_DONE();
+    }
     int local_root = strcmp(mode, "--exec-nonroot") != 0;
     CHECK_RET(syscall(SYS_getuid), local_root ? 0 : 1000, "exec preserves namespace identity");
     CHECK(getauxval(AT_UID) == (unsigned long)syscall(SYS_getuid) &&
@@ -392,6 +420,7 @@ int main(int argc, char **argv)
         exec_mode = exec_modes[index];
         run_isolated(run_ordinary_exec_case, exec_mode);
     }
+    run_isolated(run_group_exec_case, "ordinary group-sensitive executable contract");
     check_ids(0, 0);
     close(credential_pair[0]);
     close(credential_pair[1]);
