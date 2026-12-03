@@ -191,6 +191,11 @@ where
             let rollback = self
                 .filesystem
                 .set_block_validity(&mut self.device, previous_options.block_validity);
+            if !self.filesystem.mounted {
+                // A failed clean superblock write ends the mount, as at
+                // unmount; keep reporting its cause.
+                self.unmount_error = Some(error);
+            }
             return Err(error_after_cleanup(error, rollback));
         }
         self.options = options;
