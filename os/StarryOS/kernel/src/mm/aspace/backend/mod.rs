@@ -26,7 +26,7 @@ mod zero;
 pub use self::shared::SharedMemoryObject;
 pub use super::accounting::RssKind;
 use super::{
-    AddressSpaceId,
+    AddressSpaceId, MmPin,
     vma::{MappingId, VmaDescriptor},
 };
 
@@ -794,6 +794,7 @@ pub(super) trait MappingExecution {
     fn prepare_fault(
         &self,
         _space_id: AddressSpaceId,
+        _mm_pin: Option<&MmPin>,
         _request: PopulateRequest,
         _flags: MappingFlags,
         _access_flags: MappingFlags,
@@ -1241,12 +1242,21 @@ impl MappingOperation {
     pub(super) fn prepare_fault(
         &self,
         space_id: AddressSpaceId,
+        mm_pin: Option<&MmPin>,
         request: PopulateRequest,
         flags: MappingFlags,
         access_flags: MappingFlags,
         preimage: FaultPteSnapshot,
     ) -> StarryResult<FaultMaterialization> {
-        MappingExecution::prepare_fault(self, space_id, request, flags, access_flags, preimage)
+        MappingExecution::prepare_fault(
+            self,
+            space_id,
+            mm_pin,
+            request,
+            flags,
+            access_flags,
+            preimage,
+        )
     }
 
     /// Revalidates private cache backing before the caller takes PTE locks.
@@ -1640,6 +1650,7 @@ impl MappingExecution for MappingOperation {
     fn prepare_fault(
         &self,
         space_id: AddressSpaceId,
+        mm_pin: Option<&MmPin>,
         request: PopulateRequest,
         flags: MappingFlags,
         access_flags: MappingFlags,
@@ -1649,6 +1660,7 @@ impl MappingExecution for MappingOperation {
             MappingOperationKind::Linear(backend) => MappingExecution::prepare_fault(
                 backend,
                 space_id,
+                mm_pin,
                 request,
                 flags,
                 access_flags,
@@ -1657,6 +1669,7 @@ impl MappingExecution for MappingOperation {
             MappingOperationKind::Cow(backend) => MappingExecution::prepare_fault(
                 backend,
                 space_id,
+                mm_pin,
                 request,
                 flags,
                 access_flags,
@@ -1665,6 +1678,7 @@ impl MappingExecution for MappingOperation {
             MappingOperationKind::Shared(backend) => MappingExecution::prepare_fault(
                 backend,
                 space_id,
+                mm_pin,
                 request,
                 flags,
                 access_flags,
@@ -1673,6 +1687,7 @@ impl MappingExecution for MappingOperation {
             MappingOperationKind::File(backend) => MappingExecution::prepare_fault(
                 backend,
                 space_id,
+                mm_pin,
                 request,
                 flags,
                 access_flags,

@@ -4,10 +4,8 @@
 
 | 项目 | 程序 | 原保护内容 |
 | --- | --- | --- |
-| perf/syscall-test-ebpf-attach | test-ebpf-attach | perf kprobe与BPF attach/link |
 | fs/syscall-test-io-getevents | test-io-getevents | Linux AIO负nr参数的errno顺序 |
 | fs/syscall-test-io-submit | test-io-submit | Linux AIO负nr参数的errno顺序 |
-| process/syscall-test-sigtimedwait | test-sigtimedwait | 排队信号及siginfo |
 | devices/test-ioctl | test-ioctl | termios ioctl修改 |
 
 旧表列出的`test-mt-execve`、`test-ptrace-exec-stop`、`test-sigqueueinfo`已经安装到默认目录，现不再列为未执行。

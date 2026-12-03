@@ -138,7 +138,7 @@ shell 命令、单步超时或 `shell_check_groups` 的成员预算混用。
 ```bash
 cargo xtask starry test qemu --arch riscv64 -c <case>
 cargo xtask starry test qemu --arch aarch64 -c qemu/system/<subcase>
-cargo xtask starry test qemu --arch x86_64 -c qemu/syscall-test-prlimit64
+cargo xtask starry test qemu --arch x86_64 -c qemu/system/syscall-test-rt_sigpending
 cargo xtask starry app qemu -t stress/git --arch riscv64
 cargo xtask starry test board --board orangepi-5-plus --test-case <case>
 ```
