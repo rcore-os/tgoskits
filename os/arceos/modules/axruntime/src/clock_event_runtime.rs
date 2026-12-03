@@ -9,9 +9,9 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 static PERIODIC_TICKS: AtomicU64 = AtomicU64::new(0);
 
-/// Returns the number of periodic scheduler ticks serviced on all CPUs.
-pub fn periodic_scheduler_tick_count() -> u64 {
-    PERIODIC_TICKS.load(Ordering::Relaxed)
+/// Returns the system-wide periodic tick count when adaptive ticks are configured.
+pub fn periodic_scheduler_tick_count() -> Option<u64> {
+    (crate::build_info::NOHZ_FULL_MASK != 0).then(|| PERIODIC_TICKS.load(Ordering::Relaxed))
 }
 
 pub(crate) fn monotonic_now() -> ax_task::time::MonotonicInstant {
@@ -434,7 +434,9 @@ pub(crate) fn timer_irq_handler(ctx: ax_hal::irq::IrqContext) -> ax_hal::irq::Ir
     );
     let outcome = crate::thread::on_clock_event(now, scheduler_event);
     if let Some(tick_ns) = periodic_tick_ns {
-        PERIODIC_TICKS.fetch_add(1, Ordering::Relaxed);
+        if crate::build_info::NOHZ_FULL_MASK != 0 {
+            PERIODIC_TICKS.fetch_add(1, Ordering::Relaxed);
+        }
         crate::thread::publish_scheduler_tick(
             outcome.scheduler_tick_stamp(),
             tick_mode,

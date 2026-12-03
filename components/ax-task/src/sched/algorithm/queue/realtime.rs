@@ -467,7 +467,6 @@ impl<'queue> Iterator for RealtimePushableIter<'queue> {
 pub(super) struct RealtimeRunQueue {
     active: [RealtimeLevel; FIXED_PRIORITY_LEVELS],
     active_bitmap: u128,
-    rr_count: usize,
     exempt_bitmap: u128,
     exempt_count: [usize; FIXED_PRIORITY_LEVELS],
     pushable: [RealtimePushableLevel; FIXED_PRIORITY_LEVELS],
@@ -479,7 +478,6 @@ impl RealtimeRunQueue {
         Self {
             active: core::array::from_fn(|_| RealtimeLevel::new()),
             active_bitmap: 0,
-            rr_count: 0,
             exempt_bitmap: 0,
             exempt_count: [0; FIXED_PRIORITY_LEVELS],
             pushable: core::array::from_fn(|_| RealtimePushableLevel::new()),
@@ -489,10 +487,6 @@ impl RealtimeRunQueue {
 
     pub(super) const fn has_any_rt(&self) -> bool {
         self.active_bitmap & RT_PRIORITY_BITMAP != 0
-    }
-
-    pub(super) const fn has_round_robin(&self) -> bool {
-        self.rr_count != 0
     }
 
     pub(super) const fn has_exempt_rt(&self) -> bool {
@@ -595,12 +589,12 @@ impl RealtimeRunQueue {
         thread: QueuedThread,
         reason: EnqueueReason,
     ) -> RealtimeQueueKey {
-        let policy = thread.active.policy();
-        let priority = policy
+        let priority = thread
+            .active
+            .policy()
             .rt_priority()
             .expect("RT priority array requires FIFO or RR policy")
             .get();
-        self.rr_count += usize::from(matches!(policy, SchedulePolicy::RoundRobin { .. }));
         let index = rt_priority_index(priority);
         if thread.rt_quota_exempt {
             self.exempt_count[index] = self.exempt_count[index].saturating_add(1);
@@ -780,10 +774,6 @@ impl RealtimeRunQueue {
             .thread
             .take()
             .expect("removed RT node must retain its scheduling entity");
-        self.rr_count -= usize::from(matches!(
-            thread.active.policy(),
-            SchedulePolicy::RoundRobin { .. }
-        ));
         if thread.rt_quota_exempt {
             self.exempt_count[index] -= 1;
             if self.exempt_count[index] == 0 {

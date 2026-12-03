@@ -121,7 +121,7 @@ nohz_full = "4-7"
 
 当前支持使用稳定调度时钟的 AArch64，SMP 还需支持调度 IPI。配置支持逻辑编号 0 至 127，构建和启动时分别检查 CPU 容量和实际拓扑。清空列表即可恢复原来的周期策略。
 
-`RunQueue::can_stop_active_tick()` 只允许普通内核 FIFO 当前任务停 tick。RR、Deadline、Stop、有限 RT 带宽以及依赖周期服务的用户任务或任务扩展会保留 tick。多 CPU 系统也为等待的 Fair 任务保留周期负载均衡。远核入队使目标 CPU 重新需要 tick 时，`CpuRemote::publish_tick_dependency()` 通知目标 CPU，`LocalClockEvent::reconcile_active_tick()` 在关中断的调度或 IRQ 返回点处理停启。睡眠和一次性期限继续合用同一个物理定时器。启动日志打印配置的 CPU 掩码，`ax_runtime::diagnostics::active_scheduler_tick_stopped()` 可以查询当前 CPU 的实际状态。
+`RunQueue::can_stop_active_tick()` 只允许普通内核 FIFO 当前任务停 tick。切到 RR 等其他策略、队列中有 Deadline 或 Stop 任务、启用有限 RT 带宽或当前任务依赖用户态记账和任务扩展时，保留周期 tick。多 CPU 系统也为等待的 Fair 任务保留周期负载均衡。远核入队使目标 CPU 重新需要 tick 时，`CpuRemote::publish_tick_dependency()` 通知目标 CPU，`LocalClockEvent::reconcile_active_tick()` 在关中断的调度或 IRQ 返回点处理停启。睡眠和一次性期限继续合用同一个物理定时器。启动日志打印配置的 CPU 掩码，`ax_runtime::diagnostics::active_scheduler_tick_stopped()` 可以查询当前 CPU 的实际状态。
 
 只有显式 `defconfig` 导出使用 `default_build_info_path_in_workspace()` 生成的默认输出路径：
 

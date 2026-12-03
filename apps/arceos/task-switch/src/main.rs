@@ -360,10 +360,14 @@ fn main() {
             ax_runtime::diagnostics::timer_irq_count() - timer_irqs_before
         );
         #[cfg(feature = "task-switch-latency")]
-        println!(
-            "TASK_SWITCH_PERIODIC_TICKS round={round} count={}",
-            ax_runtime::diagnostics::periodic_scheduler_tick_count() - periodic_ticks_before
-        );
+        if let Some(before) = periodic_ticks_before
+            && let Some(after) = ax_runtime::diagnostics::periodic_scheduler_tick_count()
+        {
+            println!(
+                "TASK_SWITCH_PERIODIC_TICKS round={round} count={}",
+                after.wrapping_sub(before)
+            );
+        }
 
         let Some(round_avg_cycles) = convert::div_round(round_cpu_cycle, round_samples) else {
             println!("BENCHER_MEASUREMENT_FAILED reason=round-cycles round={round}");

@@ -185,6 +185,8 @@ impl RunQueue {
     /// Fair tasks waiting behind FIFO only need periodic balancing when the
     /// topology admits another CPU. On UP the FIFO current yields to Fair
     /// only by blocking, leaving RT, or exiting.
+    /// A queued RR task starts consuming its slice once selected, at which
+    /// point the next runqueue commit requires ticks again.
     pub(crate) fn can_stop_active_tick(&self, has_multiple_cpus: bool) -> bool {
         self.current().is_some_and(|current| {
             matches!(current.schedule_policy_ref(), SchedulePolicy::Fifo { .. })
@@ -193,7 +195,6 @@ impl RunQueue {
         }) && self.stop.is_none()
             && (!has_multiple_cpus || !self.has_fair())
             && self.deadline_members_are_empty()
-            && !self.rt.has_round_robin()
     }
 
     pub(crate) fn current_mut(&mut self) -> Option<&mut CurrentDispatch> {
