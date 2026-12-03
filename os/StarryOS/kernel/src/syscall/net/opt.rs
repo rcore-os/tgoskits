@@ -9,8 +9,8 @@ use ax_net::{
 };
 use bytemuck::AnyBitPattern;
 use linux_raw_sys::net::{
-    AF_INET6, IP_TOS, IPPROTO_IPV6, IPV6_RECVTCLASS, IPV6_TCLASS, IPV6_V6ONLY, TCP_CONGESTION,
-    TCP_INFO, TCPI_OPT_ECN, TCPI_OPT_ECN_SEEN, TCPI_OPT_SACK, TCPI_OPT_SYN_DATA,
+    AF_INET6, IP_RECVTTL, IP_TOS, IPPROTO_IPV6, IPV6_RECVTCLASS, IPV6_TCLASS, IPV6_V6ONLY,
+    TCP_CONGESTION, TCP_INFO, TCPI_OPT_ECN, TCPI_OPT_ECN_SEEN, TCPI_OPT_SACK, TCPI_OPT_SYN_DATA,
     TCPI_OPT_TIMESTAMPS, TCPI_OPT_WSCALE, socklen_t, tcp_info,
 };
 
@@ -39,6 +39,51 @@ fn read_int_sockopt(
         return Err(StarryError::InvalidInput);
     }
     optval.cast::<i32>().read(current)
+}
+
+fn read_ip_bool_sockopt(
+    current: &crate::task::UserTaskRef,
+    optval: UserConstPtr<u8>,
+    optlen: socklen_t,
+) -> StarryResult<bool> {
+    if (optlen as i32) < 0 {
+        return Err(StarryError::InvalidInput);
+    }
+    // Linux reads no value for zero length, one byte for a short integer,
+    // and only the first native integer when trailing bytes are supplied.
+    if optlen == 0 {
+        Ok(false)
+    } else if (optlen as usize) < size_of::<i32>() {
+        Ok(optval.read(current)? != 0)
+    } else {
+        Ok(optval.cast::<i32>().read(current)? != 0)
+    }
+}
+
+fn write_ip_bool_sockopt(
+    current: &crate::task::UserTaskRef,
+    optval: UserPtr<u8>,
+    optlen: UserPtr<socklen_t>,
+    requested_len: socklen_t,
+    enabled: bool,
+) -> StarryResult<()> {
+    if (requested_len as i32) < 0 {
+        return Err(StarryError::InvalidInput);
+    }
+    let copy_len = if requested_len == 0 {
+        0
+    } else if (requested_len as usize) < size_of::<i32>() {
+        1
+    } else {
+        size_of::<i32>() as socklen_t
+    };
+    // Linux publishes the copied length even if the following value copy faults.
+    optlen.write(current, copy_len)?;
+    match copy_len {
+        0 => Ok(()),
+        1 => optval.write(current, u8::from(enabled)),
+        _ => optval.cast::<i32>().write(current, i32::from(enabled)),
+    }
 }
 
 fn normalize_ip_tos(value: i32) -> u8 {
@@ -381,7 +426,6 @@ macro_rules! call_dispatch {
             (PROTO_TCP, TCP_USER_TIMEOUT) => TcpUserTimeout as Int<u32>,
 
             (PROTO_IP, IP_TTL) => Ttl as Int<u8>,
-            (PROTO_IP, IP_RECVTTL) => RecvTtl as IntBool,
             (PROTO_IP, linux_raw_sys::net::IP_RECVTOS) => RecvTos as IntBool,
             (PROTO_IP, IP_RECVERR) => RecvErr as IntBool,  // TODO: hardcoded false, no errqueue support
             // Path-MTU discovery mode is stored for ABI compatibility (dnsmasq TFTP sets
@@ -468,6 +512,13 @@ pub fn sys_getsockopt(
         }
     }
     let socket = Socket::from_fd(fd)?;
+
+    if level == PROTO_IP && optname == IP_RECVTTL {
+        let mut enabled = false;
+        socket.get_option(GetSocketOption::RecvTtl(&mut enabled))?;
+        write_ip_bool_sockopt(current, optval, optlen_ptr, optlen, enabled)?;
+        return Ok(0);
+    }
 
     // SO_TYPE is normally implied by the kernel socket variant. Raw and Unix
     // transports have multiple Linux-visible socket types, so query their
@@ -692,6 +743,12 @@ pub fn sys_setsockopt(
     }
 
     let socket = Socket::from_fd(fd)?;
+    if level == PROTO_IP && optname == IP_RECVTTL {
+        let enabled = read_ip_bool_sockopt(current, optval, optlen)?;
+        socket.set_option(SetSocketOption::RecvTtl(&enabled))?;
+        return Ok(0);
+    }
+
     if level == PROTO_TCP && optname == TCP_INFO {
         return Err(StarryError::from(Errno::ENOPROTOOPT));
     }
