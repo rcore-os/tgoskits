@@ -23,13 +23,13 @@ ax-block
 ax-fs-ng
 ax-io
 axfs-ng-vfs
-rsext4
 ax-sched
 ax-linked-list-r4l
 axpanic
 ax-log
 ax-memory-set
 axfs-backends
+rsext4
 axklib
 rd-net
 ax-config
@@ -91,3 +91,4 @@ starry-signal
 starry-vm
 axbuild
 arceos-test-build
+claude-code

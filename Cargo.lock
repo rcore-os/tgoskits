@@ -2361,6 +2361,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c133bc6a41be0d194c306b5506d15e6feeea7b1d6604bd3f8310dfb2ca96486"
 
 [[package]]
+name = "claude-code"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "libc",
+ "ratatui",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "clear-cache"
 version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
