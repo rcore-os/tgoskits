@@ -4,6 +4,7 @@
 #include <sched.h>
 #include <stdint.h>
 #include <sys/syscall.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -167,6 +168,8 @@ static void run_open_authority_case(void)
 {
     CHECK_RET(syscall(SYS_setresgid, 65534, 65534, 65534), 0, "prepare ordinary group identity");
     CHECK_RET(syscall(SYS_setresuid, 65534, 65534, 65534), 0, "prepare ordinary user identity");
+    CHECK_RET(syscall(SYS_prctl, PR_SET_DUMPABLE, 1, 0, 0, 0), 0,
+              "restore ordinary proc inode ownership after changing identity");
     CHECK_RET(syscall(SYS_unshare, CLONE_NEWUSER), 0, "ordinary user creates a user namespace");
     struct capability_header header = {.version = 0x20080522};
     struct capability_word words[2] = {0};
