@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <sys/syscall.h>
 #include <sys/prctl.h>
+#include <sys/auxv.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -92,6 +93,22 @@ static void check_ids(unsigned uid, unsigned gid)
     CHECK(syscall(SYS_getgroups, 1, &group) == 1 && group == gid,
           "supplementary GIDs are projected independently");
     check_socket_ids(uid, gid);
+    FILE *status = fopen("/proc/self/status", "r");
+    CHECK(status != NULL, "open namespace-projected process status");
+    if (status) {
+        char line[512];
+        int uid_match = 0, gid_match = 0, group_match = 0;
+        while (fgets(line, sizeof(line), status)) {
+            unsigned ids[4];
+            if (sscanf(line, "Uid: %u %u %u %u", &ids[0], &ids[1], &ids[2], &ids[3]) == 4)
+                uid_match = ids[0] == uid && ids[1] == uid && ids[2] == uid && ids[3] == uid;
+            if (sscanf(line, "Gid: %u %u %u %u", &ids[0], &ids[1], &ids[2], &ids[3]) == 4)
+                gid_match = ids[0] == gid && ids[1] == gid && ids[2] == gid && ids[3] == gid;
+            if (sscanf(line, "Groups: %u", &ids[0]) == 1) group_match = ids[0] == gid;
+        }
+        CHECK(uid_match && gid_match && group_match, "proc status IDs agree with direct syscall projections");
+        fclose(status);
+    }
 }
 
 static void run_mapping_case(void)
@@ -271,6 +288,12 @@ static int check_exec_state(const char *mode)
     TEST_START("namespace normal executable credential");
     int local_root = strcmp(mode, "--exec-nonroot") != 0;
     CHECK_RET(syscall(SYS_getuid), local_root ? 0 : 1000, "exec preserves namespace identity");
+    CHECK(getauxval(AT_UID) == (unsigned long)syscall(SYS_getuid) &&
+          getauxval(AT_EUID) == (unsigned long)syscall(SYS_geteuid) &&
+          getauxval(AT_GID) == (unsigned long)syscall(SYS_getgid) &&
+          getauxval(AT_EGID) == (unsigned long)syscall(SYS_getegid) &&
+          getauxval(AT_SECURE) == 0,
+          "ELF auxiliary identities use the committed executable credential");
     struct capability_header header = {.version = 0x20080522};
     struct capability_word words[2] = {0};
     CHECK_RET(syscall(SYS_capget, &header, words), 0, "read post-exec capability state");
