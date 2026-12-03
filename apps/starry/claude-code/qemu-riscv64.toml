@@ -1,0 +1,42 @@
+# claude-code riscv64 -- Lv1 help/version smoke, Lv2 mock `run`, and the
+# full mock-API test suite injected by prebuild.sh. The suite is the same
+# binary set that `cargo xtask test` runs on Linux, so guest and host results
+# are directly comparable.
+args = [
+    "-nographic",
+    "-m",
+    "512M",
+    "-cpu",
+    "rv64",
+    "-device",
+    "nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65",
+    "-drive",
+    "id=disk0,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-riscv64-alpine.img",
+    "-device",
+    "virtio-net-pci,netdev=net0",
+    "-netdev",
+    "user,id=net0",
+]
+uefi = false
+to_bin = true
+fail_regex = [
+    "(?i)\\bpanic(?:ked)?\\b",
+    "(?i)page fault",
+    "(?i)segmentation fault",
+    "(?m)^STARRY_CLAUDE_CODE_STAGE_HELP_FAILED\\s*$",
+    "(?m)^STARRY_CLAUDE_CODE_TESTS_FAILED",
+]
+timeout = 600
+
+[[shell_check_steps]]
+shell_prefix = "root@starry:"
+shell_cmd = "/usr/bin/claude-code-offline-smoke.sh"
+success_regex = ["(?m)^STARRY_CLAUDE_CODE_STAGE_HELP_PASSED\\s*$"]
+
+[[shell_check_steps]]
+shell_cmd = "claude-code run --mock 'prepare a status report'"
+success_regex = ["(?m)^MOCK_CLAUDE_RESPONSE\\s*$"]
+
+[[shell_check_steps]]
+shell_cmd = "/usr/bin/claude-code-tests.sh"
+success_regex = ["(?m)^STARRY_CLAUDE_CODE_TESTS_PASSED"]
