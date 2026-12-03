@@ -993,7 +993,18 @@ fn load_user_app_with_depth(
             .flags
             .contains(axfs_ng_vfs::MountFlags::NO_SUID);
     if !suppress_privilege {
-        if metadata.mode.bits() & 0o6000 != 0 {
+        // Linux ignores set-ID metadata unless both owners map into this
+        // credential namespace. A set-group-ID bit also needs group execute.
+        let changes_identity = {
+            let namespace = cred.user_namespace().lock_irqsave();
+            let owners_mapped = namespace.project_kernel_uid(metadata.uid).is_some()
+                && namespace.project_kernel_gid(metadata.gid).is_some();
+            let mode = metadata.mode.bits();
+            owners_mapped
+                && ((mode & 0o4000 != 0 && metadata.uid != cred.euid)
+                    || (mode & 0o2010 == 0o2010 && metadata.gid != cred.egid))
+        };
+        if changes_identity {
             return Err(StarryError::OperationNotSupported);
         }
         match loc.entry().get_xattr(b"security.capability") {
