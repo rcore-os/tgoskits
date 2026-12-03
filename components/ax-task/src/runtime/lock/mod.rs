@@ -17,10 +17,12 @@ pub(crate) use raw::*;
 /// TSO architectures obtain the required RCsc ordering from the atomic lock
 /// acquisition itself. Weakly ordered architectures need an explicit full
 /// barrier after acquire when another scheduler CPU can observe the switch.
-/// A fixed uniprocessor topology needs only compiler ordering, as in Linux UP.
+/// A fixed AArch64 uniprocessor topology needs only compiler ordering, as in
+/// Linux arm64 UP. RISC-V retains its existing hardware barrier on every
+/// topology.
 #[inline(always)]
 pub(crate) fn smp_mb_after_spinlock(has_multiple_cpus: bool) {
-    if cfg!(any(target_arch = "aarch64", target_arch = "riscv64")) && has_multiple_cpus {
+    if cfg!(target_arch = "riscv64") || (cfg!(target_arch = "aarch64") && has_multiple_cpus) {
         fence(Ordering::SeqCst);
     } else {
         compiler_fence(Ordering::SeqCst);
