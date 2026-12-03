@@ -10,7 +10,7 @@ pub use ax_cgroup::{CgroupNamespace, CgroupNode};
 pub use cgroup::{ROOT_CGROUP_NS, new_cgroup_namespace};
 pub use ipc::{IpcNamespace, ROOT_IPC_NS};
 pub use net::{NetNamespace, ROOT_NET_NS};
-pub(crate) use user::{IdMapExtent, UserIdMapSnapshot};
+pub(crate) use user::{IdMapExtent, UserIdMap, UserNamespaceRef, namespace_capable};
 pub use user::{ROOT_USER_NS, UserNamespace};
 pub use uts::{ROOT_UTS_NS, UtNamespace, build_utsname};
 
@@ -34,8 +34,6 @@ pub(crate) struct NsProxy {
     pub(crate) pid_ns_for_children: PidNamespaceRef,
     /// The network namespace (interfaces, routing, sockets).
     pub(crate) net_ns: Arc<RawSpinLock<NetNamespace>>,
-    /// The user namespace (UID/GID mappings).
-    pub(crate) user_ns: Arc<RawSpinLock<UserNamespace>>,
     /// The cgroup namespace (cgroup hierarchy view).
     pub(crate) cgroup_ns: Arc<RawSpinLock<CgroupNamespace>>,
 }
@@ -48,14 +46,8 @@ impl NsProxy {
             ipc_ns: ROOT_IPC_NS.clone(),
             pid_ns_for_children: ROOT_PID_NS.clone(),
             net_ns: ROOT_NET_NS.clone(),
-            user_ns: ROOT_USER_NS.clone(),
             cgroup_ns: ROOT_CGROUP_NS.clone(),
         }
-    }
-
-    /// Whether these namespaces still belong to the initial user namespace.
-    pub fn in_initial_user_ns(&self) -> bool {
-        Arc::ptr_eq(&self.user_ns, &ROOT_USER_NS)
     }
 
     /// Clone all namespace references (shallow `Arc` clone).
@@ -69,7 +61,6 @@ impl NsProxy {
             ipc_ns: self.ipc_ns.clone(),
             pid_ns_for_children: self.pid_ns_for_children.clone(),
             net_ns: self.net_ns.clone(),
-            user_ns: self.user_ns.clone(),
             cgroup_ns: self.cgroup_ns.clone(),
         }
     }
@@ -85,7 +76,6 @@ impl NsProxy {
             ipc_ns: self.ipc_ns.clone(),
             pid_ns_for_children: self.pid_ns_for_children.clone(),
             net_ns: self.net_ns.clone(),
-            user_ns: self.user_ns.clone(),
             cgroup_ns: self.cgroup_ns.clone(),
         }
     }
@@ -112,13 +102,6 @@ impl NsProxy {
     pub fn unshare_net(&mut self) {
         let new_inner = self.net_ns.lock_irqsave().clone_ns();
         self.net_ns = Arc::new(RawSpinLock::new(new_inner));
-    }
-
-    pub fn unshare_user(&mut self, owner_uid: u32) -> crate::StarryResult<()> {
-        let parent = self.user_ns.clone();
-        let new_inner = UserNamespace::new_child(parent, owner_uid)?;
-        self.user_ns = Arc::new(RawSpinLock::new(new_inner));
-        Ok(())
     }
 
     pub fn unshare_cgroup(&mut self, root: Arc<CgroupNode>) {
@@ -149,11 +132,6 @@ impl NsProxy {
     /// Replace the network namespace with an existing one (used by `setns(2)`).
     pub fn set_ns_net(&mut self, ns: Arc<RawSpinLock<NetNamespace>>) {
         self.net_ns = ns;
-    }
-
-    /// Replace the user namespace with an existing one (used by `setns(2)`).
-    pub fn set_ns_user(&mut self, ns: Arc<RawSpinLock<UserNamespace>>) {
-        self.user_ns = ns;
     }
 
     /// Replace the cgroup namespace with an existing one (used by `setns(2)`).

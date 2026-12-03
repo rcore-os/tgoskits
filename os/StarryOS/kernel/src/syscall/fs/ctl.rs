@@ -289,7 +289,7 @@ pub fn sys_chroot(current: &UserTaskRef, path: *const c_char) -> StarryResult<is
     let loc = fs.resolve_checked(path, check_search)?;
     loc.check_is_dir()?;
     check_search(&loc)?;
-    if !credentials.has_cap_sys_chroot() {
+    if !credentials.has_local_cap(linux_raw_sys::general::CAP_SYS_CHROOT) {
         return Err(StarryError::OperationNotPermitted);
     }
     let root = loc.absolute_path()?.to_string();

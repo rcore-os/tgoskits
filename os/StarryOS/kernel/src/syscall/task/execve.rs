@@ -20,11 +20,11 @@ use crate::{
     StarryError, StarryResult,
     file::{ResolveAtResult, memfd::Memfd, resolve_at, resolve_fd},
     mm::{
-        MAX_EXEC_ARG_BYTES, MmHandle, load_exec_user_app, new_user_image_builder,
+        MAX_EXEC_ARG_BYTES, MmHandle, load_user_app, new_user_image_builder,
         validate_exec_arg_size, vm_load_string, vm_load_until_nul,
     },
     sync::{InterruptibleMutexExt, Mutex},
-    task::{ExecCredentialContext, TidNumber, future::block_on, zap_thread},
+    task::{TidNumber, future::block_on, zap_thread},
 };
 
 fn commit_address_space_handoff<OldAddressSpace>(
@@ -248,9 +248,17 @@ fn do_execve(
     // pinned now, so the post-teardown commit phase doesn't re-resolve
     // the pathname (the FS could change while siblings are being reaped).
     let mut image_builder = new_user_image_builder()?;
-    let credentials = ExecCredentialContext::capture(thr);
-    let loaded_image =
-        load_exec_user_app(&mut image_builder, loc, &path, &args, &envs, &credentials)?;
+    let loaded_image = load_user_app(
+        &mut image_builder,
+        loc,
+        &path,
+        &args,
+        &envs,
+        crate::mm::ExecCredentialContext {
+            credentials: &thr.cred(),
+            no_new_privileges: thr.no_new_privs(),
+        },
+    )?;
     let prepared_image = image_builder.finish(loaded_image)?;
     let (new_aspace, entry_point, user_stack_base, auxv, prepared_credentials) =
         prepared_image.into_parts();
@@ -368,9 +376,9 @@ fn do_execve(
         |old_memory| old_memory.retire(),
     );
 
-    // Allocation and file validation finished before sibling teardown. Publish
-    // the prepared snapshot only after the new MM is installed.
-    thr.set_cred(prepared_credentials.into_cred());
+    // Publish the already prepared, namespace-scoped credential only after
+    // the executable image is committed. Failed exec retains the old snapshot.
+    thr.set_cred_single(prepared_credentials);
 
     curr.set_name(&new_name);
     proc_data.set_exe_path(new_exe_path);

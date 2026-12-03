@@ -198,40 +198,40 @@ fn commit_cred_with_id_rules(
     mut new: crate::task::Cred,
 ) {
     new.apply_id_change_capability_rules(old);
-    thread.set_cred(Arc::new(new));
+    thread.set_thread_cred(new);
 }
 
 fn project_uid(current: &crate::task::UserTaskRef, id: u32) -> u32 {
-    let namespaces = current.as_thread().proc_data.namespace_snapshot();
-    namespaces
-        .user_ns
+    let credentials = current.as_thread().cred();
+    credentials
+        .user_namespace()
         .lock_irqsave()
         .project_kernel_uid(id)
         .unwrap_or(65534)
 }
 
 fn project_gid(current: &crate::task::UserTaskRef, id: u32) -> u32 {
-    let namespaces = current.as_thread().proc_data.namespace_snapshot();
-    namespaces
-        .user_ns
+    let credentials = current.as_thread().cred();
+    credentials
+        .user_namespace()
         .lock_irqsave()
         .project_kernel_gid(id)
         .unwrap_or(65534)
 }
 
 fn resolve_uid(current: &crate::task::UserTaskRef, id: u32) -> crate::StarryResult<u32> {
-    let namespaces = current.as_thread().proc_data.namespace_snapshot();
-    namespaces
-        .user_ns
+    let credentials = current.as_thread().cred();
+    credentials
+        .user_namespace()
         .lock_irqsave()
         .to_kernel_uid(id)
         .ok_or(StarryError::InvalidInput)
 }
 
 fn resolve_gid(current: &crate::task::UserTaskRef, id: u32) -> crate::StarryResult<u32> {
-    let namespaces = current.as_thread().proc_data.namespace_snapshot();
-    namespaces
-        .user_ns
+    let credentials = current.as_thread().cred();
+    credentials
+        .user_namespace()
         .lock_irqsave()
         .to_kernel_gid(id)
         .ok_or(StarryError::InvalidInput)
@@ -308,7 +308,7 @@ pub fn sys_setresuid(
     let old = thread.cred();
     let mut new = (*old).clone();
 
-    if old.has_cap_setuid() {
+    if old.has_local_cap_setuid() {
         // Privileged: arbitrary values allowed.
         if ruid != NOCHG {
             new.uid = ruid;
@@ -379,7 +379,7 @@ pub fn sys_setresgid(
     let old = thread.cred();
     let mut new = (*old).clone();
 
-    if old.has_cap_setgid() {
+    if old.has_local_cap_setgid() {
         if rgid != NOCHG {
             new.gid = rgid;
         }
@@ -435,7 +435,7 @@ pub fn sys_setuid(current: &crate::task::UserTaskRef, uid: u32) -> crate::Starry
     let old = thread.cred();
     let mut new = (*old).clone();
 
-    if old.has_cap_setuid() {
+    if old.has_local_cap_setuid() {
         // Privileged: sets uid, euid, suid ALL (irreversible).
         new.uid = uid;
         new.euid = uid;
@@ -469,7 +469,7 @@ pub fn sys_setgid(current: &crate::task::UserTaskRef, gid: u32) -> crate::Starry
     let old = thread.cred();
     let mut new = (*old).clone();
 
-    if old.has_cap_setgid() {
+    if old.has_local_cap_setgid() {
         new.gid = gid;
         new.egid = gid;
         new.sgid = gid;
@@ -512,7 +512,7 @@ pub fn sys_setreuid(
     let old = thread.cred();
     let mut new = (*old).clone();
 
-    if old.has_cap_setuid() {
+    if old.has_local_cap_setuid() {
         if ruid != NOCHG {
             new.uid = ruid;
         }
@@ -574,7 +574,7 @@ pub fn sys_setregid(
     let old = thread.cred();
     let mut new = (*old).clone();
 
-    if old.has_cap_setgid() {
+    if old.has_local_cap_setgid() {
         if rgid != NOCHG {
             new.gid = rgid;
         }
@@ -640,7 +640,7 @@ pub fn sys_setfsuid(current: &crate::task::UserTaskRef, fsuid: u32) -> crate::St
         return Ok(prev_fsuid as isize);
     };
 
-    let allowed = old.has_cap_setuid()
+    let allowed = old.has_local_cap_setuid()
         || fsuid == old.uid
         || fsuid == old.euid
         || fsuid == old.suid
@@ -674,7 +674,7 @@ pub fn sys_setfsgid(current: &crate::task::UserTaskRef, fsgid: u32) -> crate::St
         return Ok(prev_fsgid as isize);
     };
 
-    let allowed = old.has_cap_setgid()
+    let allowed = old.has_local_cap_setgid()
         || fsgid == old.gid
         || fsgid == old.egid
         || fsgid == old.sgid
@@ -734,14 +734,13 @@ pub fn sys_setgroups(
     let thread = thread.as_thread();
     let old = thread.cred();
 
-    if !old.has_cap_setgid() {
+    if !old.has_local_cap_setgid() {
         return Err(StarryError::OperationNotPermitted);
     }
     // Linux 3.19+: writing "deny" to /proc/self/setgroups prevents setgroups(2).
     if !thread
-        .proc_data
-        .namespace_snapshot()
-        .user_ns
+        .cred()
+        .user_namespace()
         .lock_irqsave()
         .may_setgroups()
     {
@@ -771,9 +770,9 @@ pub fn sys_setgroups(
         .map(|id| resolve_gid(current, id))
         .collect::<crate::StarryResult<Vec<_>>>()?;
     let groups: Arc<[u32]> = Arc::from(groups.into_boxed_slice());
-    let mut new = (*old).clone();
-    new.groups = groups;
-    thread.set_cred(Arc::new(new));
+    let mut credentials = (*thread.cred()).clone();
+    credentials.groups = groups;
+    thread.set_thread_cred(credentials);
     Ok(0)
 }
 

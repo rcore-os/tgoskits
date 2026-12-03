@@ -36,12 +36,7 @@ impl MemoryMount {
     pub(super) fn tmpfs() -> Self {
         let task = current_user_task();
         let cred = task.as_thread().cred();
-        let namespace = task
-            .as_thread()
-            .proc_data
-            .namespace_snapshot()
-            .user_ns
-            .clone();
+        let namespace = cred.user_namespace().clone();
         let root = TmpfsRootOptions::new(cred.fsuid, cred.fsgid, namespace);
         Self {
             storage: MemoryStorage::Tmpfs {
@@ -70,9 +65,8 @@ impl MountConfigContext for MemoryMount {
             (MemoryStorage::Tmpfs { root, .. }, "mode" | "uid" | "gid") => {
                 let caller_namespace = current_user_task()
                     .as_thread()
-                    .proc_data
-                    .namespace_snapshot()
-                    .user_ns
+                    .cred()
+                    .user_namespace()
                     .clone();
                 root.set_option(key, value, &caller_namespace)?;
             }

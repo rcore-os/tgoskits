@@ -514,6 +514,169 @@ static int verify_sibling_thread_isolation(const char *mode)
     return 0;
 }
 
+enum {
+    SCOPE_AMBIENT_CAP = 0,
+    SCOPE_DROP_CAP = 1,
+    SCOPE_SETPCAP = 8,
+    SCOPE_NO_SETUID_FIXUP = 1u << 2,
+    SCOPE_NO_SETUID_FIXUP_LOCKED = 1u << 3,
+    SCOPE_STAGES = 7,
+};
+
+struct credential_scope_snapshot {
+    struct capability_data capabilities[2];
+    long securebits;
+    long bounding;
+    long ambient;
+};
+
+static int snapshot_credential_scope(struct credential_scope_snapshot *snapshot)
+{
+    if (read_capabilities(snapshot->capabilities) != 0)
+        return -1;
+    snapshot->securebits = prctl_raw(PR_GET_SECUREBITS, 0);
+    snapshot->bounding = prctl_raw(PR_CAPBSET_READ, SCOPE_DROP_CAP);
+    snapshot->ambient = syscall(SYS_prctl, PR_CAP_AMBIENT,
+                               PR_CAP_AMBIENT_IS_SET, SCOPE_AMBIENT_CAP, 0, 0);
+    return snapshot->securebits < 0 || snapshot->bounding < 0 || snapshot->ambient < 0
+               ? -1 : 0;
+}
+
+static int credential_scopes_equal(const struct credential_scope_snapshot *left,
+                                    const struct credential_scope_snapshot *right)
+{
+    return memcmp(left->capabilities, right->capabilities,
+                  sizeof(left->capabilities)) == 0 &&
+           left->securebits == right->securebits &&
+           left->bounding == right->bounding && left->ambient == right->ambient;
+}
+
+struct credential_scope_state {
+    atomic_int ready;
+    atomic_int proceed;
+    struct credential_scope_snapshot worker;
+    int operation_result;
+    int operation_errno;
+};
+
+static void *credential_scope_worker(void *argument)
+{
+    struct credential_scope_state *state = argument;
+    struct capability_header header = {LINUX_CAPABILITY_VERSION_3, 0};
+    struct capability_data reduced[2];
+    int result = read_capabilities(reduced);
+    if (result == 0) {
+        reduced[0].effective &= ~(1u << SCOPE_DROP_CAP);
+        reduced[0].permitted &= ~(1u << SCOPE_DROP_CAP);
+        reduced[0].inheritable &= ~(1u << SCOPE_DROP_CAP);
+        result = (int)syscall(SYS_capset, &header, reduced);
+    }
+
+    for (int stage = 0; stage < SCOPE_STAGES; ++stage) {
+        if (stage == 1) {
+            result = (int)prctl_raw(PR_CAPBSET_DROP, SCOPE_DROP_CAP);
+        } else if (stage >= 2 && stage <= 5) {
+            int operation = stage == 3 ? PR_CAP_AMBIENT_LOWER
+                            : stage == 5 ? PR_CAP_AMBIENT_CLEAR_ALL
+                                         : PR_CAP_AMBIENT_RAISE;
+            result = (int)syscall(SYS_prctl, PR_CAP_AMBIENT, operation,
+                                 operation == PR_CAP_AMBIENT_CLEAR_ALL
+                                     ? 0 : SCOPE_AMBIENT_CAP,
+                                 0, 0);
+        } else if (stage == 6) {
+            long securebits = prctl_raw(PR_GET_SECUREBITS, 0);
+            result = securebits < 0 ? -1
+                     : (int)prctl_raw(PR_SET_SECUREBITS,
+                                      (unsigned long)securebits ^ SCOPE_NO_SETUID_FIXUP);
+        }
+        state->operation_result = result;
+        state->operation_errno = result == 0 ? 0 : errno;
+        if (snapshot_credential_scope(&state->worker) != 0) {
+            state->operation_result = -1;
+            state->operation_errno = errno;
+        }
+        atomic_store_explicit(&state->ready, stage + 1, memory_order_release);
+        while (atomic_load_explicit(&state->proceed, memory_order_acquire) != stage + 1)
+            sched_yield();
+    }
+    return NULL;
+}
+
+static int verify_credential_prctl_isolation(const char *unused)
+{
+    (void)unused;
+    struct capability_header header = {LINUX_CAPABILITY_VERSION_3, 0};
+    struct capability_data seed[2];
+    if (read_capabilities(seed) != 0) {
+        perror("capget for credential isolation");
+        return 1;
+    }
+    const uint32_t required = (1u << SCOPE_AMBIENT_CAP) | (1u << SCOPE_DROP_CAP) |
+                              (1u << SCOPE_SETPCAP);
+    if ((seed[0].effective & seed[0].permitted & required) != required) {
+        fprintf(stderr, "credential isolation requires inherited CHOWN/DAC_OVERRIDE/SETPCAP\n");
+        return 1;
+    }
+    /* Seed I only from inherited P; neither P nor E gains any capability. */
+    seed[0].inheritable |= (1u << SCOPE_AMBIENT_CAP) | (1u << SCOPE_DROP_CAP);
+    if (syscall(SYS_capset, &header, seed) != 0 ||
+        syscall(SYS_prctl, PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) != 0) {
+        perror("prepare inherited credential scope");
+        return 1;
+    }
+    struct credential_scope_snapshot before;
+    if (snapshot_credential_scope(&before) != 0 || before.bounding != 1 ||
+        (before.securebits & SCOPE_NO_SETUID_FIXUP_LOCKED) != 0) {
+        fprintf(stderr, "credential isolation requires an unlocked securebits fixture\n");
+        return 1;
+    }
+    struct credential_scope_snapshot expected = before;
+    expected.capabilities[0].effective &= ~(1u << SCOPE_DROP_CAP);
+    expected.capabilities[0].permitted &= ~(1u << SCOPE_DROP_CAP);
+    expected.capabilities[0].inheritable &= ~(1u << SCOPE_DROP_CAP);
+    struct credential_scope_state state = {0};
+    atomic_init(&state.ready, 0);
+    atomic_init(&state.proceed, 0);
+    pthread_t worker;
+    int result = pthread_create(&worker, NULL, credential_scope_worker, &state);
+    if (result != 0) {
+        fprintf(stderr, "credential pthread_create: %s\n", strerror(result));
+        return 1;
+    }
+    static const char *const stages[SCOPE_STAGES] = {
+        "raw capset separation", "bounding drop", "ambient raise", "ambient lower",
+        "ambient seed before clear", "ambient clear", "securebits update",
+    };
+    int errors = 0;
+    for (int stage = 0; stage < SCOPE_STAGES; ++stage) {
+        while (atomic_load_explicit(&state.ready, memory_order_acquire) != stage + 1)
+            sched_yield();
+        if (stage >= 1)
+            expected.bounding = 0;
+        expected.ambient = stage == 2 || stage == 4;
+        if (stage == 6)
+            expected.securebits ^= SCOPE_NO_SETUID_FIXUP;
+        struct credential_scope_snapshot observer;
+        int observed = snapshot_credential_scope(&observer);
+        if (state.operation_result != 0 || observed != 0 ||
+            !credential_scopes_equal(&state.worker, &expected) ||
+            !credential_scopes_equal(&observer, &before)) {
+            fprintf(stderr,
+                    "credential isolation failed after %s: operation=%d errno=%d "
+                    "observer=%d worker-or-observer-state-mismatch\n",
+                    stages[stage], state.operation_result, state.operation_errno, observed);
+            ++errors;
+        }
+        atomic_store_explicit(&state.proceed, stage + 1, memory_order_release);
+    }
+    result = pthread_join(worker, NULL);
+    if (result != 0) {
+        fprintf(stderr, "credential pthread_join: %s\n", strerror(result));
+        return 1;
+    }
+    return errors != 0;
+}
+
 static int verify_last_root_identity_drop(const char *root_slot)
 {
     unsigned int slot = (unsigned int)strtoul(root_slot, NULL, 10);
@@ -581,6 +744,9 @@ int main(int argc, char **argv)
                          verify_last_root_identity_drop, "1");
     expect_child_success("dropping the last saved root ID clears permitted capabilities",
                          verify_last_root_identity_drop, "2");
+    expect_child_success(
+        "capability prctl mutations stay local after raw capset separation",
+        verify_credential_prctl_isolation, NULL);
     expect_child_success("exec resets the keepcaps flag", verify_exec_reset,
                          argv[0]);
     expect_child_success("ordinary exec carries only ambient capabilities into P/E",

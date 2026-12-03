@@ -1,3 +1,5 @@
+mod user_namespace;
+
 use alloc::{
     borrow::Cow,
     boxed::Box,
@@ -31,7 +33,7 @@ use crate::{
         SimpleDirOps, SimpleFile, SimpleFileOperation, SimpleFs, SimpleSymlink, SpecialFsFile,
     },
     task::{
-        Cred, PidIdentity, PidNamespaceRef, PidNumber, PidView, Process, ProcessData, ROOT_PID_NS,
+        PidIdentity, PidNamespaceRef, PidNumber, PidView, Process, ProcessData, ROOT_PID_NS,
         TaskStat, TgidNumber, Tid, TidNumber, UserTaskRef, WeakUserTaskRef, current_user_task,
         processes, tasks,
     },
@@ -43,234 +45,6 @@ fn mount_table_node(
     format: MountTableFormat,
 ) -> Arc<SimpleFile> {
     SimpleFile::new_regular_with_data(fs, || Ok(""), MountTableSource { task, format })
-}
-
-fn read_user_id_map(
-    target: &Arc<crate::sync::RawSpinLock<crate::namespace::UserNamespace>>,
-    reader: &Arc<crate::sync::RawSpinLock<crate::namespace::UserNamespace>>,
-    snapshot: fn(&crate::namespace::UserNamespace) -> crate::namespace::UserIdMapSnapshot,
-) -> Vec<u8> {
-    let (map, observer) = {
-        let ns = target.lock_irqsave();
-        let observer = if Arc::ptr_eq(target, reader) {
-            ns.parent().unwrap_or_else(|| reader.clone())
-        } else {
-            reader.clone()
-        };
-        (snapshot(&ns), observer)
-    };
-    let extents = map.project_into(&observer.lock_irqsave());
-    let mut output = String::new();
-    for extent in extents {
-        use core::fmt::Write;
-        writeln!(
-            output,
-            "{:10} {:10} {:10}",
-            extent.inside, extent.outside, extent.count
-        )
-        .expect("writing a String cannot fail");
-    }
-    output.into_bytes()
-}
-
-#[derive(Clone, Copy)]
-enum ProcIdMapKind {
-    Uid,
-    Gid,
-    Setgroups,
-}
-
-struct ProcIdMapOpen {
-    target: Arc<crate::sync::RawSpinLock<crate::namespace::UserNamespace>>,
-    observer: Arc<crate::sync::RawSpinLock<crate::namespace::UserNamespace>>,
-    credentials: Arc<Cred>,
-}
-
-struct ProcIdMapFile {
-    task: WeakUserTaskRef,
-    kind: ProcIdMapKind,
-    opened: Option<ProcIdMapOpen>,
-}
-
-impl DirectRwFsFileOps for ProcIdMapFile {
-    fn open(&self) -> VfsResult<Option<Self>> {
-        let target = require_proc_task(&self.task)?
-            .as_thread()
-            .proc_data
-            .namespace_snapshot()
-            .user_ns
-            .clone();
-        let opener = current_user_task();
-        let thread = opener.as_thread();
-        Ok(Some(Self {
-            task: self.task,
-            kind: self.kind,
-            opened: Some(ProcIdMapOpen {
-                target,
-                observer: thread.proc_data.namespace_snapshot().user_ns.clone(),
-                credentials: thread.cred(),
-            }),
-        }))
-    }
-
-    fn read_at(&self, buffer: &mut [u8], offset: u64) -> VfsResult<usize> {
-        let opened = self.opened.as_ref().ok_or(VfsError::BadFileDescriptor)?;
-        let content = match self.kind {
-            ProcIdMapKind::Uid => read_user_id_map(
-                &opened.target,
-                &opened.observer,
-                crate::namespace::UserNamespace::uid_map_snapshot,
-            ),
-            ProcIdMapKind::Gid => read_user_id_map(
-                &opened.target,
-                &opened.observer,
-                crate::namespace::UserNamespace::gid_map_snapshot,
-            ),
-            ProcIdMapKind::Setgroups => {
-                if opened.target.lock_irqsave().setgroups_policy_allows() {
-                    b"allow\n".to_vec()
-                } else {
-                    b"deny\n".to_vec()
-                }
-            }
-        };
-        if offset >= content.len() as u64 {
-            return Ok(0);
-        }
-        let content = &content[offset as usize..];
-        let count = buffer.len().min(content.len());
-        buffer[..count].copy_from_slice(&content[..count]);
-        Ok(count)
-    }
-
-    fn write_at(&self, input: &[u8], offset: u64) -> VfsResult<usize> {
-        // map_write accepts one complete transaction, never a content edit.
-        if offset != 0 || input.is_empty() || input.len() >= 4096 {
-            return Err(VfsError::InvalidInput);
-        }
-        let opened = self.opened.as_ref().ok_or(VfsError::BadFileDescriptor)?;
-        if matches!(self.kind, ProcIdMapKind::Setgroups) {
-            if input.len() >= 8 {
-                return Err(VfsError::InvalidInput);
-            }
-            // The Linux parser treats the bounded buffer as a C string.
-            let mut policy = input.split(|&byte| byte == 0).next().unwrap_or_default();
-            // Linux isspace() also includes vertical tab.
-            while policy
-                .last()
-                .is_some_and(|byte| byte.is_ascii_whitespace() || *byte == 0x0b)
-            {
-                policy = &policy[..policy.len() - 1];
-            }
-            let allow = match policy {
-                b"allow" => true,
-                b"deny" => false,
-                _ => return Err(VfsError::InvalidInput),
-            };
-            opened
-                .target
-                .lock_irqsave()
-                .configure_setgroups(allow)
-                .map_err(VfsError::from)?;
-            return Ok(input.len());
-        }
-        let already_set = {
-            let namespace = opened.target.lock_irqsave();
-            match self.kind {
-                ProcIdMapKind::Uid => namespace.uid_map_is_set(),
-                ProcIdMapKind::Gid => namespace.gid_map_is_set(),
-                ProcIdMapKind::Setgroups => unreachable!("policy writes return above"),
-            }
-        };
-        if already_set {
-            return Err(VfsError::OperationNotPermitted);
-        }
-        let parent = opened
-            .target
-            .lock_irqsave()
-            .parent()
-            .ok_or(VfsError::OperationNotPermitted)?;
-        if !Arc::ptr_eq(&opened.observer, &opened.target) && !Arc::ptr_eq(&opened.observer, &parent)
-        {
-            return Err(VfsError::OperationNotPermitted);
-        }
-        let extents = parse_user_id_map(input)?;
-        let namespace_owner = opened.target.lock_irqsave().owner_uid();
-        let credentials = &opened.credentials;
-        let writer = current_user_task();
-        let writer = writer.as_thread();
-        let writer_credentials = writer.cred();
-        let initial_context = Arc::ptr_eq(&opened.observer, &crate::namespace::ROOT_USER_NS)
-            && Arc::ptr_eq(
-                &writer.proc_data.namespace_snapshot().user_ns,
-                &crate::namespace::ROOT_USER_NS,
-            );
-        for extent in &extents {
-            let outside = {
-                let parent = parent.lock_irqsave();
-                match self.kind {
-                    ProcIdMapKind::Uid => parent.to_kernel_uid(extent.outside),
-                    ProcIdMapKind::Gid => parent.to_kernel_gid(extent.outside),
-                    ProcIdMapKind::Setgroups => unreachable!("policy writes return above"),
-                }
-                .ok_or(VfsError::OperationNotPermitted)?
-            };
-            let (own_id, privileged) = match self.kind {
-                ProcIdMapKind::Uid => (
-                    credentials.euid,
-                    credentials.has_cap_setuid() && writer_credentials.has_cap_setuid(),
-                ),
-                ProcIdMapKind::Gid => (
-                    credentials.egid,
-                    credentials.has_cap_setgid() && writer_credentials.has_cap_setgid(),
-                ),
-                ProcIdMapKind::Setgroups => unreachable!("policy writes return above"),
-            };
-            let single_own_mapping =
-                (extent.count == 1 && outside == own_id && namespace_owner == credentials.euid)
-                    && (!matches!(self.kind, ProcIdMapKind::Gid)
-                        || !opened.target.lock_irqsave().setgroups_policy_allows());
-            let allowed = single_own_mapping || (initial_context && privileged);
-            if !allowed {
-                return Err(VfsError::OperationNotPermitted);
-            }
-        }
-        let mut namespace = opened.target.lock_irqsave();
-        match self.kind {
-            ProcIdMapKind::Uid => namespace.install_uid_map(extents),
-            ProcIdMapKind::Gid => namespace.install_gid_map(extents),
-            ProcIdMapKind::Setgroups => unreachable!("policy writes return above"),
-        }
-        .map_err(VfsError::from)?;
-        Ok(input.len())
-    }
-}
-
-fn parse_user_id_map(data: &[u8]) -> VfsResult<Vec<crate::namespace::IdMapExtent>> {
-    use crate::namespace::IdMapExtent;
-    let input = core::str::from_utf8(data).map_err(|_| VfsError::InvalidInput)?;
-    let mut extents = Vec::new();
-    for line in input.lines() {
-        let mut fields = line.split_whitespace();
-        let mut next_id = || {
-            fields
-                .next()
-                .ok_or(VfsError::InvalidInput)?
-                .parse::<u32>()
-                .map_err(|_| VfsError::InvalidInput)
-        };
-        let extent = IdMapExtent {
-            inside: next_id()?,
-            outside: next_id()?,
-            count: next_id()?,
-        };
-        if fields.next().is_some() {
-            return Err(VfsError::InvalidInput);
-        }
-        extents.push(extent);
-    }
-    IdMapExtent::validate(&extents).map_err(VfsError::from)?;
-    Ok(extents)
 }
 
 fn upgrade_proc_task(task: &WeakUserTaskRef) -> VfsResult<Option<UserTaskRef>> {
@@ -1057,12 +831,60 @@ impl SimpleDirOps for ProcessTaskDir {
 /// `path_pid` is the numeric directory name (`/proc/<path_pid>/status`), used for
 /// memory counters so cross-process reads do not depend on a possibly stale task
 /// weak reference after pid reuse.
+struct ProcStatusFile {
+    task: WeakUserTaskRef,
+    process: Arc<ProcessData>,
+    path_pid: u32,
+    procfs_pid: Option<u32>,
+    view: PidView,
+    observer: Option<crate::namespace::UserNamespaceRef>,
+}
+
+impl DirectRwFsFileOps for ProcStatusFile {
+    fn open(&self, _access: axfs_ng_vfs::OpenAccess) -> VfsResult<Option<Self>> {
+        Ok(Some(Self {
+            task: self.task,
+            process: self.process.clone(),
+            path_pid: self.path_pid,
+            procfs_pid: self.procfs_pid,
+            view: self.view.clone(),
+            observer: Some(
+                current_user_task()
+                    .as_thread()
+                    .cred()
+                    .user_namespace()
+                    .clone(),
+            ),
+        }))
+    }
+
+    fn read_at(&self, buffer: &mut [u8], offset: u64) -> VfsResult<usize> {
+        let observer = self.observer.as_ref().ok_or(VfsError::BadFileDescriptor)?;
+        let status = render_thread_status(
+            &self.task,
+            &self.process,
+            self.path_pid,
+            self.procfs_pid,
+            &self.view,
+            observer,
+        )?;
+        if offset >= status.len() as u64 {
+            return Ok(0);
+        }
+        let content = &status.as_bytes()[offset as usize..];
+        let count = buffer.len().min(content.len());
+        buffer[..count].copy_from_slice(&content[..count]);
+        Ok(count)
+    }
+}
+
 fn render_thread_status(
     task: &WeakUserTaskRef,
     proc_data: &Arc<ProcessData>,
     _path_pid: u32,
     _procfs_pid: Option<u32>,
     view: &PidView,
+    observer: &crate::namespace::UserNamespaceRef,
 ) -> VfsResult<String> {
     let task = require_proc_task(task)?;
     let thread = task.as_thread();
@@ -1103,6 +925,7 @@ fn render_thread_status(
         task.affinity(),
         ax_runtime::hal::cpu_num(),
         &mem,
+        observer,
     ))
 }
 
@@ -1130,6 +953,7 @@ struct TaskStatusFields<'a> {
     cpus_allowed: &'a str,
     cpus_allowed_list: &'a str,
     mem: &'a ProcessMemStats,
+    observer: &'a crate::namespace::UserNamespaceRef,
 }
 
 fn render_task_status(
@@ -1137,6 +961,7 @@ fn render_task_status(
     cpumask: CpuSet,
     cpu_num: usize,
     mem: &ProcessMemStats,
+    observer: &crate::namespace::UserNamespaceRef,
 ) -> String {
     let cpus_allowed = format_cpumask_hex(&cpumask, cpu_num);
     let cpus_allowed_list = format_cpumask_list(&cpumask, cpu_num);
@@ -1146,13 +971,20 @@ fn render_task_status(
         cpus_allowed: &cpus_allowed,
         cpus_allowed_list: &cpus_allowed_list,
         mem,
+        observer,
     })
 }
 
 #[rustfmt::skip]
 fn render_task_status_fields(status: &TaskStatusFields<'_>) -> String {
     let base = &status.base;
-    let groups = SupplementaryGroups(&base.cred.groups);
+    let (uid_map, gid_map) = {
+        let observer = status.observer.lock_irqsave();
+        (observer.uid_map_snapshot(), observer.gid_map_snapshot())
+    };
+    let uid = |value| uid_map.project_kernel(value).unwrap_or(65534);
+    let gid = |value| gid_map.project_kernel(value).unwrap_or(65534);
+    let groups = SupplementaryGroups { groups: &base.cred.groups, map: &gid_map };
     // NOTE: `Threads:\t<n>` is REQUIRED by psutil. `Process.num_threads()`
     // does `int(re.compile(br'Threads:\t(\d+)').findall(data)[0])`, which
     // raises an *uncaught* IndexError (not NoSuchProcess/AccessDenied/
@@ -1189,8 +1021,8 @@ fn render_task_status_fields(status: &TaskStatusFields<'_>) -> String {
         base.pid.get(),
         base.ppid.map_or(0, TgidNumber::get),
         base.tracer_pid.map_or(0, TidNumber::get),
-        base.cred.uid, base.cred.euid, base.cred.suid, base.cred.fsuid,
-        base.cred.gid, base.cred.egid, base.cred.sgid, base.cred.fsgid,
+        uid(base.cred.uid), uid(base.cred.euid), uid(base.cred.suid), uid(base.cred.fsuid),
+        gid(base.cred.gid), gid(base.cred.egid), gid(base.cred.sgid), gid(base.cred.fsgid),
         groups,
         base.cred.cap_inheritable,
         base.cred.cap_permitted,
@@ -1206,15 +1038,22 @@ fn render_task_status_fields(status: &TaskStatusFields<'_>) -> String {
 
 /// A `/proc/<pid>/status` supplementary-group list, written directly into the
 /// status buffer to avoid an additional allocation for large valid group sets.
-struct SupplementaryGroups<'a>(&'a [u32]);
+struct SupplementaryGroups<'a> {
+    groups: &'a [u32],
+    map: &'a crate::namespace::UserIdMap,
+}
 
 impl core::fmt::Display for SupplementaryGroups<'_> {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        for (index, group) in self.0.iter().enumerate() {
+        for (index, group) in self.groups.iter().enumerate() {
             if index != 0 {
                 formatter.write_str(" ")?;
             }
-            write!(formatter, "{group}")?;
+            write!(
+                formatter,
+                "{}",
+                self.map.project_kernel(*group).unwrap_or(65534)
+            )?;
         }
         Ok(())
     }
@@ -1468,7 +1307,7 @@ impl SimpleDirOps for NsDir {
             }
             NamespaceEntry::Pid => NsFd::Pid(proc_data.identity().active_namespace()),
             NamespaceEntry::Net => NsFd::Net(nsproxy.net_ns.clone()),
-            NamespaceEntry::User => NsFd::User(nsproxy.user_ns.clone()),
+            NamespaceEntry::User => NsFd::User(task.as_thread().cred().user_namespace().clone()),
             NamespaceEntry::Cgroup => NsFd::Cgroup(nsproxy.cgroup_ns.clone()),
         };
 
@@ -1828,17 +1667,19 @@ impl SimpleDirOps for ThreadDir {
                     })
                     .into()
                 }
-                ThreadEntry::Status => {
-                    let task = self.task;
-                    let proc_data = self.proc_data.clone();
-                    let path_pid = self.path_pid;
-                    let procfs_pid = self.procfs_pid;
-                    let view = self.view.clone();
-                    SimpleFile::new_regular(fs, move || {
-                        render_thread_status(&task, &proc_data, path_pid, procfs_pid, &view)
-                    })
-                    .into()
-                }
+                ThreadEntry::Status => SpecialFsFile::new_regular_with_perm(
+                    fs,
+                    ProcStatusFile {
+                        task: self.task,
+                        process: self.proc_data.clone(),
+                        path_pid: self.path_pid,
+                        procfs_pid: self.procfs_pid,
+                        view: self.view.clone(),
+                        observer: None,
+                    },
+                    NodePermission::from_bits_truncate(0o444),
+                )
+                .into(),
                 ThreadEntry::OomScoreAdj => SimpleFile::new_regular(
                     fs,
                     RwFile::new(move |req| match req {
@@ -1977,28 +1818,14 @@ impl SimpleDirOps for ThreadDir {
                     }),
                 )
                 .into(),
-                ThreadEntry::UidMap | ThreadEntry::GidMap | ThreadEntry::Setgroups => {
-                    let credentials = task.as_thread().cred();
-                    let file = SpecialFsFile::new_regular_with_perm(
-                        fs,
-                        ProcIdMapFile {
-                            task: task.downgrade(),
-                            opened: None,
-                            kind: if name == "uid_map" {
-                                ProcIdMapKind::Uid
-                            } else if name == "gid_map" {
-                                ProcIdMapKind::Gid
-                            } else {
-                                ProcIdMapKind::Setgroups
-                            },
-                        },
-                        NodePermission::from_bits_truncate(0o644),
-                    );
-                    file.update_metadata(axfs_ng_vfs::MetadataUpdate {
-                        owner: Some((credentials.euid, credentials.egid)),
-                        ..Default::default()
-                    })?;
-                    file.into()
+                ThreadEntry::UidMap => {
+                    user_namespace::id_map_node(fs, &task, user_namespace::IdMapKind::Uid)?
+                }
+                ThreadEntry::GidMap => {
+                    user_namespace::id_map_node(fs, &task, user_namespace::IdMapKind::Gid)?
+                }
+                ThreadEntry::Setgroups => {
+                    user_namespace::id_map_node(fs, &task, user_namespace::IdMapKind::Setgroups)?
                 }
                 ThreadEntry::Cgroup => proc_cgroup_file(fs, self.proc_data.identity()),
                 ThreadEntry::Ns => SimpleDir::new_maker(

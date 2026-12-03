@@ -577,7 +577,7 @@ impl SocketOps for UdpSocket {
 
                             let read = dst.write(src)?;
                             if read < src.len() {
-                                warn!("UDP message truncated: {} -> {} bytes", src.len(), read);
+                                trace!("UDP message truncated: {} -> {} bytes", src.len(), read);
                                 if let Some(ref mut truncated) = options.truncated {
                                     **truncated = true;
                                 }

@@ -8,8 +8,8 @@ use ax_runtime::hal::cpu::user::UserContext;
 
 use crate::{
     file::{FD_TABLE, FileTable, new_file_table_scope},
-    mm::{MmHandle, UserImageCredentials, load_user_app, new_user_image_builder},
-    namespace::{NsProxy, ROOT_USER_NS},
+    mm::{MmHandle, load_user_app, new_user_image_builder},
+    namespace::NsProxy,
     pseudofs::{self, dev::tty},
     sync::{Mutex, RawSpinRwLock},
     task::{
@@ -64,14 +64,16 @@ pub fn init_candidates(paths: &[String], init_args: &[String], envs: &[String]) 
             new_user_image_builder().expect("Failed to create unpublished user address space");
         let mut args = alloc::vec![candidate.clone()];
         args.extend_from_slice(init_args);
-        let credentials = UserImageCredentials::new(&root_cred, &ROOT_USER_NS.lock_irqsave());
         match load_user_app(
             &mut builder,
             loc.clone(),
             candidate,
             &args,
             envs,
-            credentials,
+            crate::mm::ExecCredentialContext {
+                credentials: &root_cred,
+                no_new_privileges: false,
+            },
         ) {
             Ok(image) => {
                 selected = Some((loc, builder, image, args));
@@ -90,7 +92,7 @@ pub fn init_candidates(paths: &[String], init_args: &[String], envs: &[String]) 
     let prepared_image = image_builder
         .finish(loaded_image)
         .expect("loaded init image token no longer matches its address space");
-    let (uspace, entry_vaddr, ustack_top, auxv, ()) = prepared_image.into_parts();
+    let (uspace, entry_vaddr, ustack_top, auxv, credentials) = prepared_image.into_parts();
 
     let uctx = UserContext::new(entry_vaddr.into(), ustack_top, 0);
 
@@ -157,7 +159,7 @@ pub fn init_candidates(paths: &[String], init_args: &[String], envs: &[String]) 
         identity.clone(),
         tid_lease,
         proc,
-        None,
+        Some(credentials),
         starry_signal::SignalSet::default(),
         scope,
     )

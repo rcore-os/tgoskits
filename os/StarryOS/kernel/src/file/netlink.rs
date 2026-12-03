@@ -784,9 +784,7 @@ impl NetlinkSocket {
         if destination.nl_groups == 0 && destination.nl_pid == 0 {
             return self.write(src);
         }
-        if !thread.cred().has_cap(CAP_NET_ADMIN)
-            || !thread.proc_data.namespace_snapshot().in_initial_user_ns()
-        {
+        if !thread.cred().has_cap(CAP_NET_ADMIN) {
             return Err(StarryError::OperationNotPermitted);
         }
         let size = src.remaining();

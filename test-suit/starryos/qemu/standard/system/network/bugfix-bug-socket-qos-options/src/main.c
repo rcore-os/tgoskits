@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -195,6 +196,138 @@ static int set_packet_info(int fd, int value)
     return 0;
 }
 
+static int recv_ttl_matches(int fd, int expected)
+{
+    int got = -1;
+    socklen_t len = sizeof(got);
+    return syscall(SYS_getsockopt, fd, IPPROTO_IP, IP_RECVTTL, &got, &len) == 0 &&
+           len == sizeof(got) && got == expected;
+}
+
+static void ttl_abi_note(int correct, const char *kind, const char *operation,
+                         unsigned length, long ret, int saved_errno)
+{
+    char name[128], detail[160];
+    snprintf(name, sizeof(name), "%s IP_RECVTTL %s length %u",
+             kind, operation, length);
+    if (correct) {
+        note_pass(name);
+        return;
+    }
+    snprintf(detail, sizeof(detail),
+             "ret=%ld errno=%d; unexpected length, bytes, or socket state",
+             ret, saved_errno);
+    note_fail(name, detail);
+}
+
+static void test_receive_ttl_optlen(int fd, const char *kind)
+{
+    long page_size = sysconf(_SC_PAGESIZE);
+    if (page_size <= (long)sizeof(int)) {
+        note_fail("receive TTL ABI page size", "invalid page size");
+        return;
+    }
+    size_t page = (size_t)page_size;
+    unsigned char *mapping = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE,
+                                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mapping == MAP_FAILED) {
+        note_fail("receive TTL ABI mapping", strerror(errno));
+        return;
+    }
+    unsigned char *guard = mapping + page;
+    if (mprotect(guard, page, PROT_NONE) != 0) {
+        note_fail("receive TTL ABI guard page", strerror(errno));
+        munmap(mapping, 2 * page);
+        return;
+    }
+
+    /* Short inputs read one byte; long inputs read four, even across a guard. */
+    const int values[] = {1, 128, 0, 2, 256, 0};
+    for (unsigned length = 0; length < sizeof(values) / sizeof(values[0]); ++length) {
+        unsigned char *input = guard;
+        if (length > 0 && length < sizeof(int)) {
+            input--;
+            *input = (unsigned char)values[length];
+        } else if (length >= sizeof(int)) {
+            input -= sizeof(int);
+            memcpy(input, &values[length], sizeof(int));
+        }
+        errno = 0;
+        long ret = syscall(SYS_setsockopt, fd, IPPROTO_IP, IP_RECVTTL,
+                           input, (socklen_t)length);
+        int saved_errno = errno;
+        int expected = length == 0 ? 0 : values[length] != 0;
+        ttl_abi_note(ret == 0 && recv_ttl_matches(fd, expected), kind, "set",
+                     length, ret, saved_errno);
+    }
+
+    int enabled = 1;
+    if (syscall(SYS_setsockopt, fd, IPPROTO_IP, IP_RECVTTL,
+                &enabled, sizeof(enabled)) != 0) {
+        note_fail("prepare receive TTL output checks", strerror(errno));
+        goto cleanup;
+    }
+    for (unsigned request = 0; request <= sizeof(int) + 1; ++request) {
+        unsigned char output[8], expected[8];
+        memset(output, 0xa5, sizeof(output));
+        memset(expected, 0xa5, sizeof(expected));
+        socklen_t length = request;
+        socklen_t copied = request == 0 ? 0 : request < sizeof(int) ? 1 : sizeof(int);
+        if (copied == 1)
+            expected[0] = 1;
+        else if (copied == sizeof(int))
+            memcpy(expected, &enabled, sizeof(enabled));
+        errno = 0;
+        long ret = syscall(SYS_getsockopt, fd, IPPROTO_IP, IP_RECVTTL,
+                           request == 0 ? guard : output, &length);
+        int saved_errno = errno;
+        ttl_abi_note(ret == 0 && length == copied &&
+                     memcmp(output, expected, sizeof(output)) == 0,
+                     kind, "get", request, ret, saved_errno);
+    }
+
+    const socklen_t bad_input_lengths[] = {1, sizeof(int)};
+    for (unsigned i = 0; i < sizeof(bad_input_lengths) / sizeof(bad_input_lengths[0]); ++i) {
+        socklen_t length = bad_input_lengths[i];
+        errno = 0;
+        long ret = syscall(SYS_setsockopt, fd, IPPROTO_IP, IP_RECVTTL, guard, length);
+        int saved_errno = errno;
+        ttl_abi_note(ret == -1 && saved_errno == EFAULT && recv_ttl_matches(fd, 1),
+                     kind, "faulting set preserves state", length, ret, saved_errno);
+    }
+    const socklen_t bad_output_lengths[] = {2, sizeof(int) + 1};
+    for (unsigned i = 0; i < sizeof(bad_output_lengths) / sizeof(bad_output_lengths[0]); ++i) {
+        socklen_t request = bad_output_lengths[i], length = request;
+        errno = 0;
+        long ret = syscall(SYS_getsockopt, fd, IPPROTO_IP, IP_RECVTTL, guard, &length);
+        int saved_errno = errno;
+        socklen_t copied = request < sizeof(int) ? 1 : sizeof(int);
+        ttl_abi_note(ret == -1 && saved_errno == EFAULT && length == copied,
+                     kind, "faulting get publishes length", request, ret, saved_errno);
+    }
+
+    socklen_t negative = (socklen_t)-1;
+    errno = 0;
+    long ret = syscall(SYS_setsockopt, fd, IPPROTO_IP, IP_RECVTTL, guard, negative);
+    int saved_errno = errno;
+    ttl_abi_note(ret == -1 && saved_errno == EINVAL && recv_ttl_matches(fd, 1),
+                 kind, "negative set length", negative, ret, saved_errno);
+    errno = 0;
+    ret = syscall(SYS_getsockopt, fd, IPPROTO_IP, IP_RECVTTL, guard, &negative);
+    saved_errno = errno;
+    ttl_abi_note(ret == -1 && saved_errno == EINVAL && negative == (socklen_t)-1,
+                 kind, "negative get length", negative, ret, saved_errno);
+
+    enabled = 0;
+    errno = 0;
+    ret = syscall(SYS_setsockopt, fd, IPPROTO_IP, IP_RECVTTL, &enabled, sizeof(enabled));
+    saved_errno = errno;
+    ttl_abi_note(ret == 0 && recv_ttl_matches(fd, 0), kind, "restore disabled",
+                 sizeof(enabled), ret, saved_errno);
+cleanup:
+    munmap(mapping, 2 * page);
+}
+
 static int readable(int fd)
 {
     struct pollfd pending = {.fd = fd, .events = POLLIN};
@@ -297,6 +430,7 @@ static void test_tcp_receive_ttl_lifecycle(void)
     if (!expect_packet_info(listener, 0, "fresh TCP packet info is disabled") ||
         !expect_recv_ttl(listener, 0, "fresh TCP receive TTL is disabled"))
         goto cleanup;
+    test_receive_ttl_optlen(listener, "TCP");
     duplicate = (int)syscall(SYS_dup, listener);
     if (duplicate < 0 || !set_packet_info(duplicate, -7) ||
         !expect_packet_info(listener, 1, "dup shares TCP packet info state") ||

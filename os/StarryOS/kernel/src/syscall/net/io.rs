@@ -339,8 +339,8 @@ fn recv_impl(
             let credentials = netlink.passcred().then(|| {
                 received.credentials.map_or_else(
                     || {
-                        let namespaces = current.as_thread().proc_data.namespace_snapshot();
-                        let user_ns = namespaces.user_ns.lock_irqsave();
+                        let credentials = current.as_thread().cred();
+                        let user_ns = credentials.user_namespace().lock_irqsave();
                         ucred {
                             pid: 0,
                             uid: user_ns.project_kernel_uid(0).unwrap_or(65534),

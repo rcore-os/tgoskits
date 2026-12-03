@@ -234,8 +234,8 @@ impl Socket {
             },
         );
         let current = current_user_task();
-        let namespaces = current.as_thread().proc_data.namespace_snapshot();
-        let user_ns = namespaces.user_ns.lock_irqsave();
+        let receiver = current.as_thread().cred();
+        let user_ns = receiver.user_namespace().lock_irqsave();
         UnixCredentials::from_parts(
             pid,
             user_ns.project_kernel_uid(credentials.uid).unwrap_or(65534),

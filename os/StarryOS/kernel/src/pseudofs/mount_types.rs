@@ -232,8 +232,8 @@ impl MountConfigContext for DevPtsMount {
             } => {
                 let id = parse_mount_id(value)?;
                 let task = current_user_task();
-                let namespaces = task.as_thread().proc_data.namespace_snapshot();
-                let namespace = namespaces.user_ns.lock();
+                let credentials = task.as_thread().cred();
+                let namespace = credentials.user_namespace().lock();
                 if key == "uid" {
                     self.0.slave_uid =
                         Some(namespace.to_kernel_uid(id).ok_or(VfsError::InvalidInput)?);

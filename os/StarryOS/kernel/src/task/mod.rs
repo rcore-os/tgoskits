@@ -4,7 +4,6 @@ mod allocation;
 mod bounded_stack;
 mod cgroup_exit_invariant;
 mod cred;
-mod exec_credentials;
 pub mod futex;
 pub mod future;
 mod interruption;
@@ -56,17 +55,16 @@ pub use self::{
     process_image::ProcessImage, process_wait::wait_on_pollset, resources::*, scheduler_task::*,
     seccomp::*, signal::*, stat::*, thread::Thread, timer::*, user::*,
 };
-pub(crate) use self::{
-    exec_credentials::{ExecCredentialContext, PreparedExecCredentials},
-    pid::*,
-    process_identity::*,
-    process_memory::{PreparedProcessMemory, scheduler_address_space},
-};
 use self::{
     job_control::ProcessJobControl, process_accounting::ProcessAccountingState,
     process_cgroup::ProcessCgroupState, process_image::ProcessImageState,
     process_memory::ProcessMemoryState, process_policy::ProcessPolicyState,
     process_ptrace::ProcessPtraceState, process_wait::ProcessWaitState,
+};
+pub(crate) use self::{
+    pid::*,
+    process_identity::*,
+    process_memory::{PreparedProcessMemory, scheduler_address_space},
 };
 use crate::{
     mm::MmHandle,
@@ -371,7 +369,10 @@ impl ProcessNamespaceUpdate<'_> {
     }
 
     pub(crate) fn publish(self, replacement: NsProxy) {
-        let replacement = Arc::new(replacement);
+        self.publish_prepared(Arc::new(replacement));
+    }
+
+    pub(crate) fn publish_prepared(self, replacement: Arc<NsProxy>) {
         let previous = {
             let mut current = self.publication.lock_irqsave();
             core::mem::replace(&mut *current, replacement)

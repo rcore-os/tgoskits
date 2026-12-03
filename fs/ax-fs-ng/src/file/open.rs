@@ -3,7 +3,7 @@ use core::{convert::Infallible, ops::ControlFlow};
 
 use axfs_ng_vfs::{
     AccessPolicy, AllowAllPolicy, Location, MountFlags, NodeFlags, NodePermission, NodeType,
-    OpenCreateKind, VfsError, VfsResult, path::Path,
+    OpenAccess, OpenCreateKind, VfsError, VfsResult, path::Path,
 };
 
 use super::{
@@ -285,7 +285,10 @@ impl OpenOptions {
                 && (node_flags.contains(NodeFlags::ALWAYS_CACHE)
                     || (!self.direct && !node_flags.contains(NodeFlags::NON_CACHEABLE)));
             let operations = if regular && !self.path {
-                loc.entry().as_file()?.open()?
+                let mut access = OpenAccess::empty();
+                access.set(OpenAccess::READ, flags.contains(FileFlags::READ));
+                access.set(OpenAccess::WRITE, flags.contains(FileFlags::WRITE));
+                loc.entry().as_file()?.open(access)?
             } else {
                 None
             };

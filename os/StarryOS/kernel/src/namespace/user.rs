@@ -1,12 +1,47 @@
 mod id_map;
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use id_map::IdMap;
-pub(crate) use id_map::IdMapExtent;
+pub(crate) use id_map::{IdMapExtent, UserIdMap};
 
 use crate::{StarryError, StarryResult, sync::RawSpinLock};
+
+pub(crate) type UserNamespaceRef = Arc<RawSpinLock<UserNamespace>>;
+
+/// Evaluate authority in a specific namespace without nesting namespace locks.
+pub(crate) fn namespace_capable(
+    credentials: &crate::task::Cred,
+    target: &UserNamespaceRef,
+    capability: u32,
+) -> bool {
+    let subject = credentials.user_namespace();
+    let subject_level = subject.lock_irqsave().level();
+    let mut cursor = target.clone();
+    loop {
+        if Arc::ptr_eq(&cursor, subject) {
+            return credentials.has_local_cap(capability);
+        }
+        let (level, parent, owner) = {
+            let namespace = cursor.lock_irqsave();
+            (
+                namespace.level,
+                namespace.parent.clone(),
+                namespace.owner_uid,
+            )
+        };
+        if level <= subject_level {
+            return false;
+        }
+        let Some(parent) = parent else {
+            return false;
+        };
+        if Arc::ptr_eq(&parent, subject) && owner == credentials.euid {
+            return true;
+        }
+        cursor = parent;
+    }
+}
 
 /// The initial root user namespace, shared by all processes until
 /// they call `unshare(CLONE_NEWUSER)` or `clone(CLONE_NEWUSER)`.
@@ -17,7 +52,7 @@ static NEXT_USER_NS_ID: AtomicU64 = AtomicU64::new(1);
 /// Highest parent level allowed by Linux's level-33 child limit.
 const MAX_PARENT_LEVEL: u32 = 32;
 
-/// Per-process user namespace.
+/// User namespace referenced by immutable credential snapshots.
 ///
 /// Isolates UID/GID mappings so that a process may have uid 0 inside
 /// its namespace while mapping to an unprivileged UID in the parent.
@@ -27,6 +62,7 @@ const MAX_PARENT_LEVEL: u32 = 32;
 /// UID/GID maps are independent, immutable after their first successful write,
 /// and preserve initial-namespace identities. Unmapped identities are projected
 /// to the overflow ID by Linux-facing callers.
+#[derive(Debug)]
 pub struct UserNamespace {
     /// Globally unique namespace identifier (exposed via /proc/PID/ns/user).
     pub id: u64,
@@ -36,30 +72,10 @@ pub struct UserNamespace {
     level: u32,
     /// Effective UID of the namespace creator (0 for root namespace).
     owner_uid: u32,
-    uid_map: IdMap,
-    gid_map: IdMap,
+    parent_could_setfcap: bool,
+    uid_map: UserIdMap,
+    gid_map: UserIdMap,
     setgroups_allowed: bool,
-}
-
-enum IdMapKind {
-    Uid,
-    Gid,
-}
-
-/// Immutable map snapshot for procfs; projection never nests namespace locks.
-pub(crate) struct UserIdMapSnapshot {
-    map: IdMap,
-    kind: IdMapKind,
-}
-
-impl UserIdMapSnapshot {
-    pub(crate) fn project_into(&self, observer: &UserNamespace) -> Vec<IdMapExtent> {
-        let observer = match self.kind {
-            IdMapKind::Uid => &observer.uid_map,
-            IdMapKind::Gid => &observer.gid_map,
-        };
-        self.map.projected_extents(observer)
-    }
 }
 
 impl UserNamespace {
@@ -69,8 +85,9 @@ impl UserNamespace {
             parent: None,
             level: 0,
             owner_uid: 0,
-            uid_map: IdMap::new(true),
-            gid_map: IdMap::new(true),
+            parent_could_setfcap: true,
+            uid_map: UserIdMap::new(true),
+            gid_map: UserIdMap::new(true),
             setgroups_allowed: true,
         }
     }
@@ -78,6 +95,7 @@ impl UserNamespace {
     pub(crate) fn new_child(
         parent: Arc<RawSpinLock<UserNamespace>>,
         owner_uid: u32,
+        parent_could_setfcap: bool,
     ) -> StarryResult<Self> {
         let (parent_level, setgroups_allowed) = {
             let parent = parent.lock_irqsave();
@@ -92,8 +110,9 @@ impl UserNamespace {
             parent: Some(parent),
             level: parent_level + 1,
             owner_uid,
-            uid_map: IdMap::new(false),
-            gid_map: IdMap::new(false),
+            parent_could_setfcap,
+            uid_map: UserIdMap::new(false),
+            gid_map: UserIdMap::new(false),
             setgroups_allowed,
         })
     }
@@ -135,43 +154,31 @@ impl UserNamespace {
     }
 
     pub(crate) fn uid_map_is_set(&self) -> bool {
-        !self.uid_map.extents().is_empty()
+        self.uid_map.is_set()
     }
 
     pub(crate) fn gid_map_is_set(&self) -> bool {
-        !self.gid_map.extents().is_empty()
+        self.gid_map.is_set()
     }
 
-    pub(crate) fn uid_map_snapshot(&self) -> UserIdMapSnapshot {
-        UserIdMapSnapshot {
-            map: self.uid_map.clone(),
-            kind: IdMapKind::Uid,
-        }
+    pub(crate) fn uid_map_snapshot(&self) -> UserIdMap {
+        self.uid_map.clone()
     }
 
-    pub(crate) fn gid_map_snapshot(&self) -> UserIdMapSnapshot {
-        UserIdMapSnapshot {
-            map: self.gid_map.clone(),
-            kind: IdMapKind::Gid,
-        }
+    pub(crate) fn gid_map_snapshot(&self) -> UserIdMap {
+        self.gid_map.clone()
     }
 
-    pub(crate) fn install_uid_map(&mut self, extents: Vec<IdMapExtent>) -> StarryResult<()> {
-        let parent = self
-            .parent
-            .as_ref()
-            .ok_or(StarryError::OperationNotPermitted)?;
-        self.uid_map
-            .install(extents, &parent.lock_irqsave().uid_map)
+    pub(crate) fn install_uid_map(&mut self, prepared: &mut Option<UserIdMap>) -> StarryResult<()> {
+        self.uid_map.install(prepared)
     }
 
-    pub(crate) fn install_gid_map(&mut self, extents: Vec<IdMapExtent>) -> StarryResult<()> {
-        let parent = self
-            .parent
-            .as_ref()
-            .ok_or(StarryError::OperationNotPermitted)?;
-        self.gid_map
-            .install(extents, &parent.lock_irqsave().gid_map)
+    pub(crate) fn install_gid_map(&mut self, prepared: &mut Option<UserIdMap>) -> StarryResult<()> {
+        self.gid_map.install(prepared)
+    }
+
+    pub(crate) fn parent_could_setfcap(&self) -> bool {
+        self.parent_could_setfcap
     }
 
     /// Return a strong snapshot of the parent namespace.

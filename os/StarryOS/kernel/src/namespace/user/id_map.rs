@@ -1,10 +1,10 @@
-use alloc::vec::Vec;
+use alloc::{sync::Arc, vec, vec::Vec};
 
 use crate::{StarryError, StarryResult};
 
 const MAX_EXTENTS: usize = 340;
 
-/// One extent from an ID-map write transaction or a procfs report.
+/// One extent supplied to, or reported by, a user namespace ID map.
 #[derive(Clone, Copy)]
 pub(crate) struct IdMapExtent {
     pub(crate) inside: u32,
@@ -13,19 +13,19 @@ pub(crate) struct IdMapExtent {
 }
 
 impl IdMapExtent {
-    fn end(start: u32, count: u32) -> StarryResult<u32> {
-        if count == 0 {
-            return Err(StarryError::InvalidInput);
-        }
-        start.checked_add(count).ok_or(StarryError::InvalidInput)
-    }
     pub(crate) fn validate(extents: &[Self]) -> StarryResult<()> {
         if extents.is_empty() || extents.len() > MAX_EXTENTS {
             return Err(StarryError::InvalidInput);
         }
         for (index, extent) in extents.iter().enumerate() {
-            let inside_end = Self::end(extent.inside, extent.count)?;
-            let outside_end = Self::end(extent.outside, extent.count)?;
+            let inside_end = extent.inside.checked_add(extent.count);
+            let outside_end = extent.outside.checked_add(extent.count);
+            let (Some(inside_end), Some(outside_end)) = (inside_end, outside_end) else {
+                return Err(StarryError::InvalidInput);
+            };
+            if extent.count == 0 {
+                return Err(StarryError::InvalidInput);
+            }
             for previous in &extents[..index] {
                 if (extent.inside < previous.inside + previous.count
                     && previous.inside < inside_end)
@@ -40,118 +40,116 @@ impl IdMapExtent {
     }
 }
 
-/// IDs are stored against the initial namespace, so lookups never nest locks.
-#[derive(Clone)]
-pub(super) struct IdMap {
-    identity: bool,
-    extents: Vec<IdMapExtent>,
-    kernel_starts: Vec<u32>,
+#[derive(Debug)]
+struct IdMapEntry {
+    inside: u32,
+    kernel_start: u32,
+    count: u32,
 }
 
-impl IdMap {
+#[derive(Clone, Debug)]
+enum MapStorage {
+    Identity,
+    Unmapped,
+    Mapped(Arc<[IdMapEntry]>),
+}
+
+/// Immutable ID-map snapshot. Cloning under the namespace lock never allocates.
+#[derive(Clone, Debug)]
+pub(crate) struct UserIdMap(MapStorage);
+
+impl UserIdMap {
     pub(super) fn new(identity: bool) -> Self {
-        Self {
-            identity,
-            extents: Vec::new(),
-            kernel_starts: Vec::new(),
-        }
+        Self(if identity {
+            MapStorage::Identity
+        } else {
+            MapStorage::Unmapped
+        })
     }
 
-    pub(super) fn to_kernel(&self, id: u32) -> Option<u32> {
+    pub(super) fn is_set(&self) -> bool {
+        !matches!(self.0, MapStorage::Unmapped)
+    }
+
+    pub(crate) fn to_kernel(&self, id: u32) -> Option<u32> {
+        self.kernel_range(id, 1)
+    }
+
+    pub(crate) fn project_kernel(&self, id: u32) -> Option<u32> {
         if id == u32::MAX {
             return None;
         }
-        if self.identity {
-            return Some(id);
+        match &self.0 {
+            MapStorage::Identity => Some(id),
+            MapStorage::Unmapped => None,
+            MapStorage::Mapped(entries) => entries.iter().find_map(|entry| {
+                let offset = id.checked_sub(entry.kernel_start)?;
+                (offset < entry.count).then(|| entry.inside + offset)
+            }),
         }
-        self.extents
-            .iter()
-            .zip(&self.kernel_starts)
-            .find_map(|(extent, kernel)| {
-                let offset = id.checked_sub(extent.inside)?;
-                (offset < extent.count).then(|| kernel + offset)
-            })
-    }
-
-    pub(super) fn project_kernel(&self, id: u32) -> Option<u32> {
-        if id == u32::MAX {
-            return None;
-        }
-        if self.identity {
-            return Some(id);
-        }
-        self.extents
-            .iter()
-            .zip(&self.kernel_starts)
-            .find_map(|(extent, kernel)| {
-                let offset = id.checked_sub(*kernel)?;
-                (offset < extent.count).then(|| extent.inside + offset)
-            })
     }
 
     fn kernel_range(&self, start: u32, count: u32) -> Option<u32> {
         let end = start.checked_add(count)?;
-        if self.identity {
-            return Some(start);
+        match &self.0 {
+            MapStorage::Identity => Some(start),
+            MapStorage::Unmapped => None,
+            MapStorage::Mapped(entries) => entries.iter().find_map(|entry| {
+                let offset = start.checked_sub(entry.inside)?;
+                (end <= entry.inside + entry.count).then(|| entry.kernel_start + offset)
+            }),
         }
-        self.extents
-            .iter()
-            .zip(&self.kernel_starts)
-            .find_map(|(extent, kernel)| {
-                let offset = start.checked_sub(extent.inside)?;
-                (end <= extent.inside + extent.count).then(|| kernel + offset)
-            })
     }
 
-    pub(super) fn install(&mut self, extents: Vec<IdMapExtent>, parent: &Self) -> StarryResult<()> {
-        if self.identity || !self.extents.is_empty() {
+    /// Prepare translations and allocation before taking the publication lock.
+    pub(crate) fn prepare(extents: &[IdMapExtent], parent: &Self) -> StarryResult<Self> {
+        IdMapExtent::validate(extents)?;
+        let mut entries = extents
+            .iter()
+            .map(|extent| {
+                Ok(IdMapEntry {
+                    inside: extent.inside,
+                    kernel_start: parent
+                        .kernel_range(extent.outside, extent.count)
+                        .ok_or(StarryError::OperationNotPermitted)?,
+                    count: extent.count,
+                })
+            })
+            .collect::<StarryResult<Vec<_>>>()?;
+        // Linux preserves the inline (up to five) order, then uses sorted extents.
+        if entries.len() > 5 {
+            entries.sort_unstable_by_key(|entry| entry.inside);
+        }
+        Ok(Self(MapStorage::Mapped(entries.into())))
+    }
+
+    pub(super) fn install(&mut self, prepared: &mut Option<Self>) -> StarryResult<()> {
+        if self.is_set() {
             return Err(StarryError::OperationNotPermitted);
         }
-        IdMapExtent::validate(&extents)?;
-        let mut kernel_starts = Vec::with_capacity(extents.len());
-        for extent in &extents {
-            kernel_starts.push(
-                parent
-                    .kernel_range(extent.outside, extent.count)
-                    .ok_or(StarryError::OperationNotPermitted)?,
-            );
-        }
-        self.extents = extents;
-        self.kernel_starts = kernel_starts;
+        *self = prepared.take().ok_or(StarryError::BadState)?;
         Ok(())
     }
 
-    /// Reports each outside start in the observer's space without changing
-    /// counts, which still describe the target namespace's original extents.
-    pub(super) fn projected_extents(&self, observer: &Self) -> Vec<IdMapExtent> {
-        self.extents()
-            .iter()
-            .enumerate()
-            .map(|(index, extent)| {
-                let kernel_start = if self.identity {
-                    0
-                } else {
-                    self.kernel_starts[index]
-                };
-                IdMapExtent {
-                    inside: extent.inside,
-                    outside: observer.project_kernel(kernel_start).unwrap_or(u32::MAX),
-                    count: extent.count,
-                }
-            })
-            .collect()
-    }
-
-    pub(super) fn extents(&self) -> &[IdMapExtent] {
-        const IDENTITY: [IdMapExtent; 1] = [IdMapExtent {
-            inside: 0,
-            outside: 0,
-            count: u32::MAX,
-        }];
-        if self.identity {
-            &IDENTITY
-        } else {
-            &self.extents
+    /// Project extent starts, retaining the target's original extent lengths.
+    pub(crate) fn projected_extents(&self, observer: &Self) -> Vec<IdMapExtent> {
+        match &self.0 {
+            MapStorage::Identity => vec![IdMapExtent {
+                inside: 0,
+                outside: observer.project_kernel(0).unwrap_or(u32::MAX),
+                count: u32::MAX,
+            }],
+            MapStorage::Unmapped => Vec::new(),
+            MapStorage::Mapped(entries) => entries
+                .iter()
+                .map(|entry| IdMapExtent {
+                    inside: entry.inside,
+                    outside: observer
+                        .project_kernel(entry.kernel_start)
+                        .unwrap_or(u32::MAX),
+                    count: entry.count,
+                })
+                .collect(),
         }
     }
 }

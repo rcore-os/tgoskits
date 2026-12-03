@@ -77,9 +77,9 @@ pub(super) fn parse_unix_credentials(
         return Err(StarryError::InvalidInput);
     }
     let thread = current.as_thread();
-    let namespaces = thread.proc_data.namespace_snapshot();
+    let credentials = thread.cred();
     let (uid, gid) = {
-        let user_ns = namespaces.user_ns.lock_irqsave();
+        let user_ns = credentials.user_namespace().lock_irqsave();
         (
             user_ns
                 .to_kernel_uid(uid)
@@ -89,7 +89,6 @@ pub(super) fn parse_unix_credentials(
                 .ok_or(StarryError::InvalidInput)?,
         )
     };
-    let credentials = thread.cred();
     let identity = thread.proc_data.identity();
     let view = current_pid_view();
     let own_pid = view
@@ -97,9 +96,9 @@ pub(super) fn parse_unix_credentials(
         .map(|number| number.get() as i32);
     if (Some(pid) != own_pid && !credentials.has_cap_sys_admin())
         || (![credentials.uid, credentials.euid, credentials.suid].contains(&uid)
-            && !credentials.has_cap_setuid())
+            && !credentials.has_local_cap(linux_raw_sys::general::CAP_SETUID))
         || (![credentials.gid, credentials.egid, credentials.sgid].contains(&gid)
-            && !credentials.has_cap_setgid())
+            && !credentials.has_local_cap(linux_raw_sys::general::CAP_SETGID))
     {
         return Err(StarryError::OperationNotPermitted);
     }

@@ -7,7 +7,7 @@ use inherit_methods_macro::inherit_methods;
 use super::fs::{SimpleFs, SimpleFsNode};
 use crate::{
     FileNode, FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission,
-    NodeType, RawSpinLock, RegularFileOps, SymlinkOps, TypeMap, VfsError, VfsResult,
+    NodeType, OpenAccess, RawSpinLock, RegularFileOps, SymlinkOps, TypeMap, VfsError, VfsResult,
 };
 
 /// Operations for a simple file.
@@ -314,8 +314,13 @@ pub struct SpecialFsFile<T: DirectRwFsFileOps> {
 }
 
 pub trait DirectRwFsFileOps: Send + Sync + 'static {
+    /// Returns the I/O semantics of these operations, including record boundaries.
+    fn flags(&self) -> NodeFlags {
+        NodeFlags::NON_CACHEABLE
+    }
+
     /// Captures state for a new open description, retaining the inode metadata.
-    fn open(&self) -> VfsResult<Option<Self>>
+    fn open(&self, _access: OpenAccess) -> VfsResult<Option<Self>>
     where
         Self: Sized,
     {
@@ -372,13 +377,13 @@ impl<T: DirectRwFsFileOps> NodeOps for SpecialFsFile<T> {
     }
 
     fn flags(&self) -> NodeFlags {
-        NodeFlags::NON_CACHEABLE
+        self.ops.flags()
     }
 }
 
 impl<T: DirectRwFsFileOps> RegularFileOps for SpecialFsFile<T> {
-    fn open(&self) -> VfsResult<Option<FileNode>> {
-        self.ops.open().map(|opened| {
+    fn open(&self, access: OpenAccess) -> VfsResult<Option<FileNode>> {
+        self.ops.open(access).map(|opened| {
             opened.map(|ops| {
                 FileNode::new(Arc::new(Self {
                     node: self.node.clone(),
