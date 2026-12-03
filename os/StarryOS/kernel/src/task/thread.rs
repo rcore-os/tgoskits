@@ -232,9 +232,6 @@ struct ThreadSecurity {
     no_new_privs: AtomicBool,
     seccomp: SeccompStateStore,
     cred: Mutex<Arc<Cred>>,
-    uid_map_written: AtomicBool,
-    gid_map_written: AtomicBool,
-    setgroups_deny: AtomicBool,
 }
 
 impl ThreadSecurity {
@@ -248,9 +245,6 @@ impl ThreadSecurity {
                 Some(cred) => cred,
                 None => super::allocation::try_arc(Cred::root())?,
             }),
-            uid_map_written: AtomicBool::new(false),
-            gid_map_written: AtomicBool::new(false),
-            setgroups_deny: AtomicBool::new(false),
         })
     }
 }
@@ -986,7 +980,7 @@ impl Thread {
         self.security.cred.lock().clone()
     }
 
-    fn set_cred_single(&self, new_cred: Arc<Cred>) {
+    pub(crate) fn set_cred_single(&self, new_cred: Arc<Cred>) {
         let previous = {
             let mut current = self.security.cred.lock();
             core::mem::replace(&mut *current, new_cred)
@@ -997,72 +991,6 @@ impl Thread {
     /// Replaces credentials for this thread only.
     pub(crate) fn set_thread_cred(&self, new_cred: Cred) {
         self.set_cred_single(Arc::new(new_cred));
-    }
-
-    /// Replaces credentials for every thread in this process.
-    pub fn set_cred(&self, new_cred: Cred) {
-        let new_arc = Arc::new(new_cred);
-        self.set_cred_single(new_arc.clone());
-
-        let mut tids = self.proc_data.proc.threads();
-        tids.sort_unstable();
-        for tid in &tids {
-            if let Ok(task) = ops::get_task_by_number(*tid) {
-                task.as_thread().set_cred_single(new_arc.clone());
-            }
-        }
-    }
-
-    /// Updates every thread from its own credential snapshot.
-    ///
-    /// Process-wide set-ID transitions must preserve thread-local state such
-    /// as `PR_SET_KEEPCAPS` while publishing the shared ID change.
-    pub(crate) fn update_process_creds(&self, update: impl Fn(&Cred) -> Cred) {
-        let old_cred = self.cred();
-        self.set_cred_single(Arc::new(update(&old_cred)));
-
-        let mut tids = self.proc_data.proc.threads();
-        tids.sort_unstable();
-        for tid in &tids {
-            if let Ok(task) = ops::get_task_by_number(*tid) {
-                let thread = task.as_thread();
-                if core::ptr::eq(thread, self) {
-                    continue;
-                }
-                let old_cred = thread.cred();
-                thread.set_cred_single(Arc::new(update(&old_cred)));
-            }
-        }
-    }
-
-    /// Returns whether `uid_map` has been written.
-    pub fn uid_map_written(&self) -> bool {
-        self.security.uid_map_written.load(Ordering::Relaxed)
-    }
-
-    /// Updates the `uid_map` publication state.
-    pub fn set_uid_map_written(&self, val: bool) {
-        self.security.uid_map_written.store(val, Ordering::Relaxed);
-    }
-
-    /// Returns whether `gid_map` has been written.
-    pub fn gid_map_written(&self) -> bool {
-        self.security.gid_map_written.load(Ordering::Relaxed)
-    }
-
-    /// Updates the `gid_map` publication state.
-    pub fn set_gid_map_written(&self, val: bool) {
-        self.security.gid_map_written.store(val, Ordering::Relaxed);
-    }
-
-    /// Returns whether `setgroups` is denied.
-    pub fn setgroups_deny(&self) -> bool {
-        self.security.setgroups_deny.load(Ordering::Relaxed)
-    }
-
-    /// Updates the `setgroups` deny state.
-    pub fn set_setgroups_deny(&self, val: bool) {
-        self.security.setgroups_deny.store(val, Ordering::Relaxed);
     }
 
     pub(crate) fn claim_fault_dump(&self, signo: u8) -> bool {

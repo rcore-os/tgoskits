@@ -12,11 +12,18 @@ use linux_raw_sys::general::CAP_SYS_RAWIO;
 use linux_raw_sys::general::{
     CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER, CAP_IPC_LOCK, CAP_KILL,
     CAP_LAST_CAP, CAP_MKNOD, CAP_NET_RAW, CAP_PERFMON, CAP_SETGID, CAP_SETPCAP, CAP_SETUID,
-    CAP_SYS_ADMIN, CAP_SYS_BOOT, CAP_SYS_CHROOT, CAP_SYS_MODULE, CAP_SYS_NICE, CAP_SYS_PTRACE, CAP_SYS_RESOURCE,
-    CAP_SYS_TIME,
+    CAP_SYS_ADMIN, CAP_SYS_BOOT, CAP_SYS_CHROOT, CAP_SYS_MODULE, CAP_SYS_NICE, CAP_SYS_PTRACE,
+    CAP_SYS_RESOURCE, CAP_SYS_TIME,
+};
+
+use crate::{
+    StarryError, StarryResult,
+    namespace::{ROOT_USER_NS, UserNamespace, UserNamespaceRef, namespace_capable},
+    sync::RawSpinLock,
 };
 
 const CAP_MASK: u64 = (1u64 << (CAP_LAST_CAP + 1)) - 1;
+const SECBIT_NOROOT: u32 = 1;
 const SECBIT_NO_SETUID_FIXUP: u32 = 1 << 2;
 const SECBIT_KEEP_CAPS: u32 = 1 << 4;
 
@@ -32,6 +39,8 @@ fn cap_bit(cap: u32) -> u64 {
 /// range in a `u64`, which is sufficient for `CAP_LAST_CAP`.
 #[derive(Clone, Debug)]
 pub struct Cred {
+    /// Owns the namespace in which the capability sets and user IDs are interpreted.
+    user_namespace: UserNamespaceRef,
     /// Real user ID.
     pub uid: u32,
     /// Real group ID.
@@ -75,6 +84,7 @@ impl Cred {
     /// Create root credentials with all permitted/effective capabilities.
     pub fn root() -> Self {
         Self {
+            user_namespace: ROOT_USER_NS.clone(),
             uid: 0,
             gid: 0,
             euid: 0,
@@ -102,6 +112,7 @@ impl Cred {
     #[cfg(all(test, not(axtest)))]
     fn unprivileged(uid: u32, gid: u32) -> Self {
         Self {
+            user_namespace: ROOT_USER_NS.clone(),
             uid,
             gid,
             euid: uid,
@@ -128,14 +139,104 @@ impl Cred {
         access.fsuid = self.uid;
         access.fsgid = self.gid;
         if self.securebits & SECBIT_NO_SETUID_FIXUP == 0 {
-            access.cap_effective = if self.uid == 0 { self.cap_permitted } else { 0 };
+            access.cap_effective = if self.is_root_id(self.uid) {
+                self.cap_permitted
+            } else {
+                0
+            };
         }
         access
     }
 
-    /// Check whether a capability is present in the effective set.
+    /// Check authority over initial-namespace resources.
     pub fn has_cap(&self, cap: u32) -> bool {
+        self.in_initial_user_namespace() && self.has_local_cap(cap)
+    }
+
+    /// Check the actual effective set in this credential's own namespace.
+    pub(crate) fn has_local_cap(&self, cap: u32) -> bool {
         self.cap_effective & cap_bit(cap) != 0
+    }
+
+    pub(crate) fn has_cap_in(&self, target: &UserNamespaceRef, cap: u32) -> bool {
+        namespace_capable(self, target, cap)
+    }
+
+    pub(crate) fn user_namespace(&self) -> &UserNamespaceRef {
+        &self.user_namespace
+    }
+
+    pub(crate) fn in_initial_user_namespace(&self) -> bool {
+        Arc::ptr_eq(&self.user_namespace, &ROOT_USER_NS)
+    }
+
+    fn is_root_id(&self, id: u32) -> bool {
+        self.user_namespace.lock_irqsave().to_kernel_uid(0) == Some(id)
+    }
+
+    /// Prepare the complete credential before publishing a new user namespace.
+    pub(crate) fn prepare_new_user_namespace(&self) -> StarryResult<Arc<Self>> {
+        {
+            let parent = self.user_namespace.lock_irqsave();
+            if parent.project_kernel_uid(self.euid).is_none()
+                || parent.project_kernel_gid(self.egid).is_none()
+            {
+                return Err(StarryError::OperationNotPermitted);
+            }
+        }
+        let namespace = super::allocation::try_arc(RawSpinLock::new(UserNamespace::new_child(
+            self.user_namespace.clone(),
+            self.euid,
+            self.has_local_cap(linux_raw_sys::general::CAP_SETFCAP),
+        )?))?;
+        self.prepare_namespace_credentials(namespace)
+    }
+
+    pub(crate) fn prepare_namespace_credentials(
+        &self,
+        namespace: UserNamespaceRef,
+    ) -> StarryResult<Arc<Self>> {
+        let mut next = self.clone();
+        next.user_namespace = namespace;
+        next.cap_permitted = CAP_MASK;
+        next.cap_effective = CAP_MASK;
+        next.cap_bounding = CAP_MASK;
+        next.cap_inheritable = 0;
+        next.cap_ambient = 0;
+        next.securebits = 0;
+        next.keep_capabilities = false;
+        Ok(super::allocation::try_arc(next)?)
+    }
+
+    /// Normal executable transition; file set-ID and file capabilities are separate inputs.
+    pub(crate) fn prepare_ordinary_exec(&self, no_new_privileges: bool) -> StarryResult<Arc<Self>> {
+        let mut next = self.clone();
+        let root_uid = self.user_namespace.lock_irqsave().to_kernel_uid(0);
+        let is_root = |id| root_uid == Some(id);
+        let root_enabled = self.securebits & SECBIT_NOROOT == 0;
+        let permitted = if root_enabled && (is_root(self.uid) || is_root(self.euid)) {
+            self.cap_bounding | self.cap_inheritable | self.cap_ambient
+        } else {
+            self.cap_ambient
+        };
+        next.cap_permitted = if no_new_privileges {
+            permitted & self.cap_permitted
+        } else {
+            permitted
+        };
+        next.cap_effective = if root_enabled && is_root(self.euid) {
+            next.cap_permitted
+        } else {
+            self.cap_ambient
+        };
+        next.suid = self.euid;
+        next.fsuid = self.euid;
+        next.sgid = self.egid;
+        next.fsgid = self.egid;
+        next.securebits &= !SECBIT_KEEP_CAPS;
+        next.keep_capabilities = false;
+        next.sanitize_capabilities();
+        Ok(super::allocation::try_arc(next)?)
     }
 
     /// Recompute capability state after UID/GID credential changes.
@@ -149,19 +250,21 @@ impl Cred {
             return;
         }
 
-        let old_all_root = old.uid == 0 && old.euid == 0 && old.suid == 0;
-        let new_all_nonroot = self.uid != 0 && self.euid != 0 && self.suid != 0;
+        let root_uid = self.user_namespace.lock_irqsave().to_kernel_uid(0);
+        let is_root = |id| root_uid == Some(id);
+        let old_any_root = is_root(old.uid) || is_root(old.euid) || is_root(old.suid);
+        let new_all_nonroot = !is_root(self.uid) && !is_root(self.euid) && !is_root(self.suid);
 
-        if old_all_root && new_all_nonroot {
+        if old_any_root && new_all_nonroot {
             if old.securebits & SECBIT_KEEP_CAPS == 0 && !old.keep_capabilities {
                 self.cap_permitted = 0;
             }
             self.cap_effective = 0;
             self.cap_ambient = 0;
-        } else if old.euid == 0 && self.euid != 0 {
+        } else if is_root(old.euid) && !is_root(self.euid) {
             self.cap_effective = 0;
             self.cap_ambient = 0;
-        } else if old.euid != 0 && self.euid == 0 {
+        } else if !is_root(old.euid) && is_root(self.euid) {
             self.cap_effective = self.cap_permitted;
         }
 
@@ -184,14 +287,14 @@ impl Cred {
 
     /// Check whether this credential has the privilege to change user IDs
     /// (equivalent to `CAP_SETUID`).
-    pub fn has_cap_setuid(&self) -> bool {
-        self.has_cap(CAP_SETUID)
+    pub fn has_local_cap_setuid(&self) -> bool {
+        self.has_local_cap(CAP_SETUID)
     }
 
     /// Check whether this credential has the privilege to change group IDs
     /// (equivalent to `CAP_SETGID`).
-    pub fn has_cap_setgid(&self) -> bool {
-        self.has_cap(CAP_SETGID)
+    pub fn has_local_cap_setgid(&self) -> bool {
+        self.has_local_cap(CAP_SETGID)
     }
 
     /// Check whether this credential may create raw network sockets
@@ -304,8 +407,8 @@ impl Cred {
     }
 
     /// Check whether the caller may adjust capability sets.
-    pub fn has_cap_setpcap(&self) -> bool {
-        self.has_cap(CAP_SETPCAP)
+    pub fn has_local_cap_setpcap(&self) -> bool {
+        self.has_local_cap(CAP_SETPCAP)
     }
 
     /// Return true if `gid` is the process's fsgid or is in its
@@ -374,8 +477,8 @@ fn credential_capability_rules_hold_for_test() -> bool {
     let root_rawio = root.has_cap_sys_rawio();
     #[cfg(not(any(feature = "rga", feature = "rknpu")))]
     let root_rawio = true;
-    let root_capability_helpers = root.has_cap_setuid()
-        && root.has_cap_setgid()
+    let root_capability_helpers = root.has_local_cap_setuid()
+        && root.has_local_cap_setgid()
         && root.has_cap_net_raw()
         && root.has_cap_sys_nice()
         && root.has_cap_sys_resource()
@@ -388,7 +491,7 @@ fn credential_capability_rules_hold_for_test() -> bool {
         && root.has_cap_chown()
         && root.has_cap_dac_override()
         && root.has_cap_fowner()
-        && root.has_cap_setpcap();
+        && root.has_local_cap_setpcap();
 
     // Root starts with every known effective capability, including
     // CAP_SYS_PTRACE.
@@ -403,8 +506,8 @@ fn credential_capability_rules_hold_for_test() -> bool {
     #[cfg(not(any(feature = "rga", feature = "rknpu")))]
     let net_raw_lacks_rawio = true;
     let selective_capability_helpers = net_raw_only.has_cap_net_raw()
-        && !net_raw_only.has_cap_setuid()
-        && !net_raw_only.has_cap_setgid()
+        && !net_raw_only.has_local_cap_setuid()
+        && !net_raw_only.has_local_cap_setgid()
         && !net_raw_only.has_cap_sys_admin()
         && !net_raw_only.has_cap_sys_boot()
         && net_raw_lacks_rawio
@@ -416,13 +519,13 @@ fn credential_capability_rules_hold_for_test() -> bool {
         && !net_raw_only.has_cap_chown()
         && !net_raw_only.has_cap_dac_override()
         && !net_raw_only.has_cap_fowner()
-        && !net_raw_only.has_cap_setpcap()
+        && !net_raw_only.has_local_cap_setpcap()
         && !net_raw_only.has_cap_sys_ptrace();
 
     // The original root/unprivileged rules must still hold.
     root_capability_helpers
         && root_ptrace
-        && !Cred::unprivileged(1000, 100).has_cap_setuid()
+        && !Cred::unprivileged(1000, 100).has_local_cap_setuid()
         && selective_capability_helpers
         && dropped.cap_permitted == 0
         && dropped.cap_effective == 0

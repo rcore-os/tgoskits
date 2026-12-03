@@ -1,3 +1,5 @@
+mod user_namespace;
+
 use alloc::{
     borrow::Cow,
     boxed::Box,
@@ -31,9 +33,9 @@ use crate::{
         SimpleDirOps, SimpleFile, SimpleFileOperation, SimpleFs, SimpleSymlink, SpecialFsFile,
     },
     task::{
-        Cred, PidNamespaceRef, PidNumber, PidView, Process, ProcessData, ROOT_PID_NS, TaskStat,
-        TgidNumber, Thread, Tid, TidNumber, UserTaskRef, WeakUserTaskRef, current_user_task,
-        processes, tasks,
+        PidNamespaceRef, PidNumber, PidView, Process, ProcessData, ROOT_PID_NS, TaskStat,
+        TgidNumber, Tid, TidNumber, UserTaskRef, WeakUserTaskRef, current_user_task, processes,
+        tasks,
     },
 };
 
@@ -43,22 +45,6 @@ fn mount_table_node(
     format: MountTableFormat,
 ) -> Arc<SimpleFile> {
     SimpleFile::new_regular_with_data(fs, || Ok(""), MountTableSource { task, format })
-}
-
-/// Linux `new_idmap_permitted`: without the capability in the initial user
-/// namespace, a writer may map only its own id.
-fn may_map_id(
-    outside: u32,
-    count: u32,
-    own_id: impl Fn(&Cred) -> u32,
-    privileged: impl Fn(&Cred) -> bool,
-) -> bool {
-    let writer = current_user_task();
-    let thread = writer.as_thread();
-    let cred = thread.cred();
-    let cred: &Cred = &cred;
-    (count == 1 && outside == own_id(cred))
-        || (privileged(cred) && thread.proc_data.namespace_snapshot().in_initial_user_ns())
 }
 
 fn upgrade_proc_task(task: &WeakUserTaskRef) -> VfsResult<Option<UserTaskRef>> {
@@ -843,12 +829,60 @@ impl SimpleDirOps for ProcessTaskDir {
 /// `path_pid` is the numeric directory name (`/proc/<path_pid>/status`), used for
 /// memory counters so cross-process reads do not depend on a possibly stale task
 /// weak reference after pid reuse.
+struct ProcStatusFile {
+    task: WeakUserTaskRef,
+    process: Arc<ProcessData>,
+    path_pid: u32,
+    procfs_pid: Option<u32>,
+    view: PidView,
+    observer: Option<crate::namespace::UserNamespaceRef>,
+}
+
+impl DirectRwFsFileOps for ProcStatusFile {
+    fn open(&self, _access: axfs_ng_vfs::OpenAccess) -> VfsResult<Option<Self>> {
+        Ok(Some(Self {
+            task: self.task,
+            process: self.process.clone(),
+            path_pid: self.path_pid,
+            procfs_pid: self.procfs_pid,
+            view: self.view.clone(),
+            observer: Some(
+                current_user_task()
+                    .as_thread()
+                    .cred()
+                    .user_namespace()
+                    .clone(),
+            ),
+        }))
+    }
+
+    fn read_at(&self, buffer: &mut [u8], offset: u64) -> VfsResult<usize> {
+        let observer = self.observer.as_ref().ok_or(VfsError::BadFileDescriptor)?;
+        let status = render_thread_status(
+            &self.task,
+            &self.process,
+            self.path_pid,
+            self.procfs_pid,
+            &self.view,
+            observer,
+        )?;
+        if offset >= status.len() as u64 {
+            return Ok(0);
+        }
+        let content = &status.as_bytes()[offset as usize..];
+        let count = buffer.len().min(content.len());
+        buffer[..count].copy_from_slice(&content[..count]);
+        Ok(count)
+    }
+}
+
 fn render_thread_status(
     task: &WeakUserTaskRef,
     proc_data: &Arc<ProcessData>,
     _path_pid: u32,
     _procfs_pid: Option<u32>,
     view: &PidView,
+    observer: &crate::namespace::UserNamespaceRef,
 ) -> VfsResult<String> {
     let task = require_proc_task(task)?;
     let thread = task.as_thread();
@@ -889,6 +923,7 @@ fn render_thread_status(
         task.affinity(),
         ax_runtime::hal::cpu_num(),
         &mem,
+        observer,
     ))
 }
 
@@ -916,6 +951,7 @@ struct TaskStatusFields<'a> {
     cpus_allowed: &'a str,
     cpus_allowed_list: &'a str,
     mem: &'a ProcessMemStats,
+    observer: &'a crate::namespace::UserNamespaceRef,
 }
 
 fn render_task_status(
@@ -923,6 +959,7 @@ fn render_task_status(
     cpumask: CpuSet,
     cpu_num: usize,
     mem: &ProcessMemStats,
+    observer: &crate::namespace::UserNamespaceRef,
 ) -> String {
     let cpus_allowed = format_cpumask_hex(&cpumask, cpu_num);
     let cpus_allowed_list = format_cpumask_list(&cpumask, cpu_num);
@@ -932,13 +969,20 @@ fn render_task_status(
         cpus_allowed: &cpus_allowed,
         cpus_allowed_list: &cpus_allowed_list,
         mem,
+        observer,
     })
 }
 
 #[rustfmt::skip]
 fn render_task_status_fields(status: &TaskStatusFields<'_>) -> String {
     let base = &status.base;
-    let groups = SupplementaryGroups(&base.cred.groups);
+    let (uid_map, gid_map) = {
+        let observer = status.observer.lock_irqsave();
+        (observer.uid_map_snapshot(), observer.gid_map_snapshot())
+    };
+    let uid = |value| uid_map.project_kernel(value).unwrap_or(65534);
+    let gid = |value| gid_map.project_kernel(value).unwrap_or(65534);
+    let groups = SupplementaryGroups { groups: &base.cred.groups, map: &gid_map };
     // NOTE: `Threads:\t<n>` is REQUIRED by psutil. `Process.num_threads()`
     // does `int(re.compile(br'Threads:\t(\d+)').findall(data)[0])`, which
     // raises an *uncaught* IndexError (not NoSuchProcess/AccessDenied/
@@ -975,8 +1019,8 @@ fn render_task_status_fields(status: &TaskStatusFields<'_>) -> String {
         base.pid.get(),
         base.ppid.map_or(0, TgidNumber::get),
         base.tracer_pid.map_or(0, TidNumber::get),
-        base.cred.uid, base.cred.euid, base.cred.suid, base.cred.fsuid,
-        base.cred.gid, base.cred.egid, base.cred.sgid, base.cred.fsgid,
+        uid(base.cred.uid), uid(base.cred.euid), uid(base.cred.suid), uid(base.cred.fsuid),
+        gid(base.cred.gid), gid(base.cred.egid), gid(base.cred.sgid), gid(base.cred.fsgid),
         groups,
         base.cred.cap_inheritable,
         base.cred.cap_permitted,
@@ -992,15 +1036,22 @@ fn render_task_status_fields(status: &TaskStatusFields<'_>) -> String {
 
 /// A `/proc/<pid>/status` supplementary-group list, written directly into the
 /// status buffer to avoid an additional allocation for large valid group sets.
-struct SupplementaryGroups<'a>(&'a [u32]);
+struct SupplementaryGroups<'a> {
+    groups: &'a [u32],
+    map: &'a crate::namespace::UserIdMap,
+}
 
 impl core::fmt::Display for SupplementaryGroups<'_> {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        for (index, group) in self.0.iter().enumerate() {
+        for (index, group) in self.groups.iter().enumerate() {
             if index != 0 {
                 formatter.write_str(" ")?;
             }
-            write!(formatter, "{group}")?;
+            write!(
+                formatter,
+                "{}",
+                self.map.project_kernel(*group).unwrap_or(65534)
+            )?;
         }
         Ok(())
     }
@@ -1254,7 +1305,7 @@ impl SimpleDirOps for NsDir {
             }
             NamespaceEntry::Pid => NsFd::Pid(proc_data.identity().active_namespace()),
             NamespaceEntry::Net => NsFd::Net(nsproxy.net_ns.clone()),
-            NamespaceEntry::User => NsFd::User(nsproxy.user_ns.clone()),
+            NamespaceEntry::User => NsFd::User(task.as_thread().cred().user_namespace().clone()),
             NamespaceEntry::Cgroup => NsFd::Cgroup(nsproxy.cgroup_ns.clone()),
         };
 
@@ -1572,17 +1623,19 @@ impl SimpleDirOps for ThreadDir {
                     })
                     .into()
                 }
-                ThreadEntry::Status => {
-                    let task = self.task;
-                    let proc_data = self.proc_data.clone();
-                    let path_pid = self.path_pid;
-                    let procfs_pid = self.procfs_pid;
-                    let view = self.view.clone();
-                    SimpleFile::new_regular(fs, move || {
-                        render_thread_status(&task, &proc_data, path_pid, procfs_pid, &view)
-                    })
-                    .into()
-                }
+                ThreadEntry::Status => SpecialFsFile::new_regular_with_perm(
+                    fs,
+                    ProcStatusFile {
+                        task: self.task,
+                        process: self.proc_data.clone(),
+                        path_pid: self.path_pid,
+                        procfs_pid: self.procfs_pid,
+                        view: self.view.clone(),
+                        observer: None,
+                    },
+                    NodePermission::from_bits_truncate(0o444),
+                )
+                .into(),
                 ThreadEntry::OomScoreAdj => SimpleFile::new_regular(
                     fs,
                     RwFile::new(move |req| match req {
@@ -1721,154 +1774,15 @@ impl SimpleDirOps for ThreadDir {
                     }),
                 )
                 .into(),
-                ThreadEntry::UidMap => SimpleFile::new_regular(
-                    fs,
-                    RwFile::new(move |req| match req {
-                        SimpleFileOperation::Read => {
-                            let thr = task.as_thread();
-                            let cred = thr.cred();
-                            let content = if thr.uid_map_written() || cred.euid != 65534 {
-                                format!("         0  {:>10} 4294967295\n", cred.uid)
-                            } else {
-                                "\n".to_string()
-                            };
-                            Ok(Some(content.into_bytes()))
-                        }
-                        SimpleFileOperation::Write(data) => {
-                            let input =
-                                core::str::from_utf8(data).map_err(|_| VfsError::InvalidInput)?;
-                            // Linux uid_map format: <lower_uid> <upper_uid> <count>
-                            // Maps UIDs in the parent namespace (lower_uid..lower_uid+count)
-                            // to UIDs in this namespace (upper_uid..upper_uid+count).
-                            //
-                            // StarryOS simplified semantics: we do not maintain namespace
-                            // UID mappings; instead we directly set the thread's credentials
-                            // to the upper_uid value (the UID this namespace wants to see).
-                            // For the common `0 0 1` case (map root to root) this is correct.
-                            // For non-trivial mappings this is an intentional simplification
-                            // — StarryOS does not implement full user namespacing.
-                            let parts: Vec<&str> = input.split_whitespace().collect();
-                            if parts.len() >= 3 {
-                                let _mapped: u32 =
-                                    parts[0].parse().map_err(|_| VfsError::InvalidInput)?;
-                                let orig: u32 =
-                                    parts[1].parse().map_err(|_| VfsError::InvalidInput)?;
-                                let count: u32 =
-                                    parts[2].parse().map_err(|_| VfsError::InvalidInput)?;
-                                if !may_map_id(orig, count, |cred| cred.euid, Cred::has_cap_setuid)
-                                {
-                                    return Err(VfsError::OperationNotPermitted);
-                                }
-                                let thr = task.as_thread();
-                                let mut cred = (*thr.cred()).clone();
-                                cred.uid = orig;
-                                cred.euid = orig;
-                                cred.suid = orig;
-                                cred.fsuid = orig;
-                                if orig == 0 {
-                                    let mask = Cred::cap_mask();
-                                    cred.cap_permitted = mask;
-                                    cred.cap_effective = mask;
-                                    cred.cap_bounding = mask;
-                                } else {
-                                    cred.cap_permitted = 0;
-                                    cred.cap_effective = 0;
-                                    cred.cap_ambient = 0;
-                                }
-                                cred.sanitize_capabilities();
-                                Thread::set_cred(thr, cred);
-                                thr.set_uid_map_written(true);
-                                // Mark the user namespace as UID-mapped so
-                                // getuid/geteuid/getresuid return the mapped
-                                // value instead of 65534 (nobody).
-                                let proc_data = &thr.proc_data;
-                                let update = proc_data.namespace_update();
-                                let nsproxy = update.snapshot();
-                                nsproxy.user_ns.lock_irqsave().uid_mapped = true;
-                            }
-                            Ok(None)
-                        }
-                    }),
-                )
-                .into(),
-                ThreadEntry::GidMap => SimpleFile::new_regular(
-                    fs,
-                    RwFile::new(move |req| match req {
-                        SimpleFileOperation::Read => {
-                            let thr = task.as_thread();
-                            let cred = thr.cred();
-                            let content = if thr.gid_map_written() || cred.egid != 65534 {
-                                format!("         0  {:>10} 4294967295\n", cred.gid)
-                            } else {
-                                "\n".to_string()
-                            };
-                            Ok(Some(content.into_bytes()))
-                        }
-                        SimpleFileOperation::Write(data) => {
-                            let input =
-                                core::str::from_utf8(data).map_err(|_| VfsError::InvalidInput)?;
-                            // Linux gid_map format: <lower_gid> <upper_gid> <count>
-                            // Same simplified semantics as uid_map above.
-                            //
-                            // StarryOS does not maintain namespace GID mappings;
-                            // it directly sets the thread's credentials to upper_gid.
-                            let parts: Vec<&str> = input.split_whitespace().collect();
-                            if parts.len() >= 3 {
-                                let _mapped: u32 =
-                                    parts[0].parse().map_err(|_| VfsError::InvalidInput)?;
-                                let orig: u32 =
-                                    parts[1].parse().map_err(|_| VfsError::InvalidInput)?;
-                                let count: u32 =
-                                    parts[2].parse().map_err(|_| VfsError::InvalidInput)?;
-                                if !may_map_id(orig, count, |cred| cred.egid, Cred::has_cap_setgid)
-                                {
-                                    return Err(VfsError::OperationNotPermitted);
-                                }
-                                let thr = task.as_thread();
-                                let mut cred = (*thr.cred()).clone();
-                                cred.gid = orig;
-                                cred.egid = orig;
-                                cred.sgid = orig;
-                                cred.fsgid = orig;
-                                cred.sanitize_capabilities();
-                                Thread::set_cred(thr, cred);
-                                thr.set_gid_map_written(true);
-                                let proc_data = &thr.proc_data;
-                                let update = proc_data.namespace_update();
-                                let nsproxy = update.snapshot();
-                                nsproxy.user_ns.lock_irqsave().gid_mapped = true;
-                            }
-                            Ok(None)
-                        }
-                    }),
-                )
-                .into(),
-                ThreadEntry::Setgroups => SimpleFile::new_regular(
-                    fs,
-                    RwFile::new(move |req| match req {
-                        SimpleFileOperation::Read => {
-                            let thr = task.as_thread();
-                            let content = if thr.setgroups_deny() {
-                                "deny\n"
-                            } else {
-                                "allow\n"
-                            };
-                            Ok(Some(content.as_bytes().to_vec()))
-                        }
-                        SimpleFileOperation::Write(data) => {
-                            let input = core::str::from_utf8(data)
-                                .map_err(|_| VfsError::InvalidInput)?
-                                .trim();
-                            if input == "deny" {
-                                task.as_thread().set_setgroups_deny(true);
-                            } else if input == "allow" {
-                                task.as_thread().set_setgroups_deny(false);
-                            }
-                            Ok(None)
-                        }
-                    }),
-                )
-                .into(),
+                ThreadEntry::UidMap => {
+                    user_namespace::id_map_node(fs, &task, user_namespace::IdMapKind::Uid)?
+                }
+                ThreadEntry::GidMap => {
+                    user_namespace::id_map_node(fs, &task, user_namespace::IdMapKind::Gid)?
+                }
+                ThreadEntry::Setgroups => {
+                    user_namespace::id_map_node(fs, &task, user_namespace::IdMapKind::Setgroups)?
+                }
                 ThreadEntry::Cgroup => SimpleFile::new_regular(fs, move || {
                     let reader = current_user_task();
                     let reader_cgroup_ns = reader

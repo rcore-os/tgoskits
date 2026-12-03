@@ -13,8 +13,8 @@ use core::{
 use ax_fs_ng::vfs::{FsContext, current_fs_context, sync_all_cached_files};
 use ax_runtime::hal::time::wall_time;
 use axfs_ng_vfs::{
-    CreateAttr, CreateSpec, DeviceId, DirectoryCursor, FileExtentTarget, MetadataUpdate, NodePermission, NodeType,
-    RenameOptions, VfsError, path::Path,
+    CreateAttr, CreateSpec, DeviceId, DirectoryCursor, FileExtentTarget, MetadataUpdate,
+    NodePermission, NodeType, RenameOptions, VfsError, path::Path,
 };
 use linux_raw_sys::{
     general::*,
@@ -289,7 +289,7 @@ pub fn sys_chroot(current: &UserTaskRef, path: *const c_char) -> StarryResult<is
     let loc = fs.resolve_checked(path, check_search)?;
     loc.check_is_dir()?;
     check_search(&loc)?;
-    if !credentials.has_cap_sys_chroot() {
+    if !credentials.has_local_cap(linux_raw_sys::general::CAP_SYS_CHROOT) {
         return Err(StarryError::OperationNotPermitted);
     }
     let root = loc.absolute_path()?.to_string();
@@ -418,7 +418,11 @@ pub fn sys_mknodat(
     if spec.device().is_some() && !is_whiteout && !cred.has_cap_mknod() {
         return Err(StarryError::OperationNotPermitted);
     }
-    let attr = CreateAttr::new(NodePermission::from_bits_truncate(perm as u16), cred.fsuid, cred.fsgid);
+    let attr = CreateAttr::new(
+        NodePermission::from_bits_truncate(perm as u16),
+        cred.fsuid,
+        cred.fsgid,
+    );
     let mutation_cred = PosixCredPolicy(&cred);
     let resolve_dirfd = if path.starts_with('/') {
         AT_FDCWD

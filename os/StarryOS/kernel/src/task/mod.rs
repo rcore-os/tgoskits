@@ -349,7 +349,10 @@ impl ProcessNamespaceUpdate<'_> {
     }
 
     pub(crate) fn publish(self, replacement: NsProxy) {
-        let replacement = Arc::new(replacement);
+        self.publish_prepared(Arc::new(replacement));
+    }
+
+    pub(crate) fn publish_prepared(self, replacement: Arc<NsProxy>) {
         let previous = {
             let mut current = self.publication.lock_irqsave();
             core::mem::replace(&mut *current, replacement)
@@ -428,7 +431,8 @@ pub(crate) mod process_group_probe {
         ARMED.store(true, Ordering::Release);
         ProbeWindow {
             acquisitions: ACQUISITIONS.load(Ordering::Acquire),
-            acquisitions_with_irqs_disabled: ACQUISITIONS_WITH_IRQS_DISABLED.load(Ordering::Acquire),
+            acquisitions_with_irqs_disabled: ACQUISITIONS_WITH_IRQS_DISABLED
+                .load(Ordering::Acquire),
         }
     }
 

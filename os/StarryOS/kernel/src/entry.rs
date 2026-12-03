@@ -68,7 +68,10 @@ pub fn init_candidates(paths: &[String], init_args: &[String], envs: &[String]) 
             candidate,
             &args,
             envs,
-            &crate::task::Cred::root(),
+            crate::mm::ExecCredentialContext {
+                credentials: &crate::task::Cred::root(),
+                no_new_privileges: false,
+            },
         ) {
             Ok(image) => {
                 selected = Some((loc, builder, image, args));
@@ -87,7 +90,7 @@ pub fn init_candidates(paths: &[String], init_args: &[String], envs: &[String]) 
     let prepared_image = image_builder
         .finish(loaded_image)
         .expect("loaded init image token no longer matches its address space");
-    let (uspace, entry_vaddr, ustack_top, auxv) = prepared_image.into_parts();
+    let (uspace, entry_vaddr, ustack_top, auxv, credentials) = prepared_image.into_parts();
 
     let uctx = UserContext::new(entry_vaddr.into(), ustack_top, 0);
 
@@ -154,7 +157,7 @@ pub fn init_candidates(paths: &[String], init_args: &[String], envs: &[String]) 
         identity.clone(),
         tid_lease,
         proc,
-        None,
+        Some(credentials),
         starry_signal::SignalSet::default(),
         scope,
     )

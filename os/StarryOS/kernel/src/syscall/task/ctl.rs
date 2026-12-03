@@ -261,7 +261,7 @@ pub fn sys_capset(
 
     let adds_permitted = permitted & !old.cap_permitted;
     let adds_inheritable = inheritable & !old.cap_inheritable;
-    let may_expand = old.has_cap_setpcap();
+    let may_expand = old.has_local_cap_setpcap();
     if adds_permitted != 0 {
         return Err(StarryError::OperationNotPermitted);
     }
@@ -278,7 +278,7 @@ pub fn sys_capset(
     new.cap_permitted = permitted;
     new.cap_inheritable = inheritable;
     new.sanitize_capabilities();
-    thread.set_cred(new);
+    thread.set_thread_cred(new);
     Ok(0)
 }
 
@@ -523,7 +523,7 @@ pub fn sys_prctl(
             let thread_ref = current;
             let thread = thread_ref.as_thread();
             let old = thread.cred();
-            if !old.has_cap_setpcap() {
+            if !old.has_local_cap_setpcap() {
                 return Err(StarryError::OperationNotPermitted);
             }
             let bit = cap_bit(arg2 as u32)?;
@@ -531,7 +531,7 @@ pub fn sys_prctl(
             new.cap_bounding &= !bit;
             new.cap_ambient &= !bit;
             new.sanitize_capabilities();
-            thread.set_cred(new);
+            thread.set_thread_cred(new);
         }
         PR_CAP_AMBIENT => {
             // Manage the ambient capability set.  Ambient capabilities are
@@ -561,7 +561,7 @@ pub fn sys_prctl(
                     let mut new = (*old).clone();
                     new.cap_ambient |= bit;
                     new.sanitize_capabilities();
-                    thread.set_cred(new);
+                    thread.set_thread_cred(new);
                 }
                 PR_CAP_AMBIENT_LOWER => {
                     if arg3 > CAP_LAST_CAP as usize || arg4 != 0 || arg5 != 0 {
@@ -570,7 +570,7 @@ pub fn sys_prctl(
                     let bit = cap_bit(arg3 as u32)?;
                     let mut new = (*old).clone();
                     new.cap_ambient &= !bit;
-                    thread.set_cred(new);
+                    thread.set_thread_cred(new);
                 }
                 PR_CAP_AMBIENT_CLEAR_ALL => {
                     if arg3 != 0 || arg4 != 0 || arg5 != 0 {
@@ -578,7 +578,7 @@ pub fn sys_prctl(
                     }
                     let mut new = (*old).clone();
                     new.cap_ambient = 0;
-                    thread.set_cred(new);
+                    thread.set_thread_cred(new);
                 }
                 _ => return Err(StarryError::InvalidInput),
             }
@@ -595,7 +595,7 @@ pub fn sys_prctl(
 
             let thread = current.as_thread();
             let old = thread.cred();
-            if !old.has_cap_setpcap() {
+            if !old.has_local_cap_setpcap() {
                 return Err(StarryError::OperationNotPermitted);
             }
 
@@ -608,7 +608,7 @@ pub fn sys_prctl(
 
             let mut new = (*old).clone();
             new.securebits = requested;
-            thread.set_cred(new);
+            thread.set_thread_cred(new);
         }
         PR_GET_DUMPABLE => {
             // man 2 prctl PR_GET_DUMPABLE: returns current dumpable value

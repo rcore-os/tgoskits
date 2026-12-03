@@ -1,6 +1,6 @@
 //! User address space management.
 
-use alloc::{borrow::ToOwned, collections::VecDeque, string::String, vec, vec::Vec};
+use alloc::{borrow::ToOwned, collections::VecDeque, string::String, sync::Arc, vec, vec::Vec};
 use core::{ffi::CStr, iter, mem::size_of};
 
 use ax_fs_ng::vfs::{CachedFile, FileBackend};
@@ -29,6 +29,13 @@ use crate::{
 /// yields a 2 MiB limit while leaving room for the ELF auxiliary vector and
 /// stack alignment.
 pub(crate) const MAX_EXEC_ARG_BYTES: usize = crate::config::USER_STACK_SIZE / 4;
+
+/// Subjective credentials and task policy captured for one executable load.
+#[derive(Clone, Copy)]
+pub struct ExecCredentialContext<'a> {
+    pub credentials: &'a Cred,
+    pub no_new_privileges: bool,
+}
 
 /// Reject argv/envp sets that cannot fit within the exec argument budget.
 ///
@@ -99,6 +106,7 @@ pub struct LoadedUserImage {
     entry: VirtAddr,
     stack: VirtAddr,
     auxv: Vec<AuxEntry>,
+    credentials: Arc<Cred>,
 }
 
 /// A fully loaded image that has not yet crossed exec's point of no return.
@@ -108,13 +116,20 @@ pub struct PreparedUserImage {
     entry: VirtAddr,
     stack: VirtAddr,
     auxv: Vec<AuxEntry>,
+    credentials: Arc<Cred>,
 }
 
 impl PreparedUserImage {
     /// Consumes the unpublished typestate immediately before the caller creates
     /// the first [`super::MmHandle`] and installs it in a process transaction.
-    pub fn into_parts(self) -> (AddrSpace, VirtAddr, VirtAddr, Vec<AuxEntry>) {
-        (self.aspace, self.entry, self.stack, self.auxv)
+    pub fn into_parts(self) -> (AddrSpace, VirtAddr, VirtAddr, Vec<AuxEntry>, Arc<Cred>) {
+        (
+            self.aspace,
+            self.entry,
+            self.stack,
+            self.auxv,
+            self.credentials,
+        )
     }
 }
 
@@ -132,6 +147,7 @@ impl UserImageBuilder {
             entry: loaded.entry,
             stack: loaded.stack,
             auxv: loaded.auxv,
+            credentials: loaded.credentials,
         })
     }
 }
@@ -790,11 +806,6 @@ impl ElfLoader {
             AuxType::HWCAP,
             crate::cpu_capabilities::elf_hwcap(),
         ));
-        auxv.push(AuxEntry::new(AuxType::UID, 0));
-        auxv.push(AuxEntry::new(AuxType::EUID, 0));
-        auxv.push(AuxEntry::new(AuxType::GID, 0));
-        auxv.push(AuxEntry::new(AuxType::EGID, 0));
-        auxv.push(AuxEntry::new(AuxType::SECURE, 0));
 
         debug!(
             "loader: entry={:#x} auxv_len={} has_ldso={} auxv_last_type={}",
@@ -851,18 +862,19 @@ pub fn load_user_app(
     path: &str,
     args: &[String],
     envs: &[String],
-    cred: &Cred,
+    context: ExecCredentialContext<'_>,
 ) -> StarryResult<LoadedUserImage> {
     let result = validate_exec_arg_size(args, envs).and_then(|()| {
-        load_user_app_with_depth(&mut builder.aspace, loc, path, args, envs, cred, 0)
+        load_user_app_with_depth(&mut builder.aspace, loc, path, args, envs, context, 0)
     });
     match result {
-        Ok((entry, stack, auxv)) => Ok(LoadedUserImage {
+        Ok((entry, stack, auxv, credentials)) => Ok(LoadedUserImage {
             space_id: builder.aspace.address_space_id(),
             epoch: builder.aspace.vm_epoch(),
             entry,
             stack,
             auxv,
+            credentials,
         }),
         Err(load_error) => {
             // This is an explicit, fallible abort in process context.  Drop is
@@ -917,13 +929,17 @@ fn load_user_app_with_depth(
     path: &str,
     args: &[String],
     envs: &[String],
-    cred: &Cred,
+    context: ExecCredentialContext<'_>,
     interpreter_depth: usize,
-) -> StarryResult<(VirtAddr, VirtAddr, Vec<AuxEntry>)> {
+) -> StarryResult<(VirtAddr, VirtAddr, Vec<AuxEntry>, Arc<Cred>)> {
+    let ExecCredentialContext {
+        credentials: cred,
+        no_new_privileges,
+    } = context;
     check_executable_access(&loc, cred)?;
     let executable_file = ax_fs_ng::file::ExecutableFile::acquire(loc.clone())?;
 
-    let (entry, auxv) = match { ELF_LOADER.lock().load(uspace, loc, cred)? } {
+    let (entry, mut auxv) = match { ELF_LOADER.lock().load(uspace, loc.clone(), cred)? } {
         Ok((entry, auxv)) => (entry, auxv),
         Err(data) => {
             if data.starts_with(b"#!") {
@@ -955,13 +971,63 @@ fn load_user_app_with_depth(
                     &new_args[0],
                     &new_args,
                     envs,
-                    cred,
+                    context,
                     interpreter_depth + 1,
                 );
             }
             return Err(StarryError::InvalidExecutable);
         }
     };
+
+    // Only the final ELF selected after any shebang rewrite supplies executable
+    // credential metadata. Never infer it from the original script's path.
+    let metadata = loc.metadata()?;
+    let suppress_privilege = no_new_privileges
+        || loc
+            .mountpoint()
+            .mount_options()
+            .flags
+            .contains(axfs_ng_vfs::MountFlags::NO_SUID);
+    if !suppress_privilege {
+        if metadata.mode.bits() & 0o6000 != 0 {
+            return Err(StarryError::OperationNotSupported);
+        }
+        match loc.entry().get_xattr(b"security.capability") {
+            Err(
+                axfs_ng_vfs::VfsError::DataMissing | axfs_ng_vfs::VfsError::OperationNotSupported,
+            ) => {}
+            Ok(_) => return Err(StarryError::OperationNotSupported),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let credentials = cred.prepare_ordinary_exec(no_new_privileges)?;
+    let (uid, euid, gid, egid) = {
+        let namespace = credentials.user_namespace().lock_irqsave();
+        (
+            namespace
+                .project_kernel_uid(credentials.uid)
+                .unwrap_or(65534),
+            namespace
+                .project_kernel_uid(credentials.euid)
+                .unwrap_or(65534),
+            namespace
+                .project_kernel_gid(credentials.gid)
+                .unwrap_or(65534),
+            namespace
+                .project_kernel_gid(credentials.egid)
+                .unwrap_or(65534),
+        )
+    };
+    auxv.extend([
+        AuxEntry::new(AuxType::UID, uid as usize),
+        AuxEntry::new(AuxType::EUID, euid as usize),
+        AuxEntry::new(AuxType::GID, gid as usize),
+        AuxEntry::new(AuxType::EGID, egid as usize),
+        AuxEntry::new(
+            AuxType::SECURE,
+            usize::from(credentials.uid != credentials.euid || credentials.gid != credentials.egid),
+        ),
+    ]);
 
     uspace.set_executable_file(executable_file);
 
@@ -998,5 +1064,5 @@ fn load_user_app_with_depth(
         MappingOperation::new_alloc(heap_start, PAGE_SIZE_4K, "[heap]"),
     )?;
 
-    Ok((entry, user_sp, auxv))
+    Ok((entry, user_sp, auxv, credentials))
 }
