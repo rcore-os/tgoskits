@@ -34,6 +34,7 @@
 #endif
 
 #define TGOS_IVSHMEM_FRAME_FLAG_PREPARED 0x01U
+#define TGOS_IVSHMEM_FRAME_FLAG_ROUNDTRIP 0x02U
 #define TGOS_IVSHMEM_PREPARED_MARKER_MAGIC 0x4c454731U
 #define TGOS_IVSHMEM_PREPARED_MARKER_BYTES 16U
 #define TGOS_IVSHMEM_PREPARED_MAX_BYTES (10U * 1024U * 1024U)
@@ -300,7 +301,8 @@ static inline void tgos_ivshmem_frame_init(struct tgos_ivshmem_frame *frame,
 static inline int tgos_ivshmem_frame_is_valid(const struct tgos_ivshmem_frame *frame) {
 #if IVSHMEM_BENCH_PREPARED
   uint8_t flags_valid =
-      frame->flags == 0U || frame->flags == TGOS_IVSHMEM_FRAME_FLAG_PREPARED;
+      frame->flags == 0U || frame->flags == TGOS_IVSHMEM_FRAME_FLAG_PREPARED ||
+      frame->flags == TGOS_IVSHMEM_FRAME_FLAG_ROUNDTRIP;
 #else
   uint8_t flags_valid = frame->flags == 0U;
 #endif
@@ -332,6 +334,24 @@ static inline void tgos_ivshmem_ack_init(struct tgos_ivshmem_frame *ack,
                       request->checksum, request->total_bytes, request->type);
   ack->flags = request->flags;
 }
+
+#if IVSHMEM_BENCH_PREPARED
+static inline void
+tgos_ivshmem_roundtrip_ready(struct tgos_ivshmem_frame *frame) {
+  tgos_ivshmem_frame_init(frame, TGOS_IVSHMEM_FRAME_PREPARED_HELLO, 0U, 0U, 0U,
+                          0U, 0U, 0U);
+  frame->flags = TGOS_IVSHMEM_FRAME_FLAG_ROUNDTRIP;
+}
+
+static inline void tgos_ivshmem_roundtrip_done(struct tgos_ivshmem_frame *frame,
+                                               uint64_t bytes,
+                                               uint64_t chunks) {
+  tgos_ivshmem_frame_init(frame, TGOS_IVSHMEM_FRAME_DONE,
+                          TGOS_IVSHMEM_BENCH_CASE_COUNT,
+                          IVSHMEM_BENCH_ITERATIONS, 0U, 0U, bytes, chunks);
+  frame->flags = TGOS_IVSHMEM_FRAME_FLAG_ROUNDTRIP;
+}
+#endif
 
 static inline uint64_t tgos_ivshmem_bandwidth_centi_mib(uint64_t elapsed_us,
                                                     uint64_t bytes) {

@@ -166,7 +166,7 @@ Axvisor HTTP 用例显式切到 NVMe 根，删除、重建并再次启动 VM，�
 
 `ensure_guest_image_bundles()` 识别 `${workspace}/target/axbuild/images/<image-name>/...`，复用镜像 registry、SHA-256 校验和解包缓存。kernel、DTB、BIOS、UEFI firmware 和客户机 initrd 均检查对应文件。virtio-net-peer 使用 `qemu-aarch64` 和 `initramfs-aarch64-busybox.cpio.gz`；Phytium Pi 使用 `phytiumpi`。构建目录改名时通过 `resolve_axbuild_artifact_path()` 转到实际 target 目录。
 
-Orange Pi 5 Plus 的 ivshmem 基准从板上 `/guest/ivshmem/benchmark/` 加载同批 StarryOS、Zephyr 资产。[基准客户机清单与部署说明](../../benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/README.md)
+Orange Pi 5 Plus 的 ivshmem 基准从板上 `/guest/ivshmem/benchmark/` 加载同批 Linux、Zephyr 资产。 [基准客户机清单与部署说明](../../benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/README.md)
 
 ### 7.2 定制镜像
 

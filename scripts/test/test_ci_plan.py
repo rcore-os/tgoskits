@@ -1432,32 +1432,57 @@ command = "true"
         config = tomllib.loads(
             (case_dir / "board-orangepi-5-plus-ivshmem-benchmark.toml").read_text()
         )
-        starry, exit_starry, zephyr, exit_zephyr = config["shell_check_steps"]
-        self.assertEqual(starry["shell_cmd"], "vm console 1")
+        linux, mode, *case_steps, complete, exit_linux, zephyr, exit_zephyr = (
+            config["shell_check_steps"]
+        )
+        self.assertEqual(linux["shell_cmd"], "vm console 1")
         self.assertEqual(
-            exit_starry["shell_prefix"], "IVSHMEM_STARRY_INIT BENCHMARK_EXIT=0 stable=idle"
+            exit_linux["shell_prefix"], "IVSHMEM_LINUX_INIT BENCHMARK_EXIT=0 stable=idle"
         )
         self.assertEqual(zephyr["shell_cmd"], "vm console 2")
-        self.assertEqual(exit_zephyr["shell_prefix"], "IVSHMEM Zephyr benchmark producer pass")
+        self.assertEqual(
+            exit_zephyr["shell_prefix"],
+            "IVSHMEM Zephyr benchmark echo pass bytes=1232076800 chunks=400 mode=roundtrip",
+        )
+        for step in (mode, *case_steps, complete):
+            self.assertNotIn("shell_cmd", step)
+            self.assertNotIn("timeout", step)
+
+        (mode_pattern,) = mode["success_regex"]
+        self.assertRegex("AXVISOR_IVSHMEM_BENCH_MODE=roundtrip\n", mode_pattern)
+        for step, size in zip(case_steps, (262144, 524288, 1048576, 10485760), strict=True):
+            (pattern,) = step["success_regex"]
+            line = (
+                "[VM 1] [test_output] average sendBandwidth = 1000.23 MB/s, "
+                "average receiveBandwidth = 1500.34 MB/s, "
+                f"testTime = 100, datasize = {size}\r\n"
+            )
+            self.assertRegex(line, pattern)
+            self.assertNotRegex(line.replace("testTime = 100", "testTime = 99"), pattern)
+            self.assertNotRegex(line.replace(f"{size}\r", f"{size}0\r"), pattern)
+            self.assertNotRegex(line.replace("[VM 1]", "[VM 2]"), pattern)
 
         marker = (
-            "AXVISOR_IVSHMEM_BENCH_RESULT=PASS cases=4 testTime=100 "
-            "bytes=1232076800 chunks=400"
+            "AXVISOR_IVSHMEM_BENCH_RESULT=PASS mode=roundtrip cases=4 testTime=100 "
+            "sent_bytes=1232076800 received_bytes=1232076800 verified_chunks=400"
         )
-        patterns = starry["success_regex"]
+        (pattern,) = complete["success_regex"]
         for prefix in ("", "[VM 1] "):
             line = prefix + marker + "\r\n"
-            self.assertTrue(any(re.search(pattern, line) for pattern in patterns), line)
+            self.assertRegex(line, pattern)
         for line in (
             "echo " + marker,
-            marker.replace("chunks=400", "chunks=399"),
+            marker.replace("verified_chunks=400", "verified_chunks=399"),
+            marker.replace("received_bytes=1232076800", "received_bytes=1232076799"),
             "[VM 2] " + marker,
+            "AXVISOR_IVSHMEM_BENCH_RESULT=PASS cases=4 testTime=100 "
+            "bytes=1232076800 chunks=400",
         ):
-            self.assertFalse(any(re.search(pattern, line) for pattern in patterns), line)
+            self.assertNotRegex(line + "\n", pattern)
 
         for line in (
             "Kernel panic - not syncing",
-            "[VM 1] IVSHMEM_STARRY_INIT FAIL reason=benchmark-exit",
+            "[VM 1] IVSHMEM_LINUX_INIT FAIL reason=benchmark-exit",
             "AXVISOR_IVSHMEM_BENCH_FAIL reason=timeout case=0 iteration=0",
             "[VM 2] AXVISOR_IVSHMEM_BENCH_RESULT=FAIL reason=payload",
         ):

@@ -129,7 +129,9 @@ sequenceDiagram
 | ArceOS | `IvshmemDevice::discover()` 探测端点，Rust `ivshmem_*` 接口提供槽位查询、会话和载荷操作。[ArceOS 适配](../../apps/arceos/ivshmem-pci/src/ivshmem.rs) |
 | StarryOS | 内核通过 `/dev/ivshmem*` 提供会话，并限制载荷 `mmap` 的范围和权限。C 适配层实现 `ivshmem.h`。[内核设备接口](../../os/StarryOS/kernel/src/pseudofs/dev/ivshmem.rs) · [C 适配](../../apps/starry/ivshmem/src/starry_ivshmem.c) |
 | Zephyr | `tgos_ivshmem_zephyr.c` 绑定 PCI、MMU 和 MSI-X，`ivshmem_zephyr.c` 提供公共 C ABI。[设备驱动](../../apps/zephyr/ivshmem/src/tgos_ivshmem_zephyr.c) · [C 适配](../../apps/zephyr/ivshmem/src/ivshmem_zephyr.c) |
-| Linux | 应用链接 `liblinux_ivshmem.a`，用户态轮询推进会话。WB 由 `ivshmem.ko` 提供 `/dev/tgos-ivshmem-<BDF>` 映射。[轮询后端](../../apps/linux/ivshmem/lib/backend_polling.c) · [WB 模块](../../apps/linux/ivshmem/bar2-wb/ivshmem.c) |
+| Linux | 应用链接 `liblinux_ivshmem.a`。消息 lane 通过轮询推进会话。WB 由 `ivshmem.ko` 提供 `/dev/tgos-ivshmem-<BDF>` 映射，NC 通过 PCI sysfs `resource2_wc` 映射 BAR2。[Linux 适配](../../apps/linux/ivshmem/lib/backend_polling.c) · [WB 模块](../../apps/linux/ivshmem/bar2-wb/ivshmem.c) |
+
+Linux 双端中断演示使用 `message_lanes = false` 和 `bar2_cache = "non-cacheable"`。该配置通过 `uio_ivshmem.ko` 把 PCI MSI-X 事件交给用户态，`linux-ivshmem-subscriber` 要实际收到中断并完成消息交换。`tgosimages` 从同一 TGOSKits 提交取得所需模块和订阅程序源码，再用镜像配套的 Linux 构建目录编译模块。[订阅程序的中断判定](../../apps/linux/ivshmem/message-peer/src/main.rs) · [NC 双端会话装配](../../apps/linux/ivshmem/message-peer/src/ivshmem.rs)
 
 ## 3. 配置与运行
 
@@ -171,7 +173,7 @@ output_size = 0x18000
 | --- | --- |
 | QEMU `ivshmem-mix` | ArceOS、Zephyr、StarryOS 和 Linux 四端互发数据并确认。[用例说明](../../test-suit/axvisor/qemu/aarch64/ivshmem-mix/README.md) |
 | QEMU `ivshmem-mesh` | 生成 99 个 ArceOS 客户机，检查每端与其余 98 端的数据和确认交换。[拓扑生成](../../test-suit/axvisor/qemu/aarch64/ivshmem-mesh/prepare-vms.py) · [用例定义](../../test-suit/axvisor/qemu/aarch64/ivshmem-mesh/tests/ivshmem-mesh.toml) |
-| Orange Pi 5 Plus `ivshmem-benchmark` | 在 Zephyr 和 StarryOS 客户机之间传输共享载荷并校验内容，说明客户机镜像、设备树和板卡运行方式。[板卡基准说明](../../benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/README.md) |
+| Orange Pi 5 Plus `ivshmem-benchmark` | Linux 发出共享载荷，Zephyr 读完并原样回传，Linux 收回后全量校验。记录 Linux 的发送和接收带宽。 [板卡基准说明](../../benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/README.md) |
 
 从仓库根目录通过 `cargo xtask` 运行 QEMU 用例。混合用例需要含 `ivshmem-mix/` 产物的平台镜像包，网状用例会从当前源码构建 ArceOS 客户机。两者可按需单独运行。[镜像输入与执行方式](../../test-suit/axvisor/qemu/aarch64/ivshmem-mix/README.md) · [持续集成入口](../../.github/ci/checks/axvisor.toml)
 
@@ -182,7 +184,7 @@ cargo xtask axvisor test qemu --arch aarch64 --test-case qemu/aarch64/ivshmem-me
 
 混合用例要求每个客户机输出 `IVSHMEM_PAIRWISE_PASS`，其中 `rx=3 ack=3`。网状用例要求每端 `rx=98 ack=98`。[四端判定](../../test-suit/axvisor/qemu/aarch64/ivshmem-mix/README.md) · [网状判定](../../test-suit/axvisor/qemu/aarch64/ivshmem-mesh/tests/ivshmem-mesh.toml)
 
-板卡用例从同批镜像启动 Zephyr 与 StarryOS，执行共享载荷校验。按板卡说明准备镜像、设备树和板上文件后，从仓库根目录运行以下命令。[板卡准备与判定](../../benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/README.md)
+板卡用例从同批镜像启动 Zephyr 与 Linux，使用 `ivshmem_write_shared()` 和 `ivshmem_read_shared()` 在两个方向交换完整载荷。按板卡说明准备镜像、设备树和板上文件后，从仓库根目录运行以下命令。 [板卡准备与判定](../../benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/README.md)
 
 ```sh
 cargo xtask axvisor test board \

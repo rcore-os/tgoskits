@@ -56,7 +56,7 @@ CI 作业在 `.github/ci/checks/axvisor.toml` 登记。`command` 与 `check.suit
 
 `ivshmem-mix` 使用四个客户机操作系统，共 `C(4,2)=6` 对、`12` 个方向。Linux、StarryOS 和 Zephyr 的 kernel、initramfs 与 runtime DTB 从同一个已发布 `qemu-aarch64` bundle 的 `ivshmem-mix/` 子树取得；本次升级现有 `qemu-aarch64` 发布条目，不依赖独立的 registry image。axbuild 根据 checked-in VM 配置引用自动拉取和校验。ArceOS peer 继续通过现有 `arceos_build_configs` 从当前源码构建。仓库中的 Linux、StarryOS 和 Zephyr 客户机源码是 bundle 的生产输入；修改这些源码仍会选中 AxVisor aarch64 QEMU 检查，但运行前需在 tgosimages 重新生成并发布 bundle。实际路径和本地预发布 registry 覆盖方式见 [ivshmem-mix README](aarch64/ivshmem-mix/README.md)。
 
-Orange Pi 原生 benchmark 的入口与输入说明见 [`ivshmem-benchmark/README.md`](../../../benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/README.md)。它在 tgosimages 构建机使用 [`scripts/apps/ivshmem-board-artifacts.sh`](https://github.com/rcore-os/tgosimages/blob/main/scripts/apps/ivshmem-board-artifacts.sh) 生成同源 StarryOS/Zephyr 归档，操作者再将归档的 `guest/.` 复制到实体板 `/guest/`。TGOSKits 执行机不需要 tgosimages 环境或 shell 资产准备，因此保留为手工实板验收：
+Orange Pi 原生 benchmark 的入口与输入说明见 [`ivshmem-benchmark/README.md`](../../../benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/README.md)。tgosimages 的板卡产物构建器生成同源 Linux 和 Zephyr 归档，准备板卡的 `/guest/ivshmem/benchmark` 后即可运行。 [板卡镜像构建器](https://github.com/rcore-os/tgosimages/blob/main/scripts/apps/ivshmem-board-artifacts.sh)
 
 ```sh
 cargo xtask axvisor test board \

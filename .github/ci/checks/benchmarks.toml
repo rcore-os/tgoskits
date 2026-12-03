@@ -11,15 +11,15 @@ default_runner = "qcs"
 [[check]]
 id = "test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem-benchmark"
 group = "AxVisor"
-impact_targets = ["axvisor:aarch64", "starry:aarch64"]
-name = "Board OrangePi 5 Plus · IVSHMEM Zephyr-Starry benchmark"
+impact_targets = ["axvisor:aarch64"]
+name = "Board OrangePi 5 Plus · IVSHMEM Linux-Zephyr roundtrip"
 runner = "board"
 cache_key = ""
 resource_group = "orangepi-5-plus"
 timeout_minutes = 90
 command = '''
-# Both guests and the Starry benchmark initramfs come from the board bundle.
-echo "==> axvisor OrangePi 5 Plus IVSHMEM Zephyr-Starry benchmark"
+# Both guests and the Linux benchmark initramfs come from the board bundle.
+echo "==> axvisor OrangePi 5 Plus IVSHMEM Linux-Zephyr roundtrip"
 cargo xtask axvisor test board --board orangepi-5-plus-ivshmem-benchmark
 '''
 

@@ -29,7 +29,7 @@
 
 | 场景 | 工作量 | 正式入口 |
 | --- | --- | --- |
-| [Orange Pi 5 Plus ivshmem 传输基准](../../../../benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/README.md) | Zephyr 与 StarryOS 完成四组各 100 次传输，核对字节数、块数和两端结果 | `cargo xtask axvisor test board --board orangepi-5-plus-ivshmem-benchmark` |
+| [Orange Pi 5 Plus ivshmem 传输基准](../../../../benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/README.md) | Linux 发起、Zephyr 回显，四档各 100 次整块往返并全量核验 | `cargo xtask axvisor test board --board orangepi-5-plus-ivshmem-benchmark` |
 | [task-switch](task-switch/README.md) | 30 轮，每轮 1,000 万次任务切换 | `cargo xtask ktest board -p axvm --test task_switch` |
 
 `task-switch` 依赖 ktest 安装宿主 vCPU 的 FIFO 策略；运行时使用该应用 README 的完整命令。
