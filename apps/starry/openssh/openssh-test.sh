@@ -14,9 +14,6 @@ if ! command -v sshd >/dev/null 2>&1; then
 fi
 
 WORKDIR="/tmp/openssh-test-$$"
-PORT=2222
-FWD_LOCAL_PORT=12222
-FWD_REMOTE_PORT=12223
 TEST_USER="$(id -un)"
 SSHD_PID=""
 BG_PIDS=""
@@ -25,6 +22,7 @@ FAIL=0
 
 cleanup() {
     for pid in $BG_PIDS $SSHD_PID; do
+        [ -n "$pid" ] && kill -CONT "$pid" 2>/dev/null || true
         [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
     done
     rm -rf "$WORKDIR"
@@ -34,8 +32,77 @@ trap cleanup EXIT INT TERM
 mkdir -p "$WORKDIR/ssh" "$WORKDIR/data" "$WORKDIR/remote"
 chmod 700 "$WORKDIR" "$WORKDIR/ssh"
 
+# Dynamically allocate 3 distinct free local TCP ports so concurrent host runs
+# or pre-existing local listeners do not collide.
+is_port_in_use() {
+    hex_port="$(printf '%04X' "$1")"
+    for tbl in /proc/net/tcp /proc/net/tcp6; do
+        [ -r "$tbl" ] || continue
+        if awk -v hp=":$hex_port" 'NR > 1 && $2 ~ (hp "$") { found = 1; exit 0 } END { exit !found }' "$tbl"; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+allocate_ports() {
+    if command -v python3 >/dev/null 2>&1; then
+        ports="$(python3 -c '
+import socket
+socks = []
+ports = []
+for _ in range(3):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind(("127.0.0.1", 0))
+    ports.append(str(s.getsockname()[1]))
+    socks.append(s)
+for s in socks:
+    s.close()
+print(" ".join(ports))
+' 2>/dev/null)" || ports=""
+        if [ -n "$ports" ]; then
+            set -- $ports
+            if [ $# -eq 3 ]; then
+                PORT="$1"
+                FWD_LOCAL_PORT="$2"
+                FWD_REMOTE_PORT="$3"
+                return 0
+            fi
+        fi
+    fi
+
+    # Fallback without python3 (e.g., StarryOS Alpine guest): probe /proc/net/tcp
+    # starting from a PID-derived offset.
+    cand=$((20000 + (($$ * 13) % 30000)))
+    picked=""
+    count=0
+    tries=0
+    while [ "$count" -lt 3 ] && [ "$tries" -lt 500 ]; do
+        if ! is_port_in_use "$cand"; then
+            picked="$picked $cand"
+            count=$((count + 1))
+        fi
+        cand=$((cand + 1))
+        [ "$cand" -gt 60000 ] && cand=20000
+        tries=$((tries + 1))
+    done
+    [ "$count" -eq 3 ] || return 1
+    set -- $picked
+    PORT="$1"
+    FWD_LOCAL_PORT="$2"
+    FWD_REMOTE_PORT="$3"
+    return 0
+}
+
+if ! allocate_ports; then
+    echo "ERROR: failed to allocate free local TCP ports"
+    echo "OPENSSH_TEST_FAILED"
+    exit 1
+fi
+
 echo "=== OpenSSH version ==="
 ssh -V 2>&1
+echo "=== Allocated ports: sshd=$PORT local_fwd=$FWD_LOCAL_PORT remote_fwd=$FWD_REMOTE_PORT ==="
 
 # Generate isolated host key, client keys, and sshd_config.
 ssh-keygen -q -t ed25519 -f "$WORKDIR/ssh_host_ed25519_key" -N ""
@@ -79,18 +146,32 @@ SSHD_BIN="$(command -v sshd)"
 "$SSHD_BIN" -f "$WORKDIR/sshd_config" -D -e >"$WORKDIR/sshd.log" 2>&1 &
 SSHD_PID=$!
 
-# Wait until sshd accepts connections.
+# Wait until sshd accepts connections (fail fast if sshd exited).
+ready=0
 i=0
 while [ "$i" -lt 20 ]; do
+    if ! kill -0 "$SSHD_PID" 2>/dev/null; then
+        echo "ERROR: sshd exited prematurely"
+        cat "$WORKDIR/sshd.log"
+        echo "OPENSSH_TEST_FAILED"
+        exit 1
+    fi
     if ssh -i "$WORKDIR/ssh/id_ed25519" -p "$PORT" \
         -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
         -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=2 \
         "${TEST_USER}@127.0.0.1" "true" >/dev/null 2>&1; then
+        ready=1
         break
     fi
     sleep 1
     i=$((i + 1))
 done
+if [ "$ready" -ne 1 ]; then
+    echo "ERROR: sshd did not become ready on port $PORT"
+    cat "$WORKDIR/sshd.log"
+    echo "OPENSSH_TEST_FAILED"
+    exit 1
+fi
 
 run_ssh() {
     ssh -i "$WORKDIR/ssh/id_ed25519" -p "$PORT" \
@@ -251,11 +332,92 @@ case_control_master() {
     [ "$out2" = "MUX_OK" ]
 }
 
-# Case 9: long-lived connection with keepalive (ServerAliveInterval)
-case_long_connection() {
-    out="$(run_ssh -o ServerAliveInterval=1 -o ServerAliveCountMax=3 \
-        'for i in 1 2 3 4 5; do echo "TICK_$i"; sleep 1; done')" || return 1
-    echo "$out" | grep -q "TICK_1" && echo "$out" | grep -q "TICK_5"
+# Case 9: true keepalive verification:
+#   (a) idle session actively exchanges keepalive@openssh.com probes and completes;
+#   (b) freezing the server session handler with SIGSTOP makes the client exhaust
+#       ServerAliveCountMax and disconnect with exit code 255 ("not responding").
+case_keepalive() {
+    # (a) Positive: silent idle period must actually trigger keepalive probes.
+    idle_log="$WORKDIR/keepalive_idle.log"
+    out="$(ssh -i "$WORKDIR/ssh/id_ed25519" -p "$PORT" \
+        -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        -o IdentitiesOnly=yes -o BatchMode=yes -o LogLevel=DEBUG3 \
+        -o ServerAliveInterval=1 -o ServerAliveCountMax=3 \
+        "${TEST_USER}@127.0.0.1" 'sleep 3 && echo KEEPALIVE_IDLE_OK' 2>"$idle_log")" || return 1
+    [ "$out" = "KEEPALIVE_IDLE_OK" ] || return 1
+    if ! grep -q 'send packet: type 80' "$idle_log" || ! grep -q 'receive packet: type 82' "$idle_log"; then
+        echo "  detail: expected SSH2_MSG_GLOBAL_REQUEST (type 80) + reply (type 82) in client debug log"
+        return 1
+    fi
+
+    # (b) Negative: freeze the per-connection sshd session process so probes time out.
+    pidfile="$WORKDIR/ka_remote.pid"
+    fail_log="$WORKDIR/keepalive_timeout.log"
+    rm -f "$pidfile" "$fail_log"
+    ssh -i "$WORKDIR/ssh/id_ed25519" -p "$PORT" \
+        -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        -o IdentitiesOnly=yes -o BatchMode=yes -o LogLevel=INFO \
+        -o ServerAliveInterval=1 -o ServerAliveCountMax=2 \
+        "${TEST_USER}@127.0.0.1" \
+        "printf '%s %s\n' \"\$PPID\" \"\$\$\" > '$pidfile'; sleep 30" \
+        >/dev/null 2>"$fail_log" &
+    ka_client=$!
+    BG_PIDS="$BG_PIDS $ka_client"
+
+    # Wait for remote session to publish its sshd handler PID.
+    w=0
+    while [ "$w" -lt 10 ] && [ ! -s "$pidfile" ]; do
+        sleep 1
+        w=$((w + 1))
+    done
+    if [ ! -s "$pidfile" ]; then
+        kill "$ka_client" 2>/dev/null || true
+        wait "$ka_client" 2>/dev/null || true
+        return 1
+    fi
+
+    read -r srv_session_pid remote_sh_pid < "$pidfile"
+    # Freeze the per-session sshd process (never the master listener SSHD_PID).
+    if [ -z "$srv_session_pid" ] || [ "$srv_session_pid" = "$SSHD_PID" ]; then
+        kill "$ka_client" 2>/dev/null || true
+        wait "$ka_client" 2>/dev/null || true
+        return 1
+    fi
+    BG_PIDS="$BG_PIDS $srv_session_pid $remote_sh_pid"
+    kill -STOP "$srv_session_pid" 2>/dev/null || {
+        kill "$ka_client" 2>/dev/null || true
+        wait "$ka_client" 2>/dev/null || true
+        return 1
+    }
+
+    # Wait up to 12 seconds for the client to time out via ServerAlive.
+    waited=0
+    while kill -0 "$ka_client" 2>/dev/null && [ "$waited" -lt 12 ]; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+
+    timed_out_by_watchdog=0
+    if kill -0 "$ka_client" 2>/dev/null; then
+        timed_out_by_watchdog=1
+        kill "$ka_client" 2>/dev/null || true
+    fi
+    wait "$ka_client"
+    ka_rc=$?
+
+    # Resume and clean up the frozen remote session processes.
+    kill -CONT "$srv_session_pid" 2>/dev/null || true
+    kill "$remote_sh_pid" "$srv_session_pid" 2>/dev/null || true
+
+    if [ "$timed_out_by_watchdog" -ne 0 ]; then
+        echo "  detail: client did not disconnect after freezing sshd session ($srv_session_pid)"
+        return 1
+    fi
+    if [ "$ka_rc" -ne 255 ] || ! grep -qi 'not responding' "$fail_log"; then
+        echo "  detail: expected exit 255 + 'not responding', got rc=$ka_rc log=$(cat "$fail_log")"
+        return 1
+    fi
+    return 0
 }
 
 # Case 10: multiple key algorithms (RSA) and unauthorized key rejection
@@ -354,7 +516,7 @@ run_case "local_forward"        case_local_forward
 run_case "remote_forward"       case_remote_forward
 run_case "concurrent_sessions"  case_concurrent_sessions
 run_case "control_master"       case_control_master
-run_case "long_connection"      case_long_connection
+run_case "keepalive"            case_keepalive
 run_case "auth_and_keytypes"    case_auth_and_keytypes
 run_case "pty_session"          case_pty_session
 run_case "proxy_jump"           case_proxy_jump
