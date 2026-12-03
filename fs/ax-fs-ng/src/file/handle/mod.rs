@@ -587,6 +587,9 @@ mod tests {
 
         #[test]
         fn opens_capture_authorized_io_without_replacing_inode_identity() {
+            let _guard = DROP_METADATA_UPDATE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let state = Arc::new(OpenState::default());
             let captured = state.clone();
             let filesystem = SimpleFs::new_with(
@@ -658,13 +661,15 @@ mod tests {
             assert_eq!(received, payload);
 
             let appender = open(OpenOptions::new().read(true).write(true).append(true));
+            let mut invalid_input = &invalid[..];
             assert!(matches!(
-                appender.write(&invalid[..]),
+                appender.write(&mut invalid_input),
                 Err(ax_io::Error::InvalidInput)
             ));
             assert_eq!(appender.read_at(&mut byte[..], 0).unwrap(), 1);
             assert_eq!(byte, [3]);
-            assert_eq!(appender.write(&payload[..]).unwrap(), payload.len());
+            let mut valid_input = &payload[..];
+            assert_eq!(appender.write(&mut valid_input).unwrap(), payload.len());
             assert_eq!(
                 appender.read_at(&mut received[..], 0).unwrap(),
                 payload.len()
