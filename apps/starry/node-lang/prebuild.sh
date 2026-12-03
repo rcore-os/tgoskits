@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# prebuild.sh — provision a Node.js 22 (V8 + core API runtime) environment into
+# prebuild.sh — provision a Node.js (V8 + core API runtime) environment into
 # the app rootfs and stage the language carpet suite.
 #
 # Portable model (mirrors the merged python-lang app): extract the base Alpine
@@ -8,12 +8,18 @@
 # copy the `node` binary, its runtime shared-library closure, and the ICU data
 # table into the app overlay, plus the carpet sources under /usr/bin. No
 # host-absolute paths, no prebuilt images — the only inputs are the registered
-# base rootfs and the app's own node/ sources.
+# base rootfs and the carpet sources.
 #
 # Node v22 (LTS) lives in Alpine v3.22 main (musl-native, no gcompat). The base
 # Alpine image ships v3.22, but to pin the exact tested closure the prebuild
-# points apk at v3.22 main+community. The `icu-data-full` package is required for
-# `Intl.*` / `toLocaleString` (the stub libicudata in icu-libs is data-less).
+# points apk at v3.22 main+community. Set NODE_ALPINE_BRANCH (for example
+# v3.23 for Node 24) to provision a different branch. The `icu-data-full`
+# package is required for `Intl.*` / `toLocaleString` (the stub libicudata in
+# icu-libs is data-less).
+#
+# App variants that only change the provisioned Node version can point
+# NODE_LANG_ASSETS_DIR at this app's node/ directory so the carpet sources and
+# runner are shared instead of duplicated.
 #
 # If the build host has no network, the prebuild falls back to a documented,
 # pre-fetched apk cache at $NODE_APK_CACHE/<arch>/ (default
@@ -24,6 +30,8 @@
 set -euo pipefail
 
 app_dir="${STARRY_APP_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+assets_dir="${NODE_LANG_ASSETS_DIR:-$app_dir/node}"
+alpine_branch="${NODE_ALPINE_BRANCH:-v3.22}"
 arch="${STARRY_ARCH:?prebuild: STARRY_ARCH required}"
 base_rootfs="${STARRY_ROOTFS:?prebuild: STARRY_ROOTFS required}"
 staging_root="${STARRY_STAGING_ROOT:?prebuild: STARRY_STAGING_ROOT required}"
@@ -93,8 +101,9 @@ extract_base_rootfs() {
 install_node() {
     [[ -f /etc/resolv.conf ]] && cp -f /etc/resolv.conf "$staging_root/etc/resolv.conf" || true
     local repo="https://dl-cdn.alpinelinux.org/alpine"
-    printf '%s/v3.22/main\n%s/v3.22/community\n' "$repo" "$repo" > "$staging_root/etc/apk/repositories"
-    echo "prebuild: apk add nodejs icu-data-full (Node 22 LTS) from Alpine v3.22 via $qemu_runner..."
+    printf '%s/%s/main\n%s/%s/community\n' "$repo" "$alpine_branch" "$repo" "$alpine_branch" \
+        > "$staging_root/etc/apk/repositories"
+    echo "prebuild: apk add nodejs icu-data-full from Alpine $alpine_branch via $qemu_runner..."
     if QEMU_LD_PREFIX="$staging_root" \
        LD_LIBRARY_PATH="$staging_root/lib:$staging_root/usr/lib" \
         "$qemu_runner" -L "$staging_root" \
@@ -212,9 +221,9 @@ populate_overlay() {
     fi
 
     # stage the carpet suite + the on-target runner under /usr/bin
-    install -Dm0644 "$app_dir/node/node-carpet.js"     "$overlay_dir/usr/bin/node-carpet.js"
-    install -Dm0644 "$app_dir/node/node-cli-carpet.sh" "$overlay_dir/usr/bin/node-cli-carpet.sh"
-    install -Dm0755 "$app_dir/node/run_node_carpet.sh" "$overlay_dir/usr/bin/run_node_carpet.sh"
+    install -Dm0644 "$assets_dir/node-carpet.js"     "$overlay_dir/usr/bin/node-carpet.js"
+    install -Dm0644 "$assets_dir/node-cli-carpet.sh" "$overlay_dir/usr/bin/node-cli-carpet.sh"
+    install -Dm0755 "$assets_dir/run_node_carpet.sh" "$overlay_dir/usr/bin/run_node_carpet.sh"
 
     echo "prebuild: staged node + .so closure + ICU data + 2 carpets; overlay ready for $arch"
 }
