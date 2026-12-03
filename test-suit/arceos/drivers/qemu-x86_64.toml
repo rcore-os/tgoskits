@@ -5,7 +5,7 @@ args = [
     "-smp", "1",
     "-display", "none",
     "-serial", "mon:stdio",
-    "-device", "intel-hda",
+    "-device", "intel-hda,msi=off",
     "-device", "hda-duplex,audiodev=pcm-capture",
 ]
 

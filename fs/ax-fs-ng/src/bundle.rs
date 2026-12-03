@@ -2,7 +2,7 @@
 
 use alloc::{format, vec, vec::Vec};
 
-use axfs_ng_vfs::{MutationCredentials, NodePermission, NodeType, RenameOptions};
+use axfs_ng_vfs::{AllowAllPolicy, NodePermission, NodeType, RenameOptions};
 
 use crate::{VfsError, VfsResult, file::File, highlevel::FsContext};
 
@@ -74,7 +74,7 @@ pub(crate) fn exists(context: &FsContext, path: &str) -> VfsResult<bool> {
 
 pub(crate) fn flush(context: &FsContext) -> VfsResult<()> {
     #[cfg(feature = "vfs")]
-    crate::file::sync_filesystem_cached_files(context.root_dir().filesystem())?;
+    crate::file::sync_filesystem_cached_files(context.root_dir().mountpoint().filesystem_id())?;
     context.root_dir().filesystem().flush()
 }
 
@@ -84,7 +84,7 @@ pub(crate) fn rename(
     to: &str,
     options: RenameOptions,
 ) -> VfsResult<()> {
-    context.rename_with_options(from, to, options, &MutationCredentials::root())
+    context.rename_with_options(from, to, options, &AllowAllPolicy)
 }
 
 pub(crate) fn recover(
@@ -119,7 +119,12 @@ fn publish(
     flush: &dyn Fn(&FsContext) -> VfsResult<()>,
 ) -> VfsResult<()> {
     let installed = exists(target, path)?;
-    let exchange = installed && target.root_dir().filesystem().name() == "ext4";
+    let exchange = installed
+        && target
+            .root_dir()
+            .filesystem()
+            .capabilities()
+            .contains(axfs_ng_vfs::FilesystemCapabilities::RENAME_EXCHANGE);
     if exchange {
         rename(target, stage, path, RenameOptions::EXCHANGE)?;
     } else {
@@ -169,7 +174,7 @@ pub(crate) fn mkdir_parents(context: &FsContext, path: &str) -> VfsResult<()> {
                 NodePermission::from_bits_truncate(0o755),
                 0,
                 0,
-                &MutationCredentials::root(),
+                &AllowAllPolicy,
             )?;
         } else {
             context.resolve(&current)?.check_is_dir()?;
@@ -206,7 +211,7 @@ pub(crate) fn copy_tree(
                 NodePermission::from_bits_truncate(0o755),
                 0,
                 0,
-                &MutationCredentials::root(),
+                &AllowAllPolicy,
             )?;
             for name in child_names(source, from)? {
                 copy_tree(
@@ -253,9 +258,9 @@ pub(crate) fn remove_tree(context: &FsContext, path: &str) -> VfsResult<()> {
         for name in child_names(context, path)? {
             remove_tree(context, &format!("{path}/{name}"))?;
         }
-        context.remove_dir(path, &MutationCredentials::root())
+        context.remove_dir(path, &AllowAllPolicy)
     } else {
-        context.remove_file(path, &MutationCredentials::root())
+        context.remove_file(path, &AllowAllPolicy)
     }
 }
 
@@ -266,10 +271,10 @@ mod tests {
     use axfs_ng_vfs::Mountpoint;
 
     use super::*;
-    use crate::MemoryFs;
+    use crate::test_memory;
 
     fn context() -> FsContext {
-        FsContext::new(Mountpoint::new_root(&MemoryFs::new()).root_location())
+        FsContext::new(Mountpoint::new_root(&test_memory::tmpfs()).root_location()).unwrap()
     }
     fn write(context: &FsContext, path: &str, data: &[u8]) {
         File::create(context, path)
@@ -321,8 +326,10 @@ mod tests {
             install_directory(&source, &target, "/guest/builtin", |_, _| Ok(())).unwrap();
             assert!(child_names(&target, "/guest/builtin").unwrap().is_empty());
             let full = FsContext::new(
-                Mountpoint::new_root(&MemoryFs::new_with_size_limit(4)).root_location(),
-            );
+                Mountpoint::new_root(&test_memory::tmpfs_with_limits(Some(4), None))
+                    .root_location(),
+            )
+            .unwrap();
             mkdir_parents(&full, "/guest/builtin").unwrap();
             write(&full, "/guest/builtin/old-only", b"old");
             write(&source, "/guest/builtin/kernel", b"new");

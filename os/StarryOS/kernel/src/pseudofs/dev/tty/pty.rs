@@ -13,6 +13,7 @@ use super::{
     terminal::{
         Terminal,
         ldisc::{ProcessMode, TtyConfig, TtyRead, TtyWrite},
+        termios::Termios2,
     },
 };
 use crate::sync::RawSpinLock;
@@ -298,6 +299,27 @@ impl TtyWrite for PtyWriter {
         // buffered before the close are drained.
         unsafe { self.2.wake(IoEvents::IN) };
     }
+
+    fn update_termios(
+        &self,
+        old: &Termios2,
+        new: &Termios2,
+        drain: bool,
+        publish: &mut dyn FnMut(),
+    ) -> crate::StarryResult<()> {
+        if drain {
+            self.drain()?;
+        }
+        self.termios_changed(old, new)?;
+        publish();
+        if self.4 {
+            // The master shares `Terminal::termios` with the slave's
+            // interrupt-driven line discipline; wake its input pump so a
+            // canonical -> non-canonical update flushes any buffered line.
+            unsafe { self.2.wake(IoEvents::IN) };
+        }
+        Ok(())
+    }
 }
 
 fn read_pty_buffer(consumer: &mut Cons<Buffer>, buf: &mut [u8]) -> usize {
@@ -325,6 +347,7 @@ pub(crate) fn create_pty_pair() -> (Arc<PtyDriver>, Arc<PtyDriver>, Arc<PtyLink>
 
     let master = Tty::new(
         terminal.clone(),
+        super::TtyOrigin::Pty,
         TtyConfig {
             reader: PtyReader::new(slave_to_master_consumer.clone(), slave_closed.clone()),
             writer: PtyWriter::new(
@@ -340,6 +363,7 @@ pub(crate) fn create_pty_pair() -> (Arc<PtyDriver>, Arc<PtyDriver>, Arc<PtyLink>
 
     let slave = Tty::new(
         terminal,
+        super::TtyOrigin::Pty,
         TtyConfig {
             reader: PtyReader::new(master_to_slave_consumer, master_closed),
             writer: PtyWriter::new(

@@ -10,6 +10,7 @@ use crate::sched::{
     system::cpu::{PreviousSwitchDisposition, PreviousSwitchOwnership, SchedulerRequestClaim},
 };
 
+#[inline]
 fn realtime_current_remains_selected(
     transaction: &mut OwnerRqTxn<'_>,
     current_policy: SchedulePolicy,
@@ -27,8 +28,10 @@ fn realtime_current_remains_selected(
     let Some(priority) = current_policy.rt_priority().map(|priority| priority.get()) else {
         return false;
     };
-    if transaction.highest_rt_priority() != Some(priority)
-        || transaction.rt_count_at_priority(priority) != 1
+    // An equal-priority peer already rules out retaining the current
+    // dispatch. Only a singleton level needs the highest-priority lookup.
+    if transaction.rt_count_at_priority(priority) != 1
+        || transaction.highest_rt_priority() != Some(priority)
     {
         return false;
     }
@@ -40,6 +43,7 @@ fn realtime_current_remains_selected(
     !transaction.has_selectable_higher_class(SchedulerClass::Realtime, RtEligibility::Runnable)
 }
 
+#[inline]
 fn owner_yield_kept_class(
     transaction: &mut OwnerRqTxn<'_>,
     current_policy: SchedulePolicy,

@@ -228,9 +228,11 @@ Checked-in QEMU TOML 可以使用 `${workspace}/target/axbuild/rootfs/<name>.img
 | 入口 | 函数 | Rootfs 行为 |
 | --- | --- | --- |
 | `starry rootfs` | `rootfs()` | 拉取默认 rootfs，改写 APK 区域和 resolv.conf |
-| `starry qemu` | `qemu()` | 准备默认 rootfs，补标准 disk/net 参数，persist 写入 |
-| `starry qemu --rootfs` | `qemu_with_explicit_rootfs()` | 解析裸 distro 或显式路径，只准备 managed 路径 |
+| `starry qemu` | `qemu()` | 准备默认 rootfs，按平台补齐 QEMU 参数，默认丢弃客户机写入 |
+| `starry qemu --rootfs` | `qemu_with_explicit_rootfs()` | 解析裸 distro 或显式路径，只准备 managed 路径，默认将客户机写入保存到镜像 |
 | `starry quick-start` | `ensure_quick_start_qemu_rootfs()` | 为快速启动预拉取对应 arch 的默认 rootfs |
+
+`ArgsQemu::resolved_rootfs_write_policy()` 优先使用显式的 `--rootfs-write-policy`。试用外部发行版镜像时，可以加上 `--rootfs-write-policy discard`，让 QEMU 将客户机写入留在临时磁盘快照中。
 
 StarryOS 动态平台通过 feature 判断选择 `ReplaceDriveOnly`，避免 rootfs patcher 擅自添加不属于动态平台配置的设备。非动态平台则使用 `EnsureDiskBootNet`，保证默认 QEMU 参数包含根盘和用户网络。
 

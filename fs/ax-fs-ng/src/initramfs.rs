@@ -4,15 +4,15 @@ use alloc::{collections::BTreeMap, string::String, vec::Vec};
 use core::{str, time::Duration};
 
 use axfs_ng_vfs::{
-    DeviceId, Filesystem, MetadataUpdate, Mountpoint, MutationCredentials, NodePermission,
-    NodeType, VfsError,
+    AccessPolicy, AllowAllPolicy, CreateAttr, CreateSpec, DeviceId, Filesystem, MetadataUpdate,
+    Mountpoint, NodePermission, NodeType, VfsError,
 };
 use miniz_oxide::{
     DataFormat, MZFlush, MZStatus,
     inflate::stream::{InflateState, inflate},
 };
 
-use crate::{MemoryFs, file::OpenOptions, highlevel::FsContext};
+use crate::{file::OpenOptions, highlevel::FsContext};
 
 const CPIO_HEADER_LEN: usize = 110;
 const MAX_NAME: usize = 4096;
@@ -57,10 +57,12 @@ struct Entry<'a> {
 
 /// Applies each archive to one unpublished memory root. Later entries may
 /// replace entries from earlier archives, like Linux's built-in + external pair.
-pub fn unpack_sources(sources: &[&[u8]]) -> Result<(Filesystem, UnpackReport), InitramfsError> {
-    let fs = MemoryFs::new_ramfs();
+pub fn unpack_sources(
+    fs: Filesystem,
+    sources: &[&[u8]],
+) -> Result<(Filesystem, UnpackReport), InitramfsError> {
     let root = Mountpoint::new_root(&fs).root_location();
-    let context = FsContext::new(root);
+    let context = FsContext::new(root)?;
     let mut report = UnpackReport::default();
     for source in sources.iter().copied().filter(|source| !source.is_empty()) {
         unpack_stream(source, &context, &mut report, false)?;
@@ -68,11 +70,12 @@ pub fn unpack_sources(sources: &[&[u8]]) -> Result<(Filesystem, UnpackReport), I
     Ok((fs, report))
 }
 
-pub fn unpack(archive: &[u8]) -> Result<(Filesystem, UnpackReport), InitramfsError> {
+#[cfg(test)]
+fn unpack(archive: &[u8]) -> Result<(Filesystem, UnpackReport), InitramfsError> {
     if archive.is_empty() {
         return Err(InitramfsError::Corrupt("empty external archive"));
     }
-    unpack_sources(&[archive])
+    unpack_sources(crate::test_memory::ramfs(), &[archive])
 }
 
 fn unpack_stream(
@@ -255,7 +258,7 @@ fn apply_entry(
         return Err(InitramfsError::Corrupt("unknown cpio file type"));
     }
     let mode = NodePermission::from_bits_truncate(entry.mode as u16);
-    let credentials = MutationCredentials::root();
+    let credentials = AllowAllPolicy;
     if path == "/" {
         if ty != NodeType::Directory {
             return Err(InitramfsError::InvalidPath);
@@ -337,8 +340,6 @@ fn apply_entry(
     location.update_metadata(MetadataUpdate {
         mode: Some(mode),
         owner: Some((entry.uid, entry.gid)),
-        rdev: matches!(ty, NodeType::CharacterDevice | NodeType::BlockDevice)
-            .then(|| DeviceId::new(entry.rdev_major, entry.rdev_minor)),
         mtime: Some(Duration::from_secs(entry.mtime as u64)),
         ..MetadataUpdate::default()
     })?;
@@ -352,7 +353,7 @@ fn create_or_link(
     mode: NodePermission,
     entry: &Entry<'_>,
     previous: Option<&str>,
-    credentials: &MutationCredentials<'_>,
+    credentials: &dyn AccessPolicy,
 ) -> Result<axfs_ng_vfs::Location, InitramfsError> {
     if let Some(previous) = previous {
         return Ok(context.link(previous, path, credentials)?);
@@ -384,19 +385,32 @@ fn create_entry(
     ty: NodeType,
     mode: NodePermission,
     entry: &Entry<'_>,
-    credentials: &MutationCredentials<'_>,
+    credentials: &dyn AccessPolicy,
 ) -> Result<axfs_ng_vfs::Location, InitramfsError> {
-    let location = match ty {
-        NodeType::Directory => context.create_dir(path, mode, entry.uid, entry.gid, credentials)?,
+    let attr = CreateAttr::new(mode, entry.uid, entry.gid);
+    let spec = match ty {
+        NodeType::Directory => {
+            return Ok(context.create_dir(path, mode, entry.uid, entry.gid, credentials)?);
+        }
         NodeType::Symlink => {
             if entry.data.contains(&0) {
                 return Err(InitramfsError::Corrupt("NUL in symlink target"));
             }
             let target = str::from_utf8(entry.data).map_err(|_| InitramfsError::InvalidText)?;
-            context.symlink(target, path, entry.uid, entry.gid, credentials)?
+            CreateSpec::Symlink { target }
         }
-        _ => context.create_node(path, ty, mode, entry.uid, entry.gid, credentials)?,
+        NodeType::RegularFile => CreateSpec::Regular,
+        NodeType::Fifo => CreateSpec::Fifo,
+        NodeType::Socket => CreateSpec::Socket,
+        NodeType::CharacterDevice => {
+            CreateSpec::CharacterDevice(DeviceId::new(entry.rdev_major, entry.rdev_minor))
+        }
+        NodeType::BlockDevice => {
+            CreateSpec::BlockDevice(DeviceId::new(entry.rdev_major, entry.rdev_minor))
+        }
+        NodeType::Unknown => return Err(InitramfsError::Corrupt("unknown inode type")),
     };
+    let location = context.create_node(path, spec, attr, credentials)?;
     if ty == NodeType::RegularFile && !entry.data.is_empty() {
         write_file(context, path, entry.data, false)?;
     }
@@ -579,7 +593,8 @@ mod tests {
             combined.extend_from_slice(&[0; 8]);
             combined.extend_from_slice(&external);
 
-            let (fs, report) = unpack_sources(&[&combined, &external]).unwrap();
+            let (fs, report) =
+                unpack_sources(crate::test_memory::ramfs(), &[&combined, &external]).unwrap();
             assert_eq!(
                 report,
                 UnpackReport {
@@ -587,7 +602,7 @@ mod tests {
                     entries: 15
                 }
             );
-            let context = FsContext::new(Mountpoint::new_root(&fs).root_location());
+            let context = FsContext::new(Mountpoint::new_root(&fs).root_location()).unwrap();
             let init = context.metadata("/bin/init").unwrap();
             let copy = context.metadata("/bin/init-copy").unwrap();
             assert_eq!(init.inode, copy.inode);
@@ -686,7 +701,7 @@ mod tests {
                 Err(InitramfsError::Corrupt(_))
             ));
             assert!(matches!(
-                unpack_sources(&[&compressed, &[0; 4]]),
+                unpack_sources(crate::test_memory::ramfs(), &[&compressed, &[0; 4]]),
                 Err(InitramfsError::Corrupt(_))
             ));
         });

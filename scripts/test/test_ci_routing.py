@@ -340,6 +340,53 @@ class PlannerContractTests(unittest.TestCase):
             with self.subTest(fragment=fragment):
                 self.assertIn(fragment, action)
 
+    def test_event_base_selection_does_not_fetch_missing_history(self) -> None:
+        script = workflow_step_script("Resolve incremental base revision")
+        fake_git = """
+git() {
+    echo "$*" >> "$GIT_CALLS"
+    case "$*" in
+        "rev-parse --verify HEAD^"|"rev-parse --verify HEAD~1"|"rev-parse HEAD~1")
+            [ -n "$PARENT" ] || return 1
+            echo "$PARENT"
+            ;;
+        "rev-parse HEAD") echo "checkout-head" ;;
+        *) return 1 ;;
+    esac
+}
+"""
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "output"
+            git_calls = Path(temporary) / "git-calls"
+            for event, push_before, manual_base, parent, expected in (
+                ("pull_request", "", "", "", "pr-base"),
+                ("push", "push-before", "", "", "push-before"),
+                ("workflow_dispatch", "", "manual-base", "", "manual-base"),
+                ("push", "0" * 40, "", "first-parent", "first-parent"),
+                ("workflow_dispatch", "", "", "", ""),
+            ):
+                with self.subTest(event=event, expected=expected):
+                    output.write_text("", encoding="utf-8")
+                    git_calls.write_text("", encoding="utf-8")
+                    subprocess.run(
+                        ["bash", "-c", fake_git + script],
+                        env={
+                            **os.environ,
+                            "EVENT_NAME": event,
+                            "GITHUB_OUTPUT": str(output),
+                            "GIT_CALLS": str(git_calls),
+                            "PARENT": parent,
+                            "PR_BASE_SHA": "pr-base",
+                            "PUSH_BEFORE_SHA": push_before,
+                            "SINCE_SHA": manual_base,
+                        },
+                        check=True,
+                    )
+                    self.assertEqual(
+                        output.read_text(encoding="utf-8"), f"since_ref={expected}\n"
+                    )
+                    self.assertNotIn("fetch ", git_calls.read_text(encoding="utf-8"))
+
     def test_ci_test_discovery_rejects_a_zero_test_run(self) -> None:
         workflow = CI_WORKFLOW.read_text(encoding="utf-8")
         step = named_step_block(
@@ -513,6 +560,8 @@ class MatrixParallelismTests(unittest.TestCase):
                 needs = mapping_block(job, "needs", 4)
                 self.assertIn("- plan_ci", needs)
                 self.assertIn("- static_checks", needs)
+                condition = mapping_block(job.replace("if: >-", "if:"), "if", 4)
+                self.assertRegex(condition, r"^\s*!cancelled\(\)\s*&&")
 
         reusable_workflow = REUSABLE_CHECK_MATRIX.read_text(encoding="utf-8")
         strategy = mapping_block(reusable_workflow, "strategy", 4)

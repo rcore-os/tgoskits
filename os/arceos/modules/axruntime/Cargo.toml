@@ -37,7 +37,7 @@ smp = ["ax-hal/smp", "ax-task/smp", "wake-ipi"]
 # Enable userspace support without kernel TLS, including when `tls` is enabled.
 # User-space TLS remains available through the userspace context APIs.
 uspace = ["paging", "ax-hal/uspace"]
-lockdep = ["ax-task/lockdep", "ax-fs-ng?/lockdep"]
+lockdep = ["ax-task/lockdep"]
 vmap-task-stack = ["ipi", "paging"]
 # Request kernel TLS; `uspace` takes precedence and disables kernel TLS.
 tls = ["ax-hal/tls"]
@@ -49,6 +49,7 @@ fs = [
   "dep:ax-block",
   "ax-fs-ng/vfs",
   "dep:axfs-ng-vfs",
+  "axfs-backends/memory",
   "dep:rdif-block",
   "ax-driver/block",
   "axbacktrace/alloc",
@@ -57,8 +58,8 @@ fs = [
 starry-init = ["fs"]
 # Let Axvisor install its archive resources before committing a disk root.
 deferred-rootfs = ["fs"]
-ext4fs = ["fs", "ax-fs-ng/ext4"]
-fatfs = ["fs", "ax-fs-ng/fat"]
+ext4fs = ["fs", "dep:axfs-backends", "axfs-backends/ext4", "axfs-backends/vfs"]
+fatfs = ["fs", "dep:axfs-backends", "axfs-backends/fat"]
 input = ["paging", "dep:ax-input", "ax-driver/input"]
 net = [
   "paging",
@@ -76,6 +77,7 @@ ax-ctor-bare = {workspace = true}
 ax-gpu = {workspace = true, optional = true}
 ax-driver = {workspace = true, features = ["serial"]}
 ax-fs-ng = {workspace = true, optional = true}
+axfs-backends = {workspace = true, optional = true}
 ax-block = { workspace = true, optional = true }
 axfs-ng-vfs = {workspace = true, optional = true}
 ax-hal = {workspace = true}

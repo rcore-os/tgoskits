@@ -9,7 +9,7 @@ use axfs_ng_vfs::{
 use axpoll::{IoEvents, Pollable};
 use linux_raw_sys::general::{
     __kernel_off_t, FALLOC_FL_COLLAPSE_RANGE, FALLOC_FL_INSERT_RANGE, FALLOC_FL_KEEP_SIZE,
-    FALLOC_FL_PUNCH_HOLE, FALLOC_FL_ZERO_RANGE, O_APPEND,
+    FALLOC_FL_PUNCH_HOLE, FALLOC_FL_ZERO_RANGE,
 };
 use syscalls::Sysno;
 
@@ -144,8 +144,9 @@ pub fn sys_readv(
 ) -> StarryResult<isize> {
     debug!("sys_readv <= fd: {fd}, iovcnt: {iovcnt}");
     let f = get_file_like(fd)?;
-    f.read(&mut IoVectorBuf::new(current, iov, iovcnt)?.into_io())
-        .map(|n| n as _)
+    let destination = IoVectorBuf::new(current, iov, iovcnt)?;
+    f.validate_vectored_io(destination.byte_len())?;
+    f.read(&mut destination.into_io()).map(|n| n as _)
 }
 
 /// Write data to the file indicated by `fd`.
@@ -178,6 +179,7 @@ pub fn sys_writev(
     let source = IoVectorBuf::new_with_len_validator(current, iov, iovcnt, |len| {
         file_like.validate_write_len(len)
     })?;
+    file_like.validate_vectored_io(source.byte_len())?;
     memfd_checks_before_stream_write(&file_like, source.byte_len() as u64)?;
     if let Some(pipe) = file_like.downcast_ref::<Pipe>() {
         // Pipe writes account for committed chunks before reporting copy faults.
@@ -191,6 +193,7 @@ pub fn sys_writev(
 
 pub fn sys_lseek(fd: c_int, offset: __kernel_off_t, whence: c_int) -> StarryResult<isize> {
     debug!("sys_lseek <= {fd} {offset} {whence}");
+    let any_file = get_file_like(fd)?;
     let pos = match whence {
         0 => {
             if offset < 0 {
@@ -202,7 +205,6 @@ pub fn sys_lseek(fd: c_int, offset: __kernel_off_t, whence: c_int) -> StarryResu
         2 => SeekFrom::End(offset as _),
         _ => return Err(StarryError::InvalidInput),
     };
-    let any_file = get_file_like(fd)?;
 
     // File::from_fd transparently unwraps Memfd onto its backing File, so
     // memfd fds take this branch and get regular-file seek semantics
@@ -644,14 +646,17 @@ pub fn sys_preadv2(
     if offset < -1 {
         return Err(StarryError::InvalidInput);
     }
-    let mut io_buf = IoVectorBuf::new(current, iov, iovcnt)?.into_io();
+    let destination = IoVectorBuf::new(current, iov, iovcnt)?;
     if offset == -1 {
         // offset == -1: use current file position (like readv)
         let f = get_file_like(fd)?;
-        f.read(&mut io_buf).map(|n| n as _)
+        f.validate_vectored_io(destination.byte_len())?;
+        f.read(&mut destination.into_io()).map(|n| n as _)
     } else {
         let f = file_or_espipe(fd)?;
-        Ok(f.inner().read_at(io_buf, offset as _).map(|n| n as _)?)
+        Ok(f.inner()
+            .read_at(destination.into_io(), offset as _)
+            .map(|n| n as _)?)
     }
 }
 
@@ -677,6 +682,7 @@ pub fn sys_pwritev2(
         let source = IoVectorBuf::new_with_len_validator(current, iov, iovcnt, |len| {
             file_like.validate_write_len(len)
         })?;
+        file_like.validate_vectored_io(source.byte_len())?;
         memfd_checks_before_stream_write(&file_like, source.byte_len() as u64)?;
         let data = copy_user_iov_read_buf(source)?;
         file_like.write(&mut data.as_slice()).map(|n| n as _)
@@ -720,11 +726,14 @@ fn copy_user_iov_read_buf(source: IoVectorBuf<'_>) -> StarryResult<Vec<u8>> {
 }
 
 /// Input side of an in-kernel file transfer.
-enum SendFileSource {
+enum SendFileSource<'a> {
     Direct(Arc<dyn FileLike>),
-    /// `*mut u64` is the user offset pointer; the `u64` is the kernel file position (not written
-    /// back to userspace until a corresponding destination write succeeds).
-    Offset(Arc<File>, *mut u64, u64),
+    Offset {
+        file: Arc<File>,
+        position: &'a mut u64,
+        /// Some callers copy the position out as each chunk is written.
+        writeback: Option<*mut u64>,
+    },
 }
 
 /// Output side of an in-kernel file transfer.
@@ -762,11 +771,11 @@ fn send_offset_out(
     ))
 }
 
-impl SendFileSource {
+impl SendFileSource<'_> {
     fn has_data(&self) -> bool {
         match self {
             SendFileSource::Direct(file) => file.poll(),
-            SendFileSource::Offset(file, ..) => file.poll(),
+            SendFileSource::Offset { file, .. } => file.poll(),
         }
         .contains(IoEvents::IN)
     }
@@ -774,7 +783,9 @@ impl SendFileSource {
     fn read(&mut self, mut buf: &mut [u8]) -> StarryResult<usize> {
         match self {
             SendFileSource::Direct(file) => file.read(&mut buf),
-            SendFileSource::Offset(file, _, pos) => Ok(file.inner().read_at(&mut buf, *pos)?),
+            SendFileSource::Offset { file, position, .. } => {
+                Ok(file.inner().read_at(&mut buf, **position)?)
+            }
         }
     }
 }
@@ -806,7 +817,7 @@ impl SendFileDestination {
 
 fn do_send(
     current: &UserTaskRef,
-    mut src: SendFileSource,
+    mut src: SendFileSource<'_>,
     mut dst: SendFileDestination,
     len: usize,
     nonblock: bool,
@@ -849,9 +860,16 @@ fn do_send(
         };
         // Advance source offset by bytes actually transferred (partial dst.write
         // must not skip unread source data).
-        if let SendFileSource::Offset(_, user, pos) = &mut src {
-            *pos += bytes_written as u64;
-            user.vm_write(current, *pos)?;
+        if let SendFileSource::Offset {
+            position,
+            writeback,
+            ..
+        } = &mut src
+        {
+            **position += bytes_written as u64;
+            if let Some(user) = writeback {
+                user.vm_write(current, **position)?;
+            }
         }
         total_written += bytes_written;
         remaining -= bytes_written;
@@ -878,26 +896,46 @@ pub fn sys_sendfile(
         !offset.is_null(),
         len
     );
-    let out_file = get_file_like(out_fd)?;
-    if (out_file.open_flags() & O_APPEND) != 0 {
+    if offset.is_null() {
+        return sendfile(current, out_fd, in_fd, None, len);
+    }
+
+    let mut position = offset.vm_read(current)?;
+    let result = sendfile(current, out_fd, in_fd, Some(&mut position), len);
+    // Linux copies the position out even when the operation failed. A copy
+    // fault takes precedence over that result and leaves any data transferred.
+    offset.vm_write(current, position)?;
+    result
+}
+
+fn sendfile(
+    current: &UserTaskRef,
+    out_fd: c_int,
+    in_fd: c_int,
+    position: Option<&mut u64>,
+    len: usize,
+) -> StarryResult<isize> {
+    let input = get_file_like(in_fd)?;
+    let file = File::from_file_like(&input)?;
+    file.inner().access(FileFlags::READ)?;
+    let src = match position {
+        Some(position) if *position > u32::MAX as u64 => return Err(StarryError::InvalidInput),
+        Some(position) => SendFileSource::Offset {
+            file,
+            position,
+            writeback: None,
+        },
+        None => SendFileSource::Direct(input),
+    };
+
+    let output = get_file_like(out_fd)?;
+    output.validate_write_access()?;
+    // Pipe output follows the splice-to-pipe path, which accepts O_APPEND.
+    if !output.is::<Pipe>() && output.append() {
         return Err(StarryError::InvalidInput);
     }
 
-    let src: SendFileSource = if !offset.is_null() {
-        let pos = offset.vm_read(current)?;
-
-        if pos > u32::MAX as u64 {
-            return Err(StarryError::InvalidInput);
-        }
-
-        SendFileSource::Offset(File::from_fd(in_fd)?, offset, pos)
-    } else {
-        // 拒绝 pipe 输入：File::from_fd 对 pipe 会失败，但 get_file_like 会成功，后续 read 会返回 EPIPE。Linux sendfile 对 pipe 输入也是 EPIPE。
-        let _in_file = File::from_fd(in_fd)?;
-        SendFileSource::Direct(get_file_like(in_fd)?)
-    };
-
-    let dst: SendFileDestination = SendFileDestination::Direct(out_file);
+    let dst = SendFileDestination::Direct(output);
 
     do_send(current, src, dst, len, false).map(|n: usize| n as _)
 }
@@ -952,7 +990,7 @@ pub fn sys_copy_file_range(
         return Err(StarryError::BadFileDescriptor);
     }
 
-    let pos_in = if off_in.is_null() {
+    let mut pos_in = if off_in.is_null() {
         file_in.inner().seek(SeekFrom::Current(0))?
     } else {
         off_in.vm_read(current)?
@@ -983,7 +1021,11 @@ pub fn sys_copy_file_range(
     }
 
     let src: SendFileSource = if !off_in.is_null() {
-        SendFileSource::Offset(file_in, off_in, pos_in)
+        SendFileSource::Offset {
+            file: file_in,
+            position: &mut pos_in,
+            writeback: Some(off_in),
+        }
     } else {
         SendFileSource::Direct(file_in)
     };
@@ -1088,7 +1130,7 @@ pub fn sys_splice(
     }
 
     // 8. 读取 off_in。到这里时，如果 off_in 非空，fd_in 一定不是 pipe
-    let in_pos = if !off_in.is_null() {
+    let mut in_pos = if !off_in.is_null() {
         let pos = off_in.vm_read(current)?;
         if pos < 0 {
             return Err(StarryError::InvalidInput);
@@ -1119,8 +1161,12 @@ pub fn sys_splice(
     }
 
     // 11. 构造输入端。
-    let src = if let Some(pos) = in_pos {
-        SendFileSource::Offset(File::from_fd(fd_in)?, off_in.cast(), pos)
+    let src = if let Some(position) = in_pos.as_mut() {
+        SendFileSource::Offset {
+            file: File::from_fd(fd_in)?,
+            position,
+            writeback: Some(off_in.cast()),
+        }
     } else if let Some(file) = in_file {
         SendFileSource::Direct(file)
     } else {

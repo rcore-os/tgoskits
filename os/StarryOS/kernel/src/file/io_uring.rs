@@ -12,7 +12,7 @@ use linux_raw_sys::io_uring::{
 };
 
 use super::FileLike;
-use crate::{StarryError, StarryResult, pseudofs::DeviceMmap, sync::Mutex};
+use crate::{StarryError, StarryResult, mm::SharedMapping, sync::Mutex};
 
 const SQ_HEAD_OFFSET: usize = 0;
 const SQ_TAIL_OFFSET: usize = 4;
@@ -163,7 +163,7 @@ impl IoUringRings {
         self.cq_ring.write_u32(CQ_OVERFLOW_OFFSET, 0);
     }
 
-    fn mmap_region(self: &Arc<Self>, offset: u64) -> StarryResult<DeviceMmap> {
+    fn mmap_region(self: &Arc<Self>, offset: u64) -> StarryResult<Option<SharedMapping>> {
         let range = if offset == IORING_OFF_SQ_RING as u64 {
             self.sq_ring.phys_range()
         } else if offset == IORING_OFF_CQ_RING as u64 {
@@ -171,9 +171,14 @@ impl IoUringRings {
         } else if offset == IORING_OFF_SQES as u64 {
             self.sqes.phys_range()
         } else {
-            return Ok(DeviceMmap::None);
+            return Ok(None);
         };
-        Ok(DeviceMmap::PhysicalResolved(range, Some(self.clone())))
+        Ok(Some(SharedMapping::linear(
+            range,
+            Some(self.clone()),
+            crate::mm::OffsetMode::Resolved,
+            true,
+        )))
     }
 }
 
@@ -303,7 +308,7 @@ impl FileLike for IoUring {
         "anon_inode:[io_uring]".into()
     }
 
-    fn device_mmap(&self, offset: u64, _length: u64) -> StarryResult<DeviceMmap> {
+    fn shared_mapping(&self, offset: u64, _length: u64) -> StarryResult<Option<SharedMapping>> {
         self.rings.mmap_region(offset)
     }
 }

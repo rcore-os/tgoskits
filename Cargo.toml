@@ -56,6 +56,8 @@ members = [
     "components/ctor_bare/ctor_bare",
     "components/ctor_bare/ctor_bare_macros",
     "fs/ax-fs-ng",
+    "fs/axfs-backends",
+    "fs/axfs-backends/ramfs",
     "fs/ax-block",
     "fs/axfs-ng-vfs",
     "fs/rsext4",
@@ -85,6 +87,8 @@ members = [
     "drivers/soc/rockchip/*",
     "drivers/soc/cv181x-clock",
     "drivers/audio/intel-hda",
+    "drivers/audio/sg200x-audio",
+    "drivers/audio/virtio-snd",
     "drivers/test_crates/*",
     "drivers/tpu/*",
     "drivers/vpu/*",
@@ -147,6 +151,7 @@ ax-sched = { path = "components/axsched", version = "0.5.11" }
 # Keep local dependency requirements at major.minor precision so release-plz does not
 # propagate patch-only releases to dependent workspace crates.
 aarch64_sysreg = { version = "0.3", path = "virtualization/aarch64_sysreg" }
+alsa-pcm-uapi = { version = "0.1", path = "drivers/interface/alsa-pcm-uapi" }
 arm-scmi-rs = { version = "0.1", path = "drivers/firmware/arm-scmi-rs" }
 arm_vgic = { version = "0.6", path = "virtualization/arm_vgic" }
 ax-alloc = { version = "0.9", path = "memory/ax-alloc", default-features = false }
@@ -170,6 +175,8 @@ virtio-drivers = { version = "0.13.0", default-features = false }
 virtio-gpu = { version = "0.1", path = "drivers/gpu/virtio-gpu" }
 ax-block = { version = "0.1", path = "fs/ax-block" }
 ax-fs-ng = { version = "0.11", path = "fs/ax-fs-ng" }
+axfs-backends = { version = "0.1", path = "fs/axfs-backends" }
+axfs-ramfs = { version = "0.1", path = "fs/axfs-backends/ramfs" }
 ax-hal = { version = "0.8.4", path = "os/arceos/modules/axhal" }
 irq-framework = { version = "0.5", path = "components/irq-framework" }
 ax-input = { version = "0.7", path = "os/arceos/modules/axinput" }
@@ -232,10 +239,12 @@ riscv_vplic = { version = "0.5", path = "virtualization/riscv_vplic" }
 nvme-driver = { version = "0.8", path = "drivers/blk/nvme-driver" }
 intel-itco-watchdog = { version = "0.1", path = "drivers/watchdog/intel-itco" }
 intel-hda = { version = "0.1", path = "drivers/audio/intel-hda" }
+sg200x-audio = { version = "0.1", path = "drivers/audio/sg200x-audio" }
+virtio-snd = { version = "0.1", path = "drivers/audio/virtio-snd" }
 acpica-interpreter = { version = "0.1", path = "drivers/firmware/acpica-interpreter" }
 pcie = { version = "0.7", path = "drivers/pci/pcie" }
 rd-net = { version = "0.3", path = "drivers/net/rd-net" }
-rdif-audio = { version = "0.1", path = "drivers/interface/rdif-audio" }
+rdif-audio = { version = "0.2", path = "drivers/interface/rdif-audio" }
 rdif-base = { version = "0.9", path = "drivers/interface/rdif-base" }
 rdif-block = { version = "0.13", path = "drivers/interface/rdif-block" }
 rdif-clk = { version = "0.5", path = "drivers/interface/rdif-clk" }

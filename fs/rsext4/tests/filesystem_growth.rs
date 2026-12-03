@@ -3,14 +3,20 @@
 //! through a fresh device wrapper. Large sparse targets test preflight capacity,
 //! rather than claiming a completed full-size growth or a physical power-cut test.
 
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::{
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
 };
 
 use rsext4::{runtime::GrowthEvent, *};
+
+/// The most bytes a test accepts from `read_file`: larger than any file these
+/// tests write, so only a recorded size that a test sets on purpose reaches it.
+const MAXIMUM_READ_BYTES: usize = 1 << 20;
 
 /// File-backed sector device with host durability support.
 struct Image(
@@ -111,6 +117,19 @@ fn command(program: &str, args: &[&str]) {
             String::from_utf8_lossy(&output.stdout)
         );
     }
+}
+
+/// Clones a disk fixture without allocating its unused capacity on the host.
+fn copy_sparse_image(source: &Path, destination: &Path) {
+    command(
+        "cp",
+        &[
+            "--sparse=always",
+            "--",
+            source.to_str().unwrap(),
+            destination.to_str().unwrap(),
+        ],
+    );
 }
 
 /// Opens `path` with an independent cursor and a fresh journal-enabled wrapper,
@@ -279,7 +298,7 @@ fn growth_round_trip(block_size: &str, features: &str) {
         )
     );
     assert_eq!(
-        read_file(&mut device, &mut fs, "/keep").unwrap(),
+        read_file(&mut device, &mut fs, "/keep", MAXIMUM_READ_BYTES).unwrap(),
         b"preserve-native-growth"
     );
     mkfile(&mut device, &mut fs, "/new-space", None, None).unwrap();
@@ -322,7 +341,7 @@ fn growth_round_trip(block_size: &str, features: &str) {
     let mut device = open(&path);
     let mut fs = Ext4FileSystem::mount_growing(&mut device).unwrap();
     assert_eq!(
-        read_file(&mut device, &mut fs, "/keep").unwrap(),
+        read_file(&mut device, &mut fs, "/keep", MAXIMUM_READ_BYTES).unwrap(),
         b"preserve-native-growth"
     );
     umount(fs, &mut device).unwrap();
@@ -557,7 +576,18 @@ fn interrupted_growth_round_trip(features: &str, journal_pressure: bool) {
         remaining -= count as u64;
     }
     drop(expanded);
-    std::fs::copy(&original, &baseline).unwrap();
+    copy_sparse_image(&original, &baseline);
+    #[cfg(unix)]
+    if journal_pressure && original.metadata().unwrap().blocks() * 512 < target_bytes / 2 {
+        // Replay each cut against sparse capacity rather than copying the
+        // pressure fixture's unused tail onto the host disk each time.
+        let allocated = baseline.metadata().unwrap().blocks() * 512;
+        assert!(
+            allocated < target_bytes / 2,
+            "copying the sparse pressure fixture must retain its holes: allocated={allocated}, \
+             logical={target_bytes}"
+        );
+    }
     let (mut device, trace) = fault_device(&baseline, None);
     let filesystem = Ext4FileSystem::mount_growing(&mut device).unwrap();
     let expected_blocks = filesystem.superblock.blocks_count();
@@ -760,7 +790,7 @@ fn interrupted_growth_round_trip(features: &str, journal_pressure: bool) {
     );
     drop(operations);
     for cut in cuts {
-        std::fs::copy(&original, &attempt).unwrap();
+        copy_sparse_image(&original, &attempt);
         let (mut device, _) = fault_device(&attempt, Some(cut));
         if let Ok(filesystem) = Ext4FileSystem::mount_growing(&mut device) {
             assert!(
@@ -778,7 +808,7 @@ fn interrupted_growth_round_trip(features: &str, journal_pressure: bool) {
             "cut {cut}"
         );
         assert_eq!(
-            read_file(&mut device, &mut filesystem, "/keep").unwrap(),
+            read_file(&mut device, &mut filesystem, "/keep", MAXIMUM_READ_BYTES).unwrap(),
             b"stable-before-growth",
             "cut {cut}"
         );
@@ -787,12 +817,12 @@ fn interrupted_growth_round_trip(features: &str, journal_pressure: bool) {
     }
     // Normal mount maintenance is allowed; an already grown constructor must
     // add no writes compared with the same plain mount on an identical image.
-    std::fs::copy(&baseline, &attempt).unwrap();
+    copy_sparse_image(&baseline, &attempt);
     let (mut device, normal) = fault_device(&attempt, None);
     let filesystem = Ext4FileSystem::mount(&mut device).unwrap();
     umount(filesystem, &mut device).unwrap();
     drop(device);
-    std::fs::copy(&baseline, &attempt).unwrap();
+    copy_sparse_image(&baseline, &attempt);
     let (mut device, grown) = fault_device(&attempt, None);
     let filesystem = Ext4FileSystem::mount_growing(&mut device).unwrap();
     umount(filesystem, &mut device).unwrap();

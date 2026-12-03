@@ -49,6 +49,8 @@ host-test = [
     "axdevice/host-test",
 ]
 axtest = ["ax-std/std-compat", "dep:axtest"]
+# Selects the shorter guest workload expected by the board test.
+task-switch-latency = ["axtest"]
 sstc = ["ax-cpu/riscv-sstc"]
 tls = ["ax-std/tls", "cpu-local/tls"]
 

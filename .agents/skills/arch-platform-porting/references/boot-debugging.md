@@ -295,7 +295,7 @@ StarryOS 的 x86_64 裸机产物是位置无关可执行映像，不带 QEMU 直
 不再次 `open()`、等待 TX 排空、清 FIFO 或改变 UART 配置；stdout-path 与
 `earlycon=pl011` 必须走同一所有权判断。首次初始化失败不能被当作已接管，
 更换物理串口也不能复用前一个设备的成功状态。具体契约见
-[启动前进性设计](../../../../design/axvisor-aarch64-boot-progress.md)。
+[启动前进性设计](../../../../docs/design/axvisor-aarch64-boot-progress.md)。
 
 Axvisor 中最后可见的 `Setting up table registers...` 或部分 `MMU Entry point...`
 不证明 guest 停在 MMU 指令。虚拟 UART 可能保留尚未输出的字节，guest 却已进入
@@ -365,6 +365,8 @@ cargo xtask starry board \
 
 ## LoongArch 经验
 
+- EIOINTC 在 `EioIntcCpuInterface::claim()` 内先确认返回的锁存事件，再交给设备处理器。平台 `ActiveIrq` 不再持有 EIO 延后清除责任；设备处理期间同来源的新 pending 必须留给下一次 claim。宿主回归的 IOCSR 后端必须模拟 W1 清零，不能把 ISR 写入当成普通赋值；复用 EIO 功能旅程验证同来源再次到达、相邻 vector 保留和最终排空，再执行原始 LoongArch QEMU 检查。不要把旧实现的偶发通过或带调试选项的通过认作修复证明。
+
 - LoongArch QEMU virt 的 PCI I/O aperture 为 `0x1800_0000..0x1801_0000`，必须与 ECAM、memory aperture 一同由设备图封存并发布到 FDT／ACPI。仅支持 memory BAR 的 root 对未实现的 I/O 设备返回 open bus、忽略写；只有设备实际接管访问后才提交指令推进，不能跳过未处理的 MMIO fault。宿主物理 IRQ 使用 ACPI GSI，客户机 PCH-PIC 使用 input，两者通过 VM 资源计划中的不可变路由关联；全虚拟化设备不据固件默认 UART／PCI INTx 注册宿主物理来源。
 
 - Linux 客户机不经过 UEFI 固件、由虚拟机监控器直接装载时，仍需遵守 LoongArch Linux 的直接启动 ABI：`a0 = 1` 表示 EFI boot，`a1` 指向命令行，`a2` 指向最小 EFI system table；配置表至少提供 Linux EFI boot memory map 和设备树指针，没有初始内存文件系统时省略 initrd media 表与设备树的 `linux,initrd-*` 属性。这里的 EFI system table 是 Linux 启动参数，不表示执行了 UEFI 固件。`axvm::arch::loongarch64::boot::linux` 在客户机高端 RAM 起点 `0x8000_0000` 构造启动信息，避免与 FDT、内核和 initramfs 装载区间重叠；`a1`、`a2` 和 EFI 配置表内部指针必须使用搬移后的客户机物理地址，不能改用 UHI 的 `a0 = -2`、`a1 = fdt` 约定。
@@ -421,6 +423,13 @@ docker run --rm -v "$PWD:/workspace" -w /workspace \
 - 容器通过后，如果持续集成或开发流程依赖该映像，仍需编写与宿主无关的文档。
 - 客户机控制台失败时区分宿主串口和机器所有客户机串口。宿主串口不得进入客户机直通集合。先检查固定 LoongArch 客户机资源、生成的扁平设备树或固件表、虚拟 PCH-PIC 电平状态和 Axvisor 控制台多路复用器，再修改宿主中断路由。
 
+LoongArch CI 使用 `scripts/test/qemu_state_capture.py` 保存每十秒一次的 QMP
+运行状态、各 CPU 寄存器和中断控制器状态，失败后输出最后三份快照。
+`TGOS_QEMU_CAPTURE_REAL` 明确选择真实模拟器，`TGOS_QEMU_CAPTURE_DIR` 指定记录
+目录；通过 `AXBUILD_QEMU_SYSTEM_LOONGARCH64` 选择同名启动链接。启动器直接
+exec QEMU，旁路观察者随该 PID 退出，保留原串口、退出码、SMP 与超时。
+这些无暂停采样用于定位运行期停顿，不计入性能比较，也不作为缺陷已修复的证明。
+
 LVZ 客户机运行时，宿主 clockevent 必须能独立于客户机中断屏蔽触发退出。
 `components/axcpu/src/arch/loongarch64/entry/guest.S::PREPARE_GUEST_ENTRY` 保留宿主
 `ECFG.LIE`，并设置 `PRMD.PIE`，使 `ertn` 恢复 root mode 的中断响应；客户机自己的
@@ -449,7 +458,7 @@ timer 是否 pending、是否仍允许打断 guest，再判断该日志对应的
 LoongArch IOCSR 未建模地址不能默认转发宿主。Linux 初始化 `MISC_FUNC 0x420`
 可能设置宿主中断硬件；先核对 AxVM 的 VM 自有寄存器集合、完整指令解码、
 无副作用拒绝与最终 Fault 诊断，再继续不含直通授权的客户机运行。契约见
-[`design/axvm-loongarch-iocsr.md`](../../../../design/axvm-loongarch-iocsr.md)。
+[`docs/design/axvm-loongarch-iocsr.md`](../../../../docs/design/axvm-loongarch-iocsr.md)。
 CPU 可信 guest-entry 的退出调查可独立进行，不受该软件后备路径影响。
 
 依赖真实启动、逐处理器或异常表装配的 AxVM 私有行为测试，若 cross-test 在
@@ -493,7 +502,7 @@ AxVM 在 `wait_for_event()` 的任务上下文以保存的剩余时间武装现�
 不在 CPU 绑定、关抢占或 IRQ-off 路径调用注册与取消服务，不用轮询代替休眠。
 
 LVZ 缺目录不能直接把旧 `ESTAT/BADI` 当成本次访问返回 Rust。按
-[`design/loongarch-lvz-refill-exit.md`](../../../../design/loongarch-lvz-refill-exit.md)
+[`docs/design/loongarch-lvz-refill-exit.md`](../../../../docs/design/loongarch-lvz-refill-exit.md)
 清零两个 `TLBRELO`，保留 fault VPPN 并设置 4 KiB PS，经 `TLBFILL/ERTN`
 重试，由普通 page-invalid 异常报告真实 load/store/fetch 与 BADI。普通异常
 再归还客户机 ID、页表和宿主现场，不手工从 refill 模式跳分页 Rust。
@@ -619,7 +628,7 @@ staging、case 和工作目录执行 `prebuild.sh`。排查时区分启动、网
 该参数只选择设备，不创建资源或重新配置线路；无效或未匹配的显式选择必须拒绝，
 不能回退到其他串口。`ttyS0` 的 FDT 别名或 SPCR 解析不能替代按地址选择。
 Loongson 3A6000 的资源和独立客户机板测契约见
-[`design/axvisor-loongson-3a6000-linux.md`](../../../../design/axvisor-loongson-3a6000-linux.md)。
+[`docs/design/axvisor-loongson-3a6000-linux.md`](../../../../docs/design/axvisor-loongson-3a6000-linux.md)。
 
 ACPI 统一使用发布的 `7.0.0-pre2`。适配 `Handler` 时返回
 `RawPhysicalMapping`，直接读取表的调用方用 `PhysicalMapping::new()` 保留
@@ -645,7 +654,7 @@ HTTP 上传默认上限为 64 MiB，是服务的 `upload_limits.session_file_max
 如果 USB、显示和 SATA 被枚举为 `00:00.x`，先检查布局和配置窗口映射，再检查
 网卡驱动。客户机 Linux 板测不覆盖宿主实体网卡；Web 验收还要证明真实 IP、
 HTTP 和终端连接。设计和 Linux 7.1 对照见
-[`design/loongson-pci-config-space.md`](../../../../design/loongson-pci-config-space.md)。
+[`docs/design/loongson-pci-config-space.md`](../../../../docs/design/loongson-pci-config-space.md)。
 
 实际端点 `1f0a:6801` 使用 `ax-driver/motorcomm-yt6801`，不是 Realtek。
 YT6801 的原生 INTx 需将 `DMA_MODE.INTM` 设为电平模式；复位的脉冲模式会使
@@ -684,6 +693,19 @@ OUT2 与所需 IER 来源，不能为此调用完整 startup 或重设波特率�
 采样；紧急接管只作终结性取证，不与普通运行时并行访问。
 
 #### LoongArch EFI 目标启动与通用交接
+
+原生固件启动时，`Arch::efi_enter_kernel` 与 `kernel_entry` 保持镜像自有启动栈的
+固件身份映射，直到 `ExitBootServices` 完成；`relocate_kernel_to_vm_code` 再安装
+永久直映栈。固件函数可能用自己的栈帧进行设备传输，不能提前把该栈换成内核
+专有地址形式。安装启动根表前，按 `__cpu0_stack` 到 `__cpu0_stack_top` 保留
+完整的内核专用、不可执行的身份栈映射。最终跳转使用永久直映栈。身份映射随
+`set_boot_table` 保存的启动页表保留，次处理器启动仍会取得该表的根地址；
+当前实现没有在跳转后单独解除这段映射。
+`ax_cpu::boot::install_boot_page_table` 为上下两侧根保留独立寄存器，
+所有 `CSRWR` 交换操作都声明输入输出；不能把交换回来的旧值再次写入另一侧根。
+`inherited_handoff()` 为真时保留调用方交接的直映上下文，不能
+假定已经退出服务的继承路径仍有固件身份映射。定位这类停顿时保留同一 ELF、
+固件及设备配置；用实际目标程序完成判据验收，不通过移除显示设备或修改超时绕过。
 
 - PE 数据段的文件区间须满足 FileAlignment，并实际包含全部 RawData 字节。
 - 目标退出 Boot Services 后的虚拟地址图不能假设只有 32 项；保留 descriptor stride、version 和尾随字节，避免早期堆分配。

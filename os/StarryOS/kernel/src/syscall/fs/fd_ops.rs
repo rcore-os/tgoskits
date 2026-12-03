@@ -1,32 +1,28 @@
-use alloc::{format, string::ToString, sync::Arc, vec::Vec};
+use alloc::{format, sync::Arc};
 use core::{
     ffi::{c_char, c_int},
     mem::size_of,
-    ops::DerefMut,
+    ops::{ControlFlow, DerefMut},
 };
 
-use ax_fs_ng::vfs::{FS_CONTEXT, FileBackend, MountNamespace, OpenOptions, OpenResult};
+use ax_fs_ng::vfs::{OpenOptions, OpenResult};
 use ax_memory_addr::PAGE_SIZE_4K;
-use axfs_ng_vfs::{DirEntry, FileNode, Location, NodeType, Reference, VfsError};
+use axfs_ng_vfs::{Location, NodeType, VfsError};
 use bitflags::bitflags;
 use linux_raw_sys::general::*;
 
+use super::PosixCredPolicy;
 use crate::{
     StarryError, StarryResult,
+    device::{DeviceOpen, DeviceOpenAction, driver_at},
     file::{
-        Directory, FD_TABLE, File, FileDescriptor, FileLike, MountTableFile, NsFd, Pipe,
-        add_file_like, close_file_like, get_file_like, memfd::Memfd, with_fs,
+        Directory, FD_TABLE, File, FileDescriptor, FileLike, MountTableFile, MountTableSource,
+        NsFd, Pipe, add_file_like, close_file_like, get_file_like, memfd::Memfd, with_fs_snapshot,
     },
     mm::{VmMutPtr, VmPtr, vm_load, vm_load_path_string},
-    pseudofs::{Device, dev::tty},
+    pseudofs::{dev::tty, proc::ProcFdLink},
     sync::RawSpinRwLock,
-    task::{
-        TgidNumber, TidNumber, current_pid_view, get_user_process_data_by_number,
-        get_user_task_by_number,
-    },
 };
-
-use super::mutation_credentials;
 
 /// Convert open flags to [`OpenOptions`].
 fn flags_to_options(flags: c_int, mode: __kernel_mode_t, (uid, gid): (u32, u32)) -> OpenOptions {
@@ -84,15 +80,19 @@ fn add_to_fd(
     current: &crate::task::UserTaskRef,
     result: OpenResult,
     flags: u32,
-    mount_table_namespace: Option<Arc<MountNamespace>>,
 ) -> StarryResult<i32> {
     let mut controlling_terminal = None;
     let f: Arc<dyn FileLike> = match result {
-        OpenResult::File(mut file) => {
-            if flags & O_PATH != 0 {
-                return add_file_like(Arc::new(File::new(file, flags)), flags & O_CLOEXEC != 0);
+        OpenResult::File(file) => {
+            let namespace = file.location().user_data().get::<NsFd>();
+            if let Some(namespace) = namespace {
+                return add_file_like(namespace, flags & O_CLOEXEC != 0);
             }
-            if file.location().node_type() == NodeType::Fifo {
+            if flags & O_PATH != 0 {
+                return add_file_like(Arc::new(File::new(file, flags)?), flags & O_CLOEXEC != 0);
+            }
+            let special = file.location().entry().special_kind();
+            if special == Some(axfs_ng_vfs::SpecialNodeKind::Fifo) {
                 let reservation = crate::file::FileDescriptorReservation::new()?;
                 let pipe = Pipe::open_fifo(current, file, flags)?;
                 let fd = reservation.fd();
@@ -102,107 +102,39 @@ fn add_to_fd(
                 });
                 return Ok(fd);
             }
-            // /dev/xx handling
-            if let Ok(device) = file.location().entry().downcast::<Device>() {
-                let inner = device.inner().as_any();
-                #[cfg(feature = "uvc")]
-                if crate::pseudofs::dev::video::is_video_device(inner) {
-                    let wrapped = crate::pseudofs::dev::video::open_video_file(inner, file, flags)?;
-                    if flags & O_NONBLOCK != 0 {
-                        wrapped.set_nonblocking(true)?;
-                    }
-                    return add_file_like(wrapped, flags & O_CLOEXEC != 0);
-                }
-                if crate::pseudofs::usbfs::is_usbfs_device(inner) {
-                    let wrapped = crate::pseudofs::usbfs::open_usbfs_file(inner, file, flags)?;
-                    if flags & O_NONBLOCK != 0 {
-                        wrapped.set_nonblocking(true)?;
-                    }
-                    return add_file_like(wrapped, flags & O_CLOEXEC != 0);
-                }
-                if crate::pseudofs::dev::card0::is_card0_device(inner) {
-                    let wrapped = crate::pseudofs::dev::card0::open_card0_file(
-                        inner,
-                        file,
-                        flags,
-                    )?;
-                    if flags & O_NONBLOCK != 0 {
-                        wrapped.set_nonblocking(true)?;
-                    }
-                    return add_file_like(wrapped, flags & O_CLOEXEC != 0);
-                }
-                #[cfg(feature = "rknpu")]
-                if crate::pseudofs::dev::card1::is_card1_device(inner) {
-                    let wrapped = crate::pseudofs::dev::card1::open_card1_file(file, flags)?;
-                    if flags & O_NONBLOCK != 0 {
-                        wrapped.set_nonblocking(true)?;
-                    }
-                    return add_file_like(wrapped, flags & O_CLOEXEC != 0);
-                }
-                // `/dev/rga` is served by a per-open `RgaFile` holding this open's handle/
-                // request session; `dup`/`fork` share its Arc and it is freed at last close.
-                #[cfg(feature = "rga")]
-                if crate::pseudofs::dev::rga::is_rga_device(inner) {
-                    let wrapped = crate::pseudofs::dev::rga::open_rga_file(file, flags)?;
-                    if flags & O_NONBLOCK != 0 {
-                        wrapped.set_nonblocking(true)?;
-                    }
-                    return add_file_like(wrapped, flags & O_CLOEXEC != 0);
-                }
-                if let Some(ptmx) = inner.downcast_ref::<tty::Ptmx>() {
-                    // Opening /dev/ptmx creates a new pseudo-terminal
-                    let (master, pty_number) = ptmx.create_pty()?;
-                    // TODO: this is cursed
-                    let pts = ax_fs_ng::vfs::current_fs_context()
-                        .lock()
-                        .resolve("/dev/pts")?;
-                    let entry = DirEntry::new_file(
-                        FileNode::new(master),
-                        NodeType::CharacterDevice,
-                        Reference::new(Some(pts.entry().clone()), pty_number.to_string()),
-                    );
-                    let loc = Location::new(file.location().mountpoint().clone(), entry);
-                    file = ax_fs_ng::vfs::File::new(FileBackend::Direct(loc), file.flags());
-                } else if inner.is::<tty::CurrentTty>() {
-                    // Linux tty_open_current_tty() reports ENXIO when there is none.
-                    let term = current
-                        .as_thread()
-                        .proc_data
-                        .controlling_terminal()
-                        .ok_or(StarryError::NoSuchDeviceOrAddress)?;
-                    let target = tty::terminal_device(term.as_ref()).ok_or_else(|| {
-                        warn!("unknown controlling terminal type for /dev/tty");
-                        StarryError::BadState
-                    })?;
-                    let loc = match target {
-                        tty::TerminalDevice::Location(location) => location,
-                        tty::TerminalDevice::Path(path) => {
-                            ax_fs_ng::vfs::current_fs_context().lock().resolve(&path)?
-                        }
-                    };
-                    file = ax_fs_ng::vfs::File::new(FileBackend::Direct(loc), file.flags());
-                }
+            let mount_table = file.location().user_data().get::<MountTableSource>();
+            if let Some(source) = mount_table {
+                let opened = MountTableFile::open(current, &source, file, flags)?;
+                return install_open_file(opened, flags);
             }
-            // Pair one final device open with the last close of the shared file.
-            if let Ok(device) = file.location().entry().downcast::<Device>() {
-                device.inner().open(flags & O_EXCL != 0)?;
+            if matches!(
+                special,
+                Some(
+                    axfs_ng_vfs::SpecialNodeKind::CharacterDevice
+                        | axfs_ng_vfs::SpecialNodeKind::BlockDevice
+                )
+            ) {
+                let driver = driver_at(file.location())?;
+                let (file, driver) = match driver.open_file(current, file, flags)? {
+                    DeviceOpenAction::Direct(file) => (file, driver),
+                    DeviceOpenAction::Redirect(file) => {
+                        let redirected = driver_at(file.location())?;
+                        (file, redirected)
+                    }
+                    DeviceOpenAction::Session(file) => return install_open_file(file, flags),
+                };
+                let device = DeviceOpen::new(driver, flags & O_EXCL != 0)?;
                 if flags & O_NOCTTY == 0 && flags & O_ACCMODE != O_WRONLY {
                     controlling_terminal = Some(file.location().clone());
                 }
-            }
-            let file = Arc::new(File::new(file, flags));
-            if let Some(namespace) = mount_table_namespace {
-                MountTableFile::new(file, &namespace)
+                Arc::new(File::new_device(file, flags, device)?)
             } else {
-                file
+                Arc::new(File::new(file, flags)?)
             }
         }
-        OpenResult::Dir(dir) => Arc::new(Directory::new(dir, flags)),
+        OpenResult::Dir(dir) => Arc::new(Directory::new(dir, flags)?),
     };
-    if flags & O_NONBLOCK != 0 {
-        f.set_nonblocking(true)?;
-    }
-    let fd = add_file_like(f, flags & O_CLOEXEC != 0)?;
+    let fd = install_open_file(f, flags)?;
     // Linux reserves the descriptor before tty_open() makes the terminal the
     // caller's, so an open refused for want of one changes no session.
     if let Some(location) = controlling_terminal {
@@ -211,115 +143,60 @@ fn add_to_fd(
     Ok(fd)
 }
 
-fn mount_table_namespace(
+fn install_open_file(file: Arc<dyn FileLike>, flags: u32) -> StarryResult<i32> {
+    if flags & O_NONBLOCK != 0 {
+        file.set_nonblocking(true)?;
+    }
+    add_file_like(file, flags & O_CLOEXEC != 0)
+}
+
+enum ProcOpen {
+    Location(Location),
+    Pipe(Arc<dyn FileLike>),
+}
+
+fn proc_fd_target(
     current: &crate::task::UserTaskRef,
-    result: &OpenResult,
-) -> Option<Arc<MountNamespace>> {
-    let OpenResult::File(file) = result else {
-        return None;
+    location: &Location,
+) -> axfs_ng_vfs::VfsResult<Option<ProcOpen>> {
+    let source = location.user_data().get::<ProcFdLink>();
+    let Some(source) = source else {
+        return Ok(None);
     };
-    let path = file.location().absolute_path().ok()?.to_string();
-    let components: Vec<_> = path.trim_start_matches('/').split('/').collect();
-    let tid = match components.as_slice() {
-        ["proc", "mountinfo" | "mounts"] | ["proc", "self", "mountinfo" | "mounts"] => {
-            TidNumber::from(
-                current_pid_view()
-                    .visible_process_number(&current.as_thread().proc_data.identity())?
-                    .pid_number(),
-            )
-        }
-        ["proc", pid, "mountinfo" | "mounts"] => {
-            TidNumber::try_from(pid.parse::<u32>().ok()?).ok()?
-        }
-        ["proc", _, "task", tid, "mountinfo" | "mounts"] => {
-            TidNumber::try_from(tid.parse::<u32>().ok()?).ok()?
-        }
-        _ => return None,
+    let Some(file) = source.file_in_process(current)? else {
+        return Ok(None);
     };
-
-    let task = get_user_task_by_number(tid).ok()?;
-    let fs_context = task.as_thread().clone_scope_item(&FS_CONTEXT)?;
-    Some(fs_context.lock().mount_namespace().clone())
+    if let Some(pipe) = file.downcast_ref::<Pipe>() {
+        return Ok(Some(match pipe.named_file() {
+            Some(named) => ProcOpen::Location(named.inner().location().clone()),
+            None => ProcOpen::Pipe(file),
+        }));
+    }
+    if let Some(dir) = file.downcast_ref::<Directory>() {
+        return Ok(Some(ProcOpen::Location(dir.inner().clone())));
+    }
+    let target = file
+        .downcast_ref::<File>()
+        .map(|file| file.inner().location());
+    Ok(target
+        .filter(|location| location.node_type() == NodeType::RegularFile)
+        .map(|location| ProcOpen::Location(location.clone())))
 }
 
-fn self_fd_number(path: &str) -> Option<c_int> {
-    ["/proc/self/fd/", "/dev/fd/"]
-        .into_iter()
-        .find_map(|prefix| path.strip_prefix(prefix))?
-        .parse()
-        .ok()
-}
-
-/// Reopens anonymous pipe endpoints reached through the current process's
-/// descriptor namespace.
-///
-/// Procfs represents pipe links as `pipe:[inode]`, which is descriptive rather
-/// than a pathname that the regular VFS resolver can follow. Linux handles
-/// these entries as procfs magic links and creates a new file description for
-/// the same pipe endpoint. Keep ordinary filesystem-backed descriptors on the
-/// normal resolver path so reopening them still applies pathname permissions
-/// and filesystem open semantics.
-fn try_reopen_self_pipe(path: &str, flags: u32) -> Option<StarryResult<isize>> {
-    let fd = self_fd_number(path)?;
-    let file = match get_file_like(fd) {
-        Ok(file) => file,
-        Err(_) => return Some(Err(StarryError::NotFound)),
-    };
-    let pipe = file.downcast_ref::<Pipe>()?;
-
-    if pipe.named_file().is_some() {
-        return None;
+fn reopen_proc_pipe(file: &dyn FileLike, flags: u32) -> StarryResult<i32> {
+    let pipe = file.downcast_ref::<Pipe>().ok_or(StarryError::BadState)?;
+    if flags & O_DIRECTORY != 0 {
+        return Err(StarryError::NotADirectory);
     }
-    let requested_access = flags & O_ACCMODE;
-    let expected_access = if pipe.is_read() { O_RDONLY } else { O_WRONLY };
-    if requested_access != expected_access {
-        return Some(Err(StarryError::PermissionDenied));
+    if flags & O_PATH != 0 {
+        return Err(StarryError::OperationNotSupported);
     }
-
-    let pipe = Arc::new(pipe.reopen(flags & O_NONBLOCK != 0));
-    Some(add_file_like(pipe, flags & O_CLOEXEC != 0).map(|fd| fd as isize))
-}
-
-/// Reopens a filesystem-backed file through `/proc/self/fd/<n>`.
-///
-/// Proc fd entries are magic links to the referenced inode, not ordinary
-/// pathname symlinks. Reopening must therefore keep working after unlink or
-/// mount-tree changes make the file's former pathname unresolvable.
-fn try_reopen_self_file(
-    current: &crate::task::UserTaskRef,
-    path: &str,
-    flags: u32,
-) -> Option<StarryResult<isize>> {
-    if flags & O_NOFOLLOW != 0 {
-        return None;
+    let expected = if pipe.is_read() { O_RDONLY } else { O_WRONLY };
+    if flags & O_ACCMODE != expected {
+        return Err(StarryError::PermissionDenied);
     }
-
-    let fd = self_fd_number(path)?;
-    let file_like = match get_file_like(fd) {
-        Ok(file) => file,
-        Err(_) => return Some(Err(StarryError::NotFound)),
-    };
-    let file = file_like.downcast_ref::<File>().or_else(|| {
-        file_like
-            .downcast_ref::<Pipe>()?
-            .named_file()
-            .map(Arc::as_ref)
-    })?;
-    let location = file.inner().location();
-    if !matches!(location.node_type(), NodeType::RegularFile | NodeType::Fifo) {
-        return None;
-    }
-
-    let cred = current.as_thread().cred();
-    let mutation_cred = mutation_credentials(&cred);
-    let options = flags_to_options(flags as i32, 0, (cred.fsuid, cred.fsgid));
-    Some(
-        options
-            .open_loc_with_credentials(location.clone(), &mutation_cred)
-            .map_err(StarryError::from)
-            .and_then(|result| add_to_fd(current, result, flags, None))
-            .map(|fd| fd as isize),
-    )
+    let opened = Arc::new(pipe.reopen(flags & O_NONBLOCK != 0));
+    add_file_like(opened, flags & O_CLOEXEC != 0)
 }
 
 #[repr(C)]
@@ -374,77 +251,6 @@ fn openat2_check_extra_bytes(
         return Err(StarryError::ArgumentListTooLong);
     }
     Ok(())
-}
-
-/// Check whether `path` refers to a `/proc/<pid>/ns/<type>` entry.
-/// If so, create an [`NsFd`] and add it to the fd table instead of
-/// opening a regular file.
-///
-/// Returns `Some(fd)` on success, `Some(Err(...))` on failure, or
-/// `None` if the path does not match (fall through to regular open).
-fn try_open_nsfd(
-    current: &crate::task::UserTaskRef,
-    path: &str,
-    flags: u32,
-) -> Option<crate::StarryResult<i32>> {
-    // Must be of the form /proc/<pid>/ns/<type>
-    if !path.starts_with("/proc/") {
-        return None;
-    }
-    let rest = path.strip_prefix("/proc/")?;
-    let (pid_str, ns_type_str) = rest.split_once("/ns/")?;
-    if pid_str.is_empty() || ns_type_str.is_empty() {
-        return None;
-    }
-    // Reject paths with extra components, e.g. /proc/1/ns/uts/extra
-    if ns_type_str.contains('/') {
-        return None;
-    }
-
-    let tgid = if pid_str == "self" {
-        current_pid_view().visible_process_number(&current.as_thread().proc_data.identity())?
-    } else {
-        TgidNumber::try_from(pid_str.parse::<u32>().ok()?).ok()?
-    };
-
-    let proc_data = match get_user_process_data_by_number(tgid) {
-        Ok(p) => p,
-        Err(_) => return Some(Err(StarryError::NotFound)),
-    };
-
-    let mnt_fs_ns = if ns_type_str == "mnt" {
-        let task = match get_user_task_by_number(TidNumber::from(tgid.pid_number())) {
-            Ok(task) => task,
-            Err(_) => return Some(Err(StarryError::NotFound)),
-        };
-        let Some(fs_context) = task.as_thread().clone_scope_item(&FS_CONTEXT) else {
-            return Some(Err(StarryError::NotFound));
-        };
-        Some(fs_context.lock().mount_namespace().clone())
-    } else {
-        None
-    };
-
-    let nsproxy = proc_data.namespace_snapshot();
-
-    let nsfd: NsFd = match ns_type_str {
-        "uts" => NsFd::Uts(nsproxy.uts_ns.clone()),
-        "ipc" => NsFd::Ipc(nsproxy.ipc_ns.clone()),
-        "mnt" => NsFd::Mnt {
-            ns: nsproxy.mnt_ns.clone(),
-            fs_ns: mnt_fs_ns.unwrap(),
-        },
-        "pid" => NsFd::Pid(proc_data.identity().active_namespace()),
-        "net" => NsFd::Net(nsproxy.net_ns.clone()),
-        "user" => NsFd::User(nsproxy.user_ns.clone()),
-        "cgroup" => NsFd::Cgroup(nsproxy.cgroup_ns.clone()),
-        _ => return Some(Err(StarryError::NotFound)),
-    };
-
-    drop(nsproxy);
-
-    let fd = nsfd.add_to_fd_table(flags & O_CLOEXEC != 0);
-    Some(fd)
 }
 
 ax_tracepoint::define_event_trace!(
@@ -521,15 +327,8 @@ pub fn sys_openat(
         return Err(StarryError::InvalidInput);
     }
 
-    if let Some(result) = try_reopen_self_pipe(&path, uflags) {
-        return result;
-    }
-    if let Some(result) = try_reopen_self_file(current, &path, uflags) {
-        return result;
-    }
-
     // Absolute path: man "If pathname is absolute, then dirfd is ignored."
-    // starry with_fs() unconditionally calls Directory::from_fd(dirfd),
+    // the dirfd helper unconditionally calls Directory::from_fd(dirfd),
     // so invalid dirfd would EBADF before the abs-path shortcut applies.
     // Same pattern as resolve_at (PR #605) / sys_fchownat (PR #588).
     // Fixes bug-openat-abs-path-honors-invalid-dirfd.
@@ -541,27 +340,32 @@ pub fn sys_openat(
 
     let mode = mode & !thread.proc_data.umask();
 
-    // Intercept /proc/<pid>/ns/<type> opens: create an NsFd instead of
-    // a regular file descriptor so that setns(2) receives a valid target.
-    if let Some(result) = try_open_nsfd(current, &path, uflags) {
-        return result.map(|fd| fd as isize);
-    }
-
     let cred = thread.cred();
-    let mutation_cred = mutation_credentials(&cred);
+    let mutation_cred = PosixCredPolicy(&cred);
     let options = flags_to_options(flags, mode, (cred.fsuid, cred.fsgid));
     let should_notify_create = uflags & O_CREAT != 0
         && uflags & O_PATH == 0
-        && with_fs(dirfd, |fs| match fs.resolve_no_follow(&path) {
+        && with_fs_snapshot(dirfd, |fs| match fs.resolve_no_follow(&path) {
             Ok(_) => Ok(false),
             Err(VfsError::NotFound) => Ok(true),
             Err(err) => Err(err.into()),
         })?;
 
-    // Open first, then install the file so filesystem errors propagate unchanged.
-    let result = with_fs(dirfd, |fs| Ok(options.open_with_credentials(fs, path, &mutation_cred)?))?;
-    let mount_table_namespace = mount_table_namespace(current, &result);
-    let fd = add_to_fd(current, result, flags as _, mount_table_namespace)?;
+    let result = with_fs_snapshot(dirfd, |fs| {
+        Ok(
+            options.open_with_link_resolver(fs, &path, &mutation_cred, |location| {
+                proc_fd_target(current, location)
+            })?,
+        )
+    })?;
+    let fd = match result {
+        ControlFlow::Continue(opened) => add_to_fd(current, opened, uflags)?,
+        ControlFlow::Break(ProcOpen::Location(location)) => {
+            let opened = options.open_loc_with_credentials(location, &mutation_cred)?;
+            add_to_fd(current, opened, uflags)?
+        }
+        ControlFlow::Break(ProcOpen::Pipe(pipe)) => reopen_proc_pipe(pipe.as_ref(), uflags)?,
+    };
     if should_notify_create {
         let file = get_file_like(fd)?;
         crate::file::inotify::notify_create_path(file.path().as_ref(), false);
@@ -644,57 +448,38 @@ pub fn sys_openat2(
     let thread = curr.as_thread();
     let mode = mode & !thread.proc_data.umask();
     let cred = thread.cred();
-    let mutation_cred = mutation_credentials(&cred);
+    let mutation_cred = PosixCredPolicy(&cred);
     let mut options = flags_to_options(flags, mode, (cred.fsuid, cred.fsgid));
-    let result = with_fs(dirfd, |fs| {
+    let result = with_fs_snapshot(dirfd, |fs| {
         let path_ref = axfs_ng_vfs::path::Path::new(&path);
         let must_be_dir = path_ref.has_trailing_slash();
-        let dot_only = path_ref
-            .components()
-            .all(|component| matches!(component, axfs_ng_vfs::path::Component::CurDir));
-
-        // A path made only of `.` components names the already-open dirfd.
-        // Resolving it directly avoids manufacturing a lookup through the
-        // dirfd's parent, which may be intentionally inaccessible. Preserve
-        // O_CREAT|O_EXCL's EEXIST precedence for this existing final entry.
-        if dot_only {
-            if uflags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL) {
-                return Err(StarryError::AlreadyExists);
-            }
-            let (location, _) = fs.resolve_with_search_checked(axfs_ng_vfs::path::Path::new(&path), |directory| {
+        let (parent, name) = fs
+            .resolve_parent_beneath_no_symlinks_checked(path.as_ref(), |directory| {
                 fs.check_search_path(directory, fs.permission_boundary(), &mutation_cred)
             })?;
-            options.no_follow(true);
-            return Ok(options.open_loc_with_credentials(location, &mutation_cred)?);
-        }
-        let (parent, name) = fs.resolve_parent_beneath_no_symlinks_checked(
-            path.as_ref(),
-            |directory| fs.check_search_path(directory, fs.permission_boundary(), &mutation_cred),
-        )?;
+        options.no_follow(true);
         match parent.lookup_no_follow(name.as_ref()) {
-            Ok(location) if location.node_type() == NodeType::Symlink => {
-                return Err(StarryError::FilesystemLoop);
-            }
             Ok(location) => {
-                if must_be_dir && !location.is_dir() {
-                    return Err(StarryError::NotADirectory);
+                if uflags & (O_CREAT | O_EXCL | O_PATH) == (O_CREAT | O_EXCL) {
+                    return Err(StarryError::AlreadyExists);
                 }
-            }
-            Err(VfsError::NotFound) => {
-                // A trailing slash requires a directory and must not create a
-                // regular file while preparing the final lookup.
+                if location.node_type() == NodeType::Symlink
+                    && (must_be_dir || uflags & (O_PATH | O_NOFOLLOW) != (O_PATH | O_NOFOLLOW))
+                {
+                    return Err(StarryError::FilesystemLoop);
+                }
                 if must_be_dir {
-                    options.create(false).create_new(false);
+                    location.check_is_dir()?;
                 }
+                return Ok(options.open_loc_with_credentials(location, &mutation_cred)?);
             }
+            Err(VfsError::NotFound) if !must_be_dir => {}
             Err(error) => return Err(error.into()),
         }
         let fs = fs.with_current_dir(parent)?;
-        options.no_follow(true);
         Ok(options.open_with_credentials(&fs, name.as_ref(), &mutation_cred)?)
     })?;
-    let mount_table_namespace = mount_table_namespace(current, &result);
-    add_to_fd(current, result, flags as u32, mount_table_namespace).map(|fd| fd as isize)
+    add_to_fd(current, result, flags as u32).map(|fd| fd as isize)
 }
 
 /// Open a file by `filename` and insert it into the file descriptor table.

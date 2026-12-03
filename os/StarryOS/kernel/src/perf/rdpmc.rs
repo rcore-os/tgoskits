@@ -132,7 +132,7 @@ impl RdpmcMapping {
         initial: RdpmcSnapshot,
     ) -> crate::StarryResult<Arc<PerfRdpmcPage>> {
         // Mapping more than the allocated metadata page would expose unrelated
-        // adjacent physical memory through `DeviceMmap::Physical`.
+        // adjacent physical memory through a shared linear mapping.
         if len != PAGE_SIZE_4K {
             return Err(crate::StarryError::InvalidInput);
         }

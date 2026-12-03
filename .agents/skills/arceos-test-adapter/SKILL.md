@@ -37,7 +37,7 @@ Starry/板卡边界和目录契约见 [`starry-test-suit`](../starry-test-suit/S
 - CPU suite：`cpu/normal/suite.toml`显式登记批次顺序、架构、std/freestanding入口、成员及旧case别名；实现唯一位于`cpu/src`库，`normal/build.rs`生成顺序调用并强制unit返回，成员失败中止当前启动，全部正常返回才输出带batch/selection的整批标记。普通配置单step；预期boot-trap独立启动并保持专用判定。host通过package.metadata.axbuild.qemu_suite显式选择通用声明执行器，生成器通过测试侧构建依赖读取同一清单；AX_CPU_TEST_BATCH/AX_CPU_TEST_CASE进入构建身份；list/plan/run同源。normal/main.rs为唯一main，std/freestanding两个Cargo声明通过bin.path引用它；CPU清单仅登记QEMU。板端成员统一登记在对应board目录的suite.toml，不另建包装包。增改删规则见`cpu/README.md`；Rust套件规则见`rust/README.md`。
 - 声明式板测：`board-orangepi-5-plus/suite.toml`顶部run_order决定启动顺序，batches登记成员/入口/所需features及unit/result契约。kernel复用Rust runner，CPU成员unit正常返回后才转Ok；IPI保留原Result及RunnerTaskState恢复。pmu-user复用CPU freestanding入口。宿主与目标读取同一板测声明；目标绑定通过arceos-test-build构建依赖生成，不包含axbuild私有源码，AX_BOARD_TEST_SUITE/BATCH/CASES进入构建身份；同批成员选择合并为一次启动，未选成员不会因feature并集被执行。默认kernel、pmu-user两启动，boot已删除。普通板配置只等待整批最终标记，失败必须传到最外层。清单存在时不再目录扫描该板，其他板保持原发现方式。
 - C suite：`c/suite.toml`以run_order和batches嵌套成员唯一登记，general默认七项一次启动，all仅兼容别名；实现位于c/src。宿主生成全量声明头（test.h包含，所有实现核对原型）及选中调用表头（main专用），不增Cargo包/build.rs，不按文件自动发现函数。list/plan/run共用选择，整批features并集不增加未选函数调用；最终C_BATCH_OK匹配当前批次/选择，失败中止并向外传播。公共cbuild只认识通用编译输入，真实预处理签名复用对象，当前对象集合重建归档，递归脚本/库及双符号完整性控制复用，target/架构锁和原子发布保护并发。不能把预处理说成零编译器调用；新增优先复用批次，改公共构建器补普通C应用验证，详见c/README.md。
-- Drivers suite：`drivers/suite.toml`用run_order和batches嵌套成员统一登记，一个freestanding包/薄入口，当前x86-q35顺序执行ACPICA→HDA一次启动。宿主使用显式package.metadata.axbuild.qemu_suite和通用声明执行器，build.rs通过arceos-test-build正常依赖生成目标调用；AX_DRIVERS_BATCH/CASES进入构建身份；所需features并集不增加未选函数。list/plan/run同源，两个旧单项名称继续作为成员选择，不保留独立包装包。全部成员正常返回才输出DRIVERS_BATCH_OK；HDA或整批必须保留4096帧宿主PCM核验，ACPICA单项不要求音频，不能用最后内核标记覆盖宿主波形错误。增改删及错误注入验收见drivers/README.md。
+- Drivers suite：`drivers/suite.toml`用run_order和batches嵌套成员统一登记，一个freestanding包/薄入口，x86-q35 顺序执行 ACPICA 与使用 WAV 的 Intel HDA 播放。HDA 双工采集使用支持输入的 `none` 后端单独启动。VirtIO-Sound 四条流共用 TX/RX 队列，x86_64 与 aarch64 分别使用目标对应的 QEMU 批次。宿主使用显式package.metadata.axbuild.qemu_suite和通用声明执行器，build.rs通过arceos-test-build正常依赖生成目标调用；AX_DRIVERS_BATCH/CASES进入构建身份；所选成员所需 features 取并集，未选成员不生成调用或编入目标。list/plan/run同源，两个旧单项名称继续作为成员选择，不保留独立包装包。全部成员正常返回才输出DRIVERS_BATCH_OK；含 Intel HDA 播放的选择必须保留 4096 帧宿主 PCM 核验。ACPICA 单项无需校验音频。最后的内核标记不能覆盖宿主波形错误。增改删及错误注入验收见drivers/README.md。
 - generic suite：按共享发现器提供 build wrapper、package manifest 和 runtime config，不假设存在 `src/main.rs`。
 - board case：使用 `board-*.toml` 与目标 build 配置；普通项目通过 `cargo xtask arceos test board`，Cargo axtest 目标通过 `cargo xtask ktest board`，不混入 QEMU 批次。
 - 使用 `edition.workspace = true`；当前发现器不使用 `.axconfig.toml` 或 `.qemu.toml` 作为主要契约。
@@ -96,8 +96,4 @@ ArceOS Rust/generic 音频用例可在 QEMU 配置中声明 `[host_pcm_waveform]
 QEMU 被 marker 停止时 WAV data 长度可能仍为零占位，校验器检查已写入文件的实际样本，而不将未完成的 header 当作零音频成功。
 这只能证明 QEMU 输出，不证明物理可听声音。
 
-Intel HDA 的 `poll_stream_position()` 在轮询间隔达到 80 ms 时拒绝继续跟踪 DMA 环。
-该 QEMU 作业使用 `ubuntu-base` 独立虚拟机及标准容器，避免共享宿主的长停顿侵入客体
-轮询契约，并输出实际 QEMU 版本。宿主暂停后的 `Device` 是有效失败，不能提高门限或
-放宽波形断言。本地 QEMU 11.1.1 的 x86 启动链在 `icount` 下触发了
-`Bad icount read`，不为此用例启用该选项。
+Intel HDA 用 PCI INTx 发布流事件，任务端只在收到事件后确认 DMA 进度。DMA 环形位置的采样不足以唯一确定帧数时报告 `Xrun`。该作业使用 `ubuntu-base` 独立虚拟机及标准容器并输出 QEMU 版本，减少共享宿主长停顿影响。运行时使用 `intel-hda,msi=off` 强制 INTx。QEMU 的 WAV 后端只有输出，所以采集回归使用独立的 `none` 后端，并用 DMA 写入后的数字静音验证读回长度和边界。

@@ -4,11 +4,13 @@ alarm02
 alarm05
 alarm06
 bpf_map01
+capget02
 capset02
 chmod01
 chown05
 clock_gettime01
 clock_nanosleep04
+clock_settime01
 clone01
 clone02
 clone03
@@ -53,6 +55,8 @@ flock06
 flock07
 fork01
 fstat02
+fsync01
+fsync03
 ftruncate03
 futex_wait01
 futex_wait02
@@ -89,6 +93,9 @@ mmap06
 mount01
 mount05
 mprotect02
+mq_notify01
+mq_timedsend01
+mq_unlink01
 msgget01
 msgrcv07
 msgsnd02
@@ -97,6 +104,7 @@ open06
 open07
 open11
 openat01
+openat203
 pidfd_getfd02
 pipe2_02
 pipe2_04
@@ -130,6 +138,8 @@ rename07
 rmdir01
 rmdir02
 rt_sigprocmask01
+rt_sigqueueinfo02
+rt_sigtimedwait01
 rt_tgsigqueueinfo01
 sched_get_priority_max01
 sched_get_priority_max02
@@ -139,6 +149,7 @@ sched_getaffinity01
 sendmmsg01
 setresuid01
 setreuid01
+setrlimit02
 setuid01
 shmat01
 sigaltstack01

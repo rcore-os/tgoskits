@@ -193,7 +193,8 @@ impl PcieEnumterator {
         let dma_coherent = g.dma_coherent();
         let iommu_map = g.iommu_map().cloned();
 
-        for ep in enumerate_by_controller_with_info(&mut g, None) {
+        let claimed = self.probed.clone();
+        for ep in enumerate_by_controller_skipping(&mut g, None, |addr| claimed.contains(&addr)) {
             debug!("PCIe endpiont: {}", ep.endpoint);
             match self.probe_one(
                 ep,
@@ -316,6 +317,12 @@ impl PcieEnumterator {
                 Ok(_) => {
                     self.probed.insert(address);
                     return Ok(());
+                }
+                Err(e) if endpoint.0.is_none() => {
+                    // The driver took ownership before failing. It may have
+                    // quarantined resources, so no later probe may reuse it.
+                    self.probed.insert(address);
+                    return Err(ProbeError::from(e));
                 }
                 Err(e) => match e {
                     OnProbeError::NotMatch => continue,

@@ -14,6 +14,13 @@ pub enum NodeType {
     Socket          = 0o14,
 }
 
+impl NodeType {
+    /// Returns whether opening this inode requires a device driver.
+    pub const fn is_device(self) -> bool {
+        matches!(self, Self::CharacterDevice | Self::BlockDevice)
+    }
+}
+
 impl From<u8> for NodeType {
     fn from(value: u8) -> Self {
         match value {
@@ -103,50 +110,6 @@ pub struct Metadata {
     pub ctime: Duration,
 }
 
-/// Credentials used by filesystem access and mutation authorization.
-///
-/// The VFS does not own a task or a credential namespace, so callers must
-/// provide a snapshot for each mutation.  The snapshot deliberately contains
-/// only the identity and capabilities needed by DAC and sticky-directory
-/// checks; filesystem implementations must not infer these values from the
-/// host or a global default.
-#[derive(Clone, Copy, Debug)]
-pub struct MutationCredentials<'a> {
-    /// Filesystem user ID used for DAC and ownership checks.
-    pub fsuid: u32,
-    /// Filesystem group ID used for DAC checks.
-    pub fsgid: u32,
-    /// Supplementary groups used for DAC group selection.
-    pub supplementary_gids: &'a [u32],
-    /// Whether the caller has `CAP_DAC_OVERRIDE`.
-    pub cap_dac_override: bool,
-    /// Whether the caller has `CAP_DAC_READ_SEARCH`.
-    pub cap_dac_read_search: bool,
-    /// Whether the caller has `CAP_FOWNER`.
-    pub cap_fowner: bool,
-}
-
-impl MutationCredentials<'static> {
-    /// Credentials for trusted filesystem initialization paths.
-    pub const fn root() -> Self {
-        Self {
-            fsuid: 0,
-            fsgid: 0,
-            supplementary_gids: &[],
-            cap_dac_override: true,
-            cap_dac_read_search: true,
-            cap_fowner: true,
-        }
-    }
-}
-
-impl MutationCredentials<'_> {
-    /// Returns whether the credential is a member of `gid`.
-    pub fn in_group(&self, gid: u32) -> bool {
-        self.fsgid == gid || self.supplementary_gids.contains(&gid)
-    }
-}
-
 /// Filesystem node metadata update.
 #[derive(Default, Clone, Debug)]
 pub struct MetadataUpdate {
@@ -154,9 +117,6 @@ pub struct MetadataUpdate {
     pub mode: Option<NodePermission>,
     /// The owner (uid, gid)
     pub owner: Option<(u32, u32)>,
-    /// Device ID (for char/block device nodes created via mknod)
-    pub rdev: Option<DeviceId>,
-
     /// Time of last access
     pub atime: Option<Duration>,
     /// Time of last modification
@@ -164,7 +124,7 @@ pub struct MetadataUpdate {
 }
 
 /// Device Id
-#[derive(Default, Clone, PartialEq, Eq, Copy)]
+#[derive(Default, Clone, PartialEq, Eq, PartialOrd, Ord, Copy)]
 pub struct DeviceId(pub u64);
 
 impl DeviceId {

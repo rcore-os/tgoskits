@@ -20,6 +20,7 @@ sys.path.insert(0, str(MODULE_PATH.parent))
 
 from ci_impact import analyze_changed_paths
 from ci_suite import SUITE_ROOTS
+from check_ci_routing import mapping_block, named_step_block
 IMPACT_SPEC = importlib.util.spec_from_file_location(
     "ci_impact", MODULE_PATH.with_name("ci_impact.py")
 )
@@ -658,42 +659,64 @@ command = "cargo xtask clippy --all"
         )
 
     def test_incremental_pr_uses_std_since_but_full_pr_does_not(self) -> None:
-        incremental = ci_plan.PlanContext(
-            repository="rcore-os/tgoskits",
-            repository_owner="rcore-os",
-            event_name="pull_request",
-            head_repository="rcore-os/tgoskits",
+        incremental = ci_plan.replace(
+            self.upstream,
             impact=ci_plan.CiImpact(
                 full=False,
                 reason="fixture",
                 changed_paths=("components/shared/src/lib.rs",),
             ),
         )
-        full = ci_plan.PlanContext(
-            repository="rcore-os/tgoskits",
-            repository_owner="rcore-os",
-            event_name="pull_request",
-            head_repository="rcore-os/tgoskits",
-            impact=ci_plan.CiImpact.full_selection("fixture"),
+        whitelist = analyze_changed_paths(
+            ci_plan.WORKSPACE_ROOT, [Path("scripts/test/std_crates.csv")], {}
         )
+        self.assertTrue(whitelist.full)
 
-        incremental_rows = self.assert_unique_ids(
-            main_test_rows(ci_plan.build_main_plan(incremental))
-        )
-        full_rows = self.assert_unique_ids(
-            main_test_rows(ci_plan.build_main_plan(full))
-        )
+        for context, uses_since in (
+            (incremental, True),
+            (ci_plan.replace(incremental, impact=whitelist), False),
+            (ci_plan.replace(incremental, event_name="push"), False),
+            (ci_plan.replace(incremental, event_name="workflow_dispatch"), False),
+        ):
+            with self.subTest(event=context.event_name, uses_since=uses_since):
+                plan = ci_plan.build_main_plan(context)
+                rows = self.assert_unique_ids(plan["workspace_matrix"]["include"])
+                std = rows["test-with-std"]["command"]
+                self.assertEqual(
+                    "$SINCE_REF" in shlex.split(std, comments=True), uses_since
+                )
 
-        incremental_std = [
-            row for row in incremental_rows.values() if '--since "$SINCE_REF"' in row["command"]
-        ]
-        full_std = [
-            row
-            for row in full_rows.values()
-            if row["id"] == "test-with-std" and "--since" in row["command"]
-        ]
-        self.assertTrue(incremental_std)
-        self.assertFalse(full_std)
+    def test_workspace_checks_share_the_planner_checkout_depth_and_artifact(self) -> None:
+        workflow = (ci_plan.WORKSPACE_ROOT / ".github/workflows/ci.yml").read_text(
+            encoding="utf-8"
+        )
+        depth = re.search(
+            r"(?m)^  CI_INCREMENTAL_FETCH_DEPTH: '([1-9][0-9]*)'$",
+            mapping_block(workflow, "env", 0),
+        )
+        self.assertIsNotNone(depth)
+        checkout = named_step_block(mapping_block(workflow, "plan_ci", 2), "Checkout code")
+        self.assertIn("fetch-depth: ${{ env.CI_INCREMENTAL_FETCH_DEPTH }}", checkout)
+
+        with patch.dict(os.environ):
+            os.environ.pop("CI_INCREMENTAL_FETCH_DEPTH", None)
+            default = ci_plan.build_main_plan(self.upstream)
+            os.environ["CI_INCREMENTAL_FETCH_DEPTH"] = "37"
+            configured = ci_plan.build_main_plan(self.upstream)
+
+        for plan, expected_depth in ((default, depth[1]), (configured, "37")):
+            rows = self.assert_unique_ids(plan["workspace_matrix"]["include"])
+            producers = [
+                row["xtask_bin_artifact_name"]
+                for row in plan["static_matrix"]["include"]
+                if row["upload_xtask_bin_artifact"]
+            ]
+            for check_id in ("run-clippy", "test-with-std"):
+                row = rows[check_id]
+                with self.subTest(check=check_id, depth=expected_depth):
+                    self.assertEqual(row["fetch_depth"], expected_depth)
+                    self.assertTrue(row["download_xtask_bin_artifact"])
+                    self.assertEqual(producers, [row["xtask_bin_artifact_name"]])
 
     def test_app_only_impact_does_not_select_runtime_checks(self) -> None:
         context = ci_plan.PlanContext(
@@ -1239,10 +1262,9 @@ command = "true"
         root = MODULE_PATH.parents[2] / "test-suit/axvisor/qemu/x86_64"
         marker = "AXVISOR_X86_OVMF_ACPI_PASSED"
         for backend in ("vmx", "svm"):
-            config_path = root / backend / "functional" / ("qemu-x86_64-vmx.toml" if backend == "vmx" else "qemu-x86_64.toml")
+            config_path = root / backend / "functional" / "ovmf-acpi" / ("qemu-x86_64-vmx.toml" if backend == "vmx" else "qemu-x86_64.toml")
             config = tomllib.loads(config_path.read_text())
-            steps = [step for relative in config["axbuild"]["checks"]
-                     for step in tomllib.loads((config_path.parent / relative).read_text())["shell_check_steps"]]
+            steps = config["shell_check_steps"]
             patterns = [pattern for step in steps for pattern in step.get("success_regex", [])]
             self.assertTrue(patterns)
             for output in (f"error: {marker} was not observed\n", f"{marker} failed\n"):
@@ -1266,10 +1288,6 @@ command = "true"
                 self.assertEqual(
                     config["board_type"], "OrangePi-5-Plus-Robot-UART6"
                 )
-                if "axbuild" in config:
-                    config["shell_check_steps"] = [step
-                        for relative in config["axbuild"]["checks"]
-                        for step in tomllib.loads((path.parent / relative).read_text()).get("shell_check_steps", [])]
                 step = config["shell_check_steps"][-1]
                 for pattern in step["success_regex"] + step["fail_regex"]:
                     self.assertIsNone(re.search(pattern, step["shell_cmd"]))

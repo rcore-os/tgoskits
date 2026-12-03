@@ -21,7 +21,7 @@ use super::super::{AddrSpace, HugePageAdvice, MappingPermissions};
 use super::{
     super::{
         AddressSpaceId,
-        lifecycle::{RmapMmLookupError, pin_mm_for_rmap},
+        lifecycle::{MmPin, RmapMmLookupError, pin_mm_for_rmap},
         objects::{FrameLease, PageId, PageObject},
         vma::{
             AnonymousSource, FileSource, MappingId, MappingSource, PageOffset, PageSizePolicy,
@@ -245,6 +245,7 @@ impl CowBackend {
     fn prepare_read_cache_page(
         &self,
         space_id: AddressSpaceId,
+        mm_pin: Option<&MmPin>,
         vaddr: VirtAddr,
         leaf_size: usize,
         access: MappingFlags,
@@ -267,10 +268,17 @@ impl CowBackend {
         if !offset.is_multiple_of(PAGE_SIZE_4K as u64) || end.is_some_and(|end| limit > end) {
             return Ok(None);
         }
-        let _mm_pin = match pin_mm_for_rmap(space_id) {
-            Ok(pin) => pin,
-            Err(RmapMmLookupError::Gone) => return Ok(None),
-            Err(RmapMmLookupError::Busy) => return Err(StarryError::ResourceBusy),
+        let _mm_pin = match mm_pin {
+            Some(pin) => match pin.check_for_rmap(space_id) {
+                Ok(()) => None,
+                Err(RmapMmLookupError::Gone) => return Ok(None),
+                Err(RmapMmLookupError::Busy) => return Err(StarryError::ResourceBusy),
+            },
+            None => match pin_mm_for_rmap(space_id) {
+                Ok(pin) => Some(pin),
+                Err(RmapMmLookupError::Gone) => return Ok(None),
+                Err(RmapMmLookupError::Busy) => return Err(StarryError::ResourceBusy),
+            },
         };
         let number =
             u32::try_from(offset / PAGE_SIZE_4K as u64).map_err(|_| StarryError::InvalidInput)?;
@@ -283,9 +291,7 @@ impl CowBackend {
             owner.get_or_insert_with(|| domain.clone()).clone()
         };
         let epoch = cache.mapping_epoch();
-        let pin = {
-            cache.pin_read_page(number)?
-        };
+        let pin = { cache.pin_read_page(number)? };
         let Some(pin) = pin else {
             return Ok(None);
         };
@@ -632,9 +638,7 @@ impl CowBackend {
         if size < PAGE_SIZE_4K || !size.is_power_of_two() {
             return Err(StarryError::InvalidInput);
         }
-        let frame = {
-            alloc_frame(zeroed, size)?
-        };
+        let frame = { alloc_frame(zeroed, size)? };
         // SAFETY: alloc_frame returned this unique allocation with the same
         // size, and the lease takes over its only release duty.
         self.index_new_frame(unsafe { FrameLease::owned(frame, size) }, resident_kind)
@@ -712,9 +716,7 @@ impl CowBackend {
         if leaf_size < PAGE_SIZE_4K || !leaf_size.is_power_of_two() {
             return Err(StarryError::InvalidInput);
         }
-        let frame = {
-            alloc_frame(false, leaf_size)?
-        };
+        let frame = { alloc_frame(false, leaf_size)? };
         // SAFETY: this unique allocation is not indexed or mapped. The lease
         // releases it on every error before an initialized PageObject exists.
         let lease = unsafe { FrameLease::owned(frame, leaf_size) };
@@ -812,7 +814,7 @@ impl CowBackend {
         // Keep bulk copying for unregistered exec preparation, direct files,
         // and unaligned ELF segments. Only a registered MM can be reached by
         // the shared cache endpoint when backing mappings are invalidated.
-        let cache_read_run = if !self.shared
+        let cache_read_pin = if !self.shared
             && self.page_size == PAGE_SIZE_4K
             && !access_flags.contains(MappingFlags::WRITE)
             && self.file.as_ref().is_some_and(|(file, base, start, _)| {
@@ -823,21 +825,26 @@ impl CowBackend {
                         .is_some_and(|offset| offset.is_multiple_of(PAGE_SIZE_4K as u64))
             }) {
             match pin_mm_for_rmap(space_id) {
-                Ok(_) => true,
-                Err(RmapMmLookupError::Gone) => false,
+                Ok(pin) => Some(pin),
+                Err(RmapMmLookupError::Gone) => None,
                 Err(RmapMmLookupError::Busy) => return Err(StarryError::ResourceBusy),
             }
         } else {
-            false
+            None
         };
-        if cache_read_run {
+        if let Some(cache_read_pin) = cache_read_pin {
             let mut mapped = Vec::new();
             mapped
                 .try_reserve(run.len())
                 .map_err(|_| StarryError::NoMemory)?;
             for &addr in run {
-                let prepared =
-                    self.prepare_read_cache_page(space_id, addr, self.page_size, access_flags);
+                let prepared = self.prepare_read_cache_page(
+                    space_id,
+                    Some(&cache_read_pin),
+                    addr,
+                    self.page_size,
+                    access_flags,
+                );
                 let page = match prepared {
                     Ok(Some(page)) => {
                         let pte_flags = self.pte_flags_for_fault_in(flags, access_flags, &page);
@@ -1446,6 +1453,7 @@ impl MappingExecution for CowBackend {
     fn prepare_fault(
         &self,
         space_id: AddressSpaceId,
+        mm_pin: Option<&MmPin>,
         request: PopulateRequest,
         flags: MappingFlags,
         access_flags: MappingFlags,
@@ -1506,6 +1514,7 @@ impl MappingExecution for CowBackend {
                 } else {
                     let page = match self.prepare_read_cache_page(
                         space_id,
+                        mm_pin,
                         range.start,
                         preferred_leaf_size,
                         access_flags,
@@ -1767,8 +1776,9 @@ impl MappingOperation {
         file_start: u64,
         file_end: Option<u64>,
         shared: bool,
-    ) -> Self {
-        Self::from_cow(CowBackend {
+    ) -> StarryResult<Self> {
+        let mount_use = file.location().mountpoint().acquire_use()?;
+        Ok(Self::from_cow(CowBackend {
             start: start.align_down_4k(),
             page_size: size,
             mapping_id: allocate_mapping_id(),
@@ -1778,6 +1788,7 @@ impl MappingOperation {
             name: None,
             shared,
         })
+        .with_mount_use(mount_use))
     }
 
     pub fn new_alloc(start: VirtAddr, size: usize, name: &str) -> Self {
@@ -3548,13 +3559,15 @@ mod tests {
         use super::super::super::{AddrSpace, HugePageAdvice, lifecycle::MmHandle};
         use crate::sync::Mutex;
 
-        let (filesystem, memory_fs) = crate::pseudofs::MemoryFs::new_with_handle();
-        let entry = memory_fs.create_anonymous_file(
-            "private-cache-owners",
-            NodePermission::from_bits_truncate(0o600),
-            0,
-            0,
-        );
+        let (filesystem, memory_fs) = axfs_backends::memory::tmpfs_with_handle();
+        let entry = memory_fs
+            .create_anonymous_file(
+                "private-cache-owners",
+                NodePermission::from_bits_truncate(0o600),
+                0,
+                0,
+            )
+            .unwrap();
         let cache =
             CachedFile::get_or_create(Location::new(Mountpoint::new_root(&filesystem), entry))
                 .unwrap();
@@ -3574,7 +3587,8 @@ mod tests {
             0,
             None,
             false,
-        );
+        )
+        .unwrap();
         parent
             .lock()
             .map(start, size, flags, false, operation.clone())
@@ -3584,14 +3598,14 @@ mod tests {
         };
         let space_id = parent.lock().id;
         let cancelled = backend
-            .prepare_read_cache_page(space_id, start, PAGE_SIZE_4K, MappingFlags::READ)
+            .prepare_read_cache_page(space_id, None, start, PAGE_SIZE_4K, MappingFlags::READ)
             .unwrap()
             .unwrap();
         backend.cancel_page_publication(&cancelled).unwrap();
         // A canceled fault still owns its prepared page until cleanup returns.
         // A racing retry must reuse that exact cache-backed identity.
         let retry = backend
-            .prepare_read_cache_page(space_id, start, PAGE_SIZE_4K, MappingFlags::READ)
+            .prepare_read_cache_page(space_id, None, start, PAGE_SIZE_4K, MappingFlags::READ)
             .unwrap()
             .unwrap();
         assert!(Arc::ptr_eq(&cancelled, &retry));
@@ -3705,19 +3719,161 @@ mod tests {
 
     #[cfg(axtest)]
     #[axtest::axtest]
+    fn private_cache_read_fault_uses_caller_mm_pin_without_registry_lookup() {
+        use alloc::sync::Arc;
+
+        use ax_fs_ng::{file::CachedFile, vfs::FileBackend};
+        use ax_memory_addr::{PAGE_SIZE_4K, VirtAddr, VirtAddrRange};
+        use ax_runtime::hal::{paging::MappingFlags, trap::PageFaultFlags};
+        use axfs_ng_vfs::{Location, Mountpoint, NodePermission};
+
+        use super::super::super::{
+            AddrSpace, FaultResult,
+            lifecycle::{MmHandle, PopulateAccess, rmap_mm_registry_lookup_count_for_test},
+        };
+        use crate::sync::Mutex;
+
+        let (filesystem, memory_fs) = axfs_backends::memory::tmpfs_with_handle();
+        let entry = memory_fs
+            .create_anonymous_file(
+                "private-cache-pin-reuse",
+                NodePermission::from_bits_truncate(0o600),
+                0,
+                0,
+            )
+            .unwrap();
+        let cache =
+            CachedFile::get_or_create(Location::new(Mountpoint::new_root(&filesystem), entry))
+                .unwrap();
+        let contents = alloc::vec![0x5a; PAGE_SIZE_4K * 6];
+        cache.write_at(contents.as_slice(), 0).unwrap();
+
+        let start = VirtAddr::from_usize(0x4b00_0000);
+        let size = PAGE_SIZE_4K * 6;
+        let flags = MappingFlags::READ | MappingFlags::USER;
+        let aspace = Arc::new(Mutex::new(AddrSpace::new_empty(start, size).unwrap()));
+        let owner = MmHandle::from_arc(aspace.clone()).unwrap();
+        let operation = super::MappingOperation::new_cow(
+            start,
+            PAGE_SIZE_4K,
+            FileBackend::Cached(cache.clone()),
+            0,
+            None,
+            false,
+        )
+        .unwrap();
+        aspace.lock().map(start, size, flags, false, operation.clone()).unwrap();
+
+        let pin = owner.pin().unwrap();
+        let before = rmap_mm_registry_lookup_count_for_test();
+        assert_eq!(
+            pin.handle_page_fault_result(start, PageFaultFlags::READ),
+            FaultResult::Handled
+        );
+        assert_eq!(
+            pin.handle_page_fault_result(start + PAGE_SIZE_4K, PageFaultFlags::READ),
+            FaultResult::Handled
+        );
+        pin.populate_advised_range(
+            VirtAddrRange::from_start_size(start + PAGE_SIZE_4K * 2, PAGE_SIZE_4K),
+            PopulateAccess::Read,
+            || false,
+        )
+        .unwrap();
+        assert_eq!(
+            rmap_mm_registry_lookup_count_for_test() - before,
+            0,
+            "pinned private file read faults must not lock MM_REGISTRY"
+        );
+
+        // Verify all three pages share the cached physical frames read-only.
+        {
+            let guard = aspace.lock();
+            for page_idx in 0..3u32 {
+                let cached = cache.pin_cached_page(page_idx).unwrap();
+                let (paddr, pte_flags, _) = guard
+                    .pt
+                    .query(start + page_idx as usize * PAGE_SIZE_4K)
+                    .unwrap();
+                assert_eq!(paddr.as_usize(), cached.paddr());
+                assert!(!pte_flags.contains(MappingFlags::WRITE));
+            }
+        }
+
+        // Unpinned populate_area should look up MM_REGISTRY at most once per run,
+        // not once per page.
+        let before_populate = rmap_mm_registry_lookup_count_for_test();
+        aspace
+            .lock()
+            .populate_area(start + PAGE_SIZE_4K * 3, PAGE_SIZE_4K * 3, MappingFlags::READ)
+            .unwrap();
+        assert_eq!(
+            rmap_mm_registry_lookup_count_for_test() - before_populate,
+            1,
+            "populate_area should pin the MM once per run rather than once per page"
+        );
+
+        // Dropping the last process owner while `pin` is still held transitions
+        // the MM to Retiring; the pinned check must still reject read-cache
+        // publication with ResourceBusy without touching MM_REGISTRY.
+        let space_id = aspace.lock().id;
+        let super::super::MappingOperationKind::Cow(backend) = &operation.kind else {
+            unreachable!();
+        };
+        aspace.lock().unmap(start, size).unwrap();
+        drop(owner);
+        let before_retiring = rmap_mm_registry_lookup_count_for_test();
+        assert!(matches!(
+            backend.prepare_read_cache_page(
+                space_id,
+                Some(&pin),
+                start,
+                PAGE_SIZE_4K,
+                MappingFlags::READ,
+            ),
+            Err(crate::StarryError::ResourceBusy)
+        ));
+        assert_eq!(
+            rmap_mm_registry_lookup_count_for_test() - before_retiring,
+            0,
+            "retiring-MM check on existing MmPin must not lock MM_REGISTRY"
+        );
+        drop(pin);
+
+        // An unregistered address space (bare exec/fork preparation) must still
+        // fall back to Ok(None) when no MmPin is supplied.
+        let unregistered = AddrSpace::new_empty(start, PAGE_SIZE_4K).unwrap();
+        assert!(
+            backend
+                .prepare_read_cache_page(
+                    unregistered.id,
+                    None,
+                    start,
+                    PAGE_SIZE_4K,
+                    MappingFlags::READ,
+                )
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[cfg(axtest)]
+    #[axtest::axtest]
     fn private_file_fault_initializes_prefix_and_short_read_tail() {
         use ax_fs_ng::{file::CachedFile, vfs::FileBackend};
         use ax_memory_addr::{PAGE_SIZE_4K, VirtAddr};
         use ax_runtime::hal::{mem::phys_to_virt, paging::MappingFlags};
         use axfs_ng_vfs::{Location, Mountpoint, NodePermission};
 
-        let (filesystem, memory_fs) = crate::pseudofs::MemoryFs::new_with_handle();
-        let entry = memory_fs.create_anonymous_file(
-            "private-file-initialization",
-            NodePermission::from_bits_truncate(0o600),
-            0,
-            0,
-        );
+        let (filesystem, memory_fs) = axfs_backends::memory::tmpfs_with_handle();
+        let entry = memory_fs
+            .create_anonymous_file(
+                "private-file-initialization",
+                NodePermission::from_bits_truncate(0o600),
+                0,
+                0,
+            )
+            .unwrap();
         let cache =
             CachedFile::get_or_create(Location::new(Mountpoint::new_root(&filesystem), entry))
                 .unwrap();
@@ -3743,7 +3899,8 @@ mod tests {
                 offset,
                 end,
                 false,
-            );
+            )
+            .unwrap();
             let super::super::MappingOperationKind::Cow(backend) = &operation.kind else {
                 unreachable!();
             };

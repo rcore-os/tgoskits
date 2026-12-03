@@ -833,21 +833,20 @@ impl AddrSpace {
         self.executable_file = Some(Arc::new(file));
     }
 
-    /// Ends file exclusion at last-user exit, separately from physical reclaim.
+    /// Ends VMA mount use and file exclusion independently of physical reclaim.
     /// Returned leases must be destroyed after releasing the MM metadata lock.
     fn take_file_accesses(
         &mut self,
     ) -> (
         Option<Arc<ax_fs_ng::file::ExecutableFile>>,
-        Vec<Arc<ax_fs_ng::file::WriteAccess>>,
+        Vec<backend::MappingFileUse>,
     ) {
-        let mut writers = Vec::new();
-        for entry in self.vma_root.iter_entries() {
-            if let Some(access) = entry.operation().take_write_access() {
-                writers.push(access);
-            }
-        }
-        (self.executable_file.take(), writers)
+        let leases = self
+            .vma_root
+            .iter_entries()
+            .filter_map(|entry| entry.operation().take_file_use())
+            .collect();
+        (self.executable_file.take(), leases)
     }
 
     /// Publishes the main executable's Linux `start_data`/`end_data` pair.
@@ -6396,6 +6395,7 @@ impl AddrSpace {
 
     fn prepare_fault_materialization(
         plan: &PageFaultPlan,
+        mm_pin: Option<&MmPin>,
         request: PopulateRequest,
     ) -> Result<FaultMaterialization, FaultResult> {
         if let Some(page) = &plan.swapped {
@@ -6406,6 +6406,7 @@ impl AddrSpace {
         }
         match plan.operation.prepare_fault(
             plan.space_id,
+            mm_pin,
             request,
             plan.vma_flags,
             plan.access_flags,
@@ -6448,8 +6449,16 @@ impl AddrSpace {
             })
     }
 
-    fn prepare_page_fault(mut plan: PageFaultPlan) -> Result<PreparedPageFault, FaultResult> {
-        let mut materialization = Self::prepare_fault_materialization(&plan, plan.request)?;
+    fn prepare_page_fault(plan: PageFaultPlan) -> Result<PreparedPageFault, FaultResult> {
+        Self::prepare_page_fault_with_pin(plan, None)
+    }
+
+    fn prepare_page_fault_with_pin(
+        mut plan: PageFaultPlan,
+        mm_pin: Option<&MmPin>,
+    ) -> Result<PreparedPageFault, FaultResult> {
+        let mut materialization =
+            Self::prepare_fault_materialization(&plan, mm_pin, plan.request)?;
         let installed_owner = materialization.owner().and_then(|owner| {
             (owner.transition == PteOwnerTransition::Installed).then_some((
                 owner.va,
@@ -6516,7 +6525,7 @@ impl AddrSpace {
                         plan.request = fallback_request;
                         plan.range = fallback_request.range();
                         materialization =
-                            Self::prepare_fault_materialization(&plan, fallback_request)?;
+                            Self::prepare_fault_materialization(&plan, mm_pin, fallback_request)?;
                         let Some(owner) = materialization.owner() else {
                             Self::cancel_fault_materialization(&plan, materialization)?;
                             return Err(FaultResult::Retry);

@@ -304,6 +304,12 @@ const BUILTIN_INITRAMFS: &[u8] = include_bytes!(env!("AX_BUILTIN_INITRAMFS"));
 const BUILTIN_INITRAMFS: &[u8] = &[];
 
 pub(super) fn init(bootargs: Option<&str>) {
+    #[cfg(feature = "ext4fs")]
+    axfs_backends::ext4::register_ext4().expect("register the ext4 backend before disk discovery");
+
+    #[cfg(feature = "fatfs")]
+    axfs_backends::register_vfat().expect("register the VFAT backend before disk discovery");
+
     ONLINE_BLOCK_CPUS.store(1, Ordering::Release);
     ax_block::os::install_dma_device_resolver(ax_driver::dma_device_for_info);
     ax_fs_ng::os::install(
@@ -317,16 +323,19 @@ pub(super) fn init(bootargs: Option<&str>) {
     let archive = ax_hal::boot::take_initramfs_range();
     let memory = (archive.is_some() || !BUILTIN_INITRAMFS.is_empty()).then(|| {
         let external = archive.as_ref().map(|owner| owner.bytes());
-        let (fs, report) =
-            ax_fs_ng::initramfs::unpack_sources(&[BUILTIN_INITRAMFS, external.unwrap_or(&[])])
-                .unwrap_or_else(|error| panic!("host initramfs unpack failed: {error:?}"));
+        let (fs, report) = ax_fs_ng::initramfs::unpack_sources(
+            axfs_backends::memory::ramfs(),
+            &[BUILTIN_INITRAMFS, external.unwrap_or(&[])],
+        )
+        .unwrap_or_else(|error| panic!("host initramfs unpack failed: {error:?}"));
         info!("host initramfs unpacked: {report:?}");
 
         // The archive pages are reclaimed immediately after this closure.  Copy
         // the target-side map into an owned allocation before releasing them so
         // panic paths never borrow initramfs memory.  Missing maps are expected
         // for early or address-only builds and retain the raw fallback.
-        let context = ax_fs_ng::vfs::FsContext::new(Mountpoint::new_root(&fs).root_location());
+        let context = ax_fs_ng::vfs::FsContext::new(Mountpoint::new_root(&fs).root_location())
+            .expect("unpublished initramfs root must be live");
         for path in ["/symbols/kernel.axbt", "/boot/symbols/kernel.axbt"] {
             match context.read(path) {
                 Ok(bytes) => {
@@ -369,13 +378,26 @@ pub(super) fn init(bootargs: Option<&str>) {
     );
     #[cfg(not(feature = "starry-init"))]
     let early_init: Option<String> = None;
-    let kind = ax_fs_ng::root::init_root_from_rdif_sources_with_policy(
+    // Starry enables VFAT for explicit mounts. Its automatic root and volume
+    // discovery remains ext4, including on systems booted from a FAT ESP.
+    let automatic_filesystems = if cfg!(feature = "starry-init") {
+        ax_fs_ng::root::AutomaticFilesystems::Only(ax_fs_ng::BlockFilesystemType::new("ext4"))
+    } else {
+        ax_fs_ng::root::AutomaticFilesystems::All
+    };
+    let kind = ax_fs_ng::root::init_root_from_rdif_sources(
         take_rdif_block_devices(),
         take_rdif_block_groups(),
         bootargs,
-        memory,
+        match memory {
+            Some(archive) => ax_fs_ng::root::BootMemory::Archive(archive),
+            None => ax_fs_ng::root::BootMemory::Empty(axfs_backends::memory::ramfs()),
+        },
         early_init.as_deref(),
-        cfg!(feature = "deferred-rootfs"),
+        ax_fs_ng::root::RootInitPolicy {
+            defer: cfg!(feature = "deferred-rootfs"),
+            automatic_filesystems,
+        },
     );
     info!("host root selected: {kind:?}");
 }

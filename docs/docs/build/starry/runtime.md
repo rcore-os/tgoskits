@@ -9,16 +9,15 @@ StarryOS 的 `qemu`、`uboot`、`board` 都先构建内核 ELF 并生成 AXBT si
 
 ## 1. QEMU 启动
 
-QEMU 路径在内核 ELF 构建后补根文件系统和显式 SMP；启动 TOML 本身仍拥有 machine、UEFI 和设备参数。下图对应 `starry/rootfs.rs` 与 `run_qemu_artifact()` 的调用顺序。
+QEMU 路径先读取启动 TOML、解析根盘并更新 QEMU 参数，再由 `run_qemu_artifact()` 构建内核 ELF。默认根盘由 `qemu()` 在读取 TOML 后准备，显式根盘由 `qemu_with_explicit_rootfs()` 在读取 TOML 前解析与准备。显式指定 initramfs 且未接根盘时，可以从内存根启动。
 
 ```mermaid
 flowchart TD
     A["starry qemu"] --> B["解析请求 / Build Config"]
-    B --> C["准备选中的 rootfs"]
-    C --> D["读取 QEMU TOML"]
-    D --> E["替换 rootfs drive，注入 --smp"]
-    E --> F["构建 ELF + AXBT map / 可选 uImage"]
-    F --> G["run_qemu"]
+    B --> C["读取 QEMU TOML，按需准备根盘"]
+    C --> D["按需更新根盘参数，应用显式 --smp"]
+    D --> E["构建 ELF + AXBT map"]
+    E --> F["准备启动载荷并运行 QEMU"]
 ```
 
 未给出 `--qemu-config` 时，默认路径为：
@@ -27,7 +26,7 @@ flowchart TD
 os/StarryOS/configs/qemu/qemu-<arch>.toml
 ```
 
-QEMU 的 machine、CPU、UEFI、firmware 和 device 全部来自该文件。`--smp` 仅替换或追加 `-smp`；axbuild 不会为架构选择硬编码 CPU/firmware 参数。
+启动 TOML 中的 `args` 提供 machine、CPU 和设备拓扑，`--smp` 可以替换或追加 `-smp`。根盘准备会按平台更新 `-drive`，并可补齐缺失的根盘或用户网络参数。配置启用 `uefi` 后，ostool 会为当前架构准备 OVMF 和启动用的 EFI 系统分区。
 
 ### 1.1 根文件系统
 
@@ -48,7 +47,7 @@ QEMU 的 machine、CPU、UEFI、firmware 和 device 全部来自该文件。`--s
 
 ### 1.2 启动产物
 
-基础 Cargo 构建保留 ELF。QEMU TOML 的 `to_bin` 决定运行阶段是否生成 BIN；例如仓库的 aarch64/riscv64/x86_64 默认配置均明确设置该值。x86_64 与 loongarch64 默认配置启用 UEFI 且请求 BIN。
+基础 Cargo 构建保留 ELF。ostool 的 `QemuConfig::requires_bin_artifact()` 在 `uefi = true` 或 `to_bin = true` 时为 QEMU 准备 BIN。x86_64 与 LoongArch64 的默认配置使用 UEFI。直接启动配置可以通过 `to_bin = true` 选择 BIN，否则沿用 ELF。
 
 应用和测试用例的 rootfs 写入语义由 QEMU TOML 的 `rootfs_write_policy` 与 `patch_rootfs()` 控制。测试路径固定使用 `discard`，应用路径默认 `discard` 但可显式声明 `persist`；`discard` 只让 rootfs drive 进入写时复制，避免全局 `-snapshot` 影响 EFI pflash/ESP 等非 rootfs 设备。
 

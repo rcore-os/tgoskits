@@ -5,18 +5,18 @@ use core::io::{BorrowedBuf, BorrowedCursor};
 use ax_io::{IoBufMut, Write};
 use axfs_ng_vfs::{FileNode, VfsResult};
 
-use super::{CachedFile, PAGE_SIZE, PageCache};
+use super::{CacheIo, PAGE_SIZE, PageCache};
 
 /// Request-local position and readahead; no cache lock survives a page copy.
 struct CachedRead<'a> {
-    cached: &'a CachedFile,
+    cached: &'a CacheIo,
     file: &'a FileNode,
     current: u64,
     end: u64,
     window_pages: usize,
 }
 
-impl CachedFile {
+impl CacheIo {
     /// Reads into a resident kernel buffer without an intermediate page.
     ///
     /// The cursor's storage must remain resident and exclusively borrowed for
@@ -57,21 +57,21 @@ impl CachedFile {
 }
 
 impl<'a> CachedRead<'a> {
-    fn new(cached: &'a CachedFile, offset: u64, capacity: usize) -> VfsResult<Option<Self>> {
+    fn new(cached: &'a CacheIo, offset: u64, capacity: usize) -> VfsResult<Option<Self>> {
         let end = offset
             .saturating_add(capacity as u64)
             .min(cached.shared.len());
         if end <= offset {
             return Ok(None);
         }
-        let window_pages = if cached.in_memory {
+        let window_pages = if cached.in_memory() {
             1
         } else {
             cached.readahead.lock().plan(offset, end).window_pages
         };
         Ok(Some(Self {
             cached,
-            file: cached.inner.entry().as_file()?,
+            file: &cached.file,
             current: offset,
             end,
             window_pages,

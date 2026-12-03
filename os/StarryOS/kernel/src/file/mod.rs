@@ -47,9 +47,12 @@ use linux_raw_sys::general::{
     STATX_BASIC_STATS, stat, statx, statx_timestamp,
 };
 
-pub(crate) use self::mount_table::{MountTableFile, notify_mount_namespace_changed};
 #[cfg(feature = "qperf-metrics")]
 pub(crate) use self::pipe::qperf_metrics_snapshot as pipe_qperf_metrics_snapshot;
+pub(crate) use self::{
+    fs::with_fs_snapshot,
+    mount_table::{MountTableFile, MountTableFormat, MountTableSource},
+};
 pub use self::{
     fs::{
         Directory, File, ResolveAtResult, metadata_to_kstat, resolve_at, resolve_at_checked,
@@ -64,7 +67,7 @@ pub use self::{
 };
 use crate::{
     StarryError, StarryResult,
-    pseudofs::DeviceMmap,
+    mm::SharedMapping,
     sync::RawSpinRwLock,
     task::{AX_FILE_LIMIT, PidIdentityId, current_user_task, tasks},
 };
@@ -254,6 +257,11 @@ pub trait FileLike: Pollable + DowncastSync {
         Err(StarryError::InvalidInput)
     }
 
+    /// Rejects vectored I/O for devices with a different vector wire format.
+    fn validate_vectored_io(&self, _len: usize) -> StarryResult {
+        Ok(())
+    }
+
     fn stat(&self) -> StarryResult<Kstat> {
         Ok(Kstat::default())
     }
@@ -268,11 +276,9 @@ pub trait FileLike: Pollable + DowncastSync {
         Err(StarryError::NoSuchDevice)
     }
 
-    fn device_mmap(&self, _offset: u64, _length: u64) -> StarryResult<DeviceMmap> {
-        // `None` is the typed probe result for an ordinary file: `sys_mmap`
-        // must continue through `file_mmap`. An error from an implementation
-        // that owns a device mapping is committed and must reach userspace.
-        Ok(DeviceMmap::None)
+    /// Prepares a shared mapping owned by this open file.
+    fn shared_mapping(&self, _offset: u64, _length: u64) -> StarryResult<Option<SharedMapping>> {
+        Ok(None)
     }
 
     fn ioctl(
@@ -324,6 +330,7 @@ pub trait FileLike: Pollable + DowncastSync {
         None
     }
 
+    /// Reports the live append state of this description.
     fn append(&self) -> bool {
         false
     }
@@ -971,9 +978,9 @@ pub fn release_locks_on_close(fd: FileDescriptor) {
     notify_close_write(&fd);
     if let Some(k) = key {
         crate::syscall::release_inode_posix_locks(owner, k);
-        if !fd_tables_contain_file(&fd.inner) {
-            crate::syscall::release_flock_lock(k, &fd.inner);
-        }
+        crate::syscall::release_flock_lock_on_close(k, &fd.inner, || {
+            fd_tables_contain_file(&fd.inner)
+        });
     }
     drop(fd);
     if let Some(k) = key {
@@ -1027,10 +1034,10 @@ pub fn add_stdio(fd_table: &mut FileTable) -> StarryResult<()> {
     let fs_context = current_fs_context();
     let cx = fs_context.lock();
     let open = |options: &mut OpenOptions, flags| {
-        StarryResult::Ok(Arc::new(File::new(
+        StarryResult::Ok(Arc::new(File::open_device(
             options.open(&cx, "/dev/console")?.into_file()?,
             flags,
-        )))
+        )?))
     };
 
     let tty_in = open(OpenOptions::new().read(true).write(false), O_RDONLY as _)?;
@@ -1305,5 +1312,23 @@ mod tests {
             super::cloned_table_scope_invalidates_after_fd_reuse_for_test(),
             "a private fd-table clone must bind its lookup cache to the cloned table generation"
         );
+    }
+}
+
+#[cfg(all(test, not(target_os = "none")))]
+mod flock_close_tests {
+    use alloc::sync::Arc;
+
+    use super::{Directory, FileLike};
+
+    #[test]
+    fn unlocked_close_does_not_inspect_other_descriptor_tables() {
+        let filesystem = axfs_backends::memory::ramfs();
+        let location = axfs_ng_vfs::Mountpoint::new_root(&filesystem).root_location();
+        let file: Arc<dyn FileLike> = Arc::new(Directory::new(location, 0).unwrap());
+        let key = file.inode_key().unwrap();
+        crate::syscall::release_flock_lock_on_close(key, &file, || {
+            panic!("an unlocked close must not inspect unrelated descriptor tables")
+        });
     }
 }

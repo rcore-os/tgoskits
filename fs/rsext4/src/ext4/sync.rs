@@ -68,7 +68,7 @@ impl Ext4FileSystem {
         // terminal, even if the device reports an uncertain write failure.
         self.mounted = false;
         let clean = clean_superblock(self.superblock);
-        if let Err(error) = write_clean_superblock(block_dev, &clean) {
+        if let Err(error) = write_superblock_home(block_dev, &clean) {
             self.mmp.mark_failed(error);
             return Err(error);
         }
@@ -228,13 +228,17 @@ pub(crate) fn clean_superblock(mut superblock: Ext4Superblock) -> Ext4Superblock
     superblock
 }
 
-/// Publishes only after every journal transaction has checkpointed. Preserve
-/// the rest of the filesystem block around the 1024-byte primary superblock.
-pub(crate) fn write_clean_superblock<B: BlockIo>(
+/// Writes `superblock` directly to its home location with FUA, bypassing the
+/// journal. It refuses while the journal still owns any transaction, edit or
+/// reservation, so it serves both state changes that must bracket the log:
+/// setting `RECOVER` before the journal holds anything to replay, and clearing
+/// it after every transaction has checkpointed. Preserve the rest of the
+/// filesystem block around the 1024-byte primary superblock.
+pub(crate) fn write_superblock_home<B: BlockIo>(
     device: &mut Jbd2Dev<B>,
     superblock: &Ext4Superblock,
 ) -> Ext4Result<()> {
-    device.ensure_clean_publication_ready()?;
+    device.ensure_superblock_home_ready()?;
     let block_size = device.block_size() as usize;
     let offset = Ext4Superblock::SUPERBLOCK_OFFSET as usize;
     let block = AbsoluteBN::new((offset / block_size) as u64);
@@ -243,7 +247,7 @@ pub(crate) fn write_clean_superblock<B: BlockIo>(
         .checked_add(Ext4Superblock::SUPERBLOCK_SIZE)
         .ok_or_else(Ext4Error::overflow)?;
     if end > block_size {
-        return Err(Ext4Error::bad_superblock().with_operation("unmount:superblock_geometry"));
+        return Err(Ext4Error::bad_superblock().with_operation("superblock:home_geometry"));
     }
     let mut bytes = Vec::new();
     bytes

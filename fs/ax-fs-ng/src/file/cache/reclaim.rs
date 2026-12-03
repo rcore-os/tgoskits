@@ -12,7 +12,7 @@
 use alloc::{sync::Arc, vec::Vec as AllocVec};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use axfs_ng_vfs::VfsResult;
+use axfs_ng_vfs::{FilesystemId, VfsResult};
 use heapless::Vec as InlineVec;
 
 use super::{CachedFileShared, InodeCacheIndex, PageCache};
@@ -39,7 +39,7 @@ impl CachedFileRegistry {
         }
     }
 
-    #[cfg(feature = "ext4")]
+    #[cfg(feature = "native-block")]
     fn release(&self, file: &Arc<CachedFileShared>) {
         let removed = {
             let mut registry = self.files.write();
@@ -171,7 +171,7 @@ pub fn page_cache_reclaim(num_pages: usize) -> usize {
     }
     // The remaining quota goes to the block-layer cache trees; like the
     // page cache above, only clean folios are reclaimable here.
-    #[cfg(any(feature = "ext4", feature = "fat"))]
+    #[cfg(feature = "native-block")]
     if reclaimed < target {
         let freed = crate::block::cache::reclaim_clean_folios(target - reclaimed);
         if freed > 0 {
@@ -215,7 +215,7 @@ pub(super) fn snapshot_cached_files() -> AllocVec<Arc<CachedFileShared>> {
 ///
 /// The removed `Arc` is dropped only after releasing the registry spin lock:
 /// destroying a cached file can take its sleepable page-cache lock.
-#[cfg(feature = "ext4")]
+#[cfg(feature = "native-block")]
 pub(super) fn release_cached_file(file: &Arc<CachedFileShared>) {
     GLOBAL_CACHED_FILES.release(file);
 }
@@ -225,17 +225,13 @@ pub fn sync_all_cached_files(_data_only: bool) -> VfsResult<()> {
 }
 
 pub(super) fn writeback_cached_files(
-    filesystem: Option<&dyn axfs_ng_vfs::FilesystemOps>,
+    filesystem: Option<FilesystemId>,
     writeback: fn(&CachedFileShared) -> VfsResult<()>,
 ) -> VfsResult<()> {
     let files = GLOBAL_CACHED_FILES.files.read().clone();
     let mut first_error = None;
     for file in &files {
-        if let Some(filesystem) = filesystem
-            && !file.backing.as_ref().is_some_and(|backing| {
-                super::filesystem_key(backing.filesystem()) == super::filesystem_key(filesystem)
-            })
-        {
+        if filesystem.is_some_and(|id| file.filesystem_id != Some(id)) {
             continue;
         }
         if let Err(error) = writeback(file)
@@ -251,7 +247,7 @@ pub(super) fn writeback_cached_files(
 }
 
 /// Writes back cached files belonging to one filesystem before its unmount.
-pub fn sync_filesystem_cached_files(filesystem: &dyn axfs_ng_vfs::FilesystemOps) -> VfsResult<()> {
+pub fn sync_filesystem_cached_files(filesystem: FilesystemId) -> VfsResult<()> {
     writeback_cached_files(
         Some(filesystem),
         CachedFileShared::writeback_dirty_for_global_sync,
@@ -505,7 +501,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "ext4")]
+    #[cfg(feature = "native-block")]
     #[test]
     fn registry_does_not_restore_retired_cache_owners_after_pruning() {
         // Retire cached owners after a scan while checking registry visibility.

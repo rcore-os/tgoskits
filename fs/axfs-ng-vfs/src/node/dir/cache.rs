@@ -5,7 +5,7 @@ use core::mem;
 
 use hashbrown::{HashMap, HashSet};
 
-use super::{DirEntry, DirNode, VfsError, VfsResult};
+use super::{DirEntry, DirNode, ValidatedName, VfsError, VfsResult};
 
 // Bound attacker-controlled missing names without evicting live positive
 // entries, whose user_data may own the only dirty file-page cache.
@@ -20,9 +20,10 @@ pub(super) struct DirectoryCache {
 }
 
 impl DirNode {
-    pub(super) fn lookup_and_cache(&self, name: &str) -> VfsResult<DirEntry> {
+    pub(super) fn lookup_and_cache(&self, validated: ValidatedName<'_>) -> VfsResult<DirEntry> {
+        let name = validated.as_str();
         if !self.ops.is_cacheable_child(name) {
-            return self.ops.lookup(name);
+            return self.ops.lookup(validated);
         }
 
         let generation = {
@@ -44,7 +45,7 @@ impl DirNode {
             }
         }
 
-        let result = self.ops.lookup(name);
+        let result = self.ops.lookup(validated);
         // Recheck aliases and transaction visibility without a cache guard.
         // Unavailable versions cannot certify the namespace seen by lookup.
         let missing_version = if matches!(result, Err(VfsError::NotFound))

@@ -19,7 +19,7 @@ use super::{
         termios::{Termios2, TermiosParity},
     },
 };
-use crate::{StarryError, StarryResult, pseudofs::DeviceOps, sync::Mutex};
+use crate::{StarryError, StarryResult, device::DeviceDriver, sync::Mutex};
 
 pub type SerialTtyDriver = Tty<SerialReader, SerialWriter>;
 
@@ -90,7 +90,7 @@ impl SerialInput {
 
 struct NoConsole;
 
-impl DeviceOps for NoConsole {
+impl DeviceDriver for NoConsole {
     fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
         Err(VfsError::NoSuchDevice)
     }
@@ -110,10 +110,6 @@ impl DeviceOps for NoConsole {
 
     fn open(&self, _exclusive: bool) -> VfsResult<()> {
         Err(VfsError::NoSuchDevice)
-    }
-
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
     }
 }
 
@@ -139,11 +135,11 @@ impl SerialTtyDriver {
     }
 }
 
-pub fn console_device() -> Arc<dyn DeviceOps> {
+pub fn console_device() -> Arc<dyn DeviceDriver> {
     SERIAL_REGISTRY
         .console_index
         .and_then(|index| SERIAL_REGISTRY.entries.get(index))
-        .map(|entry| entry.tty() as Arc<dyn DeviceOps>)
+        .map(|entry| entry.tty() as Arc<dyn DeviceDriver>)
         .unwrap_or_else(|| Arc::new(NoConsole))
 }
 
@@ -224,6 +220,7 @@ fn new_serial_tty(number: usize, runtime: SerialRuntimeHandle) -> StarryResult<S
     let entry_backend = backend.clone();
     let tty = Tty::new(
         terminal,
+        super::TtyOrigin::Hardware,
         TtyConfig {
             reader: SerialReader {
                 backend: backend.clone(),

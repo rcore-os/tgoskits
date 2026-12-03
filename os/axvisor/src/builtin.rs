@@ -31,7 +31,7 @@ pub const BUILTIN_WEB_UI_DIR: &str = "/guest/builtin/web-ui";
 /// The initramfs namespace remains available after a disk root is committed so
 /// builtin boot assets can still be read by a later lazy-start request. The
 /// context is deliberately *not* created with [`FsContext::into_shared`]:
-/// shared contexts are registered in `FS_REGISTRY`, and root switching would
+/// shared contexts receive pivot-root updates, and root switching would
 /// then rewrite their root through `propagate_pivot_root`. Keeping this context
 /// out of that registry leaves it anchored at the detached initramfs mount;
 /// the mount owns an immutable memory filesystem and is independent of the
@@ -39,11 +39,11 @@ pub const BUILTIN_WEB_UI_DIR: &str = "/guest/builtin/web-ui";
 static RETAINED_BOOT_CONTEXT: OnceLock<Arc<ax_block::os::sync::Mutex<FsContext>>> = OnceLock::new();
 
 pub fn retain_boot_context(context: &FsContext) -> Result<()> {
-    let mut retained = FsContext::new(context.root_dir().clone());
+    let mut retained = FsContext::new(context.root_dir().clone()).context("retain boot root")?;
     // A copied `FsContext` still points into the active mount namespace. Clone
     // that namespace before the root switch so detaching the old root cannot
     // invalidate this archive owner. Keep the resulting context out of the
-    // global registry: it must not receive the pivot-root propagation update.
+    // domain registry: it must retain its original root.
     retained
         .unshare_mount_namespace()
         .context("isolate retained initramfs mount namespace")?;

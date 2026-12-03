@@ -72,20 +72,14 @@ fn prepare_filesystem() {
     }
     ax_fs_ng::current_fs_context()
         .lock()
-        .symlink(
-            "/run",
-            "/var/run",
-            0,
-            0,
-            &axfs_ng_vfs::MutationCredentials::root(),
-        )
+        .symlink("/run", "/var/run", 0, 0, &axfs_ng_vfs::AllowAllPolicy)
         .expect("prepare directory symlink fixture");
 }
 
 #[axtest::tests(setup = prepare_filesystem)]
 mod tests {
     use ax_fs_ng::vfs::FsContext;
-    use axfs_ng_vfs::{Mountpoint, MutationCredentials, NodePermission};
+    use axfs_ng_vfs::{AllowAllPolicy, Mountpoint, NodePermission};
     use axtest::prelude::*;
     use axvisor::builtin::{install_builtin, load_catalog};
 
@@ -254,7 +248,8 @@ mod tests {
     #[test]
     fn builtin_catalog_ignores_vm_default_and_rejects_invalid_builtin_configs() {
         let context =
-            FsContext::new(Mountpoint::new_root(&ax_fs_ng::MemoryFs::new()).root_location());
+            FsContext::new(Mountpoint::new_root(&axfs_backends::memory::tmpfs()).root_location())
+                .unwrap();
         for path in [
             "/guest",
             "/guest/builtin",
@@ -267,7 +262,7 @@ mod tests {
                     NodePermission::from_bits_truncate(0o755),
                     0,
                     0,
-                    &MutationCredentials::root(),
+                    &AllowAllPolicy,
                 )
                 .unwrap();
         }
@@ -300,9 +295,11 @@ mod tests {
     #[test]
     fn package_install_validates_external_assets_before_replacing_defaults() {
         let source =
-            FsContext::new(Mountpoint::new_root(&ax_fs_ng::MemoryFs::new()).root_location());
+            FsContext::new(Mountpoint::new_root(&axfs_backends::memory::tmpfs()).root_location())
+                .unwrap();
         let target =
-            FsContext::new(Mountpoint::new_root(&ax_fs_ng::MemoryFs::new()).root_location());
+            FsContext::new(Mountpoint::new_root(&axfs_backends::memory::tmpfs()).root_location())
+                .unwrap();
         for context in [&source, &target] {
             for path in [
                 "/guest",
@@ -317,7 +314,7 @@ mod tests {
                         NodePermission::from_bits_truncate(0o755),
                         0,
                         0,
-                        &MutationCredentials::root(),
+                        &AllowAllPolicy,
                     )
                     .unwrap();
             }

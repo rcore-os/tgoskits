@@ -22,7 +22,7 @@ StarryOS 的固定内核构建单元使其命令围绕运行资产和扩展工�
 | `defconfig <preset>` / `config ls/show` | 导出、列出或展示内置 Rust 配方 |
 | `quick-start` | 常用平台的便捷构建和运行入口 |
 
-默认 arch 是 `riscv64`。共享参数为 `--preset`、`--config`、`--arch`、`--target`、`--smp`、`--debug`；QEMU 额外接受 `--qemu-config` 与 `--rootfs`。
+默认 arch 是 `riscv64`。共享参数为 `--preset`、`--config`、`--arch`、`--target`、`--smp`、`--debug`；QEMU 额外接受 `--qemu-config`、`--rootfs` 和 `--rootfs-write-policy`。
 
 ## 2. 配置选择
 
@@ -53,7 +53,7 @@ Starry 先用共享 bare JSON、core/alloc PIE Cargo 逻辑构建 ELF，之后 `
 1. 从最终 ELF 生成同名 `.axbt` sidecar，包含函数区间、build-id、文件名和行号；QEMU host-initramfs 测试将它放入 `/symbols/kernel.axbt`，目标侧统一读取。
 2. 当最终 `StarryConfig.fit_its` 指定模板时，以 `mkimage` 生成 uImage；资源缺失或打包失败传播为错误，不猜测同名文件。
 
-最终的构建产物依然是 ELF；运行配置的 `to_bin` 决定需要启动时是否额外准备 BIN。
+最终的构建产物是 ELF。QEMU 以 UEFI 启动时自动准备 BIN，直接启动时可以用 `to_bin = true` 请求转换。
 
 ## 4. 根文件系统
 

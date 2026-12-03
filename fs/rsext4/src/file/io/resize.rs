@@ -59,6 +59,7 @@ impl InodeResize {
             // Size publication starts a bounded shrink; it is not evidence
             // that all mappings have been detached. Do not infer intent from
             // the current link count, which can change while awaiting I/O.
+            commit_published_shrink(device)?;
             truncate_inode_mapping(
                 device,
                 fs,
@@ -95,18 +96,20 @@ pub fn truncate_inode<B: BlockIo>(
     )
 }
 
-/// Finishes a shrink whose new size and orphan record are already on disk
-/// but whose zeroing or block removal has not completed.
+/// Finishes a shrink that published its new size and orphan record but whose
+/// zeroing or block removal has not completed.
 ///
-/// A restarted shrink can stop there: it may yield for journal space, or
-/// zeroing its EOF tail or a later removal step may fail. The file then has
-/// its new size but may still map blocks past it, and its EOF block may
-/// still hold old bytes past it if the zeroing never reached the device.
+/// A shrink can stop there: the commit of its new size may fail, it may
+/// yield for journal space, or zeroing its EOF tail or a later removal step
+/// may fail. The file then has its new size but may still map blocks past
+/// it, and its EOF block may still hold old bytes past it if the zeroing
+/// never reached the device.
 /// The inode stays in `pending_shrinks` until the shrink finishes, whether
 /// it is still linked or only held open. Orphan recovery finishes it at the
-/// next mount. On a mounted filesystem, truncate, writes that grow the file
-/// and preallocation call this first, so those bytes are zero or unmapped
-/// before they can become part of the file.
+/// next mount. On a mounted filesystem, truncate, writes that grow the file,
+/// preallocation and hole punching call this first, so those bytes are zero
+/// or unmapped before they can become part of the file, and a hole punch
+/// never zeroes them in place before the new size is durable.
 pub(crate) fn finish_pending_truncate<B: BlockIo>(
     device: &mut Jbd2Dev<B>,
     fs: &mut Ext4FileSystem,
@@ -115,6 +118,7 @@ pub(crate) fn finish_pending_truncate<B: BlockIo>(
     if !fs.pending_shrinks.contains(&inode_num) {
         return Ok(());
     }
+    commit_published_shrink(device)?;
     let size = fs.get_inode_by_num(device, inode_num)?.size();
     truncate_inode_mapping(device, fs, inode_num, size, TruncatePurpose::OrphanRecovery)?;
     finish_orphaned_truncate(device, fs, inode_num)
@@ -384,16 +388,18 @@ pub fn truncate<B: BlockIo>(
 /// The tail is zeroed in place, outside any transaction, so a rollback or a
 /// journal recovery cannot bring it back. Committing first orders it: before
 /// this commit, a failure or a crash leaves the old size over an intact tail.
-/// After it, the shrink stays in `pending_shrinks` until it finishes: a
-/// failed zeroing is not undone, orphan recovery finishes the shrink after a
-/// crash, and on a mounted filesystem a later truncate, growing write or
-/// preallocation finishes it first, even after the inode loses its last
-/// name. Without the commit, these updates would stay in the running
-/// transaction, and a failed or interrupted commit of that transaction would
-/// bring back the old size over a zeroed tail. A shrink to a block boundary
-/// that fits in one transaction zeroes nothing and needs neither. Orphan
-/// recovery and the final reap shrink an inode whose size is already on
-/// disk.
+/// The inode enters `pending_shrinks` with the new size, before this commit,
+/// and stays there until the shrink finishes: a failed commit leaves the
+/// new size in the running transaction, and `commit_published_shrink`
+/// commits it before anything finishes the shrink; a failed zeroing is not
+/// undone, orphan recovery finishes the shrink after a crash, and on a
+/// mounted filesystem a later truncate, growing write, preallocation or hole
+/// punch finishes it first, even after the inode loses its last name. Without
+/// the commit, these updates would stay in the running transaction, and a
+/// failed or interrupted commit of that transaction would bring back the old
+/// size over a zeroed tail. A shrink to a block boundary that fits in one
+/// transaction zeroes nothing and needs neither. Orphan recovery and the final
+/// reap shrink an inode whose size is already on disk.
 fn publish_truncate_before_zeroing<B: BlockIo>(
     device: &mut Jbd2Dev<B>,
     fs: &mut Ext4FileSystem,
@@ -411,6 +417,8 @@ fn publish_truncate_before_zeroing<B: BlockIo>(
     let updated = fs.with_metadata_transaction(device, 2, |fs, device| {
         // A failure in this transaction restores the set with the rest of
         // the in-memory state, so the shrink is pending only once published.
+        // A failed commit after it leaves the shrink pending, since the
+        // new size stays visible in memory.
         fs.pending_shrinks.insert(inode_num);
         let mut updated = original_inode;
         updated.i_size_lo = truncate_size as u32;
@@ -430,6 +438,21 @@ fn publish_truncate_before_zeroing<B: BlockIo>(
     *inode = updated;
     device.commit()?;
     Ok(true)
+}
+
+/// Commits the running transaction before a pending shrink is finished.
+///
+/// A pending shrink has published its new size and orphan record, but the
+/// commit that makes them durable may have failed without aborting the
+/// journal, for example when the clock gives a time that no commit record
+/// can hold. They then stay in the running transaction. Finishing the shrink
+/// zeroes its EOF tail in place, outside any transaction, so doing that
+/// before they are durable would let a crash bring back the old size over a
+/// zeroed tail. Committing first keeps the order of the first attempt. A
+/// failed commit leaves the tail as it is and the shrink pending; once the
+/// new size is durable, the commit carries only whatever else is running.
+fn commit_published_shrink<B: BlockIo>(device: &mut Jbd2Dev<B>) -> Ext4Result<()> {
+    device.commit()
 }
 
 fn finish_orphaned_truncate<B: BlockIo>(

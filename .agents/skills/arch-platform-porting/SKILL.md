@@ -52,6 +52,7 @@ Starry perf 使用 `ax_cpu::pmu::Pmu` 的有作用域会话；Linux event/cache 
 
 - **目标与工具链**：检查 `scripts/targets` 目标规格、目标三元组、内核恐慌策略、重定位与代码模型、二进制接口、软浮点、musl 或标准库支持、链接器、目标文件复制工具和 `rust-src`。四架构裸机构建和 Clippy 必须通过共享 `CargoBuildTarget` 统一解析 `scripts/targets/bare/<逻辑目标名>.json`，不得为单一架构退回内置目标或另加命令行 target feature；逻辑目标名、`AX_TARGET` 和产物目录仍使用原目标三元组，JSON 路径只作为 Cargo `--target` 输入。各 JSON 精确保持固定 nightly 对应内置目标的二进制接口和指令集基线；LoongArch 目标额外保持 `lp64s` soft-float，并在 target specification 的 `features` 中声明 `-ual`，不得恢复会产生 unstable target feature 警报的命令行 `-Ctarget-feature=-ual`。由 Clang 构建 RISC-V Linux/musl 客户机 C 程序时，`CrossCompileSpec::clang_target_flags` 必须向编译和链接同时传递 `-march=rv64gc` 与 `-mabi=lp64d`，不得依赖可能启用根文件系统、QEMU CPU 或用户上下文尚未支持扩展的 Clang 默认指令集；C 与 grouped 用例的缓存散列同时包含这些标志和 CMake 工具链模板。改动 LoongArch 规格后同时运行 ArceOS `unaligned-fixup` 与 Starry `c-regression-test-loongarch-unaligned-cross-page` 回归，确认未对齐异常修复、跨页访问和 `SIGBUS` 语义。
 - **AArch64 短复制内联**：裸机目标通过 `CargoBuildTarget.rustflags` 统一提供 `--max-store-memcpy=16` 的 LLVM 代价参数，构建与 Clippy 共用，仍保留严格对齐、soft-float 与禁用 NEON 的目标契约。涉及复制性能或调整该参数时，读取[短复制内联设计](../../../docs/design/aarch64-inline-copy.md)，核对实际机器码和原生结果；不得以关闭严格对齐、开启内核 SIMD 或 QEMU 指令计数代替原生性能证明。
+- **x86 裸机标量随机数后端**：soft-float 目标的 `CargoBuildTarget.rustflags` 选择 `chacha20_backend="soft"`，构建与 Clippy 共用。`cpufeatures` 在 freestanding 目标上已禁止运行时 SIMD 探测，但默认 ChaCha 仍会编译 SIMD 的 `target_feature` 声明；固定标量后端同时排除这些声明。不要为消除 Rust #117938 警告开启内核 SSE/AVX。`core`、`memchr` 和 `bitmaps` 的无条件 intrinsic 接口告警须按实际源码及调用链记录，不能视为已全部消除，也不能把该裸机策略施加给宿主或标准库内核。
 - **标准库内核的调度性能归因**：`use ax_std as _` 只接入运行时，不会把 Rust `std` 重命名为 mini-std；先核对最终 ELF 的 `sched_yield`、`memcpy` 等实际符号及生成的 Cargo 配置，再分析调度器。小型调度状态的 Rust 移动可能降低为 libc 复制调用，不能只统计源码中的锁、原子操作或显式 clone；裸机目标的短复制参数也不自动作用于 musl 标准库目标。复制必须允许未初始化 padding，并保持早期启动严格对齐，不能用可能递归到自身的 intrinsic 直接实现同名 libc 符号。固定 CPU 的代码生成配置须说明硬件能力和亲和性约束，只作用于相应客户机，不泄漏到异构宿主或全局目标。GPIO、计数器和 qperf 插桩成本分别归因，最终以清除探针后的完整负载验证，保留旧代码同配置对照；不要用插桩值、扣除仪器开销或单次最好结果宣称达标。
 - **AArch64 用户态普通未对齐访问**：EL1 MMU 初始化显式清除 `SCTLR_EL1.A`，不能继承固件的对齐陷阱设置；Normal memory 上的普通 EL0 装载与向量复制按 Linux 语义允许未对齐。该硬件控制不改变裸机编译目标的严格对齐、内核 SIMD 或 Device memory 契约。通过既有 `qemu/system/test-aarch64-cpu-feat` 验证普通装载和 `mremap` 后的向量装载；默认固件本来已清零时，单次通过不能证明旧实现一定失败。ArceOS `cpu/paging` 的 `alignment::run()` 主动写入并读回 `SCTLR_EL1.A=1`，调用生产 `El1::enable_mmu_and_caches()`，检查清 A、SPAN 和实际未对齐 LDR 内容；撤掉清 A 操作时必须失败。该夹具复用已安装的合法页表，证明入口的寄存器策略，不能冒充实体固件全启动实验。
 - **内核运行模式**：明确最终映像契约。Starry 是以 `build-std=core,alloc` 构建的独立 `no_std`、`no_main` 位置无关可执行文件，始终保留对称多处理能力且不得含内核线程局部存储。Axvisor 保持标准库与 musl 位置无关可执行文件，并显式启用线程局部存储。ArceOS 默认启用线程局部存储；`uspace + tls` 按 `uspace` 选择寄存器所有权，内部 `kernel_tls` cfg 关闭。
@@ -91,7 +92,7 @@ Starry perf 使用 `ax_cpu::pmu::Pmu` 的有作用域会话；Linux event/cache 
 - **网络队列运行时顺序**：物理网卡初始化是对称多处理后的全有或全无事务。探测可在之前发布一次性 `TakenNetDevice`，但 `axruntime` 必须等待全部目标处理器的调度器、本地中断和同步处理器间中断就绪，才能选择亲和域、固定队列与协议执行任务或注册设备中断。全部动作以禁用、`NonReentrant`、共享线路语义和 `IrqAffinity::Fixed(owner_cpu)` 注册；匹配工作任务完成亲和性与队列初始化握手后才启用。工作任务固定、中断路由、共享亲和性或重新使能失败时回滚整个物理网络初始化，禁止退回 `IrqAffinity::Any`、远端中断继续执行或周期轮询。
 - **运行时处理器间中断身份**：动态平台通过 `somehal::irq::ipi_irq()`、`axplat-dyn` 和 `ax_hal::irq::ipi_irq()` 以 `IrqId` 暴露处理器间中断。不得通过 `ax-config` 注册动态处理器间中断。RISC-V 中该中断是处理器局部域中带标志的监管者软件中断原因，不是平台级中断控制器的裸来源 `1`。
 - **运行时处理器上限**：生成的 `CPU_CAPACITY` 与 `SMP` 配置值是常量泛型和固定容量调度结构的构建上限，不是复制可执行与可链接格式逐处理器模板的指令。实际在线或可用处理器数和动态区域分配来自平台发现数量，并在操作系统容量适用时受 `ax_hal::cpu_num()` 限制。
-- **构建参数所有权**：宿主 `ax-config` 统一拥有 CPU 容量、任务栈和调度 tick 的默认值与校验；runtime/HAL 的 build.rs 使用同一 helper，axbuild 只向本次 Cargo 子进程传递有效环境。保持 `max_cpu_num=None` 与显式数值的区别，不能因环境容量存在就自动启用 SMP。任务栈在有无 fs 时共用同一生成值；someboot 启动栈保持独立。axplat-dyn 不再解析 SMP 或生成 `__SMP`。契约见 [分层配置设计](../../../design/layered-build-config.md)。
+- **构建参数所有权**：宿主 `ax-config` 统一拥有 CPU 容量、任务栈和调度 tick 的默认值与校验；runtime/HAL 的 build.rs 使用同一 helper，axbuild 只向本次 Cargo 子进程传递有效环境。保持 `max_cpu_num=None` 与显式数值的区别，不能因环境容量存在就自动启用 SMP。任务栈在有无 fs 时共用同一生成值；someboot 启动栈保持独立。axplat-dyn 不再解析 SMP 或生成 `__SMP`。契约见 [分层配置设计](../../../docs/design/layered-build-config.md)。
 - **中断命名空间**：处理器陷阱向量、平台 `IrqId { domain, hwirq }`、固件来源、控制器本地 `HwIrq` 和客户机全局系统中断或向量保持分离。新运行时注册使用 `IrqId`，不能使用 `usize`；旧 `IrqNumber(raw)` 只留在静态或尚未迁移的平台边界，并位于 `ax-plat`、`ax-hal` 或 `axklib` 等操作系统或硬件抽象层，不进入 `irq-framework` 或 `somehal`。`irq-framework` 只负责通用登记、亲和性、执行和装箱回调分派。动态外部控制器域在探测时分配，通过 `alloc_irq_domain`、`domain_by_kind`、`domain_by_owner` 或 `domain_is_kind` 查找，不能在动态平台代码中构造固定数字域。不得通过 `0x20 + gsi`、`PCI_INTX_VECTOR_BASE + gsi` 等算术推导宿主中断。固件来源经 `ax_hal::irq::resolve_irq_source(...)` 或平台解析器变成 `IrqId`。高级配置与电源接口的触发、电平和控制器元数据应保留为 `IrqSource::AcpiGsiRoute`；扁平设备树绑定保留原始说明符与父控制器到操作系统或平台层解析。`rdif_intc` 控制器提供可失败的 `translate_fdt` 与 `translate_acpi`，返回控制器本地线路和触发元数据。缺失控制器、锁失败、不支持亲和性、类型不匹配、空、畸形、越界或不支持说明符都返回错误，不能静默忽略、返回中断 0、基向量或猜测旧编号。
 - **各平台中断域**：x86 本地高级可编程中断控制器定时器与输入输出中断控制器属于不同域，陷阱向量 `0x20` 不是 `AcpiGsi(0)`。AArch64 通用中断控制器的中断标识是该控制器域内的 `HwIrq`；RISC-V 平台级中断控制器来源是该控制器域内的 `HwIrq`；LoongArch 的扩展输入输出中断控制器与外围设备控制器中断控制器保持不同域。无法解析时返回 `IrqError::Unsupported`。
 - **x86 64 位 trap 现场**：同特权级异常也由硬件保存 `SS:RSP`；不得按短帧结束地址推算中断前栈指针，IST 和栈对齐会使这种推算错误。`KernelTrapFrame::snapshot` 复制完整机器返回帧，普通 trap 与客户机入口共用 `ax_cpu::registers::GeneralRegisters`；Linux 信号和 ptrace 格式转换留在 Starry。通过 ArceOS `cpu/trap-entry` 的实际断点和软件 IRQ 检查 PC/SP/FP 与修改 GPR 后返回。
@@ -184,7 +185,9 @@ cargo xtask axvisor test qemu --list --arch <arch>
 cargo xtask axvisor test qemu --arch loongarch64 --test-case qemu/loongarch64/smoke
 ```
 
-`ktest qemu --arch <arch>` 按 `[package.metadata.docs.rs].targets` 中匹配的裸机目标筛选 Cargo 元数据执行计划。没有文档目标的软件包有意只在 x86_64 执行，`[package.metadata.axtest] runtime = "board"` 从 QEMU 排除。同一体系结构中选中的 ArceOS 内核测试软件包可放在一次串行 `ktest` 调用中；它不能替代受影响的 ArceOS Rust 与 C 测试套件用例。
+`ktest qemu --arch <arch>` 的目标声明由 [discovery.rs](../../../scripts/axbuild/src/test/ktest/discovery.rs) 中的 `axtest_metadata()` 解析：优先使用 `[package.metadata.axtest].target_triples`，仅缺省时回退到 `[package.metadata.docs.rs].targets`。两者都缺省时默认 x86_64；有待执行测试的软件包，其已声明集合由 [plan.rs](../../../scripts/axbuild/src/test/ktest/plan.rs) 中的 `supported_targets()` 筛选、排序和去重，空集合或过滤后没有受支持裸机目标会报错，不回退到默认架构。
+
+`[package.metadata.axtest] runtime = "board"` 的软件包不加入隐式 QEMU 计划，显式选中该软件包时会要求使用 `ktest board`。`[package.metadata.axtest.targets.<test>].board_only` 按 Cargo 测试名标记仅板卡目标，不是架构支持列表；默认 QEMU 不选中它，显式选中该测试时会给出同样提示。同一体系结构中选中的 ArceOS 内核测试软件包可放在一次串行 `ktest` 调用中；它不能替代受影响的 ArceOS Rust 与 C 测试套件用例。
 
 LoongArch Axvisor 虚拟化扩展验证使用仓库容器，并在容器内构建 `xtask`：
 
@@ -216,6 +219,7 @@ Build Config 需要在 axbuild 默认参数上追加 CPU 或代码生成选项�
 4. 用 `llvm-objdump`、`readelf` 和映射文件检查符号与生成映像，确认运行时地址而不只看链接地址。
 5. 顺序不确定时，先搜索本地 Linux 源码树，再检查匹配 `arch/<linux-arch>` 的内存管理单元、陷阱、对称多处理和缓存或地址转换缓存屏障；不得假设固定路径。
 6. 一次性定时器平台必须先确认当前定时中断，再进入会重新编程下一事件的代码。LoongArch 定时处理器不能在 `_handle_irq()` 或 `dispatch_irq()` 后清除 `TICLR`，否则时钟滴答路径刚设置的近截止事件可能被迟到确认清除，使定时休眠挂起。
+   LoongArch EIOINTC 的锁存事件也必须在设备派发前确认：`EioIntcCpuInterface::claim()` 已清除返回的 pending 位，平台的 `ActiveIrq` 不得在处理结束后再次清除，否则会覆盖处理期间同来源的新事件。LIOINTC 的电平来源和其他控制器的完成协议独立，不能套用 EIO 的规则。
 7. RISC-V 平台级中断控制器平台在启用 `sie.SEXT` 前取得全部监管者上下文所有权：清除固件或启动加载器遗留来源启用位、初始化阈值，并维护软件“来源已启用”状态，不从非零优先级推断。中断框架可以在动作禁用时设置亲和性，但亲和性变化不得提前启用来源。
 8. 可行时把根因转化为回归测试或定向 QEMU 用例。
 

@@ -168,6 +168,10 @@ LTP 分组还安装 `ltp-isolation-exit-fs`，在 native 阶段验证活跃 cwd 
 体系结构专有项分别核对对应目标的原始日志，不参加四架构共同集求交。
 system runner 即使使用 `--capture-failures`，也会回放 LTP 阶段成功用例的输出，
 使四架构共同集生成器能够核对 `TPASS` 完成数量；原生 C 阶段仍只回放失败输出。
+`redirect_output` 和 `replay_output` 通过同一匿名 memfd 保存和回放输出，避免
+捕获文件的写入权阻止测试将 `/tmp` 重新挂载为只读。`run_isolated_case` 在创建
+命名空间前清空输出并回绕偏移，防止启动失败时混入前一程序的日志；创建、重置或
+回放失败均使运行器返回错误。
 
 system runner 固定分成两个顺序阶段：先按名称执行剩余的原生 C binary，再执行所有
 `ltp-syscalls-*` wrapper。两个阶段仍对每个 binary 分配独立 PID/mount namespace，日志用
@@ -215,6 +219,10 @@ scripts/test/ltp-syscalls/generate-common.sh \
 不修改内核、上游逻辑、完成数量或超时来接入候选。停机同步对照本机 Linux v7.1 PREEMPT_RT 的命令锁、禁止抢占及阶段确认
 逻辑；wait 重启与信号通知确认修复的范围、源码依据和红绿证据分别记录在
 `MIGRATION.md` 第 7、8 节。
+
+最新续迁以同一 syscall 的正式 LTP 覆盖为接管条件。原生程序退出门禁时，
+LTP 未覆盖的输入和后置条件也随之移除，逐程序记录在 `migration.csv`。
+本轮范围与验证结果见 [`NEXT.md` 第 6 节](../../scripts/test/ltp-syscalls/NEXT.md#6-按系统调用接管)。
 
 定向运行累计 LTP 集合使用 `cargo xtask starry test qemu --arch <arch> -c qemu/system/ltp-syscalls`；
 只运行一个 LTP testcase 使用
@@ -437,7 +445,7 @@ configure 入口，自动 `add_subdirectory()` 各个 subcase；每个 subcase �
 调试单个 system subcase 时，不需要新增 CLI 参数，直接复用 `-c/--test-case`：
 
 ```bash
-cargo xtask starry test qemu --arch x86_64 -c qemu/syscall-test-prlimit64
+cargo xtask starry test qemu --arch x86_64 -c qemu/system/syscall-test-rt_sigpending
 cargo xtask starry test qemu --arch x86_64 -c qemu/test-futex-race
 ```
 
@@ -606,7 +614,7 @@ nightly 性能用例在 `benchmarks/starry/network-throughput` 提供完整 HTTP
 app 的 `init.sh` 追加到该步骤中，下载 bootstrap、测试脚本和辅助程序后运行，
 不依赖固定网卡、固定 IP、固定网段或额外的板测启动脚本。
 
-`board-common/network-test` 的 `upload-source.c` 以 128 KiB 固定块生成零数据，
+`common/network` 的 `upload-source.c` 以 128 KiB 固定块生成零数据，
 按单调时钟运行指定时长，不落盘；CMake 将其编译并把脚本安装到每次运行的 session
 upload root。AKA 板测的 CMake 同时从 staging root 打包 curl 的目标 ELF 依赖。
 板端从 `${sessionFile:bin/...}` 和 `${sessionFile:share/curl-bundle.tar.gz}` 下载资产，使用 `${boardServerIp}:3000`
@@ -676,7 +684,7 @@ discovery 或 CI 启用。后续网络可用时移除 `.disabled` 后缀；其
 cargo xtask starry test qemu --arch riscv64
 cargo xtask starry test qemu --target riscv64gc-unknown-none-elf
 cargo xtask starry test qemu --arch x86_64 -c qemu/system
-cargo xtask starry test qemu --arch x86_64 -c qemu/syscall-test-prlimit64
+cargo xtask starry test qemu --arch x86_64 -c qemu/system/syscall-test-rt_sigpending
 
 # 列出发现的用例
 cargo xtask starry test qemu -l

@@ -297,6 +297,9 @@ impl RuntimeSchedulerFrameGuard {
     }
 
     pub(crate) fn refresh_current_cpu(&mut self) {
+        if !self.system.has_multiple_cpus() {
+            return;
+        }
         // A saved scheduler continuation normally resumes on the same rq. Like
         // Linux's switch tail retaining its rq pointer, keep using the handles
         // already validated by this scheduler frame unless the task actually

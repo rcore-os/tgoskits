@@ -48,6 +48,8 @@ pub enum Ext4ErrorKind {
     BadFileDescriptor,
     #[error("invalid input")]
     InvalidInput,
+    #[error("name or symbolic link target is too long")]
+    NameTooLong,
     #[error("integer overflow")]
     Overflow,
     #[error("file is too large")]
@@ -103,6 +105,10 @@ impl Ext4Error {
 
     pub const fn invalid_input() -> Self {
         Self::new(Ext4ErrorKind::InvalidInput)
+    }
+
+    pub const fn name_too_long() -> Self {
+        Self::new(Ext4ErrorKind::NameTooLong)
     }
 
     pub const fn not_found() -> Self {

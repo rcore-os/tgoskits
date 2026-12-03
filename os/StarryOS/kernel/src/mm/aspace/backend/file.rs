@@ -1031,6 +1031,7 @@ impl MappingExecution for FileBackend {
     fn prepare_fault(
         &self,
         _space_id: super::super::AddressSpaceId,
+        _mm_pin: Option<&super::super::MmPin>,
         request: PopulateRequest,
         flags: MappingFlags,
         access_flags: MappingFlags,
@@ -1281,6 +1282,7 @@ impl MappingOperation {
         }
         let offset_page =
             u32::try_from(offset / PAGE_SIZE_4K).map_err(|_| StarryError::InvalidInput)?;
+        let mount_use = cache.location().mountpoint().acquire_use()?;
         let page_domain = FilePageDomain::get_or_create(&cache)?;
         let inner = Arc::new(FileBackendInner {
             mapping_id: allocate_mapping_id(),
@@ -1291,7 +1293,7 @@ impl MappingOperation {
             cache,
             flags,
         });
-        Ok(Self::from_file(FileBackend(inner)))
+        Ok(Self::from_file(FileBackend(inner)).with_mount_use(mount_use))
     }
 }
 
@@ -1301,13 +1303,15 @@ fn independent_file_backends_share_page_object_for_test() -> bool {
 
     use super::super::{AddressSpaceId, MappingSlot, PageOrder};
 
-    let (filesystem, memory_fs) = crate::pseudofs::MemoryFs::new_with_handle();
-    let entry = memory_fs.create_anonymous_file(
-        "file-page-object-domain",
-        NodePermission::from_bits_truncate(0o600),
-        0,
-        0,
-    );
+    let (filesystem, memory_fs) = axfs_backends::memory::tmpfs_with_handle();
+    let entry = memory_fs
+        .create_anonymous_file(
+            "file-page-object-domain",
+            NodePermission::from_bits_truncate(0o600),
+            0,
+            0,
+        )
+        .unwrap();
     let cache =
         CachedFile::get_or_create(Location::new(Mountpoint::new_root(&filesystem), entry)).unwrap();
     cache.write_at(&[0x41; PAGE_SIZE_4K][..], 0).unwrap();
@@ -1381,13 +1385,15 @@ fn independent_file_backends_share_page_object_for_test() -> bool {
 fn evicting_file_page_rejects_publication_as_retry_for_test() -> bool {
     use axfs_ng_vfs::{Location, Mountpoint, NodePermission};
 
-    let (filesystem, memory_fs) = crate::pseudofs::MemoryFs::new_with_handle();
-    let entry = memory_fs.create_anonymous_file(
-        "file-page-eviction-retry",
-        NodePermission::from_bits_truncate(0o600),
-        0,
-        0,
-    );
+    let (filesystem, memory_fs) = axfs_backends::memory::tmpfs_with_handle();
+    let entry = memory_fs
+        .create_anonymous_file(
+            "file-page-eviction-retry",
+            NodePermission::from_bits_truncate(0o600),
+            0,
+            0,
+        )
+        .unwrap();
     let cache =
         CachedFile::get_or_create(Location::new(Mountpoint::new_root(&filesystem), entry)).unwrap();
     let operation = MappingOperation::new_file(

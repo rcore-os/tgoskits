@@ -1,8 +1,11 @@
 #define _GNU_SOURCE
 #include "test_framework.h"
 #include <ctype.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -196,6 +199,79 @@ static int extract_optional_id(const char *line, const char *prefix,
     char *end;
     *id = strtoul(p, &end, 10);
     return end != p && *id > 0;
+}
+
+static void check_shared_mount(const char *type, const char *original,
+                               const char *alias, const char *child)
+{
+    struct stat boot_root, alias_root, child_stat;
+    struct statvfs before, after, readonly;
+    char child_path[128];
+
+    CHECK(statvfs(original, &before) == 0, "read boot mount attributes");
+    CHECK(mkdir(alias, 0755) == 0, "create mount target");
+    CHECK(mount(type, alias, type, MS_RDONLY, NULL) == 0,
+          "mount the registered filesystem read-only");
+    CHECK(stat(original, &boot_root) == 0 && stat(alias, &alias_root) == 0 &&
+              boot_root.st_dev == alias_root.st_dev &&
+              boot_root.st_ino == alias_root.st_ino,
+          "boot mount and alias report the same filesystem root");
+    snprintf(child_path, sizeof child_path, "%s/%s", alias, child);
+    CHECK(stat(child_path, &child_stat) == 0, "alias exposes the real filesystem tree");
+    CHECK(statvfs(alias, &readonly) == 0 && (readonly.f_flag & ST_RDONLY),
+          "alias is read-only");
+    CHECK(statvfs(original, &after) == 0 &&
+              !((before.f_flag ^ after.f_flag) & ST_RDONLY),
+          "mounting an alias leaves the boot mount's write state unchanged");
+    CHECK(umount(alias) == 0, "unmount the alias");
+    CHECK(rmdir(alias) == 0, "remove the mount target");
+}
+
+static void check_mountinfo_poll_at_alternate_proc_mount(void)
+{
+    char proc_dir[] = "/tmp/mountinfo-proc-XXXXXX";
+    char child_dir[] = "/tmp/mountinfo-child-XXXXXX";
+    char path[128];
+    char contents[256];
+    int fd = -1;
+    int proc_mounted = 0;
+    int child_mounted = 0;
+
+    if (mkdtemp(proc_dir) == NULL || mkdtemp(child_dir) == NULL) {
+        CHECK(0, "create alternate proc and change mountpoints");
+        goto cleanup;
+    }
+    proc_mounted = mount("proc", proc_dir, "proc", 0, NULL) == 0;
+    CHECK(proc_mounted, "mount proc at an alternate location");
+    if (!proc_mounted)
+        goto cleanup;
+
+    snprintf(path, sizeof path, "%s/self/mountinfo", proc_dir);
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    CHECK(fd >= 0, "open mountinfo from the alternate proc mount");
+    if (fd < 0)
+        goto cleanup;
+    CHECK(read(fd, contents, sizeof contents) > 0, "read the opened namespace mount table");
+
+    struct pollfd watch = { .fd = fd, .events = POLLPRI };
+    CHECK(poll(&watch, 1, 0) == 0, "fresh mountinfo has no pending change");
+    child_mounted = mount("tmpfs", child_dir, "tmpfs", 0, NULL) == 0;
+    CHECK(child_mounted, "publish a mount change in the same namespace");
+    if (child_mounted) {
+        CHECK(poll(&watch, 1, 0) == 1 &&
+              (watch.revents & (POLLPRI | POLLERR)) == (POLLPRI | POLLERR),
+              "alternate proc mountinfo reports the namespace change");
+    }
+
+cleanup:
+    if (fd >= 0)
+        close(fd);
+    if (child_mounted)
+        CHECK(umount(child_dir) == 0, "unmount the changed directory");
+    if (proc_mounted)
+        CHECK(umount(proc_dir) == 0, "unmount the alternate proc filesystem");
+    rmdir(child_dir);
+    rmdir(proc_dir);
 }
 
 int main(void)
@@ -408,5 +484,10 @@ int main(void)
         rmdir(REG26_SRC);
     }
 
-    TEST_DONE(42);
+    check_shared_mount("devtmpfs", "/dev", "/tmp/mountinfo-devtmpfs", "null");
+    check_shared_mount("sysfs", "/sys", "/tmp/mountinfo-sysfs", "devices");
+
+    check_mountinfo_poll_at_alternate_proc_mount();
+
+    TEST_DONE(68);
 }

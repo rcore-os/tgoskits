@@ -46,7 +46,7 @@ use ax_std::StdError;
 use ax_std::fs::OpenOptions;
 use ax_std::io::Error as IoError;
 use ax_std::io::Write;
-use axfs_ng_vfs::{MutationCredentials, RenameOptions, VfsError};
+use axfs_ng_vfs::{AllowAllPolicy, RenameOptions, VfsError};
 
 use crate::sync::MutexExt;
 
@@ -490,7 +490,7 @@ pub fn place(id: &str, name: &str) -> Result<SessionView, FileError> {
         &from,
         &to,
         RenameOptions::NO_REPLACE,
-        &MutationCredentials::root(),
+        &AllowAllPolicy,
     ) {
         if error == VfsError::AlreadyExists {
             let mut sessions = SESSIONS.lock_unpoisoned();

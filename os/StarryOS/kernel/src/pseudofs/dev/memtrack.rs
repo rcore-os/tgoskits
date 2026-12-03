@@ -1,7 +1,6 @@
 use alloc::{collections::btree_map::BTreeMap, vec::Vec};
 use core::{
     alloc::Layout,
-    any::Any,
     cmp, fmt,
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -10,7 +9,7 @@ use ax_alloc::tracking::{allocations_in, current_generation, disable_tracking, e
 use axbacktrace::Backtrace;
 use axfs_ng_vfs::{NodeFlags, VfsResult};
 
-use crate::{mm::clear_elf_cache, pseudofs::DeviceOps, sync::RawSpinLock, task::tasks};
+use crate::{device::DeviceDriver, mm::clear_elf_cache, sync::RawSpinLock, task::tasks};
 
 static STAMPED_GENERATION: AtomicU64 = AtomicU64::new(0);
 static SAMPLE_ALLOCATION: RawSpinLock<Option<Vec<u8>>> = RawSpinLock::new(None);
@@ -119,7 +118,7 @@ fn emit_symbolize_probe() {
 
 pub(crate) struct MemTrack;
 
-impl DeviceOps for MemTrack {
+impl DeviceDriver for MemTrack {
     fn read_at(&self, buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
         Ok(buf.len())
     }
@@ -152,10 +151,6 @@ impl DeviceOps for MemTrack {
             }
         }
         Ok(buf.len())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 
     fn flags(&self) -> NodeFlags {
