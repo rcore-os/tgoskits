@@ -4,7 +4,7 @@ use core::io::BorrowedCursor;
 
 use ax_io::prelude::*;
 use axfs_ng_vfs::{
-    FileExtentMap, FileExtentTarget, FileRangeOperation, Location, NodeFlags, NodeType,
+    FileExtentMap, FileExtentTarget, FileNode, FileRangeOperation, Location, NodeFlags, NodeType,
     PreallocationMode, VfsError, VfsResult, WritebackPolicy,
 };
 
@@ -47,6 +47,28 @@ impl OpenedFileIo for Location {
     }
 }
 
+impl OpenedFileIo for FileNode {
+    fn len(&self) -> VfsResult<u64> {
+        self.inner().len()
+    }
+
+    fn flags(&self) -> NodeFlags {
+        self.inner().flags()
+    }
+
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+        self.inner().read_at(buf, offset)
+    }
+
+    fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
+        self.inner().write_at(buf, offset)
+    }
+
+    fn sync(&self, data_only: bool) -> VfsResult<()> {
+        self.inner().sync(data_only)
+    }
+}
+
 /// Low-level interface for file operations.
 #[derive(Clone)]
 pub enum FileBackend {
@@ -54,6 +76,11 @@ pub enum FileBackend {
     Cached(CachedFile),
     /// File I/O bypasses the page cache and hits the VFS directly.
     Direct(Location),
+    /// Regular-file operations owned by this open; metadata uses the location.
+    OpenedRegular {
+        location: Location,
+        operations: FileNode,
+    },
     /// The opened handle has independent I/O, and the location supplies metadata.
     Opened {
         location: Location,
@@ -70,11 +97,28 @@ impl FileBackend {
         Ok(Self::Cached(CachedFile::get_or_create(location)?))
     }
 
+    /// Returns flags from the active I/O provider.
+    pub fn flags(&self) -> NodeFlags {
+        match self {
+            Self::OpenedRegular { operations, .. } => operations.inner().flags(),
+            Self::Opened { io, .. } => io.flags(),
+            Self::Cached(_) | Self::Direct(_) => self.location().flags(),
+        }
+    }
+
+    fn regular_operations(&self) -> VfsResult<&FileNode> {
+        match self {
+            Self::OpenedRegular { operations, .. } => Ok(operations),
+            _ => self.location().entry().as_file(),
+        }
+    }
+
     /// Returns the backend-visible file length.
     pub fn len(&self) -> VfsResult<u64> {
         match self {
             Self::Cached(cached) => Ok(cached.len()),
             Self::Direct(loc) => loc.len(),
+            Self::OpenedRegular { operations, .. } => operations.inner().len(),
             Self::Opened { io, .. } => io.len(),
         }
     }
@@ -89,6 +133,7 @@ impl FileBackend {
         match self {
             Self::Cached(cached) => cached.read_at(dst, offset),
             Self::Direct(location) => Self::read_direct(location, dst, offset),
+            Self::OpenedRegular { operations, .. } => Self::read_direct(operations, dst, offset),
             Self::Opened { io, .. } => Self::read_direct(io.as_ref(), dst, offset),
         }
     }
@@ -137,7 +182,9 @@ impl FileBackend {
     pub fn read_buf_at(&self, dst: BorrowedCursor<'_, u8>, offset: u64) -> VfsResult<usize> {
         match self {
             Self::Cached(cached) => cached.read_buf_at(dst, offset),
-            Self::Direct(_) | Self::Opened { .. } => self.read_at(dst, offset),
+            Self::Direct(_) | Self::OpenedRegular { .. } | Self::Opened { .. } => {
+                self.read_at(dst, offset)
+            }
         }
     }
 
@@ -148,6 +195,7 @@ impl FileBackend {
                 Self::finish_cached_write(cached, written)
             }),
             Self::Direct(location) => Self::write_direct(location, src, offset),
+            Self::OpenedRegular { operations, .. } => Self::write_direct(operations, src, offset),
             Self::Opened { io, .. } => Self::write_direct(io.as_ref(), src, offset),
         }
     }
@@ -158,12 +206,7 @@ impl FileBackend {
         mut offset: u64,
     ) -> VfsResult<usize> {
         if io.flags().contains(NodeFlags::PACKET) {
-            let len = src.remaining();
-            if len > MAX_PACKET_RECORD {
-                return Err(VfsError::InvalidInput);
-            }
-            let mut record = alloc::vec![0; len];
-            src.read_exact(&mut record).map_err(io_error_to_vfs_error)?;
+            let record = Self::stage_record(src)?;
             return io.write_at(&record, offset);
         }
         let mut total = 0;
@@ -192,21 +235,36 @@ impl FileBackend {
         Ok(total)
     }
 
+    /// Copies an entire record before its backend can change any state.
+    fn stage_record(mut src: impl Read + IoBuf) -> VfsResult<alloc::vec::Vec<u8>> {
+        let len = src.remaining();
+        if len > MAX_PACKET_RECORD {
+            return Err(VfsError::InvalidInput);
+        }
+        let mut record = alloc::vec![0; len];
+        src.read_exact(&mut record).map_err(io_error_to_vfs_error)?;
+        Ok(record)
+    }
+
     /// Appends `src` to the end of the file. Returns `(bytes_written, new_end)`.
     pub fn append(&self, mut src: impl Read + IoBuf) -> VfsResult<(usize, u64)> {
         match self {
             Self::Cached(cached) => cached
                 .append_with_completion(src, |written| Self::finish_cached_write(cached, written)),
             Self::Opened { .. } => Err(VfsError::InvalidInput),
-            Self::Direct(loc) => {
+            Self::Direct(_) | Self::OpenedRegular { .. } => {
+                let operations = self.regular_operations()?;
+                if self.flags().contains(NodeFlags::PACKET) {
+                    let record = Self::stage_record(src)?;
+                    return operations.append(&record);
+                }
                 let mut total = 0;
-                let mut end = loc.entry().as_file()?.len()?;
+                let mut end = operations.len()?;
                 while src.remaining() > 0 {
                     let chunk = src.remaining().min(ax_io::DEFAULT_BUF_SIZE);
                     let written = match src
                         .write_to(&mut ax_io::write_fn(|buf| {
-                            loc.entry()
-                                .as_file()
+                            self.regular_operations()
                                 .map_err(vfs_error_to_io_error)?
                                 .append(buf)
                                 .map_err(vfs_error_to_io_error)
@@ -258,6 +316,7 @@ impl FileBackend {
         match self {
             Self::Cached(cached) => cached.location(),
             Self::Direct(loc) => loc,
+            Self::OpenedRegular { location, .. } => location,
             Self::Opened { location, .. } => location,
         }
     }
@@ -267,6 +326,7 @@ impl FileBackend {
         match self {
             Self::Cached(cached) => cached.sync(data_only),
             Self::Direct(loc) => loc.entry().as_file()?.sync(data_only),
+            Self::OpenedRegular { operations, .. } => operations.inner().sync(data_only),
             Self::Opened { io, .. } => io.sync(data_only),
         }
     }
@@ -276,6 +336,7 @@ impl FileBackend {
         match self {
             Self::Cached(cached) => cached.set_len(len),
             Self::Direct(loc) => loc.entry().as_file()?.set_len(len),
+            Self::OpenedRegular { operations, .. } => operations.set_len(len),
             Self::Opened { .. } => Err(VfsError::InvalidInput),
         }
     }
@@ -295,6 +356,9 @@ impl FileBackend {
         match self {
             Self::Cached(cached) => cached.operate_range(offset, len, operation),
             Self::Direct(loc) => loc.entry().as_file()?.operate_range(offset, len, operation),
+            Self::OpenedRegular { operations, .. } => {
+                operations.operate_range(offset, len, operation)
+            }
             Self::Opened { .. } => Err(VfsError::OperationNotSupported),
         }
     }
@@ -307,9 +371,7 @@ impl FileBackend {
         target: FileExtentTarget,
         extent_limit: usize,
     ) -> VfsResult<FileExtentMap> {
-        self.location()
-            .entry()
-            .as_file()?
+        self.regular_operations()?
             .map_extents(offset, len, target, extent_limit)
     }
 }
