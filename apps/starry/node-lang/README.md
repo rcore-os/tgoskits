@@ -80,14 +80,21 @@ Success criterion: `run_node_carpet.sh` prints `TEST PASSED` on its final line i
 `fail_regex`, so the run fails fast).
 
 > **On-target watchdog budget.** `run_node_carpet.sh` exports
-> `NODE_CARPET_WATCHDOG_MS=180000` before running the carpet. The carpet's global
+> `NODE_CARPET_WATCHDOG_MS=300000` before running the carpet. The carpet's global
 > watchdog is a hang detector, not a speed grade: the 367 checks run much slower
-> under the TCG-emulated guest (measured on riscv64: 43 s for the Node 24 carpet
-> process, 33 s for Node 22), and the 60 s JS default left only ~1.4x headroom,
-> so a slower host could fail a carpet that completes. Three minutes stays
-> bounded — a genuinely wedged run still fails the gate — while covering V8 and
-> host-speed variance. Native host runs of `node-carpet.js` keep the 60 s
-> default.
+> under the TCG-emulated guest. Measured on riscv64: 43 s for the Node 24 carpet
+> process on QEMU 8.2.2, and 161-165 s end-to-end with the carpet still running
+> at guest uptime 158.8 s on QEMU 11.1.1, so the earlier 180 s budget was too
+> close on slower TCG hosts. Five minutes stays bounded (far below the 6000 s
+> outer TOML timeout) — a genuinely wedged run still fails the gate — while
+> covering V8 and host-speed variance. Native host runs of `node-carpet.js` keep
+> the 60 s default.
+>
+> **On-target loopback budget.** The same runner exports
+> `NODE_CARPET_NET_TIMEOUT_MS=30000`, which `node-carpet.js` uses for the dns,
+> dgram, and http loopback checks (native default 4 s). One QEMU 11.1.1 riscv64
+> run skipped `http/loopback-roundtrip` at the 4 s native default while a rerun
+> passed 367/367, so the target budget is widened while staying bounded.
 
 > **Known risk — StarryOS V8 mmap pressure (#242).** Node/V8 reserves a large
 > virtual-memory "cage" at startup and is sensitive to the kernel `mmap` policy;

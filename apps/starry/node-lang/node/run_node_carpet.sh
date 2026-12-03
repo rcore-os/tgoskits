@@ -21,15 +21,23 @@ NODE=/usr/bin/node
 
 # The carpet's global watchdog is a hang detector, not a speed grade. This gate
 # runs inside a TCG-emulated StarryOS guest, where the 367 checks take far longer
-# than natively. Measured on riscv64 (2026-12-02, QEMU 8.2.2): the whole carpet
-# process took 43 s on Node 24.22.3 / V8 13.6 and 33 s on Node 22.23.5, so the
-# node-carpet.js default of 60 s left only ~1.4x headroom for host-speed
-# variance and a slower host can trip it on a carpet that actually completes.
-# Give the on-target gate a bounded 3-minute budget (~4x the measured Node 24
-# time); a genuinely wedged carpet still fails within 3 minutes. Native host
-# runs of node-carpet.js keep the 60 s default.
-NODE_CARPET_WATCHDOG_MS="${NODE_CARPET_WATCHDOG_MS:-180000}"
+# than natively. Measured on riscv64 across two host/QEMU generations:
+#   - QEMU 8.2.2, Node 24.22.3: the carpet process took 43 s;
+#   - QEMU 11.1.1, Node 24.22.3: the whole app run took 161-165 s, with the
+#     carpet still executing at guest uptime 158.8 s.
+# The earlier 180 s budget left too little margin on slower TCG hosts, so the
+# on-target gate gets a bounded 5-minute budget (still far below the 6000 s
+# outer TOML timeout); a genuinely wedged carpet still fails. Native host runs
+# of node-carpet.js keep the 60 s default.
+NODE_CARPET_WATCHDOG_MS="${NODE_CARPET_WATCHDOG_MS:-300000}"
 export NODE_CARPET_WATCHDOG_MS
+
+# Loopback and name-resolution checks keep a bounded per-check budget too. The
+# native default is 4 s, but one QEMU 11.1.1 riscv64 run skipped
+# http/loopback-roundtrip at that default while a rerun passed 367/367, so the
+# on-target gate gets 30 s — enough for a slow TCG guest, still bounded.
+NODE_CARPET_NET_TIMEOUT_MS="${NODE_CARPET_NET_TIMEOUT_MS:-30000}"
+export NODE_CARPET_NET_TIMEOUT_MS
 
 echo "NODELANG node $("$NODE" -p 'process.versions.node' 2>/dev/null) v8 $("$NODE" -p 'process.versions.v8' 2>/dev/null)"
 

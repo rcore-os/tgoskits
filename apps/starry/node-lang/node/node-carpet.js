@@ -27,6 +27,11 @@ let PASS = 0, FAIL = 0, SKIP = 0;
 const FAILURES = [];
 const NODE_MAJOR = parseInt(process.versions.node.split('.')[0], 10);
 
+// Bounded per-check budget for loopback / name-resolution checks. Native runs
+// keep 4 s; the on-target runner widens it (NODE_CARPET_NET_TIMEOUT_MS) because
+// a healthy TCG guest can take seconds for a single loopback roundtrip.
+const NET_TIMEOUT_MS = parseInt(process.env.NODE_CARPET_NET_TIMEOUT_MS || '4000', 10);
+
 function ok(name, cond, detail) {
   if (cond) { PASS++; }
   else { FAIL++; FAILURES.push(name + (detail ? ' :: ' + detail : '')); console.log('FAIL ' + name + (detail ? ' :: ' + detail : '')); }
@@ -558,7 +563,7 @@ function mod_net_http() {
     let server;
     try {
       server = http.createServer((req, res) => { res.writeHead(200, { 'Content-Type': 'text/plain' }); res.end('PONG'); });
-      const to = setTimeout(() => { try { server.close(); } catch {} finish(() => skip('http/loopback-roundtrip', 'loopback timeout (restricted env)')); }, 4000);
+      const to = setTimeout(() => { try { server.close(); } catch {} finish(() => skip('http/loopback-roundtrip', 'loopback timeout after ' + NET_TIMEOUT_MS + 'ms (restricted env)')); }, NET_TIMEOUT_MS);
       server.on('error', (e) => { clearTimeout(to); finish(() => skip('http/loopback-roundtrip', 'server error: ' + e.code)); });
       server.listen(0, '127.0.0.1', () => {
         const port = server.address().port;
@@ -582,7 +587,7 @@ function mod_dns() {
   isType('dns/getServers', dns.getServers, 'function');
   // dns.promises.lookup('localhost') is offline-safe (resolves via /etc/hosts/NSS, no network DNS).
   // Wrapped in a watchdog: if the resolver stalls, SKIP instead of hanging.
-  return withTimeout('dns/lookup-localhost', 4000,
+  return withTimeout('dns/lookup-localhost', NET_TIMEOUT_MS,
     dns.promises.lookup('localhost').then((r) => {
       ok('dns/lookup-localhost', r && (r.address === '127.0.0.1' || r.address === '::1' || typeof r.address === 'string'),
         'address=' + (r && r.address));
@@ -596,7 +601,7 @@ function mod_dgram() {
   return new Promise((resolve) => {
     let s, settled = false;
     const done = (fn) => { if (settled) return; settled = true; try { if (s) s.close(); } catch {} fn(); resolve(); };
-    const to = setTimeout(() => done(() => skip('dgram/bind-loopback', 'bind timeout (restricted env)')), 4000);
+    const to = setTimeout(() => done(() => skip('dgram/bind-loopback', 'bind timeout after ' + NET_TIMEOUT_MS + 'ms (restricted env)')), NET_TIMEOUT_MS);
     if (to.unref) to.unref();
     try {
       s = dgram.createSocket('udp4');
