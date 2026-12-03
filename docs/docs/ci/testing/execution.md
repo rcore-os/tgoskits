@@ -27,7 +27,7 @@ sidebar_label: "矩阵执行"
 
 ### 1.2 测试分组
 
-四个下游 caller 都要求 `plan_ci` 成功、自己的 `*_required=true`，并接受 Preflight 成功或 skipped。它们使用 `always()` 检查依赖结果，使有意跳过 Preflight 的精确套件仍能运行，但不会放行失败的 Preflight。
+四个下游 caller 都要求 `plan_ci` 成功、自己的 `*_required=true`，并接受 Preflight 成功或 skipped。`.github/workflows/ci.yml` 中的 `workspace_checks`、`arceos_checks`、`starry_checks` 和 `axvisor_checks` 使用 `!cancelled()` 作为条件前缀：工作流未取消时，有意跳过 Preflight 的精确套件仍能运行，失败的 Preflight 不会放行；工作流取消后，不再调用这些分组的矩阵执行器。
 
 | 分组 | 代表性执行链路 |
 | --- | --- |
