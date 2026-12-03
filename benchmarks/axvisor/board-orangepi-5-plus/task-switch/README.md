@@ -77,7 +77,7 @@ scheduler_tick_ms = 10
 nohz_full = ""
 ```
 
-`bench-pause-scheduler-tick` 包含 `task-switch-latency`。每轮在两个 FIFO 任务就绪后由 `bench_switch()` 调用 `with_scheduler_tick_paused()`，将周期 tick 从本地时钟事件的期限中移除。一次性期限仍正常触发，循环退出后恢复原 tick 节奏。日志 `TASK_SWITCH_WINDOW_IRQS` 记录采样窗口的客户机中断数，周期 tick 非零会使测试失败。取消该 feature 即可恢复原有配置行为。
+`bench-pause-scheduler-tick` 包含 `task-switch-latency`。每轮在两个 FIFO 任务就绪后由 `bench_switch()` 调用 `with_scheduler_tick_paused()`，将周期 tick 从本地时钟事件的期限中移除。一次性期限仍正常触发，循环退出后恢复原 tick 节奏。日志 `TASK_SWITCH_WINDOW_IRQS` 记录采样窗口内客户机处理的周期 tick（`periodic`）和进入调度服务的计时器事件（`timer`）。周期 tick 非零会使测试失败。取消该 feature 即可恢复原有配置行为。
 
 客户机构建、AxVisor 宿主构建与虚拟机描述分别放在同一目录的三个配置文件中。`guest-build.toml` 描述客户机包名、目标与能力：`package = "task-switch"`、`target = "aarch64-unknown-none-softfloat"`、`features = ["bench-fifo-policy"]` 与 `max_cpu_num = 1`；根级 `rustflags` 数组追加 `target-cpu=cortex-a76`、禁用 NEON 和 `--max-store-memcpy=16`，stack protector 由 axbuild 自动生成。soft-float ABI 与 `-neon` 保留，严格对齐由共享 AArch64 目标 JSON 提供，不重复传入会触发 unstable warning 的 `+strict-align`。短复制内联策略遵循[短复制内联设计](../../../../docs/design/aarch64-inline-copy.md)，在此仅作为该 A76 客户机的专属配置，不修改全局默认值。`guest-builds.toml` 通过 `arceos_build_configs = ["guest-build.toml"]` 让宿主构建前先构建客户机。`build-aarch64-unknown-none-softfloat.toml` 只保留宿主运行确实需要的 `ax-driver/rockchip-sdhci` 与 `fs`，并继续声明 `vm_configs`；`task-switch.toml` 则固定 `guest_type = "passthrough"`、`cpu_num = 1` 与 `phys_cpu_ids = [0x400]`。
 
