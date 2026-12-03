@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 
+import contextlib
 import importlib.util
+import io
 import itertools
 import json
 import os
@@ -658,33 +660,63 @@ command = "cargo xtask clippy --all"
             all(row["group"] in {"Workspace", "AxVisor"} for row in main_test_rows(plan))
         )
 
-    def test_incremental_pr_uses_std_since_but_full_pr_does_not(self) -> None:
-        incremental = ci_plan.replace(
-            self.upstream,
-            impact=ci_plan.CiImpact(
-                full=False,
-                reason="fixture",
-                changed_paths=("components/shared/src/lib.rs",),
-            ),
+    def test_change_verification_cli_shares_topic_scope_and_keeps_full_branches(self) -> None:
+        incremental = ci_plan.CiImpact(
+            full=False,
+            reason="fixture",
+            changed_paths=("components/shared/src/lib.rs",),
         )
         whitelist = analyze_changed_paths(
             ci_plan.WORKSPACE_ROOT, [Path("scripts/test/std_crates.csv")], {}
         )
         self.assertTrue(whitelist.full)
 
-        for context, uses_since in (
-            (incremental, True),
-            (ci_plan.replace(incremental, impact=whitelist), False),
-            (ci_plan.replace(incremental, event_name="push"), False),
-            (ci_plan.replace(incremental, event_name="workflow_dispatch"), False),
+        reference = None
+        for event, git_ref, impact, uses_since in (
+            ("pull_request", "refs/pull/1/merge", incremental, True),
+            ("push", "refs/heads/topic", incremental, True),
+            ("push", "refs/heads/topic", whitelist, False),
+            ("push", "refs/heads/dev", incremental, False),
+            ("push", "refs/heads/main", incremental, False),
+            ("push", "refs/tags/v1", incremental, False),
+            ("push", "", incremental, False),
+            ("workflow_dispatch", "refs/heads/topic", incremental, False),
         ):
-            with self.subTest(event=context.event_name, uses_since=uses_since):
-                plan = ci_plan.build_main_plan(context)
+            with self.subTest(event=event, git_ref=git_ref, uses_since=uses_since):
+                with tempfile.TemporaryDirectory() as temporary:
+                    output = Path(temporary) / "outputs"
+                    argv = [
+                        "ci_plan.py", "--mode", "main",
+                        "--repository", "rcore-os/tgoskits",
+                        "--repository-owner", "rcore-os",
+                        "--head-repository", "rcore-os/tgoskits",
+                        "--event-name", event, "--base-ref", "dev",
+                        "--since-ref", "fixture-base", "--output-file", str(output),
+                    ]
+                    with (
+                        patch.dict(os.environ, {"GITHUB_REF": git_ref}),
+                        patch.object(sys, "argv", argv),
+                        patch.object(ci_plan, "analyze_pull_request", return_value=impact),
+                        contextlib.redirect_stdout(io.StringIO()),
+                        contextlib.redirect_stderr(io.StringIO()),
+                    ):
+                        self.assertEqual(ci_plan.main(), 0)
+                    plan = {
+                        name: json.loads(value)
+                        for name, value in (
+                            line.split("=", 1) for line in output.read_text().splitlines()
+                        )
+                    }
                 rows = self.assert_unique_ids(plan["workspace_matrix"]["include"])
-                std = rows["test-with-std"]["command"]
                 self.assertEqual(
-                    "$SINCE_REF" in shlex.split(std, comments=True), uses_since
+                    "$SINCE_REF" in shlex.split(rows["test-with-std"]["command"], comments=True),
+                    uses_since,
                 )
+                selected = {(row["id"], row["command"]) for row in main_test_rows(plan)}
+                if event == "pull_request":
+                    reference = selected
+                elif event == "push" and git_ref == "refs/heads/topic" and not impact.full:
+                    self.assertEqual(selected, reference)
 
     def test_workspace_checks_share_the_planner_checkout_depth_and_artifact(self) -> None:
         workflow = (ci_plan.WORKSPACE_ROOT / ".github/workflows/ci.yml").read_text(
