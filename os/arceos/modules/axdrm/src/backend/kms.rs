@@ -396,19 +396,27 @@ pub(crate) unsafe extern "C" fn pipe_update(
         return;
     }
 
-    // A modeset's CRTC-disable callback can consume a precommitted active
-    // state before simple-KMS visits the primary plane. Do not replay that
-    // already-swapped framebuffer after the completion was attached.
-    // SAFETY: `pipe` is a live simple-display-pipe pointer provided by the core callback.
-    let (new_object, new_framebuffer) = unsafe {
-        let plane_state = (*pipe).plane.state;
-        let framebuffer = plane_state
+    // The disable callback may already have consumed this transaction's
+    // completion. Compare its effective scanout, not a logical framebuffer
+    // retained while the CRTC is off. Missing live state is still an error.
+    // SAFETY: Core commit serialization retains the swapped live states and
+    // their framebuffer references throughout this callback.
+    let expected_scanout = unsafe {
+        (*pipe)
+            .crtc
+            .state
             .as_ref()
-            .map_or(ptr::null_mut(), |state| state.fb);
-        let object = framebuffer.as_ref().map_or(ptr::null_mut(), |fb| fb.obj[0]);
-        (object, framebuffer)
+            .zip((*pipe).plane.state.as_ref())
+            .map(|(crtc, plane)| {
+                let framebuffer = effective_framebuffer(crtc, plane);
+                let object = framebuffer.as_ref().map_or(ptr::null_mut(), |fb| fb.obj[0]);
+                (object, framebuffer)
+            })
     };
-    if *private.last_scanout.lock() == new_object
+    // The two applied identities are stable together under the existing KMS
+    // commit serialization; their separate locks do not provide that ordering.
+    if let Some((new_object, new_framebuffer)) = expected_scanout
+        && *private.last_scanout.lock() == new_object
         && *private.last_scanout_fb.lock() == new_framebuffer
     {
         return;
@@ -573,19 +581,20 @@ unsafe fn stage_display_commit(atomic: *mut DrmAtomicCommit) -> Result<(), i32> 
     let modes = output.as_ref().map(|info| info.modes.as_slice());
     // SAFETY: `pipe` and `atomic` are live structures for the duration of this commit.
     let display_state = unsafe { display_state_from_atomic(private.output, pipe, atomic, modes) }?;
-    let (object, framebuffer) = if display_state.mode.is_some() {
-        // SAFETY: `plane_state` is obtained from the atomic state or the live pipe.
-        let plane_state = unsafe {
-            plane_state
-                .as_ref()
-                .or_else(|| (*pipe).plane.state.as_ref())
-        };
-        let fb = plane_state.map_or(ptr::null_mut(), |plane| plane.fb);
-        // SAFETY: `fb` is validated by DRM atomic state or checked for null.
-        let object = unsafe { fb.as_ref().map_or(ptr::null_mut(), |fb| fb.obj[0]) };
+    // SAFETY: The checked atomic transaction retains its replacement states,
+    // or the committed fallback states, and their framebuffer references.
+    let (object, framebuffer) = unsafe {
+        let crtc = crtc_state
+            .as_ref()
+            .or_else(|| (*pipe).crtc.state.as_ref())
+            .ok_or(NEG_ENODEV)?;
+        let plane = plane_state
+            .as_ref()
+            .or_else(|| (*pipe).plane.state.as_ref())
+            .ok_or(NEG_ENODEV)?;
+        let fb = effective_framebuffer(crtc, plane);
+        let object = fb.as_ref().map_or(ptr::null_mut(), |fb| fb.obj[0]);
         (object, fb)
-    } else {
-        (ptr::null_mut(), ptr::null_mut())
     };
 
     // Reserve the one staging slot before touching RDIF. Core serializes this
@@ -869,13 +878,24 @@ unsafe fn display_state_from_atomic(
     display_state_from_fields(output, crtc, plane, modes)
 }
 
+// A logical framebuffer binding survives power saving. Only an enabled,
+// active CRTC with a bound primary plane contributes to the applied scanout.
+fn effective_framebuffer(crtc: &DrmCrtcState, plane: &DrmPlaneState) -> *mut DrmFramebuffer {
+    if !crtc.enable || !crtc.active || plane.crtc.is_null() {
+        ptr::null_mut()
+    } else {
+        plane.fb
+    }
+}
+
 fn display_state_from_fields(
     output: OutputId,
     crtc: &DrmCrtcState,
     plane: &DrmPlaneState,
     modes: Option<&[Mode]>,
 ) -> Result<DisplayState, i32> {
-    if !crtc.enable || !crtc.active || plane.crtc.is_null() || plane.fb.is_null() {
+    let framebuffer = effective_framebuffer(crtc, plane);
+    if framebuffer.is_null() {
         return Ok(DisplayState {
             output,
             mode: None,
@@ -884,7 +904,7 @@ fn display_state_from_fields(
         });
     }
     // SAFETY: plane and CRTC state are part of a live DRM atomic transaction.
-    let fb = unsafe { plane.fb.as_ref() }.ok_or(NEG_EINVAL)?;
+    let fb = unsafe { framebuffer.as_ref() }.ok_or(NEG_EINVAL)?;
     // SAFETY: `fb` is non-null and references the active DRM framebuffer validated above.
     let (format, buffer) = unsafe { framebuffer_resource(fb)? };
     let width = u32::from(crtc.adjusted_mode.hdisplay);
