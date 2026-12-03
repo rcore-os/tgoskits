@@ -5,11 +5,7 @@ mod irq_ticket;
 mod preempt;
 mod raw;
 
-use core::sync::atomic::Ordering;
-#[cfg(any(target_arch = "x86_64", target_arch = "loongarch64"))]
-use core::sync::atomic::compiler_fence;
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-use core::sync::atomic::fence;
+use core::sync::atomic::{Ordering, compiler_fence, fence};
 
 pub(crate) use irq::*;
 pub(crate) use irq_ticket::*;
@@ -20,11 +16,13 @@ pub(crate) use raw::*;
 ///
 /// TSO architectures obtain the required RCsc ordering from the atomic lock
 /// acquisition itself. Weakly ordered architectures need an explicit full
-/// barrier after acquire, matching their Linux architecture definitions.
+/// barrier after acquire when another scheduler CPU can observe the switch.
+/// A fixed uniprocessor topology needs only compiler ordering, as in Linux UP.
 #[inline(always)]
-pub(crate) fn smp_mb_after_spinlock() {
-    #[cfg(any(target_arch = "x86_64", target_arch = "loongarch64"))]
-    compiler_fence(Ordering::SeqCst);
-    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-    fence(Ordering::SeqCst);
+pub(crate) fn smp_mb_after_spinlock(has_multiple_cpus: bool) {
+    if cfg!(any(target_arch = "aarch64", target_arch = "riscv64")) && has_multiple_cpus {
+        fence(Ordering::SeqCst);
+    } else {
+        compiler_fence(Ordering::SeqCst);
+    }
 }

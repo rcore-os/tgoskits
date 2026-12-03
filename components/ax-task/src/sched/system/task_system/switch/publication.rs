@@ -10,7 +10,7 @@ impl TaskSystem {
     /// yield. Keeping their tail common prevents a tickless CPU from retaining
     /// the outgoing thread's budget or service deadline after the switch plan
     /// has already committed a different scheduling class.
-    #[inline]
+    #[inline(always)]
     pub(in crate::sched::system::task_system) fn finish_owner_selection(
         &self,
         cpu: Pin<&mut CpuLocal>,
@@ -48,6 +48,7 @@ impl TaskSystem {
         );
     }
 
+    #[inline(never)]
     fn finish_owner_selection_with_deadline(
         &self,
         mut cpu: Pin<&mut CpuLocal>,
