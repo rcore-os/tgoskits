@@ -245,6 +245,19 @@ impl fmt::Debug for SignalSet {
     }
 }
 
+/// Metadata for a synchronous Linux system-call filter notification.
+#[derive(Clone, Copy, Debug)]
+pub struct SeccompSignal {
+    /// Instruction address immediately after the system-call instruction.
+    pub instruction_pointer: usize,
+    /// Original system-call number for the current architecture.
+    pub number: i32,
+    /// Linux audit architecture used by the filter input.
+    pub audit_arch: u32,
+    /// Low sixteen bits supplied by the selected filter.
+    pub data: u16,
+}
+
 /// Signal information. Compatible with `struct siginfo` in libc.
 #[derive(Clone, Copy)]
 #[repr(transparent)]
@@ -267,6 +280,38 @@ impl SignalInfo {
         let mut result = Self::zeroed();
         result.set_signo(signo);
         result.set_code(SI_KERNEL as _);
+        result
+    }
+
+    /// Constructs the Linux `SIGSYS` / `SYS_SECCOMP` notification record.
+    pub fn new_seccomp(syscall: SeccompSignal) -> Self {
+        let mut result = Self::zeroed();
+        result.set_signo(Signo::SIGSYS);
+        result.set_code(linux_raw_sys::general::SYS_SECCOMP as i32);
+        result.0.__bindgen_anon_1.__bindgen_anon_1.si_errno = syscall.data as i32;
+        // Individual writes preserve the zeroed union padding required by
+        // SignalInfo's NoUninit contract.
+        result
+            .0
+            .__bindgen_anon_1
+            .__bindgen_anon_1
+            ._sifields
+            ._sigsys
+            ._call_addr = syscall.instruction_pointer as *mut core::ffi::c_void;
+        result
+            .0
+            .__bindgen_anon_1
+            .__bindgen_anon_1
+            ._sifields
+            ._sigsys
+            ._syscall = syscall.number;
+        result
+            .0
+            .__bindgen_anon_1
+            .__bindgen_anon_1
+            ._sifields
+            ._sigsys
+            ._arch = syscall.audit_arch;
         result
     }
 
