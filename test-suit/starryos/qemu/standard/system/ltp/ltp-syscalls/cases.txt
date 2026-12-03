@@ -3,6 +3,7 @@ access04
 alarm02
 alarm05
 alarm06
+bind03
 bpf_map01
 capget02
 capset02
@@ -38,6 +39,7 @@ execveat01
 faccessat01
 faccessat201
 faccessat202
+fallocate02
 fchmod01
 fchmodat01
 fchmodat2_02
@@ -96,6 +98,8 @@ mprotect02
 mq_notify01
 mq_timedsend01
 mq_unlink01
+msgctl02
+msgctl03
 msgget01
 msgrcv07
 msgsnd02
@@ -137,6 +141,8 @@ rename06
 rename07
 rmdir01
 rmdir02
+rt_sigaction02
+rt_sigaction03
 rt_sigprocmask01
 rt_sigqueueinfo02
 rt_sigtimedwait01
@@ -152,6 +158,7 @@ setreuid01
 setrlimit02
 setuid01
 shmat01
+sigaction02
 sigaltstack01
 signalfd01
 sigsuspend01
