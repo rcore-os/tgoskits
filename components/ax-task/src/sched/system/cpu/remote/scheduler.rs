@@ -170,9 +170,13 @@ impl SchedulerRequestState {
     }
 
     fn claim(&self, scope: SchedulerRequestScope) -> SchedulerRequestClaim {
-        let request = self
-            .request
-            .fetch_and(!scope.claim_mask(), Ordering::AcqRel);
+        let mask = scope.claim_mask();
+        // An empty claim changes no bits. A later publisher keeps its
+        // request pending for the next scheduler pass.
+        if self.request.load(Ordering::Acquire) & mask == 0 {
+            return SchedulerRequestClaim::default();
+        }
+        let request = self.request.fetch_and(!mask, Ordering::AcqRel);
         SchedulerRequestClaim {
             immediate_preempt: request & REQUEST_PREEMPT != 0,
             lazy_preempt: request & REQUEST_PREEMPT_LAZY != 0

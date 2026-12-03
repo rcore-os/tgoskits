@@ -1,0 +1,24 @@
+package = "arceos-driver-tests"
+target = "aarch64-unknown-none-softfloat"
+freestanding = true
+features = ["ax-std"]
+log = "Info"
+max_cpu_num = 4
+args = [
+    "-machine", "virt,gic-version=2",
+    "-cpu", "cortex-a72",
+    "-m", "512M",
+    "-smp", "4",
+    "-display", "none",
+    "-serial", "mon:stdio",
+    "-audiodev", "none,id=a0",
+    "-device", "virtio-sound-pci,audiodev=a0,streams=4",
+]
+
+timeout = 120
+uefi = false
+to_bin = true
+fail_regex = ["(?i)\\bpanic(?:ked)?\\b", "ACPICA_TEST_FAIL"]
+
+[[shell_check_steps]]
+success_regex = ["(?m)^DRIVERS_BATCH_OK batch=aarch64-virtio-sound selection=all\\s*$"]

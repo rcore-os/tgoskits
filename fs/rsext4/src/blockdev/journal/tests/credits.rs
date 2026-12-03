@@ -230,7 +230,7 @@ fn detached_reserved_handle_must_be_resolved_before_unmount() {
     assert_eq!(
         error.context(),
         Some(crate::ErrorContext::Operation {
-            op: "jbd2:unmount_with_reserved_handle"
+            op: "jbd2:checkpoint_with_reserved_handle"
         })
     );
     dev.free_reserved_transaction(reserved)

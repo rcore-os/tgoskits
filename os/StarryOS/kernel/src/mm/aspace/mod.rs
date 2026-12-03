@@ -6395,6 +6395,7 @@ impl AddrSpace {
 
     fn prepare_fault_materialization(
         plan: &PageFaultPlan,
+        mm_pin: Option<&MmPin>,
         request: PopulateRequest,
     ) -> Result<FaultMaterialization, FaultResult> {
         if let Some(page) = &plan.swapped {
@@ -6405,6 +6406,7 @@ impl AddrSpace {
         }
         match plan.operation.prepare_fault(
             plan.space_id,
+            mm_pin,
             request,
             plan.vma_flags,
             plan.access_flags,
@@ -6447,8 +6449,16 @@ impl AddrSpace {
             })
     }
 
-    fn prepare_page_fault(mut plan: PageFaultPlan) -> Result<PreparedPageFault, FaultResult> {
-        let mut materialization = Self::prepare_fault_materialization(&plan, plan.request)?;
+    fn prepare_page_fault(plan: PageFaultPlan) -> Result<PreparedPageFault, FaultResult> {
+        Self::prepare_page_fault_with_pin(plan, None)
+    }
+
+    fn prepare_page_fault_with_pin(
+        mut plan: PageFaultPlan,
+        mm_pin: Option<&MmPin>,
+    ) -> Result<PreparedPageFault, FaultResult> {
+        let mut materialization =
+            Self::prepare_fault_materialization(&plan, mm_pin, plan.request)?;
         let installed_owner = materialization.owner().and_then(|owner| {
             (owner.transition == PteOwnerTransition::Installed).then_some((
                 owner.va,
@@ -6515,7 +6525,7 @@ impl AddrSpace {
                         plan.request = fallback_request;
                         plan.range = fallback_request.range();
                         materialization =
-                            Self::prepare_fault_materialization(&plan, fallback_request)?;
+                            Self::prepare_fault_materialization(&plan, mm_pin, fallback_request)?;
                         let Some(owner) = materialization.owner() else {
                             Self::cancel_fault_materialization(&plan, materialization)?;
                             return Err(FaultResult::Retry);

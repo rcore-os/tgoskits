@@ -156,7 +156,7 @@ pub(crate) fn create_inode_at<B: BlockIo>(
         && request.mode & Ext4Inode::S_IFMT == Ext4Inode::S_IFLNK
         && target.len() >= fs.block_size()
     {
-        return Err(Ext4Error::invalid_input().with_operation("symlink:target_too_long"));
+        return Err(Ext4Error::name_too_long().with_operation("symlink:target_too_long"));
     }
     let counters_before = fs.group_counter_snapshot();
     fs.with_metadata_transaction(device, CREATE_TRANSACTION_CREDITS, |fs, device| {
