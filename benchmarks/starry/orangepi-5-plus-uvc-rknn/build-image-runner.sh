@@ -6,12 +6,50 @@ src_dir="${case_dir}/rknn-yolov8-image"
 build_dir="${src_dir}/build-rk3588-aarch64"
 host_test_build_dir="${src_dir}/build-host-selftest"
 install_dir="${src_dir}/install/rk3588_linux_aarch64/rknn_yolov8_image"
-cross_prefix="${CROSS_COMPILE:-aarch64-linux-gnu-}"
-cc="${CC:-${cross_prefix}gcc}"
-cxx="${CXX:-${cross_prefix}g++}"
 host_cc="${HOST_CC:-cc}"
 host_cxx="${HOST_CXX:-c++}"
 jobs="$(nproc)"
+toolchain_release=arm-gnu-toolchain-11.3.rel1-x86_64-aarch64-none-linux-gnu
+toolchain_cache="${src_dir}/build-toolchain"
+
+fetch_source() {
+  local url="$1" archive="$2" checksum="$3"
+  curl --fail --silent --show-error --location --retry 2 \
+    --connect-timeout 10 --max-time 180 --output "${archive}" "${url}"
+  printf '%s  %s\n' "${checksum}" "${archive}" | sha256sum -c -
+}
+
+prepare_default_toolchain() (
+  local toolchain="${toolchain_cache}/${toolchain_release}"
+  local base_url=https://developer.arm.com/-/media/Files/downloads/gnu/11.3.rel1/binrel
+  local staging
+
+  if [[ $(uname -s):$(uname -m) != Linux:x86_64 ]]; then
+    printf 'the pinned toolchain needs x86_64 Linux; specify a compatible CROSS_COMPILE or CC and CXX\n' >&2
+    exit 1
+  fi
+  mkdir -p "${toolchain_cache}"
+  exec 9>"${toolchain_cache}/install.lock"
+  flock 9
+  if [[ ! -x ${toolchain}/bin/aarch64-none-linux-gnu-gcc ||
+        ! -x ${toolchain}/bin/aarch64-none-linux-gnu-g++ ]]; then
+    staging=$(mktemp -d "${toolchain_cache}/.install.XXXXXX")
+    trap 'rm -rf -- "${staging}"' EXIT
+    fetch_source "${base_url}/${toolchain_release}.tar.xz" "${staging}/${toolchain_release}.tar.xz" \
+      50cdef6c5baddaa00f60502cc8b59cc11065306ae575ad2f51e412a9b2a90364
+    tar -xJf "${staging}/${toolchain_release}.tar.xz" -C "${staging}"
+    mv -T "${staging}/${toolchain_release}" "${toolchain}"
+  fi
+)
+
+if [[ -n ${CROSS_COMPILE:-}${CC:-}${CXX:-} ]]; then
+  cross_prefix="${CROSS_COMPILE:-aarch64-linux-gnu-}"
+else
+  prepare_default_toolchain
+  cross_prefix="${toolchain_cache}/${toolchain_release}/bin/aarch64-none-linux-gnu-"
+fi
+cc="${CC:-${cross_prefix}gcc}"
+cxx="${CXX:-${cross_prefix}g++}"
 
 command -v "${cc}" >/dev/null
 command -v "${cxx}" >/dev/null
@@ -20,17 +58,14 @@ command -v "${host_cxx}" >/dev/null
 command -v ctest >/dev/null
 
 cross_host="$("${cc}" -dumpmachine)"
-case "${cross_host}" in
-  aarch64*-linux-gnu) ;;
-  *) printf 'expected an AArch64 GNU/Linux compiler, got %s\n' "${cross_host}" >&2; exit 1 ;;
-esac
-
-fetch_source() {
-  local url="$1" archive="$2" checksum="$3"
-  curl --fail --silent --show-error --location --retry 2 \
-    --connect-timeout 10 --max-time 90 --output "${archive}" "${url}"
-  printf '%s  %s\n' "${checksum}" "${archive}" | sha256sum -c -
-}
+for compiler in "${cc}" "${cxx}"; do
+  machine="$("${compiler}" -dumpmachine)"
+  case "${machine}" in
+    aarch64*-linux-gnu) ;;
+    *) printf 'expected an AArch64 GNU/Linux compiler, %s targets %s\n' "${compiler}" "${machine}" >&2; exit 1 ;;
+  esac
+done
+printf 'Using RKNN cross compilers: %s, %s\n' "${cc}" "${cxx}"
 
 build_camera_runtime() {
   local work="${build_dir}/camera-runtime"

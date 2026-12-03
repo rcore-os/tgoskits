@@ -264,7 +264,7 @@ command = '''
 # to the tree predeployed in the persistent Linux rootfs at
 # /guest/npu_demo/ci-v2.
 echo "==> build the UVC + RKNN image runner"
-benchmarks/starry/orangepi-5-plus-uvc-rknn/build-image-runner.sh
+env -u CC -u CXX -u CROSS_COMPILE benchmarks/starry/orangepi-5-plus-uvc-rknn/build-image-runner.sh
 echo "==> Starry performance · OrangePi UVC + RKNN benchmark"
 target/debug/tg-xtask starry app board \
   -t benchmark/orangepi-5-plus-uvc-rknn \
