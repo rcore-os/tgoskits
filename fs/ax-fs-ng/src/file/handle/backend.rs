@@ -158,12 +158,7 @@ impl FileBackend {
         mut offset: u64,
     ) -> VfsResult<usize> {
         if io.flags().contains(NodeFlags::PACKET) {
-            let len = src.remaining();
-            if len > MAX_PACKET_RECORD {
-                return Err(VfsError::InvalidInput);
-            }
-            let mut record = alloc::vec![0; len];
-            src.read_exact(&mut record).map_err(io_error_to_vfs_error)?;
+            let record = Self::stage_record(src)?;
             return io.write_at(&record, offset);
         }
         let mut total = 0;
@@ -192,6 +187,17 @@ impl FileBackend {
         Ok(total)
     }
 
+    /// Copies an entire record before its backend can change any state.
+    fn stage_record(mut src: impl Read + IoBuf) -> VfsResult<alloc::vec::Vec<u8>> {
+        let len = src.remaining();
+        if len > MAX_PACKET_RECORD {
+            return Err(VfsError::InvalidInput);
+        }
+        let mut record = alloc::vec![0; len];
+        src.read_exact(&mut record).map_err(io_error_to_vfs_error)?;
+        Ok(record)
+    }
+
     /// Appends `src` to the end of the file. Returns `(bytes_written, new_end)`.
     pub fn append(&self, mut src: impl Read + IoBuf) -> VfsResult<(usize, u64)> {
         match self {
@@ -199,6 +205,10 @@ impl FileBackend {
                 .append_with_completion(src, |written| Self::finish_cached_write(cached, written)),
             Self::Opened { .. } => Err(VfsError::InvalidInput),
             Self::Direct(loc) => {
+                if loc.flags().contains(NodeFlags::PACKET) {
+                    let record = Self::stage_record(src)?;
+                    return loc.entry().as_file()?.append(&record);
+                }
                 let mut total = 0;
                 let mut end = loc.entry().as_file()?.len()?;
                 while src.remaining() > 0 {
