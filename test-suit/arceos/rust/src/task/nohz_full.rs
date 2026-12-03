@@ -1,6 +1,9 @@
 use std::{
     hint::spin_loop,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -9,8 +12,12 @@ use ax_std::os::arceos::{
     api::time::ax_monotonic_time,
     diagnostics::active_scheduler_tick_stopped,
     task::{
+        runtime::service::{SchedulerTickCpuTime, SchedulerTickGate, SchedulerTickWorkDisposition},
         sched::{CpuId, CpuSet, RtPriority, SchedulePolicy},
-        thread::{ThreadBuilder, current::set_current_thread_affinity},
+        thread::{
+            SwitchReason, ThreadBuilder, ThreadExtension, ThreadExtensionOps, ThreadId,
+            current::set_current_thread_affinity,
+        },
         time::{
             MonotonicDeadline,
             hard_timer::{
@@ -41,13 +48,14 @@ pub fn run() -> crate::TestResult {
     let fifo = ThreadBuilder::new("nohz-fifo".into())
         .policy(SchedulePolicy::fifo(RtPriority::new(80).unwrap()))
         .affinity(target.clone())
+        .extension(extension())
         .spawn(|| {
             // Let the secondary's Fair bootstrap task finish retiring even
             // when this higher-priority thread reached the CPU first.
             thread::sleep(Duration::from_millis(20));
             assert!(
                 active_scheduler_tick_stopped(),
-                "a running FIFO on the configured CPU must stop its periodic tick"
+                "a FIFO with a lifecycle-only extension must stop its periodic tick"
             );
             // SAFETY: this hard callback only publishes one atomic flag.
             let callback = unsafe {
@@ -92,13 +100,73 @@ pub fn run() -> crate::TestResult {
     // Fair cannot preempt the FIFO worker. It must still cause an owner kick
     // that reprograms the tick while FIFO keeps running without yielding.
     let fair = ThreadBuilder::new("nohz-fair".into())
-        .affinity(target)
+        .affinity(target.clone())
         .spawn(|| assert!(!active_scheduler_tick_stopped()))
         .unwrap();
     thread::sleep(Duration::from_millis(40));
     CHECK_RESTART.store(true, Ordering::Release);
     assert_eq!(fifo.join().unwrap(), 0);
     assert_eq!(fair.join().unwrap(), 0);
+    check_tick_services(target);
     set_current_thread_affinity(CpuSet::all(cpu_count)).unwrap();
     Ok(())
+}
+
+fn check_tick_services(target: CpuSet) {
+    let policy = SchedulePolicy::fifo(RtPriority::new(80).unwrap());
+    let accounting = Arc::new(SchedulerTickCpuTime::new());
+    let accounting_fifo = ThreadBuilder::new("nohz-tick-accounting".into())
+        .policy(policy)
+        .affinity(target.clone())
+        .extension(extension().with_scheduler_tick_cpu_time(accounting.clone()))
+        .spawn(move || {
+            assert!(!active_scheduler_tick_stopped());
+            let start = Instant::now();
+            while accounting.snapshot().system_ns() == 0 {
+                assert!(
+                    start.elapsed() < Duration::from_secs(2),
+                    "required CPU-time ticks were lost"
+                );
+                spin_loop();
+            }
+        })
+        .unwrap();
+    assert_eq!(accounting_fifo.join().unwrap(), 0);
+
+    let gate = Arc::new(SchedulerTickGate::new());
+    // SAFETY: the task-work callback ignores its data and always completes.
+    let extension = unsafe { extension().with_scheduler_tick_work(gate.clone(), tick_work) };
+    let tick_work_fifo = ThreadBuilder::new("nohz-tick-work".into())
+        .policy(policy)
+        .affinity(target)
+        .extension(extension)
+        .spawn(move || {
+            // Enabling this gate does not itself notify the CPU to restart a
+            // tick, so the registered capability must retain the tick.
+            assert!(!active_scheduler_tick_stopped());
+            gate.set_enabled(true);
+            assert!(!active_scheduler_tick_stopped());
+        })
+        .unwrap();
+    assert_eq!(tick_work_fifo.join().unwrap(), 0);
+}
+
+fn extension() -> ThreadExtension {
+    static OPS: ThreadExtensionOps = ThreadExtensionOps {
+        on_switch_in: switch_in,
+        on_switch_out: switch_out,
+        on_exit: event,
+        on_deadline_overrun: event,
+        drop: drop_data,
+    };
+    // SAFETY: all callbacks ignore their arguments and hold no owned data.
+    unsafe { ThreadExtension::new(0, &OPS) }
+}
+
+unsafe extern "Rust" fn switch_in(_: usize, _: ThreadId, _: SchedulePolicy, _: u64) {}
+unsafe extern "Rust" fn switch_out(_: usize, _: ThreadId, _: SwitchReason) {}
+unsafe extern "Rust" fn event(_: usize, _: ThreadId) {}
+unsafe extern "Rust" fn drop_data(_: usize) {}
+unsafe extern "Rust" fn tick_work(_: usize, _: ThreadId, _: u64) -> SchedulerTickWorkDisposition {
+    SchedulerTickWorkDisposition::Complete
 }

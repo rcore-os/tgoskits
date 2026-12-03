@@ -191,7 +191,7 @@ impl RunQueue {
         self.current().is_some_and(|current| {
             matches!(current.schedule_policy_ref(), SchedulePolicy::Fifo { .. })
                 && current.address_space().is_none()
-                && current.runtime_core().extension_view().is_none()
+                && !current.runtime_core().requires_periodic_scheduler_tick()
         }) && self.stop.is_none()
             && (!has_multiple_cpus || !self.has_fair())
             && self.deadline_members_are_empty()
