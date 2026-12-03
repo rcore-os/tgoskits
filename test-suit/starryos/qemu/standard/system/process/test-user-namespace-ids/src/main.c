@@ -328,6 +328,51 @@ static void run_isolated(void (*test)(void), const char *description)
     }
 }
 
+static void check_many_extents(void)
+{
+    int ready[2], configured[2];
+    CHECK_RET(pipe(ready), 0, "create namespace-ready notification");
+    CHECK_RET(pipe(configured), 0, "create map-publication notification");
+    fflush(NULL);
+    pid_t child = fork();
+    CHECK(child >= 0, "fork a multi-extent mapping observer");
+    if (child == 0) {
+        __fail = 0;
+        close(ready[0]); close(configured[1]);
+        CHECK_RET(syscall(SYS_unshare, CLONE_NEWUSER), 0, "create multi-extent target namespace");
+        CHECK_RET(write(ready[1], "r", 1), 1, "notify namespace creation");
+        char token;
+        CHECK_RET(read(configured[0], &token, 1), 1, "wait for complete map publication");
+        FILE *map = fopen("/proc/self/uid_map", "r");
+        CHECK(map != NULL, "read the published extent order");
+        if (map) {
+            for (unsigned index = 0; index < 6; index++) {
+                unsigned inside, outside, count;
+                CHECK(fscanf(map, "%u %u %u", &inside, &outside, &count) == 3 &&
+                      inside == 100 + index * 100 && outside == index && count == 1,
+                      "maps beyond inline capacity report extents in inside-ID order");
+            }
+            fclose(map);
+        }
+        CHECK_RET(syscall(SYS_getuid), 100, "sorted extents preserve stable identity lookup");
+        fflush(NULL);
+        _exit(__fail ? 1 : 0);
+    }
+    close(ready[1]); close(configured[0]);
+    if (child > 0) {
+        char token, path[64];
+        CHECK_RET(read(ready[0], &token, 1), 1, "wait for target namespace creation");
+        snprintf(path, sizeof(path), "/proc/%d/uid_map", child);
+        CHECK_RET(write_text(path, "600 5 1\n100 0 1\n500 4 1\n200 1 1\n400 3 1\n300 2 1\n"), 0,
+                  "parent installs a complete authorized multi-extent map");
+        CHECK_RET(write(configured[1], "c", 1), 1, "notify complete map publication");
+        int status = 0;
+        CHECK_RET(waitpid(child, &status, 0), child, "reap multi-extent observer");
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0, "multi-extent mapping contract");
+    }
+    close(ready[0]); close(configured[1]);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2) return check_exec_state(argv[1]);
@@ -341,6 +386,7 @@ int main(int argc, char **argv)
     CHECK_RET(syscall(SYS_setgroups, 1, &initial_group), 0, "seed an inherited supplementary group");
     run_isolated(run_mapping_case, "namespace mapping contract");
     run_isolated(run_open_authority_case, "per-open namespace authorization contract");
+    check_many_extents();
     const char *exec_modes[] = {"--exec-nonroot", "--exec-root", "--exec-root-nnp"};
     for (size_t index = 0; index < sizeof(exec_modes) / sizeof(exec_modes[0]); index++) {
         exec_mode = exec_modes[index];
