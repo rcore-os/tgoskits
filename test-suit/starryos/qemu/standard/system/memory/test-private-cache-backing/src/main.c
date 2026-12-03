@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -195,6 +196,57 @@ static void truncate_regrow_and_partial_eof(int fd, size_t page)
     require(syscall(SYS_munmap, bytes, page) == 0, "unmap partial EOF page");
 }
 
+static void concurrent_private_read_faults(size_t page)
+{
+    const size_t pages = 16;
+    const size_t len = pages * page;
+    const int workers = 6;
+    const int iters = 16;
+
+    char tmp_path[] = "/tmp/private-cache-faults-XXXXXX";
+    int fd = mkstemp(tmp_path);
+    require(fd >= 0, "create tmpfs file for concurrent private read faults");
+    unsigned char *buf = malloc(page);
+    require(buf != NULL, "allocate tmpfs page buffer");
+    for (size_t pg = 0; pg < pages; ++pg) {
+        memset(buf, (unsigned char)(0x80 + (pg & 0x3f)), page);
+        require(syscall(SYS_pwrite64, fd, buf, page, (off_t)(pg * page)) == (long)page,
+                "populate tmpfs page");
+    }
+    free(buf);
+    require(close(fd) == 0, "close prepared tmpfs file");
+
+    pid_t pids[6];
+    for (int w = 0; w < workers; ++w) {
+        pid_t pid = fork();
+        require(pid >= 0, "fork concurrent private read fault worker");
+        if (pid == 0) {
+            for (int iter = 0; iter < iters; ++iter) {
+                int rfd = open(tmp_path, O_RDONLY);
+                require(rfd >= 0, "worker open tmpfs file");
+                unsigned char *p = map_file(rfd, len, 0, PROT_READ);
+                for (size_t pg = 0; pg < pages; ++pg) {
+                    unsigned char expected = (unsigned char)(0x80 + (pg & 0x3f));
+                    require(p[pg * page] == expected,
+                            "concurrent private read fault byte mismatch");
+                }
+                require(syscall(SYS_munmap, p, len) == 0, "worker unmap tmpfs file");
+                require(close(rfd) == 0, "worker close tmpfs file");
+            }
+            _exit(0);
+        }
+        pids[w] = pid;
+    }
+
+    for (int w = 0; w < workers; ++w) {
+        int status = 0;
+        require(waitpid(pids[w], &status, 0) == pids[w], "wait concurrent worker");
+        require(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                "concurrent private read fault worker exited cleanly");
+    }
+    require(unlink(tmp_path) == 0, "unlink concurrent tmpfs test file");
+}
+
 int main(void)
 {
     long page_size = sysconf(_SC_PAGESIZE);
@@ -212,6 +264,7 @@ int main(void)
     relocate_inaccessible_pages(fd, page);
     truncate_regrow_and_partial_eof(fd, page);
     require(close(fd) == 0, "close test file");
+    concurrent_private_read_faults(page);
     puts("PRIVATE_CACHE_BACKING_PASSED");
     return 0;
 }

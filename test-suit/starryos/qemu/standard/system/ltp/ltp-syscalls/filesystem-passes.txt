@@ -15,3 +15,6 @@ rename06 tmpfs 1
 rename07 ext4 1
 statx12 ext4 4
 statx12 tmpfs 4
+fsync01 ext4 10
+fsync01 tmpfs 10
+fsync01 vfat 10

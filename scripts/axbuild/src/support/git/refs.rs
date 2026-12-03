@@ -32,7 +32,14 @@ pub(super) fn changed_paths_since_with_base(
         .args(git_safe_directory_args(workspace_root))
         .arg("-C")
         .arg(workspace_root)
-        .args(["diff", "--name-only", range.as_str(), "--"])
+        .args([
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            range.as_str(),
+            "--",
+        ])
         .output()
         .with_context(|| format!("failed to run git diff for `{range}`"))?;
     if !output.status.success() {
@@ -48,15 +55,15 @@ pub(super) fn changed_paths_since_with_base(
         );
     }
 
-    Ok((
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .map(PathBuf::from)
-            .collect(),
-        diff_base,
-    ))
+    let paths = String::from_utf8(output.stdout)
+        .context("git diff returned paths that are not valid UTF-8")?;
+    let paths = paths
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .collect();
+
+    Ok((paths, diff_base))
 }
 
 pub(super) fn resolve_since_diff_base(

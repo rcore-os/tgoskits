@@ -1,9 +1,4 @@
-#[cfg(any(
-    feature = "display",
-    feature = "input",
-    feature = "vsock",
-    feature = "audio-playback"
-))]
+#[cfg(any(feature = "display", feature = "input", feature = "vsock"))]
 use rdrive::Device;
 use rdrive::DriverGeneric;
 
@@ -30,7 +25,7 @@ where
     feature = "display",
     feature = "input",
     feature = "vsock",
-    feature = "audio-playback"
+    feature = "audio"
 ))]
 pub trait TakeRegistered {
     type Output;
@@ -38,12 +33,7 @@ pub trait TakeRegistered {
     fn take_registered(&mut self) -> Option<Self::Output>;
 }
 
-#[cfg(any(
-    feature = "display",
-    feature = "input",
-    feature = "vsock",
-    feature = "audio-playback"
-))]
+#[cfg(any(feature = "display", feature = "input", feature = "vsock"))]
 pub fn take_registered_device<T>(device: Device<T>) -> Option<T::Output>
 where
     T: TakeRegistered + 'static,

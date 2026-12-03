@@ -53,7 +53,7 @@ pub mod mmio;
 #[cfg(any(
     feature = "block",
     feature = "display",
-    feature = "audio-playback",
+    feature = "audio",
     feature = "input",
     feature = "net",
     feature = "usb",
@@ -68,6 +68,8 @@ mod registration;
 ))]
 mod sdhci_runtime;
 
+#[cfg(feature = "audio")]
+pub mod audio;
 #[cfg(feature = "block")]
 pub mod block;
 #[cfg(feature = "display")]
@@ -76,8 +78,6 @@ pub mod display;
 pub mod input;
 #[cfg(feature = "net")]
 pub mod net;
-#[cfg(feature = "audio-playback")]
-pub mod playback;
 #[cfg(feature = "vsock")]
 pub mod vsock;
 

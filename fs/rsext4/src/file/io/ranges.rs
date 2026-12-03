@@ -66,10 +66,16 @@ pub fn punch_hole_inode<B: BlockIo>(
     len: u64,
 ) -> Ext4Result<()> {
     let requested_end = checked_range_end(offset, len, "fallocate:punch_zero_length")?;
-    let mut inode = fs.get_inode_by_num(device, inode_num)?;
+    let inode = fs.get_inode_by_num(device, inode_num)?;
     if !inode.is_file() {
         return Err(Ext4Error::invalid_input().with_operation("fallocate:not_regular"));
     }
+    // A punch that reaches the size zeroes its EOF block up to the block's
+    // end, in place. An unfinished shrink may not have committed its new
+    // size yet, and the old size on disk still holds those bytes, so the
+    // shrink must commit and finish first.
+    finish_pending_truncate(device, fs, inode_num)?;
+    let mut inode = fs.get_inode_by_num(device, inode_num)?;
     if offset >= inode.size() {
         return Ok(());
     }

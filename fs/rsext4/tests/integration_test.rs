@@ -1473,7 +1473,7 @@ fn owned_symlink_target_and_its_terminating_zero_fit_in_one_block() {
             &one_block,
         )
         .expect_err("a target as long as a block leaves no room for its terminating zero");
-    assert_eq!(refused.kind(), Ext4ErrorKind::InvalidInput);
+    assert_eq!(refused.kind(), Ext4ErrorKind::NameTooLong);
     assert!(
         filesystem
             .lookup_child(
