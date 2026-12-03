@@ -12,6 +12,7 @@
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 struct sock_filter {
@@ -239,10 +240,10 @@ static _Thread_local volatile sig_atomic_t trap_arch;
 static _Thread_local volatile sig_atomic_t trap_tid;
 static _Thread_local volatile sig_atomic_t trap_ip_low;
 static _Thread_local volatile sig_atomic_t trap_ip_high;
+static _Thread_local volatile sig_atomic_t trap_return_value;
 
 static void syscall_trap_handler(int signo, siginfo_t *info, void *context)
 {
-    (void)context;
     uintptr_t ip = (uintptr_t)info->si_call_addr;
 
     trap_signo = signo;
@@ -254,6 +255,14 @@ static void syscall_trap_handler(int signo, siginfo_t *info, void *context)
     trap_ip_low = (sig_atomic_t)(uint32_t)ip;
     trap_ip_high = (sig_atomic_t)(uint32_t)(ip >> 32);
     trap_count++;
+#if defined(__x86_64__)
+    if (trap_return_value != 0) {
+        ucontext_t *frame = context;
+        frame->uc_mcontext.gregs[REG_RAX] = trap_return_value;
+    }
+#else
+    (void)context;
+#endif
 }
 
 static int install_query_action(unsigned int action)
@@ -303,8 +312,9 @@ static void expect_query_notification(unsigned int reason, pid_t tid,
     /* Linux syscall_rollback restores the original first argument. */
     long original_register = 0x1234L;
 #endif
-    expect_true(trap_count == expected_count && result == original_register,
-                "TRAP delivers once and preserves the original return register");
+    long expected_result = trap_return_value != 0 ? trap_return_value : original_register;
+    expect_true(trap_count == expected_count && result == expected_result,
+                "TRAP delivers once and restores the handler's return register");
     expect_true(trap_signo == SIGSYS && trap_code == 1
                     && (unsigned int)trap_reason == reason
                     && trap_syscall == SYS_getpgid
@@ -347,6 +357,10 @@ static void check_trap_notifications(void)
         return;
     }
     expect_query_notification(0xffffU, tid, 2);
+#if defined(__x86_64__)
+    trap_return_value = 0x4321;
+    expect_query_notification(0xffffU, tid, 3);
+#endif
     pthread_t worker;
     int error = pthread_create(&worker, NULL, query_notification_worker, NULL);
     if (error != 0) {
