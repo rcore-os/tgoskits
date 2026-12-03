@@ -248,6 +248,8 @@ static void test_send_signal_reaped_target(void)
     CHECK_ERR(x_pidfd_send_signal(pfd, SIGUSR1, NULL, 0), ESRCH,
               "reap 后 SIGUSR1 -> ESRCH");
     CHECK_ERR(x_pidfd_send_signal(pfd, 0, NULL, 0), ESRCH, "reap 后 signo=0 -> ESRCH");
+    CHECK_ERR(x_pidfd_send_signal(pfd, 256 + SIGUSR1, NULL, 0), ESRCH,
+              "reap 后无效 signo -> ESRCH");
     close(pfd);
     close(sync[1]);
 }
@@ -278,6 +280,10 @@ static void test_send_signal_bad_info_pointer(void)
     if (pfd >= 0) {
         CHECK_ERR(x_pidfd_send_signal(pfd, SIGUSR1, (void *)1, 0), EFAULT,
                   "info=(void*)1 -> EFAULT");
+        CHECK_ERR(x_pidfd_send_signal(pfd, 256 + SIGUSR1, (void *)1, 0), EFAULT,
+                  "signo=256+SIGUSR1 + bad info -> EFAULT");
+        CHECK_ERR(x_pidfd_send_signal(pfd, -256 + SIGUSR1, (void *)1, 0), EFAULT,
+                  "signo=-256+SIGUSR1 + bad info -> EFAULT");
         close(pfd);
     }
 }
