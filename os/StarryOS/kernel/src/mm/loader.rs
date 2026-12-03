@@ -1,6 +1,6 @@
 //! User address space management.
 
-use alloc::{borrow::ToOwned, collections::VecDeque, string::String, sync::Arc, vec, vec::Vec};
+use alloc::{borrow::ToOwned, collections::VecDeque, string::String, vec, vec::Vec};
 use core::{ffi::CStr, iter, mem::size_of};
 
 use ax_fs_ng::vfs::{CachedFile, FileBackend};
