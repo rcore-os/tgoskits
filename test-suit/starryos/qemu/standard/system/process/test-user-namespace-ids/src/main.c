@@ -211,6 +211,58 @@ static void run_open_authority_case(void)
         close(authorized_policy);
     }
     CHECK_RET(syscall(SYS_getuid), 1000, "mapping preserves the ordinary kernel identity");
+    CHECK_RET(syscall(SYS_chroot, "/"), 0, "normal helper initialization uses local chroot authority");
+    words[0].effective &= ~(1u << 18);
+    CHECK_RET(syscall(SYS_capset, &header, words), 0, "clear local chroot authority");
+    CHECK_ERR(syscall(SYS_chroot, "/"), EPERM, "chroot still checks the actual effective capability");
+}
+
+static const char *exec_mode;
+
+static void run_ordinary_exec_case(void)
+{
+    CHECK_RET(syscall(SYS_setresgid, 65534, 65534, 65534), 0, "prepare executable group identity");
+    CHECK_RET(syscall(SYS_setresuid, 65534, 65534, 65534), 0, "prepare executable user identity");
+    CHECK_RET(syscall(SYS_prctl, PR_SET_DUMPABLE, 1, 0, 0, 0), 0, "prepare executable proc ownership");
+    CHECK_RET(syscall(SYS_unshare, CLONE_NEWUSER), 0, "prepare executable namespace credential");
+    int local_root = strcmp(exec_mode, "--exec-nonroot") != 0;
+    CHECK_RET(write_text("/proc/self/uid_map", local_root ? "0 65534 1\n" : "1000 65534 1\n"), 0,
+              "map the executable identity independently of the initial UID");
+    struct capability_header header = {.version = 0x20080522};
+    struct capability_word words[2] = {0};
+    CHECK_RET(syscall(SYS_capget, &header, words), 0, "capture pre-exec capability state");
+    words[0].effective &= ~(1u << 21);
+    words[0].permitted &= ~(1u << 21);
+    CHECK_RET(syscall(SYS_capset, &header, words), 0, "drop administration before normal exec");
+    if (strcmp(exec_mode, "--exec-root-nnp") == 0) {
+        CHECK_RET(syscall(SYS_prctl, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0,
+                  "preserve no-new-privileges across namespace-root exec");
+    }
+    char *args[] = {"test-user-namespace-ids", (char *)exec_mode, NULL};
+    char *environment[] = {NULL};
+    syscall(SYS_execve, "/proc/self/exe", args, environment);
+    CHECK(0, "normal executable transition succeeds");
+}
+
+static int check_exec_state(const char *mode)
+{
+    TEST_START("namespace normal executable credential");
+    int local_root = strcmp(mode, "--exec-nonroot") != 0;
+    CHECK_RET(syscall(SYS_getuid), local_root ? 0 : 1000, "exec preserves namespace identity");
+    struct capability_header header = {.version = 0x20080522};
+    struct capability_word words[2] = {0};
+    CHECK_RET(syscall(SYS_capget, &header, words), 0, "read post-exec capability state");
+    const uint32_t admin = 1u << 21;
+    int restore_admin = strcmp(mode, "--exec-root") == 0;
+    CHECK(!!(words[0].permitted & admin) == restore_admin &&
+          !!(words[0].effective & admin) == restore_admin,
+          "ordinary exec follows mapped-root, bounding-set and no-new-privileges rules");
+    if (!local_root) {
+        CHECK(words[0].effective == 0 && words[0].permitted == 0 &&
+              words[1].effective == 0 && words[1].permitted == 0,
+              "ordinary nonroot exec clears nonambient namespace capabilities");
+    }
+    TEST_DONE();
 }
 
 static void run_isolated(void (*test)(void), const char *description)
@@ -231,8 +283,9 @@ static void run_isolated(void (*test)(void), const char *description)
     }
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    if (argc == 2) return check_exec_state(argv[1]);
     TEST_START("user namespace ID maps");
     credential_owner = getpid();
     CHECK_RET(socketpair(AF_UNIX, SOCK_DGRAM, 0, credential_pair), 0, "create credential identity peers");
@@ -243,6 +296,11 @@ int main(void)
     CHECK_RET(syscall(SYS_setgroups, 1, &initial_group), 0, "seed an inherited supplementary group");
     run_isolated(run_mapping_case, "namespace mapping contract");
     run_isolated(run_open_authority_case, "per-open namespace authorization contract");
+    const char *exec_modes[] = {"--exec-nonroot", "--exec-root", "--exec-root-nnp"};
+    for (size_t index = 0; index < sizeof(exec_modes) / sizeof(exec_modes[0]); index++) {
+        exec_mode = exec_modes[index];
+        run_isolated(run_ordinary_exec_case, exec_mode);
+    }
     check_ids(0, 0);
     close(credential_pair[0]);
     close(credential_pair[1]);
