@@ -107,6 +107,28 @@ static void run_mapping_case(void)
               "map numbers do not accept a leading plus sign");
     CHECK_ERR(write_text("/proc/self/uid_map", "\xc2\xa0" "1000 0 1\n"), EINVAL,
               "map separators use Linux ASCII whitespace");
+    char transaction[2050];
+    memset(transaction, ' ', sizeof(transaction));
+    memcpy(transaction, "1000 0 1", sizeof("1000 0 1") - 1);
+    transaction[2048] = '!';
+    int modes[] = {0, O_APPEND};
+    for (size_t index = 0; index < sizeof(modes) / sizeof(modes[0]); index++) {
+        int transaction_fd = open("/proc/self/uid_map", O_WRONLY | O_CLOEXEC | modes[index]);
+        CHECK(transaction_fd >= 0, "open an ID-map write transaction");
+        if (transaction_fd >= 0) {
+            CHECK_ERR(syscall(SYS_write, transaction_fd, transaction, sizeof(transaction)), EINVAL,
+                      "invalid write tail cannot publish a valid buffered prefix");
+            close(transaction_fd);
+        }
+        int empty_fd = open("/proc/self/uid_map", O_RDONLY | O_CLOEXEC);
+        CHECK(empty_fd >= 0, "observe the failed transaction result");
+        if (empty_fd >= 0) {
+            char value;
+            CHECK_RET(syscall(SYS_read, empty_fd, &value, 1), 0,
+                      "rejected transaction leaves the complete map unpublished");
+            close(empty_fd);
+        }
+    }
     static const char mapping[] = "4294968296\v0\t1\n\0\xff";
     CHECK_RET(write_bytes("/proc/self/uid_map", mapping, sizeof(mapping) - 1), 0,
               "map parsing preserves u32 conversion and stops at the first NUL");
