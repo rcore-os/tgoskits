@@ -16,8 +16,8 @@ fn main() {}
 #[cfg(feature = "arceos")]
 mod publisher {
     use arceos_ivshmem_pci::{
-        IvshmemDevice, IvshmemEndpoint, IvshmemError, IvshmemPeerRole, MessageRecordEndpoint,
-        ivshmem_close, ivshmem_open, ivshmem_recv, ivshmem_send,
+        IvshmemDevice, IvshmemDeviceError, IvshmemEndpoint, IvshmemError, IvshmemPeerRole,
+        MessageRecordEndpoint, ivshmem_close, ivshmem_open, ivshmem_recv, ivshmem_send,
     };
     use ax_std::{
         format, println,
@@ -36,6 +36,7 @@ mod publisher {
     const LOG_BODY_LIMIT: usize = 256;
     const SESSION_TIMEOUT: Duration = Duration::from_secs(30);
     const TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+    const PEER_CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
     const MESSAGE_SMOKE_MARKER: &str = "axvisor.ivshmem_case=arceos-message-smoke";
     const IVSHMEM_MIX_MARKER: &str = "axvisor.ivshmem_case=arceos-ivshmem-mix";
     const IVSHMEM_MESH_MARKER: &str = "axvisor.ivshmem_case=arceos-ivshmem-mesh";
@@ -135,6 +136,24 @@ mod publisher {
                     println!("ivshmem session event backend=ivshmem-pci source=event-status");
                 }
                 event_observed |= observed;
+            }
+        }
+
+        // Keep our incarnation published while the subscriber checks its outbound drain.
+        let close_started = Instant::now();
+        loop {
+            if close_started.elapsed() >= PEER_CLOSE_TIMEOUT {
+                return Err("timed out waiting for subscriber to close the session".into());
+            }
+            match endpoint.wait_for_progress() {
+                Ok(true) if !event_observed => {
+                    println!("ivshmem session event backend=ivshmem-pci source=event-status");
+                    event_observed = true;
+                }
+                Ok(_) => {}
+                // This wait wraps only the ready-session check's SessionLost in Message.
+                Err(IvshmemDeviceError::Message(_)) => break,
+                Err(error) => return Err(format!("failed to wait for subscriber close: {error}")),
             }
         }
 

@@ -7,6 +7,6 @@ features = [
 log = "Info"
 target = "aarch64-unknown-none-softfloat"
 vm_configs = [
-  "benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/guest-starry.toml",
+  "benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/guest-linux.toml",
   "benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/guest-zephyr.toml",
 ]

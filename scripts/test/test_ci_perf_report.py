@@ -69,7 +69,7 @@ class PerformanceReportTests(unittest.TestCase):
         )
         report = ci_perf_report.render_report(
             "test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem-benchmark",
-            "Board OrangePi 5 Plus · IVSHMEM Zephyr-Starry benchmark",
+            "Board OrangePi 5 Plus · IVSHMEM Zephyr-Linux benchmark",
             log_text,
         )
 
@@ -90,6 +90,34 @@ class PerformanceReportTests(unittest.TestCase):
                 {"name": "ivshmem-bench/receive/256KiB", "unit": "MB/s", "value": 1505.03},
                 {"name": "ivshmem-bench/send/1MiB", "unit": "MB/s", "value": 2287.42},
                 {"name": "ivshmem-bench/receive/1MiB", "unit": "MB/s", "value": 2045.21},
+            ],
+        )
+
+    def test_ivshmem_roundtrip_metrics_keep_their_own_series(self):
+        row = (
+            "[VM 1] [test_output] average sendBandwidth = 1000.23 MB/s, "
+            "average receiveBandwidth = 1500.34 MB/s, "
+            "testTime = 100, datasize = 262144"
+        )
+        log_text = "\n".join(
+            [
+                "[VM 1] AXVISOR_IVSHMEM_BENCH_MODE=roundtrip",
+                row,
+                "AXVISOR_IVSHMEM_BENCH_RESULT=PASS mode=roundtrip cases=4 testTime=100 "
+                "sent_bytes=1232076800 received_bytes=1232076800 verified_chunks=400",
+                row,
+            ]
+        )
+        report = ci_perf_report.render_report("board", "IVSHMEM", log_text)
+        self.assertIn("| datasize | Linux send (MiB/s) | Linux receive (MiB/s) | testTime |", report)
+        self.assertIn("| PASS | roundtrip | 4 | 100 | 1232076800 | 1232076800 | 400 |", report)
+        self.assertEqual(
+            ci_perf_report.render_benchmarks(log_text),
+            [
+                {"name": "ivshmem-roundtrip/linux-send/256KiB", "unit": "MiB/s", "value": 1000.23},
+                {"name": "ivshmem-roundtrip/linux-receive/256KiB", "unit": "MiB/s", "value": 1500.34},
+                {"name": "ivshmem-bench/send/256KiB", "unit": "MB/s", "value": 1000.23},
+                {"name": "ivshmem-bench/receive/256KiB", "unit": "MB/s", "value": 1500.34},
             ],
         )
 
