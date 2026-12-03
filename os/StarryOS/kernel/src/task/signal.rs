@@ -172,7 +172,13 @@ fn dump_user_crash_context(current: &UserTaskRef, uctx: &UserContext) {
         warn!(
             "user register dump:\n  rip={:#018x} rsp={:#018x} rflags={:#018x}\n  rax={:#018x} \
              rdi={:#018x} rsi={:#018x} rdx={:#018x}",
-            uctx.rip, uctx.rsp, uctx.rflags, uctx.regs.rax, uctx.regs.rdi, uctx.regs.rsi, uctx.regs.rdx,
+            uctx.rip,
+            uctx.rsp,
+            uctx.rflags,
+            uctx.regs.rax,
+            uctx.regs.rdi,
+            uctx.regs.rsi,
+            uctx.regs.rdx,
         );
     }
     #[cfg(target_arch = "loongarch64")]
@@ -863,6 +869,23 @@ pub(crate) fn send_signal_to_process_group_ref(
     }
 
     Ok(())
+}
+
+/// Publishes a forced signal for the pinned current user task.
+///
+/// Only this already-owned thread's pending queue is changed. The signal owner
+/// serializes shared dispositions with its mask and pending record; the normal
+/// return-to-user path owns any later group exit. No recipient selection or
+/// group-exit publication requires the clone/exit gate here.
+pub(crate) fn force_current_signal(current: &UserTaskRef, sig: SignalInfo) {
+    let thread = current.as_thread();
+    let signo = sig.signo();
+    let is_traced = thread.proc_data.ptrace_tracer_identity().is_some();
+    thread.signal().force_signal(sig, is_traced);
+    thread.signal().wake_sigwait(signo);
+    if !wake_exiting_signal_group(&thread.proc_data) {
+        current.interrupt();
+    }
 }
 
 /// Deliver a fatal signal raised by a synchronous exception (page
