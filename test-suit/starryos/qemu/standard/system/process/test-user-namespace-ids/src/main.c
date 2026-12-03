@@ -35,15 +35,20 @@ static void check_socket_ids(unsigned uid, unsigned gid)
           "ancillary identities are projected into the receiving namespace");
 }
 
-static int write_text(const char *path, const char *text)
+static int write_bytes(const char *path, const void *text, size_t length)
 {
     int fd = open(path, O_WRONLY | O_CLOEXEC);
     if (fd < 0) return -1;
-    ssize_t count = write(fd, text, strlen(text));
+    ssize_t count = write(fd, text, length);
     int error = errno;
     close(fd);
     errno = error;
-    return count == (ssize_t)strlen(text) ? 0 : -1;
+    return count == (ssize_t)length ? 0 : -1;
+}
+
+static int write_text(const char *path, const char *text)
+{
+    return write_bytes(path, text, strlen(text));
 }
 
 static void check_id_map_fd(int fd, unsigned inside, unsigned outside, unsigned expected_count)
@@ -97,8 +102,13 @@ static void run_mapping_case(void)
               "an uninitialized GID map disables supplementary group changes");
     CHECK_ERR(write_text("/proc/self/uid_map", "1000 0 0\n"), EINVAL,
               "a zero-sized ID extent is rejected before publication");
-    CHECK_RET(write_text("/proc/self/uid_map", "1000 0 1\n"), 0,
-              "map namespace UID 1000 to initial UID zero");
+    CHECK_ERR(write_text("/proc/self/uid_map", "+1000 0 1\n"), EINVAL,
+              "map numbers do not accept a leading plus sign");
+    CHECK_ERR(write_text("/proc/self/uid_map", "\xc2\xa0" "1000 0 1\n"), EINVAL,
+              "map separators use Linux ASCII whitespace");
+    static const char mapping[] = "4294968296\v0\t1\n\0\xff";
+    CHECK_RET(write_bytes("/proc/self/uid_map", mapping, sizeof(mapping) - 1), 0,
+              "map parsing preserves u32 conversion and stops at the first NUL");
     check_initial_map("uid", 1000);
     check_ids(1000, 65534);
     CHECK_ERR(write_text("/proc/self/uid_map", "2000 0 1\n"), EPERM,
@@ -129,6 +139,8 @@ static void run_mapping_case(void)
     int outer_map = open("/proc/self/uid_map", O_RDONLY | O_CLOEXEC);
     CHECK(outer_map >= 0, "open a UID map before changing namespace");
     CHECK_RET(syscall(SYS_unshare, CLONE_NEWUSER), 0, "create a nested user namespace");
+    CHECK_ERR(write_text("/proc/self/uid_map", "10 1000 1\n12 1000 1\n"), EINVAL,
+              "overlapping outside ranges leave the nested map unpublished");
     CHECK_RET(write_text("/proc/self/uid_map", "10 1000 1\n"), 0,
               "resolve the child UID map through the parent's map");
     CHECK_RET(write_text("/proc/self/setgroups", "deny\n"), 0, "disable nested setgroups");
@@ -148,6 +160,74 @@ static void run_mapping_case(void)
     if (inner_map >= 0) { check_id_map_fd(inner_map, 10, 1000, 1); close(inner_map); }
 }
 
+struct capability_header { uint32_t version; int pid; };
+struct capability_word { uint32_t effective, permitted, inheritable; };
+
+static void run_open_authority_case(void)
+{
+    CHECK_RET(syscall(SYS_setresgid, 65534, 65534, 65534), 0, "prepare ordinary group identity");
+    CHECK_RET(syscall(SYS_setresuid, 65534, 65534, 65534), 0, "prepare ordinary user identity");
+    CHECK_RET(syscall(SYS_unshare, CLONE_NEWUSER), 0, "ordinary user creates a user namespace");
+    struct capability_header header = {.version = 0x20080522};
+    struct capability_word words[2] = {0};
+    CHECK_RET(syscall(SYS_capget, &header, words), 0, "read namespace-local capabilities");
+    const uint32_t admin = 1u << 21;
+    CHECK((words[0].effective & admin) && (words[0].permitted & admin),
+          "new namespace credentials establish local administration authority");
+
+    words[0].effective &= ~admin;
+    CHECK_RET(syscall(SYS_capset, &header, words), 0, "temporarily clear effective local authority");
+    int denied_map = open("/proc/self/uid_map", O_WRONLY | O_CLOEXEC);
+    CHECK(denied_map >= 0, "opening uid_map alone does not require target authority");
+    int readable_policy = open("/proc/self/setgroups", O_RDONLY | O_CLOEXEC);
+    CHECK(readable_policy >= 0, "setgroups policy remains readable without administration authority");
+    if (readable_policy >= 0) close(readable_policy);
+    CHECK_ERR(open("/proc/self/setgroups", O_WRONLY | O_CLOEXEC), EACCES,
+              "setgroups write-open checks target authority");
+    words[0].effective |= admin;
+    CHECK_RET(syscall(SYS_capset, &header, words), 0, "restore effective authority from permitted set");
+    static const char mapping[] = "1000 65534 1\n";
+    if (denied_map >= 0) {
+        CHECK_ERR(write(denied_map, mapping, sizeof(mapping) - 1), EPERM,
+                  "uid_map write retains the opener credential snapshot");
+        close(denied_map);
+    }
+    int authorized_map = open("/proc/self/uid_map", O_WRONLY | O_CLOEXEC);
+    int authorized_policy = open("/proc/self/setgroups", O_WRONLY | O_CLOEXEC);
+    CHECK(authorized_map >= 0 && authorized_policy >= 0, "capture independently authorized opens");
+    words[0].effective &= ~admin;
+    CHECK_RET(syscall(SYS_capset, &header, words), 0, "drop current authority after successful opens");
+    if (authorized_map >= 0) {
+        CHECK_RET(write(authorized_map, mapping, sizeof(mapping) - 1), sizeof(mapping) - 1,
+                  "own-ID mapping uses authorized opener without an extra current-target check");
+        close(authorized_map);
+    }
+    if (authorized_policy >= 0) {
+        CHECK_RET(write(authorized_policy, "deny\n", 5), 5,
+                  "policy write preserves authority established by write-open");
+        close(authorized_policy);
+    }
+    CHECK_RET(syscall(SYS_getuid), 1000, "mapping preserves the ordinary kernel identity");
+}
+
+static void run_isolated(void (*test)(void), const char *description)
+{
+    fflush(NULL);
+    pid_t child = fork();
+    CHECK(child >= 0, "fork an isolated namespace observer");
+    if (child == 0) {
+        __fail = 0;
+        test();
+        fflush(NULL);
+        _exit(__fail ? 1 : 0);
+    }
+    if (child > 0) {
+        int status = 0;
+        CHECK_RET(waitpid(child, &status, 0), child, "reap namespace observer");
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0, description);
+    }
+}
+
 int main(void)
 {
     TEST_START("user namespace ID maps");
@@ -158,20 +238,8 @@ int main(void)
               0, "enable implicit credential delivery");
     gid_t initial_group = 0;
     CHECK_RET(syscall(SYS_setgroups, 1, &initial_group), 0, "seed an inherited supplementary group");
-    fflush(NULL);
-    pid_t child = fork();
-    CHECK(child >= 0, "fork an isolated mapping observer");
-    if (child == 0) {
-        __fail = 0;
-        run_mapping_case();
-        fflush(NULL);
-        _exit(__fail ? 1 : 0);
-    }
-    if (child > 0) {
-        int status = 0;
-        CHECK_RET(waitpid(child, &status, 0), child, "reap mapping observer");
-        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0, "namespace mapping contract");
-    }
+    run_isolated(run_mapping_case, "namespace mapping contract");
+    run_isolated(run_open_authority_case, "per-open namespace authorization contract");
     check_ids(0, 0);
     close(credential_pair[0]);
     close(credential_pair[1]);
