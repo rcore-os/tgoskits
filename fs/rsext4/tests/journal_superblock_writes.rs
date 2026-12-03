@@ -35,10 +35,10 @@ const FILE_BLOCKS: u64 = 4;
 /// transaction, as a checkpoint of only the shortfall did with 2101 writes.
 const MAXIMUM_JOURNAL_SUPERBLOCK_WRITES_PER_RING_FILL: usize = 8;
 /// The most cut points the power-cut test mounts. It cuts around every
-/// journal superblock write, so its cuts grow with them: 57 with a checkpoint
-/// of every committed transaction, 8141 with a checkpoint of only the
-/// shortfall, which took about 35 minutes. Past this cap the test stops
-/// before mounting anything.
+/// journal superblock write, so its cuts grow with them: about 60 with a
+/// checkpoint of every committed transaction, over 8000 with a checkpoint of
+/// only the shortfall, which took about 35 minutes. Past this cap the test
+/// stops before mounting anything.
 const MAXIMUM_CUTS: usize = 200;
 
 /// The journal superblock magic and its two block types, version 1 and version 2.
