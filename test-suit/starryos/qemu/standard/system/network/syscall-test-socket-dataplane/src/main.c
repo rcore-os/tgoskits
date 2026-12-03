@@ -153,10 +153,10 @@
  *  3. EAGAIN vs EWOULDBLOCK: POSIX 允许二者之一, 本测试在 [R5][RM5] 中
  *     同时接受。
  *
- *  4. MSG_TRUNC: 本测试未包含, 原因是在 Linux loopback UDP 上
- *     无法可靠地构造出 "缓冲区小于数据报但数据不丢失" 的场景
- *     (UDP 会直接丢弃超过 buf 的部分而不会返回 MSG_TRUNC,
- *     除非 socket 是 raw/netlink 等类型)。
+ *  4. MSG_TRUNC: [RM7] 已覆盖 recvmsg 输出 msg_flags 中的截断标志。
+ *     本测试尚未覆盖输入 MSG_TRUNC 返回 UDP 数据报完整长度的行为。
+ *     短缓冲接收若不带 MSG_PEEK，仍会消费整个数据报，
+ *     未复制的尾部会被丢弃。
  *
  *  5. MSG_WAITALL: 本测试未包含, 因为它对数据报 socket 无效果,
  *     而对流式 socket 的完整测试依赖更复杂的数据注入。
