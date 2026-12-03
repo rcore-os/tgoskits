@@ -50,10 +50,11 @@ impl<B: BlockIo> Jbd2Dev<B> {
         }
     }
 
-    /// Commits and checkpoints all buffered journal transactions during unmount.
+    /// Commits and checkpoints all buffered journal transactions, for unmount
+    /// and for a remount to read-only.
     pub fn umount_commit(&mut self) -> Ext4Result<()> {
         if !self.reserved_handles.is_empty() {
-            return Err(Ext4Error::busy().with_operation("jbd2:unmount_with_reserved_handle"));
+            return Err(Ext4Error::busy().with_operation("jbd2:checkpoint_with_reserved_handle"));
         }
         self.commit()?;
         self.checkpoint_all_pending_transactions()?;

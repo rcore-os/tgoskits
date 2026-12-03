@@ -210,6 +210,9 @@ impl FileLike for Inotify {
                 let mut written = 0;
                 while let Some(event) = state.queue.front() {
                     if dst.remaining_mut() < event.len() {
+                        if written == 0 {
+                            return Err(StarryError::InvalidInput);
+                        }
                         break;
                     }
                     written += dst.write(event)?;

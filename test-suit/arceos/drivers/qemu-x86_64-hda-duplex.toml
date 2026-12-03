@@ -1,0 +1,25 @@
+package = "arceos-driver-tests"
+target = "x86_64-unknown-none"
+freestanding = true
+features = ["ax-std"]
+log = "Info"
+max_cpu_num = 1
+args = [
+    "-machine", "q35",
+    "-cpu", "max",
+    "-m", "512M",
+    "-smp", "1",
+    "-display", "none",
+    "-serial", "mon:stdio",
+    "-device", "intel-hda,msi=off",
+    "-audiodev", "none,id=a0",
+    "-device", "hda-duplex,audiodev=a0",
+]
+
+timeout = 120
+uefi = true
+to_bin = true
+fail_regex = ["(?i)\\bpanic(?:ked)?\\b", "ACPICA_TEST_FAIL"]
+
+[[shell_check_steps]]
+success_regex = ["(?m)^DRIVERS_BATCH_OK batch=x86-q35-hda-duplex selection=all\\s*$"]

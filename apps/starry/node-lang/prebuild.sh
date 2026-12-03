@@ -137,9 +137,14 @@ install_node_offline() {
 verify_node() {
     [[ -x "$staging_root/usr/bin/node" ]] || { echo "prebuild: no /usr/bin/node after install" >&2; exit 4; }
     # Hard version gate: the carpet's v22-gated checks must run on real Node 22.
+    # The version query needs no JIT. Disabling it avoids a QEMU user-mode
+    # crash during V8 startup without changing how Node runs in the guest.
     local nodever
-    nodever="$(QEMU_LD_PREFIX="$staging_root" "$qemu_runner" -L "$staging_root" \
-        "$staging_root/usr/bin/node" -p 'process.versions.node' 2>/dev/null || true)"
+    if ! nodever="$(QEMU_LD_PREFIX="$staging_root" "$qemu_runner" -L "$staging_root" \
+        "$staging_root/usr/bin/node" --jitless -p 'process.versions.node')"; then
+        echo "prebuild: Node version probe failed" >&2
+        exit 5
+    fi
     case "$nodever" in
         22.*|2[3-9].*|[3-9][0-9].*) echo "prebuild: provisioned node v$nodever" ;;
         *) echo "prebuild: need Node >=22 but got '$nodever'" >&2; exit 5 ;;

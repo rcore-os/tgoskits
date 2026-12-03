@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "claw-test"
 version = "0.1.0"
+dependencies = [
+ "mock-anthropic",
+]
+
+[[package]]
+name = "mock-anthropic"
+version = "0.1.0"

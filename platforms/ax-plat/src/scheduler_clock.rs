@@ -406,6 +406,7 @@ pub(crate) unsafe fn offline_current_cpu(cpu_id: usize) -> Result<(), SchedulerC
     .map_err(|_| SchedulerClockError::CurrentCpuUnavailable)?
 }
 
+#[inline]
 pub(crate) unsafe fn source_current(calling_raw_clock: u64) -> Result<u64, SchedulerClockError> {
     if let Some(clock) = SCHEDULER_CLOCK.stable_source(calling_raw_clock) {
         return Ok(clock);

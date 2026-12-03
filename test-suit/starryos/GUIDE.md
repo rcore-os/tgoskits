@@ -220,6 +220,10 @@ scripts/test/ltp-syscalls/generate-common.sh \
 逻辑；wait 重启与信号通知确认修复的范围、源码依据和红绿证据分别记录在
 `MIGRATION.md` 第 7、8 节。
 
+最新续迁以同一 syscall 的正式 LTP 覆盖为接管条件。原生程序退出门禁时，
+LTP 未覆盖的输入和后置条件也随之移除，逐程序记录在 `migration.csv`。
+本轮范围与验证结果见 [`NEXT.md` 第 6 节](../../scripts/test/ltp-syscalls/NEXT.md#6-按系统调用接管)。
+
 定向运行累计 LTP 集合使用 `cargo xtask starry test qemu --arch <arch> -c qemu/system/ltp-syscalls`；
 只运行一个 LTP testcase 使用
 `cargo xtask starry test qemu --arch x86_64 -c qemu/system/ltp-syscalls/execve03`。
@@ -441,7 +445,7 @@ configure 入口，自动 `add_subdirectory()` 各个 subcase；每个 subcase �
 调试单个 system subcase 时，不需要新增 CLI 参数，直接复用 `-c/--test-case`：
 
 ```bash
-cargo xtask starry test qemu --arch x86_64 -c qemu/syscall-test-prlimit64
+cargo xtask starry test qemu --arch x86_64 -c qemu/system/syscall-test-rt_sigpending
 cargo xtask starry test qemu --arch x86_64 -c qemu/test-futex-race
 ```
 
@@ -610,7 +614,7 @@ nightly 性能用例在 `benchmarks/starry/network-throughput` 提供完整 HTTP
 app 的 `init.sh` 追加到该步骤中，下载 bootstrap、测试脚本和辅助程序后运行，
 不依赖固定网卡、固定 IP、固定网段或额外的板测启动脚本。
 
-`board-common/network-test` 的 `upload-source.c` 以 128 KiB 固定块生成零数据，
+`common/network` 的 `upload-source.c` 以 128 KiB 固定块生成零数据，
 按单调时钟运行指定时长，不落盘；CMake 将其编译并把脚本安装到每次运行的 session
 upload root。AKA 板测的 CMake 同时从 staging root 打包 curl 的目标 ELF 依赖。
 板端从 `${sessionFile:bin/...}` 和 `${sessionFile:share/curl-bundle.tar.gz}` 下载资产，使用 `${boardServerIp}:3000`
@@ -680,7 +684,7 @@ discovery 或 CI 启用。后续网络可用时移除 `.disabled` 后缀；其
 cargo xtask starry test qemu --arch riscv64
 cargo xtask starry test qemu --target riscv64gc-unknown-none-elf
 cargo xtask starry test qemu --arch x86_64 -c qemu/system
-cargo xtask starry test qemu --arch x86_64 -c qemu/syscall-test-prlimit64
+cargo xtask starry test qemu --arch x86_64 -c qemu/system/syscall-test-rt_sigpending
 
 # 列出发现的用例
 cargo xtask starry test qemu -l

@@ -7,18 +7,67 @@ warmup=$3
 marker=$4
 base_url="http://${server_ip}:3000/v1/tests"
 work_dir=$(mktemp -d) || exit 1
+source_pid=
 upload_pid=
 download_pid=
+source_status=not_started
+upload_status_code=not_started
+download_status_code=not_started
+record=
+
+stop_workers() {
+    # Abort only the three directly owned processes, including FIFO-open waits.
+    # KILL makes cancellation independent of worker signal handlers; wait below
+    # reaps each child before diagnostics or removal of its output files.
+    for worker_pid in "$source_pid" "$upload_pid" "$download_pid"; do
+        [ -z "$worker_pid" ] || kill -s KILL "$worker_pid" 2>/dev/null || :
+    done
+}
+
+wait_workers() {
+    if [ -n "$source_pid" ]; then
+        wait "$source_pid"
+        source_status=$?
+        source_pid=
+    fi
+    if [ -n "$upload_pid" ]; then
+        wait "$upload_pid"
+        upload_status_code=$?
+        upload_pid=
+    fi
+    if [ -n "$download_pid" ]; then
+        wait "$download_pid"
+        download_status_code=$?
+        download_pid=
+    fi
+}
 
 cleanup() {
-    [ -z "$upload_pid" ] || kill "$upload_pid" 2>/dev/null || true
-    [ -z "$download_pid" ] || kill "$download_pid" 2>/dev/null || true
+    result=$?
+    trap - EXIT
+    trap '' HUP INT TERM
+    stop_workers
+    wait_workers
+    if [ "$result" -ne 0 ]; then
+        printf 'worker results: source=%s upload=%s download=%s\n' \
+            "$source_status" "$upload_status_code" "$download_status_code"
+        for log_name in source.log upload.log upload.json download.log download.bytes record.log record.json; do
+            if [ -f "$work_dir/$log_name" ]; then
+                printf '%s:\n' "$log_name"
+                cat "$work_dir/$log_name"
+                printf '\n'
+            fi
+        done
+        printf 'last observed record: %s\n' "$record"
+        printf '%s_FAILED\n' "$marker"
+    fi
     rm -rf "$work_dir"
+    exit "$result"
 }
 trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
 
 fail() {
-    printf '%s_FAILED\n' "$marker"
     exit 1
 }
 
@@ -44,15 +93,25 @@ esac
 test_url="$base_url/$test_id"
 printf 'network test id=%s server=%s:3000 duration=%ss\n' "$test_id" "$server_ip" "$duration"
 
-(upload-source "$duration" | curl -fsS --connect-timeout 2 --max-time "$((duration + 30))" \
-    --upload-file - "$test_url/upload" >"$work_dir/upload.json") \
-    2>"$work_dir/upload.log" &
+mkfifo "$work_dir/upload.pipe" || fail
+# A signal between an asynchronous launch and its $! assignment must not
+# abandon an unregistered child. The handler itself leaves $! untouched.
+cancel_requested=0
+trap 'cancel_requested=1' HUP INT TERM
+curl -fsS --connect-timeout 2 --max-time "$((duration + 30))" \
+    --upload-file - "$test_url/upload" <"$work_dir/upload.pipe" \
+    >"$work_dir/upload.json" 2>"$work_dir/upload.log" &
 upload_pid=$!
+upload-source "$duration" >"$work_dir/upload.pipe" 2>"$work_dir/source.log" &
+source_pid=$!
+
 curl -fsS --connect-timeout 2 --max-time "$((duration + 30))" \
     "$test_url/download?duration_secs=$duration" -o /dev/null \
     -w '%{size_download}' >"$work_dir/download.bytes" \
     2>"$work_dir/download.log" &
 download_pid=$!
+trap 'exit 1' HUP INT TERM
+[ "$cancel_requested" -eq 0 ] || fail
 
 elapsed=0
 last_upload=0
@@ -62,7 +121,9 @@ download_stall=0
 upload_progressed=0
 download_progressed=0
 while [ "$elapsed" -le "$((duration + 20))" ]; do
-    record=$(curl -fsS --connect-timeout 2 --max-time 5 "$test_url") || fail
+    curl -fsS --connect-timeout 2 --max-time 5 "$test_url" \
+        >"$work_dir/record.json" 2>"$work_dir/record.log" || fail
+    record=$(cat "$work_dir/record.json") || fail
     upload_status=$(direction_field upload status)
     download_status=$(direction_field download status)
     upload_bytes=$(direction_bytes upload)
@@ -102,15 +163,22 @@ while [ "$elapsed" -le "$((duration + 20))" ]; do
     elapsed=$((elapsed + 1))
 done
 
-wait "$upload_pid" || { cat "$work_dir/upload.log"; fail; }
+# A successful upload consumes source EOF. Wait for curl first: if it fails,
+# stop the producer even when it is still opening/writing the FIFO.
+wait "$upload_pid"
+upload_status_code=$?
 upload_pid=
-wait "$download_pid" || { cat "$work_dir/download.log"; fail; }
-download_pid=
+if [ "$upload_status_code" -ne 0 ]; then
+    stop_workers
+fi
+wait_workers
+[ "$source_status" -eq 0 ] && [ "$upload_status_code" -eq 0 ] &&
+    [ "$download_status_code" -eq 0 ] || fail
 [ "$upload_status" = completed ] && [ "$download_status" = completed ] || fail
 [ "$upload_bytes" -gt 0 ] && [ "$download_bytes" -gt 0 ] || fail
 [ "$upload_progressed" = 1 ] && [ "$download_progressed" = 1 ] || fail
-source_bytes=$(sed -n 's/^BYTES=\([0-9][0-9]*\)$/\1/p' "$work_dir/upload.log")
-source_elapsed=$(sed -n 's/^ELAPSED_MS=\([0-9][0-9]*\)$/\1/p' "$work_dir/upload.log")
+source_bytes=$(sed -n 's/^BYTES=\([0-9][0-9]*\)$/\1/p' "$work_dir/source.log")
+source_elapsed=$(sed -n 's/^ELAPSED_MS=\([0-9][0-9]*\)$/\1/p' "$work_dir/source.log")
 client_download_bytes=$(cat "$work_dir/download.bytes")
 [ -n "$source_bytes" ] && [ "$source_bytes" = "$upload_bytes" ] || fail
 # The source clock starts before curl connects; server upload elapsed excludes that startup.

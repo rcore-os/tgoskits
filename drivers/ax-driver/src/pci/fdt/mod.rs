@@ -334,7 +334,8 @@ mod pci_list_devices {
 
     fn probe(probe: ProbePci<'_>) -> Result<(), OnProbeError> {
         let endpoint = probe.endpoint();
-        info!("PCIe endpoint: {} bars={:?}", endpoint, endpoint.bars());
+        let bars: [u32; 6] = core::array::from_fn(|slot| endpoint.read(0x10 + 4 * slot as u16));
+        info!("PCIe endpoint: {} BAR registers={bars:#010x?}", endpoint);
         Err(OnProbeError::NotMatch)
     }
 }
