@@ -48,7 +48,7 @@ wheel_sha256() {
 # 校验文件 SHA-256，不匹配时输出错误并返回非零。
 verify_sha256() {
     local path="$1" expected="$2" actual _
-    read -r actual _ < <(sha256sum "$path")
+    read -r actual _ < <(sha256sum < "$path") || return 1
     if [[ "$actual" != "$expected" ]]; then
         echo "error: SHA-256 mismatch for $path" >&2
         echo "  expected: $expected" >&2
@@ -69,8 +69,6 @@ trim_whitespace() {
 # 保持一致，优先级从高到低：PIPUV_APK_MIRROR（本应用单独覆盖）、STARRY_APK_MIRROR、
 # STARRY_APK_REGION 区域表（china/cn、local/lan、us/usa）、默认 dl-cdn。
 # 非法的 STARRY_APK_REGION 与 apk.rs 一样直接报错，不静默回退。
-# 与 apk.rs 的已知差异（pathological 输入，两边最终都失败、仅报错时机不同）：
-# mirror 缺少 http(s) scheme 或含内部空白时不做前置校验，由下载环节报错。
 alpine_mirror_base() {
     # 与 apk.rs 一致：只要 STARRY_APK_REGION 设置了非空值就先验证（大小写不敏感），
     # 非法值无论是否配置了显式镜像都报错；空白值视为未设置。
@@ -89,11 +87,14 @@ alpine_mirror_base() {
 
     for mirror in "${PIPUV_APK_MIRROR:-}" "${STARRY_APK_MIRROR:-}"; do
         mirror="$(trim_whitespace "$mirror")"
+        [[ -n "$mirror" ]] || continue
         while [[ "$mirror" == */ ]]; do mirror="${mirror%/}"; done
-        if [[ -n "$mirror" ]]; then
-            printf '%s\n' "$mirror"
-            return 0
+        if [[ ! "$mirror" =~ ^https?://[^/?#[:space:]]+(/[^?#[:space:]]*)?$ ]]; then
+            echo "error: invalid Alpine APK mirror base: $mirror (expected an HTTP(S) URL without query or fragment)" >&2
+            return 1
         fi
+        printf '%s\n' "$mirror"
+        return 0
     done
 
     case "${region:-us}" in
@@ -106,22 +107,37 @@ alpine_mirror_base() {
 rewrite_apk_repositories() {
     local mirror="$1"
     python3 - "$staging_root/etc/apk/repositories" "$mirror" <<'PY'
+import os
 from pathlib import Path
+import re
 import sys
 
 path = Path(sys.argv[1])
 mirror = sys.argv[2]
+explicit = any(os.environ.get(name, "").strip() for name in (
+    "PIPUV_APK_MIRROR", "STARRY_APK_MIRROR", "STARRY_APK_REGION",
+))
+repository = re.compile(
+    r"(?P<tag>@\S+[ \t]+)?https?://[^/\s]+/"
+    r"(?:\S*/)?(?P<suffix>(?:v[0-9]+\.[0-9]+|edge|latest-stable)/"
+    r"(?P<repo>main|community|testing))(?P<tail>/?(?:[ \t]+#.*)?)"
+)
 lines = []
-for line in path.read_text().splitlines(keepends=True):
+found_main = False
+for line in path.read_bytes().decode().splitlines(keepends=True):
     stripped = line.strip()
-    if not stripped or stripped.startswith("#") or "/alpine/" not in stripped:
+    match = repository.fullmatch(stripped)
+    if not match:
         lines.append(line)
         continue
+    tag = match["tag"] or ""
+    found_main |= not tag and match["repo"] == "main"
     leading = line[: len(line) - len(line.lstrip())]
     trailing = line[len(line.rstrip()) :]
-    suffix = stripped.split("/alpine/", 1)[1]
-    lines.append(f"{leading}{mirror}/{suffix}{trailing}")
-path.write_text("".join(lines))
+    lines.append(f"{leading}{tag}{mirror}/{match['suffix']}{match['tail']}{trailing}")
+if explicit and not found_main:
+    raise SystemExit(f"error: cannot apply Alpine APK mirror: no recognized untagged main repository in {path}")
+path.write_bytes("".join(lines).encode())
 PY
 }
 
@@ -208,7 +224,7 @@ install_python_packages() {
     local qemu_runner mirror_base
     qemu_runner="$(find_qemu_runner)"
     mirror_base="$(alpine_mirror_base)" || return 1
-    rewrite_apk_repositories "$mirror_base"
+    rewrite_apk_repositories "$mirror_base" || return 1
 
     # Copy host DNS config so apk can resolve hostnames inside qemu-user.
     if [[ -f /etc/resolv.conf ]]; then
@@ -299,8 +315,7 @@ copy_runtime_dependencies() {
 # x86_64/aarch64/riscv64: astral-sh static-musl release tarballs.
 # loongarch64: 固定版本的 Alpine v3.24 community apk（astral-sh 不提供 loong 二进制）。
 extract_uv_binary() {
-    local out="$1"
-    rm -f "$out"
+    local out="$1" uv_triple archive tmpd found
 
     case "$arch" in
         x86_64)  uv_triple="x86_64-unknown-linux-musl" ;;
@@ -312,123 +327,109 @@ extract_uv_binary() {
 
     if [[ "$arch" == "loongarch64" ]]; then
         # Alpine apk is a gzip tar; uv lives at usr/bin/uv.
-        local apk
-        apk="$(ensure_alpine_apk community uv uv-loongarch64 "$UV_LOONGARCH_APK_VERSION" "$UV_LOONGARCH_APK_SHA256")" || return 1
-        local tmpd; tmpd="$(mktemp -d)"
-        tar -xzf "$apk" -C "$tmpd" 2>/dev/null || true
-        local found
-        found="$(find "$tmpd" -name uv -type f 2>/dev/null | head -1)"
-        [[ -n "$found" ]] || { echo "error: uv not found inside $apk" >&2; exit 1; }
-        cp "$found" "$out"
-        rm -rf "$tmpd"
+        archive="$(ensure_alpine_apk community uv uv-loongarch64 "$UV_LOONGARCH_APK_VERSION" "$UV_LOONGARCH_APK_SHA256")" || return 1
     else
-        local tgz="$pipuv_download_dir/uv-$uv_triple.tar.gz"
+        archive="$asset_dir/uv-$uv_triple.tar.gz"
+        local cache="$pipuv_download_dir/uv-${UV_VERSION}-$uv_triple.tar.gz"
         local tgz_sha256
         tgz_sha256="$(uv_tarball_sha256 "$uv_triple")" || return 1
-        # 缓存命中同样校验固定哈希；损坏则删除重下。
-        if [[ -s "$tgz" ]]; then
-            if ! verify_sha256 "$tgz" "$tgz_sha256"; then
-                echo "[pip-uv prebuild] cached $(basename "$tgz") failed integrity check, re-downloading" >&2
-                rm -f "$tgz"
-            fi
-        fi
-        if [[ ! -s "$tgz" ]]; then
-            download_url "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-$uv_triple.tar.gz" "$tgz" || return 1
-            verify_sha256 "$tgz" "$tgz_sha256" || { rm -f "$tgz"; return 1; }
-        fi
-        local tmpd; tmpd="$(mktemp -d)"
-        tar -xzf "$tgz" -C "$tmpd"
-        local found
-        found="$(find "$tmpd" -name uv -type f 2>/dev/null | head -1)"
-        [[ -n "$found" ]] || { echo "error: uv not found inside $tgz" >&2; exit 1; }
-        cp "$found" "$out"
-        rm -rf "$tmpd"
+        stage_cached_asset "$cache" "$archive" "$tgz_sha256" \
+            "$pipuv_download_dir/uv-$uv_triple.tar.gz" download_url \
+            "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-$uv_triple.tar.gz" || return 1
     fi
 
-    chmod 0755 "$out"
-    [[ -s "$out" ]] || { echo "error: extracted uv binary is empty for $arch" >&2; exit 1; }
+    tmpd="$(mktemp -d "$asset_dir/extract.XXXXXX")" || return 1
+    tar -xzf "$archive" -C "$tmpd" || return 1
+    found="$(find "$tmpd" -type f -name uv -print -quit)" || return 1
+    [[ -n "$found" ]] || { echo "error: uv not found inside $archive" >&2; return 1; }
+    install -m0755 "$found" "$out" || return 1
+    [[ -s "$out" ]] || { echo "error: extracted uv binary is empty for $arch" >&2; return 1; }
+}
+
+publish_asset_cache() {
+    local path="$1" cache="$2" temporary
+    mkdir -p -- "$(dirname -- "$cache")" || return 1
+    temporary="$(mktemp -- "${cache}.tmp.XXXXXX")" || return 1
+    if ! cp -- "$path" "$temporary" || ! mv -fT -- "$temporary" "$cache"; then
+        rm -f -- "$temporary"
+        return 1
+    fi
+}
+
+# Verify the private file that this build will consume, not the shared cache path.
+stage_cached_asset() {
+    local cache="$1" path="$2" expected="$3" legacy="$4" candidate
+    shift 4
+    for candidate in "$cache" "$legacy"; do
+        [[ -f "$candidate" ]] || continue
+        if cp -- "$candidate" "$path" && verify_sha256 "$path" "$expected"; then
+            if [[ "$candidate" == "$cache" ]]; then
+                return 0
+            fi
+            if ! publish_asset_cache "$path" "$cache"; then
+                echo "[pip-uv prebuild] warning: could not migrate verified cache file $candidate to $cache" >&2
+            fi
+            return 0
+        fi
+        echo "[pip-uv prebuild] ignoring invalid cache file $candidate" >&2
+        rm -f -- "$path" || return 1
+    done
+    "$@" "$path" || return 1
+    verify_sha256 "$path" "$expected" || return 1
+    publish_asset_cache "$path" "$cache"
 }
 
 download_url() {
     local url="$1"
     local path="$2"
     python3 - "$url" "$path" <<'PY'
-import os
+import shutil
 import sys
-import tempfile
 import urllib.request
 
 url, path = sys.argv[1:]
-os.makedirs(os.path.dirname(path), exist_ok=True)
-fd, temporary = tempfile.mkstemp(prefix=".download-", dir=os.path.dirname(path))
 try:
-    with urllib.request.urlopen(url, timeout=60) as response, os.fdopen(fd, "wb") as output:
-        while chunk := response.read(1024 * 1024):
-            output.write(chunk)
-    os.replace(temporary, path)
+    with urllib.request.urlopen(url, timeout=60) as response, open(path, "wb") as output:
+        shutil.copyfileobj(response, output)
 except Exception as error:
     print(f"error: failed to download {url}: {error}", file=sys.stderr)
     raise SystemExit(1)
-finally:
-    if os.path.exists(temporary):
-        os.unlink(temporary)
 PY
 }
 
 ensure_pypi_wheel() {
-    local package="$1"
-    local version="$2"
-    local tag="${3:-py3}"
+    local package="$1" version="$2" tag="${3:-py3}"
     local filename="${package}-${version}-${tag}-none-any.whl"
-    local path="$pipuv_wheels_dir/$filename"
-    local expected
+    local path="$asset_dir/$filename" expected
     expected="$(wheel_sha256 "${package}-${version}")" || return 1
+    stage_cached_asset "$pipuv_wheels_dir/$filename" "$path" "$expected" "" \
+        download_pypi_wheel "$package" "$version" "$tag" "$expected" || return 1
+    printf '%s\n' "$path"
+}
 
-    # 缓存命中也校验固定哈希；校验失败视为损坏，删除后重新下载。
-    if [[ -s "$path" ]]; then
-        if verify_sha256 "$path" "$expected"; then
-            printf '%s\n' "$path"
-            return 0
-        fi
-        echo "[pip-uv prebuild] cached $filename failed integrity check, re-downloading" >&2
-        rm -f "$path"
-    fi
-
-    echo "[pip-uv prebuild] downloading $filename from PyPI..." >&2
-    python3 - "$package" "$version" "$tag" "$path" "$expected" <<'PY' || return 1
-import hashlib
+download_pypi_wheel() {
+    echo "[pip-uv prebuild] downloading $(basename "$5") from PyPI..." >&2
+    python3 - "$@" <<'PY'
 import json
-import os
+import shutil
 import sys
-import tempfile
 import urllib.request
 
-package, version, tag, path, expected = sys.argv[1:]
+package, version, tag, expected, path = sys.argv[1:]
 filename = f"{package}-{version}-{tag}-none-any.whl"
 metadata_url = f"https://pypi.org/pypi/{package}/{version}/json"
-os.makedirs(os.path.dirname(path), exist_ok=True)
-fd, temporary = tempfile.mkstemp(prefix=".wheel-", dir=os.path.dirname(path))
 try:
     with urllib.request.urlopen(metadata_url, timeout=30) as response:
         metadata = json.load(response)
     release = next(item for item in metadata["urls"] if item["filename"] == filename)
-    with urllib.request.urlopen(release["url"], timeout=60) as response:
-        data = response.read()
-    digest = hashlib.sha256(data).hexdigest()
-    if digest != expected or digest != release["digests"]["sha256"]:
-        raise ValueError(f"SHA-256 mismatch: {digest}")
-    with os.fdopen(fd, "wb") as output:
-        output.write(data)
-    os.replace(temporary, path)
+    if release["digests"]["sha256"] != expected:
+        raise ValueError("PyPI metadata does not match the pinned SHA-256")
+    with urllib.request.urlopen(release["url"], timeout=60) as response, open(path, "wb") as output:
+        shutil.copyfileobj(response, output)
 except Exception as error:
     print(f"error: failed to download {filename}: {error}", file=sys.stderr)
     raise SystemExit(1)
-finally:
-    if os.path.exists(temporary):
-        os.unlink(temporary)
 PY
-
-    printf '%s\n' "$path"
 }
 
 # 通过 Alpine v3.24 仓库的 APKINDEX 确认精确版本仍然存在后下载 apk。
@@ -436,22 +437,16 @@ PY
 # （Alpine 升级或下架）时在构建期给出明确错误，而不是静默产出与
 # test_pipuv.sh 版本检查不符的 guest。
 ensure_alpine_apk() {
-    local repo="$1"
-    local package="$2"
-    local cache_prefix="$3"
-    local expected_version="$4"
-    local expected_sha256="$5"
-    local apk="$pipuv_download_dir/${cache_prefix}-${expected_version}.apk"
+    local repo="$1" package="$2" cache_prefix="$3" expected_version="$4" expected_sha256="$5"
+    local filename="${cache_prefix}-${expected_version}.apk" path
+    path="$asset_dir/$filename"
+    stage_cached_asset "$pipuv_download_dir/$filename" "$path" "$expected_sha256" "" \
+        download_alpine_apk "$repo" "$package" "$expected_version" || return 1
+    printf '%s\n' "$path"
+}
 
-    if [[ -s "$apk" ]]; then
-        if verify_sha256 "$apk" "$expected_sha256"; then
-            printf '%s\n' "$apk"
-            return 0
-        fi
-        echo "[pip-uv prebuild] cached $(basename "$apk") failed integrity check, re-downloading" >&2
-        rm -f "$apk"
-    fi
-
+download_alpine_apk() {
+    local repo="$1" package="$2" expected_version="$3" path="$4"
     local mirror_base base_url
     mirror_base="$(alpine_mirror_base)" || return 1
     base_url="${mirror_base}/v3.24/${repo}/loongarch64"
@@ -493,13 +488,13 @@ raise SystemExit(1)
 PY
 
     echo "[pip-uv prebuild] downloading ${package}-${expected_version}.apk from Alpine v3.24..." >&2
-    download_url "${base_url}/${package}-${expected_version}.apk" "$apk" || return 1
-    verify_sha256 "$apk" "$expected_sha256" || { rm -f "$apk"; return 1; }
-    printf '%s\n' "$apk"
+    download_url "${base_url}/${package}-${expected_version}.apk" "$path"
 }
 
-inject_offline_assets() {
-    local wheels_dst="$overlay_dir/opt/wheels"
+inject_offline_assets() (
+    local asset_dir wheels_dst="$overlay_dir/opt/wheels"
+    asset_dir="$(mktemp -d "$staging_root/.pip-uv-assets.XXXXXX")"
+    trap 'rm -rf -- "$asset_dir"' EXIT
     mkdir -p "$wheels_dst"
 
     # 1) pip wheel (26.1.2) -> /opt/wheels and ensurepip bundled dir (for self-bootstrap)
@@ -528,10 +523,8 @@ inject_offline_assets() {
     done
 
     # 3) per-arch uv binary -> /usr/local/bin/uv
-    local uv_tmp="$workspace/target/uv-$arch.bin"
-    extract_uv_binary "$uv_tmp"
-    install -Dm0755 "$uv_tmp" "$overlay_dir/usr/local/bin/uv"
-    rm -f "$uv_tmp"
+    mkdir -p "$overlay_dir/usr/local/bin"
+    extract_uv_binary "$overlay_dir/usr/local/bin/uv"
 
     # 3b) loongarch64 的 uv 是 Alpine v3.24 的*动态链接*构建（astral-sh 不提供
     # loong 静态二进制），运行时依赖 libbz2.so.1。libc.musl 与 libgcc_s.so.1 已在
@@ -541,17 +534,17 @@ inject_offline_assets() {
     if [[ "$arch" == "loongarch64" ]]; then
         local bz2_apk
         bz2_apk="$(ensure_alpine_apk main libbz2 libbz2-loongarch64 "$LIBBZ2_LOONGARCH_APK_VERSION" "$LIBBZ2_LOONGARCH_APK_SHA256")" || exit 1
-        local bz2_tmp; bz2_tmp="$(mktemp -d)"
-        tar -xzf "$bz2_apk" -C "$bz2_tmp" 2>/dev/null || true
+        local bz2_tmp; bz2_tmp="$(mktemp -d "$asset_dir/extract.XXXXXX")"
+        tar -xzf "$bz2_apk" -C "$bz2_tmp" || return 1
         mkdir -p "$overlay_dir/usr/lib"
         local bz2_staged=0
         while IFS= read -r so; do cp -a "$so" "$overlay_dir/usr/lib/"; bz2_staged=1; done \
             < <(find "$bz2_tmp" -name 'libbz2.so*')
-        [[ "$bz2_staged" == 1 ]] || { echo "error: libbz2.so* not found inside $bz2_apk" >&2; rm -rf "$bz2_tmp"; exit 1; }
+        [[ "$bz2_staged" == 1 ]] || { echo "error: libbz2.so* not found inside $bz2_apk" >&2; exit 1; }
         rm -rf "$bz2_tmp"
         echo "[pip-uv prebuild] staged libbz2.so* into overlay for loongarch64 dynamic uv"
     fi
-}
+)
 
 populate_overlay() {
     copy_file_to_overlay /usr/bin/python3 0755
