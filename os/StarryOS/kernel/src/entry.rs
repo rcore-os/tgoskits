@@ -92,7 +92,8 @@ pub fn init_candidates(paths: &[String], init_args: &[String], envs: &[String]) 
     let prepared_image = image_builder
         .finish(loaded_image)
         .expect("loaded init image token no longer matches its address space");
-    let (uspace, entry_vaddr, ustack_top, auxv, credentials) = prepared_image.into_parts();
+    let (uspace, entry_vaddr, ustack_top, auxv, credential_transition) =
+        prepared_image.into_parts();
 
     let uctx = UserContext::new(entry_vaddr.into(), ustack_top, 0);
 
@@ -146,6 +147,7 @@ pub fn init_candidates(paths: &[String], init_args: &[String], envs: &[String]) 
             TidNumber::try_from(pid).expect("init TID must be non-zero"),
         ),
     );
+    proc.set_dumpable(i32::from(credential_transition.dumpable));
     // SAFE-EXPECT: failing to attach init would violate the kernel's process accounting invariant.
     crate::cgroup::attach_initial_process(&identity)
         .expect("Failed to attach init process to cgroup root");
@@ -159,7 +161,7 @@ pub fn init_candidates(paths: &[String], init_args: &[String], envs: &[String]) 
         identity.clone(),
         tid_lease,
         proc,
-        Some(credentials),
+        Some(credential_transition.credentials),
         starry_signal::SignalSet::default(),
         scope,
     )

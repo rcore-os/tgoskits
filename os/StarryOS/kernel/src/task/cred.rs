@@ -75,10 +75,12 @@ pub struct Cred {
     keep_capabilities: bool,
 }
 
-/// One immutable executable credential and its matching ELF security decision.
+/// One prepared executable credential and its matching execution policy.
 pub(crate) struct PreparedOrdinaryExec {
     pub(crate) credentials: Arc<Cred>,
     pub(crate) secure_execution: bool,
+    pub(crate) dumpable: bool,
+    pub(crate) clear_parent_death_signal: bool,
 }
 
 impl Cred {
@@ -251,9 +253,19 @@ impl Cred {
         next.clear_exec_keep_capabilities();
         next.sanitize_capabilities();
         let secure_execution = group_changed || next.uid != next.euid || next.gid != next.egid;
+        // Linux's credential commit can revoke these independently of AT_SECURE,
+        // including an ordinary root exec that restores permitted capabilities.
+        let commit_revoke = self.euid != next.euid
+            || self.egid != next.egid
+            || self.fsuid != next.fsuid
+            || self.fsgid != next.fsgid
+            || next.cap_permitted & !self.cap_permitted != 0;
+        let dumpable = self.uid == self.euid && self.gid == self.egid && !commit_revoke;
         Ok(PreparedOrdinaryExec {
             credentials: super::allocation::try_arc(next)?,
             secure_execution,
+            dumpable,
+            clear_parent_death_signal: secure_execution || commit_revoke,
         })
     }
 

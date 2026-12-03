@@ -369,6 +369,15 @@ fn do_execve(
     // Shared robust locks must report owner death before that mapping is lost.
     crate::task::release_robust_futexes(curr);
 
+    // Revoke inspection and parent-death policy before publishing the new
+    // image or credential. All fallible preparation and sibling teardown ended.
+    if !prepared_credentials.dumpable {
+        proc_data.set_dumpable(0);
+    }
+    if prepared_credentials.clear_parent_death_signal {
+        thr.set_pdeathsig(0);
+    }
+
     // Publish only this process's new MM. CLONE_VM peers keep their owner.
     commit_address_space_handoff(
         || proc_data.stage_memory_replacement(prepared_memory),
@@ -378,7 +387,10 @@ fn do_execve(
 
     // Publish the already prepared, namespace-scoped credential only after
     // the executable image is committed. Failed exec retains the old snapshot.
-    thr.set_cred_single(prepared_credentials);
+    thr.set_cred_single(prepared_credentials.credentials);
+    if prepared_credentials.dumpable {
+        proc_data.set_dumpable(1);
+    }
 
     curr.set_name(&new_name);
     proc_data.set_exe_path(new_exe_path);

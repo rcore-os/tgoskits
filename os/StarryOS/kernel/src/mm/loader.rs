@@ -19,7 +19,7 @@ use crate::{
         aspace::{AddrSpace, AddressSpaceId, MappingOperation, VmEpoch},
     },
     sync::Mutex,
-    task::Cred,
+    task::{Cred, PreparedOrdinaryExec},
 };
 
 /// Largest argv/envp stack image accepted by execve.
@@ -106,7 +106,7 @@ pub struct LoadedUserImage {
     entry: VirtAddr,
     stack: VirtAddr,
     auxv: Vec<AuxEntry>,
-    credentials: Arc<Cred>,
+    credential_transition: PreparedOrdinaryExec,
 }
 
 /// A fully loaded image that has not yet crossed exec's point of no return.
@@ -116,19 +116,27 @@ pub struct PreparedUserImage {
     entry: VirtAddr,
     stack: VirtAddr,
     auxv: Vec<AuxEntry>,
-    credentials: Arc<Cred>,
+    credential_transition: PreparedOrdinaryExec,
 }
 
 impl PreparedUserImage {
     /// Consumes the unpublished typestate immediately before the caller creates
     /// the first [`super::MmHandle`] and installs it in a process transaction.
-    pub fn into_parts(self) -> (AddrSpace, VirtAddr, VirtAddr, Vec<AuxEntry>, Arc<Cred>) {
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        AddrSpace,
+        VirtAddr,
+        VirtAddr,
+        Vec<AuxEntry>,
+        PreparedOrdinaryExec,
+    ) {
         (
             self.aspace,
             self.entry,
             self.stack,
             self.auxv,
-            self.credentials,
+            self.credential_transition,
         )
     }
 }
@@ -147,7 +155,7 @@ impl UserImageBuilder {
             entry: loaded.entry,
             stack: loaded.stack,
             auxv: loaded.auxv,
-            credentials: loaded.credentials,
+            credential_transition: loaded.credential_transition,
         })
     }
 }
@@ -872,13 +880,13 @@ pub fn load_user_app(
         load_user_app_with_depth(&mut builder.aspace, loc, path, args, envs, context, 0)
     });
     match result {
-        Ok((entry, stack, auxv, credentials)) => Ok(LoadedUserImage {
+        Ok((entry, stack, auxv, credential_transition)) => Ok(LoadedUserImage {
             space_id: builder.aspace.address_space_id(),
             epoch: builder.aspace.vm_epoch(),
             entry,
             stack,
             auxv,
-            credentials,
+            credential_transition,
         }),
         Err(load_error) => {
             // This is an explicit, fallible abort in process context.  Drop is
@@ -935,7 +943,7 @@ fn load_user_app_with_depth(
     envs: &[String],
     context: ExecCredentialContext<'_>,
     interpreter_depth: usize,
-) -> StarryResult<(VirtAddr, VirtAddr, Vec<AuxEntry>, Arc<Cred>)> {
+) -> StarryResult<(VirtAddr, VirtAddr, Vec<AuxEntry>, PreparedOrdinaryExec)> {
     let ExecCredentialContext {
         credentials: cred,
         no_new_privileges,
@@ -1016,7 +1024,7 @@ fn load_user_app_with_depth(
         }
     }
     let prepared_credentials = cred.prepare_ordinary_exec(no_new_privileges)?;
-    let credentials = prepared_credentials.credentials;
+    let credentials = &prepared_credentials.credentials;
     let (uid, euid, gid, egid) = {
         let namespace = credentials.user_namespace().lock_irqsave();
         (
@@ -1080,5 +1088,5 @@ fn load_user_app_with_depth(
         MappingOperation::new_alloc(heap_start, PAGE_SIZE_4K, "[heap]"),
     )?;
 
-    Ok((entry, user_sp, auxv, credentials))
+    Ok((entry, user_sp, auxv, prepared_credentials))
 }
