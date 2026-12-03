@@ -1000,7 +1000,8 @@ fn load_user_app_with_depth(
             Err(error) => return Err(error.into()),
         }
     }
-    let credentials = cred.prepare_ordinary_exec(no_new_privileges)?;
+    let prepared_credentials = cred.prepare_ordinary_exec(no_new_privileges)?;
+    let credentials = prepared_credentials.credentials;
     let (uid, euid, gid, egid) = {
         let namespace = credentials.user_namespace().lock_irqsave();
         (
@@ -1025,7 +1026,7 @@ fn load_user_app_with_depth(
         AuxEntry::new(AuxType::EGID, egid as usize),
         AuxEntry::new(
             AuxType::SECURE,
-            usize::from(credentials.uid != credentials.euid || credentials.gid != credentials.egid),
+            usize::from(prepared_credentials.secure_execution),
         ),
     ]);
 

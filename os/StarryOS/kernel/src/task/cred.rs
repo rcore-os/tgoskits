@@ -75,6 +75,12 @@ pub struct Cred {
     keep_capabilities: bool,
 }
 
+/// One immutable executable credential and its matching ELF security decision.
+pub(crate) struct PreparedOrdinaryExec {
+    pub(crate) credentials: Arc<Cred>,
+    pub(crate) secure_execution: bool,
+}
+
 impl Cred {
     /// Return the mask of all Linux capabilities known to this kernel.
     pub const fn cap_mask() -> u64 {
@@ -209,15 +215,24 @@ impl Cred {
     }
 
     /// Normal executable transition; file set-ID and file capabilities are separate inputs.
-    pub(crate) fn prepare_ordinary_exec(&self, no_new_privileges: bool) -> StarryResult<Arc<Self>> {
+    pub(crate) fn prepare_ordinary_exec(
+        &self,
+        no_new_privileges: bool,
+    ) -> StarryResult<PreparedOrdinaryExec> {
         let mut next = self.clone();
+        // Linux compares the executable's effective group with the old
+        // filesystem/supplementary groups even without a set-ID executable.
+        let group_changed = !self.in_group(self.egid);
+        if group_changed {
+            next.cap_ambient = 0;
+        }
         let root_uid = self.user_namespace.lock_irqsave().to_kernel_uid(0);
         let is_root = |id| root_uid == Some(id);
         let root_enabled = self.securebits & SECBIT_NOROOT == 0;
         let permitted = if root_enabled && (is_root(self.uid) || is_root(self.euid)) {
-            self.cap_bounding | self.cap_inheritable | self.cap_ambient
+            self.cap_bounding | self.cap_inheritable | next.cap_ambient
         } else {
-            self.cap_ambient
+            next.cap_ambient
         };
         next.cap_permitted = if no_new_privileges {
             permitted & self.cap_permitted
@@ -227,7 +242,7 @@ impl Cred {
         next.cap_effective = if root_enabled && is_root(self.euid) {
             next.cap_permitted
         } else {
-            self.cap_ambient
+            next.cap_ambient
         };
         next.suid = self.euid;
         next.fsuid = self.euid;
@@ -236,7 +251,11 @@ impl Cred {
         next.securebits &= !SECBIT_KEEP_CAPS;
         next.keep_capabilities = false;
         next.sanitize_capabilities();
-        Ok(super::allocation::try_arc(next)?)
+        let secure_execution = group_changed || next.uid != next.euid || next.gid != next.egid;
+        Ok(PreparedOrdinaryExec {
+            credentials: super::allocation::try_arc(next)?,
+            secure_execution,
+        })
     }
 
     /// Recompute capability state after UID/GID credential changes.
