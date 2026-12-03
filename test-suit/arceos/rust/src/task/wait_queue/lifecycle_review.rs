@@ -89,8 +89,12 @@ fn cancellation_is_deferred() {
     let mut tokens = Some((prepared, staged.stage().unwrap(), last_token));
     let done = Arc::new(AtomicBool::new(false));
     let irq_done = Arc::clone(&done);
-    // SAFETY: dropping creation tokens only publishes preallocated nodes. The
-    // timer service owns callback destruction; this callback never blocks.
+    // SAFETY: the coordinator holds the sole cancellation consumer at the
+    // `pause_exit` gate until `irq_done`. The queued core and the registry
+    // therefore still own the thread while each token drops its management
+    // handle, including the handle's reap-signal reference. These drops only
+    // publish preallocated cancellations and release non-final references.
+    // The timer service owns callback destruction.
     let callback = unsafe {
         HardKernelTimerCallback::new(Box::new(move |_| {
             drop(tokens.take());

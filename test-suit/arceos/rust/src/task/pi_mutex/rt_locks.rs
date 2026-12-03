@@ -8,7 +8,11 @@ pub(super) fn run() {
     nested_migration_defers_remote_affinity();
     local_lock_serializes_preempting_tasks();
     semaphore_grants_and_cancellation();
+    semaphore_priority_order();
+    semaphore_priority_snapshot();
+    semaphore_priority_cancellation();
     semaphore_hard_irq_release();
+    semaphore_priority_hard_irq_release();
 }
 
 fn pi_boost_checks_current_priority() {
@@ -497,6 +501,622 @@ fn semaphore_grants_and_cancellation() {
     assert!(!semaphore.try_down());
 }
 
+fn semaphore_priority_order() {
+    use ax_std::os::arceos::task::{
+        sched::{RtPriority, SchedulePolicy},
+        sync::{RawSpinLock, RtSemaphore, RtSemaphoreError, Semaphore},
+        thread::ThreadState,
+    };
+    let parent = ax_std::os::arceos::task::thread::current::current_thread_handle().unwrap();
+    let original_affinity = parent.affinity().unwrap();
+    pin_current_to_cpu(0);
+    let fifo = |priority| SchedulePolicy::fifo(RtPriority::new(priority).unwrap());
+
+    // A blocking acquisition rejects a non-FIFO/RR base policy before it
+    // touches the public permit count.
+    let unsupported = Arc::new(RtSemaphore::new(1));
+    let rejected = Arc::new(AtomicBool::new(false));
+    let probe = {
+        let unsupported = Arc::clone(&unsupported);
+        let rejected = Arc::clone(&rejected);
+        ax_std::os::arceos::thread::builder("rt-sem-reject".into())
+            .affinity(cpu_mask(0))
+            .policy(SchedulePolicy::default())
+            .spawn(move || {
+                assert!(matches!(
+                    unsupported.down(),
+                    Err(RtSemaphoreError::UnsupportedPolicy(_))
+                ));
+                rejected.store(true, Ordering::Release);
+            })
+            .unwrap()
+    };
+    wait_until(
+        || rejected.load(Ordering::Acquire),
+        "non-RT blocking acquisition must be rejected",
+    );
+    probe.join().unwrap();
+    assert!(
+        unsupported.try_down(),
+        "rejected acquisition must leave the public permit available"
+    );
+    assert!(!unsupported.try_down());
+
+    // The default instance still hands the permit to the first registrant.
+    let default = Arc::new(Semaphore::new(0));
+    let winner = Arc::new(AtomicUsize::new(0));
+    let default_low = spawn_semaphore_waiter("sem-default-low", fifo(20), &default, &winner, 1);
+    wait_until(
+        || default_low.state() == ThreadState::Blocked,
+        "default low-priority waiter must queue",
+    );
+    let default_high = spawn_semaphore_waiter("sem-default-high", fifo(80), &default, &winner, 2);
+    wait_until(
+        || default_high.state() == ThreadState::Blocked,
+        "default high-priority waiter must queue",
+    );
+    {
+        let exclusion = RawSpinLock::new(());
+        let _guard = exclusion.lock_irqsave();
+        default.up().unwrap();
+        assert!(
+            !default.try_down(),
+            "a FIFO grant reserved for the first waiter cannot be stolen"
+        );
+    }
+    wait_until(
+        || winner.load(Ordering::Acquire) == 1,
+        "default semaphore must grant the first waiter",
+    );
+    assert_eq!(default_high.state(), ThreadState::Blocked);
+    default.up().unwrap();
+    wait_until(
+        || winner.load(Ordering::Acquire) == 2,
+        "default semaphore must grant the second waiter",
+    );
+    default_low.join().unwrap();
+    default_high.join().unwrap();
+    assert!(!default.try_down());
+
+    // The priority instance selects the higher base priority.
+    let priority = Arc::new(RtSemaphore::new(0));
+    let winner = Arc::new(AtomicUsize::new(0));
+    let priority_low = spawn_rt_semaphore_waiter("rt-sem-low", fifo(20), &priority, &winner, 1);
+    wait_until(
+        || priority_low.state() == ThreadState::Blocked,
+        "priority low-priority waiter must queue",
+    );
+    let priority_high = spawn_rt_semaphore_waiter("rt-sem-high", fifo(80), &priority, &winner, 2);
+    wait_until(
+        || priority_high.state() == ThreadState::Blocked,
+        "priority high-priority waiter must queue",
+    );
+    {
+        let exclusion = RawSpinLock::new(());
+        let _guard = exclusion.lock_irqsave();
+        priority.up().unwrap();
+        assert!(
+            !priority.try_down(),
+            "a priority grant reserved for the selected waiter cannot be stolen"
+        );
+    }
+    wait_until(
+        || winner.load(Ordering::Acquire) == 2,
+        "priority semaphore must grant the high-priority waiter",
+    );
+    assert_eq!(priority_low.state(), ThreadState::Blocked);
+    priority.up().unwrap();
+    wait_until(
+        || winner.load(Ordering::Acquire) == 1,
+        "priority semaphore must grant the remaining waiter",
+    );
+    priority_low.join().unwrap();
+    priority_high.join().unwrap();
+    assert!(!priority.try_down());
+
+    // FIFO and RR share one priority domain; equal keys keep arrival order in
+    // both registration orders, so a tie-break by policy class cannot pass.
+    check_equal_priority_grants(
+        "rt-sem-equal-fifo-first",
+        "rt-sem-equal-rr-second",
+        fifo(50),
+        SchedulePolicy::round_robin(RtPriority::new(50).unwrap()),
+    );
+    check_equal_priority_grants(
+        "rt-sem-equal-rr-first",
+        "rt-sem-equal-fifo-second",
+        SchedulePolicy::round_robin(RtPriority::new(50).unwrap()),
+        fifo(50),
+    );
+
+    ax_std::os::arceos::task::thread::current::set_current_thread_affinity(original_affinity)
+        .unwrap();
+}
+
+fn semaphore_priority_snapshot() {
+    use ax_std::os::arceos::task::{
+        sched::{RtPriority, SchedulePolicy},
+        sync::{RawSpinLock, RtSemaphore, WaitQueue},
+        thread::ThreadState,
+    };
+    let parent = ax_std::os::arceos::task::thread::current::current_thread_handle().unwrap();
+    let original_affinity = parent.affinity().unwrap();
+    pin_current_to_cpu(0);
+    let fifo = |priority| SchedulePolicy::fifo(RtPriority::new(priority).unwrap());
+    let semaphore = Arc::new(RtSemaphore::new(0));
+    let first_winner = Arc::new(AtomicUsize::new(0));
+    let first_done = Arc::new(AtomicBool::new(false));
+    let second_start = Arc::new(AtomicBool::new(false));
+    let second_winner = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(WaitQueue::new());
+
+    let low = {
+        let semaphore = Arc::clone(&semaphore);
+        let first_winner = Arc::clone(&first_winner);
+        let first_done = Arc::clone(&first_done);
+        let second_start = Arc::clone(&second_start);
+        let second_winner = Arc::clone(&second_winner);
+        let gate = Arc::clone(&gate);
+        ax_std::os::arceos::thread::builder("rt-sem-snapshot-low".into())
+            .affinity(cpu_mask(0))
+            .policy(fifo(20))
+            .spawn(move || {
+                semaphore.down().unwrap();
+                first_winner.store(1, Ordering::Release);
+                first_done.store(true, Ordering::Release);
+                gate.wait_until(|| second_start.load(Ordering::Acquire));
+                semaphore.down().unwrap();
+                second_winner.store(1, Ordering::Release);
+            })
+            .unwrap()
+    };
+    wait_until(
+        || low.state() == ThreadState::Blocked,
+        "snapshot low-priority waiter must queue",
+    );
+    let high = spawn_rt_semaphore_waiter(
+        "rt-sem-snapshot-high",
+        fifo(80),
+        &semaphore,
+        &first_winner,
+        2,
+    );
+    wait_until(
+        || high.state() == ThreadState::Blocked,
+        "snapshot high-priority waiter must queue",
+    );
+
+    // Reordering the blocked thread must not rewrite its registration key.
+    low.set_policy(fifo(90)).unwrap();
+    assert_eq!(low.base_policy(), fifo(90));
+    {
+        let exclusion = RawSpinLock::new(());
+        let _guard = exclusion.lock_irqsave();
+        semaphore.up().unwrap();
+        assert!(!semaphore.try_down());
+    }
+    wait_until(
+        || first_winner.load(Ordering::Acquire) == 2,
+        "the pre-change high-priority waiter must win the first grant",
+    );
+    assert_eq!(low.state(), ThreadState::Blocked);
+    {
+        let exclusion = RawSpinLock::new(());
+        let _guard = exclusion.lock_irqsave();
+        semaphore.up().unwrap();
+        assert!(!semaphore.try_down());
+    }
+    wait_until(
+        || first_done.load(Ordering::Acquire),
+        "the re-prioritized waiter must consume its reserved permit",
+    );
+    assert_eq!(second_winner.load(Ordering::Acquire), 0);
+
+    // Enqueue the mid-priority waiter first. The low waiter's next
+    // registration must use the updated priority 90; keeping the old key 20 or
+    // falling back to FIFO would grant the mid-priority waiter instead.
+    let mid = spawn_rt_semaphore_waiter(
+        "rt-sem-snapshot-mid",
+        fifo(70),
+        &semaphore,
+        &second_winner,
+        2,
+    );
+    wait_until(
+        || mid.state() == ThreadState::Blocked,
+        "snapshot mid-priority waiter must queue",
+    );
+    second_start.store(true, Ordering::Release);
+    gate.notify_one();
+    wait_until(
+        || low.state() == ThreadState::Blocked,
+        "the re-prioritized waiter must queue its second wait",
+    );
+    {
+        let exclusion = RawSpinLock::new(());
+        let _guard = exclusion.lock_irqsave();
+        semaphore.up().unwrap();
+        assert!(!semaphore.try_down());
+    }
+    wait_until(
+        || second_winner.load(Ordering::Acquire) == 1,
+        "the new registration must use the updated priority",
+    );
+    assert_eq!(mid.state(), ThreadState::Blocked);
+    semaphore.up().unwrap();
+    wait_until(
+        || second_winner.load(Ordering::Acquire) == 2,
+        "the mid-priority waiter must receive the last permit",
+    );
+    low.join().unwrap();
+    high.join().unwrap();
+    mid.join().unwrap();
+    assert!(!semaphore.try_down());
+
+    ax_std::os::arceos::task::thread::current::set_current_thread_affinity(original_affinity)
+        .unwrap();
+}
+
+fn semaphore_priority_cancellation() {
+    use ax_std::os::arceos::{
+        api::time::ax_monotonic_time,
+        task::{
+            sched::{RtPriority, SchedulePolicy},
+            sync::{RawSpinLock, RtSemaphore, RtSemaphoreError, SemaphoreError},
+            thread::{TaskError, ThreadState},
+            time::MonotonicDeadline,
+        },
+    };
+    let parent = ax_std::os::arceos::task::thread::current::current_thread_handle().unwrap();
+    let original_affinity = parent.affinity().unwrap();
+    pin_current_to_cpu(0);
+    let fifo = |priority| SchedulePolicy::fifo(RtPriority::new(priority).unwrap());
+
+    // Both waiters queue before interruption is published. The high-priority
+    // waiter must return Interrupted without absorbing the later permit.
+    let interrupt_semaphore = Arc::new(RtSemaphore::new(0));
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let interruption_done = Arc::new(AtomicBool::new(false));
+    let winner = Arc::new(AtomicUsize::new(0));
+    let low = spawn_rt_semaphore_waiter(
+        "rt-sem-interrupt-low",
+        fifo(20),
+        &interrupt_semaphore,
+        &winner,
+        1,
+    );
+    wait_until(
+        || low.state() == ThreadState::Blocked,
+        "low-priority waiter must queue before interruption",
+    );
+    let high = {
+        let semaphore = Arc::clone(&interrupt_semaphore);
+        let interrupted = Arc::clone(&interrupted);
+        let interruption_done = Arc::clone(&interruption_done);
+        ax_std::os::arceos::thread::builder("rt-sem-interrupt-high".into())
+            .affinity(cpu_mask(0))
+            .policy(fifo(80))
+            .spawn(move || {
+                assert!(matches!(
+                    semaphore.down_interruptible(|| interrupted.load(Ordering::Acquire)),
+                    Err(RtSemaphoreError::Wait(SemaphoreError::Interrupted))
+                ));
+                interruption_done.store(true, Ordering::Release);
+            })
+            .unwrap()
+    };
+    wait_until(
+        || high.state() == ThreadState::Blocked,
+        "high-priority waiter must queue before interruption",
+    );
+    interrupted.store(true, Ordering::Release);
+    high.wake_handle().wake();
+    wait_until(
+        || interruption_done.load(Ordering::Acquire),
+        "high-priority waiter must observe interruption",
+    );
+    {
+        let exclusion = RawSpinLock::new(());
+        let _guard = exclusion.lock_irqsave();
+        interrupt_semaphore.up().unwrap();
+        assert!(
+            !interrupt_semaphore.try_down(),
+            "the interrupted high-priority waiter must not swallow the grant"
+        );
+    }
+    wait_until(
+        || winner.load(Ordering::Acquire) == 1,
+        "the remaining waiter must receive the grant",
+    );
+    high.join().unwrap();
+    low.join().unwrap();
+    assert!(!interrupt_semaphore.try_down());
+
+    // Timeout maps through the typed priority error even without contention.
+    let timed_semaphore = Arc::new(RtSemaphore::new(0));
+    let timeout_done = Arc::new(AtomicBool::new(false));
+    let timeout_probe = {
+        let semaphore = Arc::clone(&timed_semaphore);
+        let timeout_done = Arc::clone(&timeout_done);
+        ax_std::os::arceos::thread::builder("rt-sem-timeout".into())
+            .affinity(cpu_mask(0))
+            .policy(fifo(30))
+            .spawn(move || {
+                let deadline = MonotonicDeadline::from_duration(
+                    ax_monotonic_time() + Duration::from_millis(20),
+                );
+                assert!(matches!(
+                    semaphore.down_until(deadline),
+                    Err(RtSemaphoreError::Wait(SemaphoreError::TimedOut))
+                ));
+                timeout_done.store(true, Ordering::Release);
+            })
+            .unwrap()
+    };
+    wait_until(
+        || timeout_done.load(Ordering::Acquire),
+        "priority waiter must observe its timeout",
+    );
+    timeout_probe.join().unwrap();
+    assert!(!timed_semaphore.try_down());
+
+    // Timer-registration failure on a priority wait leaves no queued state.
+    let faulty = Arc::new(RtSemaphore::new(0));
+    let failed = Arc::new(AtomicBool::new(false));
+    let fault_probe = {
+        let faulty = Arc::clone(&faulty);
+        let failed = Arc::clone(&failed);
+        ax_std::os::arceos::thread::builder("rt-sem-timer-fault".into())
+            .affinity(cpu_mask(0))
+            .policy(fifo(30))
+            .spawn(move || {
+                ax_std::os::arceos::task::sync::fail_next_semaphore_timer_registration();
+                let deadline =
+                    MonotonicDeadline::from_duration(ax_monotonic_time() + Duration::from_secs(1));
+                assert!(matches!(
+                    faulty.down_until(deadline),
+                    Err(RtSemaphoreError::Wait(SemaphoreError::Task(
+                        TaskError::TimerCapacity
+                    )))
+                ));
+                failed.store(true, Ordering::Release);
+            })
+            .unwrap()
+    };
+    wait_until(
+        || failed.load(Ordering::Acquire),
+        "timer-registration failure must return to the priority caller",
+    );
+    fault_probe.join().unwrap();
+    faulty.up().unwrap();
+    assert!(
+        faulty.try_down(),
+        "timer-registration failure must not leave a waiter that absorbs a later permit"
+    );
+    assert!(!faulty.try_down());
+
+    // A reserved but unconsumed grant must be returned exactly once.
+    let reserved = Arc::new(RtSemaphore::new(0));
+    let returned = Arc::new(AtomicBool::new(false));
+    let winner = Arc::new(AtomicUsize::new(0));
+    let failing = {
+        let reserved = Arc::clone(&reserved);
+        let returned = Arc::clone(&returned);
+        ax_std::os::arceos::thread::builder("rt-sem-reserved".into())
+            .affinity(cpu_mask(0))
+            .policy(fifo(80))
+            .spawn(move || {
+                ax_std::os::arceos::task::sync::fail_next_semaphore_granted_acquisition();
+                assert!(matches!(
+                    reserved.down(),
+                    Err(RtSemaphoreError::Wait(SemaphoreError::Task(
+                        TaskError::TimerCapacity
+                    )))
+                ));
+                returned.store(true, Ordering::Release);
+            })
+            .unwrap()
+    };
+    wait_until(
+        || failing.state() == ThreadState::Blocked,
+        "granted-failure waiter must queue",
+    );
+    let next = spawn_rt_semaphore_waiter("rt-sem-reserved-next", fifo(20), &reserved, &winner, 2);
+    wait_until(
+        || next.state() == ThreadState::Blocked,
+        "second reserved-permit waiter must queue",
+    );
+    {
+        let exclusion = RawSpinLock::new(());
+        let _guard = exclusion.lock_irqsave();
+        reserved.up().unwrap();
+        assert!(
+            !reserved.try_down(),
+            "a reserved grant cannot be stolen while its waiter exits"
+        );
+    }
+    wait_until(
+        || returned.load(Ordering::Acquire),
+        "the failing waiter must return its reserved grant",
+    );
+    wait_until(
+        || winner.load(Ordering::Acquire) == 2,
+        "the returned grant must go to the next waiter exactly once",
+    );
+    failing.join().unwrap();
+    next.join().unwrap();
+    assert!(!reserved.try_down());
+
+    ax_std::os::arceos::task::thread::current::set_current_thread_affinity(original_affinity)
+        .unwrap();
+}
+
+fn spawn_semaphore_waiter(
+    name: &'static str,
+    policy: ax_std::os::arceos::task::sched::SchedulePolicy,
+    semaphore: &Arc<ax_std::os::arceos::task::sync::Semaphore>,
+    winner: &Arc<AtomicUsize>,
+    id: usize,
+) -> ax_std::os::arceos::task::thread::ThreadHandle {
+    let semaphore = Arc::clone(semaphore);
+    let winner = Arc::clone(winner);
+    ax_std::os::arceos::thread::builder(name.into())
+        .affinity(cpu_mask(0))
+        .policy(policy)
+        .spawn(move || {
+            semaphore.down().unwrap();
+            winner.store(id, Ordering::Release);
+        })
+        .unwrap()
+}
+
+fn spawn_rt_semaphore_waiter(
+    name: &'static str,
+    policy: ax_std::os::arceos::task::sched::SchedulePolicy,
+    semaphore: &Arc<ax_std::os::arceos::task::sync::RtSemaphore>,
+    winner: &Arc<AtomicUsize>,
+    id: usize,
+) -> ax_std::os::arceos::task::thread::ThreadHandle {
+    let semaphore = Arc::clone(semaphore);
+    let winner = Arc::clone(winner);
+    ax_std::os::arceos::thread::builder(name.into())
+        .affinity(cpu_mask(0))
+        .policy(policy)
+        .spawn(move || {
+            semaphore.down().unwrap();
+            winner.store(id, Ordering::Release);
+        })
+        .unwrap()
+}
+
+/// Verifies equal FIFO/RR priorities keep registration order for one policy
+/// order. The caller must have pinned the test runner to CPU 0.
+fn check_equal_priority_grants(
+    first_name: &'static str,
+    second_name: &'static str,
+    first_policy: ax_std::os::arceos::task::sched::SchedulePolicy,
+    second_policy: ax_std::os::arceos::task::sched::SchedulePolicy,
+) {
+    use ax_std::os::arceos::task::{
+        sync::{RawSpinLock, RtSemaphore},
+        thread::ThreadState,
+    };
+    let semaphore = Arc::new(RtSemaphore::new(0));
+    let winner = Arc::new(AtomicUsize::new(0));
+    let first = spawn_rt_semaphore_waiter(first_name, first_policy, &semaphore, &winner, 1);
+    wait_until(
+        || first.state() == ThreadState::Blocked,
+        "equal-priority first waiter must queue",
+    );
+    let second = spawn_rt_semaphore_waiter(second_name, second_policy, &semaphore, &winner, 2);
+    wait_until(
+        || second.state() == ThreadState::Blocked,
+        "equal-priority second waiter must queue",
+    );
+    {
+        let exclusion = RawSpinLock::new(());
+        let _guard = exclusion.lock_irqsave();
+        semaphore.up().unwrap();
+        assert!(
+            !semaphore.try_down(),
+            "an equal-priority grant reserved for the first registrant cannot be stolen"
+        );
+    }
+    wait_until(
+        || winner.load(Ordering::Acquire) == 1,
+        "equal priorities must keep registration order",
+    );
+    assert_eq!(second.state(), ThreadState::Blocked);
+    semaphore.up().unwrap();
+    wait_until(
+        || winner.load(Ordering::Acquire) == 2,
+        "equal priorities must grant the second registrant next",
+    );
+    first.join().unwrap();
+    second.join().unwrap();
+    assert!(!semaphore.try_down());
+}
+
+fn semaphore_priority_hard_irq_release() {
+    use ax_std::os::arceos::{
+        api::time::ax_monotonic_time,
+        task::{
+            sched::{RtPriority, SchedulePolicy},
+            sync::RtSemaphore,
+            thread::ThreadState,
+            time::{
+                MonotonicDeadline,
+                hard_timer::{
+                    HardKernelTimerAction, HardKernelTimerCallback,
+                    register_hard_restartable_kernel_timer,
+                },
+            },
+        },
+    };
+    let parent = ax_std::os::arceos::task::thread::current::current_thread_handle().unwrap();
+    let original_affinity = parent.affinity().unwrap();
+    pin_current_to_cpu(0);
+    let fifo = |priority| SchedulePolicy::fifo(RtPriority::new(priority).unwrap());
+    let semaphore = Arc::new(RtSemaphore::new(0));
+    let winner = Arc::new(AtomicUsize::new(0));
+    let low = spawn_rt_semaphore_waiter("rt-sem-irq-low", fifo(20), &semaphore, &winner, 1);
+    wait_until(
+        || low.state() == ThreadState::Blocked,
+        "hard IRQ low-priority waiter must queue",
+    );
+    let high = spawn_rt_semaphore_waiter("rt-sem-irq-high", fifo(80), &semaphore, &winner, 2);
+    wait_until(
+        || high.state() == ThreadState::Blocked,
+        "hard IRQ high-priority waiter must queue",
+    );
+
+    let fired = Arc::new(AtomicBool::new(false));
+    let target = Arc::clone(&semaphore);
+    let callback_fired = Arc::clone(&fired);
+    let callback = unsafe {
+        // SAFETY: `RtSemaphore::up` uses raw IRQ-safe state. Its semaphore-side
+        // work only selects the queue head; it does not re-read the target's
+        // policy or scan waiters. The queue Arc decrement is non-final because
+        // the receiver's registration keeps another reference until
+        // `handoff_complete`, so final destruction stays in task context; that
+        // owner may release immediately after the decrement. The subsequent
+        // scheduler wake reads the target's published scheduling policy and
+        // runqueue state and clones the core into a runqueue entry; the
+        // runqueue's existing ownership protocol releases that clone, not this
+        // callback. The callback allocates nothing and performs no final drop.
+        HardKernelTimerCallback::new(std::boxed::Box::new(move |_| {
+            target.up().unwrap();
+            callback_fired.store(true, Ordering::Release);
+            HardKernelTimerAction::Complete
+        }))
+    };
+    register_hard_restartable_kernel_timer(
+        MonotonicDeadline::from_duration(ax_monotonic_time() + Duration::from_millis(5)),
+        callback,
+    )
+    .unwrap();
+    wait_until(
+        || fired.load(Ordering::Acquire),
+        "hard timer callback must run",
+    );
+    wait_until(
+        || winner.load(Ordering::Acquire) == 2,
+        "hard IRQ grant must select the high-priority waiter",
+    );
+    assert_eq!(low.state(), ThreadState::Blocked);
+    semaphore.up().unwrap();
+    wait_until(
+        || winner.load(Ordering::Acquire) == 1,
+        "the remaining hard IRQ waiter must receive the second grant",
+    );
+    low.join().unwrap();
+    high.join().unwrap();
+    assert!(!semaphore.try_down());
+
+    ax_std::os::arceos::task::thread::current::set_current_thread_affinity(original_affinity)
+        .unwrap();
+}
+
 fn semaphore_hard_irq_release() {
     use ax_std::os::arceos::{
         api::time::ax_monotonic_time,
@@ -514,9 +1134,17 @@ fn semaphore_hard_irq_release() {
     let semaphore = Arc::new(Semaphore::new(0));
     let target = Arc::clone(&semaphore);
     let callback = unsafe {
-        // SAFETY: Semaphore::up uses raw IRQ-safe state and a borrowed wake
-        // capability. The callback only performs nonblocking context probes;
-        // callback allocation reclamation belongs to the task timer service.
+        // SAFETY: `Semaphore::up` uses raw IRQ-safe state. Its semaphore-side
+        // work only selects the queue head; it does not re-read the target's
+        // policy or scan waiters. The queue Arc decrement is non-final because
+        // the waiter's registration keeps another reference until
+        // `handoff_complete`, so final destruction stays in task context and
+        // may follow immediately. The subsequent scheduler wake reads the
+        // target's published scheduling policy and runqueue state and clones
+        // the core into a runqueue entry; the runqueue's existing ownership
+        // protocol releases that clone, not this callback. The callback also
+        // probes nonblocking locks; allocation reclamation belongs to the task
+        // timer service.
         HardKernelTimerCallback::new(std::boxed::Box::new(move |_| {
             assert!(RtSpinLock::new(()).try_lock().is_none());
             assert!(

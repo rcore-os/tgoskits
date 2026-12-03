@@ -17,9 +17,11 @@ mod rt_rwlock;
 mod rt_spin;
 mod rwsem;
 mod semaphore;
+pub use semaphore::{RtSemaphore, RtSemaphoreError, Semaphore, SemaphoreError};
 #[cfg(feature = "fault-injection")]
-pub use semaphore::fail_next_semaphore_timer_registration;
-pub use semaphore::{Semaphore, SemaphoreError};
+pub use semaphore::{
+    fail_next_semaphore_granted_acquisition, fail_next_semaphore_timer_registration,
+};
 mod spin;
 pub use local_lock::{LocalLock, LocalLockGuard};
 pub use rt_rwlock::{RtSpinRwLock, RtSpinRwLockReadGuard, RtSpinRwLockWriteGuard};
