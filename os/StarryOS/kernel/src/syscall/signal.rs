@@ -1,4 +1,4 @@
-use alloc::sync::Arc;
+use alloc::{sync::Arc, vec::Vec};
 use core::{future::poll_fn, task::Poll};
 
 use ax_runtime::hal::cpu::user::UserContext;
@@ -87,6 +87,16 @@ pub fn sys_rt_sigaction(
 ) -> StarryResult<isize> {
     check_sigset_size(sigsetsize)?;
 
+    // Copy `act` from userspace before validating `signo`, matching Linux's
+    // `sys_rt_sigaction` -> `do_sigaction` error precedence (`EFAULT` before `EINVAL`).
+    let new_action = if let Some(act) = act.nullable() {
+        // SAFETY: `kernel_sigaction` is a plain C ABI record; every bit pattern
+        // populated by `vm_read_uninit` is valid to inspect and convert.
+        Some(unsafe { act.vm_read_uninit(current)?.assume_init() }.into())
+    } else {
+        None
+    };
+
     let signo = parse_signo(signo)?;
     if matches!(signo, Signo::SIGKILL | Signo::SIGSTOP) {
         return Err(StarryError::InvalidInput);
@@ -97,7 +107,7 @@ pub fn sys_rt_sigaction(
         .as_thread()
         .proc_data
         .signal
-        .set_action(&mut user_memory, signo, act, oldact)?)
+        .apply_action(&mut user_memory, signo, new_action, oldact)?)
 }
 
 pub fn sys_rt_sigpending(
@@ -199,18 +209,23 @@ fn signal_user_process(identity: &PidIdentity, sig: Option<SignalInfo>) -> Starr
 fn kill_process_group_checked(
     current: &crate::task::UserTaskRef,
     pgid: PgidNumber,
-    sig: Option<SignalInfo>,
+    signo: u32,
 ) -> StarryResult<()> {
     let view = current_pid_view();
     let pg = view.resolve_group(pgid)?;
-    let mut visible_members = 0;
+    let visible_members: Vec<_> = pg
+        .processes()
+        .into_iter()
+        .map(|proc| proc.identity())
+        .filter(|identity| view.visible_number(identity).is_some())
+        .collect();
+    if visible_members.is_empty() {
+        return Err(crate::StarryError::NoSuchProcess);
+    }
+
+    let sig = make_siginfo(current, signo, SI_USER as _)?;
     let mut permitted_members = 0;
-    for proc in pg.processes() {
-        let identity = proc.identity();
-        if view.visible_number(&identity).is_none() {
-            continue;
-        }
-        visible_members += 1;
+    for identity in visible_members {
         if check_kill_permission_identity(current, &identity).is_ok() {
             permitted_members += 1;
             if let Some(sig) = sig.as_ref()
@@ -220,9 +235,7 @@ fn kill_process_group_checked(
             }
         }
     }
-    if visible_members == 0 {
-        Err(crate::StarryError::NoSuchProcess)
-    } else if permitted_members == 0 {
+    if permitted_members == 0 {
         Err(crate::StarryError::OperationNotPermitted)
     } else {
         Ok(())
@@ -253,11 +266,11 @@ impl TryFrom<i32> for KillTarget {
 
 pub fn sys_kill(current: &crate::task::UserTaskRef, pid: i32, signo: u32) -> StarryResult<isize> {
     debug!("sys_kill: pid = {pid}, signo = {signo}");
-    let sig = make_siginfo(current, signo, SI_USER as _)?;
 
     match KillTarget::try_from(pid)? {
         KillTarget::Process(tgid) => {
             let identity = current_pid_view().resolve_process(tgid)?;
+            let sig = make_siginfo(current, signo, SI_USER as _)?;
             check_kill_permission_identity(current, &identity)?;
             if let Some(sig) = sig {
                 let curr = current;
@@ -281,11 +294,12 @@ pub fn sys_kill(current: &crate::task::UserTaskRef, pid: i32, signo: u32) -> Sta
         }
         KillTarget::CurrentProcessGroup => {
             let pgid = current.as_thread().proc_data.proc.group().pgid_number();
-            kill_process_group_checked(current, pgid, sig)?;
+            kill_process_group_checked(current, pgid, signo)?;
         }
         KillTarget::AllPermittedProcesses => {
             // Broadcast: send to all processes the caller may signal,
             // except init and self. EPERM is silently swallowed per Linux.
+            let sig = make_siginfo(current, signo, SI_USER as _)?;
             let curr_pid = current.as_thread().proc_data.proc.pid();
             if let Some(sig) = sig {
                 for proc_data in processes() {
@@ -304,7 +318,7 @@ pub fn sys_kill(current: &crate::task::UserTaskRef, pid: i32, signo: u32) -> Sta
             }
         }
         KillTarget::ProcessGroup(pgid) => {
-            kill_process_group_checked(current, pgid, sig)?;
+            kill_process_group_checked(current, pgid, signo)?;
         }
     }
     Ok(0)
@@ -320,8 +334,8 @@ pub fn sys_tkill(
     }
     let tid = TidNumber::try_from(tid as u32)?;
     let task = get_user_task_by_number(tid)?;
-    check_kill_permission_identity(current, &task.as_thread().proc_data.identity())?;
     let sig = make_siginfo(current, signo, SI_TKILL)?;
+    check_kill_permission_identity(current, &task.as_thread().proc_data.identity())?;
     send_signal_to_task(&task, None, sig)?;
     Ok(0)
 }
@@ -336,34 +350,29 @@ pub fn sys_tgkill(
         return Err(StarryError::InvalidInput);
     }
     let process = current_pid_view().resolve_process(TgidNumber::try_from(tgid as u32)?)?;
-    check_kill_permission_identity(current, &process)?;
     let task = get_user_task_by_number(TidNumber::try_from(tid as u32)?)?;
+    if !Arc::ptr_eq(&process, &task.as_thread().proc_data.identity()) {
+        return Err(StarryError::NoSuchProcess);
+    }
     let sig = make_siginfo(current, signo, SI_TKILL)?;
+    check_kill_permission_identity(current, &process)?;
     send_signal_to_task(&task, Some(process), sig)?;
     Ok(0)
 }
 
-pub(crate) fn make_queue_signal_info(
+fn read_queue_siginfo(
     current: &crate::task::UserTaskRef,
-    tgid: TgidNumber,
-    signo: u32,
+    tgid: u32,
     sig: *const SignalInfo,
-) -> StarryResult<Option<SignalInfo>> {
-    if signo == 0 {
-        return Ok(None);
-    }
-
-    let signo = parse_signo(signo)?;
-    let mut sig = unsafe { sig.vm_read_uninit(current)?.assume_init() };
-    sig.set_signo(signo);
-    if !Arc::ptr_eq(
-        &current.as_thread().proc_data.identity(),
-        &current_pid_view().resolve_process(tgid)?,
-    ) && (sig.code() >= 0 || sig.code() == SI_TKILL)
-    {
+) -> StarryResult<SignalInfo> {
+    let info = unsafe { sig.vm_read_uninit(current)?.assume_init() };
+    let current_tgid = current_pid_view()
+        .visible_number(&current.as_thread().proc_data.identity())
+        .map(|n| n.get());
+    if current_tgid != Some(tgid) && (info.code() >= 0 || info.code() == SI_TKILL) {
         return Err(StarryError::OperationNotPermitted);
     }
-    Ok(Some(sig))
+    Ok(info)
 }
 
 pub fn sys_rt_sigqueueinfo(
@@ -372,9 +381,19 @@ pub fn sys_rt_sigqueueinfo(
     signo: u32,
     sig: *const SignalInfo,
 ) -> StarryResult<isize> {
-    let tgid = TgidNumber::try_from(tgid)?;
-    let sig = make_queue_signal_info(current, tgid, signo, sig)?;
-    let process = current_pid_view().resolve_process(tgid)?;
+    let mut info = read_queue_siginfo(current, tgid, sig)?;
+    if (tgid as i32) <= 0 {
+        return Err(StarryError::NoSuchProcess);
+    }
+    let process = current_pid_view().resolve_process(TgidNumber::try_from(tgid)?)?;
+    let sig = if signo == 0 {
+        None
+    } else {
+        let parsed = parse_signo(signo)?;
+        info.set_signo(parsed);
+        Some(info)
+    };
+    check_kill_permission_identity(current, &process)?;
     signal_user_process(&process, sig)?;
     Ok(0)
 }
@@ -386,10 +405,23 @@ pub fn sys_rt_tgsigqueueinfo(
     signo: u32,
     sig: *const SignalInfo,
 ) -> StarryResult<isize> {
-    let tgid = TgidNumber::try_from(tgid)?;
-    let sig = make_queue_signal_info(current, tgid, signo, sig)?;
-    let process = current_pid_view().resolve_process(tgid)?;
+    let mut info = read_queue_siginfo(current, tgid, sig)?;
+    if (tgid as i32) <= 0 || (tid as i32) <= 0 {
+        return Err(StarryError::InvalidInput);
+    }
+    let process = current_pid_view().resolve_process(TgidNumber::try_from(tgid)?)?;
     let task = get_user_task_by_number(TidNumber::try_from(tid)?)?;
+    if !Arc::ptr_eq(&process, &task.as_thread().proc_data.identity()) {
+        return Err(StarryError::NoSuchProcess);
+    }
+    let sig = if signo == 0 {
+        None
+    } else {
+        let parsed = parse_signo(signo)?;
+        info.set_signo(parsed);
+        Some(info)
+    };
+    check_kill_permission_identity(current, &process)?;
     send_signal_to_task(&task, Some(process), sig)?;
     Ok(0)
 }

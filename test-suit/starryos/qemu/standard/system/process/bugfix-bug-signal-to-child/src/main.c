@@ -22,14 +22,14 @@
 static volatile sig_atomic_t got_signal = 0;
 static void handler(int sig) { (void)sig; got_signal = 1; }
 
-static int check_einval(const char *name, int sig, long ret)
+static int check_errno(const char *name, int sig, long ret, int expected_errno)
 {
     int saved_errno = errno;
-    if (ret == -1 && saved_errno == EINVAL) {
+    if (ret == -1 && saved_errno == expected_errno) {
         return 0;
     }
-    printf("FAIL: %s(sig=%d) returned %ld errno=%d, expected -1 EINVAL\n",
-           name, sig, ret, saved_errno);
+    printf("FAIL: %s(sig=%d) returned %ld errno=%d, expected -1 errno=%d\n",
+           name, sig, ret, saved_errno, expected_errno);
     return 1;
 }
 
@@ -57,21 +57,141 @@ static int test_truncated_invalid_signo(void)
         int sig = bad_sigs[i];
 
         errno = 0;
-        failed |= check_einval("kill", sig, syscall(SYS_kill, self_pid, sig));
+        failed |= check_errno("kill", sig, syscall(SYS_kill, self_pid, sig), EINVAL);
 
         errno = 0;
-        failed |= check_einval("tkill", sig, syscall(SYS_tkill, self_tid, sig));
+        failed |= check_errno("tkill", sig, syscall(SYS_tkill, self_tid, sig), EINVAL);
 
         errno = 0;
-        failed |= check_einval("tgkill", sig, syscall(SYS_tgkill, self_pid, self_tid, sig));
+        failed |= check_errno("tgkill", sig, syscall(SYS_tgkill, self_pid, self_tid, sig), EINVAL);
 
         errno = 0;
-        failed |= check_einval("rt_sigqueueinfo", sig,
-                               syscall(SYS_rt_sigqueueinfo, self_pid, sig, &si));
+        failed |= check_errno("rt_sigqueueinfo", sig,
+                              syscall(SYS_rt_sigqueueinfo, self_pid, sig, &si), EINVAL);
 
         errno = 0;
-        failed |= check_einval("rt_tgsigqueueinfo", sig,
-                               syscall(SYS_rt_tgsigqueueinfo, self_pid, self_tid, sig, &si));
+        failed |= check_errno("rt_tgsigqueueinfo", sig,
+                              syscall(SYS_rt_tgsigqueueinfo, self_pid, self_tid, sig, &si), EINVAL);
+
+        /* Bad uinfo pointer must report EFAULT before validating signo. */
+        errno = 0;
+        failed |= check_errno("rt_sigqueueinfo(bad_uinfo)", sig,
+                              syscall(SYS_rt_sigqueueinfo, self_pid, sig, (void *)1), EFAULT);
+
+        errno = 0;
+        failed |= check_errno("rt_tgsigqueueinfo(bad_uinfo)", sig,
+                              syscall(SYS_rt_tgsigqueueinfo, self_pid, self_tid, sig, (void *)1),
+                              EFAULT);
+    }
+
+    /* Missing/reaped target must report ESRCH before validating signo. */
+    pid_t dead_pid = fork();
+    if (dead_pid < 0) {
+        printf("FAIL: fork(dead_pid): %s\n", strerror(errno));
+        failed = 1;
+    } else if (dead_pid == 0) {
+        _exit(0);
+    } else {
+        int dead_st = 0;
+        if (waitpid(dead_pid, &dead_st, 0) != dead_pid) {
+            printf("FAIL: waitpid(dead_pid): %s\n", strerror(errno));
+            failed = 1;
+        } else {
+            for (size_t i = 0; i < sizeof(bad_sigs) / sizeof(bad_sigs[0]); i++) {
+                int sig = bad_sigs[i];
+
+                errno = 0;
+                failed |= check_errno("kill(dead)", sig, syscall(SYS_kill, dead_pid, sig), ESRCH);
+
+                errno = 0;
+                failed |= check_errno("tkill(dead)", sig, syscall(SYS_tkill, dead_pid, sig), ESRCH);
+
+                errno = 0;
+                failed |= check_errno("tgkill(dead)", sig,
+                                      syscall(SYS_tgkill, dead_pid, dead_pid, sig), ESRCH);
+
+                errno = 0;
+                failed |= check_errno("rt_sigqueueinfo(dead)", sig,
+                                      syscall(SYS_rt_sigqueueinfo, dead_pid, sig, &si), ESRCH);
+
+                errno = 0;
+                failed |= check_errno("rt_tgsigqueueinfo(dead)", sig,
+                                      syscall(SYS_rt_tgsigqueueinfo, dead_pid, dead_pid, sig, &si),
+                                      ESRCH);
+            }
+        }
+    }
+
+    /* Existing unauthorized target must report EINVAL before EPERM. */
+    if (getuid() == 0) {
+        pid_t parent_pid = self_pid;
+        pid_t parent_tid = self_tid;
+        pid_t unpriv = fork();
+        if (unpriv < 0) {
+            printf("FAIL: fork(unpriv): %s\n", strerror(errno));
+            failed = 1;
+        } else if (unpriv == 0) {
+            int child_failed = 0;
+            if (setgid(1000) != 0 || setuid(1000) != 0) {
+                printf("FAIL: drop privileges: %s\n", strerror(errno));
+                _exit(1);
+            }
+
+            errno = 0;
+            child_failed |= check_errno("kill(unauth, 0)", 0, syscall(SYS_kill, parent_pid, 0),
+                                        EPERM);
+            errno = 0;
+            child_failed |= check_errno("tkill(unauth, 0)", 0, syscall(SYS_tkill, parent_tid, 0),
+                                        EPERM);
+            errno = 0;
+            child_failed |= check_errno("tgkill(unauth, 0)", 0,
+                                        syscall(SYS_tgkill, parent_pid, parent_tid, 0), EPERM);
+            errno = 0;
+            child_failed |= check_errno("rt_sigqueueinfo(unauth, 0)", 0,
+                                        syscall(SYS_rt_sigqueueinfo, parent_pid, 0, &si), EPERM);
+            errno = 0;
+            child_failed |= check_errno("rt_tgsigqueueinfo(unauth, 0)", 0,
+                                        syscall(SYS_rt_tgsigqueueinfo, parent_pid, parent_tid, 0,
+                                                &si),
+                                        EPERM);
+
+            for (size_t i = 0; i < sizeof(bad_sigs) / sizeof(bad_sigs[0]); i++) {
+                int sig = bad_sigs[i];
+
+                errno = 0;
+                child_failed |= check_errno("kill(unauth)", sig,
+                                            syscall(SYS_kill, parent_pid, sig), EINVAL);
+
+                errno = 0;
+                child_failed |= check_errno("tkill(unauth)", sig,
+                                            syscall(SYS_tkill, parent_tid, sig), EINVAL);
+
+                errno = 0;
+                child_failed |= check_errno("tgkill(unauth)", sig,
+                                            syscall(SYS_tgkill, parent_pid, parent_tid, sig),
+                                            EINVAL);
+
+                errno = 0;
+                child_failed |= check_errno("rt_sigqueueinfo(unauth)", sig,
+                                            syscall(SYS_rt_sigqueueinfo, parent_pid, sig, &si),
+                                            EINVAL);
+
+                errno = 0;
+                child_failed |= check_errno("rt_tgsigqueueinfo(unauth)", sig,
+                                            syscall(SYS_rt_tgsigqueueinfo, parent_pid, parent_tid,
+                                                    sig, &si),
+                                            EINVAL);
+            }
+
+            _exit(child_failed ? 1 : 0);
+        } else {
+            int unpriv_st = 0;
+            if (waitpid(unpriv, &unpriv_st, 0) != unpriv || !WIFEXITED(unpriv_st) ||
+                WEXITSTATUS(unpriv_st) != 0) {
+                printf("FAIL: unauthorized target priority checks failed\n");
+                failed = 1;
+            }
+        }
     }
 
     if (sigaction(SIGUSR1, &prev, NULL) != 0) {
