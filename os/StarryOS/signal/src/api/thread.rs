@@ -566,6 +566,39 @@ impl ThreadSignalManager {
         Ok(())
     }
 
+    /// Publishes a synchronous signal to this thread without scheduling it.
+    ///
+    /// The OS calls this for its retained current thread and notifies the
+    /// return-to-user path after this method releases the signal locks. The
+    /// normal delivery path owns any subsequent fatal group decision.
+    /// `is_traced` distinguishes Linux's protected-init rule from job stopping.
+    pub fn force_signal(&self, sig: SignalInfo, is_traced: bool) {
+        let signo = sig.signo();
+        let mut prepared = Some(crate::pending::PreparedSignalInfo::new(sig));
+        let actions_owner = self.proc.actions();
+        {
+            let mut actions = actions_owner.lock_irqsave();
+            let mut blocked = self.blocked.lock_irqsave();
+            let action = &mut actions[signo];
+            if blocked.has(signo) || matches!(action.disposition, SignalDisposition::Ignore) {
+                action.disposition = SignalDisposition::Default;
+                blocked.remove(signo);
+            }
+            if !is_traced && matches!(action.disposition, SignalDisposition::Default) {
+                self.proc.allow_init_fault_exit();
+            }
+            prepared = self.pending.lock_irqsave().put_prepared(
+                prepared
+                    .take()
+                    .expect("forced signal owns its prepared information"),
+            );
+            // A coalesced standard signal is still pending. In particular,
+            // unblocking it must publish return-to-user work again.
+            self.possibly_has_signal.store(true, Ordering::Release);
+        }
+        drop(prepared);
+    }
+
     /// Sends a signal to the thread.
     ///
     /// Returns `true` if the task was woken up by the signal (i.e. the signal
@@ -720,6 +753,63 @@ mod tests {
         fn wake(self: Arc<Self>) {
             self.0.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    #[test]
+    fn forced_signal_unblocks_and_keeps_the_first_pending_record() {
+        let actions = Arc::new(RawSpinLock::new(SignalActions::default()));
+        let process = Arc::new(ProcessSignalManager::new(
+            actions.clone(),
+            0,
+            Arc::default(),
+        ));
+        let thread = ThreadSignalManager::new(1, process).unwrap();
+        let mut mask = SignalSet::default();
+        mask.add(Signo::SIGSYS);
+        thread.set_blocked(mask);
+        let mut action_mask = SignalSet::default();
+        action_mask.add(Signo::SIGUSR1);
+        {
+            let mut guard = actions.lock_irqsave();
+            guard[Signo::SIGSYS].disposition = SignalDisposition::Ignore;
+            guard[Signo::SIGSYS].mask = action_mask;
+            guard[Signo::SIGSYS].flags = SignalActionFlags::ONSTACK;
+        }
+        let first = SignalInfo::new_seccomp(crate::SeccompSignal {
+            instruction_pointer: 0x1234,
+            number: 1,
+            audit_arch: 0,
+            data: 7,
+        });
+        let _deliverable = thread.send_signal(first, false);
+        let second = SignalInfo::new_seccomp(crate::SeccompSignal {
+            instruction_pointer: 0x5678,
+            number: 2,
+            audit_arch: 0,
+            data: 9,
+        });
+        let ((), locked_heap_operations) =
+            crate::allocation_audit::with_action_lock(&actions, || {
+                thread.force_signal(second, false)
+            });
+        assert_eq!(locked_heap_operations, 0);
+        assert!(!thread.blocked().has(Signo::SIGSYS));
+        assert!(thread.has_pending_signal_work());
+        {
+            let guard = actions.lock_irqsave();
+            assert!(matches!(
+                guard[Signo::SIGSYS].disposition,
+                SignalDisposition::Default
+            ));
+            assert_eq!(guard[Signo::SIGSYS].mask, action_mask);
+            assert_eq!(
+                guard[Signo::SIGSYS].flags.bits(),
+                SignalActionFlags::ONSTACK.bits()
+            );
+        }
+        let pending = thread.dequeue_signal(&!SignalSet::default()).unwrap();
+        assert_eq!(pending.errno(), 7);
+        assert!(!thread.pending().has(Signo::SIGSYS));
     }
 
     #[test]
