@@ -182,16 +182,16 @@ impl RunQueue {
 
     /// Whether the selected kernel FIFO task can run without a periodic tick.
     ///
-    /// A non-FIFO runnable class or a registered deadline member may need
-    /// periodic service. The current dispatch retains a reference to the same
-    /// FIFO task that is linked in the RT queue.
-    pub(crate) fn can_stop_active_tick(&self) -> bool {
+    /// Fair tasks waiting behind FIFO only need periodic balancing when the
+    /// topology admits another CPU. On UP the FIFO current yields to Fair
+    /// only by blocking, leaving RT, or exiting.
+    pub(crate) fn can_stop_active_tick(&self, has_multiple_cpus: bool) -> bool {
         self.current().is_some_and(|current| {
             matches!(current.schedule_policy_ref(), SchedulePolicy::Fifo { .. })
                 && current.address_space().is_none()
                 && current.runtime_core().extension_view().is_none()
         }) && self.stop.is_none()
-            && !self.has_fair()
+            && (!has_multiple_cpus || !self.has_fair())
             && self.deadline_members_are_empty()
             && !self.rt.has_round_robin()
     }

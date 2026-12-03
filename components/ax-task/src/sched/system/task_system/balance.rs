@@ -79,7 +79,7 @@ impl TaskSystem {
         run_queue: &mut CpuRunQueueState,
     ) {
         let online = remote.accepts_placement();
-        remote.publish_tick_dependency(run_queue, online);
+        remote.publish_tick_dependency(run_queue, online, self.has_multiple_cpus());
         if run_queue.take_summary_dirty(online) {
             self.publish_changed_run_queue_summary(remote, run_queue, online);
         }

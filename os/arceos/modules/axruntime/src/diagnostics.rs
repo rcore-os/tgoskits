@@ -5,7 +5,7 @@ pub use crate::thread::scheduler_events::{
     QperfRuntimeSchedulerMetricsSnapshot, qperf_runtime_scheduler_metrics_snapshot,
 };
 pub use crate::{
-    clock_event_runtime::active_scheduler_tick_stopped,
+    clock_event_runtime::{active_scheduler_tick_stopped, periodic_scheduler_tick_count},
     thread::{
         context::{StackGuardPageFault, diagnose_current_stack_guard_page_fault},
         runtime_impl::{

@@ -5,7 +5,14 @@
 //! mutable endpoint; remote producers publish scheduler deadlines through
 //! ax-task and let the owning CPU reconcile them here.
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+static PERIODIC_TICKS: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the number of periodic scheduler ticks serviced on all CPUs.
+pub fn periodic_scheduler_tick_count() -> u64 {
+    PERIODIC_TICKS.load(Ordering::Relaxed)
+}
 
 pub(crate) fn monotonic_now() -> ax_task::time::MonotonicInstant {
     ax_task::time::MonotonicInstant::from_nanos(ax_hal::time::monotonic_time_nanos())
@@ -302,8 +309,11 @@ pub(crate) fn finish_deferred_rearm_pinned(pin: &cpu_local::CpuPin<'_>) {
         "deferred clockevent rearm requires local IRQ exclusion"
     );
     if crate::build_info::NOHZ_FULL_MASK != 0
-        && let Some(can_stop) = crate::thread::current_cpu_remote(pin)
-            .and_then(ax_task::runtime::cpu::CpuRemote::active_tick_eligibility)
+        && let Some(can_stop) = crate::thread::current_cpu_remote(pin).and_then(|remote| {
+            // SAFETY: this pin identifies the clockevent owner, and the
+            // checked IRQ exclusion spans consumption and comparator rearm.
+            unsafe { remote.take_active_tick_update() }
+        })
     {
         let action = with_local_clock_event_mut_pinned(pin, |clockevent| {
             clockevent.reconcile_active_tick(can_stop, monotonic_now, periodic_interval_nanos())
@@ -424,6 +434,7 @@ pub(crate) fn timer_irq_handler(ctx: ax_hal::irq::IrqContext) -> ax_hal::irq::Ir
     );
     let outcome = crate::thread::on_clock_event(now, scheduler_event);
     if let Some(tick_ns) = periodic_tick_ns {
+        PERIODIC_TICKS.fetch_add(1, Ordering::Relaxed);
         crate::thread::publish_scheduler_tick(
             outcome.scheduler_tick_stamp(),
             tick_mode,

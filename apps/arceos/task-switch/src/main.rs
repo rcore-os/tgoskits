@@ -350,12 +350,19 @@ fn main() {
 
         #[cfg(feature = "task-switch-latency")]
         let timer_irqs_before = ax_runtime::diagnostics::timer_irq_count();
+        #[cfg(feature = "task-switch-latency")]
+        let periodic_ticks_before = ax_runtime::diagnostics::periodic_scheduler_tick_count();
         let (round_tsc, round_cpu_cycle, round_samples, round_min_cycles, round_max_cycles) =
             bench_switch(SWITCHES_PER_ROUND);
         #[cfg(feature = "task-switch-latency")]
         println!(
             "TASK_SWITCH_TIMER_IRQS round={round} count={}",
             ax_runtime::diagnostics::timer_irq_count() - timer_irqs_before
+        );
+        #[cfg(feature = "task-switch-latency")]
+        println!(
+            "TASK_SWITCH_PERIODIC_TICKS round={round} count={}",
+            ax_runtime::diagnostics::periodic_scheduler_tick_count() - periodic_ticks_before
         );
 
         let Some(round_avg_cycles) = convert::div_round(round_cpu_cycle, round_samples) else {
