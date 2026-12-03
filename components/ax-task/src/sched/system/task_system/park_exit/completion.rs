@@ -11,9 +11,10 @@ impl TaskSystem {
     pub(crate) unsafe fn complete_context_switch_in_scheduler_frame(
         &self,
         cpu: Pin<&mut CpuLocal>,
-    ) -> Result<SwitchInCompletion, TaskError> {
+        completion: &mut SwitchInCompletion,
+    ) -> Result<(), TaskError> {
         // SAFETY: forwarded from this method's scheduler-frame contract.
-        unsafe { self.complete_context_switch_owner(cpu, OwnerRqEntry::SchedulerFrame) }
+        unsafe { self.complete_context_switch_owner(cpu, OwnerRqEntry::SchedulerFrame, completion) }
     }
 
     /// Completes switch tail under the selected IRQ ownership protocol.
@@ -25,12 +26,13 @@ impl TaskSystem {
         &self,
         mut cpu: Pin<&mut CpuLocal>,
         rq_entry: OwnerRqEntry,
-    ) -> Result<SwitchInCompletion, TaskError> {
+        completion: &mut SwitchInCompletion,
+    ) -> Result<(), TaskError> {
         if rq_entry.requires_owner_context_validation() {
             self.ensure_owner_cpu_context(&cpu)?;
         }
         let Some(initial_handoff) = cpu.as_ref().get_ref().switch_handoff() else {
-            return Ok(SwitchInCompletion::NONE);
+            return Ok(());
         };
         let owner = cpu.owner();
         // SAFETY: this owner-only switch tail retains the pinned CPU-local
@@ -52,7 +54,7 @@ impl TaskSystem {
         if migration_target.is_some() {
             // SAFETY: the selected entry contract and CPU pin remain active.
             return unsafe {
-                self.complete_migrating_switch_owner(cpu, rq_entry, remote, previous_id)
+                self.complete_migrating_switch_owner(cpu, rq_entry, remote, previous_id, completion)
             };
         }
         let reclaim_ready = task_runtime::finish_context_switch_tail();
@@ -78,12 +80,13 @@ impl TaskSystem {
             unsafe { self.publish_switch_without_retained_rq(rq_entry, remote) };
         }
         let previous_exited = handoff.previous_exited();
-        let completion = SwitchInCompletion::for_core(
+        let trace_wake = handoff.take_trace_wake();
+        completion.capture(
             handoff.incoming(),
             handoff.incoming_policy(),
             handoff.incoming_runtime_ns(),
-        )
-        .with_trace_wake(handoff.take_trace_wake());
+            trace_wake,
+        );
         #[cfg(feature = "qperf-metrics")]
         let qperf_owner_finish_prev_finished_ns = task_runtime::monotonic_now().as_nanos();
         #[cfg(feature = "qperf-metrics")]
@@ -114,7 +117,7 @@ impl TaskSystem {
             qperf_owner_runtime_publish_finished_ns,
             task_runtime::monotonic_now().as_nanos(),
         );
-        Ok(completion)
+        Ok(())
     }
 
     // Keep the new rq transaction out of the retained-lock switch tail.
@@ -142,7 +145,8 @@ impl TaskSystem {
         rq_entry: OwnerRqEntry,
         remote: &CpuRemote,
         previous_id: ThreadId,
-    ) -> Result<SwitchInCompletion, TaskError> {
+        completion: &mut SwitchInCompletion,
+    ) -> Result<(), TaskError> {
         let owner = cpu.owner();
         let initial_handoff = cpu.as_ref().get_ref().switch_handoff().unwrap_or_else(|| {
             task_runtime::fatal_invariant(0x5357_0003, previous_id.as_u64() as usize)
@@ -263,13 +267,13 @@ impl TaskSystem {
             qperf_owner_runtime_publish_finished_ns,
             task_runtime::monotonic_now().as_nanos(),
         );
-        let completion = SwitchInCompletion::for_core(
+        completion.capture(
             completed.incoming.as_ref(),
             completed.incoming_policy,
             completed.incoming_runtime_ns,
-        )
-        .with_trace_wake(completed.trace_wake);
-        Ok(completion)
+            completed.trace_wake,
+        );
+        Ok(())
     }
 
     pub(super) fn validate_switch_handoff_state(
