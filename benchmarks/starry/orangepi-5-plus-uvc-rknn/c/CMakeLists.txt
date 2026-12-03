@@ -70,6 +70,8 @@ endforeach()
 
 find_program(TAR_EXECUTABLE tar REQUIRED)
 find_program(GZIP_EXECUTABLE gzip REQUIRED)
+find_program(READELF_EXECUTABLE readelf REQUIRED)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
 # The archive is packed from the install tree with fixed ownership, modes and
 # timestamps so the same checkout produces the same bytes, and `gzip -n` keeps
@@ -78,6 +80,8 @@ find_program(GZIP_EXECUTABLE gzip REQUIRED)
 # depending on a cached output.
 set(deploy_archive "${CMAKE_CURRENT_BINARY_DIR}/rknn-yolov8-deploy.tar.gz")
 add_custom_target(rknn_yolov8_image_deploy_archive ALL
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/check-deploy-abi.py"
+            "${READELF_EXECUTABLE}" "${image_install_dir}"
     COMMAND "${TAR_EXECUTABLE}" --sort=name --mtime=@0 --owner=0 --group=0
             --numeric-owner --mode=u+rwX,go+rX,go-w
             -cf "${CMAKE_CURRENT_BINARY_DIR}/rknn-yolov8-deploy.tar" -- .
