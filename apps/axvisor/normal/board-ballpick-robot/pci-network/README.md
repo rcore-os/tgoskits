@@ -2,7 +2,7 @@
 
 ## 测试用途
 
-将目标板卡的 RTL8125 PCIe 网卡交给 Linux 客户机，由客户机加载驱动、取得地址并 ping 局域网目标。验证物理网卡直通后的实际通信。
+启动 Ubuntu 客户机后，确认客户机识别出 BallPick-Robot 直通的 RTL8125 PCIe 网卡，并能从该物理网口 ping 通 `www.baidu.com`。
 
 直通后 PCIe 控制器和网卡归客户机所有，宿主不再使用；受宿主中断后端限制，本例走 PCI INTx 中断而不是 MSI。客户机根文件系统使用独立 VirtIO 块设备，物理 eMMC/SD 仍由 AxVisor 使用。
 
@@ -42,12 +42,12 @@ sha256sum /guest/linux/orangepi-5-plus
 
 Linux 内核和客户机 ext4 应来自同一轮构建。客户机文件系统内需要：
 
-- `ip`、`ping`、`dhclient`、`timeout` 和 `modprobe`。
+- `ip`、`ping`、`dhclient`、`timeout` 和 `udevadm`。
 - 与客户机 `uname -r` 一致的模块目录和模块索引。RTL8125 驱动已内置时，无需加载模块。
 
 tgosimages 将对应内核的模块树安装到客户机 `/usr/lib/modules/`，Jammy 的 `/lib` 别名访问同一目录。
 
-测试板卡接入有 DHCP 的局域网，测试目标 `<reachable-lan-ip>` 可达。两个 RTL8125 网口中至少一个已接线；脚本按真实 PCI ID 和 carrier 选择网口，不依赖固定接口名。
+将板卡接入提供 DHCP、DNS 和公网访问的网络，确保至少一个 RTL8125 网口已接线，且网络允许向 `www.baidu.com` 发送 ICMP Echo 请求。
 
 本例客户机使用2 GiB内存、一个 Cortex-A76 vCPU（MPIDR `0x400`）。PCIe 控制器及其依赖设备由 [configs/linux.toml](configs/linux.toml) 分配，宿主构建配置不接管这些网卡。
 
@@ -74,58 +74,50 @@ vm list
 vm console 1
 ```
 
-等待 `#` 提示符，以下网络操作都在这个 Linux 客户机内执行。
+进入 VM1 `linux-pci-network` 后，等待 Ubuntu 通过 `/sbin/init` 完成启动并在 `ttyS0` 自动登录 root。看到 `root@<主机名>:~#` 后，在该串口 Shell 中执行下面两步。
 
 交互配置不设置终端总超时，空的 `shell_check_steps` 和 `fail_regex` 将输入与结果判定交给测试者。`Ctrl+X` 后按 `h` 返回 AxVisor；`Ctrl+A` 后按 `x` 释放板卡。外层命令返回 0 仅表示会话正常结束，不替代后续功能判定。
 
-## 场景 1：物理网卡通信
+## 测试步骤
 
-整个验证都在 Linux 客户机内完成，依次加载驱动、选择接线接口并 ping。
+先找到客户机为 RTL8125 注册的接口，再使用该接口访问公网域名。
 
-如果 `/proc` 或 `/sys` 尚未挂载，先执行对应命令：
+### 1. 确认网卡和驱动
+
+查看系统启动后注册的网络接口。只有接口对应的 PCI 设备为 `10ec:8125` 且已绑定驱动，才会打印该接口的名称、PCI 地址和驱动。
 
 ```sh
-mount -t proc proc /proc
-mount -t sysfs sysfs /sys
+for p in /sys/class/net/*; do
+    d=$p/device
+    if [ "$(cat "$d/vendor" 2>/dev/null)" = 0x10ec ] &&
+       [ "$(cat "$d/device" 2>/dev/null)" = 0x8125 ] && [ -L "$d/driver" ]; then
+        driver=$(readlink "$d/driver")
+        pci=$(readlink -f "$d")
+        printf 'RTL8125 [10ec:8125] pci=%s driver=%s interface=%s\n' "${pci##*/}" "${driver##*/}" "${p##*/}"
+    fi
+done
 ```
 
-### 确认驱动与接线
+看到 `RTL8125 [10ec:8125]` 以及对应的驱动和接口名，即确认客户机已识别网卡并注册网络接口。
 
-在客户机中列出 PCI 设备，选出厂商和设备编号为 `0x10ec`、`0x8125` 的条目。把下例的 `<PCI 地址>` 替换为实际地址。
+### 2. 从该物理网口 ping 百度
 
-```sh
-ls /sys/bus/pci/devices
-d='/sys/bus/pci/devices/<PCI 地址>'
-cat "$d/vendor" "$d/device"
-ls -l "$d/driver"
-```
-
-如果驱动尚未绑定，加载该设备的驱动，再查看绑定结果。
+将 `<接口名>` 换成上一步查到的已接线接口。启用后等待链路协商，确认载波为 `1`。
 
 ```sh
-modprobe "$(cat "$d/modalias")"
-ls -l "$d/driver"
-```
-
-查看该设备对应的接口。将 `<接口名>` 替换为实际接口，启用后检查载波，选择输出为 `1` 的已接线接口。
-
-```sh
-ls "$d/net"
 n='<接口名>'
 ip link set "$n" up
 cat "/sys/class/net/$n/carrier"
 ```
 
-### 取得地址并 ping
-
-接口尚未获得 IPv4 地址时，执行 `timeout 45 dhclient -1 "$n"`。然后显式从该接口 ping 局域网目标。
+如果 `ip -4 addr show dev "$n"` 没有显示 IPv4 地址，执行 `timeout 45 dhclient -1 "$n"` 获取地址。随后使用 `-I` 指定该网口 ping 百度。
 
 ```sh
 ip -4 addr show dev "$n"
-ping -I "$n" -c 5 -w 10 10.3.10.60
+timeout 20 ping -4 -n -I "$n" -c 5 -W 2 www.baidu.com
 ```
 
-预期接口有 IPv4 地址，ping 返回 0、5 发 5 收且丢包率为 0%。如需更换目标，手工调整 ping 地址，自动用例调整板卡配置中的地址。
+预期输出显示百度域名解析出的 IP 地址，至少收到一个 ICMP Echo Reply，且命令返回 0。
 
 ## 判定
 
@@ -133,13 +125,13 @@ ping -I "$n" -c 5 -w 10 10.3.10.60
 
 1. 客户机识别到 RTL8125，且驱动正确绑定。
 2. 接线接口 carrier=1，并取得 IPv4 地址。
-3. 经该物理网口完成5次 ping，返回0、无丢包。
+3. 经该物理网口向 `www.baidu.com` 发送 ping 并收到回复。
 
 仅列出 PCI 设备、驱动加载成功或有 IP 地址，都不足以证明通信通过。本配置的通过结果只覆盖 INTx 路径。
 
 ## 结束
 
-执行 `sync` 后按 Ctrl+X、h 返回 AxVisor，再按 Ctrl+A、x 退出板卡会话。在构建机执行 `cargo xtask board ls --server <服务地址> --port <端口>`，确认板卡重新可用。
+在客户机执行 `poweroff`。关机后返回 AxVisor，仍在客户机控制台时按 Ctrl+X、h 返回。再按 Ctrl+A、x 退出板卡会话。在构建机执行 `cargo xtask board ls --server <服务地址> --port <端口>`，确认板卡重新可用。
 
 ## 自动执行（可选）
 
@@ -151,7 +143,7 @@ cargo xtask axvisor app board -g normal \
   --board-type <板卡类型> --server <服务地址> --port <端口>
 ```
 
-自动执行相同的设备识别、驱动绑定、接线口选择、DHCP 和 ping。要求打印 `AXVISOR_PCI_NET_PING_PASSED`，且 Cargo 返回0。
+自动用例等待 systemd 启动后的 root Shell，核对 PCI ID、已绑定驱动的接口和载波，必要时通过 DHCP 获取地址，再从该接口 ping 百度。要求打印 `AXVISOR_PCI_NET_PING_PASSED`，客户机正常关机，且 Cargo 返回 0。
 
 ## 配置说明
 
@@ -161,5 +153,5 @@ cargo xtask axvisor app board -g normal \
 | --- | --- |
 | [configs/uboot-shell.toml](configs/uboot-shell.toml) | 交互启动，不注入命令或自动判定 |
 | [configs/linux.toml](configs/linux.toml) | 客户机内核、独立磁盘、内存及 PCIe 设备分配 |
-| [ping/build-aarch64-unknown-none-softfloat.toml](ping/build-aarch64-unknown-none-softfloat.toml) | 构建 AxVisor 并注册 Linux 客户机 |
+| [ping/build-aarch64-unknown-none-softfloat.toml](ping/build-aarch64-unknown-none-softfloat.toml) | 以 `Error` 日志级别构建 AxVisor 并注册 Linux 客户机 |
 | [ping/board-ballpick-robot-linux.toml](ping/board-ballpick-robot-linux.toml) | 启动参数、客户机检查和通过条件 |
