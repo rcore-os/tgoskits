@@ -14,6 +14,8 @@ pub mod irq;
 pub mod kernel_timer;
 #[cfg(feature = "task-mutex")]
 pub mod mutex;
+#[cfg(feature = "task-nohz-full")]
+pub mod nohz_full;
 #[cfg(feature = "task-pi-mutex")]
 pub mod pi_mutex;
 #[cfg(feature = "task-preempt-guard")]

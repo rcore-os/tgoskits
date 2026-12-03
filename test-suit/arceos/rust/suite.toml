@@ -3,6 +3,7 @@ schema_version = 3
 # Default startup order. Every named batch must appear exactly once.
 run_order = [
     "general",
+    "task-nohz-full",
     "task-cpu-lifecycle",
     "iommu-dma",
     "x86-devices",
@@ -183,6 +184,15 @@ category = "task"
 id = "task-yield"
 name = "task yield scheduling"
 entry = "crate::task::yield_now::run"
+category = "task"
+
+[batches.task-nohz-full]
+arches = ["aarch64"]
+
+[[batches.task-nohz-full.tests]]
+id = "task-nohz-full"
+name = "adaptive FIFO ticks, one-shot timers and remote tick restart"
+entry = "crate::task::nohz_full::run"
 category = "task"
 
 [batches.task-cpu-lifecycle]

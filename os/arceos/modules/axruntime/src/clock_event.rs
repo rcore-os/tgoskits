@@ -87,8 +87,19 @@ pub(crate) enum ClockEventIrqClaim {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SchedulerTickState {
-    Running { next: ClockDeadline },
-    Stopped { resume_from: Option<ClockDeadline> },
+    Running {
+        next: ClockDeadline,
+    },
+    Stopped {
+        resume_from: Option<ClockDeadline>,
+        reason: TickStopReason,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TickStopReason {
+    Idle,
+    Active,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -118,7 +129,10 @@ impl LocalClockEvent {
             scheduler_generation: 0,
             scheduler_deadline: None,
             runtime_deadline: None,
-            scheduler_tick: SchedulerTickState::Stopped { resume_from: None },
+            scheduler_tick: SchedulerTickState::Stopped {
+                resume_from: None,
+                reason: TickStopReason::Idle,
+            },
             armed_deadline: None,
             device_state: ClockEventDeviceState::Stopped,
         }
@@ -142,11 +156,17 @@ impl LocalClockEvent {
             self.phase,
             ClockEventPhase::Offline | ClockEventPhase::Firing | ClockEventPhase::Deferred
         ));
-        let SchedulerTickState::Running { next } = self.scheduler_tick else {
-            return ClockEventAction::None;
+        self.stop_scheduler_tick(TickStopReason::Idle)
+    }
+
+    fn stop_scheduler_tick(&mut self, reason: TickStopReason) -> ClockEventAction {
+        let resume_from = match self.scheduler_tick {
+            SchedulerTickState::Running { next } => Some(next),
+            SchedulerTickState::Stopped { resume_from, .. } => resume_from,
         };
         self.scheduler_tick = SchedulerTickState::Stopped {
-            resume_from: Some(next),
+            resume_from,
+            reason,
         };
         self.reconcile_arm()
     }
@@ -161,7 +181,15 @@ impl LocalClockEvent {
             self.phase,
             ClockEventPhase::Offline | ClockEventPhase::Firing
         ));
-        let SchedulerTickState::Stopped { resume_from } = self.scheduler_tick else {
+        self.restart_scheduler_tick(now, interval_ns)
+    }
+
+    fn restart_scheduler_tick(
+        &mut self,
+        now: MonotonicInstant,
+        interval_ns: u64,
+    ) -> ClockEventAction {
+        let SchedulerTickState::Stopped { resume_from, .. } = self.scheduler_tick else {
             return ClockEventAction::None;
         };
         let next = match resume_from {
@@ -171,13 +199,38 @@ impl LocalClockEvent {
             None => crate::clock_event_runtime::initial_periodic_deadline(now, interval_ns),
         };
         self.scheduler_tick = SchedulerTickState::Running { next };
-        if self.phase == ClockEventPhase::Deferred {
-            // The timer IRQ that woke idle may still own a deferred rearm. Its
-            // scheduler-tail/IRQ-return transaction will reconcile this newly
-            // running tick exactly once before local IRQs are enabled.
-            return ClockEventAction::None;
-        }
         self.reconcile_arm()
+    }
+
+    pub(crate) fn reconcile_active_tick(
+        &mut self,
+        can_stop: bool,
+        now: impl FnOnce() -> MonotonicInstant,
+        interval_ns: u64,
+    ) -> ClockEventAction {
+        match (can_stop, self.scheduler_tick) {
+            (true, SchedulerTickState::Running { .. }) => {
+                self.stop_scheduler_tick(TickStopReason::Active)
+            }
+            (
+                false,
+                SchedulerTickState::Stopped {
+                    reason: TickStopReason::Active,
+                    ..
+                },
+            ) => self.restart_scheduler_tick(now(), interval_ns),
+            _ => ClockEventAction::None,
+        }
+    }
+
+    pub(crate) const fn active_tick_stopped(&self) -> bool {
+        matches!(
+            self.scheduler_tick,
+            SchedulerTickState::Stopped {
+                reason: TickStopReason::Active,
+                ..
+            }
+        )
     }
 
     pub(crate) fn take_offline(&mut self) -> ClockEventAction {
@@ -191,7 +244,10 @@ impl LocalClockEvent {
             self.scheduler_deadline = None;
             self.runtime_deadline = None;
         }
-        self.scheduler_tick = SchedulerTickState::Stopped { resume_from: None };
+        self.scheduler_tick = SchedulerTickState::Stopped {
+            resume_from: None,
+            reason: TickStopReason::Idle,
+        };
         self.armed_deadline = None;
         self.device_state = ClockEventDeviceState::Stopped;
         if must_stop {

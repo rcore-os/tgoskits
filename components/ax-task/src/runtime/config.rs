@@ -41,6 +41,7 @@ pub struct TaskSystemConfig {
     rr_quantum_ns: u64,
     rt_period_ns: u64,
     rt_runtime_ns: u64,
+    nohz_full_mask: u128,
     deadline_cap_percent: u8,
     thread_capacity: usize,
     batch_limit: usize,
@@ -58,6 +59,7 @@ impl TaskSystemConfig {
             rr_quantum_ns: DEFAULT_RR_QUANTUM_NS,
             rt_period_ns: DEFAULT_RT_PERIOD_NS,
             rt_runtime_ns: DEFAULT_RT_RUNTIME_NS,
+            nohz_full_mask: 0,
             deadline_cap_percent: DEFAULT_DEADLINE_CAP_PERCENT,
             thread_capacity: DEFAULT_THREAD_CAPACITY,
             batch_limit: DEFAULT_BATCH_LIMIT,
@@ -98,6 +100,20 @@ impl TaskSystemConfig {
     /// Returns the RT runtime budget.
     pub const fn rt_runtime_ns(self) -> u64 {
         self.rt_runtime_ns
+    }
+
+    pub(crate) const fn nohz_full_mask(self) -> u128 {
+        self.nohz_full_mask
+    }
+
+    /// Enables adaptive scheduler ticks for the selected logical CPUs.
+    ///
+    /// Each set bit selects a CPU. Construction rejects bits outside the
+    /// configured topology. The runtime must honor the rq's tick dependency
+    /// publication at scheduler exit before using this setting.
+    pub const fn with_nohz_full_mask(mut self, mask: u128) -> Self {
+        self.nohz_full_mask = mask;
+        self
     }
 
     /// Returns the Deadline admission cap in percent.

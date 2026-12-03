@@ -282,6 +282,12 @@ pub(crate) fn finish_deferred_rearm() {
         !ax_cpu::interrupt::irqs_enabled(),
         "deferred clockevent rearm requires local IRQ exclusion"
     );
+    if crate::build_info::NOHZ_FULL_MASK != 0 {
+        // SAFETY: IRQ return retains the IRQ-off CPU until rearm is complete.
+        unsafe { ax_percpu::with_cpu_pin(finish_deferred_rearm_pinned) }
+            .expect("IRQ return must retain its CPU-local area");
+        return;
+    }
     if !deferred_rearm_pending() {
         return;
     }
@@ -295,6 +301,15 @@ pub(crate) fn finish_deferred_rearm_pinned(pin: &cpu_local::CpuPin<'_>) {
         !ax_cpu::interrupt::irqs_enabled(),
         "deferred clockevent rearm requires local IRQ exclusion"
     );
+    if crate::build_info::NOHZ_FULL_MASK != 0
+        && let Some(can_stop) = crate::thread::current_cpu_remote(pin)
+            .and_then(ax_task::runtime::cpu::CpuRemote::active_tick_eligibility)
+    {
+        let action = with_local_clock_event_mut_pinned(pin, |clockevent| {
+            clockevent.reconcile_active_tick(can_stop, monotonic_now, periodic_interval_nanos())
+        });
+        apply_clock_event_action(action);
+    }
     let pending = DEFERRED_REARM_PENDING.with_current(pin, |state| state.load(Ordering::Acquire));
     if !pending {
         return;
@@ -304,6 +319,17 @@ pub(crate) fn finish_deferred_rearm_pinned(pin: &cpu_local::CpuPin<'_>) {
     DEFERRED_REARM_PENDING.with_current(pin, |state| state.store(false, Ordering::Release));
     apply_clock_event_action(action);
 }
+
+/// Reports whether the current CPU suppressed its periodic tick while active.
+pub fn active_scheduler_tick_stopped() -> bool {
+    commit_local_clock_event(|clockevent| {
+        (
+            clockevent.active_tick_stopped(),
+            crate::clock_event::ClockEventAction::None,
+        )
+    })
+}
+
 pub(crate) fn init_timer() {
     run_clock_event_transaction(
         crate::task::sync::IrqSaveGuard::new,

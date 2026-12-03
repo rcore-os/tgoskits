@@ -48,6 +48,8 @@ pub struct CpuRemote {
     owner_state: owner::OwnerState,
     publication: lifecycle::CpuPublicationState,
     scheduler_request: scheduler::SchedulerRequestState,
+    nohz_full_enabled: bool,
+    can_stop_active_tick: AtomicBool,
     ktimer: ktimer::KtimerWorkerState,
     load: load_summary::RemoteLoadState,
     idle_pull: idle_pull::IdlePullState,
@@ -76,11 +78,43 @@ impl CpuRemote {
             owner_state: owner::OwnerState::new(),
             publication: lifecycle::CpuPublicationState::new(),
             scheduler_request: scheduler::SchedulerRequestState::new(),
+            nohz_full_enabled: owner.as_u32() < u128::BITS
+                && config.nohz_full_mask() & (1_u128 << owner.as_u32()) != 0
+                && config.rt_runtime_ns() == config.rt_period_ns(),
+            can_stop_active_tick: AtomicBool::new(false),
             ktimer: ktimer::KtimerWorkerState::new(),
             load: load_summary::RemoteLoadState::new(),
             idle_pull: idle_pull::IdlePullState::new(),
             delivery: delivery::RemoteDeliveryState::new(),
         })
+    }
+
+    /// Reads the latest committed rq eligibility for adaptive ticks.
+    ///
+    /// Only the owning runtime CPU may apply this snapshot to its clockevent.
+    /// A concurrent transition back to requiring ticks kicks that CPU.
+    /// Returns `None` for CPUs that do not use adaptive ticks.
+    pub fn active_tick_eligibility(&self) -> Option<bool> {
+        self.nohz_full_enabled.then(|| {
+            self.can_stop_active_tick.load(Ordering::Acquire) && !self.lazy_preemption_requested()
+        })
+    }
+
+    #[inline]
+    pub(crate) fn publish_tick_dependency(&self, run_queue: &CpuRunQueueState, online: bool) {
+        if !self.nohz_full_enabled {
+            return;
+        }
+        let eligible = online && run_queue.can_stop_active_tick();
+        // Writers are serialized by rq. Only changing eligibility publishes
+        // a new value; rotating FIFO peers never writes the shared cacheline.
+        let previous = self.can_stop_active_tick.load(Ordering::Relaxed);
+        if previous != eligible {
+            self.can_stop_active_tick.store(eligible, Ordering::Release);
+            if !eligible && online {
+                self.kick_tick_dependency();
+            }
+        }
     }
 
     /// Acquires the target CPU runqueue with local IRQs disabled.
