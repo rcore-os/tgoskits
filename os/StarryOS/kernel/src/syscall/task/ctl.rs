@@ -5,7 +5,6 @@
 //! translate between userspace's split `u32` capability arrays and StarryOS's
 //! internal `Cred` bitmap fields.
 
-use alloc::sync::Arc;
 use core::mem::{offset_of, size_of};
 
 use ax_io::Read;
@@ -794,7 +793,7 @@ fn capability_data_conversion_rules_hold_for_test() -> bool {
         // cap_data_from_cred: round-trips Cred capability fields into u32 pairs.
         && {
             let mut cred = Cred::root();
-            cred.groups = Arc::from([].as_slice());
+            cred.groups = alloc::sync::Arc::from([].as_slice());
             cred.cap_inheritable = 0x1234_5678_9abc_def0;
             cred.cap_permitted = 0xfedc_ba98_7654_3210;
             cred.cap_effective = 0x0fed_cba9_8765_4321;

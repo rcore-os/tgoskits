@@ -5,8 +5,8 @@ use ax_cgroup::{CgroupError, CgroupNode};
 use axfs_ng_vfs::{
     CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
     DirectoryCursor, FileNode, Filesystem, FilesystemOps, Location, Metadata, MetadataUpdate,
-    NodeFlags, NodeOps, NodePermission, NodeType, Reference, RegularFileOps, RenameOptions,
-    VfsError, VfsResult, WeakDirEntry,
+    NodeFlags, NodeOps, NodePermission, NodeType, OpenAccess, Reference, RegularFileOps,
+    RenameOptions, VfsError, VfsResult, WeakDirEntry,
     path::{DOT, DOTDOT},
 };
 use inherit_methods_macro::inherit_methods;
@@ -275,7 +275,7 @@ impl CgroupFile {
 }
 
 impl DirectRwFsFileOps for CgroupFile {
-    fn open(&self) -> VfsResult<Option<Self>> {
+    fn open(&self, _access: OpenAccess) -> VfsResult<Option<Self>> {
         if !self.cgroup.is_online() {
             return Err(VfsError::NoSuchDevice);
         }
@@ -364,7 +364,7 @@ impl NodeOps for CgroupControlFile {
 
 #[inherit_methods(from = "self.inner")]
 impl RegularFileOps for CgroupControlFile {
-    fn open(&self) -> VfsResult<Option<FileNode>>;
+    fn open(&self, access: OpenAccess) -> VfsResult<Option<FileNode>>;
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize>;
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize>;
     fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)>;
