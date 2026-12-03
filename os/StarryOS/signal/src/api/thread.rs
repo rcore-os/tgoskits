@@ -782,6 +782,8 @@ mod tests {
             data: 7,
         });
         let _deliverable = thread.send_signal(first, false);
+        assert!(thread.dequeue_deliverable(&!mask).is_none());
+        assert!(!thread.has_pending_signal_work());
         let second = SignalInfo::new_seccomp(crate::SeccompSignal {
             instruction_pointer: 0x5678,
             number: 2,
@@ -801,7 +803,10 @@ mod tests {
                 guard[Signo::SIGSYS].disposition,
                 SignalDisposition::Default
             ));
-            assert_eq!(guard[Signo::SIGSYS].mask, action_mask);
+            assert_eq!(
+                bytemuck::bytes_of(&guard[Signo::SIGSYS].mask),
+                bytemuck::bytes_of(&action_mask)
+            );
             assert_eq!(
                 guard[Signo::SIGSYS].flags.bits(),
                 SignalActionFlags::ONSTACK.bits()
