@@ -1,6 +1,6 @@
 # Starry syscall 测试续迁记录
 
-最新一轮按 syscall 接管的记录见[第 6 节](#6-按系统调用接管)。
+本轮记录见[第 8 节](#8-进程组与系统查询)。
 
 ## 1. 范围与基准
 
@@ -263,3 +263,25 @@ memfd 扩张与映射，以及 Unix socket 创建时的 UID/GID 检查随本轮�
 `fallocate04` 仍受 [#2343](https://github.com/rcore-os/tgoskits/issues/2343)
 记录的 `SEEK_HOLE` 前置条件限制。`shmctl`、`pidfd_send_signal` 和
 `brk` 的探测结果含失败或不支持，其原生测试仍在执行。
+
+## 8. 进程组与系统查询
+
+上一批 PR #3137 已合入。本轮继续使用 LTP `20260529`，撤下 `qemu/system`
+中的七个原生程序。共同清单新增七项，从 194 增至 201 项，复用现有 QEMU 启动。
+
+| 系统调用 | LTP 用例 | 接管的行为 |
+| --- | --- | --- |
+| `setpgid` | `setpgid01`、`setpgid02`、`setpgid03` | 自身设组及读回，拒绝非法组号或非子进程目标，拒绝跨会话及修改已 exec 的子进程 |
+| `sysinfo` | `sysinfo01`、`sysinfo02` | 将运行时间、负载、内存和交换区数据与 procfs 对照，检查非法输出地址 |
+| `uname` | `uname01`、`uname02` | 成功返回 Linux 系统名，拒绝非法输出地址 |
+| `times` | 已有 `times03` | 检查自身 CPU 时间以及回收子进程前后的时间累计 |
+| `rmdir` | 已有 `rmdir01`、`rmdir02` | 删除空目录，以 `ENOTEMPTY` 拒绝删除非空目录 |
+| `getsockopt` | 已有 `getsockopt02` | 通过 `SO_PEERCRED` 核对 Unix socket 对端 PID |
+
+撤下的边界断言包括 `setpgid` 的跨会话与 exec 错误优先级、`times(NULL)`、
+`rmdir` 失败后子文件仍存在，以及 TCP/UDP 的部分 socket 选项。完整映射见
+[`migration.csv`](migration.csv)。
+
+本轮试跑中，`getsockopt01` 的错误码不匹配。它只留在候选清单，
+实际接管用例为已通过的 `getsockopt02`。`shutdown01`、`shutdown02`、
+`inotify01` 和 `inotify02` 也未通过，相关原生程序继续执行。

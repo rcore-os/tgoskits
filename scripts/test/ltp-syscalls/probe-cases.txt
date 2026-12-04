@@ -153,10 +153,15 @@ getrusage01
 getsid01
 getsid02
 getsockname01
+getsockopt01
 getsockopt02
 getuid03
 getxattr01
 init_module02
+inotify01
+inotify02
+inotify_init1_01
+inotify_init1_02
 io_destroy02
 io_getevents01
 io_pgetevents02
@@ -169,6 +174,7 @@ kill03
 landlock06
 link02
 linkat01
+listen01
 lseek01
 madvise03
 mbind01
@@ -262,9 +268,11 @@ poll04
 posix_fadvise01
 ppoll01
 prctl01
+prctl02
 prctl03
 prctl05
 prctl06
+prctl08
 pread01
 preadv201
 preadv202
@@ -361,7 +369,10 @@ shmctl01
 shmctl02
 shmctl03
 shmctl04
+shmctl07
 shmctl08
+shutdown01
+shutdown02
 sigaction01
 sigaction02
 sigaltstack01
@@ -381,6 +392,8 @@ sync01
 sync_file_range01
 sync_file_range02
 syncfs01
+sysinfo01
+sysinfo02
 tgkill03
 timerfd01
 timerfd02
@@ -393,6 +406,8 @@ times03
 tkill01
 truncate02
 umask01
+uname01
+uname02
 unlinkat01
 unshare01
 unshare02
