@@ -50,3 +50,6 @@ passthrough = [
 # a guest that keeps no physical devices needs guest_type = "virtualized"; every
 # disabled entry must name a concrete device.
 disabled = []
+
+[network]
+mode = "shared"

@@ -70,7 +70,7 @@ Machine 负责选择固定串口、中断控制器与地址池，规划器负责
 
 ## 3. 持久化 schema
 
-顶层只有 `base`、`kernel`、`devices` 三个表。三者都使用 `#[serde(default, deny_unknown_fields)]`；`PhysicalDeviceRef` 也拒绝未知字段。这里的 `deny_unknown_fields` 只适用于固定形状结构。`VirtualDeviceRequest.options` 是开放的 TOML 表，由具体 model 在装配时解释。
+顶层接受 `base`、`kernel`、`devices` 和 `network`。固定形状的表使用严格字段解析。`VirtualDeviceRequest.options` 是开放的 TOML 表，由具体 model 在装配时解释。
 
 ### 3.1 `base`
 
@@ -199,9 +199,35 @@ lpi_id
 
 这里没有 `msi_*` 通配规则；只有列表中的 `msi_device_id` 和 `msi_event_id` 会作为框架资源键被拒绝。资源如何从 Machine、host 固件和规划器产生，见 [Machine 与资源规划架构](./machine-profile.md)。
 
-### 3.6 完整示例
+### 3.6 `network`
 
-下面的请求使用默认 catalog 已注册的 `ivc-channel`。示例没有给设备填写地址或中断：
+模式按 VM 配置。`mode = "isolated"` 是缺省值，隔离 VirtIO 接口需要已就绪的宿主入口和显式访问授权。`mode = "shared"` 允许该 VM 使用传统二层交换与物理桥接。依赖跨 VM IVC 或现有整段物理地址直通的迁移配置需按原部署目的显式选择共享。
+
+```toml
+[network]
+mode = "isolated"
+
+[network.ipv4]
+guest = "10.50.1.2"
+gateway = "10.50.1.1"
+prefix_len = 30
+
+[[network.allow]]
+target = "host"
+destination = "10.50.1.1"
+protocol = "tcp"
+port = 8080
+```
+
+IPv6 静态链路使用同样字段，放在 `[network.ipv6]`。每台隔离 VM 可配置一块 VirtIO 网卡，各链路的客户机与网关地址须互不冲突。客户机系统也须设置匹配的静态地址与网关。宿主协议栈的地址槽位不足、接口不可用或静态地址未配置时，该网卡保持断开。
+
+`target` 支持三个值。`host` 的目的地址是本链路的网关地址，`guest` 的目的地址是获准访问的另一台隔离客户机，`external` 的目的地址经物理 IPv4 路由查找。规则只匹配显式 TCP 或 UDP 端口。省略许可时，客户机可在自己的链路上解析网关地址。转发依赖明确的授权。网页创建表单可选 `network_mode`，静态地址和访问规则通过 TOML 提交。
+
+回滚到旧版前需先停止受管客户机，并从该版本可读取的启动配置中移除联网配置。
+
+### 3.7 完整示例
+
+下面的兼容模式请求使用默认 catalog 已注册的 `ivc-channel`。示例没有给设备填写地址或中断。
 
 ```toml
 [base]
@@ -231,13 +257,16 @@ disabled = [
 [[devices.virtual]]
 id = "ivc0"
 model = "ivc-channel"
+
+[network]
+mode = "shared"
 ```
 
 已注册 model 及其 options 见 [Axvisor 模拟设备框架](./emulated-devices.md)。未注册 model 仍能通过 TOML 解析和配置校验，但会在 `ConfiguredDeviceCatalog::instantiate_node()` 返回 `UnknownVirtualDeviceModel`。
 
 ## 4. 序列化、schema 与工具
 
-固定形状的 `GuestConfig`、`VMBaseConfig`、`VMKernelConfig`、`GuestDevices` 和 `PhysicalDeviceRef` 拒绝未知字段。拼错顶层字段、已经移除的 `emu_devices`，或在物理 selector 中写入 `irq`，都会成为 `AxVmConfigError::TomlParse`。开放的 model options 则推迟到对应构造器解释。
+固定形状的 `GuestConfig`、`VMBaseConfig`、`VMKernelConfig`、`GuestDevices`、`GuestNetworkConfig` 和 `PhysicalDeviceRef` 拒绝未知字段。拼错顶层字段、已经移除的 `emu_devices`，或在物理 selector 中写入 `irq`，都会成为 `AxVmConfigError::TomlParse`。开放的 model options 则推迟到对应构造器解释。
 
 桌面 `std` 构建下，这些配置类型派生 `schemars::JsonSchema`。`VirtualDeviceRequestSchema` 只为通用工具声明 `id` 和 `model`；model 私有 options 不可能由通用 schema 穷举。`cargo xtask axvisor config vm` 对应的实现通过 `jkconfig::run::<axvmconfig::GuestConfig>()` 启动 menuconfig，读取的就是这份 JSON Schema。
 

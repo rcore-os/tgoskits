@@ -30,3 +30,6 @@ transport = "pci"
 backend = "ramdisk"
 capacity = "2MiB"
 read_only = false
+
+[network]
+mode = "shared"

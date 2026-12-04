@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 
 use axdevice::*;
 use axdevice_base::{ControllerInputId, InterruptControllerId, InterruptSharing, InterruptTrigger};
-use axvmconfig::VirtualDeviceRequest;
+use axvmconfig::{GuestNetworkConfig, VirtualDeviceRequest};
 
 use crate::{machine::GuestSerialFirmwareIdentity, *};
 
@@ -17,8 +17,10 @@ pub(crate) use append::append_configured_devices;
 pub use devices::{
     VIRTUAL_CPUFREQ_MAX_PERFORMANCE, VIRTUAL_CPUFREQ_MODEL, VirtualCpuFreqOptions,
     virtio_net::{
-        PhysicalUplink, PhysicalUplinkError, install_physical_uplink, physical_uplink_installed,
-        reserve_host_mac, switch_from_physical_rx,
+        ManagedNetworkError, ManagedNetworkFactory, ManagedNetworkIngress, ManagedNetworkLink,
+        ManagedNetworkPort, PhysicalUplink, PhysicalUplinkError, install_managed_network,
+        install_physical_uplink, physical_uplink_installed, reserve_host_mac,
+        switch_from_physical_rx,
     },
     virtio_pci::{VirtioPciFunction, virtio_capabilities},
 };
@@ -99,6 +101,7 @@ impl FixedDeviceBindings {
 #[derive(Clone)]
 pub struct DeviceInstantiationContext {
     vm_id: Option<usize>,
+    network: GuestNetworkConfig,
     default_wired_controller: Option<(DeviceNodeId, InterruptControllerId)>,
     default_pci_host_key: Option<PciHostKey>,
     fixed: FixedDeviceBindings,
@@ -112,6 +115,7 @@ impl DeviceInstantiationContext {
     pub fn new() -> Self {
         Self {
             vm_id: None,
+            network: GuestNetworkConfig::default(),
             default_wired_controller: None,
             default_pci_host_key: None,
             fixed: FixedDeviceBindings::default(),

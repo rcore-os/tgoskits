@@ -58,6 +58,8 @@ impl InterfaceId {
 pub enum InterfaceKind {
     Loopback,
     Ethernet,
+    /// Host-owned point-to-point interface for a managed guest link.
+    Managed,
     /// Layer-3 `/dev/net/tun` interface carrying bare IP packets.
     Tun,
     /// Layer-2 `/dev/net/tun` interface carrying Ethernet frames.

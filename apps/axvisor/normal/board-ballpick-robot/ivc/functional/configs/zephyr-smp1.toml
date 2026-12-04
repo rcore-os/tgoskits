@@ -31,3 +31,6 @@ model = "pl011-mmio"
 address = 0x09000000
 clock_hz = 24000000
 backend = { type = "host-console" }
+
+[network]
+mode = "shared"

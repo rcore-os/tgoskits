@@ -6,6 +6,10 @@ sidebar_label: "虚拟交换与物理上联"
 
 AxVisor 的 virtio-net 设备通过 `VirtualSwitch` 连接到一个由宿主网络栈管理的物理接口。上联只借用该接口已经存在的 queue owner，不复制驱动或 DMA 队列；`net/ax-net/src/uplink.rs` 负责有界的异步交接，`virtualization/axvm/src/configured/devices/virtio_net.rs` 负责虚拟交换和宿主接口之间的能力边界。
 
+本文中的 `VirtualSwitch` 和二层桥接属于显式 `shared` 模式。隔离客户机按 VM 配置经宿主虚拟接口及策略访问外网。受控回流指向获准的运行代次，物理广播和组播不会通过共享交换机送达隔离客户机。 [客户机网络配置](../axvisor/guest-configuration.md#36-network)
+
+隔离外网出口使用 `ax-net` 已发布的物理 IPv4 路由和 ARP 解析。外部路由器须有把隔离客户机地址指向 Axvisor 宿主的返回路由。物理设备尚未提供 IPv6 下一跳解析，IPv6 隔离链路当前用于宿主和隔离客户机之间的通信。
+
 ## 1. 运行时边界
 
 ### 1.1 数据路径

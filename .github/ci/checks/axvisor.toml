@@ -20,6 +20,8 @@ echo "==> axvisor aarch64 virtio-blk ArceOS guest"
 timeout 240s apps/arceos/virtio-blk-test/run.sh
 echo "==> axvisor aarch64 five virtio-net guest vCPUs on two host CPUs"
 timeout 600s apps/arceos/virtio-net-peer/run.sh --vcpus
+echo "==> axvisor aarch64 managed guest networking"
+timeout 600s apps/arceos/virtio-net-peer/run.sh --isolated
 echo "==> axvisor aarch64 PCI memory test ArceOS guest"
 cargo xtask axvisor test qemu --arch aarch64 --test-case qemu/aarch64/pci-memory-test
 echo "==> axvisor aarch64 axtest"

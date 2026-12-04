@@ -10,6 +10,9 @@ pub type AxVmConfigResult<T = ()> = Result<T, AxVmConfigError>;
 /// Errors reported while parsing or validating an AxVM configuration.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum AxVmConfigError {
+    /// The VM network settings do not form a valid policy.
+    #[error("invalid VM network configuration: {0}")]
+    InvalidNetwork(&'static str),
     /// The input is not valid TOML or does not match the configuration schema.
     #[error("failed to parse VM TOML configuration: {detail}")]
     TomlParse {

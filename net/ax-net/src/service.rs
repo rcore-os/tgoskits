@@ -66,13 +66,14 @@ use core::{
 use ax_hal::time::{NANOS_PER_MICROS, monotonic_time_nanos, wall_time_nanos};
 use ax_sync::RawSpinRwLock;
 use smoltcp::{
+    config::IFACE_MAX_ADDR_COUNT,
     iface::{Interface, PollResult, SocketSet},
     phy::ChecksumCapabilities,
     time::{Duration as SmolDuration, Instant},
     wire::{
         DHCP_CLIENT_PORT, DHCP_SERVER_PORT, DhcpMessageType, DhcpPacket, DhcpRepr, EthernetAddress,
         HardwareAddress, IpAddress, IpCidr, IpListenEndpoint, IpProtocol, Ipv4Address, Ipv4Cidr,
-        Ipv4Packet, Ipv4Repr, UdpPacket, UdpRepr,
+        Ipv4Packet, Ipv4Repr, Ipv6Cidr, UdpPacket, UdpRepr,
     },
 };
 
@@ -86,6 +87,7 @@ use crate::{
     consts::STANDARD_MTU,
     device::{ArpEntry, Device, TunShared, create_tap, create_tun, tap_mac},
     dhcp_server::{DhcpServer, parse_dhcp_packet},
+    managed::{Gateway, GuestIngress, ManagedConfig, ManagedDevice, ManagedInterface},
     router::{NetDevStats, RouteDecision, Router, Rule, SharedRouteTable},
 };
 
@@ -228,7 +230,10 @@ impl NetControl {
                 let bound_if = state.interfaces.iter().find_map(|interface| {
                     (interface
                         .ipv4
-                        .is_some_and(|ipv4| IpAddress::Ipv4(ipv4.address()) == addr))
+                        .is_some_and(|ipv4| IpAddress::Ipv4(ipv4.address()) == addr)
+                        || interface
+                            .ipv6
+                            .is_some_and(|ipv6| IpAddress::Ipv6(ipv6.address()) == addr))
                     .then_some(interface.id)
                 });
                 bound_if
@@ -243,6 +248,31 @@ impl NetControl {
 
     pub fn select_route(&self, dst_addr: &IpAddress) -> NetResult<RouteDecision> {
         self.select_route_with_binding(dst_addr, DeviceBinding::default())
+    }
+
+    pub(crate) fn is_local_address(&self, address: IpAddress) -> bool {
+        self.local_binding_for(&IpListenEndpoint {
+            addr: Some(address),
+            port: 0,
+        })
+        .is_ok()
+    }
+
+    pub(crate) fn select_managed_egress(&self, dst: IpAddress) -> Option<RouteDecision> {
+        // Physical Ethernet currently resolves IPv4 next hops through ARP.
+        if !matches!(dst, IpAddress::Ipv4(_)) {
+            return None;
+        }
+        let state = self.state.read();
+        self.routes.read().select_route_if(&dst, |id| {
+            state.interfaces.iter().any(|interface| {
+                interface.id == id
+                    && interface.kind == InterfaceKind::Ethernet
+                    && interface
+                        .flags
+                        .contains(InterfaceFlags::UP | InterfaceFlags::RUNNING)
+            })
+        })
     }
 
     pub fn select_route_with_binding(
@@ -318,9 +348,7 @@ impl NetControl {
 
     /// Removes an interface together with its routes and DNS servers.
     fn remove_interface(&self, interface_id: InterfaceId) {
-        self.routes
-            .write()
-            .remove_ipv4_rules_for_interface(interface_id);
+        self.routes.write().remove_rules_for_interface(interface_id);
         let mut state = self.state.write();
         state
             .interfaces
@@ -328,8 +356,11 @@ impl NetControl {
         state.dns.retain(|entry| entry.interface_id != interface_id);
     }
 
-    fn allocate_interface_id(&self) -> InterfaceId {
-        InterfaceId::new(self.next_interface_id.fetch_add(1, Ordering::Relaxed))
+    fn allocate_interface_id(&self) -> NetResult<InterfaceId> {
+        self.next_interface_id
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map(InterfaceId::new)
+            .map_err(|_| NetError::StorageFull)
     }
 
     fn contains_interface_name(&self, name: &str) -> bool {
@@ -424,6 +455,7 @@ pub struct Service {
     pub iface: Interface,
     router: Router,
     control: Arc<NetControl>,
+    managed: Gateway,
     dhcp: Vec<DhcpState>,
     dhcp_server: Option<DhcpServer>,
     dhcp_events: Vec<DhcpEvent>,
@@ -437,6 +469,7 @@ pub(crate) struct NetInterface {
     pub kind: InterfaceKind,
     pub mac: Option<EthernetAddress>,
     pub ipv4: Option<Ipv4Cidr>,
+    pub ipv6: Option<Ipv6Cidr>,
     pub gateway: Option<Ipv4Address>,
     pub mtu: usize,
     pub metric: u32,
@@ -651,6 +684,7 @@ impl Service {
             iface,
             router,
             control,
+            managed: Gateway::default(),
             dhcp: Vec::new(),
             dhcp_server: None,
             dhcp_events: Vec::new(),
@@ -662,7 +696,7 @@ impl Service {
     /// does. The interface starts down with no address.
     pub fn create_tun(&mut self, name: &str, kind: InterfaceKind) -> NetResult<Arc<TunShared>> {
         let name = self.control.allocate_tun_name(name, kind)?;
-        let id = self.control.allocate_interface_id();
+        let id = self.control.allocate_interface_id()?;
         let (device, shared, mac, flags): (Box<dyn Device>, _, _, _) = match kind {
             InterfaceKind::Tun => {
                 let (device, shared) = create_tun(name.clone());
@@ -676,7 +710,7 @@ impl Service {
                 let flags = InterfaceFlags::BROADCAST | InterfaceFlags::MULTICAST;
                 (Box::new(device), shared, Some(EthernetAddress(mac)), flags)
             }
-            InterfaceKind::Loopback | InterfaceKind::Ethernet => {
+            InterfaceKind::Loopback | InterfaceKind::Ethernet | InterfaceKind::Managed => {
                 return Err(NetError::InvalidInput);
             }
         };
@@ -687,12 +721,97 @@ impl Service {
             kind,
             mac,
             ipv4: None,
+            ipv6: None,
             gateway: None,
             mtu: STANDARD_MTU,
             metric: 100,
             flags,
         });
         Ok(shared)
+    }
+
+    pub(crate) fn attach_managed(
+        &mut self,
+        config: ManagedConfig,
+        ingress: Box<GuestIngress>,
+    ) -> NetResult<Arc<ManagedInterface>> {
+        if !self.managed.validate(&config, self.iface.ip_addrs()) {
+            return Err(NetError::InvalidInput);
+        }
+        if config.links.len() > self.available_address_slots(None) {
+            return Err(NetError::StorageFull);
+        }
+        let id = self.control.allocate_interface_id()?;
+        let name = format!("guest{:x}", id.get());
+        let addresses = config
+            .links
+            .iter()
+            .map(|link| {
+                let address = IpAddress::from(link.gateway);
+                let host_bits = if link.gateway.is_ipv4() { 32 } else { 128 };
+                (
+                    IpCidr::new(address, link.prefix_len),
+                    IpCidr::new(link.guest.into(), host_bits),
+                )
+            })
+            .collect::<Vec<_>>();
+        self.iface.update_ip_addrs(|local| {
+            for (gateway, _) in &addresses {
+                let _ = local.push(*gateway);
+            }
+        });
+        let port = Arc::new(ManagedInterface::new(id, name.clone(), config, ingress));
+        let dev = self
+            .router
+            .add_device(id, Box::new(ManagedDevice(port.clone())));
+        let mut ipv4 = None;
+        let mut ipv6 = None;
+        for (gateway, guest) in addresses {
+            self.router
+                .add_rule(Rule::new(guest, None, dev, id, gateway.address(), 0));
+            match gateway {
+                IpCidr::Ipv4(address) => ipv4 = Some(address),
+                IpCidr::Ipv6(address) => ipv6 = Some(address),
+            }
+        }
+        self.control.add_interface(NetInterface {
+            id,
+            name,
+            kind: InterfaceKind::Managed,
+            mac: None,
+            ipv4,
+            ipv6,
+            gateway: None,
+            mtu: STANDARD_MTU,
+            metric: 0,
+            flags: InterfaceFlags::UP | InterfaceFlags::RUNNING | InterfaceFlags::POINTOPOINT,
+        });
+        self.managed.add(port.clone());
+        Ok(port)
+    }
+
+    pub(crate) fn detach_managed(&mut self, id: InterfaceId) {
+        let Some(port) = self.managed.remove(id) else {
+            return;
+        };
+        if let Some(interface) = self
+            .control
+            .state
+            .read()
+            .interfaces
+            .iter()
+            .find(|interface| interface.id == id)
+        {
+            self.iface.update_ip_addrs(|addresses| {
+                addresses.retain(|address| match address {
+                    IpCidr::Ipv4(address) => interface.ipv4.as_ref() != Some(address),
+                    IpCidr::Ipv6(address) => interface.ipv6.as_ref() != Some(address),
+                })
+            });
+        }
+        self.control.remove_interface(id);
+        self.router.remove_device(id);
+        port.report();
     }
 
     /// Unregisters a TUN or TAP interface and everything that refers to its
@@ -831,11 +950,20 @@ impl Service {
             .device_index_for_interface_id(interface_id)
             .ok_or(NetError::NoSuchDevice)?;
         let interface = self.interface_for_dev(dev).ok_or(NetError::NoSuchDevice)?;
-        if interface.kind == InterfaceKind::Loopback {
+        if matches!(
+            interface.kind,
+            InterfaceKind::Loopback | InterfaceKind::Managed
+        ) {
             return Err(NetError::OperationNotSupported);
         }
         if interface.ipv4.is_some() {
             return Err(NetError::AlreadyExists);
+        }
+        if self.managed.claims_address(address.into()) {
+            return Err(NetError::AddrInUse);
+        }
+        if self.available_address_slots(Some(interface_id)) == 0 {
+            return Err(NetError::StorageFull);
         }
 
         self.dhcp.retain(|state| state.dev != dev);
@@ -871,6 +999,9 @@ impl Service {
         // Runtime deletion is intentionally exact: with one IPv4 address per
         // interface, a mismatched address or prefix must not clear the current
         // configuration.
+        if interface.kind == InterfaceKind::Managed {
+            return Err(NetError::OperationNotSupported);
+        }
         if interface.ipv4 != Some(Ipv4Cidr::new(address, prefix_len)) {
             return Err(NetError::NotFound);
         }
@@ -1012,9 +1143,13 @@ impl Service {
         {
             let dhcp = &mut self.dhcp;
             let dhcp_server = &mut self.dhcp_server;
+            let managed = &mut self.managed;
             router_rx_pending = self
                 .router
                 .poll(timestamp, sockets, |interface_id, packet| {
+                    if managed.intercept(interface_id, packet, timestamp) {
+                        return true;
+                    }
                     for state in dhcp.iter_mut() {
                         if let Some(event) = state.process_packet(interface_id, packet, timestamp) {
                             dhcp_events.push(event);
@@ -1025,6 +1160,7 @@ impl Service {
                     {
                         dhcp_server_replies.push((server.dev, reply));
                     }
+                    false
                 });
         }
         for event in dhcp_events.drain(..) {
@@ -1042,6 +1178,9 @@ impl Service {
         dhcp_server_replies.clear();
         self.dhcp_events = dhcp_events;
         self.dhcp_server_replies = dhcp_server_replies;
+        let managed_work = self
+            .managed
+            .poll(&mut self.router, &self.control, timestamp, sockets);
         let socket_state_changed =
             self.iface.poll(timestamp, &mut self.router, sockets) == PollResult::SocketStateChanged;
         let dhcp_poll_next = self.poll_dhcp(timestamp);
@@ -1054,15 +1193,18 @@ impl Service {
             || dhcp_server_sent
             || socket_state_changed
             || router_rx_pending
+            || managed_work
     }
 
     pub fn next_poll_at(&mut self, sockets: &SocketSet) -> Option<Instant> {
-        match (self.iface.poll_at(now(), sockets), self.next_dhcp_poll_at()) {
-            (Some(interface), Some(dhcp)) => Some(core::cmp::min(interface, dhcp)),
-            (Some(interface), None) => Some(interface),
-            (None, Some(dhcp)) => Some(dhcp),
-            (None, None) => None,
-        }
+        [
+            self.iface.poll_at(now(), sockets),
+            self.next_dhcp_poll_at(),
+            self.managed.next_poll_at(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     fn next_dhcp_poll_at(&self) -> Option<Instant> {
@@ -1096,6 +1238,18 @@ impl Service {
                 router,
                 dns_servers,
             } => {
+                if self.managed.claims_address(address.address().into()) {
+                    warn!("{ifname}: ignoring DHCP address {address} reserved for a managed guest");
+                    if let Some(state) = self
+                        .dhcp
+                        .iter_mut()
+                        .find(|state| state.interface_id == interface_id)
+                        && state.address.is_none()
+                    {
+                        state.reset(now() + SmolDuration::from_secs(1));
+                    }
+                    return;
+                }
                 warn!("{ifname}: DHCP acquired address {address}");
                 match router {
                     Some(router) => warn!("{ifname}: DHCP router {router}"),
@@ -1180,6 +1334,16 @@ impl Service {
 
     fn publish_dhcp_state(&self) {
         self.control.dhcp_bootstrap.publish(self.dhcp_configured());
+    }
+
+    // Keep a slot for each physical interface whose lease has yet to arrive.
+    fn available_address_slots(&self, replacing_dhcp: Option<InterfaceId>) -> usize {
+        let pending_leases = self
+            .dhcp
+            .iter()
+            .filter(|state| state.address.is_none() && Some(state.interface_id) != replacing_dhcp)
+            .count();
+        IFACE_MAX_ADDR_COUNT.saturating_sub(self.iface.ip_addrs().len() + pending_leases)
     }
 
     fn interface_for_dev(&self, dev: usize) -> Option<NetInterface> {

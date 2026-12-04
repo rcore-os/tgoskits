@@ -45,3 +45,6 @@ memory_regions = [
 [devices]
 passthrough = []
 disabled = []
+
+[network]
+mode = "shared"

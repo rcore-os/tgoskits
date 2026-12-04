@@ -63,3 +63,6 @@ disabled = [
 [[devices.virtual]]
 id = "robot-ivc"
 model = "ivc-channel"
+
+[network]
+mode = "shared"

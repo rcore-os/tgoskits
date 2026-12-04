@@ -275,6 +275,11 @@ impl Owner {
     }
 
     fn ivc_endpoint_plan(&self) -> AxVmResult<IvcEndpointPlan> {
+        if self.vm.config().network().mode == axvmconfig::GuestNetworkMode::Isolated {
+            return Err(AxVmError::invalid_config(
+                "isolated VM cannot join a cross-VM IVC channel",
+            ));
+        }
         let run = self.run.as_ref().expect("IVC request run");
         let devices = run.services.devices();
         let aperture = devices

@@ -22,3 +22,6 @@ disabled = []
 [[devices.virtual]]
 id = "virtnet0"
 model = "virtio-net"
+
+[network]
+mode = "shared"

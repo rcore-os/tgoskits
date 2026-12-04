@@ -44,6 +44,13 @@ impl AxVMResources {
         owned_regions: &[GuestOwnedRegion],
     ) -> AxVmResult {
         let graph = self.planned_devices().graph();
+        if config.network().mode == axvmconfig::GuestNetworkMode::Isolated
+            && graph.host_mappings().next().is_some()
+        {
+            return Err(AxVmError::invalid_config(
+                "isolated VM cannot map unclassified physical devices",
+            ));
+        }
         let emulated_resources = graph
             .nodes()
             .filter(|node| {

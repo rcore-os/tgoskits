@@ -190,6 +190,37 @@ pub(crate) struct AxVM {
 
 impl AxVM {
     pub(crate) fn new(mut config: AxVMConfig, ports: RuntimeAccessPorts) -> AxVmResult<Self> {
+        config
+            .network()
+            .validate()
+            .map_err(|error| AxVmError::invalid_config(std::format!("{error}")))?;
+        if config.network().mode == axvmconfig::GuestNetworkMode::Isolated {
+            if config.uses_passthrough_address_space() || !config.pass_through_ports().is_empty() {
+                return Err(AxVmError::invalid_config(
+                    "isolated VM cannot use an unrestricted host address space or raw host I/O \
+                     ports",
+                ));
+            }
+            let requests = config.virtual_device_requests();
+            if requests
+                .iter()
+                .any(|request| request.model == "ivc-channel")
+            {
+                return Err(AxVmError::invalid_config(
+                    "isolated VM cannot assign a cross-VM IVC device",
+                ));
+            }
+            if requests
+                .iter()
+                .filter(|request| request.model == "virtio-net")
+                .count()
+                > 1
+            {
+                return Err(AxVmError::invalid_config(
+                    "isolated VM supports one virtio-net device",
+                ));
+            }
+        }
         let fw_cfg_payload = Arc::new(FwCfgPayloadSlot::new());
         let resources = crate::arch::current::CurrentArch::create_vm_resources(
             &mut config,

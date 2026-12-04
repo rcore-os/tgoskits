@@ -29,3 +29,6 @@ memory_regions = [
 [devices]
 passthrough = []
 disabled = [{ path = "/pcie@fe150000" }, { path = "/pcie@fe160000" }, { path = "/pcie@fe170000" }, { path = "/pcie@fe180000" }, { path = "/pcie@fe190000" }]
+
+[network]
+mode = "shared"

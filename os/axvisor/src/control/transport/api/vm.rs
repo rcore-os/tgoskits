@@ -13,7 +13,9 @@ use axum::{
 };
 use axvisor::builtin::BuiltinCatalog;
 use axvm::{AxVmError, VmSnapshot};
-use axvmconfig::{GuestConfig, GuestType, VmMemConfig, VmMemMappingType};
+use axvmconfig::{
+    GuestConfig, GuestNetworkConfig, GuestNetworkMode, GuestType, VmMemConfig, VmMemMappingType,
+};
 use serde_json::{Value, json};
 
 use crate::manager::{VmCandidateNotFound, manager};
@@ -24,6 +26,7 @@ struct FormParams {
     id: Option<usize>,
     name: String,
     guest_type: GuestType,
+    network_mode: GuestNetworkMode,
     cpu_num: usize,
     entry_point: usize,
     kernel_path: String,
@@ -98,6 +101,8 @@ fn creation_schema_fields() -> Value {
              "description": "默认只读以保留原始镜像；省略该字段时保持旧 API 的可写语义，需要写入时请先选择独立磁盘。"},
             {"name": "guest_type", "label": "客户机模式", "type": "enum", "required": false, "default": "virtualized", "options": ["virtualized", "passthrough"], "advanced": true,
              "description": "默认虚拟化模式保留宿主文件系统与网页管理台；直通模式需要专用设备配置。"},
+            {"name": "network_mode", "label": "客户机网络", "type": "enum", "required": false, "default": "isolated", "options": ["isolated", "shared"], "advanced": true,
+             "description": "默认隔离；允许传统设备直通时应显式选共享。静态接口与访问规则通过 TOML 配置。"},
             {"name": "entry_point", "label": "入口地址", "type": "address", "required": true, "default": FORM_ENTRY_POINT, "advanced": true},
             {"name": "kernel_load_addr", "label": "内核加载地址", "type": "address", "required": true, "default": FORM_KERNEL_LOAD_ADDR, "advanced": true},
             {"name": "memory_base", "label": "客户机内存起始地址", "type": "address", "required": true, "default": FORM_MEMORY_BASE, "advanced": true},
@@ -189,6 +194,11 @@ fn form_params(fields: &Value) -> Result<FormParams, String> {
             Some("passthrough") => GuestType::Passthrough,
             Some(other) => return Err(format!("unknown guest type `{other}`")),
         },
+        network_mode: match fields.get("network_mode") {
+            None => GuestNetworkMode::Isolated,
+            Some(value) => serde_json::from_value(value.clone())
+                .map_err(|error| format!("invalid `network_mode`: {error}"))?,
+        },
         cpu_num,
         entry_point: address_field(fields, "entry_point")?,
         kernel_path: text_field(fields, "kernel_path")?,
@@ -266,6 +276,10 @@ fn form_config(params: FormParams, rootfs_path: Option<&str>) -> Result<GuestCon
             ..Default::default()
         },
         devices: Default::default(),
+        network: GuestNetworkConfig {
+            mode: params.network_mode,
+            ..Default::default()
+        },
     };
     if let Some(path) = rootfs_path.filter(|path| !path.is_empty()) {
         let mut options = toml::Table::new();

@@ -120,6 +120,9 @@ gen_vm_config() {
 # axbuild stages the kernel into the host initramfs at
 # /guest/builtin/images, so the board receives the guest asset with the
 # AxVisor payload.
+[network]
+mode = "shared"
+
 [base]
 id = ${n}
 name = "arceos-virtio-net-peer-vm${n}"

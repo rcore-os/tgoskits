@@ -441,7 +441,7 @@ pub(super) fn device_ioctl(
                 let addr = match info.kind {
                     InterfaceKind::Loopback => ipv4.address.address().octets(),
                     // A point-to-point address carries no broadcast.
-                    InterfaceKind::Tun => [0; 4],
+                    InterfaceKind::Tun | InterfaceKind::Managed => [0; 4],
                     InterfaceKind::Ethernet | InterfaceKind::Tap => ipv4_broadcast(ipv4),
                 };
                 write_ifreq_sockaddr(current, arg, addr)?;
@@ -464,7 +464,7 @@ pub(super) fn device_ioctl(
                     InterfaceKind::Loopback => {
                         write_ifreq_hwaddr(current, arg, ARPHRD_LOOPBACK, &[])?
                     }
-                    InterfaceKind::Tun => write_ifreq_hwaddr(current, arg, ARPHRD_NONE, &[])?,
+                    InterfaceKind::Tun | InterfaceKind::Managed => write_ifreq_hwaddr(current, arg, ARPHRD_NONE, &[])?,
                 }
             }
             SIOCGIFMTU => {

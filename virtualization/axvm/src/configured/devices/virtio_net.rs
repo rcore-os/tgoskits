@@ -1,12 +1,12 @@
 //! Configured VirtIO MMIO network devices connected by an internal L2 switch.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::{
     boxed::Box,
     collections::{BTreeSet, VecDeque},
     format,
     string::String,
-    sync::{Arc, Mutex, MutexGuard, OnceLock},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, Weak},
     vec::Vec,
 };
 
@@ -17,23 +17,74 @@ use axdevice_base::{
 };
 use axvirtio_common::{GuestMemory, NoGuestMemoryAccessor, VirtioError};
 use axvirtio_net::{
-    DeviceEvent, NetworkBackend, NetworkBackendError, RxOutcome, VirtioMmioNetDevice,
+    DeviceEvent, LinkStatus, NetworkBackend, NetworkBackendError, RxOutcome, VirtioMmioNetDevice,
     VirtioNetConfig,
     switch::{EgressOutcome, SwitchPort, SwitchPortId, SwitchPortRegistration, VirtualSwitch},
 };
 use axvm_types::GuestPhysAddr;
-use axvmconfig::VirtualDeviceRequest;
+use axvmconfig::{GuestNetworkConfig, GuestNetworkMode, VirtualDeviceRequest};
 
 use super::EMULATED_MMIO_PLACEMENT_ALIGNMENT;
-use crate::{ConfiguredDeviceError, ConfiguredModelRegistration, DeviceInstantiationContext};
+use crate::{
+    ConfiguredDeviceError, ConfiguredModelRegistration, DeviceInstantiationContext, RunId, VmKey,
+};
 
 const MMIO_SLOT: &str = "mmio";
 const IRQ_SLOT: &str = "irq";
 const MMIO_SIZE: u64 = 0x200;
 const INGRESS_CAPACITY: usize = 64;
 
-static NEXT_PORT_ID: AtomicUsize = AtomicUsize::new(0);
 static INTERNAL_SWITCH: Mutex<Option<Arc<VirtualSwitch>>> = Mutex::new(None);
+static MANAGED_NETWORK: OnceLock<Arc<dyn ManagedNetworkFactory>> = OnceLock::new();
+
+/// Exact identity of one managed VirtIO link.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct ManagedNetworkPort {
+    pub run: RunId,
+    pub device_index: u32,
+}
+
+/// Reason a managed link could not accept a frame or be attached.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum ManagedNetworkError {
+    #[error("managed network link is closed")]
+    Closed,
+    #[error("managed network queue is full")]
+    Backpressure,
+    #[error("managed network policy denied the operation")]
+    Denied,
+    #[error("invalid managed network frame")]
+    InvalidFrame,
+}
+
+/// Bounded ingress and asynchronous notification for one exact guest device.
+pub trait ManagedNetworkIngress: Send + Sync {
+    fn deliver(&self, frame: &[u8]) -> Result<(), ManagedNetworkError>;
+}
+
+/// Guest-side link to the host's policy and protocol executor.
+pub trait ManagedNetworkLink: Send + Sync {
+    /// Enqueues a frame without entering the host protocol executor.
+    fn transmit(&self, frame: &[u8]) -> Result<(), ManagedNetworkError>;
+    /// Revokes the link and retires its queued work. Repeated calls are safe.
+    fn close(&self);
+}
+
+/// Instantiates the host end of an isolated link during VM preparation.
+pub trait ManagedNetworkFactory: Send + Sync {
+    fn attach(
+        &self,
+        port: ManagedNetworkPort,
+        mac: [u8; 6],
+        config: &GuestNetworkConfig,
+        ingress: Weak<dyn ManagedNetworkIngress>,
+    ) -> Result<Arc<dyn ManagedNetworkLink>, ManagedNetworkError>;
+}
+
+/// Publishes the managed link factory before VMs are prepared.
+pub fn install_managed_network(factory: Arc<dyn ManagedNetworkFactory>) -> bool {
+    MANAGED_NETWORK.set(factory).is_ok()
+}
 
 /// MACs owned by a live guest port, so the physical-ingress glue can drop its
 /// own transmitted frames instead of looping guest broadcasts back into the
@@ -257,6 +308,7 @@ fn create_device_node(
     let model: Arc<dyn DeviceModel> = Arc::new(VirtioNetModel {
         guest_mac,
         controller,
+        network: context.network.clone(),
     });
     let mut node = DeviceNodeSpec::virtual_device(id, model);
     if let Some(controller_node) = context.default_wired_controller_node() {
@@ -317,6 +369,7 @@ struct VirtioNetModel {
     /// Configured guest MAC, or `None` to auto-assign one at build time.
     guest_mac: Option<[u8; 6]>,
     controller: axdevice_base::InterruptControllerId,
+    network: GuestNetworkConfig,
 }
 
 impl DeviceModel for VirtioNetModel {
@@ -360,8 +413,21 @@ impl DeviceModel for VirtioNetModel {
         let (base, size) = context.mmio(MMIO_SLOT)?;
         let irq = context.irq(IRQ_SLOT)?;
         let irq_id = irq.input().value() as u32;
-        let switch = internal_switch();
-        let port_id = SwitchPortId::new(NEXT_PORT_ID.fetch_add(1, Ordering::Relaxed), 0, 0);
+        let work = context
+            .work_port()
+            .ok_or_else(|| DeviceManagerError::InvalidConfig {
+                operation: "bind virtio-net work port",
+                detail: "runtime work capability is unavailable".into(),
+            })?;
+        let scope = work
+            .run_scope()
+            .ok_or_else(|| DeviceManagerError::InvalidConfig {
+                operation: "bind virtio-net run",
+                detail: "runtime work capability has no VM run identity".into(),
+            })?;
+        let device_index = context.work_device_id().as_u32();
+        let port_id = SwitchPortId::new(scope.vm_id, scope.run_generation, device_index)
+            .with_vm_generation(scope.vm_generation);
         let auto_assigned = self.guest_mac.is_none();
         // Reserve the guest MAC in the same step that records ownership, before
         // the port becomes visible to the switch. A configured address that
@@ -381,25 +447,53 @@ impl DeviceModel for VirtioNetModel {
         let endpoint = PortEndpoint::new(
             port_id,
             guest_mac,
-            switch.clone(),
             Arc::new(AxvmWakeTarget {
                 port: crate::services::DeviceWorkPort::from_device_signal(
-                    context
-                        .work_port()
-                        .ok_or_else(|| DeviceManagerError::InvalidConfig {
-                            operation: "bind virtio-net work port",
-                            detail: "runtime work capability is unavailable".into(),
-                        })?,
+                    work,
                     context.work_device_id(),
                 ),
             }),
         );
-        let registration = switch.register_owned(endpoint.clone()).map_err(|error| {
-            DeviceManagerError::InvalidConfig {
-                operation: "register virtio-net switch port",
-                detail: format!("{error:?}"),
+        let (path, registration) = match self.network.mode {
+            GuestNetworkMode::Shared => {
+                let switch = internal_switch();
+                let registration = switch.register_owned(endpoint.clone()).map_err(|error| {
+                    DeviceManagerError::InvalidConfig {
+                        operation: "register virtio-net switch port",
+                        detail: format!("{error:?}"),
+                    }
+                })?;
+                (NetPath::Shared(switch), Some(registration))
             }
-        })?;
+            GuestNetworkMode::Isolated => {
+                let run = RunId::new(
+                    VmKey::new(scope.vm_id, scope.vm_generation),
+                    scope.run_generation,
+                );
+                let endpoint_ingress: Arc<dyn ManagedNetworkIngress> = endpoint.clone();
+                let link = MANAGED_NETWORK
+                    .get()
+                    .ok_or(ManagedNetworkError::Closed)
+                    .and_then(|factory| {
+                        factory.attach(
+                            ManagedNetworkPort { run, device_index },
+                            guest_mac,
+                            &self.network,
+                            Arc::downgrade(&endpoint_ingress),
+                        )
+                    });
+                match link {
+                    Ok(link) => (NetPath::Managed(link), None),
+                    Err(error) => {
+                        warn!(
+                            "VM[{id}] virtio-net {device_index} remains down: {error}",
+                            id = scope.vm_id
+                        );
+                        (NetPath::Closed, None)
+                    }
+                }
+            }
+        };
         info!(
             "virtio-net device {} {} guest MAC {}",
             context.work_device_id().as_u32(),
@@ -410,23 +504,30 @@ impl DeviceModel for VirtioNetModel {
             },
             format_mac(&guest_mac),
         );
-        endpoint.activate();
-
-        let backend = SwitchBackend {
+        let mut config = VirtioNetConfig::new(guest_mac);
+        if matches!(&path, NetPath::Closed) {
+            config.link = LinkStatus::Down;
+        } else {
+            endpoint.activate();
+        }
+        let backend = NetBackend {
             endpoint: endpoint.clone(),
-            switch,
+            path: path.clone(),
         };
         let model = Arc::new(
             VirtioMmioNetDevice::new(
                 GuestPhysAddr::from(base as usize),
                 size as usize,
                 backend,
-                VirtioNetConfig::new(guest_mac),
+                config,
                 NoGuestMemoryAccessor,
             )
-            .map_err(|error| DeviceManagerError::InvalidConfig {
-                operation: "construct virtio-net device",
-                detail: format!("{error:?}"),
+            .map_err(|error| {
+                path.close();
+                DeviceManagerError::InvalidConfig {
+                    operation: "construct virtio-net device",
+                    detail: format!("{error:?}"),
+                }
             })?,
         );
         let grant = DmaGrant::new();
@@ -435,7 +536,9 @@ impl DeviceModel for VirtioNetModel {
             irq,
             grant: grant.clone(),
             endpoint,
-            _registration: registration,
+            registration: Mutex::new(registration),
+            path,
+            stopped: AtomicBool::new(false),
             _mac_reservation: mac_reservation,
             resources: std::vec![
                 Resource::MmioRange { base, size },
@@ -447,8 +550,8 @@ impl DeviceModel for VirtioNetModel {
             .into_boxed_slice(),
         });
         let mut bundle = DeviceBundle::new();
-        bundle.add_dma_pollable_device(device.clone(), device, grant);
-        Ok(bundle)
+        bundle.add_dma_pollable_device(device.clone(), device.clone(), grant);
+        Ok(bundle.with_lifecycle(device))
     }
 }
 
@@ -481,15 +584,42 @@ pub fn switch_from_physical_rx(frame: &[u8]) {
 }
 
 #[derive(Clone)]
-struct SwitchBackend {
-    endpoint: Arc<PortEndpoint>,
-    switch: Arc<VirtualSwitch>,
+enum NetPath {
+    Shared(Arc<VirtualSwitch>),
+    Managed(Arc<dyn ManagedNetworkLink>),
+    Closed,
 }
 
-impl NetworkBackend for SwitchBackend {
+impl NetPath {
+    fn close(&self) {
+        if let Self::Managed(link) = self {
+            link.close();
+        }
+    }
+}
+
+#[derive(Clone)]
+struct NetBackend {
+    endpoint: Arc<PortEndpoint>,
+    path: NetPath,
+}
+
+impl NetworkBackend for NetBackend {
     fn transmit(&self, frame: &[u8]) -> Result<(), NetworkBackendError> {
+        if !self.endpoint.is_active() {
+            return Err(NetworkBackendError::TransmitFailed);
+        }
+        let switch = match &self.path {
+            NetPath::Closed => return Err(NetworkBackendError::TransmitFailed),
+            NetPath::Managed(link) => {
+                return link
+                    .transmit(frame)
+                    .map_err(|_| NetworkBackendError::TransmitFailed);
+            }
+            NetPath::Shared(switch) => switch,
+        };
         if let EgressOutcome::Forwarded { uplink: true } =
-            self.switch.switch_from_port(self.endpoint.id(), frame)
+            switch.switch_from_port(self.endpoint.id(), frame)
         {
             // Frames that must leave the virtual fabric go to the physical
             // uplink when one is installed. Without a bridge there is no host
@@ -524,7 +654,6 @@ struct PortEndpoint {
     ingress: Mutex<VecDeque<Vec<u8>>>,
     active: AtomicBool,
     wake_target: Arc<dyn WakeTarget>,
-    _switch: Arc<VirtualSwitch>,
 }
 
 trait WakeTarget: Send + Sync {
@@ -547,19 +676,13 @@ impl WakeTarget for AxvmWakeTarget {
 }
 
 impl PortEndpoint {
-    fn new(
-        id: SwitchPortId,
-        mac: [u8; 6],
-        switch: Arc<VirtualSwitch>,
-        wake_target: Arc<dyn WakeTarget>,
-    ) -> Arc<Self> {
+    fn new(id: SwitchPortId, mac: [u8; 6], wake_target: Arc<dyn WakeTarget>) -> Arc<Self> {
         Arc::new(Self {
             id,
             mac,
             ingress: Mutex::new(VecDeque::new()),
             active: AtomicBool::new(false),
             wake_target,
-            _switch: switch,
         })
     }
 
@@ -567,12 +690,21 @@ impl PortEndpoint {
         self.active.store(true, Ordering::Release);
     }
 
+    fn deactivate(&self) {
+        let mut ingress = self.lock_ingress();
+        self.active.store(false, Ordering::Release);
+        ingress.clear();
+    }
+
     fn pop_ingress(&self) -> Option<Vec<u8>> {
         self.lock_ingress().pop_front()
     }
 
     fn requeue_ingress(&self, frame: Vec<u8>) {
-        self.lock_ingress().push_front(frame);
+        let mut ingress = self.lock_ingress();
+        if self.is_active() && ingress.len() < INGRESS_CAPACITY {
+            ingress.push_front(frame);
+        }
     }
 
     fn lock_ingress(&self) -> MutexGuard<'_, VecDeque<Vec<u8>>> {
@@ -585,6 +717,23 @@ impl PortEndpoint {
     /// the ingress lock before returning so the caller can wake lock-free.
     fn has_retained_ingress(&self) -> bool {
         !self.lock_ingress().is_empty()
+    }
+}
+
+impl ManagedNetworkIngress for PortEndpoint {
+    fn deliver(&self, frame: &[u8]) -> Result<(), ManagedNetworkError> {
+        {
+            let mut ingress = self.lock_ingress();
+            if !self.is_active() {
+                return Err(ManagedNetworkError::Closed);
+            }
+            if ingress.len() >= INGRESS_CAPACITY {
+                return Err(ManagedNetworkError::Backpressure);
+            }
+            ingress.push_back(frame.into());
+        }
+        self.notify_ingress();
+        Ok(())
     }
 }
 
@@ -644,14 +793,54 @@ impl GuestMemory for ScopedDeviceMemory<'_> {
 }
 
 struct VirtioNetRuntimeDevice {
-    model: Arc<VirtioMmioNetDevice<SwitchBackend, NoGuestMemoryAccessor>>,
+    model: Arc<VirtioMmioNetDevice<NetBackend, NoGuestMemoryAccessor>>,
     irq: IrqLine,
     grant: DmaGrant,
     endpoint: Arc<PortEndpoint>,
-    _registration: SwitchPortRegistration,
+    registration: Mutex<Option<SwitchPortRegistration>>,
+    path: NetPath,
+    stopped: AtomicBool,
     /// Removes this guest MAC from the loop-guard set when the device drops.
     _mac_reservation: GuestMacReservation,
     resources: Box<[Resource]>,
+}
+
+impl DeviceLifecycle for VirtioNetRuntimeDevice {
+    fn reset(&self) -> DeviceManagerResult {
+        self.endpoint.lock_ingress().clear();
+        self.model.reset();
+        Ok(())
+    }
+
+    fn suspend(&self) -> DeviceManagerResult {
+        self.endpoint.deactivate();
+        Ok(())
+    }
+
+    fn resume(&self) -> DeviceManagerResult {
+        if !self.stopped.load(Ordering::Acquire) && !matches!(&self.path, NetPath::Closed) {
+            self.endpoint.activate();
+        }
+        Ok(())
+    }
+
+    fn stop(&self) -> DeviceManagerResult {
+        self.endpoint.deactivate();
+        if !self.stopped.swap(true, Ordering::AcqRel) {
+            self.path.close();
+            self.registration
+                .lock()
+                .expect("virtio-net registration mutex poisoned")
+                .take();
+        }
+        Ok(())
+    }
+}
+
+impl Drop for VirtioNetRuntimeDevice {
+    fn drop(&mut self) {
+        let _ = DeviceLifecycle::stop(self);
+    }
 }
 
 impl Device for VirtioNetRuntimeDevice {
@@ -765,6 +954,7 @@ fn map_virtio_error(error: VirtioError) -> DeviceError {
 
 #[cfg(test)]
 mod tests {
+    use core::sync::atomic::AtomicUsize;
     use std::sync::Weak;
 
     use super::*;
@@ -803,13 +993,12 @@ mod tests {
 
     /// Builds an active port whose wake target records notifications and can
     /// re-enter the endpoint, plus the backend the guest device would drive.
-    fn backend_with_recorder() -> (Arc<PortEndpoint>, Arc<RecordingWakeTarget>, SwitchBackend) {
+    fn backend_with_recorder() -> (Arc<PortEndpoint>, Arc<RecordingWakeTarget>, NetBackend) {
         let switch = VirtualSwitch::new();
         let wake_target = Arc::new(RecordingWakeTarget::default());
         let endpoint = PortEndpoint::new(
             SwitchPortId::new(0, 0, 1),
             [0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
-            switch.clone(),
             wake_target.clone(),
         );
         *wake_target
@@ -817,9 +1006,9 @@ mod tests {
             .lock()
             .expect("wake endpoint slot poisoned") = Some(Arc::downgrade(&endpoint));
         endpoint.activate();
-        let backend = SwitchBackend {
+        let backend = NetBackend {
             endpoint: endpoint.clone(),
-            switch,
+            path: NetPath::Shared(switch),
         };
         (endpoint, wake_target, backend)
     }
@@ -870,6 +1059,21 @@ mod tests {
                 .load(Ordering::Acquire),
             "WakeTarget::notify re-entered the endpoint, so the ingress lock must already be free"
         );
+    }
+
+    #[test]
+    fn retired_endpoint_rejects_delayed_delivery_and_discards_retained_frames() {
+        let (endpoint, wake_target, _) = backend_with_recorder();
+        ManagedNetworkIngress::deliver(endpoint.as_ref(), &[1, 2, 3]).unwrap();
+        endpoint.deactivate();
+
+        assert_eq!(
+            ManagedNetworkIngress::deliver(endpoint.as_ref(), &[4, 5, 6]),
+            Err(ManagedNetworkError::Closed)
+        );
+        endpoint.requeue_ingress(std::vec![1, 2, 3]);
+        assert!(endpoint.pop_ingress().is_none());
+        assert_eq!(wake_target.notifications.load(Ordering::Acquire), 1);
     }
 
     #[test]

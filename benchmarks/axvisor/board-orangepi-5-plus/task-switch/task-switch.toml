@@ -44,3 +44,6 @@ memory_regions = [
 # device; nothing extra needs to be listed here.
 passthrough = []
 disabled = []
+
+[network]
+mode = "shared"

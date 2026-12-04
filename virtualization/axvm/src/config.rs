@@ -22,7 +22,7 @@ pub use axvm_types::{
     AddressSpacePolicy, GuestPhysAddr, HostAddressAssignment, HostDeviceAssignment,
     HostPortAssignment, ReservedAddressConfig, VMBootProtocol, VmMemConfig, VmMemMappingType,
 };
-use axvmconfig::VirtualDeviceRequest;
+use axvmconfig::{GuestNetworkConfig, VirtualDeviceRequest};
 
 use crate::{arch::current::CurrentArch, architecture::MachinePlatform, machine::*};
 
@@ -84,6 +84,7 @@ pub struct PassthroughInterrupt {
 pub struct AxVMConfig {
     id: usize,
     name: String,
+    network: GuestNetworkConfig,
     pub(crate) phys_cpu_ls: PhysCpuList,
     /// vCPU configuration.
     pub cpu_config: AxVCpuConfig,
@@ -143,6 +144,7 @@ impl AxVMConfig {
         Self {
             id: params.id,
             name: params.name,
+            network: GuestNetworkConfig::default(),
             phys_cpu_ls: params.phys_cpu_ls,
             cpu_config: params.cpu_config,
             image_config: params.image_config,
@@ -182,6 +184,16 @@ impl AxVMConfig {
     /// Returns VM id.
     pub fn id(&self) -> usize {
         self.id
+    }
+
+    /// Returns the VM's network policy.
+    pub const fn network(&self) -> &GuestNetworkConfig {
+        &self.network
+    }
+
+    /// Sets the network policy before the VM is created.
+    pub fn set_network(&mut self, network: GuestNetworkConfig) {
+        self.network = network;
     }
 
     /// Returns VM name.

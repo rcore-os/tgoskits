@@ -781,13 +781,13 @@ fn link_infos() -> Vec<LinkInfo> {
                 ty: match info.kind {
                     InterfaceKind::Loopback => ARPHRD_LOOPBACK,
                     InterfaceKind::Ethernet | InterfaceKind::Tap => ARPHRD_ETHER,
-                    InterfaceKind::Tun => ARPHRD_NONE,
+                    InterfaceKind::Tun | InterfaceKind::Managed => ARPHRD_NONE,
                 },
                 flags,
                 mtu: info.mtu as u32,
                 qlen: 1000,
                 qdisc: match info.kind {
-                    InterfaceKind::Loopback => "noqueue",
+                    InterfaceKind::Loopback | InterfaceKind::Managed => "noqueue",
                     InterfaceKind::Ethernet | InterfaceKind::Tun | InterfaceKind::Tap => "mq",
                 },
                 operstate: if info.flags.contains(InterfaceFlags::RUNNING) {
@@ -829,7 +829,7 @@ fn addr_infos() -> Vec<AddrInfo> {
                 prefix_len: ipv4.address.prefix_len(),
                 scope: match info.kind {
                     InterfaceKind::Loopback => RT_SCOPE_HOST,
-                    InterfaceKind::Ethernet | InterfaceKind::Tun | InterfaceKind::Tap => {
+                    InterfaceKind::Ethernet | InterfaceKind::Tun | InterfaceKind::Tap | InterfaceKind::Managed => {
                         RT_SCOPE_UNIVERSE
                     }
                 },

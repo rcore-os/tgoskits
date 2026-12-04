@@ -41,6 +41,23 @@ disabled = [
 "#;
 
 #[test]
+fn network_is_isolated_by_default_and_shared_requires_explicit_opt_in() {
+    assert_eq!(
+        GuestConfig::from_toml(MINIMAL_CONFIG).unwrap().network.mode,
+        GuestNetworkMode::Isolated
+    );
+    let shared = alloc::format!("{MINIMAL_CONFIG}\n[network]\nmode = 'shared'");
+    assert_eq!(
+        GuestConfig::from_toml(&shared).unwrap().network.mode,
+        GuestNetworkMode::Shared
+    );
+    for mode in ["share", ""] {
+        let invalid = alloc::format!("{MINIMAL_CONFIG}\n[network]\nmode = '{mode}'");
+        assert!(GuestConfig::from_toml(&invalid).is_err());
+    }
+}
+
+#[test]
 fn parses_structured_guest_config() {
     let config = GuestConfig::from_toml(MINIMAL_CONFIG).unwrap();
 

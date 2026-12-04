@@ -4,6 +4,7 @@ set -euo pipefail
 workspace=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
 cd "$workspace"
 
+isolated_mode=0
 case "${1:-}" in
     "")
         vcpus_mode=0
@@ -15,13 +16,19 @@ case "${1:-}" in
         preset=qemu-aarch64-vcpus
         qemu_config=os/axvisor/configs/qemu/qemu-aarch64-vcpus.toml
         ;;
+    --isolated)
+        vcpus_mode=0
+        isolated_mode=1
+        preset=qemu-aarch64-virtio-net-peer
+        qemu_config=os/axvisor/configs/qemu/qemu-aarch64-virtio-net-isolated.toml
+        ;;
     *)
-        echo "usage: $0 [--vcpus]" >&2
+        echo "usage: $0 [--vcpus|--isolated]" >&2
         exit 2
         ;;
 esac
 if [[ $# -gt 1 ]]; then
-    echo "usage: $0 [--vcpus]" >&2
+    echo "usage: $0 [--vcpus|--isolated]" >&2
     exit 2
 fi
 
@@ -88,6 +95,17 @@ build_guest() {
     local_ip="$(local_ip_of_vm "$vm")"
     local connect_start_delay
     connect_start_delay="$(connect_start_delay_of_vm "$vm")"
+    local test_environment=()
+    if [[ "$isolated_mode" == 1 ]]; then
+        if [[ "$vm" == vm1 ]]; then
+            local_ip=10.50.1.2
+            test_environment=(AXVIRTIO_TEST_GATEWAY=10.50.1.1 AXVIRTIO_TEST_ROUTED_PEER=10.50.2.2 AXVIRTIO_TEST_HOST_HTTP=1)
+        else
+            local_ip=10.50.2.2
+            test_environment=(AXVIRTIO_TEST_GATEWAY=10.50.2.1 AXVIRTIO_TEST_ROUTED_PEER=10.50.1.2)
+        fi
+        output="target/aarch64-unknown-linux-musl/release/arceos-virtio-net-isolated-${vm}.bin"
+    fi
     local smp_args=()
     # VM1 in --vcpus mode boots guest IDs 0 and 2 on the same host pCPU;
     # the other images stay single-core, including the default QEMU mode.
@@ -108,7 +126,7 @@ build_guest() {
     AXVIRTIO_VM_TAG="$tag" \
     AXVIRTIO_LOCAL_IP="$local_ip" \
     AXVIRTIO_CONNECT_START_DELAY_MS="${AXVIRTIO_CONNECT_START_DELAY_MS:-$connect_start_delay}" \
-        cargo xtask arceos build -p arceos-virtio-net-peer -c "$config" "${smp_args[@]}"
+        env "${test_environment[@]}" cargo xtask arceos build -p arceos-virtio-net-peer -c "$config" "${smp_args[@]}"
     "$objcopy" --strip-all -O binary \
         target/aarch64-unknown-linux-musl/release/arceos-virtio-net-peer \
         "$output"
@@ -116,6 +134,12 @@ build_guest() {
 
 build_guest vm1
 build_guest vm2
+if [[ "$isolated_mode" == 1 ]]; then
+    guest_configs=os/axvisor/configs/vms/qemu/aarch64/virtio-net
+    exec cargo xtask axvisor qemu --preset "$preset" \
+        --config "$guest_configs/isolated-build.toml" \
+        --qemu-config "$qemu_config"
+fi
 build_guest vm3
 build_guest vm4
 

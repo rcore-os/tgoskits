@@ -46,6 +46,19 @@ pub trait StopAccessPort: Send + Sync {
 pub trait WorkAccessPort: Send + Sync {
     /// Requests that the owning runtime polls deferred work for `device_id`.
     fn notify_work(&self, device_id: DeviceId) -> DeviceManagerResult;
+
+    /// Returns the owner-issued VM and run identity, when available.
+    fn run_scope(&self) -> Option<DeviceRunScope> {
+        None
+    }
+}
+
+/// VM instance and execution period associated with a device runtime.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DeviceRunScope {
+    pub vm_id: usize,
+    pub vm_generation: u64,
+    pub run_generation: u64,
 }
 
 /// Run-scoped capability for normalized guest CPU-frequency hints.

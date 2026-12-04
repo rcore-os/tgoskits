@@ -36,3 +36,6 @@ filesystem = "ext4"
 id = "virtnet0"
 model = "virtio-net"
 guest_mac = [0x52, 0x54, 0x00, 0x20, 0x02, 0x01]
+
+[network]
+mode = "shared"

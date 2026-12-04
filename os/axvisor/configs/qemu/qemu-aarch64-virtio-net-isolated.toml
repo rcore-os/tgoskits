@@ -1,0 +1,58 @@
+cmdline = "axvisor.vm_start=2,1"
+args = ["-nographic", "-cpu", "cortex-a72", "-machine", "virt,virtualization=on,gic-version=3", "-smp", "4", "-m", "4g"]
+fail_regex = ["VM[12]_VIRTIO_NET_FAIL", "VM2_VIRTIO_NET_CONNECTED", "(?i)panic"]
+timeout = 150
+to_bin = true
+uefi = false
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 1"
+
+[[shell_check_steps]]
+success_regex = ["VM1_VIRTIO_NET_HOST_HTTP_PASS"]
+
+[[shell_check_steps]]
+success_regex = ["VM1_VIRTIO_NET_PASS role=client"]
+
+[[shell_check_steps]]
+shell_prefix = "VM1_VIRTIO_NET_HB_TX"
+shell_cmd = "\u0018h"
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 2"
+
+[[shell_check_steps]]
+success_regex = ["VM2_VIRTIO_NET_CONNECT_RETRY.*target=10.50.1.2:5001"]
+
+[[shell_check_steps]]
+shell_prefix = "VM2_VIRTIO_NET_HB_RX"
+shell_cmd = "\u0018h"
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm reset 2"
+success_regex = ["VM\\[2\\] reset and started successfully"]
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm stop 2"
+success_regex = ["VM\\[2\\] stopped successfully"]
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm delete --keep-data 2"
+success_regex = ["VM\\[2\\] deleted \\(configuration and data preserved\\)"]
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm start 2"
+success_regex = ["VM\\[2\\] started successfully"]
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 1"
+
+[[shell_check_steps]]
+success_regex = ["VM1_VIRTIO_NET_HB_TX session=[2-9][0-9]*"]

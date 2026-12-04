@@ -52,6 +52,7 @@ mod error;
 mod general;
 mod ip_tos;
 mod listen_table;
+pub mod managed;
 mod observe;
 /// Socket option types and the [`Configurable`](options::Configurable) trait.
 pub mod options;
@@ -538,6 +539,7 @@ pub fn init_network(
             kind: InterfaceKind::Ethernet,
             mac: Some(mac),
             ipv4,
+            ipv6: None,
             gateway,
             mtu: consts::STANDARD_MTU,
             metric,
@@ -636,6 +638,7 @@ fn register_loopback(router: &mut Router, interfaces: &mut Vec<NetInterface>) ->
         kind: InterfaceKind::Loopback,
         mac: None,
         ipv4: Some(lo_ip),
+        ipv6: None,
         gateway: None,
         mtu: consts::STANDARD_MTU,
         metric: 0,
@@ -901,6 +904,26 @@ pub fn create_tun(name: &str, kind: InterfaceKind) -> NetResult<Arc<TunShared>> 
     let shared = get_service().create_tun(name, kind)?;
     TUN_DEVICES.lock().push(shared.clone());
     Ok(shared)
+}
+
+/// Attaches a private guest network device. It is never registered as a TUN file.
+pub fn attach_managed_interface(
+    config: managed::ManagedConfig,
+    ingress: alloc::boxed::Box<managed::GuestIngress>,
+) -> NetResult<Arc<managed::ManagedInterface>> {
+    let service = SERVICE.get().ok_or(NetError::BadState)?;
+    let link = service.lock().attach_managed(config, ingress)?;
+    request_poll();
+    Ok(link)
+}
+
+/// Revokes and unregisters the exact private interface represented by `link`.
+pub fn detach_managed_interface(link: &managed::ManagedInterface) {
+    link.revoke();
+    if let Some(service) = SERVICE.get() {
+        service.lock().detach_managed(link.id);
+    }
+    request_poll();
 }
 
 /// Finds the `/dev/net/tun` state of an existing TUN or TAP interface.

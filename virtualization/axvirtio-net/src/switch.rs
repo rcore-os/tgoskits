@@ -17,17 +17,25 @@ use ax_sync::Mutex;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct SwitchPortId {
     pub vm_id: usize,
-    pub generation: usize,
-    pub device_index: u16,
+    pub vm_generation: u64,
+    pub generation: u64,
+    pub device_index: u32,
 }
 
 impl SwitchPortId {
-    pub const fn new(vm_id: usize, generation: usize, device_index: u16) -> Self {
+    pub const fn new(vm_id: usize, generation: u64, device_index: u32) -> Self {
         Self {
             vm_id,
+            vm_generation: 0,
             generation,
             device_index,
         }
+    }
+
+    /// Binds the numeric VM ID to a particular manager-issued instance.
+    pub const fn with_vm_generation(mut self, vm_generation: u64) -> Self {
+        self.vm_generation = vm_generation;
+        self
     }
 }
 

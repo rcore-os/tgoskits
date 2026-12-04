@@ -527,6 +527,15 @@ impl GuestCpuFreqPort for DevicePorts {
 }
 
 impl WorkAccessPort for DevicePorts {
+    fn run_scope(&self) -> Option<axdevice::DeviceRunScope> {
+        let run = self.signals.run_id();
+        Some(axdevice::DeviceRunScope {
+            vm_id: run.vm().vm_id(),
+            vm_generation: run.vm().generation(),
+            run_generation: run.generation(),
+        })
+    }
+
     fn notify_work(&self, _device: DeviceId) -> DeviceManagerResult {
         self.signals
             .notify_work()

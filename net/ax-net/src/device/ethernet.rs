@@ -935,6 +935,36 @@ impl Device for EthernetDevice {
         Ok(0)
     }
 
+    fn try_forward(
+        &mut self,
+        next_hop: IpAddress,
+        packet: &[u8],
+        timestamp: Instant,
+    ) -> NetDeviceResult<usize> {
+        if !matches!(next_hop, IpAddress::Ipv4(_))
+            || next_hop.is_broadcast()
+            || next_hop.is_multicast()
+            || self.ip.and_then(|ip| ip.broadcast()).map(IpAddress::Ipv4) == Some(next_hop)
+        {
+            return Err(NetDeviceError::InvalidParam);
+        }
+        if let Some(neighbor) = self
+            .neighbors
+            .get(&next_hop)
+            .filter(|neighbor| neighbor.expires_at > timestamp)
+        {
+            return self.transmit_ip_to(neighbor.hardware_address, packet);
+        }
+        if self
+            .pending_neighbors
+            .get(&next_hop)
+            .is_none_or(|pending| timestamp >= pending.requested_at + Self::ARP_REQUEST_RETRY)
+        {
+            self.request_arp(next_hop, timestamp)?;
+        }
+        Err(NetDeviceError::Again)
+    }
+
     fn drain_deferred_tx(&mut self) -> Vec<usize> {
         core::mem::take(&mut self.deferred_tx_frame_lens)
     }

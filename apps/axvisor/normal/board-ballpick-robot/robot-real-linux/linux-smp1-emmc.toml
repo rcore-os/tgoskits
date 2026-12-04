@@ -34,3 +34,6 @@ id = "rootfs"
 model = "virtio-blk"
 path = "/guest/rootfs-aarch64-orangepi-jammy-0.img"
 filesystem = "ext4"
+
+[network]
+mode = "shared"

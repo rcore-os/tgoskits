@@ -31,6 +31,7 @@ pub use axvm_types::{
 };
 
 mod error;
+mod network;
 
 /// Stable location of boot assets installed from the host initramfs.
 pub const BUILTIN_GUEST_DIR: &str = "/guest/builtin";
@@ -45,6 +46,7 @@ pub const BOOT_IMAGE_PATH_FIELDS: [&str; 5] = [
 ];
 
 pub use error::*;
+pub use network::*;
 
 #[cfg_attr(all(feature = "std", any(windows, unix)), derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, serde_repr::Serialize_repr, serde_repr::Deserialize_repr)]
@@ -726,6 +728,8 @@ pub struct GuestConfig {
     pub kernel: VMKernelConfig,
     /// The devices configuration for the VM.
     pub devices: GuestDevices,
+    /// Default-deny guest network policy and explicit compatibility mode.
+    pub network: GuestNetworkConfig,
 }
 
 impl GuestConfig {
@@ -734,6 +738,20 @@ impl GuestConfig {
         let mut config: Self = toml::from_str(raw_cfg_str)?;
         config.kernel.validate_boot_config()?;
         config.devices.validate(config.base.guest_type)?;
+        config.network.validate()?;
+        if config.network.mode == GuestNetworkMode::Isolated
+            && config
+                .devices
+                .virtual_devices
+                .iter()
+                .filter(|device| device.model == "virtio-net")
+                .count()
+                > 1
+        {
+            return Err(AxVmConfigError::InvalidNetwork(
+                "isolated mode supports one virtio-net device per VM",
+            ));
+        }
         config.kernel.configured_memory_region_count = config.kernel.memory_regions.len();
         Ok(config)
     }

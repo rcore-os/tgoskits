@@ -134,7 +134,19 @@ fn run() -> std::io::Result<()> {
     let local_ip: Ipv4Addr = local_ip_str
         .parse()
         .map_err(|_| std::io::Error::other("invalid local IPv4 address"))?;
-    let peer_ip = peer_ip_of(local_ip)?;
+    let gateway = option_env!("AXVIRTIO_TEST_GATEWAY")
+        .map(|address| address.parse::<Ipv4Addr>())
+        .transpose()
+        .map_err(std::io::Error::other)?;
+    let peer_ip = match option_env!("AXVIRTIO_TEST_ROUTED_PEER") {
+        Some(address) => address.parse().map_err(std::io::Error::other)?,
+        None => peer_ip_of(local_ip)?,
+    };
+    let prefix = if gateway.is_some() {
+        30
+    } else {
+        IPV4_PREFIX_LEN
+    };
     // A physical uplink can finish DHCP before the app starts. Replace that
     // lease with the test address instead of treating it as a duplicate.
     if let Some(current) = ax_net::ipv4_config("eth0") {
@@ -145,13 +157,21 @@ fn run() -> std::io::Result<()> {
         )
         .map_err(|error| std::io::Error::other(format!("clear eth0 address: {error}")))?;
     }
-    ax_net::set_interface_ipv4(interface.id, local_ip, IPV4_PREFIX_LEN)
+    ax_net::set_interface_ipv4(interface.id, local_ip, prefix)
         .map_err(|error| std::io::Error::other(format!("configure eth0: {error}")))?;
+    if let Some(gateway) = gateway {
+        ax_net::add_route(interface.id, peer_ip, 32, Some(gateway))
+            .map_err(std::io::Error::other)?;
+        if option_env!("AXVIRTIO_TEST_HOST_HTTP") == Some("1") {
+            check_host_http(gateway)?;
+            println!("{vm_tag}_VIRTIO_NET_HOST_HTTP_PASS");
+        }
+    }
     let guest_cpus = thread::available_parallelism()
         .map_err(|error| std::io::Error::other(format!("guest CPU count: {error}")))?;
 
     println!(
-        "{vm_tag}_VIRTIO_NET_READY roles=server+client local={local_ip}/{IPV4_PREFIX_LEN} \
+        "{vm_tag}_VIRTIO_NET_READY roles=server+client local={local_ip}/{prefix} \
          peer={peer_ip}:{TEST_PORT} period_ms={} cpus={guest_cpus} mac={:?}",
         heartbeat_period().as_millis(),
         interface.mac
@@ -175,6 +195,21 @@ fn run() -> std::io::Result<()> {
         })
         .map_err(|error| std::io::Error::other(format!("spawn server thread: {error}")))?;
     run_client(peer_ip, &identity)
+}
+
+#[cfg(feature = "arceos")]
+fn check_host_http(gateway: Ipv4Addr) -> std::io::Result<()> {
+    let address = SocketAddr::from((gateway, 8080));
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(10))?;
+    stream
+        .write_all(b"GET /api/manifest HTTP/1.1\r\nHost: axvisor\r\nConnection: close\r\n\r\n")?;
+    stream.set_nonblocking(true)?;
+    match read_line(&mut stream, Some(Instant::now() + Duration::from_secs(5)))? {
+        Some(status) if status.starts_with("HTTP/1.1 200 ") => Ok(()),
+        status => Err(std::io::Error::other(format!(
+            "unexpected host HTTP response: {status:?}"
+        ))),
+    }
 }
 
 /// Derives the peer address from the local address: `10.0.2.15` -> `10.0.2.16`.
@@ -213,7 +248,7 @@ fn run_server(identity: &PeerIdentity) -> std::io::Result<()> {
         let mut reason = String::from("peer closed the session");
 
         loop {
-            let line = match read_line(&mut stream) {
+            let line = match read_line(&mut stream, None) {
                 Ok(Some(line)) => line,
                 Ok(None) => break,
                 Err(error) => {
@@ -278,6 +313,10 @@ fn run_client(peer_ip: Ipv4Addr, identity: &PeerIdentity) -> std::io::Result<()>
 
     loop {
         let mut stream = connect_forever(target, &mut failed_sessions, identity);
+        let routed = option_env!("AXVIRTIO_TEST_ROUTED_PEER").is_some();
+        if routed {
+            stream.set_nonblocking(true)?;
+        }
         sessions += 1;
         println!(
             "{vm_tag}_VIRTIO_NET_CONNECTED session={sessions} local={local_ip_str}/{} \
@@ -306,9 +345,10 @@ fn run_client(peer_ip: Ipv4Addr, identity: &PeerIdentity) -> std::io::Result<()>
                 break;
             }
 
-            // The acknowledgement gives a per-heartbeat EOF/error signal, so a
-            // vanished peer is detected without any socket timeout support.
-            let acknowledgement = match read_line(&mut stream) {
+            // A routed peer can disappear without TCP teardown when the VM
+            // is retired. Use an application deadline for the test scenario.
+            let deadline = routed.then(|| Instant::now() + Duration::from_secs(5));
+            let acknowledgement = match read_line(&mut stream, deadline) {
                 Ok(Some(line)) => line,
                 Ok(None) => break,
                 Err(error) => {
@@ -399,11 +439,26 @@ fn connect_forever(
 /// Reads one `\n`-terminated line. `Ok(None)` means the peer closed the session
 /// before sending anything, which callers treat as a dropped connection.
 #[cfg(feature = "arceos")]
-fn read_line(stream: &mut TcpStream) -> std::io::Result<Option<String>> {
+fn read_line(stream: &mut TcpStream, deadline: Option<Instant>) -> std::io::Result<Option<String>> {
     let mut line = String::new();
     let mut byte = [0u8; 1];
     loop {
-        let length = stream.read(&mut byte)?;
+        let length = match stream.read(&mut byte) {
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                let Some(deadline) = deadline else {
+                    return Err(error);
+                };
+                if Instant::now() >= deadline {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "peer did not reply",
+                    ));
+                }
+                thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            result => result?,
+        };
         if length == 0 {
             return Ok(if line.is_empty() { None } else { Some(line) });
         }

@@ -176,6 +176,12 @@ pub(crate) trait Device: Send {
         Ok(self.send(next_hop, packet, timestamp))
     }
 
+    /// Sends a policy-authorized routed packet without retaining it here.
+    /// A retry retains the packet and its guest generation in the policy owner.
+    fn try_forward(&mut self, _: IpAddress, _: &[u8], _: Instant) -> NetDeviceResult<usize> {
+        Err(NetDeviceError::InvalidParam)
+    }
+
     /// Returns the per-packet L2 frame byte counts for packets transmitted
     /// on a side path during `recv()` (e.g. ARP resolution and replies)
     /// since the last call. The internal accumulator is cleared on each call.

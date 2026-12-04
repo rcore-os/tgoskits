@@ -57,3 +57,6 @@ filesystem = "ext4"
 id = "starry-net"
 model = "virtio-net"
 guest_mac = [0x52, 0x54, 0x00, 0x54, 0x01, 0x02]
+
+[network]
+mode = "shared"

@@ -1,0 +1,8 @@
+features = ["web"]
+vm_configs = [
+    "os/axvisor/configs/vms/qemu/aarch64/virtio-net/isolated-vm1.toml",
+    "os/axvisor/configs/vms/qemu/aarch64/virtio-net/isolated-vm2.toml",
+]
+
+[env]
+AXVM_HTTP_BIND = "10.50.1.1:8080"

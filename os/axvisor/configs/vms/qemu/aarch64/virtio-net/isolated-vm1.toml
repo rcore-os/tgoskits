@@ -1,0 +1,38 @@
+[base]
+id = 1
+name = "isolated-net-client"
+guest_type = "virtualized"
+cpu_num = 1
+phys_cpu_ids = [1]
+phys_cpu_sets = [1]
+
+[kernel]
+entry_point = 0x8020_0000
+kernel_path = "${workspace}/target/aarch64-unknown-linux-musl/release/arceos-virtio-net-isolated-vm1.bin"
+kernel_load_addr = 0x8020_0000
+dtb_load_addr = 0x8000_0000
+memory_regions = [[0x8000_0000, 0x2000_0000, 0x7, 0]]
+
+[[devices.virtual]]
+id = "virtnet0"
+model = "virtio-net"
+
+[network]
+mode = "isolated"
+
+[network.ipv4]
+guest = "10.50.1.2"
+gateway = "10.50.1.1"
+prefix_len = 30
+
+[[network.allow]]
+target = "host"
+destination = "10.50.1.1"
+protocol = "tcp"
+port = 8080
+
+[[network.allow]]
+target = "guest"
+destination = "10.50.2.2"
+protocol = "tcp"
+port = 5001

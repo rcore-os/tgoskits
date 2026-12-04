@@ -38,3 +38,6 @@ filesystem = "ext4"
 [[devices.virtual]]
 id = "ivc0"
 model = "ivc-channel"
+
+[network]
+mode = "shared"

@@ -137,6 +137,7 @@ impl Rule {
 #[derive(Debug, Clone, Copy)]
 struct RxMetadata {
     interface_id: InterfaceId,
+    managed: bool,
     packet_meta: PacketMeta,
 }
 
@@ -165,6 +166,7 @@ struct OwnedRxPacket {
 fn rx_metadata(interface_id: InterfaceId, packet: &[u8]) -> RxMetadata {
     RxMetadata {
         interface_id,
+        managed: false,
         packet_meta: packet_meta_for_rx_packet(packet),
     }
 }
@@ -461,6 +463,10 @@ impl RouteTable {
         });
     }
 
+    pub fn remove_rules_for_interface(&mut self, interface_id: InterfaceId) {
+        self.rules.retain(|rule| rule.interface_id != interface_id);
+    }
+
     /// Atomically replaces IPv4 routes owned by one interface.
     pub fn replace_ipv4_rules_for_interface(
         &mut self,
@@ -537,6 +543,10 @@ impl Router {
 
     /// Registers a concrete device and returns its router device index.
     pub fn add_device(&mut self, interface_id: InterfaceId, device: Box<dyn Device>) -> usize {
+        if let Some(index) = self.devices.iter().position(Option::is_none) {
+            self.devices[index] = Some(DeviceHandle::new(interface_id, device));
+            return index;
+        }
         self.devices
             .push(Some(DeviceHandle::new(interface_id, device)));
         self.devices.len() - 1
@@ -632,7 +642,7 @@ impl Router {
         &mut self,
         _timestamp: Instant,
         sockets: &mut SocketSet<'_>,
-        mut snoop: impl FnMut(InterfaceId, &[u8]),
+        mut intercept: impl FnMut(InterfaceId, &[u8]) -> bool,
     ) -> bool {
         let mut moved_rx = false;
         let Router {
@@ -651,12 +661,16 @@ impl Router {
                 match device.inner.poll_owned_rx(now()) {
                     DeviceRxPoll::Packet(packet) => {
                         let metadata = packet.read_with(|bytes| {
+                            if intercept(interface_id, bytes) {
+                                return None;
+                            }
                             snoop_tcp_packet(bytes, sockets);
-                            snoop(interface_id, bytes);
-                            rx_metadata(interface_id, bytes)
+                            Some(rx_metadata(interface_id, bytes))
                         });
                         let frame_len = packet.frame_len();
-                        ready_rx.push_back(OwnedRxPacket { metadata, packet });
+                        if let Some(metadata) = metadata {
+                            ready_rx.push_back(OwnedRxPacket { metadata, packet });
+                        }
                         device.count_rx(frame_len);
                         moved_rx = true;
                         budget -= 1;
@@ -672,8 +686,10 @@ impl Router {
                 let direct = device.inner.recv_direct(
                     now(),
                     &mut |packet| {
+                        if intercept(interface_id, packet) {
+                            return true;
+                        }
                         snoop_tcp_packet(packet, sockets);
-                        snoop(interface_id, packet);
                         let Ok(dst) =
                             rx_buffer.enqueue(packet.len(), rx_metadata(interface_id, packet))
                         else {
@@ -706,8 +722,13 @@ impl Router {
                     device.count_rx_errors(1);
                     break;
                 };
+                if intercept(interface_id, packet) {
+                    device.count_rx(frame_len);
+                    moved_rx = true;
+                    budget -= 1;
+                    continue;
+                }
                 snoop_tcp_packet(packet, sockets);
-                snoop(interface_id, packet);
                 let Ok(dst) = rx_buffer.enqueue(packet.len(), rx_metadata(interface_id, packet))
                 else {
                     device.count_rx_dropped(1);
@@ -721,6 +742,42 @@ impl Router {
             device.drain_device_counters();
         }
         moved_rx
+    }
+
+    pub(crate) fn inject_managed(
+        &mut self,
+        id: InterfaceId,
+        packet: &[u8],
+        sockets: &mut SocketSet<'_>,
+    ) -> Result<(), ()> {
+        let mut metadata = rx_metadata(id, packet);
+        metadata.managed = true;
+        self.rx_buffer
+            .enqueue(packet.len(), metadata)
+            .map_err(|_| ())?
+            .copy_from_slice(packet);
+        snoop_tcp_packet(packet, sockets);
+        Ok(())
+    }
+
+    pub(crate) fn forward_managed(
+        &mut self,
+        dev: usize,
+        next_hop: IpAddress,
+        bytes: &[u8],
+        timestamp: Instant,
+    ) -> Result<(), NetDeviceError> {
+        let device = self
+            .devices
+            .get_mut(dev)
+            .and_then(Option::as_mut)
+            .ok_or(NetDeviceError::InvalidParam)?;
+        let sent = device.inner.try_forward(next_hop, bytes, timestamp)?;
+        if sent == 0 {
+            return Err(NetDeviceError::Dropped);
+        }
+        device.count_tx(sent);
+        Ok(())
     }
 
     /// Sends a control-plane packet on a specific device.
@@ -1102,8 +1159,20 @@ impl smoltcp::phy::Device for Router {
             rx_buffer,
             ready_rx,
             tx_buffer,
+            devices,
             ..
         } = self;
+        while let Ok((metadata, _)) = rx_buffer.peek() {
+            if !metadata.managed
+                || devices
+                    .iter()
+                    .flatten()
+                    .any(|device| device.interface_id == metadata.interface_id)
+            {
+                break;
+            }
+            let _ = rx_buffer.dequeue();
+        }
         let rx_token = if !rx_buffer.is_empty() {
             let (metadata, packet) = rx_buffer.dequeue().unwrap();
             RxToken {

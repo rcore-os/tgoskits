@@ -160,7 +160,7 @@ pub(crate) fn build_axvm_config(cfg: &GuestConfig) -> Result<AxVMConfig> {
     let mut virtual_device_catalog = axvm::ConfiguredDeviceCatalog::new();
     axvm::machine::register_devices(&mut virtual_device_catalog)
         .context("register AxVM virtual-device models")?;
-    Ok(AxVMConfig::new(AxVMConfigParams {
+    let mut config = AxVMConfig::new(AxVMConfigParams {
         id: cfg.base.id,
         name: cfg.base.name.clone(),
         phys_cpu_ls: PhysCpuList::new(
@@ -194,7 +194,9 @@ pub(crate) fn build_axvm_config(cfg: &GuestConfig) -> Result<AxVMConfig> {
         serial_backend_factory: Some(crate::guest_console::serial_backend_factory(cfg.base.id)),
         virtual_device_requests: cfg.devices.virtual_device_requests().to_vec(),
         virtual_device_catalog: alloc::sync::Arc::new(virtual_device_catalog),
-    }))
+    });
+    config.set_network(cfg.network.clone());
+    Ok(config)
 }
 
 fn sync_axvm_config_from_crate_config(vm_config: &mut AxVMConfig, cfg: &GuestConfig) {

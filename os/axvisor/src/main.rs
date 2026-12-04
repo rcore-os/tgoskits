@@ -36,6 +36,7 @@ mod control;
 mod guest_console;
 mod guest_cpufreq;
 mod guest_images;
+mod managed_network;
 mod manager;
 mod net_uplink;
 mod shell;
@@ -78,6 +79,7 @@ fn main() {
     // guest device is created, so the host DHCP/console stack keeps owning the
     // wire and guest MACs are validated against the reserved host MACs.
     net_uplink::start();
+    managed_network::start();
     manager
         .init_builtin_catalog()
         .unwrap_or_else(|error| panic!("failed to index builtin guest configs: {error:#}"));

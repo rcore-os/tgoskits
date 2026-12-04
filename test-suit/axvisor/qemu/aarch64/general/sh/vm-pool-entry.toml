@@ -40,3 +40,6 @@ disabled = [
 [[devices.virtual]]
 id = "ivc0"
 model = "ivc-channel"
+
+[network]
+mode = "shared"
