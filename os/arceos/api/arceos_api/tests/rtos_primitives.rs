@@ -1,16 +1,17 @@
-//! Host-side unit tests for priority-ordered wait queues, semaphores, and
-//! FreeRTOS-style RTOS primitives in `ax-task`.
+//! Host-side tests for priority-ordered wait queues, semaphores, scheduling
+//! policies, and FreeRTOS-style RTOS primitives linked against `ax-runtime`.
 
 use core::time::Duration;
 
-use ax_task::{
-    sched::{DeadlineFlags, DeadlinePolicy, FairMode, Nice, RtPriority, SchedulePolicy},
-    sync::{
-        Semaphore, WaitOrder, WaitQueue,
-        rtos::{
-            EventGroup, EventWaitMode, NotifyAction, RtQueue, RtQueueError, RtosError,
-            SoftwareTimer, TaskNotification, TimerMode,
-        },
+use ax_api::task::{
+    AxDeadlineFlags, AxDeadlinePolicy, AxFairMode, AxNice, AxRtPriority, AxSchedulePolicy,
+    AxWaitOrder, AxWaitQueueHandle,
+};
+use ax_runtime::task::sync::{
+    Semaphore, WaitOrder, WaitQueue,
+    rtos::{
+        EventGroup, EventWaitMode, NotifyAction, RtQueue, RtQueueError, RtosError, SoftwareTimer,
+        TaskNotification, TimerMode,
     },
 };
 
@@ -20,6 +21,8 @@ fn wait_queue_and_semaphore_expose_fifo_and_priority_orders() {
     let prio_wq = WaitQueue::new_priority();
     assert_eq!(fifo_wq.order(), WaitOrder::Fifo);
     assert_eq!(prio_wq.order(), WaitOrder::Priority);
+    let _api_prio_wq = AxWaitQueueHandle::new_priority();
+    assert_eq!(AxWaitOrder::Priority, WaitOrder::Priority);
 
     let fifo_sem = Semaphore::new(2);
     let prio_sem = Semaphore::new_priority(1);
@@ -130,7 +133,7 @@ fn task_notification_actions_wait_and_take_semantics() {
 }
 
 #[test]
-fn software_timer_rejects_zero_period_and_validates_schedule_policies() {
+fn software_timer_and_arceos_api_schedule_policies_validate_parameters() {
     assert!(matches!(
         SoftwareTimer::new(Duration::ZERO, TimerMode::OneShot, || {}),
         Err(RtosError::InvalidArgument)
@@ -140,12 +143,14 @@ fn software_timer_rejects_zero_period_and_validates_schedule_policies() {
     assert_eq!(timer.period(), Duration::from_millis(5));
     assert_eq!(timer.expiry_count(), 0);
 
-    let dl = DeadlinePolicy::new(1_000_000, 5_000_000, 10_000_000, DeadlineFlags::NONE).unwrap();
-    let p_dl = SchedulePolicy::deadline(dl);
-    let p_rt = SchedulePolicy::fifo(RtPriority::new(80).unwrap());
-    let p_rr = SchedulePolicy::round_robin_with_quantum(RtPriority::new(50).unwrap(), 2_000_000)
+    let dl = AxDeadlinePolicy::new(1_000_000, 5_000_000, 10_000_000, AxDeadlineFlags::NONE)
         .unwrap();
-    let p_fair = SchedulePolicy::fair(Nice::new(-5).unwrap(), FairMode::Normal);
+    let p_dl = AxSchedulePolicy::deadline(dl);
+    let p_rt = AxSchedulePolicy::fifo(AxRtPriority::new(80).unwrap());
+    let p_rr =
+        AxSchedulePolicy::round_robin_with_quantum(AxRtPriority::new(50).unwrap(), 2_000_000)
+            .unwrap();
+    let p_fair = AxSchedulePolicy::fair(AxNice::new(-5).unwrap(), AxFairMode::Normal);
     assert!(p_dl.class_rank() < p_rt.class_rank());
     assert_eq!(p_rt.class_rank(), p_rr.class_rank());
     assert!(p_rt.class_rank() < p_fair.class_rank());

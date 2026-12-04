@@ -104,6 +104,11 @@ fn test_round_robin_timeslice_rotation() {
     let ticks_b = Arc::new(AtomicUsize::new(0));
     let stop = Arc::new(AtomicBool::new(false));
 
+    // Elevate coordinator above RR(60) BEFORE spawning CPU-bound RR tasks on
+    // single-core CPU 0 so `task_a` cannot starve coordinator before `task_b` spawns.
+    let saved = ax_thread::current_policy().unwrap();
+    ax_thread::set_current_policy(fifo(90)).unwrap();
+
     let a_cnt = Arc::clone(&ticks_a);
     let a_stop = Arc::clone(&stop);
     let task_a = ax_thread::Builder::new()
@@ -132,9 +137,6 @@ fn test_round_robin_timeslice_rotation() {
         })
         .unwrap();
 
-    // Coordinator temporarily elevates above RR(60) so sleep wakes reliably on CPU 0.
-    let saved = ax_thread::current_policy().unwrap();
-    ax_thread::set_current_policy(fifo(90)).unwrap();
     ax_thread::sleep(Duration::from_millis(30));
     stop.store(true, Ordering::Release);
     ax_thread::set_current_policy(saved).unwrap();

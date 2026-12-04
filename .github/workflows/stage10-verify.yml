@@ -30,12 +30,17 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v6
 
-      - name: Run ax-task host-test & loom concurrency verification
+      - name: Run ax-task standalone & loom concurrency verification
         run: |
           set -euo pipefail
-          cargo test -p ax-task --features host-test -- --nocapture
+          cargo test -p ax-task \
+            --test rtos_loom \
+            --test rt_priority_order \
+            --test pi_mutex_entry \
+            --test lifecycle_state \
+            -- --nocapture
 
-      - name: Run ax-api host-test
+      - name: Run ax-api host-test (including RTOS primitives & policies)
         run: |
           set -euo pipefail
           cargo test -p ax-api --features host-test -- --nocapture
@@ -95,7 +100,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo clippy --manifest-path os/arceos/rv32-mmode-rtos/Cargo.toml --target riscv32imac-unknown-none-elf -- -D warnings
-          cargo build --manifest-path os/arceos/rv32-mmode-rtos/Cargo.toml --release
+          cargo build --manifest-path os/arceos/rv32-mmode-rtos/Cargo.toml --target riscv32imac-unknown-none-elf --release
           llvm-size os/arceos/rv32-mmode-rtos/target/riscv32imac-unknown-none-elf/release/rv32-mmode-rtos || true
           timeout 30 qemu-system-riscv32 \
             -machine virt \
@@ -109,6 +114,6 @@ jobs:
         run: |
           set -euo pipefail
           cargo clippy --manifest-path os/arceos/rv32-mmode-rtos/Cargo.toml --target riscv32imac-unknown-none-elf --no-default-features --features esp32p4 -- -D warnings
-          cargo build --manifest-path os/arceos/rv32-mmode-rtos/Cargo.toml --release --no-default-features --features esp32p4
+          cargo build --manifest-path os/arceos/rv32-mmode-rtos/Cargo.toml --target riscv32imac-unknown-none-elf --release --no-default-features --features esp32p4
           llvm-size os/arceos/rv32-mmode-rtos/target/riscv32imac-unknown-none-elf/release/rv32-mmode-rtos || true
           llvm-readelf -l os/arceos/rv32-mmode-rtos/target/riscv32imac-unknown-none-elf/release/rv32-mmode-rtos | head -n 40 || true
