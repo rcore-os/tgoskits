@@ -17,7 +17,7 @@ sidebar_label: "事件与调度"
 
 | 事件 | 路径规则 | 后续行为 |
 | --- | --- | --- |
-| `push` | 排除 Markdown、RST、AsciiDoc 及配置列出的文档目录 | 任意分支均可触发，使用完整矩阵 |
+| `push` | 排除 Markdown、RST、AsciiDoc 及配置列出的文档目录 | 普通分支按完整 topic 差异规划；`dev`、`main` 和 tag 保留完整矩阵，基线不可验证时也回退全量 |
 | 同仓 `pull_request` | 只包含声明的源码、配置和测试路径，最后排除 Markdown | 先尝试复用同 SHA push，无法复用时按 PR diff 规划 |
 | 跨仓 `pull_request` | 可能产生工作流记录 | `plan_ci` 在 runner 分配前跳过，下游矩阵不执行 |
 | `workflow_dispatch` | 不受 push/PR 路径过滤限制 | 允许指定 `since_sha`，矩阵仍为完整选择 |

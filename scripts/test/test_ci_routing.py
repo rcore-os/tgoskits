@@ -326,6 +326,7 @@ class PlannerContractTests(unittest.TestCase):
             "repository-owner: ${{ github.repository_owner }}",
             "head-repository: ${{ github.event.pull_request.head.repo.full_name || '' }}",
             "base-ref: ${{ github.base_ref }}",
+            "git-ref: ${{ github.ref }}",
             "since-ref: ${{ steps.since.outputs.since_ref }}",
         ):
             with self.subTest(fragment=fragment):
@@ -334,6 +335,7 @@ class PlannerContractTests(unittest.TestCase):
             '--repository-owner "$REPOSITORY_OWNER"',
             'args+=(--head-repository "$HEAD_REPOSITORY")',
             'args+=(--base-ref "$BASE_REF")',
+            'args+=(--git-ref "$GIT_REF")',
             'args+=(--since-ref "$SINCE_REF")',
             'args+=(--summary-file "$GITHUB_STEP_SUMMARY")',
         ):

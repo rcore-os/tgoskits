@@ -139,6 +139,10 @@ def main() -> int:
             "runner planning must receive the pull request base revision",
         ),
         (
+            "git-ref: ${{ github.ref }}",
+            "runner planning must distinguish topic pushes from mainline and tags",
+        ),
+        (
             "since-ref: ${{ steps.since.outputs.since_ref }}",
             "runner planning must receive the incremental base revision",
         ),
@@ -292,6 +296,10 @@ def main() -> int:
         (
             'args+=(--base-ref "$BASE_REF")',
             "the ci-plan action must forward the pull request base revision",
+        ),
+        (
+            'args+=(--git-ref "$GIT_REF")',
+            "the ci-plan action must forward the full Git reference",
         ),
         (
             'args+=(--since-ref "$SINCE_REF")',

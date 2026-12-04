@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# prebuild.sh — provision a Node.js 22 (V8 + core API runtime) environment into
+# prebuild.sh — provision a Node.js 24 (V8 + core API runtime) environment into
 # the app rootfs and stage the language carpet suite.
 #
 # Portable model (mirrors the merged python-lang app): extract the base Alpine
@@ -10,10 +10,16 @@
 # host-absolute paths, no prebuilt images — the only inputs are the registered
 # base rootfs and the app's own node/ sources.
 #
-# Node v22 (LTS) lives in Alpine v3.22 main (musl-native, no gcompat). The base
-# Alpine image ships v3.22, but to pin the exact tested closure the prebuild
-# points apk at v3.22 main+community. The `icu-data-full` package is required for
-# `Intl.*` / `toLocaleString` (the stub libicudata in icu-libs is data-less).
+# Node v24 (LTS) lives in Alpine v3.23 main (musl-native, no gcompat). The base
+# Alpine image ships v3.23, but to pin the exact tested closure the prebuild
+# points apk at the selected branch's main+community. The `icu-data-full` package
+# is required for `Intl.*` / `toLocaleString` (the stub libicudata in icu-libs is
+# data-less).
+#
+# Node 24 is the floor for newer AI coding harnesses (DSH requires Node >= 24.9 /
+# 24.22.3; ZCode runs on top of DSH), so the carpet is provisioned from v3.23
+# (nodejs 24.22.3-r0) by default. NODE_LANG_NODE_MAJOR=22 keeps the old
+# v3.22/Node 22 closure selectable for compatibility runs.
 #
 # If the build host has no network, the prebuild falls back to a documented,
 # pre-fetched apk cache at $NODE_APK_CACHE/<arch>/ (default
@@ -29,7 +35,17 @@ base_rootfs="${STARRY_ROOTFS:?prebuild: STARRY_ROOTFS required}"
 staging_root="${STARRY_STAGING_ROOT:?prebuild: STARRY_STAGING_ROOT required}"
 overlay_dir="${STARRY_OVERLAY_DIR:?prebuild: STARRY_OVERLAY_DIR required}"
 
-# Optional offline apk cache (pre-fetched v3.22/main closure) — only used if the
+# Node major to provision. Default 24 (the DSH/ZCode harness floor); set
+# NODE_LANG_NODE_MAJOR=22 to provision the previous Node 22 closure (Alpine
+# v3.22) and run the very same carpet against it for compatibility evidence.
+node_major="${NODE_LANG_NODE_MAJOR:-24}"
+case "$node_major" in
+    22) alpine_branch="v3.22" ;;
+    24) alpine_branch="v3.23" ;;
+    *) echo "prebuild: NODE_LANG_NODE_MAJOR must be 22 or 24 (got '$node_major')" >&2; exit 2 ;;
+esac
+
+# Optional offline apk cache (pre-fetched <branch>/main closure) — only used if the
 # network apk path below fails. Default is the workspace download dir; overridable
 # via NODE_APK_CACHE (explicit dir) or NODE_DL_ROOT (its parent root).
 default_cache="$(cd "$app_dir/../../.." 2>/dev/null && pwd)/download/nodejs-apks"
@@ -88,13 +104,14 @@ extract_base_rootfs() {
 }
 
 # Install nodejs + icu-data-full + their runtime closure into the staging tree.
-# Try the network first (apk add from v3.22 main+community); on failure, fall back
+# Try the network first (apk add from v3.23 main+community); on failure, fall back
 # to the pre-fetched offline apk cache by unpacking each .apk over the tree.
 install_node() {
     [[ -f /etc/resolv.conf ]] && cp -f /etc/resolv.conf "$staging_root/etc/resolv.conf" || true
     local repo="https://dl-cdn.alpinelinux.org/alpine"
-    printf '%s/v3.22/main\n%s/v3.22/community\n' "$repo" "$repo" > "$staging_root/etc/apk/repositories"
-    echo "prebuild: apk add nodejs icu-data-full (Node 22 LTS) from Alpine v3.22 via $qemu_runner..."
+    printf '%s/%s/main\n%s/%s/community\n' "$repo" "$alpine_branch" "$repo" "$alpine_branch" \
+        > "$staging_root/etc/apk/repositories"
+    echo "prebuild: apk add nodejs icu-data-full (Node $node_major LTS) from Alpine $alpine_branch via $qemu_runner..."
     if QEMU_LD_PREFIX="$staging_root" \
        LD_LIBRARY_PATH="$staging_root/lib:$staging_root/usr/lib" \
         "$qemu_runner" -L "$staging_root" \
@@ -112,7 +129,7 @@ install_node() {
     fi
 }
 
-# Offline path: unpack the pre-fetched v3.22/main closure apks over the staging
+# Offline path: unpack the pre-fetched v3.23/main closure apks over the staging
 # tree (each apk is a gzip-tar whose payload expands under /usr,/lib). Excludes
 # apk metadata members. Mirrors the documented prep-nodejs-rootfs injection.
 install_node_offline() {
@@ -120,7 +137,7 @@ install_node_offline() {
     [[ -d "$dir" ]] || { echo "prebuild: offline apk cache missing: $dir" >&2; exit 3; }
     local apks=(
         musl libgcc "libstdc++" zlib zstd-libs brotli-libs c-ares nghttp2-libs
-        ada-libs simdjson simdutf sqlite-libs libcrypto3 libssl3
+        ada-libs simdjson simdutf sqlite-libs libcrypto3 libssl3 ca-certificates
         icu-libs icu-data-full nodejs
     )
     local pkg f
@@ -136,18 +153,34 @@ install_node_offline() {
 
 verify_node() {
     [[ -x "$staging_root/usr/bin/node" ]] || { echo "prebuild: no /usr/bin/node after install" >&2; exit 4; }
-    # Hard version gate: the carpet's v22-gated checks must run on real Node 22.
-    # The version query needs no JIT. Disabling it avoids a QEMU user-mode
+    # Hard version gate: the carpet must run on a real Node of the requested
+    # major (Node 24 by default — the floor for the newer AI harnesses, DSH
+    # requires >= 24.9), not on a stale cache from another branch.
+    #
+    # On a same-arch host, run the staged binary through its own musl loader
+    # instead of qemu-user: no emulation is needed, and QEMU 8.2.2's x86_64
+    # TCG internally SIGSEGVs on Node 24's V8 JIT.
+    #
+    # On cross-arch hosts the probe runs under qemu-user. It must be --jitless:
+    # the version query needs no JIT, and disabling it avoids a QEMU user-mode
     # crash during V8 startup without changing how Node runs in the guest.
-    local nodever
-    if ! nodever="$(QEMU_LD_PREFIX="$staging_root" "$qemu_runner" -L "$staging_root" \
-        "$staging_root/usr/bin/node" --jitless -p 'process.versions.node')"; then
-        echo "prebuild: Node version probe failed" >&2
-        exit 5
+    local nodever loader="$staging_root/lib/ld-musl-${arch}.so.1"
+    if [[ "$(uname -m)" = "$arch" && -x "$loader" ]]; then
+        if ! nodever="$("$loader" --library-path "$staging_root/lib:$staging_root/usr/lib" \
+            "$staging_root/usr/bin/node" -p 'process.versions.node')"; then
+            echo "prebuild: Node version probe failed" >&2
+            exit 5
+        fi
+    else
+        if ! nodever="$(QEMU_LD_PREFIX="$staging_root" "$qemu_runner" -L "$staging_root" \
+            "$staging_root/usr/bin/node" --jitless -p 'process.versions.node')"; then
+            echo "prebuild: Node version probe failed" >&2
+            exit 5
+        fi
     fi
     case "$nodever" in
-        22.*|2[3-9].*|[3-9][0-9].*) echo "prebuild: provisioned node v$nodever" ;;
-        *) echo "prebuild: need Node >=22 but got '$nodever'" >&2; exit 5 ;;
+        "$node_major".*) echo "prebuild: provisioned node v$nodever" ;;
+        *) echo "prebuild: need Node $node_major but got '$nodever'" >&2; exit 5 ;;
     esac
 }
 
