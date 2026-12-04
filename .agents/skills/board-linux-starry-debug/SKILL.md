@@ -88,7 +88,7 @@ ssh orangepi@<ip> '
 
 ## 释放租约
 
-启动 StarryOS 或 ArceOS 板卡运行前，在运行本会话 `board connect` 的终端按 `Ctrl-C`，等待该命令退出，再查询板卡状态：
+启动 StarryOS 或 ArceOS 板卡运行前，在本会话 `board connect` 进入的 `ostool` 串口终端按 `Ctrl+A`，松开后再按 `x`，等待本地命令退出，再查询板卡状态：
 
 ```bash
 cargo xtask board ls
