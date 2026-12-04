@@ -236,3 +236,30 @@ x86_64 修复前日志为 `/tmp/starry-ltp-next-evidence/` 中本轮基线输出
 | `setrlimit02` | 2 | musl `setrlimit` 进入 `prlimit64` |
 
 `getrlimit03` 在 x86_64、AArch64 和 RISC-V 各通过 16 项断言，在 LoongArch 上因上游所选旧入口返回 `ENOSYS` 而被 wrapper 判为失败。原生的 `syscall-test-getrlimit-legacy` 保留。其他候选中的失败包括 `accept4_01` 的 `socketcall` 变体缺失、`clock_getres01` 的报警时钟不可用，以及 `sync_file_range01` 在 `/dev/null` 上意外返回成功。相关原生程序仍由原路径执行。
+
+## 7. 继续接管文件、信号、消息队列和 Unix socket 用例
+
+上一批 PR #2978 已合入。本轮仍使用 LTP `20260529`。七个原生程序退出
+`qemu/system`，混合的 `test-socket-dataplane` 移除 `recvmsg` 子段。其余
+socket 数据面子段继续运行。逐程序的映射和退出的旧断言见
+[`migration.csv`](migration.csv)。
+
+| 新增 LTP 用例 | 最少 TPASS | 承接行为 |
+| --- | ---: | --- |
+| `bind03` | 3 | Unix 路径 socket 首次绑定，拒绝重复绑定或已占用路径，失败后不创建新路径 |
+| `fallocate02` | 8 | 只读 FD、非法 offset 或长度，以及过大分配区间的错误码 |
+| `msgctl02` | 2 | `IPC_SET` 后通过 `IPC_STAT` 读回队列字节上限 |
+| `msgctl03` | 2 | `IPC_RMID` 后再次查询该队列得到 `EINVAL` |
+| `rt_sigaction02`、`rt_sigaction03` | 各 150 | 固定 LTP 对 30 个 musl 实时信号各执行 5 组非法指针或 sigsetsize 检查 |
+| `sigaction02` | 3 | 通过 musl `sigaction` 验证无效信号及 `SIGKILL`、`SIGSTOP` 的拒绝 |
+
+已有的 `rt_sigprocmask01` 同时检查实时信号处理器的交付，以及
+`rt_sigpending` 返回的信号集合。已有的 `recvmsg02` 检查 IPv6 UDP 上
+`recvmsg(MSG_PEEK)` 返回非负值。两项继续使用原有 wrapper。共同执行清单
+从 187 增至 194 项，QEMU 启动批次保持原有配置。
+
+`fallocate02` 只覆盖输入拒绝。原程序的成功分配、打洞和清零后的文件内容、
+memfd 扩张与映射，以及 Unix socket 创建时的 UID/GID 检查随本轮退出。
+`fallocate04` 仍受 [#2343](https://github.com/rcore-os/tgoskits/issues/2343)
+记录的 `SEEK_HOLE` 前置条件限制。`shmctl`、`pidfd_send_signal` 和
+`brk` 的探测结果含失败或不支持，其原生测试仍在执行。

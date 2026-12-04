@@ -272,3 +272,16 @@ rt_sigqueueinfo02 3
 rt_sigtimedwait01 19
 # setrlimit02.c: invalid resource and unprivileged hard-limit increase.
 setrlimit02 2
+# bind03: bound socket, occupied pathname, and no leftover pathname.
+bind03 3
+# fallocate02: eight entries in test_data.
+fallocate02 8
+# msgctl02: IPC_SET succeeds and IPC_STAT returns the new queue size.
+msgctl02 2
+# msgctl03: IPC_RMID succeeds and IPC_STAT on the removed ID returns EINVAL.
+msgctl03 2
+# rt_sigaction02/03: five flag combinations for each of musl's 30 RT signals.
+rt_sigaction02 150
+rt_sigaction03 150
+# sigaction02: invalid signal, SIGKILL and SIGSTOP. The build disables the libc bad-pointer cases.
+sigaction02 3

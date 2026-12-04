@@ -7,10 +7,14 @@ alarm05
 alarm06
 arch_prctl01
 bind01
+bind02
+bind03
 bind04
+bind05
 bpf_map01
 bpf_prog01
 brk01
+brk02
 cap_bounds
 capget01
 capget02
@@ -84,6 +88,8 @@ faccessat01
 faccessat201
 faccessat202
 fallocate01
+fallocate02
+fallocate03
 fallocate04
 fchmod01
 fchmodat01
@@ -197,6 +203,10 @@ mprotect05
 mq_notify01
 mq_timedsend01
 mq_unlink01
+msgctl01
+msgctl02
+msgctl03
+msgctl06
 msgctl12
 msgget01
 msgget03
@@ -284,6 +294,7 @@ readlinkat02
 recvfrom01
 recvmsg01
 recvmsg02
+recvmsg03
 rename03
 rename04
 rename05
@@ -293,6 +304,8 @@ renameat201
 rmdir01
 rmdir02
 rt_sigaction01
+rt_sigaction02
+rt_sigaction03
 rt_sigprocmask01
 rt_sigqueueinfo01
 rt_sigqueueinfo02
@@ -328,6 +341,7 @@ seccomp01
 sendmmsg01
 sendmsg01
 sendto01
+sendto02
 set_mempolicy01
 setns01
 setns02
@@ -343,8 +357,13 @@ setsid01
 setsockopt01
 setuid01
 shmat01
+shmctl01
 shmctl02
 shmctl03
+shmctl04
+shmctl08
+sigaction01
+sigaction02
 sigaltstack01
 signalfd01
 sigpending02
@@ -360,6 +379,7 @@ statmount03
 statx12
 sync01
 sync_file_range01
+sync_file_range02
 syncfs01
 tgkill03
 timerfd01

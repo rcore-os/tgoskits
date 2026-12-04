@@ -445,7 +445,7 @@ configure 入口，自动 `add_subdirectory()` 各个 subcase；每个 subcase �
 调试单个 system subcase 时，不需要新增 CLI 参数，直接复用 `-c/--test-case`：
 
 ```bash
-cargo xtask starry test qemu --arch x86_64 -c qemu/system/syscall-test-rt_sigpending
+cargo xtask starry test qemu --arch x86_64 -c qemu/system/ltp-syscalls/rt_sigprocmask01
 cargo xtask starry test qemu --arch x86_64 -c qemu/test-futex-race
 ```
 
@@ -684,7 +684,7 @@ discovery 或 CI 启用。后续网络可用时移除 `.disabled` 后缀；其
 cargo xtask starry test qemu --arch riscv64
 cargo xtask starry test qemu --target riscv64gc-unknown-none-elf
 cargo xtask starry test qemu --arch x86_64 -c qemu/system
-cargo xtask starry test qemu --arch x86_64 -c qemu/system/syscall-test-rt_sigpending
+cargo xtask starry test qemu --arch x86_64 -c qemu/system/ltp-syscalls/rt_sigprocmask01
 
 # 列出发现的用例
 cargo xtask starry test qemu -l
