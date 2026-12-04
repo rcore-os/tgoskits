@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 
+import json
 import os
 import shlex
+import shutil
 import subprocess
 import tempfile
 import tomllib
@@ -45,6 +47,9 @@ class WorkspaceCommandTests(unittest.TestCase):
         unrelated = cls.git(source, "commit-tree", tree, "-m", "unrelated root")
         cls.git(source, "update-ref", "refs/heads/diverged", divergent)
         cls.git(source, "update-ref", "refs/heads/unrelated", unrelated)
+        advanced = cls.git(source, "commit-tree", tree, "-p", fork, "-m", "advanced dev")
+        cls.git(source, "update-ref", "refs/heads/advanced", advanced)
+        cls.advanced = advanced
         # HEAD~49 is present in the depth-50 checkout. HEAD~50 is absent.
         cls.boundary = commits[1]
         cls.oldest = commits[0]
@@ -110,8 +115,16 @@ class WorkspaceCommandTests(unittest.TestCase):
     ):
         check = self.commands[check_id]
         command = check["pull_request_command" if override else "command"]
+        temporary = tempfile.TemporaryDirectory(dir=self.root)
+        self.addCleanup(temporary.cleanup)
+        isolated = Path(temporary.name) / "checkout"
+        shutil.copytree(checkout, isolated, symlinks=True)
+        checkout = isolated
+        head = self.git(checkout, "rev-parse", "HEAD")
         log = checkout / "calls.log"
+        trace = checkout / "git-trace.jsonl"
         log.write_text("", encoding="utf-8")
+        trace.write_text("", encoding="utf-8")
         result = subprocess.run(
             ["bash", "-e", "-o", "pipefail", "-c", command],
             cwd=checkout,
@@ -120,6 +133,8 @@ class WorkspaceCommandTests(unittest.TestCase):
                 "PATH": f"{checkout / 'bin'}{os.pathsep}{os.environ['PATH']}",
                 "CALL_LOG": str(log),
                 "SINCE_REF": since,
+                "CI_INCREMENTAL_FETCH_DEPTH": "50",
+                "GIT_TRACE2_EVENT": str(trace),
                 "USE_XTASK_BIN": "true" if artifact else "false",
                 "XTASK_STATUS": "17" if fail else "0",
             },
@@ -129,25 +144,36 @@ class WorkspaceCommandTests(unittest.TestCase):
         calls = [
             shlex.split(line) for line in log.read_text(encoding="utf-8").splitlines()
         ]
-        return result, calls
+        self.assertEqual(self.git(checkout, "rev-parse", "HEAD"), head)
+        fetches = [
+            row["argv"] for line in trace.read_text().splitlines()
+            if (row := json.loads(line)).get("event") == "start"
+            and len(row.get("argv", [])) > 1 and row["argv"][1] == "fetch"
+        ]
+        return result, calls, fetches
 
     def test_clippy_requires_a_verified_common_ancestor_in_the_checkout(self):
-        for checkout, ref, expected, fallback in (
-            (self.shallow, self.boundary, None, "unavailable"),
-            (self.window, self.boundary, self.boundary, None),
-            (self.window, self.oldest, None, "unavailable"),
-            (self.branches, "origin/diverged", self.fork, None),
-            (self.branches, "origin/unrelated", None, "common ancestor"),
-            (self.window, "--help", None, "unavailable"),
-            (self.window, "", None, "empty"),
+        for checkout, ref, expected, fallback, fetch_count in (
+            (self.shallow, self.boundary, None, "unavailable", 1),
+            (self.window, self.boundary, self.boundary, None, 0),
+            (self.window, self.oldest, None, "unavailable", 1),
+            (self.branches, "origin/diverged", self.fork, None, 0),
+            (self.branches, "origin/unrelated", None, "common ancestor", 0),
+            (self.window, "--help", None, "unavailable", 0),
+            (self.window, "origin/missing", None, "unavailable", 0),
+            (self.window, "", None, "empty", 0),
+            (self.window, self.advanced, self.fork, None, 1),
         ):
             with self.subTest(checkout=checkout.name, ref=ref):
-                result, calls = self.run_check(checkout, "run-clippy", ref)
+                result, calls, fetches = self.run_check(checkout, "run-clippy", ref)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 expected_args = ["--since", expected] if expected else []
                 self.assertEqual(calls, [["cargo", "xtask", "clippy", *expected_args]])
                 if fallback:
                     self.assertIn(fallback, result.stderr)
+                self.assertEqual(len(fetches), fetch_count)
+                if fetches:
+                    self.assertEqual(fetches[0][-2:], ["origin", ref])
 
     def test_std_applies_only_the_explicit_base_and_preserves_followup_checks(self):
         for checkout, override, fail, expected in (
@@ -157,7 +183,7 @@ class WorkspaceCommandTests(unittest.TestCase):
             (self.window, True, True, ["--since", self.boundary]),
         ):
             with self.subTest(checkout=checkout.name, override=override, fail=fail):
-                result, calls = self.run_check(
+                result, calls, _ = self.run_check(
                     checkout,
                     "test-with-std",
                     self.boundary,

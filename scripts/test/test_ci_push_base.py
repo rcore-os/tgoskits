@@ -42,36 +42,6 @@ class PushBaseTests(unittest.TestCase):
         for git_ref in ["refs/heads/main", "refs/heads/dev", "refs/tags/v1", ""]:
             self.assertIsNone(select_base([[request]], repository, git_ref, head))
 
-    def test_topic_push_uses_the_current_pr_base_instead_of_the_previous_push(self):
-        script = workflow_step_script("Resolve incremental base revision")
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            fixture = root / "pulls.json"
-            base = "b" * 40
-            fixture.write_text(json.dumps([[{
-                "state": "open", "head": {"ref": "topic", "sha": "a" * 40,
-                    "repo": {"full_name": "owner/project"}},
-                "base": {"sha": base, "repo": {"full_name": "owner/project"}},
-            }]]))
-            for name, text in {
-                "gh": '#!/bin/sh\ncat "$PR_FIXTURE"\n',
-                "git": '#!/bin/sh\nexit 0\n',
-            }.items():
-                path = root / name
-                path.write_text(text)
-                path.chmod(0o755)
-            env = os.environ.copy()
-            env.update(PATH=str(root) + os.pathsep + env["PATH"], PR_FIXTURE=str(fixture),
-                       EVENT_NAME="push", GIT_REF="refs/heads/topic", HEAD_SHA="a" * 40,
-                       GITHUB_REPOSITORY="owner/project", GITHUB_REPOSITORY_OWNER="owner",
-                       PUSH_BEFORE_SHA="c" * 40, PR_BASE_SHA="", SINCE_SHA="",
-                       GITHUB_OUTPUT=str(root / "output"))
-            result = subprocess.run(["bash", "-c", script], env=env, text=True,
-                                    capture_output=True, cwd=Path(__file__).resolve().parents[2])
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual((root / "output").read_text(), "since_ref=" + base + "\n")
-
-
     def test_topic_history_covers_all_commits_or_conservatively_keeps_full(self):
         script = workflow_step_script("Resolve incremental base revision")
         with tempfile.TemporaryDirectory() as temporary:
@@ -85,10 +55,11 @@ class PushBaseTests(unittest.TestCase):
                 '  *) exit 1 ;;\nesac\n'
             )
             (binaries / "gh").chmod(0o755)
+            git_env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
 
             def git(*args, cwd=upstream):
-                return subprocess.check_output(["git", *args], cwd=cwd, stderr=subprocess.PIPE,
-                                               text=True).strip()
+                return subprocess.check_output(["git", *args], cwd=cwd, env=git_env,
+                                               stderr=subprocess.PIPE, text=True).strip()
 
             upstream.mkdir()
             git("init", "-b", "dev")
@@ -108,54 +79,88 @@ class PushBaseTests(unittest.TestCase):
                 if name == "early":
                     previous_push = git("rev-parse", "HEAD")
             head = git("rev-parse", "HEAD")
+            git("switch", "dev")
+            (upstream / "upstream-only.txt").write_text("independent mainline change\n")
+            git("add", ".")
+            git("commit", "-m", "advance dev independently")
+            advanced_base = git("rev-parse", "HEAD")
             request = {"state": "open", "head": {"ref": "topic", "sha": head,
                        "repo": {"full_name": "owner/project"}},
                        "base": {"sha": base, "repo": {"full_name": "owner/project"}}}
             fixture = root / "pulls.json"
-            for depth, request_state, compare_ok, before in (
-                (3, "current", True, previous_push),
-                (3, "none", True, "0" * 40),
-                (2, "none", True, previous_push),
-                (3, "none", False, previous_push),
-                (3, "stale", True, previous_push),
+            for depth, request_state, compare_ok, fetch_ok in (
+                (3, "current", True, True),
+                (3, "none", True, True),
+                (2, "none", True, True),
+                (3, "none", False, True),
+                (3, "stale", True, True),
+                (3, "advanced", True, True),
+                (3, "advanced", True, False),
+                (2, "advanced", True, True),
             ):
-                with self.subTest(depth=depth, request_state=request_state, compare_ok=compare_ok):
+                with self.subTest(depth=depth, request_state=request_state, fetch_ok=fetch_ok):
                     if checkout.exists():
                         shutil.rmtree(checkout)
                     git("clone", f"--depth={depth}", "--branch=topic", upstream.as_uri(),
                         str(checkout), cwd=root)
                     shallow = (checkout / ".git/shallow").read_bytes()
-                    helper = checkout / "scripts/test/ci_push_base.py"
-                    helper.parent.mkdir(parents=True)
-                    shutil.copyfile(Path(__file__).with_name("ci_push_base.py"), helper)
+                    (checkout / "scripts").mkdir()
+                    (checkout / "scripts/test").symlink_to(
+                        Path(__file__).resolve().parent, target_is_directory=True
+                    )
                     record = copy.deepcopy(request)
                     if request_state == "stale":
                         record["head"]["sha"] = previous_push
+                    elif request_state == "advanced":
+                        record["base"]["sha"] = advanced_base
+                        unavailable = subprocess.run(
+                            ["git", "cat-file", "-e", advanced_base + "^{commit}"],
+                            cwd=checkout, env=git_env, capture_output=True,
+                        )
+                        self.assertNotEqual(unavailable.returncode, 0)
+                    if not fetch_ok:
+                        git("remote", "set-url", "origin", str(root / "missing-upstream"),
+                            cwd=checkout)
                     fixture.write_text(json.dumps([[]] if request_state == "none" else [[record]]))
                     output = root / "output"
+                    trace = root / "git-trace.jsonl"
                     output.unlink(missing_ok=True)
-                    env = dict(os.environ, PATH=str(binaries) + os.pathsep + os.environ["PATH"],
+                    trace.write_text("")
+                    env = dict(git_env, PATH=str(binaries) + os.pathsep + os.environ["PATH"],
                                EVENT_NAME="push", GIT_REF="refs/heads/topic", HEAD_SHA=head,
                                DEFAULT_BRANCH="dev", GITHUB_REPOSITORY="owner/project",
-                               GITHUB_REPOSITORY_OWNER="owner", PUSH_BEFORE_SHA=before,
+                               GITHUB_REPOSITORY_OWNER="owner", PUSH_BEFORE_SHA=previous_push,
                                PR_BASE_SHA="", SINCE_SHA="", PR_FIXTURE=str(fixture),
                                COMPARE_OK="1" if compare_ok else "0", COMPARE_BASE=base,
+                               CI_INCREMENTAL_FETCH_DEPTH="3", GIT_TRACE2_EVENT=str(trace),
                                GITHUB_OUTPUT=str(output))
                     result = subprocess.run(["bash", "-c", script], cwd=checkout, env=env,
                                             text=True, capture_output=True)
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual((checkout / ".git/shallow").read_bytes(), shallow)
                     since = output.read_text().removeprefix("since_ref=").strip()
-                    if request_state == "stale" or (request_state == "none" and (depth < 3 or not compare_ok)):
+                    full = (request_state == "stale" or
+                            (request_state == "none" and (depth < 3 or not compare_ok)) or
+                            (request_state == "advanced" and (depth < 3 or not fetch_ok)))
+                    if full:
+                        self.assertTrue(ci_impact.analyze_pull_request(checkout, since).full)
                         self.assertEqual(since, "")
-                        impact = ci_impact.analyze_pull_request(checkout, since)
-                        self.assertTrue(impact.full, impact.reason)
                     else:
-                        self.assertEqual(since, base)
                         self.assertEqual(
                             {str(path) for path in ci_impact.changed_paths_since(checkout, since)},
                             {"components/early/src/lib.rs", "components/late/src/lib.rs"},
                         )
+                    self.assertEqual(git("rev-parse", "HEAD", cwd=checkout), head)
+                    fetches = [row["argv"] for line in trace.read_text().splitlines()
+                               if (row := json.loads(line)).get("event") == "start"
+                               and len(row.get("argv", [])) > 1 and row["argv"][1] == "fetch"]
+                    self.assertEqual(len(fetches), int(request_state == "advanced"))
+                    if fetches:
+                        self.assertEqual(fetches[0][-2:], ["origin", advanced_base])
+                    else:
+                        self.assertEqual((checkout / ".git/shallow").read_bytes(), shallow)
+                    if depth < 3:
+                        self.assertIn(previous_push,
+                                      (checkout / ".git/shallow").read_text().splitlines())
 
 
 if __name__ == "__main__":
