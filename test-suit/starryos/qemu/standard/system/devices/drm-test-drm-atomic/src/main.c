@@ -460,6 +460,46 @@ int main(void)
     CHECK(ev.base.type == DRM_EVENT_FLIP_COMPLETE, "event is FLIP_COMPLETE");
     CHECK(ev.user_data == 0xA70BADBADBADC0DEULL, "event user_data round-trip");
 
+    /* Power saving changes ACTIVE without detaching the logical primary FB.
+     * Both commits must complete through the real modeset/plane callbacks;
+     * the system runner also rejects a missing RDIF completion handoff. */
+    uint32_t power_object = crtcs[0], power_count = 1;
+    uint64_t power_active = 0;
+    struct drm_mode_atomic power = {
+        .flags = DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_ATOMIC_ALLOW_MODESET,
+        .count_objs = 1,
+        .objs_ptr = (uint64_t)(uintptr_t)&power_object,
+        .count_props_ptr = (uint64_t)(uintptr_t)&power_count,
+        .props_ptr = (uint64_t)(uintptr_t)&P_CRTC_ACTIVE,
+        .prop_values_ptr = (uint64_t)(uintptr_t)&power_active,
+    };
+    for (power_active = 0; power_active <= 1; power_active++) {
+        power.user_data = 0xA70C0000ULL + power_active;
+        printf("checking retained primary with ACTIVE=%llu\n",
+               (unsigned long long)power_active);
+        fflush(stdout);
+        CHECK_RET(syscall(SYS_ioctl, fd, DRM_IOCTL_MODE_ATOMIC, &power), 0,
+                  "commit retained-primary power state");
+        CHECK(obj_prop_value(fd, crtcs[0], DRM_MODE_OBJECT_CRTC, P_CRTC_ACTIVE)
+                  == power_active,
+              "power state changes CRTC.ACTIVE");
+        CHECK(obj_prop_value(fd, planes[0], DRM_MODE_OBJECT_PLANE, P_PLANE_FB_ID)
+                  == fb.fb_id &&
+              obj_prop_value(fd, planes[0], DRM_MODE_OBJECT_PLANE, P_PLANE_CRTC_ID)
+                  == crtcs[0],
+              "power state retains the logical primary framebuffer and binding");
+        CHECK(obj_prop_value(fd, crtcs[0], DRM_MODE_OBJECT_CRTC, P_CRTC_MODE_ID)
+                  == cb.blob_id,
+              "power state retains the mode blob");
+        CHECK(poll(&pfd, 1, 2000) == 1, "power commit makes its flip event readable");
+        struct drm_event_vblank power_event = {0};
+        CHECK(read(fd, &power_event, sizeof(power_event)) == (ssize_t)sizeof(power_event),
+              "read power commit flip event");
+        CHECK(power_event.base.type == DRM_EVENT_FLIP_COMPLETE &&
+              power_event.user_data == power.user_data,
+              "power commit completes the matching flip event");
+    }
+
 
     /* GETPLANE（legacy 结构体）也必须回读 atomic 提交后的实时状态。
      * deniald 的初始扫描验证提交后用 GETPLANE 检查 primary plane 是否
