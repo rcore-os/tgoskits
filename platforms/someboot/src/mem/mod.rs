@@ -217,6 +217,8 @@ pub(crate) fn early_init() {
         panic!("failed to add KImage memory descriptor {kernel_range:#x?}: {error:?}");
     }
     reserve_arch_early_ranges();
+    #[cfg(target_arch = "riscv64")]
+    crate::arch::console::select_uart();
 
     // This runs before the global heap exists, so sorting must not allocate.
     unsafe { MEMORY_MAP.update(|m| m.sort_unstable_by_key(|a| a.physical_start)) };
@@ -309,6 +311,7 @@ pub(crate) fn memory_map_setup() {
         let desc = MemoryDescriptor::new_with_range(ram_range, MemoryType::BootData);
         add_memory_descriptor(desc).unwrap();
     }
+    #[cfg(not(target_arch = "riscv64"))]
     if let Some(desc) = crate::console::debug_to_memory_desc() {
         #[cfg(target_arch = "loongarch64")]
         unsafe { MEMORY_MAP.update(|map| insert_loongarch_console_memory_descriptor(map, desc)) }
@@ -346,6 +349,88 @@ fn insert_memory_descriptor(
     desc: MemoryDescriptor,
 ) -> Result<(), RangeError<MemoryDescriptor>> {
     map.merge_add(desc)
+}
+
+#[cfg(target_arch = "riscv64")]
+pub(crate) fn reserve_console_mmio(
+    mut desc: MemoryDescriptor,
+    registers: Range<usize>,
+) -> Result<MemoryType, RangeError<MemoryDescriptor>> {
+    let pages = desc.range();
+    if crate::fdt::console_shares_reserved_page(&pages, &registers)
+        || crate::boot_payload::initramfs_range()
+            .is_some_and(|r| r.start < pages.end && pages.start < r.end)
+    {
+        desc.memory_type = MemoryType::Reserved;
+    }
+    // SAFETY: the boot CPU owns the physical map before allocator setup.
+    unsafe { MEMORY_MAP.update(|map| insert_riscv_console_memory_descriptor(map, desc, registers)) }
+}
+
+#[cfg(any(target_arch = "riscv64", test))]
+fn insert_riscv_console_memory_descriptor(
+    map: &mut MemoryMap,
+    desc: MemoryDescriptor,
+    registers: Range<usize>,
+) -> Result<MemoryType, RangeError<MemoryDescriptor>> {
+    let pages = desc.range();
+    let overlaps = |entry: &MemoryDescriptor| {
+        let range = entry.range();
+        range.start < pages.end && pages.start < range.end
+    };
+
+    // Disjoint descriptors can leave at most two fragments outside the pages.
+    // Check ownership and capacity before mutating the map so SBI fallback
+    // retains the original firmware reservations.
+    let mut fragments = heapless::Vec::<MemoryDescriptor, 2>::new();
+    let mut replaced = 0;
+    let mut page_type = desc.memory_type;
+    let mut existing_mmio = None;
+    for entry in map.iter().filter(|entry| overlaps(entry)) {
+        let range = entry.range();
+        match entry.memory_type {
+            MemoryType::Reserved => {
+                if range.start > registers.start || range.end < registers.end {
+                    // Another reservation shares a page. Keep the whole page
+                    // reserved so runtime page rounding cannot alias its owners.
+                    page_type = MemoryType::Reserved;
+                }
+            }
+            MemoryType::Free => {}
+            MemoryType::Mmio => existing_mmio = Some(entry.clone()),
+            _ => {
+                return Err(RangeError::Conflict {
+                    new: desc,
+                    existing: entry.clone(),
+                });
+            }
+        }
+        replaced += 1;
+        for fragment in [range.start..pages.start, pages.end..range.end] {
+            if !fragment.is_empty() {
+                fragments
+                    .push(entry.clone_with_range(fragment))
+                    .expect("disjoint page boundaries");
+            }
+        }
+    }
+    if page_type == MemoryType::Reserved
+        && let Some(existing) = existing_mmio
+    {
+        return Err(RangeError::Conflict {
+            new: desc,
+            existing,
+        });
+    }
+    if map.len() - replaced + fragments.len() + 1 > map.capacity() {
+        return Err(RangeError::Capacity);
+    }
+    map.retain(|entry| !overlaps(entry));
+    map.extend(fragments);
+    map.push(MemoryDescriptor::new_with_range(pages, page_type))
+        .expect("prechecked console reservation capacity");
+    map.merge_same_kind();
+    Ok(page_type)
 }
 
 #[cfg(any(target_arch = "loongarch64", test))]
@@ -408,6 +493,73 @@ pub(crate) fn replace_boot_map(map: MemoryMap) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn riscv_console_replaces_only_the_mmio_window_of_a_firmware_reservation() {
+        let mmio = MemoryDescriptor::new_with_range(0x2000..0x3000, MemoryType::Mmio);
+        let left = MemoryDescriptor::new_with_range(0x1000..0x2000, MemoryType::Reserved);
+        let right = MemoryDescriptor::new_with_range(0x3000..0x4000, MemoryType::Reserved);
+        let ordinary_ram = MemoryDescriptor::new_with_range(0x4000..0x5000, MemoryType::Free);
+        let mut map = MemoryMap::new();
+        map.push(MemoryDescriptor::new_with_range(
+            0x1000..0x4000,
+            MemoryType::Reserved,
+        ))
+        .unwrap();
+        map.push(ordinary_ram.clone()).unwrap();
+
+        insert_riscv_console_memory_descriptor(&mut map, mmio.clone(), 0x2800..0x281c).unwrap();
+        map.sort_unstable_by_key(|entry| entry.physical_start);
+        assert_eq!(map.as_slice(), &[left, mmio, right, ordinary_ram]);
+    }
+
+    #[test]
+    fn riscv_uart_subpage_reservation_respects_other_page_owners() {
+        let page = MemoryDescriptor::new_with_range(0x2000..0x3000, MemoryType::Mmio);
+        let uart = MemoryDescriptor::new_with_range(0x2000..0x2100, MemoryType::Reserved);
+        let mut map = MemoryMap::new();
+        map.push(uart).unwrap();
+        let mut shared = map.clone();
+        shared
+            .push(MemoryDescriptor::new_with_range(
+                0x2800..0x2900,
+                MemoryType::Reserved,
+            ))
+            .unwrap();
+        for (map, expected) in [
+            (&mut map, MemoryType::Mmio),
+            (&mut shared, MemoryType::Reserved),
+        ] {
+            assert_eq!(
+                insert_riscv_console_memory_descriptor(map, page.clone(), 0x2000..0x2019),
+                Ok(expected)
+            );
+            assert_eq!(
+                map.as_slice(),
+                &[MemoryDescriptor::new_with_range(page.range(), expected)]
+            );
+        }
+    }
+
+    #[test]
+    fn riscv_console_preserves_boot_ownership() {
+        let mmio = MemoryDescriptor::new_with_range(0x2000..0x3000, MemoryType::Mmio);
+        for protected in [
+            MemoryDescriptor::new_with_range(0x2000..0x3000, MemoryType::KImage),
+            MemoryDescriptor::new_with_range(0x2000..0x3000, MemoryType::BootData),
+        ] {
+            let mut map = MemoryMap::new();
+            map.push(protected.clone()).unwrap();
+            assert_eq!(
+                insert_riscv_console_memory_descriptor(&mut map, mmio.clone(), 0x2800..0x281c),
+                Err(RangeError::Conflict {
+                    new: mmio.clone(),
+                    existing: protected.clone(),
+                })
+            );
+            assert_eq!(map.as_slice(), &[protected]);
+        }
+    }
 
     #[test]
     fn loongarch_console_mmio_inside_reserved_keeps_map_unchanged() {

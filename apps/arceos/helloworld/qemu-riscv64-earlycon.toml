@@ -1,0 +1,19 @@
+args = ["-machine", "virt", "-m", "256M", "-smp", "1", "-nographic"]
+cmdline = "earlycon=uart8250,mmio,0x10000000"
+timeout = 30
+uefi = false
+to_bin = true
+fail_regex = ["(?i)panicked", "Using SBI console:"]
+
+# Check device ownership before the boot allocator chooses a free range.
+[[shell_check_steps]]
+success_regex = ['(?m)^  MMIO\s+0x0*10000000 - 0x0*10001000\b']
+
+[[shell_check_steps]]
+success_regex = ['(?m)^Initialize RAM allocator:']
+
+[[shell_check_steps]]
+success_regex = ['(?m)^Trap vector at ']
+
+[[shell_check_steps]]
+success_regex = ['(?m)^Hello, world!\s*$']

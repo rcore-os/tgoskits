@@ -289,8 +289,7 @@ cfg_select! {
 
         /// Entry point after enabling MMU
         fn prime_entry() -> ! {
-            fdt::setup_earlycon();
-            let _ = acpi::earlycon::acpi_setup_earlycon();
+            console::setup_earlycon();
 
             println!("Trap vector at {:#x}", arch::Arch::trap_addr());
 

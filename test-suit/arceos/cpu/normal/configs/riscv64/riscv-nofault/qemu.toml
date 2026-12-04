@@ -1,8 +1,16 @@
 args = ["-m", "1G", "-smp", "4", "-display", "none", "-serial", "mon:stdio"]
+cmdline = "earlycon=uart8250,mmio,0x10000000"
 timeout = 60
 uefi = false
 to_bin = true
 fail_regex = ["(?i)\\bpanic(?:ked)?\\b"]
+
+# The freestanding kernel uses the high I/O alias after relocation.
+[[shell_check_steps]]
+success_regex = ['(?m)^Console\s+: \[0xffffffc010000000, 0xffffffc010001000\) -> \[0x0*10000000, 0x0*10001000\)']
+
+[[shell_check_steps]]
+success_regex = ['(?m)^Trap vector at ']
 
 [[shell_check_steps]]
 success_regex = ["(?m)^CPU_BATCH_OK batch=riscv-nofault selection=all\\s*$"]
