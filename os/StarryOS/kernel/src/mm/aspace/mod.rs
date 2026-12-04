@@ -48,8 +48,10 @@ pub mod lifecycle;
 pub(crate) mod mutation;
 pub(crate) mod objects;
 pub(crate) mod vma;
+#[cfg(all(test, not(target_os = "none")))]
+mod fault_writeback_host_tests;
 
-pub(crate) use self::domain::PageTableDomain;
+pub(crate) use self::{domain::PageTableDomain, objects::FaultPteGuardError};
 // These are intentionally exported as the new ownership/transaction surface;
 // they are consumed by the migration work as call sites leave the legacy
 // `MappingOperation` facade.
@@ -3007,9 +3009,7 @@ impl AddrSpace {
                     && pte.paddr(level > 1) == paddr => {}
             Ok(_) | Err(_) => return Err(StarryError::BadState),
         }
-        if !matches!(page.state(), PageState::Present | PageState::LazyFree) {
-            return Err(StarryError::BadState);
-        }
+        PageObject::classify_publish_state(page.state())?;
 
         let key = MappingSlotKey {
             space_id: self.id,
@@ -3118,6 +3118,7 @@ impl AddrSpace {
             {
                 return Err(StarryError::BadState);
             }
+            current.page.check_slot_publishable_under_graph()?;
             current.set_resident_kind(resident_kind);
             current.page.set_resident_kind(resident_kind);
             if provider_publication == ProviderPublication::Pending {
@@ -3138,13 +3139,14 @@ impl AddrSpace {
             return Err(StarryError::BadState);
         }
 
-        if !replacement.publish() {
+        if let Err(error) = replacement.publish_checked() {
             if let Some(previous) = previous
                 && (!previous.restore() || self.mapping_slots.insert(key, previous).is_some())
             {
                 self.mutation_gate.mark_needs_repair();
+                return Err(StarryError::BadState);
             }
-            return Err(StarryError::BadState);
+            return Err(error);
         }
         if provider_publication == ProviderPublication::Pending
             && let Err(error) = operation.finish_page_publication(key.va, &replacement.page)
@@ -3333,27 +3335,67 @@ impl AddrSpace {
         self.protect_mapping_slots(&[(key, page.clone())])
     }
 
+    /// Filters an `rmap` snapshot against current resident slots so stale
+    /// snapshots from concurrent unmaps or replacements are skipped cleanly
+    /// while `mutation_gate` remains healthy.
+    pub(crate) fn collect_live_protect_slots(
+        space_id: AddressSpaceId,
+        mapping_slots: &BTreeMap<MappingSlotKey, Arc<MappingSlot>>,
+        mutation_gate: &MutationGate,
+        pages: &[(MappingSlotKey, Arc<PageObject>)],
+    ) -> StarryResult<Vec<(MappingSlotKey, Arc<PageObject>)>> {
+        if mutation_gate.needs_repair() {
+            return Err(StarryError::BadState);
+        }
+        // Read-only PTEs do not prove that an earlier writable translation
+        // has been revoked. The MM owner must complete its pending receipts
+        // before a retry may expose these frames to writeback or compression.
+        if mutation_gate.pending_count() != 0 {
+            return Err(StarryError::ResourceBusy);
+        }
+        let mut live_pages = Vec::new();
+        live_pages
+            .try_reserve(pages.len())
+            .map_err(|_| StarryError::NoMemory)?;
+        for (key, page) in pages {
+            let Some(slot) = mapping_slots.get(key) else {
+                continue;
+            };
+            if !Arc::ptr_eq(&slot.page, page) {
+                continue;
+            }
+            if slot.state() != SlotState::Present
+                || key.space_id != space_id
+                || slot.page_order != PageOrder::BASE
+            {
+                return Err(StarryError::BadState);
+            }
+            live_pages.push((*key, page.clone()));
+        }
+        Ok(live_pages)
+    }
+
     /// One write-protection receipt freezes every selected page before any
     /// compression begins. Preparation and rollback retain the original owners.
     fn protect_mapping_slots(
         &mut self,
         pages: &[(MappingSlotKey, Arc<PageObject>)],
     ) -> StarryResult {
-        if self.mutation_gate.needs_repair() {
-            return Err(StarryError::BadState);
+        let live_pages = Self::collect_live_protect_slots(
+            self.id,
+            &self.mapping_slots,
+            &self.mutation_gate,
+            pages,
+        )?;
+        if live_pages.is_empty() {
+            return Ok(());
         }
-        // Read-only PTEs do not prove that an earlier writable translation
-        // has been revoked. The MM owner must complete its pending receipts
-        // before a retry may expose these frames to writeback or compression.
-        if self.mutation_gate.pending_count() != 0 {
-            return Err(StarryError::ResourceBusy);
-        }
-        let ranges = self.mapping_slot_ranges(pages)?;
+        let ranges = self.mapping_slot_ranges(&live_pages)?;
         let mut changes = Vec::new();
         changes
-            .try_reserve(pages.len())
+            .try_reserve(live_pages.len())
             .map_err(|_| StarryError::NoMemory)?;
-        for (key, _) in pages {
+        for (key, _) in &live_pages {
             let slot = self.mapping_slots.get(key).ok_or(StarryError::BadState)?;
             let (pte, level) = self.pt.query_occupied(key.va)?;
             let paddr = pte.paddr(level > 1);
@@ -3372,7 +3414,7 @@ impl AddrSpace {
             return Ok(());
         }
         let preimage = self.capture_mapping_preimage_ranges(&ranges)?;
-        let retired_owner = self.prepare_deferred_eviction_owners(pages)?;
+        let retired_owner = self.prepare_deferred_eviction_owners(&live_pages)?;
         let mut mutation = self.prepare_mutation();
         let retire_epoch = mutation
             .receipt()
@@ -6592,6 +6634,65 @@ impl AddrSpace {
         })
     }
 
+    fn rollback_single_fault_pte(
+        &mut self,
+        range: VirtAddrRange,
+        fault_preimage: FaultPteSnapshot,
+        owner_page_size: usize,
+    ) -> bool {
+        let deferred = {
+            let _structure = matches!(fault_preimage, FaultPteSnapshot::NotMapped)
+                .then(|| self.pte_domain.lock_structure());
+            let _stripe = self.pte_domain.lock_range(range);
+            match fault_preimage {
+                FaultPteSnapshot::NotMapped => {
+                    let Ok((_, _, unmapped_size, deferred)) =
+                        self.pt.unmap_page_deferred(range.start)
+                    else {
+                        return false;
+                    };
+                    if unmapped_size != owner_page_size {
+                        return false;
+                    }
+                    Some(deferred)
+                }
+                FaultPteSnapshot::Mapped {
+                    paddr,
+                    flags,
+                    page_size,
+                } => {
+                    if page_size != owner_page_size {
+                        return false;
+                    }
+                    let Ok(remapped_size) = self.pt.remap_page(range.start, paddr, flags) else {
+                        return false;
+                    };
+                    if remapped_size != page_size {
+                        return false;
+                    }
+                    None
+                }
+            }
+        };
+        let live_targets = self.tlb_targets.load(core::sync::atomic::Ordering::Acquire);
+        if live_targets != 0
+            && ax_runtime::hal::cache::flush_tlb_range_on_cpus(
+                live_targets,
+                range.start,
+                range.size(),
+            )
+            .is_err()
+        {
+            return false;
+        }
+        if let Some(deferred) = deferred {
+            // SAFETY: `self` (the AddrSpace mutex) is held, the leaf PTE is
+            // unmapped, and every live target CPU completed the TLB shootdown.
+            unsafe { deferred.reclaim() };
+        }
+        true
+    }
+
     fn apply_prepared_page_fault(
         &mut self,
         attempt: &mut PageFaultApplyAttempt,
@@ -6624,7 +6725,7 @@ impl AddrSpace {
         if attempt.prepared().materialization.owner().is_none() {
             return PageFaultApplyOutcome::Cancel(FaultResult::Handled);
         }
-        let (owner_va, owner_paddr, owner_page_size, owner_transition, desired_flags) = {
+        let (owner_va, owner_paddr, owner_page_size, owner_transition, desired_flags, owner_page) = {
             let prepared = attempt.prepared();
             let owner = prepared
                 .materialization
@@ -6639,6 +6740,7 @@ impl AddrSpace {
                 owner.page_size,
                 owner.transition,
                 desired_flags,
+                owner.page.clone(),
             )
         };
         let mapping_preimage = match self.capture_mapping_preimage(range) {
@@ -6648,11 +6750,7 @@ impl AddrSpace {
                 return PageFaultApplyOutcome::Cancel(FaultResult::Retry);
             }
         };
-        let replaces_owner = attempt
-            .prepared()
-            .materialization
-            .owner()
-            .is_some_and(|owner| owner.transition == PteOwnerTransition::Replaced);
+        let replaces_owner = owner_transition == PteOwnerTransition::Replaced;
         let retired_owners = if replaces_owner {
             match self.prepare_retired_mapping_owners(range) {
                 Ok(owners) => Some(owners),
@@ -6664,24 +6762,8 @@ impl AddrSpace {
         } else {
             None
         };
-        let lazy_free_page = access_flags
-            .contains(MappingFlags::WRITE)
-            .then(|| {
-                self.mapping_slots
-                    .get(&MappingSlotKey {
-                        space_id: self.id,
-                        va: owner_va,
-                    })
-                    .filter(|slot| slot.page.state() == PageState::LazyFree)
-                    .map(|slot| slot.page.clone())
-            })
-            .flatten();
         let fresh_install = matches!(fault_preimage, FaultPteSnapshot::NotMapped)
-            && attempt
-                .prepared()
-                .materialization
-                .owner()
-                .is_some_and(|owner| owner.transition == PteOwnerTransition::Installed);
+            && owner_transition == PteOwnerTransition::Installed;
         let mut mutation = if fresh_install {
             self.prepare_fresh_pte_mutation_range(range.start, range.size())
         } else {
@@ -6709,60 +6791,69 @@ impl AddrSpace {
         } else {
             None
         };
-        let prepared = attempt.prepared();
-        let owner_page = &prepared
-            .materialization
-            .owner()
-            .expect("prepared fault retains its provider until publication")
-            .page;
-        let apply_result = prepared
+        let write_access = access_flags.contains(MappingFlags::WRITE);
+        let mut cleared_lazy_free = false;
+        let apply_result = attempt
+            .prepared()
             .plan
             .operation
-            .with_current_page_backing(owner_page, || {
+            .with_current_page_backing(&owner_page, || {
                 let _structure = (owner_transition == PteOwnerTransition::Installed)
                     .then(|| self.pte_domain.lock_structure());
                 let _stripe = self.pte_domain.lock_range(range);
                 let pt = &mut self.pt;
-                let preimage_matches = fault_preimage.matches(range.start, pt);
-                let result = if !preimage_matches {
-                    Err(PagingError::stale_map_deposit(owner_va))
-                } else {
-                    // Linux set_ptes synchronizes executable folios before making
-                    // the PTE visible, including read faults on executable VMAs.
-                    let owner = attempt
-                        .prepared()
-                        .materialization
-                        .owner()
-                        .expect("prepared fault retains its page until PTE publication");
-                    owner.page.prepare_executable_mapping(
-                        owner_paddr,
-                        owner_page_size,
-                        desired_flags,
-                    );
-                    match owner_transition {
-                        PteOwnerTransition::Installed => {
-                            let deposit = map_deposit
-                                .take()
-                                .expect("fresh page fault must retain its map deposit");
-                            match pt.try_map_page_with(deposit) {
-                                Ok(()) => Ok(owner_page_size),
-                                Err(failure) => {
-                                    let (error, deposit) = failure.into_parts();
-                                    map_deposit = Some(deposit);
-                                    Err(error)
+                match owner_page.with_fault_pte_graph(
+                    write_access,
+                    pt,
+                    |pt| fault_preimage.matches(range.start, pt),
+                    |pt| {
+                        // Linux set_ptes synchronizes executable folios before making
+                        // the PTE visible, including read faults on executable VMAs.
+                        owner_page.prepare_executable_mapping(
+                            owner_paddr,
+                            owner_page_size,
+                            desired_flags,
+                        );
+                        let result = match owner_transition {
+                            PteOwnerTransition::Installed => {
+                                let deposit = map_deposit
+                                    .take()
+                                    .expect("fresh page fault must retain its map deposit");
+                                match pt.try_map_page_with(deposit) {
+                                    Ok(()) => Ok(owner_page_size),
+                                    Err(failure) => {
+                                        let (error, deposit) = failure.into_parts();
+                                        map_deposit = Some(deposit);
+                                        Err(error)
+                                    }
                                 }
                             }
-                        }
-                        PteOwnerTransition::Replaced | PteOwnerTransition::Updated => {
-                            pt.remap_page(owner_va, owner_paddr, desired_flags)
-                        }
+                            PteOwnerTransition::Replaced | PteOwnerTransition::Updated => {
+                                pt.remap_page(owner_va, owner_paddr, desired_flags)
+                            }
+                        };
+                        result.and_then(|installed_size| {
+                            (installed_size == owner_page_size)
+                                .then_some(installed_size)
+                                .ok_or(PagingError::NotMapped)
+                        })
+                    },
+                ) {
+                    Ok((installed_size, cleared)) => {
+                        cleared_lazy_free = cleared;
+                        Ok(installed_size)
                     }
-                };
-                result.and_then(|installed_size| {
-                    (installed_size == owner_page_size)
-                        .then_some(installed_size)
-                        .ok_or(PagingError::NotMapped)
-                })
+                    Err(
+                        FaultPteGuardError::PageUnavailable | FaultPteGuardError::StalePreimage,
+                    ) => Err(PagingError::stale_map_deposit(owner_va)),
+                    Err(FaultPteGuardError::PteFailed {
+                        error,
+                        cleared_lazy_free: cleared,
+                    }) => {
+                        cleared_lazy_free = cleared;
+                        Err(error)
+                    }
+                }
             })
             .and_then(|result| result.ok_or(PagingError::stale_map_deposit(owner_va)));
         if let Some(deposit) = map_deposit.take() {
@@ -6771,17 +6862,19 @@ impl AddrSpace {
         if let Err(error) = apply_result {
             warn!("could not apply prepared page fault for {vaddr:?}: {error}");
             if fault_preimage.matches(range.start, &self.pt) {
+                if cleared_lazy_free {
+                    let _ = owner_page.mark_lazy_free();
+                }
                 return PageFaultApplyOutcome::Cancel(FaultResult::Retry);
             }
-            if self
-                .restore_mapping_preimage(range, mapping_preimage)
-                .is_ok()
-            {
-                return PageFaultApplyOutcome::Cancel(FaultResult::Retry);
-            } else {
+            if !self.rollback_single_fault_pte(range, fault_preimage, owner_page_size) {
                 self.mutation_gate.mark_needs_repair();
+                return PageFaultApplyOutcome::NeedsRepair(FaultResult::Retry);
             }
-            return PageFaultApplyOutcome::NeedsRepair(FaultResult::Retry);
+            if cleared_lazy_free {
+                let _ = owner_page.mark_lazy_free();
+            }
+            return PageFaultApplyOutcome::Cancel(FaultResult::Retry);
         }
 
         mutation.set_pte_delta(PteDelta {
@@ -6796,12 +6889,15 @@ impl AddrSpace {
             Ok(publication) => publication,
             Err(error) => {
                 warn!("could not publish prepared page owner for {vaddr:?}: {error}");
-                if self
-                    .restore_mapping_preimage(range, mapping_preimage)
-                    .is_err()
-                {
+                if self.mutation_gate.needs_repair() {
+                    return PageFaultApplyOutcome::NeedsRepair(FaultResult::Retry);
+                }
+                if !self.rollback_single_fault_pte(range, fault_preimage, owner_page_size) {
                     self.mutation_gate.mark_needs_repair();
                     return PageFaultApplyOutcome::NeedsRepair(FaultResult::Retry);
+                }
+                if cleared_lazy_free {
+                    let _ = owner_page.mark_lazy_free();
                 }
                 return PageFaultApplyOutcome::Cancel(FaultResult::Retry);
             }
@@ -6815,17 +6911,6 @@ impl AddrSpace {
         debug_assert!(map_deposit.is_none());
         mutation.set_mapping_delta(publication.mapping_delta);
         mutation.set_resident_delta(publication.resident_delta);
-        if let Some(page) = &lazy_free_page
-            && !page.clear_lazy_free()
-        {
-            if self
-                .restore_mapping_preimage(range, mapping_preimage)
-                .is_err()
-            {
-                self.mutation_gate.mark_needs_repair();
-            }
-            return PageFaultApplyOutcome::Complete(FaultResult::Retry);
-        }
         if let Some(owners) = retired_owners {
             self.park_retired_mapping_owners(retire_epoch, owners);
         }
@@ -6860,9 +6945,7 @@ impl AddrSpace {
                     self.mutation_gate.mark_needs_repair();
                 } else {
                     self.release_retired_mapping_owners(retire_epoch);
-                    if let Some(page) = &lazy_free_page
-                        && !page.mark_lazy_free()
-                    {
+                    if cleared_lazy_free && !owner_page.mark_lazy_free() {
                         self.mutation_gate.mark_needs_repair();
                     }
                 }
