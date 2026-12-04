@@ -12,13 +12,14 @@
 
 | 场景 | 验证内容 | 操作说明 |
 | --- | --- | --- |
-| `kernel-types` | ArceOS、Linux、StarryOS、Zephyr、openEuler Embedded 功能及 cyclictest、LMBench、IOZone | [客户机检查](kernel-types/README.md) |
+| `kernel-types` | openEuler Embedded、Ubuntu、Zephyr、StarryOS 和 ArceOS 的功能检查，以及 cyclictest、LMBench 和 IOZone 测量 | [客户机检查](kernel-types/README.md) |
+| RK3588 芯片适配 | AxVisor 与 Ubuntu 客户机启动，内核、设备树和 CPU 信息查询 | [芯片适配测试](kernel-types/linux/functional/README.md#21-瑞芯微-rk3588-芯片适配测试) |
 | `ivshmem` | Linux、StarryOS 与 Zephyr 之间的原生 ivshmem 通信、超时、取消和恢复 | [ivshmem 功能检查](ivshmem/README.md) |
 | `pci-network` | Linux 直通 PCIe 网卡、驱动、DHCP 和 ping | [物理网络](pci-network/README.md) |
 | `virtio-net-peer` | 128 台 ArceOS 的虚拟网络及同次启动下的移除验证 | [虚拟网络](virtio-net-peer/README.md) |
 | `aka-starry-shell` | StarryOS 感知与 Zephyr 控制端协作 | [AKA 联调](aka-starry-shell/README.md) |
 | `robot-real-linux`、`robot-real-starry` | 单个客户机通过 USB 运行摄像头、NPU 与完整捡球程序 | [Linux 机器人检查](robot-real-linux/README.md)、[StarryOS 机器人检查](robot-real-starry/README.md) |
-| `linux-guest-checks` | 单个直通 Linux 的 NPU、图片推理及基础功能 | [Linux 交互检查](linux-guest-checks/README.md) |
+| `linux-guest-checks` | 检查直通 Ubuntu 的 RKNPU 驱动、NPU 设备信息、YOLOv8 图片推理和 Linux 基础功能 | [启动与检查](linux-guest-checks/README.md)、[推理包构建与部署](linux-guest-checks/rknn-yolov8-image/README.md#编译运行包) |
 | `four-vm-test` | openEuler Embedded、Linux、Zephyr、ArceOS 同次启动下的功能和并发性能检查 | [四客户机交互检查](four-vm-test/README.md) |
 
 `linux-guest-checks`、`kernel-types/arceos` 和 `four-vm-test` 只提供手工检查，不通过自动用例发现和判定。AKA 还要求相机、控制设备和真实校准文件；其他场景通过不代表机器人业务可用。
@@ -105,6 +106,6 @@ vm list
 vm console 1
 ```
 
-看到 StarryOS 的 `root@starry:~#` 提示符后，按 [StarryOS 功能](kernel-types/README.md#场景-1starryos-功能) 依次检查系统信息、文件读写和网络。
+进入 StarryOS 客户机的 Shell 后，按 [StarryOS 功能测试](kernel-types/README.md#starryos-功能测试) 依次检查系统信息、文件读写和网络。
 
 通过后按 Ctrl+X、h 返回宿主，执行 `vm reset 1`。确认 VM1 恢复为 `running` 后再次进入串口并重复三项检查，共复位三轮。
