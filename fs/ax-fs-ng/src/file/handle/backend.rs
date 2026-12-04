@@ -256,6 +256,12 @@ impl FileBackend {
                 let record = Self::stage_record(src)?;
                 loc.entry().as_file()?.append(&record)
             }
+            Self::OpenedRegular { operations, .. }
+                if operations.inner().flags().contains(NodeFlags::PACKET) =>
+            {
+                let record = Self::stage_record(src)?;
+                operations.append(&record)
+            }
             Self::Direct(_) | Self::OpenedRegular { .. } => {
                 let mut total = 0;
                 let mut end = self.regular_operations()?.len()?;
