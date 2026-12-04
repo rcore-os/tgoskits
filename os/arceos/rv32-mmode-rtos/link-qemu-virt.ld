@@ -8,6 +8,8 @@ MEMORY {
 SECTIONS {
     .text : ALIGN(4) {
         *(.text.init)
+        . = ALIGN(64);
+        *(.text.trap)
         *(.text .text.*)
     } > RAM
 

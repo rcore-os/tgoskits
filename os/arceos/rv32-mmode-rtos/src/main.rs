@@ -122,6 +122,12 @@ pub extern "C" fn rust_main() -> ! {
     // Boot task runs at coordinator priority 30 while staging tests.
     sched::init(30);
     arch::irq_enable();
+    kprintln!(
+        "CSRs: mtvec={:#010x} mstatus={:#010x} mie={:#010x}",
+        arch::read_mtvec(),
+        arch::read_mstatus(),
+        arch::read_mie()
+    );
 
     // Test 1: Preemptive CLINT timer tick & sleep_ticks.
     kprintln!("[1/4] Testing M-mode CLINT timer tick & sleep_ticks...");

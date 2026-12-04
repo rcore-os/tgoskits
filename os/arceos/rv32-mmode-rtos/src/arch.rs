@@ -42,11 +42,14 @@ pub unsafe extern "C" fn _start() -> ! {
 }
 
 /// Direct M-mode trap vector saving all caller-saved registers, `mepc`, and `mstatus`.
+///
+/// Placed in `.text.trap` (64-byte aligned in the linker scripts) so `mtvec[1:0]`
+/// is strictly `0` even when `riscv32imac` emits 16-bit compressed instructions.
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
+#[unsafe(link_section = ".text.trap")]
 pub unsafe extern "C" fn trap_vector() {
     naked_asm!(
-        ".balign 4",
         "addi sp, sp, -80",
         "sw ra,  0(sp)",
         "sw t0,  4(sp)",
@@ -188,6 +191,39 @@ pub fn read_mcycle() -> u64 {
             }
         }
     }
+}
+
+/// Reads `mtvec` CSR.
+#[inline(always)]
+pub fn read_mtvec() -> u32 {
+    let v: u32;
+    // SAFETY: Reading `mtvec` is valid in M-mode.
+    unsafe {
+        asm!("csrr {0}, mtvec", out(reg) v, options(nomem, nostack));
+    }
+    v
+}
+
+/// Reads `mstatus` CSR.
+#[inline(always)]
+pub fn read_mstatus() -> u32 {
+    let v: u32;
+    // SAFETY: Reading `mstatus` is valid in M-mode.
+    unsafe {
+        asm!("csrr {0}, mstatus", out(reg) v, options(nomem, nostack));
+    }
+    v
+}
+
+/// Reads `mie` CSR.
+#[inline(always)]
+pub fn read_mie() -> u32 {
+    let v: u32;
+    // SAFETY: Reading `mie` is valid in M-mode.
+    unsafe {
+        asm!("csrr {0}, mie", out(reg) v, options(nomem, nostack));
+    }
+    v
 }
 
 /// Executes `wfi` to sleep until the next machine interrupt.
