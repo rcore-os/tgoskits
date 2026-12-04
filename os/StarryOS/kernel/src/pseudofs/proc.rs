@@ -155,6 +155,41 @@ fn procfs_visible_pid(view: &PidView, proc: &Process) -> Option<u32> {
     view.visible_number(&proc.identity()).map(PidNumber::get)
 }
 
+fn device_families_proc_file(fs: Arc<SimpleFs>) -> Arc<SimpleFile> {
+    let file = SimpleFile::new_regular(
+        fs,
+        RwFile::new(|operation| {
+            if let SimpleFileOperation::Write(_) = operation {
+                return Err(VfsError::Io);
+            }
+            let families = crate::device::registered_families();
+            let mut output = String::from("Character devices:\n");
+            for family in &families {
+                if family.kind == crate::device::DeviceFamilyKind::Character {
+                    let _ = writeln!(output, "{:3} {}", family.major, family.name);
+                }
+            }
+            output.push_str("\nBlock devices:\n");
+            for family in &families {
+                if family.kind == crate::device::DeviceFamilyKind::Block {
+                    let _ = writeln!(output, "{:3} {}", family.major, family.name);
+                }
+            }
+            Ok(Some(output.into_bytes()))
+        }),
+    );
+    let now = wall_time();
+    file.set_attrs(
+        NodePermission::from_bits_truncate(0o444),
+        0,
+        0,
+        now,
+        now,
+        now,
+    );
+    file
+}
+
 fn boot_id_proc_file(fs: Arc<SimpleFs>) -> Option<Arc<SimpleFile>> {
     let generated_boot_id = boot_id_from_entropy(ax_runtime::hal::boot::boot_entropy())?;
     let boot_id = BOOT_ID.get_or_init(|| generated_boot_id).clone();
@@ -2134,6 +2169,7 @@ fn builder(fs: Arc<SimpleFs>, view: PidView) -> DirMaker {
         "mountinfo",
         mount_table_node(fs.clone(), None, MountTableFormat::MountInfo),
     );
+    root.add("devices", device_families_proc_file(fs.clone()));
     // /proc/filesystems — list of registered filesystem types. Tools like
     // `mount`/`findmnt` and some container runtimes read it to decide what they
     // can mount; absence (ENOENT) made those probes fail.

@@ -9,7 +9,7 @@ use flatten_objects::FlattenObjects;
 
 use crate::{
     StarryError, StarryResult,
-    device::DeviceNode,
+    device::{DeviceFamily, DeviceNode, RegisteredDeviceFamily},
     pseudofs::{
         NodeOpsMux, SimpleDirOps, SimpleFs,
         dev::tty::{Ptmx, pty::PtyDriver},
@@ -51,6 +51,9 @@ const PTY_SLOTS: usize = 16;
 /// PTY index space and mount options owned by one devpts filesystem instance.
 pub(crate) struct PtsInstance {
     options: DevPtsOptions,
+    master_family: RegisteredDeviceFamily,
+    slave_family: RegisteredDeviceFamily,
+    ptmx_family: RegisteredDeviceFamily,
     table: RawSpinLock<FlattenObjects<Arc<DeviceNode>, PTY_SLOTS>>,
     /// Slaves that outlived their master: the node is gone, the index is not
     /// yet free.
@@ -61,6 +64,9 @@ impl PtsInstance {
     pub(crate) fn new(options: DevPtsOptions) -> Arc<Self> {
         Arc::new(Self {
             options,
+            master_family: DeviceFamily::character(128, "ptm").register(),
+            slave_family: DeviceFamily::character(136, "pts").register(),
+            ptmx_family: super::super::PTMX_FAMILY.register(),
             table: RawSpinLock::new(FlattenObjects::new()),
             hidden: RawSpinLock::new([false; PTY_SLOTS]),
         })
@@ -109,7 +115,7 @@ impl PtsInstance {
         table
             .get(pty_number as usize)
             .unwrap()
-            .set_device_id(DeviceId::new(136, pty_number));
+            .set_device_id(self.slave_family.device_id(pty_number));
         Ok(pty_number)
     }
 
@@ -118,7 +124,7 @@ impl PtsInstance {
         let device = DeviceNode::new(
             fs,
             SpecialNodeKind::CharacterDevice,
-            DeviceId::new(5, 2),
+            self.ptmx_family.device_id(2),
             Arc::new(Ptmx::Devpts),
         );
         device.update_metadata(MetadataUpdate {
@@ -147,7 +153,7 @@ impl PtsDir {
         let master = DeviceNode::new(
             self.fs.clone(),
             SpecialNodeKind::CharacterDevice,
-            DeviceId::new(128, number),
+            self.instance.master_family.device_id(number),
             master,
         );
         let entry = DirEntry::new_special(

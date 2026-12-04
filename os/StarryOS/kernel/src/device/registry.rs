@@ -1,20 +1,84 @@
-use alloc::{collections::BTreeMap, sync::Arc};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    vec::Vec,
+};
 
 use axfs_ng_vfs::{DeviceId, Location, SpecialNodeKind, VfsError, VfsResult};
 
 use super::{DeviceDriver, ScopedDriver};
 use crate::sync::Mutex;
 
-/// Registry of character-device drivers with a system-wide device number.
+/// Builtin family registrations and drivers with system-wide device numbers.
 struct DeviceRegistry {
+    families: Mutex<BTreeSet<DeviceFamily>>,
     character: Mutex<BTreeMap<DeviceId, Arc<dyn DeviceDriver>>>,
     block: Mutex<BTreeMap<DeviceId, Arc<dyn BlockDeviceDriver>>>,
 }
 
 static DEVICES: DeviceRegistry = DeviceRegistry {
+    families: Mutex::new(BTreeSet::new()),
     character: Mutex::new(BTreeMap::new()),
     block: Mutex::new(BTreeMap::new()),
 };
+
+/// A system-wide driver registration, independent of mount-local device nodes.
+/// Builtin families live for the entire kernel lifetime; equal registrations
+/// are idempotent. Different names may share a major, as with TTY auxiliary nodes.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct DeviceFamily {
+    pub(crate) kind: DeviceFamilyKind,
+    pub(crate) major: u32,
+    pub(crate) name: &'static str,
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum DeviceFamilyKind {
+    Character,
+    Block,
+}
+
+/// Proof that the builtin driver family was published in the device registry.
+/// This does not install an instance driver or change scoped device dispatch.
+#[derive(Clone, Copy)]
+pub(crate) struct RegisteredDeviceFamily {
+    major: u32,
+}
+
+impl DeviceFamily {
+    pub(crate) const fn character(major: u32, name: &'static str) -> Self {
+        Self {
+            kind: DeviceFamilyKind::Character,
+            major,
+            name,
+        }
+    }
+
+    pub(crate) const fn block(major: u32, name: &'static str) -> Self {
+        Self {
+            kind: DeviceFamilyKind::Block,
+            major,
+            name,
+        }
+    }
+
+    /// Registers a system-lifetime builtin from task context, outside raw locks.
+    pub(crate) fn register(self) -> RegisteredDeviceFamily {
+        DEVICES.families.lock().insert(self);
+        RegisteredDeviceFamily { major: self.major }
+    }
+}
+
+impl RegisteredDeviceFamily {
+    pub(crate) fn device_id(self, minor: u32) -> DeviceId {
+        DeviceId::new(self.major, minor)
+    }
+}
+
+/// Captures registrations without retaining a registry lock while formatting.
+pub(crate) fn registered_families() -> Vec<DeviceFamily> {
+    DEVICES.families.lock().iter().copied().collect()
+}
 
 pub(crate) fn register_char(id: DeviceId, driver: Arc<dyn DeviceDriver>) -> VfsResult<()> {
     insert_driver(&DEVICES.character, id, driver)

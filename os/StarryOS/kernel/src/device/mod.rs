@@ -14,7 +14,10 @@ pub use self::driver::{DeviceDriver, DeviceOpenAction};
 pub(crate) use self::registry::lookup_block;
 pub(crate) use self::{
     node::DeviceNode,
-    registry::{BlockDeviceDriver, driver_at, register_block, register_char},
+    registry::{
+        BlockDeviceDriver, DeviceFamily, DeviceFamilyKind, RegisteredDeviceFamily, driver_at,
+        register_block, register_char, registered_families,
+    },
 };
 
 pub(crate) struct ScopedDriver(pub(crate) Arc<dyn DeviceDriver>);

@@ -333,6 +333,8 @@ pub fn prepare_block_root(bootargs: Option<&str>) -> axfs_ng_vfs::VfsResult<Prep
 
 /// A physical disk or partition that can be exposed by an OS device filesystem.
 pub struct BlockDeviceNode {
+    /// Registered block family name, absent for unassigned generic identities.
+    pub registration_name: Option<&'static str>,
     pub path: String,
     pub device: axfs_ng_vfs::DeviceId,
     pub handle: Arc<DeviceRef>,
@@ -360,7 +362,9 @@ pub fn block_device_nodes() -> axfs_ng_vfs::VfsResult<Vec<BlockDeviceNode>> {
                 continue;
             }
         };
+        let registration_name = BlockFamily::from_info(handle.device_info()).registration_name();
         nodes.push(BlockDeviceNode {
+            registration_name,
             path: default_root_source(&identity, None),
             device: identity.device_id(None)?,
             region: layout.region(),
@@ -376,6 +380,7 @@ pub fn block_device_nodes() -> axfs_ng_vfs::VfsResult<Vec<BlockDeviceNode>> {
                 .subregion(info.region)
                 .map_err(crate::block_error_to_vfs_error)?;
             nodes.push(BlockDeviceNode {
+                registration_name,
                 path: default_root_source(&identity, Some(info.index)),
                 device: identity.device_id(Some(info.index))?,
                 handle: handle.clone(),
@@ -727,6 +732,16 @@ impl BlockFamily {
                 | "phytium-mci",
             ) => Self::Mmc,
             _ => Self::Generic,
+        }
+    }
+
+    fn registration_name(self) -> Option<&'static str> {
+        match self {
+            Self::Nvme => Some("blkext"),
+            Self::Ahci => Some("sd"),
+            Self::Mmc => Some("mmc"),
+            Self::Virtio => Some("virtblk"),
+            Self::Generic => None,
         }
     }
 

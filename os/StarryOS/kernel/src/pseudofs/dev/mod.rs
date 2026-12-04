@@ -74,7 +74,7 @@ pub use log::bind_dev_log;
 use rand::{Rng, SeedableRng, rngs::ChaCha20Rng};
 
 use crate::{
-    device::{DeviceDriver, DeviceNode},
+    device::{DeviceDriver, DeviceFamily, DeviceNode},
     pseudofs::{DirMaker, DirSchema, SimpleDir, SimpleFs, SimpleSymlink},
 };
 
@@ -119,16 +119,20 @@ pub(super) fn request_shared_disabled(
     ax_runtime::hal::irq::request_irq(irq, request).map(IrqRegistration::new)
 }
 
+const MEMORY_FAMILY: DeviceFamily = DeviceFamily::character(1, "mem");
+const PTMX_FAMILY: DeviceFamily = DeviceFamily::character(5, "/dev/ptmx");
+
 type MemoryDevice = (&'static str, DeviceId, Arc<dyn DeviceDriver>);
 type BlockNode = (String, DeviceId, Arc<dyn BlockDeviceDriver>);
 
 pub(crate) fn new_devfs(root_mount_device: u64) -> VfsResult<Filesystem> {
+    let memory = MEMORY_FAMILY.register();
     let memory_devices: [MemoryDevice; 5] = [
-        ("null", DeviceId::new(1, 3), Arc::new(Null)),
-        ("zero", DeviceId::new(1, 5), Arc::new(Zero)),
-        ("full", DeviceId::new(1, 7), Arc::new(Full)),
-        ("random", DeviceId::new(1, 8), random_device().clone()),
-        ("urandom", DeviceId::new(1, 9), random_device().clone()),
+        ("null", memory.device_id(3), Arc::new(Null)),
+        ("zero", memory.device_id(5), Arc::new(Zero)),
+        ("full", memory.device_id(7), Arc::new(Full)),
+        ("random", memory.device_id(8), random_device().clone()),
+        ("urandom", memory.device_id(9), random_device().clone()),
     ];
     for (_, id, driver) in &memory_devices {
         crate::device::register_char(*id, driver.clone())?;
@@ -150,15 +154,21 @@ fn registered_block_nodes() -> VfsResult<Vec<BlockNode>> {
             .strip_prefix("/dev/")
             .ok_or(VfsError::InvalidData)?
             .to_string();
-        let id = volume.device;
+        let id = match volume.registration_name {
+            Some(name) => DeviceFamily::block(volume.device.major(), name)
+                .register()
+                .device_id(volume.device.minor()),
+            None => volume.device,
+        };
         nodes.push((
             name,
             id,
             Arc::new(PhysicalBlock(volume)) as Arc<dyn BlockDeviceDriver>,
         ));
     }
+    let loop_family = DeviceFamily::block(7, "loop").register();
     for minor in 0..16 {
-        let id = DeviceId::new(7, minor);
+        let id = loop_family.device_id(minor);
         nodes.push((
             format!("loop{minor}"),
             id,
@@ -572,7 +582,7 @@ fn builder(
             DeviceNode::new(
                 fs.clone(),
                 SpecialNodeKind::CharacterDevice,
-                DeviceId::new(29, 0),
+                DeviceFamily::character(29, "fb").register().device_id(0),
                 Arc::new(fb::FrameBuffer::new()),
             )
             .into_ops(),
@@ -584,7 +594,9 @@ fn builder(
         DeviceNode::new(
             fs.clone(),
             SpecialNodeKind::CharacterDevice,
-            DeviceId::new(5, 0),
+            DeviceFamily::character(5, "/dev/tty")
+                .register()
+                .device_id(0),
             Arc::new(tty::CurrentTty),
         )
         .into_ops(),
@@ -597,7 +609,9 @@ fn builder(
             DeviceNode::new(
                 fs.clone(),
                 SpecialNodeKind::CharacterDevice,
-                DeviceId::new(4, minor),
+                DeviceFamily::character(4, "ttyS")
+                    .register()
+                    .device_id(minor),
                 entry.tty(),
             )
             .into_ops(),
@@ -608,7 +622,9 @@ fn builder(
         DeviceNode::new(
             fs.clone(),
             SpecialNodeKind::CharacterDevice,
-            DeviceId::new(5, 1),
+            DeviceFamily::character(5, "/dev/console")
+                .register()
+                .device_id(1),
             tty::console_device(),
         )
         .into_ops(),
@@ -631,7 +647,7 @@ fn builder(
         DeviceNode::new(
             fs.clone(),
             SpecialNodeKind::CharacterDevice,
-            DeviceId::new(5, 2),
+            PTMX_FAMILY.register().device_id(2),
             Arc::new(tty::Ptmx::Devfs),
         )
         .into_ops(),
@@ -685,7 +701,7 @@ fn builder(
         DeviceNode::new(
             fs.clone(),
             SpecialNodeKind::CharacterDevice,
-            DeviceId::new(1, 11),
+            MEMORY_FAMILY.register().device_id(11),
             Arc::new(kmsg::Kmsg),
         )
         .into_ops(),
@@ -695,7 +711,7 @@ fn builder(
         DeviceNode::new(
             fs.clone(),
             SpecialNodeKind::CharacterDevice,
-            rtc::RTC0_DEVICE_ID,
+            rtc::register_device(),
             Arc::new(rtc::Rtc),
         )
         .into_ops(),
@@ -808,7 +824,9 @@ fn builder(
                     DeviceNode::new(
                         fs.clone(),
                         SpecialNodeKind::CharacterDevice,
-                        DeviceId::new(226, index),
+                        DeviceFamily::character(226, "drm")
+                            .register()
+                            .device_id(index),
                         dri_card0.clone(),
                     )
                     .into_ops(),
@@ -828,7 +846,9 @@ fn builder(
                     DeviceNode::new(
                         fs.clone(),
                         SpecialNodeKind::CharacterDevice,
-                        DeviceId::new(226, index),
+                        DeviceFamily::character(226, "drm")
+                            .register()
+                            .device_id(index),
                         dri_card0,
                     )
                     .into_ops(),

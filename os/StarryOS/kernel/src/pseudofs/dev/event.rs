@@ -25,7 +25,7 @@ use ax_std::os::arceos::{
         irq::{IrqWaitCell, IrqWaitRegistration},
     },
 };
-use axfs_ng_vfs::{DeviceId, NodeFlags, SpecialNodeKind, VfsError, VfsResult};
+use axfs_ng_vfs::{NodeFlags, SpecialNodeKind, VfsError, VfsResult};
 use axpoll::{ExclusiveRegistrationSink, IoEvents, Pollable, SharedRegistrationSink};
 use axpoll_set::PollSet;
 use bitmaps::Bitmap;
@@ -36,11 +36,13 @@ use linux_raw_sys::{
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 use crate::{
-    device::{DeviceDriver, DeviceNode},
+    device::{DeviceDriver, DeviceFamily, DeviceNode},
     mm::UserPtr,
     pseudofs::{DirSchema, SimpleFs, dev::irq_service::complete_irq_service_cycle},
     sync::RawSpinLock,
 };
+const INPUT_FAMILY: DeviceFamily = DeviceFamily::character(13, "input");
+
 const KEY_CNT: usize = EventType::Key.bits_count();
 
 /// Bound on the in-kernel evdev buffer. Linux uses a per-client ring of
@@ -694,12 +696,13 @@ pub fn input_devices(fs: Arc<SimpleFs>) -> DirSchema {
         const BTN_MOUSE: usize = 0x110;
         let is_mouse = keys[BTN_MOUSE / 8] & (1 << (BTN_MOUSE % 8)) != 0;
 
+        let family = INPUT_FAMILY.register();
         let event_dev = Arc::new(EventDev::new(device));
         event_dev.register_irq();
         let dev = DeviceNode::new(
             fs.clone(),
             SpecialNodeKind::CharacterDevice,
-            DeviceId::new(13, 64 + input_id),
+            family.device_id(64 + input_id),
             event_dev.clone(),
         );
         inputs.add(format!("event{input_id}"), dev.into_ops());
@@ -716,7 +719,7 @@ pub fn input_devices(fs: Arc<SimpleFs>) -> DirSchema {
             DeviceNode::new(
                 fs,
                 SpecialNodeKind::CharacterDevice,
-                DeviceId::new(13, 63),
+                INPUT_FAMILY.register().device_id(63),
                 event_dev,
             )
             .into_ops(),
