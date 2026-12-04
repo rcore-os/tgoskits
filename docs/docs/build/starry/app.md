@@ -123,3 +123,7 @@ cargo xtask starry app board -t my-board-app -b OrangePi-5-Plus
 
 自编译应用需要独立的持久化 rootfs、KVM 和较长运行时间，完整环境与验证边界见
 [StarryOS 自编译](./self-compilation)。
+
+OpenCode CLI 示例在 Alpine Linux 和 StarryOS x86_64 QEMU 中运行同一份程序，覆盖离线启动、模型读取文件和双轮终端交互。Windows 用户可在仓库根目录运行 `powershell -ExecutionPolicy Bypass -File .\apps\starry\opencode\run.ps1`。单项复跑和凭据配置见仓库中的 `apps/starry/opencode/README.md`。
+
+密钥来源、一次读文件请求的经过和三项串口验收证据见 [OpenCode CLI 实验讲解](./opencode.md)。
