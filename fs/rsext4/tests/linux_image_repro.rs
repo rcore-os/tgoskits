@@ -573,6 +573,49 @@ fn create_ext4_geometry_image(
     (temp_dir, image)
 }
 
+/// Size of the script in `debugfs_script_larger_than_both_pipes_finishes`: twice what a new Linux
+/// pipe holds with the largest pages (16 pages of 64 KiB), so it is at least as large as the stdin
+/// and stdout pipes together on any page size.
+const PIPE_FILLING_SCRIPT_BYTES: usize = 2 << 20;
+
+/// How long `run_debugfs_script` may take on that script before the test reports a hang.
+const PIPE_FILLING_SCRIPT_LIMIT: Duration = Duration::from_secs(120);
+
+#[test]
+fn debugfs_script_larger_than_both_pipes_finishes() {
+    for tool in ["mkfs.ext4", "debugfs", "truncate"] {
+        require_tool(tool);
+    }
+
+    let (temp_dir, image) = create_ext4_test_image("rsext4-debugfs-pipe-filling-script", "64M");
+    // debugfs echoes every line it reads to stdout, so its output is larger than the script.
+    // When the script is larger than the stdin and stdout pipes together, a helper that writes
+    // the whole script before reading any output blocks on stdin while debugfs blocks on stdout.
+    // Each line changes to the root directory through a path of 1020 slashes: it changes nothing
+    // on the image and prints nothing but the echo, and long lines keep the command count low.
+    let line = format!("cd {}\n", "/".repeat(1020));
+    let script = line.repeat(PIPE_FILLING_SCRIPT_BYTES.div_ceil(line.len()));
+    // The helper has no limit short enough for a test, so it runs on a thread of its own. If it
+    // hangs, that thread and its debugfs stay blocked until the test process exits.
+    let helper_image = image.clone();
+    let finished = run_on_thread(move || {
+        run_debugfs_script(&helper_image, &script, "pipe-filling script");
+    });
+    match finished.recv_timeout(PIPE_FILLING_SCRIPT_LIMIT) {
+        Ok(()) => {}
+        Err(mpsc::RecvTimeoutError::Timeout) => panic!(
+            "run_debugfs_script did not finish a {PIPE_FILLING_SCRIPT_BYTES}-byte script within \
+             {} seconds; it may be blocked writing stdin while debugfs is blocked writing stdout",
+            PIPE_FILLING_SCRIPT_LIMIT.as_secs()
+        ),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            panic!("run_debugfs_script failed on a {PIPE_FILLING_SCRIPT_BYTES}-byte script")
+        }
+    }
+
+    fs::remove_dir_all(temp_dir).expect("remove pipe-filling script temp dir");
+}
+
 #[test]
 fn linux_mmp_image_preserves_read_only_mounts_and_runs_writable_ownership_lifecycle() {
     for tool in ["mkfs.ext4", "e2fsck", "truncate"] {
