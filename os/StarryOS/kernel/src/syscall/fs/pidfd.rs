@@ -12,7 +12,7 @@ use crate::{
     Errno, StarryError, StarryResult,
     file::{FD_TABLE, FileLike, PidFd, add_file_like, current_fd_table},
     mm::VmPtr,
-    syscall::signal::check_kill_permission_identity,
+    syscall::signal::{check_kill_permission_identity, parse_signo},
     task::{
         PidIdentity, PidView, Tgid, TgidNumber, Tid, TidNumber, UserTaskRef,
         send_signal_to_process_data, send_signal_to_process_group_ref, send_signal_to_task,
@@ -73,10 +73,6 @@ impl PidFdOpenTarget {
             Ok(Self::Process(TgidNumber::try_from(pid)?))
         }
     }
-}
-
-fn parse_signo(signo: u32) -> StarryResult<Signo> {
-    Signo::from_repr(signo as u8).ok_or(StarryError::InvalidInput)
 }
 
 fn make_pidfd_siginfo(
@@ -178,7 +174,7 @@ pub fn sys_pidfd_getfd(
     if !is_current {
         // Linux __pidfd_fget() uses ptrace_may_access(PTRACE_MODE_ATTACH_REALCREDS).
         // Until Starry has that, require at least kill-style credentials on the target.
-        check_kill_permission_identity(current, &proc_data.identity())?;
+        check_kill_permission_identity(current, &proc_data.identity(), None)?;
     }
     let fd_entry = if is_current {
         // Use the calling thread's live fd table, including any table installed
@@ -228,15 +224,11 @@ pub fn sys_pidfd_send_signal(
         PidFdSignalScope::ThreadGroup
     };
 
-    let kinfo = if signo == 0 {
+    let user_info = if sig.is_null() {
         None
-    } else if sig.is_null() {
-        let signo = parse_signo(signo)?;
-        Some(make_pidfd_siginfo(current, signo, scope))
     } else {
-        let signo_parsed = parse_signo(signo)?;
         let info = unsafe { sig.vm_read_uninit(current)?.assume_init() };
-        if info.signo() != signo_parsed {
+        if info.raw_signo() != signo as i32 {
             return Err(StarryError::InvalidInput);
         }
         if !Arc::ptr_eq(&current.as_thread().proc_data.identity(), &target_process)
@@ -247,26 +239,50 @@ pub fn sys_pidfd_send_signal(
         Some(info)
     };
 
+    let build_kinfo = || -> StarryResult<Option<SignalInfo>> {
+        if signo == 0 {
+            return Ok(None);
+        }
+        let parsed = parse_signo(signo)?;
+        if let Some(mut info) = user_info {
+            info.set_signo(parsed);
+            Ok(Some(info))
+        } else {
+            Ok(Some(make_pidfd_siginfo(current, parsed, scope)))
+        }
+    };
+
     match scope {
         PidFdSignalScope::Thread => {
-            check_kill_permission_identity(current, &target_process)?;
-            if pidfd_obj.is_zombie() {
-                return Ok(0);
+            if !pidfd_obj.is_thread() {
+                return Err(StarryError::InvalidInput);
             }
-            let task = pidfd_obj.signal_thread()?;
-            send_signal_to_task(&task, Some(target_process), kinfo)?;
+            let task = if pidfd_obj.is_zombie() {
+                None
+            } else {
+                Some(pidfd_obj.signal_thread()?)
+            };
+            let kinfo = build_kinfo()?;
+            check_kill_permission_identity(current, &target_process, kinfo.map(|s| s.signo()))?;
+            if let Some(task) = task {
+                send_signal_to_task(&task, Some(target_process), kinfo)?;
+            }
         }
         PidFdSignalScope::ThreadGroup => {
-            check_kill_permission_identity(current, &target_process)?;
-            if let Some(proc_data) = target_process.live_data() {
-                send_signal_to_process_data(&proc_data, kinfo)?;
-            } else if !target_process.is_zombie() {
+            let proc_data = target_process.live_data();
+            if proc_data.is_none() && !target_process.is_zombie() {
                 return Err(StarryError::NoSuchProcess);
+            }
+            let kinfo = build_kinfo()?;
+            check_kill_permission_identity(current, &target_process, kinfo.map(|s| s.signo()))?;
+            if let Some(proc_data) = proc_data {
+                send_signal_to_process_data(&proc_data, kinfo)?;
             }
         }
         PidFdSignalScope::ProcessGroup => {
             let process = pidfd_obj.signal_process()?;
-            check_kill_permission_identity(current, &target_process)?;
+            let kinfo = build_kinfo()?;
+            check_kill_permission_identity(current, &target_process, kinfo.map(|s| s.signo()))?;
             send_signal_to_process_group_ref(&process.group(), kinfo)?;
         }
     }
@@ -298,6 +314,11 @@ fn pidfd_flags_and_signal_validation_rules_hold_for_test() -> bool {
     assert!(parse_signo(9).is_ok()); // SIGKILL
     assert!(parse_signo(0).is_err()); // Invalid signo
     assert!(parse_signo(255).is_err()); // Out of range
+    assert!(parse_signo(65).is_err());
+    assert!(parse_signo(256).is_err());
+    assert!(parse_signo(257).is_err()); // 256 + SIGHUP must not truncate
+    assert!(parse_signo(265).is_err()); // 256 + SIGKILL must not truncate
+    assert!(parse_signo((-247i32) as u32).is_err()); // negative i32 with low byte SIGKILL
 
     true
 }
