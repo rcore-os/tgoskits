@@ -2,9 +2,17 @@
 //!
 //! These scenarios run unchanged on Linux hosts and inside StarryOS guests.
 
-use std::{fs, path::Path};
+use std::{
+    cell::Cell,
+    fs,
+    path::Path,
+    time::{Duration, Instant},
+};
 
-use claude_code::tools::{ShellOutput, ToolSet, read_file, run_shell, write_file};
+use claude_code::{
+    api::AgentEvent,
+    tools::{ShellOutput, ToolSet, read_file, run_shell, write_file},
+};
 
 fn temp_dir(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("claude-code-tools-{name}-{}", std::process::id()));
@@ -116,6 +124,96 @@ fn toolset_read_error_is_error_result() {
         .execute("read_file", &serde_json::json!({"path": "nope.txt"}))
         .expect_err("missing file must fail");
     assert!(format!("{err:#}").contains("nope.txt"));
+}
+
+#[test]
+fn write_file_missing_content_errors_without_truncating() {
+    let dir = temp_dir("write-missing-content");
+    let tools = ToolSet::new(&dir);
+    tools
+        .execute(
+            "write_file",
+            &serde_json::json!({"path": "important.txt", "content": "precious"}),
+        )
+        .expect("initial write");
+
+    let missing = tools
+        .execute("write_file", &serde_json::json!({"path": "important.txt"}))
+        .expect_err("missing content must be rejected");
+    assert!(
+        format!("{missing:#}").contains("content"),
+        "error should name the missing argument: {missing:#}"
+    );
+    assert_eq!(
+        read_file(&dir.join("important.txt")).expect("file still readable"),
+        "precious",
+        "a rejected write must leave the original content untouched"
+    );
+
+    let wrong_type = tools
+        .execute(
+            "write_file",
+            &serde_json::json!({"path": "important.txt", "content": 123}),
+        )
+        .expect_err("non-string content must be rejected");
+    assert!(format!("{wrong_type:#}").contains("content"));
+    assert_eq!(read_file(&dir.join("important.txt")).unwrap(), "precious");
+
+    tools
+        .execute(
+            "write_file",
+            &serde_json::json!({"path": "important.txt", "content": ""}),
+        )
+        .expect("explicit empty content is an intentional truncate");
+    assert_eq!(read_file(&dir.join("important.txt")).unwrap(), "");
+}
+
+#[test]
+fn tracked_shell_background_job_keeps_ticks_and_interrupt_until_drain_ends() {
+    let dir = temp_dir("shell-background");
+    let tools = ToolSet::new(&dir);
+    let ticks = Cell::new(0u32);
+    let interrupted_in_drain = Cell::new(false);
+    let started = Instant::now();
+
+    let out = tools
+        .execute_with_tick(
+            "run_shell",
+            &serde_json::json!({"command": "sleep 5 &"}),
+            Some(&mut |event| {
+                if matches!(event, AgentEvent::Tick) {
+                    let seen = ticks.get() + 1;
+                    ticks.set(seen);
+                    if seen == 10 {
+                        // The direct shell exits within the first couple of
+                        // ticks; the tenth tick can only arrive while output
+                        // pipes are still draining, which is when the
+                        // job-group handle must remain live.
+                        interrupted_in_drain.set(tools.interrupt_active());
+                    }
+                }
+            }),
+        )
+        .expect("tracked shell must return");
+
+    assert!(
+        interrupted_in_drain.get(),
+        "interrupt_active() must still reach the job group while output pipes drain"
+    );
+    assert!(
+        ticks.get() >= 10,
+        "ticks must keep pumping during drain (saw {})",
+        ticks.get()
+    );
+    assert!(
+        out.contains("exit_code: 0"),
+        "the direct shell exits normally before the interrupt: {out}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "the background sleep must die from the group SIGINT so drain ends early (took {:?})",
+        started.elapsed()
+    );
 }
 
 fn git_ok(dir: &Path, args: &[&str]) -> String {

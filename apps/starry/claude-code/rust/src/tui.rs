@@ -304,7 +304,8 @@ fn event_loop(
 /// Drain queued terminal events while a task is in flight.
 ///
 /// Only Ctrl+C acts during a run: it sets the shared cancel flag (aborting
-/// the stream on its next tick) and sends SIGINT to the active shell job.
+/// the stream on its next tick) and sends `SIGTERM` to the active shell
+/// job's process group (see [`ToolSet::interrupt_active`]).
 fn pump_keys(cancelled: &Cell<bool>, tools: &ToolSet) {
     while event::poll(Duration::from_millis(0)).unwrap_or(false) {
         let Ok(Event::Key(key)) = event::read() else {

@@ -80,11 +80,14 @@ pub fn run_shell(command: &str, workdir: &Path) -> anyhow::Result<ShellOutput> {
 /// A task's tool surface: every tool resolves against one working directory.
 pub struct ToolSet {
     workdir: PathBuf,
-    /// PID of the shell child spawned by the tracked execution path.
+    /// PID of the shell child spawned by the tracked execution path; also
+    /// the process-group id of that child while the group has members.
     ///
-    /// Invariant: `Some(pid)` only between spawn and reap of that child on
-    /// this thread, so the pid still refers to our child (or its unreaped
-    /// zombie) and cannot have been recycled by the OS.
+    /// Invariant: set on this thread after spawn and cleared on this thread
+    /// on every exit path of `run_shell_tracked` — after the child is
+    /// reaped only once both output pipes reached EOF, because background
+    /// descendants keep the group signalable exactly as long as they can
+    /// still hold those pipes.
     active_child: RefCell<Option<u32>>,
 }
 
@@ -199,10 +202,14 @@ impl ToolSet {
             }
             "write_file" => {
                 let path = self.resolve_path(input)?;
+                // Schema `required` is not enforced at dispatch, so validate
+                // here: a missing body must error instead of silently
+                // truncating an existing file. An explicit empty string is a
+                // deliberate truncate and stays allowed.
                 let content = input
                     .get("content")
                     .and_then(Value::as_str)
-                    .unwrap_or_default();
+                    .with_context(|| "missing or non-string `content` argument")?;
                 write_file(&path, content)?;
                 Ok(format!("wrote {}", path.display()))
             }
@@ -221,10 +228,16 @@ impl ToolSet {
         }
     }
 
-    /// Send SIGINT to the active shell job's process group.
+    /// Send `SIGTERM` to the active shell job's process group.
     ///
     /// Returns `true` when a signal was delivered to a live group; `false`
     /// when no shell is running or the group has already exited.
+    ///
+    /// `SIGTERM` rather than `SIGINT`: non-interactive shells start
+    /// asynchronous children with `SIGINT`/`SIGQUIT` ignored (POSIX), so a
+    /// background descendant that holds the output pipes would survive an
+    /// interrupt meant to stop it. `SIGTERM` is the standard job-control
+    /// termination signal and is not among the ignored pair.
     pub fn interrupt_active(&self) -> bool {
         let Some(pid) = *self.active_child.borrow() else {
             return false;
@@ -232,13 +245,16 @@ impl ToolSet {
         if pid == 0 || pid > i32::MAX as u32 {
             return false;
         }
-        // SAFETY: `pid` was captured from `Child::id()` after spawn and is
-        // cleared only after that same child is reaped on this thread, so the
-        // process group still exists (child alive or unreaped zombie) and the
-        // pid cannot have been recycled. A negative pid targets only our
-        // child's process group. ESRCH (group already gone) and EPERM are
-        // reported through the return value instead of causing UB.
-        let delivered = unsafe { libc::kill(-(pid as i32), libc::SIGINT) };
+        // SAFETY: `pid` comes from `Child::id()` after spawn and is cleared
+        // only by `run_shell_tracked` on this thread, after that child is
+        // reaped and its output pipes closed — so while the handle is set
+        // the pid still names our child's process group (child alive, or
+        // background members that inherited the pipes and the group), not a
+        // recycled id. A negative pid targets only that group. If every
+        // member already left, `kill` reports ESRCH; EPERM is likewise
+        // surfaced through the return value. Neither failure mode can cause
+        // undefined behavior.
+        let delivered = unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
         delivered == 0
     }
 
@@ -248,6 +264,9 @@ impl ToolSet {
     /// process group so [`ToolSet::interrupt_active`] can signal the whole
     /// job without touching the harness's own group; stdout/stderr are drained
     /// by reader threads so a chatty command cannot deadlock the wait loop.
+    /// The group handle stays registered until both output pipes reach EOF,
+    /// so background descendants that inherit those pipes remain reachable
+    /// by [`ToolSet::interrupt_active`] while their output drains.
     fn run_shell_tracked(
         &self,
         command: &str,
@@ -267,7 +286,6 @@ impl ToolSet {
             .spawn()
             .with_context(|| format!("failed to spawn shell for command: {command}"))?;
         let pid = child.id();
-        *self.active_child.borrow_mut() = Some(pid);
 
         let stdout_pipe = child.stdout.take().context("missing stdout pipe")?;
         let stderr_pipe = child.stderr.take().context("missing stderr pipe")?;
@@ -283,18 +301,39 @@ impl ToolSet {
             let _ = pipe.read_to_end(&mut buffer);
             buffer
         });
+        // Register the job group only after every fallible setup step above
+        // has passed, so no early return can leave a stale handle behind.
+        *self.active_child.borrow_mut() = Some(pid);
 
         let status = loop {
-            match child.try_wait().context("failed to poll shell child")? {
-                Some(status) => break status,
-                None => {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
                     if let Some(callback) = tick.as_mut() {
                         callback(AgentEvent::Tick);
                     }
                     thread::sleep(Duration::from_millis(50));
                 }
+                Err(error) => {
+                    // Roll back the group handle before propagating; the
+                    // reader threads finish on their own once the child dies.
+                    *self.active_child.borrow_mut() = None;
+                    return Err(error).context("failed to poll shell child");
+                }
             }
         };
+
+        // The direct shell has exited, but background descendants may still
+        // hold the output pipes open. Drain with ticks and the group handle
+        // still registered: clearing the handle first would strand the tool
+        // in an unclosable `join` with no way for Ctrl+C to reach whoever
+        // keeps the pipes open.
+        while !stdout_reader.is_finished() || !stderr_reader.is_finished() {
+            if let Some(callback) = tick.as_mut() {
+                callback(AgentEvent::Tick);
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
         *self.active_child.borrow_mut() = None;
 
         let exit_code = status

@@ -397,6 +397,7 @@ fn http_stream_survives_idle_reads_until_the_server_answers() {
             "delta": {"stop_reason": "end_turn"}
         }),
     ));
+    sse.push_str(&sse_event("message_stop", &json!({"type": "message_stop"})));
     let response = http_response("200 OK", "text/event-stream", sse.as_bytes());
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -427,4 +428,128 @@ fn http_stream_survives_idle_reads_until_the_server_answers() {
     assert_eq!(deltas, vec!["late"]);
     assert!(ticks > 0, "the stall must produce at least one tick");
     let _ = server.join();
+}
+
+#[test]
+fn http_stream_accumulates_tool_input_json_deltas() {
+    let mut sse = String::new();
+    sse.push_str(&sse_event(
+        "message_start",
+        &json!({"type": "message_start"}),
+    ));
+    sse.push_str(&sse_event(
+        "content_block_start",
+        &json!({
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": "write_file",
+                "input": {}
+            }
+        }),
+    ));
+    sse.push_str(&sse_event(
+        "content_block_delta",
+        &json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": "{\"path\":\"a.txt\",\"con"}
+        }),
+    ));
+    sse.push_str(&sse_event(
+        "content_block_delta",
+        &json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": "tent\":\"payload\"}"}
+        }),
+    ));
+    sse.push_str(&sse_event(
+        "content_block_stop",
+        &json!({"type": "content_block_stop", "index": 0}),
+    ));
+    sse.push_str(&sse_event(
+        "message_delta",
+        &json!({
+            "type": "message_delta",
+            "delta": {"stop_reason": "tool_use"}
+        }),
+    ));
+    sse.push_str(&sse_event("message_stop", &json!({"type": "message_stop"})));
+    let response = http_response("200 OK", "text/event-stream", sse.as_bytes());
+
+    let (base, server) = serve_once(response);
+    let mut api = HttpApi::new(&base, "k", "claude-test").expect("http api");
+    let cancelled = std::cell::Cell::new(false);
+    let mut callbacks = StreamCallbacks {
+        on_event: &mut |_| {},
+        cancelled: &cancelled,
+    };
+    let resp = api.stream(&echo_request(), &mut callbacks).expect("stream");
+
+    let tools = resp.tool_uses();
+    assert_eq!(tools.len(), 1, "one tool_use block should be reported");
+    assert_eq!(tools[0].id, "toolu_1");
+    assert_eq!(tools[0].name, "write_file");
+    assert_eq!(
+        tools[0].input,
+        json!({"path": "a.txt", "content": "payload"}),
+        "input_json_delta fragments must merge into the tool input"
+    );
+    let _ = server.join();
+}
+
+#[test]
+fn http_stream_rejects_truncated_stream_without_message_stop() {
+    let mut sse = String::new();
+    sse.push_str(&sse_text_delta("partial answer"));
+    // The server closes the connection before the terminal event, so the
+    // accumulated text must not be returned as a successful answer.
+    let response = http_response("200 OK", "text/event-stream", sse.as_bytes());
+
+    let (base, server) = serve_once(response);
+    let mut api = HttpApi::new(&base, "k", "claude-test").expect("http api");
+    let cancelled = std::cell::Cell::new(false);
+    let mut callbacks = StreamCallbacks {
+        on_event: &mut |_| {},
+        cancelled: &cancelled,
+    };
+    let err = api
+        .stream(&echo_request(), &mut callbacks)
+        .expect_err("a stream without message_stop must not count as success");
+    let text = format!("{err:#}");
+    assert!(
+        text.contains("message_stop"),
+        "error should name the missing terminal event: {text}"
+    );
+    let _ = server.join();
+}
+
+#[test]
+fn http_new_rejects_non_loopback_plaintext() {
+    let err = HttpApi::new("http://203.0.113.10:8080", "k", "claude-test")
+        .expect_err("non-loopback plaintext endpoint must be rejected");
+    let text = format!("{err:#}");
+    assert!(
+        text.contains("loopback"),
+        "guidance should name the loopback restriction: {text}"
+    );
+    assert!(
+        text.contains("mock"),
+        "guidance should mention the offline path: {text}"
+    );
+}
+
+#[test]
+fn http_new_accepts_loopback_endpoints() {
+    for base in [
+        "http://127.0.0.1:8080",
+        "http://localhost:8080",
+        "http://[::1]:8080",
+    ] {
+        HttpApi::new(base, "k", "claude-test")
+            .unwrap_or_else(|err| panic!("loopback endpoint {base} must be accepted: {err:#}"));
+    }
 }
