@@ -174,7 +174,7 @@ pub fn sys_pidfd_getfd(
     if !is_current {
         // Linux __pidfd_fget() uses ptrace_may_access(PTRACE_MODE_ATTACH_REALCREDS).
         // Until Starry has that, require at least kill-style credentials on the target.
-        check_kill_permission_identity(current, &proc_data.identity())?;
+        check_kill_permission_identity(current, &proc_data.identity(), None)?;
     }
     let fd_entry = if is_current {
         // Use the calling thread's live fd table, including any table installed
@@ -263,7 +263,7 @@ pub fn sys_pidfd_send_signal(
                 Some(pidfd_obj.signal_thread()?)
             };
             let kinfo = build_kinfo()?;
-            check_kill_permission_identity(current, &target_process)?;
+            check_kill_permission_identity(current, &target_process, kinfo.map(|s| s.signo()))?;
             if let Some(task) = task {
                 send_signal_to_task(&task, Some(target_process), kinfo)?;
             }
@@ -274,7 +274,7 @@ pub fn sys_pidfd_send_signal(
                 return Err(StarryError::NoSuchProcess);
             }
             let kinfo = build_kinfo()?;
-            check_kill_permission_identity(current, &target_process)?;
+            check_kill_permission_identity(current, &target_process, kinfo.map(|s| s.signo()))?;
             if let Some(proc_data) = proc_data {
                 send_signal_to_process_data(&proc_data, kinfo)?;
             }
@@ -282,7 +282,7 @@ pub fn sys_pidfd_send_signal(
         PidFdSignalScope::ProcessGroup => {
             let process = pidfd_obj.signal_process()?;
             let kinfo = build_kinfo()?;
-            check_kill_permission_identity(current, &target_process)?;
+            check_kill_permission_identity(current, &target_process, kinfo.map(|s| s.signo()))?;
             send_signal_to_process_group_ref(&process.group(), kinfo)?;
         }
     }
