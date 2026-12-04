@@ -54,7 +54,7 @@ pub use crate::sync::{
         RawSpinRwLockUnpinnedWriteGuard, RawSpinRwLockWriteGuard,
     },
     wait_queue::{
-        WaitQueue, WaitQueueRegistration, WaitQueueWakeOutcome, WaitQueueWakeToken,
+        WaitOrder, WaitQueue, WaitQueueRegistration, WaitQueueWakeOutcome, WaitQueueWakeToken,
         wait_until_registered,
     },
 };
@@ -62,5 +62,7 @@ pub use crate::sync::{
 pub mod irq;
 
 pub mod membarrier;
+
+pub mod rtos;
 
 pub(crate) mod wait_queue;

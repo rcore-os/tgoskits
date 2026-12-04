@@ -1,0 +1,8 @@
+args = ["-machine", "virt", "-cpu", "rv64", "-m", "512M", "-smp", "1", "-nographic", "-serial", "mon:stdio"]
+uefi = false
+to_bin = false
+fail_regex = ["(?i)\\bpanic(?:ked)?\\b"]
+timeout = 120
+
+[[shell_check_steps]]
+success_regex = ["ARCEOS_RTOS_DEMO_PASSED"]

@@ -1,0 +1,110 @@
+name: Stage 10 Verification (ArceOS RT + FreeRTOS + RV32 M-mode)
+
+on:
+  push:
+    branches:
+      - "feat/stage10-**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  host-tests-and-clippy:
+    name: Host Tests, Loom & Clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    container:
+      image: ghcr.io/rcore-os/tgoskits-container:latest
+      credentials:
+        username: anonymous
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Run ax-task host-test & loom concurrency verification
+        run: |
+          set -euo pipefail
+          cargo test -p ax-task --features host-test -- --nocapture
+
+      - name: Run ax-api host-test
+        run: |
+          set -euo pipefail
+          cargo test -p ax-api --features host-test -- --nocapture
+
+      - name: Run cargo xtask clippy on affected packages
+        run: |
+          set -euo pipefail
+          cargo xtask clippy --package ax-task
+          cargo xtask clippy --package ax-api
+          cargo xtask clippy --package ax-std
+          cargo xtask clippy --package arceos-rtos-demo
+
+  arceos-qemu-rtos-demo:
+    name: ArceOS QEMU RTOS Demo (${{ matrix.arch }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, riscv64]
+    container:
+      image: ghcr.io/rcore-os/tgoskits-container:latest
+      credentials:
+        username: anonymous
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Build and run arceos-rtos-demo on QEMU ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          cargo xtask arceos qemu -p arceos-rtos-demo \
+            --arch "${{ matrix.arch }}" \
+            --qemu-config "apps/arceos/rtos-demo/qemu-${{ matrix.arch }}.toml"
+
+  rv32-mmode-qemu-and-esp32p4:
+    name: RV32 M-mode QEMU & ESP32-P4 Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    container:
+      image: ghcr.io/rcore-os/tgoskits-container:latest
+      credentials:
+        username: anonymous
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Install qemu-system-riscv32 and riscv32imac target
+        run: |
+          set -euo pipefail
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends qemu-system-misc
+          rustup target add riscv32imac-unknown-none-elf
+          qemu-system-riscv32 --version
+
+      - name: Build and run RV32 M-mode RTOS on qemu-system-riscv32
+        run: |
+          set -euo pipefail
+          cargo clippy --manifest-path os/arceos/rv32-mmode-rtos/Cargo.toml --target riscv32imac-unknown-none-elf -- -D warnings
+          cargo build --manifest-path os/arceos/rv32-mmode-rtos/Cargo.toml --release
+          llvm-size os/arceos/rv32-mmode-rtos/target/riscv32imac-unknown-none-elf/release/rv32-mmode-rtos || true
+          timeout 30 qemu-system-riscv32 \
+            -machine virt \
+            -bios none \
+            -nographic \
+            -kernel os/arceos/rv32-mmode-rtos/target/riscv32imac-unknown-none-elf/release/rv32-mmode-rtos \
+            | tee rv32-qemu.log
+          grep -q "RV32_MMODE_RTOS_PASSED" rv32-qemu.log
+
+      - name: Build and verify ESP32-P4 (HP L2MEM 768KB, no-MMU) ELF image
+        run: |
+          set -euo pipefail
+          cargo clippy --manifest-path os/arceos/rv32-mmode-rtos/Cargo.toml --target riscv32imac-unknown-none-elf --no-default-features --features esp32p4 -- -D warnings
+          cargo build --manifest-path os/arceos/rv32-mmode-rtos/Cargo.toml --release --no-default-features --features esp32p4
+          llvm-size os/arceos/rv32-mmode-rtos/target/riscv32imac-unknown-none-elf/release/rv32-mmode-rtos || true
+          llvm-readelf -l os/arceos/rv32-mmode-rtos/target/riscv32imac-unknown-none-elf/release/rv32-mmode-rtos | head -n 40 || true

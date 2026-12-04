@@ -40,7 +40,14 @@ cfg_task! {
     /// A mask to specify the CPU affinity.
     pub type AxCpuMask = ax_cpumask::CpuMask<{ ax_runtime::CPU_CAPACITY }>;
 
-    pub use {ax_runtime::task::sync::MutexBackend};
+    pub use {
+        ax_runtime::task::sched::{
+            DeadlineFlags as AxDeadlineFlags, DeadlinePolicy as AxDeadlinePolicy,
+            FairMode as AxFairMode, Nice as AxNice, RtPriority as AxRtPriority,
+            SchedulePolicy as AxSchedulePolicy,
+        },
+        ax_runtime::task::sync::{MutexBackend, WaitOrder as AxWaitOrder},
+    };
 
     /// A handle to a wait queue.
     ///
@@ -49,9 +56,14 @@ cfg_task! {
     pub struct AxWaitQueueHandle(ax_runtime::task::sync::WaitQueue);
 
     impl AxWaitQueueHandle {
-        /// Creates a new empty wait queue.
+        /// Creates a new empty FIFO wait queue.
         pub const fn new() -> Self {
             Self(ax_runtime::task::sync::WaitQueue::new())
+        }
+
+        /// Creates a new empty priority-ordered wait queue.
+        pub const fn new_priority() -> Self {
+            Self(ax_runtime::task::sync::WaitQueue::new_priority())
         }
     }
 
@@ -77,6 +89,66 @@ cfg_task! {
             id: inner.id().as_u64(),
             inner,
         }
+    }
+
+    pub fn ax_spawn_with_policy<F>(
+        f: F,
+        name: alloc::string::String,
+        stack_size: usize,
+        policy: AxSchedulePolicy,
+        cpumask: Option<AxCpuMask>,
+    ) -> crate::ApiResult<AxTaskHandle>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        let mut builder = ax_runtime::thread::builder(name)
+            .stack_size(stack_size)
+            .policy(policy);
+        if let Some(mask) = cpumask {
+            let topology_len = task_result(
+                ax_runtime::task::sched::cpu_topology_len(),
+                "read task CPU topology",
+            )?;
+            let affinity = cpu_set_from_mask(mask, topology_len)?;
+            builder = builder.affinity(affinity);
+        }
+        let inner = task_result(builder.spawn(f), "spawn task with policy")?;
+        Ok(AxTaskHandle {
+            id: inner.id().as_u64(),
+            inner,
+        })
+    }
+
+    pub fn ax_set_current_policy(policy: AxSchedulePolicy) -> crate::ApiResult {
+        let thread = task_result(
+            ax_runtime::task::thread::current::current_thread_handle(),
+            "read current task handle",
+        )?;
+        task_result(thread.set_policy(policy), "set current task policy")
+    }
+
+    pub fn ax_current_policy() -> crate::ApiResult<AxSchedulePolicy> {
+        let thread = task_result(
+            ax_runtime::task::thread::current::current_thread_handle(),
+            "read current task handle",
+        )?;
+        Ok(thread.base_policy())
+    }
+
+    pub fn ax_current_effective_policy() -> crate::ApiResult<AxSchedulePolicy> {
+        let thread = task_result(
+            ax_runtime::task::thread::current::current_thread_handle(),
+            "read current task handle",
+        )?;
+        Ok(thread.effective_policy())
+    }
+
+    pub fn ax_set_task_policy(task: &AxTaskHandle, policy: AxSchedulePolicy) -> crate::ApiResult {
+        task_result(task.inner.set_policy(policy), "set task policy")
+    }
+
+    pub fn ax_task_effective_policy(task: &AxTaskHandle) -> crate::ApiResult<AxSchedulePolicy> {
+        Ok(task.inner.effective_policy())
     }
 
     #[track_caller]

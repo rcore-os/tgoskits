@@ -5,7 +5,14 @@ extern crate alloc;
 use alloc::{string::String, sync::Arc};
 use core::{cell::UnsafeCell, num::NonZeroU64};
 
-use ax_api::task::{self as api, AxTaskHandle};
+use ax_api::task::{
+    self as api, AxCpuMask, AxSchedulePolicy, AxTaskHandle,
+};
+pub use ax_api::task::{
+    AxCpuMask as CpuMask, AxDeadlineFlags as DeadlineFlags, AxDeadlinePolicy as DeadlinePolicy,
+    AxFairMode as FairMode, AxNice as Nice, AxRtPriority as RtPriority,
+    AxSchedulePolicy as SchedulePolicy,
+};
 
 use crate::{StdError, StdResult};
 
@@ -49,6 +56,10 @@ pub struct Builder {
     name: Option<String>,
     // The size of the stack for the spawned thread in bytes
     stack_size: Option<usize>,
+    // Optional explicit scheduling policy (Fair, FIFO, RoundRobin, or Deadline)
+    policy: Option<AxSchedulePolicy>,
+    // Optional initial CPU affinity mask
+    affinity: Option<AxCpuMask>,
 }
 
 impl Builder {
@@ -58,6 +69,8 @@ impl Builder {
         Builder {
             name: None,
             stack_size: None,
+            policy: None,
+            affinity: None,
         }
     }
 
@@ -70,6 +83,18 @@ impl Builder {
     /// Sets the size of the stack (in bytes) for the new thread.
     pub fn stack_size(mut self, size: usize) -> Builder {
         self.stack_size = Some(size);
+        self
+    }
+
+    /// Sets the initial scheduling policy (Fair, FIFO, RoundRobin, or Deadline).
+    pub fn policy(mut self, policy: AxSchedulePolicy) -> Builder {
+        self.policy = Some(policy);
+        self
+    }
+
+    /// Restricts initial and subsequent CPU placement for the new thread.
+    pub fn affinity(mut self, affinity: AxCpuMask) -> Builder {
+        self.affinity = Some(affinity);
         self
     }
 
@@ -113,7 +138,16 @@ impl Builder {
             drop(their_packet);
         };
 
-        let task = api::ax_spawn(main, name, stack_size);
+        let task = match (self.policy, self.affinity) {
+            (None, None) => api::ax_spawn(main, name, stack_size),
+            (policy, affinity) => api::ax_spawn_with_policy(
+                main,
+                name,
+                stack_size,
+                policy.unwrap_or_default(),
+                affinity,
+            )?,
+        };
         Ok(JoinHandle {
             thread: Thread::from_id(task.id()),
             native: task,
@@ -132,6 +166,22 @@ impl Default for Builder {
 pub fn current() -> Thread {
     let id = api::ax_current_task_id();
     Thread::from_id(id)
+}
+
+/// Updates the scheduling policy of the calling thread.
+pub fn set_current_policy(policy: AxSchedulePolicy) -> StdResult<()> {
+    api::ax_set_current_policy(policy)?;
+    Ok(())
+}
+
+/// Returns the base scheduling policy of the calling thread.
+pub fn current_policy() -> StdResult<AxSchedulePolicy> {
+    Ok(api::ax_current_policy()?)
+}
+
+/// Returns the effective scheduling policy of the calling thread (including PI boost).
+pub fn current_effective_policy() -> StdResult<AxSchedulePolicy> {
+    Ok(api::ax_current_effective_policy()?)
 }
 
 /// Spawns a new thread, returning a [`JoinHandle`] for it.
@@ -175,6 +225,17 @@ impl<T> JoinHandle<T> {
     /// Extracts a handle to the underlying thread.
     pub fn thread(&self) -> &Thread {
         &self.thread
+    }
+
+    /// Updates the scheduling policy of this thread.
+    pub fn set_policy(&self, policy: AxSchedulePolicy) -> StdResult<()> {
+        api::ax_set_task_policy(&self.native, policy)?;
+        Ok(())
+    }
+
+    /// Returns the effective scheduling policy of this thread (including PI boost).
+    pub fn effective_policy(&self) -> StdResult<AxSchedulePolicy> {
+        Ok(api::ax_task_effective_policy(&self.native)?)
     }
 
     /// Waits for the associated thread to finish.

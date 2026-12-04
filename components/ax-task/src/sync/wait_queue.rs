@@ -38,7 +38,18 @@ pub fn sleep_until(deadline: MonotonicDeadline) {
     }
 }
 
-/// A FIFO of scheduler threads that may sleep in ordinary task context.
+/// Ordering policy used when selecting the next blocked waiter to wake.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum WaitOrder {
+    /// Wake waiters strictly in first-in, first-out arrival order.
+    #[default]
+    Fifo,
+    /// Wake the waiter with the highest effective scheduling urgency first,
+    /// breaking ties in FIFO arrival order.
+    Priority,
+}
+
+/// A wait queue of scheduler threads that may sleep in ordinary task context.
 ///
 /// This object intentionally has no hard-IRQ notification API. IRQ producers
 /// should wake one fixed service thread through [`crate::sync::irq::IrqWaitCell`], then let
@@ -46,6 +57,7 @@ pub fn sleep_until(deadline: MonotonicDeadline) {
 #[derive(Debug)]
 pub struct WaitQueue {
     waiters: PreemptTicketLock<VecDeque<Waiter>>,
+    order: WaitOrder,
     notification_generation: AtomicU64,
     active_wait_attempts: AtomicUsize,
 }
@@ -130,13 +142,32 @@ impl WaitQueueWakeToken {
 }
 
 impl WaitQueue {
-    /// Creates an empty wait queue suitable for static initialization.
+    /// Creates an empty FIFO wait queue suitable for static initialization.
     pub const fn new() -> Self {
+        Self::with_order(WaitOrder::Fifo)
+    }
+
+    /// Creates an empty priority-ordered wait queue suitable for static initialization.
+    ///
+    /// Waiters with higher effective scheduling urgency (`Deadline` > `FIFO`/`RR`
+    /// 99..=1 > `Fair`) are selected first; equal-urgency waiters wake in FIFO order.
+    pub const fn new_priority() -> Self {
+        Self::with_order(WaitOrder::Priority)
+    }
+
+    /// Creates an empty wait queue with the specified wakeup ordering policy.
+    pub const fn with_order(order: WaitOrder) -> Self {
         Self {
             waiters: PreemptTicketLock::new(VecDeque::new()),
+            order,
             notification_generation: AtomicU64::new(0),
             active_wait_attempts: AtomicUsize::new(0),
         }
+    }
+
+    /// Returns the wakeup ordering policy of this queue.
+    pub const fn order(&self) -> WaitOrder {
+        self.order
     }
 
     /// Blocks the current thread until one task-context notification selects it.
@@ -283,7 +314,7 @@ impl WaitQueue {
                 })
                 .unwrap_or_else(|_| panic!("wait-queue notification generation exhausted"));
             let notification_generation = previous_generation + 1;
-            let selected = select_waiter(&mut waiters, notification_generation);
+            let selected = select_waiter(&mut waiters, self.order, notification_generation);
             (notification_generation, selected)
         };
         loop {
@@ -327,7 +358,7 @@ impl WaitQueue {
                     }
                 }
             }
-            selected = select_waiter(&mut waiters, notification_generation);
+            selected = select_waiter(&mut waiters, self.order, notification_generation);
         }
     }
 
@@ -575,6 +606,15 @@ impl Waiter {
         }
     }
 
+    fn is_eligible(&self, notification_generation: u64) -> bool {
+        self.last_attempted_by != notification_generation
+            && self.wake.claim.state() == WaitWakeClaimState::Queued
+    }
+
+    fn urgency(&self) -> crate::thread::SchedulingUrgency {
+        self.wake.wake.waiter_urgency()
+    }
+
     fn select(&mut self, notification_generation: u64) -> Option<Arc<WaiterWake>> {
         if self.last_attempted_by == notification_generation {
             return None;
@@ -646,11 +686,32 @@ enum WaiterSelection {
 
 fn select_waiter(
     waiters: &mut VecDeque<Waiter>,
+    order: WaitOrder,
     notification_generation: u64,
 ) -> Option<Arc<WaiterWake>> {
-    waiters
-        .iter_mut()
-        .find_map(|waiter| waiter.select(notification_generation))
+    match order {
+        WaitOrder::Fifo => waiters
+            .iter_mut()
+            .find_map(|waiter| waiter.select(notification_generation)),
+        WaitOrder::Priority => loop {
+            let mut best: Option<(usize, crate::thread::SchedulingUrgency)> = None;
+            for (index, waiter) in waiters.iter().enumerate() {
+                if !waiter.is_eligible(notification_generation) {
+                    continue;
+                }
+                let urgency = waiter.urgency();
+                if best.is_none_or(|(_, best_urgency)| urgency < best_urgency) {
+                    best = Some((index, urgency));
+                }
+            }
+            let Some((best_index, _)) = best else {
+                return None;
+            };
+            if let Some(selected) = waiters[best_index].select(notification_generation) {
+                return Some(selected);
+            }
+        },
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
