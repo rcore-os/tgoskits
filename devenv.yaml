@@ -1,0 +1,4 @@
+require_version: ">=2.4"
+inputs:
+  nixpkgs:
+    url: github:NixOS/nixpkgs/nixos-unstable
