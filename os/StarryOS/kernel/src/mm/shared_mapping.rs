@@ -117,6 +117,40 @@ impl SharedMapping {
         })
     }
 
+    /// Maps an already resolved device range with a persistent permission ceiling.
+    #[cfg(feature = "ivshmem")]
+    pub(crate) fn restricted_device(
+        range: PhysAddrRange,
+        owner: BackingOwner,
+        writable: bool,
+        uncached: bool,
+    ) -> Self {
+        Self::new(move |placement| {
+            if range.is_empty() {
+                return Err(StarryError::InvalidInput);
+            }
+            let length = device_map_len(placement.length, range.size(), placement.page_size)?;
+            let backend = if writable {
+                MappingOperation::new_linear_anchored_device_read_write(
+                    placement.start, range.start, true, owner,
+                )
+            } else {
+                MappingOperation::new_linear_anchored_device_read_only(
+                    placement.start, range.start, true, owner,
+                )
+            };
+            Ok(SharedMappingParts {
+                length,
+                flags: if uncached {
+                    MappingFlags::UNCACHED
+                } else {
+                    MappingFlags::empty()
+                },
+                backend,
+            })
+        })
+    }
+
     /// Exposes only complete initialized pages of a GEM allocation.
     #[cfg(feature = "rknpu")]
     pub(crate) fn complete_pages(range: PhysAddrRange, owner: Option<BackingOwner>) -> Self {

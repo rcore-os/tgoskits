@@ -1,0 +1,6 @@
+sample:
+  name: TGOS IVSHMEM roundtrip benchmark echo
+tests:
+  sample.tgos_ivshmem.roundtrip_benchmark:
+    tags: ivshmem
+    platform_allow: orangepi_5_plus_rk3588

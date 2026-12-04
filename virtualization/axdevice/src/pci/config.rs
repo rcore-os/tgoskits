@@ -3,9 +3,10 @@
 use alloc::vec::Vec;
 
 use super::{
-    PciBdf, PciCapabilityEffectRegion, PciCapabilityId, PciCapabilityLayout, PciCapabilitySnapshot,
-    PciEndpointIdentity, PciResult, ResolvedPciIntx,
+    PciBdf, PciCapabilityId, PciCapabilityLayout, PciCapabilitySnapshot, PciEndpointIdentity,
+    PciResult, ResolvedPciIntx,
     bar::{BarState, ResolvedBarPlan},
+    capability::PciCapabilityEffectMatch,
     config_layout::{
         COMMAND_BUS_MASTER_ENABLE, COMMAND_INTERRUPT_DISABLE, COMMAND_MEMORY_SPACE_ENABLE,
         CONFIG_BAR_END, CONFIG_BAR_MEMORY_ADDRESS_MASK, CONFIG_BAR_REGISTER_SIZE, CONFIG_BAR_START,
@@ -17,7 +18,7 @@ use super::{
         CONFIG_SUBSYSTEM_VENDOR_ID_OFFSET, CONFIG_VENDOR_ID_OFFSET, STATUS_CAPABILITIES_LIST,
     },
     function::PciConfigByte,
-    runtime::{PciCommandRevision, PciCommandState},
+    runtime::{PciBarRevision, PciCommandRevision, PciCommandState},
 };
 
 #[derive(Clone)]
@@ -69,8 +70,9 @@ impl PowerOnConfig {
         }
         for bar in bars {
             let offset = bar.index.config_offset();
+            let attributes = if bar.prefetchable { 0x8 } else { 0 };
             bytes[offset..offset + 4].copy_from_slice(
-                &(bar.address as u32 & CONFIG_BAR_MEMORY_ADDRESS_MASK).to_le_bytes(),
+                &((bar.address as u32 & CONFIG_BAR_MEMORY_ADDRESS_MASK) | attributes).to_le_bytes(),
             );
         }
         if let Some(first) = capabilities.first() {
@@ -103,6 +105,7 @@ pub(crate) struct FunctionState {
     config: [u8; CONFIG_SPACE_SIZE],
     bars: Vec<BarState>,
     command_revision: PciCommandRevision,
+    bar_revision: PciBarRevision,
 }
 
 pub(crate) enum BarWriteAction {
@@ -124,6 +127,7 @@ impl FunctionState {
             power_on,
             bars: bars.iter().copied().map(BarState::new).collect(),
             command_revision: PciCommandRevision::initial(),
+            bar_revision: PciBarRevision::initial(),
         }
     }
 
@@ -182,6 +186,11 @@ impl FunctionState {
         Ok(())
     }
 
+    pub(crate) fn next_bar_revision(&mut self) -> PciResult<PciBarRevision> {
+        self.bar_revision = self.bar_revision.next()?;
+        Ok(self.bar_revision)
+    }
+
     pub(crate) fn bars(&self) -> &[BarState] {
         &self.bars
     }
@@ -203,8 +212,7 @@ impl FunctionState {
     ) -> PciResult<
         Option<(
             PciCapabilityId,
-            PciCapabilityEffectRegion,
-            u8,
+            PciCapabilityEffectMatch,
             PciCapabilitySnapshot,
         )>,
     > {
@@ -212,17 +220,9 @@ impl FunctionState {
             let Some(effect) = capability.effect_for_access(offset, size, write, width)? else {
                 continue;
             };
-            let relative = offset
-                .checked_sub(usize::from(capability.offset().value()))
-                .ok_or(super::PciError::InvalidConfigAccess {
-                    offset: offset as u16,
-                    width,
-                    detail: "capability effect offset underflows",
-                })?;
             return Ok(Some((
                 capability.id(),
                 effect,
-                relative as u8,
                 capability.snapshot(&self.config),
             )));
         }
@@ -325,6 +325,8 @@ mod tests {
         let plan = ResolvedBarPlan {
             index: bar.index(),
             size: bar.size(),
+            prefetchable: false,
+            policy: super::super::PciBarDecodePolicy::RelocatableWithinHostAperture,
             address: 0x2000_0000,
         };
         let power_on = PowerOnConfig::build(identity, &[plan], &[], &[], None).unwrap();

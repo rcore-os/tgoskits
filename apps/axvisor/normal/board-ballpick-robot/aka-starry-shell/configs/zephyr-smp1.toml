@@ -21,8 +21,12 @@ passthrough = [{ path = "/serial@feb90000" }]
 disabled = []
 
 [[devices.virtual]]
-id = "robot-ivc"
-model = "ivc-channel"
+id = "robot-ivshmem"
+model = "ivshmem-pci"
+group_id = 9
+peer_id = 1
+max_peers = 3
+output_size = 0x18000
 
 # Match the unified AKA shell's compiled PL011 virtual console.
 [[devices.virtual]]

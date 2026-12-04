@@ -932,14 +932,6 @@ impl AddrSpace {
             .map_err(Into::into)
     }
 
-    /// Returns the size of the resident leaf containing `vaddr`.
-    ///
-    /// Absence means the VMA is lazy or has been reclaimed; callers must use
-    /// the immutable VMA snapshot to distinguish that from an invalid VA.
-    pub(crate) fn resident_span(&self, vaddr: VirtAddr) -> Option<usize> {
-        self.pt.query(vaddr).ok().map(|(_, _, size)| size)
-    }
-
     /// Returns resident bytes from an address to its owning leaf's end,
     /// including permissionless leaves. This is a residency snapshot, not an
     /// access capability; callers must validate VMA coverage separately.
@@ -2567,13 +2559,11 @@ impl AddrSpace {
             return None;
         }
         let mut fragment = None;
-        self.vma_root.for_each_overlapping_entry(
-            VirtAddrRange::new(cursor, end),
-            |entry| {
+        self.vma_root
+            .for_each_overlapping_entry(VirtAddrRange::new(cursor, end), |entry| {
                 fragment = entry.advice_fragment(cursor, end);
                 false
-            },
-        );
+            });
         fragment
     }
 
@@ -2624,10 +2614,7 @@ impl AddrSpace {
     }
 
     /// Collects only shared-file records intersecting a mutation range.
-    pub(crate) fn shared_file_vmas_in(
-        &self,
-        range: VirtAddrRange,
-    ) -> Vec<SharedFileVmaRecord> {
+    pub(crate) fn shared_file_vmas_in(&self, range: VirtAddrRange) -> Vec<SharedFileVmaRecord> {
         let mut records = Vec::new();
         self.vma_root.for_each_overlapping_entry(range, |entry| {
             if let Some(record) = entry.shared_file_record() {
@@ -5901,6 +5888,9 @@ impl AddrSpace {
         });
         if denied {
             return Err(StarryError::PermissionDenied);
+        }
+        for (_, operation) in self.mapping_operation_fragments(range, true)? {
+            operation.check_mprotect_flags(flags)?;
         }
 
         let vma_preimage = self.vma_root.clone();

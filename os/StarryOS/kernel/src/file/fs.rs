@@ -309,14 +309,31 @@ impl File {
 }
 
 impl File {
-    fn is_blocking(&self) -> bool {
+    fn node_flags(&self) -> NodeFlags {
         self.device
             .as_ref()
             .map_or_else(
                 || self.inner.location().flags(),
                 |device| device.driver.flags(),
             )
-            .contains(NodeFlags::BLOCKING)
+    }
+
+    fn is_blocking(&self) -> bool {
+        self.node_flags().contains(NodeFlags::BLOCKING)
+    }
+
+    fn stage_packet_record(src: &mut IoSrc<'_>) -> StarryResult<Vec<u8>> {
+        let len = src.remaining();
+        if len > ax_fs_ng::file::MAX_PACKET_RECORD {
+            return Err(StarryError::InvalidInput);
+        }
+        let mut record = Vec::new();
+        record
+            .try_reserve_exact(len)
+            .map_err(|_| StarryError::NoMemory)?;
+        record.resize(len, 0);
+        src.read_exact(&mut record)?;
+        Ok(record)
     }
 }
 
@@ -352,6 +369,12 @@ impl FileLike for File {
 
     fn write(&self, src: &mut IoSrc) -> StarryResult<usize> {
         let inner = self.inner();
+        let packet_record = if !self.is_blocking() && self.node_flags().contains(NodeFlags::PACKET) {
+            inner.access(FileFlags::WRITE)?;
+            Some(Self::stage_packet_record(src)?)
+        } else {
+            None
+        };
         let result: StarryResult<usize> = if likely(self.is_blocking()) {
             Ok(inner.write(src)?)
         } else {
@@ -359,7 +382,11 @@ impl FileLike for File {
             block_on_user(
                 &task,
                 poll_io(self, IoEvents::OUT, self.nonblocking(), || {
-                    Ok(inner.write(&mut *src)?)
+                    if let Some(record) = &packet_record {
+                        Ok(inner.write(record.as_slice())?)
+                    } else {
+                        Ok(inner.write(&mut *src)?)
+                    }
                 }),
             )
             .into_result()?

@@ -16,7 +16,6 @@
 | 通用与 LoongArch 源 | 固定容量、区分源身份的队列 | `publish_queued` 后 kick |
 | 设备后台完成 | 设备持久完成记录与 work flag | `DeviceWorkPort::notify` |
 | 生命周期 owner | mailbox command 与准入请求 | `VcpuPort::send` |
-| IVC | 运行代次绑定的目标 IRQ endpoint | 通道表锁外通知 |
 
 队列和注册都在准备阶段建立容量，hard IRQ 不动态增长。关闭准入后，旧端口返回 `SignalError::Closed`；不同运行或激活的确认不能作用于新 owner。
 
@@ -87,4 +86,4 @@ hard IRQ 路径在 canonical pending 发布后调用 `RunSignals::kick_from_irq`
 
 ### 4.2 真实运行
 
-通过项目 Axvisor SMP 入口运行 CPU_ON / pause / stop 竞争以及 timer、块设备和 IVC 用例。AArch64 保留 GICv2/v3 ACK、priority drop 和 physical LR 身份；x86 分别验证 VMX/SVM 的物理 IRQ 服务点和 EOI；RISC-V 验证 PLIC claim/complete 与 owner VSEIP；LoongArch 验证物理源、路由和 ACK/EOI。没有执行的目标列为未验证。
+通过项目 Axvisor SMP 入口运行 CPU_ON / pause / stop 竞争以及 timer 和块设备用例。AArch64 保留 GICv2/v3 ACK、priority drop 和 physical LR 身份；x86 分别验证 VMX/SVM 的物理 IRQ 服务点和 EOI；RISC-V 验证 PLIC claim/complete 与 owner VSEIP；LoongArch 验证物理源、路由和 ACK/EOI。没有执行的目标列为未验证。
