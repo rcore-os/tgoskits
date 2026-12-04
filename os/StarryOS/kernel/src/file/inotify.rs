@@ -7,7 +7,7 @@ use alloc::{
 };
 use core::{
     mem::size_of,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
 use ax_lazyinit::LazyLock;
@@ -16,14 +16,14 @@ use axpoll_set::PollSet;
 use linux_raw_sys::{
     general::{
         IN_ALL_EVENTS, IN_CLOSE_WRITE, IN_CREATE, IN_DELETE, IN_DELETE_SELF, IN_IGNORED, IN_ISDIR,
-        IN_MODIFY,
+        IN_MASK_ADD, IN_MASK_CREATE, IN_MODIFY, IN_MOVED_FROM, IN_MOVED_TO,
     },
     ioctl::FIONREAD,
 };
 
 use crate::{
     StarryError, StarryResult,
-    file::{FileLike, IoDst, IoSrc},
+    file::{FileLike, InodeKey, IoDst, IoSrc},
     mm::VmMutPtr,
     sync::Mutex,
     task::{
@@ -37,6 +37,7 @@ const MAX_QUEUED_EVENTS: usize = 1024;
 
 #[derive(Clone)]
 struct Watch {
+    inode: InodeKey,
     path: String,
     mask: u32,
 }
@@ -71,24 +72,33 @@ impl Inotify {
         inotify
     }
 
-    pub fn add_watch(&self, path: String, mask: u32) -> StarryResult<i32> {
-        if mask == 0 {
+    pub fn add_watch(&self, inode: InodeKey, path: String, mask: u32) -> StarryResult<i32> {
+        let update_flags = mask & (IN_MASK_ADD | IN_MASK_CREATE);
+        if mask == 0 || update_flags == (IN_MASK_ADD | IN_MASK_CREATE) {
             return Err(StarryError::InvalidInput);
         }
+        let mask = mask & !(IN_MASK_ADD | IN_MASK_CREATE);
 
         let mut state = self.state.lock();
         if let Some((wd, watch)) = state
             .watches
             .iter_mut()
-            .find(|(_, watch)| watch.path == path)
+            .find(|(_, watch)| watch.inode == inode)
         {
-            watch.mask = mask;
+            if update_flags == IN_MASK_CREATE {
+                return Err(StarryError::AlreadyExists);
+            }
+            if update_flags == IN_MASK_ADD {
+                watch.mask |= mask;
+            } else {
+                watch.mask = mask;
+            }
             return Ok(*wd);
         }
 
         let wd = state.next_wd;
         state.next_wd = state.next_wd.checked_add(1).ok_or(StarryError::NoMemory)?;
-        state.watches.insert(wd, Watch { path, mask });
+        state.watches.insert(wd, Watch { inode, path, mask });
         Ok(wd)
     }
 
@@ -97,10 +107,9 @@ impl Inotify {
         if state.watches.remove(&wd).is_none() {
             return Err(StarryError::InvalidInput);
         }
-        Self::push_event(&mut state.queue, wd, IN_IGNORED, None);
+        Self::push_event(&mut state.queue, wd, IN_IGNORED, 0, None);
         drop(state);
-        // Inotify event is queued before waking readers.
-        unsafe { self.poll_rx.wake(IoEvents::IN) };
+        self.wake_readers();
         Ok(())
     }
 
@@ -132,11 +141,10 @@ impl Inotify {
             return;
         }
         for (wd, mask, name) in events {
-            Self::push_event(&mut state.queue, wd, mask, name.as_deref());
+            Self::push_event(&mut state.queue, wd, mask, 0, name.as_deref());
         }
         drop(state);
-        // Inotify events are queued before waking readers.
-        unsafe { self.poll_rx.wake(IoEvents::IN) };
+        self.wake_readers();
     }
 
     fn notify_delete(&self, path: &str, is_dir: bool) {
@@ -161,15 +169,49 @@ impl Inotify {
             return;
         }
         for (wd, mask, name) in events {
-            Self::push_event(&mut state.queue, wd, mask, name.as_deref());
+            Self::push_event(&mut state.queue, wd, mask, 0, name.as_deref());
         }
         state.watches.retain(|_, watch| watch.path != path);
         drop(state);
-        // Delete events are queued before waking readers.
+        self.wake_readers();
+    }
+
+    fn notify_move(
+        &self,
+        from: (InodeKey, &str),
+        to: (InodeKey, &str),
+        dir_mask: u32,
+        cookie: u32,
+    ) {
+        let mut state = self.state.lock();
+        let InotifyState { watches, queue, .. } = &mut *state;
+        let mut queued = false;
+        for ((parent, name), mask) in [(from, IN_MOVED_FROM), (to, IN_MOVED_TO)] {
+            for (&wd, watch) in watches.iter() {
+                if watch.inode == parent && watch.mask & mask != 0 {
+                    Self::push_event(queue, wd, mask | dir_mask, cookie, Some(name));
+                    queued = true;
+                }
+            }
+        }
+        drop(state);
+        if queued {
+            self.wake_readers();
+        }
+    }
+
+    fn wake_readers(&self) {
+        // Queues are published under the instance lock before waking readers.
         unsafe { self.poll_rx.wake(IoEvents::IN) };
     }
 
-    fn push_event(queue: &mut VecDeque<Vec<u8>>, wd: i32, mask: u32, name: Option<&str>) {
+    fn push_event(
+        queue: &mut VecDeque<Vec<u8>>,
+        wd: i32,
+        mask: u32,
+        cookie: u32,
+        name: Option<&str>,
+    ) {
         if queue.len() >= MAX_QUEUED_EVENTS {
             queue.pop_front();
         }
@@ -182,7 +224,7 @@ impl Inotify {
         let mut event = Vec::with_capacity(INOTIFY_EVENT_SIZE + name_len);
         event.extend_from_slice(&wd.to_ne_bytes());
         event.extend_from_slice(&mask.to_ne_bytes());
-        event.extend_from_slice(&0u32.to_ne_bytes());
+        event.extend_from_slice(&cookie.to_ne_bytes());
         event.extend_from_slice(&(name_len as u32).to_ne_bytes());
         if let Some(name) = name {
             event.extend_from_slice(name);
@@ -331,12 +373,31 @@ fn notify_instances(path: &str, notify: impl Fn(&Inotify, &str)) {
         return;
     }
 
-    let instances = {
-        let mut registry = INOTIFY_INSTANCES.lock();
-        snapshot_live_instances(&mut registry)
-    };
-    for inotify in instances {
+    for inotify in live_instances() {
         notify(&inotify, path);
+    }
+}
+
+fn live_instances() -> Vec<Arc<Inotify>> {
+    snapshot_live_instances(&mut INOTIFY_INSTANCES.lock())
+}
+
+pub(crate) fn notify_move(from: (InodeKey, &str), to: (InodeKey, &str), is_dir: bool) {
+    let instances = live_instances();
+    if instances.is_empty() {
+        return;
+    }
+    // The counter only provides correlation IDs. Queue publication uses the instance lock.
+    static NEXT_COOKIE: AtomicU32 = AtomicU32::new(1);
+    let cookie = loop {
+        let cookie = NEXT_COOKIE.fetch_add(1, Ordering::Relaxed);
+        if cookie != 0 {
+            break cookie;
+        }
+    };
+    let dir_mask = if is_dir { IN_ISDIR } else { 0 };
+    for instance in instances {
+        instance.notify_move(from, to, dir_mask, cookie);
     }
 }
 

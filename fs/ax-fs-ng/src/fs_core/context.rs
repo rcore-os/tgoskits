@@ -13,7 +13,7 @@ use ax_lazyinit::OnceLock;
 use axfs_ng_vfs::MountNamespace;
 use axfs_ng_vfs::{
     AccessPolicy, CreateAttr, CreateSpec, DirectoryCursor, DirectoryReadState, Location, Metadata,
-    NodePermission, NodeType, PinnedLocation, RenameOptions, VfsError, VfsResult,
+    NodePermission, NodeType, PinnedLocation, RenameOptions, RenameOutcome, VfsError, VfsResult,
     path::{Component, Components, Path, PathBuf},
 };
 
@@ -1039,6 +1039,27 @@ impl FsContext {
         searches: (&[Location], &[Location]),
         policy: &dyn AccessPolicy,
     ) -> VfsResult<()> {
+        self.rename_locations_with_outcome(
+            source,
+            destination,
+            options,
+            boundaries,
+            searches,
+            policy,
+        )
+        .map(|_| ())
+    }
+
+    /// Perform the checked rename and report whether and which entries moved.
+    pub fn rename_locations_with_outcome(
+        &self,
+        source: (&Location, &str),
+        destination: (&Location, &str),
+        options: RenameOptions,
+        boundaries: (Option<&Location>, Option<&Location>),
+        searches: (&[Location], &[Location]),
+        policy: &dyn AccessPolicy,
+    ) -> VfsResult<RenameOutcome> {
         let (src_dir, src_name) = source;
         let (dst_dir, dst_name) = destination;
         let (src_boundary, dst_boundary) = boundaries;
@@ -1085,7 +1106,7 @@ impl FsContext {
                 .as_ref()
                 .is_some_and(|destination| destination.inode() == source.inode())
         {
-            return Ok(());
+            return Ok(RenameOutcome::Unchanged);
         }
 
         policy.check_sticky_delete(src_dir, &source)?;
@@ -1094,7 +1115,7 @@ impl FsContext {
         {
             policy.check_sticky_delete(dst_dir, destination)?;
         }
-        src_dir.rename_with_options(src_name, dst_dir, dst_name, options)
+        src_dir.rename_with_outcome(src_name, dst_dir, dst_name, options)
     }
 
     /// Creates a new, empty directory at the provided path.

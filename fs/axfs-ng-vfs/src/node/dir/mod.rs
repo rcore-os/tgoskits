@@ -117,6 +117,17 @@ impl<T: Any + Send> DirectoryReadState for T {
     }
 }
 
+/// Directory entries moved by a successful rename operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenameOutcome {
+    Unchanged,
+    Moved {
+        source: NodeType,
+        /// Type of the entry moved in the opposite direction by an exchange.
+        exchanged: Option<NodeType>,
+    },
+}
+
 /// Typed filesystem rename behavior independent from Linux numeric flags.
 ///
 /// Only valid `renameat2` combinations are constructible. `NOREPLACE` can be
@@ -606,6 +617,17 @@ impl DirNode {
         dst_name: &str,
         options: RenameOptions,
     ) -> VfsResult<()> {
+        self.rename_with_outcome(src_name, dst_dir, dst_name, options)
+            .map(|_| ())
+    }
+
+    pub(crate) fn rename_with_outcome(
+        &self,
+        src_name: &str,
+        dst_dir: &Self,
+        dst_name: &str,
+        options: RenameOptions,
+    ) -> VfsResult<RenameOutcome> {
         let source = ValidatedName::parse(src_name)?;
         let target = ValidatedName::parse(dst_name)?;
 
@@ -642,7 +664,7 @@ impl DirNode {
                 .as_ref()
                 .is_some_and(|target| target.inode() == src.inode())
         {
-            return Ok(());
+            return Ok(RenameOutcome::Unchanged);
         }
 
         self.ops
@@ -651,8 +673,14 @@ impl DirNode {
             .inspect_err(|_| {
                 self.invalidate_missing_entries();
                 dst_dir.invalidate_missing_entries();
-            })
-            .inspect(|_| self.update_cache_after_rename(source, dst_dir, target, options))
+            })?;
+        self.update_cache_after_rename(source, dst_dir, target, options);
+        Ok(RenameOutcome::Moved {
+            source: src.node_type(),
+            exchanged: destination
+                .filter(|_| options.exchange())
+                .map(|entry| entry.node_type()),
+        })
     }
 
     /// Opens (or creates) a file in the directory.
