@@ -1126,9 +1126,8 @@ impl JBD2DEVSYSTEM {
                 }
             }
             // The set only filters transactions that are still to be scanned.
-            // Do not populate it after the oldest selected transaction: the
-            // common single-transaction checkpoint has no earlier image that
-            // could be hidden by these blocks.
+            // Do not populate it after the oldest selected transaction: no
+            // earlier image is left for these blocks to hide.
             if reverse_index + 1 < completed_transactions {
                 later_blocks.extend(transaction.updates.iter().map(|update| update.0));
                 later_blocks.extend(transaction.revoked_blocks.iter().copied());
