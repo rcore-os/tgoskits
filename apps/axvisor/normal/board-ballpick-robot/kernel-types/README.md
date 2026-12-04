@@ -8,6 +8,7 @@
 | --------------------- | ------------- | ------------------------------------ |
 | [`arceos`](arceos/README.md) | ArceOS，VM1 | Shell 命令列表、版本和退出 |
 | `starry/functional` | StarryOS，VM1 | 系统信息、文件读写、网络 ping |
+| [瑞芯微 RK3588 芯片适配](#瑞芯微-rk3588-芯片适配测试) | Ubuntu 客户机 | Linux 启动、内核、设备树兼容标识和 CPU 信息 |
 | `linux/functional`  | Ubuntu，VM1   | CPU、网络、文件读写、APT 安装并运行 hello |
 | `linux/lmbench`     | Ubuntu，VM1   | 六类固定 LMBench 子项                |
 | `linux/iozone`      | Ubuntu，VM1   | 顺序及随机读写，手工 1 GiB、自动 512 MiB |
@@ -191,6 +192,44 @@ rm /root/starry-test.txt
 ```sh
 ping www.baidu.com
 ```
+
+## 瑞芯微 RK3588 芯片适配测试
+
+在捡球机器人平台上启动 AxVisor 和 Ubuntu 客户机，检查客户机能否读取 Linux 内核、设备树兼容标识和 CPU 信息。本手工测试复用 `linux/functional` 的构建配置及 Ubuntu 交互启动配置。
+
+1. 在开发主机进入 `tgoskits` 目录，执行以下命令编译并启动 AxVisor。交互配置会自动启动 Ubuntu 客户机。
+
+   ```bash
+   cargo xtask axvisor board \
+     --config apps/axvisor/normal/board-ballpick-robot/kernel-types/linux/functional/build-aarch64-unknown-none-softfloat.toml \
+     --board-config apps/axvisor/normal/board-ballpick-robot/kernel-types/configs/linux-uboot-shell.toml
+   ```
+
+2. 看到 `axvisor:/$` 后，执行 `vm list` 确认 Ubuntu 客户机为 `running`，再执行 `vm console 1` 进入客户机的 Linux Shell。
+
+   ```text
+   vm list
+   vm console 1
+   ```
+
+3. 在 Ubuntu 中依次执行以下命令并记录输出。`uname -a` 查看内核版本和体系结构，`cat /proc/cpuinfo` 查看处理器编号和 CPU 标识，`cat /proc/device-tree/compatible` 查看客户机设备树的兼容标识，`lscpu` 汇总 CPU 架构和数量。
+
+   ```sh
+   uname -a
+   cat /proc/cpuinfo
+   cat /proc/device-tree/compatible
+   lscpu
+   ```
+
+   确认四条命令均成功执行并输出相应的内核、设备树兼容标识和 CPU 信息。
+
+4. 按 `Ctrl+X`，松开后按 `h`。看到 `axvisor:/$` 后执行 `vm list`，确认 Ubuntu 客户机仍为 `running`。
+
+   ```text
+   vm list
+   ```
+
+5. 在 `axvisor:/$` 按 `Ctrl+A`，松开后按 `x` 退出串口会话并释放板卡。
 
 ## 场景 3：Linux 功能
 
