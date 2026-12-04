@@ -484,9 +484,20 @@ impl AhciPortController {
         Ok(self.current_update())
     }
 
-    fn quiesce(&mut self) -> ControllerUpdate {
+    fn quiesce(&mut self) -> Result<ControllerUpdate, BlkError> {
         self.port.set_interrupts_enabled(false);
-        self.current_update()
+        match self.state {
+            PortLifecycle::New
+            | PortLifecycle::CommandStopping
+            | PortLifecycle::FisStopping
+            | PortLifecycle::LinkWait => {
+                // The controller still owns this unpublished queue. Cancel
+                // initialization before any register retry can restart it,
+                // and retain its DMA backing until both engines stop.
+                self.begin_shutdown()
+            }
+            _ => Ok(self.current_update()),
+        }
     }
 
     fn begin_shutdown(&mut self) -> Result<ControllerUpdate, BlkError> {
@@ -583,7 +594,7 @@ impl BlockController for AhciPortController {
                 Ok(self.current_update())
             }
             ControllerEvent::Rearm { source_id } => self.rearm(source_id),
-            ControllerEvent::QuiesceIrqs => Ok(self.quiesce()),
+            ControllerEvent::QuiesceIrqs => self.quiesce(),
             ControllerEvent::Watchdog { .. } | ControllerEvent::Shutdown => self.begin_shutdown(),
             _ => Err(BlkError::InvalidRequest),
         }
