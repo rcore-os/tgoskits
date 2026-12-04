@@ -21,3 +21,7 @@ args = [
     "-monitor", "none",
 ]
 cmdline = "root=/dev/nvme0n1p2 rw console=ttyS0 systemd.log_target=journal-or-kmsg systemd.log_level=info systemd.show_status=1 systemd.journald.forward_to_console=1 systemd.wants=console-getty.service"
+
+# Interactive sessions run until the user exits; still detect fatal kernel logs.
+fail_regex = ['(?i)\bpanic(?:ked)?\b', '(?m)^lockdep fatal violation\s*$']
+timeout = 0
