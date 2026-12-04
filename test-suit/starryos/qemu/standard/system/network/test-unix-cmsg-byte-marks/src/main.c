@@ -96,9 +96,82 @@ static int udp_port_in_use(unsigned short port)
     return in_use;
 }
 
+static void observe_empty_rights(int type, int mode)
+{
+    int pair[2] = {-1, -1};
+    if (syscall(SYS_socketpair, AF_UNIX, type, 0, pair) != 0) {
+        CHECK(0, "create Unix ancillary probe endpoints");
+        return;
+    }
+    int source = open("/dev/null", O_RDONLY);
+    CHECK(source >= 0, "open ancillary source descriptor");
+    if (source < 0) { close(pair[0]); close(pair[1]); return; }
+    char payload = 'H';
+    struct iovec input = {.iov_base = &payload, .iov_len = 1};
+    union { struct cmsghdr aligned; unsigned char bytes[64]; } sent = {0}, received = {0};
+    struct msghdr outgoing = {.msg_iov = &input, .msg_iovlen = 1};
+    if (mode != 0) {
+        outgoing.msg_control = sent.bytes;
+        outgoing.msg_controllen = CMSG_SPACE(0);
+        struct cmsghdr *empty = CMSG_FIRSTHDR(&outgoing);
+        empty->cmsg_level = SOL_SOCKET;
+        empty->cmsg_type = SCM_RIGHTS;
+        empty->cmsg_len = CMSG_LEN(0);
+        if (mode == 2) {
+            outgoing.msg_controllen += CMSG_SPACE(sizeof(int));
+            struct cmsghdr *rights = (void *)(sent.bytes + CMSG_SPACE(0));
+            rights->cmsg_level = SOL_SOCKET;
+            rights->cmsg_type = SCM_RIGHTS;
+            rights->cmsg_len = CMSG_LEN(sizeof(int));
+            memcpy(CMSG_DATA(rights), &source, sizeof(source));
+        }
+    }
+    long sent_count = syscall(SYS_sendmsg, pair[0], &outgoing, 0);
+    CHECK_RET(sent_count, 1, "send header with zero or one descriptor");
+    char result = 0;
+    struct iovec output = {.iov_base = &result, .iov_len = 1};
+    struct msghdr incoming = {
+        .msg_iov = &output, .msg_iovlen = 1,
+        .msg_control = received.bytes, .msg_controllen = CMSG_SPACE(sizeof(int)),
+    };
+    errno = 0;
+    long count = syscall(SYS_recvmsg, pair[1], &incoming, MSG_DONTWAIT);
+    int receive_errno = errno, descriptor_count = 0;
+    if (count >= 0) {
+        for (struct cmsghdr *header = CMSG_FIRSTHDR(&incoming); header != NULL;
+             header = CMSG_NXTHDR(&incoming, header)) {
+            if (header->cmsg_level == SOL_SOCKET && header->cmsg_type == SCM_RIGHTS &&
+                header->cmsg_len >= CMSG_LEN(0)) {
+                size_t descriptors = (header->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+                for (size_t index = 0; index < descriptors; ++index) {
+                    int fd;
+                    memcpy(&fd, CMSG_DATA(header) + index * sizeof(int), sizeof(fd));
+                    if (fd >= 0) { ++descriptor_count; close(fd); }
+                }
+            }
+        }
+    }
+    printf("EMPTY_RIGHTS_OBSERVE {\"type\":%d,\"mode\":%d,\"sent\":%ld,\"received\":%ld,\"errno\":%d,\"flags\":%d,\"controllen\":%zu,\"fds\":%d}\n",
+           type, mode, sent_count, count, receive_errno, incoming.msg_flags,
+           (size_t)incoming.msg_controllen, descriptor_count);
+    CHECK(count == 1 && result == 'H', "empty ancillary content preserves the payload");
+    CHECK((incoming.msg_flags & MSG_CTRUNC) == 0, "empty rights do not report control truncation");
+    CHECK(descriptor_count == (mode == 2), "empty rights do not suppress a following descriptor");
+    CHECK(incoming.msg_controllen == (mode == 2 ? CMSG_SPACE(sizeof(int)) : 0),
+          "only actual descriptors occupy receive control space");
+    close(source);
+    close(pair[0]);
+    close(pair[1]);
+}
+
 int main(void)
 {
-    TEST_START("AF_UNIX cmsg byte-mark per-message boundary");
+    TEST_START("Unix ancillary byte marks, empty rights and descriptor lifetime");
+
+    const int types[] = {SOCK_SEQPACKET, SOCK_STREAM, SOCK_DGRAM};
+    for (size_t index = 0; index < sizeof(types) / sizeof(types[0]); ++index)
+        for (int mode = 0; mode < 3; ++mode)
+            observe_empty_rights(types[index], mode);
 
     int sv[2];
     CHECK_RET(socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0, "socketpair");

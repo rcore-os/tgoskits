@@ -18,7 +18,7 @@ use core::{fmt, num::NonZeroU64};
 use ax_lazyinit::LazyInit;
 pub use membership::{CgroupChildKind, CgroupForkGuard, CgroupTaskExit, ProcessMembership};
 pub use namespace::CgroupNamespace;
-pub use node::{CgroupNode, CgroupPin};
+pub use node::CgroupNode;
 
 /// Stable, non-reusable process generation used by cgroup membership.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -58,7 +58,7 @@ pub enum CgroupError {
     /// A child cgroup with the requested name already exists.
     #[error("cgroup already exists")]
     AlreadyExists,
-    /// The cgroup is still referenced, populated, or has a conflicting member.
+    /// The cgroup is populated or has a conflicting member.
     #[error("cgroup is busy")]
     ResourceBusy,
     /// A task creation would exceed a pids limit in this cgroup hierarchy.

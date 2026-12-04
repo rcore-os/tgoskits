@@ -38,7 +38,10 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::{
+    net::Ipv4Addr,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use ax_hal::time::{NANOS_PER_MICROS, monotonic_time_nanos};
 use ax_sync::RawSpinRwLock;
@@ -59,7 +62,7 @@ use crate::{
     consts::{SOCKET_BUFFER_SIZE, STANDARD_MTU},
     device::{ArpEntry, Device, DeviceRxPacket, DeviceRxPoll, NetDeviceError},
     ip_tos::apply_egress_ip_tos,
-    rx_meta::packet_meta_for_rx_packet,
+    rx_meta::{IngressPacketMetadata, Ipv4IngressPacketInfo, packet_meta_for_rx_packet},
 };
 
 const DEVICE_RX_WORKER_BATCH: usize = 16;
@@ -149,6 +152,14 @@ type DevicePacketBuffer = smoltcp::storage::PacketBuffer<'static, InterfaceId>;
 struct TxPacket {
     len: usize,
     bytes: [u8; STANDARD_MTU],
+    interface: Option<InterfaceId>,
+}
+
+struct UnicastPacket<'a> {
+    src_addr: IpAddress,
+    dst_addr: IpAddress,
+    bytes: &'a [u8],
+    output_interface: Option<InterfaceId>,
 }
 
 impl TxPacket {
@@ -364,6 +375,45 @@ impl RouteTable {
         }
     }
 
+    /// Classifies the local address before the packet loses its ingress context.
+    /// Unicast uses the actual destination. Broadcast and multicast follow the
+    /// reverse route's preferred source, then the ingress interface's address.
+    fn ipv4_specific_destination(
+        &self,
+        interface: InterfaceId,
+        source: Ipv4Address,
+        destination: Ipv4Address,
+    ) -> Ipv4Addr {
+        let broadcast = destination.is_broadcast()
+            || self.rules.iter().any(|rule| {
+                rule.interface_id == interface
+                    && matches!(rule.filter, IpCidr::Ipv4(cidr)
+                    if cidr.prefix_len() > 0 && cidr.broadcast() == Some(destination))
+            });
+        if !broadcast && !destination.is_multicast() {
+            return destination;
+        }
+        if !source.is_unspecified()
+            && let Some(route) = self.select_route_if(&IpAddress::Ipv4(source), |_| true)
+            && let IpAddress::Ipv4(address) = route.source
+        {
+            return address;
+        }
+        self.rules
+            .iter()
+            .find_map(|rule| {
+                if rule.interface_id == interface
+                    && rule.via.is_none()
+                    && let IpAddress::Ipv4(address) = rule.src
+                {
+                    Some(address)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(Ipv4Addr::UNSPECIFIED)
+    }
+
     /// Adds one route and re-sorts according to lookup priority.
     pub fn add_rule(&mut self, mut rule: Rule) {
         rule.order = self.next_order;
@@ -401,6 +451,7 @@ impl RouteTable {
     }
 
     /// Selects the best route to `dst` that preserves an already chosen source.
+    /// A loopback route owns every source in its configured local prefix.
     pub fn select_route_for_source(
         &self,
         dst: &IpAddress,
@@ -408,11 +459,16 @@ impl RouteTable {
     ) -> Option<RouteDecision> {
         self.rules
             .iter()
-            .find(|rule| rule.filter.contains_addr(dst) && &rule.src == source)
+            .find(|rule| {
+                rule.filter.contains_addr(dst)
+                    && (&rule.src == source
+                        || (rule.interface_id == InterfaceId::LOOPBACK
+                            && rule.filter.contains_addr(source)))
+            })
             .map(|rule| RouteDecision {
                 dev: rule.dev,
                 interface_id: rule.interface_id,
-                source: rule.src,
+                source: *source,
                 next_hop: rule.via.unwrap_or(*dst),
                 metric: rule.metric,
             })
@@ -492,6 +548,8 @@ pub struct Router {
     /// held by a route or DHCP state cannot name a different device.
     devices: Vec<Option<DeviceHandle>>,
     table: SharedRouteTable,
+    /// Published only for the synchronous, single-packet protocol call.
+    ingress_context: Option<IngressPacketMetadata>,
 }
 impl Router {
     /// Creates the virtual multi-device endpoint used by smoltcp.
@@ -504,6 +562,7 @@ impl Router {
             TxPacket {
                 len: 0,
                 bytes: [0; STANDARD_MTU],
+                interface: None,
             };
             SOCKET_BUFFER_SIZE
         ]);
@@ -514,7 +573,31 @@ impl Router {
             ready_rx: VecDeque::with_capacity(SOCKET_BUFFER_SIZE),
             devices: Vec::new(),
             table,
+            ingress_context: None,
         }
+    }
+
+    pub(crate) fn begin_ingress(&mut self) {
+        self.ingress_context = None;
+    }
+
+    pub(crate) fn take_ingress_context(&mut self) -> Option<IngressPacketMetadata> {
+        self.ingress_context.take()
+    }
+
+    /// Reports the ingress interface of the next packet consumed by smoltcp.
+    /// Both queues have the same priority here and in `Device::receive`.
+    pub(crate) fn next_rx_is_loopback(&mut self) -> bool {
+        self.rx_buffer
+            .peek()
+            .map(|(metadata, _)| metadata.interface_id)
+            .ok()
+            .or_else(|| {
+                self.ready_rx
+                    .front()
+                    .map(|packet| packet.metadata.interface_id)
+            })
+            == Some(InterfaceId::LOOPBACK)
     }
 
     /// Adds a route to the shared route table.
@@ -796,6 +879,7 @@ impl Router {
             ..
         } = self;
         while let Some(packet) = tx_buffer.get_allocated(0, 1).first() {
+            let output_interface = packet.interface;
             let packet = packet.as_bytes();
             let outcome = match IpVersion::of_packet(packet).expect("got invalid IP packet") {
                 IpVersion::Ipv4 => {
@@ -809,16 +893,20 @@ impl Router {
                             pending_fanout,
                             dst_addr,
                             packet.into_inner(),
+                            output_interface,
                         )
                     } else {
                         dispatch_unicast_packet(
                             rx_buffer,
                             devices,
                             table,
-                            src_addr,
-                            dst_addr,
-                            packet.into_inner(),
                             sockets,
+                            UnicastPacket {
+                                src_addr,
+                                dst_addr,
+                                bytes: packet.into_inner(),
+                                output_interface,
+                            },
                         )
                     }
                 }
@@ -833,16 +921,20 @@ impl Router {
                             pending_fanout,
                             dst_addr,
                             packet.into_inner(),
+                            output_interface,
                         )
                     } else {
                         dispatch_unicast_packet(
                             rx_buffer,
                             devices,
                             table,
-                            src_addr,
-                            dst_addr,
-                            packet.into_inner(),
                             sockets,
+                            UnicastPacket {
+                                src_addr,
+                                dst_addr,
+                                bytes: packet.into_inner(),
+                                output_interface,
+                            },
                         )
                     }
                 }
@@ -874,13 +966,17 @@ fn dispatch_link_local_fanout(
     pending: &mut Vec<usize>,
     dst_addr: IpAddress,
     packet: &[u8],
+    output_interface: Option<InterfaceId>,
 ) -> DispatchOutcome {
     if pending.is_empty() {
         // Snapshot the eligible ports once for this head packet. Reuse the
         // allocation across packets; no packet copy is needed for retry.
         pending.extend(devices.iter().enumerate().filter_map(|(index, slot)| {
             slot.as_ref()
-                .is_some_and(|dev| dev.interface_id != InterfaceId::LOOPBACK)
+                .is_some_and(|dev| {
+                    dev.interface_id != InterfaceId::LOOPBACK
+                        && output_interface.is_none_or(|output| output == dev.interface_id)
+                })
                 .then_some(index)
         }));
     }
@@ -920,14 +1016,40 @@ fn dispatch_unicast_packet(
     rx_buffer: &mut RouterPacketBuffer,
     devices: &mut [Option<DeviceHandle>],
     table: &SharedRouteTable,
-    src_addr: IpAddress,
-    dst_addr: IpAddress,
-    packet: &[u8],
     sockets: &mut SocketSet<'_>,
+    packet: UnicastPacket<'_>,
 ) -> DispatchOutcome {
+    let UnicastPacket {
+        src_addr,
+        dst_addr,
+        bytes: packet,
+        output_interface,
+    } = packet;
     let route = {
         let routes = table.read();
-        let Some(route) = routes.select_route_for_source(&dst_addr, &src_addr) else {
+        let selected = if let Some(output) = output_interface {
+            routes
+                .select_route_if(&dst_addr, |id| id == output)
+                .or_else(|| {
+                    // Explicit IP_PKTINFO permits an on-link output even without
+                    // a matching route. The source was validated before enqueue.
+                    let dev = devices.iter().position(|device| {
+                        device
+                            .as_ref()
+                            .is_some_and(|device| device.interface_id == output)
+                    })?;
+                    Some(RouteDecision {
+                        dev,
+                        interface_id: output,
+                        source: src_addr,
+                        next_hop: dst_addr,
+                        metric: 0,
+                    })
+                })
+        } else {
+            routes.select_route_for_source(&dst_addr, &src_addr)
+        };
+        let Some(route) = selected else {
             debug!(
                 "No route found for source {} destination {}",
                 src_addr, dst_addr
@@ -995,7 +1117,10 @@ fn inject_loopback_rx_direct(
 }
 
 /// smoltcp TX token backed by the router's temporary TX buffer.
-pub struct TxToken<'a>(&'a mut RingBuffer<'static, TxPacket>);
+pub struct TxToken<'a> {
+    buffer: &'a mut RingBuffer<'static, TxPacket>,
+    interface: Option<InterfaceId>,
+}
 
 impl smoltcp::phy::TxToken for TxToken<'_> {
     fn consume<R, F>(self, len: usize, f: F) -> R
@@ -1005,14 +1130,21 @@ impl smoltcp::phy::TxToken for TxToken<'_> {
         // receive()/transmit() checked for a free MTU-sized slot. This token's
         // exclusive borrow prevents any intervening enqueue before consume().
         let slot = self
-            .0
+            .buffer
             .enqueue_one()
             .expect("This was checked before creating the TxToken");
         slot.len = len;
+        slot.interface = self.interface;
         let packet = &mut slot.bytes[..len];
         let result = f(packet);
         apply_egress_ip_tos(packet);
         result
+    }
+
+    fn set_meta(&mut self, meta: PacketMeta) {
+        // Egress metadata has a separate direction/lifetime from RX QoS bits.
+        // Only UDP per-message routing supplies a nonzero full-width ifindex.
+        self.interface = (meta.id != 0).then_some(InterfaceId::new(meta.id));
     }
 }
 
@@ -1102,6 +1234,8 @@ impl smoltcp::phy::Device for Router {
             rx_buffer,
             ready_rx,
             tx_buffer,
+            table,
+            ingress_context,
             ..
         } = self;
         let rx_token = if !rx_buffer.is_empty() {
@@ -1119,14 +1253,47 @@ impl smoltcp::phy::Device for Router {
                 packet: RxTokenPacket::Owned(packet.packet),
             }
         };
-        Some((rx_token, TxToken(tx_buffer)))
+        let classify = |bytes: &[u8]| {
+            let ipv4 = if matches!(IpVersion::of_packet(bytes), Ok(IpVersion::Ipv4)) {
+                Ipv4Packet::new_checked(bytes)
+                    .ok()
+                    .map(|packet| Ipv4IngressPacketInfo {
+                        local_address: table.read().ipv4_specific_destination(
+                            rx_token.interface_id,
+                            packet.src_addr(),
+                            packet.dst_addr(),
+                        ),
+                        destination: packet.dst_addr(),
+                    })
+            } else {
+                None
+            };
+            IngressPacketMetadata {
+                interface: rx_token.interface_id,
+                ipv4,
+            }
+        };
+        *ingress_context = Some(match &rx_token.packet {
+            RxTokenPacket::Borrowed(bytes) => classify(bytes),
+            RxTokenPacket::Owned(packet) => packet.read_with(classify),
+        });
+        Some((
+            rx_token,
+            TxToken {
+                buffer: tx_buffer,
+                interface: None,
+            },
+        ))
     }
 
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
         if self.tx_buffer.is_full() {
             None
         } else {
-            Some(TxToken(&mut self.tx_buffer))
+            Some(TxToken {
+                buffer: &mut self.tx_buffer,
+                interface: None,
+            })
         }
     }
 
@@ -1214,6 +1381,72 @@ mod tests {
         assert_ne!(udp.checksum(), 0, "ordinary UDP must generate a checksum");
         assert!(udp.verify_checksum(&ip.src_addr().into(), &ip.dst_addr().into()));
         assert_eq!(udp.payload(), b"checksum");
+    }
+
+    #[test]
+    fn loopback_alias_does_not_relax_physical_ingress() {
+        use smoltcp::{socket::udp, wire::IpListenEndpoint};
+
+        use crate::service::{NetControl, Service};
+
+        let routes = Arc::new(RawSpinRwLock::new(RouteTable::new()));
+        let mut router = Router::new(routes.clone());
+        let alias = Ipv4Address::new(127, 0, 0, 53);
+        let ethernet = Ipv4Address::new(10, 0, 2, 15);
+        // Interleave loopback, a nonlocal physical destination and an exact
+        // physical destination in the same protocol-owner batch.
+        for (interface, destination, payload) in [
+            (InterfaceId::LOOPBACK, alias, *b"loop"),
+            (IF0, alias, *b"drop"),
+            (IF0, ethernet, *b"phys"),
+        ] {
+            let mut bytes = [0u8; 32];
+            bytes[0] = 0x45;
+            bytes[2..4].copy_from_slice(&32u16.to_be_bytes());
+            bytes[8] = 64;
+            bytes[9] = 17;
+            let source = if interface == InterfaceId::LOOPBACK {
+                [127, 0, 0, 1]
+            } else {
+                [10, 0, 2, 2]
+            };
+            bytes[12..16].copy_from_slice(&source);
+            bytes[16..20].copy_from_slice(&destination.octets());
+            bytes[20..22].copy_from_slice(&4321u16.to_be_bytes());
+            bytes[22..24].copy_from_slice(&1234u16.to_be_bytes());
+            bytes[24..26].copy_from_slice(&12u16.to_be_bytes());
+            bytes[28..].copy_from_slice(&payload);
+            Ipv4Packet::new_unchecked(&mut bytes[..]).fill_checksum();
+            router
+                .rx_buffer
+                .enqueue(bytes.len(), rx_metadata(interface, &bytes))
+                .unwrap()
+                .copy_from_slice(&bytes);
+        }
+        let control = Arc::new(NetControl::new(Vec::new(), routes, Vec::new()));
+        let mut service = Service::new(router, control);
+        service.iface.update_ip_addrs(|addrs| {
+            addrs.push(ipv4_cidr(Ipv4Address::LOCALHOST, 8)).unwrap();
+            addrs.push(ipv4_cidr(ethernet, 24)).unwrap();
+        });
+        let mut socket = udp::Socket::new(
+            udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 3], vec![0; 64]),
+            udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 1], vec![0; 64]),
+        );
+        socket
+            .bind(IpListenEndpoint {
+                addr: None,
+                port: 1234,
+            })
+            .unwrap();
+        let mut sockets = SocketSet::new(vec![]);
+        let handle = sockets.add(socket);
+        assert!(service.poll(&mut sockets, &crate::udp::receive::UdpIngress::new()));
+        let socket = sockets.get_mut::<udp::Socket>(handle);
+        assert_eq!(socket.recv().unwrap().0, b"loop");
+        assert_eq!(socket.recv().unwrap().0, b"phys");
+        assert!(!socket.can_recv());
+        assert!(!service.iface.any_ip());
     }
 
     #[test]
@@ -1956,10 +2189,13 @@ mod tests {
             &mut rx_buffer,
             &mut devices,
             &shared_table,
-            src_addr,
-            dst_addr,
-            &packet,
             &mut sockets,
+            UnicastPacket {
+                src_addr,
+                dst_addr,
+                bytes: &packet,
+                output_interface: None,
+            },
         );
 
         assert_eq!(

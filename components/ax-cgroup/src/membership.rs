@@ -157,9 +157,9 @@ pub(crate) fn attach_initial_process(root: Arc<CgroupNode>, pid: ProcessId) -> C
 
     let path = ancestry(&root);
     charge_path_unchecked(&path, 1);
-    if !root.add_member(pid) {
+    if let Err(error) = root.add_member(pid) {
         uncharge_path(&path, 1);
-        return Err(CgroupError::ResourceBusy);
+        return Err(error);
     }
     state.tasks.insert(
         pid,
@@ -209,10 +209,11 @@ impl CgroupForkGuard {
         {
             return Err(CgroupError::ResourceBusy);
         }
-        if matches!(self.child_kind, CgroupChildKind::Process)
-            && !self.cgroup.add_member(self.task_id)
-        {
-            return Err(CgroupError::ResourceBusy);
+        if !self.cgroup.is_online() {
+            return Err(CgroupError::NotFound);
+        }
+        if matches!(self.child_kind, CgroupChildKind::Process) {
+            self.cgroup.add_member(self.task_id)?;
         }
         state.tasks.insert(
             self.task_id,
@@ -323,6 +324,9 @@ fn migrate_process(
     if state.has_pending_task(process_id) {
         return Err(CgroupError::ResourceBusy);
     }
+    if !target.is_online() {
+        return Err(CgroupError::NotFound);
+    }
     if Arc::ptr_eq(old, target) {
         return old
             .has_member(process_id)
@@ -354,18 +358,9 @@ fn migrate_process(
     let task_count = task_ids.len() as u64;
     charge_path_unchecked(target_unique, task_count);
 
-    if !old.remove_member(process_id) {
+    if let Err(error) = old.move_member_to(target, process_id) {
         uncharge_path(target_unique, task_count);
-        return Err(CgroupError::NoSuchProcess);
-    }
-    if !target.add_member(process_id) {
-        let restored = old.add_member(process_id);
-        debug_assert!(
-            restored,
-            "cgroup migration rollback must restore membership"
-        );
-        uncharge_path(target_unique, task_count);
-        return Err(CgroupError::ResourceBusy);
+        return Err(error);
     }
 
     for task_id in task_ids {
@@ -557,6 +552,33 @@ mod tests {
     }
 
     #[test]
+    fn removed_target_rejects_prepared_fork_and_refunds_its_charge() {
+        let _test = setup();
+        let root = crate::root();
+        root.write_subtree_control("+pids").unwrap();
+        let parent = root.create_child("removed-pending-parent").unwrap();
+        parent.write_subtree_control("+pids").unwrap();
+        let target = parent.create_child("target").unwrap();
+        let pid = process_id(4090);
+        let mut pending =
+            begin_task_at(Arc::clone(&target), pid, pid, CgroupChildKind::Process).unwrap();
+        assert_eq!(parent.pids_current_text().unwrap(), "1\n");
+        parent.remove_child("target").unwrap();
+        assert_eq!(pending.publish(), Err(CgroupError::NotFound));
+        drop(pending);
+        assert_eq!(parent.pids_current_text().unwrap(), "0\n");
+        let registry = state().unwrap().lock_irqsave();
+        assert!(!registry.pending_tasks.contains_key(&pid));
+        assert!(!registry.tasks.contains_key(&pid));
+        drop(registry);
+        assert!(matches!(
+            begin_task_at(target, pid, pid, CgroupChildKind::Process),
+            Err(CgroupError::NotFound)
+        ));
+        root.remove_child("removed-pending-parent").unwrap();
+    }
+
+    #[test]
     fn migration_moves_all_tasks_without_double_charging_common_ancestors() {
         let _test = setup();
         let root = crate::root();
@@ -568,6 +590,14 @@ mod tests {
         let pid = process_id(4010);
         let tid = process_id(4011);
         let mut membership = commit_process(&source, pid);
+        let removed_target = root.create_child("migration-removed-target").unwrap();
+        root.remove_child("migration-removed-target").unwrap();
+        assert_eq!(
+            membership.migrate(pid, removed_target),
+            Err(CgroupError::NotFound)
+        );
+        assert!(Arc::ptr_eq(&membership.current(), &source));
+        assert!(source.has_member(pid));
         let mut thread = membership
             .begin_task(pid, tid, CgroupChildKind::Thread)
             .unwrap();

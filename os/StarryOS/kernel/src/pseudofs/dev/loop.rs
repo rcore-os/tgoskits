@@ -1,16 +1,15 @@
-#[cfg(any(feature = "ext4", feature = "fat"))]
 use alloc::sync::Arc;
 use core::{
     mem::offset_of,
     sync::atomic::{AtomicU32, Ordering},
 };
 
-#[cfg(any(feature = "ext4", feature = "fat"))]
-use ax_fs_ng::BlockFilesystemType;
-use ax_fs_ng::vfs::FileBackend;
-use axfs_ng_vfs::{DeviceId, NodeFlags, VfsError, VfsResult};
-#[cfg(any(feature = "ext4", feature = "fat"))]
-use axfs_ng_vfs::{Filesystem, Location, WeakFilesystem};
+use ax_fs_ng::{
+    BlockFilesystemType,
+    block_filesystem::{BlockSourceAccess, VolumeAccess},
+    vfs::FileBackend,
+};
+use axfs_ng_vfs::{DeviceId, Filesystem, Location, NodeFlags, VfsError, VfsResult, WeakFilesystem};
 use linux_raw_sys::{
     general::{O_ACCMODE, O_RDONLY},
     ioctl::{
@@ -18,9 +17,9 @@ use linux_raw_sys::{
         BLKROGET, BLKROSET, BLKRRPART, BLKSSZGET,
     },
     loop_device::{
-        LO_FLAGS_AUTOCLEAR, LO_FLAGS_READ_ONLY, LOOP_CLR_FD, LOOP_CONFIGURE, LOOP_GET_STATUS,
-        LOOP_GET_STATUS64, LOOP_SET_FD, LOOP_SET_STATUS, LOOP_SET_STATUS64, loop_config, loop_info,
-        loop_info64,
+        LO_FLAGS_AUTOCLEAR, LO_FLAGS_READ_ONLY, LOOP_CLR_FD, LOOP_CONFIGURE, LOOP_CTL_GET_FREE,
+        LOOP_GET_STATUS, LOOP_GET_STATUS64, LOOP_SET_FD, LOOP_SET_STATUS, LOOP_SET_STATUS64,
+        loop_config, loop_info, loop_info64,
     },
 };
 
@@ -39,6 +38,52 @@ fn vm_error_to_vfs(error: starry_vm::VmError) -> VfsError {
 /// Not defined in linux-raw-sys, so we use the standard value directly.
 const HDIO_GETGEO: u32 = 0x0301;
 
+const LOOP_DEVICE_COUNT: usize = 16;
+
+pub(crate) struct LoopControl {
+    devices: [Arc<LoopDevice>; LOOP_DEVICE_COUNT],
+}
+
+impl LoopControl {
+    pub(crate) fn new(family: crate::device::RegisteredDeviceFamily) -> Arc<Self> {
+        Arc::new(Self {
+            devices: core::array::from_fn(|index| {
+                let number = index as u32;
+                Arc::new(LoopDevice::new(number, family.device_id(number)))
+            }),
+        })
+    }
+
+    pub(crate) fn devices(&self) -> impl Iterator<Item = (u32, DeviceId, Arc<LoopDevice>)> + '_ {
+        self.devices
+            .iter()
+            .map(|loop_device| (loop_device.number, loop_device.dev_id, loop_device.clone()))
+    }
+}
+
+impl DeviceDriver for LoopControl {
+    fn read_at(&self, _: &mut [u8], _: u64) -> VfsResult<usize> {
+        Err(VfsError::InvalidInput)
+    }
+
+    fn write_at(&self, _: &[u8], _: u64) -> VfsResult<usize> {
+        Err(VfsError::InvalidInput)
+    }
+
+    fn ioctl(&self, _: &crate::task::UserTaskRef, cmd: u32, _: usize) -> VfsResult<usize> {
+        if cmd != LOOP_CTL_GET_FREE {
+            return Err(VfsError::Unsupported);
+        }
+        // GET_FREE selects a candidate. The per-device bind transaction
+        // still arbitrates callers that race to configure the same loop.
+        self.devices
+            .iter()
+            .find(|device| device.state.lock().binding.is_none())
+            .map(|device| device.number as usize)
+            .ok_or(VfsError::StorageFull)
+    }
+}
+
 /// /dev/loopX devices
 pub struct LoopDevice {
     number: u32,
@@ -47,7 +92,6 @@ pub struct LoopDevice {
     state: Mutex<LoopState>,
     // This sleeping lock serializes superblock creation, outside the binding
     // lock. A weak reference cannot keep a detached mount or its lease alive.
-    #[cfg(any(feature = "ext4", feature = "fat"))]
     filesystem: Mutex<Option<(BlockFilesystemType, WeakFilesystem)>>,
     ra: AtomicU32,
 }
@@ -56,7 +100,21 @@ struct LoopBinding {
     file: FileBackend,
     file_name: [u8; 64],
     flags: u32,
+    // Generic block protection is separate from the binding's original grant.
+    block_read_only: bool,
     rundown: bool,
+}
+
+impl LoopBinding {
+    fn is_read_only(&self) -> bool {
+        self.flags & LO_FLAGS_READ_ONLY as u32 != 0 || self.block_read_only
+    }
+
+    fn set_status_flags(&mut self, flags: u32) {
+        // SET_STATUS cannot change the grant established by LOOP_SET_FD/CONFIGURE.
+        let readonly = self.flags & LO_FLAGS_READ_ONLY as u32;
+        self.flags = (flags & !(LO_FLAGS_READ_ONLY as u32)) | readonly;
+    }
 }
 
 #[derive(Default)]
@@ -88,14 +146,13 @@ impl LoopDevice {
             number,
             dev_id,
             state: Mutex::new(LoopState::default()),
-            #[cfg(any(feature = "ext4", feature = "fat"))]
             filesystem: Mutex::new(None),
             ra: AtomicU32::new(512),
         }
     }
 
     pub(crate) fn is_read_only(&self) -> VfsResult<bool> {
-        Ok(self.state.lock().binding()?.flags & LO_FLAGS_READ_ONLY as u32 != 0)
+        Ok(self.state.lock().binding()?.is_read_only())
     }
 
     fn bind(&self, file: &crate::file::File, name: [u8; 64], mut flags: u32) -> VfsResult<()> {
@@ -111,6 +168,7 @@ impl LoopDevice {
             file: backend,
             file_name: name,
             flags,
+            block_read_only: false,
             rundown: false,
         });
         Ok(())
@@ -154,8 +212,17 @@ impl LoopDevice {
     }
 }
 
+impl BlockSourceAccess for LoopDevice {
+    fn access(&self) -> VfsResult<VolumeAccess> {
+        Ok(if self.is_read_only()? {
+            VolumeAccess::ReadOnly
+        } else {
+            VolumeAccess::ReadWrite
+        })
+    }
+}
+
 impl BlockDeviceDriver for LoopDevice {
-    #[cfg(any(feature = "ext4", feature = "fat"))]
     fn mount(
         self: Arc<Self>,
         source: Location,
@@ -164,7 +231,7 @@ impl BlockDeviceDriver for LoopDevice {
     ) -> VfsResult<Filesystem> {
         let lease = crate::device::DeviceOpen::new(self.clone(), false)?;
         if !readonly && self.is_read_only()? {
-            return Err(VfsError::ReadOnlyFilesystem);
+            return Err(VfsError::PermissionDenied);
         }
         let mut mounted = self.filesystem.lock();
         if let Some((mounted_kind, filesystem)) = mounted
@@ -172,7 +239,7 @@ impl BlockDeviceDriver for LoopDevice {
             .and_then(|(kind, mounted)| mounted.upgrade().map(|fs| (*kind, fs)))
         {
             if mounted_kind != kind {
-                return Err(VfsError::InvalidInput);
+                return Err(VfsError::ResourceBusy);
             }
             if filesystem.is_readonly() != readonly {
                 return Err(VfsError::ResourceBusy);
@@ -184,7 +251,9 @@ impl BlockDeviceDriver for LoopDevice {
             location: source,
             io: lease,
         };
-        let filesystem = ax_fs_ng::vfs::new_filesystem_from_file(backend, kind, readonly)?;
+        let filesystem =
+            ax_fs_ng::vfs::new_filesystem_from_file(backend, kind, self.clone(), readonly)?
+                .with_device(self.dev_id)?;
         *mounted = Some((kind, filesystem.downgrade()));
         Ok(filesystem)
     }
@@ -207,7 +276,7 @@ impl DeviceDriver for LoopDevice {
         let file = {
             let state = self.state.lock();
             let binding = state.binding()?;
-            if binding.flags & LO_FLAGS_READ_ONLY as u32 != 0 {
+            if binding.is_read_only() {
                 return Err(VfsError::ReadOnlyFilesystem);
             }
             binding.file.clone()
@@ -298,7 +367,7 @@ impl DeviceDriver for LoopDevice {
                         break;
                     }
                 }
-                binding.flags = info.lo_flags as u32;
+                binding.set_status_flags(info.lo_flags as u32);
             }
             LOOP_GET_STATUS64 => {
                 write_loop_info64(current, arg as *mut loop_info64, self.get_info64()?)?;
@@ -314,7 +383,7 @@ impl DeviceDriver for LoopDevice {
                 let mut state = self.state.lock();
                 let binding = state.binding_mut()?;
                 binding.file_name = info.lo_file_name;
-                binding.flags = info.lo_flags;
+                binding.set_status_flags(info.lo_flags);
             }
             LOOP_CONFIGURE => {
                 // `loop_config` is a C ioctl payload copied from the guest ABI.
@@ -379,13 +448,7 @@ impl DeviceDriver for LoopDevice {
                 }
                 let mut state = self.state.lock();
                 let binding = state.binding_mut()?;
-                let mut flags = binding.flags;
-                if ro != 0 {
-                    flags |= LO_FLAGS_READ_ONLY as u32;
-                } else {
-                    flags &= !(LO_FLAGS_READ_ONLY as u32);
-                }
-                binding.flags = flags;
+                binding.block_read_only = ro != 0;
             }
             BLKRAGET => {
                 (arg as *mut u32)

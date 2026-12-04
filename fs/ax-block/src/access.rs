@@ -41,6 +41,15 @@ pub struct VolumePermissions {
 }
 
 impl VolumePermissions {
+    /// Returns the original grant, independently of temporary owner restrictions.
+    pub fn original_access(&self) -> VolumeAccess {
+        if self.writable {
+            VolumeAccess::ReadWrite
+        } else {
+            VolumeAccess::ReadOnly
+        }
+    }
+
     /// Revokes write access from every endpoint derived from this owner.
     /// The caller must finish exclusive recovery before publishing readers.
     pub fn restrict_read_only(&self) -> BlockResult<()> {
@@ -50,7 +59,9 @@ impl VolumePermissions {
             return Err(BlockError::ResourceBusy);
         }
         match state.kind {
-            OwnerKind::Maintenance | OwnerKind::CacheIo => Err(BlockError::InvalidState),
+            OwnerKind::Maintenance | OwnerKind::CacheIo | OwnerKind::RawRead => {
+                Err(BlockError::InvalidState)
+            }
             OwnerKind::Volume(_) => {
                 state.kind = OwnerKind::Volume(VolumeAccess::ReadOnly);
                 Ok(())
@@ -77,7 +88,7 @@ impl VolumePermissions {
                 continue;
             }
             let other = other.state.lock();
-            if overlaps(state.region, other.region) {
+            if other.kind != OwnerKind::RawRead && overlaps(state.region, other.region) {
                 return Err(BlockError::ResourceBusy);
             }
         }
@@ -149,6 +160,21 @@ impl DeviceRef {
         })
     }
 
+    /// Reads bytes relative to a validated raw volume, clipping at its end.
+    ///
+    /// The request shares the device cache with mounted volumes and retains
+    /// the layout observation until the transfer has terminated.
+    pub fn read_volume_at(
+        self: &Arc<Self>,
+        descriptor: &VolumeDescriptor,
+        offset: u64,
+        buffer: &mut [u8],
+    ) -> BlockResult<usize> {
+        let owner = self.access_domain().open_raw_reader(descriptor)?;
+        let mut backend = crate::block::boxed_native_handle_block_device(self.clone(), owner)?;
+        read_volume_bytes(&mut *backend, descriptor.region, offset, buffer)
+    }
+
     /// Reserves the disk, then drains its shared cache outside admission locks.
     pub fn maintain(self: &Arc<Self>) -> BlockResult<DiskMaintenance> {
         if self.device_info().read_only {
@@ -172,6 +198,63 @@ impl DeviceRef {
             },
         })
     }
+}
+
+fn read_volume_bytes(
+    backend: &mut dyn BlockDevice,
+    region: BlockRegion,
+    offset: u64,
+    buffer: &mut [u8],
+) -> BlockResult<usize> {
+    let block_size = backend.block_size();
+    if block_size == 0 {
+        return Err(BlockError::InvalidState);
+    }
+    let bytes = region
+        .num_blocks()
+        .checked_mul(block_size as u64)
+        .ok_or(BlockError::InvalidState)?;
+    let size = usize::try_from(bytes.saturating_sub(offset))
+        .unwrap_or(usize::MAX)
+        .min(buffer.len());
+    let mut buffer = &mut buffer[..size];
+    let mut block = region.start_lba + offset.min(bytes) / block_size as u64;
+    let mut within = (offset % block_size as u64) as usize;
+    let mut scratch = Vec::new();
+
+    while !buffer.is_empty() {
+        let read: BlockResult<usize> = (|| {
+            let count = if within == 0 && buffer.len() >= block_size {
+                let aligned = buffer.len() - buffer.len() % block_size;
+                backend.read_block(block, &mut buffer[..aligned])?;
+                block += (aligned / block_size) as u64;
+                aligned
+            } else {
+                if scratch.is_empty() {
+                    scratch
+                        .try_reserve_exact(block_size)
+                        .map_err(|_| BlockError::NoMemory)?;
+                    scratch.resize(block_size, 0);
+                }
+                backend.read_block(block, &mut scratch)?;
+                let count = (block_size - within).min(buffer.len());
+                buffer[..count].copy_from_slice(&scratch[within..within + count]);
+                within = 0;
+                block += 1;
+                count
+            };
+            Ok(count)
+        })();
+        let count = match read {
+            Ok(count) => count,
+            // A failed operation may have touched kernel storage, but only
+            // previously completed operations are known to be deliverable.
+            Err(_) if buffer.len() < size => return Ok(size - buffer.len()),
+            Err(error) => return Err(error),
+        };
+        buffer = &mut buffer[count..];
+    }
+    Ok(size)
 }
 
 impl VolumeLease {
@@ -457,6 +540,7 @@ enum OwnerKind {
     Volume(VolumeAccess),
     Maintenance,
     CacheIo,
+    RawRead,
 }
 
 /// Mutable bounds and permission of a reservation.
@@ -511,7 +595,8 @@ impl AccessDomain {
         for existing in state.owners.iter().filter_map(Weak::upgrade) {
             let existing = existing.state.lock();
             if matches!(existing.kind, OwnerKind::Maintenance | OwnerKind::CacheIo)
-                || (overlaps(existing.region, descriptor.region)
+                || (matches!(existing.kind, OwnerKind::Volume(_))
+                    && overlaps(existing.region, descriptor.region)
                     && (access == VolumeAccess::ReadWrite
                         || existing.kind == OwnerKind::Volume(VolumeAccess::ReadWrite)))
             {
@@ -527,6 +612,37 @@ impl AccessDomain {
             state: Mutex::new(OwnerState {
                 region: descriptor.region,
                 kind: OwnerKind::Volume(access),
+                pending: 0,
+            }),
+        });
+        state.owners.push(Arc::downgrade(&owner));
+        Ok(owner)
+    }
+
+    fn open_raw_reader(
+        self: &Arc<Self>,
+        descriptor: &VolumeDescriptor,
+    ) -> BlockResult<Arc<AccessOwner>> {
+        let mut state = self.state.lock();
+        self.validate_descriptor(&state, descriptor)?;
+        state.owners.retain(|owner| owner.strong_count() != 0);
+        if state
+            .owners
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|owner| owner.state.lock().kind == OwnerKind::Maintenance)
+        {
+            return Err(BlockError::ResourceBusy);
+        }
+        state
+            .owners
+            .try_reserve(1)
+            .map_err(|_| BlockError::NoMemory)?;
+        let owner = Arc::new(AccessOwner {
+            domain: self.clone(),
+            state: Mutex::new(OwnerState {
+                region: descriptor.region,
+                kind: OwnerKind::RawRead,
                 pending: 0,
             }),
         });
@@ -706,7 +822,12 @@ fn check_owner_region(state: &OwnerState, region: BlockRegion, write: bool) -> B
     {
         return Err(BlockError::InvalidRequest);
     }
-    if write && state.kind == OwnerKind::Volume(VolumeAccess::ReadOnly) {
+    if write
+        && matches!(
+            state.kind,
+            OwnerKind::Volume(VolumeAccess::ReadOnly) | OwnerKind::RawRead
+        )
+    {
         return Err(BlockError::Unsupported);
     }
     Ok(())
@@ -722,6 +843,41 @@ mod tests {
     use super::*;
 
     /// Requests retain exclusion, and owner transitions cannot outrun them.
+    #[test]
+    fn raw_reader_shares_volume_cache_authority_without_allowing_writes() {
+        let domain = AccessDomain::new();
+        let full = BlockRegion::from_num_blocks(128);
+        let volume = domain.describe(BlockRegion::new(8, 24));
+        let raw = domain.open_raw_reader(&volume).unwrap();
+
+        let filesystem = domain.open(&volume, VolumeAccess::ReadWrite).unwrap();
+        assert!(raw.request(volume.region, false).is_ok());
+        assert!(matches!(
+            raw.request(volume.region, true),
+            Err(BlockError::Unsupported)
+        ));
+        assert!(matches!(
+            raw.request(full, false),
+            Err(BlockError::InvalidRequest)
+        ));
+        assert!(matches!(
+            domain.maintain(full),
+            Err(BlockError::ResourceBusy)
+        ));
+        drop(filesystem);
+        assert!(matches!(
+            domain.maintain(full),
+            Err(BlockError::ResourceBusy)
+        ));
+        drop(raw);
+        let maintenance = domain.maintain(full).unwrap();
+        assert!(matches!(
+            domain.open_raw_reader(&volume),
+            Err(BlockError::ResourceBusy)
+        ));
+        drop(maintenance);
+    }
+
     #[test]
     fn overlapping_permissions_and_request_ownership_exclude_maintenance() {
         let domain = AccessDomain::new();

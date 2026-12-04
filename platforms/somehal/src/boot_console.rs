@@ -3,6 +3,7 @@ use rdrive::{DeviceId, Fdt, probe::acpi::AcpiResourceAddress};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConsoleSpec {
     HardwareSerial(usize),
+    Serial8250(usize),
     RockchipFiq(usize),
     AcpiSerial(Option<AcpiResourceAddress>),
     VirtualTty,
@@ -16,7 +17,19 @@ pub enum ConsoleDeviceIdError {
 }
 
 pub fn device_id() -> Result<DeviceId, ConsoleDeviceIdError> {
-    match device_id_from_bootargs(someboot::cmdline()) {
+    device_id_with_serial_index(device_id_from_serial_index)
+}
+
+/// Resolves serial console names through the caller's assigned runtime numbers.
+pub fn device_id_with_serial_index(
+    serial_device_id: impl Fn(usize) -> Option<DeviceId>,
+) -> Result<DeviceId, ConsoleDeviceIdError> {
+    match device_id_from_bootargs_with(
+        someboot::cmdline(),
+        serial_device_id,
+        device_id_from_rockchip_fiq_index,
+        rdrive::acpi_resource_address_to_device_id,
+    ) {
         Ok(device_id) => Ok(device_id),
         Err(ConsoleDeviceIdError::NotSpecified) => device_id_from_acpi_spcr()
             .or_else(device_id_from_fdt_stdout)
@@ -27,6 +40,7 @@ pub fn device_id() -> Result<DeviceId, ConsoleDeviceIdError> {
     }
 }
 
+#[cfg(test)]
 fn device_id_from_bootargs(cmdline: Option<&str>) -> Result<DeviceId, ConsoleDeviceIdError> {
     device_id_from_bootargs_with(
         cmdline,
@@ -50,6 +64,9 @@ fn device_id_from_bootargs_with(
         has_console_spec = true;
         match spec {
             ConsoleSpec::HardwareSerial(index) => {
+                last_hardware_device = Some(serial_device_id(index));
+            }
+            ConsoleSpec::Serial8250(index) => {
                 last_hardware_device = Some(serial_device_id(index));
             }
             ConsoleSpec::RockchipFiq(index) => {
@@ -93,8 +110,8 @@ fn parse_console_spec(spec: &str) -> Option<ConsoleSpec> {
     }
 
     parse_number_suffix(name, "ttyS")
-        .or_else(|| parse_number_suffix(name, "ttyAMA"))
-        .map(ConsoleSpec::HardwareSerial)
+        .map(ConsoleSpec::Serial8250)
+        .or_else(|| parse_number_suffix(name, "ttyAMA").map(ConsoleSpec::HardwareSerial))
         .or_else(|| parse_number_suffix(name, "ttyFIQ").map(ConsoleSpec::RockchipFiq))
 }
 
@@ -209,7 +226,7 @@ mod tests {
         assert_eq!(
             specs,
             alloc::vec![
-                ConsoleSpec::HardwareSerial(2),
+                ConsoleSpec::Serial8250(2),
                 ConsoleSpec::VirtualTty,
                 ConsoleSpec::HardwareSerial(3),
             ]
@@ -220,7 +237,7 @@ mod tests {
     fn parses_supported_serial_console_names() {
         assert_eq!(
             parse_console_spec("ttyS0,115200n8"),
-            Some(ConsoleSpec::HardwareSerial(0))
+            Some(ConsoleSpec::Serial8250(0))
         );
         assert_eq!(
             parse_console_spec("ttyAMA1"),
@@ -341,6 +358,30 @@ mod tests {
         assert_eq!(
             device_id_from_serial_index_with(2, |_| None, || Some(spcr_device)),
             None
+        );
+    }
+
+    #[test]
+    fn runtime_serial_number_does_not_imply_a_legacy_port() {
+        let com2 = DeviceId::from(42);
+        let nonlegacy = DeviceId::from(43);
+        assert_eq!(
+            device_id_from_bootargs_with(
+                Some("console=ttyS1"),
+                |_| None,
+                |_| None,
+                |address| (address == AcpiResourceAddress::io(0x2f8)).then_some(com2),
+            ),
+            Err(ConsoleDeviceIdError::DeviceNotFound),
+        );
+        assert_eq!(
+            device_id_from_bootargs_with(
+                Some("console=ttyS1"),
+                |number| [Some(com2), Some(nonlegacy)].get(number).copied().flatten(),
+                |_| None,
+                |address| (address == AcpiResourceAddress::io(0x2f8)).then_some(com2),
+            ),
+            Ok(nonlegacy),
         );
     }
 

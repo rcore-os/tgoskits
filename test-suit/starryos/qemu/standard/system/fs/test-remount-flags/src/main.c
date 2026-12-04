@@ -7,12 +7,14 @@
 #include <sys/mount.h>
 #include <sys/syscall.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/statvfs.h>
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #define BUF_SIZE 65536
+#define MSDOS_SUPER_MAGIC 0x4d44
 
 static long remount_tmp(unsigned long flags) {
     return syscall(SYS_mount, NULL, "/tmp", NULL, MS_REMOUNT | flags, NULL);
@@ -135,6 +137,46 @@ static int verify_readonly_promotion(const char *target, const char *path,
         return 1;
     }
     close(fd);
+    return 0;
+}
+
+/* FatRootFixture boots the FAT root while the MBR payload partition is
+ * mounted by the real discovery/probe/automatic-mount path before PID 1. */
+static int verify_automounted_partition_identity(void) {
+    const char *device = "/dev/vdb1";
+    const char *target = "/tmp/automount-device-identity";
+    struct stat source, original, alias;
+    if (stat(device, &source) < 0 || !S_ISBLK(source.st_mode)
+        || stat("/partition", &original) < 0
+        || original.st_dev != source.st_rdev) {
+        fprintf(stderr, "FAIL: automatic partition mount uses a different device identity\n");
+        return 1;
+    }
+    if (mkdir(target, 0700) < 0) {
+        perror("create automatic partition alias");
+        return 1;
+    }
+    if (syscall(SYS_mount, device, target, "ext4", 0, NULL) < 0) {
+        perror("reuse automatically mounted partition");
+        rmdir(target);
+        return 1;
+    }
+    int failed = stat(target, &alias) < 0 || alias.st_dev != source.st_rdev;
+    char header[4];
+    int fd = open("/tmp/automount-device-identity/init", O_RDONLY);
+    if (fd < 0 || read(fd, header, sizeof(header)) != (ssize_t)sizeof(header)
+        || memcmp(header, "\177ELF", sizeof(header)) != 0)
+        failed = 1;
+    if (fd >= 0) close(fd);
+    if (syscall(SYS_umount2, target, 0) < 0 || rmdir(target) < 0)
+        failed = 1;
+    if (stat("/partition", &alias) < 0 || alias.st_dev != original.st_dev)
+        failed = 1;
+    if (failed) {
+        fprintf(stderr, "FAIL: automatic partition alias lost identity or payload\n");
+        return 1;
+    }
+    puts("AUTOMOUNT_DEVICE_IDENTITY_PASSED");
     return 0;
 }
 
@@ -336,6 +378,94 @@ cleanup:
     return failed;
 }
 
+static int verify_native_readonly_vfat(void) {
+    const char *device = getenv("STARRY_NATIVE_VFAT_DEVICE");
+    if (device == NULL) {
+        puts("NATIVE_READONLY_VFAT_MOUNT_SKIPPED: no dedicated QEMU volume configured");
+        return 0;
+    }
+
+    const char *target = "/tmp/native-readonly-vfat";
+    const char *payload = "/tmp/native-readonly-vfat/payload.txt";
+    const char *new_file = "/tmp/native-readonly-vfat/denied.txt";
+    const char expected[] = "StarryOS native VFAT fixture\n";
+    char contents[sizeof(expected)];
+    struct statfs underlying, mounted;
+    int failed = 0;
+
+    if (mkdir(target, 0700) < 0) {
+        perror("create native VFAT mountpoint");
+        return 1;
+    }
+    if (syscall(SYS_statfs, target, &underlying) < 0) {
+        perror("statfs on uncovered native VFAT mountpoint");
+        failed = 1;
+        goto remove_target;
+    }
+    if (syscall(SYS_mount, device, target, "vfat", MS_RDONLY, NULL) < 0) {
+        fprintf(stderr, "FAIL: mount native readonly VFAT fixture %s: %s\n",
+                device, strerror(errno));
+        failed = 1;
+        goto remove_target;
+    }
+    if (syscall(SYS_statfs, target, &mounted) < 0) {
+        perror("statfs on native VFAT");
+        failed = 1;
+    } else if (mounted.f_type != MSDOS_SUPER_MAGIC) {
+        fprintf(stderr, "FAIL: native VFAT statfs magic=%#lx, expected %#x\n",
+                (unsigned long)mounted.f_type, MSDOS_SUPER_MAGIC);
+        failed = 1;
+    }
+
+    int fd = syscall(SYS_openat, AT_FDCWD, payload, O_RDONLY, 0);
+    if (fd < 0) {
+        perror("open native VFAT fixture payload");
+        failed = 1;
+    } else {
+        ssize_t size = syscall(SYS_read, fd, contents, sizeof(contents));
+        if (size != (ssize_t)(sizeof(expected) - 1)
+            || memcmp(contents, expected, sizeof(expected) - 1) != 0) {
+            fprintf(stderr, "FAIL: native VFAT fixture payload mismatch (read %zd bytes)\n", size);
+            failed = 1;
+        }
+        close(fd);
+    }
+
+    fd = syscall(SYS_openat, AT_FDCWD, new_file, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd >= 0 || errno != EROFS) {
+        fprintf(stderr, "FAIL: native readonly VFAT create returned %d (errno=%d), expected EROFS\n",
+                fd, fd < 0 ? errno : 0);
+        if (fd >= 0) close(fd);
+        failed = 1;
+    }
+    if (syscall(SYS_umount2, target, 0) < 0) {
+        perror("unmount native readonly VFAT");
+        return 1;
+    }
+    if (syscall(SYS_statfs, target, &mounted) < 0) {
+        perror("statfs after native VFAT unmount");
+        failed = 1;
+    } else if (mounted.f_type != underlying.f_type) {
+        fprintf(stderr, "FAIL: native VFAT unmount did not restore the underlying filesystem\n");
+        failed = 1;
+    }
+    fd = syscall(SYS_openat, AT_FDCWD, payload, O_RDONLY, 0);
+    if (fd >= 0 || errno != ENOENT) {
+        fprintf(stderr, "FAIL: native VFAT payload lookup after unmount returned %d (errno=%d), expected ENOENT\n",
+                fd, fd < 0 ? errno : 0);
+        if (fd >= 0) close(fd);
+        failed = 1;
+    }
+
+remove_target:
+    if (rmdir(target) < 0) {
+        perror("remove native VFAT mountpoint");
+        failed = 1;
+    }
+    if (!failed) puts("NATIVE_READONLY_VFAT_MOUNT_PASSED");
+    return failed;
+}
+
 static int verify_device_mount_permissions(void)
 {
     const char *dir = "/tmp/device-mount-check";
@@ -427,6 +557,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && (strcmp(argv[1], "--readonly-root") == 0
                      || strcmp(argv[1], "--physical-readonly-root") == 0)) {
         int physically_readonly = strcmp(argv[1], "--physical-readonly-root") == 0;
+        if (verify_automounted_partition_identity() != 0) return 1;
         if (verify_readonly_promotion("/", "/remount-payload", physically_readonly) != 0) return 1;
         puts(physically_readonly ? "PHYSICAL_READONLY_ROOT_PASSED" : "READONLY_ROOT_PROMOTION_PASSED");
         fflush(stdout);
@@ -447,7 +578,8 @@ int main(int argc, char **argv) {
          * exit and turn a successful check into an unrelated init panic. */
         for (;;) pause();
     }
-    if (verify_physical_readonly_mount() != 0 || verify_native_superblock_policy() != 0
+    if (verify_native_readonly_vfat() != 0
+        || verify_physical_readonly_mount() != 0 || verify_native_superblock_policy() != 0
         || verify_writable_backend_promotion() != 0
         || verify_remount_readonly_transition() != 0
         || verify_remount_atime_preservation() != 0

@@ -13,11 +13,17 @@
 //! the protocol that reports them.
 
 use alloc::{boxed::Box, sync::Arc};
-use core::{any::Any, fmt, time::Duration};
+use core::{any::Any, fmt, num::NonZeroU8, time::Duration};
 
 use enum_dispatch::enum_dispatch;
 
 use crate::{InterfaceId, NetError, NetResult};
+
+/// IPv4 TTL used by the stack when no per-socket override is configured.
+///
+/// This matches smoltcp's default for TCP and UDP; raw sockets use the same
+/// policy. An unset option remains unset until packet construction.
+pub const DEFAULT_IP_TTL: u8 = 64;
 
 /// Linux-like TCP connection state reported by TCP_INFO.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -253,9 +259,11 @@ define_options! {
     TcpCongestionControl(TcpCongestionControl),
 
     // ---- IP level options (IP_*) ----
-    Ttl(u8),
+    // None uses the stack default; Some always contains a valid wire TTL.
+    Ttl(Option<NonZeroU8>),
     IpTos(u8),
     RecvTtl(bool),
+    RecvPacketInfo(bool),
     RecvTos(bool),
     RecvTrafficClass(bool),
     RecvErr(bool),

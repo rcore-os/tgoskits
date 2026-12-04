@@ -365,8 +365,12 @@ jobs:
                 no_open_pr=true
               fi
             fi
+            if [ -n "$since_ref" ]; then
+              since_ref="$(python3 scripts/test/ci_git_base.py --base="$since_ref")" || since_ref=""
+            fi
             # A new topic must cover its entire branch, not just its last push.
-            # Keep the bounded checkout: unavailable ancestry means full CI.
+            # Fetch only a missing fixed PR base within the checkout's depth limit.
+            # Unavailable ancestry still means full CI.
             # Stale or ambiguous PR metadata is not evidence of a default-branch
             # target. Only a confirmed empty query may use that fork point.
             if [ "$no_open_pr" = true ] && [ -n "${DEFAULT_BRANCH:-}" ]; then

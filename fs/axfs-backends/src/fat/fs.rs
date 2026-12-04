@@ -141,7 +141,7 @@ impl FilesystemOps for FatFilesystem {
         let fs = self.inner.lock();
         let stats = fs.inner.stats().map_err(into_vfs_err)?;
         Ok(StatFs {
-            fs_type: 0x65735546, // fuse
+            fs_type: 0x4d44, // Linux MSDOS_SUPER_MAGIC
             block_size: stats.cluster_size() as _,
             blocks: stats.total_clusters() as _,
             blocks_free: stats.free_clusters() as _,

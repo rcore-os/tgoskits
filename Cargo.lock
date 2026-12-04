@@ -1059,6 +1059,7 @@ dependencies = [
  "lru 0.16.4",
  "miniz_oxide 0.9.1",
  "rdif-block",
+ "ruzstd 0.9.1",
  "scope-local",
 ]
 
@@ -1541,9 +1542,13 @@ dependencies = [
  "axfs-ramfs",
  "chrono",
  "log",
+ "lru 0.16.4",
+ "lzokay",
+ "miniz_oxide 0.9.1",
  "rsext4",
  "slab",
  "starry-fatfs",
+ "xz4rust",
 ]
 
 [[package]]
@@ -2292,6 +2297,7 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
  "rand_core 0.10.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -5238,6 +5244,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lzokay"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "953d350dc065718bb00b61ea2118274ffe2fdf6488f32f720422bcd1c9d6025f"
+dependencies = [
+ "zerocopy",
+]
+
+[[package]]
 name = "mac_address"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5731,7 +5746,7 @@ checksum = "ff76201f031d8863c38aa7f905eca4f53abbfa15f609db4277d44cd8938f33fe"
 dependencies = [
  "flate2",
  "memchr",
- "ruzstd",
+ "ruzstd 0.8.3",
 ]
 
 [[package]]
@@ -5742,7 +5757,7 @@ checksum = "271638cd5fa9cca89c4c304675ca658efc4e64a66c716b7cfe1afb4b9611dbbc"
 dependencies = [
  "flate2",
  "memchr",
- "ruzstd",
+ "ruzstd 0.8.3",
 ]
 
 [[package]]
@@ -5753,7 +5768,7 @@ checksum = "2e5a6c098c7a3b6547378093f5cc30bc54fd361ce711e05293a5cc589562739b"
 dependencies = [
  "flate2",
  "memchr",
- "ruzstd",
+ "ruzstd 0.8.3",
 ]
 
 [[package]]
@@ -7439,6 +7454,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ruzstd"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
+dependencies = [
+ "twox-hash",
+]
+
+[[package]]
 name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8038,6 +8062,7 @@ dependencies = [
  "anyhow",
  "arm-gic-driver",
  "ax-cpu",
+ "ax-crate-interface",
  "ax-lazyinit",
  "ax-percpu",
  "ax-riscv-plic",
@@ -8170,6 +8195,7 @@ dependencies = [
  "bitmaps",
  "bytemuck",
  "cfg-if",
+ "chacha20",
  "chrono",
  "crab-usb",
  "cvi-vdec-uapi",
@@ -8213,6 +8239,7 @@ dependencies = [
  "sg2002-tpu",
  "sg200x-bsp",
  "sg200x-jpu",
+ "sha2 0.10.9",
  "slab",
  "some-serial",
  "somehal",
@@ -8228,6 +8255,7 @@ dependencies = [
  "x86",
  "xmas-elf",
  "zerocopy",
+ "zeroize",
 ]
 
 [[package]]
@@ -10216,6 +10244,12 @@ checksum = "388c44dc09d76f1536602ead6d325eb532f5c122f17782bd57fb47baeeb767e2"
 dependencies = [
  "lzma-sys",
 ]
+
+[[package]]
+name = "xz4rust"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "606930b71bad6379f366994e4e6252a3462fa28bfc3695c33b07bef8f967d6d6"
 
 [[package]]
 name = "yansi"

@@ -51,7 +51,7 @@ impl File {
         // `write()` via the `access(FileFlags::APPEND)` branch). Setting
         // initial position to EOF would break read() on RDONLY|APPEND
         // (read sees EOF immediately) — see bug-open-rdonly-append-promotes-rw.
-        let position = if inner.location().flags().contains(NodeFlags::STREAM) {
+        let position = if inner.flags().contains(NodeFlags::STREAM) {
             None
         } else {
             Some(Mutex::new(0))
@@ -510,6 +510,233 @@ mod tests {
 
     fn test_entry(node: Arc<MetadataTrackingTestFile>) -> DirEntry {
         DirEntry::new_file(FileNode::new(node), Reference::root())
+    }
+
+    #[cfg(feature = "vfs")]
+    mod opened_operations {
+        use alloc::vec::Vec;
+        use core::sync::atomic::AtomicBool;
+
+        use axfs_ng_vfs::{
+            AccessPolicy, AllowAllPolicy, OpenAccess,
+            tree::{DirSchema, DirectRwFsFileOps, SimpleDir, SimpleFs, SpecialFsFile},
+        };
+
+        use super::*;
+
+        #[derive(Default)]
+        struct OpenState {
+            modes: std::sync::Mutex<Vec<OpenAccess>>,
+            active: AtomicUsize,
+            reject_write: AtomicBool,
+        }
+
+        struct OpenFile {
+            state: Arc<OpenState>,
+            contents: std::sync::Mutex<Vec<u8>>,
+            captured: bool,
+        }
+
+        impl DirectRwFsFileOps for OpenFile {
+            fn flags(&self) -> NodeFlags {
+                if self.captured {
+                    NodeFlags::NON_CACHEABLE | NodeFlags::PACKET
+                } else {
+                    NodeFlags::NON_CACHEABLE
+                }
+            }
+
+            fn open(&self, access: OpenAccess) -> VfsResult<Option<Self>> {
+                let mut modes = self.state.modes.lock().unwrap();
+                modes.push(access);
+                if access.contains(OpenAccess::WRITE)
+                    && self.state.reject_write.load(Ordering::Relaxed)
+                {
+                    return Err(VfsError::PermissionDenied);
+                }
+                self.state.active.fetch_add(1, Ordering::Relaxed);
+                Ok(Some(Self {
+                    state: self.state.clone(),
+                    contents: std::sync::Mutex::new(vec![modes.len() as u8]),
+                    captured: true,
+                }))
+            }
+
+            fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+                let contents = self.contents.lock().unwrap();
+                if offset >= contents.len() as u64 {
+                    return Ok(0);
+                }
+                let contents = &contents[offset as usize..];
+                let count = contents.len().min(buf.len());
+                buf[..count].copy_from_slice(&contents[..count]);
+                Ok(count)
+            }
+
+            fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
+                if offset != 0 || buf.last() == Some(&0xff) {
+                    return Err(VfsError::InvalidInput);
+                }
+                *self.contents.lock().unwrap() = buf.to_vec();
+                Ok(buf.len())
+            }
+        }
+
+        impl Drop for OpenFile {
+            fn drop(&mut self) {
+                if self.captured {
+                    self.state.active.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+        }
+
+        struct DenyAccess;
+
+        impl AccessPolicy for DenyAccess {
+            fn check_access(&self, _node: &Location, _required: NodePermission) -> VfsResult<()> {
+                Err(VfsError::PermissionDenied)
+            }
+
+            fn check_sticky_delete(&self, parent: &Location, node: &Location) -> VfsResult<()> {
+                AllowAllPolicy.check_sticky_delete(parent, node)
+            }
+
+            fn check_hard_link(&self, node: &Location) -> VfsResult<()> {
+                AllowAllPolicy.check_hard_link(node)
+            }
+        }
+
+        #[test]
+        fn opens_capture_authorized_io_without_replacing_inode_identity() {
+            let _guard = DROP_METADATA_UPDATE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let state = Arc::new(OpenState::default());
+            let captured = state.clone();
+            let filesystem = SimpleFs::new_with(
+                crate::filesystem_domain(),
+                "per-open-file-test".into(),
+                0,
+                move |fs| {
+                    let mut entries = DirSchema::new();
+                    entries.add(
+                        "view",
+                        SpecialFsFile::new_regular_with_perm(
+                            fs.clone(),
+                            OpenFile {
+                                state: captured,
+                                contents: std::sync::Mutex::new(vec![0]),
+                                captured: false,
+                            },
+                            NodePermission::from_bits_truncate(0o644),
+                        ),
+                    );
+                    SimpleDir::new_maker(fs, Arc::new(entries))
+                },
+            );
+            let location = Location::new(Mountpoint::new_root(&filesystem), filesystem.root_dir())
+                .lookup_no_follow("view")
+                .unwrap();
+            let open = |options: &OpenOptions| {
+                options
+                    .open_loc(location.clone())
+                    .unwrap()
+                    .into_file()
+                    .unwrap()
+            };
+            let mut read_write = OpenOptions::new();
+            read_write.read(true).write(true);
+            assert!(matches!(
+                read_write.open_loc_with_credentials(location.clone(), &DenyAccess),
+                Err(VfsError::PermissionDenied)
+            ));
+            assert!(state.modes.lock().unwrap().is_empty());
+
+            let first = open(&read_write);
+            let second = open(&read_write);
+            assert_eq!(state.active.load(Ordering::Relaxed), 2);
+            assert!(Arc::ptr_eq(
+                first.location().entry().as_file().unwrap().inner(),
+                location.entry().as_file().unwrap().inner()
+            ));
+            first.write_at(&[42][..], 0).unwrap();
+            let shared = first.backend().unwrap().clone();
+            let mut byte = [0];
+            shared.read_at(&mut byte[..], 0).unwrap();
+            assert_eq!(byte, [42]);
+            second.read_at(&mut byte[..], 0).unwrap();
+            assert_eq!(byte, [2]);
+
+            let payload = vec![7; ax_io::DEFAULT_BUF_SIZE + 128];
+            let mut invalid = vec![9; payload.len()];
+            *invalid.last_mut().unwrap() = 0xff;
+            assert_eq!(first.write_at(&payload[..], 0).unwrap(), payload.len());
+            let mut received = vec![0; payload.len()];
+            assert_eq!(first.read_at(&mut received[..], 0).unwrap(), payload.len());
+            assert_eq!(received, payload);
+            assert!(matches!(
+                first.write_at(&invalid[..], 0),
+                Err(VfsError::InvalidInput)
+            ));
+            assert_eq!(first.read_at(&mut received[..], 0).unwrap(), payload.len());
+            assert_eq!(received, payload);
+
+            let appender = open(OpenOptions::new().read(true).write(true).append(true));
+            assert_eq!(appender.write(&[11][..]).unwrap(), 1);
+            assert_eq!(appender.read_at(&mut byte[..], 0).unwrap(), 1);
+            assert_eq!(byte, [11]);
+            let mut input = &invalid[..];
+            assert!(matches!(
+                appender.write(&mut input),
+                Err(ax_io::Error::InvalidInput)
+            ));
+            assert_eq!(appender.read_at(&mut byte[..], 0).unwrap(), 1);
+            assert_eq!(byte, [11]);
+            let mut input = &payload[..];
+            assert_eq!(appender.write(&mut input).unwrap(), payload.len());
+            assert_eq!(
+                appender.read_at(&mut received[..], 0).unwrap(),
+                payload.len()
+            );
+            assert_eq!(received, payload);
+            drop(appender);
+            drop(first);
+            assert_eq!(state.active.load(Ordering::Relaxed), 2);
+            drop(shared);
+            assert_eq!(state.active.load(Ordering::Relaxed), 1);
+            drop(second);
+            assert_eq!(state.active.load(Ordering::Relaxed), 0);
+
+            state.reject_write.store(true, Ordering::Relaxed);
+            let mut write = OpenOptions::new();
+            write.write(true).truncate(true);
+            assert!(matches!(
+                write.open_loc(location.clone()),
+                Err(VfsError::PermissionDenied)
+            ));
+            assert_eq!(state.active.load(Ordering::Relaxed), 0);
+            let readonly = open(OpenOptions::new().read(true).truncate(true));
+            readonly.read_at(&mut byte[..], 0).unwrap();
+            assert_eq!(byte, [5]);
+            drop(readonly);
+            drop(open(OpenOptions::new().append(true)));
+            let captures = state.modes.lock().unwrap().len();
+            let path = open(OpenOptions::new().read(true).write(true).path(true));
+            assert!(path.is_path());
+            assert_eq!(state.modes.lock().unwrap().len(), captures);
+            assert_eq!(state.active.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                *state.modes.lock().unwrap(),
+                [
+                    OpenAccess::READ | OpenAccess::WRITE,
+                    OpenAccess::READ | OpenAccess::WRITE,
+                    OpenAccess::READ | OpenAccess::WRITE,
+                    OpenAccess::WRITE,
+                    OpenAccess::READ,
+                    OpenAccess::empty(),
+                ]
+            );
+        }
     }
 
     fn reset_drop_metadata_update_attempts() {

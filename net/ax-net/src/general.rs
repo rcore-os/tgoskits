@@ -56,6 +56,8 @@ pub(crate) struct GeneralOptions {
     ip_mtu_discover: AtomicU8,
     /// Whether recvmsg should report IPv4 TOS as IP_TOS ancillary data.
     recv_tos: AtomicBool,
+    /// Whether IPv4 destination/interface ancillary data is collected and reported.
+    recv_packet_info: AtomicBool,
     /// Whether recvmsg should report IPv6 traffic class as IPV6_TCLASS ancillary data.
     recv_traffic_class: AtomicBool,
     /// SO_PRIORITY value. ax-net stores it for Linux compatibility; packet
@@ -88,6 +90,7 @@ impl GeneralOptions {
             ip_tos: AtomicU8::new(0),
             ip_mtu_discover: AtomicU8::new(IP_PMTUDISC_WANT),
             recv_tos: AtomicBool::new(false),
+            recv_packet_info: AtomicBool::new(false),
             recv_traffic_class: AtomicBool::new(false),
             priority: AtomicI32::new(0),
 
@@ -167,6 +170,16 @@ impl GeneralOptions {
         self.recv_tos.store(enabled, Ordering::Relaxed);
     }
 
+    /// Returns whether IPv4 packet-information ancillary data is enabled.
+    pub fn recv_packet_info(&self) -> bool {
+        self.recv_packet_info.load(Ordering::Relaxed)
+    }
+
+    /// Updates the socket's IPv4 packet-information receive policy.
+    pub fn set_recv_packet_info(&self, enabled: bool) {
+        self.recv_packet_info.store(enabled, Ordering::Relaxed);
+    }
+
     /// Returns whether IPv6 traffic-class ancillary data is enabled for receive calls.
     pub fn recv_traffic_class(&self) -> bool {
         self.recv_traffic_class.load(Ordering::Relaxed)
@@ -232,6 +245,9 @@ impl Configurable for GeneralOptions {
             }
             O::RecvTos(enabled) => {
                 **enabled = self.recv_tos();
+            }
+            O::RecvPacketInfo(enabled) => {
+                **enabled = self.recv_packet_info();
             }
             O::RecvTrafficClass(enabled) => {
                 **enabled = self.recv_traffic_class();
@@ -301,6 +317,9 @@ impl Configurable for GeneralOptions {
             }
             O::RecvTos(enabled) => {
                 self.set_recv_tos(*enabled);
+            }
+            O::RecvPacketInfo(enabled) => {
+                self.set_recv_packet_info(*enabled);
             }
             O::RecvTrafficClass(enabled) => {
                 self.set_recv_traffic_class(*enabled);

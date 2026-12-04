@@ -28,6 +28,37 @@ static int has_mount_option(const char *options, const char *expected) {
     return 0;
 }
 
+static int check_alias_unmount_preserves_nested_mount(void) {
+    const char *parent = "/bind_src/parent";
+    const char *nested = "/bind_src/parent/nested";
+    const char *alias = "/bind_alias";
+    if (mkdir(parent, 0755) != 0 || mkdir(nested, 0755) != 0 || mkdir(alias, 0755) != 0 ||
+        syscall(SYS_mount, "tmpfs", nested, "tmpfs", 0, NULL) != 0)
+        return 1;
+    int fd = open("/bind_src/parent/nested/marker", O_WRONLY | O_CREAT, 0600);
+    if (fd < 0)
+        return 1;
+    int ok = write(fd, "mounted", 7) == 7;
+    close(fd);
+    struct stat before, after;
+    if (!ok || stat(nested, &before) != 0 ||
+        syscall(SYS_mount, "/bind_src", alias, NULL, MS_BIND, NULL) != 0 ||
+        syscall(SYS_umount2, alias, 0) != 0 || stat(nested, &after) != 0 ||
+        before.st_dev != after.st_dev)
+        return 1;
+    char bytes[8] = {0};
+    fd = open("/bind_src/parent/nested/marker", O_RDONLY);
+    if (fd < 0)
+        return 1;
+    ok = read(fd, bytes, sizeof(bytes)) == 7 && memcmp(bytes, "mounted", 7) == 0;
+    close(fd);
+    unlink("/bind_src/parent/nested/marker");
+    if (syscall(SYS_umount2, nested, 0) != 0)
+        return 1;
+    rmdir(nested); rmdir(parent); rmdir(alias);
+    return ok ? 0 : 1;
+}
+
 /* Read through the real procfs boundary after changing the process root.
  * The namespace still contains the original root and /bind_src mounts. */
 static int check_rooted_mounts(const char *path, int mountinfo) {
@@ -219,6 +250,11 @@ int main(void) {
     }
 
     if (check_chroot_mount_visibility() != 0) {
+        return 1;
+    }
+
+    if (check_alias_unmount_preserves_nested_mount() != 0) {
+        perror("FAIL: alias unmount lost nested mount");
         return 1;
     }
 

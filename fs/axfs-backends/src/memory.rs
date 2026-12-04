@@ -19,6 +19,7 @@ pub fn tmpfs_with_limits(bytes: Option<u64>, inodes: Option<NonZeroU64>) -> File
         filesystem_domain(),
         MemoryKind::Tmpfs { bytes, inodes },
         resident_file,
+        ax_fs_ng::os::wall_time,
     )
     .0
 }
@@ -29,12 +30,33 @@ pub fn tmpfs_with_handle() -> (Filesystem, Arc<MemoryFs>) {
         bytes: None,
         inodes: None,
     };
-    MemoryFs::create(filesystem_domain(), kind, resident_file)
+    MemoryFs::create(
+        filesystem_domain(),
+        kind,
+        resident_file,
+        ax_fs_ng::os::wall_time,
+    )
+}
+
+/// Creates the writable device namespace, retaining its registration handle.
+pub fn devtmpfs_with_handle() -> (Filesystem, Arc<MemoryFs>) {
+    MemoryFs::create(
+        filesystem_domain(),
+        MemoryKind::Devtmpfs,
+        resident_file,
+        ax_fs_ng::os::wall_time,
+    )
 }
 
 /// Creates an empty ramfs filesystem.
 pub fn ramfs() -> Filesystem {
-    MemoryFs::create(filesystem_domain(), MemoryKind::Ramfs, resident_file).0
+    MemoryFs::create(
+        filesystem_domain(),
+        MemoryKind::Ramfs,
+        resident_file,
+        ax_fs_ng::os::wall_time,
+    )
+    .0
 }
 
 fn resident_file(quota: QuotaCharge, data: &mut TypeMap) -> Box<dyn FileStorage> {
@@ -82,6 +104,72 @@ mod tests {
     use axfs_ng_vfs::{CreateAttr, CreateSpec, NodePermission, VfsError};
 
     use super::*;
+
+    #[test]
+    fn device_retirement_preserves_renames_and_user_replacements() {
+        let (filesystem, memory) = devtmpfs_with_handle();
+        let root = filesystem.root_dir();
+        let directory = root.as_dir().unwrap();
+        let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o600), 123, 456);
+        let source = directory
+            .create(
+                "source",
+                CreateSpec::CharacterDevice(axfs_ng_vfs::DeviceId::new(1, 3)),
+                attr,
+            )
+            .unwrap();
+        let device = memory
+            .install_special_node(&root, "device", &source)
+            .unwrap();
+        let alias = directory.link("alias", &device).unwrap();
+        directory.rename("device", directory, "renamed").unwrap();
+        let replacement = directory
+            .create("device", CreateSpec::Regular, attr)
+            .unwrap();
+        replacement
+            .as_file()
+            .unwrap()
+            .write_at(b"user payload", 0)
+            .unwrap();
+
+        assert_eq!(
+            memory.retire_device_node(&root, "device", &device),
+            Err(VfsError::NotFound)
+        );
+        let mut bytes = [0; 12];
+        assert_eq!(
+            directory
+                .lookup("device")
+                .unwrap()
+                .as_file()
+                .unwrap()
+                .read_at(&mut bytes, 0),
+            Ok(12)
+        );
+        assert_eq!(&bytes, b"user payload");
+        assert_eq!(directory.lookup("renamed").unwrap().inode(), device.inode());
+        let before = alias.metadata().unwrap();
+        assert_eq!(
+            (before.uid, before.gid, before.mode.bits()),
+            (123, 456, 0o600)
+        );
+        memory
+            .retire_device_node(&root, "renamed", &device)
+            .unwrap();
+        assert!(matches!(
+            directory.lookup("renamed"),
+            Err(VfsError::NotFound)
+        ));
+        let retired = alias.metadata().unwrap();
+        assert_eq!((retired.uid, retired.gid, retired.mode.bits()), (0, 0, 0));
+        assert_eq!(retired.nlink, 1);
+        directory.unlink("alias", false).unwrap();
+        assert_eq!(device.metadata().unwrap().nlink, 0);
+        assert!(matches!(
+            memory.install_special_node(&root, "device", &source),
+            Err(VfsError::AlreadyExists)
+        ));
+    }
 
     #[test]
     fn symlink_quota_failure_preserves_the_directory() {
