@@ -26,18 +26,20 @@ Linux 配置保留 `clk_ignore_unused` 和 `pd_ignore_unused`，防止启动末�
 
 ### 1.2 客户机镜像
 
-下面保留原有板端部署路径。感知程序、Linux 内核及配套 BAR2 驱动、Zephyr 控制固件和 DTB 均须由外部工程提供。原镜像使用旧发布/订阅接口，当前缺少按 `ivshmem.h` 迁移并通过本场景验收的配套产物。
+感知程序、Linux 内核及配套 BAR2 驱动、Zephyr 控制固件和 DTB 由 TGOSImages 与 AKA 提供。两端感知和控制程序须使用同一版 `ivshmem.h`，新产物须通过本场景的实板验收。
 
-Axvisor 从宿主文件系统加载 Linux 内核、initramfs 和 Zephyr 镜像。`prepare_guest_payload()` 在构建机本地存在对应文件时把启动资源复制进宿主 initramfs；板端已提供的绝对路径保留原值，由 CI 与板端宿主环境在宿主文件系统上在位提供。这两个客户机配置统一引用板端 `/guest` 路径：
+部署时在开发板的 AxVisor 宿主文件系统准备 `/guest/robot-dual/`。`guest.toml` 的 `kernel_path`、`ramdisk_path` 和共用的 Zephyr 配置指向这些板端文件。
 
 ```text
-/guest/linux/orangepi-5-plus-6.1.99-axivc
-/guest/linux/initramfs.cpio
-/guest/zephyr/orangepi-robot-control-sdk
-/guest/zephyr/orangepi-robot-control-sdk.dtb
+/guest/robot-dual/linux/Image
+/guest/robot-dual/linux/initramfs.cpio
+/guest/robot-dual/zephyr/orangepi-robot-control-sdk.bin
+/guest/robot-dual/zephyr/orangepi-robot-control-sdk.dtb
 ```
 
-这些文件由板端 CI 或板卡制作环境放置在宿主 `/guest` 下；文件缺失或为空会在启动对应客户机时失败。
+Linux `dtb_load_addr` 为 `0xbfe0_0000`，在首段保留内存的末尾，低于次段的 initramfs 起点 `0xc000_0000`。Zephyr 共用的 `dtb_load_addr` 为 `0x47e0_0000`，在 128 MiB 客户机内存的末尾。
+
+部署包使用最小的 `initramfs.cpio`，其中没有 `/init`。Linux 内核按 `guest.toml` 的 `root=` 挂载 SD 根分区，再启动该分区上的 `/sbin/init`。
 
 Zephyr 控制镜像通过 `tgosimages` 的机器人应用入口构建，不从某个开发者的 AKA 工作目录
 直接产出：
@@ -45,17 +47,20 @@ Zephyr 控制镜像通过 `tgosimages` 的机器人应用入口构建，不从�
 ```bash
 # 在 tgosimages 仓库根目录执行
 ./scripts/apps/aka-rk3588-zephyr.sh \
+  --images-dir IMAGES/orangepi/dualguest-robot \
   --image-name orangepi-robot-control-sdk
 ```
 
 对应产物为：
 
 ```text
-IMAGES/orangepi/zephyr/orangepi-robot-control-sdk
-IMAGES/orangepi/zephyr/orangepi-robot-control-sdk.dtb
+IMAGES/orangepi/dualguest-robot/orangepi-robot-control-sdk.bin
+IMAGES/orangepi/dualguest-robot/orangepi-robot-control-sdk.dtb
 ```
 
-Linux 根文件系统应包含用当前内核构建树编译的 `ivshmem.ko`、已迁移的感知程序、模型和运行脚本。客户机发布包负责安装这些内容。内核文件名沿用板端已有的部署路径，启用这个场景仍要求替换为配套产物。
+构建入口要求 `--images-dir` 指向新目录。把同一次构建的 `.bin` 和 `.dtb` 复制到板端 `/guest/robot-dual/zephyr/`。该 DTB 保留 ITS，由 AxVisor 填入运行时 PCI 主桥与 MSI 路由。
+
+Linux 客户机内核需要内建 `CONFIG_PCI_HOST_GENERIC=y` 来枚举 AxVisor 的 ECAM 主桥，并启用 `CONFIG_PCI_MSI=y` 和 `CONFIG_ARM_GIC_V3_ITS_PCI=y`。Linux 根文件系统应包含同一构建的内核模块和 `ivshmem.ko`，以及 Linux 版感知程序、模型和运行脚本。
 
 ### 1.3 SD 存储约定
 

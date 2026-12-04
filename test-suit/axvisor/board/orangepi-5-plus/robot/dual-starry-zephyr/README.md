@@ -24,36 +24,30 @@
 
 ## 构建客户机镜像
 
-StarryOS 由当前 TGOSKits checkout 构建并打入 AxVisor 宿主 initramfs，确保 CI 使用本次源码生成的
-客户机。单 vCPU 配置保留原有核心分配，日志级别为 Warn，避免逐帧内核日志进入性能测量。
+TGOSImages 使用 TGOSKits 的测例配方构建 StarryOS。配方保留单 vCPU 的核心分配，日志级别为 Warn，避免逐帧内核日志进入性能测量。
 
 ```bash
-# 在 tgoskits 仓库根目录执行，顺序与 CI 一致
-cargo xtask starry build \
+# 在 tgosimages 仓库根目录执行
+./scripts/os/starry.sh orangepi-5-plus \
+  --source-mode local --src-dir ../tgoskits \
   --config test-suit/axvisor/board/orangepi-5-plus/robot/dual-starry-zephyr/starry-guest-build.toml \
-  --smp 1
-cargo xtask axvisor build \
-  --arch aarch64 \
-  --config test-suit/axvisor/board/orangepi-5-plus/robot/dual-starry-zephyr/build-aarch64-unknown-none-softfloat.toml
+  --images-dir IMAGES/orangepi/dualguest-robot-starry \
+  --image-name starryos.bin --smp 1
 ```
 
-StarryOS 产物为 `target/aarch64-unknown-none-softfloat/release/starryos.bin`；修改客户机
-源码后需依次重新构建 StarryOS 和 AxVisor。DTB GPA 由准备后的客户机内存布局自动选择。
+将生成的内核复制到板端 `/guest/robot-dual/starry/starryos.bin`。`guests/starry/guest.toml` 从这个位置读取内核，`dtb_load_addr = 0x4fe0_0000` 对应首段保留内存的最后 2 MiB。
 
 Zephyr 继续使用 TGOSImages 的标准构建入口：
 
 ```bash
 # 在 tgosimages 仓库根目录执行
-./scripts/apps/aka-rk3588-zephyr.sh --image-name orangepi-robot-control-sdk
+./scripts/apps/aka-rk3588-zephyr.sh \
+  --images-dir IMAGES/orangepi/dualguest-robot \
+  --image-name orangepi-robot-control-sdk
 ```
 
 该入口使用 TGOSImages 管理的 Zephyr、补丁和工具链，并调用 AKA 控制应用及其传输适配。
-产物为 `IMAGES/orangepi/zephyr/orangepi-robot-control-sdk` 及同名 `.dtb`；本场景的
-VM 配置按板端绝对路径 `/guest/zephyr/...` 引用它们，由 CI 与板端宿主环境在位提供
-（构建机本地存在同路径文件时也会被复制进宿主 initramfs）。它们须与感知程序、模型、
-脚本和机器人标定保持匹配。记录各仓库版本和未提交补丁；已有 checkout 不会被构建脚本
-自动更新或清理。客户机启动镜像与 Axvisor 一起通过宿主 initramfs 上传；用户态资产仍需
-预先安装到客户机根文件系统，并完成 `sync`。
+把同一次构建的 `orangepi-robot-control-sdk.bin` 和 `orangepi-robot-control-sdk.dtb` 复制到板端 `/guest/robot-dual/zephyr/`。共用的 Zephyr 配置使用 `dtb_load_addr = 0x47e0_0000`，在客户机内存的最后 2 MiB。StarryOS 版感知程序、模型、脚本和现场机器人标定须在客户机根文件系统就位，并完成 `sync`。
 
 ## 构建与启动 AxVisor
 
@@ -120,7 +114,7 @@ StarryOS 测试 Shell 出现 `root@starry:` 前缀的提示符后，board 配置
 10 秒内未收到确认也会失败。随后使用固定绝对路径运行，不依赖前一步的 shell 变量：
 
 ```sh
-/home/orangepi/robot-ci/aka-rk3588-dual/run_dual_pick_ci_once.sh --min-fps 28
+/home/orangepi/robot-ci/aka-rk3588-dual-starry/run_dual_pick_ci_once.sh --min-fps 28
 ```
 
 感知端和控制端按以下顺序处理消息和失败：
@@ -153,10 +147,7 @@ NPU 调用错误、ivshmem 发送失败或丢帧、执行器读写/反馈错误�
 地面行驶、长期稳定性或硬件急停。
 
 本 SD 场景使用板卡类型 `OrangePi-5-Plus-Robot-UART6`，与 Linux + Zephyr 场景顺序
-共用同一块板。CI 从当前 checkout 构建 StarryOS 并嵌入 AxVisor，确保源码修改得到测试。
-感知程序、Zephyr 镜像和 CI 脚本须配套更新。board 入口以 `shell_check_steps`
-逐步注入短命令。双客户机运行目录 `/home/orangepi/robot-ci/aka-rk3588-dual` 独立于
-单客户机 `/home/orangepi/robot-ci/aka-rk3588` 与通用 `/home/orangepi/robot/aka-rk3588`。
+共用同一块板。更新 StarryOS 内核时，随相应的感知程序与 Zephyr 镜像更新板端部署。board 入口以 `shell_check_steps` 逐步注入短命令。StarryOS 运行目录为 `/home/orangepi/robot-ci/aka-rk3588-dual-starry`，可在同一 SD 根上与 Linux 版 `/home/orangepi/robot-ci/aka-rk3588-dual` 并存。
 
 ## 如需迁移到 eMMC
 
@@ -166,7 +157,7 @@ UART6 或内存布局，但迁移时必须：
 1. 创建 eMMC 专用 board type 和 board 配置，不与 SD CI 共用板卡池。
 2. 根据 U-Boot 和 AxVisor 中的实际枚举结果，删除 SD 专用的显式
    `setenv bootargs`，或将它改为 eMMC 宿主根分区。
-3. 在构建机准备 Zephyr 启动镜像，将用户态运行包和机器人标定部署到 eMMC 根文件系统，
+3. 在 eMMC 宿主根文件系统准备 StarryOS 和 Zephyr 的启动镜像，将用户态运行包和机器人标定部署到客户机根文件系统，
    完成 `sync` 后再冷启动。
 4. 保留 `guests/starry/guest.toml` 中的 UART6、PCIe PHY、USB0 控制器和 Combo PHY 排除项。
 5. 重新验证根分区、摄像头、NPU、ivshmem、UART6、网络 Shell 和完整
