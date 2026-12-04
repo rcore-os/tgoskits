@@ -3,11 +3,14 @@
 mod http;
 mod json;
 mod l2;
+mod l3;
 mod mock;
+mod pty;
+mod workdir;
 
 use std::{path::PathBuf, process::ExitCode};
 
-fn parse_l2_args<I>(mut args: I) -> Result<(Option<PathBuf>, String), String>
+fn parse_common_args<I>(subcmd: &str, mut args: I) -> Result<(Option<PathBuf>, String), String>
 where
     I: Iterator<Item = String>,
 {
@@ -28,7 +31,7 @@ where
                     .ok_or_else(|| "--claude-bin requires an executable path".to_string())?;
             }
             other => {
-                return Err(format!("unknown l2 option: {other}"));
+                return Err(format!("unknown {subcmd} option: {other}"));
             }
         }
     }
@@ -39,15 +42,21 @@ where
 fn dispatch() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let Some(subcmd) = args.next() else {
-        return Err("usage: claude-code-runner <l2> [options]".to_string());
+        return Err("usage: claude-code-runner <l2|l3> [options]".to_string());
     };
 
     match subcmd.as_str() {
         "l2" => {
-            let (workdir, claude_bin) = parse_l2_args(args)?;
+            let (workdir, claude_bin) = parse_common_args("l2", args)?;
             l2::run_l2(workdir, &claude_bin)
         }
-        other => Err(format!("unknown subcommand '{other}'; expected 'l2'")),
+        "l3" => {
+            let (workdir, claude_bin) = parse_common_args("l3", args)?;
+            l3::run_l3(workdir, &claude_bin)
+        }
+        other => Err(format!(
+            "unknown subcommand '{other}'; expected 'l2' or 'l3'"
+        )),
     }
 }
 

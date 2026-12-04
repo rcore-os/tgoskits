@@ -62,7 +62,7 @@ find_qemu_runner() {
 ensure_host_tools() {
     local missing=()
     local cmd
-    for cmd in cargo curl sha256sum install readelf debugfs truncate e2fsck resize2fs dumpe2fs; do
+    for cmd in cargo rustc curl sha256sum install readelf debugfs truncate e2fsck resize2fs dumpe2fs; do
         command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
     done
 
@@ -419,17 +419,32 @@ prepare_guest_tools() {
 build_runner() {
     echo "prebuild: building claude-code-runner (x86_64-unknown-linux-musl)..."
     (
+        # Isolate the standalone guest runner from ambient host/kernel RUSTFLAGS
+        # so host-arch flags cannot poison or shadow target-specific musl flags.
+        unset CARGO_ENCODED_RUSTFLAGS RUSTFLAGS
+
         if [[ -z "${CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER:-}" ]]; then
-            if command -v x86_64-linux-musl-gcc >/dev/null 2>&1; then
-                export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=x86_64-linux-musl-gcc
-            elif [[ -x /opt/x86_64-linux-musl-cross/bin/x86_64-linux-musl-gcc ]]; then
-                export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=/opt/x86_64-linux-musl-cross/bin/x86_64-linux-musl-gcc
+            local rustc_sysroot host_triple sysroot_lld
+            rustc_sysroot="$(rustc --print sysroot)"
+            host_triple="$(rustc -vV | awk '$1 == "host:" { print $2 }')"
+            sysroot_lld="${rustc_sysroot}/lib/rustlib/${host_triple}/bin/rust-lld"
+
+            # Prefer rustc's bundled rust-lld across all host architectures so
+            # distro x86_64-linux-musl-gcc wrappers (e.g. Arch) cannot emit a
+            # broken hybrid ELF with PT_INTERP=/lib/ld-musl-x86_64.so.1 + rcrt1.
+            if [[ -x "$sysroot_lld" ]]; then
+                export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER="$sysroot_lld"
+                export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="${CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS:+${CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS} }-C linker-flavor=ld.lld"
+            elif command -v rust-lld >/dev/null 2>&1; then
+                export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
+                export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="${CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS:+${CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS} }-C linker-flavor=ld.lld"
             elif [[ "$host_arch" != "x86_64" ]]; then
-                if command -v rust-lld >/dev/null 2>&1; then
-                    export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
-                    export RUSTFLAGS="${RUSTFLAGS:-} -C linker-flavor=ld.lld"
+                if command -v x86_64-linux-musl-gcc >/dev/null 2>&1; then
+                    export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=x86_64-linux-musl-gcc
+                elif [[ -x /opt/x86_64-linux-musl-cross/bin/x86_64-linux-musl-gcc ]]; then
+                    export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=/opt/x86_64-linux-musl-cross/bin/x86_64-linux-musl-gcc
                 else
-                    echo "error: x86_64-linux-musl-gcc or rust-lld is required to link x86_64-unknown-linux-musl on $host_arch" >&2
+                    echo "error: rust-lld or x86_64-linux-musl-gcc is required to link x86_64-unknown-linux-musl on $host_arch" >&2
                     exit 1
                 fi
             fi
@@ -442,11 +457,17 @@ build_runner() {
             --target x86_64-unknown-linux-musl \
             --target-dir "$workspace/target/claude-code/runner-target"
     )
+    local runner_bin="$workspace/target/claude-code/runner-target/x86_64-unknown-linux-musl/release/claude-code-runner"
+    local phdrs
+    phdrs="$(readelf -lW "$runner_bin")"
+    if awk '$1 == "INTERP" { found = 1 } END { exit !found }' <<< "$phdrs"; then
+        echo "error: claude-code-runner must be statically linked without PT_INTERP" >&2
+        exit 1
+    fi
     install -Dm0755 \
-        "$workspace/target/claude-code/runner-target/x86_64-unknown-linux-musl/release/claude-code-runner" \
+        "$runner_bin" \
         "$overlay_dir/usr/local/bin/claude-code-runner"
 }
-
 write_smoke_script() {
     mkdir -p "$overlay_dir/usr/bin"
     cat << 'SMOKE' > "$overlay_dir/usr/bin/claude-code-offline-smoke.sh"
@@ -455,6 +476,7 @@ set -eu
 
 L1_OK=0
 L2_OK=0
+L3_OK=0
 WORK="/tmp/claude-l1-home"
 
 cleanup() {
@@ -464,6 +486,9 @@ cleanup() {
     fi
     if [ "$L2_OK" -ne 1 ]; then
         echo "STARRY_CLAUDE_CODE_L2_FAILED"
+    fi
+    if [ "$L3_OK" -ne 1 ]; then
+        echo "STARRY_CLAUDE_CODE_L3_FAILED"
     fi
 }
 trap cleanup EXIT INT TERM
@@ -512,6 +537,9 @@ echo "STARRY_CLAUDE_CODE_L1_PASSED"
 
 /usr/local/bin/claude-code-runner l2
 L2_OK=1
+
+/usr/local/bin/claude-code-runner l3
+L3_OK=1
 SMOKE
     chmod 0755 "$overlay_dir/usr/bin/claude-code-offline-smoke.sh"
 }
@@ -553,4 +581,4 @@ prepare_guest_tools
 build_runner
 write_smoke_script
 ensure_rootfs_capacity
-echo "prebuild: claude-code L1+L2 overlay ready in $overlay_dir"
+echo "prebuild: claude-code L1+L2+L3 overlay ready in $overlay_dir"
