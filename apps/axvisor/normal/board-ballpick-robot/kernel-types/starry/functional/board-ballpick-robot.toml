@@ -20,14 +20,14 @@ timeout = 60
 # The preceding step consumed the first part of the same prompt.
 shell_prefix = "~#"
 shell_cmd = '''
-sh -s -- starry-functional 10.3.10.60 <<'GUEST_CASE'
+sh -s -- 10.3.10.60 <<'GUEST_CASE'
 #!/bin/sh
 # Run inside the selected guest. Exit status and result data both gate success.
 set -eu
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
-case_name=${1:?Missing case name}
-ping_target=${2:-}
+case_name=starry-functional
+ping_target=${1:?Missing ping target}
 mkdir -p /var/tmp/kernel-types
 results=$(mktemp -d "/var/tmp/kernel-types/$case_name.XXXXXX")
 cleanup() {
@@ -52,30 +52,18 @@ trap on_exit EXIT
 trap 'exit 130' INT
 trap 'exit 143' HUP TERM
 
-functional() {
-    test -n "$ping_target"
-    uname -a
-    cat /proc/cpuinfo
-    grep -q '^processor' /proc/cpuinfo
-    echo 'Hello, StarryOS!' >"$results/file.txt"
-    test "$(cat "$results/file.txt")" = 'Hello, StarryOS!'
-    sync
-    if [ "$case_name" = linux-functional ]; then
-        n=$(ls /sys/class/net | grep -v '^lo$' | head -n 1)
-        test -n "$n"
-        ip link set "$n" up
-        if ! ip -4 -o addr show dev "$n" scope global | grep -q ' inet '; then
-            timeout 45 /sbin/dhclient -1 "$n" >"$results/dhcp.log" 2>&1
-        fi
-    fi
-    ip -brief address
-    ip route
-    ping -n -c 5 -W 2 -w 15 "$ping_target" >"$results/ping.log" 2>&1
-    cat "$results/ping.log"
-    grep -Eq '(^|[ ,])0% packet loss' "$results/ping.log"
-}
+uname -a
+cat /proc/cpuinfo
+grep -q '^processor' /proc/cpuinfo
+echo 'Hello, StarryOS!' >"$results/file.txt"
+test "$(cat "$results/file.txt")" = 'Hello, StarryOS!'
+sync
+ip -brief address
+ip route
+ping -n -c 5 -W 2 -w 15 "$ping_target" >"$results/ping.log" 2>&1
+cat "$results/ping.log"
+grep -Eq '(^|[ ,])0% packet loss' "$results/ping.log"
 
-functional
 cleanup
 trap - EXIT HUP INT TERM
 printf '\nCASE_%s case=%s results=%s\n' PASSED "$case_name" "$results"
