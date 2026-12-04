@@ -24,6 +24,7 @@
 #include <linux/refcount.h>
 #include <linux/slab.h>
 #include <linux/types.h>
+#include <linux/version.h>
 
 #define TGOS_IVSHMEM_VENDOR_ID 0x1af4
 #define TGOS_IVSHMEM_DEVICE_ID 0x1110
@@ -482,8 +483,14 @@ static int tgos_ivshmem_mmap(struct file *file, struct vm_area_struct *vma)
 	}
 
 	vma->vm_ops = &tgos_ivshmem_vm_ops;
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 3, 0)
+	/* The RK3588 6.1 kernel predates the VMA flag setters. */
+	vma->vm_flags |= VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP;
+	vma->vm_flags &= ~VM_MAYEXEC;
+#else
 	vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
 	vm_flags_clear(vma, VM_MAYEXEC);
+#endif
 	ret = 0;
 
 out_unlock:
