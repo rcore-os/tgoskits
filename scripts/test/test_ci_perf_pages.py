@@ -81,7 +81,7 @@ class FetchPublishedFileTests(unittest.TestCase):
             raise urllib.error.HTTPError(request.full_url, 404, "not found", {}, None)
 
         result = ci_perf_pages.fetch_published_file(
-            "https://example.test", "index.html", "1-1", opener=opener
+            "https://example.test", "history.json", "1-1", opener=opener
         )
 
         self.assertEqual(result.status, 404)
@@ -93,7 +93,7 @@ class FetchPublishedFileTests(unittest.TestCase):
 
         with self.assertRaises(ci_perf_pages.PagesError):
             ci_perf_pages.fetch_published_file(
-                "https://example.test", "index.html", "1-1", opener=opener
+                "https://example.test", "history.json", "1-1", opener=opener
             )
 
 
@@ -123,78 +123,77 @@ class PrepareDashboardTests(unittest.TestCase):
 
         return git
 
-    def test_published_double_200_is_preserved_verbatim(self) -> None:
+    def legacy_git(self, history: bytes | None):
+        def git(args: list[str]):
+            if args[:2] == ["fetch", "--depth=1"]:
+                return 0, b""
+            if args == ["show", "FETCH_HEAD:history.json"]:
+                if history is None:
+                    return 1, b""
+                return 0, history
+            raise AssertionError(args)
+
+        return git
+
+    def history_path(self) -> Path:
+        return self.output_dir / "benchmark" / "history.json"
+
+    def test_published_history_is_preserved_verbatim(self) -> None:
         history = b'{"axvisor": [{"date": "2026-09-01"}]}\n'
-        index = b"<html>published</html>\n"
 
         ci_perf_pages.prepare_dashboard(
             self.config(),
-            fetch_file=fetch_map(
-                {"history.json": remote(200, history), "index.html": remote(200, index)}
-            ),
+            fetch_file=fetch_map({"history.json": remote(200, history)}),
             git=self.unreachable_git(),
         )
 
-        out = self.output_dir / "benchmark"
-        self.assertEqual((out / "history.json").read_bytes(), history)
-        self.assertEqual((out / "index.html").read_bytes(), index)
+        self.assertEqual(self.history_path().read_bytes(), history)
+        # The page itself comes from the Docusaurus build.
+        self.assertFalse((self.output_dir / "benchmark" / "index.html").exists())
 
-    def test_partial_published_state_does_not_read_legacy_branch(self) -> None:
-        with self.assertRaises(ci_perf_pages.PagesError):
-            ci_perf_pages.prepare_dashboard(
-                self.config(),
-                fetch_file=fetch_map(
-                    {
-                        "history.json": remote(200, b"{}"),
-                        "index.html": remote(404, None),
-                    }
-                ),
-                git=self.unreachable_git(),
-            )
+    def test_only_the_history_file_is_fetched(self) -> None:
+        requested: list[str] = []
 
-    def test_double_404_with_unavailable_legacy_fails(self) -> None:
+        def fetch(base_url: str, filename: str, buster: str):
+            requested.append(filename)
+            return remote(200, b"{}")
+
+        ci_perf_pages.prepare_dashboard(
+            self.config(), fetch_file=fetch, git=self.unreachable_git()
+        )
+
+        self.assertEqual(requested, ["history.json"])
+
+    def test_published_404_with_unavailable_legacy_fails(self) -> None:
         def missing_git(args: list[str]):
             return 1, b""
 
         with self.assertRaises(ci_perf_pages.PagesError):
             ci_perf_pages.prepare_dashboard(
                 self.config(),
-                fetch_file=fetch_map(
-                    {
-                        "history.json": remote(404, None),
-                        "index.html": remote(404, None),
-                    }
-                ),
+                fetch_file=fetch_map({"history.json": remote(404, None)}),
                 git=missing_git,
             )
 
-    def test_double_404_with_complete_legacy_is_copied(self) -> None:
-        history = b'[{"date": "2026-09-01", "revision": "legacy", "metrics": []}]\n'
-        index = b"<html>legacy</html>\n"
+    def test_published_404_with_empty_legacy_history_fails(self) -> None:
+        with self.assertRaises(ci_perf_pages.PagesError):
+            ci_perf_pages.prepare_dashboard(
+                self.config(),
+                fetch_file=fetch_map({"history.json": remote(404, None)}),
+                git=self.legacy_git(b""),
+            )
 
-        def git(args: list[str]):
-            if args[:2] == ["fetch", "--depth=1"]:
-                return 0, b""
-            if args == ["show", "FETCH_HEAD:history.json"]:
-                return 0, history
-            if args == ["show", "FETCH_HEAD:index.html"]:
-                return 0, index
-            raise AssertionError(args)
+    def test_published_404_with_legacy_history_is_copied(self) -> None:
+        history = b'[{"date": "2026-09-01", "revision": "legacy", "metrics": []}]\n'
 
         ci_perf_pages.prepare_dashboard(
             self.config(),
-            fetch_file=fetch_map(
-                {
-                    "history.json": remote(404, None),
-                    "index.html": remote(404, None),
-                }
-            ),
-            git=git,
+            fetch_file=fetch_map({"history.json": remote(404, None)}),
+            git=self.legacy_git(history),
         )
 
-        out = self.output_dir / "benchmark"
-        self.assertEqual((out / "history.json").read_bytes(), history)
-        self.assertEqual((out / "index.html").read_bytes(), index)
+        self.assertEqual(self.history_path().read_bytes(), history)
+        self.assertFalse((self.output_dir / "benchmark" / "index.html").exists())
 
     def test_fetch_failure_stops_preparation(self) -> None:
         with self.assertRaises(ci_perf_pages.PagesError):
@@ -204,6 +203,12 @@ class PrepareDashboardTests(unittest.TestCase):
                     {"history.json": ci_perf_pages.PagesError("network down")}
                 ),
                 git=self.unreachable_git(),
+            )
+
+    def test_empty_base_url_fails(self) -> None:
+        with self.assertRaises(ci_perf_pages.PagesError):
+            ci_perf_pages.prepare_dashboard(
+                self.config(base_url=""), git=self.unreachable_git()
             )
 
     def test_legacy_array_merges_starry_without_dropping_axvisor(self) -> None:
@@ -225,33 +230,17 @@ class PrepareDashboardTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-        def git(args: list[str]):
-            if args[:2] == ["fetch", "--depth=1"]:
-                return 0, b""
-            if args == ["show", "FETCH_HEAD:history.json"]:
-                return 0, legacy_history
-            if args == ["show", "FETCH_HEAD:index.html"]:
-                return 0, b"<html>legacy</html>"
-            raise AssertionError(args)
-
         ci_perf_pages.prepare_dashboard(
             self.config(
                 benchmark_run_id="123",
                 benchmark_revision="abc",
                 benchmark_date="2026-09-20",
             ),
-            fetch_file=fetch_map(
-                {
-                    "history.json": remote(404, None),
-                    "index.html": remote(404, None),
-                }
-            ),
-            git=git,
+            fetch_file=fetch_map({"history.json": remote(404, None)}),
+            git=self.legacy_git(legacy_history),
         )
 
-        merged = json.loads(
-            (self.output_dir / "benchmark" / "history.json").read_text(encoding="utf-8")
-        )
+        merged = json.loads(self.history_path().read_text(encoding="utf-8"))
         self.assertEqual(
             [entry["revision"] for entry in merged["axvisor"]], ["legacy"]
         )
@@ -259,10 +248,35 @@ class PrepareDashboardTests(unittest.TestCase):
             [entry["revision"] for entry in merged["starry"]], ["abc"]
         )
         self.assertEqual(merged["starry"][0]["date"], "2026-09-20")
-        index = (self.output_dir / "benchmark" / "index.html").read_text(
-            encoding="utf-8"
+        self.assertEqual(merged["starry"][0]["run_id"], "123")
+        self.assertNotIn("run_id", merged["axvisor"][0])
+        self.assertFalse((self.output_dir / "benchmark" / "index.html").exists())
+
+    def test_benchmark_dispatch_merges_both_sources_into_published_history(self) -> None:
+        published = json.dumps({"axvisor": [], "starry": []}).encode()
+        (self.updates_dir / "axvisor.json").write_text(
+            json.dumps([{"name": "vcpu-perf/blocks", "unit": "blocks/s", "value": 1.0}]),
+            encoding="utf-8",
         )
-        self.assertIn("Starry", index)
+        (self.updates_dir / "starry.json").write_text(
+            json.dumps([{"name": "sysbench/cpu", "unit": "ops/s", "value": 2.0}]),
+            encoding="utf-8",
+        )
+
+        ci_perf_pages.prepare_dashboard(
+            self.config(
+                benchmark_run_id="777",
+                benchmark_revision="abc1234",
+                benchmark_date="2026-10-27",
+            ),
+            fetch_file=fetch_map({"history.json": remote(200, published)}),
+            git=self.unreachable_git(),
+        )
+
+        merged = json.loads(self.history_path().read_text(encoding="utf-8"))
+        self.assertEqual(merged["axvisor"][0]["run_id"], "777")
+        self.assertEqual(merged["starry"][0]["run_id"], "777")
+        self.assertEqual(merged["starry"][0]["revision"], "abc1234")
 
     def test_benchmark_dispatch_without_increment_fails(self) -> None:
         with self.assertRaises(ci_perf_pages.PagesError):
@@ -272,14 +286,52 @@ class PrepareDashboardTests(unittest.TestCase):
                     benchmark_revision="abc",
                     benchmark_date="2026-09-20",
                 ),
-                fetch_file=fetch_map(
-                    {
-                        "history.json": remote(200, b'{"axvisor": []}'),
-                        "index.html": remote(200, b"<html>published</html>"),
-                    }
-                ),
+                fetch_file=fetch_map({"history.json": remote(200, b'{"axvisor": []}')}),
                 git=self.unreachable_git(),
             )
+
+    def test_benchmark_dispatch_without_published_or_legacy_history_fails(self) -> None:
+        (self.updates_dir / "starry.json").write_text(
+            json.dumps([{"name": "sysbench/cpu", "unit": "ops/s", "value": 2.0}]),
+            encoding="utf-8",
+        )
+
+        def missing_git(args: list[str]):
+            return 1, b""
+
+        with self.assertRaises(ci_perf_pages.PagesError):
+            ci_perf_pages.prepare_dashboard(
+                self.config(
+                    benchmark_run_id="123",
+                    benchmark_revision="abc",
+                    benchmark_date="2026-09-20",
+                ),
+                fetch_file=fetch_map({"history.json": remote(404, None)}),
+                git=missing_git,
+            )
+
+    def test_benchmark_dispatch_requires_revision_and_date(self) -> None:
+        (self.updates_dir / "starry.json").write_text(
+            json.dumps([{"name": "sysbench/cpu", "unit": "ops/s", "value": 2.0}]),
+            encoding="utf-8",
+        )
+        published = json.dumps({"axvisor": [], "starry": []}).encode()
+        dispatch = {
+            "benchmark_run_id": "123",
+            "benchmark_revision": "abc",
+            "benchmark_date": "2026-09-20",
+        }
+
+        for overrides in ({"benchmark_revision": ""}, {"benchmark_date": ""}):
+            with self.subTest(overrides=overrides):
+                with self.assertRaises(ci_perf_pages.PagesError):
+                    ci_perf_pages.prepare_dashboard(
+                        self.config(**{**dispatch, **overrides}),
+                        fetch_file=fetch_map(
+                            {"history.json": remote(200, published)}
+                        ),
+                        git=self.unreachable_git(),
+                    )
 
 
 if __name__ == "__main__":

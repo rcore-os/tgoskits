@@ -1,0 +1,232 @@
+/**
+ * Normalize the published `history.json` into the shape the page renders.
+ *
+ * The file stores one array of nightly entries per source:
+ *
+ *   {"axvisor": [{"date", "revision", "run_id"?, "metrics": [{name, unit, value}]}]}
+ *
+ * A metric name is a path: the first segment is the case, the last segment is
+ * the series label and everything between them is the chart group. The unit
+ * splits a group, because one chart can only show one unit.
+ */
+
+import {
+  caseCategory,
+  caseDescription,
+  caseTitle,
+  compareCaseIds,
+  directionOf,
+  groupDetails,
+  groupTitle,
+  seriesLabel,
+} from './catalog.js';
+
+export const SOURCE_TITLES = {axvisor: 'AxVisor', starry: 'StarryOS'};
+
+const isFiniteNumber = (value) => typeof value === 'number' && Number.isFinite(value);
+
+function compareText(left, right) {
+  if (left === right) return 0;
+  return left < right ? -1 : 1;
+}
+
+function isEntry(entry) {
+  return (
+    entry !== null &&
+    typeof entry === 'object' &&
+    typeof entry.date === 'string' &&
+    Array.isArray(entry.metrics)
+  );
+}
+
+function readMetrics(entry) {
+  const values = new Map();
+  const units = new Map();
+  const names = [];
+  for (const metric of entry.metrics) {
+    if (metric === null || typeof metric !== 'object') continue;
+    const {name, unit, value} = metric;
+    if (typeof name !== 'string' || name === '' || !isFiniteNumber(value)) continue;
+    if (!values.has(name)) names.push(name);
+    values.set(name, value);
+    if (typeof unit === 'string' && unit !== '' && !units.has(name)) units.set(name, unit);
+  }
+  return {names, units, values};
+}
+
+function readRunId(entry) {
+  const runId = entry.run_id;
+  return typeof runId === 'string' && /^\d+$/.test(runId) ? runId : null;
+}
+
+function makeBuildId(date, revision, taken) {
+  const base = `${date}~${revision.slice(0, 7)}`;
+  if (!taken.has(base)) return base;
+  let suffix = 2;
+  while (taken.has(`${base}-${suffix}`)) suffix += 1;
+  return `${base}-${suffix}`;
+}
+
+function splitMetricName(name) {
+  const segments = name.split('/');
+  const caseId = segments[0];
+  const label = segments[segments.length - 1];
+  const groupSegments = segments.slice(0, -1);
+  const path = groupSegments.length > 0 ? groupSegments.join('/') : caseId;
+  return {caseId, label, path, subPath: groupSegments.slice(1).join('/')};
+}
+
+function buildSource(sourceId, entries) {
+  const sorted = entries.filter(isEntry).sort((left, right) => {
+    const byDate = compareText(left.date, right.date);
+    if (byDate !== 0) return byDate;
+    return compareText(String(left.revision ?? ''), String(right.revision ?? ''));
+  });
+
+  const builds = [];
+  const valuesByName = new Map();
+  const unitsByName = new Map();
+  const takenIds = new Set();
+  for (const entry of sorted) {
+    const {names, units, values} = readMetrics(entry);
+    const revision = String(entry.revision ?? '');
+    const index = builds.length;
+    builds.push({
+      id: makeBuildId(entry.date, revision, takenIds),
+      index: index + 1,
+      date: entry.date,
+      revision,
+      shortRevision: revision.slice(0, 7),
+      runId: readRunId(entry),
+      metricCount: names.length,
+      names,
+    });
+    takenIds.add(builds[index].id);
+    for (const name of names) {
+      if (!valuesByName.has(name)) {
+        valuesByName.set(name, new Array(index).fill(null));
+        unitsByName.set(name, units.get(name) ?? '');
+      }
+      valuesByName.get(name)[index] = values.get(name);
+    }
+  }
+  // A series that first appeared in a later build keeps explicit nulls for
+  // the earlier builds instead of array holes.
+  for (const values of valuesByName.values()) {
+    for (let index = values.length; index < builds.length; index += 1) values[index] = null;
+  }
+
+  // Series order follows the newest build first, so the page shows the current
+  // metric order and appends metrics that only older builds measured.
+  const order = [];
+  const seen = new Set();
+  for (let index = builds.length - 1; index >= 0; index -= 1) {
+    for (const name of builds[index].names) {
+      if (seen.has(name)) continue;
+      seen.add(name);
+      order.push(name);
+    }
+  }
+
+  const cases = new Map();
+  const groups = new Map();
+  const series = [];
+  const seriesById = new Map();
+  for (const name of order) {
+    const {caseId, label, path, subPath} = splitMetricName(name);
+    const unit = unitsByName.get(name) ?? '';
+    const groupId = `${path}|${unit}`;
+    const direction = directionOf(unit);
+
+    let benchmarkCase = cases.get(caseId);
+    if (!benchmarkCase) {
+      benchmarkCase = {
+        id: caseId,
+        source: sourceId,
+        title: caseTitle(caseId),
+        description: caseDescription(caseId),
+        category: caseCategory(caseId),
+        groups: [],
+        seriesIds: [],
+      };
+      cases.set(caseId, benchmarkCase);
+    }
+
+    let group = groups.get(groupId);
+    if (!group) {
+      group = {
+        id: groupId,
+        caseId,
+        path,
+        subPath,
+        title: groupTitle(caseId, subPath),
+        details: groupDetails(caseId, subPath),
+        unit,
+        direction,
+        seriesIds: [],
+      };
+      groups.set(groupId, group);
+      benchmarkCase.groups.push(group);
+    }
+
+    const entry = {
+      id: name,
+      source: sourceId,
+      caseId,
+      groupId,
+      label,
+      title: seriesLabel(label),
+      unit,
+      direction,
+      values: valuesByName.get(name),
+    };
+    series.push(entry);
+    seriesById.set(name, entry);
+    group.seriesIds.push(name);
+    benchmarkCase.seriesIds.push(name);
+  }
+
+  return {
+    id: sourceId,
+    title: SOURCE_TITLES[sourceId] ?? sourceId,
+    builds,
+    series,
+    seriesById,
+    cases: [...cases.values()].sort((left, right) => compareCaseIds(left.id, right.id)),
+  };
+}
+
+/**
+ * Turn the raw history into one normalized source per benchmark source.
+ * A legacy top-level array is read as AxVisor history, like the Python side.
+ */
+export function normalizeHistory(raw) {
+  const object = Array.isArray(raw) ? {axvisor: raw} : raw;
+  if (object === null || typeof object !== 'object') {
+    throw new Error('history.json must contain a source history object');
+  }
+  const sources = [];
+  for (const [sourceId, entries] of Object.entries(object)) {
+    if (!Array.isArray(entries) || entries.length === 0) continue;
+    const source = buildSource(sourceId, entries);
+    if (source.builds.length > 0) sources.push(source);
+  }
+  return sources;
+}
+
+export function sourceTitle(sourceId) {
+  return SOURCE_TITLES[sourceId] ?? sourceId;
+}
+
+export function buildLabel(build) {
+  return `#${build.index} · ${build.date} · ${build.shortRevision}`;
+}
+
+export function findBuild(source, buildId) {
+  if (!buildId) return null;
+  return source.builds.find((build) => build.id === buildId) ?? null;
+}
+
+export function buildIndex(source, buildId) {
+  return source.builds.findIndex((build) => build.id === buildId);
+}
