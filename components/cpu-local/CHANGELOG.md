@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.4](https://github.com/rcore-os/tgoskits/compare/cpu-local-v0.4.3...cpu-local-v0.4.4) - 2026-12-04
+
+### Other
+
+- *(ax-task)* reduce AxVisor guest task-switch latency ([#3128](https://github.com/rcore-os/tgoskits/pull/3128))
+- *(ax-task)* reduce scheduler switch overhead ([#3109](https://github.com/rcore-os/tgoskits/pull/3109))
+
 ## [0.4.3](https://github.com/rcore-os/tgoskits/compare/cpu-local-v0.4.2...cpu-local-v0.4.3) - 2026-09-22
 
 ### Other
