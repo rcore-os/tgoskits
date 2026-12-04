@@ -667,6 +667,122 @@ static void test_send_signal_thread_pidfd_thread_group_flag(void)
     close(sync.notify_pipe[1]);
 }
 
+static int check_child_errno(const char *what, int ret, int expected_errno)
+{
+    int saved = errno;
+    if (ret == -1 && saved == expected_errno) {
+        return 0;
+    }
+    printf("FAIL: %s returned %d errno=%d, expected -1 errno=%d\n",
+           what, ret, saved, expected_errno);
+    return 1;
+}
+
+static int check_child_zero(const char *what, int ret)
+{
+    int saved = errno;
+    if (ret == 0) {
+        return 0;
+    }
+    printf("FAIL: %s returned %d errno=%d, expected 0\n", what, ret, saved);
+    return 1;
+}
+
+static void test_send_signal_cross_uid_session(void)
+{
+    printf("--- pidfd_send_signal 跨 UID 同/跨 session SIGCONT ---\n");
+
+    if (getuid() != 0) {
+        return;
+    }
+
+    pid_t parent_pid = getpid();
+    pid_t parent_tid = (pid_t)syscall(SYS_gettid);
+
+    pid_t child = fork();
+    CHECK(child >= 0, "fork 跨 UID 子进程成功");
+    if (child < 0) {
+        return;
+    }
+
+    if (child == 0) {
+        int failed = 0;
+        if (setgid(1000) != 0 || setuid(1000) != 0) {
+            printf("FAIL: setgid/setuid 降权失败 errno=%d\n", errno);
+            _exit(1);
+        }
+
+        int pfd_tg = x_pidfd_open(parent_pid, 0);
+        int pfd_th = x_pidfd_open(parent_tid, PIDFD_THREAD);
+        if (pfd_tg < 0 || pfd_th < 0) {
+            printf("FAIL: pidfd_open parent 失败 pfd_tg=%d pfd_th=%d errno=%d\n",
+                   pfd_tg, pfd_th, errno);
+            if (pfd_tg >= 0) {
+                close(pfd_tg);
+            }
+            if (pfd_th >= 0) {
+                close(pfd_th);
+            }
+            _exit(1);
+        }
+
+        errno = 0;
+        failed |= check_child_errno("pidfd(ThreadGroup, signo=0)",
+                                    x_pidfd_send_signal(pfd_tg, 0, NULL, 0),
+                                    EPERM);
+        errno = 0;
+        failed |= check_child_errno("pidfd(ThreadGroup, SIGUSR1)",
+                                    x_pidfd_send_signal(pfd_tg, SIGUSR1, NULL, 0),
+                                    EPERM);
+        errno = 0;
+        failed |= check_child_errno("pidfd(ThreadGroup, 256+SIGUSR1)",
+                                    x_pidfd_send_signal(pfd_tg, 256 + SIGUSR1, NULL, 0),
+                                    EINVAL);
+
+        errno = 0;
+        failed |= check_child_zero("pidfd(ThreadGroup, same-session SIGCONT)",
+                                   x_pidfd_send_signal(pfd_tg, SIGCONT, NULL, 0));
+        errno = 0;
+        failed |= check_child_zero("pidfd(Thread, same-session SIGCONT)",
+                                   x_pidfd_send_signal(pfd_th, SIGCONT, NULL,
+                                                       PIDFD_SIGNAL_THREAD));
+        errno = 0;
+        failed |= check_child_zero("pidfd(ProcessGroup, same-session SIGCONT)",
+                                   x_pidfd_send_signal(pfd_tg, SIGCONT, NULL,
+                                                       PIDFD_SIGNAL_PROCESS_GROUP));
+
+        if (setsid() == (pid_t)-1) {
+            printf("FAIL: setsid 失败 errno=%d\n", errno);
+            failed = 1;
+        } else {
+            errno = 0;
+            failed |= check_child_errno("pidfd(ThreadGroup, diff-session SIGCONT)",
+                                        x_pidfd_send_signal(pfd_tg, SIGCONT, NULL, 0),
+                                        EPERM);
+            errno = 0;
+            failed |= check_child_errno("pidfd(Thread, diff-session SIGCONT)",
+                                        x_pidfd_send_signal(pfd_th, SIGCONT, NULL,
+                                                            PIDFD_SIGNAL_THREAD),
+                                        EPERM);
+            errno = 0;
+            failed |= check_child_errno("pidfd(ProcessGroup, diff-session SIGCONT)",
+                                        x_pidfd_send_signal(pfd_tg, SIGCONT, NULL,
+                                                            PIDFD_SIGNAL_PROCESS_GROUP),
+                                        EPERM);
+        }
+
+        close(pfd_tg);
+        close(pfd_th);
+        _exit(failed ? 1 : 0);
+    }
+
+    int status = 0;
+    pid_t w = waitpid(child, &status, 0);
+    CHECK(w == child, "waitpid 等待跨 UID 子进程完成");
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "跨 UID 同/跨 session pidfd SIGCONT 校验全部通过");
+}
+
 int main(void)
 {
     TEST_START("pidfd_send_signal");
@@ -690,6 +806,7 @@ int main(void)
     test_send_signal_zombie_identity();
     test_send_signal_flag_thread_with_thread_pidfd();
     test_send_signal_thread_pidfd_thread_group_flag();
+    test_send_signal_cross_uid_session();
 
     TEST_DONE();
 }
