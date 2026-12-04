@@ -85,4 +85,14 @@ flowchart TD
 
 `benchmark-updates` 从报告 artifact 中收集本次数据，并且只在 `plan`、`axvisor_performance`、`starry_performance` 与 `starry_board_performance` 全部成功时运行。AxVisor 只有在 `axvisor_performance` 成功时下载并纳入，Starry 只有在 QEMU 与 board 矩阵都成功时才下载并纳入。只要任一被纳入来源有 metric，job 就把本次增量写成 `axvisor.json` / `starry.json`，上传为保留 30 天的 `benchmark-updates` artifact，为 docs-pages 排队或短暂部署故障保留恢复窗口，并执行 `gh workflow run docs.yml --ref dev`，携带 benchmark run ID、固定 revision 和 UTC 日期。任一性能矩阵失败或没有任何新 metric 时，都不上传 artifact 且不触发 docs。
 
-`docs.yml` 是唯一 Pages publisher。`Prepare performance dashboard` 步骤只准备环境变量并调用 `scripts/test/ci_perf_pages.py`，该脚本通过 `actions/configure-pages` 的 `base_url` 读取线上 `benchmark/index.html` 和 `benchmark/history.json`，并在脚本内复用 `ci_perf_dashboard.py` 的 `load_history`/`update_history`/`render_dashboard` 合并增量。页面存在时只使用 Pages 内容；仅当两份文件都返回 404 时，才一次性只读 `perf-data` 分支中的 `history.json` 与 `index.html` 作为 bootstrap。该 bootstrap 必须完整成功，普通文档发布才复制遗留 dashboard；fetch 失败、任一文件缺失或为空都会阻止 Pages 部署。benchmark dispatch 还必须拿到线上或遗留 history 作为 seed，否则构建失败，避免空历史覆盖累计数据。随后脚本按原 schema 合并本次增量，生成的 `history.json` 和 `index.html` 仍经现有 Pages artifact 与 deploy job 发布。线上读取使用 `Cache-Control: no-cache` 请求头和 cache-buster；线上读取的网络错误、单文件 404 或其它非预期状态会阻止部署。首次 Pages 发布成功后，唯一持久历史是 Pages，`perf-data` 分支冻结且不再被任何 workflow 写入、推送或部署。
+`docs.yml` 是唯一 Pages publisher。`Prepare performance dashboard` 步骤只准备环境变量并调用 `scripts/test/ci_perf_pages.py`，该脚本通过 `actions/configure-pages` 的 `base_url` 读取线上 `benchmark/history.json`，并在脚本内复用 `ci_perf_dashboard.py` 的 `load_history`/`update_history` 合并增量。页面本身属于 Docusaurus 站点（`docs/src/pages/benchmark/`），由同一次 `yarn build` 生成，脚本只维护 `benchmark/history.json`，不再写出 `index.html`。history 存在时只使用 Pages 内容；仅当它返回 404 时，才一次性只读 `perf-data` 分支中的 `history.json` 作为 bootstrap。该 bootstrap 必须完整成功，普通文档发布才复制遗留 history；fetch 失败、文件缺失或为空都会阻止 Pages 部署。benchmark dispatch 还必须拿到线上或遗留 history 作为 seed，否则构建失败，避免空历史覆盖累计数据。随后脚本按原 schema 合并本次增量，并为新增条目记录产生它的 benchmark run ID，生成的 `history.json` 仍经现有 Pages artifact 与 deploy job 发布。线上读取使用 `Cache-Control: no-cache` 请求头和 cache-buster；线上读取的网络错误或非预期状态会阻止部署。首次 Pages 发布成功后，唯一持久历史是 Pages，`perf-data` 分支冻结且不再被任何 workflow 写入、推送或部署。
+
+### 3.3 展示页面
+
+`https://rcore-os.cn/tgoskits/benchmark` 是 Docusaurus 站点里的一个页面（`docs/src/pages/benchmark/index.js`），在浏览器里读取同目录的 `benchmark/history.json`，所以数据更新不需要改动页面代码。`docs/static/benchmark/index.html` 只负责把旧的目录地址 `/tgoskits/benchmark/` 跳转到 `/benchmark`。
+
+页面把指标名当作路径：首段是用例，末段是曲线，其余是图表分组，同一分组内单位相同的指标画在一张图里。用例标题、分类和源码目录在 `docs/src/lib/benchmark/catalog.js` 维护；`docs/plugins/benchmark` 在构建时读取 `.github/ci/checks/benchmarks.toml`，提供每个用例对应的 check 与运行环境，`yarn test` 会校验目录、清单和仓库目录三者一致。未登记的用例仍会显示，只是没有标题和溯源信息。
+
+对比规则：默认基线是当前构建之前最近 5 次构建的中位数，正常区间是这些构建的最小值到最大值；超出区间 5% 以内视为持平，劣化超过 10% 标为退化。基线也可以改为上一次构建或任意一次构建。当前构建没有测量的指标默认隐藏，勾选“包含当前构建未测量的历史指标”后显示。
+
+本地预览：在 `docs/` 执行 `yarn start`，并临时放一份 `history.json` 到 `docs/static/benchmark/`（不要提交）。

@@ -11,6 +11,7 @@ const routes = {
   oss: '/oss',
   components: '/components',
   apps: '/apps',
+  benchmark: '/benchmark',
   blog: '/blog',
   community: '/community/introduction',
   github: 'https://github.com/rcore-os/tgoskits',
@@ -37,6 +38,7 @@ const config = {
   themes: ['@docusaurus/theme-mermaid'],
   plugins: [
     './plugins/catalog',
+    './plugins/benchmark',
     [
       '@docusaurus/plugin-content-docs',
       {
@@ -141,6 +143,7 @@ const config = {
           label: 'Community',
           position: 'left',
         },
+        {to: routes.benchmark, activeBasePath: 'benchmark', label: 'Benchmarks', position: 'left'},
         {
           href: routes.github,
           position: 'right',
