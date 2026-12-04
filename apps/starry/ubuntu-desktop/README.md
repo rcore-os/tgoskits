@@ -20,6 +20,8 @@ ISO 可用于事先安装发行版、准备系统盘；Starry 的本入口读取
 
 `build-x86_64-unknown-none.toml` 开启 UEFI、NVMe、VirtIO 网络、图形和输入。显式传入 `--rootfs-write-policy discard`，避免交互测试更改保留到原始系统盘。
 
+当前 VirtIO 驱动尚未实现硬件光标队列。此软件图形配置通过 `systemd.setenv=MUTTER_DEBUG_DISABLE_HW_CURSORS=1` 选择 Mutter 46.2 已有的软件光标路径，使图像提交不依赖硬件光标操作；内核仍保留不支持该操作时的错误返回。该变量需要在 greeter 和用户 GNOME Shell 启动前传入，运行时应核对实际环境。它是 Mutter 的版本相关选项，更换发行版或 Mutter 版本后需要重新验证，源码依据为 [Mutter 46.2](https://github.com/GNOME/mutter/blob/46.2/src/backends/native/meta-cursor-renderer-native.c#L1160)。
+
 ### 2.1 启动命令
 
 先把 `UBUNTU_DESKTOP_DISK` 设置为实际系统盘的绝对路径，再从仓库根目录执行命令。默认配置用 GTK 展示画面，串口日志留在命令窗口。
@@ -37,7 +39,7 @@ cargo xtask starry qemu --arch x86_64 \
 
 ### 2.2 实际客户机操作
 
-通过 GDM 正常登录，确认 `loginctl` 的图形会话类型是 `wayland`；打开终端执行 `echo OK`，同时检查输出和新的命令提示符。Firefox 使用 Mozilla 官方原始发行文件，按其解压位置设置 `FIREFOX_DIR`，通过 `MOZ_ENABLE_WAYLAND=1 "$FIREFOX_DIR/firefox"` 启动。
+通过 GDM 正常登录，确认 `loginctl` 的图形会话类型是 `wayland`；首次欢迎页可以正常关闭，再打开终端执行 `echo OK`，同时检查输出和新的命令提示符。Firefox 使用 Mozilla 官方原始发行文件，按其解压位置设置 `FIREFOX_DIR`，通过 `MOZ_ENABLE_WAYLAND=1 "$FIREFOX_DIR/firefox"` 启动。
 
 访问 Bilibili 后，需要实际开始播放并观察画面变化。播放证据记录 `requestVideoFrameCallback`、媒体时间和 `getVideoPlaybackQuality()` 的原始值；`totalVideoFrames` 包含丢弃帧，不能当作成功解码或显示的帧数。等待以页面、画面、服务状态或进程退出为条件；测试预算是故障截止时间，不作为固定启动延时。
 
@@ -49,7 +51,7 @@ cargo xtask starry qemu --arch x86_64 \
 
 历史集成提交 `2b335c8919dca8ac506634db9f03edca52334fe2` 曾进入 Wayland 桌面、终端输出 `OK` 并运行官方 Firefox 播放 Bilibili。后续 `214f3544b8490d758de0bc3f637a3f1ebc64dbc8` 复测到达登录页，但提交密码后未达到桌面判定；GDM 登录稳定性仍需跟踪，原有部分 SettingsDaemon 启动超时也未全部解决。
 
-此前播放观测在约 61.6 秒浏览器单调时间内，媒体时间推进约 59.3 秒，报告的 `totalVideoFrames` 增量为 1777、丢弃帧增量为 1039。同期存在宿主构建，且旧记录没有完整覆盖计数器生命周期，不能据此给出可靠的渲染帧率或性能改善结论。默认配置使用软件图形路径；声音尚未验收，本配置也没有加入音频设备。
+此前播放观测在约 61.6 秒浏览器单调时间内，媒体时间推进约 59.3 秒，报告的 `totalVideoFrames` 增量为 1777、丢弃帧增量为 1039。同期存在宿主构建，且旧记录没有完整覆盖计数器生命周期，不能据此给出可靠的渲染帧率或性能改善结论。默认配置使用软件图形和软件光标路径；VirtIO 硬件光标仍未实现，声音尚未验收，本配置也没有加入音频设备。
 
 ### 3.2 兼容性和持续集成
 
