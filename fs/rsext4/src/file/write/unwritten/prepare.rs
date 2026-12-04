@@ -86,6 +86,7 @@ pub(super) fn prepare_unwritten_write<B: BlockIo>(
                         .checked_add(reserved_finish_credits)
                         .is_some_and(|total| total <= limit)
             });
+        fs.release_freed_blocks_for(device, prepare_credits, 0)?;
         let counters_before = fs.group_counter_snapshot();
         let original_inode = inode;
         let prepare = |fs: &mut Ext4FileSystem, device: &mut Jbd2Dev<B>| {

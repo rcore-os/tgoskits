@@ -16,9 +16,12 @@ pub(crate) fn link_inode_at<B: BlockIo>(
     block_dev: &mut Jbd2Dev<B>,
     request: LinkEntryRequest<'_>,
 ) -> Ext4Result<Ext4Inode> {
-    fs.with_metadata_transaction(block_dev, HARD_LINK_TRANSACTION_CREDITS, |fs, block_dev| {
-        link_inode_at_in_transaction(fs, block_dev, request)
-    })
+    fs.with_allocating_transaction(
+        block_dev,
+        HARD_LINK_TRANSACTION_CREDITS,
+        0,
+        |fs, block_dev| link_inode_at_in_transaction(fs, block_dev, request),
+    )
 }
 
 fn link_inode_at_in_transaction<B: BlockIo>(

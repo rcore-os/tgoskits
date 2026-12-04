@@ -8,6 +8,9 @@ use super::*;
 use crate::{DeviceCapabilities, DeviceGeometry, ForkBlockIo, NoopObserver, SectorId};
 
 mod directory_read;
+mod freed_block_fuzz;
+mod freed_block_release;
+mod freed_block_reuse;
 mod inode_load;
 #[cfg(feature = "USE_MULTILEVEL_CACHE")]
 mod inode_writeback;
