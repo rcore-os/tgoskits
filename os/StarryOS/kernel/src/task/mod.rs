@@ -7,6 +7,7 @@ mod cred;
 pub mod futex;
 pub mod future;
 mod interruption;
+mod io_priority;
 mod job_control;
 mod ops;
 mod pid;
@@ -54,16 +55,17 @@ pub use self::{
     process_image::ProcessImage, process_wait::wait_on_pollset, resources::*, scheduler_task::*,
     seccomp::*, signal::*, stat::*, thread::Thread, timer::*, user::*,
 };
+pub(crate) use self::{
+    io_priority::{IoPriority, IoPriorityExit, IoPriorityTarget},
+    pid::*,
+    process_identity::*,
+    process_memory::{PreparedProcessMemory, scheduler_address_space},
+};
 use self::{
     job_control::ProcessJobControl, process_accounting::ProcessAccountingState,
     process_cgroup::ProcessCgroupState, process_image::ProcessImageState,
     process_memory::ProcessMemoryState, process_policy::ProcessPolicyState,
     process_ptrace::ProcessPtraceState, process_wait::ProcessWaitState,
-};
-pub(crate) use self::{
-    pid::*,
-    process_identity::*,
-    process_memory::{PreparedProcessMemory, scheduler_address_space},
 };
 use crate::{
     mm::MmHandle,
@@ -428,7 +430,8 @@ pub(crate) mod process_group_probe {
         ARMED.store(true, Ordering::Release);
         ProbeWindow {
             acquisitions: ACQUISITIONS.load(Ordering::Acquire),
-            acquisitions_with_irqs_disabled: ACQUISITIONS_WITH_IRQS_DISABLED.load(Ordering::Acquire),
+            acquisitions_with_irqs_disabled: ACQUISITIONS_WITH_IRQS_DISABLED
+                .load(Ordering::Acquire),
         }
     }
 

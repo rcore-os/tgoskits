@@ -3,6 +3,7 @@ mod clone3;
 mod ctl;
 mod execve;
 mod exit;
+mod io_priority;
 mod job;
 mod namespace;
 pub mod ptrace;
@@ -13,6 +14,6 @@ mod wait;
 mod wait_scan;
 
 pub use self::{
-    clone::*, clone3::*, ctl::*, execve::*, exit::*, job::*, namespace::*, ptrace::*, schedule::*,
-    thread::*, wait::*,
+    clone::*, clone3::*, ctl::*, execve::*, exit::*, io_priority::*, job::*, namespace::*,
+    ptrace::*, schedule::*, thread::*, wait::*,
 };

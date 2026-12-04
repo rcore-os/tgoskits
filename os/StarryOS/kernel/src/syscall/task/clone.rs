@@ -489,6 +489,7 @@ impl CloneArgs {
             scope,
         )?;
         thr.set_nice(child_nice);
+        thr.inherit_io_priority(curr_thread, flags.contains(CloneFlags::IO))?;
         if flags.contains(CloneFlags::CHILD_CLEARTID) {
             thr.set_clear_child_tid(child_tid);
         }

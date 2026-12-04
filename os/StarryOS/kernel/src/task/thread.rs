@@ -334,6 +334,7 @@ impl NextSignalCheckBlock {
 /// The Starry state attached to one generation-bearing scheduler thread.
 pub struct Thread {
     identity: ThreadIdentity,
+    pub(super) io_priority: super::io_priority::ThreadIoState,
     pid: RawSpinLock<ThreadPidOwnership>,
 
     /// The process data shared by all threads in the process.
@@ -440,6 +441,7 @@ impl Thread {
         let accounting = ThreadAccounting::new(proc_data.realtime_tick_gate())?;
         let thread = Self {
             identity: ThreadIdentity::new(),
+            io_priority: super::io_priority::ThreadIoState::new(),
             pid: RawSpinLock::new(ThreadPidOwnership {
                 identity: identity.clone(),
                 tid_lease: Some(tid_lease),
@@ -538,12 +540,15 @@ impl Thread {
     /// The returned [`ExitPathLease`] owns everything the retired task still
     /// owes its PID namespaces; the caller completes it once zombie
     /// publication, parent notification, and relation close finished.
-    pub(crate) fn retire_pid_retaining_tid(&self) -> (PidRoleLease<Tid>, ExitPathLease) {
+    pub(crate) fn retire_pid_retaining_tid(
+        &self,
+        io: super::IoPriorityExit,
+    ) -> (PidRoleLease<Tid>, ExitPathLease) {
         let (identity, lease) = {
             let mut pid = self.pid.lock_irqsave();
             (pid.identity.clone(), pid.tid_lease.take())
         };
-        let exit_path = identity.mark_task_exited();
+        let exit_path = identity.mark_task_exited_with_io_priority(Some(io));
         (
             lease.expect("thread TID lease transferred twice"),
             exit_path,
@@ -554,8 +559,8 @@ impl Thread {
     ///
     /// The returned [`ExitPathLease`] keeps the identity's exit path pending
     /// until the caller completes it at the end of `do_exit`.
-    pub(crate) fn retire_pid(&self) -> ExitPathLease {
-        let (tid_lease, exit_path) = self.retire_pid_retaining_tid();
+    pub(crate) fn retire_pid(&self, io: super::IoPriorityExit) -> ExitPathLease {
+        let (tid_lease, exit_path) = self.retire_pid_retaining_tid(io);
         exit_path.retain_tid(tid_lease)
     }
 

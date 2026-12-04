@@ -20,7 +20,8 @@ use axpoll::IoEvents;
 use axpoll_set::PollSet;
 
 use super::{
-    Cred, Process, ProcessCpuTime, ProcessData, ProcessGroup, Session, UserTaskRef, WeakUserTaskRef,
+    Cred, IoPriorityExit, IoPriorityTarget, Process, ProcessCpuTime, ProcessData, ProcessGroup,
+    Session, UserTaskRef, WeakUserTaskRef,
 };
 use crate::{StarryError, StarryResult, sync::RawSpinLock};
 
@@ -620,6 +621,7 @@ impl PidReservation {
             state: RawSpinLock::new(PidIdentityState {
                 publication: PidIdentityPublication::Reserved,
                 runtime: RuntimeTaskLink::Reserved,
+                io_priority_exit: None,
                 exit_path_pending: false,
                 thread_pidfd: None,
                 roles: 0,
@@ -707,6 +709,7 @@ struct ThreadPidfdBinding {
 struct PidIdentityState {
     publication: PidIdentityPublication,
     runtime: RuntimeTaskLink,
+    io_priority_exit: Option<IoPriorityExit>,
     /// The task detached its runtime link (early in `do_exit`) but its exit
     /// path has not finished the namespace-visible phases yet (zombie
     /// publication, parent notification, relation close). Modeled after
@@ -931,6 +934,24 @@ impl PidIdentity {
         };
     }
 
+    /// Resolves live/retired I/O observations under the runtime publication lock.
+    pub(crate) fn io_priority_target(&self) -> Option<IoPriorityTarget> {
+        let state = self.state.lock_irqsave();
+        if !self.has_role_locked::<Tid>(&state) {
+            return None;
+        }
+        match &state.runtime {
+            RuntimeTaskLink::Live(task) => {
+                task.upgrade().ok().flatten().map(IoPriorityTarget::Live)
+            }
+            RuntimeTaskLink::Exited => state
+                .io_priority_exit
+                .clone()
+                .map(IoPriorityTarget::Retired),
+            RuntimeTaskLink::Reserved => None,
+        }
+    }
+
     pub fn live_task(&self) -> Option<UserTaskRef> {
         let state = self.state.lock_irqsave();
         let RuntimeTaskLink::Live(task) = &state.runtime else {
@@ -955,7 +976,14 @@ impl PidIdentity {
     }
 
     pub fn mark_task_exited(self: &Arc<Self>) -> ExitPathLease {
-        {
+        self.mark_task_exited_with_io_priority(None)
+    }
+
+    pub(crate) fn mark_task_exited_with_io_priority(
+        self: &Arc<Self>,
+        io: Option<IoPriorityExit>,
+    ) -> ExitPathLease {
+        let previous = {
             let mut state = self.state.lock_irqsave();
             state.runtime = RuntimeTaskLink::Exited;
             // The runtime link detaches here, but the PID slot stays published
@@ -964,7 +992,9 @@ impl PidIdentity {
             // (and shutdown-wait membership) outlives this transition. The
             // returned lease owns that deferred detach.
             state.exit_path_pending = true;
-        }
+            core::mem::replace(&mut state.io_priority_exit, io)
+        };
+        drop(previous);
         ExitPathLease {
             identity: Some(self.clone()),
             tid_lease: None,
@@ -1028,9 +1058,12 @@ impl PidIdentity {
             return false;
         }
         state.runtime = RuntimeTaskLink::Live(task());
+        let previous = state.io_priority_exit.take();
         if let Some(thread_pidfd) = thread_pidfd {
             state.thread_pidfd = Some(thread_pidfd);
         }
+        drop(state);
+        drop(previous);
         true
     }
 

@@ -970,6 +970,13 @@ pub fn handle_syscall(
             uctx.arg2() as _,
             uctx.arg3() as _,
         ),
+        Sysno::ioprio_get => sys_ioprio_get(current, uctx.arg0() as _, uctx.arg1() as _),
+        Sysno::ioprio_set => sys_ioprio_set(
+            current,
+            uctx.arg0() as _,
+            uctx.arg1() as _,
+            uctx.arg2() as _,
+        ),
         Sysno::getpriority => sys_getpriority(current, uctx.arg0() as _, uctx.arg1() as _),
         Sysno::setpriority => sys_setpriority(
             current,
