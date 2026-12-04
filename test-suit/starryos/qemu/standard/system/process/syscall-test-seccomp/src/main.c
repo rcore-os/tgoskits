@@ -526,13 +526,13 @@ static void *tsync_worker(void *arg)
 {
     struct tsync_state *state = (struct tsync_state *)arg;
 
-    state->nnp_before = syscall(SYS_prctl, PR_GET_NO_NEW_PRIVS, 0, 0, 0);
+    state->nnp_before = syscall(SYS_prctl, PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0);
     atomic_store_explicit(&state->ready, 1, memory_order_release);
     while (!atomic_load_explicit(&state->start, memory_order_acquire)) {
         sched_yield();
     }
 
-    state->nnp_after = syscall(SYS_prctl, PR_GET_NO_NEW_PRIVS, 0, 0, 0);
+    state->nnp_after = syscall(SYS_prctl, PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0);
     errno = 0;
     state->ret = syscall(SYS_getpid);
     state->err = errno;
