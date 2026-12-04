@@ -243,15 +243,46 @@ pub fn reserve(request: ResourceRequest) -> Result<Allocation, ResourceError> {
 }
 
 #[cfg(all(not(target_os = "uefi"), efi, feature = "boot-resources"))]
-pub(crate) fn prepare_static_plan() {
+pub(crate) fn prepare_static_plan() -> uefi::Result {
+    use uefi::Status;
+    let status = |err| match err {
+        ResourceError::Firmware(raw) => Status(raw),
+        ResourceError::Capacity => Status::OUT_OF_RESOURCES,
+        ResourceError::Unavailable => Status::NOT_FOUND,
+        _ => Status::COMPROMISED_DATA,
+    };
     let requests = static_requests();
-    let mut records = provision(requests, &mut firmware::FirmwarePages)
-        .expect("failed to provision boot resource plan");
+    let mut records = provision(requests, &mut firmware::FirmwarePages).map_err(status)?;
     initialize_reservations(requests, &mut records, &mut firmware::FirmwarePages)
-        .expect("failed to initialize boot resources");
-    // SAFETY: this is the only early-boot initialization, before EBS and SMP.
+        .map_err(status)?;
+    // SAFETY: the boot CPU exclusively owns the unpublished reservations.
+    if let Err(error) = unsafe { restore(&records[..requests.len()], &[]) } {
+        for record in records[..requests.len()].iter().rev() {
+            // SAFETY: restore validates before publishing the new arena.
+            unsafe { firmware::release(record.range) };
+        }
+        return Err(status(error).into());
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    not(target_os = "uefi"),
+    efi,
+    target_arch = "riscv64",
+    feature = "boot-resources"
+))]
+/// # Safety
+/// Only the boot CPU may discard its prepared, unused plan before EBS.
+pub(crate) unsafe fn discard_static_plan() {
+    let resources = snapshots();
+    // SAFETY: the boot CPU owns the plan. It has not left Boot Services or
+    // handed ownership to any consumer, so no arena allocation can be live.
     unsafe {
-        restore(&records[..requests.len()], &[]).expect("invalid provisioned resources");
+        restore(&[], &[]).expect("failed to discard EFI resource plan");
+        for resource in resources.into_iter().filter(|resource| resource.id != 0) {
+            firmware::release(resource.range);
+        }
     }
 }
 

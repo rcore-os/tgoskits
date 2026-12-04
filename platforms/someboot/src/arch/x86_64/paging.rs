@@ -116,7 +116,21 @@ pub fn enable_mmu() -> ! {
     unsafe { ax_cpu::boot::jump_to(v_entry, v_sp) }
 }
 
+fn for_each_boot_alias(
+    excluded: &crate::mem::NoMapRegions,
+    range: core::ops::Range<usize>,
+    mut visit: impl FnMut(usize, usize, usize) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    for fragment in excluded.subtract(range)? {
+        let start = fragment.start;
+        visit(start, start, fragment.len())?;
+        visit(start.wrapping_add(PHYS_VIRT_OFFSET), start, fragment.len())?;
+    }
+    Ok(())
+}
+
 fn setup_page_table() -> anyhow::Result<()> {
+    let excluded = crate::mem::NoMapRegions::current()?;
     let mut table = crate::mem::mmu::new_boot_table();
 
     for region in crate::mem::memory_map() {
@@ -147,30 +161,30 @@ fn setup_page_table() -> anyhow::Result<()> {
             ..Default::default()
         };
 
-        print_mapping(name, region.physical_start, region.physical_start, size);
-
-        table.map(&MapConfig {
-            vaddr: region.physical_start.into(),
-            paddr: region.physical_start.into(),
-            size,
-            pte,
-            allow_huge: true,
-            flush: false,
-        })?;
-
-        let direct_vaddr = region.physical_start.wrapping_add(PHYS_VIRT_OFFSET);
-        print_mapping(name, direct_vaddr, region.physical_start, size);
-        table.map(&MapConfig {
-            vaddr: direct_vaddr.into(),
-            paddr: region.physical_start.into(),
-            size,
-            pte,
-            allow_huge: true,
-            flush: false,
-        })?;
+        let end = region
+            .physical_start
+            .checked_add(size)
+            .ok_or(crate::mem::NoMapError::InvalidRange)?;
+        for_each_boot_alias(
+            &excluded,
+            region.physical_start..end,
+            |vaddr, paddr, size| {
+                print_mapping(name, vaddr, paddr, size);
+                table.map(&MapConfig {
+                    vaddr: vaddr.into(),
+                    paddr: paddr.into(),
+                    size,
+                    pte,
+                    allow_huge: true,
+                    flush: false,
+                })?;
+                Ok(())
+            },
+        )?;
     }
 
     let lapic_base = (unsafe { rdmsr(x86::msr::IA32_APIC_BASE) } as usize) & !(page_size() - 1);
+    excluded.ensure_mappable(lapic_base..lapic_base + page_size())?;
     let lapic_mapped = crate::mem::memory_map().iter().any(|region| {
         let start = region.physical_start;
         let end = start.saturating_add(region.size_in_bytes);
@@ -213,33 +227,41 @@ fn setup_page_table() -> anyhow::Result<()> {
         })?;
     }
 
-    let ap_trampoline = super::power::AP_TRAMPOLINE_PADDR;
-    let ap_trampoline_mapped = crate::mem::memory_map().iter().any(|region| {
-        let start = region.physical_start;
-        let end = start.saturating_add(region.size_in_bytes);
-        (start..end).contains(&ap_trampoline)
-    });
-    if !ap_trampoline_mapped {
-        print_mapping("APTrampoline", ap_trampoline, ap_trampoline, page_size());
-        table.map(&MapConfig {
-            vaddr: ap_trampoline.into(),
-            paddr: ap_trampoline.into(),
-            size: page_size(),
-            pte: PteConfig {
-                read: true,
-                writable: true,
-                executable: true,
-                global: true,
-                mem_attr: MemAttributes::Normal,
-                ..Default::default()
-            },
-            allow_huge: false,
-            flush: false,
-        })?;
+    if crate::smp::allocated_cpu_count() > 1 {
+        let ap_trampoline = super::power::AP_TRAMPOLINE_PADDR;
+        excluded.ensure_mappable(ap_trampoline..ap_trampoline + page_size())?;
+        let ap_trampoline_mapped = crate::mem::memory_map().iter().any(|region| {
+            let start = region.physical_start;
+            let end = start.saturating_add(region.size_in_bytes);
+            (start..end).contains(&ap_trampoline)
+        });
+        if !ap_trampoline_mapped {
+            print_mapping("APTrampoline", ap_trampoline, ap_trampoline, page_size());
+            table.map(&MapConfig {
+                vaddr: ap_trampoline.into(),
+                paddr: ap_trampoline.into(),
+                size: page_size(),
+                pte: PteConfig {
+                    read: true,
+                    writable: true,
+                    executable: true,
+                    global: true,
+                    mem_attr: MemAttributes::Normal,
+                    ..Default::default()
+                },
+                allow_huge: false,
+                flush: false,
+            })?;
+        }
     }
 
-    let kimage = crate::mem::kimage_range();
-    let kimage_size = kimage.len().align_up(2 * 1024 * 1024);
+    let cpu_area_region = crate::smp::cpu_area_region();
+    let kimage = crate::mem::required_boot_mappings(
+        &excluded,
+        crate::mem::kimage_range(),
+        cpu_area_region.clone(),
+    )?;
+    let kimage_size = kimage.len();
     let kimage_vaddr = __kimage_va(kimage.start);
     print_mapping("KImage", kimage_vaddr as _, kimage.start, kimage_size);
     table.map(&MapConfig {
@@ -258,7 +280,6 @@ fn setup_page_table() -> anyhow::Result<()> {
         flush: false,
     })?;
 
-    let cpu_area_region = crate::smp::cpu_area_region();
     print_mapping(
         "PerCpu",
         cpu_area_phys_to_virt(cpu_area_region.start) as _,
@@ -314,5 +335,31 @@ pub fn virt_to_phys(vaddr: *const u8) -> usize {
         vaddr - PHYS_VIRT_OFFSET
     } else {
         vaddr
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reserved_hole_is_absent_from_both_boot_aliases() {
+        let mut excluded = crate::mem::NoMapRegions::default();
+        excluded.insert(0x2000..0x3000).unwrap();
+        let mut mappings = alloc::vec::Vec::new();
+        for_each_boot_alias(&excluded, 0x1000..0x5000, |vaddr, paddr, size| {
+            mappings.push((vaddr, paddr, size));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            mappings.as_slice(),
+            &[
+                (0x1000, 0x1000, 0x1000),
+                (PHYS_VIRT_OFFSET + 0x1000, 0x1000, 0x1000),
+                (0x3000, 0x3000, 0x2000),
+                (PHYS_VIRT_OFFSET + 0x3000, 0x3000, 0x2000),
+            ]
+        );
     }
 }

@@ -6,14 +6,22 @@ use ax_plat::mem::{
 };
 use heapless::Vec;
 use someboot::ArchTrait;
-use somehal::mem::MemoryType;
+use somehal::mem::{MemoryType, NoMapRegions, reserved_ram_regions};
 
-// Resource/live-object clipping can create more fragments than a firmware-only
-// map. Every platform list must accept the complete inherited map budget.
-const MAX_BOOT_REGIONS: usize = someboot::handoff::protocol::MAX_REGIONS;
-static RAM_LIST: OnceLock<Vec<RawRange, MAX_BOOT_REGIONS>> = OnceLock::new();
-static RESERVED_LIST: OnceLock<Vec<RawRange, MAX_BOOT_REGIONS>> = OnceLock::new();
-static MMIO_LIST: OnceLock<Vec<RawRange, MAX_BOOT_REGIONS>> = OnceLock::new();
+// Each fixed range can introduce two new boundaries in the normalized map.
+#[cfg(target_arch = "x86_64")]
+const FIXED_RANGES: usize = X86_RESERVED_RAM_RANGES.len() + X86_FIXED_MMIO_RANGES.len();
+#[cfg(target_arch = "loongarch64")]
+const FIXED_RANGES: usize = LOONGARCH_RESERVED_RAM_RANGES.len();
+#[cfg(not(any(target_arch = "x86_64", target_arch = "loongarch64")))]
+const FIXED_RANGES: usize = 0;
+
+/// Capacity for the physical memory inventory consumed by ArceOS.
+pub const MAX_PHYS_MEMORY_REGIONS: usize =
+    someboot::mem::MAX_PHYS_MEMORY_REGIONS + 2 * FIXED_RANGES;
+static RAM_LIST: OnceLock<Vec<RawRange, MAX_PHYS_MEMORY_REGIONS>> = OnceLock::new();
+static RESERVED_LIST: OnceLock<Vec<RawRange, MAX_PHYS_MEMORY_REGIONS>> = OnceLock::new();
+static MMIO_LIST: OnceLock<Vec<RawRange, MAX_PHYS_MEMORY_REGIONS>> = OnceLock::new();
 static VIRTUAL_ADDRESS_SPACE: OnceLock<
     Result<VirtualAddressSpaceLayout, VirtualAddressSpaceError>,
 > = OnceLock::new();
@@ -42,37 +50,25 @@ const LOONGARCH_RESERVED_RAM_RANGES: &[RawRange] = &[
 struct MemIfImpl;
 
 fn push_non_overlapping<const N: usize>(list: &mut Vec<RawRange, N>, range: RawRange) {
-    let (start, size) = range;
+    let (mut start, size) = range;
     if size == 0 {
         return;
     }
 
-    list.sort_unstable_by_key(|&(start, _)| start);
-    let original_len = list.len();
-    let mut cursor = start;
-    let end = start.saturating_add(size);
-    for index in 0..original_len {
-        let (existing_start, existing_size) = list[index];
-        let existing_end = existing_start.saturating_add(existing_size);
-        if existing_end <= cursor {
-            continue;
+    let mut end = start.saturating_add(size);
+    // Replace overlapping entries with their union. Keeping interior boundaries
+    // would make a single fixed reservation consume one slot per gap it spans.
+    list.retain(|&(base, len)| {
+        let limit = base.saturating_add(len);
+        if limit <= start || end <= base {
+            return true;
         }
-        if existing_start >= end {
-            break;
-        }
-        if existing_start > cursor {
-            list.push((cursor, existing_start - cursor)).unwrap();
-        }
-        cursor = cursor.max(existing_end);
-        if cursor >= end {
-            break;
-        }
-    }
-
-    if cursor < end {
-        list.push((cursor, end - cursor)).unwrap();
-    }
-    list.sort_unstable_by_key(|&(start, _)| start);
+        start = start.min(base);
+        end = end.max(limit);
+        false
+    });
+    list.push((start, end - start)).unwrap();
+    list.sort_unstable_by_key(|&(base, _)| base);
 }
 
 #[impl_plat_interface]
@@ -120,12 +116,26 @@ impl MemIf for MemIfImpl {
     fn phys_ram_ranges() -> &'static [RawRange] {
         RAM_LIST.call_once(|| {
             let mut list = Vec::new();
+            let excluded = NoMapRegions::current().expect("invalid FDT no-map exclusions");
             for r in somehal::mem::memory_map() {
                 if matches!(r.memory_type, MemoryType::Free) {
-                    list.push((r.physical_start, r.size_in_bytes)).unwrap();
+                    let end = r
+                        .physical_start
+                        .checked_add(r.size_in_bytes)
+                        .expect("RAM range overflows");
+                    for fragment in excluded
+                        .subtract(r.physical_start..end)
+                        .expect("invalid RAM mapping")
+                    {
+                        list.push((fragment.start, fragment.len()))
+                            .expect("RAM mapping capacity exceeded");
+                    }
                 }
             }
             if let Some(archive) = somehal::initramfs_range().filter(|range| range.reclaimable) {
+                excluded
+                    .ensure_mappable(archive.start..archive.end)
+                    .expect("archive overlaps FDT no-map pages");
                 // The archive is RAM, but the reserved list still excludes it
                 // from the boot allocator until unpacking has finished.
                 push_non_overlapping(&mut list, (archive.start, archive.end - archive.start));
@@ -136,27 +146,41 @@ impl MemIf for MemIfImpl {
 
     fn reserved_phys_ram_ranges() -> &'static [RawRange] {
         RESERVED_LIST.call_once(|| {
-            let mut list = Vec::new();
-            for r in somehal::mem::memory_map() {
-                if matches!(
-                    r.memory_type,
-                    MemoryType::Reserved
-                        | MemoryType::KImage
-                        | MemoryType::PerCpuData
-                        | MemoryType::BootData
-                        | MemoryType::BootReclaimable
-                ) {
-                    push_non_overlapping(&mut list, (r.physical_start, r.size_in_bytes));
-                }
-            }
+            let excluded = NoMapRegions::current().expect("invalid FDT no-map exclusions");
+            let list = reserved_ram_regions(somehal::mem::memory_map(), &excluded)
+                .expect("invalid required RAM mapping");
+            #[cfg(any(target_arch = "x86_64", target_arch = "loongarch64"))]
+            let mut list = list;
             #[cfg(target_arch = "x86_64")]
             for &range in X86_RESERVED_RAM_RANGES {
-                push_non_overlapping(&mut list, range);
+                for fragment in excluded
+                    .subtract(
+                        range.0
+                            ..range
+                                .0
+                                .checked_add(range.1)
+                                .expect("fixed RAM range overflows"),
+                    )
+                    .expect("invalid fixed RAM mapping")
+                {
+                    push_non_overlapping(&mut list, (fragment.start, fragment.len()));
+                }
             }
             #[cfg(target_arch = "loongarch64")]
             if !someboot::handoff::takeover_completed() {
                 for &range in LOONGARCH_RESERVED_RAM_RANGES {
-                    push_non_overlapping(&mut list, range);
+                    for fragment in excluded
+                        .subtract(
+                            range.0
+                                ..range
+                                    .0
+                                    .checked_add(range.1)
+                                    .expect("fixed RAM range overflows"),
+                        )
+                        .expect("invalid fixed RAM mapping")
+                    {
+                        push_non_overlapping(&mut list, (fragment.start, fragment.len()));
+                    }
                 }
             }
             list

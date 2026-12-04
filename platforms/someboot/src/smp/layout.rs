@@ -49,6 +49,23 @@ fn layout_info(cpu_count: usize) -> Result<LayoutInfo, PerCpuLayoutError> {
     )
 }
 
+#[cfg(all(efi, target_arch = "riscv64"))]
+pub(crate) fn early_cpu_area_layout(hart_id: usize) -> Result<Layout, PerCpuLayoutError> {
+    let count = boot_cpu_count(super::cpu_iter::CpuIdIter::for_boot_hart(hart_id), hart_id)?;
+    Ok(layout_info(count)?.allocation_layout)
+}
+
+#[cfg(any(all(efi, target_arch = "riscv64"), test))]
+fn boot_cpu_count(
+    mut ids: impl Iterator<Item = usize>,
+    hart_id: usize,
+) -> Result<usize, PerCpuLayoutError> {
+    if ids.next() != Some(hart_id) {
+        return Err(PerCpuLayoutError::MissingBootHart { hart_id });
+    }
+    Ok(1 + ids.count())
+}
+
 fn calculate_layout(
     cpu_count: usize,
     requirements: LayoutRequirements,
@@ -173,6 +190,15 @@ mod tests {
             calculate_layout(0, TEST_REQUIREMENTS),
             Err(PerCpuLayoutError::EmptyCpuSet)
         ));
+    }
+
+    #[test]
+    fn efi_topology_requires_the_active_hart_as_logical_cpu_zero() {
+        assert_eq!(boot_cpu_count([7, 1].into_iter(), 7), Ok(2));
+        assert_eq!(
+            boot_cpu_count([1, 2].into_iter(), 7),
+            Err(PerCpuLayoutError::MissingBootHart { hart_id: 7 })
+        );
     }
 
     #[test]
