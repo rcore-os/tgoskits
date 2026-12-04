@@ -137,6 +137,8 @@ class PushBaseTests(unittest.TestCase):
                     result = subprocess.run(["bash", "-c", script], cwd=checkout, env=env,
                                             text=True, capture_output=True)
                     self.assertEqual(result.returncode, 0, result.stderr)
+                    if not fetch_ok:
+                        self.assertIn("fixed base fetch failed, exit 128", result.stderr)
                     since = output.read_text().removeprefix("since_ref=").strip()
                     full = (request_state == "stale" or
                             (request_state == "none" and (depth < 3 or not compare_ok)) or

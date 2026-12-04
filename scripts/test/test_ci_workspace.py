@@ -111,7 +111,8 @@ class WorkspaceCommandTests(unittest.TestCase):
         return checkout
 
     def run_check(
-        self, checkout, check_id, since, *, artifact=False, override=False, fail=False
+        self, checkout, check_id, since, *, artifact=False, override=False, fail=False,
+        fetch_depth="50",
     ):
         check = self.commands[check_id]
         command = check["pull_request_command" if override else "command"]
@@ -125,19 +126,23 @@ class WorkspaceCommandTests(unittest.TestCase):
         trace = checkout / "git-trace.jsonl"
         log.write_text("", encoding="utf-8")
         trace.write_text("", encoding="utf-8")
+        environment = {
+            **self.git_env,
+            "PATH": f"{checkout / 'bin'}{os.pathsep}{os.environ['PATH']}",
+            "CALL_LOG": str(log),
+            "SINCE_REF": since,
+            "GIT_TRACE2_EVENT": str(trace),
+            "USE_XTASK_BIN": "true" if artifact else "false",
+            "XTASK_STATUS": "17" if fail else "0",
+        }
+        if fetch_depth is None:
+            environment.pop("CI_INCREMENTAL_FETCH_DEPTH", None)
+        else:
+            environment["CI_INCREMENTAL_FETCH_DEPTH"] = fetch_depth
         result = subprocess.run(
             ["bash", "-e", "-o", "pipefail", "-c", command],
             cwd=checkout,
-            env={
-                **self.git_env,
-                "PATH": f"{checkout / 'bin'}{os.pathsep}{os.environ['PATH']}",
-                "CALL_LOG": str(log),
-                "SINCE_REF": since,
-                "CI_INCREMENTAL_FETCH_DEPTH": "50",
-                "GIT_TRACE2_EVENT": str(trace),
-                "USE_XTASK_BIN": "true" if artifact else "false",
-                "XTASK_STATUS": "17" if fail else "0",
-            },
+            env=environment,
             capture_output=True,
             text=True,
         )
@@ -153,19 +158,25 @@ class WorkspaceCommandTests(unittest.TestCase):
         return result, calls, fetches
 
     def test_clippy_requires_a_verified_common_ancestor_in_the_checkout(self):
-        for checkout, ref, expected, fallback, fetch_count in (
-            (self.shallow, self.boundary, None, "unavailable", 1),
-            (self.window, self.boundary, self.boundary, None, 0),
-            (self.window, self.oldest, None, "unavailable", 1),
-            (self.branches, "origin/diverged", self.fork, None, 0),
-            (self.branches, "origin/unrelated", None, "common ancestor", 0),
-            (self.window, "--help", None, "unavailable", 0),
-            (self.window, "origin/missing", None, "unavailable", 0),
-            (self.window, "", None, "empty", 0),
-            (self.window, self.advanced, self.fork, None, 1),
+        for checkout, ref, expected, fallback, fetch_count, fetch_depth in (
+            (self.shallow, self.boundary, None, "unavailable", 1, "50"),
+            (self.window, self.boundary, self.boundary, None, 0, "50"),
+            (self.window, self.oldest, None, "unavailable", 1, "50"),
+            (self.branches, "origin/diverged", self.fork, None, 0, "50"),
+            (self.branches, "origin/unrelated", None, "common ancestor", 0, "50"),
+            (self.window, "--help", None, "unavailable", 0, "50"),
+            (self.window, "origin/missing", None, "unavailable", 0, "50"),
+            (self.window, "", None, "empty", 0, "50"),
+            (self.window, self.advanced, self.fork, None, 1, "50"),
+            (self.window, self.boundary, self.boundary, None, 0, "0"),
+            (self.window, self.boundary, self.boundary, None, 0, None),
+            (self.window, self.advanced, None, "unavailable", 0, "0"),
+            (self.window, self.advanced, None, "unavailable", 0, None),
         ):
-            with self.subTest(checkout=checkout.name, ref=ref):
-                result, calls, fetches = self.run_check(checkout, "run-clippy", ref)
+            with self.subTest(checkout=checkout.name, ref=ref, depth=fetch_depth):
+                result, calls, fetches = self.run_check(
+                    checkout, "run-clippy", ref, fetch_depth=fetch_depth
+                )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 expected_args = ["--since", expected] if expected else []
                 self.assertEqual(calls, [["cargo", "xtask", "clippy", *expected_args]])
