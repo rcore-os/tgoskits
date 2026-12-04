@@ -10,11 +10,12 @@ static NEXT_NET_NS_ID: AtomicU64 = AtomicU64::new(0);
 pub static ROOT_NET_NS: ax_lazyinit::LazyLock<Arc<RawSpinLock<NetNamespace>>> =
     ax_lazyinit::LazyLock::new(|| Arc::new(RawSpinLock::new(NetNamespace::new_root())));
 
-/// Per-process network namespace.
+/// Network namespace identity shared through `NsProxy`.
 ///
-/// Isolates network interfaces, routing tables, firewall rules, and
-/// sockets so that processes in different network namespaces see
-/// independent network stacks.
+/// Namespace-aware consumers use `ns_id` to select the calling task's view,
+/// including interface ioctl queries and rtnetlink interface/route dumps.
+/// Interface and routing control state remains owned by the global `ax_net`
+/// service and control objects.
 pub struct NetNamespace {
     pub ns_id: u64,
 }

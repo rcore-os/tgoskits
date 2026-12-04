@@ -174,10 +174,10 @@ pub struct DgramTransport {
     connected: RawSpinRwLock<Option<Channel>>,
     /// Address reported as sender on outgoing datagrams.
     local_addr: RawSpinRwLock<UnixSocketAddr>,
-    /// Packet held back by a `MSG_PEEK` recv, consumed by the next recv.
+    /// Packet retained by a non-consuming observation, consumed by the next recv.
     ///
     /// The async channel has no peek primitive, so a peeking receiver pops one
-    /// packet, copies it out, and parks it here; the next recv drains this slot
+    /// packet and parks it here; the next recv drains this slot
     /// before touching the channel, preserving record boundaries and order.
     peeked: RawSpinLock<Option<Packet>>,
     /// True for `SOCK_SEQPACKET`, which is connection-oriented (bind/listen/
@@ -515,7 +515,7 @@ impl TransportOps for DgramTransport {
         let len = message.len();
         let sender = self.local_addr.read().clone();
         let mut cmsg = core::mem::take(&mut options.cmsg);
-        let sender_credentials = options.sender_credentials.clone();
+        let sender_credentials = options.sender_credentials.as_ref();
         // Declared before any socket guard: a packet rejected by a full or
         // closed queue is parked here and dropped after the guards are
         // released, because its control messages may hold the last references
@@ -526,10 +526,10 @@ impl TransportOps for DgramTransport {
             let addr = addr.into_unix()?;
             with_slot(&addr, |slot| {
                 if let Some(bind) = slot.dgram.lock().as_ref() {
-                    if bind.receive_credentials.load(Ordering::Acquire)
-                        && let Some(credentials) = sender_credentials.clone()
-                    {
-                        cmsg.push(Box::new(SocketCmsg::Credentials(credentials)));
+                    if let Some(credentials) = sender_credentials.and_then(|sender| {
+                        sender.for_peer(bind.receive_credentials.load(Ordering::Acquire))
+                    }) {
+                        cmsg.push(Box::new(SocketCmsg::Credentials(credentials.clone())));
                     }
                     let packet = Packet {
                         data: message,
@@ -550,10 +550,10 @@ impl TransportOps for DgramTransport {
                 }
             })?
         } else if let Some(chan) = self.connected.read().as_ref() {
-            if chan.receive_credentials.load(Ordering::Acquire)
-                && let Some(credentials) = sender_credentials.clone()
-            {
-                cmsg.push(Box::new(SocketCmsg::Credentials(credentials)));
+            if let Some(credentials) = sender_credentials.and_then(|sender| {
+                sender.for_peer(chan.receive_credentials.load(Ordering::Acquire))
+            }) {
+                cmsg.push(Box::new(SocketCmsg::Credentials(credentials.clone())));
             }
             let packet = Packet {
                 data: message,
@@ -577,6 +577,27 @@ impl TransportOps for DgramTransport {
         Ok(len)
     }
 
+    fn recv_available(&self) -> NetResult<usize> {
+        if self.is_listening() {
+            return Err(NetError::InvalidInput);
+        }
+        if self.is_seqpacket {
+            // Linux sums every queued seqpacket record. The channel cannot
+            // inspect that sum without new queue-owned byte accounting.
+            return Err(NetError::OperationNotSupported);
+        }
+        let mut peeked = self.peeked.lock();
+        if peeked.is_none()
+            && let Some((receiver, _)) = self.data_rx.lock().as_ref()
+        {
+            match receiver.try_recv() {
+                Ok(packet) => *peeked = Some(packet),
+                Err(TryRecvError::Empty | TryRecvError::Closed) => {}
+            }
+        }
+        Ok(peeked.as_ref().map_or(0, |packet| packet.data.len()))
+    }
+
     fn try_recv(&self, mut dst: impl Write, options: &mut RecvOptions) -> NetResult<usize> {
         // Unix datagram/seqpacket sockets do not carry out-of-band data.
         // Linux `unix_dgram_recvmsg` rejects MSG_OOB with EOPNOTSUPP.
@@ -584,7 +605,7 @@ impl TransportOps for DgramTransport {
             return Err(NetError::OperationNotSupported);
         }
         let peek = options.flags.contains(RecvFlags::PEEK);
-        // Drain a packet parked by a previous MSG_PEEK before the channel,
+        // Drain a packet retained by an earlier observation before the channel,
         // preserving record order.
         let mut peeked = self.peeked.lock();
         let mut packet = if let Some(p) = peeked.take() {

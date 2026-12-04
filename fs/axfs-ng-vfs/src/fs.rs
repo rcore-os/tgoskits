@@ -1,9 +1,9 @@
-use alloc::sync::Arc;
+use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use inherit_methods_macro::inherit_methods;
 
-use crate::{CachedWriteAdmission, DirEntry, VfsResult};
+use crate::{CachedWriteAdmission, DirEntry, RawSpinLock, VfsResult};
 
 pub struct StatFs {
     pub fs_type: u32,
@@ -23,7 +23,24 @@ pub struct StatFs {
 ///
 /// Implementations may retire filesystem caches on final release. Destruction
 /// can perform blocking I/O and must occur outside mount topology locks.
-pub trait FilesystemMountLease: Send + Sync + core::fmt::Debug {}
+pub trait FilesystemMountLease: Send + Sync + core::fmt::Debug {
+    /// Names the owner of directory-cache retirement, independently of backing
+    /// resource ownership. Opaque resource leases use VFS retirement by default.
+    fn directory_cache_ownership(&self) -> DirectoryCacheOwnership {
+        DirectoryCacheOwnership::Vfs
+    }
+}
+
+/// Owner of the final directory-cache retirement transaction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DirectoryCacheOwnership {
+    /// VFS serializes final cache detachment with mount registration.
+    Vfs,
+    /// The backend lease serializes retirement with reacquisition, completes
+    /// writeback before dropping dentries, and retains dirty owners on failure
+    /// so a later lease can retry. The mere presence of a lease is insufficient.
+    BackendLease,
+}
 
 bitflags::bitflags! {
     /// Optional semantics that a filesystem provides to its consumers.
@@ -51,9 +68,10 @@ pub trait FilesystemOps: Send + Sync {
         false
     }
 
-    /// Reconfigures a native read-only backend before VFS publishes write access.
-    /// Implementations retain the same filesystem and backing owner. A failure
-    /// must keep write protection; devices without writable authority refuse it.
+    /// Accepts a read-write reconfiguration before VFS publishes its effective state.
+    /// After success, callers must query `is_readonly`: immutable formats may
+    /// accept the request while retaining write protection. Implementations keep
+    /// the same backing owner, and failures preserve the old protection.
     fn remount_read_write(&self) -> VfsResult<()> {
         if self.is_readonly() {
             Err(crate::VfsError::PermissionDenied)
@@ -149,14 +167,37 @@ pub trait CacheHost: Send + Sync {
 }
 
 /// VFS superblock flags shared by every mount of a filesystem instance.
-#[derive(Debug)]
 pub(crate) struct FilesystemMountState {
     pub(crate) id: FilesystemId,
     pub(crate) domain: Arc<crate::VfsDomain>,
     pub(crate) anonymous_device: u64,
     readonly: AtomicBool,
     _instance_lease: Option<Arc<dyn FilesystemMountLease>>,
+    device: RawSpinLock<Option<u64>>,
+    cache: ax_sync::Mutex<MountedCache>,
+    #[cfg(test)]
+    retirement_barriers:
+        std::sync::Mutex<Option<(Arc<std::sync::Barrier>, Arc<std::sync::Barrier>)>>,
 }
+
+impl core::fmt::Debug for FilesystemMountState {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("FilesystemMountState")
+            .field("id", &self.id)
+            .field("readonly", &self.readonly)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Default)]
+struct MountedCache {
+    mounts: usize,
+    root: Option<DirEntry>,
+}
+
+#[derive(Debug)]
+pub(crate) struct MountedCacheLease(Arc<FilesystemMountState>);
 
 impl FilesystemMountState {
     pub(crate) fn new(
@@ -171,7 +212,34 @@ impl FilesystemMountState {
             anonymous_device: domain.next_device_number.fetch_add(1, Ordering::Relaxed),
             readonly: AtomicBool::new(readonly),
             _instance_lease: lease,
+            device: RawSpinLock::new(None),
+            cache: ax_sync::Mutex::default(),
+            #[cfg(test)]
+            retirement_barriers: std::sync::Mutex::default(),
         }
+    }
+
+    pub(crate) fn retain_cache(self: &Arc<Self>, root: &DirEntry) -> MountedCacheLease {
+        let mut cache = self.cache.lock();
+        if cache.mounts == 0 {
+            cache.root = Some(root.clone());
+        }
+        cache.mounts += 1;
+        MountedCacheLease(self.clone())
+    }
+
+    /// Selects the device identity on first publication, shared by all mounts.
+    pub(crate) fn device(&self, suggested: u64) -> u64 {
+        *self.device.lock().get_or_insert(suggested)
+    }
+
+    fn select_device(&self, device: crate::DeviceId) -> VfsResult<()> {
+        let mut selected = self.device.lock();
+        if selected.is_some_and(|current| current != device.0) {
+            return Err(crate::VfsError::ResourceBusy);
+        }
+        *selected = Some(device.0);
+        Ok(())
     }
 
     pub(crate) fn is_readonly(&self) -> bool {
@@ -180,6 +248,42 @@ impl FilesystemMountState {
 
     pub(crate) fn set_readonly(&self, readonly: bool) {
         self.readonly.store(readonly, Ordering::Release);
+    }
+}
+
+impl Drop for MountedCacheLease {
+    fn drop(&mut self) {
+        let (root, retired) = {
+            let mut cache = self.0.cache.lock();
+            cache.mounts -= 1;
+            if cache.mounts != 0 {
+                return;
+            }
+            let root = cache.root.take().expect("mounted cache has a root");
+            #[cfg(test)]
+            if let Some((entered, resume)) = self.0.retirement_barriers.lock().unwrap().take() {
+                entered.wait();
+                resume.wait();
+            }
+            // Registration waits until the entire old generation is detached.
+            // Retain every removed entry until after unlocking: its destructor
+            // may flush data or call back into the filesystem.
+            let mut retired = Vec::new();
+            if let Ok(directory) = root.as_dir() {
+                retired.extend(directory.take_cached_entries());
+            }
+            let mut next = 0;
+            while next < retired.len() {
+                if let Ok(directory) = retired[next].as_dir() {
+                    let children = directory.take_cached_entries();
+                    retired.extend(children);
+                }
+                next += 1;
+            }
+            (root, retired)
+        };
+        drop(retired);
+        drop(root);
     }
 }
 
@@ -267,6 +371,17 @@ impl Filesystem {
         Ok(Self { ops, mount_state })
     }
 
+    /// Selects the device identity before publishing this filesystem's mounts.
+    ///
+    /// Block adapters supply their source device here. Anonymous filesystems
+    /// retain the domain-allocated identity when first mounted. Selecting the
+    /// same identity again is allowed; replacing a selected identity returns
+    /// `ResourceBusy`, including after any mount has published it.
+    pub fn with_device(self, device: crate::DeviceId) -> VfsResult<Self> {
+        self.mount_state.select_device(device)?;
+        Ok(self)
+    }
+
     /// Returns the identity shared by every mount of this filesystem instance.
     pub fn id(&self) -> FilesystemId {
         self.mount_state.id
@@ -281,5 +396,78 @@ impl Filesystem {
     /// This does not change the capabilities of the backing device.
     pub fn set_readonly(&self, readonly: bool) {
         self.mount_state.set_readonly(readonly);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mount::tests::make_child_dir_entry;
+
+    #[test]
+    fn remount_registration_waits_for_full_cache_retirement() {
+        let root = make_child_dir_entry(None, "root");
+        let parent = make_child_dir_entry(Some(root.clone()), "parent");
+        let anchor = make_child_dir_entry(Some(parent.clone()), "anchor");
+        root.as_dir()
+            .unwrap()
+            .insert_cache("parent".into(), parent.clone());
+        parent
+            .as_dir()
+            .unwrap()
+            .insert_cache("anchor".into(), anchor.clone());
+        let domain = crate::VfsDomain::new();
+        let state = Arc::new(FilesystemMountState::new(
+            &domain,
+            FilesystemId::allocate(&domain),
+            false,
+            None,
+        ));
+        let old = state.retain_cache(&root);
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let resume = Arc::new(std::sync::Barrier::new(2));
+        *state.retirement_barriers.lock().unwrap() = Some((entered.clone(), resume.clone()));
+        std::thread::scope(|scope| {
+            let retiring = scope.spawn(move || drop(old));
+            entered.wait();
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (register_tx, register_rx) = std::sync::mpsc::channel();
+            let (state_ref, root_ref, parent_ref, anchor_ref) = (&state, &root, &parent, &anchor);
+            let registering = scope.spawn(move || {
+                started_tx.send(()).unwrap();
+                register_rx.recv().unwrap();
+                let lease = state_ref.retain_cache(root_ref);
+                root_ref
+                    .as_dir()
+                    .unwrap()
+                    .insert_cache("parent".into(), parent_ref.clone());
+                parent_ref
+                    .as_dir()
+                    .unwrap()
+                    .insert_cache("anchor".into(), anchor_ref.clone());
+                lease
+            });
+            started_rx.recv().unwrap();
+            let registration_excluded = state.cache.try_lock().is_none();
+            register_tx.send(()).unwrap();
+            resume.wait();
+            retiring.join().unwrap();
+            let lease = registering.join().unwrap();
+            assert!(
+                registration_excluded,
+                "new leases must wait until the old tree is detached"
+            );
+            let reached = root
+                .as_dir()
+                .unwrap()
+                .lookup("parent")
+                .unwrap()
+                .as_dir()
+                .unwrap()
+                .lookup("anchor")
+                .unwrap();
+            assert!(reached.ptr_eq(&anchor));
+            drop(lease);
+        });
     }
 }

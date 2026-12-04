@@ -29,6 +29,7 @@ pub fn init(args: &[String], envs: &[String]) {
 pub fn init_candidates(paths: &[String], init_args: &[String], envs: &[String]) {
     // Install task-context diagnostics and contention backoff before userspace.
     crate::rdrive_osal::init();
+    crate::random::init();
 
     crate::stop_machine::init();
     crate::trap::init_handlers();
@@ -54,6 +55,7 @@ pub fn init_candidates(paths: &[String], init_args: &[String], envs: &[String]) 
     ax_alloc::register_page_reclaim_fn(ax_fs_ng::vfs::page_cache_reclaim);
 
     let mut selected = None;
+    let root_cred = crate::task::Cred::root();
     for candidate in paths {
         let Ok(loc) = current_fs_context().lock().resolve(candidate) else {
             continue;
@@ -68,7 +70,10 @@ pub fn init_candidates(paths: &[String], init_args: &[String], envs: &[String]) 
             candidate,
             &args,
             envs,
-            &crate::task::Cred::root(),
+            crate::mm::ExecCredentialContext {
+                credentials: &root_cred,
+                no_new_privileges: false,
+            },
         ) {
             Ok(image) => {
                 selected = Some((loc, builder, image, args));
@@ -87,7 +92,8 @@ pub fn init_candidates(paths: &[String], init_args: &[String], envs: &[String]) 
     let prepared_image = image_builder
         .finish(loaded_image)
         .expect("loaded init image token no longer matches its address space");
-    let (uspace, entry_vaddr, ustack_top, auxv) = prepared_image.into_parts();
+    let (uspace, entry_vaddr, ustack_top, auxv, credential_transition) =
+        prepared_image.into_parts();
 
     let uctx = UserContext::new(entry_vaddr.into(), ustack_top, 0);
 
@@ -141,6 +147,7 @@ pub fn init_candidates(paths: &[String], init_args: &[String], envs: &[String]) 
             TidNumber::try_from(pid).expect("init TID must be non-zero"),
         ),
     );
+    proc.set_dumpable(i32::from(credential_transition.dumpable));
     // SAFE-EXPECT: failing to attach init would violate the kernel's process accounting invariant.
     crate::cgroup::attach_initial_process(&identity)
         .expect("Failed to attach init process to cgroup root");
@@ -154,7 +161,7 @@ pub fn init_candidates(paths: &[String], init_args: &[String], envs: &[String]) 
         identity.clone(),
         tid_lease,
         proc,
-        None,
+        Some(credential_transition.credentials),
         starry_signal::SignalSet::default(),
         scope,
     )

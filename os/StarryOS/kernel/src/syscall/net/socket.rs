@@ -75,7 +75,7 @@ pub fn sys_socket(
             if proto != 0 && proto != IPPROTO_TCP as _ {
                 return Err(StarryError::from(Errno::EPROTONOSUPPORT));
             }
-            TcpSocket::new().into()
+            TcpSocket::new()?.into()
         }
         (AF_INET, SOCK_DGRAM) if proto == IPPROTO_ICMP as u32 => {
             // StarryOS does not expose Linux's per-network-namespace
@@ -147,14 +147,7 @@ pub fn sys_bind(
     addrlen: u32,
 ) -> crate::StarryResult<isize> {
     if let Ok(socket) = NetlinkSocket::from_fd(fd) {
-        let mut addr = super::addr::read_netlink_addr(current, addr, addrlen as _)?;
-        if addr.nl_pid == 0 {
-            let thread = current.as_thread();
-            addr.nl_pid = crate::task::PidView::new(thread.active_pid_namespace())
-                .visible_number(&thread.proc_data.identity())
-                .expect("current process is visible in its active PID namespace")
-                .get();
-        }
+        let addr = super::addr::read_netlink_addr(current, addr, addrlen as _)?;
         debug!("sys_bind <= fd: {fd}, netlink_addr: {addr:?}");
         socket.bind(addr)?;
         return Ok(0);

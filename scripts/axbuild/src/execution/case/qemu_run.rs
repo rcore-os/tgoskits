@@ -1,15 +1,13 @@
-use std::path::Path;
-
 use ostool::{build::config::Cargo, run::qemu::QemuConfig};
 
-use super::types::{PreparedCaseAssets, RunPreparedQemuCaseOptions};
+use super::types::{PreparedCaseAssets, RunPreparedQemuCaseOptions, TestQemuCase};
 use crate::{context::AppContext, execution::timing};
 
 pub(crate) async fn run_qemu_with_prepared_case_assets(
     app: &mut AppContext,
     cargo: &Cargo,
     qemu: QemuConfig,
-    qemu_config_path: &Path,
+    case: &TestQemuCase,
     prepared_assets: PreparedCaseAssets,
     options: RunPreparedQemuCaseOptions,
 ) -> anyhow::Result<()> {
@@ -25,14 +23,14 @@ pub(crate) async fn run_qemu_with_prepared_case_assets(
     );
     println!(
         "  qemu config: {} (timeout={})",
-        qemu_config_path.display(),
+        case.qemu_config_path.display(),
         super::super::qemu::qemu_timeout_summary(&qemu)
     );
     println!("  rootfs: {}", prepared_assets.rootfs_path.display());
 
     let qemu_started = std::time::Instant::now();
     let mut qemu = qemu;
-    let checks = super::super::qemu::checks::prepare_serial_groups(&mut qemu, qemu_config_path)?;
+    let checks = super::super::qemu::checks::prepare_configured_checks(&mut qemu, case)?;
     let result = app.run_qemu_with_axtest_coverage(cargo, qemu).await;
     let check_result = checks.map(|guard| guard.finish()).transpose();
     let qemu_elapsed = qemu_started.elapsed();

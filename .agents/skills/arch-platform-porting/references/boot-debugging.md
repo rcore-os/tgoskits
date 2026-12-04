@@ -73,6 +73,8 @@ QEMU `hostfwd` 发 `GET /api/v1/ota/status` 才能证明客户端可访问。
 
 默认 `console0` 跟随宿主选定的调试串口：AArch64/RISC-V 从 FDT `/chosen/stdout-path`（或 earlycon）解析，x86/LoongArch 从 ACPI SPCR 解析，虚拟 UART 在客户机相同地址应答，物理串口仍归宿主。宿主未选定串口时使用 machine profile 的固定资源；已选定但描述无效时报错。`[[devices.virtual]]` 串口 model 的显式 `address` 优先：取消宿主节点身份和固定 IRQ，IRQ 由图分配；不同型号按显式 model 配置。核验 UART 修复时还要检查实际客户机内核来源：若 CI 构建了当前源码的 Starry 内核，测试配置必须使用对应 `${workspace}` 构建产物路径作为宿主 initramfs 打包输入，避免无版本板卡文件覆盖新内核。
 
+客户机根挂载模式由 `GuestConfig.kernel.cmdline` 或继承的 `/chosen/bootargs` 决定。`patch_guest_fdt_for_runtime → FdtTree::patch_chosen → sanitize_bootargs` 写出最终 FDT 时保留 `ro`、`rw` 及其相对顺序；[Linux 7.1 `init/do_mounts.c`](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/init/do_mounts.c#L31) 按顺序设置或清除 `MS_RDONLY`，最后一个有效模式生效。磁盘根缺少显式 fsck 策略时仍补充 `fsck.repair=yes`，这项用户空间检查策略不改变根挂载模式；需要可写根的板卡应在自身配置中明确选择 `rw`，不能由公共 FDT 层改写 `ro`。
+
 x86 直接启动 Linux 时，修改内核命令行策略前核验：
 
 - 高级配置与电源接口映像完整位于 `0xe0000..0x100000`，根系统描述指针按 16 字节对齐；

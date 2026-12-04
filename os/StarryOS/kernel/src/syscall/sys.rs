@@ -6,10 +6,7 @@ use core::{
 
 use ax_hal::mem::PAGE_SIZE_4K;
 use ax_lazyinit::LazyLock;
-use linux_raw_sys::{
-    general::{GRND_INSECURE, GRND_NONBLOCK, GRND_RANDOM},
-    system::{new_utsname, sysinfo},
-};
+use linux_raw_sys::system::{new_utsname, sysinfo};
 use ringbuf::{
     HeapRb,
     traits::{Consumer, Observer, Producer},
@@ -196,76 +193,65 @@ fn dumpable_should_reset(old: &crate::task::Cred, new: &crate::task::Cred) -> bo
     old.euid != new.euid || old.egid != new.egid || old.fsuid != new.fsuid || old.fsgid != new.fsgid
 }
 
-fn commit_cred_with_id_rules(thread: &crate::task::Thread, new: crate::task::Cred) {
-    thread.update_process_creds(|old| {
-        let mut target = old.clone();
-        target.uid = new.uid;
-        target.gid = new.gid;
-        target.euid = new.euid;
-        target.egid = new.egid;
-        target.suid = new.suid;
-        target.sgid = new.sgid;
-        target.fsuid = new.fsuid;
-        target.fsgid = new.fsgid;
-        target.apply_id_change_capability_rules(old);
-        target
-    });
+fn commit_cred_with_id_rules(
+    thread: &crate::task::Thread,
+    old: &crate::task::Cred,
+    mut new: crate::task::Cred,
+) {
+    new.apply_id_change_capability_rules(old);
+    thread.set_thread_cred(new);
 }
 
-fn user_ns_overflow_uid(current: &crate::task::UserTaskRef) -> u32 {
-    let curr = current;
-    let nsproxy = curr.as_thread().proc_data.namespace_snapshot();
-    let ns = nsproxy.user_ns.lock_irqsave();
-    if ns.is_root || ns.uid_mapped {
-        return 0;
-    }
-    65534
+fn project_uid(current: &crate::task::UserTaskRef, id: u32) -> u32 {
+    let credentials = current.as_thread().cred();
+    credentials
+        .user_namespace()
+        .lock_irqsave()
+        .project_kernel_uid(id)
+        .unwrap_or(65534)
 }
 
-fn user_ns_overflow_gid(current: &crate::task::UserTaskRef) -> u32 {
-    let curr = current;
-    let nsproxy = curr.as_thread().proc_data.namespace_snapshot();
-    let ns = nsproxy.user_ns.lock_irqsave();
-    if ns.is_root || ns.gid_mapped {
-        return 0;
-    }
-    65534
+fn project_gid(current: &crate::task::UserTaskRef, id: u32) -> u32 {
+    let credentials = current.as_thread().cred();
+    credentials
+        .user_namespace()
+        .lock_irqsave()
+        .project_kernel_gid(id)
+        .unwrap_or(65534)
+}
+
+fn resolve_uid(current: &crate::task::UserTaskRef, id: u32) -> crate::StarryResult<u32> {
+    let credentials = current.as_thread().cred();
+    credentials
+        .user_namespace()
+        .lock_irqsave()
+        .to_kernel_uid(id)
+        .ok_or(StarryError::InvalidInput)
+}
+
+fn resolve_gid(current: &crate::task::UserTaskRef, id: u32) -> crate::StarryResult<u32> {
+    let credentials = current.as_thread().cred();
+    credentials
+        .user_namespace()
+        .lock_irqsave()
+        .to_kernel_gid(id)
+        .ok_or(StarryError::InvalidInput)
 }
 
 pub fn sys_getuid(current: &crate::task::UserTaskRef) -> crate::StarryResult<isize> {
-    let overflow = user_ns_overflow_uid(current);
-    if overflow != 0 {
-        return Ok(overflow as isize);
-    }
-    let cred = current.as_thread().cred();
-    Ok(cred.uid as isize)
+    Ok(project_uid(current, current.as_thread().cred().uid) as isize)
 }
 
 pub fn sys_geteuid(current: &crate::task::UserTaskRef) -> crate::StarryResult<isize> {
-    let overflow = user_ns_overflow_uid(current);
-    if overflow != 0 {
-        return Ok(overflow as isize);
-    }
-    let cred = current.as_thread().cred();
-    Ok(cred.euid as isize)
+    Ok(project_uid(current, current.as_thread().cred().euid) as isize)
 }
 
 pub fn sys_getgid(current: &crate::task::UserTaskRef) -> crate::StarryResult<isize> {
-    let overflow = user_ns_overflow_gid(current);
-    if overflow != 0 {
-        return Ok(overflow as isize);
-    }
-    let cred = current.as_thread().cred();
-    Ok(cred.gid as isize)
+    Ok(project_gid(current, current.as_thread().cred().gid) as isize)
 }
 
 pub fn sys_getegid(current: &crate::task::UserTaskRef) -> crate::StarryResult<isize> {
-    let overflow = user_ns_overflow_gid(current);
-    if overflow != 0 {
-        return Ok(overflow as isize);
-    }
-    let cred = current.as_thread().cred();
-    Ok(cred.egid as isize)
+    Ok(project_gid(current, current.as_thread().cred().egid) as isize)
 }
 
 pub fn sys_getresuid(
@@ -274,17 +260,10 @@ pub fn sys_getresuid(
     euid: *mut u32,
     suid: *mut u32,
 ) -> crate::StarryResult<isize> {
-    let overflow = user_ns_overflow_uid(current);
-    if overflow != 0 {
-        ruid.vm_write(current, overflow)?;
-        euid.vm_write(current, overflow)?;
-        suid.vm_write(current, overflow)?;
-        return Ok(0);
-    }
     let cred = current.as_thread().cred();
-    ruid.vm_write(current, cred.uid)?;
-    euid.vm_write(current, cred.euid)?;
-    suid.vm_write(current, cred.suid)?;
+    ruid.vm_write(current, project_uid(current, cred.uid))?;
+    euid.vm_write(current, project_uid(current, cred.euid))?;
+    suid.vm_write(current, project_uid(current, cred.suid))?;
     Ok(0)
 }
 
@@ -294,17 +273,10 @@ pub fn sys_getresgid(
     egid: *mut u32,
     sgid: *mut u32,
 ) -> crate::StarryResult<isize> {
-    let overflow = user_ns_overflow_gid(current);
-    if overflow != 0 {
-        rgid.vm_write(current, overflow)?;
-        egid.vm_write(current, overflow)?;
-        sgid.vm_write(current, overflow)?;
-        return Ok(0);
-    }
     let cred = current.as_thread().cred();
-    rgid.vm_write(current, cred.gid)?;
-    egid.vm_write(current, cred.egid)?;
-    sgid.vm_write(current, cred.sgid)?;
+    rgid.vm_write(current, project_gid(current, cred.gid))?;
+    egid.vm_write(current, project_gid(current, cred.egid))?;
+    sgid.vm_write(current, project_gid(current, cred.sgid))?;
     Ok(0)
 }
 
@@ -317,12 +289,27 @@ pub fn sys_setresuid(
     suid: u32,
 ) -> crate::StarryResult<isize> {
     debug!("sys_setresuid <= ruid: {ruid}, euid: {euid}, suid: {suid}");
+    let ruid = if ruid == NOCHG {
+        NOCHG
+    } else {
+        resolve_uid(current, ruid)?
+    };
+    let euid = if euid == NOCHG {
+        NOCHG
+    } else {
+        resolve_uid(current, euid)?
+    };
+    let suid = if suid == NOCHG {
+        NOCHG
+    } else {
+        resolve_uid(current, suid)?
+    };
     let thread = current;
     let thread = thread.as_thread();
     let old = thread.cred();
     let mut new = (*old).clone();
 
-    if old.has_cap_setuid() {
+    if old.has_local_cap_setuid() {
         // Privileged: arbitrary values allowed.
         if ruid != NOCHG {
             new.uid = ruid;
@@ -359,7 +346,7 @@ pub fn sys_setresuid(
     // fsuid always tracks euid.
     new.fsuid = new.euid;
     let reset_dumpable = dumpable_should_reset(&old, &new);
-    commit_cred_with_id_rules(thread, new);
+    commit_cred_with_id_rules(thread, &old, new);
     if reset_dumpable {
         thread.proc_data.set_dumpable(0);
     }
@@ -373,12 +360,27 @@ pub fn sys_setresgid(
     sgid: u32,
 ) -> crate::StarryResult<isize> {
     debug!("sys_setresgid <= rgid: {rgid}, egid: {egid}, sgid: {sgid}");
+    let rgid = if rgid == NOCHG {
+        NOCHG
+    } else {
+        resolve_gid(current, rgid)?
+    };
+    let egid = if egid == NOCHG {
+        NOCHG
+    } else {
+        resolve_gid(current, egid)?
+    };
+    let sgid = if sgid == NOCHG {
+        NOCHG
+    } else {
+        resolve_gid(current, sgid)?
+    };
     let thread = current;
     let thread = thread.as_thread();
     let old = thread.cred();
     let mut new = (*old).clone();
 
-    if old.has_cap_setgid() {
+    if old.has_local_cap_setgid() {
         if rgid != NOCHG {
             new.gid = rgid;
         }
@@ -412,7 +414,7 @@ pub fn sys_setresgid(
 
     new.fsgid = new.egid;
     let reset_dumpable = dumpable_should_reset(&old, &new);
-    commit_cred_with_id_rules(thread, new);
+    commit_cred_with_id_rules(thread, &old, new);
     if reset_dumpable {
         thread.proc_data.set_dumpable(0);
     }
@@ -428,12 +430,13 @@ pub fn sys_setuid(current: &crate::task::UserTaskRef, uid: u32) -> crate::Starry
     if !uid_valid(uid) {
         return Err(StarryError::InvalidInput);
     }
+    let uid = resolve_uid(current, uid)?;
     let thread = current;
     let thread = thread.as_thread();
     let old = thread.cred();
     let mut new = (*old).clone();
 
-    if old.has_cap_setuid() {
+    if old.has_local_cap_setuid() {
         // Privileged: sets uid, euid, suid ALL (irreversible).
         new.uid = uid;
         new.euid = uid;
@@ -448,7 +451,7 @@ pub fn sys_setuid(current: &crate::task::UserTaskRef, uid: u32) -> crate::Starry
 
     new.fsuid = new.euid;
     let reset_dumpable = dumpable_should_reset(&old, &new);
-    commit_cred_with_id_rules(thread, new);
+    commit_cred_with_id_rules(thread, &old, new);
     if reset_dumpable {
         thread.proc_data.set_dumpable(0);
     }
@@ -461,12 +464,13 @@ pub fn sys_setgid(current: &crate::task::UserTaskRef, gid: u32) -> crate::Starry
     if !uid_valid(gid) {
         return Err(StarryError::InvalidInput);
     }
+    let gid = resolve_gid(current, gid)?;
     let thread = current;
     let thread = thread.as_thread();
     let old = thread.cred();
     let mut new = (*old).clone();
 
-    if old.has_cap_setgid() {
+    if old.has_local_cap_setgid() {
         new.gid = gid;
         new.egid = gid;
         new.sgid = gid;
@@ -479,7 +483,7 @@ pub fn sys_setgid(current: &crate::task::UserTaskRef, gid: u32) -> crate::Starry
 
     new.fsgid = new.egid;
     let reset_dumpable = dumpable_should_reset(&old, &new);
-    commit_cred_with_id_rules(thread, new);
+    commit_cred_with_id_rules(thread, &old, new);
     if reset_dumpable {
         thread.proc_data.set_dumpable(0);
     }
@@ -494,12 +498,22 @@ pub fn sys_setreuid(
     euid: u32,
 ) -> crate::StarryResult<isize> {
     debug!("sys_setreuid <= ruid: {ruid}, euid: {euid}");
+    let ruid = if ruid == NOCHG {
+        NOCHG
+    } else {
+        resolve_uid(current, ruid)?
+    };
+    let euid = if euid == NOCHG {
+        NOCHG
+    } else {
+        resolve_uid(current, euid)?
+    };
     let thread = current;
     let thread = thread.as_thread();
     let old = thread.cred();
     let mut new = (*old).clone();
 
-    if old.has_cap_setuid() {
+    if old.has_local_cap_setuid() {
         if ruid != NOCHG {
             new.uid = ruid;
         }
@@ -533,7 +547,7 @@ pub fn sys_setreuid(
 
     new.fsuid = new.euid;
     let reset_dumpable = dumpable_should_reset(&old, &new);
-    commit_cred_with_id_rules(thread, new);
+    commit_cred_with_id_rules(thread, &old, new);
     if reset_dumpable {
         thread.proc_data.set_dumpable(0);
     }
@@ -546,12 +560,22 @@ pub fn sys_setregid(
     egid: u32,
 ) -> crate::StarryResult<isize> {
     debug!("sys_setregid <= rgid: {rgid}, egid: {egid}");
+    let rgid = if rgid == NOCHG {
+        NOCHG
+    } else {
+        resolve_gid(current, rgid)?
+    };
+    let egid = if egid == NOCHG {
+        NOCHG
+    } else {
+        resolve_gid(current, egid)?
+    };
     let thread = current;
     let thread = thread.as_thread();
     let old = thread.cred();
     let mut new = (*old).clone();
 
-    if old.has_cap_setgid() {
+    if old.has_local_cap_setgid() {
         if rgid != NOCHG {
             new.gid = rgid;
         }
@@ -579,7 +603,7 @@ pub fn sys_setregid(
 
     new.fsgid = new.egid;
     let reset_dumpable = dumpable_should_reset(&old, &new);
-    commit_cred_with_id_rules(thread, new);
+    commit_cred_with_id_rules(thread, &old, new);
     if reset_dumpable {
         thread.proc_data.set_dumpable(0);
     }
@@ -603,7 +627,7 @@ pub fn sys_setfsuid(current: &crate::task::UserTaskRef, fsuid: u32) -> crate::St
     let thread = current;
     let thread = thread.as_thread();
     let old = thread.cred();
-    let prev_fsuid = old.fsuid;
+    let prev_fsuid = project_uid(current, old.fsuid);
 
     // (uid_t)-1 = query-only: don't change, just return prev.
     if fsuid == NOCHG {
@@ -613,7 +637,11 @@ pub fn sys_setfsuid(current: &crate::task::UserTaskRef, fsuid: u32) -> crate::St
     // Linux: setfsuid silently ignores an invalid fsuid but always returns the
     // previous fsuid (never reports error). Unprivileged callers may only set
     // fsuid to one of {uid, euid, suid, fsuid}; CAP_SETUID allows arbitrary.
-    let allowed = old.has_cap_setuid()
+    let Ok(fsuid) = resolve_uid(current, fsuid) else {
+        return Ok(prev_fsuid as isize);
+    };
+
+    let allowed = old.has_local_cap_setuid()
         || fsuid == old.uid
         || fsuid == old.euid
         || fsuid == old.suid
@@ -623,7 +651,7 @@ pub fn sys_setfsuid(current: &crate::task::UserTaskRef, fsuid: u32) -> crate::St
         let mut new = (*old).clone();
         new.fsuid = fsuid;
         let reset_dumpable = dumpable_should_reset(&old, &new);
-        commit_cred_with_id_rules(thread, new);
+        commit_cred_with_id_rules(thread, &old, new);
         if reset_dumpable {
             thread.proc_data.set_dumpable(0);
         }
@@ -637,13 +665,17 @@ pub fn sys_setfsgid(current: &crate::task::UserTaskRef, fsgid: u32) -> crate::St
     let thread = current;
     let thread = thread.as_thread();
     let old = thread.cred();
-    let prev_fsgid = old.fsgid;
+    let prev_fsgid = project_gid(current, old.fsgid);
 
     if fsgid == NOCHG {
         return Ok(prev_fsgid as isize);
     }
 
-    let allowed = old.has_cap_setgid()
+    let Ok(fsgid) = resolve_gid(current, fsgid) else {
+        return Ok(prev_fsgid as isize);
+    };
+
+    let allowed = old.has_local_cap_setgid()
         || fsgid == old.gid
         || fsgid == old.egid
         || fsgid == old.sgid
@@ -653,7 +685,7 @@ pub fn sys_setfsgid(current: &crate::task::UserTaskRef, fsgid: u32) -> crate::St
         let mut new = (*old).clone();
         new.fsgid = fsgid;
         let reset_dumpable = dumpable_should_reset(&old, &new);
-        commit_cred_with_id_rules(thread, new);
+        commit_cred_with_id_rules(thread, &old, new);
         if reset_dumpable {
             thread.proc_data.set_dumpable(0);
         }
@@ -680,7 +712,12 @@ pub fn sys_getgroups(
         return Err(StarryError::InvalidInput);
     }
     if ngroups > 0 {
-        vm_write_slice(current, list, &cred.groups)?;
+        let groups: Vec<u32> = cred
+            .groups
+            .iter()
+            .map(|&id| project_gid(current, id))
+            .collect();
+        vm_write_slice(current, list, &groups)?;
     }
     Ok(ngroups as isize)
 }
@@ -698,11 +735,16 @@ pub fn sys_setgroups(
     let thread = thread.as_thread();
     let old = thread.cred();
 
-    if !old.has_cap_setgid() {
+    if !old.has_local_cap_setgid() {
         return Err(StarryError::OperationNotPermitted);
     }
     // Linux 3.19+: writing "deny" to /proc/self/setgroups prevents setgroups(2).
-    if thread.setgroups_deny() {
+    if !thread
+        .cred()
+        .user_namespace()
+        .lock_irqsave()
+        .may_setgroups()
+    {
         return Err(StarryError::OperationNotPermitted);
     }
     // Linux declares this syscall argument as `int`. Its generated syscall
@@ -719,17 +761,19 @@ pub fn sys_setgroups(
         // SAFETY: vm_read_slice filled all elements with data from user space.
         buf.into_iter()
             .map(|v| unsafe { v.assume_init() })
-            .collect()
+            .collect::<Vec<u32>>()
     } else {
         Vec::new()
     };
 
+    let groups = groups
+        .into_iter()
+        .map(|id| resolve_gid(current, id))
+        .collect::<crate::StarryResult<Vec<_>>>()?;
     let groups: Arc<[u32]> = Arc::from(groups.into_boxed_slice());
-    thread.update_process_creds(|old| {
-        let mut new = old.clone();
-        new.groups = groups.clone();
-        new
-    });
+    let mut credentials = (*thread.cred()).clone();
+    credentials.groups = groups;
+    thread.set_thread_cred(credentials);
     Ok(0)
 }
 
@@ -978,44 +1022,52 @@ pub fn sys_syslog(
     }
 }
 
-bitflags::bitflags! {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-    pub struct GetRandomFlags: u32 {
-        const NONBLOCK = GRND_NONBLOCK;
-        const RANDOM = GRND_RANDOM;
-        const INSECURE = GRND_INSECURE;
-    }
-}
-
 pub fn sys_getrandom(
     current: &crate::task::UserTaskRef,
     buf: *mut u8,
     len: usize,
     flags: u32,
 ) -> crate::StarryResult<isize> {
-    let flags = GetRandomFlags::from_bits(flags).ok_or(StarryError::InvalidInput)?;
-    if flags.contains(GetRandomFlags::INSECURE) && flags.contains(GetRandomFlags::RANDOM) {
-        return Err(StarryError::InvalidInput);
-    }
+    debug!("sys_getrandom <= buf: {buf:p}, len: {len}, flags: {flags:#x}");
 
-    debug!("sys_getrandom <= buf: {buf:p}, len: {len}, flags: {flags:?}");
+    if crate::random::getrandom_must_wait(flags, crate::random::rng_is_initialized())? {
+        crate::random::wait_for_random_bytes(current)?;
+    }
 
     // Linux `import_ubuf()` limits the iterator before feeding it to the
     // random source. Bound the request equivalently, and reject an address
-    // range that wraps before touching the random device.
+    // range that wraps before touching user memory.
     let len = len.min(GETRANDOM_MAX_LEN);
+    if len == 0 {
+        return Ok(0);
+    }
     (buf as usize).checked_add(len).ok_or(Errno::EFAULT)?;
 
-    let mut kbuf = [0u8; GETRANDOM_CHUNK_SIZE];
+    let mut stream = crate::random::random_stream();
+    // `get_random_bytes_user()` wipes its block on every exit, faults included.
+    let mut block = zeroize::Zeroizing::new([0u8; GETRANDOM_CHUNK_SIZE]);
     let mut written = 0;
     while written < len {
-        let chunk_len = (len - written).min(kbuf.len());
-        crate::pseudofs::dev::fill_random_bytes(&mut kbuf[..chunk_len]);
-        let dst = (buf as usize).checked_add(written).ok_or(Errno::EFAULT)? as *mut u8;
-        vm_write_slice(current, dst, &kbuf[..chunk_len])?;
+        let dst = buf as usize + written;
+        // Ending chunks at page boundaries makes a fault return exactly the
+        // bytes copied before it, as `get_random_bytes_user()` does.
+        let chunk_len = (len - written)
+            .min(GETRANDOM_CHUNK_SIZE)
+            .min(PAGE_SIZE_4K - dst % PAGE_SIZE_4K);
+        let chunk = &mut block[..chunk_len];
+        stream.fill(chunk);
+        if vm_write_slice(current, dst as *mut u8, chunk).is_err() {
+            break;
+        }
         written += chunk_len;
+        if written % PAGE_SIZE_4K == 0 && current.interrupted() {
+            break;
+        }
     }
 
+    if written == 0 {
+        return Err(Errno::EFAULT.into());
+    }
     Ok(written as _)
 }
 

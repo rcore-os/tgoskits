@@ -614,25 +614,27 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
     // The lease keeps this identity's exit path pending until the tail of
     // `do_exit`, covering zombie publication, parent notification, and
     // relation close the way Linux holds `pid_allocated` until `free_pid()`.
+    let io = thr.retire_io_priority(curr.base_policy());
     let exit_path = if is_process_leader {
         // Publish the complete leader snapshot before dropping the thread-group
         // lock below. A peer may become the final exiting thread immediately
         // after the leader is removed from the group.
-        let (tid_lease, exit_path) = thr.retire_pid_retaining_tid();
+        let (tid_lease, exit_path) = thr.retire_pid_retaining_tid(io);
         thr.proc_data.retire_leader(thr.nice(), tid_lease);
         exit_path
     } else {
-        thr.retire_pid()
+        thr.retire_pid(io)
     };
     let task_generation = ax_cgroup::ProcessId::new(task_identity.id().get())
         .expect("PID identity generation must be non-zero");
-    let (thread_exit, cgroup_exit) = thr.proc_data.finish_thread_exit(task_generation, || {
-        process.exit_thread(
-            thr.tid_number(),
-            exit_code,
-            ProcessCpuTime::new(utime, stime),
-        )
-    });
+    let (thread_exit, cgroup_exit, cgroup) =
+        thr.proc_data.finish_thread_exit(task_generation, || {
+            process.exit_thread(
+                thr.tid_number(),
+                exit_code,
+                ProcessCpuTime::new(utime, stime),
+            )
+        });
     super::cgroup_exit_invariant::enforce(cgroup_exit);
     if let ThreadExit::Last(exit_owner) = thread_exit {
         debug_assert!(Arc::ptr_eq(exit_owner.process(), process));
@@ -741,6 +743,7 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
         publish_zombie(
             &thr.proc_data,
             ZombieSnapshot {
+                cgroup: cgroup.expect("last thread owns a cgroup membership snapshot"),
                 cred: zombie_cred,
                 nice: zombie_nice,
                 ptrace_tracer: ptrace_tracer.as_ref().map(|identity| identity.snapshot()),

@@ -585,14 +585,15 @@ pub fn sys_mount(
         if !target.is_root_of_mount() {
             return Err(StarryError::InvalidInput);
         }
-        // Reconfigure the same backend before publishing VFS write access.
-        // Physical read-only devices and conflicting owners leave flags intact.
+        // Reconfigure the backend before publishing its effective write state.
+        // A failed transition leaves the existing flags intact.
         if flags & MS_BIND == 0 && flags & MS_RDONLY == 0 {
             target.filesystem().remount_read_write()?;
         }
         let mp = target.mountpoint();
         if flags & MS_BIND == 0 {
-            mp.set_filesystem_readonly(flags & MS_RDONLY != 0);
+            let readonly = flags & MS_RDONLY != 0 || target.filesystem().is_readonly();
+            mp.set_filesystem_readonly(readonly);
         }
         remount_legacy(mp, flags);
         return Ok(0);
@@ -616,14 +617,19 @@ pub fn sys_mount(
         return Ok(0);
     }
 
+    // Copy option bytes before target lookup; semantic parsing follows lookup.
+    let parameters = if data.is_null() {
+        None
+    } else {
+        Some(vm_load_string(current, data.cast())?)
+    };
     let filesystem = ax_fs_ng::filesystem_domain()
         .filesystem_types()
         .find(&fs_type)
         .ok_or(StarryError::NoSuchDevice)?;
     let target = fs_context.lock().resolve(target)?;
     let mut backend = filesystem.create_context()?;
-    if !data.is_null() {
-        let parameters = vm_load_string(current, data.cast())?;
+    if let Some(parameters) = parameters {
         backend.configure_legacy(&parameters)?;
     }
     let filesystem = backend.create(MountRequest {

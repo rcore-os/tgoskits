@@ -17,7 +17,7 @@ use ringbuf::{
 };
 use starry_signal::SignalInfo;
 
-use super::{Terminal, termios::Termios2};
+use super::{Terminal, packet::PacketModeControl, termios::Termios2};
 use crate::{
     StarryError, StarryResult,
     sync::{Mutex, RawSpinLock},
@@ -110,6 +110,12 @@ pub trait TtyWrite: Send + Sync + 'static {
 
     fn discard_output(&self) -> StarryResult<()> {
         Err(StarryError::Unsupported)
+    }
+
+    /// Only PTY masters expose packet control. Serial and slave terminals
+    /// keep their normal byte stream and reject packet-mode ioctls.
+    fn packet_mode(&self) -> Option<&dyn PacketModeControl> {
+        None
     }
 
     fn termios_changed(&self, _old: &Termios2, _new: &Termios2) -> StarryResult<()> {
@@ -659,23 +665,38 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
     }
 
     pub fn read(&mut self, buf: &mut [u8]) -> StarryResult<usize> {
+        self.read_with_prefix(buf, None)
+    }
+
+    /// Frames a single master read, rather than each backend buffer refill.
+    pub fn read_packet(&mut self, buf: &mut [u8]) -> StarryResult<usize> {
+        self.read_with_prefix(buf, Some(linux_raw_sys::general::TIOCPKT_DATA as u8))
+    }
+
+    fn read_with_prefix(&mut self, buf: &mut [u8], prefix: Option<u8>) -> StarryResult<usize> {
         if buf.is_empty() {
             return Ok(0);
         }
         if let Processor::Passive(reader, _) = &mut self.processor {
             reader.poll();
-            let read = self.buf_rx.pop_slice(buf);
-            return if read == 0 {
-                // Buffer drained: if the peer writer has closed, report EOF;
-                // otherwise the read would block.
-                if reader.closed() {
-                    Ok(0)
+            if !self.buf_rx.is_empty() {
+                let prefix_len = if let Some(prefix) = prefix {
+                    buf[0] = prefix;
+                    1
                 } else {
-                    Err(StarryError::WouldBlock)
-                }
+                    0
+                };
+                return Ok(prefix_len + self.buf_rx.pop_slice(&mut buf[prefix_len..]));
+            }
+            // An empty stream has no data header, including at EOF.
+            return if reader.closed() {
+                Ok(0)
             } else {
-                Ok(read)
+                Err(StarryError::WouldBlock)
             };
+        }
+        if prefix.is_some() {
+            return Err(StarryError::NotATty);
         }
 
         let term = self.terminal.termios.lock_irqsave().clone();

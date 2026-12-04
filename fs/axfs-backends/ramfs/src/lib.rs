@@ -1,9 +1,11 @@
 //! In-memory directory structure, inode metadata, and quota accounting.
-//! The embedding runtime supplies the storage used by regular inodes.
+//! The embedding runtime supplies regular-file storage and the realtime clock.
 
 #![no_std]
 
 extern crate alloc;
+
+mod registration;
 
 use alloc::{
     borrow::ToOwned,
@@ -114,6 +116,7 @@ pub type StorageFactory = fn(QuotaCharge, &mut TypeMap) -> Box<dyn FileStorage>;
 /// The supported RAM filesystem configurations.
 pub enum MemoryKind {
     Ramfs,
+    Devtmpfs,
     Tmpfs {
         bytes: Option<u64>,
         inodes: Option<NonZeroU64>,
@@ -123,6 +126,7 @@ pub enum MemoryKind {
 /// A simple in-memory filesystem that supports basic file operations.
 pub struct MemoryFs {
     storage: StorageFactory,
+    wall_time: fn() -> Duration,
     self_ref: Weak<Self>,
     name: &'static str,
     fs_type: u32,
@@ -141,7 +145,7 @@ pub struct MemoryFs {
 
 #[derive(Debug)]
 struct MemoryMountLease {
-    filesystem: Arc<MemoryFs>,
+    _filesystem: Arc<MemoryFs>,
 }
 
 impl core::fmt::Debug for MemoryFs {
@@ -153,26 +157,6 @@ impl core::fmt::Debug for MemoryFs {
 }
 
 impl FilesystemMountLease for MemoryMountLease {}
-
-impl Drop for MemoryMountLease {
-    fn drop(&mut self) {
-        let last_lease = self.filesystem.mount_lease.lock_irqsave().strong_count() == 0;
-        if !last_lease {
-            return;
-        }
-        let root = self
-            .filesystem
-            .root
-            .lock_irqsave()
-            .as_ref()
-            .and_then(WeakDirEntry::upgrade);
-        if let Some(root) = root {
-            root.as_dir()
-                .expect("memory root directory")
-                .clear_cached_entries();
-        }
-    }
-}
 
 impl Drop for MemoryFs {
     fn drop(&mut self) {
@@ -186,18 +170,25 @@ impl Drop for MemoryFs {
 
 impl MemoryFs {
     /// Creates an empty filesystem and its instance handle.
+    ///
+    /// `wall_time` returns realtime since the Unix epoch. Inode creation can
+    /// run with interrupts disabled and directory locks held, so the callback
+    /// must not block or re-enter filesystem operations.
     pub fn create(
         domain: &Arc<VfsDomain>,
         kind: MemoryKind,
         storage: StorageFactory,
+        wall_time: fn() -> Duration,
     ) -> (Filesystem, Arc<Self>) {
         let (name, fs_type, size_limit, inode_limit) = match kind {
             MemoryKind::Ramfs => ("ramfs", RAMFS_MAGIC, None, None),
+            MemoryKind::Devtmpfs => ("devtmpfs", TMPFS_MAGIC, None, None),
             MemoryKind::Tmpfs { bytes, inodes } => ("tmpfs", TMPFS_MAGIC, bytes, inodes),
         };
         let handle = Arc::new_cyclic(|this| Self {
             self_ref: this.clone(),
             storage,
+            wall_time,
             name,
             fs_type,
             size_limit,
@@ -302,7 +293,7 @@ impl FilesystemOps for MemoryFs {
             return Some(lease);
         }
         let lease = Arc::new(MemoryMountLease {
-            filesystem: self.self_ref.upgrade().expect("live memory filesystem"),
+            _filesystem: self.self_ref.upgrade().expect("live memory filesystem"),
         });
         *installed = Arc::downgrade(&lease);
         Some(lease)
@@ -438,6 +429,7 @@ impl Inode {
             }
             _ => NodeContent::Special,
         };
+        let created = (fs.wall_time)();
         let mut inodes = fs.inodes.lock_irqsave();
         let entry = inodes.vacant_entry();
         let ino = entry.key() as u64 + 1;
@@ -456,9 +448,9 @@ impl Inode {
             block_size: 4096,
             blocks: 0,
             rdev: spec.device().unwrap_or_default(),
-            atime: Duration::default(),
-            mtime: Duration::default(),
-            ctime: Duration::default(),
+            atime: created,
+            mtime: created,
+            ctime: created,
         };
         let result = Arc::new(Self {
             fs: Arc::downgrade(fs),

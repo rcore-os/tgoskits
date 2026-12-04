@@ -84,24 +84,26 @@ impl ResolveAtResult {
 
 /// Resolves an actual file descriptor without interpreting AT_FDCWD.
 pub fn resolve_fd(fd: c_int) -> StarryResult<ResolveAtResult> {
-    let file_like = get_file_like(fd)?;
-    let f = file_like.clone();
-    Ok(if let Some(file) = f.downcast_ref::<File>() {
+    Ok(resolve_open_file(get_file_like(fd)?))
+}
+
+pub(crate) fn resolve_open_file(file_like: Arc<dyn FileLike>) -> ResolveAtResult {
+    if let Some(file) = file_like.downcast_ref::<File>() {
         // Use location() directly: backend() rejects PATH-only fds
         // (BadFileDescriptor) which would break fstat(O_PATH-fd).
         // man "O_PATH": fstat(2) is in the allowed-operations list.
         // Fixes bug-open-path-fstat-ebadf.
         ResolveAtResult::File(file.inner().location().clone())
-    } else if let Some(file) = f
+    } else if let Some(file) = file_like
         .downcast_ref::<super::Pipe>()
         .and_then(super::Pipe::named_file)
     {
         ResolveAtResult::File(file.inner().location().clone())
-    } else if let Some(dir) = f.downcast_ref::<Directory>() {
+    } else if let Some(dir) = file_like.downcast_ref::<Directory>() {
         ResolveAtResult::File(dir.inner().clone())
     } else {
         ResolveAtResult::Other(file_like)
-    })
+    }
 }
 
 /// Resolves the same dirfd/empty-path contract with directory search admission.
@@ -310,13 +312,20 @@ impl File {
 
 impl File {
     fn is_blocking(&self) -> bool {
-        self.device
-            .as_ref()
-            .map_or_else(
-                || self.inner.location().flags(),
-                |device| device.driver.flags(),
-            )
-            .contains(NodeFlags::BLOCKING)
+        self.inner
+            .backend()
+            .is_ok_and(|backend| backend.flags().contains(NodeFlags::BLOCKING))
+    }
+
+    /// Runs a device's own wait ahead of a blocking read; O_NONBLOCK readers
+    /// skip it and take the device's EAGAIN.
+    pub fn wait_device_readable(&self, task: &crate::task::UserTaskRef) -> StarryResult {
+        if !self.nonblocking()
+            && let Some(device) = &self.device
+        {
+            device.driver.wait_readable(task)?;
+        }
+        Ok(())
     }
 }
 
@@ -340,6 +349,7 @@ impl FileLike for File {
             Ok(inner.read(dst)?)
         } else {
             let task = current_user_task();
+            self.wait_device_readable(&task)?;
             block_on_user(
                 &task,
                 poll_io(self, IoEvents::IN, self.nonblocking(), || {

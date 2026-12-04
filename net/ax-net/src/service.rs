@@ -58,6 +58,7 @@
 
 use alloc::{boxed::Box, format, string::String, sync::Arc, vec, vec::Vec};
 use core::{
+    net::Ipv4Addr,
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
     task::Waker,
     time::Duration,
@@ -66,7 +67,7 @@ use core::{
 use ax_hal::time::{NANOS_PER_MICROS, monotonic_time_nanos, wall_time_nanos};
 use ax_sync::RawSpinRwLock;
 use smoltcp::{
-    iface::{Interface, PollResult, SocketSet},
+    iface::{Interface, PollIngressSingleResult, PollResult, SocketSet},
     phy::ChecksumCapabilities,
     time::{Duration as SmolDuration, Instant},
     wire::{
@@ -77,7 +78,7 @@ use smoltcp::{
 };
 
 use crate::{
-    NetError, NetResult,
+    Ipv4SendPacketInfo, NetError, NetResult,
     addr::mask_from_prefix,
     config::{
         DeviceBinding, DnsServerEntry, DnsSource, InterfaceFlags, InterfaceId, InterfaceInfo,
@@ -87,6 +88,7 @@ use crate::{
     device::{ArpEntry, Device, TunShared, create_tap, create_tun, tap_mac},
     dhcp_server::{DhcpServer, parse_dhcp_packet},
     router::{NetDevStats, RouteDecision, Router, Rule, SharedRouteTable},
+    udp::receive::UdpIngress,
 };
 
 /// `IFNAMSIZ`, including the terminating NUL.
@@ -226,10 +228,15 @@ impl NetControl {
             Some(addr) => {
                 let state = self.state.read();
                 let bound_if = state.interfaces.iter().find_map(|interface| {
-                    (interface
+                    interface
                         .ipv4
-                        .is_some_and(|ipv4| IpAddress::Ipv4(ipv4.address()) == addr))
-                    .then_some(interface.id)
+                        .is_some_and(|ipv4| {
+                            IpAddress::Ipv4(ipv4.address()) == addr
+                                || (interface.kind == InterfaceKind::Loopback
+                                    && interface.flags.contains(InterfaceFlags::UP)
+                                    && IpCidr::Ipv4(ipv4).contains_addr(&addr))
+                        })
+                        .then_some(interface.id)
                 });
                 bound_if
                     .map(|interface_id| DeviceBinding {
@@ -276,6 +283,78 @@ impl NetControl {
             debug_assert_eq!(interface.metric, route.metric);
         }
         Ok(route)
+    }
+
+    /// Validates one IPv4 datagram override without modifying socket defaults.
+    /// Linux validates an explicit source before looking up the output ifindex;
+    /// a source can belong to a different local interface than the chosen output.
+    pub(crate) fn ipv4_datagram_source(
+        &self,
+        destination: Ipv4Addr,
+        binding: DeviceBinding,
+        packet_info: Ipv4SendPacketInfo,
+    ) -> NetResult<(Ipv4Addr, InterfaceId)> {
+        let state = self.state.read();
+        let source = packet_info.source.filter(|source| !source.is_unspecified());
+        if let Some(source) = source {
+            if source.is_multicast() || source.is_broadcast() {
+                return Err(NetError::InvalidInput);
+            }
+            let local = state.interfaces.iter().any(|interface| {
+                interface.ipv4.is_some_and(|address| {
+                    address.address() == source
+                        || (interface.kind == InterfaceKind::Loopback
+                            && address.contains_addr(&source))
+                })
+            });
+            if !local {
+                return Err(NetError::NetworkUnreachable);
+            }
+        }
+        let output = packet_info.interface.or(binding.bound_if);
+        let requested = output
+            .map(|id| {
+                state
+                    .interfaces
+                    .iter()
+                    .find(|interface| interface.id == id)
+                    .ok_or(NetError::NoSuchDevice)
+            })
+            .transpose()?;
+        if requested.is_some_and(|interface| !interface.flags.contains(InterfaceFlags::UP)) {
+            return Err(NetError::NetworkUnreachable);
+        }
+        let routes = self.routes.read();
+        let route = routes.select_route_if(&destination.into(), |id| {
+            output.is_none_or(|output| output == id)
+                && state.interfaces.iter().any(|interface| {
+                    interface.id == id && interface.flags.contains(InterfaceFlags::UP)
+                })
+        });
+        let (source, output) = if let Some(route) = route
+            && let IpAddress::Ipv4(preferred) = route.source
+        {
+            (source.unwrap_or(preferred), route.interface_id)
+        } else if let Some(interface) = requested {
+            // An explicit output permits Linux's on-link route fallback.
+            let preferred = interface.ipv4.map(|address| address.address());
+            (
+                source.or(preferred).unwrap_or(Ipv4Addr::UNSPECIFIED),
+                interface.id,
+            )
+        } else {
+            return Err(NetError::NetworkUnreachable);
+        };
+        // Like Linux's default route_localnet=0, local-prefix sources must not
+        // escape through a non-loopback output. This check follows oif lookup.
+        if source.is_loopback()
+            && !state.interfaces.iter().any(|interface| {
+                interface.id == output && interface.kind == InterfaceKind::Loopback
+            })
+        {
+            return Err(NetError::InvalidInput);
+        }
+        Ok((source, output))
     }
 
     fn commit_interface_update(
@@ -1001,7 +1080,7 @@ impl Service {
         self.dhcp.iter().any(|state| state.address.is_some())
     }
 
-    pub fn poll(&mut self, sockets: &mut SocketSet) -> bool {
+    pub fn poll(&mut self, sockets: &mut SocketSet, udp_ingress: &UdpIngress) -> bool {
         let timestamp = now();
         let mut dhcp_events = core::mem::take(&mut self.dhcp_events);
         let mut dhcp_server_replies = core::mem::take(&mut self.dhcp_server_replies);
@@ -1042,8 +1121,7 @@ impl Service {
         dhcp_server_replies.clear();
         self.dhcp_events = dhcp_events;
         self.dhcp_server_replies = dhcp_server_replies;
-        let socket_state_changed =
-            self.iface.poll(timestamp, &mut self.router, sockets) == PollResult::SocketStateChanged;
+        let socket_state_changed = self.poll_protocol(timestamp, sockets, udp_ingress);
         let dhcp_poll_next = self.poll_dhcp(timestamp);
 
         // Reap orphaned TCP sockets using the SocketSet already held by poll_until_idle().
@@ -1054,6 +1132,49 @@ impl Service {
             || dhcp_server_sent
             || socket_state_changed
             || router_rx_pending
+    }
+
+    fn poll_protocol(
+        &mut self,
+        timestamp: Instant,
+        sockets: &mut SocketSet,
+        udp_ingress: &UdpIngress,
+    ) -> bool {
+        self.iface.poll_maintenance(timestamp);
+        let mut changed = false;
+        loop {
+            match self.poll_ingress(timestamp, sockets, udp_ingress) {
+                PollIngressSingleResult::None => break,
+                PollIngressSingleResult::PacketProcessed => {}
+                PollIngressSingleResult::SocketStateChanged => changed = true,
+            }
+        }
+        while self.iface.poll_egress(timestamp, &mut self.router, sockets)
+            == PollResult::SocketStateChanged
+        {
+            changed = true;
+        }
+        changed
+    }
+
+    fn poll_ingress(
+        &mut self,
+        timestamp: Instant,
+        sockets: &mut SocketSet,
+        udp_ingress: &UdpIngress,
+    ) -> PollIngressSingleResult {
+        // Only a packet already routed to loopback may use a local-prefix alias.
+        // The protocol owner consumes exactly this next packet synchronously;
+        // restore strict matching before returning or processing any egress.
+        self.iface.set_any_ip(self.router.next_rx_is_loopback());
+        self.router.begin_ingress();
+        udp_ingress.begin();
+        let result = self
+            .iface
+            .poll_ingress_single(timestamp, &mut self.router, sockets);
+        self.iface.set_any_ip(false);
+        udp_ingress.finish(sockets, self.router.take_ingress_context());
+        result
     }
 
     pub fn next_poll_at(&mut self, sockets: &SocketSet) -> Option<Instant> {
@@ -1096,10 +1217,10 @@ impl Service {
                 router,
                 dns_servers,
             } => {
-                warn!("{ifname}: DHCP acquired address {address}");
+                info!("{ifname}: DHCP acquired address {address}");
                 match router {
-                    Some(router) => warn!("{ifname}: DHCP router {router}"),
-                    None => warn!("{ifname}: DHCP router not provided"),
+                    Some(router) => info!("{ifname}: DHCP router {router}"),
+                    None => info!("{ifname}: DHCP router not provided"),
                 }
                 for dns in &dns_servers {
                     info!("{ifname}: DHCP DNS {dns}");
@@ -1387,6 +1508,70 @@ mod tests {
         let lo = Ipv4Cidr::new(Ipv4Address::new(127, 0, 0, 1), 8);
         let eth0 = Ipv4Cidr::new(Ipv4Address::new(10, 0, 2, 15), 24);
         let eth1 = Ipv4Cidr::new(Ipv4Address::new(10, 0, 3, 15), 24);
+        for (id, kind, address) in [
+            (InterfaceId::LOOPBACK, InterfaceKind::Loopback, lo),
+            (InterfaceId::new(2), InterfaceKind::Ethernet, eth0),
+            (InterfaceId::new(3), InterfaceKind::Ethernet, eth1),
+        ] {
+            service.control.add_interface(NetInterface {
+                id,
+                name: format!("if{}", id.get()),
+                kind,
+                mac: None,
+                ipv4: Some(address),
+                gateway: None,
+                mtu: STANDARD_MTU,
+                metric: 0,
+                flags: InterfaceFlags::UP,
+            });
+        }
+        let endpoint = |address| IpListenEndpoint {
+            addr: Some(IpAddress::Ipv4(address)),
+            port: 12345,
+        };
+        let alias = endpoint(Ipv4Address::new(127, 0, 0, 53));
+        assert_eq!(
+            service.control.local_binding_for(&alias).unwrap().bound_if,
+            Some(InterfaceId::LOOPBACK)
+        );
+        assert_eq!(
+            service
+                .control
+                .local_binding_for(&endpoint(eth0.address()))
+                .unwrap()
+                .bound_if,
+            Some(InterfaceId::new(2))
+        );
+        assert!(
+            service
+                .control
+                .local_binding_for(&endpoint(Ipv4Address::new(10, 0, 2, 99)))
+                .is_err()
+        );
+        assert!(
+            service
+                .control
+                .local_binding_for(&endpoint(Ipv4Address::new(128, 0, 0, 53)))
+                .is_err()
+        );
+        {
+            let mut state = service.control.state.write();
+            state.interfaces[0].ipv4 = Some(Ipv4Cidr::new(lo.address(), 32));
+        }
+        assert!(service.control.local_binding_for(&alias).is_err());
+        {
+            let mut state = service.control.state.write();
+            state.interfaces[0].ipv4 = Some(lo);
+            state.interfaces[0].flags.remove(InterfaceFlags::UP);
+        }
+        assert!(service.control.local_binding_for(&alias).is_err());
+        // Preserve exact-address binding independently of prefix eligibility.
+        assert!(
+            service
+                .control
+                .local_binding_for(&endpoint(lo.address()))
+                .is_ok()
+        );
 
         service.iface.update_ip_addrs(|ip_addrs| {
             ip_addrs.push(lo.into()).unwrap();

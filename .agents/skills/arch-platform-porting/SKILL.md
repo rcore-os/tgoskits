@@ -34,7 +34,9 @@ Starry perf 使用 `ax_cpu::pmu::Pmu` 的有作用域会话；Linux event/cache 
 
 ## 对称多处理前的运行时控制台
 
-派生客户机设备树过滤 CPU 依赖节点时，同时移除失效的 `cpu-idle-states` 与 `next-level-cache` 引用。客户机已有有效 `stdout-path` 时，不根据 runtime 自动分配的 ttyS 编号硬编码 `console=ttyS<n>`；显式串口参数需要对应的固件 serial 别名，解析失败不应由操作系统侧单串口兜底掩盖。
+显式 `console=ttyS<N>` 的 `<N>` 属于运行时串口编号。`ax-runtime::console::activate_before_smp` 在完成 alias 保留和空号分配后，把编号到 `DeviceId` 的查询交给 `ax-hal::console::device_id_with_serial_index`；动态平台再调用 somehal 的命令行解析器。不得把编号推导为固定 COM I/O 地址，ACPI 枚举顺序与 legacy 地址顺序可以不同。没有匹配运行时编号时保持 `DeviceNotFound`，不能改用另一个地址；显式 `uart8250,io/mmio,<address>` 仍按硬件资源地址解析。
+
+派生客户机设备树过滤 CPU 依赖节点时，同时移除失效的 `cpu-idle-states` 与 `next-level-cache` 引用。客户机已有有效 `stdout-path` 时，不根据 runtime 自动分配的 ttyS 编号硬编码 `console=ttyS<n>`；显式串口参数需要对应的固件 serial 别名或可精确查询的硬件资源，解析失败不应由操作系统侧单串口兜底掩盖。
 
 带直通设备的 IVC 客户机仅允许不覆盖现有地址的新增映射；撤销映射仍需要驱动或 IOMMU 的 DMA 停稳证明。应用逻辑关闭后，由原有管理器端点和映射 lease 保留地址区域与 backing，不能另建第二份退休状态或把逻辑关闭当作物理回收。映射事务恢复执行后发布最新 VM 状态；缺少安全回收能力时使用板级复位重跑；停止、重置和删除必须在关闭运行入口或拆除设备前拒绝，不能只凭 Stopping 状态绕过 DMA 保护。
 
@@ -42,7 +44,7 @@ Starry perf 使用 `ax_cpu::pmu::Pmu` 的有作用域会话；Linux event/cache 
 - 没有匹配的运行时串口时，底层硬件抽象层控制台继续独占，并通过同一任务控制台能力输出。只有底层控制台具备中断时才能提供任务输入：公共层在硬中断中把接收数据排入有界队列并唤醒 `WaitQueue`。没有控制台中断时，`take_input` 返回不支持，消费者关闭交互入口；禁止通过 `yield_now` 轮询伪造可休眠能力，也禁止用亲和性保留一个处理器。底层任务写入先取得可休眠任务锁，再取得中断安全硬件锁；早期次处理器和硬中断日志没有有效当前任务，只能非阻塞尝试硬件锁。一旦选中运行时进入 `Preparing`，任何失败都进入封闭状态；成功提交后，对称多处理代码不得退回早期串口。
 - 固件选中的硬件 `DeviceId` 必须精确匹配。只有 `NotSpecified` 可以退回通用 Linux `ttyS0` 编号。`Preparing` 前找不到匹配项时保留底层所有者，不得猜测其他运行时串口；移交已经开始后才采用失败封闭。
 - `begin -> adopt -> commit` 和失败封闭策略归 `ax-runtime::console` 所有。固件选中的控制台已经运行，应接管线路、波特率、先进先出缓冲区和启用状态，不调用普通串口 `startup()`。只屏蔽设备本地来源，启用预注册中断动作，再发布路由。这样可避免以循环次数计数的忙等待在 QEMU 与高速实体处理器上产生不同实际时长。非控制台串口仍按显式打开生命周期正常启动和配置。ArceOS、StarryOS 与 Axvisor 适配层不得保存第二套控制台选择或移交状态。
-- x86 固定 COM1 回退属于 `ax-driver` 的 NS16550 ACPI 探测：先匹配 `PNP0500` 或 `PNP0501` 命名空间设备，成功后由 rdrive 的同模型去重阻止后续根回调；没有 AML 命名空间设备时，再由空标识列表的 ACPI 根回调注册固定 PIO `0x3f8`、时钟 `1_843_200 Hz` 和实例 0，并把该资源关联到生成的 `DeviceId`，使 SPCR 仍能精确选择。`ax-driver` 不得依赖 someboot，`axplat-dyn` 不登记串口模型。不得通过 IIR 等带设备语义的寄存器重新猜测硬件是否存在；ISA IRQ4 无 MADT Interrupt Source Override 时使用 GSI4、高电平、边沿触发，存在 override 时采用其完整路由，并要求最终 GSI 由 IOAPIC 覆盖。
+- x86 固定 COM1 回退属于 `ax-driver` 的 NS16550 ACPI 探测：先匹配 `PNP0500` 或 `PNP0501` 命名空间设备，成功后由 rdrive 的同模型去重阻止后续根回调；没有 AML 命名空间设备时，再由空标识列表的 ACPI 根回调注册固定 PIO `0x3f8`、时钟 `1_843_200 Hz` 和实例 0，并把该资源关联到生成的 `DeviceId`，使 SPCR 仍能精确选择。该后备只注册硬件，不定义 `ttyS<N>` 与固定端口的对应关系；`somehal::boot_console` 对显式 `ttyS<N>` 使用运行时编号回调返回的 `DeviceId`，未找到时保持选择失败。只有显式 `uart8250,io/mmio,<address>` 才按资源地址选择设备。`ax-driver` 不得依赖 someboot，`axplat-dyn` 不登记串口模型。不得通过 IIR 等带设备语义的寄存器重新猜测硬件是否存在；ISA IRQ4 无 MADT Interrupt Source Override 时使用 GSI4、高电平、边沿触发，存在 override 时采用其完整路由，并要求最终 GSI 由 IOAPIC 覆盖。
 - 次处理器安装逐处理器区域后、发布当前任务前，可以发布完整启动日志记录。此时只入队，不唤醒所有者工作任务；只有该处理器的调度器、中断和处理器间中断路径就绪后，才发布明确日志唤醒就绪状态。后续调度器就绪记录发送合并门铃通知，把早期记录作为同一流排空。
 - 每个串口驱动的有界中断处理自行决定接收端是否需要延后重新使能。批次未完成、溢出、耗尽中断预算或运行时环溢出时保留明确重新使能；来源已完全排空时保持接收中断使能，不能在任务上下文运行前无条件屏蔽小型先进先出缓冲区。延后重新使能立即发现硬件可读而中断样本为空时，通过直接端口路径排空。
 - 只有软件仍有待发送字节时才重新使能 `TX_SPACE`。先进先出缓冲区或移位寄存器完成状态只能在工作任务拥有的 `DrainTx` 控制事务内查询。没有完成中断的串口让该事务让出执行并重查，不得保留虚假发送就绪状态，也不得创建超时任务事后修复。

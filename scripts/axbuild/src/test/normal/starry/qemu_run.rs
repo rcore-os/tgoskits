@@ -570,7 +570,7 @@ impl Starry {
             &mut self.app,
             cargo,
             qemu,
-            &case.qemu_config_path,
+            case,
             prepared_assets,
             case::RunPreparedQemuCaseOptions {
                 prepare_elapsed,

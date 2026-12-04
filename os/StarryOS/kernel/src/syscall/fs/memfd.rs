@@ -8,7 +8,7 @@ use linux_raw_sys::general::{MFD_CLOEXEC, O_RDWR};
 
 pub(crate) use crate::file::memfd::{
     apply_shared_writable_deltas as memfd_apply_shared_writable_deltas,
-    check_write_seal_for_shared_file_backend as memfd_check_write_seal_for_shared_file_backend,
+    collect_metas_for_replacement as memfd_collect_metas_for_replacement,
     collect_metas_touching_mprotect_range as memfd_collect_metas_touching_mprotect_range,
     on_after_map as memfd_on_after_map,
     prepare_aspace_replace_deltas as memfd_prepare_aspace_replace_deltas,
@@ -20,7 +20,7 @@ use crate::{
     StarryError, StarryResult,
     file::{
         File, FileLike, add_file_like,
-        memfd::{Memfd, MemfdRef},
+        memfd::{Memfd, MemfdInode, MemfdRef},
     },
     mm::vm_load_string,
 };
@@ -91,13 +91,12 @@ pub fn sys_memfd_create(
 
     let inner = Arc::new(File::new(file, O_RDWR)?);
     let memfd = Memfd::new(inner, name_str, allow_sealing);
-    loc.user_data().insert(MemfdRef(memfd.clone()));
     add_file_like(memfd, cloexec).map(|fd| fd as _)
 }
 
-fn memfd_from_file_like(file_like: &Arc<dyn FileLike>) -> Option<Arc<Memfd>> {
+fn memfd_from_file_like(file_like: &Arc<dyn FileLike>) -> Option<Arc<MemfdInode>> {
     if let Ok(memfd) = file_like.clone().downcast_arc::<Memfd>() {
-        return Some(memfd);
+        return Some(memfd.inode().clone());
     }
     let file = file_like.downcast_ref::<File>()?;
     file.inner()

@@ -7,19 +7,14 @@ if [[ "${USE_XTASK_BIN:-}" == "true" ]]; then
 fi
 
 run_incremental() {
-  local check="$1" ref="$2" commit merge_base reason
-  if [[ -z "$ref" ]]; then
-    reason="the incremental base is empty"
-  elif ! commit="$(git rev-parse --verify --end-of-options "${ref}^{commit}" 2>/dev/null)"; then
-    reason="the incremental base is unavailable in this checkout"
-  elif ! merge_base="$(git merge-base "$commit" HEAD 2>/dev/null)"; then
-    reason="no common ancestor with HEAD can be verified in this checkout"
-  else
+  local check="$1" ref="$2" merge_base
+  if merge_base="$(python3 scripts/test/ci_git_base.py --base="$ref")" \
+    && [[ -n "$merge_base" ]]; then
     "${xtask[@]}" "$check" --since "$merge_base"
     return
   fi
 
-  printf '%s: %s; running the full check\n' "$check" "$reason" >&2
+  printf '%s: no verified incremental base; running the full check\n' "$check" >&2
   "${xtask[@]}" "$check"
 }
 

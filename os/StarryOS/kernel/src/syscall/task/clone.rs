@@ -175,6 +175,11 @@ impl CloneArgs {
         if flags.contains(CloneFlags::NEWNS | CloneFlags::FS) {
             return Err(StarryError::InvalidInput);
         }
+        if flags.contains(CloneFlags::NEWUSER)
+            && flags.intersects(CloneFlags::FS | CloneFlags::THREAD)
+        {
+            return Err(StarryError::InvalidInput);
+        }
         // A thread must remain in the PID namespace of its thread group.
         // CLONE_PARENT only changes parentage, so Linux permits it with
         // CLONE_NEWPID. clone3 separately requires a zero exit signal when
@@ -266,9 +271,28 @@ impl CloneArgs {
         let curr = current;
         let curr_thread = curr.as_thread();
         let old_proc_data = &curr_thread.proc_data;
-        if flags.contains(CloneFlags::NEWCGROUP) && !curr_thread.cred().has_cap_sys_admin() {
+        let parent_cred = curr_thread.cred();
+        let child_cred = if flags.contains(CloneFlags::NEWUSER) {
+            let context = ax_fs_ng::vfs::current_fs_context();
+            let context = context.lock();
+            let namespace_root = context.mount_namespace().pin_root()?;
+            if !context.root_dir().ptr_eq(&namespace_root) {
+                return Err(StarryError::OperationNotPermitted);
+            }
+            drop(context);
+            parent_cred.prepare_new_user_namespace()?
+        } else {
+            parent_cred.clone()
+        };
+        if flags.contains(CloneFlags::NEWCGROUP)
+            && !(parent_cred.has_cap_sys_admin()
+                || (flags.contains(CloneFlags::NEWUSER)
+                    && child_cred.has_local_cap(linux_raw_sys::general::CAP_SYS_ADMIN)))
+        {
             return Err(StarryError::OperationNotPermitted);
         }
+        let scheduling = curr_thread.scheduling_state();
+        let child_timer_slack_ns = scheduling.timer_slack_ns();
         let (child_policy, child_reset_on_fork) =
             fork_schedule_policy(curr.base_policy(), curr.reset_on_fork())?;
         let child_nice = match child_policy {
@@ -282,6 +306,7 @@ impl CloneArgs {
             curr.affinity(),
             child_reset_on_fork,
         );
+        drop(scheduling);
 
         #[cfg(target_arch = "riscv64")]
         let child_fp_state = {
@@ -339,7 +364,7 @@ impl CloneArgs {
         };
         let mut cgroup_guard = match (child_kind, requested_cgroup) {
             (ax_cgroup::CgroupChildKind::Process, Some(target)) => {
-                crate::cgroup::begin_process_at(target, &identity)?
+                crate::cgroup::begin_process_at(current, target, &identity)?
             }
             (kind, None) => crate::cgroup::begin_task(old_proc_data, &identity, kind)?,
             (ax_cgroup::CgroupChildKind::Thread, Some(_)) => {
@@ -359,9 +384,6 @@ impl CloneArgs {
             }
             if flags.contains(CloneFlags::NEWNET) {
                 nsproxy.unshare_net();
-            }
-            if flags.contains(CloneFlags::NEWUSER) {
-                nsproxy.unshare_user(curr_thread.cred().euid)?;
             }
             if flags.contains(CloneFlags::NEWCGROUP) {
                 nsproxy.unshare_cgroup(child_cgroup.clone());
@@ -479,16 +501,17 @@ impl CloneArgs {
             *FS_CONTEXT.scope_mut(&mut scope) = Some(FsContextScope::new(fs_context));
         }
 
-        let parent_cred = Some(curr_thread.cred());
         let thr = Thread::new(
             identity.clone(),
             tid_lease,
             new_proc_data.clone(),
-            parent_cred,
+            Some(child_cred),
             curr_thread.signal().blocked(),
             scope,
-        )?;
+        )?
+        .with_inherited_timer_slack(child_timer_slack_ns);
         thr.set_nice(child_nice);
+        thr.inherit_io_priority(curr_thread, flags.contains(CloneFlags::IO))?;
         if flags.contains(CloneFlags::CHILD_CLEARTID) {
             thr.set_clear_child_tid(child_tid);
         }

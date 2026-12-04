@@ -9,10 +9,10 @@ mod util;
 use alloc::{boxed::Box, string::String, sync::Arc};
 use core::cell::UnsafeCell;
 
-use ax_block::{BlockDevice, BlockResult, VolumePermissions, block::BlockRegion};
+use ax_block::{BlockDevice, BlockResult, block::BlockRegion};
 use ax_fs_ng::{
-    BlockFilesystemType, block_error_to_vfs_error,
-    block_filesystem::{self, BlockFilesystemBackend},
+    BlockFilesystemType,
+    block_filesystem::{self, BlockFilesystemAccess, BlockFilesystemBackend},
 };
 use axfs_ng_vfs::{CacheHost, Filesystem, VfsDomain, VfsResult};
 use fatfs::SeekFrom;
@@ -40,16 +40,13 @@ impl BlockFilesystemBackend for VfatBackend {
         domain: &Arc<VfsDomain>,
         device: Box<dyn BlockDevice>,
         region: BlockRegion,
-        readonly: bool,
+        access: BlockFilesystemAccess,
         _cache: Arc<dyn CacheHost>,
-        permissions: Option<VolumePermissions>,
     ) -> VfsResult<Filesystem> {
-        if readonly && let Some(permissions) = &permissions {
-            permissions
-                .restrict_read_only()
-                .map_err(block_error_to_vfs_error)?;
+        if access.is_read_only() {
+            access.restrict_read_only()?;
         }
-        FatFilesystem::mount(domain, device, region, permissions)
+        FatFilesystem::mount(domain, device, region, access.into_permissions())
     }
 }
 

@@ -3,11 +3,12 @@ mod rsext4;
 
 use alloc::{boxed::Box, string::String, sync::Arc};
 
-use ax_block::{BlockDevice, BlockResult, VolumePermissions, block::BlockRegion};
+use ax_block::{BlockDevice, BlockResult, block::BlockRegion};
 use ax_fs_ng::{
     BlockFilesystemType,
     block_filesystem::{
-        self, BlockFilesystemBackend, BlockFilesystemGrower, PreparedBlockFilesystem,
+        self, BlockFilesystemAccess, BlockFilesystemBackend, BlockFilesystemGrower,
+        PreparedBlockFilesystem,
     },
 };
 use axfs_ng_vfs::{CacheHost, Filesystem, VfsDomain, VfsError, VfsResult};
@@ -34,11 +35,18 @@ impl BlockFilesystemBackend for Ext4Backend {
         domain: &Arc<VfsDomain>,
         device: Box<dyn BlockDevice>,
         region: BlockRegion,
-        readonly: bool,
+        access: BlockFilesystemAccess,
         cache: Arc<dyn CacheHost>,
-        permissions: Option<VolumePermissions>,
     ) -> VfsResult<Filesystem> {
-        Ext4Filesystem::new_with_access(device, region, readonly, permissions, domain, cache)
+        let readonly = access.is_read_only();
+        Ext4Filesystem::new_with_access(
+            device,
+            region,
+            readonly,
+            access.into_permissions(),
+            domain,
+            cache,
+        )
     }
 
     fn grower(&self) -> Option<&dyn BlockFilesystemGrower> {
@@ -105,15 +113,24 @@ pub(crate) fn mount_test_volume(
     device: Box<dyn BlockDevice>,
     region: BlockRegion,
     readonly: bool,
-    permissions: Option<VolumePermissions>,
+    permissions: Option<ax_block::VolumePermissions>,
 ) -> VfsResult<Filesystem> {
+    let access = if let Some(permissions) = permissions {
+        BlockFilesystemAccess::volume(readonly, permissions)?
+    } else {
+        let source = if device.is_read_only() {
+            ax_block::VolumeAccess::ReadOnly
+        } else {
+            ax_block::VolumeAccess::ReadWrite
+        };
+        BlockFilesystemAccess::file(readonly, Arc::new(source))?
+    };
     Ext4Backend.mount(
         ax_fs_ng::filesystem_domain(),
         device,
         region,
-        readonly,
+        access,
         ax_fs_ng::block_filesystem::page_cache_host(),
-        permissions,
     )
 }
 

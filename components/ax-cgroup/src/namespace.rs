@@ -1,14 +1,14 @@
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::{CgroupNode, CgroupPin};
+use crate::CgroupNode;
 
 static NEXT_NAMESPACE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// A cgroup hierarchy view rooted at a stable cgroup node.
 pub struct CgroupNamespace {
     id: u64,
-    root: CgroupPin,
+    root: Arc<CgroupNode>,
 }
 
 impl CgroupNamespace {
@@ -16,7 +16,7 @@ impl CgroupNamespace {
     pub fn new(root: Arc<CgroupNode>) -> Self {
         Self {
             id: NEXT_NAMESPACE_ID.fetch_add(1, Ordering::Relaxed),
-            root: root.pin(),
+            root,
         }
     }
 
@@ -25,13 +25,8 @@ impl CgroupNamespace {
         self.id
     }
 
-    /// Clone the stable hierarchy root pinned by this namespace.
+    /// Retains the namespace root identity even after its directory is removed.
     pub fn root(&self) -> Arc<CgroupNode> {
-        self.root.node()
-    }
-
-    /// Create an independent ownership pin for a new cgroup2 mount.
-    pub fn pin_root(&self) -> CgroupPin {
-        self.root.node().pin()
+        Arc::clone(&self.root)
     }
 }
