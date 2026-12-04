@@ -4,7 +4,7 @@
 
 在目标板卡上通过 AxVisor 启动**单个直通 Linux 客户机**，由测试者进入客户机后手工执行命令，检查客户机启动、RK3588 NPU 驱动绑定、NPU 信息查询、YOLOv8 图片推理，以及 CPU 信息、网络 ping、文件读写和软件包安装等 Linux 基础功能是否可用。
 
-本应用**不含自动化**：没有启动器、没有自动命令注入、没有通过/失败判定。仓库只提供启动配置和本文档，命令与现象由测试者自行执行和判断。
+Ubuntu 客户机随 AxVisor 自动启动。测试者进入客户机后手工执行检查命令，并按输出判断结果。
 
 本目录是**直通单 Linux 客户机**这一场景的检查集合，后续检查（如 syslitest 等）继续加在本页的并列章节中；同一份 `configs/` 服务全部章节。
 
@@ -124,15 +124,14 @@ cargo xtask axvisor board \
   --board-type <板卡类型> --server <服务地址> --port <端口>
 ```
 
-看到 `axvisor:/$` 后启动 VM1，确认它处于 `running`，再进入客户机串口。
+看到 `axvisor:/$` 后，执行 `vm list` 确认 Ubuntu 客户机为 `running`，再进入客户机的 Linux Shell。
 
 ```text
-vm start 1
 vm list
 vm console 1
 ```
 
-等待 Ubuntu 启动并登录。按 Ctrl+X、h 返回 AxVisor，按 Ctrl+A、x 结束串口会话并释放板卡。各功能项按实际输出独立判定。
+检查结束后按 `Ctrl+X`，松开后按 `h` 返回 AxVisor。执行 `vm list` 确认 Ubuntu 客户机仍为 `running`，再按 `Ctrl+A`，松开后按 `x` 退出串口会话并释放板卡。各功能项按实际输出独立判定。
 
 ## 场景 1：NPU 可用性检查
 
