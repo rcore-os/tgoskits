@@ -386,6 +386,12 @@ impl AddrSpace {
                 }
             }
         };
+        // LoongArch may already cache an invalid half of a valid TLB pair.
+        // Publish fresh leaves before users of the new kernel alias run.
+        #[cfg(target_arch = "loongarch64")]
+        if mapping.is_ok() {
+            gather.invalidate(start, size);
+        }
         self.finish_tlb_mutation(gather, mapping)
     }
 

@@ -1,6 +1,6 @@
 //! Typed results published across the scheduler/runtime boundary.
 
-use super::super::thread_sched::DeadlineActivity;
+use super::super::{cpu::SchedulerPolicyRef, thread_sched::DeadlineActivity};
 use crate::{
     runtime::switch::{RuntimeSwitchPlan, ThreadRuntimeBinding},
     sched::{CpuId, SchedulePolicy},
@@ -58,26 +58,24 @@ impl SwitchInCompletion {
         trace_wake: None,
     };
 
-    pub(crate) fn for_core(
+    #[inline(always)]
+    pub(crate) fn capture(
+        &mut self,
         core: &ThreadCore,
-        policy: SchedulePolicy,
+        policy: SchedulerPolicyRef,
         charged_runtime_ns: u64,
-    ) -> Self {
-        let hook = core.extension_view().map(|extension| SwitchInHook {
-            thread: core.id(),
-            policy,
-            extension,
-            charged_runtime_ns,
-        });
-        Self {
-            hook,
-            trace_wake: None,
+        trace_wake: Option<fn()>,
+    ) {
+        debug_assert!(self.hook.is_none() && self.trace_wake.is_none());
+        if let Some(extension) = core.extension_view() {
+            self.hook = Some(SwitchInHook {
+                thread: core.id(),
+                policy: policy.get(),
+                extension,
+                charged_runtime_ns,
+            });
         }
-    }
-
-    pub(crate) fn with_trace_wake(mut self, wake: Option<fn()>) -> Self {
-        self.trace_wake = wake;
-        self
+        self.trace_wake = trace_wake;
     }
 
     #[doc(hidden)]

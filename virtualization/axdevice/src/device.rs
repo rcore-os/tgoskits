@@ -1235,6 +1235,11 @@ impl DeviceRuntime {
         self.pollable_devices.iter()
     }
 
+    /// Reports whether periodic polling needs a scoped guest-memory access.
+    pub fn has_dma_pollable_devices(&self) -> bool {
+        !self.dma_pollable_devices.is_empty()
+    }
+
     /// Polls asynchronous DMA devices with a guest-memory port scoped to each
     /// individual callback.
     pub fn poll_dma_devices(

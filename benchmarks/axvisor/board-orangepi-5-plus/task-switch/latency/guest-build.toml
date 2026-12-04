@@ -8,7 +8,8 @@ to_bin = true
 rustflags = [
     "-Ctarget-cpu=cortex-a76",
     "-Ctarget-feature=-neon",
-    "-Cllvm-args=--max-store-memcpy=16",
+    "-Cllvm-args=--max-store-memcpy=32",
+    "-Cllvm-args=--inline-threshold=1800",
 ]
 
 [runtime]
