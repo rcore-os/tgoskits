@@ -106,6 +106,12 @@ pub fn sys_setpgid(
         if !is_direct_child {
             return Err(StarryError::NoSuchProcess);
         }
+        if !alloc::sync::Arc::ptr_eq(&proc.group().session(), &caller_proc.group().session()) {
+            return Err(StarryError::OperationNotPermitted);
+        }
+        if proc.did_exec() {
+            return Err(StarryError::PermissionDenied);
+        }
     }
     // Linux setpgid(): a session leader keeps the group it leads.
     if proc.group().session().sid().pid_number() == proc.pid().pid_number() {
