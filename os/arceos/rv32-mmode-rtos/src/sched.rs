@@ -76,6 +76,7 @@ struct SchedulerState {
     next_deadline: u64,
     timer_isr_hook: Option<fn(u32)>,
     last_irq_timestamp: u64,
+    in_idle_wfi: bool,
 }
 
 impl SchedulerState {
@@ -88,6 +89,7 @@ impl SchedulerState {
             next_deadline: 0,
             timer_isr_hook: None,
             last_irq_timestamp: 0,
+            in_idle_wfi: false,
         }
     }
 
@@ -314,6 +316,13 @@ fn schedule_locked() {
     // SAFETY: Single core with interrupts disabled.
     unsafe {
         let s = sched_mut();
+        while s.ready_bitmap == 0 {
+            s.in_idle_wfi = true;
+            arch::irq_enable();
+            arch::wfi();
+            let _ = arch::irq_save_disable();
+            s.in_idle_wfi = false;
+        }
         let cur = s.current;
         let next = s.pick_next();
         if next == cur {
@@ -339,7 +348,7 @@ pub extern "C" fn rust_trap_handler(mcause: u32, mepc: u32) {
     if mcause == arch::MCAUSE_MACHINE_TIMER {
         let irq_cycle = arch::read_mcycle();
         platform::timer_ack();
-        let hook = unsafe {
+        let (hook, now_tick, in_idle) = unsafe {
             let s = sched_mut();
             s.last_irq_timestamp = irq_cycle;
             s.tick_count = s.tick_count.wrapping_add(1);
@@ -361,13 +370,16 @@ pub extern "C" fn rust_trap_handler(mcause: u32, mepc: u32) {
                 }
             }
             s.recompute_ready_bitmap();
-            (s.timer_isr_hook, now_tick)
+            (s.timer_isr_hook, now_tick, s.in_idle_wfi)
         };
-        if let (Some(f), tick) = hook {
-            f(tick);
+        if let Some(f) = hook {
+            f(now_tick);
         }
-        // Preempt immediately if a higher-priority task became runnable!
-        schedule_locked();
+        // Preempt immediately if a higher-priority task became runnable and we
+        // are not already inside the outer `schedule_locked()` idle WFI loop.
+        if !in_idle {
+            schedule_locked();
+        }
         return;
     }
 

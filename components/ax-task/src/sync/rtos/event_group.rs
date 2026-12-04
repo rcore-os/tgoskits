@@ -124,14 +124,12 @@ impl EventGroup {
             if count == 0 {
                 break;
             }
-            for slot in batch.iter().take(count) {
-                if let Some(waiter) = slot {
-                    outcome.woke_waiter = true;
-                    if compute_higher_priority_woken(&waiter.wake) {
-                        outcome.higher_priority_woken = true;
-                    }
-                    waiter.wake.wake();
+            for waiter in batch.iter().take(count).flatten() {
+                outcome.woke_waiter = true;
+                if compute_higher_priority_woken(&waiter.wake) {
+                    outcome.higher_priority_woken = true;
                 }
+                waiter.wake.wake();
             }
             let _state = self.state.lock_irqsave();
             for slot in batch.iter_mut().take(count) {

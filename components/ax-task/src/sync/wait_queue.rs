@@ -704,9 +704,7 @@ fn select_waiter(
                     best = Some((index, urgency));
                 }
             }
-            let Some((best_index, _)) = best else {
-                return None;
-            };
+            let (best_index, _) = best?;
             if let Some(selected) = waiters[best_index].select(notification_generation) {
                 return Some(selected);
             }

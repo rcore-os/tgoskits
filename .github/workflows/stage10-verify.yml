@@ -101,7 +101,7 @@ jobs:
           set -euo pipefail
           cargo clippy --manifest-path os/arceos/rv32-mmode-rtos/Cargo.toml --target riscv32imac-unknown-none-elf -- -D warnings
           cargo build --manifest-path os/arceos/rv32-mmode-rtos/Cargo.toml --target riscv32imac-unknown-none-elf --release
-          llvm-size os/arceos/rv32-mmode-rtos/target/riscv32imac-unknown-none-elf/release/rv32-mmode-rtos || true
+          rust-size os/arceos/rv32-mmode-rtos/target/riscv32imac-unknown-none-elf/release/rv32-mmode-rtos || size os/arceos/rv32-mmode-rtos/target/riscv32imac-unknown-none-elf/release/rv32-mmode-rtos || true
           timeout 30 qemu-system-riscv32 \
             -machine virt \
             -bios none \
@@ -115,5 +115,5 @@ jobs:
           set -euo pipefail
           cargo clippy --manifest-path os/arceos/rv32-mmode-rtos/Cargo.toml --target riscv32imac-unknown-none-elf --no-default-features --features esp32p4 -- -D warnings
           cargo build --manifest-path os/arceos/rv32-mmode-rtos/Cargo.toml --target riscv32imac-unknown-none-elf --release --no-default-features --features esp32p4
-          llvm-size os/arceos/rv32-mmode-rtos/target/riscv32imac-unknown-none-elf/release/rv32-mmode-rtos || true
-          llvm-readelf -l os/arceos/rv32-mmode-rtos/target/riscv32imac-unknown-none-elf/release/rv32-mmode-rtos | head -n 40 || true
+          rust-size os/arceos/rv32-mmode-rtos/target/riscv32imac-unknown-none-elf/release/rv32-mmode-rtos || size os/arceos/rv32-mmode-rtos/target/riscv32imac-unknown-none-elf/release/rv32-mmode-rtos || true
+          readelf -l os/arceos/rv32-mmode-rtos/target/riscv32imac-unknown-none-elf/release/rv32-mmode-rtos | head -n 40 || true

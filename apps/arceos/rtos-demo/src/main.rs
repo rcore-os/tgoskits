@@ -456,8 +456,13 @@ fn test_task_notification() {
     ax_thread::sleep(Duration::from_millis(5));
     notif.notify(NotifyAction::SetBits(0xA5)).unwrap();
     ax_thread::sleep(Duration::from_millis(5));
+    // Elevate above worker FIFO(70) while delivering two batched increments so
+    // the worker observes count == 2 on its first `take(false, ...)`.
+    let saved = ax_thread::current_policy().unwrap();
+    ax_thread::set_current_policy(fifo(90)).unwrap();
     notif.notify_from_isr(NotifyAction::Increment).unwrap();
     notif.notify_from_isr(NotifyAction::Increment).unwrap();
+    ax_thread::set_current_policy(saved).unwrap();
 
     worker.join().unwrap();
     assert_eq!(received.load(Ordering::Acquire), 0xA5);
