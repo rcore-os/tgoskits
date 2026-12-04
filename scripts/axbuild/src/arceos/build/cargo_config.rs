@@ -55,7 +55,11 @@ fn resolve_cargo_config_with_defaults(
             &request.package,
             &request.target,
             metadata,
-            build::BareKernelLinkMode::Pie,
+            if request.target == ax_config::boards::TARGET_RISCV32 {
+                build::BareKernelLinkMode::Default
+            } else {
+                build::BareKernelLinkMode::Pie
+            },
             include_default_features,
             request.runtime,
         )?

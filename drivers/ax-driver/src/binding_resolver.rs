@@ -21,11 +21,9 @@ use alloc::{format, vec::Vec};
     feature = "xhci-mmio"
 ))]
 use dma_api::DmaCoherency;
-use rdrive::{
-    DeviceId,
-    probe::{OnProbeError, acpi::AcpiInfo},
-    register::FdtInfo,
-};
+#[cfg(not(target_arch = "riscv32"))]
+use rdrive::probe::acpi::AcpiInfo;
+use rdrive::{DeviceId, probe::OnProbeError, register::FdtInfo};
 
 use crate::{BindingInfo, BindingIrq};
 
@@ -177,11 +175,13 @@ pub(crate) const fn platform_default_dma_coherency() -> DmaCoherency {
 }
 
 #[cfg(feature = "net")]
+#[cfg(not(target_arch = "riscv32"))]
 pub(crate) fn dma_coherency_from_acpi(info: &AcpiInfo<'_>) -> Result<DmaCoherency, OnProbeError> {
     dma_coherency_from_acpi_cca(info.dma_coherent())
 }
 
 #[cfg(any(test, feature = "net", feature = "pci"))]
+#[cfg(not(target_arch = "riscv32"))]
 pub(crate) fn dma_coherency_from_acpi_cca(
     firmware_value: Option<bool>,
 ) -> Result<DmaCoherency, OnProbeError> {
@@ -239,12 +239,14 @@ pub fn binding_irq_from_named_fdt_interrupt(
     )?))
 }
 
+#[cfg(not(target_arch = "riscv32"))]
 pub fn binding_info_from_acpi(info: &AcpiInfo<'_>) -> Result<BindingInfo, OnProbeError> {
     Ok(BindingInfo::with_binding_irq(
         info.irq_route().map(BindingIrq::from),
     ))
 }
 
+#[cfg(not(target_arch = "riscv32"))]
 pub fn binding_info_from_acpi_route(
     _path: &str,
     route: Option<rdrive::probe::acpi::AcpiGsiRoute>,

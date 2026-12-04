@@ -1,14 +1,11 @@
 //! Task-context kernel callbacks sharing the scheduler clockevent owner.
 
 use alloc::{boxed::Box, vec::Vec};
-use core::{
-    fmt,
-    num::NonZeroU64,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use core::{fmt, num::NonZeroU64, sync::atomic::Ordering};
 
 use super::TaskDeadlineError;
 use crate::{
+    AtomicU64,
     sched::CpuId,
     time::{MonotonicDeadline, MonotonicInstant},
 };
@@ -218,11 +215,13 @@ impl KernelTimerEntry {
 }
 
 fn next_kernel_timer_identity() -> Result<NonZeroU64, TaskDeadlineError> {
-    let identity = NEXT_KERNEL_TIMER_ID
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-            current.checked_add(1)
-        })
-        .map_err(|_| TaskDeadlineError::GenerationExhausted)?;
+    let identity = crate::update_u64(
+        &NEXT_KERNEL_TIMER_ID,
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+        |current| current.checked_add(1),
+    )
+    .map_err(|_| TaskDeadlineError::GenerationExhausted)?;
     NonZeroU64::new(identity).ok_or(TaskDeadlineError::GenerationExhausted)
 }
 

@@ -1,9 +1,10 @@
 //! Linux-style root-domain and per-runqueue real-time bandwidth state.
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::{
+    AtomicU64,
     runtime::{config::TaskSystemConfig, lock::IrqTicketLock},
     sched::CpuId,
     time::{MonotonicDeadline, MonotonicInstant},

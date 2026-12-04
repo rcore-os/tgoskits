@@ -1,8 +1,9 @@
 //! Task-local PI metadata and scheduler-owned per-lock waiter handles.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::Ordering;
 
 use crate::{
+    AtomicU64,
     runtime::{
         lock::{RawTicketGuard, RawTicketLock},
         sync::{
@@ -162,12 +163,14 @@ impl PiWaitState {
     pub(crate) fn begin(&self) -> Result<u64, TaskError> {
         self.top_generation.store(0, Ordering::Relaxed);
         self.granted_generation.store(0, Ordering::Relaxed);
-        self.generation
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |generation| {
-                generation.checked_add(1)
-            })
-            .map(|generation| generation + 1)
-            .map_err(|_| TaskError::InvalidPiState)
+        crate::update_u64(
+            &self.generation,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            |generation| generation.checked_add(1),
+        )
+        .map(|generation| generation + 1)
+        .map_err(|_| TaskError::InvalidPiState)
     }
 
     pub(crate) fn mark_top(&self, generation: u64) -> Result<(), TaskError> {

@@ -1,109 +1,31 @@
-//! ARM Generic Timer.
+//! Platform timer conversions and one-shot events.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use crate::hardware_timer;
 
-use ax_lazyinit::OnceLock;
-
-const UNINIT_EPOCH_OFFSET_NANOS: u64 = u64::MAX;
-static EPOCH_OFFSET_NANOS: AtomicU64 = AtomicU64::new(UNINIT_EPOCH_OFFSET_NANOS);
-// The platform timer frequency is fixed for the lifetime of a boot. Cache it
-// after the first conversion so every clock read does not repeat the provider
-// lookup; the arithmetic and saturation semantics remain unchanged.
-const UNINIT_FREQUENCY_HZ: u64 = u64::MAX;
-static TIMER_FREQUENCY_HZ: AtomicU64 = AtomicU64::new(UNINIT_FREQUENCY_HZ);
-static TICKS_TO_NANOS_SCALE: OnceLock<ClockScale> = OnceLock::new();
-
-/// Fixed-point conversion prepared once from the boot-lifetime timer rate.
-///
-/// This is the same hot-path model as Linux clocksource and sched_clock:
-/// frequency division chooses a multiplier and shift during initialization,
-/// while every sample performs only a widened multiply and shift. Widening
-/// preserves the old full-range saturation contract without constraining the
-/// conversion to an epoch-sized delta.
-#[derive(Clone, Copy)]
-struct ClockScale {
-    multiplier: u64,
-    shift: u32,
-}
-
-impl ClockScale {
-    fn from_frequency(frequency_hz: u64) -> Self {
-        if frequency_hz == 0 {
-            return Self {
-                multiplier: 0,
-                shift: 0,
-            };
-        }
-
-        for shift in (0..=64).rev() {
-            let numerator = (ax_plat::time::NANOS_PER_SEC as u128) << shift;
-            let multiplier = (numerator + u128::from(frequency_hz / 2)) / u128::from(frequency_hz);
-            if multiplier <= u64::MAX as u128 {
-                return Self {
-                    multiplier: multiplier as u64,
-                    shift,
-                };
-            }
-        }
-        unreachable!("zero shift always fits the timer conversion multiplier")
+core::cfg_select! {
+    all(target_arch = "riscv32", feature = "esp-idf") => {
+        use hardware_timer::{freq as timer_frequency_hz, ticks_to_nanos};
     }
-
-    #[inline(always)]
-    fn ticks_to_nanos(self, ticks: u64) -> u64 {
-        let product = u128::from(ticks) * u128::from(self.multiplier);
-        if self.shift == u64::BITS {
-            // GHz counters use Q64. The upper product limb already fits u64;
-            // a constant shift lets the backend use multiply-high directly.
-            return (product >> u64::BITS) as u64;
-        }
-        let nanos = product >> self.shift;
-        nanos.min(u64::MAX as u128) as u64
+    _ => {
+        mod scale;
+        use scale::{ticks_to_nanos, timer_frequency_hz};
     }
 }
 
 #[inline(always)]
 pub(crate) fn current_ticks() -> u64 {
-    somehal::timer::ticks() as _
-}
-
-#[inline(always)]
-fn timer_frequency_hz() -> u64 {
-    let cached = TIMER_FREQUENCY_HZ.load(Ordering::Acquire);
-    if cached != UNINIT_FREQUENCY_HZ {
-        return cached;
-    }
-    let frequency = somehal::timer::freq() as u64;
-    let _ = TIMER_FREQUENCY_HZ.compare_exchange(
-        UNINIT_FREQUENCY_HZ,
-        frequency,
-        Ordering::AcqRel,
-        Ordering::Acquire,
-    );
-    frequency
-}
-
-#[inline(always)]
-pub(crate) fn ticks_to_nanos(ticks: u64) -> u64 {
-    let scale = TICKS_TO_NANOS_SCALE.get().unwrap_or_else(|| {
-        TICKS_TO_NANOS_SCALE.call_once(|| ClockScale::from_frequency(timer_frequency_hz()))
-    });
-    scale.ticks_to_nanos(ticks)
+    hardware_timer::ticks() as _
 }
 
 #[inline(always)]
 pub(crate) fn nanos_to_ticks(nanos: u64) -> u64 {
-    let freq = timer_frequency_hz();
+    let freq = timer_frequency_hz() as u64;
     nanos_to_ticks_at_frequency(nanos, freq)
 }
 
 fn deadline_nanos_to_ticks(nanos: u64) -> u64 {
-    let freq = timer_frequency_hz();
+    let freq = timer_frequency_hz() as u64;
     deadline_nanos_to_ticks_at_frequency(nanos, freq)
-}
-
-#[cfg(test)]
-fn ticks_to_nanos_at_frequency(ticks: u64, frequency_hz: u64) -> u64 {
-    ClockScale::from_frequency(frequency_hz).ticks_to_nanos(ticks)
 }
 
 const fn nanos_to_ticks_at_frequency(nanos: u64, frequency_hz: u64) -> u64 {
@@ -183,18 +105,6 @@ fn resume_oneshot(
     resume_interval(interval);
 }
 
-pub fn try_init_epoch_offset(epoch_time_nanos: u64) -> bool {
-    let boot_offset = epoch_time_nanos.saturating_sub(ticks_to_nanos(current_ticks()));
-    EPOCH_OFFSET_NANOS
-        .compare_exchange(
-            UNINIT_EPOCH_OFFSET_NANOS,
-            boot_offset,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        )
-        .is_ok()
-}
-
 #[cfg(all(feature = "rtc", target_arch = "loongarch64"))]
 pub(crate) fn try_init_epoch_offset_from_firmware() -> bool {
     let Some(epoch_time_nanos) = somehal::rtc::epoch_time_nanos() else {
@@ -202,7 +112,7 @@ pub(crate) fn try_init_epoch_offset_from_firmware() -> bool {
         return false;
     };
 
-    if try_init_epoch_offset(epoch_time_nanos) {
+    if crate::try_init_epoch_offset(epoch_time_nanos) {
         info!("axplat-dyn: initialized wall clock from firmware RTC");
         true
     } else {
@@ -235,11 +145,14 @@ impl ax_plat::time::TimeIf for GenericTimer {
     }
 
     fn scheduler_clock_stability() -> ax_plat::time::SchedulerClockStability {
-        match somehal::timer::scheduler_clock_stability() {
-            somehal::timer::CounterStability::Stable => {
+        #[cfg(target_arch = "riscv32")]
+        return ax_plat::time::SchedulerClockStability::Stable;
+        #[cfg(not(target_arch = "riscv32"))]
+        match hardware_timer::scheduler_clock_stability() {
+            hardware_timer::CounterStability::Stable => {
                 ax_plat::time::SchedulerClockStability::Stable
             }
-            somehal::timer::CounterStability::Unstable => {
+            hardware_timer::CounterStability::Unstable => {
                 ax_plat::time::SchedulerClockStability::Unstable
             }
         }
@@ -248,13 +161,16 @@ impl ax_plat::time::TimeIf for GenericTimer {
     /// Return epoch offset in nanoseconds (wall time offset to monotonic
     /// clock start).
     fn epochoffset_nanos() -> u64 {
-        match EPOCH_OFFSET_NANOS.load(Ordering::Acquire) {
-            UNINIT_EPOCH_OFFSET_NANOS => 0,
-            offset => offset,
-        }
+        crate::epoch::offset()
     }
     /// Returns the IRQ number for the timer interrupt.
     fn irq_num() -> ax_plat::irq::IrqId {
+        #[cfg(target_arch = "riscv32")]
+        return ax_plat::irq::IrqId::new(
+            ax_plat::irq::IrqDomainId(0),
+            ax_plat::irq::HwIrq(hardware_timer::VECTOR as u32),
+        );
+        #[cfg(not(target_arch = "riscv32"))]
         somehal::irq::systick_irq()
     }
     /// Set a one-shot timer.
@@ -263,17 +179,17 @@ impl ax_plat::time::TimeIf for GenericTimer {
     /// deadline (in nanoseconds).
     fn set_oneshot_timer(deadline_ns: u64) {
         let deadline_ticks = deadline_nanos_to_ticks(deadline_ns);
-        somehal::timer::set_next_event_at_ticks(deadline_ticks);
+        hardware_timer::set_next_event_at_ticks(deadline_ticks);
     }
     fn oneshot_timer_requires_irq_quiesce() -> bool {
-        somehal::timer::requires_irq_quiesce()
+        hardware_timer::requires_irq_quiesce()
     }
     fn resume_oneshot_timer(deadline_ns: u64) {
         let deadline_ticks = deadline_nanos_to_ticks(deadline_ns);
-        somehal::timer::resume_oneshot_at_ticks(deadline_ticks);
+        hardware_timer::resume_oneshot_at_ticks(deadline_ticks);
     }
     fn cancel_oneshot_timer() {
-        somehal::timer::cancel_oneshot();
+        hardware_timer::cancel_oneshot();
     }
 }
 
@@ -283,13 +199,12 @@ mod tests {
 
     use super::{
         deadline_nanos_to_ticks_at_frequency, nanos_to_ticks_at_frequency, oneshot_interval_ticks,
-        program_oneshot, resume_oneshot, ticks_to_nanos_at_frequency,
+        program_oneshot, resume_oneshot,
     };
 
     #[test]
     fn nanosecond_conversion_saturates_instead_of_wrapping() {
         assert_eq!(nanos_to_ticks_at_frequency(u64::MAX, u64::MAX), u64::MAX);
-        assert_eq!(ticks_to_nanos_at_frequency(u64::MAX, 1), u64::MAX);
     }
 
     #[test]

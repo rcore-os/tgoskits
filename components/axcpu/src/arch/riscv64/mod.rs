@@ -35,3 +35,7 @@ mod entry;
 pub(crate) const EX_TABLE_RELATIVE_TO_START: bool = true;
 
 pub(crate) mod mmu;
+
+#[cfg(feature = "context")]
+#[path = "../riscv/task.rs"]
+mod task;

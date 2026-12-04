@@ -293,6 +293,10 @@ impl Drop for UnpublishedThreadGuard<'_> {
 }
 
 impl TaskSystem {
+    pub(crate) const fn service_stack_size(&self) -> usize {
+        self.config.service_stack_size
+    }
+
     /// Whether a saved scheduler continuation may resume on another CPU.
     pub(crate) const fn has_multiple_cpus(&self) -> bool {
         self.config.cpu_count() > 1
@@ -378,6 +382,8 @@ fn validate_config(config: TaskSystemConfig) -> Result<(), TaskError> {
         || config.rt_period_ns() == 0
         || config.rt_runtime_ns() > config.rt_period_ns()
         || config.balance_interval_ns() == 0
+        || config.service_stack_size == 0
+        || !config.service_stack_size.is_multiple_of(16)
         || config.thread_capacity() == 0
         || config.thread_capacity() > u32::MAX as usize
         || config.batch_limit() == 0

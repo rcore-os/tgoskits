@@ -38,6 +38,7 @@ pub fn start_current_ktimer_service() -> Result<(), TaskError> {
         RtPriority::new(1).expect("Linux low FIFO priority must remain representable"),
     );
     let worker = match ThreadBuilder::new(alloc::format!("ktimers/{}", owner.as_u32()))
+        .stack_size(system.service_stack_size())
         .policy(policy)
         .affinity(affinity)
         .spawn(move || ktimer_service_entry(owner))

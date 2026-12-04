@@ -67,7 +67,7 @@ cfg_if::cfg_if! {
     } else if #[cfg(target_arch = "aarch64")] {
         const TCB_SIZE: usize = 0;
         const GAP_ABOVE_TP: usize = 16;
-    } else if #[cfg(target_arch = "riscv64")] {
+    } else if #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))] {
         const TCB_SIZE: usize = 0;
         const GAP_ABOVE_TP: usize = 0;
     } else if #[cfg(target_arch = "loongarch64")] {
@@ -112,7 +112,7 @@ impl TlsArea {
 
     /// Allocates and initializes TLS, returning `None` if memory is exhausted.
     pub fn try_alloc() -> Option<Self> {
-        let layout = Layout::from_size_align(tls_area_size(), TLS_ALIGN).unwrap();
+        let layout = Layout::from_size_align(tls_area_size().max(1), TLS_ALIGN).unwrap();
         // SAFETY: `layout` has non-zero power-of-two alignment and remains
         // owned by the returned `TlsArea` until its matching deallocation.
         let area_base = NonNull::new(unsafe { alloc_zeroed(layout) })?;
@@ -146,6 +146,7 @@ fn static_tls_offset() -> usize {
         0
     } else if cfg!(any(
         target_arch = "aarch64",
+        target_arch = "riscv32",
         target_arch = "riscv64",
         target_arch = "loongarch64"
     )) {
@@ -160,6 +161,7 @@ fn tp_offset() -> usize {
         static_tls_size()
     } else if cfg!(any(
         target_arch = "aarch64",
+        target_arch = "riscv32",
         target_arch = "riscv64",
         target_arch = "loongarch64"
     )) {
@@ -174,6 +176,7 @@ fn tls_area_size() -> usize {
         static_tls_size() + TCB_SIZE
     } else if cfg!(any(
         target_arch = "aarch64",
+        target_arch = "riscv32",
         target_arch = "riscv64",
         target_arch = "loongarch64"
     )) {

@@ -7,10 +7,13 @@
 
 use core::{
     hint::spin_loop,
-    sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
 };
 
-use crate::time::{SchedulerClockError, SchedulerClockStability};
+use crate::{
+    AtomicU64,
+    time::{SchedulerClockError, SchedulerClockStability},
+};
 
 const CPU_OFFLINE: u8 = 0;
 const CPU_INITIALIZING: u8 = 1;
@@ -29,7 +32,7 @@ static SCHEDULER_CLOCK_CPU: CpuSchedulerClock = CpuSchedulerClock::new();
 #[derive(Debug)]
 pub(crate) struct CpuSchedulerClock {
     lifecycle: AtomicU8,
-    anchor_version: AtomicU64,
+    anchor_version: AtomicU32,
     anchor_raw: AtomicU64,
     anchor_clock: AtomicU64,
     published: AtomicU64,
@@ -39,7 +42,7 @@ impl CpuSchedulerClock {
     pub(crate) const fn new() -> Self {
         Self {
             lifecycle: AtomicU8::new(CPU_OFFLINE),
-            anchor_version: AtomicU64::new(0),
+            anchor_version: AtomicU32::new(0),
             anchor_raw: AtomicU64::new(0),
             anchor_clock: AtomicU64::new(0),
             published: AtomicU64::new(0),
@@ -77,7 +80,7 @@ impl CpuSchedulerClock {
         }
     }
 
-    fn initialize(&self, raw_clock: u64, clock: u64, generation: u64) {
+    fn initialize(&self, raw_clock: u64, clock: u64, generation: u32) {
         self.anchor_raw.store(raw_clock, Ordering::Relaxed);
         self.anchor_clock.store(clock, Ordering::Relaxed);
         self.published.store(clock, Ordering::Relaxed);
@@ -85,7 +88,7 @@ impl CpuSchedulerClock {
             .store(generation.wrapping_mul(2), Ordering::Release);
     }
 
-    fn ensure_anchor_generation(&self, raw_clock: u64, generation: u64, continuity_floor: u64) {
+    fn ensure_anchor_generation(&self, raw_clock: u64, generation: u32, continuity_floor: u64) {
         let expected = generation.wrapping_mul(2);
         loop {
             let observed = self.anchor_version.load(Ordering::Acquire);
@@ -141,7 +144,7 @@ impl CpuSchedulerClock {
 pub(crate) struct SchedulerClock {
     lifecycle_serialized: AtomicBool,
     mode: AtomicU8,
-    generation: AtomicU64,
+    generation: AtomicU32,
     global_clock: AtomicU64,
 }
 
@@ -160,7 +163,7 @@ impl SchedulerClock {
         Self {
             lifecycle_serialized: AtomicBool::new(false),
             mode: AtomicU8::new(CLOCK_UNINITIALIZED),
-            generation: AtomicU64::new(0),
+            generation: AtomicU32::new(0),
             global_clock: AtomicU64::new(0),
         }
     }

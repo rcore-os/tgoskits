@@ -1,11 +1,14 @@
 use alloc::vec::Vec;
 use core::ops::Deref;
 
+#[cfg(not(target_arch = "riscv32"))]
+pub use acpi::{AcpiInfo, ProbeAcpi};
 pub use fdt::NodeType as Node;
 
-use crate::probe::{acpi, fdt, pci, static_};
+#[cfg(not(target_arch = "riscv32"))]
+use crate::probe::acpi;
+use crate::probe::{fdt, pci, static_};
 pub use crate::probe::{
-    acpi::{AcpiInfo, ProbeAcpi},
     fdt::{FdtInfo, ProbeFdt},
     pci::{PciInfo, ProbePci},
 };
@@ -67,6 +70,7 @@ pub enum ProbeKind {
         compatibles: &'static [&'static str],
         on_probe: fdt::FnOnProbe,
     },
+    #[cfg(not(target_arch = "riscv32"))]
     Acpi {
         ids: &'static [acpi::AcpiId],
         on_probe: acpi::FnOnProbe,

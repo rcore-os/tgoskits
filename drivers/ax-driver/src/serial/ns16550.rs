@@ -3,23 +3,20 @@ use alloc::format;
 use log::info;
 #[cfg(target_arch = "x86_64")]
 use rdrive::probe::acpi::AcpiResourceAddress;
-use rdrive::{
-    probe::{
-        OnProbeError,
-        acpi::{AcpiId, AcpiInfo, ProbeAcpi},
-    },
-    register::ProbeFdt,
-};
+#[cfg(not(target_arch = "riscv32"))]
+use rdrive::probe::acpi::{AcpiId, AcpiInfo, ProbeAcpi};
+use rdrive::{probe::OnProbeError, register::ProbeFdt};
 use some_serial::ns16550 as serial_ns16550;
 
 #[cfg(target_arch = "x86_64")]
 use super::BindingIrq;
-use super::{
-    PlatformSerialDevice, ProbedUart, acpi_serial_device_info, erase_uart, prop_u32,
-    serial_device_info,
-};
+#[cfg(not(target_arch = "riscv32"))]
+use super::acpi_serial_device_info;
+use super::{PlatformSerialDevice, ProbedUart, erase_uart, prop_u32, serial_device_info};
 
+#[cfg(not(target_arch = "riscv32"))]
 const ACPI_NS16550_CLOCK: u32 = 1_843_200;
+#[cfg(not(target_arch = "riscv32"))]
 const ACPI_NS16550_REG_WIDTH: usize = 1;
 #[cfg(target_arch = "x86_64")]
 const LEGACY_COM1_PORT: u16 = 0x3f8;
@@ -35,6 +32,7 @@ model_register!(
             compatibles: &["snps,dw-apb-uart", "ns16550a", "ns16550"],
             on_probe: probe
         },
+        #[cfg(not(target_arch = "riscv32"))]
         ProbeKind::Acpi {
             ids: &[
                 AcpiId {
@@ -49,6 +47,7 @@ model_register!(
             on_probe: probe_acpi
         },
         #[cfg(target_arch = "x86_64")]
+        #[cfg(not(target_arch = "riscv32"))]
         ProbeKind::Acpi {
             ids: &[],
             on_probe: probe_legacy_com1
@@ -143,11 +142,13 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     Ok(())
 }
 
+#[cfg(not(target_arch = "riscv32"))]
 struct AcpiSerialResource {
     serial: ProbedUart,
     paddr: usize,
 }
 
+#[cfg(not(target_arch = "riscv32"))]
 fn probe_acpi(probe: ProbeAcpi<'_>) -> Result<(), OnProbeError> {
     let info = probe.info();
 
@@ -175,6 +176,7 @@ fn probe_acpi(probe: ProbeAcpi<'_>) -> Result<(), OnProbeError> {
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(not(target_arch = "riscv32"))]
 fn acpi_io_serial(info: &AcpiInfo<'_>) -> Result<Option<AcpiSerialResource>, OnProbeError> {
     let Some(range) = info.io_ranges().first() else {
         return Ok(None);
@@ -194,10 +196,12 @@ fn acpi_io_serial(info: &AcpiInfo<'_>) -> Result<Option<AcpiSerialResource>, OnP
 }
 
 #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+#[cfg(not(target_arch = "riscv32"))]
 fn acpi_io_serial(_info: &AcpiInfo<'_>) -> Result<Option<AcpiSerialResource>, OnProbeError> {
     Ok(None)
 }
 
+#[cfg(not(target_arch = "riscv32"))]
 fn acpi_mmio_serial(info: &AcpiInfo<'_>) -> Result<AcpiSerialResource, OnProbeError> {
     let range = info.memory_ranges().first().ok_or_else(|| {
         OnProbeError::other(format!(

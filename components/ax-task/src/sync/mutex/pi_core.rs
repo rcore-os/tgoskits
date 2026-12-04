@@ -5,11 +5,14 @@ use core::{
     fmt,
     mem::MaybeUninit,
     ptr::NonNull,
-    sync::atomic::{AtomicU8, AtomicU64, Ordering},
+    sync::atomic::{AtomicU8, Ordering},
 };
 
 use super::entry::{FastReleaseAttempt, try_release_current_owner_word};
-use crate::thread::{ParkTicket, ThreadHandle};
+use crate::{
+    AtomicU64,
+    thread::{ParkTicket, ThreadHandle},
+};
 
 static NEXT_PI_MUTEX_GENERATION: AtomicU64 = AtomicU64::new(1);
 const OWNER_HAS_WAITERS: u64 = 1 << 63;
@@ -335,12 +338,14 @@ impl<'lock> PiMutexCoreView<'lock> {
             });
         }
 
-        let allocated = NEXT_PI_MUTEX_GENERATION
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |next| {
-                next.checked_add(1)
-            })
-            .map(PiMutexId)
-            .map_err(|_| PiMutexStateError::InvalidState)?;
+        let allocated = crate::update_u64(
+            &NEXT_PI_MUTEX_GENERATION,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            |next| next.checked_add(1),
+        )
+        .map(PiMutexId)
+        .map_err(|_| PiMutexStateError::InvalidState)?;
         match self
             .generation
             .compare_exchange(0, allocated.0, Ordering::AcqRel, Ordering::Acquire)
@@ -381,12 +386,8 @@ impl<'lock> PiMutexCoreView<'lock> {
             .is_ok()
     }
 
-    /// Publishes the waiter bit while the provider wait lock is held.
-    #[doc(hidden)]
-    pub fn try_mark_waiters(self, snapshot: PiMutexOwnerSnapshot) -> bool {
-        if snapshot.has_waiters() {
-            return self.owner.load(Ordering::Acquire) == snapshot.word;
-        }
+    /// Marks the first waiter while the caller holds the provider wait lock.
+    pub(crate) fn try_mark_first_waiter(self, snapshot: PiMutexOwnerSnapshot) -> bool {
         self.owner
             .compare_exchange(
                 snapshot.word,

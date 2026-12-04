@@ -105,7 +105,7 @@ fn def_percpu_impl(attr: TokenStream, item: TokenStream) -> TokenStream {
             "u8" => quote!(::core::sync::atomic::AtomicU8),
             "u16" => quote!(::core::sync::atomic::AtomicU16),
             "u32" => quote!(::core::sync::atomic::AtomicU32),
-            "u64" => quote!(::core::sync::atomic::AtomicU64),
+            "u64" => quote!(ax_percpu::__priv::AtomicU64),
             "usize" => quote!(::core::sync::atomic::AtomicUsize),
             _ => unreachable!("primitive type classification must stay exhaustive"),
         };

@@ -32,6 +32,10 @@ name = "loongarch64-efi-handoff"
 target = "loongarch64-unknown-none-softfloat"
 features = ["efi-handoff"]
 
+[[package.metadata.clippy.configurations]]
+name = "riscv32-bare"
+target = "riscv32imac-unknown-none-elf"
+
 [features]
 efi = []
 boot-resources = []
@@ -47,11 +51,11 @@ uspace = ["mmu"]
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(axtest)', 'cfg(axtest_coverage)'] }
 
-[dependencies]
+[target.'cfg(not(target_arch = "riscv32"))'.dependencies]
 thiserror.workspace = true
 log = "0.4"
 
-[target.'cfg(not(target_os = "uefi"))'.dependencies]
+[target.'cfg(not(any(target_os = "uefi", target_arch = "riscv32")))'.dependencies]
 ax-cpu.workspace = true
 trait-ffi.workspace = true
 acpi.workspace = true

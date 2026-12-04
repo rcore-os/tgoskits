@@ -57,8 +57,12 @@ static CONTAINER: OnceLock<RawSpinLock<Manager>> = OnceLock::new();
 #[derive(Debug, Clone)]
 pub enum Platform {
     Static,
-    Fdt { addr: NonNull<u8> },
+    Fdt {
+        addr: NonNull<u8>,
+    },
+    #[cfg(not(target_arch = "riscv32"))]
     Acpi(probe::acpi::AcpiRoot),
+    #[cfg(not(target_arch = "riscv32"))]
     AcpiWithoutAml(probe::acpi::AcpiRoot),
 }
 
@@ -68,7 +72,9 @@ unsafe impl Send for Platform {}
 pub enum PlatformSource {
     Static,
     Fdt(NonNull<u8>),
+    #[cfg(not(target_arch = "riscv32"))]
     Acpi(probe::acpi::AcpiRoot),
+    #[cfg(not(target_arch = "riscv32"))]
     AcpiWithoutAml(probe::acpi::AcpiRoot),
 }
 
@@ -99,7 +105,9 @@ pub fn init(platform: Platform) -> Result<(), DriverError> {
     match platform {
         Platform::Static => init_sources(&[PlatformSource::Static])?,
         Platform::Fdt { addr } => init_sources(&[PlatformSource::Fdt(addr)])?,
+        #[cfg(not(target_arch = "riscv32"))]
         Platform::Acpi(root) => init_sources(&[PlatformSource::Acpi(root)])?,
+        #[cfg(not(target_arch = "riscv32"))]
         Platform::AcpiWithoutAml(root) => init_sources(&[PlatformSource::AcpiWithoutAml(root)])?,
     }
     Ok(())
@@ -110,6 +118,7 @@ pub fn init_sources(sources: &[PlatformSource]) -> Result<(), DriverError> {
         match source {
             PlatformSource::Static => {}
             PlatformSource::Fdt(addr) => probe::fdt::check_addr(*addr)?,
+            #[cfg(not(target_arch = "riscv32"))]
             PlatformSource::Acpi(root) | PlatformSource::AcpiWithoutAml(root) => {
                 probe::acpi::check_root(*root)?
             }
@@ -120,7 +129,9 @@ pub fn init_sources(sources: &[PlatformSource]) -> Result<(), DriverError> {
         match source {
             PlatformSource::Static => probe::static_::init()?,
             PlatformSource::Fdt(addr) => probe::fdt::init(*addr)?,
+            #[cfg(not(target_arch = "riscv32"))]
             PlatformSource::Acpi(root) => probe::acpi::init(*root)?,
+            #[cfg(not(target_arch = "riscv32"))]
             PlatformSource::AcpiWithoutAml(root) => probe::acpi::init_without_aml(*root)?,
         }
     }
@@ -207,6 +218,7 @@ fn probe_priority_group(
         stop_if_fail,
     )?;
 
+    #[cfg(not(target_arch = "riscv32"))]
     for one in registers {
         probe_backend(one, probe::acpi::try_probe_register(one), stop_if_fail)?;
     }
@@ -297,16 +309,19 @@ pub fn note_fdt_device_path(path: &str, device_id: DeviceId) -> bool {
     probe::fdt::try_system().is_some_and(|system| system.note_device_path(path, device_id))
 }
 
+#[cfg(not(target_arch = "riscv32"))]
 pub fn acpi_path_to_device_id(path: &str) -> Option<DeviceId> {
     probe::acpi::try_system().and_then(|system| system.path_to_device_id(path))
 }
 
+#[cfg(not(target_arch = "riscv32"))]
 pub fn acpi_resource_address_to_device_id(
     address: probe::acpi::AcpiResourceAddress,
 ) -> Option<DeviceId> {
     probe::acpi::try_system().and_then(|system| system.resource_address_to_device_id(address))
 }
 
+#[cfg(not(target_arch = "riscv32"))]
 pub fn acpi_spcr_console_device_id() -> Option<DeviceId> {
     probe::acpi::spcr_console_device_id()
 }

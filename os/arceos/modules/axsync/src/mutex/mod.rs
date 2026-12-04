@@ -5,10 +5,12 @@ use core::{
     marker::PhantomData,
     ops::{Deref, DerefMut},
     panic::Location,
-    sync::atomic::AtomicU64,
 };
 
-use crate::interface::{LockMetadata, MutexStorage};
+use crate::{
+    AtomicU64,
+    interface::{LockMetadata, MutexStorage},
+};
 
 /// A lockdep subclass identifier.
 pub type LockSubclass = u32;

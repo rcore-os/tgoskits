@@ -226,17 +226,24 @@ fn environment_capture_and_build_helper_obey_the_process_protocol() {
                 let actual = load_build_env().unwrap();
                 assert_eq!(actual, expected);
                 assert_eq!(RuntimeEnv::capture().unwrap(), snapshot);
+                let service = ax_config::load_service_stack_size(32).unwrap();
                 if case == "valid" {
+                    assert_eq!(service, Some(16384));
                     assert_eq!(actual.cpu_capacity, 3);
                     assert_eq!(actual.task_stack_size, 4112);
                     assert_eq!(actual.scheduler_tick_interval_nanos().unwrap(), 7_000_000);
                 } else {
+                    assert_eq!(service, None);
                     assert_eq!(actual.cpu_capacity, 16);
                     assert_eq!(actual.task_stack_size, 0x40000);
                     assert_eq!(actual.scheduler_tick_interval_nanos().unwrap(), 10_000_000);
                 }
             }
             "invalid" => {
+                assert!(matches!(
+                    ax_config::load_service_stack_size(32),
+                    Err(ConfigError::InvalidValue { ref field, .. }) if field == "AX_SERVICE_STACK_SIZE"
+                ));
                 let snapshot = RuntimeEnv::capture().unwrap();
                 CommonConfig::default().validate().unwrap();
                 assert!(
@@ -274,18 +281,25 @@ fn environment_capture_and_build_helper_obey_the_process_protocol() {
         if case == "valid" {
             command
                 .env("SMP", "3")
+                .env("AX_SERVICE_STACK_SIZE", "16384")
                 .env("AX_TASK_STACK_SIZE", "0x1010")
                 .env("AX_SCHEDULER_TICK_MS", "7");
         } else if case == "invalid" {
             command
                 .env("SMP", "oops")
+                .env("AX_SERVICE_STACK_SIZE", "16385")
                 .env("AX_TASK_STACK_SIZE", "oops")
                 .env("AX_SCHEDULER_TICK_MS", "oops");
         }
         let output = command.output().unwrap();
         check_child(&output);
         let stdout = String::from_utf8(output.stdout).unwrap();
-        for key in ["SMP", "AX_TASK_STACK_SIZE", "AX_SCHEDULER_TICK_MS"] {
+        for key in [
+            "SMP",
+            "AX_TASK_STACK_SIZE",
+            "AX_SERVICE_STACK_SIZE",
+            "AX_SCHEDULER_TICK_MS",
+        ] {
             assert!(
                 stdout
                     .lines()
@@ -314,6 +328,7 @@ fn child_command(case: &str) -> Command {
         ])
         .env("AX_CONFIG_TEST_ENV_CASE", case)
         .env_remove("SMP")
+        .env_remove("AX_SERVICE_STACK_SIZE")
         .env_remove("AX_TASK_STACK_SIZE")
         .env_remove("AX_SCHEDULER_TICK_MS");
     command

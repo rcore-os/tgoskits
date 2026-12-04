@@ -242,7 +242,37 @@ fn ownerless_lock_rekey_wakes_new_top() {
     probe.join().expect("the PI probe must exit");
 }
 
+fn exited_owner_keeps_its_generation() {
+    use ax_task::runtime::sync::{PiMutexAcquire, PiMutexCore};
+
+    let lock = Arc::new(PiMutexCore::new());
+    let owner = {
+        let lock = lock.clone();
+        thread::spawn(move || {
+            let id = current_thread_id().unwrap();
+            assert_eq!(
+                lock.view().try_acquire(id.into()),
+                Ok(PiMutexAcquire::Acquired)
+            );
+            id
+        })
+        .join()
+        .unwrap()
+    };
+    // Model the next occupant of precisely this slot without depending on
+    // when the asynchronous thread reaper returns it to the free list.
+    let reused = ThreadId::from_parts(owner.slot(), owner.generation() + 1);
+    let core = lock.view();
+    assert!(!core.is_owned_by(reused.into()));
+    assert_eq!(
+        core.try_acquire(reused.into()),
+        Ok(PiMutexAcquire::Contended)
+    );
+    assert_eq!(core.owner_snapshot().owner(), Some(owner.into()));
+}
+
 pub fn run() -> crate::TestResult {
+    exited_owner_keeps_its_generation();
     rt_locks::run();
     assert!(
         ax_std::os::arceos::task::sched::cpu_topology_len().unwrap() >= 3,

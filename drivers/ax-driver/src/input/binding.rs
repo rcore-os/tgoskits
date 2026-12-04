@@ -4,7 +4,7 @@ use rdif_input::Interface;
 use rdrive::{DriverGeneric, probe::OnProbeError};
 
 use crate::{
-    BindingInfo, BindingIrq, Error, binding_info_from_acpi, binding_info_from_fdt,
+    BindingInfo, BindingIrq, Error, binding_info_from_fdt,
     registration::{BoundDevice, TakeRegistered, register_bound_device, take_registered_device},
 };
 #[cfg(feature = "pci")]
@@ -116,18 +116,20 @@ impl ProbeFdtInput for rdrive::probe::fdt::ProbeFdt<'_> {
     }
 }
 
+#[cfg(not(target_arch = "riscv32"))]
 pub trait ProbeAcpiInput {
     fn register_input<T>(self, dev: T) -> Result<Option<usize>, OnProbeError>
     where
         T: Interface + 'static;
 }
 
+#[cfg(not(target_arch = "riscv32"))]
 impl ProbeAcpiInput for rdrive::probe::acpi::ProbeAcpi<'_> {
     fn register_input<T>(self, dev: T) -> Result<Option<usize>, OnProbeError>
     where
         T: Interface + 'static,
     {
-        let info = binding_info_from_acpi(self.info())?;
+        let info = crate::binding_info_from_acpi(self.info())?;
         Ok(register_input_with_info(
             self.into_platform_device(),
             dev,

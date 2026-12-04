@@ -29,7 +29,17 @@ impl ArceosConfig {
     /// Validate a fully selected configuration without reading process state.
     pub fn validate(&self) -> Result<(), ConfigError> {
         <Self as crate::build::BuildConfiguration>::validate_input(self)?;
-        crate::build::validate_config_target(&self.common)?;
+        if self.common.target.as_deref() == Some(ax_config::boards::TARGET_RISCV32) {
+            if !self.freestanding {
+                return Err(crate::build::invalid_config_value(
+                    "freestanding",
+                    false,
+                    "true for RV32 machine-mode images",
+                ));
+            }
+        } else {
+            crate::build::validate_config_target(&self.common)?;
+        }
         if self.app_c.is_none() && self.package.as_deref().is_none_or(str::is_empty) {
             return Err(crate::build::invalid_config_value(
                 "package",

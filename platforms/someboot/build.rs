@@ -29,13 +29,17 @@ fn main() {
     }
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    println!("cargo:rustc-link-search={}", out_dir.display());
 
     if std::env::var("CARGO_FEATURE_EFI").is_ok() {
         println!("cargo:rustc-cfg=efi");
     }
 
     let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap();
+    if arch == "riscv32" {
+        // The platform supplies the memory layout for the machine-mode entry.
+        return;
+    }
+    println!("cargo:rustc-link-search={}", out_dir.display());
     let uspace = std::env::var("CARGO_FEATURE_USPACE").is_ok();
     let hv = std::env::var("CARGO_FEATURE_HV").is_ok();
 

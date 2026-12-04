@@ -43,6 +43,7 @@ pub struct TaskSystemConfig {
     rt_runtime_ns: u64,
     deadline_cap_percent: u8,
     thread_capacity: usize,
+    pub(crate) service_stack_size: usize,
     batch_limit: usize,
     pi_chain_limit: usize,
 }
@@ -60,6 +61,7 @@ impl TaskSystemConfig {
             rt_runtime_ns: DEFAULT_RT_RUNTIME_NS,
             deadline_cap_percent: DEFAULT_DEADLINE_CAP_PERCENT,
             thread_capacity: DEFAULT_THREAD_CAPACITY,
+            service_stack_size: crate::thread::DEFAULT_KERNEL_THREAD_STACK_SIZE,
             batch_limit: DEFAULT_BATCH_LIMIT,
             pi_chain_limit: DEFAULT_PI_CHAIN_LIMIT,
         }
@@ -142,6 +144,12 @@ impl TaskSystemConfig {
     /// Overrides the scheduler thread capacity prepared by every CPU.
     pub const fn with_thread_capacity(mut self, capacity: usize) -> Self {
         self.thread_capacity = capacity;
+        self
+    }
+
+    /// Sets the stack budget for each scheduler-owned kernel thread.
+    pub const fn with_service_stack_size(mut self, bytes: usize) -> Self {
+        self.service_stack_size = bytes;
         self
     }
 

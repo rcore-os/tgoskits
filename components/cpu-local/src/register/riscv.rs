@@ -1,4 +1,8 @@
 use ax_cpu::registers;
+#[cfg(target_arch = "riscv32")]
+use registers::{read_mscratch as read_scratch, write_mscratch as write_scratch};
+#[cfg(target_arch = "riscv64")]
+use registers::{read_sscratch as read_scratch, write_sscratch as write_scratch};
 
 use super::*;
 
@@ -19,17 +23,17 @@ pub(super) unsafe fn install_cpu_base(area_base: usize, boot_context: usize) {
     // SAFETY: the caller owns offline CPU initialization with traps disabled.
     unsafe {
         if cfg!(kernel_tls) {
-            registers::write_sscratch(area_base);
+            write_scratch(area_base);
         } else {
             registers::write_tp(boot_context);
-            registers::write_sscratch(0);
+            write_scratch(0);
         }
     }
 }
 
 pub(super) unsafe fn read_cpu_base() -> Result<usize, CpuLocalError> {
     if cfg!(kernel_tls) {
-        Ok(registers::read_sscratch())
+        Ok(read_scratch())
     } else {
         let current = registers::read_tp();
         if current == 0 {

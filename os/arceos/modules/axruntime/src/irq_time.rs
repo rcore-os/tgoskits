@@ -5,7 +5,9 @@
 //! that races IRQ exit is capped and consumed by later rq clock updates.
 
 #[cfg(any(test, not(feature = "host-test")))]
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
+
+use crate::AtomicU64;
 
 #[cfg(not(any(test, feature = "host-test")))]
 #[ax_percpu::def_percpu]

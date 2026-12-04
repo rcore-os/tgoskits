@@ -1,11 +1,6 @@
 //! Complete external PI-mutex transactions backed by native scheduler state.
 
-use core::{
-    cell::UnsafeCell,
-    mem::MaybeUninit,
-    panic::Location,
-    sync::atomic::{AtomicU8, AtomicU64},
-};
+use core::{cell::UnsafeCell, mem::MaybeUninit, panic::Location, sync::atomic::AtomicU8};
 
 #[cfg(feature = "lockdep")]
 use {
@@ -14,8 +9,11 @@ use {
 };
 
 use super::lockdep::LockClass;
-use crate::sync::mutex::{
-    PI_MUTEX_WAIT_STORAGE_WORDS, PiMutexAlgorithm, PiMutexCoreView, destroy_pi_mutex_storage,
+use crate::{
+    AtomicU64,
+    sync::mutex::{
+        PI_MUTEX_WAIT_STORAGE_WORDS, PiMutexAlgorithm, PiMutexCoreView, destroy_pi_mutex_storage,
+    },
 };
 
 /// Borrowed fixed storage for one external PI mutex.

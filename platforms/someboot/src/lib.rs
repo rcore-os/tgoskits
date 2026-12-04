@@ -2,6 +2,7 @@
 #![cfg_attr(not(test), no_main)]
 #![cfg_attr(axtest_coverage, feature(coverage_attribute))]
 
+#[cfg(not(target_arch = "riscv32"))]
 #[allow(unused_imports)]
 #[macro_use]
 extern crate alloc;
@@ -9,13 +10,20 @@ extern crate alloc;
 #[macro_use]
 extern crate core;
 
+#[cfg(not(target_arch = "riscv32"))]
 #[cfg_attr(not(target_os = "uefi"), macro_use)]
 extern crate log;
 
+#[cfg(not(target_arch = "riscv32"))]
 pub mod boot_resources;
+#[cfg(not(target_arch = "riscv32"))]
 pub mod handoff;
 
 cfg_select! {
+    target_arch = "riscv32" => {
+        #[cfg(target_os = "none")]
+        core::arch::global_asm!(include_str!("arch/riscv32/entry.S"));
+    }
     not(target_os = "uefi") => {
         #[macro_use]
         pub mod console;

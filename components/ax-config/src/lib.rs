@@ -17,7 +17,7 @@ pub use overlay::{Overlay, OverlayControls, apply_overlay, parse_overlay};
 pub use preset::{Board, CommonDefaults, CommonPreset};
 pub use runtime::{
     DEFAULT_CPU_CAPACITY, DEFAULT_SCHEDULER_TICK_MS, DEFAULT_TASK_STACK_SIZE, RuntimeEnv,
-    RuntimeValues, load_build_env, resolve_runtime,
+    RuntimeValues, load_build_env, load_service_stack_size, resolve_runtime,
 };
 #[cfg(all(feature = "schema", feature = "toml"))]
 pub use schema::input_schema;

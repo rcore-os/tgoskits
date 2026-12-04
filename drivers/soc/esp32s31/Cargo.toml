@@ -1,0 +1,17 @@
+[package]
+name = "esp32s31-peripherals"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "ESP32-S31 HP system timer, watchdog and LCD_CAM peripherals"
+
+[dependencies]
+mmio-api.workspace = true
+
+[target.'cfg(target_arch = "riscv32")'.dependencies]
+riscv.workspace = true
+font8x8 = { version = "0.3.1", default-features = false, features = ["unicode"] }
+
+[package.metadata.docs.rs]
+targets = ["riscv32imac-unknown-none-elf"]

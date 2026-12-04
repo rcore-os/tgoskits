@@ -4,10 +4,7 @@
 //! real std blocking and has no scheduler-owned PI state. Native kernel builds
 //! select RuntimeMutexOps; this adapter does not model task scheduling or PI.
 
-use core::{
-    panic::Location,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use core::{panic::Location, sync::atomic::Ordering};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
@@ -15,6 +12,8 @@ use std::{
 };
 
 use ax_sync::interface::{LockMetadata, MutexStorage};
+
+use crate::AtomicU64;
 
 struct BlockingMutex {
     held: Mutex<bool>,

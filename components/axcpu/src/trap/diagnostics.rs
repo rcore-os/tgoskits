@@ -33,8 +33,10 @@ pub trait TrapDiagnostics {
     ) -> fmt::Result;
 }
 
+#[cfg(not(target_arch = "riscv32"))]
 pub(crate) struct BacktraceDisplay(pub BacktraceRegisters);
 
+#[cfg(not(target_arch = "riscv32"))]
 impl fmt::Display for BacktraceDisplay {
     fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
         trap_diagnostics::format_backtrace(self.0, output)

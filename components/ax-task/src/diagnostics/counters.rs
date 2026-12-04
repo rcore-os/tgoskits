@@ -1,8 +1,9 @@
 //! Feature-gated scheduler event counters for deterministic performance analysis.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::Ordering;
 
 use crate::{
+    AtomicU64,
     runtime::{IrqGuardSource, PreemptGuardSource},
     sched::system::SchedulerDeadlineDerivationSource,
     thread::SwitchReason,

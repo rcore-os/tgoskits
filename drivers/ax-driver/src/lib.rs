@@ -111,10 +111,9 @@ pub use binding_info::PciIrqRequirement;
 pub use binding_info::{BindingInfo, BindingIrq, BindingIrqBinding, BindingIrqSource, FdtIrqSpec};
 #[cfg(feature = "pci")]
 pub use binding_resolver::binding_info_from_pci;
-pub use binding_resolver::{
-    binding_info_from_acpi, binding_info_from_acpi_route, binding_info_from_fdt,
-    binding_irq_from_named_fdt_interrupt,
-};
+#[cfg(not(target_arch = "riscv32"))]
+pub use binding_resolver::{binding_info_from_acpi, binding_info_from_acpi_route};
+pub use binding_resolver::{binding_info_from_fdt, binding_irq_from_named_fdt_interrupt};
 pub use error::{Error, Result};
 pub use irq_binding::IrqBindingLease;
 

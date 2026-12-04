@@ -47,39 +47,78 @@ enum FeatureResolutionEvent {
     },
 }
 
-fn dependency_for<'a>(package: &'a Package, name: &str) -> Option<&'a cargo_metadata::Dependency> {
-    package.dependencies.iter().find(|dependency| {
-        dependency.name == name
-            || dependency.rename.as_deref() == Some(name)
-            || (name == "axlibc" && dependency.name == "ax-libc")
-    })
+/// Evaluate Cargo target tables against the same built-in or JSON target as rustc.
+struct TargetCfg {
+    name: String,
+    values: Vec<cargo_metadata::cargo_platform::Cfg>,
 }
 
-fn dependency_package_name(
-    metadata: &Metadata,
-    dependency: &cargo_metadata::Dependency,
-) -> Option<String> {
-    let candidates = [
-        dependency.name.as_str(),
-        dependency.rename.as_deref().unwrap_or(""),
-    ];
-    candidates.into_iter().find_map(|candidate| {
-        metadata
-            .packages
-            .iter()
-            .find(|package| {
-                metadata.workspace_members.contains(&package.id) && package.name == candidate
-            })
-            .map(|package| package.name.to_string())
-    })
+impl TargetCfg {
+    fn read(target: &str, metadata: &Metadata) -> anyhow::Result<Self> {
+        let mut rustc =
+            std::process::Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
+        rustc
+            .current_dir(&metadata.workspace_root)
+            .args(["--print", "cfg", "--target", target]);
+        let path = Path::new(target);
+        let name = if path.extension().is_some_and(|ext| ext == "json") {
+            rustc.arg("-Zunstable-options");
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .context("invalid JSON target name")?
+        } else {
+            target
+        };
+        let output = rustc.output().context("query rustc target configuration")?;
+        if !output.status.success() {
+            bail!(
+                "cannot query cfg for {target}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let values = std::str::from_utf8(&output.stdout)?
+            .lines()
+            .map(str::parse)
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            name: name.to_owned(),
+            values,
+        })
+    }
 }
 
-fn feature_resolution_has_mmu(
+fn cargo_dep_name(dep: &cargo_metadata::Dependency) -> &str {
+    dep.rename.as_deref().unwrap_or(&dep.name)
+}
+
+pub(crate) fn package_enables_mmu(
+    target: &str,
     package: &str,
     metadata: &Metadata,
     requested_features: &[String],
     include_default_features: bool,
 ) -> anyhow::Result<bool> {
+    // Plans for packages without target-specific normal dependencies need no target artifact.
+    let mut cfg = None;
+    let mut includes = |dep: &cargo_metadata::Dependency| -> anyhow::Result<bool> {
+        if dep.kind != cargo_metadata::DependencyKind::Normal {
+            return Ok(false);
+        }
+        let Some(platform) = &dep.target else {
+            return Ok(true);
+        };
+        if cfg.is_none() {
+            cfg = Some(TargetCfg::read(target, metadata)?);
+        }
+        let cfg = cfg.as_ref().unwrap();
+        Ok(platform.matches(&cfg.name, &cfg.values))
+    };
+    let members: HashSet<_> = metadata
+        .workspace_packages()
+        .iter()
+        .map(|p| p.name.to_string())
+        .collect();
+    let mut weak_features = HashMap::<_, Vec<String>>::new();
     let mut events = VecDeque::from([FeatureResolutionEvent::ActivatePackage {
         package: package.to_string(),
         include_default: include_default_features,
@@ -97,21 +136,24 @@ fn feature_resolution_has_mmu(
                 features,
             } => {
                 let package_info = workspace_package(metadata, &package)?;
+                if include_default && package_info.features.contains_key("default") {
+                    events.push_back(FeatureResolutionEvent::EnableFeature {
+                        package: package.clone(),
+                        feature: "default".to_string(),
+                    });
+                }
                 if activated_packages.insert(package.clone()) {
-                    if include_default && package_info.features.contains_key("default") {
-                        events.push_back(FeatureResolutionEvent::EnableFeature {
-                            package: package.clone(),
-                            feature: "default".to_string(),
-                        });
-                    }
                     for dependency in package_info
                         .dependencies
                         .iter()
                         .filter(|dependency| !dependency.optional)
                     {
+                        if !includes(dependency)? {
+                            continue;
+                        }
                         events.push_back(FeatureResolutionEvent::EnableDependency {
                             owner: package.clone(),
-                            dependency: dependency.name.clone(),
+                            dependency: cargo_dep_name(dependency).to_owned(),
                             feature: None,
                         });
                     }
@@ -128,7 +170,7 @@ fn feature_resolution_has_mmu(
                             dependency: dependency.to_string(),
                             feature: Some(feature.to_string()),
                         });
-                    } else if dependency_for(package_info, &feature).is_some() {
+                    } else {
                         events.push_back(FeatureResolutionEvent::EnableDependency {
                             owner: package.clone(),
                             dependency: feature,
@@ -145,29 +187,37 @@ fn feature_resolution_has_mmu(
                 let owner_info = workspace_package(metadata, &owner)?;
                 let optional_feature = dependency.ends_with('?');
                 let dependency_name = dependency.trim_end_matches('?');
-                let Some(dependency_info) = dependency_for(owner_info, dependency_name) else {
-                    continue;
-                };
-                let dependency_key = (owner.clone(), dependency_name.to_string());
+                let dependency_key = (owner.clone(), dependency_name.to_owned());
                 if optional_feature && !activated_dependencies.contains(&dependency_key) {
+                    if let Some(feature) = feature {
+                        weak_features
+                            .entry(dependency_key)
+                            .or_default()
+                            .push(feature);
+                    }
                     continue;
                 }
-                let Some(dependency_package) = dependency_package_name(metadata, dependency_info)
-                else {
-                    continue;
-                };
-                if activated_dependencies.insert(dependency_key) {
-                    events.push_back(FeatureResolutionEvent::ActivatePackage {
-                        package: dependency_package.clone(),
-                        include_default: dependency_info.uses_default_features,
-                        features: dependency_info.features.clone(),
-                    });
-                }
-                if let Some(feature) = feature {
-                    events.push_back(FeatureResolutionEvent::EnableFeature {
-                        package: dependency_package,
-                        feature,
-                    });
+                let mut forwarded = weak_features.remove(&dependency_key).unwrap_or_default();
+                forwarded.extend(feature);
+                let first = activated_dependencies.insert(dependency_key);
+                for dep in owner_info.dependencies.iter().filter(|dep| {
+                    cargo_dep_name(dep) == dependency_name
+                        || (dependency_name == "axlibc" && dep.name == "ax-libc")
+                }) {
+                    if !members.contains(&dep.name) || !includes(dep)? {
+                        continue;
+                    }
+                    let mut features = forwarded.clone();
+                    if first {
+                        features.extend(dep.features.iter().cloned());
+                    }
+                    if first || !features.is_empty() {
+                        events.push_back(FeatureResolutionEvent::ActivatePackage {
+                            package: dep.name.clone(),
+                            include_default: first && dep.uses_default_features,
+                            features,
+                        });
+                    }
                 }
             }
             FeatureResolutionEvent::EnableFeature { package, feature } => {
@@ -199,7 +249,7 @@ fn feature_resolution_has_mmu(
                             package: package.clone(),
                             feature: value.clone(),
                         });
-                    } else if dependency_for(package_info, value).is_some() {
+                    } else {
                         events.push_back(FeatureResolutionEvent::EnableDependency {
                             owner: package.clone(),
                             dependency: value.clone(),
@@ -211,41 +261,6 @@ fn feature_resolution_has_mmu(
         }
     }
     Ok(false)
-}
-
-/// Returns whether Cargo's default and requested package features select an MMU-backed
-/// ArceOS dependency. This closes the gap between Cargo's feature resolver and the
-/// explicit `CommonConfig.features` list used to construct rustflags.
-pub(crate) fn package_enables_mmu(
-    package: &str,
-    metadata: &Metadata,
-    requested_features: &[String],
-) -> anyhow::Result<bool> {
-    package_enables_mmu_with_defaults(package, metadata, requested_features, true)
-}
-
-pub(crate) fn package_enables_mmu_with_defaults(
-    package: &str,
-    metadata: &Metadata,
-    requested_features: &[String],
-    include_default_features: bool,
-) -> anyhow::Result<bool> {
-    feature_resolution_has_mmu(
-        package,
-        metadata,
-        requested_features,
-        include_default_features,
-    )
-}
-
-/// Returns whether the selected package feature graph enables the MMU provider.
-pub(crate) fn package_mmu_enabled(
-    package: &str,
-    metadata: &Metadata,
-    features: &[String],
-    include_default_features: bool,
-) -> anyhow::Result<bool> {
-    package_enables_mmu_with_defaults(package, metadata, features, include_default_features)
 }
 
 fn package_mmu_feature_marker(
@@ -766,7 +781,9 @@ pub(crate) fn resolve_std_cargo_config(
         runtime,
     } = input;
     normalize_mmu_feature_aliases(&mut config, package, metadata)?;
-    let mmu_enabled = package_mmu_enabled(
+    let std_target = std_build_target_for(target)?;
+    let mmu_enabled = package_enables_mmu(
+        &std_target.target,
         package,
         metadata,
         &config.features,
@@ -777,7 +794,6 @@ pub(crate) fn resolve_std_cargo_config(
     let app_features = package_feature_names(package, metadata)?;
     let axstd_features = package_feature_names(AXSTD_STD_PACKAGE, metadata)?;
     config.features = resolved_std_build_features(&config, &app_features, &axstd_features)?;
-    let std_target = std_build_target_for(target)?;
     let fake_lib_dir = std_fake_lib_dir(axbuild_dir, &std_target.target_name, files);
     let wrapper =
         std_linker_wrapper_path(axbuild_dir, &std_target.target_name, &fake_lib_dir, files)?;
@@ -872,7 +888,9 @@ pub(crate) fn into_prepared_no_std_cargo_config_with_metadata_and_defaults(
     runtime: RuntimeValues,
 ) -> anyhow::Result<Cargo> {
     normalize_mmu_feature_aliases(&mut config, package, metadata)?;
-    let mmu_enabled = package_mmu_enabled(
+    let bare_target = freestanding_build_target_for(target);
+    let mmu_enabled = package_enables_mmu(
+        &bare_target.target,
         package,
         metadata,
         &config.features,
@@ -890,7 +908,6 @@ pub(crate) fn into_prepared_no_std_cargo_config_with_metadata_and_defaults(
         .collect();
     let mut rustflags = toolchain_rustflags_for_mmu(&build_env, mmu_enabled);
     rustflags.extend(link_mode.rustflags(target));
-    let bare_target = freestanding_build_target_for(target);
     let args = build_cargo_args(target, &rustflags);
     let extra_rustflags = std::mem::take(&mut config.rustflags);
     let mut cargo = into_base_cargo_config(

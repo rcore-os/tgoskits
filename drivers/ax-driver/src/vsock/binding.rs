@@ -4,7 +4,7 @@ use rdif_vsock::{Interface, VsockIrqEndpoints};
 use rdrive::{DriverGeneric, probe::OnProbeError};
 
 use crate::{
-    BindingInfo, Error, binding_info_from_acpi, binding_info_from_fdt,
+    BindingInfo, Error, binding_info_from_fdt,
     registration::{BoundDevice, TakeRegistered, register_bound_device, take_registered_device},
 };
 #[cfg(feature = "pci")]
@@ -103,18 +103,20 @@ impl ProbeFdtVsock for rdrive::probe::fdt::ProbeFdt<'_> {
     }
 }
 
+#[cfg(not(target_arch = "riscv32"))]
 pub trait ProbeAcpiVsock {
     fn register_vsock<T>(self, dev: T) -> Result<(), OnProbeError>
     where
         T: Interface + 'static;
 }
 
+#[cfg(not(target_arch = "riscv32"))]
 impl ProbeAcpiVsock for rdrive::probe::acpi::ProbeAcpi<'_> {
     fn register_vsock<T>(self, dev: T) -> Result<(), OnProbeError>
     where
         T: Interface + 'static,
     {
-        let info = binding_info_from_acpi(self.info())?;
+        let info = crate::binding_info_from_acpi(self.info())?;
         register_vsock_with_info(self.into_platform_device(), dev, info)
     }
 }

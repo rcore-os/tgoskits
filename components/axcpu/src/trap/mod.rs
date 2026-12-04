@@ -143,6 +143,7 @@ pub fn page_fault_handler(addr: VirtAddr, flags: PageFaultFlags) -> bool {
 /// Invoke the page-fault slow path with the IRQ state restored to the
 /// faulting context.
 #[inline]
+#[cfg(not(target_arch = "riscv32"))]
 pub(crate) fn call_page_fault_handler_with_parent_irqs(
     addr: VirtAddr,
     flags: PageFaultFlags,

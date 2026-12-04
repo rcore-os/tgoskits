@@ -7,7 +7,7 @@ use rd_net::{NetDevice, NetError};
 use rdrive::{Device, DriverGeneric, probe::OnProbeError};
 
 use crate::{
-    BindingInfo, binding_info_from_acpi, binding_info_from_fdt,
+    BindingInfo, binding_info_from_fdt,
     registration::{BoundDevice, register_bound_device},
 };
 #[cfg(feature = "pci")]
@@ -134,12 +134,14 @@ impl ProbeFdtNet for rdrive::probe::fdt::ProbeFdt<'_> {
     }
 }
 
+#[cfg(not(target_arch = "riscv32"))]
 pub trait ProbeAcpiNet {
     fn register_net<T>(self, name: &'static str, dev: T) -> Result<(), OnProbeError>
     where
         T: NetDevice + 'static;
 }
 
+#[cfg(not(target_arch = "riscv32"))]
 impl ProbeAcpiNet for rdrive::probe::acpi::ProbeAcpi<'_> {
     fn register_net<T>(self, name: &'static str, dev: T) -> Result<(), OnProbeError>
     where
@@ -150,7 +152,7 @@ impl ProbeAcpiNet for rdrive::probe::acpi::ProbeAcpi<'_> {
             crate::binding_resolver::dma_coherency_from_acpi(self.info())?,
             dma_api::DmaConstraints::new(u64::MAX),
         ));
-        let info = binding_info_from_acpi(self.info())?;
+        let info = crate::binding_info_from_acpi(self.info())?;
         register_net_with_info(self.into_platform_device(), name, dev, dma, info)
     }
 }

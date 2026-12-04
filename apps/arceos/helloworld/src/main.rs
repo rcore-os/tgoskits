@@ -1,5 +1,22 @@
-#[cfg(feature = "arceos")]
-use ax_std as _;
+#![cfg_attr(all(target_arch = "riscv32", target_os = "none"), no_std, no_main)]
+
+core::cfg_select! {
+    all(target_arch = "riscv32", target_os = "none") => {
+        use ax_alloc as _;
+        use ax_log::ax_println as println;
+        use ax_runtime as _;
+        use axplat_dyn as _;
+
+        #[unsafe(export_name = "main")]
+        extern "C" fn freestanding_main() {
+            main();
+        }
+    }
+    feature = "arceos" => {
+        use ax_std as _;
+    }
+    _ => {}
+}
 
 #[cfg(feature = "boot-resources-smoke")]
 mod resources;
