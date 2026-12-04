@@ -14,6 +14,7 @@ mod inode_writeback;
 mod metadata;
 mod pending_shrink;
 mod read;
+mod split_power_loss;
 mod write;
 
 type TestMount = Ext4<MemoryDevice, MountedServices<(), NoopObserver>>;
