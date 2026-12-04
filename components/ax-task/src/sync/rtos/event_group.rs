@@ -101,12 +101,12 @@ impl EventGroup {
     pub fn set_bits_from_isr(&self, bits: u32) -> (u32, FromIsrOutcome) {
         let _preempt = PreemptScope::enter();
         let mut outcome = FromIsrOutcome::default();
-        let mut published_bits = {
+        {
             let mut state = self.state.lock_irqsave();
             state.bits |= bits;
-            state.bits
-        };
+        }
 
+        let mut published_bits;
         loop {
             let mut batch: [Option<Arc<EventWaiter>>; ISR_WAKE_BATCH] = [const { None }; ISR_WAKE_BATCH];
             let mut count = 0;

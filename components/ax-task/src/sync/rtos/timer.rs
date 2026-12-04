@@ -10,7 +10,7 @@ use super::RtosError;
 use crate::{
     runtime::task_runtime,
     sync::RawSpinLock,
-    time::{
+    time::timer::{
         KernelTimerAction, KernelTimerHandle, cancel_kernel_timer,
         register_restartable_kernel_timer,
     },

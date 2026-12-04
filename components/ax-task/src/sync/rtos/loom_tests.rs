@@ -149,17 +149,16 @@ fn loom_event_group_clear_on_exit_honors_higher_priority_waiter() {
                 let mut b = bits.lock().unwrap();
                 *b |= 0b01;
                 let mut list = waiters.lock().unwrap();
-                if (*b & 0b11) == 0b11 {
-                    if let Some((idx, _)) = list
+                if (*b & 0b11) == 0b11
+                    && let Some((idx, _)) = list
                         .iter()
                         .enumerate()
                         .max_by_key(|(_, (spec, _))| spec.priority)
-                    {
-                        let (spec, obs) = list.remove(idx);
-                        obs.store(*b, Ordering::Release);
-                        if spec.clear_on_exit {
-                            *b &= !0b11;
-                        }
+                {
+                    let (spec, obs) = list.remove(idx);
+                    obs.store(*b, Ordering::Release);
+                    if spec.clear_on_exit {
+                        *b &= !0b11;
                     }
                 }
             })
@@ -172,17 +171,16 @@ fn loom_event_group_clear_on_exit_honors_higher_priority_waiter() {
                 let mut b = bits.lock().unwrap();
                 *b |= 0b10;
                 let mut list = waiters.lock().unwrap();
-                if (*b & 0b11) == 0b11 {
-                    if let Some((idx, _)) = list
+                if (*b & 0b11) == 0b11
+                    && let Some((idx, _)) = list
                         .iter()
                         .enumerate()
                         .max_by_key(|(_, (spec, _))| spec.priority)
-                    {
-                        let (spec, obs) = list.remove(idx);
-                        obs.store(*b, Ordering::Release);
-                        if spec.clear_on_exit {
-                            *b &= !0b11;
-                        }
+                {
+                    let (spec, obs) = list.remove(idx);
+                    obs.store(*b, Ordering::Release);
+                    if spec.clear_on_exit {
+                        *b &= !0b11;
                     }
                 }
             })

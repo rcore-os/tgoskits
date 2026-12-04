@@ -72,10 +72,8 @@ fn pi_med_task(_arg: usize) {
 
 fn timer_isr_producer(tick: u32) {
     let sent = ISR_SAMPLES_SENT.load(Ordering::Relaxed);
-    if sent < 16 && (tick % 2 == 0) {
-        if ISR_QUEUE.try_send_from_isr(sent + 1).is_ok() {
-            ISR_SAMPLES_SENT.store(sent + 1, Ordering::Release);
-        }
+    if sent < 16 && tick.is_multiple_of(2) && ISR_QUEUE.try_send_from_isr(sent + 1).is_ok() {
+        ISR_SAMPLES_SENT.store(sent + 1, Ordering::Release);
     }
 }
 

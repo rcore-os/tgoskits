@@ -209,8 +209,8 @@ pub fn spawn(prio: u8, entry: fn(usize), arg: usize) -> usize {
     let tid = unsafe {
         let s = sched_mut();
         let mut slot = None;
-        for i in 1..MAX_TASKS {
-            if s.tasks[i].state == TaskState::Unused || s.tasks[i].state == TaskState::Exited {
+        for (i, task) in s.tasks.iter().enumerate().skip(1) {
+            if task.state == TaskState::Unused || task.state == TaskState::Exited {
                 slot = Some(i);
                 break;
             }
@@ -444,10 +444,11 @@ impl PiMutex {
             // Wake highest-priority blocked waiter.
             let mut best: Option<(usize, u8)> = None;
             for (idx, t) in s.tasks.iter().enumerate() {
-                if t.state == TaskState::Blocked && t.wait_tag == tag {
-                    if best.is_none_or(|(_, p)| t.effective_prio > p) {
-                        best = Some((idx, t.effective_prio));
-                    }
+                if t.state == TaskState::Blocked
+                    && t.wait_tag == tag
+                    && best.is_none_or(|(_, p)| t.effective_prio > p)
+                {
+                    best = Some((idx, t.effective_prio));
                 }
             }
             if let Some((idx, _)) = best {
@@ -509,10 +510,11 @@ impl<const N: usize> RtQueue<N> {
                 let s = sched_mut();
                 let mut best: Option<(usize, u8)> = None;
                 for (idx, t) in s.tasks.iter().enumerate() {
-                    if t.state == TaskState::Blocked && t.wait_tag == tag {
-                        if best.is_none_or(|(_, p)| t.effective_prio > p) {
-                            best = Some((idx, t.effective_prio));
-                        }
+                    if t.state == TaskState::Blocked
+                        && t.wait_tag == tag
+                        && best.is_none_or(|(_, p)| t.effective_prio > p)
+                    {
+                        best = Some((idx, t.effective_prio));
                     }
                 }
                 if let Some((idx, _)) = best {
@@ -599,10 +601,9 @@ impl EventGroup {
                     if t.state == TaskState::Blocked
                         && t.wait_tag == tag
                         && Self::matches(*b, t.wait_bits_mask, t.wait_bits_all)
+                        && best.is_none_or(|(_, p)| t.effective_prio > p)
                     {
-                        if best.is_none_or(|(_, p)| t.effective_prio > p) {
-                            best = Some((idx, t.effective_prio));
-                        }
+                        best = Some((idx, t.effective_prio));
                     }
                 }
                 let Some((idx, _)) = best else {

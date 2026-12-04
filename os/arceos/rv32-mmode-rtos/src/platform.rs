@@ -104,24 +104,35 @@ mod board {
     const SYSTIMER_INT_CLR_OFF: usize = 0x6C;
 
     /// ESP32-P4 CLIC base (`0x2080_0000`) & Interrupt Matrix base (`0x500D_6000`).
-    pub const CLIC_BASE: usize = 0x2080_0000;
-    pub const INTMTX_CORE0_BASE: usize = 0x500D_6000;
+    const CLIC_BASE: usize = 0x2080_0000;
+    const CLIC_INTCTL_SYSTIMER0_OFF: usize = 0x1000 + 37 * 4;
+    const INTMTX_CORE0_BASE: usize = 0x500D_6000;
+    const INTMTX_SYSTIMER_TARGET0_OFF: usize = 52 * 4;
 
     pub const TIMER_FREQ_HZ: u64 = 16_000_000;
     pub const TICK_HZ: u64 = 1_000;
     pub const BOARD_NAME: &str = "esp32-p4 (HP L2MEM 768KB, M-mode, no-MMU, CLIC/SYSTIMER)";
 
     pub fn init() {
-        // Enable SYSTIMER Unit 0 and Comparator 0 work clocks.
-        // SAFETY: ESP32-P4 SYSTIMER MMIO registers are identity-mapped in M-mode.
+        // Enable SYSTIMER Unit 0/Comparator 0 clocks and route SYSTIMER Target 0
+        // through the Interrupt Matrix to CLIC IRQ 37.
+        // SAFETY: ESP32-P4 SYSTIMER, INTMTX, and CLIC MMIO registers are identity-mapped in M-mode.
         unsafe {
             let conf = read_volatile((SYSTIMER_BASE + SYSTIMER_CONF_OFF) as *const u32);
             write_volatile(
                 (SYSTIMER_BASE + SYSTIMER_CONF_OFF) as *mut u32,
                 conf | (1 << 30) | (1 << 24),
             );
-            // Enable Target 0 interrupt in SYSTIMER.
             write_volatile((SYSTIMER_BASE + SYSTIMER_INT_ENA_OFF) as *mut u32, 1 << 0);
+            write_volatile(
+                (INTMTX_CORE0_BASE + INTMTX_SYSTIMER_TARGET0_OFF) as *mut u32,
+                37,
+            );
+            // Enable CLIC line 37 (IE=1, edge/level default, priority=0x80).
+            write_volatile(
+                (CLIC_BASE + CLIC_INTCTL_SYSTIMER0_OFF) as *mut u32,
+                (0x80 << 24) | (1 << 8),
+            );
         }
     }
 
