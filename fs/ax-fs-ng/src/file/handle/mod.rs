@@ -685,6 +685,20 @@ mod tests {
             assert_eq!(appender.write(&[11][..]).unwrap(), 1);
             assert_eq!(appender.read_at(&mut byte[..], 0).unwrap(), 1);
             assert_eq!(byte, [11]);
+            let mut input = &invalid[..];
+            assert!(matches!(
+                appender.write(&mut input),
+                Err(ax_io::Error::InvalidInput)
+            ));
+            assert_eq!(appender.read_at(&mut byte[..], 0).unwrap(), 1);
+            assert_eq!(byte, [11]);
+            let mut input = &payload[..];
+            assert_eq!(appender.write(&mut input).unwrap(), payload.len());
+            assert_eq!(
+                appender.read_at(&mut received[..], 0).unwrap(),
+                payload.len()
+            );
+            assert_eq!(received, payload);
             drop(appender);
             drop(first);
             assert_eq!(state.active.load(Ordering::Relaxed), 2);
