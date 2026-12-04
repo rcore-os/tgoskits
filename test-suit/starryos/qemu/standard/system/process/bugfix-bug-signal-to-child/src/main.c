@@ -8,6 +8,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/syscall.h>
@@ -18,6 +19,22 @@
 #ifndef SI_QUEUE
 #define SI_QUEUE (-1)
 #endif
+
+struct raw_kernel_sigaction {
+    void (*handler)(int);
+    unsigned long flags;
+#if defined(__x86_64__) || defined(__aarch64__)
+    void (*restorer)(void);
+#endif
+    unsigned long mask[1];
+};
+
+static long raw_rt_sigaction(int sig, const struct raw_kernel_sigaction *act,
+                             struct raw_kernel_sigaction *oldact,
+                             size_t sigsetsize)
+{
+    return syscall(SYS_rt_sigaction, sig, act, oldact, sigsetsize);
+}
 
 static volatile sig_atomic_t got_signal = 0;
 static void handler(int sig) { (void)sig; got_signal = 1; }
@@ -30,6 +47,17 @@ static int check_errno(const char *name, int sig, long ret, int expected_errno)
     }
     printf("FAIL: %s(sig=%d) returned %ld errno=%d, expected -1 errno=%d\n",
            name, sig, ret, saved_errno, expected_errno);
+    return 1;
+}
+
+static int check_zero(const char *name, int sig, long ret)
+{
+    int saved_errno = errno;
+    if (ret == 0) {
+        return 0;
+    }
+    printf("FAIL: %s(sig=%d) returned %ld errno=%d, expected 0\n",
+           name, sig, ret, saved_errno);
     return 1;
 }
 
@@ -83,6 +111,38 @@ static int test_truncated_invalid_signo(void)
                               syscall(SYS_rt_tgsigqueueinfo, self_pid, self_tid, sig, (void *)1),
                               EFAULT);
     }
+
+    struct raw_kernel_sigaction raw_act;
+    memset(&raw_act, 0, sizeof(raw_act));
+    raw_act.handler = SIG_IGN;
+    int bad_action_sigs[] = { 256 + SIGHUP, -256 + SIGHUP };
+    for (size_t i = 0; i < sizeof(bad_action_sigs) / sizeof(bad_action_sigs[0]); i++) {
+        int sig = bad_action_sigs[i];
+
+        errno = 0;
+        failed |= check_errno("rt_sigaction", sig,
+                              raw_rt_sigaction(sig, &raw_act, NULL, sizeof(unsigned long)),
+                              EINVAL);
+
+        errno = 0;
+        failed |= check_errno("rt_sigaction(bad_act)", sig,
+                              raw_rt_sigaction(sig, (const struct raw_kernel_sigaction *)-1, NULL,
+                                               sizeof(unsigned long)),
+                              EFAULT);
+    }
+
+    /*
+     * Linux do_rt_tgsigqueueinfo checks `pid <= 0 || tgid <= 0` (EINVAL)
+     * before rejecting si_code >= 0 (EPERM).
+     */
+    siginfo_t si_zero_code;
+    memset(&si_zero_code, 0, sizeof(si_zero_code));
+    si_zero_code.si_signo = SIGUSR1;
+    si_zero_code.si_code = 0;
+    errno = 0;
+    failed |= check_errno("rt_tgsigqueueinfo(tgid=0, si_code=0)", SIGUSR1,
+                          syscall(SYS_rt_tgsigqueueinfo, 0, self_tid, SIGUSR1, &si_zero_code),
+                          EINVAL);
 
     /* Missing/reaped target must report ESRCH before validating signo. */
     pid_t dead_pid = fork();
@@ -181,6 +241,61 @@ static int test_truncated_invalid_signo(void)
                                             syscall(SYS_rt_tgsigqueueinfo, parent_pid, parent_tid,
                                                     sig, &si),
                                             EINVAL);
+            }
+
+            /* Ordinary cross-UID signal via queue syscalls must fail with EPERM. */
+            errno = 0;
+            child_failed |= check_errno("rt_sigqueueinfo(unauth, SIGUSR1)", SIGUSR1,
+                                        syscall(SYS_rt_sigqueueinfo, parent_pid, SIGUSR1, &si),
+                                        EPERM);
+            errno = 0;
+            child_failed |= check_errno("rt_tgsigqueueinfo(unauth, SIGUSR1)", SIGUSR1,
+                                        syscall(SYS_rt_tgsigqueueinfo, parent_pid, parent_tid,
+                                                SIGUSR1, &si),
+                                        EPERM);
+
+            /* Same-session cross-UID SIGCONT must be permitted for job control. */
+            siginfo_t si_cont;
+            memset(&si_cont, 0, sizeof(si_cont));
+            si_cont.si_signo = SIGCONT;
+            si_cont.si_code = SI_QUEUE;
+
+            errno = 0;
+            child_failed |= check_zero("rt_sigqueueinfo(same-session SIGCONT)", SIGCONT,
+                                       syscall(SYS_rt_sigqueueinfo, parent_pid, SIGCONT,
+                                               &si_cont));
+            errno = 0;
+            child_failed |= check_zero("rt_tgsigqueueinfo(same-session SIGCONT)", SIGCONT,
+                                       syscall(SYS_rt_tgsigqueueinfo, parent_pid, parent_tid,
+                                               SIGCONT, &si_cont));
+            errno = 0;
+            child_failed |= check_zero("kill(same-session SIGCONT)", SIGCONT,
+                                       syscall(SYS_kill, parent_pid, SIGCONT));
+            errno = 0;
+            child_failed |= check_zero("tkill(same-session SIGCONT)", SIGCONT,
+                                       syscall(SYS_tkill, parent_tid, SIGCONT));
+            errno = 0;
+            child_failed |= check_zero("tgkill(same-session SIGCONT)", SIGCONT,
+                                       syscall(SYS_tgkill, parent_pid, parent_tid, SIGCONT));
+
+            /* Moving to a new session must revoke the cross-UID SIGCONT exception. */
+            if (setsid() == (pid_t)-1) {
+                printf("FAIL: setsid in unpriv child: %s\n", strerror(errno));
+                child_failed = 1;
+            } else {
+                errno = 0;
+                child_failed |= check_errno("rt_sigqueueinfo(diff-session SIGCONT)", SIGCONT,
+                                            syscall(SYS_rt_sigqueueinfo, parent_pid, SIGCONT,
+                                                    &si_cont),
+                                            EPERM);
+                errno = 0;
+                child_failed |= check_errno("rt_tgsigqueueinfo(diff-session SIGCONT)", SIGCONT,
+                                            syscall(SYS_rt_tgsigqueueinfo, parent_pid, parent_tid,
+                                                    SIGCONT, &si_cont),
+                                            EPERM);
+                errno = 0;
+                child_failed |= check_errno("kill(diff-session SIGCONT)", SIGCONT,
+                                            syscall(SYS_kill, parent_pid, SIGCONT), EPERM);
             }
 
             _exit(child_failed ? 1 : 0);
