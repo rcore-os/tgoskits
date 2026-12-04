@@ -190,6 +190,9 @@ class CiImpactTests(unittest.TestCase):
             ({"axtest": {"target_triples": arm}}, None),
             ({"axtest": {"target_triples": False}}, None),
             ({"axtest": {"target_triples": [1]}}, None),
+            ({"axtest": [], "docs": {"rs": {"targets": [arm]}}}, None),
+            ({"axtest": False, "docs": {"rs": {"targets": [arm]}}}, None),
+            ({"axtest": None, "docs": {"rs": {"targets": [arm]}}}, None),
             ({"docs": {"rs": {"targets": []}}}, None),
             ({"docs": {"rs": {"targets": [host]}}}, None),
             ({"docs": {"rs": {"targets": None}}}, None),
@@ -207,6 +210,14 @@ class CiImpactTests(unittest.TestCase):
                 if expected_arches is None:
                     self.assertTrue(impact.full)
                     self.assertIn("invalid cargo metadata", impact.reason)
+                    self.assertEqual(
+                        set(impact.targets),
+                        {
+                            f"{os_name}:{arch}"
+                            for os_name in ci_impact.OS_ROOT_PACKAGES
+                            for arch in ci_impact.ARCH_TARGETS
+                        },
+                    )
                 else:
                     self.assertFalse(impact.full, impact.reason)
                     self.assertEqual(

@@ -600,7 +600,7 @@ def _affected_axtest_runs_in_arceos_ci(
         package_metadata = package.get("metadata") or {}
         if not isinstance(package_metadata, dict):
             raise ImpactError(f"invalid package metadata for `{package['name']}`")
-        axtest_metadata = package_metadata.get("axtest") or {}
+        axtest_metadata = package_metadata.get("axtest", {})
         if not isinstance(axtest_metadata, dict):
             raise ImpactError(f"invalid axtest metadata for `{package['name']}`")
         runtime = axtest_metadata.get("runtime", "arceos")
@@ -617,7 +617,7 @@ def _affected_axtest_runs_in_arceos_ci(
 
 def _package_axtest_arches(package: dict) -> set[str]:
     package_metadata = package.get("metadata") or {}
-    axtest_metadata = package_metadata.get("axtest") or {}
+    axtest_metadata = package_metadata.get("axtest", {})
     if not isinstance(axtest_metadata, dict):
         raise ImpactError(f"invalid axtest metadata for `{package['name']}`")
     declared_targets = axtest_metadata.get("target_triples")
