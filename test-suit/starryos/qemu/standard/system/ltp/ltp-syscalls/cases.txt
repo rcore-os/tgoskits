@@ -153,6 +153,9 @@ sched_get_priority_min01
 sched_get_priority_min02
 sched_getaffinity01
 sendmmsg01
+setpgid01
+setpgid02
+setpgid03
 setresuid01
 setreuid01
 setrlimit02
@@ -165,6 +168,8 @@ sigsuspend01
 socketpair02
 splice01
 statx12
+sysinfo01
+sysinfo02
 tgkill03
 timerfd01
 timerfd02
@@ -175,6 +180,8 @@ times03
 tkill01
 truncate02
 umask01
+uname01
+uname02
 unlinkat01
 vfork01
 vfork02

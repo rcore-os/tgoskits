@@ -285,3 +285,17 @@ rt_sigaction02 150
 rt_sigaction03 150
 # sigaction02: invalid signal, SIGKILL and SIGSTOP. The build disables the libc bad-pointer cases.
 sigaction02 3
+# setpgid01: four parent assertions and three child assertions.
+setpgid01 7
+# setpgid02: invalid PGID, parent target and nonexistent process group.
+setpgid02 3
+# setpgid03: session leader, different session and child after exec.
+setpgid03 3
+# sysinfo01: syscall success, uptime, load averages and six memory checks.
+sysinfo01 9
+# sysinfo02: bad output address returns EFAULT.
+sysinfo02 1
+# uname01: successful call and Linux sysname.
+uname01 2
+# uname02: bad output address returns EFAULT.
+uname02 1
