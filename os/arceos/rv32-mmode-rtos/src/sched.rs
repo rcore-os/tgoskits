@@ -313,16 +313,32 @@ pub fn join(tid: usize) {
 
 /// Must be called with M-mode interrupts disabled (`mstatus.MIE == 0`).
 fn schedule_locked() {
+    loop {
+        // SAFETY: Single core with interrupts disabled; drop `&mut` before enabling IRQs.
+        let has_ready = unsafe {
+            let s = sched_mut();
+            if s.ready_bitmap != 0 {
+                true
+            } else {
+                s.in_idle_wfi = true;
+                false
+            }
+        };
+        if has_ready {
+            break;
+        }
+        arch::irq_enable();
+        arch::wfi();
+        let _ = arch::irq_save_disable();
+        // SAFETY: Interrupts are disabled again before touching scheduler state.
+        unsafe {
+            sched_mut().in_idle_wfi = false;
+        }
+    }
+
     // SAFETY: Single core with interrupts disabled.
     unsafe {
         let s = sched_mut();
-        while s.ready_bitmap == 0 {
-            s.in_idle_wfi = true;
-            arch::irq_enable();
-            arch::wfi();
-            let _ = arch::irq_save_disable();
-            s.in_idle_wfi = false;
-        }
         let cur = s.current;
         let next = s.pick_next();
         if next == cur {

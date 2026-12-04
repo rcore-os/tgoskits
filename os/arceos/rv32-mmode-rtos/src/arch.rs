@@ -137,12 +137,14 @@ pub unsafe extern "C" fn __rv32_switch_context(old: *mut TaskContext, new: *cons
 }
 
 /// Disables global M-mode interrupts (`mstatus.MIE`) and returns previous `mstatus`.
+///
+/// Intentionally omits `nomem` so the compiler treats IRQ masking as a memory barrier.
 #[inline(always)]
 pub fn irq_save_disable() -> u32 {
     let prev: u32;
     // SAFETY: Reading and clearing `mstatus.MIE` (bit 3) is valid in M-mode.
     unsafe {
-        asm!("csrrci {0}, mstatus, 0x8", out(reg) prev, options(nomem, nostack));
+        asm!("csrrci {0}, mstatus, 0x8", out(reg) prev, options(nostack));
     }
     prev
 }
@@ -156,11 +158,13 @@ pub fn irq_restore(prev_mstatus: u32) {
 }
 
 /// Enables global M-mode interrupts (`mstatus.MIE = 1`).
+///
+/// Intentionally omits `nomem` so ISR-visible state changes are not hoisted across it.
 #[inline(always)]
 pub fn irq_enable() {
     // SAFETY: Setting `mstatus.MIE` (bit 3) is valid in M-mode.
     unsafe {
-        asm!("csrsi mstatus, 0x8", options(nomem, nostack));
+        asm!("csrsi mstatus, 0x8", options(nostack));
     }
 }
 
@@ -227,10 +231,12 @@ pub fn read_mie() -> u32 {
 }
 
 /// Executes `wfi` to sleep until the next machine interrupt.
+///
+/// Intentionally omits `nomem` so state updated by the waking ISR is reloaded.
 #[inline(always)]
 pub fn wfi() {
     // SAFETY: `wfi` is valid in M-mode.
     unsafe {
-        asm!("wfi", options(nomem, nostack));
+        asm!("wfi", options(nostack));
     }
 }
