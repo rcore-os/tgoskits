@@ -1203,6 +1203,103 @@ fn power_cut_before_commit_after_small_legacy_truncate_keeps_the_tail() {
     );
 }
 
+#[test]
+fn commit_after_small_extent_truncate_holds_the_zeroed_tail() {
+    assert_commit_after_small_truncate_holds_the_zeroed_tail(SmallFileMapping::Extent);
+}
+
+#[test]
+fn commit_after_small_legacy_truncate_holds_the_zeroed_tail() {
+    assert_commit_after_small_truncate_holds_the_zeroed_tail(SmallFileMapping::Legacy);
+}
+
+/// Shrinks a small file to 100 bytes, commits the running transaction without
+/// a filesystem sync, loses power, remounts, and checks the EOF block.
+///
+/// The running transaction holds the removal of the shrink's orphan record.
+/// Any commit can make it durable: one that runs out of credits for the next
+/// handle, or the commit that publishes the next shrink. None of them writes
+/// back cached data first, so the zeroed tail must already be on the device:
+/// without the orphan record, nothing zeroes it after the power loss, and a
+/// write past the end would show the old bytes in the gap.
+fn assert_commit_after_small_truncate_holds_the_zeroed_tail(mapping: SmallFileMapping) {
+    const NEW_SIZE: usize = 100;
+    const LATER_WRITE: u64 = 1000;
+    let (mut journal, mut filesystem, _power_cut, inode_number, first_block) =
+        build_small_file_fixture(mapping);
+    let mut original = vec![0u8; BLOCK_SIZE];
+    read_inode_data_into(
+        &mut journal,
+        &mut filesystem,
+        inode_number,
+        0,
+        &mut original,
+    )
+    .expect("first block read failed");
+
+    truncate_inode(&mut journal, &mut filesystem, inode_number, NEW_SIZE as u64)
+        .expect("the shrink itself must succeed");
+    journal
+        .commit()
+        .expect("the commit after the shrink failed");
+
+    // Power is lost: the cached blocks never reach the device.
+    drop(filesystem);
+    let device = journal.into_inner();
+    let mut remount_device = Jbd2Dev::initial_jbd2dev(0, device, false);
+    let mut remounted =
+        Ext4FileSystem::mount(&mut remount_device).expect("mount after the power loss failed");
+    assert_eq!(
+        remounted
+            .get_inode_by_num(&mut remount_device, inode_number)
+            .expect("inode read after remount failed")
+            .size(),
+        NEW_SIZE as u64,
+        "the committed shrink must keep its new size"
+    );
+    assert_eq!(
+        remounted.superblock.s_last_orphan, 0,
+        "the committed shrink must leave no orphan"
+    );
+    let mut data = vec![0u8; BLOCK_SIZE];
+    remount_device
+        .read_blocks(&mut data, first_block, 1)
+        .expect("first block read after remount failed");
+    assert_eq!(
+        data[..NEW_SIZE],
+        original[..NEW_SIZE],
+        "the bytes inside the new size must be kept"
+    );
+    assert_eq!(
+        data[NEW_SIZE..].iter().position(|byte| *byte != 0),
+        None,
+        "the EOF block past the committed size must be zero on the device"
+    );
+
+    rsext4::write_inode_data(
+        &mut remount_device,
+        &mut remounted,
+        inode_number,
+        LATER_WRITE,
+        &[0xee; 4],
+    )
+    .expect("write past the end failed");
+    let mut gap = vec![0u8; LATER_WRITE as usize - NEW_SIZE];
+    read_inode_data_into(
+        &mut remount_device,
+        &mut remounted,
+        inode_number,
+        NEW_SIZE as u64,
+        &mut gap,
+    )
+    .expect("gap read failed");
+    assert_eq!(
+        gap.iter().position(|byte| *byte != 0),
+        None,
+        "a write past the end must not show the truncated bytes"
+    );
+}
+
 /// How the two blocks of a small test file are mapped.
 #[derive(Clone, Copy, Debug)]
 enum SmallFileMapping {
