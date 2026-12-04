@@ -28,10 +28,33 @@ use ax_std::os::arceos::{
     },
 };
 
+const PROGRESS_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn wait_until(mut ready: impl FnMut() -> bool, mut backoff: impl FnMut(), failure: &str) {
+    let start = Instant::now();
+    while !ready() {
+        assert!(start.elapsed() < PROGRESS_TIMEOUT, "{failure}");
+        backoff();
+    }
+}
+
+fn pause_to_allow_scheduling() {
+    thread::sleep(Duration::from_millis(1));
+}
+
+fn tick_restarted_by_owner() -> bool {
+    // Keep the diagnostic's IRQ-save guard nested in a raw IRQ-off scope.
+    // Its exit must not service scheduler work on behalf of the remote IPI.
+    ax_cpu::interrupt::disable_irqs();
+    let restarted = !active_scheduler_tick_stopped();
+    ax_cpu::interrupt::enable_irqs();
+    restarted
+}
+
 pub fn run() -> crate::TestResult {
     static TIMER_FIRED: AtomicBool = AtomicBool::new(false);
     static FIFO_READY: AtomicBool = AtomicBool::new(false);
-    static CHECK_RESTART: AtomicBool = AtomicBool::new(false);
+    static FAIR_ENQUEUED: AtomicBool = AtomicBool::new(false);
 
     let cpu_count = ax_std::os::arceos::task::sched::cpu_topology_len().unwrap();
     assert!(
@@ -50,12 +73,12 @@ pub fn run() -> crate::TestResult {
         .affinity(target.clone())
         .extension(extension())
         .spawn(|| {
-            // Let the secondary's Fair bootstrap task finish retiring even
-            // when this higher-priority thread reached the CPU first.
-            thread::sleep(Duration::from_millis(20));
-            assert!(
-                active_scheduler_tick_stopped(),
-                "a FIFO with a lifecycle-only extension must stop its periodic tick"
+            // Let the secondary bootstrap retire if it is still runnable.
+            // The local stopped state confirms no Fair task remains in this rq.
+            wait_until(
+                active_scheduler_tick_stopped,
+                pause_to_allow_scheduling,
+                "a FIFO with a lifecycle-only extension must stop its periodic tick",
             );
             // SAFETY: this hard callback only publishes one atomic flag.
             let callback = unsafe {
@@ -69,33 +92,25 @@ pub fn run() -> crate::TestResult {
                 callback,
             )
             .unwrap();
-            let start = Instant::now();
-            while !TIMER_FIRED.load(Ordering::Acquire) {
-                assert!(
-                    start.elapsed() < Duration::from_secs(2),
-                    "one-shot IRQ was lost"
-                );
-                spin_loop();
-            }
+            wait_until(
+                || TIMER_FIRED.load(Ordering::Acquire),
+                spin_loop,
+                "one-shot IRQ was lost",
+            );
             assert!(active_scheduler_tick_stopped());
             FIFO_READY.store(true, Ordering::Release);
-            while !CHECK_RESTART.load(Ordering::Acquire) {
-                spin_loop();
-            }
-            assert!(
-                !active_scheduler_tick_stopped(),
-                "remote Fair enqueue must restart the tick without preempting FIFO"
+            wait_until(
+                || FAIR_ENQUEUED.load(Ordering::Acquire) && tick_restarted_by_owner(),
+                spin_loop,
+                "remote Fair enqueue must restart the tick without preempting FIFO",
             );
         })
         .unwrap();
-    let start = Instant::now();
-    while !FIFO_READY.load(Ordering::Acquire) {
-        assert!(
-            start.elapsed() < Duration::from_secs(2),
-            "FIFO probe did not start"
-        );
-        thread::sleep(Duration::from_millis(1));
-    }
+    wait_until(
+        || FIFO_READY.load(Ordering::Acquire),
+        pause_to_allow_scheduling,
+        "FIFO probe did not start",
+    );
 
     // Fair cannot preempt the FIFO worker. It must still cause an owner kick
     // that reprograms the tick while FIFO keeps running without yielding.
@@ -103,8 +118,7 @@ pub fn run() -> crate::TestResult {
         .affinity(target.clone())
         .spawn(|| assert!(!active_scheduler_tick_stopped()))
         .unwrap();
-    thread::sleep(Duration::from_millis(40));
-    CHECK_RESTART.store(true, Ordering::Release);
+    FAIR_ENQUEUED.store(true, Ordering::Release);
     assert_eq!(fifo.join().unwrap(), 0);
     assert_eq!(fair.join().unwrap(), 0);
     check_tick_services(target);
