@@ -605,27 +605,62 @@ fn narrow_dma_capability(dma: &DeviceDma, hba_mask: u64) -> DeviceDma {
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec;
+    use alloc::{
+        alloc::{alloc_zeroed, dealloc},
+        vec,
+    };
+    use core::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
 
-    struct UnusedDmaOp;
+    const PORT_COMMAND: usize = 0x118 / 4;
+    const PORT_INTERRUPT_ENABLE: usize = 0x114 / 4;
+    const PORT_SIGNATURE: usize = 0x124 / 4;
+    const PORT_SATA_STATUS: usize = 0x128 / 4;
+    const COMMAND_START: u32 = 1;
+    const FIS_RECEIVE_ENABLE: u32 = 1 << 4;
+    const FIS_RECEIVE_RUNNING: u32 = 1 << 14;
+    const COMMAND_RUNNING: u32 = 1 << 15;
 
-    impl dma_api::DmaOp for UnusedDmaOp {
+    #[derive(Default)]
+    struct TestDmaOp {
+        allocations: AtomicUsize,
+        releases: AtomicUsize,
+    }
+
+    impl dma_api::DmaOp for TestDmaOp {
         fn page_size(&self) -> usize {
             4096
         }
 
         unsafe fn alloc_contiguous(
             &self,
-            _constraints: dma_api::DmaConstraints,
-            _layout: core::alloc::Layout,
+            constraints: dma_api::DmaConstraints,
+            layout: core::alloc::Layout,
         ) -> Option<dma_api::DmaAllocHandle> {
-            panic!("idempotent OnlineSmp must not allocate DMA")
+            assert_eq!(constraints.addr_mask, u64::MAX);
+            assert!(layout.align() >= constraints.align);
+            // SAFETY: The nonzero DMA layout is allocated with its requested
+            // alignment and retained until the paired deallocation below.
+            let ptr = core::ptr::NonNull::new(unsafe { alloc_zeroed(layout) })?;
+            self.allocations.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: The register fixture has no hardware DMA actor. Its
+            // direct-domain address denotes this same live CPU allocation.
+            Some(unsafe {
+                dma_api::DmaAllocHandle::new(
+                    ptr,
+                    ptr,
+                    (ptr.as_ptr() as usize as u64).into(),
+                    layout,
+                )
+            })
         }
 
-        unsafe fn dealloc_contiguous(&self, _handle: dma_api::DmaAllocHandle) {
-            panic!("idempotent OnlineSmp must not release DMA")
+        unsafe fn dealloc_contiguous(&self, handle: dma_api::DmaAllocHandle) {
+            // SAFETY: DMA ownership returns through the production queue's
+            // stop/drop path; the handle retains the original pointer/layout.
+            unsafe { dealloc(handle.allocation_ptr().as_ptr(), handle.layout()) };
+            self.releases.fetch_add(1, Ordering::Relaxed);
         }
 
         unsafe fn alloc_coherent(
@@ -633,14 +668,14 @@ mod tests {
             _constraints: dma_api::DmaConstraints,
             _layout: core::alloc::Layout,
         ) -> Option<dma_api::DmaAllocHandle> {
-            panic!("idempotent OnlineSmp must not allocate coherent DMA")
+            panic!("the coherent test device uses contiguous allocations")
         }
 
         unsafe fn dealloc_coherent(
             &self,
             _handle: dma_api::DmaAllocHandle,
         ) -> Result<(), dma_api::DmaError> {
-            panic!("idempotent OnlineSmp must not release coherent DMA")
+            panic!("the coherent test device uses contiguous deallocations")
         }
 
         unsafe fn map_streaming(
@@ -650,35 +685,31 @@ mod tests {
             _size: core::num::NonZeroUsize,
             _direction: dma_api::DmaDirection,
         ) -> Result<dma_api::DmaMapHandle, dma_api::DmaError> {
-            panic!("idempotent OnlineSmp must not map DMA")
+            panic!("the initialization queue owns its DMA allocations")
         }
 
         unsafe fn unmap_streaming(&self, _handle: dma_api::DmaMapHandle) {
-            panic!("idempotent OnlineSmp must not unmap DMA")
+            panic!("the initialization queue owns its DMA allocations")
         }
     }
 
-    fn test_dma() -> DeviceDma {
-        static OP: UnusedDmaOp = UnusedDmaOp;
-        DeviceDma::new(
+    fn test_dma(op: &Arc<TestDmaOp>) -> DeviceDma {
+        DeviceDma::new_shared(
             dma_api::DmaDeviceInfo::new(
                 dma_api::DmaDomainId::Direct,
                 dma_api::DmaCoherency::Coherent,
                 dma_api::DmaConstraints::new(u64::MAX),
             ),
-            &OP,
+            op.clone(),
         )
+        .unwrap()
     }
 
-    #[test]
-    fn ready_online_smp_repeats_info_without_reissuing_resources() {
-        let mut words = vec![0_u32; 0x180 / core::mem::size_of::<u32>()];
-        let hba = HbaRegisters::from_words(&mut words);
-        let port = hba.port(0).unwrap();
-        let mut controller = AhciPortController::new(
+    fn test_controller(port: PortRegisters, dma: &Arc<TestDmaOp>) -> AhciPortController {
+        AhciPortController::new(
             String::from("ahci-test"),
             port,
-            test_dma(),
+            test_dma(dma),
             Arc::new(AtomicU32::new(0)),
             PortCapabilities {
                 command_slots: 1,
@@ -686,7 +717,179 @@ mod tests {
                 spin_up: false,
             },
             NcqPolicy::Disabled,
+        )
+    }
+
+    fn assert_register_pending(mut update: ControllerUpdate) {
+        assert!(matches!(
+            update.controller_state(),
+            ControllerState::RegisterPending { .. }
+        ));
+        assert!(update.take_queues().is_empty());
+        assert!(update.take_irq_endpoints().is_empty());
+    }
+
+    #[test]
+    fn unpublished_initialization_quiesce_waits_for_engines_before_dma_release() {
+        // Exercise the unsupported-signature failure first, then cancellation
+        // before each earlier initialization phase has published a queue.
+        for initialization_steps in (0..=3).rev() {
+            let mut words = vec![0_u32; 0x180 / core::mem::size_of::<u32>()];
+            let hba = HbaRegisters::from_words(&mut words);
+            let port = hba.port(0).unwrap();
+            let dma = Arc::new(TestDmaOp::default());
+            let mut controller = test_controller(port.clone(), &dma);
+            if initialization_steps != 0 {
+                assert_register_pending(
+                    controller
+                        .advance(ControllerEvent::Start { target_queues: 1 })
+                        .unwrap(),
+                );
+                for _ in 1..initialization_steps {
+                    assert_register_pending(
+                        controller.advance(ControllerEvent::RegisterRetry).unwrap(),
+                    );
+                }
+            }
+            if initialization_steps == 3 {
+                words[PORT_SATA_STATUS] = 0x103;
+                words[PORT_SIGNATURE] = 0xeb14_0101;
+                assert!(matches!(
+                    controller.advance(ControllerEvent::RegisterRetry),
+                    Err(BlkError::NotSupported)
+                ));
+                assert!(dma.allocations.load(Ordering::Relaxed) != 0);
+            }
+
+            // Firmware or initialization may have enabled both engines. CR
+            // and FR remain hardware-owned until explicitly cleared below.
+            words[PORT_COMMAND] |=
+                COMMAND_START | FIS_RECEIVE_ENABLE | COMMAND_RUNNING | FIS_RECEIVE_RUNNING;
+            words[PORT_INTERRUPT_ENABLE] = u32::MAX;
+            let allocations = dma.allocations.load(Ordering::Relaxed);
+            assert_register_pending(controller.advance(ControllerEvent::QuiesceIrqs).unwrap());
+            assert_eq!(words[PORT_INTERRUPT_ENABLE], 0);
+            assert_eq!(
+                words[PORT_COMMAND] & COMMAND_START,
+                0,
+                "cancellation must stop command issuance"
+            );
+            assert_ne!(words[PORT_COMMAND] & FIS_RECEIVE_ENABLE, 0);
+            assert_register_pending(controller.advance(ControllerEvent::RegisterRetry).unwrap());
+            assert_ne!(
+                words[PORT_COMMAND] & FIS_RECEIVE_ENABLE,
+                0,
+                "FRE must stay enabled while CR is set"
+            );
+            assert_eq!(dma.releases.load(Ordering::Relaxed), 0);
+
+            words[PORT_COMMAND] &= !COMMAND_RUNNING;
+            assert_register_pending(controller.advance(ControllerEvent::RegisterRetry).unwrap());
+            assert_eq!(words[PORT_COMMAND] & FIS_RECEIVE_ENABLE, 0);
+            assert_register_pending(controller.advance(ControllerEvent::QuiesceIrqs).unwrap());
+            assert_register_pending(controller.advance(ControllerEvent::Shutdown).unwrap());
+            assert_register_pending(controller.advance(ControllerEvent::RegisterRetry).unwrap());
+            assert_eq!(
+                dma.releases.load(Ordering::Relaxed),
+                0,
+                "FR still owns received-FIS DMA"
+            );
+            assert_eq!(
+                dma.allocations.load(Ordering::Relaxed),
+                allocations,
+                "cancellation must not issue IDENTIFY"
+            );
+            assert_eq!(port.command_issue(), 0);
+
+            words[PORT_COMMAND] &= !FIS_RECEIVE_RUNNING;
+            assert_eq!(
+                controller
+                    .advance(ControllerEvent::RegisterRetry)
+                    .unwrap()
+                    .controller_state(),
+                ControllerState::Shutdown
+            );
+            for event in [ControllerEvent::QuiesceIrqs, ControllerEvent::Shutdown] {
+                assert_eq!(
+                    controller.advance(event).unwrap().controller_state(),
+                    ControllerState::Shutdown
+                );
+            }
+            drop(controller);
+            assert_eq!(dma.releases.load(Ordering::Relaxed), allocations);
+        }
+    }
+
+    #[test]
+    fn published_identify_queue_quiesces_before_engine_shutdown() {
+        let mut words = vec![0_u32; 0x180 / core::mem::size_of::<u32>()];
+        let hba = HbaRegisters::from_words(&mut words);
+        let port = hba.port(0).unwrap();
+        let dma = Arc::new(TestDmaOp::default());
+        let mut controller = test_controller(port, &dma);
+        assert_register_pending(
+            controller
+                .advance(ControllerEvent::Start { target_queues: 1 })
+                .unwrap(),
         );
+        assert_register_pending(controller.advance(ControllerEvent::RegisterRetry).unwrap());
+        assert_register_pending(controller.advance(ControllerEvent::RegisterRetry).unwrap());
+        words[PORT_SATA_STATUS] = 0x103;
+        words[PORT_SIGNATURE] = 0x0000_0101;
+        words[PORT_COMMAND] |= COMMAND_RUNNING | FIS_RECEIVE_RUNNING;
+        let mut update = controller.advance(ControllerEvent::RegisterRetry).unwrap();
+        assert_eq!(update.controller_state(), ControllerState::WaitingForIrq);
+        let mut queues = update.take_queues();
+        assert_eq!(queues.len(), 1);
+        let allocations = dma.allocations.load(Ordering::Relaxed);
+        words[PORT_INTERRUPT_ENABLE] = u32::MAX;
+
+        assert_eq!(
+            controller
+                .advance(ControllerEvent::QuiesceIrqs)
+                .unwrap()
+                .controller_state(),
+            ControllerState::WaitingForIrq
+        );
+        assert_eq!(words[PORT_INTERRUPT_ENABLE], 0);
+        assert_eq!(
+            words[PORT_COMMAND] & (COMMAND_START | FIS_RECEIVE_ENABLE),
+            COMMAND_START | FIS_RECEIVE_ENABLE
+        );
+        assert_eq!(dma.releases.load(Ordering::Relaxed), 0);
+
+        assert_register_pending(controller.advance(ControllerEvent::Shutdown).unwrap());
+        words[PORT_COMMAND] &= !COMMAND_RUNNING;
+        assert_register_pending(controller.advance(ControllerEvent::RegisterRetry).unwrap());
+        words[PORT_COMMAND] &= !FIS_RECEIVE_RUNNING;
+        assert_eq!(
+            controller
+                .advance(ControllerEvent::RegisterRetry)
+                .unwrap()
+                .controller_state(),
+            ControllerState::Shutdown
+        );
+        struct NoRequests;
+        impl rdif_block::CompletionSink for NoRequests {
+            fn complete(&mut self, _request: rdif_block::CompletedRequest) {
+                panic!("IDENTIFY is not a runtime request");
+            }
+        }
+        for queue in &mut queues {
+            queue.shutdown(&mut NoRequests).unwrap();
+        }
+        drop(queues);
+        drop(controller);
+        assert_eq!(dma.releases.load(Ordering::Relaxed), allocations);
+    }
+
+    #[test]
+    fn ready_online_smp_repeats_info_without_reissuing_resources() {
+        let mut words = vec![0_u32; 0x180 / core::mem::size_of::<u32>()];
+        let hba = HbaRegisters::from_words(&mut words);
+        let port = hba.port(0).unwrap();
+        let dma = Arc::new(TestDmaOp::default());
+        let mut controller = test_controller(port, &dma);
         controller.state = PortLifecycle::Ready;
         let expected_info = controller.device_info();
 
@@ -700,5 +903,7 @@ mod tests {
             assert!(update.take_irq_endpoints().is_empty());
             assert_eq!(update.take_device_info(), Some(expected_info));
         }
+        assert_eq!(dma.allocations.load(Ordering::Relaxed), 0);
+        assert_eq!(dma.releases.load(Ordering::Relaxed), 0);
     }
 }
