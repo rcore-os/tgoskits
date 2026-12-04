@@ -20,7 +20,7 @@ ISO 可用于事先安装发行版、准备系统盘；Starry 的本入口读取
 
 `build-x86_64-unknown-none.toml` 开启 UEFI、NVMe、VirtIO 网络、图形和输入。显式传入 `--rootfs-write-policy discard`，避免交互测试更改保留到原始系统盘。
 
-当前 VirtIO 驱动尚未实现硬件光标队列。此软件图形配置通过 `systemd.setenv=MUTTER_DEBUG_DISABLE_HW_CURSORS=1` 选择 Mutter 46.2 已有的软件光标路径，使图像提交不依赖硬件光标操作；内核仍保留不支持该操作时的错误返回。该变量需要在 greeter 和用户 GNOME Shell 启动前传入，运行时应核对实际环境。它是 Mutter 的版本相关选项，更换发行版或 Mutter 版本后需要重新验证，源码依据为 [Mutter 46.2](https://github.com/GNOME/mutter/blob/46.2/src/backends/native/meta-cursor-renderer-native.c#L1160)。
+当前 VirtIO 驱动尚未实现硬件光标队列。此软件图形配置通过 `systemd.setenv=MUTTER_DEBUG_DISABLE_HW_CURSORS=1` 选择 Mutter 46.2 已有的软件光标路径，使图像提交不依赖硬件光标操作；内核仍保留不支持该操作时的错误返回。该变量需要在 greeter 和用户 GNOME Shell 启动前传入，运行时应核对实际环境。它是 Mutter 的版本相关选项，更换发行版或 Mutter 版本后需要重新验证，源码依据为 [Mutter 46.2](https://github.com/GNOME/mutter/blob/46.2/src/backends/native/meta-cursor-renderer-native.c#L1266)。
 
 ### 2.1 启动命令
 
@@ -45,16 +45,20 @@ cargo xtask starry qemu --arch x86_64 \
 
 ## 3. 已发现的未解决问题
 
-以下记录区分历史成功、已确认缺陷与未完成的验收。最终提交的源码身份、ELF 哈希和实际验收结果应同时列在拉取请求正文，避免把旧提交的视频当作新提交的证明。
+本节记录当前验收范围和仍需后续处理的问题。运行验收源码为 `9672bef787b9d8a60b8b80d0b619ae02870ed62b`，内核 ELF 的 SHA-256 为 `a0d2675c81c075198e46d30b553ecc8e0e3722b2c787e320363121a95cf76692`；最终文档更新不改变该内核和运行配置。
 
 ### 3.1 稳定性和播放
 
-历史集成提交 `2b335c8919dca8ac506634db9f03edca52334fe2` 曾进入 Wayland 桌面、终端输出 `OK` 并运行官方 Firefox 播放 Bilibili。后续 `214f3544b8490d758de0bc3f637a3f1ebc64dbc8` 复测到达登录页，但提交密码后未达到桌面判定；GDM 登录稳定性仍需跟踪，原有部分 SettingsDaemon 启动超时也未全部解决。
+当前配置已实际通过正常 GDM 登录进入 GNOME Wayland 桌面，在图形终端执行 `echo OK`，以及正常锁屏、显示关闭、输入唤醒、密码解锁后再次执行 `echo OK`。greeter 和用户 `gnome-shell` 的软件光标选项都已核对为 `1`。这些结果覆盖一次完整桌面和解锁流程；历史登录等待和部分 SettingsDaemon 超时尚未全部归因，不能据此承诺长时间、多次重启的稳定性。
 
-此前播放观测在约 61.6 秒浏览器单调时间内，媒体时间推进约 59.3 秒，报告的 `totalVideoFrames` 增量为 1777、丢弃帧增量为 1039。同期存在宿主构建，且旧记录没有完整覆盖计数器生命周期，不能据此给出可靠的渲染帧率或性能改善结论。默认配置使用软件图形和软件光标路径；VirtIO 硬件光标仍未实现，声音尚未验收，本配置也没有加入音频设备。
+Mozilla 原始 Firefox 161.0 的原生 Wayland 窗口已实际访问 Bilibili 并播放视频。一次 360×640、静音观测中，浏览器单调时间推进 30.070 秒、媒体时间推进约 30.159 秒，收到 633 次视频帧回调；`totalVideoFrames` 增量为 903，`droppedVideoFrames` 增量为 27，约占 2.99%。这些浏览器计数不等于物理显示帧率，也不能代表高分辨率、全屏或长时间播放。此次原装 portable Firefox 验收不覆盖 Snap 启动入口。
+
+VirtIO 硬件光标尚未实现，当前使用 Mutter 46.2 的软件光标。声音尚未验收，本配置也没有加入音频设备；图形硬件加速同样未得到本次验收证明。
 
 ### 3.2 兼容性和持续集成
 
-Linux 进程初始化及退出、凭据和部分可选系统接口仍有未完成的兼容性范围；本集成不承诺完整 Linux ABI。`keyctl`、部分 `prctl` 选项、可选系统服务和部分 BPF/cgroup 操作仍可能产生告警，需要按实际调用和返回结果继续归因。I/O 优先级修复提供请求状态语义，块层调度优先级尚未由该修复实现。
+`TaskStat::from_thread` 尚未填写 `/proc/<pid>/stat` 的第 22 项 `starttime`，当前返回零，已观察到依赖正值的用户态程序报警。后续需要在任务创建时保存不可变的出生时刻，再按 Linux `USER_HZ` 转换；读取时取当前时间或强制最小值不能修复该语义。
 
-公开 PR #3158 的既有 LoongArch `epoll-bpf-ringbuf-wake` 用例出现内核异常，根因尚未确认。x86 桌面成功不能替代该平台的失败门禁。`readlinkat` 的大缓冲区参数从 Linux `int` 到当前 `usize` 的截断差异、内存文件系统后续操作的时间更新以及 `STATX_BTIME` 也不属于已完成的出生时间修复。
+本集成不承诺完整 Linux ABI。可选系统服务和接口仍有告警：`systemd-sysctl`、`gpu-manager`、`avahi-daemon`、`kerneloops`、部分用户服务激活，以及 ACL、FUSE/portal 和 Tracker extraction 所需的功能仍需逐项验证。I/O 优先级修复提供请求状态和继承语义，块层调度尚未消费该状态。固定工具链下已有的部分依赖未来不兼容警告也未全部清除。
+
+公开 PR #3158 的既有 LoongArch `epoll-bpf-ringbuf-wake` 用例出现内核异常，根因尚未确认，后续专项诊断已停止；本次 x86 桌面成功不能替代该平台门禁。最终整合 PR 的持续集成应按最终提交单独核对。`readlinkat` 的大缓冲区参数从 Linux `int` 到当前 `usize` 的差异、内存文件系统后续操作的时间更新以及 `STATX_BTIME` 也不属于已完成的出生时间修复。

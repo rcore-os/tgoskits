@@ -52,6 +52,10 @@ loginctl show-session "$gui_session" \
 
 服务状态、进程、日志、挂载和会话环境从串口检查；图形窗口用于确认实际应用画面。仅看到 compositor、存在 socket 或 `loginctl activate` 成功，都不能代替目标窗口已正常显示的证据。
 
+Mutter 46.2 的 native/simple 后端在 cursor plane 操作失败且 assignment 没有 `ALLOW_FAIL` 时，可能提前结束本次 update，使同批 primary page flip 尚未派发；应结合 [cursor 反馈](https://github.com/GNOME/mutter/blob/46.2/src/backends/native/meta-kms-cursor-manager.c#L225)和 [simple 提交顺序](https://github.com/GNOME/mutter/blob/46.2/src/backends/native/meta-kms-impl-device-simple.c#L1428)判断，不能仅凭主画面驱动未变排除用户态提交失败。当前 VirtIO-GPU 的 cursorq 未实现；无 cursor plane 且无 cursor set 回调时，legacy BO 请求返回 `ENXIO` 与 [Linux 7.1 common 分支](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/drivers/gpu/drm/drm_plane.c#L1320)一致，`handle=0` 也不会绕过该检查，不应将错误改成假成功。
+
+Ubuntu 软件光标 profile 可显式传入 `systemd.setenv=MUTTER_DEBUG_DISABLE_HW_CURSORS=1`，使用 [Mutter 46.2 官方软件光标选择分支](https://github.com/GNOME/mutter/blob/46.2/src/backends/native/meta-cursor-renderer-native.c#L1266)。它只对新启动的 Mutter 生效，需分别核对新 greeter 和用户 `gnome-shell` 进程中该变量实际为 `1`，不能仅看内核 cmdline、启动器或终端环境。该调试变量与版本相关，升级后重验；软件光标选择不代表硬件光标已实现。保留正常锁屏、待机及唤醒解锁流程，以真实窗口、光标和新画面验收。
+
 ## 3. 应用入口与验收
 
 发行版启动器、实际程序和窗口内容分别提供不同证据。先确认执行了哪个程序，再判断应用行为。
