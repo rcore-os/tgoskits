@@ -63,12 +63,19 @@ ensure_host_packages() {
 
 ensure_host_packages
 
-"${GCC_PREFIX}-gcc" -o "$app_dir/glibc-dynamic-smoke" "$app_dir/glibc-dynamic-smoke.c"
-"${GCC_PREFIX}-gcc" -o "$app_dir/proc-self-exe-test" "$app_dir/proc-self-exe-test.c"
-"${GCC_PREFIX}-gcc" -o "$app_dir/pthread-test" "$app_dir/pthread-test.c" -lpthread
-"${GCC_PREFIX}-gcc" -o "$app_dir/regex-test" "$app_dir/regex-test.c"
+build_dir="$(mktemp -d)"
+trap 'rm -rf "$build_dir"' EXIT
 
-INTERP=$(readelf -l "$app_dir/glibc-dynamic-smoke" | sed -n 's/.*Requesting program interpreter: \(.*\)]/\1/p')
+"${GCC_PREFIX}-gcc" -fPIC -shared -o "$build_dir/libglibc-dynplug.so" "$app_dir/libdynplug.c"
+"${GCC_PREFIX}-gcc" -o "$build_dir/glibc-dynamic-smoke" "$app_dir/glibc-dynamic-smoke.c"
+"${GCC_PREFIX}-gcc" -o "$build_dir/proc-self-exe-test" "$app_dir/proc-self-exe-test.c"
+"${GCC_PREFIX}-gcc" -o "$build_dir/pthread-test" "$app_dir/pthread-test.c" -lpthread
+"${GCC_PREFIX}-gcc" -o "$build_dir/regex-test" "$app_dir/regex-test.c"
+"${GCC_PREFIX}-gcc" -o "$build_dir/dlopen-tls-test" "$app_dir/dlopen-tls-test.c" -lpthread -ldl
+"${GCC_PREFIX}-gcc" -o "$build_dir/signal-test" "$app_dir/signal-test.c" -lpthread
+"${GCC_PREFIX}-gcc" -o "$build_dir/locale-test" "$app_dir/locale-test.c"
+
+INTERP=$(readelf -l "$build_dir/glibc-dynamic-smoke" | sed -n 's/.*Requesting program interpreter: \(.*\)]/\1/p')
 echo "INTERP path: $INTERP"
 [[ -n "$INTERP" ]] || { echo "ERROR: no PT_INTERP found" >&2; exit 1; }
 
@@ -83,10 +90,14 @@ fi
 [[ -f "$LD_LINUX" ]] || { echo "ERROR: ld-linux not found" >&2; exit 1; }
 [[ -f "$LIBC" ]] || { echo "ERROR: libc.so.6 not found at $LIBC" >&2; exit 1; }
 
-install -Dm0755 "$app_dir/glibc-dynamic-smoke" "$overlay_dir/usr/bin/glibc-dynamic-smoke"
-install -Dm0755 "$app_dir/proc-self-exe-test" "$overlay_dir/usr/bin/proc-self-exe-test"
-install -Dm0755 "$app_dir/pthread-test" "$overlay_dir/usr/bin/pthread-test"
-install -Dm0755 "$app_dir/regex-test" "$overlay_dir/usr/bin/regex-test"
+install -Dm0755 "$build_dir/libglibc-dynplug.so" "$overlay_dir/usr/lib/libglibc-dynplug.so"
+install -Dm0755 "$build_dir/glibc-dynamic-smoke" "$overlay_dir/usr/bin/glibc-dynamic-smoke"
+install -Dm0755 "$build_dir/proc-self-exe-test" "$overlay_dir/usr/bin/proc-self-exe-test"
+install -Dm0755 "$build_dir/pthread-test" "$overlay_dir/usr/bin/pthread-test"
+install -Dm0755 "$build_dir/regex-test" "$overlay_dir/usr/bin/regex-test"
+install -Dm0755 "$build_dir/dlopen-tls-test" "$overlay_dir/usr/bin/dlopen-tls-test"
+install -Dm0755 "$build_dir/signal-test" "$overlay_dir/usr/bin/signal-test"
+install -Dm0755 "$build_dir/locale-test" "$overlay_dir/usr/bin/locale-test"
 install -Dm0755 "$app_dir/glibc-dynamic-smoke.sh" "$overlay_dir/usr/bin/glibc-dynamic-smoke.sh"
 install -Dm0755 "$LD_LINUX" "$overlay_dir/$INTERP"
 install -Dm0755 "$LIBC" "$overlay_dir/lib/libc.so.6"
