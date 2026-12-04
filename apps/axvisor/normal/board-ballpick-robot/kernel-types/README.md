@@ -99,7 +99,7 @@ cargo xtask board ls --server <服务地址> --port <端口>
 # openEuler Embedded 功能和 cyclictest 共用启动配置
 cargo xtask axvisor board \
   --config apps/axvisor/normal/board-ballpick-robot/kernel-types/openeuler-embedded/functional/build-aarch64-unknown-none-softfloat.toml \
-  --board-config apps/axvisor/normal/board-ballpick-robot/kernel-types/configs/openeuler-embedded-uboot-shell.toml \
+  --board-config apps/axvisor/normal/board-ballpick-robot/kernel-types/openeuler-embedded/configs/openeuler-embedded-uboot-shell.toml \
   --board-type <板卡类型> --server <服务地址> --port <端口>
 
 # StarryOS 功能
@@ -546,6 +546,8 @@ cyclictest 以 10 µs 的计划唤醒间隔采样，记录线程实际恢复运�
 
 自动执行使用与手动步骤相同的子测例配置，由运行器代替人工输入并判定结果。
 
+openEuler Embedded 功能和 cyclictest 由测试人员在需要时启动。用例目录的 `ci.toml` 声明运行方式为 `manual`，GitHub CI 无需调度这两项板测。
+
 ### 执行子测例
 
 在构建机 TGOSKits 仓库根目录执行需要的子测例，每个外层 Cargo 命令都必须返回0：
@@ -596,4 +598,4 @@ Linux、StarryOS 的自动结果位于对应客户机的 `/var/tmp/kernel-types/
 - `build-aarch64-unknown-none-softfloat.toml`：构建 AxVisor，注册该客户机。
 - `board-ballpick-robot.toml`：启动参数、客户机命令及结果判定。
 
-openEuler Embedded 两个用例共用 [客户机配置](configs/openeuler-embedded.toml) 和 [交互启动配置](configs/openeuler-embedded-uboot-shell.toml)。这里的 Cargo 命令负责构建 AxVisor 并运行选定客户机。
+openEuler Embedded 两个用例共用 [客户机配置](openeuler-embedded/configs/openeuler-embedded.toml) 和 [交互启动配置](openeuler-embedded/configs/openeuler-embedded-uboot-shell.toml)。这里的 Cargo 命令负责构建 AxVisor 并运行选定客户机。
