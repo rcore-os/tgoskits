@@ -390,6 +390,191 @@ impl FutexWaitCleanup {
     }
 }
 
+enum WaitParkStart<P> {
+    Notified,
+    Prepared(P),
+}
+
+trait WaitQueueDomain {
+    type Task: Clone;
+    type QueueGuard<'a>
+    where
+        Self: 'a;
+    type Pub;
+    type Park;
+
+    fn lock_queue(&self) -> Self::QueueGuard<'_>;
+    fn reserve_slot(&self, guard: &mut Self::QueueGuard<'_>) -> Result<(), FutexAccessError>;
+    fn push_waiter(&self, guard: &mut Self::QueueGuard<'_>, task: Self::Task, bitset: u32, generation: u64);
+    fn cancel_waiter(&self, task: &Self::Task, generation: u64);
+    fn wait_state(task: &Self::Task) -> &ThreadWaitState;
+    fn take_interrupt(task: &Self::Task) -> bool;
+    fn begin_park_guarded(&self, task: &Self::Task) -> Result<Self::Pub, FutexAccessError>;
+    fn pub_is_notified(pub_guard: &Self::Pub) -> bool;
+    fn pub_into_start(pub_guard: Self::Pub) -> WaitParkStart<Self::Park>;
+    fn begin_repark(&self, task: &Self::Task) -> Result<WaitParkStart<Self::Park>, FutexAccessError>;
+    fn commit_park(park: Self::Park, deadline: Option<MonotonicDeadline>) -> Result<(bool, CurrentParkDisposition), FutexAccessError>;
+    fn cancel_park(park: Self::Park) -> Result<(), FutexAccessError>;
+}
+
+impl WaitQueueDomain for WaitQueue {
+    type Task = UserTaskRef;
+    type QueueGuard<'a> = crate::sync::MutexGuard<'a, WaitQueueInner>;
+    type Pub = scheduler::thread::current::CurrentParkPublication;
+    type Park = scheduler::thread::current::PreparedCurrentPark;
+
+    fn lock_queue(&self) -> Self::QueueGuard<'_> { self.inner.lock() }
+    fn reserve_slot(&self, guard: &mut Self::QueueGuard<'_>) -> Result<(), FutexAccessError> { reserve_waiter_slot(&mut guard.queue, 1) }
+    fn push_waiter(&self, guard: &mut Self::QueueGuard<'_>, task: Self::Task, bitset: u32, generation: u64) {
+        guard.queue.push_back(Waiter { task, bitset, generation });
+    }
+    fn cancel_waiter(&self, task: &Self::Task, generation: u64) { Self::cancel_waiter(self, task, generation); }
+    fn wait_state(task: &Self::Task) -> &ThreadWaitState { task.as_thread().wait_state() }
+    fn take_interrupt(task: &Self::Task) -> bool { task.take_interrupt() }
+    fn begin_park_guarded(&self, _task: &Self::Task) -> Result<Self::Pub, FutexAccessError> {
+        scheduler::thread::current::begin_current_park_with_preempt_guard().map_err(map_park_error)
+    }
+    fn pub_is_notified(pub_guard: &Self::Pub) -> bool {
+        matches!(pub_guard.start(), CurrentParkStart::Notified)
+    }
+    fn pub_into_start(pub_guard: Self::Pub) -> WaitParkStart<Self::Park> {
+        match pub_guard.into_start() {
+            CurrentParkStart::Notified => WaitParkStart::Notified,
+            CurrentParkStart::Prepared(park) => WaitParkStart::Prepared(park),
+        }
+    }
+    fn begin_repark(&self, _task: &Self::Task) -> Result<WaitParkStart<Self::Park>, FutexAccessError> {
+        match scheduler::thread::current::begin_current_park().map_err(map_park_error)? {
+            CurrentParkStart::Notified => Ok(WaitParkStart::Notified),
+            CurrentParkStart::Prepared(park) => Ok(WaitParkStart::Prepared(park)),
+        }
+    }
+    fn commit_park(mut park: Self::Park, deadline: Option<MonotonicDeadline>) -> Result<(bool, CurrentParkDisposition), FutexAccessError> {
+        if let Some(d) = deadline
+            && let Err(e) = park.arm_deadline(d)
+        {
+            park.cancel().map_err(map_park_error)?;
+            return Err(map_park_error(e));
+        }
+        let resume = park.commit().map_err(map_park_error)?;
+        Ok((resume.deadline_expired() || deadline.is_some_and(|d| scheduler_monotonic_now().reached(d)), resume.disposition()))
+    }
+    fn cancel_park(park: Self::Park) -> Result<(), FutexAccessError> { park.cancel().map_err(map_park_error) }
+}
+
+fn run_wait_if_transaction<D: WaitQueueDomain>(
+    domain: &D,
+    task: impl FnOnce() -> D::Task,
+    bitset: u32,
+    deadline: Option<MonotonicDeadline>,
+    cleanup: Option<FutexWaitCleanup>,
+    condition: impl FnOnce() -> Result<bool, FutexAccessError> + Unpin,
+) -> Result<bool, FutexWaitError> {
+    let (task, generation, mut park) = {
+        let mut inner = domain.lock_queue();
+        if !condition()? {
+            return Ok(false);
+        }
+        let task = task();
+        // Pre-reserve queue capacity before entering PARKING so VecDeque growth
+        // cannot sleep while holding the publication preempt guard.
+        domain.reserve_slot(&mut inner)?;
+        let publication = domain.begin_park_guarded(&task)?;
+        if D::pub_is_notified(&publication) {
+            let deadline_expired = deadline.is_some_and(|d| scheduler_monotonic_now().reached(d));
+            drop(inner);
+            drop(publication);
+            return match classify_park_notification(D::take_interrupt(&task), deadline_expired)? {
+                ParkNotificationAction::RecheckCondition => Err(FutexWaitError::SchedulerNotification),
+            };
+        }
+        // Check pending task interruption after entering PARKING so a signal
+        // whose scheduler notification was coalesced with or consumed by an
+        // earlier domain wake cannot strand the thread in Blocked.
+        if D::take_interrupt(&task) {
+            drop(inner);
+            let WaitParkStart::Prepared(park) = D::pub_into_start(publication) else {
+                unreachable!("notified park was handled before waiter publication")
+            };
+            D::cancel_park(park)?;
+            return Err(FutexAccessError::Operation(crate::Errno::EINTR).into());
+        }
+        let generation = match D::wait_state(&task).begin(cleanup) {
+            Ok(generation) => generation,
+            Err(error) => {
+                drop(inner);
+                let WaitParkStart::Prepared(park) = D::pub_into_start(publication) else {
+                    unreachable!("notified park was handled before waiter publication")
+                };
+                D::cancel_park(park)?;
+                return Err(error.into());
+            }
+        };
+        domain.push_waiter(&mut inner, task.clone(), bitset, generation);
+        drop(inner);
+        let WaitParkStart::Prepared(park) = D::pub_into_start(publication) else {
+            unreachable!("notified park was handled before waiter publication")
+        };
+        (task, generation, park)
+    };
+
+    loop {
+        let (deadline_expired, disposition) = match D::commit_park(park, deadline) {
+            Ok(resume) => resume,
+            Err(error) => {
+                domain.cancel_waiter(&task, generation);
+                return Err(error.into());
+            }
+        };
+        if D::wait_state(&task).is_woken(generation) {
+            D::wait_state(&task).finish(generation);
+            return Ok(true);
+        }
+        if D::take_interrupt(&task) {
+            domain.cancel_waiter(&task, generation);
+            return Err(FutexAccessError::Operation(crate::Errno::EINTR).into());
+        }
+        if deadline_expired {
+            domain.cancel_waiter(&task, generation);
+            return Err(FutexAccessError::Operation(crate::Errno::ETIMEDOUT).into());
+        }
+        if park_disposition_requires_condition_recheck(disposition) {
+            domain.cancel_waiter(&task, generation);
+            return Err(FutexWaitError::SchedulerNotification);
+        }
+
+        park = match domain.begin_repark(&task) {
+            Ok(WaitParkStart::Notified) if D::wait_state(&task).is_woken(generation) => {
+                D::wait_state(&task).finish(generation);
+                return Ok(true);
+            }
+            Ok(WaitParkStart::Notified) if D::take_interrupt(&task) => {
+                domain.cancel_waiter(&task, generation);
+                return Err(FutexAccessError::Operation(crate::Errno::EINTR).into());
+            }
+            Ok(WaitParkStart::Notified) => {
+                domain.cancel_waiter(&task, generation);
+                let deadline_expired = deadline.is_some_and(|d| scheduler_monotonic_now().reached(d));
+                return match classify_park_notification(false, deadline_expired)? {
+                    ParkNotificationAction::RecheckCondition => Err(FutexWaitError::SchedulerNotification),
+                };
+            }
+            Ok(WaitParkStart::Prepared(park)) => {
+                if D::take_interrupt(&task) {
+                    domain.cancel_waiter(&task, generation);
+                    D::cancel_park(park)?;
+                    return Err(FutexAccessError::Operation(crate::Errno::EINTR).into());
+                }
+                park
+            }
+            Err(error) => {
+                domain.cancel_waiter(&task, generation);
+                return Err(error.into());
+            }
+        };
+    }
+}
+
 impl WaitQueue {
     /// Creates a new `WaitQueue`.
     pub fn new() -> Self {
@@ -469,119 +654,8 @@ impl WaitQueue {
         cleanup: Option<FutexWaitCleanup>,
         condition: impl FnOnce() -> Result<bool, FutexAccessError> + Unpin,
     ) -> Result<bool, FutexWaitError> {
-        let deadline = timeout.map(|timeout| scheduler_monotonic_now().deadline_after(timeout));
-
-        let (task, generation, mut park) = {
-            let mut inner = self.inner.lock();
-            if !condition()? {
-                return Ok(false);
-            }
-            let task = task();
-            reserve_waiter_slot(&mut inner.queue, 1)?;
-            // Keep scheduler park preparation and domain-waiter publication
-            // in one non-preemptible transaction. Linux holds the futex
-            // hash-bucket lock across TASK_INTERRUPTIBLE publication and
-            // futex_queue(), so a same-CPU producer cannot run between those
-            // two steps and observe an incomplete waiter. The reservation is
-            // completed before this guard is acquired because VecDeque growth
-            // may sleep; its bounded allocation failure is reported as
-            // ENOMEM instead of entering the publication transaction.
-            let publication =
-                scheduler::thread::current::begin_current_park_with_preempt_guard()
-                .map_err(map_park_error)?;
-            if matches!(publication.start(), CurrentParkStart::Notified) {
-                let deadline_expired =
-                    deadline.is_some_and(|deadline| scheduler_monotonic_now().reached(deadline));
-                drop(inner);
-                drop(publication);
-                return match classify_park_notification(task.take_interrupt(), deadline_expired)? {
-                    ParkNotificationAction::RecheckCondition => {
-                        Err(FutexWaitError::SchedulerNotification)
-                    }
-                };
-            }
-            let generation = match task.as_thread().wait_state().begin(cleanup) {
-                Ok(generation) => generation,
-                Err(error) => {
-                    drop(inner);
-                    let CurrentParkStart::Prepared(park) = publication.into_start() else {
-                        unreachable!("notified park was handled before waiter publication")
-                    };
-                    park.cancel().map_err(map_park_error)?;
-                    return Err(error.into());
-                }
-            };
-            inner.queue.push_back(Waiter {
-                task: task.clone(),
-                bitset,
-                generation,
-            });
-            drop(inner);
-            let CurrentParkStart::Prepared(park) = publication.into_start() else {
-                unreachable!("notified park was handled before waiter publication")
-            };
-            (task, generation, park)
-        };
-
-        loop {
-            if let Some(deadline) = deadline
-                && let Err(error) = park.arm_deadline(deadline)
-            {
-                Self::cancel_waiter(self, &task, generation);
-                park.cancel().map_err(map_park_error)?;
-                return Err(map_park_error(error).into());
-            }
-
-            let resume = match park.commit() {
-                Ok(resume) => resume,
-                Err(error) => {
-                    Self::cancel_waiter(self, &task, generation);
-                    return Err(map_park_error(error).into());
-                }
-            };
-            if task.as_thread().wait_state().is_woken(generation) {
-                task.as_thread().wait_state().finish(generation);
-                return Ok(true);
-            }
-            if task.take_interrupt() {
-                Self::cancel_waiter(self, &task, generation);
-                return Err(FutexAccessError::Operation(crate::Errno::EINTR).into());
-            }
-            if resume.deadline_expired()
-                || deadline.is_some_and(|deadline| scheduler_monotonic_now().reached(deadline))
-            {
-                Self::cancel_waiter(self, &task, generation);
-                return Err(FutexAccessError::Operation(crate::Errno::ETIMEDOUT).into());
-            }
-            if park_disposition_requires_condition_recheck(resume.disposition()) {
-                Self::cancel_waiter(self, &task, generation);
-                return Err(FutexWaitError::SchedulerNotification);
-            }
-
-            park = match self.begin_repark(&task, generation)? {
-                CurrentParkStart::Notified
-                    if task.as_thread().wait_state().is_woken(generation) =>
-                {
-                    task.as_thread().wait_state().finish(generation);
-                    return Ok(true);
-                }
-                CurrentParkStart::Notified if task.take_interrupt() => {
-                    Self::cancel_waiter(self, &task, generation);
-                    return Err(FutexAccessError::Operation(crate::Errno::EINTR).into());
-                }
-                CurrentParkStart::Notified => {
-                    Self::cancel_waiter(self, &task, generation);
-                    let deadline_expired = deadline
-                        .is_some_and(|deadline| scheduler_monotonic_now().reached(deadline));
-                    return match classify_park_notification(false, deadline_expired)? {
-                        ParkNotificationAction::RecheckCondition => {
-                            Err(FutexWaitError::SchedulerNotification)
-                        }
-                    };
-                }
-                CurrentParkStart::Prepared(park) => park,
-            };
-        }
+        let deadline = timeout.map(|t| scheduler_monotonic_now().deadline_after(t));
+        run_wait_if_transaction(self, task, bitset, deadline, cleanup, condition)
     }
 
     fn cancel_waiter(queue: &Self, task: &UserTaskRef, generation: u64) {
@@ -593,16 +667,7 @@ impl WaitQueue {
         state.finish(generation);
     }
 
-    fn begin_repark(
-        &self,
-        task: &UserTaskRef,
-        generation: u64,
-    ) -> Result<CurrentParkStart, FutexAccessError> {
-        Self::begin_repark_with(scheduler::thread::current::begin_current_park, || {
-            Self::cancel_waiter(self, task, generation);
-        })
-    }
-
+    #[cfg(axtest)]
     fn begin_repark_with(
         begin: impl FnOnce() -> Result<CurrentParkStart, scheduler::thread::TaskError>,
         cleanup: impl FnOnce(),
@@ -1053,6 +1118,17 @@ impl ResolvedFutex<'_> {
                     }
                 };
             }
+            // Check pending task interruption after entering PARKING so a signal
+            // whose scheduler notification was coalesced with or consumed by an
+            // earlier wake cannot strand the thread in Blocked.
+            if task.take_interrupt() {
+                drop(waiters);
+                let CurrentParkStart::Prepared(park) = publication.into_start() else {
+                    unreachable!("notified park was handled before waiter publication")
+                };
+                park.cancel().map_err(map_park_error)?;
+                return Err(FutexAccessError::Operation(crate::Errno::EINTR).into());
+            }
             #[cfg(axtest)]
             let publication_wake = match publication.start() {
                 CurrentParkStart::Prepared(park) => park.wake_handle(),
@@ -1168,7 +1244,14 @@ impl ResolvedFutex<'_> {
                             }
                         };
                     }
-                    Ok(CurrentParkStart::Prepared(park)) => break park,
+                    Ok(CurrentParkStart::Prepared(park)) => {
+                        if task.take_interrupt() {
+                            cancel_futex_waiter(&task, generation);
+                            park.cancel().map_err(map_park_error)?;
+                            return Err(FutexAccessError::Operation(crate::Errno::EINTR).into());
+                        }
+                        break park;
+                    }
                     Err(error) => {
                         cancel_futex_waiter(&task, generation);
                         return Err(map_park_error(error).into());
@@ -1921,6 +2004,262 @@ mod wake_ordering_tests {
                 !coalesced || observed,
                 "coalesced wake missed the published wait state"
             );
+        });
+    }
+}
+
+#[cfg(all(test, not(axtest)))]
+mod wait_interrupt_tests {
+    use alloc::{collections::VecDeque, sync::Arc};
+    use core::{cell::RefCell, sync::atomic::{AtomicU16, Ordering}};
+    use std::sync::Mutex as StdMutex;
+
+    use ax_std::os::arceos::task::{thread::current::CurrentParkDisposition, time::MonotonicDeadline};
+
+    use super::{
+        FutexAccessError, FutexWaitError, ThreadWaitState, WaitParkStart, WaitQueueDomain,
+        finish_infallible_wait, run_wait_if_transaction,
+    };
+    use crate::task::interruption::InterruptState;
+
+    const STATE_MASK: u16 = 0b111;
+    const RUNNING: u16 = 2;
+    const PARKING: u16 = 3;
+    const BLOCKED: u16 = 4;
+    const WAKE_PENDING: u16 = 1 << 3;
+    const PARK_NOTIFIED: u16 = 1 << 4;
+    const WAKE_STATE_PUBLISHED: u16 = WAKE_PENDING | PARK_NOTIFIED;
+
+    struct Adv { rng: u64, kill: u8, peer_budget: u16, peer_wake: bool }
+
+    struct SimWaitEnv {
+        sched: AtomicU16,
+        wait: ThreadWaitState,
+        intr: InterruptState,
+        queue: StdMutex<VecDeque<u64>>,
+        adv: RefCell<Adv>,
+    }
+
+    impl SimWaitEnv {
+        fn new(seed: u64, kill: u8, peer_budget: u16) -> Arc<Self> {
+            Arc::new(Self {
+                sched: AtomicU16::new(RUNNING),
+                wait: ThreadWaitState::new(),
+                intr: InterruptState::new(),
+                queue: StdMutex::new(VecDeque::new()),
+                adv: RefCell::new(Adv { rng: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), kill, peer_budget, peer_wake: false }),
+            })
+        }
+
+        fn raw(&self) -> u16 { self.sched.load(Ordering::Acquire) }
+
+        fn wake(&self) {
+            if self.sched.fetch_or(WAKE_STATE_PUBLISHED, Ordering::AcqRel) & STATE_MASK == BLOCKED {
+                let _ = self.sched.fetch_and(!WAKE_STATE_PUBLISHED, Ordering::AcqRel);
+                let _ = self.sched.compare_exchange(BLOCKED, RUNNING, Ordering::AcqRel, Ordering::Acquire);
+            }
+        }
+
+        fn prepare_park(&self) -> bool {
+            if self.sched.fetch_and(!WAKE_STATE_PUBLISHED, Ordering::AcqRel) & PARK_NOTIFIED != 0 { return false; }
+            let _ = self.sched.compare_exchange(RUNNING, PARKING, Ordering::AcqRel, Ordering::Acquire);
+            true
+        }
+
+        fn publish_blocked(&self) -> bool {
+            let mut obs = self.sched.load(Ordering::Acquire);
+            loop {
+                assert_eq!(obs & STATE_MASK, PARKING);
+                let (st, blocked) = if obs & PARK_NOTIFIED != 0 { (RUNNING, false) } else { (BLOCKED, true) };
+                match self.sched.compare_exchange_weak(obs, (obs & !(STATE_MASK | WAKE_STATE_PUBLISHED)) | st, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => return blocked,
+                    Err(cur) => obs = cur,
+                }
+            }
+        }
+
+        fn next(adv: &mut Adv) -> u64 {
+            let mut x = adv.rng;
+            x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+            adv.rng = if x == 0 { 0x9E37_79B9_7F4A_7C15 } else { x };
+            adv.rng
+        }
+
+        fn step_killer(&self, adv: &mut Adv) {
+            if adv.kill == 0 { self.intr.publish(); adv.kill = 1; }
+            else if adv.kill == 1 { self.wake(); adv.kill = 2; }
+        }
+
+        fn step_peer(&self, adv: &mut Adv) {
+            if adv.peer_wake { self.wake(); adv.peer_wake = false; return; }
+            if adv.peer_budget == 0 { return; }
+            let Ok(mut q) = self.queue.try_lock() else { return };
+            if let Some(g) = q.pop_front() {
+                drop(q);
+                adv.peer_budget -= 1;
+                if self.wait.mark_woken(g) {
+                    if Self::next(adv) & 1 == 0 { self.wake(); } else { adv.peer_wake = true; }
+                }
+            }
+        }
+
+        fn maybe_step(&self) {
+            let mut adv = self.adv.borrow_mut();
+            for _ in 0..(Self::next(&mut adv) % 3) {
+                match Self::next(&mut adv) % 6 { 0 | 1 => self.step_killer(&mut adv), 2 | 3 => self.step_peer(&mut adv), _ => {} }
+            }
+        }
+
+        fn drive_until_unblocked(&self) {
+            let mut adv = self.adv.borrow_mut();
+            for _ in 0..32 {
+                if self.raw() & STATE_MASK != BLOCKED { return; }
+                if adv.peer_wake && (Self::next(&mut adv) & 1 == 0 || adv.kill != 1) { self.step_peer(&mut adv); }
+                else if adv.kill < 2 { self.step_killer(&mut adv); }
+                else if adv.peer_budget > 0 { self.step_peer(&mut adv); }
+                else { break; }
+            }
+            assert_ne!(self.raw() & STATE_MASK, BLOCKED, "ORACLE VIOLATION: stranded in Blocked! state_raw={:#06x} intr={}", self.raw(), self.intr.is_pending());
+        }
+    }
+
+    impl WaitQueueDomain for Arc<SimWaitEnv> {
+        type Task = Arc<SimWaitEnv>;
+        type QueueGuard<'a> = std::sync::MutexGuard<'a, VecDeque<u64>>;
+        type Pub = (Arc<SimWaitEnv>, bool);
+        type Park = Arc<SimWaitEnv>;
+
+        fn lock_queue(&self) -> Self::QueueGuard<'_> { self.queue.lock().unwrap() }
+        fn reserve_slot(&self, _g: &mut Self::QueueGuard<'_>) -> Result<(), FutexAccessError> { Ok(()) }
+        fn push_waiter(&self, g: &mut Self::QueueGuard<'_>, _t: Self::Task, _b: u32, generation: u64) { g.push_back(generation); }
+        fn cancel_waiter(&self, task: &Self::Task, generation: u64) {
+            task.wait.mark_cancelled(generation);
+            self.queue.lock().unwrap().retain(|&g| g != generation);
+            task.wait.finish(generation);
+        }
+        fn wait_state(task: &Self::Task) -> &ThreadWaitState { &task.wait }
+        fn take_interrupt(task: &Self::Task) -> bool { task.intr.consume() }
+        fn begin_park_guarded(&self, t: &Self::Task) -> Result<Self::Pub, FutexAccessError> {
+            t.maybe_step();
+            let prep = t.prepare_park();
+            t.maybe_step();
+            Ok((t.clone(), !prep))
+        }
+        fn pub_is_notified(p: &Self::Pub) -> bool { p.1 }
+        fn pub_into_start(p: Self::Pub) -> WaitParkStart<Self::Park> { if p.1 { WaitParkStart::Notified } else { WaitParkStart::Prepared(p.0) } }
+        fn begin_repark(&self, t: &Self::Task) -> Result<WaitParkStart<Self::Park>, FutexAccessError> {
+            t.maybe_step();
+            Ok(if t.prepare_park() { WaitParkStart::Prepared(t.clone()) } else { WaitParkStart::Notified })
+        }
+        fn commit_park(park: Self::Park, _d: Option<MonotonicDeadline>) -> Result<(bool, CurrentParkDisposition), FutexAccessError> {
+            park.maybe_step();
+            if !park.publish_blocked() { park.maybe_step(); return Ok((false, CurrentParkDisposition::NotifiedBeforeBlock)); }
+            {
+                let adv = park.adv.borrow();
+                assert!(
+                    !(adv.kill == 2 && !adv.peer_wake && adv.peer_budget == 0 && (park.raw() & WAKE_STATE_PUBLISHED) == 0 && park.intr.is_pending()),
+                    "ORACLE VIOLATION: Blocked with wake_pending=false! state_raw={:#06x}",
+                    park.raw()
+                );
+            }
+            park.drive_until_unblocked();
+            Ok((false, CurrentParkDisposition::BlockedAndResumed))
+        }
+        fn cancel_park(park: Self::Park) -> Result<(), FutexAccessError> {
+            let mut obs = park.sched.load(Ordering::Acquire);
+            loop {
+                if obs & STATE_MASK != PARKING {
+                    return Ok(());
+                }
+                let next = (obs & !STATE_MASK) | RUNNING;
+                match park.sched.compare_exchange_weak(obs, next, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => return Ok(()),
+                    Err(cur) => obs = cur,
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn interrupt_after_consumed_wake_aborts_before_block() {
+        let env = SimWaitEnv::new(1, 2, 0);
+        env.intr.publish();
+        let res = run_wait_if_transaction(&env, || env.clone(), !0u32, None, None, || Ok(true));
+        assert_eq!(res, Err(FutexWaitError::Access(FutexAccessError::Operation(crate::Errno::EINTR))));
+        assert_eq!(env.raw() & STATE_MASK, RUNNING);
+        assert!(env.queue.lock().unwrap().is_empty());
+        assert!(!env.intr.is_pending());
+    }
+
+    #[test]
+    fn deterministic_prng_fuzz_fcntl_sigkill_shadow_oracle() {
+        for seed in 1u64..=256 {
+            let env = SimWaitEnv::new(seed, 0, 6);
+            for iter in 0..64 {
+                env.maybe_step();
+                match finish_infallible_wait(run_wait_if_transaction(&env, || env.clone(), !0u32, None, None, || Ok(true))) {
+                    Ok(_) => assert!(iter < 63, "seed={seed}: exceeded retry bound"),
+                    Err(err) if err.linux_errno() == crate::Errno::EINTR => break,
+                    Err(other) => panic!("unexpected error on seed={seed}: {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn loom_sigkill_vs_peer_wake_never_strands() {
+        use loom::{sync::{Arc as LoomArc, atomic::{AtomicU8, AtomicU16, Ordering as LoomOrdering}}, thread};
+
+        const WAIT_IDLE: u8 = 0;
+        const WAIT_QUEUED: u8 = 1;
+        const WAIT_WOKEN: u8 = 2;
+        struct LoomState { lifecycle: AtomicU16, intr_pub: AtomicU8, wait_phase: AtomicU8 }
+
+        impl LoomState {
+            fn wake(&self) {
+                if self.lifecycle.fetch_or(WAKE_STATE_PUBLISHED, LoomOrdering::AcqRel) & STATE_MASK == BLOCKED {
+                    let _ = self.lifecycle.compare_exchange(BLOCKED | WAKE_STATE_PUBLISHED, RUNNING, LoomOrdering::AcqRel, LoomOrdering::Acquire);
+                }
+            }
+            fn prepare_park(&self) -> bool {
+                if self.lifecycle.fetch_and(!WAKE_STATE_PUBLISHED, LoomOrdering::AcqRel) & PARK_NOTIFIED != 0 { return false; }
+                self.lifecycle.compare_exchange(RUNNING, PARKING, LoomOrdering::AcqRel, LoomOrdering::Acquire).is_ok()
+            }
+            fn publish_blocked(&self) -> bool {
+                match self.lifecycle.compare_exchange(PARKING, BLOCKED, LoomOrdering::AcqRel, LoomOrdering::Acquire) {
+                    Ok(_) => true,
+                    Err(cur) => {
+                        let _ = self.lifecycle.compare_exchange(cur, (cur & !(STATE_MASK | WAKE_STATE_PUBLISHED)) | RUNNING, LoomOrdering::AcqRel, LoomOrdering::Acquire);
+                        false
+                    }
+                }
+            }
+        }
+
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(2);
+        builder.check(|| {
+            let st = LoomArc::new(LoomState { lifecycle: AtomicU16::new(RUNNING), intr_pub: AtomicU8::new(0), wait_phase: AtomicU8::new(WAIT_IDLE) });
+            let killer = { let st = st.clone(); thread::spawn(move || { st.intr_pub.store(1, LoomOrdering::Release); st.wake(); }) };
+            let peer = { let st = st.clone(); thread::spawn(move || { if st.wait_phase.compare_exchange(WAIT_QUEUED, WAIT_WOKEN, LoomOrdering::Release, LoomOrdering::Relaxed).is_ok() { st.wake(); } }) };
+
+            let mut intr_ack = 0u8;
+            let take_interrupt = |ack: &mut u8| -> bool {
+                let p = st.intr_pub.load(LoomOrdering::Acquire);
+                if p > *ack { *ack = p; true } else { false }
+            };
+            for _round in 0..2 {
+                if !st.prepare_park() { if take_interrupt(&mut intr_ack) { break; } continue; }
+                if take_interrupt(&mut intr_ack) { let _ = st.lifecycle.compare_exchange(PARKING, RUNNING, LoomOrdering::AcqRel, LoomOrdering::Acquire); break; }
+                st.wait_phase.store(WAIT_QUEUED, LoomOrdering::Release);
+                if st.publish_blocked() && (st.lifecycle.load(LoomOrdering::Acquire) & STATE_MASK) == BLOCKED { break; }
+                if st.wait_phase.load(LoomOrdering::Acquire) == WAIT_WOKEN { st.wait_phase.store(WAIT_IDLE, LoomOrdering::Release); continue; }
+                if take_interrupt(&mut intr_ack) { break; }
+            }
+            killer.join().unwrap();
+            peer.join().unwrap();
+            let raw = st.lifecycle.load(LoomOrdering::Acquire);
+            assert!(raw & STATE_MASK != BLOCKED || raw & WAKE_STATE_PUBLISHED != 0, "LOOM VIOLATION: state_raw={raw:#06x} intr=({}/{intr_ack})", st.intr_pub.load(LoomOrdering::Acquire));
         });
     }
 }
