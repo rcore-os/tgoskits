@@ -1,8 +1,8 @@
-# ArceOS、StarryOS、Linux 与 Zephyr 客户机功能检查
+# ArceOS、StarryOS、Linux、Zephyr 与 openEuler Embedded 客户机检查
 
 ## 测试用途
 
-通过 AxVisor 分别启动 StarryOS、Linux（Ubuntu 用户空间）和 Zephyr，检查启动、CPU、网络、文件读写及客户机工具运行。每个子测例独立启动一个客户机，可单独执行。
+通过 AxVisor 分别启动 StarryOS、Linux（Ubuntu 用户空间）、Zephyr 和 openEuler Embedded，检查启动、CPU、网络、文件读写及客户机工具运行。每个子测例独立启动一个客户机，可单独执行。
 
 | 子测例                | 客户机        | 检查内容                             |
 | --------------------- | ------------- | ------------------------------------ |
@@ -12,18 +12,20 @@
 | `linux/lmbench`     | Ubuntu，VM1   | 六类固定 LMBench 子项                |
 | `linux/iozone`      | Ubuntu，VM1   | 512 MiB 文件的顺序及随机读写         |
 | `zephyr/functional` | Zephyr，VM3   | 版本、线程、设备列表                 |
+| [`openeuler-embedded/functional`](#openeuler-embedded-功能测试) | openEuler Embedded | CPU 信息、网络 ping、文件写入与读回 |
+| [`openeuler-embedded/cyclictest`](#openeuler-embedded-cyclictest-测试) | openEuler Embedded | 100 万次定时唤醒及其时延分布 |
 
-ArceOS Shell 检查位于 [arceos](arceos/README.md)，提供 `help`、`uname` 和 `exit` 的手工验证，包含客户机源码及独立构建配置。下文六个子测例的统一启动命令不适用于该手工用例。
+ArceOS Shell 检查位于 [arceos](arceos/README.md)，提供 `help`、`uname` 和 `exit` 的手工验证，包含客户机源码及独立构建配置。
 
 cyclictest、LMBench 和 IOZone 记录实际结果，不设置性能数值门槛。
 
 ## 边界
 
-每次只启动所选子测例的一个客户机，手工输入该客户机的检查命令。六个子测例独立判定；cyclictest、LMBench 和 IOZone 记录数值，不以某次历史性能作为固定门槛。
+每次只启动所选子测例的一个客户机，手工输入该客户机的检查命令。各子测例独立判定，cyclictest、LMBench 和 IOZone 记录实际测量结果。
 
 ## 运行前确认
 
-镜像和测试工具统一由 tgosimages 构建并部署到板卡，客户机资源和网络前提在使用前确认。
+StarryOS、Ubuntu 和 Zephyr 的镜像和测试工具由 tgosimages 构建并部署到板卡。openEuler Embedded 使用单独准备的内核和根盘。
 
 ### 构建和部署镜像
 
@@ -57,6 +59,17 @@ cyclictest、LMBench 和 IOZone 记录实际结果，不设置性能数值门槛
 
 StarryOS 使用支持 virtio-blk、virtio-net 的 Error 日志镜像。
 
+### openEuler Embedded 镜像
+
+从 [openEuler Embedded 24.03 LTS SP3 发布目录](https://repo.openeuler.org/openEuler-24.03-LTS-SP3/embedded_img/aarch64/qemu-aarch64-kernel6/) 获取 AArch64 的 `Image` 和同批 `rootfs.cpio.gz`，核对官方 SHA-256。按归档中的权限和属主解包，用 `mke2fs -t ext4 -d <解包目录>` 生成无分区表的 ext4 根盘镜像。将内核和根盘部署到板卡原生 Linux 的 eMMC。
+
+```text
+/guest/openeuler/openEuler-24.03-LTS-SP3
+/guest/rootfs-aarch64-openeuler-1.img
+```
+
+两个用例独立启动，使用同一份根盘。镜像中的 `/sbin/init` 挂载文件系统并启动串口，`eth0` 使用 DHCP。功能测试需要 DNS 及到 `www.baidu.com` 的网络连通性。根盘内预装 `/guest-tests/cyclictest-1.00/cyclictest`，使用 rt-tests 1.0 构建的、支持 CPU 范围解析的 AArch64 程序。
+
 ### 客户机资源与前提
 
 Linux 内的 `ip`、`dhclient`、`ping`、`curl`、`apt-get` 和 `timeout` 应可用。客户机需要局域网 DHCP；功能测试需要一个客户机可达的局域网 ping 目标，APT 还需软件源可达。
@@ -83,6 +96,12 @@ cargo xtask board ls --server <服务地址> --port <端口>
 根据需要选择下面的一条启动命令，每次只执行一个子测例。各命令直接指定宿主构建配置和对应操作系统的交互配置：
 
 ```bash
+# openEuler Embedded 功能和 cyclictest 共用启动配置
+cargo xtask axvisor board \
+  --config apps/axvisor/normal/board-ballpick-robot/kernel-types/openeuler-embedded/functional/build-aarch64-unknown-none-softfloat.toml \
+  --board-config apps/axvisor/normal/board-ballpick-robot/kernel-types/openeuler-embedded/configs/openeuler-embedded-uboot-shell.toml \
+  --board-type <板卡类型> --server <服务地址> --port <端口>
+
 # StarryOS 功能
 cargo xtask axvisor board \
   --config apps/axvisor/normal/board-ballpick-robot/kernel-types/starry/functional/build-aarch64-unknown-none-softfloat.toml \
@@ -475,6 +494,46 @@ device list
 
 要求输出实际 Zephyr 版本号、包含 shell_uart 和 idle 的线程列表、至少一个 READY 设备。三个命令全部成功才通过。
 
+## openEuler Embedded 功能测试
+
+使用[共用的启动命令](#选择配置并启动)。看到 `axvisor:/$` 后执行 `vm list`，确认 openEuler Embedded 客户机处于 `running`，再执行 `vm console 1` 进入客户机的 Shell。
+
+```sh
+cat /proc/cpuinfo
+```
+
+确认输出列出四个处理器。执行以下命令检查网络连通性，看到回复后按 Ctrl+C 结束并记录。
+
+```sh
+ping www.baidu.com
+```
+
+在 `/root/openeuler-test.txt` 未被使用时执行以下命令，确认读回内容与写入一致，然后删除测试文件。
+
+```sh
+echo 'Hello, openEuler Embedded!' > /root/openeuler-test.txt
+cat /root/openeuler-test.txt
+rm /root/openeuler-test.txt
+```
+
+按 Ctrl+X，松开后按 h 返回 AxVisor，再按 Ctrl+A，松开后按 x 退出串口。
+
+## openEuler Embedded cyclictest 测试
+
+使用[共用的启动命令](#选择配置并启动)。看到 `axvisor:/$` 后执行 `vm list`，确认 openEuler Embedded 客户机处于 `running`，再执行 `vm console 1` 进入客户机的 Shell。
+
+```sh
+cd /guest-tests/cyclictest-1.00
+./cyclictest -p 90 -m -i 10 -n -h 100 -l 1000000 -a 2-3 \
+  --histfile=/tmp/latency-ssh.log
+echo "CYCLICTEST_EXIT=$?"
+cat /tmp/latency-ssh.log
+```
+
+cyclictest 以 10 µs 的计划唤醒间隔采样，记录线程实际恢复运行与计划时间之间的差值。确认程序退出码为 0，直方图桶内样本和溢出之和为 100 万，并记录最小、平均和最大时延。自动用例还会确认测试线程绑定在客户机 CPU 2，并将直方图保存到客户机的 `/root/openeuler-embedded-cyclictest.*/latency-ssh.log`。
+
+按 Ctrl+X，松开后按 h 返回 AxVisor，再按 Ctrl+A，松开后按 x 退出串口。
+
 ## 判定
 
 各子测例按各自命令输出和退出码独立判定。Linux、StarryOS 的读写与网络操作须实际成功；cyclictest 须核对100万样本；LMBench、IOZone 须完成指定工作量；Zephyr 须完成版本、线程和设备三项查询。手动流程不会自动打印 `CASE_PASSED`，不能只凭退出串口成功认定通过。
@@ -487,11 +546,16 @@ device list
 
 自动执行使用与手动步骤相同的子测例配置，由运行器代替人工输入并判定结果。
 
+openEuler Embedded 功能和 cyclictest 由测试人员在需要时启动。用例目录的 `ci.toml` 声明运行方式为 `manual`，GitHub CI 无需调度这两项板测。
+
 ### 执行子测例
 
 在构建机 TGOSKits 仓库根目录执行需要的子测例，每个外层 Cargo 命令都必须返回0：
 
 ```bash
+# openEuler Embedded 功能和 cyclictest
+cargo xtask axvisor app board -g normal -t board-ballpick-robot/kernel-types/openeuler-embedded \
+  --board-type <板卡类型> --server <服务地址> --port <端口>
 # StarryOS：CPU、文件读写和局域网 ping
 cargo xtask axvisor app board -g normal -t board-ballpick-robot/kernel-types/starry/functional \
   --board-type <板卡类型> --server <服务地址> --port <端口>
@@ -516,7 +580,7 @@ cargo xtask axvisor app board -g normal -t board-ballpick-robot/kernel-types/zep
 
 ### 通过判定
 
-Linux、StarryOS 自动用例必须输出与子测例名称对应的独占行：
+Linux、StarryOS 和 openEuler Embedded 自动用例必须输出与子测例名称对应的 `CASE_PASSED` 行：
 
 ```text
 CASE_PASSED case=starry-functional results=...
@@ -524,7 +588,7 @@ CASE_PASSED case=starry-functional results=...
 
 其中名称随子测例变化。`CASE_FAILED`、超时、工具错误或结果缺失均为失败。Zephyr 由版本、线程和 READY 设备检查判定。
 
-自动结果位于对应客户机的 `/var/tmp/kernel-types/`，具体目录随日志打印；这不是板卡宿主的同名目录。手动步骤使用前面各段生成的 `results` 目录，按各退出码及输出判定，不会自动产生 CASE_PASSED。
+Linux、StarryOS 的自动结果位于对应客户机的 `/var/tmp/kernel-types/`。openEuler Embedded cyclictest 的结果位于其客户机的 `/root/openeuler-embedded-cyclictest.*/`。具体目录随日志打印。手动步骤按各退出码及输出判定。
 
 
 ## 配置说明
@@ -534,4 +598,4 @@ CASE_PASSED case=starry-functional results=...
 - `build-aarch64-unknown-none-softfloat.toml`：构建 AxVisor，注册该客户机。
 - `board-ballpick-robot.toml`：启动参数、客户机命令及结果判定。
 
-客户机镜像和工具由 tgosimages 构建；这里的 Cargo 命令负责构建 AxVisor 并运行选定客户机。
+openEuler Embedded 两个用例共用 [客户机配置](openeuler-embedded/configs/openeuler-embedded.toml) 和 [交互启动配置](openeuler-embedded/configs/openeuler-embedded-uboot-shell.toml)。这里的 Cargo 命令负责构建 AxVisor 并运行选定客户机。
