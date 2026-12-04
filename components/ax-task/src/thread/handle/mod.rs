@@ -309,6 +309,12 @@ impl ThreadWakeHandle {
     pub fn thread_id(&self) -> ThreadId {
         self.core.id
     }
+
+    /// Returns the waiter's current effective scheduling urgency without
+    /// acquiring any scheduler locks.
+    pub(crate) fn waiter_urgency(&self) -> SchedulingUrgency {
+        self.core.waiter_urgency()
+    }
 }
 
 impl ThreadCore {

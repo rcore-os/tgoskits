@@ -67,6 +67,7 @@ tls = ["ax-runtime/tls"]
 # Scheduler configuration
 lockdep = ["ax-posix-api/lockdep", "ax-runtime/lockdep"]
 qperf-metrics = ["ax-runtime/qperf-metrics"]
+freertos-c-abi = []
 task-ext = []
 tracepoint-hooks = []
 

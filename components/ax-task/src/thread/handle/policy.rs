@@ -108,6 +108,35 @@ impl ThreadCore {
         SchedulingUrgency::new(key.class_rank(), key.primary())
     }
 
+    /// Returns a lock-free, non-panicking urgency snapshot suitable for
+    /// priority-ordered wait queues, semaphores, and RTOS IPC primitives.
+    ///
+    /// Unlike [`Self::effective_scheduling_urgency`], this helper remains safe
+    /// when a parked `Deadline` thread has no active absolute deadline by
+    /// falling back to its configured relative deadline.
+    pub(crate) fn waiter_urgency(&self) -> SchedulingUrgency {
+        loop {
+            let sequence = self.effective_key_sequence.load(Ordering::Acquire);
+            if sequence & 1 != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            let policy = self.effective_policy.load();
+            let deadline_active = self.effective_deadline_active.load(Ordering::Relaxed);
+            let absolute_deadline_ns = self.effective_deadline_ns.load(Ordering::Relaxed);
+            fence(Ordering::Acquire);
+            if self.effective_key_sequence.load(Ordering::Acquire) != sequence {
+                continue;
+            }
+            return match policy {
+                SchedulePolicy::Deadline(_) if deadline_active => {
+                    SchedulingUrgency::new(policy.class_rank(), absolute_deadline_ns)
+                }
+                _ => policy.scheduling_urgency(),
+            };
+        }
+    }
+
     /// Returns the rtmutex waiter ordering key.
     ///
     /// Linux maps every non-RT/non-Deadline task to `DEFAULT_PRIO` in

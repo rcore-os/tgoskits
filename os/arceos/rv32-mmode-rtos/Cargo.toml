@@ -1,0 +1,23 @@
+[workspace]
+
+[package]
+name = "rv32-mmode-rtos"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Bare-metal RISC-V 32-bit M-mode no-MMU real-time microkernel for QEMU virt and ESP32-P4"
+
+[features]
+default = ["qemu-virt"]
+qemu-virt = []
+esp32p4 = []
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+
+[profile.dev]
+opt-level = 1
+panic = "abort"

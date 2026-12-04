@@ -3,7 +3,7 @@
 use alloc::{collections::VecDeque, sync::Arc};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use super::RawSpinLock;
+use super::{RawSpinLock, WaitOrder};
 use crate::{
     runtime::task_runtime,
     thread::{
@@ -20,6 +20,7 @@ use crate::{
 /// a published grant.
 pub struct Semaphore {
     state: RawSpinLock<SemaphoreState>,
+    order: WaitOrder,
 }
 
 struct SemaphoreState {
@@ -56,14 +57,34 @@ struct SemaphoreRegistration<'a> {
 }
 
 impl Semaphore {
-    /// Creates a semaphore with `permits` initially available grants.
+    /// Creates a FIFO counting semaphore with `permits` initially available grants.
     pub const fn new(permits: usize) -> Self {
+        Self::with_order(permits, WaitOrder::Fifo)
+    }
+
+    /// Creates a priority-ordered counting semaphore with `permits` initially
+    /// available grants.
+    ///
+    /// Waiters with higher effective scheduling urgency are granted permits
+    /// first; equal-urgency waiters are served in FIFO order.
+    pub const fn new_priority(permits: usize) -> Self {
+        Self::with_order(permits, WaitOrder::Priority)
+    }
+
+    /// Creates a counting semaphore with the specified waiter wakeup order.
+    pub const fn with_order(permits: usize, order: WaitOrder) -> Self {
         Self {
             state: RawSpinLock::new(SemaphoreState {
                 permits,
                 waiters: VecDeque::new(),
             }),
+            order,
         }
+    }
+
+    /// Returns the waiter wakeup ordering policy of this semaphore.
+    pub const fn order(&self) -> WaitOrder {
+        self.order
     }
 
     /// Consumes one available permit without blocking, including in IRQ context.
@@ -83,7 +104,7 @@ impl Semaphore {
         let _preempt = crate::runtime::lock::PreemptScope::enter();
         let waiter = {
             let mut state = self.state.lock_irqsave();
-            if let Some(waiter) = state.waiters.pop_front() {
+            if let Some(waiter) = pop_next_waiter(&mut state.waiters, self.order) {
                 waiter.granted.store(true, Ordering::Release);
                 Some(waiter)
             } else {
@@ -221,6 +242,26 @@ impl Semaphore {
             drop(state);
             // Allocation and destruction of replacement storage are task-only.
             replacement = VecDeque::with_capacity(capacity);
+        }
+    }
+}
+
+fn pop_next_waiter(
+    waiters: &mut VecDeque<Arc<SemaphoreWaiter>>,
+    order: WaitOrder,
+) -> Option<Arc<SemaphoreWaiter>> {
+    match order {
+        WaitOrder::Fifo => waiters.pop_front(),
+        WaitOrder::Priority => {
+            let mut best: Option<(usize, crate::thread::SchedulingUrgency)> = None;
+            for (index, waiter) in waiters.iter().enumerate() {
+                let urgency = waiter.wake.waiter_urgency();
+                if best.is_none_or(|(_, best_urgency)| urgency < best_urgency) {
+                    best = Some((index, urgency));
+                }
+            }
+            let (best_index, _) = best?;
+            waiters.remove(best_index)
         }
     }
 }
