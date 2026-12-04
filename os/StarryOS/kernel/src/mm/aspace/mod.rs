@@ -6430,8 +6430,7 @@ impl AddrSpace {
         mut plan: PageFaultPlan,
         mm_pin: Option<&MmPin>,
     ) -> Result<PreparedPageFault, FaultResult> {
-        let mut materialization =
-            Self::prepare_fault_materialization(&plan, mm_pin, plan.request)?;
+        let mut materialization = Self::prepare_fault_materialization(&plan, mm_pin, plan.request)?;
         let installed_owner = materialization.owner().and_then(|owner| {
             (owner.transition == PteOwnerTransition::Installed).then_some((
                 owner.va,
