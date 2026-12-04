@@ -16,6 +16,7 @@
 #define VOLUME FIXTURE "/volume.img"
 #define BLOCK_NODE FIXTURE "/block"
 #define MOUNTPOINT FIXTURE "/mnt"
+#define MOUNTPOINT2 FIXTURE "/mnt2"
 #define DATA_FILE MOUNTPOINT "/value.txt"
 
 #define LOOP_SET_FD 0x4c00
@@ -93,7 +94,8 @@ static void check_registry(void)
 int main(void)
 {
     check_registry();
-    require(mkdir(FIXTURE, 0700) == 0 && mkdir(MOUNTPOINT, 0700) == 0,
+    require(mkdir(FIXTURE, 0700) == 0 && mkdir(MOUNTPOINT, 0700) == 0 &&
+                mkdir(MOUNTPOINT2, 0700) == 0,
             "create mount fixture directory");
     int image = open(VOLUME, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     require(image >= 0, "create sparse FAT image");
@@ -109,6 +111,14 @@ int main(void)
             "vfat rejects a regular file as a block source");
     require(mount(BLOCK_NODE, MOUNTPOINT, "vfat", 0, NULL) == 0,
             "mount VFAT through the registered block driver");
+
+    /* The block device stays leased to VFAT. Reusing it for another filesystem
+       type must be rejected as busy, the way Linux block superblock acquisition
+       does, rather than reported as a bad argument. */
+    errno = 0;
+    require(mount(BLOCK_NODE, MOUNTPOINT2, "ext4", 0, NULL) == -1 && errno == EBUSY,
+            "a device already mounted as vfat rejects ext4 with EBUSY");
+
     int file = open(DATA_FILE, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
     require(file >= 0 && write(file, "vfat", 4) == 4, "write file through legacy mount");
     close(file);
@@ -137,7 +147,7 @@ int main(void)
     close(loop);
     close(image);
     require(unlink(VOLUME) == 0 && unlink(BLOCK_NODE) == 0 &&
-                rmdir(MOUNTPOINT) == 0 && rmdir(FIXTURE) == 0,
+                rmdir(MOUNTPOINT) == 0 && rmdir(MOUNTPOINT2) == 0 && rmdir(FIXTURE) == 0,
             "remove VFAT test fixture");
     puts("VFAT mount APIs and registry passed");
     return 0;
