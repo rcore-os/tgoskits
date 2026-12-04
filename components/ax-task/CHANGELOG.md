@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0](https://github.com/rcore-os/tgoskits/compare/ax-task-v0.8.4...ax-task-v0.9.0) - 2026-12-04
+
+### Added
+
+- *(axloader)* add LoongArch EFI with shared someboot capabilities ([#2620](https://github.com/rcore-os/tgoskits/pull/2620))
+
+### Fixed
+
+- *(ax-task)* defer already running local coroutines ([#2886](https://github.com/rcore-os/tgoskits/pull/2886))
+- *(ax-task)* make the root-domain push iterator lock IRQ-safe ([#2776](https://github.com/rcore-os/tgoskits/pull/2776))
+- *(ax-task)* stop PI owner spinning on a deferred preemption ([#2765](https://github.com/rcore-os/tgoskits/pull/2765))
+- *(ax-task)* rearm local scheduler work without IPI ([#2611](https://github.com/rcore-os/tgoskits/pull/2611))
+- *(starry-kernel)* preserve futex park publication ordering ([#2595](https://github.com/rcore-os/tgoskits/pull/2595))
+
+### Other
+
+- *(ax-task)* reduce AxVisor guest task-switch latency ([#3128](https://github.com/rcore-os/tgoskits/pull/3128))
+- *(ax-task)* reduce scheduler switch overhead ([#3109](https://github.com/rcore-os/tgoskits/pull/3109))
+- *(axvisor)* add a dedicated FIFO latency benchmark profile ([#2935](https://github.com/rcore-os/tgoskits/pull/2935))
+- *(toolchain)* bump Rust nightly to nightly-2026-11-13 ([#2807](https://github.com/rcore-os/tgoskits/pull/2807))
+- *(test)* consolidate ArceOS suites and reduce test boots ([#2793](https://github.com/rcore-os/tgoskits/pull/2793))
+- *(memory)* separate page allocation and retire idle address-space leases ([#2634](https://github.com/rcore-os/tgoskits/pull/2634))
+- *(ax-fs-ng)* connect owned ext4 IO and writeback lifecycles ([#2526](https://github.com/rcore-os/tgoskits/pull/2526))
+- *(axvm)* connect local and shared interrupt ownership ([#2594](https://github.com/rcore-os/tgoskits/pull/2594))
+- *(axvm)* enforce owner and lock boundaries ([#2579](https://github.com/rcore-os/tgoskits/pull/2579))
+- *(ax-task)* inline rq-owned yield dispatch ([#2582](https://github.com/rcore-os/tgoskits/pull/2582))
+- *(axvm)* reduce GICv3 virtual CPU interface switch overhead ([#2503](https://github.com/rcore-os/tgoskits/pull/2503))
+
 ### Fixed
 
 - 将时钟事件新产生的即时调度请求发布至IRQ返回抢占字，恢复非主动yield的RR量子轮转。
