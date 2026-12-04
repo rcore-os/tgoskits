@@ -783,10 +783,17 @@ pub fn sys_readlinkat(
 
     debug!("sys_readlinkat <= dirfd: {dirfd}, path: {path:?}");
 
-    let link = with_fs(dirfd, |fs| {
-        let entry = fs.resolve_no_follow(path)?;
-        Ok(entry.read_link()?)
-    })?;
+    // Linux distinguishes an empty pathname naming a non-link (ENOENT)
+    // from a nonempty pathname naming a non-link (EINVAL).
+    let entry = resolve_at(dirfd, Some(&path), AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW)?
+        .into_file()
+        .filter(|entry| entry.node_type() == NodeType::Symlink)
+        .ok_or(if path.is_empty() {
+            StarryError::NotFound
+        } else {
+            StarryError::InvalidInput
+        })?;
+    let link = entry.read_link()?;
     let read = size.min(link.len());
     vm_write_slice(current, buf, &link.as_bytes()[..read])?;
     Ok(read as isize)
