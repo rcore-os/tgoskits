@@ -1,6 +1,27 @@
 # Starry syscall 测试续迁记录
 
-最新一轮按 syscall 接管的记录见[第 6 节](#6-按系统调用接管)。
+## 文件描述符、进程等待和内存映射
+
+本轮从 `dev` 的 `ba17145098` 开始，沿用 LTP `20260529`。原生程序退出后，同一
+syscall 继续由 LTP 执行。原测试中未承接的参数组合、时序和后置条件逐项记在
+[`migration.csv`](migration.csv)。
+
+- 打开文件、重命名、文件偏移、记录锁、`execve` 和其他已覆盖入口复用正式清单中的用例。
+- 新增通过四架构定向测试的用例，完成数量按固定上游源码中的断言设定。
+- `getpeername01`、`getsockname01` 和 `getdents01` 在上一批 x86_64 探测中未通过，
+  对应原生程序继续运行。未通过的 `close_range01`、`msync03` 和 `sendfile07`
+  继续作为候选记录，相同 syscall 由本轮通过的其他用例接管。
+
+本轮撤下 41 个原生程序，共同清单从 194 项增至 211 项。新增 17 项为 `close_range02`、`dup201`、`dup202`、`dup203`、`epoll_ctl01`、`mremap01`、`mremap02`、`mremap03`、`msync01`、`msync02`、`personality01`、`sendfile02`、`sendfile03`、`setgroups02`、`waitid02`、`waitid03`、`waitid04`。
+
+四架构定向验证通过，x86_64 37/37、AArch64 37/37、RISC-V 37/37、LoongArch 37/37。清单生成器复核四架构日志及完成数量。
+`personality01` 在 x86_64 校验 19 个值，其余三种架构校验 18 个值。
+上游仅在 x86_64 启用 `PER_LINUX32`。
+[固定的上游用例](https://github.com/linux-test-project/ltp/blob/3a64d78f58bdceba93ed321e91215fb969a047ed/testcases/kernel/syscalls/personality/personality01.c)
+
+最终 x86_64 的 `qemu/system` 通过 509/509。从最终日志核对了全部接管用例已运行，
+以及撤下的程序已退出运行清单。
+
 
 ## 1. 范围与基准
 
