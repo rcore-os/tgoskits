@@ -1151,6 +1151,8 @@ mod file_functional_tests {
             fs.datablock_cache.get(old_block).is_none(),
             "reaping an inode must discard the old physical-block incarnation"
         );
+        // The old block is available again once its freeing commits.
+        jbd2_dev.umount_commit().expect("commit failed");
 
         let new_data = vec![0x51; BLOCK_SIZE];
         mkfile(

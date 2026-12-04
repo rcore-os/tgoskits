@@ -245,7 +245,7 @@ fn convert_initialized_range_to_unwritten<B: BlockIo>(
             let credits = extent_split_transaction_credits(fs, depth)?;
             let counters_before = fs.group_counter_snapshot();
             let original_inode = *inode;
-            *inode = fs.with_metadata_transaction(device, credits, |fs, device| {
+            *inode = fs.with_allocating_transaction(device, credits, 0, |fs, device| {
                 let mut updated = original_inode;
                 ExtentTree::with_filesystem(&mut updated, fs, inode_num).prepare_initialized_zero(
                     fs,

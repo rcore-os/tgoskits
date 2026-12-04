@@ -462,7 +462,7 @@ fn resumed_resize_with_background_commits_waits_for_the_commit() {
 
 /// Seals and commits the running transaction, and checkpoints the journal
 /// when it asks for that, as a background worker does.
-fn drive_journal_progress(mount: &mut TestMount) {
+pub(super) fn drive_journal_progress(mount: &mut TestMount) {
     let mut receipt = mount
         .prepare_writeback_progress_for_checkpoint()
         .unwrap()

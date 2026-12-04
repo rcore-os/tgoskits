@@ -128,6 +128,20 @@ impl Ext4FileSystem {
         result
     }
 
+    /// Runs a metadata transaction that may allocate blocks: up to
+    /// `data_blocks` of file data, and metadata blocks within `credits`.
+    pub(crate) fn with_allocating_transaction<B: BlockIo, T>(
+        &mut self,
+        block_dev: &mut Jbd2Dev<B>,
+        credits: impl Into<TransactionCredits>,
+        data_blocks: u64,
+        operation: impl FnOnce(&mut Self, &mut Jbd2Dev<B>) -> Ext4Result<T>,
+    ) -> Ext4Result<T> {
+        let credits = credits.into();
+        self.release_freed_blocks_for(block_dev, credits, data_blocks)?;
+        self.with_metadata_transaction(block_dev, credits, operation)
+    }
+
     /// Ends the previous handle's transaction before running the next
     /// restartable metadata step under a fresh handle.
     ///
