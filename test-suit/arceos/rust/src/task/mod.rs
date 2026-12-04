@@ -26,6 +26,8 @@ pub mod priority;
 pub mod rt_policy;
 #[cfg(feature = "task-scheduler-irq-window")]
 pub mod scheduler_irq_window;
+#[cfg(feature = "task-scheduler-tick-pause")]
+pub mod scheduler_tick_pause;
 #[cfg(feature = "task-sleep")]
 pub mod sleep;
 #[cfg(feature = "task-stack-guard-page")]

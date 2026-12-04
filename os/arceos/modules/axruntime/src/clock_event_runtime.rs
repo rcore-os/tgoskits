@@ -7,6 +7,9 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+#[cfg(feature = "scheduler-tick-pause")]
+use ax_task::thread::{ThreadId, current::current_thread_id};
+
 static PERIODIC_TICKS: AtomicU64 = AtomicU64::new(0);
 const COUNT_PERIODIC_TICKS: bool =
     crate::build_info::NOHZ_FULL_MASK != 0 || cfg!(feature = "scheduler-tick-pause");
@@ -355,8 +358,8 @@ pub enum SchedulerTickPauseError {
     /// The caller cannot enter a yielding measurement window.
     #[error("a scoped tick pause requires local interrupts to be enabled")]
     InterruptsDisabled,
-    /// The local clockevent has no running tick available to pause.
-    #[error("the local scheduler tick is not available to pause")]
+    /// The caller has no scheduler identity or the local tick cannot be paused.
+    #[error("the local scheduler tick is not available to pause from this context")]
     TickUnavailable,
 }
 
@@ -366,7 +369,8 @@ pub enum SchedulerTickPauseError {
 /// to its FIFO peers. Sleep and one-shot deadline interrupts remain armed.
 /// Other runnable work on this CPU also runs without periodic scheduler service
 /// for the duration of the closure. Adaptive ticks and nested pauses are rejected.
-/// The original tick cadence is restored on return or unwind.
+/// The original tick cadence is restored on return, unwind, or exit of the
+/// thread that acquired the pause.
 #[cfg(feature = "scheduler-tick-pause")]
 pub fn with_scheduler_tick_paused<R>(
     run: impl FnOnce() -> R,
@@ -381,26 +385,34 @@ pub fn with_scheduler_tick_paused<R>(
         return Err(SchedulerTickPauseError::InterruptsDisabled);
     }
 
-    struct ResumeTick;
+    struct ResumeTick(ThreadId);
     impl Drop for ResumeTick {
         fn drop(&mut self) {
-            commit_local_clock_event(|clockevent| {
-                let action = clockevent
-                    .resume_paused_scheduler_tick(monotonic_now(), periodic_interval_nanos());
-                ((), action)
-            });
+            let _irq = crate::task::sync::IrqSaveGuard::new();
+            resume_scheduler_tick(self.0);
         }
     }
 
-    commit_local_clock_event(|clockevent| match clockevent.pause_scheduler_tick() {
+    let owner = current_thread_id().map_err(|_| SchedulerTickPauseError::TickUnavailable)?;
+    commit_local_clock_event(|clockevent| match clockevent.pause_scheduler_tick(owner) {
         Some(action) => (Ok(()), action),
         None => (
             Err(SchedulerTickPauseError::TickUnavailable),
             crate::clock_event::ClockEventAction::None,
         ),
     })?;
-    let _resume_tick = ResumeTick;
+    let _resume_tick = ResumeTick(owner);
     Ok(run())
+}
+
+/// Restores the periodic source if this thread owns the pause. The caller
+/// keeps local IRQs disabled through both the state change and reprogramming.
+#[cfg(feature = "scheduler-tick-pause")]
+pub(crate) fn resume_scheduler_tick(owner: ThreadId) {
+    let action = with_local_clock_event_mut(|clockevent| {
+        clockevent.resume_paused_scheduler_tick(owner, monotonic_now, periodic_interval_nanos())
+    });
+    apply_clock_event_action(action);
 }
 
 pub(crate) fn init_timer() {

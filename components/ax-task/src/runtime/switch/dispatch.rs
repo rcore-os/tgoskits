@@ -247,6 +247,8 @@ pub fn commit_current_exit(permit: ExitPermit) -> ! {
         // SAFETY: `scheduler_frame` owns the IRQ-off scheduler baton.
         unsafe { system.commit_prepared_current_exit(cpu.as_mut(), permit.system) }
     };
+    #[cfg(feature = "current-thread-exit-hook")]
+    task_runtime::on_current_thread_exit(thread);
     execute_switch_plan(&mut scheduler_frame, &mut decision);
     // An exited context is never re-enqueued, so returning here indicates a
     // broken architecture switch contract.

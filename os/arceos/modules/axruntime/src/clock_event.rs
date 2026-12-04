@@ -1,3 +1,5 @@
+#[cfg(any(test, feature = "scheduler-tick-pause"))]
+use ax_task::thread::ThreadId;
 use ax_task::time::{MonotonicDeadline, MonotonicInstant};
 
 /// Absolute finite deadline accepted by the physical clockevent.
@@ -101,7 +103,7 @@ enum TickStopReason {
     Idle,
     Active,
     #[cfg(any(test, feature = "scheduler-tick-pause"))]
-    Paused,
+    Paused(ThreadId),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -195,23 +197,28 @@ impl LocalClockEvent {
     }
 
     #[cfg(any(test, feature = "scheduler-tick-pause"))]
-    pub(crate) fn pause_scheduler_tick(&mut self) -> Option<ClockEventAction> {
+    pub(crate) fn pause_scheduler_tick(&mut self, owner: ThreadId) -> Option<ClockEventAction> {
         if self.phase == ClockEventPhase::Firing
             || !matches!(self.scheduler_tick, SchedulerTickState::Running { .. })
         {
             return None;
         }
-        Some(self.stop_scheduler_tick(TickStopReason::Paused))
+        Some(self.stop_scheduler_tick(TickStopReason::Paused(owner)))
     }
 
     #[cfg(any(test, feature = "scheduler-tick-pause"))]
     pub(crate) fn resume_paused_scheduler_tick(
         &mut self,
-        now: MonotonicInstant,
+        owner: ThreadId,
+        now: impl FnOnce() -> MonotonicInstant,
         interval_ns: u64,
     ) -> ClockEventAction {
-        if self.scheduler_tick_paused() {
-            self.restart_scheduler_tick(now, interval_ns)
+        if matches!(
+            self.scheduler_tick,
+            SchedulerTickState::Stopped { reason: TickStopReason::Paused(active_owner), .. }
+                if active_owner == owner
+        ) {
+            self.restart_scheduler_tick(now(), interval_ns)
         } else {
             ClockEventAction::None
         }
@@ -222,7 +229,7 @@ impl LocalClockEvent {
         matches!(
             self.scheduler_tick,
             SchedulerTickState::Stopped {
-                reason: TickStopReason::Paused,
+                reason: TickStopReason::Paused(_),
                 ..
             }
         )
@@ -752,15 +759,16 @@ mod tests {
 
     #[test]
     fn scoped_tick_pause_preserves_one_shots_and_survives_idle_exit() {
+        let owner = ax_task::thread::ThreadId::from_parts(0, 1);
         let mut event = LocalClockEvent::offline();
         event.online(deadline(100));
         event.publish_scheduler(1, Some(scheduler_deadline(140)));
 
         assert_eq!(
-            event.pause_scheduler_tick(),
+            event.pause_scheduler_tick(owner),
             Some(ClockEventAction::Program(deadline(140)))
         );
-        assert_eq!(event.pause_scheduler_tick(), None);
+        assert_eq!(event.pause_scheduler_tick(owner), None);
         assert_eq!(event.stop_scheduler_tick_for_idle(), ClockEventAction::None);
         assert_eq!(
             event.restart_scheduler_tick_after_idle(instant(120), 25),
@@ -775,7 +783,7 @@ mod tests {
             ClockEventAction::None
         );
         assert_eq!(
-            event.resume_paused_scheduler_tick(instant(149), 25),
+            event.resume_paused_scheduler_tick(owner, || instant(149), 25),
             ClockEventAction::Resume(deadline(150))
         );
         assert!(event.advance_periodic(instant(150), 25));

@@ -4,6 +4,7 @@ schema_version = 3
 run_order = [
     "general",
     "task-nohz-full",
+    "task-scheduler-tick-pause",
     "task-cpu-lifecycle",
     "iommu-dma",
     "x86-devices",
@@ -193,6 +194,16 @@ arches = ["aarch64"]
 id = "task-nohz-full"
 name = "adaptive FIFO ticks, one-shot timers and remote tick restart"
 entry = "crate::task::nohz_full::run"
+category = "task"
+
+# The scoped pause requires one CPU and conflicts with adaptive ticks.
+[batches.task-scheduler-tick-pause]
+arches = ["aarch64"]
+
+[[batches.task-scheduler-tick-pause.tests]]
+id = "task-scheduler-tick-pause"
+name = "scoped tick pause resumes on return and owner exit"
+entry = "crate::task::scheduler_tick_pause::run"
 category = "task"
 
 [batches.task-cpu-lifecycle]

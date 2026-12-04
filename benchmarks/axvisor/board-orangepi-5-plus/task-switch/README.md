@@ -66,7 +66,16 @@ flowchart TD
 
 ### 3.1 构建配置
 
-要在采样窗口暂停客户机周期调度 tick，在工作区内复制 `latency/` 配置目录，将复制目录的 `guest-build.toml` 设置如下。单 vCPU 和客户机绑核继续使用原配置，宿主周期由 `host.toml` 独立决定。
+要在采样窗口暂停客户机周期调度 tick，从仓库根目录复制 `latency/` 配置。后续命令在同一个 shell 中使用 `pause_config`。
+
+```bash
+bench=benchmarks/axvisor/board-orangepi-5-plus/task-switch
+mkdir -p target
+pause_config=$(mktemp -d target/task-switch-paused.XXXXXX)
+cp "$bench"/latency/*.toml "$pause_config/"
+```
+
+在 `"$pause_config/guest-build.toml"` 中启用暂停 feature，并设置 10 ms 的客户机周期。以下字段覆盖原值，其余字段沿用复制后的配置。客户机仍使用单 vCPU 和原有绑核，宿主周期由 `host.toml` 独立设置。
 
 ```toml
 features = ["bench-pause-scheduler-tick"]
@@ -94,6 +103,16 @@ cargo xtask ktest board -p axvm --test task_switch -b orangepi-5-plus \
   --config benchmarks/axvisor/board-orangepi-5-plus/task-switch/build-aarch64-unknown-none-softfloat.toml \
   --board-config benchmarks/axvisor/board-orangepi-5-plus/task-switch/board-orangepi-5-plus-task-switch.toml
 ```
+
+运行采样窗口停 tick 版时，使用上一节复制的宿主构建配置和板卡运行配置。`xtask` 会读取 `run.toml` 同目录的 `guest-builds.toml`，从而构建刚才修改的客户机。
+
+```bash
+cargo xtask ktest board -p axvm --test task_switch -b orangepi-5-plus \
+  --config "$pause_config/host.toml" \
+  --board-config "$pause_config/run.toml"
+```
+
+检查板卡日志。三轮采样各应输出一行 `TASK_SWITCH_WINDOW_IRQS periodic=0 timer=…`，并最终出现 `AXTEST_SUITE_OK`。`timer` 记录进入调度服务的计时器事件。即使套件通过，缺少任一轮的窗口日志也表示停 tick 版复现失败。
 
 纯算术换算（`convert::ticks_to_nanos()`、`convert::cpu_freq_hz()`、`convert::div_round()`）可以从对应单元测试确定性验证，不需要读取硬件寄存器：
 
