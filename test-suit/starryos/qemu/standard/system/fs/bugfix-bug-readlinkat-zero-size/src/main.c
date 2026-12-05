@@ -55,6 +55,10 @@ int main(void)
     ret = raw_readlinkat(AT_FDCWD, link_path, NULL, 0);
     check(ret == -1 && errno == EINVAL, "readlinkat NULL buffer with size 0 fails EINVAL");
 
+    ret = raw_readlinkat(AT_FDCWD, NULL, buf, 0);
+    check(ret == -1 && errno == EINVAL && buf[0] == 0x5a,
+          "size 0 readlinkat rejects length before loading a NULL path");
+
     memset(buf, 0, sizeof(buf));
     ret = raw_readlinkat(AT_FDCWD, link_path, buf, 4);
     check(ret == 4, "readlinkat truncates to caller buffer size");
