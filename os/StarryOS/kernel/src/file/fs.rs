@@ -2,13 +2,13 @@ use alloc::{borrow::Cow, boxed::Box, string::ToString, sync::Arc, vec::Vec};
 use core::{
     ffi::c_int,
     hint::likely,
-    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering},
 };
 
 use ax_fs_ng::vfs::{FileBackend, FileFlags, FsContext};
 use axfs_ng_vfs::{
     DetachedMount, DirectoryCursor, DirectoryReadState, Location, Metadata, MountUseGuard,
-    NodeFlags, PinnedLocation, VfsResult,
+    NodeFlags, NodeType, PinnedLocation, VfsResult,
 };
 use axpoll::{IoEvents, Pollable};
 use linux_raw_sys::{
@@ -219,6 +219,7 @@ pub struct File {
     device: Option<Arc<DeviceOpen>>,
     poll_source: Option<Arc<dyn Pollable + Send + Sync>>,
     nonblock: AtomicBool,
+    owner: AtomicI32,
     detached_mount: Option<DetachedMount>,
     _mount_use: MountUseGuard,
 }
@@ -298,9 +299,18 @@ impl File {
             device,
             poll_source,
             nonblock: AtomicBool::new(false),
+            owner: AtomicI32::new(0),
             detached_mount: None,
             _mount_use: mount_use,
         })
+    }
+
+    fn owner_state(&self) -> StarryResult<&AtomicI32> {
+        // File also wraps devices and path-only handles, which keep their prior behavior.
+        if self.inner.is_path() || self.inner.location().node_type() != NodeType::RegularFile {
+            return Err(StarryError::NotATty);
+        }
+        Ok(&self.owner)
     }
 
     pub fn inner(&self) -> &ax_fs_ng::File {
@@ -430,6 +440,15 @@ impl FileLike for File {
 
     fn nonblocking(&self) -> bool {
         self.nonblock.load(Ordering::Acquire)
+    }
+
+    fn owner(&self) -> StarryResult<i32> {
+        Ok(self.owner_state()?.load(Ordering::Acquire))
+    }
+
+    fn set_owner(&self, owner: i32) -> StarryResult {
+        self.owner_state()?.store(owner, Ordering::Release);
+        Ok(())
     }
 
     fn append(&self) -> bool {
