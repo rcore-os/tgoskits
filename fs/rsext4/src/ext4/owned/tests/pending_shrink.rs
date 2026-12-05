@@ -30,7 +30,7 @@ const LATER: &[u8] = b"later";
 /// size.
 const RANGE_OFFSET: u64 = 50;
 /// Forces the shrink to restart.
-const SMALL_JOURNAL_BLOCKS: u32 = 30;
+pub(super) const SMALL_JOURNAL_BLOCKS: u32 = 30;
 /// Holds the worst-case reservations of a rename over the file and of an
 /// extent write that allocates.
 const LATER_JOURNAL_BLOCKS: u32 = 256;
@@ -271,7 +271,7 @@ fn fragmented_shared_file() -> (TestMount, InodeNumber, Vec<u8>) {
 }
 
 /// Checkpoints the journal and installs a smaller one in its place.
-fn install_journal(mount: &mut TestMount, maxlen: u32) {
+pub(super) fn install_journal(mount: &mut TestMount, maxlen: u32) {
     mount.filesystem.sync_filesystem(&mut mount.device).unwrap();
     mount.device.flush().unwrap();
     let start = mount.filesystem.journal_sb_block_start.unwrap();

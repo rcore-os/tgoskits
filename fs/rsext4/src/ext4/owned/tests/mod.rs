@@ -17,6 +17,7 @@ mod inode_writeback;
 mod metadata;
 mod pending_shrink;
 mod read;
+mod reap_unwritten;
 mod split_power_loss;
 mod write;
 

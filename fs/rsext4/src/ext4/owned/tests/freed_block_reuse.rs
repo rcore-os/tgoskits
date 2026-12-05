@@ -37,7 +37,7 @@ pub(super) fn new_file(mount: &mut TestMount, name: &str) -> InodeNumber {
         .number
 }
 
-fn commit(mount: &mut TestMount) {
+pub(super) fn commit(mount: &mut TestMount) {
     mount.filesystem.sync_filesystem(&mut mount.device).unwrap();
     mount.device.flush().unwrap();
 }
@@ -69,7 +69,7 @@ fn free(mount: &mut TestMount, number: InodeNumber, how: Free) {
 
 /// Creates a later file of `0x22` bytes over the lowest free blocks. Each
 /// block is allocated alone, since a long run would pass over a short hole.
-fn write_later_file(mount: &mut TestMount, name: &str) -> InodeNumber {
+pub(super) fn write_later_file(mount: &mut TestMount, name: &str) -> InodeNumber {
     let later = new_file(mount, name);
     for offset in (0..LATER).step_by(BLOCK) {
         mount
@@ -87,7 +87,7 @@ fn bytes_of(mount: &mut TestMount, number: InodeNumber, length: usize) -> Vec<u8
 }
 
 /// Every byte range of the device that holds `number`, as block numbers.
-fn blocks_of(mount: &mut TestMount, number: InodeNumber) -> Vec<u64> {
+pub(super) fn blocks_of(mount: &mut TestMount, number: InodeNumber) -> Vec<u64> {
     let map = mount
         .inode_extents(number, 0, 1 << 30, FileExtentTarget::Data, 1024)
         .unwrap();
