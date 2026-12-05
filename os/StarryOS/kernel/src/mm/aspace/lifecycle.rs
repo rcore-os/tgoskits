@@ -1080,28 +1080,11 @@ impl MmPin {
     }
 
     fn resolve_page_fault_plan(&self, plan: PageFaultPlan, vaddr: VirtAddr) -> FaultResult {
-        // Allocation, file I/O and page-cache reservation happen with no
-        // address-space metadata lock held. The apply phase below rechecks the
-        // exact VMA epoch and PTE preimage before publishing anything.
-        let base_epoch = plan.base_epoch;
-        let range_start = plan.range.start;
-        let preimage = plan.preimage;
-        let prepared = { AddrSpace::prepare_page_fault_with_pin(plan, Some(self)) };
-        let prepared = match prepared {
+        // Allocation, file I/O and page-cache reservation happen outside
+        // the MM lock. Revalidation gates both error reporting and apply.
+        let prepared = match AddrSpace::prepare_page_fault_with_pin(plan, Some(self)) {
             Ok(prepared) => prepared,
-            Err(result) => {
-                // A competing fault can retire the old COW owner before
-                // preparation looks it up. An error from that obsolete view
-                // must not become a signal against the replacement mapping.
-                let aspace = self.0.aspace.lock();
-                return if aspace.vm_epoch() != base_epoch
-                    || !preimage.matches(range_start, &aspace.pt)
-                {
-                    FaultResult::Retry
-                } else {
-                    result
-                };
-            }
+            Err(result) => return result,
         };
         let mut attempt = prepared.into_apply_attempt();
         let outcome = {
