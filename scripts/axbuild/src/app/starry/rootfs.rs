@@ -94,9 +94,10 @@ async fn prepare_default_qemu_app_rootfs(
         if rootfs_path == default_rootfs {
             // An explicit reference to the default image still needs Starry's
             // init and console overlay before case assets are copied from it.
-            return rootfs::ensure_rootfs_in_tmp_dir(workspace_root, target_dir, arch, target)
-                .await
-                .map(PreparedAppRootfs::borrowed);
+            let default_rootfs =
+                rootfs::ensure_rootfs_in_tmp_dir(workspace_root, target_dir, arch, target).await?;
+            rootfs::ensure_apk_region_in_rootfs(&default_rootfs)?;
+            return Ok(PreparedAppRootfs::borrowed(default_rootfs));
         }
         crate::image::storage::ensure_optional_managed_rootfs(
             workspace_root,
@@ -112,6 +113,9 @@ async fn prepare_default_qemu_app_rootfs(
     let default_rootfs =
         rootfs::ensure_rootfs_in_tmp_dir(workspace_root, target_dir, arch, target).await?;
     let run = create_default_app_rootfs_run(workspace_root, app, &default_rootfs, &rootfs_path)?;
+    // Prebuild scripts read /etc/apk/repositories from this per-run image, so
+    // align the mirror before they execute.
+    rootfs::ensure_apk_region_in_rootfs(&run.rootfs_path)?;
     inject::set_directory_owner_and_mode(&run.rootfs_path, "/root", 0, 0, 0o700)?;
 
     let prepare_result = (|| -> anyhow::Result<()> {
