@@ -200,7 +200,7 @@ impl Ext4FileSystem {
         Ok(())
     }
 
-    fn sync_superblock_if_dirty<B: BlockIo>(
+    pub(super) fn sync_superblock_if_dirty<B: BlockIo>(
         &mut self,
         block_dev: &mut Jbd2Dev<B>,
     ) -> Ext4Result<()> {

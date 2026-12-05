@@ -4,6 +4,7 @@ use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::convert::TryInto;
 
 use crate::{
+    blockdev::FreedBlocks,
     bmalloc::AbsoluteBN,
     config::*,
     endian::*,
@@ -101,6 +102,7 @@ pub(crate) struct Jbd2RunningTransaction {
     pub(crate) phase: Jbd2RunningTransactionPhase,
     pub(crate) updates: Vec<Jbd2Update>,
     pub(crate) revoked_blocks: Vec<AbsoluteBN>,
+    pub(crate) freed_blocks: FreedBlocks,
 }
 
 /// Commit phases that mirror Linux JBD2's single commit-thread transitions.
@@ -120,6 +122,7 @@ pub(crate) struct Jbd2CommittingTransaction {
     pub(crate) phase: Jbd2CommitPhase,
     pub(crate) updates: Arc<[Jbd2Update]>,
     pub(crate) revoked_blocks: Arc<[AbsoluteBN]>,
+    pub(crate) freed_blocks: FreedBlocks,
 }
 
 /// One transaction whose commit record is durable but whose home writes may
