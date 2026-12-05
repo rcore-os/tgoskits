@@ -600,7 +600,10 @@ fn dup_fd_min(
     if min_fd as u64 >= max_nofile {
         return Err(StarryError::InvalidInput);
     }
-    let max_nofile = max_nofile as i32;
+    // The table holds at most `AX_FILE_LIMIT` slots, so clamp the iteration
+    // bound instead of letting an unbounded RLIMIT_NOFILE wrap to a negative
+    // `i32` range.
+    let max_nofile = max_nofile.min(crate::task::AX_FILE_LIMIT as u64) as i32;
     let current_fd_table = crate::file::current_fd_table();
     let mut fd_table = current_fd_table.write();
     for candidate in min_fd..max_nofile {

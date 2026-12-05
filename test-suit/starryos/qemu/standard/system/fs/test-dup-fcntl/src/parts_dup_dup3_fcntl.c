@@ -180,7 +180,7 @@ static int check_nofile_allocation_limits(void)
     if (fail) return fail;
 
     errno = 0;
-    int beyond = dup3(1, 1000, 0);
+    int beyond = syscall(SYS_dup3, 1, 1000, 0);
     int beyond_errno = errno;
     CHECK_ERR_SAVED(beyond, beyond_errno, EBADF, "dup3 目标超出软上限 -> EBADF");
     if (beyond >= 0) {
@@ -197,7 +197,7 @@ static int check_nofile_allocation_limits(void)
     if (beyond2 >= 0) close(beyond2);
 
     close(63);
-    int boundary = dup3(1, 63, O_CLOEXEC);
+    int boundary = syscall(SYS_dup3, 1, 63, O_CLOEXEC);
     CHECK_RET(boundary, 63, "dup3 目标等于软上限减一 -> 63");
     if (boundary >= 0) {
         int flags = fcntl(boundary, F_GETFD);
@@ -207,13 +207,18 @@ static int check_nofile_allocation_limits(void)
     }
 
     errno = 0;
-    CHECK_ERR(fcntl(1, F_DUPFD, 64), EINVAL, "F_DUPFD 起点等于软上限 -> EINVAL");
+    CHECK_ERR(syscall(SYS_fcntl, 1, F_DUPFD, 64), EINVAL,
+              "F_DUPFD 起点等于软上限 -> EINVAL");
     errno = 0;
-    CHECK_ERR(fcntl(1, F_DUPFD, 65), EINVAL, "F_DUPFD 起点大于软上限 -> EINVAL");
+    CHECK_ERR(syscall(SYS_fcntl, 1, F_DUPFD, 65), EINVAL,
+              "F_DUPFD 起点大于软上限 -> EINVAL");
+    errno = 0;
+    CHECK_ERR(syscall(SYS_fcntl, 1, F_DUPFD_CLOEXEC, 64), EINVAL,
+              "F_DUPFD_CLOEXEC 起点等于软上限 -> EINVAL");
 
     CHECK_RET(dup2(1, 63), 63, "占用软上限内最后一个描述符");
     errno = 0;
-    int full = fcntl(1, F_DUPFD, 63);
+    int full = syscall(SYS_fcntl, 1, F_DUPFD, 63);
     int full_errno = errno;
     if (full >= 0) close(full);
     CHECK_ERR_SAVED(full, full_errno, EMFILE,
@@ -221,6 +226,23 @@ static int check_nofile_allocation_limits(void)
     close(63);
 
     CHECK_RET(setrlimit(RLIMIT_NOFILE, &saved), 0, "恢复原 RLIMIT_NOFILE");
+
+    /* A soft limit above i32::MAX must not wrap the allocation range. */
+    struct rlimit unbounded = saved;
+    unbounded.rlim_cur = RLIM_INFINITY;
+    unbounded.rlim_max = RLIM_INFINITY;
+    errno = 0;
+    if (setrlimit(RLIMIT_NOFILE, &unbounded) == 0) {
+        errno = 0;
+        int dupfd = syscall(SYS_fcntl, 1, F_DUPFD, 0);
+        int dupfd_errno = errno;
+        if (dupfd >= 0) close(dupfd);
+        if (dupfd < 0) errno = dupfd_errno;
+        CHECK(dupfd >= 0, "超大 RLIMIT_NOFILE 下 F_DUPFD(0) 仍能分配");
+        CHECK_RET(setrlimit(RLIMIT_NOFILE, &saved), 0, "恢复原 RLIMIT_NOFILE");
+    } else {
+        TEST_SKIP("无法提升硬上限，跳过超大 RLIMIT_NOFILE 检查");
+    }
     return fail;
 }
 
