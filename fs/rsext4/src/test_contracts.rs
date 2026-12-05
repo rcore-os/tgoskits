@@ -1199,6 +1199,8 @@ fn rsext4_tool_layout_and_blockgroup_disk_rules_hold() {
     assert!(tool::is_numbers_power(1, 3));
     assert!(tool::is_numbers_power(27, 3));
     assert!(!tool::is_numbers_power(28, 3));
+    // Zero is a multiple of every base, so a loop that divides it never ends.
+    assert!(!tool::is_numbers_power(0, 3));
     assert!(tool::need_redundant_backup(0));
     assert!(tool::need_redundant_backup(1));
     assert!(tool::need_redundant_backup(3 * 3 * 3));
