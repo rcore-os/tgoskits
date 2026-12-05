@@ -10,7 +10,8 @@ pub use buffer::BlockBuffer;
 pub(crate) use data::FileDataEndpoint;
 pub use journal::{CommitReceipt, ForkBlockIo, Jbd2Dev, Jbd2RunState, PreparedCommit, SyncTicket};
 pub(crate) use journal::{
-    MetadataReadVersion, ReservedJournalHandle, TransactionCredits, TransactionHandleExtension,
+    FreedBlocks, MetadataReadVersion, ReservedJournalHandle, TransactionCredits,
+    TransactionHandleExtension,
 };
 pub(crate) use read::MetadataBlockRead;
 

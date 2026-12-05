@@ -30,7 +30,7 @@ const LATER: &[u8] = b"later";
 /// size.
 const RANGE_OFFSET: u64 = 50;
 /// Forces the shrink to restart.
-const SMALL_JOURNAL_BLOCKS: u32 = 30;
+pub(super) const SMALL_JOURNAL_BLOCKS: u32 = 30;
 /// Holds the worst-case reservations of a rename over the file and of an
 /// extent write that allocates.
 const LATER_JOURNAL_BLOCKS: u32 = 256;
@@ -271,7 +271,7 @@ fn fragmented_shared_file() -> (TestMount, InodeNumber, Vec<u8>) {
 }
 
 /// Checkpoints the journal and installs a smaller one in its place.
-fn install_journal(mount: &mut TestMount, maxlen: u32) {
+pub(super) fn install_journal(mount: &mut TestMount, maxlen: u32) {
     mount.filesystem.sync_filesystem(&mut mount.device).unwrap();
     mount.device.flush().unwrap();
     let start = mount.filesystem.journal_sb_block_start.unwrap();
@@ -462,7 +462,7 @@ fn resumed_resize_with_background_commits_waits_for_the_commit() {
 
 /// Seals and commits the running transaction, and checkpoints the journal
 /// when it asks for that, as a background worker does.
-fn drive_journal_progress(mount: &mut TestMount) {
+pub(super) fn drive_journal_progress(mount: &mut TestMount) {
     let mut receipt = mount
         .prepare_writeback_progress_for_checkpoint()
         .unwrap()
@@ -493,7 +493,7 @@ fn assert_power_loss_keeps(mount: &mut TestMount, number: InodeNumber, original:
 
 /// Mounts a copy of what has reached the device, as after a power loss: the
 /// journal replays what was committed, and nothing else survives.
-fn power_loss(mount: &mut TestMount) -> TestMount {
+pub(super) fn power_loss(mount: &mut TestMount) -> TestMount {
     let blocks = 64 * 1024 * 1024 / BLOCK;
     let mut bytes = alloc::vec![0; (blocks * BLOCK) as usize];
     mount

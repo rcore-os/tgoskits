@@ -1,3 +1,5 @@
+use alloc::collections::BTreeSet;
+
 use super::{
     xattr::{external_store_revoke_records, read_external_store, release_external_store},
     *,
@@ -86,6 +88,28 @@ impl InodeOwnedBlocks {
     fn revoke_records(&self) -> usize {
         self.metadata.len()
     }
+
+    /// The number of block groups the blocks lie in.
+    fn group_count(&self, fs: &Ext4FileSystem) -> Ext4Result<usize> {
+        let mut groups = BTreeSet::new();
+        for block in self.data.iter().chain(&self.metadata) {
+            groups.insert(fs.block_allocator.global_to_group(*block)?.0);
+        }
+        Ok(groups.len())
+    }
+}
+
+/// The blocks of every extent, written or unwritten. An unwritten extent maps
+/// no data yet and may lie past the file size, but the inode still owns it.
+fn extent_blocks(extents: &[Ext4Extent]) -> Ext4Result<Vec<AbsoluteBN>> {
+    let mut blocks = Vec::new();
+    for extent in extents {
+        let start = AbsoluteBN::new(extent.start_block());
+        for offset in 0..extent.len() {
+            blocks.push(start.checked_add(offset)?);
+        }
+    }
+    Ok(blocks)
 }
 
 fn inode_owned_blocks<B: BlockIo>(
@@ -96,9 +120,8 @@ fn inode_owned_blocks<B: BlockIo>(
 ) -> Ext4Result<InodeOwnedBlocks> {
     ensure_inode_free_is_supported(fs, inode)?;
     let mut mapped_blocks: Vec<AbsoluteBN> = if inode.uses_extents() {
-        resolve_inode_blocks(fs, block_dev, inode_num, inode)?
-            .into_values()
-            .collect()
+        let extents = ExtentTree::with_filesystem(inode, fs, inode_num).all_extents(block_dev)?;
+        extent_blocks(&extents)?
     } else {
         crate::indirect::collect_legacy_inode_ownership(fs, block_dev, inode_num, inode)?
             .into_data_blocks()
@@ -154,6 +177,7 @@ fn reap_transaction_credits(
     inode: &Ext4Inode,
     has_external_xattr: bool,
     revoke_records: usize,
+    group_count: usize,
 ) -> Ext4Result<TransactionCredits> {
     let block_size = u32::try_from(fs.superblock.block_size())
         .map_err(|_| Ext4Error::corrupted().with_operation("orphan:reap_block_size"))?;
@@ -177,13 +201,43 @@ fn reap_transaction_credits(
     let data_credits = owned_blocks
         .div_ceil(sectors_per_block)
         .clamp(2, REAP_MAX_TRANSACTION_DATA);
+    // Each group's block bitmap and descriptor change in this transaction.
+    // Loading the bitmaps may also write out ones that were dirty before, as
+    // far as the cache has no room. The base has room for the two bitmaps
+    // loaded for the inode and an external xattr.
+    let cache = fs.bitmap_cache.stats();
+    let evicted = (cache.total_entries.saturating_add(group_count))
+        .saturating_sub(cache.max_entries)
+        .min(cache.dirty_entries);
+    let group_credits = group_count
+        .checked_mul(2)
+        .and_then(|credits| credits.checked_add(evicted))
+        .ok_or_else(Ext4Error::overflow)?;
     let metadata_credits = REAP_BASE_TRANSACTION_CREDITS
-        .checked_add(usize::try_from(data_credits).map_err(|_| Ext4Error::overflow())?)
+        .checked_add(
+            usize::try_from(data_credits)
+                .map_err(|_| Ext4Error::overflow())?
+                .max(group_credits),
+        )
         .ok_or_else(Ext4Error::overflow)?;
     Ok(TransactionCredits::metadata_with_revokes(
         metadata_credits,
         revoke_records,
     ))
+}
+
+fn owned_reap_credits(
+    fs: &Ext4FileSystem,
+    inode: &Ext4Inode,
+    has_external_xattr: bool,
+    xattr_revoke_records: usize,
+    owned_blocks: &InodeOwnedBlocks,
+) -> Ext4Result<TransactionCredits> {
+    let revoke_records = xattr_revoke_records
+        .checked_add(owned_blocks.revoke_records())
+        .ok_or_else(Ext4Error::overflow)?;
+    let group_count = owned_blocks.group_count(fs)?;
+    reap_transaction_credits(fs, inode, has_external_xattr, revoke_records, group_count)
 }
 
 fn flush_reap_metadata<B: BlockIo>(
@@ -255,15 +309,23 @@ pub fn reap_unlinked_inode<B: BlockIo>(
     // crash after mapping removal simply resumes the final reap on mount.
     truncate_legacy_indirect_mapping_before_free(fs, block_dev, inode_num, &mut inode)?;
     let external_xattr = read_external_store(block_dev, fs, &inode)?;
-    let owned_blocks = inode_owned_blocks(fs, block_dev, inode_num, &mut inode)?;
-    let credits = reap_transaction_credits(
-        fs,
-        &inode,
-        external_xattr.is_some(),
-        external_store_revoke_records(external_xattr.as_ref())
-            .checked_add(owned_blocks.revoke_records())
-            .ok_or_else(Ext4Error::overflow)?,
-    )?;
+    let mut owned_blocks = inode_owned_blocks(fs, block_dev, inode_num, &mut inode)?;
+    let xattr_revokes = external_store_revoke_records(external_xattr.as_ref());
+    let has_xattr = external_xattr.is_some();
+    let mut credits = owned_reap_credits(fs, &inode, has_xattr, xattr_revokes, &owned_blocks)?;
+    // A file in more groups than one transaction can hold loses its mappings
+    // first, in as many transactions as that takes. It stays orphaned, as a
+    // legacy inode does above.
+    if inode.is_file()
+        && inode.uses_extents()
+        && let Some(limit) = block_dev.transaction_credit_limit()?
+        && block_dev.transaction_credit_cost(credits)? > limit
+    {
+        crate::file::truncate_inode_for_reap(block_dev, fs, inode_num)?;
+        inode = fs.get_inode_by_num(block_dev, inode_num)?;
+        owned_blocks = inode_owned_blocks(fs, block_dev, inode_num, &mut inode)?;
+        credits = owned_reap_credits(fs, &inode, has_xattr, xattr_revokes, &owned_blocks)?;
+    }
     let counters_before = fs.group_counter_snapshot();
 
     fs.with_metadata_transaction(block_dev, credits, |fs, block_dev| {
