@@ -35,7 +35,7 @@ use crate::{
     device::DeviceDriver,
     file::{
         File as KernelFile, FileDescriptor, FileDescriptorReservation, FileLike, IoDst, IoSrc,
-        Kstat,
+        Kstat, StatfsIdentity,
     },
     mm::SharedMapping,
     sync::Mutex,
@@ -457,6 +457,10 @@ impl Pollable for Card0File {
 }
 
 impl FileLike for Card0File {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        self.base.statfs_identity()
+    }
+
     fn validate_write_access(&self) -> StarryResult {
         self.base.validate_write_access()
     }
