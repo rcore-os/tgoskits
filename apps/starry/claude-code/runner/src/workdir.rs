@@ -1,9 +1,10 @@
-//! Ownership-safe temporary workdir guard shared by Level 2 and Level 3 scenarios.
+//! Ownership-safe temporary workdir guard and shared offline Claude CLI helpers.
 
 use std::{
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
+    process::Command,
 };
 
 /// Owns a freshly created workdir (`home/` and `work/` subdirectories) and removes
@@ -79,9 +80,73 @@ impl Drop for WorkdirGuard {
     }
 }
 
+/// Builds a `Command` for `claude_bin` with isolated `HOME`, proxy variables scrubbed,
+/// and offline auto-update/telemetry disabled against loopback `base_url`.
+pub fn configure_offline_claude_cmd(
+    claude_bin: &str,
+    home_dir: &Path,
+    work_dir: &Path,
+    base_url: &str,
+    api_key: &str,
+) -> Command {
+    let path_env =
+        std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin:/sbin".into());
+    let mut cmd = Command::new(claude_bin);
+    cmd.current_dir(work_dir);
+    for key in [
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "ANTHROPIC_AUTH_TOKEN",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd.env("HOME", home_dir).envs([
+        ("PATH", path_env.as_str()),
+        ("SHELL", "/bin/bash"),
+        ("NO_PROXY", "127.0.0.1,localhost"),
+        ("no_proxy", "127.0.0.1,localhost"),
+        ("ANTHROPIC_BASE_URL", base_url),
+        ("ANTHROPIC_API_KEY", api_key),
+        ("DISABLE_AUTOUPDATER", "1"),
+        ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+        ("DISABLE_TELEMETRY", "1"),
+        ("DISABLE_ERROR_REPORTING", "1"),
+        ("IS_SANDBOX", "1"),
+    ]);
+    cmd
+}
+
+/// Single-quotes a filesystem path for POSIX shell commands.
+pub fn shell_quote(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('\'');
+    for ch in raw.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_quote_handles_spaces_and_single_quotes() {
+        assert_eq!(
+            shell_quote(Path::new("/tmp/a b/c'd.c")),
+            "'/tmp/a b/c'\\''d.c'"
+        );
+    }
 
     #[test]
     fn workdir_guard_refuses_existing_directory_without_deleting_contents() {

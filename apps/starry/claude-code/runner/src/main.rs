@@ -4,6 +4,7 @@ mod http;
 mod json;
 mod l2;
 mod l3;
+mod l4;
 mod mock;
 mod pty;
 mod workdir;
@@ -42,7 +43,7 @@ where
 fn dispatch() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let Some(subcmd) = args.next() else {
-        return Err("usage: claude-code-runner <l2|l3> [options]".to_string());
+        return Err("usage: claude-code-runner <l2|l3|l4> [options]".to_string());
     };
 
     match subcmd.as_str() {
@@ -54,8 +55,12 @@ fn dispatch() -> Result<(), String> {
             let (workdir, claude_bin) = parse_common_args("l3", args)?;
             l3::run_l3(workdir, &claude_bin)
         }
+        "l4" => {
+            let (workdir, claude_bin) = parse_common_args("l4", args)?;
+            l4::run_l4(workdir, &claude_bin)
+        }
         other => Err(format!(
-            "unknown subcommand '{other}'; expected 'l2' or 'l3'"
+            "unknown subcommand '{other}'; expected 'l2', 'l3', or 'l4'"
         )),
     }
 }

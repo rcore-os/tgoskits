@@ -691,7 +691,8 @@ mod tests {
         let mut cmd = Command::new("/bin/sh");
         cmd.args([
             "-c",
-            "trap 'echo GOT_WINCH' WINCH; echo READY; read line; echo ECHO:$line",
+            "got=0; trap 'got=1; echo GOT_WINCH' WINCH; echo READY; while ! read line; do [ \
+             \"$got\" -eq 1 ] || exit 1; got=0; done; echo ECHO:$line",
         ]);
         let mut pty = PtySession::spawn(cmd, 40, 120).expect("spawn sh in PTY");
         pty.wait_until("READY", Duration::from_secs(5), |s| s.contains("READY"))

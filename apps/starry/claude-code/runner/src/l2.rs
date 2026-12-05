@@ -8,8 +8,8 @@ use std::{
 
 use crate::{
     json::Value,
-    mock::{MockRequest, MockResponse, MockServer, ToolCall, ToolResult},
-    workdir::WorkdirGuard,
+    mock::{MockRequest, MockResponse, MockServer, MockStats, ToolCall, ToolResult},
+    workdir::{WorkdirGuard, configure_offline_claude_cmd, shell_quote},
 };
 
 const API_KEY: &str = "sk-ant-test-dummy";
@@ -19,21 +19,6 @@ const EXPECTED_HELLO_OK: &str = "CLAUDE_L2_HELLO_OK";
 const EXPECTED_TASK_DONE: &str = "CLAUDE_L2_TASK_DONE";
 const EXPECTED_HELLO_C: &str = "#include <stdio.h>\nint main(void) {\n    \
                                 printf(\"CLAUDE_L2_HELLO_OK\\n\");\n    return 0;\n}\n";
-
-fn shell_quote(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    let mut out = String::with_capacity(raw.len() + 2);
-    out.push('\'');
-    for ch in raw.chars() {
-        if ch == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(ch);
-        }
-    }
-    out.push('\'');
-    out
-}
 
 fn bad_req(msg: impl Into<String>) -> MockResponse {
     MockResponse::JsonError {
@@ -53,11 +38,11 @@ fn handle_l2_request(req: &MockRequest, hello_c: &Path, hello_bin: &Path) -> Moc
             message: format!("unexpected {} {}", req.method, req.path),
         };
     }
+    if req.headers.get("anthropic-version").map(String::as_str) != Some("2023-06-01") {
+        return bad_req("missing or invalid anthropic-version header");
+    }
     if !req.stream {
         return bad_req("expected stream=true");
-    }
-    if req.headers.get("anthropic-version").map(String::as_str) != Some("2023-06-01") {
-        return bad_req("missing/unexpected anthropic-version header");
     }
     if req
         .body_json
@@ -67,62 +52,87 @@ fn handle_l2_request(req: &MockRequest, hello_c: &Path, hello_bin: &Path) -> Moc
     {
         return bad_req("missing messages array");
     }
-    if !req.tools.iter().any(|t| t == "Write") || !req.tools.iter().any(|t| t == "Bash") {
-        return bad_req(format!("missing Write/Bash in tools: {:?}", req.tools));
+    for required in ["Write", "Bash"] {
+        if !req.tools.iter().any(|t| t == required) {
+            return bad_req(format!("missing required tool '{required}' in request"));
+        }
     }
-    if req.tool_results.is_empty() {
-        return MockResponse::ToolUse(ToolCall {
-            id: WRITE_TOOL_ID.into(),
-            name: "Write".into(),
-            input: Value::obj([
-                ("file_path", hello_c.to_string_lossy().into_owned().into()),
-                ("content", EXPECTED_HELLO_C.into()),
-            ]),
-        });
-    }
+
     match (
         find_result(&req.tool_results, WRITE_TOOL_ID),
         find_result(&req.tool_results, BASH_TOOL_ID),
     ) {
-        (Some(wr), None) if !wr.is_error => MockResponse::ToolUse(ToolCall {
-            id: BASH_TOOL_ID.into(),
-            name: "Bash".into(),
-            input: Value::obj([(
-                "command",
-                format!(
-                    "gcc {} -o {} && {}",
-                    shell_quote(hello_c),
-                    shell_quote(hello_bin),
-                    shell_quote(hello_bin)
-                )
-                .into(),
-            )]),
-        }),
-        (Some(wr), Some(br))
-            if !wr.is_error && !br.is_error && br.content.contains(EXPECTED_HELLO_OK) =>
-        {
-            MockResponse::Text(EXPECTED_TASK_DONE.into())
+        (None, None) => {
+            if !req.tool_results.is_empty() {
+                return bad_req(format!("unexpected tool_results: {:?}", req.tool_results));
+            }
+            MockResponse::ToolUse(ToolCall {
+                id: WRITE_TOOL_ID.to_string(),
+                name: "Write".to_string(),
+                input: Value::obj([
+                    (
+                        "file_path",
+                        Value::String(hello_c.to_string_lossy().into_owned()),
+                    ),
+                    ("content", Value::String(EXPECTED_HELLO_C.to_string())),
+                ]),
+            })
         }
-        _ => bad_req(format!(
-            "unexpected L2 tool_results: {:?}",
-            req.tool_results
-        )),
+        (Some(write_res), None) => {
+            if write_res.is_error {
+                return bad_req(format!(
+                    "Write tool reported error: {}",
+                    write_res.content.trim()
+                ));
+            }
+            let cmd = format!(
+                "gcc -Wall -Wextra -Werror {} -o {} && {}",
+                shell_quote(hello_c),
+                shell_quote(hello_bin),
+                shell_quote(hello_bin)
+            );
+            MockResponse::ToolUse(ToolCall {
+                id: BASH_TOOL_ID.to_string(),
+                name: "Bash".to_string(),
+                input: Value::obj([("command", Value::String(cmd))]),
+            })
+        }
+        (Some(write_res), Some(bash_res)) => {
+            if write_res.is_error {
+                return bad_req(format!(
+                    "Write tool reported error: {}",
+                    write_res.content.trim()
+                ));
+            }
+            if bash_res.is_error {
+                return bad_req(format!(
+                    "Bash tool reported error: {}",
+                    bash_res.content.trim()
+                ));
+            }
+            if !bash_res.content.contains(EXPECTED_HELLO_OK) {
+                return bad_req(format!(
+                    "Bash tool_result missing '{EXPECTED_HELLO_OK}': {:?}",
+                    bash_res.content
+                ));
+            }
+            MockResponse::Text(format!("{EXPECTED_TASK_DONE}: {EXPECTED_HELLO_OK}"))
+        }
+        (None, Some(_)) => bad_req("received Bash tool_result without prior Write tool_result"),
     }
 }
 
 fn verify_disk_artifacts(hello_c: &Path, hello_bin: &Path) -> Result<(), String> {
-    let written =
+    let source =
         fs::read_to_string(hello_c).map_err(|e| format!("read {}: {e}", hello_c.display()))?;
-    if written != EXPECTED_HELLO_C {
+    if source != EXPECTED_HELLO_C {
         return Err(format!(
-            "hello.c mismatch:\nexpected:\n{EXPECTED_HELLO_C}\ngot:\n{written}"
+            "{} content mismatch:\nexpected: {EXPECTED_HELLO_C:?}\nactual:   {source:?}",
+            hello_c.display()
         ));
     }
     if !hello_bin.is_file() {
-        return Err(format!(
-            "compiled binary missing at {}",
-            hello_bin.display()
-        ));
+        return Err(format!("compiled binary missing: {}", hello_bin.display()));
     }
     let out = Command::new(hello_bin)
         .output()
@@ -141,11 +151,13 @@ fn verify_disk_artifacts(hello_c: &Path, hello_bin: &Path) -> Result<(), String>
     Ok(())
 }
 
-/// Runs the Level 2 non-interactive 3-turn task (`Write` -> `Bash` -> `end_turn`).
-pub fn run_l2(workdir_override: Option<PathBuf>, claude_bin: &str) -> Result<(), String> {
+/// Runs the Level 2 non-interactive 3-turn task (`Write` -> `Bash` -> `end_turn`) and
+/// returns verified `MockStats` without printing the L2 pass banner (reused by L4 `D2_SHELL`).
+pub fn run_l2_checked(
+    workdir_override: Option<PathBuf>,
+    claude_bin: &str,
+) -> Result<MockStats, String> {
     let guard = WorkdirGuard::create(workdir_override, "claude-l2")?;
-    println!("L2 workdir: {}", guard.root().display());
-
     let work_dir = guard.work_dir();
     let (hello_c, hello_bin) = (work_dir.join("hello.c"), work_dir.join("hello"));
     let (c_mock, bin_mock) = (hello_c.clone(), hello_bin.clone());
@@ -153,41 +165,14 @@ pub fn run_l2(workdir_override: Option<PathBuf>, claude_bin: &str) -> Result<(),
         handle_l2_request(req, &c_mock, &bin_mock)
     })?;
     let base_url = format!("http://127.0.0.1:{}", server.port());
-    let path_env =
-        std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin:/sbin".into());
     let prompt = format!(
         "Write a C program hello.c in {}, compile it with gcc, run it, and report the output.",
         work_dir.display()
     );
 
-    let mut cmd = Command::new(claude_bin);
-    cmd.current_dir(&work_dir);
-    for key in [
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "ANTHROPIC_AUTH_TOKEN",
-    ] {
-        cmd.env_remove(key);
-    }
+    let mut cmd =
+        configure_offline_claude_cmd(claude_bin, &guard.home_dir(), &work_dir, &base_url, API_KEY);
     let output = cmd
-        .env("HOME", guard.home_dir())
-        .envs([
-            ("PATH", path_env.as_str()),
-            ("SHELL", "/bin/bash"),
-            ("NO_PROXY", "127.0.0.1,localhost"),
-            ("no_proxy", "127.0.0.1,localhost"),
-            ("ANTHROPIC_BASE_URL", &base_url),
-            ("ANTHROPIC_API_KEY", API_KEY),
-            ("DISABLE_AUTOUPDATER", "1"),
-            ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
-            ("DISABLE_TELEMETRY", "1"),
-            ("DISABLE_ERROR_REPORTING", "1"),
-            ("IS_SANDBOX", "1"),
-        ])
         .args([
             "--tools",
             "Bash,Read,Edit,Write,Glob,Grep,WebFetch",
@@ -227,6 +212,12 @@ pub fn run_l2(workdir_override: Option<PathBuf>, claude_bin: &str) -> Result<(),
     {
         return Err(format!("L2 MockStats mismatch: {s:?}"));
     }
+    Ok(s)
+}
+
+/// CLI entrypoint for `claude-code-runner l2`.
+pub fn run_l2(workdir_override: Option<PathBuf>, claude_bin: &str) -> Result<(), String> {
+    let s = run_l2_checked(workdir_override, claude_bin)?;
     println!(
         "L2_MOCK_STATS: total_requests={} sse_responses={} auth_verified={} tool_calls_emitted={} \
          tool_results_received={} tool_errors_received={}",
@@ -239,17 +230,4 @@ pub fn run_l2(workdir_override: Option<PathBuf>, claude_bin: &str) -> Result<(),
     );
     println!("STARRY_CLAUDE_CODE_L2_PASSED");
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shell_quote_handles_spaces_and_single_quotes() {
-        assert_eq!(
-            shell_quote(Path::new("/tmp/a b/c'd.c")),
-            "'/tmp/a b/c'\\''d.c'"
-        );
-    }
 }

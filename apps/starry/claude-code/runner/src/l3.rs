@@ -7,7 +7,6 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
-    process::Command,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -16,7 +15,7 @@ use crate::{
     json::Value,
     mock::{MockRequest, MockResponse, MockServer},
     pty::{PtySession, has_exact_rule_width, slice_from_offset},
-    workdir::WorkdirGuard,
+    workdir::{WorkdirGuard, configure_offline_claude_cmd},
 };
 
 const API_KEY: &str = "sk-ant-test-dummy";
@@ -189,50 +188,33 @@ fn seed_offline_tui_config(home_dir: &Path, work_dir: &Path) -> Result<(), Strin
     Ok(())
 }
 
-/// Runs the Level 3 interactive PTY TUI multi-turn verification scenario.
-pub fn run_l3(workdir_override: Option<PathBuf>, claude_bin: &str) -> Result<(), String> {
+/// Verified counters returned by `run_l3_checked` (reused by L4 `D6_TUI`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct L3Outcome {
+    pub total_requests: usize,
+    pub sse_responses: usize,
+    pub auth_verified: usize,
+    pub pty_queries: usize,
+}
+
+/// Runs the Level 3 interactive PTY TUI multi-turn scenario and returns verified counters.
+pub fn run_l3_checked(
+    workdir_override: Option<PathBuf>,
+    claude_bin: &str,
+) -> Result<L3Outcome, String> {
     let guard = WorkdirGuard::create(workdir_override, "claude-l3")?;
     let home_dir = guard.home_dir();
     let work_dir = guard.work_dir();
-    println!("L3 workdir: {}", guard.root().display());
     seed_offline_tui_config(&home_dir, &work_dir)?;
 
     let l3_state = Arc::new(Mutex::new(L3State::default()));
     let state_cb = Arc::clone(&l3_state);
     let server = MockServer::start(API_KEY, move |req| handle_l3_request(req, &state_cb))?;
     let base_url = format!("http://127.0.0.1:{}", server.port());
-    let path_env =
-        std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin:/sbin".into());
 
-    let mut cmd = Command::new(claude_bin);
-    cmd.current_dir(&work_dir);
-    for key in [
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "ANTHROPIC_AUTH_TOKEN",
-    ] {
-        cmd.env_remove(key);
-    }
-    cmd.env("HOME", &home_dir)
-        .envs([
-            ("PATH", path_env.as_str()),
-            ("SHELL", "/bin/bash"),
-            ("TERM", "xterm-256color"),
-            ("COLORTERM", "truecolor"),
-            ("NO_PROXY", "127.0.0.1,localhost"),
-            ("no_proxy", "127.0.0.1,localhost"),
-            ("ANTHROPIC_BASE_URL", &base_url),
-            ("ANTHROPIC_API_KEY", API_KEY),
-            ("DISABLE_AUTOUPDATER", "1"),
-            ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
-            ("DISABLE_TELEMETRY", "1"),
-            ("DISABLE_ERROR_REPORTING", "1"),
-            ("IS_SANDBOX", "1"),
-        ])
+    let mut cmd =
+        configure_offline_claude_cmd(claude_bin, &home_dir, &work_dir, &base_url, API_KEY);
+    cmd.envs([("TERM", "xterm-256color"), ("COLORTERM", "truecolor")])
         .args([
             "--permission-mode",
             "bypassPermissions",
@@ -322,15 +304,21 @@ pub fn run_l3(workdir_override: Option<PathBuf>, claude_bin: &str) -> Result<(),
         return Err(format!("L3 stats mismatch: stats={stats:?} state={st:?}"));
     }
 
+    Ok(L3Outcome {
+        total_requests: stats.total_requests,
+        sse_responses: stats.sse_responses,
+        auth_verified: stats.auth_verified,
+        pty_queries: queries_answered,
+    })
+}
+
+/// CLI entrypoint for `claude-code-runner l3`.
+pub fn run_l3(workdir_override: Option<PathBuf>, claude_bin: &str) -> Result<(), String> {
+    let out = run_l3_checked(workdir_override, claude_bin)?;
     println!(
-        "L3_MOCK_STATS: total_requests={} sse_responses={} auth_verified={} turn1={} \
-         turn2_hist={} pty_queries={}",
-        stats.total_requests,
-        stats.sse_responses,
-        stats.auth_verified,
-        st.turn1_seen == 1,
-        st.turn2_history_verified,
-        queries_answered
+        "L3_MOCK_STATS: total_requests={} sse_responses={} auth_verified={} turn1=true \
+         turn2_hist=true pty_queries={}",
+        out.total_requests, out.sse_responses, out.auth_verified, out.pty_queries
     );
     println!("STARRY_CLAUDE_CODE_L3_PASSED");
     Ok(())

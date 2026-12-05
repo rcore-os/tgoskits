@@ -475,8 +475,7 @@ write_smoke_script() {
 set -eu
 
 L1_OK=0
-L2_OK=0
-L3_OK=0
+L4_OK=0
 WORK="/tmp/claude-l1-home"
 
 cleanup() {
@@ -484,11 +483,8 @@ cleanup() {
     if [ "$L1_OK" -ne 1 ]; then
         echo "STARRY_CLAUDE_CODE_L1_FAILED"
     fi
-    if [ "$L2_OK" -ne 1 ]; then
-        echo "STARRY_CLAUDE_CODE_L2_FAILED"
-    fi
-    if [ "$L3_OK" -ne 1 ]; then
-        echo "STARRY_CLAUDE_CODE_L3_FAILED"
+    if [ "$L4_OK" -ne 1 ]; then
+        echo "STARRY_CLAUDE_CODE_L4_FAILED"
     fi
 }
 trap cleanup EXIT INT TERM
@@ -535,11 +531,8 @@ printf "%s\n" "$gcc_ver" | grep -q "gcc"
 L1_OK=1
 echo "STARRY_CLAUDE_CODE_L1_PASSED"
 
-/usr/local/bin/claude-code-runner l2
-L2_OK=1
-
-/usr/local/bin/claude-code-runner l3
-L3_OK=1
+/usr/local/bin/claude-code-runner l4
+L4_OK=1
 SMOKE
     chmod 0755 "$overlay_dir/usr/bin/claude-code-offline-smoke.sh"
 }
@@ -581,4 +574,4 @@ prepare_guest_tools
 build_runner
 write_smoke_script
 ensure_rootfs_capacity
-echo "prebuild: claude-code L1+L2+L3 overlay ready in $overlay_dir"
+echo "prebuild: claude-code L1+L4 overlay ready in $overlay_dir"
