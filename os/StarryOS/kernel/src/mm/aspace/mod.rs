@@ -623,6 +623,17 @@ fn prepare_mapping_publication_mutation(
     mutation
 }
 
+enum FaultPreparationError {
+    Backend(StarryError),
+    Classified(FaultResult),
+}
+
+impl From<FaultResult> for FaultPreparationError {
+    fn from(result: FaultResult) -> Self {
+        Self::Classified(result)
+    }
+}
+
 struct PreparedPageFault {
     plan: PageFaultPlan,
     materialization: FaultMaterialization,
@@ -6396,42 +6407,20 @@ impl AddrSpace {
     fn prepare_fault_materialization(
         plan: &PageFaultPlan,
         mm_pin: Option<&MmPin>,
-        request: PopulateRequest,
-    ) -> Result<FaultMaterialization, FaultResult> {
+    ) -> StarryResult<FaultMaterialization> {
         if let Some(page) = &plan.swapped {
             return plan
                 .operation
-                .prepare_swap_fault(plan.range.start, plan.vma_flags, page)
-                .map_err(|error| Self::classify_fault_error(true, error));
+                .prepare_swap_fault(plan.range.start, plan.vma_flags, page);
         }
-        match plan.operation.prepare_fault(
+        plan.operation.prepare_fault(
             plan.space_id,
             mm_pin,
-            request,
+            plan.request,
             plan.vma_flags,
             plan.access_flags,
             plan.preimage,
-        ) {
-            Ok(materialization) => Ok(materialization),
-            Err(error) => {
-                warn!(
-                    "failed to prepare page fault for {:?} ({:?}): {error}; access={:?}, \
-                     request={request:?}, preimage={:?}, descriptor={:?}, epoch={:?}, \
-                     allocator_available_bytes={}",
-                    plan.vaddr,
-                    plan.vma_flags,
-                    plan.access_flags,
-                    plan.preimage,
-                    plan.operation.vma_descriptor(plan.vaddr),
-                    plan.base_epoch,
-                    ax_alloc::global_allocator().available_bytes(),
-                );
-                Err(Self::classify_fault_error(
-                    plan.operation.is_file_backed(),
-                    error,
-                ))
-            }
-        }
+        )
     }
 
     fn cancel_fault_materialization(
@@ -6457,8 +6446,57 @@ impl AddrSpace {
         mut plan: PageFaultPlan,
         mm_pin: Option<&MmPin>,
     ) -> Result<PreparedPageFault, FaultResult> {
-        let mut materialization =
-            Self::prepare_fault_materialization(&plan, mm_pin, plan.request)?;
+        // THP fallback may narrow the request. Revalidate the address where
+        // the original PTE snapshot was taken, not the fallback address.
+        let snapshot_start = plan.range.start;
+        let (materialization, map_deposit) = Self::prepare_fault_resources(&mut plan, mm_pin)
+            .map_err(|failure| {
+                // A competing publisher may retire the COW owner while we
+                // prepare outside the MM lock. An error from that stale view
+                // must neither be reported nor become a signal.
+                if mm_pin.is_some_and(|pin| {
+                    let aspace = pin.lock();
+                    aspace.vm_epoch() != plan.base_epoch
+                        || !plan.preimage.matches(snapshot_start, &aspace.pt)
+                }) {
+                    return FaultResult::Retry;
+                }
+                match failure {
+                    FaultPreparationError::Classified(result) => result,
+                    FaultPreparationError::Backend(error) if plan.swapped.is_some() => {
+                        Self::classify_fault_error(true, error)
+                    }
+                    FaultPreparationError::Backend(error) => {
+                        warn!(
+                            "failed to prepare page fault for {:?} ({:?}): {error}; access={:?}, \
+                             request={:?}, preimage={:?}, descriptor={:?}, epoch={:?}, \
+                             allocator_available_bytes={}",
+                            plan.vaddr,
+                            plan.vma_flags,
+                            plan.access_flags,
+                            plan.request,
+                            plan.preimage,
+                            plan.operation.vma_descriptor(plan.vaddr),
+                            plan.base_epoch,
+                            ax_alloc::global_allocator().available_bytes(),
+                        );
+                        Self::classify_fault_error(plan.operation.is_file_backed(), error)
+                    }
+                }
+            })?;
+        Ok(PreparedPageFault {
+            plan,
+            materialization,
+            map_deposit,
+        })
+    }
+
+    fn prepare_fault_resources(
+        plan: &mut PageFaultPlan,
+        mm_pin: Option<&MmPin>,
+    ) -> Result<(FaultMaterialization, Option<PageTableMapDeposit>), FaultPreparationError> {
+        let mut materialization = Self::prepare_fault_materialization(plan, mm_pin)
+            .map_err(FaultPreparationError::Backend)?;
         let installed_owner = materialization.owner().and_then(|owner| {
             (owner.transition == PteOwnerTransition::Installed).then_some((
                 owner.va,
@@ -6468,8 +6506,8 @@ impl AddrSpace {
         });
         let map_deposit = if let Some((owner_va, owner_paddr, owner_page_size)) = installed_owner {
             let Some(plans) = plan.map_plans.take() else {
-                Self::cancel_fault_materialization(&plan, materialization)?;
-                return Err(FaultResult::Retry);
+                Self::cancel_fault_materialization(plan, materialization)?;
+                return Err(FaultResult::Retry.into());
             };
             let PageFaultMapPlans {
                 preferred,
@@ -6481,24 +6519,24 @@ impl AddrSpace {
                 fallback.vaddr() == owner_va && fallback.page_size() == owner_page_size
             });
             if !preferred_selected && !fallback_selected {
-                Self::cancel_fault_materialization(&plan, materialization)?;
-                return Err(FaultResult::Retry);
+                Self::cancel_fault_materialization(plan, materialization)?;
+                return Err(FaultResult::Retry.into());
             }
             let Some(flags) = materialization.pte_flags() else {
-                Self::cancel_fault_materialization(&plan, materialization)?;
-                return Err(FaultResult::Retry);
+                Self::cancel_fault_materialization(plan, materialization)?;
+                return Err(FaultResult::Retry.into());
             };
 
             if fallback_selected {
                 let Some(fallback_request) = plan.request.into_base_page_fallback() else {
-                    Self::cancel_fault_materialization(&plan, materialization)?;
-                    return Err(FaultResult::Retry);
+                    Self::cancel_fault_materialization(plan, materialization)?;
+                    return Err(FaultResult::Retry.into());
                 };
                 plan.request = fallback_request;
                 plan.range = fallback_request.range();
                 let Some(fallback) = fallback.take() else {
-                    Self::cancel_fault_materialization(&plan, materialization)?;
-                    return Err(FaultResult::Retry);
+                    Self::cancel_fault_materialization(plan, materialization)?;
+                    return Err(FaultResult::Retry.into());
                 };
                 match fallback.prepare(owner_paddr, flags) {
                     Ok(deposit) => Some(deposit),
@@ -6506,8 +6544,8 @@ impl AddrSpace {
                         warn!(
                             "could not prepare fallback page-table path for {owner_va:?}: {error}"
                         );
-                        Self::cancel_fault_materialization(&plan, materialization)?;
-                        return Err(Self::classify_fault_error(false, error.into()));
+                        Self::cancel_fault_materialization(plan, materialization)?;
+                        return Err(Self::classify_fault_error(false, error.into()).into());
                     }
                 }
             } else {
@@ -6518,32 +6556,32 @@ impl AddrSpace {
                         // memory available for the base page plus its deeper
                         // table path. This matches Linux's preallocate, recheck,
                         // and retry boundary without allocating under the PTL.
-                        Self::cancel_fault_materialization(&plan, materialization)?;
+                        Self::cancel_fault_materialization(plan, materialization)?;
                         let Some(fallback_request) = plan.request.into_base_page_fallback() else {
-                            return Err(FaultResult::Retry);
+                            return Err(FaultResult::Retry.into());
                         };
                         plan.request = fallback_request;
                         plan.range = fallback_request.range();
-                        materialization =
-                            Self::prepare_fault_materialization(&plan, mm_pin, fallback_request)?;
+                        materialization = Self::prepare_fault_materialization(plan, mm_pin)
+                            .map_err(FaultPreparationError::Backend)?;
                         let Some(owner) = materialization.owner() else {
-                            Self::cancel_fault_materialization(&plan, materialization)?;
-                            return Err(FaultResult::Retry);
+                            Self::cancel_fault_materialization(plan, materialization)?;
+                            return Err(FaultResult::Retry.into());
                         };
                         let Some(fallback) = fallback.take() else {
-                            Self::cancel_fault_materialization(&plan, materialization)?;
-                            return Err(FaultResult::Retry);
+                            Self::cancel_fault_materialization(plan, materialization)?;
+                            return Err(FaultResult::Retry.into());
                         };
                         if owner.transition != PteOwnerTransition::Installed
                             || owner.va != fallback.vaddr()
                             || owner.page_size != fallback.page_size()
                         {
-                            Self::cancel_fault_materialization(&plan, materialization)?;
-                            return Err(FaultResult::Retry);
+                            Self::cancel_fault_materialization(plan, materialization)?;
+                            return Err(FaultResult::Retry.into());
                         }
                         let Some(flags) = materialization.pte_flags() else {
-                            Self::cancel_fault_materialization(&plan, materialization)?;
-                            return Err(FaultResult::Retry);
+                            Self::cancel_fault_materialization(plan, materialization)?;
+                            return Err(FaultResult::Retry.into());
                         };
                         match fallback.prepare(owner.paddr, flags) {
                             Ok(deposit) => Some(deposit),
@@ -6552,26 +6590,22 @@ impl AddrSpace {
                                     "could not prepare base-page table path for {:?}: {error}",
                                     owner.va
                                 );
-                                Self::cancel_fault_materialization(&plan, materialization)?;
-                                return Err(Self::classify_fault_error(false, error.into()));
+                                Self::cancel_fault_materialization(plan, materialization)?;
+                                return Err(Self::classify_fault_error(false, error.into()).into());
                             }
                         }
                     }
                     Err(error) => {
                         warn!("could not prepare page-table path for {owner_va:?}: {error}");
-                        Self::cancel_fault_materialization(&plan, materialization)?;
-                        return Err(Self::classify_fault_error(false, error.into()));
+                        Self::cancel_fault_materialization(plan, materialization)?;
+                        return Err(Self::classify_fault_error(false, error.into()).into());
                     }
                 }
             }
         } else {
             None
         };
-        Ok(PreparedPageFault {
-            plan,
-            materialization,
-            map_deposit,
-        })
+        Ok((materialization, map_deposit))
     }
 
     fn page_fault_plan_is_current(&self, plan: &PageFaultPlan) -> bool {
