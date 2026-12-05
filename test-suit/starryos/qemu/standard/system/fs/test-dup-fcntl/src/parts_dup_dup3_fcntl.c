@@ -6,6 +6,8 @@
 #include <sys/stat.h>
 #include <sys/sendfile.h>
 #include <sys/syscall.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
@@ -157,6 +159,77 @@ static int check_memfd_append(int input)
 
     close(fd);
     return fail;
+}
+
+static void check_fcntl_owner(void)
+{
+    int fd = open(TMPFILE, O_RDONLY);
+    CHECK(fd >= 0, "以只读方式打开属主测试文件");
+    if (fd < 0) return;
+
+    pid_t pid = getpid();
+    CHECK_RET(syscall(SYS_fcntl, fd, F_GETOWN, 0), 0, "普通文件的初始属主为 0");
+    CHECK_RET(syscall(SYS_fcntl, fd, F_SETOWN, pid), 0, "普通文件设置属主为当前进程");
+    CHECK_RET(syscall(SYS_fcntl, fd, F_GETOWN, 0), pid, "普通文件读回当前进程属主");
+
+    int copy = dup(fd);
+    CHECK_RET(syscall(SYS_fcntl, copy, F_GETOWN, 0), pid, "dup 共享属主");
+    int copy3 = dup3(fd, 30, O_CLOEXEC);
+    CHECK_RET(syscall(SYS_fcntl, copy3, F_GETOWN, 0), pid, "dup3 共享属主");
+    if (copy3 >= 0) close(copy3);
+    int dupfd = (int)syscall(SYS_fcntl, fd, F_DUPFD, 0);
+    CHECK_RET(syscall(SYS_fcntl, dupfd, F_GETOWN, 0), pid, "F_DUPFD 共享属主");
+    if (dupfd >= 0) close(dupfd);
+
+    int independent = open(TMPFILE, O_RDONLY);
+    CHECK_RET(syscall(SYS_fcntl, independent, F_GETOWN, 0), 0, "独立 open 不继承属主");
+    if (independent >= 0) close(independent);
+
+    if (copy >= 0) {
+        if (getpgrp() != pid) {
+            CHECK_RET(setpgid(0, 0), 0, "在当前 PID 命名空间建立进程组");
+        }
+        pid_t child = fork();
+        if (child == 0) {
+            _exit(syscall(SYS_fcntl, copy, F_SETOWN, -(long)pid) != 0);
+        }
+        int status;
+        CHECK(child > 0 && waitpid(child, &status, 0) == child &&
+              WIFEXITED(status) && WEXITSTATUS(status) == 0,
+              "子进程通过 dup 副本设置负进程组属主");
+
+        errno = 0;
+        long owner = syscall(SYS_fcntl, fd, F_GETOWN, 0);
+        // libc's generic syscall() maps negative results in the errno range to -1.
+        if (owner == -1 && errno != 0) owner = -errno;
+        CHECK_RET(owner, -(long)pid, "父进程在原 fd 读回有符号进程组属主");
+        CHECK_RET(syscall(SYS_fcntl, fd, F_SETOWN, 0), 0, "清除原 fd 的属主");
+        CHECK_RET(syscall(SYS_fcntl, copy, F_GETOWN, 0), 0, "副本读到已清除的属主");
+        close(copy);
+    }
+
+    CHECK_RET(close(fd), 0, "关闭属主测试文件");
+    CHECK_ERR(syscall(SYS_fcntl, fd, F_GETOWN, 0), EBADF, "已关闭的 fd 拒绝 F_GETOWN");
+    CHECK_ERR(syscall(SYS_fcntl, fd, F_SETOWN, pid), EBADF, "已关闭的 fd 拒绝 F_SETOWN");
+
+    int memfd = (int)syscall(SYS_memfd_create, "dup-fcntl-owner", 0);
+    CHECK(memfd >= 0, "创建属主测试的 memfd");
+    if (memfd >= 0) {
+        CHECK_RET(syscall(SYS_fcntl, memfd, F_GETOWN, 0), 0, "memfd 的初始属主为 0");
+        CHECK_RET(syscall(SYS_fcntl, memfd, F_SETOWN, pid), 0, "设置 memfd 的属主");
+        CHECK_RET(syscall(SYS_fcntl, memfd, F_GETOWN, 0), pid, "memfd 读回设置的属主");
+        close(memfd);
+    }
+
+    int sockets[2];
+    int result = socketpair(AF_UNIX, SOCK_STREAM, 0, sockets);
+    CHECK_RET(result, 0, "创建属主测试的 socketpair");
+    if (result == 0) {
+        CHECK_RET(syscall(SYS_fcntl, sockets[0], F_SETOWN, pid), 0, "socket 仍可设置属主");
+        CHECK_RET(syscall(SYS_fcntl, sockets[0], F_GETOWN, 0), pid, "socket 仍可读回属主");
+        close(sockets[0]);
+        close(sockets[1]);
+    }
 }
 
 int parts_dup_dup3_fcntl(void)
@@ -450,6 +523,7 @@ int parts_dup_dup3_fcntl(void)
         close(fd);
     }
 
+    check_fcntl_owner();
     unlink(TMPFILE);
 
     return fail;
