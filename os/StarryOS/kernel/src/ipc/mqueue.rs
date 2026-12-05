@@ -33,7 +33,7 @@ use starry_signal::{SignalInfo, Signo};
 
 use crate::{
     Errno, StarryError, StarryResult,
-    file::{FileLike, IoDst, IoSrc, Kstat},
+    file::{FileLike, IoDst, IoSrc, Kstat, StatfsIdentity},
     sync::{Mutex, RawSpinLock},
     task::{
         PidIdentity, PidIdentityId, PidNumber, current_pid_view, current_user_task,
@@ -230,6 +230,9 @@ const NOTIFY_REMOVED: u8 = 2;
 /// Longest permitted queue name including the leading `/`, matching Linux
 /// (`NAME_MAX` + 1 for the slash → 255 usable chars after the slash).
 pub const MQ_NAME_MAX: usize = 255;
+
+/// Filesystem magic for POSIX message queues (Linux `ipc/mqueue.c`).
+pub(crate) const MQUEUE_MAGIC: u32 = 0x1980_0202;
 /// The mqueuefs inode `i_size`, matching Linux `FILENT_SIZE` (ipc/mqueue.c:52):
 /// the fixed 80-byte width of the `QSIZE:...NOTIFY_PID:...` status line, which
 /// `mqueue_get_inode` stores as `inode->i_size`.
@@ -1004,6 +1007,10 @@ fn notify_thread_teardown(n: &Notification) {
 }
 
 impl FileLike for MessageQueue {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        Some(StatfsIdentity::Pseudo(MQUEUE_MAGIC))
+    }
+
     fn validate_write_access(&self) -> StarryResult {
         Err(StarryError::InvalidInput)
     }
@@ -1167,6 +1174,10 @@ impl MqDescriptor {
 }
 
 impl FileLike for MqDescriptor {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        self.queue.statfs_identity()
+    }
+
     fn validate_write_access(&self) -> StarryResult {
         Err(self.stream_write_error())
     }

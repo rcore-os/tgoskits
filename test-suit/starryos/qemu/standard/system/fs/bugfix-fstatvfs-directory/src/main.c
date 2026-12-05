@@ -2,15 +2,22 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/mount.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/vfs.h>
-#include <stdint.h>
 #include <unistd.h>
+
+/* Linux include/linux/statfs.h; not exposed by libc's statvfs headers. */
+#define STATFS_VALID 0x20
 
 static int passed;
 static int failed;
@@ -44,6 +51,8 @@ static void verify_root_filesystem_statistics(void)
     if (path_result != 0 || fd_result != 0) {
         return;
     }
+    expect_true(by_path.f_flags & STATFS_VALID, "root statfs sets ST_VALID");
+    expect_true(by_fd.f_flags & STATFS_VALID, "root fstatfs sets ST_VALID");
     expect_true(by_path.f_type == by_fd.f_type
                 && by_path.f_bsize == by_fd.f_bsize
                 && by_path.f_blocks == by_fd.f_blocks,
@@ -75,6 +84,81 @@ static void verify_root_filesystem_statistics(void)
     }
 }
 
+static void verify_and_close_filesystem(int fd, unsigned long magic, const char *name)
+{
+    if (fd < 0) {
+        printf("Could not open descriptor for %s\n", name);
+        expect_true(0, name);
+        return;
+    }
+
+    struct statfs filesystem;
+    errno = 0;
+    long result = syscall(SYS_fstatfs, fd, &filesystem);
+    int matches = result == 0 && (unsigned long)filesystem.f_type == magic &&
+                  (filesystem.f_flags & STATFS_VALID);
+    if (result == 0 && !matches) {
+        printf("%s: f_type=%#lx (expected %#lx), f_flags=%#lx (expected ST_VALID)\n",
+               name, (unsigned long)filesystem.f_type, magic,
+               (unsigned long)filesystem.f_flags);
+    }
+    expect_true(matches, name);
+    close(fd);
+}
+
+static void verify_descriptor_filesystems(void)
+{
+    int pair[2];
+    if (pipe2(pair, O_CLOEXEC) == 0) {
+        verify_and_close_filesystem(pair[0], 0x50495045, "fstatfs reports pipefs");
+        close(pair[1]);
+        errno = 0;
+        expect_true(syscall(SYS_fstatfs, pair[0], NULL) == -1 && errno == EBADF,
+                    "fstatfs rejects a closed fd before checking the output pointer");
+    } else {
+        expect_true(0, "create anonymous pipe");
+    }
+
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0) {
+        verify_and_close_filesystem(pair[0], 0x534f434b, "fstatfs reports sockfs");
+        errno = 0;
+        expect_true(syscall(SYS_fstatfs, pair[1], NULL) == -1 && errno == EFAULT,
+                    "fstatfs rejects an invalid output pointer for a valid fd");
+        close(pair[1]);
+    } else {
+        expect_true(0, "create socketpair");
+    }
+
+    verify_and_close_filesystem(eventfd(0, EFD_CLOEXEC), 0x09041934,
+                                "fstatfs reports anon_inodefs for eventfd");
+    verify_and_close_filesystem(epoll_create1(EPOLL_CLOEXEC), 0x09041934,
+                                "fstatfs reports anon_inodefs for epoll");
+    verify_and_close_filesystem(syscall(SYS_memfd_create, "statfs", 0), 0x01021994,
+                                "fstatfs reports the memfd's tmpfs");
+    verify_and_close_filesystem(open("/proc/self/mountinfo", O_RDONLY | O_CLOEXEC),
+                                0x9fa0, "fstatfs reports procfs for mountinfo");
+    verify_and_close_filesystem(open("/proc/self/ns/mnt", O_RDONLY | O_CLOEXEC),
+                                0x6e736673, "fstatfs reports nsfs for a namespace fd");
+    verify_and_close_filesystem(syscall(SYS_pidfd_open, getpid(), 0), 0x50494446,
+                                "fstatfs reports pidfs for a pidfd");
+}
+
+static void verify_readonly_mount_flags(const char *path)
+{
+    errno = 0;
+    if (mount("tmpfs", path, "tmpfs", MS_RDONLY | MS_NOSUID, NULL) != 0) {
+        expect_true(0, "mount read-only tmpfs with nosuid");
+        return;
+    }
+
+    struct statfs filesystem;
+    const unsigned long required = STATFS_VALID | ST_RDONLY | ST_NOSUID;
+    long result = syscall(SYS_statfs, path, &filesystem);
+    expect_true(result == 0 && ((unsigned long)filesystem.f_flags & required) == required,
+                "statfs reports ST_VALID alongside ST_RDONLY and ST_NOSUID");
+    expect_true(umount(path) == 0, "unmount read-only tmpfs");
+}
+
 int main(void)
 {
     const char *directory_path = "/tmp/bugfix-fstatvfs-directory";
@@ -83,6 +167,7 @@ int main(void)
 
     printf("=== bugfix-fstatvfs-directory ===\n");
     verify_root_filesystem_statistics();
+    verify_descriptor_filesystems();
     mkdir(directory_path, 0700);
 
     int directory_fd = open(directory_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -112,6 +197,7 @@ int main(void)
                 "fstatvfs rejects invalid fd with EBADF");
 
     unlink(file_path);
+    verify_readonly_mount_flags(directory_path);
     rmdir(directory_path);
 
     printf("=== Results: %d passed, %d failed ===\n", passed, failed);

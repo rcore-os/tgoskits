@@ -10,12 +10,12 @@ use ax_net::{InterfaceId, InterfaceInfo, InterfaceKind};
 use axpoll::{IoEvents, Pollable};
 use axpoll_set::PollSet;
 use linux_raw_sys::{
-    general::{O_RDWR, S_IFSOCK},
+    general::{O_RDWR, S_IFSOCK, SOCKFS_MAGIC},
     net::{AF_PACKET, sockaddr},
 };
 
 use super::{
-    FileLike, Kstat,
+    FileLike, Kstat, StatfsIdentity,
     net::{ARPHRD_ETHER, first_visible_ethernet, in_root_net_ns, visible_interface_by_id},
 };
 use crate::{
@@ -248,6 +248,10 @@ fn read_user_bytes<const N: usize>(
 }
 
 impl FileLike for PacketSocket {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        Some(StatfsIdentity::Pseudo(SOCKFS_MAGIC))
+    }
+
     fn validate_write_access(&self) -> StarryResult {
         Err(StarryError::InvalidInput)
     }

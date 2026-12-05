@@ -5,7 +5,7 @@ use axpoll::{IoEvents, Pollable};
 
 use crate::{
     StarryError, StarryResult,
-    file::FileLike,
+    file::{FileLike, StatfsIdentity},
     task::{PidIdentity, Process, ProcessData, Thread, TidNumber},
 };
 
@@ -101,6 +101,10 @@ impl PidFd {
     }
 }
 impl FileLike for PidFd {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        Some(StatfsIdentity::Pseudo(linux_raw_sys::general::PID_FS_MAGIC))
+    }
+
     fn validate_write_access(&self) -> StarryResult {
         Err(StarryError::InvalidInput)
     }
