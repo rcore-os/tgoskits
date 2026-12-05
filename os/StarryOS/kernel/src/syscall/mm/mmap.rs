@@ -1180,20 +1180,42 @@ pub fn sys_madvise(
             cursor = fragment_end;
         }
     } else if advice as u32 == MADV_WILLNEED {
-        // Compressed anonymous entries can be prefetched without disk I/O.
-        // An untouched zero-fill page need not be materialized by this hint.
-        let mut aspace = aspace_arc.lock();
+        // Compressed anonymous entries restore under the MM lock without disk
+        // I/O. File-backed readahead drops the VMA publication lock before
+        // entering the page cache so backing I/O and rmap trimming never nest
+        // under it.
         while cursor < end {
-            let Some(fragment) = aspace.next_advice_fragment(cursor, end) else {
-                saw_gap = true;
+            if current
+                .as_thread()
+                .signal()
+                .pending()
+                .has(starry_signal::Signo::SIGKILL)
+            {
                 break;
-            };
-            saw_gap |= fragment.gap_before;
-            if !fragment.is_private_anonymous() {
-                return Err(StarryError::OperationNotSupported);
             }
-            aspace.restore_swapped_range(fragment.range)?;
-            cursor = fragment.range.end;
+            let fragment = {
+                let mut aspace = aspace_arc.lock();
+                let Some(fragment) = aspace.next_advice_fragment(cursor, end) else {
+                    saw_gap = true;
+                    break;
+                };
+                saw_gap |= fragment.gap_before;
+                if fragment.is_private_anonymous() {
+                    aspace.restore_swapped_range(fragment.range)?;
+                    cursor = fragment.range.end;
+                    continue;
+                }
+                fragment
+            };
+            let fragment_end = fragment.range.end;
+            fragment.willneed(|| {
+                current
+                    .as_thread()
+                    .signal()
+                    .pending()
+                    .has(starry_signal::Signo::SIGKILL)
+            })?;
+            cursor = fragment_end;
         }
     } else if matches!(
         advice as u32,

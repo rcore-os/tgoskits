@@ -21,6 +21,110 @@ impl CacheIo {
             .map(|_| ())
     }
 
+    /// Advises the page cache that `[start_pn, end_pn)` will soon be read.
+    ///
+    /// Disk-backed pages within the current file length are populated in
+    /// bounded readahead windows up to the cache's retention target. In-memory
+    /// files (such as tmpfs/memfd) already reside in RAM and skip backing I/O
+    /// without materializing untouched sparse holes. Best-effort operational
+    /// interruptions (memory pressure, busy layout updates, backing I/O errors,
+    /// concurrent truncation, or caller cancellation) stop early; ownership or
+    /// protocol errors still surface.
+    pub fn prefetch_pages(
+        &self,
+        start_pn: u32,
+        end_pn: u32,
+        mut should_stop: impl FnMut() -> bool,
+    ) -> VfsResult<usize> {
+        if start_pn > end_pn {
+            return Err(VfsError::InvalidInput);
+        }
+        if start_pn == end_pn || self.in_memory() {
+            return Ok(0);
+        }
+
+        let file_pages = self
+            .shared
+            .len()
+            .div_ceil(PAGE_SIZE as u64)
+            .min(u64::from(u32::MAX) + 1);
+        let cap_pages = self.shared.page_cache.lock().cap().get() as u64;
+        let start = u64::from(start_pn);
+        let end = u64::from(end_pn)
+            .min(file_pages)
+            .min(start.saturating_add(cap_pages));
+        if start >= end {
+            return Ok(0);
+        }
+
+        let mut prefetched = 0usize;
+        let mut cursor = start;
+        while cursor < end {
+            if should_stop() {
+                break;
+            }
+            let current_file_pages = self
+                .shared
+                .len()
+                .div_ceil(PAGE_SIZE as u64)
+                .min(u64::from(u32::MAX) + 1);
+            let current_end = end.min(current_file_pages);
+            if cursor >= current_end {
+                break;
+            }
+
+            let window = {
+                let cache = self.shared.page_cache.lock();
+                while cursor < current_end && cache.contains(&(cursor as u32)) {
+                    cursor += 1;
+                }
+                if cursor >= current_end {
+                    break;
+                }
+                let max_end =
+                    current_end.min(cursor + super::readahead::MAX_READAHEAD_PAGES as u64);
+                let mut run_end = cursor + 1;
+                while run_end < max_end && !cache.contains(&(run_end as u32)) {
+                    run_end += 1;
+                }
+                (run_end - cursor) as usize
+            };
+
+            match self.fill_page_window(&self.file, cursor as u32, window, FillPurpose::Prefetch) {
+                Ok(true) => {
+                    let next_limit = cursor + window as u64;
+                    let mut advanced = 0u64;
+                    {
+                        let cache = self.shared.page_cache.lock();
+                        while cursor + advanced < next_limit
+                            && cache.contains(&((cursor + advanced) as u32))
+                        {
+                            advanced += 1;
+                        }
+                    }
+                    if advanced == 0 {
+                        // Concurrent reclaim retired the page immediately;
+                        // advance by 1 so advisory prefetch cannot livelock.
+                        cursor += 1;
+                    } else {
+                        prefetched += advanced as usize;
+                        cursor += advanced;
+                    }
+                    self.trim_clean_pages_after_read();
+                }
+                Ok(false) => break,
+                Err(
+                    error @ (VfsError::BadState
+                    | VfsError::FilesystemCorrupted
+                    | VfsError::InvalidData
+                    | VfsError::ValueOverflow),
+                ) => return Err(error),
+                Err(_) => break,
+            }
+        }
+        Ok(prefetched)
+    }
+
     pub(super) fn prefetch_page_window(&self, pn: u32, window_pages: usize) -> VfsResult<bool> {
         let file = &self.file;
         let end = (u64::from(pn) + window_pages.min(super::readahead::MAX_READAHEAD_PAGES) as u64)
