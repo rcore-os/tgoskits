@@ -196,6 +196,7 @@ somehal.workspace = true
 
 [target.'cfg(not(target_os = "none"))'.dev-dependencies]
 loom.workspace = true
+page-table-generic.workspace = true
 ax-runtime = { workspace = true, features = ["host-test", "smp"] }
 
 [[test]]

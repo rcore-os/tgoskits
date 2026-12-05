@@ -12,7 +12,7 @@ use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, PhysAddr, VirtAddr, VirtAddrRange
 use ax_runtime::hal::paging::HugeSplitDeposit;
 
 use super::{AddressSpaceId, MappingId, PageOrder, RssKind};
-use crate::{StarryError, sync::RawSpinLock};
+use crate::{StarryError, StarryResult, sync::RawSpinLock};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PageId(u64);
@@ -442,7 +442,7 @@ pub struct PageObject {
     /// This is the Rust ownership boundary corresponding to Linux's page/rmap
     /// locking layer; it is deliberately independent from VMA publication and
     /// PTE stripe locks.
-    mapping_graph: RawSpinLock<()>,
+    pub(crate) mapping_graph: RawSpinLock<()>,
     pub rmap: RmapSet,
 }
 
@@ -560,36 +560,83 @@ impl PageObject {
         mappings != 0 && self.rmap.all_mappings_belong_to(mm_id, mappings)
     }
 
-    fn publish_slot_graph(&self, key: MappingSlotKey) -> bool {
-        let Ok(mut reservation) = self.rmap.prepare_replace(1) else {
-            return false;
+    pub(crate) fn classify_publish_state(state: PageState) -> StarryResult {
+        match state {
+            PageState::Present | PageState::LazyFree => Ok(()),
+            PageState::Writeback | PageState::Evicting => Err(StarryError::ResourceBusy),
+            PageState::Reserved | PageState::Retired => Err(StarryError::BadState),
+        }
+    }
+
+    pub(crate) fn check_slot_publishable_under_graph(&self) -> StarryResult {
+        let _graph = self.mapping_graph.lock_irqsave();
+        Self::classify_publish_state(self.state())
+    }
+
+    pub(crate) fn with_fault_pte_graph<C, T, E>(
+        &self,
+        write_access: bool,
+        ctx: &mut C,
+        preimage_matches: impl FnOnce(&C) -> bool,
+        apply_pte: impl FnOnce(&mut C) -> Result<T, E>,
+    ) -> Result<(T, bool), FaultPteGuardError<E>> {
+        let _graph = self.mapping_graph.lock_irqsave();
+        if Self::classify_publish_state(self.state()).is_err() {
+            return Err(FaultPteGuardError::PageUnavailable);
+        }
+        if !preimage_matches(ctx) {
+            return Err(FaultPteGuardError::StalePreimage);
+        }
+        let cleared_lazy_free = if write_access && self.state() == PageState::LazyFree {
+            if !self.clear_lazy_free() {
+                return Err(FaultPteGuardError::PageUnavailable);
+            }
+            true
+        } else {
+            false
         };
-        let published = {
+        match apply_pte(ctx) {
+            Ok(value) => Ok((value, cleared_lazy_free)),
+            Err(error) => Err(FaultPteGuardError::PteFailed {
+                error,
+                cleared_lazy_free,
+            }),
+        }
+    }
+
+    pub(crate) fn publish_slot_graph_checked(&self, key: MappingSlotKey) -> StarryResult {
+        let mut reservation = self
+            .rmap
+            .prepare_replace(1)
+            .map_err(|_| StarryError::NoMemory)?;
+        let result = {
             let _graph = self.mapping_graph.lock_irqsave();
-            if !matches!(self.state(), PageState::Present | PageState::LazyFree) {
-                false
-            } else {
+            Self::classify_publish_state(self.state()).and_then(|()| {
                 let current = self.mapping_refs.load(Ordering::Acquire);
-                let Some(next) = current.checked_add(1) else {
-                    return false;
-                };
-                match self.rmap.replace_reserved(&[], &[key], &mut reservation) {
-                    Err(_) => false,
-                    Ok(()) if !matches!(self.state(), PageState::Present | PageState::LazyFree) => {
-                        let _ = self.rmap.replace_reserved(&[key], &[], &mut reservation);
-                        false
-                    }
+                let next = current.checked_add(1).ok_or(StarryError::BadState)?;
+                self.rmap
+                    .replace_reserved(&[], &[key], &mut reservation)
+                    .map_err(|_| StarryError::BadState)?;
+                match Self::classify_publish_state(self.state()) {
                     Ok(()) => {
                         self.mapping_refs.store(next, Ordering::Release);
-                        true
+                        Ok(())
+                    }
+                    Err(error) => {
+                        let _ = self.rmap.replace_reserved(&[key], &[], &mut reservation);
+                        Err(error)
                     }
                 }
-            }
+            })
         };
         // Preparation may leave the old vector allocation in the token.
         // Release it only after the IRQ-saving graph guard has gone away.
         drop(reservation);
-        published
+        result
+    }
+
+    fn publish_slot_graph(&self, key: MappingSlotKey) -> bool {
+        self.publish_slot_graph_checked(key).is_ok()
     }
 
     fn detach_slot_graph(&self, key: MappingSlotKey) -> bool {
@@ -777,6 +824,13 @@ impl PageObject {
             generation,
         })
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FaultPteGuardError<E> {
+    PageUnavailable,
+    StalePreimage,
+    PteFailed { error: E, cleared_lazy_free: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1061,7 +1115,7 @@ impl MappingSlot {
             .store(RssKind::slot_value(kind), Ordering::Release);
     }
 
-    pub(crate) fn publish(&self) -> bool {
+    pub(crate) fn publish_checked(&self) -> StarryResult {
         if self
             .state
             .compare_exchange(
@@ -1072,22 +1126,28 @@ impl MappingSlot {
             )
             .is_err()
         {
-            return false;
+            return Err(StarryError::BadState);
         }
-        if self.page.publish_slot_graph(MappingSlotKey {
+        match self.page.publish_slot_graph_checked(MappingSlotKey {
             space_id: self.mm_id,
             va: self.va,
         }) {
-            true
-        } else {
-            let _ = self.state.compare_exchange(
-                SlotState::Present as u8,
-                SlotState::Reserved as u8,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
-            false
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let _ = self.state.compare_exchange(
+                    SlotState::Present as u8,
+                    SlotState::Reserved as u8,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+                Err(error)
+            }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn publish(&self) -> bool {
+        self.publish_checked().is_ok()
     }
 
     pub(crate) fn detach(&self) -> bool {
