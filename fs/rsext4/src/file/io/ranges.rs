@@ -242,18 +242,20 @@ fn convert_initialized_range_to_unwritten<B: BlockIo>(
                 .load_root_from_inode()?
                 .header()
                 .eh_depth;
-            let credits = usize::from(depth)
-                .checked_mul(2)
-                .and_then(|value| value.checked_add(8))
-                .ok_or_else(Ext4Error::overflow)?;
-            device.with_transaction_handle(credits, |device| {
-                ExtentTree::with_filesystem(inode, fs, inode_num).prepare_initialized_zero(
+            let credits = extent_split_transaction_credits(fs, depth)?;
+            let counters_before = fs.group_counter_snapshot();
+            let original_inode = *inode;
+            *inode = fs.with_metadata_transaction(device, credits, |fs, device| {
+                let mut updated = original_inode;
+                ExtentTree::with_filesystem(&mut updated, fs, inode_num).prepare_initialized_zero(
                     fs,
                     device,
                     u32::try_from(segment_start).map_err(|_| Ext4Error::file_too_large())?,
                     segment_len,
                 )?;
-                fs.modify_inode(device, inode_num, |on_disk| *on_disk = *inode)
+                fs.modify_inode(device, inode_num, |on_disk| *on_disk = updated)?;
+                fs.flush_split_metadata(device, inode_num, &counters_before)?;
+                Ok(updated)
             })?;
             for offset in 0..segment_len {
                 fs.datablock_cache
