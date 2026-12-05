@@ -538,9 +538,12 @@ struct ProtectionLeafPreimage {
 /// non-owning.
 #[derive(Default)]
 struct RetiredMappingOwners {
+    // Declare cache_pins before backends so pins always drop before mapping
+    // owners on every drop path, never turning CachedPagePin::drop into the
+    // final Arc<CachedFileShared> drop.
+    cache_pins: Vec<CachedPagePin>,
     backends: Vec<MappingOperation>,
     pages: Vec<Arc<PageObject>>,
-    cache_pins: Vec<CachedPagePin>,
     page_tables: Vec<DeferredPageTableFrames>,
     /// File or anonymous eviction frames retained until TLB acknowledgement.
     /// File pages additionally mark their EvictionLease resumable on release;
@@ -2041,8 +2044,10 @@ impl AddrSpace {
                 // address-space receipt has no pending CPU acknowledgement.
                 unsafe { tables.reclaim() };
             }
-            // Cache pins may take the page-cache lock in Drop.  Release them
-            // only after the IRQ-safe batch lock is gone.
+            // Drop cache pins before backends so CachedPagePin::drop never drops
+            // the final Arc<CachedFileShared> and backends can reclaim closed
+            // zero-link files once all pins are released.
+            batch.owners.cache_pins.clear();
             drop(batch);
         }
     }
