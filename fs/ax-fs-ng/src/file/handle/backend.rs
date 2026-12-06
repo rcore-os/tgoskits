@@ -88,7 +88,12 @@ impl FileBackend {
     pub fn read_at(&self, dst: impl Write + IoBufMut, offset: u64) -> VfsResult<usize> {
         match self {
             Self::Cached(cached) => cached.read_at(dst, offset),
-            Self::Direct(location) => Self::read_direct(location, dst, offset),
+            Self::Direct(location) => {
+                if let Some(cached) = CachedFile::lookup_existing(location) {
+                    cached.flush_dirty_byte_range(offset, dst.remaining_mut())?;
+                }
+                Self::read_direct(location, dst, offset)
+            }
             Self::Opened { io, .. } => Self::read_direct(io.as_ref(), dst, offset),
         }
     }
@@ -147,7 +152,26 @@ impl FileBackend {
             Self::Cached(cached) => cached.write_at_with_completion(src, offset, |written| {
                 Self::finish_cached_write(cached, written)
             }),
-            Self::Direct(location) => Self::write_direct(location, src, offset),
+            Self::Direct(location) => {
+                let cached = CachedFile::lookup_existing(location);
+                if let Some(ref c) = cached {
+                    c.prepare_direct_write(offset, src.remaining())?;
+                }
+                match Self::write_direct(location, src, offset) {
+                    Ok(written) => {
+                        if let Some(ref c) = cached {
+                            c.finish_direct_write(offset, written)?;
+                        }
+                        Ok(written)
+                    }
+                    Err(err) => {
+                        if let Some(ref c) = cached {
+                            let _ = c.sync_after_direct_write_error(location, offset);
+                        }
+                        Err(err)
+                    }
+                }
+            }
             Self::Opened { io, .. } => Self::write_direct(io.as_ref(), src, offset),
         }
     }
@@ -209,8 +233,15 @@ impl FileBackend {
                     let record = Self::stage_record(src)?;
                     return loc.entry().as_file()?.append(&record);
                 }
-                let mut total = 0;
+                let cached = CachedFile::lookup_existing(loc);
                 let mut end = loc.entry().as_file()?.len()?;
+                if src.remaining() > 0
+                    && let Some(ref c) = cached
+                {
+                    c.prepare_direct_append(end)?;
+                }
+                let initial_end = end;
+                let mut total = 0;
                 while src.remaining() > 0 {
                     let chunk = src.remaining().min(ax_io::DEFAULT_BUF_SIZE);
                     let written = match src
@@ -229,7 +260,12 @@ impl FileBackend {
                     {
                         Ok(written) => written,
                         Err(VfsError::WouldBlock) if total > 0 => break,
-                        Err(err) => return Err(err),
+                        Err(err) => {
+                            if let Some(ref c) = cached {
+                                let _ = c.sync_after_direct_write_error(loc, initial_end);
+                            }
+                            return Err(err);
+                        }
                     };
                     if written == 0 {
                         break;
@@ -238,6 +274,11 @@ impl FileBackend {
                     if written < chunk {
                         break;
                     }
+                }
+                if total > 0
+                    && let Some(ref c) = cached
+                {
+                    c.finish_direct_write(end.saturating_sub(total as u64), total)?;
                 }
                 Ok((total, end))
             }
@@ -276,7 +317,13 @@ impl FileBackend {
     pub fn sync(&self, data_only: bool) -> VfsResult<()> {
         match self {
             Self::Cached(cached) => cached.sync(data_only),
-            Self::Direct(loc) => loc.entry().as_file()?.sync(data_only),
+            Self::Direct(loc) => {
+                if let Some(cached) = CachedFile::lookup_existing(loc) {
+                    cached.sync(data_only)
+                } else {
+                    loc.entry().as_file()?.sync(data_only)
+                }
+            }
             Self::Opened { io, .. } => io.sync(data_only),
         }
     }
@@ -285,7 +332,13 @@ impl FileBackend {
     pub fn set_len(&self, len: u64) -> VfsResult<()> {
         match self {
             Self::Cached(cached) => cached.set_len(len),
-            Self::Direct(loc) => loc.entry().as_file()?.set_len(len),
+            Self::Direct(loc) => {
+                if let Some(cached) = CachedFile::lookup_existing(loc) {
+                    cached.set_len(len)
+                } else {
+                    loc.entry().as_file()?.set_len(len)
+                }
+            }
             Self::Opened { .. } => Err(VfsError::InvalidInput),
         }
     }
@@ -304,7 +357,13 @@ impl FileBackend {
     ) -> VfsResult<()> {
         match self {
             Self::Cached(cached) => cached.operate_range(offset, len, operation),
-            Self::Direct(loc) => loc.entry().as_file()?.operate_range(offset, len, operation),
+            Self::Direct(loc) => {
+                if let Some(cached) = CachedFile::lookup_existing(loc) {
+                    cached.operate_range(offset, len, operation)
+                } else {
+                    loc.entry().as_file()?.operate_range(offset, len, operation)
+                }
+            }
             Self::Opened { .. } => Err(VfsError::OperationNotSupported),
         }
     }

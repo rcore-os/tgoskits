@@ -37,7 +37,6 @@ impl CachedPages {
         self.pages.len()
     }
 
-    #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
         self.pages.is_empty()
     }
