@@ -39,6 +39,7 @@ static int tls_dtor_calls = 0;
 
 static volatile sig_atomic_t usr1_seen = 0;
 static volatile sig_atomic_t usr1_signo = 0;
+static volatile uintptr_t usr1_sp_addr = 0;
 static volatile sig_atomic_t usr2_seen = 0;
 static pthread_t usr2_target_tid;
 static volatile sig_atomic_t usr2_tid_matched = 0;
@@ -59,6 +60,8 @@ static void tls_key_dtor(void *ptr) {
 
 static void usr1_handler(int sig, siginfo_t *info, void *ucontext) {
     (void)ucontext;
+    volatile char stack_probe = 0;
+    usr1_sp_addr = (uintptr_t)&stack_probe;
     usr1_seen = 1;
     usr1_signo = info ? info->si_signo : sig;
 }
@@ -203,6 +206,10 @@ static void test_signals(void) {
             "blocked SIGUSR1 appears in sigpending");
     require(sigprocmask(SIG_UNBLOCK, &mask, NULL) == 0, "unblock SIGUSR1");
     require(usr1_seen == 1 && usr1_signo == SIGUSR1, "unblocked SIGUSR1 delivered with siginfo");
+    uintptr_t alt_lo = (uintptr_t)alt.ss_sp;
+    uintptr_t alt_hi = alt_lo + alt.ss_size;
+    require(usr1_sp_addr >= alt_lo && usr1_sp_addr < alt_hi,
+            "SIGUSR1 handler executed on alternate signal stack");
 
     struct sigaction sa2;
     memset(&sa2, 0, sizeof(sa2));
