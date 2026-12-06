@@ -759,10 +759,58 @@ impl CachedFile {
         }
     }
 
+    /// Returns an existing cached file for `location` without creating or
+    /// re-registering a cache owner.
+    pub(crate) fn lookup_existing(location: &Location) -> Option<Self> {
+        let file = location.entry().as_file().ok()?.clone();
+        if let Some(pages) = location.user_data().get::<ResidentPages>() {
+            let io = pages.bind(file);
+            return Some(Self {
+                location: location.clone(),
+                io,
+            });
+        }
+        if let Some(shared) = location
+            .user_data()
+            .get::<FileUserData>()
+            .as_deref()
+            .map(FileUserData::get)
+        {
+            return Some(Self::disk(location.clone(), file, shared));
+        }
+        if location
+            .filesystem()
+            .capabilities()
+            .contains(FilesystemCapabilities::SHARED_INODE_CACHE)
+        {
+            let key = (
+                location.mountpoint().filesystem_id(),
+                InodeId::new(location.inode()),
+            );
+            if let Some(shared) = CACHED_FILE_BY_INODE
+                .lock()
+                .get(&key)
+                .and_then(Weak::upgrade)
+            {
+                return Some(Self::disk(location.clone(), file, shared));
+            }
+        }
+        None
+    }
+
     /// Returns the mounted location of this inode.
     pub fn location(&self) -> &Location {
         &self.location
     }
+}
+
+fn byte_range_to_pages(offset: u64, end: u64) -> (u32, u32) {
+    if end <= offset {
+        return (0, 0);
+    }
+    let start_pn = u32::try_from(offset / PAGE_SIZE as u64).unwrap_or(u32::MAX);
+    let end_pn = u32::try_from(end.div_ceil(PAGE_SIZE as u64)).unwrap_or(u32::MAX);
+    (start_pn, end_pn)
 }
 
 impl CacheIo {
@@ -1386,6 +1434,94 @@ impl CacheIo {
                 page.dirty_generation = page.dirty_generation.wrapping_add(1);
             }
         }
+    }
+
+    pub(crate) fn flush_dirty_byte_range(&self, offset: u64, len: usize) -> VfsResult<()> {
+        if self.in_memory() || len == 0 || self.shared.dirty_page_count() == 0 {
+            return Ok(());
+        }
+        let end = offset.saturating_add(len as u64).min(self.shared.len());
+        let (start_pn, end_pn) = byte_range_to_pages(offset, end);
+        if start_pn >= end_pn {
+            return Ok(());
+        }
+        let dirty = self.dirty_pages_in_range(start_pn, end_pn)?;
+        if !dirty.is_empty() {
+            self.shared.writeback_pages_without_sync(&dirty)?;
+        }
+        Ok(())
+    }
+
+    fn invalidate_clean_pages_best_effort(&self, start_pn: u32, end_pn: u32) -> VfsResult<()> {
+        if self.in_memory() || start_pn >= end_pn || self.shared.page_cache.lock().is_empty() {
+            return Ok(());
+        }
+        self.invalidate_clean_pages_inner(start_pn, end_pn)
+            .map(|_| ())
+    }
+
+    pub(crate) fn prepare_direct_write(&self, offset: u64, len: usize) -> VfsResult<()> {
+        if self.in_memory() || len == 0 {
+            return Ok(());
+        }
+        self.flush_dirty_byte_range(offset, len)?;
+        let (start_pn, end_pn) = byte_range_to_pages(offset, offset.saturating_add(len as u64));
+        self.invalidate_clean_pages_best_effort(start_pn, end_pn)
+    }
+
+    pub(crate) fn finish_direct_write(&self, offset: u64, written: usize) -> VfsResult<()> {
+        if self.in_memory() || written == 0 {
+            return Ok(());
+        }
+        let new_end = offset.saturating_add(written as u64);
+        {
+            let _io = self.shared.io_lock.lock();
+            self.shared.pending_fills.invalidate();
+            if new_end > self.shared.len() {
+                let next_epoch = self.shared.prepare_mapping_epoch()?;
+                self.shared.update_len_max(new_end);
+                self.shared.publish_mapping_epoch(next_epoch);
+            }
+        }
+        let (start_pn, end_pn) = byte_range_to_pages(offset, new_end);
+        self.invalidate_clean_pages_best_effort(start_pn, end_pn)
+    }
+
+    pub(crate) fn prepare_direct_append(&self, current_end: u64) -> VfsResult<()> {
+        if self.in_memory() {
+            return Ok(());
+        }
+        let tail_pn = u32::try_from(current_end / PAGE_SIZE as u64).unwrap_or(u32::MAX);
+        if tail_pn < u32::MAX && self.shared.dirty_page_count() > 0 {
+            let dirty = self.dirty_pages_in_range(tail_pn, u32::MAX)?;
+            if !dirty.is_empty() {
+                self.shared.writeback_pages_without_sync(&dirty)?;
+            }
+        }
+        self.invalidate_clean_pages_best_effort(tail_pn, u32::MAX)
+    }
+
+    pub(crate) fn sync_after_direct_write_error(
+        &self,
+        location: &Location,
+        offset: u64,
+    ) -> VfsResult<()> {
+        if self.in_memory() {
+            return Ok(());
+        }
+        let backing_len = location.entry().as_file()?.len()?;
+        let end = backing_len.max(self.shared.len());
+        {
+            let _io = self.shared.io_lock.lock();
+            self.shared.pending_fills.invalidate();
+            if backing_len > self.shared.len() {
+                let next_epoch = self.shared.prepare_mapping_epoch()?;
+                self.shared.update_len_max(backing_len);
+                self.shared.publish_mapping_epoch(next_epoch);
+            }
+        }
+        let (start_pn, end_pn) = byte_range_to_pages(offset, end);
+        self.invalidate_clean_pages_best_effort(start_pn, end_pn)
     }
 
     /// Flushes all cached pages back to disk.
