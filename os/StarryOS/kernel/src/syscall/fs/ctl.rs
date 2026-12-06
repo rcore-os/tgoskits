@@ -977,14 +977,17 @@ fn update_times(
         .nullable()
         .map(|path| vm_load_string(current, path))
         .transpose()?;
-    resolve_at(dirfd, path.as_deref(), flags)?
+    let loc = resolve_at(dirfd, path.as_deref(), flags)?
         .into_file()
-        .ok_or(StarryError::BadFileDescriptor)?
-        .update_metadata(MetadataUpdate {
-            atime,
-            mtime,
-            ..Default::default()
-        })?;
+        .ok_or(StarryError::BadFileDescriptor)?;
+    if mtime.is_some() {
+        ax_fs_ng::file::CachedFile::writeback_location(&loc)?;
+    }
+    loc.update_metadata(MetadataUpdate {
+        atime,
+        mtime,
+        ..Default::default()
+    })?;
     Ok(())
 }
 
@@ -1111,6 +1114,9 @@ pub fn sys_utimensat(
         }
     }
 
+    if mtime.is_some() {
+        ax_fs_ng::file::CachedFile::writeback_location(&loc)?;
+    }
     loc.update_metadata(MetadataUpdate {
         atime,
         mtime,

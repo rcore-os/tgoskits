@@ -354,6 +354,130 @@ void test_empty_path(void)
 	CHECK(st.st_mtim.tv_sec == 1800000000, "mtime sec mismatch (empty path)");
 
 	close(fd);
+	/* Closing the descriptor after write + utimensat must not clobber times. */
+	CHECK_RET(stat(TMPFILE, &st), 0, "stat after close");
+	CHECK(st.st_atim.tv_sec == 1700000000, "atime clobbered by close");
+	CHECK(st.st_mtim.tv_sec == 1800000000, "mtime clobbered by close");
+	unlink(TMPFILE);
+	TEST_DONE();
+}
+
+static void check_preserve_times_on_path(const char *path, const char *label)
+{
+	unlink(path);
+	int fd = open(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+	CHECK(fd >= 0, label);
+	CHECK(write(fd, "hello", 5) == 5, "write before utimensat");
+
+	struct timespec ts[2];
+	ts[0].tv_sec  = 1700000100;
+	ts[0].tv_nsec = 111000000;
+	ts[1].tv_sec  = 1704164640;
+	ts[1].tv_nsec = 222000000;
+
+	CHECK_RET(utimensat(fd, NULL, ts, 0), 0, "futimens after write");
+	CHECK_RET(fsync(fd), 0, "fsync after futimens");
+	CHECK_RET(close(fd), 0, "close after write+futimens");
+
+	struct stat st;
+	CHECK_RET(stat(path, &st), 0, "stat after write+futimens+fsync+close");
+	CHECK(st.st_atim.tv_sec == 1700000100, "atime lost after fsync/close");
+	CHECK(st.st_mtim.tv_sec == 1704164640, "mtime lost after fsync/close");
+
+	/* Also verify read -> futimens -> close preserves explicit atime/mtime. */
+	fd = open(path, O_RDONLY);
+	CHECK(fd >= 0, "reopen readonly for read+futimens");
+	char buf[8];
+	CHECK(read(fd, buf, 5) == 5, "read before futimens");
+	ts[0].tv_sec  = 1600000200;
+	ts[0].tv_nsec = 0;
+	ts[1].tv_sec  = 1600000300;
+	ts[1].tv_nsec = 0;
+	CHECK_RET(utimensat(fd, NULL, ts, 0), 0, "futimens after read");
+	CHECK_RET(close(fd), 0, "close after read+futimens");
+
+	CHECK_RET(stat(path, &st), 0, "stat after read+futimens+close");
+	CHECK(st.st_atim.tv_sec == 1600000200, "atime clobbered by close after read");
+	CHECK(st.st_mtim.tv_sec == 1600000300, "mtime clobbered by close after read");
+
+	unlink(path);
+}
+
+void test_preserve_after_io_fsync_close(void)
+{
+	TEST_START("preserve_after_io_fsync_close");
+	check_preserve_times_on_path(TMPFILE, "open tmpfs file");
+	if (mkdir(EXT4DIR, 01777) != 0 && errno != EEXIST) {
+		perror("mkdir " EXT4DIR);
+		exit(1);
+	}
+	check_preserve_times_on_path(EXT4FILE, "open ext4 file");
+	TEST_DONE();
+}
+
+void test_io_timestamp_semantics(void)
+{
+	TEST_START("io_timestamp_semantics");
+	unlink(TMPFILE);
+	int fd = open(TMPFILE, O_CREAT | O_RDWR | O_TRUNC, 0644);
+	CHECK(fd >= 0, "open tmpfile");
+	CHECK(write(fd, "ab", 2) == 2, "seed write");
+
+	struct timespec old_ts[2];
+	old_ts[0].tv_sec  = 1000000000;
+	old_ts[0].tv_nsec = 0;
+	old_ts[1].tv_sec  = 1100000000;
+	old_ts[1].tv_nsec = 0;
+
+	/* 1. write() updates mtime immediately before close, without changing atime. */
+	CHECK_RET(utimensat(fd, NULL, old_ts, 0), 0, "reset times before write");
+	CHECK(write(fd, "c", 1) == 1, "write 1 byte");
+	struct stat st;
+	CHECK_RET(fstat(fd, &st), 0, "fstat after write");
+	CHECK(st.st_atim.tv_sec == 1000000000, "write must not update atime");
+	CHECK(st.st_mtim.tv_sec != 1100000000, "write must update mtime immediately");
+
+	/* 2. Zero-byte write() leaves both atime and mtime unchanged. */
+	CHECK_RET(utimensat(fd, NULL, old_ts, 0), 0, "reset times before 0-write");
+	CHECK(write(fd, "", 0) == 0, "write 0 bytes");
+	CHECK_RET(fstat(fd, &st), 0, "fstat after 0-write");
+	CHECK(st.st_atim.tv_sec == 1000000000, "0-byte write must not update atime");
+	CHECK(st.st_mtim.tv_sec == 1100000000, "0-byte write must not update mtime");
+
+	/* 3. pwrite() updates mtime immediately without changing atime. */
+	CHECK_RET(utimensat(fd, NULL, old_ts, 0), 0, "reset times before pwrite");
+	CHECK(pwrite(fd, "d", 1, 0) == 1, "pwrite 1 byte");
+	CHECK_RET(fstat(fd, &st), 0, "fstat after pwrite");
+	CHECK(st.st_atim.tv_sec == 1000000000, "pwrite must not update atime");
+	CHECK(st.st_mtim.tv_sec != 1100000000, "pwrite must update mtime immediately");
+
+	/* 4. pread() updates atime immediately without changing mtime. */
+	CHECK_RET(utimensat(fd, NULL, old_ts, 0), 0, "reset times before pread");
+	char ch = 0;
+	CHECK(pread(fd, &ch, 1, 0) == 1, "pread 1 byte");
+	CHECK_RET(fstat(fd, &st), 0, "fstat after pread");
+	CHECK(st.st_atim.tv_sec != 1000000000, "pread must update atime immediately");
+	CHECK(st.st_mtim.tv_sec == 1100000000, "pread must not update mtime");
+
+	/* 5. ftruncate() updates mtime immediately without changing atime. */
+	CHECK_RET(utimensat(fd, NULL, old_ts, 0), 0, "reset times before ftruncate");
+	CHECK_RET(ftruncate(fd, 1), 0, "ftruncate to 1");
+	CHECK_RET(fstat(fd, &st), 0, "fstat after ftruncate");
+	CHECK(st.st_atim.tv_sec == 1000000000, "ftruncate must not update atime");
+	CHECK(st.st_mtim.tv_sec != 1100000000, "ftruncate must update mtime immediately");
+
+	CHECK_RET(close(fd), 0, "close rw fd");
+
+	/* 6. Failed write (EBADF on O_RDONLY) must not update atime or mtime. */
+	int rfd = open(TMPFILE, O_RDONLY);
+	CHECK(rfd >= 0, "open readonly fd");
+	CHECK_RET(utimensat(rfd, NULL, old_ts, 0), 0, "reset times before EBADF write");
+	CHECK_ERR(write(rfd, "z", 1), EBADF, "write to O_RDONLY fd");
+	CHECK_RET(close(rfd), 0, "close readonly fd");
+	CHECK_RET(stat(TMPFILE, &st), 0, "stat after failed write + close");
+	CHECK(st.st_atim.tv_sec == 1000000000, "failed write must not update atime");
+	CHECK(st.st_mtim.tv_sec == 1100000000, "failed write must not update mtime");
+
 	unlink(TMPFILE);
 	TEST_DONE();
 }
@@ -436,6 +560,8 @@ int main(void)
 	test_both_omit();
 	test_symlink_nofollow();
 	test_empty_path();
+	test_preserve_after_io_fsync_close();
+	test_io_timestamp_semantics();
 	test_invalid_flags();
 	test_invalid_nsec();
 	test_enoent();

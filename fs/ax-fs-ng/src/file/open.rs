@@ -291,6 +291,14 @@ impl OpenOptions {
             };
             if self.truncate && !self.path && node_type == NodeType::RegularFile {
                 backend.set_len(0)?;
+                if !backend.location().is_readonly() {
+                    let _ = backend
+                        .location()
+                        .update_metadata(axfs_ng_vfs::MetadataUpdate {
+                            mtime: Some(crate::os::wall_time()),
+                            ..Default::default()
+                        });
+                }
             }
             let mut file = File::new(backend, flags);
             if flags.contains(FileFlags::WRITE) {

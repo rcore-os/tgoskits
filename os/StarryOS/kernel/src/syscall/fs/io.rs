@@ -326,7 +326,7 @@ pub fn sys_ftruncate(fd: c_int, length: __kernel_off_t) -> StarryResult<isize> {
     if (length as u64) > u32::MAX as u64 * 4096 {
         return Err(StarryError::from(Errno::EFBIG));
     }
-    f.inner().access(FileFlags::WRITE)?.set_len(length as _)?;
+    f.inner().set_len(length as _)?;
     Ok(0)
 }
 

@@ -680,6 +680,51 @@ impl FileUserData {
 }
 
 impl CachedFile {
+    /// Flushes dirty cached pages for `location` to its backing store without
+    /// forcing a filesystem-wide disk sync.
+    ///
+    /// Callers that explicitly update file timestamps invoke this first so
+    /// deferred page-cache writeback does not later overwrite the requested
+    /// `mtime`.
+    pub fn writeback_location(location: &Location) -> VfsResult<()> {
+        if location.is_readonly()
+            || location.node_type() != axfs_ng_vfs::NodeType::RegularFile
+            || location.user_data().get::<ResidentPages>().is_some()
+        {
+            return Ok(());
+        }
+        let existing = {
+            let guard = location.user_data();
+            guard
+                .get::<FileUserData>()
+                .as_deref()
+                .map(FileUserData::get)
+        }
+        .or_else(|| {
+            location
+                .filesystem()
+                .capabilities()
+                .contains(FilesystemCapabilities::SHARED_INODE_CACHE)
+                .then(|| {
+                    let key = (
+                        location.mountpoint().filesystem_id(),
+                        InodeId::new(location.inode()),
+                    );
+                    CACHED_FILE_BY_INODE
+                        .lock()
+                        .get(&key)
+                        .and_then(Weak::upgrade)
+                })
+                .flatten()
+        });
+        if let Some(shared) = existing
+            && shared.backing.is_some()
+        {
+            shared.writeback()?;
+        }
+        Ok(())
+    }
+
     /// Returns an existing cached file for `location`, or creates a new one.
     pub fn get_or_create(location: Location) -> VfsResult<Self> {
         let capabilities = location.filesystem().capabilities();

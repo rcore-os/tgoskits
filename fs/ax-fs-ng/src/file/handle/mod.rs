@@ -1,12 +1,10 @@
 use alloc::sync::Arc;
-#[cfg(test)]
-use core::sync::atomic::AtomicUsize;
 use core::sync::atomic::{AtomicU8, Ordering};
 
 use ax_io::{SeekFrom, prelude::*};
 use axfs_ng_vfs::{
-    FileExtentMap, FileExtentTarget, FileRangeOperation, Location, NodeFlags, PreallocationMode,
-    VfsError, VfsResult, path::Path,
+    AtimePolicy, FileExtentMap, FileExtentTarget, FileRangeOperation, Location, MetadataUpdate,
+    NodeFlags, NodeType, PreallocationMode, VfsError, VfsResult, path::Path,
 };
 use axpoll::{IoEvents, Pollable};
 
@@ -25,7 +23,6 @@ pub struct File {
     inner: FileBackend,
     flags: AtomicU8,
     position: Option<Mutex<u64>>,
-    access_flags: AtomicU8,
 }
 
 impl File {
@@ -61,7 +58,6 @@ impl File {
             inner,
             flags: AtomicU8::new(flags.bits()),
             position,
-            access_flags: AtomicU8::new(0),
         }
     }
 
@@ -143,19 +139,58 @@ impl File {
         self.inner.location()
     }
 
+    fn touch_atime(&self) {
+        let location = self.inner.location();
+        if location.is_readonly()
+            || location.mountpoint().mount_options().atime == AtimePolicy::Never
+        {
+            return;
+        }
+        if let Err(err) = location.update_metadata(MetadataUpdate {
+            atime: Some(crate::os::wall_time()),
+            ..Default::default()
+        }) {
+            warn!("Failed to update file atime: {err:?}");
+        }
+    }
+
+    fn touch_mtime(&self) {
+        let location = self.inner.location();
+        if location.is_readonly() {
+            return;
+        }
+        if let Err(err) = location.update_metadata(MetadataUpdate {
+            mtime: Some(crate::os::wall_time()),
+            ..Default::default()
+        }) {
+            warn!("Failed to update file mtime: {err:?}");
+        }
+    }
+
     /// Reads a number of bytes starting from a given offset.
     pub fn read_at(&self, dst: impl Write + IoBufMut, offset: u64) -> VfsResult<usize> {
-        self.access(FileFlags::READ)?.read_at(dst, offset)
+        let requested = !dst.is_full();
+        let read = self.access(FileFlags::READ)?.read_at(dst, offset)?;
+        if read > 0 || (requested && self.location().node_type() == NodeType::RegularFile) {
+            self.touch_atime();
+        }
+        Ok(read)
     }
 
     /// Writes a number of bytes starting from a given offset.
     pub fn write_at(&self, src: impl Read + IoBuf, offset: u64) -> VfsResult<usize> {
-        self.access(FileFlags::WRITE)?.write_at(src, offset)
+        let written = self.access(FileFlags::WRITE)?.write_at(src, offset)?;
+        if written > 0 {
+            self.touch_mtime();
+        }
+        Ok(written)
     }
 
     /// Truncates or extends the file to `len` bytes.
     pub fn set_len(&self, len: u64) -> VfsResult<()> {
-        self.access(FileFlags::WRITE)?.set_len(len)
+        self.access(FileFlags::WRITE)?.set_len(len)?;
+        self.touch_mtime();
+        Ok(())
     }
 
     /// Reserves backing storage for a byte range.
@@ -197,7 +232,6 @@ impl File {
 
     /// Reads data from the current position, advancing the cursor.
     pub fn read(&self, dst: impl Write + IoBufMut) -> ax_io::Result<usize> {
-        self.access_flags.fetch_or(1, Ordering::AcqRel);
         if let Some(pos) = self.position.as_ref() {
             let mut pos = pos.lock();
             self.read_at(dst, *pos)
@@ -212,7 +246,6 @@ impl File {
 
     /// Writes data at the current position (or appends), advancing the cursor.
     pub fn write(&self, src: impl Read + IoBuf) -> ax_io::Result<usize> {
-        self.access_flags.fetch_or(3, Ordering::AcqRel);
         // WRITE bit is mandatory for any write path, regardless of whether
         // APPEND is set. Otherwise O_RDONLY|O_APPEND fd would silently
         // succeed writes (since access(APPEND) only checks the APPEND bit).
@@ -227,6 +260,7 @@ impl File {
                 let (written, new_size) = f.append(src).map_err(vfs_error_to_io_error)?;
                 if written != 0 {
                     *pos = new_size;
+                    self.touch_mtime();
                 }
                 Ok(written)
             } else {
@@ -304,33 +338,6 @@ impl Pollable for File {
     }
 }
 
-fn needs_metadata_update_on_drop(location: &Location, access_flags: u8) -> bool {
-    access_flags != 0 && !location.is_readonly()
-}
-
-#[cfg(test)]
-static DROP_METADATA_UPDATE_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
-
-impl Drop for File {
-    fn drop(&mut self) {
-        let flags = self.access_flags.load(Ordering::Acquire);
-        if needs_metadata_update_on_drop(self.inner.location(), flags) {
-            #[cfg(test)]
-            DROP_METADATA_UPDATE_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
-            let mut update = axfs_ng_vfs::MetadataUpdate::default();
-            if flags & 1 != 0 {
-                update.atime = Some(crate::os::wall_time());
-            }
-            if flags & 2 != 0 {
-                update.mtime = Some(crate::os::wall_time());
-            }
-            if let Err(err) = self.inner.location().update_metadata(update) {
-                warn!("Failed to update file times on drop: {err:?}");
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use alloc::sync::Arc;
@@ -362,7 +369,17 @@ mod tests {
         readonly: false,
     };
 
-    static DROP_METADATA_UPDATE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    #[derive(Default)]
+    struct TimestampTracker {
+        atime_updates: AtomicUsize,
+        mtime_updates: AtomicUsize,
+    }
+
+    impl TimestampTracker {
+        fn total(&self) -> usize {
+            self.atime_updates.load(Ordering::Relaxed) + self.mtime_updates.load(Ordering::Relaxed)
+        }
+    }
 
     impl FilesystemOps for TestFilesystem {
         fn name(&self) -> &str {
@@ -376,7 +393,7 @@ mod tests {
         fn root_dir(&self) -> DirEntry {
             test_entry(Arc::new(MetadataTrackingTestFile::new(
                 &READONLY_TEST_FILESYSTEM,
-                Arc::new(AtomicUsize::new(0)),
+                Arc::new(TimestampTracker::default()),
             )))
         }
 
@@ -387,18 +404,20 @@ mod tests {
 
     struct MetadataTrackingTestFile {
         filesystem: &'static dyn FilesystemOps,
-        metadata_updates: Arc<AtomicUsize>,
+        tracker: Arc<TimestampTracker>,
         read_record_size: Option<usize>,
         packet_record: Option<Arc<std::sync::Mutex<alloc::vec::Vec<u8>>>>,
+        allow_plain_writes: bool,
     }
 
     impl MetadataTrackingTestFile {
-        fn new(filesystem: &'static dyn FilesystemOps, metadata_updates: Arc<AtomicUsize>) -> Self {
+        fn new(filesystem: &'static dyn FilesystemOps, tracker: Arc<TimestampTracker>) -> Self {
             Self {
                 filesystem,
-                metadata_updates,
+                tracker,
                 read_record_size: None,
                 packet_record: None,
+                allow_plain_writes: false,
             }
         }
     }
@@ -427,8 +446,13 @@ mod tests {
             })
         }
 
-        fn update_metadata(&self, _update: MetadataUpdate) -> VfsResult<()> {
-            self.metadata_updates.fetch_add(1, Ordering::Relaxed);
+        fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
+            if update.atime.is_some() {
+                self.tracker.atime_updates.fetch_add(1, Ordering::Relaxed);
+            }
+            if update.mtime.is_some() {
+                self.tracker.mtime_updates.fetch_add(1, Ordering::Relaxed);
+            }
             Ok(())
         }
 
@@ -489,14 +513,17 @@ mod tests {
         }
 
         fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
-            let Some(record) = &self.packet_record else {
-                return Err(VfsError::ReadOnlyFilesystem);
-            };
-            if offset != 0 || buf.last() == Some(&0xff) {
-                return Err(VfsError::InvalidInput);
+            if let Some(record) = &self.packet_record {
+                if offset != 0 || buf.last() == Some(&0xff) {
+                    return Err(VfsError::InvalidInput);
+                }
+                *record.lock().unwrap() = buf.to_vec();
+                return Ok(buf.len());
             }
-            *record.lock().unwrap() = buf.to_vec();
-            Ok(buf.len())
+            if self.allow_plain_writes {
+                return Ok(buf.len());
+            }
+            Err(VfsError::ReadOnlyFilesystem)
         }
 
         fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
@@ -504,7 +531,11 @@ mod tests {
         }
 
         fn set_len(&self, _len: u64) -> VfsResult<()> {
-            Err(VfsError::ReadOnlyFilesystem)
+            if self.allow_plain_writes {
+                Ok(())
+            } else {
+                Err(VfsError::ReadOnlyFilesystem)
+            }
         }
     }
 
@@ -512,21 +543,13 @@ mod tests {
         DirEntry::new_file(FileNode::new(node), Reference::root())
     }
 
-    fn reset_drop_metadata_update_attempts() {
-        DROP_METADATA_UPDATE_ATTEMPTS.store(0, Ordering::Relaxed);
-    }
-
     #[test]
-    fn readonly_file_drop_skips_metadata_update_after_read() {
-        let _guard = DROP_METADATA_UPDATE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        reset_drop_metadata_update_attempts();
-        let metadata_updates = Arc::new(AtomicUsize::new(0));
+    fn readonly_file_read_skips_metadata_update() {
+        let tracker = Arc::new(TimestampTracker::default());
         let filesystem = Filesystem::new(
             crate::filesystem_domain(),
             Arc::new(TestFilesystem {
-                name: "readonly-file-drop-test",
+                name: "readonly-file-read-test",
                 readonly: true,
             }),
         );
@@ -535,30 +558,25 @@ mod tests {
             mountpoint,
             test_entry(Arc::new(MetadataTrackingTestFile::new(
                 &READONLY_TEST_FILESYSTEM,
-                metadata_updates.clone(),
+                tracker.clone(),
             ))),
         );
 
         let file = File::new(FileBackend::new_direct(location), FileFlags::READ);
         let mut byte = [0];
         assert_eq!(file.read(&mut byte[..]).unwrap(), 1);
+        assert_eq!(tracker.total(), 0);
         drop(file);
-
-        assert_eq!(metadata_updates.load(Ordering::Relaxed), 0);
-        assert_eq!(DROP_METADATA_UPDATE_ATTEMPTS.load(Ordering::Relaxed), 0);
+        assert_eq!(tracker.total(), 0);
     }
 
     #[test]
-    fn writable_file_drop_updates_metadata_after_read() {
-        let _guard = DROP_METADATA_UPDATE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        reset_drop_metadata_update_attempts();
-        let metadata_updates = Arc::new(AtomicUsize::new(0));
+    fn writable_file_read_updates_atime_immediately_and_not_on_drop() {
+        let tracker = Arc::new(TimestampTracker::default());
         let filesystem = Filesystem::new(
             crate::filesystem_domain(),
             Arc::new(TestFilesystem {
-                name: "writable-file-drop-test",
+                name: "writable-file-read-test",
                 readonly: false,
             }),
         );
@@ -567,7 +585,47 @@ mod tests {
             mountpoint,
             test_entry(Arc::new(MetadataTrackingTestFile::new(
                 &WRITABLE_TEST_FILESYSTEM,
-                metadata_updates.clone(),
+                tracker.clone(),
+            ))),
+        );
+
+        let file = File::new(FileBackend::new_direct(location), FileFlags::READ);
+        let mut byte = [0];
+        assert_eq!(file.read(&mut byte[..]).unwrap(), 1);
+        assert_eq!(tracker.atime_updates.load(Ordering::Relaxed), 1);
+        assert_eq!(tracker.mtime_updates.load(Ordering::Relaxed), 0);
+
+        // Zero-length read must not update atime.
+        let mut empty = [];
+        assert_eq!(file.read_at(&mut empty[..], 0).unwrap(), 0);
+        assert_eq!(tracker.atime_updates.load(Ordering::Relaxed), 1);
+
+        // Closing the handle must not perform a deferred timestamp update.
+        drop(file);
+        assert_eq!(tracker.atime_updates.load(Ordering::Relaxed), 1);
+        assert_eq!(tracker.mtime_updates.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn noatime_mount_skips_atime_update_on_read() {
+        let tracker = Arc::new(TimestampTracker::default());
+        let filesystem = Filesystem::new(
+            crate::filesystem_domain(),
+            Arc::new(TestFilesystem {
+                name: "noatime-file-read-test",
+                readonly: false,
+            }),
+        );
+        let mountpoint = Mountpoint::new_root(&filesystem);
+        mountpoint.set_mount_options(axfs_ng_vfs::MountOptions {
+            atime: AtimePolicy::Never,
+            ..Default::default()
+        });
+        let location = Location::new(
+            mountpoint,
+            test_entry(Arc::new(MetadataTrackingTestFile::new(
+                &WRITABLE_TEST_FILESYSTEM,
+                tracker.clone(),
             ))),
         );
 
@@ -575,9 +633,53 @@ mod tests {
         let mut byte = [0];
         assert_eq!(file.read(&mut byte[..]).unwrap(), 1);
         drop(file);
+        assert_eq!(tracker.total(), 0);
+    }
 
-        assert_eq!(metadata_updates.load(Ordering::Relaxed), 1);
-        assert_eq!(DROP_METADATA_UPDATE_ATTEMPTS.load(Ordering::Relaxed), 1);
+    #[test]
+    fn writable_file_write_and_truncate_update_mtime_only_without_drop_clobber() {
+        let tracker = Arc::new(TimestampTracker::default());
+        let filesystem = Filesystem::new(
+            crate::filesystem_domain(),
+            Arc::new(TestFilesystem {
+                name: "writable-file-write-test",
+                readonly: false,
+            }),
+        );
+        let mut node = MetadataTrackingTestFile::new(&WRITABLE_TEST_FILESYSTEM, tracker.clone());
+        node.allow_plain_writes = true;
+        let location = Location::new(
+            Mountpoint::new_root(&filesystem),
+            test_entry(Arc::new(node)),
+        );
+
+        let file = File::new(
+            FileBackend::new_direct(location),
+            FileFlags::READ | FileFlags::WRITE,
+        );
+        // Zero-byte write must not update timestamps.
+        assert_eq!(file.write(&b""[..]).unwrap(), 0);
+        assert_eq!(tracker.total(), 0);
+
+        // Non-empty write updates mtime immediately and never touches atime.
+        assert_eq!(file.write(&b"abc"[..]).unwrap(), 3);
+        assert_eq!(tracker.atime_updates.load(Ordering::Relaxed), 0);
+        assert_eq!(tracker.mtime_updates.load(Ordering::Relaxed), 1);
+
+        // Positioned write updates mtime immediately and never touches atime.
+        assert_eq!(file.write_at(&b"x"[..], 1).unwrap(), 1);
+        assert_eq!(tracker.atime_updates.load(Ordering::Relaxed), 0);
+        assert_eq!(tracker.mtime_updates.load(Ordering::Relaxed), 2);
+
+        // Truncate updates mtime immediately and never touches atime.
+        file.set_len(1).unwrap();
+        assert_eq!(tracker.atime_updates.load(Ordering::Relaxed), 0);
+        assert_eq!(tracker.mtime_updates.load(Ordering::Relaxed), 3);
+
+        // Dropping the file must not perform any deferred timestamp write.
+        drop(file);
+        assert_eq!(tracker.atime_updates.load(Ordering::Relaxed), 0);
+        assert_eq!(tracker.mtime_updates.load(Ordering::Relaxed), 3);
     }
 
     #[test]
@@ -589,8 +691,10 @@ mod tests {
                 readonly: true,
             }),
         );
-        let mut node =
-            MetadataTrackingTestFile::new(&READONLY_TEST_FILESYSTEM, Arc::new(AtomicUsize::new(0)));
+        let mut node = MetadataTrackingTestFile::new(
+            &READONLY_TEST_FILESYSTEM,
+            Arc::new(TimestampTracker::default()),
+        );
         node.read_record_size = Some(32);
         let location = Location::new(
             Mountpoint::new_root(&filesystem),
@@ -614,14 +718,14 @@ mod tests {
         assert_eq!(last, [b'C'; 32]);
         assert_eq!(file.read(&mut last[..]).unwrap(), 0);
     }
+
     #[cfg(feature = "vfs")]
     #[test]
     fn packet_append_rejects_a_complete_invalid_record_without_committing_its_prefix() {
-        let _guard = DROP_METADATA_UPDATE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut node =
-            MetadataTrackingTestFile::new(&WRITABLE_TEST_FILESYSTEM, Arc::new(AtomicUsize::new(0)));
+        let mut node = MetadataTrackingTestFile::new(
+            &WRITABLE_TEST_FILESYSTEM,
+            Arc::new(TimestampTracker::default()),
+        );
         node.packet_record = Some(Arc::new(std::sync::Mutex::new(vec![3])));
         let filesystem = Filesystem::new(
             crate::filesystem_domain(),
