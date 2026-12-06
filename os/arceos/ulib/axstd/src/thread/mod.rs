@@ -4,7 +4,13 @@ mod multi;
 use core::num::NonZero;
 
 use ax_api::task as api;
+pub use ax_api::task::{DeadlineFlags, DeadlinePolicy, FairMode, Nice, RtPriority, SchedulePolicy};
 pub use multi::*;
+
+/// Applies a complete policy, including Deadline budget, deadline and period.
+pub fn set_current_policy(policy: SchedulePolicy) -> crate::StdResult {
+    Ok(api::ax_set_current_policy(policy)?)
+}
 
 /// Current thread gives up the CPU time voluntarily, and switches to another
 /// ready thread.

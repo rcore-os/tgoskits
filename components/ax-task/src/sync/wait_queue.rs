@@ -230,17 +230,23 @@ impl WaitQueue {
     where
         F: Fn() -> bool,
     {
+        self.try_wait_until_deadline(deadline, condition)
+            .unwrap_or_else(|error| {
+                panic!("timed conditional wait must satisfy scheduler invariants: {error:?}")
+            })
+    }
+
+    pub(crate) fn try_wait_until_deadline(
+        &self,
+        deadline: MonotonicDeadline,
+        condition: impl Fn() -> bool,
+    ) -> Result<bool, TaskError> {
         loop {
             if task_runtime::monotonic_now().reached(deadline) {
-                return !condition();
+                return Ok(!condition());
             }
-            let condition_met = self
-                .wait_once_if(Some(deadline), &condition)
-                .unwrap_or_else(|error| {
-                    panic!("timed conditional wait must satisfy scheduler invariants: {error:?}")
-                });
-            if condition_met {
-                return false;
+            if self.wait_once_if(Some(deadline), &condition)? {
+                return Ok(false);
             }
         }
     }

@@ -9,7 +9,11 @@ pub(crate) mod bridge;
 mod context;
 mod migration;
 pub use migration::MigrationGuard;
+mod event_group;
 mod local_lock;
+mod notification;
+pub use event_group::{EventGroup, EventGroupError, EventMatch};
+pub use notification::{NotificationSender, TaskNotification};
 #[cfg(feature = "lockdep")]
 pub(crate) mod lockdep;
 pub(crate) mod mutex;

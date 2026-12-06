@@ -22,6 +22,7 @@ pub fn ax_exit(exit_code: i32) -> ! {
 
 cfg_task! {
     use core::time::Duration;
+    pub use ax_runtime::task::sched::{DeadlineFlags, DeadlinePolicy, FairMode, Nice, RtPriority, SchedulePolicy};
     use {ax_runtime::task::sched::CpuId, ax_runtime::task::sched::CpuSet};
 
     /// A handle to a task.
@@ -104,6 +105,20 @@ cfg_task! {
             thread.set_policy(SchedulePolicy::fair(nice, mode)),
             "set current task priority",
         )
+    }
+
+    fn validate_app_policy(policy: SchedulePolicy) -> crate::ApiResult {
+        if policy == SchedulePolicy::KernelStop {
+            return Err(crate::ApiError::OperationNotSupported);
+        }
+        Ok(policy.validate()?)
+    }
+
+    pub fn ax_set_current_policy(policy: SchedulePolicy) -> crate::ApiResult {
+        validate_app_policy(policy)?;
+        let thread = ax_runtime::task::thread::current::current_thread_handle()?;
+        thread.set_policy(policy)?;
+        Ok(())
     }
 
     #[track_caller]
