@@ -34,7 +34,9 @@ arceos = [
 # carries the guest capability set with it.
 bench-fifo-policy = ["arceos", "dep:ax-runtime"]
 # Short workload paired with the dedicated AxVisor latency build profile.
-task-switch-latency = ["bench-fifo-policy"]
+task-switch-latency = ["bench-fifo-policy", "dep:log", "log/release_max_level_info"]
+# Pause the guest's periodic scheduler tick only during each sampled round.
+bench-pause-scheduler-tick = ["task-switch-latency", "ax-runtime/scheduler-tick-pause"]
 
 [dependencies]
 ax-std = { workspace = true, optional = true, features = ["default"] }
@@ -42,6 +44,7 @@ ax-mm = { workspace = true, optional = true }
 ax-memory-addr = { workspace = true, optional = true }
 # Only used by the benchmark-local FIFO(80) task-switch configuration.
 ax-runtime = { workspace = true, optional = true }
+log = { workspace = true, optional = true }
 
 [target.'cfg(target_arch = "aarch64")'.dependencies]
 # Board-only: selected by the `arceos` capability set, so a pure conversion

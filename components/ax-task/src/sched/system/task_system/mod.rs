@@ -383,6 +383,8 @@ fn validate_config(config: TaskSystemConfig) -> Result<(), TaskError> {
         || config.batch_limit() == 0
         || config.batch_limit() > crate::runtime::config::DEFAULT_BATCH_LIMIT
         || config.pi_chain_limit() == 0
+        || (config.cpu_count() < u128::BITS as usize
+            && config.nohz_full_mask() >> config.cpu_count() != 0)
     {
         return Err(TaskError::InvalidConfiguration);
     }

@@ -399,6 +399,9 @@ fn do_execve(
     let auxv_len = auxv.len();
     let has_ldso = auxv.iter().any(|e| e.get_type() == AuxType::BASE);
     proc_data.set_auxv(auxv);
+    // Clear Linux's PF_FORKNOEXEC equivalent once the new image is committed so
+    // the parent can no longer change this child's process group via setpgid().
+    proc_data.proc.mark_did_exec();
 
     // Reset signal state for the new image, per POSIX/Linux semantics
     // (see `flush_signal_handlers` + `do_execveat_common` in Linux):
