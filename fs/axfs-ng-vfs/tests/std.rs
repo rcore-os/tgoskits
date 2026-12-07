@@ -1487,14 +1487,15 @@ fn new_more_fs(
 
 #[test]
 fn independent_domains_reject_cross_domain_mounts() {
-    use axfs_ng_vfs::{Mountpoint, VfsDomain, VfsError};
+    use axfs_ng_vfs::{DetachedMount, MountOptions, Mountpoint, VfsDomain, VfsError};
 
     let first = VfsDomain::new();
     let second = VfsDomain::new();
     let first_fs = new_more_fs(&first, "first", false, 100, &["target"], &[]);
     let second_fs = new_more_fs(&second, "second", false, 200, &[], &[]);
     let root = Mountpoint::new_root(&first_fs);
-    let detached = Mountpoint::new_root(&second_fs);
+    let detached_handle = DetachedMount::new(&second_fs, "second", MountOptions::default());
+    let detached = detached_handle.root_location().mountpoint().clone();
     let target = root.root_location().lookup_no_follow("target").unwrap();
 
     assert!(matches!(
@@ -1506,7 +1507,7 @@ fn independent_domains_reject_cross_domain_mounts() {
         Err(VfsError::CrossesDevices)
     ));
     assert_eq!(
-        detached.attach_detached(&target),
+        detached_handle.attach(&target),
         Err(VfsError::CrossesDevices)
     );
     root.set_shared();

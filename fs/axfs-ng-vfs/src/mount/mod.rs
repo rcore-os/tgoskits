@@ -258,14 +258,14 @@ impl DetachedMount {
 
     pub fn attach(&self, target: &Location) -> VfsResult<()> {
         self.root
-            .attach_detached_scoped(target, None, Some(&self.attached))
+            .attach_detached_scoped(target, None, &self.attached)
     }
 
     /// Attaches only to a location in the supplied namespace, with membership
     /// checked under the same topology lock as publication.
     pub fn attach_in(&self, namespace: &MountNamespace, target: &Location) -> VfsResult<()> {
         self.root
-            .attach_detached_scoped(target, Some(namespace), Some(&self.attached))
+            .attach_detached_scoped(target, Some(namespace), &self.attached)
     }
 }
 
@@ -1007,25 +1007,15 @@ impl Mountpoint {
         Ok(())
     }
 
-    /// Attaches a detached mount tree at `new_location`.
-    ///
-    /// Unlike [`Self::move_to`], the source has no old parent entry to remove.
-    /// Callers must only expose this operation for mount handles created as
-    /// detached trees; the namespace root also has no parent but is not a
-    /// movable mount handle.
-    pub fn attach_detached(self: &Arc<Self>, new_location: &Location) -> VfsResult<()> {
-        self.attach_detached_scoped(new_location, None, None)
-    }
-
     fn attach_detached_scoped(
         self: &Arc<Self>,
         new_location: &Location,
         namespace: Option<&MountNamespace>,
-        attached: Option<&AtomicBool>,
+        attached: &AtomicBool,
     ) -> VfsResult<()> {
         self.check_domain(new_location.mountpoint())?;
         let mut topology = TopologyUpdate::new(self.domain());
-        if attached.is_some_and(|attached| attached.load(Ordering::Acquire)) {
+        if attached.load(Ordering::Acquire) {
             return Err(VfsError::InvalidInput);
         }
         if namespace.is_some_and(|ns| !ns.contains_mountpoint_locked(new_location.mountpoint())) {
@@ -1070,9 +1060,7 @@ impl Mountpoint {
         self.domain().topology_changed();
         topology.changed_at(new_location.mountpoint());
         Self::publish_child_propagation(self, destinations, &mut topology);
-        if let Some(attached) = attached {
-            attached.store(true, Ordering::Release);
-        }
+        attached.store(true, Ordering::Release);
         Ok(())
     }
 }
