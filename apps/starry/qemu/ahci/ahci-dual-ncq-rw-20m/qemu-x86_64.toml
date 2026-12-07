@@ -31,11 +31,15 @@ fail() {
 }
 
 attempt=0
-while [ ! -d /partition ] && [ "$attempt" -lt 5 ]; do
+while [ ! -b /dev/sdb1 ] && [ "$attempt" -lt 5 ]; do
     sleep 1
     attempt=$((attempt + 1))
 done
-[ -d /partition ] || fail
+[ -b /dev/sdb1 ] || fail
+
+# Automatic boot-volume discovery is ext4-only, so mount the vfat data disk explicitly.
+mkdir -p /partition || fail
+mount -t vfat /dev/sdb1 /partition || fail
 
 exercise_disk() {
     path=$1

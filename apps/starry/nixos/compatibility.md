@@ -32,6 +32,7 @@ activation, PID-1, multi-user target, and marker failures cannot be masked.
 | systemd executes its pinned executor through `/proc/self/fd/N` | Linux procfd entries are magic links to held file descriptions and remain executable after the original pathname disappears | Service spawn returned `ENOENT` although the executor closure and ELF interpreter existed | Resolved by executing the fd-held VFS location via `AT_EMPTY_PATH` semantics | Deleted-path executor coverage in `test-suit/starryos/qemu/standard/system/bugfix-dev-fd-symlinks/` changed from `ENOENT` to pass | Re-run when procfd, execve, memfd, or close-on-exec semantics change |
 | systemd reopens an `O_PATH` configuration fd through `/proc/self/fd/N` after its pathname becomes unresolvable | Linux procfd entries are magic links to the referenced inode: reopening an unlinked regular file through a held `O_PATH` fd succeeds unless the new open uses `O_NOFOLLOW` | PID 1 opened the pinned `system.conf` location successfully, but reopening `/proc/self/fd/4` returned `ENOENT` and stopped manager configuration loading | Resolved by reopening the filesystem `File` from its held `Location` with the requested flags; pipe handling and `O_NOFOLLOW` symlink behavior remain separate | `test-suit/starryos/qemu/standard/system/fs/` changed from deterministic `ENOENT` to pass. The 2026-08-06 rootless Podman rerun completed generators, queued `Multi-User System`, and started journald before the later `systemd-sysctl` failure | Re-run when procfd magic-link, `O_PATH`, unlink, mount-tree, or open-file-description semantics change |
 | glibc `pidfd_spawn` requests `clone3(CLONE_INTO_CGROUP)` | Linux clone3 places the child in the cgroup represented by the supplied cgroup2 directory fd before it runs | systemd executor initially inherited the parent cgroup and failed to attach to the service leaf | Resolved by binding the opened cgroup2 directory to a stable node and committing fork membership before task publication | `test-suit/starryos/qemu/standard/system/process/` changed from 49 pass/1 fail to 50 pass/0 fail | Re-run when clone3, pidfd spawn, cgroup namespaces, or fork publication ordering changes |
+| systemd mounts the unified hierarchy with `nsdelegate,memory_recursiveprot` | Linux v6.18 [`cgroup2_parse_param()`](https://github.com/torvalds/linux/blob/v6.18/kernel/cgroup/cgroup.c#L1871-L1946) recognizes both flags and rejects unknown cgroup2 flags with `EINVAL` | Stage-2 systemd API-filesystem setup after activation; Starry returned `EINVAL`, printed `Failed to mount API filesystems`, and PID 1 exited | The first causal regression after the known-good Stage-2 baseline is `1347d1d12` (`refactor(axfs-ng-vfs): isolate mount state and filesystem capabilities`): the previous cgroup2 branch ignored legacy data, while `NamespaceMount::configure()` in the new generic context rejected every option. StarryOS has `CgroupNamespace` and `CLONE_NEWCGROUP`; nsdelegate delegation-root write enforcement is not modeled, and the memory controller is unavailable. The cgroup2 context accepts the two systemd-selected flags and rejects other options | Local Stage-2 red/green evidence is recorded below. The extended `SYS_mount` and `fsopen`/`fsconfig` syscall probe remains pending, as does the full matrix | Re-run when systemd changes its cgroup2 mount options or StarryOS models delegation-root enforcement or exposes the memory controller |
 | systemd-executor receives serialized invocation state over an inherited fd | systemd 260.2 clears `FD_CLOEXEC` on the serialization fd before `pidfd_spawn`; the executor deserializes it after exec | Service startup after `multi-user.target` is queued | Open finding: glibc `pidfd_spawn` still reports `EBADF`; no matcher relaxation or service mask is accepted | A focused regression must reproduce the non-CLOEXEC fd across `CLONE_VM|CLONE_VFORK|CLONE_PIDFD|CLONE_INTO_CGROUP` and exec before correction | Revisit after the focused red/green regression and the same real app command both pass |
 | `systemd-journald` enables receive timestamps on its Unix datagram socket | Linux v6.18 `sock_set_timestamp`, `unix_dgram_sendmsg`, and `__sock_recv_timestamp`: `SO_TIMESTAMP` is per receiver, records wall time before queue insertion, conditionally emits `SOL_SOCKET/SCM_TIMESTAMP`, and fills a missing timestamp when enabling races with an already queued packet | Journald initialization after systemd queued `Multi-User System`; `setsockopt(SOL_SOCKET, SO_TIMESTAMP)` returned `ENOPROTOOPT` | Resolved in the Unix datagram/seqpacket option, queue-time metadata, and timeval cmsg boundaries; no protocol-wide fake support added | `test-suit/starryos/qemu/standard/system/network/` changed from 14 pass/11 fail to 30 pass/0 fail, matching the host Linux oracle; adjacent QoS cmsg and seqpacket regressions also pass | Re-run when Unix queueing, `recvmsg`, ancillary layout, timestamp options, or wall-clock plumbing changes |
 | Journald reads the current hostname from proc sysctl | Linux v6.18 `kernel/utsname_sysctl.c` exposes `/proc/sys/kernel/hostname` from the caller's current UTS namespace and emits a newline-terminated value | Journald continued past `SO_TIMESTAMP`, printed `Collecting audit messages is disabled`, then failed to open `/proc/sys/kernel/hostname` with `ENOENT` | Resolved with a dynamic read-only proc sysctl node backed by `nsproxy.uts_ns.nodename`; no duplicate hostname state or userspace fallback added | `test-suit/starryos/qemu/standard/system/process/` changed from deterministic `ENOENT` after 3 checks to 12/12 pass; the existing namespace regression also passed 13/13 | Re-run when procfs sysctl reads, UTS namespace cloning, `sethostname`, or `uname` semantics change |
@@ -46,7 +47,43 @@ activation, PID-1, multi-user target, and marker failures cannot be masked.
 | `systemd-journald` appends an entry and obtains the current boot ID | systemd 260.2 [`sd_id128_get_boot()`](https://github.com/systemd/systemd/blob/v260.2/src/libsystemd/sd-id128/sd-id128.c#L169-L193) reads `/proc/sys/kernel/random/boot_id` as a non-null canonical UUID; [`journal_file_append_entry()`](https://github.com/systemd/systemd/blob/v260.2/src/libsystemd/sd-journal/journal-file.c#L2527-L2573) returns that read error before appending. The same direct `open`/`fstat`/`read`/`lseek` C probe passed 9/9 in the project Linux container. | The journal file open returned its expected initial `ENOENT`, then the boot-ID read returned `ENOENT`; journald reported its generic journal-write error immediately afterwards. | Resolved in procfs with one immutable per-kernel-boot UUIDv4 value, exposed as read-only `/proc/sys/kernel/random/boot_id`; no machine-ID derivation, journal mask, or service override was added. | `test-suit/starryos/qemu/standard/system/compat/` changed from `open` `ENOENT` to 9/9 pass, including `0444`, exact 37-byte format, EOF, seek/re-read, and two-reader stability. The 2026-08-05 NixOS rerun then reached `Started Journal Service.` and received the flush request without another boot-ID error. | Re-run when procfs initialization, wall-clock entropy, pseudo-file permissions, or boot-identity lifecycle changes. |
 | systemd observes mount-table changes through `/proc/<pid>/{mountinfo,mounts}` polling | Linux 6.6 `fs/proc_namespace.c::mounts_poll()` stores one observed mount-namespace event value per open file description and reports `POLLPRI | POLLERR` when `fs/namespace.c::touch_mnt_namespace()` advances that namespace's event counter and wakes poll waiters | The util-linux mount helper completed the `move_mount(2)` operation for `/run/wrappers`, but systemd PID 1 did not receive a mountinfo change event, did not observe the published mount, and reported the mount unit protocol failure | Resolved with namespace-scoped mount-table generations, per-open consumed change events, and notifications after successful mount, bind, move, remount, propagation, `mount_setattr`, unmount, and `pivot_root` publication; no systemd workaround or host-side mount was added | The Linux oracle printed `STARRY_MOUNTINFO_POLL_NOTIFY_PASSED`. The focused Starry regression changed from `ready=0 revents=0` to `POLLPRI | POLLERR`, verified that a repeated poll consumes the event, and passed through the grouped QEMU runner. The real NixOS rerun printed `[  OK  ] Mounted /run/wrappers.`, reached `Local File Systems`, and started `Register Nix Store Paths` without the former mount-unit failure. | Re-run when mount-namespace cloning, proc mount-table generation, poll wakeup, or any mount-tree mutation path changes. |
 
+### Deferred activation-remount compatibility
+
+The Stage-2 activation helper also reports `fspick()` and `statmount()` as
+`ENOSYS` while remounting `/dev`, `/dev/shm`, and `/proc`; the `specialfs`
+activation snippet then exits with status 32. The subsequent systemd startup
+still runs, and the cgroup2 mount above was the terminal failure in the
+unpatched run. `fspick()`/`statmount()` remain a separately scoped
+compatibility gap for clean activation status; the ordered PID-1/multi-user
+marker contract is the current acceptance boundary.
+
 ## Run evidence
+
+### 2026-12-05 cgroup2 Stage-2 red/green
+
+The local CI command from `.github/ci/checks/starry-apps.toml` was used for both
+Stage-2 runs:
+
+```bash
+docker run --rm \
+  --env NIX_CONFIG=$'experimental-features = nix-command flakes\nsandbox = false' \
+  --volume "$PWD:/workspace" \
+  --workdir /workspace \
+  docker.io/nixos/nix:2.33.1 \
+  sh -lc '
+    git config --global --add safe.directory /workspace
+    nix develop --accept-flake-config -c \
+      cargo xtask starry app qemu -t nixos --arch x86_64 --cap nix
+  '
+```
+
+The unpatched tree reproduced the cgroup2 `EINVAL`; systemd printed
+`Failed to mount API filesystems`, PID 1 exited, and no success marker was
+emitted. With the production fix, the same local CI command exited 0 and
+emitted `STARRY_NIXOS_SYSTEM_PASSED`.
+
+The direct syscall probe in `starrynixos-stage2` and the full architecture and
+boot matrix remain pending.
 
 ### 2026-08-07 8-vCPU Stage-2 acceptance pass
 

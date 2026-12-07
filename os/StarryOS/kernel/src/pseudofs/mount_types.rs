@@ -192,8 +192,16 @@ enum NamespaceMount {
 }
 
 impl MountConfigContext for NamespaceMount {
-    fn configure(&mut self, _parameter: MountParameter<'_>) -> VfsResult<()> {
-        Err(VfsError::InvalidInput)
+    fn configure(&mut self, parameter: MountParameter<'_>) -> VfsResult<()> {
+        match (self, parameter) {
+            // CgroupNamespace and CLONE_NEWCGROUP exist, but nsdelegate's
+            // delegated-root write policy and the memory controller are not
+            // modeled. Accept systemd's exact flags; keep every other option
+            // an explicit EINVAL.
+            (Self::Cgroup(_), MountParameter::Flag("nsdelegate"))
+            | (Self::Cgroup(_), MountParameter::Flag("memory_recursiveprot")) => Ok(()),
+            _ => Err(VfsError::InvalidInput),
+        }
     }
 
     fn create(self: Box<Self>, request: MountRequest<'_>) -> VfsResult<Filesystem> {

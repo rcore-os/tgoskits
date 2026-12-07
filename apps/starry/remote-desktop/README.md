@@ -27,6 +27,12 @@ crosses the QEMU hostfwd entry a remote viewer uses, completes the RFB handshake
 with Xvnc, finds the banner corners in a full framebuffer update and moves the
 pointer, and the X server then reports the pointer where it was sent.
 
+Package installation selects Alpine v3.23 `main` and `community` from the
+runner's `STARRY_APK_MIRROR` / `STARRY_APK_REGION`. `us`/`usa` and `china`/`cn`
+are matched case-insensitively; other or unset regions retain the previous
+Aliyun fallback. APK verifies packages with the rootfs keyring and uses a finite
+network timeout for each fetch.
+
 ## View / drive the remote desktop from the host
 
 QEMU forwards host `127.0.0.1:5901` to the guest's `5900`. While the test holds

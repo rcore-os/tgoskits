@@ -1,14 +1,17 @@
 # AArch64 Linux perf E2E
 
-本应用用上游 Alpine `perf 6.19.14` 验证 StarryOS 的 Linux perf ABI。QEMU 和
-OrangePi 5 Plus 共用同一组 workload、锁定依赖和验收脚本；板卡资产通过
+本应用用上游 Alpine `perf`（最低 `6.19.14-r0`）验证 StarryOS 的 Linux perf ABI。
+QEMU 和 OrangePi 5 Plus 共用同一组 workload、包版本约束和验收脚本；板卡资产通过
 `session_files` 上传到 `/tmp`，不会写入板卡的持久根文件系统。
 
-`packages.lock` 固定 Alpine v3.23 `main/aarch64` 中 `perf-6.19.14-r0.apk` 及
-完整运行时依赖闭包的 URL 和 SHA256。`rust/host-prebuild.sh` 下载并逐包校验，然后
-生成临时 runtime archive。板卡 session 的单文件上限为 64 MiB，因此上传前把
-同一 gzip 流确定性拆成两个分片，guest 在 `/tmp` 拼回后解包；仓库不保存 APK、
-rootfs、runtime archive 或 `perf.data`。
+`rust/prebuild.sh` 在 axbuild 提供的目标 Alpine 环境中请求
+`perf>=6.19.14-r0`，通过共同维护的 `apk` wrapper 和 Alpine 信任配置一次性解析、
+校验并安装完整运行时依赖闭包到隔离目录。Alpine 会从稳定分支删除被新修订替代的
+APK；最低版本约束允许仓库选择仍可下载的新版，统一求解也不会把不同时间下载
+的依赖拼成不一致的闭包。`rust/host-prebuild.sh` 随后只打包这份已安装目录，验收
+脚本会记录实际运行的 `perf` 版本。板卡
+session 的单文件上限为 64 MiB，因此上传前把同一 gzip 流拆成两个分片，guest 在
+`/tmp` 拼回后解包；仓库不保存 APK、rootfs、runtime archive 或 `perf.data`。
 
 QEMU TCG 只用于验证 `perf_event_open`、计数、overflow、mmap ring 以及
 `perf stat/record/report` 控制流。其 cycles 是虚拟计时，cache、branch 和 stall
