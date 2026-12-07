@@ -4,6 +4,7 @@ use super::*;
 #[derive(Clone, Debug)]
 pub(super) struct WeakLocation {
     mountpoint: Weak<Mountpoint>,
+    mount_id: u64,
     entry: DirEntry,
 }
 
@@ -11,6 +12,7 @@ impl WeakLocation {
     fn new(location: &Location) -> Self {
         Self {
             mountpoint: Arc::downgrade(location.mountpoint()),
+            mount_id: location.mountpoint().mount_id(),
             entry: location.entry.clone(),
         }
     }
@@ -91,6 +93,7 @@ impl Mountpoint {
             topology.defer_attachment(previous);
         }
         if let Some(lease) = attachment.lease.upgrade() {
+            topology.defer_lease(lease.clone());
             if let Some(previous) = core::mem::replace(&mut *lease.parent.lock(), parent) {
                 topology.defer_lease(previous);
             }
@@ -108,6 +111,23 @@ impl Mountpoint {
     }
 
     pub fn is_root(&self) -> bool {
-        self.location().is_none()
+        self.parent_mount_id().is_none()
+    }
+
+    pub(super) fn parent_mount_id(&self) -> Option<u64> {
+        self.attachment
+            .lock()
+            .parent
+            .as_ref()
+            .filter(|parent| parent.mountpoint.strong_count() != 0)
+            .map(|parent| parent.mount_id)
+    }
+
+    pub(super) fn location_locked(&self, topology: &mut TopologyUpdate<'_>) -> Option<Location> {
+        let location = self.location();
+        if let Some(location) = &location {
+            topology.defer_location(location.clone());
+        }
+        location
     }
 }

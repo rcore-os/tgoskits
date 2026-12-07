@@ -253,7 +253,7 @@ impl DetachedMount {
     fn is_anonymous_root_locked(&self, mountpoint: &Arc<Mountpoint>) -> bool {
         Arc::ptr_eq(&self.root, mountpoint)
             && !self.attached.load(Ordering::Acquire)
-            && self.root.location().is_none()
+            && self.root.is_root()
     }
 
     pub fn attach(&self, target: &Location) -> VfsResult<()> {
@@ -484,8 +484,9 @@ impl Mountpoint {
         source: &Location,
         location_in_parent: Option<Location>,
         recursive: bool,
+        topology: &mut TopologyUpdate<'_>,
     ) -> VfsResult<Arc<Self>> {
-        Self::validate_bind_copy_locked(source, recursive)?;
+        Self::validate_bind_copy_locked(source, recursive, topology)?;
         let result = Self::new_with_root_and_source(
             source.entry.clone(),
             location_in_parent,
@@ -493,23 +494,38 @@ impl Mountpoint {
             source.mountpoint.source.clone(),
             source.mountpoint.filesystem_state.clone(),
         );
+        topology.defer_mount(result.clone());
         result.initialize_mount_options(source.mountpoint.mount_options());
         *result.mount_locks.lock() = source.mountpoint.mount_locks() - MountLocks::ATTACHMENT;
         let mut clones = vec![(source.mountpoint.clone(), result.clone())];
         if recursive {
-            Self::clone_children_from(&source.mountpoint, &result, true, Some(source), &mut clones);
+            Self::clone_children_from(
+                &source.mountpoint,
+                &result,
+                true,
+                Some(source),
+                &mut clones,
+                topology,
+            );
         }
-        Self::rebuild_cloned_relations(&clones, MountNamespaceCloneMode::Preserve);
+        Self::rebuild_cloned_relations(&clones, MountNamespaceCloneMode::Preserve, topology);
         Ok(result)
     }
 
-    fn validate_bind_copy_locked(source: &Location, recursive: bool) -> VfsResult<()> {
+    fn validate_bind_copy_locked(
+        source: &Location,
+        recursive: bool,
+        topology: &mut TopologyUpdate<'_>,
+    ) -> VfsResult<()> {
+        topology.defer_location(source.clone());
         let mut frontier = vec![source.mountpoint.clone()];
         while let Some(parent) = frontier.pop() {
+            topology.defer_mount(parent.clone());
             for child in parent.children() {
+                topology.defer_mount(child.clone());
                 if Arc::ptr_eq(&parent, source.mountpoint())
                     && !child
-                        .location()
+                        .location_locked(topology)
                         .is_some_and(|location| location.is_descendant_of(source))
                 {
                     continue;
@@ -553,6 +569,7 @@ impl Mountpoint {
         skip_unbindable: bool,
         within: Option<&Location>,
         clones: &mut MountCopies,
+        topology: &mut TopologyUpdate<'_>,
     ) {
         let children: Vec<_> = source
             .children
@@ -566,7 +583,7 @@ impl Mountpoint {
                 !(skip_unbindable && child.is_unbindable())
                     && within.is_none_or(|ancestor| {
                         child
-                            .location()
+                            .location_locked(topology)
                             .is_some_and(|location| location.is_descendant_of(ancestor))
                     })
             })
@@ -574,24 +591,28 @@ impl Mountpoint {
 
         for (key, child) in children {
             let location = child
-                .location()
+                .location_locked(topology)
                 .map(|loc| Location::new(target.clone(), loc.entry.clone()));
             let cloned = Self::clone_shallow(&child, location);
+            topology.defer_mount(child.clone());
+            topology.defer_mount(cloned.clone());
             *cloned.mount_locks.lock() = child.mount_locks();
             clones.push((child.clone(), cloned.clone()));
             target.children.lock().insert(key, cloned.clone());
-            Self::clone_children_from(&child, &cloned, skip_unbindable, None, clones);
+            Self::clone_children_from(&child, &cloned, skip_unbindable, None, clones, topology);
         }
     }
 
     fn clone_tree_locked(
         self: &Arc<Self>,
         mode: MountNamespaceCloneMode,
+        topology: &mut TopologyUpdate<'_>,
     ) -> (Arc<Self>, MountCopies) {
         let result = Self::clone_shallow(self, None);
+        topology.defer_mount(result.clone());
         let mut clones = vec![(self.clone(), result.clone())];
-        Self::clone_children_from(self, &result, false, None, &mut clones);
-        Self::rebuild_cloned_relations(&clones, mode);
+        Self::clone_children_from(self, &result, false, None, &mut clones, topology);
+        Self::rebuild_cloned_relations(&clones, mode, topology);
         (result, clones)
     }
 
@@ -601,8 +622,8 @@ impl Mountpoint {
     /// objects, but all `Mountpoint` nodes and parent/child links are private
     /// to the clone.
     pub fn clone_tree(self: &Arc<Self>) -> Arc<Self> {
-        let _topology = self.domain().topology.lock();
-        let (result, _) = self.clone_tree_locked(MountNamespaceCloneMode::Preserve);
+        let mut topology = TopologyUpdate::new(self.domain());
+        let (result, _) = self.clone_tree_locked(MountNamespaceCloneMode::Preserve, &mut topology);
         self.domain().topology_changed();
         result
     }
@@ -660,10 +681,13 @@ impl Mountpoint {
             return Err(VfsError::InvalidInput);
         }
         let new_root = new_root_mp.root_location();
+        topology.defer_location(new_root.clone());
+        let old_root_location = self.root_location();
+        topology.defer_location(old_root_location.clone());
         if Arc::ptr_eq(self, new_root_mp)
             || !Arc::ptr_eq(put_old.mountpoint(), new_root_mp)
             || !put_old.is_descendant_of(&new_root)
-            || !new_root.is_descendant_of(&self.root_location())
+            || !new_root.is_descendant_of(&old_root_location)
         {
             return Err(VfsError::InvalidInput);
         }
@@ -673,8 +697,10 @@ impl Mountpoint {
             return Err(VfsError::ResourceBusy);
         }
 
-        let new_parent = new_root_mp.location().ok_or(VfsError::InvalidInput)?;
-        let old_parent = self.location();
+        let new_parent = new_root_mp
+            .location_locked(&mut topology)
+            .ok_or(VfsError::InvalidInput)?;
+        let old_parent = self.location_locked(&mut topology);
         topology.defer_location(new_parent.clone());
         if let Some(parent) = &old_parent {
             topology.defer_location(parent.clone());
@@ -777,18 +803,6 @@ impl Mountpoint {
         self.peer_group_id.load(Ordering::Acquire)
     }
 
-    /// For slave mounts: returns the peer group ID of the first master.
-    /// Used for mountinfo `master:N` field.
-    pub fn first_master_peer_group_id(&self) -> Option<u64> {
-        self.masters
-            .lock()
-            .iter()
-            .filter_map(|weak| weak.upgrade())
-            .next()
-            .map(|m| m.peer_group_id())
-            .filter(|id| *id != 0)
-    }
-
     /// Walk the mount tree rooted at `self`, collecting `(mount_id, parent_id,
     /// mountpoint)` tuples in DFS order.
     ///
@@ -811,9 +825,7 @@ impl Mountpoint {
     fn walk_tree_inner(self: &Arc<Self>, result: &mut Vec<(u64, u64, Arc<Mountpoint>)>) {
         let mount_id = self.mount_id();
         // Root mount (location == None) is its own parent per Linux convention.
-        let parent_id = self
-            .location()
-            .map_or(mount_id, |loc| loc.mountpoint().mount_id());
+        let parent_id = self.parent_mount_id().unwrap_or(mount_id);
         result.push((mount_id, parent_id, self.clone()));
 
         // Collect children outside the lock to avoid holding it during recursion.
@@ -920,12 +932,12 @@ impl Mountpoint {
         }
     }
 
-    fn owner_scope_locked(&self) -> Option<MountOwnerScope> {
-        let mut parent = self.location();
+    fn owner_scope_locked(&self, topology: &mut TopologyUpdate<'_>) -> Option<MountOwnerScope> {
+        let mut parent = self.location_locked(topology);
         let mut scope = self.owner_scope.lock().clone();
         while let Some(location) = parent {
             scope = location.mountpoint().owner_scope.lock().clone();
-            parent = location.mountpoint().location();
+            parent = location.mountpoint().location_locked(topology);
         }
         scope
     }
@@ -967,6 +979,7 @@ impl Mountpoint {
         }
         new_location.check_is_dir()?;
         let root_location = self.root_location();
+        topology.defer_location(root_location.clone());
         let mut current = Some(new_location.clone());
         while let Some(location) = current {
             if location.ptr_eq(&root_location) {
@@ -975,14 +988,14 @@ impl Mountpoint {
             current = location.parent();
         }
 
-        let Some(old_location) = self.location() else {
+        let Some(old_location) = self.location_locked(&mut topology) else {
             return Err(VfsError::InvalidInput);
         };
         topology.defer_location(old_location.clone());
         if old_location.mountpoint().is_shared() {
             return Err(VfsError::InvalidInput);
         }
-        let destinations = Self::plan_child_propagation(new_location, self)?;
+        let destinations = Self::plan_child_propagation(new_location, self, &mut topology)?;
 
         let removed_child = {
             let mut children = old_location.mountpoint.children.lock();
@@ -1023,7 +1036,7 @@ impl Mountpoint {
             return Err(VfsError::InvalidInput);
         }
         if self.active_uses.lock().normally_unmounted
-            || self.location().is_some()
+            || !self.is_root()
             || self.mount_locks().contains(MountLocks::ATTACHMENT)
             || self
                 .namespaces
@@ -1041,6 +1054,7 @@ impl Mountpoint {
         }
 
         let root_location = self.root_location();
+        topology.defer_location(root_location.clone());
         let mut current = Some(new_location.clone());
         while let Some(location) = current {
             if location.ptr_eq(&root_location) {
@@ -1049,7 +1063,7 @@ impl Mountpoint {
             current = location.parent();
         }
 
-        let destinations = Self::plan_child_propagation(new_location, self)?;
+        let destinations = Self::plan_child_propagation(new_location, self, &mut topology)?;
         let locks = self.visibility_locks_at_locked(new_location, namespace, &mut topology)?;
         *self.mount_locks.lock() |= locks;
         self.set_location_locked(Some(new_location), &mut topology);
@@ -1135,13 +1149,13 @@ impl Location {
             source.source.clone(),
             source.filesystem_state.clone(),
         );
-        let _topology = source.domain().topology.lock();
+        let mut topology = TopologyUpdate::new(source.domain());
         if source.is_unbindable() {
             return Err(VfsError::InvalidInput);
         }
-        Mountpoint::validate_bind_copy_locked(self, false)?;
+        Mountpoint::validate_bind_copy_locked(self, false, &mut topology)?;
         for sibling in siblings {
-            Mountpoint::validate_bind_copy_locked(sibling, false)?;
+            Mountpoint::validate_bind_copy_locked(sibling, false, &mut topology)?;
         }
         private.initialize_mount_options(source.mount_options());
         *private.mount_locks.lock() = source.mount_locks() - MountLocks::ATTACHMENT;
@@ -1585,7 +1599,7 @@ impl Location {
             return Err(VfsError::InvalidInput);
         }
         self.check_is_dir()?;
-        let destinations = Mountpoint::plan_child_propagation(self, &result)?;
+        let destinations = Mountpoint::plan_child_propagation(self, &result, &mut topology)?;
         let locks = result.visibility_locks_at_locked(self, namespace, &mut topology)?;
         {
             let mut children = self.mountpoint.children.lock();
@@ -1621,14 +1635,14 @@ impl Location {
         namespace: Option<&MountNamespace>,
     ) -> VfsResult<DetachedMount> {
         let domain = self.mountpoint.domain();
-        let _topology = domain.topology.lock();
+        let mut topology = TopologyUpdate::new(domain);
         if namespace.is_some_and(|ns| !ns.contains_mountpoint_locked(self.mountpoint())) {
             return Err(VfsError::InvalidInput);
         }
         if self.mountpoint.is_unbindable() {
             return Err(VfsError::InvalidInput);
         }
-        let root = Mountpoint::bind(self, None, recursive)?;
+        let root = Mountpoint::bind(self, None, recursive, &mut topology)?;
         domain.topology_changed();
         Ok(DetachedMount::from_root(root))
     }
@@ -1676,8 +1690,8 @@ impl Location {
         {
             return Err(VfsError::ResourceBusy);
         }
-        let result = Mountpoint::bind(source, Some(self.clone()), recursive)?;
-        let destinations = Mountpoint::plan_child_propagation(self, &result)?;
+        let result = Mountpoint::bind(source, Some(self.clone()), recursive, &mut topology)?;
+        let destinations = Mountpoint::plan_child_propagation(self, &result, &mut topology)?;
         self.mountpoint
             .children
             .lock()
@@ -1775,6 +1789,27 @@ pub(crate) mod tests {
         Plain,
         Leased,
         Metadata,
+        ReleasePeer(Arc<RawSpinLock<Option<Arc<Mountpoint>>>>),
+    }
+
+    struct PeerReleaseFs(Arc<RawSpinLock<Option<Arc<Mountpoint>>>>);
+
+    #[derive(Debug)]
+    struct UnlockedDropLease {
+        domain: Arc<VfsDomain>,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl FilesystemMountLease for UnlockedDropLease {}
+
+    impl Drop for UnlockedDropLease {
+        fn drop(&mut self) {
+            assert!(
+                !self.domain.topology.is_owned_by_current(),
+                "final filesystem owners must retire outside topology"
+            );
+            self.drops.fetch_add(1, Ordering::Relaxed);
+        }
     }
     struct MetadataMockFs;
     static METADATA_MOCK_FS: MetadataMockFs = MetadataMockFs;
@@ -1831,6 +1866,21 @@ pub(crate) mod tests {
             let node: Arc<dyn DirNodeOps> = Arc::new(MockNode::Metadata);
             DirEntry::new_dir(|_| DirNode::new(node), Reference::root())
         }
+        fn stat(&self) -> VfsResult<StatFs> {
+            Err(VfsError::InvalidInput)
+        }
+    }
+
+    impl FilesystemOps for PeerReleaseFs {
+        fn name(&self) -> &str {
+            "peer-release"
+        }
+
+        fn root_dir(&self) -> DirEntry {
+            let node: Arc<dyn DirNodeOps> = Arc::new(MockNode::ReleasePeer(self.0.clone()));
+            DirEntry::new_dir(|_| DirNode::new(node), Reference::root())
+        }
+
         fn stat(&self) -> VfsResult<StatFs> {
             Err(VfsError::InvalidInput)
         }
@@ -1903,7 +1953,7 @@ pub(crate) mod tests {
         fn metadata(&self) -> VfsResult<Metadata> {
             match self {
                 Self::Metadata => Ok(mock_metadata(0, NodeType::Directory, 0)),
-                Self::Plain | Self::Leased => Err(VfsError::InvalidInput),
+                Self::Plain | Self::Leased | Self::ReleasePeer(_) => Err(VfsError::InvalidInput),
             }
         }
         fn update_metadata(&self, _update: MetadataUpdate) -> VfsResult<()> {
@@ -1911,7 +1961,7 @@ pub(crate) mod tests {
         }
         fn filesystem(&self) -> &dyn FilesystemOps {
             match self {
-                Self::Plain => &MOCK_FS,
+                Self::Plain | Self::ReleasePeer(_) => &MOCK_FS,
                 Self::Leased => &LEASED_MOCK_FS,
                 Self::Metadata => &METADATA_MOCK_FS,
             }
@@ -1933,6 +1983,15 @@ pub(crate) mod tests {
             Ok(0)
         }
         fn lookup(&self, _name: ValidatedName<'_>) -> VfsResult<DirEntry> {
+            if let Self::ReleasePeer(owner) = self {
+                // The real propagation planner has already upgraded this peer.
+                // Simulate its external owner leaving at the I/O boundary.
+                let peer = owner
+                    .lock()
+                    .take()
+                    .expect("release the last external peer owner");
+                drop(peer);
+            }
             Err(VfsError::NotFound)
         }
 
@@ -2403,7 +2462,10 @@ pub(crate) mod tests {
             make_child_dir_entry(Some(root_loc.entry().clone()), "bind"),
         );
 
-        let bound = Mountpoint::bind(&root_loc, Some(bind_target), false).unwrap();
+        let bound = {
+            let mut topology = TopologyUpdate::new(root.domain());
+            Mountpoint::bind(&root_loc, Some(bind_target), false, &mut topology).unwrap()
+        };
         assert_eq!(bound.source(), "/dev/vda");
 
         let cloned = root.clone_tree();
@@ -2974,13 +3036,17 @@ pub(crate) mod tests {
 
         let cloned_master = Mountpoint::clone_shallow(&master, None);
         let cloned_slave = Mountpoint::clone_shallow(&slave, None);
-        Mountpoint::rebuild_cloned_relations(
-            &[
-                (slave, cloned_slave.clone()),
-                (master.clone(), cloned_master.clone()),
-            ],
-            MountNamespaceCloneMode::Preserve,
-        );
+        {
+            let mut topology = TopologyUpdate::new(master.domain());
+            Mountpoint::rebuild_cloned_relations(
+                &[
+                    (slave, cloned_slave.clone()),
+                    (master.clone(), cloned_master.clone()),
+                ],
+                MountNamespaceCloneMode::Preserve,
+                &mut topology,
+            );
+        }
 
         assert!(
             master
@@ -3117,7 +3183,8 @@ pub(crate) mod tests {
             .insert(source_location.entry.key(), child.clone());
 
         let mut topology = TopologyUpdate::new(source_parent.domain());
-        let destinations = Mountpoint::plan_child_propagation(&source_location, &child).unwrap();
+        let destinations =
+            Mountpoint::plan_child_propagation(&source_location, &child, &mut topology).unwrap();
         Mountpoint::publish_child_propagation(&child, destinations, &mut topology);
         assert_eq!(peer_events.0.load(Ordering::Relaxed), 0);
         drop(topology);
@@ -3141,6 +3208,48 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn propagation_plan_failure_releases_last_peer_owner_outside_topology() {
+        let domain = VfsDomain::new();
+        let source_fs = Filesystem::new(&domain, Arc::new(MockFs));
+        let source = Mountpoint::new_root(&source_fs);
+        source.set_shared();
+        let owner = Arc::new(RawSpinLock::new(None));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let peer_fs = Filesystem::new_with_mount_lease(
+            &domain,
+            Arc::new(PeerReleaseFs(owner.clone())),
+            Some(Arc::new(UnlockedDropLease {
+                domain: domain.clone(),
+                drops: drops.clone(),
+            })),
+        );
+        let peer = Mountpoint::new_root(&peer_fs);
+        drop(peer_fs);
+        peer.join_shared_group(&source).unwrap();
+        let weak_peer = Arc::downgrade(&peer);
+        *owner.lock() = Some(peer);
+
+        let slot = make_child_dir_entry(Some(source.root.clone()), "slot");
+        let target = Location::new(source.clone(), slot);
+        let child_fs = Filesystem::new(&domain, Arc::new(MockFs));
+        assert!(matches!(target.mount(&child_fs), Err(VfsError::NotFound)));
+        assert!(
+            owner.lock().is_none(),
+            "the receiver lookup ran and released its owner"
+        );
+        assert_eq!(
+            drops.load(Ordering::Relaxed),
+            1,
+            "failure releases the final peer filesystem owner"
+        );
+        assert!(weak_peer.upgrade().is_none());
+        assert!(
+            source.children().is_empty(),
+            "failed propagation publishes no mount"
+        );
+    }
+
+    #[test]
     fn propagate_new_child_reaches_slave_of_slave() {
         let fs = mock_filesystem();
         let source_parent = Mountpoint::new_root(&fs);
@@ -3150,6 +3259,7 @@ pub(crate) mod tests {
         source_parent.set_shared();
         middle_parent.join_shared_group(&source_parent).unwrap();
         middle_parent.set_slave();
+        middle_parent.set_shared();
         leaf_parent.join_shared_group(&middle_parent).unwrap();
         leaf_parent.set_slave();
 
@@ -3165,7 +3275,8 @@ pub(crate) mod tests {
             .insert(source_location.entry.key(), child.clone());
 
         let mut topology = TopologyUpdate::new(source_parent.domain());
-        let destinations = Mountpoint::plan_child_propagation(&source_location, &child).unwrap();
+        let destinations =
+            Mountpoint::plan_child_propagation(&source_location, &child, &mut topology).unwrap();
         Mountpoint::publish_child_propagation(&child, destinations, &mut topology);
         drop(topology);
 

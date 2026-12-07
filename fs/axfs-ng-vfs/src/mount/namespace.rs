@@ -105,6 +105,13 @@ impl<'a> TopologyUpdate<'a> {
         self.deferred.push(DeferredOwner::Mount(mount));
     }
 
+    /// Keeps an upgraded relation alive on every exit from this transaction.
+    pub(super) fn upgrade_mount(&mut self, mount: &Weak<Mountpoint>) -> Option<Arc<Mountpoint>> {
+        let mount = mount.upgrade()?;
+        self.defer_mount(mount.clone());
+        Some(mount)
+    }
+
     pub(super) fn defer_lease(&mut self, lease: Arc<MountTreeLease>) {
         self.deferred.push(DeferredOwner::Lease(lease));
     }
@@ -118,10 +125,10 @@ impl<'a> TopologyUpdate<'a> {
     }
 
     pub(super) fn changed_at(&mut self, mount: &Mountpoint) {
-        let mut parent = mount.location();
+        let mut parent = mount.location_locked(self);
         let mut anchor = None;
         while let Some(location) = parent {
-            parent = location.mountpoint().location();
+            parent = location.mountpoint().location_locked(self);
             anchor = Some(location);
         }
         let root = anchor
@@ -184,8 +191,8 @@ impl MountNamespace {
         let detached = DetachedMount::new(filesystem, source, options);
         let root = self.root_mount();
         root.check_domain(&detached.root)?;
-        let _topology = root.domain().topology.lock();
-        let locks = detached.root.visibility_locks_locked(self)?;
+        let mut topology = TopologyUpdate::new(root.domain());
+        let locks = detached.root.visibility_locks_locked(self, &mut topology)?;
         *detached.root.mount_locks.lock() |= locks;
         Ok(detached)
     }
@@ -288,11 +295,11 @@ impl MountNamespace {
     /// Gives a new namespace its own mount tree within this VFS domain.
     pub fn clone_namespace(&self) -> Arc<Self> {
         let root = self.root_mount();
-        let _topology = root.domain().topology.lock();
+        let mut topology = TopologyUpdate::new(root.domain());
         let scope = root.owner_scope.lock().clone();
         let (root, _) = self
             .root_mount()
-            .clone_tree_locked(MountNamespaceCloneMode::Preserve);
+            .clone_tree_locked(MountNamespaceCloneMode::Preserve, &mut topology);
         *root.owner_scope.lock() = scope;
         root.domain().topology_changed();
         Self::new(root)
@@ -326,8 +333,8 @@ impl MountNamespace {
     ) -> VfsResult<Arc<Self>> {
         let domain_root = self.root_mount();
         let domain = domain_root.domain();
-        let _topology = domain.topology.lock();
-        let (root, mounts) = self.root_mount().clone_tree_locked(mode);
+        let mut topology = TopologyUpdate::new(domain);
+        let (root, mounts) = self.root_mount().clone_tree_locked(mode, &mut topology);
         *root.owner_scope.lock() = owner;
         if mode == MountNamespaceCloneMode::SlaveAndLock {
             root.lock_inherited_tree_locked();
@@ -396,7 +403,7 @@ impl MountNamespace {
         if !self.contains_mountpoint_locked(mountpoint) {
             return Err(VfsError::InvalidInput);
         }
-        mountpoint.change_propagation_locked(change, recursive);
+        mountpoint.change_propagation_locked(change, recursive, &mut topology);
         root.domain().topology_changed();
         topology.changed_at(mountpoint);
         Ok(())
