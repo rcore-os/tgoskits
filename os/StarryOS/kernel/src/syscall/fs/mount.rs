@@ -2,7 +2,7 @@ use alloc::{borrow::Cow, boxed::Box, string::String, sync::Arc};
 use core::ffi::{c_char, c_void};
 
 use axfs_ng_vfs::{
-    AtimePolicy, DetachedMount, Filesystem, Location, MountConfigContext, MountFlags, MountOptions,
+    AtimePolicy, Filesystem, Location, MountConfigContext, MountFlags, MountOptions,
     MountParameter, MountRequest, Mountpoint,
 };
 use axpoll::{IoEvents, Pollable};
@@ -97,15 +97,12 @@ fn legacy_mount_options(flags: i32, readonly: bool) -> MountOptions {
     }
 }
 
-fn remount_legacy(mount: &Mountpoint, flags: i32) {
-    let requested = legacy_mount_options(flags, flags & MS_RDONLY != 0);
-    mount.update_mount_options(|options| {
-        if flags & LEGACY_ATIME_FLAGS == 0 {
-            options.flags = requested.flags;
-        } else {
-            *options = requested;
-        }
-    });
+fn remount_options(mount: &Mountpoint, flags: i32) -> MountOptions {
+    let mut requested = legacy_mount_options(flags, flags & MS_RDONLY != 0);
+    if flags & LEGACY_ATIME_FLAGS == 0 {
+        requested.atime = mount.mount_options().atime;
+    }
+    requested
 }
 
 fn mount_legacy(
@@ -197,7 +194,7 @@ impl MountPhase {
             return Err(StarryError::ResourceBusy);
         };
         if *readonly {
-            filesystem.set_readonly(true);
+            filesystem.reconfigure_readonly(true);
             *readonly = false;
         }
         Ok(())
@@ -207,7 +204,6 @@ impl MountPhase {
 struct MountContext {
     phase: Mutex<MountPhase>,
     owner: UserNamespaceRef,
-    namespace_mounts: bool,
 }
 
 impl FileLike for MountContext {
@@ -251,14 +247,15 @@ pub fn sys_fsopen(
         .filesystem_types()
         .find(&name)
         .ok_or(StarryError::NoSuchDevice)?;
+    let backend = filesystem.create_context()?;
+    let owner = crate::pseudofs::mount_types::context_owner(backend.as_ref());
     MountContext {
         phase: Mutex::new(MountPhase::Configuring {
-            backend: filesystem.create_context()?,
+            backend,
             source: None,
             readonly: false,
         }),
-        owner: current.as_thread().cred().user_namespace().clone(),
-        namespace_mounts: filesystem.supports_namespace_mounts(),
+        owner,
     }
     .add_to_fd_table(flags & FSOPEN_CLOEXEC != 0)
     .map(|fd| fd as isize)
@@ -301,15 +298,16 @@ pub fn sys_fsconfig(
                 return Err(StarryError::InvalidInput);
             }
             let credentials = current.as_thread().cred();
-            let capable = if context.namespace_mounts {
-                credentials.has_cap_in(&context.owner, linux_raw_sys::general::CAP_SYS_ADMIN)
-            } else {
-                credentials.has_cap_sys_admin()
+            let mut phase = context.phase.lock();
+            let owner = match &*phase {
+                MountPhase::Reconfiguring { filesystem, .. } => {
+                    crate::pseudofs::mount_types::filesystem_owner(filesystem)
+                }
+                _ => context.owner.clone(),
             };
-            if !capable {
+            if !credentials.has_cap_in(&owner, linux_raw_sys::general::CAP_SYS_ADMIN) {
                 return Err(StarryError::OperationNotPermitted);
             }
-            let mut phase = context.phase.lock();
             if command == fsconfig_command::FSCONFIG_CMD_CREATE as u32 {
                 phase.create()
             } else {
@@ -343,14 +341,17 @@ pub fn sys_fsmount(
         MountPhase::Reconfiguring { .. } => return Err(StarryError::ResourceBusy),
         _ => return Err(StarryError::InvalidInput),
     };
-    let mount = DetachedMount::new(
-        filesystem,
-        source.as_deref().unwrap_or("none"),
-        MountOptions {
-            flags: attribute_restrictions(mount_attributes),
-            atime: AtimePolicy::Relative,
-        },
-    );
+    let mount = ax_fs_ng::vfs::current_fs_context()
+        .lock()
+        .mount_namespace()
+        .prepare_detached_mount(
+            filesystem,
+            source.as_deref().unwrap_or("none"),
+            MountOptions {
+                flags: attribute_restrictions(mount_attributes),
+                atime: AtimePolicy::Relative,
+            },
+        )?;
     let filesystem = filesystem.clone();
     let fd = Directory::new_detached_mount(mount, O_PATH)?
         .add_to_fd_table(flags & FSMOUNT_CLOEXEC != 0)?;
@@ -611,53 +612,50 @@ pub fn sys_mount(
             fs_context.lock().mount_namespace(),
             target.mountpoint(),
         )?;
-        let mountpoint = target.mountpoint().clone();
-        if (flags & MS_REC) != 0 {
-            match propagation {
-                MS_SHARED => mountpoint.set_shared_recursive(),
-                MS_PRIVATE => mountpoint.set_private_recursive(),
-                MS_SLAVE => mountpoint.set_slave_recursive(),
-                MS_UNBINDABLE => mountpoint.set_unbindable_recursive(),
-                _ => {}
-            }
-        } else {
-            match propagation {
-                MS_SHARED => mountpoint.set_shared(),
-                MS_PRIVATE => mountpoint.set_private(),
-                MS_SLAVE => mountpoint.set_slave(),
-                MS_UNBINDABLE => mountpoint.set_unbindable(),
-                _ => {}
-            }
-        }
+        let propagation = match propagation {
+            MS_SHARED => axfs_ng_vfs::MountPropagation::Shared,
+            MS_PRIVATE => axfs_ng_vfs::MountPropagation::Private,
+            MS_SLAVE => axfs_ng_vfs::MountPropagation::Slave,
+            MS_UNBINDABLE => axfs_ng_vfs::MountPropagation::Unbindable,
+            _ => return Err(StarryError::InvalidInput),
+        };
+        fs_context.lock().mount_namespace().set_propagation(
+            target.mountpoint(),
+            propagation,
+            flags & MS_REC != 0,
+        )?;
         return Ok(0);
     }
 
     if (flags & MS_REMOUNT) != 0 {
-        // Superblock reconfiguration affects aliases outside this mount tree.
-        // Until superblock authority is recorded, keep this global restriction.
-        if flags & MS_BIND == 0 && !current.as_thread().cred().has_cap_sys_admin() {
-            return Err(StarryError::OperationNotPermitted);
-        }
-        let target = ax_fs_ng::vfs::current_fs_context().lock().resolve(target)?;
+        let ctx = fs_context.lock();
+        let target = ctx.resolve(target)?;
         if !target.is_root_of_mount() {
             return Err(StarryError::InvalidInput);
         }
-        // Reconfigure the backend before publishing its effective write state.
-        // A failed transition leaves the existing flags intact.
-        if flags & MS_BIND == 0 && flags & MS_RDONLY == 0 {
-            target.filesystem().remount_read_write()?;
-        }
         let mp = target.mountpoint();
-        may_change_mount(
-            &current.as_thread().cred(),
-            fs_context.lock().mount_namespace(),
-            mp,
-        )?;
+        may_change_mount(&current.as_thread().cred(), ctx.mount_namespace(), mp)?;
+        let requested = remount_options(mp, flags);
+        mp.check_mount_options(requested)?;
         if flags & MS_BIND == 0 {
-            let readonly = flags & MS_RDONLY != 0 || target.filesystem().is_readonly();
-            mp.set_filesystem_readonly(readonly);
+            let owner = crate::pseudofs::mount_types::mounted_filesystem_owner(mp);
+            if !current
+                .as_thread()
+                .cred()
+                .has_cap_in(&owner, linux_raw_sys::general::CAP_SYS_ADMIN)
+            {
+                return Err(StarryError::OperationNotPermitted);
+            }
+            ctx.mount_namespace().reconfigure_mount(mp, requested, || {
+                if flags & MS_RDONLY == 0 {
+                    target.filesystem().remount_read_write()?;
+                }
+                Ok(flags & MS_RDONLY != 0 || target.filesystem().is_readonly())
+            })?;
+        } else {
+            ctx.mount_namespace()
+                .update_mount_options(mp, None, |options| *options = requested)?;
         }
-        remount_legacy(mp, flags);
         return Ok(0);
     }
 
@@ -700,10 +698,15 @@ pub fn sys_mount(
         .find(&fs_type)
         .ok_or(StarryError::NoSuchDevice)?;
     let target = fs_context.lock().resolve(target)?;
-    if !filesystem.supports_namespace_mounts() && !current.as_thread().cred().has_cap_sys_admin() {
+    let mut backend = filesystem.create_context()?;
+    let owner = crate::pseudofs::mount_types::context_owner(backend.as_ref());
+    if !current
+        .as_thread()
+        .cred()
+        .has_cap_in(&owner, linux_raw_sys::general::CAP_SYS_ADMIN)
+    {
         return Err(StarryError::OperationNotPermitted);
     }
-    let mut backend = filesystem.create_context()?;
     if let Some(parameters) = parameters {
         backend.configure_legacy(&parameters)?;
     }
@@ -778,13 +781,16 @@ pub fn sys_umount2(
     }
 
     if (flags & MNT_DETACH) != 0 {
-        target.detach_mount()?;
+        target
+            .mountpoint()
+            .detach_in(fs_context.lock().mount_namespace())?;
         return Ok(0);
     }
 
-    let plan = target
-        .mountpoint()
-        .plan_unmount(axfs_ng_vfs::UnmountKind::Normal)?;
+    let plan = target.mountpoint().plan_unmount_in(
+        fs_context.lock().mount_namespace(),
+        axfs_ng_vfs::UnmountKind::Normal,
+    )?;
 
     plan.check_admission()
         .map_err(axfs_ng_vfs::VfsError::from)?;

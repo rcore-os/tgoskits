@@ -320,7 +320,10 @@ impl CloneArgs {
         let target_pid_ns = if flags.contains(CloneFlags::THREAD) {
             parent_pid_ns.clone()
         } else if flags.contains(CloneFlags::NEWPID) {
-            crate::namespace::PidNamespace::new_child(parent_pid_ns.clone())
+            crate::namespace::PidNamespace::new_child(
+                parent_pid_ns.clone(),
+                child_cred.user_namespace().clone(),
+            )
         } else {
             old_proc_data
                 .nsproxy

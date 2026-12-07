@@ -122,7 +122,10 @@ impl PreparedUnshare {
                 nsproxy.unshare_uts(resource_owner.clone());
             }
             if flags & CLONE_NEWPID != 0 {
-                nsproxy.prepare_pid_ns_for_children(thread.active_pid_namespace());
+                nsproxy.prepare_pid_ns_for_children(
+                    thread.active_pid_namespace(),
+                    resource_owner.clone(),
+                );
             }
             if flags & CLONE_NEWNET != 0 {
                 nsproxy.unshare_net(resource_owner.clone());

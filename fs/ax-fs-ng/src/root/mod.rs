@@ -511,7 +511,7 @@ fn prepare_root(
             .root_location(),
     )?;
     if action == RootAction::MountReadOnly {
-        context.root_dir().mountpoint().set_readonly(true);
+        context.root_dir().mountpoint().set_readonly(true)?;
     }
     mount_additional_partitions(context.root_dir(), &selected, selected_partition, automatic);
     for disk in &disks {

@@ -214,6 +214,12 @@ impl CreateAttr {
 }
 
 pub trait DirNodeOps: NodeOps {
+    /// Whether this immutable directory can never contain ordinary entries.
+    /// This is a structural guarantee, not a snapshot of its current contents.
+    fn is_permanently_empty(&self) -> bool {
+        false
+    }
+
     /// Queries allocated mappings for a filesystem-backed directory inode.
     fn map_extents(
         &self,
@@ -403,6 +409,7 @@ impl Default for OpenOptions {
 
 pub struct DirNode {
     ops: Arc<dyn DirNodeOps>,
+    permanently_empty: bool,
     cache: RawSpinLock<DirectoryCache>,
     pub(crate) mountpoint: RawSpinLock<Option<Arc<Mountpoint>>>,
 }
@@ -423,8 +430,10 @@ impl From<DirNode> for Arc<dyn NodeOps> {
 
 impl DirNode {
     pub fn new(ops: Arc<dyn DirNodeOps>) -> Self {
+        let permanently_empty = ops.is_permanently_empty();
         Self {
             ops,
+            permanently_empty,
             cache: RawSpinLock::new(DirectoryCache::default()),
             mountpoint: RawSpinLock::new(None),
         }
@@ -432,6 +441,11 @@ impl DirNode {
 
     pub fn inner(&self) -> &Arc<dyn DirNodeOps> {
         &self.ops
+    }
+
+    /// Returns the backend's structural guarantee captured at construction.
+    pub fn is_permanently_empty(&self) -> bool {
+        self.permanently_empty
     }
 
     pub fn downcast<T: DirNodeOps>(&self) -> VfsResult<Arc<T>> {

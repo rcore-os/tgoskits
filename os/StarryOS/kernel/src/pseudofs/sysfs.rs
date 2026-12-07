@@ -34,6 +34,11 @@ use alloc::{
 use axfs_ng_vfs::{Filesystem, VfsError, VfsResult};
 use rdif_gpu::{BusIdentity, GpuIdentity};
 
+use crate::{
+    namespace::{NetNamespace, NetNamespaceView, ROOT_NET_NS},
+    sync::RawSpinLock,
+};
+
 mod block;
 mod network;
 mod uevent;
@@ -70,19 +75,39 @@ fn framebuffer_present() -> bool {
 
 /// Build the sysfs filesystem.
 pub fn new_sysfs() -> Filesystem {
+    new_sysfs_in(ROOT_NET_NS.clone(), false)
+}
+
+pub(super) fn new_sysfs_in(
+    namespace: Arc<RawSpinLock<NetNamespace>>,
+    readonly: bool,
+) -> Filesystem {
+    let cache = namespace.lock_irqsave().sysfs_cache();
+    let mut cache = cache.lock();
+    if let Some(filesystem) = cache
+        .as_ref()
+        .and_then(axfs_ng_vfs::WeakFilesystem::upgrade)
+    {
+        return filesystem;
+    }
+    let view = NetNamespaceView::new(namespace);
     // 0x62656572 = sysfs magic.
-    SimpleFs::new_with(
+    let filesystem = SimpleFs::new_with(
         ax_fs_ng::filesystem_domain(),
         "sysfs".into(),
         0x62656572,
-        builder,
-    )
+        move |fs| builder(fs, view),
+    );
+    let filesystem = super::mount_types::sysfs_instance(filesystem);
+    filesystem.set_readonly(readonly);
+    *cache = Some(filesystem.downgrade());
+    filesystem
 }
 
-fn builder(fs: Arc<SimpleFs>) -> DirMaker {
+fn builder(fs: Arc<SimpleFs>, view: NetNamespaceView) -> DirMaker {
     let mut root = DirSchema::new();
     let block = block::BlockTree::new(&fs);
-    let network = network::NetworkTree::new(&fs);
+    let network = network::NetworkTree::new(&fs, view);
     root.add("block", block.whole_disks);
     root.add(
         "class",

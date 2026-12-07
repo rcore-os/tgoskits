@@ -13,15 +13,62 @@ use super::{
     dev::{new_devptsfs, tty::DevPtsOptions},
     proc::new_procfs,
 };
-use crate::task::{PidNamespaceRef, current_user_task};
+use crate::{
+    namespace::ROOT_USER_NS,
+    task::{PidNamespaceRef, current_user_task},
+};
 
+mod authority;
 mod memory;
+
+pub(crate) use authority::{context_owner, filesystem_owner, mounted_filesystem_owner};
+use authority::{local_context, wrap_context};
+pub(super) use authority::{proc_instance, sysfs_instance};
+
 use self::memory::MemoryMount;
+
+struct SysfsMount {
+    namespace: Arc<crate::sync::RawSpinLock<crate::namespace::NetNamespace>>,
+}
+
+impl SysfsMount {
+    fn open() -> VfsResult<Box<dyn MountConfigContext>> {
+        let task = current_user_task();
+        let namespace = task
+            .as_thread()
+            .proc_data
+            .namespace_snapshot()
+            .net_ns
+            .clone();
+        let owner = namespace.lock_irqsave().user_namespace().clone();
+        if !task
+            .as_thread()
+            .cred()
+            .has_cap_in(&owner, linux_raw_sys::general::CAP_SYS_ADMIN)
+        {
+            return Err(VfsError::OperationNotPermitted);
+        }
+        Ok(wrap_context(
+            Box::new(Self { namespace }),
+            owner,
+            ROOT_USER_NS.clone(),
+        ))
+    }
+}
+
+impl MountConfigContext for SysfsMount {
+    fn configure(&mut self, _parameter: MountParameter<'_>) -> VfsResult<()> {
+        Err(VfsError::InvalidInput)
+    }
+
+    fn create(self: Box<Self>, request: MountRequest<'_>) -> VfsResult<Filesystem> {
+        Ok(super::sysfs::new_sysfs_in(self.namespace, request.readonly))
+    }
+}
 
 struct PseudoFilesystemType {
     name: &'static str,
     create_context: fn() -> VfsResult<Box<dyn MountConfigContext>>,
-    namespace_mounts: bool,
 }
 
 impl FilesystemType for PseudoFilesystemType {
@@ -32,49 +79,43 @@ impl FilesystemType for PseudoFilesystemType {
     fn create_context(&self) -> VfsResult<Box<dyn MountConfigContext>> {
         (self.create_context)()
     }
-
-    fn supports_namespace_mounts(&self) -> bool {
-        self.namespace_mounts
-    }
 }
 
 static PSEUDO_FILESYSTEMS: &[PseudoFilesystemType] = &[
     PseudoFilesystemType {
         name: "tmpfs",
-        namespace_mounts: true,
-        create_context: || Ok(Box::new(MemoryMount::tmpfs())),
+        create_context: || local_context(Box::new(MemoryMount::tmpfs())),
     },
     PseudoFilesystemType {
         name: "ramfs",
-        namespace_mounts: true,
-        create_context: || Ok(Box::new(MemoryMount::ramfs())),
+        create_context: || local_context(Box::new(MemoryMount::ramfs())),
     },
     PseudoFilesystemType {
         name: "devpts",
-        namespace_mounts: true,
-        create_context: || Ok(Box::new(DevPtsMount(DevPtsOptions::mounted()))),
+        create_context: || local_context(Box::new(DevPtsMount(DevPtsOptions::mounted()))),
     },
     PseudoFilesystemType {
         name: "devtmpfs",
-        namespace_mounts: false,
         create_context: || SharedMount::open(&DEVTMPFS),
     },
     PseudoFilesystemType {
         name: "sysfs",
-        namespace_mounts: false,
-        create_context: || SharedMount::open(&SYSFS),
+        create_context: SysfsMount::open,
     },
     PseudoFilesystemType {
         name: "proc",
-        namespace_mounts: false,
         create_context: || {
             let pid_namespace = current_user_task().as_thread().active_pid_namespace();
-            Ok(Box::new(NamespaceMount::Proc(pid_namespace)))
+            let owner = pid_namespace.user_namespace().clone();
+            Ok(wrap_context(
+                Box::new(NamespaceMount::Proc(pid_namespace)),
+                owner.clone(),
+                owner,
+            ))
         },
     },
     PseudoFilesystemType {
         name: "cgroup2",
-        namespace_mounts: false,
         create_context: || {
             let task = current_user_task();
             let snapshot = task.as_thread().proc_data.namespace_snapshot();
@@ -84,7 +125,6 @@ static PSEUDO_FILESYSTEMS: &[PseudoFilesystemType] = &[
     },
     PseudoFilesystemType {
         name: "overlay",
-        namespace_mounts: false,
         create_context: || {
             Ok(Box::new(OverlayMount::new(
                 ax_fs_ng::filesystem_domain().clone(),
@@ -94,29 +134,24 @@ static PSEUDO_FILESYSTEMS: &[PseudoFilesystemType] = &[
     },
     PseudoFilesystemType {
         name: "mqueue",
-        namespace_mounts: false,
         create_context: || SharedMount::open(&MQUEUE),
     },
     PseudoFilesystemType {
         name: "debugfs",
-        namespace_mounts: false,
         create_context: || SharedMount::open(&DEBUGFS),
     },
 ];
 
 static DEVTMPFS: LazyInit<Filesystem> = LazyInit::new();
-static SYSFS: LazyInit<Filesystem> = LazyInit::new();
 static MQUEUE: LazyInit<Filesystem> = LazyInit::new();
 static DEBUGFS: LazyInit<Filesystem> = LazyInit::new();
 
 pub(super) fn register(
     devtmpfs: Filesystem,
-    sysfs: Filesystem,
     mqueue: Filesystem,
     debugfs: Filesystem,
 ) -> VfsResult<()> {
     DEVTMPFS.init_once(devtmpfs);
-    SYSFS.init_once(sysfs);
     MQUEUE.init_once(mqueue);
     DEBUGFS.init_once(debugfs);
     let registry = ax_fs_ng::filesystem_domain().filesystem_types();

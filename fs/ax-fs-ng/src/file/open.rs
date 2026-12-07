@@ -218,8 +218,7 @@ impl OpenOptions {
             && !self.path
             && loc
                 .mountpoint()
-                .mount_options()
-                .flags
+                .effective_mount_flags()
                 .contains(MountFlags::NO_DEV)
         {
             return Err(VfsError::PermissionDenied);

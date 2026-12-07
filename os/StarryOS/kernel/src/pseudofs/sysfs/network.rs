@@ -12,8 +12,12 @@ use axfs_ng_vfs::{
 use linux_raw_sys::net::net_device_flags as LinuxInterfaceFlags;
 
 use super::uevent::UeventFile;
-use crate::pseudofs::{
-    DirMaker, DirSchema, NodeOpsMux, SimpleDir, SimpleDirOps, SimpleFile, SimpleFs, SimpleSymlink,
+use crate::{
+    namespace::NetNamespaceView,
+    pseudofs::{
+        DirMaker, DirSchema, NodeOpsMux, SimpleDir, SimpleDirOps, SimpleFile, SimpleFs,
+        SimpleSymlink,
+    },
 };
 
 pub(super) struct NetworkTree {
@@ -22,13 +26,14 @@ pub(super) struct NetworkTree {
 }
 
 impl NetworkTree {
-    pub(super) fn new(fs: &Arc<SimpleFs>) -> Self {
+    pub(super) fn new(fs: &Arc<SimpleFs>, namespace: NetNamespaceView) -> Self {
         Self {
             class: SimpleDir::new_maker(
                 fs.clone(),
                 Arc::new(NetworkDirectory {
                     fs: fs.clone(),
                     view: NetworkView::Class,
+                    namespace: namespace.clone(),
                 }),
             ),
             devices: SimpleDir::new_maker(
@@ -36,6 +41,7 @@ impl NetworkTree {
                 Arc::new(NetworkDirectory {
                     fs: fs.clone(),
                     view: NetworkView::Devices,
+                    namespace,
                 }),
             ),
         }
@@ -50,6 +56,7 @@ enum NetworkView {
 struct NetworkDirectory {
     fs: Arc<SimpleFs>,
     view: NetworkView,
+    namespace: NetNamespaceView,
 }
 
 fn is_boot_interface(interface: &InterfaceInfo) -> bool {
@@ -61,8 +68,9 @@ fn is_boot_interface(interface: &InterfaceInfo) -> bool {
 
 impl SimpleDirOps for NetworkDirectory {
     fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
-        let names: Vec<_> = ax_net::interfaces()
-            .into_iter()
+        let names: Vec<_> = self
+            .namespace
+            .interfaces()
             .filter(is_boot_interface)
             .map(|interface| Cow::Owned(interface.name))
             .collect();
@@ -73,7 +81,9 @@ impl SimpleDirOps for NetworkDirectory {
         // Discover after network publication, rather than snapshotting an empty
         // control plane when sysfs itself is constructed. These boot interface
         // names/ids remain stable; changing TUN/TAP names are outside this view.
-        let interface = ax_net::interface_by_name(name)
+        let interface = self
+            .namespace
+            .interface_by_name(name)
             .filter(is_boot_interface)
             .ok_or(VfsError::NotFound)?;
         Ok(match self.view {
@@ -83,7 +93,7 @@ impl SimpleDirOps for NetworkDirectory {
             }
             NetworkView::Devices => NodeOpsMux::Dir(SimpleDir::new_maker(
                 self.fs.clone(),
-                Arc::new(attributes(&self.fs, &interface)),
+                Arc::new(attributes(&self.fs, &interface, self.namespace.clone())),
             )),
         })
     }
@@ -103,8 +113,10 @@ enum Attribute {
 }
 
 impl Attribute {
-    fn read(self, id: InterfaceId) -> VfsResult<String> {
-        let interface = ax_net::interface_by_id(id).ok_or(VfsError::NoSuchDevice)?;
+    fn read(self, namespace: &NetNamespaceView, id: InterfaceId) -> VfsResult<String> {
+        let interface = namespace
+            .interface_by_id(id)
+            .ok_or(VfsError::NoSuchDevice)?;
         let flags = interface.flags;
         Ok(match self {
             Self::Index => format!("{}\n", interface.id.get()),
@@ -195,7 +207,11 @@ fn administrative_flags(flags: InterfaceFlags) -> u32 {
     result
 }
 
-fn attributes(fs: &Arc<SimpleFs>, interface: &InterfaceInfo) -> DirSchema {
+fn attributes(
+    fs: &Arc<SimpleFs>,
+    interface: &InterfaceInfo,
+    namespace: NetNamespaceView,
+) -> DirSchema {
     let mut directory = DirSchema::new();
     for (name, attribute) in [
         ("ifindex", Attribute::Index),
@@ -210,10 +226,11 @@ fn attributes(fs: &Arc<SimpleFs>, interface: &InterfaceInfo) -> DirSchema {
         ("operstate", Attribute::Operstate),
     ] {
         let id = interface.id;
+        let namespace = namespace.clone();
         let file = SimpleFile::new_regular(
             fs.clone(),
             RwFile::new(move |operation| match operation {
-                SimpleFileOperation::Read => attribute.read(id).map(Some),
+                SimpleFileOperation::Read => attribute.read(&namespace, id).map(Some),
                 SimpleFileOperation::Write(_) => Err(VfsError::OperationNotSupported),
             }),
         );

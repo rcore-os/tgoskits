@@ -801,13 +801,15 @@ fn usb_endpoint_type_label(ty: u8) -> &'static str {
 }
 
 pub fn new_procfs(observer: PidNamespaceRef) -> Filesystem {
+    let owner = observer.user_namespace().clone();
     let view = PidView::new(observer);
-    SimpleFs::new_with(
+    let filesystem = SimpleFs::new_with(
         ax_fs_ng::filesystem_domain(),
         "proc".into(),
         0x9fa0,
         move |fs| builder(fs, view),
-    )
+    );
+    super::mount_types::proc_instance(filesystem, owner)
 }
 
 struct ProcessTaskDir {

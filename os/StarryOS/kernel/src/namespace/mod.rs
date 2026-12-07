@@ -11,6 +11,7 @@ pub use ax_cgroup::{CgroupNamespace, CgroupNode};
 pub use cgroup::{ROOT_CGROUP_NS, new_cgroup_namespace};
 pub use ipc::{IpcNamespace, ROOT_IPC_NS};
 pub(crate) use mount::{may_change_mount, may_mount, unshare_mount_namespace};
+pub(crate) use net::NetNamespaceView;
 pub use net::{NetNamespace, ROOT_NET_NS};
 pub(crate) use user::{IdMapExtent, UserIdMap, UserNamespaceRef, namespace_capable};
 pub use user::{ROOT_USER_NS, UserNamespace};
@@ -97,8 +98,12 @@ impl NsProxy {
     /// Called by `unshare(CLONE_NEWPID)`.  The calling process stays in
     /// its current PID namespace; the new namespace is consumed by the
     /// next `fork` / `clone` child, which becomes PID 1 in that namespace.
-    pub fn prepare_pid_ns_for_children(&mut self, active: PidNamespaceRef) {
-        self.pid_ns_for_children = PidNamespace::new_child(active);
+    pub fn prepare_pid_ns_for_children(
+        &mut self,
+        active: PidNamespaceRef,
+        owner: UserNamespaceRef,
+    ) {
+        self.pid_ns_for_children = PidNamespace::new_child(active, owner);
     }
 
     pub fn unshare_net(&mut self, owner: UserNamespaceRef) {

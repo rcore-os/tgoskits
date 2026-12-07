@@ -36,6 +36,7 @@ use crate::{
     Errno, StarryError, StarryResult,
     file::{IoDst, IoSrc, get_file_like},
     mm::{VmMutPtr, vm_read_slice, vm_write_slice},
+    namespace::NetNamespaceView,
     task::{
         UserTaskRef, current_pid_view, current_user_task,
         future::{UserWaitOutcome, block_on_user_timeout},
@@ -298,15 +299,19 @@ pub(super) fn in_root_net_ns() -> bool {
     namespace.net_ns.lock_irqsave().ns_id == 0
 }
 
+fn current_network_view() -> NetNamespaceView {
+    let current = current_user_task();
+    let namespace = current.as_thread().proc_data.namespace_snapshot();
+    NetNamespaceView::new(namespace.net_ns.clone())
+}
+
 pub(super) fn visible_interfaces() -> impl Iterator<Item = InterfaceInfo> {
-    ax_net::interfaces()
-        .into_iter()
-        .filter(|info| in_root_net_ns() || info.kind == InterfaceKind::Loopback)
+    current_network_view().interfaces()
 }
 
 pub(super) fn visible_interface_by_id(id: InterfaceId) -> StarryResult<InterfaceInfo> {
-    ax_net::interface_by_id(id)
-        .filter(|info| in_root_net_ns() || info.kind == InterfaceKind::Loopback)
+    current_network_view()
+        .interface_by_id(id)
         .ok_or(StarryError::NoSuchDevice)
 }
 
@@ -341,8 +346,8 @@ fn read_ifreq_interface(
     arg: usize,
 ) -> StarryResult<InterfaceInfo> {
     let name = read_ifreq_name(current, arg)?;
-    ax_net::interface_by_name(&name)
-        .filter(|info| in_root_net_ns() || info.kind == InterfaceKind::Loopback)
+    current_network_view()
+        .interface_by_name(&name)
         .ok_or(StarryError::NoSuchDevice)
 }
 

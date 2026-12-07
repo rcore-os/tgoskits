@@ -234,8 +234,7 @@ pub fn sys_faccessat2(
             && node_type == S_IFREG
             && location
                 .mountpoint()
-                .mount_options()
-                .flags
+                .effective_mount_flags()
                 .contains(MountFlags::NO_EXEC)
         {
             return Err(StarryError::PermissionDenied);
