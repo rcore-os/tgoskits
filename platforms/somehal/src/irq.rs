@@ -172,6 +172,7 @@ fn register_domain(
     kind: IrqDomainKind,
 ) -> Result<IrqDomainId, IrqError> {
     let mut domains = irq_domains();
+    let mut plic_domain_is_ambiguous = false;
 
     match parent {
         Some(parent) => {
@@ -203,9 +204,14 @@ fn register_domain(
                 };
             }
 
-            if domains
-                .iter()
-                .any(|domain| domain.parent.is_none() && domain.kind == kind)
+            plic_domain_is_ambiguous = kind == IrqDomainKind::RiscvPlic
+                && domains.iter().any(|domain| {
+                    domain.parent.is_none() && domain.kind == IrqDomainKind::RiscvPlic
+                });
+            if kind != IrqDomainKind::RiscvPlic
+                && domains
+                    .iter()
+                    .any(|domain| domain.parent.is_none() && domain.kind == kind)
             {
                 return Err(IrqError::Unsupported);
             }
@@ -225,13 +231,18 @@ fn register_domain(
         None => next_dynamic_domain(&domains)?,
     };
 
+    if plic_domain_is_ambiguous {
+        RISCV_PLIC_DOMAIN_SLOT.store(INVALID_IRQ_DOMAIN, Ordering::Release);
+    }
     domains.push(IrqDomain {
         id,
         owner,
         parent,
         kind,
     });
-    if let Some(slot) = domain_slot(kind) {
+    if let Some(slot) = domain_slot(kind)
+        && !plic_domain_is_ambiguous
+    {
         slot.store(id.0, Ordering::Release);
     }
     Ok(id)
@@ -294,8 +305,12 @@ pub fn domain_by_kind_fast(kind: IrqDomainKind) -> Option<IrqDomainId> {
 }
 
 pub fn domain_is_kind(id: IrqDomainId, kind: IrqDomainKind) -> bool {
-    if domain_slot(kind).is_some() {
-        return domain_by_kind_fast(kind) == Some(id);
+    // Keep the lock-free slot lookup on the common path: hard-IRQ callers such as
+    // the RISC-V hypervisor forwarding check must not contend with task-side
+    // registry operations. Kinds without a single published slot, and kinds with
+    // multiple roots (for example several RISC-V PLICs), fall back to the registry.
+    if let Some(unique) = domain_by_kind_fast(kind) {
+        return unique == id;
     }
     domain_by_id(id).is_some_and(|domain| domain.kind == kind)
 }
@@ -563,6 +578,7 @@ pub fn init_boot_irqs(cpu_id: usize) -> Result<(), IrqError> {
         BootIrqProbeStage::Optional("MSI"),
         rdrive::probe_pre_kernel_until(rdrive::register::ProbePriority::MSI, false),
     )?;
+    Plat::finish_boot_irq_probe(cpu_id)?;
     Plat::init_boot_irq_cpu(cpu_id, CpuBootRole::Primary);
     Ok(())
 }
@@ -698,6 +714,29 @@ mod tests {
             alloc_irq_domain(owner_b, IrqDomainKind::AArch64Gic),
             Err(IrqError::Unsupported)
         );
+    }
+
+    #[test]
+    fn riscv_plic_roots_are_distinct_and_kind_lookup_is_ambiguous() {
+        let _guard = TEST_LOCK.lock();
+        reset_domains();
+
+        let owner_a = DeviceId::new();
+        let owner_b = DeviceId::new();
+        let domain_a = alloc_irq_domain(owner_a, IrqDomainKind::RiscvPlic).unwrap();
+        let domain_b = alloc_irq_domain(owner_b, IrqDomainKind::RiscvPlic).unwrap();
+
+        assert_ne!(domain_a, domain_b);
+        assert_ne!(
+            IrqId::new(domain_a, HwIrq(17)),
+            IrqId::new(domain_b, HwIrq(17))
+        );
+        assert_eq!(domain_by_owner(owner_a).unwrap().id, domain_a);
+        assert_eq!(domain_by_owner(owner_b).unwrap().id, domain_b);
+        assert!(domain_is_kind(domain_a, IrqDomainKind::RiscvPlic));
+        assert!(domain_is_kind(domain_b, IrqDomainKind::RiscvPlic));
+        assert_eq!(domain_by_kind(IrqDomainKind::RiscvPlic), None);
+        assert_eq!(domain_by_kind_fast(IrqDomainKind::RiscvPlic), None);
     }
 
     #[test]

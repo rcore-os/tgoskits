@@ -2,10 +2,11 @@ use alloc::{format, vec, vec::Vec};
 use core::{num::NonZeroU32, ptr::NonNull};
 
 use ax_riscv_plic::{PLICRegs, Plic, PlicIrqHandler};
+use ax_sync::RawSpinLock;
 use kernutil::StaticCell;
 use rdif_intc::Interface;
 use rdrive::{
-    Device, DriverGeneric, Phandle, module_driver,
+    DriverGeneric, Phandle, module_driver,
     probe::{OnProbeError, fdt::NodeType},
     register::{FdtInfo, ProbeFdt},
 };
@@ -24,7 +25,8 @@ const SUPERVISOR_EXTERNAL_INTERRUPT: u32 = 9;
 const DEFAULT_PRIORITY: u32 = 1;
 const DEFAULT_PLIC_SIZE: usize = 0x400_0000;
 
-static IRQ_HANDLER: StaticCell<RiscvPlicIrqHandler> = StaticCell::uninit();
+static PLIC_REGISTRATIONS: RawSpinLock<Vec<RiscvPlicIrqHandler>> = RawSpinLock::new(Vec::new());
+static PLIC_ROUTING: StaticCell<PlicRouting> = StaticCell::uninit();
 
 module_driver!(
     name: "RISC-V PLIC",
@@ -63,14 +65,24 @@ pub fn local_irq_set_enable(irq: rdrive::IrqId, enable: bool) -> Result<(), crat
             }
             Ok(())
         },
-        RISCV_S_EXT_IRQ => unsafe {
+        RISCV_S_EXT_IRQ => {
             if enable {
-                sie::set_sext();
-            } else {
-                sie::clear_sext();
+                let cpu_idx =
+                    crate::cpu::current_cpu_idx().ok_or(crate::irq::IrqError::InvalidCpu)?;
+                if cpu_endpoint(cpu_idx).is_none() {
+                    warn!("cannot enable S-mode external interrupts before PLIC routing is ready");
+                    return Err(crate::irq::IrqError::Controller);
+                }
+            }
+            unsafe {
+                if enable {
+                    sie::set_sext();
+                } else {
+                    sie::clear_sext();
+                }
             }
             Ok(())
-        },
+        }
         other => {
             warn!("unsupported RISC-V local IRQ {other:#x}");
             Err(crate::irq::IrqError::InvalidIrq)
@@ -79,11 +91,11 @@ pub fn local_irq_set_enable(irq: rdrive::IrqId, enable: bool) -> Result<(), crat
 }
 
 pub fn irq_set_affinity(
-    hwirq: rdif_intc::HwIrq,
+    irq: crate::irq::IrqId,
     affinity: crate::irq::IrqAffinity,
 ) -> Result<(), crate::irq::IrqError> {
-    let source = NonZeroU32::new(hwirq.0).ok_or(crate::irq::IrqError::InvalidIrq)?;
-    with_plic("setting PLIC IRQ affinity", |plic| {
+    let source = NonZeroU32::new(irq.hwirq.0).ok_or(crate::irq::IrqError::InvalidIrq)?;
+    with_plic(irq.domain, "setting PLIC IRQ affinity", |plic| {
         plic.set_source_affinity(source, affinity)
     })
     .flatten()
@@ -95,15 +107,26 @@ enum Completion {
     Plic(PlicClaim),
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct PlicClaim {
+    domain: crate::irq::IrqDomainId,
+    handler: PlicIrqHandler,
     context: usize,
     source: NonZeroU32,
 }
 
 impl PlicClaim {
-    const fn new(context: usize, source: NonZeroU32) -> Self {
-        Self { context, source }
+    const fn new(
+        domain: crate::irq::IrqDomainId,
+        handler: PlicIrqHandler,
+        context: usize,
+        source: NonZeroU32,
+    ) -> Self {
+        Self {
+            domain,
+            handler,
+            context,
+            source,
+        }
     }
 
     pub(super) const fn into_parts(self) -> (usize, NonZeroU32) {
@@ -112,12 +135,12 @@ impl PlicClaim {
 }
 
 pub struct ActiveIrq {
-    irq: rdrive::IrqId,
+    irq: crate::irq::IrqId,
     completion: Completion,
 }
 
 impl ActiveIrq {
-    pub fn id(&self) -> rdrive::IrqId {
+    pub fn id(&self) -> crate::irq::IrqId {
         self.irq
     }
 
@@ -140,7 +163,8 @@ impl Drop for ActiveIrq {
 pub fn begin_irq(raw: usize) -> Option<ActiveIrq> {
     match classify_riscv_trap(raw) {
         RiscvTrapIrq::Timer => Some(ActiveIrq {
-            irq: RISCV_S_TIMER_IRQ.into(),
+            irq: crate::irq_routing::riscv_cpu_local_irq_from_raw(RISCV_S_TIMER_IRQ)
+                .expect("RISC-V timer IRQ must be a CPU-local interrupt"),
             completion: Completion::None,
         }),
         RiscvTrapIrq::Ipi => {
@@ -148,7 +172,8 @@ pub fn begin_irq(raw: usize) -> Option<ActiveIrq> {
                 sip::clear_ssoft();
             }
             Some(ActiveIrq {
-                irq: RISCV_S_SOFT_IRQ.into(),
+                irq: crate::irq_routing::riscv_cpu_local_irq_from_raw(RISCV_S_SOFT_IRQ)
+                    .expect("RISC-V software IRQ must be a CPU-local interrupt"),
                 completion: Completion::None,
             })
         }
@@ -166,26 +191,38 @@ pub fn begin_irq(raw: usize) -> Option<ActiveIrq> {
 
 fn begin_external_irq() -> Option<ActiveIrq> {
     let claim = claim_external_irq()?;
-    let (_, source) = claim.into_parts();
     Some(ActiveIrq {
-        irq: (source.get() as usize).into(),
+        irq: crate::irq::IrqId::new(claim.domain, rdif_intc::HwIrq(claim.source.get())),
         completion: Completion::Plic(claim),
     })
 }
 
 fn complete_external_irq_claim(claim: PlicClaim) {
-    if let Some(handler) = get_irq_handler() {
-        handler.complete_claim(claim);
-    } else {
-        warn!("RISC-V PLIC IRQ handler is not registered when completing external IRQ");
+    claim.handler.complete(claim.context, claim.source);
+}
+
+pub fn finish_boot_irq_probe(cpu_idx: usize) -> Result<(), crate::irq::IrqError> {
+    publish_irq_routing()?;
+    if cpu_endpoint(cpu_idx).is_some() {
+        enable_supervisor_external_interrupt();
     }
+    Ok(())
 }
 
 pub fn secondary_init_intc(cpu_idx: usize) {
-    if let Some(handler) = get_irq_handler() {
-        handler.init_context(cpu_idx);
-    }
-    enable_local_interrupts();
+    enable_software_timer_interrupts();
+    let Some(controller_idx) = cpu_endpoint(cpu_idx) else {
+        warn!("PLIC supervisor context for logical CPU {cpu_idx} is not found");
+        return;
+    };
+    let Some(handler) =
+        get_plic_routing().and_then(|routing| routing.controllers.get(controller_idx))
+    else {
+        warn!("PLIC routing for logical CPU {cpu_idx} is not published");
+        return;
+    };
+    handler.init_context(cpu_idx);
+    enable_supervisor_external_interrupt();
 }
 
 pub fn send_ipi_to_cpu(cpu_id: usize) -> Result<(), crate::irq::IrqError> {
@@ -204,6 +241,23 @@ pub fn send_ipi_to_cpu(cpu_id: usize) -> Result<(), crate::irq::IrqError> {
 
 fn probe_plic(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
     let (info, dev) = probe.into_parts();
+    if PLIC_ROUTING.is_init() {
+        return Err(OnProbeError::other(format!(
+            "[{}] was probed after PLIC routing was frozen",
+            info.node.name()
+        )));
+    }
+    #[cfg(feature = "hv")]
+    if crate::irq::domain_by_kind_fast(crate::irq::IrqDomainKind::RiscvPlic).is_some() {
+        return Err(OnProbeError::other(format!(
+            "[{}] is unsupported with the source-only RISC-V hypervisor PLIC handoff",
+            info.node.name()
+        )));
+    }
+    unsafe {
+        sie::clear_sext();
+    }
+
     let reg = info
         .node
         .regs()
@@ -215,6 +269,8 @@ fn probe_plic(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         reg.size.unwrap_or(DEFAULT_PLIC_SIZE as u64) as usize,
     )
     .map_err(|err| OnProbeError::other(format!("failed to map PLIC: {err:?}")))?;
+    // SAFETY: `ioremap` provides a valid mapping for this FDT PLIC register block, and this raw
+    // mapping remains live for the platform lifetime because it is not explicitly unmapped.
     let plic = unsafe {
         Plic::new(
             NonNull::new(mmio.as_ptr() as *mut PLICRegs)
@@ -229,19 +285,27 @@ fn probe_plic(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         .unwrap_or(1024) as usize;
     let mut plic = plic;
     plic.disable_all_sources(ndev);
-    let contexts = parse_supervisor_contexts(&info);
+    let contexts = parse_supervisor_contexts(&info)
+        .map_err(|err| OnProbeError::other(format!("invalid PLIC contexts: {err:?}")))?;
     for context in contexts.iter().filter_map(|context| *context) {
         plic.disable_context_sources(context);
     }
 
+    let domain = crate::irq::alloc_irq_domain(
+        dev.descriptor.device_id(),
+        crate::irq::IrqDomainKind::RiscvPlic,
+    )
+    .map_err(|err| OnProbeError::other(format!("failed to register PLIC domain: {err:?}")))?;
+    info!(
+        "RISC-V PLIC {} registered as {domain:?} with CPU contexts {contexts:?}",
+        info.node.name()
+    );
     let irq_handler = RiscvPlicIrqHandler {
+        domain,
         inner: plic.irq_handler(),
         context_by_cpu: contexts.clone(),
     };
-    IRQ_HANDLER.init(irq_handler);
-    if let Some(handler) = get_irq_handler() {
-        handler.reset_all_contexts();
-    }
+    irq_handler.reset_all_contexts();
     let plic = RiscvPlic {
         inner: plic,
         context_by_cpu: contexts,
@@ -249,21 +313,18 @@ fn probe_plic(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         enabled_by_source: vec![false; ndev.saturating_add(1)],
         sources: ndev,
     };
-    enable_local_interrupts();
-
-    let domain = crate::irq::alloc_irq_domain(
-        dev.descriptor.device_id(),
-        crate::irq::IrqDomainKind::RiscvPlic,
-    )
-    .map_err(|err| OnProbeError::other(format!("failed to register PLIC domain: {err:?}")))?;
     dev.register(rdif_intc::Intc::new(domain, plic));
+    PLIC_REGISTRATIONS.lock_irqsave().push(irq_handler);
+    enable_software_timer_interrupts();
     Ok(())
 }
 
-fn parse_supervisor_contexts(info: &FdtInfo<'_>) -> Vec<Option<usize>> {
+fn parse_supervisor_contexts(
+    info: &FdtInfo<'_>,
+) -> Result<Vec<Option<usize>>, crate::irq::IrqError> {
     let mut contexts = Vec::new();
     let Some(prop) = info.node.as_node().get_property("interrupts-extended") else {
-        return contexts;
+        return Ok(contexts);
     };
 
     let mut reader = prop.as_reader();
@@ -272,6 +333,9 @@ fn parse_supervisor_contexts(info: &FdtInfo<'_>) -> Vec<Option<usize>> {
         if interrupt == SUPERVISOR_EXTERNAL_INTERRUPT
             && let Some(cpu_idx) = cpu_idx_from_intc_phandle(info, Phandle::from(phandle))
         {
+            if contexts.get(cpu_idx).and_then(|context| *context).is_some() {
+                return Err(crate::irq::IrqError::Busy);
+            }
             if contexts.len() <= cpu_idx {
                 contexts.resize(cpu_idx + 1, None);
             }
@@ -279,7 +343,7 @@ fn parse_supervisor_contexts(info: &FdtInfo<'_>) -> Vec<Option<usize>> {
         }
         context += 1;
     }
-    contexts
+    Ok(contexts)
 }
 
 fn cpu_idx_from_intc_phandle(info: &FdtInfo<'_>, phandle: Phandle) -> Option<usize> {
@@ -296,25 +360,34 @@ fn cpu_idx_from_cpu_node(cpu: &NodeType<'_>) -> Option<usize> {
     someboot::smp::cpu_id_to_idx(hart_id)
 }
 
-fn enable_local_interrupts() {
+fn enable_software_timer_interrupts() {
     unsafe {
         sie::set_ssoft();
         sie::set_stimer();
+    }
+}
+
+fn enable_supervisor_external_interrupt() {
+    unsafe {
         sie::set_sext();
     }
 }
 
 fn claim_external_irq() -> Option<PlicClaim> {
-    let Some(handler) = get_irq_handler() else {
-        warn!("RISC-V PLIC IRQ handler is not registered for external IRQ");
+    let Some(routing) = get_plic_routing() else {
+        warn!("RISC-V PLIC routing is not published for external IRQ");
         return None;
     };
-    handler.claim_current()
+    routing.claim_current()
 }
 
-fn with_plic<R>(op: &str, f: impl FnOnce(&mut RiscvPlic) -> R) -> Option<R> {
-    let Some(intc) = get_plic() else {
-        warn!("RISC-V PLIC is not registered when {op}");
+fn with_plic<R>(
+    domain: crate::irq::IrqDomainId,
+    op: &str,
+    f: impl FnOnce(&mut RiscvPlic) -> R,
+) -> Option<R> {
+    let Ok(intc) = crate::irq::intc_by_domain(domain) else {
+        warn!("RISC-V PLIC domain {domain:?} is not registered when {op}");
         return None;
     };
     let Ok(mut intc) = intc.lock() else {
@@ -322,25 +395,21 @@ fn with_plic<R>(op: &str, f: impl FnOnce(&mut RiscvPlic) -> R) -> Option<R> {
         return None;
     };
     let Some(plic) = intc.typed_mut::<RiscvPlic>() else {
-        warn!("registered interrupt controller is not RISC-V PLIC when {op}");
+        warn!("IRQ domain {domain:?} is not a RISC-V PLIC when {op}");
         return None;
     };
     Some(f(plic))
 }
 
-fn get_plic() -> Option<Device<rdif_intc::Intc>> {
-    if !rdrive::is_initialized() {
-        return None;
-    }
-    rdrive::get_one()
+fn get_plic_routing() -> Option<&'static PlicRouting> {
+    PLIC_ROUTING.is_init().then_some(&PLIC_ROUTING)
 }
 
-fn get_irq_handler() -> Option<&'static RiscvPlicIrqHandler> {
-    if IRQ_HANDLER.is_init() {
-        Some(&IRQ_HANDLER)
-    } else {
-        None
-    }
+fn cpu_endpoint(cpu_idx: usize) -> Option<usize> {
+    get_plic_routing()?
+        .cpu_routes
+        .get(cpu_idx)
+        .and_then(|endpoint| *endpoint)
 }
 
 struct RiscvPlic {
@@ -352,6 +421,7 @@ struct RiscvPlic {
 }
 
 struct RiscvPlicIrqHandler {
+    domain: crate::irq::IrqDomainId,
     inner: PlicIrqHandler,
     context_by_cpu: Vec<Option<usize>>,
 }
@@ -394,20 +464,84 @@ impl RiscvPlicIrqHandler {
             debug!("Spurious external IRQ");
             return None;
         };
-        Some(PlicClaim::new(context, source))
+        Some(PlicClaim::new(self.domain, self.inner, context, source))
     }
 
-    fn complete_claim(&self, claim: PlicClaim) {
-        self.inner.complete(claim.context, claim.source);
+    fn complete_claim(&self, context: usize, source: NonZeroU32) {
+        self.inner.complete(context, source);
     }
 }
 
+struct PlicRouting {
+    controllers: Vec<RiscvPlicIrqHandler>,
+    cpu_routes: Vec<Option<usize>>,
+}
+
+impl PlicRouting {
+    fn claim_current(&self) -> Option<PlicClaim> {
+        let cpu_idx = crate::cpu::current_cpu_idx()?;
+        let controller_idx = self.cpu_routes.get(cpu_idx).and_then(|route| *route)?;
+        self.controllers.get(controller_idx)?.claim_current()
+    }
+}
+
+fn build_cpu_routes<'a>(
+    contexts_by_controller: impl IntoIterator<Item = &'a [Option<usize>]>,
+    cpu_count: usize,
+) -> Result<Vec<Option<usize>>, crate::irq::IrqError> {
+    let mut cpu_routes = vec![None; cpu_count];
+    for (controller_idx, contexts) in contexts_by_controller.into_iter().enumerate() {
+        for (cpu_idx, context) in contexts.iter().enumerate() {
+            if context.is_none() {
+                continue;
+            }
+            let Some(route) = cpu_routes.get_mut(cpu_idx) else {
+                return Err(crate::irq::IrqError::InvalidCpu);
+            };
+            if route.replace(controller_idx).is_some() {
+                return Err(crate::irq::IrqError::Busy);
+            }
+        }
+    }
+    Ok(cpu_routes)
+}
+
+fn publish_irq_routing() -> Result<(), crate::irq::IrqError> {
+    if PLIC_ROUTING.is_init() {
+        return Ok(());
+    }
+
+    let mut registrations = PLIC_REGISTRATIONS.lock_irqsave();
+    let cpu_routes = build_cpu_routes(
+        registrations
+            .iter()
+            .map(|registration| registration.context_by_cpu.as_slice()),
+        someboot::smp::cpu_count(),
+    )?;
+    info!("RISC-V PLIC CPU routes frozen: {cpu_routes:?}");
+    let controllers = core::mem::take(&mut *registrations);
+    PLIC_ROUTING.init(PlicRouting {
+        controllers,
+        cpu_routes,
+    });
+    Ok(())
+}
+
 pub(super) fn complete_deferred_claim(context: usize, source: NonZeroU32) -> bool {
-    let Some(handler) = get_irq_handler() else {
-        warn!("RISC-V PLIC IRQ handler is not registered when completing a deferred claim");
+    let Some(domain) = crate::irq::domain_by_kind_fast(crate::irq::IrqDomainKind::RiscvPlic) else {
+        warn!("deferred PLIC completion requires a unique controller domain");
         return false;
     };
-    handler.complete_claim(PlicClaim::new(context, source));
+    let Some(handler) = get_plic_routing().and_then(|routing| {
+        routing
+            .controllers
+            .iter()
+            .find(|handler| handler.domain == domain)
+    }) else {
+        warn!("RISC-V PLIC routing is not published when completing a deferred claim");
+        return false;
+    };
+    handler.complete_claim(context, source);
     true
 }
 
@@ -427,12 +561,15 @@ impl RiscvPlic {
         }
         self.enabled_by_source[source.get() as usize] = true;
         self.inner.set_priority(source, DEFAULT_PRIORITY);
-        let current = current_context(&self.context_by_cpu);
-        for context in self.contexts_for_source(source) {
-            self.inner.enable(source, context);
+        let contexts = self.contexts_for_source(source);
+        if contexts.is_empty() {
+            warn!(
+                "PLIC has no supervisor contexts for source {}",
+                source.get()
+            );
         }
-        if current.is_none() {
-            warn_missing_current_context();
+        for context in contexts {
+            self.inner.enable(source, context);
         }
         Ok(())
     }
@@ -515,8 +652,11 @@ fn warn_missing_current_context() {
     }
 }
 
-pub fn source_from_hwirq(hwirq: rdif_intc::HwIrq) -> Result<usize, crate::irq::IrqError> {
-    with_plic("validating PLIC hardware IRQ", |plic| {
+pub fn source_from_hwirq(
+    domain: crate::irq::IrqDomainId,
+    hwirq: rdif_intc::HwIrq,
+) -> Result<usize, crate::irq::IrqError> {
+    with_plic(domain, "validating PLIC hardware IRQ", |plic| {
         plic.source_from_hwirq(hwirq)
     })
     .ok_or(crate::irq::IrqError::Controller)?

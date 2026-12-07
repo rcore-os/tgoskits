@@ -222,7 +222,11 @@ Build Config 需要在 axbuild 默认参数上追加 CPU 或代码生成选项�
 5. 顺序不确定时，先搜索本地 Linux 源码树，再检查匹配 `arch/<linux-arch>` 的内存管理单元、陷阱、对称多处理和缓存或地址转换缓存屏障；不得假设固定路径。
 6. 一次性定时器平台必须先确认当前定时中断，再进入会重新编程下一事件的代码。LoongArch 定时处理器不能在 `_handle_irq()` 或 `dispatch_irq()` 后清除 `TICLR`，否则时钟滴答路径刚设置的近截止事件可能被迟到确认清除，使定时休眠挂起。
    LoongArch EIOINTC 的锁存事件也必须在设备派发前确认：`EioIntcCpuInterface::claim()` 已清除返回的 pending 位，平台的 `ActiveIrq` 不得在处理结束后再次清除，否则会覆盖处理期间同来源的新事件。LIOINTC 的电平来源和其他控制器的完成协议独立，不能套用 EIO 的规则。
-7. RISC-V 平台级中断控制器平台在启用 `sie.SEXT` 前取得全部监管者上下文所有权：清除固件或启动加载器遗留来源启用位、初始化阈值，并维护软件“来源已启用”状态，不从非零优先级推断。中断框架可以在动作禁用时设置亲和性，但亲和性变化不得提前启用来源。
+7. RISC-V PLIC 在启用 `sie.SEXT` 前接管所有已探测上下文：清除固件或启动加载器遗留的来源使能位，初始化上下文阈值与使能位，并维护软件来源状态；不能从非零优先级推断来源已启用。中断框架可以在动作禁用时设置亲和性，但亲和性变化不得提前启用来源。普通 ArceOS 支持多个 PLIC root domain，但每个逻辑 CPU 只能由一个 PLIC 的 S-mode context 服务。解析 `interrupts-extended` 时保留原始 pair ordinal 和无效 context 槽位，并用 `someboot::smp::cpu_id_to_idx` 将 hart ID 映射到逻辑 CPU；同一 CPU 被多个 context 或多个 PLIC 绑定时必须拒绝。
+
+   所有 PreKernel PLIC 探测完成后才冻结逻辑 CPU 到 PLIC endpoint/context 的路由；路由未冻结或当前 CPU 没有 endpoint 时不得开放 `sie.SEXT`。外部 IRQ claim 与 completion 保留原 PLIC/domain、context 和 source；affinity、`source_from_hwirq` 等控制操作按 `IrqId.domain` 找 owner。硬中断路径只读已冻结路由，不查 rdrive、不获取控制器锁。单 PLIC 行为保持不变。
+
+   QEMU `virt` 在 `aia=none` 时按 NUMA node 数创建 PLIC；QEMU 11.1.2 的 `riscv_socket_count()` 在没有 NUMA 配置时返回 1，因此仅设置 `-smp sockets=2` 不足以生成两个 PLIC。4 核双 socket 用例应使用构建容量 4、`-smp 4,sockets=2,cores=2,threads=1`，并通过两个 `-numa node` 分别把 hart 0–1 和 2–3 分组。socket 1 的真实 VirtIO-MMIO IRQ 由 QEMU 生成的设备树路由到第二个 PLIC；handler 的预期逻辑 CPU 集须通过 `someboot::smp::cpu_id_to_idx(2/3)` 计算，因为启动 hart 会映射为逻辑 CPU 0，不能硬编码为 2–3。测试需确认至少两次 IRQ claim/completion 后仍能继续处理，启动日志或手工 DTB 不能作为路由证据；runner 必须保留 sockets/cores/threads 与 NUMA 参数。当前 Axvisor/HV 延迟转交仅携带 source/context，因此 HV 必须明确拒绝第二个 PLIC；只有转交及完成契约携带控制器身份后，才可另行设计 HV 多 PLIC 支持。
 8. 可行时把根因转化为回归测试或定向 QEMU 用例。
 
 当前 `.vscode` 的 AArch64 调试路径按 axbuild 后端区分：ArceOS 与 Axvisor 的 `std` PIE ELF 位于 `target/aarch64-unknown-linux-musl/debug/`，StarryOS 的 bare ELF 位于 `target/aarch64-unknown-none-softfloat/debug/starryos`。Axvisor 调试固定使用 `--preset qemu-aarch64`（`vm_configs = []`）和 `os/axvisor/configs/qemu/qemu-aarch64.toml`，不依赖可变的默认文件或旧快照。
