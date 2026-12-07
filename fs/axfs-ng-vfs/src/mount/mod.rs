@@ -879,7 +879,7 @@ impl Mountpoint {
     ) -> VfsResult<()> {
         self.check_domain(new_location.mountpoint())?;
         let mut topology = TopologyUpdate::new(self.domain());
-        if namespace.is_some_and(|ns| !ns.contains_mountpoint(new_location.mountpoint())) {
+        if namespace.is_some_and(|ns| !ns.contains_mountpoint_locked(new_location.mountpoint())) {
             return Err(VfsError::InvalidInput);
         }
         if self.active_uses.lock().normally_unmounted || self.location.lock().is_some() {
@@ -1394,7 +1394,7 @@ impl Location {
     ) -> VfsResult<DetachedMount> {
         let domain = self.mountpoint.domain();
         let _topology = domain.topology.lock();
-        if namespace.is_some_and(|ns| !ns.contains_mountpoint(self.mountpoint())) {
+        if namespace.is_some_and(|ns| !ns.contains_mountpoint_locked(self.mountpoint())) {
             return Err(VfsError::InvalidInput);
         }
         if self.mountpoint.is_unbindable() {

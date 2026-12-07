@@ -257,7 +257,7 @@ impl MountNamespace {
         Ok(())
     }
 
-    fn contains_mountpoint_locked(&self, mountpoint: &Arc<Mountpoint>) -> bool {
+    pub(super) fn contains_mountpoint_locked(&self, mountpoint: &Arc<Mountpoint>) -> bool {
         let mut stack = vec![self.root_mount()];
         while let Some(current) = stack.pop() {
             if Arc::ptr_eq(&current, mountpoint) {
