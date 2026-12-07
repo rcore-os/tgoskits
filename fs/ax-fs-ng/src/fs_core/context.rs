@@ -291,23 +291,23 @@ impl FsContext {
     #[cfg(feature = "vfs")]
     fn clone_mount_namespace(
         &mut self,
-        boundary: Option<(MountNamespaceCloneMode, MountOwnerScope)>,
+        clone_policy: Option<(MountNamespaceCloneMode, MountOwnerScope)>,
     ) -> VfsResult<()> {
         let mut root = self.root_dir.clone();
         let mut cwd = self.current_dir.clone();
-        let mut boundary = self.permission_root.clone();
+        let mut permission_boundary = self.permission_root.clone();
         let mut paths: alloc::vec::Vec<&mut PinnedLocation> = alloc::vec![&mut root, &mut cwd];
-        if let Some(boundary) = &mut boundary {
+        if let Some(boundary) = &mut permission_boundary {
             paths.push(boundary);
         }
-        let namespace = match boundary {
+        let namespace = match clone_policy {
             Some((mode, owner)) => self.mnt_ns.clone_with_locations_in(&mut paths, mode, owner),
             None => self.mnt_ns.clone_with_locations(&mut paths),
         }?;
         self.mnt_ns = namespace;
         self.root_dir = root;
         self.current_dir = cwd;
-        self.permission_root = boundary;
+        self.permission_root = permission_boundary;
         Ok(())
     }
 
