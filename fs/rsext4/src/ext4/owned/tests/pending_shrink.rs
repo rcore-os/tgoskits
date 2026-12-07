@@ -1,4 +1,4 @@
-//! A restarted shrink that published its size but failed to zero its EOF tail.
+//! A shrink that published its size but failed to zero its EOF tail.
 //!
 //! The mount uses the shared-device cache, as an embedding kernel does, so a
 //! failed write-through leaves the old bytes on the device and nothing dirty
@@ -204,7 +204,7 @@ fn failed_tail_zeroing() -> (TestMount, InodeNumber, AbsoluteBN, Vec<u8>) {
         FAILED_SECTOR.with(Cell::get).is_none(),
         "the tail zeroing must have failed"
     );
-    // Only a restarted shrink publishes its size before zeroing the tail.
+    // The shrink published its size before zeroing the tail.
     assert_eq!(mount.inode(number).unwrap().size, KEPT as u64);
     assert!(mount.filesystem.pending_shrinks.contains(&number));
     install_journal(&mut mount, LATER_JOURNAL_BLOCKS);

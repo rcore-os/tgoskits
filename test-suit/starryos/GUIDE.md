@@ -222,7 +222,7 @@ scripts/test/ltp-syscalls/generate-common.sh \
 
 最新续迁以同一 syscall 的正式 LTP 覆盖为接管条件。原生程序退出门禁时，
 LTP 未覆盖的输入和后置条件也随之移除，逐程序记录在 `migration.csv`。
-本轮范围与验证结果见 [`NEXT.md` 第 6 节](../../scripts/test/ltp-syscalls/NEXT.md#6-按系统调用接管)。
+本轮范围与验证结果见 [续迁记录](../../scripts/test/ltp-syscalls/NEXT.md#描述符内存与命名空间)。
 
 定向运行累计 LTP 集合使用 `cargo xtask starry test qemu --arch <arch> -c qemu/system/ltp-syscalls`；
 只运行一个 LTP testcase 使用
@@ -446,7 +446,7 @@ configure 入口，自动 `add_subdirectory()` 各个 subcase；每个 subcase �
 
 ```bash
 cargo xtask starry test qemu --arch x86_64 -c qemu/system/ltp-syscalls/rt_sigprocmask01
-cargo xtask starry test qemu --arch x86_64 -c qemu/test-futex-race
+cargo xtask starry test qemu --arch x86_64 -c qemu/system/ltp-syscalls/futex_wake02
 ```
 
 这会继续使用 `qemu/system/qemu-<arch>.toml`，但只配置、编译和注入指定 subcase
