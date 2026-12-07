@@ -52,9 +52,15 @@ fn handle_user_page_fault(
         }
     };
     if let Some((signo, si_code)) = signal {
+        // Keep this line lock-free: it runs in the user exception path, where
+        // taking the process lock (Process::fmt) can require a scheduler safe
+        // point and panics under a burst of handled NULL faults (SBCL raises
+        // hundreds of them while starting).
         warn!(
-            "{:?}: synchronous {signo:?} memory fault at {:#x} {:?}",
-            thread.proc_data.proc, address, flags
+            "pid={}: synchronous {signo:?} memory fault at {:#x} {:?}",
+            thread.proc_data.proc.pid(),
+            address,
+            flags
         );
         raise_signal_fatal(
             SignalInfo::new_fault(signo, si_code, address.as_usize()),
