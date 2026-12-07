@@ -18,5 +18,11 @@ timeout = 240
 
 [[shell_check_steps]]
 shell_prefix = "root@starry:"
-shell_cmd = "/usr/bin/rawtp&"
-success_regex = ['(?m)^Waiting for Ctrl-C\.\.\.\s*$']
+shell_cmd = "/usr/bin/rawtp &"
+
+[[shell_check_steps]]
+shell_prefix = "Waiting for Ctrl-C..."
+shell_cmd = "/usr/bin/rawtp-clone-trigger"
+success_regex = ['(?s)(?:sys_clone called with flags: 1100000, stack: 0x0, parent_tid: [1-9][0-9]*\r?\n.*?RAWTP_CLONE_OK child_pid=[0-9]+ parent_tid_value=[0-9]+\r?\n|RAWTP_CLONE_OK child_pid=[0-9]+ parent_tid_value=[0-9]+\r?\n.*?sys_clone called with flags: 1100000, stack: 0x0, parent_tid: [1-9][0-9]*\r?\n)']
+fail_regex = ['(?m)^RAWTP_CLONE_FAILED\r?$']
+timeout = 12
