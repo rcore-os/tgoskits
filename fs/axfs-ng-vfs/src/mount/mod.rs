@@ -241,8 +241,24 @@ impl DetachedMount {
         self.root.root_location()
     }
 
+    /// Requires this root's domain topology lock. `attach` publishes the
+    /// parent link before setting `attached`, so both observations are needed.
+    fn is_anonymous_root_locked(&self, mountpoint: &Arc<Mountpoint>) -> bool {
+        Arc::ptr_eq(&self.root, mountpoint)
+            && !self.attached.load(Ordering::Acquire)
+            && self.root.location().is_none()
+    }
+
     pub fn attach(&self, target: &Location) -> VfsResult<()> {
         self.root.attach_detached(target)?;
+        self.attached.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Attaches only to a location in the supplied namespace, with membership
+    /// checked under the same topology lock as publication.
+    pub fn attach_in(&self, namespace: &MountNamespace, target: &Location) -> VfsResult<()> {
+        self.root.attach_detached_scoped(target, Some(namespace))?;
         self.attached.store(true, Ordering::Release);
         Ok(())
     }
@@ -778,13 +794,18 @@ impl Mountpoint {
     /// concurrent writer changes the options before publication.
     pub fn update_mount_options(&self, update: impl Fn(&mut MountOptions)) {
         let mut topology = TopologyUpdate::new(self.domain());
+        self.update_mount_options_locked(update);
+        topology.changed_at(self);
+    }
+
+    /// Updates only the atomic options while the caller owns topology.
+    fn update_mount_options_locked(&self, update: impl Fn(&mut MountOptions)) {
         self.mount_options
             .update(Ordering::AcqRel, Ordering::Acquire, |encoded| {
                 let mut options = MountOptions::decode(encoded);
                 update(&mut options);
                 options.encode()
             });
-        topology.changed_at(self);
     }
 
     pub fn mark_expired(&self) -> bool {
@@ -848,8 +869,19 @@ impl Mountpoint {
     /// detached trees; the namespace root also has no parent but is not a
     /// movable mount handle.
     pub fn attach_detached(self: &Arc<Self>, new_location: &Location) -> VfsResult<()> {
+        self.attach_detached_scoped(new_location, None)
+    }
+
+    fn attach_detached_scoped(
+        self: &Arc<Self>,
+        new_location: &Location,
+        namespace: Option<&MountNamespace>,
+    ) -> VfsResult<()> {
         self.check_domain(new_location.mountpoint())?;
         let mut topology = TopologyUpdate::new(self.domain());
+        if namespace.is_some_and(|ns| !ns.contains_mountpoint(new_location.mountpoint())) {
+            return Err(VfsError::InvalidInput);
+        }
         if self.active_uses.lock().normally_unmounted || self.location.lock().is_some() {
             return Err(VfsError::InvalidInput);
         }
@@ -1343,8 +1375,28 @@ impl Location {
 
     /// Copies the mount at this path without attaching it to a destination.
     pub fn clone_detached_mount(&self, recursive: bool) -> VfsResult<DetachedMount> {
+        self.clone_detached_scoped(recursive, None)
+    }
+
+    /// Clones a mount only while it belongs to the supplied namespace.
+    pub fn clone_detached_mount_in(
+        &self,
+        namespace: &MountNamespace,
+        recursive: bool,
+    ) -> VfsResult<DetachedMount> {
+        self.clone_detached_scoped(recursive, Some(namespace))
+    }
+
+    fn clone_detached_scoped(
+        &self,
+        recursive: bool,
+        namespace: Option<&MountNamespace>,
+    ) -> VfsResult<DetachedMount> {
         let domain = self.mountpoint.domain();
         let _topology = domain.topology.lock();
+        if namespace.is_some_and(|ns| !ns.contains_mountpoint(self.mountpoint())) {
+            return Err(VfsError::InvalidInput);
+        }
         if self.mountpoint.is_unbindable() {
             return Err(VfsError::InvalidInput);
         }

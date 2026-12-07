@@ -21,6 +21,7 @@ use self::memory::MemoryMount;
 struct PseudoFilesystemType {
     name: &'static str,
     create_context: fn() -> VfsResult<Box<dyn MountConfigContext>>,
+    namespace_mounts: bool,
 }
 
 impl FilesystemType for PseudoFilesystemType {
@@ -31,31 +32,41 @@ impl FilesystemType for PseudoFilesystemType {
     fn create_context(&self) -> VfsResult<Box<dyn MountConfigContext>> {
         (self.create_context)()
     }
+
+    fn supports_namespace_mounts(&self) -> bool {
+        self.namespace_mounts
+    }
 }
 
 static PSEUDO_FILESYSTEMS: &[PseudoFilesystemType] = &[
     PseudoFilesystemType {
         name: "tmpfs",
+        namespace_mounts: true,
         create_context: || Ok(Box::new(MemoryMount::tmpfs())),
     },
     PseudoFilesystemType {
         name: "ramfs",
+        namespace_mounts: true,
         create_context: || Ok(Box::new(MemoryMount::ramfs())),
     },
     PseudoFilesystemType {
         name: "devpts",
+        namespace_mounts: true,
         create_context: || Ok(Box::new(DevPtsMount(DevPtsOptions::mounted()))),
     },
     PseudoFilesystemType {
         name: "devtmpfs",
+        namespace_mounts: false,
         create_context: || SharedMount::open(&DEVTMPFS),
     },
     PseudoFilesystemType {
         name: "sysfs",
+        namespace_mounts: false,
         create_context: || SharedMount::open(&SYSFS),
     },
     PseudoFilesystemType {
         name: "proc",
+        namespace_mounts: false,
         create_context: || {
             let pid_namespace = current_user_task().as_thread().active_pid_namespace();
             Ok(Box::new(NamespaceMount::Proc(pid_namespace)))
@@ -63,6 +74,7 @@ static PSEUDO_FILESYSTEMS: &[PseudoFilesystemType] = &[
     },
     PseudoFilesystemType {
         name: "cgroup2",
+        namespace_mounts: false,
         create_context: || {
             let task = current_user_task();
             let snapshot = task.as_thread().proc_data.namespace_snapshot();
@@ -72,6 +84,7 @@ static PSEUDO_FILESYSTEMS: &[PseudoFilesystemType] = &[
     },
     PseudoFilesystemType {
         name: "overlay",
+        namespace_mounts: false,
         create_context: || {
             Ok(Box::new(OverlayMount::new(
                 ax_fs_ng::filesystem_domain().clone(),
@@ -81,10 +94,12 @@ static PSEUDO_FILESYSTEMS: &[PseudoFilesystemType] = &[
     },
     PseudoFilesystemType {
         name: "mqueue",
+        namespace_mounts: false,
         create_context: || SharedMount::open(&MQUEUE),
     },
     PseudoFilesystemType {
         name: "debugfs",
+        namespace_mounts: false,
         create_context: || SharedMount::open(&DEBUGFS),
     },
 ];

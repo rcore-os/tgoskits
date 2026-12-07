@@ -426,19 +426,24 @@ pub(super) fn device_ioctl(
                 require_net_admin(current)?;
                 let info = read_ifreq_interface(current, arg)?;
                 let mtu = usize::try_from(mtu).map_err(|_| StarryError::InvalidInput)?;
+                require_initial_network_control()?;
                 ax_net::set_interface_mtu(info.id, mtu)?;
             }
             SIOCSIFADDR => {
                 let sockaddr = read_ifreq_sockaddr(current, arg)?;
                 require_net_admin(current)?;
                 let ip = sockaddr_in_address(&sockaddr)?;
-                set_interface_address(&read_ifreq_interface(current, arg)?, ip)?;
+                let info = read_ifreq_interface(current, arg)?;
+                require_initial_network_control()?;
+                set_interface_address(&info, ip)?;
             }
             SIOCSIFNETMASK => {
                 let sockaddr = read_ifreq_sockaddr(current, arg)?;
                 require_net_admin(current)?;
                 let mask = sockaddr_in_address(&sockaddr)?;
-                set_interface_netmask(&read_ifreq_interface(current, arg)?, mask)?;
+                let info = read_ifreq_interface(current, arg)?;
+                require_initial_network_control()?;
+                set_interface_netmask(&info, mask)?;
             }
             SIOCADDRT | SIOCDELRT => write_route(current, cmd, arg)?,
             SIOCGIFADDR => {
@@ -546,10 +551,23 @@ pub(super) fn device_ioctl(
 
 /// `dev_ioctl` and `devinet_ioctl` require `CAP_NET_ADMIN` for changes.
 fn require_net_admin(current: &crate::task::UserTaskRef) -> StarryResult<()> {
-    if current.as_thread().cred().has_cap(CAP_NET_ADMIN) {
+    let namespace = current.as_thread().proc_data.namespace_snapshot();
+    let owner = namespace.net_ns.lock_irqsave().user_namespace().clone();
+    if current.as_thread().cred().has_cap_in(&owner, CAP_NET_ADMIN) {
         Ok(())
     } else {
         Err(StarryError::OperationNotPermitted)
+    }
+}
+
+/// Mutable interface and route state still belongs to the initial namespace.
+/// A child namespace may observe loopback and repeat its existing flags, but
+/// must not use its local capabilities to change the shared network service.
+fn require_initial_network_control() -> StarryResult<()> {
+    if in_root_net_ns() {
+        Ok(())
+    } else {
+        Err(StarryError::OperationNotSupported)
     }
 }
 
@@ -678,6 +696,7 @@ fn write_route(current: &crate::task::UserTaskRef, cmd: u32, arg: usize) -> Star
         .filter(|info| in_root_net_ns() || info.kind == InterfaceKind::Loopback)
         .ok_or(StarryError::NoSuchDevice)?;
 
+    require_initial_network_control()?;
     let gateway = (family(RT_GATEWAY) == AF_INET as u16 && address(RT_GATEWAY) != [0; 4])
         .then(|| core::net::Ipv4Addr::from(address(RT_GATEWAY)));
     let destination = core::net::Ipv4Addr::from(destination);

@@ -1,5 +1,6 @@
 mod cgroup;
 mod ipc;
+mod mount;
 mod net;
 mod user;
 mod uts;
@@ -9,6 +10,7 @@ use alloc::sync::Arc;
 pub use ax_cgroup::{CgroupNamespace, CgroupNode};
 pub use cgroup::{ROOT_CGROUP_NS, new_cgroup_namespace};
 pub use ipc::{IpcNamespace, ROOT_IPC_NS};
+pub(crate) use mount::{may_change_mount, may_mount, unshare_mount_namespace};
 pub use net::{NetNamespace, ROOT_NET_NS};
 pub(crate) use user::{IdMapExtent, UserIdMap, UserNamespaceRef, namespace_capable};
 pub use user::{ROOT_USER_NS, UserNamespace};
@@ -80,8 +82,8 @@ impl NsProxy {
         }
     }
 
-    pub fn unshare_uts(&mut self) {
-        let new_inner = self.uts_ns.lock_irqsave().clone_ns();
+    pub fn unshare_uts(&mut self, owner: UserNamespaceRef) {
+        let new_inner = self.uts_ns.lock_irqsave().clone_ns(owner);
         self.uts_ns = Arc::new(RawSpinLock::new(new_inner));
     }
 
@@ -99,8 +101,8 @@ impl NsProxy {
         self.pid_ns_for_children = PidNamespace::new_child(active);
     }
 
-    pub fn unshare_net(&mut self) {
-        let new_inner = self.net_ns.lock_irqsave().clone_ns();
+    pub fn unshare_net(&mut self, owner: UserNamespaceRef) {
+        let new_inner = self.net_ns.lock_irqsave().clone_ns(owner);
         self.net_ns = Arc::new(RawSpinLock::new(new_inner));
     }
 

@@ -139,6 +139,48 @@ struct tmpfs_namespace_probe {
     const char *mountpoint;
 };
 
+static int write_namespace_map(const char *path, const char *mapping) {
+    int fd = syscall(SYS_openat, AT_FDCWD, path, O_WRONLY | O_CLOEXEC, 0);
+    if (fd < 0)
+        return -1;
+    size_t size = strlen(mapping);
+    long written = syscall(SYS_write, fd, mapping, size);
+    int closed = syscall(SYS_close, fd);
+    return written == (long)size && closed == 0 ? 0 : -1;
+}
+
+static int check_local_mount_lifecycle(struct tmpfs_namespace_probe *probe) {
+    /* Configuring an inherited context does not confer its creator's authority. */
+    errno = 0;
+    if (syscall(SYS_fsconfig, probe->inherited_context, FSCONFIG_CMD_CREATE,
+                NULL, NULL, 0) != -1 || errno != EPERM)
+        return 20;
+    if (write_namespace_map("/proc/self/uid_map", "0 0 1\n") != 0 ||
+        write_namespace_map("/proc/self/setgroups", "deny\n") != 0 ||
+        write_namespace_map("/proc/self/gid_map", "0 0 1\n") != 0)
+        return 21;
+    int fd = syscall(SYS_fsopen, "tmpfs", 0);
+    if (fd < 0)
+        return 22;
+    if (syscall(SYS_fsconfig, fd, FSCONFIG_CMD_CREATE, NULL, NULL, 0) != 0)
+        return 23;
+    int mountfd = syscall(SYS_fsmount, fd, 0, 0);
+    if (mountfd < 0 || syscall(SYS_move_mount, mountfd, "", AT_FDCWD,
+                               probe->mountpoint, 4 /* MOVE_MOUNT_F_EMPTY_PATH */) != 0)
+        return 24;
+    int tree = syscall(SYS_open_tree, AT_FDCWD, probe->mountpoint,
+                       1 /* OPEN_TREE_CLONE */);
+    if (tree < 0 || syscall(SYS_close, mountfd) != 0 || syscall(SYS_close, fd) != 0 ||
+        syscall(SYS_umount2, probe->mountpoint, 0) != 0 ||
+        syscall(SYS_move_mount, tree, "", AT_FDCWD, probe->mountpoint, 4) != 0 ||
+        syscall(SYS_close, tree) != 0 || syscall(SYS_umount2, probe->mountpoint, 0) != 0)
+        return 25;
+    if (syscall(SYS_mount, "tmpfs", probe->mountpoint, "tmpfs", 0, NULL) != 0 ||
+        syscall(SYS_umount2, probe->mountpoint, 0) != 0)
+        return 26;
+    return 0;
+}
+
 static int check_tmpfs_child_options(void *argument) {
     struct tmpfs_namespace_probe *probe = argument;
     /* fsopen requires authority in the caller's mount namespace. */
@@ -172,7 +214,7 @@ static int check_tmpfs_child_options(void *argument) {
             errno != EINVAL)
             return 8 + (int)i;
     }
-    return 0;
+    return check_local_mount_lifecycle(probe);
 }
 
 static void check_tmpfs_namespace_options(const char *mountpoint) {

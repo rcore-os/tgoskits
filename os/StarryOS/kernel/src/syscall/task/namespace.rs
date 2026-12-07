@@ -98,25 +98,34 @@ impl PreparedUnshare {
         };
         if flags & (CLONE_NEWNS | CLONE_NEWCGROUP) != 0
             && !credentials.as_ref().map_or_else(
-                || thread.cred().has_cap_sys_admin(),
+                || {
+                    thread
+                        .cred()
+                        .has_local_cap(linux_raw_sys::general::CAP_SYS_ADMIN)
+                },
                 |candidate| candidate.has_local_cap(linux_raw_sys::general::CAP_SYS_ADMIN),
             )
         {
             return Err(StarryError::OperationNotPermitted);
         }
 
+        let resource_owner = credentials.as_ref().map_or_else(
+            || thread.cred().user_namespace().clone(),
+            |candidate| candidate.user_namespace().clone(),
+        );
+
         let mut nsproxy = namespace_update
             .map(ProcessNamespaceUpdate::snapshot)
             .map(|snapshot| snapshot.clone_for_unshare());
         if let Some(nsproxy) = &mut nsproxy {
             if flags & CLONE_NEWUTS != 0 {
-                nsproxy.unshare_uts();
+                nsproxy.unshare_uts(resource_owner.clone());
             }
             if flags & CLONE_NEWPID != 0 {
                 nsproxy.prepare_pid_ns_for_children(thread.active_pid_namespace());
             }
             if flags & CLONE_NEWNET != 0 {
-                nsproxy.unshare_net();
+                nsproxy.unshare_net(resource_owner.clone());
             }
             if flags & CLONE_NEWIPC != 0 {
                 nsproxy.unshare_ipc();
@@ -130,7 +139,7 @@ impl PreparedUnshare {
         let fs_context = if want_mount_namespace || flags & CLONE_FS != 0 {
             let mut fs_context = ax_fs_ng::vfs::current_fs_context().lock().clone();
             if want_mount_namespace {
-                fs_context.unshare_mount_namespace()?;
+                crate::namespace::unshare_mount_namespace(&mut fs_context, resource_owner)?;
             }
             Some(FsContextScope::new(fs_context))
         } else {

@@ -10,8 +10,11 @@
 #include "test_framework.h"
 
 #include <fcntl.h>
+#include <sched.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #ifndef AF_NETLINK
@@ -145,12 +148,47 @@ static void test_membership_before_autobind(void) {
     close(sender);
 }
 
+static void test_namespace_owned_events(void) {
+    int inherited = socket(AF_NETLINK, SOCK_RAW, NETLINK_KOBJECT_UEVENT);
+    CHECK(inherited >= 0, "open an event socket in the original network namespace");
+    if (inherited < 0)
+        return;
+    fflush(NULL);
+    pid_t child = fork();
+    CHECK(child >= 0, "fork a private event namespace observer");
+    if (child == 0) {
+        __fail = 0;
+        CHECK_RET(syscall(SYS_unshare, CLONE_NEWUSER | CLONE_NEWNET), 0,
+                  "create user-owned network namespace");
+        if (__fail)
+            _exit(1);
+        const struct sockaddr_nl_inl destination = {
+            .nl_family = AF_NETLINK, .nl_pid = 1,
+        };
+        const char message[] = "namespace event";
+        CHECK_ERR(syscall(SYS_sendto, inherited, message, sizeof(message), 0,
+                          &destination, sizeof(destination)), EPERM,
+                  "local capability cannot send through an inherited original-namespace socket");
+        test_membership_before_autobind();
+        fflush(NULL);
+        _exit(__fail ? 1 : 0);
+    }
+    if (child > 0) {
+        int status = 0;
+        CHECK_RET(waitpid(child, &status, 0), child, "reap private event namespace observer");
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+              "private event exchange succeeds without changing socket namespace ownership");
+    }
+    close(inherited);
+}
+
 int main(void) {
     TEST_START("netlink uevent");
     check_protocol_ports(0);
     check_protocol_ports(16);
     check_protocol_ports(NETLINK_KOBJECT_UEVENT);
     test_membership_before_autobind();
+    test_namespace_owned_events();
 
     int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_KOBJECT_UEVENT);
     CHECK(fd >= 0,

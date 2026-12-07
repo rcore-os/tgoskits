@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -9,6 +10,7 @@
 #include <sys/syscall.h>
 #include <sys/sysinfo.h>
 #include <sys/vfs.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #ifndef SYS_move_mount
@@ -183,6 +185,63 @@ static void attach_and_verify(int mountfd)
     }
 }
 
+static void check_namespace_attributes(int attached_mountfd)
+{
+    fflush(NULL);
+    pid_t child = fork();
+    check(child >= 0, "fork a mount namespace observer");
+    if (child == 0) {
+        check(syscall(SYS_unshare, CLONE_NEWNS) == 0,
+              "clone the mount namespace");
+        if (failures != 0)
+            _exit(1);
+
+        struct mount_attr clear_nodev = {.attr_clr = MOUNT_ATTR_NODEV};
+        errno = 0;
+        check(syscall(SYS_mount_setattr, attached_mountfd, "", AT_EMPTY_PATH,
+                      &clear_nodev, sizeof(clear_nodev)) == -1 && errno == EINVAL,
+              "an attached parent-namespace mount handle is not anonymous authority");
+
+        int local_mountfd = open(MOUNT_PATH, O_PATH | O_CLOEXEC);
+        check(local_mountfd >= 0, "open this namespace's cloned mount root");
+        if (local_mountfd >= 0) {
+            check(syscall(SYS_mount_setattr, local_mountfd, "", AT_EMPTY_PATH,
+                          &clear_nodev, sizeof(clear_nodev)) == 0,
+                  "change attributes on this namespace's cloned mount");
+            struct statfs filesystem;
+            int result = syscall(SYS_fstatfs, local_mountfd, &filesystem);
+            check(result == 0 && !(filesystem.f_flags & ST_NODEV),
+                  "the cloned mount exposes its own changed attributes");
+            close(local_mountfd);
+        }
+
+        int anonymous_mountfd = create_detached_ramfs();
+        if (anonymous_mountfd >= 0) {
+            apply_mount_attributes(anonymous_mountfd);
+            struct statfs filesystem;
+            int result = syscall(SYS_fstatfs, anonymous_mountfd, &filesystem);
+            unsigned long required = ST_NOSUID | ST_NODEV;
+            check(result == 0 &&
+                      ((unsigned long)filesystem.f_flags & required) == required,
+                  "a genuine detached mount retains the requested attributes");
+            close(anonymous_mountfd);
+        }
+        fflush(NULL);
+        _exit(failures ? 1 : 0);
+    }
+    if (child > 0) {
+        int status = 0;
+        check(waitpid(child, &status, 0) == child,
+              "reap the mount namespace observer");
+        check(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+              "namespace membership and anonymous mount attributes are enforced");
+        struct statfs filesystem;
+        int result = statfs(MOUNT_PATH, &filesystem);
+        check(result == 0 && (filesystem.f_flags & ST_NODEV),
+              "child namespace attribute changes leave the parent mount intact");
+    }
+}
+
 int main(void)
 {
     check_syscall_availability_probe();
@@ -228,6 +287,9 @@ int main(void)
             apply_mount_attributes(mountfd);
             if (failures == 0) {
                 attach_and_verify(mountfd);
+            }
+            if (failures == 0) {
+                check_namespace_attributes(mountfd);
             }
             close(mountfd);
         }

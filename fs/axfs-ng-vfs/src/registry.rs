@@ -52,6 +52,12 @@ pub trait FilesystemType: Send + Sync {
         false
     }
 
+    /// Whether creating an instance is confined to its creator's namespace.
+    /// Shared or device-backed factories must retain the default restriction.
+    fn supports_namespace_mounts(&self) -> bool {
+        false
+    }
+
     fn create_context(&self) -> VfsResult<Box<dyn MountConfigContext>>;
 }
 

@@ -377,13 +377,13 @@ impl CloneArgs {
         } else {
             let mut nsproxy = old_proc_data.nsproxy.lock_irqsave().clone_all();
             if flags.contains(CloneFlags::NEWUTS) {
-                nsproxy.unshare_uts();
+                nsproxy.unshare_uts(child_cred.user_namespace().clone());
             }
             if flags.contains(CloneFlags::NEWIPC) {
                 nsproxy.unshare_ipc();
             }
             if flags.contains(CloneFlags::NEWNET) {
-                nsproxy.unshare_net();
+                nsproxy.unshare_net(child_cred.user_namespace().clone());
             }
             if flags.contains(CloneFlags::NEWCGROUP) {
                 nsproxy.unshare_cgroup(child_cgroup.clone());
@@ -496,7 +496,10 @@ impl CloneArgs {
         } else {
             let mut fs_context = ax_fs_ng::vfs::current_fs_context().lock().clone();
             if flags.contains(CloneFlags::NEWNS) {
-                fs_context.unshare_mount_namespace()?;
+                crate::namespace::unshare_mount_namespace(
+                    &mut fs_context,
+                    child_cred.user_namespace().clone(),
+                )?;
             }
             *FS_CONTEXT.scope_mut(&mut scope) = Some(FsContextScope::new(fs_context));
         }

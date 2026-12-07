@@ -818,7 +818,14 @@ pub fn sys_sethostname(
     len: i32,
 ) -> crate::StarryResult<isize> {
     let curr = current;
-    if !curr.as_thread().cred().has_cap_sys_admin() {
+    let update = curr.as_thread().proc_data.namespace_update();
+    let namespaces = update.snapshot();
+    let owner = namespaces.uts_ns.lock_irqsave().user_namespace().clone();
+    if !curr
+        .as_thread()
+        .cred()
+        .has_cap_in(&owner, linux_raw_sys::general::CAP_SYS_ADMIN)
+    {
         return Err(StarryError::OperationNotPermitted);
     }
     if !(0..=64).contains(&len) {
@@ -832,9 +839,7 @@ pub fn sys_sethostname(
     unsafe {
         core::ptr::copy_nonoverlapping(bytes.as_ptr().cast::<c_char>(), nodename.as_mut_ptr(), len);
     }
-    let proc_data = &curr.as_thread().proc_data;
-    let update = proc_data.namespace_update();
-    update.snapshot().uts_ns.lock_irqsave().nodename = nodename;
+    namespaces.uts_ns.lock_irqsave().nodename = nodename;
     Ok(0)
 }
 
@@ -844,7 +849,14 @@ pub fn sys_setdomainname(
     len: i32,
 ) -> crate::StarryResult<isize> {
     let curr = current;
-    if !curr.as_thread().cred().has_cap_sys_admin() {
+    let update = curr.as_thread().proc_data.namespace_update();
+    let namespaces = update.snapshot();
+    let owner = namespaces.uts_ns.lock_irqsave().user_namespace().clone();
+    if !curr
+        .as_thread()
+        .cred()
+        .has_cap_in(&owner, linux_raw_sys::general::CAP_SYS_ADMIN)
+    {
         return Err(StarryError::OperationNotPermitted);
     }
     if !(0..=64).contains(&len) {
@@ -862,9 +874,7 @@ pub fn sys_setdomainname(
             len,
         );
     }
-    let proc_data = &curr.as_thread().proc_data;
-    let update = proc_data.namespace_update();
-    update.snapshot().uts_ns.lock_irqsave().domainname = domainname;
+    namespaces.uts_ns.lock_irqsave().domainname = domainname;
     Ok(0)
 }
 

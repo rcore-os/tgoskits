@@ -47,6 +47,7 @@ use super::{InodeKey, allocate_socket_inode};
 use crate::{
     Errno, StarryError, StarryResult,
     file::{FileLike, IoDst, IoSrc, Socket, net::in_root_net_ns},
+    namespace::UserNamespaceRef,
     sync::Mutex,
     task::{
         current_user_task,
@@ -286,6 +287,7 @@ pub struct NetlinkSocket {
     inode: u64,
     protocol: u32,
     net_namespace: u64,
+    user_namespace: UserNamespaceRef,
     socket_type: u32,
     non_blocking: AtomicBool,
     poll_rx: PollSet,
@@ -319,17 +321,16 @@ static NEXT_AUTOBIND_PORT: AtomicU32 = AtomicU32::new(u32::MAX);
 impl NetlinkSocket {
     pub fn new(protocol: u32, socket_type: u32) -> Arc<Self> {
         let task = current_user_task();
-        let net_namespace = task
-            .as_thread()
-            .proc_data
-            .namespace_snapshot()
-            .net_ns
-            .lock_irqsave()
-            .ns_id;
+        let namespaces = task.as_thread().proc_data.namespace_snapshot();
+        let (net_namespace, user_namespace) = {
+            let namespace = namespaces.net_ns.lock_irqsave();
+            (namespace.ns_id, namespace.user_namespace().clone())
+        };
         Arc::new(Self {
             inode: allocate_socket_inode(),
             protocol,
             net_namespace,
+            user_namespace,
             socket_type,
             non_blocking: AtomicBool::new(false),
             poll_rx: PollSet::new(),
@@ -784,7 +785,10 @@ impl NetlinkSocket {
         if destination.nl_groups == 0 && destination.nl_pid == 0 {
             return self.write(src);
         }
-        if !thread.cred().has_cap(CAP_NET_ADMIN) {
+        if !thread
+            .cred()
+            .has_cap_in(&self.user_namespace, CAP_NET_ADMIN)
+        {
             return Err(StarryError::OperationNotPermitted);
         }
         let size = src.remaining();

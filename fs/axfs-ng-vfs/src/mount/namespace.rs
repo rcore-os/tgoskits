@@ -3,12 +3,12 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use core::sync::atomic::Ordering;
+use core::{any::Any, sync::atomic::Ordering};
 
 use ax_sync::MutexGuard;
 
-use super::{Location, Mountpoint, PinnedLocation};
-use crate::{RawSpinLock, VfsDomain, VfsResult};
+use super::{DetachedMount, Location, MountOptions, Mountpoint, PinnedLocation};
+use crate::{RawSpinLock, TypeMap, VfsDomain, VfsError, VfsResult};
 
 /// Namespace identifier, unique within its VFS domain.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -81,6 +81,7 @@ pub struct MountNamespace {
     id: NamespaceId,
     root_mount: RawSpinLock<Arc<Mountpoint>>,
     observers: RawSpinLock<Vec<Weak<dyn MountEventObserver>>>,
+    extensions: RawSpinLock<TypeMap>,
 }
 
 impl MountNamespace {
@@ -93,6 +94,7 @@ impl MountNamespace {
             id: NamespaceId(id),
             root_mount: RawSpinLock::new(root_mount.clone()),
             observers: RawSpinLock::new(Vec::new()),
+            extensions: RawSpinLock::new(TypeMap::new()),
         });
         let mut namespaces = root_mount.namespaces.lock();
         namespaces.retain(|ns| ns.strong_count() != 0);
@@ -112,6 +114,13 @@ impl MountNamespace {
 
     pub fn id(&self) -> NamespaceId {
         self.id
+    }
+
+    /// Returns OS-owned state for this namespace's lifetime. The initializer
+    /// runs under a spin lock and must not block. Namespace clones start with
+    /// fresh extensions so their creator can install a different authority.
+    pub fn extension<T: Any + Send + Sync>(&self, initialize: impl FnOnce() -> T) -> Arc<T> {
+        self.extensions.lock().get_or_insert_with(initialize)
     }
 
     pub fn root_mount(&self) -> Arc<Mountpoint> {
@@ -168,9 +177,35 @@ impl MountNamespace {
         &self,
         locations: &mut [&mut PinnedLocation],
     ) -> VfsResult<Arc<Self>> {
+        self.clone_locations(locations, false)
+    }
+
+    /// Clones a tree only if it has no shared or slave propagation relations.
+    /// The check and copy share the topology lock, so a concurrent propagation
+    /// change cannot add an external peer between admission and cloning.
+    pub fn clone_private_with_locations(
+        &self,
+        locations: &mut [&mut PinnedLocation],
+    ) -> VfsResult<Arc<Self>> {
+        self.clone_locations(locations, true)
+    }
+
+    fn clone_locations(
+        &self,
+        locations: &mut [&mut PinnedLocation],
+        private_only: bool,
+    ) -> VfsResult<Arc<Self>> {
         let domain_root = self.root_mount();
         let domain = domain_root.domain();
         let _topology = domain.topology.lock();
+        if private_only
+            && self
+                .walk_tree()
+                .iter()
+                .any(|(_, _, mount)| mount.is_shared() || mount.is_slave())
+        {
+            return Err(crate::VfsError::OperationNotSupported);
+        }
         let (root, mounts) = self.root_mount().clone_tree_locked();
         for location in locations {
             if let Some((_, copy)) = mounts
@@ -187,8 +222,42 @@ impl MountNamespace {
         Ok(Self::new(root))
     }
 
-    /// Reports whether a mount is reachable from this namespace's root.
+    /// Takes a topology-consistent membership snapshot. Callers changing the
+    /// tree or mount options must still use an operation that rechecks admission.
     pub fn contains_mountpoint(&self, mountpoint: &Arc<Mountpoint>) -> bool {
+        let root = self.root_mount();
+        if root.check_domain(mountpoint).is_err() {
+            return false;
+        }
+        let _topology = root.domain().topology.lock();
+        self.contains_mountpoint_locked(mountpoint)
+    }
+
+    /// Applies options to a mount reachable in this namespace or to the exact
+    /// anonymous root owned by `detached`. Admission and publication share the
+    /// topology lock, including a concurrent attach through the same handle.
+    /// The closure must only edit the supplied options: it must not perform
+    /// I/O, enter VFS operations, or acquire topology. It may run repeatedly.
+    pub fn update_mount_options(
+        &self,
+        mountpoint: &Arc<Mountpoint>,
+        detached: Option<&DetachedMount>,
+        update: impl Fn(&mut MountOptions),
+    ) -> VfsResult<()> {
+        let root = self.root_mount();
+        root.check_domain(mountpoint)?;
+        let mut topology = TopologyUpdate::new(root.domain());
+        if !self.contains_mountpoint_locked(mountpoint)
+            && !detached.is_some_and(|handle| handle.is_anonymous_root_locked(mountpoint))
+        {
+            return Err(VfsError::InvalidInput);
+        }
+        mountpoint.update_mount_options_locked(update);
+        topology.changed_at(mountpoint);
+        Ok(())
+    }
+
+    fn contains_mountpoint_locked(&self, mountpoint: &Arc<Mountpoint>) -> bool {
         let mut stack = vec![self.root_mount()];
         while let Some(current) = stack.pop() {
             if Arc::ptr_eq(&current, mountpoint) {

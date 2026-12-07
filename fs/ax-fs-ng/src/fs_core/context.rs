@@ -275,14 +275,28 @@ impl FsContext {
     /// Rebind this context to a freshly cloned mount namespace.
     #[cfg(feature = "vfs")]
     pub fn unshare_mount_namespace(&mut self) -> VfsResult<()> {
+        self.clone_mount_namespace(false)
+    }
+
+    /// Clones only a tree without external propagation relationships.
+    #[cfg(feature = "vfs")]
+    pub fn unshare_private_mount_namespace(&mut self) -> VfsResult<()> {
+        self.clone_mount_namespace(true)
+    }
+
+    #[cfg(feature = "vfs")]
+    fn clone_mount_namespace(&mut self, private_only: bool) -> VfsResult<()> {
         let mut root = self.root_dir.clone();
         let mut cwd = self.current_dir.clone();
         let mut boundary = self.permission_root.clone();
-        let namespace = match &mut boundary {
-            Some(boundary) => self
-                .mnt_ns
-                .clone_with_locations(&mut [&mut root, &mut cwd, boundary]),
-            None => self.mnt_ns.clone_with_locations(&mut [&mut root, &mut cwd]),
+        let mut paths: alloc::vec::Vec<&mut PinnedLocation> = alloc::vec![&mut root, &mut cwd];
+        if let Some(boundary) = &mut boundary {
+            paths.push(boundary);
+        }
+        let namespace = if private_only {
+            self.mnt_ns.clone_private_with_locations(&mut paths)
+        } else {
+            self.mnt_ns.clone_with_locations(&mut paths)
         }?;
         self.mnt_ns = namespace;
         self.root_dir = root;

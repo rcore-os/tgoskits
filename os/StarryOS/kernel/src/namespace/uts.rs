@@ -4,6 +4,7 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+use super::{ROOT_USER_NS, UserNamespaceRef};
 use crate::sync::RawSpinLock;
 
 mod build_info {
@@ -34,6 +35,7 @@ pub struct UtNamespace {
     pub id: u64,
     pub nodename: [c_char; 65],
     pub domainname: [c_char; 65],
+    user_namespace: UserNamespaceRef,
 }
 
 impl UtNamespace {
@@ -43,16 +45,23 @@ impl UtNamespace {
             id: NEXT_UTS_NS_ID.fetch_add(1, Ordering::Relaxed),
             nodename: pad_str("starry"),
             domainname: pad_str("https://github.com/Starry-OS/StarryOS"),
+            user_namespace: ROOT_USER_NS.clone(),
         }
     }
 
     /// Clone the namespace (shallow copy of nodename/domainname).
-    pub fn clone_ns(&self) -> Self {
+    pub(crate) fn clone_ns(&self, user_namespace: UserNamespaceRef) -> Self {
         Self {
             id: NEXT_UTS_NS_ID.fetch_add(1, Ordering::Relaxed),
             nodename: self.nodename,
             domainname: self.domainname,
+            user_namespace,
         }
+    }
+
+    /// The immutable user namespace governing hostname and domainname changes.
+    pub(crate) fn user_namespace(&self) -> &UserNamespaceRef {
+        &self.user_namespace
     }
 }
 
