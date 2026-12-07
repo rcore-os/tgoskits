@@ -821,8 +821,22 @@ impl Mountpoint {
     }
 
     pub fn move_to(self: &Arc<Self>, new_location: &Location) -> VfsResult<()> {
+        self.move_to_scoped(new_location, None)
+    }
+
+    fn move_to_scoped(
+        self: &Arc<Self>,
+        new_location: &Location,
+        namespace: Option<&MountNamespace>,
+    ) -> VfsResult<()> {
         self.check_domain(new_location.mountpoint())?;
         let mut topology = TopologyUpdate::new(self.domain());
+        if namespace.is_some_and(|ns| {
+            !ns.contains_mountpoint_locked(self)
+                || !ns.contains_mountpoint_locked(new_location.mountpoint())
+        }) {
+            return Err(VfsError::InvalidInput);
+        }
         if self.is_root() {
             return Err(VfsError::InvalidInput);
         }
@@ -1327,7 +1341,24 @@ impl Location {
         source: &str,
         options: MountOptions,
     ) -> VfsResult<Arc<Mountpoint>> {
-        self.mount_with_device_options(fs, fs.mount_state.anonymous_device, source, options)
+        self.mount_with_device_options(fs, fs.mount_state.anonymous_device, source, options, None)
+    }
+
+    /// Publishes a mount only while the target belongs to this namespace.
+    pub fn mount_with_options_in(
+        &self,
+        namespace: &MountNamespace,
+        fs: &Filesystem,
+        source: &str,
+        options: MountOptions,
+    ) -> VfsResult<Arc<Mountpoint>> {
+        self.mount_with_device_options(
+            fs,
+            fs.mount_state.anonymous_device,
+            source,
+            options,
+            Some(namespace),
+        )
     }
 
     /// Mounts a filesystem, proposing its device number on first publication.
@@ -1340,7 +1371,7 @@ impl Location {
     ) -> VfsResult<Arc<Mountpoint>> {
         let mut options = MountOptions::default();
         options.flags.set(MountFlags::READ_ONLY, fs.is_readonly());
-        self.mount_with_device_options(fs, device, source, options)
+        self.mount_with_device_options(fs, device, source, options, None)
     }
 
     fn mount_with_device_options(
@@ -1349,6 +1380,7 @@ impl Location {
         device: u64,
         source: &str,
         options: MountOptions,
+        namespace: Option<&MountNamespace>,
     ) -> VfsResult<Arc<Mountpoint>> {
         if !Arc::ptr_eq(self.mountpoint.domain(), &fs.mount_state.domain) {
             return Err(VfsError::CrossesDevices);
@@ -1358,6 +1390,9 @@ impl Location {
         let result = Mountpoint::new_with_device_source(fs, Some(self.clone()), device, source);
         result.set_mount_options(options);
         let mut topology = TopologyUpdate::new(self.mountpoint.domain());
+        if namespace.is_some_and(|ns| !ns.contains_mountpoint_locked(self.mountpoint())) {
+            return Err(VfsError::InvalidInput);
+        }
         self.check_is_dir()?;
         let destinations = Mountpoint::plan_child_propagation(self, &result)?;
         {
@@ -1406,8 +1441,33 @@ impl Location {
     }
 
     pub fn bind_mount(&self, source: &Self, recursive: bool) -> VfsResult<Arc<Mountpoint>> {
+        self.bind_mount_scoped(source, recursive, None)
+    }
+
+    /// Binds only while both paths belong to the supplied namespace.
+    pub fn bind_mount_in(
+        &self,
+        namespace: &MountNamespace,
+        source: &Self,
+        recursive: bool,
+    ) -> VfsResult<Arc<Mountpoint>> {
+        self.bind_mount_scoped(source, recursive, Some(namespace))
+    }
+
+    fn bind_mount_scoped(
+        &self,
+        source: &Self,
+        recursive: bool,
+        namespace: Option<&MountNamespace>,
+    ) -> VfsResult<Arc<Mountpoint>> {
         self.mountpoint.check_domain(source.mountpoint())?;
         let mut topology = TopologyUpdate::new(self.mountpoint.domain());
+        if namespace.is_some_and(|ns| {
+            !ns.contains_mountpoint_locked(self.mountpoint())
+                || !ns.contains_mountpoint_locked(source.mountpoint())
+        }) {
+            return Err(VfsError::InvalidInput);
+        }
         if source.mountpoint().is_unbindable() {
             return Err(VfsError::InvalidInput);
         }
@@ -1449,10 +1509,23 @@ impl Location {
     }
 
     pub fn move_mount(&self, target: &Self) -> VfsResult<()> {
+        self.move_mount_scoped(target, None)
+    }
+
+    /// Moves only while source and target belong to the supplied namespace.
+    pub fn move_mount_in(&self, namespace: &MountNamespace, target: &Self) -> VfsResult<()> {
+        self.move_mount_scoped(target, Some(namespace))
+    }
+
+    fn move_mount_scoped(
+        &self,
+        target: &Self,
+        namespace: Option<&MountNamespace>,
+    ) -> VfsResult<()> {
         if !self.is_root_of_mount() {
             return Err(VfsError::InvalidInput);
         }
-        self.mountpoint.move_to(target)
+        self.mountpoint.move_to_scoped(target, namespace)
     }
 
     pub fn unmount(&self) -> VfsResult<()> {

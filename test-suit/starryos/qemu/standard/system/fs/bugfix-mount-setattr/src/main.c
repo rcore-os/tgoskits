@@ -35,6 +35,8 @@
 #define FSCONFIG_CMD_CREATE 6
 #define MOVE_MOUNT_F_EMPTY_PATH 0x00000004
 #define AT_EMPTY_PATH 0x1000
+#define MS_BIND 0x1000
+#define MS_MOVE 0x2000
 
 #define MOUNT_ATTR_NOSUID 0x00000002
 #define MOUNT_ATTR_NODEV 0x00000004
@@ -225,6 +227,30 @@ static void check_namespace_attributes(int attached_mountfd)
                       ((unsigned long)filesystem.f_flags & required) == required,
                   "a genuine detached mount retains the requested attributes");
             close(anonymous_mountfd);
+        }
+
+        int local_cwd = open(".", O_PATH | O_CLOEXEC);
+        check(local_cwd >= 0, "retain the current namespace working directory");
+        int changed_cwd = syscall(SYS_fchdir, attached_mountfd);
+        check(changed_cwd == 0, "enter an inherited parent-tree directory");
+        if (changed_cwd == 0) {
+            errno = 0;
+            check(syscall(SYS_mount, "ramfs", ".", "ramfs", 0, NULL) == -1 &&
+                      errno == EINVAL,
+                  "legacy mount rejects a relative target on the parent tree");
+            errno = 0;
+            check(syscall(SYS_mount, MOUNT_PATH, ".", NULL, MS_BIND, NULL) == -1 &&
+                      errno == EINVAL,
+                  "bind mount rejects a relative target on the parent tree");
+            errno = 0;
+            check(syscall(SYS_mount, MOUNT_PATH, ".", NULL, MS_MOVE, NULL) == -1 &&
+                      errno == EINVAL,
+                  "move mount rejects a relative target on the parent tree");
+        }
+        if (local_cwd >= 0) {
+            check(syscall(SYS_fchdir, local_cwd) == 0,
+                  "restore the current namespace working directory");
+            close(local_cwd);
         }
         fflush(NULL);
         _exit(failures ? 1 : 0);

@@ -113,9 +113,10 @@ fn mount_legacy(
     fs: &Filesystem,
     source: &str,
     flags: i32,
+    namespace: &axfs_ng_vfs::MountNamespace,
 ) -> StarryResult<Arc<Mountpoint>> {
     let options = legacy_mount_options(flags, flags & MS_RDONLY != 0 || fs.is_readonly());
-    Ok(target.mount_with_options(fs, source, options)?)
+    Ok(target.mount_with_options_in(namespace, fs, source, options)?)
 }
 
 enum MountPhase {
@@ -669,7 +670,7 @@ pub fn sys_mount(
             ctx.mount_namespace(),
             source.mountpoint(),
         )?;
-        source.move_mount(&target)?;
+        source.move_mount_in(ctx.mount_namespace(), &target)?;
         drop(ctx);
         return Ok(0);
     }
@@ -683,7 +684,7 @@ pub fn sys_mount(
             ctx.mount_namespace(),
             source.mountpoint(),
         )?;
-        target.bind_mount(&source, (flags & MS_REC) != 0)?;
+        target.bind_mount_in(ctx.mount_namespace(), &source, (flags & MS_REC) != 0)?;
         drop(ctx);
         return Ok(0);
     }
@@ -710,7 +711,14 @@ pub fn sys_mount(
         source: (!source.is_empty()).then_some(source.as_str()),
         readonly: flags & MS_RDONLY != 0,
     })?;
-    mount_legacy(&target, &filesystem, mount_source(&source), flags)?;
+    let namespace = fs_context.lock().mount_namespace().clone();
+    mount_legacy(
+        &target,
+        &filesystem,
+        mount_source(&source),
+        flags,
+        &namespace,
+    )?;
     Ok(0)
 }
 
