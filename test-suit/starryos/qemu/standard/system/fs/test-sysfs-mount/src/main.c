@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #define _GNU_SOURCE
 #include <stdio.h>
+#include <dirent.h>
+#include <sched.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <string.h>
@@ -8,6 +10,7 @@
 #include <stdlib.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <sys/vfs.h>
 #include <unistd.h>
 
@@ -111,8 +114,160 @@ out:
     return result;
 }
 
+
+static int write_namespace_map(const char *path, const char *value) {
+    int fd = open(path, O_WRONLY);
+    if (fd < 0)
+        return 1;
+    size_t size = strlen(value);
+    int result = write(fd, value, size) != (ssize_t)size;
+    if (close(fd) < 0)
+        result = 1;
+    return result;
+}
+
+static int map_sysfs_namespace_ids(uid_t uid, gid_t gid) {
+    char map[64];
+    if (write_namespace_map("/proc/self/setgroups", "deny\n"))
+        return 1;
+    snprintf(map, sizeof(map), "0 %lu 1\n", (unsigned long)uid);
+    if (write_namespace_map("/proc/self/uid_map", map))
+        return 1;
+    snprintf(map, sizeof(map), "0 %lu 1\n", (unsigned long)gid);
+    return write_namespace_map("/proc/self/gid_map", map);
+}
+
+static int check_loopback_view(const char *alias) {
+    char path[160];
+    snprintf(path, sizeof(path), "%s/class/net", alias);
+    DIR *directory = opendir(path);
+    if (!directory)
+        return 1;
+    int loopback = 0, other = 0;
+    struct dirent *entry;
+    errno = 0;
+    while ((entry = readdir(directory)) != NULL) {
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0)
+            continue;
+        if (strcmp(entry->d_name, "lo") == 0)
+            ++loopback;
+        else
+            ++other;
+    }
+    int error = errno;
+    closedir(directory);
+    return error != 0 || loopback != 1 || other != 0;
+}
+
+static int sysfs_namespace_child(int original_net, const char *other_interface,
+                                 const char *alias, dev_t original_device,
+                                 uid_t uid, gid_t gid) {
+    const char *stage = "create a network-owned mount namespace";
+    if (syscall(SYS_unshare, CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWNS) < 0 ||
+        map_sysfs_namespace_ids(uid, gid))
+        goto fail;
+    struct stat st;
+    stage = "retain the original sysfs view through an open directory";
+    if (fstatat(original_net, other_interface, &st, 0) < 0)
+        goto fail;
+    stage = "mount sysfs with its captured network view";
+    if (syscall(SYS_mount, "sysfs", alias, "sysfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) < 0 ||
+        stat(alias, &st) < 0 || st.st_dev == original_device ||
+        check_loopback_view(alias))
+        goto fail;
+    stage = "keep the initial view after creating a child instance";
+    if (fstatat(original_net, other_interface, &st, 0) < 0 ||
+        syscall(SYS_umount2, alias, 0) < 0)
+        goto fail;
+    close(original_net);
+    stage = "retain hidden sysfs coverage in a less privileged namespace";
+    if (syscall(SYS_mount, "tmpfs", "/sys/class", "tmpfs", 0, NULL) < 0)
+        goto fail;
+    fflush(NULL);
+    pid_t observer = fork();
+    if (observer < 0)
+        goto fail;
+    if (observer == 0) {
+        if (syscall(SYS_unshare, CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWNS) < 0 ||
+            map_sysfs_namespace_ids(0, 0)) {
+            perror("create covered sysfs observer");
+            _exit(2);
+        }
+        errno = 0;
+        long result = syscall(SYS_mount, "sysfs", alias, "sysfs", 0, NULL);
+        if (result != -1 || errno != EPERM) {
+            fprintf(stderr, "FAIL: covered sysfs root admitted: result=%ld errno=%d\n",
+                    result, errno);
+            _exit(3);
+        }
+        _exit(0);
+    }
+    int status;
+    if (waitpid(observer, &status, 0) != observer || !WIFEXITED(status) ||
+        WEXITSTATUS(status) != 0)
+        goto fail;
+    return 0;
+fail:
+    fprintf(stderr, "FAIL: sysfs namespace %s: errno=%d (%s)\n", stage,
+            errno, strerror(errno));
+    return 1;
+}
+
+static int check_namespace_view_lifetime(void) {
+    char alias[] = "/tmp/sysfs-namespace-XXXXXX";
+    char other_interface[256] = {0};
+    struct stat original, after;
+    int original_net = -1, result = 1;
+    const char *stage = "record the initial interface view";
+    DIR *interfaces = opendir("/sys/class/net");
+    if (!interfaces)
+        goto out;
+    struct dirent *entry;
+    while ((entry = readdir(interfaces)) != NULL) {
+        if (strcmp(entry->d_name, ".") != 0 && strcmp(entry->d_name, "..") != 0 &&
+            strcmp(entry->d_name, "lo") != 0) {
+            snprintf(other_interface, sizeof(other_interface), "%s", entry->d_name);
+            break;
+        }
+    }
+    closedir(interfaces);
+    if (other_interface[0] == '\0' || stat("/sys", &original) < 0 ||
+        (original_net = open("/sys/class/net", O_RDONLY | O_DIRECTORY)) < 0 ||
+        !mkdtemp(alias))
+        goto out;
+    uid_t uid = getuid();
+    gid_t gid = getgid();
+    fflush(NULL);
+    pid_t child = fork();
+    if (child < 0)
+        goto out;
+    if (child == 0)
+        _exit(sysfs_namespace_child(original_net, other_interface, alias,
+                                     original.st_dev, uid, gid));
+    int status;
+    stage = "complete the captured sysfs observer";
+    if (waitpid(child, &status, 0) != child || !WIFEXITED(status) ||
+        WEXITSTATUS(status) != 0)
+        goto out;
+    stage = "preserve the initial sysfs instance and interface view";
+    if (stat("/sys", &after) < 0 || original.st_dev != after.st_dev ||
+        fstatat(original_net, other_interface, &after, 0) < 0)
+        goto out;
+    result = 0;
+out:
+    if (original_net >= 0) close(original_net);
+    rmdir(alias);
+    if (result)
+        fprintf(stderr, "FAIL: captured sysfs %s: errno=%d (%s)\n", stage,
+                errno, strerror(errno));
+    else
+        puts("PASS: sysfs captures its network view and preserves covered roots");
+    return result;
+}
+
 int main(void) {
-    if (check_device_tree() != 0 || check_shared_mount_lifetime() != 0)
+    if (check_device_tree() != 0 || check_shared_mount_lifetime() != 0 ||
+        check_namespace_view_lifetime() != 0)
         return 1;
     puts("SYSFS_MOUNT_PASSED");
     return 0;
