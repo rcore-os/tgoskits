@@ -238,6 +238,7 @@ impl DetachedMount {
     }
 
     fn from_root(root: Arc<Mountpoint>) -> Self {
+        root.mark_anonymous_root();
         Self {
             root,
             attached: AtomicBool::new(false),

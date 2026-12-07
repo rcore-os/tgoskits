@@ -29,6 +29,7 @@ impl WeakLocation {
 pub(super) struct MountAttachment {
     parent: Option<WeakLocation>,
     lease: Weak<MountTreeLease>,
+    anonymous_root: bool,
 }
 
 impl MountAttachment {
@@ -36,6 +37,7 @@ impl MountAttachment {
         Self {
             parent: parent.map(WeakLocation::new),
             lease: Weak::new(),
+            anonymous_root: false,
         }
     }
 }
@@ -57,6 +59,24 @@ impl core::fmt::Debug for MountTreeLease {
 }
 
 impl Mountpoint {
+    /// Marks a fresh unpublished handle tree, independently of whether its
+    /// descriptor has ever been attached. Descendants derive this from the root.
+    pub(super) fn mark_anonymous_root(&self) {
+        let mut attachment = self.attachment.lock();
+        debug_assert!(attachment.parent.is_none());
+        attachment.anonymous_root = true;
+    }
+
+    pub(super) fn is_anonymous_tree_locked(&self, topology: &mut TopologyUpdate<'_>) -> bool {
+        let mut anonymous = self.attachment.lock().anonymous_root;
+        let mut parent = self.location_locked(topology);
+        while let Some(location) = parent {
+            anonymous = location.mountpoint().attachment.lock().anonymous_root;
+            parent = location.mountpoint().location_locked(topology);
+        }
+        anonymous
+    }
+
     pub(super) fn tree_lease(self: &Arc<Self>) -> Arc<MountTreeLease> {
         // Readers take attachment locks from child to parent. Writers prepare
         // the new parent's lease first and update this child under topology.
@@ -87,6 +107,9 @@ impl Mountpoint {
     ) {
         let parent = location.map(|location| location._tree_lease.clone());
         let mut attachment = self.attachment.lock();
+        if location.is_some() {
+            attachment.anonymous_root = false;
+        }
         if let Some(previous) =
             core::mem::replace(&mut attachment.parent, location.map(WeakLocation::new))
         {

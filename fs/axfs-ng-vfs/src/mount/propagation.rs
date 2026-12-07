@@ -12,6 +12,52 @@ pub enum MountPropagation {
 }
 
 impl Mountpoint {
+    /// Maps the covered dentry into a receiver's view of the same filesystem.
+    /// A partial bind receives only descendants of its root, including equality
+    /// for file roots. Independent generic peers retain relative path mapping.
+    fn propagation_entry(
+        source: &Location,
+        receiver: &Self,
+        relative_path: &[String],
+    ) -> VfsResult<Option<DirEntry>> {
+        let components;
+        let path = if Arc::ptr_eq(
+            &source.mountpoint().filesystem_state,
+            &receiver.filesystem_state,
+        ) {
+            let receiver_key = receiver.root.key();
+            let mut ancestor = source.entry.clone();
+            let mut suffix = Vec::new();
+            loop {
+                if ancestor.ptr_eq(&receiver.root) {
+                    return Ok(Some(source.entry.clone()));
+                }
+                // Root wrappers may reconstruct the same reference. The VFS
+                // reference key identifies its parent and name; inode identity
+                // additionally distinguishes an unlinked and recreated entry.
+                // Inode equality alone would wrongly merge hard-link names.
+                if ancestor.key() == receiver_key && ancestor.inode() == receiver.root.inode() {
+                    break;
+                }
+                let Some(parent) = ancestor.parent() else {
+                    return Ok(None);
+                };
+                suffix.push(ancestor.name().to_owned());
+                ancestor = parent;
+            }
+            suffix.reverse();
+            components = suffix;
+            components.as_slice()
+        } else {
+            relative_path
+        };
+        let mut entry = receiver.root.clone();
+        for component in path {
+            entry = entry.as_dir()?.lookup(component)?;
+        }
+        Ok(Some(entry))
+    }
+
     pub(super) fn change_propagation_locked(
         self: &Arc<Self>,
         change: MountPropagation,
@@ -363,6 +409,11 @@ impl Mountpoint {
             return Ok(Vec::new());
         }
         let path_components = Self::relative_path_from_mount_root(source_location, topology)?;
+        let source_tree: HashSet<_> = child
+            .walk_tree()
+            .into_iter()
+            .map(|(_, _, mount)| mount.mount_id())
+            .collect();
 
         // Walk the entire downstream propagation graph so the child reaches
         // slaves-of-peers and slaves-of-slaves too. Linux requires transitive
@@ -380,10 +431,18 @@ impl Mountpoint {
             }
 
             frontier.extend(target_parent.propagation_targets(topology));
-            let mut entry = target_parent.root.clone();
-            for component in &path_components {
-                entry = entry.as_dir()?.lookup(component)?;
+            // New source nodes and anonymous handle trees are not receiving
+            // namespaces. They may already share their original peer group.
+            if source_tree.contains(&target_parent.mount_id())
+                || target_parent.is_anonymous_tree_locked(topology)
+            {
+                continue;
             }
+            let Some(entry) =
+                Self::propagation_entry(source_location, &target_parent, &path_components)?
+            else {
+                continue;
+            };
             if entry.is_dir() != child.root.is_dir() {
                 return Err(VfsError::NotADirectory);
             }
