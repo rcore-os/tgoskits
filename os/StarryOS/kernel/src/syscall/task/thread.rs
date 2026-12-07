@@ -1,16 +1,14 @@
-use crate::{
-    StarryResult,
-    task::{PidView, UserTaskRef},
-};
+use crate::task::{PidView, UserTaskRef};
 
+// Keep the PID as a scalar return value so the kret example can observe it.
 #[inline(never)]
-pub fn sys_getpid(current: &UserTaskRef) -> StarryResult<isize> {
-    Ok(current
+pub fn sys_getpid(current: &UserTaskRef) -> isize {
+    current
         .as_thread()
         .proc_data
         .identity()
         .active_number()
-        .get() as isize)
+        .get() as isize
 }
 
 pub fn sys_getppid(current: &crate::task::UserTaskRef) -> crate::StarryResult<isize> {
