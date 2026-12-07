@@ -31,9 +31,9 @@
 | 场景 | 工作量 | 正式入口 |
 | --- | --- | --- |
 | [Orange Pi 5 Plus ivshmem 传输基准](../../../../benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/README.md) | Linux 发起、Zephyr 回显，四档各 100 次整块往返并全量核验 | `cargo xtask axvisor test board --board orangepi-5-plus-ivshmem-benchmark` |
-| [task-switch](task-switch/README.md) | 30 轮，每轮 1,000 万次任务切换 | `cargo xtask ktest board -p axvm --test task_switch` |
+| [task-switch](task-switch/README.md) | Zephyr 两个线程交替执行，10 组各 1 亿次切换 | 进入 Zephyr Shell 执行 `run_task_switch` |
 
-`task-switch` 依赖 ktest 安装宿主 vCPU 的 FIFO 策略；运行时使用该应用 README 的完整命令。
+`task-switch` 通过 `ktest board` 启动专用板测程序，由测试程序设置宿主 vCPU 的 FIFO 策略，并提供人工 Shell 和自动执行入口。
 
 ## 配置布局
 
@@ -75,7 +75,7 @@ cargo xtask axvisor app board -g normal -t board-ballpick-robot --list \
 
 各应用的 `vm_configs` 决定打包的客户机描述；`/guest` 绝对路径由板卡 AxVisor 宿主读取。Linux 和 StarryOS 常用的独立磁盘分别是 `rootfs-aarch64-orangepi-jammy-0.img` 和 `-1.img`。部署时先备份原文件，再配套替换内核、DTB 和 rootfs，执行 `sync` 后释放原生 Linux 会话。
 
-`linux-guest-checks` 使用 `/guest/linux/orangepi-5-plus`、板卡原生 Ubuntu 根分区和 `/guest/axvisor/npu/` 下的推理包。ArceOS 功能用例使用板端预置的 `/guest/arceos/arceos-vm-shell.bin`。ArceOS 网络与 task-switch 客户机由本仓库构建。openEuler Embedded 使用官方内核和独立根盘，详见[镜像准备](kernel-types/README.md#openeuler-embedded-镜像)。其他发布资源和工具由 tgosimages 提供。
+`linux-guest-checks` 使用 `/guest/linux/orangepi-5-plus`、板卡原生 Ubuntu 根分区和 `/guest/axvisor/npu/` 下的推理包。ArceOS 功能用例使用板端预置的 `/guest/arceos/arceos-vm-shell.bin`。ArceOS 网络客户机由本仓库构建。Zephyr 任务切换使用板端预置的 `/guest/zephyr/task-switch/`。openEuler Embedded 使用官方内核和独立根盘，详见[镜像准备](kernel-types/README.md#openeuler-embedded-镜像)。其他发布资源和工具由 tgosimages 提供。
 
 ## 结果与会话
 
