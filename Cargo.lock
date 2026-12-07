@@ -1915,6 +1915,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ballpick-zephyr-task-switch"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ax-driver",
+ "ax-runtime",
+ "ax-std",
+ "ax-sync",
+ "axtest",
+ "axvisor",
+ "axvm",
+ "axvmconfig",
+]
+
+[[package]]
 name = "bare-metal"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
