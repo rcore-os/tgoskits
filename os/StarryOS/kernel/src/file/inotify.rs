@@ -11,12 +11,14 @@ use core::{
 };
 
 use ax_lazyinit::LazyLock;
+use axfs_ng_vfs::{Location, VfsError};
 use axpoll::{IoEvents, Pollable};
 use axpoll_set::PollSet;
 use linux_raw_sys::{
     general::{
-        IN_ALL_EVENTS, IN_CLOSE_WRITE, IN_CREATE, IN_DELETE, IN_DELETE_SELF, IN_IGNORED, IN_ISDIR,
-        IN_MODIFY,
+        IN_ALL_EVENTS, IN_CLOSE_WRITE, IN_CREATE, IN_DELETE, IN_DELETE_SELF, IN_DONT_FOLLOW,
+        IN_EXCL_UNLINK, IN_IGNORED, IN_ISDIR, IN_MASK_ADD, IN_MASK_CREATE, IN_MODIFY, IN_ONESHOT,
+        IN_ONLYDIR, IN_Q_OVERFLOW, IN_UNMOUNT,
     },
     ioctl::FIONREAD,
 };
@@ -35,10 +37,25 @@ use crate::{
 const INOTIFY_EVENT_SIZE: usize = 16;
 const MAX_QUEUED_EVENTS: usize = 1024;
 
+/// All valid `IN_*` bits accepted by Linux `inotify_add_watch`.
+pub(crate) const ALL_INOTIFY_BITS: u32 = IN_ALL_EVENTS
+    | IN_UNMOUNT
+    | IN_Q_OVERFLOW
+    | IN_IGNORED
+    | IN_ONLYDIR
+    | IN_DONT_FOLLOW
+    | IN_EXCL_UNLINK
+    | IN_MASK_ADD
+    | IN_MASK_CREATE
+    | IN_ISDIR
+    | IN_ONESHOT;
+
 #[derive(Clone)]
 struct Watch {
     path: String,
     mask: u32,
+    oneshot: bool,
+    excl_unlink: bool,
 }
 
 #[derive(Default)]
@@ -72,9 +89,18 @@ impl Inotify {
     }
 
     pub fn add_watch(&self, path: String, mask: u32) -> StarryResult<i32> {
-        if mask == 0 {
+        if mask == 0 || (mask & !ALL_INOTIFY_BITS) != 0 {
             return Err(StarryError::InvalidInput);
         }
+        if (mask & IN_MASK_ADD != 0) && (mask & IN_MASK_CREATE != 0) {
+            return Err(StarryError::InvalidInput);
+        }
+
+        let event_mask = mask & IN_ALL_EVENTS;
+        let oneshot = mask & IN_ONESHOT != 0;
+        let excl_unlink = mask & IN_EXCL_UNLINK != 0;
+        let replace = mask & IN_MASK_ADD == 0;
+        let create_only = mask & IN_MASK_CREATE != 0;
 
         let mut state = self.state.lock();
         if let Some((wd, watch)) = state
@@ -82,13 +108,32 @@ impl Inotify {
             .iter_mut()
             .find(|(_, watch)| watch.path == path)
         {
-            watch.mask = mask;
+            if create_only {
+                return Err(StarryError::AlreadyExists);
+            }
+            if replace {
+                watch.mask = event_mask;
+                watch.oneshot = oneshot;
+                watch.excl_unlink = excl_unlink;
+            } else {
+                watch.mask |= event_mask;
+                watch.oneshot |= oneshot;
+                watch.excl_unlink |= excl_unlink;
+            }
             return Ok(*wd);
         }
 
         let wd = state.next_wd;
         state.next_wd = state.next_wd.checked_add(1).ok_or(StarryError::NoMemory)?;
-        state.watches.insert(wd, Watch { path, mask });
+        state.watches.insert(
+            wd,
+            Watch {
+                path,
+                mask: event_mask,
+                oneshot,
+                excl_unlink,
+            },
+        );
         Ok(wd)
     }
 
@@ -104,35 +149,43 @@ impl Inotify {
         Ok(())
     }
 
-    fn notify_path(&self, path: &str, exact_mask: u32, parent_mask: u32) {
+    fn notify_path(&self, path: &str, exact_mask: u32, parent_mask: u32, unlinked: bool) {
         let mut state = self.state.lock();
         let parent = parent_and_name(path);
         let events = state
             .watches
             .iter()
-            .filter_map(|(wd, watch)| match parent {
-                _ if exact_mask != 0
-                    && watch.path == path
-                    && watch.mask & (exact_mask & IN_ALL_EVENTS) != 0 =>
-                {
-                    Some((*wd, exact_mask, None))
+            .filter_map(|(wd, watch)| {
+                if unlinked && watch.excl_unlink {
+                    return None;
                 }
-                Some((parent, name))
-                    if parent_mask != 0
-                        && watch.path == parent
-                        && watch.mask & (parent_mask & IN_ALL_EVENTS) != 0 =>
-                {
-                    Some((*wd, parent_mask, Some(String::from(name))))
+                match parent {
+                    _ if exact_mask != 0
+                        && watch.path == path
+                        && watch.mask & (exact_mask & IN_ALL_EVENTS) != 0 =>
+                    {
+                        Some((*wd, exact_mask, None, watch.oneshot))
+                    }
+                    Some((parent, name))
+                        if parent_mask != 0
+                            && watch.path == parent
+                            && watch.mask & (parent_mask & IN_ALL_EVENTS) != 0 =>
+                    {
+                        Some((*wd, parent_mask, Some(String::from(name)), watch.oneshot))
+                    }
+                    _ => None,
                 }
-                _ => None,
             })
             .collect::<Vec<_>>();
 
         if events.is_empty() {
             return;
         }
-        for (wd, mask, name) in events {
+        for (wd, mask, name, oneshot) in events {
             Self::push_event(&mut state.queue, wd, mask, name.as_deref());
+            if oneshot && state.watches.remove(&wd).is_some() {
+                Self::push_event(&mut state.queue, wd, IN_IGNORED, None);
+            }
         }
         drop(state);
         // Inotify events are queued before waking readers.
@@ -148,10 +201,15 @@ impl Inotify {
             .iter()
             .filter_map(|(wd, watch)| match parent {
                 _ if watch.path == path && watch.mask & IN_DELETE_SELF != 0 => {
-                    Some((*wd, IN_DELETE_SELF | dir_mask, None))
+                    Some((*wd, IN_DELETE_SELF | dir_mask, None, watch.oneshot))
                 }
                 Some((parent, name)) if watch.path == parent && watch.mask & IN_DELETE != 0 => {
-                    Some((*wd, IN_DELETE | dir_mask, Some(String::from(name))))
+                    Some((
+                        *wd,
+                        IN_DELETE | dir_mask,
+                        Some(String::from(name)),
+                        watch.oneshot,
+                    ))
                 }
                 _ => None,
             })
@@ -160,8 +218,11 @@ impl Inotify {
         if events.is_empty() {
             return;
         }
-        for (wd, mask, name) in events {
+        for (wd, mask, name, oneshot) in events {
             Self::push_event(&mut state.queue, wd, mask, name.as_deref());
+            if oneshot && state.watches.remove(&wd).is_some() {
+                Self::push_event(&mut state.queue, wd, IN_IGNORED, None);
+            }
         }
         state.watches.retain(|_, watch| watch.path != path);
         drop(state);
@@ -346,22 +407,45 @@ fn notify_instances(path: &str, notify: impl Fn(&Inotify, &str)) {
     }
 }
 
-pub fn notify_modify_path(path: &str) {
-    notify_instances(path, |inotify, path| {
-        inotify.notify_path(path, IN_MODIFY, IN_MODIFY);
+fn is_location_unlinked(loc: &Location) -> bool {
+    if loc.is_root() || loc.is_root_of_mount() {
+        return false;
+    }
+    let Some(parent) = loc.parent() else {
+        return false;
+    };
+    let name = loc.name();
+    match parent.lookup_no_follow(name.as_ref()) {
+        Ok(current) => !current.ptr_eq(loc),
+        Err(VfsError::NotFound) => true,
+        Err(_) => false,
+    }
+}
+
+pub fn notify_modify_location(loc: &Location) {
+    let Ok(path) = loc.absolute_path() else {
+        return;
+    };
+    let unlinked = is_location_unlinked(loc);
+    notify_instances(path.as_str(), |inotify, path| {
+        inotify.notify_path(path, IN_MODIFY, IN_MODIFY, unlinked);
     });
 }
 
-pub fn notify_close_write_path(path: &str) {
-    notify_instances(path, |inotify, path| {
-        inotify.notify_path(path, IN_CLOSE_WRITE, IN_CLOSE_WRITE);
+pub fn notify_close_write_location(loc: &Location) {
+    let Ok(path) = loc.absolute_path() else {
+        return;
+    };
+    let unlinked = is_location_unlinked(loc);
+    notify_instances(path.as_str(), |inotify, path| {
+        inotify.notify_path(path, IN_CLOSE_WRITE, IN_CLOSE_WRITE, unlinked);
     });
 }
 
 pub fn notify_create_path(path: &str, is_dir: bool) {
     let mask = IN_CREATE | if is_dir { IN_ISDIR } else { 0 };
     notify_instances(path, |inotify, path| {
-        inotify.notify_path(path, 0, mask);
+        inotify.notify_path(path, 0, mask, false);
     });
 }
 
