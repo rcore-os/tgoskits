@@ -370,9 +370,29 @@ impl ThreadSignalManager {
                 fpstate,
             )
         };
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch = "aarch64")]
+        let (aligned_sp, fpstate_address, fpstate) = {
+            // arm64 has no red zone: park the 16-byte-aligned fpsimd payload
+            // directly below the outgoing stack pointer, then the rt_sigframe
+            // below it so handler pushes never touch the payload.
+            let Some(fpstate_address) = sp
+                .checked_sub(fpstate.frame_size())
+                .map(|sp| sp & !(16 - 1))
+            else {
+                return SignalOSAction::CoreDump;
+            };
+            let Some(frame_address) = fpstate_address.checked_sub(layout.size()) else {
+                return SignalOSAction::CoreDump;
+            };
+            (
+                frame_address & !(layout.align() - 1),
+                fpstate_address,
+                fpstate,
+            )
+        };
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let _ = fpstate;
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let aligned_sp = {
             let Some(frame_address) = sp.checked_sub(layout.size()) else {
                 return SignalOSAction::CoreDump;
@@ -380,11 +400,11 @@ impl ThreadSignalManager {
             frame_address & !(layout.align() - 1)
         };
 
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         let mut ucontext = UContext::new(uctx, prepared.restore_blocked);
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let ucontext = UContext::new(uctx, prepared.restore_blocked);
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
             ucontext.set_fpstate(fpstate_address, fpstate.has_xstate());
             if fpstate.write(vm, fpstate_address).is_err() {
@@ -549,7 +569,7 @@ impl ThreadSignalManager {
         // copy the saved frame back from uspace
         let frame: SignalFrame = unsafe { frame_ptr.vm_read_uninit(vm)?.assume_init() };
 
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         let restored_fpstate = crate::arch::SignalFpState::restore(vm, frame.ucontext.fpstate())?;
 
         *uctx = frame.uctx;
@@ -560,9 +580,9 @@ impl ThreadSignalManager {
             self.leave_stack();
         }
         self.possibly_has_signal.store(true, Ordering::Release);
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         return Ok(restored_fpstate);
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         Ok(())
     }
 

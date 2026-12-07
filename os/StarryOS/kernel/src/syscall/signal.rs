@@ -409,7 +409,19 @@ pub fn sys_rt_sigreturn(
             None => ax_runtime::thread::reset_current_user_fp_state()?,
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        let restored = current.as_thread().signal().restore(&mut user_memory, uctx);
+        if restored.is_err() {
+            // Mirror x86_64: an invalid sigreturn frame resets the task FP state.
+            ax_cpu::registers::FpState::default().restore();
+        }
+        match restored? {
+            Some(state) => state.restore(),
+            None => ax_cpu::registers::FpState::default().restore(),
+        }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     current
         .as_thread()
         .signal()

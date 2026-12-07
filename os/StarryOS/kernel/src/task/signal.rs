@@ -404,7 +404,16 @@ pub(crate) fn check_signals_with_outcome(
                 );
                 starry_signal::arch::SignalFpState::new(state)
             }
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(target_arch = "aarch64")]
+            {
+                // The kernel is built -neon/softfloat, so the hardware FP/SIMD
+                // registers still hold the interrupted user context here; snapshot
+                // them before the handler runs.
+                let mut state = ax_cpu::registers::FpState::default();
+                state.save();
+                starry_signal::arch::SignalFpState::new(state)
+            }
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
             {
                 starry_signal::arch::SignalFpState
             }
