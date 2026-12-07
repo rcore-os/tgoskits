@@ -96,8 +96,8 @@ impl NsProxy {
     /// Prepare a new PID namespace for the next child of this process.
     ///
     /// Called by `unshare(CLONE_NEWPID)`.  The calling process stays in
-    /// its current PID namespace; the new namespace is consumed by the
-    /// next `fork` / `clone` child, which becomes PID 1 in that namespace.
+    /// its current PID namespace. Future children inherit this persistent
+    /// selection; the first child becomes PID 1 in the new namespace.
     pub fn prepare_pid_ns_for_children(
         &mut self,
         active: PidNamespaceRef,
