@@ -20,18 +20,18 @@ const STATUS_FILTER_LABELS = {
 
 const LEGEND = ['regressed', 'watch', 'improved', 'stable'];
 
-function toggle(list, id) {
-  return list.includes(id) ? list.filter((item) => item !== id) : [...list, id];
-}
-
-/** Case, environment and metric filters for the current source. */
+/**
+ * Case, environment and metric filters for the current source. The case and
+ * environment chips select one value each; pressing the selected chip again
+ * clears it.
+ */
 export default function FilterBar({
   caseOptions,
-  selectedCases,
-  onCases,
+  selectedCase,
+  onCase,
   environmentOptions,
-  selectedEnvs,
-  onEnvs,
+  selectedEnv,
+  onEnv,
   status,
   onStatus,
   query,
@@ -51,13 +51,13 @@ export default function FilterBar({
 
   return (
     <section className={`${styles.container} ${styles.filters}`} aria-label="筛选">
-      <div className={styles.filterRow}>
+      <div className={styles.filterRow} role="group" aria-label="用例">
         <span className={styles.filterLabel}>用例</span>
         <button
           type="button"
           className={styles.filterChip}
-          aria-pressed={selectedCases.length === 0}
-          onClick={() => onCases([])}>
+          aria-pressed={selectedCase === ''}
+          onClick={() => onCase('')}>
           全部
         </button>
         {[...categories].map(([category, options]) => (
@@ -68,8 +68,8 @@ export default function FilterBar({
                 key={option.id}
                 type="button"
                 className={styles.filterChip}
-                aria-pressed={selectedCases.includes(option.id)}
-                onClick={() => onCases(toggle(selectedCases, option.id))}
+                aria-pressed={selectedCase === option.id}
+                onClick={() => onCase(selectedCase === option.id ? '' : option.id)}
                 title={option.present ? undefined : '当前构建没有测量该用例'}>
                 <span className={styles.dot} data-status={option.status} />
                 {option.title}
@@ -79,13 +79,13 @@ export default function FilterBar({
         ))}
       </div>
 
-      <div className={styles.filterRow}>
+      <div className={styles.filterRow} role="group" aria-label="运行环境">
         <span className={styles.filterLabel}>运行环境</span>
         <button
           type="button"
           className={styles.filterChip}
-          aria-pressed={selectedEnvs.length === 0}
-          onClick={() => onEnvs([])}>
+          aria-pressed={selectedEnv === ''}
+          onClick={() => onEnv('')}>
           全部
         </button>
         {environmentOptions.map((environment) => (
@@ -93,8 +93,8 @@ export default function FilterBar({
             key={environment.id}
             type="button"
             className={styles.filterChip}
-            aria-pressed={selectedEnvs.includes(environment.id)}
-            onClick={() => onEnvs(toggle(selectedEnvs, environment.id))}>
+            aria-pressed={selectedEnv === environment.id}
+            onClick={() => onEnv(selectedEnv === environment.id ? '' : environment.id)}>
             {environment.label}
           </button>
         ))}

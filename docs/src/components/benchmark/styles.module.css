@@ -93,25 +93,11 @@
 .eyebrow {
   margin: 0;
   color: var(--site-accent);
-  font-size: 0.8rem;
+  font-size: clamp(2rem, 2.8vw, 2.75rem);
   font-weight: 650;
   letter-spacing: 0.14em;
-  text-transform: uppercase;
-}
-
-.title {
-  margin: 0;
-  font-size: clamp(2rem, 2.8vw, 2.75rem);
   line-height: 1.15;
-  letter-spacing: -0.03em;
-}
-
-.lead {
-  margin: 0;
-  max-width: 68ch;
-  color: var(--bench-muted);
-  font-size: 1rem;
-  line-height: 1.75;
+  text-transform: uppercase;
 }
 
 .heroMeta {
@@ -261,6 +247,139 @@
   display: grid;
   gap: 1rem;
   margin-top: 1.5rem;
+}
+
+/* Cross-source overview */
+.board {
+  display: grid;
+  gap: 1rem;
+  margin-top: 1.5rem;
+}
+
+.boardHead {
+  display: grid;
+  gap: 0.35rem;
+}
+
+.boardTitle {
+  margin: 0;
+  font-size: 1.35rem;
+  letter-spacing: -0.02em;
+}
+
+.boardLead {
+  margin: 0;
+  max-width: 80ch;
+  color: var(--bench-muted);
+  font-size: 0.92rem;
+  line-height: 1.7;
+}
+
+.boardScore {
+  font-size: 1.55rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+
+.boardTable {
+  display: grid;
+  gap: 0.5rem;
+}
+
+.dimensionCard {
+  display: grid;
+  grid-template-columns: minmax(260px, 380px) minmax(0, 1fr);
+  gap: 1.25rem;
+  align-items: center;
+  padding: 1.1rem 1.25rem;
+  border: 1px solid var(--bench-border);
+  border-radius: 16px;
+  background: var(--bench-surface);
+  box-shadow: var(--bench-shadow);
+}
+
+.dimensionGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
+  gap: 0.75rem;
+}
+
+.dimension {
+  display: grid;
+  gap: 0.3rem;
+  min-width: 0;
+  padding: 0.75rem 0.9rem;
+  border: 1px solid var(--bench-border);
+  border-radius: 12px;
+  background: var(--bench-surface);
+}
+
+.dimensionTitle {
+  color: var(--bench-muted);
+  font-size: 0.74rem;
+  font-weight: 650;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.dimensionValue {
+  font-size: 1.25rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+
+.dimensionNote {
+  color: var(--bench-muted);
+  font-size: 0.78rem;
+  line-height: 1.5;
+}
+
+.boardCaseId {
+  margin-left: 0.5rem;
+}
+
+/* The whole source card opens the source. The title carries the click target
+   and covers the card, so the links inside stay clickable on their own. */
+.sourceCard {
+  position: relative;
+  cursor: pointer;
+}
+
+.sourceCard:hover {
+  border-color: var(--site-accent);
+}
+
+.sourceCardLink {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.sourceCardLink::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+}
+
+.sourceCard a {
+  position: relative;
+  z-index: 1;
+}
+
+.sourceCard:has(.sourceCardLink:focus-visible) {
+  outline: 2px solid var(--site-accent);
+  outline-offset: 2px;
+}
+
+.sourceCard .sourceCardLink:focus-visible {
+  outline: none;
 }
 
 .statGrid {
@@ -1150,7 +1269,8 @@
   .select,
   .input,
   .alertItem,
-  .chartCard {
+  .chartCard,
+  .sourceCard {
     transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
   }
 }
@@ -1174,6 +1294,10 @@
 }
 
 @media (max-width: 760px) {
+  .dimensionCard {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
   .chipRow {
     grid-template-columns: minmax(0, 1fr);
     gap: 0.25rem;

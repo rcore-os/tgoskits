@@ -108,9 +108,9 @@ OSs 菜单进入 `/oss`，由 `src/pages/oss.js` 按 ArceOS、AxVisor、Starry �
 
 ## 性能基准页面
 
-导航中的 Benchmarks 进入 `/benchmark`。页面在浏览器里读取 `benchmark/history.json`，该文件由 `scripts/test/ci_perf_pages.py` 在 Pages 构建时维护；`docs/static/benchmark/index.html` 只把旧的目录地址 `/benchmark/` 跳转到 `/benchmark`。
+导航中的 Benchmarks 进入 `/benchmark`。页面默认显示跨来源的性能总览，在控制栏的数据源里选择 AxVisor 或 StarryOS 后查看该来源的逐项数据。页面在浏览器里读取 `benchmark/history.json`，该文件由 `scripts/test/ci_perf_pages.py` 在 Pages 构建时维护；`plugins/benchmark` 在构建后把页面同时发布到 `benchmark/index.html`，所以旧的目录地址 `/benchmark/` 也是同一份页面。
 
-`src/lib/benchmark/` 是不依赖 React 的纯函数数据层：归一化历史数据、用例目录、基线对比、格式化、视图状态和 CSV 导出，测试用 `node --test` 运行。`src/components/benchmark/` 提供控制栏、概览、筛选、指标胶囊、SVG 趋势图和表格；趋势图不引入图表库。`plugins/benchmark` 读取 `.github/ci/checks/benchmarks.toml`，把用例和 check、架构或板卡对应起来；`yarn test` 同时校验用例目录、清单和仓库目录一致。新增性能用例时，在 `src/lib/benchmark/catalog.js` 补一条目录项即可获得标题、分类和源码入口，不补也能显示。
+`src/lib/benchmark/` 是不依赖 React 的纯函数数据层：归一化历史数据、用例目录、基线对比、格式化、视图状态、跨来源总览和 CSV 导出，测试用 `node --test` 运行。`src/components/benchmark/` 提供控制栏、跨来源总览、概览、筛选、指标胶囊、SVG 趋势图和表格；趋势图不引入图表库。`plugins/benchmark` 读取 `.github/ci/checks/benchmarks.toml`，把用例和 check、架构或板卡对应起来；`yarn test` 同时校验用例目录、清单和仓库目录一致。新增性能用例时，在 `src/lib/benchmark/catalog.js` 补一条目录项即可获得标题、分类和源码入口，不补也能显示。
 
 ## 部署
 

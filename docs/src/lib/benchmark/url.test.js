@@ -13,8 +13,8 @@ test('readState returns the defaults for an empty query string', () => {
     status: 'all',
     query: '',
     retired: false,
-    cases: [],
-    envs: [],
+    cases: '',
+    envs: '',
   });
   assert.deepEqual(readState(undefined), readState(''));
 });
@@ -33,15 +33,16 @@ test('readState parses every stored view option', () => {
     status: 'regressed',
     query: 'wakeup',
     retired: true,
-    cases: ['wakeup', 'sysbench'],
-    envs: ['qemu:x86_64'],
+    cases: 'wakeup',
+    envs: 'qemu:x86_64',
   });
 });
 
-test('readState cleans list values', () => {
-  const state = readState('?cases=a,,b,%20c,a&envs=');
-  assert.deepEqual(state.cases, ['a', 'b', 'c']);
-  assert.deepEqual(state.envs, []);
+test('readState keeps the first of a list and trims it', () => {
+  assert.equal(readState('?cases=a,,b,%20c,a&envs=').cases, 'a');
+  assert.equal(readState('?cases=a,,b,%20c,a&envs=').envs, '');
+  assert.equal(readState('?cases=%20wakeup%20').cases, 'wakeup');
+  assert.equal(readState('?cases=,b').cases, '');
 });
 
 test('writeState keeps only what differs from the resolved defaults', () => {
@@ -55,18 +56,18 @@ test('writeState keeps only what differs from the resolved defaults', () => {
     status: 'all',
     query: '',
     retired: false,
-    cases: [],
-    envs: [],
+    cases: '',
+    envs: '',
   };
   // The source stays explicit so a shared link names the system it shows.
   assert.equal(writeState(state, defaults), 'source=axvisor');
   assert.equal(writeState({...state, build: '2026-10-20~39305d0'}, defaults), 'source=axvisor&build=2026-10-20~39305d0');
   assert.equal(
     writeState(
-      {...state, source: 'starry', base: 'prev', window: '30', view: 'table', status: 'watch', query: 'p99', retired: true, cases: ['wakeup'], envs: ['qemu:x86_64', 'board:orangepi-5-plus']},
+      {...state, source: 'starry', base: 'prev', window: '30', view: 'table', status: 'watch', query: 'p99', retired: true, cases: 'wakeup', envs: 'qemu:x86_64'},
       defaults,
     ),
-    'source=starry&base=prev&window=30&view=table&status=watch&q=p99&retired=1&cases=wakeup&envs=qemu:x86_64,board:orangepi-5-plus',
+    'source=starry&base=prev&window=30&view=table&status=watch&q=p99&retired=1&cases=wakeup&envs=qemu:x86_64',
   );
 });
 
@@ -80,11 +81,11 @@ test('writeState escapes values that are not safe in a query string', () => {
     status: 'all',
     query: 'p99 & p95=1',
     retired: false,
-    cases: ['a b', 'c&d'],
-    envs: [],
+    cases: 'a b',
+    envs: '',
   };
   const query = writeState(state, {source: 'starry'});
-  assert.equal(query, 'source=starry&q=p99%20%26%20p95%3D1&cases=a%20b,c%26d');
+  assert.equal(query, 'source=starry&q=p99%20%26%20p95%3D1&cases=a%20b');
   assert.deepEqual(readState(`?${query}`), state);
 });
 
@@ -98,8 +99,8 @@ test('readState and writeState round-trip a view', () => {
     status: 'changed',
     query: 'futex',
     retired: true,
-    cases: ['wakeup', 'sysbench'],
-    envs: ['qemu:aarch64'],
+    cases: 'wakeup',
+    envs: 'qemu:aarch64',
   };
   assert.deepEqual(readState(`?${writeState(state, {})}`), state);
   assert.equal(VIEW_DEFAULTS.base, 'auto');

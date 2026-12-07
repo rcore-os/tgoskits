@@ -8,6 +8,7 @@ import CaseSection from '../../components/benchmark/CaseSection';
 import ControlBar from '../../components/benchmark/ControlBar';
 import FilterBar from '../../components/benchmark/FilterBar';
 import Overview from '../../components/benchmark/Overview';
+import OverviewBoard from '../../components/benchmark/OverviewBoard';
 import {STATUS_LABELS} from '../../components/benchmark/Status';
 import styles from '../../components/benchmark/styles.module.css';
 import useBenchmarkHistory from '../../hooks/useBenchmarkHistory';
@@ -55,6 +56,8 @@ export default function BenchmarkPage() {
 
   const state = useMemo(() => readState(location.search), [location.search]);
   const view = useMemo(() => resolveView(state, sources), [state, sources]);
+  // No source in the query string means the cross-source overview.
+  const overview = state.source === '';
   const sourceId = view?.source.id ?? '';
 
   // Hidden series belong to one source; switching sources starts clean.
@@ -65,8 +68,21 @@ export default function BenchmarkPage() {
   const update = useCallback(
     (patch) => {
       const next = {...readState(location.search), ...patch};
-      const nextSource = sources.find((item) => item.id === next.source) ?? sources[0];
-      if (nextSource && next.source !== nextSource.id) next.source = nextSource.id;
+      const nextSource = next.source
+        ? (sources.find((item) => item.id === next.source) ?? sources[0])
+        : null;
+      if (nextSource) {
+        next.source = nextSource.id;
+      } else {
+        // The overview is cross-source, so it carries no per-source state.
+        next.build = '';
+        next.base = 'auto';
+        next.status = 'all';
+        next.query = '';
+        next.retired = false;
+        next.cases = '';
+        next.envs = '';
+      }
       const latest = nextSource ? nextSource.builds[nextSource.builds.length - 1].id : '';
       router.replace({search: writeState(next, {build: latest})});
     },
@@ -74,7 +90,33 @@ export default function BenchmarkPage() {
   );
 
   const selectSource = useCallback(
-    (id) => update({source: id, build: '', base: 'auto', cases: [], envs: []}),
+    (id) =>
+      update({
+        source: id,
+        build: '',
+        base: 'auto',
+        status: 'all',
+        query: '',
+        retired: false,
+        cases: '',
+        envs: '',
+      }),
+    [update],
+  );
+
+  /** Open one source with a single case selected. */
+  const selectCase = useCallback(
+    (row) =>
+      update({
+        source: row.sourceId,
+        build: '',
+        base: 'auto',
+        status: 'all',
+        query: '',
+        retired: false,
+        cases: row.caseId,
+        envs: '',
+      }),
     [update],
   );
 
@@ -133,8 +175,6 @@ export default function BenchmarkPage() {
 
   const entries = useMemo(() => {
     if (!view) return [];
-    const selectedCases = new Set(state.cases);
-    const selectedEnvs = new Set(state.envs);
     return view.source.cases
       .map((benchmarkCase) => ({
         benchmarkCase,
@@ -147,12 +187,12 @@ export default function BenchmarkPage() {
       }))
       .filter((entry) => {
         if (entry.groups.length === 0) return false;
-        if (selectedCases.size > 0 && !selectedCases.has(entry.benchmarkCase.id)) return false;
-        if (selectedEnvs.size > 0) {
-          const matches = entry.provenance.environments.some((environment) =>
-            selectedEnvs.has(environment.id),
-          );
-          if (!matches) return false;
+        if (state.cases && entry.benchmarkCase.id !== state.cases) return false;
+        if (
+          state.envs &&
+          !entry.provenance.environments.some((environment) => environment.id === state.envs)
+        ) {
+          return false;
         }
         return true;
       });
@@ -226,8 +266,8 @@ export default function BenchmarkPage() {
   }, [view, visibleItems, groupsById]);
 
   const canReset =
-    state.cases.length > 0 ||
-    state.envs.length > 0 ||
+    state.cases !== '' ||
+    state.envs !== '' ||
     state.status !== 'all' ||
     state.query !== '' ||
     state.retired ||
@@ -235,7 +275,7 @@ export default function BenchmarkPage() {
 
   const reset = useCallback(() => {
     setHidden(new Set());
-    update({cases: [], envs: [], status: 'all', query: '', retired: false});
+    update({cases: '', envs: '', status: 'all', query: '', retired: false});
   }, [update]);
 
   const referenceIds = useMemo(
@@ -251,11 +291,7 @@ export default function BenchmarkPage() {
       <main className={styles.page}>
         <header className={styles.hero}>
           <div className={`${styles.container} ${styles.heroInner}`}>
-            <p className={styles.eyebrow}>Nightly Benchmarks</p>
-            <h1 className={styles.title}>TGOSKits 性能基准</h1>
-            <p className={styles.lead}>
-              每日基准工作流在 QEMU 和实体板卡上运行 AxVisor 与 StarryOS 的性能测例，把每次构建的测量结果追加到同一份历史数据中。本页对比任意一次构建和它的基线，标出退化的指标，并保留每次构建的完整趋势。
-            </p>
+            <h1 className={styles.eyebrow}>Nightly Benchmarks</h1>
             {sources.length > 0 && (
               <div className={styles.heroMeta}>
                 {sources.map((source) => (
@@ -312,16 +348,29 @@ export default function BenchmarkPage() {
         )}
 
         {loadStatus === 'ready' && view && (
+          <ControlBar
+            sources={sources}
+            view={view}
+            overview={overview}
+            onSource={selectSource}
+            onChange={update}
+          />
+        )}
+
+        {loadStatus === 'ready' && view && overview && (
+          <OverviewBoard sources={sources} onOpenSource={selectSource} onOpenCase={selectCase} />
+        )}
+
+        {loadStatus === 'ready' && view && !overview && (
           <>
-            <ControlBar sources={sources} view={view} onSource={selectSource} onChange={update} />
             <Overview view={view} summary={summary} regressions={regressions} onJump={jump} />
             <FilterBar
               caseOptions={caseOptions}
-              selectedCases={state.cases}
-              onCases={(cases) => update({cases})}
+              selectedCase={state.cases}
+              onCase={(cases) => update({cases})}
               environmentOptions={environmentOptions}
-              selectedEnvs={state.envs}
-              onEnvs={(envs) => update({envs})}
+              selectedEnv={state.envs}
+              onEnv={(envs) => update({envs})}
               status={view.status}
               onStatus={(status) => update({status})}
               query={view.query}

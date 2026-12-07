@@ -44,6 +44,12 @@ export {
   normalizeHistory,
   sourceTitle,
 } from './history.js';
+export {
+  OVERVIEW_WINDOW,
+  caseTrend,
+  summarizeCategories,
+  summarizeSources,
+} from './overview.js';
 export {VIEW_DEFAULTS, readState, writeState} from './url.js';
 export {
   MAX_CHART_LINES,

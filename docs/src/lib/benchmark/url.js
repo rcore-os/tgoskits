@@ -12,14 +12,15 @@ export const VIEW_DEFAULTS = {
   status: 'all',
   query: '',
   retired: false,
-  cases: [],
-  envs: [],
+  cases: '',
+  envs: '',
 };
 
-function readList(params, key) {
+/** One id, or an empty string. A link that still lists several keeps the first. */
+function readOne(params, key) {
   const raw = params.get(key);
-  if (!raw) return [];
-  return [...new Set(raw.split(',').map((item) => item.trim()).filter(Boolean))];
+  if (!raw) return '';
+  return raw.split(',')[0].trim();
 }
 
 export function readState(search) {
@@ -33,8 +34,8 @@ export function readState(search) {
     status: params.get('status') ?? VIEW_DEFAULTS.status,
     query: params.get('q') ?? '',
     retired: params.get('retired') === '1',
-    cases: readList(params, 'cases'),
-    envs: readList(params, 'envs'),
+    cases: readOne(params, 'cases'),
+    envs: readOne(params, 'envs'),
   };
 }
 
@@ -63,7 +64,7 @@ export function writeState(state, defaults = {}) {
   if (state.status !== fallback.status) put('status', state.status);
   if (state.query) put('q', state.query);
   if (state.retired) put('retired', '1');
-  if (state.cases.length > 0) put('cases', state.cases.join(','));
-  if (state.envs.length > 0) put('envs', state.envs.join(','));
+  if (state.cases) put('cases', state.cases);
+  if (state.envs) put('envs', state.envs);
   return parts.join('&');
 }

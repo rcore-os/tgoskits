@@ -89,7 +89,9 @@ flowchart TD
 
 ### 3.3 展示页面
 
-`https://rcore-os.cn/tgoskits/benchmark` 是 Docusaurus 站点里的一个页面（`docs/src/pages/benchmark/index.js`），在浏览器里读取同目录的 `benchmark/history.json`，所以数据更新不需要改动页面代码。`docs/static/benchmark/index.html` 只负责把旧的目录地址 `/tgoskits/benchmark/` 跳转到 `/benchmark`。
+`https://rcore-os.cn/tgoskits/benchmark` 是 Docusaurus 站点里的一个页面（`docs/src/pages/benchmark/index.js`），在浏览器里读取同目录的 `benchmark/history.json`，所以数据更新不需要改动页面代码。`docs/plugins/benchmark` 在构建后把页面同时发布到 `benchmark/index.html`，旧的目录地址 `/tgoskits/benchmark/` 也是同一份页面。
+
+默认视图是跨来源的性能总览：每个来源一张卡片（最近一次构建、综合变化、状态计数），以及一张汇总全部用例的表格（指标数、综合变化、状态计数和近期趋势），按最差优先排序。点击用例进入对应来源并只显示该用例；在控制栏的数据源里选择 AxVisor 或 StarryOS 查看整个来源。地址不带 `source` 参数时是总览，带 `source=axvisor` 之类的参数时直接进入该来源。
 
 页面把指标名当作路径：首段是用例，末段是曲线，其余是图表分组，同一分组内单位相同的指标画在一张图里。用例标题、分类和源码目录在 `docs/src/lib/benchmark/catalog.js` 维护；`docs/plugins/benchmark` 在构建时读取 `.github/ci/checks/benchmarks.toml`，提供每个用例对应的 check 与运行环境，`yarn test` 会校验目录、清单和仓库目录三者一致。未登记的用例仍会显示，只是没有标题和溯源信息。
 
