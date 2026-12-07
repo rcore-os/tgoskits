@@ -679,31 +679,41 @@ impl<R: TtyRead, W: TtyWrite> LineDiscipline<R, W> {
         }
 
         let term = self.terminal.termios.lock_irqsave().clone();
-        let vmin = if term.canonical() {
+        let (vmin, vtime) = if term.canonical() {
+            (1, 0)
+        } else {
+            (
+                term.special_char(VMIN) as usize,
+                term.special_char(VTIME) as u64,
+            )
+        };
+        // Linux completes a non-canonical read once the user buffer is full,
+        // even when VMIN is larger. The file layer owns the VTIME timer; this
+        // layer only reports whether bytes are available.
+        let target = if term.canonical() {
             1
         } else {
-            let vtime = term.special_char(VTIME);
-            if vtime > 0 {
-                todo!();
-            }
-            term.special_char(VMIN) as usize
+            vmin.min(buf.len())
         };
-
-        if buf.len() < vmin {
-            return Err(StarryError::WouldBlock);
-        }
 
         let available = self.buf_rx.occupied_len();
         if available == 0 {
             if term.canonical() && self.eof_ready.swap(false, Ordering::AcqRel) {
                 return Ok(0);
             }
-            if vmin == 0 {
+            if vmin == 0 && vtime == 0 {
                 return Ok(0);
             }
             return Err(StarryError::WouldBlock);
         }
-        if vmin > 0 && available < vmin {
+        if !term.canonical() && vtime > 0 {
+            // The file layer races this read against the VTIME deadline; return
+            // whatever has arrived so it can accumulate or time out.
+            let read = self.buf_rx.pop_slice(buf);
+            unsafe { self.worker_source.wake(IoEvents::OUT) };
+            return Ok(read);
+        }
+        if available < target {
             return Err(StarryError::WouldBlock);
         }
 

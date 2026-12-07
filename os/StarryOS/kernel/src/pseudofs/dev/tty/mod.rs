@@ -18,6 +18,7 @@ use core::{
 
 use axfs_ng_vfs::{DeviceId, Location, NodeFlags, VfsError, VfsResult};
 use axpoll::{IoEvents, Pollable};
+use linux_raw_sys::general::{VMIN, VTIME};
 use starry_signal::{SignalInfo, Signo};
 
 pub(crate) use self::pts::{DevPtsOptions, PtsInstance};
@@ -34,7 +35,7 @@ pub use self::{
 };
 use crate::{
     StarryError, StarryResult,
-    device::DeviceDriver,
+    device::{DeviceDriver, TtyReadPolicy},
     mm::{VmMutPtr, VmPtr},
     sync::{Mutex, RawSpinLock},
     task::{
@@ -445,6 +446,20 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
 
     fn flags(&self) -> NodeFlags {
         NodeFlags::NON_CACHEABLE | NodeFlags::STREAM
+    }
+
+    fn tty_read_policy(&self) -> Option<TtyReadPolicy> {
+        // The pty master side is a raw byte stream; termios applies to the
+        // slave's line discipline.
+        if self.is_ptm {
+            return None;
+        }
+        let term = self.terminal.load_termios();
+        Some(TtyReadPolicy {
+            canonical: term.canonical(),
+            vmin: term.special_char(VMIN) as usize,
+            vtime: term.special_char(VTIME) as u64,
+        })
     }
 }
 
