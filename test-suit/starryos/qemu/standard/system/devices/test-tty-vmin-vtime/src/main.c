@@ -1,0 +1,352 @@
+// test-tty-vmin-vtime: non-canonical termios read timing (VMIN / VTIME).
+//
+// Regression test for os/StarryOS/kernel/src/pseudofs/dev/tty/terminal/ldisc.rs.
+// The non-canonical branch used to hit todo!() whenever VTIME was non-zero, so
+// a program that put a terminal in raw mode with a read timeout panicked the
+// kernel.  The VMIN-only branch also blocked forever when the caller's buffer
+// was smaller than VMIN, even though Linux returns as soon as the user buffer
+// is full.
+//
+// Expected Linux semantics:
+//   VMIN=0 VTIME=0  return immediately with whatever is available (0 if none)
+//   VMIN=0 VTIME>0  timer starts at the call; return at the first byte, or 0
+//                   when the timer expires
+//   VMIN>0 VTIME=0  block until min(VMIN, count) bytes are available
+//   VMIN>0 VTIME>0  block until the first byte, then a VTIME timer starts;
+//                   return when min(VMIN, count) bytes are available or the
+//                   timer expires (whichever comes first).  No timer runs
+//                   before the first byte, so an idle read blocks.
+//
+// The test drives the slave side of a pty pair, so it does not depend on the
+// serial console carrying extra input.  The suite is expected to fail on the
+// unmodified kernel (the first VTIME > 0 case panics it); that run is the
+// evidence that the implementation below is real.
+//
+// Output is line oriented so the serial runner can score it:
+//   test-tty-vmin-vtime: PASS <name>
+//   test-tty-vmin-vtime: FAIL <name> (<detail>)
+//   test-tty-vmin-vtime: PASS|FAIL (<n> failed)
+
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+
+static int failed;
+static int master_fd = -1;
+static int slave_fd = -1;
+static volatile sig_atomic_t alarm_fired;
+
+static void check(const char *name, int ok, const char *detail)
+{
+    if (ok) {
+        printf("test-tty-vmin-vtime: PASS %s\n", name);
+    } else {
+        printf("test-tty-vmin-vtime: FAIL %s (%s)\n", name, detail);
+        failed++;
+    }
+    fflush(stdout);
+}
+
+static void on_alarm(int sig)
+{
+    (void)sig;
+    alarm_fired = 1;
+}
+
+static long elapsed_ms(const struct timespec *a, const struct timespec *b)
+{
+    return (b->tv_sec - a->tv_sec) * 1000L + (b->tv_nsec - a->tv_nsec) / 1000000L;
+}
+
+static int set_cc(unsigned char vmin, unsigned char vtime)
+{
+    struct termios t;
+    if (tcgetattr(slave_fd, &t) != 0)
+        return -1;
+    cfmakeraw(&t);
+    t.c_cc[VMIN] = vmin;
+    t.c_cc[VTIME] = vtime;
+    return tcsetattr(slave_fd, TCSANOW, &t);
+}
+
+// Drain input without blocking: VMIN=0 VTIME=0 returns whatever is there.
+static void drain(void)
+{
+    char buf[256];
+    if (set_cc(0, 0) != 0)
+        return;
+    while (read(slave_fd, buf, sizeof buf) > 0) {
+    }
+}
+
+struct write_plan {
+    int delay_ms;
+    char byte;
+};
+
+// Child writes one byte per plan entry to the pty master (i.e. into the slave
+// input queue).  The child exits after the last write.
+static pid_t spawn_writer(const struct write_plan *plan, int n)
+{
+    pid_t pid = fork();
+    if (pid == 0) {
+        for (int i = 0; i < n; i++) {
+            usleep((useconds_t)plan[i].delay_ms * 1000);
+            if (write(master_fd, &plan[i].byte, 1) != 1)
+                _exit(2);
+        }
+        _exit(0);
+    }
+    return pid;
+}
+
+static void reap(pid_t pid)
+{
+    if (pid > 0) {
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+    }
+}
+
+// Read with a watchdog.  Returns the read() result, fills *elapsed and sets
+// *interrupted when the alarm fired first (read returned EINTR or was still
+// blocked when the handler ran).  The payload is copied to out.
+static ssize_t timed_read(int count, char *out, long *elapsed, int *interrupted)
+{
+    struct sigaction sa;
+    struct timespec t0, t1;
+
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_alarm;
+    sigaction(SIGALRM, &sa, NULL); // no SA_RESTART: read must return EINTR
+    alarm_fired = 0;
+    alarm(3);
+
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    ssize_t ret = read(slave_fd, out, (size_t)count);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    alarm(0);
+
+    *elapsed = elapsed_ms(&t0, &t1);
+    *interrupted = alarm_fired;
+    return ret;
+}
+
+static void report(const char *name, int ok, ssize_t ret, int interrupted,
+                   long elapsed)
+{
+    char detail[192];
+    snprintf(detail, sizeof detail, "ret=%zd interrupted=%d elapsed=%ldms",
+             ret, interrupted, elapsed);
+    check(name, ok, detail);
+}
+
+int main(void)
+{
+    char buf[64];
+    long elapsed;
+    int interrupted;
+
+    master_fd = posix_openpt(O_RDWR | O_NOCTTY);
+    if (master_fd < 0) {
+        printf("test-tty-vmin-vtime: FAIL (posix_openpt: %s)\n", strerror(errno));
+        return 2;
+    }
+    if (grantpt(master_fd) != 0 || unlockpt(master_fd) != 0) {
+        printf("test-tty-vmin-vtime: FAIL (grantpt/unlockpt: %s)\n", strerror(errno));
+        return 2;
+    }
+    char *name = ptsname(master_fd);
+    if (!name) {
+        printf("test-tty-vmin-vtime: FAIL (ptsname: %s)\n", strerror(errno));
+        return 2;
+    }
+    slave_fd = open(name, O_RDWR | O_NOCTTY);
+    if (slave_fd < 0) {
+        printf("test-tty-vmin-vtime: FAIL (open %s: %s)\n", name, strerror(errno));
+        return 2;
+    }
+
+    // 0. Harness sanity: this one passes on the unmodified kernel.
+    drain();
+    {
+        struct write_plan plan[] = {{50, 'A'}, {100, 'B'}, {150, 'C'}};
+        if (set_cc(3, 0) != 0) {
+            check("vmin3_vtime0_three_bytes", 0, "tcsetattr failed");
+        } else {
+            pid_t w = spawn_writer(plan, 3);
+            ssize_t ret = timed_read(16, buf, &elapsed, &interrupted);
+            reap(w);
+            report("vmin3_vtime0_three_bytes",
+                   !interrupted && ret == 3 && memcmp(buf, "ABC", 3) == 0 &&
+                       elapsed >= 100,
+                   ret, interrupted, elapsed);
+        }
+    }
+
+    drain();
+    {
+        char two[2] = {'X', 'Y'};
+        if (set_cc(0, 0) != 0) {
+            check("vmin0_vtime0_returns_available", 0, "tcsetattr failed");
+        } else if (write(master_fd, two, 2) != 2) {
+            check("vmin0_vtime0_returns_available", 0, "master write failed");
+        } else {
+            // The pty slave's input is processed by a separate reader task;
+            // give it a chance to run before the non-blocking read.
+            usleep(100 * 1000);
+            ssize_t ret = timed_read(16, buf, &elapsed, &interrupted);
+            report("vmin0_vtime0_returns_available",
+                   !interrupted && ret == 2 && memcmp(buf, "XY", 2) == 0,
+                   ret, interrupted, elapsed);
+        }
+    }
+
+    drain();
+    {
+        if (set_cc(0, 0) != 0) {
+            check("vmin0_vtime0_empty_returns_zero", 0, "tcsetattr failed");
+        } else {
+            ssize_t ret = timed_read(16, buf, &elapsed, &interrupted);
+            report("vmin0_vtime0_empty_returns_zero",
+                   !interrupted && ret == 0, ret, interrupted, elapsed);
+        }
+    }
+
+    // 1. Linux returns as soon as the user buffer is full even when
+    //    count < VMIN.  The unmodified kernel blocks here forever.
+    drain();
+    {
+        struct write_plan plan[] = {{50, 'A'}, {100, 'B'}};
+        if (set_cc(3, 0) != 0) {
+            check("vmin3_vtime0_count2_returns_two", 0, "tcsetattr failed");
+        } else {
+            pid_t w = spawn_writer(plan, 2);
+            ssize_t ret = timed_read(2, buf, &elapsed, &interrupted);
+            reap(w);
+            report("vmin3_vtime0_count2_returns_two",
+                   !interrupted && ret == 2 && memcmp(buf, "AB", 2) == 0 &&
+                       elapsed >= 80,
+                   ret, interrupted, elapsed);
+        }
+    }
+
+    // 2. VMIN=0 VTIME=1: empty read returns 0 after ~100ms.
+    drain();
+    {
+        if (set_cc(0, 1) != 0) {
+            check("vmin0_vtime1_empty_returns_zero", 0, "tcsetattr failed");
+        } else {
+            ssize_t ret = timed_read(16, buf, &elapsed, &interrupted);
+            report("vmin0_vtime1_empty_returns_zero",
+                   !interrupted && ret == 0 && elapsed >= 80,
+                   ret, interrupted, elapsed);
+        }
+    }
+
+    // 3. VMIN=0 VTIME=1: first byte wakes the read before the timer.
+    drain();
+    {
+        struct write_plan plan[] = {{50, 'Z'}};
+        if (set_cc(0, 1) != 0) {
+            check("vmin0_vtime1_first_byte_wakes", 0, "tcsetattr failed");
+        } else {
+            pid_t w = spawn_writer(plan, 1);
+            ssize_t ret = timed_read(16, buf, &elapsed, &interrupted);
+            reap(w);
+            report("vmin0_vtime1_first_byte_wakes",
+                   !interrupted && ret == 1 && buf[0] == 'Z' && elapsed >= 30,
+                   ret, interrupted, elapsed);
+        }
+    }
+
+    // 4. VMIN=3 VTIME=2: one byte then silence -> return 1 after ~200ms
+    //    counted from the first byte.
+    drain();
+    {
+        struct write_plan plan[] = {{50, 'Q'}};
+        if (set_cc(3, 2) != 0) {
+            check("vmin3_vtime2_partial_after_timeout", 0, "tcsetattr failed");
+        } else {
+            pid_t w = spawn_writer(plan, 1);
+            ssize_t ret = timed_read(16, buf, &elapsed, &interrupted);
+            reap(w);
+            report("vmin3_vtime2_partial_after_timeout",
+                   !interrupted && ret == 1 && buf[0] == 'Q' && elapsed >= 180,
+                   ret, interrupted, elapsed);
+        }
+    }
+
+    // 5. VMIN=3 VTIME=2: the timeout fires without waiting for VMIN bytes;
+    //    a second byte at 1500ms must not be required.
+    drain();
+    {
+        struct write_plan plan[] = {{50, 'A'}, {1500, 'B'}};
+        if (set_cc(3, 2) != 0) {
+            check("vmin3_vtime2_does_not_wait_for_vmin", 0, "tcsetattr failed");
+        } else {
+            pid_t w = spawn_writer(plan, 2);
+            ssize_t ret = timed_read(16, buf, &elapsed, &interrupted);
+            reap(w);
+            report("vmin3_vtime2_does_not_wait_for_vmin",
+                   !interrupted && ret == 1 && elapsed < 1000,
+                   ret, interrupted, elapsed);
+        }
+    }
+
+    // 6. No first byte -> no timer runs; the read stays blocked.  Watch it
+    //    from a child so the suite itself cannot hang.
+    drain();
+    {
+        int pipefd[2];
+        if (set_cc(3, 2) != 0) {
+            check("vmin3_vtime2_no_first_byte_blocks", 0, "tcsetattr failed");
+        } else if (pipe(pipefd) != 0) {
+            check("vmin3_vtime2_no_first_byte_blocks", 0, "pipe failed");
+        } else {
+            pid_t pid = fork();
+            if (pid == 0) {
+                char b[8];
+                close(pipefd[0]);
+                ssize_t r = read(slave_fd, b, sizeof b);
+                ssize_t w = write(pipefd[1], &r, sizeof r);
+                (void)w;
+                _exit(0);
+            }
+            close(pipefd[1]);
+            usleep(800 * 1000);
+            int status = 0;
+            pid_t done = waitpid(pid, &status, WNOHANG);
+            if (done == 0) {
+                check("vmin3_vtime2_no_first_byte_blocks", 1,
+                      "still blocked after 800ms");
+                kill(pid, SIGKILL);
+                waitpid(pid, NULL, 0);
+            } else {
+                ssize_t r = -99;
+                ssize_t got = read(pipefd[0], &r, sizeof r);
+                char detail[96];
+                snprintf(detail, sizeof detail,
+                         "read returned %zd (pipe got=%zd) instead of blocking",
+                         r, got);
+                check("vmin3_vtime2_no_first_byte_blocks", 0, detail);
+            }
+            close(pipefd[0]);
+        }
+    }
+
+    if (set_cc(1, 0) != 0)
+        printf("test-tty-vmin-vtime: WARN could not restore termios\n");
+
+    printf("test-tty-vmin-vtime: %s (%d failed)\n", failed ? "FAIL" : "PASS", failed);
+    fflush(stdout);
+    return failed ? 1 : 0;
+}
