@@ -1,5 +1,7 @@
 //! Temporal quantification.
 
+pub(crate) mod periodic;
+
 use core::ops::{Add, AddAssign, Sub, SubAssign};
 pub use core::time::Duration;
 

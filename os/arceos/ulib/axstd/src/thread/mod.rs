@@ -6,6 +6,8 @@ use core::num::NonZero;
 use ax_api::task as api;
 pub use multi::*;
 
+pub use crate::time::periodic::{PeriodicDelayError, PeriodicDelayOutcome, sleep_periodic};
+
 /// Current thread gives up the CPU time voluntarily, and switches to another
 /// ready thread.
 #[track_caller]
