@@ -25,6 +25,8 @@ copy_file_range01
 dup201
 dup202
 dup203
+dup3_01
+dup3_02
 epoll_create1_01
 epoll_create1_02
 epoll_ctl01
@@ -78,6 +80,8 @@ getgroups01
 getpgid01
 getpgid02
 getrandom03
+getrlimit01
+getrlimit02
 getrusage01
 getsid01
 getsid02
@@ -179,6 +183,7 @@ sigsuspend01
 socketpair02
 splice01
 statx12
+syslog12
 tgkill03
 timerfd01
 timerfd02
@@ -190,6 +195,8 @@ tkill01
 truncate02
 umask01
 unlinkat01
+unshare01
+unshare02
 vfork01
 vfork02
 wait401

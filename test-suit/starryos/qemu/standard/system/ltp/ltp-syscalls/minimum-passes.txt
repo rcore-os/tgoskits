@@ -1,4 +1,18 @@
 # LTP 20260529 source-derived minimum TPASS counts, not previous run totals.
+# dup3_01: two close-on-exec flag settings checked with F_GETFD.
+dup3_01 2
+# dup3_02: two identical descriptor cases and one invalid flags case.
+dup3_02 3
+# getrlimit01: one assertion per Linux resource type.
+getrlimit01 16
+# getrlimit02: one invalid output address and one invalid resource type.
+getrlimit02 2
+# syslog12: six errno cases across operations, arguments, and permissions.
+syslog12 6
+# unshare01: three namespace and fd/fs flag combinations.
+unshare01 3
+# unshare02: invalid flags and one unprivileged namespace attempt.
+unshare02 2
 # close_range02: range endpoints, two invalid inputs, empty range, CLOEXEC and UNSHARE.
 close_range02 11
 # dup201: four invalid source or target descriptors.

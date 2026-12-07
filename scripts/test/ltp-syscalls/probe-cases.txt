@@ -54,6 +54,8 @@ creat07
 dup201
 dup202
 dup203
+dup3_01
+dup3_02
 epoll_create01
 epoll_create02
 epoll_create1_01
@@ -155,6 +157,8 @@ getpeername01
 getpgid01
 getpgid02
 getrandom03
+getrlimit01
+getrlimit02
 getrlimit03
 getrusage01
 getsid01
@@ -270,6 +274,7 @@ pipe15
 pipe2_01
 pipe2_02
 pipe2_04
+pivot_root01
 poll01
 poll02
 poll03
@@ -401,6 +406,7 @@ sync01
 sync_file_range01
 sync_file_range02
 syncfs01
+syslog12
 tgkill03
 timerfd01
 timerfd02
