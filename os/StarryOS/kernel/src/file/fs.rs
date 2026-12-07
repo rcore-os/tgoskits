@@ -3,9 +3,11 @@ use core::{
     ffi::c_int,
     hint::likely,
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    time::Duration,
 };
 
 use ax_fs_ng::vfs::{FileBackend, FileFlags, FsContext};
+use ax_io::IoBufMut;
 use axfs_ng_vfs::{
     DetachedMount, DirectoryCursor, DirectoryReadState, Location, Metadata, MountUseGuard,
     NodeFlags, NodeType, PinnedLocation, VfsResult,
@@ -19,13 +21,13 @@ use linux_raw_sys::{
 use super::{FileLike, InodeKey, Kstat, StatfsIdentity, get_file_like};
 use crate::{
     StarryError, StarryResult,
-    device::{DeviceOpen, driver_at},
+    device::{DeviceOpen, TtyReadPolicy, driver_at},
     file::{IoDst, IoSrc},
     mm::{SharedMapping, VmPtr},
     sync::Mutex,
     task::{
         PidIdentity, PidNumber, current_pid_view, current_user_task,
-        future::{block_on_user, poll_io},
+        future::{UserWaitOutcome, block_on_user, block_on_user_timeout, poll_io},
     },
 };
 
@@ -357,6 +359,65 @@ fn path_for(loc: &Location) -> Cow<'static, str> {
         .map_or_else(|_| "<error>".into(), |f| Cow::Owned(f.to_string()))
 }
 
+/// Reads a blocking tty with a non-canonical `VTIME` timeout.
+///
+/// `VMIN=0` starts the timer at the call; `VMIN>0` starts it only after the
+/// first byte arrives. The tty layer returns available bytes without waiting
+/// for `VMIN`, so this function accumulates them until the byte target or the
+/// timeout is reached, matching Linux's read semantics.
+fn read_tty_with_vtime(
+    file: &File,
+    inner: &ax_fs_ng::File,
+    dst: &mut IoDst,
+    policy: TtyReadPolicy,
+) -> StarryResult<usize> {
+    let task = current_user_task();
+    let timeout = Duration::from_millis(policy.vtime.saturating_mul(100));
+
+    if policy.vmin == 0 {
+        let outcome = block_on_user_timeout(
+            &task,
+            Some(timeout),
+            poll_io(file, IoEvents::IN, false, || Ok(inner.read(&mut *dst)?)),
+        );
+        return match outcome {
+            UserWaitOutcome::Ready(Ok(n)) => Ok(n),
+            UserWaitOutcome::Ready(Err(err)) => Err(err),
+            UserWaitOutcome::TimedOut => Ok(0),
+            UserWaitOutcome::Interrupted => Err(StarryError::Interrupted),
+        };
+    }
+
+    let target = policy.vmin.min(dst.remaining_mut());
+    let mut total = block_on_user(
+        &task,
+        poll_io(file, IoEvents::IN, false, || Ok(inner.read(&mut *dst)?)),
+    )
+    .into_result()??;
+    if total >= target {
+        return Ok(total);
+    }
+
+    let outcome = block_on_user_timeout(
+        &task,
+        Some(timeout),
+        poll_io(file, IoEvents::IN, false, || {
+            total += inner.read(&mut *dst)?;
+            if total >= target {
+                Ok(())
+            } else {
+                Err(StarryError::WouldBlock)
+            }
+        }),
+    );
+    match outcome {
+        UserWaitOutcome::Ready(Ok(())) => Ok(total),
+        UserWaitOutcome::Ready(Err(err)) => Err(err),
+        // POSIX: an interrupted read returns the bytes already transferred.
+        UserWaitOutcome::TimedOut | UserWaitOutcome::Interrupted => Ok(total),
+    }
+}
+
 impl FileLike for File {
     fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
         Some(StatfsIdentity::Mounted(self.inner.location()))
@@ -372,6 +433,14 @@ impl FileLike for File {
 
     fn read(&self, dst: &mut IoDst) -> StarryResult<usize> {
         let inner = self.inner();
+        if let Some(device) = &self.device
+            && let Some(policy) = device.driver.tty_read_policy()
+            && !policy.canonical
+            && policy.vtime > 0
+            && !self.nonblocking()
+        {
+            return read_tty_with_vtime(self, inner, dst, policy);
+        }
         if likely(self.is_blocking()) {
             Ok(inner.read(dst)?)
         } else {

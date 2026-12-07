@@ -13,6 +13,17 @@ pub enum DeviceOpenAction {
     Session(Arc<dyn crate::file::FileLike>),
 }
 
+/// Terminal read policy reported by a tty driver.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TtyReadPolicy {
+    /// Whether the terminal is in canonical mode.
+    pub canonical: bool,
+    /// Minimum bytes for a non-canonical read (`VMIN`).
+    pub vmin: usize,
+    /// Inter-byte timeout in deciseconds (`VTIME`).
+    pub vtime: u64,
+}
+
 /// Trait for device operations.
 pub trait DeviceDriver: Send + Sync {
     /// Returns the addressable byte length, independently of stat's size field.
@@ -64,6 +75,11 @@ pub trait DeviceDriver: Send + Sync {
     /// Returns the flags for the device node.
     fn flags(&self) -> NodeFlags {
         NodeFlags::empty()
+    }
+
+    /// Returns the terminal read policy when this device implements tty semantics.
+    fn tty_read_policy(&self) -> Option<TtyReadPolicy> {
+        None
     }
 
     /// Selects the open file implementation after VFS authorization.
