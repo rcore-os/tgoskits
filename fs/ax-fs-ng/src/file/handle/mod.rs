@@ -660,7 +660,16 @@ mod tests {
                 location.entry().as_file().unwrap().inner()
             ));
             first.write_at(&[42][..], 0).unwrap();
-            let shared = first.backend().unwrap().clone();
+            let shared = first
+                .backend()
+                .unwrap()
+                .clone()
+                .into_private_backing()
+                .unwrap();
+            assert!(Arc::ptr_eq(
+                shared.location().entry().as_file().unwrap().inner(),
+                location.entry().as_file().unwrap().inner()
+            ));
             let mut byte = [0];
             shared.read_at(&mut byte[..], 0).unwrap();
             assert_eq!(byte, [42]);

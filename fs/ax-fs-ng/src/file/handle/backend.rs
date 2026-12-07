@@ -97,6 +97,29 @@ impl FileBackend {
         Ok(Self::Cached(CachedFile::get_or_create(location)?))
     }
 
+    /// Retains this opened resource without retaining its original mount tree.
+    ///
+    /// Only the metadata path is rebound to a private backing mount. Cached
+    /// state and per-open I/O capabilities remain the same objects; the file
+    /// is not reopened. Prepare this binding outside device-state locks.
+    pub fn into_private_backing(self) -> VfsResult<Self> {
+        Ok(match self {
+            Self::Cached(cached) => Self::Cached(cached.into_private_backing()?),
+            Self::Direct(location) => Self::Direct(location.clone_private_backing()?),
+            Self::OpenedRegular {
+                location,
+                operations,
+            } => Self::OpenedRegular {
+                location: location.clone_private_backing()?,
+                operations,
+            },
+            Self::Opened { location, io } => Self::Opened {
+                location: location.clone_private_backing()?,
+                io,
+            },
+        })
+    }
+
     /// Returns flags from the active I/O provider.
     pub fn flags(&self) -> NodeFlags {
         match self {

@@ -156,7 +156,9 @@ impl LoopDevice {
     }
 
     fn bind(&self, file: &crate::file::File, name: [u8; 64], mut flags: u32) -> VfsResult<()> {
-        let backend = file.inner().backend()?.clone();
+        // Prepare the independent backing path before taking the binding lock.
+        // A loop binding retains the opened resource, not its former namespace.
+        let backend = file.inner().backend()?.clone().into_private_backing()?;
         if file.open_flags() & O_ACCMODE == O_RDONLY {
             flags |= LO_FLAGS_READ_ONLY as u32;
         }
