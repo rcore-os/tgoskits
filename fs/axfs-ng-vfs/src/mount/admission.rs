@@ -6,6 +6,7 @@ impl Mountpoint {
         &self,
         target: &Location,
         namespace: Option<&MountNamespace>,
+        topology: &mut TopologyUpdate<'_>,
     ) -> VfsResult<MountLocks> {
         if let Some(namespace) = namespace {
             return self.visibility_locks_locked(namespace);
@@ -16,7 +17,9 @@ impl Mountpoint {
         }
         let namespace = root.namespaces.lock().iter().find_map(Weak::upgrade);
         if let Some(namespace) = namespace {
-            self.visibility_locks_locked(&namespace)
+            let result = self.visibility_locks_locked(&namespace);
+            topology.defer_namespace(namespace);
+            result
         } else if root
             .owner_scope_locked()
             .is_some_and(|scope| scope.requires_visibility())

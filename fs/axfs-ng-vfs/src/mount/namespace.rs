@@ -85,6 +85,7 @@ enum DeferredOwner {
     Mount(Arc<Mountpoint>),
     Lease(Arc<MountTreeLease>),
     Attachment(WeakLocation),
+    Namespace(Arc<MountNamespace>),
 }
 
 impl<'a> TopologyUpdate<'a> {
@@ -110,6 +111,10 @@ impl<'a> TopologyUpdate<'a> {
 
     pub(super) fn defer_attachment(&mut self, location: WeakLocation) {
         self.deferred.push(DeferredOwner::Attachment(location));
+    }
+
+    pub(super) fn defer_namespace(&mut self, namespace: Arc<MountNamespace>) {
+        self.deferred.push(DeferredOwner::Namespace(namespace));
     }
 
     pub(super) fn changed_at(&mut self, mount: &Mountpoint) {
@@ -153,6 +158,7 @@ impl Drop for TopologyUpdate<'_> {
                 DeferredOwner::Mount(mount) => drop(mount),
                 DeferredOwner::Lease(lease) => drop(lease),
                 DeferredOwner::Attachment(location) => drop(location),
+                DeferredOwner::Namespace(namespace) => drop(namespace),
             }
         }
     }

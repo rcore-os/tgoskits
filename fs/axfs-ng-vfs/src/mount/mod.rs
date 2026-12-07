@@ -711,6 +711,7 @@ impl Mountpoint {
             let namespaces = core::mem::take(&mut *self.namespaces.lock());
             for namespace in namespaces.iter().filter_map(Weak::upgrade) {
                 namespace.set_root(new_root_mp.clone(), &mut topology);
+                topology.defer_namespace(namespace);
             }
             *new_root_mp.namespaces.lock() = namespaces;
         }
@@ -1049,7 +1050,7 @@ impl Mountpoint {
         }
 
         let destinations = Self::plan_child_propagation(new_location, self)?;
-        let locks = self.visibility_locks_at_locked(new_location, namespace)?;
+        let locks = self.visibility_locks_at_locked(new_location, namespace, &mut topology)?;
         *self.mount_locks.lock() |= locks;
         self.set_location_locked(Some(new_location), &mut topology);
         new_location
@@ -1585,7 +1586,7 @@ impl Location {
         }
         self.check_is_dir()?;
         let destinations = Mountpoint::plan_child_propagation(self, &result)?;
-        let locks = result.visibility_locks_at_locked(self, namespace)?;
+        let locks = result.visibility_locks_at_locked(self, namespace, &mut topology)?;
         {
             let mut children = self.mountpoint.children.lock();
             if children.contains_key(&self.entry.key()) {
