@@ -6,16 +6,22 @@
  * eval shell as `setsid -w ...` and detached children as `setsid -f ...`, so
  * this shim implements exactly those two contracts on top of setsid(2).
  *
- * -w / no option: fork, setsid in the child, exec, and return the child's
- *                 status from the parent.
+ * -w / no option: call setsid in this process and exec, so the tracked PID is
+ *                 the session and process-group leader; if the spawn already
+ *                 made the child a group leader, setsid returns EPERM, and a
+ *                 non-session leader detaches /dev/tty with TIOCNOTTY before
+ *                 exec, keeping the tracked PID as that group's leader.
+ *                 Fork only when setsid fails for another reason.
  * -f:            fork, setsid in the child, exec, and let the parent exit 0.
- * -f -w:         both flags are independent; -w keeps the parent waiting and
+ * -f -w:         both flags are independent; -w keeps the process waiting and
  *                returning the child's status regardless of flag order.
  */
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -26,6 +32,23 @@ static int usage(const char *message) {
     }
     fprintf(stderr, "usage: setsid [-w] [-f] PROG ARGS...\n");
     return 127;
+}
+
+static void detach_controlling_tty(void) {
+    /* A non-session leader cannot call setsid(2), so detach its inherited
+     * controlling terminal directly.  ENXIO means there is no controlling
+     * terminal to drop. */
+    int fd = open("/dev/tty", O_RDWR | O_NOCTTY);
+    if (fd < 0) {
+        if (errno != ENXIO) {
+            perror("setsid: open /dev/tty");
+        }
+        return;
+    }
+    if (ioctl(fd, TIOCNOTTY, 0) < 0 && errno != ENXIO) {
+        perror("setsid: TIOCNOTTY");
+    }
+    close(fd);
 }
 
 int main(int argc, char **argv) {
@@ -56,6 +79,32 @@ int main(int argc, char **argv) {
     }
     if (detach && !wait_explicit) {
         wait_child = 0;
+    }
+
+    if (wait_child) {
+        /* Lead the session in this process so the tracked PID is also the
+         * process-group leader: kill-tree(-pid) then reaches the shell and
+         * everything it starts.  A forked wrapper would leave the tracked PID
+         * outside the new group.  Nodecode's spawn already puts the child in a
+         * process group of its own, so setsid(2) can refuse with EPERM; the
+         * tracked PID is already that group's leader, and exec in place is
+         * still correct.  A non-session leader must drop the inherited
+         * controlling terminal first, as session-argv's /dev/tty isolation
+         * requires; ENXIO from /dev/tty means it is already detached.  Fork
+         * only if setsid fails for another reason. */
+        if (setsid() >= 0) {
+            execvp(argv[index], argv + index);
+            perror("setsid: exec");
+            return 127;
+        }
+        if (errno == EPERM && getpgrp() == getpid()) {
+            if (getsid(0) != getpid()) {
+                detach_controlling_tty();
+            }
+            execvp(argv[index], argv + index);
+            perror("setsid: exec");
+            return 127;
+        }
     }
 
     pid_t pid = fork();

@@ -32,7 +32,7 @@ Nodecode 发布物的 `PT_INTERP` 是 `/lib64/ld-linux-x86-64.so.2`，直接 `DT
 - 基础镜像的 `/lib/ld-musl-x86_64.so.1`、`/usr/lib/libssl.so.3` 等保持原样；既有 musl 程序不受影响。
 - `/etc/ssl/certs/ca-certificates.crt` 由基础 Alpine 镜像提供。
 - 自动化驱动需要 Python。`prebuild.sh` 从 Alpine v3.23 的固定 `python3` APK 中只取解释器、`libpython3.12.so.1.0` 和标准库，放到 `/usr/bin`、`/usr/lib`；它不参与 Nodecode 自身的 glibc 运行时。
-- Nodecode 的 shell 助手以 `setsid -w` 包装 `eval` 子进程，而基础镜像的 BusyBox `setsid` 没有 `-w`/`-f`。`programs/setsid.c` 编译为静态 musl 入口放到 `/usr/local/bin/setsid`，保留上游调用方式并返回真实子进程退出状态。
+- Nodecode 的 shell 助手以 `setsid -w` 包装 `eval` 子进程，而基础镜像的 BusyBox `setsid` 没有 `-w`/`-f`。`programs/setsid.c` 编译为静态 musl 入口放到 `/usr/local/bin/setsid`，保留上游调用方式并返回真实子进程退出状态。Nodecode 的 `posix_spawn` 已把子进程放进独立进程组；shim 在 `setsid(2)` 返回 `EPERM`（已经是组长）时，对非 session leader 先通过 `/dev/tty` + `TIOCNOTTY` 脱离控制终端（`ENXIO` 表示已脱离），再原地 `exec`，使被跟踪 PID 保持进程组组长，`kill-tree(-pid)` 能覆盖 shell 及其子进程，同时保留 `session-argv` 的 `/dev/tty` 隔离。
 - `build-x86_64-unknown-none.toml` 保持 `log = "Warn"`，让 QEMU 用例实际执行内核的用户态 fault 日志。SBCL 启动时会触发大量已处理的 NULL `SIGSEGV`（Linux 上相同）；该日志只记录 `pid`，避免逐条格式化完整 `Process` 取 PI mutex，也避免数百条长行拖慢串口。真实失败仍由应用断言、QEMU `fail_regex` 和内核 panic 捕获。
 
 ## 自动化入口
@@ -63,9 +63,10 @@ python3 apps/starry/nodecode/harness/nodecode_harness.py \
    - `write-file` 创建 `created.txt`；
    - `grep -n needle tracked.txt`；
    - `sh -c 'printf shell-ok; exit 7'`；
-   - `git diff -- tracked.txt`。
-4. 断言工具结果包含搜索命中、shell 输出、`[exit 7]` 和预期 diff；独立读取磁盘并运行 `git diff` / `git status` 复核，不以 fixture 文本代替。fixture 只有在第二轮请求收到 `tool_call_id=call-eval-1` 且含真实工具结果的 `tool` 消息后才返回最终答复。
-5. 停止 gateway，保留同一 home 和 `history.db`，重新启动后以原 `session_id` 订阅；只从 `accumulated_frames` 回放中按原 `turn_id` 和持久化 `event_id` 断言原 `turn.completed` 与 `eval` 工具结果，不把新客户端实时帧当作恢复证据；工作树结果仍在。
+   - `git diff -- tracked.txt`；
+   - `sh -c 'sleep 600 & echo $! > nodecode-timeout-child.pid; wait'`，`:timeout 1`；PID 文件在本次 workspace 内，读取后删除，`verify_workspace` 确认未残留。
+4. 断言工具结果包含搜索命中、shell 输出、`[exit 7]`、预期 diff 和超时行；独立读取磁盘并运行 `git diff` / `git status` 复核，不以 fixture 文本代替。fixture 只有在第二轮请求同时包含匹配的 `assistant.tool_calls` 和 `tool_call_id=call-eval-1` 的真实工具结果后才返回最终答复。超时后读取 `/proc/<child>/stat`，要求状态为 `gone` 或 `Z`，证明真实子命令已退出；同时断言 `TTY: TTY-CLOSED`，证明 eval 子进程已脱离控制终端。
+5. 停止 gateway，保留同一 home 和 `history.db`，重新启动后以原 `session_id` 订阅；只从 `accumulated_frames` 回放中按原 `turn_id`、持久化 `event_id` 和完整 `result` 内容断言原 `turn.completed` 与 `eval` 工具结果，并等到该会话的 `replay_chunk_final` 才判定，不把新客户端实时帧或早期分片当作恢复证据；工作树结果仍在。
 6. 停止后确认原端口不再响应。
 
 ## 手动终端与真实 HTTPS
@@ -99,11 +100,11 @@ nodecode
 | 入口 | 命令 | 结果 |
 |------|------|------|
 | Linux 基线 | `python3 harness/nodecode_harness.py --binary <release>/nodecode --root /tmp/nc-harness` | `TEST PASSED`，退出 0；gateway 1/2、owner 复核、`/healthz`、RPC、eval 和按 `event_id` 的重启回放均通过 |
-| StarryOS QEMU | `cargo xtask starry app qemu -t nodecode --arch x86_64` | `TEST PASSED`；`qemu run ... done (226.79s)`，`log = "Warn"` 下实际执行 pid-only fault 日志 |
+| StarryOS QEMU | `cargo xtask starry app qemu -t nodecode --arch x86_64` | `TEST PASSED`；`log = "Warn"` 下实际执行 pid-only fault 日志，并验收超时子进程退出 |
 | 手动入口 | `cargo xtask starry app qemu -t nodecode --arch x86_64 --qemu-config qemu-x86_64-manual.toml` | 启动到 `root@starry:~#`；TUI 窗口缩放和真实 HTTPS 待人工验收 |
-| 负向 | 只返回工具调用、不返回最终回答的 fixture，或第二轮未携带 `call-eval-1` 工具结果 | 输出 `TEST FAILED`，退出码 1 |
+| 负向 | 只返回工具调用、不返回最终回答的 fixture，第二轮未携带 `call-eval-1` 工具结果，或超时子进程仍存活 | 输出 `TEST FAILED`，退出码 1 |
 
-guest 侧首个失败边界是内核在逐条记录 SBCL 正常启动的 NULL `SIGSEGV` 时，`Process::fmt` 取 PI mutex 可能触发 scheduler safe point panic；旧实现还会把完整 `Process` 写进串口，数百条长行显著拖慢启动。故障日志改为只记录 `pid` 后，`build-x86_64-unknown-none.toml` 保持 `log = "Warn"`，QEMU 用例实际执行该行并通过；`MAP_32BIT` 被裁剪仅留下 `unknown mmap flags: 16482`，未形成确定性 ABI 缺口。Nodecode 的 `setsid -w` 由静态 musl shim 补齐。
+guest 侧首个失败边界是内核在逐条记录 SBCL 正常启动的 NULL `SIGSEGV` 时，`Process::fmt` 取 PI mutex 可能触发 scheduler safe point panic；旧实现还会把完整 `Process` 写进串口，数百条长行显著拖慢启动。故障日志改为只记录 `pid` 后，`build-x86_64-unknown-none.toml` 保持 `log = "Warn"`，QEMU 用例实际执行该行并通过；`MAP_32BIT` 被裁剪仅留下 `unknown mmap flags: 16482`，未形成确定性 ABI 缺口。Nodecode 的 `setsid -w` 由静态 musl shim 补齐；shim 在 `posix_spawn` 已设置进程组时保持被跟踪 PID 为组长，QEMU 用例用 `sleep 600` 验证超时后子进程为 `gone`/`Z`。旧 fork 路径在同一用例中让 eval 挂起并输出 `TEST FAILED`；EPERM 原地 exec 但未脱离 tty 时探针为 `TTY-OPEN` 并 `TEST FAILED`；加入 `TIOCNOTTY` 后为 `TTY-CLOSED`，`TEST PASSED`。
 
 ## 范围与限制
 

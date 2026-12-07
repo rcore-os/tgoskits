@@ -42,7 +42,17 @@ SEARCH_OUTPUT = "2:needle"
 ADDED_LINE = "added-by-eval"
 CREATED_TEXT = "created-by-eval\n"
 EXPECTED_TRACKED = "alpha\nneedle\nnew-line\nadded-by-eval\n"
-TOOL_RESULT_MARKERS = (SHELL_MARKER, SHELL_EXIT, SEARCH_OUTPUT, "+new-line", f"+{ADDED_LINE}", "-old-line")
+TOOL_RESULT_MARKERS = (
+    SHELL_MARKER,
+    SHELL_EXIT,
+    SEARCH_OUTPUT,
+    "+new-line",
+    f"+{ADDED_LINE}",
+    "-old-line",
+    "TIMEOUT:",
+    "STATE:",
+    "[timed out after 1 s",
+)
 
 EVAL_FORM = r"""(progn
   (assert (probe-file (merge-pathnames "src/src/package.lisp"
@@ -54,10 +64,24 @@ EVAL_FORM = r"""(progn
                            (format nil "added-by-eval~%")))
   (edit "tracked.txt" "old-line" "new-line")
   (write-file "created.txt" (format nil "created-by-eval~%"))
-  (let ((search (sh "grep -n needle tracked.txt"))
-        (shell (sh "sh -c 'printf shell-ok; exit 7'"))
-        (diff (sh "git diff -- tracked.txt")))
-    (format nil "SEARCH:~%~a~%SHELL:~%~a~%DIFF:~%~a" search shell diff)))"""
+  (let* ((search (sh "grep -n needle tracked.txt"))
+         (shell (sh "sh -c 'printf shell-ok; exit 7'"))
+         (diff (sh "git diff -- tracked.txt"))
+         (timeout-file "nodecode-timeout-child.pid")
+         (timeout-output
+           (sh (format nil "sh -c 'sleep 600 & echo $! > ~a; wait'" timeout-file)
+               :timeout 1))
+         (timeout-pid
+           (parse-integer (uiop:read-file-string timeout-file) :junk-allowed t))
+         (timeout-state
+           (sh (format nil "if [ -r /proc/~d/stat ]; then awk '{print $3}' /proc/~d/stat; else echo gone; fi"
+                       timeout-pid timeout-pid)))
+         (tty
+           (sh "sh -c 'if ( : < /dev/tty ) 2>/dev/null; then echo TTY-OPEN; else echo TTY-CLOSED; fi'")))
+    (assert (and (integerp timeout-pid) (plusp timeout-pid)))
+    (ignore-errors (delete-file timeout-file))
+    (format nil "SEARCH:~%~a~%SHELL:~%~a~%DIFF:~%~a~%TIMEOUT:~%~a~%STATE: ~a~%TTY: ~a"
+            search shell diff timeout-output timeout-state tty)))"""
 
 
 class HarnessError(RuntimeError):
@@ -70,6 +94,11 @@ def log(message: str) -> None:
 
 def fail(message: str) -> None:
     raise HarnessError(message)
+
+
+def handle_sigterm(_signum, _frame) -> None:
+    """Turn SIGTERM into an exception so main's finally still stops children."""
+    raise HarnessError("terminated by SIGTERM")
 
 
 def read_text(path: Path) -> str:
@@ -152,10 +181,22 @@ class Fixture:
 
     @classmethod
     def _eval_tool_result(cls, body: dict) -> str | None:
+        saw_call = False
         for message in body.get("messages", []) or []:
             if not isinstance(message, dict):
                 continue
-            if message.get("role") != "tool" or message.get("tool_call_id") != "call-eval-1":
+            role = message.get("role")
+            if role == "assistant":
+                for call in message.get("tool_calls", []) or []:
+                    if not isinstance(call, dict):
+                        continue
+                    function = call.get("function") or {}
+                    if call.get("id") == "call-eval-1" and function.get("name") == "eval":
+                        saw_call = True
+                continue
+            if role != "tool" or message.get("tool_call_id") != "call-eval-1":
+                continue
+            if not saw_call:
                 continue
             text = cls._content_text(message.get("content"))
             if text:
@@ -207,7 +248,9 @@ class Fixture:
                                         "type": "function",
                                         "function": {
                                             "name": "eval",
-                                            "arguments": json.dumps({"form": EVAL_FORM}),
+                                            "arguments": json.dumps(
+                                                {"form": EVAL_FORM, "yield_time_ms": 120000}
+                                            ),
                                         },
                                     }
                                 ],
@@ -277,6 +320,7 @@ class Rpc:
         self.frames: list[dict] = []
         self.cond = threading.Condition()
         self.eof = False
+        self.error: str | None = None
         self.proc = subprocess.Popen(
             command,
             cwd=str(workspace),
@@ -291,21 +335,28 @@ class Rpc:
         self.reader.start()
 
     def _read(self) -> None:
-        assert self.proc.stdout is not None
-        for line in self.proc.stdout:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                frame = json.loads(line)
-            except json.JSONDecodeError:
-                continue
+        error = None
+        try:
+            assert self.proc.stdout is not None
+            for line in self.proc.stdout:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    frame = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    error = f"invalid RPC JSON: {line[:200]!r} ({exc})"
+                    break
+                with self.cond:
+                    self.frames.append(frame)
+                    self.cond.notify_all()
+        except Exception as exc:
+            error = f"RPC reader failed: {exc}"
+        finally:
             with self.cond:
-                self.frames.append(frame)
+                self.error = error
+                self.eof = True
                 self.cond.notify_all()
-        with self.cond:
-            self.eof = True
-            self.cond.notify_all()
 
     def send(self, command: dict) -> None:
         assert self.proc.stdin is not None
@@ -336,8 +387,9 @@ class Rpc:
                 if remaining <= 0:
                     fail(f"deadline passed while waiting for {description}")
                 if self.eof:
+                    detail = self.error or f"code {self.proc.poll()}"
                     fail(
-                        f"rpc exited before {description} (code {self.proc.poll()})\n"
+                        f"rpc stream ended before {description}: {detail}\n"
                         f"{tail(read_text(self.log_path), 60)}"
                     )
                 self.cond.wait(remaining)
@@ -414,15 +466,15 @@ def frame_session_id(frame: dict) -> str | None:
     return frame.get("session_id")
 
 
-def wait_turn(rpc: Rpc, turn_id: str, timeout: float) -> tuple[list[str], list[str], str]:
+def wait_turn(rpc: Rpc, turn_id: str, timeout: float) -> tuple[list[str], dict[str, str], str]:
     """Collect the eval results and durable event ids of TURN-ID.
 
-    Only events whose turn id matches TURN-ID count.  The durable ids let the
-    restart check prove the replay carries the events the first gateway
-    persisted, not a fresh run that happens to reuse the same turn id.
+    Only events whose turn id matches TURN-ID count.  The event id to result
+    map lets the restart check compare the persisted content, not just the
+    ids, so a replay that keeps the id and loses the result cannot pass.
     """
     results: list[str] = []
-    tool_event_ids: list[str] = []
+    tool_results: dict[str, str] = {}
     deadline = time.monotonic() + timeout
     start = 0
     while True:
@@ -439,8 +491,9 @@ def wait_turn(rpc: Rpc, turn_id: str, timeout: float) -> tuple[list[str], list[s
             event_id = event_id_of(frame)
             if not event_id:
                 fail(f"eval tool result for {turn_id} has no event_id")
-            results.append(str(payload.get("result", "")))
-            tool_event_ids.append(event_id)
+            result = str(payload.get("result", ""))
+            results.append(result)
+            tool_results[event_id] = result
         elif kind in ("turn.failed", "turn.cancelled"):
             fail(f"{kind}: {json.dumps(payload)[:2000]}")
         elif kind == "turn.completed":
@@ -449,7 +502,7 @@ def wait_turn(rpc: Rpc, turn_id: str, timeout: float) -> tuple[list[str], list[s
                 fail(f"turn.completed for {turn_id} has no event_id")
             if not results:
                 fail(f"turn {turn_id} completed without an eval tool result")
-            return results, tool_event_ids, event_id
+            return results, tool_results, event_id
 
 
 def wait_command_result(rpc: Rpc, timeout: float) -> tuple[str, str | None]:
@@ -548,15 +601,24 @@ def assert_gateway_owner(proc: subprocess.Popen, store: Path, port: int, phase: 
 def stop_process(proc: subprocess.Popen | None, name: str, log_path: Path, timeout: float = 30) -> None:
     if proc is None:
         return
-    if proc.poll() is None:
-        proc.terminate()
-        try:
-            proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=10)
-            fail(f"{name} did not stop within {timeout:.0f}s\n{tail(read_text(log_path), 60)}")
-    if proc.returncode not in (0, -signal.SIGTERM):
+    if proc.poll() is not None:
+        fail(
+            f"{name} exited before the stop request with {proc.returncode}\n"
+            f"{tail(read_text(log_path), 60)}"
+        )
+    proc.terminate()
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=10)
+        fail(f"{name} did not stop within {timeout:.0f}s\n{tail(read_text(log_path), 60)}")
+    if proc.returncode == -signal.SIGTERM:
+        fail(
+            f"{name} was terminated by SIGTERM instead of shutting down cleanly\n"
+            f"{tail(read_text(log_path), 60)}"
+        )
+    if proc.returncode != 0:
         fail(f"{name} exited with {proc.returncode}\n{tail(read_text(log_path), 60)}")
 
 
@@ -600,6 +662,9 @@ def prepare_workspace(workspace: Path, env: dict) -> None:
 
 
 def verify_workspace(workspace: Path, env: dict, phase: str) -> None:
+    marker = workspace / "nodecode-timeout-child.pid"
+    if marker.exists():
+        fail(f"{phase}: timeout marker {marker.name} was not removed")
     tracked = read_text(workspace / "tracked.txt")
     if tracked != EXPECTED_TRACKED:
         fail(f"{phase}: tracked.txt is {tracked!r}, expected {EXPECTED_TRACKED!r}")
@@ -626,18 +691,35 @@ def assert_tool_result(result: str) -> None:
             fail(f"eval result lacks {expected!r}:\n{tail(result, 80)}")
 
 
+def assert_timeout_result(result: str) -> None:
+    if "[timed out after 1 s" not in result:
+        fail(f"eval result lacks the sh timeout line:\n{tail(result, 80)}")
+    state = None
+    for line in result.splitlines():
+        if line.startswith("STATE:"):
+            state = line.split(":", 1)[1].strip()
+            break
+    if state not in ("gone", "Z"):
+        fail(f"timed-out child is still alive: state={state!r}\n{tail(result, 80)}")
+
+
+def assert_tty_result(result: str) -> None:
+    if "TTY-CLOSED" not in result:
+        fail(f"eval child still has a controlling tty:\n{tail(result, 80)}")
+
+
 def replay_has_turn(
     frames: list[dict],
     session_id: str,
     turn_id: str,
-    tool_event_ids: list[str],
+    tool_results: dict[str, str],
     completed_event_id: str,
 ) -> bool:
-    """Whether the replay carries the exact events the first gateway persisted."""
-    if not completed_event_id or not tool_event_ids:
+    """Whether the replay carries the persisted ids and their exact results."""
+    if not completed_event_id or not tool_results:
         return False
     saw_completed = False
-    saw_tools: set[str] = set()
+    matched_tools: set[str] = set()
     for frame in frames:
         # Only accumulated frames are durable replay frames.  A live
         # session_stream_event from the new client is not evidence that the
@@ -654,28 +736,33 @@ def replay_has_turn(
         elif (
             kind == "turn.tool_result"
             and payload.get("tool-name") == "eval"
-            and event_id in tool_event_ids
+            and event_id in tool_results
+            and str(payload.get("result", "")) == tool_results[event_id]
         ):
-            saw_tools.add(event_id)
-    return saw_completed and set(tool_event_ids) <= saw_tools
+            matched_tools.add(event_id)
+    return saw_completed and set(tool_results) <= matched_tools
 
 
 def assert_replay_turn(
     frames: list[dict],
     session_id: str,
     turn_id: str,
-    tool_event_ids: list[str],
+    tool_results: dict[str, str],
     completed_event_id: str,
 ) -> None:
-    if replay_has_turn(frames, session_id, turn_id, tool_event_ids, completed_event_id):
+    if replay_has_turn(frames, session_id, turn_id, tool_results, completed_event_id):
         return
     seen = []
     for frame in frames:
         if isinstance(frame.get("event"), dict) and frame.get("turn_id") == turn_id:
-            seen.append((frame.get("session_id"), event_id_of(frame), frame["event"].get("type")))
+            kind = frame["event"].get("type")
+            payload = frame["event"].get("payload", {}) or {}
+            result = str(payload.get("result", ""))[:120] if kind == "turn.tool_result" else ""
+            seen.append((frame.get("session_id"), event_id_of(frame), kind, result))
+    expected = {event_id: result[:120] for event_id, result in tool_results.items()}
     fail(
         f"replay lacks persisted turn {turn_id} in {session_id}: "
-        f"completed={completed_event_id}, tools={tool_event_ids}, seen={seen[:20]}"
+        f"completed={completed_event_id}, tools={expected}, seen={seen[:20]}"
     )
 
 
@@ -683,15 +770,20 @@ def collect_replay_turn(
     rpc: Rpc,
     session_id: str,
     turn_id: str,
-    tool_event_ids: list[str],
+    tool_results: dict[str, str],
     completed_event_id: str,
     timeout: float,
 ) -> list[dict]:
-    """Collect accumulated replay chunks until the persisted turn is present."""
+    """Collect the session's replay through its final chunk, then assert it.
+
+    The target events appearing in an early chunk is not enough: the final
+    chunk is where the persisted replay for the session is complete.  A live
+    frame or an early partial chunk must not make the check pass.
+    """
     deadline = time.monotonic() + timeout
     frames: list[dict] = []
     start = 0
-    detail = "no replay chunk carried the turn"
+    detail = "no final replay chunk arrived"
     while True:
         try:
             start, frame = rpc.wait_for(
@@ -704,11 +796,13 @@ def collect_replay_turn(
             detail = str(error)
             break
         payload = frame.get("payload", {})
+        if payload.get("session_id") != session_id:
+            continue
         frames.extend(payload.get("accumulated_frames", []) or [])
-        if replay_has_turn(frames, session_id, turn_id, tool_event_ids, completed_event_id):
+        if payload.get("replay_chunk_final"):
+            assert_replay_turn(frames, session_id, turn_id, tool_results, completed_event_id)
             return frames
-    assert_replay_turn(frames, session_id, turn_id, tool_event_ids, completed_event_id)
-    fail(f"replay lacks persisted turn {turn_id}: {detail}")
+    fail(f"replay for {session_id} did not reach its final chunk: {detail}")
 
 
 def main() -> int:
@@ -762,6 +856,7 @@ def main() -> int:
     serve_log = root / "serve-1.log"
     rpc = None
     fixture = None
+    signal.signal(signal.SIGTERM, handle_sigterm)
     try:
         fixture = Fixture(root)
         port = fixture.start()
@@ -821,11 +916,13 @@ def main() -> int:
         if not turn_id:
             fail("start_turn result carries no turn id")
         log(f"turn {turn_id} accepted")
-        results, tool_event_ids, completed_event_id = wait_turn(rpc, turn_id, timeout=600)
+        results, tool_results, completed_event_id = wait_turn(rpc, turn_id, timeout=600)
         if not results:
             fail("turn completed without an eval tool result")
         for result in results:
             assert_tool_result(result)
+            assert_timeout_result(result)
+            assert_tty_result(result)
         log(f"eval tool result: {len(results)} result(s), shell exit and diff present")
 
         if not fixture.tool_result_seen:
@@ -865,7 +962,7 @@ def main() -> int:
         rpc.wait_resumed(timeout=120)
         assert_gateway_owner(serve, store, gateway_port, "after replay handshake")
         replay_frames = collect_replay_turn(
-            rpc, session_id, turn_id, tool_event_ids, completed_event_id, timeout=120
+            rpc, session_id, turn_id, tool_results, completed_event_id, timeout=120
         )
         log(f"replay carries the persisted completed turn ({len(replay_frames)} frame(s))")
         verify_workspace(workspace, env, "after replay")
@@ -887,6 +984,7 @@ def main() -> int:
         print("TEST FAILED: unexpected harness error", flush=True)
         return 1
     finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
         try:
             if rpc is not None:
                 rpc.force_close()
