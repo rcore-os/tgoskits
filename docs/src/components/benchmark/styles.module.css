@@ -41,6 +41,15 @@
   margin-inline: auto;
 }
 
+/* Cards sit on the page with a soft shadow instead of a flat outline. */
+.stat,
+.filters,
+.caseSection,
+.chartCard,
+.details {
+  box-shadow: var(--bench-shadow);
+}
+
 .page :is(a, button, input, select, summary, [tabindex]):focus-visible {
   outline: 2px solid var(--site-accent);
   outline-offset: 2px;
@@ -153,8 +162,11 @@
   z-index: 30;
   padding: 0.75rem 0;
   border-bottom: 1px solid var(--bench-border);
-  background: color-mix(in srgb, var(--ifm-background-color) 92%, transparent);
+  /* The light theme leaves --ifm-background-color transparent, so the bar
+     needs its own page colour or scrolled content shows through it. */
+  background: color-mix(in srgb, var(--bench-page) 96%, transparent);
   backdrop-filter: blur(10px);
+  box-shadow: 0 12px 24px -22px rgba(15, 23, 42, 0.4);
 }
 
 .controlsInner {
@@ -194,6 +206,15 @@
   width: 100%;
 }
 
+.select {
+  cursor: pointer;
+}
+
+.select:hover,
+.input:hover {
+  border-color: var(--site-accent);
+}
+
 .segmented {
   display: inline-flex;
   padding: 3px;
@@ -225,6 +246,14 @@
 .segment[aria-pressed='true'] {
   background: var(--site-accent);
   color: var(--site-on-accent);
+}
+
+.segment:hover {
+  background: color-mix(in srgb, var(--site-accent) 12%, transparent);
+}
+
+.segment[aria-pressed='true']:hover {
+  background: var(--site-accent);
 }
 
 /* Overview */
@@ -294,6 +323,7 @@
 .alert {
   padding: 1rem 1.1rem;
   border: 1px solid var(--bench-regressed-border);
+  border-left: 4px solid var(--bench-regressed);
   border-radius: 14px;
   background: var(--bench-regressed-soft);
 }
@@ -332,8 +362,16 @@
   flex-wrap: wrap;
   align-items: baseline;
   gap: 0.25rem 0.6rem;
+  position: relative;
+  margin-inline: -0.5rem;
+  padding: 0.3rem 0.5rem;
+  border-radius: 8px;
   font-size: 0.84rem;
   font-variant-numeric: tabular-nums;
+}
+
+.alertItem:hover {
+  background: color-mix(in srgb, var(--bench-regressed) 10%, transparent);
 }
 
 .alertMetric {
@@ -351,6 +389,13 @@
 
 .alertMetric:hover {
   text-decoration: underline;
+}
+
+/* The whole row is the click target, not just the metric name. */
+.alertMetric::after {
+  content: '';
+  position: absolute;
+  inset: 0;
 }
 
 .alertValues {
@@ -642,6 +687,10 @@
   font-variant-numeric: tabular-nums;
   cursor: pointer;
   white-space: nowrap;
+}
+
+.chip:hover {
+  border-color: var(--status-color, var(--site-accent));
 }
 
 .chip input {
@@ -940,6 +989,7 @@
   overflow: auto;
   border: 1px solid var(--bench-border);
   border-radius: 12px;
+  scrollbar-width: thin;
 }
 
 .table {
@@ -1003,6 +1053,12 @@
   background: var(--bench-sunken);
 }
 
+/* Plain rows react to hover; the current, reference and group rows keep
+   their meaning. */
+.table tbody tr:not(.rowCurrent):not(.rowReference):not(.groupRow):hover :is(th, td) {
+  background: color-mix(in srgb, var(--site-accent) 7%, transparent);
+}
+
 .table .muted {
   color: var(--bench-muted);
 }
@@ -1026,6 +1082,10 @@
   font-size: 0.88rem;
   font-weight: 600;
   cursor: pointer;
+}
+
+.details > summary:hover {
+  color: var(--site-accent);
 }
 
 .detailsBody {
@@ -1078,6 +1138,39 @@
   color: var(--bench-muted);
   font-size: 0.82rem;
   line-height: 1.7;
+}
+
+/* Interaction feedback. */
+@media (prefers-reduced-motion: no-preference) {
+  .segment,
+  .filterChip,
+  .button,
+  .chip,
+  .legendButton,
+  .select,
+  .input,
+  .alertItem,
+  .chartCard {
+    transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+  }
+}
+
+/* Medium widths: let the three selects shrink so the bar stays one row. */
+@media (max-width: 1180px) {
+  .controlsInner {
+    gap: 0.5rem 0.75rem;
+  }
+
+  .controlsInner > .field:nth-child(2),
+  .controlsInner > .field:nth-child(3),
+  .controlsInner > .field:nth-child(4) {
+    flex: 1 1 160px;
+  }
+
+  .controlsInner .select {
+    width: 100%;
+    min-width: 0;
+  }
 }
 
 @media (max-width: 760px) {

@@ -21,8 +21,10 @@ const COMMIT_BASE = 'https://github.com/rcore-os/tgoskits/commit/';
 /**
  * Trend chart for one group of series over a window of builds.
  *
- * `lines` are `{id, title, color, values, baseline, hidden}` with values
- * aligned to `builds`. `band` replaces the lines with an aggregated
+ * `lines` are the drawn `{id, title, color, values, baseline, hidden}` with
+ * values aligned to `builds`. `legendLines` defaults to `lines` and may list
+ * more series, so a hidden series can still be switched back on from the
+ * legend. `band` replaces the lines with an aggregated
  * `{color, mean, min, max, baseline}` when a group has too many series to
  * read as lines. The current build and the reference builds are marked so a
  * comparison is visible without reading the tooltip.
@@ -36,6 +38,7 @@ export default function TrendChart({
   unit,
   height = 240,
   onToggle,
+  legendLines,
 }) {
   const containerRef = useRef(null);
   const svgRef = useRef(null);
@@ -340,14 +343,14 @@ export default function TrendChart({
         </div>
       )}
       <div className={styles.legendBar}>
-        {lines.map((line) =>
+        {(legendLines ?? lines).map((line) =>
           onToggle ? (
             <button
               key={line.id}
               type="button"
               className={styles.legendButton}
               aria-pressed={!line.hidden}
-              title="在图表中隐藏该指标"
+              title={line.hidden ? '在图表中显示该指标' : '在图表中隐藏该指标'}
               onClick={() => onToggle(line.id)}>
               <span className={styles.swatch} style={{background: line.color}} />
               {line.title}

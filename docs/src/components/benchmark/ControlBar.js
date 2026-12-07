@@ -17,7 +17,7 @@ export default function ControlBar({sources, view, onSource, onChange}) {
       <div className={`${styles.container} ${styles.controlsInner}`}>
         <div className={styles.field}>
           <span className={styles.fieldLabel}>系统</span>
-          <div className={styles.segmented} role="group" aria-label="基准来源">
+          <div className={styles.segmented} role="group" aria-label="系统">
             {sources.map((item) => (
               <button
                 key={item.id}

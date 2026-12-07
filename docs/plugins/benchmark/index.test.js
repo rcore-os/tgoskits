@@ -68,6 +68,38 @@ test('a manifest without checks loads an empty list', () => {
   }
 });
 
+test('postBuild publishes the page at the legacy directory URL', async () => {
+  const root = temporaryRoot('post-build');
+  try {
+    const outDir = path.join(root, 'build');
+    fs.mkdirSync(outDir, {recursive: true});
+    fs.writeFileSync(path.join(outDir, 'benchmark.html'), '<html>page</html>');
+
+    await benchmarkPlugin({siteDir: path.join(root, 'docs')}).postBuild({outDir});
+
+    assert.equal(
+      fs.readFileSync(path.join(outDir, 'benchmark', 'index.html'), 'utf8'),
+      '<html>page</html>',
+    );
+  } finally {
+    fs.rmSync(root, {recursive: true, force: true});
+  }
+});
+
+test('postBuild leaves a build without the benchmark page alone', async () => {
+  const root = temporaryRoot('post-build-missing');
+  try {
+    const outDir = path.join(root, 'build');
+    fs.mkdirSync(outDir, {recursive: true});
+
+    await benchmarkPlugin({siteDir: path.join(root, 'docs')}).postBuild({outDir});
+
+    assert.equal(fs.existsSync(path.join(outDir, 'benchmark', 'index.html')), false);
+  } finally {
+    fs.rmSync(root, {recursive: true, force: true});
+  }
+});
+
 test('the case catalog stays in sync with the manifest and the repository', async () => {
   const {CASES, matchChecks} = await import('../../src/lib/benchmark/catalog.js');
   const {checks} = benchmarkPlugin({siteDir: path.join(repositoryRoot, 'docs')}).loadContent();

@@ -6,6 +6,7 @@ import TrendChart, {SERIES_COLORS} from './TrendChart';
 import {
   MAX_CHART_LINES,
   aggregateSeries,
+  chartLines,
   compareSeries,
   directionHint,
   formatUnit,
@@ -38,6 +39,13 @@ export default function ChartCard({
   const summary = summarizeComparisons(visible);
   const tooMany = visible.length > MAX_CHART_LINES;
 
+  // Every series keeps its colour slot and its hidden flag, so hiding one
+  // never recolours the rest and the legend can still list it.
+  const series = chartLines(items, hidden, SERIES_COLORS).map((line) => ({
+    ...line,
+    values: slice(line.values),
+  }));
+
   let lines = [];
   let band = null;
   if (tooMany) {
@@ -55,13 +63,7 @@ export default function ChartCard({
       baseline: mean.baseline,
     };
   } else {
-    lines = visible.map((item, index) => ({
-      id: item.seriesId,
-      title: item.series.title,
-      color: SERIES_COLORS[index % SERIES_COLORS.length],
-      values: slice(item.series.values),
-      baseline: item.baseline,
-    }));
+    lines = series.filter((line) => !line.hidden);
   }
 
   const hint = directionHint(group.direction);
@@ -88,6 +90,7 @@ export default function ChartCard({
         referenceIds={referenceIds}
         unit={group.unit}
         onToggle={onToggle}
+        legendLines={tooMany ? undefined : series}
       />
       {tooMany && (
         <p className={styles.chartMeta}>

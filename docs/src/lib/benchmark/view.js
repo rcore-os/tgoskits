@@ -132,6 +132,24 @@ export function selectSeries(benchmarkCase, comparisons, options = {}) {
 }
 
 /**
+ * Chart lines for one group of series.
+ *
+ * Every series keeps the colour slot of its position in the group and carries
+ * its hidden flag, so hiding a series never recolours the others and the
+ * legend can still list it. The chart draws the lines that are not hidden.
+ */
+export function chartLines(items, hidden, colors) {
+  return items.map((item, index) => ({
+    id: item.seriesId,
+    title: item.series.title,
+    color: colors[index % colors.length],
+    values: item.series.values,
+    baseline: item.baseline,
+    hidden: hidden.has(item.seriesId),
+  }));
+}
+
+/**
  * Mean, minimum and maximum across series at every build, for charts that
  * show an aggregated band instead of one line per series.
  */

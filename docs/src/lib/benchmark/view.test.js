@@ -8,6 +8,7 @@ import {
   STATUS_FILTERS,
   aggregateSeries,
   baselineLabel,
+  chartLines,
   matchesStatus,
   referenceThresholdText,
   resolveView,
@@ -187,4 +188,39 @@ test('aggregateSeries reduces many series to mean and range per build', () => {
 
 test('referenceThresholdText explains the thresholds', () => {
   assert.equal(referenceThresholdText(), '基线区间外 5% 以内视为持平，劣化超过 10% 标为退化');
+});
+
+test('chartLines keeps colour slots and hidden flags stable', () => {
+  const items = [
+    {seriesId: 'one', series: {title: 'One', values: [1, 2]}, baseline: 1},
+    {seriesId: 'two', series: {title: 'Two', values: [3, 4]}, baseline: 3},
+    {seriesId: 'three', series: {title: 'Three', values: [5, 6]}, baseline: 5},
+  ];
+
+  const all = chartLines(items, new Set(), ['a', 'b', 'c']);
+  assert.deepEqual(all.map((line) => line.color), ['a', 'b', 'c']);
+  assert.deepEqual(all.map((line) => line.hidden), [false, false, false]);
+  assert.deepEqual(all[1], {
+    id: 'two',
+    title: 'Two',
+    color: 'b',
+    values: [3, 4],
+    baseline: 3,
+    hidden: false,
+  });
+
+  // Hiding a series keeps the colours of the others and still lists it.
+  const withHidden = chartLines(items, new Set(['two']), ['a', 'b', 'c']);
+  assert.deepEqual(withHidden.map((line) => line.color), ['a', 'b', 'c']);
+  assert.deepEqual(withHidden.map((line) => line.hidden), [false, true, false]);
+  assert.deepEqual(
+    withHidden.filter((line) => !line.hidden).map((line) => line.id),
+    ['one', 'three'],
+  );
+
+  assert.deepEqual(
+    chartLines(items, new Set(), ['a', 'b']).map((line) => line.color),
+    ['a', 'b', 'a'],
+  );
+  assert.deepEqual(chartLines([], new Set(), ['a']), []);
 });

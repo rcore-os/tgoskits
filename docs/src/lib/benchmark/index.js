@@ -52,6 +52,7 @@ export {
   WINDOW_SIZES,
   aggregateSeries,
   baselineLabel,
+  chartLines,
   matchesStatus,
   referenceThresholdText,
   resolveView,
