@@ -58,6 +58,16 @@ sched_get_priority_min01 6
 # sched_get_priority_{max,min}02.c: invalid policy must return EINVAL.
 sched_get_priority_max02 1
 sched_get_priority_min02 1
+# accept01: five invalid descriptor, socket, or address cases.
+accept01 5
+# kill05: signal delivery to a process owned by another user fails with EPERM.
+kill05 1
+# kill06: the signal from kill() to the process group is observed by wait.
+kill06 1
+# pidfd_open01: opens a pidfd for self and checks close-on-exec.
+pidfd_open01 1
+# pidfd_open03: poll on a child pidfd observes readiness after the child exits.
+pidfd_open03 1
 # alarm02.c: three settings, each with arm and cancel assertions.
 alarm02 6
 # alarm05.c: arm, replace, and delivered signal count.
