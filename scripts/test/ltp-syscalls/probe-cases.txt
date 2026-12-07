@@ -1,5 +1,7 @@
 # LTP 20260529 candidates from historical batches and the bugfix/syscall migration.
 # Only cases*.txt select execution; failed or unprobed candidates remain listed here.
+accept01
+accept03
 accept4_01
 access04
 alarm02
@@ -173,10 +175,13 @@ io_uring03
 ioctl01
 ioctl_fiemap01
 kill03
+kill05
+kill06
 landlock06
 link02
 linkat01
 lseek01
+lseek02
 madvise03
 mbind01
 membarrier01

@@ -284,3 +284,20 @@ memfd 扩张与映射，以及 Unix socket 创建时的 UID/GID 检查随本轮�
 `fallocate04` 仍受 [#2343](https://github.com/rcore-os/tgoskits/issues/2343)
 记录的 `SEEK_HOLE` 前置条件限制。`shmctl`、`pidfd_send_signal` 和
 `brk` 的探测结果含失败或不支持，其原生测试仍在执行。
+
+## 进程、套接字与文件参数
+
+本轮基于 `dev` 的 `aac1bde490`，沿用 LTP `20260529`，撤下 24 个原生程序。 新增 5 个共同用例，正式清单从 211 项增至 216 项。
+
+用正式 LTP 用例接管 `ptrace`、`prctl`、`execve` 和文件描述符相关断言。
+原程序中未承接的输入、生命周期与时序场景逐项记入 [迁移账本](migration.csv)。
+
+四种架构都通过的新增用例为 `accept01`、`kill05`、`kill06`、`pidfd_open01`、`pidfd_open03`。
+
+候选试跑为 x86_64 53/58、AArch64 25/25、RISC-V 25/25、LoongArch 25/25。x86_64 先试跑广泛候选，随后三种架构运行收窄后的集合。
+x86_64 另定向补跑四个已在正式清单中的用例。共同集生成器按实际运行结果和完成门槛求交。
+
+`test-accept4`、`test-sync-file-range` 的候选在试跑中未能通过四架构验证，原生程序继续执行。
+
+最终 x86_64 `qemu/system` 通过 490/490。日志确认 23 个接管用例实际执行，
+以及撤下的 24 个程序已退出运行清单。

@@ -1,4 +1,5 @@
 # LTP 20260529 cases returning zero without TCONF/TBROK/TFAIL on all four architectures.
+accept01
 access04
 alarm02
 alarm05
@@ -85,6 +86,8 @@ getsockopt02
 getuid03
 getxattr01
 io_uring03
+kill05
+kill06
 link02
 linkat01
 lseek01
@@ -121,6 +124,8 @@ openat01
 openat203
 personality01
 pidfd_getfd02
+pidfd_open01
+pidfd_open03
 pipe2_02
 pipe2_04
 poll01
