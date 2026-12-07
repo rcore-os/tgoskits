@@ -312,25 +312,29 @@ class Rpc:
         self.proc.stdin.write(json.dumps(command) + "\n")
         self.proc.stdin.flush()
 
-    def wait_for(self, predicate, timeout: float, description: str, start: int = 0) -> tuple[int, dict]:
-        """Return the next frame matching PREDICATE, keeping every frame seen.
+    def wait_for(self, predicate, deadline: float, description: str, start: int = 0) -> tuple[int, dict]:
+        """Return the next frame matching PREDICATE before DEADLINE.
 
-        Frames that arrive before their waiter are scanned from the start, so
-        an early tool result cannot be dropped.  EOF and the deadline both fail
-        explicitly instead of looking like a normal stop.
+        DEADLINE is absolute monotonic time.  It is checked before scanning
+        buffered frames and again before returning a match, so a match that
+        was already buffered when the deadline expired fails instead of
+        extending the wait.
         """
-        deadline = time.monotonic() + timeout
         index = start
         with self.cond:
             while True:
+                if time.monotonic() >= deadline:
+                    fail(f"deadline passed while waiting for {description}")
                 while index < len(self.frames):
                     frame = self.frames[index]
                     index += 1
                     if predicate(frame):
+                        if time.monotonic() >= deadline:
+                            fail(f"deadline passed while waiting for {description}")
                         return index, frame
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    fail(f"no {description} within {timeout:.1f}s")
+                    fail(f"deadline passed while waiting for {description}")
                 if self.eof:
                     fail(
                         f"rpc exited before {description} (code {self.proc.poll()})\n"
@@ -343,7 +347,8 @@ class Rpc:
             kind = frame.get("payload", {}).get("type")
             return kind in ("session_stream_resumed", "sync_protocol_error")
 
-        _index, frame = self.wait_for(is_resumed, timeout, "session_stream_resumed")
+        deadline = time.monotonic() + timeout
+        _index, frame = self.wait_for(is_resumed, deadline, "session_stream_resumed")
         payload = frame.get("payload", {})
         if payload.get("type") == "sync_protocol_error":
             fail(f"rpc protocol error: {payload}")
@@ -423,7 +428,7 @@ def wait_turn(rpc: Rpc, turn_id: str, timeout: float) -> tuple[list[str], list[s
     while True:
         start, frame = rpc.wait_for(
             lambda candidate: candidate.get("payload", {}).get("type") == "session_stream_event",
-            max(0.1, deadline - time.monotonic()),
+            deadline,
             f"events for {turn_id}",
             start=start,
         )
@@ -448,9 +453,10 @@ def wait_turn(rpc: Rpc, turn_id: str, timeout: float) -> tuple[list[str], list[s
 
 
 def wait_command_result(rpc: Rpc, timeout: float) -> tuple[str, str | None]:
+    deadline = time.monotonic() + timeout
     _start, frame = rpc.wait_for(
         lambda candidate: candidate.get("payload", {}).get("type") == "gateway_turn_command_result",
-        timeout,
+        deadline,
         "gateway_turn_command_result",
     )
     payload = frame.get("payload", {})
@@ -690,7 +696,7 @@ def collect_replay_turn(
         try:
             start, frame = rpc.wait_for(
                 lambda candidate: candidate.get("payload", {}).get("type") == "session_stream_resumed",
-                max(0.1, deadline - time.monotonic()),
+                deadline,
                 "session_stream_resumed replay",
                 start=start,
             )
