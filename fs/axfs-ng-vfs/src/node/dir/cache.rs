@@ -103,7 +103,13 @@ impl DirNode {
         }
     }
 
-    pub(super) fn remove_cache_after_mutation(&self, name: &str) -> Option<DirEntry> {
+    /// Invalidates a name after the backend commits a namespace mutation.
+    ///
+    /// Backends that mutate outside `DirMutOps` must call this while their
+    /// namespace is still serialized. No backend operation or destructor runs
+    /// under the cache lock. Drop the returned owner after releasing backend
+    /// locks; inode state must survive eviction independently of the cache.
+    pub fn remove_cache_after_mutation(&self, name: &str) -> Option<DirEntry> {
         let mut cache = self.cache.lock();
         cache.invalidate_missing();
         cache.entries.remove(name)
@@ -120,16 +126,18 @@ impl DirNode {
     /// Open locations remain valid. In-flight lookups cannot republish entries
     /// observed before this clear and recreate parent/child reference cycles.
     pub fn clear_cached_entries(&self) {
-        let children = {
-            let mut cache = self.cache.lock();
-            cache.invalidate_missing();
-            mem::take(&mut cache.entries)
-        };
-        for (_, child) in children {
+        for child in self.take_cached_entries() {
             if let Ok(dir) = child.as_dir() {
                 dir.clear_cached_entries();
             }
         }
+    }
+
+    // Detach one level without running any descendant destructors under the lock.
+    pub(crate) fn take_cached_entries(&self) -> impl Iterator<Item = DirEntry> + use<> {
+        let mut cache = self.cache.lock();
+        cache.invalidate_missing();
+        mem::take(&mut cache.entries).into_values()
     }
 }
 

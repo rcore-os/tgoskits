@@ -12,7 +12,51 @@ use std::{
 use anyhow::{Context, Result};
 use ostool::run::qemu::QemuConfig;
 
-use crate::execution::serial_checks::{SerialChecks, SerialMonitor};
+use crate::execution::{
+    case::TestQemuCase,
+    serial_checks::{SerialChecks, SerialMonitor},
+};
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QmpStep {
+    subcase: Option<String>,
+    ready_regex: String,
+    commands: Vec<super::control::QmpCommand>,
+}
+
+fn selected_qmp_steps(steps: Vec<QmpStep>, case: &TestQemuCase) -> Result<Vec<QmpStep>> {
+    for step in &steps {
+        regex::Regex::new(&step.ready_regex).context("invalid QMP readiness pattern")?;
+        anyhow::ensure!(
+            !step.ready_regex.is_empty() && !step.commands.is_empty(),
+            "empty QMP interaction"
+        );
+        for command in &step.commands {
+            anyhow::ensure!(
+                !command.execute.is_empty() && command.arguments.is_object(),
+                "invalid QMP interaction command"
+            );
+        }
+        if let Some(name) = &step.subcase {
+            anyhow::ensure!(
+                case.subcases.iter().any(|subcase| &subcase.name == name),
+                "unknown QMP interaction subcase {name} in {}",
+                case.qemu_config_path.display()
+            );
+        }
+    }
+    Ok(steps
+        .into_iter()
+        .filter(|step| {
+            step.subcase.as_ref().is_none_or(|name| {
+                case.grouped_subcase_filter
+                    .as_ref()
+                    .is_none_or(|selected| selected.contains(name))
+            })
+        })
+        .collect())
+}
 
 /// A member deadline also bounds readiness, sends and result observation.
 pub(crate) fn member_deadline(start: Instant, budget: Duration, group: Instant) -> Result<Instant> {
@@ -32,7 +76,12 @@ pub(crate) struct QemuChecks {
 impl QemuChecks {
     pub(crate) fn start(
         qemu: &mut QemuConfig,
-        run: impl FnOnce(&mut SerialChecks, Instant, Arc<AtomicBool>) -> Result<Vec<u8>>
+        run: impl FnOnce(
+            &mut SerialChecks,
+            Instant,
+            Arc<AtomicBool>,
+            &std::path::Path,
+        ) -> Result<Vec<u8>>
         + Send
         + 'static,
     ) -> Result<Self> {
@@ -73,7 +122,7 @@ impl QemuChecks {
                 let deadline = start
                     .checked_add(budget)
                     .context("group deadline overflow")?;
-                run(&mut serial, deadline, worker_stop)
+                run(&mut serial, deadline, worker_stop, &qmp)
             })();
             if let Err(error) = super::control::request_qmp_quit(&qmp) {
                 eprintln!("QMP shutdown: {error:#}");
@@ -113,11 +162,12 @@ impl Drop for QemuChecks {
     }
 }
 
-/// Optional serial-only member boundaries, declared by the owning runtime config.
-pub(crate) fn prepare_serial_groups(
+/// Guest-driven QMP actions or serial member budgets within one QEMU lifetime.
+pub(crate) fn prepare_configured_checks(
     qemu: &mut QemuConfig,
-    path: &std::path::Path,
+    case: &TestQemuCase,
 ) -> Result<Option<QemuChecks>> {
+    let path = &case.qemu_config_path;
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Group {
@@ -129,10 +179,41 @@ pub(crate) fn prepare_serial_groups(
     struct Groups {
         #[serde(default)]
         shell_check_groups: Vec<Group>,
+        #[serde(default)]
+        qmp_steps: Vec<QmpStep>,
     }
-    let groups: Groups = toml::from_str(&std::fs::read_to_string(path)?)?;
-    if groups.shell_check_groups.is_empty() {
+    let mut groups: Groups = toml::from_str(&std::fs::read_to_string(path)?)?;
+    groups.qmp_steps = selected_qmp_steps(groups.qmp_steps, case)?;
+    if groups.shell_check_groups.is_empty() && groups.qmp_steps.is_empty() {
         return Ok(None);
+    }
+    anyhow::ensure!(
+        groups.shell_check_groups.is_empty() || groups.qmp_steps.is_empty(),
+        "QMP interactions cannot share explicit serial member budgets"
+    );
+    if !groups.qmp_steps.is_empty() {
+        anyhow::ensure!(
+            qemu.shell_check_steps
+                .iter()
+                .all(|step| step.shell_cmd.is_none() && step.timeout.is_none()),
+            "QMP interactions require passive checks with the shared case deadline"
+        );
+        let steps = qemu.shell_check_steps.clone();
+        return Ok(Some(QemuChecks::start(
+            qemu,
+            move |serial, deadline, stop, qmp| {
+                for step in groups.qmp_steps {
+                    let ready = ostool::run::ShellCheckStep {
+                        success_regex: Some(vec![step.ready_regex]),
+                        ..Default::default()
+                    };
+                    serial.run_until(&[ready], deadline)?;
+                    super::control::execute_commands(qmp, &step.commands, deadline, &stop)?;
+                }
+                serial.run_until(&steps, deadline)?;
+                Ok(Vec::new())
+            },
+        )?));
     }
     let mut steps = qemu.shell_check_steps.iter();
     let mut members = Vec::new();
@@ -157,7 +238,7 @@ pub(crate) fn prepare_serial_groups(
     );
     Ok(Some(QemuChecks::start(
         qemu,
-        move |serial, group_deadline, _stop| {
+        move |serial, group_deadline, _stop, _qmp| {
             for (index, (name, budget, steps)) in members.into_iter().enumerate() {
                 let start = if index == 0 {
                     serial.connected_at()?
@@ -176,6 +257,51 @@ pub(crate) fn prepare_serial_groups(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::execution::case::{TestQemuSubcase, TestQemuSubcaseKind};
+
+    #[test]
+    fn qmp_steps_follow_group_selection_and_reject_unknown_members() {
+        let mut case = TestQemuCase {
+            name: "group".into(),
+            display_name: "group".into(),
+            case_dir: PathBuf::from("fixture"),
+            qemu_config_path: PathBuf::from("fixture/qemu.toml"),
+            test_commands: vec!["run-fixture".into()],
+            grouped_command_selection: Default::default(),
+            host_http_server: None,
+            subcases: ["alpha", "beta"]
+                .into_iter()
+                .map(|name| TestQemuSubcase {
+                    name: name.into(),
+                    case_dir: PathBuf::from(name),
+                    kind: TestQemuSubcaseKind::C,
+                })
+                .collect(),
+            grouped_subcase_filter: Some(["beta".into()].into()),
+            ltp_case_id: None,
+        };
+        let step = || QmpStep {
+            subcase: Some("alpha".into()),
+            ready_regex: "READY".into(),
+            commands: vec![super::super::control::QmpCommand {
+                execute: "input-send-event".into(),
+                arguments: serde_json::json!({}),
+            }],
+        };
+        assert!(
+            selected_qmp_steps(vec![step()], &case).unwrap().is_empty(),
+            "an unselected member must not leave an impossible readiness wait"
+        );
+        case.grouped_subcase_filter = None;
+        assert_eq!(selected_qmp_steps(vec![step()], &case).unwrap().len(), 1);
+        let mut invalid = step();
+        invalid.subcase = Some("missing".into());
+        assert!(
+            selected_qmp_steps(vec![invalid], &case).is_err(),
+            "a misspelled declaration must fail before QEMU starts"
+        );
+    }
+
     #[test]
     fn member_budget_is_shared_by_all_phases_and_capped_by_the_group() {
         let start = Instant::now();

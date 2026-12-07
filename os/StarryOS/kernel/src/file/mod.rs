@@ -31,7 +31,7 @@ use core::{
     cell::UnsafeCell,
     ffi::c_int,
     ops::{Deref, DerefMut},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     time::Duration,
 };
 
@@ -49,10 +49,6 @@ use linux_raw_sys::general::{
 
 #[cfg(feature = "qperf-metrics")]
 pub(crate) use self::pipe::qperf_metrics_snapshot as pipe_qperf_metrics_snapshot;
-pub(crate) use self::{
-    fs::with_fs_snapshot,
-    mount_table::{MountTableFile, MountTableFormat, MountTableSource},
-};
 pub use self::{
     fs::{
         Directory, File, ResolveAtResult, metadata_to_kstat, resolve_at, resolve_at_checked,
@@ -64,6 +60,10 @@ pub use self::{
     packet::{PacketSocket, SockAddrLl},
     pidfd::PidFd,
     pipe::Pipe,
+};
+pub(crate) use self::{
+    fs::{resolve_open_file, with_fs_snapshot},
+    mount_table::{MountTableFile, MountTableFormat, MountTableSource},
 };
 use crate::{
     StarryError, StarryResult,
@@ -77,18 +77,30 @@ use crate::{
 /// File descriptions pin the backing inode and filesystem. Mount-local device
 /// numbers remain metadata only and must not split locks or FIFO channels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct InodeKey {
-    filesystem: FilesystemId,
-    inode: u64,
+pub enum InodeKey {
+    Filesystem {
+        filesystem: FilesystemId,
+        inode: u64,
+    },
+    Socket(u64),
 }
 
 impl InodeKey {
     fn for_location(location: &Location) -> Self {
-        Self {
+        Self::Filesystem {
             filesystem: location.mountpoint().filesystem_id(),
             inode: location.entry().inode(),
         }
     }
+}
+
+fn allocate_socket_inode() -> u64 {
+    static NEXT_INODE: AtomicU64 = AtomicU64::new(1);
+    NEXT_INODE
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+            next.checked_add(1)
+        })
+        .expect("socket inode space exhausted")
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -324,7 +336,7 @@ pub trait FileLike: Pollable + DowncastSync {
 
     /// Mount-independent inode identity for advisory file locks and cleanup.
     ///
-    /// Filesystem-backed descriptions, including named FIFOs, override this.
+    /// Filesystem-backed descriptions and sockets override this.
     /// `None` means this description does not expose an advisory-lock identity.
     fn inode_key(&self) -> Option<InodeKey> {
         None
@@ -688,6 +700,23 @@ scope_local::scope_local! {
 /// table lock or run descriptor destructors.
 pub fn current_fd_table() -> Arc<RawSpinRwLock<FileTable>> {
     FD_TABLE.clone_current().table
+}
+
+/// Pins one open description from the named thread's actual file table.
+///
+/// Scope access ends before taking the table lock. Remote inspection must not
+/// use the active task's lookup cache, especially after `unshare(CLONE_FILES)`.
+pub(crate) fn task_file_description(
+    task: &crate::task::UserTaskRef,
+    fd: u32,
+) -> StarryResult<Arc<dyn FileLike>> {
+    let table = task.as_thread().clone_scope_item(&FD_TABLE).table;
+    let description = table
+        .read()
+        .get(fd as usize)
+        .map(|descriptor| Arc::clone(&descriptor.inner))
+        .ok_or(StarryError::BadFileDescriptor)?;
+    Ok(description)
 }
 
 #[cfg(all(test, axtest))]

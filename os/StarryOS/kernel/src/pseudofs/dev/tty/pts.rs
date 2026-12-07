@@ -9,7 +9,7 @@ use flatten_objects::FlattenObjects;
 
 use crate::{
     StarryError, StarryResult,
-    device::DeviceNode,
+    device::{DeviceFamily, DeviceNode, RegisteredDeviceFamily},
     pseudofs::{
         NodeOpsMux, SimpleDirOps, SimpleFs,
         dev::tty::{Ptmx, pty::PtyDriver},
@@ -21,7 +21,9 @@ use crate::{
 #[derive(Clone, Copy)]
 pub(crate) struct DevPtsOptions {
     pub(crate) slave_mode: NodePermission,
-    pub(crate) slave_gid: u32,
+    /// Absent IDs follow the filesystem identity of each ptmx opener.
+    pub(crate) slave_uid: Option<u32>,
+    pub(crate) slave_gid: Option<u32>,
     pub(crate) ptmx_mode: NodePermission,
 }
 
@@ -30,7 +32,8 @@ impl DevPtsOptions {
     pub(crate) const fn root() -> Self {
         Self {
             slave_mode: NodePermission::from_bits_truncate(0o666),
-            slave_gid: 0,
+            slave_uid: None,
+            slave_gid: None,
             ptmx_mode: NodePermission::from_bits_truncate(0o666),
         }
     }
@@ -39,7 +42,8 @@ impl DevPtsOptions {
     pub(crate) const fn mounted() -> Self {
         Self {
             slave_mode: NodePermission::from_bits_truncate(0o600),
-            slave_gid: 0,
+            slave_uid: None,
+            slave_gid: None,
             ptmx_mode: NodePermission::empty(),
         }
     }
@@ -51,6 +55,9 @@ const PTY_SLOTS: usize = 16;
 /// PTY index space and mount options owned by one devpts filesystem instance.
 pub(crate) struct PtsInstance {
     options: DevPtsOptions,
+    master_family: RegisteredDeviceFamily,
+    slave_family: RegisteredDeviceFamily,
+    ptmx_family: RegisteredDeviceFamily,
     table: RawSpinLock<FlattenObjects<Arc<DeviceNode>, PTY_SLOTS>>,
     /// Slaves that outlived their master: the node is gone, the index is not
     /// yet free.
@@ -61,6 +68,9 @@ impl PtsInstance {
     pub(crate) fn new(options: DevPtsOptions) -> Arc<Self> {
         Arc::new(Self {
             options,
+            master_family: DeviceFamily::character(128, "ptm").register(),
+            slave_family: DeviceFamily::character(136, "pts").register(),
+            ptmx_family: super::super::PTMX_FAMILY.register(),
             table: RawSpinLock::new(FlattenObjects::new()),
             hidden: RawSpinLock::new([false; PTY_SLOTS]),
         })
@@ -86,7 +96,12 @@ impl PtsInstance {
         drop(removed);
     }
 
-    pub(crate) fn add_slave(&self, fs: Arc<SimpleFs>, pty: Arc<PtyDriver>) -> StarryResult<u32> {
+    pub(crate) fn add_slave(
+        &self,
+        fs: Arc<SimpleFs>,
+        pty: Arc<PtyDriver>,
+        owner: (u32, u32),
+    ) -> StarryResult<u32> {
         let options = self.options;
         let terminal = pty.terminal.clone();
         let device = DeviceNode::new(
@@ -97,7 +112,10 @@ impl PtsInstance {
         );
         device.update_metadata(MetadataUpdate {
             mode: Some(options.slave_mode),
-            owner: Some((0, options.slave_gid)),
+            owner: Some((
+                options.slave_uid.unwrap_or(owner.0),
+                options.slave_gid.unwrap_or(owner.1),
+            )),
             ..MetadataUpdate::default()
         })?;
 
@@ -109,7 +127,7 @@ impl PtsInstance {
         table
             .get(pty_number as usize)
             .unwrap()
-            .set_device_id(DeviceId::new(136, pty_number));
+            .set_device_id(self.slave_family.device_id(pty_number));
         Ok(pty_number)
     }
 
@@ -118,7 +136,7 @@ impl PtsInstance {
         let device = DeviceNode::new(
             fs,
             SpecialNodeKind::CharacterDevice,
-            DeviceId::new(5, 2),
+            self.ptmx_family.device_id(2),
             Arc::new(Ptmx::Devpts),
         );
         device.update_metadata(MetadataUpdate {
@@ -140,14 +158,18 @@ impl PtsDir {
         Self { fs, instance }
     }
 
-    pub(super) fn open_pty(&self, location: &Location) -> StarryResult<Location> {
+    pub(super) fn open_pty(
+        &self,
+        location: &Location,
+        owner: (u32, u32),
+    ) -> StarryResult<Location> {
         let (master, slave, link) = super::pty::create_pty_pair();
-        let number = self.instance.add_slave(self.fs.clone(), slave)?;
+        let number = self.instance.add_slave(self.fs.clone(), slave, owner)?;
         link.bind(&self.instance, number);
         let master = DeviceNode::new(
             self.fs.clone(),
             SpecialNodeKind::CharacterDevice,
-            DeviceId::new(128, number),
+            self.instance.master_family.device_id(number),
             master,
         );
         let entry = DirEntry::new_special(

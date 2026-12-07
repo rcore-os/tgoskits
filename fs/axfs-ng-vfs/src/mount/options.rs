@@ -7,6 +7,18 @@ bitflags::bitflags! {
         const NO_DEV = 1 << 2;
         const NO_EXEC = 1 << 3;
     }
+
+    /// Constraints inherited by a mount crossing an ownership boundary.
+    /// Attribute locks survive copies; the attachment lock belongs to an edge.
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub struct MountLocks: u8 {
+        const READ_ONLY = MountFlags::READ_ONLY.bits();
+        const NO_SUID = MountFlags::NO_SUID.bits();
+        const NO_DEV = MountFlags::NO_DEV.bits();
+        const NO_EXEC = MountFlags::NO_EXEC.bits();
+        const ATTACHMENT = 1 << 4;
+        const ATIME = 1 << 5;
+    }
 }
 
 /// Access time policy for a mount.

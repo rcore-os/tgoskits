@@ -43,3 +43,16 @@ bind = "127.0.0.1"
 port = 18382
 body_size = 20971520
 body_byte = 97
+
+# A real key event verifies the timestamp domain chosen by evdev clients.
+[[qmp_steps]]
+subcase = "evdev-test-evdev-minor"
+ready_regex = '(?m)^EVDEV_CLOCK_READY\s*$'
+
+[[qmp_steps.commands]]
+execute = "input-send-event"
+arguments = { events = [{ type = "key", data = { down = true, key = { type = "qcode", data = "f10" } } }] }
+
+[[qmp_steps.commands]]
+execute = "input-send-event"
+arguments = { events = [{ type = "key", data = { down = false, key = { type = "qcode", data = "f10" } } }] }

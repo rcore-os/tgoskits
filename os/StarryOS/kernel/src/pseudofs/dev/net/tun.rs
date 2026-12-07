@@ -11,11 +11,11 @@ use ax_net::{InterfaceKind, TunShared};
 use axfs_ng_vfs::{NodeFlags, VfsError, VfsResult};
 use axpoll::{IoEvents, Pollable, SharedRegistrationSink};
 use bytemuck::{Pod, Zeroable};
-use linux_raw_sys::general::CAP_NET_ADMIN;
+use linux_raw_sys::general::{CAP_NET_ADMIN, O_EXCL};
 
 use crate::{
     StarryError,
-    device::DeviceDriver,
+    device::{DeviceDriver, DeviceOpen, DeviceOpenAction},
     mm::UserPtr,
     sync::{Mutex, RawSpinLock},
     task::UserTaskRef,
@@ -36,6 +36,9 @@ const IFF_VNET_HDR: u16 = 0x4000;
 const IFF_TUN_EXCL: u16 = 0x8000;
 /// `TUN_FEATURES` this driver implements; `IFF_ONE_QUEUE` is a no-op in Linux.
 const TUN_FEATURES: u16 = IFF_NO_PI | IFF_ONE_QUEUE;
+const TUN_NODE_FLAGS: NodeFlags = NodeFlags::NON_CACHEABLE
+    .union(NodeFlags::STREAM)
+    .union(NodeFlags::PACKET);
 /// `TUN_FEATURES` Linux offers that are not implemented. Refusing them keeps a
 /// caller from assuming virtio headers or several queues.
 const UNSUPPORTED_FEATURES: u16 = IFF_VNET_HDR | IFF_MULTI_QUEUE | IFF_NAPI | IFF_NAPI_FRAGS;
@@ -77,6 +80,34 @@ struct Attachment {
 
 pub(super) struct TunFile {
     attachment: RawSpinLock<Option<Attachment>>,
+}
+
+/// The inode names a clone device; attachments belong to its open descriptions.
+pub(super) struct TunDevice;
+
+impl DeviceDriver for TunDevice {
+    fn open_file(
+        &self,
+        _current: &UserTaskRef,
+        file: ax_fs_ng::File,
+        flags: u32,
+    ) -> crate::StarryResult<DeviceOpenAction> {
+        let session = DeviceOpen::new(Arc::new(TunFile::new()), flags & O_EXCL != 0)?;
+        let file = crate::file::File::new_device(file, flags, session)?;
+        Ok(DeviceOpenAction::Session(Arc::new(file)))
+    }
+
+    fn read_at(&self, _buf: &mut [u8], _offset: u64) -> VfsResult<usize> {
+        Err(VfsError::BadFileDescriptor)
+    }
+
+    fn write_at(&self, _buf: &[u8], _offset: u64) -> VfsResult<usize> {
+        Err(VfsError::BadFileDescriptor)
+    }
+
+    fn flags(&self) -> NodeFlags {
+        TUN_NODE_FLAGS
+    }
 }
 
 impl TunFile {
@@ -289,7 +320,7 @@ impl DeviceDriver for TunFile {
     }
 
     fn flags(&self) -> NodeFlags {
-        NodeFlags::NON_CACHEABLE | NodeFlags::STREAM | NodeFlags::PACKET
+        TUN_NODE_FLAGS
     }
 
     fn close(&self, _exclusive: bool) {

@@ -5,6 +5,9 @@ use std::{
 };
 
 use anyhow::bail;
+
+mod commands;
+pub(crate) use commands::{QmpCommand, execute_commands};
 const QMP_CONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 const QMP_CONNECT_RETRIES: usize = 10;
 const QMP_EXIT_WAIT: Duration = Duration::from_secs(4);

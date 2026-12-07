@@ -170,7 +170,7 @@ pub(super) fn prepare(qemu: &mut QemuConfig, case: &AxvisorQemuCase) -> Result<H
         .initramfs
         .as_ref()
         .map(|p| PathBuf::from(p).with_extension("configs"));
-    let guard = QemuChecks::start(qemu, move |serial, group_deadline, stop| {
+    let guard = QemuChecks::start(qemu, move |serial, group_deadline, stop, _qmp| {
         let mut output = Vec::new();
         for (index, member) in members.into_iter().enumerate() {
             let start = if index == 0 {

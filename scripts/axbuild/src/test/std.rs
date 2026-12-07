@@ -6,12 +6,19 @@ use clap::Args;
 
 use crate::support::{git::IncrementalPackageSelection, process::run_cargo_output};
 
+mod shard;
+
+use shard::StdTestShard;
+
 const STD_CRATES_CSV: &str = "scripts/test/std_crates.csv";
 #[derive(Args, Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct StdTestArgs {
     /// Run std tests only for workspace packages affected since the git ref
     #[arg(long, value_name = "REF")]
     pub(crate) since: Option<String>,
+    /// Run one 1-based partition of the selected packages, keeping all profiles together
+    #[arg(long, value_name = "INDEX/TOTAL")]
+    pub(crate) shard: Option<StdTestShard>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -266,13 +273,24 @@ pub(crate) fn run_std_test_command(args: &StdTestArgs) -> anyhow::Result<()> {
         }
     };
 
+    let packages = if let Some(shard) = args.shard {
+        println!("selecting std test shard {shard} after package selection");
+        shard.select(packages)
+    } else {
+        packages
+    };
+
     println!(
         "running std tests for {} package(s) from {}",
         packages.len(),
         csv_path.display()
     );
     if packages.is_empty() {
-        println!("no affected std test packages selected");
+        if args.shard.is_some() {
+            println!("no std test packages selected for this shard");
+        } else {
+            println!("no affected std test packages selected");
+        }
         return Ok(());
     }
 
@@ -590,16 +608,46 @@ mod tests {
     }
 
     #[test]
-    fn incremental_selection_keeps_affected_whitelist_order() {
-        let packages = ["ax-api", "ax-hal", "ax-task"].map(str::to_string).to_vec();
+    fn incremental_shards_preserve_profiles_and_collect_failures() {
+        let root = PathBuf::from("/tmp/workspace");
+        let packages = ["alpha", "ax-driver", "beta", "gamma"]
+            .map(str::to_string)
+            .to_vec();
         let selection = IncrementalPackageSelection::Packages {
-            changed: vec!["ax-task".to_string()],
-            affected: vec!["ax-task".to_string(), "ax-api".to_string()],
+            changed: vec!["gamma".to_string()],
+            affected: ["gamma", "alpha", "ax-driver"].map(str::to_string).to_vec(),
         };
-
         let selected = select_std_packages(packages, &selection);
-
-        assert_eq!(selected, vec!["ax-api".to_string(), "ax-task".to_string()]);
+        assert_eq!(selected, ["alpha", "ax-driver", "gamma"]);
+        let failing_runner = || {
+            FakeCargoRunner::succeeding()
+                .with_status(CargoTestInvocation::default_for("alpha"), false)
+                .with_status(CargoTestInvocation::default_for("gamma"), false)
+        };
+        let mut unsharded = failing_runner();
+        let failed = run_std_tests(&mut unsharded, &root, &selected).unwrap();
+        assert_eq!(failed, ["alpha", "gamma"]);
+        let expected = unsharded.invocations.into_iter().collect::<HashSet<_>>();
+        for total in [2, 5] {
+            let mut executed = HashSet::new();
+            let mut failed_shards = Vec::new();
+            for index in 1..=total {
+                let shard = format!("{index}/{total}").parse::<StdTestShard>().unwrap();
+                let mut runner = failing_runner();
+                failed_shards.extend(
+                    run_std_tests(&mut runner, &root, &shard.select(selected.clone())).unwrap(),
+                );
+                for invocation in runner.invocations {
+                    assert!(
+                        executed.insert(invocation),
+                        "profiles must run in one shard only"
+                    );
+                }
+            }
+            assert_eq!(executed, expected);
+            failed_shards.sort();
+            assert_eq!(failed_shards, failed);
+        }
     }
 
     #[test]

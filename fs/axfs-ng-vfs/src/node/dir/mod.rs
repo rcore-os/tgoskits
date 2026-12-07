@@ -214,6 +214,12 @@ impl CreateAttr {
 }
 
 pub trait DirNodeOps: NodeOps {
+    /// Whether this immutable directory can never contain ordinary entries.
+    /// This is a structural guarantee, not a snapshot of its current contents.
+    fn is_permanently_empty(&self) -> bool {
+        false
+    }
+
     /// Queries allocated mappings for a filesystem-backed directory inode.
     fn map_extents(
         &self,
@@ -305,6 +311,15 @@ pub trait DirNodeOps: NodeOps {
         Ok(has_children)
     }
 
+    /// Classifies a nonempty directory encountered by `rmdir` preflight.
+    ///
+    /// This is queried only after [`Self::has_children`] reports children. It
+    /// does not authorize removal: the parent mutation backend must still
+    /// recheck its own removal conditions when unlinking the entry.
+    fn nonempty_rmdir_error(&self) -> VfsError {
+        VfsError::DirectoryNotEmpty
+    }
+
     /// Returns the directory's mutation operations or the reason it cannot be changed.
     fn mut_ops(&self) -> VfsResult<&dyn DirMutOps> {
         Err(VfsError::OperationNotPermitted)
@@ -326,8 +341,9 @@ pub trait DirMutOps: Send + Sync {
 
     /// Unlinks a directory entry by name.
     ///
-    /// If the entry is a non-empty directory, it should return `ENOTEMPTY`
-    /// error.
+    /// The backend must check directory removal conditions together with the
+    /// mutation and reject nonempty directories with its filesystem-specific
+    /// error. The caller's preflight snapshot is not an atomic admission grant.
     fn unlink(&self, name: &str, is_dir: bool) -> VfsResult<()>;
 
     /// Renames a directory entry, replacing the original entry (dst) if it
@@ -393,6 +409,7 @@ impl Default for OpenOptions {
 
 pub struct DirNode {
     ops: Arc<dyn DirNodeOps>,
+    permanently_empty: bool,
     cache: RawSpinLock<DirectoryCache>,
     pub(crate) mountpoint: RawSpinLock<Option<Arc<Mountpoint>>>,
 }
@@ -413,8 +430,10 @@ impl From<DirNode> for Arc<dyn NodeOps> {
 
 impl DirNode {
     pub fn new(ops: Arc<dyn DirNodeOps>) -> Self {
+        let permanently_empty = ops.is_permanently_empty();
         Self {
             ops,
+            permanently_empty,
             cache: RawSpinLock::new(DirectoryCache::default()),
             mountpoint: RawSpinLock::new(None),
         }
@@ -422,6 +441,11 @@ impl DirNode {
 
     pub fn inner(&self) -> &Arc<dyn DirNodeOps> {
         &self.ops
+    }
+
+    /// Returns the backend's structural guarantee captured at construction.
+    pub fn is_permanently_empty(&self) -> bool {
+        self.permanently_empty
     }
 
     pub fn downcast<T: DirNodeOps>(&self) -> VfsResult<Arc<T>> {
@@ -510,6 +534,11 @@ impl DirNode {
     /// Returns whether the directory contains children.
     pub fn has_children(&self) -> VfsResult<bool> {
         self.ops.has_children()
+    }
+
+    /// Classifies a nonempty target for directory-removal preflight.
+    pub fn nonempty_rmdir_error(&self) -> VfsError {
+        self.ops.nonempty_rmdir_error()
     }
 
     /// Creates a directory entry with all of its inode-specific information.

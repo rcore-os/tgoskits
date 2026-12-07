@@ -763,6 +763,12 @@ impl CachedFile {
     pub fn location(&self) -> &Location {
         &self.location
     }
+
+    /// Rebinds the metadata path without replacing the shared I/O/cache owner.
+    pub(crate) fn into_private_backing(mut self) -> VfsResult<Self> {
+        self.location = self.location.clone_private_backing()?;
+        Ok(self)
+    }
 }
 
 impl CacheIo {

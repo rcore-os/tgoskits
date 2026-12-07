@@ -56,7 +56,30 @@ pub struct FileExtentMap {
     pub complete: bool,
 }
 
+bitflags::bitflags! {
+    /// Data access already authorized for one regular-file open.
+    ///
+    /// An empty mode preserves status-only opens. Path-only opens do not call
+    /// the open hook, and append or truncate does not add write access here.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct OpenAccess: u8 {
+        /// The description permits reads.
+        const READ = 1;
+        /// The description permits writes.
+        const WRITE = 2;
+    }
+}
+
 pub trait RegularFileOps: NodeOps {
+    /// Creates operations for one new open file description after access checks.
+    ///
+    /// The original location keeps pathname, mount and inode identity. New opens
+    /// get independent operations; duplicated handles share them. `None` keeps
+    /// inode-owned operations. Path-only opens never invoke this hook.
+    fn open(&self, _access: OpenAccess) -> VfsResult<Option<FileNode>> {
+        Ok(None)
+    }
+
     /// Reads a number of bytes starting from a given offset.
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize>;
 

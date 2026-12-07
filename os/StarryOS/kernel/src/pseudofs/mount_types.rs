@@ -1,12 +1,11 @@
-use alloc::boxed::Box;
-use core::num::NonZeroU64;
+use alloc::{boxed::Box, sync::Arc};
 
-use ax_cgroup::CgroupPin;
+use ax_cgroup::CgroupNode;
 use ax_lazyinit::LazyInit;
-use axfs_backends::{memory, overlay::OverlayMount};
+use axfs_backends::overlay::OverlayMount;
 use axfs_ng_vfs::{
-    Filesystem, FilesystemType, MetadataUpdate, MountConfigContext, MountParameter, MountRequest,
-    NodePermission, VfsError, VfsResult,
+    Filesystem, FilesystemType, MountConfigContext, MountParameter, MountRequest, NodePermission,
+    VfsError, VfsResult,
 };
 
 use super::{
@@ -14,7 +13,58 @@ use super::{
     dev::{new_devptsfs, tty::DevPtsOptions},
     proc::new_procfs,
 };
-use crate::task::{PidNamespaceRef, current_user_task};
+use crate::{
+    namespace::ROOT_USER_NS,
+    task::{PidNamespaceRef, current_user_task},
+};
+
+mod authority;
+mod memory;
+
+pub(crate) use authority::{context_owner, filesystem_owner, mounted_filesystem_owner};
+use authority::{local_context, wrap_context};
+pub(super) use authority::{proc_instance, sysfs_instance};
+
+use self::memory::MemoryMount;
+
+struct SysfsMount {
+    namespace: Arc<crate::sync::RawSpinLock<crate::namespace::NetNamespace>>,
+}
+
+impl SysfsMount {
+    fn open() -> VfsResult<Box<dyn MountConfigContext>> {
+        let task = current_user_task();
+        let namespace = task
+            .as_thread()
+            .proc_data
+            .namespace_snapshot()
+            .net_ns
+            .clone();
+        let owner = namespace.lock_irqsave().user_namespace().clone();
+        if !task
+            .as_thread()
+            .cred()
+            .has_cap_in(&owner, linux_raw_sys::general::CAP_SYS_ADMIN)
+        {
+            return Err(VfsError::OperationNotPermitted);
+        }
+        Ok(wrap_context(
+            Box::new(Self { namespace }),
+            owner,
+            ROOT_USER_NS.clone(),
+        ))
+    }
+}
+
+impl MountConfigContext for SysfsMount {
+    fn configure(&mut self, _parameter: MountParameter<'_>) -> VfsResult<()> {
+        Err(VfsError::InvalidInput)
+    }
+
+    fn create(self: Box<Self>, request: MountRequest<'_>) -> VfsResult<Filesystem> {
+        Ok(super::sysfs::new_sysfs_in(self.namespace, request.readonly))
+    }
+}
 
 struct PseudoFilesystemType {
     name: &'static str,
@@ -34,19 +84,15 @@ impl FilesystemType for PseudoFilesystemType {
 static PSEUDO_FILESYSTEMS: &[PseudoFilesystemType] = &[
     PseudoFilesystemType {
         name: "tmpfs",
-        create_context: || {
-            Ok(Box::new(MemoryMount::new(MemoryStorage::Tmpfs(
-                TmpfsLimits::default(),
-            ))))
-        },
+        create_context: || local_context(Box::new(MemoryMount::tmpfs())),
     },
     PseudoFilesystemType {
         name: "ramfs",
-        create_context: || Ok(Box::new(MemoryMount::new(MemoryStorage::Ramfs))),
+        create_context: || local_context(Box::new(MemoryMount::ramfs())),
     },
     PseudoFilesystemType {
         name: "devpts",
-        create_context: || Ok(Box::new(DevPtsMount(DevPtsOptions::mounted()))),
+        create_context: || local_context(Box::new(DevPtsMount(DevPtsOptions::mounted()))),
     },
     PseudoFilesystemType {
         name: "devtmpfs",
@@ -54,13 +100,18 @@ static PSEUDO_FILESYSTEMS: &[PseudoFilesystemType] = &[
     },
     PseudoFilesystemType {
         name: "sysfs",
-        create_context: || SharedMount::open(&SYSFS),
+        create_context: SysfsMount::open,
     },
     PseudoFilesystemType {
         name: "proc",
         create_context: || {
             let pid_namespace = current_user_task().as_thread().active_pid_namespace();
-            Ok(Box::new(NamespaceMount::Proc(pid_namespace)))
+            let owner = pid_namespace.user_namespace().clone();
+            Ok(wrap_context(
+                Box::new(NamespaceMount::Proc(pid_namespace)),
+                owner.clone(),
+                owner,
+            ))
         },
     },
     PseudoFilesystemType {
@@ -68,7 +119,7 @@ static PSEUDO_FILESYSTEMS: &[PseudoFilesystemType] = &[
         create_context: || {
             let task = current_user_task();
             let snapshot = task.as_thread().proc_data.namespace_snapshot();
-            let root = snapshot.cgroup_ns.lock_irqsave().pin_root();
+            let root = snapshot.cgroup_ns.lock_irqsave().root();
             Ok(Box::new(NamespaceMount::Cgroup(root)))
         },
     },
@@ -92,38 +143,36 @@ static PSEUDO_FILESYSTEMS: &[PseudoFilesystemType] = &[
 ];
 
 static DEVTMPFS: LazyInit<Filesystem> = LazyInit::new();
-static SYSFS: LazyInit<Filesystem> = LazyInit::new();
 static MQUEUE: LazyInit<Filesystem> = LazyInit::new();
 static DEBUGFS: LazyInit<Filesystem> = LazyInit::new();
 
 pub(super) fn register(
     devtmpfs: Filesystem,
-    sysfs: Filesystem,
     mqueue: Filesystem,
     debugfs: Filesystem,
 ) -> VfsResult<()> {
     DEVTMPFS.init_once(devtmpfs);
-    SYSFS.init_once(sysfs);
     MQUEUE.init_once(mqueue);
     DEBUGFS.init_once(debugfs);
     let registry = ax_fs_ng::filesystem_domain().filesystem_types();
     for filesystem in PSEUDO_FILESYSTEMS {
         registry.register(filesystem)?;
     }
-    #[cfg(any(feature = "ext4", feature = "fat"))]
+    axfs_backends::register_squashfs()?;
     for filesystem in BLOCK_FILESYSTEMS {
         registry.register(filesystem)?;
     }
     Ok(())
 }
 
-#[cfg(any(feature = "ext4", feature = "fat"))]
 struct BlockMountType {
     kind: ax_fs_ng::BlockFilesystemType,
 }
 
-#[cfg(any(feature = "ext4", feature = "fat"))]
 static BLOCK_FILESYSTEMS: &[BlockMountType] = &[
+    BlockMountType {
+        kind: ax_fs_ng::BlockFilesystemType::new("squashfs"),
+    },
     #[cfg(feature = "ext4")]
     BlockMountType {
         kind: ax_fs_ng::BlockFilesystemType::new("ext4"),
@@ -134,7 +183,6 @@ static BLOCK_FILESYSTEMS: &[BlockMountType] = &[
     },
 ];
 
-#[cfg(any(feature = "ext4", feature = "fat"))]
 impl FilesystemType for BlockMountType {
     fn name(&self) -> &'static str {
         self.kind.name()
@@ -149,10 +197,8 @@ impl FilesystemType for BlockMountType {
     }
 }
 
-#[cfg(any(feature = "ext4", feature = "fat"))]
 struct BlockMount(ax_fs_ng::BlockFilesystemType);
 
-#[cfg(any(feature = "ext4", feature = "fat"))]
 impl MountConfigContext for BlockMount {
     fn configure(&mut self, _parameter: MountParameter<'_>) -> VfsResult<()> {
         Err(VfsError::InvalidInput)
@@ -184,7 +230,7 @@ impl MountConfigContext for BlockMount {
 
 enum NamespaceMount {
     Proc(PidNamespaceRef),
-    Cgroup(CgroupPin),
+    Cgroup(Arc<CgroupNode>),
 }
 
 impl MountConfigContext for NamespaceMount {
@@ -195,7 +241,7 @@ impl MountConfigContext for NamespaceMount {
     fn create(self: Box<Self>, request: MountRequest<'_>) -> VfsResult<Filesystem> {
         let filesystem = match *self {
             Self::Proc(namespace) => new_procfs(namespace),
-            Self::Cgroup(root) => new_cgroup2fs(root),
+            Self::Cgroup(root) => new_cgroup2fs(root)?,
         };
         filesystem.set_readonly(request.readonly);
         Ok(filesystem)
@@ -222,75 +268,6 @@ impl MountConfigContext for SharedMount {
     }
 }
 
-#[derive(Default)]
-struct TmpfsLimits {
-    size: Option<u64>,
-    inodes: Option<NonZeroU64>,
-}
-
-enum MemoryStorage {
-    Tmpfs(TmpfsLimits),
-    Ramfs,
-}
-
-struct MemoryMount {
-    storage: MemoryStorage,
-    mode: NodePermission,
-    owner: (u32, u32),
-}
-
-impl MemoryMount {
-    fn new(storage: MemoryStorage) -> Self {
-        Self {
-            storage,
-            mode: NodePermission::from_bits_truncate(0o755),
-            owner: (0, 0),
-        }
-    }
-}
-
-impl MountConfigContext for MemoryMount {
-    fn configure(&mut self, parameter: MountParameter<'_>) -> VfsResult<()> {
-        let MountParameter::Value { key, value } = parameter else {
-            return Err(VfsError::InvalidInput);
-        };
-        match (&mut self.storage, key) {
-            (_, "mode") => self.mode = parse_mode(value)?,
-            (MemoryStorage::Tmpfs(_), "uid") => {
-                self.owner.0 = value.parse().map_err(|_| VfsError::InvalidInput)?;
-            }
-            (MemoryStorage::Tmpfs(_), "gid") => {
-                self.owner.1 = value.parse().map_err(|_| VfsError::InvalidInput)?;
-            }
-            (MemoryStorage::Tmpfs(limits), "size") => limits.size = Some(parse_tmpfs_size(value)?),
-            (MemoryStorage::Tmpfs(limits), "nr_inodes") => {
-                let limit = parse_scaled_integer(value)?;
-                // Linux reserves 1024 bytes of inode accounting per entry.
-                if limit > (usize::MAX / 1024) as u64 {
-                    return Err(VfsError::InvalidInput);
-                }
-                limits.inodes = NonZeroU64::new(limit);
-            }
-            _ => return Err(VfsError::InvalidInput),
-        }
-        Ok(())
-    }
-
-    fn create(self: Box<Self>, request: MountRequest<'_>) -> VfsResult<Filesystem> {
-        let filesystem = match self.storage {
-            MemoryStorage::Tmpfs(limits) => memory::tmpfs_with_limits(limits.size, limits.inodes),
-            MemoryStorage::Ramfs => memory::ramfs(),
-        };
-        filesystem.root_dir().update_metadata(MetadataUpdate {
-            mode: Some(self.mode),
-            owner: Some(self.owner),
-            ..Default::default()
-        })?;
-        filesystem.set_readonly(request.readonly);
-        Ok(filesystem)
-    }
-}
-
 struct DevPtsMount(DevPtsOptions);
 
 impl MountConfigContext for DevPtsMount {
@@ -299,8 +276,21 @@ impl MountConfigContext for DevPtsMount {
             // Linux accepts this historical spelling; every mount is a fresh instance.
             MountParameter::Flag("newinstance") => {}
             MountParameter::Value { key: "mode", value } => self.0.slave_mode = parse_mode(value)?,
-            MountParameter::Value { key: "gid", value } => {
-                self.0.slave_gid = value.parse().map_err(|_| VfsError::InvalidInput)?;
+            MountParameter::Value {
+                key: key @ ("uid" | "gid"),
+                value,
+            } => {
+                let id = parse_mount_id(value)?;
+                let task = current_user_task();
+                let credentials = task.as_thread().cred();
+                let namespace = credentials.user_namespace().lock();
+                if key == "uid" {
+                    self.0.slave_uid =
+                        Some(namespace.to_kernel_uid(id).ok_or(VfsError::InvalidInput)?);
+                } else {
+                    self.0.slave_gid =
+                        Some(namespace.to_kernel_gid(id).ok_or(VfsError::InvalidInput)?);
+                }
             }
             MountParameter::Value {
                 key: "ptmxmode",
@@ -323,47 +313,28 @@ fn parse_mode(value: &str) -> VfsResult<NodePermission> {
     NodePermission::from_bits(mode).ok_or(VfsError::InvalidInput)
 }
 
-fn parse_tmpfs_size(value: &str) -> VfsResult<u64> {
-    const PAGE_SIZE: u64 = 4096;
-
-    let bytes = if let Some(percent) = value.strip_suffix('%') {
-        let percent = percent.parse::<u64>().map_err(|_| VfsError::InvalidInput)?;
-        if percent == 0 || percent > 100 {
-            return Err(VfsError::InvalidInput);
-        }
-        let total_pages = (ax_runtime::hal::mem::total_ram_size() as u64).div_ceil(PAGE_SIZE);
-        total_pages
-            .checked_mul(percent)
-            .ok_or(VfsError::InvalidInput)?
-            .div_ceil(100)
-            .checked_mul(PAGE_SIZE)
-            .ok_or(VfsError::InvalidInput)?
+fn parse_mount_id(value: &str) -> VfsResult<u32> {
+    // Linux fs_param_is_uid/gid uses kstrtouint with base zero: one optional
+    // plus and final newline, hexadecimal prefix, or octal leading zero.
+    let value = value.strip_suffix('\n').unwrap_or(value);
+    let value = value.strip_prefix('+').unwrap_or(value);
+    let (digits, radix) = if let Some(hex) = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+    {
+        (hex, 16)
+    } else if value.starts_with('0') {
+        (value, 8)
     } else {
-        parse_scaled_integer(value)?
+        (value, 10)
     };
-
-    if bytes == 0 {
+    // from_str_radix also accepts a plus; only the leading one above is valid.
+    if digits.starts_with('+') {
         return Err(VfsError::InvalidInput);
     }
-    bytes
-        .checked_add(PAGE_SIZE - 1)
-        .map(|size| size / PAGE_SIZE * PAGE_SIZE)
-        .ok_or(VfsError::InvalidInput)
-}
-
-fn parse_scaled_integer(value: &str) -> VfsResult<u64> {
-    let (number, multiplier) = match value.as_bytes().last().copied() {
-        Some(b'k' | b'K') => (&value[..value.len() - 1], 1_u64 << 10),
-        Some(b'm' | b'M') => (&value[..value.len() - 1], 1_u64 << 20),
-        Some(b'g' | b'G') => (&value[..value.len() - 1], 1_u64 << 30),
-        Some(b't' | b'T') => (&value[..value.len() - 1], 1_u64 << 40),
-        Some(b'p' | b'P') => (&value[..value.len() - 1], 1_u64 << 50),
-        Some(b'e' | b'E') => (&value[..value.len() - 1], 1_u64 << 60),
-        _ => (value, 1),
-    };
-    number
-        .parse::<u64>()
-        .map_err(|_| VfsError::InvalidInput)?
-        .checked_mul(multiplier)
-        .ok_or(VfsError::InvalidInput)
+    let id = u32::from_str_radix(digits, radix).map_err(|_| VfsError::InvalidInput)?;
+    if id == u32::MAX {
+        return Err(VfsError::InvalidInput);
+    }
+    Ok(id)
 }

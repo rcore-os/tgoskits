@@ -1002,7 +1002,7 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
         Err(VfsError::InvalidInput)
     ));
 
-    root_mount.set_readonly(true);
+    root_mount.set_readonly(true).unwrap();
     assert!(matches!(
         root.create(
             "blocked",
@@ -1020,7 +1020,7 @@ fn axfs_ng_vfs_mount_tree_rules_hold() {
         root.lookup_no_follow("transient").unwrap().inode(),
         transient.inode()
     );
-    root_mount.set_readonly(false);
+    root_mount.set_readonly(false).unwrap();
 
     let child_fs = new_fs(&domain, "childfs", false, 20, &["put-old", "inside"]);
     let mnt = root.lookup_no_follow("mnt").unwrap();
@@ -1487,14 +1487,15 @@ fn new_more_fs(
 
 #[test]
 fn independent_domains_reject_cross_domain_mounts() {
-    use axfs_ng_vfs::{Mountpoint, VfsDomain, VfsError};
+    use axfs_ng_vfs::{DetachedMount, MountOptions, Mountpoint, VfsDomain, VfsError};
 
     let first = VfsDomain::new();
     let second = VfsDomain::new();
     let first_fs = new_more_fs(&first, "first", false, 100, &["target"], &[]);
     let second_fs = new_more_fs(&second, "second", false, 200, &[], &[]);
     let root = Mountpoint::new_root(&first_fs);
-    let detached = Mountpoint::new_root(&second_fs);
+    let detached_handle = DetachedMount::new(&second_fs, "second", MountOptions::default());
+    let detached = detached_handle.root_location().mountpoint().clone();
     let target = root.root_location().lookup_no_follow("target").unwrap();
 
     assert!(matches!(
@@ -1506,7 +1507,7 @@ fn independent_domains_reject_cross_domain_mounts() {
         Err(VfsError::CrossesDevices)
     ));
     assert_eq!(
-        detached.attach_detached(&target),
+        detached_handle.attach(&target),
         Err(VfsError::CrossesDevices)
     );
     root.set_shared();
@@ -1618,7 +1619,14 @@ fn detached_file_mount_propagates_only_after_all_targets_are_validated() {
     use axfs_ng_vfs::{Mountpoint, VfsError};
 
     let domain = axfs_ng_vfs::VfsDomain::new();
-    let files = new_more_fs(&domain, "files", false, 100, &[], &["source", "target"]);
+    let files = new_more_fs(
+        &domain,
+        "files",
+        false,
+        100,
+        &[],
+        &["source", "target", "later"],
+    );
     let directories = new_more_fs(&domain, "directories", false, 200, &["target"], &[]);
     let source = Mountpoint::new_root(&files);
     let peer = Mountpoint::new_root(&files);
@@ -1630,6 +1638,7 @@ fn detached_file_mount_propagates_only_after_all_targets_are_validated() {
     let from = source.root_location().lookup_no_follow("source").unwrap();
     let target = source.root_location().lookup_no_follow("target").unwrap();
     let peer_target = peer.root_location().lookup_no_follow("target").unwrap();
+    let anonymous_target = target.clone_detached_mount(false).unwrap();
     let detached = from.clone_detached_mount(false).unwrap();
 
     assert_eq!(detached.attach(&target), Err(VfsError::NotADirectory));
@@ -1645,6 +1654,25 @@ fn detached_file_mount_propagates_only_after_all_targets_are_validated() {
         assert!(mounted.is_root_of_mount());
         assert!(mounted.entry().ptr_eq(from.entry()));
     }
+    assert!(
+        anonymous_target
+            .root_location()
+            .resolve_mountpoint()
+            .entry()
+            .ptr_eq(target.entry()),
+        "an anonymous peer keeps its original file view until attachment"
+    );
+
+    let later_target = source.root_location().lookup_no_follow("later").unwrap();
+    let later = from.clone_detached_mount(false).unwrap();
+    later.attach(&later_target).unwrap();
+    for parent in [&source, &peer] {
+        let mounted = parent.root_location().lookup_no_follow("later").unwrap();
+        assert!(mounted.is_root_of_mount());
+        assert!(mounted.entry().ptr_eq(from.entry()));
+    }
+    later_target.resolve_mountpoint().detach_mount().unwrap();
+    drop(later);
     drop(detached);
     target.resolve_mountpoint().detach_mount().unwrap();
     assert!(!peer_target.is_mountpoint());

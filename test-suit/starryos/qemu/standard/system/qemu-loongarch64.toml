@@ -26,7 +26,7 @@ args = [
 # The std/PIC test image must be loaded through the LoongArch UEFI handoff.
 uefi = true
 to_bin = true
-test_commands = ["exec /usr/bin/starry-run-system-tests --capture-failures"]
+test_commands = ["exec /usr/bin/starry-run-system-tests --capture-failures --live-control test-evdev-minor"]
 grouped_command_selection = "preserve_all"
 fail_regex = ['(?i)\bpanic(?:ked)?\b', "(?m)^lockdep fatal violation\\s*$", '(?m)^STARRY_GROUPED_TEST_FAILED:', 'simple-KMS (?:plane update had no staged pre-swap RDIF completion|disable ran without a successful pre-swap RDIF commit)']
 timeout = 1800
@@ -36,3 +36,16 @@ bind = "127.0.0.1"
 port = 18383
 body_size = 20971520
 body_byte = 97
+
+# A real key event verifies the timestamp domain chosen by evdev clients.
+[[qmp_steps]]
+subcase = "evdev-test-evdev-minor"
+ready_regex = '(?m)^EVDEV_CLOCK_READY\s*$'
+
+[[qmp_steps.commands]]
+execute = "input-send-event"
+arguments = { events = [{ type = "key", data = { down = true, key = { type = "qcode", data = "f10" } } }] }
+
+[[qmp_steps.commands]]
+execute = "input-send-event"
+arguments = { events = [{ type = "key", data = { down = false, key = { type = "qcode", data = "f10" } } }] }

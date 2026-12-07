@@ -145,8 +145,9 @@ pub use self::{
     readiness::poll_socket_io,
     router::NetDevStats,
     socket::{
-        CMsgData, ConnectStatus, IpCmsg, RecvFlags, RecvOptions, SendFlags, SendOptions, Shutdown,
-        Socket, SocketAddrEx, SocketCmsg, SocketOps, SocketWaitPolicy,
+        CMsgData, ConnectStatus, IpCmsg, Ipv4SendPacketInfo, RecvFlags, RecvOptions,
+        SendCredentials, SendFlags, SendOptions, Shutdown, Socket, SocketAddrEx, SocketCmsg,
+        SocketOps, SocketWaitPolicy,
     },
 };
 
@@ -735,7 +736,7 @@ pub fn init_vsock(
 
 fn poll_protocol_until_idle(budget: &mut ProtocolPollBudget) {
     loop {
-        let more = get_service().poll(&mut SOCKET_SET.inner.lock());
+        let more = get_service().poll(&mut SOCKET_SET.inner.lock(), &SOCKET_SET.udp_ingress);
         if let Some(reason) = budget.consume(ax_hal::time::monotonic_time_nanos()) {
             // The protocol executor runs on the protocol owner CPU, and the
             // executor thread is pinned there, so the current CPU is its owner.

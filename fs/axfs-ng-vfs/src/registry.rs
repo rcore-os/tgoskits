@@ -1,4 +1,5 @@
 use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
+use core::any::Any;
 
 use ax_sync::Mutex;
 
@@ -28,6 +29,12 @@ impl<'a> MountParameter<'a> {
 
 /// Backend-owned configuration for one filesystem creation.
 pub trait MountConfigContext: Send {
+    /// Returns immutable policy captured by the operating-system adapter when
+    /// opening this context. Portable backends do not supply adapter metadata.
+    fn metadata(&self) -> Option<&(dyn Any + Send + Sync)> {
+        None
+    }
+
     fn configure(&mut self, parameter: MountParameter<'_>) -> VfsResult<()>;
 
     /// Parses the legacy mount data using this filesystem's option grammar.

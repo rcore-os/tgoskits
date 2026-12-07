@@ -170,6 +170,32 @@ static int set_recv_ttl(int fd, int value)
     return 0;
 }
 
+/* Uses the existing three completed handshakes, not another connection batch. */
+static int expect_packet_info(int fd, int expected, const char *name)
+{
+    int value = -1;
+    socklen_t len = sizeof(value);
+    if (syscall(SYS_getsockopt, fd, IPPROTO_IP, IP_PKTINFO,
+                &value, &len) == 0 && value == expected && len == sizeof(value)) {
+        note_pass(name);
+        return 1;
+    }
+    char detail[128];
+    snprintf(detail, sizeof(detail), "value=%d len=%u errno=%d expected=%d",
+             value, (unsigned)len, errno, expected);
+    note_fail(name, detail);
+    return 0;
+}
+
+static int set_packet_info(int fd, int value)
+{
+    if (syscall(SYS_setsockopt, fd, IPPROTO_IP, IP_PKTINFO,
+                &value, sizeof(value)) == 0)
+        return 1;
+    note_fail("TCP IP_PKTINFO update", strerror(errno));
+    return 0;
+}
+
 static int recv_ttl_matches(int fd, int expected)
 {
     int got = -1;
@@ -401,11 +427,14 @@ static void test_tcp_receive_ttl_lifecycle(void)
         note_fail("create TCP receive TTL listener", strerror(errno));
         goto cleanup;
     }
-    if (!expect_recv_ttl(listener, 0, "fresh TCP receive TTL is disabled"))
+    if (!expect_packet_info(listener, 0, "fresh TCP packet info is disabled") ||
+        !expect_recv_ttl(listener, 0, "fresh TCP receive TTL is disabled"))
         goto cleanup;
     test_receive_ttl_optlen(listener, "TCP");
     duplicate = (int)syscall(SYS_dup, listener);
-    if (duplicate < 0 || !set_recv_ttl(duplicate, -7) ||
+    if (duplicate < 0 || !set_packet_info(duplicate, -7) ||
+        !expect_packet_info(listener, 1, "dup shares TCP packet info state") ||
+        !set_recv_ttl(duplicate, -7) ||
         !expect_recv_ttl(listener, 1, "dup shares TCP receive TTL state"))
         goto cleanup;
 
@@ -422,20 +451,24 @@ static void test_tcp_receive_ttl_lifecycle(void)
     }
 
     /* Two pending children preserve different completed-handshake values. */
-    if (!set_recv_ttl(listener, 0))
+    if (!set_packet_info(listener, 0) || !set_recv_ttl(listener, 0))
         goto cleanup;
     clients[0] = ready_tcp_client(&address, &ports[0]);
-    if (clients[0] < 0 || !readable(listener) || !set_recv_ttl(duplicate, 1))
+    /* Change packet info first: the following TTL update must not mask a
+     * missing packet-info freeze by taking the snapshot after the change. */
+    if (clients[0] < 0 || !readable(listener) || !set_packet_info(duplicate, 1) ||
+        !set_recv_ttl(duplicate, 1))
         goto cleanup;
     clients[1] = ready_tcp_client(&address, &ports[1]);
-    if (clients[1] < 0 || !set_recv_ttl(duplicate, 0))
+    if (clients[1] < 0 || !set_packet_info(duplicate, 0) ||
+        !set_recv_ttl(duplicate, 0))
         goto cleanup;
 
     const int inherited[] = {0, 1, 1};
     for (unsigned i = 0; i < 3; ++i) {
         if (i == 2) {
             /* No update after this handshake: exercise the unfrozen path. */
-            if (!set_recv_ttl(listener, 1))
+            if (!set_packet_info(listener, 1) || !set_recv_ttl(listener, 1))
                 goto cleanup;
             clients[2] = ready_tcp_client(&address, &ports[2]);
             if (clients[2] < 0)
@@ -461,7 +494,9 @@ static void test_tcp_receive_ttl_lifecycle(void)
         }
         seen[which] = 1;
         accepted[which] = fd;
-        if (!expect_recv_ttl(accepted[which], inherited[which],
+        if (!expect_packet_info(accepted[which], inherited[which],
+                                "accept inherits packet info at completed handshake") ||
+            !expect_recv_ttl(accepted[which], inherited[which],
                              "accept inherits the completed handshake option"))
             goto cleanup;
     }
@@ -469,7 +504,13 @@ static void test_tcp_receive_ttl_lifecycle(void)
     /* Verify both pending children before any further listener option changes. */
     for (unsigned which = 0; which < 3; ++which) {
         child_duplicate = (int)syscall(SYS_dup, accepted[which]);
-        if (child_duplicate < 0 || !set_recv_ttl(listener, 1) ||
+        if (child_duplicate < 0 || !set_packet_info(listener, 1) ||
+            !set_packet_info(child_duplicate, 0) ||
+            !expect_packet_info(accepted[which], 0, "accepted dup shares packet info") ||
+            !expect_packet_info(listener, 1, "child packet info is independent of listener") ||
+            !expect_packet_info(clients[which], 0, "packet info does not affect the peer") ||
+            !set_packet_info(child_duplicate, 1) ||
+            !set_recv_ttl(listener, 1) ||
             !set_recv_ttl(child_duplicate, 0) ||
             !expect_recv_ttl(accepted[which], 0, "accepted dup shares its own option") ||
             !expect_recv_ttl(listener, 1, "accepted option is independent of listener") ||

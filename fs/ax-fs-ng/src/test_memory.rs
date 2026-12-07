@@ -18,6 +18,7 @@ pub fn tmpfs_with_limits(bytes: Option<u64>, inodes: Option<NonZeroU64>) -> File
         filesystem_domain(),
         MemoryKind::Tmpfs { bytes, inodes },
         resident_file,
+        crate::os::wall_time,
     )
     .0
 }
@@ -28,12 +29,23 @@ pub fn tmpfs_with_handle() -> (Filesystem, Arc<MemoryFs>) {
         bytes: None,
         inodes: None,
     };
-    MemoryFs::create(filesystem_domain(), kind, resident_file)
+    MemoryFs::create(
+        filesystem_domain(),
+        kind,
+        resident_file,
+        crate::os::wall_time,
+    )
 }
 
 /// Creates an empty ramfs filesystem.
 pub fn ramfs() -> Filesystem {
-    MemoryFs::create(filesystem_domain(), MemoryKind::Ramfs, resident_file).0
+    MemoryFs::create(
+        filesystem_domain(),
+        MemoryKind::Ramfs,
+        resident_file,
+        crate::os::wall_time,
+    )
+    .0
 }
 
 fn resident_file(quota: QuotaCharge, data: &mut TypeMap) -> Box<dyn FileStorage> {

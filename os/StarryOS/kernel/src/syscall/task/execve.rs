@@ -248,9 +248,20 @@ fn do_execve(
     // pinned now, so the post-teardown commit phase doesn't re-resolve
     // the pathname (the FS could change while siblings are being reaped).
     let mut image_builder = new_user_image_builder()?;
-    let loaded_image = load_user_app(&mut image_builder, loc, &path, &args, &envs, &thr.cred())?;
+    let loaded_image = load_user_app(
+        &mut image_builder,
+        loc,
+        &path,
+        &args,
+        &envs,
+        crate::mm::ExecCredentialContext {
+            credentials: &thr.cred(),
+            no_new_privileges: thr.no_new_privs(),
+        },
+    )?;
     let prepared_image = image_builder.finish(loaded_image)?;
-    let (new_aspace, entry_point, user_stack_base, auxv) = prepared_image.into_parts();
+    let (new_aspace, entry_point, user_stack_base, auxv, prepared_credentials) =
+        prepared_image.into_parts();
 
     // Registration, runtime ownership and process metadata must all be ready
     // before the first sibling is killed, which is already irreversible.
@@ -358,6 +369,15 @@ fn do_execve(
     // Shared robust locks must report owner death before that mapping is lost.
     crate::task::release_robust_futexes(curr);
 
+    // Revoke inspection and parent-death policy before publishing the new
+    // image or credential. All fallible preparation and sibling teardown ended.
+    if !prepared_credentials.dumpable {
+        proc_data.set_dumpable(0);
+    }
+    if prepared_credentials.clear_parent_death_signal {
+        thr.set_pdeathsig(0);
+    }
+
     // Publish only this process's new MM. CLONE_VM peers keep their owner.
     commit_address_space_handoff(
         || proc_data.stage_memory_replacement(prepared_memory),
@@ -365,14 +385,11 @@ fn do_execve(
         |old_memory| old_memory.retire(),
     );
 
-    // PR_SET_KEEPCAPS is deliberately not inherited by a new executable
-    // image. Do this only after crossing the point of no return so a failed
-    // exec leaves the caller's credential state untouched.
-    let old_cred = thr.cred();
-    if old_cred.keep_capabilities() {
-        let mut new_cred = (*old_cred).clone();
-        new_cred.set_keep_capabilities(false);
-        thr.set_cred(new_cred);
+    // Publish the already prepared, namespace-scoped credential only after
+    // the executable image is committed. Failed exec retains the old snapshot.
+    thr.set_cred_single(prepared_credentials.credentials);
+    if prepared_credentials.dumpable {
+        proc_data.set_dumpable(1);
     }
 
     curr.set_name(&new_name);

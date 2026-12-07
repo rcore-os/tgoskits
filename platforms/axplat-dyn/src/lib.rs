@@ -30,3 +30,6 @@ pub use somehal::{ExecutionSnapshot, HandoffError, PhysicalRange};
 pub fn ipi_irq() -> ax_plat::irq::IrqId {
     somehal::irq::ipi_irq()
 }
+
+/// Resolves the boot console against assigned runtime serial numbers.
+pub use console::console_device_id_with_serial_index;

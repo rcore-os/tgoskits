@@ -88,16 +88,13 @@ ssh orangepi@<ip> '
 
 ## 释放租约
 
-启动 StarryOS 或 ArceOS 板卡运行前，结束 `board connect` 进程：
+启动 StarryOS 或 ArceOS 板卡运行前，在本会话 `board connect` 进入的 `ostool` 串口终端按 `Ctrl+A`，松开后再按 `x`，等待本地命令退出，再查询板卡状态：
 
 ```bash
-ps -ef | rg 'target/debug/tg-xtask board connect|cargo xtask board connect'
-kill <pid>
-sleep 2
 cargo xtask board ls
 ```
 
-只有板卡重新显示为可用时才继续。
+进程退出与服务端租约释放是两个阶段。只有本次占用的板卡重新显示为可用时才继续；若仍被占用，核对当前会话和租约状态，等待服务端确认释放，不用固定时长代替可用状态。不要结束其他会话持有的连接。
 
 ## StarryOS 板卡运行
 

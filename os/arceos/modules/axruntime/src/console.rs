@@ -66,7 +66,13 @@ pub(crate) fn activate_before_smp() -> ConsoleActivation {
 
     let runtimes = serial::runtimes();
     let tty_numbers = initialize_tty_numbers(runtimes);
-    let selection = select_runtime(runtimes, tty_numbers, ax_hal::console::device_id());
+    let selected = ax_hal::console::device_id_with_serial_index(|number| {
+        tty_numbers
+            .iter()
+            .position(|assigned| *assigned == Some(number))
+            .map(|index| runtimes[index].info().device_id)
+    });
+    let selection = select_runtime(runtimes, tty_numbers, selected);
     let (runtime_index, tty_number) = match selection {
         Ok(selection) => selection,
         Err(unavailable) => return use_raw_hal(unavailable),

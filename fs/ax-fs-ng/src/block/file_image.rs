@@ -24,6 +24,7 @@ impl FileImageDevice {
             return Err(VfsError::InvalidInput);
         }
         let name = backend.location().absolute_path()?.to_string();
+        let backend = backend.into_private_backing()?;
         Ok(Self {
             backend,
             name,
@@ -96,5 +97,66 @@ impl FsBlockDevice for FileImageDevice {
 
     fn flush(&mut self) -> BlockResult {
         self.backend.sync(false).map_err(|_| BlockError::Io)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::sync::Arc;
+
+    use axfs_ng_vfs::{CreateAttr, CreateSpec, Mountpoint, NodePermission};
+
+    use super::*;
+    use crate::{file::CachedFile, os::memory::test_support::with_test_page_provider};
+
+    #[test]
+    fn image_io_preserves_cache_while_releasing_its_source_mount_tree() {
+        with_test_page_provider(true, |_| {
+            let filesystem = crate::test_memory::tmpfs();
+            let filesystem_owner = filesystem.downgrade();
+            let source_mount = Mountpoint::new_root(&filesystem);
+            let source_tree = Arc::downgrade(&source_mount);
+            let root = source_mount.root_location();
+            let directory = root
+                .create(
+                    "images",
+                    CreateSpec::Directory,
+                    CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0),
+                )
+                .unwrap();
+            let location = directory
+                .create(
+                    "disk",
+                    CreateSpec::Regular,
+                    CreateAttr::new(NodePermission::from_bits_truncate(0o600), 0, 0),
+                )
+                .unwrap();
+            let cached = CachedFile::get_or_create(location).unwrap();
+            cached.write_at(&[0x31; SECTOR_SIZE][..], 0).unwrap();
+            let peer = cached.clone();
+            let mut image = FileImageDevice::new(FileBackend::Cached(cached), false).unwrap();
+            assert_eq!(image.name(), "/images/disk");
+
+            peer.write_at(&b"shared"[..], 7).unwrap();
+            let mut bytes = [0; SECTOR_SIZE];
+            image.read_block(0, &mut bytes).unwrap();
+            assert_eq!(&bytes[7..13], b"shared");
+            image.write_block(0, &[0x52; SECTOR_SIZE]).unwrap();
+            peer.read_at(&mut bytes[..], 0).unwrap();
+            assert_eq!(bytes, [0x52; SECTOR_SIZE]);
+
+            drop(peer);
+            drop(directory);
+            drop(root);
+            drop(source_mount);
+            drop(filesystem);
+            assert!(source_tree.upgrade().is_none());
+            assert!(filesystem_owner.is_alive());
+
+            image.read_block(0, &mut bytes).unwrap();
+            assert_eq!(bytes, [0x52; SECTOR_SIZE]);
+            drop(image);
+            assert!(!filesystem_owner.is_alive());
+        });
     }
 }

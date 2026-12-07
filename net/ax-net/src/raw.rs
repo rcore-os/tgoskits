@@ -34,6 +34,7 @@
 use alloc::{boxed::Box, sync::Arc, vec};
 use core::{
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    num::NonZeroU8,
     sync::atomic::{AtomicBool, Ordering},
     task::Waker,
 };
@@ -58,7 +59,7 @@ use crate::{
     general::GeneralOptions,
     get_control, interface_by_id,
     ip_tos::apply_ip_tos,
-    options::{Configurable, GetSocketOption, SetSocketOption},
+    options::{Configurable, DEFAULT_IP_TTL, GetSocketOption, SetSocketOption},
     request_poll,
 };
 
@@ -109,7 +110,7 @@ pub struct RawSocket {
     /// Non-peer packet held after filtering without corrupting wire format.
     deferred_rx: RawSpinLock<Option<(IpAddress, vec::Vec<u8>)>>,
     /// Optional outgoing TTL/hop-limit override.
-    ttl: RawSpinRwLock<Option<u8>>,
+    ttl: RawSpinRwLock<Option<NonZeroU8>>,
     /// Whether recvmsg should report the IPv4 hop limit as ancillary data.
     recv_ttl: AtomicBool,
     /// Public read-half closed state.
@@ -357,7 +358,7 @@ impl Configurable for RawSocket {
 
         match option {
             O::Ttl(ttl) => {
-                **ttl = (*self.ttl.read()).unwrap_or(64);
+                **ttl = *self.ttl.read();
             }
             O::RecvTtl(enabled) => {
                 **enabled = self.recv_ttl.load(Ordering::Relaxed);
@@ -382,10 +383,7 @@ impl Configurable for RawSocket {
 
         match option {
             O::Ttl(ttl) => {
-                if *ttl == 0 {
-                    return Err(NetError::InvalidInput);
-                }
-                *self.ttl.write() = Some(*ttl);
+                *self.ttl.write() = *ttl;
             }
             O::RecvTtl(enabled) => {
                 self.recv_ttl.store(*enabled, Ordering::Relaxed);
@@ -453,7 +451,7 @@ impl SocketOps for RawSocket {
                 return Err(NetError::WouldBlock);
             }
             let next_header = socket.ip_protocol().expect("raw socket protocol");
-            let hop_limit = (*self.ttl.read()).unwrap_or(64);
+            let hop_limit = self.ttl.read().map_or(DEFAULT_IP_TTL, NonZeroU8::get);
 
             let header =
                 self.outgoing_ip_header(local, remote, next_header, payload_len, hop_limit);

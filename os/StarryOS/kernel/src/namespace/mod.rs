@@ -1,5 +1,6 @@
 mod cgroup;
 mod ipc;
+mod mount;
 mod net;
 mod user;
 mod uts;
@@ -9,7 +10,10 @@ use alloc::sync::Arc;
 pub use ax_cgroup::{CgroupNamespace, CgroupNode};
 pub use cgroup::{ROOT_CGROUP_NS, new_cgroup_namespace};
 pub use ipc::{IpcNamespace, ROOT_IPC_NS};
+pub(crate) use mount::{may_change_mount, may_mount, unshare_mount_namespace};
+pub(crate) use net::NetNamespaceView;
 pub use net::{NetNamespace, ROOT_NET_NS};
+pub(crate) use user::{IdMapExtent, UserIdMap, UserNamespaceRef, namespace_capable};
 pub use user::{ROOT_USER_NS, UserNamespace};
 pub use uts::{ROOT_UTS_NS, UtNamespace, build_utsname};
 
@@ -33,8 +37,6 @@ pub(crate) struct NsProxy {
     pub(crate) pid_ns_for_children: PidNamespaceRef,
     /// The network namespace (interfaces, routing, sockets).
     pub(crate) net_ns: Arc<RawSpinLock<NetNamespace>>,
-    /// The user namespace (UID/GID mappings).
-    pub(crate) user_ns: Arc<RawSpinLock<UserNamespace>>,
     /// The cgroup namespace (cgroup hierarchy view).
     pub(crate) cgroup_ns: Arc<RawSpinLock<CgroupNamespace>>,
 }
@@ -47,14 +49,8 @@ impl NsProxy {
             ipc_ns: ROOT_IPC_NS.clone(),
             pid_ns_for_children: ROOT_PID_NS.clone(),
             net_ns: ROOT_NET_NS.clone(),
-            user_ns: ROOT_USER_NS.clone(),
             cgroup_ns: ROOT_CGROUP_NS.clone(),
         }
-    }
-
-    /// Whether these namespaces still belong to the initial user namespace.
-    pub fn in_initial_user_ns(&self) -> bool {
-        Arc::ptr_eq(&self.user_ns, &ROOT_USER_NS)
     }
 
     /// Clone all namespace references (shallow `Arc` clone).
@@ -68,7 +64,6 @@ impl NsProxy {
             ipc_ns: self.ipc_ns.clone(),
             pid_ns_for_children: self.pid_ns_for_children.clone(),
             net_ns: self.net_ns.clone(),
-            user_ns: self.user_ns.clone(),
             cgroup_ns: self.cgroup_ns.clone(),
         }
     }
@@ -84,13 +79,12 @@ impl NsProxy {
             ipc_ns: self.ipc_ns.clone(),
             pid_ns_for_children: self.pid_ns_for_children.clone(),
             net_ns: self.net_ns.clone(),
-            user_ns: self.user_ns.clone(),
             cgroup_ns: self.cgroup_ns.clone(),
         }
     }
 
-    pub fn unshare_uts(&mut self) {
-        let new_inner = self.uts_ns.lock_irqsave().clone_ns();
+    pub fn unshare_uts(&mut self, owner: UserNamespaceRef) {
+        let new_inner = self.uts_ns.lock_irqsave().clone_ns(owner);
         self.uts_ns = Arc::new(RawSpinLock::new(new_inner));
     }
 
@@ -102,22 +96,19 @@ impl NsProxy {
     /// Prepare a new PID namespace for the next child of this process.
     ///
     /// Called by `unshare(CLONE_NEWPID)`.  The calling process stays in
-    /// its current PID namespace; the new namespace is consumed by the
-    /// next `fork` / `clone` child, which becomes PID 1 in that namespace.
-    pub fn prepare_pid_ns_for_children(&mut self, active: PidNamespaceRef) {
-        self.pid_ns_for_children = PidNamespace::new_child(active);
+    /// its current PID namespace. Future children inherit this persistent
+    /// selection; the first child becomes PID 1 in the new namespace.
+    pub fn prepare_pid_ns_for_children(
+        &mut self,
+        active: PidNamespaceRef,
+        owner: UserNamespaceRef,
+    ) {
+        self.pid_ns_for_children = PidNamespace::new_child(active, owner);
     }
 
-    pub fn unshare_net(&mut self) {
-        let new_inner = self.net_ns.lock_irqsave().clone_ns();
+    pub fn unshare_net(&mut self, owner: UserNamespaceRef) {
+        let new_inner = self.net_ns.lock_irqsave().clone_ns(owner);
         self.net_ns = Arc::new(RawSpinLock::new(new_inner));
-    }
-
-    pub fn unshare_user(&mut self, owner_uid: u32) -> crate::StarryResult<()> {
-        let parent = self.user_ns.clone();
-        let new_inner = UserNamespace::new_child(parent, owner_uid)?;
-        self.user_ns = Arc::new(RawSpinLock::new(new_inner));
-        Ok(())
     }
 
     pub fn unshare_cgroup(&mut self, root: Arc<CgroupNode>) {
@@ -148,11 +139,6 @@ impl NsProxy {
     /// Replace the network namespace with an existing one (used by `setns(2)`).
     pub fn set_ns_net(&mut self, ns: Arc<RawSpinLock<NetNamespace>>) {
         self.net_ns = ns;
-    }
-
-    /// Replace the user namespace with an existing one (used by `setns(2)`).
-    pub fn set_ns_user(&mut self, ns: Arc<RawSpinLock<UserNamespace>>) {
-        self.user_ns = ns;
     }
 
     /// Replace the cgroup namespace with an existing one (used by `setns(2)`).
