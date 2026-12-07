@@ -45,7 +45,7 @@ cargo xtask starry qemu --arch x86_64 \
 
 ## 3. 已发现的未解决问题
 
-本节记录当前验收范围和仍需后续处理的问题。运行验收源码为 `9672bef787b9d8a60b8b80d0b619ae02870ed62b`，内核 ELF 的 SHA-256 为 `a0d2675c81c075198e46d30b553ecc8e0e3722b2c787e320363121a95cf76692`；最终文档更新不改变该内核和运行配置。
+本节记录当前验收范围和仍需后续处理的问题。运行验收源码为 `9672bef787b9d8a60b8b80d0b619ae02870ed62b`，内核 ELF 的 SHA-256 为 `a0d2675c81c075198e46d30b553ecc8e0e3722b2c787e320363121a95cf76692`。本轮 namespace owner 修复已改变内核，旧录像与 ELF 只证明该历史提交；新 head 的桌面和 Firefox 路径仍需重新验收。
 
 ### 3.1 稳定性和播放
 
@@ -62,3 +62,9 @@ VirtIO 硬件光标尚未实现，当前使用 Mutter 46.2 的软件光标。声
 本集成不承诺完整 Linux ABI。可选系统服务和接口仍有告警：`systemd-sysctl`、`gpu-manager`、`avahi-daemon`、`kerneloops`、部分用户服务激活，以及 ACL、FUSE/portal 和 Tracker extraction 所需的功能仍需逐项验证。I/O 优先级修复提供请求状态和继承语义，块层调度尚未消费该状态。固定工具链下已有的部分依赖未来不兼容警告也未全部清除。
 
 公开 PR #3158 的既有 LoongArch `epoll-bpf-ringbuf-wake` 用例出现内核异常，根因尚未确认，后续专项诊断已停止；本次 x86 桌面成功不能替代该平台门禁。最终整合 PR 的持续集成应按最终提交单独核对。`readlinkat` 的大缓冲区参数从 Linux `int` 到当前 `usize` 的差异、内存文件系统后续操作的时间更新以及 `STATX_BTIME` 也不属于已完成的出生时间修复。
+
+### 3.3 命名空间资源管理
+
+资源管理权限分别按 mount、network 和 UTS namespace 的 user namespace owner 判断，文件系统 context 保留创建者的 owner；初始命名空间资源仍使用原有权限检查。VFS 在拓扑锁内检查实际挂载归属，匿名挂载还需由真实 `DetachedMount` 描述符证明身份。
+
+完整的跨 user namespace 挂载传播和继承挂载锁尚未实现。跨 owner 复制只接受没有 shared/slave 关系的树，继承挂载的修改、卸载和绑定等操作保守返回不支持；因此完整构建沙箱仍可能失败。子 network namespace 的独立接口与路由状态同样未完成，当前仅支持既有 loopback flags 的幂等请求，其他控制变更明确返回 `EOPNOTSUPP`，不会更改全局网络设备。最新精确 head 的回归与 CI 结果记录在 PR 中。
