@@ -46,10 +46,10 @@ ls -lh /guest/linux/orangepi-5-plus /guest/rootfs-aarch64-orangepi-jammy-0.img
    ```bash
    cargo xtask axvisor board \
      --config apps/axvisor/normal/board-ballpick-robot/kernel-types/linux/functional/build-aarch64-unknown-none-softfloat.toml \
-     --board-config apps/axvisor/normal/board-ballpick-robot/kernel-types/configs/linux-uboot-shell.toml
+     --board-config apps/axvisor/normal/board-ballpick-robot/kernel-types/linux/configs/linux-uboot-shell.toml
    ```
 
-   [构建配置](build-aarch64-unknown-none-softfloat.toml) 选择 `Error` 日志级别并引用 [Ubuntu 客户机配置](../../configs/linux.toml)。[交互配置](../../configs/linux-uboot-shell.toml) 让 Ubuntu 随 AxVisor 自动启动，并保留串口供后续操作。使用其他板卡服务时，可向启动和连接命令追加 `--server <服务地址> --port <端口>`。
+   [构建配置](build-aarch64-unknown-none-softfloat.toml) 选择 `Error` 日志级别并引用 [Ubuntu 客户机配置](../configs/linux.toml)。[交互配置](../configs/linux-uboot-shell.toml) 让 Ubuntu 随 AxVisor 自动启动，并保留串口供后续操作。使用其他板卡服务时，可向启动和连接命令追加 `--server <服务地址> --port <端口>`。
 
 2. 看到 `axvisor:/$` 后，执行 `vm list` 确认 Ubuntu 客户机为 `running`，再执行 `vm console 1` 进入客户机的 Linux Shell。
 
