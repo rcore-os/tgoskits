@@ -86,67 +86,48 @@ async fn prepare_default_qemu_app_rootfs(
     configured_rootfs: Option<&Path>,
     min_free_mib: u64,
 ) -> anyhow::Result<PreparedAppRootfs> {
-    let rootfs_path = match configured_rootfs {
-        Some(path) => path.to_path_buf(),
-        None => crate::image::storage::default_rootfs_path(workspace_root, target_dir, arch)?,
-    };
-    if app.prebuild_path.is_none() {
-        let default_rootfs =
-            crate::image::storage::default_rootfs_path(workspace_root, target_dir, arch)?;
-        if rootfs_path == default_rootfs {
-            // An explicit reference to the default image still needs Starry's
-            // init and console overlay before case assets are copied from it.
-            return rootfs::ensure_rootfs_in_tmp_dir(workspace_root, target_dir, arch, target)
-                .await
-                .map(PreparedAppRootfs::borrowed);
-        }
+    let default_rootfs_path =
+        crate::image::storage::default_rootfs_path(workspace_root, target_dir, arch)?;
+    let rootfs_path = configured_rootfs.unwrap_or(&default_rootfs_path);
+    if app.prebuild_path.is_none() && rootfs_path != default_rootfs_path {
         crate::image::storage::ensure_optional_managed_rootfs(
             workspace_root,
             target_dir,
             arch,
-            Some(&rootfs_path),
+            Some(rootfs_path),
         )
         .await?;
-        rootfs::ensure_apk_region_in_rootfs(&rootfs_path)?;
-        return Ok(PreparedAppRootfs::borrowed(rootfs_path));
+        rootfs::ensure_apk_region_in_rootfs(rootfs_path)?;
+        return Ok(PreparedAppRootfs::borrowed(rootfs_path.to_path_buf()));
     }
 
     let default_rootfs =
         rootfs::ensure_rootfs_in_tmp_dir(workspace_root, target_dir, arch, target).await?;
-    let run = create_default_app_rootfs_run(workspace_root, app, &default_rootfs, &rootfs_path)?;
-    // The per-run copy is what `prebuild.sh` unpacks, so the APK mirror must
-    // already match the configured region before the script installs packages.
-    rootfs::ensure_apk_region_in_rootfs(&run.rootfs_path)?;
-    inject::set_directory_owner_and_mode(&run.rootfs_path, "/root", 0, 0, 0o700)?;
-
-    let prepare_result = (|| -> anyhow::Result<()> {
+    let run = create_default_app_rootfs_run(workspace_root, app, &default_rootfs, rootfs_path)?;
+    if let Some(prebuild_path) = app.prebuild_path.as_deref() {
+        inject::set_directory_owner_and_mode(&run.rootfs_path, "/root", 0, 0, 0o700)?;
         reset_dir(&run.staging_root)?;
         reset_dir(&run.overlay_dir)?;
 
-        if let Some(prebuild_path) = app.prebuild_path.as_deref() {
-            let mut command = Command::new("bash");
-            command
-                .arg(prebuild_path)
-                .current_dir(&app.case_dir)
-                .env("STARRY_APP_NAME", &app.name)
-                .env("STARRY_APP_DIR", &app.case_dir)
-                .env("STARRY_WORKSPACE", workspace_root)
-                .env("STARRY_ARCH", arch)
-                .env("STARRY_ROOTFS", &run.rootfs_path)
-                .env("STARRY_STAGING_ROOT", &run.staging_root)
-                .env("STARRY_OVERLAY_DIR", &run.overlay_dir);
-            command
-                .exec()
-                .with_context(|| format!("failed to run {}", prebuild_path.display()))?;
-        }
+        Command::new("bash")
+            .arg(prebuild_path)
+            .current_dir(&app.case_dir)
+            .env("STARRY_APP_NAME", &app.name)
+            .env("STARRY_APP_DIR", &app.case_dir)
+            .env("STARRY_WORKSPACE", workspace_root)
+            .env("STARRY_ARCH", arch)
+            .env("STARRY_ROOTFS", &run.rootfs_path)
+            .env("STARRY_STAGING_ROOT", &run.staging_root)
+            .env("STARRY_OVERLAY_DIR", &run.overlay_dir)
+            .exec()
+            .with_context(|| format!("failed to run {}", prebuild_path.display()))?;
 
         let reserve_bytes = min_free_mib
             .checked_mul(1024 * 1024)
             .with_context(|| format!("min_free_mib is too large: {min_free_mib}"))?;
         inject::ensure_overlay_fits(&run.rootfs_path, &run.overlay_dir, reserve_bytes)?;
-        inject::inject_overlay(&run.rootfs_path, &run.overlay_dir)
-    })();
-    prepare_result?;
+        inject::inject_overlay(&run.rootfs_path, &run.overlay_dir)?;
+    }
     Ok(run.finish())
 }
 
@@ -174,6 +155,10 @@ fn create_default_app_rootfs_run(
     })?;
     let rootfs_path = directory.path().join(image_name);
     copy_file_fast(default_rootfs, &rootfs_path)?;
+    // A host prebuild may unpack the image to run apk, while other apps fetch
+    // packages after boot. Apply the mirror before either path sees the copy,
+    // without leaving a per-invocation mirror in the shared Alpine cache.
+    rootfs::ensure_apk_region_in_rootfs(&rootfs_path)?;
 
     Ok(DefaultAppRootfsRun {
         staging_root: directory.path().join("staging-root"),
@@ -281,5 +266,55 @@ mod tests {
         drop(second);
         assert!(!first_dir.exists());
         assert!(!second_dir.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_app_rootfs_applies_apk_mirror_to_every_run_copy() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        let fixture = root.join("fixture");
+        fs::create_dir_all(fixture.join("etc/apk")).unwrap();
+        let baked_repositories = "# distro sources\n\
+            https://baked-mirror.invalid/alpine/v3.23/main\n\
+            https://baked-mirror.invalid/alpine/v3.23/community\n";
+        fs::write(fixture.join("etc/apk/repositories"), baked_repositories).unwrap();
+        let image = root.join("rootfs-riscv64-alpine.img");
+        fs::File::create(&image).unwrap().set_len(16 << 20).unwrap();
+        assert!(
+            Command::new("mkfs.ext4")
+                .args(["-q", "-F", "-d"])
+                .arg(&fixture)
+                .arg(&image)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let mirror = crate::starry::apk::apk_mirror_from_env().unwrap();
+        let expected = format!("# distro sources\n{mirror}/v3.23/main\n{mirror}/v3.23/community\n");
+        for prebuild_path in [None, Some(root.join("prebuild.sh"))] {
+            let app = StarryAppCase {
+                name: "fixture".to_string(),
+                kind: super::super::types::StarryAppKind::Qemu,
+                case_dir: root.to_path_buf(),
+                prebuild_path,
+                requires: Vec::new(),
+                benchmark: false,
+            };
+            let run = create_default_app_rootfs_run(root, &app, &image, &image).unwrap();
+            let repositories = "/etc/apk/repositories";
+            assert_ne!(run.rootfs_path, image);
+            assert_eq!(
+                inject::read_text_file(&run.rootfs_path, repositories).unwrap(),
+                Some(expected.clone())
+            );
+            assert_eq!(
+                inject::read_text_file(&image, repositories)
+                    .unwrap()
+                    .as_deref(),
+                Some(baked_repositories)
+            );
+        }
     }
 }
