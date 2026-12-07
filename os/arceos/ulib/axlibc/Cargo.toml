@@ -50,6 +50,9 @@ select = ["ax-posix-api/select", "fd"]
 poll = ["ax-posix-api/poll", "fd"]
 epoll = ["ax-posix-api/epoll", "fd"]
 
+# FreeRTOS application ABI
+freertos-c-abi = ["alloc", "dep:ax-std", "ax-std/freertos-c-abi"]
+
 [dependencies]
 ax-driver.workspace = true
 ax-hal.workspace = true
@@ -57,3 +60,4 @@ ax-posix-api.workspace = true
 ax-io.workspace = true
 ax-runtime.workspace = true
 syscalls.workspace = true
+ax-std = { workspace = true, optional = true }
