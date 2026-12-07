@@ -16,6 +16,12 @@
 //! Lock order is registry -> link state -> peer epochs -> backing. Shared
 //! backing allocation and retirement scrubbing happen outside the registry
 //! and link state locks; sink callbacks run after every lock is released.
+//!
+//! Clearing one released slot's output payload can span a whole output
+//! section, so it runs with the lifecycle lock released. The slot is parked in
+//! an intermediate state that no reservation, attachment or doorbell may take
+//! while it is being scrubbed, and it becomes vacant again only after the
+//! payload was cleared and its host-owned epoch was published.
 
 use alloc::{
     boxed::Box,
@@ -36,7 +42,7 @@ use super::{
     backing::SharedBackingAllocator,
     doorbell::{Doorbell, DoorbellEvent, IvshmemEventSink},
     error::IvshmemError,
-    layout::IvshmemMemoryLayout,
+    layout::{IvshmemMemoryLayout, SectionDesc},
 };
 
 /// The only doorbell vector supported by the current link profile.
@@ -497,6 +503,14 @@ enum PeerSlot {
     Reserved,
     /// Bound to one runtime endpoint build.
     Attached { generation: u64 },
+    /// Detached from its last owner and parked while its payload is cleared
+    /// outside the lifecycle lock.
+    ///
+    /// No reservation, attachment or doorbell may take a parked slot. It
+    /// becomes vacant only after the scrub and the epoch publish both
+    /// succeeded, so the one release that parked it stays the only owner of
+    /// its cleanup. A parked slot also keeps the lifecycle from retiring.
+    Releasing,
 }
 
 /// Peer-slot table protected by one link-local lock.
@@ -881,7 +895,9 @@ impl IvshmemLink {
                 *slot = PeerSlot::Reserved;
                 Ok(())
             }
-            PeerSlot::Reserved | PeerSlot::Attached { .. } => {
+            // A parked slot still belongs to the release that is scrubbing it,
+            // so a new configuration must not take it.
+            PeerSlot::Reserved | PeerSlot::Attached { .. } | PeerSlot::Releasing => {
                 Err(IvshmemError::PeerAlreadyReserved {
                     link: self.id.value(),
                     peer: peer.value(),
@@ -907,7 +923,7 @@ impl IvshmemLink {
                     peer: peer.value(),
                 });
             }
-            Some(PeerSlot::Vacant) | None => {
+            Some(PeerSlot::Vacant) | Some(PeerSlot::Releasing) | None => {
                 return Err(IvshmemError::PeerNotReserved {
                     link: self.id.value(),
                     peer: peer.value(),
@@ -944,7 +960,10 @@ impl IvshmemLink {
                 // bookkeeping is reconciled if that invariant is ever broken.
                 Some(PeerSlot::Vacant) => false,
                 // A stale handle must not consume a newer attachment's count.
-                Some(PeerSlot::Attached { .. }) | Some(PeerSlot::Reserved) | None => return,
+                Some(PeerSlot::Attached { .. })
+                | Some(PeerSlot::Reserved)
+                | Some(PeerSlot::Releasing)
+                | None => return,
             };
             // Every attach pairs with exactly one detach: the count tracks the
             // attachment object, not the slot state.
@@ -1014,74 +1033,171 @@ impl IvshmemLink {
     /// before survivors are notified. The slot then becomes vacant in the same
     /// lifecycle, so a restarted configuration reuses the link and the shared
     /// backing instead of recreating both.
+    ///
+    /// Clearing one output section can span many pages, so it runs with the
+    /// lifecycle lock released: the slot is parked first, and only a completed
+    /// scrub plus a published epoch makes it reusable again. A failed scrub or
+    /// epoch publish keeps the slot parked instead of handing a slot that still
+    /// carries the previous tenant's bytes to the next configuration.
     fn release_slot(&self, peer: PeerId) {
-        let (ended, epoch_change) = {
+        self.release_slot_with_clear(peer, |backing, output| {
+            backing.zero_range(output.offset(), output.size())
+        });
+    }
+
+    /// Runs one slot release with an injected payload clear.
+    ///
+    /// `clear` is consumed exactly once by the one release that parked the
+    /// slot, and it runs outside every lifecycle lock. Injecting it keeps the
+    /// unlocked scrub window observable without any process-wide test state.
+    fn release_slot_with_clear<C>(&self, peer: PeerId, clear: C)
+    where
+        C: FnOnce(&SharedBarBacking, SectionDesc) -> Result<(), IvshmemError>,
+    {
+        // Park: detach the slot from its ended reservation under the lock.
+        let (generation, backing) = {
             let mut state = self.state.lock_irqsave();
             let generation = match &*state {
                 LinkState::Active { generation, .. } => *generation,
                 LinkState::Inactive { .. } => return,
             };
+            let LinkState::Active { peers, backing, .. } = &mut *state else {
+                return;
+            };
             let index = usize::from(peer.value());
-            let epoch;
+            match peers.slots.get(index) {
+                Some(PeerSlot::Reserved) => {}
+                // The last owner can only drop after every attachment detached,
+                // so an attached slot is not this release's to reclaim.
+                Some(PeerSlot::Attached { .. }) => {
+                    warn!(
+                        "ivshmem link {} refused to release peer {peer}: an endpoint is still \
+                         attached",
+                        self.id
+                    );
+                    return;
+                }
+                // A repeated release must not clear a newer reservation, and a
+                // release already in flight owns the scrub of its parked slot.
+                Some(PeerSlot::Vacant) | Some(PeerSlot::Releasing) | None => return,
+            }
+            // Parking comes first: nothing may reserve, attach or deliver to
+            // this slot while its payload is still being cleared.
+            peers.slots[index] = PeerSlot::Releasing;
+            let backing = Arc::clone(backing);
+            // The state entry is one host-owned word, so it is cleared under
+            // the lock: the ended reservation must stop advertising itself
+            // before the payload scrub opens the window.
+            if let Err(error) = self
+                .layout
+                .state_entry_offset(peer, self.profile.max_peers())
+                .and_then(|offset| backing.write_u32_release(offset, 0))
             {
-                let LinkState::Active { peers, backing, .. } = &mut *state else {
+                warn!(
+                    "ivshmem link {} could not clear peer {peer} state on release: {error}; the \
+                     slot stays unusable",
+                    self.id
+                );
+                return;
+            }
+            (generation, backing)
+        };
+
+        // Scrub: this peer's private output payload, outside every lock. The
+        // output section is its private write area, so clearing it prevents a
+        // later owner of the slot from observing the previous tenant's bytes.
+        let Some(output) = self
+            .layout
+            .outputs()
+            .get(usize::from(peer.value()))
+            .copied()
+        else {
+            warn!(
+                "ivshmem link {} has no output section for peer {peer}; the slot stays unusable",
+                self.id
+            );
+            return;
+        };
+        if let Err(error) = clear(&backing, output) {
+            warn!(
+                "ivshmem link {} could not clear peer {peer} output payload on release: {error}; \
+                 the slot stays unusable",
+                self.id
+            );
+            return;
+        }
+
+        // Complete: prove this call still owns the parked slot, publish the
+        // epoch, and only then make the slot reusable again.
+        let (ended, epoch_change) = {
+            let mut state = self.state.lock_irqsave();
+            {
+                let LinkState::Active {
+                    generation: current,
+                    backing: current_backing,
+                    peers,
+                } = &*state
+                else {
+                    warn!(
+                        "ivshmem link {} lost the release of peer {peer}: the lifecycle already \
+                         ended",
+                        self.id
+                    );
                     return;
                 };
-                match peers.slots.get(index) {
-                    Some(PeerSlot::Reserved) | Some(PeerSlot::Attached { .. }) => {}
-                    // A repeated release must not clear a newer reservation.
-                    Some(PeerSlot::Vacant) | None => return,
-                }
-                if let Err(error) = self
-                    .layout
-                    .state_entry_offset(peer, self.profile.max_peers())
-                    .and_then(|offset| backing.write_u32_release(offset, 0))
-                {
+                if *current != generation || !Arc::ptr_eq(current_backing, &backing) {
                     warn!(
-                        "ivshmem link {} could not clear peer {peer} state on release: {error}",
+                        "ivshmem link {} lost the release of peer {peer}: the lifecycle changed \
+                         while its payload was cleared",
                         self.id
                     );
+                    return;
                 }
-                // The output section is this peer's private write area: clearing
-                // it prevents a later owner of the slot from observing the
-                // previous tenant's payload.
-                if let Some(output) = self.layout.outputs().get(index)
-                    && let Err(error) = backing.zero_range(output.offset(), output.size())
-                {
+                if !matches!(
+                    peers.slots.get(usize::from(peer.value())),
+                    Some(PeerSlot::Releasing)
+                ) {
                     warn!(
-                        "ivshmem link {} could not clear peer {peer} output payload on release: \
-                         {error}",
+                        "ivshmem link {} no longer owns the parked slot of peer {peer}",
                         self.id
                     );
+                    return;
                 }
-                epoch = match self.advance_epoch(peer) {
-                    Ok(epoch) => epoch,
-                    Err(error) => {
-                        warn!(
-                            "ivshmem link {} could not advance peer {peer} release epoch: {error}",
-                            self.id
-                        );
-                        return;
-                    }
-                };
-                peers.slots[index] = PeerSlot::Vacant;
             }
-            let ended = self.maybe_deactivate(&mut state, &generation);
-            let epoch_change = if ended.is_some() {
-                None
-            } else {
-                match self.publish_epoch_change(&state, peer, epoch) {
-                    Ok(sinks) => Some((sinks, epoch)),
-                    Err(error) => {
-                        warn!(
-                            "ivshmem link {} could not publish peer {peer} release epoch {epoch}: \
-                             {error}",
-                            self.id
-                        );
-                        None
-                    }
+            let epoch = match self.advance_epoch(peer) {
+                Ok(epoch) => epoch,
+                Err(error) => {
+                    warn!(
+                        "ivshmem link {} could not advance peer {peer} release epoch: {error}; \
+                         the slot stays unusable",
+                        self.id
+                    );
+                    return;
                 }
             };
+            // The epoch is published while the slot is still parked, so a
+            // failure can never hand a slot with a stale epoch to the next
+            // configuration.
+            let epoch_change = match self.publish_epoch_change(&state, peer, epoch) {
+                Ok(sinks) => Some((sinks, epoch)),
+                Err(error) => {
+                    warn!(
+                        "ivshmem link {} could not publish peer {peer} release epoch {epoch}: \
+                         {error}; the slot stays unusable",
+                        self.id
+                    );
+                    return;
+                }
+            };
+            if let LinkState::Active { peers, .. } = &mut *state
+                && let Some(slot) = peers.slots.get_mut(usize::from(peer.value()))
+            {
+                *slot = PeerSlot::Vacant;
+            }
+            let ended = self.maybe_deactivate(&mut state, &generation);
+            // An ended lifecycle retires its whole backing, so no survivor can
+            // observe this epoch through it.
+            let epoch_change = if ended.is_some() { None } else { epoch_change };
             (ended, epoch_change)
         };
         self.prune_if_idle();
@@ -1545,7 +1661,7 @@ impl fmt::Debug for IvshmemLinkRegistry {
 #[cfg(test)]
 mod tests {
     use alloc::{sync::Arc, vec, vec::Vec};
-    use core::sync::atomic::AtomicBool;
+    use core::{cell::RefCell, sync::atomic::AtomicBool};
     use std::sync::Mutex;
 
     use super::*;
@@ -1696,6 +1812,14 @@ mod tests {
         let peer0 = registry.reserve(1, 0).unwrap();
         let peer1 = registry.reserve(1, 1).unwrap();
         (peer0, peer1)
+    }
+
+    /// Returns the current slot state of `peer` as seen under the link lock.
+    fn slot_of(state: &LinkState, peer: PeerId) -> Option<PeerSlot> {
+        match state {
+            LinkState::Active { peers, .. } => peers.slots.get(usize::from(peer.value())).copied(),
+            LinkState::Inactive { .. } => None,
+        }
     }
 
     #[test]
@@ -1857,6 +1981,199 @@ mod tests {
         let reused = registry.reserve(1, 0).unwrap();
         assert!(Arc::ptr_eq(reused.link(), &link));
         assert_eq!(registry.registered_links(), 1);
+    }
+
+    /// Proves the unlocked scrub window of one slot release.
+    ///
+    /// The injected clear runs inside the production release control flow,
+    /// right before the payload is zeroed, so its assertions observe the exact
+    /// state the unlocked scrub leaves behind: the lifecycle lock is free, the
+    /// parked slot is neither reservable nor deliverable, other peers keep
+    /// making progress, and the epoch is still unpublished while the payload is
+    /// dirty. Only the completed scrub publishes the epoch and makes the slot
+    /// reusable again.
+    #[test]
+    fn a_released_slot_is_parked_while_its_payload_clears_outside_the_lock() {
+        const LINK_ID: u32 = 0x51ee;
+        let registry = registry();
+        let profile = LinkProfile::new(3, 0, 0x2000).unwrap();
+        let peer0 = registry.reserve_with_profile(LINK_ID, 0, profile).unwrap();
+        let peer1 = registry.reserve_with_profile(LINK_ID, 1, profile).unwrap();
+        let attachment1 = peer1.attach().unwrap();
+        let sink1 = EventRecorder::new();
+        attachment1.set_event_sink(sink1.clone()).unwrap();
+
+        let link = Arc::clone(peer0.link());
+        let peer0_id = peer0.peer_id();
+        let max_peers = link.max_peers();
+        let epoch_offset = link
+            .layout()
+            .peer_epoch_offset(peer0_id, max_peers)
+            .unwrap();
+        let state_offset = link
+            .layout()
+            .state_entry_offset(peer0_id, max_peers)
+            .unwrap();
+        let output = link.layout().outputs()[usize::from(peer0_id.value())];
+        let initial_epoch = link
+            .backing()
+            .unwrap()
+            .read_u64_acquire(epoch_offset)
+            .unwrap();
+        let stale_payload = 0xdead_beef_dead_beef;
+        link.publish_state(peer0_id, 0x1111).unwrap();
+        link.backing()
+            .unwrap()
+            .write(output.offset(), 8, stale_payload)
+            .unwrap();
+
+        // The reservation that normally releases this slot stays alive, so this
+        // call drives the release control flow directly.
+        let progressed = RefCell::new(None);
+        link.release_slot_with_clear(peer0_id, |backing, output| {
+            // The lifecycle lock is free while the payload is still dirty.
+            let state = link
+                .state
+                .try_lock_irqsave()
+                .expect("clearing the payload must not hold the lifecycle lock");
+            assert!(matches!(
+                slot_of(&state, peer0_id),
+                Some(PeerSlot::Releasing)
+            ));
+            drop(state);
+            // The old state entry is gone, but the payload and the epoch still
+            // describe the ended reservation: the epoch is published only after
+            // the scrub.
+            assert_eq!(backing.read(state_offset, 4).unwrap(), 0);
+            assert_eq!(backing.read(output.offset(), 8).unwrap(), stale_payload);
+            assert_eq!(
+                backing.read_u64_acquire(epoch_offset).unwrap(),
+                initial_epoch
+            );
+            // The parked slot cannot be taken by a new configuration.
+            assert_eq!(
+                registry
+                    .reserve_with_profile(LINK_ID, 0, profile)
+                    .unwrap_err(),
+                IvshmemError::PeerAlreadyReserved {
+                    link: LINK_ID,
+                    peer: 0
+                }
+            );
+            // Every other peer of the same link keeps making progress.
+            let peer2 = registry.reserve_with_profile(LINK_ID, 2, profile).unwrap();
+            let attachment2 = peer2.attach().unwrap();
+            let sink2 = EventRecorder::new();
+            attachment2.set_event_sink(sink2.clone()).unwrap();
+            link.deliver_doorbell(peer1.peer_id(), doorbell(2, 0));
+            assert_eq!(sink2.events().len(), 1);
+            // The parked slot has no endpoint, so a doorbell to it stays a
+            // no-op.
+            link.deliver_doorbell(peer1.peer_id(), doorbell(0, 0));
+            assert!(sink1.events().is_empty());
+            *progressed.borrow_mut() = Some((peer2, attachment2));
+            backing.zero_range(output.offset(), output.size())
+        });
+
+        let (peer2, attachment2) = progressed
+            .into_inner()
+            .expect("the release window reserved another peer");
+        let backing = link.backing().unwrap();
+        assert_eq!(backing.read(state_offset, 4).unwrap(), 0);
+        assert_eq!(backing.read(output.offset(), 8).unwrap(), 0);
+        assert_eq!(
+            backing
+                .read(output.offset() + output.size() - 8, 8)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            backing.read_u64_acquire(epoch_offset).unwrap(),
+            initial_epoch + 1
+        );
+        assert_eq!(sink1.epochs(), vec![(peer0_id, initial_epoch + 1)]);
+        assert!(!link.state.is_locked());
+
+        // The handle that outlived its manual release finds the slot vacant and
+        // changes nothing.
+        drop(peer0);
+        assert_eq!(
+            backing.read_u64_acquire(epoch_offset).unwrap(),
+            initial_epoch + 1
+        );
+
+        // The slot is reusable inside the same lifecycle and starts clean.
+        let reused = registry.reserve_with_profile(LINK_ID, 0, profile).unwrap();
+        assert!(Arc::ptr_eq(reused.link(), &link));
+        assert_eq!(link.backing().unwrap().read(output.offset(), 8).unwrap(), 0);
+
+        drop(attachment2);
+        drop(peer2);
+        drop(attachment1);
+        drop(peer1);
+        drop(reused);
+    }
+
+    /// A release whose payload scrub fails must not hand the dirty slot to the
+    /// next configuration.
+    #[test]
+    fn a_failed_payload_scrub_keeps_the_slot_parked() {
+        const LINK_ID: u32 = 0x51ef;
+        let registry = registry();
+        let peer0 = registry.reserve(LINK_ID, 0).unwrap();
+        let peer1 = registry.reserve(LINK_ID, 1).unwrap();
+        let link = Arc::clone(peer0.link());
+        let peer0_id = peer0.peer_id();
+        let epoch_offset = link
+            .layout()
+            .peer_epoch_offset(peer0_id, link.max_peers())
+            .unwrap();
+        let output = link.layout().outputs()[usize::from(peer0_id.value())];
+        let initial_epoch = link
+            .backing()
+            .unwrap()
+            .read_u64_acquire(epoch_offset)
+            .unwrap();
+        let stale_payload = 0xdead_beef_dead_beef;
+        link.publish_state(peer0_id, 0x1111).unwrap();
+        link.backing()
+            .unwrap()
+            .write(output.offset(), 8, stale_payload)
+            .unwrap();
+
+        link.release_slot_with_clear(peer0_id, |_backing, _output| {
+            Err(IvshmemError::SharedMemoryOutOfRange {
+                offset: 0,
+                width: 8,
+                size: 0,
+            })
+        });
+
+        // The slot stays parked: no configuration may take it, its epoch was
+        // never published, and its payload still belongs to the ended
+        // reservation.
+        assert_eq!(
+            registry.reserve(LINK_ID, 0).unwrap_err(),
+            IvshmemError::PeerAlreadyReserved {
+                link: LINK_ID,
+                peer: 0
+            }
+        );
+        let backing = link.backing().unwrap();
+        assert_eq!(backing.read(output.offset(), 8).unwrap(), stale_payload);
+        assert_eq!(
+            backing.read_u64_acquire(epoch_offset).unwrap(),
+            initial_epoch
+        );
+        let state = link.state.lock_irqsave();
+        assert!(matches!(
+            slot_of(&state, peer0_id),
+            Some(PeerSlot::Releasing)
+        ));
+        drop(state);
+
+        drop(peer0);
+        drop(peer1);
     }
 
     #[test]

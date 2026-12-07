@@ -103,14 +103,16 @@ int main(void) {
       demo_fail(received > 0 ? "frame-length" : "receive", NULL, result);
       goto out;
     }
-    result = 0;
-    if (!tgos_ivshmem_frame_is_valid(&frame) || frame.type != TGOS_IVSHMEM_FRAME_DATA) {
-      demo_fail("frame", &frame, -EPROTO);
+    if (!tgos_ivshmem_frame_is_valid(&frame) ||
+        frame.type != TGOS_IVSHMEM_FRAME_DATA) {
+      result = -EPROTO;
+      demo_fail("frame", &frame, result);
       goto out;
     }
     if (frame.case_index != next_case || frame.iteration != 0U ||
         frame.payload_len != expected_len) {
-      demo_fail("sequence", &frame, -EPROTO);
+      result = -EPROTO;
+      demo_fail("sequence", &frame, result);
       goto out;
     }
 
