@@ -264,8 +264,11 @@ impl TryFrom<i32> for KillTarget {
             1.. => Ok(Self::Process(TgidNumber::try_from(pid as u32)?)),
             0 => Ok(Self::CurrentProcessGroup),
             -1 => Ok(Self::AllPermittedProcesses),
-            ..-1 => Ok(Self::ProcessGroup(PgidNumber::try_from(
-                pid.checked_neg().ok_or(StarryError::InvalidInput)? as u32,
+            // Linux `kill_something_info` rejects `INT_MIN` with `ESRCH` before
+            // validating the signal number to avoid negating `INT_MIN`.
+            i32::MIN => Err(StarryError::NoSuchProcess),
+            _ => Ok(Self::ProcessGroup(PgidNumber::try_from(
+                pid.unsigned_abs(),
             )?)),
         }
     }
@@ -304,20 +307,25 @@ pub fn sys_kill(current: &crate::task::UserTaskRef, pid: i32, signo: u32) -> Sta
             kill_process_group_checked(current, pgid, signo)?;
         }
         KillTarget::AllPermittedProcesses => {
-            // Broadcast: send to all processes the caller may signal,
-            // except init and self. EPERM is silently swallowed per Linux.
-            let sig = make_siginfo(current, signo, SI_USER as _)?;
+            // Broadcast: send to all visible processes except init and self.
+            // Linux `kill_something_info` returns `ESRCH` when no such target
+            // exists before checking signal validity, and swallows `EPERM`.
+            let view = current_pid_view();
             let curr_pid = current.as_thread().proc_data.proc.pid();
-            if let Some(sig) = sig {
-                for proc_data in processes() {
-                    let Some(visible_pid) =
-                        current_pid_view().visible_number(&proc_data.identity())
-                    else {
-                        continue;
-                    };
-                    if visible_pid.get() <= 1 || proc_data.proc.pid() == curr_pid {
-                        continue;
-                    }
+            let targets: Vec<_> = processes()
+                .into_iter()
+                .filter(|proc_data| {
+                    proc_data.proc.pid() != curr_pid
+                        && view
+                            .visible_number(&proc_data.identity())
+                            .is_some_and(|pid| pid.get() > 1)
+                })
+                .collect();
+            if targets.is_empty() {
+                return Err(StarryError::NoSuchProcess);
+            }
+            if let Some(sig) = make_siginfo(current, signo, SI_USER as _)? {
+                for proc_data in targets {
                     if check_kill_permission_identity(
                         current,
                         &proc_data.identity(),

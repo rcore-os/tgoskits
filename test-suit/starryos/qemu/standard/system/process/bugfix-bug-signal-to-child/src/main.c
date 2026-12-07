@@ -7,6 +7,8 @@
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <limits.h>
+#include <sched.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -313,6 +315,131 @@ static int test_truncated_invalid_signo(void)
         printf("FAIL: restore SIGUSR1 disposition: %s\n", strerror(errno));
         return 1;
     }
+
+    /*
+     * Linux kill(-1, sig) checks whether any visible target exists besides
+     * init and the caller before validating the signal number, and returns
+     * ESRCH for INT_MIN or an empty broadcast set.
+     */
+    errno = 0;
+    failed |= check_errno("kill(INT_MIN)", 65, syscall(SYS_kill, INT_MIN, 65), ESRCH);
+
+    pid_t ns_helper = fork();
+    if (ns_helper < 0) {
+        printf("FAIL: fork(ns_helper): %s\n", strerror(errno));
+        failed = 1;
+    } else if (ns_helper == 0) {
+        if (unshare(CLONE_NEWPID) != 0) {
+            printf("FAIL: unshare(CLONE_NEWPID): %s\n", strerror(errno));
+            _exit(1);
+        }
+        pid_t ns_init = fork();
+        if (ns_init < 0) {
+            printf("FAIL: fork(ns_init): %s\n", strerror(errno));
+            _exit(1);
+        }
+        if (ns_init == 0) {
+            int init_failed = 0;
+
+            /* Empty broadcast set: only init (PID 1) and caller (PID 2) exist. */
+            pid_t caller = fork();
+            if (caller < 0) {
+                printf("FAIL: fork(empty-broadcast caller): %s\n", strerror(errno));
+                _exit(1);
+            }
+            if (caller == 0) {
+                int c_failed = 0;
+                int empty_bad_sigs[] = { 0, 65, 256 + SIGUSR1, -256 + SIGUSR1 };
+                for (size_t i = 0; i < sizeof(empty_bad_sigs) / sizeof(empty_bad_sigs[0]); i++) {
+                    int sig = empty_bad_sigs[i];
+                    errno = 0;
+                    c_failed |= check_errno("kill(-1, empty_ns)", sig, syscall(SYS_kill, -1, sig),
+                                            ESRCH);
+                }
+                _exit(c_failed ? 1 : 0);
+            }
+            int caller_st = 0;
+            if (waitpid(caller, &caller_st, 0) != caller || !WIFEXITED(caller_st) ||
+                WEXITSTATUS(caller_st) != 0) {
+                init_failed = 1;
+            }
+
+            /* Non-empty broadcast set: at least one other visible process exists. */
+            int target_ready[2];
+            if (pipe(target_ready) != 0) {
+                printf("FAIL: pipe(target_ready): %s\n", strerror(errno));
+                _exit(1);
+            }
+            pid_t ns_target = fork();
+            if (ns_target < 0) {
+                printf("FAIL: fork(ns_target): %s\n", strerror(errno));
+                _exit(1);
+            }
+            if (ns_target == 0) {
+                close(target_ready[0]);
+                (void)write(target_ready[1], "R", 1);
+                close(target_ready[1]);
+                for (;;) {
+                    pause();
+                }
+                _exit(0);
+            }
+            close(target_ready[1]);
+            char ch = 0;
+            (void)read(target_ready[0], &ch, 1);
+            close(target_ready[0]);
+
+            pid_t caller2 = fork();
+            if (caller2 < 0) {
+                printf("FAIL: fork(nonempty-broadcast caller2): %s\n", strerror(errno));
+                kill(ns_target, SIGKILL);
+                waitpid(ns_target, NULL, 0);
+                _exit(1);
+            }
+            if (caller2 == 0) {
+                int c_failed = 0;
+                int non_empty_bad_sigs[] = { 65, 256 + SIGUSR1, -256 + SIGUSR1 };
+                for (size_t i = 0; i < sizeof(non_empty_bad_sigs) / sizeof(non_empty_bad_sigs[0]);
+                     i++) {
+                    int sig = non_empty_bad_sigs[i];
+                    errno = 0;
+                    c_failed |= check_errno("kill(-1, nonempty_ns)", sig, syscall(SYS_kill, -1, sig),
+                                            EINVAL);
+                }
+                errno = 0;
+                c_failed |= check_zero("kill(-1, nonempty_ns 0)", 0, syscall(SYS_kill, -1, 0));
+                if (getuid() == 0 && setgid(1000) == 0 && setuid(1000) == 0) {
+                    errno = 0;
+                    c_failed |= check_errno("kill(-1, nonempty_ns unpriv)", 65,
+                                            syscall(SYS_kill, -1, 65), EINVAL);
+                }
+                _exit(c_failed ? 1 : 0);
+            }
+            int caller2_st = 0;
+            if (waitpid(caller2, &caller2_st, 0) != caller2 || !WIFEXITED(caller2_st) ||
+                WEXITSTATUS(caller2_st) != 0) {
+                init_failed = 1;
+            }
+            kill(ns_target, SIGKILL);
+            waitpid(ns_target, NULL, 0);
+
+            _exit(init_failed ? 1 : 0);
+        }
+        int init_st = 0;
+        if (waitpid(ns_init, &init_st, 0) != ns_init || !WIFEXITED(init_st) ||
+            WEXITSTATUS(init_st) != 0) {
+            _exit(1);
+        }
+        _exit(0);
+    } else {
+        int ns_st = 0;
+        if (waitpid(ns_helper, &ns_st, 0) != ns_helper || !WIFEXITED(ns_st) ||
+            WEXITSTATUS(ns_st) != 0) {
+            printf("FAIL: kill(-1) PID namespace priority checks failed\n");
+            failed = 1;
+        }
+    }
+
     return failed;
 }
 
