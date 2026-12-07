@@ -2,12 +2,12 @@ use alloc::{borrow::Cow, boxed::Box, string::String, sync::Arc};
 use core::ffi::{c_char, c_void};
 
 use axfs_ng_vfs::{
-    AtimePolicy, Filesystem, Location, MountConfigContext, MountFlags, MountOptions,
+    AtimePolicy, DetachedMount, Filesystem, Location, MountConfigContext, MountFlags, MountOptions,
     MountParameter, MountRequest, Mountpoint,
 };
 use axpoll::{IoEvents, Pollable};
 use linux_raw_sys::general::{
-    AT_EMPTY_PATH, AT_NO_AUTOMOUNT, AT_RECURSIVE, AT_SYMLINK_NOFOLLOW, FSMOUNT_CLOEXEC,
+    AT_EMPTY_PATH, AT_FDCWD, AT_NO_AUTOMOUNT, AT_RECURSIVE, AT_SYMLINK_NOFOLLOW, FSMOUNT_CLOEXEC,
     FSOPEN_CLOEXEC, MOUNT_ATTR__ATIME, MOUNT_ATTR_NOATIME, MOUNT_ATTR_NODEV, MOUNT_ATTR_NOEXEC,
     MOUNT_ATTR_NOSUID, MOUNT_ATTR_RDONLY, MOUNT_ATTR_STRICTATIME, MOVE_MOUNT_F_EMPTY_PATH, O_PATH,
     OPEN_TREE_CLOEXEC, OPEN_TREE_CLONE, fsconfig_command,
@@ -380,35 +380,39 @@ pub fn sys_open_tree(
         return Err(StarryError::InvalidInput);
     }
     let credentials = current.as_thread().cred();
+    let namespace = ax_fs_ng::vfs::current_fs_context()
+        .lock()
+        .mount_namespace()
+        .clone();
     if clone {
-        may_mount(
-            &credentials,
-            ax_fs_ng::vfs::current_fs_context().lock().mount_namespace(),
-        )?;
+        may_mount(&credentials, &namespace)?;
     }
     let path = vm_load_string(current, path)?;
     let mutation = super::PosixCredPolicy(&credentials);
-    let location = resolve_at_checked(dirfd, Some(&path), flags, |directory| {
-        ax_fs_ng::FsContext::check_permission(
-            directory,
-            &mutation,
-            axfs_ng_vfs::NodePermission::OTHER_EXEC,
-        )
-    })?
+    // Preserve one descriptor snapshot for both its path and anonymous authority.
+    // A concurrent close/dup2 must not combine two different open descriptions.
+    let source_file = (clone && path.is_empty() && flags & AT_EMPTY_PATH != 0 && dirfd != AT_FDCWD)
+        .then(|| get_file_like(dirfd))
+        .transpose()?;
+    let location = if let Some(file) = &source_file {
+        crate::file::resolve_open_file(file.clone())
+    } else {
+        resolve_at_checked(dirfd, Some(&path), flags, |directory| {
+            ax_fs_ng::FsContext::check_permission(
+                directory,
+                &mutation,
+                axfs_ng_vfs::NodePermission::OTHER_EXEC,
+            )
+        })?
+    }
     .into_file()
     .ok_or(StarryError::InvalidInput)?;
     let is_dir = location.is_dir();
-    if clone {
-        may_change_mount(
-            &credentials,
-            ax_fs_ng::vfs::current_fs_context().lock().mount_namespace(),
-            location.mountpoint(),
-        )?;
-    }
     let detached = clone
         .then(|| {
             location.clone_detached_mount_in(
-                ax_fs_ng::vfs::current_fs_context().lock().mount_namespace(),
+                &namespace,
+                source_file.as_ref().and_then(detached_mount),
                 recursive,
             )
         })
@@ -425,6 +429,12 @@ pub fn sys_open_tree(
         }
     };
     Ok(add_file_like(file, flags & OPEN_TREE_CLOEXEC != 0)? as isize)
+}
+
+fn detached_mount(file: &Arc<dyn FileLike>) -> Option<&DetachedMount> {
+    file.downcast_ref::<Directory>()
+        .and_then(Directory::detached_mount)
+        .or_else(|| file.downcast_ref::<File>().and_then(File::detached_mount))
 }
 
 pub fn sys_move_mount(
@@ -502,10 +512,7 @@ pub fn sys_mount_setattr(
     if !location.is_root_of_mount() {
         return Err(StarryError::InvalidInput);
     }
-    let detached = file
-        .downcast_ref::<Directory>()
-        .and_then(Directory::detached_mount)
-        .or_else(|| file.downcast_ref::<File>().and_then(File::detached_mount));
+    let detached = detached_mount(&file);
     if namespace.contains_mountpoint(location.mountpoint()) {
         may_change_mount(&credentials, &namespace, location.mountpoint())?;
     }

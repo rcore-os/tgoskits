@@ -27,6 +27,8 @@
 
 shared 与 slave 是可以同时存在的状态。`render_mountinfo()` 必须独立输出 `shared:` 和 `master:`；传播计划只作用于目标 dentry 位于接收挂载根之下的 peer，匿名树在发布前不接收外部传播。所有接收目标先完成检查，再统一发布，错误不留下部分挂载。
 
+`open_tree(OPEN_TREE_CLONE | AT_EMPTY_PATH)` 从同一次 `FileLike` 快照同时取得路径和 `DetachedMount`。`clone_detached_mount_in()` 在同一拓扑事务内允许当前 namespace 的成员，或该句柄仍然新鲜且 `Location` 自身正是匿名挂载根；随后继续检查 unbindable 与 locked child。普通游离根、匿名树中的非根 entry、旧 namespace 的已附加句柄及曾附加后 lazy detach 的句柄均不能借此取得匿名权限。本轮仅支持原始 fresh 句柄的精确根，不扩展匿名树内任意相对路径或普通重开描述符的来源语义。
+
 ### 1.3 方案取舍
 
 方案按实际可观察行为比较。现有 `has_cap_in()`、VFS 拓扑事务和路径对象可以复用；缺失的是正确状态归属与操作边界，而不是另一套能力登记表。

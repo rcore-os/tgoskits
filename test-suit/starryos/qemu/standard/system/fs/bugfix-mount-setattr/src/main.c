@@ -13,6 +13,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#ifndef SYS_open_tree
+#define SYS_open_tree 428
+#endif
 #ifndef SYS_move_mount
 #define SYS_move_mount 429
 #endif
@@ -34,6 +37,7 @@
 #define FSCONFIG_SET_STRING 1
 #define FSCONFIG_CMD_CREATE 6
 #define MOVE_MOUNT_F_EMPTY_PATH 0x00000004
+#define OPEN_TREE_CLONE 0x00000001
 #define AT_EMPTY_PATH 0x1000
 #define MS_BIND 0x1000
 #define MS_MOVE 0x2000
@@ -203,6 +207,14 @@ static void check_namespace_attributes(int attached_mountfd)
         check(syscall(SYS_mount_setattr, attached_mountfd, "", AT_EMPTY_PATH,
                       &clear_nodev, sizeof(clear_nodev)) == -1 && errno == EINVAL,
               "an attached parent-namespace mount handle is not anonymous authority");
+
+        errno = 0;
+        int foreign_clone = syscall(SYS_open_tree, attached_mountfd, "",
+                                    OPEN_TREE_CLONE | AT_EMPTY_PATH | O_CLOEXEC);
+        check(foreign_clone == -1 && errno == EINVAL,
+              "open_tree rejects an attached parent-namespace handle");
+        if (foreign_clone >= 0)
+            close(foreign_clone);
 
         int local_mountfd = open(MOUNT_PATH, O_PATH | O_CLOEXEC);
         check(local_mountfd >= 0, "open this namespace's cloned mount root");

@@ -2,7 +2,7 @@
 
 ## 1. 基线与编号
 
-本记录区分本轮挂载修复的源码范围、系统级回归和未覆盖行为。挂载修复源码固定为 `3a0540e2c5398528f71bf54ed5b988b55cb407b2`，相对于此前 `e7683ae56d61ebb672e68d8509161e86f298688c` 逐入口核对；后续只同步测试迁移和文档的整合提交通过源码同一性记录关联。这里的运行记录是固定实验快照，不能替代以后提交的重新验证。
+本记录区分本轮挂载修复的源码范围、系统级回归和未覆盖行为。挂载修复源码固定为 `3a0540e2c5398528f71bf54ed5b988b55cb407b2`，相对于此前 `e7683ae56d61ebb672e68d8509161e86f298688c` 逐入口核对；后续只同步测试迁移和文档的整合提交通过源码同一性记录关联。这里的运行记录是固定实验快照，不能替代以后提交的重新验证。 本页第3节保存3a/3ed的冻结结果；第4节记录其后CI揭示的增量修复，最新head结果由PR持续更新。
 
 ### 1.1 Linux 与编号来源
 
@@ -55,8 +55,8 @@ Linux 基准为本地固定的 Linux 7.1，提交 `8cd9520d35a6c38db6567e97dd93b
 | fsconfig(FSCONFIG_CMD_RECONFIGURE) / g:431；x86_64:431 | [Linux 7.1 `fs/fs_context.c`](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/fs/fs_context.c#L289) | 重新配置按目标 superblock 的 owner 授权，所有 mount 别名共享实例状态。 | Reconfiguring.filesystem→filesystem_owner→has_cap_in；MountPhase.reconfigure→Filesystem::reconfigure_readonly。 | 无法确认 | 需核对的入口覆盖：重配授权/多别名的系统级结果；std 事务测试不能代替此入口；未附本入口最终系统级结果 |
 | fsmount(支持的 mount_attributes) / g:432；x86_64:432 | [Linux 7.1 `fs/namespace.c`](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/fs/namespace.c#L4431) | 创建匿名树先检查当前 mntns 能力与可见性；属性与匿名句柄一同发布。 | sys_fsmount→prepare_detached_mount→visibility_locks_locked→DetachedMount.mark_anonymous_root→Directory；context 转 Reconfiguring。 | 无法确认 | 3a0540e2 / x86_64 KVM：bugfix-mount-setattr 退出0；整体用例通过不证明本行全部参数/架构。需核对的入口覆盖：bugfix-mount-setattr；RO/nodev/nosuid/noexec 与 phase 证据；未附本入口最终系统级结果 |
 | open_tree(无 OPEN_TREE_CLONE) / g:428；x86_64:428 | [Linux 7.1 `fs/namespace.c`](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/fs/namespace.c#L3240) | 打开原 mount 路径，不生成新附着权限；fd 保活路径与文件系统。 | sys_open_tree→resolve_at_checked→File/Directory→Location shared tree lease；无 DetachedMount 权限。 | 无法确认 | 需核对的入口覆盖：旧树 fd、普通 fd 不得当匿名 attach fd；关闭后资源释放；未附本入口最终系统级结果 |
-| open_tree(OPEN_TREE_CLONE；非递归) / g:428；x86_64:428 | [Linux 7.1 `fs/namespace.c`](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/fs/namespace.c#L2973) | 源属于可用 namespace；复制根清边界锁、属性锁保留；不能遗漏 locked 子挂载。 | clone_detached_mount_in→bind/validate_bind_copy_locked(false)→匿名树标记；同 topology 检查源。 | 无法确认 | 3a0540e2 / x86_64 KVM：test-mount-bind 退出0；整体用例通过不证明本行全部参数/架构。需核对的入口覆盖：test-mount-bind；file-root clone；locked child 返回 EINVAL；未附本入口最终系统级结果 |
-| open_tree(OPEN_TREE_CLONE+AT_RECURSIVE) / g:428；x86_64:428 | [Linux 7.1 `fs/namespace.c`](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/fs/namespace.c#L2157) | 递归保子挂载边界锁；跳过普通 unbindable，locked+unbindable 返回 EPERM。 | clone_detached_mount_in→bind(recursive)→clone_children/rebuild→匿名树；新树不接收原 namespace 新传播。 | 无法确认 | 3a0540e2 / x86_64 KVM：test-mount-propagation、test-mount-bind 退出0；整体用例通过不证明本行全部参数/架构。需核对的入口覆盖：test-mount-bind；test-mount-propagation；匿名旧视图；未附本入口最终系统级结果 |
+| open_tree(OPEN_TREE_CLONE；非递归) / g:428；x86_64:428 | [Linux 7.1 `fs/namespace.c`](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/fs/namespace.c#L2973) | 源属于可用 namespace；复制根清边界锁、属性锁保留；不能遗漏 locked 子挂载。 | sys_open_tree→may_mount；EMPTY_PATH真实fd仅捕获一次FileLike路径/DetachedMount→clone_detached_mount_in→同一TopologyUpdate检查当前namespace或精确fresh匿名根→原有copy/locked-child规则。 | 无法确认 | 3a0540e2 / x86_64 KVM：test-mount-bind 退出0；整体用例通过不证明本行全部参数/架构。需核对的入口覆盖：test-mount-bind；file-root clone；locked child 返回 EINVAL；未附本入口最终系统级结果 增量：3ed在既有FIFO匿名alias用例的x86_64/KVM上复现EINVAL，修复后同一用例与旧树fd拒绝需重新验证，结果见PR。 |
+| open_tree(OPEN_TREE_CLONE+AT_RECURSIVE) / g:428；x86_64:428 | [Linux 7.1 `fs/namespace.c`](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/fs/namespace.c#L2157) | 递归保子挂载边界锁；跳过普通 unbindable，locked+unbindable 返回 EPERM。 | sys_open_tree→may_mount；EMPTY_PATH真实fd仅捕获一次FileLike路径/DetachedMount→clone_detached_mount_in→同一TopologyUpdate检查当前namespace或精确fresh匿名根→原有copy/locked-child规则。 | 无法确认 | 3a0540e2 / x86_64 KVM：test-mount-propagation、test-mount-bind 退出0；整体用例通过不证明本行全部参数/架构。需核对的入口覆盖：test-mount-bind；test-mount-propagation；匿名旧视图；未附本入口最终系统级结果 增量：3ed在既有FIFO匿名alias用例的x86_64/KVM上复现EINVAL，修复后同一用例与旧树fd拒绝需重新验证，结果见PR。 |
 | move_mount(MOVE_MOUNT_F_EMPTY_PATH) / g:429；x86_64:429 | [Linux 7.1 `fs/namespace.c`](https://github.com/torvalds/linux/blob/8cd9520d35a6c38db6567e97dd93b1f11f185dc6/fs/namespace.c#L3628) | 真正匿名根才可按允许路径附着；目标归属与发布原子，之后不再是匿名树。 | sys_move_mount→同一 FileLike 的 DetachedMount→attach_in；同 topology 检查 latch/目标、clear anonymous、挂父子边并置 attached。 | 无法确认 | 需核对的入口覆盖：匿名 attach、失败无部分发布、重复 attach EINVAL；非该 flag 的 ABI 本轮未扩展；未附本入口最终系统级结果 |
 
 ### 2.3 挂载树、锁与实例重配
@@ -230,3 +230,19 @@ KVM用例统一使用 `cargo xtask starry test qemu --arch x86_64 -c qemu/system
 这些运行结果只证明已列的x86_64/KVM功能回归；不把主机测试或x86结果推广为全部架构与Linux ABI组合。`move_mount`的通用路径flag、`mount_setattr`递归/传播/idmap/NOSYMFOLLOW、完整独立网络数据面和未覆盖执行入口仍按逐行证据记录。
 
 龙芯专项及两个OrangePi任务仍有未解决问题。Starry板卡上传停滞曾在后一版通过，但没有针对性修复，仍是待归因的间歇问题。新内核的Ubuntu桌面、Firefox视频和音频需要独立复验，历史录像不作为本轮运行证明。
+
+## 4. CI增量修复
+
+3ed的完整CI在定向用例之外揭示两类问题。它们不改变第3节已经完成的冻结实验，也不能用那些旧结果代替新增修复的验证；新增head、命令和终态在PR验证记录中维护。
+
+### 4.1 匿名根复制
+
+`bugfix-bug-open-eintr-not-implemented` 与 `test-dup-fcntl` 为检查FIFO数据或文件锁共享，先创建共享ramfs的第二个挂载别名。第二次fsmount返回EBUSY后，既有程序用open_tree复制尚未附加的首个匿名根；原来的membership-only门禁在到达文件操作前返回EINVAL。两例断言均保留，旧3ed已在x86_64/KVM复现同一失败。
+
+修复让sys_open_tree的路径和匿名来源来自同一fd快照，在VFS拓扑事务中核对成员或精确fresh根，再执行原有复制和锁检查。既有namespace复制测试增加无来源token拒绝、匿名根带锁子树别名、同挂载普通子entry拒绝及曾附加句柄拒绝；既有mount-setattr C用例增加旧namespace fd的open_tree拒绝。验收复用原两个数据/锁功能用例，并补跑该增强用例；不更改它们的成功标准或时间预算。
+
+### 4.2 全局计数快照
+
+drm-kapi的reader_count_tracks_nested_sections在其他并行读者退出时，不能假定全局RCU_READERS必然等于进入前采样值加2。3ed CI实际观察到期望3、实际2；断言还会在本测试unlock前panic。该用例只回读私有全局计数字段，没有独立完整回收行为判定，因此按测试质量门禁删除这一失效测试，不修改生产RCU，不串行整个测试套件，也不以更宽断言替代。
+
+其余101项组件测试及已有fence完成/回调、chain与reservation寿命功能证明保留。它们不因此被宣称覆盖完整RCU宽限期；本次变更只消除错误的共享状态假设，完整宽限期运行证据仍是独立缺口。

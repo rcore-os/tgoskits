@@ -1618,26 +1618,37 @@ impl Location {
 
     /// Copies the mount at this path without attaching it to a destination.
     pub fn clone_detached_mount(&self, recursive: bool) -> VfsResult<DetachedMount> {
-        self.clone_detached_scoped(recursive, None)
+        self.clone_detached_scoped(recursive, None, None)
     }
 
-    /// Clones a mount only while it belongs to the supplied namespace.
+    /// Clones a mount in this namespace or the exact fresh root owned by
+    /// `detached`. Admission and copying share topology exclusion so a
+    /// concurrently attached handle cannot admit a foreign tree.
     pub fn clone_detached_mount_in(
         &self,
         namespace: &MountNamespace,
+        detached: Option<&DetachedMount>,
         recursive: bool,
     ) -> VfsResult<DetachedMount> {
-        self.clone_detached_scoped(recursive, Some(namespace))
+        self.clone_detached_scoped(recursive, Some(namespace), detached)
     }
 
     fn clone_detached_scoped(
         &self,
         recursive: bool,
         namespace: Option<&MountNamespace>,
+        detached: Option<&DetachedMount>,
     ) -> VfsResult<DetachedMount> {
         let domain = self.mountpoint.domain();
+        if let Some(namespace) = namespace {
+            namespace.root_mount().check_domain(self.mountpoint())?;
+        }
         let mut topology = TopologyUpdate::new(domain);
-        if namespace.is_some_and(|ns| !ns.contains_mountpoint_locked(self.mountpoint())) {
+        if namespace.is_some_and(|ns| !ns.contains_mountpoint_locked(self.mountpoint()))
+            && !detached.is_some_and(|handle| {
+                self.is_root_of_mount() && handle.is_anonymous_root_locked(self.mountpoint())
+            })
+        {
             return Err(VfsError::InvalidInput);
         }
         if self.mountpoint.is_unbindable() {
@@ -2961,15 +2972,42 @@ pub(crate) mod tests {
         assert!(matches!(
             inherited_root
                 .root_location()
-                .clone_detached_mount_in(&inherited, false),
+                .clone_detached_mount_in(&inherited, None, false),
             Err(VfsError::InvalidInput)
         ));
         let detached = inherited_root
             .root_location()
-            .clone_detached_mount_in(&inherited, true)
+            .clone_detached_mount_in(&inherited, None, true)
             .unwrap();
         let copied_root = detached.root_location().mountpoint().clone();
         let copied_child = copied_root.children().pop().unwrap();
+        assert!(matches!(
+            detached
+                .root_location()
+                .clone_detached_mount_in(&inherited, None, true),
+            Err(VfsError::InvalidInput)
+        ));
+        assert!(matches!(
+            Location::new(
+                copied_root.clone(),
+                make_child_dir_entry(Some(copied_root.root.clone()), "ordinary-child"),
+            )
+            .clone_detached_mount_in(&inherited, Some(&detached), false),
+            Err(VfsError::InvalidInput)
+        ));
+        let anonymous_alias = detached
+            .root_location()
+            .clone_detached_mount_in(&inherited, Some(&detached), true)
+            .unwrap();
+        assert_eq!(
+            anonymous_alias
+                .root_location()
+                .mountpoint()
+                .children()
+                .len(),
+            1
+        );
+        drop(anonymous_alias);
         assert!(!copied_root.mount_locks().contains(MountLocks::ATTACHMENT));
         assert!(matches!(
             copied_child.set_mount_options(MountOptions::default()),
@@ -2989,6 +3027,12 @@ pub(crate) mod tests {
             "an attached handle cannot become an anonymous mount again"
         );
         assert!(!inherited.contains_mountpoint(&copied_root));
+        assert!(matches!(
+            detached
+                .root_location()
+                .clone_detached_mount_in(&inherited, Some(&detached), true),
+            Err(VfsError::InvalidInput)
+        ));
         assert!(
             copied_child
                 .location()
