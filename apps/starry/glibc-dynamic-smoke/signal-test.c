@@ -21,6 +21,9 @@ static volatile uintptr_t usr1_sp_addr = 0;
 static volatile sig_atomic_t usr2_seen = 0;
 static pthread_t usr2_target_tid;
 static volatile sig_atomic_t usr2_tid_matched = 0;
+static pthread_mutex_t usr2_ready_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t usr2_ready_cv = PTHREAD_COND_INITIALIZER;
+static int usr2_ready = 0;
 
 static void usr1_handler(int sig, siginfo_t *info, void *ucontext) {
     (void)ucontext;
@@ -38,7 +41,11 @@ static void usr2_handler(int sig) {
 
 static void *sig_worker_main(void *arg) {
     (void)arg;
+    require(pthread_mutex_lock(&usr2_ready_mu) == 0, "lock usr2_ready_mu in worker");
     usr2_target_tid = pthread_self();
+    usr2_ready = 1;
+    require(pthread_cond_signal(&usr2_ready_cv) == 0, "signal usr2_ready_cv");
+    require(pthread_mutex_unlock(&usr2_ready_mu) == 0, "unlock usr2_ready_mu in worker");
     while (!usr2_seen) {
         usleep(1000);
     }
@@ -85,7 +92,12 @@ int main(void) {
     pthread_t sig_thr;
     require(pthread_create(&sig_thr, NULL, sig_worker_main, NULL) == 0,
             "pthread_create signal worker");
-    usleep(10000);
+    require(pthread_mutex_lock(&usr2_ready_mu) == 0, "lock usr2_ready_mu in main");
+    while (!usr2_ready) {
+        require(pthread_cond_wait(&usr2_ready_cv, &usr2_ready_mu) == 0,
+                "wait usr2_ready_cv");
+    }
+    require(pthread_mutex_unlock(&usr2_ready_mu) == 0, "unlock usr2_ready_mu in main");
     require(pthread_kill(sig_thr, SIGUSR2) == 0, "pthread_kill SIGUSR2");
     require(pthread_join(sig_thr, NULL) == 0, "pthread_join signal worker");
     require(usr2_seen == 1 && usr2_tid_matched == 1, "SIGUSR2 delivered to target thread");
