@@ -126,7 +126,8 @@ impl TaskSystem {
                 task_runtime::fatal_invariant(0x574b_000f, core.id().as_u64() as usize);
             }
 
-            return self.wake_on_rq_locked(core, sched, target, intent, context);
+            self.wake_on_rq_locked(core, sched, target, intent, context);
+            return WakeResult::Notified;
         }
         let previous = sched
             .placement
@@ -142,7 +143,8 @@ impl TaskSystem {
         match transition {
             WakeTransition::Notified => WakeResult::Notified,
             WakeTransition::Activate => {
-                self.activate_waking_thread_locked(core, sched, target, intent, context)
+                self.activate_waking_thread_locked(core, sched, target, intent, context);
+                WakeResult::Notified
             }
         }
     }
@@ -180,7 +182,9 @@ impl TaskSystem {
             }
             let publication = core.publish_wake();
             debug_assert!(publication.saved_state_only());
-            return WaitWakeDelivery::Delivered;
+            return WaitWakeDelivery::Delivered {
+                higher_local_priority: false,
+            };
         }
         match sched.lifecycle.state() {
             ThreadState::Parking => {
@@ -195,7 +199,9 @@ impl TaskSystem {
                 // instead of leaving a sleeping task with a pending bit.
                 let wake = core.publish_wake();
                 if wake.state() != ThreadState::Blocked {
-                    return WaitWakeDelivery::Delivered;
+                    return WaitWakeDelivery::Delivered {
+                        higher_local_priority: false,
+                    };
                 }
                 // The rq-only parker does not take this task lock. It reserves
                 // ownership publication before publishing Blocked, so a claim
@@ -209,7 +215,9 @@ impl TaskSystem {
                 if core.park_generation() != claim.park_generation()
                     || sched.lifecycle.state() != ThreadState::Blocked
                 {
-                    return WaitWakeDelivery::Delivered;
+                    return WaitWakeDelivery::Delivered {
+                        higher_local_priority: false,
+                    };
                 }
                 let assigned = sched.placement.assigned_cpu().unwrap_or_else(|| {
                     task_runtime::fatal_invariant(0x574b_0017, core.id().as_u64() as usize)
@@ -224,15 +232,14 @@ impl TaskSystem {
                 if transition != WakeTransition::Activate {
                     task_runtime::fatal_invariant(0x574b_001b, core.id().as_u64() as usize);
                 }
-                let result = if on_rq {
+                let higher_local_priority = if on_rq {
                     self.wake_on_rq_locked(core, sched, target, intent, context)
                 } else {
                     self.activate_waking_thread_locked(core, sched, target, intent, context)
                 };
-                if result != WakeResult::Notified {
-                    task_runtime::fatal_invariant(0x574b_001c, core.id().as_u64() as usize);
+                WaitWakeDelivery::Delivered {
+                    higher_local_priority,
                 }
-                WaitWakeDelivery::Delivered
             }
             ThreadState::Blocked => {
                 if let Some(target) = sched.placement.queued_cpu() {
@@ -244,11 +251,11 @@ impl TaskSystem {
                     if transition != WakeTransition::Activate {
                         task_runtime::fatal_invariant(0x574b_0011, core.id().as_u64() as usize);
                     }
-                    let result = self.wake_on_rq_locked(core, sched, target, intent, context);
-                    if result != WakeResult::Notified {
-                        task_runtime::fatal_invariant(0x574b_0012, core.id().as_u64() as usize);
-                    }
-                    return WaitWakeDelivery::Delivered;
+                    let higher_local_priority =
+                        self.wake_on_rq_locked(core, sched, target, intent, context);
+                    return WaitWakeDelivery::Delivered {
+                        higher_local_priority,
+                    };
                 }
                 let target = if let Some(target) = sched.placement.committed_migration_target() {
                     // Linux's `task_rq_lock()` waits out
@@ -282,12 +289,11 @@ impl TaskSystem {
                 if transition != WakeTransition::Activate {
                     task_runtime::fatal_invariant(0x574b_000c, core.id().as_u64() as usize);
                 }
-                let result =
+                let higher_local_priority =
                     self.activate_waking_thread_locked(core, sched, target, intent, context);
-                if result != WakeResult::Notified {
-                    task_runtime::fatal_invariant(0x574b_000d, core.id().as_u64() as usize);
+                WaitWakeDelivery::Delivered {
+                    higher_local_priority,
                 }
-                WaitWakeDelivery::Delivered
             }
             ThreadState::Exited => {
                 claim.cancel_selected();

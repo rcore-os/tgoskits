@@ -157,7 +157,7 @@ pub(crate) enum WaitWakeClaimState {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum WaitWakeDelivery {
-    Delivered,
+    Delivered { higher_local_priority: bool },
     Cancelled,
     Exited,
     Unavailable,

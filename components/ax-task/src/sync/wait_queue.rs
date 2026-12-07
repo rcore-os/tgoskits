@@ -109,7 +109,7 @@ impl WaitQueueWakeToken {
             .wake
             .deliver_wait_claim_from_task(&claim_owner.claim, intent);
         match delivery {
-            WaitWakeDelivery::Delivered => {
+            WaitWakeDelivery::Delivered { .. } => {
                 debug_assert_eq!(self.waiter.deactivate(), WaiterRemoval::Delivered);
                 WaitQueueWakeOutcome::Delivered
             }
@@ -312,7 +312,7 @@ impl WaitQueue {
                 .iter()
                 .position(|waiter| waiter.owns_claim(&claim_owner));
             match delivery {
-                WaitWakeDelivery::Delivered => {
+                WaitWakeDelivery::Delivered { .. } => {
                     assert_eq!(
                         claim_owner.claim.state(),
                         WaitWakeClaimState::Delivered,
