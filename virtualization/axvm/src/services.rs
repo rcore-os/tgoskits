@@ -173,6 +173,9 @@ impl RunServices {
                 .poll(now)
                 .map_err(|error| AxVmError::device("poll guest device", error))?;
         }
+        if !self.devices.has_dma_pollable_devices() {
+            return Ok(());
+        }
         let mut failure = None;
         self.memory
             .with_access(|memory| {

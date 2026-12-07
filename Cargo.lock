@@ -8492,6 +8492,7 @@ dependencies = [
  "ax-mm",
  "ax-runtime",
  "ax-std",
+ "log",
  "rockchip-soc",
 ]
 

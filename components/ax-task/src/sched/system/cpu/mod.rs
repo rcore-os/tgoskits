@@ -14,7 +14,7 @@ use core::{
     ops::Deref,
     pin::Pin,
     ptr::NonNull,
-    sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicUsize, Ordering},
 };
 
 pub(crate) use clock::{RqTaskTime, RunQueueClock, RunQueueClockSnapshot};

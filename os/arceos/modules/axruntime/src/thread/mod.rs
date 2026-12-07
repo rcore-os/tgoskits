@@ -59,14 +59,12 @@ use address_space::{
     release_current_active_address_space, runtime_address_space_membarrier_state,
     update_runtime_address_space_membarrier_state,
 };
-#[cfg(feature = "uspace")]
-use bootstrap::current_cpu_remote;
 #[cfg(kernel_tls)]
 pub(crate) use bootstrap::initialize_early_bootstrap_tls;
 #[cfg(test)]
 use bootstrap::{IdleEntryAction, idle_entry_action};
 pub(crate) use bootstrap::{
-    PublishedCpuOnline, initialize_primary, publish_current_cpu_online,
+    PublishedCpuOnline, current_cpu_remote, initialize_primary, publish_current_cpu_online,
     start_current_ktimer_service, start_deferred_task_work_service,
 };
 use bootstrap::{

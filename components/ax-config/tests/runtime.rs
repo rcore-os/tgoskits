@@ -10,25 +10,31 @@ fn runtime_resolution_uses_only_each_winning_source() {
         smp: Some("0x_4".into()),
         task_stack_size: Some("0x_1_010".into()),
         scheduler_tick_ms: Some("2_0".into()),
+        nohz_full: Some("0,2-3".into()),
     };
     let values = resolve_runtime(None, RuntimeOptions::default(), &env).unwrap();
     assert_eq!(values.cpu_capacity, 4);
     assert_eq!(values.task_stack_size, 0x1010);
     assert_eq!(values.scheduler_tick_interval_nanos().unwrap(), 20_000_000);
+    assert_eq!(values.nohz_full.mask(), 0b1101);
 
     let malformed = RuntimeEnv {
         smp: Some("not-a-number".into()),
         task_stack_size: Some("not-a-number".into()),
         scheduler_tick_ms: Some("not-a-number".into()),
+        nohz_full: Some("3-1".into()),
     };
     let typed = RuntimeOptions {
         task_stack_size: Some(16),
         scheduler_tick_ms: Some(3),
+        nohz_full: Some("1".parse().unwrap()),
     };
     let values = resolve_runtime(Some(2), typed, &malformed).unwrap();
     assert_eq!(values.cpu_capacity, 2);
     assert_eq!(values.task_stack_size, 16);
     assert_eq!(values.scheduler_tick_interval_nanos().unwrap(), 3_000_000);
+    assert_eq!(values.nohz_full.mask(), 0b10);
+    assert!(resolve_runtime(Some(1), typed, &malformed).is_err());
     assert!(matches!(
         resolve_runtime(None, typed, &malformed),
         Err(ConfigError::Number { field: "SMP", .. })
@@ -90,6 +96,7 @@ fn runtime_validation_enforces_stack_layout_and_finite_tick_domain() {
             RuntimeOptions {
                 task_stack_size: Some(task_stack_size),
                 scheduler_tick_ms: None,
+                ..Default::default()
             },
             &empty,
         );
@@ -107,7 +114,7 @@ fn runtime_validation_enforces_stack_layout_and_finite_tick_domain() {
             None,
             RuntimeOptions {
                 task_stack_size: Some(max_layout),
-                scheduler_tick_ms: None
+                ..Default::default()
             },
             &empty,
         )
@@ -118,6 +125,7 @@ fn runtime_validation_enforces_stack_layout_and_finite_tick_domain() {
         RuntimeOptions {
             task_stack_size: Some(4096 + 16),
             scheduler_tick_ms: Some(max_tick),
+            ..Default::default()
         },
         &empty,
     )
@@ -141,7 +149,8 @@ fn runtime_validation_enforces_stack_layout_and_finite_tick_domain() {
                 None,
                 RuntimeOptions {
                     task_stack_size: None,
-                    scheduler_tick_ms: Some(scheduler_tick_ms)
+                    scheduler_tick_ms: Some(scheduler_tick_ms),
+                    ..Default::default()
                 },
                 &empty,
             )
@@ -178,6 +187,7 @@ fn common_validation_is_pure_and_rejects_reserved_environment_inputs() {
         ("AX_LOG", "log"),
         ("AX_TASK_STACK_SIZE", "runtime.task_stack_size"),
         ("AX_SCHEDULER_TICK_MS", "runtime.scheduler_tick_ms"),
+        ("AX_NOHZ_FULL", "runtime.nohz_full"),
     ] {
         common.env.insert(key.into(), "4".into());
         let error = common.validate().unwrap_err();
@@ -232,11 +242,13 @@ fn environment_capture_and_build_helper_obey_the_process_protocol() {
                     assert_eq!(actual.cpu_capacity, 3);
                     assert_eq!(actual.task_stack_size, 4112);
                     assert_eq!(actual.scheduler_tick_interval_nanos().unwrap(), 7_000_000);
+                    assert_eq!(actual.nohz_full.mask(), 0b11);
                 } else {
                     assert_eq!(service, None);
                     assert_eq!(actual.cpu_capacity, 16);
                     assert_eq!(actual.task_stack_size, 0x40000);
                     assert_eq!(actual.scheduler_tick_interval_nanos().unwrap(), 10_000_000);
+                    assert_eq!(actual.nohz_full.mask(), 0);
                 }
             }
             "invalid" => {
@@ -251,7 +263,8 @@ fn environment_capture_and_build_helper_obey_the_process_protocol() {
                         Some(2),
                         RuntimeOptions {
                             task_stack_size: Some(16),
-                            scheduler_tick_ms: Some(1)
+                            scheduler_tick_ms: Some(1),
+                            ..Default::default()
                         },
                         &snapshot,
                     )
@@ -283,7 +296,8 @@ fn environment_capture_and_build_helper_obey_the_process_protocol() {
                 .env("SMP", "3")
                 .env("AX_SERVICE_STACK_SIZE", "16384")
                 .env("AX_TASK_STACK_SIZE", "0x1010")
-                .env("AX_SCHEDULER_TICK_MS", "7");
+                .env("AX_SCHEDULER_TICK_MS", "7")
+                .env("AX_NOHZ_FULL", "0-1");
         } else if case == "invalid" {
             command
                 .env("SMP", "oops")
@@ -299,6 +313,7 @@ fn environment_capture_and_build_helper_obey_the_process_protocol() {
             "AX_TASK_STACK_SIZE",
             "AX_SERVICE_STACK_SIZE",
             "AX_SCHEDULER_TICK_MS",
+            "AX_NOHZ_FULL",
         ] {
             assert!(
                 stdout
@@ -330,6 +345,7 @@ fn child_command(case: &str) -> Command {
         .env_remove("SMP")
         .env_remove("AX_SERVICE_STACK_SIZE")
         .env_remove("AX_TASK_STACK_SIZE")
+        .env_remove("AX_NOHZ_FULL")
         .env_remove("AX_SCHEDULER_TICK_MS");
     command
 }

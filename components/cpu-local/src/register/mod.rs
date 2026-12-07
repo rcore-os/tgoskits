@@ -113,6 +113,7 @@ pub unsafe fn install_cpu_area(area: CpuAreaRef) -> Result<(), CpuLocalError> {
     Ok(())
 }
 
+#[inline(always)]
 pub(crate) fn current_area() -> Result<CpuAreaRef, CpuLocalError> {
     let area_base = unsafe { imp::read_cpu_base()? };
     if area_base == 0 {

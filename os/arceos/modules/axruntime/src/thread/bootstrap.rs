@@ -63,11 +63,31 @@ fn with_irq_cpu_pin<R>(operation: impl for<'scope> FnOnce(&CpuPin<'scope>) -> R)
 
 /// Creates the global task system and the primary CPU-local scheduler object.
 pub(crate) fn initialize_primary(cpu_id: usize) -> Result<(), TaskError> {
+    let cpu_count = ax_hal::cpu_num();
+    let nohz_full = crate::build_info::NOHZ_FULL_MASK;
+    if nohz_full != 0 {
+        if cpu_count < u128::BITS as usize && nohz_full >> cpu_count != 0 {
+            error!("runtime.nohz_full selects a CPU outside the boot topology of {cpu_count} CPUs");
+            return Err(TaskError::InvalidConfiguration);
+        }
+        if cpu_count > 1 && !cfg!(any(feature = "ipi", feature = "wake-ipi")) {
+            error!("runtime.nohz_full on SMP requires scheduler IPI delivery");
+            return Err(TaskError::InvalidConfiguration);
+        }
+        if ax_hal::time::scheduler_clock_stability()
+            != ax_hal::time::SchedulerClockStability::Stable
+        {
+            error!("runtime.nohz_full requires a stable scheduler clock");
+            return Err(TaskError::InvalidConfiguration);
+        }
+        info!("Adaptive scheduler ticks enabled on logical CPU mask {nohz_full:#x}");
+    }
     // Linux's periodic Fair balance is a scheduler-tick fallback. Keep the
     // runtime's diagnostic tick override as one complete latency bound instead
     // of leaving an independent hard-coded 10 ms balance deadline active.
-    let config = TaskSystemConfig::new(ax_hal::cpu_num())
-        .with_balance_interval_ns(crate::build_info::SCHEDULER_TICK_INTERVAL_NANOS);
+    let config = TaskSystemConfig::new(cpu_count)
+        .with_balance_interval_ns(crate::build_info::SCHEDULER_TICK_INTERVAL_NANOS)
+        .with_nohz_full_mask(nohz_full);
     let config = match option_env!("AX_THREAD_CAPACITY") {
         Some(value) => {
             config.with_thread_capacity(value.parse().map_err(|_| TaskError::InvalidConfiguration)?)
@@ -328,7 +348,10 @@ fn with_current_cpu_local_mut_for_boot<R>(
 }
 
 pub(crate) fn current_cpu_remote(cpu_pin: &CpuPin) -> Option<&'static CpuRemote> {
-    let raw = current_cpu_remote_handle(cpu_pin).into_raw();
+    let raw = CPU_REMOTE_HANDLE.with_current(cpu_pin, |slot| {
+        slot.get()
+            .map(|_| initialized_cpu_remote_handle(slot).into_raw())
+    })?;
     // SAFETY: bootstrap cached the Arc-backed endpoint from TaskSystem before
     // online publication, and TaskSystem retains it until shutdown.
     let remote = unsafe { &*ptr::with_exposed_provenance::<CpuRemote>(raw) };

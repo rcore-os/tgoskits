@@ -586,6 +586,11 @@ impl_task_runtime! {
             unsafe { switch_runtime_context(plan) };
         }
 
+        #[cfg(feature = "scheduler-tick-pause")]
+        fn on_current_thread_exit(thread: ax_task::thread::ThreadId) {
+            crate::clock_event_runtime::resume_scheduler_tick(thread);
+        }
+
         fn flush_tlb_local(_start: usize, _size: usize) {
             #[cfg(not(target_arch = "riscv32"))]
             ax_cpu::mmu::flush_tlb(None);

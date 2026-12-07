@@ -73,10 +73,16 @@ pub(super) fn timer_frequency_hz() -> usize {
 
 #[inline(always)]
 pub(super) fn ticks_to_nanos(ticks: u64) -> u64 {
-    let scale = TICKS_TO_NANOS_SCALE.get().unwrap_or_else(|| {
-        TICKS_TO_NANOS_SCALE.call_once(|| ClockScale::from_frequency(timer_frequency_hz() as u64))
-    });
+    let scale = TICKS_TO_NANOS_SCALE
+        .get()
+        .unwrap_or_else(initialize_ticks_to_nanos_scale);
     scale.ticks_to_nanos(ticks)
+}
+
+#[cold]
+#[inline(never)]
+fn initialize_ticks_to_nanos_scale() -> &'static ClockScale {
+    TICKS_TO_NANOS_SCALE.call_once(|| ClockScale::from_frequency(timer_frequency_hz() as u64))
 }
 
 #[cfg(test)]
