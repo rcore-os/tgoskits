@@ -1,0 +1,25 @@
+args = [
+    "-nographic",
+    "-m", "4096M",
+    "-cpu", "max",
+    "-device", "nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65",
+    "-drive", "id=disk0,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-x86_64-nodecode.img",
+    "-device", "virtio-net-pci,netdev=net0",
+    "-netdev", "user,id=net0",
+]
+uefi = true
+to_bin = true
+fail_regex = [
+    "(?m)^TEST FAILED",
+    "(?i)\\bpanic(?:ked)?\\b",
+    "(?i)kernel panic",
+    "(?i)segmentation fault",
+    "(?i)unimplemented syscall",
+    "(?i)enosys",
+]
+timeout = 2400
+
+[[shell_check_steps]]
+shell_prefix = "root@starry:"
+shell_cmd = "/usr/bin/run-nodecode.sh"
+success_regex = ["(?m)^TEST PASSED\\s*$"]

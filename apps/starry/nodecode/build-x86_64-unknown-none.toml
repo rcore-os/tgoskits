@@ -1,0 +1,13 @@
+# Nodecode's SBCL runtime raises hundreds of handled NULL SIGSEGVs while it
+# starts (Linux does the same).  Keep Warn enabled so this QEMU case actually
+# executes the kernel's lock-free user-fault log; that line carries only the
+# pid, so the serial log stays bounded.
+features = [
+    "ax-driver/nvme",
+    "ax-driver/virtio-net",
+    "ax-driver/virtio-gpu",
+    "ax-driver/virtio-input",
+    "ax-driver/virtio-socket",
+]
+log = "Warn"
+target = "x86_64-unknown-none"

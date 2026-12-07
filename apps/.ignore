@@ -13,6 +13,7 @@ apps/starry/musl-dynamic-smoke
 apps/starry/qemu/python-hello
 apps/starry/gateway
 apps/starry/higress
+apps/starry/nodecode
 apps/starry/monitor
 apps/starry/stress
 apps/starry/k230-qemu
