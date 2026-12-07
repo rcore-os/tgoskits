@@ -44,10 +44,13 @@
 | 客户机描述，如 `linux.toml`、`starry-smp1.toml` | 应用的 `configs/` | 集中维护镜像、磁盘、内存和设备分配 |
 | 客户机构建参数，如 `guest-build.toml`、`arceos-guest-build.toml` | 应用的 `configs/` | 由正式构建准备声明或显式命令引用 |
 | `uboot-shell.toml`、按操作系统划分的交互配置 | 应用的 `configs/` | 通过 `--board-config` 显式指定 |
+| `ci.toml` | 人工触发场景的根目录 | `mode = "manual"` 声明该场景由测试人员发起 |
 | 自动发现的 `board-*.toml`、`build-*.toml` | 原有应用或子测例目录 | 保留现有发现、构建和选择入口 |
 | `guest-builds.toml` | 与对应运行配置相邻 | 运行器从该位置读取客户机构建准备声明 |
 
 `vm_configs` 使用工作区路径引用移动后的客户机描述；`arceos_build_configs` 则相对 `guest-builds.toml` 所在目录解析。新增场景时按这两个字段各自的路径语义填写，不能直接复制另一目录的相对路径。
+
+`kernel-types` 下各系统把客户机配置和交互启动配置放在各自的 `configs/`。已登记的 `robot-real-linux` 和 `robot-real-starry` 仍由 AxVisor Nightly 调度。
 
 ## 运行环境
 
@@ -95,7 +98,7 @@ cargo xtask axvisor app board -g normal -t board-ballpick-robot --list \
 ```bash
 cargo xtask axvisor board \
   --config apps/axvisor/normal/board-ballpick-robot/kernel-types/starry/functional/build-aarch64-unknown-none-softfloat.toml \
-  --board-config apps/axvisor/normal/board-ballpick-robot/kernel-types/configs/starry-uboot-shell.toml \
+  --board-config apps/axvisor/normal/board-ballpick-robot/kernel-types/starry/configs/starry-uboot-shell.toml \
   --board-type <板卡类型> --server <服务地址> --port <端口>
 ```
 

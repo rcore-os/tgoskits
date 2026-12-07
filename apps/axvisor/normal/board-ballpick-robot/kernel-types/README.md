@@ -108,25 +108,25 @@ cargo xtask axvisor board \
 # Linux LMBench 测试
 cargo xtask axvisor board \
   --config apps/axvisor/normal/board-ballpick-robot/kernel-types/linux/lmbench/build-aarch64-unknown-none-softfloat.toml \
-  --board-config apps/axvisor/normal/board-ballpick-robot/kernel-types/configs/linux-uboot-shell.toml \
+  --board-config apps/axvisor/normal/board-ballpick-robot/kernel-types/linux/configs/linux-uboot-shell.toml \
   --board-type <板卡类型> --server <服务地址> --port <端口>
 
 # Linux IOZone 文件系统读写测试
 cargo xtask axvisor board \
   --config apps/axvisor/normal/board-ballpick-robot/kernel-types/linux/iozone/build-aarch64-unknown-none-softfloat.toml \
-  --board-config apps/axvisor/normal/board-ballpick-robot/kernel-types/configs/linux-uboot-shell.toml \
+  --board-config apps/axvisor/normal/board-ballpick-robot/kernel-types/linux/configs/linux-uboot-shell.toml \
   --board-type <板卡类型> --server <服务地址> --port <端口>
 
 # Zephyr 功能测试
 cargo xtask axvisor board \
   --config apps/axvisor/normal/board-ballpick-robot/kernel-types/zephyr/functional/build-aarch64-unknown-none-softfloat.toml \
-  --board-config apps/axvisor/normal/board-ballpick-robot/kernel-types/configs/zephyr-uboot-shell.toml \
+  --board-config apps/axvisor/normal/board-ballpick-robot/kernel-types/zephyr/configs/zephyr-uboot-shell.toml \
   --board-type <板卡类型> --server <服务地址> --port <端口>
 
 # StarryOS 功能测试
 cargo xtask axvisor board \
   --config apps/axvisor/normal/board-ballpick-robot/kernel-types/starry/functional/build-aarch64-unknown-none-softfloat.toml \
-  --board-config apps/axvisor/normal/board-ballpick-robot/kernel-types/configs/starry-uboot-shell.toml \
+  --board-config apps/axvisor/normal/board-ballpick-robot/kernel-types/starry/configs/starry-uboot-shell.toml \
   --board-type <板卡类型> --server <服务地址> --port <端口>
 
 # ArceOS 功能测试
@@ -425,7 +425,7 @@ Ubuntu 和 StarryOS 的自动结果位于客户机的 `/var/tmp/kernel-types/`�
 
 ## 配置说明
 
-Ubuntu 功能、LMBench 和 IOZone 共用 [configs/linux.toml](configs/linux.toml)，由 Ubuntu 的 `/sbin/init` 启动。openEuler Embedded 功能和 cyclictest 共用 [openeuler-embedded/configs/openeuler-embedded.toml](openeuler-embedded/configs/openeuler-embedded.toml)。[configs/starry.toml](configs/starry.toml) 和 [configs/zephyr.toml](configs/zephyr.toml) 分别定义 StarryOS 和 Zephyr 的镜像和设备。对应的 `configs/*-uboot-shell.toml` 提供交互启动参数。各自动子测例目录中的构建和运行文件各有用途。
+Ubuntu 功能、LMBench 和 IOZone 共用 [linux/configs/linux.toml](linux/configs/linux.toml)，由 Ubuntu 的 `/sbin/init` 启动。openEuler Embedded 功能和 cyclictest 共用 [openEuler Embedded 客户机配置](openeuler-embedded/configs/openeuler-embedded.toml)。[StarryOS 客户机配置](starry/configs/starry.toml) 和 [Zephyr 客户机配置](zephyr/configs/zephyr.toml) 分别定义对应系统的镜像和设备。各系统 `configs/` 下的 `*-uboot-shell.toml` 提供交互启动参数。各子测例的构建和自动检查配置保存在各自目录中，可由测试人员按需执行。
 
 - `build-aarch64-unknown-none-softfloat.toml`：构建 AxVisor，注册该客户机。
 - `board-ballpick-robot.toml`：启动参数、客户机命令及结果判定。
