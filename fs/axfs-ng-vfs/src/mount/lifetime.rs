@@ -1,0 +1,113 @@
+use super::*;
+
+/// An attachment stores no owning path back to its parent tree.
+#[derive(Clone, Debug)]
+pub(super) struct WeakLocation {
+    mountpoint: Weak<Mountpoint>,
+    entry: DirEntry,
+}
+
+impl WeakLocation {
+    fn new(location: &Location) -> Self {
+        Self {
+            mountpoint: Arc::downgrade(location.mountpoint()),
+            entry: location.entry.clone(),
+        }
+    }
+
+    fn upgrade(&self) -> Option<Location> {
+        Some(Location::new(
+            self.mountpoint.upgrade()?,
+            self.entry.clone(),
+        ))
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct MountAttachment {
+    parent: Option<WeakLocation>,
+    lease: Weak<MountTreeLease>,
+}
+
+impl MountAttachment {
+    pub(super) fn new(parent: Option<&Location>) -> Self {
+        Self {
+            parent: parent.map(WeakLocation::new),
+            lease: Weak::new(),
+        }
+    }
+}
+
+/// External paths retain their mount and the current parent chain. A mount
+/// caches only a weak lease; its strong children therefore cannot form a cycle.
+pub(super) struct MountTreeLease {
+    mountpoint: Arc<Mountpoint>,
+    parent: RawSpinLock<Option<Arc<Self>>>,
+}
+
+impl core::fmt::Debug for MountTreeLease {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("MountTreeLease")
+            .field("mount_id", &self.mountpoint.mount_id())
+            .finish()
+    }
+}
+
+impl Mountpoint {
+    pub(super) fn tree_lease(self: &Arc<Self>) -> Arc<MountTreeLease> {
+        // Readers take attachment locks from child to parent. Writers prepare
+        // the new parent's lease first and update this child under topology.
+        // No path constructor recursively acquires the topology mutex.
+        let mut attachment = self.attachment.lock();
+        if let Some(lease) = attachment.lease.upgrade() {
+            return lease;
+        }
+        let parent = attachment
+            .parent
+            .as_ref()
+            .and_then(|location| location.mountpoint.upgrade())
+            .map(|parent| parent.tree_lease());
+        let lease = Arc::new(MountTreeLease {
+            mountpoint: self.clone(),
+            parent: RawSpinLock::new(parent),
+        });
+        attachment.lease = Arc::downgrade(&lease);
+        lease
+    }
+
+    /// Changes the weak edge and every live path's parent retention together.
+    /// Displaced owners are released after topology exclusion ends.
+    pub(super) fn set_location_locked(
+        &self,
+        location: Option<&Location>,
+        topology: &mut TopologyUpdate<'_>,
+    ) {
+        let parent = location.map(|location| location._tree_lease.clone());
+        let mut attachment = self.attachment.lock();
+        if let Some(previous) =
+            core::mem::replace(&mut attachment.parent, location.map(WeakLocation::new))
+        {
+            topology.defer_attachment(previous);
+        }
+        if let Some(lease) = attachment.lease.upgrade() {
+            if let Some(previous) = core::mem::replace(&mut *lease.parent.lock(), parent) {
+                topology.defer_lease(previous);
+            }
+        }
+    }
+
+    /// Returns an owning parent path while an external location keeps this
+    /// attachment's live lease. A bare mount Arc does not pin its ancestor path.
+    pub fn location(&self) -> Option<Location> {
+        self.attachment
+            .lock()
+            .parent
+            .as_ref()
+            .and_then(WeakLocation::upgrade)
+    }
+
+    pub fn is_root(&self) -> bool {
+        self.location().is_none()
+    }
+}

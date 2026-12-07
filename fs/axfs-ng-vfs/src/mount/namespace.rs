@@ -7,8 +7,55 @@ use core::{any::Any, sync::atomic::Ordering};
 
 use ax_sync::MutexGuard;
 
-use super::{DetachedMount, Location, MountOptions, Mountpoint, PinnedLocation};
+use super::{
+    DetachedMount, Location, MountOptions, MountPropagation, Mountpoint, PinnedLocation,
+    lifetime::{MountTreeLease, WeakLocation},
+};
 use crate::{RawSpinLock, TypeMap, VfsDomain, VfsError, VfsResult};
+
+/// Opaque identity used only to compare mount propagation ownership.
+/// Capability checks remain the responsibility of the operating system.
+#[derive(Clone)]
+pub struct MountOwnerScope {
+    identity: Arc<dyn Any + Send + Sync>,
+    require_visibility: bool,
+}
+
+impl MountOwnerScope {
+    /// Retains an existing immutable owner without duplicating its identity.
+    pub fn new<T: Any + Send + Sync>(owner: Arc<T>, require_visibility: bool) -> Self {
+        Self {
+            identity: owner,
+            require_visibility,
+        }
+    }
+
+    pub(super) fn matches(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.identity, &other.identity)
+            && self.require_visibility == other.require_visibility
+    }
+
+    pub(super) fn requires_visibility(&self) -> bool {
+        self.require_visibility
+    }
+}
+
+impl core::fmt::Debug for MountOwnerScope {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("MountOwnerScope")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Propagation and inherited restrictions applied while cloning a namespace.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MountNamespaceCloneMode {
+    /// Preserve peer and master relationships and all existing attribute locks.
+    Preserve,
+    /// Receive propagation from the source and freeze inherited restrictions.
+    SlaveAndLock,
+}
 
 /// Namespace identifier, unique within its VFS domain.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -30,6 +77,14 @@ pub trait MountEventObserver: Send + Sync {
 pub(super) struct TopologyUpdate<'a> {
     lock: Option<MutexGuard<'a, ()>>,
     changed: Vec<Arc<MountNamespace>>,
+    deferred: Vec<DeferredOwner>,
+}
+
+enum DeferredOwner {
+    Location(Location),
+    Mount(Arc<Mountpoint>),
+    Lease(Arc<MountTreeLease>),
+    Attachment(WeakLocation),
 }
 
 impl<'a> TopologyUpdate<'a> {
@@ -37,7 +92,24 @@ impl<'a> TopologyUpdate<'a> {
         Self {
             lock: Some(domain.topology.lock()),
             changed: Vec::new(),
+            deferred: Vec::new(),
         }
+    }
+
+    pub(super) fn defer_location(&mut self, location: Location) {
+        self.deferred.push(DeferredOwner::Location(location));
+    }
+
+    pub(super) fn defer_mount(&mut self, mount: Arc<Mountpoint>) {
+        self.deferred.push(DeferredOwner::Mount(mount));
+    }
+
+    pub(super) fn defer_lease(&mut self, lease: Arc<MountTreeLease>) {
+        self.deferred.push(DeferredOwner::Lease(lease));
+    }
+
+    pub(super) fn defer_attachment(&mut self, location: WeakLocation) {
+        self.deferred.push(DeferredOwner::Attachment(location));
     }
 
     pub(super) fn changed_at(&mut self, mount: &Mountpoint) {
@@ -73,6 +145,16 @@ impl Drop for TopologyUpdate<'_> {
         for namespace in &self.changed {
             namespace.notify();
         }
+        // Explicitly consume owners here so their fields retire after exclusion
+        // and do not become an unread enum payload or implicit lock-time drop.
+        for owner in self.deferred.drain(..) {
+            match owner {
+                DeferredOwner::Location(location) => drop(location),
+                DeferredOwner::Mount(mount) => drop(mount),
+                DeferredOwner::Lease(lease) => drop(lease),
+                DeferredOwner::Attachment(location) => drop(location),
+            }
+        }
     }
 }
 
@@ -85,6 +167,22 @@ pub struct MountNamespace {
 }
 
 impl MountNamespace {
+    /// Creates an anonymous tree after checking this namespace's visibility
+    /// boundary. Attachment repeats the check for its actual destination.
+    pub fn prepare_detached_mount(
+        &self,
+        filesystem: &crate::Filesystem,
+        source: &str,
+        options: MountOptions,
+    ) -> VfsResult<DetachedMount> {
+        let detached = DetachedMount::new(filesystem, source, options);
+        let root = self.root_mount();
+        root.check_domain(&detached.root)?;
+        let _topology = root.domain().topology.lock();
+        let locks = detached.root.visibility_locks_locked(self)?;
+        *detached.root.mount_locks.lock() |= locks;
+        Ok(detached)
+    }
     fn new(root_mount: Arc<Mountpoint>) -> Arc<Self> {
         let id = root_mount
             .domain()
@@ -116,6 +214,25 @@ impl MountNamespace {
         self.id
     }
 
+    /// Binds the tree's immutable propagation owner before publishing OS state.
+    /// All namespace wrappers anchored at this root observe the same binding.
+    pub fn bind_owner_scope(&self, owner: MountOwnerScope) -> VfsResult<()> {
+        let anchor = self.root_mount();
+        let _topology = anchor.domain().topology.lock();
+        let root = self.root_mount();
+        let mut existing = root.owner_scope.lock();
+        if existing
+            .as_ref()
+            .is_some_and(|scope| !scope.matches(&owner))
+        {
+            return Err(VfsError::InvalidInput);
+        }
+        if existing.is_none() {
+            *existing = Some(owner);
+        }
+        Ok(())
+    }
+
     /// Returns OS-owned state for this namespace's lifetime. The initializer
     /// runs under a spin lock and must not block. Namespace clones start with
     /// fresh extensions so their creator can install a different authority.
@@ -127,8 +244,8 @@ impl MountNamespace {
         self.root_mount.lock().clone()
     }
 
-    pub(super) fn set_root(&self, mount: Arc<Mountpoint>) {
-        *self.root_mount.lock() = mount;
+    pub(super) fn set_root(&self, mount: Arc<Mountpoint>, topology: &mut TopologyUpdate<'_>) {
+        topology.defer_mount(core::mem::replace(&mut *self.root_mount.lock(), mount));
     }
 
     /// Registers an observer for the lifetime of its strong reference.
@@ -166,7 +283,11 @@ impl MountNamespace {
     pub fn clone_namespace(&self) -> Arc<Self> {
         let root = self.root_mount();
         let _topology = root.domain().topology.lock();
-        let (root, _) = self.root_mount().clone_tree_locked();
+        let scope = root.owner_scope.lock().clone();
+        let (root, _) = self
+            .root_mount()
+            .clone_tree_locked(MountNamespaceCloneMode::Preserve);
+        *root.owner_scope.lock() = scope;
         root.domain().topology_changed();
         Self::new(root)
     }
@@ -177,36 +298,34 @@ impl MountNamespace {
         &self,
         locations: &mut [&mut PinnedLocation],
     ) -> VfsResult<Arc<Self>> {
-        self.clone_locations(locations, false)
+        let scope = self.root_mount().owner_scope.lock().clone();
+        self.clone_locations(locations, MountNamespaceCloneMode::Preserve, scope)
     }
 
-    /// Clones a tree only if it has no shared or slave propagation relations.
-    /// The check and copy share the topology lock, so a concurrent propagation
-    /// change cannot add an external peer between admission and cloning.
-    pub fn clone_private_with_locations(
+    /// Clones with an explicit propagation boundary and immutable target owner.
+    pub fn clone_with_locations_in(
         &self,
         locations: &mut [&mut PinnedLocation],
+        mode: MountNamespaceCloneMode,
+        owner: MountOwnerScope,
     ) -> VfsResult<Arc<Self>> {
-        self.clone_locations(locations, true)
+        self.clone_locations(locations, mode, Some(owner))
     }
 
     fn clone_locations(
         &self,
         locations: &mut [&mut PinnedLocation],
-        private_only: bool,
+        mode: MountNamespaceCloneMode,
+        owner: Option<MountOwnerScope>,
     ) -> VfsResult<Arc<Self>> {
         let domain_root = self.root_mount();
         let domain = domain_root.domain();
         let _topology = domain.topology.lock();
-        if private_only
-            && self
-                .walk_tree()
-                .iter()
-                .any(|(_, _, mount)| mount.is_shared() || mount.is_slave())
-        {
-            return Err(crate::VfsError::OperationNotSupported);
+        let (root, mounts) = self.root_mount().clone_tree_locked(mode);
+        *root.owner_scope.lock() = owner;
+        if mode == MountNamespaceCloneMode::SlaveAndLock {
+            root.lock_inherited_tree_locked();
         }
-        let (root, mounts) = self.root_mount().clone_tree_locked();
         for location in locations {
             if let Some((_, copy)) = mounts
                 .iter()
@@ -252,7 +371,27 @@ impl MountNamespace {
         {
             return Err(VfsError::InvalidInput);
         }
-        mountpoint.update_mount_options_locked(update);
+        mountpoint.update_mount_options_locked(update)?;
+        topology.changed_at(mountpoint);
+        Ok(())
+    }
+
+    /// Changes propagation without treating an inherited attachment lock as an
+    /// attribute lock. Membership and the full recursive update are atomic.
+    pub fn set_propagation(
+        &self,
+        mountpoint: &Arc<Mountpoint>,
+        change: MountPropagation,
+        recursive: bool,
+    ) -> VfsResult<()> {
+        let root = self.root_mount();
+        root.check_domain(mountpoint)?;
+        let mut topology = TopologyUpdate::new(root.domain());
+        if !self.contains_mountpoint_locked(mountpoint) {
+            return Err(VfsError::InvalidInput);
+        }
+        mountpoint.change_propagation_locked(change, recursive);
+        root.domain().topology_changed();
         topology.changed_at(mountpoint);
         Ok(())
     }
@@ -275,5 +414,20 @@ impl core::fmt::Debug for MountNamespace {
             .debug_struct("MountNamespace")
             .field("id", &self.id)
             .finish_non_exhaustive()
+    }
+}
+
+impl Drop for MountNamespace {
+    fn drop(&mut self) {
+        let root = self.root_mount();
+        let mut topology = TopologyUpdate::new(root.domain());
+        let has_wrapper = {
+            let mut wrappers = root.namespaces.lock();
+            wrappers.retain(|namespace| namespace.strong_count() != 0);
+            !wrappers.is_empty()
+        };
+        if !has_wrapper {
+            root.retire_tree_locked(super::unmount::RetireTree::NamespaceLazy, &mut topology);
+        }
     }
 }

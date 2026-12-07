@@ -167,7 +167,7 @@ fn unescape_layer(value: &str) -> VfsResult<String> {
 }
 
 /// Build an overlay filesystem from resolved lower, upper, and work dirs.
-fn new_overlayfs(domain: &Arc<VfsDomain>, options: OverlayOptions) -> VfsResult<Filesystem> {
+fn new_overlayfs(domain: &Arc<VfsDomain>, mut options: OverlayOptions) -> VfsResult<Filesystem> {
     if options.lower_dirs.is_empty() {
         return Err(VfsError::InvalidInput);
     }
@@ -178,6 +178,19 @@ fn new_overlayfs(domain: &Arc<VfsDomain>, options: OverlayOptions) -> VfsResult<
                 && !upper.is_descendant_of(work)
                 && !work.is_descendant_of(upper) => {}
         _ => return Err(VfsError::InvalidInput),
+    }
+    // Backing paths must not retain the namespace that will own this overlay.
+    // Upper and work keep one private mount so their internal rename remains
+    // within a single mount; validation above used their original identities.
+    options.lower_dirs = options
+        .lower_dirs
+        .iter()
+        .map(Location::clone_private_backing)
+        .collect::<VfsResult<_>>()?;
+    if let (Some(upper), Some(work)) = (&options.upper_dir, &options.work_dir) {
+        let (private_upper, private_work) = upper.clone_private_backing_with(work)?;
+        options.upper_dir = Some(private_upper);
+        options.work_dir = Some(private_work);
     }
     let fs = Arc::new(OverlayFs {
         lower_dirs: options.lower_dirs,

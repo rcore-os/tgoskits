@@ -9,13 +9,13 @@ use alloc::{
 
 use ax_io::{Read, Write};
 use ax_lazyinit::OnceLock;
-#[cfg(feature = "vfs")]
-use axfs_ng_vfs::MountNamespace;
 use axfs_ng_vfs::{
     AccessPolicy, CreateAttr, CreateSpec, DirectoryCursor, DirectoryReadState, Location, Metadata,
     NodePermission, NodeType, PinnedLocation, RenameOptions, VfsError, VfsResult,
     path::{Component, Components, Path, PathBuf},
 };
+#[cfg(feature = "vfs")]
+use axfs_ng_vfs::{MountNamespace, MountNamespaceCloneMode, MountOwnerScope};
 
 use crate::{
     file::File,
@@ -275,17 +275,24 @@ impl FsContext {
     /// Rebind this context to a freshly cloned mount namespace.
     #[cfg(feature = "vfs")]
     pub fn unshare_mount_namespace(&mut self) -> VfsResult<()> {
-        self.clone_mount_namespace(false)
+        self.clone_mount_namespace(None)
     }
 
-    /// Clones only a tree without external propagation relationships.
+    /// Clones into an explicitly selected ownership and propagation boundary.
     #[cfg(feature = "vfs")]
-    pub fn unshare_private_mount_namespace(&mut self) -> VfsResult<()> {
-        self.clone_mount_namespace(true)
+    pub fn unshare_mount_namespace_in(
+        &mut self,
+        mode: MountNamespaceCloneMode,
+        owner: MountOwnerScope,
+    ) -> VfsResult<()> {
+        self.clone_mount_namespace(Some((mode, owner)))
     }
 
     #[cfg(feature = "vfs")]
-    fn clone_mount_namespace(&mut self, private_only: bool) -> VfsResult<()> {
+    fn clone_mount_namespace(
+        &mut self,
+        boundary: Option<(MountNamespaceCloneMode, MountOwnerScope)>,
+    ) -> VfsResult<()> {
         let mut root = self.root_dir.clone();
         let mut cwd = self.current_dir.clone();
         let mut boundary = self.permission_root.clone();
@@ -293,10 +300,9 @@ impl FsContext {
         if let Some(boundary) = &mut boundary {
             paths.push(boundary);
         }
-        let namespace = if private_only {
-            self.mnt_ns.clone_private_with_locations(&mut paths)
-        } else {
-            self.mnt_ns.clone_with_locations(&mut paths)
+        let namespace = match boundary {
+            Some((mode, owner)) => self.mnt_ns.clone_with_locations_in(&mut paths, mode, owner),
+            None => self.mnt_ns.clone_with_locations(&mut paths),
         }?;
         self.mnt_ns = namespace;
         self.root_dir = root;
@@ -1295,6 +1301,9 @@ impl FsContext {
         let old_root_mp = self.root_dir.mountpoint().clone();
         let new_root_mp = new_root.mountpoint().clone();
         let new_root_loc = PinnedLocation::new(new_root_mp.root_location())?;
+        #[cfg(feature = "vfs")]
+        old_root_mp.pivot_mount_in(&self.mnt_ns, &new_root_mp, &put_old)?;
+        #[cfg(not(feature = "vfs"))]
         old_root_mp.pivot_mount(&new_root_mp, &put_old)?;
         self.root_dir = new_root_loc.clone();
         // Only replace cwd if it was pointing at the old root — mirrors

@@ -8,9 +8,16 @@ pub enum UnmountKind {
     Detach,
 }
 
+pub(super) enum RetireTree {
+    NamespaceLazy,
+    AnonymousConnected,
+}
+
 /// Failure reported while committing a previously validated unmount plan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnmountCommitError {
+    /// The selected attachment is locked or no longer belongs to its namespace.
+    InvalidAttachment,
     /// The mount topology changed after the plan was created and must be
     /// planned and admitted again.
     TopologyChanged,
@@ -19,8 +26,11 @@ pub enum UnmountCommitError {
 }
 
 impl From<UnmountCommitError> for VfsError {
-    fn from(_error: UnmountCommitError) -> Self {
-        VfsError::ResourceBusy
+    fn from(error: UnmountCommitError) -> Self {
+        match error {
+            UnmountCommitError::InvalidAttachment => VfsError::InvalidInput,
+            _ => VfsError::ResourceBusy,
+        }
     }
 }
 
@@ -36,6 +46,8 @@ pub struct UnmountPlan {
     kind: UnmountKind,
     topology_version: u64,
     targets: Vec<UnmountTarget>,
+    selected: Arc<Mountpoint>,
+    namespace: Option<Arc<MountNamespace>>,
 }
 
 impl UnmountPlan {
@@ -79,6 +91,14 @@ impl UnmountPlan {
     }
 
     fn revalidate_targets_locked(&self) -> Result<(), UnmountCommitError> {
+        if self.selected.mount_locks().contains(MountLocks::ATTACHMENT)
+            || self
+                .namespace
+                .as_ref()
+                .is_some_and(|namespace| !namespace.contains_mountpoint_locked(&self.selected))
+        {
+            return Err(UnmountCommitError::InvalidAttachment);
+        }
         for target in &self.targets {
             let Some(location) = target.mountpoint.location() else {
                 return Err(UnmountCommitError::TopologyChanged);
@@ -118,7 +138,33 @@ impl UnmountPlan {
         topology: &mut TopologyUpdate<'_>,
     ) -> Result<(), UnmountCommitError> {
         for target in &self.targets {
-            Mountpoint::detach_from_parent_locked(&target.mountpoint)
+            let parent_retires = self
+                .targets
+                .iter()
+                .any(|parent| Arc::ptr_eq(&parent.mountpoint, target.location.mountpoint()));
+            // Lazy detach leaves locked edges within the retired tree intact.
+            // Its selected root is unlocked; only edges to other retiring
+            // parents qualify for retention.
+            if self.kind == UnmountKind::Detach
+                && target
+                    .mountpoint
+                    .mount_locks()
+                    .contains(MountLocks::ATTACHMENT)
+                && parent_retires
+            {
+                continue;
+            }
+            if !Arc::ptr_eq(&target.mountpoint, &self.selected) && !parent_retires {
+                // The upstream removal also removes its propagated counterpart.
+                // This is the propagation transaction's unlock, not permission
+                // for callers to detach an inherited attachment themselves.
+                target
+                    .mountpoint
+                    .mount_locks
+                    .lock()
+                    .remove(MountLocks::ATTACHMENT);
+            }
+            Mountpoint::detach_from_parent_locked(&target.mountpoint, topology)
                 .map_err(|_| UnmountCommitError::TopologyChanged)?;
             topology.changed_at(target.location.mountpoint());
             if self.kind == UnmountKind::Normal {
@@ -139,6 +185,35 @@ impl UnmountPlan {
 }
 
 impl Mountpoint {
+    /// Retires an ownerless namespace or anonymous tree. External path leases
+    /// keep its connected mounts alive; weak parent edges permit final release.
+    pub(super) fn retire_tree_locked(
+        self: &Arc<Self>,
+        policy: RetireTree,
+        topology: &mut TopologyUpdate<'_>,
+    ) {
+        let mut visited = HashSet::new();
+        let mut mounts = Vec::new();
+        Self::collect_subtree_child_first(self, &mut visited, &mut mounts);
+        for mount in &mounts {
+            topology.defer_mount(mount.clone());
+        }
+        for mount in mounts {
+            if matches!(policy, RetireTree::NamespaceLazy)
+                && !mount.mount_locks().contains(MountLocks::ATTACHMENT)
+                && mount.location().is_some()
+            {
+                // All members are being retired; only unlocked internal edges
+                // may be split, exactly as for a lazy namespace teardown.
+                mount
+                    .detach_from_parent_locked(topology)
+                    .expect("retiring tree retains every validated parent");
+            }
+            mount.leave_propagation_relations_locked();
+        }
+        self.domain().topology_changed();
+    }
+
     /// Commits a normal unmount after filesystem callbacks have completed.
     ///
     /// Like Linux's locked checks in `do_umount`, admission is about the
@@ -171,8 +246,24 @@ impl Mountpoint {
         self.plan_unmount_locked(kind)
     }
 
+    /// Plans removal only for a member of the supplied namespace. Commit
+    /// repeats membership and lock admission after filesystem callbacks.
+    pub fn plan_unmount_in(
+        self: &Arc<Self>,
+        namespace: &Arc<MountNamespace>,
+        kind: UnmountKind,
+    ) -> VfsResult<UnmountPlan> {
+        let _topology = self.domain().topology.lock();
+        if !namespace.contains_mountpoint_locked(self) {
+            return Err(VfsError::InvalidInput);
+        }
+        let mut plan = self.plan_unmount_locked(kind)?;
+        plan.namespace = Some(namespace.clone());
+        Ok(plan)
+    }
+
     fn plan_unmount_locked(self: &Arc<Self>, kind: UnmountKind) -> VfsResult<UnmountPlan> {
-        if self.is_root() {
+        if self.is_root() || self.mount_locks().contains(MountLocks::ATTACHMENT) {
             return Err(VfsError::InvalidInput);
         }
 
@@ -204,6 +295,8 @@ impl Mountpoint {
             kind,
             topology_version: self.domain().topology_version(),
             targets,
+            selected: self.clone(),
+            namespace: None,
         };
         if kind == UnmountKind::Normal && (plan.has_children() || plan.has_active_uses()) {
             return Err(VfsError::ResourceBusy);
@@ -279,24 +372,37 @@ impl Mountpoint {
         Ok(())
     }
 
-    fn detach_from_parent_locked(self: &Arc<Self>) -> VfsResult<()> {
-        if self.is_root() {
-            return Err(VfsError::InvalidInput);
+    /// Lazily removes a tree while atomically checking namespace membership.
+    pub fn detach_in(self: &Arc<Self>, namespace: &Arc<MountNamespace>) -> VfsResult<()> {
+        let plan;
+        {
+            let mut topology = TopologyUpdate::new(self.domain());
+            if !namespace.contains_mountpoint_locked(self) {
+                return Err(VfsError::InvalidInput);
+            }
+            plan = self.plan_unmount_locked(UnmountKind::Detach)?;
+            plan.commit_current_locked(&mut topology)?;
         }
-        let Some(location) = self.location.lock().clone() else {
+        Ok(())
+    }
+
+    fn detach_from_parent_locked(
+        self: &Arc<Self>,
+        topology: &mut TopologyUpdate<'_>,
+    ) -> VfsResult<()> {
+        let Some(location) = self.location() else {
             return Err(VfsError::InvalidInput);
         };
-        let removed_child = {
-            let mut children = location.mountpoint.children.lock();
-            children.remove(&location.entry.key())
-        };
-        drop(removed_child);
-
-        let old_location = {
-            let mut current_location = self.location.lock();
-            current_location.take()
-        };
-        drop(old_location);
+        if let Some(removed) = location
+            .mountpoint
+            .children
+            .lock()
+            .remove(&location.entry.key())
+        {
+            topology.defer_mount(removed);
+        }
+        self.set_location_locked(None, topology);
+        topology.defer_location(location);
         Ok(())
     }
 }

@@ -2,7 +2,34 @@ use hashbrown::HashSet;
 
 use super::*;
 
+/// A requested propagation transition; shared mounts may also have a master.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MountPropagation {
+    Private,
+    Shared,
+    Slave,
+    Unbindable,
+}
+
 impl Mountpoint {
+    pub(super) fn change_propagation_locked(
+        self: &Arc<Self>,
+        change: MountPropagation,
+        recursive: bool,
+    ) {
+        let mut frontier = vec![self.clone()];
+        while let Some(mountpoint) = frontier.pop() {
+            match change {
+                MountPropagation::Private => mountpoint.set_private_locked(),
+                MountPropagation::Shared => mountpoint.set_shared_locked(),
+                MountPropagation::Slave => mountpoint.set_slave_locked(),
+                MountPropagation::Unbindable => mountpoint.set_unbindable_locked(),
+            }
+            if recursive {
+                frontier.extend(mountpoint.children());
+            }
+        }
+    }
     fn relative_path_from_mount_root(location: &Location) -> VfsResult<Vec<String>> {
         let mut components = Vec::new();
         let mut current = location.clone();
@@ -30,35 +57,30 @@ impl Mountpoint {
         Ok(None)
     }
 
-    pub(super) fn rebuild_cloned_relations(clones: &[(Arc<Self>, Arc<Self>)]) {
+    pub(super) fn rebuild_cloned_relations(
+        clones: &[(Arc<Self>, Arc<Self>)],
+        mode: MountNamespaceCloneMode,
+    ) {
         for (source, cloned) in clones {
             if source.is_shared() {
-                cloned.join_shared_group_locked(source);
+                if mode == MountNamespaceCloneMode::SlaveAndLock {
+                    *cloned.propagation.lock() = PropagationType::Private;
+                    Self::attach_master_locked(cloned, source);
+                } else {
+                    cloned.join_shared_group_locked(source);
+                }
+            }
+            if !source.is_shared() || mode == MountNamespaceCloneMode::Preserve {
+                // Linux preserves the original master, not its namespace copy.
+                if let Some(master) = source.master_locked() {
+                    Self::attach_master_locked(cloned, &master);
+                }
             }
         }
+    }
 
-        // Joining a shared group clears the clone's previous propagation
-        // relations. Rebuild slave edges only after every shared clone has
-        // joined its group so traversal order cannot remove an attached slave.
-        for (source, cloned) in clones {
-            if !source.is_slave() {
-                continue;
-            }
-            let masters: Vec<_> = source
-                .masters
-                .lock()
-                .iter()
-                .filter_map(Weak::upgrade)
-                .collect();
-            for master in masters {
-                let cloned_master = clones
-                    .iter()
-                    .find(|(candidate, _)| Arc::ptr_eq(candidate, &master))
-                    .map(|(_, clone)| clone)
-                    .unwrap_or(&master);
-                Self::attach_master_locked(cloned, cloned_master);
-            }
-        }
+    fn master_locked(&self) -> Option<Arc<Self>> {
+        self.masters.lock().iter().find_map(Weak::upgrade)
     }
 
     pub fn is_shared(&self) -> bool {
@@ -66,7 +88,7 @@ impl Mountpoint {
     }
 
     pub fn is_slave(&self) -> bool {
-        self.propagation() == PropagationType::Slave
+        self.master_locked().is_some()
     }
 
     pub fn is_unbindable(&self) -> bool {
@@ -97,22 +119,8 @@ impl Mountpoint {
         self.masters.lock().clear();
     }
 
-    fn remove_slaves(self: &Arc<Self>) {
-        let slaves = Self::prune_relations(&mut self.slaves.lock());
-        for slave in slaves {
-            slave.masters.lock().retain(|candidate| {
-                candidate
-                    .upgrade()
-                    .is_some_and(|mountpoint| !Arc::ptr_eq(&mountpoint, self))
-            });
-        }
-        self.slaves.lock().clear();
-    }
-
     pub(super) fn leave_propagation_relations_locked(self: &Arc<Self>) {
-        self.remove_from_shared_group();
-        self.remove_from_masters();
-        self.remove_slaves();
+        self.set_private_locked();
     }
 
     fn prune_relations(relations: &mut Vec<Weak<Self>>) -> Vec<Arc<Self>> {
@@ -162,14 +170,18 @@ impl Mountpoint {
     }
 
     pub(super) fn attach_master_locked(slave: &Arc<Self>, master: &Arc<Self>) {
-        Self::add_relation(&mut slave.masters.lock(), master);
+        if Arc::ptr_eq(slave, master) {
+            return;
+        }
+        // A master represents one upstream peer group, never multiple groups.
+        slave.remove_from_masters();
+        slave.masters.lock().push(Arc::downgrade(master));
         Self::add_relation(&mut master.slaves.lock(), slave);
         debug_assert!(Self::has_relation(&slave.masters, master));
         debug_assert!(Self::has_relation(&master.slaves, slave));
     }
 
     pub(super) fn set_shared_locked(self: &Arc<Self>) {
-        self.leave_propagation_relations_locked();
         *self.propagation.lock() = PropagationType::Shared;
         if self.peer_group_id.load(Ordering::Acquire) == 0 {
             self.peer_group_id.store(
@@ -181,100 +193,102 @@ impl Mountpoint {
         }
     }
 
-    fn set_private_locked(self: &Arc<Self>) {
-        self.leave_propagation_relations_locked();
+    fn leave_peer_group_locked(self: &Arc<Self>) -> Option<Arc<Self>> {
+        let master = if self.is_shared() {
+            Self::prune_relations(&mut self.peers.lock())
+                .into_iter()
+                .next()
+                .or_else(|| self.master_locked())
+        } else {
+            self.master_locked()
+        };
+        if self.is_shared() {
+            self.remove_from_shared_group();
+            self.peer_group_id.store(0, Ordering::Release);
+            let slaves = Self::prune_relations(&mut self.slaves.lock());
+            for slave in slaves {
+                if let Some(master) = &master {
+                    Self::attach_master_locked(&slave, master);
+                } else {
+                    slave.remove_from_masters();
+                }
+            }
+        }
         *self.propagation.lock() = PropagationType::Private;
-        self.peer_group_id.store(0, Ordering::Release);
+        master
+    }
+
+    fn set_private_locked(self: &Arc<Self>) {
+        self.leave_peer_group_locked();
+        self.remove_from_masters();
     }
 
     fn set_slave_locked(self: &Arc<Self>) {
-        let mut masters = Vec::new();
-        if self.is_shared() {
-            masters.extend(self.peers.lock().iter().filter_map(Weak::upgrade));
-        }
-
-        self.leave_propagation_relations_locked();
-        *self.propagation.lock() = PropagationType::Slave;
-        self.peer_group_id.store(0, Ordering::Release);
-        for master in masters {
+        let unbindable = self.is_unbindable();
+        let master = self.leave_peer_group_locked();
+        self.remove_from_masters();
+        if let Some(master) = master {
             Self::attach_master_locked(self, &master);
+        }
+        if unbindable {
+            *self.propagation.lock() = PropagationType::Unbindable;
         }
     }
 
     fn set_unbindable_locked(self: &Arc<Self>) {
-        self.leave_propagation_relations_locked();
+        self.set_private_locked();
         *self.propagation.lock() = PropagationType::Unbindable;
-        self.peer_group_id.store(0, Ordering::Release);
     }
 
-    fn set_propagation_locked(self: &Arc<Self>, propagation: PropagationType) {
-        match propagation {
-            PropagationType::Private => self.set_private_locked(),
-            PropagationType::Shared => self.set_shared_locked(),
-            PropagationType::Slave => self.set_slave_locked(),
-            PropagationType::Unbindable => self.set_unbindable_locked(),
-        }
-    }
-
-    fn set_propagation_recursive_locked(self: &Arc<Self>, propagation: PropagationType) {
-        let mut frontier = vec![self.clone()];
-        while let Some(mountpoint) = frontier.pop() {
-            mountpoint.set_propagation_locked(propagation);
-            frontier.extend(mountpoint.children());
-        }
-    }
-
-    fn set_propagation(self: &Arc<Self>, propagation: PropagationType, recursive: bool) {
+    fn set_propagation(self: &Arc<Self>, change: MountPropagation, recursive: bool) {
         let mut topology = TopologyUpdate::new(self.domain());
-        if recursive {
-            self.set_propagation_recursive_locked(propagation);
-        } else {
-            self.set_propagation_locked(propagation);
-        }
+        self.change_propagation_locked(change, recursive);
         self.domain().topology_changed();
         topology.changed_at(self);
     }
 
     pub fn set_shared(self: &Arc<Self>) {
-        self.set_propagation(PropagationType::Shared, false);
+        self.set_propagation(MountPropagation::Shared, false);
     }
 
     /// Makes this mount and every descendant mount shared.
     pub fn set_shared_recursive(self: &Arc<Self>) {
-        self.set_propagation(PropagationType::Shared, true);
+        self.set_propagation(MountPropagation::Shared, true);
     }
 
     pub fn set_private(self: &Arc<Self>) {
-        self.set_propagation(PropagationType::Private, false);
+        self.set_propagation(MountPropagation::Private, false);
     }
 
     /// Makes this mount and every descendant mount private.
     pub fn set_private_recursive(self: &Arc<Self>) {
-        self.set_propagation(PropagationType::Private, true);
+        self.set_propagation(MountPropagation::Private, true);
     }
 
     pub fn set_slave(self: &Arc<Self>) {
-        self.set_propagation(PropagationType::Slave, false);
+        self.set_propagation(MountPropagation::Slave, false);
     }
 
     /// Makes this mount and every descendant mount a slave mount.
     pub fn set_slave_recursive(self: &Arc<Self>) {
-        self.set_propagation(PropagationType::Slave, true);
+        self.set_propagation(MountPropagation::Slave, true);
     }
 
     pub fn set_unbindable(self: &Arc<Self>) {
-        self.set_propagation(PropagationType::Unbindable, false);
+        self.set_propagation(MountPropagation::Unbindable, false);
     }
 
     /// Makes this mount and every descendant mount unbindable.
     pub fn set_unbindable_recursive(self: &Arc<Self>) {
-        self.set_propagation(PropagationType::Unbindable, true);
+        self.set_propagation(MountPropagation::Unbindable, true);
     }
 
     pub(super) fn join_shared_group_locked(self: &Arc<Self>, source: &Arc<Self>) {
         let mut group = vec![source.clone()];
         group.extend(Self::prune_relations(&mut source.peers.lock()));
 
+        self.remove_from_shared_group();
+        self.peer_group_id.store(0, Ordering::Release);
         self.set_shared_locked();
         let source_group = source.peer_group_id.load(Ordering::Acquire);
         if source_group != 0 {
@@ -296,7 +310,7 @@ impl Mountpoint {
     /// Resolves every destination before the topology transaction publishes any mount.
     pub(super) fn plan_child_propagation(
         source_location: &Location,
-        child: &Self,
+        child: &Arc<Self>,
     ) -> VfsResult<Vec<Location>> {
         let source_parent = source_location.mountpoint();
         if !source_parent.is_shared() {
@@ -333,33 +347,107 @@ impl Mountpoint {
             }
             destinations.push(location);
         }
+        if !destinations.is_empty() {
+            Self::validate_bind_copy_locked(&child.root_location(), true)?;
+        }
         Ok(destinations)
+    }
+
+    fn propagation_depth(&self) -> usize {
+        let mut visited = HashSet::new();
+        let mut current = self.master_locked();
+        while let Some(master) = current {
+            if !visited.insert(master.mount_id()) {
+                break;
+            }
+            current = master.master_locked();
+        }
+        visited.len()
     }
 
     /// Publishes the validated copies while the topology lock is still held.
     pub(super) fn publish_child_propagation(
         child: &Arc<Self>,
-        destinations: Vec<Location>,
+        mut destinations: Vec<Location>,
         topology: &mut TopologyUpdate<'_>,
     ) {
+        let source_parent = child
+            .location()
+            .expect("a published child has a parent")
+            .mountpoint()
+            .clone();
+        if !source_parent.is_shared() {
+            return;
+        }
+        // Even a singleton shared parent makes the newly attached tree shared.
+        child.change_propagation_locked(MountPropagation::Shared, true);
+        if destinations.is_empty() {
+            return;
+        }
+        // Every receiver was resolved and checked before the first publication.
+        // Process upstream groups first so each slave copy has one real master.
+        destinations.sort_by_key(|location| location.mountpoint().propagation_depth());
+        let source_owner = source_parent.owner_scope_locked();
+        let mut copies = vec![(source_parent, child.clone())];
         for location in destinations {
             let parent = location.mountpoint();
-            if !child.is_shared() {
-                child.set_shared_locked();
-            }
-            let propagated = Self::clone_shallow(child, Some(location.clone()));
-            if parent.is_slave() {
-                *propagated.propagation.lock() = PropagationType::Slave;
-                propagated.peer_group_id.store(0, Ordering::Release);
-                Self::attach_master_locked(&propagated, child);
+            let peer_copy = if parent.is_shared() {
+                copies
+                    .iter()
+                    .find(|(existing, _)| {
+                        existing.is_shared() && existing.peer_group_id() == parent.peer_group_id()
+                    })
+                    .map(|(_, copy)| copy.clone())
             } else {
-                propagated.join_shared_group_locked(child);
+                None
+            };
+            let (source, mode) = if let Some(peer) = peer_copy {
+                (peer, MountNamespaceCloneMode::Preserve)
+            } else {
+                let mut upstream = parent.master_locked();
+                let mut found = None;
+                while let Some(master) = upstream {
+                    found = copies
+                        .iter()
+                        .find(|(existing, _)| {
+                            Arc::ptr_eq(existing, &master)
+                                || master.is_shared()
+                                    && existing.is_shared()
+                                    && existing.peer_group_id() == master.peer_group_id()
+                        })
+                        .map(|(_, copy)| copy.clone());
+                    if found.is_some() {
+                        break;
+                    }
+                    upstream = master.master_locked();
+                }
+                (
+                    found.unwrap_or_else(|| child.clone()),
+                    MountNamespaceCloneMode::SlaveAndLock,
+                )
+            };
+            let propagated = Self::clone_shallow(&source, Some(location.clone()));
+            let mut cloned = vec![(source.clone(), propagated.clone())];
+            Self::clone_children_from(&source, &propagated, true, None, &mut cloned);
+            Self::rebuild_cloned_relations(&cloned, mode);
+            if parent.is_shared() {
+                propagated.change_propagation_locked(MountPropagation::Shared, true);
+            }
+            let receiver_owner = parent.owner_scope_locked();
+            let same_owner = match (&source_owner, &receiver_owner) {
+                (Some(source), Some(receiver)) => source.matches(receiver),
+                (None, None) => true,
+                _ => false,
+            };
+            if !same_owner {
+                propagated.lock_inherited_tree_locked();
             }
             parent
                 .children
                 .lock()
-                .insert(location.entry.key(), propagated);
+                .insert(location.entry.key(), propagated.clone());
             topology.changed_at(parent);
+            copies.push((parent.clone(), propagated));
         }
     }
 
