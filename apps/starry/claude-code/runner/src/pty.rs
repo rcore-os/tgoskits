@@ -1,7 +1,7 @@
 //! Pure-std Linux PTY session driver, terminal query responder, and incremental ANSI stripper.
 
 use std::{
-    ffi::{CString, c_char, c_int, c_short, c_ulong, c_void},
+    ffi::{CStr, CString, c_char, c_int, c_short, c_ulong, c_void},
     fs::File,
     io::{self, ErrorKind},
     os::unix::{
@@ -9,7 +9,6 @@ use std::{
         process::CommandExt,
     },
     process::{Child, Command, ExitStatus, Stdio},
-    ptr,
     time::{Duration, Instant},
 };
 
@@ -52,6 +51,7 @@ struct PollFd {
     revents: c_short,
 }
 
+// SAFETY: Standard POSIX / Linux libc C-ABI declarations matching musl and glibc on Linux x86_64.
 unsafe extern "C" {
     fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
     fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
@@ -60,6 +60,127 @@ unsafe extern "C" {
     fn ioctl(fd: c_int, request: IoctlReq, ...) -> c_int;
     fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
     fn setsid() -> c_int;
+}
+
+/// Opens an existing PTY device path with `O_RDWR | O_NOCTTY | O_CLOEXEC` and owns the returned fd.
+fn open_pty_device(path: &CStr) -> io::Result<File> {
+    // SAFETY: `path` is a valid NUL-terminated C string alive across the call; the fixed flags
+    // `O_RDWR | O_NOCTTY | O_CLOEXEC` omit `O_CREAT`/`O_TMPFILE`, so `open` reads no variadic
+    // `mode_t` argument.
+    let fd = unsafe { open(path.as_ptr(), O_RDWR | O_NOCTTY | O_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `open` just returned a fresh, valid, non-negative descriptor with unique ownership.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Unlocks the slave PTY associated with `master` via `TIOCSPTLCK`.
+fn unlock_ptmx(master: &File) -> io::Result<()> {
+    let unlock: c_int = 0;
+    // SAFETY: `master` owns a live fd for `&File`; Linux `TIOCSPTLCK` expects a single variadic
+    // pointer to an initialized, aligned `c_int` readable for the duration of the ioctl.
+    if unsafe { ioctl(master.as_raw_fd(), TIOCSPTLCK, &unlock as *const c_int) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Queries the allocated `/dev/pts/<n>` index for `master` via `TIOCGPTN`.
+fn pts_number(master: &File) -> io::Result<u32> {
+    let mut ptn: u32 = 0;
+    // SAFETY: `master` owns a live fd for `&File`; Linux `TIOCGPTN` expects a single variadic
+    // pointer to writable, aligned `u32` storage alive for the duration of the ioctl.
+    if unsafe { ioctl(master.as_raw_fd(), TIOCGPTN, &mut ptn as *mut u32) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(ptn)
+}
+
+/// Updates the terminal window size on `master` via `TIOCSWINSZ`.
+fn set_winsize(master: &File, rows: u16, cols: u16) -> io::Result<()> {
+    let ws = Winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: `master` owns a live fd for `&File`; Linux `TIOCSWINSZ` expects a single variadic
+    // pointer to an initialized, `#[repr(C)]`-aligned `Winsize` readable across the ioctl.
+    if unsafe { ioctl(master.as_raw_fd(), TIOCSWINSZ, &ws as *const Winsize) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Enables `O_NONBLOCK` on `file` via `fcntl(F_GETFL)` / `fcntl(F_SETFL)`.
+fn set_nonblocking(file: &File) -> io::Result<()> {
+    // SAFETY: `file` owns a live fd for `&File`; `F_GETFL` takes no variadic argument.
+    let flags = unsafe { fcntl(file.as_raw_fd(), F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `file` owns a live fd for `&File`; `F_SETFL` takes one variadic `c_int` flag mask.
+    if unsafe { fcntl(file.as_raw_fd(), F_SETFL, flags | O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Polls a single owned file descriptor for `events` up to `timeout_ms`, returning `revents`.
+fn poll_single_fd(file: &File, events: c_short, timeout_ms: c_int) -> io::Result<Option<c_short>> {
+    let mut pfd = PollFd {
+        fd: file.as_raw_fd(),
+        events,
+        revents: 0,
+    };
+    // SAFETY: `&mut pfd` points to one valid, aligned `PollFd` alive for the call, matching
+    // `nfds = 1`, and `file` remains open for `&File`.
+    let ready = unsafe { poll(&mut pfd as *mut PollFd, 1, timeout_ms) };
+    if ready < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((ready > 0).then_some(pfd.revents))
+}
+
+/// Waits up to `timeout_ms` via `poll` with `nfds = 0`.
+fn poll_timeout_only(timeout_ms: c_int) {
+    let mut dummy = PollFd {
+        fd: -1,
+        events: 0,
+        revents: 0,
+    };
+    // SAFETY: `nfds = 0` tells `poll` not to access any `PollFd` entries while `&mut dummy`
+    // stays non-null and properly aligned for strict C ABI pointer checks.
+    let _ = unsafe { poll(&mut dummy as *mut PollFd, 0, timeout_ms) };
+}
+
+/// Performs one non-blocking POSIX `write` to an owned file descriptor.
+fn write_fd(file: &File, buf: &[u8]) -> io::Result<usize> {
+    // SAFETY: `file` owns a live fd for `&File`, and `buf.as_ptr()` is valid for `buf.len()`
+    // readable bytes across the call.
+    let n = unsafe { write(file.as_raw_fd(), buf.as_ptr().cast::<c_void>(), buf.len()) };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(n as usize)
+}
+
+/// Performs one non-blocking POSIX `read` from an owned file descriptor.
+fn read_fd(file: &File, buf: &mut [u8]) -> io::Result<usize> {
+    // SAFETY: `file` owns a live fd for `&File`, and `buf.as_mut_ptr()` is valid for `buf.len()`
+    // writable bytes across the call.
+    let n = unsafe {
+        read(
+            file.as_raw_fd(),
+            buf.as_mut_ptr().cast::<c_void>(),
+            buf.len(),
+        )
+    };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(n as usize)
 }
 
 /// Incremental scanner for terminal capability queries emitted by Ink / xterm TUIs.
@@ -306,51 +427,17 @@ pub fn has_exact_rule_width(text: &str, cols: usize) -> bool {
 
 fn open_pty_pair(rows: u16, cols: u16) -> Result<(File, File), String> {
     let ptmx = CString::new("/dev/ptmx").expect("static path");
-    let master_fd = unsafe { open(ptmx.as_ptr(), O_RDWR | O_NOCTTY | O_CLOEXEC) };
-    if master_fd < 0 {
-        return Err(format!("open /dev/ptmx: {}", io::Error::last_os_error()));
-    }
-    let master = unsafe { File::from_raw_fd(master_fd) };
+    let master = open_pty_device(&ptmx).map_err(|e| format!("open /dev/ptmx: {e}"))?;
 
-    let mut unlock: c_int = 0;
-    if unsafe { ioctl(master.as_raw_fd(), TIOCSPTLCK, &mut unlock) } < 0 {
-        return Err(format!("ioctl TIOCSPTLCK: {}", io::Error::last_os_error()));
-    }
-
-    let mut ptn: u32 = 0;
-    if unsafe { ioctl(master.as_raw_fd(), TIOCGPTN, &mut ptn) } < 0 {
-        return Err(format!("ioctl TIOCGPTN: {}", io::Error::last_os_error()));
-    }
-
-    let ws = Winsize {
-        ws_row: rows,
-        ws_col: cols,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    if unsafe { ioctl(master.as_raw_fd(), TIOCSWINSZ, &ws) } < 0 {
-        return Err(format!("ioctl TIOCSWINSZ: {}", io::Error::last_os_error()));
-    }
-
-    let flags = unsafe { fcntl(master.as_raw_fd(), F_GETFL) };
-    if flags < 0 {
-        return Err(format!("fcntl F_GETFL: {}", io::Error::last_os_error()));
-    }
-    if unsafe { fcntl(master.as_raw_fd(), F_SETFL, flags | O_NONBLOCK) } < 0 {
-        return Err(format!("fcntl F_SETFL: {}", io::Error::last_os_error()));
-    }
+    unlock_ptmx(&master).map_err(|e| format!("ioctl TIOCSPTLCK: {e}"))?;
+    let ptn = pts_number(&master).map_err(|e| format!("ioctl TIOCGPTN: {e}"))?;
+    set_winsize(&master, rows, cols).map_err(|e| format!("ioctl TIOCSWINSZ: {e}"))?;
+    set_nonblocking(&master).map_err(|e| format!("fcntl O_NONBLOCK: {e}"))?;
 
     let slave_path = CString::new(format!("/dev/pts/{ptn}")).expect("pts path");
     // Open slave with O_CLOEXEC: Command::spawn dup2's onto fds 0/1/2 (clearing CLOEXEC on
     // 0/1/2) while keeping the original descriptor closed across exec.
-    let slave_fd = unsafe { open(slave_path.as_ptr(), O_RDWR | O_NOCTTY | O_CLOEXEC) };
-    if slave_fd < 0 {
-        return Err(format!(
-            "open /dev/pts/{ptn}: {}",
-            io::Error::last_os_error()
-        ));
-    }
-    let slave = unsafe { File::from_raw_fd(slave_fd) };
+    let slave = open_pty_device(&slave_path).map_err(|e| format!("open /dev/pts/{ptn}: {e}"))?;
     Ok((master, slave))
 }
 
@@ -378,14 +465,16 @@ impl PtySession {
             .stdout(Stdio::from(slave_out))
             .stderr(Stdio::from(slave_err));
 
-        // SAFETY: pre_exec calls only async-signal-safe `setsid` and `ioctl(TIOCSCTTY)`
-        // before execing the child binary.
+        // SAFETY: The closure runs in the forked child right before `exec` and invokes only
+        // async-signal-safe syscalls: `setsid()` takes no arguments, and `ioctl(0, TIOCSCTTY, 0)`
+        // targets fd 0 (already dup2'd to the PTY slave by `Command::stdin` above) with a
+        // pointer-width `0` argument (do not steal an existing controlling terminal).
         unsafe {
             cmd.pre_exec(|| {
                 if setsid() < 0 {
                     return Err(io::Error::last_os_error());
                 }
-                if ioctl(0, TIOCSCTTY, ptr::null::<c_void>()) < 0 {
+                if ioctl(0, TIOCSCTTY, 0 as c_ulong) < 0 {
                     return Err(io::Error::last_os_error());
                 }
                 Ok(())
@@ -414,53 +503,27 @@ impl PtySession {
         let mut written = 0;
         let deadline = Instant::now() + Duration::from_secs(5);
         while written < bytes.len() {
-            let n = unsafe {
-                write(
-                    self.master.as_raw_fd(),
-                    bytes[written..].as_ptr().cast::<c_void>(),
-                    bytes.len() - written,
-                )
-            };
-            if n > 0 {
-                written += n as usize;
-                continue;
-            }
-            if n == 0 {
-                return Err("write PTY master returned 0 bytes".to_string());
-            }
-            let err = io::Error::last_os_error();
-            if err.kind() == ErrorKind::Interrupted {
-                continue;
-            }
-            if err.kind() == ErrorKind::WouldBlock {
-                if Instant::now() >= deadline {
-                    return Err("timed out writing to PTY master".to_string());
+            match write_fd(&self.master, &bytes[written..]) {
+                Ok(0) => return Err("write PTY master returned 0 bytes".to_string()),
+                Ok(n) => {
+                    written += n;
                 }
-                let mut pfd = PollFd {
-                    fd: self.master.as_raw_fd(),
-                    events: POLLOUT,
-                    revents: 0,
-                };
-                let _ = unsafe { poll(&mut pfd, 1, 50) };
-                continue;
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return Err("timed out writing to PTY master".to_string());
+                    }
+                    let _ = poll_single_fd(&self.master, POLLOUT, 50);
+                }
+                Err(err) => return Err(format!("write PTY master: {err}")),
             }
-            return Err(format!("write PTY master: {err}"));
         }
         Ok(())
     }
 
     /// Updates PTY window dimensions via `TIOCSWINSZ`, relying on kernel `SIGWINCH` delivery.
     pub fn resize(&mut self, rows: u16, cols: u16) -> Result<(), String> {
-        let ws = Winsize {
-            ws_row: rows,
-            ws_col: cols,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        if unsafe { ioctl(self.master.as_raw_fd(), TIOCSWINSZ, &ws) } < 0 {
-            return Err(format!("resize TIOCSWINSZ: {}", io::Error::last_os_error()));
-        }
-        Ok(())
+        set_winsize(&self.master, rows, cols).map_err(|e| format!("resize TIOCSWINSZ: {e}"))
     }
 
     pub fn is_alive(&mut self) -> Result<bool, String> {
@@ -548,32 +611,16 @@ impl PtySession {
 
     fn poll_once(&mut self, timeout_ms: c_int) -> Result<(), String> {
         if self.master_eof {
-            let mut pfd = PollFd {
-                fd: -1,
-                events: 0,
-                revents: 0,
-            };
-            let _ = unsafe { poll(&mut pfd, 0, timeout_ms) };
+            poll_timeout_only(timeout_ms);
             return Ok(());
         }
-        let mut pfd = PollFd {
-            fd: self.master.as_raw_fd(),
-            events: POLLIN,
-            revents: 0,
-        };
-        let ready = unsafe { poll(&mut pfd, 1, timeout_ms) };
-        if ready < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == ErrorKind::Interrupted {
-                return Ok(());
+        match poll_single_fd(&self.master, POLLIN, timeout_ms) {
+            Ok(Some(revents)) if (revents & (POLLIN | POLLHUP | POLLERR)) != 0 => {
+                self.drain_nonblocking()?;
             }
-            return Err(format!("poll PTY master: {err}"));
-        }
-        if ready == 0 {
-            return Ok(());
-        }
-        if (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0 {
-            self.drain_nonblocking()?;
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(err) => return Err(format!("poll PTY master: {err}")),
         }
         Ok(())
     }
@@ -581,38 +628,27 @@ impl PtySession {
     fn drain_nonblocking(&mut self) -> Result<(), String> {
         let mut buf = [0u8; 4096];
         loop {
-            let n = unsafe {
-                read(
-                    self.master.as_raw_fd(),
-                    buf.as_mut_ptr().cast::<c_void>(),
-                    buf.len(),
-                )
-            };
-            if n > 0 {
-                let chunk = &buf[..n as usize];
-                self.stream.push(chunk);
-                let reply = self.responder.feed(chunk);
-                if !reply.is_empty() {
-                    let _ = self.write_all(&reply);
+            match read_fd(&self.master, &mut buf) {
+                Ok(0) => {
+                    self.master_eof = true;
+                    break;
                 }
-                continue;
+                Ok(n) => {
+                    let chunk = &buf[..n];
+                    self.stream.push(chunk);
+                    let reply = self.responder.feed(chunk);
+                    if !reply.is_empty() {
+                        let _ = self.write_all(&reply);
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                Err(err) if err.raw_os_error() == Some(EIO_ERRNO) => {
+                    self.master_eof = true;
+                    break;
+                }
+                Err(err) => return Err(format!("read PTY master: {err}")),
             }
-            if n == 0 {
-                self.master_eof = true;
-                break;
-            }
-            let err = io::Error::last_os_error();
-            if err.kind() == ErrorKind::Interrupted {
-                continue;
-            }
-            if err.kind() == ErrorKind::WouldBlock {
-                break;
-            }
-            if err.raw_os_error() == Some(EIO_ERRNO) {
-                self.master_eof = true;
-                break;
-            }
-            return Err(format!("read PTY master: {err}"));
         }
         Ok(())
     }
@@ -684,6 +720,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn pty_session_runs_command_and_receives_sigwinch() {
         if !std::path::Path::new("/dev/ptmx").exists() {
             return;
