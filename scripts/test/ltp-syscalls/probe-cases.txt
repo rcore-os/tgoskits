@@ -1,5 +1,7 @@
 # LTP 20260529 candidates from historical batches and the bugfix/syscall migration.
 # Only cases*.txt select execution; failed or unprobed candidates remain listed here.
+accept01
+accept03
 accept4_01
 access04
 alarm02
@@ -46,9 +48,16 @@ clone302
 clone303
 clone304
 close01
+close_range01
+close_range02
 connect01
 copy_file_range01
 creat07
+dup201
+dup202
+dup203
+dup3_01
+dup3_02
 epoll_create01
 epoll_create02
 epoll_create1_01
@@ -142,12 +151,16 @@ get_mempolicy02
 getcpu01
 getcwd01
 getcwd02
+getdents01
 getgroups01
 getitimer01
 getitimer02
+getpeername01
 getpgid01
 getpgid02
 getrandom03
+getrlimit01
+getrlimit02
 getrlimit03
 getrusage01
 getsid01
@@ -166,10 +179,13 @@ io_uring03
 ioctl01
 ioctl_fiemap01
 kill03
+kill05
+kill06
 landlock06
 link02
 linkat01
 lseek01
+lseek02
 madvise03
 mbind01
 membarrier01
@@ -203,6 +219,9 @@ mprotect05
 mq_notify01
 mq_timedsend01
 mq_unlink01
+mremap01
+mremap02
+mremap03
 msgctl01
 msgctl02
 msgctl03
@@ -212,6 +231,9 @@ msgget01
 msgget03
 msgrcv07
 msgsnd02
+msync01
+msync02
+msync03
 nanosleep01
 nanosleep02
 nanosleep04
@@ -229,6 +251,8 @@ pause01
 perf_event_open01
 perf_event_open02
 perf_event_open03
+personality01
+personality02
 pidfd_getfd02
 pidfd_open01
 pidfd_open02
@@ -255,6 +279,7 @@ pipe15
 pipe2_01
 pipe2_02
 pipe2_04
+pivot_root01
 poll01
 poll02
 poll03
@@ -338,11 +363,16 @@ sched_setscheduler03
 sched_setscheduler04
 sched_yield01
 seccomp01
+sendfile02
+sendfile03
+sendfile07
 sendmmsg01
 sendmsg01
 sendto01
 sendto02
 set_mempolicy01
+setgroups01
+setgroups02
 setns01
 setns02
 setpgid01
@@ -381,6 +411,7 @@ sync01
 sync_file_range01
 sync_file_range02
 syncfs01
+syslog12
 tgkill03
 timerfd01
 timerfd02
@@ -406,6 +437,9 @@ wait401
 wait402
 wait403
 waitid01
+waitid02
+waitid03
+waitid04
 waitpid01
 waitpid03
 waitpid04

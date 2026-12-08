@@ -1,4 +1,52 @@
 # LTP 20260529 source-derived minimum TPASS counts, not previous run totals.
+# dup3_01: two close-on-exec flag settings checked with F_GETFD.
+dup3_01 2
+# dup3_02: two identical descriptor cases and one invalid flags case.
+dup3_02 3
+# getrlimit01: one assertion per Linux resource type.
+getrlimit01 16
+# getrlimit02: one invalid output address and one invalid resource type.
+getrlimit02 2
+# syslog12: six errno cases across operations, arguments, and permissions.
+syslog12 6
+# unshare01: three namespace and fd/fs flag combinations.
+unshare01 3
+# unshare02: invalid flags and one unprivileged namespace attempt.
+unshare02 2
+# close_range02: range endpoints, two invalid inputs, empty range, CLOEXEC and UNSHARE.
+close_range02 11
+# dup201: four invalid source or target descriptors.
+dup201 4
+# dup202: six access modes across the duplicated descriptors.
+dup202 6
+# dup203: two targets, each checking file contents and cleared CLOEXEC.
+dup203 4
+# epoll_ctl01: event checks for ADD, MOD and DEL.
+epoll_ctl01 3
+# mremap01: expanded mapping is writable and can be synchronized.
+mremap01 1
+# mremap02: unaligned address is rejected.
+mremap02 1
+# mremap03: unmapped region is rejected.
+mremap03 1
+# msync01: MS_ASYNC and read-back content check.
+msync01 1
+# msync02: MS_INVALIDATE and mapped-content check.
+msync02 1
+# personality01: 18 common settings, plus PER_LINUX32 on x86_64.
+personality01 18
+# sendfile02: two explicit file offsets.
+sendfile02 2
+# sendfile03: four invalid descriptor or access-mode combinations.
+sendfile03 4
+# setgroups02: set the group, read its count and compare the GID.
+setgroups02 3
+# waitid02: missing event selection returns EINVAL.
+waitid02 1
+# waitid03: no child returns ECHILD.
+waitid03 1
+# waitid04: WNOHANG returns zero and leaves si_pid zero while the child runs.
+waitid04 2
 # execve03.c: tst_test.tcnt = ARRAY_SIZE(tcases), with six errno cases.
 # https://github.com/linux-test-project/ltp/blob/20260529/testcases/kernel/syscalls/execve/execve03.c
 execve03 6
@@ -10,6 +58,16 @@ sched_get_priority_min01 6
 # sched_get_priority_{max,min}02.c: invalid policy must return EINVAL.
 sched_get_priority_max02 1
 sched_get_priority_min02 1
+# accept01: five invalid descriptor, socket, or address cases.
+accept01 5
+# kill05: signal delivery to a process owned by another user fails with EPERM.
+kill05 1
+# kill06: the signal from kill() to the process group is observed by wait.
+kill06 1
+# pidfd_open01: opens a pidfd for self and checks close-on-exec.
+pidfd_open01 1
+# pidfd_open03: poll on a child pidfd observes readiness after the child exits.
+pidfd_open03 1
 # alarm02.c: three settings, each with arm and cancel assertions.
 alarm02 6
 # alarm05.c: arm, replace, and delivered signal count.

@@ -1101,6 +1101,43 @@ command = "cargo xtask clippy --all"
         with self.assertRaisesRegex(ci_plan.PlanError, "not registered"):
             ci_plan.build_main_plan(context)
 
+    def test_manual_axvisor_app_paths_do_not_require_ci_registration(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            group = Path("apps/axvisor/normal")
+            manual_app = group / "manual-demo"
+            marker = manual_app / "ci.toml"
+            case = manual_app / "functional/board-example.toml"
+            build = case.with_name("build-aarch64-unknown-none-softfloat.toml")
+            shared_config = manual_app / "configs/guest.toml"
+            for path in (marker, case, build, shared_config):
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_text("", encoding="utf-8")
+            (root / marker).write_text('mode = "manual"\n', encoding="utf-8")
+
+            self.assertEqual(
+                ci_plan.resolve_suite_selections(
+                    root, [], [path.as_posix() for path in (marker, case, shared_config)],
+                ),
+                [],
+            )
+            with self.assertRaisesRegex(ci_plan.SuiteRouteError, "not registered in CI"):
+                ci_plan.resolve_suite_selections(
+                    root, [], [(group / "unregistered-demo/config.toml").as_posix()],
+                )
+
+            checks = [{
+                "id": "registered-demo",
+                "name": "Board example",
+                "suite": [{
+                    "kind": "axvisor-board",
+                    "board": "example",
+                    "cases": ["manual-demo/functional"],
+                }],
+            }]
+            selections = ci_plan.resolve_suite_selections(root, checks, [case.as_posix()])
+            self.assertEqual([selection.template_id for selection in selections], ["registered-demo"])
+
     def test_unsupported_test_group_fails_planning(self) -> None:
         with self.assertRaisesRegex(
             ci_plan.PlanError,
