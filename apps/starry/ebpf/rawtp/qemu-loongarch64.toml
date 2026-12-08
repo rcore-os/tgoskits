@@ -15,12 +15,22 @@ args = [
     "-netdev",
     "user,id=net0",
 ]
-uefi = false
+uefi = true
 to_bin = true
 fail_regex = ['(?i)\bpanic(?:ked)?\b', "(?m)^Error: "]
 timeout = 240
 
 [[shell_check_steps]]
 shell_prefix = "root@starry:"
-shell_cmd = "/usr/bin/rawtp&"
-success_regex = ["Waiting for Ctrl-C\\.\\.\\."]
+shell_cmd = """\
+/usr/bin/rawtp 2>&1 | (parent_tid=; while IFS= read -r line; do \
+printf '%s\\n' \"$line\"; \
+case \"$line\" in \
+'Waiting for Ctrl-C...') \
+parent_tid=$(/usr/bin/rawtp-clone-trigger) || { printf 'Error: rawtp clone trigger failed\\n'; exit 1; } ;; \
+*\"] sys_clone called with flags: 100000, stack: 0x0, parent_tid: $parent_tid\") \
+[ -n \"$parent_tid\" ] || continue; \
+printf 'RAWTP_%s parent_tid=%s\\n' EVENT_OK \"$parent_tid\"; exit 0 ;; \
+esac; done; printf 'Error: rawtp exited before event validation\\n'; exit 1)
+"""
+success_regex = ['(?m)^RAWTP_EVENT_OK parent_tid=[1-9][0-9]*[ \t\r]*$']
