@@ -27,17 +27,19 @@ bitflags::bitflags! {
 
 /// The result of following a symbolic link.
 #[derive(Debug)]
-pub enum LinkFollowAction {
+pub enum FollowTarget<T = Infallible> {
     /// Resolve path text relative to the directory containing the link.
     Path(String),
     /// Continue at a referenced location without looking up its name or following a covering mount.
     Jump(Location),
+    /// A referenced object with no VFS location, only usable as a final target.
+    Terminal(T),
 }
 
 /// A per-walk hook, called without a VFS directory or mount lock held.
 ///
 /// Callers must not hold higher-level locks that the resolver may itself acquire.
-pub trait LinkResolver {
+pub trait LinkResolver<T = Infallible> {
     /// Classify a magic link without resolving its target. Classification must
     /// remain true even when the target is gone or has no VFS location.
     fn is_magic_link(&self, _link: &Location) -> bool {
@@ -46,16 +48,16 @@ pub trait LinkResolver {
 
     /// Follow a link. Return `Path` only for ordinary links. Errors are final;
     /// there is no fallback to display text for a magic link.
-    fn resolve_link(&mut self, link: &Location) -> VfsResult<LinkFollowAction>;
+    fn resolve_link(&mut self, link: &Location) -> VfsResult<FollowTarget<T>>;
 }
 
 /// Follow ordinary links by reading their paths from the VFS.
 #[derive(Debug, Default)]
 pub struct DefaultLinkResolver;
 
-impl LinkResolver for DefaultLinkResolver {
-    fn resolve_link(&mut self, link: &Location) -> VfsResult<LinkFollowAction> {
-        link.read_link().map(LinkFollowAction::Path)
+impl<T> LinkResolver<T> for DefaultLinkResolver {
+    fn resolve_link(&mut self, link: &Location) -> VfsResult<FollowTarget<T>> {
+        link.read_link().map(FollowTarget::Path)
     }
 }
 
@@ -89,8 +91,6 @@ impl DirectoryRequirement {
 }
 
 pub(crate) trait WalkEnd {
-    type Target;
-
     fn lookup(
         &mut self,
         directory: &Location,
@@ -98,16 +98,14 @@ pub(crate) trait WalkEnd {
         require_dir: bool,
     ) -> VfsResult<(Location, bool)>;
 
-    fn non_vfs_target(&mut self, _link: &Location) -> VfsResult<Option<Self::Target>> {
-        Ok(None)
+    fn accepts_terminal(&self) -> bool {
+        true
     }
 }
 
 pub(super) struct Lookup;
 
 impl WalkEnd for Lookup {
-    type Target = Infallible;
-
     fn lookup(&mut self, directory: &Location, name: &str, _: bool) -> VfsResult<(Location, bool)> {
         directory.lookup_no_follow(name).map(|loc| (loc, false))
     }
@@ -122,19 +120,19 @@ pub(super) fn lookup_result(result: WalkResult<Infallible>) -> VfsResult<Locatio
     }
 }
 
-pub(super) struct PathWalk<'a, 'trace> {
+pub(super) struct PathWalk<'a, 'trace, T = Infallible> {
     context: &'a FsContext,
     flags: ResolveFlags,
-    resolver: &'a mut dyn LinkResolver,
+    resolver: &'a mut dyn LinkResolver<T>,
     pub(super) observer: SearchObserver<'a, 'trace>,
     pub(super) followed: usize,
 }
 
-impl<'a, 'trace> PathWalk<'a, 'trace> {
+impl<'a, 'trace, T> PathWalk<'a, 'trace, T> {
     pub(super) fn new(
         context: &'a FsContext,
         flags: ResolveFlags,
-        resolver: &'a mut dyn LinkResolver,
+        resolver: &'a mut dyn LinkResolver<T>,
         observer: SearchObserver<'a, 'trace>,
     ) -> VfsResult<Self> {
         if flags.contains(ResolveFlags::BENEATH | ResolveFlags::IN_ROOT) {
@@ -191,11 +189,11 @@ impl<'a, 'trace> PathWalk<'a, 'trace> {
         Ok(())
     }
 
-    pub(super) fn resolve<T>(
+    pub(super) fn resolve(
         &mut self,
         path: &Path,
         follow_final: bool,
-        end: &mut impl WalkEnd<Target = T>,
+        end: &mut impl WalkEnd,
     ) -> WalkResult<T> {
         self.resolve_core(
             self.context.current_dir().clone(),
@@ -207,29 +205,11 @@ impl<'a, 'trace> PathWalk<'a, 'trace> {
         )
     }
 
-    pub(super) fn resolve_link_from_cwd(&mut self, link: Location) -> VfsResult<Location> {
-        if link.node_type() != NodeType::Symlink {
-            return Ok(link);
-        }
-        let parent = self.context.current_dir().clone();
-        let tail = WalkTail::initial(true).nested();
-        let mut end = Lookup;
-        match self.follow_link(&parent, &link, tail, &mut end)? {
-            Followed::Path(text) => lookup_result(self.resolve_core(
-                parent,
-                Segment::new(Cow::Owned(text), tail),
-                &mut end,
-            )),
-            Followed::Jump(target) => Ok(target),
-            Followed::Opaque(never) => match never {},
-        }
-    }
-
-    fn resolve_core<T>(
+    fn resolve_core(
         &mut self,
         mut location: Location,
         mut segment: Segment<'_>,
-        end: &mut impl WalkEnd<Target = T>,
+        end: &mut impl WalkEnd,
     ) -> WalkResult<T> {
         // Keep only pending suffixes. A chain of terminal links replaces the
         // current segment and never grows the kernel stack.
@@ -297,15 +277,20 @@ impl<'a, 'trace> PathWalk<'a, 'trace> {
                             } else {
                                 WalkTail::intermediate()
                             };
-                            match self.follow_link(&location, &next, tail, end)? {
-                                Followed::Path(text) => {
+                            match self.follow_link(
+                                &location,
+                                &next,
+                                tail,
+                                end.accepts_terminal(),
+                            )? {
+                                FollowTarget::Path(text) => {
                                     if !final_component {
                                         suffixes.push(segment);
                                     }
                                     segment = Segment::new(Cow::Owned(text), tail);
                                     continue 'walk;
                                 }
-                                Followed::Jump(target) => {
+                                FollowTarget::Jump(target) => {
                                     self.observer.jumped = true;
                                     location = target;
                                     if final_component {
@@ -313,7 +298,9 @@ impl<'a, 'trace> PathWalk<'a, 'trace> {
                                         break;
                                     }
                                 }
-                                Followed::Opaque(target) => return Ok(ControlFlow::Break(target)),
+                                FollowTarget::Terminal(target) => {
+                                    return Ok(ControlFlow::Break(target));
+                                }
                             }
                         } else {
                             location = next;
@@ -338,13 +325,13 @@ impl<'a, 'trace> PathWalk<'a, 'trace> {
         }
     }
 
-    fn follow_link<T>(
+    fn follow_link(
         &mut self,
         parent: &Location,
         link: &Location,
         tail: WalkTail,
-        end: &mut impl WalkEnd<Target = T>,
-    ) -> VfsResult<Followed<T>> {
+        accepts_terminal: bool,
+    ) -> VfsResult<FollowTarget<T>> {
         if self.followed >= SYMLINKS_MAX
             || self.flags.contains(ResolveFlags::NO_SYMLINKS)
             || (self.flags.contains(ResolveFlags::NO_MAGICLINKS)
@@ -353,19 +340,22 @@ impl<'a, 'trace> PathWalk<'a, 'trace> {
             return Err(VfsError::FilesystemLoop);
         }
         self.followed += 1;
-        if tail.terminal
-            && tail.required == DirectoryRequirement::None
-            && let Some(target) = end.non_vfs_target(link)?
-        {
-            self.check_magic_jump(None)?;
-            return Ok(Followed::Opaque(target));
-        }
         match self.resolver.resolve_link(link)? {
-            LinkFollowAction::Path(text) if text.is_empty() => Err(VfsError::NotFound),
-            LinkFollowAction::Path(text) => Ok(Followed::Path(text)),
-            LinkFollowAction::Jump(target) => {
+            FollowTarget::Path(text) if text.is_empty() => Err(VfsError::NotFound),
+            FollowTarget::Path(text) => Ok(FollowTarget::Path(text)),
+            FollowTarget::Jump(target) => {
                 self.check_magic_jump(Some((parent, &target)))?;
-                Ok(Followed::Jump(target))
+                Ok(FollowTarget::Jump(target))
+            }
+            FollowTarget::Terminal(target) => {
+                if !tail.terminal || tail.required != DirectoryRequirement::None {
+                    return Err(VfsError::NotADirectory);
+                }
+                self.check_magic_jump(None)?;
+                if !accepts_terminal {
+                    return Err(VfsError::NotADirectory);
+                }
+                Ok(FollowTarget::Terminal(target))
             }
         }
     }
@@ -388,10 +378,24 @@ impl<'a, 'trace> PathWalk<'a, 'trace> {
     }
 }
 
-enum Followed<T> {
-    Path(String),
-    Jump(Location),
-    Opaque(T),
+impl PathWalk<'_, '_> {
+    pub(super) fn resolve_link_from_cwd(&mut self, link: Location) -> VfsResult<Location> {
+        if link.node_type() != NodeType::Symlink {
+            return Ok(link);
+        }
+        let parent = self.context.current_dir().clone();
+        let tail = WalkTail::initial(true).nested();
+        let mut end = Lookup;
+        match self.follow_link(&parent, &link, tail, end.accepts_terminal())? {
+            FollowTarget::Path(text) => lookup_result(self.resolve_core(
+                parent,
+                Segment::new(Cow::Owned(text), tail),
+                &mut end,
+            )),
+            FollowTarget::Jump(target) => Ok(target),
+            FollowTarget::Terminal(never) => match never {},
+        }
+    }
 }
 
 struct Segment<'a> {
@@ -484,11 +488,11 @@ mod tests {
             self.0.iter().any(|(name, _)| link.name() == *name)
         }
 
-        fn resolve_link(&mut self, link: &Location) -> VfsResult<LinkFollowAction> {
+        fn resolve_link(&mut self, link: &Location) -> VfsResult<FollowTarget> {
             match self.0.iter().find(|(name, _)| link.name() == *name) {
                 Some((_, target)) => target
                     .clone()
-                    .map(LinkFollowAction::Jump)
+                    .map(FollowTarget::Jump)
                     .ok_or(VfsError::NotFound),
                 None => DefaultLinkResolver.resolve_link(link),
             }
@@ -668,7 +672,7 @@ mod tests {
 
     #[cfg(feature = "vfs")]
     #[test]
-    fn open_nofollow_and_opaque_target_obey_the_same_walk() {
+    fn open_and_lookup_share_typed_link_results() {
         use axfs_ng_vfs::AllowAllPolicy;
 
         use crate::file::{OpenOptions, OpenResult};
@@ -683,9 +687,7 @@ mod tests {
         options.read(true).direct(true).no_follow(true);
         let flags = ResolveFlags::empty();
         let open = |options: &OpenOptions, path, flags, resolver: &mut Magic<'_>| {
-            options.open_with_options(&fs, path, &AllowAllPolicy, flags, resolver, |_| {
-                Ok(None::<()>)
-            })
+            options.open_with_options(&fs, path, &AllowAllPolicy, flags, resolver)
         };
 
         assert!(matches!(
@@ -703,23 +705,63 @@ mod tests {
             matches!(open(&options, "jump", ResolveFlags::NO_SYMLINKS, &mut magic), Ok(ControlFlow::Continue(OpenResult::File(target))) if target.location().ptr_eq(&link))
         );
 
+        struct TerminalResolver(usize);
+
+        impl LinkResolver<u8> for TerminalResolver {
+            fn is_magic_link(&self, _: &Location) -> bool {
+                true
+            }
+
+            fn resolve_link(&mut self, _: &Location) -> VfsResult<FollowTarget<u8>> {
+                self.0 += 1;
+                Ok(FollowTarget::Terminal(17))
+            }
+        }
+
+        let mut terminal = TerminalResolver(0);
         options.no_follow(false);
         assert!(matches!(
-            options.open_with_options(&fs, "jump", &AllowAllPolicy, flags, &mut magic, |_| Ok(
-                Some(17)
-            )),
+            options.open_with_options(&fs, "jump", &AllowAllPolicy, flags, &mut terminal),
             Ok(ControlFlow::Break(17))
         ));
+        assert_eq!(terminal.0, 1);
+
+        let (found, _) = fs
+            .resolve_with_terminal("jump", flags, true, &mut terminal, |_| Ok(()))
+            .unwrap();
+        assert!(matches!(found, ControlFlow::Break(17)));
+        assert_eq!(terminal.0, 2);
+
+        let (found, _) = fs
+            .resolve_with_terminal("jump", flags, false, &mut terminal, |_| Ok(()))
+            .unwrap();
+        assert!(matches!(found, ControlFlow::Continue(location) if location.ptr_eq(&link)));
         assert!(matches!(
             options.open_with_options(
                 &fs,
                 "jump",
                 &AllowAllPolicy,
                 ResolveFlags::NO_MAGICLINKS,
-                &mut magic,
-                |_| panic!("the resolver must not acquire the blocked target")
+                &mut terminal,
             ),
-            Err::<ControlFlow<(), _>, _>(VfsError::FilesystemLoop)
+            Err(VfsError::FilesystemLoop)
+        ));
+        assert_eq!(terminal.0, 2);
+
+        for (path, flags, expected) in [
+            ("jump/", flags, VfsError::NotADirectory),
+            ("jump/file", flags, VfsError::NotADirectory),
+            ("jump", ResolveFlags::NO_XDEV, VfsError::CrossesDevices),
+        ] {
+            assert!(matches!(
+                options.open_with_options(&fs, path, &AllowAllPolicy, flags, &mut terminal),
+                Err(error) if error == expected
+            ));
+        }
+        options.directory(true);
+        assert!(matches!(
+            options.open_with_options(&fs, "jump", &AllowAllPolicy, flags, &mut terminal),
+            Err(VfsError::NotADirectory)
         ));
     }
 }

@@ -3,9 +3,9 @@ use alloc::{
     string::String,
     sync::{Arc, Weak},
 };
-use core::{any::Any, cell::Cell};
+use core::any::Any;
 
-use ax_fs_ng::vfs::{DefaultLinkResolver, LinkFollowAction, LinkResolver};
+use ax_fs_ng::vfs::{DefaultLinkResolver, FollowTarget, LinkResolver};
 use axfs_ng_vfs::{
     DirEntry, FilesystemOps, Location, Metadata, MetadataUpdate, NodeOps, NodeType, Reference,
     SymlinkOps, VfsError, VfsResult,
@@ -186,12 +186,21 @@ fn check_access(current: &UserTaskRef, target: &UserTaskRef) -> VfsResult<()> {
 
 enum Target {
     Location(Location),
-    Opaque(ProcOpenTarget),
+    Opaque(ProcTerminal),
 }
 
-pub(crate) enum ProcOpenTarget {
+pub(crate) enum ProcTerminal {
     Descriptor(Arc<dyn FileLike>),
     Namespace(Arc<NsFd>),
+}
+
+impl ProcTerminal {
+    pub(crate) fn into_file_like(self) -> Arc<dyn FileLike> {
+        match self {
+            Self::Descriptor(file) => file,
+            Self::Namespace(ns) => ns,
+        }
+    }
 }
 
 fn file_location(file: &dyn FileLike) -> Option<Location> {
@@ -232,7 +241,7 @@ impl ProcMagicLink {
                     .ok_or(VfsError::NotFound)?;
                 return Ok(match file_location(file.as_ref()) {
                     Some(location) => Target::Location(location),
-                    None => Target::Opaque(ProcOpenTarget::Descriptor(file)),
+                    None => Target::Opaque(ProcTerminal::Descriptor(file)),
                 });
             }
             MagicKind::Root | MagicKind::Cwd => {
@@ -267,7 +276,7 @@ impl ProcMagicLink {
                     NamespaceEntry::User => NsFd::User(ns.user_ns.clone()),
                     NamespaceEntry::Cgroup => NsFd::Cgroup(ns.cgroup_ns.clone()),
                 };
-                return Ok(Target::Opaque(ProcOpenTarget::Namespace(Arc::new(value))));
+                return Ok(Target::Opaque(ProcTerminal::Namespace(Arc::new(value))));
             }
         };
         Ok(Target::Location(location))
@@ -278,8 +287,8 @@ impl SymlinkOps for ProcMagicLink {
     fn read_link(&self) -> VfsResult<String> {
         match self.target()? {
             Target::Location(location) => path_identity::display_path(&location),
-            Target::Opaque(ProcOpenTarget::Descriptor(file)) => Ok(file.path().into_owned()),
-            Target::Opaque(ProcOpenTarget::Namespace(ns)) => Ok(ns.path().into_owned()),
+            Target::Opaque(ProcTerminal::Descriptor(file)) => Ok(file.path().into_owned()),
+            Target::Opaque(ProcTerminal::Namespace(ns)) => Ok(ns.path().into_owned()),
         }
     }
 }
@@ -288,65 +297,45 @@ impl SymlinkOps for ProcMagicLink {
 pub(crate) struct StarryLinkResolver;
 
 pub(crate) fn starry_link_resolver() -> Box<dyn LinkResolver> {
-    Box::new(StarryLinkResolver)
+    Box::new(LocationLinkResolver)
 }
 
-type TerminalOpen<'a> = dyn FnMut(&Location) -> VfsResult<Option<ProcOpenTarget>> + 'a;
-
-/// Use the same fd/task snapshot for terminal classification and a VFS jump.
-pub(crate) fn with_open_targets<T>(
-    open: impl FnOnce(&mut dyn LinkResolver, &mut TerminalOpen<'_>) -> T,
-) -> T {
-    let terminal = Cell::new(None);
-    let mut resolver = OpenResolver(&terminal);
-    let mut opaque = |link: &Location| {
-        let Ok(source) = link.entry().downcast::<ProcMagicLink>() else {
-            return Ok(None);
-        };
-        match source.target()? {
-            Target::Opaque(target) => Ok(Some(target)),
-            Target::Location(location) => {
-                terminal.set(Some((link.clone(), location)));
-                Ok(None)
-            }
-        }
-    };
-    open(&mut resolver, &mut opaque)
-}
-
-struct OpenResolver<'a>(&'a Cell<Option<(Location, Location)>>);
-
-impl LinkResolver for OpenResolver<'_> {
-    fn is_magic_link(&self, link: &Location) -> bool {
-        StarryLinkResolver.is_magic_link(link)
-    }
-
-    fn resolve_link(&mut self, link: &Location) -> VfsResult<LinkFollowAction> {
-        if let Some((seen, target)) = self.0.take()
-            && seen.ptr_eq(link)
-        {
-            return Ok(LinkFollowAction::Jump(path_identity::current_location(
-                &target,
-            )));
-        }
-        StarryLinkResolver.resolve_link(link)
-    }
-}
-
-impl LinkResolver for StarryLinkResolver {
-    fn is_magic_link(&self, link: &Location) -> bool {
+impl StarryLinkResolver {
+    fn is_magic(link: &Location) -> bool {
         link.entry().downcast::<ProcMagicLink>().is_ok()
     }
+}
 
-    fn resolve_link(&mut self, link: &Location) -> VfsResult<LinkFollowAction> {
+impl LinkResolver<ProcTerminal> for StarryLinkResolver {
+    fn is_magic_link(&self, link: &Location) -> bool {
+        Self::is_magic(link)
+    }
+
+    fn resolve_link(&mut self, link: &Location) -> VfsResult<FollowTarget<ProcTerminal>> {
         let Ok(source) = link.entry().downcast::<ProcMagicLink>() else {
             return DefaultLinkResolver.resolve_link(link);
         };
         match source.target()? {
-            Target::Location(location) => Ok(LinkFollowAction::Jump(
-                path_identity::current_location(&location),
-            )),
-            Target::Opaque(_) => Err(VfsError::NotADirectory),
+            Target::Location(location) => Ok(FollowTarget::Jump(path_identity::current_location(
+                &location,
+            ))),
+            Target::Opaque(target) => Ok(FollowTarget::Terminal(target)),
+        }
+    }
+}
+
+struct LocationLinkResolver;
+
+impl LinkResolver for LocationLinkResolver {
+    fn is_magic_link(&self, link: &Location) -> bool {
+        StarryLinkResolver.is_magic_link(link)
+    }
+
+    fn resolve_link(&mut self, link: &Location) -> VfsResult<FollowTarget> {
+        match StarryLinkResolver.resolve_link(link)? {
+            FollowTarget::Path(path) => Ok(FollowTarget::Path(path)),
+            FollowTarget::Jump(location) => Ok(FollowTarget::Jump(location)),
+            FollowTarget::Terminal(_) => Err(VfsError::NotADirectory),
         }
     }
 }

@@ -1,5 +1,5 @@
 use alloc::sync::Arc;
-use core::{convert::Infallible, ops::ControlFlow};
+use core::ops::ControlFlow;
 
 use axfs_ng_vfs::{
     AccessPolicy, AllowAllPolicy, Location, MountFlags, NodeFlags, NodePermission, NodeType,
@@ -10,7 +10,7 @@ use super::{
     WriteAccess,
     handle::{File, FileBackend},
 };
-use crate::fs_core::{DefaultLinkResolver, FsContext, LinkResolver, ResolveFlags, walk::WalkEnd};
+use crate::fs_core::{FsContext, LinkResolver, ResolveFlags, walk::WalkEnd};
 
 bitflags::bitflags! {
     /// Flags describing the access mode of an opened file.
@@ -336,57 +336,24 @@ impl OpenOptions {
             credentials,
             ResolveFlags::empty(),
             resolver.as_mut(),
-            |_| Ok(None::<Infallible>),
         )? {
             ControlFlow::Continue(opened) => Ok(opened),
             ControlFlow::Break(unreachable) => match unreachable {},
         }
     }
 
-    /// Lets the caller resolve a terminal link to a typed open target.
-    /// Search and creation checks have already run when the resolver is called.
-    pub fn open_with_link_resolver<T>(
-        &self,
-        context: &FsContext,
-        path: impl AsRef<Path>,
-        credentials: &dyn AccessPolicy,
-        mut resolve: impl FnMut(&Location) -> VfsResult<Option<T>>,
-    ) -> VfsResult<ControlFlow<T, OpenResult>> {
-        self.open_with_options(
-            context,
-            path,
-            credentials,
-            ResolveFlags::empty(),
-            &mut DefaultLinkResolver,
-            &mut resolve,
-        )
-    }
-
-    /// Opens a path with the shared path walker and a per-walk link resolver.
-    ///
-    /// `non_vfs_target` may supply an opaque target only when following the
-    /// terminal link and no directory is required. Return `None` to use
-    /// `resolver` instead. Classify such links in `resolver.is_magic_link`
-    /// so restrictions can reject them before asking for their target.
-    /// The caller opens an opaque target returned as `Break`.
+    /// Opens with a per-walk resolver. `Break` returns a terminal object
+    /// for the caller to open after path search and link policy checks.
     pub fn open_with_options<T>(
         &self,
         context: &FsContext,
         path: impl AsRef<Path>,
         credentials: &dyn AccessPolicy,
         flags: ResolveFlags,
-        resolver: &mut dyn LinkResolver,
-        non_vfs_target: impl FnMut(&Location) -> VfsResult<Option<T>>,
+        resolver: &mut dyn LinkResolver<T>,
     ) -> VfsResult<ControlFlow<T, OpenResult>> {
-        self.open_with_options_and_status(
-            context,
-            path,
-            credentials,
-            flags,
-            resolver,
-            non_vfs_target,
-        )
-        .map(|result| result.map_continue(|(opened, _)| opened))
+        self.open_with_options_and_status(context, path, credentials, flags, resolver)
+            .map(|result| result.map_continue(|(opened, _)| opened))
     }
 
     /// Opens a path and reports whether this operation created the final
@@ -397,8 +364,7 @@ impl OpenOptions {
         path: impl AsRef<Path>,
         credentials: &dyn AccessPolicy,
         flags: ResolveFlags,
-        resolver: &mut dyn LinkResolver,
-        non_vfs_target: impl FnMut(&Location) -> VfsResult<Option<T>>,
+        resolver: &mut dyn LinkResolver<T>,
     ) -> VfsResult<ControlFlow<T, (OpenResult, bool)>> {
         if !self.is_valid() {
             return Err(VfsError::InvalidInput);
@@ -406,7 +372,6 @@ impl OpenOptions {
         let end = OpenEnd {
             options: self,
             credentials,
-            non_vfs_target,
         };
         match context.walk_open(
             path.as_ref(),
@@ -489,15 +454,12 @@ impl OpenOptions {
     }
 }
 
-struct OpenEnd<'a, F> {
+struct OpenEnd<'a> {
     options: &'a OpenOptions,
     credentials: &'a dyn AccessPolicy,
-    non_vfs_target: F,
 }
 
-impl<T, F: FnMut(&Location) -> VfsResult<Option<T>>> WalkEnd for OpenEnd<'_, F> {
-    type Target = T;
-
+impl WalkEnd for OpenEnd<'_> {
     fn lookup(
         &mut self,
         directory: &Location,
@@ -537,8 +499,8 @@ impl<T, F: FnMut(&Location) -> VfsResult<Option<T>>> WalkEnd for OpenEnd<'_, F> 
         )
     }
 
-    fn non_vfs_target(&mut self, link: &Location) -> VfsResult<Option<T>> {
-        (self.non_vfs_target)(link)
+    fn accepts_terminal(&self) -> bool {
+        !self.options.directory
     }
 }
 

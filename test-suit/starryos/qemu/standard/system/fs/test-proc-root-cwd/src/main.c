@@ -547,6 +547,16 @@ static int check_magic_pipe(void)
     struct stat before, after;
     MAGIC_CHECK(fstat(ends[0], &before) == 0 && fstat(pathfd, &after) == 0);
     MAGIC_CHECK(S_ISFIFO(after.st_mode) && before.st_ino == after.st_ino);
+    struct stat followed, link_stat;
+    MAGIC_CHECK(fstatat(AT_FDCWD, path, &followed, 0) == 0);
+    MAGIC_CHECK(S_ISFIFO(followed.st_mode) && followed.st_ino == before.st_ino &&
+                followed.st_dev == before.st_dev);
+    MAGIC_CHECK(fstatat(AT_FDCWD, path, &link_stat, AT_SYMLINK_NOFOLLOW) == 0 &&
+                S_ISLNK(link_stat.st_mode));
+    MAGIC_CHECK(syscall(SYS_faccessat, AT_FDCWD, path, F_OK) == 0);
+    int linkfd = syscall(SYS_openat, AT_FDCWD, path, O_PATH | O_NOFOLLOW, 0);
+    MAGIC_CHECK(linkfd >= 0 && fstat(linkfd, &after) == 0 && S_ISLNK(after.st_mode) &&
+                after.st_ino == link_stat.st_ino && close(linkfd) == 0);
     pid_t child = fork();
     MAGIC_CHECK(child >= 0);
     if (child == 0)

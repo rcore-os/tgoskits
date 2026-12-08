@@ -8,7 +8,7 @@ mod mount_types;
 mod mqueue;
 pub(crate) mod proc;
 mod proc_magic;
-pub(crate) use proc_magic::{ProcOpenTarget, starry_link_resolver, with_open_targets};
+pub(crate) use proc_magic::{ProcTerminal, StarryLinkResolver, starry_link_resolver};
 pub(crate) mod proc_mountinfo;
 mod static_dir;
 mod sysfs;

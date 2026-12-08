@@ -14,7 +14,7 @@ use crate::{
     Errno, StarryError, StarryResult,
     file::{
         Directory, File, ResolveAtResult, get_file_like, memfd::Memfd, metadata_to_kstat,
-        resolve_at, resolve_at_checked, resolve_fd,
+        resolve_at, resolve_at_metadata, resolve_fd,
     },
     mm::{UserPtr, VmMutPtr, VmPtr, vm_load_path_string},
 };
@@ -105,7 +105,7 @@ pub fn sys_fstatat(
 
     debug!("sys_fstatat <= dirfd: {dirfd}, path: {path:?}, flags: {flags}");
 
-    let loc = resolve_at(dirfd, path.as_deref(), flags)?;
+    let loc = resolve_at_metadata(dirfd, path.as_deref(), flags, |_| Ok(()))?;
     write_stat(current, statbuf, loc.stat()?.into())?;
 
     Ok(0)
@@ -166,7 +166,7 @@ pub fn sys_statx(
         .transpose()?;
     debug!("sys_statx <= dirfd: {dirfd}, path: {path:?}, flags: {flags}");
 
-    let resolved = resolve_at(dirfd, path.as_deref(), flags)?;
+    let resolved = resolve_at_metadata(dirfd, path.as_deref(), flags, |_| Ok(()))?;
     let mut status: statx = resolved.stat()?.into();
     if let ResolveAtResult::File(location) = &resolved {
         status.stx_mask |= linux_raw_sys::general::STATX_MNT_ID;
@@ -219,7 +219,7 @@ pub fn sys_faccessat2(
     } else {
         current_cred.for_real_id_access()
     };
-    let file = resolve_at_checked(dirfd, path.as_deref(), flags, |directory| {
+    let file = resolve_at_metadata(dirfd, path.as_deref(), flags, |directory| {
         let metadata = metadata_to_kstat(&directory.metadata()?);
         check_dac_access(&cred, &metadata, X_OK).map_err(axfs_ng_vfs::VfsError::from)
     })?;

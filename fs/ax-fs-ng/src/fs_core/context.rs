@@ -552,12 +552,37 @@ impl FsContext {
         lookup_result(walk.resolve(path.as_ref(), false, &mut Lookup))
     }
 
+    /// Resolves and traces directory searches, accepting a caller-owned terminal
+    /// object only when no path components or directory requirements remain.
+    /// `Break` owns the object; it must not be looked up again by name.
+    pub fn resolve_with_terminal<T>(
+        &self,
+        path: impl AsRef<Path>,
+        flags: ResolveFlags,
+        follow_final: bool,
+        resolver: &mut dyn LinkResolver<T>,
+        check_search: impl Fn(&Location) -> VfsResult<()>,
+    ) -> VfsResult<(ControlFlow<T, Location>, Vec<Location>)> {
+        let mut trace = Vec::new();
+        let observer = SearchObserver {
+            check: Some(&check_search),
+            trace: Some(&mut trace),
+            ..Default::default()
+        };
+        let result = PathWalk::new(self, flags, resolver, observer)?.resolve(
+            path.as_ref(),
+            follow_final,
+            &mut Lookup,
+        )?;
+        Ok((result.map_continue(|(location, _)| location), trace))
+    }
+
     pub(crate) fn walk_open<T>(
         &self,
         path: &Path,
         flags: ResolveFlags,
-        resolver: &mut dyn LinkResolver,
-        mut end: impl WalkEnd<Target = T>,
+        resolver: &mut dyn LinkResolver<T>,
+        mut end: impl WalkEnd,
         access: (&dyn AccessPolicy, bool),
     ) -> VfsResult<ControlFlow<T, (Location, bool)>> {
         if path.as_str().is_empty() {

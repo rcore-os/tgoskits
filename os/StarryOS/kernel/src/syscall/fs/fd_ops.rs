@@ -20,7 +20,7 @@ use crate::{
         get_file_like, memfd::Memfd, with_fs_snapshot,
     },
     mm::{VmMutPtr, VmPtr, vm_load, vm_load_path_string},
-    pseudofs::{ProcOpenTarget, dev::tty, with_open_targets},
+    pseudofs::{ProcTerminal, StarryLinkResolver, dev::tty},
     sync::RawSpinRwLock,
 };
 
@@ -154,11 +154,11 @@ enum OpaquePath {
 }
 
 impl OpaquePath {
-    fn open(target: ProcOpenTarget, flags: u32) -> StarryResult<i32> {
+    fn open(target: ProcTerminal, flags: u32) -> StarryResult<i32> {
         let cloexec = flags & O_CLOEXEC != 0;
         let path = match target {
-            ProcOpenTarget::Namespace(ns) => Self::Namespace(ns),
-            ProcOpenTarget::Descriptor(file) => {
+            ProcTerminal::Namespace(ns) => Self::Namespace(ns),
+            ProcTerminal::Descriptor(file) => {
                 if file.downcast_ref::<Self>().is_some() {
                     return add_file_like(file, cloexec);
                 }
@@ -240,18 +240,15 @@ impl FileLike for OpaquePath {
 
 fn open_proc_target(
     current: &crate::task::UserTaskRef,
-    target: ProcOpenTarget,
+    target: ProcTerminal,
     flags: u32,
 ) -> StarryResult<i32> {
-    if flags & O_DIRECTORY != 0 {
-        return Err(StarryError::NotADirectory);
-    }
     if flags & O_PATH != 0 {
         return OpaquePath::open(target, flags);
     }
     match target {
-        ProcOpenTarget::Namespace(ns) => open_namespace(ns, flags),
-        ProcOpenTarget::Descriptor(file) => match file.downcast_arc::<NsFd>() {
+        ProcTerminal::Namespace(ns) => open_namespace(ns, flags),
+        ProcTerminal::Descriptor(file) => match file.downcast_arc::<NsFd>() {
             Ok(ns) => open_namespace(ns, flags),
             Err(file) => {
                 if let Some(pipe) = file.downcast_ref::<Pipe>() {
@@ -470,16 +467,13 @@ fn open_path(
     let mutation_cred = PosixCredPolicy(&cred);
     let options = flags_to_options(flags, mode, (cred.fsuid, cred.fsgid));
     let result = with_fs_snapshot(dirfd, |fs| {
-        Ok(with_open_targets(|resolver, opaque| {
-            options.open_with_options_and_status(
-                fs,
-                path,
-                &mutation_cred,
-                resolve,
-                resolver,
-                opaque,
-            )
-        })?)
+        Ok(options.open_with_options_and_status(
+            fs,
+            path,
+            &mutation_cred,
+            resolve,
+            &mut StarryLinkResolver,
+        )?)
     })?;
     let (fd, created) = match result {
         ControlFlow::Continue((opened, created)) => (add_to_fd(current, opened, uflags)?, created),

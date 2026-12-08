@@ -63,7 +63,7 @@ pub use self::{
     pipe::Pipe,
 };
 pub(crate) use self::{
-    fs::{current_fs_snapshot, fs_snapshot, with_fs_snapshot},
+    fs::{current_fs_snapshot, fs_snapshot, resolve_at_metadata, with_fs_snapshot},
     mount_table::{MountTableFile, MountTableFormat, MountTableSource},
     pipe::AnonymousPipePath,
 };
