@@ -21,13 +21,13 @@ cargo xtask starry app qemu -t openssh --arch loongarch64
 
 ### 1.2 宿主机对照
 
-`openssh-test.sh` 保持 POSIX `/bin/sh` 兼容，所有密钥、临时配置、数据与日志均放置在独立目录 `/tmp/openssh-test-$$`，并通过 `allocate_ports` 动态分配 3 个空闲本地 TCP 端口、`trap cleanup EXIT INT TERM` 在退出时回收后台进程和临时目录，因此不会改写系统 `/etc/ssh/sshd_config` 或 `~/.ssh`，可直接在宿主机 Linux 上运行甚至并发执行作为行为基准。
+`openssh-test.sh` 保持 POSIX `/bin/sh` 兼容，所有密钥、临时配置、数据与日志均放置在独立目录 `/tmp/openssh-test-$$`，并通过 `allocate_ports` 动态选取 3 个空闲本地 TCP 端口、`trap cleanup EXIT INT TERM` 在退出时回收后台进程和临时目录，因此不会改写系统 `/etc/ssh/sshd_config` 或 `~/.ssh`，可直接在宿主机 Linux 上作为行为基准运行。
 
 ```bash
 sh apps/starry/openssh/openssh-test.sh
 ```
 
-宿主机运行要求系统已安装 `openssh-client` 与 `openssh-server`；当宿主环境存在 `python3` 时，`allocate_ports` 通过绑定 `127.0.0.1:0` 分配空闲端口，在无 `python3` 的客户机内则回退为扫描 `/proc/net/tcp` 与 `/proc/net/tcp6`。
+宿主机运行要求系统已安装 `openssh-client` 与 `openssh-server`；当宿主环境存在 `python3` 时，`allocate_ports` 通过临时绑定 `127.0.0.1:0` 后立即关闭套接字的方式选取空闲端口，在无 `python3` 的客户机内则回退为扫描 `/proc/net/tcp` 与 `/proc/net/tcp6`。由于选取端口与后续 `sshd` 或转发监听建立之间仍存在 TOCTOU 窗口，该机制仅避免静态端口冲突而不保证多实例并发隔离，建议按单次串行方式运行。
 
 ## 2. 运行机制
 
