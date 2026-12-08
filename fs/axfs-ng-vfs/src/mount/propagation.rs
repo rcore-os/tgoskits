@@ -2,6 +2,79 @@ use hashbrown::HashSet;
 
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(super) enum ChildAttachment {
+    Fresh,
+    Detached,
+}
+
+/// The propagation graph as seen under the domain topology lock. Strong
+/// owners prevent captured weak edges from disappearing without a writer.
+struct PropagationSnapshot {
+    version: u64,
+    path_components: Vec<String>,
+    parents: Vec<Arc<Mountpoint>>,
+}
+
+struct PropagationTargets {
+    _source: PinnedLocation,
+    destinations: Vec<PinnedLocation>,
+}
+
+impl PropagationSnapshot {
+    fn capture_locked(source: &Location) -> VfsResult<Option<Self>> {
+        let source_parent = source.mountpoint();
+        if !source_parent.is_shared() {
+            return Ok(None);
+        }
+        let path_components = Mountpoint::relative_path_from_mount_root(source)?;
+
+        // Forward along every downstream edge, including slaves-of-slaves,
+        // but never visit a shared peer or the source twice.
+        let mut visited = HashSet::new();
+        visited.insert(source_parent.mount_id());
+        let mut frontier = source_parent.propagation_targets();
+        let mut parents = Vec::new();
+        while let Some(parent) = frontier.pop() {
+            if visited.insert(parent.mount_id()) {
+                frontier.extend(parent.propagation_targets());
+                parents.push(parent);
+            }
+        }
+        if parents.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            version: source_parent.domain().topology_version(),
+            path_components,
+            parents,
+        }))
+    }
+
+    fn resolve(&self, source: &Location, child_is_dir: bool) -> VfsResult<PropagationTargets> {
+        let pin = PinnedLocation::new(source.clone())?;
+        let mut destinations = Vec::with_capacity(self.parents.len());
+        for parent in &self.parents {
+            let mut entry = parent.root.clone();
+            for component in &self.path_components {
+                entry = entry.as_dir()?.lookup(component)?;
+            }
+            if entry.is_dir() != child_is_dir {
+                return Err(VfsError::NotADirectory);
+            }
+            let target = Location::new(parent.clone(), entry);
+            if target.is_mountpoint() {
+                return Err(VfsError::ResourceBusy);
+            }
+            destinations.push(PinnedLocation::new(target)?);
+        }
+        Ok(PropagationTargets {
+            _source: pin,
+            destinations,
+        })
+    }
+}
+
 impl Mountpoint {
     fn relative_path_from_mount_root(location: &Location) -> VfsResult<Vec<String>> {
         let mut components = Vec::new();
@@ -293,67 +366,91 @@ impl Mountpoint {
         Ok(())
     }
 
-    /// Resolves every destination before the topology transaction publishes any mount.
-    pub(super) fn plan_child_propagation(
-        source_location: &Location,
-        child: &Self,
-    ) -> VfsResult<Vec<Location>> {
-        let source_parent = source_location.mountpoint();
-        if !source_parent.is_shared() {
-            return Ok(Vec::new());
+    pub(super) fn attach_child(
+        self: &Arc<Self>,
+        target: &Location,
+        kind: ChildAttachment,
+    ) -> VfsResult<()> {
+        let domain = self.domain();
+        let mut topology = TopologyUpdate::new(domain);
+        self.validate_attachment_locked(target, kind)?;
+        let Some(snapshot) = PropagationSnapshot::capture_locked(target)? else {
+            return self.publish_attachment_locked(target, &[], &mut topology);
+        };
+        drop(topology);
+
+        // Lookup may run filesystem or device callbacks. Pin only after the
+        // lookup; acquiring a pin briefly takes topology for mount-use admission.
+        let targets = snapshot.resolve(target, self.root.is_dir());
+        let mut topology = TopologyUpdate::new(domain);
+        // All topology writers advance the version under this mutex. It
+        // covers mount relations, not mutations of backing directory names.
+        // Drop the guard before the prepared pins and graph owners.
+        if domain.topology_version() != snapshot.version {
+            return Err(VfsError::ResourceBusy);
         }
-        let path_components = Self::relative_path_from_mount_root(source_location)?;
-
-        // Walk the entire downstream propagation graph so the child reaches
-        // slaves-of-peers and slaves-of-slaves too. Linux requires transitive
-        // forwarding along slave chains (A shared -> B slave -> C slave must
-        // deliver to C). Shared peer groups are cliques, so a `mount_id`-keyed
-        // visited set is mandatory to stop peers from echoing the event back.
-        let mut visited: HashSet<u64> = HashSet::new();
-        visited.insert(source_parent.mount_id());
-        let mut frontier: Vec<Arc<Self>> = source_parent.propagation_targets();
-
-        let mut destinations = Vec::new();
-        while let Some(target_parent) = frontier.pop() {
-            if !visited.insert(target_parent.mount_id()) {
-                continue;
-            }
-
-            frontier.extend(target_parent.propagation_targets());
-            let mut entry = target_parent.root.clone();
-            for component in &path_components {
-                entry = entry.as_dir()?.lookup(component)?;
-            }
-            if entry.is_dir() != child.root.is_dir() {
-                return Err(VfsError::NotADirectory);
-            }
-            let location = Location::new(target_parent, entry);
-            if location.is_mountpoint() {
-                return Err(VfsError::ResourceBusy);
-            }
-            destinations.push(location);
-        }
-        Ok(destinations)
+        let targets = targets.as_ref().map_err(|&error| error)?;
+        self.validate_attachment_locked(target, kind)?;
+        self.publish_attachment_locked(target, &targets.destinations, &mut topology)
     }
 
-    /// Publishes the validated copies while the topology lock is still held.
-    pub(super) fn publish_child_propagation(
-        child: &Arc<Self>,
-        destinations: Vec<Location>,
-        topology: &mut TopologyUpdate<'_>,
-    ) {
-        for location in destinations {
-            let parent = location.mountpoint();
-            if !child.is_shared() {
-                child.set_shared_locked();
+    fn validate_attachment_locked(
+        self: &Arc<Self>,
+        target: &Location,
+        kind: ChildAttachment,
+    ) -> VfsResult<()> {
+        if matches!(kind, ChildAttachment::Fresh) {
+            return target.check_is_dir();
+        }
+        if self.active_uses.lock().normally_unmounted || self.location.lock().is_some() {
+            return Err(VfsError::InvalidInput);
+        }
+        if target.is_mountpoint() {
+            return Err(VfsError::ResourceBusy);
+        }
+        if self.root.is_dir() != target.entry.is_dir() {
+            return Err(VfsError::NotADirectory);
+        }
+        let root = self.root_location();
+        let mut current = Some(target.clone());
+        while let Some(location) = current {
+            if location.ptr_eq(&root) {
+                return Err(VfsError::FilesystemLoop);
             }
-            let propagated = Self::clone_shallow(child, Some(location.clone()));
+            current = location.parent();
+        }
+        Ok(())
+    }
+
+    fn publish_attachment_locked(
+        self: &Arc<Self>,
+        target: &Location,
+        destinations: &[PinnedLocation],
+        topology: &mut TopologyUpdate<'_>,
+    ) -> VfsResult<()> {
+        if target.is_mountpoint() || destinations.iter().any(|location| location.is_mountpoint()) {
+            return Err(VfsError::ResourceBusy);
+        }
+        *self.location.lock() = Some(target.clone());
+        target
+            .mountpoint
+            .children
+            .lock()
+            .insert(target.entry.key(), self.clone());
+        topology.changed_at(target.mountpoint());
+        for destination in destinations {
+            let location = destination.location();
+            let parent = location.mountpoint();
+            if !self.is_shared() {
+                self.set_shared_locked();
+            }
+            let propagated = Self::clone_shallow(self, Some(location.clone()));
             if parent.is_slave() {
                 *propagated.propagation.lock() = PropagationType::Slave;
                 propagated.peer_group_id.store(0, Ordering::Release);
-                Self::attach_master_locked(&propagated, child);
+                Self::attach_master_locked(&propagated, self);
             } else {
-                propagated.join_shared_group_locked(child);
+                propagated.join_shared_group_locked(self);
             }
             parent
                 .children
@@ -361,6 +458,8 @@ impl Mountpoint {
                 .insert(location.entry.key(), propagated);
             topology.changed_at(parent);
         }
+        self.domain().topology_changed();
+        Ok(())
     }
 
     pub(super) fn propagation_targets(self: &Arc<Self>) -> Vec<Arc<Self>> {
