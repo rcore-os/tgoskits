@@ -1,12 +1,16 @@
 use std::{
     sync::{
-        Arc, Barrier,
+        Arc, Barrier, Condvar, Mutex as StdMutex,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread,
+    time::Duration,
 };
 
-use axdevice_base::{Device, DeviceAccess, DeviceContext, DeviceError, Resource};
+use axdevice_base::{
+    BusKind, Device, DeviceAccess, DeviceContext, DeviceError, DeviceVcpuId, Resource,
+};
 
 use super::*;
 use crate::{PciBarDecodePolicy, PciBarIndex, PciBarRevision, PciMemoryBar};
@@ -528,6 +532,7 @@ fn dynamic_interrupt_status_is_read_from_the_bound_endpoint() {
 struct BarWatchFunction {
     assignments: RawSpinLock<Vec<BarAssignment>>,
     relocations: RawSpinLock<Vec<(PciBarIndex, u64)>>,
+    resets: RawSpinLock<Vec<PciCommandState>>,
     fail_assignment: bool,
     fail_callbacks: AtomicBool,
     gate_callbacks: AtomicBool,
@@ -538,6 +543,90 @@ struct BarWatchFunction {
 struct CallbackGate {
     entered: Arc<Barrier>,
     release: Arc<Barrier>,
+}
+
+struct TestRoutedContext {
+    device: DeviceId,
+}
+
+struct TestReleaseGate {
+    released: StdMutex<bool>,
+    wake: Condvar,
+}
+
+impl TestReleaseGate {
+    fn new() -> Self {
+        Self {
+            released: StdMutex::new(false),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn wait(&self) {
+        let mut released = self
+            .released
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while !*released {
+            released = self
+                .wake
+                .wait(released)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    fn release(&self) {
+        let mut released = self
+            .released
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *released = true;
+        self.wake.notify_all();
+    }
+}
+
+const ECAM_BASE: u64 = 0x2000_0000;
+const ECAM_SIZE: u64 = 0x0100_0000;
+
+impl TestRoutedContext {
+    fn new(device: DeviceId) -> Self {
+        Self { device }
+    }
+}
+
+fn ecam_access(bdf: PciBdf, offset: ConfigOffset, width: AccessWidth) -> DeviceAccess {
+    let address = ECAM_BASE
+        + (u64::from(bdf.bus()) << 20)
+        + (u64::from(bdf.device()) << 15)
+        + (u64::from(bdf.function()) << 12)
+        + u64::from(offset.value());
+    DeviceAccess::new(DeviceVcpuId::new(0), BusKind::Mmio, address, width)
+}
+
+fn config_frontend(binding: &Arc<PciRootBinding>) -> Arc<crate::PciEcamConfigFrontend> {
+    Arc::new(
+        crate::PciEcamConfigFrontend::try_new(ECAM_BASE, ECAM_SIZE, Arc::clone(binding)).unwrap(),
+    )
+}
+
+impl DeviceContext for TestRoutedContext {
+    fn device_id(&self) -> DeviceId {
+        self.device
+    }
+
+    fn with_routed_device(
+        &mut self,
+        grant: &axdevice_base::RoutedDeviceGrant,
+        callback: &mut dyn FnMut(&mut dyn DeviceContext) -> DeviceResult,
+    ) -> DeviceResult {
+        if !grant.admission_is_open() {
+            return Err(DeviceError::InvalidState {
+                operation: "enter routed PCI endpoint context",
+                detail: "the test route grant is closed".into(),
+            });
+        }
+        callback(self)
+    }
 }
 
 impl BarWatchFunction {
@@ -637,6 +726,11 @@ impl PciFunction for BarWatchFunction {
             });
         }
         self.relocations.lock_irqsave().push((bar, new_gpa));
+        Ok(())
+    }
+
+    fn reset(&self, command: PciCommandState) -> DeviceResult {
+        self.resets.lock_irqsave().push(command);
         Ok(())
     }
 
@@ -742,6 +836,7 @@ fn bound_endpoint_observes_assignment_and_relocation_of_its_bars() {
     let function = Arc::new(BarWatchFunction {
         assignments: RawSpinLock::new(Vec::new()),
         relocations: RawSpinLock::new(Vec::new()),
+        resets: RawSpinLock::new(Vec::new()),
         fail_assignment: false,
         fail_callbacks: AtomicBool::new(false),
         gate_callbacks: AtomicBool::new(false),
@@ -804,6 +899,7 @@ fn failing_bar_assignment_notification_rolls_the_bind_back() {
     let failing = Arc::new(BarWatchFunction {
         assignments: RawSpinLock::new(Vec::new()),
         relocations: RawSpinLock::new(Vec::new()),
+        resets: RawSpinLock::new(Vec::new()),
         fail_assignment: true,
         fail_callbacks: AtomicBool::new(false),
         gate_callbacks: AtomicBool::new(false),
@@ -823,6 +919,7 @@ fn failing_bar_assignment_notification_rolls_the_bind_back() {
     let healthy = Arc::new(BarWatchFunction {
         assignments: RawSpinLock::new(Vec::new()),
         relocations: RawSpinLock::new(Vec::new()),
+        resets: RawSpinLock::new(Vec::new()),
         fail_assignment: false,
         fail_callbacks: AtomicBool::new(false),
         gate_callbacks: AtomicBool::new(false),
@@ -836,7 +933,7 @@ fn failing_bar_assignment_notification_rolls_the_bind_back() {
 }
 
 #[test]
-fn opt_in_command_conflict_is_busy_and_reads_committed_state() {
+fn waiting_opt_in_write_serializes_after_same_bdf_commit() {
     let function_id = DeviceNodeId::new("delayed-command-watch-endpoint").unwrap();
     let (binding, root, bdf, bar_gpa) = bar_watch_binding(&function_id);
     let callback_gate = CallbackGate {
@@ -846,6 +943,7 @@ fn opt_in_command_conflict_is_busy_and_reads_committed_state() {
     let function = Arc::new(BarWatchFunction {
         assignments: RawSpinLock::new(Vec::new()),
         relocations: RawSpinLock::new(Vec::new()),
+        resets: RawSpinLock::new(Vec::new()),
         fail_assignment: false,
         fail_callbacks: AtomicBool::new(false),
         gate_callbacks: AtomicBool::new(false),
@@ -867,9 +965,15 @@ fn opt_in_command_conflict_is_busy_and_reads_committed_state() {
     function.gate_callbacks.store(true, Ordering::Release);
 
     let command_offset = ConfigOffset::new(4).unwrap();
-    let command_binding = Arc::clone(&binding);
+    let frontend = config_frontend(&binding);
+    let command_frontend = Arc::clone(&frontend);
     let pending = thread::spawn(move || {
-        command_binding.write_config(bdf, command_offset, AccessWidth::Word, 0x2)
+        let mut context = TestRoutedContext::new(DeviceId::new(33));
+        command_frontend.write(
+            &ecam_access(bdf, command_offset, AccessWidth::Word),
+            0x2,
+            &mut context,
+        )
     });
     callback_gate.entered.wait();
 
@@ -879,22 +983,258 @@ fn opt_in_command_conflict_is_busy_and_reads_committed_state() {
         0
     );
     assert!(root.resolve_bar(bar_gpa, AccessWidth::Byte).is_none());
-    assert!(matches!(
-        binding.write_config(bdf, command_offset, AccessWidth::Word, 0x2),
-        Err(DeviceError::ResourceBusy { .. })
-    ));
 
+    let (waited_sender, waited_receiver) = mpsc::channel();
+    let second_frontend = Arc::clone(&frontend);
+    let second = thread::spawn(move || {
+        crate::host_lock_provider::NEXT_MUTEX_WAIT.with(|slot| {
+            *slot.borrow_mut() = Some(waited_sender);
+        });
+        let mut context = TestRoutedContext::new(DeviceId::new(33));
+        second_frontend.write(
+            &ecam_access(bdf, command_offset, AccessWidth::Word),
+            0x6,
+            &mut context,
+        )
+    });
+    let observed_wait = waited_receiver.recv_timeout(Duration::from_secs(2)) == Ok(true);
+    let committed_while_waiting = root
+        .read_config(bdf, command_offset, AccessWidth::Word)
+        .unwrap()
+        == 0;
+
+    function.gate_callbacks.store(false, Ordering::Release);
     callback_gate.release.wait();
-    pending.join().unwrap().unwrap();
+    let first_result = pending.join().unwrap();
+    let second_result = second.join().unwrap();
+    assert!(
+        observed_wait,
+        "the second config write must wait for the first BDF writer"
+    );
+    assert!(
+        committed_while_waiting,
+        "the first transaction must remain unpublished while its callback is blocked"
+    );
+    first_result.unwrap();
+    second_result.unwrap();
     assert_eq!(
         root.read_config(bdf, command_offset, AccessWidth::Word)
             .unwrap(),
-        0x2
+        0x6
     );
     assert_eq!(
         root.resolve_bar(bar_gpa, AccessWidth::Byte).unwrap().bdf(),
         bdf
     );
+}
+
+#[test]
+fn write_waits_on_stable_bdf_lock_across_opt_in_publication() {
+    let function_id = DeviceNodeId::new("stable-writer-publication-endpoint").unwrap();
+    let (binding, root, bdf, _) = bar_watch_binding(&function_id);
+    let function = Arc::new(BarWatchFunction {
+        assignments: RawSpinLock::new(Vec::new()),
+        relocations: RawSpinLock::new(Vec::new()),
+        resets: RawSpinLock::new(Vec::new()),
+        fail_assignment: false,
+        fail_callbacks: AtomicBool::new(false),
+        gate_callbacks: AtomicBool::new(false),
+        callback_gate: None,
+        delayed_config_commit: true,
+    });
+    let frontend = config_frontend(&binding);
+    let writer_lock = root.config_write_lock(bdf).unwrap().lock();
+
+    let (waited_sender, waited_receiver) = mpsc::channel();
+    let write_frontend = Arc::clone(&frontend);
+    let write = thread::spawn(move || {
+        crate::host_lock_provider::NEXT_MUTEX_WAIT.with(|slot| {
+            *slot.borrow_mut() = Some(waited_sender);
+        });
+        let mut context = TestRoutedContext::new(DeviceId::new(36));
+        write_frontend.write(
+            &ecam_access(bdf, ConfigOffset::new(4).unwrap(), AccessWidth::Word),
+            0x2,
+            &mut context,
+        )
+    });
+    let observed_wait = waited_receiver.recv_timeout(Duration::from_secs(2)) == Ok(true);
+
+    let mut grants = Vec::new();
+    let lease = binding
+        .bind_registered(&function_id, DeviceId::new(36), function, &mut grants)
+        .unwrap();
+    drop(writer_lock);
+    let write_result = write.join().unwrap();
+    assert!(
+        observed_wait,
+        "an unbound write must wait on the stable BDF lock before preparation"
+    );
+    write_result.unwrap();
+    assert_eq!(
+        root.read_config(bdf, ConfigOffset::new(4).unwrap(), AccessWidth::Word)
+            .unwrap(),
+        0x2
+    );
+    drop(lease);
+}
+
+#[test]
+fn reset_waits_for_successful_delayed_config_callback_to_commit() {
+    let function_id = DeviceNodeId::new("reset-during-commit-endpoint").unwrap();
+    let (binding, root, bdf, _) = bar_watch_binding(&function_id);
+    let function = Arc::new(BarWatchFunction {
+        assignments: RawSpinLock::new(Vec::new()),
+        relocations: RawSpinLock::new(Vec::new()),
+        resets: RawSpinLock::new(Vec::new()),
+        fail_assignment: false,
+        fail_callbacks: AtomicBool::new(false),
+        gate_callbacks: AtomicBool::new(false),
+        callback_gate: None,
+        delayed_config_commit: true,
+    });
+    let mut grants = Vec::new();
+    let _lease = binding
+        .bind_registered(
+            &function_id,
+            DeviceId::new(34),
+            function.clone(),
+            &mut grants,
+        )
+        .unwrap();
+
+    let admission = binding
+        .router
+        .state
+        .lock()
+        .endpoints
+        .get(&DeviceId::new(34))
+        .unwrap()
+        .token
+        .admission
+        .clone();
+    let (drain_sender, drain_receiver) = mpsc::channel();
+    let drain_release = Arc::new(TestReleaseGate::new());
+    let hook_drain_release = Arc::clone(&drain_release);
+    admission.set_drain_observed_hook(Arc::new(move || {
+        let _ = drain_sender.send(());
+        hook_drain_release.wait();
+    }));
+
+    let commit_entered = Arc::new(Barrier::new(2));
+    let commit_release = Arc::new(Barrier::new(2));
+    binding.set_config_commit_hook({
+        let commit_entered = Arc::clone(&commit_entered);
+        let commit_release = Arc::clone(&commit_release);
+        Arc::new(move || {
+            commit_entered.wait();
+            commit_release.wait();
+        })
+    });
+
+    let frontend = config_frontend(&binding);
+    let write_frontend = Arc::clone(&frontend);
+    let write = thread::spawn(move || {
+        let mut context = TestRoutedContext::new(DeviceId::new(34));
+        write_frontend.write(
+            &ecam_access(bdf, ConfigOffset::new(4).unwrap(), AccessWidth::Word),
+            0x2,
+            &mut context,
+        )
+    });
+    commit_entered.wait();
+
+    let reset_binding = Arc::clone(&binding);
+    let reset = thread::spawn(move || reset_binding.reset_lifecycle());
+    let observed_drain = drain_receiver.recv_timeout(Duration::from_secs(2)).is_ok();
+
+    commit_release.wait();
+    let write_result = write.join().unwrap();
+    drain_release.release();
+    let reset_result = reset.join().unwrap();
+    assert!(
+        observed_drain,
+        "reset must wait while the successful callback still owns its route lease"
+    );
+    write_result.expect("the delayed config transition must commit before reset drains it");
+    reset_result.unwrap();
+    let resets = function.resets.lock_irqsave();
+    assert_eq!(resets.len(), 1);
+    assert!(!resets[0].memory_space_enable());
+    assert!(!resets[0].bus_master_enable());
+    drop(resets);
+    assert_eq!(
+        root.read_config(bdf, ConfigOffset::new(4).unwrap(), AccessWidth::Word)
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn unbind_waits_for_successful_delayed_config_callback_to_commit() {
+    let function_id = DeviceNodeId::new("unbind-during-commit-endpoint").unwrap();
+    let (binding, root, bdf, _) = bar_watch_binding(&function_id);
+    let function = Arc::new(BarWatchFunction {
+        assignments: RawSpinLock::new(Vec::new()),
+        relocations: RawSpinLock::new(Vec::new()),
+        resets: RawSpinLock::new(Vec::new()),
+        fail_assignment: false,
+        fail_callbacks: AtomicBool::new(false),
+        gate_callbacks: AtomicBool::new(false),
+        callback_gate: None,
+        delayed_config_commit: true,
+    });
+    let mut grants = Vec::new();
+    let lease = binding
+        .bind_registered(&function_id, DeviceId::new(35), function, &mut grants)
+        .unwrap();
+
+    let commit_entered = Arc::new(Barrier::new(2));
+    let commit_release = Arc::new(Barrier::new(2));
+    binding.set_config_commit_hook({
+        let commit_entered = Arc::clone(&commit_entered);
+        let commit_release = Arc::clone(&commit_release);
+        Arc::new(move || {
+            commit_entered.wait();
+            commit_release.wait();
+        })
+    });
+
+    let frontend = config_frontend(&binding);
+    let write_frontend = Arc::clone(&frontend);
+    let write = thread::spawn(move || {
+        let mut context = TestRoutedContext::new(DeviceId::new(35));
+        write_frontend.write(
+            &ecam_access(bdf, ConfigOffset::new(4).unwrap(), AccessWidth::Word),
+            0x2,
+            &mut context,
+        )
+    });
+    commit_entered.wait();
+
+    let (waited_sender, waited_receiver) = mpsc::channel();
+    let unbind = thread::spawn(move || {
+        crate::host_lock_provider::NEXT_MUTEX_WAIT.with(|slot| {
+            *slot.borrow_mut() = Some(waited_sender);
+        });
+        drop(lease);
+    });
+    let observed_wait = waited_receiver.recv_timeout(Duration::from_secs(2)) == Ok(true);
+
+    commit_release.wait();
+    let write_result = write.join().unwrap();
+    unbind.join().unwrap();
+    assert!(
+        observed_wait,
+        "unbind must wait while the successful callback still owns its delayed transaction"
+    );
+    write_result.expect("unbind must not expire a config transaction whose callback succeeded");
+    assert_eq!(
+        root.read_config(bdf, ConfigOffset::new(4).unwrap(), AccessWidth::Word)
+            .unwrap(),
+        0x2
+    );
+    assert!(binding.router.state.lock().endpoints.is_empty());
 }
 
 #[test]
@@ -908,6 +1248,7 @@ fn failed_endpoint_callbacks_keep_committed_state_and_same_value_retry_commits()
     let function = Arc::new(BarWatchFunction {
         assignments: RawSpinLock::new(Vec::new()),
         relocations: RawSpinLock::new(Vec::new()),
+        resets: RawSpinLock::new(Vec::new()),
         fail_assignment: false,
         fail_callbacks: AtomicBool::new(false),
         gate_callbacks: AtomicBool::new(false),
@@ -1023,6 +1364,7 @@ fn pending_bar_relocation_protects_committed_and_reserved_windows() {
     let alpha = Arc::new(BarWatchFunction {
         assignments: RawSpinLock::new(Vec::new()),
         relocations: RawSpinLock::new(Vec::new()),
+        resets: RawSpinLock::new(Vec::new()),
         fail_assignment: false,
         fail_callbacks: AtomicBool::new(false),
         gate_callbacks: AtomicBool::new(false),
@@ -1035,11 +1377,12 @@ fn pending_bar_relocation_protects_committed_and_reserved_windows() {
     let beta = Arc::new(BarWatchFunction {
         assignments: RawSpinLock::new(Vec::new()),
         relocations: RawSpinLock::new(Vec::new()),
+        resets: RawSpinLock::new(Vec::new()),
         fail_assignment: false,
         fail_callbacks: AtomicBool::new(false),
         gate_callbacks: AtomicBool::new(false),
         callback_gate: None,
-        delayed_config_commit: false,
+        delayed_config_commit: true,
     });
     let mut grants = Vec::new();
     let _alpha_lease = binding

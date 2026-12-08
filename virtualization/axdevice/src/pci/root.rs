@@ -13,7 +13,7 @@ use alloc::{
 };
 use core::{fmt, ops::Range};
 
-use ax_sync::RawSpinLock;
+use ax_sync::{Mutex, MutexGuard, RawSpinLock};
 use axdevice_base::DeviceId;
 
 #[cfg(target_arch = "x86_64")]
@@ -147,6 +147,15 @@ impl Drop for PciConfigWriteTransaction<'_> {
 /// Shared root state for one frozen PCI topology.
 pub struct PciRootState {
     topology: Arc<ResolvedPciTopology>,
+    /// Per-function writer serialization for runtime config preparation.
+    ///
+    /// These locks are task-sleepable. A config MMIO path already acquires
+    /// task-sleepable admission locks, so taking one here adds no new execution
+    /// context requirement. Runtime writers acquire it before preparing a
+    /// transition and hold it through commit only when preparation produced a
+    /// delayed transaction. The writer lock is always acquired before the
+    /// root's IRQ-saving state lock.
+    config_write_locks: BTreeMap<PciBdf, Mutex<()>>,
     state: RawSpinLock<RootState>,
 }
 
@@ -215,7 +224,13 @@ impl PciRootState {
                 )
             })
             .collect();
+        let config_write_locks = topology
+            .function_plans()
+            .iter()
+            .map(|function| (function.bdf(), Mutex::new(())))
+            .collect();
         Self {
+            config_write_locks,
             state: RawSpinLock::new(RootState {
                 functions,
                 bindings: BTreeMap::new(),
@@ -402,6 +417,11 @@ impl PciRootState {
             let Some(function_index) = state.function_index(bdf) else {
                 return Ok(PciConfigWriteOutcome::Complete);
             };
+            if state.pending_config_transitions.contains_key(&bdf) {
+                return Err(PciError::ConfigTransitionInProgress {
+                    function: bdf.to_string(),
+                });
+            }
             let access_end = offset + size;
             let command_end = CONFIG_COMMAND_OFFSET + CONFIG_COMMAND_SIZE;
             let command_access = offset < command_end && access_end > CONFIG_COMMAND_OFFSET;
@@ -452,11 +472,6 @@ impl PciRootState {
                     let delayed_commit = bound_token
                         .as_ref()
                         .is_some_and(EndpointRouteToken::requires_delayed_config_commit);
-                    if delayed_commit && state.pending_config_transitions.contains_key(&bdf) {
-                        return Err(PciError::ConfigTransitionInProgress {
-                            function: bdf.to_string(),
-                        });
-                    }
                     match action {
                         BarWriteAction::Probe { bar } => {
                             state.functions[function_index].apply_probe(bar)
@@ -541,14 +556,6 @@ impl PciRootState {
                 let delayed_commit = bound_token
                     .as_ref()
                     .is_some_and(EndpointRouteToken::requires_delayed_config_commit);
-                if delayed_commit
-                    && command_access
-                    && state.pending_config_transitions.contains_key(&bdf)
-                {
-                    return Err(PciError::ConfigTransitionInProgress {
-                        function: bdf.to_string(),
-                    });
-                }
                 if delayed_commit {
                     if let Some(transaction) = state.functions[function_index]
                         .prepare_command_write(offset, size, value)?
@@ -740,37 +747,81 @@ impl PciRootState {
         }
     }
 
+    /// Returns the stable per-BDF lock used before deciding whether a write
+    /// needs delayed publication.
+    pub(crate) fn config_write_lock(&self, bdf: PciBdf) -> Option<&Mutex<()>> {
+        self.config_write_locks.get(&bdf)
+    }
+
+    /// Reports whether the current task is inside a delayed config write on
+    /// this root.
+    pub(crate) fn config_write_owned_by_current(&self) -> bool {
+        self.config_write_locks
+            .values()
+            .any(|lock| lock.is_owned_by_current())
+    }
+
+    /// Waits for every config writer associated with one binding.
+    ///
+    /// Returns `None` when the caller is already inside a config callback.
+    /// That reentrant unbind path must fail closed without waiting on its own
+    /// writer lock. Locks are acquired in BDF order and are never nested with
+    /// another binding's writer.
+    pub(crate) fn lock_config_writes_for_binding(
+        &self,
+        route: &EndpointRouteToken,
+    ) -> Option<Vec<MutexGuard<'_, ()>>> {
+        let bdfs = {
+            let state = self.state.lock_irqsave();
+            state
+                .bindings
+                .iter()
+                .filter(|(_, token)| {
+                    token.device_id() == route.device_id()
+                        && token.binding_generation() == route.binding_generation()
+                })
+                .map(|(bdf, _)| *bdf)
+                .collect::<Vec<_>>()
+        };
+        if self.config_write_owned_by_current() {
+            return None;
+        }
+        let mut guards = Vec::with_capacity(bdfs.len());
+        for bdf in bdfs {
+            if let Some(lock) = self.config_write_locks.get(&bdf) {
+                guards.push(lock.lock());
+            }
+        }
+        Some(guards)
+    }
+
     /// Revokes the root route for one stable endpoint binding identity.
     ///
     /// The admission epoch is intentionally not part of this match: a full
     /// lifecycle reset replaces the epoch while preserving the binding
     /// generation.  Matching the generation as well as the device prevents a
     /// stale lease from removing a later binding for the same device.
+    ///
+    /// Pending config transitions are owned by their transaction guard while
+    /// the corresponding routed callback lease is alive. Removing the root
+    /// route blocks new accesses, but must not expire that in-flight
+    /// transition; commit or cancellation removes the reservation later.
     pub(crate) fn unbind_route_for_binding(&self, route: &EndpointRouteToken) {
         let device = route.device_id();
         let binding_generation = route.binding_generation();
         let mut state = self.state.lock_irqsave();
-        let affected = state
-            .bindings
-            .iter()
-            .filter(|(_, token)| {
-                token.device_id() == device && token.binding_generation() == binding_generation
-            })
-            .map(|(bdf, _)| *bdf)
-            .collect::<Vec<_>>();
         state.bindings.retain(|_, token| {
             token.device_id() != device || token.binding_generation() != binding_generation
         });
-        for bdf in affected {
-            state.pending_config_transitions.remove(&bdf);
-        }
     }
 
     /// Revokes every root route before router teardown starts.
+    ///
+    /// Config transactions are cleared only by their owned guard after the
+    /// lifecycle owner has drained routed admissions.
     pub(crate) fn unbind_all_routes(&self) {
         let mut state = self.state.lock_irqsave();
         state.bindings.clear();
-        state.pending_config_transitions.clear();
     }
 
     pub(crate) fn endpoint_bus_master_enabled(&self, device: DeviceId) -> bool {

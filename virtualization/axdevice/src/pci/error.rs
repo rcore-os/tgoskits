@@ -97,7 +97,7 @@ pub enum PciError {
         /// Function whose conflicting config access was rejected.
         function: String,
     },
-    /// A config transition was invalidated by lifecycle reset or unbind.
+    /// A config transition no longer matches its root-owned reservation.
     #[error("PCI function {function} configuration transition was invalidated")]
     ConfigTransitionExpired {
         /// Function whose transition could no longer be committed.
