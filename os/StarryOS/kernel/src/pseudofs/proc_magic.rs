@@ -15,7 +15,10 @@ use linux_raw_sys::general::{O_ACCMODE, O_PATH, O_RDONLY, O_RDWR, O_WRONLY};
 
 use super::{
     SimpleFs,
-    proc::{ProcInodeKind, ProcInodes, ProcNode, ThreadDirectoryKind, require_proc_task},
+    proc::{
+        ProcInodeKind, ProcInodes, ProcNode, ThreadDirectoryKind, ThreadEntry, require_proc_task,
+    },
+    static_dir::mode,
 };
 use crate::{
     file::{
@@ -33,7 +36,19 @@ pub(super) enum MagicKind {
     Namespace(NamespaceEntry),
 }
 
-#[derive(Clone, Copy, strum::EnumIter, strum::EnumString, strum::IntoStaticStr)]
+/// Namespace kinds under `ns/`. The enum doubles as the structured identity
+/// component of [`ProcInodeKind::NsEntry`], so it carries a total order.
+#[derive(
+    Clone,
+    Copy,
+    Eq,
+    Ord,
+    PartialEq,
+    PartialOrd,
+    strum::EnumIter,
+    strum::EnumString,
+    strum::IntoStaticStr,
+)]
 #[strum(serialize_all = "snake_case")]
 pub(super) enum NamespaceEntry {
     Uts,
@@ -51,16 +66,37 @@ struct ProcMagicLink {
     kind: MagicKind,
 }
 
+/// Creates a magic link carrying the registry-backed identity of its backing
+/// entity. Target resolution and readlink semantics are unchanged.
 pub(super) fn magic_entry(
     fs: Arc<SimpleFs>,
+    inodes: Arc<ProcInodes>,
+    view_kind: ThreadDirectoryKind,
     weak: WeakUserTaskRef,
     kind: MagicKind,
     reference: Reference,
 ) -> VfsResult<DirEntry> {
     let task = require_proc_task(&weak)?;
-    let cred = task.as_thread().cred();
-    let node = ProcNode::new(fs, NodeType::Symlink, 0o777, None);
-    make_magic_entry(node, weak, kind, reference, (cred.euid, cred.egid))
+    let thread = task.as_thread();
+    let cred = thread.cred();
+    let identity_kind = match kind {
+        MagicKind::Namespace(entry) => ProcInodeKind::NsEntry(view_kind, entry),
+        MagicKind::Root => ProcInodeKind::ThreadChild(view_kind, ThreadEntry::Root),
+        MagicKind::Cwd => ProcInodeKind::ThreadChild(view_kind, ThreadEntry::Cwd),
+        MagicKind::Exe => ProcInodeKind::ThreadChild(view_kind, ThreadEntry::Exe),
+        // fd links resolve through magic_fd_entry with an installation token.
+        MagicKind::Fd { .. } => return Err(VfsError::InvalidInput),
+    };
+    let identity = inodes.node(
+        &fs,
+        &thread.pid_identity(),
+        identity_kind,
+        NodeType::Symlink,
+        0o777,
+        None,
+    )?;
+    let node = ProcNode::from_identity(identity);
+    make_magic_entry(node, weak, kind, reference, (cred.euid, cred.egid), 0o777)
 }
 
 pub(super) fn magic_fd_entry(
@@ -88,12 +124,15 @@ pub(super) fn magic_fd_entry(
             _ => 0,
         }
     };
-    let inode = inodes.inode(
+    let identity = inodes.node(
+        &fs,
         &thread.pid_identity(),
-        ProcInodeKind::Fd(kind, fd),
+        ProcInodeKind::FdSlot(kind, fd),
+        NodeType::Symlink,
+        bits,
         Some(&slot),
     )?;
-    let node = ProcNode::new(fs, NodeType::Symlink, bits, Some(inode));
+    let node = ProcNode::from_identity(identity);
     make_magic_entry(
         node,
         weak,
@@ -103,6 +142,7 @@ pub(super) fn magic_fd_entry(
         },
         reference,
         (cred.euid, cred.egid),
+        bits,
     )
 }
 
@@ -112,8 +152,12 @@ fn make_magic_entry(
     kind: MagicKind,
     reference: Reference,
     owner: (u32, u32),
+    bits: u16,
 ) -> VfsResult<DirEntry> {
     node.update_metadata(MetadataUpdate {
+        // The shared identity is revalidated per lookup; a descriptor's mode
+        // mirrors its current open flags.
+        mode: Some(mode(bits)),
         owner: Some(owner),
         ..Default::default()
     })?;

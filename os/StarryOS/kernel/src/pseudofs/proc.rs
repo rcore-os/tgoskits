@@ -22,8 +22,9 @@ use ax_std::os::arceos::task::{
 };
 use axfs_ng_vfs::{
     DeviceId, DirEntry, DirEntrySink, DirNodeOps, DirectoryCursor, DirectoryReadState, Filesystem,
-    FilesystemOps, Metadata, MetadataUpdate, NodeOps, NodePermission, NodeType, Reference,
-    VfsError, VfsResult, WeakDirEntry, path::ValidatedName,
+    FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType,
+    Reference, RegularFileOps, VfsError, VfsResult, WeakDirEntry,
+    path::{DOT, DOTDOT, ValidatedName},
 };
 use inherit_methods_macro::inherit_methods;
 use kernel_elf_parser::{AuxEntry, AuxType};
@@ -32,17 +33,16 @@ use zerocopy::IntoBytes;
 use super::{
     proc_magic::{MagicKind, NamespaceEntry, magic_entry, magic_fd_entry},
     static_dir::{
-        FIRST_CHILD, StaticDir, StaticEntry, child_reference, make_entry, mode, read_entries,
-        set_mode,
+        FIRST_CHILD, StaticDir, StaticEntry, child_reference, make_entry, mode, set_mode,
     },
 };
 use crate::{
     file::{FD_TABLE, MountTableFormat, MountTableSource, PidFd},
     mm::{MappingFileInfo, ProcessMemStats},
     pseudofs::{
-        DirMaker, DirSchema, DirectRwFsFileOps, RwFile, SeqObject, SimpleDir, SimpleDirOps,
-        SimpleFile, SimpleFileOperation, SimpleFileOps, SimpleFs, SimpleFsNode, SimpleSymlink,
-        SpecialFsFile,
+        DirMaker, DirSchema, DirectRwFsFileOps, NodeOpsMux, RwFile, SeqObject, SimpleDir,
+        SimpleDirOps, SimpleFile, SimpleFileOperation, SimpleFileOps, SimpleFs, SimpleFsNode,
+        SimpleSymlink, SpecialFsFile,
     },
     sync::Mutex,
     task::{
@@ -825,18 +825,42 @@ fn usb_endpoint_type_label(ty: u8) -> &'static str {
 const FIRST_DYNAMIC_INODE: u64 = 1 << 62;
 const INODE_PRUNE_INTERVAL: u64 = 64;
 
+/// Upper bound on the identities copied by one enumeration batch. Keeps the
+/// work of a single `getdents64` continuation bounded by the sink capacity
+/// plus one batch, independent of the directory's live size.
+const PROC_DIR_BATCH: usize = 64;
+
+/// Structured identity of one live dynamic proc node. The mount instance is
+/// implied by the per-superblock registry that owns this map; a path string
+/// never takes part in the key. A TGID view and its own `task/<tgid>` view do
+/// not share an inode (the Linux contract), so both stay distinct kinds.
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) enum ProcInodeKind {
+    /// `/proc/<tgid>`: the TGID view directory of a thread group.
     Process,
+    /// `/proc/<tgid>/task/<tid>`: the TID view directory of one thread.
     Thread,
+    /// `/proc/<tgid>/task`: the group's thread-index directory.
     TaskDirectory,
-    Fd(ThreadDirectoryKind, usize),
+    /// One named entry inside a TGID- or TID-view directory (`status`, `fd`,
+    /// `ns`, magic links, ...).
+    ThreadChild(ThreadDirectoryKind, ThreadEntry),
+    /// `fd/<fd>`, bound to one installation of that descriptor.
+    FdSlot(ThreadDirectoryKind, usize),
+    /// `fdinfo/<fd>`, bound to one installation of that descriptor.
+    FdInfoSlot(ThreadDirectoryKind, usize),
+    /// `ns/<kind>` inside a TGID- or TID-view directory.
+    NsEntry(ThreadDirectoryKind, NamespaceEntry),
 }
 
 struct LiveProcInode {
     pid: Weak<PidIdentity>,
     slot: Option<Weak<()>>,
     inode: u64,
+    /// Shared metadata/inode object for this logical node. Dentries are
+    /// rebuilt on every lookup, but every lookup of one live node reports the
+    /// same inode number, type and ownership metadata through this object.
+    node: Arc<SimpleFsNode>,
 }
 
 pub(super) struct ProcInodes {
@@ -866,12 +890,26 @@ impl ProcInodes {
         }
     }
 
-    pub(super) fn inode(
+    /// Returns the stable inode number and the shared metadata node of one
+    /// live dynamic entity, creating the registry entry on first sight. The
+    /// caller revalidates owner and mode on the returned node per lookup,
+    /// matching the Linux procfs revalidation contract.
+    ///
+    /// The registry holds only weak task and fd-slot identities, so it never
+    /// extends a task's or descriptor's lifetime. `PidIdentityId` is
+    /// monotonic, but weak addresses are recyclable; a key hit is therefore
+    /// accepted only when the stored weak handles still upgrade to the
+    /// caller's exact incarnations, and any stale entry is replaced with a
+    /// fresh inode for the new incarnation.
+    pub(super) fn node(
         &self,
+        fs: &Arc<SimpleFs>,
         pid: &Arc<PidIdentity>,
         kind: ProcInodeKind,
+        node_type: NodeType,
+        bits: u16,
         slot: Option<&Arc<()>>,
-    ) -> VfsResult<u64> {
+    ) -> VfsResult<(u64, Arc<SimpleFsNode>)> {
         // Keep old and new installations distinct, even if a lookup that
         // sampled the old slot completes after a lookup of the replacement.
         let key = ProcInodeKey {
@@ -881,7 +919,20 @@ impl ProcInodes {
         };
         let mut state = self.state.lock();
         if let Some(entry) = state.live.get(&key) {
-            return Ok(entry.inode);
+            let same_pid = entry
+                .pid
+                .upgrade()
+                .is_some_and(|live| Arc::ptr_eq(&live, pid));
+            let same_slot = match (&entry.slot, slot) {
+                (Some(weak), Some(current)) => weak
+                    .upgrade()
+                    .is_some_and(|live| Arc::ptr_eq(&live, current)),
+                (None, None) => true,
+                _ => false,
+            };
+            if same_pid && same_slot {
+                return Ok((entry.inode, entry.node.clone()));
+            }
         }
         let inode = state.next;
         state.next = inode.checked_add(1).ok_or(VfsError::ValueOverflow)?;
@@ -896,35 +947,41 @@ impl ProcInodes {
                         .is_none_or(|slot| slot.strong_count() != 0)
             });
         }
+        let node = Arc::new(SimpleFsNode::new(fs.clone(), node_type, mode(bits)));
         state.live.insert(
             key,
             LiveProcInode {
                 pid: Arc::downgrade(pid),
                 slot: slot.map(Arc::downgrade),
                 inode,
+                node: node.clone(),
             },
         );
-        Ok(inode)
+        Ok((inode, node))
     }
 }
 
-// The wrappers share an inode number, not a dentry or the metadata from an
-// earlier lookup. Enumeration and stat both use this inode number.
+// The wrappers share an inode number and metadata, not a dentry. Enumeration
+// and stat both resolve this identity.
 pub(super) struct ProcNode {
-    node: SimpleFsNode,
+    node: Arc<SimpleFsNode>,
     inode: Option<u64>,
 }
 
 impl ProcNode {
-    pub(super) fn new(
-        fs: Arc<SimpleFs>,
-        node_type: NodeType,
-        bits: u16,
-        inode: Option<u64>,
-    ) -> Self {
+    /// A mount-static node that owns its metadata, such as the procfs root.
+    pub(super) fn new_owned(fs: Arc<SimpleFs>, node_type: NodeType, bits: u16) -> Self {
         Self {
-            node: SimpleFsNode::new(fs, node_type, mode(bits)),
-            inode,
+            node: Arc::new(SimpleFsNode::new(fs, node_type, mode(bits))),
+            inode: None,
+        }
+    }
+
+    /// A dynamic node sharing the registry's metadata object across lookups.
+    pub(super) fn from_identity(identity: (u64, Arc<SimpleFsNode>)) -> Self {
+        Self {
+            node: identity.1,
+            inode: Some(identity.0),
         }
     }
 }
@@ -950,6 +1007,70 @@ impl NodeOps for ProcNode {
     }
 }
 
+/// Regular-file identity for dynamic proc nodes. Content operations are
+/// constructed fresh per lookup (so seq-file state is never shared between
+/// opens), while the inode number and ownership metadata come from the
+/// registry's shared node and stay stable across lookups.
+struct ProcFileNode<F: ?Sized> {
+    inode: u64,
+    meta: Arc<SimpleFsNode>,
+    inner: Arc<F>,
+}
+
+impl<F: RegularFileOps + ?Sized> NodeOps for ProcFileNode<F> {
+    fn inode(&self) -> u64 {
+        self.inode
+    }
+
+    fn metadata(&self) -> VfsResult<Metadata> {
+        let mut metadata = self.meta.metadata()?;
+        metadata.inode = self.inode;
+        Ok(metadata)
+    }
+
+    fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
+        self.meta.update_metadata(update)
+    }
+
+    fn filesystem(&self) -> &dyn FilesystemOps {
+        self.meta.filesystem()
+    }
+
+    fn sync(&self, data_only: bool) -> VfsResult<()> {
+        self.meta.sync(data_only)
+    }
+
+    fn len(&self) -> VfsResult<u64> {
+        self.inner.len()
+    }
+
+    fn flags(&self) -> NodeFlags {
+        self.inner.flags()
+    }
+
+    fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
+impl<F: RegularFileOps + ?Sized> RegularFileOps for ProcFileNode<F> {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+        self.inner.read_at(buf, offset)
+    }
+
+    fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
+        self.inner.write_at(buf, offset)
+    }
+
+    fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
+        self.inner.append(buf)
+    }
+
+    fn set_len(&self, len: u64) -> VfsResult<()> {
+        self.inner.set_len(len)
+    }
+}
+
 pub fn new_procfs(observer: PidNamespaceRef) -> Filesystem {
     SimpleFs::new_with(
         ax_fs_ng::filesystem_domain(),
@@ -960,7 +1081,15 @@ pub fn new_procfs(observer: PidNamespaceRef) -> Filesystem {
 }
 
 trait ProcDirOps: Send + Sync + 'static {
-    fn children(&self) -> Vec<(u64, Cow<'_, str>)>;
+    /// Copies at most `limit` child identities whose cookies are strictly
+    /// greater than `after`, in ascending cookie order. Foreign locks are
+    /// held only to copy identifiers; names and allocations are built
+    /// outside them.
+    fn children_after(&self, after: u64, limit: usize) -> VfsResult<Vec<(u64, Cow<'_, str>)>>;
+
+    /// The cookie just past the last visible entry, anchoring `SEEK_END`.
+    fn end_cookie(&self) -> u64;
+
     fn lookup_child(&self, name: &str, reference: Reference) -> VfsResult<DirEntry>;
 
     fn is_cacheable(&self) -> bool {
@@ -979,15 +1108,24 @@ struct ProcDirectory<C> {
 }
 
 impl<C: ProcDirOps> ProcDirectory<C> {
+    /// A mount-static directory that owns its node, such as the procfs root.
     fn maker(fs: Arc<SimpleFs>, bits: u16, ops: C) -> DirMaker {
-        Self::maker_with_inode(fs, bits, ops, None)
-    }
-
-    fn maker_with_inode(fs: Arc<SimpleFs>, bits: u16, ops: C, inode: Option<u64>) -> DirMaker {
         let ops = Arc::new(ops);
         Arc::new(move |this| {
             Arc::new(Self {
-                node: ProcNode::new(fs.clone(), NodeType::Directory, bits, inode),
+                node: ProcNode::new_owned(fs.clone(), NodeType::Directory, bits),
+                this,
+                ops: ops.clone(),
+            })
+        })
+    }
+
+    /// A dynamic directory sharing the registry's identity across lookups.
+    fn maker_with_identity(ops: C, identity: (u64, Arc<SimpleFsNode>)) -> DirMaker {
+        let ops = Arc::new(ops);
+        Arc::new(move |this| {
+            Arc::new(Self {
+                node: ProcNode::from_identity(identity.clone()),
                 this,
                 ops: ops.clone(),
             })
@@ -1024,7 +1162,7 @@ impl<C: ProcDirOps> DirNodeOps for ProcDirectory<C> {
     }
 
     fn read_dir(&self, cursor: DirectoryCursor, sink: &mut dyn DirEntrySink) -> VfsResult<usize> {
-        read_entries(&self.this, self.ops.children().into_iter(), cursor, sink)
+        read_dir_batched(&self.this, &*self.ops, cursor, sink)
     }
 
     fn open_directory_read_state(&self) -> VfsResult<Box<dyn DirectoryReadState>> {
@@ -1043,24 +1181,137 @@ impl<C: ProcDirOps> DirNodeOps for ProcDirectory<C> {
     }
 
     fn directory_end_cursor(&self) -> VfsResult<DirectoryCursor> {
-        Ok(DirectoryCursor::new(
-            self.ops
-                .children()
-                .last()
-                .map_or(FIRST_CHILD, |(cookie, _)| cookie + 1),
-        ))
+        Ok(DirectoryCursor::new(self.ops.end_cookie()))
     }
 }
 
-fn numeric_children(
-    numbers: impl Iterator<Item = u32>,
-    base: u64,
-) -> Vec<(u64, Cow<'static, str>)> {
-    let mut names: Vec<_> = numbers
-        .map(|number| (base + u64::from(number), Cow::Owned(number.to_string())))
-        .collect();
-    names.sort_unstable_by_key(|(cookie, _)| *cookie);
+/// Reads a dynamic directory in bounded batches. Dots keep their reserved
+/// cookies; children resume from the last delivered cookie, so seek and
+/// paging semantics are unchanged. Work per continuation is bounded by the
+/// sink capacity plus one [`PROC_DIR_BATCH`] slice.
+fn read_dir_batched<C: ProcDirOps>(
+    this: &WeakDirEntry,
+    ops: &C,
+    cursor: DirectoryCursor,
+    sink: &mut dyn DirEntrySink,
+) -> VfsResult<usize> {
+    let this = this.upgrade().ok_or(VfsError::NotFound)?;
+    let directory = this.as_dir()?;
+    let mut count = 0;
+    let mut previous = cursor.offset();
+    for (cookie, name) in [(0u64, DOT), (1u64, DOTDOT)] {
+        if cookie < previous {
+            continue;
+        }
+        let child = if name == DOT {
+            this.clone()
+        } else {
+            this.parent().unwrap_or_else(|| this.clone())
+        };
+        if !sink.accept(
+            name.as_bytes(),
+            child.inode(),
+            child.node_type(),
+            DirectoryCursor::new(cookie + 1),
+        ) {
+            return Ok(count);
+        }
+        count += 1;
+        previous = cookie + 1;
+    }
+    loop {
+        let batch = ops.children_after(previous.saturating_sub(1), PROC_DIR_BATCH)?;
+        if batch.is_empty() {
+            return Ok(count);
+        }
+        for (cookie, name) in &batch {
+            if *cookie < previous {
+                continue;
+            }
+            // Entries that vanished since the batch was copied are consumed
+            // like Linux readdir does; only accepted entries advance the
+            // caller-visible cursor.
+            previous = *cookie + 1;
+            let child = match directory.lookup(name.as_ref()) {
+                Ok(entry) => entry,
+                Err(VfsError::NotFound) => continue,
+                Err(error) => return Err(error),
+            };
+            if !sink.accept(
+                name.as_bytes(),
+                child.inode(),
+                child.node_type(),
+                DirectoryCursor::new(*cookie + 1),
+            ) {
+                return Ok(count);
+            }
+            count += 1;
+        }
+        if batch.len() < PROC_DIR_BATCH {
+            return Ok(count);
+        }
+    }
+}
+
+/// Slices a fixed, ordered name list into one bounded batch of cookies
+/// strictly after `after`. Static tables are traversed in place; no full
+/// list is materialized.
+fn static_name_batch<'a>(
+    names: impl Iterator<Item = &'a str>,
+    after: u64,
+    limit: usize,
+) -> Vec<(u64, Cow<'a, str>)> {
+    let start = after.saturating_sub(FIRST_CHILD - 1) as usize;
     names
+        .skip(start)
+        .take(limit)
+        .enumerate()
+        .map(|(offset, name)| (FIRST_CHILD + (start + offset) as u64, Cow::Borrowed(name)))
+        .collect()
+}
+
+/// Builds one bounded batch from ascending namespace-visible numbers. Names
+/// are rendered only for the delivered batch, not for the whole directory.
+fn numeric_name_batch(numbers: &[u32], after: u64, limit: usize) -> Vec<(u64, Cow<'static, str>)> {
+    let after_number = after.checked_sub(FIRST_CHILD);
+    let start = numbers.partition_point(|&number| {
+        after_number.is_some_and(|boundary| u64::from(number) <= boundary)
+    });
+    numbers[start..]
+        .iter()
+        .take(limit)
+        .map(|&number| {
+            (
+                FIRST_CHILD + u64::from(number),
+                Cow::Owned(number.to_string()),
+            )
+        })
+        .collect()
+}
+
+/// Attaches the registry-backed identity to freshly built file content.
+fn dynamic_file_entry<F: RegularFileOps + ?Sized>(
+    inodes: &ProcInodes,
+    fs: &Arc<SimpleFs>,
+    pid: &Arc<PidIdentity>,
+    view_kind: ThreadDirectoryKind,
+    entry: ThreadEntry,
+    bits: u16,
+    inner: Arc<F>,
+) -> VfsResult<NodeOpsMux> {
+    let (ino, meta_node) = inodes.node(
+        fs,
+        pid,
+        ProcInodeKind::ThreadChild(view_kind, entry),
+        NodeType::RegularFile,
+        bits,
+        None,
+    )?;
+    Ok(NodeOpsMux::File(Arc::new(ProcFileNode {
+        inode: ino,
+        meta: meta_node,
+        inner,
+    })))
 }
 
 fn parse_number(name: &str) -> VfsResult<u32> {
@@ -1078,21 +1329,42 @@ struct ProcessTaskDir {
     view: PidView,
 }
 
-impl ProcDirOps for ProcessTaskDir {
-    fn children(&self) -> Vec<(u64, Cow<'_, str>)> {
-        let Some(process) = self.process.upgrade() else {
-            return Vec::new();
-        };
-        numeric_children(
-            process.threads().into_iter().filter_map(|tid| {
+impl ProcessTaskDir {
+    /// The group's threads as ascending namespace-visible numbers.
+    fn visible_thread_numbers(&self, process: &Arc<Process>) -> Vec<u32> {
+        process
+            .threads()
+            .into_iter()
+            .filter_map(|tid| {
                 let identity = ROOT_PID_NS.lookup(tid.into())?;
                 let task = identity.live_task()?;
-                Arc::ptr_eq(&task.as_thread().proc_data.proc, &process)
+                Arc::ptr_eq(&task.as_thread().proc_data.proc, process)
                     .then(|| self.view.visible_number(&identity).map(PidNumber::get))
                     .flatten()
-            }),
-            FIRST_CHILD,
-        )
+            })
+            .collect()
+    }
+}
+
+impl ProcDirOps for ProcessTaskDir {
+    fn children_after(&self, after: u64, limit: usize) -> VfsResult<Vec<(u64, Cow<'_, str>)>> {
+        let Some(process) = self.process.upgrade() else {
+            return Ok(Vec::new());
+        };
+        let mut numbers = self.visible_thread_numbers(&process);
+        numbers.sort_unstable();
+        Ok(numeric_name_batch(&numbers, after, limit))
+    }
+
+    fn end_cookie(&self) -> u64 {
+        let Some(process) = self.process.upgrade() else {
+            return FIRST_CHILD;
+        };
+        let mut numbers = self.visible_thread_numbers(&process);
+        numbers.sort_unstable();
+        numbers
+            .last()
+            .map_or(FIRST_CHILD, |&max| FIRST_CHILD + u64::from(max) + 1)
     }
 
     fn lookup_child(&self, name: &str, reference: Reference) -> VfsResult<DirEntry> {
@@ -1348,22 +1620,66 @@ struct ThreadFdDir {
     kind: ThreadDirectoryKind,
 }
 
-fn fd_children(task: &WeakUserTaskRef) -> Vec<(u64, Cow<'static, str>)> {
+/// Copies at most `limit` installed descriptor numbers whose cookies are
+/// strictly greater than `after`. The raw table lock is held only to copy
+/// numbers into a fixed stack buffer; names are rendered outside it.
+fn fd_numbers_after(task: &WeakUserTaskRef, after: u64, limit: usize) -> Vec<usize> {
     let Ok(Some(task)) = upgrade_proc_task(task) else {
         return Vec::new();
     };
+    let after_fd = after.checked_sub(FIRST_CHILD);
+    let limit = limit.min(PROC_DIR_BATCH);
+    let mut copied = [0usize; PROC_DIR_BATCH];
+    let mut count = 0;
+    {
+        let table = task.as_thread().clone_scope_item(&FD_TABLE);
+        let table = table.read();
+        for fd in table.ids() {
+            if after_fd.is_some_and(|boundary| fd as u64 <= boundary) {
+                continue;
+            }
+            copied[count] = fd;
+            count += 1;
+            if count == limit {
+                break;
+            }
+        }
+    }
+    // `ids()` already ascends; sorting defensively keeps the batch contract
+    // independent of that detail.
+    copied[..count].sort_unstable();
+    copied[..count].to_vec()
+}
+
+fn fd_end_cookie(task: &WeakUserTaskRef) -> u64 {
+    let Ok(Some(task)) = upgrade_proc_task(task) else {
+        return FIRST_CHILD;
+    };
     let table = task.as_thread().clone_scope_item(&FD_TABLE);
-    let fds: Vec<_> = table
+    table
         .read()
-        .ids()
-        .filter_map(|id| u32::try_from(id).ok())
-        .collect();
-    numeric_children(fds.into_iter(), FIRST_CHILD)
+        .last_id()
+        .map_or(FIRST_CHILD, |fd| FIRST_CHILD + fd as u64 + 1)
+}
+
+fn fd_name_batch(
+    task: &WeakUserTaskRef,
+    after: u64,
+    limit: usize,
+) -> Vec<(u64, Cow<'static, str>)> {
+    fd_numbers_after(task, after, limit)
+        .into_iter()
+        .map(|fd| (FIRST_CHILD + fd as u64, Cow::Owned(fd.to_string())))
+        .collect()
 }
 
 impl ProcDirOps for ThreadFdDir {
-    fn children(&self) -> Vec<(u64, Cow<'_, str>)> {
-        fd_children(&self.task)
+    fn children_after(&self, after: u64, limit: usize) -> VfsResult<Vec<(u64, Cow<'_, str>)>> {
+        Ok(fd_name_batch(&self.task, after, limit))
+    }
+
+    fn end_cookie(&self) -> u64 {
+        fd_end_cookie(&self.task)
     }
 
     fn lookup_child(&self, name: &str, reference: Reference) -> VfsResult<DirEntry> {
@@ -1381,12 +1697,18 @@ impl ProcDirOps for ThreadFdDir {
 /// The /proc/[pid]/fdinfo directory.
 struct ThreadFdInfoDir {
     fs: Arc<SimpleFs>,
+    inodes: Arc<ProcInodes>,
     task: WeakUserTaskRef,
+    kind: ThreadDirectoryKind,
 }
 
 impl ProcDirOps for ThreadFdInfoDir {
-    fn children(&self) -> Vec<(u64, Cow<'_, str>)> {
-        fd_children(&self.task)
+    fn children_after(&self, after: u64, limit: usize) -> VfsResult<Vec<(u64, Cow<'_, str>)>> {
+        Ok(fd_name_batch(&self.task, after, limit))
+    }
+
+    fn end_cookie(&self) -> u64 {
+        fd_end_cookie(&self.task)
     }
 
     fn lookup_child(&self, name: &str, reference: Reference) -> VfsResult<DirEntry> {
@@ -1394,45 +1716,59 @@ impl ProcDirOps for ThreadFdInfoDir {
         let task = require_proc_task(&self.task)?;
         let fd = parse_number(name)? as usize;
         let fd_table = task.as_thread().clone_scope_item(&FD_TABLE);
-        let pidfd = fd_table
-            .read()
-            .get(fd)
-            .ok_or(VfsError::NotFound)?
-            .inner
-            .downcast_ref::<PidFd>()
-            .map(PidFd::identity);
+        // Sampling the file and its installation token happens in one short
+        // critical section; the token keeps a closed or reused fd from
+        // inheriting the previous installation's identity.
+        let (file, slot) = fd_table.proc_descriptor(fd).ok_or(VfsError::NotFound)?;
+        let pidfd = file.downcast_ref::<PidFd>().map(PidFd::identity);
+        drop(file);
+        let identity_kind = ProcInodeKind::FdInfoSlot(self.kind, fd);
+        let (ino, meta_node) = self.inodes.node(
+            &fs,
+            &task.as_thread().pid_identity(),
+            identity_kind,
+            NodeType::RegularFile,
+            0o400,
+            Some(&slot),
+        )?;
         // Linux exposes these fields for pidfds. systemd uses `Pid:` to recover
         // the child PID after pidfd_spawn(), with `NSpid:` as a namespace-aware
         // fallback. Other descriptor kinds still have an fdinfo entry, even
         // though StarryOS does not yet expose their type-specific fields.
         let cred = task.as_thread().cred();
         let owner = (cred.euid, cred.egid);
-        let Some(identity) = pidfd else {
-            let entry = make_entry(proc_file(fs, 0o400, || Ok(Vec::new())).into(), reference);
-            set_mode(&entry, 0o400, owner)?;
-            return Ok(entry);
+        let file = match pidfd {
+            None => SimpleFile::new_regular(fs, || Ok(Vec::new())),
+            Some(identity) => {
+                let view = PidView::new(task.as_thread().active_pid_namespace());
+                SimpleFile::new_regular(fs, move || {
+                    // Linux pidfd_show_fdinfo reports the PID while PIDTYPE_PID is
+                    // attached, including a zombie that has not been reaped yet.
+                    let pids: Vec<i32> = if !identity.has_role::<Tid>() {
+                        vec![-1]
+                    } else {
+                        view.nspid_chain(&identity)
+                            .map(|pids| pids.into_iter().map(|pid| pid.get() as i32).collect())
+                            .unwrap_or_else(|| vec![0])
+                    };
+                    let pid = pids[0];
+                    let nspid = pids
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    Ok(format!("Pid:\t{pid}\nNSpid:\t{nspid}\n").into_bytes())
+                })
+            }
         };
-
-        let view = PidView::new(task.as_thread().active_pid_namespace());
-        let file = proc_file(fs, 0o400, move || {
-            // Linux pidfd_show_fdinfo reports the PID while PIDTYPE_PID is
-            // attached, including a zombie that has not been reaped yet.
-            let pids: Vec<i32> = if !identity.has_role::<Tid>() {
-                vec![-1]
-            } else {
-                view.nspid_chain(&identity)
-                    .map(|pids| pids.into_iter().map(|pid| pid.get() as i32).collect())
-                    .unwrap_or_else(|| vec![0])
-            };
-            let pid = pids[0];
-            let nspid = pids
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(" ");
-            Ok(format!("Pid:\t{pid}\nNSpid:\t{nspid}\n").into_bytes())
-        });
-        let entry = make_entry(file.into(), reference);
+        let entry = make_entry(
+            NodeOpsMux::File(Arc::new(ProcFileNode {
+                inode: ino,
+                meta: meta_node,
+                inner: file,
+            })),
+            reference,
+        );
         set_mode(&entry, 0o400, owner)?;
         Ok(entry)
     }
@@ -1441,16 +1777,24 @@ impl ProcDirOps for ThreadFdInfoDir {
 /// Namespace entries carry the namespace reference selected during lookup.
 struct NsDir {
     fs: Arc<SimpleFs>,
+    inodes: Arc<ProcInodes>,
     task: WeakUserTaskRef,
+    kind: ThreadDirectoryKind,
 }
 
 impl ProcDirOps for NsDir {
-    fn children(&self) -> Vec<(u64, Cow<'_, str>)> {
+    fn children_after(&self, after: u64, limit: usize) -> VfsResult<Vec<(u64, Cow<'_, str>)>> {
         use strum::IntoEnumIterator;
-        NamespaceEntry::iter()
-            .enumerate()
-            .map(|(index, entry)| (FIRST_CHILD + index as u64, Cow::Borrowed(entry.into())))
-            .collect()
+        Ok(static_name_batch(
+            NamespaceEntry::iter().map(Into::into),
+            after,
+            limit,
+        ))
+    }
+
+    fn end_cookie(&self) -> u64 {
+        use strum::IntoEnumIterator;
+        FIRST_CHILD + NamespaceEntry::iter().count() as u64
     }
 
     fn lookup_child(&self, name: &str, reference: Reference) -> VfsResult<DirEntry> {
@@ -1459,6 +1803,8 @@ impl ProcDirOps for NsDir {
             .map_err(|_| VfsError::NotFound)?;
         magic_entry(
             self.fs.clone(),
+            self.inodes.clone(),
+            self.kind,
             self.task,
             MagicKind::Namespace(kind),
             reference,
@@ -1504,7 +1850,7 @@ fn thread_directory(
             ProcInodeKind::Thread,
         ),
     };
-    let inode = inodes.inode(&pid, inode_kind, None)?;
+    let identity = inodes.node(&fs, &pid, inode_kind, NodeType::Directory, 0o555, None)?;
     let directory = ThreadDir {
         fs: fs.clone(),
         inodes,
@@ -1514,7 +1860,7 @@ fn thread_directory(
         view,
     };
     let entry = make_entry(
-        ProcDirectory::maker_with_inode(fs, 0o555, directory, Some(inode)).into(),
+        ProcDirectory::maker_with_identity(directory, identity).into(),
         reference,
     );
     set_mode(&entry, 0o555, owner)?;
@@ -1749,9 +2095,22 @@ impl DirectRwFsFileOps for ProcMemFile {
     }
 }
 
-#[derive(Clone, Copy, strum::EnumIter, strum::EnumString, strum::IntoStaticStr)]
+/// The entries of a TGID- or TID-view directory. The enum doubles as the
+/// structured identity component of [`ProcInodeKind::ThreadChild`], so it
+/// carries a total order.
+#[derive(
+    Clone,
+    Copy,
+    Eq,
+    Ord,
+    PartialEq,
+    PartialOrd,
+    strum::EnumIter,
+    strum::EnumString,
+    strum::IntoStaticStr,
+)]
 #[strum(serialize_all = "snake_case")]
-enum ThreadEntry {
+pub(super) enum ThreadEntry {
     Stat,
     Statm,
     Status,
@@ -1801,16 +2160,23 @@ impl ThreadEntry {
 const TASK_ENTRY: &str = "task";
 
 impl ProcDirOps for ThreadDir {
-    fn children(&self) -> Vec<(u64, Cow<'_, str>)> {
+    fn children_after(&self, after: u64, limit: usize) -> VfsResult<Vec<(u64, Cow<'_, str>)>> {
         use strum::IntoEnumIterator;
         let group = matches!(self.kind, ThreadDirectoryKind::Process);
-        group
-            .then_some(TASK_ENTRY)
-            .into_iter()
-            .chain(ThreadEntry::iter().map(Into::into))
-            .enumerate()
-            .map(|(index, name)| (FIRST_CHILD + index as u64, Cow::Borrowed(name)))
-            .collect()
+        Ok(static_name_batch(
+            group
+                .then_some(TASK_ENTRY)
+                .into_iter()
+                .chain(ThreadEntry::iter().map(Into::into)),
+            after,
+            limit,
+        ))
+    }
+
+    fn end_cookie(&self) -> u64 {
+        use strum::IntoEnumIterator;
+        let group = matches!(self.kind, ThreadDirectoryKind::Process);
+        FIRST_CHILD + (usize::from(group) + ThreadEntry::iter().count()) as u64
     }
 
     fn lookup_child(&self, name: &str, reference: Reference) -> VfsResult<DirEntry> {
@@ -1819,20 +2185,23 @@ impl ProcDirOps for ThreadDir {
             let process = self.process.upgrade().ok_or(VfsError::NotFound)?;
             let pid = process.identity();
             let owner = proc_directory_owner(pid.live_task().as_ref(), &process);
-            let inode = self
-                .inodes
-                .inode(&pid, ProcInodeKind::TaskDirectory, None)?;
+            let identity = self.inodes.node(
+                &fs,
+                &pid,
+                ProcInodeKind::TaskDirectory,
+                NodeType::Directory,
+                0o555,
+                None,
+            )?;
             let entry = make_entry(
-                ProcDirectory::maker_with_inode(
-                    fs.clone(),
-                    0o555,
+                ProcDirectory::maker_with_identity(
                     ProcessTaskDir {
                         fs,
                         inodes: self.inodes.clone(),
                         process: self.process.clone(),
                         view: self.view.clone(),
                     },
-                    Some(inode),
+                    identity,
                 )
                 .into(),
                 reference,
@@ -1848,6 +2217,17 @@ impl ProcDirOps for ThreadDir {
             .parse::<ThreadEntry>()
             .map_err(|_| VfsError::NotFound)?;
         let bits = entry.mode();
+        // The identity anchor follows the view: a TGID-view child belongs to
+        // the process identity, a TID-view child to that thread's identity.
+        let pid = match self.kind {
+            ThreadDirectoryKind::Process => {
+                self.process.upgrade().ok_or(VfsError::NotFound)?.identity()
+            }
+            ThreadDirectoryKind::Thread => task.as_thread().pid_identity(),
+        };
+        // Most arms move `fs` into freshly built content; keep one clone for
+        // the shared identity attached below.
+        let identity_fs = fs.clone();
         let ops = match entry {
             ThreadEntry::Stat => {
                 let view = self.view.clone();
@@ -1950,7 +2330,16 @@ impl ProcDirOps for ThreadDir {
                 }),
             )
             .into(),
-            ThreadEntry::Exe => return magic_entry(fs, task_ref, MagicKind::Exe, reference),
+            ThreadEntry::Exe => {
+                return magic_entry(
+                    fs,
+                    self.inodes.clone(),
+                    self.kind,
+                    task_ref,
+                    MagicKind::Exe,
+                    reference,
+                );
+            }
             ThreadEntry::Environ => SimpleFile::new_regular(fs, move || {
                 let task = require_proc_task(&task_ref)?;
                 let envp = task.as_thread().proc_data.envp();
@@ -1962,22 +2351,65 @@ impl ProcDirOps for ThreadDir {
                 Ok(buf)
             })
             .into(),
-            ThreadEntry::Root => return magic_entry(fs, task_ref, MagicKind::Root, reference),
-            ThreadEntry::Cwd => return magic_entry(fs, task_ref, MagicKind::Cwd, reference),
-            ThreadEntry::Fd => ProcDirectory::maker(
-                fs.clone(),
-                bits,
-                ThreadFdDir {
+            ThreadEntry::Root => {
+                return magic_entry(
                     fs,
-                    inodes: self.inodes.clone(),
-                    task: task_ref,
-                    kind: self.kind,
-                },
-            )
-            .into(),
+                    self.inodes.clone(),
+                    self.kind,
+                    task_ref,
+                    MagicKind::Root,
+                    reference,
+                );
+            }
+            ThreadEntry::Cwd => {
+                return magic_entry(
+                    fs,
+                    self.inodes.clone(),
+                    self.kind,
+                    task_ref,
+                    MagicKind::Cwd,
+                    reference,
+                );
+            }
+            ThreadEntry::Fd => {
+                let identity = self.inodes.node(
+                    &fs,
+                    &pid,
+                    ProcInodeKind::ThreadChild(self.kind, entry),
+                    NodeType::Directory,
+                    bits,
+                    None,
+                )?;
+                ProcDirectory::maker_with_identity(
+                    ThreadFdDir {
+                        fs,
+                        inodes: self.inodes.clone(),
+                        task: task_ref,
+                        kind: self.kind,
+                    },
+                    identity,
+                )
+                .into()
+            }
             ThreadEntry::Fdinfo => {
-                ProcDirectory::maker(fs.clone(), bits, ThreadFdInfoDir { fs, task: task_ref })
-                    .into()
+                let identity = self.inodes.node(
+                    &fs,
+                    &pid,
+                    ProcInodeKind::ThreadChild(self.kind, entry),
+                    NodeType::Directory,
+                    bits,
+                    None,
+                )?;
+                ProcDirectory::maker_with_identity(
+                    ThreadFdInfoDir {
+                        fs,
+                        inodes: self.inodes.clone(),
+                        task: task_ref,
+                        kind: self.kind,
+                    },
+                    identity,
+                )
+                .into()
             }
             ThreadEntry::UidMap => SimpleFile::new_regular(
                 fs,
@@ -2148,8 +2580,40 @@ impl ProcDirOps for ThreadDir {
             })
             .into(),
             ThreadEntry::Ns => {
-                ProcDirectory::maker(fs.clone(), bits, NsDir { fs, task: task_ref }).into()
+                let identity = self.inodes.node(
+                    &fs,
+                    &pid,
+                    ProcInodeKind::ThreadChild(self.kind, entry),
+                    NodeType::Directory,
+                    bits,
+                    None,
+                )?;
+                ProcDirectory::maker_with_identity(
+                    NsDir {
+                        fs,
+                        inodes: self.inodes.clone(),
+                        task: task_ref,
+                        kind: self.kind,
+                    },
+                    identity,
+                )
+                .into()
             }
+        };
+        // Regular-file content was built fresh per lookup; attach the shared
+        // registry identity so repeated lookups and readdir agree on the
+        // inode. Directory and magic entries already carry theirs.
+        let ops = match ops {
+            NodeOpsMux::File(inner) => dynamic_file_entry(
+                &self.inodes,
+                &identity_fs,
+                &pid,
+                self.kind,
+                entry,
+                bits,
+                inner,
+            )?,
+            ops => ops,
         };
         let entry = make_entry(ops, reference);
         set_mode(&entry, bits, owner)?;
@@ -2165,24 +2629,54 @@ struct ProcRootDir {
     view: PidView,
 }
 
+impl ProcRootDir {
+    /// Published TGID members as ascending namespace-visible numbers.
+    fn visible_group_numbers(&self) -> Vec<u32> {
+        self.observer
+            .published_members()
+            .into_iter()
+            .filter(|identity| identity.has_role::<Tgid>() && identity.public_process().is_ok())
+            .filter_map(|identity| self.view.visible_number(&identity).map(PidNumber::get))
+            .collect()
+    }
+}
+
 impl ProcDirOps for ProcRootDir {
-    fn children(&self) -> Vec<(u64, Cow<'_, str>)> {
-        let mut names: Vec<_> = self
+    fn children_after(&self, after: u64, limit: usize) -> VfsResult<Vec<(u64, Cow<'_, str>)>> {
+        // The static schema is immutable; slice it in place, no full list.
+        let static_len = self.static_nodes.child_names().count() as u64;
+        let mut batch: Vec<_> = self
             .static_nodes
             .child_names()
             .enumerate()
+            .skip(after.saturating_sub(FIRST_CHILD - 1) as usize)
+            .take(limit)
             .map(|(index, name)| (FIRST_CHILD + index as u64, name))
             .collect();
-        let base = FIRST_CHILD + names.len() as u64;
-        names.extend(numeric_children(
-            self.observer
-                .published_members()
-                .into_iter()
-                .filter(|identity| identity.has_role::<Tgid>() && identity.public_process().is_ok())
-                .filter_map(|identity| self.view.visible_number(&identity).map(PidNumber::get)),
-            base,
-        ));
-        names
+        if batch.len() < limit {
+            let base = FIRST_CHILD + static_len;
+            let mut numbers = self.visible_group_numbers();
+            numbers.sort_unstable();
+            let after_number = after.checked_sub(base);
+            let start = numbers.partition_point(|&number| {
+                after_number.is_some_and(|boundary| u64::from(number) <= boundary)
+            });
+            batch.extend(
+                numbers[start..]
+                    .iter()
+                    .take(limit - batch.len())
+                    .map(|&number| (base + u64::from(number), Cow::Owned(number.to_string()))),
+            );
+        }
+        Ok(batch)
+    }
+
+    fn end_cookie(&self) -> u64 {
+        let base = FIRST_CHILD + self.static_nodes.child_names().count() as u64;
+        self.visible_group_numbers()
+            .iter()
+            .max()
+            .map_or(base, |&max| base + u64::from(max) + 1)
     }
 
     fn lookup_child(&self, name: &str, reference: Reference) -> VfsResult<DirEntry> {
@@ -2813,6 +3307,206 @@ fn proc_mountinfo_lines_match_linux_layout() -> bool {
 
 #[cfg(all(test, axtest))]
 mod tests {
+    use super::*;
+
+    /// Records accepted entries and refuses further ones past `capacity`.
+    struct RecordingSink {
+        capacity: usize,
+        accepted: Vec<(Vec<u8>, u64, u64)>,
+    }
+
+    impl RecordingSink {
+        fn with_capacity(capacity: usize) -> Self {
+            Self {
+                capacity,
+                accepted: Vec::new(),
+            }
+        }
+    }
+
+    impl DirEntrySink for RecordingSink {
+        fn accept(
+            &mut self,
+            name: &[u8],
+            ino: u64,
+            _node_type: NodeType,
+            cursor: DirectoryCursor,
+        ) -> bool {
+            if self.accepted.len() >= self.capacity {
+                return false;
+            }
+            self.accepted.push((name.to_vec(), ino, cursor.offset()));
+            true
+        }
+    }
+
+    /// A synthetic dynamic directory handing out `children` numeric names
+    /// with independently computed cookies. It records every bounded fetch
+    /// so tests can observe the reader's resume behavior.
+    struct BatchedTestDir {
+        children: usize,
+        fs: Mutex<Option<Arc<SimpleFs>>>,
+        fetches: Mutex<Vec<(u64, usize)>>,
+    }
+
+    impl ProcDirOps for Arc<BatchedTestDir> {
+        fn children_after(&self, after: u64, limit: usize) -> VfsResult<Vec<(u64, Cow<'_, str>)>> {
+            self.fetches.lock().push((after, limit));
+            let mut batch = Vec::new();
+            for index in 0..self.children {
+                let cookie = FIRST_CHILD + index as u64;
+                if cookie > after {
+                    batch.push((cookie, Cow::Owned(index.to_string())));
+                    if batch.len() == limit {
+                        break;
+                    }
+                }
+            }
+            Ok(batch)
+        }
+
+        fn end_cookie(&self) -> u64 {
+            FIRST_CHILD + self.children as u64
+        }
+
+        fn lookup_child(&self, name: &str, reference: Reference) -> VfsResult<DirEntry> {
+            let index: usize = name.parse().map_err(|_| VfsError::NotFound)?;
+            if index >= self.children {
+                return Err(VfsError::NotFound);
+            }
+            let fs = self
+                .fs
+                .lock()
+                .as_ref()
+                .expect("mounted test directory")
+                .clone();
+            let file = SimpleFile::new_regular(fs, || Ok(Vec::new()));
+            Ok(make_entry(NodeOpsMux::File(file), reference))
+        }
+    }
+
+    fn mount_batched_directory(children: usize) -> (DirEntry, Arc<BatchedTestDir>) {
+        let ops = Arc::new(BatchedTestDir {
+            children,
+            fs: Mutex::new(None),
+            fetches: Mutex::new(Vec::new()),
+        });
+        let filesystem = SimpleFs::new_with(
+            ax_fs_ng::filesystem_domain(),
+            "proc-batch-test".into(),
+            0,
+            |fs| {
+                *ops.fs.lock() = Some(fs.clone());
+                ProcDirectory::maker(fs, 0o555, ops.clone())
+            },
+        );
+        let root = filesystem.root_dir();
+        (root, ops)
+    }
+
+    #[axtest::axtest]
+    fn dynamic_directory_read_dir_resumes_and_exhausts_in_batches() {
+        const CHILDREN: usize = PROC_DIR_BATCH + 10;
+        let (root, ops) = mount_batched_directory(CHILDREN);
+        let dir = root.as_dir().expect("test directory");
+        let mut sink = RecordingSink::with_capacity(usize::MAX);
+        let mut cursor = DirectoryCursor::START;
+        loop {
+            let accepted = dir.read_dir(cursor, &mut sink).expect("read_dir");
+            if accepted == 0 {
+                break;
+            }
+            cursor = DirectoryCursor::new(sink.accepted.last().expect("progress").2);
+        }
+        // `.` and `..` precede every child exactly once, in ascending order.
+        let names: Vec<Vec<u8>> = sink
+            .accepted
+            .iter()
+            .map(|(name, ..)| name.clone())
+            .collect();
+        let mut expected = vec![b".".to_vec(), b"..".to_vec()];
+        expected.extend((0..CHILDREN).map(|index| index.to_string().into_bytes()));
+        assert_eq!(names, expected);
+        // Each accepted entry hands the caller the cookie just past itself.
+        for (position, (_, _, next_offset)) in sink.accepted.iter().enumerate() {
+            assert_eq!(*next_offset, position as u64 + 1);
+        }
+        // Fetches stay within the batch cap and resume exactly after the
+        // last consumed cookie instead of restarting the directory.
+        let fetches = ops.fetches.lock().clone();
+        assert!(
+            fetches.len() >= 2,
+            "a multi-batch directory needs several fetches"
+        );
+        let mut expected_after = 1;
+        let mut remaining = CHILDREN as u64;
+        for (after, limit) in &fetches {
+            assert!(*limit <= PROC_DIR_BATCH);
+            assert_eq!(*after, expected_after);
+            let delivered = (*limit as u64).min(remaining);
+            expected_after += delivered;
+            remaining -= delivered;
+        }
+        assert_eq!(remaining, 0);
+        // The reader probes once more past the end before giving up.
+        assert_eq!(
+            fetches.last().expect("at least one fetch").0,
+            1 + CHILDREN as u64
+        );
+    }
+
+    #[axtest::axtest]
+    fn dynamic_directory_small_sink_stops_at_capacity_and_resumes() {
+        const CHILDREN: usize = 7;
+        let (root, ops) = mount_batched_directory(CHILDREN);
+        let dir = root.as_dir().expect("test directory");
+        let mut sink = RecordingSink::with_capacity(4);
+        let cursor = DirectoryCursor::START;
+        let accepted = dir.read_dir(cursor, &mut sink).expect("read_dir");
+        assert_eq!(accepted, 4);
+        assert_eq!(
+            sink.accepted.last().map(|(name, ..)| name.as_slice()),
+            Some(b"1".as_slice())
+        );
+        // The continuation cookie rides on the sink, so the next read resumes
+        // from the last consumed entry without rescanning earlier names.
+        let resume = DirectoryCursor::new(sink.accepted.last().expect("progress").2);
+        let mut sink = RecordingSink::with_capacity(usize::MAX);
+        let remaining = dir.read_dir(resume, &mut sink).expect("read_dir");
+        assert_eq!(remaining, CHILDREN + 2 - 4);
+        let names: Vec<Vec<u8>> = sink
+            .accepted
+            .iter()
+            .map(|(name, ..)| name.clone())
+            .collect();
+        assert_eq!(
+            names,
+            (2..CHILDREN)
+                .map(|index| index.to_string().into_bytes())
+                .collect::<Vec<_>>()
+        );
+        let fetches = ops.fetches.lock().clone();
+        assert!(fetches.iter().all(|(after, _)| *after >= 1));
+    }
+
+    #[axtest::axtest]
+    fn static_name_batch_slices_fixed_lists_by_cookie() {
+        let names = ["a", "b", "c"];
+        let from_start = static_name_batch(names.into_iter(), 1, 10);
+        assert_eq!(
+            from_start,
+            vec![
+                (FIRST_CHILD, Cow::<str>::Borrowed("a")),
+                (FIRST_CHILD + 1, Cow::Borrowed("b")),
+                (FIRST_CHILD + 2, Cow::Borrowed("c")),
+            ]
+        );
+        let resumed = static_name_batch(names.into_iter(), FIRST_CHILD, 1);
+        assert_eq!(resumed, vec![(FIRST_CHILD + 1, Cow::Borrowed("b"))]);
+        let exhausted = static_name_batch(names.into_iter(), FIRST_CHILD + 3, 10);
+        assert!(exhausted.is_empty());
+    }
+
     #[axtest::axtest]
     fn diskstats_row_preserves_linux_columns_and_truncates_milliseconds() {
         let identity = ax_fs_ng::root::RootBlockIdentity {
