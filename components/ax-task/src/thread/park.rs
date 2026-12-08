@@ -30,10 +30,19 @@ pub(crate) struct WaitWakeClaim {
 
 impl WaitWakeClaim {
     pub(crate) const fn new(thread: ThreadId, park_generation: u64) -> Self {
+        Self::with_state(thread, park_generation, WAIT_WAKE_QUEUED)
+    }
+
+    /// For sources that have already selected one exact park without a queue.
+    pub(crate) const fn new_selected(thread: ThreadId, park_generation: u64) -> Self {
+        Self::with_state(thread, park_generation, WAIT_WAKE_SELECTED)
+    }
+
+    const fn with_state(thread: ThreadId, park_generation: u64, state: u8) -> Self {
         Self {
             thread,
             park_generation,
-            state: AtomicU8::new(WAIT_WAKE_QUEUED),
+            state: AtomicU8::new(state),
         }
     }
 

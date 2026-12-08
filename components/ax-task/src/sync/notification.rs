@@ -6,8 +6,7 @@ use crate::{
     runtime::{context::runtime_task_system, task_runtime},
     sync::RawSpinLock,
     thread::{
-        TaskError, ThreadHandle, ThreadId, ThreadWakeHandle, WaitWakeClaim, WaitWakeDelivery,
-        WakeIntent,
+        TaskError, ThreadHandle, ThreadId, ThreadWakeHandle, WaitWakeDelivery,
         current::{
             CurrentParkStart, acquire_blocking_permit, current_thread_id,
             park::begin_current_park_with_permit,
@@ -244,6 +243,9 @@ impl TaskNotification {
             slot.waiter = Some(Waiter::Registered(generation));
             drop(slot);
 
+            #[cfg(feature = "fault-injection")]
+            crate::diagnostics::park_wake_race::receiver_registered(receiver);
+
             if let NotifyWait::Until(deadline) = wait
                 && let Err(error) = park.arm_deadline(deadline)
             {
@@ -326,12 +328,7 @@ impl TaskNotificationSender {
         let Ok(system) = runtime_task_system() else {
             return WaitWakeDelivery::Unavailable;
         };
-        // The slot selected this generation once; the scheduler only observes
-        // this stack-local claim during this call and rejects stale generations.
-        let claim = WaitWakeClaim::new(self.wake.thread_id(), generation);
-        let selected = claim.select();
-        debug_assert!(selected);
-        system.wake_wait_claim_from_current_cpu(&self.wake.core, &claim, WakeIntent::Normal)
+        system.wake_park_generation(&self.wake.core, generation)
     }
 }
 
