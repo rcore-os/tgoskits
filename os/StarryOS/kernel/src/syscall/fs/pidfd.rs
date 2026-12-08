@@ -12,10 +12,13 @@ use crate::{
     Errno, StarryError, StarryResult,
     file::{FD_TABLE, FileLike, PidFd, add_file_like, current_fd_table},
     mm::VmPtr,
-    syscall::signal::{check_kill_permission_identity, parse_signo},
+    syscall::signal::{
+        check_kill_permission_identity, parse_signo, send_signal_to_process_group_checked,
+        visible_process_group_members,
+    },
     task::{
         PidIdentity, PidView, Tgid, TgidNumber, Tid, TidNumber, UserTaskRef,
-        send_signal_to_process_data, send_signal_to_process_group_ref, send_signal_to_task,
+        send_signal_to_process_data, send_signal_to_task,
     },
 };
 
@@ -231,7 +234,8 @@ pub fn sys_pidfd_send_signal(
         if info.raw_signo() != signo as i32 {
             return Err(StarryError::InvalidInput);
         }
-        if !Arc::ptr_eq(&current.as_thread().proc_data.identity(), &target_process)
+        if (!Arc::ptr_eq(&current.as_thread().pid_identity(), &pidfd_obj.identity())
+            || scope == PidFdSignalScope::ProcessGroup)
             && (info.code() >= 0 || info.code() == SI_TKILL)
         {
             return Err(StarryError::OperationNotPermitted);
@@ -254,13 +258,22 @@ pub fn sys_pidfd_send_signal(
 
     match scope {
         PidFdSignalScope::Thread => {
-            if !pidfd_obj.is_thread() {
-                return Err(StarryError::InvalidInput);
-            }
             let task = if pidfd_obj.is_zombie() {
                 None
             } else {
-                Some(pidfd_obj.signal_thread()?)
+                match pidfd_obj.signal_thread() {
+                    Ok(task) => Some(task),
+                    // Linux keeps a prematurely exited group leader alive (`delay_group_leader()`)
+                    // until the thread group exits, so `kill_pid_info_type` validates `signo`
+                    // and permissions before silently dropping the signal.
+                    Err(StarryError::NoSuchProcess)
+                        if Arc::ptr_eq(&pidfd_obj.identity(), &target_process)
+                            && target_process.live_data().is_some() =>
+                    {
+                        None
+                    }
+                    Err(err) => return Err(err),
+                }
             };
             let kinfo = build_kinfo()?;
             check_kill_permission_identity(current, &target_process, kinfo.map(|s| s.signo()))?;
@@ -269,6 +282,12 @@ pub fn sys_pidfd_send_signal(
             }
         }
         PidFdSignalScope::ThreadGroup => {
+            if pidfd_obj.is_thread()
+                && !Arc::ptr_eq(&pidfd_obj.identity(), &target_process)
+                && pidfd_obj.identity().thread_pidfd_exited()
+            {
+                return Err(StarryError::NoSuchProcess);
+            }
             let proc_data = target_process.live_data();
             if proc_data.is_none() && !target_process.is_zombie() {
                 return Err(StarryError::NoSuchProcess);
@@ -280,10 +299,16 @@ pub fn sys_pidfd_send_signal(
             }
         }
         PidFdSignalScope::ProcessGroup => {
-            let process = pidfd_obj.signal_process()?;
+            let pg = pidfd_obj
+                .identity()
+                .process_group()
+                .ok_or(StarryError::NoSuchProcess)?;
+            let members = visible_process_group_members(&pg);
+            if members.is_empty() {
+                return Err(StarryError::NoSuchProcess);
+            }
             let kinfo = build_kinfo()?;
-            check_kill_permission_identity(current, &target_process, kinfo.map(|s| s.signo()))?;
-            send_signal_to_process_group_ref(&process.group(), kinfo)?;
+            send_signal_to_process_group_checked(current, &members, kinfo)?;
         }
     }
 

@@ -6,7 +6,7 @@ use axpoll::{IoEvents, Pollable};
 use crate::{
     StarryError, StarryResult,
     file::FileLike,
-    task::{PidIdentity, Process, ProcessData, Thread, TidNumber},
+    task::{PidIdentity, ProcessData, Thread, TidNumber},
 };
 
 pub struct PidFd {
@@ -69,21 +69,10 @@ impl PidFd {
         self.identity.is_zombie()
     }
 
-    fn public_process(&self) -> StarryResult<Arc<Process>> {
-        self.process_identity.public_process()
-    }
-
-    /// Resolves a process-scoped pidfd without requiring live runtime resources.
-    pub fn signal_process(&self) -> StarryResult<Arc<Process>> {
-        self.public_process()
-    }
-
-    /// Resolves a thread-scoped pidfd target.
+    /// Resolves a live thread-scoped pidfd target (including a process pidfd's
+    /// thread-group leader for `PIDFD_SIGNAL_THREAD`).
     pub fn signal_thread(&self) -> StarryResult<crate::task::UserTaskRef> {
-        let tid = self.tid.ok_or(StarryError::InvalidInput)?;
-        if self.identity.thread_pidfd_exited()
-            && !(tid.pid_number() == self.identity.root_number() && self.identity.is_zombie())
-        {
+        if self.identity.thread_pidfd_exited() {
             return Err(StarryError::NoSuchProcess);
         }
         self.identity.live_task().ok_or(StarryError::NoSuchProcess)

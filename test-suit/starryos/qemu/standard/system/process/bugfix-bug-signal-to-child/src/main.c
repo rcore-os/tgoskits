@@ -133,9 +133,22 @@ static int test_truncated_invalid_signo(void)
                               EFAULT);
     }
 
+    struct raw_kernel_sigaction raw_old;
+    memset(&raw_old, 0, sizeof(raw_old));
+    errno = 0;
+    failed |= check_zero("rt_sigaction(SIGKILL, NULL)", SIGKILL,
+                         raw_rt_sigaction(SIGKILL, NULL, &raw_old, sizeof(unsigned long)));
+    errno = 0;
+    failed |= check_zero("rt_sigaction(SIGSTOP, NULL)", SIGSTOP,
+                         raw_rt_sigaction(SIGSTOP, NULL, &raw_old, sizeof(unsigned long)));
+    errno = 0;
+    failed |= check_errno("rt_sigaction(SIGKILL, act)", SIGKILL,
+                          raw_rt_sigaction(SIGKILL, &raw_act, NULL, sizeof(unsigned long)), EINVAL);
+
     /*
      * Linux do_rt_tgsigqueueinfo checks `pid <= 0 || tgid <= 0` (EINVAL)
-     * before rejecting si_code >= 0 (EPERM).
+     * before rejecting si_code >= 0 (EPERM). Use a non-self TID so EPERM
+     * would trigger if the source check ran before the tgid <= 0 check.
      */
     siginfo_t si_zero_code;
     memset(&si_zero_code, 0, sizeof(si_zero_code));
@@ -143,7 +156,7 @@ static int test_truncated_invalid_signo(void)
     si_zero_code.si_code = 0;
     errno = 0;
     failed |= check_errno("rt_tgsigqueueinfo(tgid=0, si_code=0)", SIGUSR1,
-                          syscall(SYS_rt_tgsigqueueinfo, 0, self_tid, SIGUSR1, &si_zero_code),
+                          syscall(SYS_rt_tgsigqueueinfo, 0, self_tid + 1, SIGUSR1, &si_zero_code),
                           EINVAL);
 
     /* Missing/reaped target must report ESRCH before validating signo. */
@@ -356,6 +369,18 @@ static int test_truncated_invalid_signo(void)
                     c_failed |= check_errno("kill(-1, empty_ns)", sig, syscall(SYS_kill, -1, sig),
                                             ESRCH);
                 }
+                /* kill(0, sig) inside child PID namespace must find current PGID. */
+                signal(SIGUSR1, SIG_IGN);
+                if (setpgid(0, 0) != 0) {
+                    printf("FAIL: setpgid(0, 0) in child_ns: %s\n", strerror(errno));
+                    c_failed = 1;
+                } else {
+                    errno = 0;
+                    c_failed |= check_zero("kill(0, child_ns 0)", 0, syscall(SYS_kill, 0, 0));
+                    errno = 0;
+                    c_failed |= check_zero("kill(0, child_ns SIGUSR1)", SIGUSR1,
+                                           syscall(SYS_kill, 0, SIGUSR1));
+                }
                 _exit(c_failed ? 1 : 0);
             }
             int caller_st = 0;
@@ -363,6 +388,43 @@ static int test_truncated_invalid_signo(void)
                 WEXITSTATUS(caller_st) != 0) {
                 init_failed = 1;
             }
+
+            /* Unreaped zombie counts as a visible target for kill(-1, ...). */
+            pid_t ns_zombie = fork();
+            if (ns_zombie < 0) {
+                printf("FAIL: fork(ns_zombie): %s\n", strerror(errno));
+                _exit(1);
+            }
+            if (ns_zombie == 0) {
+                _exit(0);
+            }
+            siginfo_t z_info;
+            memset(&z_info, 0, sizeof(z_info));
+            if (waitid(P_PID, ns_zombie, &z_info, WEXITED | WNOWAIT) != 0) {
+                printf("FAIL: waitid(ns_zombie): %s\n", strerror(errno));
+                _exit(1);
+            }
+            pid_t z_caller = fork();
+            if (z_caller < 0) {
+                printf("FAIL: fork(z_caller): %s\n", strerror(errno));
+                _exit(1);
+            }
+            if (z_caller == 0) {
+                int z_failed = 0;
+                errno = 0;
+                z_failed |= check_errno("kill(-1, zombie_only_ns)", 65,
+                                        syscall(SYS_kill, -1, 65), EINVAL);
+                errno = 0;
+                z_failed |= check_zero("kill(-1, zombie_only_ns 0)", 0,
+                                       syscall(SYS_kill, -1, 0));
+                _exit(z_failed ? 1 : 0);
+            }
+            int z_caller_st = 0;
+            if (waitpid(z_caller, &z_caller_st, 0) != z_caller || !WIFEXITED(z_caller_st) ||
+                WEXITSTATUS(z_caller_st) != 0) {
+                init_failed = 1;
+            }
+            waitpid(ns_zombie, NULL, 0);
 
             /* Non-empty broadcast set: at least one other visible process exists. */
             int target_ready[2];
@@ -445,6 +507,7 @@ static int test_truncated_invalid_signo(void)
 
 int main(void)
 {
+    setvbuf(stdout, NULL, _IONBF, 0);
     printf("=== bug-signal-to-child ===\n");
     printf("Expected: parent kill(child, SIGUSR1) wakes child from pause()\n\n");
 

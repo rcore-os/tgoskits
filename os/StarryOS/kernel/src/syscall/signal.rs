@@ -12,10 +12,11 @@ use crate::{
     Errno, StarryError, StarryResult,
     mm::{UserMemoryProvider, VmMutPtr, VmPtr},
     task::{
-        PgidNumber, PidIdentity, TgidNumber, TidNumber, block_next_signal, check_signals,
-        current_pid_view,
+        PgidNumber, PidIdentity, ProcessGroup, ROOT_PID_NS, TgidNumber, TidNumber, UserTaskRef,
+        block_next_signal, check_signals, current_pid_view,
         future::{UserWaitOutcome, block_on_user, block_on_user_timeout},
-        get_user_task_by_number, processes, send_signal_to_process_data, send_signal_to_task,
+        get_user_task_by_number, process_identities, send_signal_to_process_data,
+        send_signal_to_task,
     },
     time::TimeValueLike,
 };
@@ -98,7 +99,7 @@ pub fn sys_rt_sigaction(
     };
 
     let signo = parse_signo(signo)?;
-    if matches!(signo, Signo::SIGKILL | Signo::SIGSTOP) {
+    if new_action.is_some() && matches!(signo, Signo::SIGKILL | Signo::SIGSTOP) {
         return Err(StarryError::InvalidInput);
     }
 
@@ -175,16 +176,28 @@ pub(crate) fn check_kill_permission_identity(
     }
     let target_cred = if let Some(task) = target.live_task() {
         task.as_thread().cred()
+    } else if let Some(proc_data) = target.live_data() {
+        // Multi-threaded process whose group leader exited (`delay_group_leader()`):
+        // resolve credentials from a remaining live thread rather than failing with ESRCH.
+        proc_data
+            .proc
+            .threads()
+            .into_iter()
+            .find_map(|tid| {
+                ROOT_PID_NS
+                    .lookup(tid.pid_number())
+                    .and_then(|id| id.live_task())
+            })
+            .map(|task| task.as_thread().cred())
+            .ok_or(StarryError::NoSuchProcess)?
     } else {
         target
             .zombie_snapshot(|zombie| zombie.cred.clone())
             .ok_or(StarryError::NoSuchProcess)?
     };
     if sender.euid == target_cred.uid
-        || sender.euid == target_cred.euid
         || sender.euid == target_cred.suid
         || sender.uid == target_cred.uid
-        || sender.uid == target_cred.euid
         || sender.uid == target_cred.suid
     {
         return Ok(());
@@ -209,31 +222,26 @@ fn signal_user_process(identity: &PidIdentity, sig: Option<SignalInfo>) -> Starr
     }
 }
 
-/// Send a signal to each member of a process group, checking
-/// per-member permission. EPERM for individual members is swallowed
-/// (matches Linux behavior).
-fn kill_process_group_checked(
-    current: &crate::task::UserTaskRef,
-    pgid: PgidNumber,
-    signo: u32,
-) -> StarryResult<()> {
+pub(crate) fn visible_process_group_members(pg: &ProcessGroup) -> Vec<Arc<PidIdentity>> {
     let view = current_pid_view();
-    let pg = view.resolve_group(pgid)?;
-    let visible_members: Vec<_> = pg
-        .processes()
+    pg.processes()
         .into_iter()
         .map(|proc| proc.identity())
         .filter(|identity| view.visible_number(identity).is_some())
-        .collect();
-    if visible_members.is_empty() {
-        return Err(crate::StarryError::NoSuchProcess);
-    }
+        .collect()
+}
 
-    let sig = make_siginfo(current, signo, SI_USER as _)?;
+/// Sends a signal to visible members of a process group, checking permission
+/// per member and swallowing individual `EPERM` failures unless every member fails.
+pub(crate) fn send_signal_to_process_group_checked(
+    current: &UserTaskRef,
+    members: &[Arc<PidIdentity>],
+    sig: Option<SignalInfo>,
+) -> StarryResult<()> {
     let check_signo = sig.map(|s| s.signo());
     let mut permitted_members = 0;
-    for identity in visible_members {
-        if check_kill_permission_identity(current, &identity, check_signo).is_ok() {
+    for identity in members {
+        if check_kill_permission_identity(current, identity, check_signo).is_ok() {
             permitted_members += 1;
             if let Some(sig) = sig.as_ref()
                 && let Some(proc_data) = identity.live_data()
@@ -243,10 +251,24 @@ fn kill_process_group_checked(
         }
     }
     if permitted_members == 0 {
-        Err(crate::StarryError::OperationNotPermitted)
+        Err(StarryError::OperationNotPermitted)
     } else {
         Ok(())
     }
+}
+
+fn kill_process_group_ref_checked(
+    current: &UserTaskRef,
+    pg: &ProcessGroup,
+    signo: u32,
+) -> StarryResult<()> {
+    let visible_members = visible_process_group_members(pg);
+    if visible_members.is_empty() {
+        return Err(StarryError::NoSuchProcess);
+    }
+
+    let sig = make_siginfo(current, signo, SI_USER as _)?;
+    send_signal_to_process_group_checked(current, &visible_members, sig)
 }
 
 enum KillTarget {
@@ -303,21 +325,21 @@ pub fn sys_kill(current: &crate::task::UserTaskRef, pid: i32, signo: u32) -> Sta
             }
         }
         KillTarget::CurrentProcessGroup => {
-            let pgid = current.as_thread().proc_data.proc.group().pgid_number();
-            kill_process_group_checked(current, pgid, signo)?;
+            let pg = current.as_thread().proc_data.proc.group();
+            kill_process_group_ref_checked(current, &pg, signo)?;
         }
         KillTarget::AllPermittedProcesses => {
-            // Broadcast: send to all visible processes except init and self.
-            // Linux `kill_something_info` returns `ESRCH` when no such target
-            // exists before checking signal validity, and swallows `EPERM`.
+            // Broadcast: send to all visible processes (including unreaped zombies)
+            // except init and self. Linux `kill_something_info` returns `ESRCH` when
+            // no such target exists before checking signal validity, and swallows `EPERM`.
             let view = current_pid_view();
-            let curr_pid = current.as_thread().proc_data.proc.pid();
-            let targets: Vec<_> = processes()
+            let curr_identity = current.as_thread().proc_data.identity();
+            let targets: Vec<_> = process_identities()
                 .into_iter()
-                .filter(|proc_data| {
-                    proc_data.proc.pid() != curr_pid
+                .filter(|identity| {
+                    !Arc::ptr_eq(identity, &curr_identity)
                         && view
-                            .visible_number(&proc_data.identity())
+                            .visible_number(identity)
                             .is_some_and(|pid| pid.get() > 1)
                 })
                 .collect();
@@ -325,21 +347,17 @@ pub fn sys_kill(current: &crate::task::UserTaskRef, pid: i32, signo: u32) -> Sta
                 return Err(StarryError::NoSuchProcess);
             }
             if let Some(sig) = make_siginfo(current, signo, SI_USER as _)? {
-                for proc_data in targets {
-                    if check_kill_permission_identity(
-                        current,
-                        &proc_data.identity(),
-                        Some(sig.signo()),
-                    )
-                    .is_ok()
+                for identity in targets {
+                    if check_kill_permission_identity(current, &identity, Some(sig.signo())).is_ok()
                     {
-                        let _ = send_signal_to_process_data(&proc_data, Some(sig));
+                        let _ = signal_user_process(&identity, Some(sig));
                     }
                 }
             }
         }
         KillTarget::ProcessGroup(pgid) => {
-            kill_process_group_checked(current, pgid, signo)?;
+            let pg = current_pid_view().resolve_group(pgid)?;
+            kill_process_group_ref_checked(current, &pg, signo)?;
         }
     }
     Ok(0)
