@@ -14,7 +14,7 @@
 
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 use std::ptr::NonNull;
-use std::{string::String, vec::Vec};
+use std::{collections::BTreeSet, string::String, vec::Vec};
 
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 use ax_memory_addr::MemoryAddr;
@@ -24,6 +24,7 @@ use fdt_edit::{Fdt, Node, NodeId, Property};
 use fdt_raw::RegInfo;
 
 use super::{
+    references::{clock_specifiers, phandle_index},
     serial::interrupt_controller_phandle,
     tree::{FdtTree, GuestMemorySpec, prop_string},
 };
@@ -72,6 +73,7 @@ pub(crate) fn create_guest_fdt(
     // given bindings that make its cpufreq driver a second owner of those
     // resources.
     strip_cpu_power_dependencies(&mut guest_tree)?;
+    suppress_host_cpu_clock_defaults(fdt, &mut guest_tree)?;
     prune_cpu_references(fdt, &mut guest_tree)?;
     super::disabled::apply(&mut guest_tree, crate_config)?;
     // With vCPU over-subscription (more guest vCPUs than host physical CPUs)
@@ -108,6 +110,84 @@ fn strip_cpu_power_dependencies(guest: &mut FdtTree) -> AxVmResult {
         })?;
         for name in HOST_POWER_PROPERTIES {
             node.remove_property(name);
+        }
+    }
+    Ok(())
+}
+
+fn suppress_host_cpu_clock_defaults(source: &Fdt, guest: &mut FdtTree) -> AxVmResult {
+    let Some(cpus) = source.get_by_path("/cpus") else {
+        return Ok(());
+    };
+    let handles = phandle_index(source)?;
+    let mut cpu_clocks = BTreeSet::new();
+    // Ownership follows the physical CPU nodes, not the guest affinity list.
+    for &id in cpus.as_node().children() {
+        let Some(clocks) = source
+            .node(id)
+            .filter(|node| node.name().starts_with("cpu@"))
+            .and_then(|node| node.get_property("clocks"))
+        else {
+            continue;
+        };
+        cpu_clocks.extend(
+            clock_specifiers(source, &handles, id, clocks)?
+                .into_iter()
+                .filter(|clock| *clock != [0; 4]),
+        );
+    }
+    if cpu_clocks.is_empty() {
+        return Ok(());
+    }
+
+    for (id, path) in guest.node_paths() {
+        let Some(node) = guest.inner_mut().node_mut(id) else {
+            continue;
+        };
+        let Some(targets) = node.get_property("assigned-clocks") else {
+            continue;
+        };
+        let Some(source_id) = source.get_by_path_id(&path) else {
+            continue;
+        };
+        let host_owned: Vec<_> = clock_specifiers(source, &handles, source_id, targets)?
+            .into_iter()
+            .map(|clock| cpu_clocks.contains(clock))
+            .collect();
+        if !host_owned.contains(&true) {
+            continue;
+        }
+
+        // Linux skips a zero rate and an empty parent. Leave targets in place
+        // so an empty target never ends a parent assignment for a later slot.
+        if let Some(rates) = node.get_property("assigned-clock-rates") {
+            let mut rates = rates.clone();
+            for (rate, host_owned) in rates
+                .data
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(&host_owned)
+            {
+                if *host_owned {
+                    rate.fill(0);
+                }
+            }
+            node.set_property(rates);
+        }
+        if let Some(parents) = node.get_property("assigned-clock-parents") {
+            let mut retained = Vec::with_capacity(parents.data.len());
+            for (index, parent) in clock_specifiers(source, &handles, source_id, parents)?
+                .into_iter()
+                .enumerate()
+            {
+                if host_owned.get(index) == Some(&true) {
+                    retained.extend_from_slice(&[0; 4]);
+                } else {
+                    retained.extend_from_slice(parent);
+                }
+            }
+            node.set_property(Property::new("assigned-clock-parents", retained));
         }
     }
     Ok(())
@@ -1438,11 +1518,36 @@ mod tests {
 
     #[test]
     fn orangepi_5_plus_guest_fdt_does_not_expose_host_cpu_power_controls() {
-        let host = Fdt::from_bytes(include_bytes!(concat!(
+        let mut host = Fdt::from_bytes(include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../os/axvisor/configs/board/orangepi-5-plus.dtb"
         )))
         .unwrap();
+        // A provider shared by a CPU outside guest affinity and by other consumers.
+        // Its two argument cells distinguish clocks even when the first argument matches.
+        let handle = crate::boot::fdt::core::tree::next_free_phandle(&[&host]).unwrap();
+        let provider = host.add_node(host.root_id(), Node::new("test-clock-provider"));
+        let out_of_affinity = host.get_by_path_id("/cpus/cpu@400").unwrap();
+        for (id, name, cells) in [
+            (out_of_affinity, "clocks", &[handle, 7, 3][..]),
+            (provider, "phandle", &[handle]),
+            (provider, "#clock-cells", &[2]),
+            (
+                provider,
+                "assigned-clocks",
+                &[handle, 7, 1, 0, handle, 7, 3, handle, 7, 2, handle, 7, 4],
+            ),
+            (provider, "assigned-clock-rates", &[100, 0, 800, 200]),
+            (
+                provider,
+                "assigned-clock-parents",
+                &[handle, 8, 1, 0, handle, 8, 3, handle, 8, 2],
+            ),
+        ] {
+            let mut property = Property::new(name, Vec::new());
+            property.set_u32_ls(cells);
+            host.node_mut(id).unwrap().set_property(property);
+        }
         let vm_cfg = AxVMConfig::new(AxVMConfigParams {
             phys_cpu_ls: PhysCpuList::new(1, Some(std::vec![0]), None),
             pass_through_devices: std::vec![HostDeviceAssignment {
@@ -1464,6 +1569,26 @@ mod tests {
         let guest = Fdt::from_bytes(&dtb).unwrap();
         // Resource extraction reparses the filtered firmware before installing devices.
         find_all_passthrough_devices(&vm_cfg, &guest).unwrap();
+        assert!(guest.get_by_path("/cpus/cpu@400").is_none());
+        let provider = guest.get_by_path("/test-clock-provider").unwrap().as_node();
+        for (name, expected) in [
+            (
+                "assigned-clocks",
+                &[handle, 7, 1, 0, handle, 7, 3, handle, 7, 2, handle, 7, 4][..],
+            ),
+            ("assigned-clock-rates", &[100, 0, 0, 200]),
+            (
+                "assigned-clock-parents",
+                &[handle, 8, 1, 0, 0, handle, 8, 2],
+            ),
+        ] {
+            let actual: Vec<_> = provider
+                .get_property(name)
+                .unwrap()
+                .get_u32_iter()
+                .collect();
+            assert_eq!(actual, expected, "{name}");
+        }
         let cpu = guest.get_by_path("/cpus/cpu@0").unwrap().as_node();
 
         for property_name in [

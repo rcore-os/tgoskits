@@ -334,6 +334,23 @@ mod tests {
         fdt.node_mut(unrelated)
             .unwrap()
             .set_property(cells("phandle", &[2]));
+        let pin_group = fdt.add_node(fabric, Node::new("pin-group"));
+        fdt.node_mut(pin_group)
+            .unwrap()
+            .set_property(cells("phandle", &[3]));
+        let pin_configs = [("pin-config-a", 4), ("pin-config-b", 5)].map(|(name, handle)| {
+            let node = fdt.add_node(fabric, Node::new(name));
+            fdt.node_mut(node)
+                .unwrap()
+                .set_property(cells("phandle", &[handle]));
+            node
+        });
+        fdt.node_mut(device)
+            .unwrap()
+            .set_property(cells("pinctrl-0", &[3]));
+        fdt.node_mut(pin_group)
+            .unwrap()
+            .set_property(cells("rockchip,pins", &[0, 7, 2, 4, 2, 9, 0, 5]));
         let selected =
             find_all_passthrough_devices_from_paths(&["/device".into()], &[], &fdt).unwrap();
         assert!(selected.contains(&"/fabric/iommu".into()));
@@ -343,9 +360,24 @@ mod tests {
         let bytes = super::super::create::create_guest_fdt(&fdt, &selected, &cfg, &[]).unwrap();
         let guest = Fdt::from_bytes(&bytes).unwrap();
         assert!(guest.get_by_path_id("/fabric/iommu").is_some());
+        for path in ["/fabric/pin-config-a", "/fabric/pin-config-b"] {
+            assert!(guest.get_by_path_id(path).is_some(), "missing {path}");
+        }
         assert!(guest.get_by_path_id("/fabric/unrelated").is_none());
         assert!(!selected.contains(&"/fabric/unrelated".into()));
         let selectors = ["/device".into()];
+        fdt.node_mut(pin_configs[1])
+            .unwrap()
+            .set_property(cells("reg", &[0, 0x1000, 0x100]));
+        assert!(find_all_passthrough_devices_from_paths(&selectors, &[], &fdt).is_err());
+        fdt.node_mut(pin_configs[1]).unwrap().remove_property("reg");
+        for malformed in [[0, 7, 2, 0].as_slice(), &[0, 7, 2, 4, 2, 9, 0]] {
+            fdt.node_mut(pin_group)
+                .unwrap()
+                .set_property(cells("rockchip,pins", malformed));
+            assert!(find_all_passthrough_devices_from_paths(&selectors, &[], &fdt).is_err());
+        }
+        fdt.node_mut(device).unwrap().remove_property("pinctrl-0");
         assert!(
             find_all_passthrough_devices_from_paths(&selectors, &["/fabric/iommu".into()], &fdt)
                 .is_err()

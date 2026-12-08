@@ -118,11 +118,10 @@ ROC 部署固件会在交接时追加自身控制 DTB 的参数，控制 DTB 中
 ## 机器人单客户机交互
 
 单客户机应用位于 `apps/axvisor/normal/board-ballpick-robot/robot-real-linux` 和
-`apps/axvisor/normal/board-ballpick-robot/robot-real-starry`。两者由单个客户机通过 USB
-使用摄像头 `0ac8:0346` 和 Feetech 控制器 `1a86:55d3`，用
-`./run_single_pick.sh auto 0` 启动完整捡球程序，两种客户机均使用 root Shell。
-CI 另用 `FEETECH_DEV=auto ./run_single_pick_ci_once.sh 28.0` 执行有限测试流程。
-USB 控制器可能呈现 USB 串口节点，但不使用 SoC UART6 `/dev/ttyS6`。
+`apps/axvisor/normal/board-ballpick-robot/robot-real-starry`。两者都使用 USB 摄像头
+`0ac8:0346` 和接在 SoC UART6 `/dev/ttyS6` 上的 Feetech 执行器。
+两种客户机都在 root Shell 用 `./run_single_pick.sh /dev/ttyS6 0` 启动完整捡球程序。
+CI 用 `FEETECH_DEV=/dev/ttyS6 ./run_single_pick_ci_once.sh 28.0` 执行有限测试流程。
 
 人工入口分别见
 [Linux 机器人说明](../../../../apps/axvisor/normal/board-ballpick-robot/robot-real-linux/README.md) 和
@@ -142,18 +141,43 @@ Linux 和 StarryOS 单客户机交互启动通过 `/usr/bin/setsid --fork --wait
 StarryOS 控制终端。其 `/usr/bin/setsid` 必须位于独立客户机根盘内部；
 宿主或原生 Linux 上的工具不能代替该依赖。Zephyr 的执行器串口使用分配给该客户机的 UART6。
 
-两个应用默认 `board_type = "BallPick-Robot"`，宿主使用 `/dev/mmcblk0p2`，
+两个应用的交互和 smoke 配置声明 `board_type = "OrangePi-5-Plus-Robot-UART6"`，Nightly 从 TOML 选板，
+不使用 `--board-type` 覆盖。原生 StarryOS 使用相同板型，三个 job 由板卡服务按物理实例租约互斥。
+宿主使用 `/dev/mmcblk0p2`，
 客户机通过 `virtio-blk` 挂载自己的 ext4 镜像，Linux 根设备为 `/dev/vda`，
-StarryOS 的 `RootSpec` 使用 `root=/dev/sda` 选择第一块盘，不能直接套用 Linux VirtIO 设备名。
+StarryOS 的 `RootSelector` 用 `root=/dev/vda` 选择第一块 VirtIO 磁盘，`/dev/sda` 对应 AHCI 磁盘。
 Linux 和 StarryOS 分别复用 `/guest/rootfs-aarch64-orangepi-jammy-0.img` 与
 `/guest/rootfs-aarch64-orangepi-jammy-1.img`，运行包部署步骤见各应用 README。
 `devices.disabled` 必须排除 `/mmc@fe2c0000`、`/mmc@fe2e0000`，让物理存储继续归宿主所有；
 不能只改 `root=` 而继续直通根盘控制器，也不能同时 loop 挂载正在运行的客户机镜像。
 StarryOS 客户机构建需启用 `ax-driver/virtio-blk`，机器人程序、模型、标定和 `setsid`
 必须位于客户机镜像内，宿主同名文件不能替代。更换板卡时先核对根设备与资源文件。
-Linux 启动参数保留 `clk_ignore_unused`，避免关闭宿主 eMMC 镜像后端仍依赖的时钟。
-Linux 内核使用板端 `/guest/linux/orangepi-5-plus`，挂载独立 ext4 根，不加载
-只启动 BusyBox 的 initramfs。StarryOS 的 `guest.toml` 引用工作区生成的
+Linux 启动参数保留 `clk_ignore_unused`。Linux 的 `devices.disabled` 还排除 SDIO 控制器 `/mmc@fe2d0000`；
+在 `/power-management@fd8d8000/power-controller` 下排除 SDIO 的 `power-domain@37` 和宿主
+`/mmc@fe2c0000` 使用的 SDMMC `power-domain@40`，避免客户机启动时尝试关闭这两个域。
+若 Linux BSP 报 `panic_on_set_idle`、`sdio`、`target_idle=1`，先核对派生客户机设备树是否排除了 SDIO 控制器和 `power-domain@37`。
+若已挂载 `/dev/vda`，但 UART6 或 USB VBUS 固定稳压器探测异常，检查实际会话 DTB 和派生客户机
+FDT 中消费者的 `pinctrl-0` 及其指向的引脚组。Rockchip `rockchip,pins` 每组为
+`<bank pin mux config-phandle>`，只有第四格引用 pinconf；AxVM 随依赖闭包保留该节点，
+不因此授予寄存器或中断资源，也不直通整个 pinctrl 子树。用 UART6 启用版与原始版参考 DTB
+离线对照时，两版的 USB VBUS pinconf 都应可解析，但原始版禁用的 UART6 不应投影。
+
+即使 UART6 已启用且引脚配置可解析，Linux BSP 也可能报 `clock rate not defined`，两路 USB Combo PHY
+同时报 `unsupported refclk freq 0`，随后 `fc400000.usb` 探测失败。先检查派生 FDT 中是否有
+`/clocks/xin24m`：RK3588 CRU 按名字解析这个父时钟，CRU 节点没有指向它的 `clocks` 引用，
+通用 phandle 闭包不会补上这种依赖。Linux 用例仅显式保留会话 DTB 中原有的 24 MHz `fixed-clock`
+节点（无 MMIO/IRQ）。离线保留该节点并不能证明实板时钟选择、串口或摄像头已经恢复。
+
+如果 SCMI 首通道报 `-22` 且 NPU 时钟未就绪，检查派生 FDT 中 `/firmware/scmi:shmem`
+是否解析到 `/sram@10f000/sram@0`，以及现有地址解析是否只生成一条 `0x10f000`、长度 `0x100`
+的共享内存记录；保留确切子节点，不直通整棵 SRAM 子树。BSP 注册 SCMI 时钟会应用
+`assigned-clocks` 的启动默认值。派生树按源树全部物理 CPU 的完整时钟引用跳过对应速率和父时钟赋值，
+保持表中非 CPU 槽位及 NPU 200 MHz 默认值不变。该过滤不适用于显式提供的 FDT，也不是 SCMI 请求隔离。
+离线通过只证明设备树引用闭合，不代表真板驱动已完成探测。
+若 Linux 已识别 `/dev/vda` 却在挂载时读盘失败，用宿主 Info 日志复现，按 `Ctrl+X`、`h` 返回宿主以取回暂存日志。若看到 `virtio-blk read` 前的物理 DWMMC 超时，先核对宿主存储的电源域与客户机的设备树，再检查镜像与 VirtIO 队列。
+Linux 单客户机使用板端 `/guest/linux/orangepi-5-plus-6.1.99-robot-virtio`。
+内核须内建 `CONFIG_VIRTIO_MMIO`、`CONFIG_VIRTIO_BLK` 与 `CONFIG_EXT4_FS`，以便直接挂载独立 ext4 根。
+StarryOS 的 `guest.toml` 引用工作区生成的
 `target/aarch64-unknown-none-softfloat/release/starryos.bin`，须先执行：
 
 ```bash
@@ -164,15 +188,16 @@ cargo xtask starry build --config apps/axvisor/normal/board-ballpick-robot/robot
 `smoke/guest-builds.toml` 通过 `host_prepare` 执行同一构建，失败时不得继续打包宿主，
 不能依赖其他 CI 任务留下的 `starryos.bin`。
 
-USB 单客户机使用默认宿主设备树，不附加 UART6 叠加层、不执行 UART6 寄存器初始化。
-`guest_type = "passthrough"` 与空 `devices.passthrough` 选择默认设备基线，保留
-USB、NPU 及其依赖，再显式排除两个 MMC 控制器；StarryOS 继续显式排除 PCI 主桥。物理串口和机器中断
-provider 仍由宿主设备保护策略约束，不能为方便 USB 控制而显式分配宿主控制台。
+宿主和客户机不再显式指定设备树。板卡服务须提供宿主和客户机共同依赖的标准会话 DTB：`/serial@feb90000`（UART6，`serial6`）的
+`status` 须为 `okay`，并保留 UART2 `/serial@feb50000`（`serial2`）作为控制台。
+仓库未核验服务实际下发的设备树内容；运行包部署契约见各应用 README 的「运行前确认」章节。
+`uboot_cmd` 初始化 UART6_M1 的时钟、复位和引脚。`devices.passthrough` 显式分配
+`/aliases`、`/serial@feb90000`、USB、NPU 及依赖。UART2 控制台和机器中断控制器由宿主继续管理。
 
 板端运行目录为 `/home/orangepi/robot/aka-rk3588-single`，使用 `bin/tennis`、
 `lib/`、模型、`run_single_pick.sh` 和本机真实标定，自动测试另用 `run_single_pick_ci_once.sh`。优先复用现有程序，
 不要把旧 `build/tennis` 入口或 virtual 链路的 FT232 回环当作 real 机器人入口。
-控制器枚举不等于执行器可用，须由应用完成车轮双向反馈、机械臂流程和安全停止。
+先用 `test-feetech /dev/ttyS6 scan` 验证实际串口响应，再由应用完成车轮双向反馈、机械臂流程和安全停止。
 自动测试先匹配最终 `[ROBOT_CI] RESULT=PASS attempts=1/2`，再由无命令的结果步骤
 等待 `ROBOT_CHECK_EXIT=0`，确认启动器返回成功且 `sync` 完成。非零状态或总超时必须
 使检查失败；只有发送 `sync` 的步骤会在命令发送后提前结束，不能用它证明同步完成。

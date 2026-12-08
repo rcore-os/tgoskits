@@ -1,18 +1,17 @@
-# AxVisor Linux 单客户机 USB 捡球应用
+# AxVisor Linux 单客户机捡球应用
 
 本应用在 RK3588 板卡上启动单个 Linux 客户机，由客户机通过 USB 摄像头采集图片、
-使用 NPU 推理，并通过 Feetech USB 控制器驱动车轮和机械臂。宿主启动、手工检查与
+使用 NPU 推理，并通过 SoC UART6 驱动车轮和机械臂。宿主启动、手工检查与
 自动用例共用本目录的构建和客户机配置。
 
 ## 1. 应用用途
 
-本例运行板端已有的完整捡球程序，持续完成网球识别、靠近、抓取、寻找收集桶和放球。USB 摄像头为 `0ac8:0346`，Feetech 控制器为 `1a86:55d3`。
+本例运行板端已有的完整捡球程序，持续完成网球识别、靠近、抓取、寻找收集桶和放球。USB 摄像头为 `0ac8:0346`，Feetech 执行器总线连接 SoC UART6。
 
 ### 1.1 控制链路
 
-使用 `FEETECH_DEV=auto` 让程序选择 USB 控制器，不使用 SoC UART6 `/dev/ttyS6`。
-USB 控制器可能呈现 USB 串口节点，实际控制设备由运行包自动识别；只看到枚举结果
-不能证明电机响应正常。程序在同一客户机中执行感知和控制，无需 Zephyr 或 IVSHMEM 对端。
+运行包使用 `FEETECH_DEV=/dev/ttyS6` 打开执行器串口。设备节点出现后，用 `test-feetech`
+扫描验证电机回包。程序在同一客户机中执行感知和控制，无需 Zephyr 或 IVSHMEM 对端。
 
 ### 1.2 运行条件
 
@@ -27,8 +26,13 @@ USB 控制器可能呈现 USB 串口节点，实际控制设备由运行包自�
 
 ### 2.1 客户机内核
 
-客户机读取板端已有的 `/guest/linux/orangepi-5-plus`，要求内核包含 RK3588 的
-USB、UVC、RKNPU 和 VirtIO 块设备驱动。它挂载独立镜像中的 Ubuntu 根，
+客户机通过 `kernel_path` 读取板端的 `/guest/linux/orangepi-5-plus-6.1.99-robot-virtio`。
+使用 Orange Pi 的 6.1.99 Rockchip BSP（`f6eedab0cbe9`）和
+`orangepi-build` 的 `linux-rockchip-rk3588-current.config`（`6e854749e4bc`）构建，
+保留 USB、UVC、RKNPU，并将 `CONFIG_VIRTIO_MMIO`、`CONFIG_VIRTIO_BLK` 和 `CONFIG_EXT4_FS`
+设为 `y`。根盘驱动须在挂载 `/dev/vda` 前可用。把构建得到的 `arch/arm64/boot/Image`
+部署到上述专用路径，并使用 `scripts/extract-ikconfig` 和 `sha256sum` 核对产物。
+客户机挂载独立镜像中的 Ubuntu 根，
 不加载只进入 BusyBox 的 initramfs。板端内核与镜像内 `/lib/modules` 应配套。
 启动参数挂载 `/proc`、`/sys`，再通过 `/usr/bin/setsid --fork --wait --ctty` 建立 root 控制台 Shell，
 无需依赖镜像内的用户密码或自动登录配置。
@@ -44,8 +48,7 @@ USB、UVC、RKNPU 和 VirtIO 块设备驱动。它挂载独立镜像中的 Ubunt
 ```bash
 findmnt -n -o SOURCE,FSTYPE /
 lsusb -d 0ac8:0346
-lsusb -d 1a86:55d3
-ls -l /guest/linux/orangepi-5-plus
+ls -l /guest/linux/orangepi-5-plus-6.1.99-robot-virtio
 ls -l /home/orangepi/robot/aka-rk3588-single/bin/tennis
 ls -l /home/orangepi/robot/aka-rk3588-single/run_single_pick.sh
 ls /home/orangepi/robot/aka-rk3588-single/config
@@ -54,13 +57,33 @@ ls /home/orangepi/robot/aka-rk3588-single/config
 程序、脚本、运行库、模型与标定均准备好后释放原生 Linux 会话，再运行 AxVisor。
 无需向板端复制宿主或客户机内核；运行器通过会话加载本地构建的宿主。
 
+运行包取自版本化上游发布包 [aka-rk3588 single-v0.1.0](https://github.com/bullhh/aka-rk3588/releases/tag/single-v0.1.0)，
+部署前先核对发布归档与原始脚本的校验值。两个客户机镜像中已有的 `run_single_pick_ci_once.sh` 应支持
+UART6 就绪判定，即等待 USB 摄像头 `0ac8:0346` 与 `FEETECH_DEV=/dev/ttyS6` 同时就绪。仓库不随附该替换脚本，
+按镜像的既有状态分两种情况处理：
+
+- 运行包目录已存在：逐个离线挂载对应镜像（Linux 用 `jammy-0.img`，StarryOS 用 `jammy-1.img`；
+  本应用为 `jammy-0.img`），挂载期间不得有客户机使用该镜像。只备份并替换
+  `<挂载点>/home/orangepi/robot/aka-rk3588-single/run_single_pick_ci_once.sh`，保留该目录下的其他文件与
+  `config/` 本机标定，`sync` 后卸载。此时不按 2.3 节重新部署整个目录。
+- 首次制作镜像：按 [2.3 根盘镜像](#23-根盘镜像) 部署，并要求复制源
+  `/home/orangepi/robot/aka-rk3588-single` 中的 `run_single_pick_ci_once.sh` 已经是 UART6 版本；
+  复制源不满足该判定时，先在板端替换该脚本再执行 2.3 节。
+
 ### 2.3 根盘镜像
 
-宿主独占 eMMC 及其文件系统，客户机仅访问自己的 ext4 镜像。
-客户机配置的 `devices.disabled` 排除 `/mmc@fe2c0000` 和 `/mmc@fe2e0000`，
-`devices.virtual` 使用现有 `virtio-blk` 文件后端提供 `/dev/vda`。
-USB 摄像头、NPU 和 Feetech USB 控制器仍按原有配置直通。Linux 启动参数保留
-`clk_ignore_unused`，避免客户机关闭宿主 eMMC 后端仍依赖的时钟。
+宿主独占物理 MMC，客户机通过 `devices.virtual` 的 `virtio-blk` 文件后端在 `/dev/vda` 访问自己的 ext4 镜像。
+`devices.disabled` 保留对 `/mmc@fe2c0000`、`/mmc@fe2e0000` 的排除，并排除 SDIO 控制器 `/mmc@fe2d0000`。
+在 `/power-management@fd8d8000/power-controller` 下，保留对 SDMMC 的 `power-domain@40`（`/mmc@fe2c0000`）的排除，
+并排除 SDIO 的 `power-domain@37`（`/mmc@fe2d0000`）。这可避免客户机启动时尝试关闭这些电源域；
+Linux BSP 尝试将 `sdio` 设为空闲（`target_idle=1`）时曾触发 `panic_on_set_idle`。
+Linux 启动参数保留 `clk_ignore_unused`，以保留宿主存储依赖的时钟。客户机直通 USB 摄像头、NPU 和 UART6。
+Linux 客户机还显式保留会话 DTB 的 `/clocks/xin24m`（24 MHz）；BSP 的 CRU 按名称查找这个根时钟，UART6 和 USB 参考时钟排障时应先确认它仍在派生树中。
+
+若 BSP 报 SCMI 首通道 `-22` 且 NPU 等不到时钟，先确认派生 FDT 的 `/firmware/scmi:shmem`
+指向显式保留的 `/sram@10f000/sram@0`，并由现有地址解析得到 `0x10f000`、长度 `0x100`。
+派生树保留 SCMI 时钟服务及 NPU 的 200 MHz 默认值，但跳过宿主 CPU 时钟的启动速率和父时钟赋值。
+这不限制客户机自行发送的 SCMI 请求；通道及 NPU 驱动是否正常仍需实板确认。
 
 复用板端已有的客户机镜像，保留配套 Ubuntu 用户态、内核模块及 `/usr/bin/setsid`，
 仅向镜像部署本机机器人运行包。Linux 使用 `jammy-0.img`，StarryOS 使用 `jammy-1.img`。
@@ -91,8 +114,14 @@ ROOTFS
 
 ## 3. 启动
 
-工作站命令从 TGOSKits 仓库根目录执行。将 `<板卡类型>`、`<服务地址>`、`<端口>`
-替换为实际值；默认机器人板型为 `BallPick-Robot`。PATH 中应有 AArch64 musl 工具链。
+工作站命令从 TGOSKits 仓库根目录执行，PATH 中应有 AArch64 musl 工具链。
+交互和自动入口均从 TOML 读取 `board_type = "OrangePi-5-Plus-Robot-UART6"`，无需覆盖板型。
+
+宿主与客户机配置不再显式指定设备树。板卡服务须为 `OrangePi-5-Plus-Robot-UART6` 提供启用了 UART6 的标准会话 DTB：
+`/serial@feb90000`（UART6，`serial6`）的 `status` 须为 `okay`，并保留 UART2
+`/serial@feb50000`（`serial2`）作为控制台。仓库未核验服务实际下发的设备树内容。
+客户机配置保留 `dtb_load_addr`，不再设置 `dtb_path`，并在
+`devices.passthrough` 中另列 `/aliases`，以保留客户机设备树中的 `serial2` 与 `serial6` 名称。
 
 ### 3.1 启动宿主
 
@@ -102,12 +131,12 @@ ROOTFS
 ```bash
 cargo xtask axvisor board \
   --config apps/axvisor/normal/board-ballpick-robot/robot-real-linux/build-aarch64-unknown-none-softfloat.toml \
-  --board-config apps/axvisor/normal/board-ballpick-robot/robot-real-linux/configs/uboot-shell.toml \
-  --board-type <板卡类型> --server <服务地址> --port <端口>
+  --board-config apps/axvisor/normal/board-ballpick-robot/robot-real-linux/configs/uboot-shell.toml
 ```
 
 `vm_configs` 打包 VM1 的配置，`axvisor.vm_start=1` 自动创建并启动它。
-客户机资源为1 vCPU，MPIDR `0x400`，合计 3 GiB 客户机内存，设备树采用宿主基线，不附加 UART6 专用设备树或初始化命令。
+客户机资源为1 vCPU，MPIDR `0x400`，合计 3 GiB 客户机内存。宿主和客户机依赖同一份会话 DTB，
+`uboot_cmd` 在启动时初始化执行器串口。
 
 ### 3.2 进入客户机
 
@@ -125,7 +154,7 @@ vm console 1
 ## 4. 运行捡球程序
 
 在客户机中确认运行包可访问，再启动完整捡球程序。运行前确认没有其他程序占用摄像头
-或执行器 USB 控制器。
+或执行器串口。
 
 ### 4.1 检查运行环境
 
@@ -139,7 +168,7 @@ ls /home/orangepi/robot/aka-rk3588-single/config
 ```
 
 任一检查失败时先核对客户机镜像和镜像内的部署目录。客户机以 root 运行，
-可以直接访问 USB 设备节点。
+可以直接访问摄像头和执行器设备节点。
 
 ### 4.2 执行完整捡球程序
 
@@ -147,10 +176,10 @@ ls /home/orangepi/robot/aka-rk3588-single/config
 
 ```sh
 cd /home/orangepi/robot/aka-rk3588-single
-./run_single_pick.sh auto 0
+./run_single_pick.sh /dev/ttyS6 0
 ```
 
-`auto` 自动选择 Feetech USB 控制器，`0` 指定摄像头索引。脚本加载包内运行库和模型，
+`/dev/ttyS6` 选择执行器串口，`0` 指定摄像头索引。脚本加载包内运行库和模型，
 启动 `bin/tennis`，持续执行识别、靠近、抓球和放球流程，直到人工停止或发生不可恢复错误。
 
 ## 5. 运行现象
@@ -169,14 +198,13 @@ cd /home/orangepi/robot/aka-rk3588-single
 
 ## 7. 自动测试
 
-CI 使用 `run_single_pick_ci_once.sh 28.0` 执行有限流程，检查两个性能窗口、执行器反馈
+CI 使用 `FEETECH_DEV=/dev/ttyS6 ./run_single_pick_ci_once.sh 28.0` 执行有限流程，检查两个性能窗口、执行器反馈
 和安全停止；`28.0` 是测试帧率门槛。该流程用于测试，可能使用模拟球就绪条件。
 需要运行自动测试时，按测试要求架空车轮，并从工作站仓库根目录执行：
 
 ```bash
 cargo xtask axvisor app board -g normal \
-  -t board-ballpick-robot/robot-real-linux \
-  --board-type <板卡类型> --server <服务地址> --port <端口>
+  -t board-ballpick-robot/robot-real-linux
 ```
 
 测试先匹配启动器最终的 `[ROBOT_CI] RESULT=PASS attempts=1/2`，再等待

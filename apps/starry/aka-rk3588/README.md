@@ -13,18 +13,15 @@
 | 链路 | 固定入口 | 固定部署目录 | 用途 |
 | --- | --- | --- | --- |
 | virtual | `run_vision_usb_ci_once.sh` | `/home/orangepi/robot-ci/aka-rk3588-virtual` | 真实 UVC 摄像头、RKNN YOLO 推理、FT232 `0403:6001` TX/RX 回环 |
-| real 原生 StarryOS | `run_robot_ci_once.sh` | `/home/orangepi/robot-ci/aka-rk3588` | 摄像头、RKNPU、USB 机器人控制器与车轮/机械臂完整控制 |
-| real AxVisor Linux / StarryOS | `run_single_pick_ci_once.sh` | 客户机镜像内 `/home/orangepi/robot/aka-rk3588-single` | 摄像头、RKNPU、USB 机器人控制器与车轮/机械臂抓放动作流程 |
+| real 原生 StarryOS | `run_robot_ci_once.sh` | `/home/orangepi/robot-ci/aka-rk3588` | 摄像头、RKNPU、UART6 执行器与车轮/机械臂完整控制 |
+| real AxVisor Linux / StarryOS | `run_single_pick_ci_once.sh` | 客户机镜像内 `/home/orangepi/robot/aka-rk3588-single` | USB 摄像头、RKNPU、UART6 执行器与车轮/机械臂抓放动作流程 |
 
 virtual 链路没有机械控制代码，也不打开 SoC UART6 `/dev/ttyS6`。它只证明摄像头到
 NPU 的推理链路和 FT232 物理回环；回环帧原样返回不能证明控制器、伺服器或机械动作
 正确。
 
-real 链路使用原 USB 摄像头 `0ac8:0346` 和 USB 控制器 `1a86:55d3`。原生 Starry 直接
-运行 `FEETECH_DEV=auto ./run_robot_ci_once.sh 28.0`；AxVisor Linux 和 StarryOS guest
-在 root Shell 中运行 `FEETECH_DEV=auto ./run_single_pick_ci_once.sh 28.0`。
-三种场景都不使用 SoC UART6 `/dev/ttyS6`；
-USB 控制器仍可能在系统中呈现 USB 串口节点。VM 配置也不注入额外的 UART6 设备选择。
+real 链路都使用 USB 摄像头 `0ac8:0346`，并通过 SoC UART6 控制执行器。原生 Starry 运行 `FEETECH_DEV=/dev/ttyS6 ./run_robot_ci_once.sh 28.0`；
+AxVisor Linux 和 StarryOS 客户机在 root Shell 中运行 `FEETECH_DEV=/dev/ttyS6 ./run_single_pick_ci_once.sh 28.0`。
 
 ## 2. CI 矩阵
 
@@ -36,25 +33,32 @@ AxVisor Nightly 覆盖，普通 CI 的 Starry 检查不再重复运行单客户�
 | --- | --- | --- | --- | --- |
 | `test-starry-self-hosted-board-orangepi-5-plus` | 普通 CI | `orangepi-5-plus` | `OrangePi-5-Plus` | 运行原生 StarryOS board suites；不再重复执行单客户机 AxVisor Linux 和 Starry smoke |
 | `test-orangepi-5-plus-robot-axvisor-guests` | 普通 CI | `orangepi-5-plus-robot`、`orangepi-5-plus-robot-starry`、`orangepi-5-plus-robot-linux` | `OrangePi-5-Plus` | 同一 runner 先运行 virtual Starry suites，再用共享 AxVisor 构建运行 Linux 和 StarryOS guest |
-| `test-orangepi-5-plus-robot-real-native-starryos` | AxVisor Nightly | `orangepi-5-plus-robot-real` | `OrangePi-5-Plus-robot` | 原生 StarryOS 完整机器人流程 |
-| `test-orangepi-5-plus-robot-real-axvisor-starryos` | AxVisor Nightly | `orangepi-5-plus-robot-real-starry` | `BallPick-Robot` | `board-ballpick-robot/robot-real-starry` 单客户机硬件动作流程 |
-| `test-orangepi-5-plus-robot-real-axvisor-linux` | AxVisor Nightly | `orangepi-5-plus-robot-real-linux` | `BallPick-Robot` | `board-ballpick-robot/robot-real-linux` 单客户机硬件动作流程 |
+| `test-orangepi-5-plus-robot-real-native-starryos` | AxVisor Nightly | `orangepi-5-plus-robot-real` | `OrangePi-5-Plus-Robot-UART6` | 原生 StarryOS 完整机器人流程 |
+| `test-orangepi-5-plus-robot-real-axvisor-starryos` | AxVisor Nightly | `orangepi-5-plus-robot-real-starry` | `OrangePi-5-Plus-Robot-UART6` | `board-ballpick-robot/robot-real-starry` 单客户机硬件动作流程 |
+| `test-orangepi-5-plus-robot-real-axvisor-linux` | AxVisor Nightly | `orangepi-5-plus-robot-real-linux` | `OrangePi-5-Plus-Robot-UART6` | `board-ballpick-robot/robot-real-linux` 单客户机硬件动作流程 |
 
-三条 real 夜测分别使用独立 job、超时和日志。原生 StarryOS 使用 `run_robot_ci_once.sh 28.0`，
-两种 AxVisor 客户机使用 `run_single_pick_ci_once.sh 28.0`，均设置 `FEETECH_DEV=auto`。
+三条 real 夜测分别使用独立 job、超时和日志。原生 StarryOS 使用 `FEETECH_DEV=/dev/ttyS6 ./run_robot_ci_once.sh 28.0`。
+两个 AxVisor 客户机使用 `FEETECH_DEV=/dev/ttyS6 ./run_single_pick_ci_once.sh 28.0`。
 矩阵关闭 fail-fast，单场景失败不取消
 其他场景；最终汇总仍要求全部成功。
 
 三条 virtual 检查使用普通 `OrangePi-5-Plus` 板卡类型。部署前需确认候选板带 UVC
 摄像头和 `0403:6001` FT232 回环接线。
 
-real 原生 StarryOS 的板卡配置仍申请 `board_type = "OrangePi-5-Plus-robot"`；
-两种 AxVisor real 客户机的 smoke 配置申请 `board_type = "BallPick-Robot"`。
+三条 real 用例都从各自的板卡配置读取 `board_type`，Nightly 命令不使用 `--board-type` 覆盖。
 `board selector` 用于选择仓库用例，`board_type` 用于申请物理板卡，两者不能混用。
+
+三条 real 用例都不再显式加载设备树，均依赖板卡服务提供启用了 UART6 的标准会话 DTB。会话 DTB 须将
+`/serial@feb90000`（UART6，`serial6`）的 `status` 设为 `okay`，并保留 UART2
+`/serial@feb50000`（`serial2`）作为控制台；仓库未核验服务实际下发的设备树内容。
+三条用例仍在 U-Boot 中执行同一组 UART6_M1 时钟、复位与引脚路由命令。
 
 CI 清单中，三条 virtual 检查使用 `resource_group = "orangepi-5-plus"`，
 三条 real 检查的 CI 清单仍使用 `resource_group = "orangepi-5-plus-robot"`。
-该字段用于调度互斥，实际申请的物理板型由各板卡配置的 `board_type` 决定。
+该字段是保留的清单字段，不构成 GitHub 侧的互斥：矩阵模板按 `run_id` 与 `matrix.id` 为每个
+matrix 条目单独分组，`max_parallel` 默认 256，因此申请同一板型的 Nightly job 可以同时被派发。
+板卡服务按物理实例租约互斥：三个 real job 申请同一板型，租用同一物理板时串行。
+以上只描述这三条 real Nightly job 的派发与租约，不对其他工作流作推断。
 
 ## 3. 客户机内核与根文件系统
 
@@ -118,7 +122,7 @@ awk 输出，不能避免输入缓冲造成的集中打印。其他 awk 继续�
 | --- | --- | --- |
 | UVC 采集 / JPEG 解码 / RKNN 推理 | 覆盖 | 覆盖 |
 | FT232 TX/RX 回环 | 覆盖 | 不适用 |
-| USB 相机 `0ac8:0346` 与控制器 `1a86:55d3` | 不声明 | 覆盖 |
+| USB 相机 `0ac8:0346` 和执行器链路 | 不声明固定设备 | 原生 StarryOS 与 AxVisor 客户机都使用 UART6 |
 | 车轮、机械臂和停车流程 | 不驱动 | 覆盖完整控制流程 |
 | 抓球成功率、长期稳定性、急停 | 不覆盖 | 只覆盖单次完整流程 |
 
@@ -175,6 +179,8 @@ AxVisor 的 `run_single_pick_ci_once.sh` 可使用模拟就绪条件驱动真实
 
 更换 real 程序版本时，`source.env` 中的提交号、源码归档 SHA256 和二进制 SHA256
 必须一起更新。该包供原生 StarryOS 使用，部署到 `/home/orangepi/robot-ci/aka-rk3588` 由人工完成。
+原生 StarryOS 现在以 `FEETECH_DEV=/dev/ttyS6` 启动，部署前提是板上启动器支持显式 `/dev/ttyS6`
+并保留 USB 相机预检。现有预部署的包满足该前提，CI 不会自动部署新版本。
 AxVisor 两种 real 客户机使用镜像内的 `/home/orangepi/robot/aka-rk3588-single` 及其
 `run_single_pick_ci_once.sh`，按第 3 节链接的各应用说明准备，不能直接套用本目录的
 打包脚本和旧部署目录。CI 不自动打包、编译或部署。

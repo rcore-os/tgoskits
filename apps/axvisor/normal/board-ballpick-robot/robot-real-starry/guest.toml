@@ -18,8 +18,8 @@ dtb_load_addr = 0x4000_0000
 # /chosen bootargs and starts systemd as PID 1, which StarryOS cannot bring up.
 # Keep PID 1 waiting while a new session leader acquires the console tty.
 # The interactive shell can then deliver Ctrl+C to foreground applications.
-# The host retains eMMC; the guest mounts its private ext4 image over VirtIO.
-cmdline = 'root=/dev/sda rw console=ttyS2,1500000 earlycon=uart8250,mmio32,0xfeb50000 rootwait rootfstype=ext4 init=/bin/sh HOME=/root USER=root HOSTNAME=starry -- -c "cd /root; export PS1=$USER@$HOSTNAME:~#; exec /usr/bin/setsid --fork --wait --ctty /bin/sh -i"'
+# The host owns physical MMC; the guest mounts its private ext4 image over VirtIO.
+cmdline = 'root=/dev/vda rw console=ttyS2,1500000 earlycon=uart8250,mmio32,0xfeb50000 rootwait rootfstype=ext4 init=/bin/sh HOME=/root USER=root HOSTNAME=starry -- -c "cd /root; export PS1=$USER@$HOSTNAME:~#; exec /usr/bin/setsid --fork --wait --ctty /bin/sh -i"'
 
 # Keep a fixed 256 MiB region below 4 GiB for the kernel and DMA32 devices,
 # while allowing ordinary allocations to use the 2 GiB high-memory region.
@@ -28,10 +28,54 @@ memory_regions = [
     [0x2_4000_0000, 0x8000_0000, 0x7, 1],
 ]
 
-# Use the single-guest USB baseline for camera, NPU and actuator USB.
-# The machine keeps physical serial ports and architectural IRQ providers.
+# Pass through the USB camera path, NPU and UART6 actuator bus.
+# The machine provides the management UART and architectural interrupts.
 [devices]
-passthrough = []
+passthrough = [
+    # Keep the alias node so the guest device tree retains the serial2 and
+    # serial6 names its console and actuator paths rely on, as the adjacent
+    # PCIe guest does.
+    { path = "/aliases" },
+    { path = "/clock-controller@fd7c0000" },
+    { path = "/clocks/aclk_usb@fd7c08a8" },
+    { path = "/clocks/hclk_nvm@fd7c087c" },
+    { path = "/clocks/hclk_vo0@fd7c08dc" },
+    { path = "/clocks/hclk_vo1@fd7c08ec" },
+    { path = "/clocks/pclk_vo0_grf@fd7c08dc" },
+    { path = "/dma-controller@fea30000" },
+    { path = "/firmware/scmi/protocol@14" },
+    { path = "/i2c@fea90000" },
+    { path = "/i2c@fec80000" },
+    { path = "/iommu@fdab9000" },
+    { path = "/npu@fdab0000" },
+    { path = "/otp@fecc0000" },
+    { path = "/phy@fed80000" },
+    { path = "/phy@fed90000" },
+    { path = "/pinctrl/gpio@fd8a0000" },
+    { path = "/pinctrl/gpio@fec40000" },
+    { path = "/pinctrl/gpio@fec50000" },
+    { path = "/power-management@fd8d8000" },
+    { path = "/serial@feb90000" },
+    { path = "/spi@feb20000" },
+    { path = "/syscon@fd5d0000" },
+    { path = "/syscon@fd5d4000" },
+    { path = "/syscon@fd5d8000" },
+    { path = "/syscon@fd5dc000" },
+    # Extra Rockchip phandle providers the generic walker does not resolve.
+    { path = "/syscon@fd5a6000" },
+    { path = "/syscon@fd5ac000" },
+    { path = "/syscon@fd5b0000" },
+    { path = "/syscon@fd5c8000" },
+    { path = "/syscon@fd5cc000" },
+    { path = "/syscon@fd5f0000" },
+    { path = "/usb@fc800000" },
+    { path = "/usb@fc840000" },
+    { path = "/usb@fc880000" },
+    { path = "/usb@fc8c0000" },
+    { path = "/usbdrd3_0" },
+    { path = "/usbdrd3_1" },
+    { path = "/usbhost3_0" },
+]
 disabled = [
     { path = "/mmc@fe2c0000" },
     { path = "/mmc@fe2e0000" },

@@ -30,6 +30,8 @@ ITS 允许多实例。`its::install_registers()` 先按 profile 路径绑定；�
 
 这一限制作用于显式 DTB 的 CPU 替换路径。宿主完整派生设备树的 `create_guest_fdt()` 也会删除选中 CPU 上的 OPP、时钟、供电、PVTM、NVMEM 和 thermal cooling 绑定；Axvisor 继续转发 SCMI mailbox，以便客户机使用分配设备所需的时钟和供电服务。由于客户机 CPU 节点不再引用宿主 CPU 的 SCMI clock、OPP 和 regulator，标准 cpufreq 驱动没有宿主 CPU 调频入口，不会成为 CPU 电源轨的第二个所有者。本次不新增独立客户机直通设备的任意路径或 GPA 重定位配置；既有直通资源映射仍需遵循已有配置契约，不能把本次身份修复解释为该能力已经可用。
 
+派生树还需防止固件默认值在客户机启动时改动宿主 CPU。Linux 注册 SCMI 时钟提供者时会应用 `assigned-clock-rates` 和 `assigned-clock-parents`，不需要 CPU 节点上的 cpufreq 绑定。`create_guest_fdt()` 从未裁剪的宿主 CPU 节点识别物理时钟，按完整时钟引用抑制这些目标的默认赋值，并保留同一提供者上的其他设备时钟及其赋值顺序。RK3588 的 Linux 机器人用例仍可通过显式选择的 SCMI 共享内存访问 NPU 时钟；这项处理只约束自动应用的派生树默认值，不更改 SMC 转发权限，也不改写显式客户机 DTB 的时钟赋值。
+
 ### 2.2 失败与验证
 
 `phandle_index()` 拒绝重复、保留值、错误长度以及 `phandle` 与 `linux,phandle` 不一致的输入。最终运行期固件输出再次检查编号唯一性。它不是任意厂商 binding 的全树语义校验器；未改写的客户机属性仍由对应设备模型和客户机驱动的契约约束。

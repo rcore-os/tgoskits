@@ -130,24 +130,27 @@ FT232 传输通道由 board TOML 固定：原生 Starry 与 AxVisor + Starry 显
 `FTDI_TRANSPORT=usb`，AxVisor + Linux guest 显式设置 `FTDI_TRANSPORT=tty`。三条检查
 都只消费人工同版部署到固定目录的包，CI 不自动打包或部署。
 
-三条 real 检查使用板服务已注册的 `board_type = "OrangePi-5-Plus-robot"`，对应
-物理板 ID `OrangePi-5-Plus-robot-1`。其中原生 Starry 在普通 CI 运行，AxVisor +
-StarryOS guest 和 AxVisor + Linux guest 标记 `nightly_only`，只由 AxVisor Nightly
-调度。
+三条 real 检查由 AxVisor Nightly 调度，均从各自的板卡 TOML 申请
+`OrangePi-5-Plus-Robot-UART6`，清单命令不通过 `--board-type` 覆盖。
 
-资源组按物理板类型分开：三条 virtual 检查使用 `orangepi-5-plus`，三条 real 检查使用
-`orangepi-5-plus-robot`。
+三条 real 用例都不显式加载设备树，均依赖板卡服务提供启用了 UART6 的标准会话 DTB。
+会话 DTB 须将 `/serial@feb90000`
+（UART6，`serial6`）的 `status` 设为 `okay`，并保留 UART2 `/serial@feb50000`（`serial2`）
+作为控制台。仓库未核验服务实际下发的设备树内容。
 
-三条 real 检查都在固定目录 `/home/orangepi/robot-ci/aka-rk3588` 下运行
-`FEETECH_DEV=auto ./run_robot_ci_once.sh 28.0`；AxVisor Linux guest 通过
-`sudo -S env FEETECH_DEV=auto` 运行同一入口。它们使用原 USB 摄像头 `0ac8:0346` 和
-USB 控制器 `1a86:55d3`，不使用 SoC UART6 `/dev/ttyS6`，也不在 VM 配置中注入额外的
-UART6 设备选择；USB 控制器仍可能在系统中呈现 USB 串口节点。AxVisor 的两条检查都从文件
-加载客户机：StarryOS 使用当前 checkout 构建的内核，由 `vm_configs` 装入宿主 initramfs
-并安装到 `/guest/builtin/images`；Linux 使用板卡已有的
-`/guest/linux/orangepi-5-plus-6.1.99`、`root=/dev/mmcblk1p2`、`console=ttyS2`。
-real Linux 使用 USB 机器人板实测的
-`/dev/mmcblk1p2`；virtual 普通板仍为 `/dev/mmcblk0p2`。
+清单保留 `resource_group` 字段：三条 virtual 检查使用 `orangepi-5-plus`，
+三条 real 检查使用 `orangepi-5-plus-robot`。该字段不是 GitHub 侧的互斥键：矩阵模板按 `run_id`
+与 `matrix.id` 为每个 matrix 条目单独分组，`max_parallel` 默认 256，同一板型的 job 可以同时派发。
+板卡服务按物理实例租约互斥：三个 real job 申请同一板型，租用同一物理板时串行。
+
+原生 StarryOS 在 `/home/orangepi/robot-ci/aka-rk3588` 下通过 UART6 控制执行器，运行
+`FEETECH_DEV=/dev/ttyS6 ./run_robot_ci_once.sh 28.0`。两个 AxVisor 客户机同样通过 UART6 控制执行器，
+在各自的根盘内运行 `/home/orangepi/robot/aka-rk3588-single` 中适配 UART6 的
+`run_single_pick_ci_once.sh 28.0`。三条用例的摄像头均为 USB `0ac8:0346`。
+
+AxVisor 宿主继续管理物理 MMC。两个客户机通过 VirtIO 挂载各自的 ext4 根盘，根设备均为 `/dev/vda`。
+StarryOS 客户机使用当前工作区构建的内核，由 `vm_configs` 装入宿主 initramfs。
+Linux 客户机使用板端包含内建 VirtIO 驱动的 `/guest/linux/orangepi-5-plus-6.1.99-robot-virtio`。
 
 所有板卡检查都依赖人工部署：CI 不下载、编译、打包或部署应用。virtual 包由
 `apps/starry/aka-rk3588/prepare-vision-usb-source.sh` 和

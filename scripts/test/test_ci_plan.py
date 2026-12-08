@@ -1493,7 +1493,7 @@ command = "true"
         root = MODULE_PATH.parents[2]
         real_starry = (
             root
-            / "test-suit/starryos/board-orangepi-5-plus/robot-flow"
+            / "test-suit/starryos/board/orangepi-5-plus/robot-flow"
             / "board-orangepi-5-plus-robot-real.toml"
         )
         real_axvisor_starry = (
@@ -1507,6 +1507,10 @@ command = "true"
             / "board-orangepi-5-plus-robot-real-linux.toml"
         )
 
+        self.assertEqual(
+            tomllib.loads(real_starry.read_text())["board_type"],
+            "OrangePi-5-Plus-Robot-UART6",
+        )
         main = ci_plan.build_main_plan(self.upstream)
         starry_rows = self.assert_unique_ids(main["starry_matrix"]["include"])
         axvisor_rows = self.assert_unique_ids(main["axvisor_matrix"]["include"])
@@ -1535,6 +1539,13 @@ command = "true"
             command = nightly_rows[selection.template_id]["command"]
             self.assertEqual(command.count("cargo xtask"), 1)
             self.assertEqual(command.count("--board "), 1)
+            self.assertFalse(
+                any(
+                    token.startswith(("--board-type=", "-b")) or token == "--board-type"
+                    for token in shlex.split(command, comments=True)
+                ),
+                command,
+            )
 
         catalog = {
             check["id"]: check

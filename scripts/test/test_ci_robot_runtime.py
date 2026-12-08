@@ -50,19 +50,16 @@ class RobotRuntimeIntegrationTests(unittest.TestCase):
                 (path, tomllib.loads(path.read_text())) for path in boards
             ]
 
-    def test_robot_guests_keep_host_mmc_and_mount_distinct_image_roots(self):
+    def test_robot_guests_keep_host_storage_and_mount_distinct_image_roots(self):
         images = []
         for system, application, guest, boards in self.applications():
             with self.subTest(system=system):
-                # BallPick-Robot is the deployment compatibility boundary; the
-                # native Starry suite uses a different physical board type.
-                interactive = tomllib.loads(
-                    (application / "configs/uboot-shell.toml").read_text()
-                )
+                interactive = application / "configs/uboot-shell.toml"
                 root = boot_option(guest["kernel"]["cmdline"], "root")
-                self.assertEqual(root, "/dev/vda" if system == "linux" else "/dev/sda")
-                for board in [interactive, *(config for _, config in boards)]:
-                    self.assertEqual(board["board_type"], "BallPick-Robot")
+                self.assertEqual(root, "/dev/vda")
+                for path, board in [(interactive, tomllib.loads(interactive.read_text())), *boards]:
+                    with self.subTest(board=path):
+                        self.assertEqual(board["board_type"], "OrangePi-5-Plus-Robot-UART6")
                     self.assertEqual(
                         boot_option(board["cmdline"], "axvisor.vm_start"),
                         str(guest["base"]["id"]),
@@ -83,6 +80,21 @@ class RobotRuntimeIntegrationTests(unittest.TestCase):
                     {"/mmc@fe2c0000", "/mmc@fe2e0000"} <= excluded,
                     "robot guests must leave both physical MMC controllers to the host",
                 )
+                if system == "linux":
+                    self.assertIn(
+                        "/power-management@fd8d8000/power-controller/power-domain@40",
+                        excluded,
+                        "the Linux guest must leave the SDMMC power domain to the host",
+                    )
+                    for path in (
+                        "/mmc@fe2d0000",
+                        "/power-management@fd8d8000/power-controller/power-domain@37",
+                    ):
+                        with self.subTest(sdio_path=path):
+                            self.assertIn(
+                                path, excluded,
+                                "the Linux guest must exclude the SDIO controller and its power domain",
+                            )
         self.assertEqual(len(images), len(set(images)), "guest root images must be private")
 
     def test_starry_preparation_builds_the_kernel_used_by_the_guest(self):
@@ -171,7 +183,7 @@ class RobotRuntimeIntegrationTests(unittest.TestCase):
         # filesystem boundary; no robot binary can run on the host.
         script = directory / "run_single_pick_ci_once.sh"
         script.write_text(
-            '#!/bin/sh\n[ "$FEETECH_DEV" = auto ] || exit 69\n'
+            '#!/bin/sh\n[ "$FEETECH_DEV" = /dev/ttyS6 ] || exit 69\n'
             'printf "[ROBOT_CI] RESULT=PASS attempts=1\\n"\n'
             'exit "$ROBOT_TEST_EXIT"\n'
         )

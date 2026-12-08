@@ -33,6 +33,38 @@ pub(super) fn reference_offsets(
     node: NodeId,
     property: &Property,
 ) -> AxVmResult<Option<Vec<usize>>> {
+    reference_offsets_with_empty_clocks(source, handles, node, property, false)
+}
+
+/// Returns complete clock specifiers, including one-cell placeholders for empty slots.
+pub(super) fn clock_specifiers<'a>(
+    source: &Fdt,
+    handles: &BTreeMap<u32, NodeId>,
+    node: NodeId,
+    property: &'a Property,
+) -> AxVmResult<Vec<&'a [u8]>> {
+    let offsets = reference_offsets_with_empty_clocks(source, handles, node, property, true)?
+        .ok_or_else(|| invalid_reference(source, node, property.name()))?;
+    Ok(offsets
+        .iter()
+        .zip(
+            offsets
+                .iter()
+                .skip(1)
+                .copied()
+                .chain([property.data.len() / 4]),
+        )
+        .map(|(&start, end)| &property.data[start * 4..end * 4])
+        .collect())
+}
+
+fn reference_offsets_with_empty_clocks(
+    source: &Fdt,
+    handles: &BTreeMap<u32, NodeId>,
+    node: NodeId,
+    property: &Property,
+    include_empty_clocks: bool,
+) -> AxVmResult<Option<Vec<usize>>> {
     let name = property.name();
     let provider_cells = match name {
         "clocks" | "assigned-clocks" | "assigned-clock-parents" => Some("#clock-cells"),
@@ -83,7 +115,10 @@ pub(super) fn reference_offsets(
             .is_some_and(|suffix| suffix.parse::<u32>().is_ok());
     if provider_cells.is_none()
         && !plain
-        && !matches!(name, "interrupt-map" | "msi-map" | "iommu-map")
+        && !matches!(
+            name,
+            "interrupt-map" | "msi-map" | "iommu-map" | "rockchip,pins"
+        )
     {
         return Ok(None);
     }
@@ -99,6 +134,8 @@ pub(super) fn reference_offsets(
                 .checked_add(cell_count(source, node, "#interrupt-cells", None)?)
                 .ok_or_else(|| invalid_reference(source, node, name))?,
             "msi-map" | "iommu-map" => 1,
+            // The bank, pin and mux precede the required pin configuration phandle.
+            "rockchip,pins" => 3,
             _ => 0,
         };
         let offset = cursor
@@ -110,11 +147,15 @@ pub(super) fn reference_offsets(
             && prefix == 0
             && (name == "next-level-cache"
                 || name.starts_with("assigned-clock")
+                || (include_empty_clocks && name == "clocks")
                 || provider_cells == Some("#gpio-cells"))
         {
             // A zero next-level-cache is the firmware spelling for a CPU
             // without a cache provider. Preserve the property, but do not
             // treat the reserved zero as a source phandle to import.
+            if include_empty_clocks && provider_cells == Some("#clock-cells") {
+                offsets.push(offset);
+            }
             cursor += 1;
             continue;
         }

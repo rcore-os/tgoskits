@@ -10,10 +10,10 @@ phys_cpu_ids = [0x400]
 [kernel]
 entry_point = 0x2_4008_0000
 kernel_load_addr = 0x2_4008_0000
-# Guest kernel on the AxVisor host filesystem; the path is maintained manually.
-kernel_path = "/guest/linux/orangepi-5-plus"
-# The host retains eMMC; the guest mounts its private ext4 image over VirtIO.
-# Keep clocks needed by the host eMMC backend enabled, as in the PCI guest.
+# This board-side BSP build includes the VirtIO MMIO and block drivers.
+kernel_path = "/guest/linux/orangepi-5-plus-6.1.99-robot-virtio"
+# The host owns physical MMC; the guest mounts its private ext4 image over VirtIO.
+# Keep clocks needed by the host MMC backend enabled, as in the PCI guest.
 # Start a session leader on the console without depending on image autologin.
 cmdline = 'root=/dev/vda rw console=ttyS2,1500000 earlycon=uart8250,mmio32,0xfeb50000 cpuidle.off=1 rodata=off rootwait rootfstype=ext4 devtmpfs.mount=1 ignore_loglevel loglevel=8 cma=128M clk_ignore_unused init=/bin/sh HOME=/root USER=root HOSTNAME=linux -- -c "mount -t proc proc /proc && mount -t sysfs sysfs /sys && cd /root && export PS1=$USER@$HOSTNAME:~# && exec /usr/bin/setsid --fork --wait --ctty /bin/sh -i"'
 dtb_load_addr = 0x2_4000_0000
@@ -25,9 +25,64 @@ memory_regions = [
 ]
 
 [devices]
-passthrough = []
-# Keep both physical MMC controllers out of the guest device tree and assignment.
-disabled = [{ path = "/mmc@fe2c0000" }, { path = "/mmc@fe2e0000" }]
+passthrough = [
+    # Keep the alias node so the guest device tree retains the serial2 and
+    # serial6 names its console and actuator paths rely on, as the adjacent
+    # PCIe guest does.
+    { path = "/aliases" },
+    { path = "/clock-controller@fd7c0000" },
+    { path = "/clocks/aclk_usb@fd7c08a8" },
+    { path = "/clocks/hclk_nvm@fd7c087c" },
+    { path = "/clocks/hclk_vo0@fd7c08dc" },
+    { path = "/clocks/hclk_vo1@fd7c08ec" },
+    { path = "/clocks/pclk_vo0_grf@fd7c08dc" },
+    # The Linux RK3588 CRU resolves its 24 MHz parent by name, not phandle.
+    { path = "/clocks/xin24m" },
+    { path = "/dma-controller@fea30000" },
+    { path = "/firmware/scmi/protocol@14" },
+    # Keep only the shared-memory endpoint used by the SCMI SMC transport.
+    { path = "/sram@10f000/sram@0" },
+    { path = "/i2c@fea90000" },
+    { path = "/i2c@fec80000" },
+    { path = "/iommu@fdab9000" },
+    { path = "/npu@fdab0000" },
+    { path = "/otp@fecc0000" },
+    { path = "/phy@fed80000" },
+    { path = "/phy@fed90000" },
+    { path = "/pinctrl/gpio@fd8a0000" },
+    { path = "/pinctrl/gpio@fec40000" },
+    { path = "/pinctrl/gpio@fec50000" },
+    { path = "/power-management@fd8d8000" },
+    { path = "/serial@feb90000" },
+    { path = "/spi@feb20000" },
+    { path = "/syscon@fd5d0000" },
+    { path = "/syscon@fd5d4000" },
+    { path = "/syscon@fd5d8000" },
+    { path = "/syscon@fd5dc000" },
+    # Extra Rockchip phandle providers the generic walker does not resolve.
+    { path = "/syscon@fd5a6000" },
+    { path = "/syscon@fd5ac000" },
+    { path = "/syscon@fd5b0000" },
+    { path = "/syscon@fd5c8000" },
+    { path = "/syscon@fd5cc000" },
+    { path = "/syscon@fd5f0000" },
+    { path = "/usb@fc800000" },
+    { path = "/usb@fc840000" },
+    { path = "/usb@fc880000" },
+    { path = "/usb@fc8c0000" },
+    { path = "/usbdrd3_0" },
+    { path = "/usbdrd3_1" },
+    { path = "/usbhost3_0" },
+]
+# Linux powers off unused domains at boot. Exclude the physical MMC controllers
+# and the SDIO and SDMMC power domains from the guest device tree and assignment.
+disabled = [
+    { path = "/mmc@fe2c0000" },
+    { path = "/mmc@fe2d0000" },
+    { path = "/mmc@fe2e0000" },
+    { path = "/power-management@fd8d8000/power-controller/power-domain@37" },
+    { path = "/power-management@fd8d8000/power-controller/power-domain@40" },
+]
 
 [[devices.virtual]]
 id = "rootfs"
