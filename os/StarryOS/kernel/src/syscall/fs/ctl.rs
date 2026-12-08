@@ -1218,6 +1218,10 @@ pub fn sys_renameat2(
     } else {
         new_dirfd
     };
+    // Keep rename completion and move records ordered with other Starry
+    // renames, including a commit whose persistence reports an error.
+    static RENAME: crate::sync::Mutex<()> = crate::sync::Mutex::new(());
+    let _rename = RENAME.lock();
     // Check search permissions while resolving each parent, before a missing
     // entry or dangling symlink target can mask EACCES.
     let cred = current.as_thread().cred();
@@ -1248,15 +1252,19 @@ pub fn sys_renameat2(
     })?;
 
     let old_entry = old_dir.lookup_no_follow(&old_name).ok();
-    let pre_new = new_dir.lookup_no_follow(&new_name).ok();
-    let new_entry = pre_new.as_ref().filter(|_| options.exchange());
+    let new_entry = if options.exchange() {
+        new_dir.lookup_no_follow(&new_name).ok()
+    } else {
+        None
+    };
     let old_spellings = old_entry
         .as_ref()
-        .map_or_else(alloc::vec::Vec::new, path_identity::prior_spellings);
-    let new_spellings = new_entry.map_or_else(alloc::vec::Vec::new, path_identity::prior_spellings);
-    // Propagate the filesystem errno directly to match renameat2 callers.
-    with_fs(AT_FDCWD, |fs| {
-        Ok(fs.rename_locations_with_boundaries_and_search(
+        .map_or_else(Vec::new, path_identity::prior_spellings);
+    let new_spellings = new_entry
+        .as_ref()
+        .map_or_else(Vec::new, path_identity::prior_spellings);
+    let report = with_fs(AT_FDCWD, |fs| {
+        Ok(fs.rename_locations_with_report(
             (&old_dir, &old_name),
             (&new_dir, &new_name),
             options,
@@ -1265,40 +1273,32 @@ pub fn sys_renameat2(
             &mutation_cred,
         )?)
     })?;
-    // A same-inode no-op leaves the source dentry at its old name. Check
-    // after rename because the destination may have gained or lost a hard link.
-    if !options.exchange()
-        && let Some(old) = &old_entry
-        && let Ok(post_old) = old_dir.lookup_no_follow(&old_name)
-        && old.ptr_eq(&post_old)
+    let mut moves = Vec::new();
+    for (index, (from, to)) in report
+        .moves
+        .iter()
+        .enumerate()
+        .filter_map(|(i, pair)| pair.as_ref().map(|pair| (i, pair)))
     {
-        return Ok(0);
-    }
-    let relocated = |prior: &axfs_ng_vfs::Location, parent: &axfs_ng_vfs::Location, name: &str| {
-        parent.lookup_no_follow(name).ok().filter(|dest| {
-            !prior.ptr_eq(dest)
-                && prior.inode() == dest.inode()
-                && Arc::ptr_eq(prior.mountpoint(), dest.mountpoint())
-        })
-    };
-    let moved = old_entry
-        .as_ref()
-        .and_then(|old| relocated(old, &new_dir, &new_name))
-        .filter(|dest| {
-            // A real move gets a fresh destination dentry from the VFS.
-            // An unchanged destination rules out a move even if unlink
-            // raced with the source lookup after a same-inode no-op.
-            options.exchange() || !pre_new.as_ref().is_some_and(|before| before.ptr_eq(dest))
-        });
-    let exchanged = new_entry.and_then(|new| relocated(new, &old_dir, &old_name));
-    let mut moves = alloc::vec::Vec::new();
-    if let Some(moved) = &moved {
-        moves.extend(old_spellings.iter().map(|old| (old, moved)));
-    }
-    if let Some(exchanged) = &exchanged {
-        moves.extend(new_spellings.iter().map(|new| (new, exchanged)));
+        let (observed, spellings) = if index == 0 {
+            (&old_entry, &old_spellings)
+        } else {
+            (&new_entry, &new_spellings)
+        };
+        // The VFS pair is authoritative. A racing lookup cannot make our
+        // captured aliases apply to a different entry with the same name.
+        moves.push((from, to));
+        if observed.as_ref().is_some_and(|entry| entry.ptr_eq(from)) {
+            moves.extend(
+                spellings
+                    .iter()
+                    .filter(|entry| !entry.ptr_eq(from))
+                    .map(|entry| (entry, to)),
+            );
+        }
     }
     path_identity::record_moves(&moves);
+    report.status?;
     Ok(0)
 }
 

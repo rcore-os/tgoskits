@@ -21,8 +21,8 @@ use crate::{
     CreateAttr, CreateSpec, DeviceId, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
     DirectoryCursor, DirectoryReadState, Filesystem, FilesystemMountLease, FilesystemMountState,
     FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType,
-    OpenOptions, RawSpinLock, RawSpinLockGuard, Reference, ReferenceKey, RenameOptions, TypeMap,
-    VfsDomain, VfsError, VfsResult, WeakDirEntry, XattrSetMode,
+    OpenOptions, RawSpinLock, RawSpinLockGuard, Reference, ReferenceKey, RenameOptions,
+    RenameReport, TypeMap, VfsDomain, VfsError, VfsResult, WeakDirEntry, XattrSetMode,
     path::{DOT, DOTDOT, PathBuf, ValidatedName},
 };
 
@@ -1172,6 +1172,20 @@ impl Location {
         dst_name: &str,
         options: RenameOptions,
     ) -> VfsResult<()> {
+        self.rename_with_report(src_name, dst_dir, dst_name, options)?
+            .status
+    }
+
+    /// Renames an entry and returns any verified mount-local dentry moves.
+    /// Validation errors cannot have committed. For a backend operation,
+    /// inspect the report even when its completion status is an error.
+    pub fn rename_with_report(
+        &self,
+        src_name: &str,
+        dst_dir: &Self,
+        dst_name: &str,
+        options: RenameOptions,
+    ) -> VfsResult<RenameReport<Self>> {
         if self.is_readonly() || dst_dir.is_readonly() {
             return Err(VfsError::ReadOnlyFilesystem);
         }
@@ -1197,13 +1211,13 @@ impl Location {
                 return Err(VfsError::InvalidInput);
             }
         }
-        self.entry.as_dir()?.rename_with_options(
+        let report = self.entry.as_dir()?.rename_report(
             src_name,
             dst_dir.entry.as_dir()?,
             dst_name,
             options,
         )?;
-        Ok(())
+        Ok(report.map(|entry| self.wrap(entry)))
     }
 
     pub fn unlink(&self, name: &str, is_dir: bool) -> VfsResult<()> {

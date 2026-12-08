@@ -27,8 +27,8 @@ use axfs_ng_vfs::{
     CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
     DirectoryCursor, FileNode, FileRangeOperation, Filesystem, FilesystemMountLease, FilesystemOps,
     Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType, Reference,
-    RegularFileOps, RenameOptions, StatFs, SymlinkOps, TypeMap, UnlinkOutcome, VfsDomain, VfsError,
-    VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
+    RegularFileOps, RenameCommit, RenameOptions, StatFs, SymlinkOps, TypeMap, UnlinkOutcome,
+    VfsDomain, VfsError, VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
 };
 use hashbrown::HashMap;
 use slab::Slab;
@@ -960,6 +960,18 @@ impl DirMutOps for MemoryNode {
         dst_name: &str,
         options: RenameOptions,
     ) -> VfsResult<()> {
+        self.rename_with_publication(src_name, dst_dir, dst_name, options, &mut |_| {})
+            .map(|_| ())
+    }
+
+    fn rename_with_publication(
+        &self,
+        src_name: &str,
+        dst_dir: &DirNode,
+        dst_name: &str,
+        options: RenameOptions,
+        _publish: &mut dyn FnMut(RenameCommit),
+    ) -> VfsResult<Option<RenameCommit>> {
         if options.exchange() || options.whiteout() {
             return Err(VfsError::OperationNotSupported);
         }
@@ -970,7 +982,7 @@ impl DirMutOps for MemoryNode {
                 return Err(VfsError::AlreadyExists);
             }
             if entry.inode() == src_entry.inode() {
-                return Ok(());
+                return Ok(Some(RenameCommit::Unchanged));
             }
         }
 
@@ -980,15 +992,19 @@ impl DirMutOps for MemoryNode {
         };
         let dst_dir = dst_node.inode.as_dir()?;
         src_entry.cookie = dst_dir.next_cookie.fetch_add(1, AtomicOrdering::Relaxed);
+        let source = src_entry.ino;
         let overwritten = {
             let mut entries = dst_dir.entries.lock_irqsave();
             entries.insert(dst_name.into(), src_entry)
         };
+        // Use the entries actually removed and replaced, not an earlier
+        // lookup. The raw directory locks no longer order publication.
+        let replaced = overwritten.as_ref().map(|entry| entry.ino);
         if let Some(entry) = overwritten {
             Self::clear_dir_entries(&entry.get());
             drop(entry);
         }
-        Ok(())
+        Ok(Some(RenameCommit::Moved { source, replaced }))
     }
 }
 

@@ -14,7 +14,7 @@ use ax_lazyinit::OnceLock;
 use axfs_ng_vfs::MountNamespace;
 use axfs_ng_vfs::{
     AccessPolicy, CreateAttr, CreateSpec, DirectoryCursor, DirectoryReadState, Location, Metadata,
-    NodePermission, NodeType, PinnedLocation, RenameOptions, VfsError, VfsResult,
+    NodePermission, NodeType, PinnedLocation, RenameOptions, RenameReport, VfsError, VfsResult,
     path::{Path, PathBuf},
 };
 
@@ -1091,6 +1091,28 @@ impl FsContext {
         searches: (&[Location], &[Location]),
         policy: &dyn AccessPolicy,
     ) -> VfsResult<()> {
+        self.rename_locations_with_report(
+            source,
+            destination,
+            options,
+            boundaries,
+            searches,
+            policy,
+        )?
+        .status
+    }
+
+    /// Runs the normal checked rename and retains its verified namespace effect
+    /// independently of the backend's completion status.
+    pub fn rename_locations_with_report(
+        &self,
+        source: (&Location, &str),
+        destination: (&Location, &str),
+        options: RenameOptions,
+        boundaries: (Option<&Location>, Option<&Location>),
+        searches: (&[Location], &[Location]),
+        policy: &dyn AccessPolicy,
+    ) -> VfsResult<RenameReport<Location>> {
         let (src_dir, src_name) = source;
         let (dst_dir, dst_name) = destination;
         let (src_boundary, dst_boundary) = boundaries;
@@ -1137,7 +1159,7 @@ impl FsContext {
                 .as_ref()
                 .is_some_and(|destination| destination.inode() == source.inode())
         {
-            return Ok(());
+            return Ok(RenameReport::unchanged());
         }
 
         policy.check_sticky_delete(src_dir, &source)?;
@@ -1146,7 +1168,7 @@ impl FsContext {
         {
             policy.check_sticky_delete(dst_dir, destination)?;
         }
-        src_dir.rename_with_options(src_name, dst_dir, dst_name, options)
+        src_dir.rename_with_report(src_name, dst_dir, dst_name, options)
     }
 
     /// Creates a new, empty directory at the provided path.

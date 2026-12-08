@@ -349,6 +349,52 @@ pub enum RenameCommit {
     Exchanged { source: u64, target: u64 },
 }
 
+type RenameMoves<T> = [Option<(T, T)>; 2];
+
+/// Namespace information and completion status from a single rename.
+/// Missing commit information does not imply the namespace was unchanged.
+#[derive(Debug)]
+pub struct RenameReport<T> {
+    /// The original operation status, including errors after commit.
+    pub status: VfsResult<()>,
+    /// The authoritative effect, if the backend or an early no-op knows it.
+    pub commit: Option<RenameCommit>,
+    /// Verified dentry replacements (source first, then exchange target).
+    /// A known commit may have no pair if the objects could not be matched.
+    pub moves: RenameMoves<T>,
+}
+
+impl<T> RenameReport<T> {
+    /// A successful rename known not to have changed the namespace.
+    pub fn unchanged() -> Self {
+        Self {
+            status: Ok(()),
+            commit: Some(RenameCommit::Unchanged),
+            moves: [None, None],
+        }
+    }
+
+    pub(crate) fn map<U>(self, mut f: impl FnMut(T) -> U) -> RenameReport<U> {
+        RenameReport {
+            status: self.status,
+            commit: self.commit,
+            moves: self
+                .moves
+                .map(|pair| pair.map(|(from, to)| (f(from), f(to)))),
+        }
+    }
+}
+
+impl RenameCommit {
+    fn matches_entries(self, entries: (u64, Option<u64>)) -> bool {
+        match self {
+            Self::Moved { source, replaced } => entries == (source, replaced),
+            Self::Exchanged { source, target } => entries == (source, Some(target)),
+            Self::Unchanged => false,
+        }
+    }
+}
+
 /// Mutations supplied by directories that can change their entries.
 pub trait DirMutOps: Send + Sync {
     /// Creates and publishes an inode with its initial owner, mode and contents.
@@ -404,7 +450,9 @@ pub trait DirMutOps: Send + Sync {
     /// orders namespace mutations, before cleanup or persistence can fail.
     /// The VFS callback only updates in-memory name slots; it does not call
     /// back into the filesystem, drop the final inode owner, or perform I/O.
-    /// Backends without this commit point use the legacy rename path.
+    /// Backends which know the commit only on successful return may return it
+    /// instead of calling `publish`; the VFS must not treat that as ordered
+    /// publication. Legacy backends return no commit information.
     fn rename_with_publication(
         &self,
         src_name: &str,
@@ -412,8 +460,30 @@ pub trait DirMutOps: Send + Sync {
         dst_name: &str,
         options: RenameOptions,
         _publish: &mut dyn FnMut(RenameCommit),
-    ) -> VfsResult<()> {
+    ) -> VfsResult<Option<RenameCommit>> {
         self.rename(src_name, dst_dir, dst_name, options)
+            .map(|()| None)
+    }
+}
+
+fn validate_rebound_moves(
+    [forward, reverse]: RenameMoves<DirEntry>,
+    source: &DirEntry,
+    target: Option<&DirEntry>,
+    options: RenameOptions,
+) -> RenameMoves<DirEntry> {
+    let matches = |pair: &(DirEntry, DirEntry), expected: &DirEntry| {
+        pair.0.ptr_eq(expected)
+            && !pair.0.ptr_eq(&pair.1)
+            && pair.0.inode() == pair.1.inode()
+            && core::ptr::addr_eq(pair.0.filesystem(), pair.1.filesystem())
+    };
+    let forward = forward.filter(|pair| matches(pair, source));
+    let reverse = reverse.filter(|pair| target.is_some_and(|target| matches(pair, target)));
+    if options.exchange() && (forward.is_none() || reverse.is_none()) {
+        [None, None]
+    } else {
+        [forward, reverse]
     }
 }
 
@@ -620,7 +690,7 @@ impl DirNode {
         dst_dir: &Self,
         target_name: ValidatedName<'_>,
         options: RenameOptions,
-    ) {
+    ) -> RenameMoves<DirEntry> {
         let src_name = source_name.as_str();
         let dst_name = target_name.as_str();
         let (source_entry, target_entry) = if core::ptr::eq(self, dst_dir)
@@ -636,32 +706,24 @@ impl DirNode {
             )
         };
 
-        if options.exchange() {
-            if let Some(source) = source_entry
-                && dst_dir.ops.is_cacheable_child(dst_name)
-                && let Ok(fresh_target) = dst_dir.ops.lookup(target_name)
-            {
-                Self::transfer_cached_state(source, &fresh_target);
-                dst_dir.insert_cache(dst_name.to_owned(), fresh_target);
+        let rebind = |before: Option<DirEntry>, parent: &DirNode, name: ValidatedName<'_>| {
+            let before = before?;
+            if !parent.ops.is_cacheable_child(name.as_str()) {
+                return None;
             }
-            if let Some(target) = target_entry
-                && self.ops.is_cacheable_child(src_name)
-                && let Ok(fresh_source) = self.ops.lookup(source_name)
-            {
-                Self::transfer_cached_state(target, &fresh_source);
-                self.insert_cache(src_name.to_owned(), fresh_source);
-            }
-            return;
-        }
-
-        Self::forget_removed_entry(target_entry);
-        if let Some(source) = source_entry
-            && dst_dir.ops.is_cacheable_child(dst_name)
-            && let Ok(fresh_destination) = dst_dir.ops.lookup(target_name)
-        {
-            Self::transfer_cached_state(source, &fresh_destination);
-            dst_dir.insert_cache(dst_name.to_owned(), fresh_destination);
-        }
+            let after = parent.ops.lookup(name).ok()?;
+            Self::transfer_cached_state(before.clone(), &after);
+            parent.insert_cache(name.as_str().to_owned(), after.clone());
+            Some((before, after))
+        };
+        let forward = rebind(source_entry, dst_dir, target_name);
+        let reverse = if options.exchange() {
+            rebind(target_entry, self, source_name)
+        } else {
+            Self::forget_removed_entry(target_entry);
+            None
+        };
+        [forward, reverse]
     }
 
     /// Renames a directory entry with ordinary replacement semantics.
@@ -677,6 +739,17 @@ impl DirNode {
         dst_name: &str,
         options: RenameOptions,
     ) -> VfsResult<()> {
+        self.rename_report(src_name, dst_dir, dst_name, options)?
+            .status
+    }
+
+    pub(crate) fn rename_report(
+        &self,
+        src_name: &str,
+        dst_dir: &Self,
+        dst_name: &str,
+        options: RenameOptions,
+    ) -> VfsResult<RenameReport<DirEntry>> {
         let source = ValidatedName::parse(src_name)?;
         let target = ValidatedName::parse(dst_name)?;
 
@@ -713,7 +786,7 @@ impl DirNode {
                 .as_ref()
                 .is_some_and(|target| target.inode() == src.inode())
         {
-            return Ok(());
+            return Ok(RenameReport::unchanged());
         }
 
         let observed = (src.inode(), destination.as_ref().map(DirEntry::inode));
@@ -726,26 +799,22 @@ impl DirNode {
                 .as_ref()
                 .is_none_or(|entry| entry.node_type() == NodeType::RegularFile);
         let mut published = false;
-        let status = self.ops.mut_ops()?.rename_with_publication(
-            src_name,
-            dst_dir,
-            dst_name,
-            options,
-            &mut |commit| {
+        let mut reported = None;
+        let mut moves = [None, None];
+        let status = self
+            .ops
+            .mut_ops()?
+            .rename_with_publication(src_name, dst_dir, dst_name, options, &mut |commit| {
+                reported = Some(commit);
                 let exchange = match commit {
                     RenameCommit::Unchanged => {
                         published = true;
                         return;
                     }
-                    RenameCommit::Moved { source, replaced }
-                        if local_regular && observed == (source, replaced) =>
+                    RenameCommit::Moved { .. } | RenameCommit::Exchanged { .. }
+                        if local_regular && commit.matches_entries(observed) =>
                     {
-                        false
-                    }
-                    RenameCommit::Exchanged { source, target }
-                        if local_regular && observed == (source, Some(target)) =>
-                    {
-                        true
+                        matches!(commit, RenameCommit::Exchanged { .. })
                     }
                     _ => return,
                 };
@@ -766,19 +835,45 @@ impl DirNode {
                 published = self.publish_regular_rename(
                     [src_name, dst_name],
                     [Some(&src), destination.as_ref()],
-                    [exchanged, Some(moved)],
+                    [exchanged.clone(), Some(moved.clone())],
                 );
-            },
-        );
+                if published {
+                    moves = [
+                        Some((src.clone(), moved)),
+                        destination.clone().zip(exchanged),
+                    ];
+                }
+            })
+            .map(|completion| {
+                if reported.is_none() {
+                    reported = completion;
+                }
+            });
         if !published {
+            if reported == Some(RenameCommit::Unchanged) {
+                return Ok(RenameReport {
+                    status,
+                    commit: reported,
+                    moves,
+                });
+            }
             if status.is_ok() {
-                self.update_cache_after_rename(source, dst_dir, target, options);
+                let rebound = self.update_cache_after_rename(source, dst_dir, target, options);
+                // A refreshed name can supply a replacement dentry, never
+                // evidence that the backend performed this rename.
+                if reported.is_some_and(|commit| commit.matches_entries(observed)) {
+                    moves = validate_rebound_moves(rebound, &src, destination.as_ref(), options);
+                }
             } else {
                 self.invalidate_missing_entries();
                 dst_dir.invalidate_missing_entries();
             }
         }
-        status
+        Ok(RenameReport {
+            status,
+            commit: reported,
+            moves,
+        })
     }
 
     /// Opens (or creates) a file in the directory.

@@ -1937,7 +1937,17 @@ fn axfs_ng_vfs_location_link_rename_and_transient_rules_hold() {
         Err(VfsError::CrossesDevices)
     ));
 
-    left_root.rename("linked", &left_root, "renamed").unwrap();
+    let legacy = left_root
+        .rename_with_report(
+            "linked",
+            &left_root,
+            "renamed",
+            axfs_ng_vfs::RenameOptions::REPLACE,
+        )
+        .unwrap();
+    assert_eq!(legacy.status, Ok(()));
+    assert_eq!(legacy.commit, None);
+    assert!(legacy.moves.iter().all(Option::is_none));
     assert!(matches!(
         left_root.lookup_no_follow("linked"),
         Err(VfsError::NotFound)

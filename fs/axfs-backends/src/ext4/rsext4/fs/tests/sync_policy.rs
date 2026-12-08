@@ -261,7 +261,7 @@ fn rename_reports_committed_move_separately_from_directory_sync_error() {
 #[test]
 fn rename_publishes_committed_regular_file_names_even_when_directory_sync_fails() {
     use ax_fs_ng::file::CachedFile;
-    use axfs_ng_vfs::RenameOptions;
+    use axfs_ng_vfs::{RenameCommit, RenameOptions};
 
     ax_fs_ng::os::memory::test_support::with_test_page_provider(true, |_| {
         for (options, existing_target) in [
@@ -273,13 +273,24 @@ fn rename_publishes_committed_regular_file_names_even_when_directory_sync_fails(
             let source = create_file(&root, "source");
             let source_inode = source.inode();
             let alias = root.link("alias", &source).unwrap();
-            root.rename("source", &root, "alias").unwrap();
+            let unchanged = root
+                .rename_with_report("source", &root, "alias", RenameOptions::REPLACE)
+                .unwrap();
+            assert_eq!(unchanged.status, Ok(()));
+            assert_eq!(unchanged.commit, Some(RenameCommit::Unchanged));
+            assert!(unchanged.moves.iter().all(Option::is_none));
             assert!(root.lookup_no_follow("source").unwrap().ptr_eq(&source));
             assert!(root.lookup_no_follow("alias").unwrap().ptr_eq(&alias));
-            assert_eq!(
-                root.rename_with_options("source", &root, "whiteout", RenameOptions::WHITEOUT),
-                Err(VfsError::OperationNotSupported),
-            );
+            let refused = root
+                .rename_with_report("source", &root, "whiteout", RenameOptions::WHITEOUT)
+                .unwrap();
+            assert_eq!(refused.status, Err(VfsError::OperationNotSupported));
+            assert_eq!(refused.commit, None);
+            assert!(refused.moves.iter().all(Option::is_none));
+            assert!(matches!(
+                root.rename_with_report("missing", &root, "target", RenameOptions::REPLACE),
+                Err(VfsError::NotFound)
+            ));
             assert!(root.lookup_no_follow("source").unwrap().ptr_eq(&source));
             assert!(root.lookup_no_follow("alias").unwrap().ptr_eq(&alias));
 
@@ -295,14 +306,28 @@ fn rename_publishes_committed_regular_file_names_even_when_directory_sync_fails(
 
             // The source name, not an open file or an already opened alias,
             // owns these dirty pages before the rename.
-            let cached = CachedFile::get_or_create(source).unwrap();
+            let cached = CachedFile::get_or_create(source.clone()).unwrap();
             cached.write_at(b"source".as_slice(), 0).unwrap();
             drop(cached);
 
             let probe = super::namespace::watch_flush(|| Err(BlockError::Io));
+            let report = root
+                .rename_with_report("source", &root, "target", options)
+                .unwrap();
+            assert_eq!(report.status, Err(VfsError::Io));
             assert_eq!(
-                root.rename_with_options("source", &root, "target", options),
-                Err(VfsError::Io),
+                report.commit,
+                Some(if options.exchange() {
+                    RenameCommit::Exchanged {
+                        source: source_inode,
+                        target: target.as_ref().unwrap().inode(),
+                    }
+                } else {
+                    RenameCommit::Moved {
+                        source: source_inode,
+                        replaced: target.as_ref().map(|entry| entry.inode()),
+                    }
+                }),
             );
             probe.finish();
 
@@ -312,6 +337,9 @@ fn rename_publishes_committed_regular_file_names_even_when_directory_sync_fails(
                 source_inode,
                 "{options:?}, {existing_target}"
             );
+            let (from, to) = report.moves[0].as_ref().expect("committed source move");
+            assert!(from.ptr_eq(&source));
+            assert!(to.ptr_eq(&moved));
             let reopened = CachedFile::get_or_create(moved).unwrap();
             assert_eq!(reopened.dirty_pages_in_range(0, 1).unwrap(), [0]);
             let mut bytes = [0; 6];
@@ -320,13 +348,18 @@ fn rename_publishes_committed_regular_file_names_even_when_directory_sync_fails(
             assert!(root.lookup_no_follow("alias").unwrap().ptr_eq(&alias));
             if options.exchange() {
                 let exchanged = root.lookup_no_follow("source").unwrap();
-                assert_eq!(exchanged.inode(), target.as_ref().unwrap().inode());
+                let prior_target = target.as_ref().unwrap();
+                assert_eq!(exchanged.inode(), prior_target.inode());
+                let (from, to) = report.moves[1].as_ref().expect("committed reverse move");
+                assert!(from.ptr_eq(prior_target));
+                assert!(to.ptr_eq(&exchanged));
                 assert!(
                     CachedFile::get_or_create(exchanged)
                         .unwrap()
                         .ptr_eq(open_target.as_ref().unwrap())
                 );
             } else {
+                assert!(report.moves[1].is_none());
                 assert!(matches!(
                     root.lookup_no_follow("source"),
                     Err(VfsError::NotFound)

@@ -279,7 +279,7 @@ impl DirMutOps for Inode {
         dst_name: &str,
         options: VfsRenameOptions,
     ) -> VfsResult<()> {
-        self.rename_with_publication(src_name, dst_dir, dst_name, options, &mut |_| {})
+        self.rename_with_effect(src_name, dst_dir, dst_name, options, |_| {})
     }
 
     fn rename_with_publication(
@@ -289,8 +289,9 @@ impl DirMutOps for Inode {
         dst_name: &str,
         options: VfsRenameOptions,
         publish: &mut dyn FnMut(RenameCommit),
-    ) -> VfsResult<()> {
+    ) -> VfsResult<Option<RenameCommit>> {
         self.rename_with_effect(src_name, dst_dir, dst_name, options, publish)
+            .map(|()| None)
     }
 }
 
