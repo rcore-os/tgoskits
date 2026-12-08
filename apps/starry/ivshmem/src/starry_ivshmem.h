@@ -4,21 +4,11 @@
 #define STARRY_IVSHMEM_H
 
 #include "ivshmem.h"
+#include "starry_ivshmem_uapi.h"
 #include "tgos_ivshmem_app.h"
 
 #include <stddef.h>
 #include <stdint.h>
-
-/* Pair endpoints use the automatic node. The manager enumerates remote peers. */
-#ifndef TGOS_STARRY_IVSHMEM_DEVICE
-#define TGOS_STARRY_IVSHMEM_DEVICE "/dev/ivshmem0"
-#endif
-#ifndef TGOS_STARRY_IVSHMEM_MANAGER
-#define TGOS_STARRY_IVSHMEM_MANAGER "/dev/ivshmem"
-#endif
-#ifndef TGOS_STARRY_IVSHMEM_PEER_DEVICE_FORMAT
-#define TGOS_STARRY_IVSHMEM_PEER_DEVICE_FORMAT "/dev/ivshmem-peer%u"
-#endif
 
 _Static_assert(IVSHMEM_MAX_RECORD_BYTES == TGOS_IVSHMEM_FRAME_BYTES,
                "common IVSHMEM and application frame record limits must agree");

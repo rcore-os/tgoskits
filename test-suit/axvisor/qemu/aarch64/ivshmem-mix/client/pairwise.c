@@ -9,6 +9,10 @@
  * console differences for the three userspace systems.
  */
 
+#ifdef IVSHMEM_MIX_STARRY_PERMISSIONS
+#define _GNU_SOURCE
+#endif
+
 #include <errno.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -25,6 +29,14 @@
 #include <time.h>
 #endif
 
+#ifdef IVSHMEM_MIX_STARRY_PERMISSIONS
+#include <fcntl.h>
+#include <starry_ivshmem_uapi.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+
 #define PAIRWISE_PEER_COUNT 4U
 #define PAIRWISE_REMOTE_COUNT (PAIRWISE_PEER_COUNT - 1U)
 #define PAIRWISE_RECORD_BYTES 16U
@@ -39,6 +51,13 @@
 
 #if IVSHMEM_LOCAL_PEER_ID < 0 || IVSHMEM_LOCAL_PEER_ID >= PAIRWISE_PEER_COUNT
 #error "IVSHMEM_LOCAL_PEER_ID must be in the range 0..3"
+#endif
+
+#ifdef IVSHMEM_MIX_STARRY_PERMISSIONS
+#if IVSHMEM_LOCAL_PEER_ID != 2
+#error "the StarryOS permission check expects mixed peer 2"
+#endif
+#define PAIRWISE_PERMISSION_REMOTE_PEER 0U
 #endif
 
 #ifndef IVSHMEM_PAIRWISE_TIMEOUT_MS
@@ -116,6 +135,146 @@ static void pairwise_flush(void) {
 static bool pairwise_retryable(int result) {
   return result == -EAGAIN || result == -EINTR;
 }
+
+#ifdef IVSHMEM_MIX_STARRY_PERMISSIONS
+static int pairwise_mmap_error(void) {
+  return errno > 0 ? -errno : -EPROTO;
+}
+
+static int pairwise_expect_mmap_eacces(int fd, size_t size, off_t offset,
+                                       int prot) {
+  long mapping;
+
+  errno = 0;
+  mapping = syscall(SYS_mmap, NULL, size, prot, MAP_SHARED, fd, offset);
+  if (mapping != -1) {
+    (void)syscall(SYS_munmap, (void *)mapping, size);
+    return -EPROTO;
+  }
+  return errno == EACCES ? 0 : pairwise_mmap_error();
+}
+
+static int pairwise_expect_mprotect_eacces(void *mapping, size_t size,
+                                           int prot) {
+  errno = 0;
+  if (syscall(SYS_mprotect, mapping, size, prot) == 0) {
+    return -EPROTO;
+  }
+  return errno == EACCES ? 0 : pairwise_mmap_error();
+}
+
+static int pairwise_check_starry_permissions(const char **stage,
+                                             uint64_t deadline) {
+  struct tgos_starry_ivshmem_payload_info info;
+  volatile uint8_t *local_bytes = NULL;
+  char path[32];
+  void *local = MAP_FAILED;
+  void *peer = MAP_FAILED;
+  uint8_t local_saved = 0U;
+  long mapped;
+  int path_len;
+  int fd = -1;
+  int result;
+
+  path_len = snprintf(path, sizeof(path), TGOS_STARRY_IVSHMEM_PEER_DEVICE_FORMAT,
+                      PAIRWISE_PERMISSION_REMOTE_PEER);
+  if (path_len < 0 || (size_t)path_len >= sizeof(path)) {
+    return -EINVAL;
+  }
+
+  *stage = "permissions-open";
+  for (;;) {
+    fd = (int)syscall(SYS_openat, AT_FDCWD, path, O_RDWR | O_CLOEXEC, 0);
+    if (fd >= 0) {
+      break;
+    }
+    if ((errno != EBUSY && errno != EAGAIN) ||
+        pairwise_now_ms() >= deadline) {
+      return -errno;
+    }
+    pairwise_sleep_ms(1U);
+  }
+  memset(&info, 0, sizeof(info));
+  *stage = "permissions-info";
+  if (syscall(SYS_ioctl, fd, (int)(uint32_t)TGOS_STARRY_IVSHMEM_PAYLOAD_INFO,
+              &info) != 0) {
+    result = -errno;
+    goto out;
+  }
+  if (info.version != TGOS_STARRY_IVSHMEM_PAYLOAD_INFO_VERSION ||
+      info.payload_size == 0U ||
+      info.payload_size > (uint64_t)SIZE_MAX ||
+      info.local_offset == info.peer_offset ||
+      info.local_offset > (uint64_t)INT64_MAX ||
+      info.peer_offset > (uint64_t)INT64_MAX) {
+    result = -EPROTO;
+    goto out;
+  }
+
+  *stage = "permissions-local-mmap";
+  errno = 0;
+  mapped = syscall(SYS_mmap, NULL, (size_t)info.payload_size,
+                   PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+                   (off_t)info.local_offset);
+  if (mapped == -1) {
+    result = pairwise_mmap_error();
+    goto out;
+  }
+  local = (void *)mapped;
+  local_bytes = local;
+  local_saved = local_bytes[0];
+
+  *stage = "permissions-peer-mmap-write";
+  result = pairwise_expect_mmap_eacces(
+      fd, (size_t)info.payload_size, (off_t)info.peer_offset, PROT_WRITE);
+  if (result != 0) {
+    goto out;
+  }
+  *stage = "permissions-peer-mmap-exec";
+  result = pairwise_expect_mmap_eacces(
+      fd, (size_t)info.payload_size, (off_t)info.peer_offset,
+      PROT_READ | PROT_EXEC);
+  if (result != 0) {
+    goto out;
+  }
+
+  *stage = "permissions-peer-read-mmap";
+  errno = 0;
+  mapped = syscall(SYS_mmap, NULL, (size_t)info.payload_size, PROT_READ,
+                   MAP_SHARED, fd, (off_t)info.peer_offset);
+  if (mapped == -1) {
+    result = pairwise_mmap_error();
+    goto out;
+  }
+  peer = (void *)mapped;
+  *stage = "permissions-mprotect-write";
+  result = pairwise_expect_mprotect_eacces(
+      peer, (size_t)info.payload_size, PROT_READ | PROT_WRITE);
+  if (result != 0) {
+    goto out;
+  }
+  *stage = "permissions-mprotect-exec";
+  result = pairwise_expect_mprotect_eacces(
+      peer, (size_t)info.payload_size, PROT_READ | PROT_EXEC);
+  if (result != 0) {
+    goto out;
+  }
+  local_bytes[0] = local_saved;
+  result = 0;
+
+out:
+  if (local != MAP_FAILED) {
+    (void)syscall(SYS_munmap, local, (size_t)info.payload_size);
+  }
+  if (peer != MAP_FAILED) {
+    (void)syscall(SYS_munmap, peer, (size_t)info.payload_size);
+  }
+  if (fd >= 0) {
+    (void)syscall(SYS_close, fd);
+  }
+  return result;
+}
+#endif
 
 static void pairwise_record_init(uint8_t record[PAIRWISE_RECORD_BYTES],
                                  uint16_t source, uint16_t destination,
@@ -352,6 +511,19 @@ int main(void) {
     stage = "exchange";
     result = pairwise_exchange(lanes, deadline);
   }
+#ifdef IVSHMEM_MIX_STARRY_PERMISSIONS
+  if (result == 0) {
+    pairwise_close_lanes(lanes);
+    stage = "permissions";
+    result = pairwise_check_starry_permissions(
+        &stage, pairwise_now_ms() + (uint64_t)IVSHMEM_PAIRWISE_TIMEOUT_MS);
+    if (result == 0) {
+      pairwise_printf("IVSHMEM_STARRY_PERMISSIONS_PASS peer=%u\n",
+                      (unsigned int)IVSHMEM_LOCAL_PEER_ID);
+      pairwise_flush();
+    }
+  }
+#endif
 
   if (result == 0) {
     pairwise_printf("IVSHMEM_PAIRWISE_PASS peer=%u peers=%u rx=%u ack=%u\n",

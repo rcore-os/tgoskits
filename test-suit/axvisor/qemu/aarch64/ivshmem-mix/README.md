@@ -71,10 +71,10 @@ cargo xtask axvisor test qemu --arch aarch64 \
 `.github/ci/checks/axvisor.toml` 的合并 qcs 作业
 `test-axvisor-aarch64-qemu-http-ivshmem` 使用一条 `cargo xtask` 调用依次选择
 HTTP control-plane、`ivshmem-mesh` 和 `ivshmem-mix`，不设置
-`pull_request_command` 或专用准备环境。当前公开 tgosimages v0.0.15 的既有
-`qemu-aarch64` 发布没有 `ivshmem-mix/` 子树。发布方把下列六个 payload 放入归档根
-`ivshmem-mix/{linux,starry,zephyr}/` 后，升级已有 `qemu-aarch64` 发布条目；不新增
-其他独立 image 名称。发布前可在 ignored 的 `tmp/axbuild/.image.toml` 中把
+`pull_request_command` 或专用准备环境。tgosimages v0.0.17 的 `qemu-aarch64` 发布已
+包含 `ivshmem-mix/` 子树。更新时在 tgosimages 中生成下列六个 payload，放入归档根的
+`ivshmem-mix/{linux,starry,zephyr}/`，并升级已有 `qemu-aarch64` 发布条目。发布前可在
+ignored 的 `tmp/axbuild/.image.toml` 中把
 `registry` 指向本地预发布 registry，再运行上面的单项 QEMU 命令验证。
 
 `qemu-aarch64` 归档根目录必须包含以下六个文件，路径已写入 checked-in VM 配置：
@@ -100,6 +100,13 @@ StarryOS 内核和 initramfs 来自 `qemu-aarch64` 的 `ivshmem-mix/` 子树。�
 `starry-kernel/ivshmem` 和 `ax-driver/serial`，再用同一份
 `client/pairwise.c` 与 `starry_ivshmem.c` 生成静态 `/init`。修改这些源码后必须在
 tgosimages 重新生成 bundle；TGOSKits 当前运行仍使用已发布资产。
+
+现有 `ivshmem-mix` CI 检查四个 peer 的 DATA 和 ACK。启用 StarryOS 权限回归时，
+在 tgosimages 中以 `-DIVSHMEM_MIX_STARRY_PERMISSIONS=1` 编译 Starry 客户机的
+`client/pairwise.c`。该用例通过真实的 `SYS_mmap` 和 `SYS_mprotect` 验证权限，
+成功时输出 `IVSHMEM_STARRY_PERMISSIONS_PASS peer=2`。发布并固定一个对应验证目标
+TGOSKits 源码 SHA 的 `qemu-aarch64` bundle 后，CI 可以在 VM 3 同时要求该标记与
+相邻的 `peer=2 peers=4 rx=3 ack=3` PASS 行。
 
 ### 2.3 Zephyr 构建与设备树
 

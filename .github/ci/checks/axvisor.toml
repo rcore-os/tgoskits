@@ -120,6 +120,7 @@ echo "==> axvisor aarch64 HTTP control-plane, ivshmem-mesh, and ivshmem-mix"
 # and their per-case initramfs/runtime inputs are still prepared independently.
 # `ivshmem-mesh` builds its 99 ArceOS guests from this checkout, while
 # `ivshmem-mix` uses its managed guest image bundle.
+make -C apps/starry/ivshmem test
 cargo xtask axvisor test qemu --arch aarch64 \
   --test-case qemu/aarch64/http-control-plane,qemu/aarch64/ivshmem-mesh,qemu/aarch64/ivshmem-mix
 '''

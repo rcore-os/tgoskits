@@ -14,63 +14,11 @@
 #include <time.h>
 #include <unistd.h>
 
-#define TGOS_STARRY_IVSHMEM_PAYLOAD_INFO_VERSION 1ULL
-
-struct starry_ivshmem_payload_info {
-  uint64_t version;
-  uint64_t generation;
-  uint64_t local_offset;
-  uint64_t peer_offset;
-  uint64_t payload_size;
-};
-
-#define TGOS_STARRY_IVSHMEM_PAYLOAD_INFO                                         \
-  _IOR(0x49, 0x06, struct starry_ivshmem_payload_info)
-
-struct starry_ivshmem_peer_list {
-  uint64_t peers;
-  uint64_t capacity;
-  uint64_t count;
-  uint32_t local_peer;
-  uint32_t max_peers;
-};
-
-#define TGOS_STARRY_IVSHMEM_LIST_PEERS                                           \
-  _IOWR(0x49, 0x07, struct starry_ivshmem_peer_list)
-
-struct starry_ivshmem_shared_arg {
-  uint32_t operation;
-  uint32_t offset;
-  uint32_t len;
-  uint32_t sequence;
-};
-
-#define TGOS_STARRY_IVSHMEM_SHARED_ARG                                           \
-  _IOWR(0x49, 0x08, struct starry_ivshmem_shared_arg)
-
-#define TGOS_STARRY_IVSHMEM_SHARED_TX_CHECK 1U
-#define TGOS_STARRY_IVSHMEM_SHARED_TX_COMMIT 2U
-#define TGOS_STARRY_IVSHMEM_SHARED_RX_POLL 3U
-#define TGOS_STARRY_IVSHMEM_SHARED_RX_RELEASE 4U
-
-_Static_assert(sizeof(struct starry_ivshmem_payload_info) == 0x28,
-               "payload info ABI must remain 40 bytes");
-_Static_assert((uint32_t)TGOS_STARRY_IVSHMEM_PAYLOAD_INFO == 0x80284906U,
-               "payload info ioctl must remain _IOR(0x49, 6, payload_info)");
-_Static_assert(sizeof(struct starry_ivshmem_peer_list) == 0x20,
-               "peer list ABI must remain 32 bytes");
-_Static_assert((uint32_t)TGOS_STARRY_IVSHMEM_LIST_PEERS == 0xC0204907U,
-               "peer list ioctl must remain _IOWR(0x49, 7, peer_list)");
-_Static_assert(sizeof(struct starry_ivshmem_shared_arg) == 0x10,
-               "shared payload ABI must remain 16 bytes");
-_Static_assert((uint32_t)TGOS_STARRY_IVSHMEM_SHARED_ARG == 0xC0104908U,
-               "shared payload ioctl must remain _IOWR(0x49, 8, shared_arg)");
-
 struct ivshmem {
   int fd;
   int failed;
   size_t capacity;
-  struct starry_ivshmem_payload_info info;
+  struct tgos_starry_ivshmem_payload_info info;
   uint8_t *local_payload;
   const uint8_t *peer_payload;
 };
@@ -141,7 +89,7 @@ static struct ivshmem *starry_connection_alloc(int fd) {
 }
 
 int ivshmem_list_peers(uint16_t *peers, size_t cap) {
-  struct starry_ivshmem_peer_list list;
+  struct tgos_starry_ivshmem_peer_list list;
   int fd;
   int error;
 
@@ -244,7 +192,7 @@ int ivshmem_open_peer(uint16_t peer_id, struct ivshmem **out) {
 }
 
 static int starry_shared_ioctl(struct ivshmem *connection,
-                               struct starry_ivshmem_shared_arg *request) {
+                               struct tgos_starry_ivshmem_shared_arg *request) {
   if (ioctl(connection->fd, (int)(uint32_t)TGOS_STARRY_IVSHMEM_SHARED_ARG,
             request) != 0) {
     return starry_error_from_errno(connection, errno);
@@ -308,7 +256,7 @@ static int starry_shared_range_valid(struct ivshmem *connection, uint32_t offset
 int ivshmem_write_shared(struct ivshmem *connection, uint32_t offset, uint32_t len,
                      int32_t timeout_ms, void (*fill)(void *, size_t, void *),
                      void *context) {
-  struct starry_ivshmem_shared_arg request;
+  struct tgos_starry_ivshmem_shared_arg request;
   struct starry_ivshmem_payload_view view;
   uint64_t deadline;
   size_t required;
@@ -385,7 +333,7 @@ int ivshmem_write_shared(struct ivshmem *connection, uint32_t offset, uint32_t l
 int ivshmem_read_shared(struct ivshmem *connection, int32_t timeout_ms,
                     void (*consume)(const void *, size_t, void *),
                     void *context) {
-  struct starry_ivshmem_shared_arg request;
+  struct tgos_starry_ivshmem_shared_arg request;
   struct starry_ivshmem_payload_view view;
   uint64_t deadline;
   size_t required;
@@ -439,7 +387,7 @@ int ivshmem_read_shared(struct ivshmem *connection, int32_t timeout_ms,
   consume(connection->peer_payload + request.offset, request.len, context);
 
   for (;;) {
-    struct starry_ivshmem_shared_arg release = request;
+    struct tgos_starry_ivshmem_shared_arg release = request;
 
     release.operation = TGOS_STARRY_IVSHMEM_SHARED_RX_RELEASE;
     error = starry_shared_ioctl(connection, &release);
@@ -459,7 +407,7 @@ int ivshmem_read_shared(struct ivshmem *connection, int32_t timeout_ms,
 int starry_ivshmem_payload_get(struct ivshmem *connection,
                              size_t minimum_capacity,
                              struct starry_ivshmem_payload_view *view) {
-  struct starry_ivshmem_payload_info info;
+  struct tgos_starry_ivshmem_payload_info info;
   long page_size;
 
   if (connection == NULL || view == NULL || minimum_capacity == 0U) {
