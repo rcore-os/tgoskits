@@ -171,12 +171,13 @@ impl GicV3Native {
             state
                 .spi_backings
                 .insert(spi, SpiBacking::Physical(binding));
-            state.physical_spi_acknowledged.insert(spi, false);
         }
         if let Err(error) = backend_result(self.inner.backend.bind_physical_interrupt(binding)) {
             let mut state = self.inner.state.lock_irqsave();
             state.spi_backings.remove(&spi);
-            state.physical_spi_acknowledged.remove(&spi);
+            state
+                .physical_spi_acknowledged
+                .remove(&(binding.target(), spi));
             // Roll the claim back while canonical state is still locked, but
             // release the raw guard before formatting the diagnostic.
             let rollback = state.distributor.release_spi_claim(spi);
@@ -237,7 +238,9 @@ impl GicV3Native {
 
         let mut state = self.inner.state.lock_irqsave();
         state.spi_backings.remove(&spi);
-        state.physical_spi_acknowledged.remove(&spi);
+        state
+            .physical_spi_acknowledged
+            .remove(&(binding.target(), spi));
         state.releasing_physical_spis.remove(&spi);
         state.distributor.release_spi_claim(spi)
     }
@@ -339,7 +342,9 @@ impl GicV3Native {
 
         let mut state = self.inner.state.lock_irqsave();
         state.spi_backings.remove(&spi);
-        state.physical_spi_acknowledged.remove(&spi);
+        state
+            .physical_spi_acknowledged
+            .remove(&(binding.target(), spi));
         state.releasing_physical_spis.remove(&spi);
         state.distributor.release_spi_claim(spi)
     }
@@ -503,9 +508,7 @@ impl GicV3Native {
 impl ControllerState {
     fn physical_spi_has_delivery(&self, spi: SpiId, binding: PhysicalInterruptBinding) -> bool {
         self.physical_spi_acknowledged
-            .get(&spi)
-            .copied()
-            .unwrap_or(false)
+            .contains(&(binding.target(), spi))
             || self.redistributors.values().any(|redistributor| {
                 redistributor.has_physical_delivery(IntId::Spi(spi), binding.host())
             })
@@ -516,10 +519,8 @@ impl ControllerState {
     }
 
     fn clear_physical_spi_delivery(&mut self, spi: SpiId, binding: PhysicalInterruptBinding) {
-        *self
-            .physical_spi_acknowledged
-            .get_mut(&spi)
-            .expect("an owned physical SPI must have acknowledgement state") = false;
+        self.physical_spi_acknowledged
+            .remove(&(binding.target(), spi));
         for redistributor in self.redistributors.values_mut() {
             redistributor.remove_physical_delivery(IntId::Spi(spi), binding.host());
         }

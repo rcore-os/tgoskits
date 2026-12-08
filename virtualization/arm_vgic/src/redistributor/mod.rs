@@ -153,6 +153,25 @@ impl RefillOutcome {
     }
 }
 
+/// One delivery and its ordering within the refill transaction.
+pub(crate) struct RefillCandidate {
+    delivery: QueuedDelivery,
+    priority: Priority,
+    was_in_lr: bool,
+    order: usize,
+}
+
+impl RefillCandidate {
+    fn sort_key(&self) -> (bool, Priority, bool, usize) {
+        (
+            !self.delivery.is_pending_non_active(),
+            self.priority,
+            !matches!(self.delivery.backing(), ListRegisterBacking::Physical(_)),
+            self.order,
+        )
+    }
+}
+
 /// Task-side reserved capacity for one LPI-record expansion.
 ///
 /// Built outside the raw guard by the task-side prepare step, so the in-guard
@@ -160,8 +179,7 @@ impl RefillOutcome {
 pub(crate) struct LpiCapacity {
     records: Vec<InterruptRecord>,
     queued: VecDeque<QueuedDelivery>,
-    priorities: Vec<Priority>,
-    candidates: Vec<(QueuedDelivery, Priority, bool)>,
+    candidates: Vec<RefillCandidate>,
 }
 
 /// Growable LPI storage displaced by an in-guard install.
@@ -172,8 +190,7 @@ pub(crate) struct LpiCapacity {
 pub(crate) type DisplacedLpiStorage = (
     Vec<InterruptRecord>,
     VecDeque<QueuedDelivery>,
-    Vec<Priority>,
-    Vec<(QueuedDelivery, Priority, bool)>,
+    Vec<RefillCandidate>,
 );
 
 /// Allocation-free failure of one list-register refill.
@@ -238,14 +255,8 @@ pub(crate) struct RedistributorState {
     lpis: Vec<InterruptRecord>,
     queued_deliveries: VecDeque<QueuedDelivery>,
     physical_delivery_reserve: usize,
-    /// Reusable ranking scratch for one list-register refill.
-    ///
-    /// Both buffers are reserved at creation from immutable configuration and
-    /// only borrowed by value (`core::mem::take`) inside
-    /// [`Self::refill_list_registers`], so the CPU-pinned loaded path copies
-    /// identities instead of allocating.
-    refill_priorities: Vec<Priority>,
-    refill_candidates: Vec<(QueuedDelivery, Priority, bool)>,
+    /// One slot per queue position and LR, reserved before publication.
+    refill_candidates: Vec<RefillCandidate>,
     /// Reusable scratch for one CPU-interface spill.
     spill_deliveries: Vec<QueuedDelivery>,
     cpu_interface: CpuInterfaceState,
@@ -284,16 +295,18 @@ impl RedistributorState {
         let queue_capacity = 32usize
             .saturating_add(2usize.saturating_mul(spi_count))
             .saturating_add(1);
+        let queued_deliveries = VecDeque::with_capacity(queue_capacity);
+        let refill_candidates =
+            Vec::with_capacity(queued_deliveries.capacity() + MAX_LIST_REGISTERS);
         Ok(Self {
             vcpu,
             affinity,
             private_interrupts,
             sgi_sources: [0; 16],
             lpis: Vec::new(),
-            queued_deliveries: VecDeque::with_capacity(queue_capacity),
+            queued_deliveries,
             physical_delivery_reserve,
-            refill_priorities: Vec::with_capacity(queue_capacity),
-            refill_candidates: Vec::with_capacity(queue_capacity + MAX_LIST_REGISTERS),
+            refill_candidates,
             spill_deliveries: Vec::with_capacity(MAX_LIST_REGISTERS),
             cpu_interface: CpuInterfaceState::new(list_register_count),
             wake,
@@ -379,12 +392,12 @@ impl RedistributorState {
         queue_capacity: usize,
         additional: usize,
     ) -> LpiCapacity {
-        let queue = queue_capacity.saturating_add(additional);
+        let queued = VecDeque::with_capacity(queue_capacity.saturating_add(additional));
+        let candidates = Vec::with_capacity(queued.capacity() + MAX_LIST_REGISTERS);
         LpiCapacity {
             records: Vec::with_capacity(record_count.saturating_add(additional)),
-            queued: VecDeque::with_capacity(queue),
-            priorities: Vec::with_capacity(queue),
-            candidates: Vec::with_capacity(queue.saturating_add(MAX_LIST_REGISTERS)),
+            queued,
+            candidates,
         }
     }
 
@@ -420,10 +433,6 @@ impl RedistributorState {
         let mut old_queued = core::mem::take(&mut self.queued_deliveries);
         self.queued_deliveries = core::mem::take(&mut capacity.queued);
         self.queued_deliveries.append(&mut old_queued);
-        let old_priorities = core::mem::replace(
-            &mut self.refill_priorities,
-            core::mem::take(&mut capacity.priorities),
-        );
         let old_candidates = core::mem::replace(
             &mut self.refill_candidates,
             core::mem::take(&mut capacity.candidates),
@@ -437,7 +446,7 @@ impl RedistributorState {
             record.set_enabled(lpis_enabled);
             self.lpis.insert(position, record);
         }
-        Some((old_records, old_queued, old_priorities, old_candidates))
+        Some((old_records, old_queued, old_candidates))
     }
 
     pub(crate) fn queue(
@@ -608,66 +617,63 @@ impl RedistributorState {
         &mut self,
         spi_priority: impl FnMut(SpiId) -> VgicResult<Priority>,
     ) -> Result<RefillOutcome, RefillFailure> {
-        // Both ranking buffers are reserved at creation; taking them by value
-        // leaves an empty placeholder that the restore below replaces with the
-        // same allocation, so even the failure path keeps the reserve.
-        let mut priorities = core::mem::take(&mut self.refill_priorities);
+        if self.queued_deliveries.is_empty() {
+            // Existing LR deliveries are already marked in flight.
+            self.configure_delivery_traps();
+            return Ok(RefillOutcome::empty());
+        }
+
         let mut candidates = core::mem::take(&mut self.refill_candidates);
-        let outcome = self.refill_with_scratch(&mut priorities, &mut candidates, spi_priority);
-        self.refill_priorities = priorities;
+        let result = self.refill_with_scratch(&mut candidates, spi_priority);
+        candidates.clear();
         self.refill_candidates = candidates;
-        outcome
+        result
     }
 
     fn refill_with_scratch(
         &mut self,
-        queued_priorities: &mut Vec<Priority>,
-        candidates: &mut Vec<(QueuedDelivery, Priority, bool)>,
+        candidates: &mut Vec<RefillCandidate>,
         mut spi_priority: impl FnMut(SpiId) -> VgicResult<Priority>,
     ) -> Result<RefillOutcome, RefillFailure> {
-        if self.queued_deliveries.is_empty() {
-            // Existing LR deliveries are already marked in flight. With no
-            // software overflow there is nothing to rank, move, or re-mark.
-            self.configure_delivery_traps();
-            return Ok(RefillOutcome::empty());
-        }
         let lr_count = self.cpu_interface.list_registers().len();
-        queued_priorities.clear();
-        queued_priorities.reserve(self.queued_deliveries.len());
-        for delivery in &self.queued_deliveries {
+        // Resolve every priority before mutating the delivery state. Capacity
+        // covers every queue slot plus all architectural LRs.
+        for entry in self.cpu_interface.list_registers().iter().flatten() {
+            candidates.push(RefillCandidate {
+                delivery: QueuedDelivery::from_list_register(*entry),
+                priority: entry.priority(),
+                was_in_lr: true,
+                order: candidates.len(),
+            });
+        }
+        for &delivery in &self.queued_deliveries {
             let intid = delivery.intid();
             let priority = self
                 .delivery_priority(intid, &mut spi_priority)
                 .map_err(|_| RefillFailure::PriorityUnavailable { intid })?;
-            queued_priorities.push(priority);
+            candidates.push(RefillCandidate {
+                delivery,
+                priority,
+                was_in_lr: false,
+                order: candidates.len(),
+            });
         }
-        candidates.clear();
-        candidates.reserve(lr_count + self.queued_deliveries.len());
-        for slot in self.cpu_interface.list_registers_mut() {
-            let Some(entry) = slot.take() else {
-                continue;
-            };
-            candidates.push((
-                QueuedDelivery::from_list_register(entry),
-                entry.priority(),
-                true,
-            ));
-        }
-        for (delivery, priority) in self.queued_deliveries.drain(..).zip(queued_priorities) {
-            candidates.push((delivery, *priority, false));
-        }
-        candidates.sort_by_key(|(delivery, priority, _)| {
-            (
-                !delivery.is_pending_non_active(),
-                *priority,
-                !matches!(delivery.backing(), ListRegisterBacking::Physical(_)),
-            )
-        });
+        // The source ordinal preserves the old tie order (resident LR order
+        // followed by queue order) while using an allocation-free sort.
+        candidates.sort_unstable_by_key(RefillCandidate::sort_key);
+        self.cpu_interface.list_registers_mut().fill(None);
+        self.queued_deliveries.clear();
 
         let mut outcome = RefillOutcome::empty();
         let mut loaded = 0usize;
         let mut spilled = 0usize;
-        for (index, (delivery, priority, was_in_lr)) in candidates.drain(..).enumerate() {
+        for (index, candidate) in candidates.drain(..).enumerate() {
+            let RefillCandidate {
+                delivery,
+                priority,
+                was_in_lr,
+                ..
+            } = candidate;
             if index >= lr_count {
                 if was_in_lr
                     && delivery.state() == InterruptState::Pending

@@ -88,6 +88,19 @@ impl<K: Ord> CanonicalSet<K> {
         Self(CanonicalMap::with_capacity(capacity))
     }
 
+    pub(super) fn iter(&self) -> impl Iterator<Item = &K> {
+        self.0.keys()
+    }
+
+    /// Iterates from the first key outside the ordered prefix.
+    pub(super) fn iter_after_prefix(
+        &self,
+        in_prefix: impl Fn(&K) -> bool,
+    ) -> impl Iterator<Item = &K> {
+        let index = self.0.entries.partition_point(|(key, ())| in_prefix(key));
+        self.0.entries[index..].iter().map(|(key, ())| key)
+    }
+
     pub(super) fn insert(&mut self, key: K) -> bool {
         self.0.insert(key, ()).is_none()
     }

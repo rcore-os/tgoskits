@@ -305,11 +305,6 @@ pub(super) enum LoadPathFailure {
         /// Backing observed from the hardware save.
         to: ListRegisterBacking,
     },
-    /// An acknowledged physical SPI has no canonical binding.
-    AcknowledgedWithoutBinding {
-        /// Guest SPI without a physical binding.
-        spi: SpiId,
-    },
     /// A physical deactivation names an interrupt without an owned binding.
     DeactivateWithoutBinding {
         /// Interrupt being deactivated.
@@ -404,14 +399,6 @@ impl LoadPathFailure {
                     owned: from,
                     observed: to,
                 },
-            },
-            Self::AcknowledgedWithoutBinding { spi } => VgicError::NativeState {
-                operation: "refill CPU interface",
-                vcpu: None,
-                intid: Some(IntId::Spi(spi)),
-                reason: "an acknowledged host interrupt has no physical binding",
-                kind: crate::StateErrorKind::InvalidState,
-                detail: crate::NativeStateDetail::None,
             },
             Self::DeactivateWithoutBinding { intid } => VgicError::NativeState {
                 operation: "deactivate physical interrupt",
@@ -658,10 +645,8 @@ impl ControllerState {
                 guest: binding.guest(),
             });
         }
-        let Some(acknowledged) = self.physical_spi_acknowledged.get_mut(&spi) else {
-            return Err(PhysicalRecordFailure::Unacknowledged { spi });
-        };
-        *acknowledged = true;
+        self.physical_spi_acknowledged
+            .insert((binding.target(), spi));
         self.stage_acknowledged_physical_spi(spi)
     }
 
@@ -672,20 +657,16 @@ impl ControllerState {
         &mut self,
         spi: SpiId,
     ) -> Result<Option<Arc<dyn GicV3VcpuWake>>, PhysicalRecordFailure> {
-        if !self
-            .physical_spi_acknowledged
-            .get(&spi)
-            .copied()
-            .unwrap_or(false)
-        {
-            return Ok(None);
-        }
         let binding = match self.spi_backings.get(&spi).copied() {
             Some(SpiBacking::Physical(binding)) => binding,
             _ => {
                 return Err(PhysicalRecordFailure::NoBinding { spi });
             }
         };
+        let target = binding.target();
+        if !self.physical_spi_acknowledged.contains(&(target, spi)) {
+            return Ok(None);
+        }
         let distributor_enabled = self.distributor.enabled();
         let interrupt = self
             .distributor
@@ -698,7 +679,6 @@ impl ControllerState {
         if !distributor_enabled || !interrupt.enabled() {
             return Ok(None);
         }
-        let target = binding.target();
         let Some(redistributor) = self.redistributors.get_mut(&target) else {
             return Err(PhysicalRecordFailure::DetachedTarget { spi, vcpu: target });
         };
@@ -707,10 +687,7 @@ impl ControllerState {
             .map_err(|_| PhysicalRecordFailure::QueueFull { spi, vcpu: target })?;
         let wake = redistributor.wake();
         if queued {
-            *self
-                .physical_spi_acknowledged
-                .get_mut(&spi)
-                .expect("an owned physical SPI must have acknowledgement state") = false;
+            self.physical_spi_acknowledged.remove(&(target, spi));
         }
         Ok(Some(wake))
     }
@@ -1013,37 +990,19 @@ impl ControllerState {
         &mut self,
         vcpu: GicVcpuId,
     ) -> Result<CpuInterfaceState, LoadPathFailure> {
-        // Snapshot the owned acknowledgements into the buffer reserved at
-        // controller creation: one slot exists per configured SPI, so this
-        // sweep neither allocates nor frees while the raw lock is held. The
-        // buffer is taken by value only because queueing needs `&mut self`.
         let mut acknowledged = core::mem::take(&mut self.acknowledged_scratch);
         acknowledged.clear();
         acknowledged.extend(
             self.physical_spi_acknowledged
-                .iter()
-                .filter_map(|(spi, acknowledged)| acknowledged.then_some(*spi)),
+                .iter_after_prefix(|(owner, _)| *owner < vcpu)
+                .take_while(|(owner, _)| *owner == vcpu)
+                .map(|(_, spi)| *spi),
         );
-        let mut failure = None;
-        for &spi in &acknowledged {
-            let target = match self.spi_backings.get(&spi).copied() {
-                Some(SpiBacking::Physical(binding)) => binding.target(),
-                _ => {
-                    failure = Some(LoadPathFailure::AcknowledgedWithoutBinding { spi });
-                    break;
-                }
-            };
-            if target == vcpu
-                && let Err(error) = self.stage_acknowledged_physical_spi(spi)
-            {
-                failure = Some(LoadPathFailure::Physical(error));
-                break;
-            }
-        }
+        let result = acknowledged
+            .iter()
+            .try_for_each(|&spi| self.stage_acknowledged_physical_spi(spi).map(drop));
         self.acknowledged_scratch = acknowledged;
-        if let Some(failure) = failure {
-            return Err(failure);
-        }
+        result?;
         let (loaded, snapshot) = {
             let distributor = &self.distributor;
             let redistributor = self.redistributors.get_mut(&vcpu).ok_or(

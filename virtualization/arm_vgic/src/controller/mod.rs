@@ -201,16 +201,15 @@ struct ControllerState {
     distributor: DistributorState,
     redistributors: CanonicalMap<GicVcpuId, RedistributorState>,
     spi_backings: CanonicalMap<SpiId, SpiBacking>,
-    physical_spi_acknowledged: CanonicalMap<SpiId, bool>,
+    /// Host acknowledgements that still need a delivery slot, ordered by owner.
+    physical_spi_acknowledged: CanonicalSet<(GicVcpuId, SpiId)>,
     releasing_physical_spis: CanonicalSet<SpiId>,
     msi_backings: CanonicalMap<(ItsId, ItsDeviceId, EventId), MsiBacking>,
     cpu_interfaces: CpuInterfacePhases,
     /// Preallocated sweep buffer for one CPU-interface refill.
     ///
-    /// The refill must snapshot the owned SPIs before it can queue them,
-    /// because queueing needs `&mut self`. Reserving the capacity at controller
-    /// creation keeps that snapshot allocation-free, and taking the buffer by
-    /// value keeps the reserved capacity for the next refill.
+    /// The refill snapshots only deferred SPIs for the selected vCPU before
+    /// staging them can mutate their canonical set.
     acknowledged_scratch: Vec<SpiId>,
 }
 
@@ -309,7 +308,7 @@ impl GicV3Native {
         let acknowledged_scratch = Vec::with_capacity(config.spi_count());
         let redistributors = CanonicalMap::with_capacity(config.vcpu_count());
         let spi_backings = CanonicalMap::with_capacity(config.spi_count());
-        let physical_spi_acknowledged = CanonicalMap::with_capacity(config.spi_count());
+        let physical_spi_acknowledged = CanonicalSet::with_capacity(config.spi_count());
         let releasing_physical_spis = CanonicalSet::with_capacity(config.spi_count());
         Ok(Self {
             inner: Arc::new(ControllerInner {

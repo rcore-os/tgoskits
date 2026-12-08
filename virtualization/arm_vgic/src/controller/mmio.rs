@@ -56,12 +56,7 @@ impl GicV3Native {
                     wakes.push(wake);
                 }
             }
-            acknowledged.extend(
-                state
-                    .physical_spi_acknowledged
-                    .iter()
-                    .filter_map(|(spi, acknowledged)| acknowledged.then_some(*spi)),
-            );
+            acknowledged.extend(state.physical_spi_acknowledged.iter().map(|(_, spi)| *spi));
             for spi in &acknowledged {
                 // The record step is allocation-free; a failure is formatted
                 // only after the raw guard is released.
