@@ -191,6 +191,46 @@ fn unlink_publishes_removed_name_even_when_directory_sync_fails() {
 }
 
 #[test]
+fn rename_reports_committed_move_separately_from_directory_sync_error() {
+    use axfs_ng_vfs::{DirNodeOps, RenameOptions, path::ValidatedName};
+
+    let (filesystem, root, _) = background_mount();
+    let file = create_file(&root, "original");
+    let directory = root.entry().as_dir().unwrap();
+    let inode: Arc<Inode> = root.entry().downcast().unwrap();
+
+    let (effect, status) = inode
+        .rename_with_effect("original", directory, "original", RenameOptions::REPLACE)
+        .unwrap();
+    assert_eq!(effect, rsext4::RenameEffect::Unchanged);
+    status.unwrap();
+    assert!(matches!(
+        inode.rename_with_effect("original", directory, "moved", RenameOptions::WHITEOUT),
+        Err(VfsError::OperationNotSupported)
+    ));
+
+    set_inode_flags(&filesystem, &root, InodeFlags::DIRECTORY_SYNC);
+    filesystem.sync_to_disk().unwrap();
+    let probe = super::namespace::watch_flush(|| Err(BlockError::Io));
+    let (effect, status) = inode
+        .rename_with_effect("original", directory, "moved", RenameOptions::REPLACE)
+        .unwrap();
+    probe.finish();
+    assert_eq!(effect, rsext4::RenameEffect::Moved);
+    assert_eq!(status, Err(VfsError::Io));
+    // Check the backend directly: the legacy VFS rename caller has not yet
+    // been migrated to consume the recorded effect.
+    assert!(matches!(
+        inode.lookup(ValidatedName::parse("original").unwrap()),
+        Err(VfsError::NotFound)
+    ));
+    let moved = inode
+        .lookup(ValidatedName::parse("moved").unwrap())
+        .unwrap();
+    assert_eq!(moved.inode(), file.inode());
+}
+
+#[test]
 fn open_unlinked_hardlink_reuses_dirty_cache_until_final_inode_retirement() {
     ax_fs_ng::os::memory::test_support::with_test_page_provider(true, |_| {
         let (filesystem, root, _) = background_mount();

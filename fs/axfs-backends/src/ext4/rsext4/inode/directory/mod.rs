@@ -279,6 +279,21 @@ impl DirMutOps for Inode {
         dst_name: &str,
         options: VfsRenameOptions,
     ) -> VfsResult<()> {
+        self.rename_with_effect(src_name, dst_dir, dst_name, options)?
+            .1
+    }
+}
+
+impl Inode {
+    /// The outer error means no namespace transition was committed. Once the
+    /// core succeeds, reap and persistence errors belong only to completion.
+    pub(crate) fn rename_with_effect(
+        &self,
+        src_name: &str,
+        dst_dir: &DirNode,
+        dst_name: &str,
+        options: VfsRenameOptions,
+    ) -> VfsResult<(rsext4::RenameEffect, VfsResult<()>)> {
         #[cfg(feature = "vfs")]
         {
             let has_orphans = self.fs().lock().has_pending_reaps();
@@ -300,38 +315,38 @@ impl DirMutOps for Inode {
             (true, false, true) => rsext4::RenameOptions::WHITEOUT_NO_REPLACE,
             _ => return Err(VfsError::InvalidInput),
         };
-        let reap_claim = self
-            .lifetime
-            .mutate_namespace(NamespaceChange::Topology, |state| {
-                state.ensure_linked_parent(dst_dir.number())?;
-                let outcome = state.ext4.rename(
-                    self.number(),
-                    src_name,
-                    dst_dir.number(),
-                    dst_name,
-                    core_options,
-                )?;
-                Ok(
-                    match outcome.replaced.filter(|outcome| outcome.requires_reap()) {
-                        Some(outcome) => state.publish_zero_link(outcome.inode),
-                        None => None,
-                    },
-                )
-            })?;
-        if let Some(claim) = reap_claim {
-            self.fs().reap(claim)?;
-        }
-        if !self.fs().background_writeback_enabled()
-            || self.writeback_policy()?.syncs_directory()
-            || dst_dir.writeback_policy()?.syncs_directory()
-        {
-            self.fs().sync_to_disk()?;
-        }
-        Ok(())
+        let (effect, reap_claim) =
+            self.lifetime
+                .mutate_namespace(NamespaceChange::Topology, |state| {
+                    state.ensure_linked_parent(dst_dir.number())?;
+                    let outcome = state.ext4.rename(
+                        self.number(),
+                        src_name,
+                        dst_dir.number(),
+                        dst_name,
+                        core_options,
+                    )?;
+                    let reap_claim = outcome
+                        .replaced
+                        .filter(|outcome| outcome.requires_reap())
+                        .and_then(|outcome| state.publish_zero_link(outcome.inode));
+                    Ok((outcome.effect, reap_claim))
+                })?;
+        let completion = (|| {
+            if let Some(claim) = reap_claim {
+                self.fs().reap(claim)?;
+            }
+            if !self.fs().background_writeback_enabled()
+                || self.writeback_policy()?.syncs_directory()
+                || dst_dir.writeback_policy()?.syncs_directory()
+            {
+                self.fs().sync_to_disk()?;
+            }
+            Ok(())
+        })();
+        Ok((effect, completion))
     }
-}
 
-impl Inode {
     fn create_entry(&self, located: LocatedInode, name: &str) -> VfsResult<DirEntry> {
         let name = name.to_owned();
         let reference = Reference::new(

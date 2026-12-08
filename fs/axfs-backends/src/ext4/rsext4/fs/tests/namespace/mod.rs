@@ -168,8 +168,10 @@ fn rename_replace_and_exchange_retain_current_successful_inodes() {
         let directory = filesystem.root_dir();
         let probe = lookup_during_staging(&filesystem, &root);
 
-        root.rename("source", directory.as_dir().unwrap(), "target", options)
+        let (effect, completion) = root
+            .rename_with_effect("source", directory.as_dir().unwrap(), "target", options)
             .unwrap();
+        completion.unwrap();
 
         probe.finish();
         assert_eq!(
@@ -179,6 +181,7 @@ fn rename_replace_and_exchange_retain_current_successful_inodes() {
             source.inode()
         );
         if options.exchange() {
+            assert_eq!(effect, rsext4::RenameEffect::Exchanged);
             assert_eq!(
                 root.lookup(ValidatedName::parse("source").unwrap())
                     .unwrap()
@@ -187,6 +190,7 @@ fn rename_replace_and_exchange_retain_current_successful_inodes() {
             );
             assert_eq!(target.metadata().unwrap().nlink, 1);
         } else {
+            assert_eq!(effect, rsext4::RenameEffect::Moved);
             assert_eq!(
                 root.lookup(ValidatedName::parse("source").unwrap())
                     .unwrap_err(),

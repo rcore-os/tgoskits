@@ -46,8 +46,8 @@ pub use ext4::{
 };
 pub use file::{
     FileExtent, FileExtentMap, FileExtentState, FileExtentTarget, InodeResize,
-    PreallocationOptions, RangeOperation, RenameOptions, RenameOutcome, UnlinkOutcome, XattrName,
-    XattrNamespace, XattrSetMode, ZeroRangeOptions, create_symbol_link,
+    PreallocationOptions, RangeOperation, RenameEffect, RenameOptions, RenameOutcome,
+    UnlinkOutcome, XattrName, XattrNamespace, XattrSetMode, ZeroRangeOptions, create_symbol_link,
     create_symbol_link_with_owner, delete_dir, delete_file, inspect_inode_extents, is_dir_empty,
     link, mkfile, mkfile_with_owner, operate_inode_range, preallocate_inode, punch_hole_inode,
     read_file, read_inode_data_into, reap_unlinked_inode, rename, truncate, truncate_inode, unlink,
