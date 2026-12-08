@@ -1,0 +1,13 @@
+#!/bin/busybox sh
+# Minimal init for the FML13V03 StarryOS boot test.
+#
+# The board's NVMe/eMMC controllers have no StarryOS driver yet, so the test
+# boots from this initramfs memory root instead of a disk root. The success
+# marker below is the boot test's positive criterion; the interactive shell is
+# kept so later board cases can reuse the same boot.
+export PATH=/bin
+mount -t proc proc /proc 2>/dev/null
+mount -t sysfs sysfs /sys 2>/dev/null
+echo STARRY_FML13V03_BOOT_OK
+export PS1='root@starry:~# '
+exec /bin/sh -i
