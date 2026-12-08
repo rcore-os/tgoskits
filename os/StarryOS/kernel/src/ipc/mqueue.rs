@@ -1008,7 +1008,10 @@ fn notify_thread_teardown(n: &Notification) {
 
 impl FileLike for MessageQueue {
     fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
-        Some(StatfsIdentity::Pseudo(MQUEUE_MAGIC))
+        Some(StatfsIdentity::PseudoWithDevice {
+            magic: MQUEUE_MAGIC,
+            device: crate::pseudofs::mqueue_device()?,
+        })
     }
 
     fn validate_write_access(&self) -> StarryResult {

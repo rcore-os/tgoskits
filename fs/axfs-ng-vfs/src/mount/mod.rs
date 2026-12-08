@@ -405,12 +405,7 @@ impl Mountpoint {
         location_in_parent: Option<Location>,
         source: &str,
     ) -> Arc<Self> {
-        Self::new_with_device_source(
-            fs,
-            location_in_parent,
-            fs.mount_state.anonymous_device,
-            source,
-        )
+        Self::new_with_device_source(fs, location_in_parent, fs.anonymous_device(), source)
     }
 
     /// Creates a mountpoint with an explicitly selected filesystem device
@@ -1280,7 +1275,7 @@ impl Location {
         source: &str,
         options: MountOptions,
     ) -> VfsResult<Arc<Mountpoint>> {
-        self.mount_with_device_options(fs, fs.mount_state.anonymous_device, source, options)
+        self.mount_with_device_options(fs, fs.anonymous_device(), source, options)
     }
 
     /// Mounts a filesystem with an explicitly selected device number and

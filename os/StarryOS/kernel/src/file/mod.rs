@@ -217,8 +217,10 @@ pub(crate) fn dma_buf_seek(size: u64, pos: ax_io::SeekFrom) -> StarryResult<u64>
 pub enum StatfsIdentity<'a> {
     /// Use the VFS filesystem and mount referenced by the open file.
     Mounted(&'a Location),
-    /// Use the Linux filesystem magic for a kernel object without a VFS location.
+    /// Use the unique magic of a singleton kernel filesystem without a VFS device.
     Pseudo(u32),
+    /// Use the filesystem's VFS device when the open file has no VFS location.
+    PseudoWithDevice { magic: u32, device: u64 },
 }
 
 #[allow(dead_code)]

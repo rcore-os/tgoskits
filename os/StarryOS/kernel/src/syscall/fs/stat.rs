@@ -303,18 +303,21 @@ fn statfs(loc: &Location) -> StarryResult<statfs> {
     result.f_bavail = stat.blocks_available as _;
     result.f_files = stat.file_count as _;
     result.f_ffree = stat.free_file_count as _;
-    // TODO: fsid
-    result.f_fsid = __kernel_fsid_t {
-        val: [0, loc.mountpoint().device() as _],
-    };
+    result.f_fsid = device_fsid(loc.mountpoint().device());
     result.f_namelen = stat.name_length as _;
     result.f_frsize = stat.fragment_size as _;
     result.f_flags = statfs_mount_flags(loc) as _;
     Ok(result)
 }
 
-fn pseudo_statfs(magic: u32) -> statfs {
-    // These filesystems have no storage accounting or VFS device ID.
+fn device_fsid(device: u64) -> __kernel_fsid_t {
+    __kernel_fsid_t {
+        val: [0, device as _],
+    }
+}
+
+fn pseudo_statfs(magic: u32, fsid: __kernel_fsid_t) -> statfs {
+    // These filesystems have no storage accounting.
     statfs {
         f_type: magic as _,
         f_bsize: PAGE_SIZE_4K as _,
@@ -323,7 +326,7 @@ fn pseudo_statfs(magic: u32) -> statfs {
         f_bavail: 0,
         f_files: 0,
         f_ffree: 0,
-        f_fsid: __kernel_fsid_t { val: [0; 2] },
+        f_fsid: fsid,
         f_namelen: NAME_MAX as _,
         f_frsize: PAGE_SIZE_4K as _,
         f_flags: ST_VALID as _,
@@ -381,7 +384,18 @@ pub fn sys_fstatfs(
     let file_like = get_file_like(fd)?;
     let result = match file_like.statfs_identity() {
         Some(StatfsIdentity::Mounted(location)) => statfs(location)?,
-        Some(StatfsIdentity::Pseudo(magic)) => pseudo_statfs(magic),
+        Some(StatfsIdentity::Pseudo(magic)) => {
+            // Device-backed fsids leave the first word zero.
+            pseudo_statfs(
+                magic,
+                __kernel_fsid_t {
+                    val: [magic.cast_signed(), 0],
+                },
+            )
+        }
+        Some(StatfsIdentity::PseudoWithDevice { magic, device }) => {
+            pseudo_statfs(magic, device_fsid(device))
+        }
         None => return Err(Errno::ENOSYS.into()),
     };
     write_statfs(current, buf, result)?;

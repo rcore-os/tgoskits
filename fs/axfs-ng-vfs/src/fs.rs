@@ -153,7 +153,7 @@ pub trait CacheHost: Send + Sync {
 pub(crate) struct FilesystemMountState {
     pub(crate) id: FilesystemId,
     pub(crate) domain: Arc<crate::VfsDomain>,
-    pub(crate) anonymous_device: u64,
+    anonymous_device: u64,
     readonly: AtomicBool,
     _instance_lease: Option<Arc<dyn FilesystemMountLease>>,
 }
@@ -270,6 +270,11 @@ impl Filesystem {
     /// Returns the identity shared by every mount of this filesystem instance.
     pub fn id(&self) -> FilesystemId {
         self.mount_state.id
+    }
+
+    /// Returns the device number shared by mounts that do not supply a backing device.
+    pub fn anonymous_device(&self) -> u64 {
+        self.mount_state.anonymous_device
     }
 
     /// Returns the VFS read-only state shared by all mounts of this instance.
