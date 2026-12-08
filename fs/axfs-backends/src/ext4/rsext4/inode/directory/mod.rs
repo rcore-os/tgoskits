@@ -5,7 +5,7 @@ use alloc::{borrow::ToOwned, boxed::Box, sync::Arc};
 use axfs_ng_vfs::{
     CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
     DirectoryCursor as VfsDirectoryCursor, DirectoryReadState, FileExtentMap as VfsFileExtentMap,
-    FileExtentTarget as VfsFileExtentTarget, FileNode, NodeOps, NodeType, Reference,
+    FileExtentTarget as VfsFileExtentTarget, FileNode, NodeOps, NodeType, Reference, RenameCommit,
     RenameOptions as VfsRenameOptions, UnlinkOutcome, VfsError, VfsResult, WeakDirEntry,
 };
 use rsext4::{
@@ -279,21 +279,31 @@ impl DirMutOps for Inode {
         dst_name: &str,
         options: VfsRenameOptions,
     ) -> VfsResult<()> {
-        self.rename_with_effect(src_name, dst_dir, dst_name, options)?
-            .1
+        self.rename_with_publication(src_name, dst_dir, dst_name, options, &mut |_| {})
+    }
+
+    fn rename_with_publication(
+        &self,
+        src_name: &str,
+        dst_dir: &DirNode,
+        dst_name: &str,
+        options: VfsRenameOptions,
+        publish: &mut dyn FnMut(RenameCommit),
+    ) -> VfsResult<()> {
+        self.rename_with_effect(src_name, dst_dir, dst_name, options, publish)
     }
 }
 
 impl Inode {
-    /// The outer error means no namespace transition was committed. Once the
-    /// core succeeds, reap and persistence errors belong only to completion.
+    /// Publish the live result before cleanup or persistence can fail.
     pub(crate) fn rename_with_effect(
         &self,
         src_name: &str,
         dst_dir: &DirNode,
         dst_name: &str,
         options: VfsRenameOptions,
-    ) -> VfsResult<(rsext4::RenameEffect, VfsResult<()>)> {
+        mut publish: impl FnMut(RenameCommit),
+    ) -> VfsResult<()> {
         #[cfg(feature = "vfs")]
         {
             let has_orphans = self.fs().lock().has_pending_reaps();
@@ -315,36 +325,46 @@ impl Inode {
             (true, false, true) => rsext4::RenameOptions::WHITEOUT_NO_REPLACE,
             _ => return Err(VfsError::InvalidInput),
         };
-        let (effect, reap_claim) =
-            self.lifetime
-                .mutate_namespace(NamespaceChange::Topology, |state| {
-                    state.ensure_linked_parent(dst_dir.number())?;
-                    let outcome = state.ext4.rename(
-                        self.number(),
-                        src_name,
-                        dst_dir.number(),
-                        dst_name,
-                        core_options,
-                    )?;
-                    let reap_claim = outcome
-                        .replaced
-                        .filter(|outcome| outcome.requires_reap())
-                        .and_then(|outcome| state.publish_zero_link(outcome.inode));
-                    Ok((outcome.effect, reap_claim))
-                })?;
-        let completion = (|| {
-            if let Some(claim) = reap_claim {
-                self.fs().reap(claim)?;
-            }
-            if !self.fs().background_writeback_enabled()
-                || self.writeback_policy()?.syncs_directory()
-                || dst_dir.writeback_policy()?.syncs_directory()
-            {
-                self.fs().sync_to_disk()?;
-            }
-            Ok(())
-        })();
-        Ok((effect, completion))
+        let reap_claim = self
+            .lifetime
+            .mutate_namespace(NamespaceChange::Topology, |state| {
+                state.ensure_linked_parent(dst_dir.number())?;
+                let outcome = state.ext4.rename(
+                    self.number(),
+                    src_name,
+                    dst_dir.number(),
+                    dst_name,
+                    core_options,
+                )?;
+                let reap_claim = outcome
+                    .replaced
+                    .filter(|outcome| outcome.requires_reap())
+                    .and_then(|outcome| state.publish_zero_link(outcome.inode));
+                // The successful transaction and the VFS cache edit are
+                // ordered by ext4's existing namespace exclusion.
+                publish(match outcome.effect {
+                    rsext4::RenameEffect::Unchanged => RenameCommit::Unchanged,
+                    rsext4::RenameEffect::Moved { source } => RenameCommit::Moved {
+                        source: source.as_u64(),
+                        replaced: outcome.replaced.map(|old| old.inode.as_u64()),
+                    },
+                    rsext4::RenameEffect::Exchanged { source, target } => RenameCommit::Exchanged {
+                        source: source.as_u64(),
+                        target: target.as_u64(),
+                    },
+                });
+                Ok(reap_claim)
+            })?;
+        if let Some(claim) = reap_claim {
+            self.fs().reap(claim)?;
+        }
+        if !self.fs().background_writeback_enabled()
+            || self.writeback_policy()?.syncs_directory()
+            || dst_dir.writeback_policy()?.syncs_directory()
+        {
+            self.fs().sync_to_disk()?;
+        }
+        Ok(())
     }
 
     fn create_entry(&self, located: LocatedInode, name: &str) -> VfsResult<DirEntry> {

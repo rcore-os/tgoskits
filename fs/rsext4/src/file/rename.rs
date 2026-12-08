@@ -61,8 +61,13 @@ impl Default for RenameOptions {
 pub enum RenameEffect {
     #[default]
     Unchanged,
-    Moved,
-    Exchanged,
+    Moved {
+        source: InodeNumber,
+    },
+    Exchanged {
+        source: InodeNumber,
+        target: InodeNumber,
+    },
 }
 
 /// Result of a rename that may have detached an existing target inode.
@@ -385,7 +390,7 @@ fn rename_replace<B: BlockIo>(
         _ => None,
     };
     Ok(RenameOutcome {
-        effect: RenameEffect::Moved,
+        effect: RenameEffect::Moved { source: source.ino },
         replaced,
     })
 }
@@ -508,7 +513,10 @@ fn rename_exchange<B: BlockIo>(
     fs.touch_inode_ctime_for_link_change(device, source.ino)?;
     fs.touch_inode_ctime_for_link_change(device, target.ino)?;
     Ok(RenameOutcome {
-        effect: RenameEffect::Exchanged,
+        effect: RenameEffect::Exchanged {
+            source: source.ino,
+            target: target.ino,
+        },
         replaced: None,
     })
 }

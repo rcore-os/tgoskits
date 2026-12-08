@@ -286,7 +286,7 @@ impl TypeMap {
 struct Inner {
     node: NodeBody,
     reference: Reference,
-    user_data: RawSpinLock<TypeMap>,
+    user_data: Arc<RawSpinLock<TypeMap>>,
 }
 
 impl fmt::Debug for Inner {
@@ -347,7 +347,7 @@ impl DirEntry {
         Self(Arc::new(Inner {
             node,
             reference,
-            user_data: RawSpinLock::new(TypeMap::default()),
+            user_data: Arc::new(RawSpinLock::new(TypeMap::default())),
         }))
     }
 
@@ -360,8 +360,21 @@ impl DirEntry {
         Self(Arc::new_cyclic(|this| Inner {
             node: NodeBody::Directory(node_fn(WeakDirEntry(this.clone()))),
             reference,
-            user_data: RawSpinLock::new(TypeMap::default()),
+            user_data: Arc::new(RawSpinLock::new(TypeMap::default())),
         }))
+    }
+
+    // Keep the open file and the name-cache ownership of its data independent
+    // of the immutable reference in this transitional name wrapper.
+    fn regular_at_sibling_name(&self, name: String) -> Option<Self> {
+        let NodeBody::Regular(file) = &self.0.node else {
+            return None;
+        };
+        Some(Self(Arc::new(Inner {
+            node: NodeBody::Regular(file.clone()),
+            reference: Reference::new(Some(self.parent()?), name),
+            user_data: self.0.user_data.clone(),
+        })))
     }
 
     pub fn metadata(&self) -> VfsResult<Metadata> {

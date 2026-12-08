@@ -115,6 +115,37 @@ impl DirNode {
         self.cache.lock().invalidate_missing();
     }
 
+    /// Rebinds two same-directory slots in one cache critical section. The
+    /// backend serializes the commit, and the caller still pins both observed
+    /// objects, so removal cannot run a final inode destructor here.
+    pub(super) fn publish_regular_rename(
+        &self,
+        names: [&str; 2],
+        observed: [Option<&DirEntry>; 2],
+        committed: [Option<DirEntry>; 2],
+    ) -> bool {
+        let mut cache = self.cache.lock();
+        let unchanged = names.iter().zip(observed).all(|(&name, before)| {
+            match (cache.entries.get(name), before) {
+                (Some(current), Some(before)) => current.ptr_eq(before),
+                (None, None) => true,
+                _ => false,
+            }
+        });
+        if !unchanged {
+            return false;
+        }
+        let removed = cache.remove_renamed(names[0], names[1]);
+        for (name, entry) in names.into_iter().zip(committed) {
+            if let Some(entry) = entry {
+                cache.entries.insert(name.to_owned(), entry);
+            }
+        }
+        drop(cache);
+        drop(removed);
+        true
+    }
+
     /// Clears cached names and user data without unlinking backing entries.
     ///
     /// Open locations remain valid. In-flight lookups cannot republish entries

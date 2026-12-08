@@ -340,6 +340,15 @@ impl UnlinkOutcome {
     }
 }
 
+/// The actual rename transition and its pre-commit inode numbers, scoped to
+/// the filesystem performing the operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenameCommit {
+    Unchanged,
+    Moved { source: u64, replaced: Option<u64> },
+    Exchanged { source: u64, target: u64 },
+}
+
 /// Mutations supplied by directories that can change their entries.
 pub trait DirMutOps: Send + Sync {
     /// Creates and publishes an inode with its initial owner, mode and contents.
@@ -390,6 +399,22 @@ pub trait DirMutOps: Send + Sync {
         dst_name: &str,
         options: RenameOptions,
     ) -> VfsResult<()>;
+
+    /// Reports the authoritative effect at most once, while the backend still
+    /// orders namespace mutations, before cleanup or persistence can fail.
+    /// The VFS callback only updates in-memory name slots; it does not call
+    /// back into the filesystem, drop the final inode owner, or perform I/O.
+    /// Backends without this commit point use the legacy rename path.
+    fn rename_with_publication(
+        &self,
+        src_name: &str,
+        dst_dir: &DirNode,
+        dst_name: &str,
+        options: RenameOptions,
+        _publish: &mut dyn FnMut(RenameCommit),
+    ) -> VfsResult<()> {
+        self.rename(src_name, dst_dir, dst_name, options)
+    }
 }
 
 /// Inodes that may be created by an open operation.
@@ -691,14 +716,69 @@ impl DirNode {
             return Ok(());
         }
 
-        self.ops
-            .mut_ops()?
-            .rename(src_name, dst_dir, dst_name, options)
-            .inspect_err(|_| {
+        let observed = (src.inode(), destination.as_ref().map(DirEntry::inode));
+        let local_regular = core::ptr::eq(self, dst_dir)
+            && src_name != dst_name
+            && self.ops.is_cacheable_child(src_name)
+            && self.ops.is_cacheable_child(dst_name)
+            && src.node_type() == NodeType::RegularFile
+            && destination
+                .as_ref()
+                .is_none_or(|entry| entry.node_type() == NodeType::RegularFile);
+        let mut published = false;
+        let status = self.ops.mut_ops()?.rename_with_publication(
+            src_name,
+            dst_dir,
+            dst_name,
+            options,
+            &mut |commit| {
+                let exchange = match commit {
+                    RenameCommit::Unchanged => {
+                        published = true;
+                        return;
+                    }
+                    RenameCommit::Moved { source, replaced }
+                        if local_regular && observed == (source, replaced) =>
+                    {
+                        false
+                    }
+                    RenameCommit::Exchanged { source, target }
+                        if local_regular && observed == (source, Some(target)) =>
+                    {
+                        true
+                    }
+                    _ => return,
+                };
+                let Some(moved) = src.regular_at_sibling_name(dst_name.to_owned()) else {
+                    return;
+                };
+                let exchanged = if exchange {
+                    let Some(entry) = destination
+                        .as_ref()
+                        .and_then(|entry| entry.regular_at_sibling_name(src_name.to_owned()))
+                    else {
+                        return;
+                    };
+                    Some(entry)
+                } else {
+                    None
+                };
+                published = self.publish_regular_rename(
+                    [src_name, dst_name],
+                    [Some(&src), destination.as_ref()],
+                    [exchanged, Some(moved)],
+                );
+            },
+        );
+        if !published {
+            if status.is_ok() {
+                self.update_cache_after_rename(source, dst_dir, target, options);
+            } else {
                 self.invalidate_missing_entries();
                 dst_dir.invalidate_missing_entries();
-            })
-            .inspect(|_| self.update_cache_after_rename(source, dst_dir, target, options))
+            }
+        }
+        status
     }
 
     /// Opens (or creates) a file in the directory.

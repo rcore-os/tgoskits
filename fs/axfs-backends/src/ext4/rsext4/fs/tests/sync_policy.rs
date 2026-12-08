@@ -192,34 +192,62 @@ fn unlink_publishes_removed_name_even_when_directory_sync_fails() {
 
 #[test]
 fn rename_reports_committed_move_separately_from_directory_sync_error() {
-    use axfs_ng_vfs::{DirNodeOps, RenameOptions, path::ValidatedName};
+    use axfs_ng_vfs::{DirNodeOps, RenameCommit, RenameOptions, path::ValidatedName};
 
     let (filesystem, root, _) = background_mount();
     let file = create_file(&root, "original");
     let directory = root.entry().as_dir().unwrap();
     let inode: Arc<Inode> = root.entry().downcast().unwrap();
 
-    let (effect, status) = inode
-        .rename_with_effect("original", directory, "original", RenameOptions::REPLACE)
+    let mut effect = None;
+    inode
+        .rename_with_effect(
+            "original",
+            directory,
+            "original",
+            RenameOptions::REPLACE,
+            |commit| {
+                assert!(effect.replace(commit).is_none());
+            },
+        )
         .unwrap();
-    assert_eq!(effect, rsext4::RenameEffect::Unchanged);
-    status.unwrap();
+    assert_eq!(effect, Some(RenameCommit::Unchanged));
     assert!(matches!(
-        inode.rename_with_effect("original", directory, "moved", RenameOptions::WHITEOUT),
+        inode.rename_with_effect(
+            "original",
+            directory,
+            "moved",
+            RenameOptions::WHITEOUT,
+            |_| {
+                panic!("uncommitted rename published an effect");
+            }
+        ),
         Err(VfsError::OperationNotSupported)
     ));
 
     set_inode_flags(&filesystem, &root, InodeFlags::DIRECTORY_SYNC);
     filesystem.sync_to_disk().unwrap();
     let probe = super::namespace::watch_flush(|| Err(BlockError::Io));
-    let (effect, status) = inode
-        .rename_with_effect("original", directory, "moved", RenameOptions::REPLACE)
-        .unwrap();
+    let mut effect = None;
+    let status = inode.rename_with_effect(
+        "original",
+        directory,
+        "moved",
+        RenameOptions::REPLACE,
+        |commit| {
+            assert!(effect.replace(commit).is_none());
+        },
+    );
     probe.finish();
-    assert_eq!(effect, rsext4::RenameEffect::Moved);
+    assert_eq!(
+        effect,
+        Some(RenameCommit::Moved {
+            source: file.inode(),
+            replaced: None
+        })
+    );
     assert_eq!(status, Err(VfsError::Io));
-    // Check the backend directly: the legacy VFS rename caller has not yet
-    // been migrated to consume the recorded effect.
+    // Exercise the backend contract separately from VFS cache publication.
     assert!(matches!(
         inode.lookup(ValidatedName::parse("original").unwrap()),
         Err(VfsError::NotFound)
@@ -228,6 +256,88 @@ fn rename_reports_committed_move_separately_from_directory_sync_error() {
         .lookup(ValidatedName::parse("moved").unwrap())
         .unwrap();
     assert_eq!(moved.inode(), file.inode());
+}
+
+#[test]
+fn rename_publishes_committed_regular_file_names_even_when_directory_sync_fails() {
+    use ax_fs_ng::file::CachedFile;
+    use axfs_ng_vfs::RenameOptions;
+
+    ax_fs_ng::os::memory::test_support::with_test_page_provider(true, |_| {
+        for (options, existing_target) in [
+            (RenameOptions::REPLACE, false),
+            (RenameOptions::REPLACE, true),
+            (RenameOptions::EXCHANGE, true),
+        ] {
+            let (filesystem, root, _) = background_mount();
+            let source = create_file(&root, "source");
+            let source_inode = source.inode();
+            let alias = root.link("alias", &source).unwrap();
+            root.rename("source", &root, "alias").unwrap();
+            assert!(root.lookup_no_follow("source").unwrap().ptr_eq(&source));
+            assert!(root.lookup_no_follow("alias").unwrap().ptr_eq(&alias));
+            assert_eq!(
+                root.rename_with_options("source", &root, "whiteout", RenameOptions::WHITEOUT),
+                Err(VfsError::OperationNotSupported),
+            );
+            assert!(root.lookup_no_follow("source").unwrap().ptr_eq(&source));
+            assert!(root.lookup_no_follow("alias").unwrap().ptr_eq(&alias));
+
+            let target = existing_target.then(|| create_file(&root, "target"));
+            let open_target = target.as_ref().map(|target| {
+                let file = CachedFile::get_or_create(target.clone()).unwrap();
+                file.write_at(b"target".as_slice(), 0).unwrap();
+                file.sync(false).unwrap();
+                file
+            });
+            set_inode_flags(&filesystem, &root, InodeFlags::DIRECTORY_SYNC);
+            filesystem.sync_to_disk().unwrap();
+
+            // The source name, not an open file or an already opened alias,
+            // owns these dirty pages before the rename.
+            let cached = CachedFile::get_or_create(source).unwrap();
+            cached.write_at(b"source".as_slice(), 0).unwrap();
+            drop(cached);
+
+            let probe = super::namespace::watch_flush(|| Err(BlockError::Io));
+            assert_eq!(
+                root.rename_with_options("source", &root, "target", options),
+                Err(VfsError::Io),
+            );
+            probe.finish();
+
+            let moved = root.lookup_no_follow("target").unwrap();
+            assert_eq!(
+                moved.inode(),
+                source_inode,
+                "{options:?}, {existing_target}"
+            );
+            let reopened = CachedFile::get_or_create(moved).unwrap();
+            assert_eq!(reopened.dirty_pages_in_range(0, 1).unwrap(), [0]);
+            let mut bytes = [0; 6];
+            assert_eq!(reopened.read_at(&mut bytes[..], 0), Ok(6));
+            assert_eq!(&bytes, b"source");
+            assert!(root.lookup_no_follow("alias").unwrap().ptr_eq(&alias));
+            if options.exchange() {
+                let exchanged = root.lookup_no_follow("source").unwrap();
+                assert_eq!(exchanged.inode(), target.as_ref().unwrap().inode());
+                assert!(
+                    CachedFile::get_or_create(exchanged)
+                        .unwrap()
+                        .ptr_eq(open_target.as_ref().unwrap())
+                );
+            } else {
+                assert!(matches!(
+                    root.lookup_no_follow("source"),
+                    Err(VfsError::NotFound)
+                ));
+            }
+            if let Some(open_target) = open_target {
+                assert_eq!(open_target.read_at(&mut bytes[..], 0), Ok(6));
+                assert_eq!(&bytes, b"target");
+            }
+        }
+    });
 }
 
 #[test]
