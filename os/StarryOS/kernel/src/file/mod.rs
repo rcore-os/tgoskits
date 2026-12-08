@@ -376,7 +376,6 @@ pub struct FileDescriptor {
     pub cloexec: bool,
 }
 
-#[derive(Clone)]
 enum FileSlot {
     Reserved,
     Installed {
@@ -533,14 +532,10 @@ impl FileTable {
 impl Clone for FileTable {
     fn clone(&self) -> Self {
         let mut entries = FlattenObjects::new();
-        // A copied table inherits only installed files, not the slots owned by
-        // syscalls that are still preparing in the original shared table.
+        // Fork and unshare copy open file descriptions, not installations.
+        // The private copy neither inherits reservations nor shares tokens.
         for fd in self.ids() {
-            let slot = self
-                .entries
-                .get(fd)
-                .expect("installed file iterator")
-                .clone();
+            let slot = FileSlot::installed(self.get(fd).expect("installed file iterator").clone());
             assert!(entries.add_at(fd, slot).is_ok());
         }
         Self {
@@ -651,6 +646,26 @@ impl FileTableScope {
         };
         let identity = proc_identity.get_or_insert_with(|| new_identity.clone());
         Some((descriptor.inner.clone(), identity.clone()))
+    }
+
+    /// Pins the file only if `fd` in this table still has the sampled installation.
+    /// The comparison and reference acquisition share one read guard; no file
+    /// operation or allocation takes place while it is held.
+    pub(crate) fn pin_proc_descriptor(
+        &self,
+        fd: usize,
+        installation: &Weak<()>,
+    ) -> Option<Arc<dyn FileLike>> {
+        let table = self.table.read();
+        match table.entries.get(fd)? {
+            FileSlot::Installed {
+                descriptor,
+                proc_identity: Some(current),
+            } if core::ptr::eq(installation.as_ptr(), Arc::as_ptr(current)) => {
+                Some(descriptor.inner.clone())
+            }
+            _ => None,
+        }
     }
 
     fn lookup(&self, fd: c_int) -> StarryResult<Arc<dyn FileLike>> {
@@ -1291,6 +1306,43 @@ fn cloned_table_scope_invalidates_after_fd_reuse_for_test() -> bool {
 
 #[cfg(all(test, axtest))]
 mod tests {
+    #[axtest::axtest]
+    fn proc_installation_identity_follows_the_table_not_the_file() {
+        use super::*;
+
+        let original = FileTableScope::new();
+        let (read_end, _write_end) = Pipe::new();
+        let descriptor = FileDescriptor {
+            inner: Arc::new(read_end),
+            cloexec: false,
+        };
+        let fd = original.write().add(descriptor.clone()).ok().unwrap();
+        let duplicate = original.write().add(descriptor).ok().unwrap();
+        let (file, token) = original.proc_descriptor(fd).unwrap();
+        let (_, duplicate_token) = original.proc_descriptor(duplicate).unwrap();
+        assert!(!Arc::ptr_eq(&token, &duplicate_token));
+
+        let shared = original.clone();
+        original.write().set_cloexec(fd, true).unwrap();
+        let (_, shared_token) = shared.proc_descriptor(fd).unwrap();
+        assert!(Arc::ptr_eq(&token, &shared_token));
+        let pinned = shared
+            .pin_proc_descriptor(fd, &Arc::downgrade(&token))
+            .unwrap();
+        assert!(Arc::ptr_eq(&file, &pinned));
+
+        let copied = clone_file_table_scope(&original);
+        let (copied_file, copied_token) = copied.proc_descriptor(fd).unwrap();
+        assert!(Arc::ptr_eq(&file, &copied_file));
+        assert!(!Arc::ptr_eq(&token, &copied_token));
+        assert!(Arc::ptr_eq(
+            &copied_file,
+            &copied
+                .pin_proc_descriptor(fd, &Arc::downgrade(&copied_token))
+                .unwrap()
+        ));
+    }
+
     #[axtest::axtest]
     fn descriptor_reservation_precedes_fallible_file_creation() {
         use super::*;

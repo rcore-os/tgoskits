@@ -1,4 +1,8 @@
-use alloc::{boxed::Box, string::String, sync::Arc};
+use alloc::{
+    boxed::Box,
+    string::String,
+    sync::{Arc, Weak},
+};
 use core::{any::Any, cell::Cell};
 
 use ax_fs_ng::vfs::{DefaultLinkResolver, LinkFollowAction, LinkResolver};
@@ -21,9 +25,8 @@ use crate::{
     task::{UserTaskRef, WeakUserTaskRef, try_current_user_task},
 };
 
-#[derive(Clone, Copy)]
 pub(super) enum MagicKind {
-    Fd(usize),
+    Fd { fd: usize, installation: Weak<()> },
     Root,
     Cwd,
     Exe,
@@ -94,7 +97,10 @@ pub(super) fn magic_fd_entry(
     make_magic_entry(
         node,
         weak,
-        MagicKind::Fd(fd),
+        MagicKind::Fd {
+            fd,
+            installation: Arc::downgrade(&slot),
+        },
         reference,
         (cred.euid, cred.egid),
     )
@@ -135,7 +141,7 @@ impl NodeOps for ProcMagicLink {
     }
 
     fn len(&self) -> VfsResult<u64> {
-        Ok(if matches!(self.kind, MagicKind::Fd(_)) {
+        Ok(if matches!(self.kind, MagicKind::Fd { .. }) {
             64
         } else {
             0
@@ -145,12 +151,6 @@ impl NodeOps for ProcMagicLink {
     fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
         self
     }
-}
-
-fn descriptor(target: &UserTaskRef, fd: usize) -> VfsResult<Arc<dyn FileLike>> {
-    let table = target.as_thread().clone_scope_item(&FD_TABLE);
-    let file = table.read().get(fd).map(|entry| entry.inner.clone());
-    file.ok_or(VfsError::NotFound)
 }
 
 /// Procfs links use the read-only ptrace policy with filesystem credentials.
@@ -222,9 +222,14 @@ impl ProcMagicLink {
         check_access(&current, &target)?;
 
         let thread = target.as_thread();
-        let location = match self.kind {
-            MagicKind::Fd(fd) => {
-                let file = descriptor(&target, fd)?;
+        let location = match &self.kind {
+            MagicKind::Fd { fd, installation } => {
+                // Revalidate the installation after checking permission. The
+                // link itself owns neither the task nor the installed file.
+                let table = thread.clone_scope_item(&FD_TABLE);
+                let file = table
+                    .pin_proc_descriptor(*fd, installation)
+                    .ok_or(VfsError::NotFound)?;
                 return Ok(match file_location(file.as_ref()) {
                     Some(location) => Target::Location(location),
                     None => Target::Opaque(ProcOpenTarget::Descriptor(file)),
