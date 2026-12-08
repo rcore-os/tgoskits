@@ -23,13 +23,14 @@ impl CacheIo {
 
     /// Advises the page cache that `[start_pn, end_pn)` will soon be read.
     ///
-    /// Disk-backed pages within the current file length are populated in
-    /// bounded readahead windows up to the cache's retention target. In-memory
-    /// files (such as tmpfs/memfd) already reside in RAM and skip backing I/O
-    /// without materializing untouched sparse holes. Best-effort operational
-    /// interruptions (memory pressure, busy layout updates, backing I/O errors,
-    /// concurrent truncation, or caller cancellation) stop early; ownership or
-    /// protocol errors still surface.
+    /// Non-resident disk-backed pages within the current file length are
+    /// queued in bounded readahead windows for asynchronous background
+    /// population up to the cache's retention target without blocking the
+    /// caller on backing I/O. In-memory files (such as tmpfs/memfd) already
+    /// reside in RAM and skip backing I/O without materializing untouched sparse
+    /// holes. Scheduling stops promptly on caller cancellation, concurrent
+    /// truncation, unavailable background runtime, or when the readahead queue
+    /// is full; ownership or protocol errors still surface.
     pub fn prefetch_pages(
         &self,
         start_pn: u32,
@@ -42,6 +43,7 @@ impl CacheIo {
         if start_pn == end_pn || self.in_memory() {
             return Ok(0);
         }
+        self.shared.ensure_writeback_owner_active()?;
 
         let file_pages = self
             .shared
@@ -57,7 +59,7 @@ impl CacheIo {
             return Ok(0);
         }
 
-        let mut prefetched = 0usize;
+        let mut scheduled = 0usize;
         let mut cursor = start;
         while cursor < end {
             if should_stop() {
@@ -90,39 +92,13 @@ impl CacheIo {
                 (run_end - cursor) as usize
             };
 
-            match self.fill_page_window(&self.file, cursor as u32, window, FillPurpose::Prefetch) {
-                Ok(true) => {
-                    let next_limit = cursor + window as u64;
-                    let mut advanced = 0u64;
-                    {
-                        let cache = self.shared.page_cache.lock();
-                        while cursor + advanced < next_limit
-                            && cache.contains(&((cursor + advanced) as u32))
-                        {
-                            advanced += 1;
-                        }
-                    }
-                    if advanced == 0 {
-                        // Concurrent reclaim retired the page immediately;
-                        // advance by 1 so advisory prefetch cannot livelock.
-                        cursor += 1;
-                    } else {
-                        prefetched += advanced as usize;
-                        cursor += advanced;
-                    }
-                    self.trim_clean_pages_after_read();
-                }
-                Ok(false) => break,
-                Err(
-                    error @ (VfsError::BadState
-                    | VfsError::FilesystemCorrupted
-                    | VfsError::InvalidData
-                    | VfsError::ValueOverflow),
-                ) => return Err(error),
-                Err(_) => break,
+            if !self.enqueue_advisory_prefetch(cursor as u32, window) {
+                break;
             }
+            scheduled += window;
+            cursor += window as u64;
         }
-        Ok(prefetched)
+        Ok(scheduled)
     }
 
     pub(super) fn prefetch_page_window(&self, pn: u32, window_pages: usize) -> VfsResult<bool> {

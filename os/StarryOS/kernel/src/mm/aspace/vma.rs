@@ -547,9 +547,6 @@ impl VmaAdviceFragment {
     }
 
     pub fn willneed(&self, should_stop: impl FnMut() -> bool) -> StarryResult {
-        if self.is_special() {
-            return Err(StarryError::BadFileDescriptor);
-        }
         if let Some(prefetch) = &self.willneed_file {
             prefetch.prefetch(should_stop)?;
         }

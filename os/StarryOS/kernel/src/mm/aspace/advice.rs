@@ -132,7 +132,7 @@ mod tests {
     }
 
     #[axtest::axtest]
-    fn willneed_fragment_rejects_linear_and_accepts_shared_anonymous() {
+    fn willneed_fragment_accepts_linear_and_shared_anonymous_as_noop() {
         let base = VirtAddr::from_usize(0x7300_0000);
         let flags = MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER;
         let mut aspace = AddrSpace::new_empty(base, PAGE_SIZE_4K * 4).unwrap();
@@ -161,10 +161,7 @@ mod tests {
         let linear_frag = aspace
             .next_advice_fragment(base, base + PAGE_SIZE_4K)
             .unwrap();
-        assert!(matches!(
-            linear_frag.willneed(|| false),
-            Err(StarryError::BadFileDescriptor)
-        ));
+        assert!(linear_frag.willneed(|| false).is_ok());
 
         let shared_frag = aspace
             .next_advice_fragment(base + PAGE_SIZE_4K, base + PAGE_SIZE_4K * 2)
