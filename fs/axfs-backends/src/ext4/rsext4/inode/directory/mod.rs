@@ -6,7 +6,7 @@ use axfs_ng_vfs::{
     CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
     DirectoryCursor as VfsDirectoryCursor, DirectoryReadState, FileExtentMap as VfsFileExtentMap,
     FileExtentTarget as VfsFileExtentTarget, FileNode, NodeOps, NodeType, Reference,
-    RenameOptions as VfsRenameOptions, VfsError, VfsResult, WeakDirEntry,
+    RenameOptions as VfsRenameOptions, UnlinkOutcome, VfsError, VfsResult, WeakDirEntry,
 };
 use rsext4::{
     DeviceNumber, FileName, FilePermissions, InodeFlags, MutationContext, SpecialInodeKind,
@@ -214,6 +214,10 @@ impl DirMutOps for Inode {
     }
 
     fn unlink(&self, name: &str, is_dir: bool) -> VfsResult<()> {
+        self.unlink_with_outcome(name, is_dir).into_result()
+    }
+
+    fn unlink_with_outcome(&self, name: &str, is_dir: bool) -> UnlinkOutcome {
         #[cfg(feature = "vfs")]
         {
             // Release closed, clean cache owners before another orphan-chain
@@ -224,13 +228,16 @@ impl DirMutOps for Inode {
                 self.fs().cache.prune_unused();
             }
         }
-        let raw_name = FileName::new(name.as_bytes()).map_err(into_vfs_err)?;
+        let raw_name = match FileName::new(name.as_bytes()) {
+            Ok(raw_name) => raw_name,
+            Err(error) => return UnlinkOutcome::Unchanged(into_vfs_err(error)),
+        };
         let scope = if is_dir {
             NamespaceChange::Topology
         } else {
             NamespaceChange::Directory
         };
-        let reap_claim = self.lifetime.mutate_namespace(scope, |state| {
+        let committed = self.lifetime.mutate_namespace(scope, |state| {
             let info = state
                 .ext4
                 .lookup_child(self.number(), raw_name)?
@@ -251,11 +258,18 @@ impl DirMutOps for Inode {
             } else {
                 Ok(None)
             }
-        })?;
-        if let Some(claim) = reap_claim {
-            self.fs().reap(claim)?;
-        }
-        self.finish_directory_change()
+        });
+        let reap_claim = match committed {
+            Ok(reap_claim) => reap_claim,
+            Err(error) => return UnlinkOutcome::Unchanged(error),
+        };
+
+        // The core transaction has already removed the name. A reap or
+        // writeback failure changes the status, not the namespace outcome.
+        let completion = reap_claim
+            .map_or(Ok(()), |claim| self.fs().reap(claim))
+            .and_then(|()| self.finish_directory_change());
+        UnlinkOutcome::Removed(completion)
     }
 
     fn rename(

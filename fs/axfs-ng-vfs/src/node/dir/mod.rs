@@ -311,6 +311,35 @@ pub trait DirNodeOps: NodeOps {
     }
 }
 
+/// The namespace effect of an unlink, independent of its completion status.
+///
+/// A removed name need not be durable yet. An error from post-removal work
+/// does not undo the live namespace change.
+#[derive(Debug)]
+#[must_use]
+pub enum UnlinkOutcome {
+    /// The name was removed. Completion includes any required post-removal
+    /// cleanup and persistence.
+    Removed(VfsResult<()>),
+    /// The operation failed before changing the name.
+    Unchanged(VfsError),
+    /// A legacy backend failed without reporting its namespace effect.
+    ///
+    /// This does not certify that the name is still linked. It is only for
+    /// backends not yet migrated to explicit mutation reporting.
+    Unreported(VfsError),
+}
+
+impl UnlinkOutcome {
+    /// Returns the original operation status without describing its effect.
+    pub fn into_result(self) -> VfsResult<()> {
+        match self {
+            Self::Removed(result) => result,
+            Self::Unchanged(error) | Self::Unreported(error) => Err(error),
+        }
+    }
+}
+
 /// Mutations supplied by directories that can change their entries.
 pub trait DirMutOps: Send + Sync {
     /// Creates and publishes an inode with its initial owner, mode and contents.
@@ -329,6 +358,19 @@ pub trait DirMutOps: Send + Sync {
     /// If the entry is a non-empty directory, it should return `ENOTEMPTY`
     /// error.
     fn unlink(&self, name: &str, is_dir: bool) -> VfsResult<()>;
+
+    /// Unlinks an entry and reports what reached the live namespace.
+    ///
+    /// Called without a raw cache lock. Implementations may block and must
+    /// distinguish errors before and after removal if they can observe both.
+    /// The compatibility default preserves old backends until they can report
+    /// their effects; it must not be used to certify stable dentry identity.
+    fn unlink_with_outcome(&self, name: &str, is_dir: bool) -> UnlinkOutcome {
+        match self.unlink(name, is_dir) {
+            Ok(()) => UnlinkOutcome::Removed(Ok(())),
+            Err(error) => UnlinkOutcome::Unreported(error),
+        }
+    }
 
     /// Renames a directory entry, replacing the original entry (dst) if it
     /// already exists.
@@ -498,13 +540,17 @@ impl DirNode {
             _ => {}
         }
 
-        self.ops
-            .mut_ops()?
-            .unlink(name, is_dir)
-            .inspect_err(|_| self.invalidate_missing_entries())?;
-        let removed = self.remove_cache_after_mutation(name);
-        Self::forget_removed_entry(removed);
-        Ok(())
+        let outcome = self.ops.mut_ops()?.unlink_with_outcome(name, is_dir);
+        match outcome {
+            UnlinkOutcome::Removed(_) => {
+                let removed = self.remove_cache_after_mutation(name);
+                Self::forget_removed_entry(removed);
+            }
+            UnlinkOutcome::Unchanged(_) | UnlinkOutcome::Unreported(_) => {
+                self.invalidate_missing_entries();
+            }
+        }
+        outcome.into_result()
     }
 
     /// Returns whether the directory contains children.
