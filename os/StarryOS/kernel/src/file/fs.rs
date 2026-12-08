@@ -2,7 +2,7 @@ use alloc::{borrow::Cow, boxed::Box, string::ToString, sync::Arc, vec::Vec};
 use core::{
     ffi::c_int,
     hint::likely,
-    sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
 use ax_fs_ng::vfs::{FileBackend, FileFlags, FsContext};
@@ -24,7 +24,7 @@ use crate::{
     mm::{SharedMapping, VmPtr},
     sync::Mutex,
     task::{
-        current_user_task,
+        PidIdentity, PidNumber, current_pid_view, current_user_task,
         future::{block_on_user, poll_io},
     },
 };
@@ -212,6 +212,11 @@ pub fn metadata_to_kstat(metadata: &Metadata) -> Kstat {
     }
 }
 
+enum FileOwner {
+    Process(Arc<PidIdentity>),
+    ProcessGroup(Arc<PidIdentity>),
+}
+
 /// File wrapper for `ax_fs_ng::fops::File`.
 pub struct File {
     inner: ax_fs_ng::File,
@@ -219,7 +224,7 @@ pub struct File {
     device: Option<Arc<DeviceOpen>>,
     poll_source: Option<Arc<dyn Pollable + Send + Sync>>,
     nonblock: AtomicBool,
-    owner: AtomicI32,
+    owner: Mutex<Option<FileOwner>>,
     detached_mount: Option<DetachedMount>,
     _mount_use: MountUseGuard,
 }
@@ -299,13 +304,13 @@ impl File {
             device,
             poll_source,
             nonblock: AtomicBool::new(false),
-            owner: AtomicI32::new(0),
+            owner: Mutex::new(None),
             detached_mount: None,
             _mount_use: mount_use,
         })
     }
 
-    fn owner_state(&self) -> StarryResult<&AtomicI32> {
+    fn owner_state(&self) -> StarryResult<&Mutex<Option<FileOwner>>> {
         // File also wraps devices and path-only handles, which keep their prior behavior.
         if self.inner.is_path() || self.inner.location().node_type() != NodeType::RegularFile {
             return Err(StarryError::NotATty);
@@ -443,11 +448,49 @@ impl FileLike for File {
     }
 
     fn owner(&self) -> StarryResult<i32> {
-        Ok(self.owner_state()?.load(Ordering::Acquire))
+        // Keep the owner stable until its role and namespace number have been checked.
+        let owner = self.owner_state()?.lock();
+        let Some(owner) = owner.as_ref() else {
+            return Ok(0);
+        };
+        let view = current_pid_view();
+        let (number, is_group) = match owner {
+            FileOwner::Process(identity) => (
+                view.visible_number(identity)
+                    .filter(|_| identity.has_public_process()),
+                false,
+            ),
+            FileOwner::ProcessGroup(identity) => (
+                view.visible_number(identity).filter(|_| {
+                    identity
+                        .process_group()
+                        .is_some_and(|group| group.has_attached_process())
+                }),
+                true,
+            ),
+        };
+        let number = number
+            .and_then(|number| i32::try_from(number.get()).ok())
+            .unwrap_or(0);
+        Ok(if is_group { -number } else { number })
     }
 
     fn set_owner(&self, owner: i32) -> StarryResult {
-        self.owner_state()?.store(owner, Ordering::Release);
+        let state = self.owner_state()?;
+        let magnitude = owner.checked_abs().ok_or(StarryError::InvalidInput)?;
+        let target = if let Some(number) = PidNumber::new(magnitude as u32) {
+            // Like find_vpid(), lookup does not require the selected role to be attached yet.
+            let identity = current_pid_view().resolve_identity(number)?;
+            Some(if owner < 0 {
+                FileOwner::ProcessGroup(identity)
+            } else {
+                FileOwner::Process(identity)
+            })
+        } else {
+            None
+        };
+        let previous = core::mem::replace(&mut *state.lock(), target);
+        drop(previous);
         Ok(())
     }
 

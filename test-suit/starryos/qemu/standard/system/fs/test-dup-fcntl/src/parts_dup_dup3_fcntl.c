@@ -1,6 +1,9 @@
 #include "test_framework.h"
 #include "test_helpers.h"
 #include <fcntl.h>
+#include <limits.h>
+#include <sched.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -161,6 +164,37 @@ static int check_memfd_append(int input)
     return fail;
 }
 
+static int set_owner_in_nested_pid_namespace(void *arg)
+{
+    int fd = *(const int *)arg;
+    pid_t pid = getpid();
+    int failed = pid != 1 || syscall(SYS_fcntl, fd, F_GETOWN, 0) != 0;
+
+    /* The PID exists here, but the child still belongs to its inherited group. */
+    failed |= syscall(SYS_fcntl, fd, F_SETOWN, -(long)pid) != 0;
+    failed |= syscall(SYS_fcntl, fd, F_GETOWN, 0) != 0;
+    failed |= syscall(SYS_fcntl, fd, F_SETOWN, pid) != 0;
+    failed |= syscall(SYS_fcntl, fd, F_GETOWN, 0) != pid;
+    return failed;
+}
+
+static void check_fcntl_owner_pid_namespace(int fd)
+{
+    _Alignas(16) char stack[64 * 1024];
+    pid_t child = clone(set_owner_in_nested_pid_namespace, stack + sizeof(stack),
+                        CLONE_NEWPID | SIGCHLD, &fd);
+    CHECK(child > 0, "创建继承该 fd 的子 PID 命名空间");
+    if (child < 0) return;
+
+    siginfo_t info = {0};
+    CHECK_RET(waitid(P_PID, child, &info, WEXITED | WNOWAIT), 0, "等待属主退出但不回收");
+    CHECK(info.si_code == CLD_EXITED && info.si_status == 0,
+          "子命名空间隐藏外部属主，按角色解析本地属主");
+    CHECK_RET(syscall(SYS_fcntl, fd, F_GETOWN, 0), child, "属主未回收时按父命名空间返回 PID");
+    CHECK_RET(waitpid(child, NULL, 0), child, "回收子命名空间属主");
+    CHECK_RET(syscall(SYS_fcntl, fd, F_GETOWN, 0), 0, "属主回收后返回 0");
+}
+
 static void check_fcntl_owner(void)
 {
     int fd = open(TMPFILE, O_RDONLY);
@@ -171,6 +205,10 @@ static void check_fcntl_owner(void)
     CHECK_RET(syscall(SYS_fcntl, fd, F_GETOWN, 0), 0, "普通文件的初始属主为 0");
     CHECK_RET(syscall(SYS_fcntl, fd, F_SETOWN, pid), 0, "普通文件设置属主为当前进程");
     CHECK_RET(syscall(SYS_fcntl, fd, F_GETOWN, 0), pid, "普通文件读回当前进程属主");
+    CHECK_ERR(syscall(SYS_fcntl, fd, F_SETOWN, (long)INT_MIN), EINVAL, "拒绝 INT_MIN 属主");
+    CHECK_ERR(syscall(SYS_fcntl, fd, F_SETOWN, (long)INT_MAX), ESRCH, "拒绝不存在的属主 PID");
+    CHECK_ERR(syscall(SYS_fcntl, fd, F_SETOWN, -(long)INT_MAX), ESRCH, "拒绝不存在的属主 PGID");
+    CHECK_RET(syscall(SYS_fcntl, fd, F_GETOWN, 0), pid, "设置失败不改变属主");
 
     int copy = dup(fd);
     CHECK_RET(syscall(SYS_fcntl, copy, F_GETOWN, 0), pid, "dup 共享属主");
@@ -218,6 +256,7 @@ static void check_fcntl_owner(void)
         CHECK_RET(syscall(SYS_fcntl, memfd, F_GETOWN, 0), 0, "memfd 的初始属主为 0");
         CHECK_RET(syscall(SYS_fcntl, memfd, F_SETOWN, pid), 0, "设置 memfd 的属主");
         CHECK_RET(syscall(SYS_fcntl, memfd, F_GETOWN, 0), pid, "memfd 读回设置的属主");
+        check_fcntl_owner_pid_namespace(memfd);
         close(memfd);
     }
 
