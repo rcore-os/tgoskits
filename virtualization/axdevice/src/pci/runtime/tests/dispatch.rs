@@ -532,11 +532,13 @@ fn dynamic_interrupt_status_is_read_from_the_bound_endpoint() {
 struct BarWatchFunction {
     assignments: RawSpinLock<Vec<BarAssignment>>,
     relocations: RawSpinLock<Vec<(PciBarIndex, u64)>>,
+    commands: RawSpinLock<Vec<PciCommandState>>,
     resets: RawSpinLock<Vec<PciCommandState>>,
     fail_assignment: bool,
     fail_callbacks: AtomicBool,
     gate_callbacks: AtomicBool,
     callback_gate: Option<CallbackGate>,
+    reset_gate: Option<CallbackGate>,
     delayed_config_commit: bool,
 }
 
@@ -688,7 +690,7 @@ impl PciFunction for BarWatchFunction {
 
     fn command_changed(
         &self,
-        _command: PciCommandState,
+        command: PciCommandState,
         _context: &mut dyn PciEndpointContext,
     ) -> DeviceResult {
         self.wait_at_callback_gate();
@@ -698,6 +700,7 @@ impl PciFunction for BarWatchFunction {
                 detail: "injected test failure".into(),
             });
         }
+        self.commands.lock_irqsave().push(command);
         Ok(())
     }
 
@@ -731,6 +734,10 @@ impl PciFunction for BarWatchFunction {
 
     fn reset(&self, command: PciCommandState) -> DeviceResult {
         self.resets.lock_irqsave().push(command);
+        if let Some(gate) = &self.reset_gate {
+            gate.entered.wait();
+            gate.release.wait();
+        }
         Ok(())
     }
 
@@ -836,11 +843,13 @@ fn bound_endpoint_observes_assignment_and_relocation_of_its_bars() {
     let function = Arc::new(BarWatchFunction {
         assignments: RawSpinLock::new(Vec::new()),
         relocations: RawSpinLock::new(Vec::new()),
+        commands: RawSpinLock::new(Vec::new()),
         resets: RawSpinLock::new(Vec::new()),
         fail_assignment: false,
         fail_callbacks: AtomicBool::new(false),
         gate_callbacks: AtomicBool::new(false),
         callback_gate: None,
+        reset_gate: None,
         delayed_config_commit: false,
     });
     let mut grants = Vec::new();
@@ -899,11 +908,13 @@ fn failing_bar_assignment_notification_rolls_the_bind_back() {
     let failing = Arc::new(BarWatchFunction {
         assignments: RawSpinLock::new(Vec::new()),
         relocations: RawSpinLock::new(Vec::new()),
+        commands: RawSpinLock::new(Vec::new()),
         resets: RawSpinLock::new(Vec::new()),
         fail_assignment: true,
         fail_callbacks: AtomicBool::new(false),
         gate_callbacks: AtomicBool::new(false),
         callback_gate: None,
+        reset_gate: None,
         delayed_config_commit: false,
     });
     let mut grants = Vec::new();
@@ -919,11 +930,13 @@ fn failing_bar_assignment_notification_rolls_the_bind_back() {
     let healthy = Arc::new(BarWatchFunction {
         assignments: RawSpinLock::new(Vec::new()),
         relocations: RawSpinLock::new(Vec::new()),
+        commands: RawSpinLock::new(Vec::new()),
         resets: RawSpinLock::new(Vec::new()),
         fail_assignment: false,
         fail_callbacks: AtomicBool::new(false),
         gate_callbacks: AtomicBool::new(false),
         callback_gate: None,
+        reset_gate: None,
         delayed_config_commit: false,
     });
     binding
@@ -943,6 +956,7 @@ fn waiting_opt_in_write_serializes_after_same_bdf_commit() {
     let function = Arc::new(BarWatchFunction {
         assignments: RawSpinLock::new(Vec::new()),
         relocations: RawSpinLock::new(Vec::new()),
+        commands: RawSpinLock::new(Vec::new()),
         resets: RawSpinLock::new(Vec::new()),
         fail_assignment: false,
         fail_callbacks: AtomicBool::new(false),
@@ -951,6 +965,7 @@ fn waiting_opt_in_write_serializes_after_same_bdf_commit() {
             entered: Arc::clone(&callback_gate.entered),
             release: Arc::clone(&callback_gate.release),
         }),
+        reset_gate: None,
         delayed_config_commit: true,
     });
     let mut grants = Vec::new();
@@ -1035,11 +1050,13 @@ fn write_waits_on_stable_bdf_lock_across_opt_in_publication() {
     let function = Arc::new(BarWatchFunction {
         assignments: RawSpinLock::new(Vec::new()),
         relocations: RawSpinLock::new(Vec::new()),
+        commands: RawSpinLock::new(Vec::new()),
         resets: RawSpinLock::new(Vec::new()),
         fail_assignment: false,
         fail_callbacks: AtomicBool::new(false),
         gate_callbacks: AtomicBool::new(false),
         callback_gate: None,
+        reset_gate: None,
         delayed_config_commit: true,
     });
     let frontend = config_frontend(&binding);
@@ -1080,17 +1097,182 @@ fn write_waits_on_stable_bdf_lock_across_opt_in_publication() {
 }
 
 #[test]
+fn reset_window_rejects_concurrent_command_and_bar_writes() {
+    let function_id = DeviceNodeId::new("reset-window-endpoint").unwrap();
+    let (binding, root, bdf, bar_gpa) = bar_watch_binding(&function_id);
+    let reset_gate = CallbackGate {
+        entered: Arc::new(Barrier::new(2)),
+        release: Arc::new(Barrier::new(2)),
+    };
+    let function = Arc::new(BarWatchFunction {
+        assignments: RawSpinLock::new(Vec::new()),
+        relocations: RawSpinLock::new(Vec::new()),
+        commands: RawSpinLock::new(Vec::new()),
+        resets: RawSpinLock::new(Vec::new()),
+        fail_assignment: false,
+        fail_callbacks: AtomicBool::new(false),
+        gate_callbacks: AtomicBool::new(false),
+        callback_gate: None,
+        reset_gate: Some(CallbackGate {
+            entered: Arc::clone(&reset_gate.entered),
+            release: Arc::clone(&reset_gate.release),
+        }),
+        delayed_config_commit: true,
+    });
+    let mut grants = Vec::new();
+    let _lease = binding
+        .bind_registered(
+            &function_id,
+            DeviceId::new(37),
+            function.clone(),
+            &mut grants,
+        )
+        .unwrap();
+    function.commands.lock_irqsave().clear();
+    function.relocations.lock_irqsave().clear();
+
+    let frontend = config_frontend(&binding);
+    let reset_binding = Arc::clone(&binding);
+    let reset = thread::spawn(move || reset_binding.reset());
+    reset_gate.entered.wait();
+
+    let command_result =
+        binding.write_config(bdf, ConfigOffset::new(4).unwrap(), AccessWidth::Word, 0x2);
+    let relocated = 0xc008_0000;
+    let mut bar_context = TestRoutedContext::new(DeviceId::new(37));
+    let bar_result = frontend.write(
+        &ecam_access(bdf, ConfigOffset::new(0x10).unwrap(), AccessWidth::Dword),
+        relocated,
+        &mut bar_context,
+    );
+    let command_during_reset =
+        root.read_config(bdf, ConfigOffset::new(4).unwrap(), AccessWidth::Word);
+    let bar_during_reset =
+        root.read_config(bdf, ConfigOffset::new(0x10).unwrap(), AccessWidth::Dword);
+    let commands_during_reset = function.commands.lock_irqsave().clone();
+    let relocations_during_reset = function.relocations.lock_irqsave().clone();
+    let resets_during_reset = function.resets.lock_irqsave().clone();
+
+    reset_gate.release.wait();
+    let reset_result = reset.join().expect("reset thread must exit after its gate");
+
+    let command_after_reset =
+        root.read_config(bdf, ConfigOffset::new(4).unwrap(), AccessWidth::Word);
+    let bar_after_reset =
+        root.read_config(bdf, ConfigOffset::new(0x10).unwrap(), AccessWidth::Dword);
+
+    let post_command_result =
+        binding.write_config(bdf, ConfigOffset::new(4).unwrap(), AccessWidth::Word, 0x2);
+    let mut post_bar_context = TestRoutedContext::new(DeviceId::new(37));
+    let post_bar_result = frontend.write(
+        &ecam_access(bdf, ConfigOffset::new(0x10).unwrap(), AccessWidth::Dword),
+        relocated,
+        &mut post_bar_context,
+    );
+    let command_after_writes =
+        root.read_config(bdf, ConfigOffset::new(4).unwrap(), AccessWidth::Word);
+    let bar_after_writes =
+        root.read_config(bdf, ConfigOffset::new(0x10).unwrap(), AccessWidth::Dword);
+    let commands_after = function.commands.lock_irqsave().clone();
+    let relocations_after = function.relocations.lock_irqsave().clone();
+    let resets_after = function.resets.lock_irqsave().clone();
+    let route_after = root
+        .resolve_bar(relocated, AccessWidth::Byte)
+        .map(|route| route.bdf());
+
+    assert!(
+        matches!(
+            command_result.as_ref(),
+            Err(DeviceError::ResourceBusy { .. })
+        ),
+        "legacy Command write during reset returned {command_result:?}"
+    );
+    assert!(
+        matches!(bar_result.as_ref(), Err(DeviceError::ResourceBusy { .. })),
+        "ECAM BAR write during reset returned {bar_result:?}"
+    );
+    assert_eq!(
+        command_during_reset,
+        Ok(0),
+        "reset snapshot Command changed before reset release"
+    );
+    assert_eq!(
+        bar_during_reset,
+        Ok(bar_gpa),
+        "reset snapshot BAR changed before reset release"
+    );
+    assert!(
+        commands_during_reset.is_empty(),
+        "reset-window Command write reached the endpoint callback"
+    );
+    assert!(
+        relocations_during_reset.is_empty(),
+        "reset-window BAR write reached the endpoint callback"
+    );
+    assert_eq!(
+        resets_during_reset.len(),
+        1,
+        "endpoint reset callback count during reset gate"
+    );
+    assert!(!resets_during_reset[0].memory_space_enable());
+    assert!(!resets_during_reset[0].bus_master_enable());
+    assert!(
+        reset_result.is_ok(),
+        "public binding reset returned {reset_result:?}"
+    );
+    assert_eq!(
+        command_after_reset,
+        Ok(0),
+        "post-reset Command did not restore power-on state"
+    );
+    assert_eq!(
+        bar_after_reset,
+        Ok(bar_gpa),
+        "post-reset BAR did not restore its planned address"
+    );
+    assert!(
+        post_command_result.is_ok(),
+        "post-reset legacy Command write returned {post_command_result:?}"
+    );
+    assert!(
+        post_bar_result.is_ok(),
+        "post-reset ECAM BAR write returned {post_bar_result:?}"
+    );
+    assert_eq!(
+        command_after_writes,
+        Ok(0x2),
+        "post-reset Command write was not committed"
+    );
+    assert_eq!(
+        bar_after_writes,
+        Ok(relocated),
+        "post-reset BAR write was not committed"
+    );
+    assert_eq!(commands_after.len(), 1);
+    assert!(commands_after[0].memory_space_enable());
+    assert!(!commands_after[0].bus_master_enable());
+    assert_eq!(
+        relocations_after,
+        vec![(PciBarIndex::new(0).unwrap(), relocated)]
+    );
+    assert_eq!(resets_after.len(), 1);
+    assert_eq!(route_after, Some(bdf));
+}
+
+#[test]
 fn reset_waits_for_successful_delayed_config_callback_to_commit() {
     let function_id = DeviceNodeId::new("reset-during-commit-endpoint").unwrap();
     let (binding, root, bdf, _) = bar_watch_binding(&function_id);
     let function = Arc::new(BarWatchFunction {
         assignments: RawSpinLock::new(Vec::new()),
         relocations: RawSpinLock::new(Vec::new()),
+        commands: RawSpinLock::new(Vec::new()),
         resets: RawSpinLock::new(Vec::new()),
         fail_assignment: false,
         fail_callbacks: AtomicBool::new(false),
         gate_callbacks: AtomicBool::new(false),
         callback_gate: None,
+        reset_gate: None,
         delayed_config_commit: true,
     });
     let mut grants = Vec::new();
@@ -1177,11 +1359,13 @@ fn unbind_waits_for_successful_delayed_config_callback_to_commit() {
     let function = Arc::new(BarWatchFunction {
         assignments: RawSpinLock::new(Vec::new()),
         relocations: RawSpinLock::new(Vec::new()),
+        commands: RawSpinLock::new(Vec::new()),
         resets: RawSpinLock::new(Vec::new()),
         fail_assignment: false,
         fail_callbacks: AtomicBool::new(false),
         gate_callbacks: AtomicBool::new(false),
         callback_gate: None,
+        reset_gate: None,
         delayed_config_commit: true,
     });
     let mut grants = Vec::new();
@@ -1248,6 +1432,7 @@ fn failed_endpoint_callbacks_keep_committed_state_and_same_value_retry_commits()
     let function = Arc::new(BarWatchFunction {
         assignments: RawSpinLock::new(Vec::new()),
         relocations: RawSpinLock::new(Vec::new()),
+        commands: RawSpinLock::new(Vec::new()),
         resets: RawSpinLock::new(Vec::new()),
         fail_assignment: false,
         fail_callbacks: AtomicBool::new(false),
@@ -1256,6 +1441,7 @@ fn failed_endpoint_callbacks_keep_committed_state_and_same_value_retry_commits()
             entered: Arc::clone(&callback_gate.entered),
             release: Arc::clone(&callback_gate.release),
         }),
+        reset_gate: None,
         delayed_config_commit: true,
     });
     let mut grants = Vec::new();
@@ -1364,6 +1550,7 @@ fn pending_bar_relocation_protects_committed_and_reserved_windows() {
     let alpha = Arc::new(BarWatchFunction {
         assignments: RawSpinLock::new(Vec::new()),
         relocations: RawSpinLock::new(Vec::new()),
+        commands: RawSpinLock::new(Vec::new()),
         resets: RawSpinLock::new(Vec::new()),
         fail_assignment: false,
         fail_callbacks: AtomicBool::new(false),
@@ -1372,16 +1559,19 @@ fn pending_bar_relocation_protects_committed_and_reserved_windows() {
             entered: Arc::clone(&callback_gate.entered),
             release: Arc::clone(&callback_gate.release),
         }),
+        reset_gate: None,
         delayed_config_commit: true,
     });
     let beta = Arc::new(BarWatchFunction {
         assignments: RawSpinLock::new(Vec::new()),
         relocations: RawSpinLock::new(Vec::new()),
+        commands: RawSpinLock::new(Vec::new()),
         resets: RawSpinLock::new(Vec::new()),
         fail_assignment: false,
         fail_callbacks: AtomicBool::new(false),
         gate_callbacks: AtomicBool::new(false),
         callback_gate: None,
+        reset_gate: None,
         delayed_config_commit: true,
     });
     let mut grants = Vec::new();

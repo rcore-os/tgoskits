@@ -284,7 +284,9 @@ impl PciRootState {
     /// # Errors
     ///
     /// Returns [`PciError::InvalidConfigAccess`] under the same conditions as
-    /// [`PciRootState::read_config`].
+    /// [`PciRootState::read_config`]. Returns
+    /// [`PciError::ConfigTransitionInProgress`] while a bound function's route
+    /// admission is closed or another configuration transition is pending.
     pub fn write_config(
         &self,
         bdf: PciBdf,
@@ -441,13 +443,11 @@ impl PciRootState {
                 state.functions[function_index].config_effect(offset, size, width, true)?
             {
                 let effect_value = effect.translate_write_value(value);
-                let token = state
-                    .bindings
-                    .get(&bdf)
-                    .and_then(EndpointRouteToken::snapshot_if_admitted)
-                    .ok_or(PciError::ConfigEffectUnavailable {
+                let token = snapshot_admitted_config_binding(&state, bdf)?.ok_or(
+                    PciError::ConfigEffectUnavailable {
                         detail: "an admitted endpoint binding is required for this config write",
-                    })?;
+                    },
+                )?;
                 (
                     token,
                     state.functions[function_index].command_state(),
@@ -465,11 +465,8 @@ impl PciRootState {
                             function: bdf.to_string(),
                         });
                     }
-                    let bound_token = state
-                        .bindings
-                        .get(&bdf)
-                        .and_then(EndpointRouteToken::snapshot_if_admitted);
-                    let delayed_commit = bound_token
+                    let admitted_binding = snapshot_admitted_config_binding(&state, bdf)?;
+                    let delayed_commit = admitted_binding
                         .as_ref()
                         .is_some_and(EndpointRouteToken::requires_delayed_config_commit);
                     match action {
@@ -502,7 +499,7 @@ impl PciRootState {
                                         value: bar as u64,
                                     }
                                 })?;
-                                if delayed_commit && let Some(token) = bound_token.clone() {
+                                if delayed_commit && let Some(token) = admitted_binding.clone() {
                                     let transaction = state.functions[function_index]
                                         .prepare_bar_relocation(bar.value() as usize, candidate)?;
                                     let revision = transaction.revision;
@@ -533,7 +530,7 @@ impl PciRootState {
                                 }
                                 let revision = state.functions[function_index]
                                     .apply_bar_relocation(bar.value() as usize, candidate)?;
-                                if let Some(token) = bound_token {
+                                if let Some(token) = admitted_binding {
                                     return Ok(PciConfigWriteOutcome::BarRelocated {
                                         transaction: None,
                                         token,
@@ -549,11 +546,12 @@ impl PciRootState {
                     }
                     return Ok(PciConfigWriteOutcome::Complete);
                 }
-                let bound_token = state
-                    .bindings
-                    .get(&bdf)
-                    .and_then(EndpointRouteToken::snapshot_if_admitted);
-                let delayed_commit = bound_token
+                let admitted_binding = if command_access {
+                    snapshot_admitted_config_binding(&state, bdf)?
+                } else {
+                    None
+                };
+                let delayed_commit = admitted_binding
                     .as_ref()
                     .is_some_and(EndpointRouteToken::requires_delayed_config_commit);
                 if delayed_commit {
@@ -562,7 +560,7 @@ impl PciRootState {
                     {
                         let command = transaction.command;
                         let revision = transaction.revision;
-                        if let Some(token) = bound_token.clone() {
+                        if let Some(token) = admitted_binding.clone() {
                             begin_config_transition(
                                 &mut state,
                                 bdf,
@@ -586,7 +584,7 @@ impl PciRootState {
                 }
                 if let Some(command) =
                     state.functions[function_index].write_command(offset, size, value)?
-                    && let Some(token) = bound_token
+                    && let Some(token) = admitted_binding
                 {
                     return Ok(PciConfigWriteOutcome::CommandChanged {
                         transaction: None,
@@ -908,6 +906,25 @@ fn resolve_route(
         }
     }
     None
+}
+
+/// Snapshots one active route's admission while the root state lock is held.
+///
+/// A bound function whose reset closed the current admission is temporarily
+/// busy, not unbound. This distinction prevents root-owned Command and BAR
+/// updates from racing the reset snapshot without an endpoint notification.
+fn snapshot_admitted_config_binding(
+    state: &RootState,
+    bdf: PciBdf,
+) -> PciResult<Option<EndpointRouteToken>> {
+    match state.bindings.get(&bdf) {
+        Some(binding) => binding.snapshot_if_admitted().map(Some).ok_or_else(|| {
+            PciError::ConfigTransitionInProgress {
+                function: bdf.to_string(),
+            }
+        }),
+        None => Ok(None),
+    }
 }
 
 fn begin_config_transition(
