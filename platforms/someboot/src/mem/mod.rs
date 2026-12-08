@@ -318,7 +318,7 @@ pub(crate) fn memory_map_setup() {
     }
 }
 
-pub fn print_memory_map() {
+pub(crate) fn print_memory_map() {
     println!("Memory Map:");
     // This is also called before heap initialization from early_init().
     unsafe { MEMORY_MAP.update(|m| m.sort_unstable_by_key(|m| m.physical_start)) };
@@ -391,7 +391,8 @@ pub fn virtual_address_space() -> Result<VirtualAddressSpaceLayout, VirtualAddre
 /// No earlier `memory_map()` borrow may remain reachable across this mutation.
 #[cfg(all(efi, target_arch = "loongarch64"))]
 pub unsafe fn complete_boot_takeover() {
-    crate::handoff::received::loongarch64::complete_takeover();
+    // SAFETY: forwarded from the platform's boot CPU takeover contract.
+    unsafe { crate::handoff::received::loongarch64::complete_takeover() };
 }
 #[cfg(not(all(efi, target_arch = "loongarch64")))]
 /// # Safety

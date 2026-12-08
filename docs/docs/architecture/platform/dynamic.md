@@ -80,6 +80,8 @@ IRQ 是动态平台的基础契约，不再出现在 feature 表中。四个真�
 
 `axplat-dyn` 默认假设更早的架构级 bring-up 已由 `someboot` / `somehal` 完成。它主要完成接口适配和运行时后期初始化，不重新实现最早期的 CPU 模式切换、固件退出和页表建立。
 
+内核通过 `axplat-dyn/efi` 启用 someboot 的 EFI 入口，可以作为固件默认启动项直接运行。固件直接启动和标准 pre-EBS 交接由目标内核退出 Boot Services。LoongArch legacy post-EBS 交接从已验证的快照恢复启动资源。三条路径最终都由 somehal 接收资源，`efi-handoff` 只在需要发布交接的映像中启用。[EFI 交接设计](../../../design/someboot-boot-resources.md)
+
 ## 初始化主线
 
 ```mermaid
@@ -93,29 +95,20 @@ flowchart TD
 
 ## boot.rs — 入口与 boot stack
 
-`platforms/axplat-dyn/src/boot.rs` 把 `somehal::entry` 与 `ax_plat::call_main` 桥接：
+`#[somehal::entry(Kernel)]` 在进入主核函数体前构造逐核数据、接收早期控制台并安装平台回调。`platforms/axplat-dyn/src/boot.rs` 按以下顺序完成资源和内存交接，此时本地 IRQ 保持屏蔽。
 
-```rust
-#[somehal::entry(Kernel)]
-fn main() {
-    let cpu_idx = somehal::smp::early_current_cpu_idx();
-    ax_percpu::init_percpu_reg(cpu_idx);
-    ax_plat::call_main(cpu_idx, args)
-}
+1. `bind_current_cpu()` 将主核的逐核区安装到 `cpu_local`，供后续平台锁使用。
+2. `somehal::initialize_boot_resources()` 接收启动资源池和 initramfs。
+3. `somehal::mem::complete_boot_takeover()` 在运行时分配器启动前完成内存接管。LoongArch 继承启动在此回收上一镜像的临时内存。
+4. `ax_plat::call_main()` 把主核逻辑编号和 FDT 物理地址交给运行时。没有 FDT 时传 `0`。
 
-#[somehal::secondary_entry]
-fn secondary_main() {
-    let cpu_idx = somehal::smp::early_current_cpu_idx();
-    ax_percpu::init_percpu_reg(cpu_idx);
-    ax_plat::call_secondary_main(cpu_idx)
-}
-```
+启用 SMP 时，`platforms/somehal/src/lib.rs` 的 `secondary_entry()` 负责次核报到、等待放行、绑定逐核区、切换内核页表并初始化本地 IRQ。`#[somehal::secondary_entry]` 的函数体随后用 `meta.cpu_idx` 调用 `ax_plat::call_secondary_main()`。
 
-`struct Kernel` 同时实现 `somehal::KernelOp` 与 `somehal::setup::MmioOp`：后者把 ioremap 委托给 `axklib::mmio::op()`，前者把 `current_cpu_idx` 委托给 `somehal::cpu::current_cpu_idx`。
+`Kernel` 实现 `KernelOp` 和 `MmioOp`。`current_cpu_idx()` 通过 `ax_plat::percpu::this_cpu_id()` 读取已绑定的逻辑编号，MMIO 映射由 `axklib::mmio::op()` 提供。
 
 `boot_stack_bounds(cpu_idx)` 查询 `somehal::smp::cpu_meta(cpu_idx)`，返回 `(stack_top_virt - stack_size, stack_size)`，供 `ax-percpu` 与 stack overflow 检查使用。
 
-`bootargs()` 直接 re-export `somehal::bootargs`。
+`bootargs()` 通过 `somehal::bootargs()` 读取已保存的启动参数。
 
 ## platform.rs — 平台名
 
@@ -147,7 +140,7 @@ fn platform_name() -> &'static str {
 | `RESERVED_LIST` | 32 | `MemoryType::Reserved \| KImage \| PerCpuData`，并附加架构相关空洞（x86 低 2 MiB、loongarch 低 256 MiB） |
 | `MMIO_LIST` | 16 | `MemoryType::Mmio`，以及 x86 固定区（IOAPIC `0xfec0_0000`、HPET `0xfed0_0000`、LAPIC `0xfee0_0000`） |
 
-`push_non_overlapping` 负责合并/拆分相邻或重叠的 range，确保最终列表单调不重叠。CPU-local 区域不再通过 `mem.rs` callback 查询：someboot 在 final-high 阶段为全部 CPU 动态分配并初始化区域，`boot.rs` 将 somehal 发布的布局与 `ax_percpu::layout()` 对照后安装当前 CPU 的 binding。
+`push_non_overlapping` 负责合并/拆分相邻或重叠的 range，确保最终列表单调不重叠。someboot 预留逐核区，somehal 在最终映射中构造逐核数据。`boot.rs` 的 `bind_current_cpu()` 从 `ax_percpu::area()` 取得逐核区并安装到 `cpu_local`。
 
 `phys_to_virt` / `virt_to_phys` 直接转发到 `somehal::mem`。
 

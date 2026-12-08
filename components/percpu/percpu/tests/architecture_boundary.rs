@@ -175,6 +175,7 @@ fn typed_values_are_constructed_only_in_final_runtime_areas() {
     let initialization = read(&percpu_dir.join("src/initialization.rs"));
     let descriptor = read(&percpu_dir.join("src/descriptor.rs"));
     let someboot = read(&workspace_dir.join("platforms/someboot/src/smp/mod.rs"));
+    let platform = read(&workspace_dir.join("platforms/somehal/src/lib.rs"));
     let layout = read(&workspace_dir.join("platforms/someboot/src/smp/layout.rs"));
 
     assert!(macro_api.contains("MaybeUninit<#storage_type>"));
@@ -185,14 +186,14 @@ fn typed_values_are_constructed_only_in_final_runtime_areas() {
     assert!(initialization.contains("validate_init_records"));
     assert!(initialization.contains("validate_prefixes"));
     assert!(initialization.contains("initialize_area"));
-    assert!(someboot.contains("__percpu_initialize_layout"));
-    assert!(!someboot.contains("__percpu_initialize_layout_v2"));
-    assert!(someboot.contains("publish_runtime_cpu_areas"));
+    assert!(platform.contains("ax_percpu::initialize_layout"));
+    assert!(!someboot.contains("__percpu_initialize_layout"));
+    assert!(someboot.contains("publish_percpu_layout"));
 
     let allocation = function_body(&layout, "pub fn allocate_cpu_areas(");
     assert!(!allocation.contains("copy_nonoverlapping"));
     assert!(!allocation.contains("PerCpuMeta {"));
-    assert!(!allocation.contains("publish_runtime_cpu_areas"));
+    assert!(!allocation.contains("publish_percpu_layout"));
 }
 
 #[test]

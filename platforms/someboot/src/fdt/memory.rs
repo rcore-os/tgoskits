@@ -109,7 +109,7 @@ pub fn init_memory_map() -> Option<()> {
     }
 
     if let Some(range) = initramfs_from_fdt(fdt)
-        && crate::boot_payload::initramfs_range().is_none()
+        && crate::boot_payload::boot_range().is_none()
     {
         let range = range.unwrap_or_else(|error| panic!("invalid host initramfs: {error}"));
         let reservation = MemoryDescriptor::new_aligned(

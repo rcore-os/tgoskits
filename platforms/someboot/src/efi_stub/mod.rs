@@ -32,6 +32,7 @@ use crate::{
     ArchTrait,
     acpi::set_rsdp,
     arch::{Arch, relocate},
+    handoff::{received, source},
     mem::{__io, __va},
 };
 
@@ -125,7 +126,39 @@ unsafe extern "C" fn efi_pe_entry_main(
         save_image_handle(image_handle);
         boot::set_image_handle(image_handle);
         table::set_system_table(system_table.cast());
-        platform::prepare_entry_payload(image_handle);
+        let system = table::system_table_raw().expect("missing EFI system table");
+        let services_present = !system.as_ref().boot_services.is_null();
+        let inherited_entry =
+            platform::inherited_entry_paddr(system_table, efi_pe_entry_main as *const () as usize);
+        let inherited = with_config_table(|tables| {
+            // SAFETY: the EFI entry owns a trusted, retained configuration
+            // table and its handoff allocation during this synchronous read.
+            match source::read(tables, services_present, inherited_entry, |pointer| {
+                platform::handoff_address(pointer, inherited_entry.is_some())
+            })
+            .expect("invalid EFI boot source")
+            {
+                source::BootSource::Firmware(record) => {
+                    received::remember(record.and_then(|record| record.metadata()));
+                    false
+                }
+                source::BootSource::Inherited(record) => {
+                    #[cfg(target_arch = "loongarch64")]
+                    {
+                        platform::load_inherited_payload(record);
+                        true
+                    }
+                    #[cfg(not(target_arch = "loongarch64"))]
+                    {
+                        let _ = record;
+                        unreachable!("post-EBS handoff is unsupported on this architecture");
+                    }
+                }
+            }
+        });
+        if !inherited {
+            load_firmware_entry_payload(image_handle);
+        }
         // Safety: `system_table` comes from the EFI firmware entry path and
         // matches the contract documented on `ArchTrait::efi_enter_kernel`.
         if Arch::efi_enter_kernel(system_table) {
@@ -258,7 +291,7 @@ pub(crate) fn exit_boot_services() {
     memmap::setup_memory_map(mem_map.entries());
     platform::reserve_boot_memory();
     #[cfg(feature = "boot-resources")]
-    for resource in crate::boot_resources::snapshots()
+    for resource in unsafe { crate::boot_resources::boot_snapshots() }
         .iter()
         .filter(|r| r.id != 0)
     {
@@ -270,7 +303,7 @@ pub(crate) fn exit_boot_services() {
         ))
         .expect("failed to reserve boot resource");
     }
-    crate::boot_payload::reserve_staged_uefi();
+    crate::boot_payload::reserve_staged_uefi().expect("failed to reserve host archive");
 }
 
 fn load_firmware_entry_payload(image_handle: Handle) {
@@ -695,6 +728,13 @@ static UEFI_SERVICE_EXIT: AtomicBool = AtomicBool::new(false);
 
 struct UefiPrinter;
 impl crate::console::Con for UefiPrinter {
+    fn write_bytes(&self, bytes: &[u8]) -> usize {
+        if let Ok(text) = core::str::from_utf8(bytes) {
+            self.write_str(text);
+        }
+        bytes.len()
+    }
+
     fn write_str(&self, s: &str) {
         if UEFI_SERVICE_EXIT.load(core::sync::atomic::Ordering::Relaxed) {
             return;

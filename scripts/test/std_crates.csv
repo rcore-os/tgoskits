@@ -57,6 +57,7 @@ virtio-snd
 ax-arm-pl031
 someboot
 ranges-ext
+somehal
 arm-gic-driver
 loongarch-intc-driver
 x86-apic-driver
