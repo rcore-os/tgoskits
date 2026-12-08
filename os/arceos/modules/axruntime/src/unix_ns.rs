@@ -1,83 +1,135 @@
+use alloc::sync::Arc;
+
 use ax_fs_ng::vfs::{FsContext, OpenOptions, current_fs_context};
 use ax_lazyinit::OnceLock;
-use axfs_ng_vfs::{VfsError, VfsResult};
+use ax_net::{
+    NetError, NetResult,
+    unix::{BindSlot, UnixNamespace},
+};
+use axfs_ng_vfs::{
+    AccessPolicy, CreateAttr, CreateSpec, Location, NodePermission, NodeType, OpenCreateKind,
+    VfsError, VfsResult, path::Path,
+};
 
-struct UnixPathHooks {
-    snapshot: fn() -> FsContext,
-    bind_options: fn(&mut OpenOptions) -> VfsResult<()>,
+/// A snapshot for one filesystem-backed Unix socket operation.
+pub enum UnixPathContext {
+    /// Trusted kernel caller using the runtime's internal pathname behavior.
+    Kernel(FsContext),
+    /// Userspace caller with its filesystem DAC policy and socket creation attributes.
+    User {
+        fs: FsContext,
+        credentials: Arc<dyn AccessPolicy>,
+        create_attr: CreateAttr,
+    },
 }
 
-static PATH_HOOKS: OnceLock<UnixPathHooks> = OnceLock::new();
+static PATH_CONTEXT: OnceLock<fn() -> VfsResult<UnixPathContext>> = OnceLock::new();
 
-/// Installs the OS pathname context and socket creation policy before userspace
-/// starts. The snapshot callback must return without a live filesystem guard.
-/// The creation callback also runs for kernel sockets and may leave defaults
-/// in place for callers with no user credentials.
-pub fn configure_unix_pathnames(
-    snapshot: fn() -> FsContext,
-    bind_options: fn(&mut OpenOptions) -> VfsResult<()>,
-) {
-    PATH_HOOKS.call_once(|| UnixPathHooks {
-        snapshot,
-        bind_options,
-    });
+/// Installs the pathname operation context provider before userspace starts.
+///
+/// The callback runs in sleepable task context for pathname addresses only and
+/// must release filesystem guards before returning. A failed lookup must return
+/// an error; the kernel context is reserved for known non-userspace callers.
+pub fn configure_unix_pathnames(context: fn() -> VfsResult<UnixPathContext>) {
+    PATH_CONTEXT.call_once(|| context);
 }
 
-fn fs_snapshot() -> FsContext {
-    match PATH_HOOKS.get() {
-        Some(hooks) => (hooks.snapshot)(),
-        None => current_fs_context().lock().clone(),
+fn path_context() -> VfsResult<UnixPathContext> {
+    match PATH_CONTEXT.get() {
+        Some(context) => context(),
+        None => Ok(UnixPathContext::Kernel(current_fs_context().lock().clone())),
     }
 }
 
 pub(crate) struct AxFsUnixNamespace;
 
-impl ax_net::unix::UnixNamespace for AxFsUnixNamespace {
-    fn resolve(&self, path: &str) -> ax_net::NetResult<alloc::sync::Arc<ax_net::unix::BindSlot>> {
-        use axfs_ng_vfs::NodeType;
-
-        let loc = fs_snapshot().resolve(path).map_err(namespace_vfs_error)?;
-        if loc.metadata().map_err(namespace_vfs_error)?.node_type != NodeType::Socket {
-            return Err(ax_net::NetError::NotASocket);
+impl UnixNamespace for AxFsUnixNamespace {
+    fn resolve(&self, path: &str) -> NetResult<Arc<BindSlot>> {
+        let context = path_context().map_err(namespace_vfs_error)?;
+        let (location, credentials) = match &context {
+            UnixPathContext::Kernel(fs) => (fs.resolve(path), None),
+            UnixPathContext::User {
+                fs, credentials, ..
+            } => (
+                fs.resolve_checked(path, |dir| check_search(dir, credentials.as_ref())),
+                Some(credentials.as_ref()),
+            ),
+        };
+        let location = location.map_err(namespace_vfs_error)?;
+        if location.node_type() != NodeType::Socket {
+            return Err(NetError::NotASocket);
         }
-        loc.user_data()
-            .get::<ax_net::unix::BindSlot>()
-            .ok_or(ax_net::NetError::ConnectionRefused)
+        if let Some(credentials) = credentials {
+            FsContext::check_permission(&location, credentials, NodePermission::OTHER_WRITE)
+                .map_err(namespace_vfs_error)?;
+        }
+        location
+            .user_data()
+            .get::<BindSlot>()
+            .ok_or(NetError::ConnectionRefused)
     }
 
-    fn bind(&self, path: &str) -> ax_net::NetResult<alloc::sync::Arc<ax_net::unix::BindSlot>> {
-        use axfs_ng_vfs::{NodeType, OpenCreateKind};
-
-        let mut options = OpenOptions::new();
-        options
-            .write(true)
-            .create(true)
-            .create_kind(OpenCreateKind::Socket);
-        if let Some(hooks) = PATH_HOOKS.get() {
-            (hooks.bind_options)(&mut options).map_err(namespace_vfs_error)?;
+    fn bind(&self, path: &str) -> NetResult<Arc<BindSlot>> {
+        let context = path_context().map_err(namespace_vfs_error)?;
+        let location = match context {
+            UnixPathContext::Kernel(fs) => OpenOptions::new()
+                .write(true)
+                .create(true)
+                .create_kind(OpenCreateKind::Socket)
+                .open(&fs, path)
+                .map(|opened| opened.into_location()),
+            UnixPathContext::User {
+                fs,
+                credentials,
+                create_attr,
+            } => bind_user(&fs, path, credentials.as_ref(), create_attr),
         }
-        let loc = options
-            .open(&fs_snapshot(), path)
-            .map_err(|error| match error {
-                VfsError::AlreadyExists => ax_net::NetError::AddrInUse,
-                other => namespace_vfs_error(other),
-            })?
-            .into_location();
+        .map_err(|error| match error {
+            VfsError::AlreadyExists => NetError::AddrInUse,
+            other => namespace_vfs_error(other),
+        })?;
 
-        if loc.metadata().map_err(namespace_vfs_error)?.node_type != NodeType::Socket {
-            return Err(ax_net::NetError::NotASocket);
+        if location.metadata().map_err(namespace_vfs_error)?.node_type != NodeType::Socket {
+            return Err(NetError::NotASocket);
         }
+        Ok(location.user_data().get_or_insert_with(Default::default))
+    }
+}
 
-        Ok(loc.user_data().get_or_insert_with(Default::default))
+fn check_search(dir: &Location, credentials: &dyn AccessPolicy) -> VfsResult<()> {
+    FsContext::check_permission(dir, credentials, NodePermission::OTHER_EXEC)
+}
+
+fn bind_user(
+    fs: &FsContext,
+    path: &str,
+    credentials: &dyn AccessPolicy,
+    attr: CreateAttr,
+) -> VfsResult<Location> {
+    let search = |dir: &Location| check_search(dir, credentials);
+    if path.is_empty() {
+        return Err(VfsError::NotFound);
+    }
+    if matches!(
+        path.trim_end_matches('/').rsplit('/').next(),
+        Some("" | "." | "..")
+    ) {
+        // These spellings name directories, not a new directory entry.
+        fs.resolve_checked(path, search)?;
+        return Err(VfsError::AlreadyExists);
+    }
+    let (parent, name, _) = fs.resolve_parent_with_search_checked(Path::new(path), search)?;
+    match parent.lookup_no_follow(&name) {
+        Ok(_) => return Err(VfsError::AlreadyExists),
+        Err(VfsError::NotFound) if !path.ends_with('/') => {}
+        Err(error) => return Err(error),
     }
 
-    fn unbind(&self, path: &str) -> ax_net::NetResult<()> {
-        use axfs_ng_vfs::AllowAllPolicy;
-
-        fs_snapshot()
-            .remove_file(path, &AllowAllPolicy)
-            .map_err(namespace_vfs_error)
-    }
+    // Every create attempt is authorized against this same parent, including
+    // when another caller races to create or remove the final name. The final
+    // component is never followed, and the backend create is exclusive.
+    FsContext::check_permission(&parent, credentials, NodePermission::OTHER_WRITE)?;
+    parent.create(&name, CreateSpec::Socket, attr)
 }
 
 fn namespace_vfs_error(error: axfs_ng_vfs::VfsError) -> ax_net::NetError {

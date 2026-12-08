@@ -34,10 +34,6 @@ impl UnixNamespace for SleepableNamespace {
     fn bind(&self, _path: &str) -> NetResult<Arc<BindSlot>> {
         self.access()
     }
-
-    fn unbind(&self, _path: &str) -> NetResult<()> {
-        panic!("pathname socket nodes must survive close until filesystem unlink")
-    }
 }
 
 pub fn run() -> crate::TestResult {

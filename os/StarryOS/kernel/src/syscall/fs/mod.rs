@@ -80,6 +80,22 @@ impl PosixCredPolicy<'_> {
     }
 }
 
+// Owned credential snapshots can also authorize VFS operations across the
+// runtime boundary without allocating a separate policy wrapper.
+impl AccessPolicy for Cred {
+    fn check_access(&self, location: &Location, required: NodePermission) -> VfsResult<()> {
+        PosixCredPolicy(self).check_access(location, required)
+    }
+
+    fn check_sticky_delete(&self, directory: &Location, target: &Location) -> VfsResult<()> {
+        PosixCredPolicy(self).check_sticky_delete(directory, target)
+    }
+
+    fn check_hard_link(&self, location: &Location) -> VfsResult<()> {
+        PosixCredPolicy(self).check_hard_link(location)
+    }
+}
+
 impl AccessPolicy for PosixCredPolicy<'_> {
     fn check_access(&self, location: &Location, required: NodePermission) -> VfsResult<()> {
         if self.bypasses_mode(location.is_dir(), required) {
