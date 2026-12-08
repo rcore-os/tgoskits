@@ -15,7 +15,7 @@ use ax_fs_ng::vfs::{FsContext, current_fs_context, sync_all_cached_files};
 use ax_runtime::hal::time::wall_time;
 use axfs_ng_vfs::{
     CreateAttr, CreateSpec, DeviceId, DirectoryCursor, FileExtentTarget, MetadataUpdate,
-    NodePermission, NodeType, RenameOptions, VfsError, path::Path,
+    NodePermission, NodeType, PinnedLocation, RenameOptions, VfsError, path::Path,
 };
 use linux_raw_sys::{
     general::*,
@@ -243,6 +243,7 @@ pub fn sys_chdir(current: &UserTaskRef, path: *const c_char) -> StarryResult<isi
     let path = vm_load_path_string(current, path)?;
     debug_fn!("sys_chdir <= path: {path}");
 
+    let context = current_fs_context();
     let snapshot = fs_snapshot(AT_FDCWD)?;
     let cred = current.as_thread().cred();
     let policy = PosixCredPolicy(&cred);
@@ -253,15 +254,12 @@ pub fn sys_chdir(current: &UserTaskRef, path: *const c_char) -> StarryResult<isi
     entry.check_is_dir()?;
     search(&entry)?;
     let cwd = entry.absolute_path()?.to_string();
-    let context = current_fs_context();
+    let target = PinnedLocation::new(entry)?;
     let mut fs = context.lock();
-    if !fs.root_dir().ptr_eq(snapshot.root_dir())
-        || !fs.current_dir().ptr_eq(snapshot.current_dir())
-    {
-        return Err(StarryError::WouldBlock);
-    }
-    fs.set_current_dir(entry)?;
+    let previous = fs.commit_current_dir(&snapshot, &target)?;
     current.as_thread().proc_data.set_cwd_path(cwd);
+    drop(fs);
+    drop(previous);
     Ok(0)
 }
 
@@ -295,6 +293,7 @@ pub fn sys_chroot(current: &UserTaskRef, path: *const c_char) -> StarryResult<is
     let thread = current.as_thread();
     let credentials = thread.cred();
     let mutation = PosixCredPolicy(&credentials);
+    let context = current_fs_context();
     let snapshot = fs_snapshot(AT_FDCWD)?;
     let check_search = |dir: &axfs_ng_vfs::Location| {
         FsContext::check_permission(dir, &mutation, NodePermission::OTHER_EXEC)
@@ -306,15 +305,12 @@ pub fn sys_chroot(current: &UserTaskRef, path: *const c_char) -> StarryResult<is
         return Err(StarryError::OperationNotPermitted);
     }
     let root = loc.absolute_path()?.to_string();
-    let context = current_fs_context();
+    let target = PinnedLocation::new(loc)?;
     let mut fs = context.lock();
-    if !fs.root_dir().ptr_eq(snapshot.root_dir())
-        || !fs.current_dir().ptr_eq(snapshot.current_dir())
-    {
-        return Err(StarryError::WouldBlock);
-    }
-    fs.set_root_dir(loc)?;
+    let previous = fs.commit_root_dir(&snapshot, &target)?;
     thread.proc_data.set_root_path(root);
+    drop(fs);
+    drop(previous);
     Ok(0)
 }
 

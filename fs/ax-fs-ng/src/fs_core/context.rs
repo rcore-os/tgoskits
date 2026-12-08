@@ -167,6 +167,9 @@ pub struct FsContext {
     mnt_ns: Arc<MountNamespace>,
     root_dir: PinnedLocation,
     current_dir: PinnedLocation,
+    /// Changes with every publication of root, cwd, or namespace. Shared
+    /// contexts publish these paths and their generation under one mutex.
+    paths_generation: u64,
     /// The directory at which relative-path permission checks must stop.
     ///
     /// A context created for an `*at` call carries its directory fd here. This
@@ -207,6 +210,7 @@ impl FsContext {
             Ok(Self {
                 root_dir: root_dir.clone(),
                 current_dir: root_dir,
+                paths_generation: 0,
                 permission_root: None,
                 link_resolver: None,
             })
@@ -218,6 +222,7 @@ impl FsContext {
         Self {
             root_dir: root_dir.clone(),
             current_dir: root_dir,
+            paths_generation: 0,
             permission_root: None,
             link_resolver: None,
             mnt_ns,
@@ -240,17 +245,66 @@ impl FsContext {
         &self.current_dir
     }
 
-    /// Changes the current working directory to `current_dir`.
-    pub fn set_current_dir(&mut self, current_dir: Location) -> VfsResult<()> {
-        current_dir.check_is_dir()?;
-        self.current_dir = PinnedLocation::new(current_dir)?;
+    /// Checks a snapshot taken from this context before publishing an update.
+    ///
+    /// Returns `WouldBlock` if this context published root, cwd, or namespace
+    /// changes since `snapshot`, even when the original paths were restored.
+    /// Call under the same context lock used for the update. This does not
+    /// validate the topology of the referenced mounts or dentries.
+    pub fn check_snapshot(&self, snapshot: &Self) -> VfsResult<()> {
+        if self.paths_generation != snapshot.paths_generation
+            || !self.root_dir.ptr_eq(&snapshot.root_dir)
+            || !self.current_dir.ptr_eq(&snapshot.current_dir)
+        {
+            return Err(VfsError::WouldBlock);
+        }
         Ok(())
     }
 
-    /// Changes the process root without changing its cwd or mount namespace.
-    pub fn set_root_dir(&mut self, root_dir: Location) -> VfsResult<()> {
-        root_dir.check_is_dir()?;
-        self.root_dir = PinnedLocation::new(root_dir)?;
+    /// Changes the cwd if the shared context still matches `snapshot`.
+    ///
+    /// Resolve and pin `target` outside the context lock. On success the caller
+    /// owns the old pin and should release it after unlocking.
+    pub fn commit_current_dir(
+        &mut self,
+        snapshot: &Self,
+        target: &PinnedLocation,
+    ) -> VfsResult<PinnedLocation> {
+        self.check_snapshot(snapshot)?;
+        target.check_is_dir()?;
+        Ok(self.replace_current_dir(target.clone()))
+    }
+
+    /// Changes the process root if the shared context still matches `snapshot`.
+    ///
+    /// Like [`Self::commit_current_dir`], this neither resolves nor pins under
+    /// the context lock. It does not change the cwd or mount namespace.
+    pub fn commit_root_dir(
+        &mut self,
+        snapshot: &Self,
+        target: &PinnedLocation,
+    ) -> VfsResult<PinnedLocation> {
+        self.check_snapshot(snapshot)?;
+        target.check_is_dir()?;
+        self.paths_changed();
+        Ok(core::mem::replace(&mut self.root_dir, target.clone()))
+    }
+
+    fn paths_changed(&mut self) {
+        // A single snapshot cannot survive 2^64 context publications.
+        self.paths_generation = self.paths_generation.wrapping_add(1);
+    }
+
+    fn replace_current_dir(&mut self, target: PinnedLocation) -> PinnedLocation {
+        self.paths_changed();
+        core::mem::replace(&mut self.current_dir, target)
+    }
+
+    /// Changes the current working directory to `current_dir`.
+    pub fn set_current_dir(&mut self, current_dir: Location) -> VfsResult<()> {
+        current_dir.check_is_dir()?;
+        let target = PinnedLocation::new(current_dir)?;
+        drop(self.replace_current_dir(target));
         Ok(())
     }
 
@@ -261,6 +315,7 @@ impl FsContext {
         Ok(Self {
             root_dir: self.root_dir.clone(),
             current_dir: PinnedLocation::new(current_dir)?,
+            paths_generation: self.paths_generation,
             permission_root: self.permission_root.clone(),
             link_resolver: self.link_resolver,
             #[cfg(feature = "vfs")]
@@ -311,6 +366,7 @@ impl FsContext {
         self.root_dir = root;
         self.current_dir = cwd;
         self.permission_root = boundary;
+        self.paths_changed();
         Ok(())
     }
 
@@ -324,7 +380,10 @@ impl FsContext {
             return Err(VfsError::CrossesDevices);
         }
         let new_root = new_ns.pin_root()?;
-        *self = Self::new_in_namespace(new_ns, new_root);
+        let mut replacement = Self::new_in_namespace(new_ns, new_root);
+        replacement.paths_generation = self.paths_generation;
+        replacement.paths_changed();
+        *self = replacement;
         Ok(())
     }
 
@@ -1256,6 +1315,7 @@ impl FsContext {
         if old_root.ptr_eq(&self.current_dir) {
             self.current_dir = new_root_loc.clone();
         }
+        self.paths_changed();
         Ok(new_root_loc)
     }
 
@@ -1306,6 +1366,9 @@ impl FsContext {
             }
             if update_cwd {
                 ctx.current_dir = new_root.clone();
+            }
+            if update_root || update_cwd {
+                ctx.paths_changed();
             }
         }
     }
@@ -1393,6 +1456,42 @@ mod tests {
 
     use super::*;
     use crate::test_memory;
+
+    #[test]
+    fn stale_shared_context_snapshot_cannot_replace_current_paths() {
+        let root = Mountpoint::new_root(&test_memory::tmpfs()).root_location();
+        let mut context = FsContext::new(root.clone()).unwrap();
+        let destination = context
+            .create_dir(
+                "/work",
+                NodePermission::from_bits_truncate(0o755),
+                0,
+                0,
+                &axfs_ng_vfs::AllowAllPolicy,
+            )
+            .unwrap();
+        let target = PinnedLocation::new(destination).unwrap();
+        let stale = context.clone();
+
+        // Two successful updates restore the original cwd without restoring
+        // the original context snapshot.
+        context.commit_current_dir(&stale, &target).unwrap();
+        let latest = context.clone();
+        let original = PinnedLocation::new(root.clone()).unwrap();
+        context.commit_current_dir(&latest, &original).unwrap();
+
+        assert!(matches!(
+            context.commit_root_dir(&stale, &target),
+            Err(VfsError::WouldBlock)
+        ));
+        assert!(context.root_dir().ptr_eq(&root));
+        assert!(context.current_dir().ptr_eq(&root));
+
+        let latest = context.clone();
+        context.commit_root_dir(&latest, &target).unwrap();
+        assert!(context.root_dir().ptr_eq(&target));
+        assert!(context.current_dir().ptr_eq(&root));
+    }
 
     #[test]
     fn private_contexts_keep_mounts_busy_until_root_and_cwd_are_released() {

@@ -754,11 +754,7 @@ pub fn sys_pivot_root(
     // dentry) rather than just the mountpoint, so that tasks chroot'd
     // into a subdirectory of the old root are not incorrectly updated.
     let mut ctx = fs_context.lock();
-    if !ctx.root_dir().ptr_eq(snapshot.root_dir())
-        || !ctx.current_dir().ptr_eq(snapshot.current_dir())
-    {
-        return Err(StarryError::WouldBlock);
-    }
+    ctx.check_snapshot(&snapshot)?;
     let old_root = ctx.root_dir().clone();
     let mount_namespace = ctx.mount_namespace().clone();
 
