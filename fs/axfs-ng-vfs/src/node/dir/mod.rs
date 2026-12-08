@@ -713,16 +713,31 @@ impl DirNode {
         name: &str,
         options: &OpenOptions,
     ) -> VfsResult<(DirEntry, bool)> {
+        self.open_file_checked(name, options, |_| Ok(()))
+    }
+
+    pub(crate) fn open_file_checked(
+        &self,
+        name: &str,
+        options: &OpenOptions,
+        admit: impl FnOnce(bool) -> VfsResult<()>,
+    ) -> VfsResult<(DirEntry, bool)> {
         let validated = ValidatedName::parse(name)?;
 
         match self.lookup_and_cache(validated) {
             Ok(val) => {
+                admit(false)?;
                 if options.create_new {
                     return Err(VfsError::AlreadyExists);
                 }
                 return Ok((val, false));
             }
-            Err(VfsError::NotFound) if options.create => {}
+            Err(VfsError::NotFound) if options.create || options.create_new => {
+                admit(true)?;
+                if !options.create {
+                    return Err(VfsError::NotFound);
+                }
+            }
             Err(err) => return Err(err),
         }
         let (uid, gid) = options.user.unwrap_or((0, 0));

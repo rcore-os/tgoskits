@@ -1233,6 +1233,33 @@ impl Location {
         Ok((self.wrap(opened.0).resolve_mountpoint(), opened.1))
     }
 
+    /// Opens a name and checks permission to create only when the lookup
+    /// selecting the create branch found it missing.
+    ///
+    /// `check_create` may block; it runs before calling the backend create
+    /// operation and outside raw cache locks. This does not by itself pin the
+    /// walked ancestry or authorize creation relative to a constrained root.
+    pub fn open_file_with_status_checked(
+        &self,
+        name: &str,
+        options: &OpenOptions,
+        check_create: impl FnOnce() -> VfsResult<()>,
+    ) -> VfsResult<(Location, bool)> {
+        let (entry, created) =
+            self.entry
+                .as_dir()?
+                .open_file_checked(name, options, |missing| {
+                    if missing {
+                        check_create()?;
+                    }
+                    if self.is_readonly() && (options.create || options.create_new) {
+                        return Err(VfsError::ReadOnlyFilesystem);
+                    }
+                    Ok(())
+                })?;
+        Ok((self.wrap(entry).resolve_mountpoint(), created))
+    }
+
     pub fn read_dir(
         &self,
         cursor: DirectoryCursor,

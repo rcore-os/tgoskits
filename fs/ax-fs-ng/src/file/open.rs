@@ -518,15 +518,7 @@ impl<T, F: FnMut(&Location) -> VfsResult<Option<T>>> WalkEnd for OpenEnd<'_, F> 
                 Ok((location, false))
             };
         }
-        let existing = match directory.lookup_no_follow(name) {
-            Ok(_) => true,
-            Err(VfsError::NotFound) => false,
-            Err(error) => return Err(error),
-        };
-        if !existing {
-            FsContext::check_permission(directory, self.credentials, NodePermission::OTHER_WRITE)?;
-        }
-        directory.open_file_with_status(
+        directory.open_file_with_status_checked(
             name,
             &axfs_ng_vfs::OpenOptions {
                 create: options.create,
@@ -534,6 +526,13 @@ impl<T, F: FnMut(&Location) -> VfsResult<Option<T>>> WalkEnd for OpenEnd<'_, F> 
                 create_kind: options.create_kind,
                 permission: NodePermission::from_bits_truncate(options.mode as _),
                 user: options.user,
+            },
+            || {
+                FsContext::check_permission(
+                    directory,
+                    self.credentials,
+                    NodePermission::OTHER_WRITE,
+                )
             },
         )
     }
@@ -784,5 +783,35 @@ mod tests {
             options._open(location, &credentials, false),
             Err(VfsError::PermissionDenied)
         ));
+    }
+
+    #[test]
+    fn open_with_create_only_requires_parent_write_for_a_missing_name() {
+        use axfs_ng_vfs::{CreateAttr, CreateSpec};
+
+        let root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
+        let fs = FsContext::new(root.clone()).unwrap();
+        root.create(
+            "existing",
+            CreateSpec::Regular,
+            CreateAttr::new(NodePermission::from_bits_truncate(0o644), 0, 0),
+        )
+        .unwrap();
+        let mut options = OpenOptions::new();
+        options.read(true).create(true).direct(true);
+        let reader = credentials(1000, 1000, &[]);
+
+        options
+            .open_with_credentials(&fs, "/existing", &reader)
+            .unwrap();
+        assert!(matches!(
+            options.open_with_credentials(&fs, "/new", &reader),
+            Err(VfsError::PermissionDenied)
+        ));
+        assert!(matches!(fs.resolve("/new"), Err(VfsError::NotFound)));
+        options
+            .open_with_credentials(&fs, "/new", &credentials(0, 0, &[]))
+            .unwrap();
+        assert!(fs.resolve("/new").is_ok());
     }
 }
