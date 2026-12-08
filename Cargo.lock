@@ -8038,6 +8038,7 @@ dependencies = [
  "anyhow",
  "arm-gic-driver",
  "ax-cpu",
+ "ax-crate-interface",
  "ax-lazyinit",
  "ax-percpu",
  "ax-riscv-plic",
@@ -8059,6 +8060,8 @@ dependencies = [
  "somehal-macros",
  "thiserror 2.0.21",
  "tock-registers 0.10.1",
+ "uefi",
+ "x86",
  "x86-apic-driver",
 ]
 

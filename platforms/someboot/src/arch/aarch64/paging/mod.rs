@@ -26,7 +26,7 @@ pub fn enable_mmu() -> ! {
     let mmu_entry_phys = super::entry::mmu_entry as *const () as usize;
     println!("MMU Entry point at physical address: {:#x}", mmu_entry_phys);
 
-    let v_sp = crate::smp::primary_stack_top_virtual(crate::smp::early_current_cpu_idx())
+    let v_sp = crate::smp::primary_stack_top_virtual()
         .expect("primary reserved stack must be addressable before final per-CPU initialization");
     let v_entry = __kimage_va(mmu_entry_phys) as usize;
 

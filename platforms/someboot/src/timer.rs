@@ -1,6 +1,8 @@
 use core::time::Duration;
 
 use crate::ArchTrait;
+#[cfg(not(target_arch = "x86_64"))]
+use crate::SystimerArch;
 
 const NANOS_PER_SEC: u64 = 1_000_000_000;
 
@@ -102,12 +104,14 @@ pub(crate) mod loongarch64_interval {
     }
 }
 
+#[cfg(not(target_arch = "x86_64"))]
 pub fn since_boot() -> Duration {
     elapsed()
 }
 
 /// Get the timer frequency in Hz.
 #[inline]
+#[cfg(not(target_arch = "x86_64"))]
 pub fn freq() -> usize {
     crate::arch::Arch::systimer_freq()
 }
@@ -120,14 +124,21 @@ pub fn ticks() -> usize {
 
 /// Reports whether scheduler users may sample the raw counter on any CPU.
 #[inline]
+#[cfg(not(target_arch = "x86_64"))]
 pub fn scheduler_clock_stability() -> CounterStability {
     crate::arch::Arch::systimer_stability()
 }
 
 /// Convert ticks to Duration.
 #[inline]
+#[cfg(not(target_arch = "x86_64"))]
 pub fn ticks_to_duration(ticks: usize) -> Duration {
-    let freq = freq();
+    ticks_to_duration_at_frequency(ticks, freq())
+}
+
+/// Converts ticks using the counter frequency supplied by its owner.
+#[inline]
+pub fn ticks_to_duration_at_frequency(ticks: usize, freq: usize) -> Duration {
     if freq == 0 {
         return Duration::ZERO;
     }
@@ -139,8 +150,14 @@ pub fn ticks_to_duration(ticks: usize) -> Duration {
 
 /// Convert Duration to ticks.
 #[inline]
+#[cfg(not(target_arch = "x86_64"))]
 pub fn duration_to_ticks(duration: Duration) -> usize {
-    let freq = freq();
+    duration_to_ticks_at_frequency(duration, freq())
+}
+
+/// Converts a duration using the counter frequency supplied by its owner.
+#[inline]
+pub fn duration_to_ticks_at_frequency(duration: Duration, freq: usize) -> usize {
     if freq == 0 {
         return 0;
     }
@@ -152,6 +169,7 @@ pub fn duration_to_ticks(duration: Duration) -> usize {
 
 /// Get the elapsed time since boot.
 #[inline]
+#[cfg(not(target_arch = "x86_64"))]
 pub fn elapsed() -> Duration {
     ticks_to_duration(ticks())
 }

@@ -52,8 +52,6 @@ impl ArchTrait for Arch {
         unsafe { ax_cpu::boot::jump_to(0, sp.into(), entry.into()) }
     }
 
-    fn post_allocator() {}
-
     fn per_cpu_trap_init(_is_primary: bool) {
         trap::setup();
     }
@@ -137,7 +135,12 @@ impl ArchTrait for Arch {
         _secondary_entry as *const ()
     }
 
-    fn kick_secondary_cpu(hartid: usize, entry: usize, arg: usize) -> Result<(), CpuOnError> {
+    unsafe fn kick_secondary_cpu(
+        hartid: usize,
+        entry: usize,
+        arg: usize,
+        _clock: (),
+    ) -> Result<(), CpuOnError> {
         match sbi::hart_start(hartid, entry, arg) {
             Ok(()) => Ok(()),
             Err(sbi::HartStartError::AlreadyAvailable | sbi::HartStartError::AlreadyStarted) => {
@@ -153,25 +156,8 @@ impl ArchTrait for Arch {
         }
     }
 
-    fn systimer_freq() -> usize {
-        let cached = TIMEBASE_FREQ.load(Ordering::Relaxed);
-        if cached != 0 {
-            return cached;
-        }
-
-        let freq = sbi::detect_timebase_frequency().unwrap_or(10_000_000);
-        TIMEBASE_FREQ.store(freq, Ordering::Relaxed);
-        freq
-    }
-
     fn systimer_tick() -> usize {
         ax_cpu::timer::read_counter() as usize
-    }
-
-    fn systimer_stability() -> crate::timer::CounterStability {
-        // The time CSR is a hart-local view of the platform-wide real-time
-        // counter advertised by the firmware timebase.
-        crate::timer::CounterStability::Stable
     }
 
     fn dcache_range(op: DCacheOp, addr: usize, size: usize) {
@@ -188,6 +174,23 @@ impl ArchTrait for Arch {
 }
 
 impl SystimerArch for Arch {
+    fn systimer_freq() -> usize {
+        let cached = TIMEBASE_FREQ.load(Ordering::Relaxed);
+        if cached != 0 {
+            return cached;
+        }
+
+        let freq = sbi::detect_timebase_frequency().unwrap_or(10_000_000);
+        TIMEBASE_FREQ.store(freq, Ordering::Relaxed);
+        freq
+    }
+
+    fn systimer_stability() -> crate::timer::CounterStability {
+        // The time CSR is a hart-local view of the platform-wide real-time
+        // counter advertised by the firmware timebase.
+        crate::timer::CounterStability::Stable
+    }
+
     fn systimer_irq_id() -> crate::irq::IrqId {
         irq::systimer_irq()
     }

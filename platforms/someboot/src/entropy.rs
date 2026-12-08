@@ -27,7 +27,7 @@ pub(crate) fn capture() {
             source: BootEntropySource::FdtRngSeed,
             ..
         }) => println!("Boot entropy source: FDT /chosen/rng-seed"),
-        None => warn!("No trusted boot entropy source is available"),
+        None => println!("No trusted boot entropy source is available"),
     }
 
     // SAFETY: primary_init_early runs once on the boot CPU before secondary
