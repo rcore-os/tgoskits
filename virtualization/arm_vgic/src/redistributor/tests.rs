@@ -134,3 +134,65 @@ fn task_side_prepare_materializes_lpi_records_and_grows_queue() {
     );
     assert_eq!(redistributor.lpi_record_count(), lpis.len());
 }
+
+struct CountingAllocator;
+
+std::thread_local! {
+    static REFILL_ALLOCATIONS: core::cell::Cell<Option<usize>> = const { core::cell::Cell::new(None) };
+}
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+// SAFETY: System owns every allocation. The thread-local observation uses an
+// allocation-free Cell and never changes the forwarded layout or pointer.
+unsafe impl std::alloc::GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        let _ = REFILL_ALLOCATIONS.try_with(|count| {
+            if let Some(counted) = count.get() {
+                count.set(Some(counted + 1));
+            }
+        });
+        // SAFETY: This forwards the caller's valid layout unchanged.
+        unsafe { std::alloc::System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: std::alloc::Layout) {
+        // SAFETY: This forwards the System allocation and its original layout.
+        unsafe { std::alloc::System.dealloc(pointer, layout) }
+    }
+}
+
+#[test]
+fn refill_ranks_a_full_backlog_without_allocating() {
+    let mut redistributor = RedistributorState::new(
+        GicVcpuId::new(0),
+        GicAffinity::new(0, 0, 0, 0),
+        4,
+        768,
+        Arc::new(NoopWake),
+    )
+    .unwrap();
+    for raw in (32..800).rev() {
+        redistributor
+            .queue(IntId::new(raw).unwrap(), TriggerMode::Edge)
+            .unwrap();
+    }
+    REFILL_ALLOCATIONS.set(Some(0));
+    let result =
+        redistributor.refill_list_registers(|spi| Ok(Priority::new((spi.raw() % 11) as u8)));
+    let allocations = REFILL_ALLOCATIONS.replace(None);
+    assert_eq!(allocations, Some(0), "CPU-interface refill allocated");
+    let outcome = result.unwrap();
+    let list_ids = outcome.loaded().map(IntId::raw).collect::<Vec<_>>();
+    assert_eq!(list_ids, [792, 781, 770, 759]);
+    let mut expected = (32..800).rev().collect::<Vec<_>>();
+    expected.sort_by_key(|raw| raw % 11);
+    assert!(
+        redistributor
+            .queued_deliveries
+            .iter()
+            .map(|delivery| delivery.intid().raw())
+            .eq(expected[4..].iter().copied())
+    );
+}
