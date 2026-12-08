@@ -18,10 +18,9 @@ timeout = 60
 [[shell_check_steps]]
 shell_prefix = ":~#"
 shell_cmd = '''
-sh -s -- linux-iozone 512 <<'GUEST_CASE'
-#!/bin/sh
-# Run inside the selected guest. Exit status and result data both gate success.
-set -eu
+bash -s -- linux-iozone 1024 <<'GUEST_CASE'
+# Require both a successful IOZone exit and a complete report.
+set -euo pipefail
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 case_name=${1:?Missing case name}
@@ -57,18 +56,17 @@ trap 'exit 143' HUP TERM
 mountpoint /proc
 
 # Write to the guest ext4, never a tmpfs or the host block device.
-iozone_mib=${2:-512}
+iozone_mib=${2:?Missing IOZone file size}
 case "$iozone_mib" in ''|*[!0-9]*) exit 2 ;; esac
 test "$iozone_mib" -gt 0 && test "$iozone_mib" -le 1024
 required_kib=$((iozone_mib * 1024 + 65536))
 available=$(df -Pk "$results" | awk 'END {print $4}')
 printf "IOZONE_SPACE size_mib=%s available_kib=%s required_kib=%s\n" "$iozone_mib" "$available" "$required_kib"
 test "$available" -ge "$required_kib"
-timeout 1800 /guest-tests/iozone/iozone -a -n "${iozone_mib}m" -g "${iozone_mib}m" -i 0 -i 1 -i 2 \
-    -f "$results/iozone.tmp" -Rb "$results/test.xls" >"$results/iozone.log" 2>&1
+timeout 1800 /guest-tests/iozone/iozone -a -s "${iozone_mib}m" -i 0 -i 1 -i 2 \
+    -f "$results/iozone.tmp" -Rb "$results/test.xls" 2>&1 | tee "$results/iozone.log"
 test -s "$results/test.xls"
 grep -qi 'iozone test complete' "$results/iozone.log"
-cat "$results/iozone.log"
 cleanup
 trap - EXIT HUP INT TERM
 printf '\nCASE_%s case=%s results=%s\n' PASSED "$case_name" "$results"
