@@ -1,8 +1,8 @@
 //! Sticky notification and single-consumer ownership for deferred task work.
 
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-use crate::{sync::irq::IrqWaitCell, thread::TaskError};
+use crate::{AtomicU64, sync::irq::IrqWaitCell, thread::TaskError};
 
 const WORKER_UNINSTALLED: u8 = 0;
 const WORKER_STARTING: u8 = 1;
@@ -123,11 +123,13 @@ impl TaskWorkDoorbell {
     }
 
     fn advance_published_epoch(&self) -> u64 {
-        self.published_epoch
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |epoch| {
-                epoch.checked_add(1)
-            })
-            .unwrap_or_else(|_| panic!("task-work publication epoch exhausted"))
+        crate::update_u64(
+            &self.published_epoch,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            |epoch| epoch.checked_add(1),
+        )
+        .unwrap_or_else(|_| panic!("task-work publication epoch exhausted"))
     }
 }
 

@@ -31,7 +31,7 @@ wake-ipi = ["dep:ax-ipi", "ax-hal/ipi"]
 qperf-metrics = ["ax-task/qperf-metrics"]
 fp-simd = ["ax-hal/fp-simd"]
 paging = ["ax-hal/paging", "dep:ax-mm"]
-rtc = ["ax-hal/rtc", "ax-driver/rtc"]
+rtc = ["ax-hal/rtc", "ax-driver/rtc", "dep:chrono"]
 efi = ["ax-hal/efi"]
 efi-handoff = ["ax-hal/efi-handoff"]
 smp = ["ax-hal/smp", "ax-task/smp", "wake-ipi"]
@@ -100,7 +100,7 @@ axpoll-set.workspace = true
 axklib.workspace = true
 axpanic = {workspace = true}
 cfg-if = {workspace = true}
-chrono = {version = "0.4", default-features = false}
+chrono = {version = "0.4", default-features = false, optional = true}
 dma-api.workspace = true
 indoc = "2"
 irq-framework = { workspace = true }
@@ -118,3 +118,6 @@ quote = { workspace = true }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(axtest)'] }
+
+[target.'cfg(not(target_has_atomic = "64"))'.dependencies]
+portable-atomic.workspace = true

@@ -56,6 +56,7 @@ use crate::BindingIrq;
 #[cfg(virtio_dev)]
 use crate::virtio::VirtIoHalImpl;
 
+#[cfg(not(target_arch = "riscv32"))]
 mod acpi;
 mod fdt;
 #[cfg(feature = "arm-smmu-v3")]
@@ -65,7 +66,6 @@ pub mod msi;
 mod smmu;
 #[cfg(feature = "arm-smmu-v3")]
 mod testdev;
-pub(crate) use acpi::acpi_irq_for_endpoint;
 pub(crate) use fdt::fdt_irq_for_endpoint;
 #[cfg(feature = "iommu-dma-test")]
 pub use iommu_dma::verify_failure_paths as verify_iommu_dma_failure_paths;
@@ -362,6 +362,7 @@ pub const DEVICE_NAME: &str = "pci-ecam";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DynamicPciIrqSource {
+    #[cfg(not(target_arch = "riscv32"))]
     Acpi,
     Fdt,
 }
@@ -480,7 +481,8 @@ pub fn resolve_intx_binding(info: PciInfo) -> Result<Option<BindingIrq>, OnProbe
     resolve_intx_binding_with_resolvers(
         info,
         dynamic_pci_irq_source(),
-        crate::pci::acpi_irq_for_endpoint,
+        #[cfg(not(target_arch = "riscv32"))]
+        acpi::acpi_irq_for_endpoint,
         crate::pci::fdt_irq_for_endpoint,
         native_legacy_binding_for_endpoint,
         legacy_irq_for_endpoint,
@@ -588,6 +590,7 @@ fn resolve_intx_irq_with_resolvers(
     resolve_intx_binding_with_resolvers(
         info,
         dynamic_source,
+        #[cfg(not(target_arch = "riscv32"))]
         |info| legacy_irq_result(acpi_irq(info)?),
         |info| legacy_irq_result(fdt_irq(info)?),
         native_legacy_irq,
@@ -600,13 +603,19 @@ fn resolve_intx_irq_with_resolvers(
 fn resolve_intx_binding_with_resolvers(
     info: PciInfo,
     dynamic_source: Option<DynamicPciIrqSource>,
-    acpi_irq: impl FnOnce(PciInfo) -> Result<Option<BindingIrq>, OnProbeError>,
+    #[cfg(not(target_arch = "riscv32"))] acpi_irq: impl FnOnce(
+        PciInfo,
+    ) -> Result<
+        Option<BindingIrq>,
+        OnProbeError,
+    >,
     fdt_irq: impl FnOnce(PciInfo) -> Result<Option<BindingIrq>, OnProbeError>,
     native_legacy_irq: impl FnOnce(PciInfo) -> Option<BindingIrq>,
     legacy_irq: impl FnOnce(PciInfo) -> Option<usize>,
     interrupt_line: impl FnOnce(u8) -> Option<usize>,
 ) -> Result<Option<BindingIrq>, OnProbeError> {
     match dynamic_source {
+        #[cfg(not(target_arch = "riscv32"))]
         Some(DynamicPciIrqSource::Acpi) => {
             if info.intx_route.is_none() {
                 return Ok(None);
@@ -645,19 +654,21 @@ fn legacy_binding(raw: usize) -> Result<BindingIrq, OnProbeError> {
 }
 
 fn dynamic_pci_irq_source() -> Option<DynamicPciIrqSource> {
-    select_dynamic_pci_irq_source(
+    #[cfg(not(target_arch = "riscv32"))]
+    return select_dynamic_pci_irq_source(
         rdrive::probe::acpi::with_acpi(|_| ()).is_some(),
         rdrive::with_fdt(|_| ()).is_some(),
-    )
+    );
+    #[cfg(target_arch = "riscv32")]
+    rdrive::with_fdt(|_| DynamicPciIrqSource::Fdt)
 }
 
+#[cfg(not(target_arch = "riscv32"))]
 fn select_dynamic_pci_irq_source(has_acpi: bool, has_fdt: bool) -> Option<DynamicPciIrqSource> {
     if has_acpi {
         Some(DynamicPciIrqSource::Acpi)
-    } else if has_fdt {
-        Some(DynamicPciIrqSource::Fdt)
     } else {
-        None
+        has_fdt.then_some(DynamicPciIrqSource::Fdt)
     }
 }
 
@@ -766,6 +777,7 @@ mod tests {
         assert_eq!(route.irq_for(info), None);
     }
 
+    #[cfg(not(target_arch = "riscv32"))]
     #[test]
     fn resolve_intx_irq_source_prefers_acpi_when_both_backends_exist() {
         assert_eq!(
@@ -774,6 +786,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(target_arch = "riscv32"))]
     #[test]
     fn resolve_intx_irq_acpi_error_does_not_fallback_to_fdt_or_legacy() {
         let info = endpoint_with_intx_route();
@@ -807,6 +820,7 @@ mod tests {
         assert!(!line_called.get());
     }
 
+    #[cfg(not(target_arch = "riscv32"))]
     #[test]
     fn resolve_intx_binding_acpi_keeps_gsi_source_native() {
         let info = endpoint_with_intx_route();
@@ -829,6 +843,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(target_arch = "riscv32"))]
     #[test]
     fn resolve_intx_binding_acpi_keeps_route_metadata_native() {
         let info = endpoint_with_intx_route();
@@ -1001,6 +1016,7 @@ mod tests {
         assert!(!line_called.get());
     }
 
+    #[cfg(not(target_arch = "riscv32"))]
     #[test]
     fn resolve_intx_irq_acpi_none_does_not_fallback_to_legacy_or_interrupt_line() {
         let info = endpoint_with_intx_route();
@@ -1034,6 +1050,7 @@ mod tests {
         assert!(!line_called.get());
     }
 
+    #[cfg(not(target_arch = "riscv32"))]
     #[test]
     fn resolve_intx_irq_dynamic_source_without_intx_route_does_not_use_interrupt_line() {
         let info = PciInfo {

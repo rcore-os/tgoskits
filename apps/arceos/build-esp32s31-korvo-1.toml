@@ -1,0 +1,16 @@
+package = "arceos-helloworld"
+target = "riscv32imac-unknown-none-elf"
+freestanding = true
+features = ["axplat-dyn/esp-idf", "ax-alloc/tlsf", "ax-runtime/ext-ld"]
+rustflags = ["-Clink-arg=-Tlink.x"]
+max_cpu_num = 1
+log = "Info"
+
+[runtime]
+task_stack_size = 16384
+
+[env]
+AX_BOARD = "esp32s31-korvo-1"
+AX_SERVICE_STACK_SIZE = "16384"
+AX_THREAD_CAPACITY = "32"
+CARGO_PROFILE_RELEASE_OPT_LEVEL = "z"

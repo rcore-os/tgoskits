@@ -8,6 +8,11 @@ const PLATFORM_CRATE_ENV: &str = "AX_PLATFORM_CRATE";
 const DEFAULT_PLATFORM_CRATE: &str = "axplat_dyn";
 
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("riscv32")
+        && env::var_os("CARGO_FEATURE_PAGING").is_some()
+    {
+        return Err("ax-hal: the RV32 machine-mode backend does not implement paging".into());
+    }
     let kernel_tls = std::env::var_os("CARGO_FEATURE_TLS").is_some()
         && std::env::var_os("CARGO_FEATURE_USPACE").is_none();
     println!("cargo::rustc-check-cfg=cfg(kernel_tls)");

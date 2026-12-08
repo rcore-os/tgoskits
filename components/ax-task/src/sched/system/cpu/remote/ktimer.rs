@@ -5,10 +5,10 @@
 //! `ktimers/%u` smpboot thread: hard IRQ only publishes a sticky event, while
 //! the fixed worker drains timeout wakeups in task context.
 
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use super::*;
-use crate::sync::irq::IrqWaitCell;
+use crate::{AtomicU64, sync::irq::IrqWaitCell};
 
 const WORKER_UNINSTALLED: u8 = 0;
 const WORKER_STARTING: u8 = 1;
@@ -117,11 +117,13 @@ impl KtimerWorkerState {
     }
 
     fn publish(&self) {
-        self.published_generation
-            .try_update(Ordering::Release, Ordering::Relaxed, |generation| {
-                generation.checked_add(1)
-            })
-            .unwrap_or_else(|_| task_runtime::fatal_invariant(0x4b54_0002, usize::MAX));
+        crate::update_u64(
+            &self.published_generation,
+            Ordering::Release,
+            Ordering::Relaxed,
+            |generation| generation.checked_add(1),
+        )
+        .unwrap_or_else(|_| task_runtime::fatal_invariant(0x4b54_0002, usize::MAX));
         let _notified = self.event.notify();
     }
 

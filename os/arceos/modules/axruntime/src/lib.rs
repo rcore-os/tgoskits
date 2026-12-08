@@ -40,6 +40,12 @@ extern crate std;
 #[macro_use]
 extern crate ax_log;
 
+#[cfg(target_has_atomic = "64")]
+use core::sync::atomic::AtomicU64;
+
+#[cfg(not(target_has_atomic = "64"))]
+use portable_atomic::AtomicU64;
+
 extern crate ax_driver as _;
 
 #[cfg(all(target_os = "none", not(feature = "std-compat"), not(test)))]
@@ -83,6 +89,7 @@ mod fs;
 #[cfg(feature = "display")]
 mod gpu_irq_work;
 #[cfg(not(any(test, feature = "host-test")))]
+#[cfg(not(target_arch = "riscv32"))]
 pub mod handoff;
 mod interrupt_bootstrap;
 #[cfg(any(feature = "ipi", feature = "wake-ipi", test))]

@@ -88,6 +88,16 @@ pub(crate) fn initialize_primary(cpu_id: usize) -> Result<(), TaskError> {
     let config = TaskSystemConfig::new(cpu_count)
         .with_balance_interval_ns(crate::build_info::SCHEDULER_TICK_INTERVAL_NANOS)
         .with_nohz_full_mask(nohz_full);
+    let config = match option_env!("AX_THREAD_CAPACITY") {
+        Some(value) => {
+            config.with_thread_capacity(value.parse().map_err(|_| TaskError::InvalidConfiguration)?)
+        }
+        None => config,
+    };
+    let config = match crate::build_info::SERVICE_STACK_SIZE {
+        Some(bytes) => config.with_service_stack_size(bytes),
+        None => config,
+    };
     let capacities = (0..config.cpu_count())
         .map(|cpu| ax_hal::topology::cpu_capacity(cpu).ok_or(TaskError::InvalidConfiguration))
         .collect::<Result<Vec<_>, _>>()?;

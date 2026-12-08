@@ -31,9 +31,11 @@ pub(crate) fn resolve_qemu_case(
             add_cargo_feature(&mut cargo, feature);
         }
         let case_enables_mmu = crate::build::package_enables_mmu(
+            &cargo.target,
             &request.package,
             arceos.app.workspace_context().metadata(),
-            &case.features,
+            &cargo.features,
+            true,
         )?;
         if case_enables_mmu {
             crate::build::append_cargo_rustflags_with_files(

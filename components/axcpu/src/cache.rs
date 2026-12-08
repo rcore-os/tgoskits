@@ -110,6 +110,9 @@ impl PhysicalCacheRange {
 /// The owner must first publish the modified bytes using
 /// `clean_dcache_range_to_pou`, and coordinate any other CPUs executing this text.
 pub fn sync_kernel_text(start: crate::VirtAddr, size: usize) {
+    #[cfg(not(target_arch = "riscv32"))]
     crate::mmu::flush_tlb_range(start, size);
+    #[cfg(target_arch = "riscv32")]
+    let _ = (start, size);
     flush_icache_all();
 }

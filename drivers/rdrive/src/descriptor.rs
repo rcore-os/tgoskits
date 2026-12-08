@@ -1,5 +1,6 @@
 use alloc::string::String;
 pub use alloc::vec::Vec;
+#[cfg(target_has_atomic = "64")]
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use fdt_edit::NodeId;
@@ -59,11 +60,22 @@ impl Descriptor {
     }
 }
 
-static ITER: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_has_atomic = "64")]
+static NEXT_DEVICE_ID: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(target_has_atomic = "64"))]
+static NEXT_DEVICE_ID: ax_sync::RawSpinLock<u64> = ax_sync::RawSpinLock::new(0);
 
 impl DeviceId {
     pub fn new() -> Self {
-        Self(ITER.fetch_add(1, Ordering::SeqCst))
+        #[cfg(target_has_atomic = "64")]
+        return Self(NEXT_DEVICE_ID.fetch_add(1, Ordering::SeqCst));
+        #[cfg(not(target_has_atomic = "64"))]
+        {
+            let mut next = NEXT_DEVICE_ID.lock_irqsave();
+            let id = *next;
+            *next = id.wrapping_add(1);
+            Self(id)
+        }
     }
 }
 

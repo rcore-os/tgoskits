@@ -201,6 +201,13 @@ pub(crate) fn resolve_arceos_arch_and_target(
     arch: Option<String>,
     target: Option<String>,
 ) -> anyhow::Result<(String, String)> {
+    use ax_config::boards::TARGET_RISCV32;
+    if matches!(
+        (arch.as_deref(), target.as_deref()),
+        (Some("riscv32"), None | Some(TARGET_RISCV32)) | (None, Some(TARGET_RISCV32))
+    ) {
+        return Ok(("riscv32".into(), TARGET_RISCV32.into()));
+    }
     resolve_arch_and_target(
         arch,
         target,

@@ -2,11 +2,12 @@
 
 use alloc::{collections::VecDeque, sync::Arc};
 use core::{
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence},
+    sync::atomic::{AtomicUsize, Ordering, fence},
     time::Duration,
 };
 
 use crate::{
+    AtomicU64,
     runtime::{
         lock::{PreemptScope, PreemptTicketLock},
         task_runtime,
@@ -276,12 +277,13 @@ impl WaitQueue {
     fn notify_one_preempt_disabled(&self, intent: WakeIntent) -> bool {
         let (notification_generation, mut selected) = {
             let mut waiters = self.waiters.lock();
-            let previous_generation = self
-                .notification_generation
-                .try_update(Ordering::Release, Ordering::Relaxed, |generation| {
-                    generation.checked_add(1)
-                })
-                .unwrap_or_else(|_| panic!("wait-queue notification generation exhausted"));
+            let previous_generation = crate::update_u64(
+                &self.notification_generation,
+                Ordering::Release,
+                Ordering::Relaxed,
+                |generation| generation.checked_add(1),
+            )
+            .unwrap_or_else(|_| panic!("wait-queue notification generation exhausted"));
             let notification_generation = previous_generation + 1;
             let selected = select_waiter(&mut waiters, notification_generation);
             (notification_generation, selected)

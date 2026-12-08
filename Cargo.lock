@@ -385,7 +385,10 @@ dependencies = [
  "ax-alloc",
  "ax-fs-ng",
  "ax-hal",
+ "ax-log",
+ "ax-runtime",
  "ax-std",
+ "axplat-dyn",
  "someboot",
 ]
 
@@ -1242,6 +1245,7 @@ dependencies = [
  "ax-lazyinit",
  "ax-percpu-macros",
  "cpu-local",
+ "portable-atomic",
  "thiserror 2.0.21",
 ]
 
@@ -1267,6 +1271,7 @@ dependencies = [
  "bitflags 2.13.2",
  "const-str",
  "irq-framework",
+ "portable-atomic",
  "rdif-intc",
  "rdrive",
  "thiserror 2.0.21",
@@ -1348,6 +1353,7 @@ dependencies = [
  "dma-api",
  "indoc",
  "irq-framework",
+ "portable-atomic",
  "quote",
  "rd-net",
  "rdif-block",
@@ -1390,6 +1396,7 @@ version = "0.6.0"
 dependencies = [
  "ax-crate-interface",
  "lock_api",
+ "portable-atomic",
 ]
 
 [[package]]
@@ -1401,6 +1408,7 @@ dependencies = [
  "cfg-if",
  "lock_api",
  "loom",
+ "portable-atomic",
  "sbi-rt",
  "thiserror 2.0.21",
  "trait-ffi",
@@ -1632,6 +1640,7 @@ dependencies = [
  "ax-memory-addr",
  "ax-percpu",
  "ax-plat",
+ "ax-sync",
  "axklib",
  "cpu-local",
  "heapless",
@@ -3498,6 +3507,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "esp32s31-peripherals"
+version = "0.1.0"
+dependencies = [
+ "font8x8",
+ "mmio-api",
+ "riscv",
+]
+
+[[package]]
 name = "eth-intel"
 version = "0.2.4"
 dependencies = [
@@ -3773,6 +3791,12 @@ name = "foldhash"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
+
+[[package]]
+name = "font8x8"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "875488b8711a968268c7cf5d139578713097ca4635a76044e8fe8eedf831d07e"
 
 [[package]]
 name = "form_urlencoded"
@@ -8037,12 +8061,14 @@ dependencies = [
  "aarch64-cpu 11.2.0",
  "anyhow",
  "arm-gic-driver",
+ "ax-config",
  "ax-cpu",
  "ax-lazyinit",
  "ax-percpu",
  "ax-riscv-plic",
  "ax-sync",
  "cpu-local",
+ "esp32s31-peripherals",
  "irq-framework",
  "kernutil",
  "log",
@@ -8050,6 +8076,7 @@ dependencies = [
  "loongarch-intc-driver",
  "mmio-api",
  "page-table-generic",
+ "portable-atomic",
  "rdif-intc",
  "rdif-msi",
  "rdrive",
@@ -8057,6 +8084,7 @@ dependencies = [
  "sbi-rt",
  "someboot",
  "somehal-macros",
+ "spin",
  "thiserror 2.0.21",
  "tock-registers 0.10.1",
  "x86-apic-driver",

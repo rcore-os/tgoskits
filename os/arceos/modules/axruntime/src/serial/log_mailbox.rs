@@ -2,10 +2,13 @@ use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
     cell::UnsafeCell,
     fmt::{self, Write},
-    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
-use crate::structured_log::{RuntimeLogContext, write_structured_prefix};
+use crate::{
+    AtomicU64,
+    structured_log::{RuntimeLogContext, write_structured_prefix},
+};
 
 pub(crate) const LOG_RECORD_BYTES: usize = 1024;
 pub(super) const LOG_SLOTS_PER_CPU: usize = 64;
@@ -320,6 +323,26 @@ impl LogSlot {
             record: UnsafeCell::new(LogRecord::empty()),
         }
     }
+
+    fn try_take(&self, sequence: u64) -> Option<LogRecord> {
+        if self
+            .state
+            .compare_exchange(
+                pack_state(sequence, SlotState::Ready),
+                pack_state(sequence, SlotState::Reading),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return None;
+        }
+        // SAFETY: the READY-to-READING CAS excludes producer reclamation.
+        let record = unsafe { *self.record.get() };
+        self.state
+            .store(pack_state(sequence, SlotState::Free), Ordering::Release);
+        Some(record)
+    }
 }
 
 // SAFETY: the state machine grants one producer or the consumer exclusive
@@ -328,8 +351,7 @@ impl LogSlot {
 unsafe impl Sync for LogSlot {}
 
 struct CpuLogRing {
-    next_sequence: AtomicU64,
-    producer_active: AtomicBool,
+    producer: ProducerState,
     slots: Box<[LogSlot]>,
 }
 
@@ -338,8 +360,7 @@ impl CpuLogRing {
         let mut slots = Vec::with_capacity(slot_count);
         slots.resize_with(slot_count, LogSlot::new);
         Self {
-            next_sequence: AtomicU64::new(0),
-            producer_active: AtomicBool::new(false),
+            producer: ProducerState::new(),
             slots: slots.into_boxed_slice(),
         }
     }
@@ -350,49 +371,54 @@ impl CpuLogRing {
         expected_owner: usize,
         format: impl FnOnce(u64) -> Result<LogRecord, fmt::Error>,
     ) -> PublishOutcome {
-        let Some(_producer) = ProducerReservation::try_enter(&self.producer_active) else {
+        let Some(producer) = self.producer.try_enter() else {
             return PublishOutcome::dropped(0);
         };
-        let sequence = self.next_sequence.fetch_add(1, Ordering::Relaxed) & SEQUENCE_MASK;
+        let sequence = producer.sequence;
         let slot = &self.slots[sequence as usize % self.slots.len()];
         let observed = slot.state.load(Ordering::Acquire);
-        match unpack_state(observed) {
+        let reclaimed = match unpack_state(observed) {
             SlotState::Reading | SlotState::Writing => return PublishOutcome::dropped(0),
-            SlotState::Free | SlotState::Ready => {}
-        }
-
-        let writing = pack_state(sequence, SlotState::Writing);
-        if slot
-            .state
-            .compare_exchange(observed, writing, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return PublishOutcome::dropped(0);
-        }
-
-        let reclaimed = unpack_state(observed) == SlotState::Ready;
+            // Only the reserved producer can leave FREE. Readers and lifecycle
+            // discard can claim READY slots only.
+            SlotState::Free => false,
+            SlotState::Ready => {
+                let writing = pack_state(sequence, SlotState::Writing);
+                if slot
+                    .state
+                    .compare_exchange(observed, writing, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    return PublishOutcome::dropped(0);
+                }
+                true
+            }
+        };
         let reclaimed_bytes = if reclaimed {
-            // SAFETY: the READY-to-WRITING CAS won exclusive ownership over
-            // both the consumer and any lifecycle discard transition.
+            // SAFETY: the READY-to-WRITING CAS excluded every other slot owner.
             unsafe { (&*slot.record.get()).source_len() }
         } else {
             0
         };
         let Ok(record) = format(sequence) else {
-            slot.state
-                .store(pack_state(sequence, SlotState::Free), Ordering::Release);
+            if reclaimed {
+                slot.state
+                    .store(pack_state(sequence, SlotState::Free), Ordering::Release);
+            }
             let mut outcome = PublishOutcome::dropped(reclaimed_bytes);
             outcome.dropped_records += usize::from(reclaimed);
             return outcome;
         };
         let accepted = record.accepted_source_len();
         let source_len = record.source_len();
-        // SAFETY: WRITING ownership is exclusive until READY is published.
+        // SAFETY: the producer owns this FREE or reclaimed WRITING slot until READY publication.
         unsafe { slot.record.get().write(record) };
 
         if owner.load(Ordering::Acquire) != expected_owner {
-            slot.state
-                .store(pack_state(sequence, SlotState::Free), Ordering::Release);
+            if reclaimed {
+                slot.state
+                    .store(pack_state(sequence, SlotState::Free), Ordering::Release);
+            }
             let mut outcome = PublishOutcome::dropped(source_len + reclaimed_bytes);
             outcome.dropped_records += usize::from(reclaimed);
             return outcome;
@@ -428,24 +454,7 @@ impl CpuLogRing {
                     core::cmp::Ordering::Greater
                 }
             })?;
-        let sequence = unpack_sequence(observed);
-        if slot
-            .state
-            .compare_exchange(
-                observed,
-                pack_state(sequence, SlotState::Reading),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_err()
-        {
-            return None;
-        }
-        // SAFETY: the READY-to-READING CAS excludes producer reclamation.
-        let record = unsafe { *slot.record.get() };
-        slot.state
-            .store(pack_state(sequence, SlotState::Free), Ordering::Release);
-        Some(record)
+        slot.try_take(unpack_sequence(observed))
     }
 
     fn has_ready(&self) -> bool {
@@ -472,17 +481,45 @@ impl CpuLogRing {
     }
 }
 
-struct ProducerReservation<'a> {
-    active: &'a AtomicBool,
+struct ProducerState {
+    active: AtomicBool,
+    next_sequence: UnsafeCell<u64>,
 }
 
-impl<'a> ProducerReservation<'a> {
-    fn try_enter(active: &'a AtomicBool) -> Option<Self> {
-        active
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .ok()
-            .map(|_| Self { active })
+// SAFETY: Only the winner of the acquire CAS accesses next_sequence. Its
+// reservation releases active after publication, including on early return.
+unsafe impl Sync for ProducerState {}
+
+impl ProducerState {
+    const fn new() -> Self {
+        Self {
+            active: AtomicBool::new(false),
+            next_sequence: UnsafeCell::new(0),
+        }
     }
+
+    fn try_enter(&self) -> Option<ProducerReservation<'_>> {
+        self.active
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()?;
+        // SAFETY: active excludes other producers, including IRQ re-entry.
+        // Consumers and lifecycle discard have no access to this counter.
+        let sequence = unsafe {
+            let next = &mut *self.next_sequence.get();
+            let current = *next;
+            *next = current.wrapping_add(1) & SEQUENCE_MASK;
+            current
+        };
+        Some(ProducerReservation {
+            active: &self.active,
+            sequence,
+        })
+    }
+}
+
+struct ProducerReservation<'a> {
+    active: &'a AtomicBool,
+    sequence: u64,
 }
 
 impl Drop for ProducerReservation<'_> {
@@ -756,11 +793,10 @@ mod tests {
 
     #[test]
     fn generation_wrap_preserves_per_cpu_fifo() {
-        let mailbox = Arc::new(LogMailbox::with_slot_count(1, 4));
+        let mut mailbox = LogMailbox::with_slot_count(1, 4);
+        *mailbox.rings[0].producer.next_sequence.get_mut() = SEQUENCE_MASK;
+        let mailbox = Arc::new(mailbox);
         assert!(mailbox.claim(OWNER));
-        mailbox.rings[0]
-            .next_sequence
-            .store(SEQUENCE_MASK, Ordering::Relaxed);
         publish(&mailbox, 0, meta(), "last");
         publish(&mailbox, 0, meta(), "wrapped");
 
@@ -771,6 +807,24 @@ mod tests {
         assert_eq!(first.bytes(), b"last");
         assert_eq!(second.sequence(), 0);
         assert_eq!(second.bytes(), b"wrapped");
+    }
+
+    #[test]
+    fn stale_reader_cannot_claim_replacement_with_identical_low_state_word() {
+        let mut mailbox = LogMailbox::with_slot_count(1, 1);
+        assert!(mailbox.claim(OWNER));
+        publish(&mailbox, 0, meta(), "old");
+        let stale = mailbox.rings[0].slots[0].state.load(Ordering::Acquire);
+        *mailbox.rings[0].producer.next_sequence.get_mut() = 1 << (32 - STATE_BITS);
+        assert!(publish(&mailbox, 0, meta(), "replacement").published());
+        let slot = &mailbox.rings[0].slots[0];
+        let current = slot.state.load(Ordering::Acquire);
+        assert_eq!(stale as u32, current as u32);
+        assert!(slot.try_take(unpack_sequence(stale)).is_none());
+        assert_eq!(
+            slot.try_take(unpack_sequence(current)).unwrap().bytes(),
+            b"replacement"
+        );
     }
 
     #[test]
@@ -863,14 +917,24 @@ mod tests {
     fn recursive_publish_is_dropped_without_disturbing_ready_data() {
         let mailbox = Arc::new(LogMailbox::with_slot_count(1, 2));
         assert!(mailbox.claim(OWNER));
-        mailbox.rings[0]
-            .producer_active
-            .store(true, Ordering::Release);
-
-        let outcome = publish(&mailbox, 0, meta(), "recursive");
-        assert_eq!(outcome, PublishOutcome::dropped(0));
-        assert_eq!(outcome.dropped_records(), 1);
-        assert!(!mailbox.has_pending_for(OWNER));
+        let mut reader = mailbox.reader();
+        let outcome = mailbox.rings[0].try_publish(&mailbox.owner, OWNER, |sequence| {
+            assert!(reader.take(OWNER).is_none());
+            assert_eq!(
+                publish(&mailbox, 0, meta(), "recursive"),
+                PublishOutcome::dropped(0)
+            );
+            LogRecord::format(0, sequence, meta(), format_args!("outer"))
+        });
+        assert!(outcome.published());
+        publish(&mailbox, 0, meta(), "next");
+        let first = reader.take(OWNER).unwrap();
+        assert_eq!(
+            (first.record.sequence(), first.record.bytes()),
+            (0, b"outer".as_slice())
+        );
+        let next = reader.take(OWNER).unwrap();
+        assert_eq!((next.record.sequence(), next.sequence_gap), (1, 0));
     }
 
     #[test]

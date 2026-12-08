@@ -1,8 +1,9 @@
 //! Fair wake-affinity relationship tracking.
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::{
+    AtomicU64,
     thread::{ThreadCore, ThreadId},
     time::MonotonicInstant,
 };

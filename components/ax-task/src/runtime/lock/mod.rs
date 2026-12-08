@@ -22,7 +22,9 @@ pub(crate) use raw::*;
 /// topology.
 #[inline(always)]
 pub(crate) fn smp_mb_after_spinlock(has_multiple_cpus: bool) {
-    if cfg!(target_arch = "riscv64") || (cfg!(target_arch = "aarch64") && has_multiple_cpus) {
+    if cfg!(any(target_arch = "riscv32", target_arch = "riscv64"))
+        || (cfg!(target_arch = "aarch64") && has_multiple_cpus)
+    {
         fence(Ordering::SeqCst);
     } else {
         compiler_fence(Ordering::SeqCst);

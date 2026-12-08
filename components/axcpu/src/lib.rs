@@ -6,7 +6,7 @@
 #[macro_use]
 extern crate log;
 
-#[macro_use]
+#[cfg_attr(not(target_arch = "riscv32"), macro_use)]
 extern crate ax_memory_addr;
 
 pub use ax_memory_addr::{MemoryAddr, PhysAddr, VirtAddr};
@@ -47,6 +47,7 @@ pub mod timer;
 
 #[cfg(all(target_arch = "aarch64", feature = "pmu"))]
 pub mod pmu;
+#[cfg(not(target_arch = "riscv32"))]
 pub(crate) use arch::current::asm;
 #[cfg(feature = "uspace")]
 pub(crate) use arch::current::uspace;

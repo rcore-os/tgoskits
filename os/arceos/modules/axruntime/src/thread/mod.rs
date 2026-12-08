@@ -193,4 +193,5 @@ mod tests;
 mod allocation;
 
 #[cfg(not(any(test, feature = "host-test")))]
+#[cfg(not(target_arch = "riscv32"))]
 pub(crate) use resources::snapshot_current_execution;

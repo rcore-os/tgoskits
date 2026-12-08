@@ -45,7 +45,12 @@ mod build_info {
 
 mod address_space;
 pub mod boot;
+#[cfg(not(target_arch = "riscv32"))]
 pub mod cache;
+#[cfg(target_arch = "riscv32")]
+pub mod cache {
+    pub use ax_cpu::cache::flush_icache_all as flush_icache_all_cpus;
+}
 mod cpu_diagnostics;
 #[cfg(target_arch = "x86_64")]
 mod cpu_trap_storage;
@@ -134,12 +139,14 @@ core::cfg_select! {
         /// Kernel translation regime selected by the platform's EL2 handoff.
         pub use ax_cpu::mmu::El2 as KernelMmu;
     }
-    _ => {
+    not(target_arch = "riscv32") => {
         /// Kernel translation regime selected by the native platform handoff.
         pub use ax_cpu::mmu::Native as KernelMmu;
     }
+    _ => {}
 }
 
+#[cfg(not(target_arch = "riscv32"))]
 fn init_cpu_traps() {
     core::cfg_select! {
         all(target_arch = "aarch64", feature = "hv") => {
@@ -162,6 +169,7 @@ fn init_cpu_traps() {
 /// This function should be called as early as possible.
 pub fn init_early(cpu_id: usize, arg: usize) {
     dtb::init(arg);
+    #[cfg(not(target_arch = "riscv32"))]
     init_cpu_traps();
     ax_plat::init::init_early(cpu_id, arg);
 }
@@ -169,6 +177,7 @@ pub fn init_early(cpu_id: usize, arg: usize) {
 /// Initializes the CPU trap vector and platform early state for a secondary CPU.
 #[cfg(feature = "smp")]
 pub fn init_early_secondary(cpu_id: usize) {
+    #[cfg(not(target_arch = "riscv32"))]
     init_cpu_traps();
     ax_plat::init::init_early_secondary(cpu_id);
 }

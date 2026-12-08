@@ -163,7 +163,10 @@ impl TaskSystem {
             } else {
                 None
             };
-            if !mutex_core.try_mark_waiters(snapshot) {
+            // Once marked, fast acquisition and release cannot change the owner.
+            // We have held wait_lock since taking this snapshot, excluding handoff
+            // and last-waiter cancellation as well. Only the first waiter needs CAS.
+            if !snapshot.has_waiters() && !mutex_core.try_mark_first_waiter(snapshot) {
                 continue;
             }
             let generation = match waiter_core.pi_wait_state().begin() {

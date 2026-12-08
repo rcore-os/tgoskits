@@ -1,9 +1,9 @@
 //! Task-deadline identity and generation state.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::Ordering;
 
 use super::TaskDeadlineError;
-use crate::{thread::ThreadId, time::MonotonicDeadline};
+use crate::{AtomicU64, thread::ThreadId, time::MonotonicDeadline};
 
 pub(super) const TASK_DEADLINE_CLASS_COUNT: usize = 4;
 static NEXT_TASK_DEADLINE_NODE_ID: AtomicU64 = AtomicU64::new(1);

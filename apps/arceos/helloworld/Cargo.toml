@@ -17,15 +17,28 @@ boot-resources-smoke = ["arceos", "ax-std/efi", "dep:someboot"]
 block-root-smoke = ["initramfs-smoke", "ax-std/ext4fs", "ax-std/nvme"]
 
 [dependencies]
-ax-std = { workspace = true, optional = true, features = ["default"] }
 ax-hal = { workspace = true, optional = true }
 ax-fs-ng = { workspace = true, optional = true }
 
 someboot = { workspace = true, optional = true, features = ["boot-resources"] }
 
+[target.'cfg(not(all(target_arch = "riscv32", target_os = "none")))'.dependencies]
+ax-std = { workspace = true, optional = true, features = ["default"] }
 ax-alloc = { workspace = true, optional = true }
+
+[target.'cfg(all(target_arch = "riscv32", target_os = "none"))'.dependencies]
+ax-alloc = { workspace = true, features = ["global-allocator"] }
+ax-log.workspace = true
+ax-runtime.workspace = true
+axplat-dyn.workspace = true
 
 [[package.metadata.clippy.configurations]]
 name = "loongarch64-efi-reclaim"
 target = "loongarch64-unknown-linux-musl"
 features = ["loong-efi-smoke"]
+
+[[package.metadata.clippy.configurations]]
+name = "rv32-freestanding"
+target = "riscv32imac-unknown-none-elf"
+features = ["axplat-dyn/esp-idf", "ax-alloc/tlsf", "ax-runtime/ext-ld"]
+env = { AX_BOARD = "esp32s31-korvo-1" }

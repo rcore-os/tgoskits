@@ -34,6 +34,12 @@ pub use self::{
 
 #[doc(hidden)]
 pub mod __priv {
+    #[cfg(target_has_atomic = "64")]
+    pub use core::sync::atomic::AtomicU64;
+
+    #[cfg(not(target_has_atomic = "64"))]
+    pub use portable_atomic::AtomicU64;
+
     pub use crate::{
         descriptor::{PerCpuInitDescriptor, PerCpuInitRegistration},
         value::{PerCpuObjectSymbol, PerCpuPrimitiveSymbol, PerCpuSymbol},

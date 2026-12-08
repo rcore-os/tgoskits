@@ -1,8 +1,6 @@
 //! Runtime-owned address-space tokens and per-CPU active-mm state.
 
 use alloc::{boxed::Box, sync::Arc};
-#[cfg(feature = "qperf-metrics")]
-use core::sync::atomic::AtomicU64;
 use core::{
     marker::PhantomData,
     mem::align_of,
@@ -29,6 +27,8 @@ use super::mm_activation::UserAddressSpaceOwner;
 use super::mm_activation::{AddressSpaceSwitchProof, SchedulerAddressSpaceActivation};
 #[cfg(feature = "uspace")]
 use super::with_current_cpu_pin;
+#[cfg(feature = "qperf-metrics")]
+use crate::AtomicU64;
 
 /// OS-owned lifetime anchor retained by a scheduler address-space token.
 trait TaskAddressSpaceOwner: Send + Sync {

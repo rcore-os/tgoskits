@@ -5,13 +5,18 @@ use log::warn;
 use rdif_serial::{
     SerialParts, SplitUart, UartEmergencyTx, UartInfo, UartIrq, UartPort, UartRegisterGate,
 };
-use rdrive::{Device, DeviceId, DriverGeneric, probe::acpi::AcpiInfo, register::FdtInfo};
+#[cfg(not(target_arch = "riscv32"))]
+use rdrive::probe::acpi::AcpiInfo;
+use rdrive::{Device, DeviceId, DriverGeneric, register::FdtInfo};
+
+#[cfg(not(target_arch = "riscv32"))]
+use crate::binding_info_from_acpi;
 
 mod ns16550;
 mod pl011;
 mod rockchip_fiq;
 
-use crate::{BindingInfo, BindingIrq, Error, binding_info_from_acpi, binding_info_from_fdt};
+use crate::{BindingInfo, BindingIrq, Error, binding_info_from_fdt};
 
 struct ErasedSerialParts {
     port: Box<dyn UartPort>,
@@ -158,6 +163,7 @@ fn serial_device_info(info: &FdtInfo<'_>, base_reg: &RegFixed) -> SerialFirmware
     }
 }
 
+#[cfg(not(target_arch = "riscv32"))]
 fn acpi_serial_device_info(info: &AcpiInfo<'_>, paddr: usize) -> SerialFirmwareInfo {
     let binding_info = acpi_serial_binding_info(info);
     let irq = binding_info.irq_cloned();
@@ -176,6 +182,7 @@ fn serial_binding_info(info: &FdtInfo<'_>, fdt_path: &str) -> BindingInfo {
     })
 }
 
+#[cfg(not(target_arch = "riscv32"))]
 fn acpi_serial_binding_info(info: &AcpiInfo<'_>) -> BindingInfo {
     binding_info_from_acpi(info).unwrap_or_else(|err| {
         warn!(

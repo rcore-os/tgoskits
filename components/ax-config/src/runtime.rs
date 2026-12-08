@@ -88,7 +88,7 @@ pub fn resolve_runtime(
         "AX_TASK_STACK_SIZE",
         parse_usize,
     )?;
-    validate_stack(task_stack_size)?;
+    validate_stack("runtime.task_stack_size", task_stack_size, usize::BITS)?;
     let scheduler_tick_ms = choose(
         options.scheduler_tick_ms,
         env.scheduler_tick_ms.as_deref(),
@@ -132,7 +132,7 @@ pub fn load_build_env() -> Result<RuntimeValues, ConfigError> {
     resolve_runtime(None, RuntimeOptions::default(), &RuntimeEnv::capture()?)
 }
 
-fn capture(field: &'static str) -> Result<Option<String>, ConfigError> {
+pub(super) fn capture(field: &'static str) -> Result<Option<String>, ConfigError> {
     match env::var(field) {
         Ok(value) => Ok(Some(value)),
         Err(env::VarError::NotPresent) => Ok(None),
@@ -191,10 +191,26 @@ fn checked_tick_interval_nanos(milliseconds: u64) -> Result<u64, ConfigError> {
         })
 }
 
-fn validate_stack(size: usize) -> Result<(), ConfigError> {
+/// Reads the optional scheduler service stack override for a target build.
+pub fn load_service_stack_size(pointer_bits: u32) -> Result<Option<usize>, ConfigError> {
+    const KEY: &str = "AX_SERVICE_STACK_SIZE";
+    println!("cargo:rerun-if-env-changed={KEY}");
+    let Some(raw) = capture(KEY)? else {
+        return Ok(None);
+    };
+    let size = parse_usize(&raw).map_err(|source| ConfigError::Number {
+        field: KEY,
+        value: raw,
+        source,
+    })?;
+    validate_stack(KEY, size, pointer_bits)?;
+    Ok(Some(size))
+}
+
+fn validate_stack(field: &'static str, size: usize, pointer_bits: u32) -> Result<(), ConfigError> {
     let invalid = || {
         ConfigError::invalid(
-            "runtime.task_stack_size",
+            field,
             size,
             "a nonzero 16-byte-aligned size with a representable rounded allocation and \
              guard-page sum",
@@ -204,9 +220,13 @@ fn validate_stack(size: usize) -> Result<(), ConfigError> {
         return Err(invalid());
     }
     let rounded = size.checked_add(PAGE_SIZE - 1).ok_or_else(invalid)? & !(PAGE_SIZE - 1);
+    // Layout limits the rounded allocation to isize::MAX on the target.
+    if pointer_bits < usize::BITS && usize::BITS - rounded.leading_zeros() >= pointer_bits {
+        return Err(invalid());
+    }
     rounded.checked_add(PAGE_SIZE).ok_or_else(invalid)?;
     Layout::from_size_align(rounded, PAGE_SIZE).map_err(|source| ConfigError::StackLayout {
-        field: "runtime.task_stack_size",
+        field,
         value: size,
         source,
     })?;

@@ -46,11 +46,8 @@ fn cpu_index(cpu_idx: usize) -> CpuIndex {
 }
 
 fn bind_current_cpu(cpu_index: CpuIndex) -> Result<(), CpuBindError> {
-    let area = ax_percpu::area(cpu_index).map_err(map_percpu_bind_error)?;
-    let cpu_area = area.cpu_area().map_err(map_percpu_bind_error)?;
-    // SAFETY: platform entry runs before the CPU is online, with local IRQs
-    // masked and no scheduler capable of migrating this execution.
-    unsafe { cpu_local::install_cpu_area(cpu_area) }.map_err(CpuBindError::from)
+    // SAFETY: Primary and secondary entry bind their own offline CPU with IRQs masked.
+    unsafe { crate::bind_boot_cpu(cpu_index) }.map_err(map_percpu_bind_error)
 }
 
 fn map_percpu_bind_error(error: ax_percpu::PerCpuError) -> CpuBindError {

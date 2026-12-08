@@ -1,10 +1,10 @@
 //! Root-domain priority indexes for RT and Deadline placement.
 
 use alloc::{vec, vec::Vec};
-use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use super::*;
-use crate::sched::RtPriority;
+use crate::{AtomicU64, sched::RtPriority};
 
 const RT_NORMAL_LEVEL: u8 = 0;
 // Linux CPUPRI_HIGHER: CPUs with runnable DL work are never RT wake targets.

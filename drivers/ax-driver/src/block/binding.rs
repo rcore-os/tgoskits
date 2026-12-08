@@ -9,7 +9,7 @@ use rdif_block::{BlockController, BlockControllerGroup};
 use rdrive::{Device, probe::OnProbeError};
 
 use crate::{
-    BindingInfo, BindingIrq, Error, IrqBindingLease, binding_info_from_acpi, binding_info_from_fdt,
+    BindingInfo, BindingIrq, Error, IrqBindingLease, binding_info_from_fdt,
     registration::{BoundDevice, register_bound_device},
 };
 #[cfg(feature = "pci")]
@@ -283,6 +283,7 @@ impl ProbeFdtBlockGroup for rdrive::probe::fdt::ProbeFdt<'_> {
 }
 
 /// Registers a portable block controller from an ACPI probe.
+#[cfg(not(target_arch = "riscv32"))]
 pub trait ProbeAcpiBlock {
     /// Resolves ACPI bindings and registers the controller.
     fn register_block<T: BlockController>(
@@ -291,12 +292,13 @@ pub trait ProbeAcpiBlock {
     ) -> Result<Option<usize>, OnProbeError>;
 }
 
+#[cfg(not(target_arch = "riscv32"))]
 impl ProbeAcpiBlock for rdrive::probe::acpi::ProbeAcpi<'_> {
     fn register_block<T: BlockController>(
         self,
         controller: T,
     ) -> Result<Option<usize>, OnProbeError> {
-        let info = binding_info_from_acpi(self.info())?;
+        let info = crate::binding_info_from_acpi(self.info())?;
         Ok(register_block_with_info(
             self.into_platform_device(),
             controller,

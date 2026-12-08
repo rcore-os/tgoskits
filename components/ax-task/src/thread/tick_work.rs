@@ -1,9 +1,10 @@
 //! Scheduler-tick-gated extension work executed in ordinary task context.
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::Ordering;
 
 use super::ThreadId;
+use crate::AtomicU64;
 
 /// Execution mode sampled by the periodic scheduler tick.
 ///
@@ -127,11 +128,10 @@ impl SchedulerTickCpuTime {
             SchedulerTickMode::User => &self.user_ns,
             SchedulerTickMode::System => &self.system_ns,
         };
-        total
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                Some(current.saturating_add(tick_ns))
-            })
-            .expect("infallible scheduler-tick CPU-time update failed");
+        crate::update_u64(total, Ordering::Relaxed, Ordering::Relaxed, |current| {
+            Some(current.saturating_add(tick_ns))
+        })
+        .expect("infallible scheduler-tick CPU-time update failed");
     }
 }
 

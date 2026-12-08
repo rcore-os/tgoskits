@@ -1071,3 +1071,9 @@ SMP 的 `task-stack-guard-page` 保留跨核创建与迁移，但按 QEMU profil
 所有权在主核 0 触发故障。先用 `ax_console_flush()` 排空说明输出，再屏蔽该核
 本地 IRQ，使普通 worker/IRQ 不能与紧急接管竞争；同步 page fault 仍可发生。
 紧急输出允许有界接管失败，不能靠增加重试预算、睡眠或放宽正则稳定该用例。
+
+## ESP32-S31-Korvo-1 的 Flash 启动
+
+`cargo xtask arceos build --config apps/arceos/build-esp32s31-korvo-1.toml` 使用 `someboot` 的 RV32 M 态入口。构建配置通过 `AX_BOARD` 指定板卡，`ax-config` 解析其静态资源，`somehal` 消费面板配置并将选定的链接脚本作为 `link.x` 交给链接器。打包脚本在 ELF 的临时副本中写入 ESP-IDF 应用描述符，项目名和版本取自所选 Cargo 软件包，调试摘要对应原始 ELF。这个脚本定义 Flash/SRAM 布局及 S31 ROM 函数地址。出厂二级引导程序装载应用镜像后，`_start` 建立栈、清零 BSS，然后通过已有的 `__someboot_main` 入口交给平台层。平台层使用 `ax_plat::call_main(0, 0)`，驱动管理器选择 `Platform::Static`。板名、LCD 引脚和面板时序来自同目录的 Rust 配置，SYSTIMER、看门狗与 LCD_CAM 寄存器属于 `drivers/soc/esp32s31`。使用 `python3 scripts/esp32s31-korvo-1.py install` 写入独立 Flash 应用分区并保留原分区表备份。安装先暂存槽位镜像，写入验证后才提交本地记录。重试会先完成已有写入；恢复分区表只接受已知布局或有写入记录的可辨识中断，遇到无校验和的完整表或歧义前缀时停止。完整内核的代码和只读数据超过片内 SRAM 容量，ROM 下载器的 SRAM 控制台只能验证早期输出。检查引导器选中的偏移、每核区域和启动栈、TLSF 空闲范围，再核对调度器上线和 Hello World 应用的 `Hello, world!` 输出。LCD 使用原厂 26 MHz 时序、专用引脚和已供电的传输 SRAM；同时检查 DMA EOF、VSYNC 与实际文字。复位回归要超过引导看门狗窗口，确认没有 LP WDT 重启。
+
+Korvo 的移植范围为单个 HP hart、M 态、CLIC 和整数上下文。平台入口显式安装 CLIC 向量，S31 的 RV32IMAC M 态平台为仍需原子更新的 64 位字段选择 `unsafe-assume-privileged`，回退使用原生字宽锁并保存与恢复本地中断。SYSTIMER 按低、高、低复核 52 位锁存值。比较器 1 独立路由到 hart 0 的 CLIC 向量 18，每四分之一计数周期维护软件纪元；比较器 0 仅在目标进入半周期范围后开启。取消调度闹钟时保持纪元中断运行。次核启动、跨核中断和每核时钟事件仍需单独适配。用户态、虚拟化、异常表和浮点上下文需要独立后端。调度服务栈使用板级 `AX_SERVICE_STACK_SIZE` 预算，其他平台默认沿用调度器的服务栈大小。

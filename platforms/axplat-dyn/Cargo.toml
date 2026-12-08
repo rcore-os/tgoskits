@@ -10,6 +10,7 @@ license.workspace = true
 repository.workspace = true
 
 [features]
+esp-idf = ["somehal/esp-idf"]
 default = ["smp"]
 smp = ["ax-plat/smp"]
 rtc = []
@@ -25,20 +26,22 @@ hv = ["somehal/hv"]
 thead-mae = ["somehal/thead-mae", "ax-cpu/riscv-thead-mae"]
 
 [dependencies]
-anyhow = { workspace = true }
 ax-cpu.workspace = true
 cpu-local.workspace = true
-ax-driver.workspace = true
 ax-lazyinit.workspace = true
-axklib = { workspace = true, features = ["buddy-slab"] }
 ax-plat.workspace = true
-heapless = "0.9"
 log.workspace = true
 ax-memory-addr.workspace = true
 ax-percpu.workspace = true
 rdrive.workspace = true
-someboot.workspace = true
 somehal.workspace = true
+
+[target.'cfg(not(target_arch = "riscv32"))'.dependencies]
+anyhow = { workspace = true }
+ax-driver.workspace = true
+axklib = { workspace = true, features = ["buddy-slab"] }
+heapless = "0.9"
+someboot.workspace = true
 thiserror.workspace = true
 
 [package.metadata.axplat]
@@ -46,3 +49,6 @@ platform = "dyn"
 arch = "aarch64"
 crate = "axplat_dyn"
 dynamic = true
+
+[target.'cfg(not(target_has_atomic = "64"))'.dependencies]
+ax-sync.workspace = true

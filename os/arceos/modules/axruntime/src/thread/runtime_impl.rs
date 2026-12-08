@@ -592,6 +592,7 @@ impl_task_runtime! {
         }
 
         fn flush_tlb_local(_start: usize, _size: usize) {
+            #[cfg(not(target_arch = "riscv32"))]
             ax_cpu::mmu::flush_tlb(None);
         }
 

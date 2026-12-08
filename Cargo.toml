@@ -86,6 +86,7 @@ members = [
     "drivers/serial/*",
     "drivers/soc/rockchip/*",
     "drivers/soc/cv181x-clock",
+    "drivers/soc/esp32s31",
     "drivers/audio/intel-hda",
     "drivers/audio/sg200x-audio",
     "drivers/audio/virtio-snd",
@@ -214,6 +215,7 @@ axfs-ng-vfs = { version = "0.8", path = "fs/axfs-ng-vfs" }
 axhvc = { version = "0.5", path = "virtualization/axhvc" }
 axivc = { version = "0.1", path = "virtualization/axivc" }
 axklib = { version = "0.9", path = "components/axklib" }
+esp32s31-peripherals = { version = "0.1", path = "drivers/soc/esp32s31" }
 axplat-dyn = { version = "0.10.4", path = "platforms/axplat-dyn", default-features = false }
 axpoll = { version = "0.7", path = "components/axpoll" }
 axvirtio-blk = { version = "0.4", path = "virtualization/axvirtio-blk" }
@@ -335,6 +337,7 @@ pbkdf2 = { version = "0.13.0", default-features = false, features = ["hmac"] }
 schemars = "1.2.1"
 serde = { version = "1.0", features = ["derive"] }
 shlex = { version = "2.0.1", default-features = false }
+portable-atomic = "1.15"
 prettyplease = "0.3.0"
 proc-macro2 = "1.0.107"
 quote = "1.0.47"

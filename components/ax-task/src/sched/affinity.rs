@@ -1,9 +1,10 @@
 //! Completion ownership for asynchronous remote affinity changes.
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::Ordering;
 
 use crate::{
+    AtomicU64,
     sync::WaitQueue,
     thread::{TaskError, ThreadCore, ThreadHandle, ThreadState},
 };

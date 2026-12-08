@@ -1,8 +1,5 @@
 use super::*;
-use crate::build::info::{
-    package_enables_mmu, package_enables_mmu_with_defaults, package_mmu_enabled,
-    toolchain_rustflags, toolchain_rustflags_for_mmu,
-};
+use crate::build::info::{package_enables_mmu, toolchain_rustflags, toolchain_rustflags_for_mmu};
 
 fn prepare_rustflags_cargo(
     info: CommonConfig,
@@ -183,22 +180,36 @@ fn duplicate_mmu_capabilities_add_only_one_stack_protector_rustflag() {
 fn package_metadata_resolves_mmu_capability_through_defaults_and_aliases() {
     let metadata = repo_metadata();
 
-    for package in ["arceos-helloworld", "starryos", "axvisor"] {
-        assert!(
-            package_enables_mmu(package, &metadata, &[]).unwrap(),
-            "{package} must resolve a paging-enabled dependency"
-        );
-    }
-    assert!(package_enables_mmu("ax-runtime", &metadata, &["paging".into()]).unwrap());
-    assert!(package_enables_mmu("ax-libc", &metadata, &["paging".into()]).unwrap());
-    assert!(package_enables_mmu("ax-std", &metadata, &["dns".into()]).unwrap());
-    assert!(package_enables_mmu("ax-runtime", &metadata, &["vmap-task-stack".into()]).unwrap());
-    assert!(!package_enables_mmu("ax-hal", &metadata, &["uspace".into()]).unwrap());
-    assert!(!package_enables_mmu("ax-runtime", &metadata, &[]).unwrap());
-    assert!(package_enables_mmu_with_defaults("arceos-helloworld", &metadata, &[], true,).unwrap());
     assert!(
-        !package_enables_mmu_with_defaults("arceos-helloworld", &metadata, &[], false,).unwrap()
+        !package_enables_mmu(
+            "riscv32imac-unknown-none-elf",
+            "arceos-helloworld",
+            &metadata,
+            &[],
+            true
+        )
+        .unwrap()
     );
+    let enables = |package: &str, features: &[String], defaults| {
+        package_enables_mmu(
+            "aarch64-unknown-linux-musl",
+            package,
+            &metadata,
+            features,
+            defaults,
+        )
+        .unwrap()
+    };
+    for package in ["arceos-helloworld", "starryos", "axvisor"] {
+        assert!(enables(package, &[], true), "{package} must select paging");
+    }
+    assert!(enables("ax-runtime", &["paging".into()], true));
+    assert!(enables("ax-libc", &["paging".into()], true));
+    assert!(enables("ax-std", &["dns".into()], true));
+    assert!(enables("ax-runtime", &["vmap-task-stack".into()], true));
+    assert!(!enables("ax-hal", &["uspace".into()], true));
+    assert!(!enables("ax-runtime", &[], true));
+    assert!(!enables("arceos-helloworld", &[], false));
 }
 
 #[test]
@@ -209,14 +220,41 @@ fn package_mmu_detection_does_not_mutate_feature_selection() {
         features: vec!["fs".to_string()],
         ..CommonConfig::default()
     };
-    assert!(package_mmu_enabled("ax-libc", &metadata, &libc.features, true).unwrap());
+    assert!(
+        package_enables_mmu(
+            "aarch64-unknown-linux-musl",
+            "ax-libc",
+            &metadata,
+            &libc.features,
+            true
+        )
+        .unwrap()
+    );
     assert_eq!(libc.features, vec!["fs".to_string()]);
 
     let app = CommonConfig::default();
-    assert!(package_mmu_enabled("arceos-helloworld", &metadata, &app.features, true).unwrap());
+    assert!(
+        package_enables_mmu(
+            "aarch64-unknown-linux-musl",
+            "arceos-helloworld",
+            &metadata,
+            &app.features,
+            true
+        )
+        .unwrap()
+    );
     assert!(app.features.is_empty());
 
-    assert!(!package_mmu_enabled("arceos-helloworld", &metadata, &app.features, false,).unwrap());
+    assert!(
+        !package_enables_mmu(
+            "aarch64-unknown-linux-musl",
+            "arceos-helloworld",
+            &metadata,
+            &app.features,
+            false,
+        )
+        .unwrap()
+    );
 }
 
 #[test]

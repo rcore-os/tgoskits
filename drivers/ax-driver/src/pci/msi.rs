@@ -379,28 +379,13 @@ fn binding_info_from_msi_vectors(vectors: &[rdif_msi::MsiVector]) -> BindingInfo
 }
 
 pub fn msi_target_for_endpoint(info: PciInfo) -> Result<PciMsiTarget, OnProbeError> {
-    match dynamic_msi_source() {
-        Some(DynamicMsiSource::Fdt) => fdt_msi_target_for_endpoint(info),
-        Some(DynamicMsiSource::Acpi) => acpi_msi_target_for_endpoint(info),
+    match super::dynamic_pci_irq_source() {
+        Some(super::DynamicPciIrqSource::Fdt) => fdt_msi_target_for_endpoint(info),
+        #[cfg(not(target_arch = "riscv32"))]
+        Some(super::DynamicPciIrqSource::Acpi) => acpi_msi_target_for_endpoint(info),
         None => Err(OnProbeError::Unsupported(
             "PCI MSI routing requires FDT msi-parent/msi-map or ACPI IORT",
         )),
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum DynamicMsiSource {
-    Acpi,
-    Fdt,
-}
-
-fn dynamic_msi_source() -> Option<DynamicMsiSource> {
-    if rdrive::probe::acpi::with_acpi(|_| ()).is_some() {
-        Some(DynamicMsiSource::Acpi)
-    } else if rdrive::with_fdt(|_| ()).is_some() {
-        Some(DynamicMsiSource::Fdt)
-    } else {
-        None
     }
 }
 
@@ -414,7 +399,7 @@ fn acpi_msi_target_for_endpoint(info: PciInfo) -> Result<PciMsiTarget, OnProbeEr
     })
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "riscv32")))]
 fn acpi_msi_target_for_endpoint(_info: PciInfo) -> Result<PciMsiTarget, OnProbeError> {
     Err(OnProbeError::Unsupported(
         "ACPI IORT PCI MSI routing is not implemented",

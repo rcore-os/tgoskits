@@ -15,10 +15,10 @@ use alloc::sync::Arc;
 use core::{
     hint::spin_loop,
     ptr,
-    sync::atomic::{AtomicPtr, AtomicU64, Ordering},
+    sync::atomic::{AtomicPtr, Ordering},
 };
 
-use crate::thread::ThreadWakeHandle;
+use crate::{AtomicU64, thread::ThreadWakeHandle};
 
 const REGISTRATION_PHASE_BITS: u32 = 2;
 const REGISTRATION_PHASE_MASK: u64 = (1 << REGISTRATION_PHASE_BITS) - 1;

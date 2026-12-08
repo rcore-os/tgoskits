@@ -12,7 +12,7 @@ use dma_api::{DeviceDma, DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDomainI
 use rdrive::{DriverGeneric, probe::OnProbeError};
 
 use crate::{
-    BindingInfo, BindingIrq, binding_info_from_acpi, binding_info_from_fdt,
+    BindingInfo, BindingIrq, binding_info_from_fdt,
     registration::{BoundDevice, register_bound_device},
 };
 #[cfg(feature = "pci")]
@@ -233,6 +233,7 @@ impl ProbeFdtUsbHost for rdrive::probe::fdt::ProbeFdt<'_> {
     }
 }
 
+#[cfg(not(target_arch = "riscv32"))]
 pub trait ProbeAcpiUsbHost {
     fn register_usb_host(
         self,
@@ -241,13 +242,14 @@ pub trait ProbeAcpiUsbHost {
     ) -> Result<Option<usize>, OnProbeError>;
 }
 
+#[cfg(not(target_arch = "riscv32"))]
 impl ProbeAcpiUsbHost for rdrive::probe::acpi::ProbeAcpi<'_> {
     fn register_usb_host(
         self,
         name: &'static str,
         host: USBHost,
     ) -> Result<Option<usize>, OnProbeError> {
-        let info = binding_info_from_acpi(self.info())?;
+        let info = crate::binding_info_from_acpi(self.info())?;
         register_usb_host_with_info(self.into_platform_device(), name, host, info)
     }
 }

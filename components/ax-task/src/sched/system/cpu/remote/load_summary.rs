@@ -274,13 +274,13 @@ impl CpuRemote {
     }
 
     pub(super) fn reserve_incoming_migration(&self, demand: u64) {
-        if self
-            .load
-            .incoming_migration_demand
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                current.checked_add(demand)
-            })
-            .is_err()
+        if crate::update_u64(
+            &self.load.incoming_migration_demand,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            |current| current.checked_add(demand),
+        )
+        .is_err()
         {
             task_runtime::fatal_invariant(
                 INCOMING_MIGRATION_OVERFLOW_INVARIANT,

@@ -14,7 +14,7 @@ use core::{
     ops::Deref,
     pin::Pin,
     ptr::NonNull,
-    sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicUsize, Ordering},
 };
 
 pub(crate) use clock::{RqTaskTime, RunQueueClock, RunQueueClockSnapshot};
@@ -43,6 +43,7 @@ pub(in crate::sched::system) use transaction::OwnerRqTaskState;
 pub(crate) use transaction::{OwnerRqEntry, OwnerRqTxn, RqSwitchBaton};
 
 use crate::{
+    AtomicU64,
     runtime::{
         RuntimeStatus,
         config::TaskSystemConfig,

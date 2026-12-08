@@ -1,9 +1,5 @@
 use alloc::{boxed::Box, vec::Vec};
-use core::{
-    cell::UnsafeCell,
-    ptr,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use core::{cell::UnsafeCell, ptr, sync::atomic::Ordering};
 
 use crate::{
     CpuId, IrqAffinity, IrqContext, IrqError, IrqExecution, IrqHandle, IrqId, IrqOps, IrqOrigin,
@@ -17,7 +13,6 @@ use crate::{
 pub struct Registry<O: IrqOps> {
     ops: O,
     lock: MetadataLock,
-    next_id: AtomicU64,
     state: UnsafeCell<RegistryState>,
 }
 
@@ -25,12 +20,14 @@ unsafe impl<O: IrqOps + Send> Send for Registry<O> {}
 unsafe impl<O: IrqOps + Send> Sync for Registry<O> {}
 
 struct RegistryState {
+    next_id: u64,
     descriptors: Vec<Descriptor>,
 }
 
 impl RegistryState {
     fn new() -> Self {
         Self {
+            next_id: 1,
             descriptors: Vec::new(),
         }
     }
@@ -42,7 +39,6 @@ impl<O: IrqOps> Registry<O> {
         Self {
             ops,
             lock: MetadataLock::new(),
-            next_id: AtomicU64::new(1),
             state: UnsafeCell::new(RegistryState::new()),
         }
     }
@@ -52,22 +48,17 @@ impl<O: IrqOps> Registry<O> {
         self.validate_request(&request)?;
 
         let snapshot = self.snapshot_and_disable_scope_line(irq, request.scope)?;
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let action = Box::new(Action::new(id, &mut request));
+        let action = Box::new(Action::new(&mut request));
         let action = Box::into_raw(action);
         let irq_state = self.lock.lock(&self.ops);
         let result = self.insert_action_locked(irq, &request, action);
         self.lock.unlock(&self.ops, irq_state);
 
-        if let Err(err) = result {
-            unsafe {
-                drop(Box::from_raw(action));
-            }
+        let handle = result.inspect_err(|_| {
+            // SAFETY: A failed insertion leaves the action unpublished and owned here.
+            unsafe { drop(Box::from_raw(action)) };
             let _ = self.restore_scope_line_snapshot(irq, request.scope, &snapshot);
-            return Err(err);
-        }
-
-        let handle = IrqHandle { irq, id };
+        })?;
         if let Err(err) = self.apply_affinity(irq, request.affinity) {
             self.drop_detached_action(handle);
             let _ = self.restore_scope_line_snapshot(irq, request.scope, &snapshot);
@@ -287,7 +278,7 @@ impl<O: IrqOps> Registry<O> {
         irq: IrqId,
         request: &IrqRequest,
         action: *mut Action,
-    ) -> Result<(), IrqError> {
+    ) -> Result<IrqHandle, IrqError> {
         let state = unsafe { &mut *self.state.get() };
         let descriptor = match state
             .descriptors
@@ -301,12 +292,17 @@ impl<O: IrqOps> Registry<O> {
             }
         };
         descriptor.compatible_with(request)?;
+        let id = state.next_id;
+        state.next_id = id.wrapping_add(1);
+        // SAFETY: The registry lock exclusively owns the list and the new action
+        // is not visible to dispatch until its identity and next pointer are set.
         unsafe {
+            (*action).id = id;
             (*action).next = descriptor.head;
         }
         descriptor.head = action;
         recompute_scope_line_desired(descriptor, request.scope);
-        Ok(())
+        Ok(IrqHandle { irq, id })
     }
 
     fn detach_action(&self, handle: IrqHandle) -> Result<(*mut Action, IrqScope), IrqError> {

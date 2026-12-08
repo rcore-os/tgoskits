@@ -32,7 +32,7 @@ unsafe impl Send for Action {}
 unsafe impl Sync for Action {}
 
 impl Action {
-    pub(crate) fn new(id: u64, request: &mut IrqRequest) -> Self {
+    pub(crate) fn new(request: &mut IrqRequest) -> Self {
         let handler = match request
             .handler
             .take()
@@ -44,7 +44,7 @@ impl Action {
             IrqHandler::Concurrent(handler) => ActionHandler::Concurrent(handler),
         };
         Self {
-            id,
+            id: 0, // Assigned under the registry lock when inserted.
             handler,
             scope: request.scope,
             execution: request.execution,

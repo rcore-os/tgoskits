@@ -7,6 +7,12 @@ extern crate alloc;
 #[macro_use]
 extern crate ax_plat_macros;
 
+#[cfg(target_has_atomic = "64")]
+use core::sync::atomic::{AtomicI64, AtomicU64};
+
+#[cfg(not(target_has_atomic = "64"))]
+use portable_atomic::{AtomicI64, AtomicU64};
+
 pub mod console;
 pub mod cpu;
 pub mod init;
