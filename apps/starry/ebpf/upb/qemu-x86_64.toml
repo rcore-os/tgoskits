@@ -19,4 +19,4 @@ timeout = 240
 [[shell_check_steps]]
 shell_prefix = "root@starry:"
 shell_cmd = "/usr/bin/upb"
-success_regex = ['(?m)^Waiting for Ctrl-C\.\.\.\s*$']
+success_regex = ['(?m)function called with arg: 42(?:\x1b\[[0-9;]*m)*[ \t\r]*$']
