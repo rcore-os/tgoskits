@@ -20,7 +20,7 @@ timeout = 60
 # The preceding step consumed the first part of the same prompt.
 shell_prefix = "~#"
 shell_cmd = '''
-sh -s -- 10.3.10.60 <<'GUEST_CASE'
+sh -s -- www.baidu.com <<'GUEST_CASE'
 #!/bin/sh
 # Run inside the selected guest. Exit status and result data both gate success.
 set -eu

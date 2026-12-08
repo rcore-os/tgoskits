@@ -12,7 +12,7 @@
 | [Linux LMBench 测试](#linux-lmbench-测试) | Ubuntu 客户机 | 运算、内存、进程上下文切换、Pipe、小文件操作和回环 TCP |
 | [Linux IOZone 文件系统读写测试](#linux-iozone-文件系统读写测试) | Ubuntu 客户机 | ext4 文件的顺序及随机读写吞吐 |
 | [Zephyr 功能测试](#zephyr-功能测试) | Zephyr 客户机 | 版本查询、线程列表和设备就绪状态 |
-| [StarryOS 功能测试](#starryos-功能测试) | StarryOS 客户机 | 系统及 CPU 信息、文件写入及读回、局域网 ping |
+| [StarryOS 功能测试](#starryos-功能测试) | StarryOS 客户机 | 系统及 CPU 信息、文件写入及读回、公网域名 ping |
 | [ArceOS 功能测试](arceos/README.md) | ArceOS 客户机 | 启动、Shell 命令列表、版本查询和退出 |
 
 板卡启动与客户机信息查询见 [瑞芯微 RK3588 芯片适配测试](linux/functional/README.md#21-瑞芯微-rk3588-芯片适配测试)，可复用 Ubuntu 功能测试的启动配置。
@@ -71,7 +71,7 @@ StarryOS 使用支持 virtio-blk、virtio-net 的 Error 日志镜像。Ubuntu �
 
 ### 客户机资源与前提
 
-StarryOS 手工和自动用例均需通过 VirtIO 网卡访问局域网目标 `10.3.10.60`。
+StarryOS 手工和自动用例均需通过 VirtIO 网卡解析 `www.baidu.com` 并收到该目标的 Ping 回复。
 
 Ubuntu 客户机需要 `ip`、`dhclient`、`ping`、`curl`、`apt`、`apt-get` 和 `timeout`。功能测试需要 DHCP、DNS、到 `www.baidu.com` 的公网连通性以及可达的 Jammy ARM64 软件源。
 
@@ -79,7 +79,7 @@ Linux 使用 1 vCPU 和 2 GiB 内存，StarryOS 使用 1 vCPU 和 1 GiB 内存�
 
 openEuler Embedded 使用 4 vCPU 和 1 GiB 内存，绑定 MPIDR `0x400`、`0x500`、`0x600`、`0x700`。客户机通过虚拟 PL011 进入 shell，从 VirtIO 块设备 `/dev/vda` 挂载 ext4 根文件系统。功能用例通过 VirtIO 网卡和板卡的 RTL8125 上联联网，需要 DHCP、DNS 和到 `www.baidu.com` 的公网连通性。
 
-IOZone 需要可写的 ext4。手工测试使用 1 GiB 文件，工具目录至少预留 1088 MiB。自动用例使用 512 MiB 文件，`/var/tmp` 至少预留 576 MiB。
+IOZone 需要可写的 ext4。手工和自动用例均使用 1 GiB 文件。手工用例的工具目录和自动用例的 `/var/tmp` 所在文件系统均需至少预留 1088 MiB。
 
 ## 启动
 
@@ -220,6 +220,8 @@ cat /tmp/latency-ssh.log
 
 ## Linux LMBench 测试
 
+需要输出系统调用、上下文切换和带宽等完整对照项时，使用 [LMBench 汇总对照测试](linux/lmbench/README.md)。
+
 用 `linux/lmbench` 启动，运行下列六类代表性负载并记录各自的测量结果。在 AxVisor Shell 执行 `vm list` 确认 Ubuntu 客户机正在运行，再执行 `vm console 1`。Ubuntu 的 systemd 在启动时挂载 `/proc` 和 `/sys` 并启用回环接口。进入客户机后切换到预置工具目录。
 
 ```sh
@@ -320,6 +322,8 @@ ls -lh test.xls
 
 退出码应为 `0`，串口应输出顺序及随机读写的结果和 `iozone test complete`。报告保存在当前目录的 `test.xls`，文件应非空。
 
+自动入口使用相同的文件大小和测量项目，运行时将 IOZone 输出转发至串口。测试日志和 `test.xls` 保存在 `CASE_PASSED` 所示的客户机结果目录。
+
 ## Zephyr 功能测试
 
 用 `zephyr/functional` 启动，在 AxVisor Shell 执行 `vm list` 和 `vm console 1`。在 `zephyr:~$` 下依次执行：
@@ -356,10 +360,10 @@ cat /root/starry-test.txt
 rm /root/starry-test.txt
 ```
 
-通过 StarryOS 的 VirtIO 网卡 ping 局域网目标。确认发出的 5 个请求均收到回复，与自动用例的判定一致。
+在 StarryOS 客户机中执行以下命令，验证公网域名解析和 Ping 连通性。收到回复后按 `Ctrl+C` 结束，记录收发统计。
 
 ```sh
-ping -n -c 5 -W 2 -w 15 10.3.10.60
+ping www.baidu.com
 ```
 
 ## ArceOS 功能测试
