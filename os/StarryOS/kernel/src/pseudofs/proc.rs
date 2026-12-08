@@ -8,7 +8,14 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use core::{any::Any, ffi::CStr, fmt::Write, mem::size_of, sync::atomic::Ordering};
+use core::{
+    any::Any,
+    ffi::CStr,
+    fmt::Write,
+    mem::size_of,
+    ops::Bound::{Excluded, Unbounded},
+    sync::atomic::Ordering,
+};
 
 use ax_lazyinit::LazyInit;
 use ax_memory_addr::{MemoryAddr, VirtAddr};
@@ -824,7 +831,8 @@ fn usb_endpoint_type_label(ty: u8) -> &'static str {
 
 // Keep these monotonic inode numbers separate from SimpleFs's low slab IDs.
 const FIRST_DYNAMIC_INODE: u64 = 1 << 62;
-const INODE_PRUNE_INTERVAL: u64 = 64;
+// Inspect more entries per miss than the single insertion can add.
+const INODE_PRUNE_BUDGET: usize = 4;
 
 /// Upper bound on the identities copied by one enumeration batch. Keeps the
 /// work of a single `getdents64` continuation bounded by the sink capacity
@@ -868,7 +876,7 @@ pub(super) struct ProcInodes {
     state: Mutex<ProcInodeState>,
 }
 
-#[derive(Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 struct ProcInodeKey {
     pid: PidIdentityId,
     kind: ProcInodeKind,
@@ -879,6 +887,37 @@ struct ProcInodeKey {
 struct ProcInodeState {
     next: u64,
     live: BTreeMap<ProcInodeKey, LiveProcInode>,
+    prune_after: Option<ProcInodeKey>,
+}
+
+impl ProcInodeState {
+    // Advance over inspected keys, including live ones. The exclusive bound
+    // remains valid even if that key was removed; reaching the tail restarts
+    // the next pass, which also picks up insertions behind the cursor.
+    fn prune_batch(&mut self) -> [Option<LiveProcInode>; INODE_PRUNE_BUDGET] {
+        let mut stale = [None; INODE_PRUNE_BUDGET];
+        let mut last = None;
+        let mut entries = self
+            .live
+            .range((self.prune_after.map_or(Unbounded, Excluded), Unbounded));
+        for slot in &mut stale {
+            let Some((&key, entry)) = entries.next() else {
+                last = None;
+                break;
+            };
+            last = Some(key);
+            if entry.pid.strong_count() == 0
+                || entry
+                    .slot
+                    .as_ref()
+                    .is_some_and(|slot| slot.strong_count() == 0)
+            {
+                *slot = Some(key);
+            }
+        }
+        self.prune_after = last;
+        stale.map(|key| key.and_then(|key| self.live.remove(&key)))
+    }
 }
 
 impl ProcInodes {
@@ -887,6 +926,7 @@ impl ProcInodes {
             state: Mutex::new(ProcInodeState {
                 next: FIRST_DYNAMIC_INODE,
                 live: BTreeMap::new(),
+                prune_after: None,
             }),
         }
     }
@@ -937,19 +977,10 @@ impl ProcInodes {
         }
         let inode = state.next;
         state.next = inode.checked_add(1).ok_or(VfsError::ValueOverflow)?;
-        // Only weak identities are kept. Amortize the sweep over new entries
-        // so large live directories do not scan the map on every lookup.
-        if inode.is_multiple_of(INODE_PRUNE_INTERVAL) {
-            state.live.retain(|_, entry| {
-                entry.pid.strong_count() != 0
-                    && entry
-                        .slot
-                        .as_ref()
-                        .is_none_or(|slot| slot.strong_count() != 0)
-            });
-        }
+        // Hits never scan the registry. Misses pay for one bounded batch.
+        let retired = state.prune_batch();
         let node = Arc::new(SimpleFsNode::new(fs.clone(), node_type, mode(bits)));
-        state.live.insert(
+        let replaced = state.live.insert(
             key,
             LiveProcInode {
                 pid: Arc::downgrade(pid),
@@ -958,6 +989,10 @@ impl ProcInodes {
                 node: node.clone(),
             },
         );
+        // A final node drop can take the filesystem's raw inode-slab lock.
+        // Release the registry before dropping either set of retired values.
+        drop(state);
+        drop((retired, replaced));
         Ok((inode, node))
     }
 }

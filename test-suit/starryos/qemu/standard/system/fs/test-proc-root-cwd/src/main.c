@@ -638,6 +638,7 @@ static int check_live_proc_inodes(void)
     int failed = check_live_inode("/proc", pid, 0, &inode);
     snprintf(parent, sizeof(parent), "/proc/%s/task", pid);
     failed |= check_live_inode(parent, tid, 0, &inode);
+    failed |= check_live_inode("/proc/self/ns", "mnt", 1, &inode);
 
     int source = open("/dev/null", O_RDONLY);
     MAGIC_CHECK(source >= 0);
