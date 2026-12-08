@@ -19,7 +19,7 @@ use super::{
 };
 use crate::{
     AccessWidth, DeviceManagerError, DeviceNodeId,
-    pci::root::{PciConfigReadOutcome, PciConfigWriteOutcome},
+    pci::root::{PciConfigReadOutcome, PciConfigWriteOutcome, PciConfigWriteTransaction},
 };
 
 impl PciRootBinding {
@@ -545,26 +545,29 @@ impl PciRootBinding {
             } => self.dispatch_legacy(&token, command.bus_master_enable(), |endpoint, context| {
                 endpoint.write_config_effect(*effect, context)
             }),
-            PciConfigWriteOutcome::CommandChanged { token, command } => {
-                let Some(token) = token else {
-                    return Ok(());
-                };
-                self.dispatch_legacy(&token, command.bus_master_enable(), |endpoint, context| {
-                    endpoint.command_changed(command, context)
-                })
+            PciConfigWriteOutcome::CommandChanged {
+                transaction,
+                token,
+                command,
+            } => {
+                let result = self.dispatch_legacy(
+                    &token,
+                    command.bus_master_enable(),
+                    |endpoint, context| endpoint.command_changed(command, context),
+                );
+                finish_config_write(transaction, result)
             }
             PciConfigWriteOutcome::BarRelocated {
+                transaction,
                 token,
                 bar,
                 gpa,
                 revision,
             } => {
-                let Some(token) = token else {
-                    return Ok(());
-                };
-                self.dispatch_legacy(&token, false, |endpoint, _context| {
+                let result = self.dispatch_legacy(&token, false, |endpoint, _context| {
                     endpoint.notify_bar_relocated(bar, gpa, revision)
-                })
+                });
+                finish_config_write(transaction, result)
             }
         }
     }
@@ -649,31 +652,45 @@ impl PciRootBinding {
                 context,
                 |endpoint, context| endpoint.write_config_effect(*effect, context),
             ),
-            PciConfigWriteOutcome::CommandChanged { token, command } => {
-                let Some(token) = token else {
-                    return Ok(());
-                };
-                self.dispatch_with_context(
+            PciConfigWriteOutcome::CommandChanged {
+                transaction,
+                token,
+                command,
+            } => {
+                let result = self.dispatch_with_context(
                     &token,
                     command.bus_master_enable(),
                     context,
                     |endpoint, context| endpoint.command_changed(command, context),
-                )
+                );
+                finish_config_write(transaction, result)
             }
             PciConfigWriteOutcome::BarRelocated {
+                transaction,
                 token,
                 bar,
                 gpa,
                 revision,
             } => {
-                let Some(token) = token else {
-                    return Ok(());
-                };
-                self.dispatch_with_context(&token, false, context, |endpoint, _context| {
-                    endpoint.notify_bar_relocated(bar, gpa, revision)
-                })
+                let result =
+                    self.dispatch_with_context(&token, false, context, |endpoint, _context| {
+                        endpoint.notify_bar_relocated(bar, gpa, revision)
+                    });
+                finish_config_write(transaction, result)
             }
         }
+    }
+}
+
+fn finish_config_write(
+    transaction: Option<PciConfigWriteTransaction<'_>>,
+    result: DeviceResult,
+) -> DeviceResult {
+    match result {
+        Ok(()) => transaction.map_or(Ok(()), |transaction| {
+            transaction.commit().map_err(pci_config_error)
+        }),
+        Err(error) => Err(error),
     }
 }
 

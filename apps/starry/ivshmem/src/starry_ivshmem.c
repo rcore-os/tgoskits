@@ -509,6 +509,12 @@ int ivshmem_close(struct ivshmem *connection) {
   return error;
 }
 
+#ifdef IVSHMEM_MIX_STARRY_PERMISSIONS
+int starry_ivshmem_test_fd(const struct ivshmem *connection) {
+  return connection != NULL ? connection->fd : -EINVAL;
+}
+#endif
+
 int ivshmem_send(struct ivshmem *connection, const void *data, size_t len,
              int32_t timeout_ms) {
   uint64_t deadline;

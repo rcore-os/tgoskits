@@ -57,12 +57,14 @@ impl PciCommandRevision {
     }
 }
 
-/// Monotonic revision of one root-owned accepted BAR relocation.
+/// Monotonic revision of one root-owned pending BAR relocation.
 ///
-/// The root bumps this revision while holding the config lock, before the
-/// endpoint callback runs outside that lock. An endpoint with direct mappings
-/// must ignore a callback whose revision is not newer than the last plan it
-/// accepted.
+/// The root allocates this revision while holding the config lock, before the
+/// endpoint callback runs outside that lock. Generic endpoints keep the
+/// historical immediate route publication; endpoints opting into delayed
+/// commit publish the new route only after this callback succeeds. An endpoint
+/// with direct mappings must ignore a callback whose revision is not newer
+/// than the last plan it accepted.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct PciBarRevision(u64);
 
@@ -452,6 +454,17 @@ impl BarAssignment {
 /// The route grant is not a substitute for endpoint DMA registration: guest
 /// memory still requires the endpoint's matching [`DmaGrant`].
 pub trait PciFunction: Device {
+    /// Returns whether root-owned config changes must wait for callback success.
+    ///
+    /// Direct-mapped endpoints can fail while updating their mappings after a
+    /// Command or BAR transition. Opting in keeps the root's committed config
+    /// and decode state unchanged until the endpoint callback succeeds. The
+    /// default preserves the immediate publication behavior used by generic
+    /// PCI endpoints and permits overlapping command callbacks.
+    fn requires_delayed_config_commit(&self) -> bool {
+        false
+    }
+
     /// Returns whether endpoint-owned interrupt state is pending.
     fn intx_pending(&self) -> bool {
         false

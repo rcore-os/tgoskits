@@ -20,9 +20,9 @@ use axdevice_base::DeviceId;
 use super::config_layout::CONFIG_SPACE_SIZE;
 use super::{
     EndpointRouteToken, FOUR_GIB, PciBarDecodePolicy, PciBarIndex, PciBarRevision, PciBdf,
-    PciCommandState, PciConfigReadEffect, PciConfigWriteEffect, PciError, PciResult,
-    ResolvedPciTopology,
-    config::{BarWriteAction, FunctionState},
+    PciCommandRevision, PciCommandState, PciConfigReadEffect, PciConfigWriteEffect, PciError,
+    PciResult, ResolvedPciTopology,
+    config::{BarRelocation, BarWriteAction, CommandWrite, FunctionState},
     config_layout::{
         CONFIG_COMMAND_OFFSET, CONFIG_COMMAND_SIZE, CONFIG_STATUS_OFFSET, STATUS_INTERRUPT_PENDING,
     },
@@ -44,7 +44,7 @@ pub(crate) enum PciConfigReadOutcome {
     },
 }
 
-pub(crate) enum PciConfigWriteOutcome {
+pub(crate) enum PciConfigWriteOutcome<'a> {
     Complete,
     Effect {
         token: EndpointRouteToken,
@@ -52,18 +52,96 @@ pub(crate) enum PciConfigWriteOutcome {
         effect: Box<PciConfigWriteEffect>,
     },
     CommandChanged {
-        token: Option<EndpointRouteToken>,
+        transaction: Option<PciConfigWriteTransaction<'a>>,
+        token: EndpointRouteToken,
         command: PciCommandState,
     },
-    /// A guest BAR relocation was accepted; the bound endpoint re-derives
-    /// any direct mappings outside the root state lock.
+    /// A bound endpoint observes a guest BAR relocation outside the root lock.
+    /// Delayed-commit endpoints carry a transaction; generic endpoints keep
+    /// the historical already-published decode route.
     BarRelocated {
-        token: Option<EndpointRouteToken>,
+        transaction: Option<PciConfigWriteTransaction<'a>>,
+        token: EndpointRouteToken,
         bar: PciBarIndex,
         gpa: u64,
-        /// Root-linearized order of accepted BAR relocations.
+        /// Root-linearized order of BAR relocations.
         revision: PciBarRevision,
     },
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ConfigTransitionId {
+    Command(PciCommandRevision),
+    Bar(PciBarRevision),
+}
+
+struct PendingConfigTransition {
+    id: ConfigTransitionId,
+    bar_reservation: Option<Range<u64>>,
+}
+
+enum ConfigWriteCommit {
+    Command(CommandWrite),
+    Bar(BarRelocation),
+}
+
+/// Publishes one root config transition only after endpoint approval.
+///
+/// The guard reserves the affected function, and BAR window when applicable,
+/// while the endpoint callback runs outside the root state lock. Guest reads
+/// continue to observe the previous committed state. Dropping the guard
+/// without an explicit commit cancels the reservation without changing config
+/// or decode state.
+pub(crate) struct PciConfigWriteTransaction<'a> {
+    root: &'a PciRootState,
+    bdf: PciBdf,
+    id: ConfigTransitionId,
+    commit: Option<ConfigWriteCommit>,
+    resolved: bool,
+}
+
+impl<'a> PciConfigWriteTransaction<'a> {
+    fn new(
+        root: &'a PciRootState,
+        bdf: PciBdf,
+        id: ConfigTransitionId,
+        commit: ConfigWriteCommit,
+    ) -> Self {
+        Self {
+            root,
+            bdf,
+            id,
+            commit: Some(commit),
+            resolved: false,
+        }
+    }
+
+    pub(crate) fn commit(mut self) -> PciResult {
+        let commit = self
+            .commit
+            .take()
+            .ok_or_else(|| PciError::ConfigTransitionExpired {
+                function: self.bdf.to_string(),
+            })?;
+        let result = self
+            .root
+            .commit_config_transition(self.bdf, self.id, commit);
+        self.resolved = result.is_ok();
+        result
+    }
+
+    fn cancel(&self) {
+        self.root.cancel_config_transition(self.bdf, self.id);
+    }
+}
+
+impl Drop for PciConfigWriteTransaction<'_> {
+    fn drop(&mut self) {
+        if self.resolved {
+            return;
+        }
+        self.cancel();
+    }
 }
 
 /// Shared root state for one frozen PCI topology.
@@ -142,6 +220,7 @@ impl PciRootState {
                 functions,
                 bindings: BTreeMap::new(),
                 pending_bindings: BTreeSet::new(),
+                pending_config_transitions: BTreeMap::new(),
             }),
             topology,
         }
@@ -199,13 +278,15 @@ impl PciRootState {
         value: u64,
     ) -> PciResult {
         match self.prepare_write_config(bdf, offset, width, value)? {
-            PciConfigWriteOutcome::Complete
-            | PciConfigWriteOutcome::CommandChanged { .. }
-            // The guest-facing frontends always write config through the
-            // routed `*_with_context` binding APIs, which deliver the
-            // relocation notification; this direct root API has no router
-            // access, so the accepted relocation stands without one.
-            | PciConfigWriteOutcome::BarRelocated { .. } => Ok(()),
+            PciConfigWriteOutcome::Complete => Ok(()),
+            PciConfigWriteOutcome::CommandChanged { transaction, .. }
+            | PciConfigWriteOutcome::BarRelocated { transaction, .. } => {
+                // The guest-facing frontends always write config through the
+                // routed binding APIs, which deliver endpoint notifications.
+                // This direct root API has no router access, so the accepted
+                // transition stands without one.
+                transaction.map_or(Ok(()), |transaction| transaction.commit())
+            }
             PciConfigWriteOutcome::Effect { .. } => Err(PciError::ConfigEffectUnavailable {
                 detail: "an endpoint binding is required for this config write",
             }),
@@ -314,7 +395,7 @@ impl PciRootState {
         offset: ConfigOffset,
         width: AccessWidth,
         value: u64,
-    ) -> PciResult<PciConfigWriteOutcome> {
+    ) -> PciResult<PciConfigWriteOutcome<'_>> {
         let (offset, size) = offset.validate_access(width)?;
         let (token, command, capability, effect, snapshot, effect_value) = {
             let mut state = self.state.lock_irqsave();
@@ -323,10 +404,8 @@ impl PciRootState {
             };
             let access_end = offset + size;
             let command_end = CONFIG_COMMAND_OFFSET + CONFIG_COMMAND_SIZE;
-            if state.pending_bindings.contains(&bdf)
-                && offset < command_end
-                && access_end > CONFIG_COMMAND_OFFSET
-            {
+            let command_access = offset < command_end && access_end > CONFIG_COMMAND_OFFSET;
+            if state.pending_bindings.contains(&bdf) && command_access {
                 let function = self
                     .topology
                     .functions()
@@ -361,14 +440,38 @@ impl PciRootState {
                 let bar_action =
                     state.functions[function_index].prepare_bar_write(offset, size, value);
                 if let Some(action) = bar_action {
+                    if state.pending_bindings.contains(&bdf) {
+                        return Err(PciError::BindingInProgress {
+                            function: bdf.to_string(),
+                        });
+                    }
+                    let bound_token = state
+                        .bindings
+                        .get(&bdf)
+                        .and_then(EndpointRouteToken::snapshot_if_admitted);
+                    let delayed_commit = bound_token
+                        .as_ref()
+                        .is_some_and(EndpointRouteToken::requires_delayed_config_commit);
+                    if delayed_commit && state.pending_config_transitions.contains_key(&bdf) {
+                        return Err(PciError::ConfigTransitionInProgress {
+                            function: bdf.to_string(),
+                        });
+                    }
                     match action {
                         BarWriteAction::Probe { bar } => {
                             state.functions[function_index].apply_probe(bar)
                         }
                         BarWriteAction::Relocate { bar, candidate } => {
-                            let target = &state.functions[function_index].bars()[bar];
-                            let accepted = match target.decode_policy() {
-                                PciBarDecodePolicy::Fixed => candidate == target.planned_address(),
+                            let (decode_policy, planned_address, size) = {
+                                let target = &state.functions[function_index].bars()[bar];
+                                (
+                                    target.decode_policy(),
+                                    target.planned_address(),
+                                    target.size(),
+                                )
+                            };
+                            let accepted = match decode_policy {
+                                PciBarDecodePolicy::Fixed => candidate == planned_address,
                                 PciBarDecodePolicy::RelocatableWithinHostAperture => state
                                     .bar_address_available(
                                         self.topology.memory_aperture(),
@@ -378,61 +481,109 @@ impl PciRootState {
                                     ),
                             };
                             if accepted {
-                                let revision =
-                                    state.functions[function_index].next_bar_revision()?;
-                                state.functions[function_index]
-                                    .finish_relocation(bar, Some(candidate));
-                                let token = state
-                                    .bindings
-                                    .get(&bdf)
-                                    .and_then(EndpointRouteToken::snapshot_if_admitted);
                                 let bar = PciBarIndex::new(bar as u8).map_err(|_| {
                                     PciError::InvalidAddress {
                                         component: "BAR index",
                                         value: bar as u64,
                                     }
                                 })?;
-                                return Ok(PciConfigWriteOutcome::BarRelocated {
-                                    token,
-                                    bar,
-                                    gpa: candidate,
-                                    revision,
-                                });
+                                if delayed_commit && let Some(token) = bound_token.clone() {
+                                    let transaction = state.functions[function_index]
+                                        .prepare_bar_relocation(bar.value() as usize, candidate)?;
+                                    let revision = transaction.revision;
+                                    let end = candidate.checked_add(size).ok_or(
+                                        PciError::InvalidBar {
+                                            bar,
+                                            detail: "relocated BAR range overflows u64".into(),
+                                        },
+                                    )?;
+                                    begin_config_transition(
+                                        &mut state,
+                                        bdf,
+                                        ConfigTransitionId::Bar(revision),
+                                        Some(candidate..end),
+                                    )?;
+                                    return Ok(PciConfigWriteOutcome::BarRelocated {
+                                        transaction: Some(PciConfigWriteTransaction::new(
+                                            self,
+                                            bdf,
+                                            ConfigTransitionId::Bar(revision),
+                                            ConfigWriteCommit::Bar(transaction),
+                                        )),
+                                        token,
+                                        bar,
+                                        gpa: candidate,
+                                        revision,
+                                    });
+                                }
+                                let revision = state.functions[function_index]
+                                    .apply_bar_relocation(bar.value() as usize, candidate)?;
+                                if let Some(token) = bound_token {
+                                    return Ok(PciConfigWriteOutcome::BarRelocated {
+                                        transaction: None,
+                                        token,
+                                        bar,
+                                        gpa: candidate,
+                                        revision,
+                                    });
+                                }
+                                return Ok(PciConfigWriteOutcome::Complete);
                             }
                             state.functions[function_index].finish_relocation(bar, None);
                         }
                     }
                     return Ok(PciConfigWriteOutcome::Complete);
                 }
-                let previous = state.functions[function_index].command_state();
-                let command_changes =
-                    state.functions[function_index].command_write_changes(offset, size, value);
-                if command_changes {
-                    // Check the revision before mutating the config image so
-                    // exhaustion cannot leave a guest-visible partial write.
-                    state.functions[function_index]
-                        .command_state()
-                        .revision()
-                        .next()?;
+                let bound_token = state
+                    .bindings
+                    .get(&bdf)
+                    .and_then(EndpointRouteToken::snapshot_if_admitted);
+                let delayed_commit = bound_token
+                    .as_ref()
+                    .is_some_and(EndpointRouteToken::requires_delayed_config_commit);
+                if delayed_commit
+                    && command_access
+                    && state.pending_config_transitions.contains_key(&bdf)
+                {
+                    return Err(PciError::ConfigTransitionInProgress {
+                        function: bdf.to_string(),
+                    });
                 }
-                state.functions[function_index].write_non_bar(offset, size, value);
-                if command_changes {
-                    state.functions[function_index].bump_command_revision()?;
+                if delayed_commit {
+                    if let Some(transaction) = state.functions[function_index]
+                        .prepare_command_write(offset, size, value)?
+                    {
+                        let command = transaction.command;
+                        let revision = transaction.revision;
+                        if let Some(token) = bound_token.clone() {
+                            begin_config_transition(
+                                &mut state,
+                                bdf,
+                                ConfigTransitionId::Command(revision),
+                                None,
+                            )?;
+                            return Ok(PciConfigWriteOutcome::CommandChanged {
+                                transaction: Some(PciConfigWriteTransaction::new(
+                                    self,
+                                    bdf,
+                                    ConfigTransitionId::Command(revision),
+                                    ConfigWriteCommit::Command(transaction),
+                                )),
+                                token,
+                                command,
+                            });
+                        }
+                        state.functions[function_index].commit_command_write(transaction);
+                    }
+                    return Ok(PciConfigWriteOutcome::Complete);
                 }
-                let command = state.functions[function_index].command_state();
-                // Every endpoint-visible command transition is dispatched: a
-                // direct-mapped BAR must be installed when the guest enables
-                // memory-space decoding and revoked when it disables it again,
-                // and DMA/INTx endpoints watch the other two bits.
-                let command_changed = previous.bus_master_enable() != command.bus_master_enable()
-                    || previous.interrupt_disable() != command.interrupt_disable()
-                    || previous.memory_space_enable() != command.memory_space_enable();
-                if command_changed {
+                if let Some(command) =
+                    state.functions[function_index].write_command(offset, size, value)?
+                    && let Some(token) = bound_token
+                {
                     return Ok(PciConfigWriteOutcome::CommandChanged {
-                        token: state
-                            .bindings
-                            .get(&bdf)
-                            .and_then(EndpointRouteToken::snapshot_if_admitted),
+                        transaction: None,
+                        token,
                         command,
                     });
                 }
@@ -454,6 +605,51 @@ impl PciRootState {
                 effect_value,
             )),
         })
+    }
+
+    fn commit_config_transition(
+        &self,
+        bdf: PciBdf,
+        id: ConfigTransitionId,
+        commit: ConfigWriteCommit,
+    ) -> PciResult {
+        let mut state = self.state.lock_irqsave();
+        let active = state
+            .pending_config_transitions
+            .get(&bdf)
+            .is_some_and(|pending| pending.id == id);
+        if !active {
+            return Err(PciError::ConfigTransitionExpired {
+                function: bdf.to_string(),
+            });
+        }
+        state.pending_config_transitions.remove(&bdf);
+        let function_index =
+            state
+                .function_index(bdf)
+                .ok_or_else(|| PciError::UnknownFunction {
+                    function: bdf.to_string(),
+                })?;
+        match commit {
+            ConfigWriteCommit::Command(transaction) => {
+                state.functions[function_index].commit_command_write(transaction)
+            }
+            ConfigWriteCommit::Bar(transaction) => {
+                state.functions[function_index].commit_bar_relocation(transaction)
+            }
+        }
+        Ok(())
+    }
+
+    fn cancel_config_transition(&self, bdf: PciBdf, id: ConfigTransitionId) {
+        let mut state = self.state.lock_irqsave();
+        if state
+            .pending_config_transitions
+            .get(&bdf)
+            .is_some_and(|pending| pending.id == id)
+        {
+            state.pending_config_transitions.remove(&bdf);
+        }
     }
 
     /// Resolves one complete memory access against the current enabled BARs.
@@ -508,6 +704,11 @@ impl PciRootState {
                 function: function_name,
             });
         }
+        if state.pending_config_transitions.contains_key(&bdf) {
+            return Err(PciError::ConfigTransitionInProgress {
+                function: function_name,
+            });
+        }
         if state.pending_bindings.contains(&bdf) {
             return Err(PciError::BindingInProgress {
                 function: function_name,
@@ -548,14 +749,28 @@ impl PciRootState {
     pub(crate) fn unbind_route_for_binding(&self, route: &EndpointRouteToken) {
         let device = route.device_id();
         let binding_generation = route.binding_generation();
-        self.state.lock_irqsave().bindings.retain(|_, token| {
+        let mut state = self.state.lock_irqsave();
+        let affected = state
+            .bindings
+            .iter()
+            .filter(|(_, token)| {
+                token.device_id() == device && token.binding_generation() == binding_generation
+            })
+            .map(|(bdf, _)| *bdf)
+            .collect::<Vec<_>>();
+        state.bindings.retain(|_, token| {
             token.device_id() != device || token.binding_generation() != binding_generation
         });
+        for bdf in affected {
+            state.pending_config_transitions.remove(&bdf);
+        }
     }
 
     /// Revokes every root route before router teardown starts.
     pub(crate) fn unbind_all_routes(&self) {
-        self.state.lock_irqsave().bindings.clear();
+        let mut state = self.state.lock_irqsave();
+        state.bindings.clear();
+        state.pending_config_transitions.clear();
     }
 
     pub(crate) fn endpoint_bus_master_enabled(&self, device: DeviceId) -> bool {
@@ -580,6 +795,7 @@ impl PciRootState {
             function.command_state().revision().next()?;
         }
         state.pending_bindings.clear();
+        state.pending_config_transitions.clear();
         for function in &mut state.functions {
             function.reset()?
         }
@@ -596,6 +812,7 @@ impl PciRootState {
             function.command_state().revision().next()?;
         }
         state.pending_bindings.clear();
+        state.pending_config_transitions.clear();
         for function in &mut state.functions {
             function.reset()?
         }
@@ -642,6 +859,27 @@ fn resolve_route(
     None
 }
 
+fn begin_config_transition(
+    state: &mut RootState,
+    bdf: PciBdf,
+    id: ConfigTransitionId,
+    bar_reservation: Option<Range<u64>>,
+) -> PciResult {
+    if state.pending_config_transitions.contains_key(&bdf) {
+        return Err(PciError::ConfigTransitionInProgress {
+            function: bdf.to_string(),
+        });
+    }
+    state.pending_config_transitions.insert(
+        bdf,
+        PendingConfigTransition {
+            id,
+            bar_reservation,
+        },
+    );
+    Ok(())
+}
+
 fn interrupt_status_mask(offset: usize, size: usize) -> Option<u64> {
     let status_offset = CONFIG_STATUS_OFFSET;
     if !(offset..offset + size).contains(&status_offset) {
@@ -663,6 +901,7 @@ struct RootState {
     functions: alloc::vec::Vec<FunctionState>,
     bindings: BTreeMap<PciBdf, EndpointRouteToken>,
     pending_bindings: BTreeSet<PciBdf>,
+    pending_config_transitions: BTreeMap<PciBdf, PendingConfigTransition>,
 }
 
 impl RootState {
@@ -690,24 +929,30 @@ impl RootState {
         {
             return false;
         }
-        !self
-            .functions
-            .iter()
-            .enumerate()
-            .any(|(function_index, function)| {
-                function
-                    .bars()
-                    .iter()
-                    .enumerate()
-                    .any(|(bar_index, existing)| {
-                        if function_index == owner && bar_index == owner_bar {
-                            return false;
-                        }
-                        existing
-                            .range()
-                            .is_some_and(|range| address < range.end && range.start < end)
-                    })
-            })
+        let conflicts_with_bar =
+            self.functions
+                .iter()
+                .enumerate()
+                .any(|(function_index, function)| {
+                    function
+                        .bars()
+                        .iter()
+                        .enumerate()
+                        .any(|(bar_index, existing)| {
+                            if function_index == owner && bar_index == owner_bar {
+                                return false;
+                            }
+                            existing
+                                .range()
+                                .is_some_and(|range| address < range.end && range.start < end)
+                        })
+                });
+        let conflicts_with_pending = self
+            .pending_config_transitions
+            .values()
+            .filter_map(|pending| pending.bar_reservation.as_ref())
+            .any(|range| address < range.end && range.start < end);
+        !conflicts_with_bar && !conflicts_with_pending
     }
 }
 

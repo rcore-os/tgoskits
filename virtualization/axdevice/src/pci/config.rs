@@ -113,6 +113,18 @@ pub(crate) enum BarWriteAction {
     Relocate { bar: usize, candidate: u64 },
 }
 
+pub(crate) struct CommandWrite {
+    pub(crate) command: PciCommandState,
+    pub(crate) revision: PciCommandRevision,
+    bytes: [u8; CONFIG_COMMAND_SIZE],
+}
+
+pub(crate) struct BarRelocation {
+    pub(crate) bar: usize,
+    pub(crate) revision: PciBarRevision,
+    address: u64,
+}
+
 impl FunctionState {
     pub(crate) fn new(
         bdf: PciBdf,
@@ -153,37 +165,13 @@ impl FunctionState {
     }
 
     pub(crate) fn command_write_changes(&self, offset: usize, size: usize, value: u64) -> bool {
-        let command_end = CONFIG_COMMAND_OFFSET + CONFIG_COMMAND_SIZE;
-        let write_end = offset + size;
-        let mut candidate = [
-            self.config[CONFIG_COMMAND_OFFSET],
-            self.config[CONFIG_COMMAND_OFFSET + 1],
-        ];
-        let value_bytes = value.to_le_bytes();
-        for (config_offset, &mask) in self
-            .power_on
-            .write_mask
-            .iter()
-            .enumerate()
-            .take(write_end.min(command_end))
-            .skip(offset.max(CONFIG_COMMAND_OFFSET))
-        {
-            let value_lane = config_offset - offset;
-            let command_lane = config_offset - CONFIG_COMMAND_OFFSET;
-            candidate[command_lane] =
-                (candidate[command_lane] & !mask) | (value_bytes[value_lane] & mask);
-        }
+        let candidate = self.merged_command_bytes(offset, size, value);
         candidate[0] & COMMAND_MEMORY_SPACE_ENABLE
             != self.config[CONFIG_COMMAND_OFFSET] & COMMAND_MEMORY_SPACE_ENABLE
             || candidate[0] & COMMAND_BUS_MASTER_ENABLE
                 != self.config[CONFIG_COMMAND_OFFSET] & COMMAND_BUS_MASTER_ENABLE
             || candidate[1] & COMMAND_INTERRUPT_DISABLE
                 != self.config[CONFIG_COMMAND_OFFSET + 1] & COMMAND_INTERRUPT_DISABLE
-    }
-
-    pub(crate) fn bump_command_revision(&mut self) -> PciResult {
-        self.command_revision = self.command_revision.next()?;
-        Ok(())
     }
 
     pub(crate) fn next_bar_revision(&mut self) -> PciResult<PciBarRevision> {
@@ -279,12 +267,116 @@ impl FunctionState {
         self.bars[bar].finish_relocation(accepted);
     }
 
+    pub(crate) fn prepare_bar_relocation(
+        &mut self,
+        bar: usize,
+        address: u64,
+    ) -> PciResult<BarRelocation> {
+        let revision = self.next_bar_revision()?;
+        Ok(BarRelocation {
+            bar,
+            address,
+            revision,
+        })
+    }
+
+    pub(crate) fn commit_bar_relocation(&mut self, transaction: BarRelocation) {
+        self.finish_relocation(transaction.bar, Some(transaction.address));
+    }
+
+    pub(crate) fn apply_bar_relocation(
+        &mut self,
+        bar: usize,
+        address: u64,
+    ) -> PciResult<PciBarRevision> {
+        let transaction = self.prepare_bar_relocation(bar, address)?;
+        let revision = transaction.revision;
+        self.commit_bar_relocation(transaction);
+        Ok(revision)
+    }
+
+    pub(crate) fn prepare_command_write(
+        &mut self,
+        offset: usize,
+        size: usize,
+        value: u64,
+    ) -> PciResult<Option<CommandWrite>> {
+        if !self.command_write_changes(offset, size, value) {
+            self.write_non_bar(offset, size, value);
+            return Ok(None);
+        }
+
+        let revision = self.command_revision.next()?;
+        let bytes = self.merged_command_bytes(offset, size, value);
+        self.command_revision = revision;
+        Ok(Some(CommandWrite {
+            command: PciCommandState::new(
+                bytes[0] & COMMAND_MEMORY_SPACE_ENABLE != 0,
+                bytes[0] & COMMAND_BUS_MASTER_ENABLE != 0,
+                bytes[1] & COMMAND_INTERRUPT_DISABLE != 0,
+                revision,
+            ),
+            revision,
+            bytes,
+        }))
+    }
+
+    pub(crate) fn commit_command_write(&mut self, transaction: CommandWrite) {
+        self.config[CONFIG_COMMAND_OFFSET..CONFIG_COMMAND_OFFSET + CONFIG_COMMAND_SIZE]
+            .copy_from_slice(&transaction.bytes);
+    }
+
+    pub(crate) fn write_command(
+        &mut self,
+        offset: usize,
+        size: usize,
+        value: u64,
+    ) -> PciResult<Option<PciCommandState>> {
+        let Some(transaction) = self.prepare_command_write(offset, size, value)? else {
+            return Ok(None);
+        };
+        let command = transaction.command;
+        self.commit_command_write(transaction);
+        Ok(Some(command))
+    }
+
     pub(crate) fn reset(&mut self) -> PciResult {
+        let command_revision = self.command_revision.next()?;
         self.config = self.power_on.bytes;
         for bar in &mut self.bars {
             bar.reset();
         }
-        self.bump_command_revision()
+        self.command_revision = command_revision;
+        Ok(())
+    }
+
+    fn merged_command_bytes(
+        &self,
+        offset: usize,
+        size: usize,
+        value: u64,
+    ) -> [u8; CONFIG_COMMAND_SIZE] {
+        let command_end = CONFIG_COMMAND_OFFSET + CONFIG_COMMAND_SIZE;
+        let write_end = offset + size;
+        let mut candidate = [
+            self.config[CONFIG_COMMAND_OFFSET],
+            self.config[CONFIG_COMMAND_OFFSET + 1],
+        ];
+        let value_bytes = value.to_le_bytes();
+        for (config_offset, &mask) in self
+            .power_on
+            .write_mask
+            .iter()
+            .enumerate()
+            .take(write_end.min(command_end))
+            .skip(offset.max(CONFIG_COMMAND_OFFSET))
+        {
+            let value_lane = config_offset - offset;
+            let command_lane = config_offset - CONFIG_COMMAND_OFFSET;
+            candidate[command_lane] =
+                (candidate[command_lane] & !mask) | (value_bytes[value_lane] & mask);
+        }
+        candidate
     }
 
     fn bar_dword(&self, offset: usize) -> Option<usize> {

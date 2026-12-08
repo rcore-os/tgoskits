@@ -102,11 +102,13 @@ StarryOS 内核和 initramfs 来自 `qemu-aarch64` 的 `ivshmem-mix/` 子树。�
 tgosimages 重新生成 bundle；TGOSKits 当前运行仍使用已发布资产。
 
 现有 `ivshmem-mix` CI 检查四个 peer 的 DATA 和 ACK。启用 StarryOS 权限回归时，
-在 tgosimages 中以 `-DIVSHMEM_MIX_STARRY_PERMISSIONS=1` 编译 Starry 客户机的
-`client/pairwise.c`。该用例通过真实的 `SYS_mmap` 和 `SYS_mprotect` 验证权限，
-成功时输出 `IVSHMEM_STARRY_PERMISSIONS_PASS peer=2`。发布并固定一个对应验证目标
-TGOSKits 源码 SHA 的 `qemu-aarch64` bundle 后，CI 可以在 VM 3 同时要求该标记与
-相邻的 `peer=2 peers=4 rx=3 ack=3` PASS 行。
+在 tgosimages 中以 `-DIVSHMEM_MIX_STARRY_PERMISSIONS=1` 同时编译 Starry 客户机的
+`client/pairwise.c` 和 `apps/starry/ivshmem/src/starry_ivshmem.c`。该用例从已打开的
+peer lane 借用 fd，通过真实的 `SYS_mmap` 和 `SYS_mprotect` 验证权限，不重新打开
+peer 或关闭 lane；成功时在普通 pairwise PASS 前输出
+`IVSHMEM_STARRY_PERMISSIONS_PASS peer=2`。发布并固定一个对应验证目标 TGOSKits
+源码 SHA 的 `qemu-aarch64` bundle 后，CI 可以在 VM 3 同时要求该标记与相邻的
+`peer=2 peers=4 rx=3 ack=3` PASS 行。
 
 ### 2.3 Zephyr 构建与设备树
 

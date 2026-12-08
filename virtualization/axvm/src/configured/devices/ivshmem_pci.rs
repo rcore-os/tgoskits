@@ -1007,6 +1007,10 @@ impl Device for IvshmemPciFunction {
 }
 
 impl PciFunction for IvshmemPciFunction {
+    fn requires_delayed_config_commit(&self) -> bool {
+        true
+    }
+
     fn supported_config_effects(&self) -> &[PciConfigEffectId] {
         &SUPPORTED_CONFIG_EFFECTS
     }

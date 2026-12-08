@@ -36,4 +36,12 @@ int starry_ivshmem_payload_get(struct ivshmem *connection,
 uint64_t starry_now_us(void);
 const char *starry_error_name(int error);
 
+#ifdef IVSHMEM_MIX_STARRY_PERMISSIONS
+/*
+ * Test-only access to the descriptor owned by connection. The returned
+ * descriptor must not be closed and becomes invalid when connection closes.
+ */
+int starry_ivshmem_test_fd(const struct ivshmem *connection);
+#endif
+
 #endif /* STARRY_IVSHMEM_H */

@@ -91,6 +91,18 @@ pub enum PciError {
         /// Function whose binding is being initialized.
         function: String,
     },
+    /// A fallible root-owned config transition is awaiting endpoint approval.
+    #[error("PCI function {function} already has a configuration transition in progress")]
+    ConfigTransitionInProgress {
+        /// Function whose conflicting config access was rejected.
+        function: String,
+    },
+    /// A config transition was invalidated by lifecycle reset or unbind.
+    #[error("PCI function {function} configuration transition was invalidated")]
+    ConfigTransitionExpired {
+        /// Function whose transition could no longer be committed.
+        function: String,
+    },
     /// A binding reservation no longer owns a pending root publication.
     #[error("PCI function {function} binding reservation is no longer active")]
     BindingReservationExpired {

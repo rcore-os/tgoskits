@@ -19,7 +19,7 @@
 
 ### 1.2 公共 API
 
-客户端只使用 `ivshmem.h` 暴露的五个操作：
+普通构建只使用 `ivshmem.h` 暴露的五个操作：
 
 - `ivshmem_list_peers`
 - `ivshmem_open_peer`
@@ -28,6 +28,10 @@
 - `ivshmem_close`
 
 成功完成交换后，三个已打开的连接保持存活，客户端随后休眠。
+
+可选 StarryOS 权限回归会从匹配的已打开 lane 借用 fd，并直接调用原生
+`SYS_mmap` 和 `SYS_mprotect`。借用的 fd 仍由 lane 持有；权限检查只映射并释放
+临时视图，不重新打开 peer，也不关闭任何 lane。
 
 ## 2. 传输协议
 
@@ -73,3 +77,9 @@ IVSHMEM_PAIRWISE_READY peer=N
 ### 3.2 构建约束
 
 mixed bundle 的生产方使用本目录源码构建 Zephyr、StarryOS 和 Linux 客户端。Zephyr 构建必须使用 `qemu_cortex_a53_axvisor.overlay` 和对应配置，以匹配 AxVisor 提供给 guest 的 PCIe ECAM 与内存窗口；直接从本目录执行 `west build` 不包含这些设置，不能用于该用例。
+
+StarryOS 权限回归需要在同一次构建中为 `pairwise.c` 和
+`apps/starry/ivshmem/src/starry_ivshmem.c` 同时定义
+`IVSHMEM_MIX_STARRY_PERMISSIONS=1`。只定义在 `pairwise.c` 上会缺少仅供测试的
+fd 借用入口。发布 managed bundle 前按 mixed README 的步骤构建；TGOSKits
+当前使用的已发布 bundle 不要求该标记。

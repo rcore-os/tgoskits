@@ -529,6 +529,27 @@ struct BarWatchFunction {
     assignments: RawSpinLock<Vec<BarAssignment>>,
     relocations: RawSpinLock<Vec<(PciBarIndex, u64)>>,
     fail_assignment: bool,
+    fail_callbacks: AtomicBool,
+    gate_callbacks: AtomicBool,
+    callback_gate: Option<CallbackGate>,
+    delayed_config_commit: bool,
+}
+
+struct CallbackGate {
+    entered: Arc<Barrier>,
+    release: Arc<Barrier>,
+}
+
+impl BarWatchFunction {
+    fn wait_at_callback_gate(&self) {
+        if !self.gate_callbacks.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(gate) = &self.callback_gate {
+            gate.entered.wait();
+            gate.release.wait();
+        }
+    }
 }
 
 impl Device for BarWatchFunction {
@@ -555,6 +576,10 @@ impl Device for BarWatchFunction {
 }
 
 impl PciFunction for BarWatchFunction {
+    fn requires_delayed_config_commit(&self) -> bool {
+        self.delayed_config_commit
+    }
+
     fn read_bar(
         &self,
         _access: PciBarAccess,
@@ -569,6 +594,21 @@ impl PciFunction for BarWatchFunction {
         _value: u64,
         _context: &mut dyn PciEndpointContext,
     ) -> DeviceResult {
+        Ok(())
+    }
+
+    fn command_changed(
+        &self,
+        _command: PciCommandState,
+        _context: &mut dyn PciEndpointContext,
+    ) -> DeviceResult {
+        self.wait_at_callback_gate();
+        if self.fail_callbacks.load(Ordering::Acquire) {
+            return Err(DeviceError::InvalidState {
+                operation: "apply PCI command transition",
+                detail: "injected test failure".into(),
+            });
+        }
         Ok(())
     }
 
@@ -589,6 +629,13 @@ impl PciFunction for BarWatchFunction {
         new_gpa: u64,
         _revision: PciBarRevision,
     ) -> DeviceResult {
+        self.wait_at_callback_gate();
+        if self.fail_callbacks.load(Ordering::Acquire) {
+            return Err(DeviceError::InvalidState {
+                operation: "apply PCI BAR relocation",
+                detail: "injected test failure".into(),
+            });
+        }
         self.relocations.lock_irqsave().push((bar, new_gpa));
         Ok(())
     }
@@ -639,6 +686,55 @@ fn bar_watch_binding(
     (binding, root, bdf, bar_gpa)
 }
 
+fn two_bar_watch_bindings() -> (
+    Arc<PciRootBinding>,
+    Arc<PciRootState>,
+    PciBdf,
+    PciBdf,
+    u64,
+    u64,
+) {
+    let alpha = DeviceNodeId::new("bar-watch-alpha").unwrap();
+    let beta = DeviceNodeId::new("bar-watch-beta").unwrap();
+    let bar = PciMemoryBar::new(PciBarIndex::new(0).unwrap(), 0x1_0000)
+        .unwrap()
+        .with_decode_policy(PciBarDecodePolicy::RelocatableWithinHostAperture);
+    let mut builder = PciTopologyBuilder::new();
+    for function_id in [&alpha, &beta] {
+        builder
+            .add_function(
+                PciFunctionSpec::new(
+                    function_id.clone(),
+                    PciEndpointIdentity::new(0x1af4, 0x1110, PciClass::new(0x05, 0x00, 0)),
+                )
+                .with_bar(bar.clone())
+                .unwrap(),
+            )
+            .unwrap();
+    }
+    let topology = Arc::new(builder.resolve(0xc000_0000..0xc100_0000).unwrap());
+    let alpha_bdf = topology.function(&alpha).unwrap().bdf();
+    let beta_bdf = topology.function(&beta).unwrap().bdf();
+    let alpha_gpa = topology
+        .function(&alpha)
+        .unwrap()
+        .bar(bar.index())
+        .unwrap()
+        .address();
+    let beta_gpa = topology
+        .function(&beta)
+        .unwrap()
+        .bar(bar.index())
+        .unwrap()
+        .address();
+    let root = Arc::new(PciRootState::new(topology));
+    let binding = Arc::new(PciRootBinding::new(
+        DeviceNodeId::new("bar-watch-dual-host").unwrap(),
+        Arc::clone(&root),
+    ));
+    (binding, root, alpha_bdf, beta_bdf, alpha_gpa, beta_gpa)
+}
+
 #[test]
 fn bound_endpoint_observes_assignment_and_relocation_of_its_bars() {
     let function_id = DeviceNodeId::new("bar-watch-endpoint").unwrap();
@@ -647,6 +743,10 @@ fn bound_endpoint_observes_assignment_and_relocation_of_its_bars() {
         assignments: RawSpinLock::new(Vec::new()),
         relocations: RawSpinLock::new(Vec::new()),
         fail_assignment: false,
+        fail_callbacks: AtomicBool::new(false),
+        gate_callbacks: AtomicBool::new(false),
+        callback_gate: None,
+        delayed_config_commit: false,
     });
     let mut grants = Vec::new();
     let _lease = binding
@@ -705,6 +805,10 @@ fn failing_bar_assignment_notification_rolls_the_bind_back() {
         assignments: RawSpinLock::new(Vec::new()),
         relocations: RawSpinLock::new(Vec::new()),
         fail_assignment: true,
+        fail_callbacks: AtomicBool::new(false),
+        gate_callbacks: AtomicBool::new(false),
+        callback_gate: None,
+        delayed_config_commit: false,
     });
     let mut grants = Vec::new();
     assert!(
@@ -720,9 +824,330 @@ fn failing_bar_assignment_notification_rolls_the_bind_back() {
         assignments: RawSpinLock::new(Vec::new()),
         relocations: RawSpinLock::new(Vec::new()),
         fail_assignment: false,
+        fail_callbacks: AtomicBool::new(false),
+        gate_callbacks: AtomicBool::new(false),
+        callback_gate: None,
+        delayed_config_commit: false,
     });
     binding
         .bind_registered(&function_id, DeviceId::new(5), healthy.clone(), &mut grants)
         .unwrap();
     assert_eq!(healthy.assignments.lock_irqsave().len(), 1);
+}
+
+#[test]
+fn opt_in_command_conflict_is_busy_and_reads_committed_state() {
+    let function_id = DeviceNodeId::new("delayed-command-watch-endpoint").unwrap();
+    let (binding, root, bdf, bar_gpa) = bar_watch_binding(&function_id);
+    let callback_gate = CallbackGate {
+        entered: Arc::new(Barrier::new(2)),
+        release: Arc::new(Barrier::new(2)),
+    };
+    let function = Arc::new(BarWatchFunction {
+        assignments: RawSpinLock::new(Vec::new()),
+        relocations: RawSpinLock::new(Vec::new()),
+        fail_assignment: false,
+        fail_callbacks: AtomicBool::new(false),
+        gate_callbacks: AtomicBool::new(false),
+        callback_gate: Some(CallbackGate {
+            entered: Arc::clone(&callback_gate.entered),
+            release: Arc::clone(&callback_gate.release),
+        }),
+        delayed_config_commit: true,
+    });
+    let mut grants = Vec::new();
+    let _lease = binding
+        .bind_registered(
+            &function_id,
+            DeviceId::new(33),
+            function.clone(),
+            &mut grants,
+        )
+        .unwrap();
+    function.gate_callbacks.store(true, Ordering::Release);
+
+    let command_offset = ConfigOffset::new(4).unwrap();
+    let command_binding = Arc::clone(&binding);
+    let pending = thread::spawn(move || {
+        command_binding.write_config(bdf, command_offset, AccessWidth::Word, 0x2)
+    });
+    callback_gate.entered.wait();
+
+    assert_eq!(
+        root.read_config(bdf, command_offset, AccessWidth::Word)
+            .unwrap(),
+        0
+    );
+    assert!(root.resolve_bar(bar_gpa, AccessWidth::Byte).is_none());
+    assert!(matches!(
+        binding.write_config(bdf, command_offset, AccessWidth::Word, 0x2),
+        Err(DeviceError::ResourceBusy { .. })
+    ));
+
+    callback_gate.release.wait();
+    pending.join().unwrap().unwrap();
+    assert_eq!(
+        root.read_config(bdf, command_offset, AccessWidth::Word)
+            .unwrap(),
+        0x2
+    );
+    assert_eq!(
+        root.resolve_bar(bar_gpa, AccessWidth::Byte).unwrap().bdf(),
+        bdf
+    );
+}
+
+#[test]
+fn failed_endpoint_callbacks_keep_committed_state_and_same_value_retry_commits() {
+    let function_id = DeviceNodeId::new("transactional-bar-watch-endpoint").unwrap();
+    let (binding, root, bdf, bar_gpa) = bar_watch_binding(&function_id);
+    let callback_gate = CallbackGate {
+        entered: Arc::new(Barrier::new(2)),
+        release: Arc::new(Barrier::new(2)),
+    };
+    let function = Arc::new(BarWatchFunction {
+        assignments: RawSpinLock::new(Vec::new()),
+        relocations: RawSpinLock::new(Vec::new()),
+        fail_assignment: false,
+        fail_callbacks: AtomicBool::new(false),
+        gate_callbacks: AtomicBool::new(false),
+        callback_gate: Some(CallbackGate {
+            entered: Arc::clone(&callback_gate.entered),
+            release: Arc::clone(&callback_gate.release),
+        }),
+        delayed_config_commit: true,
+    });
+    let mut grants = Vec::new();
+    let _lease = binding
+        .bind_registered(
+            &function_id,
+            DeviceId::new(6),
+            function.clone(),
+            &mut grants,
+        )
+        .unwrap();
+    let command_offset = ConfigOffset::new(4).unwrap();
+
+    function.fail_callbacks.store(true, Ordering::Release);
+    function.gate_callbacks.store(true, Ordering::Release);
+    let command_binding = Arc::clone(&binding);
+    let command_write = thread::spawn(move || {
+        command_binding.write_config(bdf, command_offset, AccessWidth::Word, 0x2)
+    });
+    callback_gate.entered.wait();
+    assert_eq!(
+        root.read_config(bdf, command_offset, AccessWidth::Word)
+            .unwrap(),
+        0
+    );
+    assert!(root.resolve_bar(bar_gpa, AccessWidth::Byte).is_none());
+    callback_gate.release.wait();
+    assert!(command_write.join().unwrap().is_err());
+
+    function.fail_callbacks.store(false, Ordering::Release);
+    function.gate_callbacks.store(false, Ordering::Release);
+    binding
+        .write_config(bdf, command_offset, AccessWidth::Word, 0x2)
+        .unwrap();
+    assert_eq!(
+        root.read_config(bdf, command_offset, AccessWidth::Word)
+            .unwrap(),
+        0x2
+    );
+    assert_eq!(
+        root.resolve_bar(bar_gpa, AccessWidth::Byte).unwrap().bdf(),
+        bdf
+    );
+
+    let relocated = 0xc008_0000;
+    function.fail_callbacks.store(true, Ordering::Release);
+    function.gate_callbacks.store(true, Ordering::Release);
+    let bar_binding = Arc::clone(&binding);
+    let bar_write = thread::spawn(move || {
+        bar_binding.write_config(
+            bdf,
+            ConfigOffset::new(0x10).unwrap(),
+            AccessWidth::Dword,
+            relocated,
+        )
+    });
+    callback_gate.entered.wait();
+    assert_eq!(
+        root.read_config(bdf, ConfigOffset::new(0x10).unwrap(), AccessWidth::Dword)
+            .unwrap(),
+        bar_gpa
+    );
+    assert_eq!(
+        root.resolve_bar(bar_gpa, AccessWidth::Byte).unwrap().bdf(),
+        bdf
+    );
+    assert!(root.resolve_bar(relocated, AccessWidth::Byte).is_none());
+    callback_gate.release.wait();
+    assert!(bar_write.join().unwrap().is_err());
+
+    function.fail_callbacks.store(false, Ordering::Release);
+    function.gate_callbacks.store(false, Ordering::Release);
+    binding
+        .write_config(
+            bdf,
+            ConfigOffset::new(0x10).unwrap(),
+            AccessWidth::Dword,
+            relocated,
+        )
+        .unwrap();
+    assert_eq!(
+        root.read_config(bdf, ConfigOffset::new(0x10).unwrap(), AccessWidth::Dword)
+            .unwrap(),
+        relocated
+    );
+    assert!(root.resolve_bar(bar_gpa, AccessWidth::Byte).is_none());
+    assert_eq!(
+        root.resolve_bar(relocated, AccessWidth::Byte)
+            .unwrap()
+            .bdf(),
+        bdf
+    );
+    assert_eq!(
+        *function.relocations.lock_irqsave(),
+        vec![(PciBarIndex::new(0).unwrap(), relocated)]
+    );
+}
+
+#[test]
+fn pending_bar_relocation_protects_committed_and_reserved_windows() {
+    let (binding, root, alpha_bdf, beta_bdf, alpha_gpa, beta_gpa) = two_bar_watch_bindings();
+    let callback_gate = CallbackGate {
+        entered: Arc::new(Barrier::new(2)),
+        release: Arc::new(Barrier::new(2)),
+    };
+    let alpha = Arc::new(BarWatchFunction {
+        assignments: RawSpinLock::new(Vec::new()),
+        relocations: RawSpinLock::new(Vec::new()),
+        fail_assignment: false,
+        fail_callbacks: AtomicBool::new(false),
+        gate_callbacks: AtomicBool::new(false),
+        callback_gate: Some(CallbackGate {
+            entered: Arc::clone(&callback_gate.entered),
+            release: Arc::clone(&callback_gate.release),
+        }),
+        delayed_config_commit: true,
+    });
+    let beta = Arc::new(BarWatchFunction {
+        assignments: RawSpinLock::new(Vec::new()),
+        relocations: RawSpinLock::new(Vec::new()),
+        fail_assignment: false,
+        fail_callbacks: AtomicBool::new(false),
+        gate_callbacks: AtomicBool::new(false),
+        callback_gate: None,
+        delayed_config_commit: false,
+    });
+    let mut grants = Vec::new();
+    let _alpha_lease = binding
+        .bind_registered(
+            &DeviceNodeId::new("bar-watch-alpha").unwrap(),
+            DeviceId::new(40),
+            alpha.clone(),
+            &mut grants,
+        )
+        .unwrap();
+    let _beta_lease = binding
+        .bind_registered(
+            &DeviceNodeId::new("bar-watch-beta").unwrap(),
+            DeviceId::new(41),
+            beta.clone(),
+            &mut grants,
+        )
+        .unwrap();
+    for bdf in [alpha_bdf, beta_bdf] {
+        binding
+            .write_config(bdf, ConfigOffset::new(4).unwrap(), AccessWidth::Word, 0x2)
+            .unwrap();
+    }
+    alpha.fail_callbacks.store(true, Ordering::Release);
+    alpha.gate_callbacks.store(true, Ordering::Release);
+
+    let target = 0xc010_0000;
+    let alpha_binding = Arc::clone(&binding);
+    let pending = thread::spawn(move || {
+        alpha_binding.write_config(
+            alpha_bdf,
+            ConfigOffset::new(0x10).unwrap(),
+            AccessWidth::Dword,
+            target,
+        )
+    });
+    callback_gate.entered.wait();
+
+    for candidate in [alpha_gpa, target] {
+        binding
+            .write_config(
+                beta_bdf,
+                ConfigOffset::new(0x10).unwrap(),
+                AccessWidth::Dword,
+                candidate,
+            )
+            .unwrap();
+        assert_eq!(
+            root.read_config(
+                beta_bdf,
+                ConfigOffset::new(0x10).unwrap(),
+                AccessWidth::Dword
+            )
+            .unwrap(),
+            beta_gpa
+        );
+    }
+    assert_eq!(
+        root.read_config(
+            alpha_bdf,
+            ConfigOffset::new(0x10).unwrap(),
+            AccessWidth::Dword
+        )
+        .unwrap(),
+        alpha_gpa
+    );
+    assert_eq!(
+        root.resolve_bar(alpha_gpa, AccessWidth::Byte)
+            .unwrap()
+            .bdf(),
+        alpha_bdf
+    );
+    assert_eq!(
+        root.resolve_bar(beta_gpa, AccessWidth::Byte).unwrap().bdf(),
+        beta_bdf
+    );
+    assert!(root.resolve_bar(target, AccessWidth::Byte).is_none());
+    assert!(beta.relocations.lock_irqsave().is_empty());
+
+    callback_gate.release.wait();
+    assert!(pending.join().unwrap().is_err());
+    assert_eq!(
+        root.read_config(
+            alpha_bdf,
+            ConfigOffset::new(0x10).unwrap(),
+            AccessWidth::Dword
+        )
+        .unwrap(),
+        alpha_gpa
+    );
+    assert_eq!(
+        root.read_config(
+            beta_bdf,
+            ConfigOffset::new(0x10).unwrap(),
+            AccessWidth::Dword
+        )
+        .unwrap(),
+        beta_gpa
+    );
+    assert_eq!(
+        root.resolve_bar(alpha_gpa, AccessWidth::Byte)
+            .unwrap()
+            .bdf(),
+        alpha_bdf
+    );
+    assert_eq!(
+        root.resolve_bar(beta_gpa, AccessWidth::Byte).unwrap().bdf(),
+        beta_bdf
+    );
+    assert!(root.resolve_bar(target, AccessWidth::Byte).is_none());
 }
