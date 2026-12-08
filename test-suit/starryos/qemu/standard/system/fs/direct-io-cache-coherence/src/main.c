@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -216,9 +217,15 @@ int main(int argc, char **argv)
         goto out;
     }
     struct stat st;
-    if (fstat(buf_fd, &st) != 0 || st.st_size != (off_t)(INITIAL_SIZE + PAGE_SIZE_BYTES)) {
-        printf("  FAIL: buffered fstat size after O_APPEND|O_DIRECT got %lld expected %u (errno=%d)\n",
-               (long long)st.st_size, INITIAL_SIZE + PAGE_SIZE_BYTES, errno);
+    if (fstat(buf_fd, &st) != 0) {
+        printf("  FAIL: buffered fstat after O_APPEND|O_DIRECT failed (errno=%d: %s)\n",
+               errno, strerror(errno));
+        fails++;
+        goto out;
+    }
+    if (st.st_size != (off_t)(INITIAL_SIZE + PAGE_SIZE_BYTES)) {
+        printf("  FAIL: buffered fstat size after O_APPEND|O_DIRECT got %lld expected %u\n",
+               (long long)st.st_size, INITIAL_SIZE + PAGE_SIZE_BYTES);
         fails++;
         goto out;
     }
@@ -237,9 +244,15 @@ int main(int argc, char **argv)
         fails++;
         goto out;
     }
-    if (fstat(buf_fd, &st) != 0 || st.st_size != (off_t)TRUNCATED_SIZE) {
-        printf("  FAIL: buffered fstat size after O_DIRECT ftruncate got %lld expected %u (errno=%d)\n",
-               (long long)st.st_size, TRUNCATED_SIZE, errno);
+    if (fstat(buf_fd, &st) != 0) {
+        printf("  FAIL: buffered fstat after O_DIRECT ftruncate failed (errno=%d: %s)\n",
+               errno, strerror(errno));
+        fails++;
+        goto out;
+    }
+    if (st.st_size != (off_t)TRUNCATED_SIZE) {
+        printf("  FAIL: buffered fstat size after O_DIRECT ftruncate got %lld expected %u\n",
+               (long long)st.st_size, TRUNCATED_SIZE);
         fails++;
         goto out;
     }
@@ -251,6 +264,82 @@ int main(int argc, char **argv)
         goto out;
     }
     printf("  PASS: 5. buffered fstat & pread observe O_DIRECT ftruncate EOF\n");
+
+    /* 6. MAP_SHARED (unpinned & mlock-pinned) page + O_DIRECT overwrite coherence */
+    uint8_t *mapped = (uint8_t *)mmap(NULL, PAGE_SIZE_BYTES, PROT_READ | PROT_WRITE,
+                                      MAP_SHARED, buf_fd, 0);
+    if (mapped == MAP_FAILED) {
+        printf("  FAIL: mmap MAP_SHARED failed (errno=%d: %s)\n", errno, strerror(errno));
+        fails++;
+        goto out;
+    }
+    if (verify_pattern(mapped, PAGE_SIZE_BYTES, 0xA1U, 0,
+                       "6a. initial MAP_SHARED view of page 0") != 0) {
+        munmap(mapped, PAGE_SIZE_BYTES);
+        goto out;
+    }
+
+    fill_pattern(sbuf, PAGE_SIZE_BYTES, 0xE5U, 0);
+    if (pwrite_all(dio_wo_fd, sbuf, PAGE_SIZE_BYTES, 0) != 0) {
+        printf("  FAIL: O_DIRECT overwrite of unpinned mapped page failed (errno=%d: %s)\n",
+               errno, strerror(errno));
+        fails++;
+        munmap(mapped, PAGE_SIZE_BYTES);
+        goto out;
+    }
+    verify_pattern(mapped, PAGE_SIZE_BYTES, 0xE5U, 0,
+                   "6b. unpinned MAP_SHARED observes O_DIRECT overwrite");
+    if (pread_all(buf_fd, rbuf, PAGE_SIZE_BYTES, 0) != 0) {
+        printf("  FAIL: buffered pread page 0 after 6b failed (errno=%d: %s)\n",
+               errno, strerror(errno));
+        fails++;
+        munmap(mapped, PAGE_SIZE_BYTES);
+        goto out;
+    }
+    verify_pattern(rbuf, PAGE_SIZE_BYTES, 0xE5U, 0,
+                   "6c. buffered pread matches unpinned MAP_SHARED");
+
+    if (mlock(mapped, PAGE_SIZE_BYTES) != 0) {
+        printf("  FAIL: mlock mapped page 0 failed (errno=%d: %s)\n",
+               errno, strerror(errno));
+        fails++;
+        munmap(mapped, PAGE_SIZE_BYTES);
+        goto out;
+    }
+    fill_pattern(sbuf, PAGE_SIZE_BYTES, 0xF6U, 0);
+    if (pwrite_all(dio_wo_fd, sbuf, PAGE_SIZE_BYTES, 0) != 0) {
+        printf("  FAIL: O_DIRECT overwrite of mlock-pinned mapped page failed (errno=%d: %s)\n",
+               errno, strerror(errno));
+        fails++;
+        munlock(mapped, PAGE_SIZE_BYTES);
+        munmap(mapped, PAGE_SIZE_BYTES);
+        goto out;
+    }
+    verify_pattern(mapped, PAGE_SIZE_BYTES, 0xF6U, 0,
+                   "6d. mlock-pinned MAP_SHARED observes O_DIRECT overwrite");
+    if (pread_all(buf_fd, rbuf, PAGE_SIZE_BYTES, 0) != 0 ||
+        verify_pattern(rbuf, PAGE_SIZE_BYTES, 0xF6U, 0,
+                       "6e. buffered pread observes pinned O_DIRECT overwrite") != 0) {
+        munlock(mapped, PAGE_SIZE_BYTES);
+        munmap(mapped, PAGE_SIZE_BYTES);
+        goto out;
+    }
+    memset(rbuf, 0x55, PAGE_SIZE_BYTES);
+    if (pread_all(dio_ro_fd, rbuf, PAGE_SIZE_BYTES, 0) != 0 ||
+        verify_pattern(rbuf, PAGE_SIZE_BYTES, 0xF6U, 0,
+                       "6f. O_DIRECT pread observes pinned O_DIRECT overwrite") != 0) {
+        munlock(mapped, PAGE_SIZE_BYTES);
+        munmap(mapped, PAGE_SIZE_BYTES);
+        goto out;
+    }
+    if (munlock(mapped, PAGE_SIZE_BYTES) != 0) {
+        printf("  FAIL: munlock failed (errno=%d: %s)\n", errno, strerror(errno));
+        fails++;
+    }
+    if (munmap(mapped, PAGE_SIZE_BYTES) != 0) {
+        printf("  FAIL: munmap failed (errno=%d: %s)\n", errno, strerror(errno));
+        fails++;
+    }
 
 out:
     if (dio_app_fd >= 0) close(dio_app_fd);
