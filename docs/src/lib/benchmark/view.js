@@ -6,8 +6,9 @@
  * which builds a chart shows and which series survive the filters.
  */
 
-import {THRESHOLDS, referenceIndices, windowBounds} from './compare.js';
-import {buildIndex, buildLabel} from './history.js';
+import {BASELINE_WINDOW, THRESHOLDS, windowBounds} from './compare.js';
+import {CATEGORIES, categoryTitle} from './catalog.js';
+import {buildIndex} from './history.js';
 
 export const WINDOW_SIZES = [10, 30, 0];
 export const STATUS_FILTERS = [
@@ -30,7 +31,7 @@ const isFiniteNumber = (value) => typeof value === 'number' && Number.isFinite(v
 /**
  * Resolve the query-string state against the available sources. Unknown or
  * stale values fall back to the defaults: the first source, its newest build,
- * the robust baseline and a ten-build window.
+ * and a ten-build window that ends at the current build.
  */
 export function resolveView(state, sources) {
   const source = sources.find((item) => item.id === state.source) ?? sources[0] ?? null;
@@ -40,25 +41,14 @@ export function resolveView(state, sources) {
   const requested = buildIndex(source, state.build);
   const currentIndex = requested >= 0 ? requested : lastIndex;
 
-  let baseMode = state.base === 'prev' || state.base === 'auto' ? state.base : 'build';
-  let baseIndex = baseMode === 'build' ? buildIndex(source, state.base) : null;
-  if (baseMode === 'build' && (baseIndex < 0 || baseIndex === currentIndex)) {
-    baseMode = 'auto';
-    baseIndex = null;
-  }
-  const indices = referenceIndices(baseMode, currentIndex, baseIndex);
-
   const requestedSize = Number(state.window);
   const windowSize = WINDOW_SIZES.includes(requestedSize) ? requestedSize : 10;
-  const {start, end} = windowBounds(currentIndex, indices, windowSize, source.builds.length);
+  const {start, end} = windowBounds(currentIndex, windowSize, source.builds.length);
 
   return {
     source,
     currentIndex,
     currentBuild: source.builds[currentIndex],
-    baseMode,
-    baseIndex,
-    referenceIndices: indices,
     windowSize,
     windowStart: start,
     windowEnd: end,
@@ -70,13 +60,19 @@ export function resolveView(state, sources) {
   };
 }
 
-export function baselineLabel(view) {
-  if (view.referenceIndices.length === 0) return '没有可用的基线构建';
-  if (view.baseMode === 'auto') {
-    return `最近 ${view.referenceIndices.length} 次构建的中位数`;
-  }
-  if (view.baseMode === 'prev') return '上一次构建';
-  return buildLabel(view.source.builds[view.baseIndex]);
+/** How the baseline of every series is computed. */
+export function baselineLabel() {
+  return `截至当前构建最近 ${BASELINE_WINDOW} 个有效数据点去掉一个最大值和一个最小值后的平均`;
+}
+
+/** How a series is classified against its baseline. */
+export function thresholdText() {
+  const percent = (value) => `${Math.round(value * 100)}%`;
+  return (
+    `劣化超过 ${percent(THRESHOLDS.regression)} 标为退化，` +
+    `超过 ${percent(THRESHOLDS.stable)} 标为关注，` +
+    `改善超过 ${percent(THRESHOLDS.stable)} 标为改善，其余视为持平`
+  );
 }
 
 export function matchesStatus(status, filter) {
@@ -85,6 +81,59 @@ export function matchesStatus(status, filter) {
     return status === 'improved' || status === 'watch' || status === 'regressed';
   }
   return status === filter;
+}
+
+/** Whether a case belongs to the selected category. No category keeps all. */
+export function matchesCategory(category, filter) {
+  return !filter || category === filter;
+}
+
+/**
+ * Categories of the cases the current build measures, in catalog order, with
+ * the number of measured cases each one holds. A category without a measured
+ * case is left out, so the navigation never offers a list that is empty —
+ * except for the selected one, which always stays listed. Without it, picking
+ * a historic build would silently drop the category the page is filtered to.
+ */
+export function caseCategories(caseOptions, options = {}) {
+  const {selected = ''} = options;
+  const counts = new Map();
+  for (const option of caseOptions) {
+    if (!option.present) continue;
+    counts.set(option.category, (counts.get(option.category) ?? 0) + 1);
+  }
+  if (selected) counts.set(selected, counts.get(selected) ?? 0);
+  const known = Object.keys(CATEGORIES);
+  return [...counts.keys()]
+    .sort((left, right) => {
+      const leftIndex = known.indexOf(left);
+      const rightIndex = known.indexOf(right);
+      if (leftIndex !== -1 && rightIndex !== -1) return leftIndex - rightIndex;
+      if (leftIndex !== -1) return -1;
+      if (rightIndex !== -1) return 1;
+      return left.localeCompare(right, 'en');
+    })
+    .map((id) => ({id, title: categoryTitle(id), count: counts.get(id)}));
+}
+
+/** The cases of one category, or every case when no category is selected. */
+export function casesOfCategory(caseOptions, category) {
+  return caseOptions.filter((option) => matchesCategory(option.category, category));
+}
+
+/**
+ * Cases the navigation lists under one category.
+ *
+ * A case the current build did not measure is history: listing it would send
+ * the reader to an empty page, so it only shows when the page is asked to
+ * include retired metrics, or when it is the selected case — the tree then
+ * still shows where the page is and clicking it again clears the selection.
+ */
+export function navCases(caseOptions, category, options = {}) {
+  const {retired = false, selected = ''} = options;
+  return casesOfCategory(caseOptions, category).filter(
+    (option) => option.present || retired || option.id === selected,
+  );
 }
 
 function matchesQuery(haystack, needle) {
@@ -97,7 +146,7 @@ function matchesQuery(haystack, needle) {
  * comparison up again. A group without visible series is dropped.
  *
  * Which series a case actually draws is decided by the caller, so a hidden
- * series can still appear unchecked in the chip list.
+ * series can still appear unchecked in the chart legend.
  */
 export function selectSeries(benchmarkCase, comparisons, options = {}) {
   const {retired = false, status = 'all', query = ''} = options;
@@ -144,6 +193,7 @@ export function chartLines(items, hidden, colors) {
     title: item.series.title,
     color: colors[index % colors.length],
     values: item.series.values,
+    direction: item.direction,
     baseline: item.baseline,
     hidden: hidden.has(item.seriesId),
   }));
@@ -173,8 +223,4 @@ export function aggregateSeries(seriesList) {
     max.push(Math.max(...numbers));
   }
   return {mean, min, max};
-}
-
-export function referenceThresholdText() {
-  return `基线区间外 ${Math.round(THRESHOLDS.stable * 100)}% 以内视为持平，劣化超过 ${Math.round(THRESHOLDS.regression * 100)}% 标为退化`;
 }

@@ -3,8 +3,8 @@ import React from 'react';
 import styles from './styles.module.css';
 import {
   STATUS_FILTERS,
-  categoryTitle,
-  referenceThresholdText,
+  baselineLabel,
+  thresholdText,
 } from '../../lib/benchmark/index.js';
 
 const STATUS_FILTER_LABELS = {
@@ -21,14 +21,11 @@ const STATUS_FILTER_LABELS = {
 const LEGEND = ['regressed', 'watch', 'improved', 'stable'];
 
 /**
- * Case, environment and metric filters for the current source. The case and
- * environment chips select one value each; pressing the selected chip again
- * clears it.
+ * Environment and metric filters for the current source. The environment
+ * chips select one value; pressing the selected chip again clears it. The
+ * case and category choices live in the left navigation.
  */
 export default function FilterBar({
-  caseOptions,
-  selectedCase,
-  onCase,
   environmentOptions,
   selectedEnv,
   onEnv,
@@ -43,42 +40,8 @@ export default function FilterBar({
   onExport,
   exportCount,
 }) {
-  const categories = new Map();
-  for (const option of caseOptions) {
-    if (!categories.has(option.category)) categories.set(option.category, []);
-    categories.get(option.category).push(option);
-  }
-
   return (
     <section className={`${styles.container} ${styles.filters}`} aria-label="筛选">
-      <div className={styles.filterRow} role="group" aria-label="用例">
-        <span className={styles.filterLabel}>用例</span>
-        <button
-          type="button"
-          className={styles.filterChip}
-          aria-pressed={selectedCase === ''}
-          onClick={() => onCase('')}>
-          全部
-        </button>
-        {[...categories].map(([category, options]) => (
-          <span className={styles.filterGroup} key={category}>
-            <span className={styles.filterGroupName}>{categoryTitle(category)}</span>
-            {options.map((option) => (
-              <button
-                key={option.id}
-                type="button"
-                className={styles.filterChip}
-                aria-pressed={selectedCase === option.id}
-                onClick={() => onCase(selectedCase === option.id ? '' : option.id)}
-                title={option.present ? undefined : '当前构建没有测量该用例'}>
-                <span className={styles.dot} data-status={option.status} />
-                {option.title}
-              </button>
-            ))}
-          </span>
-        ))}
-      </div>
-
       <div className={styles.filterRow} role="group" aria-label="运行环境">
         <span className={styles.filterLabel}>运行环境</span>
         <button
@@ -146,7 +109,9 @@ export default function FilterBar({
             {STATUS_FILTER_LABELS[item]}
           </span>
         ))}
-        <span>{referenceThresholdText()}；基线区间是参考构建的最小值到最大值。</span>
+        <span>
+          基线是{baselineLabel()}；{thresholdText()}。
+        </span>
       </div>
     </section>
   );

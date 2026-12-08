@@ -130,29 +130,13 @@
   font-weight: 650;
 }
 
-.tag[data-kind='reference'] {
-  font-weight: 650;
-}
 
-.heroLinks {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.5rem 1.25rem;
-  font-size: 0.9rem;
-}
 
 /* Sticky control bar */
 .controls {
-  position: sticky;
-  top: var(--ifm-navbar-height);
-  z-index: 30;
   padding: 0.75rem 0;
   border-bottom: 1px solid var(--bench-border);
-  /* The light theme leaves --ifm-background-color transparent, so the bar
-     needs its own page colour or scrolled content shows through it. */
   background: color-mix(in srgb, var(--bench-page) 96%, transparent);
-  backdrop-filter: blur(10px);
-  box-shadow: 0 12px 24px -22px rgba(15, 23, 42, 0.4);
 }
 
 .controlsInner {
@@ -666,7 +650,7 @@
   border: 1px solid var(--bench-border);
   border-radius: 18px;
   background: var(--bench-surface);
-  scroll-margin-top: calc(var(--ifm-navbar-height) + 5.5rem);
+  scroll-margin-top: calc(var(--ifm-navbar-height) + 1rem);
 }
 
 .caseHead {
@@ -747,94 +731,6 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Metric chips */
-.chips {
-  display: grid;
-  gap: 0.55rem;
-  padding: 1rem 1.5rem;
-  border-bottom: 1px solid var(--bench-border);
-  background: var(--bench-sunken);
-}
-
-.chipRow {
-  display: grid;
-  grid-template-columns: minmax(110px, 210px) minmax(0, 1fr);
-  gap: 0.75rem;
-  align-items: start;
-}
-
-.chipGroup {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 0.2rem 0.35rem;
-  padding-top: 0.3rem;
-  color: var(--bench-muted);
-  font-size: 0.82rem;
-  font-weight: 600;
-  line-height: 1.4;
-  overflow-wrap: anywhere;
-}
-
-.chipGroupDetail {
-  padding: 0.02rem 0.35rem;
-  border: 1px solid var(--bench-border);
-  border-radius: 5px;
-  background: var(--bench-surface);
-  color: var(--bench-muted);
-  font-size: 0.72rem;
-  font-weight: 400;
-  white-space: nowrap;
-}
-
-.chipList {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.4rem;
-}
-
-.chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.4rem;
-  padding: 0.22rem 0.6rem 0.22rem 0.4rem;
-  border: 1px solid var(--status-border);
-  border-radius: 999px;
-  background: var(--status-soft);
-  color: var(--status-color);
-  font-size: 0.8rem;
-  font-variant-numeric: tabular-nums;
-  cursor: pointer;
-  white-space: nowrap;
-}
-
-.chip:hover {
-  border-color: var(--status-color, var(--site-accent));
-}
-
-.chip input {
-  margin: 0;
-  accent-color: var(--site-accent);
-}
-
-.chipName {
-  color: var(--ifm-font-color-base);
-  font-weight: 600;
-}
-
-.chipValue {
-  color: var(--ifm-font-color-base);
-}
-
-.chipDelta {
-  font-weight: 650;
-}
-
-.chip[data-status='absent'] .chipName,
-.chip[data-status='absent'] .chipValue {
-  color: var(--bench-muted);
-}
-
 /* Charts */
 .chartGrid {
   display: grid;
@@ -851,7 +747,7 @@
   border: 1px solid var(--bench-border);
   border-radius: 14px;
   background: var(--bench-surface);
-  scroll-margin-top: calc(var(--ifm-navbar-height) + 5.5rem);
+  scroll-margin-top: calc(var(--ifm-navbar-height) + 1rem);
 }
 
 .chartHead {
@@ -928,17 +824,6 @@
   font-variant-numeric: tabular-nums;
 }
 
-.referenceBand {
-  fill: var(--site-accent);
-  opacity: 0.07;
-}
-
-.referenceMarker {
-  stroke: var(--bench-muted);
-  stroke-width: 1;
-  stroke-dasharray: 4 3;
-}
-
 .currentMarker {
   stroke: var(--site-accent);
   stroke-width: 1.5;
@@ -951,10 +836,6 @@
 
 .markerLabel[data-kind='current'] {
   fill: var(--site-accent);
-}
-
-.markerLabel[data-kind='reference'] {
-  fill: var(--bench-muted);
 }
 
 .line {
@@ -1091,6 +972,55 @@
   font-size: 0.85rem;
 }
 
+.baselineLine {
+  fill: none;
+  stroke-width: 1.5;
+  stroke-dasharray: 6 4;
+  opacity: 0.85;
+}
+
+.pointBelow {
+  fill: var(--bench-regressed);
+  stroke: var(--bench-surface);
+  stroke-width: 1.5;
+}
+
+.legendNote {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.15rem 0.4rem;
+  color: var(--bench-muted);
+  font-size: 0.76rem;
+  white-space: nowrap;
+}
+
+.swatchDashed {
+  flex: 0 0 auto;
+  width: 14px;
+  height: 0;
+  border-top: 1.5px dashed currentColor;
+}
+
+.swatchDot {
+  flex: 0 0 auto;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--bench-regressed);
+}
+
+.chartHint {
+  position: absolute;
+  inset: 12% 0 32%;
+  display: grid;
+  place-items: center;
+  margin: 0;
+  color: var(--bench-muted);
+  font-size: 0.85rem;
+  pointer-events: none;
+}
+
 /* Tables */
 .tables {
   display: grid;
@@ -1168,13 +1098,9 @@
   background: var(--bench-accent-soft);
 }
 
-.table .rowReference :is(th, td) {
-  background: var(--bench-sunken);
-}
-
-/* Plain rows react to hover; the current, reference and group rows keep
+/* Plain rows react to hover; the current and group rows keep
    their meaning. */
-.table tbody tr:not(.rowCurrent):not(.rowReference):not(.groupRow):hover :is(th, td) {
+.table tbody tr:not(.rowCurrent):not(.groupRow):hover :is(th, td) {
   background: color-mix(in srgb, var(--site-accent) 7%, transparent);
 }
 
@@ -1264,7 +1190,7 @@
   .segment,
   .filterChip,
   .button,
-  .chip,
+  .legendNote,
   .legendButton,
   .select,
   .input,
@@ -1298,17 +1224,7 @@
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .chipRow {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 0.25rem;
-  }
-
-  .chipGroup {
-    padding-top: 0;
-  }
-
   .caseHead,
-  .chips,
   .chartGrid,
   .tables {
     padding-inline: 1rem;
@@ -1322,5 +1238,429 @@
 @media (prefers-reduced-motion: reduce) {
   .skeletonRow {
     animation: none;
+  }
+}
+
+/* Left navigation: overview, alerts, data sources, categories and cases. */
+.shell {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+}
+
+.content {
+  min-width: 0;
+}
+
+/*
+ * The sidebar is pinned to the window: it starts under the navbar and ends at
+ * the bottom of the window, whatever the page is scrolled to and however long
+ * the content is, so its right border never breaks and the navbar never
+ * covers the first level of the tree. It scrolls inside itself. Being out of
+ * flow, it needs the page and the footer to keep clear of its width.
+ */
+.sideNav {
+  position: fixed;
+  /*
+   * The sidebar starts under the hero and only then pins to the navbar, so it
+   * never reaches the top of the window. The page sets this variable from the
+   * hero position; without it the sidebar pins straight under the navbar.
+   */
+  top: var(--bench-sidenav-top, var(--ifm-navbar-height, 0px));
+  bottom: 0;
+  left: 0;
+  z-index: 40;
+  box-sizing: border-box;
+  width: 264px;
+  overflow-y: auto;
+  padding: 1.25rem 0.75rem 2rem;
+  border-right: 1px solid var(--bench-border);
+  background: var(--bench-surface);
+}
+
+/*
+ * Wide screens: the pinned sidebar owns the left 264px of the window, so the
+ * page and the site footer start to its right. The class on `body` is added
+ * while this page is mounted and removed again, which leaves every other
+ * page, and this file's global stylesheet, untouched.
+ */
+@media (min-width: 997px) {
+  .shell {
+    padding-inline-start: 264px;
+  }
+
+  :global(body.benchmark-side-nav .footer) {
+    padding-inline-start: 264px;
+  }
+}
+
+.treeList {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* One step of indentation per level, and no connector lines. */
+.treeList .treeList {
+  padding-inline-start: 16px;
+}
+
+.treeRow {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  width: 100%;
+  padding: 0.35rem 0.5rem;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-size: 0.86rem;
+  text-align: left;
+  cursor: pointer;
+}
+
+.treeRow:hover {
+  background: color-mix(in srgb, var(--site-accent) 12%, transparent);
+}
+
+.treeRow[aria-current='true'] {
+  background: var(--bench-accent-soft);
+  color: var(--site-accent);
+  font-weight: 650;
+}
+
+/* The links under 更多 are rows too, so they line up with the tree. */
+.treeLink {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  width: 100%;
+  padding: 0.35rem 0.5rem;
+  border-radius: 8px;
+  color: inherit;
+  font-size: 0.86rem;
+  text-decoration: none;
+}
+
+.treeLink:hover {
+  background: color-mix(in srgb, var(--site-accent) 12%, transparent);
+  text-decoration: none;
+}
+
+.treeTwisty {
+  flex: none;
+  width: 0.9rem;
+  color: var(--bench-muted);
+  font-size: 0.75rem;
+  line-height: 1;
+  text-align: center;
+}
+
+.treeLabel {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.treeCount {
+  margin-left: auto;
+  color: var(--bench-muted);
+  font-size: 0.78rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.treeNote {
+  margin: 0;
+  padding: 0.25rem 0.5rem;
+  color: var(--bench-muted);
+  font-size: 0.76rem;
+  line-height: 1.5;
+}
+
+/* The same note inside a row sits at its end instead of on its own line. */
+.treeRow .treeNote {
+  margin-left: auto;
+  padding: 0;
+  white-space: nowrap;
+}
+
+/* Alert page: ranges, counts and the list grouped by build date. */
+.alerts {
+  display: grid;
+  gap: 1.25rem;
+  padding-block: 1.5rem 2rem;
+}
+
+.alertsControls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 0.75rem 1rem;
+}
+
+.alertsSummary {
+  display: grid;
+  gap: 0.4rem;
+  padding: 0.85rem 1rem;
+  border: 1px solid var(--bench-border);
+  border-radius: 12px;
+  background: var(--bench-surface);
+}
+
+.alertsSummaryRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+}
+
+.alertsSummaryLabel {
+  min-width: 7rem;
+  color: var(--bench-muted);
+  font-size: 0.85rem;
+}
+
+.alertsGroup {
+  border: 1px solid var(--bench-border);
+  border-radius: 12px;
+  background: var(--bench-surface);
+  box-shadow: var(--bench-shadow);
+}
+
+.alertsGroupHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+  padding: 0.75rem 1rem;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.alertsGroupHead::before {
+  content: '▸';
+  color: var(--bench-muted);
+  font-size: 0.75rem;
+}
+
+.alertsGroup[open] > .alertsGroupHead::before {
+  content: '▾';
+}
+
+.alertsGroupDate {
+  font-variant-numeric: tabular-nums;
+}
+
+.alertsGroupCount {
+  margin-left: auto;
+  color: var(--bench-muted);
+  font-size: 0.82rem;
+  font-weight: 400;
+}
+
+.alertsList {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  border-top: 1px solid var(--bench-border);
+  list-style: none;
+}
+
+.alertsItem {
+  border-bottom: 1px solid var(--bench-border);
+}
+
+.alertsItem:last-child {
+  border-bottom: 0;
+}
+
+.alertsRow {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.5rem 1rem;
+}
+
+.alertsRow:hover {
+  background: color-mix(in srgb, var(--site-accent) 8%, transparent);
+}
+
+.alertsMain {
+  display: flex;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 0.6rem;
+  min-width: 0;
+  padding: 0.2rem 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-size: 0.88rem;
+  text-align: left;
+  cursor: pointer;
+}
+
+.alertsTwisty {
+  flex: none;
+  width: 0.9rem;
+  color: var(--bench-muted);
+  font-size: 0.75rem;
+  text-align: center;
+}
+
+.alertsSource {
+  color: var(--bench-muted);
+  font-size: 0.82rem;
+}
+
+.alertsCase {
+  font-weight: 600;
+}
+
+.alertsMetric {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.35rem;
+  min-width: 0;
+}
+
+.alertsMetric code {
+  color: var(--bench-muted);
+  font-size: 0.78rem;
+}
+
+.alertsValues {
+  color: var(--bench-muted);
+  font-size: 0.82rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.alertsBuild {
+  flex: none;
+  color: var(--bench-muted);
+  font-size: 0.8rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.alertsDetailWrap {
+  padding: 0 1rem 1rem 2.4rem;
+}
+
+.alertsDetail {
+  display: grid;
+  gap: 0.6rem;
+}
+
+.alertsDetailHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.alertsDetailNote {
+  color: var(--bench-muted);
+  font-size: 0.82rem;
+}
+
+.alertsDetailHead .button {
+  margin-left: auto;
+}
+
+@media (max-width: 760px) {
+  .alertsRow {
+    flex-wrap: wrap;
+  }
+
+  .alertsBuild {
+    margin-left: auto;
+  }
+
+  .alertsDetailWrap {
+    padding-inline-start: 1rem;
+  }
+}
+
+/* The drawer controls only exist on narrow screens. */
+.navClose,
+.navToggle,
+.navBackdrop {
+  display: none;
+}
+
+@media (max-width: 996px) {
+  .shell {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .sideNav {
+    position: fixed;
+    top: var(--ifm-navbar-height);
+    left: 0;
+    bottom: 0;
+    z-index: 60;
+    width: min(280px, 86vw);
+    /* The drawer is pinned top to bottom, so it needs no viewport height. */
+    height: auto;
+    max-height: none;
+    /* Hidden drawers stay out of the tab order as well as out of sight. */
+    transform: translateX(-100%);
+    visibility: hidden;
+    transition: transform 0.2s ease, visibility 0.2s ease;
+  }
+
+  .sideNav[data-open='true'] {
+    transform: none;
+    visibility: visible;
+  }
+
+  .navClose {
+    display: block;
+    width: 100%;
+    margin-top: 0.5rem;
+    padding: 0.35rem 0.75rem;
+    border: 1px solid var(--bench-border-strong);
+    border-radius: 8px;
+    background: var(--bench-surface);
+    color: inherit;
+    font: inherit;
+    font-size: 0.85rem;
+    cursor: pointer;
+  }
+
+  .navToggle {
+    position: fixed;
+    left: 1rem;
+    bottom: 1rem;
+    z-index: 70;
+    display: inline-flex;
+    align-items: center;
+    padding: 0.5rem 0.9rem;
+    border: 1px solid var(--bench-border-strong);
+    border-radius: 999px;
+    background: var(--bench-surface);
+    box-shadow: var(--bench-shadow);
+    color: inherit;
+    font: inherit;
+    font-size: 0.85rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .navBackdrop {
+    position: fixed;
+    inset: var(--ifm-navbar-height) 0 0 0;
+    z-index: 55;
+    display: block;
+    background: rgba(15, 23, 42, 0.35);
   }
 }

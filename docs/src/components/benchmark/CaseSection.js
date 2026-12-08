@@ -2,14 +2,13 @@ import React from 'react';
 
 import styles from './styles.module.css';
 import ChartCard from './ChartCard';
-import MetricChips from './MetricChips';
 import {SummaryLine} from './Status';
 import {ComparisonTable, TrendTable} from './Tables';
 import {categoryTitle, summarizeComparisons} from '../../lib/benchmark/index.js';
 
 const SOURCE_BASE = 'https://github.com/rcore-os/tgoskits/tree/main/';
 
-/** One benchmark case: provenance, metric chips, then charts or tables. */
+/** One benchmark case: provenance, then charts or tables. */
 export default function CaseSection({
   benchmarkCase,
   provenance,
@@ -19,8 +18,6 @@ export default function CaseSection({
   windowStart,
   currentIndex,
   currentId,
-  referenceIds,
-  referenceIndices,
   hidden,
   onToggle,
   onShowAll,
@@ -29,7 +26,7 @@ export default function CaseSection({
   const someHidden = groups.some((entry) =>
     entry.items.some((item) => hidden.has(item.seriesId)),
   );
-  const shared = {windowBuilds, windowStart, currentId, referenceIds, hidden};
+  const shared = {windowBuilds, windowStart, currentId, hidden};
 
   return (
     <section className={styles.caseSection} id={`case-${benchmarkCase.id}`}>
@@ -71,8 +68,6 @@ export default function CaseSection({
         </div>
       </header>
 
-      <MetricChips groups={groups} hidden={hidden} onToggle={onToggle} />
-
       {view === 'charts' ? (
         <div className={styles.chartGrid}>
           {groups.map(({group, items}) => (
@@ -81,7 +76,6 @@ export default function CaseSection({
               group={group}
               items={items}
               currentIndex={currentIndex}
-              referenceIndices={referenceIndices}
               onToggle={onToggle}
               {...shared}
             />

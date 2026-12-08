@@ -2,82 +2,135 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  BASELINE_WINDOW,
   THRESHOLDS,
+  baselineOf,
   compareSeries,
-  referenceIndices,
   summarizeComparisons,
-  summarizeReference,
   windowBounds,
 } from './compare.js';
 
 const higher = (values) => ({id: 'm', direction: 'higher', values});
 const lower = (values) => ({id: 'm', direction: 'lower', values});
 
-test('referenceIndices selects the builds that form the baseline', () => {
-  assert.deepEqual(referenceIndices('auto', 7), [2, 3, 4, 5, 6]);
-  assert.deepEqual(referenceIndices('auto', 2), [0, 1]);
-  assert.deepEqual(referenceIndices('auto', 0), []);
-  assert.deepEqual(referenceIndices('auto', -1), []);
-  assert.deepEqual(referenceIndices('prev', 7), [6]);
-  assert.deepEqual(referenceIndices('prev', 0), []);
-  assert.deepEqual(referenceIndices('build', 7, 3), [3]);
-  assert.deepEqual(referenceIndices('build', 7, 7), []);
-  assert.deepEqual(referenceIndices('build', 7, null), []);
-  assert.equal(THRESHOLDS.referenceBuilds, 5);
+function range(start, end) {
+  const values = [];
+  for (let value = start; value <= end; value += 1) values.push(value);
+  return values;
+}
+
+test('baselineOf averages the ten valid points that end at the index', () => {
+  assert.equal(BASELINE_WINDOW, 10);
+  assert.equal(THRESHOLDS.stable, 0.05);
+  assert.equal(THRESHOLDS.regression, 0.1);
+
+  // Ten points 1..10 without the maximum and the minimum: the mean of 2..9.
+  assert.equal(baselineOf(range(1, 10), 9), 5.5);
+  // A longer series still uses only the ten points that end at `endIndex`.
+  assert.equal(baselineOf(range(1, 20), 9), 5.5);
+  // The last ten points 11..20 without 11 and 20: the mean of 12..19.
+  assert.equal(baselineOf(range(1, 20), 19), 15.5);
 });
 
-test('summarizeReference reports median and range of the reference values', () => {
-  assert.deepEqual(summarizeReference([]), {count: 0, median: null, min: null, max: null});
-  assert.deepEqual(summarizeReference([3, 1, 2]), {count: 3, median: 2, min: 1, max: 3});
-  assert.deepEqual(summarizeReference([1, 2, 3, 4]), {count: 4, median: 2.5, min: 1, max: 4});
-  assert.deepEqual(summarizeReference([null, 5, undefined]), {count: 1, median: 5, min: 5, max: 5});
+test('baselineOf uses every valid point when there are fewer than ten', () => {
+  assert.equal(baselineOf([10, 20, 30], 2), 20);
+  assert.equal(baselineOf([10, 20, 30, 40], 3), 25);
+  // One or two points carry no outlier, so they are averaged as they are.
+  assert.equal(baselineOf([7], 0), 7);
+  assert.equal(baselineOf([7, 9], 1), 8);
+  // One maximum and one minimum are dropped, even when they repeat.
+  assert.equal(baselineOf([1, 1, 10, 10], 3), 5.5);
 });
 
-test('a higher-is-better series is judged against the reference range', () => {
-  const stable = compareSeries(higher([100, 100, 100, 103]), 3, [0, 1, 2]);
+test('baselineOf skips nulls without shrinking the window', () => {
+  assert.equal(baselineOf([5, null, 5, null, 9, 1], 5), 5);
+  // A gap in front of ten valid points still leaves a full window.
+  assert.equal(baselineOf([null, ...range(1, 10)], 10), 5.5);
+  assert.equal(baselineOf([null, null, 4, 6], 3), 5);
+});
+
+test('baselineOf ignores everything after the index', () => {
+  // The page can pick a historic build as the current one.
+  assert.equal(baselineOf([100, 100, 100, 1000], 2), 100);
+  assert.equal(baselineOf([1, 2, 3, 4], 1), 1.5);
+  assert.equal(baselineOf(range(1, 20), 4), 3);
+});
+
+test('baselineOf has no value without a valid point', () => {
+  assert.equal(baselineOf([null, null], 1), null);
+  assert.equal(baselineOf([], 0), null);
+  assert.equal(baselineOf([1, 2], -1), null);
+  assert.equal(baselineOf([1, 2], 1.5), null);
+  assert.equal(baselineOf(null, 0), null);
+});
+
+test('baselineOf accepts an explicit window size', () => {
+  assert.equal(baselineOf(range(1, 5), 4, 3), 4);
+  assert.equal(baselineOf(range(1, 5), 4, 0), 3);
+});
+
+test('a higher-is-better series is judged against its own baseline', () => {
+  const stable = compareSeries(higher([100, 100, 100, 103]), 3);
   assert.equal(stable.status, 'stable');
   assert.equal(stable.delta, 0.03);
   assert.equal(stable.baseline, 100);
 
-  assert.equal(compareSeries(higher([100, 100, 100, 106]), 3, [0, 1, 2]).status, 'improved');
-  assert.equal(compareSeries(higher([100, 100, 100, 94]), 3, [0, 1, 2]).status, 'watch');
-  assert.equal(compareSeries(higher([100, 100, 100, 88]), 3, [0, 1, 2]).status, 'regressed');
-
-  // A wide reference range absorbs noise that a single median would flag.
-  assert.equal(compareSeries(higher([90, 100, 110, 92]), 3, [0, 1, 2]).status, 'stable');
-  assert.equal(compareSeries(higher([90, 100, 110, 84]), 3, [0, 1, 2]).status, 'watch');
-  assert.equal(compareSeries(higher([90, 100, 110, 78]), 3, [0, 1, 2]).status, 'regressed');
-  assert.equal(compareSeries(higher([90, 100, 110, 118]), 3, [0, 1, 2]).status, 'improved');
+  assert.equal(compareSeries(higher([100, 100, 100, 106]), 3).status, 'improved');
+  assert.equal(compareSeries(higher([100, 100, 100, 94]), 3).status, 'watch');
+  assert.equal(compareSeries(higher([100, 100, 100, 88]), 3).status, 'regressed');
+  // The thresholds are strict: exactly 5% is still stable, and exactly 10%
+  // is a watch rather than a regression.
+  assert.equal(compareSeries(higher([100, 100, 100, 105]), 3).status, 'stable');
+  assert.equal(compareSeries(higher([100, 100, 100, 90]), 3).status, 'watch');
 });
 
 test('a lower-is-better series inverts the direction', () => {
-  assert.equal(compareSeries(lower([100, 100, 100, 97]), 3, [0, 1, 2]).status, 'stable');
-  assert.equal(compareSeries(lower([100, 100, 100, 90]), 3, [0, 1, 2]).status, 'improved');
-  assert.equal(compareSeries(lower([100, 100, 100, 106]), 3, [0, 1, 2]).status, 'watch');
-  assert.equal(compareSeries(lower([100, 100, 100, 112]), 3, [0, 1, 2]).status, 'regressed');
+  assert.equal(compareSeries(lower([100, 100, 100, 97]), 3).status, 'stable');
+  assert.equal(compareSeries(lower([100, 100, 100, 90]), 3).status, 'improved');
+  assert.equal(compareSeries(lower([100, 100, 100, 106]), 3).status, 'watch');
+  assert.equal(compareSeries(lower([100, 100, 100, 112]), 3).status, 'regressed');
+});
+
+test('the baseline window includes the current point and resists one outlier', () => {
+  // Nine steady points and one collapse: the window drops the collapse and one
+  // steady point, so the baseline stays at the steady level.
+  const collapse = compareSeries(higher([100, 100, 100, 100, 100, 100, 100, 100, 100, 60]), 9);
+  assert.equal(collapse.baseline, 100);
+  assert.equal(collapse.status, 'regressed');
+
+  // One spike in the history does not move the baseline either.
+  const spike = compareSeries(higher([100, 100, 500, 100, 100, 100, 100, 100, 100, 100]), 9);
+  assert.equal(spike.baseline, 100);
+  assert.equal(spike.status, 'stable');
 });
 
 test('series without a baseline or a current value get their own status', () => {
-  const fresh = compareSeries(higher([1, 2, 3]), 0, []);
-  assert.equal(fresh.status, 'new');
-  assert.equal(fresh.delta, null);
-  assert.equal(fresh.baseline, null);
-
-  const absent = compareSeries(higher([1, 2, null]), 2, [0, 1]);
+  const absent = compareSeries(higher([1, 2, null]), 2);
   assert.equal(absent.status, 'absent');
   assert.equal(absent.current, null);
   assert.equal(absent.baseline, 1.5);
   assert.equal(absent.lastSeenIndex, 1);
 
-  const unknown = compareSeries({id: 'm', direction: 'neutral', values: [1, 2, 3]}, 2, [0, 1]);
+  const unknown = compareSeries({id: 'm', direction: 'neutral', values: [1, 2, 3]}, 2);
   assert.equal(unknown.status, 'neutral');
-  assert.equal(unknown.delta, 1);
+  assert.equal(unknown.delta, 0.5);
 
-  const zero = compareSeries(higher([0, 0, 5]), 2, [0, 1]);
+  const zero = compareSeries(higher([0, 0, 5]), 2);
   assert.equal(zero.status, 'stable');
   assert.equal(zero.delta, null);
 
-  assert.equal(compareSeries(higher([1, 2, 3]), -1, [0, 1]).status, 'absent');
+  assert.equal(compareSeries(higher([1, 2, 3]), -1).status, 'absent');
+  assert.equal(compareSeries(higher([1, 2, 3]), 7).status, 'absent');
+});
+
+test('a measured current value always has a baseline', () => {
+  // The window includes the current point, so a series that was measured at
+  // the current build always has a baseline and can never be `new`.
+  const single = compareSeries(higher([5]), 0);
+  assert.equal(single.baseline, 5);
+  assert.equal(single.delta, 0);
+  assert.equal(single.status, 'stable');
+  assert.notEqual(compareSeries(higher([1, 2, 3]), 2).status, 'new');
 });
 
 test('summarizeComparisons counts statuses and averages direction-adjusted ratios', () => {
@@ -120,13 +173,13 @@ test('the composite index is classified with the series thresholds', () => {
   );
 });
 
-test('windowBounds keeps the current build and its reference inside the chart', () => {
-  assert.deepEqual(windowBounds(20, [15, 16, 17, 18, 19], 10, 27), {start: 11, end: 20});
-  assert.deepEqual(windowBounds(2, [0, 1], 10, 27), {start: 0, end: 2});
-  // A later explicit baseline stretches the window so both stay visible.
-  assert.deepEqual(windowBounds(5, [20], 10, 27), {start: 5, end: 20});
-  assert.deepEqual(windowBounds(20, [15, 16, 17, 18, 19], 0, 27), {start: 0, end: 26});
-  assert.deepEqual(windowBounds(26, [], 10, 27), {start: 17, end: 26});
-  assert.deepEqual(windowBounds(-1, [], 10, 27), {start: 0, end: 26});
-  assert.deepEqual(windowBounds(0, [], 10, 0), {start: 0, end: -1});
+test('windowBounds ends the window at the current build', () => {
+  assert.deepEqual(windowBounds(20, 10, 27), {start: 11, end: 20});
+  assert.deepEqual(windowBounds(2, 10, 27), {start: 0, end: 2});
+  // Every build up to the current one, and nothing after it.
+  assert.deepEqual(windowBounds(5, 0, 27), {start: 0, end: 5});
+  assert.deepEqual(windowBounds(26, 10, 27), {start: 17, end: 26});
+  assert.deepEqual(windowBounds(-1, 10, 27), {start: 0, end: 26});
+  assert.deepEqual(windowBounds(30, 10, 27), {start: 0, end: 26});
+  assert.deepEqual(windowBounds(0, 10, 0), {start: 0, end: -1});
 });

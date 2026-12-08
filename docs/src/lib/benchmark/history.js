@@ -8,10 +8,18 @@
  * A metric name is a path: the first segment is the case, the last segment is
  * the series label and everything between them is the chart group. The unit
  * splits a group, because one chart can only show one unit.
+ *
+ * One metric per chart: a path and unit that hold more than one series give
+ * every series a chart of its own, so a chart only ever compares the same
+ * metric across systems. A case marked `aggregate` in the catalog keeps its
+ * repeated samples in one chart, and a case marked `disabled` contributes no
+ * metric at all.
  */
 
 import {
+  aggregatesSeries,
   caseCategory,
+  caseDefinition,
   caseDescription,
   caseTitle,
   compareCaseIds,
@@ -47,6 +55,9 @@ function readMetrics(entry) {
     if (metric === null || typeof metric !== 'object') continue;
     const {name, unit, value} = metric;
     if (typeof name !== 'string' || name === '' || !isFiniteNumber(value)) continue;
+    // A disabled case is not measured any more, so its metrics never enter the
+    // normalized data: no series, no group, no case, no CSV row.
+    if (caseDefinition(name.split('/')[0])?.disabled === true) continue;
     if (!values.has(name)) names.push(name);
     values.set(name, value);
     if (typeof unit === 'string' && unit !== '' && !units.has(name)) units.set(name, unit);
@@ -132,10 +143,24 @@ function buildSource(sourceId, entries) {
   const groups = new Map();
   const series = [];
   const seriesById = new Map();
+
+  // How many series every path and unit hold. A group that really carries more
+  // than one series gives every series a chart of its own, so a single-series
+  // group keeps its id and its title.
+  const sizeByGroup = new Map();
+  for (const name of order) {
+    const {path} = splitMetricName(name);
+    const baseId = `${path}|${unitsByName.get(name) ?? ''}`;
+    sizeByGroup.set(baseId, (sizeByGroup.get(baseId) ?? 0) + 1);
+  }
+
   for (const name of order) {
     const {caseId, label, path, subPath} = splitMetricName(name);
     const unit = unitsByName.get(name) ?? '';
-    const groupId = `${path}|${unit}`;
+    const baseId = `${path}|${unit}`;
+    // Repeated samples of one load are the only series that stay together.
+    const split = !aggregatesSeries(caseId) && (sizeByGroup.get(baseId) ?? 0) > 1;
+    const groupId = split ? `${baseId}|${label}` : baseId;
     const direction = directionOf(unit);
 
     let benchmarkCase = cases.get(caseId);
@@ -154,15 +179,17 @@ function buildSource(sourceId, entries) {
 
     let group = groups.get(groupId);
     if (!group) {
+      const title = groupTitle(caseId, subPath);
       group = {
         id: groupId,
         caseId,
         path,
         subPath,
-        title: groupTitle(caseId, subPath),
+        title: split ? `${title} · ${seriesLabel(label)}` : title,
         details: groupDetails(caseId, subPath),
         unit,
         direction,
+        aggregate: aggregatesSeries(caseId),
         seriesIds: [],
       };
       groups.set(groupId, group);

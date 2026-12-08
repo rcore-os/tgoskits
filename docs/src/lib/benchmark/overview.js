@@ -9,17 +9,16 @@
  */
 
 import {CATEGORIES, categoryTitle} from './catalog.js';
-import {compareSeries, referenceIndices, summarizeComparisons} from './compare.js';
+import {compareSeries, summarizeComparisons} from './compare.js';
 
 /** Builds each case trend covers. */
 export const OVERVIEW_WINDOW = 10;
 
 function comparisonsAt(source, benchmarkCase, index) {
-  const indices = referenceIndices('auto', index);
   const items = [];
   for (const seriesId of benchmarkCase.seriesIds) {
     const series = source.seriesById.get(seriesId);
-    if (series) items.push(compareSeries(series, index, indices));
+    if (series) items.push(compareSeries(series, index));
   }
   return items;
 }
@@ -65,9 +64,8 @@ function caseRow(source, benchmarkCase, windowSize) {
 
 function sourceSummary(source) {
   const lastIndex = source.builds.length - 1;
-  const indices = referenceIndices('auto', lastIndex);
   const summary = summarizeComparisons(
-    source.series.map((series) => compareSeries(series, lastIndex, indices)),
+    source.series.map((series) => compareSeries(series, lastIndex)),
   );
   return {
     id: source.id,

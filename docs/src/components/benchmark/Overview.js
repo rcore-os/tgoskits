@@ -6,7 +6,7 @@ import {
   baselineLabel,
   formatPercent,
   formatValue,
-  referenceThresholdText,
+  thresholdText,
 } from '../../lib/benchmark/index.js';
 
 const COMMIT_BASE = 'https://github.com/rcore-os/tgoskits/commit/';
@@ -66,8 +66,8 @@ export default function Overview({view, summary, regressions, onJump}) {
         />
         <Stat
           label="基线"
-          value={<span className={styles.statText}>{baselineLabel(view)}</span>}
-          note={referenceThresholdText()}
+          value={<span className={styles.statText}>{baselineLabel()}</span>}
+          note={thresholdText()}
         />
         <Stat
           label="综合变化"
@@ -81,7 +81,7 @@ export default function Overview({view, summary, regressions, onJump}) {
         <Stat
           label="指标状态"
           value={<StatusCounts counts={summary.counts} />}
-          note="相对基线区间的判定结果"
+          note="相对基线的判定结果"
         />
       </div>
 

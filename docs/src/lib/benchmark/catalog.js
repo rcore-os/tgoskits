@@ -6,6 +6,20 @@
  * still renders with a derived title, so a new benchmark shows up without a
  * catalog entry — the entry only adds a readable name, a category and the
  * link back to the check and the source directory that produce it.
+ *
+ * How the series of a case are drawn:
+ *
+ * - One metric per chart. As soon as a path and unit hold more than one series,
+ *   every series gets a chart of its own, so a chart only ever compares the
+ *   same metric across systems. A path that holds a single series keeps its
+ *   chart, its id and its title. The split id is `path|unit|label`, which lets
+ *   results of another source line up with it later.
+ * - `aggregate`: the series are repeated samples of the same load, so they stay
+ *   in one chart drawn as a mean line with its minimum–maximum band. This is
+ *   the only exception to the rule above.
+ * - `disabled`: the check no longer runs, so none of its metrics enter the
+ *   normalized data and no page, overview or CSV export shows the case. The
+ *   entry stays to record why the case is gone.
  */
 
 export const CATEGORIES = {
@@ -51,6 +65,8 @@ export const CASES = {
     category: 'virtualization',
     suite: {kind: 'ktest-board', package: 'axvm', test: 'task_switch'},
     source: 'benchmarks/axvisor/board-orangepi-5-plus/task-switch',
+    // index-0..29 are 30 rounds of the same measurement, not 30 metrics.
+    aggregate: true,
   },
   sysbench: {
     title: 'sysbench CPU 矩阵',
@@ -150,7 +166,7 @@ export const CASES = {
     suite: {kind: 'starry-app-board', board: 'aka-00-sg2002', cases: ['aka00-tennis-yolo']},
     source: 'benchmarks/starry/aka00-tennis-yolo',
     // The manifest keeps this check commented out until its toolchain download
-    // is fixed; the entry stays so historical data keeps its title.
+    // is fixed, so the case is hidden instead of shown with stale numbers.
     disabled: true,
   },
 };
@@ -202,6 +218,11 @@ export function directionOf(unit) {
 
 export function caseDefinition(caseId) {
   return CASES[caseId] ?? null;
+}
+
+/** Whether the series of a case are repeated samples drawn as one band. */
+export function aggregatesSeries(caseId) {
+  return CASES[caseId]?.aggregate === true;
 }
 
 export function caseTitle(caseId) {

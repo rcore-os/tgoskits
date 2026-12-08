@@ -59,7 +59,7 @@ export function ComparisonTable({groups, windowBuilds, windowStart, hidden}) {
 }
 
 function ComparisonRow({item, unit, color, values}) {
-  const {series, reference} = item;
+  const {series} = item;
   return (
     <tr>
       <td title={series.id}>
@@ -67,14 +67,7 @@ function ComparisonRow({item, unit, color, values}) {
         {series.title !== series.label && <span className={styles.mono}> {series.label}</span>}
       </td>
       <td className={styles.num}>{formatValue(item.current, unit)}</td>
-      <td className={styles.num}>
-        {formatValue(item.baseline, unit)}
-        {reference.count > 1 && (
-          <span className={styles.muted}>
-            （{formatValue(reference.min, unit)}–{formatValue(reference.max, unit)}）
-          </span>
-        )}
-      </td>
+      <td className={styles.num}>{formatValue(item.baseline, unit)}</td>
       <td className={styles.num}>{item.delta === null ? '—' : formatPercent(item.delta)}</td>
       <td>
         <StatusBadge status={item.status} />
@@ -93,7 +86,6 @@ export function TrendTable({
   windowBuilds,
   windowStart,
   currentId,
-  referenceIds,
   hidden,
 }) {
   const visible = items.filter((item) => !hidden.has(item.seriesId));
@@ -103,12 +95,7 @@ export function TrendTable({
   for (let position = windowBuilds.length - 1; position >= 0; position -= 1) {
     const build = windowBuilds[position];
     const index = windowStart + position;
-    const rowClass =
-      build.id === currentId
-        ? styles.rowCurrent
-        : referenceIds.includes(build.id)
-          ? styles.rowReference
-          : undefined;
+    const rowClass = build.id === currentId ? styles.rowCurrent : undefined;
     rows.push(
       <tr className={rowClass} key={build.id}>
         <th scope="row">#{build.index}</th>

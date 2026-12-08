@@ -8,11 +8,15 @@ import {
   STATUS_FILTERS,
   aggregateSeries,
   baselineLabel,
+  caseCategories,
+  casesOfCategory,
   chartLines,
+  matchesCategory,
   matchesStatus,
-  referenceThresholdText,
+  navCases,
   resolveView,
   selectSeries,
+  thresholdText,
 } from './view.js';
 
 function history(count = 12) {
@@ -33,17 +37,13 @@ function history(count = 12) {
 
 function comparisonsFor(view) {
   return new Map(
-    view.source.series.map((series) => [
-      series.id,
-      compareSeries(series, view.currentIndex, view.referenceIndices),
-    ]),
+    view.source.series.map((series) => [series.id, compareSeries(series, view.currentIndex)]),
   );
 }
 
 const emptyState = {
   source: '',
   build: '',
-  base: 'auto',
   window: '10',
   view: 'charts',
   status: 'all',
@@ -59,8 +59,6 @@ test('resolveView falls back to the first source and its newest build', () => {
   assert.equal(view.source.id, 'starry');
   assert.equal(view.currentIndex, 11);
   assert.equal(view.currentBuild.id, '2026-10-12~rev0011');
-  assert.equal(view.baseMode, 'auto');
-  assert.deepEqual(view.referenceIndices, [6, 7, 8, 9, 10]);
   assert.equal(view.windowSize, 10);
   assert.equal(view.windowStart, 2);
   assert.equal(view.windowEnd, 11);
@@ -68,48 +66,39 @@ test('resolveView falls back to the first source and its newest build', () => {
   assert.equal(view.view, 'charts');
   assert.equal(view.status, 'all');
   assert.equal(view.retired, false);
+  // The baseline is computed per series, so the view carries no baseline state.
+  assert.equal('baseMode' in view, false);
+  assert.equal('referenceIndices' in view, false);
 });
 
 test('resolveView ignores stale or unknown state', () => {
   const sources = history();
   const view = resolveView(
-    {...emptyState, source: 'axvisor', build: 'nope', base: 'nope', window: '7', view: 'grid', status: 'bad'},
+    {...emptyState, source: 'axvisor', build: 'nope', window: '7', view: 'grid', status: 'bad'},
     sources,
   );
   assert.equal(view.source.id, 'starry');
   assert.equal(view.currentIndex, 11);
-  assert.equal(view.baseMode, 'auto');
   assert.equal(view.windowSize, 10);
   assert.equal(view.view, 'charts');
   assert.equal(view.status, 'all');
   assert.equal(resolveView(emptyState, []), null);
 });
 
-test('resolveView honours an explicit build and baseline', () => {
+test('resolveView honours an explicit build and ends the window there', () => {
   const sources = history();
   const older = resolveView({...emptyState, build: '2026-10-06~rev0005'}, sources);
   assert.equal(older.currentIndex, 5);
-  assert.deepEqual(older.referenceIndices, [0, 1, 2, 3, 4]);
   assert.equal(older.windowStart, 0);
   assert.equal(older.windowEnd, 5);
+  assert.equal(older.windowBuilds.at(-1).id, '2026-10-06~rev0005');
 
-  const previous = resolveView({...emptyState, build: '2026-10-06~rev0005', base: 'prev'}, sources);
-  assert.equal(previous.baseMode, 'prev');
-  assert.deepEqual(previous.referenceIndices, [4]);
-
-  const explicit = resolveView(
-    {...emptyState, build: '2026-10-06~rev0005', base: '2026-10-02~rev0001'},
-    sources,
-  );
-  assert.equal(explicit.baseMode, 'build');
-  assert.equal(explicit.baseIndex, 1);
-  assert.deepEqual(explicit.referenceIndices, [1]);
-
-  // A baseline that is the current build, or no longer exists, is not usable.
-  const same = resolveView({...emptyState, build: '2026-10-06~rev0005', base: '2026-10-06~rev0005'}, sources);
-  assert.equal(same.baseMode, 'auto');
-  const missing = resolveView({...emptyState, base: 'gone'}, sources);
-  assert.equal(missing.baseMode, 'auto');
+  // Builds after the current one never enter the window.
+  const middle = resolveView({...emptyState, build: '2026-10-08~rev0007', window: '0'}, sources);
+  assert.equal(middle.currentIndex, 7);
+  assert.equal(middle.windowStart, 0);
+  assert.equal(middle.windowEnd, 7);
+  assert.equal(middle.windowBuilds.length, 8);
 });
 
 test('resolveView accepts the window sizes the page offers', () => {
@@ -121,15 +110,12 @@ test('resolveView accepts the window sizes the page offers', () => {
   assert.ok(STATUS_FILTERS.includes('changed'));
 });
 
-test('baselineLabel names the baseline the page compares against', () => {
-  const sources = history();
-  assert.equal(baselineLabel(resolveView(emptyState, sources)), '最近 5 次构建的中位数');
-  assert.equal(baselineLabel(resolveView({...emptyState, base: 'prev'}, sources)), '上一次构建');
+test('baselineLabel and thresholdText state the rules the page uses', () => {
+  assert.equal(baselineLabel(), '截至当前构建最近 10 个有效数据点去掉一个最大值和一个最小值后的平均');
   assert.equal(
-    baselineLabel(resolveView({...emptyState, base: '2026-10-02~rev0001'}, sources)),
-    '#2 · 2026-10-02 · rev0001',
+    thresholdText(),
+    '劣化超过 10% 标为退化，超过 5% 标为关注，改善超过 5% 标为改善，其余视为持平',
   );
-  assert.equal(baselineLabel(resolveView({...emptyState, build: '2026-10-01~rev0000'}, sources)), '没有可用的基线构建');
 });
 
 test('matchesStatus implements the status filter', () => {
@@ -150,6 +136,9 @@ test('selectSeries hides metrics the current build did not measure', () => {
   const visible = selectSeries(view.source.cases.find((item) => item.id === 'new'), comparisons);
   assert.deepEqual(visible.map((entry) => entry.group.id), ['new/case|ns']);
   assert.deepEqual(visible[0].items.map((item) => item.seriesId), ['new/case/y']);
+  // Six valid points 6..11 without 6 and 11 give a baseline of 8.5, so the
+  // latest value 11 is far above it for a lower-is-better metric.
+  assert.equal(visible[0].items[0].baseline, 8.5);
   assert.equal(visible[0].items[0].status, 'regressed');
 
   const old = view.source.cases.find((item) => item.id === 'old');
@@ -164,6 +153,10 @@ test('selectSeries applies status and search filters', () => {
   const sysbench = view.source.cases.find((item) => item.id === 'sysbench');
   const wakeup = view.source.cases.find((item) => item.id === 'wakeup');
 
+  // The last ten points 102..111 without 102 and 111 give 106.5, which the
+  // latest value 111 beats by 4.2%: still stable.
+  assert.equal(comparisons.get('sysbench/cpu-1').baseline, 106.5);
+  assert.equal(comparisons.get('sysbench/cpu-1').status, 'stable');
   assert.deepEqual(selectSeries(sysbench, comparisons, {status: 'regressed'}), []);
   assert.equal(selectSeries(sysbench, comparisons, {status: 'stable'})[0].items.length, 1);
   assert.deepEqual(selectSeries(wakeup, comparisons, {status: 'changed'}), []);
@@ -171,6 +164,87 @@ test('selectSeries applies status and search filters', () => {
   assert.equal(selectSeries(sysbench, comparisons, {query: 'CPU'})[0].items.length, 1);
   assert.equal(selectSeries(sysbench, comparisons, {query: 'p50'}).length, 0);
   assert.equal(selectSeries(wakeup, comparisons, {query: 'P50'})[0].items.length, 1);
+});
+
+test('caseCategories lists the categories the current build measures', () => {
+  const options = [
+    {id: 'wakeup', category: 'scheduling', present: true},
+    {id: 'hackbench', category: 'scheduling', present: true},
+    {id: 'sysbench', category: 'cpu', present: true},
+    {id: 'block-io', category: 'storage', present: false},
+    {id: 'ivc-bench', category: 'virtualization', present: true},
+    {id: 'mystery', category: 'zzz-unknown', present: true},
+  ];
+  // Catalog order first, unknown categories last; a category without a
+  // measured case is left out.
+  assert.deepEqual(caseCategories(options), [
+    {id: 'virtualization', title: '虚拟化', count: 1},
+    {id: 'scheduling', title: '调度与延迟', count: 2},
+    {id: 'cpu', title: 'CPU', count: 1},
+    {id: 'zzz-unknown', title: '其他', count: 1},
+  ]);
+  assert.deepEqual(caseCategories([]), []);
+  assert.deepEqual(caseCategories([{id: 'old', category: 'cpu', present: false}]), []);
+});
+
+test('caseCategories keeps the selected category when the build has no data', () => {
+  const options = [
+    {id: 'wakeup', category: 'scheduling', present: true},
+    {id: 'block-io', category: 'storage', present: false},
+  ];
+  // Picking a historic build must not drop the category the page is filtered
+  // to; it stays listed with a count of zero so the tree can say so.
+  assert.deepEqual(caseCategories(options, {selected: 'storage'}), [
+    {id: 'scheduling', title: '调度与延迟', count: 1},
+    {id: 'storage', title: '文件系统与块设备', count: 0},
+  ]);
+  // A selected category the source never had is listed as well.
+  assert.deepEqual(caseCategories(options, {selected: 'network'}), [
+    {id: 'scheduling', title: '调度与延迟', count: 1},
+    {id: 'network', title: '网络', count: 0},
+  ]);
+  assert.deepEqual(caseCategories(options, {selected: 'scheduling'}), [
+    {id: 'scheduling', title: '调度与延迟', count: 1},
+  ]);
+  assert.deepEqual(caseCategories(options, {selected: ''}), caseCategories(options));
+});
+
+test('navCases hides cases the current build did not measure', () => {
+  const options = [
+    {id: 'wakeup', category: 'scheduling', present: true},
+    {id: 'iperf3', category: 'network', present: false},
+    {id: 'block-io', category: 'storage', present: false},
+  ];
+  // A retired case would only lead to an empty page, so it is left out.
+  assert.deepEqual(navCases(options, '').map((option) => option.id), ['wakeup']);
+  // Including retired metrics lists them again, exactly like the filter does.
+  assert.deepEqual(
+    navCases(options, '', {retired: true}).map((option) => option.id),
+    ['wakeup', 'iperf3', 'block-io'],
+  );
+  // The selected case always stays, so the tree still shows where the page is.
+  assert.deepEqual(
+    navCases(options, '', {selected: 'iperf3'}).map((option) => option.id),
+    ['wakeup', 'iperf3'],
+  );
+  assert.deepEqual(navCases(options, 'storage'), []);
+  assert.deepEqual(
+    navCases(options, 'storage', {selected: 'block-io'}).map((option) => option.id),
+    ['block-io'],
+  );
+});
+
+test('matchesCategory and casesOfCategory filter by the selected category', () => {
+  const options = [
+    {id: 'wakeup', category: 'scheduling'},
+    {id: 'sysbench', category: 'cpu'},
+  ];
+  assert.equal(matchesCategory('cpu', ''), true);
+  assert.equal(matchesCategory('cpu', 'cpu'), true);
+  assert.equal(matchesCategory('cpu', 'network'), false);
+  assert.deepEqual(casesOfCategory(options, '').map((option) => option.id), ['wakeup', 'sysbench']);
+  assert.deepEqual(casesOfCategory(options, 'cpu').map((option) => option.id), ['sysbench']);
+  assert.deepEqual(casesOfCategory(options, 'network'), []);
 });
 
 test('aggregateSeries reduces many series to mean and range per build', () => {
@@ -186,15 +260,11 @@ test('aggregateSeries reduces many series to mean and range per build', () => {
   assert.deepEqual(aggregateSeries([]), {mean: [], min: [], max: []});
 });
 
-test('referenceThresholdText explains the thresholds', () => {
-  assert.equal(referenceThresholdText(), '基线区间外 5% 以内视为持平，劣化超过 10% 标为退化');
-});
-
-test('chartLines keeps colour slots and hidden flags stable', () => {
+test('chartLines keeps colour slots, directions and hidden flags stable', () => {
   const items = [
-    {seriesId: 'one', series: {title: 'One', values: [1, 2]}, baseline: 1},
-    {seriesId: 'two', series: {title: 'Two', values: [3, 4]}, baseline: 3},
-    {seriesId: 'three', series: {title: 'Three', values: [5, 6]}, baseline: 5},
+    {seriesId: 'one', series: {title: 'One', values: [1, 2]}, direction: 'higher', baseline: 1},
+    {seriesId: 'two', series: {title: 'Two', values: [3, 4]}, direction: 'lower', baseline: 3},
+    {seriesId: 'three', series: {title: 'Three', values: [5, 6]}, direction: 'neutral', baseline: 5},
   ];
 
   const all = chartLines(items, new Set(), ['a', 'b', 'c']);
@@ -205,6 +275,7 @@ test('chartLines keeps colour slots and hidden flags stable', () => {
     title: 'Two',
     color: 'b',
     values: [3, 4],
+    direction: 'lower',
     baseline: 3,
     hidden: false,
   });

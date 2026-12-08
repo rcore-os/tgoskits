@@ -19,22 +19,37 @@ const MARGIN = {top: 20, right: 16, bottom: 42, left: 52};
 const COMMIT_BASE = 'https://github.com/rcore-os/tgoskits/commit/';
 
 /**
+ * A point is worse than the baseline when it sits on the bad side of it in the
+ * direction of the metric. A metric without a direction never counts, and a
+ * point equal to the baseline is not worse.
+ */
+function isWorseThanBaseline(value, baseline, direction) {
+  if (!isFiniteNumber(value) || !isFiniteNumber(baseline)) return false;
+  if (direction === 'higher') return value < baseline;
+  if (direction === 'lower') return value > baseline;
+  return false;
+}
+
+/**
  * Trend chart for one group of series over a window of builds.
  *
- * `lines` are the drawn `{id, title, color, values, baseline, hidden}` with
- * values aligned to `builds`. `legendLines` defaults to `lines` and may list
- * more series, so a hidden series can still be switched back on from the
- * legend. `band` replaces the lines with an aggregated
- * `{color, mean, min, max, baseline}` when a group has too many series to
- * read as lines. The current build and the reference builds are marked so a
- * comparison is visible without reading the tooltip.
+ * `lines` are the drawn `{id, title, color, values, direction, baseline,
+ * hidden}` with values aligned to `builds`. `legendLines` defaults to `lines`
+ * and may list more series, so a hidden series can still be switched back on
+ * from the legend. `band` replaces the lines with an aggregated
+ * `{color, mean, min, max, baseline, direction}` when a group has too many
+ * series to read as lines.
+ *
+ * Every line carries its own baseline, drawn as a dashed horizontal line in
+ * the colour of the line, and the points that are worse than it are marked in
+ * red. With every line switched off the frame, the axes and the legend stay,
+ * so a series can be switched back on.
  */
 export default function TrendChart({
   builds,
   lines,
   band,
   currentId,
-  referenceIds,
   unit,
   height = 240,
   onToggle,
@@ -67,18 +82,35 @@ export default function TrendChart({
     [count, plotWidth],
   );
 
+  const allLines = legendLines ?? lines;
+  const allHidden = !band && lines.length === 0;
+
   const scale = useMemo(() => {
     const values = [];
+    const push = (value) => {
+      if (isFiniteNumber(value)) values.push(value);
+    };
     for (const line of lines) {
-      for (const value of line.values) if (isFiniteNumber(value)) values.push(value);
+      for (const value of line.values) push(value);
+      // The baseline is drawn, so it has to fit inside the axis as well.
+      push(line.baseline);
     }
     if (band) {
-      for (const value of band.min) if (isFiniteNumber(value)) values.push(value);
-      for (const value of band.max) if (isFiniteNumber(value)) values.push(value);
+      for (const value of band.min) push(value);
+      for (const value of band.max) push(value);
+      push(band.baseline);
+    }
+    if (values.length === 0) {
+      // Every line is switched off: keep the range of all of them, so the
+      // frame does not jump when the last line is hidden.
+      for (const line of allLines) {
+        for (const value of line.values) push(value);
+        push(line.baseline);
+      }
     }
     if (values.length === 0) return null;
     return niceScale(Math.min(...values), Math.max(...values), 5);
-  }, [lines, band]);
+  }, [lines, band, allLines]);
 
   const yAt = useCallback(
     (value) => {
@@ -90,13 +122,6 @@ export default function TrendChart({
   );
 
   const currentIndex = builds.findIndex((build) => build.id === currentId);
-  const referenceIndices = useMemo(
-    () =>
-      builds
-        .map((build, index) => (referenceIds.includes(build.id) ? index : -1))
-        .filter((index) => index >= 0),
-    [builds, referenceIds],
-  );
 
   const xLabels = useMemo(() => {
     if (count === 0) return [];
@@ -138,7 +163,13 @@ export default function TrendChart({
   const rows = [];
   if (activeBuild) {
     for (const line of lines) {
-      rows.push({key: line.id, title: line.title, color: line.color, value: line.values[active], baseline: line.baseline});
+      rows.push({
+        key: line.id,
+        title: line.title,
+        color: line.color,
+        value: line.values[active],
+        baseline: line.baseline,
+      });
     }
     if (band) {
       rows.push({key: 'mean', title: '均值', color: band.color, value: band.mean[active], baseline: band.baseline});
@@ -147,13 +178,25 @@ export default function TrendChart({
     }
   }
 
-  const rangeStart = referenceIndices.length > 1 ? Math.min(...referenceIndices) : null;
-  const rangeEnd = referenceIndices.length > 1 ? Math.max(...referenceIndices) : null;
-  const singleReference = referenceIndices.length === 1 ? referenceIndices[0] : null;
-
   const description = `${count} 次构建的趋势图，最新值 ${
-    lines[0] ? formatValue(lines[0].values[count - 1], unit) : '—'
+    allLines[0] ? formatValue(allLines[0].values[count - 1], unit) : '—'
   }`;
+
+  const renderPoints = (values, color, baseline, direction, keyPrefix) =>
+    values.map((value, index) => {
+      if (!isFiniteNumber(value)) return null;
+      const worse = isWorseThanBaseline(value, baseline, direction);
+      return (
+        <circle
+          key={`${keyPrefix}-${index}`}
+          className={worse ? styles.pointBelow : styles.point}
+          cx={xAt(index)}
+          cy={yAt(value)}
+          r={index === currentIndex ? 4 : index === active ? 3.5 : 2.5}
+          style={worse ? undefined : {fill: color}}
+        />
+      );
+    });
 
   return (
     <div
@@ -175,24 +218,6 @@ export default function TrendChart({
           ref={svgRef}
           viewBox={`0 0 ${width} ${height}`}
           aria-hidden="true">
-          {rangeStart !== null && (
-            <>
-              <rect
-                className={styles.referenceBand}
-                x={xAt(rangeStart)}
-                y={MARGIN.top}
-                width={Math.max(1, xAt(rangeEnd) - xAt(rangeStart))}
-                height={plotHeight}
-              />
-              <text
-                className={styles.markerLabel}
-                data-kind="reference"
-                x={xAt(rangeStart) + 4}
-                y={MARGIN.top - 6}>
-                基线区间
-              </text>
-            </>
-          )}
           {scale.ticks.map((tick) => (
             <g key={tick}>
               <line
@@ -229,24 +254,6 @@ export default function TrendChart({
               </text>
             </g>
           ))}
-          {singleReference !== null && (
-            <>
-              <line
-                className={styles.referenceMarker}
-                x1={xAt(singleReference)}
-                x2={xAt(singleReference)}
-                y1={MARGIN.top}
-                y2={bottom}
-              />
-              <text
-                className={styles.markerLabel}
-                data-kind="reference"
-                x={xAt(singleReference) + 4}
-                y={MARGIN.top - 6}>
-                基线
-              </text>
-            </>
-          )}
           {currentIndex >= 0 && (
             <>
               <line
@@ -266,39 +273,40 @@ export default function TrendChart({
               </text>
             </>
           )}
+          {band && isFiniteNumber(band.baseline) && (
+            <line
+              className={styles.baselineLine}
+              x1={MARGIN.left}
+              x2={MARGIN.left + plotWidth}
+              y1={yAt(band.baseline)}
+              y2={yAt(band.baseline)}
+              style={{stroke: band.color}}
+            />
+          )}
+          {lines.map((line) =>
+            isFiniteNumber(line.baseline) ? (
+              <line
+                key={`baseline-${line.id}`}
+                className={styles.baselineLine}
+                x1={MARGIN.left}
+                x2={MARGIN.left + plotWidth}
+                y1={yAt(line.baseline)}
+                y2={yAt(line.baseline)}
+                style={{stroke: line.color}}
+              />
+            ) : null,
+          )}
           {band && (
             <g>
               <path className={styles.band} d={bandPath(band.min, band.max, xAt, yAt)} style={{fill: band.color}} />
               <path className={styles.line} d={linePath(band.mean, xAt, yAt)} style={{stroke: band.color}} />
-              {band.mean.map((value, index) =>
-                isFiniteNumber(value) ? (
-                  <circle
-                    key={index}
-                    className={styles.point}
-                    cx={xAt(index)}
-                    cy={yAt(value)}
-                    r={index === currentIndex ? 4 : index === active ? 3.5 : 2.5}
-                    style={{fill: band.color}}
-                  />
-                ) : null,
-              )}
+              {renderPoints(band.mean, band.color, band.baseline, band.direction, 'band')}
             </g>
           )}
           {lines.map((line) => (
             <g key={line.id}>
               <path className={styles.line} d={linePath(line.values, xAt, yAt)} style={{stroke: line.color}} />
-              {line.values.map((value, index) =>
-                isFiniteNumber(value) ? (
-                  <circle
-                    key={index}
-                    className={styles.point}
-                    cx={xAt(index)}
-                    cy={yAt(value)}
-                    r={index === currentIndex ? 4 : index === active ? 3.5 : 2.5}
-                    style={{fill: line.color}}
-                  />
-                ) : null,
-              )}
+              {renderPoints(line.values, line.color, line.baseline, line.direction, line.id)}
             </g>
           ))}
           {active !== null && (
@@ -312,7 +320,8 @@ export default function TrendChart({
           )}
         </svg>
       )}
-      {activeBuild && (
+      {allHidden && scale && <p className={styles.chartHint}>已在图例中取消全部指标</p>}
+      {activeBuild && rows.length > 0 && (
         <div
           className={styles.tooltip}
           data-side={xAt(active) > width * 0.6 ? 'left' : 'right'}
@@ -324,7 +333,6 @@ export default function TrendChart({
               {activeBuild.shortRevision}
             </a>
             {activeBuild.id === currentId && <span className={styles.tag} data-kind="current">当前</span>}
-            {referenceIds.includes(activeBuild.id) && <span className={styles.tag} data-kind="reference">基线</span>}
           </div>
           <div className={styles.tooltipRows}>
             {rows.map((row) => (
@@ -343,7 +351,7 @@ export default function TrendChart({
         </div>
       )}
       <div className={styles.legendBar}>
-        {(legendLines ?? lines).map((line) =>
+        {allLines.map((line) =>
           onToggle ? (
             <button
               key={line.id}
@@ -374,6 +382,14 @@ export default function TrendChart({
             </span>
           </>
         )}
+        <span className={styles.legendNote}>
+          <span className={styles.swatchDashed} />
+          虚线 = 基线
+        </span>
+        <span className={styles.legendNote}>
+          <span className={styles.swatchDot} />
+          红点 = 劣于基线
+        </span>
       </div>
     </div>
   );

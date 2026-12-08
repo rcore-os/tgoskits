@@ -17,7 +17,9 @@ import {chartAnchor} from '../../lib/benchmark/geometry.js';
 /**
  * One chart per metric group. A group with more series than a chart can
  * carry is drawn as the mean with its minimum–maximum band instead of one
- * line per series; the chips and the table still list every series.
+ * line per series; the table still lists every series. With every series
+ * switched off the card keeps its frame and its legend, so a series can be
+ * switched back on.
  */
 export default function ChartCard({
   group,
@@ -26,18 +28,18 @@ export default function ChartCard({
   windowStart,
   currentIndex,
   currentId,
-  referenceIds,
-  referenceIndices,
   hidden,
   onToggle,
 }) {
   const visible = items.filter((item) => !hidden.has(item.seriesId));
-  if (visible.length === 0) return null;
 
   const windowLength = windowBuilds.length;
   const slice = (values) => values.slice(windowStart, windowStart + windowLength);
   const summary = summarizeComparisons(visible);
   const tooMany = visible.length > MAX_CHART_LINES;
+  // A group whose series are repeated samples of one load is always drawn as
+  // the mean with its band, however few series it holds.
+  const aggregated = group.aggregate === true || tooMany;
 
   // Every series keeps its colour slot and its hidden flag, so hiding one
   // never recolours the rest and the legend can still list it.
@@ -48,12 +50,11 @@ export default function ChartCard({
 
   let lines = [];
   let band = null;
-  if (tooMany) {
+  if (aggregated) {
     const aggregated = aggregateSeries(visible.map((item) => item.series));
     const mean = compareSeries(
       {id: `${group.id}|mean`, direction: group.direction, values: aggregated.mean},
       currentIndex,
-      referenceIndices,
     );
     band = {
       color: SERIES_COLORS[0],
@@ -61,6 +62,7 @@ export default function ChartCard({
       min: slice(aggregated.min),
       max: slice(aggregated.max),
       baseline: mean.baseline,
+      direction: group.direction,
     };
   } else {
     lines = series.filter((line) => !line.hidden);
@@ -87,14 +89,15 @@ export default function ChartCard({
         lines={lines}
         band={band}
         currentId={currentId}
-        referenceIds={referenceIds}
         unit={group.unit}
         onToggle={onToggle}
-        legendLines={tooMany ? undefined : series}
+        legendLines={aggregated ? undefined : series}
       />
-      {tooMany && (
+      {aggregated && (
         <p className={styles.chartMeta}>
-          该组有 {visible.length} 个指标，图表显示它们的均值与最小–最大区间；逐项数值见上方胶囊和表格视图。
+          {group.aggregate
+            ? `该组的 ${visible.length} 条折线是同一负载的重复采样，图表显示它们的均值与最小–最大区间；逐项数值见表格视图。`
+            : `该组有 ${visible.length} 个指标，图表显示它们的均值与最小–最大区间；逐项数值见表格视图。`}
         </p>
       )}
     </article>

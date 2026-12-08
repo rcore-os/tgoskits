@@ -1,4 +1,16 @@
 export {
+  ALERT_HISTORY_WINDOW,
+  ALERT_RANGES,
+  ALERT_STATUSES,
+  alertDates,
+  alertHistory,
+  collectAlerts,
+  countAlerts,
+  groupAlertsByDate,
+  latestAlertDate,
+  summarizeAlerts,
+} from './alerts.js';
+export {
   BOARDS,
   CASES,
   CATEGORIES,
@@ -15,14 +27,15 @@ export {
   groupTitleParts,
   matchChecks,
   seriesLabel,
+  aggregatesSeries,
 } from './catalog.js';
 export {
+  BASELINE_WINDOW,
   STATUSES,
   THRESHOLDS,
+  baselineOf,
   compareSeries,
-  referenceIndices,
   summarizeComparisons,
-  summarizeReference,
   windowBounds,
 } from './compare.js';
 export {comparisonCsv} from './csv.js';
@@ -50,7 +63,7 @@ export {
   summarizeCategories,
   summarizeSources,
 } from './overview.js';
-export {VIEW_DEFAULTS, readState, writeState} from './url.js';
+export {PAGES, VIEW_DEFAULTS, readState, writeState} from './url.js';
 export {
   MAX_CHART_LINES,
   STATUS_FILTERS,
@@ -58,9 +71,13 @@ export {
   WINDOW_SIZES,
   aggregateSeries,
   baselineLabel,
+  caseCategories,
+  casesOfCategory,
   chartLines,
+  matchesCategory,
   matchesStatus,
-  referenceThresholdText,
+  navCases,
   resolveView,
   selectSeries,
+  thresholdText,
 } from './view.js';

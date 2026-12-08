@@ -107,8 +107,9 @@ test('caseTrend compares every build of the window against its own baseline', ()
   const trend = caseTrend(axvisor, benchmarkCase);
 
   assert.equal(trend.length, 8);
-  assert.equal(trend[0], null);
-  assert.deepEqual(trend.slice(1, 7), [1, 1, 1, 1, 1, 1]);
+  // The baseline window includes the build itself, so even the first build
+  // has a baseline and a score of 1.
+  assert.deepEqual(trend.slice(0, 7), [1, 1, 1, 1, 1, 1, 1]);
   assert.ok(Math.abs(trend[7] - Math.sqrt(0.8)) < 1e-9);
 
   assert.equal(caseTrend(axvisor, benchmarkCase, 3).length, 3);

@@ -6,7 +6,6 @@
  */
 
 export const VIEW_DEFAULTS = {
-  base: 'auto',
   window: '10',
   view: 'charts',
   status: 'all',
@@ -14,7 +13,12 @@ export const VIEW_DEFAULTS = {
   retired: false,
   cases: '',
   envs: '',
+  cat: '',
+  page: '',
 };
+
+/** The pages the query string can ask for besides a source or the overview. */
+export const PAGES = ['', 'alerts'];
 
 /** One id, or an empty string. A link that still lists several keeps the first. */
 function readOne(params, key) {
@@ -25,10 +29,10 @@ function readOne(params, key) {
 
 export function readState(search) {
   const params = new URLSearchParams(search ?? '');
+  const page = params.get('page') ?? '';
   return {
     source: params.get('source') ?? '',
     build: params.get('build') ?? '',
-    base: params.get('base') ?? VIEW_DEFAULTS.base,
     window: params.get('window') ?? VIEW_DEFAULTS.window,
     view: params.get('view') ?? VIEW_DEFAULTS.view,
     status: params.get('status') ?? VIEW_DEFAULTS.status,
@@ -36,6 +40,9 @@ export function readState(search) {
     retired: params.get('retired') === '1',
     cases: readOne(params, 'cases'),
     envs: readOne(params, 'envs'),
+    cat: readOne(params, 'cat'),
+    // An unknown page falls back to the source view, never to a broken one.
+    page: PAGES.includes(page) ? page : VIEW_DEFAULTS.page,
   };
 }
 
@@ -55,10 +62,10 @@ export function writeState(state, defaults = {}) {
   const fallback = {...VIEW_DEFAULTS, ...defaults};
   const parts = [];
   const put = (key, value) => parts.push(`${key}=${encode(value)}`);
+  if (state.page) put('page', state.page);
   // The source is always explicit so a shared link names the system it shows.
   if (state.source) put('source', state.source);
   if (state.build && state.build !== fallback.build) put('build', state.build);
-  if (state.base !== fallback.base) put('base', state.base);
   if (state.window !== fallback.window) put('window', state.window);
   if (state.view !== fallback.view) put('view', state.view);
   if (state.status !== fallback.status) put('status', state.status);
@@ -66,5 +73,6 @@ export function writeState(state, defaults = {}) {
   if (state.retired) put('retired', '1');
   if (state.cases) put('cases', state.cases);
   if (state.envs) put('envs', state.envs);
+  if (state.cat) put('cat', state.cat);
   return parts.join('&');
 }

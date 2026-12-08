@@ -2,7 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  CASES,
+  aggregatesSeries,
   caseCategory,
+  caseDefinition,
   caseTitle,
   compareCaseIds,
   describeProvenance,
@@ -88,6 +91,29 @@ test('case metadata falls back to derived values for unknown cases', () => {
   assert.equal(caseCategory('sysbench'), 'cpu');
   assert.equal(caseTitle('brand-new'), 'brand-new');
   assert.equal(caseCategory('brand-new'), 'other');
+});
+
+test('the catalog only marks the repeated-sample case and the hidden case', () => {
+  // One metric per chart is the default, so no case carries a split flag.
+  for (const [caseId, definition] of Object.entries(CASES)) {
+    assert.equal('splitSeries' in definition, false, caseId);
+  }
+  // Repeated samples of one load: one mean line with its band.
+  assert.equal(aggregatesSeries('task-switch'), true);
+  for (const caseId of Object.keys(CASES)) {
+    if (caseId === 'task-switch') continue;
+    assert.equal(aggregatesSeries(caseId), false, caseId);
+  }
+  assert.equal(aggregatesSeries('brand-new'), false);
+
+  // A disabled case stays in the catalog but never reaches the page.
+  assert.equal(caseDefinition('tennis-yolo').disabled, true);
+  assert.equal(caseTitle('tennis-yolo'), 'TPU YOLO 推理');
+  for (const caseId of Object.keys(CASES)) {
+    if (caseId === 'tennis-yolo') continue;
+    assert.equal(caseDefinition(caseId).disabled ?? false, false, caseId);
+  }
+  assert.equal(caseDefinition('brand-new'), null);
 });
 
 test('compareCaseIds keeps catalog order and sorts unknown cases', () => {

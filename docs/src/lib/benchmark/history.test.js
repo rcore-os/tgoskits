@@ -154,3 +154,207 @@ test('build helpers resolve ids and labels', () => {
   assert.equal(sourceTitle('starry'), 'StarryOS');
   assert.equal(sourceTitle('other'), 'other');
 });
+
+test('a group with several series gives every series a chart of its own', () => {
+  const [source] = normalizeHistory({
+    starry: [
+      {
+        date: '2026-10-27',
+        revision: 'cccccccccccc',
+        metrics: [
+          {name: 'block-io/write', unit: 'MiB/s', value: 10},
+          {name: 'block-io/fsync', unit: 'MiB/s', value: 20},
+          {name: 'block-io/read', unit: 'MiB/s', value: 30},
+        ],
+      },
+    ],
+  });
+  const blockIo = source.cases.find((item) => item.id === 'block-io');
+  assert.deepEqual(blockIo.groups.map((group) => group.id), [
+    'block-io|MiB/s|write',
+    'block-io|MiB/s|fsync',
+    'block-io|MiB/s|read',
+  ]);
+  assert.deepEqual(blockIo.groups.map((group) => group.title), [
+    '块设备 I/O · write',
+    '块设备 I/O · fsync',
+    '块设备 I/O · read',
+  ]);
+  assert.deepEqual(blockIo.groups.map((group) => group.seriesIds), [
+    ['block-io/write'],
+    ['block-io/fsync'],
+    ['block-io/read'],
+  ]);
+  assert.deepEqual(blockIo.groups.map((group) => group.aggregate), [false, false, false]);
+  // A series points at the group it is drawn in, so a jump lands on its chart.
+  assert.equal(source.seriesById.get('block-io/fsync').groupId, 'block-io|MiB/s|fsync');
+  assert.equal(source.seriesById.get('block-io/fsync').caseId, 'block-io');
+});
+
+test('a group with a single series keeps its id and its title', () => {
+  const [source] = normalizeHistory({
+    starry: [
+      {
+        date: '2026-10-27',
+        revision: 'cccccccccccc',
+        metrics: [
+          {name: 'uvc-rknn/decode_ms_p50', unit: 'ms', value: 4},
+          {name: 'uvc-rknn/infer_ms_p50', unit: 'ms', value: 8},
+          {name: 'uvc-rknn/capture_fps', unit: 'frames/s', value: 30},
+        ],
+      },
+    ],
+  });
+  const rknn = source.cases.find((item) => item.id === 'uvc-rknn');
+  // The two latency stages share a unit, so they are split; the frame rate is
+  // alone in its group and stays exactly as it was.
+  assert.deepEqual(rknn.groups.map((group) => group.id), [
+    'uvc-rknn|ms|decode_ms_p50',
+    'uvc-rknn|ms|infer_ms_p50',
+    'uvc-rknn|frames/s',
+  ]);
+  assert.deepEqual(rknn.groups.map((group) => group.title), [
+    'UVC + RKNN 推理 · 解码延迟 p50',
+    'UVC + RKNN 推理 · 推理延迟 p50',
+    'UVC + RKNN 推理',
+  ]);
+});
+
+test('parameter steps of one metric are split into one chart per series', () => {
+  const [source] = normalizeHistory({
+    starry: [
+      {
+        date: '2026-10-27',
+        revision: 'cccccccccccc',
+        metrics: [
+          {name: 'sysbench/cpu-1', unit: 'events/s', value: 10},
+          {name: 'sysbench/cpu-2', unit: 'events/s', value: 20},
+          {name: 'wakeup/thread_futex_same_cpu/other/p50', unit: 'us', value: 3},
+          {name: 'wakeup/thread_futex_same_cpu/other/p99', unit: 'us', value: 9},
+          {name: 'hackbench/process/cpus-1', unit: 'ms', value: 100},
+          {name: 'hackbench/process/cpus-4', unit: 'ms', value: 40},
+        ],
+      },
+    ],
+  });
+
+  const sysbench = source.cases.find((item) => item.id === 'sysbench');
+  assert.deepEqual(sysbench.groups.map((group) => group.id), [
+    'sysbench|events/s|cpu-1',
+    'sysbench|events/s|cpu-2',
+  ]);
+  assert.deepEqual(sysbench.groups.map((group) => group.title), [
+    'sysbench CPU 矩阵 · cpu-1',
+    'sysbench CPU 矩阵 · cpu-2',
+  ]);
+
+  const wakeup = source.cases.find((item) => item.id === 'wakeup');
+  assert.deepEqual(wakeup.groups.map((group) => group.id), [
+    'wakeup/thread_futex_same_cpu/other|us|p50',
+    'wakeup/thread_futex_same_cpu/other|us|p99',
+  ]);
+  assert.deepEqual(wakeup.groups.map((group) => group.title), [
+    '线程 futex · 同核 · 其他调度 · p50',
+    '线程 futex · 同核 · 其他调度 · p99',
+  ]);
+
+  const hackbench = source.cases.find((item) => item.id === 'hackbench');
+  assert.deepEqual(hackbench.groups.map((group) => group.id), [
+    'hackbench/process|ms|cpus-1',
+    'hackbench/process|ms|cpus-4',
+  ]);
+  assert.deepEqual(hackbench.groups.map((group) => group.title), [
+    '进程 · cpus-1',
+    '进程 · cpus-4',
+  ]);
+  assert.deepEqual(hackbench.groups.map((group) => group.seriesIds), [
+    ['hackbench/process/cpus-1'],
+    ['hackbench/process/cpus-4'],
+  ]);
+});
+
+test('the block sizes of ivc-bench are split per direction and per size', () => {
+  const [source] = normalizeHistory({
+    axvisor: [
+      {
+        date: '2026-10-27',
+        revision: 'cccccccccccc',
+        metrics: [
+          {name: 'ivc-bench/send/256KiB', unit: 'MB/s', value: 1},
+          {name: 'ivc-bench/send/512KiB', unit: 'MB/s', value: 2},
+          {name: 'ivc-bench/receive/256KiB', unit: 'MB/s', value: 3},
+          {name: 'ivc-bench/receive/512KiB', unit: 'MB/s', value: 4},
+        ],
+      },
+    ],
+  });
+  const ivc = source.cases.find((item) => item.id === 'ivc-bench');
+  assert.deepEqual(ivc.groups.map((group) => group.id), [
+    'ivc-bench/send|MB/s|256KiB',
+    'ivc-bench/send|MB/s|512KiB',
+    'ivc-bench/receive|MB/s|256KiB',
+    'ivc-bench/receive|MB/s|512KiB',
+  ]);
+  assert.deepEqual(ivc.groups.map((group) => group.title), [
+    '发送 · 256KiB',
+    '发送 · 512KiB',
+    '接收 · 256KiB',
+    '接收 · 512KiB',
+  ]);
+  assert.deepEqual(ivc.groups.map((group) => group.aggregate), [false, false, false, false]);
+});
+
+test('repeated samples of one load stay in one aggregated group', () => {
+  const [source] = normalizeHistory({
+    axvisor: [
+      {
+        date: '2026-10-27',
+        revision: 'cccccccccccc',
+        metrics: [
+          {name: 'task-switch/avg_cycles/index-0', unit: 'cycles', value: 100},
+          {name: 'task-switch/avg_cycles/index-1', unit: 'cycles', value: 110},
+          {name: 'ivc-bench/send/256KiB', unit: 'MB/s', value: 1},
+          {name: 'ivc-bench/send/512KiB', unit: 'MB/s', value: 2},
+        ],
+      },
+    ],
+  });
+  const taskSwitch = source.cases.find((item) => item.id === 'task-switch');
+  assert.deepEqual(taskSwitch.groups.map((group) => group.id), ['task-switch/avg_cycles|cycles']);
+  assert.equal(taskSwitch.groups[0].aggregate, true);
+  assert.deepEqual(taskSwitch.groups[0].seriesIds, [
+    'task-switch/avg_cycles/index-0',
+    'task-switch/avg_cycles/index-1',
+  ]);
+
+  // Every other series of the same build still gets a chart of its own.
+  const ivc = source.cases.find((item) => item.id === 'ivc-bench');
+  assert.deepEqual(ivc.groups.map((group) => group.id), [
+    'ivc-bench/send|MB/s|256KiB',
+    'ivc-bench/send|MB/s|512KiB',
+  ]);
+  assert.deepEqual(ivc.groups.map((group) => group.aggregate), [false, false]);
+});
+
+test('a disabled case contributes no series, group or case', () => {
+  const [source] = normalizeHistory({
+    starry: [
+      {
+        date: '2026-10-27',
+        revision: 'cccccccccccc',
+        metrics: [
+          {name: 'tennis-yolo/decode_us_p50', unit: 'us', value: 4},
+          {name: 'tennis-yolo/total_us_p50', unit: 'us', value: 8},
+          {name: 'sysbench/cpu-1', unit: 'events/s', value: 10},
+        ],
+      },
+    ],
+  });
+  assert.deepEqual(source.cases.map((item) => item.id), ['sysbench']);
+  assert.deepEqual(source.series.map((item) => item.id), ['sysbench/cpu-1']);
+  assert.equal(source.seriesById.has('tennis-yolo/decode_us_p50'), false);
+  assert.equal(source.seriesById.has('tennis-yolo/total_us_p50'), false);
+  // The build itself only counts the metrics that survive.
+  assert.equal(source.builds[0].metricCount, 1);
+  assert.deepEqual(source.builds[0].names, ['sysbench/cpu-1']);
+});
