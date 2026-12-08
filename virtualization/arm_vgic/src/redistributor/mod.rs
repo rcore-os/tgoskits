@@ -878,12 +878,12 @@ impl RedistributorState {
     pub(crate) fn set_ppi_level(&mut self, ppi: PpiId, asserted: bool, cpu_interface_loaded: bool) {
         let index = ppi.raw() as usize;
         self.private_interrupts[index].set_level(asserted);
-        // While a vCPU is loaded, the hardware LRs own their delivery state.
-        // Keep the saved LR identity intact until `save` harvests guest EOI;
-        // only the input level may change at this point.
+        // Keep a loaded LR's identity until the hardware observation is
+        // folded back. A pending level is withdrawn, but an activation
+        // already acknowledged by the guest must still be delivered its EOI.
         if !asserted
-            && !cpu_interface_loaded
-            && self.withdraw_pending_delivery(IntId::Ppi(ppi), false)
+            && self.private_interrupts[index].trigger() == TriggerMode::Level
+            && self.withdraw_pending_delivery(IntId::Ppi(ppi), cpu_interface_loaded)
         {
             self.private_interrupts[index].cancel_inflight();
         }

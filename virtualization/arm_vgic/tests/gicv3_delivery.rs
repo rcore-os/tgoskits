@@ -466,10 +466,12 @@ fn deasserting_a_pending_ppi_withdraws_the_saved_lr_before_wfi_wait() {
         .unwrap();
     controller.set_ppi_level(vcpu, timer, true).unwrap();
     binding.load().unwrap();
-    binding.save().unwrap();
     assert!(binding.has_pending_interrupt().unwrap());
 
+    // The timer can be lowered while exit handling still owns the live CPU
+    // interface. Saving it must fold the withdrawal into the WFI predicate.
     controller.set_ppi_level(vcpu, timer, false).unwrap();
+    binding.save().unwrap();
 
     assert!(
         !binding.has_pending_interrupt().unwrap(),
