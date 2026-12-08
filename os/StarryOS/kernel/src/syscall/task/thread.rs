@@ -1,16 +1,14 @@
-use crate::{
-    StarryResult,
-    task::{PidView, UserTaskRef},
-};
+use crate::task::{PidView, UserTaskRef};
 
+// The kret example observes this infallible function's scalar return value.
 #[inline(never)]
-pub fn sys_getpid(current: &UserTaskRef) -> StarryResult<isize> {
-    Ok(current
+pub fn sys_getpid(current: &UserTaskRef) -> isize {
+    current
         .as_thread()
         .proc_data
         .identity()
         .active_number()
-        .get() as isize)
+        .get() as isize
 }
 
 pub fn sys_getppid(current: &crate::task::UserTaskRef) -> crate::StarryResult<isize> {
