@@ -89,9 +89,9 @@ enum ConfigWriteCommit {
 ///
 /// The guard reserves the affected function, and BAR window when applicable,
 /// while the endpoint callback runs outside the root state lock. Guest reads
-/// continue to observe the previous committed state. Dropping the guard
-/// without an explicit commit cancels the reservation without changing config
-/// or decode state.
+/// continue to observe the previous committed route. Dropping the guard
+/// without an explicit commit cancels the reservation and, for a BAR, discards
+/// the probe marker so configuration reads return the committed address again.
 pub(crate) struct PciConfigWriteTransaction<'a> {
     root: &'a PciRootState,
     bdf: PciBdf,
@@ -131,7 +131,11 @@ impl<'a> PciConfigWriteTransaction<'a> {
     }
 
     fn cancel(&self) {
-        self.root.cancel_config_transition(self.bdf, self.id);
+        let bar = match self.commit.as_ref() {
+            Some(ConfigWriteCommit::Bar(transaction)) => Some(transaction.bar),
+            Some(ConfigWriteCommit::Command(_)) | None => None,
+        };
+        self.root.cancel_config_transition(self.bdf, self.id, bar);
     }
 }
 
@@ -646,7 +650,7 @@ impl PciRootState {
         Ok(())
     }
 
-    fn cancel_config_transition(&self, bdf: PciBdf, id: ConfigTransitionId) {
+    fn cancel_config_transition(&self, bdf: PciBdf, id: ConfigTransitionId, bar: Option<usize>) {
         let mut state = self.state.lock_irqsave();
         if state
             .pending_config_transitions
@@ -654,6 +658,9 @@ impl PciRootState {
             .is_some_and(|pending| pending.id == id)
         {
             state.pending_config_transitions.remove(&bdf);
+            if let (Some(bar), Some(function_index)) = (bar, state.function_index(bdf)) {
+                state.functions[function_index].finish_relocation(bar, None);
+            }
         }
     }
 

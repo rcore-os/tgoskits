@@ -1486,23 +1486,32 @@ fn failed_endpoint_callbacks_keep_committed_state_and_same_value_retry_commits()
         bdf
     );
 
+    let bar_offset = ConfigOffset::new(0x10).unwrap();
+    binding
+        .write_config(bdf, bar_offset, AccessWidth::Dword, u64::from(u32::MAX))
+        .unwrap();
+    assert_eq!(
+        root.read_config(bdf, bar_offset, AccessWidth::Dword)
+            .unwrap(),
+        0xffff_0000
+    );
+    assert_eq!(
+        root.resolve_bar(bar_gpa, AccessWidth::Byte).unwrap().bdf(),
+        bdf
+    );
+
     let relocated = 0xc008_0000;
     function.fail_callbacks.store(true, Ordering::Release);
     function.gate_callbacks.store(true, Ordering::Release);
     let bar_binding = Arc::clone(&binding);
     let bar_write = thread::spawn(move || {
-        bar_binding.write_config(
-            bdf,
-            ConfigOffset::new(0x10).unwrap(),
-            AccessWidth::Dword,
-            relocated,
-        )
+        bar_binding.write_config(bdf, bar_offset, AccessWidth::Dword, relocated)
     });
     callback_gate.entered.wait();
     assert_eq!(
-        root.read_config(bdf, ConfigOffset::new(0x10).unwrap(), AccessWidth::Dword)
+        root.read_config(bdf, bar_offset, AccessWidth::Dword)
             .unwrap(),
-        bar_gpa
+        0xffff_0000
     );
     assert_eq!(
         root.resolve_bar(bar_gpa, AccessWidth::Byte).unwrap().bdf(),
@@ -1511,19 +1520,24 @@ fn failed_endpoint_callbacks_keep_committed_state_and_same_value_retry_commits()
     assert!(root.resolve_bar(relocated, AccessWidth::Byte).is_none());
     callback_gate.release.wait();
     assert!(bar_write.join().unwrap().is_err());
+    assert_eq!(
+        root.read_config(bdf, bar_offset, AccessWidth::Dword)
+            .unwrap(),
+        bar_gpa
+    );
+    assert_eq!(
+        root.resolve_bar(bar_gpa, AccessWidth::Byte).unwrap().bdf(),
+        bdf
+    );
+    assert!(root.resolve_bar(relocated, AccessWidth::Byte).is_none());
 
     function.fail_callbacks.store(false, Ordering::Release);
     function.gate_callbacks.store(false, Ordering::Release);
     binding
-        .write_config(
-            bdf,
-            ConfigOffset::new(0x10).unwrap(),
-            AccessWidth::Dword,
-            relocated,
-        )
+        .write_config(bdf, bar_offset, AccessWidth::Dword, relocated)
         .unwrap();
     assert_eq!(
-        root.read_config(bdf, ConfigOffset::new(0x10).unwrap(), AccessWidth::Dword)
+        root.read_config(bdf, bar_offset, AccessWidth::Dword)
             .unwrap(),
         relocated
     );

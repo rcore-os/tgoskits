@@ -404,6 +404,7 @@ command = "cargo xtask clippy --all"
                         "qemu/aarch64/http-control-plane",
                         "qemu/aarch64/ivshmem-mesh",
                         "qemu/aarch64/ivshmem-mix",
+                        "qemu/aarch64/ivshmem-smoke",
                     },
                 )
                 self.assertTrue(

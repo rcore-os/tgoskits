@@ -114,15 +114,17 @@ name = "QEMU aarch64 · HTTP + ivshmem"
 timeout_minutes = 45
 node_version = "24"
 command = '''
-echo "==> axvisor aarch64 HTTP control-plane, ivshmem-mesh, and ivshmem-mix"
+echo "==> axvisor aarch64 HTTP control-plane, message smoke, ivshmem-mesh and ivshmem-mix"
 # Keep all cases in one axbuild invocation. The QEMU runner groups cases by
 # Cargo identity before building, so equal AxVisor kernels are compiled once
 # and their per-case initramfs/runtime inputs are still prepared independently.
 # `ivshmem-mesh` builds its 99 ArceOS guests from this checkout, while
 # `ivshmem-mix` uses its managed guest image bundle.
+# The message smoke builds and runs its publisher/subscriber pair from this
+# checkout, so it remains independent of the managed bundle release.
 make -C apps/starry/ivshmem test
 cargo xtask axvisor test qemu --arch aarch64 \
-  --test-case qemu/aarch64/http-control-plane,qemu/aarch64/ivshmem-mesh,qemu/aarch64/ivshmem-mix
+  --test-case qemu/aarch64/http-control-plane,qemu/aarch64/ivshmem-smoke,qemu/aarch64/ivshmem-mesh,qemu/aarch64/ivshmem-mix
 '''
 
 [[check.suite]]
@@ -132,6 +134,7 @@ cases = [
   "qemu/aarch64/http-control-plane",
   "qemu/aarch64/ivshmem-mesh",
   "qemu/aarch64/ivshmem-mix",
+  "qemu/aarch64/ivshmem-smoke",
 ]
 
 [[check]]
