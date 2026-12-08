@@ -6,6 +6,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define REQUIRE(condition) do {                                      \
@@ -16,12 +17,9 @@
     }                                                                \
 } while (0)
 
-int main(void)
+static int run_as_non_root(const char *directory)
 {
-    char directory[] = "/tmp/starry-unix-path.XXXXXX";
-    REQUIRE(mkdtemp(directory) != NULL);
     if (geteuid() == 0) {
-        REQUIRE(chown(directory, 1000, 1000) == 0);
         REQUIRE(setgid(1000) == 0);
         REQUIRE(setuid(1000) == 0);
     }
@@ -59,6 +57,32 @@ int main(void)
     REQUIRE(unlink("endpoint") == 0);
     REQUIRE(lstat("endpoint", &st) == -1 && errno == ENOENT);
     REQUIRE(chdir("/") == 0);
-    REQUIRE(rmdir(directory) == 0);
     return EXIT_SUCCESS;
+}
+
+int main(void)
+{
+    char directory[] = "/tmp/starry-unix-path.XXXXXX";
+    REQUIRE(mkdtemp(directory) != NULL);
+    if (geteuid() == 0) {
+        REQUIRE(chown(directory, 1000, 1000) == 0);
+    }
+
+    pid_t child = fork();
+    REQUIRE(child >= 0);
+    if (child == 0) {
+        return run_as_non_root(directory);
+    }
+
+    int status;
+    pid_t waited;
+    do {
+        waited = waitpid(child, &status, 0);
+    } while (waited == -1 && errno == EINTR);
+    REQUIRE(waited == child);
+
+    /* Keep the parent's credentials for cleanup: guest /tmp may be 0755. */
+    REQUIRE(rmdir(directory) == 0);
+    REQUIRE(WIFEXITED(status));
+    return WEXITSTATUS(status);
 }
