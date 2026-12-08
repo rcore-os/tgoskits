@@ -27,7 +27,8 @@ impl From<UnmountCommitError> for VfsError {
 #[derive(Debug)]
 struct UnmountTarget {
     mountpoint: Arc<Mountpoint>,
-    location: Location,
+    parent: Arc<Mountpoint>,
+    anchor: Arc<MountAnchor>,
 }
 
 #[derive(Debug)]
@@ -80,17 +81,17 @@ impl UnmountPlan {
 
     fn revalidate_targets_locked(&self) -> Result<(), UnmountCommitError> {
         for target in &self.targets {
-            let Some(location) = target.mountpoint.location() else {
-                return Err(UnmountCommitError::TopologyChanged);
-            };
-            if !location.ptr_eq(&target.location)
-                || !location
-                    .mountpoint
-                    .children
-                    .lock()
-                    .get(&location.entry.key())
-                    .is_some_and(|mount| Arc::ptr_eq(mount, &target.mountpoint))
-            {
+            let same_anchor = target
+                .mountpoint
+                .mount_anchor()
+                .is_some_and(|anchor| Arc::ptr_eq(&anchor, &target.anchor));
+            let same_slot = target
+                .parent
+                .children
+                .lock()
+                .get(target.anchor.key())
+                .is_some_and(|mount| Arc::ptr_eq(mount, &target.mountpoint));
+            if !same_anchor || !same_slot {
                 return Err(UnmountCommitError::TopologyChanged);
             }
         }
@@ -102,7 +103,8 @@ impl UnmountPlan {
 
     fn commit_locked(&self, topology: &mut TopologyUpdate<'_>) -> Result<(), UnmountCommitError> {
         self.revalidate_locked()?;
-        self.detach_targets_locked(topology)
+        self.detach_targets_locked(topology);
+        Ok(())
     }
 
     fn commit_current_locked(
@@ -110,17 +112,17 @@ impl UnmountPlan {
         topology: &mut TopologyUpdate<'_>,
     ) -> Result<(), UnmountCommitError> {
         self.revalidate_targets_locked()?;
-        self.detach_targets_locked(topology)
+        self.detach_targets_locked(topology);
+        Ok(())
     }
 
-    fn detach_targets_locked(
-        &self,
-        topology: &mut TopologyUpdate<'_>,
-    ) -> Result<(), UnmountCommitError> {
+    fn detach_targets_locked(&self, topology: &mut TopologyUpdate<'_>) {
         for target in &self.targets {
-            Mountpoint::detach_from_parent_locked(&target.mountpoint)
-                .map_err(|_| UnmountCommitError::TopologyChanged)?;
-            topology.changed_at(target.location.mountpoint());
+            // Revalidation and removal use the same registered slot.
+            target.parent.children.lock().remove(target.anchor.key());
+            let retired = target.mountpoint.anchor.lock().take();
+            topology.retire_anchor(retired);
+            topology.changed_at(&target.parent);
             if self.kind == UnmountKind::Normal {
                 target.mountpoint.active_uses.lock().normally_unmounted = true;
             }
@@ -129,7 +131,6 @@ impl UnmountPlan {
             target.mountpoint.leave_propagation_relations_locked();
         }
         self.domain.topology_changed();
-        Ok(())
     }
 
     pub fn commit(self) -> Result<(), UnmountCommitError> {
@@ -153,32 +154,36 @@ impl Mountpoint {
             let mut topology = TopologyUpdate::new(self.domain());
             plan.revalidate_targets_locked()?;
             if self.domain().topology_version() != plan.topology_version {
-                let current_plan = self.plan_unmount_locked(UnmountKind::Normal)?;
+                let current_plan = self.plan_unmount_locked(UnmountKind::Normal, &mut topology)?;
                 // A changed propagation set has not passed the caller's busy
                 // checks and cannot join (or leave) this admitted transaction.
                 if !current_plan.has_same_targets(&plan) {
                     return Err(UnmountCommitError::TopologyChanged.into());
                 }
             }
-            plan.detach_targets_locked(&mut topology)
-                .map_err(VfsError::from)?;
+            plan.detach_targets_locked(&mut topology);
         }
         Ok(())
     }
 
     pub fn plan_unmount(self: &Arc<Self>, kind: UnmountKind) -> VfsResult<UnmountPlan> {
-        let _topology = self.domain().topology.lock();
-        self.plan_unmount_locked(kind)
+        let mut topology = TopologyUpdate::new(self.domain());
+        self.plan_unmount_locked(kind, &mut topology)
     }
 
-    fn plan_unmount_locked(self: &Arc<Self>, kind: UnmountKind) -> VfsResult<UnmountPlan> {
+    fn plan_unmount_locked(
+        self: &Arc<Self>,
+        kind: UnmountKind,
+        topology: &mut TopologyUpdate<'_>,
+    ) -> VfsResult<UnmountPlan> {
+        topology.pin_lineage(self);
         if self.is_root() {
             return Err(VfsError::InvalidInput);
         }
 
         let mut visited = HashSet::new();
         let mut mounts = Vec::new();
-        Self::collect_corresponding_roots(self, &mut visited, &mut mounts)?;
+        Self::collect_corresponding_roots(self, &mut visited, &mut mounts, topology)?;
         let mounts = match kind {
             UnmountKind::Normal => mounts,
             UnmountKind::Detach => {
@@ -193,10 +198,12 @@ impl Mountpoint {
 
         let mut targets = Vec::with_capacity(mounts.len());
         for mountpoint in mounts {
-            let location = mountpoint.location().ok_or(VfsError::InvalidInput)?;
+            let (parent, anchor) = mountpoint.binding().ok_or(VfsError::InvalidInput)?;
+            topology.keep_mount(&parent);
             targets.push(UnmountTarget {
                 mountpoint,
-                location,
+                parent,
+                anchor,
             });
         }
         let plan = UnmountPlan {
@@ -215,12 +222,12 @@ impl Mountpoint {
         mountpoint: &Arc<Self>,
         visited: &mut HashSet<u64>,
         targets: &mut Vec<Arc<Self>>,
+        topology: &mut TopologyUpdate<'_>,
     ) -> VfsResult<()> {
         visited.insert(mountpoint.mount_id());
         targets.push(mountpoint.clone());
 
-        let location = mountpoint.location().ok_or(VfsError::InvalidInput)?;
-        let source_parent = location.mountpoint().clone();
+        let (source_parent, anchor) = mountpoint.binding().ok_or(VfsError::InvalidInput)?;
         let mut visited_parents = HashSet::new();
         let mut receiving_parents = Vec::new();
         Self::collect_receiving_parents(
@@ -228,8 +235,15 @@ impl Mountpoint {
             &mut visited_parents,
             &mut receiving_parents,
         );
+        for parent in &receiving_parents {
+            topology.keep_mount(parent);
+        }
+        if receiving_parents.is_empty() {
+            return Ok(());
+        }
+        let source_path = Self::anchor_path(&source_parent, &anchor)?;
         for parent in receiving_parents {
-            if let Some(corresponding) = Self::corresponding_child(&parent, &location)?
+            if let Some(corresponding) = Self::corresponding_child(&parent, &source_path)?
                 && visited.insert(corresponding.mount_id())
             {
                 targets.push(corresponding);
@@ -273,30 +287,9 @@ impl Mountpoint {
         let plan;
         {
             let mut topology = TopologyUpdate::new(self.domain());
-            plan = self.plan_unmount_locked(UnmountKind::Detach)?;
+            plan = self.plan_unmount_locked(UnmountKind::Detach, &mut topology)?;
             plan.commit_current_locked(&mut topology)?;
         }
-        Ok(())
-    }
-
-    fn detach_from_parent_locked(self: &Arc<Self>) -> VfsResult<()> {
-        if self.is_root() {
-            return Err(VfsError::InvalidInput);
-        }
-        let Some(location) = self.location.lock().clone() else {
-            return Err(VfsError::InvalidInput);
-        };
-        let removed_child = {
-            let mut children = location.mountpoint.children.lock();
-            children.remove(&location.entry.key())
-        };
-        drop(removed_child);
-
-        let old_location = {
-            let mut current_location = self.location.lock();
-            current_location.take()
-        };
-        drop(old_location);
         Ok(())
     }
 }

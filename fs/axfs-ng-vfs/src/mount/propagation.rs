@@ -87,16 +87,25 @@ impl Mountpoint {
         Ok(components)
     }
 
+    pub(super) fn anchor_path(parent: &Arc<Self>, anchor: &MountAnchor) -> VfsResult<Vec<String>> {
+        let Some(name) = anchor.name() else {
+            return Ok(Vec::new());
+        };
+        let directory = anchor.directory(parent).ok_or(VfsError::InvalidInput)?;
+        let mut components = Self::relative_path_from_mount_root(&directory)?;
+        components.push(name.to_owned());
+        Ok(components)
+    }
+
     pub(super) fn corresponding_child(
         parent: &Arc<Self>,
-        source_location: &Location,
+        source_path: &[String],
     ) -> VfsResult<Option<Arc<Self>>> {
-        let source_path = Self::relative_path_from_mount_root(source_location)?;
         for child in parent.children() {
-            let Some(location) = child.location() else {
+            let Some(anchor) = child.mount_anchor() else {
                 continue;
             };
-            if Self::relative_path_from_mount_root(&location)? == source_path {
+            if Self::anchor_path(parent, &anchor)? == source_path {
                 return Ok(Some(child));
             }
         }
@@ -373,6 +382,7 @@ impl Mountpoint {
     ) -> VfsResult<()> {
         let domain = self.domain();
         let mut topology = TopologyUpdate::new(domain);
+        topology.pin_lineage(target.mountpoint());
         self.validate_attachment_locked(target, kind)?;
         let Some(snapshot) = PropagationSnapshot::capture_locked(target)? else {
             return self.publish_attachment_locked(target, &[], &mut topology);
@@ -390,6 +400,7 @@ impl Mountpoint {
             return Err(VfsError::ResourceBusy);
         }
         let targets = targets.as_ref().map_err(|&error| error)?;
+        topology.pin_lineage(target.mountpoint());
         self.validate_attachment_locked(target, kind)?;
         self.publish_attachment_locked(target, &targets.destinations, &mut topology)
     }
@@ -402,7 +413,7 @@ impl Mountpoint {
         if matches!(kind, ChildAttachment::Fresh) {
             return target.check_is_dir();
         }
-        if self.active_uses.lock().normally_unmounted || self.location.lock().is_some() {
+        if self.active_uses.lock().normally_unmounted || !self.is_root() {
             return Err(VfsError::InvalidInput);
         }
         if target.is_mountpoint() {
@@ -428,23 +439,38 @@ impl Mountpoint {
         destinations: &[PinnedLocation],
         topology: &mut TopologyUpdate<'_>,
     ) -> VfsResult<()> {
-        if target.is_mountpoint() || destinations.iter().any(|location| location.is_mountpoint()) {
-            return Err(VfsError::ResourceBusy);
-        }
-        *self.location.lock() = Some(target.clone());
-        target
-            .mountpoint
+        let anchor = MountAnchor::capture(target);
+        let destinations: Vec<_> = destinations
+            .iter()
+            .map(|pinned| {
+                let location = pinned.location();
+                (location.mountpoint(), MountAnchor::capture(location))
+            })
+            .collect();
+        if target
+            .mountpoint()
             .children
             .lock()
-            .insert(target.entry.key(), self.clone());
+            .contains_key(anchor.key())
+            || destinations
+                .iter()
+                .any(|(parent, anchor)| parent.children.lock().contains_key(anchor.key()))
+        {
+            return Err(VfsError::ResourceBusy);
+        }
+        let retired = self.anchor.lock().replace(anchor.clone());
+        topology.retire_anchor(retired);
+        target
+            .mountpoint()
+            .children
+            .lock()
+            .insert(anchor.key().clone(), self.clone());
         topology.changed_at(target.mountpoint());
-        for destination in destinations {
-            let location = destination.location();
-            let parent = location.mountpoint();
+        for (parent, anchor) in destinations {
             if !self.is_shared() {
                 self.set_shared_locked();
             }
-            let propagated = Self::clone_shallow(self, Some(location.clone()));
+            let propagated = Self::clone_shallow(self, Some(anchor.clone()));
             if parent.is_slave() {
                 *propagated.propagation.lock() = PropagationType::Slave;
                 propagated.peer_group_id.store(0, Ordering::Release);
@@ -455,7 +481,7 @@ impl Mountpoint {
             parent
                 .children
                 .lock()
-                .insert(location.entry.key(), propagated);
+                .insert(anchor.key().clone(), propagated);
             topology.changed_at(parent);
         }
         self.domain().topology_changed();

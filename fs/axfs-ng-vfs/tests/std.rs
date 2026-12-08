@@ -1614,6 +1614,73 @@ fn axfs_ng_vfs_shared_mount_propagation_rules_hold() {
 }
 
 #[test]
+fn file_bind_anchor_does_not_keep_its_containing_mount_alive() {
+    use axfs_ng_vfs::Mountpoint;
+
+    let domain = axfs_ng_vfs::VfsDomain::new();
+    let fs = new_more_fs(&domain, "files", false, 100, &[], &["source", "target"]);
+    let parent = Mountpoint::new_root(&fs);
+    let root = parent.root_location();
+    let source = root.lookup_no_follow("source").unwrap();
+    let target = root.lookup_no_follow("target").unwrap();
+    let bound = target.bind_mount(&source, false).unwrap();
+    let visible = root.lookup_no_follow("target").unwrap();
+    assert!(visible.ptr_eq(&bound.root_location()));
+    assert!(visible.entry().ptr_eq(source.entry()));
+    assert_eq!(visible.name(), "target");
+    assert!(visible.parent().unwrap().ptr_eq(&root));
+    assert_eq!(visible.absolute_path().unwrap().as_str(), "/target");
+
+    // A bind root has its own stack slot, even when its backing dentry is
+    // not a filesystem root. A tree copy must rebase both attachments.
+    let stacked = visible.bind_mount(&target, false).unwrap();
+    assert!(
+        root.lookup_no_follow("target")
+            .unwrap()
+            .ptr_eq(&stacked.root_location())
+    );
+    let copy = parent.clone_tree();
+    let copy_root = copy.root_location();
+    let copied_stack = copy_root.lookup_no_follow("target").unwrap();
+    assert!(copied_stack.entry().ptr_eq(target.entry()));
+    assert_eq!(
+        copied_stack.path_from(&copy_root).unwrap().as_str(),
+        "/target"
+    );
+    assert!(copied_stack.parent().unwrap().ptr_eq(&copy_root));
+    copied_stack.unmount().unwrap();
+    assert!(
+        copy_root
+            .lookup_no_follow("target")
+            .unwrap()
+            .entry()
+            .ptr_eq(source.entry())
+    );
+    assert!(
+        root.lookup_no_follow("target")
+            .unwrap()
+            .ptr_eq(&stacked.root_location())
+    );
+    stacked.root_location().unmount().unwrap();
+
+    // A reference to the bound file is independent of ownership of the
+    // containing mount tree; the file survives loss of the root.
+    let retired = Arc::downgrade(&parent);
+    drop((parent, root, source, target));
+    let leaked = retired.upgrade();
+    if leaked.is_some() {
+        visible.detach_mount().unwrap();
+    }
+    assert!(
+        leaked.is_none(),
+        "the file bind retained its containing mount"
+    );
+    assert!(bound.location().is_none());
+    assert!(visible.parent().is_none());
+    assert!(visible.check_is_file().is_ok());
+}
+
+#[test]
 fn detached_file_mount_propagates_only_after_all_targets_are_validated() {
     use axfs_ng_vfs::{Mountpoint, VfsError};
 

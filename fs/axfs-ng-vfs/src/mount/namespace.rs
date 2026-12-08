@@ -7,7 +7,7 @@ use core::sync::atomic::Ordering;
 
 use ax_sync::MutexGuard;
 
-use super::{Location, Mountpoint, PinnedLocation};
+use super::{Location, MountAnchor, Mountpoint, PinnedLocation};
 use crate::{RawSpinLock, VfsDomain, VfsResult};
 
 /// Namespace identifier, unique within its VFS domain.
@@ -30,6 +30,8 @@ pub trait MountEventObserver: Send + Sync {
 pub(super) struct TopologyUpdate<'a> {
     lock: Option<MutexGuard<'a, ()>>,
     changed: Vec<Arc<MountNamespace>>,
+    pinned_mounts: Vec<Arc<Mountpoint>>,
+    retired_anchors: Vec<Arc<MountAnchor>>,
 }
 
 impl<'a> TopologyUpdate<'a> {
@@ -37,19 +39,36 @@ impl<'a> TopologyUpdate<'a> {
         Self {
             lock: Some(domain.topology.lock()),
             changed: Vec::new(),
+            pinned_mounts: Vec::new(),
+            retired_anchors: Vec::new(),
         }
     }
 
-    pub(super) fn changed_at(&mut self, mount: &Mountpoint) {
-        let mut parent = mount.location();
-        let mut anchor = None;
-        while let Some(location) = parent {
-            parent = location.mountpoint().location();
-            anchor = Some(location);
+    /// Keep weak ancestors alive until after unlocking. In particular, a
+    /// concurrent last tree owner must not make an upgraded parent run its
+    /// final filesystem lease destructor within the topology transaction.
+    pub(super) fn pin_lineage(&mut self, mount: &Mountpoint) -> Option<Arc<Mountpoint>> {
+        let mut parent = mount.parent_mount();
+        let mut root = None;
+        while let Some(mount) = parent {
+            self.pinned_mounts.push(mount.clone());
+            parent = mount.parent_mount();
+            root = Some(mount);
         }
-        let root = anchor
-            .as_ref()
-            .map_or(mount, |path| path.mountpoint().as_ref());
+        root
+    }
+
+    pub(super) fn keep_mount(&mut self, mount: &Arc<Mountpoint>) {
+        self.pinned_mounts.push(mount.clone());
+    }
+
+    pub(super) fn retire_anchor(&mut self, anchor: Option<Arc<MountAnchor>>) {
+        self.retired_anchors.extend(anchor);
+    }
+
+    pub(super) fn changed_at(&mut self, mount: &Mountpoint) {
+        let root = self.pin_lineage(mount);
+        let root = root.as_deref().unwrap_or(mount);
         let mut namespaces = root.namespaces.lock();
         namespaces.retain(|weak| {
             let Some(namespace) = weak.upgrade() else {
@@ -102,12 +121,10 @@ impl MountNamespace {
 
     /// Creates a namespace anchored at the root of the location's mount tree.
     pub fn from_location(location: &Location) -> Arc<Self> {
-        let mut anchor = location.mountpoint().clone();
-        let _topology = location.mountpoint().domain().topology.lock();
-        while let Some(parent) = anchor.location() {
-            anchor = parent.mountpoint().clone();
-        }
-        Self::new(anchor)
+        let mount = location.mountpoint();
+        let mut topology = TopologyUpdate::new(mount.domain());
+        let root = topology.pin_lineage(mount).unwrap_or_else(|| mount.clone());
+        Self::new(root)
     }
 
     pub fn id(&self) -> NamespaceId {
