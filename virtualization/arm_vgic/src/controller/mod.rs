@@ -613,15 +613,22 @@ impl GicV3Native {
 
     /// Updates one vCPU-private PPI input.
     pub fn set_ppi_level(&self, vcpu: GicVcpuId, ppi: PpiId, asserted: bool) -> VgicResult {
-        let wake = {
+        self.set_ppi_levels(vcpu, &[(ppi, asserted)])
+    }
+
+    /// Publishes a sampled set of vCPU-private PPI levels under one controller
+    /// guard. Accepted deliveries wake the vCPU once after the guard drops,
+    /// including when a later input in the batch fails to queue.
+    pub fn set_ppi_levels(&self, vcpu: GicVcpuId, levels: &[(PpiId, bool)]) -> VgicResult {
+        let (result, wake) = {
             let mut state = self.inner.state.lock_irqsave();
-            let cpu_interface_loaded = state.cpu_interface_loaded(vcpu);
-            state
-                .redistributor_mut(vcpu, "set PPI level")?
-                .set_ppi_level(ppi, asserted, cpu_interface_loaded);
-            state.queue_local_if_deliverable(vcpu, IntId::Ppi(ppi))?
+            let loaded = state.cpu_interface_loaded(vcpu);
+            let redistributor = state.redistributor_mut(vcpu, "set PPI level")?;
+            let (result, should_wake) = redistributor.set_ppi_levels(levels, loaded);
+            (result, should_wake.then(|| redistributor.wake()))
         };
-        wake_vcpu(wake)
+        let wake_result = wake_vcpu(wake);
+        result.map_err(VgicError::from).and(wake_result)
     }
 
     /// Validates and records the trigger mode of one software PPI input.

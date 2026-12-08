@@ -464,24 +464,17 @@ fn deasserting_a_pending_ppi_withdraws_the_saved_lr_before_wfi_wait() {
             1 << timer.raw(),
         )
         .unwrap();
-    controller.set_ppi_level(vcpu, timer, true).unwrap();
-    binding.load().unwrap();
+    binding.load_with_ppi_levels(&[(timer, true)]).unwrap();
     assert!(binding.has_pending_interrupt().unwrap());
 
     // The timer can be lowered while exit handling still owns the live CPU
     // interface. Saving it must fold the withdrawal into the WFI predicate.
-    controller.set_ppi_level(vcpu, timer, false).unwrap();
-    binding.save().unwrap();
+    let observation = binding.save_with_ppi_levels([(timer, false)]).unwrap();
 
+    assert_eq!(observation, [InterruptState::Inactive]);
     assert!(
         !binding.has_pending_interrupt().unwrap(),
         "a lowered timer line must not keep WFI runnable through a stale pending LR"
-    );
-    assert_eq!(
-        controller
-            .interrupt_state(Some(vcpu), IntId::Ppi(timer))
-            .unwrap(),
-        InterruptState::Inactive
     );
     binding.load().unwrap();
     assert!(backend.loaded_intids(0).is_empty());

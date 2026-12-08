@@ -21,7 +21,7 @@ use crate::{
     ax_err,
     engine::{VcpuAction, WaitReason},
     guest_memory::GuestMemoryPort,
-    irq::model::{PendingVcpuInterrupt, VcpuLocalInterrupts, VcpuLocalTimer},
+    irq::model::VcpuLocalTimer,
     runtime::{
         QueuedVcpuInterrupt,
         hvc::{GuestRequest, HyperCallAbi},
@@ -247,22 +247,9 @@ impl ArchOps for Aarch64Arch {
             .is_none_or(|binding| binding.entry_cpu_is_ready())
     }
 
-    fn before_guest(vcpu: &mut Self::VCpu, _vcpu_id: usize, _entry: &Self::Entry) -> AxVmResult {
-        // Only canonical timer levels are published while the backend is
-        // loaded; host cancellation and remote completion ran before CPU pin.
-        VcpuLocalInterrupts::prepare_entry(vcpu)
-            .map(|_| ())
-            .map_err(|source| crate::AxVmError::Backend {
-                operation: "prepare AArch64 local interrupt state",
-                source,
-            })
-    }
-
-    fn inject_vcpu_interrupt(vcpu: &mut Self::VCpu, interrupt: PendingVcpuInterrupt) -> AxVmResult {
-        VcpuLocalInterrupts::inject(vcpu, interrupt).map_err(|source| crate::AxVmError::Backend {
-            operation: "inject AArch64 local interrupt",
-            source,
-        })
+    fn before_guest(_vcpu: &mut Self::VCpu, _vcpu_id: usize, _entry: &Self::Entry) -> AxVmResult {
+        // AArch64 publishes private timer levels as part of loading the VGIC.
+        Ok(())
     }
 
     fn complete(
@@ -610,15 +597,6 @@ impl AxvmArmVcpu {
         })
     }
 
-    fn synchronize_timer(&self) -> BackendResult {
-        let snapshot = arm_result(self.inner.timer_snapshot())?;
-        let binding = self
-            .timer_binding
-            .as_ref()
-            .ok_or(BackendError::InvalidState)?;
-        vgic_backend_result(binding.synchronize(snapshot))
-    }
-
     fn arm_timer_wait(&self) -> AxVmResult<Option<vtimer::Aarch64TimerWaitToken>> {
         let snapshot = self.inner.timer_snapshot().map_err(|error| {
             crate::AxVmError::vcpu(
@@ -643,25 +621,6 @@ impl AxvmArmVcpu {
             .is_some_and(|binding| binding.timer_wait_completed(token))
     }
 
-    fn prepare_timer_entry(&self) -> AxVmResult {
-        let binding = self
-            .timer_binding
-            .as_ref()
-            .ok_or(crate::AxVmError::Backend {
-                operation: "locate architectural timer binding",
-                source: BackendError::InvalidState,
-            })?;
-        let snapshot = self.inner.timer_snapshot().map_err(|error| {
-            crate::vcpu::map_vcpu_backend_error(
-                "snapshot AArch64 architectural timers before entry",
-                arm_error_to_backend(error),
-            )
-        })?;
-        binding.publish_for_entry(snapshot).map_err(|error| {
-            crate::AxVmError::interrupt_controller("publish timer PPI before entry", error)
-        })
-    }
-
     fn has_pending_interrupt(&self) -> AxVmResult<bool> {
         self.binding()?.has_pending_interrupt().map_err(|error| {
             crate::AxVmError::interrupt_controller("query pending virtual interrupt", error)
@@ -682,55 +641,40 @@ impl AxvmArmVcpu {
             .timer_binding
             .as_ref()
             .ok_or(BackendError::InvalidState)?;
-        let local_ppi = if DIRECT_TIMER {
+        if DIRECT_TIMER {
             arm_result(self.inner.configure_timer_wait(true))?;
-            vgic_backend_result(timer.load_guest_interface(binding))?
-        } else {
-            vgic_backend_result(binding.load())?;
-            None
-        };
-
+        }
+        let snapshot = arm_result(self.inner.timer_snapshot())?;
+        let timer_run = vgic_backend_result(timer.load_guest_interface(
+            binding,
+            irq_guard,
+            snapshot,
+            DIRECT_TIMER,
+        ))?;
         let run_result = arm_result(self.inner.run(irq_guard));
-        let timer_result = self.synchronize_timer();
         let acknowledged = match &run_result {
             Ok(ArmRunExit::HostInterrupt(token)) => *token,
             _ => None,
         };
-        let save_result = match local_ppi {
-            Some(ppi) => vgic_backend_result(ppi.save(timer, irq_guard, acknowledged)),
-            None => vgic_backend_result(binding.save()),
-        };
-
-        // Resolve every acknowledge while pinned, including on the error path.
-        // The earlier LR is already saved, so a new activation of the same
-        // physical timer cannot accidentally retire the old virtual delivery.
-        let run_result = run_result.and_then(|exit| match exit {
-            ArmRunExit::Guest(exit) => Ok((exit, false)),
-            ArmRunExit::HostInterrupt(token) => {
-                let mut local_timer_irq = false;
-                if let Some(token) = token {
-                    if !DIRECT_TIMER || (timer_result.is_ok() && save_result.is_ok()) {
-                        local_timer_irq = timer.accept_host_irq(token);
-                    }
-                    if !local_timer_irq {
-                        gic::route_acknowledged_host_irq(token).map_err(|error| {
-                            error!("failed to route acknowledged host IRQ: {error:?}");
-                            BackendError::InvalidState
-                        })?;
-                    }
-                }
-                Ok((ArmVmExit::Nothing, local_timer_irq))
-            }
-        });
+        let (timer_result, host_irq) =
+            timer_run.finish(arm_result(self.inner.timer_snapshot()), acknowledged);
+        if let Some(token) = host_irq {
+            gic::route_acknowledged_host_irq(token).map_err(|error| {
+                error!("failed to route acknowledged host IRQ: {error:?}");
+                BackendError::InvalidState
+            })?;
+        }
         match run_result {
-            Ok(outcome) => {
-                timer_result?;
-                save_result?;
-                Ok(outcome)
+            Ok(ArmRunExit::Guest(exit)) => timer_result.map(|_| (exit, false)),
+            Ok(ArmRunExit::HostInterrupt(_)) => {
+                timer_result.map(|reenter| (ArmVmExit::Nothing, reenter))
             }
             Err(error) => {
-                if let Err(save_error) = save_result {
-                    warn!("failed to save VGIC state after vCPU run error: {save_error}");
+                if let Err(save_error) = timer_result {
+                    warn!(
+                        "failed to finish AArch64 interrupt state after vCPU run error: \
+                         {save_error}"
+                    );
                 }
                 Err(error)
             }
@@ -836,39 +780,6 @@ impl VmArchVcpuOps for AxvmArmVcpu {
 
     fn set_return_value(&mut self, val: usize) {
         self.inner.set_return_value(val);
-    }
-}
-
-impl VcpuLocalInterrupts for AxvmArmVcpu {
-    type Snapshot = bool;
-    type Error = BackendError;
-
-    fn prepare_entry(&mut self) -> Result<Self::Snapshot, Self::Error> {
-        self.prepare_timer_entry()
-            .map_err(|_| BackendError::InvalidState)?;
-        // The pending query is an advisory snapshot used by the wait path.
-        // A vCPU without a currently attached VGIC bank must still be able to
-        // reach the architecture entry protocol; the binding is required only
-        // when an interrupt is actually injected or the bank is loaded.
-        Ok(match self.has_pending_interrupt() {
-            Ok(pending) => pending,
-            Err(error) => {
-                trace!("AArch64 pending interrupt snapshot unavailable: {error:?}");
-                false
-            }
-        })
-    }
-
-    fn inject(&mut self, interrupt: PendingVcpuInterrupt) -> Result<(), Self::Error> {
-        self.inject_interrupt_with_trigger(interrupt.id.0 as usize, interrupt.trigger)
-    }
-
-    fn save_exit(&mut self) -> Result<(), Self::Error> {
-        let binding = self
-            .vgic_binding
-            .as_ref()
-            .ok_or(BackendError::InvalidState)?;
-        vgic_backend_result(binding.save()).map(|_| ())
     }
 }
 

@@ -875,18 +875,49 @@ impl RedistributorState {
         );
     }
 
-    pub(crate) fn set_ppi_level(&mut self, ppi: PpiId, asserted: bool, cpu_interface_loaded: bool) {
+    pub(crate) fn ppi_state(&self, ppi: PpiId) -> InterruptState {
+        self.private_interrupts[ppi.raw() as usize].state()
+    }
+
+    /// Applies samples to the canonical input and schedules any deliveries.
+    /// The owner can publish a wake after releasing the controller guard.
+    pub(crate) fn set_ppi_levels(
+        &mut self,
+        levels: &[(PpiId, bool)],
+        cpu_interface_loaded: bool,
+    ) -> (Result<(), RefillFailure>, bool) {
+        let mut should_wake = false;
+        let result = levels.iter().try_for_each(|&(ppi, asserted)| {
+            should_wake |= self.set_ppi_level(ppi, asserted, cpu_interface_loaded)?;
+            Ok(())
+        });
+        (result, should_wake)
+    }
+
+    fn set_ppi_level(
+        &mut self,
+        ppi: PpiId,
+        asserted: bool,
+        cpu_interface_loaded: bool,
+    ) -> Result<bool, RefillFailure> {
+        let intid = IntId::Ppi(ppi);
         let index = ppi.raw() as usize;
-        self.private_interrupts[index].set_level(asserted);
+        let interrupt = &mut self.private_interrupts[index];
+        let trigger = interrupt.trigger();
+        let withdraw = !asserted && trigger == TriggerMode::Level && interrupt.has_delivery_state();
+        interrupt.set_level(asserted);
+
         // Keep a loaded LR's identity until the hardware observation is
         // folded back. A pending level is withdrawn, but an activation
         // already acknowledged by the guest must still be delivered its EOI.
-        if !asserted
-            && self.private_interrupts[index].trigger() == TriggerMode::Level
-            && self.withdraw_pending_delivery(IntId::Ppi(ppi), cpu_interface_loaded)
-        {
+        if withdraw && self.withdraw_pending_delivery(intid, cpu_interface_loaded) {
             self.private_interrupts[index].cancel_inflight();
         }
+        if !self.private_interrupts[index].deliverable() {
+            return Ok(false);
+        }
+        self.queue(intid, trigger)?;
+        Ok(true)
     }
 
     pub(crate) fn set_ppi_trigger(&mut self, ppi: PpiId, trigger: TriggerMode) {

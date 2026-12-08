@@ -10,9 +10,13 @@ use std::{
 };
 
 use aarch64_cpu_ext::registers::{CNTPCT_EL0, Readable};
-use arm_vgic::{GicV3Native, GicV3VcpuBinding, GicVcpuId, LoadedLocalPpi, PpiId, VgicResult};
+use arm_vgic::{
+    GicV3Native, GicV3VcpuBinding, GicVcpuId, InterruptState, LoadedLocalPpi, PpiId, VgicResult,
+};
 use ax_std::os::arceos::sync::RawSpinLock;
+use axvm_types::VmBackendResult;
 
+use super::super::{gic, policy::ArmHostIrqGuard, vgic_backend_result};
 use crate::{
     arch::aarch64::{
         gic::AxvmVgicBackend,
@@ -37,6 +41,7 @@ struct ScheduledWaitTimer {
     owner_cpu: usize,
     owner_thread: crate::host::task::ThreadId,
     epoch: u64,
+    armed: bool,
 }
 
 fn wait_timer_owner_matches(
@@ -203,31 +208,51 @@ impl Aarch64TimerBinding {
             .is_none_or(|activation| activation.owner_cpu == current_cpu)
     }
 
-    /// Moves the local timer acknowledgement into a single live VGIC image.
-    ///
-    /// The canonical retirement callback sees no physical token while GIC
-    /// hardware owns it. If the guest cannot take the hardware-backed LR,
-    /// return the activation to the software path before entering.
-    pub(in crate::arch::aarch64) fn load_guest_interface<'binding>(
+    /// Loads the interface for one pinned guest entry. Hardware-backed
+    /// delivery borrows a retained activation only when a suitable LR exists.
+    pub(in crate::arch::aarch64) fn load_guest_interface<'run>(
+        &'run self,
+        interface: &'run GicV3VcpuBinding,
+        irq_guard: &'run ArmHostIrqGuard,
+        snapshot: ArmTimerSnapshot,
+        map_timer: bool,
+    ) -> VgicResult<GuestTimerRun<'run>> {
+        let levels = self.sample_levels(snapshot, physical_counter());
+        let mapping = if map_timer {
+            self.load_local_ppi(interface, &levels)?
+        } else {
+            interface.load_with_ppi_levels(&levels)?;
+            None
+        };
+        Ok(GuestTimerRun {
+            timer: self,
+            interface,
+            mapping,
+            irq_guard,
+        })
+    }
+
+    fn load_local_ppi<'binding>(
         &self,
         interface: &'binding GicV3VcpuBinding,
+        levels: &[(PpiId, bool)],
     ) -> VgicResult<Option<LoadedTimerPpi<'binding>>> {
         let Some(host_ppi) = u8::try_from(self.host_virtual_timer_intid)
             .ok()
             .and_then(|id| PpiId::new(id).ok())
         else {
-            return interface.load().map(|()| None);
+            return interface.load_with_ppi_levels(levels).map(|()| None);
         };
         let activation = self.host_activation.lock_irqsave().take();
         let Some(activation) = activation else {
-            return interface.load().map(|()| None);
+            return interface.load_with_ppi_levels(levels).map(|()| None);
         };
         if activation.owner_cpu != default_host().this_cpu_id() {
             *self.host_activation.lock_irqsave() = Some(activation);
-            return interface.load().map(|()| None);
+            return interface.load_with_ppi_levels(levels).map(|()| None);
         }
 
-        let mapping = interface.load_with_local_ppi(self.virtual_ppi, host_ppi);
+        let mapping = interface.load_with_local_ppi((self.virtual_ppi, host_ppi), levels);
         match mapping {
             Ok(Some(mapping)) => Ok(Some(LoadedTimerPpi {
                 activation,
@@ -240,39 +265,41 @@ impl Aarch64TimerBinding {
         }
     }
 
-    /// Claims one acknowledged host CNTV PPI without deactivating it.
-    pub(in crate::arch::aarch64) fn accept_host_irq(&self, token: usize) -> bool {
-        if super::super::gic::host_irq_intid(token) != self.host_virtual_timer_intid {
-            return false;
-        }
-        let activation = HostTimerActivation {
-            token,
-            owner_cpu: default_host().this_cpu_id(),
-        };
-        let mut active = self.host_activation.lock_irqsave();
-        if active.is_some() {
-            drop(active);
-            super::super::gic::deactivate_host_irq(token);
-        } else {
-            *active = Some(activation);
-        }
-        true
-    }
-
-    /// Publishes the current timer output levels before VGIC state is saved.
-    pub(in crate::arch::aarch64) fn synchronize(&self, snapshot: ArmTimerSnapshot) -> VgicResult {
-        self.invalidate_wait();
-        self.publish_levels(snapshot, physical_counter())
-            .map(|_| ())
-    }
-
-    /// Recomputes timer outputs immediately before the VGIC is loaded.
-    pub(in crate::arch::aarch64) fn publish_for_entry(
+    /// Holds an asserted physical timer active until its virtual delivery
+    /// completes. On a withdrawn input, release it unless the guest owns the
+    /// active delivery and still owes an EOI.
+    fn reconcile_host_activation(
         &self,
-        snapshot: ArmTimerSnapshot,
-    ) -> VgicResult {
-        self.publish_levels(snapshot, physical_counter())
-            .map(|_| ())
+        acknowledged: Option<usize>,
+        observation: Option<(bool, InterruptState)>,
+    ) -> VgicResult<bool> {
+        let asserted = observation.is_some_and(|(asserted, _)| asserted);
+        let retain_activation = observation.is_some_and(|(asserted, state)| {
+            asserted
+                || matches!(
+                    state,
+                    InterruptState::Active | InterruptState::ActivePending
+                )
+        });
+        if let Some(token) = acknowledged {
+            if retain_activation {
+                *self.host_activation.lock_irqsave() = Some(HostTimerActivation {
+                    token,
+                    owner_cpu: default_host().this_cpu_id(),
+                });
+            } else {
+                gic::deactivate_host_irq(token);
+            }
+            return Ok(asserted);
+        }
+        if observation.is_some() && !retain_activation {
+            self.retire_local_host_activation()
+                .map_err(|source| arm_vgic::VgicError::Backend {
+                    operation: "release undelivered physical timer activation",
+                    source,
+                })?;
+        }
+        Ok(false)
     }
 
     /// Re-evaluates both timers and arms the earliest wakeup for guest WFI.
@@ -280,11 +307,12 @@ impl Aarch64TimerBinding {
         &self,
         snapshot: ArmTimerSnapshot,
     ) -> VgicResult<Option<Aarch64TimerWaitToken>> {
-        self.invalidate_wait();
+        self.wait_state.invalidate();
         let now_counter = physical_counter();
-        if self.publish_levels(snapshot, now_counter)? {
-            return Ok(None);
-        }
+        // The caller checks for pending deliveries after arming and before
+        // blocking. A masked timer line does not prevent the other timer from
+        // scheduling its future wakeup.
+        self.publish_levels(snapshot, now_counter)?;
         let Some(deadline_counter) = snapshot.earliest_deadline(now_counter) else {
             return Ok(None);
         };
@@ -313,6 +341,10 @@ impl Aarch64TimerBinding {
                         detail: std::format!("stable hard timer arm failed: {error}"),
                     }
                 })?;
+            *self.scheduled.lock_irqsave() = Some(ScheduledWaitTimer {
+                armed: true,
+                ..existing
+            });
             return Ok(Some(wait_token));
         }
 
@@ -368,6 +400,7 @@ impl Aarch64TimerBinding {
             owner_cpu: current_cpu,
             owner_thread,
             epoch,
+            armed: true,
         });
         Ok(Some(wait_token))
     }
@@ -379,48 +412,58 @@ impl Aarch64TimerBinding {
         self.wait_state.is_completed(token)
     }
 
-    /// Invalidates the logical wait without calling a task-side host service.
-    pub(in crate::arch::aarch64) fn invalidate_wait(&self) {
-        self.wait_state.invalidate();
-    }
-
-    /// Disarms host work only from task context, outside a hardware binding.
+    /// Disarms an outstanding wait before entry or suspend. Keep the stable
+    /// callback registered for reuse without disarming the owner timer queue
+    /// again on every subsequent VM exit.
     pub(in crate::arch::aarch64) fn disarm_wait(&self) -> VgicResult {
-        self.wait_state.invalidate();
         let scheduled = *self.scheduled.lock_irqsave();
-        if let Some(scheduled) = scheduled
-            && let Err(error) = default_host().disarm_hard_timer(scheduled.handle)
-        {
-            return Err(arm_vgic::VgicError::HostService {
+        let Some(scheduled) = scheduled.filter(|timer| timer.armed) else {
+            return Ok(());
+        };
+        self.wait_state.invalidate();
+        default_host()
+            .disarm_hard_timer(scheduled.handle)
+            .map_err(|error| arm_vgic::VgicError::HostService {
                 operation: "disarm blocked-vCPU architectural timer",
                 detail: std::format!("{error}"),
-            });
-        }
+            })?;
+        *self.scheduled.lock_irqsave() = Some(ScheduledWaitTimer {
+            armed: false,
+            ..scheduled
+        });
         Ok(())
     }
 
     /// Clears both private timer lines and invalidates all scheduled work.
     pub(in crate::arch::aarch64) fn reset(&self) -> VgicResult {
         self.disarm_wait()?;
-        self.vgic
-            .set_ppi_level(self.vcpu, self.virtual_ppi, false)?;
-        self.vgic
-            .set_ppi_level(self.vcpu, self.physical_ppi, false)?;
+        self.vgic.set_ppi_levels(
+            self.vcpu,
+            &[(self.virtual_ppi, false), (self.physical_ppi, false)],
+        )?;
         self.retire_host_activation()
     }
 
-    fn publish_levels(
+    fn sample_levels(
         &self,
         snapshot: ArmTimerSnapshot,
         physical_counter: u64,
-    ) -> VgicResult<bool> {
-        let virtual_level = snapshot.irq_asserted(ArmTimerKind::Virtual, physical_counter);
-        let physical_level = snapshot.irq_asserted(ArmTimerKind::Physical, physical_counter);
+    ) -> [(PpiId, bool); 2] {
+        [
+            (
+                self.virtual_ppi,
+                snapshot.irq_asserted(ArmTimerKind::Virtual, physical_counter),
+            ),
+            (
+                self.physical_ppi,
+                snapshot.irq_asserted(ArmTimerKind::Physical, physical_counter),
+            ),
+        ]
+    }
+
+    fn publish_levels(&self, snapshot: ArmTimerSnapshot, physical_counter: u64) -> VgicResult {
         self.vgic
-            .set_ppi_level(self.vcpu, self.virtual_ppi, virtual_level)?;
-        self.vgic
-            .set_ppi_level(self.vcpu, self.physical_ppi, physical_level)?;
-        Ok(virtual_level || physical_level)
+            .set_ppi_levels(self.vcpu, &self.sample_levels(snapshot, physical_counter))
     }
 
     /// Native deactivation never waits for a different CPU. Task preparation
@@ -482,36 +525,86 @@ impl Aarch64TimerBinding {
     }
 }
 
-/// Couples the physical acknowledgement with the live list register that
-/// retires it. Both must be resolved on the CPU that acknowledged the PPI.
-pub(in crate::arch::aarch64) struct LoadedTimerPpi<'binding> {
+/// Owns the timer and VGIC handoff for one CPU-pinned, IRQ-masked guest run.
+#[must_use = "finish the guest run before releasing its CPU pin and IRQ mask"]
+pub(in crate::arch::aarch64) struct GuestTimerRun<'run> {
+    timer: &'run Aarch64TimerBinding,
+    interface: &'run GicV3VcpuBinding,
+    mapping: Option<LoadedTimerPpi<'run>>,
+    irq_guard: &'run ArmHostIrqGuard,
+}
+
+impl GuestTimerRun<'_> {
+    /// Returns the timer reentry decision and any IRQ owned by the general
+    /// host route. The route still owns its acknowledgement on a fold error.
+    pub(in crate::arch::aarch64) fn finish(
+        self,
+        snapshot: VmBackendResult<ArmTimerSnapshot>,
+        acknowledged: Option<usize>,
+    ) -> (VmBackendResult<bool>, Option<usize>) {
+        let timer = self.timer;
+        let (timer_irq, host_irq) = match acknowledged {
+            Some(token) if gic::host_irq_intid(token) == timer.host_virtual_timer_intid => {
+                // A new IAR for this banked PPI proves that the old hardware
+                // activation ended. A retirement callback from the old LR
+                // must not complete this newly acknowledged one.
+                timer.host_activation.lock_irqsave().take();
+                (Some(token), None)
+            }
+            _ => (None, acknowledged),
+        };
+
+        let observation = match snapshot {
+            Ok(snapshot) => {
+                let levels = timer.sample_levels(snapshot, physical_counter());
+                let [(_, asserted), _] = levels;
+                vgic_backend_result(self.save(levels, timer_irq.is_some()))
+                    .map(|[virtual_state, _]| (asserted, virtual_state))
+            }
+            Err(error) => {
+                // Unwind the CPU interface even when the timer snapshot fails.
+                let save = vgic_backend_result(self.save([], timer_irq.is_some()));
+                save.and(Err(error))
+            }
+        };
+        // Resolve the IAR on every path before the caller releases the pin.
+        let reentry = vgic_backend_result(
+            timer.reconcile_host_activation(timer_irq, observation.as_ref().ok().copied()),
+        );
+        (observation.and(reentry), host_irq)
+    }
+
+    fn save<const N: usize>(
+        self,
+        levels: [(PpiId, bool); N],
+        fresh_timer_irq: bool,
+    ) -> VgicResult<[InterruptState; N]> {
+        match self.mapping {
+            Some(mapping) => mapping.save(self.irq_guard, levels, fresh_timer_irq),
+            None => self.interface.save_with_ppi_levels(levels),
+        }
+    }
+}
+
+/// Couples a physical activation to the live LR that can complete it.
+struct LoadedTimerPpi<'binding> {
     activation: HostTimerActivation,
     mapping: LoadedLocalPpi<'binding>,
 }
 
 impl LoadedTimerPpi<'_> {
-    pub(in crate::arch::aarch64) fn save(
+    fn save<const N: usize>(
         self,
-        timer: &Aarch64TimerBinding,
-        irq_guard: &super::super::policy::ArmHostIrqGuard,
-        new_acknowledgement: Option<usize>,
-    ) -> VgicResult {
-        let live =
-            super::super::gic::local_ppi_is_live(self.mapping.list_register_index(), irq_guard);
-        let result = self.mapping.save();
-
-        // A new acknowledge of this banked PPI can only occur after hardware
-        // retires the old activation. It must never be deactivated by old-LR
-        // cleanup, even when saving the interface fails.
-        if live
-            && !new_acknowledgement.is_some_and(|token| {
-                super::super::gic::host_irq_intid(token) == timer.host_virtual_timer_intid
-            })
-        {
-            // The saved vCPU now owns a software LR. Release the physical
-            // activation even if the save failed, so a withdrawn pending LR
-            // cannot suppress the next hardware timer assertion.
-            super::super::gic::deactivate_host_irq(self.activation.token);
+        irq_guard: &ArmHostIrqGuard,
+        levels: [(PpiId, bool); N],
+        fresh_timer_irq: bool,
+    ) -> VgicResult<[InterruptState; N]> {
+        let live = gic::local_ppi_is_live(self.mapping.list_register_index(), irq_guard);
+        let result = self.mapping.save_with_ppi_levels(levels);
+        // A live LR is now software backed. A fresh IAR already superseded
+        // the activation we lent it, so it is excluded from this release.
+        if live && !fresh_timer_irq {
+            gic::deactivate_host_irq(self.activation.token);
         }
         result
     }

@@ -5,7 +5,7 @@ use alloc::{sync::Arc, vec::Vec};
 use super::{ControllerConfig, ControllerState, GicV3VcpuWake, SpiBacking};
 use crate::{
     CpuInterfaceState, GicVcpuId, IntId, InterruptState, ListRegisterBacking, ListRegisterFailure,
-    ListRegisterState, LpiId, PhysicalInterruptBinding, PhysicalIrqId, QueuedDelivery,
+    ListRegisterState, LpiId, PhysicalInterruptBinding, PhysicalIrqId, PpiId, QueuedDelivery,
     RedistributorState, RefillFailure, SgiTarget, SpiId, TriggerMode, VgicError, VgicResult,
     cpu_interface::MAX_LIST_REGISTERS,
 };
@@ -856,6 +856,67 @@ impl ControllerState {
             ),
         }
         Ok(())
+    }
+
+    /// Starts a CPU-pinned run with its current device inputs.
+    pub(super) fn load_vcpu_interface(
+        &mut self,
+        vcpu: GicVcpuId,
+        levels: &[(PpiId, bool)],
+    ) -> Result<CpuInterfaceState, LoadPathFailure> {
+        if self.cpu_interface_phase(vcpu) != super::CpuInterfacePhase::Idle {
+            return Err(LoadPathFailure::NativeState {
+                operation: "load CPU interface",
+                vcpu: vcpu.raw(),
+                intid: None,
+                reason: "the vCPU is already loaded",
+            });
+        }
+        self.redistributor_load_mut(vcpu, "load CPU interface")?
+            .set_ppi_levels(levels, false)
+            .0?;
+        self.set_cpu_interface_phase(vcpu, super::CpuInterfacePhase::Loaded);
+        match self.refill_cpu_interface(vcpu) {
+            Ok(state) => Ok(state),
+            Err(error) => {
+                let rollback = self.rollback_cpu_interface_load(vcpu);
+                self.set_cpu_interface_phase(vcpu, super::CpuInterfacePhase::Idle);
+                rollback?;
+                Err(error)
+            }
+        }
+    }
+
+    /// Commits the vCPU's device samples and the corresponding hardware
+    /// observation without publishing an intermediate delivery state.
+    ///
+    /// Even if a sample cannot be queued, fold the hardware image and
+    /// complete its retirements before reporting that input failure.
+    pub(super) fn fold_vcpu_exit<const N: usize>(
+        &mut self,
+        vcpu: GicVcpuId,
+        saved: CpuInterfaceState,
+        levels: [(PpiId, bool); N],
+        retirements: &mut RetirementBatch,
+    ) -> Result<(Result<(), LoadPathFailure>, [InterruptState; N]), LoadPathFailure> {
+        let samples = if levels.is_empty() {
+            Ok(())
+        } else {
+            let loaded = self.cpu_interface_loaded(vcpu);
+            self.redistributor_load_mut(vcpu, "sample private PPI levels")?
+                .set_ppi_levels(&levels, loaded)
+                .0
+                .map_err(LoadPathFailure::from)
+        };
+        self.merge_cpu_interface(vcpu, saved, false, retirements)?;
+        let mut observed = [InterruptState::Inactive; N];
+        if !levels.is_empty() {
+            let redistributor = self.redistributor_load(vcpu, "observe private PPI state")?;
+            for (state, (ppi, _)) in observed.iter_mut().zip(levels) {
+                *state = redistributor.ppi_state(ppi);
+            }
+        }
+        Ok((samples, observed))
     }
 
     /// Folds one harvested CPU-interface image back into canonical state.

@@ -35,7 +35,17 @@ impl LoadedLocalPpi<'_> {
     /// software LR. The caller resolves the physical activation before
     /// releasing the CPU pin and IRQ mask.
     pub fn save(self) -> VgicResult {
-        self.binding.save_inner(Some(self))
+        self.save_with_ppi_levels([]).map(|_| ())
+    }
+
+    /// Saves the interface with private PPI levels sampled by its owner.
+    ///
+    /// See [GicV3VcpuBinding::save_with_ppi_levels] for the state contract.
+    pub fn save_with_ppi_levels<const N: usize>(
+        self,
+        levels: [(PpiId, bool); N],
+    ) -> VgicResult<[InterruptState; N]> {
+        self.binding.save_inner(Some(self), levels)
     }
 }
 
@@ -85,7 +95,15 @@ impl GicV3VcpuBinding {
 
     /// Restores ICH state and refills empty LRs.
     pub fn load(&self) -> VgicResult {
-        self.load_inner(None).map(|_| ())
+        self.load_with_ppi_levels(&[])
+    }
+
+    /// Updates the run owner's private PPI inputs and loads the CPU interface.
+    ///
+    /// The owner consumes any pending delivery in this entry, so publishing
+    /// these inputs needs no scheduler wake.
+    pub fn load_with_ppi_levels(&self, levels: &[(PpiId, bool)]) -> VgicResult {
+        self.load_inner(None, levels).map(|_| ())
     }
 
     /// Loads the GICv3 interface with an acknowledged local PPI if its
@@ -95,9 +113,10 @@ impl GicV3VcpuBinding {
     /// It must save any installed mapping through [LoadedLocalPpi::save].
     pub fn load_with_local_ppi(
         &self,
-        guest: PpiId,
-        host: PpiId,
+        mapping: (PpiId, PpiId),
+        levels: &[(PpiId, bool)],
     ) -> VgicResult<Option<LoadedLocalPpi<'_>>> {
+        let (guest, _) = mapping;
         if self.controller.inner.backend.capabilities().host_version() != HostGicVersion::V3 {
             return Err(VgicError::NativeState {
                 operation: "load local physical PPI",
@@ -108,48 +127,19 @@ impl GicV3VcpuBinding {
                 detail: crate::NativeStateDetail::None,
             });
         }
-        self.load_inner(Some((guest, host)))
+        self.load_inner(Some(mapping), levels)
     }
 
-    fn load_inner(&self, ppi: Option<(PpiId, PpiId)>) -> VgicResult<Option<LoadedLocalPpi<'_>>> {
-        // The attach and conflict checks run in short guards so their errors
-        // are formatted only after the canonical raw lock is released.
-        let attach = {
-            let controller = self.controller_state();
-            controller
-                .redistributor_load(self.vcpu, "load CPU interface")
-                .map(|_| controller.cpu_interface_phase(self.vcpu) != CpuInterfacePhase::Idle)
-        };
-        let already_loaded = attach.map_err(LoadPathFailure::into_vgic_error)?;
-        if already_loaded {
-            return Err(VgicError::NativeState {
-                operation: "load CPU interface",
-                vcpu: Some(self.vcpu.raw()),
-                intid: None,
-                reason: "the vCPU is already loaded",
-                kind: crate::StateErrorKind::InvalidState,
-                detail: crate::NativeStateDetail::None,
-            });
-        }
+    fn load_inner(
+        &self,
+        ppi: Option<(PpiId, PpiId)>,
+        levels: &[(PpiId, bool)],
+    ) -> VgicResult<Option<LoadedLocalPpi<'_>>> {
         let load_outcome = {
             let mut controller = self.controller_state();
-            controller.set_cpu_interface_phase(self.vcpu, CpuInterfacePhase::Loaded);
-            match controller.refill_cpu_interface(self.vcpu) {
-                Ok(state) => Ok(state),
-                Err(failure) => {
-                    let rollback = controller.rollback_cpu_interface_load(self.vcpu);
-                    controller.set_cpu_interface_phase(self.vcpu, CpuInterfacePhase::Idle);
-                    Err((failure, rollback))
-                }
-            }
+            controller.load_vcpu_interface(self.vcpu, levels)
         };
-        let mut state = match load_outcome {
-            Ok(state) => state,
-            Err((failure, rollback)) => {
-                rollback.map_err(LoadPathFailure::into_vgic_error)?;
-                return Err(failure.into_vgic_error());
-            }
-        };
+        let mut state = load_outcome.map_err(LoadPathFailure::into_vgic_error)?;
         let mapped = ppi.and_then(|(guest, host)| map_local_ppi(self, &mut state, guest, host));
         if let Err(error) = backend_result(
             self.controller
@@ -171,10 +161,26 @@ impl GicV3VcpuBinding {
 
     /// Saves ICH state after guest execution.
     pub fn save(&self) -> VgicResult {
-        self.save_inner(None)
+        self.save_with_ppi_levels([]).map(|_| ())
     }
 
-    fn save_inner(&self, mapping: Option<LoadedLocalPpi<'_>>) -> VgicResult {
+    /// Folds device PPI samples and the hardware image into one controller
+    /// transaction and returns each sampled input's resulting state.
+    ///
+    /// Only the running vCPU's owner may use this entry. It already controls
+    /// the next entry or block, so local PPI delivery needs no scheduler wake.
+    pub fn save_with_ppi_levels<const N: usize>(
+        &self,
+        levels: [(PpiId, bool); N],
+    ) -> VgicResult<[InterruptState; N]> {
+        self.save_inner(None, levels)
+    }
+
+    fn save_inner<const N: usize>(
+        &self,
+        mapping: Option<LoadedLocalPpi<'_>>,
+        levels: [(PpiId, bool); N],
+    ) -> VgicResult<[InterruptState; N]> {
         let mut saved = self.cpu_interface_snapshot()?;
         if let Some(mapping) = &mapping {
             saved.list_registers_mut()[mapping.index] = Some(mapping.hardware);
@@ -202,29 +208,26 @@ impl GicV3VcpuBinding {
         // The batch lives on the stack, so the merge below never reaches the
         // allocator while raw state is locked.
         let mut retirements = RetirementBatch::new();
-        let (merge_failure, retiring) = {
+        let (fold, retiring) = {
             let mut controller = self.controller_state();
-            let result = controller.merge_cpu_interface(self.vcpu, saved, false, &mut retirements);
-            let retiring = result.is_ok() && !retirements.is_empty();
-            if retiring {
-                controller.set_cpu_interface_phase(self.vcpu, CpuInterfacePhase::Retiring);
+            let fold = controller.fold_vcpu_exit(self.vcpu, saved, levels, &mut retirements);
+            let retiring = fold.is_ok() && !retirements.is_empty();
+            let phase = if retiring {
+                CpuInterfacePhase::Retiring
             } else {
-                controller.set_cpu_interface_phase(self.vcpu, CpuInterfacePhase::Idle);
-            }
-            (result.err(), retiring)
+                CpuInterfacePhase::Idle
+            };
+            controller.set_cpu_interface_phase(self.vcpu, phase);
+            (fold, retiring)
         };
-        // A failed merge never reaches the retirement callbacks, matching the
-        // pre-split behavior; a successful one applies the reserved batch after
-        // the canonical guard is released.
-        if let Some(failure) = merge_failure {
-            return Err(failure.into_vgic_error());
-        }
-        let result = self.apply_retirements(&retirements);
+        let (samples, observation) = fold.map_err(LoadPathFailure::into_vgic_error)?;
+        let completion = self.apply_retirements(&retirements);
         if retiring {
             self.controller_state()
                 .set_cpu_interface_phase(self.vcpu, CpuInterfacePhase::Idle);
         }
-        result
+        samples.map_err(LoadPathFailure::into_vgic_error)?;
+        completion.map(|()| observation)
     }
 
     /// Harvests completed LRs, refills software pending work, and reloads ICH state.
