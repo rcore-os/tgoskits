@@ -79,21 +79,96 @@ fn truncate_legacy_indirect_mapping_before_free<B: BlockIo>(
     Ok(())
 }
 
+/// A run of `len` blocks from `start`, one extent or one tree node.
+///
+/// A reap keeps runs rather than single blocks: a keep-size preallocation of
+/// a terabyte is a few thousand extents but some 2^28 blocks of 4 KiB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct BlockRun {
+    start: u64,
+    len: u32,
+}
+
+impl BlockRun {
+    /// A run whose blocks all have block numbers, or none for an empty one.
+    fn new(start: AbsoluteBN, len: u32) -> Ext4Result<Option<Self>> {
+        if len == 0 {
+            return Ok(None);
+        }
+        start
+            .raw()
+            .checked_add(u64::from(len))
+            .ok_or_else(Ext4Error::overflow)?;
+        Ok(Some(Self {
+            start: start.raw(),
+            len,
+        }))
+    }
+
+    /// One past the last block; `new` checked that it fits.
+    fn end(self) -> u64 {
+        self.start + u64::from(self.len)
+    }
+
+    fn last(self) -> AbsoluteBN {
+        AbsoluteBN::new(self.end() - 1)
+    }
+
+    fn blocks(self) -> impl Iterator<Item = AbsoluteBN> {
+        (self.start..self.end()).map(AbsoluteBN::new)
+    }
+}
+
+fn single_block_runs(blocks: Vec<AbsoluteBN>) -> Ext4Result<Vec<BlockRun>> {
+    let mut runs = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        runs.extend(BlockRun::new(block, 1)?);
+    }
+    Ok(runs)
+}
+
+/// Whether a run of `first` shares a block with a run of `second`, both
+/// sorted by start. Runs within one list may overlap each other.
+fn runs_overlap(first: &[BlockRun], second: &[BlockRun]) -> bool {
+    let (mut i, mut j) = (0, 0);
+    while let (Some(a), Some(b)) = (first.get(i), second.get(j)) {
+        if a.end() <= b.start {
+            i += 1;
+        } else if b.end() <= a.start {
+            j += 1;
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
 struct InodeOwnedBlocks {
-    data: Vec<AbsoluteBN>,
-    metadata: Vec<AbsoluteBN>,
+    data: Vec<BlockRun>,
+    metadata: Vec<BlockRun>,
 }
 
 impl InodeOwnedBlocks {
-    fn revoke_records(&self) -> usize {
-        self.metadata.len()
+    fn revoke_records(&self) -> Ext4Result<usize> {
+        self.metadata.iter().try_fold(0usize, |total, run| {
+            usize::try_from(run.len)
+                .ok()
+                .and_then(|len| total.checked_add(len))
+                .ok_or_else(Ext4Error::overflow)
+        })
     }
 
     /// The number of block groups the blocks lie in.
     fn group_count(&self, fs: &Ext4FileSystem) -> Ext4Result<usize> {
         let mut groups = BTreeSet::new();
-        for block in self.data.iter().chain(&self.metadata) {
-            groups.insert(fs.block_allocator.global_to_group(*block)?.0);
+        for run in self.data.iter().chain(&self.metadata) {
+            let first = fs
+                .block_allocator
+                .global_to_group(AbsoluteBN::new(run.start))?
+                .0
+                .raw();
+            let last = fs.block_allocator.global_to_group(run.last())?.0.raw();
+            groups.extend(first..=last);
         }
         Ok(groups.len())
     }
@@ -101,15 +176,15 @@ impl InodeOwnedBlocks {
 
 /// The blocks of every extent, written or unwritten. An unwritten extent maps
 /// no data yet and may lie past the file size, but the inode still owns it.
-fn extent_blocks(extents: &[Ext4Extent]) -> Ext4Result<Vec<AbsoluteBN>> {
-    let mut blocks = Vec::new();
+fn extent_runs(extents: &[Ext4Extent]) -> Ext4Result<Vec<BlockRun>> {
+    let mut runs = Vec::with_capacity(extents.len());
     for extent in extents {
-        let start = AbsoluteBN::new(extent.start_block());
-        for offset in 0..extent.len() {
-            blocks.push(start.checked_add(offset)?);
-        }
+        runs.extend(BlockRun::new(
+            AbsoluteBN::new(extent.start_block()),
+            extent.len(),
+        )?);
     }
-    Ok(blocks)
+    Ok(runs)
 }
 
 fn inode_owned_blocks<B: BlockIo>(
@@ -119,15 +194,19 @@ fn inode_owned_blocks<B: BlockIo>(
     inode: &mut Ext4Inode,
 ) -> Ext4Result<InodeOwnedBlocks> {
     ensure_inode_free_is_supported(fs, inode)?;
-    let mut mapped_blocks: Vec<AbsoluteBN> = if inode.uses_extents() {
+    let mut mapped_runs = if inode.uses_extents() {
         let extents = ExtentTree::with_filesystem(inode, fs, inode_num).all_extents(block_dev)?;
-        extent_blocks(&extents)?
+        extent_runs(&extents)?
     } else {
-        crate::indirect::collect_legacy_inode_ownership(fs, block_dev, inode_num, inode)?
-            .into_data_blocks()
+        single_block_runs(
+            crate::indirect::collect_legacy_inode_ownership(fs, block_dev, inode_num, inode)?
+                .into_data_blocks(),
+        )?
     };
     let mut metadata = if inode.uses_extents() {
-        ExtentTree::with_filesystem(inode, fs, inode_num).external_node_blocks(block_dev)?
+        single_block_runs(
+            ExtentTree::with_filesystem(inode, fs, inode_num).external_node_blocks(block_dev)?,
+        )?
     } else {
         Vec::new()
     };
@@ -137,19 +216,16 @@ fn inode_owned_blocks<B: BlockIo>(
     // filesystem structure and must be revoked just like external extent
     // nodes before allocator reuse.
     let mut data = if inode.is_dir() || inode.is_symlink() {
-        metadata.append(&mut mapped_blocks);
+        metadata.append(&mut mapped_runs);
         Vec::new()
     } else {
-        mapped_blocks
+        mapped_runs
     };
     data.sort_unstable();
     data.dedup();
     metadata.sort_unstable();
     metadata.dedup();
-    if metadata
-        .iter()
-        .any(|block| data.binary_search(block).is_ok())
-    {
+    if runs_overlap(&data, &metadata) {
         return Err(Ext4Error::corrupted().with_operation("inode:owned_block_kind_overlap"));
     }
     Ok(InodeOwnedBlocks { data, metadata })
@@ -160,11 +236,11 @@ fn release_inode_owned_blocks<B: BlockIo>(
     block_dev: &mut Jbd2Dev<B>,
     owned: InodeOwnedBlocks,
 ) -> Ext4Result<()> {
-    for block in owned.data {
+    for block in owned.data.into_iter().flat_map(BlockRun::blocks) {
         fs.datablock_cache.invalidate(block);
         fs.free_block(block_dev, block)?;
     }
-    for block in owned.metadata {
+    for block in owned.metadata.into_iter().flat_map(BlockRun::blocks) {
         block_dev.forget_detached_metadata(block)?;
         fs.datablock_cache.invalidate(block);
         fs.free_block(block_dev, block)?;
@@ -234,7 +310,7 @@ fn owned_reap_credits(
     owned_blocks: &InodeOwnedBlocks,
 ) -> Ext4Result<TransactionCredits> {
     let revoke_records = xattr_revoke_records
-        .checked_add(owned_blocks.revoke_records())
+        .checked_add(owned_blocks.revoke_records()?)
         .ok_or_else(Ext4Error::overflow)?;
     let group_count = owned_blocks.group_count(fs)?;
     reap_transaction_credits(fs, inode, has_external_xattr, revoke_records, group_count)
@@ -1169,5 +1245,194 @@ mod tests {
         assert_eq!(u32::from_le_bytes(block[..4].try_into().unwrap()), 0);
         assert_eq!(u16::from_le_bytes(block[4..6].try_into().unwrap()), 0);
         assert!(block[6..].iter().all(|byte| *byte == 0));
+    }
+
+    // ---- block runs ----
+
+    fn run(start: u64, len: u32) -> BlockRun {
+        BlockRun::new(AbsoluteBN::new(start), len).unwrap().unwrap()
+    }
+
+    #[test]
+    fn runs_overlap_when_they_share_a_block() {
+        assert!(!runs_overlap(&[run(10, 5)], &[run(15, 1)]));
+        assert!(!runs_overlap(&[run(15, 1)], &[run(10, 5)]));
+        assert!(runs_overlap(&[run(10, 5)], &[run(14, 1)]));
+        assert!(runs_overlap(&[run(14, 1)], &[run(10, 5)]));
+        // A run is passed over only once no later run of the other list can
+        // reach it, even when runs within a list overlap.
+        assert!(runs_overlap(
+            &[run(1, 2), run(2, 100)],
+            &[run(5, 1), run(50, 1)]
+        ));
+        assert!(!runs_overlap(
+            &[run(1, 2), run(2, 10)],
+            &[run(0, 1), run(12, 1)]
+        ));
+        assert!(!runs_overlap(&[], &[run(0, 1)]));
+    }
+
+    #[test]
+    fn a_run_is_empty_or_ends_at_a_block_number() {
+        assert_eq!(BlockRun::new(AbsoluteBN::new(7), 0).unwrap(), None);
+        assert_eq!(
+            BlockRun::new(AbsoluteBN::new(u64::MAX - 2), 3)
+                .unwrap_err()
+                .kind(),
+            Ext4ErrorKind::Overflow
+        );
+        let blocks: Vec<u64> = run(7, 3).blocks().map(AbsoluteBN::raw).collect();
+        assert_eq!(blocks, [7, 8, 9]);
+        assert_eq!(run(7, 3).last(), AbsoluteBN::new(9));
+    }
+
+    mod mounted {
+        use alloc::{vec, vec::Vec};
+
+        use super::{super::*, run};
+        use crate::{
+            BLOCK_SIZE, DeviceCapabilities, DeviceGeometry, PreallocationOptions, SectorId,
+            dir::get_inode_with_num, file::preallocate_inode, mkfile, mkfs, runtime::Clock,
+        };
+
+        struct MemoryDevice {
+            bytes: Vec<u8>,
+        }
+
+        impl BlockIo for MemoryDevice {
+            fn write(&mut self, buffer: &[u8], sector: SectorId, _count: u32) -> Ext4Result<()> {
+                let start = sector.as_usize()? * BLOCK_SIZE;
+                let end = start + buffer.len();
+                self.bytes
+                    .get_mut(start..end)
+                    .ok_or_else(Ext4Error::io)?
+                    .copy_from_slice(buffer);
+                Ok(())
+            }
+
+            fn read(&mut self, buffer: &mut [u8], sector: SectorId, _count: u32) -> Ext4Result<()> {
+                let start = sector.as_usize()? * BLOCK_SIZE;
+                let end = start + buffer.len();
+                buffer.copy_from_slice(self.bytes.get(start..end).ok_or_else(Ext4Error::io)?);
+                Ok(())
+            }
+
+            fn geometry(&self) -> DeviceGeometry {
+                DeviceGeometry::new(BLOCK_SIZE as u32, (self.bytes.len() / BLOCK_SIZE) as u64)
+            }
+
+            fn capabilities(&self) -> DeviceCapabilities {
+                DeviceCapabilities {
+                    flush: true,
+                    ..DeviceCapabilities::default()
+                }
+            }
+
+            fn flush(&mut self) -> Ext4Result<()> {
+                Ok(())
+            }
+        }
+
+        impl Clock for MemoryDevice {
+            fn now(&self) -> Ext4Result<Ext4Timestamp> {
+                Ok(Ext4Timestamp::new(1_700_000_000, 0))
+            }
+        }
+
+        fn mounted() -> (Jbd2Dev<MemoryDevice>, Ext4FileSystem) {
+            let device = MemoryDevice {
+                bytes: vec![0; 16 * 1024 * BLOCK_SIZE],
+            };
+            let mut journal = Jbd2Dev::initial_jbd2dev(0, device, true);
+            mkfs(&mut journal).expect("mkfs");
+            let filesystem = Ext4FileSystem::mount(&mut journal).expect("mount");
+            (journal, filesystem)
+        }
+
+        fn lookup(
+            fs: &mut Ext4FileSystem,
+            dev: &mut Jbd2Dev<MemoryDevice>,
+            path: &str,
+        ) -> (InodeNumber, Ext4Inode) {
+            get_inode_with_num(fs, dev, path)
+                .expect("lookup")
+                .expect("present")
+        }
+
+        fn blocks(runs: &[BlockRun]) -> usize {
+            runs.iter().map(|run| run.len as usize).sum()
+        }
+
+        /// A reap holds one run per extent, so its memory does not grow with
+        /// the blocks a preallocation reserves.
+        #[test]
+        fn owned_blocks_of_a_preallocated_file_are_one_run_per_extent() {
+            let (mut dev, mut fs) = mounted();
+            mkfile(&mut dev, &mut fs, "/f", None, None).unwrap();
+            let (number, _) = lookup(&mut fs, &mut dev, "/f");
+            let len = 4096 * BLOCK_SIZE as u64;
+            preallocate_inode(
+                &mut dev,
+                &mut fs,
+                number,
+                0,
+                len,
+                PreallocationOptions::KEEP_SIZE,
+            )
+            .unwrap();
+            let (_, mut inode) = lookup(&mut fs, &mut dev, "/f");
+            let extents = ExtentTree::with_filesystem(&mut inode, &fs, number)
+                .all_extents(&mut dev)
+                .unwrap();
+            let owned = inode_owned_blocks(&mut fs, &mut dev, number, &mut inode).unwrap();
+            assert_eq!(blocks(&owned.data), 4096);
+            assert_eq!(owned.revoke_records().unwrap(), blocks(&owned.metadata));
+            assert_eq!(owned.data.len(), extents.len());
+            assert!(owned.data.len() < 8, "{} runs", owned.data.len());
+        }
+
+        #[test]
+        fn a_run_counts_every_group_it_crosses() {
+            let (_device, fs) = mounted();
+            let per_group = u64::from(fs.superblock.s_blocks_per_group);
+            let first = u64::from(fs.superblock.s_first_data_block);
+            let owned = InodeOwnedBlocks {
+                data: vec![run(first + per_group - 1, 2)],
+                metadata: Vec::new(),
+            };
+            assert_eq!(owned.group_count(&fs).unwrap(), 2);
+            let owned = InodeOwnedBlocks {
+                data: vec![run(first, 1)],
+                metadata: vec![run(first + 1, 1)],
+            };
+            assert_eq!(owned.group_count(&fs).unwrap(), 1);
+        }
+
+        /// Extents of a corrupt image may share blocks. Each shared block is
+        /// freed once: the second free finds its bit clear and changes
+        /// nothing, so the free counts rise by the blocks the runs cover
+        /// together.
+        #[test]
+        fn partly_overlapping_runs_free_each_block_once() {
+            let (mut dev, mut fs) = mounted();
+            let blocks = fs.alloc_blocks(&mut dev, 4).unwrap();
+            let start = blocks[0].raw();
+            assert_eq!(
+                blocks.iter().map(|block| block.raw()).collect::<Vec<_>>(),
+                [start, start + 1, start + 2, start + 3]
+            );
+            let (group, _) = fs.block_allocator.global_to_group(blocks[0]).unwrap();
+            let group_free =
+                |fs: &Ext4FileSystem| fs.get_group_desc(group).unwrap().free_blocks_count();
+            let (filesystem_before, group_before) =
+                (fs.superblock.free_blocks_count(), group_free(&fs));
+            let owned = InodeOwnedBlocks {
+                data: vec![run(start, 3), run(start + 1, 3)],
+                metadata: Vec::new(),
+            };
+            release_inode_owned_blocks(&mut fs, &mut dev, owned).unwrap();
+            assert_eq!(fs.superblock.free_blocks_count(), filesystem_before + 4);
+            assert_eq!(group_free(&fs), group_before + 4);
+        }
     }
 }
