@@ -27,8 +27,8 @@ use axfs_ng_vfs::{
     CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
     DirectoryCursor, FileNode, FileRangeOperation, Filesystem, FilesystemMountLease, FilesystemOps,
     Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType, Reference,
-    RegularFileOps, RenameOptions, StatFs, SymlinkOps, TypeMap, VfsDomain, VfsError, VfsResult,
-    WeakDirEntry, XattrOps, XattrSetMode,
+    RegularFileOps, RenameOptions, StatFs, SymlinkOps, TypeMap, UnlinkOutcome, VfsDomain, VfsError,
+    VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
 };
 use hashbrown::HashMap;
 use slab::Slab;
@@ -942,6 +942,15 @@ impl DirMutOps for MemoryNode {
         drop(entry);
 
         Ok(())
+    }
+
+    fn unlink_with_outcome(&self, name: &str, is_dir: bool) -> UnlinkOutcome {
+        // All fallible checks precede removing the directory name. The work
+        // after that point is infallible cleanup.
+        match self.unlink(name, is_dir) {
+            Ok(()) => UnlinkOutcome::Removed(Ok(())),
+            Err(error) => UnlinkOutcome::Unchanged(error),
+        }
     }
 
     fn rename(
