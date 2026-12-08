@@ -1,7 +1,6 @@
 use alloc::{
     ffi::CString,
     string::{String, ToString},
-    sync::Arc,
     vec,
     vec::Vec,
 };
