@@ -56,7 +56,7 @@ impl TaskSystem {
             task_runtime::fatal_invariant(0x5343_111b, thread.as_u64() as usize);
         }
         // Pairs prior task accesses with publication of a different rq->curr.
-        crate::runtime::lock::smp_mb_after_spinlock();
+        crate::runtime::lock::smp_mb_after_spinlock(self.has_multiple_cpus());
         match ownership {
             OwnerRqScheduleOut::Idle { .. } => {
                 let current = transaction.current().unwrap_or_else(|| {
@@ -167,7 +167,7 @@ impl TaskSystem {
 
         // Linux's smp_mb__after_spinlock() orders prior userspace accesses
         // before rq->curr can publish a different task or a kernel thread.
-        crate::runtime::lock::smp_mb_after_spinlock();
+        crate::runtime::lock::smp_mb_after_spinlock(self.has_multiple_cpus());
 
         let migration_requested =
             placement.requested_migration().is_some() || !sched.affinity.affinity.contains(owner);

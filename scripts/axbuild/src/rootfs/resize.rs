@@ -12,6 +12,10 @@ use std::{
 
 use anyhow::Context;
 
+const MIB: u64 = 1024 * 1024;
+/// Leave room for ext4 metadata and block-alignment rounding when growing.
+const GROW_MARGIN: u64 = 16 * MIB;
+
 pub(crate) struct ResizeOptions {
     pub(crate) input: PathBuf,
     pub(crate) output: Option<PathBuf>,
@@ -47,6 +51,124 @@ pub(crate) fn resize_ext_rootfs_image(options: ResizeOptions) -> anyhow::Result<
     run_resize2fs(&image)?;
 
     Ok(image)
+}
+
+/// Grows an ext4 image in place until at least `required_free_bytes` are free.
+///
+/// The check is deliberately separate from [`resize_ext_rootfs_image`] so
+/// callers can describe their actual demand (an overlay tree plus a reserve)
+/// instead of guessing a final image size. The image only grows; a request
+/// that is already satisfied leaves the file untouched.
+pub(crate) fn ensure_rootfs_free_space(
+    image: &Path,
+    required_free_bytes: u64,
+) -> anyhow::Result<()> {
+    if required_free_bytes == 0 {
+        return Ok(());
+    }
+
+    let (block_size, free_blocks) = ext4_space(image)?;
+    let free_bytes = block_size.checked_mul(free_blocks).ok_or_else(|| {
+        anyhow::anyhow!(
+            "ext4 free-space accounting overflow for {}: {} blocks of {} bytes",
+            image.display(),
+            free_blocks,
+            block_size
+        )
+    })?;
+    if free_bytes >= required_free_bytes {
+        return Ok(());
+    }
+
+    let deficit = required_free_bytes - free_bytes;
+    let current_size = fs::metadata(image)
+        .with_context(|| format!("failed to stat {}", image.display()))?
+        .len();
+    let margin = std::cmp::max(GROW_MARGIN, deficit / 10);
+    let target_size = current_size
+        .checked_add(deficit)
+        .and_then(|size| size.checked_add(margin))
+        .ok_or_else(|| anyhow::anyhow!("rootfs image is too large to grow: {}", image.display()))?;
+    let target_mib = target_size.div_ceil(MIB);
+
+    println!(
+        "[axbuild] growing rootfs {}: free {} MiB, required {} MiB, target {} MiB",
+        image.display(),
+        free_bytes / MIB,
+        required_free_bytes / MIB,
+        target_mib
+    );
+    resize_ext_rootfs_image(ResizeOptions {
+        input: image.to_path_buf(),
+        output: None,
+        size_mib: target_mib,
+    })?;
+
+    let (block_size, free_blocks) = ext4_space(image)?;
+    let after_bytes = block_size.checked_mul(free_blocks).ok_or_else(|| {
+        anyhow::anyhow!(
+            "ext4 free-space accounting overflow after resize for {}",
+            image.display()
+        )
+    })?;
+    anyhow::ensure!(
+        after_bytes >= required_free_bytes,
+        "resized {} but only {} MiB are free (required {} MiB)",
+        image.display(),
+        after_bytes / MIB,
+        required_free_bytes / MIB
+    );
+    Ok(())
+}
+
+/// Returns the ext4 block size and free block count reported by `debugfs`.
+fn ext4_space(image: &Path) -> anyhow::Result<(u64, u64)> {
+    let debugfs = find_host_tool(
+        "DEBUGFS",
+        "debugfs",
+        &[
+            "/opt/homebrew/opt/e2fsprogs/sbin/debugfs",
+            "/usr/local/opt/e2fsprogs/sbin/debugfs",
+        ],
+    )?;
+    let output = Command::new(&debugfs)
+        .arg("-R")
+        .arg("stats")
+        .arg(image)
+        .output()
+        .with_context(|| format!("failed to run {} stats", debugfs.display()))?;
+    anyhow::ensure!(
+        output.status.success(),
+        "{} -R stats failed with {}",
+        debugfs.display(),
+        output.status
+    );
+
+    let text = String::from_utf8_lossy(&output.stdout);
+    let block_size = parse_stat(&text, "Block size").with_context(|| {
+        format!(
+            "debugfs stats for {} has no `Block size` field",
+            image.display()
+        )
+    })?;
+    let free_blocks = parse_stat(&text, "Free blocks").with_context(|| {
+        format!(
+            "debugfs stats for {} has no `Free blocks` field",
+            image.display()
+        )
+    })?;
+    Ok((block_size, free_blocks))
+}
+
+fn parse_stat(text: &str, label: &str) -> Option<u64> {
+    text.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        if key.trim() == label {
+            value.trim().parse().ok()
+        } else {
+            None
+        }
+    })
 }
 
 fn prepare_resize_target(input: &Path, output: Option<&Path>) -> anyhow::Result<PathBuf> {
@@ -134,4 +256,83 @@ fn find_in_path(tool_name: &str) -> Option<PathBuf> {
             .map(|dir| dir.join(tool_name))
             .find(|candidate| candidate.is_file())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[cfg(unix)]
+    fn make_ext4(path: &Path, size: &str) {
+        assert!(
+            Command::new("truncate")
+                .args(["-s", size])
+                .arg(path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("mkfs.ext4")
+                .args(["-q", "-F"])
+                .arg(path)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    #[test]
+    fn parse_stats_fields() {
+        let text = "Block count: 4096\nFree blocks: 1234\nBlock size: 4096\n";
+        assert_eq!(parse_stat(text, "Block size"), Some(4096));
+        assert_eq!(parse_stat(text, "Free blocks"), Some(1234));
+        assert_eq!(parse_stat(text, "Missing"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ext4_space_reads_a_real_image() {
+        let root = tempdir().unwrap();
+        let image = root.path().join("rootfs.img");
+        make_ext4(&image, "16M");
+
+        let (block_size, free_blocks) = ext4_space(&image).unwrap();
+        assert!(block_size > 0);
+        assert!(free_blocks > 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_free_space_grows_a_small_image() {
+        let root = tempdir().unwrap();
+        let image = root.path().join("rootfs.img");
+        make_ext4(&image, "16M");
+
+        let (block_size, free_blocks) = ext4_space(&image).unwrap();
+        let required = block_size * free_blocks + 8 * MIB;
+        let before = fs::metadata(&image).unwrap().len();
+
+        ensure_rootfs_free_space(&image, required).unwrap();
+
+        let after = fs::metadata(&image).unwrap().len();
+        let (block_size, free_blocks) = ext4_space(&image).unwrap();
+        assert!(after > before);
+        assert!(block_size * free_blocks >= required);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_free_space_keeps_an_image_that_already_fits() {
+        let root = tempdir().unwrap();
+        let image = root.path().join("rootfs.img");
+        make_ext4(&image, "16M");
+        let before = fs::metadata(&image).unwrap().len();
+
+        ensure_rootfs_free_space(&image, MIB).unwrap();
+
+        assert_eq!(fs::metadata(&image).unwrap().len(), before);
+    }
 }

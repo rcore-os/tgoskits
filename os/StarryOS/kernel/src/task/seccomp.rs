@@ -75,20 +75,20 @@ const SECCOMP_RET_ACTION_FULL: u32 = 0xffff_0000;
 const SECCOMP_RET_DATA: u32 = 0x0000_ffff;
 
 #[cfg(target_arch = "x86_64")]
-const AUDIT_ARCH: u32 = 0xc000_003e;
+pub(crate) const SECCOMP_AUDIT_ARCH: u32 = 0xc000_003e;
 #[cfg(target_arch = "aarch64")]
-const AUDIT_ARCH: u32 = 0xc000_00b7;
+pub(crate) const SECCOMP_AUDIT_ARCH: u32 = 0xc000_00b7;
 #[cfg(target_arch = "riscv64")]
-const AUDIT_ARCH: u32 = 0xc000_00f3;
+pub(crate) const SECCOMP_AUDIT_ARCH: u32 = 0xc000_00f3;
 #[cfg(target_arch = "loongarch64")]
-const AUDIT_ARCH: u32 = 0xc000_0102;
+pub(crate) const SECCOMP_AUDIT_ARCH: u32 = 0xc000_0102;
 #[cfg(not(any(
     target_arch = "x86_64",
     target_arch = "aarch64",
     target_arch = "riscv64",
     target_arch = "loongarch64"
 )))]
-const AUDIT_ARCH: u32 = 0;
+pub(crate) const SECCOMP_AUDIT_ARCH: u32 = 0;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -225,11 +225,13 @@ pub enum SeccompDecision {
     Allow,
     /// Return `-errno` to userspace without invoking the syscall.
     Errno(u16),
+    /// Notify the syscalling thread with Linux `SIGSYS` and filter data.
+    Trap(u16),
     /// Terminate every thread in the current process.
     KillProcess,
     /// Terminate only the syscalling thread.
     KillThread,
-    /// Reject an action StarryOS does not currently emulate, such as TRAP.
+    /// Reject an action StarryOS does not currently emulate, such as TRACE.
     UnsupportedAction,
 }
 
@@ -283,7 +285,7 @@ impl SeccompState {
     fn evaluate_filters(&self, uctx: &UserContext) -> SeccompDecision {
         let data = SeccompData {
             nr: uctx.sysno() as i32,
-            arch: AUDIT_ARCH,
+            arch: SECCOMP_AUDIT_ARCH,
             instruction_pointer: uctx.ip() as u64,
             args: [
                 uctx.arg0() as u64,
@@ -464,7 +466,8 @@ fn action_to_decision(ret: u32) -> SeccompDecision {
         SECCOMP_RET_ERRNO => SeccompDecision::Errno((ret & SECCOMP_RET_DATA) as u16),
         SECCOMP_RET_KILL_PROCESS => SeccompDecision::KillProcess,
         SECCOMP_RET_KILL_THREAD => SeccompDecision::KillThread,
-        SECCOMP_RET_TRAP | SECCOMP_RET_TRACE => SeccompDecision::UnsupportedAction,
+        SECCOMP_RET_TRAP => SeccompDecision::Trap((ret & SECCOMP_RET_DATA) as u16),
+        SECCOMP_RET_TRACE => SeccompDecision::UnsupportedAction,
         _ => SeccompDecision::KillProcess,
     }
 }
@@ -553,7 +556,7 @@ fn seccomp_filter_rules_hold_for_test() -> bool {
     };
     let data = SeccompData {
         nr: Sysno::read as i32,
-        arch: AUDIT_ARCH,
+        arch: SECCOMP_AUDIT_ARCH,
         instruction_pointer: 0x1234_5678_9abc_def0,
         args: [0x1122_3344_5566_7788, 1, 2, 3, 4, 5],
     };
@@ -646,7 +649,7 @@ fn seccomp_filter_rules_hold_for_test() -> bool {
         && action_to_decision(SECCOMP_RET_ERRNO | 9) == SeccompDecision::Errno(9)
         && action_to_decision(SECCOMP_RET_KILL_PROCESS) == SeccompDecision::KillProcess
         && action_to_decision(SECCOMP_RET_KILL_THREAD) == SeccompDecision::KillThread
-        && action_to_decision(SECCOMP_RET_TRAP) == SeccompDecision::UnsupportedAction
+        && action_to_decision(SECCOMP_RET_TRAP) == SeccompDecision::Trap(0)
         && action_to_decision(SECCOMP_RET_TRACE) == SeccompDecision::UnsupportedAction
         && action_to_decision(0xffff_ffff) == SeccompDecision::KillProcess
         && action_precedence(SECCOMP_RET_KILL_PROCESS) > action_precedence(SECCOMP_RET_ERRNO)
@@ -691,7 +694,7 @@ fn seccomp_filter_rules_hold_for_test() -> bool {
             false,
         ) == Some(7)
         && load_seccomp_data(&data, 0, BPF_W) == Some(Sysno::read as u32)
-        && load_seccomp_data(&data, 4, BPF_W) == Some(AUDIT_ARCH)
+        && load_seccomp_data(&data, 4, BPF_W) == Some(SECCOMP_AUDIT_ARCH)
         && load_seccomp_data(&data, 8, BPF_W) == Some(0x9abc_def0)
         && load_seccomp_data(&data, 12, BPF_W) == Some(0x1234_5678)
         && load_seccomp_data(&data, 16, BPF_W) == Some(0x5566_7788)
@@ -781,7 +784,7 @@ fn seccomp_action_and_precedence_rules_hold_for_test() -> bool {
     ));
     assert!(matches!(
         action_to_decision(SECCOMP_RET_TRAP),
-        SeccompDecision::UnsupportedAction
+        SeccompDecision::Trap(0)
     ));
 
     // action_precedence: KILL_PROCESS has highest precedence (7).

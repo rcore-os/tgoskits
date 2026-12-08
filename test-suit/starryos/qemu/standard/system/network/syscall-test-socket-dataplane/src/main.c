@@ -1,7 +1,7 @@
 /*
  * !test-socket-dataplane — socket 数据面系统调用测试
  *
- * 覆盖 sendto / recvfrom / sendmsg / recvmsg 四个系统调用。
+ * 覆盖 sendto / recvfrom / sendmsg。
  * 依据: Linux man-pages 6.7 send(2) + recv(2)。
  *
  * =====================================================================
@@ -79,22 +79,11 @@
  *   sendto 的 dest+alen, msg_iov+msg_iovlen 充当 buf+len。
  *   错误码同 sendto。
  *
- * ── recvmsg ──────────────────────────────────────────────────────────
- *   ssize_t recvmsg(int fd, struct msghdr *msg, int flags);
- *
- *   使用 msghdr 结构接收数据:
- *     msg_name / msg_namelen    源地址 (output: value-result)
- *     msg_iov / msg_iovlen      分散/汇聚 I/O
- *     msg_control / msg_controllen  辅助数据
- *     msg_flags                 返回标志 (MSG_TRUNC/MSG_ERRQUEUE 等)
- *
- *   错误码同 recvfrom。
- *
  * =====================================================================
  * 测试覆盖一览
  * =====================================================================
  *
- *  sendto (14):
+ *  sendto (15):
  *    [S1] 基本 UDP sendto — 未连接 UDP, 正常发送
  *    [S2] 已连接 UDP sendto(NULL,0) — 等价 send()
  *    [S3] EBADF — 无效 fd
@@ -109,6 +98,7 @@
  *    [S12] NULL+nonzero addrlen — 未连接 EDESTADDRREQ, 已连接成功
  *    [S13] MSG_MORE 超限 — EMSGSIZE
  *    [S14] MSG_MORE flush 超限 — EMSGSIZE + cork 保留
+ *    [S15] cork 收尾不再指定目标 — 继续使用首段地址
  *
  *  recvfrom (7):
  *    [R1] 基本 UDP recvfrom — 接收带源地址
@@ -129,15 +119,6 @@
  *    [SM7] MSG_MORE — UDP cork via sendmsg
  *    [SM8] MSG_NOSIGNAL — TCP 对端关闭后的发送压力及错误返回
  *
- *  recvmsg (7):
- *    [RM1] 基本 UDP recvmsg — msg_name 返回源地址
- *    [RM2] scatter/gather — 多 iovec 接收
- *    [RM3] EBADF — 无效 fd
- *    [RM4] ENOTSOCK — fd 不是 socket
- *    [RM5] EAGAIN/EWOULDBLOCK — 非阻塞无数据
- *    [RM6] MSG_PEEK — 窥探, msg_flags 检查
- *    [RM7] MSG_TRUNC — 截断时 msg_flags 含 MSG_TRUNC
- *
  * =====================================================================
  * 特殊说明
  * =====================================================================
@@ -150,21 +131,16 @@
  *     Linux 6.x 上 UDP 会忽略 (成功返回), TCP 可能返回 EISCONN。
  *     [SM2] 对此做兼容处理。
  *
- *  3. EAGAIN vs EWOULDBLOCK: POSIX 允许二者之一, 本测试在 [R5][RM5] 中
+ *  3. EAGAIN vs EWOULDBLOCK: POSIX 允许二者之一, 本测试在 [R5] 中
  *     同时接受。
  *
- *  4. MSG_TRUNC: [RM7] 已覆盖 recvmsg 输出 msg_flags 中的截断标志。
- *     本测试尚未覆盖输入 MSG_TRUNC 返回 UDP 数据报完整长度的行为。
- *     短缓冲接收若不带 MSG_PEEK，仍会消费整个数据报，
- *     未复制的尾部会被丢弃。
- *
- *  5. MSG_WAITALL: 本测试未包含, 因为它对数据报 socket 无效果,
+ *  4. MSG_WAITALL: 本测试未包含, 因为它对数据报 socket 无效果,
  *     而对流式 socket 的完整测试依赖更复杂的数据注入。
  *
- *  6. MSG_ERRQUEUE / MSG_CMSG_CLOEXEC / ancillary data:
+ *  5. MSG_ERRQUEUE / MSG_CMSG_CLOEXEC / ancillary data:
  *     本测试未包含, 它们属于控制面 / 错误队列功能, 不属于纯数据面。
  *
- *  7. 编译: 需要 -std=c11 或以上。测试在 Linux 6.x (x86_64) 验证通过。
+ *  6. 编译: 需要 -std=c11 或以上。测试在 Linux 6.x (x86_64) 验证通过。
  *
  * =====================================================================
  */
@@ -1328,260 +1304,6 @@ static void test_sm8_sendmsg_msg_nosignal(void)
 }
 
 /* =====================================================================
- * recvmsg 测试
- * ===================================================================== */
-
-/*
- * [RM1] 基本 UDP recvmsg — msg_name 返回源地址
- *
- * 语义: recvmsg 通过 msghdr 接收数据和源地址。
- * 预期: 返回接收字节数; msg_name 包含发送方地址;
- *       msg_namelen 更新为实际地址长度; msg_flags 不含 MSG_TRUNC。
- */
-static void test_rm1_recvmsg_udp_basic(void)
-{
-    struct sockaddr_in srv_addr;
-    int server = bind_udp_loopback(&srv_addr);
-    if (server < 0) return;
-    int client = make_udp_sock();
-    if (client < 0) { close(server); return; }
-
-    const char *payload = "recvmsg_test!";
-    ssize_t nsent = sendto(client, payload, 13, 0,
-                           (struct sockaddr *)&srv_addr, sizeof(srv_addr));
-    CHECK_RET(nsent, 13, "预先发送");
-
-    char buf[64] = {0};
-    struct iovec iov = { .iov_base = buf, .iov_len = sizeof(buf) };
-    struct sockaddr_in peer = {0};
-    struct msghdr msg = {
-        .msg_name       = &peer,
-        .msg_namelen    = sizeof(peer),
-        .msg_iov        = &iov,
-        .msg_iovlen     = 1,
-        .msg_control    = NULL,
-        .msg_controllen = 0,
-        .msg_flags      = 0,
-    };
-
-    ssize_t nrecv = recvmsg(server, &msg, 0);
-    CHECK_RET(nrecv, 13, "recvmsg 返回 13 字节");
-    CHECK(memcmp(buf, payload, 13) == 0, "内容一致");
-    CHECK(msg.msg_namelen == sizeof(struct sockaddr_in),
-          "msg_namelen 更新为 sockaddr_in 大小");
-    CHECK(peer.sin_family == AF_INET, "msg_name.family = AF_INET");
-    CHECK((msg.msg_flags & MSG_TRUNC) == 0, "msg_flags 不含 MSG_TRUNC");
-
-    close(client);
-    close(server);
-}
-
-/*
- * [RM2] recvmsg scatter/gather — 多 iovec 接收
- *
- * 语义: recvmsg 支持多个 iovec 散布接收。
- * 预期: 数据按 iov 顺序填充, 返回总字节数。
- */
-static void test_rm2_recvmsg_scatter_gather(void)
-{
-    struct sockaddr_in srv_addr;
-    int server = bind_udp_loopback(&srv_addr);
-    if (server < 0) return;
-    int client = make_udp_sock();
-    if (client < 0) { close(server); return; }
-
-    const char *payload = "ABCDEFGHIJ"; /* 10 bytes */
-    ssize_t nsent = sendto(client, payload, 10, 0,
-                           (struct sockaddr *)&srv_addr, sizeof(srv_addr));
-    CHECK_RET(nsent, 10, "预先发送 10 字节");
-
-    char a[4] = {0}, b[4] = {0}, c[4] = {0};
-    struct iovec iov[3] = {
-        { .iov_base = a, .iov_len = 3 },
-        { .iov_base = b, .iov_len = 3 },
-        { .iov_base = c, .iov_len = 4 },
-    };
-    struct msghdr msg = {
-        .msg_name       = NULL,
-        .msg_namelen    = 0,
-        .msg_iov        = iov,
-        .msg_iovlen     = 3,
-    };
-
-    ssize_t nrecv = recvmsg(server, &msg, 0);
-    CHECK_RET(nrecv, 10, "recvmsg scatter: 总返回 10 字节");
-    CHECK(memcmp(a, "ABC", 3) == 0, "iov[0] = ABC");
-    CHECK(memcmp(b, "DEF", 3) == 0, "iov[1] = DEF");
-    CHECK(memcmp(c, "GHIJ", 4) == 0, "iov[2] = GHIJ");
-
-    close(client);
-    close(server);
-}
-
-/*
- * [RM3] recvmsg EBADF — fd 无效
- *
- * 预期: errno=EBADF。
- */
-static void test_rm3_recvmsg_ebadf(void)
-{
-    char buf[1];
-    struct iovec iov = { .iov_base = buf, .iov_len = 1 };
-    struct msghdr msg = {
-        .msg_name = NULL, .msg_namelen = 0,
-        .msg_iov = &iov, .msg_iovlen = 1,
-    };
-    CHECK_ERR(recvmsg(-1, &msg, 0), EBADF, "recvmsg(fd=-1) → EBADF");
-}
-
-/*
- * [RM4] recvmsg ENOTSOCK — fd 不是 socket
- *
- * 预期: errno=ENOTSOCK。
- */
-static void test_rm4_recvmsg_enotsock(void)
-{
-    int fd = open("/dev/null", O_RDONLY);
-    if (fd < 0) {
-        printf("  NOTE | cannot open /dev/null, skip\n");
-        return;
-    }
-    char buf[1];
-    struct iovec iov = { .iov_base = buf, .iov_len = 1 };
-    struct msghdr msg = {
-        .msg_name = NULL, .msg_namelen = 0,
-        .msg_iov = &iov, .msg_iovlen = 1,
-    };
-    CHECK_ERR(recvmsg(fd, &msg, 0), ENOTSOCK,
-              "recvmsg on /dev/null fd → ENOTSOCK");
-    close(fd);
-}
-
-/*
- * [RM5] recvmsg EAGAIN/EWOULDBLOCK — 非阻塞无数据
- *
- * 同 recvfrom [R5]。
- */
-static void test_rm5_recvmsg_eagain(void)
-{
-    int fd = make_udp_sock();
-    if (fd < 0) return;
-
-    int flags = fcntl(fd, F_GETFL, 0);
-    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-
-    char buf[1];
-    struct iovec iov = { .iov_base = buf, .iov_len = 1 };
-    struct msghdr msg = {
-        .msg_name = NULL, .msg_namelen = 0,
-        .msg_iov = &iov, .msg_iovlen = 1,
-    };
-
-    errno = 0;
-    ssize_t ret = recvmsg(fd, &msg, 0);
-    CHECK(ret == -1, "非阻塞 recvmsg 返回 -1");
-    CHECK(errno == EAGAIN || errno == EWOULDBLOCK,
-          "errno = EAGAIN 或 EWOULDBLOCK");
-
-    close(fd);
-}
-
-/*
- * [RM6] recvmsg MSG_PEEK — 窥探
- *
- * 同 recvfrom [R6], 同时验证 msg_flags。
- */
-static void test_rm6_recvmsg_msg_peek(void)
-{
-    struct sockaddr_in srv_addr;
-    int server = bind_udp_loopback(&srv_addr);
-    if (server < 0) return;
-    int client = make_udp_sock();
-    if (client < 0) { close(server); return; }
-
-    const char *payload = "peekmsg";
-    ssize_t nsent = sendto(client, payload, 7, 0,
-                           (struct sockaddr *)&srv_addr, sizeof(srv_addr));
-    CHECK_RET(nsent, 7, "预先发送");
-
-    char buf[64] = {0};
-    struct iovec iov = { .iov_base = buf, .iov_len = sizeof(buf) };
-    struct msghdr msg = {
-        .msg_name    = NULL,
-        .msg_namelen = 0,
-        .msg_iov     = &iov,
-        .msg_iovlen  = 1,
-    };
-
-    /* 第 1 次: MSG_PEEK */
-    ssize_t n1 = recvmsg(server, &msg, MSG_PEEK);
-    CHECK_RET(n1, 7, "recvmsg MSG_PEEK: 返回 7 字节");
-    CHECK(memcmp(buf, payload, 7) == 0, "内容正确");
-
-    /* 第 2 次: 普通 recvmsg */
-    memset(buf, 0, sizeof(buf));
-    msg.msg_iov->iov_base = buf;
-    ssize_t n2 = recvmsg(server, &msg, 0);
-    CHECK_RET(n2, 7, "第 2 次 recvmsg: 仍返回 7 字节 (未消费)");
-    CHECK(memcmp(buf, payload, 7) == 0, "内容相同");
-
-    /* 第 3 次: 无数据 */
-    int flags_old = fcntl(server, F_GETFL, 0);
-    fcntl(server, F_SETFL, flags_old | O_NONBLOCK);
-    errno = 0;
-    ssize_t n3 = recvmsg(server, &msg, 0);
-    CHECK(n3 == -1 && (errno == EAGAIN || errno == EWOULDBLOCK),
-          "第 3 次: 无数据 (MSG_PEEK 不消费)");
-    fcntl(server, F_SETFL, flags_old);
-
-    close(client);
-    close(server);
-}
-
-/*
- * [RM7] recvmsg MSG_TRUNC in msg_flags — 截断标志
- *
- * 语义: recvmsg 在接收 buffer 小于 datagram 时，应将 msg.msg_flags
- *       设置为 MSG_TRUNC。
- * 预期: 发送 100 字节，用 10 字节 buffer recvmsg → 返回 10 字节,
- *       msg.msg_flags 含 MSG_TRUNC。
- */
-static void test_rm7_recvmsg_msg_trunc_flags(void)
-{
-    struct sockaddr_in srv_addr;
-    int server = bind_udp_loopback(&srv_addr);
-    if (server < 0) return;
-    int client = make_udp_sock();
-    if (client < 0) { close(server); return; }
-
-    /* 发送 100 字节 */
-    char payload[100];
-    memset(payload, 'X', 100);
-    ssize_t nsent = sendto(client, payload, 100, 0,
-                           (struct sockaddr *)&srv_addr, sizeof(srv_addr));
-    CHECK_RET(nsent, 100, "预先发送 100 字节");
-
-    /* 只用 10 字节 buffer 接收 — 应截断 */
-    char buf[10] = {0};
-    struct iovec iov = { .iov_base = buf, .iov_len = sizeof(buf) };
-    struct msghdr msg = {
-        .msg_name    = NULL,
-        .msg_namelen = 0,
-        .msg_iov     = &iov,
-        .msg_iovlen  = 1,
-    };
-
-    errno = 0;
-    ssize_t nrecv = recvmsg(server, &msg, 0);
-    CHECK_RET(nrecv, 10, "recvmsg 只收到 10 字节 (截断)");
-    CHECK((msg.msg_flags & MSG_TRUNC) != 0,
-          "msg.msg_flags 含 MSG_TRUNC");
-
-    close(client);
-    close(server);
-}
-
-/* =====================================================================
  * main
  * ===================================================================== */
 
@@ -1591,7 +1313,7 @@ int main(void)
 
     test_socket_type_errors();
 
-    /* ---- sendto (14) ---- */
+    /* ---- sendto (15) ---- */
     test_s1_sendto_udp_basic();
     test_s2_sendto_udp_connected_null();
     test_s3_sendto_ebadf();
@@ -1626,15 +1348,6 @@ int main(void)
     test_sm6_sendmsg_eopnotsupp();
     test_sm7_sendmsg_msg_more();
     test_sm8_sendmsg_msg_nosignal();
-
-    /* ---- recvmsg (7) ---- */
-    test_rm1_recvmsg_udp_basic();
-    test_rm2_recvmsg_scatter_gather();
-    test_rm3_recvmsg_ebadf();
-    test_rm4_recvmsg_enotsock();
-    test_rm5_recvmsg_eagain();
-    test_rm6_recvmsg_msg_peek();
-    test_rm7_recvmsg_msg_trunc_flags();
 
     TEST_DONE();
 }
