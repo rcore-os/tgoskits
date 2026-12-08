@@ -51,7 +51,10 @@ pub(crate) mod vma;
 #[cfg(all(test, not(target_os = "none")))]
 mod fault_writeback_host_tests;
 
-pub(crate) use self::{domain::PageTableDomain, objects::FaultPteGuardError};
+pub(crate) use self::{
+    domain::PageTableDomain,
+    objects::{FaultPteGuardError, FaultSlotPublication},
+};
 // These are intentionally exported as the new ownership/transaction surface;
 // they are consumed by the migration work as call sites leave the legacy
 // `MappingOperation` facade.
@@ -237,6 +240,11 @@ impl ResidentDelta {
             .ok_or(StarryError::BadState)?;
         Ok(())
     }
+}
+
+enum FaultSlotFinishError {
+    Cancel,
+    NeedsRepair,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -2944,26 +2952,151 @@ impl AddrSpace {
         })
     }
 
-    fn publish_prepared_fault_owner(
+    /// Completes single-page fault slot publication after `with_fault_pte_graph`
+    /// has already installed the hardware PTE and (for `Installed` / `Replaced`)
+    /// published the replacement slot into `rmap`.
+    fn finish_prepared_fault_slot_publication(
         &mut self,
-        operation: &MappingOperation,
-        range: VirtAddrRange,
-        materialization: &FaultMaterialization,
-    ) -> StarryResult<PteOwnerPublication> {
-        let Some(owner) = materialization.owner() else {
-            return Ok(PteOwnerPublication {
-                satisfied_pages: materialization.satisfied_pages(),
-                ..PteOwnerPublication::default()
-            });
-        };
-        // A hardware fault carries one owner inline, so neither preparation
-        // nor publication needs a temporary Vec.
-        let publication = self.prepare_slot_publication(operation, range, owner)?;
-        let mapping_delta = publication.mapping_delta;
-        let resident_delta = publication.resident_delta;
-        self.apply_slot_publication(operation, publication)?;
+        prepared: &PreparedPageFault,
+        cleared_lazy_free: bool,
+        slot_publication: PreparedSlotPublication,
+    ) -> Result<PteOwnerPublication, FaultSlotFinishError> {
+        let operation = &prepared.plan.operation;
+        let vaddr = prepared.plan.vaddr;
+        let range = prepared.plan.range;
+        let fault_preimage = prepared.plan.preimage;
+        let owner = prepared
+            .materialization
+            .owner()
+            .expect("checked fault owner must remain present");
+        let owner_page_size = owner.page_size;
+        let owner_page = &owner.page;
+        let PreparedSlotPublication {
+            key,
+            previous,
+            replacement,
+            resident_kind,
+            provider_publication,
+            mapping_delta,
+            resident_delta,
+        } = slot_publication;
+        match replacement {
+            None => {
+                let updated = 'update: {
+                    let Some(current) = self.mapping_slots.get(&key).cloned() else {
+                        break 'update Err(StarryError::BadState);
+                    };
+                    if previous
+                        .as_ref()
+                        .is_none_or(|prev| !Arc::ptr_eq(prev, &current))
+                    {
+                        break 'update Err(StarryError::BadState);
+                    }
+                    if provider_publication == ProviderPublication::Pending
+                        && let Err(error) = operation.finish_page_publication(key.va, &current.page)
+                    {
+                        break 'update Err(error);
+                    }
+                    current.set_resident_kind(resident_kind);
+                    current.page.set_resident_kind(resident_kind);
+                    Ok(())
+                };
+                if let Err(error) = updated {
+                    warn!("could not finish updated fault slot for {vaddr:?}: {error}");
+                    if !self.rollback_single_fault_pte(range, fault_preimage, owner_page_size) {
+                        self.mutation_gate.mark_needs_repair();
+                        return Err(FaultSlotFinishError::NeedsRepair);
+                    }
+                    if cleared_lazy_free {
+                        let _ = owner_page.mark_lazy_free();
+                    }
+                    return Err(FaultSlotFinishError::Cancel);
+                }
+            }
+            Some(replacement) => {
+                // Keep `previous` attached to `previous.page.rmap` and
+                // `self.mapping_slots` until every fallible step (huge-split
+                // deposit and `finish_page_publication`) has succeeded. That
+                // guarantees rollback never re-exposes `previous.page` in the
+                // hardware PTE without an active `rmap` entry (avoiding both
+                // use-after-evict and reopening the PTE-before-rmap window).
+                let finish_error: Option<StarryError> = 'finish: {
+                    if let Some(previous_slot) = &previous {
+                        let valid_previous = self.mapping_slots.get(&key).is_some_and(|current| {
+                            Arc::ptr_eq(previous_slot, current)
+                                && current.state() == SlotState::Present
+                        });
+                        if !valid_previous {
+                            break 'finish Some(StarryError::BadState);
+                        }
+                    } else if self.mapping_slots.contains_key(&key) {
+                        break 'finish Some(StarryError::BadState);
+                    }
+                    if replacement.page_order != PageOrder::BASE {
+                        let deposit = match self.pt.prepare_huge_split(key.va) {
+                            Ok(deposit) => deposit,
+                            Err(error) => break 'finish Some(error.into()),
+                        };
+                        if let Err(orphaned) = replacement.restore_huge_split_deposit(deposit) {
+                            drop(orphaned);
+                            break 'finish Some(StarryError::BadState);
+                        }
+                    }
+                    if provider_publication == ProviderPublication::Pending
+                        && let Err(error) =
+                            operation.finish_page_publication(key.va, &replacement.page)
+                    {
+                        break 'finish Some(error);
+                    }
+                    None
+                };
+                if let Some(error) = finish_error {
+                    warn!("could not finish fault slot publication for {vaddr:?}: {error}");
+                    // Strict rollback order (with `previous` still intact in rmap):
+                    // 1. Roll back the hardware PTE (+ TLB shootdown) before detaching rmap.
+                    if !self.rollback_single_fault_pte(range, fault_preimage, owner_page_size) {
+                        self.mutation_gate.mark_needs_repair();
+                        return Err(FaultSlotFinishError::NeedsRepair);
+                    }
+                    // 2. Detach the newly published slot from rmap/mapping_refs.
+                    if !replacement.detach() {
+                        self.mutation_gate.mark_needs_repair();
+                        return Err(FaultSlotFinishError::NeedsRepair);
+                    }
+                    if cleared_lazy_free {
+                        let _ = owner_page.mark_lazy_free();
+                    }
+                    return Err(FaultSlotFinishError::Cancel);
+                }
+                // `finish_page_publication` (if Pending) has now consumed the
+                // backend reservation. Any structural failure below must never
+                // return `Cancel` (which would double-cancel the reservation);
+                // roll back what is safe and latch `NeedsRepair`.
+                if let Some(previous_slot) = &previous {
+                    let Some(current) = self.mapping_slots.remove(&key) else {
+                        if self.rollback_single_fault_pte(range, fault_preimage, owner_page_size) {
+                            let _ = replacement.detach();
+                        }
+                        self.mutation_gate.mark_needs_repair();
+                        return Err(FaultSlotFinishError::NeedsRepair);
+                    };
+                    if !Arc::ptr_eq(previous_slot, &current) || !current.detach() {
+                        self.mapping_slots.insert(key, current);
+                        if self.rollback_single_fault_pte(range, fault_preimage, owner_page_size) {
+                            let _ = replacement.detach();
+                        }
+                        self.mutation_gate.mark_needs_repair();
+                        return Err(FaultSlotFinishError::NeedsRepair);
+                    }
+                }
+                if self.mapping_slots.insert(key, replacement).is_some() {
+                    self.mutation_gate.mark_needs_repair();
+                    return Err(FaultSlotFinishError::NeedsRepair);
+                }
+            }
+        }
         Ok(PteOwnerPublication {
-            satisfied_pages: materialization.satisfied_pages(),
+            satisfied_pages: prepared.materialization.satisfied_pages(),
             mapping_delta,
             resident_delta,
         })
@@ -2974,6 +3107,25 @@ impl AddrSpace {
         operation: &MappingOperation,
         range: VirtAddrRange,
         owner: &PreparedPteOwner,
+    ) -> StarryResult<PreparedSlotPublication> {
+        self.prepare_slot_publication_inner(operation, range, owner, true)
+    }
+
+    fn prepare_fault_slot_publication(
+        &mut self,
+        operation: &MappingOperation,
+        range: VirtAddrRange,
+        owner: &PreparedPteOwner,
+    ) -> StarryResult<PreparedSlotPublication> {
+        self.prepare_slot_publication_inner(operation, range, owner, false)
+    }
+
+    fn prepare_slot_publication_inner(
+        &mut self,
+        operation: &MappingOperation,
+        range: VirtAddrRange,
+        owner: &PreparedPteOwner,
+        verify_pte: bool,
     ) -> StarryResult<PreparedSlotPublication> {
         let va = owner.va;
         let paddr = owner.paddr;
@@ -3001,13 +3153,15 @@ impl AddrSpace {
         if leaf_start < frame_start || leaf_end > frame_end {
             return Err(StarryError::BadState);
         }
-        // Publication validates ownership even when PROT_NONE disables
-        // translation. This does not grant access to the mapped bytes.
-        match self.pt.query_occupied(va) {
-            Ok((pte, level))
-                if self.pt.mapping_size_for_level(level) == Some(page_size)
-                    && pte.paddr(level > 1) == paddr => {}
-            Ok(_) | Err(_) => return Err(StarryError::BadState),
+        if verify_pte {
+            // Publication validates ownership even when PROT_NONE disables
+            // translation. This does not grant access to the mapped bytes.
+            match self.pt.query_occupied(va) {
+                Ok((pte, level))
+                    if self.pt.mapping_size_for_level(level) == Some(page_size)
+                        && pte.paddr(level > 1) == paddr => {}
+                Ok(_) | Err(_) => return Err(StarryError::BadState),
+            }
         }
         PageObject::classify_publish_state(page.state())?;
 
@@ -3039,15 +3193,29 @@ impl AddrSpace {
             | PteOwnerTransition::Replaced
             | PteOwnerTransition::Updated => {}
         }
+        if !verify_pte {
+            // Single-page fault transitions never install over an existing slot
+            // or replace a slot with another slot backed by the same
+            // `PageObject`: `Installed` requires an empty `mapping_slots`
+            // entry, `Updated` reuses the existing slot (`same_owner`), and
+            // `Replaced` (COW) always binds a distinct `PageObject`. Reject
+            // violations explicitly here rather than failing later with
+            // `DuplicateNewSlot` inside `with_fault_pte_graph`.
+            if transition == PteOwnerTransition::Installed && previous.is_some() {
+                return Err(StarryError::BadState);
+            }
+            if !same_owner
+                && previous
+                    .as_ref()
+                    .is_some_and(|slot| Arc::ptr_eq(&slot.page, page))
+            {
+                return Err(StarryError::BadState);
+            }
+        }
 
         let replacement = if same_owner {
             None
         } else {
-            let split_deposit = if order == PageOrder::BASE {
-                None
-            } else {
-                Some(self.pt.prepare_huge_split(va)?)
-            };
             let frame_offset = paddr
                 .as_usize()
                 .checked_sub(page.frame().paddr().as_usize())
@@ -3062,9 +3230,15 @@ impl AddrSpace {
                 resident_kind,
             )
             .ok_or(StarryError::BadState)?;
-            let slot = match split_deposit {
-                Some(deposit) => slot.attach_huge_split_deposit(deposit)?,
-                None => slot,
+            let slot = if order == PageOrder::BASE {
+                slot
+            } else if verify_pte {
+                slot.attach_huge_split_deposit(self.pt.prepare_huge_split(va)?)?
+            } else {
+                // Single-page fault prepares the slot before installing the
+                // huge PTE; reserve the outer spin-locked cell now and populate
+                // the deposit via `prepare_huge_split` once the PTE is live.
+                slot.reserve_huge_split_deposit_cell()?
             };
             Some(Arc::new(slot))
         };
@@ -6783,16 +6957,47 @@ impl AddrSpace {
             return PageFaultApplyOutcome::Cancel(FaultResult::Retry);
         };
 
+        let slot_publication = {
+            let prepared = attempt.prepared();
+            let owner = prepared
+                .materialization
+                .owner()
+                .expect("checked fault owner must remain present");
+            match self.prepare_fault_slot_publication(&prepared.plan.operation, range, owner) {
+                Ok(publication) => publication,
+                Err(error) => {
+                    warn!("could not prepare fault slot publication for {vaddr:?}: {error}");
+                    return PageFaultApplyOutcome::Cancel(FaultResult::Retry);
+                }
+            }
+        };
+        let mut rmap_reservation = if slot_publication.replacement.is_some() {
+            match owner_page.prepare_mapping_graph_replace(&[], &[slot_publication.key]) {
+                Ok(reservation) => Some(reservation),
+                Err(_) => {
+                    warn!("could not reserve rmap capacity for fault at {vaddr:?}");
+                    return PageFaultApplyOutcome::Cancel(FaultResult::Retry);
+                }
+            }
+        } else {
+            None
+        };
+
         let mut map_deposit = if owner_transition == PteOwnerTransition::Installed {
             match attempt.take_map_deposit() {
                 Some(deposit) => Some(deposit),
-                None => return PageFaultApplyOutcome::Cancel(FaultResult::Retry),
+                None => {
+                    drop(rmap_reservation);
+                    return PageFaultApplyOutcome::Cancel(FaultResult::Retry);
+                }
             }
         } else {
             None
         };
         let write_access = access_flags.contains(MappingFlags::WRITE);
         let mut cleared_lazy_free = false;
+        let mut slot_published = false;
+        let mut slot_publish_error = None;
         let apply_result = attempt
             .prepared()
             .plan
@@ -6802,8 +7007,14 @@ impl AddrSpace {
                     .then(|| self.pte_domain.lock_structure());
                 let _stripe = self.pte_domain.lock_range(range);
                 let pt = &mut self.pt;
+                let publish = slot_publication
+                    .replacement
+                    .as_deref()
+                    .zip(rmap_reservation.as_mut())
+                    .map(|(slot, reservation)| FaultSlotPublication { slot, reservation });
                 match owner_page.with_fault_pte_graph(
                     write_access,
+                    publish,
                     pt,
                     |pt| fault_preimage.matches(range.start, pt),
                     |pt| {
@@ -6841,33 +7052,55 @@ impl AddrSpace {
                 ) {
                     Ok((installed_size, cleared)) => {
                         cleared_lazy_free = cleared;
+                        slot_published = slot_publication.replacement.is_some();
                         Ok(installed_size)
                     }
                     Err(
                         FaultPteGuardError::PageUnavailable | FaultPteGuardError::StalePreimage,
                     ) => Err(PagingError::stale_map_deposit(owner_va)),
+                    Err(FaultPteGuardError::SlotPublishFailed(error)) => {
+                        slot_publish_error = Some(error);
+                        Err(PagingError::stale_map_deposit(owner_va))
+                    }
                     Err(FaultPteGuardError::PteFailed {
                         error,
                         cleared_lazy_free: cleared,
+                        slot_published: published,
                     }) => {
                         cleared_lazy_free = cleared;
+                        slot_published = published;
                         Err(error)
                     }
                 }
             })
             .and_then(|result| result.ok_or(PagingError::stale_map_deposit(owner_va)));
+        // Release any displaced rmap storage only after all IRQ-saving locks
+        // (backing, PTE domain, and `mapping_graph`) have been dropped.
+        drop(rmap_reservation);
         if let Some(deposit) = map_deposit.take() {
             attempt.restore_map_deposit(deposit);
         }
         if let Err(error) = apply_result {
-            warn!("could not apply prepared page fault for {vaddr:?}: {error}");
-            if fault_preimage.matches(range.start, &self.pt) {
-                if cleared_lazy_free {
-                    let _ = owner_page.mark_lazy_free();
-                }
-                return PageFaultApplyOutcome::Cancel(FaultResult::Retry);
+            if let Some(publish_error) = slot_publish_error {
+                warn!("could not publish fault slot for {vaddr:?}: {publish_error}");
+            } else {
+                warn!("could not apply prepared page fault for {vaddr:?}: {error}");
             }
-            if !self.rollback_single_fault_pte(range, fault_preimage, owner_page_size) {
+            let pte_clean = if fault_preimage.matches(range.start, &self.pt) {
+                true
+            } else {
+                self.rollback_single_fault_pte(range, fault_preimage, owner_page_size)
+            };
+            if !pte_clean {
+                self.mutation_gate.mark_needs_repair();
+                return PageFaultApplyOutcome::NeedsRepair(FaultResult::Retry);
+            }
+            if slot_published
+                && slot_publication
+                    .replacement
+                    .as_ref()
+                    .is_none_or(|replacement| !replacement.detach())
+            {
                 self.mutation_gate.mark_needs_repair();
                 return PageFaultApplyOutcome::NeedsRepair(FaultResult::Retry);
             }
@@ -6881,25 +7114,17 @@ impl AddrSpace {
             mapped: u32::try_from(pages).unwrap_or(u32::MAX),
             ..PteDelta::default()
         });
-        let publication = match self.publish_prepared_fault_owner(
-            &attempt.prepared().plan.operation,
-            range,
-            &attempt.prepared().materialization,
+        let publication = match self.finish_prepared_fault_slot_publication(
+            attempt.prepared(),
+            cleared_lazy_free,
+            slot_publication,
         ) {
             Ok(publication) => publication,
-            Err(error) => {
-                warn!("could not publish prepared page owner for {vaddr:?}: {error}");
-                if self.mutation_gate.needs_repair() {
-                    return PageFaultApplyOutcome::NeedsRepair(FaultResult::Retry);
-                }
-                if !self.rollback_single_fault_pte(range, fault_preimage, owner_page_size) {
-                    self.mutation_gate.mark_needs_repair();
-                    return PageFaultApplyOutcome::NeedsRepair(FaultResult::Retry);
-                }
-                if cleared_lazy_free {
-                    let _ = owner_page.mark_lazy_free();
-                }
+            Err(FaultSlotFinishError::Cancel) => {
                 return PageFaultApplyOutcome::Cancel(FaultResult::Retry);
+            }
+            Err(FaultSlotFinishError::NeedsRepair) => {
+                return PageFaultApplyOutcome::NeedsRepair(FaultResult::Retry);
             }
         };
         let was_swapped = attempt.prepared().plan.swapped.is_some();

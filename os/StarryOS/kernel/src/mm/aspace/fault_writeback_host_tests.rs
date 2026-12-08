@@ -10,19 +10,19 @@
 //!   [`splitmix64_fuzz_shadow_oracle_fault_vs_writeback`],
 //!   [`loom_fault_write_enable_vs_writeback_protect`], and
 //!   [`option1b_post_pte_publish_failure_rolls_back_single_page_without_needs_repair`]:
-//!   1. **Fault precheck / PTE write / single-page rollback** (`step_apply_fault`):
+//!   1. **Fault precheck / atomic rmap-before-PTE / single-page rollback** (`step_apply_fault`):
 //!      Calls `PageObject::with_fault_pte_graph` for `mapping_graph`-guarded
-//!      `Present | LazyFree` precheck, atomic `LazyFree -> Present` clearance,
-//!      and PTE update, plus single-page `unmap_page_deferred` / `remap_page`
-//!      rollback + `deferred.reclaim()` (and `mark_lazy_free()` restore) on
-//!      post-PTE publication failure instead of `restore_mapping_preimage` +
-//!      `mark_needs_repair()`.
-//!   2. **Slot publication** (`step_apply_fault`):
-//!      Calls `PageObject::classify_publish_state`,
-//!      `PageObject::check_slot_publishable_under_graph`, and
-//!      `MappingSlot::publish_checked` returning `Err(StarryError::ResourceBusy)`
-//!      on `PageState::Writeback | Evicting` (leaving `MutationGate::needs_repair()`
-//!      false).
+//!      `Present | LazyFree` precheck, atomic `rmap` + `mapping_refs` +
+//!      `SlotState::Present` publication for `Installed`/`Replaced` slots,
+//!      atomic `LazyFree -> Present` clearance, and PTE update, plus strict
+//!      rollback order (single-page PTE rollback + `deferred.reclaim()` before
+//!      `slot.detach()`, then `mark_lazy_free()` restore) on post-PTE failure
+//!      instead of `restore_mapping_preimage` + `mark_needs_repair()`.
+//!   2. **Slot visibility across the post-`mapping_graph` window** (`step_apply_fault`):
+//!      Probes `writeback_lease()` + `rmap.try_snapshot()` immediately after
+//!      `with_fault_pte_graph` releases `mapping_graph` (before `mapping_slots`
+//!      is updated) and verifies every newly installed/replaced PTE is already
+//!      tracked in `rmap`.
 //!   3. **Writeback protection & stale rmap filter** (`step_writeback_protect`):
 //!      Calls `AddrSpace::collect_live_protect_slots` to filter out stale rmap
 //!      entries (`None` or `!Arc::ptr_eq(&slot.page, page)`) when
@@ -48,9 +48,9 @@ use loom::{
 use page_table_generic::{FrameAllocator, PageTable, PageTableEntry, PagingError, TableMeta};
 
 use super::{
-    AddrSpace, AddressSpaceId, EvictionLease, FaultPteGuardError, FrameLease, MappingId,
-    MappingSlot, MappingSlotKey, MutationGate, PageObject, PageOrder, PageState, RssKind,
-    SlotState, WritebackLease, objects::PageId,
+    AddrSpace, AddressSpaceId, EvictionError, EvictionLease, FaultPteGuardError,
+    FaultSlotPublication, FrameLease, MappingId, MappingSlot, MappingSlotKey, MutationGate,
+    PageObject, PageOrder, PageState, RssKind, SlotState, WritebackLease, objects::PageId,
 };
 use crate::StarryError;
 
@@ -399,6 +399,7 @@ struct Bug1HitStats {
     writable_pte_during_writeback: usize,
     needs_repair_from_transient: usize,
     stale_rmap_bad_state: usize,
+    untracked_pte_exposed_to_writeback: usize,
 }
 
 impl Bug1HitStats {
@@ -406,6 +407,7 @@ impl Bug1HitStats {
         self.writable_pte_during_writeback
             + self.needs_repair_from_transient
             + self.stale_rmap_bad_state
+            + self.untracked_pte_exposed_to_writeback
     }
 }
 
@@ -691,8 +693,34 @@ impl FuzzHarness {
                 let expected_paddr = fault.expected_paddr;
                 let fault_preimage = fault.preimage;
                 let fault_transition = fault.transition;
+                let new_slot = match fault_transition {
+                    ModelTransition::Installed | ModelTransition::Replaced => {
+                        Some(Arc::new(MappingSlot::new(
+                            MappingId::new(1),
+                            mm.id,
+                            key.va,
+                            PageOrder::BASE,
+                            page.clone(),
+                            Some(RssKind::File),
+                        )))
+                    }
+                    ModelTransition::Updated => None,
+                };
+                let mut rmap_reservation = if new_slot.is_some() {
+                    let Ok(reservation) = page.prepare_mapping_graph_replace(&[], &[key]) else {
+                        return;
+                    };
+                    Some(reservation)
+                } else {
+                    None
+                };
+                let publish = new_slot
+                    .as_deref()
+                    .zip(rmap_reservation.as_mut())
+                    .map(|(slot, reservation)| FaultSlotPublication { slot, reservation });
                 let guard_result = page.with_fault_pte_graph(
                     fault.write,
+                    publish,
                     &mut mm.pt,
                     |pt| match (fault_preimage, pt.query(key.va)) {
                         (SnapshotPte::NotMapped, Err(PagingError::NotMapped)) => true,
@@ -712,13 +740,47 @@ impl FuzzHarness {
                             .map(|_| ()),
                     },
                 );
+                drop(rmap_reservation);
                 let cleared_lazy_free = match guard_result {
                     Ok(((), cleared)) => cleared,
                     Err(FaultPteGuardError::PteFailed {
-                        cleared_lazy_free: true,
+                        cleared_lazy_free,
+                        slot_published,
                         ..
                     }) => {
-                        let _ = page.mark_lazy_free();
+                        let pte_clean = match (fault_preimage, mm.pt.query(key.va)) {
+                            (SnapshotPte::NotMapped, Err(PagingError::NotMapped)) => true,
+                            (
+                                SnapshotPte::Mapped { paddr, flags },
+                                Ok((cur_paddr, cur_flags, _)),
+                            ) => paddr == cur_paddr && flags == cur_flags,
+                            _ => match fault_preimage {
+                                SnapshotPte::NotMapped => match mm.pt.unmap_page_deferred(key.va) {
+                                    Ok((_, _, PAGE_SIZE_4K, deferred)) => {
+                                        // SAFETY: single-owner host test; no remote CPU TLB exists.
+                                        unsafe { deferred.reclaim() };
+                                        true
+                                    }
+                                    _ => false,
+                                },
+                                SnapshotPte::Mapped { paddr, flags } => {
+                                    mm.pt.remap_page(key.va, paddr, flags).is_ok()
+                                }
+                            },
+                        };
+                        if !pte_clean {
+                            mm.gate.mark_needs_repair();
+                            return;
+                        }
+                        if slot_published
+                            && new_slot.as_ref().is_none_or(|slot| !slot.detach())
+                        {
+                            mm.gate.mark_needs_repair();
+                            return;
+                        }
+                        if cleared_lazy_free {
+                            let _ = page.mark_lazy_free();
+                        }
                         return;
                     }
                     Err(_) => return,
@@ -727,57 +789,92 @@ impl FuzzHarness {
                     self.hits.writable_pte_during_writeback += 1;
                 }
 
-                let pub_res: Result<(), StarryError> =
-                    PageObject::classify_publish_state(page.state()).and_then(|()| {
-                        match fault_transition {
-                            ModelTransition::Updated => {
-                                if mm
-                                    .slots
-                                    .get(&key)
-                                    .is_none_or(|s| !Arc::ptr_eq(&s.page, page))
-                                {
-                                    return Err(StarryError::BadState);
-                                }
-                                page.check_slot_publishable_under_graph()
-                            }
-                            ModelTransition::Installed | ModelTransition::Replaced => {
-                                let prev = mm.slots.remove(&key);
-                                if let Some(prev_slot) = &prev
-                                    && !prev_slot.detach()
-                                {
-                                    mm.slots.insert(key, prev_slot.clone());
-                                    return Err(StarryError::BadState);
-                                }
-                                let new_slot = Arc::new(MappingSlot::new(
-                                    MappingId::new(1),
-                                    mm.id,
-                                    key.va,
-                                    PageOrder::BASE,
-                                    page.clone(),
-                                    Some(RssKind::File),
-                                ));
-                                match new_slot.publish_checked() {
-                                    Ok(()) => {
-                                        mm.slots.insert(key, new_slot);
-                                        Ok(())
-                                    }
-                                    Err(err) => {
-                                        if let Some(prev_slot) = prev
-                                            && (!prev_slot.restore()
-                                                || mm.slots.insert(key, prev_slot).is_some())
-                                        {
-                                            mm.gate.mark_needs_repair();
-                                            return Err(StarryError::BadState);
-                                        }
-                                        Err(err)
-                                    }
-                                }
-                            }
+                // Immediately after releasing `mapping_graph` (and before updating
+                // `mm.slots`), probe concurrent `writeback_lease()` + `rmap.try_snapshot()`
+                // on newly installed/replaced slots: `rmap` must already contain `key`.
+                if let Some(slot) = &new_slot {
+                    let probe_saw_key = if self.active_writeback.is_none() {
+                        if let Ok(probe_lease) = page.writeback_lease() {
+                            let saw = page
+                                .rmap
+                                .try_snapshot()
+                                .is_ok_and(|keys| keys.contains(&key));
+                            let _ = probe_lease.cancel();
+                            saw
+                        } else {
+                            page.rmap.snapshot().contains(&key)
                         }
-                    });
+                    } else {
+                        page.rmap.snapshot().contains(&key)
+                    };
+                    if !probe_saw_key
+                        || slot.state() != SlotState::Present
+                        || page.mapping_refs() == 0
+                    {
+                        self.hits.untracked_pte_exposed_to_writeback += 1;
+                    }
+                }
 
-                if pub_res.is_err() {
-                    // Option 1B: single-page PTE rollback only (no `restore_mapping_preimage`).
+                let finish_ok = match new_slot {
+                    None => mm
+                        .slots
+                        .get(&key)
+                        .is_some_and(|s| Arc::ptr_eq(&s.page, page)),
+                    Some(slot) => {
+                        let prev_ok = match fault_transition {
+                            ModelTransition::Replaced => {
+                                let valid_prev = mm.slots.get(&key).is_some_and(|prev| {
+                                    prev.state() == SlotState::Present
+                                        && !Arc::ptr_eq(&prev.page, page)
+                                });
+                                if valid_prev {
+                                    let prev_slot = mm.slots.remove(&key).unwrap();
+                                    if prev_slot.detach() {
+                                        true
+                                    } else {
+                                        mm.slots.insert(key, prev_slot);
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            }
+                            ModelTransition::Installed => !mm.slots.contains_key(&key),
+                            ModelTransition::Updated => false,
+                        };
+                        if prev_ok {
+                            let inserted_none = mm.slots.insert(key, slot).is_none();
+                            if !inserted_none {
+                                mm.gate.mark_needs_repair();
+                            }
+                            inserted_none
+                        } else {
+                            let rollback_ok = match fault_preimage {
+                                SnapshotPte::NotMapped => {
+                                    match mm.pt.unmap_page_deferred(key.va) {
+                                        Ok((_, _, PAGE_SIZE_4K, deferred)) => {
+                                            // SAFETY: single-owner host test; no remote CPU TLB exists.
+                                            unsafe { deferred.reclaim() };
+                                            true
+                                        }
+                                        _ => false,
+                                    }
+                                }
+                                SnapshotPte::Mapped { paddr, flags } => {
+                                    mm.pt.remap_page(key.va, paddr, flags).is_ok()
+                                }
+                            };
+                            if !rollback_ok || !slot.detach() {
+                                mm.gate.mark_needs_repair();
+                            } else if cleared_lazy_free {
+                                let _ = page.mark_lazy_free();
+                            }
+                            return;
+                        }
+                    }
+                };
+
+                if !finish_ok {
                     let rollback_ok = match fault_preimage {
                         SnapshotPte::NotMapped => match mm.pt.unmap_page_deferred(key.va) {
                             Ok((_, _, PAGE_SIZE_4K, deferred)) => {
@@ -874,10 +971,9 @@ impl FuzzHarness {
                         .pt
                         .remap_page(key.va, paddr, flags - MappingFlags::WRITE)
                         .is_ok()
+                    && let Some((p, _)) = self.oracle.mappings[mm_idx][va_idx]
                 {
-                    if let Some((p, _)) = self.oracle.mappings[mm_idx][va_idx] {
-                        self.oracle.mappings[mm_idx][va_idx] = Some((p, false));
-                    }
+                    self.oracle.mappings[mm_idx][va_idx] = Some((p, false));
                 }
             }
             TransitionModel::Option1B => {
@@ -903,10 +999,9 @@ impl FuzzHarness {
                             .pt
                             .remap_page(live_key.va, paddr, flags - MappingFlags::WRITE)
                             .is_ok()
+                        && let Some((p, _)) = self.oracle.mappings[mm_idx][va_idx]
                     {
-                        if let Some((p, _)) = self.oracle.mappings[mm_idx][va_idx] {
-                            self.oracle.mappings[mm_idx][va_idx] = Some((p, false));
-                        }
+                        self.oracle.mappings[mm_idx][va_idx] = Some((p, false));
                     }
                 }
             }
@@ -984,6 +1079,15 @@ impl FuzzHarness {
                 "Bug 1 violation (Window 3) at seed={seed} step={step}: protect_mapping_slots \
                  rejected stale rmap snapshot with BadState (count={})",
                 self.hits.stale_rmap_bad_state
+            ));
+        }
+        // 3b. Newly installed/replaced PTEs must already be tracked in `rmap`
+        //     before `mapping_graph` is released.
+        if self.hits.untracked_pte_exposed_to_writeback > 0 {
+            return Err(alloc::format!(
+                "Bug 1 violation (rmap-before-PTE gap) at seed={seed} step={step}: writeback \
+                 observed newly installed PTE missing from rmap (count={})",
+                self.hits.untracked_pte_exposed_to_writeback
             ));
         }
         // 4. Every live MappingSlot must match the physical frame in PageTable.
@@ -1065,17 +1169,19 @@ fn run_fuzz_campaign(
             if first_hit_elapsed.is_none() && harness.hits.total() > 0 {
                 first_hit_elapsed = Some(campaign_start.elapsed());
             }
-            if enforce_oracle {
-                if let Err(msg) = harness.check_invariants(seed, step) {
-                    let hit_time = campaign_start.elapsed();
-                    harness.teardown();
-                    panic!("{msg} (reproduced in {hit_time:?})");
-                }
+            if enforce_oracle
+                && let Err(msg) = harness.check_invariants(seed, step)
+            {
+                let hit_time = campaign_start.elapsed();
+                harness.teardown();
+                panic!("{msg} (reproduced in {hit_time:?})");
             }
         }
         totals.writable_pte_during_writeback += harness.hits.writable_pte_during_writeback;
         totals.needs_repair_from_transient += harness.hits.needs_repair_from_transient;
         totals.stale_rmap_bad_state += harness.hits.stale_rmap_bad_state;
+        totals.untracked_pte_exposed_to_writeback +=
+            harness.hits.untracked_pte_exposed_to_writeback;
         harness.teardown();
     }
     (totals, first_hit_elapsed)
@@ -1293,26 +1399,578 @@ fn loom_fault_write_enable_vs_writeback_protect() {
     });
 }
 
+/// Exhaustive `loom` concurrency verification of a fresh unmapped fault
+/// (`Installed`) installing a writable PTE + `rmap` atomically under
+/// `mapping_graph` before publishing `mapping_slots` vs concurrent
+/// `FilePageDomain::protect_dirty_page` (`writeback_lease` -> `rmap` snapshot
+/// -> `pin.try_lock()` -> `protect_mapping_slot` -> `lease.complete()`).
+///
+/// Starting from `slot_present=false, rmap_present=false, pte_writable=false`,
+/// Thread 1 yields between releasing `mapping_graph` and publishing
+/// `slot_present` / releasing `aspace_lock`. Because `rmap_present` is
+/// published inside `mapping_graph` alongside `pte_writable`, writeback can
+/// never snapshot an empty `rmap`, skip `aspace_lock.try_lock()`, and complete
+/// while a writable PTE is exposed.
 #[test]
-fn option1b_post_pte_publish_failure_rolls_back_single_page_without_needs_repair() {
+fn loom_unmapped_fault_install_vs_writeback_protect() {
+    let mut builder = LoomBuilder::new();
+    builder.preemption_bound = Some(4);
+    builder.check(|| {
+        const STATE_PRESENT: u8 = 1;
+        const STATE_WRITEBACK: u8 = 4;
+
+        let page_state = LoomArc::new(LoomU8::new(STATE_PRESENT));
+        let mapping_graph = LoomArc::new(LoomMutex::new(()));
+        let aspace_lock = LoomArc::new(LoomMutex::new(()));
+        let slot_present = LoomArc::new(LoomBool::new(false));
+        let pte_writable = LoomArc::new(LoomBool::new(false));
+        let rmap_present = LoomArc::new(LoomBool::new(false));
+
+        // Thread 1: Unmapped fault install (`apply_prepared_page_fault`).
+        let t_fault = {
+            let page_state = page_state.clone();
+            let mapping_graph = mapping_graph.clone();
+            let aspace_lock = aspace_lock.clone();
+            let slot_present = slot_present.clone();
+            let pte_writable = pte_writable.clone();
+            let rmap_present = rmap_present.clone();
+            loom_thread::spawn(move || {
+                let _mm = aspace_lock.lock().unwrap();
+                let installed = {
+                    let _graph = mapping_graph.lock().unwrap();
+                    if page_state.load(LoomOrdering::Acquire) != STATE_PRESENT {
+                        false
+                    } else {
+                        // Atomic `rmap-before-PTE` inside `mapping_graph`.
+                        rmap_present.store(true, LoomOrdering::Release);
+                        pte_writable.store(true, LoomOrdering::Release);
+                        true
+                    }
+                };
+                if !installed {
+                    return;
+                }
+                // Explicitly yield in the post-`mapping_graph`, pre-`mapping_slots`
+                // gap so Loom explores concurrent writeback entering here.
+                loom_thread::yield_now();
+                slot_present.store(true, LoomOrdering::Release);
+            })
+        };
+
+        // Thread 2: `FilePageDomain::protect_dirty_page` (`writeback_lease` ->
+        // `rmap.try_snapshot()` -> `pin.try_lock()` -> write-protect -> `complete()`).
+        let t_wb = {
+            let page_state = page_state.clone();
+            let mapping_graph = mapping_graph.clone();
+            let aspace_lock = aspace_lock.clone();
+            let slot_present = slot_present.clone();
+            let pte_writable = pte_writable.clone();
+            let rmap_present = rmap_present.clone();
+            loom_thread::spawn(move || {
+                let acquired = {
+                    let _graph = mapping_graph.lock().unwrap();
+                    page_state
+                        .compare_exchange(
+                            STATE_PRESENT,
+                            STATE_WRITEBACK,
+                            LoomOrdering::AcqRel,
+                            LoomOrdering::Acquire,
+                        )
+                        .is_ok()
+                };
+                if !acquired {
+                    return;
+                }
+                let rmap_saw_slot = rmap_present.load(LoomOrdering::Acquire);
+                if rmap_saw_slot {
+                    // Mirrors `pin.try_lock()`: if the fault thread still holds
+                    // `aspace_lock`, writeback cancels the lease and retries (`Busy`).
+                    let Ok(_mm) = aspace_lock.try_lock() else {
+                        let _ = page_state.compare_exchange(
+                            STATE_WRITEBACK,
+                            STATE_PRESENT,
+                            LoomOrdering::AcqRel,
+                            LoomOrdering::Acquire,
+                        );
+                        return;
+                    };
+                    if slot_present.load(LoomOrdering::Acquire) {
+                        pte_writable.store(false, LoomOrdering::Release);
+                    }
+                }
+                // About to `lease.complete()` and flush dirty data: no writable
+                // PTE may have escaped protection.
+                assert!(
+                    !pte_writable.load(LoomOrdering::Acquire),
+                    "Bug 1 Loom race: writeback completed with an unprotected writable PTE"
+                );
+                let _ = page_state.compare_exchange(
+                    STATE_WRITEBACK,
+                    STATE_PRESENT,
+                    LoomOrdering::AcqRel,
+                    LoomOrdering::Acquire,
+                );
+            })
+        };
+
+        t_fault.join().unwrap();
+        t_wb.join().unwrap();
+    });
+}
+
+/// Deterministic primitive pause test covering both `Installed` and `Replaced`:
+/// the exact instant `with_fault_pte_graph` releases `mapping_graph` (after
+/// writing the hardware PTE and before updating `mapping_slots`), concurrent
+/// `writeback_lease()` + `rmap.try_snapshot()` and `eviction_lease()` must
+/// observe `key` in `rmap`, `SlotState::Present`, and `mapping_refs() == 1`.
+#[test]
+fn option1b_atomic_install_and_replace_exposes_rmap_before_pte_to_writeback_and_eviction() {
+    let alloc = MockHostAllocator::new();
+    let old_data = alloc.alloc_data_frame();
+    let new_data = alloc.alloc_data_frame();
+    let old_page = PageObject::new_present_with_resident_kind(
+        PageId::allocate(),
+        FrameLease::borrowed(old_data, PAGE_SIZE_4K, None).unwrap(),
+        Some(RssKind::File),
+    );
+    let new_page = PageObject::new_present_with_resident_kind(
+        PageId::allocate(),
+        FrameLease::borrowed(new_data, PAGE_SIZE_4K, None).unwrap(),
+        Some(RssKind::File),
+    );
+    let mut pt = PageTable::<MockMeta, MockHostAllocator>::new(alloc.clone()).unwrap();
+    let va = VirtAddr::from_usize(TEST_VAS[0]);
+    let mm_id = AddressSpaceId::allocate();
+    let key = MappingSlotKey { space_id: mm_id, va };
+    let rw_flags = MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER;
+
+    // --- Path A: `Installed` ---
+    let installed_slot = MappingSlot::new(
+        MappingId::new(1),
+        mm_id,
+        va,
+        PageOrder::BASE,
+        old_page.clone(),
+        Some(RssKind::File),
+    );
+    let mut reservation = old_page
+        .prepare_mapping_graph_replace(&[], &[key])
+        .unwrap();
+    let ((), cleared) = old_page
+        .with_fault_pte_graph(
+            true,
+            Some(FaultSlotPublication {
+                slot: &installed_slot,
+                reservation: &mut reservation,
+            }),
+            &mut pt,
+            |pt| matches!(pt.query(va), Err(PagingError::NotMapped)),
+            |pt| {
+                let plan = pt.plan_map_page(va, PAGE_SIZE_4K)?;
+                let deposit = plan.prepare(old_data, rw_flags)?;
+                pt.try_map_page_with(deposit).map_err(|e| e.into_parts().0)
+            },
+        )
+        .unwrap();
+    drop(reservation);
+    assert!(!cleared);
+
+    // Pause here (mapping_graph released, mapping_slots not yet updated).
+    assert_eq!(installed_slot.state(), SlotState::Present);
+    assert_eq!(old_page.mapping_refs(), 1);
+    assert_eq!(pt.query(va).unwrap(), (old_data, rw_flags, PAGE_SIZE_4K));
+
+    let wb_lease = old_page.writeback_lease().unwrap();
+    let wb_rmap = old_page.rmap.try_snapshot().unwrap();
+    assert!(
+        wb_rmap.contains(&key),
+        "writeback must see newly installed key in rmap immediately after PTE install"
+    );
+    assert!(wb_lease.cancel());
+
+    let ev_lease = old_page.eviction_lease().unwrap();
+    let ev_rmap = old_page.rmap.try_snapshot().unwrap();
+    assert!(
+        ev_rmap.contains(&key),
+        "eviction must see newly installed key in rmap immediately after PTE install"
+    );
+    let (ev_lease, ev_err) = ev_lease.retire().unwrap_err();
+    assert_eq!(ev_err, EvictionError::Busy);
+    assert!(ev_lease.cancel());
+
+    // --- Path B: `Replaced` ---
+    let replaced_slot = MappingSlot::new(
+        MappingId::new(1),
+        mm_id,
+        va,
+        PageOrder::BASE,
+        new_page.clone(),
+        Some(RssKind::File),
+    );
+    let mut replace_reservation = new_page
+        .prepare_mapping_graph_replace(&[], &[key])
+        .unwrap();
+    let ((), cleared) = new_page
+        .with_fault_pte_graph(
+            true,
+            Some(FaultSlotPublication {
+                slot: &replaced_slot,
+                reservation: &mut replace_reservation,
+            }),
+            &mut pt,
+            |pt| pt.query(va).ok() == Some((old_data, rw_flags, PAGE_SIZE_4K)),
+            |pt| pt.remap_page(va, new_data, rw_flags).map(|_| ()),
+        )
+        .unwrap();
+    drop(replace_reservation);
+    assert!(!cleared);
+
+    // Pause here (new PTE installed, old_slot not yet detached, mapping_slots not yet updated).
+    assert_eq!(replaced_slot.state(), SlotState::Present);
+    assert_eq!(new_page.mapping_refs(), 1);
+    assert_eq!(pt.query(va).unwrap(), (new_data, rw_flags, PAGE_SIZE_4K));
+
+    let wb_lease = new_page.writeback_lease().unwrap();
+    let wb_rmap = new_page.rmap.try_snapshot().unwrap();
+    assert!(
+        wb_rmap.contains(&key),
+        "writeback must see newly replaced key in rmap immediately after PTE remap"
+    );
+    assert!(wb_lease.cancel());
+
+    let ev_lease = new_page.eviction_lease().unwrap();
+    let ev_rmap = new_page.rmap.try_snapshot().unwrap();
+    assert!(
+        ev_rmap.contains(&key),
+        "eviction must see newly replaced key in rmap immediately after PTE remap"
+    );
+    let (ev_lease, ev_err) = ev_lease.retire().unwrap_err();
+    assert_eq!(ev_err, EvictionError::Busy);
+    assert!(ev_lease.cancel());
+
+    // Also verify `reserve_huge_split_deposit_cell` pre-allocates an empty cell
+    // and rejects duplicate reservation.
+    let huge_slot = MappingSlot::new(
+        MappingId::new(1),
+        mm_id,
+        va,
+        PageOrder::new(9),
+        new_page.clone(),
+        Some(RssKind::Anon),
+    )
+    .reserve_huge_split_deposit_cell()
+    .unwrap();
+    assert!(!huge_slot.has_huge_split_deposit());
+    assert!(matches!(
+        huge_slot.reserve_huge_split_deposit_cell(),
+        Err(StarryError::BadState)
+    ));
+
+    // Clean teardown: unmap PTE before detaching slots.
+    let (_, _, unmapped_size, deferred) = pt.unmap_page_deferred(va).unwrap();
+    assert_eq!(unmapped_size, PAGE_SIZE_4K);
+    // SAFETY: host test owns the page table exclusively.
+    unsafe { deferred.reclaim() };
+    assert!(installed_slot.detach());
+    assert!(replaced_slot.detach());
+    assert!(old_page.rmap.is_empty());
+    assert!(new_page.rmap.is_empty());
+    assert_eq!(old_page.mapping_refs(), 0);
+    assert_eq!(new_page.mapping_refs(), 0);
+
+    drop(pt);
+    drop(old_page);
+    drop(new_page);
+    alloc.free_data_frame(old_data);
+    alloc.free_data_frame(new_data);
+    assert_eq!(alloc.live_frames(), 0);
+}
+
+/// Deterministic primitive test for `apply_pte` failures:
+/// 1. When `apply_pte` fails without mutating the PTE, `with_fault_pte_graph`
+///    atomically reverts `rmap`, `mapping_refs`, and `slot.state == Reserved`
+///    under `mapping_graph` and reports `slot_published: false`.
+/// 2. When `apply_pte` fails after mutating the PTE, `with_fault_pte_graph`
+///    deliberately retains `rmap` (`slot_published: true`) so the caller rolls
+///    back the hardware PTE + TLB before calling `slot.detach()`.
+/// 3. Passing a slot owned by a different `PageObject` fails with
+///    `SlotPublishFailed(BadState)` without mutating PTE or `rmap`.
+#[test]
+fn option1b_apply_pte_failure_reverts_rmap_and_slot_atomically_without_leak() {
     let alloc = MockHostAllocator::new();
     let data = alloc.alloc_data_frame();
+    let other_data = alloc.alloc_data_frame();
     let page = PageObject::new_present_with_resident_kind(
         PageId::allocate(),
         FrameLease::borrowed(data, PAGE_SIZE_4K, None).unwrap(),
-        Some(RssKind::File),
+        Some(RssKind::Anon),
+    );
+    let other_page = PageObject::new_present_with_resident_kind(
+        PageId::allocate(),
+        FrameLease::borrowed(other_data, PAGE_SIZE_4K, None).unwrap(),
+        Some(RssKind::Anon),
     );
     assert!(page.mark_lazy_free());
     let mut pt = PageTable::<MockMeta, MockHostAllocator>::new(alloc.clone()).unwrap();
     let va = VirtAddr::from_usize(TEST_VAS[0]);
     let mm_id = AddressSpaceId::allocate();
-    let gate = MutationGate::new();
+    let key = MappingSlotKey { space_id: mm_id, va };
+    let rw_flags = MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER;
 
-    // 1. Atomic `with_fault_pte_graph` installs PTE and clears `LazyFree -> Present`.
+    // Case 1: `apply_pte` fails before mutating the PTE -> zero-alloc atomic revert.
+    let slot = MappingSlot::new(
+        MappingId::new(1),
+        mm_id,
+        va,
+        PageOrder::BASE,
+        page.clone(),
+        Some(RssKind::Anon),
+    );
+    let mut reservation = page.prepare_mapping_graph_replace(&[], &[key]).unwrap();
+    let err = page
+        .with_fault_pte_graph(
+            true,
+            Some(FaultSlotPublication {
+                slot: &slot,
+                reservation: &mut reservation,
+            }),
+            &mut pt,
+            |pt| matches!(pt.query(va), Err(PagingError::NotMapped)),
+            |_pt| Err::<(), PagingError>(PagingError::NoMemory),
+        )
+        .unwrap_err();
+    drop(reservation);
+    assert!(matches!(
+        err,
+        FaultPteGuardError::PteFailed {
+            error: PagingError::NoMemory,
+            cleared_lazy_free: true,
+            slot_published: false,
+        }
+    ));
+    assert!(page.rmap.is_empty());
+    assert_eq!(page.mapping_refs(), 0);
+    assert_eq!(slot.state(), SlotState::Reserved);
+    assert!(matches!(pt.query(va), Err(PagingError::NotMapped)));
+    assert!(page.mark_lazy_free());
+    assert_eq!(page.state(), PageState::LazyFree);
+    assert!(page.clear_lazy_free());
+
+    // Case 2: `apply_pte` mutates the PTE and then returns an error -> rmap stays
+    // published (`slot_published: true`) until caller rolls back PTE first.
+    let mut reservation = page.prepare_mapping_graph_replace(&[], &[key]).unwrap();
+    let err = page
+        .with_fault_pte_graph(
+            false,
+            Some(FaultSlotPublication {
+                slot: &slot,
+                reservation: &mut reservation,
+            }),
+            &mut pt,
+            |pt| matches!(pt.query(va), Err(PagingError::NotMapped)),
+            |pt| {
+                let plan = pt.plan_map_page(va, PAGE_SIZE_4K)?;
+                let deposit = plan.prepare(data, rw_flags)?;
+                pt.try_map_page_with(deposit)
+                    .map_err(|e| e.into_parts().0)?;
+                Err::<(), PagingError>(PagingError::NotMapped)
+            },
+        )
+        .unwrap_err();
+    drop(reservation);
+    assert!(matches!(
+        err,
+        FaultPteGuardError::PteFailed {
+            error: PagingError::NotMapped,
+            cleared_lazy_free: false,
+            slot_published: true,
+        }
+    ));
+    assert_eq!(page.rmap.snapshot(), alloc::vec![key]);
+    assert_eq!(page.mapping_refs(), 1);
+    assert_eq!(slot.state(), SlotState::Present);
+    assert_eq!(pt.query(va).unwrap(), (data, rw_flags, PAGE_SIZE_4K));
+
+    // Caller rolls back hardware PTE first, then detaches `slot`.
+    let (_, _, unmapped_size, deferred) = pt.unmap_page_deferred(va).unwrap();
+    assert_eq!(unmapped_size, PAGE_SIZE_4K);
+    // SAFETY: host test owns the page table exclusively.
+    unsafe { deferred.reclaim() };
+    assert!(slot.detach());
+    assert!(page.rmap.is_empty());
+    assert_eq!(page.mapping_refs(), 0);
+    assert_eq!(slot.state(), SlotState::Detached);
+
+    // Case 3: mismatched slot page rejected cleanly before touching PTE or rmap.
+    let foreign_slot = MappingSlot::new(
+        MappingId::new(1),
+        mm_id,
+        va,
+        PageOrder::BASE,
+        other_page.clone(),
+        Some(RssKind::Anon),
+    );
+    let mut reservation = page.prepare_mapping_graph_replace(&[], &[key]).unwrap();
+    let err = page
+        .with_fault_pte_graph(
+            false,
+            Some(FaultSlotPublication {
+                slot: &foreign_slot,
+                reservation: &mut reservation,
+            }),
+            &mut pt,
+            |pt| matches!(pt.query(va), Err(PagingError::NotMapped)),
+            |_pt| Ok::<(), PagingError>(()),
+        )
+        .unwrap_err();
+    drop(reservation);
+    assert!(matches!(
+        err,
+        FaultPteGuardError::SlotPublishFailed(StarryError::BadState)
+    ));
+    assert!(page.rmap.is_empty());
+    assert_eq!(page.mapping_refs(), 0);
+    assert_eq!(foreign_slot.state(), SlotState::Reserved);
+
+    // Case 4 (Must-Fix 2A): `LazyFree` page encountering `SlotPublishFailed`
+    // (a) pre-check rejection on non-Reserved slot leaves `LazyFree` untouched;
+    // (b) `replace_reserved` failure (DuplicateNewSlot) after `clear_lazy_free`
+    //     restores `LazyFree` and leaves `rmap`/`mapping_refs`/`slot.state` clean.
+    let existing_slot = MappingSlot::new(
+        MappingId::new(1),
+        mm_id,
+        va,
+        PageOrder::BASE,
+        page.clone(),
+        Some(RssKind::Anon),
+    );
+    assert!(existing_slot.publish());
+    assert!(page.mark_lazy_free());
+    assert_eq!(page.state(), PageState::LazyFree);
+
+    // (4a) Non-Reserved slot rejected during read-only pre-check.
+    let mut reservation = page.prepare_mapping_graph_replace(&[], &[key]).unwrap();
+    let err = page
+        .with_fault_pte_graph(
+            true,
+            Some(FaultSlotPublication {
+                slot: &existing_slot,
+                reservation: &mut reservation,
+            }),
+            &mut pt,
+            |pt| matches!(pt.query(va), Err(PagingError::NotMapped)),
+            |_pt| Ok::<(), PagingError>(()),
+        )
+        .unwrap_err();
+    drop(reservation);
+    assert!(matches!(
+        err,
+        FaultPteGuardError::SlotPublishFailed(StarryError::BadState)
+    ));
+    assert_eq!(page.state(), PageState::LazyFree);
+    assert_eq!(page.rmap.snapshot(), alloc::vec![key]);
+    assert_eq!(page.mapping_refs(), 1);
+    assert_eq!(existing_slot.state(), SlotState::Present);
+
+    // (4b) Reserved duplicate-key slot passes pre-checks, clears `LazyFree`,
+    // then hits `DuplicateNewSlot` in `replace_reserved`: must restore
+    // `LazyFree`, keep `dup_slot` in `Reserved`, and preserve existing rmap.
+    let dup_slot = MappingSlot::new(
+        MappingId::new(1),
+        mm_id,
+        va,
+        PageOrder::BASE,
+        page.clone(),
+        Some(RssKind::Anon),
+    );
+    let mut reservation = page.prepare_mapping_graph_replace(&[], &[key]).unwrap();
+    let err = page
+        .with_fault_pte_graph(
+            true,
+            Some(FaultSlotPublication {
+                slot: &dup_slot,
+                reservation: &mut reservation,
+            }),
+            &mut pt,
+            |pt| matches!(pt.query(va), Err(PagingError::NotMapped)),
+            |_pt| Ok::<(), PagingError>(()),
+        )
+        .unwrap_err();
+    drop(reservation);
+    assert!(matches!(
+        err,
+        FaultPteGuardError::SlotPublishFailed(StarryError::BadState)
+    ));
+    assert_eq!(
+        page.state(),
+        PageState::LazyFree,
+        "LazyFree must be restored when rmap.replace_reserved fails"
+    );
+    assert_eq!(dup_slot.state(), SlotState::Reserved);
+    assert_eq!(page.rmap.snapshot(), alloc::vec![key]);
+    assert_eq!(page.mapping_refs(), 1);
+    assert!(matches!(pt.query(va), Err(PagingError::NotMapped)));
+
+    assert!(page.clear_lazy_free());
+    assert!(existing_slot.detach());
+    assert!(page.rmap.is_empty());
+    assert_eq!(page.mapping_refs(), 0);
+
+    drop(pt);
+    drop(page);
+    drop(other_page);
+    alloc.free_data_frame(data);
+    alloc.free_data_frame(other_data);
+    assert_eq!(alloc.live_frames(), 0);
+}
+
+/// Deterministic post-PTE failure test (e.g. `finish_page_publication` failing
+/// after `with_fault_pte_graph` succeeded, even while a concurrent writeback
+/// or eviction lease is active): verifies `previous` stays attached in `rmap`
+/// until `finish_page_publication` succeeds and strict rollback order
+/// (1. rollback PTE + reclaim, 2. `replacement.detach()`) protects both pages,
+/// leaves zero leaked frames, and never latches `MutationGate::needs_repair()`.
+#[test]
+fn option1b_post_pte_publish_failure_rolls_back_single_page_without_needs_repair() {
+    let alloc = MockHostAllocator::new();
+    let data = alloc.alloc_data_frame();
+    let replacement_data = alloc.alloc_data_frame();
+    let page = PageObject::new_present_with_resident_kind(
+        PageId::allocate(),
+        FrameLease::borrowed(data, PAGE_SIZE_4K, None).unwrap(),
+        Some(RssKind::File),
+    );
+    let replacement_page = PageObject::new_present_with_resident_kind(
+        PageId::allocate(),
+        FrameLease::borrowed(replacement_data, PAGE_SIZE_4K, None).unwrap(),
+        Some(RssKind::Anon),
+    );
+    assert!(page.mark_lazy_free());
+    let mut pt = PageTable::<MockMeta, MockHostAllocator>::new(alloc.clone()).unwrap();
+    let va = VirtAddr::from_usize(TEST_VAS[0]);
+    let mm_id = AddressSpaceId::allocate();
+    let key = MappingSlotKey { space_id: mm_id, va };
+    let gate = MutationGate::new();
     let flags = MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER;
+    let ro_flags = MappingFlags::READ | MappingFlags::USER;
+
+    // --- Subcase 1: `Installed` post-PTE failure (e.g. `finish_page_publication`) ---
+    let slot = MappingSlot::new(
+        MappingId::new(1),
+        mm_id,
+        va,
+        PageOrder::BASE,
+        page.clone(),
+        Some(RssKind::File),
+    );
+    let mut reservation = page.prepare_mapping_graph_replace(&[], &[key]).unwrap();
     let (_, cleared_lazy_free) = page
         .with_fault_pte_graph(
             true,
+            Some(FaultSlotPublication {
+                slot: &slot,
+                reservation: &mut reservation,
+            }),
             &mut pt,
             |pt| matches!(pt.query(va), Err(PagingError::NotMapped)),
             |pt| {
@@ -1322,42 +1980,150 @@ fn option1b_post_pte_publish_failure_rolls_back_single_page_without_needs_repair
             },
         )
         .unwrap();
+    drop(reservation);
     assert!(cleared_lazy_free);
     assert_eq!(page.state(), PageState::Present);
 
-    // 2. Concurrent writeback starts between PTE write and slot publication.
+    // Concurrent writeback enters after `mapping_graph` release and sees `key`.
     let lease = page.writeback_lease().unwrap();
     assert_eq!(page.state(), PageState::Writeback);
+    assert_eq!(page.rmap.try_snapshot().unwrap(), alloc::vec![key]);
 
-    let slot = MappingSlot::new(
+    // Simulated `finish_page_publication` failure:
+    // Step 1: Roll back hardware PTE before detaching rmap.
+    let (_, _, unmapped_size, deferred) = pt.unmap_page_deferred(va).unwrap();
+    assert_eq!(unmapped_size, PAGE_SIZE_4K);
+    // SAFETY: host test owns the page table exclusively.
+    unsafe { deferred.reclaim() };
+    assert!(matches!(pt.query(va), Err(PagingError::NotMapped)));
+    // rmap is still intact until PTE rollback completes.
+    assert_eq!(page.rmap.snapshot(), alloc::vec![key]);
+
+    // Step 2: Detach the newly published slot (must succeed even under Writeback).
+    assert!(slot.detach());
+    assert!(page.rmap.is_empty());
+    assert_eq!(page.mapping_refs(), 0);
+    assert_eq!(slot.state(), SlotState::Detached);
+    assert!(!gate.needs_repair());
+
+    assert!(lease.cancel());
+    assert!(page.mark_lazy_free());
+    assert_eq!(page.state(), PageState::LazyFree);
+    assert!(page.clear_lazy_free());
+
+    // --- Subcase 2: `Replaced` post-PTE failure restores `previous` cleanly ---
+    let mut mapping_slots: BTreeMap<MappingSlotKey, Arc<MappingSlot>> = BTreeMap::new();
+    let prev_slot = Arc::new(MappingSlot::new(
         MappingId::new(1),
         mm_id,
         va,
         PageOrder::BASE,
         page.clone(),
         Some(RssKind::File),
-    );
-    assert!(matches!(
-        slot.publish_checked(),
-        Err(StarryError::ResourceBusy)
     ));
-    assert_eq!(slot.state(), SlotState::Reserved);
-    assert!(!gate.needs_repair());
+    let mut prev_res = page.prepare_mapping_graph_replace(&[], &[key]).unwrap();
+    page.with_fault_pte_graph(
+        false,
+        Some(FaultSlotPublication {
+            slot: &prev_slot,
+            reservation: &mut prev_res,
+        }),
+        &mut pt,
+        |pt| matches!(pt.query(va), Err(PagingError::NotMapped)),
+        |pt| {
+            let plan = pt.plan_map_page(va, PAGE_SIZE_4K)?;
+            let deposit = plan.prepare(data, ro_flags)?;
+            pt.try_map_page_with(deposit).map_err(|e| e.into_parts().0)
+        },
+    )
+    .unwrap();
+    drop(prev_res);
+    mapping_slots.insert(key, prev_slot.clone());
 
-    // 3. Single-page PTE rollback reclaims intermediate frames without `needs_repair`.
-    let (_, _, unmapped_size, deferred) = pt.unmap_page_deferred(va).unwrap();
-    assert_eq!(unmapped_size, PAGE_SIZE_4K);
+    let new_slot = Arc::new(MappingSlot::new(
+        MappingId::new(1),
+        mm_id,
+        va,
+        PageOrder::BASE,
+        replacement_page.clone(),
+        Some(RssKind::Anon),
+    ));
+    let mut new_res = replacement_page
+        .prepare_mapping_graph_replace(&[], &[key])
+        .unwrap();
+    replacement_page
+        .with_fault_pte_graph(
+            true,
+            Some(FaultSlotPublication {
+                slot: &new_slot,
+                reservation: &mut new_res,
+            }),
+            &mut pt,
+            |pt| pt.query(va).ok() == Some((data, ro_flags, PAGE_SIZE_4K)),
+            |pt| pt.remap_page(va, replacement_data, flags).map(|_| ()),
+        )
+        .unwrap();
+    drop(new_res);
+
+    // Must-Fix 1 invariant: `prev_slot` stays attached in both `mapping_slots`
+    // and `page.rmap` until `finish_page_publication` succeeds. Verify that
+    // concurrent eviction and writeback against `previous.page` in the
+    // `finish_page_publication` failure window ALWAYS see `key` in `rmap` and
+    // can never retire `previous.page` before rollback restores the old PTE.
+    assert!(mapping_slots.get(&key).is_some_and(|cur| {
+        Arc::ptr_eq(&prev_slot, cur) && cur.state() == SlotState::Present
+    }));
+    let pre_ev = page.eviction_lease().unwrap();
+    assert_eq!(page.rmap.try_snapshot().unwrap(), alloc::vec![key]);
+    let (pre_ev, pre_ev_err) = pre_ev.retire().unwrap_err();
+    assert_eq!(pre_ev_err, EvictionError::Busy);
+    assert!(pre_ev.cancel());
+
+    let pre_wb = page.writeback_lease().unwrap();
+    assert_eq!(page.rmap.try_snapshot().unwrap(), alloc::vec![key]);
+    assert!(pre_wb.cancel());
+
+    // Simulate `finish_page_publication` failure and execute strict rollback:
+    // 1. Roll back hardware PTE to `prev_slot`'s preimage while `prev_slot` is
+    //    continuously protected by `page.rmap` (no PTE-before-rmap window).
+    assert_eq!(pt.remap_page(va, data, ro_flags).unwrap(), PAGE_SIZE_4K);
+    assert_eq!(page.rmap.snapshot(), alloc::vec![key]);
+    assert_eq!(page.mapping_refs(), 1);
+    // 2. Detach `new_slot` only after the hardware PTE no longer references it.
+    assert!(new_slot.detach());
+    assert!(replacement_page.rmap.is_empty());
+    assert_eq!(replacement_page.mapping_refs(), 0);
+    assert_eq!(new_slot.state(), SlotState::Detached);
+
+    // Post-rollback verification: `prev_slot` never needed `restore()`, remains
+    // `Present` in `mapping_slots` and `page.rmap`, and still blocks eviction
+    // and exposes `key` to writeback with zero `needs_repair`.
+    assert!(!gate.needs_repair());
+    assert_eq!(prev_slot.state(), SlotState::Present);
+    assert!(mapping_slots
+        .get(&key)
+        .is_some_and(|cur| Arc::ptr_eq(&prev_slot, cur)));
+    assert_eq!(pt.query(va).unwrap(), (data, ro_flags, PAGE_SIZE_4K));
+
+    let post_ev = page.eviction_lease().unwrap();
+    assert_eq!(page.rmap.try_snapshot().unwrap(), alloc::vec![key]);
+    let (post_ev, post_ev_err) = post_ev.retire().unwrap_err();
+    assert_eq!(post_ev_err, EvictionError::Busy);
+    assert!(post_ev.cancel());
+
+    let post_wb = page.writeback_lease().unwrap();
+    assert_eq!(page.rmap.try_snapshot().unwrap(), alloc::vec![key]);
+    assert!(post_wb.cancel());
+
+    // Final teardown.
+    let (_, _, _, deferred) = pt.unmap_page_deferred(va).unwrap();
     // SAFETY: host test owns the page table exclusively.
     unsafe { deferred.reclaim() };
-    assert!(matches!(pt.query(va), Err(PagingError::NotMapped)));
-    assert!(!gate.needs_repair());
-
-    assert!(lease.cancel());
-    assert!(page.mark_lazy_free());
-    assert_eq!(page.state(), PageState::LazyFree);
-
+    assert!(mapping_slots.remove(&key).unwrap().detach());
     drop(pt);
     drop(page);
+    drop(replacement_page);
     alloc.free_data_frame(data);
+    alloc.free_data_frame(replacement_data);
     assert_eq!(alloc.live_frames(), 0);
 }

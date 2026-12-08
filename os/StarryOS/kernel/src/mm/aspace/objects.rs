@@ -573,11 +573,20 @@ impl PageObject {
         Self::classify_publish_state(self.state())
     }
 
+    /// Serializes fault page-state validation, optional rmap publication for
+    /// new slots (`Installed` / `Replaced`), `LazyFree -> Present` clearance,
+    /// and hardware PTE installation under `self.mapping_graph`.
+    ///
+    /// Publishing the reverse mapping before writing the hardware PTE under
+    /// the same graph lock closes the window where concurrent writeback or
+    /// eviction could snapshot `rmap` without the new PTE while the caller
+    /// still holds the address-space mutex.
     pub(crate) fn with_fault_pte_graph<C, T, E>(
         &self,
         write_access: bool,
+        publish: Option<FaultSlotPublication<'_, '_, '_>>,
         ctx: &mut C,
-        preimage_matches: impl FnOnce(&C) -> bool,
+        preimage_matches: impl Fn(&C) -> bool,
         apply_pte: impl FnOnce(&mut C) -> Result<T, E>,
     ) -> Result<(T, bool), FaultPteGuardError<E>> {
         let _graph = self.mapping_graph.lock_irqsave();
@@ -587,6 +596,27 @@ impl PageObject {
         if !preimage_matches(ctx) {
             return Err(FaultPteGuardError::StalePreimage);
         }
+        // Complete all read-only slot validation before mutating `PageState`,
+        // `rmap`, `mapping_refs`, or `slot.state`.
+        let validated_publish = if let Some(publication) = publish {
+            if !core::ptr::eq(Arc::as_ptr(&publication.slot.page), self) {
+                return Err(FaultPteGuardError::SlotPublishFailed(StarryError::BadState));
+            }
+            let current_refs = self.mapping_refs.load(Ordering::Acquire);
+            let Some(next_refs) = current_refs.checked_add(1) else {
+                return Err(FaultPteGuardError::SlotPublishFailed(StarryError::BadState));
+            };
+            if publication.slot.state() != SlotState::Reserved {
+                return Err(FaultPteGuardError::SlotPublishFailed(StarryError::BadState));
+            }
+            let key = MappingSlotKey {
+                space_id: publication.slot.mm_id,
+                va: publication.slot.va,
+            };
+            Some((publication, key, current_refs, next_refs))
+        } else {
+            None
+        };
         let cleared_lazy_free = if write_access && self.state() == PageState::LazyFree {
             if !self.clear_lazy_free() {
                 return Err(FaultPteGuardError::PageUnavailable);
@@ -595,12 +625,55 @@ impl PageObject {
         } else {
             false
         };
+        let published = if let Some((publication, key, current_refs, next_refs)) = validated_publish
+        {
+            if !publication.slot.publish_after_graph_replace() {
+                if cleared_lazy_free {
+                    let _ = self.mark_lazy_free();
+                }
+                return Err(FaultPteGuardError::SlotPublishFailed(StarryError::BadState));
+            }
+            if self
+                .rmap
+                .replace_reserved(&[], &[key], publication.reservation)
+                .is_err()
+            {
+                let _ = publication.slot.reserve_after_graph_replace();
+                if cleared_lazy_free {
+                    let _ = self.mark_lazy_free();
+                }
+                return Err(FaultPteGuardError::SlotPublishFailed(StarryError::BadState));
+            }
+            self.mapping_refs.store(next_refs, Ordering::Release);
+            Some((publication, key, current_refs))
+        } else {
+            None
+        };
         match apply_pte(ctx) {
             Ok(value) => Ok((value, cleared_lazy_free)),
-            Err(error) => Err(FaultPteGuardError::PteFailed {
-                error,
-                cleared_lazy_free,
-            }),
+            Err(error) => {
+                let slot_published = if let Some((publication, key, previous_refs)) = published {
+                    if preimage_matches(ctx)
+                        && self
+                            .rmap
+                            .replace_reserved(&[key], &[], publication.reservation)
+                            .is_ok()
+                    {
+                        self.mapping_refs.store(previous_refs, Ordering::Release);
+                        let _ = publication.slot.reserve_after_graph_replace();
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    false
+                };
+                Err(FaultPteGuardError::PteFailed {
+                    error,
+                    cleared_lazy_free,
+                    slot_published,
+                })
+            }
         }
     }
 
@@ -826,11 +899,24 @@ impl PageObject {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Pre-allocated slot and rmap capacity passed into [`PageObject::with_fault_pte_graph`]
+/// so `Installed` / `Replaced` faults publish their reverse mapping atomically
+/// with hardware PTE installation without allocating inside IRQ-saving locks.
+pub(crate) struct FaultSlotPublication<'s, 'r, 'p> {
+    pub(crate) slot: &'s MappingSlot,
+    pub(crate) reservation: &'r mut MappingGraphReservation<'p>,
+}
+
+#[derive(Debug)]
 pub(crate) enum FaultPteGuardError<E> {
     PageUnavailable,
     StalePreimage,
-    PteFailed { error: E, cleared_lazy_free: bool },
+    SlotPublishFailed(StarryError),
+    PteFailed {
+        error: E,
+        cleared_lazy_free: bool,
+        slot_published: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1019,6 +1105,22 @@ impl MappingSlot {
 
     pub(crate) fn mapped_paddr(&self) -> Option<PhysAddr> {
         self.page.frame().paddr().checked_add(self.frame_offset)
+    }
+
+    /// Pre-allocates the outer spin-locked cell for a huge leaf's split
+    /// deposit before the huge PTE is installed. Once the PTE is visible to
+    /// `PageTable::prepare_huge_split`, the caller populates this cell via
+    /// [`Self::restore_huge_split_deposit`].
+    pub(crate) fn reserve_huge_split_deposit_cell(mut self) -> Result<Self, StarryError> {
+        if self.huge_split_deposit.is_some() {
+            return Err(StarryError::BadState);
+        }
+        let storage = match Box::try_new(RawSpinLock::new(None)) {
+            Ok(storage) => storage,
+            Err(_) => return Err(StarryError::NoMemory),
+        };
+        self.huge_split_deposit = Some(storage);
+        Ok(self)
     }
 
     /// Attaches the deposit before the slot is published into the address
