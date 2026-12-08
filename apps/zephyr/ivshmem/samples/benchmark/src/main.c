@@ -41,25 +41,23 @@ static void fill_echo(void *bytes, size_t len, void *context) {
 static int echo_round(struct ivshmem *connection, struct benchmark *bench,
                       uint32_t len) {
   struct receive_context receive = {.expected_len = len};
-  uint8_t expected[TGOS_IVSHMEM_PREPARED_MARKER_BYTES];
   int result;
 
   bench->stage = "read-request";
-  result = ivshmem_read_shared(connection, TGOS_IVSHMEM_TIMEOUT_MS, copy_request,
-                               &receive);
+  result = ivshmem_read_shared(connection, TGOS_IVSHMEM_TIMEOUT_MS,
+                               copy_request, &receive);
   if (result != 0) {
     return result;
   }
   if (receive.error != 0) {
     return receive.error;
   }
-  bench->stage = "request-sequence";
-  tgos_ivshmem_prepared_mark(expected, bench->case_index, bench->iteration, len);
-  if (memcmp(echo_payload, expected, sizeof(expected)) != 0) {
-    return -EPROTO;
-  }
 
-  /* The request reservation has been released. Use the opposite window now. */
+  /*
+   * The Linux sender now uses the reference random workload without a sequence
+   * marker. The single outstanding request slot supplies ordering, and Linux
+   * validates the complete echoed payload before the next round.
+   */
   bench->stage = "publish-echo";
   result = ivshmem_write_shared(connection, 0U, len, TGOS_IVSHMEM_TIMEOUT_MS,
                                 fill_echo, echo_payload);
@@ -79,13 +77,14 @@ static int run_benchmark(struct ivshmem *connection, struct benchmark *bench) {
 
   bench->stage = "send-ready";
   tgos_ivshmem_roundtrip_ready(&frame);
-  result = ivshmem_send(connection, &frame, sizeof(frame), TGOS_IVSHMEM_TIMEOUT_MS);
+  result =
+      ivshmem_send(connection, &frame, sizeof(frame), TGOS_IVSHMEM_TIMEOUT_MS);
   if (result != 0) {
     return result;
   }
 
-  for (bench->case_index = 0U; bench->case_index < TGOS_IVSHMEM_BENCH_CASE_COUNT;
-       bench->case_index++) {
+  for (bench->case_index = 0U;
+       bench->case_index < TGOS_IVSHMEM_BENCH_CASE_COUNT; bench->case_index++) {
     uint32_t len = (uint32_t)tgos_ivshmem_bench_size_at(bench->case_index);
 
     for (bench->iteration = 0U; bench->iteration < IVSHMEM_BENCH_ITERATIONS;
@@ -102,13 +101,16 @@ static int run_benchmark(struct ivshmem *connection, struct benchmark *bench) {
       bench->echoed_chunks != tgos_ivshmem_bench_total_chunks()) {
     return -EPROTO;
   }
-  tgos_ivshmem_roundtrip_done(&expected, bench->echoed_bytes, bench->echoed_chunks);
+  tgos_ivshmem_roundtrip_done(&expected, bench->echoed_bytes,
+                              bench->echoed_chunks);
   bench->stage = "read-done";
-  result = ivshmem_recv(connection, &frame, sizeof(frame), TGOS_IVSHMEM_TIMEOUT_MS);
+  result =
+      ivshmem_recv(connection, &frame, sizeof(frame), TGOS_IVSHMEM_TIMEOUT_MS);
   if (result < 0) {
     return result;
   }
-  if (result != (int)sizeof(frame) || memcmp(&frame, &expected, sizeof(frame)) != 0) {
+  if (result != (int)sizeof(frame) ||
+      memcmp(&frame, &expected, sizeof(frame)) != 0) {
     return -EPROTO;
   }
 
@@ -121,7 +123,8 @@ static int run_benchmark(struct ivshmem *connection, struct benchmark *bench) {
 
   /* Linux closes after consuming the final ACK. */
   bench->stage = "linux-close";
-  result = ivshmem_recv(connection, &frame, sizeof(frame), TGOS_IVSHMEM_TIMEOUT_MS);
+  result =
+      ivshmem_recv(connection, &frame, sizeof(frame), TGOS_IVSHMEM_TIMEOUT_MS);
   if (result == -EPIPE) {
     return 0;
   }
@@ -144,12 +147,14 @@ int main(void) {
     }
   }
   if (result != 0) {
-    printk("AXVISOR_IVSHMEM_BENCH_RESULT=FAIL reason=%s case=%u iteration=%u error=%d\n",
+    printk("AXVISOR_IVSHMEM_BENCH_RESULT=FAIL reason=%s case=%u iteration=%u "
+           "error=%d\n",
            bench.stage, bench.case_index, bench.iteration, result);
     return 1;
   }
 
-  printk("IVSHMEM Zephyr benchmark echo pass bytes=%llu chunks=%llu mode=roundtrip\n",
+  printk("IVSHMEM Zephyr benchmark echo pass bytes=%llu chunks=%llu "
+         "mode=roundtrip\n",
          (unsigned long long)bench.echoed_bytes,
          (unsigned long long)bench.echoed_chunks);
   return 0;
