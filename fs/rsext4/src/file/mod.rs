@@ -61,7 +61,9 @@ pub use read_plan::{CompletedFileRead, PreparedFileRead};
 pub(crate) use read_plan::{FileBlockRead, FileReadMapping, MAX_READ_BYTES};
 pub(crate) use rename::{RenameEntryRequest, rename_inode_at};
 pub use rename::{RenameOptions, RenameOutcome, rename};
-pub(crate) use write::{CompletedFileWrite, PreparedFileWrite};
+pub(crate) use write::{
+    CompletedFileWrite, PreparedFileWrite, WriteTimestampPolicy, write_inode_data_with_policy,
+};
 pub use write::{write_file, write_inode_data};
 pub use xattr::{XattrName, XattrNamespace, XattrSetMode};
 pub(crate) use xattr::{get_inode_xattr, list_inode_xattrs, remove_inode_xattr, set_inode_xattr};

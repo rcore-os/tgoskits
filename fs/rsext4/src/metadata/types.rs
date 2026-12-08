@@ -100,6 +100,13 @@ impl Ext4InodeMetadataUpdate {
         }
     }
 
+    pub(crate) fn preserve_timestamps() -> Self {
+        Self {
+            reason: Ext4MetadataReason::Write,
+            ..Default::default()
+        }
+    }
+
     pub(crate) fn truncate_access() -> Self {
         Self {
             reason: Ext4MetadataReason::Truncate,

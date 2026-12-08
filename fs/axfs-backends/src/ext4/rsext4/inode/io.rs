@@ -28,11 +28,25 @@ impl RegularFileOps for Inode {
         self.fs().read_inode(self.number(), offset, buf)
     }
 
+    fn read_without_atime(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+        let _inode = self.content_access().read()?;
+        self.fs()
+            .read_inode_without_atime(self.number(), offset, buf)
+    }
+
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
         let _inode = self.content_access().write()?;
         // Use inode-number-based write so open-unlinked regular files remain
         // writable after their directory entry has been removed.
-        self.write_locked(buf, offset).map_err(into_vfs_err)?;
+        self.write_locked(buf, offset, true).map_err(into_vfs_err)?;
+        self.finish_metadata_change()?;
+        Ok(buf.len())
+    }
+
+    fn write_without_timestamps(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
+        let _inode = self.content_access().write()?;
+        self.write_locked(buf, offset, false)
+            .map_err(into_vfs_err)?;
         self.finish_metadata_change()?;
         Ok(buf.len())
     }
@@ -48,7 +62,7 @@ impl RegularFileOps for Inode {
             .inode(self.number())
             .map_err(into_vfs_err)?
             .size;
-        self.write_locked(buf, length).map_err(into_vfs_err)?;
+        self.write_locked(buf, length, true).map_err(into_vfs_err)?;
         self.finish_metadata_change()?;
         let end = length
             .checked_add(buf.len() as u64)
@@ -98,16 +112,29 @@ impl RegularFileOps for Inode {
 }
 
 impl Inode {
-    fn write_locked(&self, bytes: &[u8], offset: u64) -> rsext4::Ext4Result<()> {
+    fn write_locked(
+        &self,
+        bytes: &[u8],
+        offset: u64,
+        update_timestamps: bool,
+    ) -> rsext4::Ext4Result<()> {
         if self
             .fs()
             .lock()
             .ext4
             .inode_has_restartable_writes(self.number())?
         {
-            self.fs().write_extent_inode(self.number(), offset, bytes)
-        } else {
+            if update_timestamps {
+                self.fs().write_extent_inode(self.number(), offset, bytes)
+            } else {
+                self.fs()
+                    .write_extent_inode_without_timestamps(self.number(), offset, bytes)
+            }
+        } else if update_timestamps {
             self.fs().write_legacy_inode(self.number(), offset, bytes)
+        } else {
+            self.fs()
+                .write_legacy_inode_without_timestamps(self.number(), offset, bytes)
         }
     }
 }

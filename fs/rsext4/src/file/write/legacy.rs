@@ -8,6 +8,7 @@ pub(super) fn write_legacy_inode_data<B: BlockIo>(
     inode_num: InodeNumber,
     mut inode: Ext4Inode,
     write: WriteSlice<'_>,
+    timestamps: WriteTimestampPolicy,
 ) -> Ext4Result<()> {
     let original_inode = inode;
     let old_size = inode.size();
@@ -39,7 +40,7 @@ pub(super) fn write_legacy_inode_data<B: BlockIo>(
             device,
             inode_num,
             &mut inode,
-            Ext4InodeMetadataUpdate::write_access(),
+            timestamps.into_metadata_update(),
         )
     })();
 

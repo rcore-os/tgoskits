@@ -67,6 +67,16 @@ struct statx_abi {
 	uint64_t spare[13];
 };
 
+struct open_how_abi {
+	uint64_t flags;
+	uint64_t mode;
+	uint64_t resolve;
+};
+
+#ifndef SYS_openat2
+#define SYS_openat2 437
+#endif
+
 static int create_tmpfile(const char *path)
 {
 	int fd = creat(path, 0644);
@@ -403,6 +413,30 @@ static void check_preserve_times_on_path(const char *path, const char *label)
 	unlink(path);
 }
 
+static void check_ext4_writeback_preserves_mtime(void)
+{
+	unlink(EXT4FILE);
+	int fd = open(EXT4FILE, O_CREAT | O_RDWR | O_TRUNC, 0644);
+	CHECK(fd >= 0, "open ext4 file for writeback test");
+	CHECK(write(fd, "payload", 7) == 7, "write ext4 payload");
+
+	struct stat st1;
+	CHECK_RET(fstat(fd, &st1), 0, "fstat right after ext4 write");
+
+	/* Advance wall clock before flushing dirty page-cache pages. */
+	sleep(1);
+	CHECK_RET(fdatasync(fd), 0, "fdatasync after ext4 write");
+	CHECK_RET(fsync(fd), 0, "fsync after ext4 write");
+
+	struct stat st2;
+	CHECK_RET(fstat(fd, &st2), 0, "fstat after ext4 writeback");
+	CHECK(st2.st_mtim.tv_sec == st1.st_mtim.tv_sec &&
+	      st2.st_mtim.tv_nsec == st1.st_mtim.tv_nsec,
+	      "ext4 page-cache writeback altered write mtime");
+	CHECK_RET(close(fd), 0, "close ext4 writeback test");
+	unlink(EXT4FILE);
+}
+
 void test_preserve_after_io_fsync_close(void)
 {
 	TEST_START("preserve_after_io_fsync_close");
@@ -412,7 +446,56 @@ void test_preserve_after_io_fsync_close(void)
 		exit(1);
 	}
 	check_preserve_times_on_path(EXT4FILE, "open ext4 file");
+	check_ext4_writeback_preserves_mtime();
 	TEST_DONE();
+}
+
+static void check_open_trunc_mtime(const char *path)
+{
+	unlink(path);
+	int fd = open(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+	CHECK(fd >= 0, "seed file for O_TRUNC");
+	CHECK(write(fd, "abcdef", 6) == 6, "seed bytes for O_TRUNC");
+	CHECK_RET(close(fd), 0, "close seeded file");
+
+	struct timespec old_ts[2];
+	old_ts[0].tv_sec  = 1000000000;
+	old_ts[0].tv_nsec = 0;
+	old_ts[1].tv_sec  = 1100000000;
+	old_ts[1].tv_nsec = 0;
+	CHECK_RET(utimensat(AT_FDCWD, path, old_ts, 0), 0, "set old times before O_TRUNC");
+
+	/* 1. open(O_WRONLY | O_TRUNC) on a non-empty file must update mtime immediately. */
+	fd = open(path, O_WRONLY | O_TRUNC);
+	CHECK(fd >= 0, "open(O_WRONLY|O_TRUNC)");
+	struct stat st;
+	CHECK_RET(fstat(fd, &st), 0, "fstat after open(O_TRUNC)");
+	CHECK(st.st_size == 0, "open(O_TRUNC) must truncate size to 0");
+	CHECK(st.st_atim.tv_sec == 1000000000, "open(O_TRUNC) must preserve atime");
+	CHECK(st.st_mtim.tv_sec != 1100000000, "open(O_TRUNC) must update mtime immediately");
+	struct timespec trunc_mtime = st.st_mtim;
+	CHECK_RET(close(fd), 0, "close after open(O_TRUNC)");
+
+	CHECK_RET(stat(path, &st), 0, "stat after close(O_TRUNC)");
+	CHECK(st.st_mtim.tv_sec == trunc_mtime.tv_sec &&
+	      st.st_mtim.tv_nsec == trunc_mtime.tv_nsec,
+	      "close after open(O_TRUNC) altered mtime");
+
+	/* 2. openat2(O_WRONLY | O_TRUNC) on an already-empty file must also update mtime. */
+	CHECK_RET(utimensat(AT_FDCWD, path, old_ts, 0), 0, "reset old times before openat2");
+	struct open_how_abi how = {
+		.flags = O_WRONLY | O_TRUNC,
+		.mode = 0,
+		.resolve = 0,
+	};
+	long fd2 = syscall(SYS_openat2, AT_FDCWD, path, &how, sizeof(how));
+	CHECK(fd2 >= 0, "openat2(O_WRONLY|O_TRUNC)");
+	CHECK_RET(fstat((int)fd2, &st), 0, "fstat after openat2(O_TRUNC)");
+	CHECK(st.st_atim.tv_sec == 1000000000, "openat2(O_TRUNC) must preserve atime");
+	CHECK(st.st_mtim.tv_sec != 1100000000, "openat2(O_TRUNC) on empty file must update mtime");
+	CHECK_RET(close((int)fd2), 0, "close after openat2(O_TRUNC)");
+
+	unlink(path);
 }
 
 void test_io_timestamp_semantics(void)
@@ -479,6 +562,100 @@ void test_io_timestamp_semantics(void)
 	CHECK(st.st_mtim.tv_sec == 1100000000, "failed write must not update mtime");
 
 	unlink(TMPFILE);
+
+	/* 7. open(O_TRUNC) and openat2(O_TRUNC) update mtime on both tmpfs and ext4. */
+	check_open_trunc_mtime(TMPFILE);
+	if (mkdir(EXT4DIR, 01777) != 0 && errno != EEXIST) {
+		perror("mkdir " EXT4DIR);
+		exit(1);
+	}
+	check_open_trunc_mtime(EXT4FILE);
+	TEST_DONE();
+}
+
+static void check_relatime_future_skip(const char *path)
+{
+	unlink(path);
+	create_tmpfile(path);
+
+	time_t now = time(NULL);
+	struct timespec ts[2];
+	ts[0].tv_sec  = now + 120; /* atime newer than mtime, ctime, and now */
+	ts[0].tv_nsec = 0;
+	ts[1].tv_sec  = now - 100;
+	ts[1].tv_nsec = 0;
+	CHECK_RET(utimensat(AT_FDCWD, path, ts, 0), 0, "set fresh future atime");
+
+	int fd = open(path, O_RDONLY);
+	CHECK(fd >= 0, "open for relatime skip check");
+	char ch = 0;
+	CHECK(read(fd, &ch, 1) == 1, "read with fresh atime");
+	struct stat st;
+	CHECK_RET(fstat(fd, &st), 0, "fstat after fresh-atime read");
+	CHECK(st.st_atim.tv_sec == now + 120,
+	      "relatime updated atime when atime > mtime/ctime and within 24h");
+	CHECK_RET(close(fd), 0, "close relatime skip fd");
+	unlink(path);
+}
+
+void test_relatime_semantics(void)
+{
+	TEST_START("relatime_semantics");
+	check_relatime_future_skip(TMPFILE);
+	if (mkdir(EXT4DIR, 01777) != 0 && errno != EEXIST) {
+		perror("mkdir " EXT4DIR);
+		exit(1);
+	}
+	check_relatime_future_skip(EXT4FILE);
+
+	/* On ext4: read updates atime when ctime >= atime without advancing ctime,
+	 * then a second read skips because atime > mtime, atime > ctime, and < 24h. */
+	unlink(EXT4FILE);
+	create_tmpfile(EXT4FILE);
+
+	time_t now = time(NULL);
+	struct timespec ts[2];
+	ts[0].tv_sec  = now - 10;
+	ts[0].tv_nsec = 0;
+	ts[1].tv_sec  = now - 100;
+	ts[1].tv_nsec = 0;
+	CHECK_RET(utimensat(AT_FDCWD, EXT4FILE, ts, 0), 0, "set atime older than ctime");
+
+	struct stat st_set;
+	CHECK_RET(stat(EXT4FILE, &st_set), 0, "stat after utimensat");
+
+	sleep(1);
+	int fd = open(EXT4FILE, O_RDWR);
+	CHECK(fd >= 0, "open ext4 relatime sequence");
+	char ch = 0;
+	CHECK(read(fd, &ch, 1) == 1, "first read when ctime >= atime");
+	struct stat st_r1;
+	CHECK_RET(fstat(fd, &st_r1), 0, "fstat after first read");
+	CHECK(st_r1.st_atim.tv_sec > ts[0].tv_sec,
+	      "relatime must update atime when ctime >= atime");
+	CHECK(st_r1.st_ctim.tv_sec == st_set.st_ctim.tv_sec &&
+	      st_r1.st_ctim.tv_nsec == st_set.st_ctim.tv_nsec,
+	      "read must not update ctime");
+
+	sleep(1);
+	CHECK(pread(fd, &ch, 1, 0) == 1, "second read with fresh atime");
+	struct stat st_r2;
+	CHECK_RET(fstat(fd, &st_r2), 0, "fstat after second read");
+	CHECK(st_r2.st_atim.tv_sec == st_r1.st_atim.tv_sec &&
+	      st_r2.st_atim.tv_nsec == st_r1.st_atim.tv_nsec,
+	      "relatime updated atime again within 24h despite atime > mtime/ctime");
+
+	/* Writing updates mtime/ctime >= atime, so the next read updates atime again. */
+	CHECK(pwrite(fd, "y", 1, 0) == 1, "write to make mtime >= atime");
+	sleep(1);
+	CHECK(pread(fd, &ch, 1, 0) == 1, "read after write");
+	struct stat st_r3;
+	CHECK_RET(fstat(fd, &st_r3), 0, "fstat after post-write read");
+	CHECK(st_r3.st_atim.tv_sec > st_r2.st_atim.tv_sec,
+	      "relatime did not update atime after mtime/ctime advanced");
+
+	CHECK_RET(close(fd), 0, "close ext4 relatime sequence");
+	unlink(EXT4FILE);
 	TEST_DONE();
 }
 
@@ -562,6 +739,7 @@ int main(void)
 	test_empty_path();
 	test_preserve_after_io_fsync_close();
 	test_io_timestamp_semantics();
+	test_relatime_semantics();
 	test_invalid_flags();
 	test_invalid_nsec();
 	test_enoent();

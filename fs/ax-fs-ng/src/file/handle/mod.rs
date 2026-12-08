@@ -25,6 +25,8 @@ pub struct File {
     position: Option<Mutex<u64>>,
 }
 
+const RELATIME_UPDATE_SECONDS: u64 = 24 * 60 * 60;
+
 impl File {
     /// Binds an opened driver's I/O while retaining the inode used for lookup,
     /// permission checks and file metadata.
@@ -139,19 +141,39 @@ impl File {
         self.inner.location()
     }
 
-    fn touch_atime(&self) {
+    fn should_touch_atime(location: &Location, now: core::time::Duration) -> bool {
+        if location.is_readonly() {
+            return false;
+        }
+        match location.mountpoint().mount_options().atime {
+            AtimePolicy::Never => false,
+            AtimePolicy::Strict => true,
+            AtimePolicy::Relative => {
+                let Ok(meta) = location.metadata() else {
+                    return false;
+                };
+                meta.mtime >= meta.atime
+                    || meta.ctime >= meta.atime
+                    || now
+                        .as_secs()
+                        .checked_sub(meta.atime.as_secs())
+                        .is_some_and(|elapsed| elapsed >= RELATIME_UPDATE_SECONDS)
+            }
+        }
+    }
+
+    fn touch_atime_at(&self, now: core::time::Duration) {
         let location = self.inner.location();
-        if location.is_readonly()
-            || location.mountpoint().mount_options().atime == AtimePolicy::Never
-        {
+        if !Self::should_touch_atime(location, now) {
             return;
         }
-        if let Err(err) = location.update_metadata(MetadataUpdate {
-            atime: Some(crate::os::wall_time()),
-            ..Default::default()
-        }) {
+        if let Err(err) = location.touch_atime(now) {
             warn!("Failed to update file atime: {err:?}");
         }
+    }
+
+    fn touch_atime(&self) {
+        self.touch_atime_at(crate::os::wall_time());
     }
 
     fn touch_mtime(&self) {
@@ -405,6 +427,7 @@ mod tests {
     struct MetadataTrackingTestFile {
         filesystem: &'static dyn FilesystemOps,
         tracker: Arc<TimestampTracker>,
+        times: std::sync::Mutex<(Duration, Duration, Duration)>,
         read_record_size: Option<usize>,
         packet_record: Option<Arc<std::sync::Mutex<alloc::vec::Vec<u8>>>>,
         allow_plain_writes: bool,
@@ -415,10 +438,15 @@ mod tests {
             Self {
                 filesystem,
                 tracker,
+                times: std::sync::Mutex::new((Duration::ZERO, Duration::ZERO, Duration::ZERO)),
                 read_record_size: None,
                 packet_record: None,
                 allow_plain_writes: false,
             }
+        }
+
+        fn set_times(&self, atime: Duration, mtime: Duration, ctime: Duration) {
+            *self.times.lock().unwrap() = (atime, mtime, ctime);
         }
     }
 
@@ -428,6 +456,7 @@ mod tests {
         }
 
         fn metadata(&self) -> VfsResult<Metadata> {
+            let (atime, mtime, ctime) = *self.times.lock().unwrap();
             Ok(Metadata {
                 device: 1,
                 inode: self.inode(),
@@ -440,17 +469,20 @@ mod tests {
                 block_size: 1,
                 blocks: 1,
                 rdev: DeviceId::default(),
-                atime: Duration::ZERO,
-                mtime: Duration::ZERO,
-                ctime: Duration::ZERO,
+                atime,
+                mtime,
+                ctime,
             })
         }
 
         fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
-            if update.atime.is_some() {
+            let mut times = self.times.lock().unwrap();
+            if let Some(atime) = update.atime {
+                times.0 = atime;
                 self.tracker.atime_updates.fetch_add(1, Ordering::Relaxed);
             }
-            if update.mtime.is_some() {
+            if let Some(mtime) = update.mtime {
+                times.1 = mtime;
                 self.tracker.mtime_updates.fetch_add(1, Ordering::Relaxed);
             }
             Ok(())
@@ -604,6 +636,94 @@ mod tests {
         drop(file);
         assert_eq!(tracker.atime_updates.load(Ordering::Relaxed), 1);
         assert_eq!(tracker.mtime_updates.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn relatime_and_strictatime_follow_linux_mount_policies() {
+        let tracker = Arc::new(TimestampTracker::default());
+        let filesystem = Filesystem::new(
+            crate::filesystem_domain(),
+            Arc::new(TestFilesystem {
+                name: "relatime-file-read-test",
+                readonly: false,
+            }),
+        );
+        let mountpoint = Mountpoint::new_root(&filesystem);
+        mountpoint.set_mount_options(axfs_ng_vfs::MountOptions {
+            atime: AtimePolicy::Relative,
+            ..Default::default()
+        });
+        let node = Arc::new(MetadataTrackingTestFile::new(
+            &WRITABLE_TEST_FILESYSTEM,
+            tracker.clone(),
+        ));
+        let location = Location::new(mountpoint.clone(), test_entry(node.clone()));
+        let file = File::new(FileBackend::new_direct(location.clone()), FileFlags::READ);
+
+        // Fresh atime (> mtime and > ctime, < 24h old) skips atime updates on read.
+        let now = Duration::from_secs(1_000_000);
+        node.set_times(
+            Duration::from_secs(950_000),
+            Duration::from_secs(900_000),
+            Duration::from_secs(900_000),
+        );
+        file.touch_atime_at(now);
+        assert_eq!(tracker.atime_updates.load(Ordering::Relaxed), 0);
+
+        // Just under 24h (86399s elapsed) still skips.
+        node.set_times(
+            Duration::from_secs(1_000_000 - (RELATIME_UPDATE_SECONDS - 1)),
+            Duration::from_secs(100),
+            Duration::from_secs(100),
+        );
+        file.touch_atime_at(now);
+        assert_eq!(tracker.atime_updates.load(Ordering::Relaxed), 0);
+
+        // At >= 24h elapsed, relatime updates atime.
+        node.set_times(
+            Duration::from_secs(1_000_000 - RELATIME_UPDATE_SECONDS),
+            Duration::from_secs(100),
+            Duration::from_secs(100),
+        );
+        file.touch_atime_at(now);
+        assert_eq!(tracker.atime_updates.load(Ordering::Relaxed), 1);
+        assert_eq!(location.metadata().unwrap().atime, now);
+        assert_eq!(location.metadata().unwrap().ctime, Duration::from_secs(100));
+
+        // Subsequent read with fresh atime skips again.
+        file.touch_atime_at(now + Duration::from_secs(60));
+        assert_eq!(tracker.atime_updates.load(Ordering::Relaxed), 1);
+
+        // mtime >= atime or ctime >= atime triggers relatime update.
+        node.set_times(
+            Duration::from_secs(900_000),
+            Duration::from_secs(900_000),
+            Duration::from_secs(800_000),
+        );
+        file.touch_atime_at(now);
+        assert_eq!(tracker.atime_updates.load(Ordering::Relaxed), 2);
+
+        node.set_times(
+            Duration::from_secs(900_000),
+            Duration::from_secs(800_000),
+            Duration::from_secs(950_000),
+        );
+        file.touch_atime_at(now);
+        assert_eq!(tracker.atime_updates.load(Ordering::Relaxed), 3);
+
+        // Strict atime updates even when atime is newer than mtime/ctime and within 24h.
+        mountpoint.set_mount_options(axfs_ng_vfs::MountOptions {
+            atime: AtimePolicy::Strict,
+            ..Default::default()
+        });
+        node.set_times(
+            Duration::from_secs(999_999),
+            Duration::from_secs(100),
+            Duration::from_secs(100),
+        );
+        let mut byte = [0];
+        assert_eq!(file.read(&mut byte[..]).unwrap(), 1);
+        assert_eq!(tracker.atime_updates.load(Ordering::Relaxed), 4);
     }
 
     #[test]

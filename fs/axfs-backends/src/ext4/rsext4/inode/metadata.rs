@@ -59,6 +59,14 @@ impl NodeOps for Inode {
         self.finish_metadata_change()
     }
 
+    fn touch_atime(&self, atime: core::time::Duration) -> VfsResult<()> {
+        let _inode = self.content_access().write()?;
+        let atime = Self::timestamp(atime)?;
+        self.mutate(|ext4| ext4.update_inode_atime(self.number(), atime))
+            .map_err(into_vfs_err)?;
+        self.finish_metadata_change()
+    }
+
     fn len(&self) -> VfsResult<u64> {
         self.lifetime
             .metadata()

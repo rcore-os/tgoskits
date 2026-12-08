@@ -60,8 +60,19 @@ pub trait RegularFileOps: NodeOps {
     /// Reads a number of bytes starting from a given offset.
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize>;
 
+    /// Reads backing storage for page-cache population without updating `atime`.
+    fn read_without_atime(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+        self.read_at(buf, offset)
+    }
+
     /// Writes a number of bytes starting from a given offset.
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize>;
+
+    /// Writes dirty page-cache contents to backing storage without updating
+    /// logical write timestamps (`mtime`/`ctime`).
+    fn write_without_timestamps(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
+        self.write_at(buf, offset)
+    }
 
     /// Appends data to the file.
     ///

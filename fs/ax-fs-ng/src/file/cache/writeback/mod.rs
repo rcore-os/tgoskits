@@ -162,6 +162,13 @@ impl CachedFileShared {
         round.write_back()
     }
 
+    pub(super) fn writeback_pages_only(&self) -> VfsResult<()> {
+        let _writeback = self.writeback_lock.lock();
+        let mut round = WritebackPages::begin(self, None)?;
+        round.protect()?;
+        round.write_back()
+    }
+
     pub(super) fn writeback(&self) -> VfsResult<Vec<u32>> {
         let _writeback = self.writeback_lock.lock();
         let mut round = WritebackPages::begin(self, None)?;

@@ -16,6 +16,7 @@ mod zero;
 
 pub(super) const MAX_RUN_IO_BYTES: usize = 1024 * 1024;
 
+pub(super) use preallocate::preallocate_inode_with_policy;
 pub use preallocate::{PreallocationOptions, preallocate_inode};
 pub use ranges::{
     RangeOperation, ZeroRangeOptions, operate_inode_range, punch_hole_inode, zero_range_inode,

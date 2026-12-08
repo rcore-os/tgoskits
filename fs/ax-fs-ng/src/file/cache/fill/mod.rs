@@ -227,7 +227,7 @@ impl FillOwner<'_> {
         bytes.resize(run_len, 0);
         let offset = range.start * PAGE_SIZE as u64;
         let readable = self.file_len().saturating_sub(offset).min(run_len as u64) as usize;
-        let read = file.read_at(&mut bytes[..readable], offset)?;
+        let read = file.read_without_atime(&mut bytes[..readable], offset)?;
         if read > readable {
             return Err(VfsError::Io);
         }

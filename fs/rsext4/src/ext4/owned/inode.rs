@@ -296,6 +296,29 @@ where
         self.inspect_inode(number, inode)
     }
 
+    /// Updates only `atime` for an implicit read without altering `ctime`.
+    pub fn update_inode_atime(
+        &mut self,
+        number: InodeNumber,
+        atime: Ext4Timestamp,
+    ) -> Ext4Result<()> {
+        self.ensure_writable("inode:update_atime")?;
+        let mut inode = self.filesystem.get_inode_by_num(&mut self.device, number)?;
+        if inode.i_flags & Ext4Inode::EXT4_NOATIME_FL != 0 {
+            return Ok(());
+        }
+        self.filesystem.finalize_inode_update(
+            &mut self.device,
+            number,
+            &mut inode,
+            Ext4InodeMetadataUpdate {
+                reason: Ext4MetadataReason::Read,
+                atime: Some(Ext4TimeSpec::Set(atime)),
+                ..Default::default()
+            },
+        )
+    }
+
     pub(super) fn inspect_inode(
         &self,
         number: InodeNumber,
@@ -310,6 +333,26 @@ where
         offset: u64,
         output: &mut [u8],
     ) -> Ext4Result<usize> {
+        self.read_inode_inner(number, offset, output, true)
+    }
+
+    /// Reads file contents for backing cache population without updating `atime`.
+    pub fn read_inode_without_atime(
+        &mut self,
+        number: InodeNumber,
+        offset: u64,
+        output: &mut [u8],
+    ) -> Ext4Result<usize> {
+        self.read_inode_inner(number, offset, output, false)
+    }
+
+    fn read_inode_inner(
+        &mut self,
+        number: InodeNumber,
+        offset: u64,
+        output: &mut [u8],
+        update_atime: bool,
+    ) -> Ext4Result<usize> {
         self.ensure_mounted("inode:read")?;
         self.writes.ensure_inode_idle(number)?;
         let copied = read_inode_data_into(
@@ -319,7 +362,7 @@ where
             offset,
             output,
         )?;
-        if copied != 0 && !self.options.readonly {
+        if update_atime && copied != 0 && !self.options.readonly {
             self.filesystem
                 .touch_inode_atime_if_needed(&mut self.device, number)?;
         }
@@ -340,6 +383,26 @@ where
             number,
             offset,
             input,
+        )
+    }
+
+    /// Writes page-cache contents to backing blocks without mutating logical
+    /// write timestamps (`mtime`/`ctime`) or setuid/setgid bits.
+    pub fn write_inode_without_timestamps(
+        &mut self,
+        number: InodeNumber,
+        offset: u64,
+        input: &[u8],
+    ) -> Ext4Result<()> {
+        self.ensure_writable("inode:write_without_timestamps")?;
+        self.writes.ensure_inode_idle(number)?;
+        crate::file::write_inode_data_with_policy(
+            &mut self.device,
+            &mut self.filesystem,
+            number,
+            offset,
+            input,
+            crate::file::WriteTimestampPolicy::Preserve,
         )
     }
 

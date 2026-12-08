@@ -934,6 +934,13 @@ impl Location {
         self.entry.update_metadata(update)
     }
 
+    pub fn touch_atime(&self, atime: core::time::Duration) -> VfsResult<()> {
+        if self.is_readonly() {
+            return Err(VfsError::ReadOnlyFilesystem);
+        }
+        self.entry.touch_atime(atime)
+    }
+
     pub fn set_xattr(&self, name: &[u8], value: &[u8], mode: XattrSetMode) -> VfsResult<()> {
         if self.is_readonly() {
             return Err(VfsError::ReadOnlyFilesystem);

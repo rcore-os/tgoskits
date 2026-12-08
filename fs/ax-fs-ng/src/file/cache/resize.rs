@@ -469,7 +469,7 @@ impl CacheIo {
         if self.in_memory() {
             return Ok(());
         }
-        if file.write_at(&prepared.zeroed_data, Self::prepared_offset(prepared))?
+        if file.write_without_timestamps(&prepared.zeroed_data, Self::prepared_offset(prepared))?
             != prepared.zeroed_data.len()
         {
             return Err(VfsError::Io);
@@ -507,7 +507,8 @@ impl CacheIo {
             return true;
         }
         let original_backing_data = &prepared.original_data[..prepared.zeroed_data.len()];
-        match file.write_at(original_backing_data, Self::prepared_offset(prepared)) {
+        match file.write_without_timestamps(original_backing_data, Self::prepared_offset(prepared))
+        {
             Ok(written) if written == original_backing_data.len() => true,
             Ok(_) => {
                 warn!("short write while rolling back a failed cached-file resize");

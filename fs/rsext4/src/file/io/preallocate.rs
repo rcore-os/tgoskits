@@ -26,6 +26,26 @@ pub fn preallocate_inode<B: BlockIo>(
     len: u64,
     options: PreallocationOptions,
 ) -> Ext4Result<()> {
+    preallocate_inode_with_policy(
+        device,
+        fs,
+        inode_num,
+        offset,
+        len,
+        options,
+        crate::file::WriteTimestampPolicy::UpdateWriteAccess,
+    )
+}
+
+pub(crate) fn preallocate_inode_with_policy<B: BlockIo>(
+    device: &mut Jbd2Dev<B>,
+    fs: &mut Ext4FileSystem,
+    inode_num: InodeNumber,
+    offset: u64,
+    len: u64,
+    options: PreallocationOptions,
+    timestamps: crate::file::WriteTimestampPolicy,
+) -> Ext4Result<()> {
     if len == 0 {
         return Err(Ext4Error::invalid_input().with_operation("fallocate:zero_length"));
     }
@@ -92,6 +112,7 @@ pub fn preallocate_inode<B: BlockIo>(
                     requested,
                     huge_file_feature,
                     counters_before: &counters_before,
+                    timestamps,
                 },
             )
         });
@@ -119,7 +140,7 @@ pub fn preallocate_inode<B: BlockIo>(
                     device,
                     inode_num,
                     &mut updated_inode,
-                    Ext4InodeMetadataUpdate::write_access(),
+                    timestamps.into_metadata_update(),
                 )?;
                 fs.inodetable_cache.flush(device, inode_num)
             });
@@ -139,6 +160,7 @@ struct PreallocationChunk<'a> {
     requested: u32,
     huge_file_feature: bool,
     counters_before: &'a [GroupCounters],
+    timestamps: crate::file::WriteTimestampPolicy,
 }
 
 fn preallocation_transaction_credits(fs: &Ext4FileSystem) -> Ext4Result<usize> {
@@ -184,6 +206,7 @@ fn allocate_unwritten_extent_chunk<B: BlockIo>(
         requested,
         huge_file_feature,
         counters_before,
+        timestamps,
     } = chunk;
     let block_size = fs.block_size() as u32;
     let mut accounting_check = inode;
@@ -215,7 +238,7 @@ fn allocate_unwritten_extent_chunk<B: BlockIo>(
         device,
         inode_num,
         &mut inode,
-        Ext4InodeMetadataUpdate::write_access(),
+        timestamps.into_metadata_update(),
     )?;
     fs.inodetable_cache.flush(device, inode_num)?;
     fs.flush_changed_group_metadata(device, counters_before)?;

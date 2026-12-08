@@ -808,6 +808,72 @@ fn owned_read_only_read_does_not_update_atime() {
 }
 
 #[test]
+fn owned_cache_helpers_preserve_timestamps_and_ctime() {
+    let mut filesystem = owned_test_filesystem();
+    let context = MutationContext::new(1000, 1001, 0, 0o022);
+    let file = filesystem
+        .create_regular_file(
+            context,
+            filesystem.root_inode(),
+            FileName::new(b"cache-ts").expect("valid name"),
+            FilePermissions::new(0o644).expect("valid permissions"),
+        )
+        .expect("create file");
+    filesystem
+        .write_inode(file.number, 0, b"seed")
+        .expect("seed write");
+    filesystem
+        .truncate_inode(file.number, 8192)
+        .expect("extend file with sparse hole");
+    let explicit_atime = Ext4Timestamp::new(1_111_000_000, 123);
+    let explicit_mtime = Ext4Timestamp::new(1_222_000_000, 456);
+    filesystem
+        .update_inode_metadata(
+            file.number,
+            InodeMetadataUpdate {
+                atime: Some(explicit_atime),
+                mtime: Some(explicit_mtime),
+                ..Default::default()
+            },
+        )
+        .expect("set initial timestamps");
+    let before = filesystem.inode(file.number).expect("inspect before");
+
+    let mut buf = [0; 4];
+    assert_eq!(
+        filesystem
+            .read_inode_without_atime(file.number, 0, &mut buf)
+            .expect("read without atime"),
+        4
+    );
+    assert_eq!(&buf, b"seed");
+    let after_read = filesystem.inode(file.number).expect("inspect after read");
+    assert_eq!(after_read.atime, before.atime);
+    assert_eq!(after_read.mtime, before.mtime);
+    assert_eq!(after_read.ctime, before.ctime);
+
+    filesystem
+        .write_inode_without_timestamps(file.number, 4096, b"updated!")
+        .expect("write into sparse hole without timestamps");
+    let after_write = filesystem.inode(file.number).expect("inspect after write");
+    assert_eq!(after_write.size, 8192);
+    assert_eq!(after_write.atime, before.atime);
+    assert_eq!(after_write.mtime, before.mtime);
+    assert_eq!(after_write.ctime, before.ctime);
+
+    let read_atime = Ext4Timestamp::new(1_333_000_000, 789);
+    filesystem
+        .update_inode_atime(file.number, read_atime)
+        .expect("update atime only");
+    let after_touch = filesystem
+        .inode(file.number)
+        .expect("inspect after update_inode_atime");
+    assert_eq!(after_touch.atime, read_atime);
+    assert_eq!(after_touch.mtime, before.mtime);
+    assert_eq!(after_touch.ctime, before.ctime);
+}
+
+#[test]
 fn owned_unmount_rejects_later_mutation_and_sync() {
     let mut filesystem = owned_test_filesystem();
     let context = MutationContext::new(1000, 1001, 0, 0o022);

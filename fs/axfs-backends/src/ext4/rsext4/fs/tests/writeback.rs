@@ -297,6 +297,71 @@ fn assert_commit_failure_blocks_cached_writes(filesystem: Arc<Ext4Filesystem>, f
     assert_eq!(file.write_at(b"wrong".as_slice(), 0), Err(VfsError::Io));
 }
 
+#[test]
+fn writeback_location_and_page_io_preserve_timestamps_without_mount_sync() {
+    with_test_page_provider(true, |_| {
+        let (mut filesystem, flushes) = test_filesystem(false);
+        filesystem
+            .lock()
+            .ext4
+            .enable_background_writeback()
+            .unwrap();
+        filesystem.writeback = Writeback::new(true);
+        let (filesystem, _vfs, file) = cache_on_filesystem(filesystem);
+        let location = file.location().clone();
+        filesystem.sync_to_disk().unwrap();
+
+        let explicit_atime = core::time::Duration::from_secs(1_111_000_000);
+        let explicit_mtime = core::time::Duration::from_secs(1_222_000_000);
+        location
+            .update_metadata(axfs_ng_vfs::MetadataUpdate {
+                atime: Some(explicit_atime),
+                mtime: Some(explicit_mtime),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut buf = [0; 5];
+        assert_eq!(file.read_at(&mut buf[..], 0), Ok(5));
+        assert_eq!(&buf, b"start");
+        // Cold page-cache population must not touch atime behind VFS policy.
+        assert_eq!(location.metadata().unwrap().atime, explicit_atime);
+
+        // Dirty page writeback triggered before update_metadata must not call sync_to_disk().
+        file.write_at(b"dirty".as_slice(), 0).unwrap();
+        assert_eq!(file.dirty_pages_in_range(0, 1).unwrap(), [0]);
+        let flushes_before = flushes.load(Ordering::Relaxed);
+        CachedFile::writeback_location(&location).unwrap();
+        assert!(file.dirty_pages_in_range(0, 1).unwrap().is_empty());
+        assert_eq!(flushes.load(Ordering::Relaxed), flushes_before);
+        assert_backing_bytes(&file, b"dirty");
+
+        // Late/concurrent page writeback after setting an explicit mtime must not overwrite it.
+        file.write_at(b"after".as_slice(), 0).unwrap();
+        assert_eq!(file.dirty_pages_in_range(0, 1).unwrap(), [0]);
+        let preserved_mtime = core::time::Duration::from_secs(1_333_000_000);
+        location
+            .update_metadata(axfs_ng_vfs::MetadataUpdate {
+                mtime: Some(preserved_mtime),
+                ..Default::default()
+            })
+            .unwrap();
+        let ctime_before_read = location.metadata().unwrap().ctime;
+        filesystem.periodic_writeback().unwrap();
+        assert!(file.dirty_pages_in_range(0, 1).unwrap().is_empty());
+        assert_backing_bytes(&file, b"after");
+        assert_eq!(location.metadata().unwrap().mtime, preserved_mtime);
+        assert_eq!(location.metadata().unwrap().ctime, ctime_before_read);
+
+        // Implicit read atime update must not alter ctime.
+        let new_atime = core::time::Duration::from_secs(1_444_000_000);
+        location.touch_atime(new_atime).unwrap();
+        let meta = location.metadata().unwrap();
+        assert_eq!(meta.atime, new_atime);
+        assert_eq!(meta.mtime, preserved_mtime);
+        assert_eq!(meta.ctime, ctime_before_read);
+    });
+}
+
 fn cached_test_file() -> (Arc<Ext4Filesystem>, CachedFile) {
     let (filesystem, _) = test_filesystem(false);
     let (filesystem, _, file) = cache_on_filesystem(filesystem);

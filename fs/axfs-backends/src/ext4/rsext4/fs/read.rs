@@ -51,8 +51,27 @@ impl Ext4Filesystem {
         offset: u64,
         output: &mut [u8],
     ) -> VfsResult<usize> {
+        self.read_inode_with_atime(inode, offset, output, true)
+    }
+
+    pub(crate) fn read_inode_without_atime(
+        &self,
+        inode: InodeNumber,
+        offset: u64,
+        output: &mut [u8],
+    ) -> VfsResult<usize> {
+        self.read_inode_with_atime(inode, offset, output, false)
+    }
+
+    fn read_inode_with_atime(
+        &self,
+        inode: InodeNumber,
+        offset: u64,
+        output: &mut [u8],
+        update_atime: bool,
+    ) -> VfsResult<usize> {
         let _admission = self.admission.enter().map_err(into_vfs_err)?;
-        self.read_admitted_inode(inode, offset, output)
+        self.read_admitted_inode(inode, offset, output, update_atime)
             .map_err(into_vfs_err)
     }
 
@@ -61,6 +80,7 @@ impl Ext4Filesystem {
         inode: InodeNumber,
         offset: u64,
         output: &mut [u8],
+        update_atime: bool,
     ) -> rsext4::Ext4Result<usize> {
         let mut preparation = self
             .lock()
@@ -82,7 +102,13 @@ impl Ext4Filesystem {
                 InodeReadPreparation::Read(prepared) => {
                     let completed = prepared.execute(&mut MountedReadCache(self));
                     let validated = self.with_admitted_writeback_progress(|state| {
-                        state.ext4.finish_inode_read(&completed, output.len())
+                        if update_atime {
+                            state.ext4.finish_inode_read(&completed, output.len())
+                        } else {
+                            state
+                                .ext4
+                                .finish_inode_read_without_atime(&completed, output.len())
+                        }
                     })?;
                     if let Some(bytes) = validated {
                         return bytes.copy_to(output);
@@ -91,7 +117,11 @@ impl Ext4Filesystem {
                 InodeReadPreparation::Empty => return Ok(0),
                 InodeReadPreparation::Serialized => {
                     return self.with_admitted_writeback_progress(|state| {
-                        state.ext4.read_inode(inode, offset, output)
+                        if update_atime {
+                            state.ext4.read_inode(inode, offset, output)
+                        } else {
+                            state.ext4.read_inode_without_atime(inode, offset, output)
+                        }
                     });
                 }
             }

@@ -73,6 +73,14 @@ pub trait NodeOps: Send + Sync + 'static {
     /// Updates the metadata of the node.
     fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()>;
 
+    /// Updates only `atime` for an implicit read without changing `ctime`.
+    fn touch_atime(&self, atime: core::time::Duration) -> VfsResult<()> {
+        self.update_metadata(MetadataUpdate {
+            atime: Some(atime),
+            ..Default::default()
+        })
+    }
+
     /// Gets the filesystem
     fn filesystem(&self) -> &dyn FilesystemOps;
 
@@ -318,6 +326,8 @@ impl DirEntry {
     pub fn filesystem(&self) -> &dyn FilesystemOps;
 
     pub fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()>;
+
+    pub fn touch_atime(&self, atime: core::time::Duration) -> VfsResult<()>;
 
     #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> VfsResult<u64>;

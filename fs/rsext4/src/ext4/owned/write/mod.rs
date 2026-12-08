@@ -6,7 +6,7 @@ use super::*;
 use crate::{
     ForkBlockIo,
     blockdev::FileDataEndpoint,
-    file::{CompletedFileWrite, PreparedFileWrite},
+    file::{CompletedFileWrite, PreparedFileWrite, WriteTimestampPolicy},
 };
 
 mod owners;
@@ -114,6 +114,38 @@ where
     where
         D: ForkBlockIo,
     {
+        self.prepare_inode_write_with_policy(
+            number,
+            offset,
+            input,
+            WriteTimestampPolicy::UpdateWriteAccess,
+        )
+    }
+
+    /// Prepares an extent write for cache writeback without modifying logical
+    /// write timestamps (`mtime`/`ctime`) or setuid/setgid bits on completion.
+    pub fn prepare_inode_write_without_timestamps<'a>(
+        &mut self,
+        number: InodeNumber,
+        offset: u64,
+        input: &'a [u8],
+    ) -> Ext4Result<Option<PreparedInodeWrite<'a, D>>>
+    where
+        D: ForkBlockIo,
+    {
+        self.prepare_inode_write_with_policy(number, offset, input, WriteTimestampPolicy::Preserve)
+    }
+
+    fn prepare_inode_write_with_policy<'a>(
+        &mut self,
+        number: InodeNumber,
+        offset: u64,
+        input: &'a [u8],
+        timestamps: WriteTimestampPolicy,
+    ) -> Ext4Result<Option<PreparedInodeWrite<'a, D>>>
+    where
+        D: ForkBlockIo,
+    {
         self.ensure_writable("inode:prepare_write")?;
         self.writes.ensure_inode_idle(number)?;
         if input.is_empty() || !self.filesystem.datablock_cache.uses_shared_device_cache() {
@@ -131,11 +163,12 @@ where
             Err(error) if error.kind() == Ext4ErrorKind::UnsupportedCapability => return Ok(None),
             Err(error) => return Err(error),
         };
-        let plan = PreparedFileWrite::prepare(
+        let plan = PreparedFileWrite::prepare_with_policy(
             &mut self.device,
             &mut self.filesystem,
             number,
             offset..end,
+            timestamps,
         )?;
         let identity = self.writes.register(number)?;
         Ok(Some(PreparedInodeWrite {

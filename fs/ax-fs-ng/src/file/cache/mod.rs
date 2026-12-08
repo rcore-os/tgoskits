@@ -681,7 +681,7 @@ impl FileUserData {
 
 impl CachedFile {
     /// Flushes dirty cached pages for `location` to its backing store without
-    /// forcing a filesystem-wide disk sync.
+    /// calling `backing.sync(false)` or forcing a filesystem-wide disk sync.
     ///
     /// Callers that explicitly update file timestamps invoke this first so
     /// deferred page-cache writeback does not later overwrite the requested
@@ -720,7 +720,7 @@ impl CachedFile {
         if let Some(shared) = existing
             && shared.backing.is_some()
         {
-            shared.writeback()?;
+            shared.writeback_pages_only()?;
         }
         Ok(())
     }
@@ -1093,7 +1093,7 @@ impl CacheIo {
             // tail beyond the read length so a partial last page never exposes stale
             // physical memory past EOF — POSIX/Linux require those bytes to read as 0
             // (e.g. an mmap of a 100-byte file must see `[100, PAGE_SIZE)` as zero).
-            let read = file.read_at(&mut page.data(), pn as u64 * PAGE_SIZE as u64)?;
+            let read = file.read_without_atime(&mut page.data(), pn as u64 * PAGE_SIZE as u64)?;
             page.data()[read..].fill(0);
         }
         Ok(page)
