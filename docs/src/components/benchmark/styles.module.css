@@ -6,24 +6,28 @@
 
 .page [data-status='regressed'] {
   --status-color: var(--bench-regressed);
+  --status-text: var(--bench-regressed);
   --status-soft: var(--bench-regressed-soft);
   --status-border: var(--bench-regressed-border);
 }
 
 .page [data-status='watch'] {
   --status-color: var(--bench-watch);
+  --status-text: var(--bench-watch);
   --status-soft: var(--bench-watch-soft);
   --status-border: var(--bench-watch-border);
 }
 
 .page [data-status='improved'] {
   --status-color: var(--bench-improved);
+  --status-text: var(--bench-improved);
   --status-soft: var(--bench-improved-soft);
   --status-border: var(--bench-improved-border);
 }
 
 .page [data-status='stable'] {
   --status-color: var(--bench-stable);
+  --status-text: var(--bench-stable-text);
   --status-soft: var(--bench-stable-soft);
   --status-border: var(--bench-stable-border);
 }
@@ -32,6 +36,7 @@
 .page [data-status='absent'],
 .page [data-status='neutral'] {
   --status-color: var(--bench-neutral);
+  --status-text: var(--bench-neutral-text);
   --status-soft: var(--bench-neutral-soft);
   --status-border: var(--bench-neutral-border);
 }
@@ -58,52 +63,6 @@
 .mono {
   font-family: var(--ifm-font-family-monospace);
   font-size: 0.82em;
-}
-
-/* Hero */
-.hero {
-  position: relative;
-  overflow: hidden;
-  padding: clamp(2rem, 4vw, 3.25rem) 0 clamp(1.5rem, 3vw, 2.25rem);
-  border-bottom: 1px solid var(--bench-border);
-  background:
-    radial-gradient(900px 320px at 12% -20%, var(--bench-accent-soft), transparent 70%),
-    var(--ifm-background-color);
-}
-
-.hero::before {
-  content: '';
-  position: absolute;
-  inset: 0;
-  background-image:
-    linear-gradient(to right, var(--bench-grid) 1px, transparent 1px),
-    linear-gradient(to bottom, var(--bench-grid) 1px, transparent 1px);
-  background-size: 56px 56px;
-  opacity: 0.4;
-  mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 0.7), transparent 78%);
-  pointer-events: none;
-}
-
-.heroInner {
-  position: relative;
-  display: grid;
-  gap: 1rem;
-}
-
-.eyebrow {
-  margin: 0;
-  color: var(--site-accent);
-  font-size: clamp(2rem, 2.8vw, 2.75rem);
-  font-weight: 650;
-  letter-spacing: 0.14em;
-  line-height: 1.15;
-  text-transform: uppercase;
-}
-
-.heroMeta {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.5rem;
 }
 
 .tag {
@@ -272,54 +231,11 @@
   gap: 0.5rem;
 }
 
-.dimensionCard {
-  display: grid;
-  grid-template-columns: minmax(260px, 380px) minmax(0, 1fr);
-  gap: 1.25rem;
-  align-items: center;
-  padding: 1.1rem 1.25rem;
-  border: 1px solid var(--bench-border);
-  border-radius: 16px;
-  background: var(--bench-surface);
-  box-shadow: var(--bench-shadow);
-}
 
-.dimensionGrid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
-  gap: 0.75rem;
-}
 
-.dimension {
-  display: grid;
-  gap: 0.3rem;
-  min-width: 0;
-  padding: 0.75rem 0.9rem;
-  border: 1px solid var(--bench-border);
-  border-radius: 12px;
-  background: var(--bench-surface);
-}
 
-.dimensionTitle {
-  color: var(--bench-muted);
-  font-size: 0.74rem;
-  font-weight: 650;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-}
 
-.dimensionValue {
-  font-size: 1.25rem;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-  line-height: 1.2;
-}
 
-.dimensionNote {
-  color: var(--bench-muted);
-  font-size: 0.78rem;
-  line-height: 1.5;
-}
 
 .boardCaseId {
   margin-left: 0.5rem;
@@ -327,44 +243,12 @@
 
 /* The whole source card opens the source. The title carries the click target
    and covers the card, so the links inside stay clickable on their own. */
-.sourceCard {
-  position: relative;
-  cursor: pointer;
-}
 
-.sourceCard:hover {
-  border-color: var(--site-accent);
-}
 
-.sourceCardLink {
-  padding: 0;
-  border: 0;
-  background: none;
-  color: inherit;
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
-}
 
-.sourceCardLink::after {
-  content: '';
-  position: absolute;
-  inset: 0;
-}
 
-.sourceCard a {
-  position: relative;
-  z-index: 1;
-}
 
-.sourceCard:has(.sourceCardLink:focus-visible) {
-  outline: 2px solid var(--site-accent);
-  outline-offset: 2px;
-}
 
-.sourceCard .sourceCardLink:focus-visible {
-  outline: none;
-}
 
 .statGrid {
   display: grid;
@@ -719,14 +603,14 @@
   border: 1px solid var(--status-border);
   border-radius: 999px;
   background: var(--status-soft);
-  color: var(--status-color);
+  color: var(--status-text, var(--status-color));
   font-size: 0.76rem;
   font-weight: 650;
   white-space: nowrap;
 }
 
 .score {
-  color: var(--status-color, var(--bench-muted));
+  color: var(--status-text, var(--status-color, var(--bench-muted)));
   font-weight: 650;
   font-variant-numeric: tabular-nums;
 }
@@ -1196,7 +1080,7 @@
   .input,
   .alertItem,
   .chartCard,
-  .sourceCard {
+  .donutCard {
     transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
   }
 }
@@ -1220,7 +1104,7 @@
 }
 
 @media (max-width: 760px) {
-  .dimensionCard {
+  .donutGrid {
     grid-template-columns: minmax(0, 1fr);
   }
 
@@ -1261,12 +1145,8 @@
  */
 .sideNav {
   position: fixed;
-  /*
-   * The sidebar starts under the hero and only then pins to the navbar, so it
-   * never reaches the top of the window. The page sets this variable from the
-   * hero position; without it the sidebar pins straight under the navbar.
-   */
-  top: var(--bench-sidenav-top, var(--ifm-navbar-height, 0px));
+  /* Pinned under the site navbar, down to the bottom of the window. */
+  top: var(--ifm-navbar-height, 0px);
   bottom: 0;
   left: 0;
   z-index: 40;
@@ -1663,4 +1543,93 @@
     display: block;
     background: rgba(15, 23, 42, 0.35);
   }
+}
+
+/* Overview: one ring per source, then the composition of every category. */
+.donutGrid {
+  display: grid;
+  gap: 1rem;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+}
+
+.donutCard {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  padding: 1rem 1.15rem;
+  border: 1px solid var(--bench-border);
+  border-radius: 16px;
+  background: var(--bench-surface);
+}
+
+.donut {
+  flex: none;
+}
+
+.donut circle {
+  stroke: var(--status-color, var(--bench-neutral));
+}
+
+/* The ring behind the segments, so the lightest segment still reads. */
+.donut .donutTrack {
+  stroke: var(--bench-grid);
+}
+
+.donutBody {
+  display: grid;
+  gap: 0.35rem;
+  min-width: 0;
+  flex: 1;
+}
+
+.donutTitle {
+  justify-self: start;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-size: 1.05rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.donutTitle:hover {
+  color: var(--site-accent);
+}
+
+.donutScore {
+  display: grid;
+  justify-items: end;
+  gap: 0.15rem;
+  text-align: right;
+}
+
+.composition {
+  display: flex;
+  height: 10px;
+  min-width: 160px;
+  overflow: hidden;
+  border-radius: 6px;
+  background: var(--bench-grid);
+}
+
+.compositionPart {
+  background: var(--status-color, var(--bench-neutral));
+}
+
+.compositionPart + .compositionPart {
+  margin-left: 1px;
+}
+
+.compositionCell {
+  width: 40%;
+}
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }

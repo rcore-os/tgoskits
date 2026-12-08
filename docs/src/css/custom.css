@@ -57,12 +57,17 @@ html[data-theme='dark'] {
   --bench-regressed: #b91c1c;
   --bench-regressed-soft: #fef2f2;
   --bench-regressed-border: #fecaca;
-  --bench-stable: #475569;
-  --bench-stable-soft: #f1f5f9;
+  /* "No change" is quiet, so it is a light grey; its text keeps a darker
+     grey so badges and numbers stay readable. "Absent" is the lightest grey:
+     nothing was measured. */
+  --bench-stable: #94a3b8;
+  --bench-stable-text: #64748b;
+  --bench-stable-soft: #f8fafc;
   --bench-stable-border: #cbd5e1;
-  --bench-neutral: #6b7280;
-  --bench-neutral-soft: #f3f4f6;
-  --bench-neutral-border: #d1d5db;
+  --bench-neutral: #cbd5e1;
+  --bench-neutral-text: #6b7280;
+  --bench-neutral-soft: #f8fafc;
+  --bench-neutral-border: #cbd5e1;
   --bench-series-1: #0f766e;
   --bench-series-2: #4338ca;
   --bench-series-3: #0284c7;
@@ -90,12 +95,14 @@ html[data-theme='dark'] {
   --bench-regressed: #f87171;
   --bench-regressed-soft: rgba(248, 113, 113, 0.12);
   --bench-regressed-border: rgba(248, 113, 113, 0.35);
-  --bench-stable: #94a3b8;
-  --bench-stable-soft: rgba(148, 163, 184, 0.12);
-  --bench-stable-border: rgba(148, 163, 184, 0.3);
-  --bench-neutral: #9ca3af;
-  --bench-neutral-soft: rgba(156, 163, 175, 0.12);
-  --bench-neutral-border: rgba(156, 163, 175, 0.3);
+  --bench-stable: #8b98a9;
+  --bench-stable-text: #cbd5e1;
+  --bench-stable-soft: rgba(154, 166, 181, 0.14);
+  --bench-stable-border: rgba(154, 166, 181, 0.35);
+  --bench-neutral: #cbd5e1;
+  --bench-neutral-text: #9ca3af;
+  --bench-neutral-soft: rgba(203, 213, 225, 0.12);
+  --bench-neutral-border: rgba(203, 213, 225, 0.3);
   --bench-series-1: #2dd4bf;
   --bench-series-2: #818cf8;
   --bench-series-3: #38bdf8;

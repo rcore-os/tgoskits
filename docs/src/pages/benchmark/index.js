@@ -70,7 +70,6 @@ export default function BenchmarkPage() {
   const sourceId = mode === 'source' ? (view?.source.id ?? '') : '';
   // A chart the page is asked to scroll to once it has been rendered.
   const pendingAnchor = useRef(null);
-  const heroRef = useRef(null);
 
   // The links that used to sit in the hero now live under 更多 in the tree.
   const navLinks = useMemo(
@@ -82,30 +81,6 @@ export default function BenchmarkPage() {
     ],
     [url],
   );
-
-  // The sidebar starts under the hero and pins to the navbar once the hero has
-  // scrolled away, so it never reaches the top of the window while the hero is
-  // still in view. Its bottom stays on the window, so the border runs through.
-  useEffect(() => {
-    const nav = document.getElementById(NAV_ID);
-    const hero = heroRef.current;
-    if (!nav || !hero) return undefined;
-    const place = () => {
-      const navbar = document.querySelector('.navbar');
-      const navbarHeight = navbar ? navbar.getBoundingClientRect().height : 0;
-      const heroBottom = hero.getBoundingClientRect().bottom;
-      nav.style.setProperty('--bench-sidenav-top', `${Math.max(navbarHeight, heroBottom)}px`);
-    };
-    place();
-    window.addEventListener('scroll', place, {passive: true});
-    window.addEventListener('resize', place);
-    return () => {
-      window.removeEventListener('scroll', place);
-      window.removeEventListener('resize', place);
-      nav.style.removeProperty('--bench-sidenav-top');
-    };
-    // The tree only exists once the data is ready, so this runs again then.
-  }, [loadStatus, view]);
 
   // Hidden series belong to one source; switching sources starts clean.
   useEffect(() => {
@@ -280,6 +255,11 @@ export default function BenchmarkPage() {
     },
     [update, caseOptions, state.cases],
   );
+
+  /** 全部：drop the category and the case filter, so the source shows everything. */
+  const selectAllCategories = useCallback(() => {
+    update({cat: '', cases: ''});
+  }, [update]);
 
   /** Select a case and jump to it; selecting it again clears the selection. */
   const toggleCase = useCallback(
@@ -459,23 +439,7 @@ export default function BenchmarkPage() {
       title="性能基准"
       description="TGOSKits 每日性能基准结果：AxVisor 与 StarryOS 在 QEMU 和实体板卡上的吞吐、延迟与加速比趋势。">
       <main className={styles.page}>
-        <header className={styles.hero} ref={heroRef}>
-          <div className={`${styles.container} ${styles.heroInner}`}>
-            <h1 className={styles.eyebrow}>Nightly Benchmarks</h1>
-            {sources.length > 0 && (
-              <div className={styles.heroMeta}>
-                {sources.map((source) => (
-                  <span className={styles.tag} key={source.id}>
-                    {source.title}
-                    <strong>{source.builds.length}</strong>
-                    次构建 · 更新至
-                    <strong>{source.builds[source.builds.length - 1].date}</strong>
-                  </span>
-                ))}
-              </div>
-            )}
-          </div>
-        </header>
+        <h1 className={styles.srOnly}>性能基准</h1>
 
         {loadStatus === 'loading' && (
           <div className={`${styles.container} ${styles.skeleton}`} aria-busy="true">
@@ -521,6 +485,7 @@ export default function BenchmarkPage() {
               caseOptions={caseOptions}
               selectedCategory={state.cat}
               onCategory={selectCategory}
+              onAllCategories={selectAllCategories}
               selectedCase={state.cases}
               onCase={toggleCase}
               retired={view.retired}

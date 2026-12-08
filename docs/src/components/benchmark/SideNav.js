@@ -38,6 +38,7 @@ export default function SideNav({
   caseOptions,
   selectedCategory,
   onCategory,
+  onAllCategories,
   selectedCase,
   onCase,
   retired,
@@ -135,6 +136,24 @@ export default function SideNav({
 
               {expanded && (
                 <ul className={styles.treeList}>
+                  <li>
+                    <button
+                      type="button"
+                      className={styles.treeRow}
+                      aria-current={selectedCategory === '' ? 'true' : undefined}
+                      onClick={onAllCategories}>
+                      <span className={styles.treeTwisty} aria-hidden="true" />
+                      <span className={styles.treeLabel}>全部</span>
+                      <span className={styles.treeCount}>
+                        {
+                          navCases(caseOptions, '', {
+                            retired,
+                            selected: selectedCase,
+                          }).length
+                        }
+                      </span>
+                    </button>
+                  </li>
                   {categories.length === 0 && (
                     <li>
                       <p className={styles.treeNote}>当前构建没有可显示的分类。</p>
