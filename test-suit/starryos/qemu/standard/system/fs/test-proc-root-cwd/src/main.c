@@ -502,7 +502,7 @@ static int check_same_inode_rename(void)
     snprintf(alias, sizeof(alias), "%s-b", path);
     snprintf(fdlink, sizeof(fdlink), "/proc/self/fd/%d", fd);
     MAGIC_CHECK(fd >= 0 && linkat(AT_FDCWD, path, AT_FDCWD, alias, 0) == 0);
-    MAGIC_CHECK(syscall(SYS_renameat, AT_FDCWD, path, AT_FDCWD, alias) == 0);
+    MAGIC_CHECK(renameat(AT_FDCWD, path, AT_FDCWD, alias) == 0);
     struct stat a, b;
     MAGIC_CHECK(stat(path, &a) == 0 && stat(alias, &b) == 0 && a.st_ino == b.st_ino);
     MAGIC_CHECK(readlink_to(fdlink, link, sizeof(link)) == 0 && !strcmp(link, path));
