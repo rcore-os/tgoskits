@@ -161,3 +161,67 @@ fn a_directory_too_large_for_the_journal_is_not_truncated() {
         .unwrap();
     assert_eq!(inode.i_blocks_lo, 8);
 }
+
+/// More extents than a reap plans at once: the reap removes the mappings in
+/// steps first, as it does for a journal too small for one transaction.
+#[test]
+fn a_file_with_more_extents_than_one_plan_holds_is_reaped_in_steps() {
+    let mut mount = mounted_filesystem();
+    let before = free_counts(&mount);
+    let number = create_file(&mut mount);
+    // Every other block, so that each preallocation is its own extent.
+    for block in 0..1100 {
+        mount
+            .preallocate_inode(
+                number,
+                2 * block * BLOCK,
+                BLOCK,
+                PreallocationOptions::KEEP_SIZE,
+            )
+            .unwrap();
+    }
+    unlink(&mut mount);
+    commit(&mut mount);
+    mount
+        .filesystem
+        .modify_inode(&mut mount.device, number, |inode| inode.i_mtime = 1)
+        .unwrap();
+    mount.reap_unlinked_inode(number).unwrap();
+    assert_eq!(free_counts(&mount), before);
+    assert_eq!(mount.filesystem.superblock.s_last_orphan, 0);
+    let inode = mount
+        .filesystem
+        .get_inode_by_num(&mut mount.device, number)
+        .unwrap();
+    assert_ne!(inode.i_mtime, 1, "the file was reaped without steps");
+    commit(&mut mount);
+    assert_eq!(free_counts(&power_loss(&mut mount)), before);
+}
+
+/// A write that fails in the middle of a reap in steps leaves the steps
+/// committed before it, and orphan recovery at the next mount finishes the
+/// reap from there.
+#[test]
+fn orphan_recovery_finishes_a_reap_stopped_between_two_steps() {
+    let (mut mount, number, before) = oversized_reap();
+    let blocks = |mount: &mut TestMount| {
+        let inode = mount
+            .filesystem
+            .get_inode_by_num(&mut mount.device, number)
+            .unwrap();
+        inode.i_blocks_lo
+    };
+    let reserved = blocks(&mut mount);
+    // A log block that the reap's third or fourth step writes.
+    let journal = mount.filesystem.journal_sb_block_start.unwrap();
+    super::pending_shrink::fail_sector((journal.raw() + 20) * (BLOCK / 512));
+    mount.reap_unlinked_inode(number).unwrap_err();
+    let left = blocks(&mut mount);
+    assert!(
+        0 < left && left < reserved,
+        "{left} of {reserved} sectors left"
+    );
+    let after = power_loss(&mut mount);
+    assert_eq!(free_counts(&after), before);
+    assert_eq!(after.filesystem.superblock.s_last_orphan, 0);
+}

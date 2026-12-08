@@ -1,10 +1,13 @@
 //! Validated extent-removal plans and bounded journal restarts.
 
+use core::ops::ControlFlow;
+
 use super::{
     allocation::extent_allocation_groups,
     transaction::{MetadataTransactionStart, MetadataTransactionStep},
     *,
 };
+use crate::extents_tree::ExtentTreeItem;
 
 #[derive(Clone, Copy)]
 struct ExtentRemovalSegment {
@@ -142,20 +145,20 @@ fn prepare_extent_mapping_removal_chunk<B: BlockIo>(
     let mut inode_copy = *inode;
     let mut tree = ExtentTree::with_filesystem(&mut inode_copy, fs, inode_num);
     let depth = usize::from(tree.load_root_from_inode()?.header().eh_depth);
-    let extents = tree.all_extents(device)?;
-    let node_blocks = tree.external_node_blocks(device)?;
-
-    for extent in extents {
+    // A step needs the first extent the cursor has not passed, and no other:
+    // a search holds one node per level, where a list of every extent grows
+    // with the file and is read again at every step.
+    let Ok(cursor_block) = u32::try_from(cursor) else {
+        return Ok(None);
+    };
+    if let Some(extent) = tree.find_extent_at_or_after(device, cursor_block)? {
         let extent_start = u64::from(extent.ee_block);
         if extent_start >= full_end {
-            break;
+            return Ok(None);
         }
         let extent_end = extent_start
             .checked_add(u64::from(extent.len()))
             .ok_or_else(|| Ext4Error::corrupted().with_operation("extent:logical_overflow"))?;
-        if extent_end <= cursor {
-            continue;
-        }
 
         let segment_start = core::cmp::max(cursor, extent_start);
         let physical_start = AbsoluteBN::new(extent.start_block()).checked_add(
@@ -179,7 +182,7 @@ fn prepare_extent_mapping_removal_chunk<B: BlockIo>(
         let segment_len =
             u32::try_from(segment_end - segment_start).map_err(|_| Ext4Error::overflow())?;
         let credits =
-            extent_removal_chunk_credits(fs, depth, &node_blocks, physical_start, segment_len)?;
+            extent_removal_chunk_credits(fs, device, &tree, depth, physical_start, segment_len)?;
         if device.transaction_credit_cost(credits)? > credit_limit {
             return Err(Ext4Error::no_space().with_operation("extent:restart_credits"));
         }
@@ -199,10 +202,11 @@ fn prepare_extent_mapping_removal_chunk<B: BlockIo>(
     Ok(None)
 }
 
-fn extent_removal_chunk_credits(
+fn extent_removal_chunk_credits<B: BlockIo>(
     fs: &Ext4FileSystem,
+    device: &mut Jbd2Dev<B>,
+    tree: &ExtentTree<'_>,
     depth: usize,
-    node_blocks: &[AbsoluteBN],
     physical_start: AbsoluteBN,
     len: u32,
 ) -> Ext4Result<TransactionCredits> {
@@ -226,9 +230,9 @@ fn extent_removal_chunk_credits(
     // only shrinks the tree, so no later step needs more than the first. The
     // inode-table block and superblock consume the final two credits.
     let data_groups = extent_allocation_groups(fs, &[(physical_start, len)], &[], &[])?.len();
-    let node_groups = extent_allocation_groups(fs, &[], node_blocks, &[])?.len();
+    let node_groups = external_node_groups_up_to(fs, device, tree, released_nodes)?;
     let allocation_groups = data_groups
-        .checked_add(core::cmp::min(node_groups, released_nodes))
+        .checked_add(node_groups)
         .ok_or_else(Ext4Error::overflow)?;
     let metadata_credits = depth
         .checked_add(
@@ -242,6 +246,61 @@ fn extent_removal_chunk_credits(
         metadata_credits,
         released_nodes,
     ))
+}
+
+/// How many block groups hold the tree's external nodes, counted no further
+/// than `limit`. The walk stops there, so it holds at most `limit` groups and
+/// one node per level, however large the tree.
+fn external_node_groups_up_to<B: BlockIo>(
+    fs: &Ext4FileSystem,
+    device: &mut Jbd2Dev<B>,
+    tree: &ExtentTree<'_>,
+    limit: usize,
+) -> Ext4Result<usize> {
+    let mut groups = Vec::new();
+    if limit == 0 {
+        return Ok(0);
+    }
+    // A break means only that the count reached the limit.
+    let _ = tree.walk(device, |item| {
+        if let ExtentTreeItem::Node(block) = item {
+            let (group, _) = fs.block_allocator.global_to_group(block)?;
+            if !groups.contains(&group) {
+                groups.push(group);
+            }
+        }
+        Ok(if groups.len() >= limit {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        })
+    })?;
+    Ok(groups.len())
+}
+
+/// Removes every mapping of an orphaned regular file, one bounded step at a
+/// time, for its final reap.
+///
+/// A step removes the blocks of one extent that lie in one block group, at
+/// most 32768, and commits on its own. The inode stays on the orphan list
+/// throughout, so after a power loss between two steps, recovery at mount
+/// finds what is left mapped and resumes the reap. One walk checks every node
+/// of the tree before anything changes, and each step searches for the extent
+/// it removes, so no list of the tree is ever held: memory does not grow
+/// with the file.
+pub(super) fn remove_every_extent_mapping_for_reap<B: BlockIo>(
+    device: &mut Jbd2Dev<B>,
+    fs: &mut Ext4FileSystem,
+    inode_num: InodeNumber,
+    inode: &mut Ext4Inode,
+    full_end: u64,
+) -> Ext4Result<()> {
+    let mut inode_copy = *inode;
+    // The visitor never breaks, so the walk reads and checks every node.
+    let _ = ExtentTree::with_filesystem(&mut inode_copy, fs, inode_num)
+        .walk(device, |_| Ok(ControlFlow::Continue(())))?;
+    let credit_limit = device.transaction_credit_limit()?.unwrap_or(usize::MAX);
+    remove_extent_mapping_with_restarts(device, fs, inode_num, inode, 0, full_end, credit_limit)
 }
 
 pub(super) fn remove_extent_mapping_with_restarts<B: BlockIo>(

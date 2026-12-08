@@ -1,4 +1,5 @@
 use alloc::collections::BTreeSet;
+use core::ops::ControlFlow;
 
 use super::{
     xattr::{external_store_revoke_records, read_external_store, release_external_store},
@@ -6,6 +7,7 @@ use super::{
 };
 use crate::{
     entries::{decode_directory_record_length, encode_directory_record_length},
+    extents_tree::ExtentTreeItem,
     hashtree::Ext4InodeHashTreeExt,
 };
 
@@ -174,41 +176,64 @@ impl InodeOwnedBlocks {
     }
 }
 
-/// The blocks of every extent, written or unwritten. An unwritten extent maps
-/// no data yet and may lie past the file size, but the inode still owns it.
-fn extent_runs(extents: &[Ext4Extent]) -> Ext4Result<Vec<BlockRun>> {
-    let mut runs = Vec::with_capacity(extents.len());
-    for extent in extents {
-        runs.extend(BlockRun::new(
-            AbsoluteBN::new(extent.start_block()),
-            extent.len(),
-        )?);
-    }
-    Ok(runs)
-}
+/// The most runs a reap gathers to plan its transaction, at 16 bytes each.
+///
+/// A regular file with more loses its mappings first, one bounded transaction
+/// at a time, as one too large for a single transaction does. A keep-size
+/// preallocation of a terabyte on 4 KiB blocks is some 8192 extents, so a
+/// plan of every run would grow with the reservation.
+const REAP_RUN_LIMIT: usize = 1024;
 
+/// The blocks an inode owns, as runs, or none for a regular extent file whose
+/// runs pass [`REAP_RUN_LIMIT`]. The walk stops there, so a reap never holds
+/// more of the tree than the limit and one node per level.
+///
+/// The runs of every extent count, written or unwritten: an unwritten extent
+/// maps no data yet and may lie past the file size, but the inode still owns
+/// it. A directory or symbolic link has no limit: neither can be
+/// preallocated, so its size bounds its runs, and its blocks are metadata the
+/// reap revokes in one transaction, which no batched removal does.
 fn inode_owned_blocks<B: BlockIo>(
     fs: &mut Ext4FileSystem,
     block_dev: &mut Jbd2Dev<B>,
     inode_num: InodeNumber,
     inode: &mut Ext4Inode,
-) -> Ext4Result<InodeOwnedBlocks> {
+) -> Ext4Result<Option<InodeOwnedBlocks>> {
     ensure_inode_free_is_supported(fs, inode)?;
-    let mut mapped_runs = if inode.uses_extents() {
-        let extents = ExtentTree::with_filesystem(inode, fs, inode_num).all_extents(block_dev)?;
-        extent_runs(&extents)?
+    let (mut mapped_runs, mut metadata) = if inode.uses_extents() {
+        let limit = if inode.is_file() {
+            REAP_RUN_LIMIT
+        } else {
+            usize::MAX
+        };
+        let mut mapped = Vec::new();
+        let mut nodes = Vec::new();
+        let walk = ExtentTree::with_filesystem(inode, fs, inode_num).walk(block_dev, |item| {
+            match item {
+                ExtentTreeItem::Node(block) => nodes.extend(BlockRun::new(block, 1)?),
+                ExtentTreeItem::Extent(extent) => mapped.extend(BlockRun::new(
+                    AbsoluteBN::new(extent.start_block()),
+                    extent.len(),
+                )?),
+            }
+            Ok(if mapped.len().saturating_add(nodes.len()) > limit {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            })
+        })?;
+        if walk.is_break() {
+            return Ok(None);
+        }
+        (mapped, nodes)
     } else {
-        single_block_runs(
-            crate::indirect::collect_legacy_inode_ownership(fs, block_dev, inode_num, inode)?
-                .into_data_blocks(),
-        )?
-    };
-    let mut metadata = if inode.uses_extents() {
-        single_block_runs(
-            ExtentTree::with_filesystem(inode, fs, inode_num).external_node_blocks(block_dev)?,
-        )?
-    } else {
-        Vec::new()
+        (
+            single_block_runs(
+                crate::indirect::collect_legacy_inode_ownership(fs, block_dev, inode_num, inode)?
+                    .into_data_blocks(),
+            )?,
+            Vec::new(),
+        )
     };
 
     // Linux applies EXT4_FREE_BLOCKS_METADATA | EXT4_FREE_BLOCKS_FORGET to
@@ -228,7 +253,7 @@ fn inode_owned_blocks<B: BlockIo>(
     if runs_overlap(&data, &metadata) {
         return Err(Ext4Error::corrupted().with_operation("inode:owned_block_kind_overlap"));
     }
-    Ok(InodeOwnedBlocks { data, metadata })
+    Ok(Some(InodeOwnedBlocks { data, metadata }))
 }
 
 fn release_inode_owned_blocks<B: BlockIo>(
@@ -336,7 +361,10 @@ fn free_inode<B: BlockIo>(
     inode: &mut Ext4Inode,
 ) -> Ext4Result<()> {
     truncate_legacy_indirect_mapping_before_free(fs, block_dev, inode_num, inode)?;
-    let owned_blocks = inode_owned_blocks(fs, block_dev, inode_num, inode)?;
+    // Only `delete_dir` frees an inode here, and only a directory, whose
+    // walk has no run limit, so the plan is always whole.
+    let owned_blocks = inode_owned_blocks(fs, block_dev, inode_num, inode)?
+        .ok_or_else(|| Ext4Error::corrupted().with_operation("inode:free_unplanned"))?;
 
     let updated_inode = fs.apply_inode_dtime(block_dev, inode_num, Ext4DtimeUpdate::SetNow)?;
 
@@ -362,6 +390,23 @@ fn free_inode<B: BlockIo>(
     fs.free_inode(block_dev, inode_num)
 }
 
+/// The runs a reap frees and the credits its transaction needs, or none when
+/// the runs pass [`REAP_RUN_LIMIT`]. `xattr` says whether an external
+/// attribute block goes too, and how many revoke records it needs.
+fn reap_plan<B: BlockIo>(
+    fs: &mut Ext4FileSystem,
+    block_dev: &mut Jbd2Dev<B>,
+    inode_num: InodeNumber,
+    inode: &mut Ext4Inode,
+    (has_xattr, xattr_revokes): (bool, usize),
+) -> Ext4Result<Option<(InodeOwnedBlocks, TransactionCredits)>> {
+    let Some(owned) = inode_owned_blocks(fs, block_dev, inode_num, inode)? else {
+        return Ok(None);
+    };
+    let credits = owned_reap_credits(fs, inode, has_xattr, xattr_revokes, &owned)?;
+    Ok(Some((owned, credits)))
+}
+
 /// Reclaims a zero-link inode after the VFS has dropped its final reference.
 pub fn reap_unlinked_inode<B: BlockIo>(
     fs: &mut Ext4FileSystem,
@@ -385,23 +430,26 @@ pub fn reap_unlinked_inode<B: BlockIo>(
     // crash after mapping removal simply resumes the final reap on mount.
     truncate_legacy_indirect_mapping_before_free(fs, block_dev, inode_num, &mut inode)?;
     let external_xattr = read_external_store(block_dev, fs, &inode)?;
-    let mut owned_blocks = inode_owned_blocks(fs, block_dev, inode_num, &mut inode)?;
     let xattr_revokes = external_store_revoke_records(external_xattr.as_ref());
     let has_xattr = external_xattr.is_some();
-    let mut credits = owned_reap_credits(fs, &inode, has_xattr, xattr_revokes, &owned_blocks)?;
-    // A file in more groups than one transaction can hold loses its mappings
-    // first, in as many transactions as that takes. It stays orphaned, as a
-    // legacy inode does above.
-    if inode.is_file()
-        && inode.uses_extents()
-        && let Some(limit) = block_dev.transaction_credit_limit()?
-        && block_dev.transaction_credit_cost(credits)? > limit
-    {
+    let reap = (has_xattr, xattr_revokes);
+    let mut plan = reap_plan(fs, block_dev, inode_num, &mut inode, reap)?;
+    // A file with more runs than a plan holds, or in more groups than one
+    // transaction can hold, loses its mappings first, in as many
+    // transactions as that takes. It stays orphaned, as a legacy inode does
+    // above, so a power loss between two of them resumes the reap at mount.
+    let fits = match (&plan, block_dev.transaction_credit_limit()?) {
+        (None, _) => false,
+        (Some(_), None) => true,
+        (Some((_, credits)), Some(limit)) => block_dev.transaction_credit_cost(*credits)? <= limit,
+    };
+    if !fits && inode.is_file() && inode.uses_extents() {
         crate::file::truncate_inode_for_reap(block_dev, fs, inode_num)?;
         inode = fs.get_inode_by_num(block_dev, inode_num)?;
-        owned_blocks = inode_owned_blocks(fs, block_dev, inode_num, &mut inode)?;
-        credits = owned_reap_credits(fs, &inode, has_xattr, xattr_revokes, &owned_blocks)?;
+        plan = reap_plan(fs, block_dev, inode_num, &mut inode, reap)?;
     }
+    let (owned_blocks, credits) =
+        plan.ok_or_else(|| Ext4Error::corrupted().with_operation("orphan:reap_mapping_remains"))?;
     let counters_before = fs.group_counter_snapshot();
 
     fs.with_metadata_transaction(block_dev, credits, |fs, block_dev| {
@@ -1384,11 +1432,46 @@ mod tests {
             let extents = ExtentTree::with_filesystem(&mut inode, &fs, number)
                 .all_extents(&mut dev)
                 .unwrap();
-            let owned = inode_owned_blocks(&mut fs, &mut dev, number, &mut inode).unwrap();
+            let owned = inode_owned_blocks(&mut fs, &mut dev, number, &mut inode)
+                .unwrap()
+                .unwrap();
             assert_eq!(blocks(&owned.data), 4096);
             assert_eq!(owned.revoke_records().unwrap(), blocks(&owned.metadata));
             assert_eq!(owned.data.len(), extents.len());
             assert!(owned.data.len() < 8, "{} runs", owned.data.len());
+        }
+
+        /// A regular file whose runs pass the limit has no plan, so a reap
+        /// holds at most the limit's worth of runs, however many extents the
+        /// file has.
+        #[test]
+        fn owned_blocks_of_a_file_past_the_run_limit_are_not_planned() {
+            let (mut dev, mut fs) = mounted();
+            mkfile(&mut dev, &mut fs, "/f", None, None).unwrap();
+            let (number, _) = lookup(&mut fs, &mut dev, "/f");
+            let owned = |dev: &mut Jbd2Dev<MemoryDevice>, fs: &mut Ext4FileSystem| {
+                let (_, mut inode) = lookup(fs, dev, "/f");
+                inode_owned_blocks(fs, dev, number, &mut inode).unwrap()
+            };
+            // Every other block, so that each preallocation is its own extent.
+            let mut extents = 0;
+            while extents <= REAP_RUN_LIMIT {
+                preallocate_inode(
+                    &mut dev,
+                    &mut fs,
+                    number,
+                    2 * extents as u64 * BLOCK_SIZE as u64,
+                    BLOCK_SIZE as u64,
+                    PreallocationOptions::KEEP_SIZE,
+                )
+                .unwrap();
+                extents += 1;
+                if extents == REAP_RUN_LIMIT / 2 {
+                    let plan = owned(&mut dev, &mut fs).unwrap();
+                    assert_eq!(blocks(&plan.data), extents);
+                }
+            }
+            assert!(owned(&mut dev, &mut fs).is_none());
         }
 
         #[test]

@@ -17,5 +17,6 @@ mod verification;
 
 pub(crate) use credits::extent_split_transaction_credits;
 pub use node::ExtentNode;
+pub(crate) use parse::ExtentTreeItem;
 pub use parse::{ExtentBlockMapping, ExtentRun};
 pub use root::ExtentTree;

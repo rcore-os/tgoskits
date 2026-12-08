@@ -35,6 +35,11 @@ pub(super) const SMALL_JOURNAL_BLOCKS: u32 = 30;
 /// extent write that allocates.
 const LATER_JOURNAL_BLOCKS: u32 = 256;
 
+/// Makes the next device write that covers `sector` fail.
+pub(super) fn fail_sector(sector: u64) {
+    FAILED_SECTOR.with(|failed| failed.set(Some(sector)));
+}
+
 /// Fails the next device write that covers `sector`, once.
 pub(super) fn observe_write(sector: SectorId, count: u32) -> Ext4Result<()> {
     FAILED_SECTOR.with(|failed| {

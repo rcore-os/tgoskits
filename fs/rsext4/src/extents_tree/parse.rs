@@ -1,5 +1,16 @@
+use core::ops::ControlFlow;
+
 use super::*;
 use crate::blockdev::MetadataBlockRead;
+
+/// What [`ExtentTree::walk`] visits.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ExtentTreeItem {
+    /// A tree block outside the inode: an index node or a leaf.
+    Node(AbsoluteBN),
+    /// One extent of a leaf, written or unwritten.
+    Extent(Ext4Extent),
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ExtentRun {
@@ -219,30 +230,63 @@ impl<'a> ExtentTree<'a> {
         &mut self,
         dev: &mut R,
     ) -> Ext4Result<Vec<Ext4Extent>> {
-        let root = self.load_root_from_inode()?;
-        self.validate_node(&root, None, None, dev.total_blocks(), true)?;
+        let mut extents = Vec::new();
+        // The visitor never breaks, so the walk always reaches its end.
+        let _ = self.walk(dev, |item| {
+            if let ExtentTreeItem::Extent(extent) = item {
+                extents.push(extent);
+            }
+            Ok(ControlFlow::Continue(()))
+        })?;
+        Ok(extents)
+    }
 
-        fn collect<R: MetadataBlockRead>(
+    /// Visits the tree depth first, in logical order: each block outside the
+    /// inode as soon as it is read and checked, then what it holds.
+    ///
+    /// The walk holds one node per level, never the whole tree, so what it
+    /// costs in memory does not depend on how many extents or blocks the
+    /// inode has. `visit` ends it early by returning `ControlFlow::Break`,
+    /// which the walk returns.
+    pub(crate) fn walk<R: MetadataBlockRead>(
+        &self,
+        dev: &mut R,
+        mut visit: impl FnMut(ExtentTreeItem) -> Ext4Result<ControlFlow<()>>,
+    ) -> Ext4Result<ControlFlow<()>> {
+        fn descend<R: MetadataBlockRead>(
             tree: &ExtentTree<'_>,
             dev: &mut R,
             node: &ExtentNode,
-            output: &mut Vec<Ext4Extent>,
-        ) -> Ext4Result<()> {
+            visit: &mut impl FnMut(ExtentTreeItem) -> Ext4Result<ControlFlow<()>>,
+        ) -> Ext4Result<ControlFlow<()>> {
             match node {
-                ExtentNode::Leaf { entries, .. } => output.extend_from_slice(entries),
+                ExtentNode::Leaf { entries, .. } => {
+                    for extent in entries {
+                        if visit(ExtentTreeItem::Extent(*extent))?.is_break() {
+                            return Ok(ControlFlow::Break(()));
+                        }
+                    }
+                }
                 ExtentNode::Index { header, entries } => {
                     for index in entries {
                         let child = tree.read_child_node(dev, index, header.eh_depth - 1)?;
-                        collect(tree, dev, &child, output)?;
+                        let block = AbsoluteBN::new(
+                            (u64::from(index.ei_leaf_hi) << 32) | u64::from(index.ei_leaf_lo),
+                        );
+                        if visit(ExtentTreeItem::Node(block))?.is_break()
+                            || descend(tree, dev, &child, visit)?.is_break()
+                        {
+                            return Ok(ControlFlow::Break(()));
+                        }
                     }
                 }
             }
-            Ok(())
+            Ok(ControlFlow::Continue(()))
         }
 
-        let mut extents = Vec::new();
-        collect(self, dev, &root, &mut extents)?;
-        Ok(extents)
+        let root = self.load_root_from_inode()?;
+        self.validate_node(&root, None, None, dev.total_blocks(), true)?;
+        descend(self, dev, &root, &mut visit)
     }
 
     /// Recursively searches one node for the extent covering `lblock`.
