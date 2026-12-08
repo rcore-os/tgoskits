@@ -1,0 +1,725 @@
+use alloc::{borrow::Cow, string::String, sync::Arc, vec::Vec};
+use core::{convert::Infallible, ops::ControlFlow};
+
+use axfs_ng_vfs::{
+    Location, NodeType, VfsError, VfsResult,
+    path::{Component, Path},
+};
+
+use super::{FsContext, SYMLINKS_MAX, context::SearchObserver};
+
+bitflags::bitflags! {
+    /// Restrictions applied to every component of one path walk.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct ResolveFlags: u8 {
+        /// Reject mount crossings with `EXDEV`.
+        const NO_XDEV = 1 << 0;
+        /// Reject following magic links with `ELOOP`.
+        const NO_MAGICLINKS = 1 << 1;
+        /// Reject following any symbolic link with `ELOOP`.
+        const NO_SYMLINKS = 1 << 2;
+        /// Reject absolute paths, escapes above the starting directory, and magic jumps.
+        const BENEATH = 1 << 3;
+        /// Treat the starting directory as the root and reject magic jumps.
+        const IN_ROOT = 1 << 4;
+    }
+}
+
+/// The result of following a symbolic link.
+#[derive(Debug)]
+pub enum LinkFollowAction {
+    /// Resolve path text relative to the directory containing the link.
+    Path(String),
+    /// Continue at a referenced location without looking up its name or following a covering mount.
+    Jump(Location),
+}
+
+/// A per-walk hook, called without a VFS directory or mount lock held.
+///
+/// Callers must not hold higher-level locks that the resolver may itself acquire.
+pub trait LinkResolver {
+    /// Classify a magic link without resolving its target. Classification must
+    /// remain true even when the target is gone or has no VFS location.
+    fn is_magic_link(&self, _link: &Location) -> bool {
+        false
+    }
+
+    /// Follow a link. Return `Path` only for ordinary links. Errors are final;
+    /// there is no fallback to display text for a magic link.
+    fn resolve_link(&mut self, link: &Location) -> VfsResult<LinkFollowAction>;
+}
+
+/// Follow ordinary links by reading their paths from the VFS.
+#[derive(Debug, Default)]
+pub struct DefaultLinkResolver;
+
+impl LinkResolver for DefaultLinkResolver {
+    fn resolve_link(&mut self, link: &Location) -> VfsResult<LinkFollowAction> {
+        link.read_link().map(LinkFollowAction::Path)
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum DirectoryRequirement {
+    #[default]
+    None,
+    Directory,
+    Search,
+}
+
+impl DirectoryRequirement {
+    fn from_path(path: &Path) -> Self {
+        let text = path.as_str().trim_end_matches('/');
+        if text == "." || text.ends_with("/.") {
+            Self::Search
+        } else if path.has_trailing_slash() {
+            Self::Directory
+        } else {
+            Self::None
+        }
+    }
+
+    fn check(self, loc: &Location, observer: &mut SearchObserver<'_, '_>) -> VfsResult<()> {
+        match self {
+            Self::None => Ok(()),
+            Self::Directory => loc.check_is_dir(),
+            Self::Search => observer.search(loc),
+        }
+    }
+}
+
+pub(crate) trait WalkEnd {
+    type Target;
+
+    fn lookup(
+        &mut self,
+        directory: &Location,
+        name: &str,
+        require_dir: bool,
+    ) -> VfsResult<(Location, bool)>;
+
+    fn non_vfs_target(&mut self, _link: &Location) -> VfsResult<Option<Self::Target>> {
+        Ok(None)
+    }
+}
+
+pub(super) struct Lookup;
+
+impl WalkEnd for Lookup {
+    type Target = Infallible;
+
+    fn lookup(&mut self, directory: &Location, name: &str, _: bool) -> VfsResult<(Location, bool)> {
+        directory.lookup_no_follow(name).map(|loc| (loc, false))
+    }
+}
+
+type WalkResult<T> = VfsResult<ControlFlow<T, (Location, bool)>>;
+
+pub(super) fn lookup_result(result: WalkResult<Infallible>) -> VfsResult<Location> {
+    match result? {
+        ControlFlow::Continue((loc, _)) => Ok(loc),
+        ControlFlow::Break(never) => match never {},
+    }
+}
+
+pub(super) struct PathWalk<'a, 'trace> {
+    context: &'a FsContext,
+    flags: ResolveFlags,
+    resolver: &'a mut dyn LinkResolver,
+    pub(super) observer: SearchObserver<'a, 'trace>,
+    pub(super) followed: usize,
+}
+
+impl<'a, 'trace> PathWalk<'a, 'trace> {
+    pub(super) fn new(
+        context: &'a FsContext,
+        flags: ResolveFlags,
+        resolver: &'a mut dyn LinkResolver,
+        observer: SearchObserver<'a, 'trace>,
+    ) -> VfsResult<Self> {
+        if flags.contains(ResolveFlags::BENEATH | ResolveFlags::IN_ROOT) {
+            return Err(VfsError::InvalidInput);
+        }
+        Ok(Self {
+            context,
+            flags,
+            resolver,
+            observer,
+            followed: 0,
+        })
+    }
+
+    pub(super) fn scoped(&self) -> bool {
+        self.flags
+            .intersects(ResolveFlags::BENEATH | ResolveFlags::IN_ROOT)
+    }
+
+    fn root(&self) -> &Location {
+        if self.scoped() {
+            self.context.current_dir()
+        } else {
+            self.context.root_dir()
+        }
+    }
+
+    fn contained(&self, target: &Location) -> bool {
+        // A stacked mount's root can cover the boundary itself. Check every
+        // ancestor for this case, since Location::parent skips covered nodes.
+        let mut current = Some(target.clone());
+        while let Some(loc) = current {
+            if FsContext::at_lookup_root(&loc, self.root()) {
+                return true;
+            }
+            current = loc.parent();
+        }
+        false
+    }
+
+    fn check_mount(&self, from: &Location, to: &Location) -> VfsResult<()> {
+        if self.flags.contains(ResolveFlags::NO_XDEV)
+            && !Arc::ptr_eq(from.mountpoint(), to.mountpoint())
+        {
+            return Err(VfsError::CrossesDevices);
+        }
+        Ok(())
+    }
+
+    fn check_containment(&self, loc: &Location) -> VfsResult<()> {
+        if self.scoped() && !self.contained(loc) {
+            return Err(VfsError::CrossesDevices);
+        }
+        Ok(())
+    }
+
+    pub(super) fn resolve<T>(
+        &mut self,
+        path: &Path,
+        follow_final: bool,
+        end: &mut impl WalkEnd<Target = T>,
+    ) -> WalkResult<T> {
+        self.resolve_core(
+            self.context.current_dir().clone(),
+            Segment::new(
+                Cow::Borrowed(path.as_str()),
+                WalkTail::initial(follow_final),
+            ),
+            end,
+        )
+    }
+
+    pub(super) fn resolve_link_from_cwd(&mut self, link: Location) -> VfsResult<Location> {
+        if link.node_type() != NodeType::Symlink {
+            return Ok(link);
+        }
+        let parent = self.context.current_dir().clone();
+        let tail = WalkTail::initial(true).nested();
+        let mut end = Lookup;
+        match self.follow_link(&parent, &link, tail, &mut end)? {
+            Followed::Path(text) => lookup_result(self.resolve_core(
+                parent,
+                Segment::new(Cow::Owned(text), tail),
+                &mut end,
+            )),
+            Followed::Jump(target) => Ok(target),
+            Followed::Opaque(never) => match never {},
+        }
+    }
+
+    fn resolve_core<T>(
+        &mut self,
+        mut location: Location,
+        mut segment: Segment<'_>,
+        end: &mut impl WalkEnd<Target = T>,
+    ) -> WalkResult<T> {
+        // Keep only pending suffixes. A chain of terminal links replaces the
+        // current segment and never grows the kernel stack.
+        let mut suffixes = Vec::new();
+        'walk: loop {
+            let mut created = false;
+            let mut jumped = false;
+            while segment.offset < segment.text.len() {
+                let mut components = Path::new(&segment.text[segment.offset..]).components();
+                let Some(component) = components.next() else {
+                    break;
+                };
+                let first = segment.offset == 0;
+                segment.offset = segment.text.len() - components.as_path().as_str().len();
+                match component {
+                    Component::CurDir => {}
+                    Component::RootDir if !first => {
+                        // Only the beginning of each path (not of a resumed
+                        // suffix or a repeated slash) can specify a root.
+                        continue;
+                    }
+                    Component::RootDir => {
+                        if self.flags.contains(ResolveFlags::BENEATH) {
+                            return Err(VfsError::CrossesDevices);
+                        }
+                        let root = self.root();
+                        if !segment.tail.initial {
+                            self.check_mount(&location, root)?;
+                        }
+                        location = root.clone();
+                    }
+                    Component::ParentDir => {
+                        self.observer.search(&location)?;
+                        if FsContext::at_lookup_root(&location, self.root()) {
+                            if self.flags.contains(ResolveFlags::BENEATH) {
+                                return Err(VfsError::CrossesDevices);
+                            }
+                        } else {
+                            let parent = location.parent().unwrap_or_else(|| self.root().clone());
+                            self.check_mount(&location, &parent)?;
+                            self.check_containment(&parent)?;
+                            location = parent;
+                        }
+                    }
+                    Component::Normal(name) => {
+                        self.observer.search(&location)?;
+                        let final_component = components.next().is_none();
+                        let (next, new) = if final_component && segment.tail.terminal {
+                            end.lookup(
+                                &location,
+                                name,
+                                segment.tail.required != DirectoryRequirement::None,
+                            )?
+                        } else {
+                            (location.lookup_no_follow(name)?, false)
+                        };
+                        self.check_mount(&location, &next)?;
+                        if next.node_type() == NodeType::Symlink
+                            && (!final_component
+                                || segment.tail.follow
+                                || segment.tail.required != DirectoryRequirement::None)
+                        {
+                            let tail = if final_component {
+                                segment.tail.nested()
+                            } else {
+                                WalkTail::intermediate()
+                            };
+                            match self.follow_link(&location, &next, tail, end)? {
+                                Followed::Path(text) => {
+                                    if !final_component {
+                                        suffixes.push(segment);
+                                    }
+                                    segment = Segment::new(Cow::Owned(text), tail);
+                                    continue 'walk;
+                                }
+                                Followed::Jump(target) => {
+                                    self.observer.jumped = true;
+                                    location = target;
+                                    if final_component {
+                                        jumped = true;
+                                        break;
+                                    }
+                                }
+                                Followed::Opaque(target) => return Ok(ControlFlow::Break(target)),
+                            }
+                        } else {
+                            location = next;
+                            created = new;
+                            if final_component {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if jumped && segment.tail.required != DirectoryRequirement::None {
+                self.observer.search(&location)?;
+            } else {
+                segment.tail.required.check(&location, &mut self.observer)?;
+            }
+            self.check_containment(&location)?;
+            match suffixes.pop() {
+                Some(suffix) => segment = suffix,
+                None => return Ok(ControlFlow::Continue((location, created))),
+            }
+        }
+    }
+
+    fn follow_link<T>(
+        &mut self,
+        parent: &Location,
+        link: &Location,
+        tail: WalkTail,
+        end: &mut impl WalkEnd<Target = T>,
+    ) -> VfsResult<Followed<T>> {
+        if self.followed >= SYMLINKS_MAX
+            || self.flags.contains(ResolveFlags::NO_SYMLINKS)
+            || (self.flags.contains(ResolveFlags::NO_MAGICLINKS)
+                && self.resolver.is_magic_link(link))
+        {
+            return Err(VfsError::FilesystemLoop);
+        }
+        self.followed += 1;
+        if tail.terminal
+            && tail.required == DirectoryRequirement::None
+            && let Some(target) = end.non_vfs_target(link)?
+        {
+            self.check_magic_jump(None)?;
+            return Ok(Followed::Opaque(target));
+        }
+        match self.resolver.resolve_link(link)? {
+            LinkFollowAction::Path(text) if text.is_empty() => Err(VfsError::NotFound),
+            LinkFollowAction::Path(text) => Ok(Followed::Path(text)),
+            LinkFollowAction::Jump(target) => {
+                self.check_magic_jump(Some((parent, &target)))?;
+                Ok(Followed::Jump(target))
+            }
+        }
+    }
+
+    fn check_magic_jump(&self, mounts: Option<(&Location, &Location)>) -> VfsResult<()> {
+        if self.flags.contains(ResolveFlags::NO_MAGICLINKS) {
+            return Err(VfsError::FilesystemLoop);
+        }
+        if let Some((from, to)) = mounts {
+            self.check_mount(from, to)?;
+        } else if self.flags.contains(ResolveFlags::NO_XDEV) {
+            // An opaque target has no mount identity to compare.
+            return Err(VfsError::CrossesDevices);
+        }
+        // Linux nd_jump_link rejects all scoped jumps, even to an in-scope location.
+        if self.scoped() {
+            return Err(VfsError::CrossesDevices);
+        }
+        Ok(())
+    }
+}
+
+enum Followed<T> {
+    Path(String),
+    Jump(Location),
+    Opaque(T),
+}
+
+struct Segment<'a> {
+    text: Cow<'a, str>,
+    offset: usize,
+    tail: WalkTail,
+}
+
+impl<'a> Segment<'a> {
+    fn new(text: Cow<'a, str>, mut tail: WalkTail) -> Self {
+        tail.required = tail
+            .required
+            .max(DirectoryRequirement::from_path(Path::new(&text)));
+        Self {
+            text,
+            offset: 0,
+            tail,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct WalkTail {
+    terminal: bool,
+    follow: bool,
+    initial: bool,
+    required: DirectoryRequirement,
+}
+
+impl WalkTail {
+    fn initial(follow: bool) -> Self {
+        Self {
+            terminal: true,
+            follow,
+            initial: true,
+            required: DirectoryRequirement::None,
+        }
+    }
+
+    fn nested(self) -> Self {
+        Self {
+            follow: true,
+            initial: false,
+            ..self
+        }
+    }
+
+    fn intermediate() -> Self {
+        Self {
+            terminal: false,
+            follow: true,
+            initial: false,
+            required: DirectoryRequirement::None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::format;
+
+    use axfs_ng_vfs::{CreateAttr, CreateSpec, Mountpoint, NodePermission};
+
+    use super::*;
+
+    fn context() -> FsContext {
+        let fs = crate::test_memory::ramfs();
+        FsContext::new(Mountpoint::new_root(&fs).root_location()).unwrap()
+    }
+
+    fn create(at: &Location, name: &str, kind: CreateSpec<'_>) -> Location {
+        at.create(
+            name,
+            kind,
+            CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0),
+        )
+        .unwrap()
+    }
+
+    fn link(at: &Location, name: &str, text: &str) -> Location {
+        create(at, name, CreateSpec::Symlink { target: text })
+    }
+
+    // The text deliberately names nothing: a jump must preserve the target
+    // identity rather than perform a second path lookup.
+    struct Magic<'a>(&'a [(&'a str, Option<Location>)]);
+
+    impl LinkResolver for Magic<'_> {
+        fn is_magic_link(&self, link: &Location) -> bool {
+            self.0.iter().any(|(name, _)| link.name() == *name)
+        }
+
+        fn resolve_link(&mut self, link: &Location) -> VfsResult<LinkFollowAction> {
+            match self.0.iter().find(|(name, _)| link.name() == *name) {
+                Some((_, target)) => target
+                    .clone()
+                    .map(LinkFollowAction::Jump)
+                    .ok_or(VfsError::NotFound),
+                None => DefaultLinkResolver.resolve_link(link),
+            }
+        }
+    }
+
+    #[test]
+    fn jumps_keep_location_identity_and_search_only_when_needed() {
+        let fs = context();
+        let root = fs.root_dir();
+        let target = create(root, "target", CreateSpec::Directory);
+        let file = create(&target, "file", CreateSpec::Regular);
+        link(root, "dir-link", "absent");
+        link(root, "file-link", "absent");
+        let mut magic = Magic(&[
+            ("dir-link", Some(target.clone())),
+            ("file-link", Some(file.clone())),
+        ]);
+        let flags = ResolveFlags::empty();
+
+        assert!(
+            fs.resolve_with_options("dir-link/file", flags, &mut magic)
+                .unwrap()
+                .ptr_eq(&file)
+        );
+        assert!(
+            fs.resolve_with_options("file-link", flags, &mut magic)
+                .unwrap()
+                .ptr_eq(&file)
+        );
+        assert!(
+            fs.resolve_with_options("dir-link/", flags, &mut magic)
+                .unwrap()
+                .ptr_eq(&target)
+        );
+        assert_eq!(
+            fs.resolve_with_options("file-link/", flags, &mut magic)
+                .unwrap_err(),
+            VfsError::NotADirectory
+        );
+        let deny_target = |location: &Location| {
+            if location.ptr_eq(&target) {
+                Err(VfsError::PermissionDenied)
+            } else {
+                Ok(())
+            }
+        };
+        assert!(
+            fs.resolve_with_options_checked("dir-link", flags, &mut magic, deny_target)
+                .is_ok()
+        );
+        for path in ["dir-link/file", "dir-link/"] {
+            assert_eq!(
+                fs.resolve_with_options_checked(path, flags, &mut magic, deny_target)
+                    .unwrap_err(),
+                VfsError::PermissionDenied
+            );
+        }
+        let (parent, name) = fs
+            .resolve_parent_with_options(Path::new("dir-link/new"), flags, &mut magic, |_| Ok(()))
+            .unwrap();
+        assert!(parent.ptr_eq(&target));
+        assert_eq!(name, "new");
+    }
+
+    #[test]
+    fn text_and_jump_share_one_budget_across_the_path() {
+        let fs = context();
+        let root = fs.root_dir();
+        let target = create(root, "target", CreateSpec::Directory);
+        let file = create(&target, "file", CreateSpec::Regular);
+        link(root, "jump", "absent");
+        for index in 0..SYMLINKS_MAX - 1 {
+            let text = if index == 0 {
+                "/jump".into()
+            } else {
+                format!("step{}", index - 1)
+            };
+            link(root, &format!("step{index}"), &text);
+        }
+        let mut magic = Magic(&[("jump", Some(target))]);
+        let path = format!("step{}/file", SYMLINKS_MAX - 2);
+        assert!(
+            fs.resolve_with_options(path.as_str(), ResolveFlags::empty(), &mut magic)
+                .unwrap()
+                .ptr_eq(&file)
+        );
+        link(root, "one-more", &path);
+        assert_eq!(
+            fs.resolve_with_options("one-more", ResolveFlags::empty(), &mut magic)
+                .unwrap_err(),
+            VfsError::FilesystemLoop
+        );
+    }
+
+    #[test]
+    fn resolution_restrictions_cover_both_text_and_jump() {
+        let fs = context();
+        let root = fs.root_dir();
+        let start = create(root, "start", CreateSpec::Directory);
+        let outside = create(root, "file", CreateSpec::Regular);
+        let inside = create(&start, "file", CreateSpec::Regular);
+        let mount_at = create(&start, "mount", CreateSpec::Directory);
+        let mounted = mount_at
+            .mount_with_source(&crate::test_memory::ramfs(), "test")
+            .unwrap()
+            .root_location();
+        link(&start, "plain", "/file");
+        link(&start, "contained", "file");
+        link(&start, "gone", "absent");
+        link(&start, "jump-in", "absent");
+        link(&start, "jump-out", "absent");
+        link(&start, "jump-mount", "absent");
+        let fs = fs.with_dirfd(start).unwrap();
+        let mut magic = Magic(&[
+            ("gone", None),
+            ("jump-in", Some(inside.clone())),
+            ("jump-out", Some(outside.clone())),
+            ("jump-mount", Some(mounted)),
+        ]);
+
+        assert!(
+            fs.resolve_with_options("plain", ResolveFlags::NO_MAGICLINKS, &mut magic)
+                .unwrap()
+                .ptr_eq(&outside)
+        );
+        assert_eq!(
+            fs.resolve_with_options("gone", ResolveFlags::empty(), &mut magic)
+                .unwrap_err(),
+            VfsError::NotFound
+        );
+        for (path, flags, errno) in [
+            (
+                "gone",
+                ResolveFlags::NO_MAGICLINKS,
+                VfsError::FilesystemLoop,
+            ),
+            ("plain", ResolveFlags::NO_SYMLINKS, VfsError::FilesystemLoop),
+            (
+                "jump-in",
+                ResolveFlags::NO_SYMLINKS,
+                VfsError::FilesystemLoop,
+            ),
+            (
+                "jump-mount",
+                ResolveFlags::NO_XDEV,
+                VfsError::CrossesDevices,
+            ),
+            ("mount", ResolveFlags::NO_XDEV, VfsError::CrossesDevices),
+            ("plain", ResolveFlags::BENEATH, VfsError::CrossesDevices),
+            ("../file", ResolveFlags::BENEATH, VfsError::CrossesDevices),
+            ("jump-in", ResolveFlags::BENEATH, VfsError::CrossesDevices),
+            ("jump-in", ResolveFlags::IN_ROOT, VfsError::CrossesDevices),
+            ("jump-out", ResolveFlags::IN_ROOT, VfsError::CrossesDevices),
+        ] {
+            assert_eq!(
+                fs.resolve_with_options(path, flags, &mut magic)
+                    .unwrap_err(),
+                errno,
+                "{path} {flags:?}"
+            );
+        }
+        for (path, flags) in [
+            ("jump-in", ResolveFlags::NO_XDEV),
+            ("contained", ResolveFlags::BENEATH),
+            ("plain", ResolveFlags::IN_ROOT),
+            ("/../file", ResolveFlags::IN_ROOT),
+        ] {
+            assert!(
+                fs.resolve_with_options(path, flags, &mut magic)
+                    .unwrap()
+                    .ptr_eq(&inside),
+                "{path} {flags:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "vfs")]
+    #[test]
+    fn open_nofollow_and_opaque_target_obey_the_same_walk() {
+        use axfs_ng_vfs::AllowAllPolicy;
+
+        use crate::file::{OpenOptions, OpenResult};
+
+        let fs = context();
+        let root = fs.root_dir();
+        let dir = create(root, "target", CreateSpec::Directory);
+        let file = create(&dir, "file", CreateSpec::Regular);
+        let link = link(root, "jump", "absent");
+        let mut magic = Magic(&[("jump", Some(dir.clone()))]);
+        let mut options = OpenOptions::new();
+        options.read(true).direct(true).no_follow(true);
+        let flags = ResolveFlags::empty();
+        let open = |options: &OpenOptions, path, flags, resolver: &mut Magic<'_>| {
+            options.open_with_options(&fs, path, &AllowAllPolicy, flags, resolver, |_| {
+                Ok(None::<()>)
+            })
+        };
+
+        assert!(matches!(
+            open(&options, "jump", flags, &mut magic),
+            Err(VfsError::FilesystemLoop)
+        ));
+        assert!(
+            matches!(open(&options, "jump/", flags, &mut magic), Ok(ControlFlow::Continue(OpenResult::Dir(target))) if target.ptr_eq(&dir))
+        );
+        assert!(
+            matches!(open(&options, "jump/file", flags, &mut magic), Ok(ControlFlow::Continue(OpenResult::File(target))) if target.location().ptr_eq(&file))
+        );
+        options.path(true);
+        assert!(
+            matches!(open(&options, "jump", ResolveFlags::NO_SYMLINKS, &mut magic), Ok(ControlFlow::Continue(OpenResult::File(target))) if target.location().ptr_eq(&link))
+        );
+
+        options.no_follow(false);
+        assert!(matches!(
+            options.open_with_options(&fs, "jump", &AllowAllPolicy, flags, &mut magic, |_| Ok(
+                Some(17)
+            )),
+            Ok(ControlFlow::Break(17))
+        ));
+        assert!(matches!(
+            options.open_with_options(
+                &fs,
+                "jump",
+                &AllowAllPolicy,
+                ResolveFlags::NO_MAGICLINKS,
+                &mut magic,
+                |_| panic!("the resolver must not acquire the blocked target")
+            ),
+            Err::<ControlFlow<(), _>, _>(VfsError::FilesystemLoop)
+        ));
+    }
+}

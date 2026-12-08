@@ -7,6 +7,10 @@ use axpoll::{ExclusiveRegistrationSink, IoEvents, Pollable, SharedRegistrationSi
 use super::{FileLike, epoll::Epoll};
 
 impl FileLike for Epoll {
+    fn open_flags(&self) -> u32 {
+        linux_raw_sys::general::O_RDWR
+    }
+
     fn validate_write_access(&self) -> crate::StarryResult {
         Err(crate::StarryError::InvalidInput)
     }

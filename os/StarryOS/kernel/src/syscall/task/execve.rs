@@ -9,11 +9,10 @@ use core::{
     mem::size_of,
 };
 
-use ax_fs_ng::vfs::current_fs_context;
 use ax_runtime::hal::cpu::user::UserContext;
 use axfs_ng_vfs::Location;
 use kernel_elf_parser::AuxType;
-use linux_raw_sys::general::{AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW};
+use linux_raw_sys::general::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW};
 use starry_vm::VmError;
 
 use crate::{
@@ -108,7 +107,7 @@ pub fn sys_execve(
                 .clone(),
         }
     } else {
-        current_fs_context().lock().resolve(&path)?
+        crate::file::fs_snapshot(AT_FDCWD)?.resolve(&path)?
     };
     do_execve(current, uctx, loc, path, argv, envp)
 }

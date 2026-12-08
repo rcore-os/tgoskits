@@ -7,13 +7,16 @@ mod dyn_debug;
 mod mount_types;
 mod mqueue;
 pub(crate) mod proc;
+mod proc_magic;
+pub(crate) use proc_magic::{ProcOpenTarget, starry_link_resolver, with_open_targets};
 pub(crate) mod proc_mountinfo;
+mod static_dir;
 mod sysfs;
 pub(crate) mod usbfs;
 
 use alloc::sync::Arc;
 
-use ax_fs_ng::vfs::{FsContext, current_fs_context};
+use ax_fs_ng::vfs::FsContext;
 pub use axfs_ng_vfs::tree::{
     DirMaker, DirSchema, DirectRwFsFileOps, NodeOpsMux, RwFile, SeqObject, SimpleDir, SimpleDirOps,
     SimpleFile, SimpleFileOperation, SimpleFileOps, SimpleFs, SimpleFsNode, SimpleSymlink,
@@ -48,8 +51,7 @@ fn mount_at(fs: &FsContext, path: &str, mount_fs: Filesystem) -> StarryResult<()
 pub fn mount_all() -> StarryResult<()> {
     info!("Initialize pseudofs...");
 
-    let fs_context = current_fs_context();
-    let fs = fs_context.lock();
+    let fs = crate::file::fs_snapshot(linux_raw_sys::general::AT_FDCWD)?;
     usbfs::init();
     let root_mount_device = fs.root_dir().mountpoint().device();
     let devtmpfs = dev::new_devfs(root_mount_device)?;
@@ -73,7 +75,6 @@ pub fn mount_all() -> StarryResult<()> {
     let debugfs = debug::new_debugfs();
     mount_at(&fs, "/sys/kernel/debug", debugfs.clone())?;
 
-    drop(fs);
     mount_types::register(devtmpfs, sysfs, mqueue, debugfs)?;
 
     #[cfg(feature = "dev-log")]

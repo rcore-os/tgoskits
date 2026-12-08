@@ -1,4 +1,4 @@
-use alloc::{borrow::Cow, sync::Arc};
+use alloc::sync::Arc;
 use core::{convert::Infallible, ops::ControlFlow};
 
 use axfs_ng_vfs::{
@@ -10,7 +10,7 @@ use super::{
     WriteAccess,
     handle::{File, FileBackend},
 };
-use crate::fs_core::FsContext;
+use crate::fs_core::{DefaultLinkResolver, FsContext, LinkResolver, ResolveFlags, walk::WalkEnd};
 
 bitflags::bitflags! {
     /// Flags describing the access mode of an opened file.
@@ -329,9 +329,15 @@ impl OpenOptions {
         path: impl AsRef<Path>,
         credentials: &dyn AccessPolicy,
     ) -> VfsResult<OpenResult> {
-        match self
-            .open_with_link_resolver(context, path, credentials, |_| Ok(None::<Infallible>))?
-        {
+        let mut resolver = context.link_resolver();
+        match self.open_with_options(
+            context,
+            path,
+            credentials,
+            ResolveFlags::empty(),
+            resolver.as_mut(),
+            |_| Ok(None::<Infallible>),
+        )? {
             ControlFlow::Continue(opened) => Ok(opened),
             ControlFlow::Break(unreachable) => match unreachable {},
         }
@@ -346,73 +352,80 @@ impl OpenOptions {
         credentials: &dyn AccessPolicy,
         mut resolve: impl FnMut(&Location) -> VfsResult<Option<T>>,
     ) -> VfsResult<ControlFlow<T, OpenResult>> {
+        self.open_with_options(
+            context,
+            path,
+            credentials,
+            ResolveFlags::empty(),
+            &mut DefaultLinkResolver,
+            &mut resolve,
+        )
+    }
+
+    /// Opens a path with the shared path walker and a per-walk link resolver.
+    ///
+    /// `non_vfs_target` may supply an opaque target only when following the
+    /// terminal link and no directory is required. Return `None` to use
+    /// `resolver` instead. Classify such links in `resolver.is_magic_link`
+    /// so restrictions can reject them before asking for their target.
+    /// The caller opens an opaque target returned as `Break`.
+    pub fn open_with_options<T>(
+        &self,
+        context: &FsContext,
+        path: impl AsRef<Path>,
+        credentials: &dyn AccessPolicy,
+        flags: ResolveFlags,
+        resolver: &mut dyn LinkResolver,
+        non_vfs_target: impl FnMut(&Location) -> VfsResult<Option<T>>,
+    ) -> VfsResult<ControlFlow<T, OpenResult>> {
+        self.open_with_options_and_status(
+            context,
+            path,
+            credentials,
+            flags,
+            resolver,
+            non_vfs_target,
+        )
+        .map(|result| result.map_continue(|(opened, _)| opened))
+    }
+
+    /// Opens a path and reports whether this operation created the final
+    /// regular file. Opaque targets never create a VFS entry.
+    pub fn open_with_options_and_status<T>(
+        &self,
+        context: &FsContext,
+        path: impl AsRef<Path>,
+        credentials: &dyn AccessPolicy,
+        flags: ResolveFlags,
+        resolver: &mut dyn LinkResolver,
+        non_vfs_target: impl FnMut(&Location) -> VfsResult<Option<T>>,
+    ) -> VfsResult<ControlFlow<T, (OpenResult, bool)>> {
         if !self.is_valid() {
             return Err(VfsError::InvalidInput);
         }
-
-        let mut context = Cow::Borrowed(context);
-        let mut path = Cow::Borrowed(path.as_ref());
-        let mut followed = 0;
-        let mut must_be_dir = false;
-        loop {
-            must_be_dir |= path.has_trailing_slash() || FsContext::ends_in_dot(&path);
-            let boundary = context.permission_boundary();
-            let (parent, name, searched) =
-                context.resolve_open_parent(&path, &mut followed, |directory| {
-                    context.check_search_path(directory, boundary, credentials)
-                })?;
-            context.check_search_trace(&searched, boundary, credentials)?;
-
-            let Some(name) = name else {
-                if self.create_new {
+        let end = OpenEnd {
+            options: self,
+            credentials,
+            non_vfs_target,
+        };
+        match context.walk_open(
+            path.as_ref(),
+            flags,
+            resolver,
+            end,
+            (credentials, !self.no_follow),
+        )? {
+            ControlFlow::Break(target) => Ok(ControlFlow::Break(target)),
+            ControlFlow::Continue((location, newly_created)) => {
+                if self.create_new && !newly_created {
                     return Err(VfsError::AlreadyExists);
                 }
-                return self
-                    ._open(parent, credentials, false)
-                    .map(ControlFlow::Continue);
-            };
-
-            let existing = match parent.lookup_no_follow(name) {
-                Ok(_) => true,
-                Err(VfsError::NotFound) => false,
-                Err(error) => return Err(error),
-            };
-            // A path that requires a directory cannot create a regular inode.
-            let create = self.create && (!must_be_dir || existing);
-            let create_new = self.create_new && (!must_be_dir || existing);
-            if (create || create_new) && !existing {
-                context.check_mutation_parent_with_search(&parent, &searched, credentials)?;
-            }
-            let (location, newly_created) = parent.open_file_with_status(
-                name,
-                &axfs_ng_vfs::OpenOptions {
-                    create,
-                    create_new,
-                    create_kind: self.create_kind,
-                    permission: NodePermission::from_bits_truncate(self.mode as _),
-                    user: self.user,
-                },
-            )?;
-            if location.node_type() == NodeType::Symlink {
-                if !self.no_follow || must_be_dir {
-                    if !must_be_dir && let Some(target) = resolve(&location)? {
-                        FsContext::charge_symlink(&mut followed)?;
-                        return Ok(ControlFlow::Break(target));
-                    }
-                    path = Cow::Owned(FsContext::read_symlink_target(&location, &mut followed)?);
-                    context = Cow::Owned(context.with_current_dir(parent)?);
-                    continue;
-                }
-                if !self.path {
+                if self.no_follow && !self.path && location.node_type() == NodeType::Symlink {
                     return Err(VfsError::FilesystemLoop);
                 }
+                self._open(location, credentials, newly_created)
+                    .map(|opened| ControlFlow::Continue((opened, newly_created)))
             }
-            if must_be_dir {
-                location.check_is_dir()?;
-            }
-            return self
-                ._open(location, credentials, newly_created)
-                .map(ControlFlow::Continue);
         }
     }
 
@@ -473,6 +486,60 @@ impl OpenOptions {
         // restriction "(_,true) && truncate && !create_new → false" was too
         // strict. Fixes bug-open-append-trunc-einval.
         true
+    }
+}
+
+struct OpenEnd<'a, F> {
+    options: &'a OpenOptions,
+    credentials: &'a dyn AccessPolicy,
+    non_vfs_target: F,
+}
+
+impl<T, F: FnMut(&Location) -> VfsResult<Option<T>>> WalkEnd for OpenEnd<'_, F> {
+    type Target = T;
+
+    fn lookup(
+        &mut self,
+        directory: &Location,
+        name: &str,
+        require_dir: bool,
+    ) -> VfsResult<(Location, bool)> {
+        let options = self.options;
+        if !options.create && !options.create_new {
+            return directory.lookup_no_follow(name).map(|loc| (loc, false));
+        }
+        if require_dir {
+            // Even an existing entry can disappear before a second lookup.
+            // Never pass a regular-file creation intent for this spelling.
+            let location = directory.lookup_no_follow(name)?;
+            return if options.create_new {
+                Err(VfsError::AlreadyExists)
+            } else {
+                Ok((location, false))
+            };
+        }
+        let existing = match directory.lookup_no_follow(name) {
+            Ok(_) => true,
+            Err(VfsError::NotFound) => false,
+            Err(error) => return Err(error),
+        };
+        if !existing {
+            FsContext::check_permission(directory, self.credentials, NodePermission::OTHER_WRITE)?;
+        }
+        directory.open_file_with_status(
+            name,
+            &axfs_ng_vfs::OpenOptions {
+                create: options.create,
+                create_new: options.create_new,
+                create_kind: options.create_kind,
+                permission: NodePermission::from_bits_truncate(options.mode as _),
+                user: options.user,
+            },
+        )
+    }
+
+    fn non_vfs_target(&mut self, link: &Location) -> VfsResult<Option<T>> {
+        (self.non_vfs_target)(link)
     }
 }
 

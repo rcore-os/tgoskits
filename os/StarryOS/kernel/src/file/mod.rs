@@ -17,6 +17,7 @@ mod net;
 pub mod netlink;
 mod nsfd;
 mod packet;
+pub(crate) mod path_identity;
 mod pidfd;
 mod pipe;
 pub mod signalfd;
@@ -35,7 +36,7 @@ use core::{
     time::Duration,
 };
 
-use ax_fs_ng::vfs::{FileBackend, FileFlags, OpenOptions, current_fs_context};
+use ax_fs_ng::vfs::{FileBackend, FileFlags, OpenOptions};
 use ax_io::prelude::*;
 use ax_std::os::arceos::task::thread::ThreadState;
 use axfs_ng_vfs::{DeviceId, FilesystemId, Location};
@@ -49,10 +50,6 @@ use linux_raw_sys::general::{
 
 #[cfg(feature = "qperf-metrics")]
 pub(crate) use self::pipe::qperf_metrics_snapshot as pipe_qperf_metrics_snapshot;
-pub(crate) use self::{
-    fs::with_fs_snapshot,
-    mount_table::{MountTableFile, MountTableFormat, MountTableSource},
-};
 pub use self::{
     fs::{
         Directory, File, ResolveAtResult, metadata_to_kstat, resolve_at, resolve_at_checked,
@@ -64,6 +61,11 @@ pub use self::{
     packet::{PacketSocket, SockAddrLl},
     pidfd::PidFd,
     pipe::Pipe,
+};
+pub(crate) use self::{
+    fs::{current_fs_snapshot, fs_snapshot, with_fs_snapshot},
+    mount_table::{MountTableFile, MountTableFormat, MountTableSource},
+    pipe::AnonymousPipePath,
 };
 use crate::{
     StarryError, StarryResult,
@@ -374,15 +376,26 @@ pub struct FileDescriptor {
     pub cloexec: bool,
 }
 
+#[derive(Clone)]
 enum FileSlot {
     Reserved,
-    Installed(FileDescriptor),
+    Installed {
+        descriptor: FileDescriptor,
+        proc_identity: Option<Arc<()>>,
+    },
 }
 
 impl FileSlot {
+    fn installed(descriptor: FileDescriptor) -> Self {
+        Self::Installed {
+            descriptor,
+            proc_identity: None,
+        }
+    }
+
     fn into_descriptor(self) -> Option<FileDescriptor> {
         match self {
-            Self::Installed(descriptor) => Some(descriptor),
+            Self::Installed { descriptor, .. } => Some(descriptor),
             Self::Reserved => None,
         }
     }
@@ -418,7 +431,7 @@ impl FileTable {
 
     pub fn get(&self, fd: usize) -> Option<&FileDescriptor> {
         match self.entries.get(fd)? {
-            FileSlot::Installed(descriptor) => Some(descriptor),
+            FileSlot::Installed { descriptor, .. } => Some(descriptor),
             FileSlot::Reserved => None,
         }
     }
@@ -426,7 +439,7 @@ impl FileTable {
     pub fn add(&mut self, descriptor: FileDescriptor) -> Result<usize, FileDescriptor> {
         let result = self
             .entries
-            .add(FileSlot::Installed(descriptor))
+            .add(FileSlot::installed(descriptor))
             .map_err(|slot| {
                 slot.into_descriptor()
                     .expect("inserting an installed descriptor")
@@ -444,7 +457,7 @@ impl FileTable {
     ) -> Result<usize, FileDescriptor> {
         let result = self
             .entries
-            .add_at(fd, FileSlot::Installed(descriptor))
+            .add_at(fd, FileSlot::installed(descriptor))
             .map_err(|slot| {
                 slot.into_descriptor()
                     .expect("inserting an installed descriptor")
@@ -476,7 +489,7 @@ impl FileTable {
     }
 
     pub(crate) fn set_cloexec(&mut self, fd: usize, cloexec: bool) -> StarryResult {
-        let Some(FileSlot::Installed(descriptor)) = self.entries.get_mut(fd) else {
+        let Some(FileSlot::Installed { descriptor, .. }) = self.entries.get_mut(fd) else {
             return Err(StarryError::BadFileDescriptor);
         };
         if descriptor.cloexec != cloexec {
@@ -502,7 +515,7 @@ impl FileTable {
         let Some(slot @ FileSlot::Reserved) = self.entries.get_mut(fd) else {
             return Err(descriptor);
         };
-        *slot = FileSlot::Installed(descriptor);
+        *slot = FileSlot::installed(descriptor);
         self.changed();
         Ok(())
     }
@@ -523,8 +536,12 @@ impl Clone for FileTable {
         // A copied table inherits only installed files, not the slots owned by
         // syscalls that are still preparing in the original shared table.
         for fd in self.ids() {
-            let descriptor = self.get(fd).expect("installed file iterator").clone();
-            assert!(entries.add_at(fd, FileSlot::Installed(descriptor)).is_ok());
+            let slot = self
+                .entries
+                .get(fd)
+                .expect("installed file iterator")
+                .clone();
+            assert!(entries.add_at(fd, slot).is_ok());
         }
         Self {
             entries,
@@ -604,6 +621,36 @@ impl FileTableScope {
             generation,
             cache: UnsafeCell::new(FileLookupCache::new()),
         }
+    }
+
+    /// Samples the file and the lifetime of its current installation together.
+    /// The token owns no file and is discarded on close or replacement.
+    pub(crate) fn proc_descriptor(&self, fd: usize) -> Option<(Arc<dyn FileLike>, Arc<()>)> {
+        {
+            let table = self.table.read();
+            let FileSlot::Installed {
+                descriptor,
+                proc_identity,
+            } = table.entries.get(fd)?
+            else {
+                return None;
+            };
+            if let Some(identity) = proc_identity {
+                return Some((descriptor.inner.clone(), identity.clone()));
+            }
+        }
+        // Allocate before taking the raw table lock, then sample the slot again.
+        let new_identity = Arc::new(());
+        let mut table = self.table.write();
+        let FileSlot::Installed {
+            descriptor,
+            proc_identity,
+        } = table.entries.get_mut(fd)?
+        else {
+            return None;
+        };
+        let identity = proc_identity.get_or_insert_with(|| new_identity.clone());
+        Some((descriptor.inner.clone(), identity.clone()))
     }
 
     fn lookup(&self, fd: c_int) -> StarryResult<Arc<dyn FileLike>> {
@@ -1031,8 +1078,7 @@ pub fn close_all_fds() {
 
 pub fn add_stdio(fd_table: &mut FileTable) -> StarryResult<()> {
     assert_eq!(fd_table.count(), 0);
-    let fs_context = current_fs_context();
-    let cx = fs_context.lock();
+    let cx = fs_snapshot(linux_raw_sys::general::AT_FDCWD)?;
     let open = |options: &mut OpenOptions, flags| {
         StarryResult::Ok(Arc::new(File::open_device(
             options.open(&cx, "/dev/console")?.into_file()?,

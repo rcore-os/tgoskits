@@ -413,6 +413,10 @@ async fn run_timer(weak: alloc::sync::Weak<Timerfd>) {
 }
 
 impl FileLike for Timerfd {
+    fn open_flags(&self) -> u32 {
+        linux_raw_sys::general::O_RDWR
+    }
+
     fn validate_write_access(&self) -> StarryResult {
         Err(StarryError::InvalidInput)
     }

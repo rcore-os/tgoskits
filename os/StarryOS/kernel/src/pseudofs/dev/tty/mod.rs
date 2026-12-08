@@ -524,7 +524,7 @@ impl DeviceDriver for CurrentTty {
         let location = match target {
             TerminalDevice::Location(location) => location,
             TerminalDevice::Path(path) => {
-                ax_fs_ng::vfs::current_fs_context().lock().resolve(&path)?
+                crate::file::fs_snapshot(linux_raw_sys::general::AT_FDCWD)?.resolve(&path)?
             }
         };
         Ok(crate::device::DeviceOpenAction::Redirect(

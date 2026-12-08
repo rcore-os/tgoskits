@@ -77,7 +77,11 @@ static PSEUDO_FILESYSTEMS: &[PseudoFilesystemType] = &[
         create_context: || {
             Ok(Box::new(OverlayMount::new(
                 ax_fs_ng::filesystem_domain().clone(),
-                |path| ax_fs_ng::vfs::current_fs_context().lock().resolve(path),
+                |path| {
+                    crate::file::fs_snapshot(linux_raw_sys::general::AT_FDCWD)
+                        .map_err(VfsError::from)?
+                        .resolve(path)
+                },
             )))
         },
     },
@@ -165,7 +169,9 @@ impl MountConfigContext for BlockMount {
             .source
             .filter(|path| !path.is_empty())
             .ok_or(VfsError::InvalidInput)?;
-        let source = ax_fs_ng::vfs::current_fs_context().lock().resolve(path)?;
+        let source = crate::file::fs_snapshot(linux_raw_sys::general::AT_FDCWD)
+            .map_err(VfsError::from)?
+            .resolve(path)?;
         let metadata = source.metadata()?;
         if metadata.node_type != NodeType::BlockDevice {
             return Err(VfsError::NotABlockDevice);

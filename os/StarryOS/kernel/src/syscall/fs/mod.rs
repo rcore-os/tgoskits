@@ -15,7 +15,7 @@ mod stat;
 mod timerfd;
 mod xattr;
 
-use axfs_ng_vfs::{AccessPolicy, Location, Metadata, NodePermission, VfsError, VfsResult};
+use axfs_ng_vfs::{AccessPolicy, Location, NodePermission, VfsError, VfsResult};
 
 use crate::task::Cred;
 
@@ -23,44 +23,70 @@ use crate::task::Cred;
 pub(crate) struct PosixCredPolicy<'a>(pub(crate) &'a Cred);
 
 impl PosixCredPolicy<'_> {
-    fn mode_for(&self, metadata: &Metadata) -> NodePermission {
+    fn mode_for(&self, uid: u32, gid: u32, mode: NodePermission) -> NodePermission {
         let cred = self.0;
-        let shift = if cred.fsuid == metadata.uid {
+        let shift = if cred.fsuid == uid {
             6
-        } else if cred.fsgid == metadata.gid || cred.groups.contains(&metadata.gid) {
+        } else if cred.fsgid == gid || cred.groups.contains(&gid) {
             3
         } else {
             0
         };
-        NodePermission::from_bits_truncate(metadata.mode.bits() >> shift)
+        NodePermission::from_bits_truncate(mode.bits() >> shift)
     }
-}
 
-impl AccessPolicy for PosixCredPolicy<'_> {
-    fn check_access(&self, location: &Location, required: NodePermission) -> VfsResult<()> {
+    pub(crate) fn check_inode(
+        &self,
+        uid: u32,
+        gid: u32,
+        mode: NodePermission,
+        is_dir: bool,
+        required: NodePermission,
+    ) -> VfsResult<()> {
+        if self.bypasses_mode(is_dir, required) {
+            return Ok(());
+        }
+        self.check_mode(uid, gid, mode, required)
+    }
+
+    fn bypasses_mode(&self, is_dir: bool, required: NodePermission) -> bool {
         let cred = self.0;
         let execute = required.contains(NodePermission::OTHER_EXEC);
-        if cred.has_cap_dac_override() && (location.is_dir() || !execute) {
-            return Ok(());
+        if cred.has_cap_dac_override() && (is_dir || !execute) {
+            return true;
         }
         let read_search = NodePermission::OTHER_READ | NodePermission::OTHER_EXEC;
-        if cred.has_cap_dac_read_search()
+        cred.has_cap_dac_read_search()
             && required.difference(read_search).is_empty()
-            && (location.is_dir() || !execute)
-        {
-            return Ok(());
-        }
+            && (is_dir || !execute)
+    }
 
-        let metadata = location.metadata()?;
+    fn check_mode(
+        &self,
+        uid: u32,
+        gid: u32,
+        mode: NodePermission,
+        required: NodePermission,
+    ) -> VfsResult<()> {
         let any_exec =
             NodePermission::OWNER_EXEC | NodePermission::GROUP_EXEC | NodePermission::OTHER_EXEC;
-        if self.mode_for(&metadata).contains(required)
-            || (cred.has_cap_dac_override() && metadata.mode.intersects(any_exec))
+        if self.mode_for(uid, gid, mode).contains(required)
+            || (self.0.has_cap_dac_override() && mode.intersects(any_exec))
         {
             Ok(())
         } else {
             Err(VfsError::PermissionDenied)
         }
+    }
+}
+
+impl AccessPolicy for PosixCredPolicy<'_> {
+    fn check_access(&self, location: &Location, required: NodePermission) -> VfsResult<()> {
+        if self.bypasses_mode(location.is_dir(), required) {
+            return Ok(());
+        }
+        let metadata = location.metadata()?;
+        self.check_mode(metadata.uid, metadata.gid, metadata.mode, required)
     }
 
     fn check_sticky_delete(&self, directory: &Location, target: &Location) -> VfsResult<()> {
@@ -83,8 +109,10 @@ impl AccessPolicy for PosixCredPolicy<'_> {
     fn check_hard_link(&self, location: &Location) -> VfsResult<()> {
         let old_metadata = location.metadata()?;
         let read_write = NodePermission::OTHER_READ | NodePermission::OTHER_WRITE;
-        let can_link_non_owned =
-            self.0.has_cap_dac_override() || self.mode_for(&old_metadata).contains(read_write);
+        let can_link_non_owned = self.0.has_cap_dac_override()
+            || self
+                .mode_for(old_metadata.uid, old_metadata.gid, old_metadata.mode)
+                .contains(read_write);
         if !self.0.has_cap_fowner() && self.0.fsuid != old_metadata.uid && !can_link_non_owned {
             Err(VfsError::OperationNotPermitted)
         } else {

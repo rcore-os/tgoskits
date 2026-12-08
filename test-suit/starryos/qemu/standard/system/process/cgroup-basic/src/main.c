@@ -3,6 +3,7 @@
 #endif
 
 #include <errno.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdint.h>
@@ -305,6 +306,45 @@ static void check_cgroup_handle(const char *path)
     }
 }
 
+
+static void check_control_inode(const char *path)
+{
+    DIR *dir = opendir(path);
+    CHECK(dir != NULL, "open cgroup to compare directory and file inode identities");
+    if (!dir) return;
+    int seen = 0;
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        if (strcmp(entry->d_name, "cgroup.procs")) continue;
+        struct stat st;
+        char full[256];
+        snprintf(full, sizeof(full), "%s/cgroup.procs", path);
+        CHECK(stat(full, &st) == 0 && st.st_ino == entry->d_ino,
+              "cgroup.procs readdir inode matches stat through a fresh parent lookup");
+        seen = 1;
+    }
+    CHECK(seen, "cgroup.procs was enumerated");
+    closedir(dir);
+}
+
+static void check_overlay_handle(const char *lower)
+{
+    char merged[] = "/tmp/cgroup-overlay-XXXXXX";
+    CHECK(mkdtemp(merged) != NULL, "allocate overlay mountpoint");
+    char options[256];
+    snprintf(options, sizeof(options), "lowerdir=%s", lower);
+    int mounted = mount("overlay", merged, "overlay", 0, options);
+    CHECK(mounted == 0, "mount read-only overlay over cgroup lower directory");
+    if (mounted == 0) {
+        struct { unsigned int length; int type; uint64_t id[2]; } handle = {.length = 16};
+        int mount_id;
+        long ret = syscall(SYS_name_to_handle_at, AT_FDCWD, merged, &handle, &mount_id, 0);
+        CHECK(ret == 0 && handle.type != 0xfe, "merged overlay must not expose a kernfs handle");
+        CHECK(umount2(merged, 0) == 0, "unmount overlay");
+    }
+    CHECK(rmdir(merged) == 0, "remove overlay mountpoint");
+}
+
 int main(void)
 {
     TEST_START("cgroup-basic");
@@ -358,7 +398,14 @@ int main(void)
 
     expect_mkdir_ok(CGROUP2_PATH "/a", "mkdir child cgroup a succeeds");
     expect_path_exists(CGROUP2_PATH "/a", "child cgroup a exists");
+    errno = 0;
+    CHECK(syscall(SYS_unlinkat, AT_FDCWD, CGROUP2_PATH "/a", 0) == -1 && errno == EISDIR,
+          "unlink cannot remove a cgroup directory");
+    expect_rmdir_errno(CGROUP2_PATH "/a/cgroup.procs", ENOTDIR,
+                       "rmdir cannot remove a cgroup control file");
     check_cgroup_handle(CGROUP2_PATH "/a");
+    check_control_inode(CGROUP2_PATH "/a");
+    check_overlay_handle(CGROUP2_PATH "/a");
     expect_empty_file(CGROUP2_PATH "/a/cgroup.procs",
                       "child cgroup.procs is empty before migration exists");
     expect_empty_file(CGROUP2_PATH "/a/cgroup.controllers",

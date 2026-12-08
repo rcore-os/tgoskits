@@ -3,7 +3,6 @@ use alloc::{
     sync::Arc,
 };
 
-use ax_fs_ng::vfs::current_fs_context;
 use ax_runtime::hal::cpu::user::UserContext;
 
 use crate::{
@@ -45,6 +44,20 @@ pub fn init_candidates(paths: &[String], init_args: &[String], envs: &[String]) 
     // regardless of which GPU backend owns the device.
     crate::pseudofs::dev::init_drm_kapi();
 
+    ax_runtime::configure_unix_pathnames(crate::file::current_fs_snapshot, |options| {
+        let task =
+            crate::task::try_current_user_task().map_err(|_| axfs_ng_vfs::VfsError::BadState)?;
+        if let Some(current) = task {
+            let thread = current.as_thread();
+            let cred = thread.cred();
+            options
+                .create_new(true)
+                .user(cred.fsuid, cred.fsgid)
+                .mode(0o777 & !thread.proc_data.umask());
+        }
+        // Boot-time kernel sockets, including /dev/log, have no user credentials.
+        Ok(())
+    });
     pseudofs::mount_all().expect("Failed to mount pseudofs");
     crate::file::epoll::start_epoll_notify_worker();
     spawn_alarm_task();
@@ -55,7 +68,9 @@ pub fn init_candidates(paths: &[String], init_args: &[String], envs: &[String]) 
 
     let mut selected = None;
     for candidate in paths {
-        let Ok(loc) = current_fs_context().lock().resolve(candidate) else {
+        let Ok(loc) = crate::file::fs_snapshot(linux_raw_sys::general::AT_FDCWD)
+            .and_then(|fs| Ok(fs.resolve(candidate)?))
+        else {
             continue;
         };
         let mut builder =

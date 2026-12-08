@@ -1,13 +1,14 @@
 use alloc::{
     borrow::Cow,
     boxed::Box,
+    collections::BTreeMap,
     format,
     string::{String, ToString},
     sync::{Arc, Weak},
     vec,
     vec::Vec,
 };
-use core::{ffi::CStr, fmt::Write, iter, mem::size_of, sync::atomic::Ordering};
+use core::{any::Any, ffi::CStr, fmt::Write, mem::size_of, sync::atomic::Ordering};
 
 use ax_lazyinit::LazyInit;
 use ax_memory_addr::{MemoryAddr, VirtAddr};
@@ -19,30 +20,70 @@ use ax_std::os::arceos::task::{
     sched::{CpuId, CpuSet},
     thread::ThreadState,
 };
-use axfs_ng_vfs::{DeviceId, Filesystem, NodePermission, VfsError, VfsResult};
+use axfs_ng_vfs::{
+    DeviceId, DirEntry, DirEntrySink, DirNodeOps, DirectoryCursor, DirectoryReadState, Filesystem,
+    FilesystemOps, Metadata, MetadataUpdate, NodeOps, NodePermission, NodeType, Reference,
+    VfsError, VfsResult, WeakDirEntry, path::ValidatedName,
+};
+use inherit_methods_macro::inherit_methods;
 use kernel_elf_parser::{AuxEntry, AuxType};
 use zerocopy::IntoBytes;
 
-use crate::{
-    file::{FD_TABLE, FileLike, MountTableFormat, MountTableSource, NsFd, PidFd},
-    mm::{MappingFileInfo, ProcessMemStats},
-    pseudofs::{
-        DirMaker, DirSchema, DirectRwFsFileOps, NodeOpsMux, RwFile, SeqObject, SimpleDir,
-        SimpleDirOps, SimpleFile, SimpleFileOperation, SimpleFs, SimpleSymlink, SpecialFsFile,
-    },
-    task::{
-        Cred, PidNamespaceRef, PidNumber, PidView, Process, ProcessData, ROOT_PID_NS, TaskStat,
-        TgidNumber, Thread, Tid, TidNumber, UserTaskRef, WeakUserTaskRef, current_user_task,
-        processes, tasks,
+use super::{
+    proc_magic::{MagicKind, NamespaceEntry, magic_entry, magic_fd_entry},
+    static_dir::{
+        FIRST_CHILD, StaticDir, StaticEntry, child_reference, make_entry, mode, read_entries,
+        set_mode,
     },
 };
+use crate::{
+    file::{FD_TABLE, MountTableFormat, MountTableSource, PidFd},
+    mm::{MappingFileInfo, ProcessMemStats},
+    pseudofs::{
+        DirMaker, DirSchema, DirectRwFsFileOps, RwFile, SeqObject, SimpleDir, SimpleDirOps,
+        SimpleFile, SimpleFileOperation, SimpleFileOps, SimpleFs, SimpleFsNode, SimpleSymlink,
+        SpecialFsFile,
+    },
+    sync::Mutex,
+    task::{
+        Cred, PidIdentity, PidIdentityId, PidNamespaceRef, PidNumber, PidView, Process,
+        ProcessData, ROOT_PID_NS, TaskStat, Tgid, TgidNumber, Thread, Tid, TidNumber, UserTaskRef,
+        WeakUserTaskRef, current_user_task, get_zombie_cred, tasks, try_current_user_task,
+    },
+};
+
+fn proc_file(fs: Arc<SimpleFs>, mode_bits: u16, ops: impl SimpleFileOps) -> Arc<SimpleFile> {
+    let file = SimpleFile::new_regular(fs, ops);
+    file.update_metadata(MetadataUpdate {
+        mode: Some(mode(mode_bits)),
+        ..Default::default()
+    })
+    .expect("SimpleFile mode update is infallible");
+    file
+}
+
+fn proc_link(fs: Arc<SimpleFs>, target: impl SimpleFileOps) -> Arc<SimpleSymlink> {
+    let link = SimpleSymlink::new(fs, target);
+    link.update_metadata(MetadataUpdate {
+        mode: Some(mode(0o777)),
+        ..Default::default()
+    })
+    .expect("SimpleSymlink mode update is infallible");
+    link
+}
 
 fn mount_table_node(
     fs: Arc<SimpleFs>,
     task: Option<WeakUserTaskRef>,
     format: MountTableFormat,
 ) -> Arc<SimpleFile> {
-    SimpleFile::new_regular_with_data(fs, || Ok(""), MountTableSource { task, format })
+    let file = SimpleFile::new_regular_with_data(fs, || Ok(""), MountTableSource { task, format });
+    file.update_metadata(MetadataUpdate {
+        mode: Some(mode(0o444)),
+        ..Default::default()
+    })
+    .expect("SimpleFile mode update is infallible");
+    file
 }
 
 /// Linux `new_idmap_permitted`: without the capability in the initial user
@@ -62,10 +103,13 @@ fn may_map_id(
 }
 
 fn upgrade_proc_task(task: &WeakUserTaskRef) -> VfsResult<Option<UserTaskRef>> {
-    (*task).upgrade().map_err(|_| VfsError::BadState)
+    let task = (*task).upgrade().map_err(|_| VfsError::BadState)?;
+    // Other kernel users may still hold the exited scheduler object. It is
+    // no longer a live proc target once its PID identity detaches the task.
+    Ok(task.filter(|task| task.as_thread().pid_identity().live_task().as_ref() == Some(task)))
 }
 
-fn require_proc_task(task: &WeakUserTaskRef) -> VfsResult<UserTaskRef> {
+pub(super) fn require_proc_task(task: &WeakUserTaskRef) -> VfsResult<UserTaskRef> {
     upgrade_proc_task(task)?.ok_or(VfsError::NotFound)
 }
 
@@ -777,81 +821,308 @@ fn usb_endpoint_type_label(ty: u8) -> &'static str {
     }
 }
 
+// Keep these monotonic inode numbers separate from SimpleFs's low slab IDs.
+const FIRST_DYNAMIC_INODE: u64 = 1 << 62;
+const INODE_PRUNE_INTERVAL: u64 = 64;
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum ProcInodeKind {
+    Process,
+    Thread,
+    TaskDirectory,
+    Fd(ThreadDirectoryKind, usize),
+}
+
+struct LiveProcInode {
+    pid: Weak<PidIdentity>,
+    slot: Option<Weak<()>>,
+    inode: u64,
+}
+
+pub(super) struct ProcInodes {
+    state: Mutex<ProcInodeState>,
+}
+
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+struct ProcInodeKey {
+    pid: PidIdentityId,
+    kind: ProcInodeKind,
+    // The map's weak reference prevents address reuse while this key exists.
+    slot: Option<usize>,
+}
+
+struct ProcInodeState {
+    next: u64,
+    live: BTreeMap<ProcInodeKey, LiveProcInode>,
+}
+
+impl ProcInodes {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(ProcInodeState {
+                next: FIRST_DYNAMIC_INODE,
+                live: BTreeMap::new(),
+            }),
+        }
+    }
+
+    pub(super) fn inode(
+        &self,
+        pid: &Arc<PidIdentity>,
+        kind: ProcInodeKind,
+        slot: Option<&Arc<()>>,
+    ) -> VfsResult<u64> {
+        // Keep old and new installations distinct, even if a lookup that
+        // sampled the old slot completes after a lookup of the replacement.
+        let key = ProcInodeKey {
+            pid: pid.id(),
+            kind,
+            slot: slot.map(|slot| Arc::as_ptr(slot) as usize),
+        };
+        let mut state = self.state.lock();
+        if let Some(entry) = state.live.get(&key) {
+            return Ok(entry.inode);
+        }
+        let inode = state.next;
+        state.next = inode.checked_add(1).ok_or(VfsError::ValueOverflow)?;
+        // Only weak identities are kept. Amortize the sweep over new entries
+        // so large live directories do not scan the map on every lookup.
+        if inode.is_multiple_of(INODE_PRUNE_INTERVAL) {
+            state.live.retain(|_, entry| {
+                entry.pid.strong_count() != 0
+                    && entry
+                        .slot
+                        .as_ref()
+                        .is_none_or(|slot| slot.strong_count() != 0)
+            });
+        }
+        state.live.insert(
+            key,
+            LiveProcInode {
+                pid: Arc::downgrade(pid),
+                slot: slot.map(Arc::downgrade),
+                inode,
+            },
+        );
+        Ok(inode)
+    }
+}
+
+// The wrappers share an inode number, not a dentry or the metadata from an
+// earlier lookup. Enumeration and stat both use this inode number.
+pub(super) struct ProcNode {
+    node: SimpleFsNode,
+    inode: Option<u64>,
+}
+
+impl ProcNode {
+    pub(super) fn new(
+        fs: Arc<SimpleFs>,
+        node_type: NodeType,
+        bits: u16,
+        inode: Option<u64>,
+    ) -> Self {
+        Self {
+            node: SimpleFsNode::new(fs, node_type, mode(bits)),
+            inode,
+        }
+    }
+}
+
+#[inherit_methods(from = "self.node")]
+impl NodeOps for ProcNode {
+    fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()>;
+    fn filesystem(&self) -> &dyn FilesystemOps;
+    fn sync(&self, data_only: bool) -> VfsResult<()>;
+
+    fn inode(&self) -> u64 {
+        self.inode.unwrap_or_else(|| self.node.inode())
+    }
+
+    fn metadata(&self) -> VfsResult<Metadata> {
+        let mut metadata = self.node.metadata()?;
+        metadata.inode = self.inode();
+        Ok(metadata)
+    }
+
+    fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
 pub fn new_procfs(observer: PidNamespaceRef) -> Filesystem {
-    let view = PidView::new(observer);
     SimpleFs::new_with(
         ax_fs_ng::filesystem_domain(),
         "proc".into(),
         0x9fa0,
-        move |fs| builder(fs, view),
+        move |fs| builder(fs, observer),
     )
 }
 
-struct ProcessTaskDir {
-    fs: Arc<SimpleFs>,
-    process: Weak<Process>,
-    view: PidView,
-}
-
-impl SimpleDirOps for ProcessTaskDir {
-    fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
-        let Some(process) = self.process.upgrade() else {
-            return Box::new(iter::empty());
-        };
-        let view = self.view.clone();
-        Box::new(process.threads().into_iter().filter_map(move |tid| {
-            let identity = ROOT_PID_NS.lookup(tid.into())?;
-            view.visible_number(&identity)
-                .map(|number| number.get().to_string().into())
-        }))
-    }
-
-    fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux> {
-        let process = self.process.upgrade().ok_or(VfsError::NotFound)?;
-        let tid = name.parse::<u32>().map_err(|_| VfsError::NotFound)?;
-        let identity = self
-            .view
-            .resolve_thread(TidNumber::try_from(tid).map_err(|_| VfsError::NotFound)?)
-            .map_err(|_| VfsError::NotFound)?;
-        let task = identity.live_task().ok_or(VfsError::NotFound)?;
-        if task.as_thread().proc_data.proc.pid() != process.pid() {
-            return Err(VfsError::NotFound);
-        }
-
-        let proc_data = process.identity().live_data().ok_or(VfsError::NotFound)?;
-
-        Ok(NodeOpsMux::Dir(SimpleDir::new_maker(
-            self.fs.clone(),
-            Arc::new(ThreadDir {
-                fs: self.fs.clone(),
-                task: task.downgrade(),
-                proc_data,
-                path_pid: process.pid().get(),
-                procfs_pid: None,
-                view: self.view.clone(),
-            }),
-        )))
-    }
+trait ProcDirOps: Send + Sync + 'static {
+    fn children(&self) -> Vec<(u64, Cow<'_, str>)>;
+    fn lookup_child(&self, name: &str, reference: Reference) -> VfsResult<DirEntry>;
 
     fn is_cacheable(&self) -> bool {
         false
     }
+
+    fn is_cacheable_child(&self, _name: &str) -> bool {
+        false
+    }
 }
 
-/// Render `/proc/[pid]/status` from a live task and authoritative process lookup.
-///
-/// `path_pid` is the numeric directory name (`/proc/<path_pid>/status`), used for
-/// memory counters so cross-process reads do not depend on a possibly stale task
-/// weak reference after pid reuse.
-fn render_thread_status(
-    task: &WeakUserTaskRef,
-    proc_data: &Arc<ProcessData>,
-    _path_pid: u32,
-    _procfs_pid: Option<u32>,
-    view: &PidView,
-) -> VfsResult<String> {
+struct ProcDirectory<C> {
+    node: ProcNode,
+    this: WeakDirEntry,
+    ops: Arc<C>,
+}
+
+impl<C: ProcDirOps> ProcDirectory<C> {
+    fn maker(fs: Arc<SimpleFs>, bits: u16, ops: C) -> DirMaker {
+        Self::maker_with_inode(fs, bits, ops, None)
+    }
+
+    fn maker_with_inode(fs: Arc<SimpleFs>, bits: u16, ops: C, inode: Option<u64>) -> DirMaker {
+        let ops = Arc::new(ops);
+        Arc::new(move |this| {
+            Arc::new(Self {
+                node: ProcNode::new(fs.clone(), NodeType::Directory, bits, inode),
+                this,
+                ops: ops.clone(),
+            })
+        })
+    }
+}
+
+#[inherit_methods(from = "self.node")]
+impl<C: ProcDirOps> NodeOps for ProcDirectory<C> {
+    fn inode(&self) -> u64;
+    fn metadata(&self) -> VfsResult<Metadata>;
+    fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()>;
+    fn filesystem(&self) -> &dyn FilesystemOps;
+    fn sync(&self, data_only: bool) -> VfsResult<()>;
+
+    fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
+impl<C: ProcDirOps> DirNodeOps for ProcDirectory<C> {
+    fn lookup(&self, name: ValidatedName<'_>) -> VfsResult<DirEntry> {
+        let name = name.as_str();
+        self.ops
+            .lookup_child(name, child_reference(&self.this, name)?)
+    }
+
+    fn is_cacheable(&self) -> bool {
+        self.ops.is_cacheable()
+    }
+
+    fn is_cacheable_child(&self, name: &str) -> bool {
+        self.ops.is_cacheable_child(name)
+    }
+
+    fn read_dir(&self, cursor: DirectoryCursor, sink: &mut dyn DirEntrySink) -> VfsResult<usize> {
+        read_entries(&self.this, self.ops.children().into_iter(), cursor, sink)
+    }
+
+    fn open_directory_read_state(&self) -> VfsResult<Box<dyn DirectoryReadState>> {
+        // A cursor is a name's numeric slot, not its index in a snapshot.
+        // No snapshot or task reference is retained across reads or seeks.
+        Ok(Box::new(()))
+    }
+
+    fn read_dir_with_state(
+        &self,
+        _state: &mut dyn DirectoryReadState,
+        cursor: DirectoryCursor,
+        sink: &mut dyn DirEntrySink,
+    ) -> VfsResult<usize> {
+        self.read_dir(cursor, sink)
+    }
+
+    fn directory_end_cursor(&self) -> VfsResult<DirectoryCursor> {
+        Ok(DirectoryCursor::new(
+            self.ops
+                .children()
+                .last()
+                .map_or(FIRST_CHILD, |(cookie, _)| cookie + 1),
+        ))
+    }
+}
+
+fn numeric_children(
+    numbers: impl Iterator<Item = u32>,
+    base: u64,
+) -> Vec<(u64, Cow<'static, str>)> {
+    let mut names: Vec<_> = numbers
+        .map(|number| (base + u64::from(number), Cow::Owned(number.to_string())))
+        .collect();
+    names.sort_unstable_by_key(|(cookie, _)| *cookie);
+    names
+}
+
+fn parse_number(name: &str) -> VfsResult<u32> {
+    if (name.starts_with('0') && name.len() > 1) || !name.as_bytes().iter().all(u8::is_ascii_digit)
+    {
+        return Err(VfsError::NotFound);
+    }
+    name.parse().map_err(|_| VfsError::NotFound)
+}
+
+struct ProcessTaskDir {
+    fs: Arc<SimpleFs>,
+    inodes: Arc<ProcInodes>,
+    process: Weak<Process>,
+    view: PidView,
+}
+
+impl ProcDirOps for ProcessTaskDir {
+    fn children(&self) -> Vec<(u64, Cow<'_, str>)> {
+        let Some(process) = self.process.upgrade() else {
+            return Vec::new();
+        };
+        numeric_children(
+            process.threads().into_iter().filter_map(|tid| {
+                let identity = ROOT_PID_NS.lookup(tid.into())?;
+                let task = identity.live_task()?;
+                Arc::ptr_eq(&task.as_thread().proc_data.proc, &process)
+                    .then(|| self.view.visible_number(&identity).map(PidNumber::get))
+                    .flatten()
+            }),
+            FIRST_CHILD,
+        )
+    }
+
+    fn lookup_child(&self, name: &str, reference: Reference) -> VfsResult<DirEntry> {
+        let process = self.process.upgrade().ok_or(VfsError::NotFound)?;
+        let tid = TidNumber::try_from(parse_number(name)?).map_err(|_| VfsError::NotFound)?;
+        let identity = self
+            .view
+            .resolve_thread(tid)
+            .map_err(|_| VfsError::NotFound)?;
+        let task = identity.live_task().ok_or(VfsError::NotFound)?;
+        if !Arc::ptr_eq(&task.as_thread().proc_data.proc, &process) {
+            return Err(VfsError::NotFound);
+        }
+        thread_directory(
+            self.fs.clone(),
+            self.inodes.clone(),
+            Some(&task),
+            &process,
+            ThreadDirectoryKind::Thread,
+            self.view.clone(),
+            reference,
+        )
+    }
+}
+
+/// Render status using the process owned by this exact task generation.
+fn render_thread_status(task: &WeakUserTaskRef, view: &PidView) -> VfsResult<String> {
     let task = require_proc_task(task)?;
     let thread = task.as_thread();
+    let proc_data = &thread.proc_data;
     let aspace = proc_data.pin_aspace().map_err(VfsError::from)?;
     let aspace = aspace.lock();
     let mem = ProcessMemStats::collect(&aspace).map_err(VfsError::from)?;
@@ -1069,70 +1340,41 @@ fn collect_cpu_presence(cpus: &CpuSet, cpu_num: usize) -> Vec<bool> {
     cpu_presence
 }
 
-/// Open target of a descriptor link, independent of the mount path of procfs.
-pub(crate) struct ProcFdLink {
-    task: WeakUserTaskRef,
-    fd: usize,
-}
-
-impl ProcFdLink {
-    pub(crate) fn file_in_process(
-        &self,
-        current: &UserTaskRef,
-    ) -> VfsResult<Option<Arc<dyn FileLike>>> {
-        let task = require_proc_task(&self.task)?;
-        if !Arc::ptr_eq(&task.as_thread().proc_data, &current.as_thread().proc_data) {
-            return Ok(None);
-        }
-        let table = task.as_thread().clone_scope_item(&FD_TABLE);
-        let file = table.read().get(self.fd).map(|entry| entry.inner.clone());
-        file.map(Some).ok_or(VfsError::NotFound)
-    }
-}
-
 /// The /proc/[pid]/fd directory
 struct ThreadFdDir {
     fs: Arc<SimpleFs>,
+    inodes: Arc<ProcInodes>,
     task: WeakUserTaskRef,
+    kind: ThreadDirectoryKind,
 }
 
-impl SimpleDirOps for ThreadFdDir {
-    fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
-        let task = match upgrade_proc_task(&self.task) {
-            Ok(Some(task)) => task,
-            Ok(None) => return Box::new(iter::empty()),
-            Err(error) => panic!("procfs fd directory has an invalid user extension: {error}"),
-        };
-        let fd_table = task.as_thread().clone_scope_item(&FD_TABLE);
-        let ids = fd_table
-            .read()
-            .ids()
-            .map(|id| Cow::Owned(id.to_string()))
-            .collect::<Vec<_>>();
-        Box::new(ids.into_iter())
+fn fd_children(task: &WeakUserTaskRef) -> Vec<(u64, Cow<'static, str>)> {
+    let Ok(Some(task)) = upgrade_proc_task(task) else {
+        return Vec::new();
+    };
+    let table = task.as_thread().clone_scope_item(&FD_TABLE);
+    let fds: Vec<_> = table
+        .read()
+        .ids()
+        .filter_map(|id| u32::try_from(id).ok())
+        .collect();
+    numeric_children(fds.into_iter(), FIRST_CHILD)
+}
+
+impl ProcDirOps for ThreadFdDir {
+    fn children(&self) -> Vec<(u64, Cow<'_, str>)> {
+        fd_children(&self.task)
     }
 
-    fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux> {
-        let fs = self.fs.clone();
-        let task = require_proc_task(&self.task)?;
-        let fd = name.parse::<usize>().map_err(|_| VfsError::NotFound)?;
-        let fd_table = task.as_thread().clone_scope_item(&FD_TABLE);
-        let path = fd_table
-            .read()
-            .get(fd)
-            .ok_or(VfsError::NotFound)?
-            .inner
-            .path()
-            .into_owned();
-        let source = ProcFdLink {
-            task: self.task,
-            fd,
-        };
-        Ok(SimpleSymlink::new_with_data(fs, move || Ok(path.clone()), source).into())
-    }
-
-    fn is_cacheable(&self) -> bool {
-        false
+    fn lookup_child(&self, name: &str, reference: Reference) -> VfsResult<DirEntry> {
+        magic_fd_entry(
+            self.fs.clone(),
+            &self.inodes,
+            self.task,
+            self.kind,
+            parse_number(name)? as usize,
+            reference,
+        )
     }
 }
 
@@ -1142,52 +1384,43 @@ struct ThreadFdInfoDir {
     task: WeakUserTaskRef,
 }
 
-impl SimpleDirOps for ThreadFdInfoDir {
-    fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
-        let task = match upgrade_proc_task(&self.task) {
-            Ok(Some(task)) => task,
-            Ok(None) => return Box::new(iter::empty()),
-            Err(error) => panic!("procfs fdinfo directory has an invalid user extension: {error}"),
-        };
-        let fd_table = task.as_thread().clone_scope_item(&FD_TABLE);
-        let ids = fd_table
-            .read()
-            .ids()
-            .map(|id| Cow::Owned(id.to_string()))
-            .collect::<Vec<_>>();
-        Box::new(ids.into_iter())
+impl ProcDirOps for ThreadFdInfoDir {
+    fn children(&self) -> Vec<(u64, Cow<'_, str>)> {
+        fd_children(&self.task)
     }
 
-    fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux> {
+    fn lookup_child(&self, name: &str, reference: Reference) -> VfsResult<DirEntry> {
         let fs = self.fs.clone();
         let task = require_proc_task(&self.task)?;
-        let fd = name.parse::<u32>().map_err(|_| VfsError::NotFound)?;
+        let fd = parse_number(name)? as usize;
         let fd_table = task.as_thread().clone_scope_item(&FD_TABLE);
         let pidfd = fd_table
             .read()
-            .get(fd as _)
+            .get(fd)
             .ok_or(VfsError::NotFound)?
             .inner
             .downcast_ref::<PidFd>()
             .map(PidFd::identity);
-
         // Linux exposes these fields for pidfds. systemd uses `Pid:` to recover
         // the child PID after pidfd_spawn(), with `NSpid:` as a namespace-aware
         // fallback. Other descriptor kinds still have an fdinfo entry, even
         // though StarryOS does not yet expose their type-specific fields.
+        let cred = task.as_thread().cred();
+        let owner = (cred.euid, cred.egid);
         let Some(identity) = pidfd else {
-            return Ok(SimpleFile::new_regular(fs, || Ok(Vec::new())).into());
+            let entry = make_entry(proc_file(fs, 0o400, || Ok(Vec::new())).into(), reference);
+            set_mode(&entry, 0o400, owner)?;
+            return Ok(entry);
         };
 
-        Ok(SimpleFile::new_regular(fs, move || {
+        let view = PidView::new(task.as_thread().active_pid_namespace());
+        let file = proc_file(fs, 0o400, move || {
             // Linux pidfd_show_fdinfo reports the PID while PIDTYPE_PID is
             // attached, including a zombie that has not been reaped yet.
             let pids: Vec<i32> = if !identity.has_role::<Tid>() {
                 vec![-1]
             } else {
-                let observer_pid_ns = task.as_thread().active_pid_namespace();
-                PidView::new(observer_pid_ns)
-                    .nspid_chain(&identity)
+                view.nspid_chain(&identity)
                     .map(|pids| pids.into_iter().map(|pid| pid.get() as i32).collect())
                     .unwrap_or_else(|| vec![0])
             };
@@ -1198,12 +1431,10 @@ impl SimpleDirOps for ThreadFdInfoDir {
                 .collect::<Vec<_>>()
                 .join(" ");
             Ok(format!("Pid:\t{pid}\nNSpid:\t{nspid}\n").into_bytes())
-        })
-        .into())
-    }
-
-    fn is_cacheable(&self) -> bool {
-        false
+        });
+        let entry = make_entry(file.into(), reference);
+        set_mode(&entry, 0o400, owner)?;
+        Ok(entry)
     }
 }
 
@@ -1213,70 +1444,81 @@ struct NsDir {
     task: WeakUserTaskRef,
 }
 
-#[derive(Clone, Copy, strum::EnumIter, strum::EnumString, strum::IntoStaticStr)]
-#[strum(serialize_all = "snake_case")]
-enum NamespaceEntry {
-    Uts,
-    Ipc,
-    Mnt,
-    Pid,
-    Net,
-    User,
-    Cgroup,
-}
-
-impl SimpleDirOps for NsDir {
-    fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
+impl ProcDirOps for NsDir {
+    fn children(&self) -> Vec<(u64, Cow<'_, str>)> {
         use strum::IntoEnumIterator;
-
-        Box::new(NamespaceEntry::iter().map(|entry| Cow::Borrowed(entry.into())))
+        NamespaceEntry::iter()
+            .enumerate()
+            .map(|(index, entry)| (FIRST_CHILD + index as u64, Cow::Borrowed(entry.into())))
+            .collect()
     }
 
-    fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux> {
-        let fs = self.fs.clone();
-        let task_ref = self.task;
-        let Some(task) = upgrade_proc_task(&task_ref)? else {
-            return Err(VfsError::NotFound);
-        };
-        let proc_data = &task.as_thread().proc_data;
-
-        let nsproxy = proc_data.namespace_snapshot();
-        let namespace = match name
+    fn lookup_child(&self, name: &str, reference: Reference) -> VfsResult<DirEntry> {
+        let kind = name
             .parse::<NamespaceEntry>()
-            .map_err(|_| VfsError::NotFound)?
-        {
-            NamespaceEntry::Uts => NsFd::Uts(nsproxy.uts_ns.clone()),
-            NamespaceEntry::Ipc => NsFd::Ipc(nsproxy.ipc_ns.clone()),
-            NamespaceEntry::Mnt => {
-                let context = task.as_thread().fs_context().ok_or(VfsError::NotFound)?;
-                let namespace = context.lock().mount_namespace().clone();
-                NsFd::Mnt(namespace)
-            }
-            NamespaceEntry::Pid => NsFd::Pid(proc_data.identity().active_namespace()),
-            NamespaceEntry::Net => NsFd::Net(nsproxy.net_ns.clone()),
-            NamespaceEntry::User => NsFd::User(nsproxy.user_ns.clone()),
-            NamespaceEntry::Cgroup => NsFd::Cgroup(nsproxy.cgroup_ns.clone()),
-        };
-
-        let content = format!("{name}:[{}]\n", namespace.inode()).into_bytes();
-        Ok(SimpleFile::new_regular_with_data(fs, move || Ok(content.clone()), namespace).into())
-    }
-
-    fn is_cacheable(&self) -> bool {
-        false
+            .map_err(|_| VfsError::NotFound)?;
+        magic_entry(
+            self.fs.clone(),
+            self.task,
+            MagicKind::Namespace(kind),
+            reference,
+        )
     }
 }
 
-/// The /proc/[pid] directory
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum ThreadDirectoryKind {
+    Process,
+    Thread,
+}
+
 struct ThreadDir {
     fs: Arc<SimpleFs>,
-    task: WeakUserTaskRef,
-    /// Authoritative process state for memory counters (`path_pid` lookup).
-    proc_data: Arc<ProcessData>,
-    /// Numeric `/proc/<pid>` component used for live [`ProcessData`] lookup.
-    path_pid: u32,
-    procfs_pid: Option<u32>,
+    inodes: Arc<ProcInodes>,
+    task: Option<WeakUserTaskRef>,
+    process: Weak<Process>,
+    kind: ThreadDirectoryKind,
     view: PidView,
+}
+
+fn proc_directory_owner(task: Option<&UserTaskRef>, process: &Process) -> (u32, u32) {
+    task.map(|task| task.as_thread().cred())
+        .or_else(|| get_zombie_cred(process))
+        .map_or((0, 0), |cred| (cred.euid, cred.egid))
+}
+
+fn thread_directory(
+    fs: Arc<SimpleFs>,
+    inodes: Arc<ProcInodes>,
+    task: Option<&UserTaskRef>,
+    process: &Arc<Process>,
+    kind: ThreadDirectoryKind,
+    view: PidView,
+    reference: Reference,
+) -> VfsResult<DirEntry> {
+    let owner = proc_directory_owner(task, process);
+    let (pid, inode_kind) = match kind {
+        ThreadDirectoryKind::Process => (process.identity(), ProcInodeKind::Process),
+        ThreadDirectoryKind::Thread => (
+            task.ok_or(VfsError::NotFound)?.as_thread().pid_identity(),
+            ProcInodeKind::Thread,
+        ),
+    };
+    let inode = inodes.inode(&pid, inode_kind, None)?;
+    let directory = ThreadDir {
+        fs: fs.clone(),
+        inodes,
+        task: task.map(UserTaskRef::downgrade),
+        process: Arc::downgrade(process),
+        kind,
+        view,
+    };
+    let entry = make_entry(
+        ProcDirectory::maker_with_inode(fs, 0o555, directory, Some(inode)).into(),
+        reference,
+    );
+    set_mode(&entry, 0o555, owner)?;
+    Ok(entry)
 }
 
 fn render_thread_maps(task: &WeakUserTaskRef) -> VfsResult<String> {
@@ -1370,16 +1612,11 @@ fn render_thread_maps(task: &WeakUserTaskRef) -> VfsResult<String> {
 /// pages (Linux `MM_FILEPAGES + MM_SHMEMPAGES`), not VSS or mapcount. `lib`/
 /// `dirty` are 0 (Linux also reports 0 for `lib`/`dirty` since 2.6); `text` and
 /// `data` are derived from the areas' executable / writable flags.
-fn render_thread_statm(
-    task: &WeakUserTaskRef,
-    proc_data: &Arc<ProcessData>,
-    _path_pid: u32,
-) -> VfsResult<String> {
-    let _task = match upgrade_proc_task(task) {
-        Ok(Some(task)) => task,
-        Ok(None) => return Ok("0 0 0 0 0 0 0\n".into()),
-        Err(error) => return Err(error),
+fn render_thread_statm(task: &WeakUserTaskRef) -> VfsResult<String> {
+    let Some(task) = upgrade_proc_task(task)? else {
+        return Ok("0 0 0 0 0 0 0\n".into());
     };
+    let proc_data = &task.as_thread().proc_data;
     let aspace = proc_data.pin_aspace().map_err(VfsError::from)?;
     let mm = aspace.lock();
     Ok(ProcessMemStats::collect(&mm)
@@ -1387,14 +1624,9 @@ fn render_thread_statm(
         .format_statm())
 }
 
-fn render_thread_stat(
-    task: &WeakUserTaskRef,
-    proc_data: &Arc<ProcessData>,
-    _path_pid: u32,
-    _procfs_pid: Option<u32>,
-    view: &PidView,
-) -> VfsResult<Vec<u8>> {
+fn render_thread_stat(task: &WeakUserTaskRef, view: &PidView) -> VfsResult<Vec<u8>> {
     let task = require_proc_task(task)?;
+    let proc_data = &task.as_thread().proc_data;
     let mut stat = TaskStat::from_thread(&task)?;
     let aspace = proc_data.pin_aspace().map_err(VfsError::from)?;
     let mm = aspace.lock();
@@ -1441,23 +1673,22 @@ fn render_thread_auxv(task: &UserTaskRef) -> Vec<u8> {
 }
 
 struct ProcMemFile {
-    proc_data: Arc<ProcessData>,
+    task: WeakUserTaskRef,
 }
 
 impl ProcMemFile {
-    fn check_access(&self) -> VfsResult<()> {
+    fn check_access(proc_data: &Arc<ProcessData>) -> VfsResult<()> {
         let current_task = current_user_task();
         let current_proc = &current_task.as_thread().proc_data;
-        if current_proc.proc.pid() == self.proc_data.proc.pid() {
+        if Arc::ptr_eq(current_proc, proc_data) {
             return Ok(());
         }
 
-        let is_tracer = (self.proc_data.is_ptrace_traceme() || self.proc_data.is_ptrace_attached())
-            && self
-                .proc_data
+        let is_tracer = (proc_data.is_ptrace_traceme() || proc_data.is_ptrace_attached())
+            && proc_data
                 .ptrace_tracer_identity()
                 .is_some_and(|tracer| Arc::ptr_eq(&tracer, &current_proc.identity()))
-            && self.proc_data.ptrace_stop_signo().is_some();
+            && proc_data.ptrace_stop_signo().is_some();
         if is_tracer {
             Ok(())
         } else {
@@ -1465,7 +1696,12 @@ impl ProcMemFile {
         }
     }
 
-    fn populate_remote_range(&self, addr: usize, len: usize, flags: MappingFlags) -> VfsResult<()> {
+    fn populate_remote_range(
+        proc_data: &ProcessData,
+        addr: usize,
+        len: usize,
+        flags: MappingFlags,
+    ) -> VfsResult<()> {
         if len == 0 {
             return Ok(());
         }
@@ -1473,7 +1709,7 @@ impl ProcMemFile {
         let end = VirtAddr::from_usize(addr.checked_add(len).ok_or(VfsError::BadAddress)?);
         let page_start = start.align_down_4k();
         let page_end = end.align_up_4k();
-        let aspace = self.proc_data.pin_aspace().map_err(VfsError::from)?;
+        let aspace = proc_data.pin_aspace().map_err(VfsError::from)?;
         let mut aspace = aspace.lock();
         Ok(aspace.populate_area(page_start, page_end - page_start, flags)?)
     }
@@ -1481,26 +1717,30 @@ impl ProcMemFile {
 
 impl DirectRwFsFileOps for ProcMemFile {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
-        self.check_access()?;
+        let task = require_proc_task(&self.task)?;
+        let proc_data = &task.as_thread().proc_data;
+        Self::check_access(proc_data)?;
         if buf.is_empty() {
             return Ok(0);
         }
         let addr = usize::try_from(offset).map_err(|_| VfsError::BadAddress)?;
-        self.populate_remote_range(addr, buf.len(), MappingFlags::READ)?;
-        let aspace = self.proc_data.pin_aspace().map_err(VfsError::from)?;
+        Self::populate_remote_range(proc_data, addr, buf.len(), MappingFlags::READ)?;
+        let aspace = proc_data.pin_aspace().map_err(VfsError::from)?;
         let aspace = aspace.lock();
         aspace.read(VirtAddr::from_usize(addr), buf)?;
         Ok(buf.len())
     }
 
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize> {
-        self.check_access()?;
+        let task = require_proc_task(&self.task)?;
+        let proc_data = &task.as_thread().proc_data;
+        Self::check_access(proc_data)?;
         if buf.is_empty() {
             return Ok(0);
         }
         let addr = usize::try_from(offset).map_err(|_| VfsError::BadAddress)?;
-        self.populate_remote_range(addr, buf.len(), MappingFlags::WRITE)?;
-        let aspace = self.proc_data.pin_aspace().map_err(VfsError::from)?;
+        Self::populate_remote_range(proc_data, addr, buf.len(), MappingFlags::WRITE)?;
+        let aspace = proc_data.pin_aspace().map_err(VfsError::from)?;
         let mut aspace = aspace.lock();
         aspace.write(VirtAddr::from_usize(addr), buf)?;
         drop(aspace);
@@ -1516,7 +1756,6 @@ enum ThreadEntry {
     Statm,
     Status,
     OomScoreAdj,
-    Task,
     Maps,
     Mem,
     Auxv,
@@ -1537,422 +1776,478 @@ enum ThreadEntry {
     Ns,
 }
 
-impl SimpleDirOps for ThreadDir {
-    fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
-        use strum::IntoEnumIterator;
-
-        Box::new(ThreadEntry::iter().map(|entry| Cow::Borrowed(entry.into())))
-    }
-
-    fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux> {
-        let fs = self.fs.clone();
-        let task = require_proc_task(&self.task)?;
-        Ok(
-            match name
-                .parse::<ThreadEntry>()
-                .map_err(|_| VfsError::NotFound)?
-            {
-                ThreadEntry::Stat => {
-                    let task = self.task;
-                    let proc_data = self.proc_data.clone();
-                    let path_pid = self.path_pid;
-                    let procfs_pid = self.procfs_pid;
-                    let view = self.view.clone();
-                    SimpleFile::new_regular(fs, move || {
-                        render_thread_stat(&task, &proc_data, path_pid, procfs_pid, &view)
-                    })
-                    .into()
-                }
-                ThreadEntry::Statm => {
-                    let task = self.task;
-                    let proc_data = self.proc_data.clone();
-                    let path_pid = self.path_pid;
-                    SimpleFile::new_regular(fs, move || {
-                        render_thread_statm(&task, &proc_data, path_pid)
-                    })
-                    .into()
-                }
-                ThreadEntry::Status => {
-                    let task = self.task;
-                    let proc_data = self.proc_data.clone();
-                    let path_pid = self.path_pid;
-                    let procfs_pid = self.procfs_pid;
-                    let view = self.view.clone();
-                    SimpleFile::new_regular(fs, move || {
-                        render_thread_status(&task, &proc_data, path_pid, procfs_pid, &view)
-                    })
-                    .into()
-                }
-                ThreadEntry::OomScoreAdj => SimpleFile::new_regular(
-                    fs,
-                    RwFile::new(move |req| match req {
-                        SimpleFileOperation::Read => Ok(Some(
-                            task.as_thread().oom_score_adj().to_string().into_bytes(),
-                        )),
-                        SimpleFileOperation::Write(data) => {
-                            if !data.is_empty() {
-                                let value = str::from_utf8(data)
-                                    .ok()
-                                    .and_then(|it| it.trim_ascii_end().parse::<i32>().ok())
-                                    .filter(|value| (-1000..=1000).contains(value))
-                                    .ok_or(VfsError::InvalidInput)?;
-                                task.as_thread().set_oom_score_adj(value);
-                            }
-                            Ok(None)
-                        }
-                    }),
-                )
-                .into(),
-                ThreadEntry::Task => SimpleDir::new_maker(
-                    fs.clone(),
-                    Arc::new(ProcessTaskDir {
-                        fs,
-                        process: Arc::downgrade(&task.as_thread().proc_data.proc),
-                        view: self.view.clone(),
-                    }),
-                )
-                .into(),
-                ThreadEntry::Maps => {
-                    let task = self.task;
-                    let seq = SeqObject::new(move || render_thread_maps(&task));
-                    SpecialFsFile::new_regular_with_perm(
-                        fs.clone(),
-                        seq,
-                        NodePermission::from_bits_truncate(0o444),
-                    )
-                    .into()
-                }
-                ThreadEntry::Mem => SpecialFsFile::new_regular_with_perm(
-                    fs,
-                    ProcMemFile {
-                        proc_data: task.as_thread().proc_data.clone(),
-                    },
-                    NodePermission::from_bits_truncate(0o600),
-                )
-                .into(),
-                ThreadEntry::Auxv => {
-                    SimpleFile::new_regular(fs, move || Ok(render_thread_auxv(&task))).into()
-                }
-                ThreadEntry::Mounts => {
-                    mount_table_node(fs, Some(self.task), MountTableFormat::Mounts).into()
-                }
-                ThreadEntry::Mountinfo => {
-                    mount_table_node(fs, Some(self.task), MountTableFormat::MountInfo).into()
-                }
-                ThreadEntry::Cmdline => SimpleFile::new_regular(fs, move || {
-                    let cmdline = task.as_thread().proc_data.cmdline();
-                    let mut buf = Vec::new();
-                    for arg in cmdline.iter() {
-                        buf.extend_from_slice(arg.as_bytes());
-                        buf.push(0);
-                    }
-                    Ok(buf)
-                })
-                .into(),
-                ThreadEntry::Comm => SimpleFile::new_regular(
-                    fs,
-                    RwFile::new(move |req| match req {
-                        SimpleFileOperation::Read => {
-                            // `/proc/<pid>/comm` must return only the name plus one
-                            // trailing newline, with no NUL padding: musl's
-                            // pthread_getname_np() reads the file into a 16-byte buffer
-                            // and strips just the final byte, so any padding would leave
-                            // the newline inside the read-back name and break Envoy's
-                            // thread setName() round-trip assertion.
-                            let name = task.name();
-                            let copy_len = name.len().min(15);
-                            let mut bytes = Vec::with_capacity(copy_len + 1);
-                            bytes.extend_from_slice(&name.as_bytes()[..copy_len]);
-                            bytes.push(b'\n');
-                            Ok(Some(bytes))
-                        }
-                        SimpleFileOperation::Write(data) => {
-                            if !data.is_empty() {
-                                let mut input = [0; 16];
-                                let copy_len = data.len().min(15);
-                                input[..copy_len].copy_from_slice(&data[..copy_len]);
-                                task.set_name(
-                                    CStr::from_bytes_until_nul(&input)
-                                        .map_err(|_| VfsError::InvalidInput)?
-                                        .to_str()
-                                        .map_err(|_| VfsError::InvalidInput)?,
-                                );
-                            }
-                            Ok(None)
-                        }
-                    }),
-                )
-                .into(),
-                ThreadEntry::Exe => SimpleSymlink::new(fs, move || {
-                    Ok(task.as_thread().proc_data.exe_path().to_string())
-                })
-                .into(),
-                ThreadEntry::Environ => SimpleFile::new_regular(fs, move || {
-                    let envp = task.as_thread().proc_data.envp();
-                    let mut buf = Vec::new();
-                    for env in envp.iter() {
-                        buf.extend_from_slice(env.as_bytes());
-                        buf.push(0);
-                    }
-                    Ok(buf)
-                })
-                .into(),
-                ThreadEntry::Root => SimpleSymlink::new(fs, move || {
-                    Ok(task.as_thread().proc_data.root_path().to_string())
-                })
-                .into(),
-                ThreadEntry::Cwd => SimpleSymlink::new(fs, move || {
-                    Ok(task.as_thread().proc_data.cwd_path().to_string())
-                })
-                .into(),
-                ThreadEntry::Fd => SimpleDir::new_maker(
-                    fs.clone(),
-                    Arc::new(ThreadFdDir {
-                        fs,
-                        task: task.downgrade(),
-                    }),
-                )
-                .into(),
-                ThreadEntry::Fdinfo => SimpleDir::new_maker(
-                    fs.clone(),
-                    Arc::new(ThreadFdInfoDir {
-                        fs,
-                        task: task.downgrade(),
-                    }),
-                )
-                .into(),
-                ThreadEntry::UidMap => SimpleFile::new_regular(
-                    fs,
-                    RwFile::new(move |req| match req {
-                        SimpleFileOperation::Read => {
-                            let thr = task.as_thread();
-                            let cred = thr.cred();
-                            let content = if thr.uid_map_written() || cred.euid != 65534 {
-                                format!("         0  {:>10} 4294967295\n", cred.uid)
-                            } else {
-                                "\n".to_string()
-                            };
-                            Ok(Some(content.into_bytes()))
-                        }
-                        SimpleFileOperation::Write(data) => {
-                            let input =
-                                core::str::from_utf8(data).map_err(|_| VfsError::InvalidInput)?;
-                            // Linux uid_map format: <lower_uid> <upper_uid> <count>
-                            // Maps UIDs in the parent namespace (lower_uid..lower_uid+count)
-                            // to UIDs in this namespace (upper_uid..upper_uid+count).
-                            //
-                            // StarryOS simplified semantics: we do not maintain namespace
-                            // UID mappings; instead we directly set the thread's credentials
-                            // to the upper_uid value (the UID this namespace wants to see).
-                            // For the common `0 0 1` case (map root to root) this is correct.
-                            // For non-trivial mappings this is an intentional simplification
-                            // — StarryOS does not implement full user namespacing.
-                            let parts: Vec<&str> = input.split_whitespace().collect();
-                            if parts.len() >= 3 {
-                                let _mapped: u32 =
-                                    parts[0].parse().map_err(|_| VfsError::InvalidInput)?;
-                                let orig: u32 =
-                                    parts[1].parse().map_err(|_| VfsError::InvalidInput)?;
-                                let count: u32 =
-                                    parts[2].parse().map_err(|_| VfsError::InvalidInput)?;
-                                if !may_map_id(orig, count, |cred| cred.euid, Cred::has_cap_setuid)
-                                {
-                                    return Err(VfsError::OperationNotPermitted);
-                                }
-                                let thr = task.as_thread();
-                                let mut cred = (*thr.cred()).clone();
-                                cred.uid = orig;
-                                cred.euid = orig;
-                                cred.suid = orig;
-                                cred.fsuid = orig;
-                                if orig == 0 {
-                                    let mask = Cred::cap_mask();
-                                    cred.cap_permitted = mask;
-                                    cred.cap_effective = mask;
-                                    cred.cap_bounding = mask;
-                                } else {
-                                    cred.cap_permitted = 0;
-                                    cred.cap_effective = 0;
-                                    cred.cap_ambient = 0;
-                                }
-                                cred.sanitize_capabilities();
-                                Thread::set_cred(thr, cred);
-                                thr.set_uid_map_written(true);
-                                // Mark the user namespace as UID-mapped so
-                                // getuid/geteuid/getresuid return the mapped
-                                // value instead of 65534 (nobody).
-                                let proc_data = &thr.proc_data;
-                                let update = proc_data.namespace_update();
-                                let nsproxy = update.snapshot();
-                                nsproxy.user_ns.lock_irqsave().uid_mapped = true;
-                            }
-                            Ok(None)
-                        }
-                    }),
-                )
-                .into(),
-                ThreadEntry::GidMap => SimpleFile::new_regular(
-                    fs,
-                    RwFile::new(move |req| match req {
-                        SimpleFileOperation::Read => {
-                            let thr = task.as_thread();
-                            let cred = thr.cred();
-                            let content = if thr.gid_map_written() || cred.egid != 65534 {
-                                format!("         0  {:>10} 4294967295\n", cred.gid)
-                            } else {
-                                "\n".to_string()
-                            };
-                            Ok(Some(content.into_bytes()))
-                        }
-                        SimpleFileOperation::Write(data) => {
-                            let input =
-                                core::str::from_utf8(data).map_err(|_| VfsError::InvalidInput)?;
-                            // Linux gid_map format: <lower_gid> <upper_gid> <count>
-                            // Same simplified semantics as uid_map above.
-                            //
-                            // StarryOS does not maintain namespace GID mappings;
-                            // it directly sets the thread's credentials to upper_gid.
-                            let parts: Vec<&str> = input.split_whitespace().collect();
-                            if parts.len() >= 3 {
-                                let _mapped: u32 =
-                                    parts[0].parse().map_err(|_| VfsError::InvalidInput)?;
-                                let orig: u32 =
-                                    parts[1].parse().map_err(|_| VfsError::InvalidInput)?;
-                                let count: u32 =
-                                    parts[2].parse().map_err(|_| VfsError::InvalidInput)?;
-                                if !may_map_id(orig, count, |cred| cred.egid, Cred::has_cap_setgid)
-                                {
-                                    return Err(VfsError::OperationNotPermitted);
-                                }
-                                let thr = task.as_thread();
-                                let mut cred = (*thr.cred()).clone();
-                                cred.gid = orig;
-                                cred.egid = orig;
-                                cred.sgid = orig;
-                                cred.fsgid = orig;
-                                cred.sanitize_capabilities();
-                                Thread::set_cred(thr, cred);
-                                thr.set_gid_map_written(true);
-                                let proc_data = &thr.proc_data;
-                                let update = proc_data.namespace_update();
-                                let nsproxy = update.snapshot();
-                                nsproxy.user_ns.lock_irqsave().gid_mapped = true;
-                            }
-                            Ok(None)
-                        }
-                    }),
-                )
-                .into(),
-                ThreadEntry::Setgroups => SimpleFile::new_regular(
-                    fs,
-                    RwFile::new(move |req| match req {
-                        SimpleFileOperation::Read => {
-                            let thr = task.as_thread();
-                            let content = if thr.setgroups_deny() {
-                                "deny\n"
-                            } else {
-                                "allow\n"
-                            };
-                            Ok(Some(content.as_bytes().to_vec()))
-                        }
-                        SimpleFileOperation::Write(data) => {
-                            let input = core::str::from_utf8(data)
-                                .map_err(|_| VfsError::InvalidInput)?
-                                .trim();
-                            if input == "deny" {
-                                task.as_thread().set_setgroups_deny(true);
-                            } else if input == "allow" {
-                                task.as_thread().set_setgroups_deny(false);
-                            }
-                            Ok(None)
-                        }
-                    }),
-                )
-                .into(),
-                ThreadEntry::Cgroup => SimpleFile::new_regular(fs, move || {
-                    let reader = current_user_task();
-                    let reader_cgroup_ns = reader
-                        .as_thread()
-                        .proc_data
-                        .namespace_snapshot()
-                        .cgroup_ns
-                        .clone();
-                    let reader_root = reader_cgroup_ns.lock().root();
-                    let target_membership = task.as_thread().proc_data.cgroup_node();
-                    let path = crate::cgroup::relative_path(&reader_root, &target_membership);
-                    Ok(format!("0::{path}\n"))
-                })
-                .into(),
-                ThreadEntry::Ns => SimpleDir::new_maker(
-                    fs.clone(),
-                    Arc::new(NsDir {
-                        fs,
-                        task: self.task,
-                    }),
-                )
-                .into(),
-            },
-        )
-    }
-
-    fn is_cacheable(&self) -> bool {
-        false
+impl ThreadEntry {
+    fn mode(self) -> u16 {
+        match self {
+            Self::Environ | Self::Auxv => 0o400,
+            Self::Mem => 0o600,
+            Self::Comm | Self::OomScoreAdj | Self::UidMap | Self::GidMap | Self::Setgroups => 0o644,
+            Self::Fd | Self::Fdinfo => 0o500,
+            Self::Ns => 0o511,
+            Self::Exe | Self::Root | Self::Cwd => 0o777,
+            Self::Stat
+            | Self::Statm
+            | Self::Status
+            | Self::Maps
+            | Self::Mounts
+            | Self::Mountinfo
+            | Self::Cmdline
+            | Self::Cgroup => 0o444,
+        }
     }
 }
 
-/// Handles /proc/[pid] & /proc/self
-struct ProcFsHandler {
+/// The TGID table has the group-only `task` entry followed by the TID table.
+const TASK_ENTRY: &str = "task";
+
+impl ProcDirOps for ThreadDir {
+    fn children(&self) -> Vec<(u64, Cow<'_, str>)> {
+        use strum::IntoEnumIterator;
+        let group = matches!(self.kind, ThreadDirectoryKind::Process);
+        group
+            .then_some(TASK_ENTRY)
+            .into_iter()
+            .chain(ThreadEntry::iter().map(Into::into))
+            .enumerate()
+            .map(|(index, name)| (FIRST_CHILD + index as u64, Cow::Borrowed(name)))
+            .collect()
+    }
+
+    fn lookup_child(&self, name: &str, reference: Reference) -> VfsResult<DirEntry> {
+        let fs = self.fs.clone();
+        if matches!(self.kind, ThreadDirectoryKind::Process) && name == TASK_ENTRY {
+            let process = self.process.upgrade().ok_or(VfsError::NotFound)?;
+            let pid = process.identity();
+            let owner = proc_directory_owner(pid.live_task().as_ref(), &process);
+            let inode = self
+                .inodes
+                .inode(&pid, ProcInodeKind::TaskDirectory, None)?;
+            let entry = make_entry(
+                ProcDirectory::maker_with_inode(
+                    fs.clone(),
+                    0o555,
+                    ProcessTaskDir {
+                        fs,
+                        inodes: self.inodes.clone(),
+                        process: self.process.clone(),
+                        view: self.view.clone(),
+                    },
+                    Some(inode),
+                )
+                .into(),
+                reference,
+            );
+            set_mode(&entry, 0o555, owner)?;
+            return Ok(entry);
+        }
+        let task_ref = self.task.ok_or(VfsError::NotFound)?;
+        let task = require_proc_task(&task_ref)?;
+        let cred = task.as_thread().cred();
+        let owner = (cred.euid, cred.egid);
+        let entry = name
+            .parse::<ThreadEntry>()
+            .map_err(|_| VfsError::NotFound)?;
+        let bits = entry.mode();
+        let ops = match entry {
+            ThreadEntry::Stat => {
+                let view = self.view.clone();
+                SimpleFile::new_regular(fs, move || render_thread_stat(&task_ref, &view)).into()
+            }
+            ThreadEntry::Statm => {
+                SimpleFile::new_regular(fs, move || render_thread_statm(&task_ref)).into()
+            }
+            ThreadEntry::Status => {
+                let view = self.view.clone();
+                SimpleFile::new_regular(fs, move || render_thread_status(&task_ref, &view)).into()
+            }
+            ThreadEntry::OomScoreAdj => SimpleFile::new_regular(
+                fs,
+                RwFile::new(move |req| match req {
+                    SimpleFileOperation::Read => Ok(Some(
+                        require_proc_task(&task_ref)?
+                            .as_thread()
+                            .oom_score_adj()
+                            .to_string()
+                            .into_bytes(),
+                    )),
+                    SimpleFileOperation::Write(data) => {
+                        if !data.is_empty() {
+                            let value = str::from_utf8(data)
+                                .ok()
+                                .and_then(|it| it.trim_ascii_end().parse::<i32>().ok())
+                                .filter(|value| (-1000..=1000).contains(value))
+                                .ok_or(VfsError::InvalidInput)?;
+                            require_proc_task(&task_ref)?
+                                .as_thread()
+                                .set_oom_score_adj(value);
+                        }
+                        Ok(None)
+                    }
+                }),
+            )
+            .into(),
+            ThreadEntry::Maps => {
+                let seq = SeqObject::new(move || render_thread_maps(&task_ref));
+                SpecialFsFile::new_regular_with_perm(fs.clone(), seq, mode(bits)).into()
+            }
+            ThreadEntry::Mem => {
+                SpecialFsFile::new_regular_with_perm(fs, ProcMemFile { task: task_ref }, mode(bits))
+                    .into()
+            }
+            ThreadEntry::Auxv => SimpleFile::new_regular(fs, move || {
+                Ok(render_thread_auxv(&require_proc_task(&task_ref)?))
+            })
+            .into(),
+            ThreadEntry::Mounts => {
+                mount_table_node(fs, Some(task_ref), MountTableFormat::Mounts).into()
+            }
+            ThreadEntry::Mountinfo => {
+                mount_table_node(fs, Some(task_ref), MountTableFormat::MountInfo).into()
+            }
+            ThreadEntry::Cmdline => SimpleFile::new_regular(fs, move || {
+                let task = require_proc_task(&task_ref)?;
+                let cmdline = task.as_thread().proc_data.cmdline();
+                let mut buf = Vec::new();
+                for arg in cmdline.iter() {
+                    buf.extend_from_slice(arg.as_bytes());
+                    buf.push(0);
+                }
+                Ok(buf)
+            })
+            .into(),
+            ThreadEntry::Comm => SimpleFile::new_regular(
+                fs,
+                RwFile::new(move |req| match req {
+                    SimpleFileOperation::Read => {
+                        // `/proc/<pid>/comm` must return only the name plus one
+                        // trailing newline, with no NUL padding: musl's
+                        // pthread_getname_np() reads the file into a 16-byte buffer
+                        // and strips just the final byte, so any padding would leave
+                        // the newline inside the read-back name and break Envoy's
+                        // thread setName() round-trip assertion.
+                        let task = require_proc_task(&task_ref)?;
+                        let name = task.name();
+                        let copy_len = name.len().min(15);
+                        let mut bytes = Vec::with_capacity(copy_len + 1);
+                        bytes.extend_from_slice(&name.as_bytes()[..copy_len]);
+                        bytes.push(b'\n');
+                        Ok(Some(bytes))
+                    }
+                    SimpleFileOperation::Write(data) => {
+                        if !data.is_empty() {
+                            let mut input = [0; 16];
+                            let copy_len = data.len().min(15);
+                            input[..copy_len].copy_from_slice(&data[..copy_len]);
+                            require_proc_task(&task_ref)?.set_name(
+                                CStr::from_bytes_until_nul(&input)
+                                    .map_err(|_| VfsError::InvalidInput)?
+                                    .to_str()
+                                    .map_err(|_| VfsError::InvalidInput)?,
+                            );
+                        }
+                        Ok(None)
+                    }
+                }),
+            )
+            .into(),
+            ThreadEntry::Exe => return magic_entry(fs, task_ref, MagicKind::Exe, reference),
+            ThreadEntry::Environ => SimpleFile::new_regular(fs, move || {
+                let task = require_proc_task(&task_ref)?;
+                let envp = task.as_thread().proc_data.envp();
+                let mut buf = Vec::new();
+                for env in envp.iter() {
+                    buf.extend_from_slice(env.as_bytes());
+                    buf.push(0);
+                }
+                Ok(buf)
+            })
+            .into(),
+            ThreadEntry::Root => return magic_entry(fs, task_ref, MagicKind::Root, reference),
+            ThreadEntry::Cwd => return magic_entry(fs, task_ref, MagicKind::Cwd, reference),
+            ThreadEntry::Fd => ProcDirectory::maker(
+                fs.clone(),
+                bits,
+                ThreadFdDir {
+                    fs,
+                    inodes: self.inodes.clone(),
+                    task: task_ref,
+                    kind: self.kind,
+                },
+            )
+            .into(),
+            ThreadEntry::Fdinfo => {
+                ProcDirectory::maker(fs.clone(), bits, ThreadFdInfoDir { fs, task: task_ref })
+                    .into()
+            }
+            ThreadEntry::UidMap => SimpleFile::new_regular(
+                fs,
+                RwFile::new(move |req| match req {
+                    SimpleFileOperation::Read => {
+                        let task = require_proc_task(&task_ref)?;
+                        let thr = task.as_thread();
+                        let cred = thr.cred();
+                        let content = if thr.uid_map_written() || cred.euid != 65534 {
+                            format!("         0  {:>10} 4294967295\n", cred.uid)
+                        } else {
+                            "\n".to_string()
+                        };
+                        Ok(Some(content.into_bytes()))
+                    }
+                    SimpleFileOperation::Write(data) => {
+                        let input =
+                            core::str::from_utf8(data).map_err(|_| VfsError::InvalidInput)?;
+                        // Linux uid_map format: <lower_uid> <upper_uid> <count>
+                        // Maps UIDs in the parent namespace (lower_uid..lower_uid+count)
+                        // to UIDs in this namespace (upper_uid..upper_uid+count).
+                        //
+                        // StarryOS simplified semantics: we do not maintain namespace
+                        // UID mappings; instead we directly set the thread's credentials
+                        // to the upper_uid value (the UID this namespace wants to see).
+                        // For the common `0 0 1` case (map root to root) this is correct.
+                        // For non-trivial mappings this is an intentional simplification
+                        // — StarryOS does not implement full user namespacing.
+                        let parts: Vec<&str> = input.split_whitespace().collect();
+                        if parts.len() >= 3 {
+                            let _mapped: u32 =
+                                parts[0].parse().map_err(|_| VfsError::InvalidInput)?;
+                            let orig: u32 = parts[1].parse().map_err(|_| VfsError::InvalidInput)?;
+                            let count: u32 =
+                                parts[2].parse().map_err(|_| VfsError::InvalidInput)?;
+                            if !may_map_id(orig, count, |cred| cred.euid, Cred::has_cap_setuid) {
+                                return Err(VfsError::OperationNotPermitted);
+                            }
+                            let task = require_proc_task(&task_ref)?;
+                            let thr = task.as_thread();
+                            let mut cred = (*thr.cred()).clone();
+                            cred.uid = orig;
+                            cred.euid = orig;
+                            cred.suid = orig;
+                            cred.fsuid = orig;
+                            if orig == 0 {
+                                let mask = Cred::cap_mask();
+                                cred.cap_permitted = mask;
+                                cred.cap_effective = mask;
+                                cred.cap_bounding = mask;
+                            } else {
+                                cred.cap_permitted = 0;
+                                cred.cap_effective = 0;
+                                cred.cap_ambient = 0;
+                            }
+                            cred.sanitize_capabilities();
+                            Thread::set_cred(thr, cred);
+                            thr.set_uid_map_written(true);
+                            // Mark the user namespace as UID-mapped so
+                            // getuid/geteuid/getresuid return the mapped
+                            // value instead of 65534 (nobody).
+                            let proc_data = &thr.proc_data;
+                            let update = proc_data.namespace_update();
+                            let nsproxy = update.snapshot();
+                            nsproxy.user_ns.lock_irqsave().uid_mapped = true;
+                        }
+                        Ok(None)
+                    }
+                }),
+            )
+            .into(),
+            ThreadEntry::GidMap => SimpleFile::new_regular(
+                fs,
+                RwFile::new(move |req| match req {
+                    SimpleFileOperation::Read => {
+                        let task = require_proc_task(&task_ref)?;
+                        let thr = task.as_thread();
+                        let cred = thr.cred();
+                        let content = if thr.gid_map_written() || cred.egid != 65534 {
+                            format!("         0  {:>10} 4294967295\n", cred.gid)
+                        } else {
+                            "\n".to_string()
+                        };
+                        Ok(Some(content.into_bytes()))
+                    }
+                    SimpleFileOperation::Write(data) => {
+                        let input =
+                            core::str::from_utf8(data).map_err(|_| VfsError::InvalidInput)?;
+                        // Linux gid_map format: <lower_gid> <upper_gid> <count>
+                        // Same simplified semantics as uid_map above.
+                        //
+                        // StarryOS does not maintain namespace GID mappings;
+                        // it directly sets the thread's credentials to upper_gid.
+                        let parts: Vec<&str> = input.split_whitespace().collect();
+                        if parts.len() >= 3 {
+                            let _mapped: u32 =
+                                parts[0].parse().map_err(|_| VfsError::InvalidInput)?;
+                            let orig: u32 = parts[1].parse().map_err(|_| VfsError::InvalidInput)?;
+                            let count: u32 =
+                                parts[2].parse().map_err(|_| VfsError::InvalidInput)?;
+                            if !may_map_id(orig, count, |cred| cred.egid, Cred::has_cap_setgid) {
+                                return Err(VfsError::OperationNotPermitted);
+                            }
+                            let task = require_proc_task(&task_ref)?;
+                            let thr = task.as_thread();
+                            let mut cred = (*thr.cred()).clone();
+                            cred.gid = orig;
+                            cred.egid = orig;
+                            cred.sgid = orig;
+                            cred.fsgid = orig;
+                            cred.sanitize_capabilities();
+                            Thread::set_cred(thr, cred);
+                            thr.set_gid_map_written(true);
+                            let proc_data = &thr.proc_data;
+                            let update = proc_data.namespace_update();
+                            let nsproxy = update.snapshot();
+                            nsproxy.user_ns.lock_irqsave().gid_mapped = true;
+                        }
+                        Ok(None)
+                    }
+                }),
+            )
+            .into(),
+            ThreadEntry::Setgroups => SimpleFile::new_regular(
+                fs,
+                RwFile::new(move |req| match req {
+                    SimpleFileOperation::Read => {
+                        let task = require_proc_task(&task_ref)?;
+                        let thr = task.as_thread();
+                        let content = if thr.setgroups_deny() {
+                            "deny\n"
+                        } else {
+                            "allow\n"
+                        };
+                        Ok(Some(content.as_bytes().to_vec()))
+                    }
+                    SimpleFileOperation::Write(data) => {
+                        let input = core::str::from_utf8(data)
+                            .map_err(|_| VfsError::InvalidInput)?
+                            .trim();
+                        if input == "deny" {
+                            require_proc_task(&task_ref)?
+                                .as_thread()
+                                .set_setgroups_deny(true);
+                        } else if input == "allow" {
+                            require_proc_task(&task_ref)?
+                                .as_thread()
+                                .set_setgroups_deny(false);
+                        }
+                        Ok(None)
+                    }
+                }),
+            )
+            .into(),
+            ThreadEntry::Cgroup => SimpleFile::new_regular(fs, move || {
+                let reader = current_user_task();
+                let reader_cgroup_ns = reader
+                    .as_thread()
+                    .proc_data
+                    .namespace_snapshot()
+                    .cgroup_ns
+                    .clone();
+                let reader_root = reader_cgroup_ns.lock().root();
+                let task = require_proc_task(&task_ref)?;
+                let target_membership = task.as_thread().proc_data.cgroup_node();
+                let path = crate::cgroup::relative_path(&reader_root, &target_membership);
+                Ok(format!("0::{path}\n"))
+            })
+            .into(),
+            ThreadEntry::Ns => {
+                ProcDirectory::maker(fs.clone(), bits, NsDir { fs, task: task_ref }).into()
+            }
+        };
+        let entry = make_entry(ops, reference);
+        set_mode(&entry, bits, owner)?;
+        Ok(entry)
+    }
+}
+
+struct ProcRootDir {
     fs: Arc<SimpleFs>,
+    inodes: Arc<ProcInodes>,
+    static_nodes: DirSchema,
+    observer: PidNamespaceRef,
     view: PidView,
 }
 
-impl SimpleDirOps for ProcFsHandler {
-    fn child_names<'a>(&'a self) -> Box<dyn Iterator<Item = Cow<'a, str>> + 'a> {
-        Box::new(
-            processes()
+impl ProcDirOps for ProcRootDir {
+    fn children(&self) -> Vec<(u64, Cow<'_, str>)> {
+        let mut names: Vec<_> = self
+            .static_nodes
+            .child_names()
+            .enumerate()
+            .map(|(index, name)| (FIRST_CHILD + index as u64, name))
+            .collect();
+        let base = FIRST_CHILD + names.len() as u64;
+        names.extend(numeric_children(
+            self.observer
+                .published_members()
                 .into_iter()
-                .filter_map(|proc_data| {
-                    procfs_visible_pid(&self.view, &proc_data.proc)
-                        .map(|pid| pid.to_string().into())
-                })
-                .chain([Cow::Borrowed("self")]),
+                .filter(|identity| identity.has_role::<Tgid>() && identity.public_process().is_ok())
+                .filter_map(|identity| self.view.visible_number(&identity).map(PidNumber::get)),
+            base,
+        ));
+        names
+    }
+
+    fn lookup_child(&self, name: &str, reference: Reference) -> VfsResult<DirEntry> {
+        match self.static_nodes.lookup_child(name) {
+            Ok(ops) => return Ok(make_entry(ops, reference)),
+            Err(VfsError::NotFound) => {}
+            Err(error) => return Err(error),
+        }
+
+        let number = PidNumber::try_from(parse_number(name)?).map_err(|_| VfsError::NotFound)?;
+        let identity = self
+            .view
+            .resolve_identity(number)
+            .map_err(|_| VfsError::NotFound)?;
+        if identity.has_role::<Tgid>() {
+            let process = identity.public_process().map_err(|_| VfsError::NotFound)?;
+            return thread_directory(
+                self.fs.clone(),
+                self.inodes.clone(),
+                identity.live_task().as_ref(),
+                &process,
+                ThreadDirectoryKind::Process,
+                self.view.clone(),
+                reference,
+            );
+        }
+        if !identity.has_role::<Tid>() {
+            return Err(VfsError::NotFound);
+        }
+        let task = identity.live_task().ok_or(VfsError::NotFound)?;
+        thread_directory(
+            self.fs.clone(),
+            self.inodes.clone(),
+            Some(&task),
+            &task.as_thread().proc_data.proc,
+            ThreadDirectoryKind::Thread,
+            self.view.clone(),
+            reference,
         )
     }
 
-    fn lookup_child(&self, name: &str) -> VfsResult<NodeOpsMux> {
-        let (task, path_pid, procfs_pid, proc_data) = if name == "self" {
-            let task = current_user_task();
-            let proc_data = task.as_thread().proc_data.clone();
-            let path_pid =
-                procfs_visible_pid(&self.view, &proc_data.proc).ok_or(VfsError::NotFound)?;
-            (task, path_pid, None, proc_data)
-        } else {
-            let pid = name.parse::<u32>().map_err(|_| VfsError::NotFound)?;
-            let identity = self
-                .view
-                .resolve_process(TgidNumber::try_from(pid).map_err(|_| VfsError::NotFound)?)
-                .map_err(|_| VfsError::NotFound)?;
-            let proc_data = identity.live_data().ok_or(VfsError::NotFound)?;
-            let task = identity.live_task().ok_or(VfsError::NotFound)?;
-            let procfs_pid = Some(pid);
-            (task, pid, procfs_pid, proc_data)
-        };
-        let node = NodeOpsMux::Dir(SimpleDir::new_maker(
-            self.fs.clone(),
-            Arc::new(ThreadDir {
-                fs: self.fs.clone(),
-                task: task.downgrade(),
-                proc_data,
-                path_pid,
-                procfs_pid,
-                view: self.view.clone(),
-            }),
-        ));
-        Ok(node)
+    fn is_cacheable(&self) -> bool {
+        true
     }
 
-    fn is_cacheable(&self) -> bool {
-        false
+    fn is_cacheable_child(&self, name: &str) -> bool {
+        // The static schema is immutable; never let a PID/TID become a positive dentry.
+        self.static_nodes.child_names().any(|entry| entry == name)
+    }
+}
+
+fn current_proc_link(view: &PidView, thread_self: bool) -> VfsResult<String> {
+    let task = try_current_user_task()
+        .map_err(|_| VfsError::BadState)?
+        .ok_or(VfsError::NotFound)?;
+    let thread = task.as_thread();
+    let tgid = procfs_visible_pid(view, &thread.proc_data.proc).ok_or(VfsError::NotFound)?;
+    if thread_self {
+        let tid = view
+            .visible_number(&thread.pid_identity())
+            .ok_or(VfsError::NotFound)?
+            .get();
+        Ok(format!("{tgid}/task/{tid}"))
+    } else {
+        Ok(tgid.to_string())
     }
 }
 
@@ -1974,8 +2269,9 @@ fn mq_sysctl_file(
     min: usize,
     max: usize,
 ) -> Arc<SimpleFile> {
-    SimpleFile::new_regular(
+    proc_file(
         fs.clone(),
+        0o644,
         RwFile::new(move |req| match req {
             SimpleFileOperation::Read => Ok(Some(
                 format!("{}\n", cell.load(Ordering::Relaxed)).into_bytes(),
@@ -2014,8 +2310,9 @@ fn mq_sysctl_file(
 /// these settings. Returning `EOPNOTSUPP` keeps procfs from reporting a limit
 /// that the kernel does not enforce.
 fn unsupported_limit_sysctl_file(fs: &Arc<SimpleFs>, value: &'static str) -> Arc<SimpleFile> {
-    SimpleFile::new_regular(
+    proc_file(
         fs.clone(),
+        0o644,
         RwFile::new(move |operation| match operation {
             SimpleFileOperation::Read => Ok(Some(value)),
             SimpleFileOperation::Write(_) => Err(VfsError::OperationNotSupported),
@@ -2045,8 +2342,9 @@ enum UtsNameField {
 /// ProtectHostname units; ENOENT there aborts every such service start (e.g.
 /// systemd-udevd crash-loops and stalls boot).
 fn uts_name_proc_file(fs: &Arc<SimpleFs>, field: UtsNameField) -> Arc<SimpleFile> {
-    SimpleFile::new_regular(
+    proc_file(
         fs.clone(),
+        0o644,
         RwFile::new(move |req| match req {
             SimpleFileOperation::Read => {
                 let name = {
@@ -2098,15 +2396,146 @@ fn uts_name_proc_file(fs: &Arc<SimpleFs>, field: UtsNameField) -> Arc<SimpleFile
     )
 }
 
-fn builder(fs: Arc<SimpleFs>, view: PidView) -> DirMaker {
+type SysctlEntry = StaticEntry<Arc<SimpleFs>>;
+
+macro_rules! sysctl_entry {
+    ($name:expr, | $fs:ident | $ops:expr) => {
+        StaticEntry {
+            name: $name,
+            make: |$fs, reference| Ok(make_entry(($ops).into(), reference)),
+        }
+    };
+}
+
+macro_rules! sysctl_readonly {
+    ($name:literal, $text:literal) => {
+        sysctl_entry!($name, |fs| proc_file(fs.clone(), 0o444, || Ok($text)))
+    };
+}
+
+fn sysctl_dir(fs: &Arc<SimpleFs>, table: &'static [SysctlEntry]) -> DirMaker {
+    StaticDir::new_maker(fs, fs.clone(), table).expect("valid, distinct sysctl names")
+}
+
+const SYSCTL_ROOT: &[SysctlEntry] = &[
+    sysctl_entry!("kernel", |fs| sysctl_dir(fs, SYSCTL_KERNEL)),
+    sysctl_entry!("vm", |fs| sysctl_dir(fs, SYSCTL_VM)),
+    sysctl_entry!("fs", |fs| sysctl_dir(fs, SYSCTL_FS)),
+    sysctl_entry!("net", |fs| sysctl_dir(fs, SYSCTL_NET)),
+    sysctl_entry!("user", |fs| sysctl_dir(fs, SYSCTL_USER)),
+];
+
+const SYSCTL_KERNEL: &[SysctlEntry] = &[
+    sysctl_entry!("pid_max", |fs| unsupported_limit_sysctl_file(fs, "32768\n")),
+    sysctl_readonly!("osrelease", "6.6.0-starry\n"),
+    sysctl_readonly!("ostype", "Linux\n"),
+    sysctl_entry!("hostname", |fs| uts_name_proc_file(
+        fs,
+        UtsNameField::Hostname
+    )),
+    sysctl_entry!("domainname", |fs| uts_name_proc_file(
+        fs,
+        UtsNameField::Domainname
+    )),
+    sysctl_entry!("random", |fs| sysctl_dir(fs, SYSCTL_RANDOM)),
+    sysctl_readonly!("perf_event_paranoid", "-1\n"),
+    sysctl_readonly!("perf_event_mlock_kb", "516\n"),
+    sysctl_readonly!("perf_event_max_sample_rate", "100000\n"),
+];
+
+const SYSCTL_RANDOM: &[SysctlEntry] = &[StaticEntry {
+    name: "boot_id",
+    make: |fs, reference| {
+        let file = boot_id_proc_file(fs.clone()).ok_or(VfsError::NotFound)?;
+        Ok(make_entry(file.into(), reference))
+    },
+}];
+
+const SYSCTL_VM: &[SysctlEntry] = &[
+    sysctl_readonly!("overcommit_memory", "0\n"),
+    sysctl_entry!("max_map_count", |fs| unsupported_limit_sysctl_file(
+        fs, "65530\n"
+    )),
+];
+
+const SYSCTL_FS: &[SysctlEntry] = &[
+    sysctl_readonly!("file-max", "1048576\n"),
+    sysctl_readonly!("nr_open", "1048576\n"),
+    sysctl_entry!("mqueue", |fs| sysctl_dir(fs, SYSCTL_MQUEUE)),
+];
+
+use crate::ipc::mqueue::{
+    MQ_HARD_MSG_MAX, MQ_HARD_MSGSIZE_MAX, MQ_MIN_MSG_MAX, MQ_MIN_MSGSIZE_MAX, MQ_MSG_DEFAULT,
+    MQ_MSG_MAX, MQ_MSGSIZE_DEFAULT, MQ_MSGSIZE_MAX, MQ_QUEUES_MAX,
+};
+
+const SYSCTL_MQUEUE: &[SysctlEntry] = &[
+    sysctl_entry!("queues_max", |fs| mq_sysctl_file(
+        fs,
+        &MQ_QUEUES_MAX,
+        0,
+        i32::MAX as usize
+    )),
+    sysctl_entry!("msg_max", |fs| mq_sysctl_file(
+        fs,
+        &MQ_MSG_MAX,
+        MQ_MIN_MSG_MAX,
+        MQ_HARD_MSG_MAX
+    )),
+    sysctl_entry!("msgsize_max", |fs| mq_sysctl_file(
+        fs,
+        &MQ_MSGSIZE_MAX,
+        MQ_MIN_MSGSIZE_MAX,
+        MQ_HARD_MSGSIZE_MAX
+    )),
+    sysctl_entry!("msg_default", |fs| mq_sysctl_file(
+        fs,
+        &MQ_MSG_DEFAULT,
+        MQ_MIN_MSG_MAX,
+        MQ_HARD_MSG_MAX
+    )),
+    sysctl_entry!("msgsize_default", |fs| mq_sysctl_file(
+        fs,
+        &MQ_MSGSIZE_DEFAULT,
+        MQ_MIN_MSGSIZE_MAX,
+        MQ_HARD_MSGSIZE_MAX
+    )),
+];
+
+const SYSCTL_NET: &[SysctlEntry] = &[sysctl_entry!("core", |fs| sysctl_dir(fs, SYSCTL_NET_CORE))];
+const SYSCTL_NET_CORE: &[SysctlEntry] = &[sysctl_readonly!("somaxconn", "4096\n")];
+
+const SYSCTL_USER: &[SysctlEntry] = &[
+    sysctl_readonly!("max_user_namespaces", "65536\n"),
+    sysctl_readonly!("max_mnt_namespaces", "65536\n"),
+    sysctl_readonly!("max_pid_namespaces", "65536\n"),
+    sysctl_readonly!("max_net_namespaces", "65536\n"),
+    sysctl_readonly!("max_uts_namespaces", "65536\n"),
+    sysctl_readonly!("max_ipc_namespaces", "65536\n"),
+    sysctl_readonly!("max_cgroup_namespaces", "65536\n"),
+];
+
+fn builder(fs: Arc<SimpleFs>, observer: PidNamespaceRef) -> DirMaker {
+    let view = PidView::new(observer.clone());
     let mut root = DirSchema::new();
+    let self_view = view.clone();
+    root.add(
+        "self",
+        proc_link(fs.clone(), move || current_proc_link(&self_view, false)),
+    );
+    let thread_view = view.clone();
+    root.add(
+        "thread-self",
+        proc_link(fs.clone(), move || current_proc_link(&thread_view, true)),
+    );
     // Test-only control plane for serializing LLVM coverage into guest memory.
     // Production builds do not compile this procfs entry.
     #[cfg(axtest_coverage)]
     root.add(
         "starry-test-coverage",
-        SimpleFile::new_regular(
+        proc_file(
             fs.clone(),
+            0o200,
             RwFile::new(|operation| match operation {
                 SimpleFileOperation::Read => Ok(Some(Vec::new())),
                 SimpleFileOperation::Write(_) => {
@@ -2121,15 +2550,12 @@ fn builder(fs: Arc<SimpleFs>, view: PidView) -> DirMaker {
     // with "Failed to fix up PID 1 environment" when it is missing.
     root.add(
         "cmdline",
-        SimpleFile::new_regular(fs.clone(), || {
+        proc_file(fs.clone(), 0o444, || {
             let cmdline = ax_runtime::hal::boot::bootargs().unwrap_or("");
             Ok(format!("{cmdline}\n"))
         }),
     );
-    root.add(
-        "mounts",
-        mount_table_node(fs.clone(), None, MountTableFormat::Mounts),
-    );
+    root.add("mounts", proc_link(fs.clone(), || Ok("self/mounts")));
     root.add(
         "mountinfo",
         mount_table_node(fs.clone(), None, MountTableFormat::MountInfo),
@@ -2139,7 +2565,7 @@ fn builder(fs: Arc<SimpleFs>, view: PidView) -> DirMaker {
     // can mount; absence (ENOENT) made those probes fail.
     root.add(
         "filesystems",
-        SimpleFile::new_regular(fs.clone(), || {
+        proc_file(fs.clone(), 0o444, || {
             let mut output = String::new();
             for filesystem in ax_fs_ng::filesystem_domain().filesystem_types().list() {
                 if !filesystem.requires_block() {
@@ -2152,26 +2578,26 @@ fn builder(fs: Arc<SimpleFs>, view: PidView) -> DirMaker {
             Ok(output)
         }),
     );
-    root.add("stat", SimpleFile::new_regular(fs.clone(), render_stat));
+    root.add("stat", proc_file(fs.clone(), 0o444, render_stat));
     root.add(
         "diskstats",
-        SimpleFile::new_regular(fs.clone(), || Ok(render_diskstats())),
+        proc_file(fs.clone(), 0o444, || Ok(render_diskstats())),
     );
     root.add(
         "meminfo",
-        SimpleFile::new_regular(fs.clone(), || Ok(render_meminfo())),
+        proc_file(fs.clone(), 0o444, || Ok(render_meminfo())),
     );
     root.add(
         "vmstat",
-        SimpleFile::new_regular(fs.clone(), || Ok(render_vmstat())),
+        proc_file(fs.clone(), 0o444, || Ok(render_vmstat())),
     );
     root.add(
         "cpuinfo",
-        SimpleFile::new_regular(fs.clone(), || Ok(render_cpuinfo())),
+        proc_file(fs.clone(), 0o444, || Ok(render_cpuinfo())),
     );
     root.add(
         "uptime",
-        SimpleFile::new_regular(fs.clone(), || {
+        proc_file(fs.clone(), 0o444, || {
             let up = monotonic_time();
             let secs = up.as_secs();
             let cs = up.subsec_millis() / 10;
@@ -2182,7 +2608,7 @@ fn builder(fs: Arc<SimpleFs>, view: PidView) -> DirMaker {
     );
     root.add(
         "loadavg",
-        SimpleFile::new_regular(fs.clone(), || {
+        proc_file(fs.clone(), 0o444, || {
             let all_tasks = tasks();
             let running = all_tasks
                 .iter()
@@ -2199,14 +2625,14 @@ fn builder(fs: Arc<SimpleFs>, view: PidView) -> DirMaker {
     );
     root.add(
         "meminfo2",
-        SimpleFile::new_regular(fs.clone(), || {
+        proc_file(fs.clone(), 0o444, || {
             let allocator = ax_alloc::global_allocator();
             Ok(format!("{:?}\n", allocator.usages()))
         }),
     );
     root.add(
         "instret",
-        SimpleFile::new_regular(fs.clone(), || {
+        proc_file(fs.clone(), 0o444, || {
             #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
             {
                 Ok(format!("{}\n", riscv::register::instret::read64()))
@@ -2219,196 +2645,12 @@ fn builder(fs: Arc<SimpleFs>, view: PidView) -> DirMaker {
     );
     root.add(
         "interrupts",
-        SimpleFile::new_regular(fs.clone(), || {
+        proc_file(fs.clone(), 0o444, || {
             Ok(format!("0: {}", ax_runtime::diagnostics::timer_irq_count()))
         }),
     );
 
-    root.add("sys", {
-        let mut sys = DirSchema::new();
-
-        sys.add("kernel", {
-            let mut kernel = DirSchema::new();
-
-            kernel.add("pid_max", unsupported_limit_sysctl_file(&fs, "32768\n"));
-            kernel.add(
-                "osrelease",
-                SimpleFile::new_regular(fs.clone(), || Ok("6.6.0-starry\n")),
-            );
-            kernel.add(
-                "ostype",
-                SimpleFile::new_regular(fs.clone(), || Ok("Linux\n")),
-            );
-            kernel.add("hostname", uts_name_proc_file(&fs, UtsNameField::Hostname));
-            kernel.add(
-                "domainname",
-                uts_name_proc_file(&fs, UtsNameField::Domainname),
-            );
-            kernel.add("random", {
-                let mut random = DirSchema::new();
-                if let Some(boot_id) = boot_id_proc_file(fs.clone()) {
-                    random.add("boot_id", boot_id);
-                }
-                SimpleDir::new_maker(fs.clone(), Arc::new(random))
-            });
-
-            // perf knobs the upstream Linux `perf` tool probes at startup.
-            // `perf_event_paranoid` gates how much unprivileged users may
-            // measure; -1 is the most permissive setting (kernel/CPU/tracepoint
-            // events all allowed) so perf can profile freely here.
-            kernel.add(
-                "perf_event_paranoid",
-                SimpleFile::new_regular(fs.clone(), || Ok("-1\n")),
-            );
-            // Per-user locked pages for the perf ring buffer; Linux default.
-            kernel.add(
-                "perf_event_mlock_kb",
-                SimpleFile::new_regular(fs.clone(), || Ok("516\n")),
-            );
-            // Upper bound perf uses to clamp the requested sample frequency (-F).
-            kernel.add(
-                "perf_event_max_sample_rate",
-                SimpleFile::new_regular(fs.clone(), || Ok("100000\n")),
-            );
-
-            SimpleDir::new_maker(fs.clone(), Arc::new(kernel))
-        });
-
-        // /proc/sys/vm — read-only constants several runtimes probe at startup.
-        // `max_map_count` in particular is read by Elasticsearch/Lucene and some
-        // JVMs as a preflight check; its absence (ENOENT) trips those checks.
-        sys.add("vm", {
-            let mut vm = DirSchema::new();
-            vm.add(
-                "overcommit_memory",
-                SimpleFile::new_regular(fs.clone(), || Ok("0\n")),
-            );
-            vm.add(
-                "max_map_count",
-                unsupported_limit_sysctl_file(&fs, "65530\n"),
-            );
-            SimpleDir::new_maker(fs.clone(), Arc::new(vm))
-        });
-
-        // /proc/sys/fs — file-descriptor limits some servers read to size tables.
-        sys.add("fs", {
-            let mut fs_sys = DirSchema::new();
-            fs_sys.add(
-                "file-max",
-                SimpleFile::new_regular(fs.clone(), || Ok("1048576\n")),
-            );
-            fs_sys.add(
-                "nr_open",
-                SimpleFile::new_regular(fs.clone(), || Ok("1048576\n")),
-            );
-            // /proc/sys/fs/mqueue/{queues_max,msg_max,msgsize_max,
-            // msg_default,msgsize_default} — the writable POSIX message-queue
-            // tunables Linux registers in ipc/mq_sysctl.c. Reads return the
-            // live value; writes clamp to the same [min,max] the kernel
-            // enforces and take effect on the next mq_open.
-            fs_sys.add("mqueue", {
-                let mut mqueue = DirSchema::new();
-                mqueue.add(
-                    "queues_max",
-                    mq_sysctl_file(
-                        &fs,
-                        &crate::ipc::mqueue::MQ_QUEUES_MAX,
-                        0,
-                        i32::MAX as usize,
-                    ),
-                );
-                mqueue.add(
-                    "msg_max",
-                    mq_sysctl_file(
-                        &fs,
-                        &crate::ipc::mqueue::MQ_MSG_MAX,
-                        crate::ipc::mqueue::MQ_MIN_MSG_MAX,
-                        crate::ipc::mqueue::MQ_HARD_MSG_MAX,
-                    ),
-                );
-                mqueue.add(
-                    "msgsize_max",
-                    mq_sysctl_file(
-                        &fs,
-                        &crate::ipc::mqueue::MQ_MSGSIZE_MAX,
-                        crate::ipc::mqueue::MQ_MIN_MSGSIZE_MAX,
-                        crate::ipc::mqueue::MQ_HARD_MSGSIZE_MAX,
-                    ),
-                );
-                mqueue.add(
-                    "msg_default",
-                    mq_sysctl_file(
-                        &fs,
-                        &crate::ipc::mqueue::MQ_MSG_DEFAULT,
-                        crate::ipc::mqueue::MQ_MIN_MSG_MAX,
-                        crate::ipc::mqueue::MQ_HARD_MSG_MAX,
-                    ),
-                );
-                mqueue.add(
-                    "msgsize_default",
-                    mq_sysctl_file(
-                        &fs,
-                        &crate::ipc::mqueue::MQ_MSGSIZE_DEFAULT,
-                        crate::ipc::mqueue::MQ_MIN_MSGSIZE_MAX,
-                        crate::ipc::mqueue::MQ_HARD_MSGSIZE_MAX,
-                    ),
-                );
-                SimpleDir::new_maker(fs.clone(), Arc::new(mqueue))
-            });
-            SimpleDir::new_maker(fs.clone(), Arc::new(fs_sys))
-        });
-
-        // /proc/sys/net/core/somaxconn — listen-backlog clamp some servers read.
-        sys.add("net", {
-            let mut net = DirSchema::new();
-            net.add("core", {
-                let mut core = DirSchema::new();
-                core.add(
-                    "somaxconn",
-                    SimpleFile::new_regular(fs.clone(), || Ok("4096\n")),
-                );
-                SimpleDir::new_maker(fs.clone(), Arc::new(core))
-            });
-            SimpleDir::new_maker(fs.clone(), Arc::new(net))
-        });
-
-        // /proc/sys/user/max_*_namespaces — nix checks these to decide
-        // whether namespaces are available for sandboxed builds.
-        sys.add("user", {
-            let mut user = DirSchema::new();
-            user.add(
-                "max_user_namespaces",
-                SimpleFile::new_regular(fs.clone(), || Ok("65536\n")),
-            );
-            user.add(
-                "max_mnt_namespaces",
-                SimpleFile::new_regular(fs.clone(), || Ok("65536\n")),
-            );
-            user.add(
-                "max_pid_namespaces",
-                SimpleFile::new_regular(fs.clone(), || Ok("65536\n")),
-            );
-            user.add(
-                "max_net_namespaces",
-                SimpleFile::new_regular(fs.clone(), || Ok("65536\n")),
-            );
-            user.add(
-                "max_uts_namespaces",
-                SimpleFile::new_regular(fs.clone(), || Ok("65536\n")),
-            );
-            user.add(
-                "max_ipc_namespaces",
-                SimpleFile::new_regular(fs.clone(), || Ok("65536\n")),
-            );
-            user.add(
-                "max_cgroup_namespaces",
-                SimpleFile::new_regular(fs.clone(), || Ok("65536\n")),
-            );
-            SimpleDir::new_maker(fs.clone(), Arc::new(user))
-        });
-
-        SimpleDir::new_maker(fs.clone(), Arc::new(sys))
-    });
+    root.add("sys", sysctl_dir(&fs, SYSCTL_ROOT));
 
     root.add("net", {
         let mut net = DirSchema::new();
@@ -2434,7 +2676,7 @@ fn builder(fs: Arc<SimpleFs>, view: PidView) -> DirMaker {
             let mut usb = DirSchema::new();
             usb.add(
                 "devices",
-                SimpleFile::new_regular(fs.clone(), || Ok(render_proc_bus_usb_devices())),
+                proc_file(fs.clone(), 0o444, || Ok(render_proc_bus_usb_devices())),
             );
             SimpleDir::new_maker(fs.clone(), Arc::new(usb))
         });
@@ -2453,12 +2695,12 @@ fn builder(fs: Arc<SimpleFs>, view: PidView) -> DirMaker {
             let mut dt = DirSchema::new();
             dt.add(
                 "compatible",
-                SimpleFile::new_regular(fs.clone(), move || Ok(compatible.clone())),
+                proc_file(fs.clone(), 0o444, move || Ok(compatible.clone())),
             );
             if let Some(model) = read_dt_root_property("model") {
                 dt.add(
                     "model",
-                    SimpleFile::new_regular(fs.clone(), move || Ok(model.clone())),
+                    proc_file(fs.clone(), 0o444, move || Ok(model.clone())),
                 );
             }
             SimpleDir::new_maker(fs.clone(), Arc::new(dt))
@@ -2490,11 +2732,17 @@ fn builder(fs: Arc<SimpleFs>, view: PidView) -> DirMaker {
         )
     });
 
-    let proc_dir = ProcFsHandler {
-        fs: fs.clone(),
-        view,
-    };
-    SimpleDir::new_maker(fs, Arc::new(proc_dir.chain(root)))
+    ProcDirectory::maker(
+        fs.clone(),
+        0o555,
+        ProcRootDir {
+            fs,
+            inodes: Arc::new(ProcInodes::new()),
+            static_nodes: root,
+            observer,
+            view,
+        },
+    )
 }
 
 pub struct SeqWriter<W: core::fmt::Write> {

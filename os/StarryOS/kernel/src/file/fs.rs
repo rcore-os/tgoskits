@@ -32,33 +32,31 @@ use crate::{
 // FusionIO/directFS atomic-write toggle used by MySQL.
 const DFS_IOCTL_ATOMIC_WRITE_SET: u32 = 0x4004_9502;
 
-pub fn with_fs<R>(
-    dirfd: c_int,
-    f: impl FnOnce(&mut FsContext) -> StarryResult<R>,
-) -> StarryResult<R> {
-    let fs_context = ax_fs_ng::vfs::current_fs_context();
-    let mut fs = fs_context.lock();
+pub fn with_fs<R>(dirfd: c_int, f: impl FnOnce(&FsContext) -> StarryResult<R>) -> StarryResult<R> {
+    f(&fs_snapshot(dirfd)?)
+}
+
+/// Takes the context before invoking inode operations.
+pub(crate) fn current_fs_snapshot() -> FsContext {
+    let fs = ax_fs_ng::vfs::current_fs_context().lock().clone();
+    fs.with_link_resolver(crate::pseudofs::starry_link_resolver)
+}
+
+pub(crate) fn fs_snapshot(dirfd: c_int) -> StarryResult<FsContext> {
+    let fs = current_fs_snapshot();
     if dirfd == AT_FDCWD {
-        f(&mut fs)
+        Ok(fs)
     } else {
         let directory = Directory::from_fd(dirfd)?;
-        f(&mut fs.with_dirfd(directory.inner().clone())?)
+        Ok(fs.with_dirfd(super::path_identity::current_location(directory.inner()))?)
     }
 }
 
-/// Captures the pathname start and root before invoking inode operations.
 pub(crate) fn with_fs_snapshot<R>(
     dirfd: c_int,
     f: impl FnOnce(&FsContext) -> StarryResult<R>,
 ) -> StarryResult<R> {
-    let fs_context = ax_fs_ng::vfs::current_fs_context();
-    let fs = fs_context.lock().clone();
-    if dirfd == AT_FDCWD {
-        f(&fs)
-    } else {
-        let directory = Directory::from_fd(dirfd)?;
-        f(&fs.with_dirfd(directory.inner().clone())?)
-    }
+    f(&fs_snapshot(dirfd)?)
 }
 
 pub enum ResolveAtResult {

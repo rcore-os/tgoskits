@@ -833,6 +833,12 @@ impl AddrSpace {
         self.executable_file = Some(Arc::new(file));
     }
 
+    pub(crate) fn executable_location(&self) -> Option<axfs_ng_vfs::Location> {
+        self.executable_file
+            .as_ref()
+            .map(|file| file.location().clone())
+    }
+
     /// Ends VMA mount use and file exclusion independently of physical reclaim.
     /// Returned leases must be destroyed after releasing the MM metadata lock.
     fn take_file_accesses(
@@ -2567,13 +2573,11 @@ impl AddrSpace {
             return None;
         }
         let mut fragment = None;
-        self.vma_root.for_each_overlapping_entry(
-            VirtAddrRange::new(cursor, end),
-            |entry| {
+        self.vma_root
+            .for_each_overlapping_entry(VirtAddrRange::new(cursor, end), |entry| {
                 fragment = entry.advice_fragment(cursor, end);
                 false
-            },
-        );
+            });
         fragment
     }
 
@@ -2624,10 +2628,7 @@ impl AddrSpace {
     }
 
     /// Collects only shared-file records intersecting a mutation range.
-    pub(crate) fn shared_file_vmas_in(
-        &self,
-        range: VirtAddrRange,
-    ) -> Vec<SharedFileVmaRecord> {
+    pub(crate) fn shared_file_vmas_in(&self, range: VirtAddrRange) -> Vec<SharedFileVmaRecord> {
         let mut records = Vec::new();
         self.vma_root.for_each_overlapping_entry(range, |entry| {
             if let Some(record) = entry.shared_file_record() {
@@ -6457,8 +6458,7 @@ impl AddrSpace {
         mut plan: PageFaultPlan,
         mm_pin: Option<&MmPin>,
     ) -> Result<PreparedPageFault, FaultResult> {
-        let mut materialization =
-            Self::prepare_fault_materialization(&plan, mm_pin, plan.request)?;
+        let mut materialization = Self::prepare_fault_materialization(&plan, mm_pin, plan.request)?;
         let installed_owner = materialization.owner().and_then(|owner| {
             (owner.transition == PteOwnerTransition::Installed).then_some((
                 owner.va,

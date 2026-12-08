@@ -126,6 +126,10 @@ impl Signalfd {
 }
 
 impl FileLike for Signalfd {
+    fn open_flags(&self) -> u32 {
+        linux_raw_sys::general::O_RDWR
+    }
+
     fn validate_write_access(&self) -> StarryResult {
         // Linux rejects signalfd writes because the descriptor has no write
         // operation. This check precedes user-buffer validation, so EINVAL
