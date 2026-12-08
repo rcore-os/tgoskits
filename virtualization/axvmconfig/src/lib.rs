@@ -298,6 +298,11 @@ pub struct VMBaseConfig {
     ///   each mask must be non-zero, fit the host CPU width, and select one host CPU.
     ///   Other scheduler paths may support masks selecting multiple physical CPUs.
     pub phys_cpu_sets: Option<Vec<usize>>,
+    /// AArch64 vCPU indices that may run the virtual timer on the local GICv3
+    /// hardware. Each must be pinned to a host CPU unused by the other vCPUs
+    /// of this VM. Reserve those CPUs in the deployment for latency isolation.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub direct_timer_vcpus: Vec<usize>,
 }
 
 /// The configuration structure for the guest VM kernel.

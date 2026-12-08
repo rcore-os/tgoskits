@@ -24,6 +24,10 @@ mod physical;
 pub(crate) use host::prepare;
 pub(crate) use physical::AssignedSpiRoutes;
 
+pub(super) fn local_ppi_is_live(index: usize, _irq_guard: &super::policy::ArmHostIrqGuard) -> bool {
+    cpu_interface::local_ppi_is_live(index)
+}
+
 pub(super) fn try_with_gic<T>(
     operation: &'static str,
     f: impl FnOnce(&mut rdif_intc::Intc) -> T,

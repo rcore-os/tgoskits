@@ -10,7 +10,7 @@ use std::{
 };
 
 use aarch64_cpu_ext::registers::{CNTPCT_EL0, Readable};
-use arm_vgic::{GicV3Native, GicVcpuId, PpiId, VgicResult};
+use arm_vgic::{GicV3Native, GicV3VcpuBinding, GicVcpuId, LoadedLocalPpi, PpiId, VgicResult};
 use ax_std::os::arceos::sync::RawSpinLock;
 
 use crate::{
@@ -201,6 +201,43 @@ impl Aarch64TimerBinding {
         self.host_activation
             .lock_irqsave()
             .is_none_or(|activation| activation.owner_cpu == current_cpu)
+    }
+
+    /// Moves the local timer acknowledgement into a single live VGIC image.
+    ///
+    /// The canonical retirement callback sees no physical token while GIC
+    /// hardware owns it. If the guest cannot take the hardware-backed LR,
+    /// return the activation to the software path before entering.
+    pub(in crate::arch::aarch64) fn load_guest_interface<'binding>(
+        &self,
+        interface: &'binding GicV3VcpuBinding,
+    ) -> VgicResult<Option<LoadedTimerPpi<'binding>>> {
+        let Some(host_ppi) = u8::try_from(self.host_virtual_timer_intid)
+            .ok()
+            .and_then(|id| PpiId::new(id).ok())
+        else {
+            return interface.load().map(|()| None);
+        };
+        let activation = self.host_activation.lock_irqsave().take();
+        let Some(activation) = activation else {
+            return interface.load().map(|()| None);
+        };
+        if activation.owner_cpu != default_host().this_cpu_id() {
+            *self.host_activation.lock_irqsave() = Some(activation);
+            return interface.load().map(|()| None);
+        }
+
+        let mapping = interface.load_with_local_ppi(self.virtual_ppi, host_ppi);
+        match mapping {
+            Ok(Some(mapping)) => Ok(Some(LoadedTimerPpi {
+                activation,
+                mapping,
+            })),
+            other => {
+                *self.host_activation.lock_irqsave() = Some(activation);
+                other.map(|_| None)
+            }
+        }
     }
 
     /// Claims one acknowledged host CNTV PPI without deactivating it.
@@ -442,6 +479,41 @@ impl Aarch64TimerBinding {
                 activation.owner_cpu
             ),
         })
+    }
+}
+
+/// Couples the physical acknowledgement with the live list register that
+/// retires it. Both must be resolved on the CPU that acknowledged the PPI.
+pub(in crate::arch::aarch64) struct LoadedTimerPpi<'binding> {
+    activation: HostTimerActivation,
+    mapping: LoadedLocalPpi<'binding>,
+}
+
+impl LoadedTimerPpi<'_> {
+    pub(in crate::arch::aarch64) fn save(
+        self,
+        timer: &Aarch64TimerBinding,
+        irq_guard: &super::super::policy::ArmHostIrqGuard,
+        new_acknowledgement: Option<usize>,
+    ) -> VgicResult {
+        let live =
+            super::super::gic::local_ppi_is_live(self.mapping.list_register_index(), irq_guard);
+        let result = self.mapping.save();
+
+        // A new acknowledge of this banked PPI can only occur after hardware
+        // retires the old activation. It must never be deactivated by old-LR
+        // cleanup, even when saving the interface fails.
+        if live
+            && !new_acknowledgement.is_some_and(|token| {
+                super::super::gic::host_irq_intid(token) == timer.host_virtual_timer_intid
+            })
+        {
+            // The saved vCPU now owns a software LR. Release the physical
+            // activation even if the save failed, so a withdrawn pending LR
+            // cannot suppress the next hardware timer assertion.
+            super::super::gic::deactivate_host_irq(self.activation.token);
+        }
+        result
     }
 }
 

@@ -190,6 +190,11 @@ pub(crate) struct AxVM {
 
 impl AxVM {
     pub(crate) fn new(mut config: AxVMConfig, ports: RuntimeAccessPorts) -> AxVmResult<Self> {
+        if !cfg!(target_arch = "aarch64") && !config.phys_cpu_ls.direct_timer_vcpus().is_empty() {
+            return Err(crate::AxVmError::invalid_config(
+                "direct_timer_vcpus requires an AArch64 GICv3 host",
+            ));
+        }
         let fw_cfg_payload = Arc::new(FwCfgPayloadSlot::new());
         let resources = crate::arch::current::CurrentArch::create_vm_resources(
             &mut config,

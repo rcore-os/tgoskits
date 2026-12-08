@@ -658,7 +658,7 @@ impl<A: VmArchVcpuOps> AxVCpu<A> {
     /// backend uses that interval to switch host-owned syscall MSRs.
     pub(crate) fn run_loaded(
         &mut self,
-        retry_before_entry: impl FnOnce() -> bool,
+        mut retry_before_entry: impl FnMut() -> bool,
     ) -> AxVmResult<VcpuRunResult<A::Exit>> {
         self.transition_state(VmVcpuState::Ready, VmVcpuState::Running)?;
         self.with_state_transition(VmVcpuState::Running, VmVcpuState::Ready, |vcpu| {
@@ -673,7 +673,7 @@ impl<A: VmArchVcpuOps> AxVCpu<A> {
                 return Ok(VcpuRunResult::ExitRequested);
             }
             vcpu.arch_vcpu
-                .run()
+                .run_with_reentry(|| !retry_before_entry() && !guest_entry.exit_requested())
                 .map(VcpuRunResult::VmExit)
                 .map_err(|error| map_vcpu_backend_error("run vCPU", error))
         })

@@ -566,6 +566,13 @@ fn clear_v3_cpu_interface(lr_count: usize) {
     instruction_sync_barrier();
 }
 
+/// Observes the mapped PPI before the host saves and clears the live LRs.
+pub(super) fn local_ppi_is_live(index: usize) -> bool {
+    data_sync_barrier();
+    instruction_sync_barrier();
+    ICH_ELRSR_EL2.read(ICH_ELRSR_EL2::STATUS) & (1 << index) == 0
+}
+
 fn live_v3_list_registers(count: usize) -> u16 {
     let implemented = (1u32 << count) - 1;
     (!(ICH_ELRSR_EL2.read(ICH_ELRSR_EL2::STATUS) as u32) & implemented) as u16

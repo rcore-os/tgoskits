@@ -13,7 +13,7 @@ use core::ops::Deref;
 
 use ax_sync::RawSpinLock;
 use axdevice_base::{InterruptControllerId, ItsId};
-pub use binding::GicV3VcpuBinding;
+pub use binding::{GicV3VcpuBinding, LoadedLocalPpi};
 use its_service::ItsService;
 use slots::{CanonicalMap, CanonicalSet};
 pub use state::PhysicalRecordFailure;

@@ -514,9 +514,14 @@ pub(crate) struct AxvmArmVcpu {
     vgic: Option<GicV3Native>,
     vgic_binding: Option<GicV3VcpuBinding>,
     timer_binding: Option<Arc<vtimer::Aarch64TimerBinding>>,
+    direct_timer_cpu: Option<usize>,
 }
 
 impl AxvmArmVcpu {
+    fn set_direct_timer_cpu(&mut self, cpu: Option<usize>) {
+        self.direct_timer_cpu = cpu;
+    }
+
     pub(crate) fn attach_vgic(
         &mut self,
         vgic: GicV3Native,
@@ -657,16 +662,79 @@ impl AxvmArmVcpu {
         })
     }
 
-    fn accept_host_timer_irq(&self, token: usize) -> bool {
-        self.timer_binding
-            .as_ref()
-            .is_some_and(|binding| binding.accept_host_irq(token))
-    }
-
     fn has_pending_interrupt(&self) -> AxVmResult<bool> {
         self.binding()?.has_pending_interrupt().map_err(|error| {
             crate::AxVmError::interrupt_controller("query pending virtual interrupt", error)
         })
+    }
+
+    /// Switches the guest once, resolving timer and GIC ownership before the
+    /// caller may start another entry on the same pinned host CPU.
+    fn run_entry<const DIRECT_TIMER: bool>(
+        &mut self,
+        irq_guard: &ArmHostIrqGuard,
+    ) -> BackendResult<(ArmVmExit, bool)> {
+        let binding = self
+            .vgic_binding
+            .as_ref()
+            .ok_or(BackendError::InvalidState)?;
+        let timer = self
+            .timer_binding
+            .as_ref()
+            .ok_or(BackendError::InvalidState)?;
+        let local_ppi = if DIRECT_TIMER {
+            arm_result(self.inner.configure_timer_wait(true))?;
+            vgic_backend_result(timer.load_guest_interface(binding))?
+        } else {
+            vgic_backend_result(binding.load())?;
+            None
+        };
+
+        let run_result = arm_result(self.inner.run(irq_guard));
+        let timer_result = self.synchronize_timer();
+        let acknowledged = match &run_result {
+            Ok(ArmRunExit::HostInterrupt(token)) => *token,
+            _ => None,
+        };
+        let save_result = match local_ppi {
+            Some(ppi) => vgic_backend_result(ppi.save(timer, irq_guard, acknowledged)),
+            None => vgic_backend_result(binding.save()),
+        };
+
+        // Resolve every acknowledge while pinned, including on the error path.
+        // The earlier LR is already saved, so a new activation of the same
+        // physical timer cannot accidentally retire the old virtual delivery.
+        let run_result = run_result.and_then(|exit| match exit {
+            ArmRunExit::Guest(exit) => Ok((exit, false)),
+            ArmRunExit::HostInterrupt(token) => {
+                let mut local_timer_irq = false;
+                if let Some(token) = token {
+                    if !DIRECT_TIMER || (timer_result.is_ok() && save_result.is_ok()) {
+                        local_timer_irq = timer.accept_host_irq(token);
+                    }
+                    if !local_timer_irq {
+                        gic::route_acknowledged_host_irq(token).map_err(|error| {
+                            error!("failed to route acknowledged host IRQ: {error:?}");
+                            BackendError::InvalidState
+                        })?;
+                    }
+                }
+                Ok((ArmVmExit::Nothing, local_timer_irq))
+            }
+        });
+        match run_result {
+            Ok(outcome) => {
+                timer_result?;
+                save_result?;
+                Ok(outcome)
+            }
+            Err(error) => {
+                if let Err(save_error) = save_result {
+                    warn!("failed to save VGIC state after vCPU run error: {save_error}");
+                }
+                Err(error)
+            }
+        }
     }
 }
 
@@ -685,6 +753,7 @@ impl VmArchVcpuOps for AxvmArmVcpu {
             vgic: None,
             vgic_binding: None,
             timer_binding: None,
+            direct_timer_cpu: None,
         })
     }
 
@@ -704,46 +773,30 @@ impl VmArchVcpuOps for AxvmArmVcpu {
     }
 
     fn run(&mut self) -> BackendResult<Self::Exit> {
-        let binding = self
-            .vgic_binding
-            .as_ref()
-            .ok_or(BackendError::InvalidState)?;
-        let host_irq_guard = ArmHostIrqGuard::mask();
-        vgic_backend_result(binding.load())?;
-        let run_result = arm_result(self.inner.run(&host_irq_guard));
-        let timer_result = self.synchronize_timer();
-        let save_result = VcpuLocalInterrupts::save_exit(self);
-        // IRQ tokens are CPU-local resources, not durable guest exits. Resolve
-        // them even when timer/VGIC saving fails, while the original IRQ mask
-        // and CPU binding are still held.
-        let run_result = run_result.and_then(|exit| match exit {
-            ArmRunExit::Guest(exit) => Ok(exit),
-            ArmRunExit::HostInterrupt(token) => {
-                if let Some(token) = token
-                    && !self.accept_host_timer_irq(token)
-                {
-                    gic::route_acknowledged_host_irq(token).map_err(|error| {
-                        error!("failed to route acknowledged host IRQ: {error:?}");
-                        BackendError::InvalidState
-                    })?;
-                }
-                Ok(ArmVmExit::Nothing)
-            }
-        });
-        drop(host_irq_guard);
-        match run_result {
-            Ok(exit) => {
-                timer_result?;
-                save_result?;
-                Ok(exit)
-            }
-            Err(error) => {
-                if let Err(save_error) = save_result {
-                    warn!("failed to save VGIC state after vCPU run error: {save_error}");
-                }
-                Err(error)
-            }
+        let irq_guard = ArmHostIrqGuard::mask();
+        self.run_entry::<false>(&irq_guard).map(|(exit, _)| exit)
+    }
+
+    fn run_with_reentry(
+        &mut self,
+        mut can_reenter: impl FnMut() -> bool,
+    ) -> BackendResult<Self::Exit> {
+        let Some(owner_cpu) = self.direct_timer_cpu else {
+            return self.run();
+        };
+        let irq_guard = ArmHostIrqGuard::mask();
+        if owner_cpu != crate::host::task::current_cpu_id() {
+            arm_result(self.inner.configure_timer_wait(false))?;
+            return self.run_entry::<false>(&irq_guard).map(|(exit, _)| exit);
         }
+        let (exit, local_timer_irq) = self.run_entry::<true>(&irq_guard)?;
+
+        // One direct reentry keeps the same CPU and guest-mode publication.
+        // All other exits return to the runtime to service lifecycle and work.
+        if local_timer_irq && can_reenter() {
+            return self.run_entry::<true>(&irq_guard).map(|(exit, _)| exit);
+        }
+        Ok(exit)
     }
 
     fn bind(&mut self) -> BackendResult {

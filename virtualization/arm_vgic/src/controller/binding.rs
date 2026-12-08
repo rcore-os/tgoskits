@@ -6,7 +6,38 @@ use super::{
     ControllerState, CpuInterfacePhase, GicV3Native,
     state::{DeliveryRetirement, LoadPathFailure, RetirementBatch},
 };
-use crate::{CpuInterfaceState, GicVcpuId, IntId, VgicError, VgicResult, backend_result};
+use crate::{
+    CpuInterfaceState, GicVcpuId, HostGicVersion, IntId, InterruptState, ListRegisterBacking,
+    ListRegisterState, PhysicalIrqId, PpiId, VgicError, VgicResult, backend_result,
+};
+
+/// The private PPI borrowed by one loaded GICv3 CPU interface.
+///
+/// The owner must save this exact interface on the same CPU before leaving
+/// the pinned, IRQ-masked scope. The canonical delivery remains software-owned
+/// and only the live LR borrows the acknowledged physical PPI.
+#[must_use = "save the CPU interface and resolve the physical PPI before leaving the CPU"]
+pub struct LoadedLocalPpi<'binding> {
+    binding: &'binding GicV3VcpuBinding,
+    _cpu_local: core::marker::PhantomData<*mut ()>,
+    index: usize,
+    software: ListRegisterState,
+    hardware: ListRegisterState,
+}
+
+impl LoadedLocalPpi<'_> {
+    /// Returns the LR index for observing whether hardware retired the PPI.
+    pub const fn list_register_index(&self) -> usize {
+        self.index
+    }
+
+    /// Saves the borrowed CPU interface, restoring any live delivery as a
+    /// software LR. The caller resolves the physical activation before
+    /// releasing the CPU pin and IRQ mask.
+    pub fn save(self) -> VgicResult {
+        self.binding.save_inner(Some(self))
+    }
+}
 
 /// Per-vCPU lifecycle handle returned by `attach_vcpu`.
 #[must_use = "dropping the binding detaches the vCPU from its Redistributor"]
@@ -54,6 +85,33 @@ impl GicV3VcpuBinding {
 
     /// Restores ICH state and refills empty LRs.
     pub fn load(&self) -> VgicResult {
+        self.load_inner(None).map(|_| ())
+    }
+
+    /// Loads the GICv3 interface with an acknowledged local PPI if its
+    /// corresponding pending level interrupt occupies an LR.
+    ///
+    /// The caller retains the physical activation if no mapping is installed.
+    /// It must save any installed mapping through [LoadedLocalPpi::save].
+    pub fn load_with_local_ppi(
+        &self,
+        guest: PpiId,
+        host: PpiId,
+    ) -> VgicResult<Option<LoadedLocalPpi<'_>>> {
+        if self.controller.inner.backend.capabilities().host_version() != HostGicVersion::V3 {
+            return Err(VgicError::NativeState {
+                operation: "load local physical PPI",
+                vcpu: Some(self.vcpu.raw()),
+                intid: Some(IntId::Ppi(guest)),
+                reason: "local PPI mapping requires GICv3",
+                kind: crate::StateErrorKind::InvalidState,
+                detail: crate::NativeStateDetail::None,
+            });
+        }
+        self.load_inner(Some((guest, host)))
+    }
+
+    fn load_inner(&self, ppi: Option<(PpiId, PpiId)>) -> VgicResult<Option<LoadedLocalPpi<'_>>> {
         // The attach and conflict checks run in short guards so their errors
         // are formatted only after the canonical raw lock is released.
         let attach = {
@@ -85,13 +143,14 @@ impl GicV3VcpuBinding {
                 }
             }
         };
-        let state = match load_outcome {
+        let mut state = match load_outcome {
             Ok(state) => state,
             Err((failure, rollback)) => {
                 rollback.map_err(LoadPathFailure::into_vgic_error)?;
                 return Err(failure.into_vgic_error());
             }
         };
+        let mapped = ppi.and_then(|(guest, host)| map_local_ppi(self, &mut state, guest, host));
         if let Err(error) = backend_result(
             self.controller
                 .inner
@@ -107,12 +166,19 @@ impl GicV3VcpuBinding {
             rollback.map_err(LoadPathFailure::into_vgic_error)?;
             return Err(error);
         }
-        Ok(())
+        Ok(mapped)
     }
 
     /// Saves ICH state after guest execution.
     pub fn save(&self) -> VgicResult {
+        self.save_inner(None)
+    }
+
+    fn save_inner(&self, mapping: Option<LoadedLocalPpi<'_>>) -> VgicResult {
         let mut saved = self.cpu_interface_snapshot()?;
+        if let Some(mapping) = &mapping {
+            saved.list_registers_mut()[mapping.index] = Some(mapping.hardware);
+        }
         let save_result = backend_result(
             self.controller
                 .inner
@@ -125,6 +191,13 @@ impl GicV3VcpuBinding {
             self.controller_state()
                 .set_cpu_interface_phase(self.vcpu, CpuInterfacePhase::Idle);
             return Err(error);
+        }
+        if let Some(mapping) = mapping
+            && let Some(live) = &mut saved.list_registers_mut()[mapping.index]
+        {
+            let state = live.state();
+            *live = mapping.software;
+            live.set_state(state);
         }
         // The batch lives on the stack, so the merge below never reaches the
         // allocator while raw state is locked.
@@ -373,6 +446,46 @@ impl GicV3VcpuBinding {
             None => Ok(()),
         }
     }
+}
+
+fn map_local_ppi<'binding>(
+    binding: &'binding GicV3VcpuBinding,
+    state: &mut CpuInterfaceState,
+    guest: PpiId,
+    host: PpiId,
+) -> Option<LoadedLocalPpi<'binding>> {
+    // Split deactivation requires the trapped DIR path. Keep it software
+    // backed, as well as pending work already folded into an active LR.
+    if state.icc_control() != 0 {
+        return None;
+    }
+    for (index, slot) in state.list_registers_mut().iter_mut().enumerate() {
+        let Some(software) = *slot else {
+            continue;
+        };
+        if software.intid() != IntId::Ppi(guest)
+            || software.backing() != ListRegisterBacking::Software
+            || !software.maintenance_on_eoi()
+            || software.state() != InterruptState::Pending
+        {
+            continue;
+        }
+        let hardware = ListRegisterState::new_physical(
+            software.intid(),
+            software.priority(),
+            software.state(),
+            PhysicalIrqId::new(u64::from(host.raw())),
+        );
+        *slot = Some(hardware);
+        return Some(LoadedLocalPpi {
+            binding,
+            _cpu_local: core::marker::PhantomData,
+            index,
+            software,
+            hardware,
+        });
+    }
+    None
 }
 
 #[cfg(test)]
