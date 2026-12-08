@@ -1,6 +1,7 @@
 //! User task management.
 
 mod allocation;
+#[cfg(feature = "tracing")]
 mod bounded_stack;
 mod cgroup_exit_invariant;
 mod cred;
@@ -92,8 +93,10 @@ pub struct ProcessData {
     /// Address-space publication and release state.
     memory: ProcessMemoryState,
     /// Per-process uprobe manager.
+    #[cfg(feature = "tracing")]
     pub uprobe_manager: crate::kprobe::KprobeManager,
     /// Per-process uprobe point list.
+    #[cfg(feature = "tracing")]
     pub uprobe_point_list: Mutex<crate::kprobe::KprobePointList>,
     /// Immutable namespace snapshot published under a short IRQ-safe lock.
     pub(crate) nsproxy: RawSpinLock<Arc<NsProxy>>,
@@ -209,7 +212,9 @@ impl ProcessData {
             image: ProcessImageState::new(image),
             memory: ProcessMemoryState::new(aspace, shared_memory),
             wait,
+            #[cfg(feature = "tracing")]
             uprobe_manager: crate::kprobe::KprobeManager::new(),
+            #[cfg(feature = "tracing")]
             uprobe_point_list: Mutex::new(crate::kprobe::KprobePointList::new()),
             policy: ProcessPolicyState::new(),
             accounting: ProcessAccountingState::new(),

@@ -467,7 +467,7 @@ pub fn sys_mmap(
     // any per-task perf event monitoring this task so `perf report` can symbolize
     // its samples. The perf ring itself is mapped PROT_READ|WRITE (no EXEC), so it
     // is naturally excluded; anonymous executable maps (no file) too.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(feature = "tracing", target_arch = "aarch64"))]
     if permission_flags.contains(MmapProt::EXEC)
         && let Some(ref file) = file
     {

@@ -202,6 +202,7 @@ pub fn new_user_task(
                     }
                 }
                 ReturnReason::PageFault(addr, flags) => {
+                    #[cfg(feature = "tracing")]
                     crate::perf::sw::on_page_fault(thr, true);
                     handle_user_page_fault(thr, addr, flags, &uctx);
                 }
@@ -315,6 +316,7 @@ fn handle_user_exception(
     // faulting address it fixes up `uctx` (sets the
     // out-of-line PC + single-step, or restores PC after the
     // step) and we resume directly. If not, fall through.
+    #[cfg(feature = "tracing")]
     match kind {
         ExceptionKind::Breakpoint
             if crate::uprobe::break_uprobe_handler(current, uctx).is_some() =>

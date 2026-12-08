@@ -32,14 +32,18 @@ mod cgroup;
 mod config;
 mod cpu_capabilities;
 mod device;
+#[cfg(feature = "tracing")]
 mod ebpf;
 mod error;
 mod file;
 mod ipc;
+#[cfg(feature = "kmod")]
 mod kmod;
+#[cfg(feature = "tracing")]
 pub mod kprobe;
 mod mm;
 mod namespace;
+#[cfg(feature = "tracing")]
 mod perf;
 mod pseudofs;
 mod rdrive_osal;
@@ -48,8 +52,10 @@ mod sync;
 mod syscall;
 mod task;
 mod time;
+#[cfg(feature = "tracing")]
 mod tracepoint;
 mod trap;
+#[cfg(feature = "tracing")]
 mod uprobe;
 
 #[cfg(all(test, axtest))]

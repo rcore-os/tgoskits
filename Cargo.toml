@@ -306,7 +306,7 @@ sdmmc-protocol = { version = "0.5", path = "drivers/blk/sdmmc-protocol", default
 starfive-jh7110-dwmmc = { version = "0.1", path = "drivers/blk/starfive-jh7110-dwmmc", default-features = false }
 smoltcp = { version = "0.13.1", default-features = false }
 starry-kernel = { version = "0.12", path = "os/StarryOS/kernel" }
-starry-signal = { version = "0.10", path = "os/StarryOS/signal" }
+starry-signal = { version = "0.10", path = "os/StarryOS/signal", default-features = false }
 starry-vm = { version = "0.6", path = "os/StarryOS/vm" }
 httpboot-protocol = { version = "0.6.0", default-features = false, features = ["alloc", "json"] }
 x86_vlapic = { version = "0.5", path = "virtualization/x86_vlapic" }

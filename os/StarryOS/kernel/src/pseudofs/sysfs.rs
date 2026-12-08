@@ -674,7 +674,13 @@ fn cpu_directory(fs: Arc<SimpleFs>, cpu: usize) -> DirMaker {
     identification.add(
         "midr_el1",
         sysfs_file(fs.clone(), move || {
+            #[cfg(feature = "tracing")]
             let midr = crate::perf::cpu_midr(cpu);
+            #[cfg(not(feature = "tracing"))]
+            let midr: u64 = {
+                let _ = cpu;
+                0
+            };
             Ok(format!("{midr:016x}\n"))
         }),
     );

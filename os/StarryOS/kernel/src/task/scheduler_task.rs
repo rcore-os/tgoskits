@@ -369,11 +369,13 @@ impl UserTaskIrqView {
     }
 
     /// Pushes one return-probe instance without allocation or recursive spin.
+    #[cfg(feature = "tracing")]
     pub(crate) fn push_kretprobe(&self, instance: kprobe::retprobe::RetprobeInstance) {
         self.extension().thread.push_kretprobe(instance);
     }
 
     /// Pops one return-probe instance without allocation or recursive spin.
+    #[cfg(feature = "tracing")]
     pub(crate) fn pop_kretprobe(&self) -> kprobe::retprobe::RetprobeInstance {
         self.extension().thread.pop_kretprobe()
     }
@@ -513,9 +515,9 @@ impl UserThreadInitialSchedulerState {
 pub struct UserThreadOptions {
     name: String,
     scheduler_state: UserThreadInitialSchedulerState,
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(all(feature = "fp-simd", target_arch = "riscv64"))]
     fp_state: Option<ax_cpu::registers::FpState>,
-    #[cfg(not(target_arch = "riscv64"))]
+    #[cfg(all(feature = "fp-simd", not(target_arch = "riscv64")))]
     fp_initialization: FpInitialization,
 }
 
@@ -526,9 +528,9 @@ impl UserThreadOptions {
         Ok(Self {
             name: super::allocation::try_string(name)?,
             scheduler_state: UserThreadInitialSchedulerState::default_user(),
-            #[cfg(target_arch = "riscv64")]
+            #[cfg(all(feature = "fp-simd", target_arch = "riscv64"))]
             fp_state: None,
-            #[cfg(not(target_arch = "riscv64"))]
+            #[cfg(all(feature = "fp-simd", not(target_arch = "riscv64")))]
             fp_initialization: FpInitialization::Default,
         })
     }
@@ -540,21 +542,21 @@ impl UserThreadOptions {
     }
 
     /// Supplies the RISC-V FP image and FS state saved by clone.
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(all(feature = "fp-simd", target_arch = "riscv64"))]
     pub fn with_fp_state(mut self, state: ax_cpu::registers::FpState) -> Self {
         self.fp_state = Some(state);
         self
     }
 
     /// Captures the current hardware FP owner during resource preparation.
-    #[cfg(not(target_arch = "riscv64"))]
+    #[cfg(all(feature = "fp-simd", not(target_arch = "riscv64")))]
     pub fn inherit_current_fp(mut self) -> Self {
         self.fp_initialization = FpInitialization::InheritCurrent;
         self
     }
 }
 
-#[cfg(not(target_arch = "riscv64"))]
+#[cfg(all(feature = "fp-simd", not(target_arch = "riscv64")))]
 enum FpInitialization {
     Default,
     InheritCurrent,
@@ -599,12 +601,12 @@ where
         builder = builder.affinity(affinity);
     }
     let runtime_options = ax_std::os::arceos::thread::UserContextOptions::new(address_space);
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(all(feature = "fp-simd", target_arch = "riscv64"))]
     let runtime_options = match options.fp_state {
         Some(fp) => runtime_options.with_fp_state(fp),
         None => runtime_options,
     };
-    #[cfg(not(target_arch = "riscv64"))]
+    #[cfg(all(feature = "fp-simd", not(target_arch = "riscv64")))]
     let runtime_options = match options.fp_initialization {
         FpInitialization::InheritCurrent => runtime_options.inherit_current_fp(),
         FpInitialization::Default => runtime_options,
@@ -770,7 +772,7 @@ unsafe extern "Rust" fn starry_user_task_exit(_data: usize, _thread: scheduler::
     // Normal Linux task exit already released these counters before fd
     // teardown. This idempotent scheduler-lifetime fence also covers a
     // prepared thread whose publication failed after perf inheritance.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(feature = "tracing", target_arch = "aarch64"))]
     {
         let extension = unsafe { extension_data_from_raw(_data) };
         crate::perf::task::on_scheduler_task_exit(&extension.thread);
@@ -792,7 +794,7 @@ unsafe extern "Rust" fn starry_user_task_scheduler_tick(
 ) -> scheduler::runtime::service::SchedulerTickWorkDisposition {
     let extension = unsafe { extension_data_from_raw(data) };
     extension.thread.sample_scheduler_tick_cpu_time(observed_ns);
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(feature = "tracing", target_arch = "aarch64"))]
     crate::perf::task::perf_sched_tick(&extension.thread);
     super::signal::queue_rttime_limit_signal_from_scheduler_tick(&extension.thread, observed_ns);
     super::poll_process_cpu_timers_from_scheduler_tick(&extension.thread.proc_data);

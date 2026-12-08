@@ -3,6 +3,7 @@
 pub(crate) mod cgroup;
 pub mod debug;
 pub mod dev;
+#[cfg(feature = "dynamic_debug")]
 mod dyn_debug;
 pub(crate) mod mount_types;
 mod mqueue;
