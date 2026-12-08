@@ -1084,6 +1084,11 @@ impl<F: RegularFileOps + ?Sized> NodeOps for ProcFileNode<F> {
         self.inner.flags()
     }
 
+    fn inode_user_data(&self) -> Option<&axfs_ng_vfs::RawSpinLock<axfs_ng_vfs::TypeMap>> {
+        // Content may carry a typed open handler, such as the mount table source.
+        self.inner.inode_user_data()
+    }
+
     fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
         self
     }
