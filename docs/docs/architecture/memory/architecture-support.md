@@ -92,6 +92,10 @@ RISC-V 将页表模式编码在 `satp`。当前 someboot 与运行时都只使�
 
 `Arch::_va()` 对物理地址增加 `PAGE_OFFSET`。在用户空间或虚拟化构建中，`virt_to_phys()` 依次识别每 CPU 区、重定位后的内核镜像和普通线性映射；未启用重定位时保留恒等转换。
 
+每 CPU 区的独立别名偏移由 `platforms/someboot/src/arch/riscv64/addrspace.rs` 私有管理，不是编译期常量。`PAGE_OFFSET + 128 GiB` 是历史偏移：当固件报告的最高 RAM 线性别名末端不超过该点时保留，否则 `derive_percpu_base()` 将偏移上移至最高末端向上对齐的 1 GiB 边界。固定偏移可能让每 CPU 区与高端 RAM 的线性别名重叠，导致 `setup_page_table()` 返回 `MappingConflict`。`paging::enable_mmu()` 在建表前调用 `init_percpu_base()`；此时 `alloc_percpu()` 已完成，推导与建表使用同一份 `fdt::memories()`。状态通过 `sym_addr!` 按当前执行位置寻址并发布一次，`percpu_base()` 供正反向转换读取；无虚拟偏移的内核仍使用恒等别名。
+
+实际映射区间是 `base + area.start..base + area.end`，而不是从 `base` 开始的一段分配长度。推导检查两个端点加法不溢出，且非空区间位于最高 RAM 线性别名之后、`VM_LOAD_ADDRESS` 之前；RAM 线性别名也不得越过该内核映像边界。此约束同时保证地址保持在 Sv39 高半区，并避免普通 RAM 被 `virt_to_phys()` 的内核映像分支误判。无法满足边界时启动明确终止，不截断地址，也不退回旧常量。
+
 `write_satp()` 写入 `SATP_MODE_SV39 | (root_paddr >> 12)`，紧接着执行 `sfence.vma zero, zero`。启动或切换根页表时不能只更新软件保存的地址而遗漏硬件寄存器和 fence。
 
 ### 4.2 页表项与远程失效

@@ -10,6 +10,7 @@ use crate::{
 };
 
 pub fn enable_mmu() -> ! {
+    super::addrspace::init_percpu_base();
     if let Err(err) = setup_page_table() {
         panic!("failed to setup riscv64 page table: {err:?}");
     }
