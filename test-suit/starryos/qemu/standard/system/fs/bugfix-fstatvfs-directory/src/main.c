@@ -16,6 +16,11 @@
 #include <sys/vfs.h>
 #include <unistd.h>
 
+#ifndef SYS_memfd_secret
+/* Linux LoongArch headers omit this number; StarryOS dispatches slot 447. */
+#define SYS_memfd_secret 447
+#endif
+
 /* Linux include/linux/statfs.h; not exposed by libc's statvfs headers. */
 #define STATFS_VALID 0x20
 
@@ -116,6 +121,16 @@ static fsid_t verify_and_close_filesystem(int fd, unsigned long magic, const cha
     return filesystem.f_fsid;
 }
 
+static void expect_fd_syscall_unavailable(long number, const char *name)
+{
+    errno = 0;
+    long fd = syscall(number, O_CLOEXEC);
+    expect_true(fd == -1 && errno == ENOSYS, name);
+    if (fd >= 0) {
+        close(fd);
+    }
+}
+
 static void verify_descriptor_filesystems(void)
 {
     fsid_t pipe_fsid = {0}, socket_fsid = {0};
@@ -165,6 +180,10 @@ static void verify_descriptor_filesystems(void)
     struct statfs mqueue_fs;
     expect_true(syscall(SYS_statfs, "/dev/mqueue", &mqueue_fs) == 0 &&
                 same_fsid(queue_fsid, mqueue_fs.f_fsid), "queue fd and mqueue mount share an fsid");
+
+    /* Unsupported creation calls must not hand out fds without a backing filesystem. */
+    expect_fd_syscall_unavailable(SYS_userfaultfd, "userfaultfd returns ENOSYS without an fd");
+    expect_fd_syscall_unavailable(SYS_memfd_secret, "memfd_secret returns ENOSYS without an fd");
 }
 
 static void verify_readonly_mount_flags(const char *path)
