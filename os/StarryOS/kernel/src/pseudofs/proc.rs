@@ -46,9 +46,10 @@ use crate::{
     },
     sync::Mutex,
     task::{
-        Cred, PidIdentity, PidIdentityId, PidNamespaceRef, PidNumber, PidView, Process,
-        ProcessData, ROOT_PID_NS, TaskStat, Tgid, TgidNumber, Thread, Tid, TidNumber, UserTaskRef,
-        WeakUserTaskRef, current_user_task, get_zombie_cred, tasks, try_current_user_task,
+        AX_FILE_LIMIT, Cred, PidIdentity, PidIdentityId, PidNamespaceRef, PidNumber, PidView,
+        Process, ProcessData, ROOT_PID_NS, TaskStat, Tgid, TgidNumber, Thread, Tid, TidNumber,
+        UserTaskRef, WeakUserTaskRef, current_user_task, get_zombie_cred, tasks,
+        try_current_user_task,
     },
 };
 
@@ -1620,22 +1621,33 @@ struct ThreadFdDir {
     kind: ThreadDirectoryKind,
 }
 
-/// Copies at most `limit` installed descriptor numbers whose cookies are
-/// strictly greater than `after`. The raw table lock is held only to copy
-/// numbers into a fixed stack buffer; names are rendered outside it.
-fn fd_numbers_after(task: &WeakUserTaskRef, after: u64, limit: usize) -> Vec<usize> {
+/// Copies installed descriptor numbers from the cursor into a fixed buffer.
+/// No allocation or name construction occurs under the fd-table read lock.
+fn fd_name_batch(
+    task: &WeakUserTaskRef,
+    after: u64,
+    limit: usize,
+) -> Vec<(u64, Cow<'static, str>)> {
+    let first = after
+        .checked_sub(FIRST_CHILD)
+        .map_or(0, |fd| fd.saturating_add(1));
+    let Ok(first) = usize::try_from(first) else {
+        return Vec::new();
+    };
+    let limit = limit.min(PROC_DIR_BATCH);
+    if first >= AX_FILE_LIMIT || limit == 0 {
+        return Vec::new();
+    }
     let Ok(Some(task)) = upgrade_proc_task(task) else {
         return Vec::new();
     };
-    let after_fd = after.checked_sub(FIRST_CHILD);
-    let limit = limit.min(PROC_DIR_BATCH);
     let mut copied = [0usize; PROC_DIR_BATCH];
     let mut count = 0;
     {
         let table = task.as_thread().clone_scope_item(&FD_TABLE);
         let table = table.read();
-        for fd in table.ids() {
-            if after_fd.is_some_and(|boundary| fd as u64 <= boundary) {
+        for fd in first..AX_FILE_LIMIT {
+            if table.get(fd).is_none() {
                 continue;
             }
             copied[count] = fd;
@@ -1645,10 +1657,10 @@ fn fd_numbers_after(task: &WeakUserTaskRef, after: u64, limit: usize) -> Vec<usi
             }
         }
     }
-    // `ids()` already ascends; sorting defensively keeps the batch contract
-    // independent of that detail.
-    copied[..count].sort_unstable();
-    copied[..count].to_vec()
+    copied[..count]
+        .iter()
+        .map(|&fd| (FIRST_CHILD + fd as u64, Cow::Owned(fd.to_string())))
+        .collect()
 }
 
 fn fd_end_cookie(task: &WeakUserTaskRef) -> u64 {
@@ -1660,17 +1672,6 @@ fn fd_end_cookie(task: &WeakUserTaskRef) -> u64 {
         .read()
         .last_id()
         .map_or(FIRST_CHILD, |fd| FIRST_CHILD + fd as u64 + 1)
-}
-
-fn fd_name_batch(
-    task: &WeakUserTaskRef,
-    after: u64,
-    limit: usize,
-) -> Vec<(u64, Cow<'static, str>)> {
-    fd_numbers_after(task, after, limit)
-        .into_iter()
-        .map(|fd| (FIRST_CHILD + fd as u64, Cow::Owned(fd.to_string())))
-        .collect()
 }
 
 impl ProcDirOps for ThreadFdDir {
