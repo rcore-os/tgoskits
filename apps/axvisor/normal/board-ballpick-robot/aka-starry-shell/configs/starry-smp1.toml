@@ -45,8 +45,12 @@ disabled = [
 ]
 
 [[devices.virtual]]
-id = "robot-ivc"
-model = "ivc-channel"
+id = "robot-ivshmem"
+model = "ivshmem-pci"
+group_id = 9
+peer_id = 0
+max_peers = 3
+output_size = 0x18000
 
 [[devices.virtual]]
 id = "starry-rootfs"

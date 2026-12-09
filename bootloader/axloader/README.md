@@ -153,8 +153,9 @@ QEMU still selects its firmware architecture and boot filename. x86_64 accepts
 
 The native loader keeps UEFI Boot Services active. Target LoadOptions and the
 Linux EFI `LoadFile2` initramfs provider are published through
-`someboot::handoff::PreparedHandoff`; the target kernel installs its own
-execution environment and calls `ExitBootServices`. The loader never enters
+`someboot::handoff::PreparedHandoff`, which retains the loader's exclusive
+publication guard. The target kernel installs its own execution environment
+and calls `ExitBootServices`. The loader never enters
 LoongArch inherited-handoff mode and never runs ArceOS as loader internals. A
 target uploaded over HTTP is ordinary ELF and must
 complete its own EFI-entry relocation and handoff.
@@ -347,6 +348,6 @@ the ArceOS board case above rather than an AxVisor host shell.
 LoongArch 交接的资源容量与存活对象分开管理。等待下载的 axloader 继续保有声明容量；
 普通目标没有资源计划时，只保留当前镜像、未消费归档及显式存活分配。旧镜像、栈、
 页表和逐核区在目标安装自身执行环境并绑定 CPU-local 后才回收，随后才初始化普通分配器。
-`PreparedHandoff::seal` 在运行时停稳后的无分配窗口发布最终快照，生成可进入的 `SealedHandoff`。
+`someboot::handoff::SealedHandoff::publish()` 在运行时停稳后的无分配窗口发布最终快照，持有交接守卫，直到目标接管或返回。
 initramfs 解包借用结束后通过唯一所有者归还完整页；冻结的平台 map 不再修改。
 机制、内存分类与失败边界见[启动内存回收设计](../../docs/design/someboot-boot-resources.md#4-启动内存回收)。

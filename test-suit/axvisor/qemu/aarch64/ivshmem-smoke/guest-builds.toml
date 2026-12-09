@@ -1,0 +1,4 @@
+arceos_build_configs = [
+    "guest-build-publisher.toml",
+    "guest-build-subscriber.toml",
+]

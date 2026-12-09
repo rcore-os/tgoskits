@@ -1103,13 +1103,13 @@ mod tests {
     }
 
     #[test]
-    fn runtime_patch_adds_ivc_channel_node() {
+    fn runtime_patch_emits_resolved_mmio_device_and_interrupt() {
         let (dtb, gic, plic) = runtime_controller_fixture();
         let cfg = GuestConfig::default();
         let devices = std::vec![super::ResolvedFdtDevice {
-            id: "ivc0".into(),
-            node_name: "ivc-channel".into(),
-            compatible: std::vec!["axvisor,ivc-channel".into()],
+            id: "sensor0".into(),
+            node_name: "test-sensor".into(),
+            compatible: std::vec!["axvisor,test-sensor".into()],
             registers: std::vec![(0xbff0_0000, 0x1_0000)],
             interrupts: std::vec![super::ResolvedFdtInterrupt {
                 controller: axdevice_base::InterruptControllerId::new(0),
@@ -1118,8 +1118,7 @@ mod tests {
             }],
             properties: std::vec![
                 super::ResolvedFdtProperty::String("status".into(), "okay".into()),
-                super::ResolvedFdtProperty::U32("axvisor,ivc-version".into(), 1),
-                super::ResolvedFdtProperty::U32("axvisor,notify-irq".into(), 60),
+                super::ResolvedFdtProperty::U32("sample-count".into(), 16),
             ],
         }];
         let serial = crate::machine::current_machine_profile(1).serial;
@@ -1141,19 +1140,19 @@ mod tests {
         })
         .unwrap();
         let reparsed = Fdt::from_bytes(&patched).unwrap();
-        let node_id = reparsed.get_by_path_id("/ivc-channel@bff00000").unwrap();
+        let node_id = reparsed.get_by_path_id("/test-sensor@bff00000").unwrap();
         let node = reparsed.node(node_id).unwrap();
         let typed_node = reparsed.view_typed(node_id).unwrap();
 
         assert_eq!(
             node.get_property("compatible").unwrap().as_str(),
-            Some("axvisor,ivc-channel")
+            Some("axvisor,test-sensor")
         );
         assert_eq!(typed_node.regs()[0].address, 0xbff0_0000);
         assert_eq!(typed_node.regs()[0].size, Some(0x1_0000));
         assert_eq!(
-            node.get_property("axvisor,notify-irq").unwrap().get_u32(),
-            Some(60)
+            node.get_property("sample-count").unwrap().get_u32(),
+            Some(16)
         );
         assert_eq!(
             node.get_property("interrupt-parent").unwrap().get_u32(),

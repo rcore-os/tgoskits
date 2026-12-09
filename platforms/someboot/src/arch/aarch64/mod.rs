@@ -16,6 +16,7 @@ mod head;
 pub(crate) mod irq;
 pub mod paging;
 mod power;
+pub(crate) use power::prepare as prepare_power;
 pub mod relocate;
 mod systimer;
 mod trap;
@@ -50,10 +51,6 @@ impl ArchTrait for Arch {
         (paddr + PAGE_OFFSET + 0xFF00_0000_0000) as *mut u8
     }
 
-    fn post_allocator() {
-        power::init();
-    }
-
     fn per_cpu_trap_init(is_primary: bool) {
         trap::setup();
         if is_primary {
@@ -64,10 +61,6 @@ impl ArchTrait for Arch {
         elx::flush_tlb(None);
     }
 
-    fn systimer_freq() -> usize {
-        ax_cpu::timer::counter_frequency() as _
-    }
-
     fn systimer_tick() -> usize {
         match timer::aarch64_timer_mode() {
             ArchTimerMode::El1Virt => ax_cpu::timer::virtual_counter() as _,
@@ -75,12 +68,6 @@ impl ArchTrait for Arch {
                 ax_cpu::timer::physical_counter() as _
             }
         }
-    }
-
-    fn systimer_stability() -> crate::timer::CounterStability {
-        // The Arm generic timer exposes the system counter shared by all PEs;
-        // a virtual counter uses the platform-provided VM-wide offset.
-        crate::timer::CounterStability::Stable
     }
 
     fn shutdown() -> ! {
@@ -166,10 +153,11 @@ impl ArchTrait for Arch {
         elx::is_mmu_enabled()
     }
 
-    fn kick_secondary_cpu(
+    unsafe fn kick_secondary_cpu(
         hartid: usize,
         entry: usize,
         arg: usize,
+        _clock: (),
     ) -> Result<(), crate::power::CpuOnError> {
         power::cpu_on(hartid as _, entry as _, arg as _).map_err(|e| match e {
             smccc::psci::error::Error::NotSupported => crate::power::CpuOnError::NotSupported,
@@ -219,6 +207,16 @@ impl ArchTrait for Arch {
 }
 
 impl SystimerArch for Arch {
+    fn systimer_freq() -> usize {
+        ax_cpu::timer::counter_frequency() as _
+    }
+
+    fn systimer_stability() -> crate::timer::CounterStability {
+        // The Arm generic timer exposes the system counter shared by all PEs;
+        // a virtual counter uses the platform-provided VM-wide offset.
+        crate::timer::CounterStability::Stable
+    }
+
     fn systimer_irq_id() -> crate::irq::IrqId {
         // Arm architectural timer INTIDs (GIC PPI range): 30 = EL1 physical,
         // 27 = EL1 virtual, 26 = EL2 hypervisor physical.

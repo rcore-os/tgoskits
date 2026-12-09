@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -220,6 +221,29 @@ static void socketpair_preparation_order(size_t page_size)
     CHECK(pair[0] >= 0 && pair[1] >= 0 && pair[0] != pair[1],
           "socketpair exposes reserved numbers even if socket creation fails");
     CHECK(fd_count() == before, "socketpair creation failure releases both reservations");
+
+    errno = 0;
+    result = syscall(SYS_socketpair, AF_UNIX, SOCK_PACKET + 1, IPPROTO_TCP, NULL);
+    CHECK(result == -1 && errno == EFAULT, "socketpair copyout precedes type range validation");
+    errno = 0;
+    result = syscall(SYS_socketpair, AF_UNIX, SOCK_PACKET + 1, IPPROTO_TCP, pair);
+    CHECK(result == -1 && errno == EINVAL, "socketpair validates type range before protocol");
+
+    errno = 0;
+    result = syscall(SYS_socketpair, AF_UNIX, SOCK_DGRAM, IPPROTO_TCP, NULL);
+    CHECK(result == -1 && errno == EFAULT, "socketpair copyout precedes protocol validation");
+    pair[0] = pair[1] = -1;
+    errno = 0;
+    result = syscall(SYS_socketpair, AF_UNIX, SOCK_DGRAM, IPPROTO_TCP, pair);
+    CHECK(result == -1 && errno == EPROTONOSUPPORT, "socketpair rejects unsupported Unix protocol");
+    if (result == 0) {
+        close(pair[0]);
+        close(pair[1]);
+    } else {
+        CHECK(pair[0] >= 0 && pair[1] >= 0 && pair[0] != pair[1],
+              "socketpair publishes reserved numbers before protocol rejection");
+    }
+    CHECK(fd_count() == before, "socketpair protocol rejection releases both reservations");
 
     unsigned char *pages = two_pages(page_size);
     int *partial = (int *)(pages + page_size - sizeof(int));

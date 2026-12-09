@@ -18,7 +18,7 @@ pub fn enable_mmu() -> ! {
     // The primary record remains on the dedicated linker boot stack. The
     // runtime stack is a distinct allocation, so its existing top-of-stack ABI
     // does not need a boot-record reservation.
-    let v_sp = crate::smp::primary_stack_top_virtual(crate::smp::early_current_cpu_idx())
+    let v_sp = crate::smp::primary_stack_top_virtual()
         .expect("primary reserved stack must be addressable before final per-CPU initialization");
     let v_entry = __kimage_va(mmu_entry_phys) as usize;
 

@@ -140,8 +140,7 @@ Linux 和 StarryOS 单客户机交互启动通过 `/usr/bin/setsid --fork --wait
 
 双客户机 `aka-starry-shell/configs/starry-smp1.toml` 也通过相同的 `setsid` 参数建立
 StarryOS 控制终端。其 `/usr/bin/setsid` 必须位于独立客户机根盘内部；
-宿主或原生 Linux 上的工具不能代替该依赖。此调整只涉及 StarryOS Shell 启动，
-Zephyr 的 UART6 执行器分配和 IVC 配置保持各自原有契约。
+宿主或原生 Linux 上的工具不能代替该依赖。Zephyr 的执行器串口使用分配给该客户机的 UART6。
 
 两个应用默认 `board_type = "BallPick-Robot"`，宿主使用 `/dev/mmcblk0p2`，
 客户机通过 `virtio-blk` 挂载自己的 ext4 镜像，Linux 根设备为 `/dev/vda`，
@@ -286,7 +285,13 @@ StarryOS 的 x86_64 裸机产物是位置无关可执行映像，不带 QEMU 直
 9. 重定位后解析单一逐处理器模板和描述符表。
 10. 动态分配运行时处理器区域和次处理器栈，每个类型化区域只初始化一次、冻结并通过体系结构处理器局部寄存器契约绑定。
 11. 启动参数与页表对其他处理器可见后才释放次处理器。
-12. 体系结构钩子只负责唤醒传输。someboot 公共所有者在调用前发布逐处理器 `KICKED`，等待次处理器在公共入口报告 `ALIVE`，再把该处理器释放为 `SHOULD_ONLINE`。握手不进入不可变跳板元数据，并与稍后的调度器、中断和定时器在线发布分离。详见 `docs/design/someboot-secondary-cpu-startup.md`。
+12. someboot 的体系结构钩子负责唤醒传输。`somehal::power` 在调用前发布逐处理器 `KICKED`，等待次处理器在平台入口报告 `ALIVE`，再把该处理器释放为 `SHOULD_ONLINE`。握手状态由 `ax-percpu` 安装，与跳板记录及稍后的调度器在线状态各自独立。详见 `docs/design/someboot-secondary-cpu-startup.md`。
+
+### 启动资源和逐处理器状态的所有权
+
+启动主核直接从固件枚举 CPU，将每核区域的物理区间和数量保存在 `BootCell` 中。命令行、内存图、启动页表和固件载荷同样由启动主核写入，读取方开始并发访问后保持只读。平台入口取得同步前的资源池和早期控制台，运行时的分配和控制台访问由 `somehal` 持有同步状态。
+
+主核跳转到 `__someboot_main` 后，`somehal` 使用预留区域直接调用 `ax_percpu::initialize_layout()`，随后 someboot 冻结逐处理器数量和启动记录。在启动任何次核前，主核补齐 `PerCpuMeta` 的页表根并清理对应记录的缓存。次核读取物理启动记录并开启分页，从 `__someboot_secondary` 进入 somehal 的握手，再绑定逐处理器区域和内核页表。
 
 ### PL011 的重定位地址重绑
 
@@ -727,6 +732,8 @@ OUT2 与所需 IER 来源，不能为此调用完整 startup 或重设波特率�
   `efi_stub/loongarch64/handoff.rs`，按 `efi-handoff` 启用。通用 initramfs 发布和
   一次领取仍在 `boot_payload/mod.rs`，保留 `boot_payload::publish` 与
   `efi_stub::setup_service` 契约路径。
+- `handoff::source` 在已经重定位的 EFI 入口校验交接表。直接固件启动无记录，pre-EBS 记录提供应用元数据，两者由目标执行 `ExitBootServices`。LoongArch 的 post-EBS 记录须与调用方的直映射及实际目标入口一致，之后只从本地快照取得继承数据。原生加载器撤销失败时保留镜像、未撤销的 backing 和租约，复位后才能继续发布。
+- AArch64 在分页开启后记录 PSCI conduit。写入 `METHOD` 时暂时屏蔽 DAIF 对应的本地异常，写完恢复原掩码，避免异常关机重入该启动状态。次核发布仍使用已有的架构缓存维护和唤醒顺序。
 - `declare_boot_resources!` 写入 `.someboot.resources` 的无指针静态计划，退出服务前校验并预留；
   `__someboot_resources_start/end` 只界定计划元数据，不是实际资源池。无声明时不分配应用池，
   部分失败逆序释放。`Allocation` 是唯一所有者，所有池合计最多 128 个存活区间，
@@ -775,9 +782,13 @@ OUT2 与所需 IER 来源，不能为此调用完整 startup 或重设波特率�
   `finish_cycle()` 清除的 scheduled 位。返回式 EFI 目标须保留调用方栈、MMU、
   处理器局部状态和中断屏蔽；最小返回 ELF 的真实 smoke 验证零和非零 EFI 状态，
   要求先出现相应返回诊断，再观察复位后的新 epoch 和未改变的稳定 OTA 状态。
-- LoongArch `PreparedHandoff` 不发布最终 map；设备停稳、IRQ/抢占关闭后，
-  `ExecutionSnapshot` 由 ax-mm 的只读表帧遍历、栈与 TLS 所有者形成。`seal` 无分配地发布
-  v4 map 并返回 `SealedHandoff`；根表跨度及全部中间表帧必须包含，叶数据页不能冒充表帧。
+- LoongArch 的 `axloader::axstd_loader::handoff` 持有租约、归档和待发布记录。
+  someboot 在退出固件服务前安装记录槽，平台接手后由 somehal 管理预留资源池。加载器从
+  `ax_hal::boot::boot_resources::snapshot()` 一次取得资源和存活分配记录。
+  设备停稳、IRQ 和抢占关闭后，`ExecutionSnapshot` 由 ax-mm 的只读表帧遍历、栈与 TLS
+  所有者形成，须包含根表跨度和全部中间表帧。someboot 的 `SealedHandoff::publish` 投影内存图并
+  无分配地发布 v4 记录，随后由 someboot 调用目标 EFI 入口。目标返回时 `SealedHandoff` 先清除
+  记录，再释放归档和租约。
   `BootData` 是本阶段启动占用，`BootReclaimable` 是旧上下文待回收内存，均不能供 early allocator 使用。
   目标在 `axplat-dyn::boot::main` 绑定 CPU-local 后、`call_main` 前调用 `complete_boot_takeover`，
   然后才冻结平台内存列表并初始化分配器。原生 UEFI 的返回式生命周期不经过这个回收点。
@@ -785,10 +796,13 @@ OUT2 与所需 IER 来源，不能为此调用完整 startup 或重设波特率�
   EFI 配置表仍指向共享记录，不能因接收方已经复制就释放它。
 - `take_initramfs_range` 返回不可复制的 `Initramfs`，`bytes()` 借用结束后才能 `finish`。
   消费后退役资源池内区间，普通完整页通过 `global_add_memory_compact` 返回，成功后一次性提交。
-  平台 map 冻结后不变；下一次交接从冻结 map 加已完成归还状态派生。验收必须实际从旧镜像、
+  平台 map 冻结后不变；下一次交接只接受启动时归档范围内已归还给普通分配器的完整页。
+  验收必须实际从旧镜像、
   资源池和已消费归档取得普通页并写读；分别记录原始回收字节和扣除 allocator 元数据后的管理量。
-- x86 ELF 也使用 `ResourceRequest`/`reserve()` 和 `HandoffSpec`/`PreparedHandoff`，
-  保留 LoadOptions、Linux LoadFile2 以及 OTA LoadImage/StartImage。返回且固件活动
+- x86 ELF 使用共同的 `HandoffSpec`。axloader 通过 `someboot::boot_resources::reserve`
+  取得目标镜像的固件页，并把独占守卫交给 someboot 的 `PreparedHandoff`。
+  someboot 发布 LoadOptions 和 Linux LoadFile2，axloader
+  负责 OTA LoadImage/StartImage。返回且固件活动
   时撤销事务、恢复旧表和参数；服务已退出或撤销失败时保留被引用的分配，不再调用
   Boot Services。EFI 服务、地址转换、缓存和继承实现保持具体平台模块，不增加 trait。
 - axstd UART 身份来自已激活的 runtime console；无活动 UART 或不需要隧道时显式
@@ -1019,8 +1033,27 @@ EFI 对应 ELF 定位原始阶段，不能把最终 callback 异常直接当作�
 FIT 或 FDT initramfs 在 `VM Load` 后、`Memory Map` 前停住时，核对
 `boot_payload::publish()` 的实际机器码。该发布只由启动 CPU 在次处理器和
 消费者启动前执行，必须使用普通 load/store；AArch64 在 MMU 开启前不能
-依赖 `LDXR/LDAXR` 等独占原子操作完成。运行时一次性领取仍使用原子交换。
-`someboot/tests/aarch64_pre_mmu_entropy.rs` 同时检查熵与宿主归档的早期发布。
+依赖 `LDXR/LDAXR` 等独占原子操作完成。运行时一次性领取由 somehal 持有同步状态。
+x86_64 的 Rust 入口已在长模式分页环境。次核跳板设置 CR0.PG 后加载对齐的启动栈顶，
+压入一个零返回槽，再跳转到 C ABI 入口，保证进入时 `RSP + 8` 按 16 字节对齐。
+主核在固件调用结束后屏蔽本地 IRQ，随后切换到最终页表并安装启动 IDT。
+LoongArch 直接入口先设置直接映射窗口和 CRMD.PG；EFI 初始路径由固件提供翻译，
+交接记录仍由启动主核以普通读写初始化。
+主核跳转到 `__someboot_main` 前使用已保留的启动栈和独占控制台状态。
+入口宏导出无参数且永不返回的 `unsafe extern "C" fn() -> !`。
+启动路径只在主核的最终映射栈上进入 `__someboot_main` 一次，保持本地 IRQ 屏蔽，且此时尚未启动次核。
+入口宏在内核函数体前调用 `somehal::initialize_primary_runtime()`，构造类型化逐处理器数据，接收早期控制台，再发布逐处理器启动元数据。x86_64 还会发布 TSC 信息。
+在串口移交前，平台紧急字节输出经 someboot 的独占访问守卫写入早期控制台。
+动态平台先绑定主核逐处理器区，再调用 `somehal::initialize_boot_resources()` 接收
+资源池和 initramfs。资源池由 someboot 提供，由启用 `someboot/boot-resources` 的 EFI 映像声明和预留。启用 lockdep 时，接收过程中的锁会读取当前处理器的任务状态。
+内存接管在资源接收完成后执行。
+串口接管、次核报到和 initramfs 的运行时领取由 somehal 同步。SBI 控制台读写经过接管门禁，沿用调用方的 IRQ 状态，UART 寄存器访问使用关中断锁。LoongArch 运行时复位和关机消息由 somehal 交给运行时日志。加载器拥有镜像交接事务，并将归档页的已完成回收记录显式传给 LoongArch 内存图导出。
+次核开启分页并切到自身的映射栈后，以本核的只读启动记录进入 `__someboot_secondary`。
+somehal 完成报到、放行、逐核绑定和本地 IRQ 初始化后，再调用 `__somehal_secondary`。
+两个回调都使用 `unsafe extern "C" fn(&PerCpuMeta)`，回调返回后由 someboot 停驻该核。
+若回调函数体声明为 `-> !`，入口宏保留该类型约束，编译器会拒绝任何可以返回的函数体。
+串口移交在屏蔽普通 IRQ 的主核完成。启动诊断通过原子状态避开在途串口借用，
+平台安装串口后发布运行时输出回调，诊断入口看到回调发布完成后才使用它。
 QEMU 定向回归使用 `cargo xtask starry test qemu --arch aarch64 --test-case
 qemu/host-initramfs`、`qemu/host-initramfs-disk-fallback`，以及 `cargo xtask
 axvisor test qemu --arch aarch64 --test-case qemu/aarch64/memory-web/memory-root`。

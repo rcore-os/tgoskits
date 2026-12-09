@@ -1,28 +1,68 @@
 //! x86_64 system-timer glue backed by the local-APIC timer.
 //!
-//! someboot owns only the TSC counter (frequency, current tick, stability);
-//! everything that arms the system timer lives inside the local APIC, so this
-//! module brings the local APIC up per CPU, calibrates the APIC-timer fallback
-//! ratio, and arms one-shot deadlines. It replaces the `someboot::timer`
-//! arming contract for x86_64 the same way the GIC lives in somehal on
-//! aarch64: the interrupt-controller driver is consumed here, not by the boot
-//! layer.
+//! The platform calibrates the TSC and determines its cross-CPU stability.
+//! This module also brings up each local APIC, calibrates the APIC-timer
+//! fallback ratio, and arms one-shot deadlines.
 
-// Counter-domain helpers stay in someboot, which owns the TSC.
-pub use someboot::timer::{
-    CounterStability, duration_to_ticks, elapsed, freq, scheduler_clock_stability, since_boot,
-    ticks, ticks_to_duration,
-};
+use core::{num::NonZeroU64, time::Duration};
+
+pub use someboot::timer::{CounterStability, ticks};
 use x86_apic_driver::{X86LocalApic, local_apic::cpu_has_tsc_deadline};
 
 use super::lapic::{
     LocalTimerProfile, install_current_lapic, new_current_lapic, with_current_lapic,
 };
 
+mod tsc;
+
 /// Minimum armable LAPIC-timer delta in TSC ticks; smaller requests are
 /// clamped so a deadline in the past cannot be lost in the conversion
 /// pipeline.
 const TIMER_MIN_DELTA_TICKS: u32 = 0x0f;
+
+pub(crate) fn initialize_counter() {
+    tsc::initialize();
+}
+
+pub(crate) fn validate_counter() {
+    tsc::validate_current_cpu();
+}
+
+/// Returns the calibrated TSC frequency used for timers and AP startup.
+pub(crate) fn tsc_frequency() -> NonZeroU64 {
+    tsc::frequency()
+}
+
+/// Returns the timer frequency in Hz.
+pub fn freq() -> usize {
+    tsc_frequency().get() as usize
+}
+
+/// Reports whether scheduler users may sample the raw counter on any CPU.
+/// Returns [`CounterStability::Unstable`] until the boot CPU calibrates the TSC.
+pub fn scheduler_clock_stability() -> CounterStability {
+    tsc::stability()
+}
+
+/// Converts raw TSC ticks into a duration.
+pub fn ticks_to_duration(value: usize) -> Duration {
+    someboot::timer::ticks_to_duration_at_frequency(value, freq())
+}
+
+/// Converts a duration into raw TSC ticks.
+pub fn duration_to_ticks(duration: Duration) -> usize {
+    someboot::timer::duration_to_ticks_at_frequency(duration, freq())
+}
+
+/// Returns the elapsed time in the hardware counter domain.
+pub fn elapsed() -> Duration {
+    ticks_to_duration(ticks())
+}
+
+/// Returns the elapsed time since the counter's origin.
+pub fn since_boot() -> Duration {
+    elapsed()
+}
 
 /// Brings up the local APIC and leaves its timer masked and non-firing.
 ///
@@ -88,7 +128,7 @@ pub fn set_next_event_at_ticks(deadline_ticks: u64) {
 }
 
 fn program_next_event(lapic: &X86LocalApic, timer: LocalTimerProfile, deadline_ticks: u64) {
-    let current_ticks = someboot::timer::ticks() as u64;
+    let current_ticks = ticks() as u64;
     let deadline = deadline_ticks.max(current_ticks.saturating_add(TIMER_MIN_DELTA_TICKS as u64));
     if timer.tsc_deadline {
         lapic.timer_set_tsc_deadline(deadline);
@@ -146,14 +186,14 @@ fn calibrate_apic_timer_ratio(lapic: &X86LocalApic) -> u64 {
     let wait_tsc = (freq() / 100).max(1); // target ~=10ms in TSC domain
 
     lapic.timer_set_initial_count(u32::MAX);
-    let start_tsc = someboot::timer::ticks();
+    let start_tsc = ticks();
     loop {
-        if someboot::timer::ticks().wrapping_sub(start_tsc) >= wait_tsc {
+        if ticks().wrapping_sub(start_tsc) >= wait_tsc {
             break;
         }
         core::hint::spin_loop();
     }
-    let end_tsc = someboot::timer::ticks();
+    let end_tsc = ticks();
     let current = lapic.timer_current_count();
     lapic.timer_set_initial_count(0);
 

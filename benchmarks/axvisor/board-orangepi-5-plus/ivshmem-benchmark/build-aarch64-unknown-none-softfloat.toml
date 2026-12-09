@@ -1,0 +1,12 @@
+features = [
+  "ax-driver/rk3588-cpufreq",
+  "ax-driver/rockchip-dwmmc",
+  "ax-driver/rockchip-sdhci",
+  "ax-driver/rk3588-pcie",
+]
+log = "Info"
+target = "aarch64-unknown-none-softfloat"
+vm_configs = [
+  "benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/guest-linux.toml",
+  "benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/guest-zephyr.toml",
+]

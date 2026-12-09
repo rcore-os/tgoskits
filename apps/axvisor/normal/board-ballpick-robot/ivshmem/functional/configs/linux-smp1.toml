@@ -1,0 +1,28 @@
+[base]
+id = 1
+name = "linux-ivshmem-publisher"
+guest_type = "virtualized"
+cpu_num = 1
+phys_cpu_ids = [0x00]
+
+[kernel]
+entry_point = 0x4008_0000
+kernel_load_addr = 0x4008_0000
+kernel_path = "/guest/ivshmem/ballpick/linux/Image"
+ramdisk_path = "/guest/ivshmem/ballpick/linux/initramfs.cpio.gz"
+ramdisk_load_addr = 0x5000_0000
+cmdline = 'console=ttyS0,1500000 earlycon=uart8250,mmio32,0xfeb50000 rdinit=/init loglevel=8 HOME=/root USER=root HOSTNAME=linux-ivshmem'
+dtb_load_addr = 0x4000_0000
+memory_regions = [[0x4000_0000, 0x5000_0000, 0x7, 0]]
+
+[devices]
+passthrough = []
+disabled = []
+
+[[devices.virtual]]
+id = "ivshmem0"
+model = "ivshmem-pci"
+group_id = 9
+peer_id = 0
+max_peers = 3
+output_size = 0x18000

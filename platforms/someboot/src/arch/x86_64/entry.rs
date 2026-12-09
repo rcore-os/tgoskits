@@ -13,9 +13,8 @@ pub extern "C" fn kernel_entry(
     _cmdline: *const u8,
     systemtable: *const c_void,
 ) -> ! {
-    // Under UEFI, the firmware enters us after efi_stub initialized
-    // uefi crate globals (image_handle/system_table). Clearing .bss here
-    // would wipe that state before ExitBootServices.
+    // Clearing .bss here would discard the firmware handoff state before
+    // ExitBootServices.
     if efi_boot == 0 {
         clear_bss();
     }
@@ -43,11 +42,13 @@ pub(crate) fn mmu_entry() -> ! {
     crate::prime_entry()
 }
 
+/// # Safety
+/// The x86 AP trampoline must enter once on the target CPU with its mapped
+/// stack, paging enabled, and local IRQs masked. `arg` is the physical address
+/// of that CPU's finalized boot record.
 pub(crate) unsafe extern "C" fn _secondary_entry(arg: usize) -> ! {
-    crate::entry::secondary_entry(arg);
-    loop {
-        core::hint::spin_loop();
-    }
+    // SAFETY: the trampoline provides the secondary boot context and record.
+    unsafe { crate::entry::secondary_entry(arg) }
 }
 
 fn clear_bss() {
