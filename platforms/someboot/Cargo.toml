@@ -45,7 +45,11 @@ tls = []
 uspace = ["mmu"]
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(axtest)', 'cfg(axtest_coverage)'] }
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(axtest)',
+    'cfg(axtest_coverage)',
+    'cfg(someboot_boot_context_contract, values("valid", "invalid"))',
+] }
 
 [dependencies]
 thiserror.workspace = true

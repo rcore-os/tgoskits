@@ -109,6 +109,7 @@ fn primary_entry(fdt_addr: usize) -> ! {
         kernel_end: kernel_code_end_lma.into(),
         kernel_start_link: crate::consts::VM_LOAD_ADDRESS.into(),
     });
+    super::initialize_timebase();
     super::paging::enable_mmu()
 }
 

@@ -1,6 +1,7 @@
 #![no_std]
 #![cfg_attr(not(test), no_main)]
 #![cfg_attr(axtest_coverage, feature(coverage_attribute))]
+#![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 
 #[allow(unused_imports)]
 #[macro_use]
@@ -58,6 +59,19 @@ cfg_select! {
         pub use entropy::boot_entropy;
         pub use entry::initialize_primary_runtime;
         pub use fdt::{fdt_addr, fdt_addr_phys, platform_name};
+
+        /// Firmware system table retained for use with the final kernel mapping.
+        #[doc(hidden)]
+        pub fn firmware_system_table() -> Option<core::ptr::NonNull<core::ffi::c_void>> {
+            #[cfg(efi)]
+            {
+                efi_stub::system_table().map(core::ptr::NonNull::cast)
+            }
+            #[cfg(not(efi))]
+            {
+                None
+            }
+        }
         pub use page_table_generic::*;
         pub use somehal_macros::entry;
         /// Declares the platform callback for a secondary CPU.
@@ -168,13 +182,16 @@ cfg_select! {
             /// Complete ordering after a DMA coherent alias update.
             fn dma_coherent_after_mapping_update() {}
 
-            /// EFI 入口点 - 从 EFI PE 入口跳转到内核
+            /// Continues kernel entry using the firmware boot state.
             ///
             /// Returns `false` on architectures without EFI handoff.
             ///
             /// # Safety
-            /// `system_table` 必须是当前 EFI 固件提供的有效 `EFI_SYSTEM_TABLE` 指针，
-            /// 并且调用者必须保证此调用符合对应架构的启动约定。
+            /// The caller must supply the firmware system table and the boot
+            /// state required by the architecture. AArch64 requires the BSP
+            /// to complete the firmware handoff in its original execution
+            /// context before calling this entry. x86_64 and LoongArch64
+            /// finish firmware preparation in their architecture entry path.
             unsafe fn efi_enter_kernel(_system_table: *const ::core::ffi::c_void) -> bool {
                 false
             }

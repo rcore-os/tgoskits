@@ -1,9 +1,9 @@
 //! LoongArch EFI address aliases and inherited handoff.
 
-use core::ffi::c_void;
+use core::{ffi::c_void, ptr::NonNull};
 
 pub use uefi::runtime::ResetType;
-use uefi::{Status, table};
+use uefi::{Handle, Status};
 use uefi_raw::table::system::SystemTable;
 
 use crate::{
@@ -16,10 +16,9 @@ use crate::{
 #[cfg(feature = "efi-handoff")]
 pub(crate) mod handoff;
 
-pub(super) fn prepare_service_context(_system_table: *const c_void) -> bool {
-    let inherited_handoff = inherited_handoff();
+pub(super) fn prepare_inherited(_system: NonNull<SystemTable>, _image: Handle) {
     #[cfg(feature = "boot-resources")]
-    if inherited_handoff {
+    {
         let record = payload::inherited_payload().expect("missing inherited resources");
         // SAFETY: boot CPU only, before any allocation or secondary CPU starts.
         unsafe {
@@ -29,12 +28,9 @@ pub(super) fn prepare_service_context(_system_table: *const c_void) -> bool {
             )
             .expect("inherited resource plan is not satisfied");
         }
-    } else {
-        crate::boot_resources::prepare_static_plan().expect("invalid EFI boot resource plan");
     }
     #[cfg(feature = "efi-handoff")]
-    handoff::prepare_context(_system_table, inherited_handoff);
-    inherited_handoff
+    handoff::prepare_inherited(_system, _image);
 }
 
 pub(super) fn inherited_entry_paddr(system_table: *const c_void, entry: usize) -> Option<u64> {
@@ -85,12 +81,7 @@ pub(super) fn normalize_system_table(system_table: *const c_void) -> *const c_vo
         && let Some(physical) = physical_alias(system_table as usize)
     {
         let mapped = Arch::_va(physical).cast_const().cast::<c_void>();
-        // SAFETY: `mapped` is the direct-map address of the firmware table
-        // supplied by the EFI caller.
-        unsafe { table::set_system_table(mapped.cast()) };
-        let raw = table::system_table_raw()
-            .expect("normalized EFI system table is unavailable")
-            .as_ptr();
+        let raw = mapped.cast_mut().cast::<SystemTable>();
         // SAFETY: table storage pointers use the same firmware physical alias;
         // function pointers remain firmware addresses and are untouched.
         unsafe {
@@ -176,7 +167,7 @@ pub(super) unsafe fn load_inherited_payload(payload: &HandoffRecord) {
 
 pub fn reset(reset_type: ResetType, status: Status, data: Option<&[u8]>) -> ! {
     log::info!("Resetting system via UEFI...");
-    let system_table_address = uefi::table::system_table_raw()
+    let system_table_address = super::system_table()
         .map(|table| table.as_ptr() as usize)
         .unwrap_or_else(|| panic!("UEFI system table is unavailable during reset"));
     let system_table_address = if Arch::is_mmu_enabled()

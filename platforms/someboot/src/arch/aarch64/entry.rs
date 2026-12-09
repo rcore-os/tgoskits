@@ -43,7 +43,7 @@ pub unsafe extern "C" fn kernel_entry(_fdt_addr: usize) {
 /// # Safety
 ///
 /// The caller must initialize BSS and preserve either the direct-boot FDT or
-/// the UEFI service state before entering this function.
+/// the completed UEFI handoff state before entering this function.
 #[unsafe(naked)]
 pub(super) unsafe extern "C" fn enter_with_boot_state() -> ! {
     naked_asm!(
@@ -55,22 +55,34 @@ pub(super) unsafe extern "C" fn enter_with_boot_state() -> ! {
 }
 
 pub extern "C" fn el_entry(timer_mode_raw: usize) -> ! {
-    super::relocate::apply();
+    let firmware_el = cfg_select! {
+        efi => crate::efi_stub::completed_firmware_el(),
+        _ => None::<u8>,
+    };
+    if firmware_el.is_none() {
+        super::relocate::apply();
+    }
     timer::set_aarch64_timer_mode(ArchTimerMode::from_raw(timer_mode_raw as u8));
     super::trap::setup();
 
-    let kernel_code_start_lma = ext_sym_addr!(_head);
-    let kernel_code_end_lma = ext_sym_addr!(__kernel_code_end);
-
-    crate::entry::primary_init_early(PrimaryCpuInitInfo {
-        kernel_start: kernel_code_start_lma.into(),
-        kernel_end: kernel_code_end_lma.into(),
-        kernel_start_link: VM_LOAD_ADDRESS.into(),
-    });
+    if let Some(level) = firmware_el {
+        println!("UEFI handoff completed at EL{level}");
+    } else {
+        crate::entry::prepare_primary(primary_info(), None);
+    }
+    crate::entry::finish_primary();
 
     println!("EL: {}", CurrentEL.read(CurrentEL::EL));
 
     crate::arch::paging::enable_mmu()
+}
+
+pub(crate) fn primary_info() -> PrimaryCpuInitInfo {
+    PrimaryCpuInitInfo {
+        kernel_start: ext_sym_addr!(_head).into(),
+        kernel_end: ext_sym_addr!(__kernel_code_end).into(),
+        kernel_start_link: VM_LOAD_ADDRESS.into(),
+    }
 }
 
 pub(crate) fn mmu_entry() -> ! {
