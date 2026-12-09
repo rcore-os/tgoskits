@@ -1433,10 +1433,47 @@ command = "true"
         config = tomllib.loads(
             (case_dir / "board-orangepi-5-plus-ivshmem-benchmark.toml").read_text()
         )
-        linux, mode, *case_steps, complete, exit_linux, zephyr, exit_zephyr = (
-            config["shell_check_steps"]
-        )
+        (
+            linux,
+            prepare,
+            detach_prepare,
+            start_zephyr,
+            attach_linux,
+            mode,
+            *case_steps,
+            complete,
+            exit_linux,
+            zephyr,
+            exit_zephyr,
+        ) = config["shell_check_steps"]
+        self.assertIn("axvisor.vm_start=1", config["cmdline"])
+        self.assertIn("axvisor.vm_prepare=2", config["cmdline"])
+        self.assertNotIn("axvisor.vm_start=1,2", config["cmdline"])
         self.assertEqual(linux["shell_cmd"], "vm console 1")
+        self.assertEqual(linux["success_regex"], [r"Attached VM\[1\] console"])
+        self.assertEqual(prepare["shell_prefix"], "orangepi@orangepi5plus:~")
+        self.assertIn("uname -r", prepare["shell_cmd"])
+        self.assertIn("6.1.99", prepare["shell_cmd"])
+        self.assertIn("/guest/ivshmem/benchmark/linux/ivshmem.ko", prepare["shell_cmd"])
+        self.assertIn("sudo -n /usr/sbin/insmod", prepare["shell_cmd"])
+        self.assertIn("/dev/tgos-ivshmem-*", prepare["shell_cmd"])
+        self.assertEqual(detach_prepare["shell_cmd"], "\u0018h")
+        self.assertEqual(start_zephyr["shell_cmd"], "vm start 2")
+        self.assertEqual(attach_linux["shell_cmd"], "vm console 1")
+        self.assertNotIn("success_regex", attach_linux)
+        self.assertEqual(mode["shell_prefix"], "Attached VM[1] console")
+        self.assertIn(
+            "/guest/ivshmem/benchmark/linux/ivshmem-linux-bench",
+            mode["shell_cmd"],
+        )
+        self.assertIn(r"elif printf '\n' && sudo -n", mode["shell_cmd"])
+        self.assertIn("sudo -n", mode["shell_cmd"])
+        self.assertIn("printf", mode["shell_cmd"])
+        self.assertIn("%s", mode["shell_cmd"])
+        self.assertNotIn(
+            "IVSHMEM_LINUX_INIT BENCHMARK_EXIT=0 stable=idle",
+            mode["shell_cmd"],
+        )
         self.assertEqual(
             exit_linux["shell_prefix"], "IVSHMEM_LINUX_INIT BENCHMARK_EXIT=0 stable=idle"
         )
@@ -1445,9 +1482,17 @@ command = "true"
             exit_zephyr["shell_prefix"],
             "IVSHMEM Zephyr benchmark echo pass bytes=1232076800 chunks=400 mode=roundtrip",
         )
-        for step in (mode, *case_steps, complete):
+        for step in (*case_steps, complete):
             self.assertNotIn("shell_cmd", step)
             self.assertNotIn("timeout", step)
+
+        for step in config["shell_check_steps"]:
+            command = step.get("shell_cmd", "")
+            for pattern in step.get("success_regex", []) + step.get("fail_regex", []):
+                self.assertIsNone(re.search(pattern, command))
+        for command in (prepare["shell_cmd"], mode["shell_cmd"]):
+            for pattern in config["fail_regex"]:
+                self.assertIsNone(re.search(pattern, command))
 
         (mode_pattern,) = mode["success_regex"]
         self.assertRegex("AXVISOR_IVSHMEM_BENCH_MODE=roundtrip\n", mode_pattern)
@@ -1483,6 +1528,7 @@ command = "true"
 
         for line in (
             "Kernel panic - not syncing",
+            "IVSHMEM_LINUX_PREPARE_FAIL reason=release-mismatch",
             "[VM 1] IVSHMEM_LINUX_INIT FAIL reason=benchmark-exit",
             "AXVISOR_IVSHMEM_BENCH_FAIL reason=timeout case=0 iteration=0",
             "[VM 2] AXVISOR_IVSHMEM_BENCH_RESULT=FAIL reason=payload",
