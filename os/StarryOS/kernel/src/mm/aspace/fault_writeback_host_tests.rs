@@ -3,8 +3,8 @@
 //!
 //! # Transition Models (`PreFix` vs `Option1B`)
 //! - [`TransitionModel::PreFix`] models the pre-fix `3ad57090` Bug 1 behavior;
-//!   [`prefixed_bug1_all_three_windows_reproduce_under_10ms`] proves all three
-//!   Bug 1 failure windows trigger deterministically under `10ms`.
+//!   [`prefixed_bug1_all_three_windows_reproduce_deterministically`] proves all three
+//!   Bug 1 failure windows trigger deterministically at a fixed `(seed, step)`.
 //! - [`TransitionModel::Option1B`] directly invokes the production Option 1B
 //!   helpers from `objects.rs` and `mod.rs`, verified by
 //!   [`splitmix64_fuzz_shadow_oracle_fault_vs_writeback`],
@@ -65,8 +65,9 @@ struct HostFramePool {
     live_count: usize,
 }
 
-// SAFETY: Host test frames are exclusive 4 KiB heap allocations accessed via
-// `PageTable` under test ownership or `&self` reads.
+// SAFETY: Each raw pointer owns an exclusive 4 KiB heap allocation with no
+// thread affinity, and all concurrent access to `HostFramePool` is serialized
+// by the enclosing `Mutex` in `MockHostAllocator`.
 unsafe impl Send for HostFramePool {}
 
 impl HostFramePool {
@@ -491,7 +492,9 @@ impl FuzzHarness {
                     let _ = slot.detach();
                 }
                 if let Ok((_, _, _, deferred)) = mm.pt.unmap_page_deferred(key.va) {
-                    // SAFETY: single-owner host teardown; no remote CPU TLB exists.
+                    // SAFETY: `FuzzHarness::teardown` exclusively owns this single-threaded
+                    // host fake `PageTable`; `unmap_page_deferred` just detached the mapping
+                    // and no hardware page walk or remote CPU TLB can access the freed levels.
                     unsafe { deferred.reclaim() };
                 }
             }
@@ -677,6 +680,9 @@ impl FuzzHarness {
                     match fault.preimage {
                         SnapshotPte::NotMapped => {
                             if let Ok((_, _, _, deferred)) = mm.pt.unmap_page_deferred(key.va) {
+                                // SAFETY: The single-threaded host model owns this fake
+                                // `PageTable` exclusively; the leaf PTE was just unmapped above
+                                // and no hardware page walker or remote CPU TLB exists.
                                 unsafe { deferred.reclaim() };
                             }
                         }
@@ -757,7 +763,9 @@ impl FuzzHarness {
                             _ => match fault_preimage {
                                 SnapshotPte::NotMapped => match mm.pt.unmap_page_deferred(key.va) {
                                     Ok((_, _, PAGE_SIZE_4K, deferred)) => {
-                                        // SAFETY: single-owner host test; no remote CPU TLB exists.
+                                        // SAFETY: The single-threaded host model exclusively owns this fake
+                                // `PageTable`; `unmap_page_deferred` just detached the leaf
+                                // PTE and no hardware page walk or remote CPU TLB exists.
                                         unsafe { deferred.reclaim() };
                                         true
                                     }
@@ -853,7 +861,9 @@ impl FuzzHarness {
                                 SnapshotPte::NotMapped => {
                                     match mm.pt.unmap_page_deferred(key.va) {
                                         Ok((_, _, PAGE_SIZE_4K, deferred)) => {
-                                            // SAFETY: single-owner host test; no remote CPU TLB exists.
+                                            // SAFETY: The single-threaded host model exclusively owns this fake
+                                            // `PageTable`; `unmap_page_deferred` just detached the leaf
+                                            // PTE and no hardware page walk or remote CPU TLB exists.
                                             unsafe { deferred.reclaim() };
                                             true
                                         }
@@ -878,7 +888,9 @@ impl FuzzHarness {
                     let rollback_ok = match fault_preimage {
                         SnapshotPte::NotMapped => match mm.pt.unmap_page_deferred(key.va) {
                             Ok((_, _, PAGE_SIZE_4K, deferred)) => {
-                                // SAFETY: single-owner host test; no remote CPU TLB exists.
+                                // SAFETY: The single-threaded host model exclusively owns this fake
+                                        // `PageTable`; `unmap_page_deferred` just detached the leaf
+                                        // PTE and no hardware page walk or remote CPU TLB exists.
                                 unsafe { deferred.reclaim() };
                                 true
                             }
@@ -1047,6 +1059,9 @@ impl FuzzHarness {
         if let Some(slot) = mm.slots.remove(&key) {
             let _ = slot.detach();
             if let Ok((_, _, _, deferred)) = mm.pt.unmap_page_deferred(key.va) {
+                // SAFETY: `step_munmap` exclusively owns this single-threaded host fake
+                // `PageTable`; `unmap_page_deferred` just detached the mapping and no
+                // concurrent page walk or remote CPU TLB can observe the freed levels.
                 unsafe { deferred.reclaim() };
             }
             self.oracle.mappings[mm_idx][va_idx] = None;
@@ -1133,14 +1148,21 @@ impl FuzzHarness {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct FirstBug1Hit {
+    seed: u64,
+    step: usize,
+    elapsed: std::time::Duration,
+}
+
 fn run_fuzz_campaign(
     mode: TransitionModel,
     seeds: u64,
     steps: usize,
     enforce_oracle: bool,
-) -> (Bug1HitStats, Option<std::time::Duration>) {
+) -> (Bug1HitStats, Option<FirstBug1Hit>) {
     let campaign_start = Instant::now();
-    let mut first_hit_elapsed = None;
+    let mut first_hit = None;
     let mut totals = Bug1HitStats::default();
     for seed in 1..=seeds {
         let mut rng = SplitMix64::new(seed ^ 0xA5A5_5A5A_1234_5678);
@@ -1166,8 +1188,12 @@ fn run_fuzz_campaign(
                 }
                 _ => harness.step_munmap(mm_idx, va_idx),
             }
-            if first_hit_elapsed.is_none() && harness.hits.total() > 0 {
-                first_hit_elapsed = Some(campaign_start.elapsed());
+            if first_hit.is_none() && harness.hits.total() > 0 {
+                first_hit = Some(FirstBug1Hit {
+                    seed,
+                    step,
+                    elapsed: campaign_start.elapsed(),
+                });
             }
             if enforce_oracle
                 && let Err(msg) = harness.check_invariants(seed, step)
@@ -1184,7 +1210,7 @@ fn run_fuzz_campaign(
             harness.hits.untracked_pte_exposed_to_writeback;
         harness.teardown();
     }
-    (totals, first_hit_elapsed)
+    (totals, first_hit)
 }
 
 // ---------------------------------------------------------------------------
@@ -1233,7 +1259,9 @@ fn page_table_generic_host_allocator_smoke() {
 
     assert!(slot.detach());
     let (_, _, _, deferred) = pt.unmap_page_deferred(va).unwrap();
-    // SAFETY: host test owns the page table exclusively.
+    // SAFETY: This single-threaded host test exclusively owns the fake
+    // `PageTable`; `unmap_page_deferred` just detached the mapping and no
+    // hardware page walk or remote CPU TLB exists.
     unsafe { deferred.reclaim() };
     drop(pt);
     drop(page);
@@ -1242,7 +1270,7 @@ fn page_table_generic_host_allocator_smoke() {
 }
 
 #[test]
-fn prefixed_bug1_all_three_windows_reproduce_under_10ms() {
+fn prefixed_bug1_all_three_windows_reproduce_deterministically() {
     let start = Instant::now();
     let (stats, first_hit) =
         run_fuzz_campaign(TransitionModel::PreFix, FUZZ_SEEDS, FUZZ_STEPS, false);
@@ -1263,13 +1291,16 @@ fn prefixed_bug1_all_three_windows_reproduce_under_10ms() {
         "expected Bug 1 Window 3 (stale rmap snapshot rejected as BadState), got {stats:?}"
     );
     assert!(
-        first_hit.as_millis() < 10 && stats.total() > 0,
-        "first pre-fix deterministic reproduction must happen in <10ms;          \
+        first_hit.seed == 1 && first_hit.step == 14 && stats.total() > 0,
+        "expected deterministic first Bug 1 reproduction at (seed=1, step=14); \
          first_hit={first_hit:?} full_256x128_elapsed={elapsed:?} stats={stats:?}"
     );
     std::eprintln!(
-        "PRE-FIX BUG 1 REPRODUCED: first_hit={first_hit:?}, full_256x128={elapsed:?}, \
-         hits={stats:?}"
+        "PRE-FIX BUG 1 REPRODUCED: seed={} step={} first_hit_elapsed={:?}, full_256x128={elapsed:?}, \
+         hits={stats:?}",
+        first_hit.seed,
+        first_hit.step,
+        first_hit.elapsed
     );
 }
 
@@ -1279,7 +1310,7 @@ fn prefixed_bug1_all_three_windows_reproduce_under_10ms() {
 /// `classify_publish_state`, `check_slot_publishable_under_graph`,
 /// `publish_checked`, and `collect_live_protect_slots`) across all 256×128
 /// steps and asserts zero violations. (Pre-fix `TransitionModel::PreFix`
-/// failure windows are guarded by [`prefixed_bug1_all_three_windows_reproduce_under_10ms`].)
+/// failure windows are guarded by [`prefixed_bug1_all_three_windows_reproduce_deterministically`].)
 #[test]
 fn splitmix64_fuzz_shadow_oracle_fault_vs_writeback() {
     let start = Instant::now();
@@ -1669,7 +1700,9 @@ fn option1b_atomic_install_and_replace_exposes_rmap_before_pte_to_writeback_and_
     // Clean teardown: unmap PTE before detaching slots.
     let (_, _, unmapped_size, deferred) = pt.unmap_page_deferred(va).unwrap();
     assert_eq!(unmapped_size, PAGE_SIZE_4K);
-    // SAFETY: host test owns the page table exclusively.
+    // SAFETY: This single-threaded host test exclusively owns the fake
+    // `PageTable`; `unmap_page_deferred` just detached the mapping and no
+    // hardware page walk or remote CPU TLB exists.
     unsafe { deferred.reclaim() };
     assert!(installed_slot.detach());
     assert!(replaced_slot.detach());
@@ -1794,7 +1827,9 @@ fn option1b_apply_pte_failure_reverts_rmap_and_slot_atomically_without_leak() {
     // Caller rolls back hardware PTE first, then detaches `slot`.
     let (_, _, unmapped_size, deferred) = pt.unmap_page_deferred(va).unwrap();
     assert_eq!(unmapped_size, PAGE_SIZE_4K);
-    // SAFETY: host test owns the page table exclusively.
+    // SAFETY: This single-threaded host test exclusively owns the fake
+    // `PageTable`; `unmap_page_deferred` just detached the mapping and no
+    // hardware page walk or remote CPU TLB exists.
     unsafe { deferred.reclaim() };
     assert!(slot.detach());
     assert!(page.rmap.is_empty());
@@ -1993,7 +2028,9 @@ fn option1b_post_pte_publish_failure_rolls_back_single_page_without_needs_repair
     // Step 1: Roll back hardware PTE before detaching rmap.
     let (_, _, unmapped_size, deferred) = pt.unmap_page_deferred(va).unwrap();
     assert_eq!(unmapped_size, PAGE_SIZE_4K);
-    // SAFETY: host test owns the page table exclusively.
+    // SAFETY: This single-threaded host test exclusively owns the fake
+    // `PageTable`; `unmap_page_deferred` just detached the mapping and no
+    // hardware page walk or remote CPU TLB exists.
     unsafe { deferred.reclaim() };
     assert!(matches!(pt.query(va), Err(PagingError::NotMapped)));
     // rmap is still intact until PTE rollback completes.
@@ -2117,7 +2154,9 @@ fn option1b_post_pte_publish_failure_rolls_back_single_page_without_needs_repair
 
     // Final teardown.
     let (_, _, _, deferred) = pt.unmap_page_deferred(va).unwrap();
-    // SAFETY: host test owns the page table exclusively.
+    // SAFETY: This single-threaded host test exclusively owns the fake
+    // `PageTable`; `unmap_page_deferred` just detached the mapping and no
+    // hardware page walk or remote CPU TLB exists.
     unsafe { deferred.reclaim() };
     assert!(mapping_slots.remove(&key).unwrap().detach());
     drop(pt);
