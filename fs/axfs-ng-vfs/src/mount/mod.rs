@@ -1087,6 +1087,8 @@ impl Location {
     /// dentry cache and does not mutate the backing filesystem. If the backing
     /// filesystem has a non-directory entry with the same name, this helper
     /// deliberately shadows it so the mount can cover the bad root entry.
+    /// Ordered directories retain the backing identity under the shadow.
+    /// Writes to that slot are busy while its placeholder remains cached.
     pub fn create_transient_mount_dir(
         &self,
         name: &str,
@@ -1094,25 +1096,11 @@ impl Location {
         uid: u32,
         gid: u32,
     ) -> VfsResult<Self> {
-        ValidatedName::parse(name)?;
+        let validated = ValidatedName::parse(name)?;
         if !self.is_readonly() {
             return Err(VfsError::InvalidInput);
         }
         let dir = self.entry.as_dir()?;
-        if let Some(entry) = dir.lookup_cache(name)
-            && entry.node_type() == NodeType::Directory
-        {
-            return Ok(self.wrap(entry).resolve_mountpoint());
-        }
-        match dir.lookup(name) {
-            Ok(entry) if entry.node_type() == NodeType::Directory => {
-                return Ok(self.wrap(entry).resolve_mountpoint());
-            }
-            Ok(_) => {}
-            Err(VfsError::NotFound) => {}
-            Err(err) => return Err(err),
-        }
-
         let parent = self.entry.clone();
         let reference = Reference::transient_mount_slot(parent.clone(), name.to_owned());
         let entry = DirEntry::new_dir(
@@ -1131,7 +1119,9 @@ impl Location {
             },
             reference,
         );
-        dir.insert_cache_checked(name.to_owned(), entry.clone())?;
+        if let Some(winner) = dir.publish_transient_mount_dir(self, validated, &entry)? {
+            return Ok(self.wrap(winner).resolve_mountpoint());
+        }
         Ok(self.wrap(entry))
     }
 

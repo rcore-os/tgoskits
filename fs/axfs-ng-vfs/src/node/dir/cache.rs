@@ -15,6 +15,9 @@ const MAX_NEGATIVE_ENTRIES: usize = 128;
 #[derive(Default)]
 pub(super) struct DirectoryCache {
     entries: HashMap<String, DirEntry>,
+    // Ordered mount recovery may shadow a non-directory, but it never
+    // takes ownership of that slot's backing identity or strong cache.
+    transient_mounts: HashMap<String, DirEntry>,
     identities: BTreeMap<Arc<str>, WeakDirEntry>,
     reservations: Option<Box<ReservedName>>,
     sweep_after: Option<Arc<str>>,
@@ -136,7 +139,7 @@ impl DirNode {
         let ordered = self.has_ordered_names();
         let generation = {
             let cache = self.cache.lock();
-            if let Some(entry) = cache.entries.get(name) {
+            if let Some(entry) = cache.visible_entry(name) {
                 return Ok(entry.clone());
             }
             if ordered && let Some(entry) = cache.identity(name) {
@@ -203,33 +206,105 @@ impl DirNode {
     /// Looks up a positive directory entry in the cache.
     pub fn lookup_cache(&self, name: &str) -> Option<DirEntry> {
         if self.ops.is_cacheable_child(name) {
-            self.cache.lock().entries.get(name).cloned()
+            self.cache.lock().visible_entry(name).cloned()
         } else {
             None
         }
     }
 
-    /// Publishes a cache-only entry, unless an ordered caller reserved the
-    /// slot. Returns the previous cached entry, if one was replaced.
-    /// This does not change the backing filesystem.
+    /// Caches an entry without changing the backing filesystem.
+    ///
+    /// An ordered slot only accepts its exact current entry, never an
+    /// alternate wrapper or an arbitrary cache-only name. Returns the
+    /// previous strong cache owner if it was replaced.
     pub fn insert_cache(&self, name: String, entry: DirEntry) -> Option<DirEntry> {
-        self.insert_cache_checked(name, entry).ok().flatten()
+        if !self.ops.is_cacheable_child(&name) {
+            return None;
+        }
+        let current;
+        let names = self.lock_names();
+        if names.is_some() {
+            self.check_unreserved(&name).ok()?;
+            let validated = ValidatedName::parse(&name).ok()?;
+            current = self.lookup_and_cache(validated).ok()?;
+            if !entry.ptr_eq(&current) {
+                return None;
+            }
+        }
+        let mut cache = self.cache.lock();
+        if cache.transient_mounts.contains_key(&name) {
+            return None;
+        }
+        if names.is_none() {
+            cache.invalidate_missing();
+        }
+        cache.entries.insert(name, entry)
     }
 
-    pub(crate) fn insert_cache_checked(
+    /// Selects the current directory, or publishes a cache-only mount target.
+    /// `None` means the supplied placeholder itself should be used.
+    pub(crate) fn publish_transient_mount_dir(
         &self,
-        name: String,
-        entry: DirEntry,
+        parent: &Location,
+        name: ValidatedName<'_>,
+        placeholder: &DirEntry,
     ) -> VfsResult<Option<DirEntry>> {
-        if !self.ops.is_cacheable_child(&name) {
-            return Ok(None);
+        let (current, retired);
+        let names = self.lock_names();
+        if !parent.is_readonly() {
+            return Err(VfsError::InvalidInput);
         }
-        let _names = self.lock_names();
-        self.check_unreserved(&name)?;
-        let mut cache = self.cache.lock();
-        cache.invalidate_missing();
-        cache.identities.remove(name.as_str());
-        Ok(cache.entries.insert(name, entry))
+        current = match self.lookup_and_cache(name) {
+            Ok(entry) if entry.is_dir() => return Ok(Some(entry)),
+            Ok(entry) => Some(entry),
+            Err(VfsError::NotFound) => None,
+            Err(error) => return Err(error),
+        };
+        let name = name.as_str();
+        self.check_unreserved(name)?;
+        if !self.ops.is_cacheable_child(name) {
+            return if names.is_some() {
+                Err(VfsError::OperationNotSupported)
+            } else {
+                Ok(None)
+            };
+        }
+        // Do not obscure an already attached stable entry. This only
+        // arbitrates publication against mount attach, not backend mutation.
+        let shadow = current
+            .as_ref()
+            .map(DirEntry::begin_name_change)
+            .transpose()?;
+        if !parent.is_readonly() {
+            return Err(VfsError::InvalidInput);
+        }
+        {
+            let mut cache = self.cache.lock();
+            retired = if names.is_some() {
+                // A directory winner would already have returned above.
+                // Leave the canonical cache, weak index and backing misses intact.
+                cache
+                    .transient_mounts
+                    .insert(name.to_owned(), placeholder.clone())
+            } else {
+                cache.invalidate_missing();
+                cache.entries.insert(name.to_owned(), placeholder.clone())
+            };
+        }
+        drop(shadow);
+        drop(names);
+        drop(retired);
+        Ok(None)
+    }
+
+    pub(super) fn check_mutation_slot(&self, name: &str) -> VfsResult<()> {
+        if self.has_ordered_names() {
+            let cache = self.cache.lock();
+            if cache.is_reserved(name) || cache.transient_mounts.contains_key(name) {
+                return Err(VfsError::ResourceBusy);
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn install_committed(&self, name: String, entry: DirEntry) -> Option<DirEntry> {
@@ -272,11 +347,12 @@ impl DirNode {
     /// Open locations remain valid. In-flight lookups cannot republish entries
     /// observed before this clear and recreate parent/child reference cycles.
     pub fn clear_cached_entries(&self) {
-        let (children, identities) = {
+        let (children, transient_mounts, identities) = {
             let mut cache = self.cache.lock();
             cache.invalidate_missing();
             (
                 mem::take(&mut cache.entries),
+                mem::take(&mut cache.transient_mounts),
                 cache
                     .identities
                     .values()
@@ -284,6 +360,7 @@ impl DirNode {
                     .collect::<alloc::vec::Vec<_>>(),
             )
         };
+        drop(transient_mounts);
         let weak_only = identities
             .into_iter()
             .filter_map(|weak| weak.upgrade())
@@ -301,6 +378,12 @@ impl DirNode {
 }
 
 impl DirectoryCache {
+    fn visible_entry(&self, name: &str) -> Option<&DirEntry> {
+        self.transient_mounts
+            .get(name)
+            .or_else(|| self.entries.get(name))
+    }
+
     fn is_reserved(&self, name: &str) -> bool {
         core::iter::successors(self.reservations.as_deref(), |item| item.next.as_deref())
             .any(|item| item.name == name)

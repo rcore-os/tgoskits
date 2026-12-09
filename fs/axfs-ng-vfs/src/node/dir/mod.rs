@@ -679,7 +679,7 @@ impl DirNode {
         ValidatedName::parse(name)?;
 
         let names = self.lock_names();
-        self.check_unreserved(name)?;
+        self.check_mutation_slot(name)?;
         let installed = self
             .ops
             .mut_ops()?
@@ -703,7 +703,7 @@ impl DirNode {
         }
         let entry;
         let names = self.lock_names();
-        self.check_unreserved(name)?;
+        self.check_mutation_slot(name)?;
         entry = self.lookup_and_cache(validated)?;
         match (entry.is_dir(), is_dir) {
             (true, false) => return Err(VfsError::IsADirectory),
@@ -745,7 +745,7 @@ impl DirNode {
     ) -> VfsResult<DirEntry> {
         let name = ValidatedName::parse(name)?;
         let names = self.lock_names();
-        self.check_unreserved(name.as_str())?;
+        self.check_mutation_slot(name.as_str())?;
         let (installed, retired) = self.create_committed(name, spec, attr)?;
         drop(names);
         drop(retired);
@@ -903,8 +903,8 @@ impl DirNode {
             self.ops.mut_ops()?.prepare_namespace_retirement();
         }
         let names = ordered.map(|gate| gate.lock());
-        self.check_unreserved(src_name)?;
-        dst_dir.check_unreserved(dst_name)?;
+        self.check_mutation_slot(src_name)?;
+        dst_dir.check_mutation_slot(dst_name)?;
 
         let mut retired_positions = [None, None];
 
