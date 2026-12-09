@@ -1,7 +1,6 @@
 use core::ops::Range;
 
 use byte_unit::{Byte, UnitType};
-use kernutil::StaticCell;
 pub use kernutil::memory::{MemoryDescriptor, MemoryType, PageTableInfo};
 use num_align::NumAlign;
 use ranges_ext::*;
@@ -13,7 +12,7 @@ pub(crate) mod region;
 pub use mmu::{MemAttributes, PteConfig};
 pub use page_table_generic::*;
 
-use crate::{ArchTrait, DCacheOp, arch::Arch, smp::cpu_area_region};
+use crate::{ArchTrait, DCacheOp, arch::Arch, boot_cell::BootCell, smp::cpu_area_region};
 
 pub const KB: usize = 1024;
 pub const MB: usize = 1024 * KB;
@@ -88,7 +87,7 @@ pub(crate) fn configured_user_space(end: usize) -> Range<usize> {
 }
 
 static mut VM_LOAD_OFFSET: isize = 0;
-static MEMORY_MAP: StaticCell<MemoryMap> = StaticCell::new(MemoryMap::new());
+static MEMORY_MAP: BootCell<MemoryMap> = BootCell::new(MemoryMap::new());
 
 /// Load address of the kernel start
 static mut KIMAGE_START: Option<PhysAddr> = None;

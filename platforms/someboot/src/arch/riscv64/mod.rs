@@ -13,21 +13,28 @@ mod relocate;
 pub(crate) mod sbi;
 mod trap;
 
-use core::sync::atomic::{AtomicUsize, Ordering};
-
 pub(crate) use entry::_secondary_entry;
 pub use relocate::apply as relocate;
 
 use crate::{
     ArchTrait, DCacheOp, SystimerArch,
+    boot_cell::BootCell,
     mem::{PageTableInfo, mmu},
     power::CpuOnError,
 };
 #[cfg(any(uspace, hv))]
 use crate::{mem::__kimage_va_to_pa, smp::cpu_area_virtual_region};
 
-static KERNEL_PAGE_TABLE_ADDR: AtomicUsize = AtomicUsize::new(0);
-static TIMEBASE_FREQ: AtomicUsize = AtomicUsize::new(0);
+const DEFAULT_TIMEBASE_FREQ: usize = 10_000_000;
+static TIMEBASE_FREQ: BootCell<usize> = BootCell::new(DEFAULT_TIMEBASE_FREQ);
+
+fn initialize_timebase() {
+    let frequency = sbi::detect_timebase_frequency()
+        .filter(|&value| value != 0)
+        .unwrap_or(DEFAULT_TIMEBASE_FREQ);
+    // SAFETY: the primary reads the final FDT before starting any secondary.
+    unsafe { TIMEBASE_FREQ.update(|saved| *saved = frequency) };
+}
 
 pub struct Arch;
 
@@ -92,18 +99,10 @@ impl ArchTrait for Arch {
     }
 
     fn kernel_page_table() -> PageTableInfo {
-        if mmu::is_mmu_enabled() {
-            current_page_table()
-        } else {
-            PageTableInfo {
-                asid: 0,
-                addr: KERNEL_PAGE_TABLE_ADDR.load(Ordering::Relaxed),
-            }
-        }
+        current_page_table()
     }
 
     fn set_kernel_page_table(val: PageTableInfo) {
-        KERNEL_PAGE_TABLE_ADDR.store(val.addr, Ordering::Relaxed);
         if mmu::is_mmu_enabled() {
             write_satp(val.addr);
         }
@@ -175,14 +174,7 @@ impl ArchTrait for Arch {
 
 impl SystimerArch for Arch {
     fn systimer_freq() -> usize {
-        let cached = TIMEBASE_FREQ.load(Ordering::Relaxed);
-        if cached != 0 {
-            return cached;
-        }
-
-        let freq = sbi::detect_timebase_frequency().unwrap_or(10_000_000);
-        TIMEBASE_FREQ.store(freq, Ordering::Relaxed);
-        freq
+        *TIMEBASE_FREQ
     }
 
     fn systimer_stability() -> crate::timer::CounterStability {
@@ -262,7 +254,7 @@ pub(crate) fn disable_local_irqs() {
 pub(crate) fn current_page_table() -> PageTableInfo {
     let satp = ax_cpu::mmu::read_satp();
     let addr = if satp.mode() == ax_cpu::mmu::SatpMode::Bare {
-        KERNEL_PAGE_TABLE_ADDR.load(Ordering::Relaxed)
+        mmu::boot_table_addr()
     } else {
         satp.ppn() << 12
     };

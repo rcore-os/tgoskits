@@ -165,31 +165,25 @@ fn rust_main() -> ! {
     super::Arch::init_boot_tls();
     println!("LoongArch64 Rust kernel entry.");
 
-    if is_boot_from_uefi() {
-        efi_entry();
-    } else {
-        setup_non_efi_fdt();
-    }
-
     let kernel_code_start_lma = to_phys(sym_running_addr!(_head));
     println!("Kernel LMA: {:#x}", kernel_code_start_lma);
     let kernel_code_end_lma = to_phys(sym_running_addr!(__kernel_code_end));
 
-    crate::entry::primary_init_early(PrimaryCpuInitInfo {
+    let info = PrimaryCpuInitInfo {
         kernel_start: kernel_code_start_lma.into(),
         kernel_end: kernel_code_end_lma.into(),
         kernel_start_link: VM_LOAD_ADDRESS.into(),
-    });
+    };
+    if is_boot_from_uefi() {
+        crate::efi_stub::prepare_efi_primary(info);
+    } else {
+        setup_non_efi_fdt();
+        crate::entry::prepare_primary(info, None);
+    }
+    crate::entry::finish_primary();
 
     super::trap::per_cpu_trap_init(true);
     super::paging::relocate_kernel_to_vm_code()
-}
-
-fn efi_entry() {
-    unsafe {
-        crate::efi_stub::setup_service(FW_ARG2 as _);
-        println!("UEFI setup.");
-    }
 }
 
 pub(crate) fn mmu_entry() -> ! {

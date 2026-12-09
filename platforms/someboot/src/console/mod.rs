@@ -1,9 +1,4 @@
-use core::{
-    fmt,
-    fmt::Write,
-    ptr::NonNull,
-    sync::atomic::{AtomicBool, Ordering, compiler_fence},
-};
+use core::{fmt, fmt::Write, ptr::NonNull};
 
 use byte_unit::{Byte, UnitType};
 use kernutil::memory::{MemoryDescriptor, MemoryType};
@@ -16,7 +11,7 @@ use some_serial::{
 };
 
 use crate::{
-    boot_cell::BootCell,
+    boot_cell::{BootCell, BootLocalWord},
     cmdline::EarlyconConfig,
     mem::{_fixmap_io, page_size},
 };
@@ -65,9 +60,7 @@ pub(crate) fn debug_to_memory_desc() -> Option<MemoryDescriptor> {
 
 #[cfg(not(test))]
 pub fn _print(args: fmt::Arguments<'_>) {
-    if RUNTIME_PRINT_READY.load(Ordering::Acquire)
-        && let Some(print) = *RUNTIME_PRINT
-    {
+    if let Some(print) = BOOT_CONSOLE.runtime_print() {
         print(args);
         return;
     }
@@ -164,11 +157,123 @@ pub(crate) trait Con: Send + Sync {
     }
 }
 
-static BOOT_CONSOLE: BootCell<BootConsole> = BootCell::new(BootConsole::new());
-static BOOT_CONSOLE_IN_USE: AtomicBool = AtomicBool::new(false);
+static BOOT_CONSOLE: BootConsoleSlot = BootConsoleSlot::new();
 type RuntimePrint = fn(fmt::Arguments<'_>);
-static RUNTIME_PRINT: BootCell<Option<RuntimePrint>> = BootCell::new(None);
-static RUNTIME_PRINT_READY: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum BootConsoleState {
+    Idle,
+    InUse,
+    Transferred,
+}
+
+struct BootConsoleSlot {
+    state: BootLocalWord,
+    console: BootCell<BootConsole>,
+    runtime_print: BootCell<Option<RuntimePrint>>,
+}
+
+impl BootConsoleSlot {
+    const fn new() -> Self {
+        Self {
+            state: BootLocalWord::new(BootConsoleState::Idle as usize),
+            console: BootCell::new(BootConsole::new()),
+            runtime_print: BootCell::new(None),
+        }
+    }
+
+    fn state_is(&self, state: BootConsoleState) -> bool {
+        // SAFETY: before CPU startup only the BSP runs console code. The
+        // final state is published to secondary CPUs before they enter it.
+        unsafe { self.state.load() == state as usize }
+    }
+
+    fn runtime_print(&self) -> Option<RuntimePrint> {
+        if self.state_is(BootConsoleState::Transferred) {
+            *self.runtime_print
+        } else {
+            None
+        }
+    }
+
+    fn acquire(&self) -> Option<BootConsoleAccess<'_>> {
+        if !self.state_is(BootConsoleState::Idle) {
+            return None;
+        }
+        let restore_irqs = mask_boot_console_irqs();
+        // SAFETY: only the BSP can see Idle. A reentrant diagnostic can
+        // finish before this store or see InUse and skip boot-console access.
+        unsafe { self.state.store(BootConsoleState::InUse as usize) };
+        Some(BootConsoleAccess {
+            state: &self.state,
+            restore_irqs,
+            release_state: BootConsoleState::Idle,
+        })
+    }
+
+    fn with_console<R>(&self, operation: impl FnOnce(&mut BootConsole) -> R) -> Option<R> {
+        let access = self.acquire()?;
+        if access.restore_irqs && self.console.firmware_output.is_some() {
+            // Preserve the firmware calling context for EFI and SBI output.
+            // Reentrant diagnostics only inspect the busy flag and return.
+            ax_cpu::interrupt::enable_irqs();
+        }
+        // SAFETY: the guard excludes reentrant access before the BSP hands off.
+        Some(unsafe { self.console.update(operation) })
+    }
+
+    fn transfer(&self, receive: impl FnOnce(BootConsole), print: RuntimePrint) {
+        let mut access = self
+            .acquire()
+            .expect("boot console must be idle and transferred exactly once");
+        // SAFETY: the BSP holds the guard throughout the transfer, including
+        // calls into the new owner.
+        let console = unsafe {
+            self.console
+                .update(|slot| core::mem::replace(slot, BootConsole::new()))
+        };
+        receive(console);
+        // SAFETY: the BSP installs the callback while diagnostics still
+        // observe InUse. Secondary CPUs start after the transfer.
+        unsafe { self.runtime_print.update(|slot| *slot = Some(print)) };
+        access.release_state = BootConsoleState::Transferred;
+    }
+}
+
+struct BootConsoleAccess<'a> {
+    state: &'a BootLocalWord,
+    restore_irqs: bool,
+    release_state: BootConsoleState,
+}
+
+impl Drop for BootConsoleAccess<'_> {
+    fn drop(&mut self) {
+        if self.restore_irqs {
+            ax_cpu::interrupt::disable_irqs();
+        }
+        // SAFETY: only the BSP can acquire and release boot-console access.
+        unsafe { self.state.store(self.release_state as usize) };
+        if self.restore_irqs {
+            ax_cpu::interrupt::enable_irqs();
+        }
+    }
+}
+
+fn mask_boot_console_irqs() -> bool {
+    #[cfg(not(test))]
+    {
+        let restore_irqs = ax_cpu::interrupt::irqs_enabled();
+        ax_cpu::interrupt::disable_irqs();
+        restore_irqs
+    }
+
+    // Local host fixtures exercise transitions without privileged instructions.
+    #[cfg(test)]
+    {
+        false
+    }
+}
 
 /// Writes bytes while the boot CPU owns the console.
 ///
@@ -176,7 +281,7 @@ static RUNTIME_PRINT_READY: AtomicBool = AtomicBool::new(false);
 /// a boot-console operation is dropped so it cannot borrow the UART again.
 #[doc(hidden)]
 pub fn try_write_boot_bytes(bytes: &[u8]) -> Option<usize> {
-    if RUNTIME_PRINT_READY.load(Ordering::Acquire) {
+    if BOOT_CONSOLE.state_is(BootConsoleState::Transferred) {
         return None;
     }
     Some(
@@ -186,49 +291,17 @@ pub fn try_write_boot_bytes(bytes: &[u8]) -> Option<usize> {
 }
 
 fn with_boot_console<R>(operation: impl FnOnce(&mut BootConsole) -> R) -> Option<R> {
-    struct Access {
-        restore_irqs: bool,
-    }
-
-    impl Drop for Access {
-        fn drop(&mut self) {
-            if self.restore_irqs {
-                ax_cpu::interrupt::disable_irqs();
-            }
-            BOOT_CONSOLE_IN_USE.store(false, Ordering::Release);
-            if self.restore_irqs {
-                ax_cpu::interrupt::enable_irqs();
-            }
-        }
-    }
-
-    if RUNTIME_PRINT_READY.load(Ordering::Acquire) || BOOT_CONSOLE_IN_USE.load(Ordering::Acquire) {
-        return None;
-    }
-    let restore_irqs = ax_cpu::interrupt::irqs_enabled();
-    ax_cpu::interrupt::disable_irqs();
-    // The BSP is the only boot-console CPU. Publish the busy flag before any
-    // access that could be interrupted by a diagnostic callback on this CPU.
-    BOOT_CONSOLE_IN_USE.store(true, Ordering::Relaxed);
-    compiler_fence(Ordering::SeqCst);
-    let _access = Access { restore_irqs };
-    if restore_irqs && BOOT_CONSOLE.firmware_output.is_some() {
-        // Preserve the firmware calling context for EFI and SBI output.
-        // Reentrant diagnostics only inspect the busy flag and return.
-        ax_cpu::interrupt::enable_irqs();
-    }
-    // SAFETY: the guard excludes reentrant access before the BSP hands off.
-    Some(unsafe { BOOT_CONSOLE.update(operation) })
+    BOOT_CONSOLE.with_console(operation)
 }
 
-/// Installs EFI boot-services output while the boot CPU owns the console.
+/// Sets or retires EFI boot-services output while the boot CPU owns the console.
 ///
 /// # Safety
 /// The caller must run on the boot CPU while EFI boot services are available.
 #[cfg(efi)]
-pub(crate) unsafe fn set_out(out: &'static dyn Con) {
-    with_boot_console(|console| console.firmware_output = Some((out, false)))
-        .expect("cannot bind the boot console during access or after transfer");
+pub(crate) unsafe fn set_efi_output(out: Option<&'static dyn Con>) {
+    with_boot_console(|console| console.firmware_output = out.map(|out| (out, false)))
+        .expect("cannot change EFI output during console access or after transfer");
 }
 
 #[cfg(target_arch = "riscv64")]
@@ -239,6 +312,8 @@ pub(crate) fn set_sbi_output(out: &'static dyn Con) {
 
 /// Transfers the selected early console to its synchronized platform owner.
 ///
+/// Boot-console output is suppressed while the owner and callback are installed.
+///
 /// # Safety
 /// Call once on the BSP before starting any secondary CPU, with IRQs masked
 /// and all earlier console calls finished.
@@ -246,12 +321,7 @@ pub(crate) fn set_sbi_output(out: &'static dyn Con) {
 /// callable through shutdown and must provide its own synchronization.
 #[doc(hidden)]
 pub unsafe fn transfer_boot_console(receive: impl FnOnce(BootConsole), print: RuntimePrint) {
-    let console = with_boot_console(|console| core::mem::replace(console, BootConsole::new()))
-        .expect("boot console must be idle and transferred exactly once");
-    receive(console);
-    // SAFETY: diagnostic readers only access the callback after publication.
-    unsafe { RUNTIME_PRINT.update(|slot| *slot = Some(print)) };
-    RUNTIME_PRINT_READY.store(true, Ordering::Release);
+    BOOT_CONSOLE.transfer(receive, print);
 }
 
 pub struct EarlySerial {
@@ -800,5 +870,27 @@ mod pl011_binding_tests {
             .bind_pl011(RETRY_PL011_PADDR, stuck.registers(), CLOCK)
             .expect("a device that failed once is initialized on the next binding");
         assert_eq!(stuck.read(CR), CR_TRANSCEIVE);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boot_console_stays_busy_until_the_runtime_callback_is_installed() {
+        let slot = BootConsoleSlot::new();
+        assert_eq!(slot.with_console(|_| slot.with_console(|_| ())), Some(None));
+
+        slot.transfer(
+            |_| {
+                assert!(slot.with_console(|_| ()).is_none());
+                assert!(slot.runtime_print().is_none());
+            },
+            |_| {},
+        );
+
+        assert!(slot.runtime_print().is_some());
+        assert!(slot.with_console(|_| ()).is_none());
     }
 }

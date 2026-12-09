@@ -6,14 +6,9 @@ use uefi_raw::table::system::SystemTable;
 
 use crate::handoff::protocol::HandoffRecord;
 
+#[cfg(target_arch = "x86_64")]
 pub(super) fn normalize_system_table(system_table: *const c_void) -> *const c_void {
     system_table
-}
-
-pub(super) fn prepare_service_context(_system_table: *const c_void) -> bool {
-    #[cfg(feature = "boot-resources")]
-    crate::boot_resources::prepare_static_plan().expect("invalid EFI boot resource plan");
-    false
 }
 
 pub(super) fn inherited_entry_paddr(_system_table: *const c_void, _entry: usize) -> Option<u64> {
@@ -25,10 +20,6 @@ pub(super) fn handoff_address(
     _using_inherited_mapping: bool,
 ) -> Option<*const HandoffRecord> {
     Some(pointer)
-}
-
-pub(super) fn inherited_handoff() -> bool {
-    false
 }
 
 pub(super) fn runtime_system_table(system_table: *mut SystemTable) -> *mut SystemTable {

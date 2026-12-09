@@ -150,7 +150,7 @@ impl Drop for Allocation {
     fn drop(&mut self) {
         // SAFETY: this guard owns the complete reservation. The adapter checks
         // that Boot Services can still free it.
-        unsafe { firmware::release(self.range) };
+        unsafe { firmware::FirmwarePages::new().release(self.range) };
     }
 }
 
@@ -158,7 +158,7 @@ impl Drop for Allocation {
 #[cfg(target_os = "uefi")]
 pub fn reserve(request: ResourceRequest) -> Result<Allocation, ResourceError> {
     let requests = [request];
-    let mut allocator = firmware::FirmwarePages;
+    let mut allocator = firmware::FirmwarePages::new();
     let mut records = provision(&requests, &mut allocator)?;
     initialize_reservations(&requests, &mut records, &mut allocator)?;
     let record = records[0];
@@ -169,9 +169,11 @@ pub fn reserve(request: ResourceRequest) -> Result<Allocation, ResourceError> {
 }
 
 #[cfg(all(not(target_os = "uefi"), efi, feature = "boot-resources"))]
-pub(crate) fn prepare_static_plan() -> Result<(), ResourceError> {
+pub(crate) fn prepare_static_plan(
+    boot: &crate::efi_stub::boot_services::FirmwareBootContext,
+) -> Result<(), ResourceError> {
     let requests = static_requests()?;
-    let mut allocator = firmware::FirmwarePages;
+    let mut allocator = firmware::FirmwarePages::new(boot);
     let mut records = provision(requests, &mut allocator)?;
     initialize_reservations(requests, &mut records, &mut allocator)?;
     let records = &records[..requests.len()];
@@ -288,16 +290,16 @@ fn validate_inherited_requests(
 /// Completes initial contents before publishing any reservation. Failure frees
 /// the entire unpublished plan, including previously initialized resources.
 #[cfg(any(efi, target_os = "uefi"))]
-fn initialize_reservations<A: PageAllocator>(
+fn initialize_reservations(
     requests: &[ResourceRequest],
     records: &mut [ResourceSnapshot; MAX_RESOURCES],
-    allocator: &mut A,
+    allocator: &mut firmware::FirmwarePages<'_>,
 ) -> Result<(), ResourceError> {
     for (request, record) in requests.iter().zip(records.iter_mut()) {
         if request.initial_contents() == InitialContents::FirmwareBootImage {
             // SAFETY: provisioning returned exclusive reservations, not published
             // until every initializer has succeeded.
-            match unsafe { firmware::initialize_image(record.range) } {
+            match unsafe { allocator.initialize_image(record.range) } {
                 Ok(len) => {
                     record.initialized = len;
                 }

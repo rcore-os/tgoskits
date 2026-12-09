@@ -1,11 +1,8 @@
 //! LoongArch firmware record setup and terminal architecture operations.
 use core::{ffi::c_void, mem::size_of, ptr::NonNull};
 
-use uefi::{
-    Handle, Status,
-    boot::{self, MemoryType},
-    proto::loaded_image::LoadedImage,
-};
+use uefi::{Handle, Status, boot::MemoryType, proto::loaded_image::LoadedImage};
+use uefi_raw::table::system::SystemTable;
 
 use super::{normalize_system_table, physical_alias};
 use crate::{
@@ -13,6 +10,7 @@ use crate::{
     arch::Arch,
     boot_cell::BootCell,
     boot_resources::{self, PhysicalRange},
+    efi_stub::boot_services::FirmwareBootContext,
     handoff::{
         ExecutionSnapshot, HandoffError, HandoffGuard,
         protocol::{HANDOFF_GUID, HandoffRecord, memory_kind::RECLAIMABLE},
@@ -23,64 +21,79 @@ use crate::{
 struct HandoffContext {
     table: usize,
     system_table: usize,
+    image_handle: usize,
     image: PhysicalRange,
 }
 
 static CONTEXT: BootCell<Option<HandoffContext>> = BootCell::new(None);
 
-pub(super) fn prepare_context(system_table: *const c_void, inherited_handoff: bool) {
-    let (table, start, end) = if inherited_handoff {
-        let payload = inherited::inherited_payload().expect("missing inherited handoff");
-        (
-            Arch::virt_to_phys(inherited::inherited_table().unwrap() as *const u8),
-            payload.image.start as usize,
-            payload.image.end().unwrap() as usize,
-        )
-    } else {
-        let loaded = boot::open_protocol_exclusive::<LoadedImage>(boot::image_handle())
-            .expect("missing EFI image");
-        let (base, len) = loaded.info();
-        let start = physical_alias(base as usize).expect("invalid EFI image physical alias");
-        let end = start
-            .checked_add(usize::try_from(len).expect("image size overflows"))
-            .expect("image range overflows");
-        drop(loaded);
-        // SAFETY: the boot CPU still owns the prepared arena.
-        let records = unsafe { boot_resources::boot_snapshots() };
-        assert!(
-            !records.iter().any(|r| r
-                .range
-                .overlaps(PhysicalRange::new(start as u64, (end - start) as u64))),
-            "boot resource overlaps current image"
-        );
-        let allocation = boot::allocate_pool(
+pub(super) fn prepare_inherited(system: NonNull<SystemTable>, image: Handle) {
+    let payload = inherited::inherited_payload().expect("missing inherited handoff");
+    let table = Arch::virt_to_phys(inherited::inherited_table().unwrap() as *const u8);
+    retain_context(system, image, table, payload.image);
+}
+
+pub(in crate::efi_stub) fn prepare_firmware(
+    system: NonNull<SystemTable>,
+    boot: &FirmwareBootContext,
+) {
+    let loaded = boot
+        .open_protocol_exclusive::<LoadedImage>(boot.image_handle())
+        .expect("missing EFI image");
+    let (base, len) = loaded.info();
+    let start = physical_alias(base as usize).expect("invalid EFI image physical alias");
+    let end = start
+        .checked_add(usize::try_from(len).expect("image size overflows"))
+        .expect("image range overflows");
+    drop(loaded);
+    // SAFETY: the boot CPU still owns the prepared arena.
+    let records = unsafe { boot_resources::boot_snapshots() };
+    assert!(
+        !records.iter().any(|r| r
+            .range
+            .overlaps(PhysicalRange::new(start as u64, (end - start) as u64))),
+        "boot resource overlaps current image"
+    );
+    let allocation = boot
+        .allocate_pool(
             MemoryType::RUNTIME_SERVICES_DATA,
             size_of::<HandoffRecord>(),
         )
         .expect("failed to allocate EFI handoff record");
-        let table =
-            physical_alias(allocation.as_ptr() as usize).expect("invalid EFI handoff alias");
-        // SAFETY: exclusive pool allocation; configuration table stays allocated until reset.
-        unsafe {
-            map(table)
-                .cast::<HandoffRecord>()
-                .write(HandoffRecord::empty());
-            if let Err(error) =
-                boot::install_configuration_table(&HANDOFF_GUID, table as *mut c_void)
-            {
-                boot::free_pool(allocation).expect("failed to release unpublished handoff table");
-                panic!("failed to install EFI handoff table: {error:?}");
-            }
+    let table = physical_alias(allocation.as_ptr() as usize).expect("invalid EFI handoff alias");
+    // SAFETY: exclusive pool allocation; configuration table stays allocated until reset.
+    unsafe {
+        map(table)
+            .cast::<HandoffRecord>()
+            .write(HandoffRecord::empty());
+        if let Err(error) = boot.install_configuration_table(&HANDOFF_GUID, table as *mut c_void) {
+            boot.free_pool(allocation)
+                .expect("failed to release unpublished handoff table");
+            panic!("failed to install EFI handoff table: {error:?}");
         }
-        (table, start, end)
-    };
+    }
+    retain_context(
+        system,
+        boot.image_handle(),
+        table,
+        PhysicalRange::new(start as u64, (end - start) as u64),
+    );
+}
+
+fn retain_context(
+    system: NonNull<SystemTable>,
+    handle: Handle,
+    table: usize,
+    image: PhysicalRange,
+) {
     // SAFETY: the boot CPU installs this context before any consumers can run.
     unsafe {
         CONTEXT.update(|slot| {
             *slot = Some(HandoffContext {
                 table,
-                system_table: system_table as usize,
-                image: PhysicalRange::new(start as u64, (end - start) as u64),
+                system_table: system.as_ptr() as usize,
+                image_handle: handle.as_ptr() as usize,
+                image,
             });
         });
     }
@@ -210,11 +223,11 @@ unsafe fn enter_efi(image: PhysicalRange, entry: u64) -> Result<(), HandoffError
     if !image.contains(PhysicalRange::new(physical, 1)) {
         return Err(HandoffError::InvalidTarget);
     }
-    let handle = boot::image_handle();
-    let system = CONTEXT
-        .as_ref()
-        .ok_or(HandoffError::Unavailable)?
-        .system_table;
+    let context = CONTEXT.as_ref().ok_or(HandoffError::Unavailable)?;
+    // SAFETY: the retained handle is the opaque ABI value received by EFI.
+    let handle = unsafe { Handle::from_ptr(context.image_handle as *mut c_void) }
+        .ok_or(HandoffError::Unavailable)?;
+    let system = context.system_table;
     if system == 0 {
         return Err(HandoffError::Unavailable);
     }
