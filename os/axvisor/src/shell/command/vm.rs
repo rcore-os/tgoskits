@@ -21,7 +21,7 @@
 //! architecture object.
 
 use std::{
-    collections::btree_map::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     string::{String, ToString},
     vec::Vec,
 };
@@ -588,13 +588,16 @@ fn vm_delete(cmd: &ParsedCommand) {
         return;
     }
 
-    let vm_ids = match parse_vm_ids(args) {
+    let mut vm_ids = match parse_vm_ids(args) {
         Ok(ids) => ids,
         Err(err) => {
             println!("Error: {err}");
             return;
         }
     };
+    let mut seen = BTreeSet::new();
+    vm_ids.retain(|&id| seen.insert(id));
+
     for (deleted, &vm_id) in vm_ids.iter().enumerate() {
         if let Err(err) = delete_vm_by_id(vm_id, force, keep_data) {
             println!("✗ {err:#}");
@@ -1164,7 +1167,7 @@ pub fn build_vm_cmd(tree: &mut BTreeMap<String, CommandNode>) {
         .with_handler(vm_resume)
         .with_usage("vm resume <VM_ID>...");
 
-    let delete_cmd = CommandNode::new("Delete in ID order and stop on the first failure")
+    let delete_cmd = CommandNode::new("Delete each VM once in input order, stopping on failure")
         .with_handler(vm_delete)
         .with_usage("vm delete [OPTIONS] <VM_ID|FROM-TO>...")
         .with_flag(
