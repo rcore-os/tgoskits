@@ -42,6 +42,7 @@ pub struct TracepointPerfEvent {
     _args: PerfProbeArgs,
     ext_tp: KernelExtTracePoint,
     registered: alloc::vec::Vec<Arc<TraceEventFunc>>,
+    enabled: bool,
 }
 
 impl core::fmt::Debug for TracepointPerfEvent {
@@ -57,7 +58,19 @@ impl TracepointPerfEvent {
             _args: args,
             ext_tp,
             registered: alloc::vec::Vec::new(),
+            enabled: false,
         }
+    }
+
+    fn clear_callbacks(&mut self) {
+        let registered = core::mem::take(&mut self.registered);
+        self.ext_tp.update(|ext_tp| {
+            for callback in registered {
+                // Older dispatch snapshots can still hold this callback.
+                callback.set_perf_enable(false);
+                ext_tp.unregister(TraceCallbackType::Event(callback));
+            }
+        });
     }
 }
 
@@ -107,6 +120,7 @@ impl PerfEventOps for TracepointPerfEvent {
         self.registered
             .try_reserve(1)
             .map_err(|_| StarryError::NoMemory)?;
+        callback.set_perf_enable(self.enabled);
         self.ext_tp.update(|ext_tp| {
             ext_tp.register(TraceCallbackType::Event(callback.clone()));
         });
@@ -123,6 +137,7 @@ impl PerfEventOps for TracepointPerfEvent {
         for cb in &self.registered {
             cb.set_perf_enable(true);
         }
+        self.enabled = true;
         Ok(())
     }
 
@@ -130,22 +145,22 @@ impl PerfEventOps for TracepointPerfEvent {
         for cb in &self.registered {
             cb.set_perf_enable(false);
         }
+        self.enabled = false;
         Ok(())
     }
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
+
+    fn clear_bpf_link(&mut self) {
+        self.clear_callbacks();
+    }
 }
 
 impl Drop for TracepointPerfEvent {
     fn drop(&mut self) {
-        let registered = core::mem::take(&mut self.registered);
-        self.ext_tp.update(|ext_tp| {
-            for callback in registered {
-                ext_tp.unregister(TraceCallbackType::Event(callback));
-            }
-        });
+        self.clear_callbacks();
     }
 }
 

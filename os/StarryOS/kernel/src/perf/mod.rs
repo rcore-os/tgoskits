@@ -201,6 +201,9 @@ pub trait PerfEventOps: Pollable + Send + Sync + Debug {
         Err(StarryError::Unsupported)
     }
 
+    /// Release the program registered by a perf-event BPF link.
+    fn clear_bpf_link(&mut self) {}
+
     /// Allocate the user-visible ringbuf and return its physical start
     /// address (length is the user-supplied mmap length, page-aligned)
     /// together with a retainer that owns the backing pages. The caller
@@ -333,6 +336,8 @@ pub struct PerfReadValues {
 /// the bounded ring-write state needed by trace/IRQ producers.
 pub struct PerfEvent {
     event: Mutex<Box<dyn PerfEventOps>>,
+    // Attachment transitions take this lock before the backend event lock.
+    bpf_attachment: Mutex<BpfAttachment>,
     /// Sleepable control plane, kept separate from IRQ/BPF output access.
     control: Option<Arc<dyn PerfControl>>,
     /// Bounded non-sleeping output endpoint for software BPF events.
@@ -361,6 +366,13 @@ pub struct PerfEvent {
     group_leader: Mutex<Option<Weak<PerfEvent>>>,
     /// Shared by a leader and its members, including after leader FD closure.
     transaction: Arc<Mutex<()>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BpfAttachment {
+    None,
+    Ioctl,
+    Link,
 }
 
 impl Debug for PerfEvent {
@@ -400,6 +412,7 @@ impl PerfEvent {
             .map(|event| event.poll_handle());
         Ok(PerfEvent {
             event: Mutex::new(event),
+            bpf_attachment: Mutex::new(BpfAttachment::None),
             control,
             irq_output,
             bpf_poll,
@@ -414,6 +427,36 @@ impl PerfEvent {
             group_leader: Mutex::new(None),
             transaction: Arc::new(Mutex::new(())),
         })
+    }
+
+    pub(crate) fn attach_bpf_link(&self, prog: Arc<crate::ebpf::prog::BpfProg>) -> StarryResult {
+        use kbpf_basic::linux_bpf::bpf_prog_type;
+
+        let mut attachment = self.bpf_attachment.lock();
+        if *attachment != BpfAttachment::None {
+            return Err(StarryError::AlreadyExists);
+        }
+        let mut event = self.event.lock();
+        let backend = event.as_any_mut();
+        let compatible = match prog.program_type() {
+            bpf_prog_type::BPF_PROG_TYPE_TRACEPOINT => {
+                backend.is::<tracepoint::TracepointPerfEvent>()
+            }
+            bpf_prog_type::BPF_PROG_TYPE_KPROBE => backend.is::<kprobe::ProbePerfEvent>(),
+            _ => false,
+        };
+        if !compatible {
+            return Err(StarryError::InvalidInput);
+        }
+        event.set_bpf_prog(prog)?;
+        *attachment = BpfAttachment::Link;
+        Ok(())
+    }
+
+    pub(crate) fn release_bpf_link(&self) {
+        let mut attachment = self.bpf_attachment.lock();
+        self.event.lock().clear_bpf_link();
+        *attachment = BpfAttachment::None;
     }
 
     fn read_values(&self) -> StarryResult<PerfReadValues> {
@@ -860,7 +903,12 @@ impl FileLike for PerfEvent {
             PerfEventIoc::SetBpf => {
                 let bpf_prog_fd = arg as i32;
                 let file = get_file_like(bpf_prog_fd)?;
+                let mut attachment = self.bpf_attachment.lock();
+                if *attachment == BpfAttachment::Link {
+                    return Err(StarryError::AlreadyExists);
+                }
                 self.event.lock().set_bpf_prog(file)?;
+                *attachment = BpfAttachment::Ioctl;
             }
         }
         Ok(0)
@@ -1061,7 +1109,10 @@ pub fn perf_event_open(
         // Hardware-PMU events (`PERF_TYPE_HARDWARE` / `PERF_TYPE_RAW`, plus
         // the dynamic ARM PMUv3 type `hw::ARMV8_PMUV3_PERF_TYPE`) bypass
         // `PerfProbeArgs`, which maps non-probe configs through `perf_sw_ids`.
-        let enable_member = group_leader.is_some() && attr.disabled() == 0;
+        let is_trace_probe = attr.type_ == PerfTypeId::PERF_TYPE_TRACEPOINT as u32
+            || attr.type_ == PerfTypeId::PERF_TYPE_KPROBE as u32
+            || attr.type_ == PerfTypeId::PERF_TYPE_UPROBE as u32;
+        let enable_initially = attr.disabled() == 0 && (group_leader.is_some() || is_trace_probe);
         let mut backend_attr = *attr;
         if group_leader.is_some() {
             // Publish the relation before an eager member can count.
@@ -1133,7 +1184,7 @@ pub fn perf_event_open(
         if let Some(output) = output_event {
             perf_event.set_output_target(&output)?;
         }
-        if enable_member {
+        if enable_initially {
             perf_event.set_enabled(true)?;
         }
         let output = perf_event.irq_output.clone();

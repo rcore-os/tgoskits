@@ -6,7 +6,7 @@ use alloc::{borrow::Cow, sync::Arc};
 use core::fmt::Debug;
 
 use axpoll::Pollable;
-use kbpf_basic::{preprocessor::EbpfPreProcessor, prog::BpfProgMeta};
+use kbpf_basic::{linux_bpf::bpf_prog_type, preprocessor::EbpfPreProcessor, prog::BpfProgMeta};
 
 use crate::{
     StarryError, StarryResult,
@@ -19,7 +19,7 @@ use crate::{
 /// stream of instructions, and on drop releases any per-map `Arc`s the
 /// preprocessor stashed as raw pointers in operand fields.
 pub struct BpfProg {
-    _meta: BpfProgMeta,
+    meta: BpfProgMeta,
     preprocessor: EbpfPreProcessor,
 }
 
@@ -33,16 +33,17 @@ impl BpfProg {
     /// Construct a `BpfProg` wrapping an already-preprocessed instruction
     /// stream.
     pub fn new(meta: BpfProgMeta, preprocessor: EbpfPreProcessor) -> Self {
-        Self {
-            _meta: meta,
-            preprocessor,
-        }
+        Self { meta, preprocessor }
     }
 
     /// View the program's instructions (post-relocation), suitable for
     /// passing to `rbpf::EbpfVmRaw::new(Some(insns))`.
     pub fn insns(&self) -> &[u8] {
         self.preprocessor.get_new_insn()
+    }
+
+    pub(crate) fn program_type(&self) -> bpf_prog_type {
+        self.meta.prog_type
     }
 }
 

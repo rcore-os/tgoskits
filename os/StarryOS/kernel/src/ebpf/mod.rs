@@ -37,6 +37,7 @@ use crate::{
 };
 
 pub(crate) mod error;
+mod link;
 pub mod map;
 pub mod prog;
 pub mod transform;
@@ -489,6 +490,7 @@ pub fn sys_bpf(
         bpf_cmd::BPF_MAP_CREATE => handle_map_create(&attr),
         bpf_cmd::BPF_PROG_LOAD => handle_prog_load(&attr),
         bpf_cmd::BPF_RAW_TRACEPOINT_OPEN => handle_raw_tracepoint_open(&attr),
+        bpf_cmd::BPF_LINK_CREATE => link::create(current, &attr),
         bpf_cmd::BPF_MAP_UPDATE_ELEM => handle_map_update(&attr),
         bpf_cmd::BPF_MAP_LOOKUP_ELEM => handle_map_lookup(&attr),
         bpf_cmd::BPF_MAP_DELETE_ELEM => handle_map_delete(&attr),
