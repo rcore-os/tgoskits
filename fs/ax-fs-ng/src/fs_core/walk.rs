@@ -111,23 +111,31 @@ impl WalkEnd for Lookup {}
 
 pub(crate) enum FinalLookup {
     Existing(Location),
+    /// The endpoint selected this object by a read-only name lookup.
+    Observed(Location),
     // Only the legacy checked-create endpoint can report an effect.
     Created(Location),
     // The endpoint observed a missing final name that accepts creation.
     Missing,
 }
 
+/// The actual parent and spelling used for a terminal lookup.
+pub(crate) struct TerminalName {
+    pub(crate) parent: Location,
+    pub(crate) name: String,
+}
+
 pub(crate) enum WalkTarget {
     Existing {
         location: Location,
+        /// Together with `location`, the result of a same-mount name lookup.
+        /// Not proof that a backing slot or any ancestor is still valid.
+        observed_name: Option<TerminalName>,
         // Only the legacy checked-create endpoint can set this.
         newly_created: bool,
     },
     // A lookup observation, not permission to create.
-    Missing {
-        parent: Location,
-        name: String,
-    },
+    Missing(TerminalName),
 }
 
 impl WalkTarget {
@@ -135,9 +143,10 @@ impl WalkTarget {
         match self {
             Self::Existing {
                 location,
+                observed_name: _observed_name,
                 newly_created,
             } => Ok((location, newly_created)),
-            Self::Missing { .. } => Err(VfsError::NotFound),
+            Self::Missing(_) => Err(VfsError::NotFound),
         }
     }
 }
@@ -247,6 +256,7 @@ impl<'a, 'trace, T> PathWalk<'a, 'trace, T> {
         let mut suffixes = Vec::new();
         'walk: loop {
             let mut created = false;
+            let mut observed_name = None;
             let mut jumped = false;
             while segment.offset < segment.text.len() {
                 let mut components = Path::new(&segment.text[segment.offset..]).components();
@@ -288,21 +298,24 @@ impl<'a, 'trace, T> PathWalk<'a, 'trace, T> {
                     Component::Normal(name) => {
                         self.observer.search(&location)?;
                         let final_component = components.next().is_none();
-                        let (next, new) = if final_component && segment.tail.terminal {
+                        let (next, new, observed) = if final_component && segment.tail.terminal {
                             let require_dir = segment.tail.required != DirectoryRequirement::None;
                             match end.lookup(&location, name, require_dir)? {
-                                FinalLookup::Existing(loc) => (loc, false),
-                                FinalLookup::Created(loc) => (loc, true),
+                                FinalLookup::Existing(loc) => (loc, false, false),
+                                FinalLookup::Observed(loc) => (loc, false, true),
+                                FinalLookup::Created(loc) => (loc, true, false),
                                 FinalLookup::Missing => {
                                     self.check_containment(&location)?;
-                                    return Ok(ControlFlow::Continue(WalkTarget::Missing {
-                                        parent: location,
-                                        name: String::from(name),
-                                    }));
+                                    return Ok(ControlFlow::Continue(WalkTarget::Missing(
+                                        TerminalName {
+                                            parent: location,
+                                            name: String::from(name),
+                                        },
+                                    )));
                                 }
                             }
                         } else {
-                            (location.lookup_no_follow(name)?, false)
+                            (location.lookup_no_follow(name)?, false, false)
                         };
                         self.check_mount(&location, &next)?;
                         if next.node_type() == NodeType::Symlink
@@ -341,6 +354,18 @@ impl<'a, 'trace, T> PathWalk<'a, 'trace, T> {
                                 }
                             }
                         } else {
+                            if observed
+                                && segment.tail.required != DirectoryRequirement::Search
+                                && Arc::ptr_eq(location.mountpoint(), next.mountpoint())
+                            {
+                                // A covering mount returns its root, not the
+                                // object selected in the parent's name slot.
+                                // A trailing `.` is normalized by Components.
+                                observed_name = Some(TerminalName {
+                                    parent: location,
+                                    name: String::from(name),
+                                });
+                            }
                             location = next;
                             created = new;
                             if final_component {
@@ -361,6 +386,7 @@ impl<'a, 'trace, T> PathWalk<'a, 'trace, T> {
                 None => {
                     return Ok(ControlFlow::Continue(WalkTarget::Existing {
                         location,
+                        observed_name,
                         newly_created: created,
                     }));
                 }

@@ -4,14 +4,18 @@ use std::sync::Mutex;
 
 use axfs_ng_vfs::{
     AccessPolicy, CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
-    DirectoryCursor, FileNode, Filesystem, FilesystemOps, InstalledEntry, Metadata, MetadataUpdate,
-    MountNamespace, Mountpoint, NodeOps, NodePermission, NodeType, PinnedLocation, Reference,
-    RenameOptions, TerminalSlotError, VfsError, VfsResult, WeakDirEntry,
+    DirectoryCursor, FileNode, Filesystem, FilesystemOps, InstalledEntry, Location, Metadata,
+    MetadataUpdate, MountNamespace, Mountpoint, NodeOps, NodePermission, NodeType, PinnedLocation,
+    Reference, RenameOptions, TerminalSlotError, VfsError, VfsResult, WeakDirEntry,
     path::{Path, ValidatedName},
     tree::{SimpleFile, SimpleFs, SimpleFsNode},
 };
 
 use super::{FsContext, OpenOptions, ResolveFlags, WalkTarget, credentials};
+use crate::fs_core::{
+    LinkResolver,
+    walk::{FollowTarget, TerminalName},
+};
 
 fn regular_create() -> OpenOptions {
     let mut options = OpenOptions::new();
@@ -62,7 +66,7 @@ fn create_prepared(
     options: &OpenOptions,
     policy: &dyn AccessPolicy,
 ) -> Result<PinnedLocation, TerminalSlotError> {
-    let WalkTarget::Missing { parent, name } = target else {
+    let WalkTarget::Missing(TerminalName { parent, name }) = target else {
         panic!("expected a missing final name");
     };
     let (uid, gid) = options.user.unwrap();
@@ -119,20 +123,33 @@ fn prepared_terminal_slot_creates_and_opens_only_the_observed_binding() {
         TerminalSlotError::Reobserve
     );
 
-    let WalkTarget::Existing {
-        location,
-        newly_created: false,
-    } = prepare(&fs, &options, path, &owner)
-    else {
-        panic!("expected the existing regular file");
-    };
-    // The fixture knows the named slot. The current production Existing
-    // result does not carry this pair and must not reconstruct it later.
-    let observe = || {
-        ns.terminal_observation(&parent, "slot", Some(&location))
-            .unwrap()
-    };
-    let pin = observe().pin_existing(&owner).unwrap();
+    for (link, target) in [("relative", path), ("absolute", "/dir/slot")] {
+        fs.root_dir()
+            .create(
+                link,
+                CreateSpec::Symlink { target },
+                CreateAttr::new(attr.mode, attr.uid, attr.gid),
+            )
+            .unwrap();
+    }
+    let mut follow = options.clone();
+    follow.no_follow = false;
+    let targets = ["relative", "absolute"].map(|path| prepare(&fs, &follow, path, &owner));
+    let observations = targets.each_ref().map(|target| {
+        let WalkTarget::Existing {
+            location,
+            observed_name: Some(TerminalName { parent, name }),
+            newly_created: false,
+        } = target
+        else {
+            panic!("expected the bound final target of the symlink");
+        };
+        let observe = || {
+            ns.terminal_observation(parent, name, Some(location))
+                .unwrap()
+        };
+        (observe().pin_existing(&owner).unwrap(), observe())
+    });
     parent.rename("slot", &parent, "moved").unwrap();
     let replacement = parent
         .create(
@@ -141,22 +158,91 @@ fn prepared_terminal_slot_creates_and_opens_only_the_observed_binding() {
             CreateAttr::new(attr.mode, attr.uid, attr.gid),
         )
         .unwrap();
-    assert_eq!(
-        observe().pin_existing(&owner).unwrap_err(),
-        TerminalSlotError::Reobserve
-    );
-    let opened = options
-        ._open(pin.location().clone(), &owner, false)
+    let moved = parent.lookup_no_follow("moved").unwrap();
+    for (pin, observation) in observations {
+        assert_eq!(
+            observation.pin_existing(&owner).unwrap_err(),
+            TerminalSlotError::Reobserve
+        );
+        let opened = follow
+            ._open(pin.location().clone(), &owner, false)
+            .unwrap()
+            .into_file()
+            .unwrap();
+        assert!(opened.location().ptr_eq(&created));
+        assert!(opened.location().ptr_eq(&moved));
+        assert!(!opened.location().ptr_eq(&replacement));
+    }
+}
+
+#[test]
+fn prepared_terminal_slot_omits_names_not_bound_to_the_visible_target() {
+    struct Jump(Location);
+
+    impl LinkResolver for Jump {
+        fn is_magic_link(&self, _: &Location) -> bool {
+            true
+        }
+
+        fn resolve_link(&mut self, _: &Location) -> VfsResult<FollowTarget> {
+            Ok(FollowTarget::Jump(self.0.clone()))
+        }
+    }
+
+    let root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
+    let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 1000, 1000);
+    let dir = root.create("dir", CreateSpec::Directory, attr).unwrap();
+    let covered = root.create("mount", CreateSpec::Directory, attr).unwrap();
+    let mounted = covered
+        .mount_with_source(&crate::test_memory::tmpfs(), "terminal-test")
         .unwrap()
-        .into_file()
+        .root_location();
+    let file = mounted.create("file", CreateSpec::Regular, attr).unwrap();
+    root.create("magic", CreateSpec::Symlink { target: "unused" }, attr)
         .unwrap();
-    assert!(opened.location().ptr_eq(&location));
-    assert!(
-        opened
-            .location()
-            .ptr_eq(&parent.lookup_no_follow("moved").unwrap())
-    );
-    assert!(!opened.location().ptr_eq(&replacement));
+    let fs = FsContext::new(root.clone()).unwrap();
+    let owner = credentials(1000, 1000, &[]);
+    let mut options = OpenOptions::new();
+    options.read(true);
+    for (path, expected) in [
+        ("/", &root),
+        (".", &root),
+        ("dir/.", &dir),
+        ("dir/..", &root),
+        ("mount", &mounted),
+    ] {
+        assert!(
+            matches!(
+                prepare(&fs, &options, path, &owner),
+                WalkTarget::Existing { location, observed_name: None, .. }
+                    if location.ptr_eq(expected)
+            ),
+            "{path}"
+        );
+    }
+    // An earlier crossing does not change the source of a later name lookup.
+    assert!(matches!(
+        prepare(&fs, &options, "mount/file", &owner),
+        WalkTarget::Existing {
+            location,
+            observed_name: Some(TerminalName { parent, name }),
+            ..
+        } if location.ptr_eq(&file) && parent.ptr_eq(&mounted) && name == "file"
+    ));
+    assert!(matches!(
+        options.prepare_open(
+            &fs,
+            Path::new("magic"),
+            &owner,
+            ResolveFlags::empty(),
+            &mut Jump(file.clone()),
+        ),
+        Ok(ControlFlow::Continue(WalkTarget::Existing {
+            location,
+            observed_name: None,
+            ..
+        })) if location.ptr_eq(&file)
+    ));
 }
 
 #[test]

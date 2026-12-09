@@ -402,9 +402,10 @@ impl OpenOptions {
             ControlFlow::Continue(WalkTarget::Existing {
                 location,
                 newly_created,
+                ..
             }) => (location, newly_created),
-            ControlFlow::Continue(WalkTarget::Missing { parent, name }) => {
-                self.open_name_checked(&parent, &name, credentials)?
+            ControlFlow::Continue(WalkTarget::Missing(terminal)) => {
+                self.open_name_checked(&terminal.parent, &terminal.name, credentials)?
             }
         };
         if self.create_new && !newly_created {
@@ -544,7 +545,7 @@ impl WalkEnd for OpenEnd<'_> {
         if self.0.create_new {
             return Err(VfsError::AlreadyExists);
         }
-        Ok(FinalLookup::Existing(location))
+        Ok(FinalLookup::Observed(location))
     }
 
     fn accepts_terminal(&self) -> bool {
@@ -603,6 +604,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::fs_core::walk::TerminalName;
 
     mod terminal_slot;
 
@@ -885,7 +887,7 @@ mod tests {
 
             assert!(matches!(
                 prepare(&options, "/file"),
-                Ok(ControlFlow::Continue(WalkTarget::Missing { parent, name }))
+                Ok(ControlFlow::Continue(WalkTarget::Missing(TerminalName { parent, name })))
                     if parent.ptr_eq(&root) && name == "file"
             ));
             assert!(matches!(fs.resolve("/file"), Err(VfsError::NotFound)));
@@ -1005,7 +1007,7 @@ mod tests {
             assert!(
                 matches!(
                     prepare(&options, path, flags),
-                    Ok(ControlFlow::Continue(WalkTarget::Missing { parent, name }))
+                    Ok(ControlFlow::Continue(WalkTarget::Missing(TerminalName { parent, name })))
                         if parent.ptr_eq(expected_parent) && name == expected_name
                 ),
                 "{path} {flags:?}"
@@ -1020,8 +1022,13 @@ mod tests {
             assert!(
                 matches!(
                     prepare(&options, path, flags),
-                    Ok(ControlFlow::Continue(WalkTarget::Existing { location, newly_created: false }))
-                        if location.ptr_eq(&target)
+                    Ok(ControlFlow::Continue(WalkTarget::Existing {
+                        location,
+                        observed_name: Some(TerminalName { parent, name }),
+                        newly_created: false,
+                    })) if location.ptr_eq(&target)
+                        && parent.ptr_eq(expected_parent)
+                        && name == expected_name
                 ),
                 "{path} {flags:?}"
             );
