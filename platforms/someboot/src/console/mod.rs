@@ -304,7 +304,7 @@ pub(crate) unsafe fn set_efi_output(out: Option<&'static dyn Con>) {
         .expect("cannot change EFI output during console access or after transfer");
 }
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
 pub(crate) fn set_sbi_output(out: &'static dyn Con) {
     with_boot_console(|console| console.firmware_output = Some((out, true)))
         .expect("cannot bind the boot console during access or after transfer");

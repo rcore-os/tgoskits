@@ -42,7 +42,7 @@ pub(crate) fn finish_primary() {
     crate::mem::early_init();
 }
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
 pub(crate) fn primary_init_early(params: PrimaryCpuInitInfo) {
     prepare_primary(params, None);
     finish_primary();

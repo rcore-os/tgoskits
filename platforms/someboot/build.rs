@@ -72,6 +72,7 @@ enum Arch {
     Arch64,
     X86_64,
     Riscv64,
+    Riscv32,
 }
 
 impl From<&str> for Arch {
@@ -81,6 +82,7 @@ impl From<&str> for Arch {
             "aarch64" => Arch::Arch64,
             "x86_64" => Arch::X86_64,
             "riscv64" => Arch::Riscv64,
+            "riscv32" => Arch::Riscv32,
             _ => panic!("unsupported target arch: {s}"),
         }
     }
@@ -112,6 +114,7 @@ impl Build {
             Arch::Arch64 => self.prepare_aarch64(),
             Arch::X86_64 => self.prepare_x86_64(),
             Arch::Riscv64 => self.prepare_riscv64(),
+            Arch::Riscv32 => self.prepare_riscv32(),
         }
 
         self.gen_defines();
@@ -163,6 +166,17 @@ impl Build {
         }
 
         self.write_linker_script(LinkerArch::Riscv64);
+    }
+
+    fn prepare_riscv32(&mut self) {
+        self.kernel_paddr = env_u64("SOMEBOOT_RISCV32_KERNEL_LOAD_PADDR").unwrap_or(0x8020_0000);
+        if self.uspace || self.hv {
+            self.kernel_vaddr = 0xC000_0000;
+        } else {
+            self.kernel_vaddr = self.kernel_paddr;
+        }
+
+        self.write_linker_script(LinkerArch::Riscv32);
     }
 
     fn write_linker_script(&self, arch: LinkerArch) {

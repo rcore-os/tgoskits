@@ -58,10 +58,8 @@ log = "0.4"
 [target.'cfg(not(target_os = "uefi"))'.dependencies]
 ax-cpu.workspace = true
 trait-ffi.workspace = true
-acpi.workspace = true
 anyhow = { workspace = true, default-features = false }
 arrayvec = { version = "0.7", default-features = false }
-bit_field = "0.10"
 byte-unit = { workspace = true }
 byteorder = { version = "1", default-features = false }
 fdt-raw.workspace = true
@@ -90,7 +88,7 @@ uefi.workspace = true
 uefi-raw.workspace = true
 x86 = "0.52"
 
-[target.'cfg(all(target_arch = "riscv64", not(target_os = "uefi")))'.dependencies]
+[target.'cfg(all(any(target_arch = "riscv64", target_arch = "riscv32"), not(target_os = "uefi")))'.dependencies]
 sbi-rt = { workspace = true, features = ["legacy"] }
 
 [target.'cfg(target_os = "uefi")'.dependencies]
@@ -115,3 +113,7 @@ syn = { workspace = true }
 [dev-dependencies]
 fdt-edit.workspace = true
 libc.workspace = true
+
+[target.'cfg(all(not(target_os = "uefi"), not(target_arch = "riscv32")))'.dependencies]
+acpi.workspace = true
+bit_field = "0.10"

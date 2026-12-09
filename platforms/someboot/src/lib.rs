@@ -34,6 +34,14 @@ cfg_select! {
         #[path = "arch/riscv64/mod.rs"]
         pub mod arch;
 
+        #[cfg(target_arch = "riscv32")]
+        #[path = "arch/riscv32/mod.rs"]
+        pub mod arch;
+
+        #[cfg(not(target_arch = "riscv32"))]
+        mod acpi;
+        #[cfg(target_arch = "riscv32")]
+        #[path = "acpi_stub.rs"]
         mod acpi;
         mod boot_cell;
         mod boot_payload;
