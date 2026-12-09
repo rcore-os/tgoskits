@@ -1,9 +1,7 @@
 use alloc::{boxed::Box, vec::Vec};
-use core::{
-    cell::UnsafeCell,
-    ptr,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use core::{cell::UnsafeCell, ptr};
+
+use ax_atomic::{AtomicU64, Ordering};
 
 use crate::{
     CpuId, IrqAffinity, IrqContext, IrqError, IrqExecution, IrqHandle, IrqId, IrqOps, IrqOrigin,

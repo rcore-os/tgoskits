@@ -46,3 +46,9 @@ platform = "dyn"
 arch = "aarch64"
 crate = "axplat_dyn"
 dynamic = true
+
+[target.'cfg(target_has_atomic = "64")'.dependencies]
+ax-atomic.workspace = true
+
+[target.'cfg(not(target_has_atomic = "64"))'.dependencies]
+ax-atomic = { workspace = true, features = ["single-core"] }

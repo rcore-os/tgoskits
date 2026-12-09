@@ -28,3 +28,9 @@ thiserror.workspace = true
 
 [package.metadata.docs.rs]
 all-features = true
+
+[target.'cfg(target_has_atomic = "64")'.dependencies]
+ax-atomic.workspace = true
+
+[target.'cfg(not(target_has_atomic = "64"))'.dependencies]
+ax-atomic = { workspace = true, features = ["single-core"] }

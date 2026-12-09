@@ -134,6 +134,10 @@ typedef struct {{
             format!("riscv64-{suffix}")
         } else if let Some(suffix) = llvm_target.strip_prefix("riscv32gc-") {
             format!("riscv32-{suffix}")
+        } else if let Some(suffix) = llvm_target.strip_prefix("riscv32imac-") {
+            format!("riscv32-{suffix}")
+        } else if let Some(suffix) = llvm_target.strip_prefix("riscv32imafc-") {
+            format!("riscv32-{suffix}")
         } else {
             llvm_target.to_owned()
         };

@@ -20,3 +20,9 @@ ax-lazyinit.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+
+[target.'cfg(target_has_atomic = "64")'.dependencies]
+ax-atomic.workspace = true
+
+[target.'cfg(not(target_has_atomic = "64"))'.dependencies]
+ax-atomic = { workspace = true, features = ["single-core"] }

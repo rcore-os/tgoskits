@@ -1254,6 +1254,7 @@ dependencies = [
 name = "ax-percpu"
 version = "0.4.24"
 dependencies = [
+ "ax-atomic",
  "ax-lazyinit",
  "ax-percpu-macros",
  "cpu-local",
@@ -1273,6 +1274,7 @@ dependencies = [
 name = "ax-plat"
 version = "0.15.0"
 dependencies = [
+ "ax-atomic",
  "ax-crate-interface",
  "ax-lazyinit",
  "ax-memory-addr",
@@ -1403,6 +1405,7 @@ dependencies = [
 name = "ax-sync"
 version = "0.6.0"
 dependencies = [
+ "ax-atomic",
  "ax-crate-interface",
  "lock_api",
 ]
@@ -1641,6 +1644,7 @@ name = "axplat-dyn"
 version = "0.10.4"
 dependencies = [
  "anyhow",
+ "ax-atomic",
  "ax-cpu",
  "ax-driver",
  "ax-lazyinit",
@@ -4624,6 +4628,7 @@ checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
 name = "irq-framework"
 version = "0.5.0"
 dependencies = [
+ "ax-atomic",
  "thiserror 2.0.21",
 ]
 
@@ -6939,6 +6944,7 @@ name = "rdrive"
 version = "0.25.0"
 dependencies = [
  "acpi",
+ "ax-atomic",
  "ax-crate-interface",
  "ax-lazyinit",
  "ax-sync",

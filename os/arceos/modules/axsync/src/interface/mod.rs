@@ -4,8 +4,10 @@ use core::{
     cell::UnsafeCell,
     mem::MaybeUninit,
     panic::Location,
-    sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize},
+    sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicUsize},
 };
+
+use ax_atomic::AtomicU64;
 
 /// Do not alter the current execution context.
 pub const CONTEXT_RAW: u8 = 0;

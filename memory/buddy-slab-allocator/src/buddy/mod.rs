@@ -22,6 +22,7 @@ use crate::{
 pub const MAX_ORDER: usize = 20;
 
 /// DMA32 zone upper bound (4 GiB physical).
+#[cfg(target_pointer_width = "64")]
 const DMA32_LIMIT: usize = 0x1_0000_0000;
 
 fn normalize_region(
@@ -664,7 +665,11 @@ impl<const PAGE_SIZE: usize> BuddyAllocator<PAGE_SIZE> {
                 let addr = section.heap_start + target_pfn * PAGE_SIZE;
                 let phys = interface::virt_to_phys(addr);
                 let block_bytes = (1usize << alloc_order) * PAGE_SIZE;
-                if phys + block_bytes <= DMA32_LIMIT && addr.is_multiple_of(align) {
+                #[cfg(target_pointer_width = "64")]
+                let within_dma32 = phys + block_bytes <= DMA32_LIMIT;
+                #[cfg(target_pointer_width = "32")]
+                let within_dma32 = true;
+                if within_dma32 && addr.is_multiple_of(align) {
                     unsafe {
                         free_list_remove(
                             section.meta,
