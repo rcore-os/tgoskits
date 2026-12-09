@@ -214,6 +214,13 @@ impl GroupControllerUpdate {
 
 /// Portable lifecycle for one hardware owner that exposes multiple disks.
 pub trait BlockControllerGroup: crate::DriverGeneric {
+    /// Whether shared callbacks and dependencies can complete independently
+    /// of filesystem pathname operations for the group's lifetime.
+    /// Each member controller must also declare its own independence.
+    fn namespace_independent_io(&self) -> bool {
+        false
+    }
+
     /// Advances shared initialization, IRQ rearm, quiesce, or shutdown.
     ///
     /// # Errors

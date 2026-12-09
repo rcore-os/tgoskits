@@ -123,6 +123,7 @@ pub enum MemoryKind {
 /// A simple in-memory filesystem that supports basic file operations.
 pub struct MemoryFs {
     storage: StorageFactory,
+    ordered_names: Option<Arc<Mutex<()>>>,
     self_ref: Weak<Self>,
     name: &'static str,
     fs_type: u32,
@@ -191,6 +192,26 @@ impl MemoryFs {
         kind: MemoryKind,
         storage: StorageFactory,
     ) -> (Filesystem, Arc<Self>) {
+        Self::create_inner(domain, kind, storage, None)
+    }
+
+    /// Creates a memory filesystem with stable names. The embedding storage
+    /// factory and the storage it returns must not enter VFS pathname
+    /// operations on construction or retirement.
+    pub fn create_with_ordered_names(
+        domain: &Arc<VfsDomain>,
+        kind: MemoryKind,
+        storage: StorageFactory,
+    ) -> (Filesystem, Arc<Self>) {
+        Self::create_inner(domain, kind, storage, Some(Arc::new(Mutex::new(()))))
+    }
+
+    fn create_inner(
+        domain: &Arc<VfsDomain>,
+        kind: MemoryKind,
+        storage: StorageFactory,
+        ordered_names: Option<Arc<Mutex<()>>>,
+    ) -> (Filesystem, Arc<Self>) {
         let (name, fs_type, size_limit, inode_limit) = match kind {
             MemoryKind::Ramfs => ("ramfs", RAMFS_MAGIC, None, None),
             MemoryKind::Tmpfs { bytes, inodes } => ("tmpfs", TMPFS_MAGIC, bytes, inodes),
@@ -198,6 +219,7 @@ impl MemoryFs {
         let handle = Arc::new_cyclic(|this| Self {
             self_ref: this.clone(),
             storage,
+            ordered_names,
             name,
             fs_type,
             size_limit,
@@ -791,6 +813,10 @@ impl RegularFileOps for MemoryNode {
     }
 }
 impl DirNodeOps for MemoryNode {
+    fn ordered_namespace(&self) -> Option<&Arc<Mutex<()>>> {
+        self.fs.ordered_names.as_ref()
+    }
+
     fn read_dir(&self, cursor: DirectoryCursor, sink: &mut dyn DirEntrySink) -> VfsResult<usize> {
         let offset = cursor.offset();
         let dir = self.inode.as_dir()?;
@@ -976,7 +1002,7 @@ impl DirMutOps for MemoryNode {
             return Err(VfsError::OperationNotSupported);
         }
         let dst_node = dst_dir.downcast::<Self>()?;
-        if let Ok(entry) = dst_dir.lookup(dst_name) {
+        if let Ok(entry) = dst_node.lookup(axfs_ng_vfs::path::ValidatedName::parse(dst_name)?) {
             let src_entry = self.lookup(axfs_ng_vfs::path::ValidatedName::parse(src_name)?)?;
             if options.no_replace() {
                 return Err(VfsError::AlreadyExists);
@@ -986,11 +1012,21 @@ impl DirMutOps for MemoryNode {
             }
         }
 
+        let dst_dir = dst_node.inode.as_dir()?;
         let mut src_entry = {
             let mut entries = self.inode.as_dir()?.entries.lock_irqsave();
             entries.remove(src_name).ok_or(VfsError::NotFound)?
         };
-        let dst_dir = dst_node.inode.as_dir()?;
+        if self.inode.ino != dst_node.inode.ino && src_entry.node_type == NodeType::Directory {
+            let inode = src_entry.get();
+            let child = inode
+                .as_dir()
+                .expect("directory entry owns a directory inode");
+            let new_parent =
+                InodeRef::new(self.fs.clone(), dst_node.inode.ino, NodeType::Directory, 2);
+            let old_parent = child.entries.lock_irqsave().insert("..".into(), new_parent);
+            drop(old_parent);
+        }
         src_entry.cookie = dst_dir.next_cookie.fetch_add(1, AtomicOrdering::Relaxed);
         let source = src_entry.ino;
         let overwritten = {

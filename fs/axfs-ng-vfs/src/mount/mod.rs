@@ -28,6 +28,8 @@ use crate::{
 
 mod anchor;
 mod namespace;
+mod terminal;
+pub use terminal::{TerminalObservation, TerminalSlotError};
 mod options;
 mod propagation;
 
@@ -371,7 +373,9 @@ impl Mountpoint {
         let lease = root.filesystem().mount_lease();
         Self::new_with_root_and_source(
             root,
-            location_in_parent.as_ref().map(MountAnchor::capture),
+            location_in_parent
+                .as_ref()
+                .map(|location| MountAnchor::capture(location).unwrap()),
             device,
             "none".into(),
             state,
@@ -411,33 +415,13 @@ impl Mountpoint {
         })
     }
 
-    /// Creates a mountpoint with the source name exposed through mount metadata.
-    fn new_with_source(
-        fs: &Filesystem,
-        location_in_parent: Option<Location>,
-        source: &str,
-    ) -> Arc<Self> {
-        Self::new_with_device_source(
-            fs,
-            location_in_parent,
-            fs.mount_state.anonymous_device,
-            source,
-        )
-    }
-
-    /// Creates a mountpoint with an explicitly selected filesystem device
-    /// number. The mount identifier remains independently allocated.
-    fn new_with_device_source(
-        fs: &Filesystem,
-        location_in_parent: Option<Location>,
-        device: u64,
-        source: &str,
-    ) -> Arc<Self> {
+    /// Creates an unattached mount with a selected filesystem device number.
+    fn new_with_device_source(fs: &Filesystem, device: u64, source: &str) -> Arc<Self> {
         let root = fs.root_dir();
         let lease = root.filesystem().mount_lease();
         let result = Self::new_with_root_and_source(
             root,
-            location_in_parent.as_ref().map(MountAnchor::capture),
+            None,
             device,
             source.to_owned(),
             fs.mount_state.clone(),
@@ -453,13 +437,13 @@ impl Mountpoint {
 
     /// Creates the root mountpoint with the source name exposed through mount metadata.
     pub fn new_root_with_source(fs: &Filesystem, source: &str) -> Arc<Self> {
-        Self::new_with_source(fs, None, source)
+        Self::new_with_device_source(fs, fs.mount_state.anonymous_device, source)
     }
 
     /// Creates a root mountpoint with an explicitly selected filesystem
     /// device number.
     pub fn new_root_with_device_source(fs: &Filesystem, device: u64, source: &str) -> Arc<Self> {
-        Self::new_with_device_source(fs, None, device, source)
+        Self::new_with_device_source(fs, device, source)
     }
 
     fn bind(source: &Location, anchor: Option<Arc<MountAnchor>>, recursive: bool) -> Arc<Self> {
@@ -632,7 +616,7 @@ impl Mountpoint {
         {
             return Err(VfsError::InvalidInput);
         }
-        let put_old_anchor = MountAnchor::capture(put_old);
+        let put_old_anchor = MountAnchor::capture(put_old)?;
         let removed_new = new_parent.children.lock().remove(new_anchor.key());
         let removed_old = old_binding
             .as_ref()
@@ -826,7 +810,7 @@ impl Mountpoint {
             current = location.parent();
         }
 
-        let new_anchor = MountAnchor::capture(new_location);
+        let new_anchor = MountAnchor::capture(new_location)?;
         let removed = old_parent.children.lock().remove(old_anchor.key());
         let replaced = new_location
             .mountpoint()
@@ -940,7 +924,7 @@ impl Location {
     /// Returns the entry name, or the registered slot name for a mount root.
     pub fn name(&self) -> Cow<'_, str> {
         if !self.is_root_of_mount() {
-            return Cow::Borrowed(self.entry.name());
+            return Cow::Owned(self.entry.name().as_ref().to_owned());
         }
         let mut mount = self.mountpoint.clone();
         while let Some((parent, anchor)) = mount.binding() {
@@ -1005,8 +989,9 @@ impl Location {
                 break;
             }
             if !current.is_root_of_mount() {
-                components.push(current.entry.name().to_owned());
-                let parent = current.entry.parent().ok_or(VfsError::InvalidInput)?;
+                let position = current.entry.position();
+                components.push(position.name().to_owned());
+                let parent = position.parent().cloned().ok_or(VfsError::InvalidInput)?;
                 current = current.wrap(parent);
                 continue;
             }
@@ -1129,7 +1114,7 @@ impl Location {
         }
 
         let parent = self.entry.clone();
-        let reference = Reference::new(Some(parent.clone()), name.to_owned());
+        let reference = Reference::transient_mount_slot(parent.clone(), name.to_owned());
         let entry = DirEntry::new_dir(
             |this| {
                 DirNode::new(Arc::new(SyntheticMountDir::new(
@@ -1146,7 +1131,7 @@ impl Location {
             },
             reference,
         );
-        dir.insert_cache(name.to_owned(), entry.clone());
+        dir.insert_cache_checked(name.to_owned(), entry.clone())?;
         Ok(self.wrap(entry))
     }
 
@@ -1347,7 +1332,7 @@ impl Location {
         }
         // Filesystem callbacks may acquire sleepable locks. Prepare the
         // unpublished mount before taking the topology lock.
-        let result = Mountpoint::new_with_device_source(fs, None, device, source);
+        let result = Mountpoint::new_with_device_source(fs, device, source);
         result.set_mount_options(options);
         result.attach_child(self, ChildAttachment::Fresh)?;
         Ok(result)
@@ -1375,7 +1360,7 @@ impl Location {
             return Err(VfsError::NotADirectory);
         }
 
-        let anchor = MountAnchor::capture(self);
+        let anchor = MountAnchor::capture(self)?;
         if self.mountpoint.children.lock().contains_key(anchor.key()) {
             return Err(VfsError::ResourceBusy);
         }
@@ -2033,7 +2018,11 @@ mod tests {
             make_child_dir_entry(Some(root_loc.entry().clone()), "bind"),
         );
 
-        let bound = Mountpoint::bind(&root_loc, Some(MountAnchor::capture(&bind_target)), false);
+        let bound = Mountpoint::bind(
+            &root_loc,
+            Some(MountAnchor::capture(&bind_target).unwrap()),
+            false,
+        );
         assert_eq!(bound.source(), "/dev/vda");
 
         let cloned = root.clone_tree();

@@ -73,6 +73,12 @@ pub fn zero_range_bounds(
 }
 
 pub trait BlockDevice: Send {
+    /// True only when all I/O and completion paths are independent of VFS
+    /// pathname operations for the endpoint lifetime. Unknown or file-backed\n    /// endpoints must return false; adapters must forward or narrow the
+    /// capability. The query itself does not perform I/O.
+    fn namespace_independent_io(&self) -> bool {
+        false
+    }
     fn name(&self) -> &str;
     fn num_blocks(&self) -> u64;
     fn block_size(&self) -> usize;
@@ -150,6 +156,10 @@ pub trait BlockDevice: Send {
 }
 
 impl<T: BlockDevice + ?Sized> BlockDevice for Box<T> {
+    fn namespace_independent_io(&self) -> bool {
+        (**self).namespace_independent_io()
+    }
+
     #[cfg(feature = "write-zeroes")]
     fn write_zeroes(&mut self, ranges: &[BlockRegion]) -> BlockResult {
         (**self).write_zeroes(ranges)
@@ -314,6 +324,10 @@ impl<T: BlockDevice> RegionBlockDevice<T> {
 
 #[cfg(feature = "cache")]
 impl<T: BlockDevice> BlockDevice for RegionBlockDevice<T> {
+    fn namespace_independent_io(&self) -> bool {
+        self.inner.namespace_independent_io()
+    }
+
     #[cfg(feature = "write-zeroes")]
     fn write_zeroes(&mut self, ranges: &[BlockRegion]) -> BlockResult {
         zero_range_bounds(ranges, self.num_blocks())?;
@@ -411,6 +425,10 @@ impl<T: BlockDevice> BlockDevice for RegionBlockDevice<T> {
 }
 
 impl BlockDevice for NativeHandleBlockDevice {
+    fn namespace_independent_io(&self) -> bool {
+        self.handle.namespace_independent_io()
+    }
+
     #[cfg(feature = "write-zeroes")]
     fn write_zeroes(&mut self, ranges: &[BlockRegion]) -> BlockResult {
         self.handle.write_zeroes_retained(ranges, self.io_owner()?)

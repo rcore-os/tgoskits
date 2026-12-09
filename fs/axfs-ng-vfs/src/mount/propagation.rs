@@ -439,14 +439,14 @@ impl Mountpoint {
         destinations: &[PinnedLocation],
         topology: &mut TopologyUpdate<'_>,
     ) -> VfsResult<()> {
-        let anchor = MountAnchor::capture(target);
-        let destinations: Vec<_> = destinations
+        let anchor = MountAnchor::capture(target)?;
+        let destinations = destinations
             .iter()
             .map(|pinned| {
                 let location = pinned.location();
-                (location.mountpoint(), MountAnchor::capture(location))
+                Ok((location.mountpoint(), MountAnchor::capture(location)?))
             })
-            .collect();
+            .collect::<VfsResult<Vec<_>>>()?;
         if target
             .mountpoint()
             .children

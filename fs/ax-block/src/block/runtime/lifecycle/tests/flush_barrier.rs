@@ -8,6 +8,7 @@ pub(super) fn barrier_test_inner() -> Arc<DeviceInner> {
         name: String::from("barrier-test"),
         io_metrics: Arc::default(),
         device_info: RawSpinLock::new(DeviceInfoEpoch::new(test_queue_info().device)),
+        namespace_independent_io: false,
         max_io_queues: 1,
         irq_sources: Vec::new(),
         hctxs: RawSpinLock::new(Vec::new()),

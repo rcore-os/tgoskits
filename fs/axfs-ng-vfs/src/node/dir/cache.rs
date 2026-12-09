@@ -1,11 +1,12 @@
 //! Name-cache ownership and publication across lock-free backend calls.
 
-use alloc::{borrow::ToOwned, string::String};
-use core::mem;
+use alloc::{borrow::ToOwned, boxed::Box, collections::BTreeMap, string::String, sync::Arc};
+use core::{mem, ops::Bound};
 
 use hashbrown::{HashMap, HashSet};
 
 use super::{DirEntry, DirNode, ValidatedName, VfsError, VfsResult};
+use crate::{CreateAttr, CreateSpec, InstalledEntry, Location, WeakDirEntry};
 
 // Bound attacker-controlled missing names without evicting live positive
 // entries, whose user_data may own the only dirty file-page cache.
@@ -14,22 +15,132 @@ const MAX_NEGATIVE_ENTRIES: usize = 128;
 #[derive(Default)]
 pub(super) struct DirectoryCache {
     entries: HashMap<String, DirEntry>,
+    identities: BTreeMap<Arc<str>, WeakDirEntry>,
+    reservations: Option<Box<ReservedName>>,
+    sweep_after: Option<Arc<str>>,
     missing: HashSet<String>,
     missing_version: Option<u64>,
     generation: u64,
 }
 
+struct ReservedName {
+    name: String,
+    next: Option<Box<Self>>,
+}
+
+/// A short-lived claim on one backing slot. The borrowed directory stays
+/// alive until the claim is released, including on policy rejection.
+pub(crate) struct SlotReservation<'a> {
+    directory: &'a DirNode,
+    name: ValidatedName<'a>,
+}
+
+impl Drop for SlotReservation<'_> {
+    fn drop(&mut self) {
+        let retired = self
+            .directory
+            .cache
+            .lock()
+            .release_reservation(self.name.as_str());
+        drop(retired);
+    }
+}
+
+impl SlotReservation<'_> {
+    pub(crate) fn create_regular(
+        &self,
+        parent: &Location,
+        attr: CreateAttr,
+    ) -> VfsResult<InstalledEntry> {
+        let names = self.directory.lock_names();
+        // The existing native gate orders backend create and publication.
+        // Mount write policy is sampled here, not after the backend returns.
+        if parent.is_readonly() {
+            return Err(VfsError::ReadOnlyFilesystem);
+        }
+        let (installed, retired) =
+            self.directory
+                .create_committed(self.name, CreateSpec::Regular, attr)?;
+        drop(names);
+        drop(retired);
+        Ok(installed)
+    }
+}
+
 impl DirNode {
+    pub(crate) fn reserve_slot<'a>(
+        &'a self,
+        parent: &DirEntry,
+        name: ValidatedName<'a>,
+        expected: Option<&DirEntry>,
+    ) -> VfsResult<Option<SlotReservation<'a>>> {
+        if !self.has_ordered_names() || !self.ops.is_cacheable_child(name.as_str()) {
+            return Err(VfsError::OperationNotSupported);
+        }
+        let mut reservation = Box::new(ReservedName {
+            name: name.as_str().to_owned(),
+            next: None,
+        });
+        let current;
+        let _names = self.lock_names();
+        if !parent.is_linked() || self.check_unreserved(name.as_str()).is_err() {
+            return Ok(None);
+        }
+        current = match self.lookup_and_cache(name) {
+            Ok(entry) => Some(entry),
+            Err(VfsError::NotFound) => None,
+            Err(error) => return Err(error),
+        };
+        let matches = match (expected, current.as_ref()) {
+            (Some(expected), Some(current)) => current.ptr_eq(expected),
+            (None, None) => true,
+            _ => false,
+        };
+        if !matches {
+            return Ok(None);
+        }
+        let mut cache = self.cache.lock();
+        if let Some(current) = &current
+            && !cache
+                .identity(name.as_str())
+                .is_some_and(|entry| entry.ptr_eq(current))
+        {
+            // A cache-only mount placeholder cannot certify a backing slot.
+            return Err(VfsError::OperationNotSupported);
+        }
+        reservation.next = cache.reservations.take();
+        cache.reservations = Some(reservation);
+        Ok(Some(SlotReservation {
+            directory: self,
+            name,
+        }))
+    }
+
+    pub(in crate::node) fn has_reserved_slots(&self) -> bool {
+        self.cache.lock().reservations.is_some()
+    }
+
+    pub(super) fn check_unreserved(&self, name: &str) -> VfsResult<()> {
+        if self.has_ordered_names() && self.cache.lock().is_reserved(name) {
+            return Err(VfsError::ResourceBusy);
+        }
+        Ok(())
+    }
+
     pub(super) fn lookup_and_cache(&self, validated: ValidatedName<'_>) -> VfsResult<DirEntry> {
         let name = validated.as_str();
         if !self.ops.is_cacheable_child(name) {
             return self.ops.lookup(validated);
         }
 
+        let ordered = self.has_ordered_names();
         let generation = {
             let cache = self.cache.lock();
             if let Some(entry) = cache.entries.get(name) {
                 return Ok(entry.clone());
+            }
+            if ordered && let Some(entry) = cache.identity(name) {
+                return Ok(entry);
             }
             cache.generation
         };
@@ -58,6 +169,12 @@ impl DirNode {
         };
         let mut cache = self.cache.lock();
         if cache.generation != generation {
+            // A purge invalidates residency, not identity. Ordered callers
+            // cannot race a name mutation here; remember a live winner
+            // without repopulating the cleared strong cache.
+            if ordered && let Ok(entry) = &result {
+                cache.remember_identity(name.into(), entry);
+            }
             return result;
         }
         match &result {
@@ -69,6 +186,9 @@ impl DirNode {
                     .entry(name.to_owned())
                     .or_insert_with(|| entry.clone())
                     .clone();
+                if ordered {
+                    cache.remember_identity(name.into(), &cached);
+                }
                 drop(cache);
                 Ok(cached)
             }
@@ -89,14 +209,37 @@ impl DirNode {
         }
     }
 
-    /// Publishes an entry and invalidates observations preceding this mutation.
-    ///
-    /// The replaced entry is returned so its resources are released outside the
-    /// cache lock. This does not change the backing filesystem.
+    /// Publishes a cache-only entry, unless an ordered caller reserved the
+    /// slot. Returns the previous cached entry, if one was replaced.
+    /// This does not change the backing filesystem.
     pub fn insert_cache(&self, name: String, entry: DirEntry) -> Option<DirEntry> {
+        self.insert_cache_checked(name, entry).ok().flatten()
+    }
+
+    pub(crate) fn insert_cache_checked(
+        &self,
+        name: String,
+        entry: DirEntry,
+    ) -> VfsResult<Option<DirEntry>> {
+        if !self.ops.is_cacheable_child(&name) {
+            return Ok(None);
+        }
+        let _names = self.lock_names();
+        self.check_unreserved(&name)?;
+        let mut cache = self.cache.lock();
+        cache.invalidate_missing();
+        cache.identities.remove(name.as_str());
+        Ok(cache.entries.insert(name, entry))
+    }
+
+    pub(super) fn install_committed(&self, name: String, entry: DirEntry) -> Option<DirEntry> {
+        let ordered = self.has_ordered_names();
         if self.ops.is_cacheable_child(&name) {
             let mut cache = self.cache.lock();
             cache.invalidate_missing();
+            if ordered {
+                cache.remember_identity(name.as_str().into(), &entry);
+            }
             cache.entries.insert(name, entry)
         } else {
             None
@@ -106,6 +249,7 @@ impl DirNode {
     pub(super) fn remove_cache_after_mutation(&self, name: &str) -> Option<DirEntry> {
         let mut cache = self.cache.lock();
         cache.invalidate_missing();
+        cache.identities.remove(name);
         cache.entries.remove(name)
     }
 
@@ -115,35 +259,12 @@ impl DirNode {
         self.cache.lock().invalidate_missing();
     }
 
-    /// Rebinds two same-directory slots in one cache critical section. The
-    /// backend serializes the commit, and the caller still pins both observed
-    /// objects, so removal cannot run a final inode destructor here.
-    pub(super) fn publish_regular_rename(
-        &self,
-        names: [&str; 2],
-        observed: [Option<&DirEntry>; 2],
-        committed: [Option<DirEntry>; 2],
-    ) -> bool {
+    // A rename retires the old entries before installing the new slots.
+    // The outer filesystem gate excludes all other pathname publishers.
+    pub(super) fn install_renamed(&self, name: String, entry: DirEntry) {
         let mut cache = self.cache.lock();
-        let unchanged = names.iter().zip(observed).all(|(&name, before)| {
-            match (cache.entries.get(name), before) {
-                (Some(current), Some(before)) => current.ptr_eq(before),
-                (None, None) => true,
-                _ => false,
-            }
-        });
-        if !unchanged {
-            return false;
-        }
-        let removed = cache.remove_renamed(names[0], names[1]);
-        for (name, entry) in names.into_iter().zip(committed) {
-            if let Some(entry) = entry {
-                cache.entries.insert(name.to_owned(), entry);
-            }
-        }
-        drop(cache);
-        drop(removed);
-        true
+        cache.remember_identity(name.as_str().into(), &entry);
+        cache.entries.insert(name, entry);
     }
 
     /// Clears cached names and user data without unlinking backing entries.
@@ -151,12 +272,27 @@ impl DirNode {
     /// Open locations remain valid. In-flight lookups cannot republish entries
     /// observed before this clear and recreate parent/child reference cycles.
     pub fn clear_cached_entries(&self) {
-        let children = {
+        let (children, identities) = {
             let mut cache = self.cache.lock();
             cache.invalidate_missing();
-            mem::take(&mut cache.entries)
+            (
+                mem::take(&mut cache.entries),
+                cache
+                    .identities
+                    .values()
+                    .cloned()
+                    .collect::<alloc::vec::Vec<_>>(),
+            )
         };
-        for (_, child) in children {
+        let weak_only = identities
+            .into_iter()
+            .filter_map(|weak| weak.upgrade())
+            .filter(|child| {
+                !children
+                    .get(child.name().as_ref())
+                    .is_some_and(|entry| entry.ptr_eq(child))
+            });
+        for child in weak_only.chain(children.values().cloned()) {
             if let Ok(dir) = child.as_dir() {
                 dir.clear_cached_entries();
             }
@@ -165,6 +301,52 @@ impl DirNode {
 }
 
 impl DirectoryCache {
+    fn is_reserved(&self, name: &str) -> bool {
+        core::iter::successors(self.reservations.as_deref(), |item| item.next.as_deref())
+            .any(|item| item.name == name)
+    }
+
+    fn release_reservation(&mut self, name: &str) -> Option<Box<ReservedName>> {
+        let mut link = &mut self.reservations;
+        loop {
+            if link.as_ref()?.name == name {
+                let mut retired = link.take()?;
+                *link = retired.next.take();
+                return Some(retired);
+            }
+            link = &mut link.as_mut()?.next;
+        }
+    }
+
+    fn identity(&self, name: &str) -> Option<DirEntry> {
+        self.identities.get(name).and_then(WeakDirEntry::upgrade)
+    }
+
+    fn remember_identity(&mut self, name: Arc<str>, entry: &DirEntry) {
+        self.identities.insert(name, entry.downgrade());
+        // Incremental ordered scan. A prefix full of live names cannot hide
+        // expired keys, and one installation does not scan the directory.
+        for _ in 0..8 {
+            let start = self
+                .sweep_after
+                .as_ref()
+                .map_or(Bound::Unbounded, Bound::Excluded);
+            let Some((name, weak)) = self
+                .identities
+                .range::<Arc<str>, _>((start, Bound::Unbounded))
+                .next()
+            else {
+                self.sweep_after = None;
+                break;
+            };
+            let name = name.clone();
+            if !weak.is_alive() {
+                self.identities.remove(&name);
+            }
+            self.sweep_after = Some(name);
+        }
+    }
+
     fn remember_missing(&mut self, name: &str, version: Option<u64>) {
         if self.missing.len() == MAX_NEGATIVE_ENTRIES || self.missing_version != version {
             self.missing.clear();
@@ -187,6 +369,8 @@ impl DirectoryCache {
         destination: &str,
     ) -> (Option<DirEntry>, Option<DirEntry>) {
         self.invalidate_missing();
+        self.identities.remove(source);
+        self.identities.remove(destination);
         let source_entry = self.entries.remove(source);
         let destination_entry = if source == destination {
             None

@@ -150,6 +150,7 @@ impl Ext4State {
 
 pub struct Ext4Filesystem {
     id: FilesystemId,
+    pub(in crate::ext4::rsext4) ordered_names: Option<Arc<axfs_ng_vfs::NamespaceMutex<()>>>,
     pub(crate) cache: Arc<dyn CacheHost>,
     self_ref: Weak<Self>,
     /// Serializes remount and shutdown; never acquired by ordinary file I/O.
@@ -223,6 +224,7 @@ impl Ext4Filesystem {
         domain: &Arc<VfsDomain>,
         cache: Arc<dyn CacheHost>,
     ) -> VfsResult<Filesystem> {
+        let ordered_names = dev.namespace_independent_io();
         let identity = mmp_identity_for_region(dev.name(), region);
         let disk = Ext4Disk::new(dev, region).map_err(into_vfs_err)?;
         let services =
@@ -251,7 +253,7 @@ impl Ext4Filesystem {
                 .restrict_read_only()
                 .map_err(ax_fs_ng::block_error_to_vfs_error)?;
         }
-        Self::from_mounted(ext4, permissions, domain, cache)
+        Self::from_mounted(ext4, permissions, domain, cache, ordered_names)
     }
 
     /// Publishes an already recovered filesystem without opening another mount.
@@ -260,9 +262,10 @@ impl Ext4Filesystem {
         permissions: Option<ax_block::access::VolumePermissions>,
         domain: &Arc<VfsDomain>,
         cache: Arc<dyn CacheHost>,
+        ordered_names: bool,
     ) -> VfsResult<Filesystem> {
         Filesystem::try_new_with(domain, |id| {
-            Self::start_mounted(ext4, permissions, id, cache).map(|ops| ops as _)
+            Self::start_mounted(ext4, permissions, id, cache, ordered_names).map(|ops| ops as _)
         })
     }
 
@@ -271,11 +274,13 @@ impl Ext4Filesystem {
         permissions: Option<ax_block::access::VolumePermissions>,
         id: FilesystemId,
         cache: Arc<dyn CacheHost>,
+        ordered_names: bool,
     ) -> VfsResult<Arc<Self>> {
         let background_writeback = Self::configure_writeback(&mut ext4)?;
         let inode_metadata = ext4.inode_metadata_reader();
         let fs = Arc::new_cyclic(|self_ref| Self {
             id,
+            ordered_names: ordered_names.then(|| Arc::new(axfs_ng_vfs::NamespaceMutex::new(()))),
             cache,
             self_ref: self_ref.clone(),
             inode_metadata,

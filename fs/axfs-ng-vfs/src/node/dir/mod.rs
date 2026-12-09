@@ -7,14 +7,18 @@ use core::{
     ops::{Deref, DerefMut},
 };
 
+use ax_sync::{Mutex, MutexGuard};
+
 use super::{DirEntry, FileExtentMap, FileExtentTarget};
 use crate::{
     DeviceId, Mountpoint, NodeOps, NodePermission, NodeType, RawSpinLock, VfsError, VfsResult,
+    WeakDirEntry,
     path::{DOT, DOTDOT, ValidatedName},
 };
 
 mod cache;
 use cache::DirectoryCache;
+pub(crate) use cache::SlotReservation;
 
 /// A trait for a sink that can receive directory entries.
 pub trait DirEntrySink {
@@ -279,6 +283,17 @@ pub trait DirNodeOps: NodeOps {
         self.is_cacheable()
     }
 
+    /// Opts exact-name directories into one filesystem-local publication gate.
+    ///
+    /// Every directory of this filesystem must return the same gate. Lookup
+    /// and mutation callbacks (including storage and completion) must not
+    /// reenter VFS pathname operations. Mutations must report their real
+    /// effects, including on completion errors. Do not opt in if rename can
+    /// commit a transition not described by [`RenameCommit`].
+    fn ordered_namespace(&self) -> Option<&Arc<Mutex<()>>> {
+        None
+    }
+
     /// Returns a cache-only version for confirmed missing names, if supported.
     ///
     /// Opt in only when names use exact matching, lookup errors are independent
@@ -395,8 +410,27 @@ impl RenameCommit {
     }
 }
 
+/// A name installed before post-commit cleanup or persistence completed.
+#[derive(Debug)]
+#[must_use]
+pub struct InstalledEntry {
+    pub entry: DirEntry,
+    pub status: VfsResult<()>,
+}
+
+impl InstalledEntry {
+    /// Returns the entry only if both installation and completion succeeded.
+    pub fn into_result(self) -> VfsResult<DirEntry> {
+        self.status.map(|()| self.entry)
+    }
+}
+
 /// Mutations supplied by directories that can change their entries.
 pub trait DirMutOps: Send + Sync {
+    /// Optional owner reclamation before rename or unlink acquires a gate.
+    /// Must not change pathname bindings.
+    fn prepare_namespace_retirement(&self) {}
+
     /// Creates and publishes an inode with its initial owner, mode and contents.
     fn create(
         &self,
@@ -407,6 +441,27 @@ pub trait DirMutOps: Send + Sync {
 
     /// Creates a link to a node.
     fn link(&self, name: &str, node: &DirEntry) -> VfsResult<DirEntry>;
+
+    /// Reports installation even when an error occurs after publishing the name.
+    fn create_with_outcome(
+        &self,
+        name: ValidatedName<'_>,
+        spec: CreateSpec<'_>,
+        attr: CreateAttr,
+    ) -> VfsResult<InstalledEntry> {
+        self.create(name, spec, attr).map(|entry| InstalledEntry {
+            entry,
+            status: Ok(()),
+        })
+    }
+
+    /// Reports installation even when an error occurs after publishing the link.
+    fn link_with_outcome(&self, name: &str, node: &DirEntry) -> VfsResult<InstalledEntry> {
+        self.link(name, node).map(|entry| InstalledEntry {
+            entry,
+            status: Ok(()),
+        })
+    }
 
     /// Unlinks a directory entry by name.
     ///
@@ -466,27 +521,6 @@ pub trait DirMutOps: Send + Sync {
     }
 }
 
-fn validate_rebound_moves(
-    [forward, reverse]: RenameMoves<DirEntry>,
-    source: &DirEntry,
-    target: Option<&DirEntry>,
-    options: RenameOptions,
-) -> RenameMoves<DirEntry> {
-    let matches = |pair: &(DirEntry, DirEntry), expected: &DirEntry| {
-        pair.0.ptr_eq(expected)
-            && !pair.0.ptr_eq(&pair.1)
-            && pair.0.inode() == pair.1.inode()
-            && core::ptr::addr_eq(pair.0.filesystem(), pair.1.filesystem())
-    };
-    let forward = forward.filter(|pair| matches(pair, source));
-    let reverse = reverse.filter(|pair| target.is_some_and(|target| matches(pair, target)));
-    if options.exchange() && (forward.is_none() || reverse.is_none()) {
-        [None, None]
-    } else {
-        [forward, reverse]
-    }
-}
-
 /// Inodes that may be created by an open operation.
 #[derive(Clone, Copy, Debug, Default)]
 pub enum OpenCreateKind {
@@ -528,9 +562,25 @@ impl Default for OpenOptions {
     }
 }
 
+struct RenameSlot<'a, E> {
+    directory: &'a DirNode,
+    parent: &'a DirEntry,
+    name: ValidatedName<'a>,
+    entry: E,
+}
+
+struct OrderedRename<'a> {
+    source: RenameSlot<'a, &'a DirEntry>,
+    target: RenameSlot<'a, Option<&'a DirEntry>>,
+    exchange: bool,
+    retired_positions: &'a mut [Option<super::DentryPosition>; 2],
+}
+
 pub struct DirNode {
     ops: Arc<dyn DirNodeOps>,
     cache: RawSpinLock<DirectoryCache>,
+    ordered_names: Option<Arc<Mutex<()>>>,
+    this: Option<WeakDirEntry>,
     pub(crate) mountpoint: RawSpinLock<Option<Arc<Mountpoint>>>,
 }
 
@@ -551,6 +601,8 @@ impl From<DirNode> for Arc<dyn NodeOps> {
 impl DirNode {
     pub fn new(ops: Arc<dyn DirNodeOps>) -> Self {
         Self {
+            ordered_names: ops.ordered_namespace().cloned(),
+            this: None,
             ops,
             cache: RawSpinLock::new(DirectoryCache::default()),
             mountpoint: RawSpinLock::new(None),
@@ -569,6 +621,21 @@ impl DirNode {
             .map_err(|_| VfsError::InvalidInput)
     }
 
+    pub(super) fn with_entry(mut self, entry: WeakDirEntry) -> Self {
+        self.this = Some(entry);
+        self
+    }
+
+    pub(super) fn has_ordered_names(&self) -> bool {
+        self.ordered_names.is_some()
+    }
+
+    // Ordered publication for native backends only. Unmigrated backends may recurse
+    // into VFS operations and must not take this lock around their callbacks.
+    fn lock_names(&self) -> Option<MutexGuard<'_, ()>> {
+        self.ordered_names.as_deref().map(Mutex::lock)
+    }
+
     fn forget_removed_entry(entry: Option<DirEntry>) {
         if let Some(entry) = entry
             && let Ok(dir) = entry.as_dir()
@@ -579,7 +646,9 @@ impl DirNode {
 
     /// Looks up a directory entry by name.
     pub fn lookup(&self, name: &str) -> VfsResult<DirEntry> {
-        self.lookup_and_cache(ValidatedName::parse(name)?)
+        let name = ValidatedName::parse(name)?;
+        let _names = self.lock_names();
+        self.lookup_and_cache(name)
     }
 
     pub fn read_dir(
@@ -609,42 +678,56 @@ impl DirNode {
     pub fn link(&self, name: &str, node: &DirEntry) -> VfsResult<DirEntry> {
         ValidatedName::parse(name)?;
 
-        self.ops
+        let names = self.lock_names();
+        self.check_unreserved(name)?;
+        let installed = self
+            .ops
             .mut_ops()?
-            .link(name, node)
-            .inspect_err(|_| self.invalidate_missing_entries())
-            .inspect(|entry| {
-                // Hard links must share the same page cache (user_data) as the
-                // source node.  Without this, in-memory filesystems like tmpfs
-                // would create a new empty page cache for the link, losing the
-                // file content.
-                let user_data = node.user_data().clone();
-                *entry.user_data() = user_data;
-                drop(self.insert_cache(name.to_owned(), entry.clone()));
-            })
+            .link_with_outcome(name, node)
+            .inspect_err(|_| self.invalidate_missing_entries())?;
+        // Preserve the existing shared data contract for backends without
+        // inode-owned user_data.
+        let user_data = node.user_data().clone();
+        let retired_data = mem::replace(&mut *installed.entry.user_data(), user_data);
+        let retired = self.install_committed(name.to_owned(), installed.entry.clone());
+        drop(names);
+        drop((retired, retired_data));
+        installed.into_result()
     }
 
     /// Unlinks a directory entry by name.
     pub fn unlink(&self, name: &str, is_dir: bool) -> VfsResult<()> {
-        ValidatedName::parse(name)?;
-
-        let entry = self.lookup(name)?;
+        let validated = ValidatedName::parse(name)?;
+        if self.has_ordered_names() {
+            self.ops.mut_ops()?.prepare_namespace_retirement();
+        }
+        let entry;
+        let names = self.lock_names();
+        self.check_unreserved(name)?;
+        entry = self.lookup_and_cache(validated)?;
         match (entry.is_dir(), is_dir) {
             (true, false) => return Err(VfsError::IsADirectory),
             (false, true) => return Err(VfsError::NotADirectory),
             _ => {}
         }
 
+        let change = entry.begin_name_change()?;
         let outcome = self.ops.mut_ops()?.unlink_with_outcome(name, is_dir);
-        match outcome {
+        let retired = match outcome {
             UnlinkOutcome::Removed(_) => {
-                let removed = self.remove_cache_after_mutation(name);
-                Self::forget_removed_entry(removed);
+                if names.is_some() {
+                    entry.disconnect();
+                }
+                self.remove_cache_after_mutation(name)
             }
             UnlinkOutcome::Unchanged(_) | UnlinkOutcome::Unreported(_) => {
                 self.invalidate_missing_entries();
+                None
             }
-        }
+        };
+        drop(change);
+        drop(names);
+        Self::forget_removed_entry(retired);
         outcome.into_result()
     }
 
@@ -661,13 +744,27 @@ impl DirNode {
         attr: CreateAttr,
     ) -> VfsResult<DirEntry> {
         let name = ValidatedName::parse(name)?;
-        let entry = self
+        let names = self.lock_names();
+        self.check_unreserved(name.as_str())?;
+        let (installed, retired) = self.create_committed(name, spec, attr)?;
+        drop(names);
+        drop(retired);
+        installed.into_result()
+    }
+
+    fn create_committed(
+        &self,
+        name: ValidatedName<'_>,
+        spec: CreateSpec<'_>,
+        attr: CreateAttr,
+    ) -> VfsResult<(InstalledEntry, Option<DirEntry>)> {
+        let installed = self
             .ops
             .mut_ops()?
-            .create(name, spec, attr)
+            .create_with_outcome(name, spec, attr)
             .inspect_err(|_| self.invalidate_missing_entries())?;
-        drop(self.insert_cache(name.as_str().to_owned(), entry.clone()));
-        Ok(entry)
+        let retired = self.install_committed(name.as_str().to_owned(), installed.entry.clone());
+        Ok((installed, retired))
     }
 
     fn transfer_cached_state(source: DirEntry, destination: &DirEntry) {
@@ -684,46 +781,89 @@ impl DirNode {
         }
     }
 
-    fn update_cache_after_rename(
+    fn retire_rename_slots(
         &self,
-        source_name: ValidatedName<'_>,
+        source: &str,
         dst_dir: &Self,
-        target_name: ValidatedName<'_>,
-        options: RenameOptions,
-    ) -> RenameMoves<DirEntry> {
-        let src_name = source_name.as_str();
-        let dst_name = target_name.as_str();
-        let (source_entry, target_entry) = if core::ptr::eq(self, dst_dir)
-            && self.ops.is_cacheable_child(src_name)
-            && self.ops.is_cacheable_child(dst_name)
-        {
-            let mut children = self.cache.lock();
-            children.remove_renamed(src_name, dst_name)
+        target: &str,
+    ) -> (Option<DirEntry>, Option<DirEntry>) {
+        if core::ptr::eq(self, dst_dir) {
+            self.cache.lock().remove_renamed(source, target)
         } else {
             (
-                self.remove_cache_after_mutation(src_name),
-                dst_dir.remove_cache_after_mutation(dst_name),
+                self.remove_cache_after_mutation(source),
+                dst_dir.remove_cache_after_mutation(target),
             )
-        };
+        }
+    }
 
-        let rebind = |before: Option<DirEntry>, parent: &DirNode, name: ValidatedName<'_>| {
-            let before = before?;
+    // The effect has already been reported by the backend. These lookups
+    // materialize replacement wrappers only for callers that still need them.
+    fn materialize_legacy_moves(
+        &self,
+        source: (&DirEntry, ValidatedName<'_>),
+        dst_dir: &Self,
+        target: (Option<&DirEntry>, ValidatedName<'_>),
+        exchange: bool,
+    ) -> RenameMoves<DirEntry> {
+        let rebind = |before: &DirEntry, parent: &DirNode, name: ValidatedName<'_>| {
             if !parent.ops.is_cacheable_child(name.as_str()) {
                 return None;
             }
-            let after = parent.ops.lookup(name).ok()?;
+            let after = parent.lookup_and_cache(name).ok()?;
+            if before.inode() != after.inode()
+                || !core::ptr::addr_eq(before.filesystem(), after.filesystem())
+                || before.ptr_eq(&after)
+            {
+                return None;
+            }
             Self::transfer_cached_state(before.clone(), &after);
-            parent.insert_cache(name.as_str().to_owned(), after.clone());
-            Some((before, after))
+            Some((before.clone(), after))
         };
-        let forward = rebind(source_entry, dst_dir, target_name);
-        let reverse = if options.exchange() {
-            rebind(target_entry, self, source_name)
+        let forward = rebind(source.0, dst_dir, target.1);
+        let reverse = if exchange {
+            target.0.and_then(|before| rebind(before, self, source.1))
         } else {
-            Self::forget_removed_entry(target_entry);
             None
         };
-        [forward, reverse]
+        if exchange && (forward.is_none() || reverse.is_none()) {
+            [None, None]
+        } else {
+            [forward, reverse]
+        }
+    }
+
+    fn publish_ordered_rename(&self, transition: OrderedRename<'_>) {
+        let OrderedRename {
+            source,
+            target,
+            exchange,
+            retired_positions,
+        } = transition;
+        // This gate also covers parent relations: every affected directory
+        // remains the same object with the same weak and positive indexes.
+        retired_positions[0] = Some(
+            source
+                .entry
+                .relocate(target.parent.clone(), target.name.as_str().into()),
+        );
+        if let Some(entry) = target.entry {
+            if exchange {
+                retired_positions[1] =
+                    Some(entry.relocate(source.parent.clone(), source.name.as_str().into()));
+            } else {
+                entry.disconnect();
+            }
+        }
+        if exchange {
+            source.directory.install_renamed(
+                source.name.as_str().to_owned(),
+                target.entry.unwrap().clone(),
+            );
+        }
+        target
+            .directory
+            .install_renamed(target.name.as_str().to_owned(), source.entry.clone());
     }
 
     /// Renames a directory entry with ordinary replacement semantics.
@@ -753,8 +893,41 @@ impl DirNode {
         let source = ValidatedName::parse(src_name)?;
         let target = ValidatedName::parse(dst_name)?;
 
-        let src = self.lookup_and_cache(source)?;
-        let destination = match dst_dir.lookup_and_cache(target) {
+        let (src, destination, src_parent, dst_parent);
+        let ordered = match (&self.ordered_names, &dst_dir.ordered_names) {
+            (Some(source), Some(target)) if Arc::ptr_eq(source, target) => Some(source),
+            (None, None) => None,
+            _ => return Err(VfsError::CrossesDevices),
+        };
+        if ordered.is_some() {
+            self.ops.mut_ops()?.prepare_namespace_retirement();
+        }
+        let names = ordered.map(|gate| gate.lock());
+        self.check_unreserved(src_name)?;
+        dst_dir.check_unreserved(dst_name)?;
+
+        let mut retired_positions = [None, None];
+
+        src_parent = self.this.as_ref().and_then(WeakDirEntry::upgrade);
+        dst_parent = dst_dir.this.as_ref().and_then(WeakDirEntry::upgrade);
+        let parents = if names.is_some() {
+            let (from, to) = src_parent
+                .as_ref()
+                .zip(dst_parent.as_ref())
+                .ok_or(VfsError::BadState)?;
+            // Unlink and replacement disconnect the exact directory object
+            // under this same gate. A new directory at its former spelling
+            // does not make a retained handle to the old one writable.
+            if !from.is_linked() || !to.is_linked() {
+                return Err(VfsError::NotFound);
+            }
+            Some((from, to))
+        } else {
+            None
+        };
+
+        src = self.lookup_and_cache(source)?;
+        destination = match dst_dir.lookup_and_cache(target) {
             Ok(destination) => Some(destination),
             Err(VfsError::NotFound) => None,
             Err(error) => return Err(error),
@@ -789,86 +962,109 @@ impl DirNode {
             return Ok(RenameReport::unchanged());
         }
 
-        let observed = (src.inode(), destination.as_ref().map(DirEntry::inode));
-        let local_regular = core::ptr::eq(self, dst_dir)
-            && src_name != dst_name
-            && self.ops.is_cacheable_child(src_name)
-            && self.ops.is_cacheable_child(dst_name)
-            && src.node_type() == NodeType::RegularFile
-            && destination
-                .as_ref()
-                .is_none_or(|entry| entry.node_type() == NodeType::RegularFile);
-        let mut published = false;
-        let mut reported = None;
-        let mut moves = [None, None];
-        let status = self
-            .ops
-            .mut_ops()?
-            .rename_with_publication(src_name, dst_dir, dst_name, options, &mut |commit| {
-                reported = Some(commit);
-                let exchange = match commit {
-                    RenameCommit::Unchanged => {
-                        published = true;
-                        return;
-                    }
-                    RenameCommit::Moved { .. } | RenameCommit::Exchanged { .. }
-                        if local_regular && commit.matches_entries(observed) =>
-                    {
-                        matches!(commit, RenameCommit::Exchanged { .. })
-                    }
-                    _ => return,
-                };
-                let Some(moved) = src.regular_at_sibling_name(dst_name.to_owned()) else {
-                    return;
-                };
-                let exchanged = if exchange {
-                    let Some(entry) = destination
-                        .as_ref()
-                        .and_then(|entry| entry.regular_at_sibling_name(src_name.to_owned()))
-                    else {
-                        return;
-                    };
-                    Some(entry)
-                } else {
-                    None
-                };
-                published = self.publish_regular_rename(
-                    [src_name, dst_name],
-                    [Some(&src), destination.as_ref()],
-                    [exchanged.clone(), Some(moved.clone())],
-                );
-                if published {
-                    moves = [
-                        Some((src.clone(), moved)),
-                        destination.clone().zip(exchanged),
-                    ];
-                }
-            })
-            .map(|completion| {
-                if reported.is_none() {
-                    reported = completion;
-                }
-            });
-        if !published {
-            if reported == Some(RenameCommit::Unchanged) {
-                return Ok(RenameReport {
-                    status,
-                    commit: reported,
-                    moves,
-                });
+        let source_change = src.begin_name_change()?;
+        let target_change = destination
+            .as_ref()
+            .map(DirEntry::begin_name_change)
+            .transpose()?;
+        if let Some((from, to)) = parents {
+            if src.is_dir() && src.is_ancestor_of(to)? {
+                return Err(VfsError::InvalidInput);
             }
+            if options.exchange()
+                && let Some(target) = &destination
+                && target.is_dir()
+                && target.is_ancestor_of(from)?
+            {
+                return Err(VfsError::InvalidInput);
+            }
+        }
+
+        let observed = (src.inode(), destination.as_ref().map(DirEntry::inode));
+        let mut reported = None;
+        let mut retired = (None, None);
+        let mut retire_committed = |commit: RenameCommit| {
+            reported = Some(commit);
+            if commit != RenameCommit::Unchanged {
+                // This runs within the backend's native commit ordering when
+                // available. Retain strong owners until all guards are gone.
+                retired = self.retire_rename_slots(src_name, dst_dir, dst_name);
+            }
+        };
+        let status = self.ops.mut_ops()?.rename_with_publication(
+            src_name,
+            dst_dir,
+            dst_name,
+            options,
+            &mut retire_committed,
+        );
+        let status = status.map(|commit| {
+            if let Some(commit) = commit {
+                retire_committed(commit);
+            }
+        });
+
+        let mut moves = [None, None];
+        let matched = reported.filter(|effect| effect.matches_entries(observed));
+        if let Some(effect) = matched {
+            let exchange = matches!(effect, RenameCommit::Exchanged { .. });
+            if let Some((from, to)) = parents {
+                self.publish_ordered_rename(OrderedRename {
+                    source: RenameSlot {
+                        directory: self,
+                        parent: from,
+                        name: source,
+                        entry: &src,
+                    },
+                    target: RenameSlot {
+                        directory: dst_dir,
+                        parent: to,
+                        name: target,
+                        entry: destination.as_ref(),
+                    },
+                    exchange,
+                    retired_positions: &mut retired_positions,
+                });
+            } else {
+                // This backend can report the changed slots, but selection
+                // and publication do not share the ordered identity protocol.
+                // Keep the historical relations of its replacement wrappers.
+                moves = self.materialize_legacy_moves(
+                    (&src, source),
+                    dst_dir,
+                    (destination.as_ref(), target),
+                    exchange,
+                );
+            }
+        } else if reported.is_none() {
             if status.is_ok() {
-                let rebound = self.update_cache_after_rename(source, dst_dir, target, options);
-                // A refreshed name can supply a replacement dentry, never
-                // evidence that the backend performed this rename.
-                if reported.is_some_and(|commit| commit.matches_entries(observed)) {
-                    moves = validate_rebound_moves(rebound, &src, destination.as_ref(), options);
+                // A legacy backend cannot certify a move. Refresh affected
+                // slots for compatibility, but do not notify identity clients.
+                retired = self.retire_rename_slots(src_name, dst_dir, dst_name);
+                if let Some(before) = &retired.0
+                    && let Ok(after) = dst_dir.lookup_and_cache(target)
+                {
+                    Self::transfer_cached_state(before.clone(), &after);
+                }
+                if options.exchange()
+                    && let Some(before) = &retired.1
+                    && let Ok(after) = self.lookup_and_cache(source)
+                {
+                    Self::transfer_cached_state(before.clone(), &after);
                 }
             } else {
                 self.invalidate_missing_entries();
                 dst_dir.invalidate_missing_entries();
             }
         }
+        drop((source_change, target_change));
+        drop(names);
+        if reported.is_some_and(|effect| matches!(effect, RenameCommit::Moved { .. }))
+            || (reported.is_none() && status.is_ok() && !options.exchange())
+        {
+            Self::forget_removed_entry(retired.1);
+        }
+        drop((retired.0, retired_positions));
         Ok(RenameReport {
             status,
             commit: reported,
@@ -899,7 +1095,7 @@ impl DirNode {
     ) -> VfsResult<(DirEntry, bool)> {
         let validated = ValidatedName::parse(name)?;
 
-        match self.lookup_and_cache(validated) {
+        match self.lookup(validated.as_str()) {
             Ok(val) => {
                 admit(false)?;
                 if options.create_new {
@@ -923,7 +1119,7 @@ impl DirNode {
         ) {
             Ok(entry) => (entry, true),
             Err(VfsError::AlreadyExists) if !options.create_new => {
-                (self.lookup_and_cache(validated)?, false)
+                (self.lookup(validated.as_str())?, false)
             }
             Err(err) => return Err(err),
         };

@@ -256,6 +256,13 @@ fn failed_io_drains_windows(scenario: IoScenario) {
             let mut volume = writer
                 .open_volume(&descriptor, crate::VolumeAccess::ReadOnly)
                 .unwrap();
+            assert!(!crate::BlockDevice::namespace_independent_io(&volume));
+            #[cfg(feature = "write-zeroes")]
+            assert!(
+                !crate::BlockDevice::fork_io(&volume)
+                    .unwrap()
+                    .namespace_independent_io()
+            );
             crate::BlockDevice::read_block(&mut volume, 0, &mut vec![0; 8 * 512])
         } else {
             match zeroes {

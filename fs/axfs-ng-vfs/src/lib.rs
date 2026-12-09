@@ -109,4 +109,4 @@ pub enum VfsError {
 
 pub type VfsResult<T = ()> = Result<T, VfsError>;
 
-pub use ax_sync::{RawSpinLock, RawSpinLockGuard};
+pub use ax_sync::{Mutex as NamespaceMutex, RawSpinLock, RawSpinLockGuard};
