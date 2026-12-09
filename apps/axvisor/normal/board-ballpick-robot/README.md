@@ -14,7 +14,6 @@
 | --- | --- | --- |
 | `kernel-types` | openEuler Embedded、Ubuntu、Zephyr、StarryOS 和 ArceOS 的功能检查，以及 cyclictest、LMBench 和 IOZone 测量 | [客户机检查](kernel-types/README.md) |
 | RK3588 芯片适配 | AxVisor 与 Ubuntu 客户机启动，内核、设备树和 CPU 信息查询 | [芯片适配测试](kernel-types/linux/functional/README.md#21-瑞芯微-rk3588-芯片适配测试) |
-| `ivshmem` | Linux、StarryOS 与 Zephyr 之间的原生 ivshmem 通信、超时、取消和恢复 | [ivshmem 功能检查](ivshmem/README.md) |
 | `pci-network` | Linux 直通 PCIe 网卡、驱动、DHCP 和 ping | [物理网络](pci-network/README.md) |
 | `virtio-net-peer` | 128 台 ArceOS 的虚拟网络及同次启动下的移除验证 | [虚拟网络](virtio-net-peer/README.md) |
 | `aka-starry-shell` | StarryOS 感知与 Zephyr 控制端协作 | [AKA 联调](aka-starry-shell/README.md) |
@@ -30,6 +29,7 @@
 
 | 场景 | 工作量 | 正式入口 |
 | --- | --- | --- |
+| [ivshmem](ivshmem/README.md) | Ubuntu 从既有 VirtIO 根盘启动，手动开始与 Zephyr 的四档共享内存往返测试 | `cargo xtask axvisor board`，由用例交互配置启动 |
 | [Orange Pi 5 Plus ivshmem 传输基准](../../../../benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/README.md) | Linux 发起、Zephyr 回显，四档各 100 次整块往返并全量核验 | `cargo xtask axvisor test board --board orangepi-5-plus-ivshmem-benchmark` |
 | [task-switch](task-switch/README.md) | Zephyr 两个线程交替执行，10 组各 1 亿次切换 | 进入 Zephyr Shell 执行 `run_task_switch` |
 

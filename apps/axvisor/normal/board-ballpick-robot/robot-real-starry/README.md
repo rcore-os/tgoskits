@@ -22,7 +22,7 @@ USB 控制器可能呈现 USB 串口节点，实际控制设备由运行包自�
 ## 2. 运行前确认
 
 宿主继续使用板卡的 `/dev/mmcblk0p2`，客户机通过 VirtIO 块设备挂载
-`/guest/rootfs-aarch64-orangepi-jammy-1.img`，StarryOS 使用 `root=/dev/sda` 选择这块虚拟根盘。
+`/guest/rootfs-aarch64-orangepi-jammy-1.img`，StarryOS 使用 `root=/dev/vda` 选择这块虚拟根盘。
 切换板卡前，在原生 Linux 中核对宿主根设备、内核、镜像和程序目录。
 
 ### 2.1 客户机内核
@@ -68,7 +68,7 @@ ls /home/orangepi/robot/aka-rk3588-single/config
 
 宿主独占 eMMC 及其文件系统，客户机仅访问自己的 ext4 镜像。
 客户机配置的 `devices.disabled` 排除 `/mmc@fe2c0000` 和 `/mmc@fe2e0000`，
-`devices.virtual` 使用现有 `virtio-blk` 文件后端提供根盘，StarryOS 的 `RootSpec` 通过 `/dev/sda` 选择第一块设备。
+`devices.virtual` 使用现有 `virtio-blk` 文件后端提供根盘，StarryOS 通过 `/dev/vda` 选择第一块 VirtIO 磁盘。
 USB 摄像头、NPU 和 Feetech USB 控制器仍按原有配置直通。
 
 复用板端已有的客户机镜像，保留配套 Ubuntu 用户态、内核模块及 `/usr/bin/setsid`，
