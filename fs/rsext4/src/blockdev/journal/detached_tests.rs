@@ -378,6 +378,41 @@ fn idle_background_abort_defers_device_io_to_an_owned_batch() {
     );
 }
 
+/// While a freeze may have cleared `RECOVER` on the medium, no commit path
+/// writes the log, and the refusal leaves the journal usable.
+#[test]
+fn frozen_journal_refuses_to_write_the_log() {
+    let mut journal = journal();
+    journal.set_recovery_withdrawn(true);
+    assert!(journal.recovery_withdrawn());
+    journal.commit().unwrap();
+    let mut receipt = journal.prepare_commit().unwrap().execute();
+    journal.finish_commit(&mut receipt).unwrap();
+    write_image(&mut journal, 0x51);
+    let writes = journal.inner._device().storage.lock().unwrap().writes;
+    for error in [
+        journal.commit().unwrap_err(),
+        journal.commit_for_filesystem_sync().unwrap_err(),
+        journal.prepare_commit().unwrap_err(),
+    ] {
+        assert_eq!(error.kind(), Ext4ErrorKind::Busy);
+        assert_eq!(
+            error.context(),
+            Some(crate::ErrorContext::Operation {
+                op: "jbd2:commit_while_frozen"
+            })
+        );
+    }
+    assert_eq!(
+        journal.inner._device().storage.lock().unwrap().writes,
+        writes
+    );
+    assert!(journal.journal_abort_cause().is_none());
+    journal.set_recovery_withdrawn(false);
+    journal.commit().unwrap();
+    assert!(!journal.has_running_updates());
+}
+
 fn write_image(journal: &mut Jbd2Dev<SharedDevice>, value: u8) {
     journal
         .write_blocks(&vec![value; BLOCK_BYTES], HOME, 1, true)

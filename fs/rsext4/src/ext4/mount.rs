@@ -208,7 +208,9 @@ impl Ext4FileSystem {
         self.mark_superblock_dirty();
         let mut published = self.superblock;
         published.update_checksum();
-        super::sync::write_superblock_home(block_dev, &published)
+        super::sync::write_superblock_home(block_dev, &published)?;
+        block_dev.set_recovery_withdrawn(false);
+        Ok(())
     }
 
     fn transfer_recorded_journal_error<B: BlockIo, O: crate::runtime::Observer>(

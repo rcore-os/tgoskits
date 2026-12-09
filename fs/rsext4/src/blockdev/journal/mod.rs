@@ -148,6 +148,9 @@ pub struct Jbd2Dev<B: BlockIo> {
     abort_state: Option<JournalAbortState>,
     clock: ClockCallback<B>,
     commits: CommitLedger,
+    /// Set while a freeze has cleared `RECOVER` on the medium. No transaction
+    /// may then reach the log until `RECOVER` is published again.
+    recovery_withdrawn: bool,
 }
 
 impl<B: BlockIo> Jbd2Dev<B> {
@@ -254,6 +257,7 @@ impl<B: BlockIo> Jbd2Dev<B> {
             abort_state: None,
             clock,
             commits: CommitLedger::new(),
+            recovery_withdrawn: false,
         }
     }
 

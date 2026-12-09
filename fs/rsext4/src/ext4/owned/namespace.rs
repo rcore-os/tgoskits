@@ -17,7 +17,7 @@ where
         name: FileName<'_>,
         permissions: FilePermissions,
     ) -> Ext4Result<InodeInfo> {
-        self.ensure_writable("inode:create")?;
+        self.admit_change("inode:create")?;
         create_inode_at(
             &mut self.device,
             &mut self.filesystem,
@@ -45,7 +45,7 @@ where
         permissions: FilePermissions,
         kind: SpecialInodeKind,
     ) -> Ext4Result<InodeInfo> {
-        self.ensure_writable("inode:create_special")?;
+        self.admit_change("inode:create_special")?;
         create_inode_at(
             &mut self.device,
             &mut self.filesystem,
@@ -72,7 +72,7 @@ where
         name: FileName<'_>,
         target: &[u8],
     ) -> Ext4Result<InodeInfo> {
-        self.ensure_writable("symlink:create")?;
+        self.admit_change("symlink:create")?;
         create_inode_at(
             &mut self.device,
             &mut self.filesystem,
@@ -99,7 +99,7 @@ where
         name: FileName<'_>,
         permissions: FilePermissions,
     ) -> Ext4Result<InodeInfo> {
-        self.ensure_writable("directory:create")?;
+        self.admit_change("directory:create")?;
         create_directory_at(
             &mut self.device,
             &mut self.filesystem,
@@ -123,7 +123,7 @@ where
         parent: InodeNumber,
         name: FileName<'_>,
     ) -> Ext4Result<InodeInfo> {
-        self.ensure_writable("inode:link")?;
+        self.admit_change("inode:link")?;
         link_inode_at(
             &mut self.filesystem,
             &mut self.device,
@@ -140,7 +140,7 @@ where
     /// Removes one non-directory name without reclaiming a final zero-link
     /// inode that may still be referenced by the embedding VFS.
     pub fn unlink(&mut self, parent: InodeNumber, name: FileName<'_>) -> Ext4Result<UnlinkOutcome> {
-        self.ensure_writable("inode:unlink")?;
+        self.admit_change("inode:unlink")?;
         unlink_inode_at(&mut self.filesystem, &mut self.device, parent, name)
     }
 
@@ -151,7 +151,7 @@ where
         parent: InodeNumber,
         name: FileName<'_>,
     ) -> Ext4Result<UnlinkOutcome> {
-        self.ensure_writable("directory:remove")?;
+        self.admit_change("directory:remove")?;
         unlink_empty_directory_at(&mut self.filesystem, &mut self.device, parent, name)
     }
 
@@ -164,7 +164,7 @@ where
         new_name: FileName<'_>,
         options: RenameOptions,
     ) -> Ext4Result<RenameOutcome> {
-        self.ensure_writable("inode:rename")?;
+        self.admit_change("inode:rename")?;
         rename_inode_at(
             &mut self.filesystem,
             &mut self.device,
@@ -181,7 +181,7 @@ where
     /// Reclaims an orphaned zero-link inode after the VFS releases its final
     /// live reference.
     pub fn reap_unlinked_inode(&mut self, inode: InodeNumber) -> Ext4Result<()> {
-        self.ensure_writable("inode:reap_unlinked")?;
+        self.admit_change("inode:reap_unlinked")?;
         self.writes.ensure_inode_idle(inode)?;
         reap_unlinked_inode(&mut self.filesystem, &mut self.device, inode)
     }

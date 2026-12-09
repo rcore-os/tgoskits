@@ -3,6 +3,7 @@
 mod block_read;
 mod directory;
 mod directory_read;
+mod freeze;
 mod inode;
 mod inode_load;
 mod inode_writeback;
@@ -19,6 +20,7 @@ use bitflags::bitflags;
 pub use block_read::{InodeBlockRequest, InodeDataRequest, InodeReadCache};
 pub use directory::*;
 pub use directory_read::*;
+pub use freeze::FreezeOutcome;
 pub use inode::*;
 pub use inode_load::{CompletedLiveInodeRead, LiveInodeRead, PreparedLiveInodeRead};
 pub use inode_writeback::{CompletedInodeTableRead, PreparedInodeTableRead};
