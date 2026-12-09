@@ -838,6 +838,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ax-atomic"
+version = "0.1.0"
+dependencies = [
+ "portable-atomic",
+]
+
+[[package]]
 name = "ax-block"
 version = "0.1.0"
 dependencies = [

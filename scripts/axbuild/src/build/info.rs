@@ -635,7 +635,7 @@ impl BareKernelLinkMode {
                     "-Crelocation-model=pic".to_string(),
                     "-Clink-args=-pie".to_string(),
                 ];
-                if target.starts_with("riscv64") {
+                if target.starts_with("riscv") {
                     flags.push("-Clink-args=--no-relax".to_string());
                 }
                 flags.extend([
@@ -1059,7 +1059,7 @@ fn rustflags_cargo_args(target: &str, extra_rustflags: &[String]) -> Vec<String>
     args
 }
 fn bare_target_requires_bin(target: &str) -> bool {
-    target.starts_with("aarch64-") || target.starts_with("riscv64")
+    target.starts_with("aarch64-") || target.starts_with("riscv")
 }
 
 /// Resolves features identically for suite planning and real std builds.

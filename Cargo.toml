@@ -21,6 +21,7 @@ members = [
     "components/axtest/axtest_macros",
     "components/cpu-local",
     "components/ax-cgroup",
+    "components/ax-atomic",
     "components/ax-config",
     "components/ax-lazyinit",
     "components/ax-task",
