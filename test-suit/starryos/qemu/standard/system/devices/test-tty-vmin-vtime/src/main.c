@@ -8,14 +8,16 @@
 // is full.
 //
 // Expected Linux semantics:
+//   count=0         return 0 immediately, regardless of VMIN/VTIME
 //   VMIN=0 VTIME=0  return immediately with whatever is available (0 if none)
 //   VMIN=0 VTIME>0  timer starts at the call; return at the first byte, or 0
 //                   when the timer expires
 //   VMIN>0 VTIME=0  block until min(VMIN, count) bytes are available
 //   VMIN>0 VTIME>0  block until the first byte, then a VTIME timer starts;
-//                   return when min(VMIN, count) bytes are available or the
-//                   timer expires (whichever comes first).  No timer runs
-//                   before the first byte, so an idle read blocks.
+//                   each new byte restarts that inter-byte timer.  Return
+//                   when min(VMIN, count) bytes are available or the timer
+//                   expires.  No timer runs before the first byte, so an idle
+//                   read blocks.
 //
 // The test drives the slave side of a pty pair, so it does not depend on the
 // serial console carrying extra input.  The suite is expected to fail on the
@@ -340,6 +342,53 @@ int main(void)
                 check("vmin3_vtime2_no_first_byte_blocks", 0, detail);
             }
             close(pipefd[0]);
+        }
+    }
+
+    // 7. A zero-length read returns 0 immediately.  Linux short-circuits it
+    //    in vfs_read, so the VMIN>0 path must not wait for the first byte.
+    drain();
+    {
+        if (set_cc(3, 2) != 0) {
+            check("vmin3_vtime2_zero_length_returns_zero", 0, "tcsetattr failed");
+        } else {
+            ssize_t ret = timed_read(0, buf, &elapsed, &interrupted);
+            report("vmin3_vtime2_zero_length_returns_zero",
+                   !interrupted && ret == 0 && elapsed < 300,
+                   ret, interrupted, elapsed);
+        }
+    }
+
+    // 8. The VMIN=0 timer branch must short-circuit zero length as well.
+    drain();
+    {
+        if (set_cc(0, 5) != 0) {
+            check("vmin0_vtime5_zero_length_returns_zero", 0, "tcsetattr failed");
+        } else {
+            ssize_t ret = timed_read(0, buf, &elapsed, &interrupted);
+            report("vmin0_vtime5_zero_length_returns_zero",
+                   !interrupted && ret == 0 && elapsed < 300,
+                   ret, interrupted, elapsed);
+        }
+    }
+
+    // 9. VMIN=3 VTIME=9 (900ms): VTIME is an inter-byte timer, so every new
+    //    byte restarts the window.  The third byte arrives more than one
+    //    VTIME after the first, but only 500ms after the second, so a correct
+    //    implementation still accumulates all three.
+    drain();
+    {
+        struct write_plan plan[] = {{50, 'A'}, {700, 'B'}, {500, 'C'}};
+        if (set_cc(3, 9) != 0) {
+            check("vmin3_vtime9_inter_byte_timer_restarts", 0, "tcsetattr failed");
+        } else {
+            pid_t w = spawn_writer(plan, 3);
+            ssize_t ret = timed_read(16, buf, &elapsed, &interrupted);
+            reap(w);
+            report("vmin3_vtime9_inter_byte_timer_restarts",
+                   !interrupted && ret == 3 && memcmp(buf, "ABC", 3) == 0 &&
+                       elapsed >= 900,
+                   ret, interrupted, elapsed);
         }
     }
 

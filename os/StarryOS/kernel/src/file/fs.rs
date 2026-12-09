@@ -362,15 +362,23 @@ fn path_for(loc: &Location) -> Cow<'static, str> {
 /// Reads a blocking tty with a non-canonical `VTIME` timeout.
 ///
 /// `VMIN=0` starts the timer at the call; `VMIN>0` starts it only after the
-/// first byte arrives. The tty layer returns available bytes without waiting
-/// for `VMIN`, so this function accumulates them until the byte target or the
-/// timeout is reached, matching Linux's read semantics.
+/// first byte arrives and restarts it after every chunk of new bytes, matching
+/// Linux's inter-byte timer. The tty layer returns available bytes without
+/// waiting for `VMIN`, so this function accumulates them until the byte target
+/// or the timeout is reached.
 fn read_tty_with_vtime(
     file: &File,
     inner: &ax_fs_ng::File,
     dst: &mut IoDst,
     policy: TtyReadPolicy,
 ) -> StarryResult<usize> {
+    // Linux's vfs_read returns 0 for a zero-length request before reaching the
+    // driver. Without this check the first poll below would wait for input
+    // even though the caller provided no buffer space.
+    if dst.remaining_mut() == 0 {
+        return Ok(0);
+    }
+
     let task = current_user_task();
     let timeout = Duration::from_millis(policy.vtime.saturating_mul(100));
 
@@ -389,33 +397,41 @@ fn read_tty_with_vtime(
     }
 
     let target = policy.vmin.min(dst.remaining_mut());
-    let mut total = block_on_user(
-        &task,
-        poll_io(file, IoEvents::IN, false, || Ok(inner.read(&mut *dst)?)),
-    )
-    .into_result()??;
-    if total >= target {
-        return Ok(total);
-    }
-
-    let outcome = block_on_user_timeout(
-        &task,
-        Some(timeout),
-        poll_io(file, IoEvents::IN, false, || {
-            total += inner.read(&mut *dst)?;
-            if total >= target {
-                Ok(())
-            } else {
-                Err(StarryError::WouldBlock)
+    let mut total = 0;
+    while total < target {
+        // No timer runs before the first byte. Afterwards every returned chunk
+        // restarts the inter-byte timer, as Linux does with `timeout = time`
+        // while the minimum is still unmet.
+        let deadline = (total > 0).then_some(timeout);
+        let outcome = block_on_user_timeout(
+            &task,
+            deadline,
+            poll_io(file, IoEvents::IN, false, || Ok(inner.read(&mut *dst)?)),
+        );
+        match outcome {
+            // EOF or hangup: return what was already transferred.
+            UserWaitOutcome::Ready(Ok(0)) => return Ok(total),
+            UserWaitOutcome::Ready(Ok(read)) => {
+                total += read;
+                if total >= target {
+                    return Ok(total);
+                }
             }
-        }),
-    );
-    match outcome {
-        UserWaitOutcome::Ready(Ok(())) => Ok(total),
-        UserWaitOutcome::Ready(Err(err)) => Err(err),
-        // POSIX: an interrupted read returns the bytes already transferred.
-        UserWaitOutcome::TimedOut | UserWaitOutcome::Interrupted => Ok(total),
+            UserWaitOutcome::Ready(Err(err)) => return Err(err),
+            // POSIX: a timed-out read returns the bytes already transferred.
+            UserWaitOutcome::TimedOut => return Ok(total),
+            // A signal after bytes were transferred returns the partial count;
+            // with no data yet the read fails with EINTR.
+            UserWaitOutcome::Interrupted => {
+                return if total > 0 {
+                    Ok(total)
+                } else {
+                    Err(StarryError::Interrupted)
+                };
+            }
+        }
     }
+    Ok(total)
 }
 
 impl FileLike for File {
