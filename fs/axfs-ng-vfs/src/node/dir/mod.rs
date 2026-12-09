@@ -891,6 +891,24 @@ impl DirNode {
         let names = ordered.map(|gate| gate.lock());
         let mut retired_positions = [None, None];
 
+        src_parent = self.this.as_ref().and_then(WeakDirEntry::upgrade);
+        dst_parent = dst_dir.this.as_ref().and_then(WeakDirEntry::upgrade);
+        let parents = if names.is_some() {
+            let (from, to) = src_parent
+                .as_ref()
+                .zip(dst_parent.as_ref())
+                .ok_or(VfsError::BadState)?;
+            // Unlink and replacement disconnect the exact directory object
+            // under this same gate. A new directory at its former spelling
+            // does not make a retained handle to the old one writable.
+            if !from.is_linked() || !to.is_linked() {
+                return Err(VfsError::NotFound);
+            }
+            Some((from, to))
+        } else {
+            None
+        };
+
         src = self.lookup_and_cache(source)?;
         destination = match dst_dir.lookup_and_cache(target) {
             Ok(destination) => Some(destination),
@@ -932,24 +950,18 @@ impl DirNode {
             .as_ref()
             .map(DirEntry::begin_name_change)
             .transpose()?;
-        src_parent = self.this.as_ref().and_then(WeakDirEntry::upgrade);
-        dst_parent = dst_dir.this.as_ref().and_then(WeakDirEntry::upgrade);
-        let parents = if names.is_some() {
-            let parents = src_parent
-                .as_ref()
-                .zip(dst_parent.as_ref())
-                .ok_or(VfsError::BadState)?;
-            if (src.is_dir() && src.is_ancestor_of(parents.1)?)
-                || (options.exchange()
-                    && destination.as_ref().is_some_and(DirEntry::is_dir)
-                    && destination.as_ref().unwrap().is_ancestor_of(parents.0)?)
+        if let Some((from, to)) = parents {
+            if src.is_dir() && src.is_ancestor_of(to)? {
+                return Err(VfsError::InvalidInput);
+            }
+            if options.exchange()
+                && let Some(target) = &destination
+                && target.is_dir()
+                && target.is_ancestor_of(from)?
             {
                 return Err(VfsError::InvalidInput);
             }
-            Some(parents)
-        } else {
-            None
-        };
+        }
 
         let observed = (src.inode(), destination.as_ref().map(DirEntry::inode));
         let mut reported = None;
@@ -997,10 +1009,9 @@ impl DirNode {
                     retired_positions: &mut retired_positions,
                 });
             } else {
-                src.disconnect();
-                if let Some(target) = &destination {
-                    target.disconnect();
-                }
+                // This backend can report the changed slots, but selection
+                // and publication do not share the ordered identity protocol.
+                // Keep the historical relations of its replacement wrappers.
                 moves = self.materialize_legacy_moves(
                     (&src, source),
                     dst_dir,

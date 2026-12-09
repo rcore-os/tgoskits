@@ -408,7 +408,10 @@ fn committed_directory_rename_retires_old_slot_even_after_sync_error() {
     let (previous, replacement) = report.moves[0].as_ref().expect("verified move");
     assert!(previous.ptr_eq(&source));
     assert!(replacement.ptr_eq(&current));
-    assert!(!target.entry().is_linked());
+    // Compatibility wrappers retain historical relations; removing a
+    // lookup binding does not publish ordered dentry state for them.
+    assert!(source.entry().is_linked());
+    assert!(target.entry().is_linked());
     root.entry().as_dir().unwrap().clear_cached_entries();
     assert!(matches!(
         root.lookup_no_follow("source"),

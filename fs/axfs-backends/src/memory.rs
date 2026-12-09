@@ -120,6 +120,34 @@ mod tests {
     }
 
     #[test]
+    fn rename_rejects_a_removed_destination_without_moving_the_source() {
+        use axfs_ng_vfs::Mountpoint;
+
+        let root = Mountpoint::new_root(&tmpfs()).root_location();
+        let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0);
+        let source = root.create("source", CreateSpec::Regular, attr).unwrap();
+        let removed = root
+            .create("destination", CreateSpec::Directory, attr)
+            .unwrap();
+        root.unlink("destination", true).unwrap();
+        let live = root
+            .create("destination", CreateSpec::Directory, attr)
+            .unwrap();
+
+        assert_eq!(
+            root.rename("source", &removed, "target"),
+            Err(VfsError::NotFound)
+        );
+        assert!(root.lookup_no_follow("source").unwrap().ptr_eq(&source));
+        assert!(matches!(
+            removed.lookup_no_follow("target"),
+            Err(VfsError::NotFound)
+        ));
+        root.rename("source", &live, "target").unwrap();
+        assert!(live.lookup_no_follow("target").unwrap().ptr_eq(&source));
+    }
+
+    #[test]
     fn symlink_quota_failure_preserves_the_directory() {
         assert!(failed_symlink_capacity_reservation_does_not_publish_name_for_test());
     }

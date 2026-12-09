@@ -34,6 +34,12 @@ struct SharedMemoryDevice {
 }
 
 impl FsBlockDevice for SharedMemoryDevice {
+    fn namespace_independent_io(&self) -> bool {
+        // Fixture probes use memory or native ext4 helpers, not guarded
+        // pathname operations.
+        true
+    }
+
     fn fork_io(&self) -> BlockResult<Box<dyn FsBlockDevice>> {
         inode_load::observe_fork();
         inode_writeback::check_device_fork()?;
@@ -173,6 +179,7 @@ fn mount_test_storage(
         read_only: readonly_fallback,
         flushes: Arc::clone(&flushes),
     };
+    let ordered_names = mount_device.namespace_independent_io();
     let disk = Ext4Disk::new(Box::new(mount_device), BlockRegion::from_num_blocks(blocks))
         .expect("valid mount-device geometry");
     let services = MountServices::new(Ext4Clock, Ext4Entropy, Ext4Observer)
@@ -184,7 +191,7 @@ fn mount_test_storage(
     (
         Ext4Filesystem {
             id: FilesystemId::allocate(ax_fs_ng::filesystem_domain()),
-            ordered_names: Some(Arc::new(axfs_ng_vfs::NamespaceMutex::new(()))),
+            ordered_names: ordered_names.then(|| Arc::new(axfs_ng_vfs::NamespaceMutex::new(()))),
             cache: ax_fs_ng::block_filesystem::page_cache_host(),
             self_ref: Weak::new(),
             inode_metadata: ext4.inode_metadata_reader(),

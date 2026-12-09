@@ -543,7 +543,8 @@ impl DirEntry {
         self.0.position.lock().clone()
     }
 
-    /// True for a filesystem root or for a name still linked to its parent.
+    /// Whether the snapshot is a root or a linked name. Legacy backends
+    /// retain historical spelling and do not certify current reachability.
     pub fn is_linked(&self) -> bool {
         matches!(
             &*self.0.position.lock(),

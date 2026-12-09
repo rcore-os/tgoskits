@@ -320,6 +320,14 @@ impl ControllerUpdate {
 
 /// Portable block-controller lifecycle and queue factory boundary.
 pub trait BlockController: crate::DriverGeneric {
+    /// Whether this endpoint can complete I/O without entering a filesystem
+    /// pathname operation. A declaration covers its controller, queues, IRQ
+    /// callbacks, and every endpoint they depend on, for the device lifetime.
+    /// It is not implied by runtime registration or by hardware queue support.
+    fn namespace_independent_io(&self) -> bool {
+        false
+    }
+
     /// Returns immutable namespace information for the exposed block device.
     fn device_info(&self) -> DeviceInfo;
 
