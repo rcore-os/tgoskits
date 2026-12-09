@@ -1,6 +1,10 @@
 //! CPU hardware identity.
 
-#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[cfg(any(
+    target_arch = "riscv32",
+    target_arch = "riscv64",
+    target_arch = "loongarch64"
+))]
 pub use crate::arch::current::capability::has_hypervisor_extension;
 #[cfg(target_arch = "loongarch64")]
 pub use crate::arch::current::capability::read_cpucfg;
