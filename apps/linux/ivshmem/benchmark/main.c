@@ -147,7 +147,15 @@ static uint32_t sum_32bit_words(const void *bytes, uint32_t total) {
    * with modulo-2^32 addition matching the reference word ADD. The explicit
    * expression remains intact under -O0.
    */
-#define ADD_WORD(index) rd_p[index] +
+#define ADD_WORD(index) +rd_p[(index)]
+#define ADD_15(base)                                                           \
+  ADD_WORD((base) + 0)                                                         \
+  ADD_WORD((base) + 1) ADD_WORD((base) + 2) ADD_WORD((base) + 3)               \
+      ADD_WORD((base) + 4) ADD_WORD((base) + 5) ADD_WORD((base) + 6)           \
+          ADD_WORD((base) + 7) ADD_WORD((base) + 8) ADD_WORD((base) + 9)       \
+              ADD_WORD((base) + 10) ADD_WORD((base) + 11)                      \
+                  ADD_WORD((base) + 12) ADD_WORD((base) + 13)                  \
+                      ADD_WORD((base) + 14)
 #define ADD_16(base)                                                           \
   ADD_WORD((base) + 0)                                                         \
   ADD_WORD((base) + 1) ADD_WORD((base) + 2) ADD_WORD((base) + 3)               \
@@ -157,8 +165,8 @@ static uint32_t sum_32bit_words(const void *bytes, uint32_t total) {
                   ADD_WORD((base) + 12) ADD_WORD((base) + 13)                  \
                       ADD_WORD((base) + 14) ADD_WORD((base) + 15)
   while (cnt + 128U <= total) {
-    sum += (ADD_16(0) ADD_16(16) ADD_16(32) ADD_16(48) ADD_16(64) ADD_16(80)
-                ADD_16(96) ADD_16(112) rd_p[127]);
+    sum += (rd_p[0] ADD_15(1) ADD_16(16) ADD_16(32) ADD_16(48)
+            ADD_16(64) ADD_16(80) ADD_16(96) ADD_16(112));
     rd_p += 128;
     cnt += 128U;
   }
@@ -167,6 +175,7 @@ static uint32_t sum_32bit_words(const void *bytes, uint32_t total) {
     cnt++;
   }
 #undef ADD_WORD
+#undef ADD_15
 #undef ADD_16
   return sum;
 }

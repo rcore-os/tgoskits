@@ -2,7 +2,7 @@
 
 VM 1 的 Linux 在 VM 2 的 Zephyr 就绪后发起请求。两端在 `ivshmem-pci` 的 Write-Back 消息通道中用描述符发布载荷，两个方向各用自己的共享窗口和单个在途槽位。四档为 256 KiB、512 KiB、1 MiB 和 10 MiB，每档 100 轮。Linux 用户态以零超时尝试发布和读取，失败尝试不进入成功操作窗口。Zephyr 先在 `ivshmem_read_shared()` 回调中复制整块请求，归还请求方向的共享槽，再通过 `ivshmem_write_shared()` 原样回传。 [Linux 发起端](../../../../apps/linux/ivshmem/benchmark/main.c) · [Zephyr 回显端](../../../../apps/zephyr/ivshmem/samples/benchmark/src/main.c)
 
-Linux 发送 workload 对齐 `vmm-posix-share-memory-main` 的正式 `testBandwidth`：启动时以 `time(NULL)` 播种并初始化一次完整随机源缓冲区，每轮完成后随机修改 0 到 99 处。发送回调实际读取源缓冲区前 `len/4` 个字节，按主代理反汇编证据把 `uint8_t` 零扩展为 `uint32_t` 并写满 `len`；接收时序 workload 每个块读取 128 个 32 位字并按 `uint32_t` 模 2^32 求和，与参考的 `w ADD` 语义一致且没有有符号溢出未定义行为。两个 128 字 workload 直接展开为每条 store 消费一个源字节及 128 项加法表达式，不依赖编译器 unroll，因此在参考测试相同的 `-O0 -g` 下仍保留逐字读写形状；volatile 32 位访问继续防止高优化删除或替换。最终反汇编仍需主代理验收。
+Linux 发送 workload 对齐 `vmm-posix-share-memory-main` 的正式 `testBandwidth`：启动时以 `time(NULL)` 播种并初始化一次完整随机源缓冲区，每轮完成后随机修改 0 到 99 处。发送回调实际读取源缓冲区前 `len/4` 个字节，把 `uint8_t` 零扩展为 `uint32_t` 并写满 `len`；接收时序 workload 每个块读取 128 个 32 位字并按 `uint32_t` 模 2^32 求和，与参考的 `w ADD` 语义一致且没有有符号溢出未定义行为。两个 128 字 workload 直接展开为每条 store 消费一个源字节及 128 项加法表达式，不依赖编译器 unroll，因此在参考测试相同的 `-O0 -g` 下仍保留逐字读写形状；volatile 32 位访问继续防止高优化删除或替换。
 
 `sendBandwidth` 是 Linux 单次成功发布操作的平均速率，窗口包括共享写回和描述符提交。`receiveBandwidth` 是 Linux 单次成功读取操作的平均速率，窗口包括读取协议、接收 workload 和归还共享槽，但不含失败轮询、等待 Zephyr 回传或控制帧。正式速率窗口使用 `gettimeofday` 微秒时钟，与参考 `testBandwidth` 的计量口径一致；`CLOCK_MONOTONIC` 只用于 60 秒超时保护。`gettimeofday` 失败、时间不递增或无法从接收窗口扣除校验时间都会以明确的负 errno 失败退出，不重试掩盖计时错误。两项速率按各档 100 次成功操作取算术平均。日志沿用 `MB/s` 字样供 CI 解析，实际以 MiB/s 计算。`testTime` 是每档轮数，`datasize` 是单个方向一轮传输的字节数。
 
@@ -51,4 +51,4 @@ CI 将新带宽记在 `ivshmem-roundtrip/linux-send/` 和 `ivshmem-roundtrip/lin
 
 与参考共享内存手册相比，本测例仍通过 AXVISOR IVSHMEM BAR2、Message V1 描述符和 Linux `ivshmem.ko` 传输，而不是 `test_img/testShmem` 的 `shyper` POSIX 共享内存映射。零超时只描述 Linux 用户态对共享载荷接口的尝试方式，不能宣称为彻底 No-IRQ：Linux `read_shared`/`write_shared` 内部仍经由 `record.rs` 的 `ring_peer`，Zephyr 后端仍可能通过 MSI-X 等待并回铃对端。这是 AxVisor IVSHMEM 后端与参考 POSIX 共享内存的实质差异，本测例不扩大修改底层驱动。移植后的用户态 libc 随机数、`gettimeofday` 与输出实现也来自本测例构建镜像，不等同于参考镜像；因此只对齐 workload、128 词块和优化级别，不追求二进制逐指令相同。两端 BAR2 为 Write-Back；Zephyr 多一次本地整块暂存后再回显，Linux 侧增加了参考程序没有的全量回传校验。
 
-参考包中 Zephyr 的默认 rd/wr 流程依赖人工交互，而不是本测例的自动 echo；指南截图对应的预置 Zephyr 版本也无法仅凭当前源码确认其 MSI-X 等待和回铃实现。因此上述后端差异必须由主代理在对应源码、最终镜像和真实板卡运行中继续验收。
+参考包中 Zephyr 的默认 rd/wr 流程依赖人工交互，而不是本测例的自动 echo；指南截图对应的预置 Zephyr 版本也无法仅凭当前源码确认其 MSI-X 等待和回铃实现。因此上述后端差异仍需结合对应源码、最终镜像和真实板卡运行结果确认。
