@@ -74,14 +74,13 @@ cargo xtask axvisor test qemu --arch aarch64 \
 
 `.github/ci/checks/axvisor.toml` 的合并 qcs 作业
 `test-axvisor-aarch64-qemu-http-ivshmem` 使用一条 `cargo xtask` 调用依次选择
-HTTP control-plane、`ivshmem-mesh` 和 `ivshmem-mix`，不设置
+HTTP control-plane、`ivshmem-smoke`、`ivshmem-mesh` 和 `ivshmem-mix`，不设置
 `pull_request_command` 或专用准备环境。修复后的权限回归仍使用 tgosimages v0.0.17
-中同名 `qemu-aarch64` 条目，不新增 image 名称。该资产由 tgosimages 的
-`scripts/apps/ivshmem-qemu-mix.sh` 从本 PR 的 TGOSKits 源提交
-`54e0ac0bbfe0e4543b8228e334e15c53bd37ebf1` 构建；`metadata.toml` 记录源提交、
-clean/dirty worktree 状态、`ivshmem_mix_starry_permissions=true` 和 Zephyr 入口，
-归档的 SHA-256 由 registry 条目校验。v0.0.17 的其他资产不变，测试侧仍只通过 registry
-拉取这一既有条目。
+中同名 `qemu-aarch64` 条目，不新增 image 名称。该资产的精确 TGOSKits 源码提交、
+clean/dirty worktree 状态、`ivshmem_mix_starry_permissions=true` 和 Zephyr 入口记录在
+归档内 `ivshmem-mix/metadata.toml`；发布级构建来源记录在对应 Release 的 `sources.txt`。
+测试仓库不硬编码源码提交，以便后续修复重建同一 image 条目；归档的 SHA-256 由 registry
+条目校验。v0.0.17 的其他资产不变，测试侧仍只通过 registry 拉取这一既有条目。
 
 更新 bundle 时在 tgosimages 中生成下列六个 payload，放入归档根的
 `ivshmem-mix/{linux,starry,zephyr}/`，连同 `metadata.toml` 替换 v0.0.17 的
@@ -107,7 +106,7 @@ ArceOS 复用保留的 `../ivshmem-mesh/guest-build.toml`，仍构建独立的
 实现中。
 
 StarryOS 内核和 initramfs 来自 `qemu-aarch64` 的 `ivshmem-mix/` 子树。生产方使用
-上述固定源码提交启用
+归档 provenance 记录的源码提交启用
 `starry-kernel/ivshmem` 和 `ax-driver/serial`，再用同一份
 `client/pairwise.c` 与 `starry_ivshmem.c` 生成静态 `/init`。修改这些源码后必须在
 tgosimages 重新生成 bundle；TGOSKits 当前运行仍使用已发布资产。
