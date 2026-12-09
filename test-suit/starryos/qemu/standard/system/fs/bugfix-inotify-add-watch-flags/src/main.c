@@ -1,0 +1,288 @@
+#define _GNU_SOURCE
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/inotify.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+/* Older libc headers may omit the names even when the kernel supports them. */
+#ifndef SYS_inotify_init1
+#define SYS_inotify_init1 __NR_inotify_init1
+#endif
+#ifndef SYS_inotify_add_watch
+#define SYS_inotify_add_watch __NR_inotify_add_watch
+#endif
+#ifndef SYS_inotify_rm_watch
+#define SYS_inotify_rm_watch __NR_inotify_rm_watch
+#endif
+#ifndef IN_MASK_CREATE
+#define IN_MASK_CREATE 0x10000000U
+#endif
+
+static char temporary[] = "/tmp/bugfix-inotify-add-watch-flags-XXXXXX";
+static char file_path[256];
+static char dir_path[256];
+static char link_path[256];
+static int monitor_fd = -1;
+static int ordinary_fd = -1;
+static int temporary_created;
+
+static void fail(const char *operation)
+{
+    fprintf(stderr, "FAIL: %s: errno=%d (%s)\n", operation, errno,
+            strerror(errno));
+    exit(EXIT_FAILURE);
+}
+
+static void require(int condition, const char *operation)
+{
+    if (!condition) {
+        errno = EPROTO;
+        fail(operation);
+    }
+}
+
+static void cleanup(void)
+{
+    int failed = 0;
+
+    if (monitor_fd >= 0 && close(monitor_fd) < 0) {
+        failed = 1;
+    }
+    if (ordinary_fd >= 0 && close(ordinary_fd) < 0) {
+        failed = 1;
+    }
+    const char *paths[] = {link_path, file_path};
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i) {
+        if (paths[i][0] && unlink(paths[i]) < 0 && errno != ENOENT) {
+            perror("cleanup unlink");
+            failed = 1;
+        }
+    }
+    if (dir_path[0] && rmdir(dir_path) < 0 && errno != ENOENT) {
+        perror("cleanup directory");
+        failed = 1;
+    }
+    if (temporary_created && rmdir(temporary) < 0) {
+        perror("cleanup temporary directory");
+        failed = 1;
+    }
+    if (failed) {
+        _Exit(EXIT_FAILURE);
+    }
+}
+
+static void make_path(char *buffer, size_t size, const char *name)
+{
+    int length = snprintf(buffer, size, "%s/%s", temporary, name);
+    require(length >= 0 && (size_t)length < size, "temporary path fits");
+}
+
+static void new_monitor(void)
+{
+    if (monitor_fd >= 0) {
+        int old_fd = monitor_fd;
+        monitor_fd = -1;
+        if (close(old_fd) < 0) {
+            fail("close previous inotify instance");
+        }
+    }
+    monitor_fd = (int)syscall(SYS_inotify_init1, IN_NONBLOCK | IN_CLOEXEC);
+    if (monitor_fd < 0) {
+        fail("inotify_init1");
+    }
+}
+
+static int add_watch(const char *path, uint32_t mask)
+{
+    int wd = (int)syscall(SYS_inotify_add_watch, monitor_fd, path, mask);
+    if (wd < 0) {
+        fail("inotify_add_watch");
+    }
+    return wd;
+}
+
+static void expect_error(int fd, const char *path, uint32_t mask,
+                         int expected, const char *operation)
+{
+    errno = 0;
+    long result = syscall(SYS_inotify_add_watch, fd, path, mask);
+    int actual = errno;
+    if (result != -1 || actual != expected) {
+        fprintf(stderr, "FAIL: %s: result=%ld errno=%d, expected -1/%d\n",
+                operation, result, actual, expected);
+        exit(EXIT_FAILURE);
+    }
+}
+
+static void remove_watch(int wd)
+{
+    if (syscall(SYS_inotify_rm_watch, monitor_fd, wd) < 0) {
+        fail("inotify_rm_watch");
+    }
+}
+
+/* These filesystem operations enqueue inotify events synchronously. Drain to
+ * EAGAIN, checking the whole queue so unexpected events cannot pass unnoticed. */
+static void expect_events(int wd, uint32_t expected, const char *operation)
+{
+    char buffer[4096];
+    uint32_t observed = 0;
+
+    for (;;) {
+        ssize_t count = read(monitor_fd, buffer, sizeof(buffer));
+        if (count < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN) {
+                break;
+            }
+            fail("read inotify events");
+        }
+        require(count > 0, "inotify read must not return EOF");
+        size_t offset = 0;
+        while (offset < (size_t)count) {
+            struct inotify_event event;
+            require((size_t)count - offset >= sizeof(event), "complete event header");
+            memcpy(&event, buffer + offset, sizeof(event));
+            require(event.len <= (size_t)count - offset - sizeof(event),
+                    "complete event name");
+            require(event.wd == wd, "event watch descriptor");
+            require(event.len == 0, "self event has no child name");
+            require((event.mask & ~expected) == 0, operation);
+            observed |= event.mask;
+            offset += sizeof(event) + event.len;
+        }
+    }
+    if (observed != expected) {
+        fprintf(stderr, "FAIL: %s: events=%#x expected=%#x\n",
+                operation, (unsigned)observed, (unsigned)expected);
+        exit(EXIT_FAILURE);
+    }
+}
+
+static void write_and_close(void)
+{
+    int fd = open(file_path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) {
+        fail("open file for write");
+    }
+    ssize_t count;
+    do {
+        count = write(fd, "x", 1);
+    } while (count < 0 && errno == EINTR);
+    int saved_errno = errno;
+    int result = close(fd);
+    if (count != 1) {
+        errno = count < 0 ? saved_errno : EIO;
+        fail("write file");
+    }
+    if (result < 0) {
+        fail("close written file");
+    }
+}
+
+static void test_error_order(void)
+{
+    const uint32_t conflicting = IN_MODIFY | IN_MASK_ADD | IN_MASK_CREATE;
+
+    new_monitor();
+    expect_error(-1, dir_path, 0, EINVAL, "empty mask before bad fd");
+    expect_error(-1, dir_path, conflicting, EBADF, "bad fd before conflicting flags");
+    expect_error(ordinary_fd, "/no/such/path", IN_MODIFY, EINVAL,
+                 "non-inotify fd before path lookup");
+    expect_error(monitor_fd, "/no/such/path", conflicting, EINVAL,
+                 "conflicting flags before path lookup");
+    expect_error(monitor_fd, dir_path, 0x00400000U, EINVAL,
+                 "unknown-only mask");
+}
+
+static void test_path_flags(void)
+{
+    new_monitor();
+    expect_error(monitor_fd, file_path, IN_ONLYDIR | IN_MODIFY, ENOTDIR,
+                 "IN_ONLYDIR rejects regular file");
+    int wd = add_watch(dir_path, IN_ONLYDIR | IN_MODIFY);
+    remove_watch(wd);
+    expect_events(wd, IN_IGNORED, "remove directory watch");
+
+    wd = add_watch(link_path, IN_ONLYDIR | IN_MODIFY);
+    remove_watch(wd);
+    expect_events(wd, IN_IGNORED, "remove followed symlink watch");
+    expect_error(monitor_fd, link_path, IN_ONLYDIR | IN_DONT_FOLLOW | IN_MODIFY,
+                 ENOTDIR, "IN_ONLYDIR rejects unfollowed symlink");
+
+    wd = add_watch(link_path, IN_DONT_FOLLOW | IN_DELETE_SELF);
+    if (unlink(link_path) < 0) {
+        fail("unlink watched symlink");
+    }
+    expect_events(wd, IN_DELETE_SELF | IN_IGNORED, "watch symlink itself");
+    struct stat target;
+    if (stat(dir_path, &target) < 0) {
+        fail("stat surviving symlink target");
+    }
+    require(S_ISDIR(target.st_mode), "symlink target remains a directory");
+}
+
+static void test_mask_updates(void)
+{
+    new_monitor();
+    int wd = add_watch(file_path, IN_MASK_CREATE | IN_MODIFY);
+    expect_error(monitor_fd, file_path, IN_MASK_CREATE | IN_CLOSE_WRITE,
+                 EEXIST, "IN_MASK_CREATE rejects existing watch");
+    require(add_watch(file_path, IN_MASK_ADD | IN_CLOSE_WRITE) == wd,
+            "IN_MASK_ADD preserves wd");
+    write_and_close();
+    expect_events(wd, IN_MODIFY | IN_CLOSE_WRITE, "IN_MASK_ADD preserves old bits");
+
+    require(add_watch(file_path, IN_CLOSE_WRITE) == wd, "replacement preserves wd");
+    write_and_close();
+    expect_events(wd, IN_CLOSE_WRITE, "replacement removes IN_MODIFY");
+    remove_watch(wd);
+    expect_events(wd, IN_IGNORED, "remove updated watch");
+}
+
+static void test_oneshot(void)
+{
+    new_monitor();
+    int wd = add_watch(file_path, IN_MODIFY | IN_ONESHOT);
+    write_and_close();
+    expect_events(wd, IN_MODIFY | IN_IGNORED, "oneshot delivers modify and ignored");
+    write_and_close();
+    expect_events(wd, 0, "oneshot produces no events after removal");
+}
+
+int main(void)
+{
+    if (atexit(cleanup) != 0) {
+        fail("register cleanup");
+    }
+    if (mkdtemp(temporary) == NULL) {
+        fail("mkdtemp");
+    }
+    temporary_created = 1;
+    make_path(file_path, sizeof(file_path), "file");
+    make_path(dir_path, sizeof(dir_path), "directory");
+    make_path(link_path, sizeof(link_path), "symlink");
+    ordinary_fd = open(file_path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
+    if (ordinary_fd < 0) {
+        fail("create regular file");
+    }
+    if (mkdir(dir_path, 0700) < 0 || symlink(dir_path, link_path) < 0) {
+        fail("create directory and symlink");
+    }
+
+    test_error_order();
+    test_path_flags();
+    test_mask_updates();
+    test_oneshot();
+    puts("PASS: inotify_add_watch flags, error ordering and event semantics");
+    return EXIT_SUCCESS;
+}

@@ -16,7 +16,7 @@ use axpoll_set::PollSet;
 use linux_raw_sys::{
     general::{
         IN_ALL_EVENTS, IN_CLOSE_WRITE, IN_CREATE, IN_DELETE, IN_DELETE_SELF, IN_IGNORED, IN_ISDIR,
-        IN_MODIFY,
+        IN_MASK_ADD, IN_MASK_CREATE, IN_MODIFY, IN_ONESHOT,
     },
     ioctl::FIONREAD,
 };
@@ -72,23 +72,37 @@ impl Inotify {
     }
 
     pub fn add_watch(&self, path: String, mask: u32) -> StarryResult<i32> {
-        if mask == 0 {
+        if mask == 0 || (mask & IN_MASK_ADD != 0 && mask & IN_MASK_CREATE != 0) {
             return Err(StarryError::InvalidInput);
         }
 
+        let stored_mask = mask & (IN_ALL_EVENTS | IN_ONESHOT);
         let mut state = self.state.lock();
         if let Some((wd, watch)) = state
             .watches
             .iter_mut()
             .find(|(_, watch)| watch.path == path)
         {
-            watch.mask = mask;
+            if mask & IN_MASK_CREATE != 0 {
+                return Err(StarryError::AlreadyExists);
+            }
+            if mask & IN_MASK_ADD != 0 {
+                watch.mask |= stored_mask;
+            } else {
+                watch.mask = stored_mask;
+            }
             return Ok(*wd);
         }
 
         let wd = state.next_wd;
         state.next_wd = state.next_wd.checked_add(1).ok_or(StarryError::NoMemory)?;
-        state.watches.insert(wd, Watch { path, mask });
+        state.watches.insert(
+            wd,
+            Watch {
+                path,
+                mask: stored_mask,
+            },
+        );
         Ok(wd)
     }
 
@@ -110,29 +124,40 @@ impl Inotify {
         let events = state
             .watches
             .iter()
-            .filter_map(|(wd, watch)| match parent {
-                _ if exact_mask != 0
-                    && watch.path == path
-                    && watch.mask & (exact_mask & IN_ALL_EVENTS) != 0 =>
-                {
-                    Some((*wd, exact_mask, None))
+            .filter_map(|(wd, watch)| {
+                let oneshot = watch.mask & IN_ONESHOT != 0;
+                match parent {
+                    _ if exact_mask != 0
+                        && watch.path == path
+                        && watch.mask & (exact_mask & IN_ALL_EVENTS) != 0 =>
+                    {
+                        Some((*wd, exact_mask, None, oneshot))
+                    }
+                    Some((parent, name))
+                        if parent_mask != 0
+                            && watch.path == parent
+                            && watch.mask & (parent_mask & IN_ALL_EVENTS) != 0 =>
+                    {
+                        Some((*wd, parent_mask, Some(String::from(name)), oneshot))
+                    }
+                    _ => None,
                 }
-                Some((parent, name))
-                    if parent_mask != 0
-                        && watch.path == parent
-                        && watch.mask & (parent_mask & IN_ALL_EVENTS) != 0 =>
-                {
-                    Some((*wd, parent_mask, Some(String::from(name))))
-                }
-                _ => None,
             })
             .collect::<Vec<_>>();
 
         if events.is_empty() {
             return;
         }
-        for (wd, mask, name) in events {
+        let mut removed = Vec::new();
+        for (wd, mask, name, oneshot) in events {
             Self::push_event(&mut state.queue, wd, mask, name.as_deref());
+            if oneshot {
+                Self::push_event(&mut state.queue, wd, IN_IGNORED, None);
+                removed.push(wd);
+            }
+        }
+        for wd in removed {
+            state.watches.remove(&wd);
         }
         drop(state);
         // Inotify events are queued before waking readers.
@@ -143,19 +168,27 @@ impl Inotify {
         let dir_mask = if is_dir { IN_ISDIR } else { 0 };
         let mut state = self.state.lock();
         let parent = parent_and_name(path);
-        let events = state
-            .watches
-            .iter()
-            .filter_map(|(wd, watch)| match parent {
-                _ if watch.path == path && watch.mask & IN_DELETE_SELF != 0 => {
-                    Some((*wd, IN_DELETE_SELF | dir_mask, None))
+        let mut events = Vec::new();
+        let mut removed = Vec::new();
+
+        for (wd, watch) in &state.watches {
+            if watch.path == path {
+                if watch.mask & IN_DELETE_SELF != 0 {
+                    events.push((*wd, IN_DELETE_SELF, None));
                 }
-                Some((parent, name)) if watch.path == parent && watch.mask & IN_DELETE != 0 => {
-                    Some((*wd, IN_DELETE | dir_mask, Some(String::from(name))))
+                events.push((*wd, IN_IGNORED, None));
+                removed.push(*wd);
+            } else if let Some((parent, name)) = parent
+                && watch.path == parent
+                && watch.mask & IN_DELETE != 0
+            {
+                events.push((*wd, IN_DELETE | dir_mask, Some(String::from(name))));
+                if watch.mask & IN_ONESHOT != 0 {
+                    events.push((*wd, IN_IGNORED, None));
+                    removed.push(*wd);
                 }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
+            }
+        }
 
         if events.is_empty() {
             return;
@@ -163,7 +196,9 @@ impl Inotify {
         for (wd, mask, name) in events {
             Self::push_event(&mut state.queue, wd, mask, name.as_deref());
         }
-        state.watches.retain(|_, watch| watch.path != path);
+        for wd in removed {
+            state.watches.remove(&wd);
+        }
         drop(state);
         // Delete events are queued before waking readers.
         unsafe { self.poll_rx.wake(IoEvents::IN) };
