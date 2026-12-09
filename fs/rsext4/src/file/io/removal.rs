@@ -397,3 +397,145 @@ pub(super) fn commit_extent_mapping_removal<B: BlockIo>(
     *inode = updated;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec::Vec;
+
+    use super::*;
+    use crate::{
+        Clock, DeviceCapabilities, DeviceGeometry, Ext4Timestamp, MkfsOptions, SectorId,
+        mkfs_with_options,
+    };
+
+    const BLOCK: usize = 1024;
+    const BLOCKS: usize = 30000;
+
+    struct MemoryDevice {
+        bytes: Vec<u8>,
+    }
+
+    impl BlockIo for MemoryDevice {
+        fn write(&mut self, buffer: &[u8], sector: SectorId, _count: u32) -> Ext4Result<()> {
+            let start = sector.as_usize()? * BLOCK;
+            self.bytes
+                .get_mut(start..start + buffer.len())
+                .ok_or_else(Ext4Error::io)?
+                .copy_from_slice(buffer);
+            Ok(())
+        }
+
+        fn read(&mut self, buffer: &mut [u8], sector: SectorId, _count: u32) -> Ext4Result<()> {
+            let start = sector.as_usize()? * BLOCK;
+            buffer.copy_from_slice(
+                self.bytes
+                    .get(start..start + buffer.len())
+                    .ok_or_else(Ext4Error::io)?,
+            );
+            Ok(())
+        }
+
+        fn geometry(&self) -> DeviceGeometry {
+            DeviceGeometry::new(BLOCK as u32, (self.bytes.len() / BLOCK) as u64)
+        }
+
+        fn capabilities(&self) -> DeviceCapabilities {
+            DeviceCapabilities {
+                flush: true,
+                ..DeviceCapabilities::default()
+            }
+        }
+
+        fn flush(&mut self) -> Ext4Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Clock for MemoryDevice {
+        fn now(&self) -> Ext4Result<Ext4Timestamp> {
+            Ok(Ext4Timestamp::new(1_700_000_000, 0))
+        }
+    }
+
+    /// A tree whose two leaves lie in two block groups: the count stops at
+    /// the limit, and below it counts each group the walk meets.
+    #[test]
+    fn external_node_groups_are_counted_up_to_the_limit() {
+        let mut journal = Jbd2Dev::initial_jbd2dev(
+            0,
+            MemoryDevice {
+                bytes: alloc::vec![0; BLOCKS * BLOCK],
+            },
+            true,
+        );
+        journal.set_filesystem_block_size(BLOCK).unwrap();
+        mkfs_with_options(
+            &mut journal,
+            MkfsOptions {
+                block_size: BLOCK as u32,
+                ..MkfsOptions::default()
+            },
+        )
+        .unwrap();
+        let mut fs = Ext4FileSystem::mount(&mut journal).unwrap();
+        // Without flexible groups the metadata of group 2 starts at the
+        // boundary, so the test leaves it unguarded.
+        fs.set_block_validity(&mut journal, false).unwrap();
+        crate::file::mkfile(&mut journal, &mut fs, "/file", None, None).unwrap();
+        let (number, mut inode) = crate::dir::get_inode_with_num(&mut fs, &mut journal, "/file")
+            .unwrap()
+            .unwrap();
+        // Two blocks, one on each side of a group boundary.
+        let boundary = u64::from(fs.superblock.s_first_data_block)
+            + 2 * u64::from(fs.superblock.s_blocks_per_group);
+        let leaves = [boundary - 1, boundary].map(AbsoluteBN::new);
+        let groups = leaves.map(|leaf| fs.block_allocator.global_to_group(leaf).unwrap().0);
+        assert_ne!(groups[0], groups[1]);
+        let mut tree = ExtentTree::with_filesystem(&mut inode, &fs, number);
+        for (index, leaf) in leaves.into_iter().enumerate() {
+            let logical = 10 * index as u32;
+            tree.write_node_to_block(
+                &mut journal,
+                leaf,
+                &ExtentNode::Leaf {
+                    header: Ext4ExtentHeader {
+                        eh_magic: Ext4ExtentHeader::EXT4_EXT_MAGIC,
+                        eh_entries: 1,
+                        eh_max: 4,
+                        eh_depth: 0,
+                        eh_generation: 0,
+                    },
+                    entries: alloc::vec![Ext4Extent::new(logical, 2 + 2 * index as u64, 1)],
+                },
+            )
+            .unwrap();
+        }
+        tree.store_root_to_inode(&ExtentNode::Index {
+            header: Ext4ExtentHeader {
+                eh_magic: Ext4ExtentHeader::EXT4_EXT_MAGIC,
+                eh_entries: 2,
+                eh_max: 4,
+                eh_depth: 1,
+                eh_generation: 0,
+            },
+            entries: leaves
+                .into_iter()
+                .enumerate()
+                .map(|(index, leaf)| Ext4ExtentIdx {
+                    ei_block: 10 * index as u32,
+                    ei_leaf_lo: leaf.raw() as u32,
+                    ei_leaf_hi: (leaf.raw() >> 32) as u16,
+                    ei_unused: 0,
+                })
+                .collect(),
+        })
+        .unwrap();
+        for (limit, counted) in [(0, 0), (1, 1), (2, 2), (3, 2)] {
+            assert_eq!(
+                external_node_groups_up_to(&fs, &mut journal, &tree, limit),
+                Ok(counted),
+                "limit {limit}"
+            );
+        }
+    }
+}

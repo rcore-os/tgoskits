@@ -465,7 +465,7 @@ impl<'a> ExtentTree<'a> {
         Ok(())
     }
 
-    pub(super) fn write_node_to_block<B: BlockIo>(
+    pub(crate) fn write_node_to_block<B: BlockIo>(
         &self,
         dev: &mut Jbd2Dev<B>,
         block_id: AbsoluteBN,
