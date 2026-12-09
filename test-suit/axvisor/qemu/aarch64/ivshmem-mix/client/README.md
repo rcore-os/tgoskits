@@ -59,12 +59,15 @@
 
 收发按连接轮转，`ivshmem_send` 和 `ivshmem_recv` 使用非阻塞调用。`EAGAIN` 和 `EINTR` 在 60 秒期限内重试；完整一轮没有进展时，客户端休眠 1 ms 再继续。
 
-成功时客户端依次输出以下两行，然后保持连接并休眠：
+普通构建成功时客户端依次输出以下两行，然后保持连接并休眠：
 
 ```text
 IVSHMEM_PAIRWISE_PASS peer=N peers=4 rx=3 ack=3
 IVSHMEM_PAIRWISE_READY peer=N
 ```
+
+启用 StarryOS 权限回归的 VM 3 会在这两行之前额外输出
+`IVSHMEM_STARRY_PERMISSIONS_PASS peer=2`；mixed QEMU 用例强制要求这三行都出现。
 
 失败时客户端关闭已打开的连接，输出 `IVSHMEM_PAIRWISE_FAIL peer=N error=E stage=STAGE`，并返回非零状态。
 
@@ -81,5 +84,7 @@ mixed bundle 的生产方使用本目录源码构建 Zephyr、StarryOS 和 Linux
 StarryOS 权限回归需要在同一次构建中为 `pairwise.c` 和
 `apps/starry/ivshmem/src/starry_ivshmem.c` 同时定义
 `IVSHMEM_MIX_STARRY_PERMISSIONS=1`。只定义在 `pairwise.c` 上会缺少仅供测试的
-fd 借用入口。发布 managed bundle 前按 mixed README 的步骤构建；TGOSKits
-当前使用的已发布 bundle 不要求该标记。
+fd 借用入口。mixed QEMU 用例现在强制要求 VM 3 输出
+`IVSHMEM_STARRY_PERMISSIONS_PASS peer=2`，因此发布 managed bundle 前必须按
+mixed README 的步骤构建带该标记的 Starry 客户机；不带标记的旧 bundle 会失败，
+不会被静默跳过。

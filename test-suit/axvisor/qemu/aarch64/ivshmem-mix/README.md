@@ -34,16 +34,20 @@ ArceOS 在交换数据前丢弃一个尚未握手的会话，再在同一设备�
 ### 1.2 成功判定
 
 测试不依赖启动日志级别。主机逐个接入客户机 console，并要求各端输出包含完整 peer
-编号和交换计数的 PASS 行。
+编号和交换计数的 PASS 行。VM 3 还必须先输出 StarryOS 权限检查标记，且该标记必须与
+完整 pairwise PASS 紧邻：
 
 ```text
+IVSHMEM_STARRY_PERMISSIONS_PASS peer=2
 IVSHMEM_PAIRWISE_PASS peer=N peers=4 rx=3 ack=3
 IVSHMEM_PAIRWISE_READY peer=N
 ```
 
-README 中的 `N` 在实际检查里分别展开为 0、1、2 和 3。PASS 之后的一次性 READY 行只
-用于让主机安全退出 VM 1 至 VM 3 的 console，不参与协议判定，也不会在空闲循环中重复
-输出。任一客户机输出 `IVSHMEM_PAIRWISE_FAIL` 时，QEMU 全局失败规则立即终止用例。
+README 中的 `N` 在实际检查里分别展开为 0、1、2 和 3，权限标记只适用于 VM 3。
+VM 1 至 VM 3 的 PASS 之后会输出一次 READY；VM 3 的 READY 仍由独立的被动检查步骤确认，
+随后才发送 detach 命令。READY 不会在空闲循环中重复输出。任一客户机输出
+`IVSHMEM_PAIRWISE_FAIL` 时，QEMU 全局失败规则立即终止用例；VM 3 缺少权限标记或该标记
+没有紧邻完整 pairwise PASS 时，console 成功条件不会完成，用例会超时失败。
 
 ## 2. 资产准备
 
@@ -71,11 +75,18 @@ cargo xtask axvisor test qemu --arch aarch64 \
 `.github/ci/checks/axvisor.toml` 的合并 qcs 作业
 `test-axvisor-aarch64-qemu-http-ivshmem` 使用一条 `cargo xtask` 调用依次选择
 HTTP control-plane、`ivshmem-mesh` 和 `ivshmem-mix`，不设置
-`pull_request_command` 或专用准备环境。tgosimages v0.0.17 的 `qemu-aarch64` 发布已
-包含 `ivshmem-mix/` 子树。更新时在 tgosimages 中生成下列六个 payload，放入归档根的
-`ivshmem-mix/{linux,starry,zephyr}/`，并升级已有 `qemu-aarch64` 发布条目。发布前可在
-ignored 的 `tmp/axbuild/.image.toml` 中把
-`registry` 指向本地预发布 registry，再运行上面的单项 QEMU 命令验证。
+`pull_request_command` 或专用准备环境。修复后的权限回归仍使用 tgosimages v0.0.17
+中同名 `qemu-aarch64` 条目，不新增 image 名称。该资产由 tgosimages 的
+`scripts/apps/ivshmem-qemu-mix.sh` 从本 PR 的 TGOSKits 源提交
+`54e0ac0bbfe0e4543b8228e334e15c53bd37ebf1` 构建；`metadata.toml` 记录源提交、
+clean/dirty worktree 状态、`ivshmem_mix_starry_permissions=true` 和 Zephyr 入口，
+归档的 SHA-256 由 registry 条目校验。v0.0.17 的其他资产不变，测试侧仍只通过 registry
+拉取这一既有条目。
+
+更新 bundle 时在 tgosimages 中生成下列六个 payload，放入归档根的
+`ivshmem-mix/{linux,starry,zephyr}/`，连同 `metadata.toml` 替换 v0.0.17 的
+`qemu-aarch64.tar.xz`。发布前可在 ignored 的 `tmp/axbuild/.image.toml` 中把 `registry`
+指向本地预发布 registry，再运行上面的单项 QEMU 命令验证。
 
 `qemu-aarch64` 归档根目录必须包含以下六个文件，路径已写入 checked-in VM 配置：
 
@@ -96,19 +107,19 @@ ArceOS 复用保留的 `../ivshmem-mesh/guest-build.toml`，仍构建独立的
 实现中。
 
 StarryOS 内核和 initramfs 来自 `qemu-aarch64` 的 `ivshmem-mix/` 子树。生产方使用
-本目录的源码启用
+上述固定源码提交启用
 `starry-kernel/ivshmem` 和 `ax-driver/serial`，再用同一份
 `client/pairwise.c` 与 `starry_ivshmem.c` 生成静态 `/init`。修改这些源码后必须在
 tgosimages 重新生成 bundle；TGOSKits 当前运行仍使用已发布资产。
 
-现有 `ivshmem-mix` CI 检查四个 peer 的 DATA 和 ACK。启用 StarryOS 权限回归时，
-在 tgosimages 中以 `-DIVSHMEM_MIX_STARRY_PERMISSIONS=1` 同时编译 Starry 客户机的
+现有 `ivshmem-mix` CI 始终检查四个 peer 的 DATA 和 ACK，并强制检查 StarryOS 权限
+回归。tgosimages 必须以 `-DIVSHMEM_MIX_STARRY_PERMISSIONS=1` 同时编译 Starry 客户机的
 `client/pairwise.c` 和 `apps/starry/ivshmem/src/starry_ivshmem.c`。该用例从已打开的
 peer lane 借用 fd，通过真实的 `SYS_mmap` 和 `SYS_mprotect` 验证权限，不重新打开
 peer 或关闭 lane；成功时在普通 pairwise PASS 前输出
-`IVSHMEM_STARRY_PERMISSIONS_PASS peer=2`。发布并固定一个对应验证目标 TGOSKits
-源码 SHA 的 `qemu-aarch64` bundle 后，CI 可以在 VM 3 同时要求该标记与相邻的
-`peer=2 peers=4 rx=3 ack=3` PASS 行。
+`IVSHMEM_STARRY_PERMISSIONS_PASS peer=2`。VM 3 的单条多行成功正则会同时匹配该标记
+和紧邻的 `peer=2 peers=4 rx=3 ack=3` PASS 行，因此旧 bundle、漏定义宏或只编译一侧
+都不会被当作成功跳过。
 
 ### 2.3 Zephyr 构建与设备树
 
@@ -157,7 +168,9 @@ cargo xtask axvisor test qemu --arch aarch64 \
 本地验证尚未发布的 `qemu-aarch64` 条目升级时，按
 [镜像管理](../../../../../docs/docs/build/image.md) 的 registry 配置方式覆盖
 `tmp/axbuild/.image.toml`。VM 配置固定引用工作区 `target` 路径，因此
-`CARGO_TARGET_DIR` 必须与 workspace 的 `target` 保持一致。
+`CARGO_TARGET_DIR` 必须与 workspace 的 `target` 保持一致。指向新归档的本地 registry
+仍必须包含带强制权限标记的 Starry `metadata.toml` 和不含标记时会让 VM 3 失败的同一
+`qemu-aarch64` 条目。
 
 ## 4. 产物与检查
 
@@ -186,11 +199,13 @@ READY，再发送 `Ctrl-X h` 返回 AxVisor prompt；VM 4 作为最后一台检�
 | ---: | --- | --- |
 | 1 | `IVSHMEM_PAIRWISE_PASS peer=0 peers=4 rx=3 ack=3` | READY 后 detach |
 | 2 | `IVSHMEM_PAIRWISE_PASS peer=1 peers=4 rx=3 ack=3` | READY 后 detach |
-| 3 | `IVSHMEM_PAIRWISE_PASS peer=2 peers=4 rx=3 ack=3` | READY 后 detach |
+| 3 | `IVSHMEM_STARRY_PERMISSIONS_PASS peer=2` 紧邻 `IVSHMEM_PAIRWISE_PASS peer=2 peers=4 rx=3 ack=3` | READY 后 detach |
 | 4 | `IVSHMEM_PAIRWISE_PASS peer=3 peers=4 rx=3 ack=3` | 用例结束 |
 
-上述模式与保留的 `ivshmem-mesh` console 检查方式一致，不依赖宿主日志级别，也不使用
-passive shell step。全局失败规则仍包含 `IVSHMEM_PAIRWISE_FAIL`。
+上述模式与保留的 `ivshmem-mesh` console 检查方式一致，不依赖宿主日志级别。VM 3
+使用单条多行正则消费相邻的权限标记和 pairwise PASS，其他 peer 仍只要求原有精确
+PASS；VM 1 至 VM 3 随后使用 passive READY 步骤和主动 detach 步骤。全局失败规则仍包含
+`IVSHMEM_PAIRWISE_FAIL`。
 
 ## 5. 维护约束
 
