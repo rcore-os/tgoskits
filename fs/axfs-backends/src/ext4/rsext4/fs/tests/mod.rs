@@ -184,6 +184,7 @@ fn mount_test_storage(
     (
         Ext4Filesystem {
             id: FilesystemId::allocate(ax_fs_ng::filesystem_domain()),
+            ordered_names: Some(Arc::new(axfs_ng_vfs::NamespaceMutex::new(()))),
             cache: ax_fs_ng::block_filesystem::page_cache_host(),
             self_ref: Weak::new(),
             inode_metadata: ext4.inode_metadata_reader(),

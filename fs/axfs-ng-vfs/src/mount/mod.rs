@@ -1112,7 +1112,7 @@ impl Location {
         }
 
         let parent = self.entry.clone();
-        let reference = Reference::new(Some(parent.clone()), name.to_owned());
+        let reference = Reference::transient_mount_slot(parent.clone(), name.to_owned());
         let entry = DirEntry::new_dir(
             |this| {
                 DirNode::new(Arc::new(SyntheticMountDir::new(

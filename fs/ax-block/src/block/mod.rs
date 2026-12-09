@@ -73,6 +73,11 @@ pub fn zero_range_bounds(
 }
 
 pub trait BlockDevice: Send {
+    /// True only when all I/O and completion paths are independent of VFS
+    /// pathname operations. Unknown or file-backed endpoints must return false.
+    fn namespace_independent_io(&self) -> bool {
+        false
+    }
     fn name(&self) -> &str;
     fn num_blocks(&self) -> u64;
     fn block_size(&self) -> usize;
@@ -150,6 +155,10 @@ pub trait BlockDevice: Send {
 }
 
 impl<T: BlockDevice + ?Sized> BlockDevice for Box<T> {
+    fn namespace_independent_io(&self) -> bool {
+        (**self).namespace_independent_io()
+    }
+
     #[cfg(feature = "write-zeroes")]
     fn write_zeroes(&mut self, ranges: &[BlockRegion]) -> BlockResult {
         (**self).write_zeroes(ranges)

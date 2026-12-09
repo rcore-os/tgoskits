@@ -24,6 +24,7 @@ pub struct VolumeLease {
     region: BlockRegion,
     /// A derived endpoint cannot acquire write permission from a read-only view.
     access: VolumeAccess,
+    native_endpoint: bool,
 }
 
 /// Exclusive unpublished device transaction, convertible to volume occupancy.
@@ -146,6 +147,7 @@ impl DeviceRef {
             owner,
             region: descriptor.region,
             access,
+            native_endpoint: true,
         })
     }
 
@@ -169,6 +171,7 @@ impl DeviceRef {
                 owner,
                 region,
                 access: VolumeAccess::ReadWrite,
+                native_endpoint: true,
             },
         })
     }
@@ -221,6 +224,12 @@ impl VolumeLease {
 }
 
 impl BlockDevice for VolumeLease {
+    fn namespace_independent_io(&self) -> bool {
+        // The native lease is assembled only from the block runtime and its
+        // native cache endpoints, not FileBackend or a loop callback.
+        self.native_endpoint
+    }
+
     fn name(&self) -> &str {
         self.backend.name()
     }
@@ -284,6 +293,7 @@ impl BlockDevice for VolumeLease {
             owner: self.owner.clone(),
             region: self.region,
             access: self.access,
+            native_endpoint: self.native_endpoint,
         }))
     }
 }
@@ -376,6 +386,7 @@ impl DiskMaintenance {
                 owner,
                 region,
                 access: VolumeAccess::ReadWrite,
+                native_endpoint: false,
             },
         }
     }

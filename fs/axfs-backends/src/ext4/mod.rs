@@ -46,7 +46,10 @@ impl BlockFilesystemBackend for Ext4Backend {
     }
 }
 
-struct PreparedExt4(MountedExt4);
+struct PreparedExt4 {
+    mounted: MountedExt4,
+    ordered_names: bool,
+}
 
 impl PreparedBlockFilesystem for PreparedExt4 {
     fn into_filesystem(
@@ -54,7 +57,7 @@ impl PreparedBlockFilesystem for PreparedExt4 {
         domain: &Arc<VfsDomain>,
         cache: Arc<dyn CacheHost>,
     ) -> VfsResult<Filesystem> {
-        Ext4Filesystem::from_mounted(self.0, None, domain, cache)
+        Ext4Filesystem::from_mounted(self.mounted, None, domain, cache, self.ordered_names)
     }
 }
 
@@ -64,6 +67,7 @@ impl BlockFilesystemGrower for Ext4Backend {
         device: Box<dyn BlockDevice>,
         region: BlockRegion,
     ) -> VfsResult<Box<dyn PreparedBlockFilesystem>> {
+        let ordered_names = device.namespace_independent_io();
         let target_bytes = region
             .num_blocks()
             .checked_mul(device.block_size() as u64)
@@ -85,7 +89,10 @@ impl BlockFilesystemGrower for Ext4Backend {
                 .map_err(ext4_error_to_vfs_error)?;
         }
         let mounted = session.publish().map_err(ext4_error_to_vfs_error)?;
-        Ok(Box::new(PreparedExt4(mounted)))
+        Ok(Box::new(PreparedExt4 {
+            mounted,
+            ordered_names,
+        }))
     }
 }
 

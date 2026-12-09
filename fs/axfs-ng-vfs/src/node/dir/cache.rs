@@ -147,22 +147,12 @@ impl DirNode {
         self.cache.lock().invalidate_missing();
     }
 
-    /// Updates both slots while readers are excluded by the ordered-name
-    /// guard. The caller still pins both objects during publication.
-    pub(super) fn publish_stable_rename(
-        &self,
-        names: [String; 2],
-        committed: [Option<&DirEntry>; 2],
-    ) -> (Option<DirEntry>, Option<DirEntry>) {
+    // A rename retires the old entries before installing the new slots.
+    // The outer filesystem gate excludes all other pathname publishers.
+    pub(super) fn install_renamed(&self, name: String, entry: DirEntry) {
         let mut cache = self.cache.lock();
-        let retired = cache.remove_renamed(&names[0], &names[1]);
-        for (name, entry) in names.into_iter().zip(committed) {
-            if let Some(entry) = entry {
-                cache.remember_identity(name.as_str().into(), entry);
-                cache.entries.insert(name, entry.clone());
-            }
-        }
-        retired
+        cache.remember_identity(name.as_str().into(), &entry);
+        cache.entries.insert(name, entry);
     }
 
     /// Clears cached names and user data without unlinking backing entries.

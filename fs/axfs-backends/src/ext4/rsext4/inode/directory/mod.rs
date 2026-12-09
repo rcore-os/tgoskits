@@ -30,8 +30,8 @@ struct Ext4DirectoryReadState {
 }
 
 impl DirNodeOps for Inode {
-    fn has_ordered_names(&self) -> bool {
-        true
+    fn ordered_namespace(&self) -> Option<&Arc<axfs_ng_vfs::NamespaceMutex<()>>> {
+        self.fs().ordered_names.as_ref()
     }
 
     fn negative_cache_generation(&self) -> VfsResult<Option<u64>> {
@@ -126,6 +126,12 @@ impl DirNodeOps for Inode {
 }
 
 impl DirMutOps for Inode {
+    fn prepare_namespace_retirement(&self) {
+        if self.fs().ordered_names.is_some() {
+            self.prune_namespace_orphans();
+        }
+    }
+
     fn create(
         &self,
         name: axfs_ng_vfs::path::ValidatedName<'_>,
@@ -240,15 +246,8 @@ impl DirMutOps for Inode {
     }
 
     fn unlink_with_outcome(&self, name: &str, is_dir: bool) -> UnlinkOutcome {
-        #[cfg(feature = "vfs")]
-        {
-            // Release closed, clean cache owners before another orphan-chain
-            // mutation. Drop the state lock before pruning: the final cache
-            // owner may reap its inode when dropped.
-            let has_orphans = self.fs().lock().has_pending_reaps();
-            if has_orphans {
-                self.fs().cache.prune_unused();
-            }
+        if self.fs().ordered_names.is_none() {
+            self.prune_namespace_orphans();
         }
         let raw_name = match FileName::new(name.as_bytes()) {
             Ok(raw_name) => raw_name,
@@ -318,6 +317,18 @@ impl DirMutOps for Inode {
 }
 
 impl Inode {
+    fn prune_namespace_orphans(&self) {
+        #[cfg(feature = "vfs")]
+        {
+            // Global reclaim can drop owners of other filesystems. Do this
+            // before acquiring the ordered namespace gate, if any.
+            let has_orphans = self.fs().lock().has_pending_reaps();
+            if has_orphans {
+                self.fs().cache.prune_unused();
+            }
+        }
+    }
+
     /// Publish the live result before cleanup or persistence can fail.
     pub(crate) fn rename_with_effect(
         &self,
@@ -327,12 +338,8 @@ impl Inode {
         options: VfsRenameOptions,
         mut publish: impl FnMut(RenameCommit),
     ) -> VfsResult<()> {
-        #[cfg(feature = "vfs")]
-        {
-            let has_orphans = self.fs().lock().has_pending_reaps();
-            if has_orphans {
-                self.fs().cache.prune_unused();
-            }
+        if self.fs().ordered_names.is_none() {
+            self.prune_namespace_orphans();
         }
         let dst_dir: Arc<Self> = dst_dir.downcast().map_err(|_| VfsError::InvalidInput)?;
         if !Arc::ptr_eq(self.fs(), dst_dir.fs()) {

@@ -136,33 +136,40 @@ fn negative_directory_cache_follows_create_link_symlink_and_unlink() {
 
 #[test]
 fn negative_directory_cache_is_revalidated_through_a_renamed_open_directory() {
-    let (_, root, _) = super::sync_policy::background_mount();
-    let original = root
-        .create(
-            "original",
-            CreateSpec::Directory,
-            CreateAttr::new(NodePermission::default(), 0, 0),
-        )
-        .unwrap();
-    root.rename("original", &root, "renamed").unwrap();
-    let renamed = root.lookup_no_follow("renamed").unwrap();
-    assert!(!original.entry().ptr_eq(renamed.entry()));
-    assert_eq!(original.inode(), renamed.inode());
-    assert!(matches!(
-        original.lookup_no_follow("created"),
-        Err(VfsError::NotFound)
-    ));
-    let created = renamed
-        .create(
-            "created",
-            CreateSpec::Regular,
-            CreateAttr::new(NodePermission::default(), 0, 0),
-        )
-        .unwrap();
-    assert_eq!(
-        original.lookup_no_follow("created").unwrap().inode(),
-        created.inode()
-    );
+    for ordered_names in [false, true] {
+        let (_, root, _) = super::sync_policy::background_mount_with_ordering(ordered_names);
+        let original = root
+            .create(
+                "original",
+                CreateSpec::Directory,
+                CreateAttr::new(NodePermission::default(), 0, 0),
+            )
+            .unwrap();
+        root.rename("original", &root, "renamed").unwrap();
+        let renamed = root.lookup_no_follow("renamed").unwrap();
+        assert_eq!(original.ptr_eq(&renamed), ordered_names);
+        assert_eq!(original.inode(), renamed.inode());
+        assert!(matches!(
+            root.lookup_no_follow("original"),
+            Err(VfsError::NotFound)
+        ));
+        assert!(matches!(
+            original.lookup_no_follow("created"),
+            Err(VfsError::NotFound)
+        ));
+        let created = renamed
+            .create(
+                "created",
+                CreateSpec::Regular,
+                CreateAttr::new(NodePermission::default(), 0, 0),
+            )
+            .unwrap();
+        let visible = original.lookup_no_follow("created").unwrap();
+        assert_eq!(visible.inode(), created.inode());
+        if ordered_names {
+            assert!(visible.ptr_eq(&created));
+        }
+    }
 }
 
 #[test]

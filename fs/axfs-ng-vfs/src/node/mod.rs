@@ -237,12 +237,14 @@ pub(crate) enum ReferenceKey {
 #[derive(Debug)]
 pub struct Reference {
     position: DentryPosition,
+    transient_mount_slot: bool,
 }
 
 impl Reference {
     pub fn new(parent: Option<DirEntry>, name: String) -> Self {
         let name = Arc::from(name);
         Self {
+            transient_mount_slot: false,
             position: match parent {
                 Some(parent) => DentryPosition::Linked { parent, name },
                 None => DentryPosition::Anonymous { name },
@@ -250,9 +252,26 @@ impl Reference {
         }
     }
 
+    pub(crate) fn transient_mount_slot(parent: DirEntry, name: String) -> Self {
+        Self {
+            transient_mount_slot: true,
+            ..Self::new(Some(parent), name)
+        }
+    }
+
+    fn stable_slot(&self) -> bool {
+        !self.transient_mount_slot
+            && self
+                .position
+                .parent()
+                .and_then(|parent| parent.as_dir().ok())
+                .is_some_and(DirNode::has_ordered_names)
+    }
+
     pub fn root() -> Self {
         Self {
             position: DentryPosition::Root,
+            transient_mount_slot: false,
         }
     }
 }
@@ -367,6 +386,7 @@ struct Inner {
     node: NodeBody,
     position: RawSpinLock<DentryPosition>,
     name_use: RawSpinLock<NameUse>,
+    stable_slot: bool,
     user_data: RawSpinLock<TypeMap>,
 }
 
@@ -431,6 +451,7 @@ impl DirEntry {
     fn new_leaf(node: NodeBody, reference: Reference) -> Self {
         Self(Arc::new(Inner {
             node,
+            stable_slot: reference.stable_slot(),
             position: RawSpinLock::new(reference.position),
             name_use: RawSpinLock::default(),
             user_data: RawSpinLock::new(TypeMap::default()),
@@ -444,7 +465,10 @@ impl DirEntry {
 
     pub fn new_dir(node_fn: impl FnOnce(WeakDirEntry) -> DirNode, reference: Reference) -> Self {
         Self(Arc::new_cyclic(|this| Inner {
-            node: NodeBody::Directory(Box::new(node_fn(WeakDirEntry(this.clone())))),
+            node: NodeBody::Directory(Box::new(
+                node_fn(WeakDirEntry(this.clone())).with_entry(WeakDirEntry(this.clone())),
+            )),
+            stable_slot: reference.stable_slot(),
             position: RawSpinLock::new(reference.position),
             name_use: RawSpinLock::default(),
             user_data: RawSpinLock::new(TypeMap::default()),
@@ -478,7 +502,7 @@ impl DirEntry {
             DentryPosition::Anonymous { name } => ReferenceKey::LegacySlot(None, name),
             DentryPosition::Linked { parent, name }
             | DentryPosition::Disconnected { parent, name } => {
-                if self.uses_stable_mount_key(&parent) {
+                if self.0.stable_slot {
                     ReferenceKey::Entry(self.id())
                 } else {
                     ReferenceKey::LegacySlot(Some(parent.id()), name)
@@ -487,13 +511,8 @@ impl DirEntry {
         }
     }
 
-    fn uses_stable_mount_key(&self, parent: &Self) -> bool {
-        self.node_type() == NodeType::RegularFile
-            && parent.as_dir().is_ok_and(DirNode::has_ordered_names)
-    }
-
     pub(crate) fn pin_mount_name(&self) -> VfsResult<Option<MountNamePin>> {
-        if !matches!(self.key(), ReferenceKey::Entry(_)) {
+        if !self.0.stable_slot {
             return Ok(None);
         }
         let mut use_state = self.0.name_use.lock();
@@ -505,7 +524,7 @@ impl DirEntry {
     }
 
     fn begin_name_change(&self) -> VfsResult<Option<NameChange<'_>>> {
-        if !matches!(self.key(), ReferenceKey::Entry(_)) {
+        if !self.0.stable_slot {
             return Ok(None);
         }
         let mut use_state = self.0.name_use.lock();

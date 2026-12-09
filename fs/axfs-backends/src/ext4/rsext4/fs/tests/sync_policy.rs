@@ -378,6 +378,45 @@ fn rename_publishes_committed_regular_file_names_even_when_directory_sync_fails(
 }
 
 #[test]
+fn committed_directory_rename_retires_old_slot_even_after_sync_error() {
+    // This assembly models ext4 over an endpoint whose callbacks cannot
+    // satisfy the ordered namespace gate's non-reentrancy contract.
+    let (filesystem, root, _) = background_mount_with_ordering(false);
+    let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0);
+    let source = root.create("source", CreateSpec::Directory, attr).unwrap();
+    let target = root.create("target", CreateSpec::Directory, attr).unwrap();
+    set_inode_flags(&filesystem, &root, InodeFlags::DIRECTORY_SYNC);
+    filesystem.sync_to_disk().unwrap();
+    let probe = super::namespace::watch_flush(|| Err(BlockError::Io));
+    let report = root
+        .rename_with_report(
+            "source",
+            &root,
+            "target",
+            axfs_ng_vfs::RenameOptions::REPLACE,
+        )
+        .unwrap();
+    assert_eq!(report.status, Err(VfsError::Io));
+    probe.finish();
+    assert!(matches!(
+        root.lookup_no_follow("source"),
+        Err(VfsError::NotFound)
+    ));
+    let current = root.lookup_no_follow("target").unwrap();
+    assert!(!current.ptr_eq(&target));
+    assert_eq!(current.inode(), source.inode());
+    let (previous, replacement) = report.moves[0].as_ref().expect("verified move");
+    assert!(previous.ptr_eq(&source));
+    assert!(replacement.ptr_eq(&current));
+    assert!(!target.entry().is_linked());
+    root.entry().as_dir().unwrap().clear_cached_entries();
+    assert!(matches!(
+        root.lookup_no_follow("source"),
+        Err(VfsError::NotFound)
+    ));
+}
+
+#[test]
 fn open_unlinked_hardlink_reuses_dirty_cache_until_final_inode_retirement() {
     ax_fs_ng::os::memory::test_support::with_test_page_provider(true, |_| {
         let (filesystem, root, _) = background_mount();
@@ -400,7 +439,16 @@ fn open_unlinked_hardlink_reuses_dirty_cache_until_final_inode_retirement() {
 }
 
 pub(super) fn background_mount() -> (Arc<Ext4Filesystem>, Location, Arc<AtomicUsize>) {
+    background_mount_with_ordering(true)
+}
+
+pub(super) fn background_mount_with_ordering(
+    ordered_names: bool,
+) -> (Arc<Ext4Filesystem>, Location, Arc<AtomicUsize>) {
     let (mut filesystem, flushes) = test_filesystem(false);
+    if !ordered_names {
+        filesystem.ordered_names = None;
+    }
     filesystem
         .lock()
         .ext4

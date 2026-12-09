@@ -15,7 +15,7 @@ pub fn tmpfs() -> Filesystem {
 
 /// Creates a tmpfs instance with explicitly configured limits.
 pub fn tmpfs_with_limits(bytes: Option<u64>, inodes: Option<NonZeroU64>) -> Filesystem {
-    MemoryFs::create(
+    MemoryFs::create_with_ordered_names(
         filesystem_domain(),
         MemoryKind::Tmpfs { bytes, inodes },
         resident_file,
@@ -29,12 +29,12 @@ pub fn tmpfs_with_handle() -> (Filesystem, Arc<MemoryFs>) {
         bytes: None,
         inodes: None,
     };
-    MemoryFs::create(filesystem_domain(), kind, resident_file)
+    MemoryFs::create_with_ordered_names(filesystem_domain(), kind, resident_file)
 }
 
 /// Creates an empty ramfs filesystem.
 pub fn ramfs() -> Filesystem {
-    MemoryFs::create(filesystem_domain(), MemoryKind::Ramfs, resident_file).0
+    MemoryFs::create_with_ordered_names(filesystem_domain(), MemoryKind::Ramfs, resident_file).0
 }
 
 fn resident_file(quota: QuotaCharge, data: &mut TypeMap) -> Box<dyn FileStorage> {
@@ -82,6 +82,42 @@ mod tests {
     use axfs_ng_vfs::{CreateAttr, CreateSpec, NodePermission, VfsError};
 
     use super::*;
+
+    #[test]
+    fn renamed_directories_and_bound_files_survive_cache_eviction() {
+        use axfs_ng_vfs::Mountpoint;
+
+        let root = Mountpoint::new_root(&tmpfs()).root_location();
+        let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0);
+        let ancestor = root.create("old", CreateSpec::Directory, attr).unwrap();
+        let destination = root
+            .create("destination", CreateSpec::Directory, attr)
+            .unwrap();
+        let file = ancestor.create("file", CreateSpec::Regular, attr).unwrap();
+        let bind_source = root.create("backing", CreateSpec::Regular, attr).unwrap();
+        ancestor.rename("file", &destination, "moved").unwrap();
+        let covered = destination.lookup_no_follow("moved").unwrap();
+        let bound = covered.bind_mount(&bind_source, false).unwrap();
+        root.entry().as_dir().unwrap().clear_cached_entries();
+        let resolved = destination.lookup_no_follow("moved").unwrap();
+        assert!(
+            resolved.ptr_eq(&bound.root_location()),
+            "bind lost after cache eviction"
+        );
+        bound.root_location().unmount().unwrap();
+
+        let child = ancestor.create("child", CreateSpec::Regular, attr).unwrap();
+        root.rename("old", &destination, "renamed").unwrap();
+        let renamed = destination.lookup_no_follow("renamed").unwrap();
+        renamed.rename("child", &renamed, "present").unwrap();
+        assert_eq!(
+            child.absolute_path().unwrap().as_str(),
+            "/destination/renamed/present"
+        );
+        assert!(renamed.lookup_no_follow("present").unwrap().ptr_eq(&child));
+        assert!(renamed.ptr_eq(&ancestor));
+        assert!(covered.ptr_eq(&file));
+    }
 
     #[test]
     fn symlink_quota_failure_preserves_the_directory() {
