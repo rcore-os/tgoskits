@@ -791,6 +791,10 @@ impl RegularFileOps for MemoryNode {
     }
 }
 impl DirNodeOps for MemoryNode {
+    fn has_ordered_names(&self) -> bool {
+        true
+    }
+
     fn read_dir(&self, cursor: DirectoryCursor, sink: &mut dyn DirEntrySink) -> VfsResult<usize> {
         let offset = cursor.offset();
         let dir = self.inode.as_dir()?;
@@ -976,7 +980,7 @@ impl DirMutOps for MemoryNode {
             return Err(VfsError::OperationNotSupported);
         }
         let dst_node = dst_dir.downcast::<Self>()?;
-        if let Ok(entry) = dst_dir.lookup(dst_name) {
+        if let Ok(entry) = dst_node.lookup(axfs_ng_vfs::path::ValidatedName::parse(dst_name)?) {
             let src_entry = self.lookup(axfs_ng_vfs::path::ValidatedName::parse(src_name)?)?;
             if options.no_replace() {
                 return Err(VfsError::AlreadyExists);

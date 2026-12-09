@@ -7,6 +7,8 @@ use core::{
     ops::{Deref, DerefMut},
 };
 
+use ax_sync::{Mutex, MutexGuard};
+
 use super::{DirEntry, FileExtentMap, FileExtentTarget};
 use crate::{
     DeviceId, Mountpoint, NodeOps, NodePermission, NodeType, RawSpinLock, VfsError, VfsResult,
@@ -279,6 +281,15 @@ pub trait DirNodeOps: NodeOps {
         self.is_cacheable()
     }
 
+    /// Opts an exact-name directory into ordered VFS name publication.
+    ///
+    /// The backend must report committed mutations separately from completion
+    /// errors and must not call the public name operations of an ordered
+    /// directory from its lookup or mutation implementations.
+    fn has_ordered_names(&self) -> bool {
+        false
+    }
+
     /// Returns a cache-only version for confirmed missing names, if supported.
     ///
     /// Opt in only when names use exact matching, lookup errors are independent
@@ -395,6 +406,21 @@ impl RenameCommit {
     }
 }
 
+/// A name installed before post-commit cleanup or persistence completed.
+#[derive(Debug)]
+#[must_use]
+pub struct InstalledEntry {
+    pub entry: DirEntry,
+    pub status: VfsResult<()>,
+}
+
+impl InstalledEntry {
+    /// Returns the entry only if both installation and completion succeeded.
+    pub fn into_result(self) -> VfsResult<DirEntry> {
+        self.status.map(|()| self.entry)
+    }
+}
+
 /// Mutations supplied by directories that can change their entries.
 pub trait DirMutOps: Send + Sync {
     /// Creates and publishes an inode with its initial owner, mode and contents.
@@ -407,6 +433,27 @@ pub trait DirMutOps: Send + Sync {
 
     /// Creates a link to a node.
     fn link(&self, name: &str, node: &DirEntry) -> VfsResult<DirEntry>;
+
+    /// Reports installation even when an error occurs after publishing the name.
+    fn create_with_outcome(
+        &self,
+        name: ValidatedName<'_>,
+        spec: CreateSpec<'_>,
+        attr: CreateAttr,
+    ) -> VfsResult<InstalledEntry> {
+        self.create(name, spec, attr).map(|entry| InstalledEntry {
+            entry,
+            status: Ok(()),
+        })
+    }
+
+    /// Reports installation even when an error occurs after publishing the link.
+    fn link_with_outcome(&self, name: &str, node: &DirEntry) -> VfsResult<InstalledEntry> {
+        self.link(name, node).map(|entry| InstalledEntry {
+            entry,
+            status: Ok(()),
+        })
+    }
 
     /// Unlinks a directory entry by name.
     ///
@@ -531,6 +578,7 @@ impl Default for OpenOptions {
 pub struct DirNode {
     ops: Arc<dyn DirNodeOps>,
     cache: RawSpinLock<DirectoryCache>,
+    ordered_names: Option<Mutex<()>>,
     pub(crate) mountpoint: RawSpinLock<Option<Arc<Mountpoint>>>,
 }
 
@@ -551,6 +599,7 @@ impl From<DirNode> for Arc<dyn NodeOps> {
 impl DirNode {
     pub fn new(ops: Arc<dyn DirNodeOps>) -> Self {
         Self {
+            ordered_names: ops.has_ordered_names().then(|| Mutex::new(())),
             ops,
             cache: RawSpinLock::new(DirectoryCache::default()),
             mountpoint: RawSpinLock::new(None),
@@ -569,6 +618,16 @@ impl DirNode {
             .map_err(|_| VfsError::InvalidInput)
     }
 
+    pub(super) fn has_ordered_names(&self) -> bool {
+        self.ordered_names.is_some()
+    }
+
+    // Ordered publication for native backends only. Unmigrated backends may recurse
+    // into VFS operations and must not take this lock around their callbacks.
+    fn lock_names(&self) -> Option<MutexGuard<'_, ()>> {
+        self.ordered_names.as_ref().map(Mutex::lock)
+    }
+
     fn forget_removed_entry(entry: Option<DirEntry>) {
         if let Some(entry) = entry
             && let Ok(dir) = entry.as_dir()
@@ -579,7 +638,9 @@ impl DirNode {
 
     /// Looks up a directory entry by name.
     pub fn lookup(&self, name: &str) -> VfsResult<DirEntry> {
-        self.lookup_and_cache(ValidatedName::parse(name)?)
+        let name = ValidatedName::parse(name)?;
+        let _names = self.lock_names();
+        self.lookup_and_cache(name)
     }
 
     pub fn read_dir(
@@ -609,42 +670,51 @@ impl DirNode {
     pub fn link(&self, name: &str, node: &DirEntry) -> VfsResult<DirEntry> {
         ValidatedName::parse(name)?;
 
-        self.ops
+        let names = self.lock_names();
+        let installed = self
+            .ops
             .mut_ops()?
-            .link(name, node)
-            .inspect_err(|_| self.invalidate_missing_entries())
-            .inspect(|entry| {
-                // Hard links must share the same page cache (user_data) as the
-                // source node.  Without this, in-memory filesystems like tmpfs
-                // would create a new empty page cache for the link, losing the
-                // file content.
-                let user_data = node.user_data().clone();
-                *entry.user_data() = user_data;
-                drop(self.insert_cache(name.to_owned(), entry.clone()));
-            })
+            .link_with_outcome(name, node)
+            .inspect_err(|_| self.invalidate_missing_entries())?;
+        // Preserve the existing shared data contract for backends without
+        // inode-owned user_data.
+        let user_data = node.user_data().clone();
+        let retired_data = mem::replace(&mut *installed.entry.user_data(), user_data);
+        let retired = self.install_committed(name.to_owned(), installed.entry.clone());
+        drop(names);
+        drop((retired, retired_data));
+        installed.into_result()
     }
 
     /// Unlinks a directory entry by name.
     pub fn unlink(&self, name: &str, is_dir: bool) -> VfsResult<()> {
-        ValidatedName::parse(name)?;
-
-        let entry = self.lookup(name)?;
+        let validated = ValidatedName::parse(name)?;
+        let entry;
+        let names = self.lock_names();
+        entry = self.lookup_and_cache(validated)?;
         match (entry.is_dir(), is_dir) {
             (true, false) => return Err(VfsError::IsADirectory),
             (false, true) => return Err(VfsError::NotADirectory),
             _ => {}
         }
 
+        let change = entry.begin_name_change()?;
         let outcome = self.ops.mut_ops()?.unlink_with_outcome(name, is_dir);
-        match outcome {
+        let retired = match outcome {
             UnlinkOutcome::Removed(_) => {
-                let removed = self.remove_cache_after_mutation(name);
-                Self::forget_removed_entry(removed);
+                if names.is_some() {
+                    entry.disconnect();
+                }
+                self.remove_cache_after_mutation(name)
             }
             UnlinkOutcome::Unchanged(_) | UnlinkOutcome::Unreported(_) => {
                 self.invalidate_missing_entries();
+                None
             }
-        }
+        };
+        drop(change);
+        drop(names);
+        Self::forget_removed_entry(retired);
         outcome.into_result()
     }
 
@@ -661,13 +731,16 @@ impl DirNode {
         attr: CreateAttr,
     ) -> VfsResult<DirEntry> {
         let name = ValidatedName::parse(name)?;
-        let entry = self
+        let names = self.lock_names();
+        let installed = self
             .ops
             .mut_ops()?
-            .create(name, spec, attr)
+            .create_with_outcome(name, spec, attr)
             .inspect_err(|_| self.invalidate_missing_entries())?;
-        drop(self.insert_cache(name.as_str().to_owned(), entry.clone()));
-        Ok(entry)
+        let retired = self.install_committed(name.as_str().to_owned(), installed.entry.clone());
+        drop(names);
+        drop(retired);
+        installed.into_result()
     }
 
     fn transfer_cached_state(source: DirEntry, destination: &DirEntry) {
@@ -753,8 +826,24 @@ impl DirNode {
         let source = ValidatedName::parse(src_name)?;
         let target = ValidatedName::parse(dst_name)?;
 
-        let src = self.lookup_and_cache(source)?;
-        let destination = match dst_dir.lookup_and_cache(target) {
+        // Take at most two native directory gates, in address order. A
+        // legacy backend must not be called while an ordered gate is held.
+        let (src, destination);
+        let both_ordered = self.has_ordered_names() && dst_dir.has_ordered_names();
+        let same_dir = core::ptr::eq(self, dst_dir);
+        let names = both_ordered.then(|| {
+            let (first, second) = if core::ptr::from_ref(self) <= core::ptr::from_ref(dst_dir) {
+                (self, dst_dir)
+            } else {
+                (dst_dir, self)
+            };
+            (first.lock_names(), (!same_dir).then(|| second.lock_names()))
+        });
+        let mut former_position = None;
+        let mut retired = None;
+
+        src = self.lookup_and_cache(source)?;
+        destination = match dst_dir.lookup_and_cache(target) {
             Ok(destination) => Some(destination),
             Err(VfsError::NotFound) => None,
             Err(error) => return Err(error),
@@ -789,6 +878,11 @@ impl DirNode {
             return Ok(RenameReport::unchanged());
         }
 
+        let source_change = src.begin_name_change()?;
+        let target_change = destination
+            .as_ref()
+            .map(DirEntry::begin_name_change)
+            .transpose()?;
         let observed = (src.inode(), destination.as_ref().map(DirEntry::inode));
         let local_regular = core::ptr::eq(self, dst_dir)
             && src_name != dst_name
@@ -800,55 +894,44 @@ impl DirNode {
                 .is_none_or(|entry| entry.node_type() == NodeType::RegularFile);
         let mut published = false;
         let mut reported = None;
+        let stable = both_ordered && local_regular && !options.whiteout();
         let mut moves = [None, None];
         let status = self
             .ops
             .mut_ops()?
             .rename_with_publication(src_name, dst_dir, dst_name, options, &mut |commit| {
                 reported = Some(commit);
-                let exchange = match commit {
-                    RenameCommit::Unchanged => {
-                        published = true;
-                        return;
-                    }
-                    RenameCommit::Moved { .. } | RenameCommit::Exchanged { .. }
-                        if local_regular && commit.matches_entries(observed) =>
-                    {
-                        matches!(commit, RenameCommit::Exchanged { .. })
-                    }
-                    _ => return,
-                };
-                let Some(moved) = src.regular_at_sibling_name(dst_name.to_owned()) else {
+                if stable {
                     return;
-                };
-                let exchanged = if exchange {
-                    let Some(entry) = destination
-                        .as_ref()
-                        .and_then(|entry| entry.regular_at_sibling_name(src_name.to_owned()))
-                    else {
-                        return;
-                    };
-                    Some(entry)
-                } else {
-                    None
-                };
-                published = self.publish_regular_rename(
-                    [src_name, dst_name],
-                    [Some(&src), destination.as_ref()],
-                    [exchanged.clone(), Some(moved.clone())],
-                );
-                if published {
-                    moves = [
-                        Some((src.clone(), moved)),
-                        destination.clone().zip(exchanged),
-                    ];
                 }
+                published = commit == RenameCommit::Unchanged;
             })
             .map(|completion| {
                 if reported.is_none() {
                     reported = completion;
                 }
             });
+        if stable && let Some(commit) = reported {
+            if commit.matches_entries(observed) {
+                let exchange = matches!(commit, RenameCommit::Exchanged { .. });
+                let parent = src.parent().expect("validated entry has a parent");
+                former_position = Some(src.relocate(parent.clone(), dst_name.into()));
+                if let Some(target) = &destination {
+                    if exchange {
+                        target.relocate(parent, src_name.into());
+                    } else {
+                        target.disconnect();
+                    }
+                }
+                retired = Some(self.publish_stable_rename(
+                    [src_name.to_owned(), dst_name.to_owned()],
+                    [destination.as_ref().filter(|_| exchange), Some(&src)],
+                ));
+                published = true;
+            } else if commit == RenameCommit::Unchanged {
+                published = true;
+            }
+        }
         if !published {
             if reported == Some(RenameCommit::Unchanged) {
                 return Ok(RenameReport {
@@ -869,6 +952,9 @@ impl DirNode {
                 dst_dir.invalidate_missing_entries();
             }
         }
+        drop((source_change, target_change));
+        drop(names);
+        drop((retired, former_position));
         Ok(RenameReport {
             status,
             commit: reported,
@@ -899,7 +985,7 @@ impl DirNode {
     ) -> VfsResult<(DirEntry, bool)> {
         let validated = ValidatedName::parse(name)?;
 
-        match self.lookup_and_cache(validated) {
+        match self.lookup(validated.as_str()) {
             Ok(val) => {
                 admit(false)?;
                 if options.create_new {
@@ -923,7 +1009,7 @@ impl DirNode {
         ) {
             Ok(entry) => (entry, true),
             Err(VfsError::AlreadyExists) if !options.create_new => {
-                (self.lookup_and_cache(validated)?, false)
+                (self.lookup(validated.as_str())?, false)
             }
             Err(err) => return Err(err),
         };

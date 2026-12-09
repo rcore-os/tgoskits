@@ -5,8 +5,9 @@ use alloc::{borrow::ToOwned, boxed::Box, sync::Arc};
 use axfs_ng_vfs::{
     CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
     DirectoryCursor as VfsDirectoryCursor, DirectoryReadState, FileExtentMap as VfsFileExtentMap,
-    FileExtentTarget as VfsFileExtentTarget, FileNode, NodeOps, NodeType, Reference, RenameCommit,
-    RenameOptions as VfsRenameOptions, UnlinkOutcome, VfsError, VfsResult, WeakDirEntry,
+    FileExtentTarget as VfsFileExtentTarget, FileNode, InstalledEntry, NodeOps, NodeType,
+    Reference, RenameCommit, RenameOptions as VfsRenameOptions, UnlinkOutcome, VfsError, VfsResult,
+    WeakDirEntry,
 };
 use rsext4::{
     DeviceNumber, FileName, FilePermissions, InodeFlags, MutationContext, SpecialInodeKind,
@@ -29,6 +30,10 @@ struct Ext4DirectoryReadState {
 }
 
 impl DirNodeOps for Inode {
+    fn has_ordered_names(&self) -> bool {
+        true
+    }
+
     fn negative_cache_generation(&self) -> VfsResult<Option<u64>> {
         // This mount owns exact-byte names and namespace mutation. Unsupported
         // casefold/encryption features are rejected by the core mount checks.
@@ -127,6 +132,15 @@ impl DirMutOps for Inode {
         spec: CreateSpec<'_>,
         attr: CreateAttr,
     ) -> VfsResult<DirEntry> {
+        self.create_with_outcome(name, spec, attr)?.into_result()
+    }
+
+    fn create_with_outcome(
+        &self,
+        name: axfs_ng_vfs::path::ValidatedName<'_>,
+        spec: CreateSpec<'_>,
+        attr: CreateAttr,
+    ) -> VfsResult<InstalledEntry> {
         let name = name.as_str();
         let raw_name = FileName::new(name.as_bytes()).map_err(into_vfs_err)?;
         let permissions = FilePermissions::new(attr.permission.bits()).map_err(into_vfs_err)?;
@@ -187,11 +201,17 @@ impl DirMutOps for Inode {
                 })
             })?;
         let entry = self.create_entry(info, name)?;
-        self.finish_directory_change()?;
-        Ok(entry)
+        Ok(InstalledEntry {
+            entry,
+            status: self.finish_directory_change(),
+        })
     }
 
     fn link(&self, name: &str, node: &DirEntry) -> VfsResult<DirEntry> {
+        self.link_with_outcome(name, node)?.into_result()
+    }
+
+    fn link_with_outcome(&self, name: &str, node: &DirEntry) -> VfsResult<InstalledEntry> {
         let target: Arc<Self> = node.downcast().map_err(|_| VfsError::InvalidInput)?;
         if !Arc::ptr_eq(self.fs(), target.fs()) {
             return Err(VfsError::CrossesDevices);
@@ -209,8 +229,10 @@ impl DirMutOps for Inode {
                 })
             })?;
         let entry = self.create_entry(info, name)?;
-        self.finish_directory_change()?;
-        Ok(entry)
+        Ok(InstalledEntry {
+            entry,
+            status: self.finish_directory_change(),
+        })
     }
 
     fn unlink(&self, name: &str, is_dir: bool) -> VfsResult<()> {

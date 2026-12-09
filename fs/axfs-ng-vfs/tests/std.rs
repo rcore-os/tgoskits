@@ -277,8 +277,11 @@ fn axfs_ng_vfs_file_node_defaults_hold() {
     assert!(!entry.is_file());
     assert!(!entry.is_dir());
     assert_eq!(entry.node_type(), NodeType::Symlink);
-    assert_eq!(entry.name(), "link");
-    assert_eq!(entry.key().1, "link");
+    assert_eq!(entry.name().as_ref(), "link");
+    assert!(matches!(
+        entry.position(),
+        axfs_ng_vfs::DentryPosition::Anonymous { .. }
+    ));
     assert_eq!(entry.metadata().unwrap().node_type, NodeType::Symlink);
     assert_eq!(entry.read_link().unwrap(), "target-path");
     assert!(matches!(entry.as_dir(), Err(VfsError::NotADirectory)));
@@ -631,7 +634,7 @@ fn axfs_ng_vfs_dir_node_cache_and_mutation_rules_hold() {
         ..Default::default()
     };
     let opened = dir.open_file("created-by-open", &options).unwrap();
-    assert_eq!(opened.name(), "created-by-open");
+    assert_eq!(opened.name().as_ref(), "created-by-open");
     let create_new_existing = OpenOptions {
         create_new: true,
         ..Default::default()

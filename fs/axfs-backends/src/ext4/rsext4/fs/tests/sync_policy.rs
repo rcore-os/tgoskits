@@ -273,6 +273,7 @@ fn rename_publishes_committed_regular_file_names_even_when_directory_sync_fails(
             let source = create_file(&root, "source");
             let source_inode = source.inode();
             let alias = root.link("alias", &source).unwrap();
+            assert!(!source.ptr_eq(&alias));
             let unchanged = root
                 .rename_with_report("source", &root, "alias", RenameOptions::REPLACE)
                 .unwrap();
@@ -310,6 +311,7 @@ fn rename_publishes_committed_regular_file_names_even_when_directory_sync_fails(
             cached.write_at(b"source".as_slice(), 0).unwrap();
             drop(cached);
 
+            root.entry().as_dir().unwrap().clear_cached_entries();
             let probe = super::namespace::watch_flush(|| Err(BlockError::Io));
             let report = root
                 .rename_with_report("source", &root, "target", options)
@@ -331,15 +333,16 @@ fn rename_publishes_committed_regular_file_names_even_when_directory_sync_fails(
             );
             probe.finish();
 
+            root.entry().as_dir().unwrap().clear_cached_entries();
             let moved = root.lookup_no_follow("target").unwrap();
+            assert!(moved.ptr_eq(&source), "rename lost the live source dentry");
             assert_eq!(
                 moved.inode(),
                 source_inode,
                 "{options:?}, {existing_target}"
             );
-            let (from, to) = report.moves[0].as_ref().expect("committed source move");
-            assert!(from.ptr_eq(&source));
-            assert!(to.ptr_eq(&moved));
+            assert_eq!(source.entry().name().as_ref(), "target");
+            assert!(report.moves.iter().all(Option::is_none));
             let reopened = CachedFile::get_or_create(moved).unwrap();
             assert_eq!(reopened.dirty_pages_in_range(0, 1).unwrap(), [0]);
             let mut bytes = [0; 6];
@@ -350,16 +353,17 @@ fn rename_publishes_committed_regular_file_names_even_when_directory_sync_fails(
                 let exchanged = root.lookup_no_follow("source").unwrap();
                 let prior_target = target.as_ref().unwrap();
                 assert_eq!(exchanged.inode(), prior_target.inode());
-                let (from, to) = report.moves[1].as_ref().expect("committed reverse move");
-                assert!(from.ptr_eq(prior_target));
-                assert!(to.ptr_eq(&exchanged));
+                assert!(exchanged.ptr_eq(prior_target));
+                assert_eq!(prior_target.entry().name().as_ref(), "source");
                 assert!(
                     CachedFile::get_or_create(exchanged)
                         .unwrap()
                         .ptr_eq(open_target.as_ref().unwrap())
                 );
             } else {
-                assert!(report.moves[1].is_none());
+                if let Some(prior_target) = &target {
+                    assert!(!prior_target.entry().is_linked());
+                }
                 assert!(matches!(
                     root.lookup_no_follow("source"),
                     Err(VfsError::NotFound)

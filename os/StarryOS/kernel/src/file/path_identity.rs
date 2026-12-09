@@ -36,7 +36,7 @@ pub(crate) fn record_moves(moves: &[(&Location, &Location)]) {
                 Arc::new(Destination {
                     entry: new.entry().downgrade(),
                     parent: new.entry().parent().map(|entry| entry.downgrade()),
-                    name: String::from(new.entry().name()),
+                    name: String::from(new.entry().name().as_ref()),
                     last_path: new
                         .absolute_path()
                         .ok()
@@ -74,7 +74,7 @@ fn destination(entry: &DirEntry) -> Option<Arc<Destination>> {
 
 fn descend(mut entry: DirEntry, suffix: &[DirEntry]) -> Option<DirEntry> {
     for child in suffix.iter().rev() {
-        entry = entry.as_dir().ok()?.lookup(child.name()).ok()?;
+        entry = entry.as_dir().ok()?.lookup(&child.name()).ok()?;
         if entry.inode() != child.inode() {
             return None;
         }
@@ -154,7 +154,7 @@ pub(crate) fn display_path(location: &Location) -> VfsResult<String> {
         return display_child(
             &location,
             &current_location(&parent),
-            location.entry().name(),
+            &location.entry().name(),
         );
     }
     Ok(String::from(location.absolute_path()?.as_str()))
