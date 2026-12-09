@@ -64,7 +64,10 @@ test('series values align with builds and keep gaps as null', () => {
   const vcpu = axvisor.seriesById.get('vcpu-perf/blocks_per_second');
   assert.deepEqual(vcpu.values, [1, 2]);
   const ivc = axvisor.seriesById.get('ivc-bench/send/256KiB');
-  assert.deepEqual(ivc.values, [1, null]);
+  // 1 MB/s is shown as Gbps: 1 / 125.
+  assert.deepEqual(ivc.values, [1 / 125, null]);
+  assert.equal(ivc.unit, 'Gbps');
+  assert.equal(ivc.direction, 'higher');
   const taskSwitch = axvisor.seriesById.get('task-switch/avg_cycles/index-1');
   assert.deepEqual(taskSwitch.values, [null, 1707]);
   assert.equal(vcpu.direction, 'higher');
@@ -85,7 +88,7 @@ test('series order follows the newest build and cases follow the catalog', () =>
     'task-switch',
   ]);
   const [ivc] = axvisor.cases;
-  assert.deepEqual(ivc.groups.map((group) => group.id), ['ivc-bench/send|MB/s']);
+  assert.deepEqual(ivc.groups.map((group) => group.id), ['ivc-bench/send|Gbps']);
   assert.equal(ivc.groups[0].title, '发送');
   assert.deepEqual(ivc.seriesIds, ['ivc-bench/send/256KiB']);
 });
@@ -97,7 +100,7 @@ test('one unit per chart group splits a case into separate groups', () => {
     'uvc|frames/s',
     'uvc|MiB/s',
   ]);
-  assert.equal(uvc.groups[0].title, 'UVC 采集');
+  assert.equal(uvc.groups[0].title, 'UVC 视频采集');
 });
 
 test('invalid metrics are dropped and run ids must be numeric', () => {
@@ -176,9 +179,9 @@ test('a group with several series gives every series a chart of its own', () => 
     'block-io|MiB/s|read',
   ]);
   assert.deepEqual(blockIo.groups.map((group) => group.title), [
-    '块设备 I/O · write',
-    '块设备 I/O · fsync',
-    '块设备 I/O · read',
+    '块设备读写吞吐 · write',
+    '块设备读写吞吐 · fsync',
+    '块设备读写吞吐 · read',
   ]);
   assert.deepEqual(blockIo.groups.map((group) => group.seriesIds), [
     ['block-io/write'],
@@ -214,9 +217,9 @@ test('a group with a single series keeps its id and its title', () => {
     'uvc-rknn|frames/s',
   ]);
   assert.deepEqual(rknn.groups.map((group) => group.title), [
-    'UVC + RKNN 推理 · 解码延迟 p50',
-    'UVC + RKNN 推理 · 推理延迟 p50',
-    'UVC + RKNN 推理',
+    'UVC 采集 + RKNN 推理 · 解码延迟 p50',
+    'UVC 采集 + RKNN 推理 · 推理延迟 p50',
+    'UVC 采集 + RKNN 推理',
   ]);
 });
 
@@ -244,8 +247,8 @@ test('parameter steps of one metric are split into one chart per series', () => 
     'sysbench|events/s|cpu-2',
   ]);
   assert.deepEqual(sysbench.groups.map((group) => group.title), [
-    'sysbench CPU 矩阵 · cpu-1',
-    'sysbench CPU 矩阵 · cpu-2',
+    'sysbench CPU · cpu-1',
+    'sysbench CPU · cpu-2',
   ]);
 
   const wakeup = source.cases.find((item) => item.id === 'wakeup');
@@ -290,10 +293,10 @@ test('the block sizes of ivc-bench are split per direction and per size', () => 
   });
   const ivc = source.cases.find((item) => item.id === 'ivc-bench');
   assert.deepEqual(ivc.groups.map((group) => group.id), [
-    'ivc-bench/send|MB/s|256KiB',
-    'ivc-bench/send|MB/s|512KiB',
-    'ivc-bench/receive|MB/s|256KiB',
-    'ivc-bench/receive|MB/s|512KiB',
+    'ivc-bench/send|Gbps|256KiB',
+    'ivc-bench/send|Gbps|512KiB',
+    'ivc-bench/receive|Gbps|256KiB',
+    'ivc-bench/receive|Gbps|512KiB',
   ]);
   assert.deepEqual(ivc.groups.map((group) => group.title), [
     '发送 · 256KiB',
@@ -330,8 +333,8 @@ test('repeated samples of one load stay in one aggregated group', () => {
   // Every other series of the same build still gets a chart of its own.
   const ivc = source.cases.find((item) => item.id === 'ivc-bench');
   assert.deepEqual(ivc.groups.map((group) => group.id), [
-    'ivc-bench/send|MB/s|256KiB',
-    'ivc-bench/send|MB/s|512KiB',
+    'ivc-bench/send|Gbps|256KiB',
+    'ivc-bench/send|Gbps|512KiB',
   ]);
   assert.deepEqual(ivc.groups.map((group) => group.aggregate), [false, false]);
 });

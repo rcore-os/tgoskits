@@ -45,7 +45,8 @@ export const BOARDS = {
  */
 export const CASES = {
   'ivc-bench': {
-    title: 'AXIVC 通道带宽',
+    title: 'IVC 通道带宽',
+    origin: 'custom',
     description: 'AxVisor IVC 通道在 Zephyr 与 StarryOS 客户机之间收发数据的带宽，按数据块大小分别记录。',
     category: 'virtualization',
     suite: {kind: 'axvisor-board', board: 'orangepi-5-plus-ivc-benchmark'},
@@ -53,15 +54,17 @@ export const CASES = {
     groups: {send: '发送', receive: '接收'},
   },
   'vcpu-perf': {
-    title: 'vCPU 工作吞吐',
-    description: 'AxVisor 中 ArceOS 客户机的 vCPU 工作吞吐量。',
+    title: 'vCPU 整数运算吞吐',
+    origin: 'custom',
+    description: 'AxVisor 中 ArceOS 客户机的 vCPU 整数运算吞吐量。',
     category: 'virtualization',
     suite: {kind: 'ktest-board', package: 'axvm', test: 'vcpu_perf'},
     source: 'benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf',
   },
   'task-switch': {
-    title: '任务切换开销',
-    description: 'AxVisor 任务切换的平均 CPU 周期，按采样组分别记录。',
+    title: '进程上下文切换开销',
+    origin: 'custom',
+    description: 'AxVisor 进程上下文切换的平均 CPU 周期，按采样组分别记录。',
     category: 'virtualization',
     suite: {kind: 'ktest-board', package: 'axvm', test: 'task_switch'},
     source: 'benchmarks/axvisor/board-orangepi-5-plus/task-switch',
@@ -69,14 +72,16 @@ export const CASES = {
     aggregate: true,
   },
   sysbench: {
-    title: 'sysbench CPU 矩阵',
+    title: 'sysbench CPU',
+    origin: 'suite',
     description: 'sysbench 在不同线程数下的 CPU 事件吞吐量。',
     category: 'cpu',
     suite: {kind: 'starry-app-qemu', cases: ['sysbench']},
     source: 'benchmarks/starry/sysbench',
   },
   'compile-sim': {
-    title: '编译模拟',
+    title: '并行编译依赖图模拟',
+    origin: 'custom',
     description: '模拟多进程编译依赖图，比较不同并行度下的构建耗时与加速比。',
     category: 'scheduling',
     suite: {kind: 'starry-app-qemu', cases: ['qemu/compile-sim-bench']},
@@ -84,6 +89,7 @@ export const CASES = {
   },
   hackbench: {
     title: 'LTP hackbench',
+    origin: 'suite',
     description: '调度器、进程/线程与管道 IPC 工作负载的耗时与多核加速比。',
     category: 'scheduling',
     suite: {kind: 'starry-app-qemu', cases: ['qemu/ltp-hackbench']},
@@ -91,8 +97,9 @@ export const CASES = {
     groups: {process: '进程', thread: '线程'},
   },
   wakeup: {
-    title: '唤醒延迟',
-    description: 'futex、定时器与调度让出在不同调度策略下的唤醒延迟分位数。',
+    title: '线程唤醒延迟',
+    origin: 'custom',
+    description: 'futex、定时器与调度让出在不同调度策略下的线程唤醒延迟分位数。',
     category: 'scheduling',
     suite: {kind: 'starry-app-qemu', cases: ['wakeup-latency-bench']},
     source: 'benchmarks/starry/wakeup-latency-bench',
@@ -112,14 +119,16 @@ export const CASES = {
     },
   },
   'block-io': {
-    title: '块设备 I/O',
+    title: '块设备读写吞吐',
+    origin: 'custom',
     description: 'StarryOS 文件系统块设备的读写、fsync 与一致性重写吞吐量。',
     category: 'storage',
     suite: {kind: 'starry-app-qemu', cases: ['block-io-bench']},
     source: 'benchmarks/starry/block-io-bench',
   },
   'block-rw': {
-    title: '块读写',
+    title: '块读写吞吐（按 I/O 粒度）',
+    origin: 'custom',
     description: 'StarryOS 在不同 I/O 模型、请求边界与多任务并发下的块读写性能。',
     category: 'storage',
     suite: {kind: 'starry-app-board', board: 'orangepi-5-plus', cases: ['block-rw-bench']},
@@ -127,13 +136,15 @@ export const CASES = {
   },
   netstress: {
     title: 'LTP netstress',
+    origin: 'suite',
     description: '回环 TCP/UDP 请求响应、连接建立与大块传输的耗时。',
     category: 'network',
     suite: {kind: 'starry-app-qemu', cases: ['qemu/ltp-netstress']},
     source: 'benchmarks/starry/qemu/ltp-netstress',
   },
   'network-throughput': {
-    title: 'HTTP 网络吞吐',
+    title: 'HTTP 流式吞吐',
+    origin: 'custom',
     description: 'OrangePi 5 Plus 上 StarryOS 到 ostool-server 的 HTTP 流式吞吐量，按用例与方向记录。',
     category: 'network',
     suite: {kind: 'starry-app-board', board: 'orangepi-5-plus', cases: ['network-throughput']},
@@ -141,26 +152,30 @@ export const CASES = {
   },
   iperf3: {
     title: 'iperf3（历史）',
+    origin: 'suite',
     description: '早期 iperf3 TCP 吞吐量记录，已由 network-throughput 取代。',
     category: 'network',
     retired: true,
   },
   uvc: {
-    title: 'UVC 采集',
+    title: 'UVC 视频采集',
+    origin: 'custom',
     description: 'UVC 摄像头采集的平均帧率与数据吞吐量。',
     category: 'media',
     suite: {kind: 'starry-app-board', board: 'orangepi-5-plus', cases: ['orangepi-5-plus-uvc']},
     source: 'benchmarks/starry/orangepi-5-plus-uvc',
   },
   'uvc-rknn': {
-    title: 'UVC + RKNN 推理',
+    title: 'UVC 采集 + RKNN 推理',
+    origin: 'custom',
     description: 'UVC 采集、解码与 RKNN 推理流水线的帧率、吞吐量与分阶段延迟。',
     category: 'media',
     suite: {kind: 'starry-app-board', board: 'orangepi-5-plus', cases: ['orangepi-5-plus-uvc-rknn']},
     source: 'benchmarks/starry/orangepi-5-plus-uvc-rknn',
   },
   'tennis-yolo': {
-    title: 'TPU YOLO 推理',
+    title: 'YOLOv8 TPU 推理',
+    origin: 'custom',
     description: 'SG2002 TPU 固定图片推理的分阶段耗时。',
     category: 'media',
     suite: {kind: 'starry-app-board', board: 'aka-00-sg2002', cases: ['aka00-tennis-yolo']},
@@ -175,6 +190,7 @@ const HIGHER_IS_BETTER = new Set([
   'MB/s',
   'MiB/s',
   'Mbps',
+  'Gbps',
   'blocks/s',
   'events/s',
   'frames/s',
@@ -183,6 +199,71 @@ const HIGHER_IS_BETTER = new Set([
 ]);
 
 const LOWER_IS_BETTER = new Set(['ns', 'us', 'ms', 's', 'cycles']);
+
+/**
+ * Units the page shows instead of the published one, with the factor that
+ * converts a value. `1 Gbps = 125 MB/s`, so a rate published in MB/s reads
+ * as Gbps on the page, in charts, tables and exports alike.
+ */
+export const UNIT_CONVERSIONS = {
+  'MB/s': {unit: 'Gbps', factor: 1 / 125},
+};
+
+/**
+ * Measurements of other systems, drawn as a horizontal reference line in the
+ * chart of the same parameter.
+ *
+ * A key is a series id when the chart shows one metric, and a group path when
+ * the chart aggregates several series (the rounds of a repeated sample). The
+ * value is in the unit the page shows for that chart, and `note` says what
+ * the number is.
+ *
+ * The rust-shyper numbers come from its test report: ten groups of
+ * 100,000,000 process switches (the mean of the ten maxima is 256 cycles) and
+ * shared-memory writes and reads for the four block sizes. Its "write" is
+ * mapped to our `send` and its "read" to our `receive`; flip the two if the
+ * benchmark measures the other direction.
+ */
+export const COMPARISONS = [
+  {
+    id: 'rust-shyper',
+    title: 'rust-shyper',
+    source: 'openEuler Embedded 24.03 LTS + GVM（ArceOS 0.1.0 / Zephyr 2.7.99）',
+    entries: {
+      // The report lists the ten maxima (287, 283, 265, 246, 254, 243, 237,
+      // 253, 247, 249), so the reference is drawn as mean, minimum and
+      // maximum, like the rounds of AxVisor.
+      'task-switch/avg_cycles': {
+        value: 256,
+        min: 237,
+        max: 287,
+        note: '10 组最大切换开销的均值、最小值与最大值',
+      },
+      'ivc-bench/send/256KiB': {value: 3.251, note: '共享内存平均写速率'},
+      'ivc-bench/send/512KiB': {value: 3.252, note: '共享内存平均写速率'},
+      'ivc-bench/send/1MiB': {value: 3.248, note: '共享内存平均写速率'},
+      'ivc-bench/send/10MiB': {value: 3.226, note: '共享内存平均写速率'},
+      'ivc-bench/receive/256KiB': {value: 7.657, note: '共享内存平均读速率'},
+      'ivc-bench/receive/512KiB': {value: 7.672, note: '共享内存平均读速率'},
+      'ivc-bench/receive/1MiB': {value: 7.666, note: '共享内存平均读速率'},
+      'ivc-bench/receive/10MiB': {value: 7.631, note: '共享内存平均读速率'},
+    },
+  },
+];
+
+/** Reference lines of other systems for one chart, in the chart's unit. */
+export function comparisonsFor(key) {
+  if (typeof key !== 'string' || key === '') return [];
+  return COMPARISONS.filter((system) => key in system.entries).map((system) => ({
+    id: system.id,
+    title: system.title,
+    source: system.source,
+    value: system.entries[key].value,
+    min: system.entries[key].min ?? null,
+    max: system.entries[key].max ?? null,
+    note: system.entries[key].note ?? '',
+  }));
+}
 
 const SERIES_LABELS = {
   blocks_per_second: '块吞吐',
@@ -227,6 +308,17 @@ export function aggregatesSeries(caseId) {
 
 export function caseTitle(caseId) {
   return CASES[caseId]?.title ?? caseId;
+}
+
+/** Labels of the origin of a case, shown next to its title. */
+export const ORIGIN_LABELS = {suite: '通用', custom: '自研'};
+
+/**
+ * Whether a case is a common benchmark suite or a measurement AxVisor or
+ * StarryOS implemented itself. A case the catalog does not know has none.
+ */
+export function caseOrigin(caseId) {
+  return CASES[caseId]?.origin ?? '';
 }
 
 export function caseDescription(caseId) {

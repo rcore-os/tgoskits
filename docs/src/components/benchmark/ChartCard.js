@@ -8,6 +8,7 @@ import {
   aggregateSeries,
   chartLines,
   compareSeries,
+  comparisonsFor,
   directionHint,
   formatUnit,
   summarizeComparisons,
@@ -49,26 +50,53 @@ export default function ChartCard({
   }));
 
   let lines = [];
-  let band = null;
   if (aggregated) {
-    const aggregated = aggregateSeries(visible.map((item) => item.series));
+    const values = aggregateSeries(visible.map((item) => item.series));
     const mean = compareSeries(
-      {id: `${group.id}|mean`, direction: group.direction, values: aggregated.mean},
+      {id: `${group.id}|mean`, direction: group.direction, values: values.mean},
       currentIndex,
     );
-    band = {
-      color: SERIES_COLORS[0],
-      mean: slice(aggregated.mean),
-      min: slice(aggregated.min),
-      max: slice(aggregated.max),
-      baseline: mean.baseline,
-      direction: group.direction,
-    };
+    // The mean, the minimum and the maximum are three lines; only the mean
+    // has a baseline, because only it is one measurement of the load.
+    lines = [
+      {
+        id: `${group.id}|mean`,
+        title: '均值',
+        color: SERIES_COLORS[0],
+        values: slice(values.mean),
+        baseline: mean.baseline,
+        direction: group.direction,
+        hidden: false,
+      },
+      {
+        id: `${group.id}|min`,
+        title: '最小',
+        color: SERIES_COLORS[1],
+        values: slice(values.min),
+        baseline: null,
+        direction: group.direction,
+        hidden: false,
+      },
+      {
+        id: `${group.id}|max`,
+        title: '最大',
+        color: SERIES_COLORS[2],
+        values: slice(values.max),
+        baseline: null,
+        direction: group.direction,
+        hidden: false,
+      },
+    ];
   } else {
     lines = series.filter((line) => !line.hidden);
   }
 
   const hint = directionHint(group.direction);
+  // Another system's measurement of the same parameter: a reference line in
+  // the chart of an aggregated group, or of the one series a chart shows.
+  const comparisons = aggregated
+    ? comparisonsFor(group.path)
+    : lines.flatMap((line) => comparisonsFor(line.id));
 
   return (
     <article className={styles.chartCard} id={chartAnchor(group.id)} tabIndex={-1}>
@@ -87,17 +115,17 @@ export default function ChartCard({
       <TrendChart
         builds={windowBuilds}
         lines={lines}
-        band={band}
+        comparisons={comparisons}
         currentId={currentId}
         unit={group.unit}
-        onToggle={onToggle}
-        legendLines={aggregated ? undefined : series}
+        onToggle={aggregated ? undefined : onToggle}
+        legendLines={aggregated ? lines : series}
       />
       {aggregated && (
         <p className={styles.chartMeta}>
           {group.aggregate
-            ? `该组的 ${visible.length} 条折线是同一负载的重复采样，图表显示它们的均值与最小–最大区间；逐项数值见表格视图。`
-            : `该组有 ${visible.length} 个指标，图表显示它们的均值与最小–最大区间；逐项数值见表格视图。`}
+            ? `该组的 ${visible.length} 条折线是同一负载的重复采样，图表用三条线表示它们的均值、最小值与最大值；逐项数值见表格视图。`
+            : `该组有 ${visible.length} 个指标，图表用三条线表示它们的均值、最小值与最大值；逐项数值见表格视图。`}
         </p>
       )}
     </article>

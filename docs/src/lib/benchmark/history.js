@@ -17,6 +17,7 @@
  */
 
 import {
+  UNIT_CONVERSIONS,
   aggregatesSeries,
   caseCategory,
   caseDefinition,
@@ -32,6 +33,27 @@ import {
 export const SOURCE_TITLES = {axvisor: 'AxVisor', starry: 'StarryOS'};
 
 const isFiniteNumber = (value) => typeof value === 'number' && Number.isFinite(value);
+
+/**
+ * Show a published unit as another one: the unit becomes the displayed one
+ * and every value is scaled, so charts, tables, alerts and exports all speak
+ * the same unit.
+ */
+function convertUnits(unitsByName, valuesByName) {
+  for (const [name, unit] of unitsByName) {
+    const conversion = UNIT_CONVERSIONS[unit];
+    if (!conversion) continue;
+    unitsByName.set(name, conversion.unit);
+    const values = valuesByName.get(name);
+    if (!values) continue;
+    for (let index = 0; index < values.length; index += 1) {
+      // Rounded, so a scaled value does not carry float noise into ratios.
+      if (isFiniteNumber(values[index])) {
+        values[index] = Number((values[index] * conversion.factor).toFixed(6));
+      }
+    }
+  }
+}
 
 function compareText(left, right) {
   if (left === right) return 0;
@@ -126,6 +148,8 @@ function buildSource(sourceId, entries) {
   for (const values of valuesByName.values()) {
     for (let index = values.length; index < builds.length; index += 1) values[index] = null;
   }
+
+  convertUnits(unitsByName, valuesByName);
 
   // Series order follows the newest build first, so the page shows the current
   // metric order and appends metrics that only older builds measured.

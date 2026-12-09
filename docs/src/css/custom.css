@@ -69,6 +69,8 @@ html[data-theme='dark'] {
   --bench-neutral-soft: #f8fafc;
   --bench-neutral-border: #cbd5e1;
   --bench-series-1: #0f766e;
+  /* Reference line of another system, e.g. rust-shyper. */
+  --bench-compare: #7c3aed;
   --bench-series-2: #4338ca;
   --bench-series-3: #0284c7;
   --bench-series-4: #7c3aed;
@@ -104,6 +106,7 @@ html[data-theme='dark'] {
   --bench-neutral-soft: rgba(203, 213, 225, 0.12);
   --bench-neutral-border: rgba(203, 213, 225, 0.3);
   --bench-series-1: #2dd4bf;
+  --bench-compare: #a78bfa;
   --bench-series-2: #818cf8;
   --bench-series-3: #38bdf8;
   --bench-series-4: #a78bfa;

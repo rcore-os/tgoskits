@@ -1,10 +1,15 @@
-import React from 'react';
+import React, {useMemo} from 'react';
 
 import styles from './styles.module.css';
 import ChartCard from './ChartCard';
-import {SummaryLine} from './Status';
+import {OriginTag, SummaryLine} from './Status';
 import {ComparisonTable, TrendTable} from './Tables';
-import {categoryTitle, summarizeComparisons} from '../../lib/benchmark/index.js';
+import {
+  categoryTitle,
+  formatUnit,
+  groupTitle,
+  summarizeComparisons,
+} from '../../lib/benchmark/index.js';
 
 const SOURCE_BASE = 'https://github.com/rcore-os/tgoskits/tree/main/';
 
@@ -28,12 +33,33 @@ export default function CaseSection({
   );
   const shared = {windowBuilds, windowStart, currentId, hidden};
 
+  // Charts of one measurement path belong together: the four percentiles of a
+  // wakeup scenario, the four block sizes of one direction. They keep the
+  // order of the case and get the title of their path.
+  const chartGroups = useMemo(() => {
+    const byPath = new Map();
+    for (const entry of groups) {
+      const path = entry.group.path;
+      if (!byPath.has(path)) {
+        byPath.set(path, {
+          path,
+          title: groupTitle(benchmarkCase.id, entry.group.subPath),
+          unit: entry.group.unit,
+          charts: [],
+        });
+      }
+      byPath.get(path).charts.push(entry);
+    }
+    return [...byPath.values()];
+  }, [groups, benchmarkCase.id]);
+
   return (
     <section className={styles.caseSection} id={`case-${benchmarkCase.id}`}>
       <header className={styles.caseHead}>
         <div className={styles.caseTitleRow}>
           <h3 className={styles.caseTitle}>{benchmarkCase.title}</h3>
           <span className={styles.caseCategory}>{categoryTitle(benchmarkCase.category)}</span>
+          <OriginTag caseId={benchmarkCase.id} />
           <span className={styles.caseId}>{benchmarkCase.id}</span>
         </div>
         <p className={styles.caseDescription}>{benchmarkCase.description}</p>
@@ -69,16 +95,28 @@ export default function CaseSection({
       </header>
 
       {view === 'charts' ? (
-        <div className={styles.chartGrid}>
-          {groups.map(({group, items}) => (
-            <ChartCard
-              key={group.id}
-              group={group}
-              items={items}
-              currentIndex={currentIndex}
-              onToggle={onToggle}
-              {...shared}
-            />
+        <div className={styles.chartGroups}>
+          {chartGroups.map((entry) => (
+            <section className={styles.chartGroup} key={entry.path}>
+              <header className={styles.chartGroupHead}>
+                <h4 className={styles.chartGroupTitle}>{entry.title}</h4>
+                <span className={styles.chartGroupMeta}>
+                  {entry.charts.length} 张图 · {formatUnit(entry.unit)}
+                </span>
+              </header>
+              <div className={styles.chartGrid}>
+                {entry.charts.map(({group, items}) => (
+                  <ChartCard
+                    key={group.id}
+                    group={group}
+                    items={items}
+                    currentIndex={currentIndex}
+                    onToggle={onToggle}
+                    {...shared}
+                  />
+                ))}
+              </div>
+            </section>
           ))}
         </div>
       ) : (

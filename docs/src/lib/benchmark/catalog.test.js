@@ -3,11 +3,15 @@ import assert from 'node:assert/strict';
 
 import {
   CASES,
+  COMPARISONS,
+  UNIT_CONVERSIONS,
   aggregatesSeries,
   caseCategory,
   caseDefinition,
+  caseOrigin,
   caseTitle,
   compareCaseIds,
+  comparisonsFor,
   describeProvenance,
   directionOf,
   groupDetails,
@@ -62,7 +66,7 @@ test('groupTitle prefers catalog titles and falls back to the metric path', () =
   assert.equal(groupTitle('wakeup', 'sched_yield_handoff/fifo'), 'sched_yield · 交接 · FIFO');
   assert.equal(groupTitle('block-rw', 'page'), 'page');
   assert.equal(groupTitle('unknown-case', 'a/b'), 'a');
-  assert.equal(groupTitle('vcpu-perf', ''), 'vCPU 工作吞吐');
+  assert.equal(groupTitle('vcpu-perf', ''), 'vCPU 整数运算吞吐');
   assert.equal(groupTitle('unknown-case', ''), 'unknown-case');
 });
 
@@ -76,7 +80,7 @@ test('groupTitleParts separates the group name from its profile details', () => 
   );
   assert.deepEqual(groupTitleParts('network-throughput', 'T01'), {title: 'T01', details: []});
   assert.deepEqual(groupTitleParts('unknown-case', 'a/b'), {title: 'a', details: ['b']});
-  assert.deepEqual(groupTitleParts('vcpu-perf', ''), {title: 'vCPU 工作吞吐', details: []});
+  assert.deepEqual(groupTitleParts('vcpu-perf', ''), {title: 'vCPU 整数运算吞吐', details: []});
   assert.deepEqual(groupDetails('block-rw', 'multitask/other-profile'), ['other-profile']);
 });
 
@@ -87,7 +91,7 @@ test('seriesLabel translates known metric suffixes only', () => {
 });
 
 test('case metadata falls back to derived values for unknown cases', () => {
-  assert.equal(caseTitle('sysbench'), 'sysbench CPU 矩阵');
+  assert.equal(caseTitle('sysbench'), 'sysbench CPU');
   assert.equal(caseCategory('sysbench'), 'cpu');
   assert.equal(caseTitle('brand-new'), 'brand-new');
   assert.equal(caseCategory('brand-new'), 'other');
@@ -108,7 +112,7 @@ test('the catalog only marks the repeated-sample case and the hidden case', () =
 
   // A disabled case stays in the catalog but never reaches the page.
   assert.equal(caseDefinition('tennis-yolo').disabled, true);
-  assert.equal(caseTitle('tennis-yolo'), 'TPU YOLO 推理');
+  assert.equal(caseTitle('tennis-yolo'), 'YOLOv8 TPU 推理');
   for (const caseId of Object.keys(CASES)) {
     if (caseId === 'tennis-yolo') continue;
     assert.equal(caseDefinition(caseId).disabled ?? false, false, caseId);
@@ -160,4 +164,50 @@ test('describeProvenance reports checks, environments and source directory', () 
   const unknown = describeProvenance('brand-new', checks);
   assert.deepEqual(unknown, {checks: [], environments: [], source: null});
   assert.deepEqual(describeProvenance('block-io', null).checks, []);
+});
+
+test('a published rate in MB/s is shown as Gbps', () => {
+  assert.deepEqual(UNIT_CONVERSIONS['MB/s'], {unit: 'Gbps', factor: 1 / 125});
+  assert.equal(directionOf('Gbps'), 'higher');
+});
+
+test('comparisonsFor returns the other systems that measured a parameter', () => {
+  const ivc = comparisonsFor('ivc-bench/send/256KiB');
+  assert.deepEqual(ivc.map((entry) => entry.id), ['rust-shyper']);
+  assert.equal(ivc[0].title, 'rust-shyper');
+  assert.equal(ivc[0].value, 3.251);
+  assert.ok(ivc[0].source.length > 0);
+
+  // The aggregated chart of the task-switch rounds is keyed by its group path.
+  assert.deepEqual(
+    comparisonsFor('task-switch/avg_cycles').map((entry) => entry.value),
+    [256],
+  );
+  // Every block size of both directions has a reference value.
+  for (const direction of ['send', 'receive']) {
+    for (const size of ['256KiB', '512KiB', '1MiB', '10MiB']) {
+      assert.equal(comparisonsFor(`ivc-bench/${direction}/${size}`).length, 1);
+    }
+  }
+
+  assert.deepEqual(comparisonsFor('sysbench/cpu-1'), []);
+  assert.deepEqual(comparisonsFor(''), []);
+  assert.deepEqual(comparisonsFor(undefined), []);
+  assert.ok(COMPARISONS.length > 0);
+});
+
+test('every catalog case says whether it is a common suite or our own', () => {
+  for (const [caseId, definition] of Object.entries(CASES)) {
+    assert.ok(
+      definition.origin === 'suite' || definition.origin === 'custom',
+      `${caseId} has no origin`,
+    );
+  }
+  assert.equal(caseOrigin('sysbench'), 'suite');
+  assert.equal(caseOrigin('hackbench'), 'suite');
+  assert.equal(caseOrigin('netstress'), 'suite');
+  assert.equal(caseOrigin('iperf3'), 'suite');
+  assert.equal(caseOrigin('ivc-bench'), 'custom');
+  assert.equal(caseOrigin('task-switch'), 'custom');
+  assert.equal(caseOrigin('brand-new'), '');
 });

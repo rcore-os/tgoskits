@@ -1,7 +1,7 @@
 import React from 'react';
 
 import styles from './styles.module.css';
-import {formatPercent} from '../../lib/benchmark/index.js';
+import {ORIGIN_LABELS, caseOrigin, formatPercent} from '../../lib/benchmark/index.js';
 
 export const STATUS_LABELS = {
   regressed: '退化',
@@ -50,6 +50,17 @@ export function StatusCounts({counts}) {
           {STATUS_LABELS[status]} {counts[status]}
         </span>
       ))}
+    </span>
+  );
+}
+
+/** 通用 suite or a measurement of our own, next to a case title. */
+export function OriginTag({caseId}) {
+  const origin = caseOrigin(caseId);
+  if (!origin) return null;
+  return (
+    <span className={styles.originTag} data-origin={origin}>
+      {ORIGIN_LABELS[origin] ?? origin}
     </span>
   );
 }

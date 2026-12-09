@@ -1,8 +1,14 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 
 import styles from './styles.module.css';
-import {formatPercent, formatTick, formatValue, niceScale} from '../../lib/benchmark/index.js';
-import {bandPath, isFiniteNumber, linePath} from '../../lib/benchmark/geometry.js';
+import {
+  formatNumber,
+  formatPercent,
+  formatTick,
+  formatValue,
+  niceScale,
+} from '../../lib/benchmark/index.js';
+import {isFiniteNumber, linePath} from '../../lib/benchmark/geometry.js';
 
 export const SERIES_COLORS = [
   'var(--bench-series-1)',
@@ -17,6 +23,37 @@ export const SERIES_COLORS = [
 
 const MARGIN = {top: 20, right: 16, bottom: 42, left: 52};
 const COMMIT_BASE = 'https://github.com/rcore-os/tgoskits/commit/';
+
+/** A reference value keeps the precision of the report it comes from. */
+const comparisonText = (value, unit) =>
+  unit === 'x1000' ? formatValue(value, unit) : formatNumber(value, 3);
+
+/**
+ * One reference line per measurement of another system: a single value, or
+ * the mean, the minimum and the maximum when the report gives a range.
+ */
+function comparisonLines(comparisons) {
+  return comparisons.flatMap((comparison) => {
+    const hasRange =
+      isFiniteNumber(comparison.min) && isFiniteNumber(comparison.max);
+    if (!hasRange) {
+      return [
+        {
+          key: comparison.id,
+          title: comparison.title,
+          value: comparison.value,
+          note: comparison.note,
+          source: comparison.source,
+        },
+      ];
+    }
+    return [
+      {key: `${comparison.id}-min`, title: `${comparison.title} 最小`, value: comparison.min},
+      {key: `${comparison.id}-mean`, title: `${comparison.title} 均值`, value: comparison.value},
+      {key: `${comparison.id}-max`, title: `${comparison.title} 最大`, value: comparison.max},
+    ].map((line) => ({...line, note: comparison.note, source: comparison.source}));
+  });
+}
 
 /**
  * A point is worse than the baseline when it sits on the bad side of it in the
@@ -36,19 +73,18 @@ function isWorseThanBaseline(value, baseline, direction) {
  * `lines` are the drawn `{id, title, color, values, direction, baseline,
  * hidden}` with values aligned to `builds`. `legendLines` defaults to `lines`
  * and may list more series, so a hidden series can still be switched back on
- * from the legend. `band` replaces the lines with an aggregated
- * `{color, mean, min, max, baseline, direction}` when a group has too many
- * series to read as lines.
+ * from the legend.
  *
  * Every line carries its own baseline, drawn as a dashed horizontal line in
- * the colour of the line, and the points that are worse than it are marked in
- * red. With every line switched off the frame, the axes and the legend stay,
- * so a series can be switched back on.
+ * the colour of the line and labelled with its value, and the points that are
+ * worse than it are marked in red. `comparisons` are measurements of other
+ * systems, drawn as solid reference lines. With every line switched off the
+ * frame, the axes and the legend stay, so a series can be switched back on.
  */
 export default function TrendChart({
   builds,
   lines,
-  band,
+  comparisons = [],
   currentId,
   unit,
   height = 240,
@@ -83,7 +119,8 @@ export default function TrendChart({
   );
 
   const allLines = legendLines ?? lines;
-  const allHidden = !band && lines.length === 0;
+  const allHidden = lines.length === 0;
+  const references = useMemo(() => comparisonLines(comparisons), [comparisons]);
 
   const scale = useMemo(() => {
     const values = [];
@@ -95,11 +132,8 @@ export default function TrendChart({
       // The baseline is drawn, so it has to fit inside the axis as well.
       push(line.baseline);
     }
-    if (band) {
-      for (const value of band.min) push(value);
-      for (const value of band.max) push(value);
-      push(band.baseline);
-    }
+    // A reference line has to fit inside the axis as well.
+    for (const reference of references) push(reference.value);
     if (values.length === 0) {
       // Every line is switched off: keep the range of all of them, so the
       // frame does not jump when the last line is hidden.
@@ -110,7 +144,7 @@ export default function TrendChart({
     }
     if (values.length === 0) return null;
     return niceScale(Math.min(...values), Math.max(...values), 5);
-  }, [lines, band, allLines]);
+  }, [lines, allLines, references]);
 
   const yAt = useCallback(
     (value) => {
@@ -171,10 +205,15 @@ export default function TrendChart({
         baseline: line.baseline,
       });
     }
-    if (band) {
-      rows.push({key: 'mean', title: '均值', color: band.color, value: band.mean[active], baseline: band.baseline});
-      rows.push({key: 'min', title: '最小', color: band.color, value: band.min[active], baseline: null});
-      rows.push({key: 'max', title: '最大', color: band.color, value: band.max[active], baseline: null});
+    for (const reference of references) {
+      rows.push({
+        key: `compare-${reference.key}`,
+        title: `${reference.title}（对比）`,
+        color: 'var(--bench-compare)',
+        value: reference.value,
+        baseline: null,
+        compare: true,
+      });
     }
   }
 
@@ -273,36 +312,45 @@ export default function TrendChart({
               </text>
             </>
           )}
-          {band && isFiniteNumber(band.baseline) && (
-            <line
-              className={styles.baselineLine}
-              x1={MARGIN.left}
-              x2={MARGIN.left + plotWidth}
-              y1={yAt(band.baseline)}
-              y2={yAt(band.baseline)}
-              style={{stroke: band.color}}
-            />
-          )}
           {lines.map((line) =>
             isFiniteNumber(line.baseline) ? (
-              <line
-                key={`baseline-${line.id}`}
-                className={styles.baselineLine}
-                x1={MARGIN.left}
-                x2={MARGIN.left + plotWidth}
-                y1={yAt(line.baseline)}
-                y2={yAt(line.baseline)}
-                style={{stroke: line.color}}
-              />
+              <g key={`baseline-${line.id}`}>
+                <line
+                  className={styles.baselineLine}
+                  x1={MARGIN.left}
+                  x2={MARGIN.left + plotWidth}
+                  y1={yAt(line.baseline)}
+                  y2={yAt(line.baseline)}
+                  style={{stroke: line.color}}
+                />
+                <text
+                  className={styles.baselineLabel}
+                  x={MARGIN.left + 4}
+                  y={yAt(line.baseline) - 5}
+                  style={{fill: line.color}}>
+                  基线 {formatValue(line.baseline, unit)}
+                </text>
+              </g>
             ) : null,
           )}
-          {band && (
-            <g>
-              <path className={styles.band} d={bandPath(band.min, band.max, xAt, yAt)} style={{fill: band.color}} />
-              <path className={styles.line} d={linePath(band.mean, xAt, yAt)} style={{stroke: band.color}} />
-              {renderPoints(band.mean, band.color, band.baseline, band.direction, 'band')}
+          {references.map((reference) => (
+            <g key={`compare-${reference.key}`}>
+              <line
+                className={styles.compareLine}
+                x1={MARGIN.left}
+                x2={MARGIN.left + plotWidth}
+                y1={yAt(reference.value)}
+                y2={yAt(reference.value)}
+              />
+              <text
+                className={styles.compareLabel}
+                x={MARGIN.left + plotWidth - 4}
+                y={yAt(reference.value) - 5}
+                textAnchor="end">
+                {reference.title} {comparisonText(reference.value, unit)}
+              </text>
             </g>
-          )}
+          ))}
           {lines.map((line) => (
             <g key={line.id}>
               <path className={styles.line} d={linePath(line.values, xAt, yAt)} style={{stroke: line.color}} />
@@ -339,7 +387,7 @@ export default function TrendChart({
               <div className={styles.tooltipRow} key={row.key}>
                 <span className={styles.swatch} style={{background: row.color}} />
                 <span className={styles.tooltipName}>{row.title}</span>
-                <span>{formatValue(row.value, unit)}</span>
+                <span>{row.compare ? comparisonText(row.value, unit) : formatValue(row.value, unit)}</span>
                 <span className={styles.tooltipDelta}>
                   {isFiniteNumber(row.value) && isFiniteNumber(row.baseline) && row.baseline !== 0
                     ? formatPercent((row.value - row.baseline) / Math.abs(row.baseline))
@@ -370,18 +418,6 @@ export default function TrendChart({
             </span>
           ),
         )}
-        {band && (
-          <>
-            <span className={styles.legendButton}>
-              <span className={styles.swatch} style={{background: band.color}} />
-              均值
-            </span>
-            <span className={styles.legendButton}>
-              <span className={styles.swatchBand} style={{background: band.color}} />
-              最小–最大
-            </span>
-          </>
-        )}
         <span className={styles.legendNote}>
           <span className={styles.swatchDashed} />
           虚线 = 基线
@@ -390,6 +426,15 @@ export default function TrendChart({
           <span className={styles.swatchDot} />
           红点 = 劣于基线
         </span>
+        {references.map((reference) => (
+          <span
+            className={styles.legendNote}
+            key={`legend-${reference.key}`}
+            title={[reference.note, reference.source].filter(Boolean).join(' · ')}>
+            <span className={styles.swatchCompare} />
+            {reference.title} = {comparisonText(reference.value, unit)}
+          </span>
+        ))}
       </div>
     </div>
   );

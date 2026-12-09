@@ -729,10 +729,6 @@
   stroke-linecap: round;
 }
 
-.band {
-  stroke: none;
-  opacity: 0.16;
-}
 
 .point {
   stroke: var(--bench-surface);
@@ -840,13 +836,6 @@
   border-radius: 2px;
 }
 
-.swatchBand {
-  flex: 0 0 auto;
-  width: 14px;
-  height: 8px;
-  border-radius: 2px;
-  opacity: 0.3;
-}
 
 .chartEmpty {
   display: grid;
@@ -861,6 +850,29 @@
   stroke-width: 1.5;
   stroke-dasharray: 6 4;
   opacity: 0.85;
+}
+
+/* Another system's measurement of the same parameter: a solid line, so it
+   never reads as one of the dashed baselines. */
+.compareLine {
+  fill: none;
+  stroke: var(--bench-compare);
+  stroke-width: 1.75;
+}
+
+.compareLabel {
+  fill: var(--bench-compare);
+  font-size: 11px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
+.swatchCompare {
+  flex: 0 0 auto;
+  width: 14px;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--bench-compare);
 }
 
 .pointBelow {
@@ -1632,4 +1644,73 @@
   overflow: hidden;
   clip-path: inset(50%);
   white-space: nowrap;
+}
+
+.baselineLabel {
+  font-size: 11px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.9;
+  /* A halo keeps the value readable where the label crosses a line. */
+  paint-order: stroke;
+  stroke: var(--bench-surface);
+  stroke-width: 3px;
+  stroke-linejoin: round;
+}
+
+/* 通用 suite or our own measurement, next to a case title. */
+.originTag {
+  display: inline-flex;
+  align-items: center;
+  margin-inline-start: 0.35rem;
+  padding: 0.05rem 0.4rem;
+  border: 1px solid var(--bench-border);
+  border-radius: 6px;
+  background: var(--bench-sunken);
+  color: var(--bench-muted);
+  font-size: 0.7rem;
+  font-weight: 600;
+  vertical-align: 0.08em;
+}
+
+.originTag[data-origin='suite'] {
+  border-color: color-mix(in srgb, var(--site-accent) 35%, transparent);
+  color: var(--site-accent);
+}
+
+/* Charts of one measurement path, e.g. the percentiles of one wakeup scenario. */
+.chartGroups {
+  display: grid;
+  gap: 1.25rem;
+  padding: 1.25rem 1.5rem 1.5rem;
+}
+
+.chartGroup {
+  display: grid;
+  gap: 0.75rem;
+}
+
+.chartGroupHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding-bottom: 0.35rem;
+  border-bottom: 1px solid var(--bench-border);
+}
+
+.chartGroupTitle {
+  margin: 0;
+  font-size: 0.98rem;
+}
+
+.chartGroupMeta {
+  color: var(--bench-muted);
+  font-size: 0.78rem;
+}
+
+/* The grid sits inside a group, which already pads the case. */
+.chartGroup .chartGrid {
+  padding: 0;
 }

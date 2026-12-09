@@ -2,7 +2,7 @@ import React, {useMemo} from 'react';
 
 import styles from './styles.module.css';
 import Sparkline from './Sparkline';
-import {StatusCounts} from './Status';
+import {OriginTag, StatusCounts} from './Status';
 import {
   CATEGORIES,
   caseCategory,
@@ -142,6 +142,7 @@ function CaseRow({row, onOpen}) {
         {row.title !== row.caseId && (
           <span className={`${styles.caseId} ${styles.boardCaseId}`}>{row.caseId}</span>
         )}
+        <OriginTag caseId={row.caseId} />
       </td>
       <td>
         <span className={styles.caseCategory}>{categoryTitle(row.category)}</span>

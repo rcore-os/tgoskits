@@ -14,12 +14,17 @@ export {
   BOARDS,
   CASES,
   CATEGORIES,
+  COMPARISONS,
+  ORIGIN_LABELS,
+  UNIT_CONVERSIONS,
   caseCategory,
   caseDefinition,
   caseDescription,
+  caseOrigin,
   caseTitle,
   categoryTitle,
   compareCaseIds,
+  comparisonsFor,
   describeProvenance,
   directionOf,
   groupDetails,
@@ -48,7 +53,7 @@ export {
   formatValue,
   niceScale,
 } from './format.js';
-export {bandPath, chartAnchor, isFiniteNumber, linePath} from './geometry.js';
+export {chartAnchor, isFiniteNumber, linePath} from './geometry.js';
 export {
   SOURCE_TITLES,
   buildIndex,
