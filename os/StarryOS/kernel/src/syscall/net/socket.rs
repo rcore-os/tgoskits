@@ -63,6 +63,10 @@ pub fn sys_socket(
         return socket.add_to_fd_table(cloexec).map(|fd| fd as isize);
     }
 
+    if domain == AF_UNIX {
+        validate_unix_protocol(proto)?;
+    }
+
     let unix_credentials = Socket::current_unix_credentials();
     let ip_domain = if domain == AF_INET || domain == AF_INET6 {
         domain
@@ -315,6 +319,10 @@ pub fn sys_socketpair(
             if domain != AF_UNIX {
                 return Err(StarryError::from(Errno::EAFNOSUPPORT));
             }
+            if ty >= SOCK_MAX {
+                return Err(StarryError::InvalidInput);
+            }
+            validate_unix_protocol(proto)?;
 
             let credentials = Socket::current_unix_credentials();
             let (sock1, sock2) = match ty {
@@ -361,4 +369,12 @@ pub fn sys_socketpair(
     first.install();
     second.install();
     Ok(0)
+}
+
+fn validate_unix_protocol(protocol: u32) -> StarryResult<()> {
+    // Linux accepts PF_UNIX as a legacy protocol number in addition to zero.
+    if protocol != 0 && protocol != AF_UNIX {
+        return Err(StarryError::from(Errno::EPROTONOSUPPORT));
+    }
+    Ok(())
 }
