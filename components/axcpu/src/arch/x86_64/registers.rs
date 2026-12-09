@@ -22,6 +22,9 @@ pub use super::{
     msr::Msr,
 };
 
+/// Owned user FP state image used by the runtime capture/replace/reset paths.
+pub type UserFpState = UserXstate;
+
 /// Installs the kernel GS base without requiring FSGSBASE support.
 ///
 /// # Safety

@@ -412,13 +412,16 @@ pub fn sys_rt_sigreturn(
     #[cfg(target_arch = "aarch64")]
     {
         let restored = current.as_thread().signal().restore(&mut user_memory, uctx);
-        if restored.is_err() {
-            // Mirror x86_64: an invalid sigreturn frame resets the task FP state.
-            ax_cpu::registers::FpState::default().restore();
-        }
-        match restored? {
-            Some(state) => state.restore(),
-            None => ax_cpu::registers::FpState::default().restore(),
+        match restored {
+            Ok(state) => ax_runtime::thread::replace_current_user_fp_state(state)?,
+            Err(_) => {
+                // A frame that fails Linux UABI validation is a synchronous
+                // fatal fault: consume the one-shot sigreturn check block and
+                // force-deliver SIGSEGV — never a plain errno, and never an FP
+                // reset that would mask the corrupted frame.
+                current.as_thread().unblock_next_signal_check();
+                crate::task::raise_signal_fatal(SignalInfo::new_kernel(Signo::SIGSEGV), uctx)?;
+            }
         }
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]

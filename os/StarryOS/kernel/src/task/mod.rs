@@ -64,6 +64,7 @@ pub(crate) use self::{
     pid::*,
     process_identity::*,
     process_memory::{PreparedProcessMemory, scheduler_address_space},
+    signal::raise_signal_fatal,
 };
 use crate::{
     mm::MmHandle,

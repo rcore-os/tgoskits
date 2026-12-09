@@ -516,9 +516,13 @@ pub(super) fn inherit_current_user_fp_state(child_context: usize) {
     ax_cpu::interrupt::enable_irqs();
 }
 
-#[cfg(all(target_arch = "x86_64", feature = "fp-simd", feature = "uspace"))]
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    feature = "fp-simd",
+    feature = "uspace"
+))]
 pub(super) fn capture_current_user_fp_state()
--> Result<ax_hal::cpu::registers::UserXstate, TaskError> {
+-> Result<ax_hal::cpu::registers::UserFpState, TaskError> {
     if !ax_cpu::interrupt::irqs_enabled() || ax_hal::irq::in_irq_context() {
         return Err(TaskError::UnsafeContext);
     }
@@ -538,9 +542,13 @@ pub(super) fn capture_current_user_fp_state()
     result
 }
 
-#[cfg(all(target_arch = "x86_64", feature = "fp-simd", feature = "uspace"))]
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    feature = "fp-simd",
+    feature = "uspace"
+))]
 pub(super) fn replace_current_user_fp_state(
-    state: ax_hal::cpu::registers::UserXstate,
+    state: ax_hal::cpu::registers::UserFpState,
 ) -> Result<(), TaskError> {
     if !ax_cpu::interrupt::irqs_enabled() || ax_hal::irq::in_irq_context() {
         return Err(TaskError::UnsafeContext);
@@ -564,7 +572,11 @@ pub(super) fn replace_current_user_fp_state(
 }
 
 pub(super) fn reset_current_user_fp_state() -> Result<(), TaskError> {
-    #[cfg(all(target_arch = "x86_64", feature = "fp-simd", feature = "uspace"))]
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        feature = "fp-simd",
+        feature = "uspace"
+    ))]
     {
         if !ax_cpu::interrupt::irqs_enabled() || ax_hal::irq::in_irq_context() {
             return Err(TaskError::UnsafeContext);
@@ -585,7 +597,11 @@ pub(super) fn reset_current_user_fp_state() -> Result<(), TaskError> {
         ax_cpu::interrupt::enable_irqs();
         result
     }
-    #[cfg(not(all(target_arch = "x86_64", feature = "fp-simd", feature = "uspace")))]
+    #[cfg(not(all(
+        any(target_arch = "x86_64", target_arch = "aarch64"),
+        feature = "fp-simd",
+        feature = "uspace"
+    )))]
     {
         Ok(())
     }
