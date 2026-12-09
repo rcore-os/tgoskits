@@ -140,8 +140,7 @@ Linux 和 StarryOS 单客户机交互启动通过 `/usr/bin/setsid --fork --wait
 
 双客户机 `aka-starry-shell/configs/starry-smp1.toml` 也通过相同的 `setsid` 参数建立
 StarryOS 控制终端。其 `/usr/bin/setsid` 必须位于独立客户机根盘内部；
-宿主或原生 Linux 上的工具不能代替该依赖。此调整只涉及 StarryOS Shell 启动，
-Zephyr 的 UART6 执行器分配和 IVC 配置保持各自原有契约。
+宿主或原生 Linux 上的工具不能代替该依赖。Zephyr 的执行器串口使用分配给该客户机的 UART6。
 
 两个应用默认 `board_type = "BallPick-Robot"`，宿主使用 `/dev/mmcblk0p2`，
 客户机通过 `virtio-blk` 挂载自己的 ext4 镜像，Linux 根设备为 `/dev/vda`，

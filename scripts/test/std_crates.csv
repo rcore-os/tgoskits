@@ -75,7 +75,7 @@ axdevice
 riscv_vplic
 x86_vlapic
 axhvc
-axivc
+axivshmem
 axvirtio-blk
 axvirtio-common
 axvirtio-net

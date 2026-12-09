@@ -612,7 +612,7 @@ fn reset_irq_cleanup_failure_stays_closed_until_teardown_retries_withdrawal() {
 }
 
 #[test]
-fn binding_callback_can_reenter_lifecycle_without_holding_its_lock() {
+fn binding_and_config_callbacks_can_reenter_lifecycle_without_holding_its_lock() {
     let function_id = DeviceNodeId::new("reentrant-endpoint").unwrap();
     let mut builder = PciTopologyBuilder::new();
     builder
@@ -622,6 +622,7 @@ fn binding_callback_can_reenter_lifecycle_without_holding_its_lock() {
         ))
         .unwrap();
     let topology = Arc::new(builder.resolve(0xc000_0000..0xc100_0000).unwrap());
+    let bdf = topology.function(&function_id).unwrap().bdf();
     let binding = Arc::new(PciRootBinding::new(
         DeviceNodeId::new("host").unwrap(),
         Arc::new(PciRootState::new(topology)),
@@ -633,6 +634,9 @@ fn binding_callback_can_reenter_lifecycle_without_holding_its_lock() {
 
     let lease = binding
         .bind_registered(&function_id, DeviceId::new(7), function, &mut grants)
+        .unwrap();
+    binding
+        .write_config(bdf, ConfigOffset::new(4).unwrap(), AccessWidth::Word, 0x2)
         .unwrap();
     drop(lease);
 }

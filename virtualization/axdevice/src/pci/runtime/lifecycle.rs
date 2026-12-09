@@ -382,6 +382,8 @@ pub struct PciRootBinding {
     admission_open_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
     completion_closing_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    config_commit_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 pub(super) struct PendingIrqWithdrawal {
@@ -408,6 +410,8 @@ impl PciRootBinding {
             admission_open_hook: Mutex::new(None),
             #[cfg(test)]
             completion_closing_hook: Mutex::new(None),
+            #[cfg(test)]
+            config_commit_hook: Mutex::new(None),
         }
     }
 
@@ -429,6 +433,11 @@ impl PciRootBinding {
     #[cfg(test)]
     pub(super) fn set_completion_closing_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
         *self.completion_closing_hook.lock() = Some(hook);
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_config_commit_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *self.config_commit_hook.lock() = Some(hook);
     }
 
     #[cfg(test)]
@@ -484,6 +493,14 @@ impl PciRootBinding {
 
     #[cfg(not(test))]
     fn notify_completion_closing(&self) {}
+
+    #[cfg(test)]
+    pub(super) fn notify_config_commit_hook(&self) {
+        let hook = self.config_commit_hook.lock().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
 
     /// Returns the host graph identity publishing this service.
     pub const fn host(&self) -> &DeviceNodeId {

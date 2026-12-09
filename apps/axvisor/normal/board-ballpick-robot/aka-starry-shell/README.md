@@ -2,7 +2,9 @@
 
 ## 测试用途
 
-在连接相机和控制设备的目标板卡上，由 StarryOS 执行相机采集、NPU 感知和控制流程，Zephyr shell 运行 AKA 控制端，驱动经 UART6 连接的车轮和机械臂等控制设备。验证一轮业务完整执行及 IVC 数据交互。
+在连接相机和控制设备的目标板卡上，由 StarryOS 执行相机采集、NPU 感知和控制流程，Zephyr shell 运行 AKA 控制端，驱动经 UART6 连接的车轮和机械臂等控制设备。验证一轮业务完整执行及 IVSHMEM 数据交互。
+
+两份 VM 配置通过 `ivshmem-pci` group 9 连接 StarryOS（peer 0）和 Zephyr（peer 1）。`aka-rk3588` 的感知程序和 `orangepi_robot_control` 固件需要适配公共 `ivshmem.h`，并随 TGOSImages 的磁盘、固件和配套 DTB 部署。旧版资产依赖发布/订阅接口，当前缺少配套新产物的业务验收记录。
 
 本例需要配套相机、UART6 连接的控制设备和这台机器的真实校准参数。仅进入两个客户机的 shell 不构成完成测试，完整通过标准见「判定」节。
 
@@ -90,11 +92,11 @@ vm console 2
 
 ## 场景 1：业务联调
 
-先在 Zephyr 启动控制线程并确认状态，再在 StarryOS 启动感知工作负载。两端共享 IVC 协议，顺序和业务状态都参与最终判定。
+先在 Zephyr 启动控制线程并确认状态，再在 StarryOS 启动感知工作负载。两端共享 IVSHMEM 协议，顺序和业务状态都参与最终判定。
 
 ### 启动 Zephyr 控制端
 
-控制端是 StarryOS 侧工作负载的对端，要先于「执行一轮 AKA」节的工作负载启动。`aka run` 在独立线程中启动机器人控制程序——aka-rk3588 仓库的 `orangepi_robot_control`，构建时链入 Zephyr shell 镜像：它从 IVC 通道接收 StarryOS 侧的指令，经 UART6 驱动车轮和机械臂，启动后先等待 30 秒稳定期（`settle_ms=30000`）再进入控制循环。`aka status` 查询该线程的状态和结果码。在 `zephyr:~$` 提示符下执行：
+控制端是 StarryOS 侧工作负载的对端，要先于「执行一轮 AKA」节的工作负载启动。`aka run` 在独立线程中启动机器人控制程序——aka-rk3588 仓库的 `orangepi_robot_control`，构建时链入 Zephyr shell 镜像：它从 IVSHMEM 通道接收 StarryOS 侧的指令，经 UART6 驱动车轮和机械臂，启动后先等待 30 秒稳定期（`settle_ms=30000`）再进入控制循环。`aka status` 查询该线程的状态和结果码。在 `zephyr:~$` 提示符下执行：
 
 ```text
 aka run
@@ -155,11 +157,11 @@ DUAL_PICK_CI_CHECK_PASS min_fps=0.01
 AKA_RESULT exit=0
 ```
 
-完整判定包括31项控制检查、两个感知窗口、工作负载至少运行62000 ms、应用正常退出、清理完成及 IVC dropped=0。检查脚本返回非零、设备初始化失败或中途退出，都不能记为通过。
+完整判定包括31项控制检查、两个感知窗口、工作负载至少运行62000 ms、应用正常退出、清理完成及 IVSHMEM dropped=0。检查脚本返回非零、设备初始化失败或中途退出，都不能记为通过。
 
 ## 结束
 
-完成后按 Ctrl+X、h 返回 AxVisor，按 Ctrl+A、x 退出板卡会话。再次运行前使用板卡复位流程：该场景包含设备直通和 IVC 端点，`vm stop/reset/delete` 不能替代板级复位来回收设备。
+完成后按 Ctrl+X、h 返回 AxVisor，按 Ctrl+A、x 退出板卡会话。再次运行前使用板卡复位流程：该场景包含设备直通和 IVSHMEM 端点，`vm stop/reset/delete` 不能替代板级复位来回收设备。
 
 ## 自动执行（可选）
 
