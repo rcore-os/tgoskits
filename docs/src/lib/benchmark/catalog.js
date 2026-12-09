@@ -191,7 +191,9 @@ const HIGHER_IS_BETTER = new Set([
   'MiB/s',
   'Mbps',
   'Gbps',
+  '×',
   'blocks/s',
+  'ops/s',
   'events/s',
   'frames/s',
   'inferences/s',
@@ -203,10 +205,16 @@ const LOWER_IS_BETTER = new Set(['ns', 'us', 'ms', 's', 'cycles']);
 /**
  * Units the page shows instead of the published one, with the factor that
  * converts a value. `1 Gbps = 125 MB/s`, so a rate published in MB/s reads
- * as Gbps on the page, in charts, tables and exports alike.
+ * as Gbps on the page; a speed-up published as `x1000` (the ratio times
+ * 1000) reads as the ratio itself; and the vCPU workload publishes blocks per
+ * second, where one block is 256 rounds of three xor-shift operations, so it
+ * reads as operations per second. Charts, tables, alerts and exports all use
+ * the converted unit.
  */
 export const UNIT_CONVERSIONS = {
   'MB/s': {unit: 'Gbps', factor: 1 / 125},
+  x1000: {unit: '×', factor: 1 / 1000},
+  'blocks/s': {unit: 'ops/s', factor: 768},
 };
 
 /**
@@ -266,7 +274,7 @@ export function comparisonsFor(key) {
 }
 
 const SERIES_LABELS = {
-  blocks_per_second: '块吞吐',
+  blocks_per_second: '整数运算吞吐',
   write_mib_s: '写入',
   read_mib_s: '读取',
   elapsed: '耗时',

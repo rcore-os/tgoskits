@@ -20,10 +20,10 @@ export function formatNumber(value, digits = 2) {
   return formatter(digits).format(value);
 }
 
-/** A metric value in its unit; `x1000` speedups are shown as a multiplier. */
+/** A metric value in its unit; a speed-up ratio is shown as a multiplier. */
 export function formatValue(value, unit) {
   if (!isFiniteNumber(value)) return '—';
-  if (unit === 'x1000') return `${formatNumber(value / 1000, 3)}×`;
+  if (unit === '×') return `${formatNumber(value, 3)}×`;
   return formatNumber(value);
 }
 
@@ -52,7 +52,7 @@ export function formatPercent(ratio, digits = 1) {
 }
 
 export function formatUnit(unit) {
-  return unit === 'x1000' ? '加速比 ×1000' : unit;
+  return unit === '×' ? '加速比（倍）' : unit;
 }
 
 export function directionHint(direction) {

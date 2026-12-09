@@ -26,7 +26,7 @@ const COMMIT_BASE = 'https://github.com/rcore-os/tgoskits/commit/';
 
 /** A reference value keeps the precision of the report it comes from. */
 const comparisonText = (value, unit) =>
-  unit === 'x1000' ? formatValue(value, unit) : formatNumber(value, 3);
+  unit === '×' ? formatValue(value, unit) : formatNumber(value, 3);
 
 /**
  * One reference line per measurement of another system: a single value, or

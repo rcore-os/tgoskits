@@ -49,7 +49,7 @@ const checks = [
 ];
 
 test('directionOf maps throughput units to higher and latency units to lower', () => {
-  for (const unit of ['MB/s', 'MiB/s', 'Mbps', 'blocks/s', 'events/s', 'frames/s', 'inferences/s', 'x1000']) {
+  for (const unit of ['MB/s', 'MiB/s', 'Mbps', 'blocks/s', 'events/s', 'frames/s', 'inferences/s', '×', 'ops/s']) {
     assert.equal(directionOf(unit), 'higher', unit);
   }
   for (const unit of ['ns', 'us', 'ms', 's', 'cycles']) {

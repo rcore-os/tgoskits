@@ -62,7 +62,10 @@ test('normalizeHistory sorts builds and keeps one entry per source', () => {
 test('series values align with builds and keep gaps as null', () => {
   const [axvisor] = normalizeHistory(raw);
   const vcpu = axvisor.seriesById.get('vcpu-perf/blocks_per_second');
-  assert.deepEqual(vcpu.values, [1, 2]);
+  // One block is 768 xor-shift operations, so blocks/s reads as ops/s.
+  assert.deepEqual(vcpu.values, [768, 1536]);
+  assert.equal(vcpu.unit, 'ops/s');
+  assert.equal(vcpu.direction, 'higher');
   const ivc = axvisor.seriesById.get('ivc-bench/send/256KiB');
   // 1 MB/s is shown as Gbps: 1 / 125.
   assert.deepEqual(ivc.values, [1 / 125, null]);

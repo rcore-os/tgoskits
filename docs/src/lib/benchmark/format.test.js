@@ -21,9 +21,9 @@ test('formatNumber groups thousands and keeps the requested precision', () => {
   assert.equal(formatNumber(Infinity), '—');
 });
 
-test('formatValue renders x1000 speedups as a multiplier', () => {
-  assert.equal(formatValue(1429, 'x1000'), '1.429×');
-  assert.equal(formatValue(549, 'x1000'), '0.549×');
+test('formatValue renders a speed-up ratio as a multiplier', () => {
+  assert.equal(formatValue(1.429, '×'), '1.429×');
+  assert.equal(formatValue(0.549, '×'), '0.549×');
   assert.equal(formatValue(2269.89, 'MB/s'), '2,269.89');
   assert.equal(formatValue(null, 'ns'), '—');
 });
@@ -48,7 +48,7 @@ test('formatPercent signs the change and uses a real minus sign', () => {
 });
 
 test('unit and direction labels describe how to read a chart', () => {
-  assert.equal(formatUnit('x1000'), '加速比 ×1000');
+  assert.equal(formatUnit('×'), '加速比（倍）');
   assert.equal(formatUnit('ns'), 'ns');
   assert.equal(directionHint('higher'), '↑ 越高越好');
   assert.equal(directionHint('lower'), '↓ 越低越好');
