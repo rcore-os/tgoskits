@@ -10,7 +10,7 @@
 //! `RECOVER`. The sweeps cut the power at every device operation of a freeze
 //! and of the first change after it, and mount each image that remains.
 
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use rsext4::{endian::DiskFormat, superblock::Ext4Superblock, *};
 
@@ -276,6 +276,31 @@ impl Device {
     }
 }
 
+/// Every endpoint shares the one medium, so a detached read sees what the
+/// mount sees.
+impl ForkBlockIo for Device {
+    fn fork_io(&self) -> Ext4Result<Self> {
+        Ok(self.clone())
+    }
+}
+
+/// The mount's own cache, consulted the way a caller of the prepared read
+/// path does between its phases.
+struct Visible<'a>(&'a mut Mount);
+
+impl InodeReadCache for Visible<'_> {
+    fn visible(&mut self, request: &InodeBlockRequest) -> Ext4Result<Option<Arc<Vec<u8>>>> {
+        self.0.inode_read_block_image(request)
+    }
+
+    fn visible_data(
+        &mut self,
+        request: &InodeDataRequest,
+    ) -> Ext4Result<Vec<Option<Arc<Vec<u8>>>>> {
+        self.0.inode_read_data_images(request)
+    }
+}
+
 impl BlockIo for Device {
     fn read(&mut self, output: &mut [u8], sector: SectorId, _count: u32) -> Ext4Result<()> {
         let storage = self.0.borrow();
@@ -514,6 +539,112 @@ fn reads_and_syncs_leave_a_frozen_volume_clean() {
     assert_eq!(device.durable(), frozen_bytes);
     filesystem.unmount().unwrap();
     assert_clean(&device, "unmounted after a freeze");
+}
+
+/// Reads `name` through the prepared read path: prepare under the mount,
+/// execute outside it, then finish under it again.
+fn prepared_file_bytes(filesystem: &mut Mount, name: &[u8]) -> Vec<u8> {
+    let root = filesystem.root_inode();
+    let number = filesystem
+        .lookup_child_number(root, FileName::new(name).unwrap())
+        .unwrap()
+        .unwrap();
+    let mut preparation = filesystem.prepare_inode_read(number, 0, 64).unwrap();
+    loop {
+        match preparation {
+            InodeReadPreparation::Inode(load) => {
+                preparation = filesystem
+                    .finish_read_inode_load(load.execute(), 0, 64)
+                    .unwrap()
+                    .unwrap();
+            }
+            InodeReadPreparation::Read(read) => {
+                let completed = read.execute(&mut Visible(filesystem));
+                let validated = filesystem
+                    .finish_inode_read(&completed, 64)
+                    .unwrap()
+                    .unwrap();
+                let mut bytes = vec![0; 64];
+                let length = validated.copy_to(&mut bytes).unwrap();
+                bytes.truncate(length);
+                return bytes;
+            }
+            other => panic!("expected an independent read, got {other:?}"),
+        }
+    }
+}
+
+/// A read through the prepared path does not undo a freeze either.
+#[test]
+fn a_prepared_read_leaves_a_frozen_volume_clean() {
+    let base = base_image(true);
+    let (device, mut filesystem) = frozen(&base, true);
+    let frozen_bytes = device.durable();
+    device.record();
+    assert_eq!(prepared_file_bytes(&mut filesystem, KEPT), KEPT_BYTES);
+    filesystem.sync().unwrap();
+    assert_eq!(filesystem.freeze().unwrap(), FreezeOutcome::Clean);
+    assert!(filesystem.is_frozen());
+    assert!(device.superblock_writes().is_empty());
+    assert_eq!(device.journal_writes(), 0);
+    assert_eq!(device.durable(), frozen_bytes);
+    filesystem.unmount().unwrap();
+    assert_clean(&device, "unmounted after a prepared read");
+}
+
+/// A volume formatted without a journal has no log to drain or replay, so a
+/// freeze only commits and the volume is never frozen.
+#[test]
+fn freeze_without_a_journal_only_commits() {
+    let mut bytes = base_image(true);
+    let mut superblock = superblock_of(&bytes);
+    superblock.s_feature_compat &= !Ext4Superblock::EXT4_FEATURE_COMPAT_HAS_JOURNAL;
+    superblock.s_journal_inum = 0;
+    superblock.update_checksum();
+    superblock.to_disk_bytes(&mut bytes[SUPERBLOCK_RANGE]);
+    let device = Device::new(bytes, true);
+    let mut filesystem = mount(&device);
+    create_file(&mut filesystem, PENDING, PENDING_BYTES).unwrap();
+    assert_eq!(filesystem.freeze().unwrap(), FreezeOutcome::Committed);
+    assert!(!filesystem.is_frozen());
+    assert_eq!(
+        file_bytes(&mut filesystem, PENDING).as_deref(),
+        Some(PENDING_BYTES)
+    );
+    filesystem.unmount().unwrap();
+}
+
+/// Data a prepared write has not yet published is not on the medium, so a
+/// freeze refuses until the write finishes, and then succeeds.
+#[test]
+fn freeze_refuses_while_a_data_write_is_in_flight() {
+    let base = base_image(true);
+    let device = Device::new(base, true);
+    let mut filesystem = mount(&device);
+    filesystem.use_shared_device_cache().unwrap();
+    let root = filesystem.root_inode();
+    let number = filesystem
+        .lookup_child_number(root, FileName::new(KEPT).unwrap())
+        .unwrap()
+        .unwrap();
+    let mut receipt = filesystem
+        .prepare_inode_write(number, 0, KEPT_BYTES)
+        .unwrap()
+        .expect("an independent write")
+        .execute();
+    let error = filesystem.freeze().unwrap_err();
+    assert_eq!(error.kind(), Ext4ErrorKind::Busy);
+    assert_eq!(
+        error.context(),
+        Some(ErrorContext::Operation {
+            op: "filesystem:data_write_pending"
+        })
+    );
+    assert!(!filesystem.is_frozen());
+    filesystem.finish_inode_write(&mut receipt).unwrap();
+    assert_eq!(filesystem.freeze().unwrap(), FreezeOutcome::Clean);
+    assert_clean(&device, "after the write finished");
+    filesystem.unmount().unwrap();
 }
 
 /// An orphan under a clean superblock would not be reaped at the next mount,

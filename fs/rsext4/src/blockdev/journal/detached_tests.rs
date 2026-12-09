@@ -394,6 +394,8 @@ fn frozen_journal_refuses_to_write_the_log() {
         journal.commit().unwrap_err(),
         journal.commit_for_filesystem_sync().unwrap_err(),
         journal.prepare_commit().unwrap_err(),
+        journal.prepare_commit_for_checkpoint().unwrap_err(),
+        journal.umount_commit().unwrap_err(),
     ] {
         assert_eq!(error.kind(), Ext4ErrorKind::Busy);
         assert_eq!(

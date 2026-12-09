@@ -26,10 +26,16 @@ where
     /// unmount would, so that losing power next needs no journal replay.
     ///
     /// It commits every transaction, checkpoints it home and writes a
-    /// superblock with `RECOVER` clear. The mount stays writable: the next
-    /// change writes `RECOVER` back to the superblock with a Force Unit
-    /// Access write before anything reaches the journal. Reads after a freeze
-    /// leave access times as they are, so only a change undoes it.
+    /// superblock with `RECOVER` clear and the valid flag set, as an unmount
+    /// leaves it, so that `e2fsck -p` finds the volume clean instead of
+    /// forcing a full check. Linux leaves the valid flag clear on a frozen
+    /// mounted volume.
+    ///
+    /// The mount stays writable: the next change writes `RECOVER` back to the
+    /// superblock, with a Force Unit Access write or, on a device without
+    /// one, a write followed by a flush, before anything reaches the journal.
+    /// Reads after a freeze leave access times as they are, so only a change
+    /// undoes it.
     ///
     /// # Errors
     /// Refuses a read-only mount, a mount with data writes in flight and a
