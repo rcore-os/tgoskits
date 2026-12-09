@@ -110,6 +110,16 @@ extract_rootfs() {
     debugfs -R "rdump / $staging_root" "$rootfs" >/dev/null
 }
 
+log_apk_repositories() {
+    local repositories="$staging_root/etc/apk/repositories"
+    echo "redis prebuild apk repositories: $repositories"
+    if [[ ! -f "$repositories" ]]; then
+        echo "error: staging root has no $repositories" >&2
+        exit 1
+    fi
+    cat "$repositories"
+}
+
 install_redis_package() {
     run_guest_apk add redis
 }
@@ -191,5 +201,6 @@ require_env STARRY_ARCH "$arch"
 
 ensure_host_packages
 extract_rootfs
+log_apk_repositories
 install_redis_package
 populate_overlay
