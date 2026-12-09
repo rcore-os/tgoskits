@@ -1,0 +1,336 @@
+use alloc::{string::String, sync::Arc};
+use core::{any::Any, ops::ControlFlow};
+use std::sync::Mutex;
+
+use axfs_ng_vfs::{
+    AccessPolicy, CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
+    DirectoryCursor, FileNode, Filesystem, FilesystemOps, InstalledEntry, Metadata, MetadataUpdate,
+    MountNamespace, Mountpoint, NodeOps, NodePermission, NodeType, PinnedLocation, Reference,
+    RenameOptions, TerminalSlotError, VfsError, VfsResult, WeakDirEntry,
+    path::{Path, ValidatedName},
+    tree::{SimpleFile, SimpleFs, SimpleFsNode},
+};
+
+use super::{FsContext, OpenOptions, ResolveFlags, WalkTarget, credentials};
+
+fn regular_create() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.read(true).create(true).direct(true);
+    options.no_follow = true;
+    options.mode = 0o600;
+    options.user = Some((1000, 1000));
+    options
+}
+
+fn namespace(fs: &FsContext) -> Arc<MountNamespace> {
+    #[cfg(feature = "vfs")]
+    {
+        fs.mount_namespace().clone()
+    }
+    #[cfg(not(feature = "vfs"))]
+    {
+        MountNamespace::from_location(fs.root_dir())
+    }
+}
+
+fn prepare(
+    fs: &FsContext,
+    options: &OpenOptions,
+    path: &str,
+    policy: &dyn AccessPolicy,
+) -> WalkTarget {
+    match options
+        .prepare_open(
+            fs,
+            Path::new(path),
+            policy,
+            ResolveFlags::empty(),
+            fs.link_resolver().as_mut(),
+        )
+        .unwrap()
+    {
+        ControlFlow::Continue(target) => target,
+        ControlFlow::Break(never) => match never {},
+    }
+}
+
+// The fixture consumes the original missing observation, not a fresh lookup
+// calculated from the requested pathname. Return all error classes unchanged.
+fn create_prepared(
+    ns: &MountNamespace,
+    target: &WalkTarget,
+    options: &OpenOptions,
+    policy: &dyn AccessPolicy,
+) -> Result<PinnedLocation, TerminalSlotError> {
+    let WalkTarget::Missing { parent, name } = target else {
+        panic!("expected a missing final name");
+    };
+    let (uid, gid) = options.user.unwrap();
+    let attr = CreateAttr::new(
+        NodePermission::from_bits_truncate(options.mode as _),
+        uid,
+        gid,
+    );
+    ns.terminal_observation(parent, name, None)?
+        .create_missing(attr, policy)
+}
+
+#[test]
+fn prepared_terminal_slot_creates_and_opens_only_the_observed_binding() {
+    let root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
+    let parent = root
+        .create(
+            "dir",
+            CreateSpec::Directory,
+            CreateAttr::new(NodePermission::from_bits_truncate(0o755), 1000, 1000),
+        )
+        .unwrap();
+    let fs = FsContext::new(root).unwrap();
+    let ns = namespace(&fs);
+    let options = regular_create();
+    let owner = credentials(1000, 1000, &[]);
+    let reader = credentials(2000, 2000, &[]);
+    let path = "dir/slot";
+
+    let denied = prepare(&fs, &options, path, &reader);
+    assert_eq!(
+        create_prepared(&ns, &denied, &options, &reader).unwrap_err(),
+        TerminalSlotError::Rejected(VfsError::PermissionDenied)
+    );
+    let missing = prepare(&fs, &options, path, &owner);
+    parent.mountpoint().set_readonly(true);
+    assert_eq!(
+        create_prepared(&ns, &missing, &options, &owner).unwrap_err(),
+        TerminalSlotError::Rejected(VfsError::ReadOnlyFilesystem)
+    );
+    assert!(matches!(fs.resolve(path), Err(VfsError::NotFound)));
+    parent.mountpoint().set_readonly(false);
+    let created = create_prepared(&ns, &missing, &options, &owner).unwrap();
+    let attr = created.metadata().unwrap();
+    assert_eq!((attr.uid, attr.gid, attr.mode.bits()), (1000, 1000, 0o600));
+    let opened = options
+        ._open(created.location().clone(), &owner, true)
+        .unwrap()
+        .into_file()
+        .unwrap();
+    assert!(opened.location().ptr_eq(&fs.resolve(path).unwrap()));
+    assert_eq!(
+        create_prepared(&ns, &missing, &options, &owner).unwrap_err(),
+        TerminalSlotError::Reobserve
+    );
+
+    let WalkTarget::Existing {
+        location,
+        newly_created: false,
+    } = prepare(&fs, &options, path, &owner)
+    else {
+        panic!("expected the existing regular file");
+    };
+    // The fixture knows the named slot. The current production Existing
+    // result does not carry this pair and must not reconstruct it later.
+    let observe = || {
+        ns.terminal_observation(&parent, "slot", Some(&location))
+            .unwrap()
+    };
+    let pin = observe().pin_existing(&owner).unwrap();
+    parent.rename("slot", &parent, "moved").unwrap();
+    let replacement = parent
+        .create(
+            "slot",
+            CreateSpec::Regular,
+            CreateAttr::new(attr.mode, attr.uid, attr.gid),
+        )
+        .unwrap();
+    assert_eq!(
+        observe().pin_existing(&owner).unwrap_err(),
+        TerminalSlotError::Reobserve
+    );
+    let opened = options
+        ._open(pin.location().clone(), &owner, false)
+        .unwrap()
+        .into_file()
+        .unwrap();
+    assert!(opened.location().ptr_eq(&location));
+    assert!(
+        opened
+            .location()
+            .ptr_eq(&parent.lookup_no_follow("moved").unwrap())
+    );
+    assert!(!opened.location().ptr_eq(&replacement));
+}
+
+#[test]
+fn prepared_terminal_slot_reports_committed_error_without_retrying() {
+    let filesystem = completion_fault_filesystem();
+    let root = Mountpoint::new_root(&filesystem).root_location();
+    let fs = FsContext::new(root.clone()).unwrap();
+    let ns = namespace(&fs);
+    let options = regular_create();
+    let owner = credentials(1000, 1000, &[]);
+    let missing = prepare(&fs, &options, "slot", &owner);
+
+    assert_eq!(
+        create_prepared(&ns, &missing, &options, &owner).unwrap_err(),
+        TerminalSlotError::Committed(VfsError::Io)
+    );
+    assert_eq!(
+        fs.resolve("slot").unwrap().node_type(),
+        NodeType::RegularFile
+    );
+    let backend = root.entry().downcast::<CompletionFaultDir>().unwrap();
+    assert_eq!(backend.state.lock().unwrap().attempts, 1);
+}
+
+// Supplies a real entry and injects only a post-install completion error.
+// The VFS still owns reservation, dentry publication and error classification.
+struct CompletionFaultDir {
+    fs: Arc<SimpleFs>,
+    node: SimpleFsNode,
+    this: WeakDirEntry,
+    gate: Arc<ax_sync::Mutex<()>>,
+    state: Mutex<CompletionFaultState>,
+}
+
+#[derive(Default)]
+struct CompletionFaultState {
+    attempts: usize,
+    file: Option<Arc<SimpleFile>>,
+}
+
+fn completion_fault_filesystem() -> Filesystem {
+    SimpleFs::new_with(
+        crate::filesystem_domain(),
+        String::from("terminal-completion-test"),
+        0,
+        |fs| {
+            let gate = Arc::new(ax_sync::Mutex::new(()));
+            Arc::new(move |this| {
+                Arc::new(CompletionFaultDir {
+                    node: SimpleFsNode::new(
+                        fs.clone(),
+                        NodeType::Directory,
+                        NodePermission::from_bits_truncate(0o777),
+                    ),
+                    fs: fs.clone(),
+                    this,
+                    gate: gate.clone(),
+                    state: Mutex::default(),
+                })
+            })
+        },
+    )
+}
+
+impl CompletionFaultDir {
+    fn entry(&self, file: Arc<SimpleFile>) -> DirEntry {
+        DirEntry::new_file(
+            FileNode::new(file),
+            Reference::new(Some(self.this.upgrade().unwrap()), String::from("slot")),
+        )
+    }
+}
+
+impl NodeOps for CompletionFaultDir {
+    fn inode(&self) -> u64 {
+        self.node.inode()
+    }
+
+    fn metadata(&self) -> VfsResult<Metadata> {
+        self.node.metadata()
+    }
+
+    fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
+        self.node.update_metadata(update)
+    }
+
+    fn filesystem(&self) -> &dyn FilesystemOps {
+        self.fs.as_ref()
+    }
+
+    fn sync(&self, _: bool) -> VfsResult<()> {
+        Ok(())
+    }
+
+    fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
+impl DirNodeOps for CompletionFaultDir {
+    fn read_dir(&self, _: DirectoryCursor, _: &mut dyn DirEntrySink) -> VfsResult<usize> {
+        Err(VfsError::OperationNotSupported)
+    }
+
+    fn lookup(&self, name: ValidatedName<'_>) -> VfsResult<DirEntry> {
+        if name.as_str() != "slot" {
+            return Err(VfsError::NotFound);
+        }
+        let file = self
+            .state
+            .lock()
+            .unwrap()
+            .file
+            .clone()
+            .ok_or(VfsError::NotFound)?;
+        Ok(self.entry(file))
+    }
+
+    fn ordered_namespace(&self) -> Option<&Arc<ax_sync::Mutex<()>>> {
+        Some(&self.gate)
+    }
+
+    fn mut_ops(&self) -> VfsResult<&dyn DirMutOps> {
+        Ok(self)
+    }
+}
+
+impl DirMutOps for CompletionFaultDir {
+    fn create(
+        &self,
+        name: ValidatedName<'_>,
+        spec: CreateSpec<'_>,
+        attr: CreateAttr,
+    ) -> VfsResult<DirEntry> {
+        self.create_with_outcome(name, spec, attr)?.into_result()
+    }
+
+    fn create_with_outcome(
+        &self,
+        name: ValidatedName<'_>,
+        spec: CreateSpec<'_>,
+        attr: CreateAttr,
+    ) -> VfsResult<InstalledEntry> {
+        if name.as_str() != "slot" || !matches!(spec, CreateSpec::Regular) {
+            return Err(VfsError::OperationNotSupported);
+        }
+        let mut state = self.state.lock().unwrap();
+        state.attempts += 1;
+        if state.file.is_some() {
+            return Err(VfsError::AlreadyExists);
+        }
+        let file = SimpleFile::new_regular(self.fs.clone(), || Ok(""));
+        file.update_metadata(MetadataUpdate {
+            mode: Some(attr.permission),
+            owner: Some((attr.uid, attr.gid)),
+            ..Default::default()
+        })?;
+        let entry = self.entry(file.clone());
+        state.file = Some(file);
+        Ok(InstalledEntry {
+            entry,
+            status: Err(VfsError::Io),
+        })
+    }
+
+    fn link(&self, _: &str, _: &DirEntry) -> VfsResult<DirEntry> {
+        Err(VfsError::OperationNotSupported)
+    }
+
+    fn unlink(&self, _: &str, _: bool) -> VfsResult<()> {
+        Err(VfsError::OperationNotSupported)
+    }
+
+    fn rename(&self, _: &str, _: &DirNode, _: &str, _: RenameOptions) -> VfsResult<()> {
+        Err(VfsError::OperationNotSupported)
+    }
+}

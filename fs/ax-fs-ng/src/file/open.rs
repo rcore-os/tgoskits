@@ -604,6 +604,8 @@ mod tests {
 
     use super::*;
 
+    mod terminal_slot;
+
     #[derive(Clone, Copy)]
     struct TestFilesystem;
 
