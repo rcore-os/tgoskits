@@ -95,8 +95,14 @@ pub(crate) trait WalkEnd {
         &mut self,
         directory: &Location,
         name: &str,
-        require_dir: bool,
-    ) -> VfsResult<(Location, bool)>;
+        _require_dir: bool,
+    ) -> VfsResult<(Location, bool)> {
+        directory.lookup_no_follow(name).map(|loc| (loc, false))
+    }
+
+    fn observes_missing(&self) -> bool {
+        false
+    }
 
     fn accepts_terminal(&self) -> bool {
         true
@@ -105,17 +111,38 @@ pub(crate) trait WalkEnd {
 
 pub(super) struct Lookup;
 
-impl WalkEnd for Lookup {
-    fn lookup(&mut self, directory: &Location, name: &str, _: bool) -> VfsResult<(Location, bool)> {
-        directory.lookup_no_follow(name).map(|loc| (loc, false))
+impl WalkEnd for Lookup {}
+
+pub(crate) enum WalkTarget {
+    Existing {
+        location: Location,
+        // Only the legacy checked-create endpoint can set this.
+        newly_created: bool,
+    },
+    // A lookup observation, not permission to create.
+    Missing {
+        parent: Location,
+        name: String,
+    },
+}
+
+impl WalkTarget {
+    pub(crate) fn into_existing(self) -> VfsResult<(Location, bool)> {
+        match self {
+            Self::Existing {
+                location,
+                newly_created,
+            } => Ok((location, newly_created)),
+            Self::Missing { .. } => Err(VfsError::NotFound),
+        }
     }
 }
 
-type WalkResult<T> = VfsResult<ControlFlow<T, (Location, bool)>>;
+type WalkResult<T> = VfsResult<ControlFlow<T, WalkTarget>>;
 
 pub(super) fn lookup_result(result: WalkResult<Infallible>) -> VfsResult<Location> {
     match result? {
-        ControlFlow::Continue((loc, _)) => Ok(loc),
+        ControlFlow::Continue(target) => target.into_existing().map(|(loc, _)| loc),
         ControlFlow::Break(never) => match never {},
     }
 }
@@ -258,11 +285,19 @@ impl<'a, 'trace, T> PathWalk<'a, 'trace, T> {
                         self.observer.search(&location)?;
                         let final_component = components.next().is_none();
                         let (next, new) = if final_component && segment.tail.terminal {
-                            end.lookup(
-                                &location,
-                                name,
-                                segment.tail.required != DirectoryRequirement::None,
-                            )?
+                            let require_dir = segment.tail.required != DirectoryRequirement::None;
+                            match end.lookup(&location, name, require_dir) {
+                                Err(VfsError::NotFound)
+                                    if !require_dir && end.observes_missing() =>
+                                {
+                                    self.check_containment(&location)?;
+                                    return Ok(ControlFlow::Continue(WalkTarget::Missing {
+                                        parent: location,
+                                        name: String::from(name),
+                                    }));
+                                }
+                                result => result?,
+                            }
                         } else {
                             (location.lookup_no_follow(name)?, false)
                         };
@@ -320,7 +355,12 @@ impl<'a, 'trace, T> PathWalk<'a, 'trace, T> {
             self.check_containment(&location)?;
             match suffixes.pop() {
                 Some(suffix) => segment = suffix,
-                None => return Ok(ControlFlow::Continue((location, created))),
+                None => {
+                    return Ok(ControlFlow::Continue(WalkTarget::Existing {
+                        location,
+                        newly_created: created,
+                    }));
+                }
             }
         }
     }

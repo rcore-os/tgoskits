@@ -20,7 +20,7 @@ use axfs_ng_vfs::{
 
 use super::{
     DefaultLinkResolver, LinkResolver, ResolveFlags,
-    walk::{Lookup, PathWalk, WalkEnd, lookup_result},
+    walk::{Lookup, PathWalk, WalkEnd, WalkTarget, lookup_result},
 };
 use crate::{
     file::File,
@@ -574,7 +574,11 @@ impl FsContext {
             follow_final,
             &mut Lookup,
         )?;
-        Ok((result.map_continue(|(location, _)| location), trace))
+        let result = match result {
+            ControlFlow::Continue(target) => ControlFlow::Continue(target.into_existing()?.0),
+            ControlFlow::Break(target) => ControlFlow::Break(target),
+        };
+        Ok((result, trace))
     }
 
     pub(crate) fn walk_open<T>(
@@ -584,7 +588,7 @@ impl FsContext {
         resolver: &mut dyn LinkResolver<T>,
         mut end: impl WalkEnd,
         access: (&dyn AccessPolicy, bool),
-    ) -> VfsResult<ControlFlow<T, (Location, bool)>> {
+    ) -> VfsResult<ControlFlow<T, WalkTarget>> {
         if path.as_str().is_empty() {
             return Err(VfsError::NotFound);
         }

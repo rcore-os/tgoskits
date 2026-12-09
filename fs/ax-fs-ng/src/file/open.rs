@@ -10,7 +10,10 @@ use super::{
     WriteAccess,
     handle::{File, FileBackend},
 };
-use crate::fs_core::{FsContext, LinkResolver, ResolveFlags, walk::WalkEnd};
+use crate::fs_core::{
+    FsContext, LinkResolver, ResolveFlags,
+    walk::{WalkEnd, WalkTarget},
+};
 
 bitflags::bitflags! {
     /// Flags describing the access mode of an opened file.
@@ -369,29 +372,83 @@ impl OpenOptions {
         if !self.is_valid() {
             return Err(VfsError::InvalidInput);
         }
-        let end = OpenEnd {
-            options: self,
-            credentials,
+        let path = path.as_ref();
+        // Without resolution restrictions or final-link following, a raced
+        // existing entry returned by checked-open needs only the ordinary
+        // final open checks. Other creates retain their original walk.
+        let can_create_after_walk = self.create
+            && self.no_follow
+            && !self.directory
+            && matches!(self.create_kind, OpenCreateKind::Regular)
+            && flags.is_empty();
+        let target = if (self.create || self.create_new) && !can_create_after_walk {
+            context.walk_open(
+                path,
+                flags,
+                resolver,
+                CheckedCreateEnd {
+                    options: self,
+                    credentials,
+                },
+                (credentials, !self.no_follow),
+            )?
+        } else {
+            self.prepare_open(context, path, credentials, flags, resolver)?
         };
-        match context.walk_open(
-            path.as_ref(),
+        let (location, newly_created) = match target {
+            ControlFlow::Break(target) => return Ok(ControlFlow::Break(target)),
+            ControlFlow::Continue(WalkTarget::Existing {
+                location,
+                newly_created,
+            }) => (location, newly_created),
+            ControlFlow::Continue(WalkTarget::Missing { parent, name }) => {
+                self.open_name_checked(&parent, &name, credentials)?
+            }
+        };
+        if self.create_new && !newly_created {
+            return Err(VfsError::AlreadyExists);
+        }
+        if self.no_follow && !self.path && location.node_type() == NodeType::Symlink {
+            return Err(VfsError::FilesystemLoop);
+        }
+        self._open(location, credentials, newly_created)
+            .map(|opened| ControlFlow::Continue((opened, newly_created)))
+    }
+
+    fn prepare_open<T>(
+        &self,
+        context: &FsContext,
+        path: &Path,
+        credentials: &dyn AccessPolicy,
+        flags: ResolveFlags,
+        resolver: &mut dyn LinkResolver<T>,
+    ) -> VfsResult<ControlFlow<T, WalkTarget>> {
+        context.walk_open(
+            path,
             flags,
             resolver,
-            end,
+            OpenEnd(self),
             (credentials, !self.no_follow),
-        )? {
-            ControlFlow::Break(target) => Ok(ControlFlow::Break(target)),
-            ControlFlow::Continue((location, newly_created)) => {
-                if self.create_new && !newly_created {
-                    return Err(VfsError::AlreadyExists);
-                }
-                if self.no_follow && !self.path && location.node_type() == NodeType::Symlink {
-                    return Err(VfsError::FilesystemLoop);
-                }
-                self._open(location, credentials, newly_created)
-                    .map(|opened| ControlFlow::Continue((opened, newly_created)))
-            }
-        }
+        )
+    }
+
+    fn open_name_checked(
+        &self,
+        directory: &Location,
+        name: &str,
+        credentials: &dyn AccessPolicy,
+    ) -> VfsResult<(Location, bool)> {
+        directory.open_file_with_status_checked(
+            name,
+            &axfs_ng_vfs::OpenOptions {
+                create: self.create,
+                create_new: self.create_new,
+                create_kind: self.create_kind,
+                permission: NodePermission::from_bits_truncate(self.mode as _),
+                user: self.user,
+            },
+            || FsContext::check_permission(directory, credentials, NodePermission::OTHER_WRITE),
+        )
     }
 
     fn check_open_access(
@@ -454,10 +511,8 @@ impl OpenOptions {
     }
 }
 
-struct OpenEnd<'a> {
-    options: &'a OpenOptions,
-    credentials: &'a dyn AccessPolicy,
-}
+// Observes the final name without invoking an open or create operation.
+struct OpenEnd<'a>(&'a OpenOptions);
 
 impl WalkEnd for OpenEnd<'_> {
     fn lookup(
@@ -466,37 +521,44 @@ impl WalkEnd for OpenEnd<'_> {
         name: &str,
         require_dir: bool,
     ) -> VfsResult<(Location, bool)> {
-        let options = self.options;
-        if !options.create && !options.create_new {
-            return directory.lookup_no_follow(name).map(|loc| (loc, false));
+        let location = directory.lookup_no_follow(name)?;
+        if !require_dir && (self.0.create || self.0.create_new) && directory.is_readonly() {
+            return Err(VfsError::ReadOnlyFilesystem);
         }
+        if self.0.create_new {
+            return Err(VfsError::AlreadyExists);
+        }
+        Ok((location, false))
+    }
+
+    fn observes_missing(&self) -> bool {
+        self.0.create
+    }
+
+    fn accepts_terminal(&self) -> bool {
+        !self.0.directory
+    }
+}
+
+struct CheckedCreateEnd<'a> {
+    options: &'a OpenOptions,
+    credentials: &'a dyn AccessPolicy,
+}
+
+impl WalkEnd for CheckedCreateEnd<'_> {
+    fn lookup(
+        &mut self,
+        directory: &Location,
+        name: &str,
+        require_dir: bool,
+    ) -> VfsResult<(Location, bool)> {
+        let options = self.options;
         if require_dir {
             // Even an existing entry can disappear before a second lookup.
             // Never pass a regular-file creation intent for this spelling.
-            let location = directory.lookup_no_follow(name)?;
-            return if options.create_new {
-                Err(VfsError::AlreadyExists)
-            } else {
-                Ok((location, false))
-            };
+            return OpenEnd(options).lookup(directory, name, require_dir);
         }
-        directory.open_file_with_status_checked(
-            name,
-            &axfs_ng_vfs::OpenOptions {
-                create: options.create,
-                create_new: options.create_new,
-                create_kind: options.create_kind,
-                permission: NodePermission::from_bits_truncate(options.mode as _),
-                user: options.user,
-            },
-            || {
-                FsContext::check_permission(
-                    directory,
-                    self.credentials,
-                    NodePermission::OTHER_WRITE,
-                )
-            },
-        )
+        options.open_name_checked(directory, name, self.credentials)
     }
 
     fn accepts_terminal(&self) -> bool {
@@ -759,21 +821,93 @@ mod tests {
             CreateAttr::new(NodePermission::from_bits_truncate(0o644), 0, 0),
         )
         .unwrap();
-        let mut options = OpenOptions::new();
-        options.read(true).create(true).direct(true);
         let reader = credentials(1000, 1000, &[]);
+        for (no_follow, missing) in [(false, "/follow"), (true, "/no-follow")] {
+            let mut options = OpenOptions::new();
+            options.read(true).create(true).direct(true);
+            options.no_follow = no_follow;
+            options
+                .open_with_credentials(&fs, "/existing", &reader)
+                .unwrap();
+            assert!(matches!(
+                options.open_with_credentials(&fs, missing, &reader),
+                Err(VfsError::PermissionDenied)
+            ));
+            assert!(matches!(fs.resolve(missing), Err(VfsError::NotFound)));
+            options
+                .open_with_credentials(&fs, missing, &credentials(0, 0, &[]))
+                .unwrap();
+            assert!(fs.resolve(missing).is_ok());
+        }
+    }
 
-        options
-            .open_with_credentials(&fs, "/existing", &reader)
-            .unwrap();
-        assert!(matches!(
-            options.open_with_credentials(&fs, "/new", &reader),
-            Err(VfsError::PermissionDenied)
-        ));
-        assert!(matches!(fs.resolve("/new"), Err(VfsError::NotFound)));
-        options
-            .open_with_credentials(&fs, "/new", &credentials(0, 0, &[]))
-            .unwrap();
-        assert!(fs.resolve("/new").is_ok());
+    #[test]
+    fn preparing_open_does_not_create_or_truncate() {
+        use crate::os::memory::test_support::with_test_page_provider;
+
+        with_test_page_provider(true, |_| {
+            let root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
+            let fs = FsContext::new(root.clone()).unwrap();
+            let mut options = OpenOptions::new();
+            options.read(true).write(true).create(true);
+            options.no_follow = true;
+            let prepare = |options: &OpenOptions, path| {
+                options.prepare_open(
+                    &fs,
+                    Path::new(path),
+                    &AllowAllPolicy,
+                    ResolveFlags::empty(),
+                    fs.link_resolver().as_mut(),
+                )
+            };
+
+            assert!(matches!(
+                prepare(&options, "/file"),
+                Ok(ControlFlow::Continue(WalkTarget::Missing { parent, name }))
+                    if parent.ptr_eq(&root) && name == "file"
+            ));
+            assert!(matches!(fs.resolve("/file"), Err(VfsError::NotFound)));
+            assert!(matches!(
+                prepare(&options, "/file/"),
+                Err(VfsError::NotFound)
+            ));
+
+            let open = |options: &OpenOptions| {
+                let ControlFlow::Continue((opened, created)) = options
+                    .open_with_options_and_status(
+                        &fs,
+                        "/file",
+                        &AllowAllPolicy,
+                        ResolveFlags::empty(),
+                        fs.link_resolver().as_mut(),
+                    )
+                    .unwrap();
+                (opened.into_file().unwrap(), created)
+            };
+            let (file, created) = open(&options);
+            assert!(created);
+            let data = b"content";
+            assert_eq!(file.write_at(&data[..], 0).unwrap(), data.len());
+
+            options.create_new(true);
+            assert!(matches!(
+                prepare(&options, "/file"),
+                Err(VfsError::AlreadyExists)
+            ));
+            options.create_new(false).truncate(true);
+            assert!(matches!(
+                prepare(&options, "/file"),
+                Ok(ControlFlow::Continue(WalkTarget::Existing { location, .. }))
+                    if location.ptr_eq(file.location())
+            ));
+            let mut bytes = [0; 7];
+            assert_eq!(file.read_at(&mut bytes[..], 0).unwrap(), data.len());
+            assert_eq!(&bytes, data);
+
+            let (opened, created) = open(&options);
+            assert!(!created);
+            assert!(opened.location().ptr_eq(file.location()));
+            assert_eq!(file.read_at(&mut bytes[..], 0).unwrap(), 0);
+        });
     }
 }
