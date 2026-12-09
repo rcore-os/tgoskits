@@ -170,7 +170,8 @@ pub(crate) fn with_slot<R>(
             if let Some(slot) = binds.get(name) {
                 f(slot)
             } else {
-                Err(NetError::NotFound)
+                // Abstract names identify peers, not filesystem entries.
+                Err(NetError::ConnectionRefused)
             }
         }
         UnixSocketAddr::Path(path) => namespace::with_namespace(|ns| {

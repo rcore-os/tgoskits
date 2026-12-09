@@ -156,7 +156,9 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <signal.h>
+#include <stddef.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/syscall.h>
 #include <sys/select.h>
 #include <unistd.h>
@@ -1303,6 +1305,26 @@ static void test_sm8_sendmsg_msg_nosignal(void)
     close(listener);
 }
 
+/* Abstract socket names do not undergo filesystem path lookup. */
+static void test_missing_abstract_peer(void)
+{
+    struct sockaddr_un addr = { .sun_family = AF_UNIX, .sun_path = "\0dataplane-absent" };
+    socklen_t len = offsetof(struct sockaddr_un, sun_path) + sizeof("\0dataplane-absent") - 1;
+    struct iovec iov = { .iov_base = "x", .iov_len = 1 };
+    struct mmsghdr msg = { .msg_hdr = {
+        .msg_name = &addr, .msg_namelen = len, .msg_iov = &iov, .msg_iovlen = 1,
+    } };
+    int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+    CHECK(fd >= 0, "create socket for abstract peer lookup");
+    if (fd < 0) return;
+
+    CHECK_ERR(syscall(SYS_connect, fd, &addr, len), ECONNREFUSED, "connect to absent abstract peer");
+    CHECK_ERR(syscall(SYS_sendto, fd, "x", 1, 0, &addr, len), ECONNREFUSED, "sendto absent abstract peer");
+    CHECK_ERR(syscall(SYS_sendmsg, fd, &msg.msg_hdr, 0), ECONNREFUSED, "sendmsg to absent abstract peer");
+    CHECK_ERR(syscall(SYS_sendmmsg, fd, &msg, 1, 0), ECONNREFUSED, "sendmmsg to absent abstract peer");
+    close(fd);
+}
+
 /* =====================================================================
  * main
  * ===================================================================== */
@@ -1312,6 +1334,7 @@ int main(void)
     TEST_START("socket-dataplane");
 
     test_socket_type_errors();
+    test_missing_abstract_peer();
 
     /* ---- sendto (15) ---- */
     test_s1_sendto_udp_basic();
