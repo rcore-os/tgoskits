@@ -1,6 +1,6 @@
 board_type = "BallPick-Robot"
 timeout = 3600
-uboot_cmd = ["setenv bootargs root=/dev/mmcblk0p2 rw console=ttyS2,1500000 earlycon=uart8250,mmio32,0xfeb50000 rootwait rootfstype=ext4 axvisor.vm_start=1"]
+cmdline = "root=/dev/mmcblk0p2 rw console=ttyS2,1500000 earlycon=uart8250,mmio32,0xfeb50000 rootwait rootfstype=ext4 axvisor.vm_start=1"
 fail_regex = ["exited with a fault", "panicked at", "Kernel panic - not syncing", "Failed to initialize guest VM", "Failed to start VM", "(?m)^CASE_FAILED\\b"]
 
 [[shell_check_steps]]
@@ -16,7 +16,7 @@ success_regex = ['Attached VM\[1\] console']
 timeout = 60
 
 [[shell_check_steps]]
-shell_prefix = ":~#"
+shell_prefix = ":~$"
 shell_cmd = '''
 bash -s -- linux-iozone 1024 <<'GUEST_CASE'
 # Require both a successful IOZone exit and a complete report.
@@ -24,12 +24,7 @@ set -euo pipefail
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 case_name=${1:?Missing case name}
-mkdir -p /var/tmp/kernel-types
-# A board reset can interrupt cleanup; remove only this workload's data files.
-for leftover in /var/tmp/kernel-types/linux-iozone.*/iozone.tmp; do
-    if [ -f "$leftover" ]; then rm -f -- "$leftover"; fi
-done
-results=$(mktemp -d "/var/tmp/kernel-types/$case_name.XXXXXX")
+results=$(mktemp -d "/var/tmp/$case_name.XXXXXX")
 cleanup() {
     rm -f "$results/iozone.tmp"
     sync
@@ -53,9 +48,10 @@ trap on_exit EXIT
 trap 'exit 130' INT
 trap 'exit 143' HUP TERM
 
-mountpoint /proc
-
-# Write to the guest ext4, never a tmpfs or the host block device.
+# Confirm that the test directory is on the passed-through eMMC filesystem.
+storage=$(findmnt -n -o SOURCE,FSTYPE -T "$results")
+printf 'IOZONE_STORAGE %s\n' "$storage"
+test "$storage" = '/dev/mmcblk0p2 ext4'
 iozone_mib=${2:?Missing IOZone file size}
 case "$iozone_mib" in ''|*[!0-9]*) exit 2 ;; esac
 test "$iozone_mib" -gt 0 && test "$iozone_mib" -le 1024
@@ -63,7 +59,7 @@ required_kib=$((iozone_mib * 1024 + 65536))
 available=$(df -Pk "$results" | awk 'END {print $4}')
 printf "IOZONE_SPACE size_mib=%s available_kib=%s required_kib=%s\n" "$iozone_mib" "$available" "$required_kib"
 test "$available" -ge "$required_kib"
-timeout 1800 /guest-tests/iozone/iozone -a -s "${iozone_mib}m" -i 0 -i 1 -i 2 \
+timeout 1800 "$HOME/guest-tests/iozone/iozone" -a -s "${iozone_mib}m" -i 0 -i 1 -i 2 \
     -f "$results/iozone.tmp" -Rb "$results/test.xls" 2>&1 | tee "$results/iozone.log"
 test -s "$results/test.xls"
 grep -qi 'iozone test complete' "$results/iozone.log"
@@ -77,6 +73,6 @@ success_regex = ["(?m)^CASE_PASSED case=linux-iozone results="]
 timeout = 2400
 
 [[shell_check_steps]]
-shell_cmd = "poweroff"
+shell_cmd = "systemctl poweroff"
 success_regex = ['reboot: Power down']
 timeout = 45

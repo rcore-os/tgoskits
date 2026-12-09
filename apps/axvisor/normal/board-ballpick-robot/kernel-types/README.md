@@ -46,15 +46,14 @@ ArceOS 功能用例使用板端预置的 `/guest/arceos/arceos-vm-shell.bin`。S
 └── rootfs-aarch64-orangepi-jammy-1.img  # StarryOS
 ```
 
-Ubuntu 根盘内预置 LMBench 和 IOZone：
+Ubuntu 虚拟根盘内预置 LMBench：
 
 ```text
 /guest-tests/
-├── lmbench/bin/Linux/
-└── iozone/iozone
+└── lmbench/bin/Linux/
 ```
 
-StarryOS 使用支持 virtio-blk、virtio-net 的 Error 日志镜像。Ubuntu 功能、LMBench 和 IOZone 使用已有的 `rootfs-aarch64-orangepi-jammy-0.img`，由镜像的 `/sbin/init` 启动并自动登录串口。
+StarryOS 使用支持 virtio-blk、virtio-net 的 Error 日志镜像。Ubuntu 功能和 LMBench 使用已有的 `rootfs-aarch64-orangepi-jammy-0.img`，由镜像的 `/sbin/init` 启动并自动登录串口。
 
 ### openEuler Embedded 镜像
 
@@ -75,11 +74,11 @@ StarryOS 手工和自动用例均需通过 VirtIO 网卡解析 `www.baidu.com` �
 
 Ubuntu 客户机需要 `ip`、`dhclient`、`ping`、`curl`、`apt`、`apt-get` 和 `timeout`。功能测试需要 DHCP、DNS、到 `www.baidu.com` 的公网连通性以及可达的 Jammy ARM64 软件源。
 
-Linux 使用 1 vCPU 和 2 GiB 内存，StarryOS 使用 1 vCPU 和 1 GiB 内存。两者均固定到 MPIDR `0x400`，分别独立启动。Zephyr 使用 1 vCPU 和 128 MiB 内存，MPIDR 为 `0x100`。
+Ubuntu 功能和 LMBench 使用 1 vCPU 和 2 GiB 内存，StarryOS 使用 1 vCPU 和 1 GiB 内存。两者均固定到 MPIDR `0x400`，分别独立启动。Zephyr 使用 1 vCPU 和 128 MiB 内存，MPIDR 为 `0x100`。
 
 openEuler Embedded 使用 4 vCPU 和 1 GiB 内存，绑定 MPIDR `0x400`、`0x500`、`0x600`、`0x700`。客户机通过虚拟 PL011 进入 shell，从 VirtIO 块设备 `/dev/vda` 挂载 ext4 根文件系统。功能用例通过 VirtIO 网卡和板卡的 RTL8125 上联联网，需要 DHCP、DNS 和到 `www.baidu.com` 的公网连通性。
 
-IOZone 需要可写的 ext4。手工和自动用例均使用 1 GiB 文件。手工用例的工具目录和自动用例的 `/var/tmp` 所在文件系统均需至少预留 1088 MiB。
+单客户机 IOZone 使用直通的 eMMC 控制器。在开发阶段，从板卡原生 Ubuntu 登录测试账号，将 AArch64 版 IOZone 3.511 放到 `$HOME/guest-tests/iozone/iozone` 并设为可执行，可复用 Ubuntu 虚拟根盘内的同版程序。板卡需配置该账号的串口自动登录。客户机的 `/var/tmp` 位于该分区，需至少预留 1088 MiB。手工和自动用例都使用 1 GiB 文件。
 
 ## 启动
 
@@ -114,7 +113,7 @@ cargo xtask axvisor board \
 # Linux IOZone 文件系统读写测试
 cargo xtask axvisor board \
   --config apps/axvisor/normal/board-ballpick-robot/kernel-types/linux/iozone/build-aarch64-unknown-none-softfloat.toml \
-  --board-config apps/axvisor/normal/board-ballpick-robot/kernel-types/linux/configs/linux-uboot-shell.toml \
+  --board-config apps/axvisor/normal/board-ballpick-robot/kernel-types/linux/iozone/configs/uboot-shell.toml \
   --board-type <板卡类型> --server <服务地址> --port <端口>
 
 # Zephyr 功能测试
@@ -143,7 +142,8 @@ cargo xtask axvisor board \
 | 客户机   | AxVisor 命令     | 客户机提示符       |
 | -------- | ---------------- | ------------------ |
 | ArceOS | `vm console 1` | `arceos:/$` |
-| Ubuntu 功能、LMBench、IOZone | `vm console 1` | `root@<主机名>:~#` |
+| Ubuntu 功能、LMBench | `vm console 1` | `root@<主机名>:~#` |
+| Ubuntu IOZone | `vm console 1` | `orangepi@<主机名>:~$` |
 | StarryOS | `vm console 1` | `root@starry:~#` |
 | Zephyr   | `vm console 1` | `zephyr:~$`      |
 
@@ -292,37 +292,30 @@ echo $?
 
 ## Linux IOZone 文件系统读写测试
 
-用 `linux/iozone` 启动。看到 `axvisor:/$` 后先用 `vm list` 确认 Ubuntu 客户机正在运行，再用 `vm console 1` 进入客户机。看到 `root@<主机名>:~#` 后可以继续，Ubuntu 启动时已挂载 `/proc`。
+用 `linux/iozone` 启动。看到 `axvisor:/$` 后执行 `vm list`。确认 Ubuntu 正在运行，再进入客户机 Shell。
 
 ```text
 vm list
 vm console 1
 ```
 
-### 检查磁盘空间
-
-进入根盘预置的 IOZone 工具目录，查看当前目录所在文件系统的可用空间。
+在 Ubuntu 客户机中执行以下命令。第一条应显示 `/dev/mmcblk0p2 ext4`，第二条的 `Available` 应至少为 1088 MiB。
 
 ```sh
-cd /guest-tests/iozone
-df -Pm .
+findmnt -n -o SOURCE,FSTYPE -T /var/tmp
+df -Pm /var/tmp
 ```
 
-查看 `Available`，至少应有 1088 MiB。
-
-### 运行测试
-
-手工用例在客户机的 ext4 根盘上使用 1 GiB 文件，测量顺序写和重写、顺序读和重读、随机读写的吞吐。等待命令结束，再查看退出码和报告。
+在该分区上的临时目录运行测试，记录顺序写、重写、顺序读、重读、随机读和随机写的吞吐。
 
 ```sh
-./iozone -a -s 1g -i 0 -i 1 -i 2 -Rb test.xls
+cd "$(mktemp -d /var/tmp/linux-iozone.XXXXXX)"
+"$HOME/guest-tests/iozone/iozone" -a -s 1g -i 0 -i 1 -i 2 -Rb test.xls
 echo $?
 ls -lh test.xls
 ```
 
-退出码应为 `0`，串口应输出顺序及随机读写的结果和 `iozone test complete`。报告保存在当前目录的 `test.xls`，文件应非空。
-
-自动入口使用相同的文件大小和测量项目，运行时将 IOZone 输出转发至串口。测试日志和 `test.xls` 保存在 `CASE_PASSED` 所示的客户机结果目录。
+确认退出码为 `0`，串口出现 `iozone test complete`，且 `test.xls` 非空。保存报告后，可删除本次临时目录。自动入口使用同样的文件大小和测量项目，并转发实时输出。日志和报告保存在 `CASE_PASSED` 指出的 `/var/tmp/linux-iozone.*/` 目录。
 
 ## Zephyr 功能测试
 
@@ -376,7 +369,7 @@ ping www.baidu.com
 
 ## 结束
 
-Ubuntu 功能、LMBench、IOZone 及两个 openEuler Embedded 用例在读取结果后，在客户机中执行 `poweroff`，等待返回 AxVisor。其他使用可写根盘的客户机在结束前执行 `sync`。如果仍在客户机控制台，按 Ctrl+X、h 返回 AxVisor，然后按 Ctrl+A、x 退出会话。记录实际源码版本、镜像哈希、运行命令和本轮日志，作为结果依据。
+Ubuntu 功能、LMBench 及两个 openEuler Embedded 用例在读取结果后，在客户机中执行 `poweroff`，等待返回 AxVisor。IOZone 客户机使用 `systemctl poweroff` 关闭物理根盘上的 Ubuntu。其他使用可写根盘的客户机在结束前执行 `sync`。如果仍在客户机控制台，按 Ctrl+X、h 返回 AxVisor，然后按 Ctrl+A、x 退出会话。记录实际源码版本、镜像哈希、运行命令和本轮日志，作为结果依据。
 
 ## 自动执行与结果（可选）
 
@@ -424,12 +417,12 @@ CASE_PASSED case=starry-functional results=...
 
 其中名称随子测例变化。`CASE_FAILED`、超时、工具错误或结果缺失均为失败。Zephyr 由版本、线程和 READY 设备检查判定。
 
-Ubuntu 和 StarryOS 的自动结果位于客户机的 `/var/tmp/kernel-types/`，openEuler Embedded cyclictest 的结果位于客户机的 `/root/openeuler-embedded-cyclictest.*/`。具体路径随日志打印。手动步骤按各退出码及输出判定，不会自动产生 CASE_PASSED。
+Ubuntu 功能、LMBench 和 StarryOS 的自动结果位于客户机的 `/var/tmp/kernel-types/`，IOZone 的目录为 `/var/tmp/linux-iozone.*/`，openEuler Embedded cyclictest 的结果位于客户机的 `/root/openeuler-embedded-cyclictest.*/`。具体路径随日志打印。手动步骤按各退出码及输出判定，不会自动产生 CASE_PASSED。
 
 
 ## 配置说明
 
-Ubuntu 功能、LMBench 和 IOZone 共用 [linux/configs/linux.toml](linux/configs/linux.toml)，由 Ubuntu 的 `/sbin/init` 启动。openEuler Embedded 功能和 cyclictest 共用 [openEuler Embedded 客户机配置](openeuler-embedded/configs/openeuler-embedded.toml)。[StarryOS 客户机配置](starry/configs/starry.toml) 和 [Zephyr 客户机配置](zephyr/configs/zephyr.toml) 分别定义对应系统的镜像和设备。各系统 `configs/` 下的 `*-uboot-shell.toml` 提供交互启动参数。各子测例的构建和自动检查配置保存在各自目录中，可由测试人员按需执行。
+Ubuntu 功能和 LMBench 共用 [linux/configs/linux.toml](linux/configs/linux.toml)，由 Ubuntu 的 `/sbin/init` 启动。单客户机 IOZone 使用独立的[直通客户机配置](linux/iozone/configs/linux.toml)和[交互配置](linux/iozone/configs/uboot-shell.toml)。openEuler Embedded 功能和 cyclictest 共用 [openEuler Embedded 客户机配置](openeuler-embedded/configs/openeuler-embedded.toml)。[StarryOS 客户机配置](starry/configs/starry.toml) 和 [Zephyr 客户机配置](zephyr/configs/zephyr.toml) 分别定义对应系统的镜像和设备。各系统 `configs/` 下的 `*-uboot-shell.toml` 提供交互启动参数。各子测例的构建和自动检查配置保存在各自目录中，可由测试人员按需执行。
 
 - `build-aarch64-unknown-none-softfloat.toml`：构建 AxVisor，注册该客户机。
 - `board-ballpick-robot.toml`：启动参数、客户机命令及结果判定。
