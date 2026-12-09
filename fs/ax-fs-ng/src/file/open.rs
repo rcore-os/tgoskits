@@ -12,7 +12,7 @@ use super::{
 };
 use crate::fs_core::{
     FsContext, LinkResolver, ResolveFlags,
-    walk::{WalkEnd, WalkTarget},
+    walk::{FinalLookup, WalkEnd, WalkTarget},
 };
 
 bitflags::bitflags! {
@@ -376,6 +376,8 @@ impl OpenOptions {
         // Without resolution restrictions or final-link following, a raced
         // existing entry returned by checked-open needs only the ordinary
         // final open checks. Other creates retain their original walk.
+        // This checkpoint does not admit the original lookup atomically:
+        // checked-open can select a different binding from the observation.
         let can_create_after_walk = self.create
             && self.no_follow
             && !self.directory
@@ -415,6 +417,15 @@ impl OpenOptions {
             .map(|opened| ControlFlow::Continue((opened, newly_created)))
     }
 
+    /// Observes the target using the same link resolver and flags as the open.
+    ///
+    /// A VFS admission step must take either the observed object or the
+    /// observed parent and final name, with VFS evidence for the bindings
+    /// (including links and mounts) on which the walk depended. A `Location`
+    /// or a missing name alone is not that evidence. Before any effect, a
+    /// changed binding must be rejected or handed back to the walk's policy
+    /// (e.g. a newly occupied name may need link resolution). After create
+    /// commits, admission must report that effect, never ask to retry it.
     fn prepare_open<T>(
         &self,
         context: &FsContext,
@@ -520,19 +531,20 @@ impl WalkEnd for OpenEnd<'_> {
         directory: &Location,
         name: &str,
         require_dir: bool,
-    ) -> VfsResult<(Location, bool)> {
-        let location = directory.lookup_no_follow(name)?;
+    ) -> VfsResult<FinalLookup> {
+        let location = match directory.lookup_no_follow(name) {
+            Err(VfsError::NotFound) if self.0.create && !require_dir => {
+                return Ok(FinalLookup::Missing);
+            }
+            result => result?,
+        };
         if !require_dir && (self.0.create || self.0.create_new) && directory.is_readonly() {
             return Err(VfsError::ReadOnlyFilesystem);
         }
         if self.0.create_new {
             return Err(VfsError::AlreadyExists);
         }
-        Ok((location, false))
-    }
-
-    fn observes_missing(&self) -> bool {
-        self.0.create
+        Ok(FinalLookup::Existing(location))
     }
 
     fn accepts_terminal(&self) -> bool {
@@ -551,14 +563,22 @@ impl WalkEnd for CheckedCreateEnd<'_> {
         directory: &Location,
         name: &str,
         require_dir: bool,
-    ) -> VfsResult<(Location, bool)> {
+    ) -> VfsResult<FinalLookup> {
         let options = self.options;
         if require_dir {
             // Even an existing entry can disappear before a second lookup.
             // Never pass a regular-file creation intent for this spelling.
             return OpenEnd(options).lookup(directory, name, require_dir);
         }
-        options.open_name_checked(directory, name, self.credentials)
+        options
+            .open_name_checked(directory, name, self.credentials)
+            .map(|(location, created)| {
+                if created {
+                    FinalLookup::Created(location)
+                } else {
+                    FinalLookup::Existing(location)
+                }
+            })
     }
 
     fn accepts_terminal(&self) -> bool {
@@ -909,5 +929,153 @@ mod tests {
             assert!(opened.location().ptr_eq(file.location()));
             assert_eq!(file.read_at(&mut bytes[..], 0).unwrap(), 0);
         });
+    }
+
+    #[test]
+    fn preparing_create_observes_the_final_symlink_target_slot() {
+        use axfs_ng_vfs::{CreateAttr, CreateSpec};
+
+        let root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
+        let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0);
+        let scope = root.create("scope", CreateSpec::Directory, attr).unwrap();
+        let links = scope.create("links", CreateSpec::Directory, attr).unwrap();
+        let local = scope.create("files", CreateSpec::Directory, attr).unwrap();
+        let global = root.create("files", CreateSpec::Directory, attr).unwrap();
+        for (name, target) in [
+            ("relative", "../files/relative"),
+            ("absolute", "/files/absolute"),
+            ("directory-required", "../files/absent/"),
+            ("missing-parent", "../absent/child"),
+        ] {
+            links
+                .create(name, CreateSpec::Symlink { target }, attr)
+                .unwrap();
+        }
+        let fs = FsContext::new(root)
+            .unwrap()
+            .with_current_dir(scope)
+            .unwrap();
+        let mut options = OpenOptions::new();
+        options.read(true).create(true);
+        let prepare = |options: &OpenOptions, path, flags| {
+            options.prepare_open(
+                &fs,
+                Path::new(path),
+                &AllowAllPolicy,
+                flags,
+                fs.link_resolver().as_mut(),
+            )
+        };
+        let mut exclusive = options.clone();
+        exclusive.create_new(true);
+        assert!(matches!(
+            prepare(&exclusive, "links/relative", ResolveFlags::NO_SYMLINKS),
+            Err(VfsError::AlreadyExists)
+        ));
+        for path in [
+            "links/relative/",
+            "links/directory-required",
+            "links/missing-parent",
+        ] {
+            assert!(
+                matches!(
+                    prepare(&options, path, ResolveFlags::empty()),
+                    Err(VfsError::NotFound)
+                ),
+                "{path}"
+            );
+        }
+        assert!(matches!(
+            prepare(&options, "links/absolute", ResolveFlags::BENEATH),
+            Err(VfsError::CrossesDevices)
+        ));
+
+        for (path, flags, expected_parent, expected_name) in [
+            (
+                "links/relative",
+                ResolveFlags::BENEATH | ResolveFlags::NO_MAGICLINKS,
+                &local,
+                "relative",
+            ),
+            ("links/absolute", ResolveFlags::empty(), &global, "absolute"),
+            ("links/absolute", ResolveFlags::IN_ROOT, &local, "absolute"),
+        ] {
+            assert!(
+                matches!(
+                    prepare(&options, path, flags),
+                    Ok(ControlFlow::Continue(WalkTarget::Missing { parent, name }))
+                        if parent.ptr_eq(expected_parent) && name == expected_name
+                ),
+                "{path} {flags:?}"
+            );
+            assert!(matches!(
+                expected_parent.lookup_no_follow(expected_name),
+                Err(VfsError::NotFound)
+            ));
+            let target = expected_parent
+                .create(expected_name, CreateSpec::Regular, attr)
+                .unwrap();
+            assert!(
+                matches!(
+                    prepare(&options, path, flags),
+                    Ok(ControlFlow::Continue(WalkTarget::Existing { location, newly_created: false }))
+                        if location.ptr_eq(&target)
+                ),
+                "{path} {flags:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn preparing_create_preserves_terminal_link_policy() {
+        use axfs_ng_vfs::{CreateAttr, CreateSpec};
+
+        use crate::fs_core::walk::FollowTarget;
+
+        struct MagicTerminal(usize);
+
+        impl LinkResolver<u8> for MagicTerminal {
+            fn is_magic_link(&self, _: &Location) -> bool {
+                true
+            }
+
+            fn resolve_link(&mut self, _: &Location) -> VfsResult<FollowTarget<u8>> {
+                self.0 += 1;
+                Ok(FollowTarget::Terminal(17))
+            }
+        }
+
+        let root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
+        root.create(
+            "link",
+            CreateSpec::Symlink { target: "unused" },
+            CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0),
+        )
+        .unwrap();
+        let fs = FsContext::new(root).unwrap();
+        let mut options = OpenOptions::new();
+        options.read(true).create(true);
+        let prepare = |path, flags, resolver: &mut MagicTerminal| {
+            options.prepare_open(&fs, Path::new(path), &AllowAllPolicy, flags, resolver)
+        };
+        let mut resolver = MagicTerminal(0);
+        assert!(matches!(
+            prepare("link", ResolveFlags::NO_MAGICLINKS, &mut resolver),
+            Err(VfsError::FilesystemLoop)
+        ));
+        assert_eq!(resolver.0, 0);
+        assert!(matches!(
+            prepare("link", ResolveFlags::empty(), &mut resolver),
+            Ok(ControlFlow::Break(17))
+        ));
+        assert!(matches!(
+            prepare("link/", ResolveFlags::empty(), &mut resolver),
+            Err(VfsError::NotADirectory)
+        ));
+        assert!(matches!(
+            prepare("link", ResolveFlags::IN_ROOT, &mut resolver),
+            Err(VfsError::CrossesDevices)
+        ));
+        assert!(matches!(fs.resolve("unused"), Err(VfsError::NotFound)));
     }
 }

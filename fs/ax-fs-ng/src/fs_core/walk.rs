@@ -96,12 +96,8 @@ pub(crate) trait WalkEnd {
         directory: &Location,
         name: &str,
         _require_dir: bool,
-    ) -> VfsResult<(Location, bool)> {
-        directory.lookup_no_follow(name).map(|loc| (loc, false))
-    }
-
-    fn observes_missing(&self) -> bool {
-        false
+    ) -> VfsResult<FinalLookup> {
+        directory.lookup_no_follow(name).map(FinalLookup::Existing)
     }
 
     fn accepts_terminal(&self) -> bool {
@@ -112,6 +108,14 @@ pub(crate) trait WalkEnd {
 pub(super) struct Lookup;
 
 impl WalkEnd for Lookup {}
+
+pub(crate) enum FinalLookup {
+    Existing(Location),
+    // Only the legacy checked-create endpoint can report an effect.
+    Created(Location),
+    // The endpoint observed a missing final name that accepts creation.
+    Missing,
+}
 
 pub(crate) enum WalkTarget {
     Existing {
@@ -286,17 +290,16 @@ impl<'a, 'trace, T> PathWalk<'a, 'trace, T> {
                         let final_component = components.next().is_none();
                         let (next, new) = if final_component && segment.tail.terminal {
                             let require_dir = segment.tail.required != DirectoryRequirement::None;
-                            match end.lookup(&location, name, require_dir) {
-                                Err(VfsError::NotFound)
-                                    if !require_dir && end.observes_missing() =>
-                                {
+                            match end.lookup(&location, name, require_dir)? {
+                                FinalLookup::Existing(loc) => (loc, false),
+                                FinalLookup::Created(loc) => (loc, true),
+                                FinalLookup::Missing => {
                                     self.check_containment(&location)?;
                                     return Ok(ControlFlow::Continue(WalkTarget::Missing {
                                         parent: location,
                                         name: String::from(name),
                                     }));
                                 }
-                                result => result?,
                             }
                         } else {
                             (location.lookup_no_follow(name)?, false)
