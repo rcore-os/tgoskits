@@ -560,6 +560,11 @@ fn run_wait_if_transaction<D: WaitQueueDomain>(
                 };
             }
             Ok(WaitParkStart::Prepared(park)) => {
+                if D::wait_state(&task).is_woken(generation) {
+                    D::wait_state(&task).finish(generation);
+                    D::cancel_park(park)?;
+                    return Ok(true);
+                }
                 if D::take_interrupt(&task) {
                     domain.cancel_waiter(&task, generation);
                     D::cancel_park(park)?;
@@ -1245,6 +1250,11 @@ impl ResolvedFutex<'_> {
                         };
                     }
                     Ok(CurrentParkStart::Prepared(park)) => {
+                        if task.as_thread().wait_state().is_woken(generation) {
+                            task.as_thread().wait_state().finish(generation);
+                            park.cancel().map_err(map_park_error)?;
+                            return Ok(true);
+                        }
                         if task.take_interrupt() {
                             cancel_futex_waiter(&task, generation);
                             park.cancel().map_err(map_park_error)?;
@@ -2030,7 +2040,17 @@ mod wait_interrupt_tests {
     const PARK_NOTIFIED: u16 = 1 << 4;
     const WAKE_STATE_PUBLISHED: u16 = WAKE_PENDING | PARK_NOTIFIED;
 
-    struct Adv { rng: u64, kill: u8, peer_budget: u16, peer_wake: bool }
+    struct Adv {
+        rng: u64,
+        kill: u8,
+        peer_budget: u16,
+        peer_wake: bool,
+        spurious_unblock_once: bool,
+        mark_woken_on_repark: bool,
+        publish_intr_on_repark: bool,
+        commit_count: usize,
+        repark_count: usize,
+    }
 
     struct SimWaitEnv {
         sched: AtomicU16,
@@ -2047,7 +2067,17 @@ mod wait_interrupt_tests {
                 wait: ThreadWaitState::new(),
                 intr: InterruptState::new(),
                 queue: StdMutex::new(VecDeque::new()),
-                adv: RefCell::new(Adv { rng: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), kill, peer_budget, peer_wake: false }),
+                adv: RefCell::new(Adv {
+                    rng: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                    kill,
+                    peer_budget,
+                    peer_wake: false,
+                    spurious_unblock_once: false,
+                    mark_woken_on_repark: false,
+                    publish_intr_on_repark: false,
+                    commit_count: 0,
+                    repark_count: 0,
+                }),
             })
         }
 
@@ -2147,20 +2177,57 @@ mod wait_interrupt_tests {
         }
         fn pub_is_notified(p: &Self::Pub) -> bool { p.1 }
         fn pub_into_start(p: Self::Pub) -> WaitParkStart<Self::Park> { if p.1 { WaitParkStart::Notified } else { WaitParkStart::Prepared(p.0) } }
-        fn begin_repark(&self, t: &Self::Task) -> Result<WaitParkStart<Self::Park>, FutexAccessError> {
+        fn begin_repark(
+            &self,
+            t: &Self::Task,
+        ) -> Result<WaitParkStart<Self::Park>, FutexAccessError> {
             t.maybe_step();
-            Ok(if t.prepare_park() { WaitParkStart::Prepared(t.clone()) } else { WaitParkStart::Notified })
+            if t.prepare_park() {
+                let (mark_woken, publish_intr) = {
+                    let mut adv = t.adv.borrow_mut();
+                    adv.repark_count += 1;
+                    let mw = core::mem::take(&mut adv.mark_woken_on_repark);
+                    let pi = core::mem::take(&mut adv.publish_intr_on_repark);
+                    (mw, pi)
+                };
+                if mark_woken {
+                    if let Some(generation) = t.queue.lock().unwrap().pop_front() {
+                        assert!(t.wait.mark_woken(generation));
+                    }
+                }
+                if publish_intr {
+                    t.intr.publish();
+                }
+                Ok(WaitParkStart::Prepared(t.clone()))
+            } else {
+                Ok(WaitParkStart::Notified)
+            }
         }
-        fn commit_park(park: Self::Park, _d: Option<MonotonicDeadline>) -> Result<(bool, CurrentParkDisposition), FutexAccessError> {
+        fn commit_park(
+            park: Self::Park,
+            _d: Option<MonotonicDeadline>,
+        ) -> Result<(bool, CurrentParkDisposition), FutexAccessError> {
             park.maybe_step();
-            if !park.publish_blocked() { park.maybe_step(); return Ok((false, CurrentParkDisposition::NotifiedBeforeBlock)); }
+            if !park.publish_blocked() {
+                park.maybe_step();
+                return Ok((false, CurrentParkDisposition::NotifiedBeforeBlock));
+            }
             {
-                let adv = park.adv.borrow();
+                let mut adv = park.adv.borrow_mut();
+                adv.commit_count += 1;
                 assert!(
-                    !(adv.kill == 2 && !adv.peer_wake && adv.peer_budget == 0 && (park.raw() & WAKE_STATE_PUBLISHED) == 0 && park.intr.is_pending()),
+                    !(adv.kill == 2
+                        && !adv.peer_wake
+                        && adv.peer_budget == 0
+                        && (park.raw() & WAKE_STATE_PUBLISHED) == 0
+                        && park.intr.is_pending()),
                     "ORACLE VIOLATION: Blocked with wake_pending=false! state_raw={:#06x}",
                     park.raw()
                 );
+                if adv.spurious_unblock_once {
+                    adv.spurious_unblock_once = false;
+                    park.wake();
+                }
             }
             park.drive_until_unblocked();
             Ok((false, CurrentParkDisposition::BlockedAndResumed))
@@ -2189,6 +2256,58 @@ mod wait_interrupt_tests {
         assert_eq!(env.raw() & STATE_MASK, RUNNING);
         assert!(env.queue.lock().unwrap().is_empty());
         assert!(!env.intr.is_pending());
+    }
+
+    #[test]
+    fn interrupt_on_repark_aborts_before_reblock() {
+        let env = SimWaitEnv::new(1, 2, 0);
+        {
+            let mut adv = env.adv.borrow_mut();
+            adv.spurious_unblock_once = true;
+            adv.publish_intr_on_repark = true;
+        }
+        let res = run_wait_if_transaction(&env, || env.clone(), !0u32, None, None, || Ok(true));
+        assert_eq!(
+            res,
+            Err(FutexWaitError::Access(FutexAccessError::Operation(
+                crate::Errno::EINTR
+            )))
+        );
+        assert_eq!(env.adv.borrow().commit_count, 1);
+        assert_eq!(env.adv.borrow().repark_count, 1);
+        assert_eq!(env.raw() & STATE_MASK, RUNNING);
+        assert!(env.queue.lock().unwrap().is_empty());
+        assert!(!env.intr.is_pending());
+        let generation = env
+            .wait
+            .begin(None)
+            .expect("repark abort must finish waiter state");
+        env.wait.mark_cancelled(generation);
+        env.wait.finish(generation);
+    }
+
+    #[test]
+    fn woken_on_repark_wins_over_pending_interrupt() {
+        let env = SimWaitEnv::new(1, 2, 0);
+        {
+            let mut adv = env.adv.borrow_mut();
+            adv.spurious_unblock_once = true;
+            adv.mark_woken_on_repark = true;
+            adv.publish_intr_on_repark = true;
+        }
+        let res = run_wait_if_transaction(&env, || env.clone(), !0u32, None, None, || Ok(true));
+        assert_eq!(res, Ok(true));
+        assert_eq!(env.adv.borrow().commit_count, 1);
+        assert_eq!(env.adv.borrow().repark_count, 1);
+        assert_eq!(env.raw() & STATE_MASK, RUNNING);
+        assert!(env.queue.lock().unwrap().is_empty());
+        assert!(env.intr.is_pending());
+        let generation = env
+            .wait
+            .begin(None)
+            .expect("repark wake must finish waiter state");
+        env.wait.mark_cancelled(generation);
+        env.wait.finish(generation);
     }
 
     #[test]
