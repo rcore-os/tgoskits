@@ -1,0 +1,26 @@
+args = [
+    "-machine",
+    "q35",
+    # The upstream x64 release requires x86-64-v2 instructions.
+    "-cpu",
+    "max",
+    "-nographic",
+    "-m",
+    "2G",
+    # A custom drive ID prevents axbuild from adding its default network device.
+    "-device",
+    "nvme,drive=omp-disk,serial=tgoskits,max_ioqpairs=64,msix_qsize=65",
+    "-drive",
+    "id=omp-disk,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-x86_64-alpine.img",
+    "-nic",
+    "none",
+]
+uefi = true
+to_bin = true
+timeout = 180
+fail_regex = ["(?m)^STARRY_OMP_SMOKE_FAILED\\s*$", "ARCEOS_PANIC_EMERGENCY"]
+
+[[shell_check_steps]]
+shell_prefix = "root@starry:"
+shell_cmd = "/usr/bin/omp-offline-smoke"
+success_regex = ["(?m)^STARRY_OMP_SMOKE_PASSED\\s*$"]
