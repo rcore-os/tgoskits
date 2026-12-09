@@ -29,6 +29,7 @@ apps/starry/ebpf/upb
 apps/starry/ebpf/upb2
 apps/starry/mysql
 apps/starry/picoclaw-cli
+apps/starry/oh-my-pi
 apps/starry/hdl-lang
 apps/starry/java-jse
 apps/starry/java-lang
