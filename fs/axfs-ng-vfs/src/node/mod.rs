@@ -527,6 +527,11 @@ impl DirEntry {
         if !self.0.stable_slot {
             return Ok(None);
         }
+        // The ordered gate also covers slot reservations. A parent must
+        // retain its own binding for as long as one of its slots is reserved.
+        if self.as_dir().is_ok_and(DirNode::has_reserved_slots) {
+            return Err(VfsError::ResourceBusy);
+        }
         let mut use_state = self.0.name_use.lock();
         if use_state.attachments != 0 || use_state.changing {
             return Err(VfsError::ResourceBusy);

@@ -18,6 +18,7 @@ use crate::{
 
 mod cache;
 use cache::DirectoryCache;
+pub(crate) use cache::SlotReservation;
 
 /// A trait for a sink that can receive directory entries.
 pub trait DirEntrySink {
@@ -678,6 +679,7 @@ impl DirNode {
         ValidatedName::parse(name)?;
 
         let names = self.lock_names();
+        self.check_unreserved(name)?;
         let installed = self
             .ops
             .mut_ops()?
@@ -701,6 +703,7 @@ impl DirNode {
         }
         let entry;
         let names = self.lock_names();
+        self.check_unreserved(name)?;
         entry = self.lookup_and_cache(validated)?;
         match (entry.is_dir(), is_dir) {
             (true, false) => return Err(VfsError::IsADirectory),
@@ -742,15 +745,26 @@ impl DirNode {
     ) -> VfsResult<DirEntry> {
         let name = ValidatedName::parse(name)?;
         let names = self.lock_names();
+        self.check_unreserved(name.as_str())?;
+        let (installed, retired) = self.create_committed(name, spec, attr)?;
+        drop(names);
+        drop(retired);
+        installed.into_result()
+    }
+
+    fn create_committed(
+        &self,
+        name: ValidatedName<'_>,
+        spec: CreateSpec<'_>,
+        attr: CreateAttr,
+    ) -> VfsResult<(InstalledEntry, Option<DirEntry>)> {
         let installed = self
             .ops
             .mut_ops()?
             .create_with_outcome(name, spec, attr)
             .inspect_err(|_| self.invalidate_missing_entries())?;
         let retired = self.install_committed(name.as_str().to_owned(), installed.entry.clone());
-        drop(names);
-        drop(retired);
-        installed.into_result()
+        Ok((installed, retired))
     }
 
     fn transfer_cached_state(source: DirEntry, destination: &DirEntry) {
@@ -889,6 +903,9 @@ impl DirNode {
             self.ops.mut_ops()?.prepare_namespace_retirement();
         }
         let names = ordered.map(|gate| gate.lock());
+        self.check_unreserved(src_name)?;
+        dst_dir.check_unreserved(dst_name)?;
+
         let mut retired_positions = [None, None];
 
         src_parent = self.this.as_ref().and_then(WeakDirEntry::upgrade);

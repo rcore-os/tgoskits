@@ -28,6 +28,8 @@ use crate::{
 
 mod anchor;
 mod namespace;
+mod terminal;
+pub use terminal::{TerminalObservation, TerminalSlotError};
 mod options;
 mod propagation;
 
@@ -1129,7 +1131,7 @@ impl Location {
             },
             reference,
         );
-        dir.insert_cache(name.to_owned(), entry.clone());
+        dir.insert_cache_checked(name.to_owned(), entry.clone())?;
         Ok(self.wrap(entry))
     }
 
