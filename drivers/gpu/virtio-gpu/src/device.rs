@@ -93,6 +93,10 @@ pub enum DisplayControl {
     SetScanoutBlob {
         /// Region to display.
         rect: Rect,
+        /// Full image width, before cropping.
+        image_width: u32,
+        /// Full image height, before cropping.
+        image_height: u32,
         /// Device scanout index.
         scanout_id: u32,
         /// Device blob resource ID.
@@ -823,6 +827,8 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
             }),
             DisplayControl::SetScanoutBlob {
                 rect,
+                image_width,
+                image_height,
                 scanout_id,
                 resource_id,
                 format,
@@ -838,8 +844,8 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
                         rect,
                         scanout_id,
                         resource_id,
-                        width: rect.width,
-                        height: rect.height,
+                        width: image_width,
+                        height: image_height,
                         format,
                         _padding: 0,
                         strides: [stride, 0, 0, 0],

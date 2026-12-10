@@ -162,7 +162,11 @@ impl Engine {
                     .images
                     .get(&state.image)
                     .ok_or(DisplayError::InvalidImage)?;
-                validate_surface(state, image, mode.size, dirty)?;
+                let scanout_rect = validate_surface(state, image, mode.size, dirty)?;
+                let bind_needed = new_use
+                    || before.output != target.output
+                    || before.pipeline != target.pipeline
+                    || matches!(before.primary.config, LayerConfig::Surface { state: old, .. } if old.geometry != state.geometry);
                 let resource = resources
                     .get(&image.resource)
                     .ok_or(DisplayError::InvalidImage)?;
@@ -173,7 +177,7 @@ impl Engine {
                     width: image.size.width,
                     height: image.size.height,
                 };
-                let refresh = new_use || dirty.is_some_and(|d| !matches!(d, Damage::Unchanged));
+                let refresh = bind_needed || dirty.is_some_and(|d| !matches!(d, Damage::Unchanged));
                 if refresh {
                     let control = DisplayControl::Transfer2d {
                         rect,
@@ -199,7 +203,7 @@ impl Engine {
                         ImageSource::Texture | ImageSource::Blob { .. } => (),
                     }
                 }
-                if new_use {
+                if bind_needed {
                     let scanout_id = index as u32;
                     let bind = match image.source {
                         ImageSource::Blob {
@@ -207,7 +211,9 @@ impl Engine {
                             stride,
                             offset,
                         } => DisplayControl::SetScanoutBlob {
-                            rect,
+                            rect: scanout_rect,
+                            image_width: image.size.width,
+                            image_height: image.size.height,
                             scanout_id,
                             resource_id,
                             format,
@@ -215,7 +221,7 @@ impl Engine {
                             offset,
                         },
                         _ => DisplayControl::SetScanout {
-                            rect,
+                            rect: scanout_rect,
                             scanout_id,
                             resource_id,
                         },
@@ -354,12 +360,10 @@ fn validate_surface(
     image: &Image,
     mode: Size,
     damage: Option<&Damage>,
-) -> Result<(), DisplayError> {
+) -> Result<Rect, DisplayError> {
     let geometry = state.geometry;
     if !matches!(image.format.fourcc, FourCc::XRGB8888 | FourCc::ARGB8888)
-        || image.size != mode
-        || geometry.source.x != 0
-        || geometry.source.y != 0
+        || (geometry.source.x | geometry.source.y) & 0xffff != 0
         || geometry.source.width != mode.width << 16
         || geometry.source.height != mode.height << 16
         || geometry.destination.origin.x != 0
@@ -370,6 +374,15 @@ fn validate_surface(
         || state.composition.z_order != 0
     {
         return Err(DisplayError::Unsupported);
+    }
+    let x = geometry.source.x >> 16;
+    let y = geometry.source.y >> 16;
+    if x.checked_add(mode.width)
+        .is_none_or(|end| end > image.size.width)
+        || y.checked_add(mode.height)
+            .is_none_or(|end| end > image.size.height)
+    {
+        return Err(DisplayError::InvalidState);
     }
     if let Some(Damage::Regions(regions)) = damage {
         for rect in regions {
@@ -385,5 +398,10 @@ fn validate_surface(
             }
         }
     }
-    Ok(())
+    Ok(Rect {
+        x,
+        y,
+        width: mode.width,
+        height: mode.height,
+    })
 }
