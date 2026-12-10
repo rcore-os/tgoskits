@@ -110,6 +110,7 @@ members = [
     "os/arceos/modules/axdisplay",
     "os/arceos/modules/axdrm",
     "os/arceos/modules/axgpu",
+    "os/arceos/modules/axgraphics",
     "os/arceos/modules/axhal",
     "os/arceos/modules/axinput",
     "os/arceos/modules/axipi",
@@ -170,6 +171,7 @@ ax-ctor-bare = { version = "0.4", path = "components/ctor_bare/ctor_bare" }
 ax-ctor-bare-macros = { version = "0.4", path = "components/ctor_bare/ctor_bare_macros" }
 ax-display = { version = "0.7", path = "os/arceos/modules/axdisplay" }
 ax-gpu = { version = "0.1", path = "os/arceos/modules/axgpu" }
+ax-graphics = { version = "0.1", path = "os/arceos/modules/axgraphics" }
 ax-drm = { version = "0.1", path = "os/arceos/modules/axdrm" }
 kdrm-core = { version = "0.1", path = "components/kdrm-core" }
 drm-kapi = { version = "0.1", path = "components/drm-kapi" }

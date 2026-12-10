@@ -1074,6 +1074,7 @@ dependencies = [
 name = "ax-gpu"
 version = "0.1.0"
 dependencies = [
+ "ax-graphics",
  "ax-hal",
  "ax-lazyinit",
  "ax-memory-addr",
@@ -1084,6 +1085,10 @@ dependencies = [
  "rdif-display",
  "rdif-gpu",
 ]
+
+[[package]]
+name = "ax-graphics"
+version = "0.1.0"
 
 [[package]]
 name = "ax-hal"

@@ -1,4 +1,4 @@
-//! Single ArceOS owner of a registered GPU and its optional display outputs.
+//! GPU resource operations over the ArceOS graphics registry.
 
 #![no_std]
 
@@ -14,6 +14,8 @@ use core::{
     time::Duration,
 };
 
+pub use ax_graphics::DeviceId;
+use ax_graphics::Registry;
 use ax_lazyinit::LazyInit;
 use ax_task::sync::{Mutex, WaitQueue};
 use backing::DmaFramebuffer;
@@ -60,11 +62,7 @@ pub struct GpuRegistration {
 
 struct GpuRuntime {
     device: ErasedGpuDevice,
-    /// Discovered devices that are not active yet must keep their transport
-    /// queues and DMA allocations alive until a coordinated shutdown exists.
-    retained_devices: Vec<GpuRegistration>,
     dma: DeviceDma,
-    irq: Option<IrqId>,
     default_scanout: Option<DisplayState>,
     default_mapping: Option<Arc<MappableBacking>>,
 }
@@ -107,32 +105,46 @@ impl MappableBacking {
     }
 }
 
-static MAIN_GPU: LazyInit<Mutex<GpuRuntime>> = LazyInit::new();
-static GPU_IRQ_ENDPOINT: LazyInit<Box<dyn GpuIrqEndpoint>> = LazyInit::new();
-static GPU_IRQ_ENABLED: AtomicBool = AtomicBool::new(false);
-static GPU_WORK_PENDING: AtomicBool = AtomicBool::new(false);
+struct RegisteredGraphics {
+    devices: Registry<RegisteredGpu>,
+    default_render: DeviceId,
+}
+
+/// One registration, with task-context ownership kept apart from its IRQ endpoint.
+pub struct RegisteredGpu {
+    control: Mutex<GpuRuntime>,
+    irq: Option<IrqId>,
+    endpoint: Option<Box<dyn GpuIrqEndpoint>>,
+    work_pending: AtomicBool,
+}
+
+static GRAPHICS: LazyInit<RegisteredGraphics> = LazyInit::new();
+
+fn default_render() -> Option<Arc<RegisteredGpu>> {
+    GRAPHICS
+        .is_inited()
+        .then(|| GRAPHICS.devices.get(GRAPHICS.default_render))
+        .flatten()
+}
 static GPU_WORK_NOTIFY: LazyInit<fn()> = LazyInit::new();
 static GPU_COMPLETION_NOTIFY: LazyInit<fn()> = LazyInit::new();
 
 /// Task-context waiters for GPU completion progress, woken by
 /// [`notify_completions`] after every completion pump. Waiters re-check
-/// their condition under `MAIN_GPU` on every wake; see
+/// their condition under the default rendering device lock on every wake; see
 /// [`wait_gpu_condition`].
 static GPU_WAIT_QUEUE: WaitQueue = WaitQueue::new();
 
-/// Registers one GPU. The first discovered device is the active instance.
-/// A failed default scanout leaves GPU rendering available.
+/// Register platform-discovered devices and select the boot rendering owner.
+/// Its framebuffer is separate from the availability of any rendering engine.
 pub fn init_gpu(devices: impl IntoIterator<Item = GpuRegistration>) {
     let mut devices = devices.into_iter();
     let Some(mut registration) = devices.next() else {
         log::warn!("No GPU device found");
         return;
     };
-    let retained_devices = devices.collect();
     let identity = registration.device.gpu().identity();
     log::info!("Use GPU device: {}", identity.device_name);
-
-    let endpoint = registration.device.gpu().take_irq_endpoint();
     let default_scanout = match registration.device.display() {
         Some(device) => match create_default_scanout(device, &registration.dma) {
             Ok(state) => state,
@@ -143,22 +155,44 @@ pub fn init_gpu(devices: impl IntoIterator<Item = GpuRegistration>) {
         },
         None => None,
     };
+    let (default_scanout, default_mapping) = default_scanout.unzip();
 
-    let (default_scanout, default_mapping) = match default_scanout {
-        Some((state, mapping)) => (Some(state), Some(mapping)),
-        None => (None, None),
-    };
-    MAIN_GPU.init_once(Mutex::new(GpuRuntime {
-        device: registration.device,
-        retained_devices,
-        dma: registration.dma,
-        irq: registration.irq,
+    let mut registry = Registry::new();
+    let default_render = register_gpu(
+        &mut registry,
+        registration,
         default_scanout,
         default_mapping,
-    }));
-    if let Some(endpoint) = endpoint {
-        GPU_IRQ_ENDPOINT.init_once(endpoint);
+    );
+    for registration in devices {
+        register_gpu(&mut registry, registration, None, None);
     }
+    GRAPHICS.init_once(RegisteredGraphics {
+        devices: registry,
+        default_render,
+    });
+}
+
+fn register_gpu(
+    registry: &mut Registry<RegisteredGpu>,
+    mut registration: GpuRegistration,
+    default_scanout: Option<DisplayState>,
+    default_mapping: Option<Arc<MappableBacking>>,
+) -> DeviceId {
+    let endpoint = registration.device.gpu().take_irq_endpoint();
+    registry
+        .register(RegisteredGpu {
+            control: Mutex::new(GpuRuntime {
+                device: registration.device,
+                dma: registration.dma,
+                default_scanout,
+                default_mapping,
+            }),
+            irq: registration.irq,
+            endpoint,
+            work_pending: AtomicBool::new(false),
+        })
+        .unwrap_or_else(|_| panic!("could not reserve a graphics registry entry"))
 }
 
 fn create_default_scanout(
@@ -248,7 +282,7 @@ fn create_default_scanout(
 }
 
 /// Waits for a rollback `release_buffer` completion while the device is
-/// registration-exclusive — not yet published in `MAIN_GPU`, so the
+/// registration-exclusive — not yet published in the default rendering device lock, so the
 /// `with_gpu*` accessors, the wait queue and the IRQ worker cannot reach
 /// it, and nothing else pumps this device. The poll works because
 /// `completion_status` itself delivers the accumulated batch and pumps
@@ -291,7 +325,7 @@ fn wait_rollback_completion_exclusive<D: GpuDevice + ?Sized>(
 
 /// Whether a GPU was registered, including a headless rendering device.
 pub fn has_gpu() -> bool {
-    MAIN_GPU.is_inited()
+    GRAPHICS.is_inited()
 }
 
 /// Whether the active GPU exposes a display controller with output slots.
@@ -300,39 +334,64 @@ pub fn has_display_controller() -> bool {
     if !has_gpu() {
         return false;
     }
-    let mut runtime = MAIN_GPU.lock();
+    let owner = default_render().expect("default graphics owner is registered");
+    let mut runtime = owner.control.lock();
     runtime
         .device
         .display()
         .is_some_and(|device| device.output_count() != 0)
 }
 
-/// Enumerates discovered devices without selecting additional active owners.
+/// Enumerates actual registered owners without holding any device lock
+/// while taking another device's lock.
 pub fn device_identities() -> Vec<GpuIdentity> {
-    if !has_gpu() {
+    registered_gpu_devices()
+        .into_iter()
+        .map(|(_, identity)| identity)
+        .collect()
+}
+
+pub fn registered_gpu_devices() -> Vec<(DeviceId, GpuIdentity)> {
+    if !GRAPHICS.is_inited() {
         return Vec::new();
     }
-    let mut runtime = MAIN_GPU.lock();
-    let mut identities = Vec::with_capacity(runtime.retained_devices.len() + 1);
-    identities.push(runtime.device.gpu().identity());
-    for registration in &mut runtime.retained_devices {
-        identities.push(registration.device.gpu().identity());
-    }
-    identities
+    GRAPHICS
+        .devices
+        .iter()
+        .map(|(id, device)| {
+            let identity = device.control.lock().device.gpu().identity();
+            (id, identity)
+        })
+        .collect()
 }
 
-/// Identity of the bound device; names and bus attributes come from its driver.
+/// Identity of the default rendering device.
 pub fn identity() -> Option<GpuIdentity> {
-    MAIN_GPU
-        .is_inited()
-        .then(|| MAIN_GPU.lock().device.gpu().identity())
+    default_render().map(|device| device.control.lock().device.gpu().identity())
 }
 
-/// Negotiated capabilities of the bound GPU.
+/// Negotiated capabilities of the default rendering device.
 pub fn capabilities() -> Option<GpuCapabilities> {
-    MAIN_GPU
-        .is_inited()
-        .then(|| MAIN_GPU.lock().device.gpu().capabilities())
+    default_render().map(|device| device.control.lock().device.gpu().capabilities())
+}
+
+/// Accesses a selected GPU in task context. Deferred service only advances
+/// that device. The callback must not re-enter its owner or retain a borrow.
+pub fn with_registered_gpu<R>(
+    id: DeviceId,
+    access: impl FnOnce(&mut dyn GpuDevice) -> R,
+) -> Result<R, GpuError> {
+    if !GRAPHICS.is_inited() {
+        return Err(GpuError::NotAvailable);
+    }
+    let device = GRAPHICS.devices.get(id).ok_or(GpuError::NotAvailable)?;
+    if id == GRAPHICS.default_render {
+        return with_gpu(access);
+    }
+    let mut runtime = device.control.lock();
+    // Explicit accesses can drive a device that has no platform IRQ.
+    runtime.device.gpu().service_pending()?;
+    Ok(access(runtime.device.gpu()))
 }
 
 /// Allocates a CPU-mappable buffer in the active GPU's DMA domain.
@@ -346,7 +405,8 @@ pub fn allocate_mappable_backing(len: NonZeroUsize) -> Result<Arc<MappableBackin
     if !has_gpu() {
         return Err(GpuError::NotAvailable);
     }
-    let runtime = MAIN_GPU.lock();
+    let owner = default_render().expect("default graphics owner is registered");
+    let runtime = owner.control.lock();
     let backing = Arc::new(DmaFramebuffer::allocate(&runtime.dma, len)?);
     Ok(Arc::new(MappableBacking::new(backing)))
 }
@@ -357,7 +417,8 @@ pub fn default_framebuffer_mapping() -> Result<(DisplayState, Arc<MappableBackin
     if !has_gpu() {
         return Err(DisplayError::NotAvailable);
     }
-    let runtime = MAIN_GPU.lock();
+    let owner = default_render().expect("default graphics owner is registered");
+    let runtime = owner.control.lock();
     let state = runtime
         .default_scanout
         .clone()
@@ -369,22 +430,23 @@ pub fn default_framebuffer_mapping() -> Result<(DisplayState, Arc<MappableBackin
     Ok((state, mapping))
 }
 
-/// Accesses GPU resources under the single sleepable device lock.
+/// Accesses GPU resources under the default rendering device lock.
 /// The closure must not recursively enter `ax-gpu` or retain device borrows.
 pub fn with_gpu<R>(access: impl FnOnce(&mut dyn GpuDevice) -> R) -> Result<R, GpuError> {
     if !has_gpu() {
         return Err(GpuError::NotAvailable);
     }
-    let mut runtime = MAIN_GPU.lock();
-    service_pending(&mut runtime)?;
-    let result = access(runtime.device.gpu());
+    let owner = default_render().expect("default graphics owner is registered");
+    let mut runtime = owner.control.lock();
+    let result = service_pending(&owner, &mut runtime).map(|_| access(runtime.device.gpu()));
+    drop(runtime);
     // The access may have pumped completions through its own queries
     // (`fence_completed` and friends deliver and pump), which the
     // IRQ-worker-only notify would miss in a polling environment — a
     // sleeping waiter cannot self-pump, so it would ride its deadline.
     // Wake here too; near-free when nobody waits.
     notify_completions();
-    Ok(result)
+    result
 }
 
 /// Allows resource teardown while deferred device work reports an error.
@@ -395,9 +457,13 @@ pub fn with_gpu_for_cleanup<R>(
     if !has_gpu() {
         return Err(GpuError::NotAvailable);
     }
-    let mut runtime = MAIN_GPU.lock();
-    service_pending_for_access(&mut runtime);
-    Ok(access(runtime.device.gpu()))
+    let owner = default_render().expect("default graphics owner is registered");
+    let mut runtime = owner.control.lock();
+    service_pending_for_access(&owner, &mut runtime);
+    let result = access(runtime.device.gpu());
+    drop(runtime);
+    notify_completions();
+    Ok(result)
 }
 
 /// Accesses the display capability of the same registered GPU.
@@ -405,10 +471,20 @@ pub fn with_display<R>(access: impl FnOnce(&mut dyn GpuDisplay) -> R) -> Result<
     if !has_gpu() {
         return Err(DisplayError::NotAvailable);
     }
-    let mut runtime = MAIN_GPU.lock();
-    service_pending(&mut runtime)?;
-    let device = runtime.device.display().ok_or(DisplayError::NotAvailable)?;
-    Ok(access(device))
+    let owner = default_render().expect("default graphics owner is registered");
+    let mut runtime = owner.control.lock();
+    let result = service_pending(&owner, &mut runtime)
+        .map_err(DisplayError::from)
+        .and_then(|_| {
+            runtime
+                .device
+                .display()
+                .map(access)
+                .ok_or(DisplayError::NotAvailable)
+        });
+    drop(runtime);
+    notify_completions();
+    result
 }
 
 /// Allows a display cleanup operation while an output-change query is pending.
@@ -419,10 +495,17 @@ pub fn with_display_for_cleanup<R>(
     if !has_gpu() {
         return Err(DisplayError::NotAvailable);
     }
-    let mut runtime = MAIN_GPU.lock();
-    service_pending_for_access(&mut runtime);
-    let device = runtime.device.display().ok_or(DisplayError::NotAvailable)?;
-    Ok(access(device))
+    let owner = default_render().expect("default graphics owner is registered");
+    let mut runtime = owner.control.lock();
+    service_pending_for_access(&owner, &mut runtime);
+    let result = runtime
+        .device
+        .display()
+        .map(access)
+        .ok_or(DisplayError::NotAvailable);
+    drop(runtime);
+    notify_completions();
+    result
 }
 
 /// How long a lock-free GPU completion wait trusts the host before reporting
@@ -459,11 +542,11 @@ const WAIT_PROBE_ROUNDS: usize = 32768;
 ///   cannot wedge a producer because every round releases the lock.
 /// * The waiter sleeps only after the condition was checked under and the
 ///   lock has been released, so the completion pump (the IRQ worker or any
-///   `with_gpu` caller) can always take `MAIN_GPU` between two checks:
+///   `with_gpu` caller) can always take the default rendering device lock between two checks:
 ///   progress never depends on the waiter. A woken waiter re-takes the lock
 ///   and re-checks, so there is no lock-order inversion —
-///   [`notify_completions`] runs while a pump holds `MAIN_GPU`, and
-///   `WaitQueue::notify_all` takes no lock a waiter holds.
+///   [`notify_completions`] runs after releasing the device lock, and the
+///   wait queue detects notifications racing with parking.
 /// * The condition observes device state through the driver's polling
 ///   queries (`fence_completed`), which deliver the accumulated batch and
 ///   pump completions themselves: the probe drives its own progress exactly
@@ -472,43 +555,31 @@ const WAIT_PROBE_ROUNDS: usize = 32768;
 ///   wake — known limitation; every shipping configuration has completion
 ///   IRQs or concurrent pollers.
 ///
-/// `cond` runs once per wake-up under `MAIN_GPU`: it must not sleep, must
+/// `cond` runs once per wake-up under the default rendering device lock: it must not sleep, must
 /// not re-enter this crate, and should only use the device's query methods.
 fn wait_gpu_condition(
     timeout: Duration,
     cond: impl Fn(&mut GpuRuntime) -> Result<bool, GpuError>,
 ) -> Result<(), GpuError> {
-    if !has_gpu() {
-        return Err(GpuError::NotAvailable);
-    }
+    let owner = default_render().ok_or(GpuError::NotAvailable)?;
     for _ in 0..WAIT_PROBE_ROUNDS {
-        let mut runtime = MAIN_GPU.lock();
-        let probed = match service_pending(&mut runtime) {
-            Err(error) => return Err(error),
-            Ok(()) => cond(&mut runtime),
-        };
-        match probed {
+        // The query pumps its own queue. Leave the pending IRQ flag for the
+        // worker, so a concurrent query does not steal another waiter's wake.
+        match cond(&mut owner.control.lock()) {
             Ok(true) => return Ok(()),
             Ok(false) => {}
             Err(error) => return Err(error),
         }
     }
     let cond_failed: Cell<Option<GpuError>> = Cell::new(None);
-    let timed_out = GPU_WAIT_QUEUE.wait_timeout_until(timeout, || {
-        let mut runtime = MAIN_GPU.lock();
-        if let Err(error) = service_pending(&mut runtime) {
-            // The pump itself failed: leave the wait, report it below.
-            cond_failed.set(Some(error));
-            return true;
-        }
-        match cond(&mut runtime) {
+    let timed_out =
+        GPU_WAIT_QUEUE.wait_timeout_until(timeout, || match cond(&mut owner.control.lock()) {
             Ok(done) => done,
             Err(error) => {
                 cond_failed.set(Some(error));
                 true
             }
-        }
-    });
+        });
     if let Some(error) = cond_failed.take() {
         return Err(error);
     }
@@ -589,46 +660,33 @@ pub fn framebuffer_backing() -> Result<Arc<dyn Backing>, DisplayError> {
 
 /// Rebinds the boot framebuffer after another scanout has been displayed.
 pub fn restore_default_scanout() -> Result<(), DisplayError> {
-    if !has_gpu() {
-        return Err(DisplayError::NotAvailable);
-    }
-    let mut runtime = MAIN_GPU.lock();
-    service_pending(&mut runtime)?;
-    let state = runtime
-        .default_scanout
-        .clone()
-        .ok_or(DisplayError::NotAvailable)?;
-    // The present completion needs no observation here: the boot
-    // framebuffer's mapping is retained in `GpuRuntime` for the runtime's
-    // lifetime, so no backing is released that the host could still DMA.
-    let _ = runtime
-        .device
-        .display()
-        .ok_or(DisplayError::NotAvailable)?
-        .commit(&state)?;
-    Ok(())
+    let (state, _) = default_framebuffer_mapping()?;
+    with_display(|display| {
+        // The default mapping is retained even if another image is active.
+        let _ = display.commit(&state)?;
+        Ok(())
+    })?
 }
 
-fn service_pending_for_access(runtime: &mut GpuRuntime) {
+fn service_pending_for_access(owner: &RegisteredGpu, runtime: &mut GpuRuntime) {
     // A display event query may fail while resource cleanup still needs the
     // device. Keep the event pending for the IRQ worker without blocking access.
-    if let Err(error) = service_pending(runtime) {
+    if let Err(error) = service_pending(owner, runtime) {
         log::debug!("GPU event service deferred: {error}");
     }
 }
 
-fn service_pending(runtime: &mut GpuRuntime) -> Result<(), GpuError> {
-    if GPU_WORK_PENDING.swap(false, Ordering::AcqRel) {
-        if let Err(error) = runtime.device.gpu().service_pending() {
-            GPU_WORK_PENDING.store(true, Ordering::Release);
-            return Err(error);
-        }
-        // Completions just became observable at the device level: let the
-        // registered notifier wake whoever polls on them now instead of at
-        // the OS's next periodic scan.
-        notify_completions();
+fn service_pending(owner: &RegisteredGpu, runtime: &mut GpuRuntime) -> Result<bool, GpuError> {
+    if !owner.work_pending.swap(false, Ordering::AcqRel) {
+        return Ok(false);
     }
-    Ok(())
+    if let Err(error) = runtime.device.gpu().service_pending() {
+        if error != GpuError::DeviceLost {
+            owner.work_pending.store(true, Ordering::Release);
+        }
+        return Err(error);
+    }
+    Ok(true)
 }
 
 /// Installs a task worker notification after the scheduler is online.
@@ -638,57 +696,77 @@ pub fn set_irq_work_notifier(notify: fn()) {
 }
 
 /// Installs the completion notifier (once, after the scheduler is online).
-/// It runs in task context right after the device service pumped completions,
-/// while the caller still holds the GPU control lock: it must be cheap and
-/// must NOT take the GPU lock again.
+/// It runs in task context after default-device completion progress. The
+/// callback does not run under the device control lock.
 pub fn set_completion_notifier(notify: fn()) {
     GPU_COMPLETION_NOTIFY.init_once(notify);
 }
 
 fn notify_completions() {
-    // Wake the lock-free waiters first: the generation-checked queue closes
-    // the check-then-park window in `wait_gpu_condition` against this
-    // notify. This runs while the pump holds `MAIN_GPU`, which is safe
-    // because `notify_all` never takes that lock — woken waiters queue on
-    // it and re-check once the pumping transaction ends.
     GPU_WAIT_QUEUE.notify_all();
     if GPU_COMPLETION_NOTIFY.is_inited() {
         (*GPU_COMPLETION_NOTIFY)();
     }
 }
 
-/// Advances transport acknowledgements and device events in task context.
+/// Advances only registrations whose hard IRQ recorded pending work.
 pub fn service_irq_work() -> Result<(), GpuError> {
-    if !has_gpu() {
+    if !GRAPHICS.is_inited() {
         return Ok(());
     }
-    service_pending(&mut MAIN_GPU.lock())
-}
-
-/// Resolves the optional GPU interrupt assigned by the platform runtime.
-pub fn irq_id() -> Option<IrqId> {
-    has_gpu().then(|| MAIN_GPU.lock().irq).flatten()
-}
-
-pub fn enable_irq() {
-    GPU_IRQ_ENABLED.store(true, Ordering::Release);
-}
-
-pub fn disable_irq() {
-    GPU_IRQ_ENABLED.store(false, Ordering::Release);
-}
-
-/// Hard IRQ entry. It never takes the sleepable GPU control lock.
-pub fn handle_irq() -> bool {
-    if !GPU_IRQ_ENABLED.load(Ordering::Acquire) || !GPU_IRQ_ENDPOINT.is_inited() {
-        return false;
-    }
-    let event = GPU_IRQ_ENDPOINT.handle_irq();
-    if event.work_pending {
-        GPU_WORK_PENDING.store(true, Ordering::Release);
-        if GPU_WORK_NOTIFY.is_inited() {
-            (*GPU_WORK_NOTIFY)();
+    let mut first_error = None;
+    for (id, owner) in GRAPHICS.devices.iter() {
+        if !owner.work_pending.load(Ordering::Acquire) {
+            continue;
+        }
+        let result = {
+            let mut runtime = owner.control.lock();
+            service_pending(&owner, &mut runtime)
+        };
+        match result {
+            Ok(true) if id == GRAPHICS.default_render => notify_completions(),
+            Err(error) => {
+                if id == GRAPHICS.default_render {
+                    notify_completions();
+                }
+                first_error.get_or_insert(error);
+            }
+            _ => {}
         }
     }
-    event.handled
+    first_error.map_or(Ok(()), Err)
+}
+
+/// Return stable references so the platform IRQ callback never performs
+/// registry lookups or takes the device task lock.
+pub fn irq_sources() -> Vec<(IrqId, Arc<RegisteredGpu>)> {
+    if !GRAPHICS.is_inited() {
+        return Vec::new();
+    }
+    GRAPHICS
+        .devices
+        .iter()
+        .filter_map(|(_, owner)| {
+            let irq = owner.irq?;
+            owner.endpoint.as_ref()?;
+            Some((irq, owner))
+        })
+        .collect()
+}
+
+impl RegisteredGpu {
+    /// Hard IRQ entry: acknowledges only this source and wakes deferred work.
+    pub fn handle_irq(&self) -> bool {
+        let Some(endpoint) = self.endpoint.as_ref() else {
+            return false;
+        };
+        let event = endpoint.handle_irq();
+        if event.work_pending {
+            self.work_pending.store(true, Ordering::Release);
+            if GPU_WORK_NOTIFY.is_inited() {
+                (*GPU_WORK_NOTIFY)();
+            }
+        }
+        event.handled
+    }
 }
