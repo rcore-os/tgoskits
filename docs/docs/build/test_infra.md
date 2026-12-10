@@ -72,8 +72,8 @@ pub(crate) fn suite_root(workspace_root: &Path, os_name: &str) -> PathBuf {
 | 系统 | group 布局 |
 |------|-----------|
 | ArceOS | `rust/`、`c/` 是预定义 group，也支持自定义 group 目录 |
-| StarryOS | `qemu/standard/` 共享构建与通用场景、`qemu/x86_64/` 专用场景、`board/<板型>/` 板测，公开项目ID保持 |
-| Axvisor | 默认从 `test-suit/axvisor/` 根（`.`）发现 `qemu/<架构>/` 与 `board/<板型>/`；应用分组仍默认 `normal` |
+| StarryOS | 从 `test-suit/starryos/` 根扫描，`qemu/standard/` 保存通用 QEMU 场景，`qemu/x86_64/` 保存专用场景，`board/` 保存现有实机用例 |
+| Axvisor | 默认以 `test-suit/axvisor/` 为扫描根（`.`），默认板测另扫描 `benchmarks/axvisor/`。应用分组默认使用 `normal` |
 
 ## 4. 用例发现与 build wrapper
 
