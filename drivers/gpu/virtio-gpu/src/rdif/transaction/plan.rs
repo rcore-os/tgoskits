@@ -1,0 +1,325 @@
+//! Pure validation and lowering of display intent into queue work.
+
+use alloc::collections::{BTreeMap, VecDeque};
+
+use rdif_display::transaction::{
+    BlendMode, CommitPolicy, CursorChange, Damage, DisplayError, DisplayTransaction, ImageUseId,
+    LayerChange, LayerConfig, Mode, OutputChange, PipelineChange, PipelineConfig, Size,
+    SurfaceChange,
+};
+use rdif_image::FourCc;
+
+use super::{
+    CURSOR, CURSOR_RETIRE_LIMIT, ConnectionState, Engine, Image, PRIMARY, Plan, ROUTE, Resource,
+    Step, cursor,
+};
+use crate::{DisplayControl, Rect};
+
+impl Engine {
+    pub(super) fn plan(
+        &self,
+        txn: &DisplayTransaction,
+        resources: &BTreeMap<u64, Resource>,
+    ) -> Result<Plan, DisplayError> {
+        if txn.policy != CommitPolicy::Ordered {
+            return Err(DisplayError::Unsupported);
+        }
+        txn.validate_intent()
+            .map_err(|_| DisplayError::InvalidState)?;
+        let index = self.transaction_index(txn)?;
+        let mut lanes = if txn.outputs.is_empty() && txn.pipelines.is_empty() {
+            0
+        } else {
+            PRIMARY | CURSOR | ROUTE
+        };
+        for change in &txn.layers {
+            lanes |= if change.layer().get().is_multiple_of(2) {
+                PRIMARY
+            } else {
+                CURSOR
+            };
+        }
+        if self
+            .pending
+            .iter()
+            .any(|job| job.plan.index == index && job.plan.lanes & lanes != 0)
+        {
+            return Err(DisplayError::Busy);
+        }
+        let before = self.scanout(index);
+        let mut target = before;
+        let mut dirty = None;
+        let mut cursor_change = None;
+        if let Some(change) = txn.outputs.first() {
+            target.output.pipeline = match *change {
+                OutputChange::Bind { pipeline, .. } if pipeline == before.pipeline.pipeline => {
+                    Some(pipeline)
+                }
+                OutputChange::Bind { .. } => return Err(DisplayError::Unsupported),
+                OutputChange::Unbind(_) => None,
+            };
+        }
+        if let Some(change) = txn.pipelines.first() {
+            target.pipeline.config = match *change {
+                PipelineChange::Disable(_) => PipelineConfig::Disabled,
+                PipelineChange::SetMode { mode, .. }
+                    if self.topology.pipelines[index].modes.contains(&mode) =>
+                {
+                    PipelineConfig::Active { mode }
+                }
+                PipelineChange::SetMode { .. } => return Err(DisplayError::Unsupported),
+            };
+        }
+        if matches!(txn.outputs.first(), Some(OutputChange::Unbind(_)))
+            || matches!(txn.pipelines.first(), Some(PipelineChange::Disable(_)))
+        {
+            if matches!(txn.pipelines.first(), Some(PipelineChange::SetMode { .. }))
+                || matches!(txn.outputs.first(), Some(OutputChange::Bind { .. }))
+            {
+                return Err(DisplayError::InvalidState);
+            }
+            target.reset_bindings();
+        }
+        for change in &txn.layers {
+            match change {
+                LayerChange::Disable(layer) if !layer.get().is_multiple_of(2) => {
+                    cursor_change = Some(CursorChange::Hide)
+                }
+                LayerChange::Disable(_) => target.primary.config = LayerConfig::Disabled,
+                LayerChange::Cursor { layer, change } if !layer.get().is_multiple_of(2) => {
+                    cursor_change = Some(*change)
+                }
+                LayerChange::Cursor { .. } => return Err(DisplayError::InvalidState),
+                LayerChange::Surface { layer, .. } if !layer.get().is_multiple_of(2) => {
+                    return Err(DisplayError::InvalidState);
+                }
+                LayerChange::Surface {
+                    change: SurfaceChange::Set { state, damage },
+                    ..
+                } => {
+                    target.primary.config = LayerConfig::Surface {
+                        state: *state,
+                        // Filled in only when accepting the validated plan.
+                        usage: before.usage().unwrap_or(ImageUseId::new(0)),
+                    };
+                    dirty = Some(damage);
+                }
+                LayerChange::Surface { change, .. } => {
+                    let LayerConfig::Surface { state, .. } = &mut target.primary.config else {
+                        return Err(DisplayError::InvalidState);
+                    };
+                    match change {
+                        SurfaceChange::Refresh(damage) => dirty = Some(damage),
+                        SurfaceChange::Geometry(geometry) => state.geometry = *geometry,
+                        SurfaceChange::Composition(composition) => state.composition = *composition,
+                        SurfaceChange::Set { .. } => unreachable!("handled above"),
+                    }
+                }
+            }
+        }
+        let mut commands = VecDeque::new();
+        let new_use = target.image().is_some() && target.image() != before.image();
+        match (
+            target.primary.config,
+            target.pipeline.config,
+            target.output.pipeline,
+        ) {
+            (LayerConfig::Disabled, PipelineConfig::Disabled, None) => {
+                if before.image().is_some() {
+                    commands.push_back(Step::Control(DisplayControl::SetScanout {
+                        rect: Rect::default(),
+                        scanout_id: index as u32,
+                        resource_id: 0,
+                    }));
+                }
+            }
+            (
+                LayerConfig::Surface { state, .. },
+                PipelineConfig::Active {
+                    mode: Mode::Virtual(mode),
+                },
+                Some(pipeline),
+            ) => {
+                if pipeline != state.pipeline
+                    || pipeline != target.pipeline.pipeline
+                    || self.topology.outputs[index].connection != ConnectionState::Connected
+                {
+                    return Err(DisplayError::InvalidState);
+                }
+                let image = self
+                    .images
+                    .get(&state.image)
+                    .ok_or(DisplayError::InvalidImage)?;
+                validate_surface(state, image, mode.size, dirty)?;
+                let resource = resources
+                    .get(&image.resource)
+                    .ok_or(DisplayError::InvalidImage)?
+                    .id;
+                let rect = Rect {
+                    x: 0,
+                    y: 0,
+                    width: image.size.width,
+                    height: image.size.height,
+                };
+                let upload = new_use || dirty.is_some_and(|d| !matches!(d, Damage::Unchanged));
+                if upload {
+                    commands.push_back(Step::Upload(
+                        *image,
+                        DisplayControl::Transfer2d {
+                            rect,
+                            offset: 0,
+                            resource_id: resource,
+                        },
+                    ));
+                }
+                if new_use {
+                    commands.push_back(Step::Control(DisplayControl::SetScanout {
+                        rect,
+                        scanout_id: index as u32,
+                        resource_id: resource,
+                    }));
+                }
+                if upload {
+                    commands.push_back(Step::Control(DisplayControl::Flush {
+                        rect,
+                        resource_id: resource,
+                    }));
+                }
+            }
+            _ => return Err(DisplayError::InvalidState),
+        }
+        cursor::append(
+            index,
+            cursor_change,
+            before,
+            &mut target,
+            &self.images,
+            resources,
+            &mut commands,
+        )?;
+        let mut uploads = [None; 2];
+        for (slot, resource) in
+            uploads
+                .iter_mut()
+                .zip(commands.iter().filter_map(|step| match step {
+                    Step::Upload(image, _) => Some(image.resource),
+                    _ => None,
+                }))
+        {
+            *slot = Some(resource);
+            if self
+                .pending
+                .iter()
+                .any(|job| job.plan.uploads.contains(slot))
+            {
+                return Err(DisplayError::Busy);
+            }
+        }
+        let old_cursor = cursor::usage(before.cursor);
+        let next_cursor = cursor::usage(target.cursor);
+        let cursor_changed =
+            old_cursor.map(|(image, _)| image) != next_cursor.map(|(image, _)| image);
+        let retire_cursor = old_cursor.filter(|_| cursor_changed);
+        // Always permit hiding an already visible cursor. One additional
+        // retirement slot per scanout is reserved for that shutdown path.
+        if cursor_changed
+            && next_cursor.is_some()
+            && self.retired_cursor.len()
+                + self
+                    .pending
+                    .iter()
+                    .filter(|job| job.plan.retire_cursor.is_some())
+                    .count()
+                >= CURSOR_RETIRE_LIMIT
+        {
+            return Err(DisplayError::Busy);
+        }
+        Ok(Plan {
+            index,
+            lanes,
+            target,
+            commands,
+            uploads,
+            new_use,
+            new_cursor_use: cursor_changed && next_cursor.is_some(),
+            retire_cursor,
+        })
+    }
+
+    fn transaction_index(&self, txn: &DisplayTransaction) -> Result<usize, DisplayError> {
+        let mut index = None;
+        let mut select = |i: Option<usize>| {
+            let i = i.ok_or(DisplayError::InvalidObject)?;
+            if index.is_some_and(|previous| previous != i) {
+                return Err(DisplayError::Unsupported);
+            }
+            index = Some(i);
+            Ok(())
+        };
+        for change in &txn.outputs {
+            select(
+                self.confirmed
+                    .outputs
+                    .iter()
+                    .position(|s| s.output == change.output()),
+            )?;
+        }
+        for change in &txn.pipelines {
+            select(
+                self.confirmed
+                    .pipelines
+                    .iter()
+                    .position(|s| s.pipeline == change.pipeline()),
+            )?;
+        }
+        for change in &txn.layers {
+            select(
+                self.confirmed
+                    .layers
+                    .iter()
+                    .find(|s| s.layer == change.layer())
+                    .map(|s| (s.layer.get() / 2) as usize),
+            )?;
+        }
+        index.ok_or(DisplayError::InvalidState)
+    }
+}
+
+fn validate_surface(
+    state: rdif_display::transaction::SurfaceState,
+    image: &Image,
+    mode: Size,
+    damage: Option<&Damage>,
+) -> Result<(), DisplayError> {
+    let geometry = state.geometry;
+    if !matches!(image.format.fourcc, FourCc::XRGB8888 | FourCc::ARGB8888)
+        || image.size != mode
+        || geometry.source.x != 0
+        || geometry.source.y != 0
+        || geometry.source.width != mode.width << 16
+        || geometry.source.height != mode.height << 16
+        || geometry.destination.origin.x != 0
+        || geometry.destination.origin.y != 0
+        || geometry.destination.size != mode
+        || state.composition.blend != BlendMode::Opaque
+        || state.composition.alpha != u16::MAX
+        || state.composition.z_order != 0
+    {
+        return Err(DisplayError::Unsupported);
+    }
+    if let Some(Damage::Regions(regions)) = damage {
+        for rect in regions {
+            if rect.origin.x < 0
+                || rect.origin.y < 0
+                || rect.size.width == 0
+                || rect.size.height == 0
+                || rect.end().is_none_or(|end| {
+                    end.x as u32 > image.size.width || end.y as u32 > image.size.height
+                })
+            {
+                return Err(DisplayError::InvalidState);
+            }
+        }
+    }
+    Ok(())
+}

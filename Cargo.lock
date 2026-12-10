@@ -9604,6 +9604,7 @@ dependencies = [
  "log",
  "rdif-display",
  "rdif-gpu",
+ "rdif-image",
  "thiserror 2.0.21",
  "virtio-drivers",
  "zerocopy",

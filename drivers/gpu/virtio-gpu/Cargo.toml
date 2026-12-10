@@ -13,6 +13,7 @@ categories = ["hardware-support", "no-std"]
 bitflags.workspace = true
 rdif-display = { workspace = true, optional = true }
 rdif-gpu = { workspace = true, optional = true }
+rdif-image = { workspace = true, optional = true }
 log.workspace = true
 thiserror.workspace = true
 virtio-drivers = { workspace = true, features = ["alloc"] }
@@ -20,4 +21,4 @@ zerocopy = { workspace = true, features = ["derive"] }
 
 [features]
 default = []
-rdif = ["dep:rdif-display", "dep:rdif-gpu"]
+rdif = ["dep:rdif-display", "dep:rdif-gpu", "dep:rdif-image"]

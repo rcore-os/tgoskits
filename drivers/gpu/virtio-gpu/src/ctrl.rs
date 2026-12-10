@@ -157,19 +157,9 @@ pub(crate) struct ControlQueue<H: virtio_drivers::Hal> {
     /// decision (Linux `pending_commands` in `virtgpu_vq.c`). Cleared by
     /// [`ControlQueue::notify`], which is what delivers the batch.
     ctrl_pending: u32,
-    /// Highest fence id whose completion has been observed (implicit ordering:
-    /// fence N done ⇒ all ≤ N done).
-    ///
-    /// INVARIANT: only [`ControlQueue::pump_completions`] and
-    /// [`ControlQueue::cancel_fence`] advance this counter, both under the
-    /// same contiguous-prefix semantics (a never-enqueued id retired by
-    /// `cancel_fence` counts as completed: no host completion for it will
-    /// ever arrive). It is the *contiguous* completion watermark: every
-    /// fence id `<= completed_fence_id` has either popped on the used ring
-    /// or been canceled without reaching it. Submits are fire-and-forget
-    /// (`enqueue` with a fence id); there is no blocking fenced submission
-    /// path, so a fence id the host never completes keeps
-    /// [`ControlQueue::wait_fence`] waiting until its timeout.
+    /// Contiguous prefix of accepted legacy completion tickets that have
+    /// popped on the used ring. Blocking and tracked commands have no ticket
+    /// in this sequence, and rejected legacy submissions never consume one.
     ///
     /// Ring-based contexts (venus) complete their fenced batches
     /// *out of submission order*: the host defers a render batch's response
@@ -241,6 +231,11 @@ impl<H: virtio_drivers::Hal> ControlQueue<H> {
         })
     }
 
+    #[cfg(feature = "rdif")]
+    pub(crate) fn now_ns(&self) -> u64 {
+        (self.clock)()
+    }
+
     /// Enqueues a fire-and-forget control command and returns its queue token
     /// immediately, without waiting for the device.
     ///
@@ -272,26 +267,6 @@ impl<H: virtio_drivers::Hal> ControlQueue<H> {
     ///
     /// Returns the queue token (`0..CTRL_QUEUE_SIZE`) for an enqueued command,
     /// or `None` if it was parked. Callers must not wait on a parked command.
-    /// Retires `fence_id` without a device round-trip: the caller allocated
-    /// the id but its command never reached the queue (an enqueue failure —
-    /// a full ring reports [`Error::Busy`] transiently). A fence the queue
-    /// never saw would otherwise pin the contiguous completion watermark at
-    /// `id - 1` forever and park every later completion in
-    /// [`ControlQueue::completed_fences`], leaking one entry per submit.
-    pub(crate) fn cancel_fence(&mut self, fence_id: u64) {
-        if fence_id == 0 || fence_id <= self.completed_fence_id {
-            return;
-        }
-        if fence_id == self.completed_fence_id + 1 {
-            self.completed_fence_id += 1;
-            while self.completed_fences.remove(&(self.completed_fence_id + 1)) {
-                self.completed_fence_id += 1;
-            }
-        } else {
-            self.completed_fences.insert(fence_id);
-        }
-    }
-
     pub(crate) fn enqueue<Req: zerocopy::IntoBytes + zerocopy::Immutable>(
         &mut self,
         transport: &mut impl Transport,
@@ -306,6 +281,7 @@ impl<H: virtio_drivers::Hal> ControlQueue<H> {
         &mut self,
         transport: &mut impl Transport,
         req: &Req,
+        data: Option<&[u8]>,
     ) -> Result<ControlToken, Error> {
         if self.broken {
             return Err(Error::QueueBroken);
@@ -326,7 +302,7 @@ impl<H: virtio_drivers::Hal> ControlQueue<H> {
             deadline,
             result: None,
         });
-        if let Err(error) = self.enqueue_inner(transport, req, None, 0, Some(slot)) {
+        if let Err(error) = self.enqueue_inner(transport, req, data, 0, Some(slot)) {
             self.tracked[slot] = None;
             return Err(error);
         }
@@ -631,8 +607,8 @@ impl<H: virtio_drivers::Hal> ControlQueue<H> {
     /// Pops and reclaims every used control-queue entry currently available.
     ///
     /// For each reclaimed entry, recycles the descriptors (`H::unshare` with
-    /// the persisted vbuf buffers), advances `completed_fence_id` (implicit
-    /// ordering: fence N popped ⇒ all ≤ N done), and logs device-side error
+    /// the persisted vbuf buffers), records a legacy ticket as completed if
+    /// present, and logs device-side error
     /// responses (fire-and-forget callers have no other way to learn about
     /// them; Linux `virtio_gpu_dequeue_ctrl_func` logs them too). This is the
     /// counterpart of Linux's IRQ-driven dequeue func; call it from the IRQ
@@ -926,7 +902,8 @@ impl<H: virtio_drivers::Hal> ControlQueue<H> {
     /// The counterpart of Linux `dma_resv_test_signaled` in the NOWAIT probe
     /// of `virtio_gpu_wait_ioctl` (virtgpu_ioctl.c).
     pub(crate) fn fence_completed(&self, fence_id: u64) -> bool {
-        fence_id <= self.completed_fence_id || self.completed_fences.contains(&fence_id)
+        fence_id != 0
+            && (fence_id <= self.completed_fence_id || self.completed_fences.contains(&fence_id))
     }
 }
 
