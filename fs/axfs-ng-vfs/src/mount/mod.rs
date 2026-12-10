@@ -30,7 +30,7 @@ mod admission;
 mod anchor;
 mod namespace;
 mod terminal;
-pub use terminal::{TerminalObservation, TerminalSlotError};
+pub use terminal::{TerminalAncestor, TerminalObservation, TerminalSlotError};
 mod options;
 mod propagation;
 mod readonly;

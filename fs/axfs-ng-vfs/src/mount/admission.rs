@@ -4,7 +4,7 @@ use hashbrown::HashSet;
 
 use super::{
     Arc, HashMap, Location, MountAnchor, MountNamespace, Mountpoint, ReferenceKey,
-    TerminalSlotError, TopologyUpdate, Vec,
+    TerminalAncestor, TerminalSlotError, TopologyUpdate, Vec,
 };
 use crate::{DentryId, VfsError, VfsResult};
 
@@ -93,12 +93,13 @@ pub(super) struct TerminalRelations {
 
 impl TerminalRelations {
     /// Validates the actual parent/anchor/child edges and reserves those
-    /// relations, not any earlier pathname traversal or dentry ancestry.
+    /// relations and the cover slots of separately reserved dentry bindings.
     pub(super) fn acquire_locked(
         namespace: &MountNamespace,
         parent: &Location,
         name: &str,
         expected: Option<&Location>,
+        ancestors: &[TerminalAncestor<'_>],
         topology: &mut TopologyUpdate<'_>,
     ) -> Result<Self, TerminalSlotError> {
         let root = namespace.root_mount();
@@ -172,6 +173,20 @@ impl TerminalRelations {
             {
                 return Err(TerminalSlotError::Reobserve);
             }
+        }
+        for edge in ancestors {
+            let (parent, name, child) = edge.slot();
+            let key = child.mount_key();
+            let name: Arc<str> = name.as_str().into();
+            let legacy = ReferenceKey::LegacySlot(Some(parent.entry().id()), name.clone());
+            {
+                let children = mount.children.lock();
+                if children.contains_key(&key) || children.contains_key(&legacy) {
+                    return Err(TerminalSlotError::Reobserve);
+                }
+            }
+            covers.push((mount.clone(), CoverSlot::Entry(key)));
+            covers.push((mount.clone(), CoverSlot::Name(parent.entry().id(), name)));
         }
         covers.push((mount.clone(), CoverSlot::Entry(parent_key)));
         if let Some(key) = expected_key {

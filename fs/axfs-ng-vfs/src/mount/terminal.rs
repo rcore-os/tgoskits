@@ -1,6 +1,8 @@
 //! Single-parent name validation for an already resolved terminal component.
 
-use alloc::sync::Arc;
+use alloc::{sync::Arc, vec::Vec};
+
+use hashbrown::HashSet;
 
 use super::{
     Location, MountNamespace, PinnedLocation, TopologyUpdate, admission::TerminalRelations,
@@ -29,18 +31,60 @@ pub enum TerminalSlotError {
     Committed(VfsError),
 }
 
+/// One ordinary downward directory lookup, preserving the exact component
+/// and the object returned by that lookup. This is evidence, not a pin.
+pub struct TerminalAncestor<'a> {
+    parent: Location,
+    name: ValidatedName<'a>,
+    child: Location,
+}
+
+impl<'a> TerminalAncestor<'a> {
+    /// Looks up one component without following symlinks. Directory descent
+    /// onto a covering mount is not supported by this observation.
+    pub fn lookup(parent: &Location, name: &'a str) -> Result<Self, TerminalSlotError> {
+        let name = ValidatedName::parse(name).map_err(TerminalSlotError::Rejected)?;
+        let child = parent
+            .lookup_no_follow(name.as_str())
+            .map_err(TerminalSlotError::Rejected)?;
+        if !child.is_dir() || !Arc::ptr_eq(parent.mountpoint(), child.mountpoint()) {
+            return Err(TerminalSlotError::Unsupported);
+        }
+        Ok(Self {
+            parent: parent.clone(),
+            name,
+            child,
+        })
+    }
+
+    /// Returns the object selected by this particular lookup.
+    pub fn child(&self) -> &Location {
+        &self.child
+    }
+
+    pub(super) fn slot(&self) -> (&Location, ValidatedName<'a>, &Location) {
+        (&self.parent, self.name, &self.child)
+    }
+}
+
+struct AncestorChain<'a> {
+    start: &'a Location,
+    edges: &'a [TerminalAncestor<'a>],
+}
+
 /// A caller's terminal observation from a read-only walk, not permission to
 /// act. The namespace, parent, and expected object cannot be substituted
 /// when consuming it. Only an ordered, cacheable backing slot is supported.
 ///
-/// Admission protects the selected physical mount lineage, not a prior walk,
-/// dentry ancestors, or process paths. An existing observation on a different
-/// mount than its parent is not supported.
+/// Admission protects the selected physical mount lineage. Use
+/// [`Self::with_ancestors`] to also protect observed downward directory
+/// bindings from a mount root. This does not certify process paths.
 pub struct TerminalObservation<'a> {
     namespace: &'a MountNamespace,
     parent: &'a Location,
     name: ValidatedName<'a>,
     expected: Option<&'a Location>,
+    ancestors: Option<AncestorChain<'a>>,
 }
 
 impl MountNamespace {
@@ -57,11 +101,27 @@ impl MountNamespace {
             parent,
             name: ValidatedName::parse(name)?,
             expected,
+            ancestors: None,
         })
     }
 }
 
-impl TerminalObservation<'_> {
+impl<'a> TerminalObservation<'a> {
+    /// Requires the supplied lookup chain to run from `start` (the selected
+    /// mount's root) to this observation's exact parent. All bindings must
+    /// revalidate on one mount and ordered filesystem before acting.
+    ///
+    /// This certifies current bindings, not uninterrupted reachability since
+    /// lookup, ancestor search permission, or the caller's effective root.
+    pub fn with_ancestors(
+        mut self,
+        start: &'a Location,
+        edges: &'a [TerminalAncestor<'a>],
+    ) -> Self {
+        self.ancestors = Some(AncestorChain { start, edges });
+        self
+    }
+
     /// Revalidates and pins the exact observed object. Later unlink or rename
     /// does not select a different object for the pin.
     ///
@@ -74,6 +134,7 @@ impl TerminalObservation<'_> {
         let expected = self
             .expected
             .ok_or(TerminalSlotError::Rejected(VfsError::InvalidInput))?;
+        let _ancestors = self.reserve_ancestors()?;
         let _slot = self.reserve()?;
         let (pin, _relations) = self.pin_visible(expected)?;
         policy
@@ -98,6 +159,7 @@ impl TerminalObservation<'_> {
         if self.expected.is_some() {
             return Err(TerminalSlotError::Rejected(VfsError::InvalidInput));
         }
+        let _ancestors = self.reserve_ancestors()?;
         let slot = self.reserve()?;
         let (parent_pin, _relations) = self.pin_visible(self.parent)?;
         policy
@@ -113,6 +175,43 @@ impl TerminalObservation<'_> {
         })
     }
 
+    fn reserve_ancestors(&self) -> Result<Vec<SlotReservation<'_>>, TerminalSlotError> {
+        let Some(chain) = &self.ancestors else {
+            return Ok(Vec::new());
+        };
+        let mount = self.parent.mountpoint();
+        if !Arc::ptr_eq(mount, chain.start.mountpoint()) || !chain.start.is_root_of_mount() {
+            return Err(TerminalSlotError::Unsupported);
+        }
+        let filesystem = chain.start.entry().filesystem();
+        let mut previous = chain.start;
+        let mut seen = HashSet::new();
+        seen.insert(previous.entry().id());
+        for edge in chain.edges {
+            let (parent, _, child) = edge.slot();
+            if !Arc::ptr_eq(mount, child.mountpoint())
+                || !core::ptr::addr_eq(filesystem, child.entry().filesystem())
+            {
+                return Err(TerminalSlotError::Unsupported);
+            }
+            if !parent.ptr_eq(previous) || !seen.insert(child.entry().id()) {
+                return Err(TerminalSlotError::Reobserve);
+            }
+            previous = child;
+        }
+        if !previous.ptr_eq(self.parent) {
+            return Err(TerminalSlotError::Reobserve);
+        }
+        self.parent
+            .entry()
+            .as_dir()
+            .map_err(TerminalSlotError::Rejected)?
+            .reserve_ancestor_slots(chain.edges.iter().map(|edge| {
+                let (parent, name, child) = edge.slot();
+                (parent.entry(), name, child.entry())
+            }))
+    }
+
     fn reserve(&self) -> Result<SlotReservation<'_>, TerminalSlotError> {
         if !Arc::ptr_eq(
             self.parent.mountpoint().domain(),
@@ -126,7 +225,8 @@ impl TerminalObservation<'_> {
         {
             return Err(TerminalSlotError::Unsupported);
         }
-        self.parent
+        let slot = self
+            .parent
             .entry()
             .as_dir()
             .map_err(TerminalSlotError::Rejected)?
@@ -134,7 +234,17 @@ impl TerminalObservation<'_> {
                 self.parent.entry(),
                 self.name,
                 self.expected.map(Location::entry),
-            )
+            )?;
+        if self.ancestors.is_some()
+            && self.expected.is_some_and(|expected| {
+                !expected
+                    .entry()
+                    .is_linked_at(self.parent.entry(), self.name.as_str())
+            })
+        {
+            return Err(TerminalSlotError::Reobserve);
+        }
+        Ok(slot)
     }
 
     fn pin_visible(
@@ -150,6 +260,7 @@ impl TerminalObservation<'_> {
             self.parent,
             self.name.as_str(),
             self.expected,
+            self.ancestors.as_ref().map_or(&[], |chain| chain.edges),
             &mut topology,
         )?;
         pin = PinnedLocation::new_locked(location.clone()).map_err(TerminalSlotError::Rejected)?;

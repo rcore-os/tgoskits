@@ -585,6 +585,14 @@ impl DirEntry {
         )
     }
 
+    pub(crate) fn is_linked_at(&self, parent: &Self, name: &str) -> bool {
+        matches!(
+            &*self.0.position.lock(),
+            DentryPosition::Linked { parent: actual, name: component }
+                if actual.ptr_eq(parent) && component.as_ref() == name
+        )
+    }
+
     fn relocate(&self, parent: DirEntry, name: Arc<str>) -> DentryPosition {
         mem::replace(
             &mut *self.0.position.lock(),
