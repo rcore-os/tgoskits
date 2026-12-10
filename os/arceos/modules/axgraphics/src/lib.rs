@@ -244,13 +244,18 @@ pub fn init_gpu(devices: impl IntoIterator<Item = GpuRegistration>, boot_display
     let mut default_render = boot_can_render.then_some(boot);
     for mut registration in devices {
         let can_render = registration.device.gpu().is_some();
-        let id = register_gpu(
-            &mut registry,
-            registration,
-            None,
-            BootDma::Running,
-            BootPath::Compatibility,
-        );
+        let path = if matches!(boot_display, BootDisplay::Compatibility) {
+            BootPath::Compatibility
+        } else {
+            match registration.device.select_native_display() {
+                Ok(()) => BootPath::Native {
+                    boot: None,
+                    events: session::SessionEvents::default(),
+                },
+                Err(_) => BootPath::NoOutput,
+            }
+        };
+        let id = register_gpu(&mut registry, registration, None, BootDma::Running, path);
         if can_render && default_render.is_none() {
             default_render = Some(id);
         }
@@ -470,10 +475,23 @@ pub fn with_registered_gpu<R>(
     }
     let mut runtime = device.control.lock();
     runtime.ensure_running()?;
-    // Explicit accesses can drive a device that has no platform IRQ.
+    // Explicit legacy accesses can drive render completions for a device
+    // with no platform IRQ. The native worker owns display events.
+    let is_native = matches!(runtime.boot_path, BootPath::Native { .. });
+    if is_native {
+        service_pending(&device, &mut runtime)?;
+    }
     let gpu = runtime.device.gpu().ok_or(GpuError::NotAvailable)?;
-    gpu.service_pending()?;
-    Ok(access(gpu))
+    if !is_native {
+        gpu.service_pending()?;
+    }
+    let result = access(gpu);
+    let drive_display = runtime.device.native_display_work_pending();
+    drop(runtime);
+    if drive_display && GPU_WORK_NOTIFY.is_inited() {
+        session::kick_worker(&device);
+    }
+    Ok(result)
 }
 
 /// Allocates a CPU-mappable buffer in the active GPU's DMA domain.
@@ -925,6 +943,27 @@ fn update_native_boot_scanout(restore: bool) -> Option<Result<(), DisplayError>>
 /// Services native display completions. Pending operations and unconfirmed
 /// reset both need timer progress even when no device IRQ is delivered.
 pub fn service_native_display() -> bool {
+    let Some(graphics) = GRAPHICS.get() else {
+        return false;
+    };
+    let mut timer_needed = false;
+    let mut serviced = false;
+    for (_, owner) in graphics.devices.iter() {
+        if let Some(pending) = service_native_owner(&owner) {
+            serviced = true;
+            timer_needed |= pending;
+        }
+    }
+    if serviced {
+        notify_completions();
+    }
+    timer_needed
+}
+
+/// Returns `None` when no native owner work ran, or whether service needs a
+/// timer for accepted work or reset readback. Waiters are notified by the
+/// caller after the lock has been released.
+fn service_native_owner(owner: &RegisteredGpu) -> Option<bool> {
     use rdif_display::transaction::{DisplayEvent, DisplayEventSink};
 
     struct FailedBootstrap;
@@ -935,9 +974,6 @@ pub fn service_native_display() -> bool {
         }
     }
 
-    let Some(owner) = default_display() else {
-        return false;
-    };
     {
         let mut runtime = owner.control.lock();
         let GpuRuntime {
@@ -950,7 +986,7 @@ pub fn service_native_display() -> bool {
                     || device.native_display_work_pending()
                     || (events.lost && !device.native_display_stopped());
                 if !irq && !needs_service {
-                    return false;
+                    return None;
                 }
                 let was_lost = events.lost;
                 if let Some(display) = device.native_display()
@@ -961,12 +997,11 @@ pub fn service_native_display() -> bool {
                 if events.lost && !was_lost {
                     device.request_native_display_stop();
                 }
-                let pending = events.pending()
-                    || device.native_display_work_pending()
-                    || (events.lost && !device.native_display_stopped());
-                drop(runtime);
-                notify_completions();
-                pending
+                Some(
+                    events.pending()
+                        || device.native_display_work_pending()
+                        || (events.lost && !device.native_display_stopped()),
+                )
             }
             BootPath::Stopping => {
                 owner.work_pending.swap(false, Ordering::AcqRel);
@@ -976,9 +1011,9 @@ pub fn service_native_display() -> bool {
                 if device.native_display_stopped() {
                     *boot_path = BootPath::Stopped;
                 }
-                matches!(boot_path, BootPath::Stopping)
+                Some(matches!(boot_path, BootPath::Stopping))
             }
-            _ => false,
+            _ => None,
         }
     }
 }
