@@ -648,7 +648,16 @@ pub fn sys_kexec_file_load(
     if !cfg!(feature = "kexec") {
         return Err(StarryError::from(Errno::ENOSYS));
     }
-    if !current.as_thread().cred().has_cap_sys_boot() {
+    // Linux `capable(CAP_SYS_BOOT)` is `ns_capable(&init_user_ns, ...)`:
+    // effective capability bits are global here, so a capability acquired in a
+    // child user namespace must not authorize the machine-wide image slot.
+    if !current.as_thread().cred().has_cap_sys_boot()
+        || !current
+            .as_thread()
+            .proc_data
+            .namespace_snapshot()
+            .in_initial_user_ns()
+    {
         return Err(StarryError::OperationNotPermitted);
     }
     check_file_flags(flags)?;
