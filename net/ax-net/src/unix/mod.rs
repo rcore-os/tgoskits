@@ -170,7 +170,7 @@ pub(crate) fn with_slot<R>(
             if let Some(slot) = binds.get(name) {
                 f(slot)
             } else {
-                Err(NetError::NotFound)
+                Err(NetError::ConnectionRefused)
             }
         }
         UnixSocketAddr::Path(path) => namespace::with_namespace(|ns| {

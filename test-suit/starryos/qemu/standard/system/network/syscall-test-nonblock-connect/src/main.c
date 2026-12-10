@@ -30,6 +30,8 @@
 #include <stdint.h>
 #include <sys/socket.h>
 #include <sys/epoll.h>
+#include <sys/syscall.h>
+#include <sys/un.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -353,6 +355,36 @@ static int test_connect_errno_matrix(void)
     TEST_DONE();
 }
 
+static int test_unix_connect_missing_address(void)
+{
+    TEST_START("G. AF_UNIX connect distinguishes missing pathname and abstract peer");
+
+    char dir[] = "/tmp/starry-connect-XXXXXX";
+    char *created = mkdtemp(dir);
+    CHECK(created != NULL, "create a private directory for the missing pathname");
+    if (created == NULL) { TEST_DONE(); }
+
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(fd >= 0, "create AF_UNIX stream socket");
+    if (fd >= 0) {
+        struct sockaddr_un path = {.sun_family = AF_UNIX};
+        snprintf(path.sun_path, sizeof(path.sun_path), "%s/socket", dir);
+        socklen_t len = offsetof(struct sockaddr_un, sun_path) + strlen(path.sun_path) + 1;
+        CHECK_ERR(syscall(SYS_connect, fd, &path, len), ENOENT,
+                  "connect to a missing pathname returns ENOENT");
+
+        struct sockaddr_un abstract = {.sun_family = AF_UNIX};
+        /* The leading NUL replaces the pathname's terminating NUL in the length. */
+        memcpy(abstract.sun_path + 1, path.sun_path, strlen(path.sun_path));
+        CHECK_ERR(syscall(SYS_connect, fd, &abstract, len), ECONNREFUSED,
+                  "connect to an unbound abstract address returns ECONNREFUSED");
+        close(fd);
+    }
+
+    CHECK_RET(rmdir(dir), 0, "remove the private directory");
+    TEST_DONE();
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -366,6 +398,7 @@ int main(void)
     fail |= test_blocking_connect_and_eisconn();
     fail |= test_blocking_connect_refused();
     fail |= test_connect_errno_matrix();
+    fail |= test_unix_connect_missing_address();
     printf("\n==== test-nonblock-connect 汇总: %s ====\n", fail ? "FAIL" : "PASS");
     return fail;
 }
