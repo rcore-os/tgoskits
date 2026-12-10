@@ -14,7 +14,9 @@ use crate::{
 };
 
 mod path_steps;
-pub use path_steps::{TerminalComponent, TerminalPathScope, TerminalPathStep, TerminalSymlink};
+pub use path_steps::{
+    TerminalAscent, TerminalComponent, TerminalPathScope, TerminalPathStep, TerminalSymlink,
+};
 
 /// Result classes for an operation on an observed terminal slot.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -270,10 +272,10 @@ impl<'a> TerminalObservation<'a> {
     }
 
     /// Binds the terminal to one relative request that followed an ordinary
-    /// symlink. A walk without links can use the directory-only entry points.
-    /// The VFS matches the actual link expansions, original suffix and
-    /// terminal before policy or mutation. This does not replace search or
-    /// resolver policy checks in the walk.
+    /// symlink or reversed a recorded descent. A downward-only walk can use
+    /// the directory-only entry points. The VFS verifies the actual sequence,
+    /// including the terminal, before policy or mutation. This does not
+    /// replace boundary, search or resolver policy checks in the walk.
     pub fn with_path_steps(
         mut self,
         scope: &'a TerminalPathScope<'a>,

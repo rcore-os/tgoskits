@@ -32,8 +32,8 @@ mod anchor;
 mod namespace;
 mod terminal;
 pub use terminal::{
-    TerminalAncestor, TerminalComponent, TerminalObservation, TerminalPathScope, TerminalPathStep,
-    TerminalSlotError, TerminalStart, TerminalSymlink,
+    TerminalAncestor, TerminalAscent, TerminalComponent, TerminalObservation, TerminalPathScope,
+    TerminalPathStep, TerminalSlotError, TerminalStart, TerminalSymlink,
 };
 mod options;
 mod propagation;

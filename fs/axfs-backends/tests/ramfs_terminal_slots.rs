@@ -5,8 +5,8 @@ use axfs_backends::memory::tmpfs;
 use axfs_ng_vfs::{
     AccessPolicy, AllowAllPolicy, CreateAttr, CreateSpec, DentryPosition, DetachedMount, Location,
     MountNamespace, MountOptions, Mountpoint, NodePermission, ObservedUnlinkError, PinnedLocation,
-    TerminalAncestor, TerminalComponent, TerminalPathScope, TerminalPathStep, TerminalSlotError,
-    UnlinkOutcome, UnmountKind, VfsDomain, VfsError, VfsResult,
+    TerminalAncestor, TerminalAscent, TerminalComponent, TerminalPathScope, TerminalPathStep,
+    TerminalSlotError, UnlinkOutcome, UnmountKind, VfsDomain, VfsError, VfsResult,
 };
 use axfs_ramfs::{MemoryFs, MemoryKind};
 
@@ -192,6 +192,54 @@ fn relative_link_walk_reserves_its_bindings_through_terminal_creation() {
     ));
     root.unlink("stay", false).unwrap();
     root.unlink("link", false).unwrap();
+}
+
+#[test]
+fn terminal_parent_step_reverses_the_observed_descent_and_keeps_it_reserved() {
+    let root = Mountpoint::new_root(&tmpfs()).root_location();
+    let a = root.create("a", CreateSpec::Directory, ATTR).unwrap();
+    let b = a.create("b", CreateSpec::Directory, ATTR).unwrap();
+    let c = a.create("c", CreateSpec::Directory, ATTR).unwrap();
+    let namespace = MountNamespace::from_location(&root);
+    let scope = TerminalPathScope::namespace_root(&namespace, &root, "a/b/../c/new").unwrap();
+    let down_a = TerminalAncestor::lookup(&root, "a").unwrap();
+    let down_b = TerminalAncestor::lookup(down_a.child(), "b").unwrap();
+
+    // The ordinary parent is still a, but the old b edge is not what this
+    // parent operation consumed after the name changed.
+    a.rename("b", &a, "renamed").unwrap();
+    let (parent, ascent) = TerminalAscent::lookup(down_b.child(), Some(&down_b));
+    assert!(parent.unwrap().ptr_eq(&a));
+    assert!(ascent.is_none());
+    a.rename("renamed", &a, "b").unwrap();
+
+    assert!(down_b.child().ptr_eq(&b));
+    let (parent, ascent) = TerminalAscent::lookup(down_b.child(), Some(&down_b));
+    let down_c = TerminalAncestor::lookup(&parent.unwrap(), "c").unwrap();
+    assert!(down_c.child().ptr_eq(&c));
+    let trace = [
+        TerminalPathStep::Descend(down_a),
+        TerminalPathStep::Descend(down_b),
+        TerminalPathStep::Ascend(ascent.unwrap()),
+        TerminalPathStep::Descend(down_c),
+    ];
+    let during_create = ParentPolicy(|parent: &Location, _: NodePermission| {
+        assert!(parent.ptr_eq(&c));
+        assert_eq!(a.rename("b", &a, "renamed"), Err(VfsError::ResourceBusy));
+        Ok(())
+    });
+    let installed = namespace
+        .terminal_observation(&c, "new", None)
+        .unwrap()
+        .with_path_steps(&scope, &trace)
+        .create_missing(ATTR, &during_create)
+        .unwrap();
+    assert!(
+        installed
+            .location()
+            .ptr_eq(&c.lookup_no_follow("new").unwrap())
+    );
+    a.rename("b", &a, "renamed").unwrap();
 }
 
 #[test]

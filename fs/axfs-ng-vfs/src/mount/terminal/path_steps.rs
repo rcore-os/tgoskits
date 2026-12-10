@@ -9,7 +9,7 @@ use alloc::{
 use core::str::Split;
 
 use super::{AncestorStart, TerminalAncestor, TerminalBinding, TerminalSlotError, TerminalStart};
-use crate::{Location, MountNamespace, VfsResult, path::ValidatedName};
+use crate::{DentryPosition, Location, MountNamespace, VfsResult, path::ValidatedName};
 
 /// The visible result of one component lookup, with optional backing evidence.
 pub struct TerminalComponent {
@@ -116,11 +116,65 @@ impl TerminalSymlink<'_> {
     }
 }
 
+/// An ordinary parent operation that observed the reverse of a descent.
+/// Admission must still match it against the current top of the descent stack.
+pub struct TerminalAscent {
+    child: Location,
+    parent: Location,
+    name: Arc<str>,
+}
+
+impl TerminalAscent {
+    /// Performs the parent operation once, returning the same object as
+    /// [`Location::parent`]. For a matching ordered descent, the selected
+    /// parent and evidence come from the same position snapshot. Other
+    /// results, including mount crossings, carry no evidence.
+    ///
+    /// Call only when the walker would actually take a parent step. Its
+    /// root-clamp, escape, mount and search checks still apply.
+    pub fn lookup(
+        current: &Location,
+        descent: Option<&TerminalAncestor<'_>>,
+    ) -> (Option<Location>, Option<Self>) {
+        let Some(edge) = descent.filter(|edge| {
+            current.ptr_eq(edge.child())
+                && !current.is_root_of_mount()
+                && current.entry().has_ordered_backing_binding()
+        }) else {
+            return (current.parent(), None);
+        };
+
+        let position = current.entry().position();
+        let visible = position.parent().map(|parent| current.wrap(parent.clone()));
+        let evidence = match (&position, &visible) {
+            (DentryPosition::Linked { name, .. }, Some(parent))
+                if parent.ptr_eq(&edge.parent) && name.as_ref() == edge.name.as_ref() =>
+            {
+                Some(Self {
+                    child: current.clone(),
+                    parent: parent.clone(),
+                    name: name.clone(),
+                })
+            }
+            _ => None,
+        };
+        (visible, evidence)
+    }
+
+    fn reverses(&self, (parent, name, child): TerminalBinding<'_>) -> bool {
+        self.child.ptr_eq(child)
+            && self.parent.ptr_eq(parent)
+            && self.name.as_ref() == name.as_str()
+    }
+}
+
 /// The order in which a walk consumed existing bindings. A symlink inserts
-/// components ahead of the unconsumed suffix; it never advances the directory.
+/// components ahead of the unconsumed suffix. An ascent reverses the most
+/// recent unpaired descent without discarding its binding from admission.
 pub enum TerminalPathStep<'a> {
     Descend(TerminalAncestor<'a>),
     Follow(TerminalSymlink<'a>),
+    Ascend(TerminalAscent),
 }
 
 /// One relative request from a namespace root or an observed selected start.
@@ -154,7 +208,7 @@ impl<'a> TerminalPathScope<'a> {
         start: AncestorStart<'a>,
         request: &'a str,
     ) -> Result<Self, TerminalSlotError> {
-        if !supports_relative_path(request) {
+        if !supports_relative_path(request) || request.rsplit('/').next() == Some("..") {
             return Err(TerminalSlotError::Unsupported);
         }
         Ok(Self {
@@ -173,40 +227,61 @@ impl<'a> TerminalPathScope<'a> {
         let mut inputs = Vec::new();
         inputs.push(self.request.split('/'));
         let mut bindings = Vec::with_capacity(steps.len());
+        let mut descents = Vec::new();
         let mut directory = self.start.location();
-        let mut followed = false;
+        let mut used_relative_step = false;
         let mount = directory.mountpoint();
         let filesystem = directory.entry().filesystem();
-        for step in steps {
-            let (parent, name, selected) = match step {
-                TerminalPathStep::Descend(edge) => edge.slot(),
-                TerminalPathStep::Follow(link) => link.slot(),
+        let check_binding =
+            |(parent, name, selected): TerminalBinding<'b>, directory: &Location, input| {
+                if !Arc::ptr_eq(mount, selected.mountpoint())
+                    || !core::ptr::addr_eq(filesystem, selected.entry().filesystem())
+                    || !selected.entry().has_ordered_backing_binding()
+                {
+                    return Err(TerminalSlotError::Unsupported);
+                }
+                if !parent.ptr_eq(directory) || input != Some(name.as_str()) {
+                    return Err(TerminalSlotError::Reobserve);
+                }
+                Ok(())
             };
-            if !Arc::ptr_eq(mount, selected.mountpoint())
-                || !core::ptr::addr_eq(filesystem, selected.entry().filesystem())
-                || !selected.entry().has_ordered_backing_binding()
-            {
-                return Err(TerminalSlotError::Unsupported);
-            }
-            if !parent.ptr_eq(directory) || next_name(&mut inputs) != Some(name.as_str()) {
-                return Err(TerminalSlotError::Reobserve);
-            }
+        for step in steps {
+            let input = next_name(&mut inputs);
             match step {
-                TerminalPathStep::Descend(_) => directory = selected,
+                TerminalPathStep::Descend(edge) => {
+                    let binding = edge.slot();
+                    check_binding(binding, directory, input)?;
+                    descents.push(binding);
+                    bindings.push(binding);
+                    directory = binding.2;
+                }
                 TerminalPathStep::Follow(link) => {
+                    let binding = link.slot();
+                    check_binding(binding, directory, input)?;
                     if !core::ptr::addr_eq(self, link.scope) {
                         return Err(TerminalSlotError::Reobserve);
                     }
                     if !link.supports_relative_target() {
                         return Err(TerminalSlotError::Unsupported);
                     }
-                    followed = true;
+                    used_relative_step = true;
                     inputs.push(link.target().split('/'));
+                    bindings.push(binding);
+                }
+                TerminalPathStep::Ascend(ascent) => {
+                    if input != Some("..") {
+                        return Err(TerminalSlotError::Reobserve);
+                    }
+                    let binding = descents.pop().ok_or(TerminalSlotError::Unsupported)?;
+                    if !ascent.reverses(binding) || !directory.ptr_eq(binding.2) {
+                        return Err(TerminalSlotError::Reobserve);
+                    }
+                    used_relative_step = true;
+                    directory = binding.0;
                 }
             }
-            bindings.push((parent, name, selected));
         }
-        if !followed {
+        if !used_relative_step {
             return Err(TerminalSlotError::Unsupported);
         }
         if !directory.ptr_eq(terminal_parent)
@@ -219,18 +294,17 @@ impl<'a> TerminalPathScope<'a> {
     }
 }
 
-// No upward steps, root resets, or trailing directory requirements. Interior
-// separators and dots are ignored by the walk. A bare "." link is handled
-// separately: it consumes only the link and then resumes the original suffix.
+// No root resets or trailing separators/dots. A ".." is only interpreted
+// during replay, where it must reverse an actual, still-unpaired descent.
 fn supports_relative_path(path: &str) -> bool {
     !path.is_empty()
         && path != "."
         && !path.starts_with('/')
         && !path.ends_with('/')
         && !path.ends_with("/.")
-        && path
-            .split('/')
-            .all(|name| name.is_empty() || name == "." || ValidatedName::parse(name).is_ok())
+        && path.split('/').all(|name| {
+            name.is_empty() || matches!(name, "." | "..") || ValidatedName::parse(name).is_ok()
+        })
 }
 
 fn next_name<'a>(inputs: &mut Vec<Split<'a, char>>) -> Option<&'a str> {
