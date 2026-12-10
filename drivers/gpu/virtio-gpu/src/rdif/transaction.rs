@@ -16,8 +16,7 @@ use rdif_display::transaction::{
     PipelineConfig, PipelineId, PipelineInfo, PipelineState, PresentationCapability, Size,
     Submission, SubmitError, SurfaceCapabilities, VirtualMode,
 };
-use rdif_gpu::{BufferDescriptor, BufferHandle, PixelFormat};
-use rdif_image::{FourCc, ImageLayout};
+use rdif_image::FourCc;
 use virtio_drivers::{Hal, transport::Transport};
 
 use super::{Resource, ResourceKind, VirtIoGpuDevice, new_token};
@@ -46,7 +45,23 @@ struct Image {
     resource: u64,
     size: Size,
     format: ImageFormat,
-    byte_len: usize,
+    source: ImageSource,
+}
+
+#[derive(Clone, Copy)]
+enum ImageSource {
+    Legacy2d {
+        byte_len: usize,
+    },
+    Imported2d {
+        byte_len: usize,
+    },
+    Texture,
+    Blob {
+        format: u32,
+        stride: u32,
+        offset: u32,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -85,8 +100,15 @@ impl Scanout {
 #[derive(Clone, Copy)]
 enum Step {
     Control(DisplayControl),
-    Upload(Image, DisplayControl),
-    AttachImport { image: Image, resource_id: u32 },
+    Upload {
+        resource: u64,
+        byte_len: usize,
+        control: DisplayControl,
+    },
+    AttachImport {
+        image: Image,
+        resource_id: u32,
+    },
     DetachImport(u32),
     Cursor(CursorCommand),
 }
@@ -313,65 +335,6 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> VirtIoGpuDevice<H, T> {
         Ok(())
     }
 
-    /// Makes an image view of an exact packed 2D resource from this owner.
-    /// Release the view before releasing the resource itself.
-    pub fn display_image_from_resource(
-        &mut self,
-        buffer: BufferHandle,
-        layout: &ImageLayout,
-    ) -> Result<DisplayImageId, DisplayError> {
-        self.display_ready()?;
-        let key = buffer.id().get();
-        let resource = self.resources.get(&key).ok_or(DisplayError::InvalidImage)?;
-        let ResourceKind::TwoD(BufferDescriptor::Image2d {
-            width,
-            height,
-            stride,
-            format,
-        }) = resource.kind
-        else {
-            return Err(DisplayError::Unsupported);
-        };
-        let format = ImageFormat::linear(match format {
-            PixelFormat::Xrgb8888 => FourCc::XRGB8888,
-            PixelFormat::Argb8888 => FourCc::ARGB8888,
-            _ => return Err(DisplayError::Unsupported),
-        });
-        let size = Size { width, height };
-        let [plane] = layout.planes.as_slice() else {
-            return Err(DisplayError::InvalidImage);
-        };
-        if !resource.attached
-            || layout.size != size
-            || layout.format != format
-            || plane.offset != 0
-            || plane.stride != stride
-            || plane.memory_index != 0
-        {
-            return Err(DisplayError::InvalidImage);
-        }
-        let byte_len = usize::try_from(u64::from(stride) * u64::from(height))
-            .map_err(|_| DisplayError::InvalidImage)?;
-        let engine = self
-            .transactions
-            .as_mut()
-            .ok_or(DisplayError::Unsupported)?;
-        if engine.holds_resource(key) {
-            return Err(DisplayError::Busy);
-        }
-        let id = DisplayImageId::new(new_token().map_err(|_| DisplayError::OutOfMemory)?.get());
-        engine.images.insert(
-            id,
-            Image {
-                resource: key,
-                size,
-                format,
-                byte_len,
-            },
-        );
-        Ok(id)
-    }
-
     /// Earliest pending display deadline on the device's monotonic clock.
     /// The runtime should schedule service at this deadline even without IRQs.
     pub fn display_work_deadline_ns(&self) -> Option<u64> {
@@ -582,6 +545,9 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> DisplayController for Virt
                             operation: job.operation,
                             result: Ok(CommitId::new(job.operation.sequence.get())),
                         }));
+                        // The old primary is no longer bound: changing it
+                        // required a successful fenced SET_SCANOUT(_BLOB).
+                        // Any transient guest upload was detached separately.
                         if let Some(old) = old
                             && job.plan.lanes & PRIMARY != 0
                             && Some(old) != job.plan.target.usage()
@@ -730,12 +696,16 @@ fn advance<H: Hal, T: Transport>(
             }
             return Ok(false);
         }
-        Step::Upload(image, control) => {
+        Step::Upload {
+            resource,
+            byte_len,
+            control,
+        } => {
             resources
-                .get(&image.resource)
+                .get(&resource)
                 .and_then(|r| r.backing.as_ref())
                 .ok_or(Error::InvalidParam)?
-                .sync_for_device(0..image.byte_len)
+                .sync_for_device(0..byte_len)
                 .map_err(|_| Error::NotReady)?;
             raw.submit_display_control(control)
         }

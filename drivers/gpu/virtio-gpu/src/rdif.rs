@@ -45,14 +45,8 @@ struct Resource {
 enum ResourceKind {
     TwoD(BufferDescriptor),
     Display2d(DmaMapping),
-    ThreeD {
-        width: u32,
-        height: u32,
-        format: u32,
-    },
-    Blob {
-        size: u64,
-    },
+    ThreeD(Resource3d),
+    Blob(BlobDescriptor),
 }
 
 fn scanout_format(format: PixelFormat) -> Option<Resource2dFormat> {
@@ -389,21 +383,18 @@ impl<H: Hal, T: Transport> VirtIoGpuDevice<H, T> {
         };
         match resource.kind {
             ResourceKind::TwoD(descriptor) if descriptor == expected => {}
-            ResourceKind::ThreeD {
-                width,
-                height,
-                format,
-            } if width == framebuffer.width
-                && height == framebuffer.height
-                && scanout_format(framebuffer.format)
-                    .is_some_and(|expected| format == expected as u32) => {}
-            ResourceKind::Blob { size }
+            ResourceKind::ThreeD(desc)
+                if desc.width == framebuffer.width
+                    && desc.height == framebuffer.height
+                    && scanout_format(framebuffer.format)
+                        .is_some_and(|expected| desc.format == expected as u32) => {}
+            ResourceKind::Blob(desc)
                 if u64::try_from(
                     framebuffer
                         .required_len()
                         .ok_or(DisplayError::InvalidState)?,
                 )
-                .is_ok_and(|needed| needed <= size) => {}
+                .is_ok_and(|needed| needed <= desc.size) => {}
             _ => return Err(DisplayError::InvalidState),
         }
         Ok(Some(resource.id))
@@ -463,7 +454,7 @@ impl<H: Hal, T: Transport> VirtIoGpuDevice<H, T> {
             .ok_or(DisplayError::Gpu(GpuError::InvalidHandle))?
             .kind;
         match kind {
-            ResourceKind::Blob { .. } => self
+            ResourceKind::Blob(_) => self
                 .raw
                 .set_scanout_blob(
                     rect,
@@ -478,7 +469,7 @@ impl<H: Hal, T: Transport> VirtIoGpuDevice<H, T> {
                     u32::try_from(framebuffer.offset).map_err(|_| DisplayError::InvalidState)?,
                 )
                 .map_err(map_display_error),
-            ResourceKind::TwoD(_) | ResourceKind::ThreeD { .. } => self
+            ResourceKind::TwoD(_) | ResourceKind::ThreeD(_) => self
                 .raw
                 .set_scanout(rect, output, resource_id)
                 .map_err(map_display_error),
@@ -535,7 +526,7 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> DisplayController for Virt
         };
         if matches!(
             self.resources[&handle.id().get()].kind,
-            ResourceKind::TwoD(_) | ResourceKind::ThreeD { .. }
+            ResourceKind::TwoD(_) | ResourceKind::ThreeD(_)
         ) && (framebuffer.offset != 0
             || framebuffer.stride
                 != framebuffer
@@ -1040,11 +1031,7 @@ impl<H: Hal, T: Transport> VirglOps for VirtIoGpuDevice<H, T> {
             Resource {
                 id,
                 backing: backing.clone(),
-                kind: ResourceKind::ThreeD {
-                    width: desc.width,
-                    height: desc.height,
-                    format: desc.format,
-                },
+                kind: ResourceKind::ThreeD(desc),
                 attached: backing.is_some(),
             },
         );
@@ -1135,7 +1122,7 @@ impl<H: Hal, T: Transport> VirglOps for VirtIoGpuDevice<H, T> {
             Resource {
                 id,
                 backing,
-                kind: ResourceKind::Blob { size: desc.size },
+                kind: ResourceKind::Blob(desc),
                 attached: false,
             },
         );
