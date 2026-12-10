@@ -1139,7 +1139,8 @@ impl Location {
             .status
     }
 
-    /// Renames an entry and returns any verified mount-local dentry moves.
+    /// Renames an entry and returns any certified backing-slot transitions.
+    /// The returned objects do not follow covering mounts.
     /// Validation errors cannot have committed. For a backend operation,
     /// inspect the report even when its completion status is an error.
     pub fn rename_with_report(

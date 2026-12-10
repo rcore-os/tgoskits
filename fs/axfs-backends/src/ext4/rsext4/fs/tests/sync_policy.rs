@@ -300,8 +300,9 @@ fn copy_up_leaves_the_published_upper_when_directory_sync_fails() {
 
 #[test]
 fn rename_publishes_committed_regular_file_names_even_when_directory_sync_fails() {
+    use RenameSlotEffect::{Rebound, Unchanged, Vacated};
     use ax_fs_ng::file::CachedFile;
-    use axfs_ng_vfs::{RenameCommit, RenameOptions};
+    use axfs_ng_vfs::{RenameCommit, RenameOptions, RenameSlotEffect};
 
     ax_fs_ng::os::memory::test_support::with_test_page_provider(true, |_| {
         for (options, existing_target) in [
@@ -319,6 +320,7 @@ fn rename_publishes_committed_regular_file_names_even_when_directory_sync_fails(
                 .unwrap();
             assert_eq!(unchanged.status, Ok(()));
             assert_eq!(unchanged.commit, Some(RenameCommit::Unchanged));
+            assert!(matches!(unchanged.slots, [Unchanged, Unchanged]));
             assert!(unchanged.moves.iter().all(Option::is_none));
             assert!(root.lookup_no_follow("source").unwrap().ptr_eq(&source));
             assert!(root.lookup_no_follow("alias").unwrap().ptr_eq(&alias));
@@ -327,6 +329,12 @@ fn rename_publishes_committed_regular_file_names_even_when_directory_sync_fails(
                 .unwrap();
             assert_eq!(refused.status, Err(VfsError::OperationNotSupported));
             assert_eq!(refused.commit, None);
+            assert!(
+                refused
+                    .slots
+                    .iter()
+                    .all(|slot| matches!(slot, RenameSlotEffect::Unknown))
+            );
             assert!(refused.moves.iter().all(Option::is_none));
             assert!(matches!(
                 root.rename_with_report("missing", &root, "target", RenameOptions::REPLACE),
@@ -383,6 +391,26 @@ fn rename_publishes_committed_regular_file_names_even_when_directory_sync_fails(
             );
             assert_eq!(source.entry().name().as_ref(), "target");
             assert!(report.moves.iter().all(Option::is_none));
+            let [source_effect, target_effect] = &report.slots;
+            assert!(matches!(
+                target_effect,
+                Rebound { previous, current }
+                    if current.ptr_eq(&source)
+                        && match (previous, &target) {
+                            (Some(previous), Some(target)) => previous.ptr_eq(target),
+                            (None, None) => true,
+                            _ => false,
+                        }
+            ));
+            if options.exchange() {
+                assert!(matches!(
+                    source_effect,
+                    Rebound { previous: Some(previous), current }
+                        if previous.ptr_eq(&source) && current.ptr_eq(target.as_ref().unwrap())
+                ));
+            } else {
+                assert!(matches!(source_effect, Vacated { previous } if previous.ptr_eq(&source)));
+            }
             let reopened = CachedFile::get_or_create(moved).unwrap();
             assert_eq!(reopened.dirty_pages_in_range(0, 1).unwrap(), [0]);
             let mut bytes = [0; 6];

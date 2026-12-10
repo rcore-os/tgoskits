@@ -121,7 +121,7 @@ mod tests {
 
     #[test]
     fn rename_rejects_a_removed_destination_without_moving_the_source() {
-        use axfs_ng_vfs::Mountpoint;
+        use axfs_ng_vfs::{Mountpoint, RenameOptions, RenameSlotEffect};
 
         let root = Mountpoint::new_root(&tmpfs()).root_location();
         let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0);
@@ -141,6 +141,19 @@ mod tests {
         assert!(root.lookup_no_follow("source").unwrap().ptr_eq(&source));
         assert!(matches!(
             removed.lookup_no_follow("target"),
+            Err(VfsError::NotFound)
+        ));
+        let rejected = root
+            .rename_with_report("source", &live, "target", RenameOptions::WHITEOUT)
+            .unwrap();
+        assert_eq!(rejected.status, Err(VfsError::OperationNotSupported));
+        assert!(matches!(
+            rejected.slots,
+            [RenameSlotEffect::Unchanged, RenameSlotEffect::Unchanged]
+        ));
+        assert!(root.lookup_no_follow("source").unwrap().ptr_eq(&source));
+        assert!(matches!(
+            live.lookup_no_follow("target"),
             Err(VfsError::NotFound)
         ));
         root.rename("source", &live, "target").unwrap();

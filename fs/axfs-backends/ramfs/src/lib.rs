@@ -996,9 +996,12 @@ impl DirMutOps for MemoryNode {
         dst_dir: &DirNode,
         dst_name: &str,
         options: RenameOptions,
-        _publish: &mut dyn FnMut(RenameCommit),
+        publish: &mut dyn FnMut(RenameCommit),
     ) -> VfsResult<Option<RenameCommit>> {
         if options.exchange() || options.whiteout() {
+            if self.fs.ordered_names.is_some() {
+                publish(RenameCommit::Unchanged);
+            }
             return Err(VfsError::OperationNotSupported);
         }
         let dst_node = dst_dir.downcast::<Self>()?;

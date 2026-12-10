@@ -291,7 +291,8 @@ pub trait DirNodeOps: NodeOps {
     /// effects, including on completion errors. In particular, ordered
     /// unlink must report [`UnlinkOutcome::Removed`] or
     /// [`UnlinkOutcome::Unchanged`], and rename must report its transition
-    /// using [`RenameCommit`].
+    /// using [`RenameCommit`]. Backing name changes must participate in this
+    /// gate so a rename acts on the bindings selected under it.
     fn ordered_namespace(&self) -> Option<&Arc<Mutex<()>>> {
         None
     }
@@ -386,12 +387,53 @@ impl ObservedUnlinkError {
 /// the filesystem performing the operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenameCommit {
+    /// A known no-op or rejection before changing the backing names.
     Unchanged,
-    Moved { source: u64, replaced: Option<u64> },
-    Exchanged { source: u64, target: u64 },
+    Moved {
+        source: u64,
+        replaced: Option<u64>,
+    },
+    Exchanged {
+        source: u64,
+        target: u64,
+    },
 }
 
 type RenameMoves<T> = [Option<(T, T)>; 2];
+
+/// Effect on a backing name at the rename publication point.
+///
+/// Compare object identities across the two slots to distinguish a moved
+/// object from a displaced or newly exposed object. These are not lookups of
+/// the current names: subsequent mutations can change either binding.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum RenameSlotEffect<T> {
+    /// The operation did not establish an authoritative binding transition.
+    Unknown,
+    /// This operation did not change the slot.
+    Unchanged,
+    /// The old binding was taken out of this slot, which is now empty.
+    Vacated { previous: T },
+    /// A different binding was published at this slot.
+    Rebound { previous: Option<T>, current: T },
+}
+
+impl<T> RenameSlotEffect<T> {
+    fn map<U>(self, f: &mut impl FnMut(T) -> U) -> RenameSlotEffect<U> {
+        match self {
+            Self::Unknown => RenameSlotEffect::Unknown,
+            Self::Unchanged => RenameSlotEffect::Unchanged,
+            Self::Vacated { previous } => RenameSlotEffect::Vacated {
+                previous: f(previous),
+            },
+            Self::Rebound { previous, current } => RenameSlotEffect::Rebound {
+                previous: previous.map(&mut *f),
+                current: f(current),
+            },
+        }
+    }
+}
 
 /// Namespace information and completion status from a single rename.
 /// Missing commit information does not imply the namespace was unchanged.
@@ -399,8 +441,11 @@ type RenameMoves<T> = [Option<(T, T)>; 2];
 pub struct RenameReport<T> {
     /// The original operation status, including errors after commit.
     pub status: VfsResult<()>,
-    /// The authoritative effect, if the backend or an early no-op knows it.
+    /// The backend transition summary, not evidence of exact VFS bindings.
     pub commit: Option<RenameCommit>,
+    /// Authoritative backing-slot effects, source first and target second.
+    /// In particular, an unreported or legacy success can leave both unknown.
+    pub slots: [RenameSlotEffect<T>; 2],
     /// Verified dentry replacements (source first, then exchange target).
     /// A known commit may have no pair if the objects could not be matched.
     pub moves: RenameMoves<T>,
@@ -412,6 +457,7 @@ impl<T> RenameReport<T> {
         Self {
             status: Ok(()),
             commit: Some(RenameCommit::Unchanged),
+            slots: [RenameSlotEffect::Unchanged, RenameSlotEffect::Unchanged],
             moves: [None, None],
         }
     }
@@ -420,6 +466,7 @@ impl<T> RenameReport<T> {
         RenameReport {
             status: self.status,
             commit: self.commit,
+            slots: self.slots.map(|slot| slot.map(&mut f)),
             moves: self
                 .moves
                 .map(|pair| pair.map(|(from, to)| (f(from), f(to)))),
@@ -533,8 +580,10 @@ pub trait DirMutOps: Send + Sync {
     /// The VFS callback only updates in-memory name slots; it does not call
     /// back into the filesystem, drop the final inode owner, or perform I/O.
     /// Backends which know the commit only on successful return may return it
-    /// instead of calling `publish`; the VFS must not treat that as ordered
-    /// publication. Legacy backends return no commit information.
+    /// instead of calling `publish`. This orders VFS publication only for
+    /// directories sharing the outer [`DirNodeOps::ordered_namespace`] gate.
+    /// `publish(Unchanged)` can also report a known rejection before mutation.
+    /// An absent report does not establish that nothing changed.
     fn rename_with_publication(
         &self,
         src_name: &str,
@@ -1050,6 +1099,8 @@ impl DirNode {
                 .as_ref()
                 .is_some_and(|target| target.inode() == src.inode())
         {
+            // A same-inode rename is a no-op even for distinct hard links.
+            // Neither binding has moved: the VFS has not invoked the backend.
             return Ok(RenameReport::unchanged());
         }
 
@@ -1071,7 +1122,18 @@ impl DirNode {
             }
         }
 
-        let observed = (src.inode(), destination.as_ref().map(DirEntry::inode));
+        // A backend which opted into the ordered gate observes these exact
+        // names. Certify the actual bindings before calling it; its inode
+        // numbers are not object identity evidence.
+        let exact_slots = parents.is_some_and(|(from, to)| {
+            src.is_ordered_backing_at(from, src_name)
+                && self.is_backing_entry(src_name, &src)
+                && dst_dir.ops.is_cacheable_child(dst_name)
+                && destination.as_ref().is_none_or(|dest| {
+                    dest.is_ordered_backing_at(to, dst_name)
+                        && dst_dir.is_backing_entry(dst_name, dest)
+                })
+        });
         let mut reported = None;
         let mut retired = (None, None);
         let mut retire_committed = |commit: RenameCommit| {
@@ -1096,37 +1158,74 @@ impl DirNode {
         });
 
         let mut moves = [None, None];
-        let matched = reported.filter(|effect| effect.matches_entries(observed));
-        if let Some(effect) = matched {
-            let exchange = matches!(effect, RenameCommit::Exchanged { .. });
-            if let Some((from, to)) = parents {
-                self.publish_ordered_rename(OrderedRename {
-                    source: RenameSlot {
-                        directory: self,
-                        parent: from,
-                        name: source,
-                        entry: &src,
-                    },
-                    target: RenameSlot {
-                        directory: dst_dir,
-                        parent: to,
-                        name: target,
-                        entry: destination.as_ref(),
-                    },
-                    exchange,
-                    retired_positions: &mut retired_positions,
-                });
-            } else {
-                // This backend can report the changed slots, but selection
-                // and publication do not share the ordered identity protocol.
-                // Keep the historical relations of its replacement wrappers.
-                moves = self.materialize_legacy_moves(
-                    (&src, source),
-                    dst_dir,
-                    (destination.as_ref(), target),
-                    exchange,
-                );
+        use RenameSlotEffect::{Rebound, Unchanged, Unknown, Vacated};
+        let mut slots = [Unknown, Unknown];
+        // The gate ties the backend's transition to the preselected slot
+        // objects. The legacy summary cannot describe an installed whiteout.
+        let ordered_exchange = match (exact_slots, reported) {
+            (true, Some(RenameCommit::Moved { replaced, .. }))
+                if !options.exchange()
+                    && !options.whiteout()
+                    && replaced.is_some() == destination.is_some() =>
+            {
+                Some(false)
             }
+            (true, Some(RenameCommit::Exchanged { .. }))
+                if options.exchange() && destination.is_some() =>
+            {
+                Some(true)
+            }
+            _ => None,
+        };
+        if let (Some((from, to)), Some(exchange)) = (parents, ordered_exchange) {
+            self.publish_ordered_rename(OrderedRename {
+                source: RenameSlot {
+                    directory: self,
+                    parent: from,
+                    name: source,
+                    entry: &src,
+                },
+                target: RenameSlot {
+                    directory: dst_dir,
+                    parent: to,
+                    name: target,
+                    entry: destination.as_ref(),
+                },
+                exchange,
+                retired_positions: &mut retired_positions,
+            });
+            let source_effect = if let (true, Some(other)) = (exchange, &destination) {
+                Rebound {
+                    previous: Some(src.clone()),
+                    current: other.clone(),
+                }
+            } else {
+                Vacated {
+                    previous: src.clone(),
+                }
+            };
+            slots = [
+                source_effect,
+                Rebound {
+                    previous: destination.clone(),
+                    current: src.clone(),
+                },
+            ];
+        } else if exact_slots && reported == Some(RenameCommit::Unchanged) {
+            slots = [Unchanged, Unchanged];
+        } else if parents.is_none()
+            && let Some(effect) = reported.filter(|effect| {
+                effect.matches_entries((src.inode(), destination.as_ref().map(DirEntry::inode)))
+            })
+        {
+            // Only unordered callers retain the historical replacement
+            // wrappers. They are not backing-slot identity evidence.
+            moves = self.materialize_legacy_moves(
+                (&src, source),
+                dst_dir,
+                (destination.as_ref(), target),
+                matches!(effect, RenameCommit::Exchanged { .. }),
+            );
         } else if reported.is_none() {
             if status.is_ok() {
                 // Refresh affected slots, but only legacy directories may
@@ -1162,6 +1261,7 @@ impl DirNode {
         Ok(RenameReport {
             status,
             commit: reported,
+            slots,
             moves,
         })
     }

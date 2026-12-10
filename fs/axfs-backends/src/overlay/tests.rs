@@ -34,6 +34,57 @@ fn copy_up_cleanup_only_unlinks_its_ordered_work_entry() {
 }
 
 #[test]
+fn copy_up_returns_the_published_upper_object_without_reopening_the_name() {
+    let root = Mountpoint::new_root(&crate::memory::tmpfs()).root_location();
+    let lower = root.create("lower", CreateSpec::Directory, ATTR).unwrap();
+    let source = lower.create("payload", CreateSpec::Regular, ATTR).unwrap();
+    let upper = root.create("upper", CreateSpec::Directory, ATTR).unwrap();
+    let work = root.create("work", CreateSpec::Directory, ATTR).unwrap();
+    let filesystem = new_overlayfs(
+        root.mountpoint().domain(),
+        OverlayOptions {
+            lower_dirs: alloc::vec![lower],
+            upper_dir: Some(upper.clone()),
+            work_dir: Some(work.clone()),
+        },
+    )
+    .unwrap();
+    let merged = Mountpoint::new_root(&filesystem).root_location();
+    let directory = merged.entry().downcast::<OverlayDir>().unwrap();
+    let installed = copy_entry_with_publish(
+        &directory.fs,
+        &source,
+        &upper,
+        "payload",
+        |work, from, upper, to, options| {
+            let report = work.rename_with_report(from, upper, to, options)?;
+            assert_eq!(report.status, Ok(()));
+            upper.rename(to, upper, "renamed")?;
+            Ok(report)
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        upper.lookup_no_follow("payload"),
+        Err(VfsError::NotFound)
+    ));
+    assert!(
+        upper
+            .lookup_no_follow("renamed")
+            .unwrap()
+            .ptr_eq(&installed)
+    );
+    assert!(!work.entry().as_dir().unwrap().has_children().unwrap());
+    // This is a published upper object, not proof that the merged slot
+    // remains bound to it after another layer mutation.
+    assert!(
+        backing_entry(merged.lookup_no_follow("payload").unwrap().entry())
+            .unwrap()
+            .ptr_eq(source.entry())
+    );
+}
+
+#[test]
 fn open_regular_file_keeps_its_ordered_upper_after_rename_and_unlink() {
     let root = Mountpoint::new_root(&crate::memory::tmpfs()).root_location();
     let lower = root.create("lower", CreateSpec::Directory, ATTR).unwrap();
@@ -128,6 +179,10 @@ fn merged_rename_and_unlink_preserve_lower_and_hide_whiteouts() {
         .unwrap();
     report.status.unwrap();
     assert!(report.commit.is_none());
+    assert!(matches!(
+        report.slots,
+        [RenameSlotEffect::Unknown, RenameSlotEffect::Unknown]
+    ));
     let mut copied = [0; 5];
     let moved = open_read(merged.lookup_no_follow("moved").unwrap()).unwrap();
     assert_eq!(moved.read_at(&mut copied[..], 0).unwrap(), 5);
@@ -248,6 +303,10 @@ pub(crate) fn assert_copy_up_after_publish_failure(
                 Some(RenameCommit::Moved { replaced: None, .. })
             ));
             assert_eq!(report.status, Err(VfsError::Io));
+            assert!(matches!(
+                report.slots,
+                [RenameSlotEffect::Unknown, RenameSlotEffect::Unknown]
+            ));
             assert!(matches!(
                 work.lookup_no_follow(from),
                 Err(VfsError::NotFound)

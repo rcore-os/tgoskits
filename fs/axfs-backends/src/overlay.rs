@@ -30,8 +30,8 @@ use axfs_ng_vfs::{
     DirectoryCursor, FileNode, FileRangeOperation, Filesystem, FilesystemMountLease, FilesystemOps,
     Location, Metadata, MetadataUpdate, MountConfigContext, MountParameter, MountRequest,
     NodeFlags, NodeOps, NodePermission, NodeType, ObservedUnlinkError, Reference, RegularFileOps,
-    RenameCommit, RenameOptions, RenameReport, StatFs, UnlinkOutcome, VfsDomain, VfsError,
-    VfsResult, WeakDirEntry, XattrOps, XattrSetMode, tree::dummy_stat_fs,
+    RenameCommit, RenameOptions, RenameReport, RenameSlotEffect, StatFs, UnlinkOutcome, VfsDomain,
+    VfsError, VfsResult, WeakDirEntry, XattrOps, XattrSetMode, tree::dummy_stat_fs,
 };
 
 const COPY_BUF_SIZE: usize = 4096;
@@ -513,12 +513,36 @@ fn copy_entry_with_publish(
             RenameOptions::NO_REPLACE,
         )
     })();
-    let (status, moved_out_of_work) = match publication {
-        Ok(report) => (
-            report.status,
-            matches!(report.commit, Some(RenameCommit::Moved { .. })),
-        ),
-        Err(error) => (Err(error), false),
+    let (status, moved_out_of_work, installed) = match publication {
+        Ok(report) => match report.slots {
+            [
+                RenameSlotEffect::Vacated { previous },
+                RenameSlotEffect::Rebound {
+                    previous: None,
+                    current,
+                },
+            ] if previous.ptr_eq(&temporary) && current.ptr_eq(&temporary) => {
+                (report.status, true, Some(current))
+            }
+            // An unordered upper can still report a native move. Only use
+            // that summary to avoid cleanup, not to select an exact object.
+            [RenameSlotEffect::Unknown, RenameSlotEffect::Unknown] => (
+                report.status,
+                matches!(report.commit, Some(RenameCommit::Moved { .. })),
+                None,
+            ),
+            // A known result for a different object cannot install our copy.
+            // Keep any actual completion error and never clean a changed slot.
+            [source, _] => (
+                report.status.and(Err(VfsError::BadState)),
+                matches!(
+                    source,
+                    RenameSlotEffect::Vacated { .. } | RenameSlotEffect::Rebound { .. }
+                ),
+                None,
+            ),
+        },
+        Err(error) => (Err(error), false, None),
     };
     if let Err(error) = status {
         // An upper move can be committed even if completion failed. The work
@@ -529,6 +553,9 @@ fn copy_entry_with_publish(
             log::warn!("cannot remove incomplete overlay copy-up of {name}: {cleanup:?}");
         }
         return Err(error);
+    }
+    if let Some(installed) = installed {
+        return Ok(installed);
     }
     // Select the current upper object for compatibility. This lookup does
     // not determine the rename's effect or certify a merged binding.
