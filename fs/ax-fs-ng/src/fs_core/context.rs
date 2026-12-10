@@ -10,13 +10,13 @@ use core::ops::ControlFlow;
 
 use ax_io::{Read, Write};
 use ax_lazyinit::OnceLock;
-#[cfg(feature = "vfs")]
-use axfs_ng_vfs::MountNamespace;
 use axfs_ng_vfs::{
     AccessPolicy, CreateAttr, CreateSpec, DirectoryCursor, DirectoryReadState, Location, Metadata,
     NodePermission, NodeType, PinnedLocation, RenameOptions, RenameReport, VfsError, VfsResult,
     path::{Path, PathBuf},
 };
+#[cfg(feature = "vfs")]
+use axfs_ng_vfs::{MountNamespace, TerminalSlotError, TerminalStart};
 
 use super::{
     DefaultLinkResolver, LinkResolver, ResolveFlags,
@@ -243,6 +243,13 @@ impl FsContext {
     /// Returns a reference to the current working directory.
     pub fn current_dir(&self) -> &Location {
         &self.current_dir
+    }
+
+    #[cfg(feature = "vfs")]
+    pub(super) fn observe_current_terminal_start(
+        &self,
+    ) -> Result<TerminalStart<'_>, TerminalSlotError> {
+        self.mnt_ns.observe_terminal_start(&self.current_dir)
     }
 
     /// Checks a snapshot taken from this context before publishing an update.

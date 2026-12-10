@@ -8,6 +8,7 @@ use axfs_ng_vfs::{
 #[cfg(feature = "vfs")]
 use axfs_ng_vfs::{
     MountNamespace, PinnedLocation, TerminalAncestor, TerminalObservation, TerminalSlotError,
+    TerminalStart,
 };
 
 use super::{FsContext, SYMLINKS_MAX, context::SearchObserver};
@@ -153,6 +154,10 @@ pub(crate) struct TerminalName<'ctx> {
 enum RootStart<'path> {
     ProcessRoot(&'path FsContext),
     ScopedNamespaceRoot(&'path FsContext),
+    ObservedSelected {
+        snapshot: &'path FsContext,
+        observation: Result<TerminalStart<'path>, TerminalSlotError>,
+    },
 }
 
 #[cfg(feature = "vfs")]
@@ -164,30 +169,57 @@ pub(crate) struct RootAncestry<'path> {
 #[cfg(feature = "vfs")]
 impl<'path> RootAncestry<'path> {
     pub(crate) fn start(&self) -> &'path Location {
-        match self.start {
+        match &self.start {
             RootStart::ProcessRoot(snapshot) => snapshot.root_dir(),
-            RootStart::ScopedNamespaceRoot(snapshot) => snapshot.current_dir(),
+            RootStart::ScopedNamespaceRoot(snapshot)
+            | RootStart::ObservedSelected { snapshot, .. } => snapshot.current_dir(),
         }
     }
 
     pub(crate) fn namespace(&self) -> &'path Arc<MountNamespace> {
-        match self.start {
-            RootStart::ProcessRoot(snapshot) | RootStart::ScopedNamespaceRoot(snapshot) => {
-                snapshot.mount_namespace()
-            }
+        match &self.start {
+            RootStart::ProcessRoot(snapshot)
+            | RootStart::ScopedNamespaceRoot(snapshot)
+            | RootStart::ObservedSelected { snapshot, .. } => snapshot.mount_namespace(),
         }
+    }
+
+    pub(crate) fn selected_start_snapshot(&self) -> Option<&'path FsContext> {
+        match &self.start {
+            RootStart::ObservedSelected { snapshot, .. } => Some(snapshot),
+            _ => None,
+        }
+    }
+
+    fn has_terminal_chain(&self) -> bool {
+        // An empty observed-start chain reserves the terminal slot directly
+        // in the selected directory; the mount-root modes still need descent.
+        !self.edges.is_empty() || self.selected_start_snapshot().is_some()
     }
 
     pub(crate) fn bind_observation<'obs>(
         &'obs self,
         observation: TerminalObservation<'obs>,
-    ) -> TerminalObservation<'obs> {
-        match self.start {
+    ) -> Result<TerminalObservation<'obs>, TerminalSlotError> {
+        Ok(match &self.start {
             RootStart::ProcessRoot(_) => observation.with_ancestors(self.start(), &self.edges),
             RootStart::ScopedNamespaceRoot(_) => {
                 observation.with_namespace_root_ancestors(self.start(), &self.edges)
             }
-        }
+            RootStart::ObservedSelected {
+                observation: start, ..
+            } => match start {
+                Ok(start) => observation.with_observed_start(*start, &self.edges),
+                Err(error) => {
+                    return Err(match error {
+                        TerminalSlotError::Unsupported => TerminalSlotError::Unsupported,
+                        TerminalSlotError::Reobserve => TerminalSlotError::Reobserve,
+                        TerminalSlotError::Rejected(error) => TerminalSlotError::Rejected(*error),
+                        TerminalSlotError::Committed(error) => TerminalSlotError::Committed(*error),
+                    });
+                }
+            },
+        })
     }
 
     fn lookup_component(
@@ -289,7 +321,7 @@ impl<'ctx> TerminalName<'ctx> {
 
     #[cfg(feature = "vfs")]
     fn with_root_ancestry(mut self, ancestry: Option<RootAncestry<'ctx>>) -> Self {
-        self.ancestry = ancestry.filter(|chain| !chain.edges.is_empty());
+        self.ancestry = ancestry.filter(RootAncestry::has_terminal_chain);
         self
     }
 }
@@ -403,17 +435,46 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
     }
 
     #[cfg(feature = "vfs")]
-    fn scoped_create_start(&self, location: &Location) -> Option<RootAncestry<'ctx>> {
+    fn selected_create_start(&self, location: &Location) -> Option<RootAncestry<'ctx>> {
         let cwd = self.context.current_dir();
+        if !location.ptr_eq(cwd) {
+            return None;
+        }
+        if !cwd.is_root_of_mount() {
+            // The start API observes the direct cover, not the visibility
+            // of a pre-existing submount lineage. Keep that case on the
+            // compatibility path until it can be classified at observation.
+            let namespace_root = self.context.mount_namespace().root_mount();
+            if !Arc::ptr_eq(cwd.mountpoint(), &namespace_root)
+                || namespace_root.root_location().is_mountpoint()
+                || !cwd.entry().is_linked()
+            {
+                return None;
+            }
+            let observation = self.context.observe_current_terminal_start();
+            if matches!(&observation, Err(TerminalSlotError::Unsupported)) {
+                return None;
+            }
+            // Defer other outcomes until a missing terminal is actually
+            // eligible. Special components can still discard this candidate.
+            return Some(RootAncestry {
+                start: RootStart::ObservedSelected {
+                    snapshot: self.context,
+                    observation,
+                },
+                edges: Vec::new(),
+            });
+        }
+        if !self.scoped() {
+            return None;
+        }
         let search_boundary = self
             .context
             .permission_boundary()
             .unwrap_or_else(|| self.context.root_dir());
         // Require the held start, its actual search cutoff, and the namespace
         // mount root to agree. Do not infer any of these from the final parent.
-        (location.ptr_eq(cwd)
-            && cwd.ptr_eq(search_boundary)
-            && cwd.is_root_of_mount()
+        (cwd.ptr_eq(search_boundary)
             && Arc::ptr_eq(
                 cwd.mountpoint(),
                 &self.context.mount_namespace().root_mount(),
@@ -466,6 +527,8 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
             || self.flags == ResolveFlags::IN_ROOT)
             && end.observes_scoped_create_ancestry();
         #[cfg(feature = "vfs")]
+        let relative_create = self.flags.is_empty() && end.observes_scoped_create_ancestry();
+        #[cfg(feature = "vfs")]
         let mut ancestry = None;
         'walk: loop {
             let mut created = false;
@@ -505,7 +568,7 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                         if scoped_create && segment.tail.initial {
                             // Only IN_ROOT reaches this branch for scoped create.
                             // Seed from the root just selected by this walk.
-                            ancestry = self.scoped_create_start(&location);
+                            ancestry = self.selected_create_start(&location);
                         }
                         // A nested or resumed segment cannot restore evidence.
                         if direct.is_some() && segment.tail.initial {
@@ -542,8 +605,8 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                     Component::Normal(name) => {
                         self.observer.search(&location)?;
                         #[cfg(feature = "vfs")]
-                        if scoped_create && first && segment.tail.initial {
-                            ancestry = self.scoped_create_start(&location);
+                        if (scoped_create || relative_create) && first && segment.tail.initial {
+                            ancestry = self.selected_create_start(&location);
                         }
                         let final_component = components.next().is_none();
                         // The iterator can normalize trailing slashes and dots.
@@ -557,6 +620,7 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                             // root. Do not extend DAC rechecks past the
                             // earlier cutoff used by the actual search.
                             let other_search_cutoff = scoped_create
+                                && chain.selected_start_snapshot().is_none()
                                 && location.ptr_eq(self.context.root_dir())
                                 && !location.ptr_eq(chain.start());
                             let original = if other_search_cutoff {
@@ -574,13 +638,14 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                         let (next, new, observed) = if final_component && segment.tail.terminal {
                             let require_dir = segment.tail.required != DirectoryRequirement::None;
                             #[cfg(feature = "vfs")]
-                            let lookup = if scoped_create
-                                && !require_dir
+                            let lookup = if !require_dir
                                 && !segment.tail.follow
-                                && ancestry
-                                    .as_ref()
-                                    .is_some_and(|chain| !chain.edges.is_empty())
-                            {
+                                && ancestry.as_ref().is_some_and(|chain| {
+                                    chain.has_terminal_chain()
+                                        && (scoped_create
+                                            || (relative_create
+                                                && chain.selected_start_snapshot().is_some()))
+                                }) {
                                 let terminal = TerminalName::new(location.clone(), name, None)
                                     .with_root_ancestry(ancestry.take());
                                 end.lookup_scoped_create(&terminal)?

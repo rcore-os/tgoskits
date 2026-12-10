@@ -546,7 +546,7 @@ fn in_root_terminal_open_uses_the_selected_mount_root() {
             "non-mount-root",
             &process_parent,
             &selected_parent,
-            3,
+            5,
         ),
     ] {
         let policy = TerminalOpenPolicy::default();
@@ -589,42 +589,173 @@ fn in_root_terminal_open_uses_the_selected_mount_root() {
 
 #[cfg(feature = "vfs")]
 #[test]
-fn beneath_terminal_open_retains_final_link_check_after_unsupported() {
-    let filesystem = completion_fault_filesystem(true);
-    let root = Mountpoint::new_root(&filesystem).root_location();
-    let backend = root.entry().downcast::<CompletionFaultDir>().unwrap();
-    let branch = DirEntry::new_dir(
-        |this| {
-            DirNode::new(CompletionFaultDir::new(
-                backend.fs.clone(),
-                this,
-                backend.gate.clone(),
-            ))
-        },
-        Reference::new(Some(root.entry().clone()), String::from("branch")),
-    );
-    let child = branch.downcast::<CompletionFaultDir>().unwrap();
-    child.state.lock().unwrap().uncacheable_late_link = true;
-    backend.state.lock().unwrap().branch = Some(branch.downgrade());
-
+fn selected_terminal_create_preserves_search_boundary_and_existing_truncate() {
+    let root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
+    let mode = NodePermission::from_bits_truncate(0o755);
+    let enclosing = root
+        .create(
+            "enclosing",
+            CreateSpec::Directory,
+            CreateAttr::new(mode, 0, 0),
+        )
+        .unwrap();
+    let attr = CreateAttr::new(mode, 1000, 1000);
+    let start = enclosing
+        .create("start", CreateSpec::Directory, attr)
+        .unwrap();
+    let branch = start.create("branch", CreateSpec::Directory, attr).unwrap();
     let fs = FsContext::new(root).unwrap();
-    let policy = TerminalOpenPolicy::default();
-    assert!(matches!(
-        regular_create().open_with_options_and_status(
-            &fs,
-            "branch/late-link",
-            &policy,
-            ResolveFlags::BENEATH,
-            fs.link_resolver().as_mut(),
+    let cwd = fs.with_current_dir(start.clone()).unwrap();
+    let dirfd = fs.with_dirfd(start.clone()).unwrap();
+    let mut options = regular_create();
+    options.write(true).create_new(true);
+    let open = |options: &OpenOptions, fs: &FsContext, path, flags, policy: &dyn AccessPolicy| {
+        options.open_with_options_and_status(fs, path, policy, flags, fs.link_resolver().as_mut())
+    };
+
+    for (fs, parent, path, name, flags, searches) in [
+        (&dirfd, &start, "direct", "direct", ResolveFlags::BENEATH, 2),
+        (
+            &dirfd,
+            &branch,
+            "/branch/absolute",
+            "absolute",
+            ResolveFlags::IN_ROOT,
+            5,
         ),
-        Err(VfsError::FilesystemLoop)
+        (
+            &cwd,
+            &branch,
+            "branch/relative",
+            "relative",
+            ResolveFlags::empty(),
+            11,
+        ),
+        (
+            &cwd,
+            &branch,
+            "branch/./dot",
+            "dot",
+            ResolveFlags::empty(),
+            7,
+        ),
+    ] {
+        let policy = TerminalOpenPolicy::default();
+        let ControlFlow::Continue((opened, created)) =
+            open(&options, fs, path, flags, &policy).unwrap()
+        else {
+            panic!("expected a filesystem open");
+        };
+        assert!(created);
+        assert!(
+            opened
+                .into_file()
+                .unwrap()
+                .location()
+                .ptr_eq(&parent.lookup_no_follow(name).unwrap())
+        );
+        // Only admitted creates repeat EXEC; the unqualified cwd also
+        // searches its enclosing directory and the process root.
+        assert_eq!(*policy.searches.lock().unwrap(), searches, "{path}");
+    }
+
+    let original = branch.lookup_no_follow("absolute").unwrap();
+    options.create_new(false);
+    let file = options
+        .open_loc(original.clone())
+        .unwrap()
+        .into_file()
+        .unwrap();
+    file.set_len(32).unwrap();
+    assert_eq!(original.metadata().unwrap().size, 32);
+    options.truncate(true);
+    let ControlFlow::Continue((opened, created)) = open(
+        &options,
+        &dirfd,
+        "/branch/absolute",
+        ResolveFlags::IN_ROOT,
+        &axfs_ng_vfs::AllowAllPolicy,
+    )
+    .unwrap() else {
+        panic!("expected an existing file");
+    };
+    assert!(!created);
+    assert!(opened.into_file().unwrap().location().ptr_eq(&original));
+    assert_eq!(original.metadata().unwrap().size, 0);
+
+    enclosing
+        .update_metadata(MetadataUpdate {
+            mode: Some(NodePermission::from_bits_truncate(0o700)),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(matches!(
+        open(
+            &options,
+            &cwd,
+            "branch/denied",
+            ResolveFlags::BENEATH,
+            &credentials(1000, 1000, &[])
+        ),
+        Err(VfsError::PermissionDenied)
     ));
-    // Initial parent searches only: no admission policy or second path walk.
-    assert_eq!(*policy.searches.lock().unwrap(), 3);
-    let state = child.state.lock().unwrap();
-    // Pure lookup, unsupported slot reservation, then the old checked lookup.
-    assert_eq!(state.late_link_cache_checks, 3);
-    assert_eq!(state.attempts, 0);
+    assert!(matches!(
+        branch.lookup_no_follow("denied"),
+        Err(VfsError::NotFound)
+    ));
+}
+
+#[cfg(feature = "vfs")]
+#[test]
+fn beneath_terminal_open_retains_final_link_check_after_unsupported() {
+    for selected_start in [false, true] {
+        let filesystem = completion_fault_filesystem(true);
+        let root = Mountpoint::new_root(&filesystem).root_location();
+        let backend = root.entry().downcast::<CompletionFaultDir>().unwrap();
+        let branch = DirEntry::new_dir(
+            |this| {
+                DirNode::new(CompletionFaultDir::new(
+                    backend.fs.clone(),
+                    this,
+                    backend.gate.clone(),
+                ))
+            },
+            Reference::new(Some(root.entry().clone()), String::from("branch")),
+        );
+        let child = branch.downcast::<CompletionFaultDir>().unwrap();
+        child.state.lock().unwrap().uncacheable_late_link = true;
+        backend.state.lock().unwrap().branch = Some(branch.downgrade());
+
+        let visible_branch = root.lookup_no_follow("branch").unwrap();
+        let fs = FsContext::new(root).unwrap();
+        let (fs, path, flags, searches) = if selected_start {
+            (
+                fs.with_dirfd(visible_branch).unwrap(),
+                "/late-link",
+                ResolveFlags::IN_ROOT,
+                1,
+            )
+        } else {
+            (fs, "branch/late-link", ResolveFlags::BENEATH, 3)
+        };
+        let policy = TerminalOpenPolicy::default();
+        assert!(matches!(
+            regular_create().open_with_options_and_status(
+                &fs,
+                path,
+                &policy,
+                flags,
+                fs.link_resolver().as_mut(),
+            ),
+            Err(VfsError::FilesystemLoop)
+        ));
+        // Initial parent searches only: no admission policy or second path walk.
+        assert_eq!(*policy.searches.lock().unwrap(), searches);
+        let state = child.state.lock().unwrap();
+        // Pure lookup, unsupported slot reservation, then the old checked lookup.
+        assert_eq!(state.late_link_cache_checks, 3);
+        assert_eq!(state.attempts, 0);
+    }
 }
 
 #[cfg(feature = "vfs")]
