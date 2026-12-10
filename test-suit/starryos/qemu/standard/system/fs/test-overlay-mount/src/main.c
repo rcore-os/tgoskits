@@ -11,8 +11,10 @@
 #include <unistd.h>
 
 #define FSOPEN_CLOEXEC 0x00000001
+#define FSCONFIG_SET_FLAG 0
 #define FSCONFIG_SET_STRING 1
 #define FSCONFIG_CMD_CREATE 6
+#define FSCONFIG_CMD_RECONFIGURE 7
 #define FSMOUNT_CLOEXEC 0x00000001
 #define MOVE_MOUNT_F_EMPTY_PATH 0x00000004
 
@@ -100,6 +102,8 @@ int main(void)
 
     require(mount("overlay", upper, "overlay", 0, legacy) == 0,
             "legacy mount resolves colon and comma in escaped directory name");
+    require(mount(NULL, upper, NULL, MS_REMOUNT, NULL) == -1 && errno == EROFS,
+            "legacy remount cannot make a lower-only overlay writable");
     check_mount(upper);
 
     int fsfd = syscall(SYS_fsopen, "overlay", FSOPEN_CLOEXEC);
@@ -110,6 +114,10 @@ int main(void)
             "create overlay superblock");
     int mfd = syscall(SYS_fsmount, fsfd, FSMOUNT_CLOEXEC, 0);
     require(mfd >= 0, "fsmount overlay");
+    require(syscall(SYS_fsconfig, fsfd, FSCONFIG_SET_FLAG, "rw", NULL, 0) == 0 &&
+                syscall(SYS_fsconfig, fsfd, FSCONFIG_CMD_RECONFIGURE, NULL, NULL, 0) == -1 &&
+                errno == EROFS,
+            "reconfiguration cannot make a lower-only overlay writable");
     close(fsfd);
     require(syscall(SYS_move_mount, mfd, "", AT_FDCWD, upper,
                     MOVE_MOUNT_F_EMPTY_PATH) == 0,

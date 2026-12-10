@@ -179,6 +179,13 @@ class StarryMachineTests(unittest.TestCase):
             )
         self.assertIn("STARRY_NIXOS_PHASE_FAILED=stage2-activation", str(activation.exception))
 
+        with self.assertRaisesRegex(STARRY_MACHINE.StarryNixosTestError, "stage2-activation"):
+            STARRY_MACHINE.evaluate_boot_console(
+                "Activation script snippet 'specialfs' failed (32)\n" + BOOT_CONSOLE,
+                terminal_seen=True,
+                qemu_exited=False,
+            )
+
         with self.assertRaises(STARRY_MACHINE.StarryNixosTestError) as panic:
             STARRY_MACHINE.evaluate_boot_console(
                 "kernel panic on cpu 0",

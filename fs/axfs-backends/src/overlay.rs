@@ -130,9 +130,10 @@ impl MountConfigContext for OverlayMount {
     }
 
     fn create(self: Box<Self>, request: MountRequest<'_>) -> VfsResult<Filesystem> {
-        let readonly = request.readonly || self.options.upper_dir.is_none();
         let filesystem = new_overlayfs(&self.domain, self.options)?;
-        filesystem.set_readonly(readonly);
+        if request.readonly {
+            filesystem.set_readonly(true);
+        }
         Ok(filesystem)
     }
 }
@@ -222,6 +223,18 @@ struct OverlayFs {
 }
 
 impl FilesystemOps for OverlayFs {
+    fn is_readonly(&self) -> bool {
+        self.upper_dir.is_none()
+    }
+
+    fn remount_read_write(&self) -> VfsResult<()> {
+        if self.is_readonly() {
+            Err(VfsError::ReadOnlyFilesystem)
+        } else {
+            Ok(())
+        }
+    }
+
     fn name(&self) -> &str {
         "overlay"
     }

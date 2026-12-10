@@ -19,6 +19,7 @@ let
     ]
     + ")";
   failurePatterns = [
+    "(?m:^Activation script snippet '[^'\\n]+' failed \\([1-9][0-9]*\\))"
     "(?i:\\bpanic(?:ked)?\\b)"
     "(?i:\\bfatal\\b)"
     "(?m:^.*(?:starry-nixos-)?marker\\.service: Failed with result)"

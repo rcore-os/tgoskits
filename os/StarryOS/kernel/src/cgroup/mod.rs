@@ -1,15 +1,77 @@
 //! Kernel integration for the reusable cgroup domain model.
 
 use alloc::{string::String, sync::Arc};
-use core::fmt::Write;
+use core::{
+    fmt::Write,
+    sync::atomic::{AtomicU8, Ordering},
+};
 
 use ax_cgroup::{CgroupChildKind, CgroupError, CgroupForkGuard, CgroupNode, ProcessId};
 pub use ax_cgroup::{relative_path, root};
 
 use crate::{
     StarryError,
+    namespace::{CgroupNamespace, NsProxy, ROOT_CGROUP_NS},
+    sync::RawSpinLock,
     task::{PidIdentity, PidIdentityId, PidView, ProcessData, Tgid, TgidNumber, UserTaskRef},
 };
+
+bitflags::bitflags! {
+    /// Mount options shared by all views of the unified hierarchy.
+    #[derive(Clone, Copy, Default)]
+    pub(crate) struct MountOptions: u8 {
+        const NS_DELEGATE = 1;
+        const MEMORY_RECURSIVE_PROT = 2;
+    }
+}
+
+static MOUNT_OPTIONS: AtomicU8 = AtomicU8::new(0);
+
+pub(crate) type NamespaceRef = Arc<RawSpinLock<CgroupNamespace>>;
+
+pub(crate) fn mount_options() -> MountOptions {
+    MountOptions::from_bits_retain(MOUNT_OPTIONS.load(Ordering::Relaxed))
+}
+
+pub(crate) fn apply_mount_options(
+    namespace: &NsProxy,
+    options: MountOptions,
+) -> axfs_ng_vfs::VfsResult<()> {
+    if Arc::ptr_eq(&namespace.cgroup_ns, &ROOT_CGROUP_NS) {
+        // The initial cgroup hierarchy belongs to the initial user namespace.
+        if !namespace.in_initial_user_ns() {
+            return Err(axfs_ng_vfs::VfsError::OperationNotPermitted);
+        }
+        // The option word is the complete state; it publishes no associated data.
+        MOUNT_OPTIONS.store(options.bits(), Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+pub(crate) fn delegated_root(namespace: &NamespaceRef) -> Option<Arc<CgroupNode>> {
+    (mount_options().contains(MountOptions::NS_DELEGATE)
+        && !Arc::ptr_eq(namespace, &ROOT_CGROUP_NS))
+    .then(|| namespace.lock_irqsave().root())
+}
+
+/// Both ends of a process migration must be visible in a delegated namespace.
+pub(crate) fn check_migration(
+    namespace: &NamespaceRef,
+    source: &Arc<CgroupNode>,
+    target: &Arc<CgroupNode>,
+) -> Result<(), CgroupError> {
+    let Some(root) = delegated_root(namespace) else {
+        return Ok(());
+    };
+    for node in [source, target] {
+        if !core::iter::successors(Some(Arc::clone(node)), |node| node.parent())
+            .any(|ancestor| Arc::ptr_eq(&ancestor, &root))
+        {
+            return Err(CgroupError::NotFound);
+        }
+    }
+    Ok(())
+}
 
 const INTERFACE_FILES: [&str; 7] = [
     "cgroup.procs",
@@ -46,10 +108,12 @@ pub fn begin_task(
 
 /// Reserve a process task directly in an explicit target cgroup.
 pub fn begin_process_at(
+    parent: &ProcessData,
     target: Arc<CgroupNode>,
     child: &Arc<PidIdentity>,
 ) -> Result<CgroupForkGuard, CgroupError> {
-    ax_cgroup::begin_process_at(target, process_id(child))
+    let namespace = parent.namespace_snapshot();
+    parent.begin_cgroup_process_at(target, process_id(child), &namespace.cgroup_ns)
 }
 
 /// Rename one exact task generation after execve de-threading.
@@ -106,6 +170,7 @@ pub fn subtree_control_text(node: &CgroupNode) -> String {
 
 pub fn write_procs(
     current: &UserTaskRef,
+    namespace: &NamespaceRef,
     node: Arc<CgroupNode>,
     data: &[u8],
 ) -> Result<(), StarryError> {
@@ -123,7 +188,7 @@ pub fn write_procs(
     identity
         .live_data()
         .ok_or(StarryError::NoSuchProcess)?
-        .migrate_cgroup(node)
+        .migrate_cgroup(node, namespace)
         .map_err(StarryError::from)
 }
 

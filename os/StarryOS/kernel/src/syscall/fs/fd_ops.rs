@@ -129,6 +129,7 @@ fn add_to_fd(
                 }
                 Arc::new(File::new_device(file, flags, device)?)
             } else {
+                let file = crate::pseudofs::cgroup::bind_opened_file(file, current);
                 Arc::new(File::new(file, flags)?)
             }
         }

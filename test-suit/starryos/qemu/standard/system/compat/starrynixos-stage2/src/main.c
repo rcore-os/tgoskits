@@ -70,11 +70,37 @@ static void check_cgroup2(void)
     }
 
     errno = 0;
-    if (mount("none", CGROUP_PROBE_PATH, "cgroup2", 0, NULL) != 0) {
+    if (mount("cgroup2", CGROUP_PROBE_PATH, "cgroup2",
+              MS_NOSUID | MS_NODEV | MS_NOEXEC,
+              "nsdelegate,memory_recursiveprot") != 0) {
         check(0, "mount cgroup2 hierarchy");
         return;
     }
     check(1, "mount cgroup2 hierarchy");
+
+    errno = 0;
+    int invalid = mount("cgroup2", CGROUP_PROBE_PATH, "cgroup2", 0,
+                        "memory_recursiveprot,unknown");
+    check(invalid == -1 && errno == EINVAL, "reject an unknown cgroup2 option");
+    if (invalid == 0) {
+        umount2(CGROUP_PROBE_PATH, 0);
+    }
+    FILE *mounts = fopen("/proc/self/mountinfo", "r");
+    check(mounts != NULL, "open mountinfo for cgroup2 options");
+    if (mounts != NULL) {
+        char line[1024];
+        int found = 0;
+        while (fgets(line, sizeof(line), mounts)) {
+            if (strstr(line, " " CGROUP_PROBE_PATH " ") &&
+                strstr(line, " - cgroup2 ") && strstr(line, ",nsdelegate") &&
+                strstr(line, ",memory_recursiveprot")) {
+                found = 1;
+                break;
+            }
+        }
+        fclose(mounts);
+        check(found, "failed mount preserves the active cgroup2 options");
+    }
 
     errno = 0;
     fd = open(CGROUP_PROBE_PATH "/cgroup.procs", O_RDONLY | O_CLOEXEC);

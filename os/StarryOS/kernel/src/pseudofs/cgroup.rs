@@ -78,6 +78,7 @@ const CGROUP_FILES: [CgroupFileKind; 7] = [
     CgroupFileKind::PidsEvents,
 ];
 
+#[derive(Clone)]
 struct CgroupFile {
     cgroup: Arc<CgroupNode>,
     kind: CgroupFileKind,
@@ -106,6 +107,40 @@ impl CgroupFile {
             }
         })
     }
+
+    fn write_in_namespace(
+        &self,
+        buf: &[u8],
+        namespace: &crate::cgroup::NamespaceRef,
+    ) -> VfsResult<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        match self.kind {
+            CgroupFileKind::Controllers => {
+                return Err(VfsError::PermissionDenied);
+            }
+            CgroupFileKind::Procs => {
+                let current = crate::task::current_user_task();
+                crate::cgroup::write_procs(&current, namespace, self.cgroup.clone(), buf)?
+            }
+            CgroupFileKind::SubtreeControl => {
+                crate::cgroup::write_subtree_control(&self.cgroup, buf)?
+            }
+            CgroupFileKind::PidsMax => {
+                if crate::cgroup::delegated_root(namespace)
+                    .is_some_and(|root| Arc::ptr_eq(&root, &self.cgroup))
+                {
+                    return Err(VfsError::OperationNotPermitted);
+                }
+                crate::cgroup::write_pids_max(&self.cgroup, buf)?;
+            }
+            CgroupFileKind::PidsCurrent | CgroupFileKind::PidsPeak | CgroupFileKind::PidsEvents => {
+                return Err(VfsError::OperationNotPermitted);
+            }
+        }
+        Ok(buf.len())
+    }
 }
 
 impl DirectRwFsFileOps for CgroupFile {
@@ -121,25 +156,72 @@ impl DirectRwFsFileOps for CgroupFile {
         buf[..read].copy_from_slice(&content[..read]);
         Ok(read)
     }
+    fn write_at(&self, buf: &[u8], _offset: u64) -> VfsResult<usize> {
+        let ns = crate::task::current_user_task()
+            .as_thread()
+            .proc_data
+            .namespace_snapshot();
+        self.write_in_namespace(buf, &ns.cgroup_ns)
+    }
+}
+
+struct OpenedCgroupFile {
+    file: Arc<CgroupFile>,
+    namespace: crate::cgroup::NamespaceRef,
+}
+
+impl ax_fs_ng::vfs::OpenedAppendIo for OpenedCgroupFile {
+    fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
+        ax_fs_ng::vfs::OpenedFileIo::write_at(self, buf, 0).map(|written| (written, 0))
+    }
+}
+
+impl ax_fs_ng::vfs::OpenedFileIo for OpenedCgroupFile {
+    fn append_io(&self) -> VfsResult<&dyn ax_fs_ng::vfs::OpenedAppendIo> {
+        Ok(self)
+    }
+
+    fn len(&self) -> VfsResult<u64> {
+        Ok(0)
+    }
+
+    fn flags(&self) -> axfs_ng_vfs::NodeFlags {
+        axfs_ng_vfs::NodeFlags::NON_CACHEABLE
+    }
+
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize> {
+        self.file.read_at(buf, offset)
+    }
+
+    fn sync(&self, _data_only: bool) -> VfsResult<()> {
+        Ok(())
+    }
 
     fn write_at(&self, buf: &[u8], _offset: u64) -> VfsResult<usize> {
-        match self.kind {
-            CgroupFileKind::Controllers => {
-                return Err(VfsError::PermissionDenied);
-            }
-            CgroupFileKind::Procs => {
-                let current = crate::task::current_user_task();
-                crate::cgroup::write_procs(&current, self.cgroup.clone(), buf)?
-            }
-            CgroupFileKind::SubtreeControl => {
-                crate::cgroup::write_subtree_control(&self.cgroup, buf)?
-            }
-            CgroupFileKind::PidsMax => crate::cgroup::write_pids_max(&self.cgroup, buf)?,
-            CgroupFileKind::PidsCurrent | CgroupFileKind::PidsPeak | CgroupFileKind::PidsEvents => {
-                return Err(VfsError::OperationNotPermitted);
-            }
-        }
-        Ok(buf.len())
+        self.file.write_in_namespace(buf, &self.namespace)
+    }
+}
+
+/// Capture the opener's cgroup namespace for subsequent writes on this description.
+pub(crate) fn bind_opened_file(
+    file: ax_fs_ng::File,
+    current: &crate::task::UserTaskRef,
+) -> ax_fs_ng::File {
+    if file.location().filesystem().name() != "cgroup2" {
+        return file;
+    }
+    let interface = file.location().user_data().get::<CgroupFile>();
+    match interface {
+        Some(interface) => file.bind_opened_io(Arc::new(OpenedCgroupFile {
+            file: interface,
+            namespace: current
+                .as_thread()
+                .proc_data
+                .namespace_snapshot()
+                .cgroup_ns
+                .clone(),
+        })),
+        None => file,
     }
 }
 
@@ -176,16 +258,19 @@ impl CgroupDir {
         if !kind.is_available(&self.cgroup) {
             return Err(VfsError::NotFound);
         }
+        let interface = CgroupFile {
+            cgroup: self.cgroup.clone(),
+            kind,
+        };
         let file = SpecialFsFile::new_regular_with_perm(
             self.fs.clone(),
-            CgroupFile {
-                cgroup: self.cgroup.clone(),
-                kind,
-            },
+            interface.clone(),
             kind.permission(),
         );
         let reference = Reference::new(self.this.upgrade(), kind.name().to_string());
-        Ok(DirEntry::new_file(FileNode::new(file), reference))
+        let entry = DirEntry::new_file(FileNode::new(file), reference);
+        entry.user_data().insert(interface);
+        Ok(entry)
     }
 
     fn child_dir_entry(&self, name: &str, cgroup: Arc<CgroupNode>) -> DirEntry {

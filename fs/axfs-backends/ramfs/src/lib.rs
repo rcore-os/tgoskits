@@ -120,14 +120,19 @@ pub enum MemoryKind {
     },
 }
 
+#[derive(Clone, Copy)]
+struct ByteQuota {
+    limit: Option<u64>,
+    used: u64,
+}
+
 /// A simple in-memory filesystem that supports basic file operations.
 pub struct MemoryFs {
     storage: StorageFactory,
     self_ref: Weak<Self>,
     name: &'static str,
     fs_type: u32,
-    size_limit: Option<u64>,
-    used_bytes: AtomicU64,
+    byte_quota: RawSpinLock<ByteQuota>,
     inode_limit: Option<NonZeroU64>,
     used_inodes: AtomicU64,
     // Inodes may be released from atomic cleanup paths, so the slab and
@@ -176,10 +181,10 @@ impl Drop for MemoryMountLease {
 
 impl Drop for MemoryFs {
     fn drop(&mut self) {
+        let used = self.byte_quota.lock_irqsave().used;
         log::info!(
-            "releasing decoded {} filesystem ({} file bytes)",
-            self.name,
-            self.used_bytes.load(AtomicOrdering::Relaxed)
+            "releasing decoded {} filesystem ({used} file bytes)",
+            self.name
         );
     }
 }
@@ -200,8 +205,10 @@ impl MemoryFs {
             storage,
             name,
             fs_type,
-            size_limit,
-            used_bytes: AtomicU64::new(0),
+            byte_quota: RawSpinLock::new(ByteQuota {
+                limit: size_limit,
+                used: 0,
+            }),
             inode_limit,
             used_inodes: AtomicU64::new(0),
             inodes: RawSpinLock::new(Slab::new()),
@@ -239,29 +246,36 @@ impl MemoryFs {
     }
 
     fn resize_usage(&self, old_len: u64, new_len: u64) -> VfsResult<()> {
+        let mut quota = self.byte_quota.lock_irqsave();
         if new_len <= old_len {
-            self.used_bytes
-                .fetch_sub(old_len - new_len, AtomicOrdering::AcqRel);
-            return Ok(());
-        }
-
-        let growth = new_len - old_len;
-        let mut used = self.used_bytes.load(AtomicOrdering::Acquire);
-        loop {
-            let new_used = used.checked_add(growth).ok_or(VfsError::StorageFull)?;
-            if self.size_limit.is_some_and(|limit| new_used > limit) {
+            quota.used -= old_len - new_len;
+        } else {
+            let used = quota
+                .used
+                .checked_add(new_len - old_len)
+                .ok_or(VfsError::StorageFull)?;
+            if quota.limit.is_some_and(|limit| used > limit) {
                 return Err(VfsError::StorageFull);
             }
-            match self.used_bytes.compare_exchange_weak(
-                used,
-                new_used,
-                AtomicOrdering::AcqRel,
-                AtomicOrdering::Acquire,
-            ) {
-                Ok(_) => return Ok(()),
-                Err(observed) => used = observed,
-            }
+            quota.used = used;
         }
+        Ok(())
+    }
+
+    /// Changes the byte limit of the tmpfs that owns this entry. A limited
+    /// instance can become unlimited; an unlimited instance cannot be capped.
+    pub fn reconfigure_tmpfs_size(entry: &DirEntry, bytes: Option<NonZeroU64>) -> VfsResult<()> {
+        let node = entry.downcast::<MemoryNode>()?;
+        if node.fs.fs_type != TMPFS_MAGIC {
+            return Err(VfsError::InvalidInput);
+        }
+        let limit = bytes.map(NonZeroU64::get);
+        let mut quota = node.fs.byte_quota.lock_irqsave();
+        if limit.is_some_and(|limit| quota.limit.is_none() || limit < quota.used) {
+            return Err(VfsError::InvalidInput);
+        }
+        quota.limit = limit;
+        Ok(())
     }
 
     /// Creates an anonymous (unlinked) regular file inode within this tmpfs.
@@ -337,12 +351,10 @@ impl FilesystemOps for MemoryFs {
         // accounting layer, so advertise 4 GiB / 4 GiB free with realistic block
         // size, which is enough to unblock every Java server we've hit and remains
         // accurate when the guest VM has >= 2 GiB.
-        let size_limit = self.size_limit.unwrap_or(DEFAULT_TMPFS_SIZE);
+        let quota = *self.byte_quota.lock_irqsave();
+        let size_limit = quota.limit.unwrap_or(DEFAULT_TMPFS_SIZE);
         let blocks = size_limit.div_ceil(STATFS_BLOCK_SIZE);
-        let used_blocks = self
-            .used_bytes
-            .load(AtomicOrdering::Acquire)
-            .div_ceil(STATFS_BLOCK_SIZE);
+        let used_blocks = quota.used.div_ceil(STATFS_BLOCK_SIZE);
         let (file_count, free_file_count) = self.inode_limit.map_or((0, 1 << 16), |limit| {
             let total = limit.get();
             (
@@ -513,8 +525,8 @@ impl Drop for Inode {
             return;
         };
         fs.used_inodes.fetch_sub(1, AtomicOrdering::AcqRel);
-        fs.used_bytes
-            .fetch_sub(self.file_len(), AtomicOrdering::AcqRel);
+        let bytes = self.file_len();
+        fs.byte_quota.lock_irqsave().used -= bytes;
     }
 }
 

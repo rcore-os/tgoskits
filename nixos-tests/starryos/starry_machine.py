@@ -171,6 +171,9 @@ def evaluate_boot_console(
     terminal_seen: bool,
     qemu_exited: bool,
 ) -> None:
+    activation_error = re.search(r"(?m)^Activation script snippet '[^'\n]+' failed \([1-9][0-9]*\)", console)
+    if activation_error:
+        raise_phase(PHASE_STAGE2_ACTIVATION, activation_error.group(), console)
     if any(pattern.search(console) for pattern in BOOT_FAILURE_PATTERNS):
         raise_phase(
             PHASE_UNEXPECTED_GUEST_EXIT,

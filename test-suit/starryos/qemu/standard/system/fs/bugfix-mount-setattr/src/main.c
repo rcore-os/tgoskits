@@ -23,6 +23,9 @@
 #ifndef SYS_fsmount
 #define SYS_fsmount 432
 #endif
+#ifndef SYS_fspick
+#define SYS_fspick 433
+#endif
 #ifndef SYS_mount_setattr
 #define SYS_mount_setattr 442
 #endif
@@ -31,9 +34,11 @@
 #define FSMOUNT_CLOEXEC 0x00000001
 #define FSCONFIG_SET_STRING 1
 #define FSCONFIG_CMD_CREATE 6
+#define FSCONFIG_CMD_RECONFIGURE 7
 #define MOVE_MOUNT_F_EMPTY_PATH 0x00000004
 #define AT_EMPTY_PATH 0x1000
 
+#define MOUNT_ATTR_NOSYMFOLLOW 0x00200000
 #define MOUNT_ATTR_NOSUID 0x00000002
 #define MOUNT_ATTR_NODEV 0x00000004
 #define MOUNT_ATTR__ATIME 0x00000070
@@ -138,12 +143,59 @@ static int create_detached_sized_tmpfs(void)
     return mountfd;
 }
 
+static void check_tmpfs_reconfigure(void)
+{
+    struct statfs fs;
+    struct stat st;
+    char pages[8192] = {0};
+    int file = open(TMPFS_MOUNT_PATH "/data", O_RDWR | O_CREAT | O_EXCL, 0600);
+    check(file >= 0, "create a file on the sized tmpfs");
+    if (file < 0)
+        return;
+    check(write(file, pages, sizeof(pages)) == (ssize_t)sizeof(pages),
+          "charge two pages before resizing tmpfs");
+
+    int ctx = syscall(SYS_fspick, AT_FDCWD, TMPFS_MOUNT_PATH, 0);
+    check(ctx >= 0, "pick the mounted tmpfs for reconfiguration");
+    if (ctx >= 0) {
+        check(syscall(SYS_fsconfig, ctx, FSCONFIG_SET_STRING, "mode", "0777", 0) == 0 &&
+              syscall(SYS_fsconfig, ctx, FSCONFIG_SET_STRING, "size", "8K", 0) == 0 &&
+              syscall(SYS_fsconfig, ctx, FSCONFIG_CMD_RECONFIGURE, NULL, NULL, 0) == 0,
+              "resize tmpfs to its current use");
+        close(ctx);
+        check(stat(TMPFS_MOUNT_PATH, &st) == 0 && (st.st_mode & 07777) == 0755,
+              "tmpfs remount preserves the existing root mode");
+        check(statfs(TMPFS_MOUNT_PATH, &fs) == 0 &&
+              fs.f_blocks * fs.f_bsize == sizeof(pages) && fs.f_bfree == 0,
+              "tmpfs reports the new limit and both existing pages");
+        errno = 0;
+        check(write(file, pages, 1) == -1 && errno == ENOSPC,
+              "tmpfs enforces the new size on an already-open file");
+    }
+
+    ctx = syscall(SYS_fspick, AT_FDCWD, TMPFS_MOUNT_PATH, 0);
+    check(ctx >= 0, "pick tmpfs for a second resize");
+    if (ctx >= 0) {
+        check(syscall(SYS_fsconfig, ctx, FSCONFIG_SET_STRING, "size", "4K", 0) == 0,
+              "stage a smaller tmpfs limit");
+        errno = 0;
+        check(syscall(SYS_fsconfig, ctx, FSCONFIG_CMD_RECONFIGURE, NULL, NULL, 0) == -1 &&
+              errno == EINVAL, "tmpfs rejects a limit below current use");
+        check(statfs(TMPFS_MOUNT_PATH, &fs) == 0 &&
+              fs.f_blocks * fs.f_bsize == sizeof(pages),
+              "failed resize preserves the previous size");
+        close(ctx);
+    }
+    close(file);
+    unlink(TMPFS_MOUNT_PATH "/data");
+}
+
 static void apply_mount_attributes(int mountfd)
 {
     struct mount_attr attributes = {
         .attr_set =
             MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_STRICTATIME,
-        .attr_clr = MOUNT_ATTR__ATIME,
+        .attr_clr = MOUNT_ATTR__ATIME | MOUNT_ATTR_NOSYMFOLLOW,
     };
 
     errno = 0;
@@ -213,6 +265,7 @@ int main(void)
                 check((uint64_t)filesystem.f_blocks == expected_blocks,
                       "statfs preserves the 25% tmpfs size limit");
             }
+            check_tmpfs_reconfigure();
             close(tmpfs_mountfd);
         }
         if (syscall(SYS_umount2, TMPFS_MOUNT_PATH, 0) == 0) {

@@ -278,8 +278,19 @@ impl ProcessData {
     pub(crate) fn migrate_cgroup(
         &self,
         target: Arc<ax_cgroup::CgroupNode>,
+        namespace: &crate::cgroup::NamespaceRef,
     ) -> ax_cgroup::CgroupResult<()> {
-        self.cgroup.migrate(target)
+        self.cgroup.migrate(target, namespace)
+    }
+
+    /// Reserve a fork into an explicit target under the parent's membership transaction.
+    pub(crate) fn begin_cgroup_process_at(
+        &self,
+        target: Arc<ax_cgroup::CgroupNode>,
+        child: ax_cgroup::ProcessId,
+        namespace: &crate::cgroup::NamespaceRef,
+    ) -> ax_cgroup::CgroupResult<ax_cgroup::CgroupForkGuard> {
+        self.cgroup.begin_process_at(target, child, namespace)
     }
 
     /// Reserve one child task charge under this process transaction.
@@ -428,7 +439,8 @@ pub(crate) mod process_group_probe {
         ARMED.store(true, Ordering::Release);
         ProbeWindow {
             acquisitions: ACQUISITIONS.load(Ordering::Acquire),
-            acquisitions_with_irqs_disabled: ACQUISITIONS_WITH_IRQS_DISABLED.load(Ordering::Acquire),
+            acquisitions_with_irqs_disabled: ACQUISITIONS_WITH_IRQS_DISABLED
+                .load(Ordering::Acquire),
         }
     }
 

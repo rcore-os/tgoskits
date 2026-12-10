@@ -69,7 +69,10 @@ static PSEUDO_FILESYSTEMS: &[PseudoFilesystemType] = &[
             let task = current_user_task();
             let snapshot = task.as_thread().proc_data.namespace_snapshot();
             let root = snapshot.cgroup_ns.lock_irqsave().pin_root();
-            Ok(Box::new(NamespaceMount::Cgroup(root)))
+            Ok(Box::new(NamespaceMount::Cgroup(
+                root,
+                crate::cgroup::MountOptions::empty(),
+            )))
         },
     },
     PseudoFilesystemType {
@@ -188,18 +191,34 @@ impl MountConfigContext for BlockMount {
 
 enum NamespaceMount {
     Proc(PidNamespaceRef),
-    Cgroup(CgroupPin),
+    Cgroup(CgroupPin, crate::cgroup::MountOptions),
 }
 
 impl MountConfigContext for NamespaceMount {
-    fn configure(&mut self, _parameter: MountParameter<'_>) -> VfsResult<()> {
-        Err(VfsError::InvalidInput)
+    fn configure(&mut self, parameter: MountParameter<'_>) -> VfsResult<()> {
+        use crate::cgroup::MountOptions;
+        let Self::Cgroup(_, options) = self else {
+            return Err(VfsError::InvalidInput);
+        };
+        options.insert(match parameter {
+            MountParameter::Flag("nsdelegate") => MountOptions::NS_DELEGATE,
+            MountParameter::Flag("memory_recursiveprot") => MountOptions::MEMORY_RECURSIVE_PROT,
+            _ => return Err(VfsError::InvalidInput),
+        });
+        Ok(())
     }
 
     fn create(self: Box<Self>, request: MountRequest<'_>) -> VfsResult<Filesystem> {
         let filesystem = match *self {
             Self::Proc(namespace) => new_procfs(namespace),
-            Self::Cgroup(root) => new_cgroup2fs(root),
+            Self::Cgroup(root, options) => {
+                let ns = current_user_task()
+                    .as_thread()
+                    .proc_data
+                    .namespace_snapshot();
+                crate::cgroup::apply_mount_options(&ns, options)?;
+                new_cgroup2fs(root)
+            }
         };
         filesystem.set_readonly(request.readonly);
         Ok(filesystem)
@@ -266,7 +285,9 @@ impl MountConfigContext for MemoryMount {
             (MemoryStorage::Tmpfs(_), "gid") => {
                 self.owner.1 = value.parse().map_err(|_| VfsError::InvalidInput)?;
             }
-            (MemoryStorage::Tmpfs(limits), "size") => limits.size = Some(parse_tmpfs_size(value)?),
+            (MemoryStorage::Tmpfs(limits), "size") => {
+                limits.size = NonZeroU64::new(parse_tmpfs_size(value)?).map(NonZeroU64::get)
+            }
             (MemoryStorage::Tmpfs(limits), "nr_inodes") => {
                 let limit = parse_scaled_integer(value)?;
                 // Linux reserves 1024 bytes of inode accounting per entry.
@@ -322,17 +343,17 @@ impl MountConfigContext for DevPtsMount {
     }
 }
 
-fn parse_mode(value: &str) -> VfsResult<NodePermission> {
+pub(crate) fn parse_mode(value: &str) -> VfsResult<NodePermission> {
     let mode = u16::from_str_radix(value, 8).map_err(|_| VfsError::InvalidInput)?;
     NodePermission::from_bits(mode).ok_or(VfsError::InvalidInput)
 }
 
-fn parse_tmpfs_size(value: &str) -> VfsResult<u64> {
+pub(crate) fn parse_tmpfs_size(value: &str) -> VfsResult<u64> {
     const PAGE_SIZE: u64 = 4096;
 
     let bytes = if let Some(percent) = value.strip_suffix('%') {
         let percent = percent.parse::<u64>().map_err(|_| VfsError::InvalidInput)?;
-        if percent == 0 || percent > 100 {
+        if percent > 100 {
             return Err(VfsError::InvalidInput);
         }
         let total_pages = (ax_runtime::hal::mem::total_ram_size() as u64).div_ceil(PAGE_SIZE);
@@ -346,9 +367,6 @@ fn parse_tmpfs_size(value: &str) -> VfsResult<u64> {
         parse_scaled_integer(value)?
     };
 
-    if bytes == 0 {
-        return Err(VfsError::InvalidInput);
-    }
     bytes
         .checked_add(PAGE_SIZE - 1)
         .map(|size| size / PAGE_SIZE * PAGE_SIZE)

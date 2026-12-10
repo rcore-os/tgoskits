@@ -339,7 +339,7 @@ impl CloneArgs {
         };
         let mut cgroup_guard = match (child_kind, requested_cgroup) {
             (ax_cgroup::CgroupChildKind::Process, Some(target)) => {
-                crate::cgroup::begin_process_at(target, &identity)?
+                crate::cgroup::begin_process_at(old_proc_data, target, &identity)?
             }
             (kind, None) => crate::cgroup::begin_task(old_proc_data, &identity, kind)?,
             (ax_cgroup::CgroupChildKind::Thread, Some(_)) => {

@@ -8,9 +8,11 @@ use axfs_ng_vfs::{
 use axpoll::{IoEvents, Pollable};
 use linux_raw_sys::general::{
     AT_EMPTY_PATH, AT_NO_AUTOMOUNT, AT_RECURSIVE, AT_SYMLINK_NOFOLLOW, FSMOUNT_CLOEXEC,
-    FSOPEN_CLOEXEC, MOUNT_ATTR__ATIME, MOUNT_ATTR_NOATIME, MOUNT_ATTR_NODEV, MOUNT_ATTR_NOEXEC,
-    MOUNT_ATTR_NOSUID, MOUNT_ATTR_RDONLY, MOUNT_ATTR_STRICTATIME, MOVE_MOUNT_F_EMPTY_PATH, O_PATH,
-    OPEN_TREE_CLOEXEC, OPEN_TREE_CLONE, fsconfig_command,
+    FSOPEN_CLOEXEC, FSPICK_CLOEXEC, FSPICK_EMPTY_PATH, FSPICK_NO_AUTOMOUNT,
+    FSPICK_SYMLINK_NOFOLLOW, MOUNT_ATTR__ATIME, MOUNT_ATTR_NOATIME, MOUNT_ATTR_NODEV,
+    MOUNT_ATTR_NOEXEC, MOUNT_ATTR_NOSUID, MOUNT_ATTR_NOSYMFOLLOW, MOUNT_ATTR_RDONLY,
+    MOUNT_ATTR_STRICTATIME, MOVE_MOUNT_F_EMPTY_PATH, O_PATH, OPEN_TREE_CLOEXEC, OPEN_TREE_CLONE,
+    fsconfig_command,
 };
 
 use crate::{
@@ -130,8 +132,10 @@ enum MountPhase {
         source: Option<String>,
     },
     Reconfiguring {
-        filesystem: Filesystem,
-        readonly: bool,
+        root: Location,
+        picked: bool,
+        readonly: Option<bool>,
+        tmpfs_size: Option<u64>,
     },
     Failed,
 }
@@ -157,8 +161,25 @@ impl MountPhase {
                 }
                 parameter => backend.configure(parameter)?,
             },
-            Self::Reconfiguring { readonly, .. } => match parameter {
-                MountParameter::Flag("ro") => *readonly = true,
+            Self::Reconfiguring {
+                root,
+                readonly,
+                tmpfs_size,
+                ..
+            } => match parameter {
+                MountParameter::Flag("ro") => *readonly = Some(true),
+                MountParameter::Flag("rw") => *readonly = Some(false),
+                MountParameter::Value { key: "size", value }
+                    if root.filesystem().name() == "tmpfs" =>
+                {
+                    *tmpfs_size = Some(crate::pseudofs::parse_tmpfs_size(value)?);
+                }
+                MountParameter::Value { key: "mode", value }
+                    if root.filesystem().name() == "tmpfs" =>
+                {
+                    // Linux validates tmpfs mode on reconfiguration but keeps the existing inode mode.
+                    crate::pseudofs::parse_mode(value)?;
+                }
                 _ => return Err(StarryError::InvalidInput),
             },
             _ => return Err(StarryError::ResourceBusy),
@@ -188,17 +209,55 @@ impl MountPhase {
         Ok(())
     }
 
-    fn reconfigure(&mut self) -> StarryResult<()> {
+    fn reconfigure(&mut self, current: &crate::task::UserTaskRef) -> StarryResult<()> {
         let Self::Reconfiguring {
-            filesystem,
+            root,
             readonly,
+            picked,
+            tmpfs_size,
         } = self
         else {
             return Err(StarryError::ResourceBusy);
         };
-        if *readonly {
-            filesystem.set_readonly(true);
-            *readonly = false;
+        // New contexts that select an existing instance or expand its writes
+        // require host superblock authority until VFS tracks its user namespace.
+        let needs_initial_admin = *picked || *readonly == Some(false) || tmpfs_size.is_some();
+        if needs_initial_admin
+            && !current
+                .as_thread()
+                .proc_data
+                .namespace_snapshot()
+                .in_initial_user_ns()
+        {
+            *self = Self::Failed;
+            return Err(StarryError::OperationNotPermitted);
+        }
+        // A picked superblock may have open writers. Until the VFS can drain
+        // them atomically, keep its current write access on a read-only request.
+        if *picked && *readonly == Some(true) {
+            if !root.mountpoint().is_filesystem_readonly() {
+                *self = Self::Failed;
+                return Err(StarryError::OperationNotSupported);
+            }
+            *readonly = None;
+        }
+        if *readonly == Some(false)
+            && let Err(error) = root.filesystem().remount_read_write()
+        {
+            *self = Self::Failed;
+            return Err(error.into());
+        }
+        if let Some(size) = tmpfs_size.take()
+            && let Err(error) = axfs_backends::memory::MemoryFs::reconfigure_tmpfs_size(
+                root.entry(),
+                core::num::NonZeroU64::new(size),
+            )
+        {
+            *self = Self::Failed;
+            return Err(error.into());
+        }
+        if let Some(readonly) = readonly.take() {
+            root.mountpoint().set_filesystem_readonly(readonly);
         }
         Ok(())
     }
@@ -261,6 +320,43 @@ pub fn sys_fsopen(
     .map(|fd| fd as isize)
 }
 
+pub fn sys_fspick(
+    current: &crate::task::UserTaskRef,
+    dirfd: i32,
+    path: *const c_char,
+    flags: u32,
+) -> StarryResult<isize> {
+    let credentials = current.as_thread().cred();
+    if !credentials.has_cap_sys_admin() {
+        return Err(StarryError::OperationNotPermitted);
+    }
+    if flags & !(FSPICK_CLOEXEC | FSPICK_SYMLINK_NOFOLLOW | FSPICK_NO_AUTOMOUNT | FSPICK_EMPTY_PATH)
+        != 0
+    {
+        return Err(StarryError::InvalidInput);
+    }
+    let mut at_flags = 0;
+    if flags & FSPICK_SYMLINK_NOFOLLOW != 0 {
+        at_flags |= AT_SYMLINK_NOFOLLOW;
+    }
+    if flags & FSPICK_EMPTY_PATH != 0 {
+        at_flags |= AT_EMPTY_PATH;
+    }
+    let path = vm_load_string(current, path)?;
+    let root = resolve_mount_path(dirfd, &path, at_flags, &credentials)?;
+    if !root.is_root_of_mount() {
+        return Err(StarryError::InvalidInput);
+    }
+    MountContext(Mutex::new(MountPhase::Reconfiguring {
+        root,
+        picked: true,
+        readonly: None,
+        tmpfs_size: None,
+    }))
+    .add_to_fd_table(flags & FSPICK_CLOEXEC != 0)
+    .map(|fd| fd as isize)
+}
+
 pub fn sys_fsconfig(
     current: &crate::task::UserTaskRef,
     fs_fd: i32,
@@ -304,7 +400,7 @@ pub fn sys_fsconfig(
             if command == fsconfig_command::FSCONFIG_CMD_CREATE as u32 {
                 phase.create()
             } else {
-                phase.reconfigure()
+                phase.reconfigure(current)
             }
         }
         _ => Err(StarryError::OperationNotSupported),
@@ -341,14 +437,34 @@ pub fn sys_fsmount(
             atime: AtimePolicy::Relative,
         },
     );
-    let filesystem = filesystem.clone();
+    let root = mount.root_location();
     let fd = Directory::new_detached_mount(mount, O_PATH)?
         .add_to_fd_table(flags & FSMOUNT_CLOEXEC != 0)?;
     *phase = MountPhase::Reconfiguring {
-        filesystem,
-        readonly: false,
+        root,
+        picked: false,
+        readonly: None,
+        tmpfs_size: None,
     };
     Ok(fd as isize)
+}
+
+fn resolve_mount_path(
+    dirfd: i32,
+    path: &str,
+    at_flags: u32,
+    credentials: &crate::task::Cred,
+) -> StarryResult<Location> {
+    let policy = super::PosixCredPolicy(credentials);
+    resolve_at_checked(dirfd, Some(path), at_flags, |directory| {
+        ax_fs_ng::FsContext::check_permission(
+            directory,
+            &policy,
+            axfs_ng_vfs::NodePermission::OTHER_EXEC,
+        )
+    })?
+    .into_file()
+    .ok_or(StarryError::InvalidInput)
 }
 
 pub fn sys_open_tree(
@@ -373,16 +489,7 @@ pub fn sys_open_tree(
         return Err(StarryError::OperationNotPermitted);
     }
     let path = vm_load_string(current, path)?;
-    let mutation = super::PosixCredPolicy(&credentials);
-    let location = resolve_at_checked(dirfd, Some(&path), flags, |directory| {
-        ax_fs_ng::FsContext::check_permission(
-            directory,
-            &mutation,
-            axfs_ng_vfs::NodePermission::OTHER_EXEC,
-        )
-    })?
-    .into_file()
-    .ok_or(StarryError::InvalidInput)?;
+    let location = resolve_mount_path(dirfd, &path, flags, &credentials)?;
     let is_dir = location.is_dir();
     let detached = clone
         .then(|| location.clone_detached_mount(recursive))
@@ -437,7 +544,7 @@ pub fn sys_move_mount(
 ///
 /// The supported boundary is an existing mount root referenced by a directory
 /// fd and an empty path. Mount propagation, idmapped mounts, recursive changes,
-/// and `MOUNT_ATTR_NOSYMFOLLOW` remain explicit `EINVAL` paths.
+/// and setting `MOUNT_ATTR_NOSYMFOLLOW` remain explicit `EINVAL` paths.
 pub fn sys_mount_setattr(
     current: &crate::task::UserTaskRef,
     dirfd: i32,
@@ -481,10 +588,12 @@ struct MountAttributeUpdate {
 }
 
 fn parse_mount_attributes(attributes: &MountAttr) -> StarryResult<MountAttributeUpdate> {
+    // No Starry mount sets NOSYMFOLLOW. Clearing it preserves normal symlink lookup.
+    let clearable = SUPPORTED_MOUNT_SETATTR_ATTRIBUTES | u64::from(MOUNT_ATTR_NOSYMFOLLOW);
     if attributes.propagation != 0
         || attributes.userns_fd != 0
         || attributes.attr_set & !SUPPORTED_MOUNT_SETATTR_ATTRIBUTES != 0
-        || attributes.attr_clr & !SUPPORTED_MOUNT_SETATTR_ATTRIBUTES != 0
+        || attributes.attr_clr & !clearable != 0
     {
         return Err(StarryError::InvalidInput);
     }

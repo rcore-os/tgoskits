@@ -19,7 +19,8 @@ pub use axfs_ng_vfs::tree::{
     SimpleFile, SimpleFileOperation, SimpleFileOps, SimpleFs, SimpleFsNode, SimpleSymlink,
     SpecialFsFile,
 };
-use axfs_ng_vfs::{AllowAllPolicy, DirEntry, Filesystem, NodePermission};
+use axfs_ng_vfs::{AllowAllPolicy, DirEntry, Filesystem, MetadataUpdate, NodePermission};
+pub(crate) use mount_types::{parse_mode, parse_tmpfs_size};
 
 pub(crate) use self::mount_types::mqueue_device;
 use crate::StarryResult;
@@ -56,7 +57,14 @@ pub fn mount_all() -> StarryResult<()> {
     let devtmpfs = dev::new_devfs(root_mount_device)?;
     mount_at(&fs, "/dev", devtmpfs.clone())?;
 
-    mount_at(&fs, "/dev/shm", axfs_backends::memory::tmpfs())?;
+    let page_size = ax_memory_addr::PAGE_SIZE_4K;
+    let shm_size = (ax_runtime::hal::mem::total_ram_size() / page_size / 2 * page_size) as u64;
+    let shm = axfs_backends::memory::tmpfs_with_limits(Some(shm_size), None);
+    shm.root_dir().update_metadata(MetadataUpdate {
+        mode: Some(NodePermission::from_bits_truncate(0o1777)),
+        ..Default::default()
+    })?;
+    mount_at(&fs, "/dev/shm", shm)?;
     mount_at(&fs, "/tmp", axfs_backends::memory::tmpfs())?;
 
     let mqueue = mqueue::new_mqueuefs();

@@ -164,7 +164,7 @@ int main(void)
     CHECK(mkdir(CGROUP2_PATH, 0755) == 0 || errno == EEXIST,
           "create cgroup2 mountpoint");
     errno = 0;
-    int mount_result = mount("none", CGROUP2_PATH, "cgroup2", 0, NULL);
+    int mount_result = mount("none", CGROUP2_PATH, "cgroup2", 0, "nsdelegate");
     CHECK(mount_result == 0, "mount cgroup2");
     if (mount_result != 0) {
         return 1;
@@ -300,6 +300,24 @@ int main(void)
           "child exit releases one pids charge");
     CHECK(read_number(CHILD_PATH "/pids.peak") == 2,
           "child exit does not lower pids.peak");
+    int outer_limit = open(CHILD_PATH "/pids.max", O_WRONLY | O_APPEND | O_CLOEXEC);
+    CHECK(outer_limit >= 0, "open pids.max in the parent namespace");
+    pid_t delegate = fork();
+    if (delegate == 0) {
+        if (unshare(CLONE_NEWCGROUP) != 0) {
+            _exit(1);
+        }
+        expect_write_errno(CHILD_PATH "/pids.max", "3", EPERM,
+                           "delegated namespace root protects its pids limit");
+        CHECK(write(outer_limit, "2", 1) == 1,
+              "inherited pids.max descriptor retains its opening namespace");
+        _exit(fail_count ? 1 : 0);
+    }
+    int delegate_status;
+    CHECK(delegate > 0 && waitpid(delegate, &delegate_status, 0) == delegate &&
+          WIFEXITED(delegate_status) && WEXITSTATUS(delegate_status) == 0,
+          "nsdelegate applies to the opening cgroup namespace");
+    close(outer_limit);
     CHECK(write_text(CGROUP2_PATH "/cgroup.procs", "0") == 0,
           "echo 0 returns current process to root");
     CHECK(read_number(CHILD_PATH "/pids.current") == 0,

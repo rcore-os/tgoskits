@@ -13,6 +13,11 @@ use crate::{file::cache::CachedFile, io_error_to_vfs_error, vfs_error_to_io_erro
 /// Bounds the kernel copy of one write to a packet node.
 pub const MAX_PACKET_RECORD: usize = 1 << 17;
 
+/// Appending through an open description may require state captured at open.
+pub trait OpenedAppendIo {
+    fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)>;
+}
+
 /// I/O selected when an operating system opens a special inode.
 pub trait OpenedFileIo: Send + Sync {
     fn len(&self) -> VfsResult<u64>;
@@ -20,12 +25,25 @@ pub trait OpenedFileIo: Send + Sync {
         self.len().map(|len| len == 0)
     }
     fn flags(&self) -> NodeFlags;
+    fn append_io(&self) -> VfsResult<&dyn OpenedAppendIo> {
+        Err(VfsError::InvalidInput)
+    }
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize>;
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize>;
     fn sync(&self, data_only: bool) -> VfsResult<()>;
 }
 
+impl OpenedAppendIo for Location {
+    fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
+        self.entry().as_file()?.append(buf)
+    }
+}
+
 impl OpenedFileIo for Location {
+    fn append_io(&self) -> VfsResult<&dyn OpenedAppendIo> {
+        Ok(self)
+    }
+
     fn len(&self) -> VfsResult<u64> {
         Location::len(self)
     }
@@ -200,48 +218,49 @@ impl FileBackend {
 
     /// Appends `src` to the end of the file. Returns `(bytes_written, new_end)`.
     pub fn append(&self, mut src: impl Read + IoBuf) -> VfsResult<(usize, u64)> {
-        match self {
-            Self::Cached(cached) => cached
-                .append_with_completion(src, |written| Self::finish_cached_write(cached, written)),
-            Self::Opened { .. } => Err(VfsError::InvalidInput),
-            Self::Direct(loc) => {
-                if loc.flags().contains(NodeFlags::PACKET) {
-                    let record = Self::stage_record(src)?;
-                    return loc.entry().as_file()?.append(&record);
-                }
-                let mut total = 0;
-                let mut end = loc.entry().as_file()?.len()?;
-                while src.remaining() > 0 {
-                    let chunk = src.remaining().min(ax_io::DEFAULT_BUF_SIZE);
-                    let written = match src
-                        .write_to(&mut ax_io::write_fn(|buf| {
-                            loc.entry()
-                                .as_file()
-                                .map_err(vfs_error_to_io_error)?
-                                .append(buf)
-                                .map_err(vfs_error_to_io_error)
-                                .map(|(n, offset)| {
-                                    end = offset;
-                                    n
-                                })
-                        }))
-                        .map_err(io_error_to_vfs_error)
-                    {
-                        Ok(written) => written,
-                        Err(VfsError::WouldBlock) if total > 0 => break,
-                        Err(err) => return Err(err),
-                    };
-                    if written == 0 {
-                        break;
-                    }
-                    total += written;
-                    if written < chunk {
-                        break;
-                    }
-                }
-                Ok((total, end))
+        let io: &dyn OpenedFileIo = match self {
+            Self::Cached(cached) => {
+                return cached.append_with_completion(src, |written| {
+                    Self::finish_cached_write(cached, written)
+                });
+            }
+            Self::Opened { io, .. } => io.as_ref(),
+            Self::Direct(location) => location,
+        };
+        let append_io = io.append_io()?;
+        if io.flags().contains(NodeFlags::PACKET) {
+            let record = Self::stage_record(src)?;
+            return append_io.append(&record);
+        }
+        let mut total = 0;
+        let mut end = io.len()?;
+        while src.remaining() > 0 {
+            let chunk = src.remaining().min(ax_io::DEFAULT_BUF_SIZE);
+            let written = match src
+                .write_to(&mut ax_io::write_fn(|buf| {
+                    append_io
+                        .append(buf)
+                        .map_err(vfs_error_to_io_error)
+                        .map(|(n, offset)| {
+                            end = offset;
+                            n
+                        })
+                }))
+                .map_err(io_error_to_vfs_error)
+            {
+                Ok(written) => written,
+                Err(VfsError::WouldBlock) if total > 0 => break,
+                Err(err) => return Err(err),
+            };
+            if written == 0 {
+                break;
+            }
+            total += written;
+            if written < chunk {
+                break;
             }
         }
+        Ok((total, end))
     }
 
     fn finish_cached_write(cached: &CachedFile, written: usize) -> VfsResult<()> {
