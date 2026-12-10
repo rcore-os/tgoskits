@@ -7,7 +7,7 @@
 use alloc::{borrow::Cow, sync::Arc};
 use core::{
     cell::UnsafeCell,
-    ffi::{c_int, c_ulong, c_void},
+    ffi::{c_int, c_void},
     mem, ptr,
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
@@ -25,13 +25,13 @@ use drm_kapi::{
 use kdrm_core::{
     drm_file_types::DrmFile,
     drm_file_upstream::{drm_open_minor_index, drm_poll, drm_read_kernel_to, drm_release},
-    drm_ioctl_upstream::drm_ioctl,
     drm_lease_upstream::{LeaseFileOps, LesseeFileSetup, install_lease_file_ops},
 };
 use linux_raw_sys::general::{O_ACCMODE, O_CLOEXEC, O_NONBLOCK, O_RDONLY, O_WRONLY};
 
 use crate::{
     StarryError, StarryResult,
+    compat::drm::{self, errno_from_linux},
     device::DeviceDriver,
     file::{
         File as KernelFile, FileDescriptor, FileDescriptorReservation, FileLike, IoDst, IoSrc,
@@ -398,18 +398,6 @@ pub(super) fn linux_poll_events(mask: u32) -> IoEvents {
     events
 }
 
-fn errno_from_linux(result: i32) -> StarryError {
-    let errno = result.saturating_neg();
-    if errno == drm_kapi::config::ERESTARTSYS {
-        // ERESTARTSYS is an internal Linux syscall-exit code. Let Starry's
-        // signal-return path turn it into EINTR or restart the ioctl according
-        // to the installed handler's SA_RESTART flag.
-        StarryError::Interrupted
-    } else {
-        StarryError::from(crate::Errno::new(errno))
-    }
-}
-
 impl Pollable for Card0File {
     fn poll(&self) -> IoEvents {
         self.poll_events()
@@ -491,15 +479,16 @@ impl FileLike for Card0File {
         self.base.path()
     }
 
-    fn ioctl(&self, _current: &UserTaskRef, cmd: u32, arg: usize) -> StarryResult<usize> {
-        // SAFETY: The VFS ioctl syscall validates the calling task context;
-        // kdrm-core performs UAPI copy/permission checks and dispatches only
-        // the ioctl registered by the common DRM driver.
-        let result = unsafe { drm_ioctl(self.raw(), cmd, arg as c_ulong) };
-        if result < 0 {
-            Err(errno_from_linux(result))
-        } else {
-            Ok(result as usize)
+    fn ioctl(&self, current: &UserTaskRef, cmd: u32, arg: usize) -> StarryResult<usize> {
+        // SAFETY: The open file owns its DRM session until Drop, and the VFS
+        // supplies the currently executing user task for this syscall.
+        unsafe {
+            drm::ioctl(
+                current,
+                (*self.raw()).private_data.cast::<DrmFile>(),
+                cmd,
+                arg,
+            )
         }
     }
 

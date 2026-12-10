@@ -6,15 +6,23 @@
 //! sizing rules, drm_ioctl_permit, and core ioctl implementations:
 //! VERSION, GET_CAP, SET_CLIENT_CAP, GET_UNIQUE, SET_VERSION, GET_CLIENT, GET_STATS.
 
-use core::ffi::{c_char, c_uint, c_ulong, c_void};
+use alloc::vec::Vec;
+#[cfg(test)]
+use core::ffi::c_ulong;
+use core::{
+    ffi::{c_char, c_uint, c_void},
+    slice,
+    sync::atomic::Ordering,
+};
 
+#[cfg(test)]
+use drm_kapi::types::File;
 use drm_kapi::{
     config::{CAP_SYS_ADMIN, EFAULT, EINVAL, ENODEV, ENOMEM, ENOTTY, EOPNOTSUPP, GFP_KERNEL},
     kernel_services::{capable, current_pid_vnr},
     memory::{kfree, kmalloc},
     mm_native::{copy_from_user, copy_to_user},
     mutex::{mutex_lock, mutex_unlock},
-    types::File,
 };
 
 const IOC_IN: u32 = 1 << 30;
@@ -1076,167 +1084,149 @@ pub static DRM_IOCTLS: &[DrmIoctlDesc] = &[
     ),
 ];
 
-// upstream: drivers/gpu/drm/drm_ioctl.c drm_ioctl_kernel()
-#[unsafe(no_mangle)]
-/// # Safety
+/// Dispatch one Linux DRM ioctl on an open session. The caller owns the
+/// transport for the top-level payload; the existing DRM handlers still own
+/// the interpretation of its fields, including any nested user pointers.
 ///
-/// - If `filp` is null or `(*filp).private_data` is null, returns `-EINVAL`.
-/// - If non-null, `filp` must point to an open, live `File` whose `private_data` points to an
-///   initialized `DrmFile` with valid `minor` and `dev` backpointers.
-/// - `func` must be an ioctl dispatch function conforming to `DrmIoctlFn`.
-/// - `kdata` must point to a kernel buffer sufficiently sized and aligned for the requirements
-///   of `func`.
-pub unsafe extern "C" fn drm_ioctl_kernel(
-    filp: *mut File,
-    func: DrmIoctlFn,
-    kdata: *mut c_void,
-    flags: u32,
+/// `read` and `write` copy exactly the provided prefix, returning false on a
+/// fault. Neither is called for an empty prefix.
+///
+/// # Safety
+/// If non-null, `file_priv` must point to a live, initialized DRM session
+/// with valid `minor` and `dev` backpointers. It and its driver ioctl table
+/// must remain live and unchanged in identity through both copies and
+/// dispatch. The calling context must support running the registered
+/// handler (including any nested user copies or waits).
+pub unsafe fn dispatch_ioctl(
+    file_priv: *mut DrmFile,
+    cmd: u32,
+    read: impl FnOnce(&mut [u8]) -> bool,
+    write: impl FnOnce(&[u8]) -> bool,
 ) -> i32 {
-    if filp.is_null() {
+    if file_priv.is_null() {
         return -EINVAL;
     }
-    // SAFETY: `filp` is verified non-null above.
-    // - `(*filp).private_data` is null-checked; if non-null, it points to a live `DrmFile`.
-    // - `(*(*file_priv).minor).dev` is assumed valid for an initialized DRM open file.
-    // - `(*dev).unplugged` is an atomic load with Acquire ordering.
-    // - `drm_ioctl_permit` performs permission checks on `file_priv`.
-    // - `func` is a function pointer adhering to `DrmIoctlFn`, invoked with valid `dev`, `kdata`, and `file_priv`.
-    unsafe {
-        let file_priv = (*filp).private_data.cast::<DrmFile>();
-        if file_priv.is_null() {
-            return -EINVAL;
-        }
-        let dev = (*(*file_priv).minor).dev;
-        if (*dev).unplugged.load(core::sync::atomic::Ordering::Acquire) {
-            return -ENODEV;
-        }
-        let ret = drm_ioctl_permit(flags, file_priv);
-        if ret != 0 {
-            return ret;
-        }
-        func(dev, kdata, file_priv)
+    // SAFETY: The caller retains the live session, minor, and device.
+    let dev = unsafe { (*(*file_priv).minor).dev };
+    // SAFETY: `dev` stays live through dispatch.
+    if unsafe { (*dev).unplugged.load(Ordering::Acquire) } {
+        return -ENODEV;
     }
-}
-
-// upstream: drivers/gpu/drm/drm_ioctl.c drm_ioctl()
-#[unsafe(no_mangle)]
-/// # Safety
-///
-/// - If `filp` is null, returns `-EINVAL`.
-/// - If non-null, `filp` must point to an open, live `File` whose `private_data` points to an
-///   initialized `DrmFile` with valid `minor` and `dev` pointers.
-/// - If the ioctl command transfers data (`IOC_IN` / `IOC_OUT`), `arg` must be a valid user-space
-///   virtual address accessible to `copy_from_user` and `copy_to_user` for the payload length.
-pub unsafe extern "C" fn drm_ioctl(filp: *mut File, cmd: c_uint, arg: c_ulong) -> i32 {
-    if filp.is_null() {
-        return -EINVAL;
+    if (cmd >> 8) & 0xff != u32::from(b'd') {
+        return -ENOTTY; // Another device's ioctl namespace.
     }
-    // SAFETY: `filp` is checked non-null above.
-    // - `(*filp).private_data` is cast and null-checked, yielding a live `DrmFile`.
-    // - `(*(*file_priv).minor).dev` is valid for an open DRM file; `(*dev).unplugged` is loaded atomically.
-    // - `desc` is resolved from either static table `DRM_IOCTLS` or driver-specific table `(*dev).driver.ioctls`.
-    // - `(*desc).func` is checked non-null before transmute to `DrmIoctlFn`.
-    // - `kdata` points either to 16-byte aligned local stack buffer `stack` or to memory allocated via `kmalloc`.
-    // - `copy_from_user` and `copy_to_user` safely perform user-space memory access for `arg`.
-    // - `core::ptr::write_bytes` zeroes trailing uncopied kernel buffer space up to `ksize`.
-    // - If dynamically allocated via `kmalloc`, `kdata` is freed via `kfree` on all exit paths.
-    unsafe {
-        let file_priv = (*filp).private_data.cast::<DrmFile>();
-        if file_priv.is_null() {
-            return -EINVAL;
-        }
-        let dev = (*(*file_priv).minor).dev;
-        if (*dev).unplugged.load(core::sync::atomic::Ordering::Acquire) {
-            return -ENODEV;
-        }
+    let nr = cmd & 0xff;
+    let is_driver = (0x40..0xa0).contains(&nr);
 
-        if (cmd >> 8) & 0xff != u32::from(b'd') {
-            return -ENOTTY; // Another device's ioctl namespace.
-        }
-        let nr = cmd & 0xff;
-        let is_driver = (0x40..0xa0).contains(&nr);
-
-        let desc: *const DrmIoctlDesc = if is_driver {
-            let idx = (nr - 0x40) as usize;
-            if let Some(driver) = (*dev).driver.as_ref() {
-                if idx < driver.num_ioctls as usize && !driver.ioctls.is_null() {
-                    driver.ioctls.add(idx)
-                } else {
-                    return -EINVAL;
-                }
+    let desc = if is_driver {
+        let idx = (nr - 0x40) as usize;
+        // SAFETY: The live device retains its registered driver and table.
+        if let Some(driver) = unsafe { (*dev).driver.as_ref() } {
+            if idx < driver.num_ioctls as usize && !driver.ioctls.is_null() {
+                // SAFETY: The registered table is non-null and `idx` is in bounds.
+                unsafe { &*driver.ioctls.add(idx) }
             } else {
                 return -EINVAL;
             }
         } else {
-            let mut found: *const DrmIoctlDesc = core::ptr::null();
-            for item in DRM_IOCTLS.iter() {
-                if (item.cmd & 0xff) == nr {
-                    found = item;
-                    break;
-                }
-            }
-            if found.is_null() {
-                return -EINVAL;
-            }
-            found
-        };
-
-        // upstream: drm_ioctl(): `if (unlikely(!func))` -> -EINVAL before any copy.
-        // Driver tables may contain zeroed gaps (designated-initializer holes).
-        if (*desc).func.is_null() {
             return -EINVAL;
         }
-        let func: DrmIoctlFn = core::mem::transmute((*desc).func);
-        let drv_size = ((*desc).cmd >> 16) & 0x3fff;
-        let mut in_size = (cmd >> 16) & 0x3fff;
-        let mut out_size = in_size;
-        if ((*desc).cmd & (IOC_IN | IOC_OUT)) != 0 {
-            if (cmd & (*desc).cmd & IOC_IN) == 0 {
-                in_size = 0;
-            }
-            if (cmd & (*desc).cmd & IOC_OUT) == 0 {
-                out_size = 0;
-            }
-        }
-        let ksize = drv_size.max(in_size).max(out_size) as usize;
-
-        // Handlers reinterpret the buffer as their UAPI struct, so give it the
-        // 16-byte alignment the C ABI gives Linux's `char stack_kdata[128]`.
-        #[repr(C, align(16))]
-        struct StackKdata([u8; 128]);
-        let mut stack = StackKdata([0; 128]);
-        let stack_ptr = stack.0.as_mut_ptr();
-        let kdata = if ksize <= stack.0.len() {
-            stack_ptr
-        } else {
-            kmalloc(ksize, GFP_KERNEL).cast::<u8>()
+    } else {
+        let Some(desc) = DRM_IOCTLS.iter().find(|item| (item.cmd & 0xff) == nr) else {
+            return -EINVAL;
         };
-        if kdata.is_null() {
+        desc
+    };
+
+    // upstream: drm_ioctl(): `if (unlikely(!func))` -> -EINVAL before any copy.
+    // Driver tables may contain zeroed gaps (designated-initializer holes).
+    if desc.func.is_null() {
+        return -EINVAL;
+    }
+    // SAFETY: A non-null registered descriptor contains a `DrmIoctlFn`.
+    let func: DrmIoctlFn = unsafe { core::mem::transmute(desc.func) };
+    let drv_size = (desc.cmd >> 16) & 0x3fff;
+    let mut in_size = (cmd >> 16) & 0x3fff;
+    let mut out_size = in_size;
+    if (desc.cmd & (IOC_IN | IOC_OUT)) != 0 {
+        if (cmd & desc.cmd & IOC_IN) == 0 {
+            in_size = 0;
+        }
+        if (cmd & desc.cmd & IOC_OUT) == 0 {
+            out_size = 0;
+        }
+    }
+    let ksize = drv_size.max(in_size).max(out_size) as usize;
+
+    // The handlers cast the payload to their UAPI struct. Preserve the
+    // 128-byte stack fast path and provide 16-byte alignment on both paths.
+    const BLOCK_SIZE: usize = 128;
+    #[derive(Clone, Copy)]
+    #[repr(C, align(16))]
+    struct AlignedBlock([u8; BLOCK_SIZE]);
+
+    let mut stack = AlignedBlock([0; BLOCK_SIZE]);
+    let mut heap = Vec::<AlignedBlock>::new();
+    let data = if ksize <= BLOCK_SIZE {
+        &mut stack.0[..ksize]
+    } else {
+        let blocks = ksize.div_ceil(BLOCK_SIZE);
+        if heap.try_reserve_exact(blocks).is_err() {
             return -ENOMEM;
         }
+        heap.resize(blocks, AlignedBlock([0; BLOCK_SIZE]));
+        // SAFETY: AlignedBlock contains exactly BLOCK_SIZE initialized bytes
+        // with no padding. `ksize` is bounded by the allocated block count.
+        unsafe { slice::from_raw_parts_mut(heap.as_mut_ptr().cast::<u8>(), ksize) }
+    };
 
-        if in_size > 0 && copy_from_user(kdata.cast(), arg as *const c_void, in_size as usize) != 0
-        {
-            if kdata != stack_ptr {
-                kfree(kdata.cast::<c_void>());
-            }
-            return -EFAULT;
+    if in_size != 0 && !read(&mut data[..in_size as usize]) {
+        return -EFAULT;
+    }
+
+    // Recheck unplug after the potentially faultable copy, then check access
+    // before calling the handler, as on the old drm_ioctl_kernel path.
+    // SAFETY: `dev` and `file_priv` still belong to the live open session.
+    let permitted = unsafe {
+        if (*dev).unplugged.load(Ordering::Acquire) {
+            -ENODEV
+        } else {
+            drm_ioctl_permit(desc.flags, file_priv)
         }
-        if ksize > (in_size as usize) {
-            core::ptr::write_bytes(kdata.add(in_size as usize), 0, ksize - in_size as usize);
-        }
+    };
+    let result = if permitted == 0 {
+        // SAFETY: The registered handler matches this descriptor; the
+        // initialized, aligned buffer is at least its declared payload size.
+        unsafe { func(dev, data.as_mut_ptr().cast(), file_priv) }
+    } else {
+        permitted
+    };
 
-        let mut ret = drm_ioctl_kernel(filp, func, kdata.cast(), (*desc).flags);
+    // Linux copies the output prefix even if the handler or permission
+    // check failed, and a copyout fault overrides that result.
+    if out_size != 0 && !write(&data[..out_size as usize]) {
+        -EFAULT
+    } else {
+        result
+    }
+}
 
-        if out_size > 0 && copy_to_user(arg as *mut c_void, kdata.cast(), out_size as usize) != 0 {
-            ret = -EFAULT;
-        }
-
-        if kdata != stack_ptr {
-            kfree(kdata.cast::<c_void>());
-        }
-
-        ret
+// Preserve the existing core tests' transport without publishing it to
+// kernel consumers; production dispatch takes the session and OS copy ops.
+#[cfg(test)]
+unsafe fn drm_ioctl(filp: *mut File, cmd: c_uint, arg: c_ulong) -> i32 {
+    if filp.is_null() {
+        return -EINVAL;
+    }
+    // SAFETY: The test owns a live File and its DRM session. The usercopy
+    // closures use only the initialized buffer ranges supplied by dispatch.
+    unsafe {
+        dispatch_ioctl(
+            (*filp).private_data.cast::<DrmFile>(),
+            cmd,
+            |dst| copy_from_user(dst.as_mut_ptr().cast(), arg as *const c_void, dst.len()) == 0,
+            |src| copy_to_user(arg as *mut c_void, src.as_ptr().cast(), src.len()) == 0,
+        )
     }
 }
 
