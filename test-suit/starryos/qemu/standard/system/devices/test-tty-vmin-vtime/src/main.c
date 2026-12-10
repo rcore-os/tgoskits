@@ -33,9 +33,12 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
@@ -149,6 +152,62 @@ static void report(const char *name, int ok, ssize_t ret, int interrupted,
     snprintf(detail, sizeof detail, "ret=%zd interrupted=%d elapsed=%ldms",
              ret, interrupted, elapsed);
     check(name, ok, detail);
+}
+
+// Legacy AIO (io_submit) ABI. Starry executes tty requests through the same
+// line discipline as read(2), so these cases must observe VMIN/VTIME too.
+typedef unsigned long aio_context_t;
+
+struct io_event {
+    uint64_t data;
+    uint64_t obj;
+    int64_t res;
+    int64_t res2;
+};
+
+struct iocb {
+    uint64_t aio_data;
+    uint32_t aio_key;
+    uint32_t aio_rw_flags;
+    uint16_t aio_lio_opcode;
+    int16_t aio_reqprio;
+    uint32_t aio_fildes;
+    uint64_t aio_buf;
+    uint64_t aio_nbytes;
+    int64_t aio_offset;
+    uint64_t aio_reserved2;
+    uint32_t aio_flags;
+    uint32_t aio_resfd;
+};
+
+#define IOCB_CMD_PREAD 0
+
+static long aio_setup(aio_context_t *ctx)
+{
+    return syscall(SYS_io_setup, 8, ctx);
+}
+
+static long aio_submit_read(aio_context_t ctx, struct iocb *cb, int fd,
+                            char *buf, size_t len, uint64_t data)
+{
+    memset(cb, 0, sizeof *cb);
+    cb->aio_data = data;
+    cb->aio_lio_opcode = IOCB_CMD_PREAD;
+    cb->aio_fildes = (uint32_t)fd;
+    cb->aio_buf = (uint64_t)(uintptr_t)buf;
+    cb->aio_nbytes = (uint64_t)len;
+    cb->aio_offset = 0;
+    struct iocb *list[1] = {cb};
+    return syscall(SYS_io_submit, ctx, 1, list);
+}
+
+// Wait for one completion, bounded so a lost wakeup fails the case instead of
+// hanging the whole grouped suite.
+static long aio_wait_one(aio_context_t ctx, struct io_event *event)
+{
+    struct timespec timeout = {5, 0};
+    memset(event, 0, sizeof *event);
+    return syscall(SYS_io_getevents, ctx, 1, 1, event, &timeout);
 }
 
 int main(void)
@@ -389,6 +448,150 @@ int main(void)
                    !interrupted && ret == 3 && memcmp(buf, "ABC", 3) == 0 &&
                        elapsed >= 900,
                    ret, interrupted, elapsed);
+        }
+    }
+
+    // 10. Linux keeps the bytes already copied to the user buffer when a later
+    //     chunk hits a copy fault.  The first six buffer bytes end exactly at a
+    //     page boundary; six prefetched bytes satisfy that prefix and the last
+    //     two bytes live on an inaccessible page.  The delayed 'G' forces a
+    //     second inner read whose copy faults, so a correct implementation
+    //     returns the six-byte prefix instead of -EFAULT.
+    drain();
+    {
+        long page = sysconf(_SC_PAGESIZE);
+        char *area = mmap(NULL, (size_t)page * 2, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (set_cc(8, 5) != 0) {
+            check("vmin8_vtime5_partial_progress_on_fault", 0,
+                  "tcsetattr failed");
+        } else if (area == MAP_FAILED) {
+            check("vmin8_vtime5_partial_progress_on_fault", 0,
+                  "mmap failed");
+        } else if (mprotect(area + page, (size_t)page, PROT_NONE) != 0) {
+            check("vmin8_vtime5_partial_progress_on_fault", 0,
+                  "mprotect failed");
+        } else if (write(master_fd, "ABCDEF", 6) != 6) {
+            check("vmin8_vtime5_partial_progress_on_fault", 0,
+                  "master write failed");
+        } else {
+            char *end = area + page - 6;
+            struct write_plan plan[] = {{200, 'G'}};
+            // Let the pty reader queue the prefetched bytes before reading.
+            usleep(100 * 1000);
+            pid_t w = spawn_writer(plan, 1);
+            ssize_t ret = timed_read(8, end, &elapsed, &interrupted);
+            reap(w);
+            report("vmin8_vtime5_partial_progress_on_fault",
+                   !interrupted && ret == 6 && memcmp(end, "ABCDEF", 6) == 0 &&
+                       elapsed >= 150,
+                   ret, interrupted, elapsed);
+        }
+        if (area != MAP_FAILED)
+            munmap(area, (size_t)page * 2);
+    }
+
+    // 11. Legacy AIO on a tty must honor VMIN/VTIME: VMIN=0 VTIME=1 returns 0
+    //     after the timer, not EAGAIN immediately.
+    drain();
+    {
+        aio_context_t ctx = 0;
+        if (set_cc(0, 1) != 0) {
+            check("aio_vmin0_vtime1_empty_returns_zero", 0, "tcsetattr failed");
+        } else if (aio_setup(&ctx) != 0) {
+            check("aio_vmin0_vtime1_empty_returns_zero", 0, "io_setup failed");
+        } else {
+            char aio_buf[16] = {0};
+            struct iocb cb;
+            struct io_event event = {0};
+            struct timespec t0, t1;
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            long submitted = aio_submit_read(ctx, &cb, slave_fd, aio_buf,
+                                             sizeof aio_buf, 0xA1);
+            long got = submitted == 1 ? aio_wait_one(ctx, &event) : -1;
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            long wait_ms = elapsed_ms(&t0, &t1);
+            char detail[160];
+            snprintf(detail, sizeof detail,
+                     "submit=%ld events=%ld res=%lld elapsed=%ldms", submitted,
+                     got, (long long)event.res, wait_ms);
+            check("aio_vmin0_vtime1_empty_returns_zero",
+                  submitted == 1 && got == 1 && event.res == 0 &&
+                      wait_ms >= 80,
+                  detail);
+            syscall(SYS_io_destroy, ctx);
+        }
+    }
+
+    // 12. AIO with one byte then silence returns that byte when the inter-byte
+    //     timer fires, not a zero-wait short read.
+    drain();
+    {
+        aio_context_t ctx = 0;
+        if (set_cc(3, 2) != 0) {
+            check("aio_vmin3_vtime2_partial_after_timeout", 0,
+                  "tcsetattr failed");
+        } else if (aio_setup(&ctx) != 0) {
+            check("aio_vmin3_vtime2_partial_after_timeout", 0,
+                  "io_setup failed");
+        } else {
+            char aio_buf[16] = {0};
+            struct iocb cb;
+            struct io_event event = {0};
+            struct timespec t0, t1;
+            struct write_plan plan[] = {{50, 'Q'}};
+            pid_t w = spawn_writer(plan, 1);
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            long submitted = aio_submit_read(ctx, &cb, slave_fd, aio_buf,
+                                             sizeof aio_buf, 0xA2);
+            long got = submitted == 1 ? aio_wait_one(ctx, &event) : -1;
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            reap(w);
+            long wait_ms = elapsed_ms(&t0, &t1);
+            char detail[160];
+            snprintf(detail, sizeof detail,
+                     "submit=%ld events=%ld res=%lld elapsed=%ldms", submitted,
+                     got, (long long)event.res, wait_ms);
+            check("aio_vmin3_vtime2_partial_after_timeout",
+                  submitted == 1 && got == 1 && event.res == 1 &&
+                      aio_buf[0] == 'Q' && wait_ms >= 180,
+                  detail);
+            syscall(SYS_io_destroy, ctx);
+        }
+    }
+
+    // 13. Without VTIME the AIO read still waits for min(VMIN, count), so it
+    //     must not complete with EAGAIN while bytes are still arriving.
+    drain();
+    {
+        aio_context_t ctx = 0;
+        if (set_cc(3, 0) != 0) {
+            check("aio_vmin3_vtime0_waits_for_vmin", 0, "tcsetattr failed");
+        } else if (aio_setup(&ctx) != 0) {
+            check("aio_vmin3_vtime0_waits_for_vmin", 0, "io_setup failed");
+        } else {
+            char aio_buf[16] = {0};
+            struct iocb cb;
+            struct io_event event = {0};
+            struct timespec t0, t1;
+            struct write_plan plan[] = {{50, 'A'}, {150, 'B'}, {150, 'C'}};
+            pid_t w = spawn_writer(plan, 3);
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            long submitted = aio_submit_read(ctx, &cb, slave_fd, aio_buf,
+                                             sizeof aio_buf, 0xA3);
+            long got = submitted == 1 ? aio_wait_one(ctx, &event) : -1;
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            reap(w);
+            long wait_ms = elapsed_ms(&t0, &t1);
+            char detail[160];
+            snprintf(detail, sizeof detail,
+                     "submit=%ld events=%ld res=%lld elapsed=%ldms", submitted,
+                     got, (long long)event.res, wait_ms);
+            check("aio_vmin3_vtime0_waits_for_vmin",
+                  submitted == 1 && got == 1 && event.res == 3 &&
+                      memcmp(aio_buf, "ABC", 3) == 0 && wait_ms >= 250,
+                  detail);
+            syscall(SYS_io_destroy, ctx);
         }
     }
 
