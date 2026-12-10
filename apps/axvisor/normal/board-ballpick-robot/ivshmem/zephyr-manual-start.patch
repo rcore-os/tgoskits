@@ -27,3 +27,9 @@
    if (result != 0) {
      return result;
    }
+@@ -96,2 +101,5 @@
+     }
++    printk("IVSHMEM Zephyr echoed %llu/%llu blocks (data size: %u bytes)\n",
++           (unsigned long long)bench->echoed_chunks,
++           (unsigned long long)tgos_ivshmem_bench_total_chunks(), len);
+   }

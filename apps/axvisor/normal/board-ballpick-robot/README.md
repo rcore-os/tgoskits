@@ -16,7 +16,7 @@
 | RK3588 芯片适配 | AxVisor 与 Ubuntu 客户机启动，内核、设备树和 CPU 信息查询 | [芯片适配测试](kernel-types/linux/functional/README.md#21-瑞芯微-rk3588-芯片适配测试) |
 | `pci-network` | Linux 直通 PCIe 网卡、驱动、DHCP 和 ping | [物理网络](pci-network/README.md) |
 | `virtio-net-peer` | 128 台 ArceOS 的虚拟网络及同次启动下的移除验证 | [虚拟网络](virtio-net-peer/README.md) |
-| `aka-starry-shell` | StarryOS 感知与 Zephyr 控制端协作 | [AKA 联调](aka-starry-shell/README.md) |
+| `robot-real-starry-zephyr` | StarryOS 感知与 Zephyr 控制端协作 | [AKA 联调](robot-real-starry-zephyr/README.md) |
 | `robot-real-linux`、`robot-real-starry` | 单个客户机通过 USB 运行摄像头、NPU 与完整捡球程序 | [Linux 机器人检查](robot-real-linux/README.md)、[StarryOS 机器人检查](robot-real-starry/README.md) |
 | `linux-guest-checks` | 检查直通 Ubuntu 的 RKNPU 驱动、NPU 设备信息、YOLOv8 图片推理和 Linux 基础功能 | [启动与检查](linux-guest-checks/README.md)、[推理包构建与部署](linux-guest-checks/rknn-yolov8-image/README.md#编译运行包) |
 | `four-vm-test` | openEuler Embedded、Linux、Zephyr、ArceOS 同次启动下的功能和并发性能检查 | [四客户机交互检查](four-vm-test/README.md) |

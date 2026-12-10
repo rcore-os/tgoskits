@@ -8,9 +8,9 @@ phys_cpu_ids = [0x200]
 [kernel]
 entry_point = 0x4000_100c
 kernel_load_addr = 0x4000_0000
-kernel_path = "/guest/zephyr/orangepi-5-plus"
-dtb_path = "/guest/zephyr/orangepi-5-plus.dtb"
-# DTB GPA is selected automatically from the prepared guest memory layout.
+kernel_path = "/guest/robot-real-starry-zephyr/zephyr"
+dtb_path = "/guest/robot-real-starry-zephyr/zephyr.dtb"
+dtb_load_addr = 0x4700_0000
 
 memory_regions = [
   [0x4000_0000, 0x0800_0000, 0x7, 0],
