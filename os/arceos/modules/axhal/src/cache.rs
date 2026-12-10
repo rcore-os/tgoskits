@@ -1,8 +1,8 @@
 //! Cache, TLB, and modified-text synchronization helpers.
 
-use ax_atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 #[cfg(not(target_has_atomic = "64"))]
 use ax_atomic::AtomicExt;
+use ax_atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use ax_cpu::cache::flush_icache_all;
 pub use ax_memory_addr::VirtAddr;
 

@@ -21,7 +21,9 @@ compile_error!("ax-atomic features `single-core` and `smp` are mutually exclusiv
     not(feature = "smp"),
     not(feature = "fallback")
 ))]
-compile_error!("on targets without native 64-bit atomics, enable `single-core`, `smp`, or `fallback`");
+compile_error!(
+    "on targets without native 64-bit atomics, enable `single-core`, `smp`, or `fallback`"
+);
 
 /// Compatibility extension for atomic read-modify-write updates.
 ///

@@ -419,6 +419,8 @@ fn file_time_from_timespec(
     timespec: ctypes::timespec,
     now: Duration,
 ) -> PosixResult<Option<Duration>> {
+    // `tv_nsec` is `i64` on 64-bit targets and `i32` on 32-bit targets.
+    #[allow(clippy::useless_conversion)]
     match i64::from(timespec.tv_nsec) {
         UTIME_NOW => Ok(Some(now)),
         UTIME_OMIT => Ok(None),

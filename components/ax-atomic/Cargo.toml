@@ -8,7 +8,7 @@ description = "Atomic types for targets without native 64-bit atomics."
 keywords = ["atomic", "no-std", "riscv32"]
 categories = ["no-std", "hardware-support"]
 
-[dependencies]
+[target.'cfg(not(target_has_atomic = "64"))'.dependencies]
 portable-atomic = { version = "1", default-features = false, features = ["fallback"], optional = true }
 
 [features]

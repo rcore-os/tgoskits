@@ -5,14 +5,14 @@
 //! select RuntimeMutexOps; this adapter does not model task scheduling or PI.
 
 use core::panic::Location;
-#[cfg(not(target_has_atomic = "64"))]
-use ax_atomic::AtomicExt;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Condvar, Mutex, OnceLock},
 };
 
+#[cfg(not(target_has_atomic = "64"))]
+use ax_atomic::AtomicExt;
 use ax_atomic::{AtomicU64, Ordering};
 use ax_sync::interface::{LockMetadata, MutexStorage};
 

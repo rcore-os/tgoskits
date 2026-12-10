@@ -1,9 +1,9 @@
 use alloc::{sync::Arc, vec::Vec};
-#[cfg(not(target_has_atomic = "64"))]
-use ax_atomic::AtomicExt;
 use core::fmt;
 
 use ax_alloc::{UsageKind, global_allocator};
+#[cfg(not(target_has_atomic = "64"))]
+use ax_atomic::AtomicExt;
 use ax_atomic::{AtomicU64, Ordering};
 use ax_hal::{
     mem::{phys_to_virt, virt_to_phys},
