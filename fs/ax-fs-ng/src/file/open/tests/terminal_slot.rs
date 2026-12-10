@@ -879,7 +879,7 @@ fn scoped_create_follows_the_original_terminal_link() {
 
 #[cfg(feature = "vfs")]
 #[test]
-fn scoped_create_admits_observed_downward_mount_crossing() {
+fn scoped_create_admits_mount_crossing_and_return() {
     let root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
     let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 1000, 1000);
     let mount_at = root.create("mounted", CreateSpec::Directory, attr).unwrap();
@@ -888,9 +888,19 @@ fn scoped_create_admits_observed_downward_mount_crossing() {
         .unwrap()
         .root_location();
     let dir = mounted.create("dir", CreateSpec::Directory, attr).unwrap();
+    let landing = root.create("landing", CreateSpec::Directory, attr).unwrap();
+    mounted
+        .create(
+            "return",
+            CreateSpec::Symlink {
+                target: "/../landing",
+            },
+            attr,
+        )
+        .unwrap();
     let fs = FsContext::new(root.clone())
         .unwrap()
-        .with_dirfd(root)
+        .with_dirfd(root.clone())
         .unwrap();
     let options = regular_create();
 
@@ -917,6 +927,56 @@ fn scoped_create_admits_observed_downward_mount_crossing() {
     // The same three directory searches (with their original cutoffs)
     // run during the walk and again under admission.
     assert_eq!(*policy.searches.lock().unwrap(), 12);
+
+    for (snapshot, path, flags, parent, name, searches) in [
+        (
+            fs.clone(),
+            "mounted/../landing/up",
+            ResolveFlags::BENEATH,
+            &landing,
+            "up",
+            12,
+        ),
+        (
+            fs.clone(),
+            "mounted/return/reset",
+            ResolveFlags::IN_ROOT,
+            &landing,
+            "reset",
+            14,
+        ),
+        (
+            fs.with_dirfd(mounted.clone()).unwrap(),
+            "/../dir/pinned",
+            ResolveFlags::IN_ROOT | ResolveFlags::NO_XDEV,
+            &dir,
+            "pinned",
+            8,
+        ),
+    ] {
+        let policy = TerminalOpenPolicy::default();
+        let ControlFlow::Continue((opened, created)) = options
+            .open_with_options_and_status(
+                &snapshot,
+                path,
+                &policy,
+                flags,
+                snapshot.link_resolver().as_mut(),
+            )
+            .unwrap()
+        else {
+            panic!("expected a file at the observed destination");
+        };
+        assert!(created);
+        assert!(
+            opened
+                .into_file()
+                .unwrap()
+                .location()
+                .ptr_eq(&parent.lookup_no_follow(name).unwrap())
+        );
+        assert_eq!(*policy.searches.lock().unwrap(), searches, "{path}");
+    }
 
     assert!(matches!(
         options.open_with_options_and_status(
@@ -1129,10 +1189,37 @@ fn beneath_terminal_open_retains_final_link_check_after_unsupported() {
         // Initial parent searches only: no admission policy or second path walk.
         assert_eq!(*policy.searches.lock().unwrap(), searches);
         let state = child.state.lock().unwrap();
-        // Pure lookup, unsupported slot reservation, then the old checked lookup.
+        // Pure lookup, unsupported slot reservation, then read-only reobservation.
         assert_eq!(state.late_link_cache_checks, 3);
         assert_eq!(state.attempts, 0);
     }
+}
+
+#[cfg(feature = "vfs")]
+#[test]
+fn scoped_missing_slot_requires_backend_admission() {
+    let filesystem = completion_fault_filesystem(false);
+    let root = Mountpoint::new_root(&filesystem).root_location();
+    let backend = root.entry().downcast::<CompletionFaultDir>().unwrap();
+    let fs = FsContext::new(root.clone())
+        .unwrap()
+        .with_dirfd(root.clone())
+        .unwrap();
+    assert!(matches!(
+        regular_create().open_with_options_and_status(
+            &fs,
+            "slot",
+            &axfs_ng_vfs::AllowAllPolicy,
+            ResolveFlags::BENEATH,
+            fs.link_resolver().as_mut(),
+        ),
+        Err(VfsError::OperationNotSupported)
+    ));
+    assert_eq!(backend.state.lock().unwrap().attempts, 0);
+    assert!(matches!(
+        root.lookup_no_follow("slot"),
+        Err(VfsError::NotFound)
+    ));
 }
 
 #[cfg(feature = "vfs")]

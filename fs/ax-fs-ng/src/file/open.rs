@@ -395,6 +395,8 @@ impl OpenOptions {
                 CheckedCreateEnd {
                     options: self,
                     credentials,
+                    #[cfg(feature = "vfs")]
+                    scoped: flags.intersects(ResolveFlags::IN_ROOT | ResolveFlags::BENEATH),
                 },
                 (credentials, !self.no_follow),
             )?
@@ -558,6 +560,7 @@ impl OpenOptions {
             .pin_existing(&TerminalCreateAccess {
                 credentials,
                 ancestry: Some(chain),
+                path_search: None,
             })?;
 
         // The existing object is selected under the VFS reservations. Final
@@ -889,7 +892,7 @@ impl AccessPolicy for TerminalCreateAccess<'_> {
             self.check_search(parent)?;
             self.credentials
                 .check_access(parent, NodePermission::OTHER_WRITE)
-        } else if required == NodePermission::OTHER_EXEC {
+        } else if required.bits() == NodePermission::OTHER_EXEC.bits() {
             self.check_search(parent)
         } else {
             self.credentials.check_access(parent, required)
@@ -1020,6 +1023,8 @@ impl WalkEnd for OpenEnd<'_> {
             Some(credentials) => CheckedCreateEnd {
                 options: self.options,
                 credentials,
+                // Creating with scoped flags uses CheckedCreateEnd directly.
+                scoped: false,
             }
             .lookup_scoped_create(terminal),
             None => self.lookup(terminal.parent(), &terminal.name, false),
@@ -1030,6 +1035,23 @@ impl WalkEnd for OpenEnd<'_> {
 struct CheckedCreateEnd<'a> {
     options: &'a OpenOptions,
     credentials: &'a dyn AccessPolicy,
+    #[cfg(feature = "vfs")]
+    scoped: bool,
+}
+
+#[cfg(feature = "vfs")]
+impl CheckedCreateEnd<'_> {
+    fn reject_unadmitted_create(&self, directory: &Location) -> VfsError {
+        if let Err(error) =
+            FsContext::check_permission(directory, self.credentials, NodePermission::OTHER_WRITE)
+        {
+            return error;
+        }
+        if directory.is_readonly() {
+            return VfsError::ReadOnlyFilesystem;
+        }
+        VfsError::OperationNotSupported
+    }
 }
 
 impl WalkEnd for CheckedCreateEnd<'_> {
@@ -1102,6 +1124,7 @@ impl WalkEnd for CheckedCreateEnd<'_> {
     fn create_path_terminal(
         &self,
         observation: TerminalObservation<'_>,
+        directory: &Location,
         context: &FsContext,
         searched: &[Location],
     ) -> VfsResult<PinnedLocation> {
@@ -1114,14 +1137,14 @@ impl WalkEnd for CheckedCreateEnd<'_> {
             .create_missing(self.options.create_attributes(), &policy)
             .map_err(|error| match error {
                 TerminalSlotError::Reobserve => VfsError::WouldBlock,
-                TerminalSlotError::Unsupported => VfsError::OperationNotSupported,
+                TerminalSlotError::Unsupported => self.reject_unadmitted_create(directory),
                 TerminalSlotError::Rejected(error) | TerminalSlotError::Committed(error) => error,
             })
     }
 
     #[cfg(feature = "vfs")]
     fn lookup_scoped_create(&mut self, terminal: &TerminalName<'_>) -> VfsResult<FinalLookup> {
-        if terminal.root_ancestry().is_none() {
+        if !self.scoped && terminal.root_ancestry().is_none() {
             return self.lookup(terminal.parent(), &terminal.name, false);
         }
         let observed =
@@ -1137,6 +1160,9 @@ impl WalkEnd for CheckedCreateEnd<'_> {
         let directory = terminal.parent();
         let name = &terminal.name;
         let Some(chain) = terminal.root_ancestry() else {
+            if self.scoped {
+                return Err(self.reject_unadmitted_create(directory));
+            }
             return self.lookup(directory, name, false);
         };
         match self
@@ -1144,8 +1170,17 @@ impl WalkEnd for CheckedCreateEnd<'_> {
             .create_terminal(chain.namespace(), terminal, self.credentials)
         {
             Ok(admitted) => Ok(FinalLookup::AdmittedCreate(admitted.pin)),
-            // An unsupported terminal slot cannot authorize writing from
-            // an already observed covered origin.
+            Err(TerminalSlotError::Unsupported) if self.scoped => {
+                // A read-only reobservation can still select a newly visible
+                // existing object. It must never retry a missing slot as a
+                // legacy checked-open with create intent.
+                let observed = OpenEnd::observing(self.options).lookup(directory, name, false)?;
+                if matches!(observed, FinalLookup::Missing) {
+                    Err(self.reject_unadmitted_create(directory))
+                } else {
+                    Ok(observed)
+                }
+            }
             Err(TerminalSlotError::Unsupported) if chain.is_covered_start() => {
                 Err(VfsError::OperationNotSupported)
             }
