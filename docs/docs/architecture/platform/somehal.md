@@ -211,7 +211,7 @@ pub trait PlatOp {
 - **systick**：注册 `arm,armv8-timer` FDT 驱动，捕获 IRQ 向量；从核上运行 `setup_systick_irq()`。
 - **`resolve_irq_source`**：`AcpiGsi(gsi)` 和 `AcpiGsiRoute(route)` 直接映射到 GIC hwirq（ARM 上没有 IOAPIC 间接层）。
 
-### RISC-V (`arch/riscv/riscv64/mod.rs`)
+### RISC-V (`arch/riscv/mod.rs`)
 
 - 子模块：`plic`。
 - CPU-local IRQ（timer/IPI/external）通过 `irq_routing::riscv_*` 分类。
