@@ -6,10 +6,10 @@ This ledger records the evidence obtained for the independent P1–P4 path. It d
 
 | Check | Result |
 | `cargo xtask starry app qemu -t nixos --list-cases` | Passed; reported the discovered NixOS cases without starting a VM. |
-| Launcher plus evaluator tests | Passed: 19 tests in `python3 -m unittest discover -s nixos-tests/starryos -p 'test_*.py' -v`. |
+| Launcher plus evaluator tests | Passed: 19 tests in `python3 -m unittest discover -s test-suit/starryos/nixos -p 'test_*.py' -v`. |
 | Axbuild host tests | Passed: `cargo test -p axbuild starry` in `ghcr.io/rcore-os/tgoskits-container:latest`. |
 | `cargo xtask clippy --package axbuild` | Passed. |
-| Nix test flake evaluation | Passed: `nix flake check --no-build path:nixos-tests/starryos`. |
+| Nix test flake evaluation | Passed: `nix flake check --no-build path:test-suit/starryos/nixos`. |
 | App flake evaluation | Passed: `nix flake check --no-build path:apps/starry/nixos`. |
 | Rootfs artifact self-test | Passed: `STARRY_NIXOS_ARTIFACT_SELF_TEST_PASSED`. |
 
@@ -179,7 +179,7 @@ service-fail	arch=x86_64	target=x86_64-unknown-none
 unsupported	arch=x86_64	target=x86_64-unknown-none
 ```
 
-Host checks: `cargo test -p axbuild starry::test::tests::nixos_tests` (13 passed), `python3 -m unittest discover -s nixos-tests/starryos -p 'test_*.py' -v` (19 passed), `nix flake check --no-build path:nixos-tests/starryos`, `nix flake check --no-build path:apps/starry/nixos`, `cargo xtask clippy --package axbuild`, `cargo fmt --all -- --check`.
+Host checks: `cargo test -p axbuild starry::test::tests::nixos_tests` (13 passed), `python3 -m unittest discover -s test-suit/starryos/nixos -p 'test_*.py' -v` (19 passed), `nix flake check --no-build path:test-suit/starryos/nixos`, `nix flake check --no-build path:apps/starry/nixos`, `cargo xtask clippy --package axbuild`, `cargo fmt --all -- --check`.
 
 ### hello-tmpfiles
 
