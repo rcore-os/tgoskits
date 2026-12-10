@@ -32,7 +32,7 @@ pub(crate) use manager::{SubmittedTransfer, SubmittedTransferInner};
 use self::{irq::manager, manager::UsbFsManager, tree::UsbRootDir};
 use crate::{
     Errno, StarryError, StarryResult,
-    file::{File as KernelFile, FileLike, IoDst, IoSrc, Kstat},
+    file::{File as KernelFile, FileLike, IoDst, IoSrc, Kstat, StatfsIdentity},
     mm::{VmMutPtr, VmPtr, vm_load, vm_write_slice},
     pseudofs::{DirMaker, SimpleDir, SimpleFs},
     sync::{Mutex, RawSpinLock},
@@ -1359,6 +1359,10 @@ impl UsbDeviceFile {
 }
 
 impl FileLike for UsbDeviceFile {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        self.base.statfs_identity()
+    }
+
     fn validate_write_access(&self) -> StarryResult {
         self.base.validate_write_access()
     }
