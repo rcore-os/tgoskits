@@ -1,9 +1,12 @@
 pub struct Console;
 
-struct SbiConsole;
+impl crate::console::ArchConsoleOps for Console {
+    fn init() -> bool {
+        crate::console::set_sbi_output();
+        true
+    }
 
-impl crate::console::Con for SbiConsole {
-    fn write_bytes(&self, bytes: &[u8]) -> usize {
+    fn write_bytes(bytes: &[u8]) -> usize {
         for &byte in bytes {
             #[allow(deprecated)]
             {
@@ -11,15 +14,6 @@ impl crate::console::Con for SbiConsole {
             }
         }
         bytes.len()
-    }
-}
-
-static SBI_CONSOLE: SbiConsole = SbiConsole;
-
-impl crate::console::ArchConsoleOps for Console {
-    fn init() -> bool {
-        crate::console::set_sbi_output(&SBI_CONSOLE);
-        true
     }
 
     fn read_byte() -> Option<u8> {

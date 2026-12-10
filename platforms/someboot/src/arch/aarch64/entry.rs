@@ -65,16 +65,17 @@ pub extern "C" fn el_entry(timer_mode_raw: usize) -> ! {
     timer::set_aarch64_timer_mode(ArchTimerMode::from_raw(timer_mode_raw as u8));
     super::trap::setup();
 
-    if let Some(level) = firmware_el {
-        println!("UEFI handoff completed at EL{level}");
-    } else {
+    if firmware_el.is_none() {
         crate::entry::prepare_primary(primary_info(), None);
     }
     crate::entry::finish_primary();
 
+    if let Some(level) = firmware_el {
+        println!("UEFI handoff completed at EL{level}");
+    }
     println!("EL: {}", CurrentEL.read(CurrentEL::EL));
 
-    crate::arch::paging::enable_mmu()
+    crate::arch::paging::enable_mmu(crate::console::early_mmio())
 }
 
 pub(crate) fn primary_info() -> PrimaryCpuInitInfo {
@@ -86,7 +87,6 @@ pub(crate) fn primary_info() -> PrimaryCpuInitInfo {
 }
 
 pub(crate) fn mmu_entry() -> ! {
-    println!("Disable user page table");
     #[cfg(uspace)]
     elx::set_user_table(kernutil::memory::PageTableInfo::zero());
     elx::flush_tlb(None);

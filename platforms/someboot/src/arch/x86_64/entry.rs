@@ -33,6 +33,7 @@ pub extern "C" fn kernel_entry(
     } else {
         crate::efi_stub::prepare_efi_primary(info);
     }
+    ax_cpu::interrupt::disable_irqs();
     crate::entry::finish_primary();
 
     super::paging::enable_mmu()

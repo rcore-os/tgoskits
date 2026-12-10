@@ -34,12 +34,24 @@ arch = "riscv64"
 [[check]]
 id = "test-arceos-aarch64-qemu-app-suites"
 impact_targets = ["arceos:aarch64"]
-name = "QEMU aarch64 · GICv2 SMP4 boot + suites"
+name = "QEMU aarch64 · DTB and ACPI boot + SMP4 IPI + suites"
 runner = "ubuntu-base"
 command = '''
 echo "==> arceos aarch64 GICv2 SMP4 default app boot"
 cargo xtask arceos qemu --arch aarch64 --smp 4 \
   --qemu-config os/arceos/configs/qemu/qemu-aarch64-gicv2-boot.toml
+echo "==> arceos aarch64 deferred early UART diagnostic"
+cargo xtask arceos qemu -p arceos-helloworld --arch aarch64 --smp 1 \
+  --qemu-config apps/arceos/helloworld/qemu-aarch64-deferred-uart.toml
+echo "==> arceos aarch64 UEFI DTB boot with EL2 to EL1 handoff"
+FEATURES=boot-resources-smoke cargo xtask arceos qemu -p arceos-helloworld --arch aarch64 --smp 1 \
+  --qemu-config apps/arceos/helloworld/qemu-aarch64-efi-el2.toml
+echo "==> arceos aarch64 UEFI ACPI boot with EL2 to EL1 handoff"
+CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/axbuild/aarch64-efi-acpi" \
+  FEATURES=boot-resources-smoke cargo xtask arceos qemu -p arceos-helloworld --arch aarch64 --smp 1 \
+  --qemu-config apps/arceos/helloworld/qemu-aarch64-efi-acpi-el2.toml
+echo "==> arceos aarch64 UEFI ACPI GICv2 SMP4 local timer and IPI delivery"
+cargo xtask arceos test qemu --arch aarch64 --test-group rust --test-case task-ipi
 echo "==> arceos aarch64 explicit NVMe root before application startup"
 cargo xtask image pack-initramfs test-suit/host-initramfs \
   target/axbuild/host-initramfs/host-test.cpio

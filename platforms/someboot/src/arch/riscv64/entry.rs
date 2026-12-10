@@ -110,7 +110,7 @@ fn primary_entry(fdt_addr: usize) -> ! {
         kernel_start_link: crate::consts::VM_LOAD_ADDRESS.into(),
     });
     super::initialize_timebase();
-    super::paging::enable_mmu()
+    super::paging::enable_mmu(crate::console::early_mmio())
 }
 
 /// Re-establishes the standard global pointer after entering the high virtual
