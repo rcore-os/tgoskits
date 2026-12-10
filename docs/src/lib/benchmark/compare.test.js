@@ -91,9 +91,9 @@ test('a lower-is-better series inverts the direction', () => {
   assert.equal(compareSeries(lower([100, 100, 100, 112]), 3).status, 'regressed');
 });
 
-test('the baseline window includes the current point and resists one outlier', () => {
-  // Nine steady points and one collapse: the window drops the collapse and one
-  // steady point, so the baseline stays at the steady level.
+test('the baseline window resists one outlier', () => {
+  // Nine steady points in front of a collapse: dropping the highest and the
+  // lowest of them leaves the baseline at the steady level.
   const collapse = compareSeries(higher([100, 100, 100, 100, 100, 100, 100, 100, 100, 60]), 9);
   assert.equal(collapse.baseline, 100);
   assert.equal(collapse.status, 'regressed');
@@ -113,7 +113,9 @@ test('series without a baseline or a current value get their own status', () => 
 
   const unknown = compareSeries({id: 'm', direction: 'neutral', values: [1, 2, 3]}, 2);
   assert.equal(unknown.status, 'neutral');
-  assert.equal(unknown.delta, 0.5);
+  // The baseline is the two points in front of the current build, 1.5.
+  assert.equal(unknown.baseline, 1.5);
+  assert.equal(unknown.delta, 1);
 
   const zero = compareSeries(higher([0, 0, 5]), 2);
   assert.equal(zero.status, 'stable');
@@ -123,14 +125,47 @@ test('series without a baseline or a current value get their own status', () => 
   assert.equal(compareSeries(higher([1, 2, 3]), 7).status, 'absent');
 });
 
-test('a measured current value always has a baseline', () => {
-  // The window includes the current point, so a series that was measured at
-  // the current build always has a baseline and can never be `new`.
+test('the baseline holds only the observations before the current build', () => {
+  // Points 10 and 20 in front of the current 30 are averaged as they are,
+  // which is 15 and not the mean of all three points.
+  const series = compareSeries(higher([10, 20, 30]), 2);
+  assert.equal(series.baseline, 15);
+  assert.equal(series.delta, 1);
+  assert.equal(series.status, 'improved');
+});
+
+test('a metric without earlier observations is new', () => {
+  // Nothing in front of the current build means nothing to compare against.
   const single = compareSeries(higher([5]), 0);
-  assert.equal(single.baseline, 5);
-  assert.equal(single.delta, 0);
-  assert.equal(single.status, 'stable');
+  assert.equal(single.current, 5);
+  assert.equal(single.baseline, null);
+  assert.equal(single.delta, null);
+  assert.equal(single.status, 'new');
+
+  // A gap in front of the first measurement is history, not a baseline.
+  assert.equal(compareSeries(higher([null, null, 7]), 2).status, 'new');
+  // One earlier point is enough for a baseline.
+  assert.equal(compareSeries(higher([10, 20]), 1).baseline, 10);
   assert.notEqual(compareSeries(higher([1, 2, 3]), 2).status, 'new');
+});
+
+test('a new metric stays out of the composite index', () => {
+  const summary = summarizeComparisons([
+    compareSeries(higher([5]), 0),
+    compareSeries(higher([10, 20]), 1),
+  ]);
+  assert.equal(summary.counts.new, 1);
+  assert.equal(summary.counts.improved, 1);
+  assert.equal(summary.comparable, 1);
+  assert.equal(summary.score, 2);
+
+  // A new metric is left out even when a row carries numbers for it.
+  const only = summarizeComparisons([
+    {status: 'new', direction: 'higher', current: 5, baseline: 5, delta: 0},
+  ]);
+  assert.equal(only.comparable, 0);
+  assert.equal(only.score, null);
+  assert.equal(only.status, 'neutral');
 });
 
 test('summarizeComparisons counts statuses and averages direction-adjusted ratios', () => {

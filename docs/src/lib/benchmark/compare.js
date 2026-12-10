@@ -2,11 +2,12 @@
  * Compare one build against a rolling baseline.
  *
  * The baseline of a series at a build is the mean of its most recent valid
- * data points up to and including that build, after dropping one maximum and
- * one minimum, so a single outlier does not move it. Points after the build
- * never take part, which keeps a historic build comparable with the newest
- * one. Status is decided by the relative change against that baseline, read in
- * the direction of the metric.
+ * data points before that build, after dropping one maximum and one minimum,
+ * so a single outlier does not move it. Neither the build itself nor any
+ * point after it takes part, which keeps a historic build comparable with the
+ * newest one and leaves a metric that shows up for the first time without a
+ * baseline. Status is decided by the relative change against that baseline,
+ * read in the direction of the metric.
  */
 
 export const THRESHOLDS = {
@@ -16,7 +17,7 @@ export const THRESHOLDS = {
   regression: 0.1,
 };
 
-/** Valid data points, the current build included, that form one baseline. */
+/** Valid data points before the current build that form one baseline. */
 export const BASELINE_WINDOW = 10;
 
 export const STATUSES = [
@@ -75,7 +76,10 @@ export function compareSeries(series, currentIndex) {
     Number.isInteger(currentIndex) && currentIndex >= 0 && isFiniteNumber(values[currentIndex])
       ? values[currentIndex]
       : null;
-  const baseline = baselineOf(values, currentIndex);
+  // Only observations in front of the current build form the baseline, so a
+  // metric the current build measures for the first time has nothing to be
+  // compared against and stays `new` instead of being read as unchanged.
+  const baseline = baselineOf(values, currentIndex - 1);
   const result = {
     seriesId: series.id,
     series,
@@ -114,6 +118,8 @@ export function summarizeComparisons(comparisons) {
   const ratios = [];
   for (const item of comparisons) {
     counts[item.status] += 1;
+    // A metric without earlier observations has no ratio to contribute.
+    if (item.status === 'new') continue;
     if (item.direction === 'neutral' || item.delta === null) continue;
     if (!isFiniteNumber(item.current) || !isFiniteNumber(item.baseline)) continue;
     const ratio = item.direction === 'higher' ? item.current / item.baseline : item.baseline / item.current;

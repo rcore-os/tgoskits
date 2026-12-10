@@ -62,7 +62,7 @@ export function resolveView(state, sources) {
 
 /** How the baseline of every series is computed. */
 export function baselineLabel() {
-  return `截至当前构建最近 ${BASELINE_WINDOW} 个有效数据点去掉一个最大值和一个最小值后的平均`;
+  return `当前构建之前最近 ${BASELINE_WINDOW} 个有效数据点去掉一个最大值和一个最小值后的平均`;
 }
 
 /** How a series is classified against its baseline. */

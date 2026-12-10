@@ -111,7 +111,7 @@ test('resolveView accepts the window sizes the page offers', () => {
 });
 
 test('baselineLabel and thresholdText state the rules the page uses', () => {
-  assert.equal(baselineLabel(), '截至当前构建最近 10 个有效数据点去掉一个最大值和一个最小值后的平均');
+  assert.equal(baselineLabel(), '当前构建之前最近 10 个有效数据点去掉一个最大值和一个最小值后的平均');
   assert.equal(
     thresholdText(),
     '劣化超过 10% 标为退化，超过 5% 标为关注，改善超过 5% 标为改善，其余视为持平',
@@ -136,9 +136,10 @@ test('selectSeries hides metrics the current build did not measure', () => {
   const visible = selectSeries(view.source.cases.find((item) => item.id === 'new'), comparisons);
   assert.deepEqual(visible.map((entry) => entry.group.id), ['new/case|ns']);
   assert.deepEqual(visible[0].items.map((item) => item.seriesId), ['new/case/y']);
-  // Six valid points 6..11 without 6 and 11 give a baseline of 8.5, so the
-  // latest value 11 is far above it for a lower-is-better metric.
-  assert.equal(visible[0].items[0].baseline, 8.5);
+  // The five valid points 6..10 in front of the current build, without 6 and
+  // 10, give a baseline of 8, so the latest value 11 is far above it for a
+  // lower-is-better metric.
+  assert.equal(visible[0].items[0].baseline, 8);
   assert.equal(visible[0].items[0].status, 'regressed');
 
   const old = view.source.cases.find((item) => item.id === 'old');
@@ -153,12 +154,12 @@ test('selectSeries applies status and search filters', () => {
   const sysbench = view.source.cases.find((item) => item.id === 'sysbench');
   const wakeup = view.source.cases.find((item) => item.id === 'wakeup');
 
-  // The last ten points 102..111 without 102 and 111 give 106.5, which the
-  // latest value 111 beats by 4.2%: still stable.
-  assert.equal(comparisons.get('sysbench/cpu-1').baseline, 106.5);
-  assert.equal(comparisons.get('sysbench/cpu-1').status, 'stable');
+  // The ten points 101..110 in front of the current build, without 101 and
+  // 110, give 105.5, which the latest value 111 beats by 5.2%: improved.
+  assert.equal(comparisons.get('sysbench/cpu-1').baseline, 105.5);
+  assert.equal(comparisons.get('sysbench/cpu-1').status, 'improved');
   assert.deepEqual(selectSeries(sysbench, comparisons, {status: 'regressed'}), []);
-  assert.equal(selectSeries(sysbench, comparisons, {status: 'stable'})[0].items.length, 1);
+  assert.equal(selectSeries(sysbench, comparisons, {status: 'improved'})[0].items.length, 1);
   assert.deepEqual(selectSeries(wakeup, comparisons, {status: 'changed'}), []);
 
   assert.equal(selectSeries(sysbench, comparisons, {query: 'CPU'})[0].items.length, 1);

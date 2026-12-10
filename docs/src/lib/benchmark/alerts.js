@@ -4,7 +4,7 @@
  *
  * The rules are the ones the source page already uses, so an alert and the
  * chart it links to always agree: the baseline of a series at a build is the
- * mean of its most recent valid points up to and including that build, minus
+ * mean of its most recent valid points before that build, minus
  * one maximum and one minimum, and the thresholds are strict. A metric is
  * listed when it degraded by more than 10% (regressed), degraded by more than
  * 5% (watch) or improved by more than 5% (improved); everything else, and
