@@ -3,7 +3,7 @@
 use alloc::sync::Arc;
 
 use super::{
-    Backing, DisplayError, GpuRuntime, MappableBacking, PixelFormat, default_render,
+    Backing, BootPath, DisplayError, GpuRuntime, MappableBacking, PixelFormat, default_render,
     notify_completions, service_pending,
 };
 
@@ -56,6 +56,12 @@ fn boot_framebuffer(runtime: &GpuRuntime) -> Result<(DisplayInfo, &MappableBacki
 pub fn boot_framebuffer_info() -> Result<DisplayInfo, DisplayError> {
     let owner = default_render().ok_or(DisplayError::NotAvailable)?;
     let runtime = owner.control.lock();
+    if let BootPath::Active(native) = &runtime.boot_path {
+        return native
+            .is_live()
+            .then_some(native.info)
+            .ok_or(DisplayError::Io);
+    }
     Ok(boot_framebuffer(&runtime)?.0)
 }
 
@@ -73,6 +79,19 @@ pub unsafe fn with_boot_framebuffer(
     let owner = default_render().ok_or(DisplayError::NotAvailable)?;
     let mut runtime = owner.control.lock();
     let result = (|| {
+        if let BootPath::Active(native) = &runtime.boot_path {
+            if !native.is_live() {
+                return Err(DisplayError::Io);
+            }
+            let info = native.info;
+            return native
+                .memory
+                .with_cpu_bytes(|bytes| access(&mut bytes[..info.fb_size], info))
+                .map_err(|error| match error {
+                    dma_api::DmaAccessError::Busy => DisplayError::Busy,
+                    _ => DisplayError::Io,
+                });
+        }
         service_pending(&owner, &mut runtime)?;
         let (info, mapping) = boot_framebuffer(&runtime)?;
         // SAFETY: the caller excludes aliases and prior DMA writes. The

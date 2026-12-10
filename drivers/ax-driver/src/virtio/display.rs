@@ -6,12 +6,13 @@ use alloc::{boxed::Box, format, string::ToString, sync::Arc};
 use core::{
     cell::UnsafeCell,
     hint::spin_loop,
+    num::NonZeroUsize,
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
 use ax_sync::PreemptIrqSaveGuard;
-use dma_api::{DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDomainId};
-use rdif_display::DisplayController;
+use dma_api::{DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDomainId, DmaMapping};
+use rdif_display::{DisplayController, transaction};
 use rdif_gpu::{BusIdentity, GpuDevice, GpuIrqEndpoint, GpuIrqEvent, PciIdentity};
 use rdrive::{PlatformDevice, probe::OnProbeError};
 use virtio_drivers::{
@@ -33,6 +34,7 @@ struct VirtioGraphics<H: virtio_drivers::Hal, T: Transport> {
     // Drop the interrupt mask owner before tearing down the transport.
     intx: Option<crate::pci::VirtioPciIntxControl>,
     device: VirtIoGpuDevice<H, T>,
+    native_display: bool,
 }
 
 impl<H: virtio_drivers::Hal + 'static, T: Transport + Send + 'static> rdrive::DriverGeneric
@@ -51,7 +53,45 @@ impl<H: virtio_drivers::Hal + 'static, T: Transport + Send + 'static> GraphicsOw
     }
 
     fn display(&mut self) -> Option<&mut dyn DisplayController> {
-        Some(&mut self.device)
+        if self.native_display {
+            None
+        } else {
+            Some(&mut self.device)
+        }
+    }
+
+    fn select_native_display(&mut self) -> Result<(), transaction::DisplayError> {
+        self.device.enable_transaction_display()?;
+        self.native_display = true;
+        Ok(())
+    }
+
+    fn native_display(&mut self) -> Option<&mut dyn transaction::DisplayController> {
+        if self.native_display {
+            Some(&mut self.device)
+        } else {
+            None
+        }
+    }
+
+    fn allocate_display_mapping(
+        &self,
+        len: NonZeroUsize,
+        align: usize,
+    ) -> Result<DmaMapping, transaction::DisplayError> {
+        self.device.allocate_display_mapping(len, align)
+    }
+
+    fn request_native_display_stop(&mut self) {
+        if self.native_display {
+            drop(self.intx.take());
+            // Native selection cannot be undone on this owner.
+            let _ = self.device.request_display_stop();
+        }
+    }
+
+    fn native_display_stopped(&self) -> bool {
+        self.device.display_stop_confirmed()
     }
 
     fn enable_irq_source(&mut self) {
@@ -212,6 +252,7 @@ fn register_transport_prepared<T: Transport + Send + 'static>(
         VirtioGraphics {
             device,
             intx: cursor.intx,
+            native_display: false,
         },
         dma,
         info,

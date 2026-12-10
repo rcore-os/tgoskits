@@ -21,3 +21,4 @@ irq-framework.workspace = true
 log.workspace = true
 rdif-display.workspace = true
 rdif-gpu.workspace = true
+rdif-image.workspace = true

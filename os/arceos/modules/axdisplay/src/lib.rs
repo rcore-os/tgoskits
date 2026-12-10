@@ -70,6 +70,9 @@ fn same_scanout(active: &ScanoutBuffer, default: &ScanoutBuffer) -> bool {
 
 /// Submits full-frame damage for the current output.
 pub fn framebuffer_flush() -> DisplayResult {
+    if let Some(result) = ax_gpu::refresh_native_boot_scanout() {
+        return result;
+    }
     let (mut state, framebuffer, _) = default_framebuffer()?;
     ax_gpu::with_display(|device| {
         let Some(active) = device.current_state(state.output)? else {

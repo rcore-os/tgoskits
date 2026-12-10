@@ -10,15 +10,20 @@ pub(crate) fn probe_all_devices() {
 
 #[cfg(feature = "display")]
 pub(crate) fn init_gpu() {
+    let boot_display = if cfg!(feature = "starry-init") {
+        ax_gpu::BootDisplay::Compatibility
+    } else {
+        ax_gpu::BootDisplay::Native
+    };
     if !rdrive::is_initialized() {
-        ax_gpu::init_gpu(core::iter::empty::<ax_gpu::GpuRegistration>());
+        ax_gpu::init_gpu(core::iter::empty::<ax_gpu::GpuRegistration>(), boot_display);
         return;
     }
     let devices = ax_driver::display::take_gpu_devices()
         .unwrap_or_else(|err| panic!("failed to open GPU devices: {err:?}"))
         .into_iter()
         .map(adapt_gpu_device);
-    ax_gpu::init_gpu(devices);
+    ax_gpu::init_gpu(devices, boot_display);
 }
 
 #[cfg(feature = "display")]

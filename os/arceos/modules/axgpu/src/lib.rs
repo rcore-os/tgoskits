@@ -6,6 +6,7 @@ extern crate alloc;
 
 mod backing;
 mod boot_framebuffer;
+mod native_boot;
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
@@ -26,6 +27,7 @@ pub use boot_framebuffer::{
 };
 use dma_api::DeviceDma;
 use irq_framework::IrqId;
+use native_boot::BootPath;
 pub use rdif_display;
 use rdif_display::{
     DisplayController, DisplayError, DisplayState, Framebuffer, OutputId, Rect, ScanoutBuffer,
@@ -49,6 +51,7 @@ struct GpuRuntime {
     default_scanout: Option<DisplayState>,
     default_mapping: Option<Arc<MappableBacking>>,
     boot_dma: BootDma,
+    boot_path: BootPath,
 }
 
 enum BootDma {
@@ -134,9 +137,17 @@ static GPU_COMPLETION_NOTIFY: LazyInit<fn()> = LazyInit::new();
 /// [`wait_gpu_condition`].
 static GPU_WAIT_QUEUE: WaitQueue = WaitQueue::new();
 
+/// Selects the boot framebuffer consumer for the current kernel.
+#[derive(Clone, Copy)]
+pub enum BootDisplay {
+    Native,
+    /// Starry's mmap and KMS consumers have not yet migrated to native display.
+    Compatibility,
+}
+
 /// Register platform-discovered devices and select the boot rendering owner.
 /// Its framebuffer is separate from the availability of any rendering engine.
-pub fn init_gpu(devices: impl IntoIterator<Item = GpuRegistration>) {
+pub fn init_gpu(devices: impl IntoIterator<Item = GpuRegistration>, boot_display: BootDisplay) {
     let mut devices = devices.into_iter();
     let Some(mut registration) = devices.next() else {
         log::warn!("No GPU device found");
@@ -145,7 +156,27 @@ pub fn init_gpu(devices: impl IntoIterator<Item = GpuRegistration>) {
     let identity = registration.device.gpu().identity();
     log::info!("Use GPU device: {}", identity.device_name);
     let mut boot_dma = BootDma::Running;
-    let default_scanout = if registration.device.display().is_some() {
+    let mut boot_path = BootPath::Compatibility;
+    let default_scanout = if matches!(boot_display, BootDisplay::Native) {
+        match registration.device.select_native_display() {
+            Ok(()) => {
+                boot_path = match native_boot::NativeBoot::create(registration.device.as_mut()) {
+                    Ok(boot) => BootPath::Active(boot),
+                    Err(DisplayError::NotAvailable) => BootPath::NoOutput,
+                    Err(error) => {
+                        log::warn!("native boot display initialization failed: {error}");
+                        registration.device.request_native_display_stop();
+                        BootPath::Stopping
+                    }
+                };
+            }
+            Err(error) => {
+                log::warn!("native boot display unavailable: {error}");
+                boot_path = BootPath::NoOutput;
+            }
+        }
+        None
+    } else if registration.device.display().is_some() {
         match create_default_scanout(
             registration.device.as_mut(),
             &registration.dma,
@@ -161,9 +192,21 @@ pub fn init_gpu(devices: impl IntoIterator<Item = GpuRegistration>) {
         None
     };
     let mut registry = Registry::new();
-    let default_render = register_gpu(&mut registry, registration, default_scanout, boot_dma);
+    let default_render = register_gpu(
+        &mut registry,
+        registration,
+        default_scanout,
+        boot_dma,
+        boot_path,
+    );
     for registration in devices {
-        register_gpu(&mut registry, registration, None, BootDma::Running);
+        register_gpu(
+            &mut registry,
+            registration,
+            None,
+            BootDma::Running,
+            BootPath::Compatibility,
+        );
     }
     GRAPHICS.init_once(RegisteredGraphics {
         devices: registry,
@@ -176,6 +219,7 @@ fn register_gpu(
     mut registration: GpuRegistration,
     boot_scanout: Option<(DisplayState, Arc<MappableBacking>)>,
     boot_dma: BootDma,
+    boot_path: BootPath,
 ) -> DeviceId {
     let (default_scanout, default_mapping) = boot_scanout.unzip();
     let endpoint = registration.device.gpu().take_irq_endpoint();
@@ -187,6 +231,7 @@ fn register_gpu(
                 default_scanout,
                 default_mapping,
                 boot_dma,
+                boot_path,
             }),
             irq: registration.irq,
             endpoint,
@@ -650,6 +695,9 @@ pub fn framebuffer_backing() -> Result<Arc<dyn Backing>, DisplayError> {
 
 /// Rebinds the boot framebuffer after another scanout has been displayed.
 pub fn restore_default_scanout() -> Result<(), DisplayError> {
+    if let Some(result) = update_native_boot_scanout(true) {
+        return result;
+    }
     let (state, _) = default_framebuffer_mapping()?;
     with_display(|display| {
         // The default mapping is retained even if another image is active.
@@ -724,6 +772,83 @@ pub fn retry_boot_scanout_stop() -> bool {
     false
 }
 
+/// Refresh the native boot framebuffer, if this kernel uses the native path.
+/// `None` directs the temporary compatibility consumer to its existing path.
+pub fn refresh_native_boot_scanout() -> Option<Result<(), DisplayError>> {
+    update_native_boot_scanout(false)
+}
+
+fn update_native_boot_scanout(restore: bool) -> Option<Result<(), DisplayError>> {
+    let owner = default_render()?;
+    let fence = {
+        let mut runtime = owner.control.lock();
+        let GpuRuntime {
+            boot_path, device, ..
+        } = &mut *runtime;
+        match boot_path {
+            BootPath::Compatibility => return None,
+            BootPath::Active(boot) if GPU_WORK_NOTIFY.is_inited() => {
+                boot.submit(device.as_mut(), restore)
+            }
+            BootPath::Active(_) => Err(DisplayError::NotReady),
+            _ => Err(DisplayError::NotAvailable),
+        }
+    };
+    if GPU_WORK_NOTIFY.is_inited() {
+        (*GPU_WORK_NOTIFY)();
+    }
+    Some(fence.and_then(|fence| fence.map_or(Ok(()), native_boot::wait_commit)))
+}
+
+/// Services native boot display completions. Pending operations and unconfirmed
+/// reset both need timer progress even when no device IRQ is delivered.
+pub fn service_native_boot_display() -> bool {
+    use rdif_display::transaction::{DisplayEvent, DisplayEventSink};
+
+    struct FailedBootstrap;
+    impl DisplayEventSink for FailedBootstrap {
+        fn publish(&mut self, _: DisplayEvent) {
+            // The exclusive boot call already delivered an error. There are
+            // no published image/commit handles to notify.
+        }
+    }
+
+    let Some(owner) = default_render() else {
+        return false;
+    };
+    let progress = {
+        let mut runtime = owner.control.lock();
+        let GpuRuntime {
+            boot_path, device, ..
+        } = &mut *runtime;
+        match boot_path {
+            BootPath::Active(boot) => {
+                owner.work_pending.swap(false, Ordering::AcqRel);
+                let progress = boot.service(device.as_mut());
+                if !boot.is_live() && device.native_display_stopped() {
+                    *boot_path = BootPath::Stopped;
+                }
+                progress
+            }
+            BootPath::Stopping => {
+                owner.work_pending.swap(false, Ordering::AcqRel);
+                if let Some(display) = device.native_display() {
+                    let _ = display.service(&mut FailedBootstrap);
+                }
+                if device.native_display_stopped() {
+                    *boot_path = BootPath::Stopped;
+                }
+                return matches!(boot_path, BootPath::Stopping);
+            }
+            _ => return false,
+        }
+    };
+    if let Some((signal, result)) = progress.wake {
+        signal.complete(result);
+    }
+    progress.timer_needed
+}
+
 /// Advances only registrations whose hard IRQ recorded pending work.
 pub fn service_irq_work() -> Result<(), GpuError> {
     if !GRAPHICS.is_inited() {
@@ -736,6 +861,12 @@ pub fn service_irq_work() -> Result<(), GpuError> {
         }
         let result = {
             let mut runtime = owner.control.lock();
+            if matches!(
+                runtime.boot_path,
+                BootPath::Active(_) | BootPath::Stopping | BootPath::Stopped
+            ) {
+                continue;
+            }
             if runtime.ensure_running().is_err() {
                 owner.work_pending.swap(false, Ordering::AcqRel);
                 continue;
@@ -777,7 +908,9 @@ impl RegisteredGpu {
     /// Called in task context after the platform enabled this device's IRQ action.
     pub fn enable_irq_source(&self) {
         let mut runtime = self.control.lock();
-        if runtime.ensure_running().is_ok() {
+        if runtime.ensure_running().is_ok()
+            && !matches!(runtime.boot_path, BootPath::Stopping | BootPath::Stopped)
+        {
             runtime.device.enable_irq_source();
         }
     }

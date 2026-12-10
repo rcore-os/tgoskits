@@ -1,7 +1,8 @@
 use alloc::{boxed::Box, string::String, vec::Vec};
+use core::num::NonZeroUsize;
 
-use dma_api::DeviceDma;
-use rdif_display::DisplayController;
+use dma_api::{DeviceDma, DmaMapping};
+use rdif_display::{DisplayController, transaction};
 use rdif_gpu::GpuDevice;
 use rdrive::DriverGeneric;
 
@@ -16,6 +17,33 @@ use crate::{
 pub trait GraphicsOwner: DriverGeneric {
     fn gpu(&mut self) -> &mut dyn GpuDevice;
     fn display(&mut self) -> Option<&mut dyn DisplayController>;
+
+    /// Select the native display interface before creating any GPU resources.
+    fn select_native_display(&mut self) -> Result<(), transaction::DisplayError> {
+        Err(transaction::DisplayError::Unsupported)
+    }
+
+    /// The already-selected native interface; this does not switch modes.
+    fn native_display(&mut self) -> Option<&mut dyn transaction::DisplayController> {
+        None
+    }
+
+    /// Allocate storage in this owner's display DMA scope.
+    fn allocate_display_mapping(
+        &self,
+        _len: NonZeroUsize,
+        _align: usize,
+    ) -> Result<DmaMapping, transaction::DisplayError> {
+        Err(transaction::DisplayError::Unsupported)
+    }
+
+    /// Stop the selected display generation. Drive its service until stopped.
+    fn request_native_display_stop(&mut self) {}
+
+    /// Whole-device stop confirmation, distinct from operation failure.
+    fn native_display_stopped(&self) -> bool {
+        false
+    }
 
     /// Arm the endpoint only after its platform interrupt action is enabled.
     /// Devices whose transport has no separate mask need no transition here.

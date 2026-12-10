@@ -21,9 +21,10 @@ pub(crate) fn start() {
             // Reset readback need not generate an interrupt. Wait on a timer
             // only while a backing is retained and never under a device lock.
             boot_stop_pending = boot_stop_pending && ax_gpu::retry_boot_scanout_stop();
-            let wait = if boot_stop_pending {
+            let native_pending = ax_gpu::service_native_boot_display();
+            let wait = if boot_stop_pending || native_pending {
                 GPU_IRQ_WORK
-                    .wait_timeout(Duration::from_millis(10))
+                    .wait_timeout(Duration::from_millis(if native_pending { 1 } else { 10 }))
                     .map(|_| ())
             } else {
                 GPU_IRQ_WORK.wait()
