@@ -14,6 +14,7 @@ use core::{
     time::Duration,
 };
 
+use ax_driver::display::GraphicsOwner;
 pub use ax_graphics::DeviceId;
 use ax_graphics::Registry;
 use ax_lazyinit::LazyInit;
@@ -23,7 +24,7 @@ use dma_api::DeviceDma;
 use irq_framework::IrqId;
 pub use rdif_display;
 use rdif_display::{
-    DisplayError, DisplayState, Framebuffer, GpuDisplay, OutputId, Rect, ScanoutBuffer,
+    DisplayController, DisplayError, DisplayState, Framebuffer, OutputId, Rect, ScanoutBuffer,
 };
 pub use rdif_gpu;
 use rdif_gpu::{
@@ -31,37 +32,15 @@ use rdif_gpu::{
     GpuIdentity, GpuIrqEndpoint, PixelFormat,
 };
 
-/// One device object. Headless GPUs do not need to implement display control.
-pub enum ErasedGpuDevice {
-    GpuOnly(Box<dyn GpuDevice>),
-    WithDisplay(Box<dyn GpuDisplay>),
-}
-
-impl ErasedGpuDevice {
-    fn gpu(&mut self) -> &mut dyn GpuDevice {
-        match self {
-            Self::GpuOnly(device) => device.as_mut(),
-            Self::WithDisplay(device) => device.as_mut(),
-        }
-    }
-
-    fn display(&mut self) -> Option<&mut dyn GpuDisplay> {
-        match self {
-            Self::GpuOnly(_) => None,
-            Self::WithDisplay(device) => Some(device.as_mut()),
-        }
-    }
-}
-
 /// Prepared device and its DMA domain supplied by platform discovery.
 pub struct GpuRegistration {
-    pub device: ErasedGpuDevice,
+    pub device: Box<dyn GraphicsOwner>,
     pub dma: DeviceDma,
     pub irq: Option<IrqId>,
 }
 
 struct GpuRuntime {
-    device: ErasedGpuDevice,
+    device: Box<dyn GraphicsOwner>,
     dma: DeviceDma,
     default_scanout: Option<DisplayState>,
     default_mapping: Option<Arc<MappableBacking>>,
@@ -145,15 +124,16 @@ pub fn init_gpu(devices: impl IntoIterator<Item = GpuRegistration>) {
     };
     let identity = registration.device.gpu().identity();
     log::info!("Use GPU device: {}", identity.device_name);
-    let default_scanout = match registration.device.display() {
-        Some(device) => match create_default_scanout(device, &registration.dma) {
+    let default_scanout = if registration.device.display().is_some() {
+        match create_default_scanout(registration.device.as_mut(), &registration.dma) {
             Ok(state) => state,
             Err(error) => {
                 log::warn!("GPU display initialization failed: {error}");
                 None
             }
-        },
-        None => None,
+        }
+    } else {
+        None
     };
     let (default_scanout, default_mapping) = default_scanout.unzip();
 
@@ -196,9 +176,10 @@ fn register_gpu(
 }
 
 fn create_default_scanout(
-    device: &mut dyn GpuDisplay,
+    owner: &mut dyn GraphicsOwner,
     dma: &DeviceDma,
 ) -> Result<Option<(DisplayState, Arc<MappableBacking>)>, DisplayError> {
+    let device = owner.display().ok_or(DisplayError::NotAvailable)?;
     let output = (0..device.output_count())
         .map(OutputId::new)
         .find_map(|id| device.output(id).ok().filter(|info| info.connected))
@@ -223,7 +204,7 @@ fn create_default_scanout(
         let mapping = Arc::new(MappableBacking::new(Arc::new(DmaFramebuffer::allocate(
             dma, size,
         )?)));
-        let buffer = match device.create_buffer(
+        let buffer = match owner.gpu().create_buffer(
             BufferDescriptor::Image2d {
                 width: mode.width,
                 height: mode.height,
@@ -254,12 +235,16 @@ fn create_default_scanout(
                 height: mode.height,
             }],
         };
-        if let Err(error) = device.check(&state) {
+        let checked = owner
+            .display()
+            .ok_or(DisplayError::NotAvailable)?
+            .check(&state);
+        if let Err(error) = checked {
             if let ScanoutBuffer::Gpu(handle) = buffer {
-                let completion = device.release_buffer(handle)?;
+                let completion = owner.gpu().release_buffer(handle)?;
                 // The mapping leaves scope below: observe the fenced unref's
                 // completion before the DMA goes back to the allocator.
-                wait_rollback_completion_exclusive(device, completion);
+                wait_rollback_completion_exclusive(owner.gpu(), completion);
             }
             if matches!(
                 error,
@@ -269,10 +254,14 @@ fn create_default_scanout(
             }
             return Err(error);
         }
-        if let Err(error) = device.commit(&state) {
+        let committed = owner
+            .display()
+            .ok_or(DisplayError::NotAvailable)?
+            .commit(&state);
+        if let Err(error) = committed {
             if let ScanoutBuffer::Gpu(handle) = buffer {
-                let completion = device.release_buffer(handle)?;
-                wait_rollback_completion_exclusive(device, completion);
+                let completion = owner.gpu().release_buffer(handle)?;
+                wait_rollback_completion_exclusive(owner.gpu(), completion);
             }
             return Err(error);
         }
@@ -467,7 +456,9 @@ pub fn with_gpu_for_cleanup<R>(
 }
 
 /// Accesses the display capability of the same registered GPU.
-pub fn with_display<R>(access: impl FnOnce(&mut dyn GpuDisplay) -> R) -> Result<R, DisplayError> {
+pub fn with_display<R>(
+    access: impl FnOnce(&mut dyn DisplayController) -> R,
+) -> Result<R, DisplayError> {
     if !has_gpu() {
         return Err(DisplayError::NotAvailable);
     }
@@ -490,7 +481,7 @@ pub fn with_display<R>(access: impl FnOnce(&mut dyn GpuDisplay) -> R) -> Result<
 /// Allows a display cleanup operation while an output-change query is pending.
 /// Callers must not use stale output information to select a new scanout.
 pub fn with_display_for_cleanup<R>(
-    access: impl FnOnce(&mut dyn GpuDisplay) -> R,
+    access: impl FnOnce(&mut dyn DisplayController) -> R,
 ) -> Result<R, DisplayError> {
     if !has_gpu() {
         return Err(DisplayError::NotAvailable);
@@ -639,23 +630,32 @@ pub fn wait_completion(completion: Completion, timeout: Duration) -> Result<(), 
 /// device lock is released. The caller still needs to coordinate CPU writes
 /// with GPU submissions through `with_display`.
 pub fn framebuffer_backing() -> Result<Arc<dyn Backing>, DisplayError> {
-    with_display(|device| {
+    let owner = default_render().ok_or(DisplayError::NotAvailable)?;
+    let mut runtime = owner.control.lock();
+    let result = (|| {
+        service_pending(&owner, &mut runtime)?;
+        let device = runtime.device.display().ok_or(DisplayError::NotAvailable)?;
         for id in (0..device.output_count()).map(OutputId::new) {
-            let Some(state) = device.current_state(id)? else {
-                continue;
-            };
-            let Some(framebuffer) = state.framebuffer else {
+            let Some(framebuffer) = device
+                .current_state(id)?
+                .and_then(|state| state.framebuffer)
+            else {
                 continue;
             };
             return match framebuffer.buffer {
                 ScanoutBuffer::Backing(backing) => Ok(backing),
-                ScanoutBuffer::Gpu(buffer) => device
+                ScanoutBuffer::Gpu(buffer) => runtime
+                    .device
+                    .gpu()
                     .buffer_backing(buffer)?
                     .ok_or(DisplayError::NotAvailable),
             };
         }
         Err(DisplayError::NotAvailable)
-    })?
+    })();
+    drop(runtime);
+    notify_completions();
+    result
 }
 
 /// Rebinds the boot framebuffer after another scanout has been displayed.

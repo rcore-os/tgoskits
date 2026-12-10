@@ -12,7 +12,7 @@ use core::{
 use ax_sync::PreemptIrqSaveGuard;
 use dma_api::{DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDomainId};
 use rdif_display::DisplayController;
-use rdif_gpu::{BusIdentity, GpuIrqEndpoint, GpuIrqEvent, PciIdentity};
+use rdif_gpu::{BusIdentity, GpuDevice, GpuIrqEndpoint, GpuIrqEvent, PciIdentity};
 use rdrive::{PlatformDevice, probe::OnProbeError};
 use virtio_drivers::{
     PhysAddr, Result as VirtIoResult,
@@ -21,9 +21,25 @@ use virtio_drivers::{
 use virtio_gpu::{VirtIoGpu, VirtIoGpuDevice};
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
-use crate::{BindingInfo, display::PlatformDeviceGpu, virtio::VirtIoHalImpl};
+use crate::{
+    BindingInfo,
+    display::{GraphicsOwner, PlatformDeviceGraphics},
+    virtio::VirtIoHalImpl,
+};
 #[cfg(feature = "pci")]
 use crate::{PciIrqRequirement, binding_info_from_pci};
+
+impl<H: virtio_drivers::Hal + 'static, T: Transport + Send + 'static> GraphicsOwner
+    for VirtIoGpuDevice<H, T>
+{
+    fn gpu(&mut self) -> &mut dyn GpuDevice {
+        self
+    }
+
+    fn display(&mut self) -> Option<&mut dyn DisplayController> {
+        Some(self)
+    }
+}
 
 #[cfg(feature = "pci")]
 crate::model_register!(
@@ -152,7 +168,7 @@ fn register_transport_prepared<T: Transport + Send + 'static>(
     let device = VirtIoGpuDevice::new(raw, dma.info().domain(), identity, Some(irq_endpoint))
         .map_err(|error| OnProbeError::other(format!("virtio-gpu outputs: {error:?}")))?;
     let count = device.output_count();
-    let irq = platform.register_gpu_display_with_info(device, dma, info);
+    let irq = platform.register_graphics(device, dma, info);
     log::info!("registered virtio GPU outputs={count} irq={irq:?}");
     Ok(())
 }

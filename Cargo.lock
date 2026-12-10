@@ -1074,6 +1074,7 @@ dependencies = [
 name = "ax-gpu"
 version = "0.1.0"
 dependencies = [
+ "ax-driver",
  "ax-graphics",
  "ax-hal",
  "ax-lazyinit",

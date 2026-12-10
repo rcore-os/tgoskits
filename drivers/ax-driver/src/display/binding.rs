@@ -1,7 +1,7 @@
 use alloc::{boxed::Box, string::String, vec::Vec};
 
 use dma_api::DeviceDma;
-use rdif_display::GpuDisplay;
+use rdif_display::DisplayController;
 use rdif_gpu::GpuDevice;
 use rdrive::DriverGeneric;
 
@@ -10,30 +10,23 @@ use crate::{
     registration::{BoundDevice, TakeRegistered, register_bound_device, take_registered_device},
 };
 
-/// Exactly one registered owner of a GPU and its optional scanout capability.
-pub enum RegisteredGpuDevice {
-    GpuOnly(Box<dyn GpuDevice>),
-    WithDisplay(Box<dyn GpuDisplay>),
-}
-
-impl RegisteredGpuDevice {
-    fn name(&self) -> &str {
-        match self {
-            Self::GpuOnly(device) => device.name(),
-            Self::WithDisplay(device) => device.name(),
-        }
-    }
+/// A registered graphics owner exposes each capability separately. The
+/// owner, not a pair of independently registered drivers, serializes access
+/// to any shared transport and resource storage.
+pub trait GraphicsOwner: DriverGeneric {
+    fn gpu(&mut self) -> &mut dyn GpuDevice;
+    fn display(&mut self) -> Option<&mut dyn DisplayController>;
 }
 
 pub struct PlatformGpuDevice {
     name: String,
     info: BindingInfo,
-    device: Option<RegisteredGpuDevice>,
+    device: Option<Box<dyn GraphicsOwner>>,
     dma: Option<DeviceDma>,
 }
 
 impl PlatformGpuDevice {
-    fn new(device: RegisteredGpuDevice, dma: DeviceDma, info: BindingInfo) -> Self {
+    fn new(device: Box<dyn GraphicsOwner>, dma: DeviceDma, info: BindingInfo) -> Self {
         Self {
             name: device.name().into(),
             info,
@@ -68,7 +61,7 @@ impl BoundDevice for PlatformGpuDevice {
 }
 
 pub struct TakenGpuDevice {
-    pub device: RegisteredGpuDevice,
+    pub device: Box<dyn GraphicsOwner>,
     pub dma: DeviceDma,
     pub irq: Option<BindingIrq>,
 }
@@ -85,69 +78,24 @@ impl TakeRegistered for PlatformGpuDevice {
     }
 }
 
-pub trait PlatformDeviceGpu {
-    fn register_gpu_with_info<T>(
+pub trait PlatformDeviceGraphics {
+    fn register_graphics(
         self,
-        device: T,
+        owner: impl GraphicsOwner + 'static,
         dma: DeviceDma,
         info: BindingInfo,
-    ) -> Option<usize>
-    where
-        T: GpuDevice + 'static;
-
-    fn register_gpu_display_with_info<T>(
-        self,
-        device: T,
-        dma: DeviceDma,
-        info: BindingInfo,
-    ) -> Option<usize>
-    where
-        T: GpuDisplay + 'static;
+    ) -> Option<usize>;
 }
 
-impl PlatformDeviceGpu for rdrive::PlatformDevice {
-    fn register_gpu_with_info<T>(
+impl PlatformDeviceGraphics for rdrive::PlatformDevice {
+    fn register_graphics(
         self,
-        device: T,
+        owner: impl GraphicsOwner + 'static,
         dma: DeviceDma,
         info: BindingInfo,
-    ) -> Option<usize>
-    where
-        T: GpuDevice + 'static,
-    {
-        register_gpu_with_info(
-            self,
-            RegisteredGpuDevice::GpuOnly(Box::new(device)),
-            dma,
-            info,
-        )
+    ) -> Option<usize> {
+        register_bound_device(self, PlatformGpuDevice::new(Box::new(owner), dma, info))
     }
-
-    fn register_gpu_display_with_info<T>(
-        self,
-        device: T,
-        dma: DeviceDma,
-        info: BindingInfo,
-    ) -> Option<usize>
-    where
-        T: GpuDisplay + 'static,
-    {
-        register_gpu_with_info(
-            self,
-            RegisteredGpuDevice::WithDisplay(Box::new(device)),
-            dma,
-            info,
-        )
-    }
-}
-
-fn register_gpu_with_info(
-    platform: rdrive::PlatformDevice,
-    device: RegisteredGpuDevice,
-    dma: DeviceDma,
-    info: BindingInfo,
-) -> Option<usize> {
-    register_bound_device(platform, PlatformGpuDevice::new(device, dma, info))
 }
 
 pub fn take_gpu_devices() -> crate::Result<Vec<TakenGpuDevice>> {

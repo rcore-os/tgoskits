@@ -1,4 +1,4 @@
-use rdif_gpu::{Completion, CompletionStatus, GpuDevice};
+use rdif_gpu::{Completion, CompletionStatus};
 
 use crate::{DisplayError, DisplayEvent, DisplayState, DriverGeneric, OutputId, OutputInfo};
 
@@ -28,9 +28,3 @@ pub trait DisplayController: DriverGeneric {
     /// Drain one event after the GPU control owner has serviced IRQ work.
     fn poll_event(&mut self) -> Option<DisplayEvent>;
 }
-
-/// One registered device implements both GPU and display capabilities.
-/// A GPU without an output may be registered as `dyn GpuDevice` instead.
-pub trait GpuDisplay: GpuDevice + DisplayController {}
-
-impl<T: GpuDevice + DisplayController + ?Sized> GpuDisplay for T {}

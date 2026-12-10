@@ -23,21 +23,13 @@ pub(crate) fn init_gpu() {
 
 #[cfg(feature = "display")]
 fn adapt_gpu_device(taken: ax_driver::display::TakenGpuDevice) -> ax_gpu::GpuRegistration {
-    let device = match taken.device {
-        ax_driver::display::RegisteredGpuDevice::GpuOnly(device) => {
-            ax_gpu::ErasedGpuDevice::GpuOnly(device)
-        }
-        ax_driver::display::RegisteredGpuDevice::WithDisplay(device) => {
-            ax_gpu::ErasedGpuDevice::WithDisplay(device)
-        }
-    };
     let irq = taken
         .irq
         .map(crate::irq::resolve_binding_irq)
         .transpose()
         .unwrap_or_else(|err| panic!("failed to resolve GPU IRQ: {err:?}"));
     ax_gpu::GpuRegistration {
-        device,
+        device: taken.device,
         dma: taken.dma,
         irq,
     }
