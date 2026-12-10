@@ -28,8 +28,8 @@ pub(crate) use paging::visit_boot_mappings;
 
 /// Selects the firmware-provided FDT or falls back to the embedded board blob.
 ///
-/// Call after relocation: the embedded blob pointer is a linked address while
-/// `FDT_ADDR` holds a physical address.
+/// Call after relocation and before the MMU is enabled: the embedded blob's
+/// runtime pointer is then its physical load address.
 pub(crate) fn select_boot_fdt(fdt_addr: usize) -> usize {
     if fdt_addr != 0 {
         return fdt_addr;
@@ -38,9 +38,7 @@ pub(crate) fn select_boot_fdt(fdt_addr: usize) -> usize {
     if blob.is_empty() {
         return 0;
     }
-    (blob.as_ptr() as usize)
-        .wrapping_sub(crate::consts::VM_LOAD_ADDRESS)
-        .wrapping_add(crate::consts::KERNEL_LOAD_ADDRESS)
+    blob.as_ptr() as usize
 }
 pub use relocate::apply as relocate;
 
@@ -121,7 +119,7 @@ impl ArchTrait for Arch {
     -> Result<crate::mem::VirtualAddressSpaceLayout, crate::mem::VirtualAddressSpaceError> {
         crate::mem::VirtualAddressSpaceLayout::try_new(
             crate::mem::configured_user_space(if usize::BITS == 32 {
-                0xC000_0000
+                addrspace::PAGE_OFFSET
             } else {
                 1usize << 38
             }),
