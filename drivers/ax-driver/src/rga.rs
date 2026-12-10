@@ -80,7 +80,9 @@ fn probe(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         crate::binding_resolver::dma_coherency_from_fdt(&info),
         dma_api::DmaConstraints::new(u32::MAX as u64),
     ));
-    let rga = RockchipRga::new(&resources, dma);
+    // SAFETY: these powered, clocked MMIO windows are registered once for
+    // this FDT node. The platform mapping, clocks and direct DMA are retained.
+    let rga = unsafe { RockchipRga::new(&resources, dma) };
     let core_count = rga.core_count();
     let version = rga.cores().first().map(|c| c.version());
     plat_dev.register(rga);

@@ -14,15 +14,16 @@ use core::ffi::c_int;
 
 use axfs_ng_vfs::{NodeFlags, VfsError, VfsResult};
 use axpoll::{IoEvents, Pollable};
+use rdif_blit::BlitDevice;
 use rockchip_rga::{
     RgaVersion, RockchipRga,
     backend::RgaStatus,
-    librga_abi,
     operation::{ImageDesc, RgaOperation},
 };
 
 use crate::{
     StarryError, StarryResult,
+    compat::rga as librga_abi,
     device::DeviceDriver,
     file::{
         File as KernelFile, FileLike, IoDst, IoSrc, Kstat,
@@ -276,11 +277,7 @@ impl RgaFile {
                         Err(_) => continue, // device released — not the one we want
                     },
                 };
-                if guard
-                    .cores()
-                    .iter()
-                    .any(|c| c.config().version == RgaVersion::Rga2)
-                {
+                if guard.capabilities().copy {
                     break 'acquire guard;
                 }
                 // Not the RGA2 device — release and keep looking.
