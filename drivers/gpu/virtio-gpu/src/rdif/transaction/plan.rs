@@ -120,19 +120,23 @@ impl Engine {
         }
         let mut commands = VecDeque::new();
         let new_use = target.image().is_some() && target.image() != before.image();
+        let routed = target.output.pipeline == Some(target.pipeline.pipeline)
+            && self.topology.outputs[index].connection == ConnectionState::Connected;
         match (
             target.primary.config,
             target.pipeline.config,
             target.output.pipeline,
         ) {
-            (LayerConfig::Disabled, PipelineConfig::Disabled, None) => {
-                if before.image().is_some() {
-                    commands.push_back(Step::Control(DisplayControl::SetScanout {
-                        rect: Rect::default(),
-                        scanout_id: index as u32,
-                        resource_id: 0,
-                    }));
-                }
+            (LayerConfig::Disabled, PipelineConfig::Disabled, None) => {}
+            (
+                LayerConfig::Disabled,
+                PipelineConfig::Active {
+                    mode: Mode::Virtual(_),
+                },
+                Some(_),
+            ) if routed => {
+                // Keeping the virtual route and mode does not program timing.
+                // Only the primary image binding needs a hardware change.
             }
             (
                 LayerConfig::Surface { state, .. },
@@ -141,10 +145,7 @@ impl Engine {
                 },
                 Some(pipeline),
             ) => {
-                if pipeline != state.pipeline
-                    || pipeline != target.pipeline.pipeline
-                    || self.topology.outputs[index].connection != ConnectionState::Connected
-                {
+                if !routed || pipeline != state.pipeline {
                     return Err(DisplayError::InvalidState);
                 }
                 let image = self
@@ -220,6 +221,14 @@ impl Engine {
                 }
             }
             _ => return Err(DisplayError::InvalidState),
+        }
+        if target.image().is_none() && before.image().is_some() {
+            // Keep the old image use until this exact fenced unbind succeeds.
+            commands.push_back(Step::Control(DisplayControl::SetScanout {
+                rect: Rect::default(),
+                scanout_id: index as u32,
+                resource_id: 0,
+            }));
         }
         cursor::append(
             index,
