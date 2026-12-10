@@ -48,7 +48,7 @@ pub(crate) fn init_allocator() {
 /// `BootReclaimable`, so the boot allocator never used them. They become normal
 /// RAM only after this kernel installed its own stack, page tables and CPU-local
 /// state.
-#[cfg(feature = "paging")]
+#[cfg(all(feature = "paging", not(any(test, feature = "host-test"))))]
 pub(crate) fn reclaim_kexec_memory() {
     for range in ax_hal::boot::kexec_reclaim_ranges() {
         if range.len == 0 {

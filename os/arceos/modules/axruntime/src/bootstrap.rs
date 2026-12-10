@@ -176,6 +176,7 @@ pub fn rust_main(cpu_id: usize, arg: usize) -> ! {
         // The receiver now owns its final stack and page tables. Ranges that
         // were reachable only by the stopped previous execution context can
         // enter the general allocator.
+        #[cfg(not(any(test, feature = "host-test")))]
         crate::boot_memory::reclaim_kexec_memory();
         ax_hal::trap::set_page_fault_handler(runtime_page_fault_handler);
     }
