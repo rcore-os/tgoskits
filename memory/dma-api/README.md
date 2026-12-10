@@ -219,3 +219,58 @@ network pools, NVMe PRP data buffers, and accelerator input/output buffers.
 Use `StreamingMap` for caller-owned buffers whose lifetime is tied to one DMA
 operation: USB transfer buffers, SDHCI/DWMMC/Phytium MCI block request slices,
 or any buffer allocated outside the DMA API.
+
+## Long-lived mappings and hardware access
+
+A `DmaMapping` owns a persistent device mapping, separate from the permission
+to use its DMA addresses. Create one `DmaAccessPool` per device owner and
+generation. The pool checks the exact issuing generation as well as mapping
+direction; a common `DmaDomainId::Direct` is not a shared device identity.
+Mapped spans are checked against the device's address, alignment, segment and
+boundary constraints. The driver must still validate its descriptor and
+offset-specific limits.
+
+1. Allocate a zeroed `DmaMapping` with `pool.allocate_mapping(...)`. An
+   attachment provider with a real, stable zero-copy mapping may instead
+   implement `DmaMappingBacking` and adopt it with `pool.import_mapping(...)`.
+   The provider owns the mapping, pins the true storage, and reports its
+   segments, permissions and cache policy. Imported mappings of the same
+   storage and all CPU aliases must share its `DmaMemoryAccess` gate.
+2. Before exposing any address to hardware, call
+   `pool.begin_access(&mapping, direction)` for each independent access. Store
+   the returned `DmaAccessId` alongside the command or scanout usage, and
+   obtain addresses from `pool.segments(&id)`. Place the device's usual
+   publication/observation barriers. A `Full` result is backpressure before
+   that access has been published.
+3. Use `pool.retire_after_stop(&id)` only after verifying the matching hardware
+   evidence. A command completion covers that command, not a persistent
+   scanout. Retire scanout only after the protocol confirms that replacement,
+   disable, or a verified stop prevents any further fetch. If a request was
+   never published, the driver may retire it once it proves hardware could
+   never observe it.
+4. On teardown, close the pool before attempting device stop. If stop cannot
+   be proved, `pool.quarantine()` closes admission and marks the outstanding
+   records in place. Preserve this pool in an owner that outlives device
+   removal. Inspect `pool.records()` for the affected IDs, mappings and
+   directions and reclaim them with `retire_after_stop` only after actual
+   stop/isolation, including draining already issued DMA. Do not re-create
+   the pool to bypass quarantine or treat a timeout or reset request as proof.
+
+Each lease covers the whole mapping. Reads of the same mapping can coexist;
+writers, other mappings of the same storage, and CPU access are excluded
+until the last lease retires. Owned storage uses `mapping.with_cpu_bytes(...)`
+when idle; providers use their own CPU access API while holding a
+`DmaMemoryAccess::try_cpu_access` guard. Before the first lease, sync gives
+ownership to the device; after the last lease, sync returns it to the CPU.
+This scheme does not grant access to independently writable user mappings,
+guarantee contents after device failure, or replace device barriers.
+
+The pool preallocates its slot budget for both live and quarantined accesses.
+Dropping a mapping handle or losing a lease ID does not end a hardware access:
+the pool retains the backing, backend, and storage reservation. If a caller
+incorrectly drops a pool with outstanding records, it logs the failure and
+retains those resources rather than risking use-after-free. This last-resort
+path cannot be reclaimed; normal owners must move the pool to their
+recoverable quarantine instead. Neither this API nor `DmaOp` can turn a
+bounce mapping into a shared zero-copy attachment or retry a failed backend
+unmap after the backend consumed the handle.
