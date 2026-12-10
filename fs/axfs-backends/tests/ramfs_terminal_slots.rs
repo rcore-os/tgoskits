@@ -86,6 +86,23 @@ fn terminal_ancestor_chain_reserves_backing_slots_and_mount_covers() {
     let other = root.create("other", CreateSpec::Directory, ATTR).unwrap();
     let source = other.create("source", CreateSpec::Regular, ATTR).unwrap();
     let namespace = MountNamespace::from_location(&root);
+
+    let (visible, edge) = TerminalAncestor::lookup_component(&root, "a").unwrap();
+    assert!(visible.ptr_eq(&a));
+    assert!(edge.unwrap().child().ptr_eq(&visible));
+    let link = other
+        .create("symlink", CreateSpec::Symlink { target: "source" }, ATTR)
+        .unwrap();
+    for (name, expected) in [("source", &source), ("symlink", &link)] {
+        let (visible, edge) = TerminalAncestor::lookup_component(&other, name).unwrap();
+        assert!(visible.ptr_eq(expected));
+        assert!(edge.is_none());
+    }
+    assert!(matches!(
+        TerminalAncestor::lookup_component(&other, "absent"),
+        Err(TerminalSlotError::Rejected(VfsError::NotFound))
+    ));
+
     let walk = || {
         let a = TerminalAncestor::lookup(&root, "a").unwrap();
         let b = TerminalAncestor::lookup(a.child(), "b").unwrap();
@@ -174,6 +191,9 @@ fn terminal_ancestor_chain_reserves_backing_slots_and_mount_covers() {
     root.rename("a", &other, "moved").unwrap();
     assert!(other.lookup_no_follow("moved").unwrap().ptr_eq(&a));
     let cover = b.mount(&incoming).unwrap().root_location();
+    let (visible, edge) = TerminalAncestor::lookup_component(&a, "b").unwrap();
+    assert!(visible.ptr_eq(&cover));
+    assert!(edge.is_none());
     assert!(matches!(
         TerminalAncestor::lookup(&a, "b"),
         Err(TerminalSlotError::Unsupported)
