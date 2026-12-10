@@ -82,6 +82,17 @@ cargo xtask starry test qemu --arch x86_64
 
 `cargo xtask test` 运行标准库测试白名单中当前登记的包；改动已经提交后，可以用 `cargo xtask test --since <REF>` 选择受影响的包。QEMU 测试验证对应运行路径，包级测试和静态检查分别覆盖各自的既定边界。
 
+### 2.4 kexec 热切换（实验）
+
+AArch64 和 RISC-V64 在显式启用 `kexec` 功能、单核 QEMU `virt`、NVMe 磁盘根和受控设备白名单下提供
+`kexec_file_load(2)` 与 `reboot(LINUX_REBOOT_CMD_KEXEC)`。镜像格式是 StarryOS 私有 ELF64 `ET_DYN`
+加 `StarryOS` `PT_NOTE` 热入口声明，不是 Linux bzImage、arm64 `Image`、PE 或普通可执行 ELF；
+`kexec-tools`、kdump、签名验证、SMP、设备热插拔和 x86_64 不在该能力范围内。
+
+该能力目前没有 `cargo xtask starry test` 集成用例。手动验证需要在根盘内提供通过宿主构建或客体自编译得到的
+带 note ELF，并在切换后由新内核输出 `KEXEC_HOP2_START` 和实际测例完成标记；仅看到旧内核返回或 shell
+提示符不构成切换成功。设备停运失败时必须复位或停机，不能用冷启动成功替代热切换证据。
+
 ## 3. 文档
 
 快速开始、构建和运行参考位于文档站点。OpenRC 启动等子系统说明保存在 `docs/`。

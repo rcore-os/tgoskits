@@ -700,6 +700,14 @@ cargo xtask starry app qemu -t stress/git --arch riscv64
 cargo xtask starry app qemu -t k230-qemu/qemu-k230/kpu-smoke --arch riscv64
 ```
 
+## kexec 手动验证
+
+kexec 能力尚未纳入自动用例。AArch64/RISC-V64 的手动验证必须使用显式启用 `kexec` 的单核 QEMU `virt`、
+NVMe 根和受控设备；镜像必须是带 `StarryOS` `PT_NOTE` 的私有 ELF64，不能用 Linux bzImage/Image、PE、
+普通 ELF 或 `kexec-tools` 替代。切换成功后新内核应输出 `KEXEC_HOP2_START` 并运行实际测例；旧内核的
+`KEXEC_HOP1_LOADED`、`reboot` 返回或冷启动 shell 都不能单独作为成功判据。宿主要固定 QEMU 版本和启动参数，
+并为每次运行重新构建/注入目标 ELF，不能复用上次运行或 `target/` 中的镜像。
+
 ## 维护注意事项
 
 - 只为实际验证通过的架构添加 `qemu-<arch>.toml`。
