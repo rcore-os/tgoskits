@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ax_atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use ax_atomic::{AtomicBool, AtomicU64, Ordering};
 use ax_std::os::arceos::{
     api::{
         task as api,

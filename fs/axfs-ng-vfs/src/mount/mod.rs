@@ -8,7 +8,9 @@ use alloc::{
 };
 use core::{any::Any, iter, ops::Deref, time::Duration};
 
-use ax_atomic::{AtomicBool, AtomicExt, AtomicU8, AtomicU64, Ordering};
+#[cfg(not(target_has_atomic = "64"))]
+use ax_atomic::AtomicExt;
+use ax_atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use hashbrown::HashMap;
 use inherit_methods_macro::inherit_methods;
 
@@ -758,7 +760,8 @@ impl Mountpoint {
     /// concurrent writer changes the options before publication.
     pub fn update_mount_options(&self, update: impl Fn(&mut MountOptions)) {
         let mut topology = TopologyUpdate::new(self.domain());
-        self.mount_options
+        let _ = self
+            .mount_options
             .try_update(Ordering::AcqRel, Ordering::Acquire, |encoded| {
                 let mut options = MountOptions::decode(encoded);
                 update(&mut options);

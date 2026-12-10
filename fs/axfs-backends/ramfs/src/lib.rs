@@ -15,7 +15,9 @@ use alloc::{
 };
 use core::{any::Any, borrow::Borrow, cmp::Ordering, num::NonZeroU64, time::Duration};
 
-use ax_atomic::{AtomicExt, AtomicU64, Ordering as AtomicOrdering};
+#[cfg(not(target_has_atomic = "64"))]
+use ax_atomic::AtomicExt;
+use ax_atomic::{AtomicU64, Ordering as AtomicOrdering};
 use ax_sync::{Mutex, RawSpinLock};
 use axfs_ng_vfs::{
     CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,

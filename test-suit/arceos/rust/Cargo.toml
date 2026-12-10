@@ -85,7 +85,6 @@ exception-breakpoint = ["ax-std"]
 lockdep-baseline = ["ax-std", "dep:axfs-ng-vfs", "ax-std/alloc"]
 lockdep-detect = [
     "ax-std",
-    "dep:axfs-ng-vfs",
     "ax-std/alloc",
     "ax-std/lockdep",
 ]

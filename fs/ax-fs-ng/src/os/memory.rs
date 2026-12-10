@@ -1,4 +1,6 @@
-use ax_atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(any(test, feature = "host-test"))]
+use ax_atomic::AtomicU64;
+use ax_atomic::{AtomicBool, Ordering};
 use ax_lazyinit::OnceLock;
 use axfs_ng_vfs::{VfsError, VfsResult};
 
@@ -13,6 +15,7 @@ pub trait FsPageProvider: Send + Sync {
 #[derive(Debug)]
 pub struct FsPage {
     addr: usize,
+    #[cfg_attr(not(any(test, feature = "host-test")), allow(dead_code))]
     generation: u64,
 }
 
@@ -81,7 +84,9 @@ pub mod test_support {
         sync::Mutex,
     };
 
-    use ax_atomic::{AtomicExt, AtomicUsize};
+    #[cfg(not(target_has_atomic = "64"))]
+    use ax_atomic::AtomicExt;
+    use ax_atomic::AtomicUsize;
 
     use super::*;
 

@@ -12,10 +12,12 @@ use core::ptr;
 pub use page_meta::{PFN_NONE, PageFlags, PageMeta};
 use page_meta::{free_list_push, free_list_remove};
 
+#[cfg(target_pointer_width = "64")]
+use crate::interface;
 use crate::{
     align_up,
     error::{AllocError, AllocResult},
-    interface, is_aligned,
+    is_aligned,
 };
 
 /// Maximum buddy order. With 4 KiB pages this gives 2^20 × 4 KiB = 4 GiB blocks.

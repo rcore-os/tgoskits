@@ -1,4 +1,6 @@
-use ax_atomic::{AtomicBool, AtomicExt, AtomicU64, Ordering};
+#[cfg(not(target_has_atomic = "64"))]
+use ax_atomic::AtomicExt;
+use ax_atomic::{AtomicBool, AtomicU64, Ordering};
 mod backing;
 mod fill;
 mod mapping;
