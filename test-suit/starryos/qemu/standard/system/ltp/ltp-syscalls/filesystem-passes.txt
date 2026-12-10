@@ -18,3 +18,6 @@ statx12 tmpfs 4
 fsync01 ext4 10
 fsync01 tmpfs 10
 fsync01 vfat 10
+fstatfs01 ext4 2
+fstatfs01 vfat 2
+fstatfs01 tmpfs 2

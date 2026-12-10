@@ -371,3 +371,7 @@ setpriority02 7
 inotify_init1_01 4
 # inotify_init1_02: two descriptors and their nonblocking states.
 inotify_init1_02 4
+# fstatfs01: one regular file and one pipe on ext4, vfat and tmpfs.
+fstatfs01 6
+# sync_file_range01: invalid descriptor, file type, offset, length and flags.
+sync_file_range01 5

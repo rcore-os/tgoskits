@@ -368,3 +368,22 @@ x86_64、AArch64、RISC-V 和 LoongArch 的试跑均为 30/32，新增项达到�
 
 - `inotify04` 文件删除后读到的事件与预期不符。
 - `renameat202` `RENAME_EXCHANGE` 返回 `EOPNOTSUPP`，相关原生测试继续执行。
+
+## 文件范围同步与信号等待
+
+本轮基于 `dev` 的 `6631ad61d0`。撤下 2 个原生程序，新增 `fstatfs01`、`sync_file_range01`。
+共同清单从 237 项增至 239 项，沿用现有 QEMU 启动批次。
+
+`sync_file_range01` 通过原始 syscall 检查五类错误。修复前 x86_64 上
+`/dev/null` 被当成支持范围同步的文件，导致调用成功。修复后根据 VFS
+节点类型返回 `ESPIPE`，定向运行在四个架构均得到 5 项 TPASS。
+Linux v7.1 的文件类型检查见 [sync_file_range](https://github.com/torvalds/linux/blob/v7.1/fs/sync.c#L211-L256)。
+按范围写回仍需单独实现。
+
+等待进程、同步等待信号及休眠复用已有 LTP 用例。原生测试特有的管道
+中断和重启时序场景随迁移退出。
+
+`fstatfs01` 复用主线的匿名描述符文件系统支持，在 ext4、vfat 和 tmpfs
+上分别验证普通文件和管道。根文件系统扩容和 `statfs` 挂载标志仍由原配置验证。
+
+各项覆盖差异见 [迁移账本](migration.csv)。

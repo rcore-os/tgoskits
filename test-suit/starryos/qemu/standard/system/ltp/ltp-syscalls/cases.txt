@@ -65,6 +65,7 @@ flock06
 flock07
 fork01
 fstat02
+fstatfs01
 fsync01
 fsync03
 ftruncate03
@@ -198,6 +199,7 @@ sigsuspend01
 socketpair02
 splice01
 statx12
+sync_file_range01
 sysinfo01
 sysinfo02
 syslog12
