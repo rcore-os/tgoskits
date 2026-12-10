@@ -82,6 +82,14 @@ pub trait DeviceDriver: Send + Sync {
         None
     }
 
+    /// Acquires the reader side of the terminal's termios gate.
+    ///
+    /// Blocking reads hold this guard across their wait so a concurrent
+    /// termios update cannot change the configuration mid-read.
+    fn tty_read_guard(&self) -> Option<crate::device::TtyReadGuard> {
+        None
+    }
+
     /// Selects the open file implementation after VFS authorization.
     fn open_file(
         &self,

@@ -21,7 +21,7 @@ use linux_raw_sys::{
 use super::{FileLike, InodeKey, Kstat, StatfsIdentity, get_file_like};
 use crate::{
     StarryError, StarryResult,
-    device::{DeviceOpen, TtyReadPolicy, driver_at},
+    device::{DeviceOpen, TtyReadGuard, TtyReadPolicy, driver_at},
     file::{IoDst, IoSrc},
     mm::{SharedMapping, VmPtr},
     sync::Mutex,
@@ -347,6 +347,13 @@ impl File {
             .and_then(|device| device.driver.tty_read_policy())
     }
 
+    /// Acquires the terminal's termios read gate for a blocking tty read.
+    pub(crate) fn tty_read_guard(&self) -> Option<TtyReadGuard> {
+        self.device
+            .as_ref()
+            .and_then(|device| device.driver.tty_read_guard())
+    }
+
     fn stage_packet_record(src: &mut IoSrc<'_>) -> StarryResult<Vec<u8>> {
         let len = src.remaining();
         if len > ax_fs_ng::file::MAX_PACKET_RECORD {
@@ -496,6 +503,10 @@ impl FileLike for File {
 
     fn read(&self, dst: &mut IoDst) -> StarryResult<usize> {
         let inner = self.inner();
+        // Serialize the whole read against termios updates, matching Linux's
+        // termios_rwsem: every chunk and the file-layer VMIN/VTIME deadline
+        // observe one terminal configuration.
+        let _tty_guard = self.tty_read_guard();
         if let Some(device) = &self.device
             && let Some(policy) = device.driver.tty_read_policy()
             && !policy.canonical
