@@ -11,7 +11,7 @@ use harness_suite::{
         Adapter,
         manifest::{AgentManifest, DIMENSIONS},
     },
-    core::{DimResult, RunOptions, Status, print_matrix, run_agent},
+    core::{DimResult, RunOptions, Status, print_matrix, report::to_agent_json, run_agent},
     mock::{json::Json, server::MockServer},
     protocol::{MockReply, ModelRequest, ToolCall, protocol_by_id},
     registry::Registry,
@@ -44,7 +44,7 @@ fn print_usage() {
     println!("  list [--json] [--registry <path>]  list registered agents");
     println!(
         "  run --agent <id> [--dim <DIM>] [--registry <path>] [--workdir <dir>] [--suite-bin-dir \
-         <dir>]  run dimensions and print the matrix"
+         <dir>] [--json-out <path>]  run dimensions and print the matrix"
     );
     println!(
         "  selftest --agent <id> [--registry <path>] [--workdir <dir>]  exercise one adapter \
@@ -327,6 +327,7 @@ fn run_command(args: &[String]) -> ExitCode {
     let mut registry_path: Option<PathBuf> = None;
     let mut workdir_base: Option<PathBuf> = None;
     let mut suite_bin_dir: Option<PathBuf> = None;
+    let mut json_out: Option<PathBuf> = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -380,6 +381,16 @@ fn run_command(args: &[String]) -> ExitCode {
                     }
                 }
             }
+            "--json-out" => {
+                index += 1;
+                match args.get(index) {
+                    Some(path) => json_out = Some(PathBuf::from(path)),
+                    None => {
+                        eprintln!("harness-suite: `--json-out` requires a path");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             other => {
                 eprintln!("harness-suite: unexpected `run` argument `{other}`");
                 return ExitCode::from(2);
@@ -416,6 +427,15 @@ fn run_command(args: &[String]) -> ExitCode {
                 return ExitCode::from(2);
             }
             print_matrix(&results, &agent_id);
+            // The JSON document is written even when dimensions fail: CI needs
+            // the failing rows. The exit code still reflects the failures.
+            if let Some(path) = json_out.as_deref() {
+                if let Err(err) = write_agent_json(path, &agent_id, &results) {
+                    eprintln!("harness-suite: {err}");
+                    return ExitCode::FAILURE;
+                }
+                println!("HARNESS_JSON_WRITTEN: {}", path.display());
+            }
             if results.iter().any(|result| result.status == Status::Fail) {
                 ExitCode::FAILURE
             } else {
@@ -427,6 +447,19 @@ fn run_command(args: &[String]) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Write the per-agent JSON document, creating any missing parent directory.
+fn write_agent_json(path: &Path, agent_id: &str, results: &[DimResult]) -> Result<(), String> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
+    }
+    fs::write(path, to_agent_json(agent_id, results))
+        .map_err(|err| format!("cannot write {}: {err}", path.display()))
 }
 
 fn run_agent_rows(
