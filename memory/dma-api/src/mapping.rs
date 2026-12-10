@@ -10,19 +10,22 @@ use crate::{
     DmaDomainId, DmaError, DmaSegment, check_dma_align, check_dma_range,
 };
 
-/// Excludes CPU and DMA access through independently mapped views of one owner.
+/// Reserves one owner's storage across independently mapped DMA views.
 ///
-/// Share a single gate across all mappings and CPU aliases of the same storage.
-/// This is a non-blocking reservation, not a hardware or cache barrier. It
-/// deliberately serializes distinct mappings even for device reads.
+/// Share a single gate across all mappings of the same storage. Exclusive
+/// mappings also require every CPU alias to use this gate. Shared byte
+/// mappings may have CPU aliases that do not participate in it. The gate is
+/// non-blocking, deliberately serializes distinct mappings even for device
+/// reads, and is not a hardware or cache barrier.
 #[derive(Debug, Default)]
 pub struct DmaMemoryAccess {
     reserved: AtomicBool,
 }
 
 impl DmaMemoryAccess {
-    /// Reserves the storage for external CPU access. Hold the guard until all
-    /// CPU access has ended. The guard grants exclusion, not access to bytes.
+    /// Reserves the storage for external CPU access. Hold the guard until that
+    /// access has ended. This excludes only accesses that use the gate; it
+    /// does not grant access to bytes or exclude ungated CPU aliases.
     pub fn try_cpu_access(self: &Arc<Self>) -> Result<DmaCpuAccess, DmaAccessError> {
         Ok(DmaCpuAccess {
             _reservation: self.reserve()?,
@@ -37,7 +40,7 @@ impl DmaMemoryAccess {
     }
 }
 
-/// A CPU reservation on shared DMA storage.
+/// A CPU reservation against other users of the same DMA storage gate.
 #[must_use = "dropping the guard ends the CPU reservation"]
 pub struct DmaCpuAccess {
     _reservation: MemoryReservation,
@@ -48,7 +51,7 @@ pub(crate) struct MemoryReservation(Arc<DmaMemoryAccess>);
 
 impl Drop for MemoryReservation {
     fn drop(&mut self) {
-        // Publish CPU writes or the device-to-CPU sync before the next reservation.
+        // Release the software reservation after any required cache sync.
         self.0.reserved.store(false, Ordering::Release);
     }
 }
@@ -103,6 +106,56 @@ pub unsafe trait DmaMappingBacking: Send + Sync + 'static {
     unsafe fn sync_for_cpu(&self, direction: DmaDirection);
 }
 
+/// How a shared byte mapping avoids streaming cache-ownership transitions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DmaSharedCachePolicy {
+    /// This device snoops the actual storage, and all CPU aliases have
+    /// compatible memory attributes. Requires a coherent device.
+    HardwareSnooping,
+    /// The platform approves compatible uncached attributes for all CPU
+    /// aliases, including any kernel direct map and userspace mappings.
+    /// Does not require a snooping device.
+    Uncached,
+}
+
+/// Provider of an already established, zero-copy mapping of shared bytes.
+///
+/// Unlike [`DmaMappingBacking`], this does not grant exclusive CPU ownership
+/// between leases. It supplies no CPU byte access and has no streaming sync
+/// hooks. Device publication and completion still require the usual barriers.
+///
+/// # Safety
+///
+/// The provider must own the mapping and retain the real storage, translations
+/// and backend (including any IOMMU domain) through its destructor. Its
+/// metadata must be stable. Segments must expose exactly the mapped bytes in
+/// logical order without holes or aliases and remain valid in the reported
+/// domain with the reported permissions. No bounce copy is allowed.
+///
+/// The actual storage, device and all CPU aliases must remain compatible with
+/// the reported cache policy for the mapping's lifetime: independent access
+/// must not require a cache-ownership transition. A firmware coherency flag
+/// or an uncached userspace mapping alone does not prove this.
+///
+/// All overlapping DMA views of the storage must use the same
+/// [`DmaMemoryAccess`] gate and track hardware uses with leases. Do not use
+/// an exclusive mapping to expose these shared bytes. Releasing one mapping
+/// must not disturb another mapping's access, and a failed release must
+/// retain any resources still reachable by hardware.
+///
+/// CPU aliases, including userspace mappings, need not acquire the gate. The
+/// exposed bytes must not back Rust references, slices or other Rust values
+/// whose validity depends on exclusive access. CPU access paths must remain
+/// memory-safe even if userspace does not honor the ABI's data synchronization
+/// protocol. Methods may be called in task context on any CPU.
+pub unsafe trait DmaSharedMappingBacking: Send + Sync + 'static {
+    fn domain_id(&self) -> DmaDomainId;
+    fn cache_policy(&self) -> DmaSharedCachePolicy;
+    fn direction(&self) -> DmaDirection;
+    fn segments(&self) -> &[DmaSegment];
+    fn access_gate(&self) -> &Arc<DmaMemoryAccess>;
+}
+
 /// Shared ownership of a persistent device mapping, not permission to use it.
 ///
 /// Ordinary drop releases the mapping only after all software references and
@@ -125,6 +178,7 @@ enum Backing {
         segment: DmaSegment,
     },
     Imported(Box<dyn DmaMappingBacking>),
+    Shared(Box<dyn DmaSharedMappingBacking>),
 }
 
 impl DmaMapping {
@@ -157,28 +211,12 @@ impl DmaMapping {
         backing: Box<dyn DmaMappingBacking>,
     ) -> Result<Self, DmaAccessError> {
         let info = scope.info();
-        let domain = backing.domain_id();
-        if info.domain() != domain {
-            return Err(DmaError::DomainMismatch {
-                requested: info.domain(),
-                backend: domain,
-            }
-            .into());
-        }
-        if info.coherency() != backing.coherency() {
-            return Err(DmaAccessError::CoherencyMismatch);
-        }
-
-        let constraints = info.constraints();
-        let mut len = 0usize;
-        for segment in backing.segments() {
-            check_dma_range(segment.addr, segment.len.get(), constraints)?;
-            check_dma_align(segment.addr, constraints.align)?;
-            len = len
-                .checked_add(segment.len.get())
-                .ok_or(DmaAccessError::LengthOverflow)?;
-        }
-        let len = NonZeroUsize::new(len).ok_or(DmaError::ZeroSizedBuffer)?;
+        let len = Self::validate_import(
+            info,
+            backing.domain_id(),
+            info.coherency() == backing.coherency(),
+            backing.segments(),
+        )?;
         let gate = Arc::clone(backing.access_gate());
         let direction = backing.direction();
         Ok(Self(Arc::new(Mapping {
@@ -188,6 +226,61 @@ impl DmaMapping {
             len,
             direction,
         })))
+    }
+
+    pub(crate) fn import_shared(
+        scope: &Arc<DeviceDma>,
+        backing: Box<dyn DmaSharedMappingBacking>,
+    ) -> Result<Self, DmaAccessError> {
+        let info = scope.info();
+        let cache_compatible = match backing.cache_policy() {
+            DmaSharedCachePolicy::HardwareSnooping => info.coherency() == DmaCoherency::Coherent,
+            DmaSharedCachePolicy::Uncached => true,
+        };
+        let len = Self::validate_import(
+            info,
+            backing.domain_id(),
+            cache_compatible,
+            backing.segments(),
+        )?;
+        let gate = Arc::clone(backing.access_gate());
+        let direction = backing.direction();
+        Ok(Self(Arc::new(Mapping {
+            scope: Arc::clone(scope),
+            backing: Backing::Shared(backing),
+            gate,
+            len,
+            direction,
+        })))
+    }
+
+    fn validate_import(
+        info: DmaDeviceInfo,
+        domain: DmaDomainId,
+        cache_compatible: bool,
+        segments: &[DmaSegment],
+    ) -> Result<NonZeroUsize, DmaAccessError> {
+        if info.domain() != domain {
+            return Err(DmaError::DomainMismatch {
+                requested: info.domain(),
+                backend: domain,
+            }
+            .into());
+        }
+        if !cache_compatible {
+            return Err(DmaAccessError::CoherencyMismatch);
+        }
+
+        let constraints = info.constraints();
+        let mut len = 0usize;
+        for segment in segments {
+            check_dma_range(segment.addr, segment.len.get(), constraints)?;
+            check_dma_align(segment.addr, constraints.align)?;
+            len = len
+                .checked_add(segment.len.get())
+                .ok_or(DmaAccessError::LengthOverflow)?;
+        }
+        NonZeroUsize::new(len).ok_or_else(|| DmaError::ZeroSizedBuffer.into())
     }
 
     pub fn len(&self) -> NonZeroUsize {
@@ -208,7 +301,8 @@ impl DmaMapping {
 
     /// Runs a CPU operation on owned memory when no DMA use can access it.
     ///
-    /// Imported memory uses its provider's CPU access API and reservation gate.
+    /// Exclusive imported memory uses its provider's CPU access API and gate.
+    /// Shared byte mappings cannot grant Rust access to the bytes.
     pub fn with_cpu_bytes<R>(&self, f: impl FnOnce(&mut [u8]) -> R) -> Result<R, DmaAccessError> {
         let Backing::Owned { data, .. } = &self.0.backing else {
             return Err(DmaAccessError::CpuAccessUnsupported);
@@ -226,6 +320,7 @@ impl DmaMapping {
         match &self.0.backing {
             Backing::Owned { segment, .. } => core::slice::from_ref(segment),
             Backing::Imported(backing) => backing.segments(),
+            Backing::Shared(backing) => backing.segments(),
         }
     }
 
@@ -248,6 +343,8 @@ impl DmaMapping {
             // SAFETY: the pool acquired the storage reservation, checked
             // the direction and has not made the access visible to hardware.
             Backing::Imported(backing) => unsafe { backing.sync_for_device(direction) },
+            // Shared backings require no streaming cache-ownership transition.
+            Backing::Shared(_) => {}
         }
     }
 
@@ -262,6 +359,7 @@ impl DmaMapping {
             // SAFETY: the pool holds the same reservation and the caller of
             // `retire_after_stop` proved this last device access has ended.
             Backing::Imported(backing) => unsafe { backing.sync_for_cpu(direction) },
+            Backing::Shared(_) => {}
         }
     }
 }
