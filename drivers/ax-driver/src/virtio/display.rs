@@ -229,6 +229,8 @@ fn register_transport_prepared<T: Transport + Send + 'static>(
     // Queue 0 and queue 1 share the transport's queue IRQ bit; the hard
     // IRQ acknowledges it once and defers drainage to the task owner.
     // Leave PCI INTx masked until the runtime installs its shared handler.
+    // These checks establish transport availability only. Generic PCI probe
+    // has no instance-bound proof for bind_cursor_copy_completion().
     let init = if cursor.doorbell && info.irq().is_some() && coherency == DmaCoherency::Coherent {
         VirtIoGpu::<VirtIoHalImpl, _>::new_with_cursor
     } else {
