@@ -53,8 +53,15 @@ make -C "$linux_src" O="$linux_out" ARCH=riscv CROSS_COMPILE=riscv64-linux-musl-
 bash test-suit/starryos/qemu/linux-kexec/run.sh "$linux_out/arch/riscv/boot/Image"
 ```
 
+CI 的 `test-starry-riscv64-linux-kexec` 检查在 `starry:riscv64` 变更时运行
+[qemu/linux-kexec/ci.sh](qemu/linux-kexec/ci.sh)。脚本使用上面的固定 Linux v7.1
+源码和配置构建 `Image`（也可用 `TGOS_LINUX_KEXEC_IMAGE` 指向已有镜像），然后调用
+`run.sh`。
+
 这个独立用例不加入默认 `starry test qemu` 批次，因为该批次把 Starry 内核作为
-QEMU 的首个镜像；它也不验证由 StarryOS 发起的 kexec。
+QEMU 的首个镜像；它也不验证由 StarryOS 发起的 kexec。CI 检查
+`test-starry-riscv64-linux-kexec` 单独运行它，验证 Linux 装载、Starry PID 1
+收到的启动参数和第二份 initramfs 内容。
 
 ## 发现规则与当前目录
 

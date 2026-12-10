@@ -10,18 +10,23 @@ case_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 cd -- "$(git rev-parse --show-toplevel)"
 export AXBUILD_NO_SNAPSHOT=1
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target}
+if [[ -n ${XTASK_BIN:-} ]]; then
+    xtask=("$XTASK_BIN")
+else
+    xtask=(cargo xtask)
+fi
 
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 mkdir "$work/linux" "$work/starry"
 
-cargo xtask starry build --arch riscv64 --preset qemu-riscv64 --smp 1
+"${xtask[@]}" starry build --arch riscv64 --preset qemu-riscv64 --smp 1
 cp -- "$CARGO_TARGET_DIR/riscv64gc-unknown-none-elf/release/starryos.bin" "$work/linux/starry.bin"
 riscv64-linux-musl-gcc -static -O2 -Wall -Wextra -Werror "$case_dir/linux-init.c" -o "$work/linux/init"
 riscv64-linux-musl-gcc -static -O2 -Wall -Wextra -Werror "$case_dir/starry-init.c" -o "$work/starry/init"
 printf 'read from the second initramfs\n' > "$work/starry/handoff-token"
-cargo xtask image pack-initramfs "$work/starry" "$work/linux/starry.cpio"
-cargo xtask image pack-initramfs "$work/linux" "$work/linux.cpio"
+"${xtask[@]}" image pack-initramfs "$work/starry" "$work/linux/starry.cpio"
+"${xtask[@]}" image pack-initramfs "$work/linux" "$work/linux.cpio"
 
 # Linux is the only cold-boot image. A real hardware reset must end the run.
 timeout 30s qemu-system-riscv64 \
