@@ -32,6 +32,9 @@ if [[ -z $linux_image ]]; then
         fi
 
         bc_bin=$(command -v bc || true)
+        if [[ -n ${TGOS_FORCE_BC_FALLBACK:-} ]]; then
+            bc_bin=
+        fi
         if [[ -z $bc_bin ]]; then
             bc_bin="$work/bc-1.07.1/bc/bc"
         fi
@@ -82,6 +85,7 @@ if [[ -z $linux_image ]]; then
             bc_bin="$bc_src/bc/bc"
         fi
         [[ -x $bc_bin ]]
+        export PATH="$(dirname "$bc_bin"):$PATH"
 
         echo "building Linux $linux_version riscv64 Image with CONFIG_KEXEC_FILE=y"
         make -s -C "$linux_src" O="$linux_build" ARCH=riscv CROSS_COMPILE=riscv64-linux-musl- \
