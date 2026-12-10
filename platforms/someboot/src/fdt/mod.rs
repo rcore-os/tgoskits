@@ -79,6 +79,22 @@ pub(crate) fn fdt_bytes() -> Option<&'static [u8]> {
     unsafe { validated_fdt_slice(fdt_addr) }
 }
 
+/// Returns the translated `reg` range of the first enabled node matching any
+/// listed compatible string.
+pub fn fdt_compatible_reg(compatibles: &[&str]) -> Option<core::ops::Range<usize>> {
+    let fdt = fdt_base()?;
+    resource::find_enabled_node(&fdt, |node, buses| {
+        if !node.compatibles().any(|c| compatibles.contains(&c)) {
+            return None;
+        }
+        let reg = node.reg()?.next()?;
+        let size = usize::try_from(reg.size?).ok()?;
+        let start =
+            usize::try_from(resource::translate_resource(buses, reg.address, size)?).ok()?;
+        Some(start..start.checked_add(size)?)
+    })
+}
+
 pub(crate) fn boot_entropy() -> Option<[u8; 32]> {
     boot_entropy_from_fdt(fdt_base()?)
 }
@@ -294,6 +310,60 @@ mod tests {
         let raw = fdt_raw::Fdt::from_bytes(fdt_data.as_ref()).expect("parse test fdt");
 
         assert_eq!(platform_name_from_fdt(raw), Some("qemu,virt"));
+    }
+
+    #[test]
+    fn compatible_reg_skips_disabled_nodes_and_translates() {
+        let mut fdt = Fdt::new();
+        let root = fdt.root_id();
+        fdt.node_mut(root)
+            .unwrap()
+            .set_property(prop_u32s("#address-cells", &[1]));
+        fdt.node_mut(root)
+            .unwrap()
+            .set_property(prop_u32s("#size-cells", &[1]));
+
+        let bus = fdt.add_node(root, Node::new("testbus@0"));
+        fdt.node_mut(bus)
+            .unwrap()
+            .set_property(prop_u32s("#address-cells", &[1]));
+        fdt.node_mut(bus)
+            .unwrap()
+            .set_property(prop_u32s("#size-cells", &[1]));
+        fdt.node_mut(bus)
+            .unwrap()
+            .set_property(prop_u32s("ranges", &[0x0, 0x2000, 0x1000]));
+
+        let disabled = fdt.add_node(bus, Node::new("device@0"));
+        fdt.node_mut(disabled)
+            .unwrap()
+            .set_property(prop_strs("compatible", &["test,device"]));
+        fdt.node_mut(disabled)
+            .unwrap()
+            .set_property(prop_str("status", "disabled"));
+        fdt.node_mut(disabled)
+            .unwrap()
+            .set_property(prop_u32s("reg", &[0x300, 0x10]));
+
+        let enabled = fdt.add_node(bus, Node::new("device@100"));
+        fdt.node_mut(enabled)
+            .unwrap()
+            .set_property(prop_strs("compatible", &["test,device"]));
+        fdt.node_mut(enabled)
+            .unwrap()
+            .set_property(prop_u32s("reg", &[0x100, 0x10]));
+
+        let fdt_data = fdt.encode();
+        assert!(set_fdt_addr_phys_if_valid(
+            fdt_data.as_ref().as_ptr() as usize
+        ));
+
+        assert_eq!(fdt_compatible_reg(&["test,device"]), Some(0x2100..0x2110));
+        assert_eq!(fdt_compatible_reg(&["test,missing"]), None);
+
+        unsafe {
+            FDT_ADDR = 0;
+        }
     }
 
     #[test]

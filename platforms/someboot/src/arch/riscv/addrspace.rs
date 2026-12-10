@@ -1,4 +1,5 @@
 include!(concat!(env!("OUT_DIR"), "/defines.rs"));
+include!(concat!(env!("OUT_DIR"), "/builtin_dtb.rs"));
 
 #[cfg(all(any(uspace, hv), target_arch = "riscv32"))]
 pub const PAGE_OFFSET: usize = 0xC000_0000;

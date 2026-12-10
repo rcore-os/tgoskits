@@ -95,7 +95,7 @@ fn primary_entry(fdt_addr: usize) -> ! {
     clear_bss();
     early_trap_init();
     unsafe {
-        crate::fdt::FDT_ADDR = fdt_addr;
+        crate::fdt::FDT_ADDR = super::select_boot_fdt(fdt_addr);
     }
 
     <<super::Arch as crate::ArchTrait>::Console as crate::console::ArchConsoleOps>::init();

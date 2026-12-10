@@ -65,7 +65,7 @@ cfg_select! {
         pub use cmdline::cmdline;
         pub use entropy::boot_entropy;
         pub use entry::initialize_primary_runtime;
-        pub use fdt::{fdt_addr, fdt_addr_phys, platform_name};
+        pub use fdt::{fdt_addr, fdt_addr_phys, fdt_compatible_reg, platform_name};
 
         /// Firmware system table retained for use with the final kernel mapping.
         #[doc(hidden)]
