@@ -3,7 +3,9 @@ use core::mem::offset_of;
 
 use ax_memory_addr::PAGE_SIZE_4K;
 use ax_runtime::hal::time::TimeValue;
-use linux_raw_sys::general::{__kernel_old_timeval, RLIM_NLIMITS, RLIMIT_RTTIME, rlimit64, rusage};
+use linux_raw_sys::general::{
+    __kernel_old_timeval, RLIM_NLIMITS, RLIMIT_NOFILE, RLIMIT_RTTIME, rlimit64, rusage,
+};
 
 use crate::{
     StarryError, StarryResult,
@@ -130,6 +132,11 @@ pub fn sys_prlimit64(
     let previous = if let Some(new_limit) = new_limit {
         if new_limit.rlim_cur > new_limit.rlim_max {
             return Err(StarryError::InvalidInput);
+        }
+        // Linux do_prlimit() rejects RLIMIT_NOFILE hard limits above
+        // sysctl_nr_open with EPERM even for CAP_SYS_RESOURCE callers.
+        if resource == RLIMIT_NOFILE && new_limit.rlim_max > crate::task::NR_OPEN as u64 {
+            return Err(StarryError::OperationNotPermitted);
         }
 
         let update = proc_data.rlimit_update(resource);

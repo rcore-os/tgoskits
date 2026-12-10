@@ -7,8 +7,12 @@ use linux_raw_sys::general::{
     RLIMIT_STACK,
 };
 
-/// The maximum number of open files
+/// Default soft and hard `RLIMIT_NOFILE` for a new process.
 pub const AX_FILE_LIMIT: usize = 1024;
+
+/// System-wide hard ceiling on `RLIMIT_NOFILE` and descriptor table capacity,
+/// matching Linux `sysctl_nr_open` (`1024 * 1024`).
+pub const NR_OPEN: usize = 1024 * 1024;
 
 /// Default (and hard) `RLIMIT_MSGQUEUE`: the per-user byte ceiling on POSIX
 /// message queues, matching Linux `MQ_BYTES_MAX` (`include/uapi/linux/mqueue.h`,

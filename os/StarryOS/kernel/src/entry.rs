@@ -148,7 +148,8 @@ pub fn init_candidates(paths: &[String], init_args: &[String], envs: &[String]) 
     let mut scope = scope_local::Scope::new();
     let mut fd_table = FileTable::new();
     crate::file::add_stdio(&mut fd_table).expect("Failed to add stdio");
-    *FD_TABLE.scope_mut(&mut scope) = new_file_table_scope(Arc::new(RawSpinRwLock::new(fd_table)));
+    *FD_TABLE.scope_mut(&mut scope) =
+        Some(new_file_table_scope(Arc::new(RawSpinRwLock::new(fd_table))));
 
     let thr = Thread::new(
         identity.clone(),

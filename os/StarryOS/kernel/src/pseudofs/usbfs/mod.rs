@@ -2384,11 +2384,9 @@ mod reap_tests {
             ),
         );
         let mut scope = scope_local::Scope::new();
-        FD_TABLE
-            .scope_mut(&mut scope)
-            .clone_from(&new_file_table_scope(Arc::new(RawSpinRwLock::new(
-                FileTable::new(),
-            ))));
+        *FD_TABLE.scope_mut(&mut scope) = Some(new_file_table_scope(Arc::new(
+            RawSpinRwLock::new(FileTable::new()),
+        )));
         let thread = Thread::new(identity, tid, process, None, Default::default(), scope).unwrap();
         let prepared = task::prepare_user_thread(
             check_reap_writeback,

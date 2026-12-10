@@ -24,7 +24,10 @@ use super::{
     user_memory_access::{UserMemoryAccessDepth, UserMemoryAccessGuard},
     wait_on_pollset,
 };
-use crate::sync::{Mutex, PreemptIrqSaveGuard, RawSpinLock};
+use crate::{
+    file::{FD_TABLE, FileTable, FileTableScope},
+    sync::{Mutex, PreemptIrqSaveGuard, RawSpinLock, RawSpinRwLock},
+};
 
 const KRETPROBE_STACK_CAPACITY: usize = 16;
 const SYSCALL_WORK_SECCOMP: u32 = 1 << 0;
@@ -90,13 +93,6 @@ impl ThreadScope {
             })
             .expect("Starry scope mutation requires an installed CPU area")
         }
-    }
-
-    fn clone_item<T>(&self, item: &LocalItem<T>) -> T
-    where
-        T: Clone + Send + Sync + 'static,
-    {
-        self.map_item(item, Clone::clone)
     }
 
     fn map_item<T, R>(&self, item: &LocalItem<T>, read: impl FnOnce(&T) -> R) -> R
@@ -474,15 +470,11 @@ impl Thread {
         self.scope.with_current_mut(f)
     }
 
-    /// Clones one owned scope-local value under task-context serialization.
-    ///
-    /// The scope lease and writer gate are released before the returned owner
-    /// can acquire any lock it contains.
-    pub(crate) fn clone_scope_item<T>(&self, item: &LocalItem<T>) -> T
-    where
-        T: Clone + Send + Sync + 'static,
-    {
-        self.scope.clone_item(item)
+    /// Returns a temporary snapshot of this thread's file descriptor table
+    /// without counting as an installed task owner.
+    pub(crate) fn fd_table(&self) -> Option<Arc<RawSpinRwLock<FileTable>>> {
+        self.scope
+            .map_item(&FD_TABLE, |owner| owner.as_ref().map(FileTableScope::table))
     }
 
     pub(crate) fn fs_context(&self) -> Option<Arc<ax_block::os::sync::Mutex<ax_fs_ng::FsContext>>> {

@@ -1,5 +1,4 @@
 use alloc::sync::Arc;
-use core::ops::DerefMut;
 
 use ax_fs_ng::{FS_CONTEXT, FsContextScope, exclusive_fs_context};
 use linux_raw_sys::general::{
@@ -60,11 +59,15 @@ impl PreparedUnshare {
         thread: &Thread,
         namespace_update: Option<&ProcessNamespaceUpdate<'_>>,
     ) -> crate::StarryResult<Self> {
-        let file_table = (flags & CLONE_FILES != 0).then(|| {
-            Arc::new(RawSpinRwLock::new(
-                crate::file::current_fd_table().read().clone(),
-            ))
-        });
+        let file_table = if flags & CLONE_FILES != 0
+            && let Some(shared) = crate::file::current_shared_fd_table()
+        {
+            Some(Arc::new(RawSpinRwLock::new(crate::file::clone_file_table(
+                &shared,
+            )?)))
+        } else {
+            None
+        };
 
         let mut nsproxy = namespace_update
             .map(ProcessNamespaceUpdate::snapshot)
@@ -117,16 +120,18 @@ impl PreparedUnshare {
 
         let file_table = file_table.map(crate::file::new_file_table_scope);
         if file_table.is_some() || fs_context.is_some() {
-            let retired = thread.with_current_scope_mut(|scope| {
-                let files = file_table.map(|replacement| {
-                    core::mem::replace(FD_TABLE.scope_mut(scope).deref_mut(), replacement)
-                });
+            let (retired_files, retired_fs) = thread.with_current_scope_mut(|scope| {
+                let files = file_table
+                    .and_then(|replacement| FD_TABLE.scope_mut(scope).replace(replacement));
                 let fs =
                     fs_context.map(|replacement| FS_CONTEXT.scope_mut(scope).replace(replacement));
                 (files, fs)
             });
             // Releasing files or the last filesystem reference can perform I/O.
-            drop(retired);
+            if let Some(files) = retired_files {
+                crate::file::release_file_table_scope(files);
+            }
+            drop(retired_fs);
         }
         match (nsproxy, namespace_update) {
             (Some(nsproxy), Some(update)) => update.publish(nsproxy),
