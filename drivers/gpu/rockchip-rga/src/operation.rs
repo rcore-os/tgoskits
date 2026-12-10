@@ -30,7 +30,7 @@ pub enum PixelFormat {
 }
 
 impl PixelFormat {
-    const fn storage_format(self) -> FourCc {
+    pub(crate) const fn storage_format(self) -> FourCc {
         // RGA names the bytes in memory order, whereas FourCC RGB formats
         // name the components from the most to the least significant bits.
         match self {
@@ -98,14 +98,7 @@ pub struct Rect {
     pub height: u32,
 }
 
-/// YUV↔RGB colour-space standard. Maps to RGA2 SRC_INFO.csc_mode 1/2/3.
-/// CONFIRM ON BOARD: the csc_mode value↔standard map (vendor/TRM ambiguous).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CscStandard {
-    Bt601Limited,
-    Bt601Full,
-    Bt709Limited,
-}
+pub use rdif_blit::CscStandard;
 
 /// One contiguous image plane backed by a DMA buffer (physical base supplied at submit time).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

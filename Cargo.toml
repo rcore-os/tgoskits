@@ -249,6 +249,7 @@ pcie = { version = "0.7", path = "drivers/pci/pcie" }
 rd-net = { version = "0.3", path = "drivers/net/rd-net" }
 rdif-audio = { version = "0.2", path = "drivers/interface/rdif-audio" }
 rdif-base = { version = "0.9", path = "drivers/interface/rdif-base" }
+rdif-blit = { version = "0.1", path = "drivers/interface/rdif-blit" }
 rdif-block = { version = "0.13", path = "drivers/interface/rdif-block" }
 rdif-clk = { version = "0.5", path = "drivers/interface/rdif-clk" }
 rdif-cpufreq = { version = "0.1", path = "drivers/interface/rdif-cpufreq" }

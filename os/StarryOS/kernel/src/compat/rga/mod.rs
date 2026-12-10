@@ -3,7 +3,8 @@
 //! (radxa/kernel linux-6.1-stan-rkr1, drivers/video/rockchip/rga3/include/rga.h).
 //! Sizes confirmed via LP64 C probe (same alignment as aarch64).
 
-use crate::{
+use rdif_blit::{BlitOperation, Surface, Transfer};
+use rockchip_rga::{
     error::{Result, RgaError},
     operation::{Blit, CscStandard, ImageDesc, PixelFormat, Rect, RgaOperation},
 };
@@ -12,10 +13,7 @@ use crate::{
 
 pub const RGA_BLIT_SYNC: u32 = 0x5017;
 pub const RGA_BLIT_ASYNC: u32 = 0x5018;
-pub const RGA_FLUSH: u32 = 0x5019;
-pub const RGA_GET_RESULT: u32 = 0x501a;
 pub const RGA_GET_VERSION: u32 = 0x501b;
-pub const RGA_CACHE_FLUSH: u32 = 0x501c;
 
 /// render_mode (rga.h process mode enum). CONFIRMED on the MultiRGA v1.3.1 driver.
 pub const RENDER_BITBLT: u8 = 0;
@@ -45,9 +43,7 @@ pub const RGA_IOC_REQUEST_CANCEL: u32 = 0xC004_7208;
 
 /// Buffer type constants for rga_external_buffer.type (rga.h enum rga_memory_type).
 pub const RGA_DMA_BUFFER: u32 = 0;
-pub const RGA_VIRTUAL_ADDRESS: u32 = 1;
 pub const RGA_PHYSICAL_ADDRESS: u32 = 2;
-pub const RGA_DMA_BUFFER_PTR: u32 = 3;
 
 // --- Sub-structs (rga.h, in declaration order) ---
 
@@ -615,32 +611,72 @@ impl ParsedRgaReq {
     /// Build the Phase D op from resolved physical addresses.
     /// `src_phys`/`src_uv` are ignored for `Fill`.
     pub fn into_operation(
-        &self,
+        self,
         src_phys: u64,
         src_uv: Option<u64>,
         dst_phys: u64,
         dst_uv: Option<u64>,
     ) -> Result<RgaOperation> {
-        let dst_desc = self.dst.image_desc(dst_phys, dst_uv);
-        match self.kind {
-            ParsedKind::Fill => Ok(RgaOperation::Fill {
-                dst: dst_desc,
+        // The existing fd/handle transport does not yet expose a shared DMA
+        // attachment. Use the portable operation shape here, but keep the
+        // legacy bus descriptors out of the mapped BlitDevice interface.
+        let surface = |image: ImageDesc, region: Rect| Surface {
+            image,
+            rect: rdif_blit::Rect {
+                origin: rdif_blit::Point {
+                    x: region.x as i32,
+                    y: region.y as i32,
+                },
+                size: rdif_blit::Size {
+                    width: region.width,
+                    height: region.height,
+                },
+            },
+        };
+        let dst = surface(self.dst.image_desc(dst_phys, dst_uv), self.dst.rect());
+        let request = match self.kind {
+            ParsedKind::Fill => BlitOperation::Fill {
+                dst,
                 color: self.fill_color,
-            }),
-            ParsedKind::Copy => {
-                let src_desc = self.src.image_desc(src_phys, src_uv);
-                Ok(RgaOperation::Copy {
-                    src: src_desc,
-                    dst: dst_desc,
-                })
+            },
+            ParsedKind::Copy | ParsedKind::Blit => {
+                let images = Transfer {
+                    src: surface(self.src.image_desc(src_phys, src_uv), self.src.rect()),
+                    dst,
+                };
+                if matches!(self.kind, ParsedKind::Copy) {
+                    BlitOperation::Copy(images)
+                } else if images.src.image.format != images.dst.image.format {
+                    BlitOperation::Convert {
+                        images,
+                        csc: self.csc,
+                    }
+                } else {
+                    BlitOperation::Transform(images)
+                }
             }
-            ParsedKind::Blit => {
-                let src_desc = self.src.image_desc(src_phys, src_uv);
+        };
+        let window = |rect: rdif_blit::Rect| Rect {
+            x: rect.origin.x as u32,
+            y: rect.origin.y as u32,
+            width: rect.size.width,
+            height: rect.size.height,
+        };
+        match request {
+            BlitOperation::Fill { dst, color } => Ok(RgaOperation::Fill {
+                dst: dst.image,
+                color,
+            }),
+            BlitOperation::Copy(Transfer { src, dst }) => Ok(RgaOperation::Copy {
+                src: src.image,
+                dst: dst.image,
+            }),
+            BlitOperation::Transform(images) | BlitOperation::Convert { images, .. } => {
                 let op = Blit::new(
-                    src_desc,
-                    dst_desc,
-                    self.src.rect(),
-                    self.dst.rect(),
+                    images.src.image,
+                    images.dst.image,
+                    window(images.src.rect),
+                    window(images.dst.rect),
                     self.csc,
                 );
                 op.validate()?;
@@ -687,8 +723,9 @@ pub fn rk_format_to_pixel(format_field: u32) -> Result<PixelFormat> {
 
 #[cfg(test)]
 mod tests {
+    use rockchip_rga::operation::{CscStandard, Rect, RgaOperation};
+
     use super::*;
-    use crate::operation::{CscStandard, Rect, RgaOperation};
 
     #[test]
     fn rga_req_is_504_bytes() {

@@ -2,7 +2,11 @@
 pub mod rga2;
 pub mod rga3;
 
-use crate::{RgaHardwareVersion, RgaVersion, error::Result, operation::RgaOperation};
+use crate::{
+    RgaHardwareVersion, RgaVersion,
+    error::{Result, RgaError},
+    operation::RgaOperation,
+};
 
 /// Hardware completion status, polled out of hard-IRQ context in PR-1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +37,15 @@ pub trait RgaBackend: Send {
     fn supports(&self, op: &RgaOperation) -> Result<()>;
     /// Program registers/command for a validated `op` and start the engine (non-blocking).
     fn submit(&mut self, op: &RgaOperation) -> Result<()>;
+    /// Publish a prepared command address. Errors must precede publication.
+    ///
+    /// # Safety
+    /// The command list and all image addresses encoded in it must be
+    /// device-accessible and retained until their hardware access has ended.
+    unsafe fn start_command(&mut self, _cmd_addr: u32) -> Result<()> {
+        Err(RgaError::Unsupported)
+    }
+
     /// Poll hardware completion (non-blocking).
     fn poll(&self) -> RgaStatus;
     /// Acknowledge/clear the interrupt/status after a completed or errored job.
