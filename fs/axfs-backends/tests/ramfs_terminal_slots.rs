@@ -3,8 +3,9 @@
 use ax_runtime as _;
 use axfs_backends::memory::tmpfs;
 use axfs_ng_vfs::{
-    AccessPolicy, AllowAllPolicy, CreateAttr, CreateSpec, Location, MountNamespace, Mountpoint,
-    NodePermission, TerminalSlotError, UnmountKind, VfsDomain, VfsError, VfsResult,
+    AccessPolicy, AllowAllPolicy, CreateAttr, CreateSpec, DetachedMount, Location, MountNamespace,
+    MountOptions, Mountpoint, NodePermission, TerminalSlotError, UnmountKind, VfsDomain, VfsError,
+    VfsResult,
 };
 use axfs_ramfs::{MemoryFs, MemoryKind};
 
@@ -358,4 +359,70 @@ fn terminal_receiver_conflict_does_not_publish_a_propagated_mount() {
     source.mount(&filesystem).unwrap();
     assert!(source.is_mountpoint());
     assert!(receiver.is_mountpoint());
+}
+
+#[test]
+fn terminal_admission_does_not_certify_an_anonymous_ancestor_after_pivot() {
+    let handle = DetachedMount::new(&tmpfs(), "anonymous", MountOptions::default());
+    let old_root = handle.root_location();
+    let ns = MountNamespace::from_location(&old_root);
+    let new_slot = old_root
+        .create("new-root", CreateSpec::Directory, ATTR)
+        .unwrap();
+    let new_root = new_slot.mount(&tmpfs()).unwrap().root_location();
+    let put_old = new_root
+        .create("put-old", CreateSpec::Directory, ATTR)
+        .unwrap();
+    let child_slot = old_root
+        .create("child", CreateSpec::Directory, ATTR)
+        .unwrap();
+    let child = child_slot.mount(&tmpfs()).unwrap().root_location();
+    old_root
+        .mountpoint()
+        .pivot_mount(new_root.mountpoint(), &put_old)
+        .unwrap();
+
+    assert!(
+        new_root
+            .lookup_no_follow("put-old")
+            .unwrap()
+            .ptr_eq(&old_root)
+    );
+    assert_eq!(
+        ns.terminal_observation(&child, "not-created", None)
+            .unwrap()
+            .create_missing(ATTR, &AllowAllPolicy)
+            .unwrap_err(),
+        TerminalSlotError::Rejected(VfsError::OperationNotSupported),
+    );
+    assert!(matches!(
+        child.lookup_no_follow("not-created"),
+        Err(VfsError::NotFound)
+    ));
+
+    let attach_at = new_root
+        .create("attached", CreateSpec::Directory, ATTR)
+        .unwrap();
+    let attached = DetachedMount::new(&tmpfs(), "attached", MountOptions::default());
+    let still_owned = attached.root_location();
+    still_owned
+        .mountpoint()
+        .attach_detached(&attach_at)
+        .unwrap();
+    assert_eq!(
+        ns.terminal_observation(&still_owned, "not-created", None)
+            .unwrap()
+            .create_missing(ATTR, &AllowAllPolicy)
+            .unwrap_err(),
+        TerminalSlotError::Rejected(VfsError::OperationNotSupported),
+    );
+    still_owned.detach_mount().unwrap();
+    attached.attach(&attach_at).unwrap();
+    let attached_root = new_root.lookup_no_follow("attached").unwrap();
+    ns.terminal_observation(&attached_root, "created", None)
+        .unwrap()
+        .create_missing(ATTR, &AllowAllPolicy)
+        .unwrap();
+    drop(handle);
+    assert!(attached_root.lookup_no_follow("created").is_ok());
 }

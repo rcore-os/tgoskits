@@ -173,7 +173,9 @@ impl UnmountPlan {
             }
         }
         for target in &self.targets {
-            target.mountpoint.leave_propagation_relations_locked();
+            target
+                .mountpoint
+                .leave_propagation_relations_locked(topology);
         }
         self.domain.topology_changed();
     }
@@ -288,10 +290,8 @@ impl Mountpoint {
             &source_parent,
             &mut visited_parents,
             &mut receiving_parents,
+            topology,
         );
-        for parent in &receiving_parents {
-            topology.keep_mount(parent);
-        }
         if receiving_parents.is_empty() {
             return Ok(());
         }
@@ -310,13 +310,14 @@ impl Mountpoint {
         parent: &Arc<Self>,
         visited: &mut HashSet<u64>,
         receivers: &mut Vec<Arc<Self>>,
+        topology: &mut TopologyUpdate<'_>,
     ) {
         if !visited.insert(parent.mount_id()) {
             return;
         }
-        for receiver in parent.propagation_targets() {
+        for receiver in parent.propagation_targets(topology) {
             receivers.push(receiver.clone());
-            Self::collect_receiving_parents(&receiver, visited, receivers);
+            Self::collect_receiving_parents(&receiver, visited, receivers, topology);
         }
     }
 

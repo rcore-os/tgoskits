@@ -62,6 +62,16 @@ impl<'a> TopologyUpdate<'a> {
         self.pinned_mounts.push(mount.clone());
     }
 
+    /// Snapshot weak propagation links without releasing any upgraded
+    /// owner before both the relation lock and the topology lock are gone.
+    pub(super) fn pin_mounts(&mut self, relations: &[Weak<Mountpoint>]) -> Vec<Arc<Mountpoint>> {
+        relations
+            .iter()
+            .filter_map(Weak::upgrade)
+            .inspect(|mount| self.keep_mount(mount))
+            .collect()
+    }
+
     pub(super) fn retire_anchor(&mut self, anchor: Option<Arc<MountAnchor>>) {
         self.retired_anchors.extend(anchor);
     }
@@ -173,8 +183,8 @@ impl MountNamespace {
     /// Gives a new namespace its own mount tree within this VFS domain.
     pub fn clone_namespace(&self) -> Arc<Self> {
         let root = self.root_mount();
-        let _topology = root.domain().topology.lock();
-        let (root, _) = self.root_mount().clone_tree_locked();
+        let mut topology = TopologyUpdate::new(root.domain());
+        let (root, _) = self.root_mount().clone_tree_locked(&mut topology);
         root.domain().topology_changed();
         Self::new(root)
     }
@@ -187,8 +197,9 @@ impl MountNamespace {
     ) -> VfsResult<Arc<Self>> {
         let domain_root = self.root_mount();
         let domain = domain_root.domain();
-        let _topology = domain.topology.lock();
-        let (root, mounts) = self.root_mount().clone_tree_locked();
+        let (root, mounts);
+        let mut topology = TopologyUpdate::new(domain);
+        (root, mounts) = self.root_mount().clone_tree_locked(&mut topology);
         for location in locations {
             if let Some((_, copy)) = mounts
                 .iter()
