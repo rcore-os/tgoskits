@@ -173,12 +173,16 @@ impl SharedMapping {
 
     /// Exposes only complete initialized pages of a GEM allocation.
     #[cfg(feature = "rknpu")]
-    pub(crate) fn complete_pages(range: PhysAddrRange, owner: Option<BackingOwner>) -> Self {
+    pub(crate) fn complete_pages(
+        range: PhysAddrRange,
+        owner: Option<BackingOwner>,
+        uncached: bool,
+    ) -> Self {
         Self::linear_with_cap(
             range,
             owner,
             OffsetMode::Resolved,
-            false,
+            uncached,
             page_capped_device_map_len,
         )
     }
