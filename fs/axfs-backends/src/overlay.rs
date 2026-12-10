@@ -30,8 +30,8 @@ use axfs_ng_vfs::{
     DirectoryCursor, FileNode, FileRangeOperation, Filesystem, FilesystemMountLease, FilesystemOps,
     Location, Metadata, MetadataUpdate, MountConfigContext, MountParameter, MountRequest,
     NodeFlags, NodeOps, NodePermission, NodeType, ObservedUnlinkError, Reference, RegularFileOps,
-    RenameCommit, RenameOptions, StatFs, UnlinkOutcome, VfsDomain, VfsError, VfsResult,
-    WeakDirEntry, XattrOps, XattrSetMode, tree::dummy_stat_fs,
+    RenameCommit, RenameOptions, RenameReport, StatFs, UnlinkOutcome, VfsDomain, VfsError,
+    VfsResult, WeakDirEntry, XattrOps, XattrSetMode, tree::dummy_stat_fs,
 };
 
 const COPY_BUF_SIZE: usize = 4096;
@@ -453,6 +453,22 @@ fn copy_entry(
     dst_dir: &Location,
     name: &str,
 ) -> VfsResult<Location> {
+    copy_entry_with_publish(fs, src, dst_dir, name, Location::rename_with_report)
+}
+
+fn copy_entry_with_publish(
+    fs: &OverlayFs,
+    src: &Location,
+    dst_dir: &Location,
+    name: &str,
+    publish: impl FnOnce(
+        &Location,
+        &str,
+        &Location,
+        &str,
+        RenameOptions,
+    ) -> VfsResult<RenameReport<Location>>,
+) -> VfsResult<Location> {
     let _copy_up = fs.copy_up.lock();
     if let Some(upper) = lookup_visible_upper(dst_dir, name)? {
         return Ok(upper);
@@ -489,7 +505,13 @@ fn copy_entry(
         }
         copy_xattrs(src, &temporary)?;
         copy_metadata(src, &temporary)?;
-        work.rename_with_report(&temporary_name, dst_dir, name, RenameOptions::NO_REPLACE)
+        publish(
+            work,
+            &temporary_name,
+            dst_dir,
+            name,
+            RenameOptions::NO_REPLACE,
+        )
     })();
     let (status, moved_out_of_work) = match publication {
         Ok(report) => (
@@ -1159,5 +1181,7 @@ impl RegularFileOps for OverlayFile {
     }
 }
 
+#[cfg(all(test, feature = "host-test"))]
+pub(crate) use tests::assert_copy_up_after_publish_failure;
 #[cfg(all(test, feature = "host-test"))]
 mod tests;

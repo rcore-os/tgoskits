@@ -102,4 +102,138 @@ fn merged_rename_and_unlink_preserve_lower_and_hide_whiteouts() {
     ));
     assert!(!opaque.entry().as_dir().unwrap().has_children().unwrap());
     assert!(lower.lookup_no_follow("source").unwrap().ptr_eq(&source));
+
+    // Unlike the shadowed name, the rename destination has no lower fallback
+    // and no marker. It should simply disappear when unlinked.
+    assert!(matches!(
+        lower.lookup_no_follow("moved"),
+        Err(VfsError::NotFound)
+    ));
+    assert!(!is_whiteout(&upper.lookup_no_follow("moved").unwrap()).unwrap());
+    merged.unlink("moved", false).unwrap();
+    assert!(matches!(
+        merged.lookup_no_follow("moved"),
+        Err(VfsError::NotFound)
+    ));
+    assert!(matches!(
+        upper.lookup_no_follow("moved"),
+        Err(VfsError::NotFound)
+    ));
+}
+
+/// Uses the ext4 fixture's real rename and installs the fault only at the
+/// publication boundary, after the work entry has been initialized.
+pub(crate) fn assert_copy_up_after_publish_failure(
+    root: &Location,
+    reuse_work_slot: bool,
+    publish: impl FnOnce(
+        &Location,
+        &str,
+        &Location,
+        &str,
+        RenameOptions,
+    ) -> VfsResult<RenameReport<Location>>,
+) {
+    let lower = root.create("lower", CreateSpec::Directory, ATTR).unwrap();
+    let upper = root.create("upper", CreateSpec::Directory, ATTR).unwrap();
+    let work = root.create("work", CreateSpec::Directory, ATTR).unwrap();
+    let source = lower.create("payload", CreateSpec::Regular, ATTR).unwrap();
+    assert_eq!(
+        open_write(source.clone())
+            .unwrap()
+            .write_at(b"lower", 0)
+            .unwrap(),
+        5
+    );
+    assert!(matches!(
+        upper.lookup_no_follow("payload"),
+        Err(VfsError::NotFound)
+    ));
+    // Name-only cleanup would remove the subsequent entry in this fixture.
+    // An ordered workdir would independently reject it by identity.
+    assert!(
+        work.entry()
+            .as_dir()
+            .unwrap()
+            .inner()
+            .ordered_namespace()
+            .is_none()
+    );
+
+    let filesystem = new_overlayfs(
+        root.mountpoint().domain(),
+        OverlayOptions {
+            lower_dirs: alloc::vec![lower.clone()],
+            upper_dir: Some(upper.clone()),
+            work_dir: Some(work.clone()),
+        },
+    )
+    .unwrap();
+    let merged = Mountpoint::new_root(&filesystem).root_location();
+    let before = merged.lookup_no_follow("payload").unwrap();
+    assert!(
+        backing_entry(before.entry())
+            .unwrap()
+            .ptr_eq(source.entry())
+    );
+    let directory = merged.entry().downcast::<OverlayDir>().unwrap();
+
+    let mut reused_work_slot = None;
+    let result = copy_entry_with_publish(
+        &directory.fs,
+        &source,
+        &upper,
+        "payload",
+        |work, from, upper, to, options| {
+            let report = publish(work, from, upper, to, options)?;
+            assert!(matches!(
+                report.commit,
+                Some(RenameCommit::Moved { replaced: None, .. })
+            ));
+            assert_eq!(report.status, Err(VfsError::Io));
+            assert!(matches!(
+                work.lookup_no_follow(from),
+                Err(VfsError::NotFound)
+            ));
+            if reuse_work_slot {
+                // The actual rename has returned and no layer lock is held.
+                // In this case the journal itself didn't abort.
+                let entry = work.create(from, CreateSpec::Regular, ATTR).unwrap();
+                reused_work_slot = Some((from.to_string(), entry));
+            }
+            Ok(report)
+        },
+    );
+    assert!(matches!(result, Err(VfsError::Io)));
+    if reuse_work_slot {
+        let (work_name, later_entry) = reused_work_slot.unwrap();
+        assert!(
+            work.lookup_no_follow(&work_name)
+                .unwrap()
+                .ptr_eq(&later_entry)
+        );
+    } else {
+        assert!(!work.entry().as_dir().unwrap().has_children().unwrap());
+    }
+
+    let published = upper.lookup_no_follow("payload").unwrap();
+    let visible = merged.lookup_no_follow("payload").unwrap();
+    assert!(
+        backing_entry(visible.entry())
+            .unwrap()
+            .ptr_eq(published.entry())
+    );
+    let lower_after = lower.lookup_no_follow("payload").unwrap();
+    assert!(lower_after.ptr_eq(&source));
+    for location in [visible, lower_after] {
+        let mut content = [0; 5];
+        assert_eq!(
+            open_read(location)
+                .unwrap()
+                .read_at(&mut content, 0)
+                .unwrap(),
+            5
+        );
+        assert_eq!(&content, b"lower");
+    }
 }
