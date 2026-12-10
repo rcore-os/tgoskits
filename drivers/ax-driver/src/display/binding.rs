@@ -2,9 +2,9 @@ use alloc::{boxed::Box, string::String, vec::Vec};
 use core::num::NonZeroUsize;
 
 use dma_api::{DeviceDma, DmaMapping};
-use rdif_display::{DisplayController, transaction};
-use rdif_gpu::GpuDevice;
+use rdif_display::transaction;
 use rdrive::DriverGeneric;
+use virtio_gpu::{legacy_display::DisplayController, render::RenderDevice};
 
 use crate::{
     BindingInfo, BindingIrq, Error,
@@ -15,7 +15,7 @@ use crate::{
 /// owner, not a pair of independently registered drivers, serializes access
 /// to any shared transport and resource storage.
 pub trait GraphicsOwner: DriverGeneric {
-    fn gpu(&mut self) -> &mut dyn GpuDevice;
+    fn gpu(&mut self) -> &mut dyn RenderDevice;
     fn display(&mut self) -> Option<&mut dyn DisplayController>;
 
     /// Select the native display interface before creating any GPU resources.

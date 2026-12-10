@@ -6,10 +6,10 @@ extern crate alloc;
 
 use alloc::sync::Arc;
 
-pub use ax_gpu::{DisplayInfo, rdif_display::DisplayError, rdif_gpu::PixelFormat};
+pub use ax_gpu::{DisplayInfo, legacy_display::DisplayError, render::PixelFormat};
 use ax_gpu::{
-    rdif_display::{DisplayState, Framebuffer, ScanoutBuffer},
-    rdif_gpu::Backing,
+    legacy_display::{DisplayState, Framebuffer, ScanoutBuffer},
+    render::Backing,
 };
 
 pub type DisplayResult<T = ()> = Result<T, DisplayError>;
@@ -86,7 +86,7 @@ pub fn framebuffer_flush() -> DisplayResult {
         if !still_active {
             return Ok(());
         }
-        state.damage = alloc::vec![ax_gpu::rdif_display::Rect {
+        state.damage = alloc::vec![ax_gpu::legacy_display::Rect {
             x: 0,
             y: 0,
             width: framebuffer.width,
@@ -111,7 +111,7 @@ mod tests {
     use alloc::sync::Arc;
     use core::ops::Range;
 
-    use ax_gpu::rdif_gpu::{Backing, DmaDomainId, DmaSegment, GpuError};
+    use ax_gpu::render::{Backing, DmaDomainId, DmaSegment, GpuError};
 
     use super::{ScanoutBuffer, same_scanout};
 

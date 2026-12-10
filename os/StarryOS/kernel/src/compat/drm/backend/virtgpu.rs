@@ -11,9 +11,9 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use ax_gpu::rdif_gpu::{
+use ax_gpu::render::{
     BlobDescriptor, BufferHandle, Completion, ContextHandle, GpuCapabilities, GpuError, Resource3d,
-    Transfer3d, TransferBox, VirglOps,
+    Transfer3d, TransferBox, VirtGpuRender,
 };
 use drm_kapi::{
     config::{
@@ -356,7 +356,7 @@ pub(crate) unsafe extern "C" fn gem_close(obj: *mut DrmGemObject, file: *mut Drm
                 (node, unsafe { (*node).handle }, state.context)
             };
             if let Some(resource) = resource {
-                let virgl = gpu.virgl().ok_or(GpuError::Unsupported)?;
+                let virgl = gpu.render().ok_or(GpuError::Unsupported)?;
                 let result =
                     virgl.detach_resource(context.ok_or(GpuError::InvalidHandle)?, resource);
                 virgl.ctrl_notify();
@@ -420,11 +420,11 @@ unsafe fn file_private<'a>(file: *const DrmFile) -> Result<&'a FilePrivate, i32>
 }
 
 pub(super) fn with_virgl<T>(
-    operation: impl FnOnce(&mut dyn VirglOps) -> Result<T, GpuError>,
+    operation: impl FnOnce(&mut dyn VirtGpuRender) -> Result<T, GpuError>,
 ) -> Result<T, i32> {
     ax_gpu::with_gpu(|device| {
         device
-            .virgl()
+            .render()
             .ok_or(GpuError::Unsupported)
             .and_then(operation)
     })
@@ -592,7 +592,7 @@ fn destroy_context_before_drop(context: ContextHandle) {
     let mut logged = None;
     loop {
         let result = ax_gpu::with_gpu_for_cleanup(|device| {
-            let virgl = device.virgl().ok_or(GpuError::Unsupported)?;
+            let virgl = device.render().ok_or(GpuError::Unsupported)?;
             let result = virgl.destroy_context(context);
             virgl.ctrl_notify();
             result
@@ -671,7 +671,7 @@ fn copy_from_user_array<T: Copy + Default>(
     Ok(values)
 }
 
-fn supported_capset(id: u32, version: u32) -> Result<ax_gpu::rdif_gpu::CapsetInfo, i32> {
+fn supported_capset(id: u32, version: u32) -> Result<ax_gpu::render::CapsetInfo, i32> {
     if !capabilities()?.supports_3d {
         return Err(NEG_EOPNOTSUPP);
     }
@@ -1166,8 +1166,8 @@ unsafe extern "C" fn ioctl_wait(
     let result = if let Some(completion) = completion {
         if request.flags & VIRTGPU_WAIT_NOWAIT != 0 {
             match ax_gpu::with_gpu(|device| device.completion_status(completion)) {
-                Ok(Ok(ax_gpu::rdif_gpu::CompletionStatus::Complete)) => 0,
-                Ok(Ok(ax_gpu::rdif_gpu::CompletionStatus::Pending)) => NEG_EBUSY,
+                Ok(Ok(ax_gpu::render::CompletionStatus::Complete)) => 0,
+                Ok(Ok(ax_gpu::render::CompletionStatus::Pending)) => NEG_EBUSY,
                 Ok(Err(error)) | Err(error) => gem::gpu_error_to_errno(error),
             }
         } else {

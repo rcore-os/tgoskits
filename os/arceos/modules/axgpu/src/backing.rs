@@ -3,7 +3,7 @@ use core::{num::NonZeroUsize, ops::Range};
 use ax_memory_addr::{PhysAddrRange, VirtAddr};
 use ax_task::sync::Mutex;
 use dma_api::{ContiguousArray, DeviceDma, DmaDirection, DmaError};
-use rdif_gpu::{Backing, DmaDomainId, DmaSegment, GpuError};
+use virtio_gpu::render::{Backing, DmaDomainId, DmaSegment, GpuError};
 
 /// DMA-visible framebuffer memory retained by the GPU resource.
 ///

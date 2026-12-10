@@ -7,8 +7,9 @@ use core::ptr;
 
 use ax_gpu::{
     self,
-    rdif_display::{DisplayError, DisplayState, Framebuffer, Mode, OutputId, Rect, ScanoutBuffer},
-    rdif_gpu::{Completion, PixelFormat},
+    legacy_display::{DisplayError, DisplayState, Framebuffer, Mode, Rect, ScanoutBuffer},
+    rdif_display::OutputId,
+    render::{Completion, PixelFormat},
 };
 use drm_kapi::config::err_ptr;
 use kdrm_core::{
@@ -896,7 +897,7 @@ unsafe fn framebuffer_resource(fb: &DrmFramebuffer) -> Result<(PixelFormat, Scan
     Ok((format, buffer))
 }
 
-fn output_info(output: OutputId) -> Option<ax_gpu::rdif_display::OutputInfo> {
+fn output_info(output: OutputId) -> Option<ax_gpu::legacy_display::OutputInfo> {
     ax_gpu::with_display(|display| display.output(output))
         .ok()
         .and_then(Result::ok)
@@ -950,24 +951,24 @@ fn mode_refresh_millihz(mode: &DrmDisplayMode) -> u32 {
 
 fn display_error_to_errno(error: DisplayError) -> i32 {
     match error {
-        DisplayError::Unsupported | DisplayError::Gpu(ax_gpu::rdif_gpu::GpuError::Unsupported) => {
+        DisplayError::Unsupported | DisplayError::Gpu(ax_gpu::render::GpuError::Unsupported) => {
             NEG_EOPNOTSUPP
         }
         DisplayError::NotAvailable
         | DisplayError::DeviceLost
         | DisplayError::Gpu(
-            ax_gpu::rdif_gpu::GpuError::NotAvailable | ax_gpu::rdif_gpu::GpuError::DeviceLost,
+            ax_gpu::render::GpuError::NotAvailable | ax_gpu::render::GpuError::DeviceLost,
         ) => NEG_ENODEV,
         DisplayError::InvalidOutput
         | DisplayError::InvalidState
         | DisplayError::Gpu(
-            ax_gpu::rdif_gpu::GpuError::InvalidArgument | ax_gpu::rdif_gpu::GpuError::InvalidHandle,
+            ax_gpu::render::GpuError::InvalidArgument | ax_gpu::render::GpuError::InvalidHandle,
         ) => NEG_EINVAL,
         DisplayError::Busy
         | DisplayError::NotReady
-        | DisplayError::Gpu(
-            ax_gpu::rdif_gpu::GpuError::Busy | ax_gpu::rdif_gpu::GpuError::NotReady,
-        ) => -drm_kapi::config::EBUSY,
+        | DisplayError::Gpu(ax_gpu::render::GpuError::Busy | ax_gpu::render::GpuError::NotReady) => {
+            -drm_kapi::config::EBUSY
+        }
         _ => NEG_EIO,
     }
 }

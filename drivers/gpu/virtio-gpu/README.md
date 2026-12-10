@@ -12,8 +12,9 @@ semantics.
 Transport access, virtqueue handling and DMA mapping are not reimplemented here. The device is built
 on the published `virtio-drivers = 0.13.0` surface (`Hal`, `Transport`, `VirtQueue`, the config-space
 macros and `Error`); this crate adds the domain types, the wire encoding and the response
-validation. There is no dependency on `rdrive`, `rdif-display`, StarryOS, ArceOS or the Linux DRM
-UAPI — mapping those onto the types here is the adapter's job.
+validation. The base protocol has no dependency on `rdif-display`; the optional `render` feature adds
+managed VirtIO resources and the native display transaction implementation. Neither mode depends
+on `rdrive`, StarryOS, ArceOS or the Linux DRM UAPI.
 
 Response handling is strict. Every control response first has its reported length checked against the
 receive buffer: an oversized response returns `ResponseTooLarge`, a response too short for its type
@@ -39,9 +40,13 @@ failed clear is ignored, so the interrupt is never dropped from the IRQ path.
 
 The code derives from `rcore-os/virtio-drivers` and keeps its MIT license (see `LICENSE`).
 
-## 显式资源退休（`rdif`，#3170）
+## 显式资源退休（`render`，#3170）
 
-`VirtIoGpuDevice::begin_resource_teardown` 是供运行时接线的入口，不更改默认注册、旧 MAP/UNMAP
+托管资源、上下文及完成类型的入口是 `virtio_gpu::render`。`legacy_display` 仅供
+Starry 的 DRM 和启动 framebuffer 在迁移期间继续使用；新显示调用方使用
+`rdif_display::transaction`。
+
+`render::VirtIoGpuDevice::begin_resource_teardown` 是供运行时接线的入口，不更改默认注册、旧 MAP/UNMAP
 或旧 `release_buffer` 回调，也不依赖启用事务显示。调用方先阻止新访问并确认 GEM/PRIME/VMA、
 render、context 和显示引用已退出；对于已经成功 MAP 的 Blob，移入**使实际 BAR 槽不能复用**的
 分配 guard（例如原 `BarSlot`），不能只传 offset。若未接受，错误随原请求返回，调用方仍须保留

@@ -33,8 +33,8 @@ use alloc::{
     vec::Vec,
 };
 
+use ax_gpu::render::{BusIdentity, GpuIdentity};
 use axfs_ng_vfs::{Filesystem, VfsError, VfsResult};
-use rdif_gpu::{BusIdentity, GpuIdentity};
 
 use crate::pseudofs::{
     DirMaker, DirSchema, NodeOpsMux, SimpleDir, SimpleDirOps, SimpleFile, SimpleFs, SimpleSymlink,

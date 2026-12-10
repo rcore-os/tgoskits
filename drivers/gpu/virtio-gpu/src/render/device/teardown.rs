@@ -3,11 +3,13 @@
 use alloc::boxed::Box;
 use core::fmt;
 
-use rdif_gpu::{BufferHandle, GpuError};
 use virtio_drivers::{Hal, transport::Transport};
 
 use super::{Resource, ResourceKind, VirtIoGpuDevice};
-use crate::{ControlToken, Error, ResetUnconfirmed, VirtIoGpu};
+use crate::{
+    ControlToken, Error, ResetUnconfirmed, VirtIoGpu,
+    render::{BufferHandle, GpuError},
+};
 
 const MAX_TEARDOWNS: usize = 32;
 const TEARDOWN_TIMEOUT_NS: u64 = 5_000_000_000;

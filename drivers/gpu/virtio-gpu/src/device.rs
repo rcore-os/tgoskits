@@ -351,7 +351,7 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
 
     /// Like `try_stop`, but reads status at most once so a task can retry
     /// without waiting under the owner lock.
-    #[cfg(feature = "rdif")]
+    #[cfg(feature = "render")]
     pub(crate) fn poll_stop(&mut self) -> Result<(), ResetUnconfirmed> {
         self.stop_with(Transport::get_status)
     }
@@ -436,7 +436,7 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
         Ok(())
     }
 
-    #[cfg(feature = "rdif")]
+    #[cfg(feature = "render")]
     pub(crate) fn is_reset(&self) -> bool {
         self.reset_done
     }
@@ -941,7 +941,7 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
     ///
     /// All ranges remain mapped and allocated until confirmed detach, unref
     /// or reset, including on ambiguous failure.
-    #[cfg(feature = "rdif")]
+    #[cfg(feature = "render")]
     pub(crate) unsafe fn attach_display_backing(
         &mut self,
         resource_id: u32,
@@ -959,7 +959,7 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
         self.wait_display_resource(token)
     }
 
-    #[cfg(feature = "rdif")]
+    #[cfg(feature = "render")]
     pub(crate) fn enqueue_display_create(
         &mut self,
         resource_id: u32,
@@ -982,7 +982,7 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
     ///
     /// This exact guest range must be retained, device-readable and excluded
     /// from CPU access until a confirmed detach or device stop.
-    #[cfg(feature = "rdif")]
+    #[cfg(feature = "render")]
     pub(crate) unsafe fn enqueue_display_attach(
         &mut self,
         resource_id: u32,
@@ -1004,13 +1004,13 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
         )
     }
 
-    #[cfg(feature = "rdif")]
+    #[cfg(feature = "render")]
     pub(crate) fn detach_display_backing(&mut self, resource_id: u32) -> Result<(), Error> {
         let token = self.enqueue_display_detach(resource_id)?;
         self.wait_display_resource(token)
     }
 
-    #[cfg(feature = "rdif")]
+    #[cfg(feature = "render")]
     pub(crate) fn enqueue_display_detach(
         &mut self,
         resource_id: u32,
@@ -1024,13 +1024,13 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
         })
     }
 
-    #[cfg(feature = "rdif")]
+    #[cfg(feature = "render")]
     pub(crate) fn unref_display_resource(&mut self, resource_id: u32) -> Result<(), Error> {
         let token = self.enqueue_display_unref(resource_id)?;
         self.wait_display_resource(token)
     }
 
-    #[cfg(feature = "rdif")]
+    #[cfg(feature = "render")]
     pub(crate) fn enqueue_display_unref(
         &mut self,
         resource_id: u32,
@@ -1042,14 +1042,14 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
         })
     }
 
-    #[cfg(feature = "rdif")]
+    #[cfg(feature = "render")]
     pub(crate) fn enqueue_teardown(
         &mut self,
         resource_id: u32,
-        step: crate::rdif::TeardownStep,
-        completion: crate::ResourceTeardownCompletion,
+        step: crate::render::TeardownStep,
+        completion: crate::render::ResourceTeardownCompletion,
     ) -> Result<crate::ControlToken, Error> {
-        use crate::rdif::TeardownStep;
+        use crate::render::TeardownStep;
 
         let command = match step {
             TeardownStep::Unmap => Command::RESOURCE_UNMAP_BLOB,
@@ -1060,11 +1060,11 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
         // creating a renderer fence, which can stall on Venus-only hosts.
         // Either way require this descriptor's own successful response.
         let (header, next_wire) = match completion {
-            crate::ResourceTeardownCompletion::Fenced => {
+            crate::render::ResourceTeardownCompletion::Fenced => {
                 let wire = self.wire_fence()?;
                 (CtrlHeader::with_fence(command, 0, wire), Some(wire + 1))
             }
-            crate::ResourceTeardownCompletion::SynchronousResponse => {
+            crate::render::ResourceTeardownCompletion::SynchronousResponse => {
                 (CtrlHeader::with_type(command), None)
             }
         };
@@ -1103,12 +1103,12 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
         Ok(token)
     }
 
-    #[cfg(feature = "rdif")]
+    #[cfg(feature = "render")]
     pub(crate) fn teardown_ready(&self) -> bool {
         !self.reset_requested && self.transport_ready()
     }
 
-    #[cfg(feature = "rdif")]
+    #[cfg(feature = "render")]
     fn wait_display_resource(&mut self, token: crate::ControlToken) -> Result<(), Error> {
         self.ctrl_notify();
         loop {

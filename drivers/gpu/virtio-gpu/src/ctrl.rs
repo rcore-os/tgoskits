@@ -231,7 +231,7 @@ impl<H: virtio_drivers::Hal> ControlQueue<H> {
         })
     }
 
-    #[cfg(feature = "rdif")]
+    #[cfg(feature = "render")]
     pub(crate) fn now_ns(&self) -> u64 {
         (self.clock)()
     }

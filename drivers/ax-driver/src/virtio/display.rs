@@ -12,14 +12,19 @@ use core::{
 
 use ax_sync::PreemptIrqSaveGuard;
 use dma_api::{DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDomainId, DmaMapping};
-use rdif_display::{DisplayController, transaction};
-use rdif_gpu::{BusIdentity, GpuDevice, GpuIrqEndpoint, GpuIrqEvent, PciIdentity};
+use rdif_display::transaction;
 use rdrive::{PlatformDevice, probe::OnProbeError};
 use virtio_drivers::{
     PhysAddr, Result as VirtIoResult,
     transport::{DeviceStatus, InterruptStatus, Transport},
 };
-use virtio_gpu::{VirtIoGpu, VirtIoGpuDevice};
+use virtio_gpu::{
+    VirtIoGpu,
+    legacy_display::DisplayController,
+    render::{
+        BusIdentity, GpuIrqEndpoint, GpuIrqEvent, PciIdentity, RenderDevice, VirtIoGpuDevice,
+    },
+};
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 use crate::{
@@ -48,7 +53,7 @@ impl<H: virtio_drivers::Hal + 'static, T: Transport + Send + 'static> rdrive::Dr
 impl<H: virtio_drivers::Hal + 'static, T: Transport + Send + 'static> GraphicsOwner
     for VirtioGraphics<H, T>
 {
-    fn gpu(&mut self) -> &mut dyn GpuDevice {
+    fn gpu(&mut self) -> &mut dyn RenderDevice {
         &mut self.device
     }
 

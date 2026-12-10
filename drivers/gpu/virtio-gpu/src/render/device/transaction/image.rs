@@ -8,7 +8,6 @@ use rdif_display::transaction::{
     Completion, DisplayError, DisplayEvent, DisplayEventSink, DisplayImageId, ImageMapping,
     OperationId, Submission, SubmitError,
 };
-use rdif_gpu::{BufferDescriptor, BufferHandle, PixelFormat};
 use rdif_image::{FourCc, ImageFormat, ImageLayout, Modifier, RowPadding, Size};
 use virtio_drivers::{Hal, transport::Transport};
 
@@ -16,7 +15,10 @@ use super::{
     DISPLAY_TIMEOUT_NS, Engine, Image, ImageSource, Resource, ResourceKind, VirtIoGpu,
     VirtIoGpuDevice, new_token,
 };
-use crate::{BLOB_MEM_HOST3D, BlobMemory, ControlToken, Error, Resource2dFormat};
+use crate::{
+    BLOB_MEM_HOST3D, BlobMemory, ControlToken, Error, Resource2dFormat,
+    render::{BufferDescriptor, BufferHandle, PixelFormat},
+};
 
 // These bounds cover both accepted commands and retained mappings on loss.
 pub(super) const IMAGE_JOB_LIMIT: usize = 16;
@@ -461,7 +463,7 @@ impl UploadLease {
 }
 
 impl<H: Hal, T: Transport> VirtIoGpuDevice<H, T> {
-    pub(in crate::rdif) fn retire_display_dma_after_reset(&mut self) {
+    pub(in crate::render::device) fn retire_display_dma_after_reset(&mut self) {
         if let Some(pool) = self.display_dma.as_mut() {
             pool.close();
             retire_stopped_pool(&self.raw, pool);

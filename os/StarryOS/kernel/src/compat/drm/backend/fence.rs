@@ -12,7 +12,7 @@ use core::{
     time::Duration,
 };
 
-use ax_gpu::rdif_gpu::{Completion, CompletionStatus, GpuError};
+use ax_gpu::render::{Completion, CompletionStatus, GpuError};
 use ax_lazyinit::LazyInit;
 use drm_kapi::{
     config::GFP_KERNEL,

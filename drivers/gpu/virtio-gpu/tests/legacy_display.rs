@@ -1,4 +1,6 @@
-use rdif_display::{DisplayError, io};
+#![cfg(feature = "render")]
+
+use virtio_gpu::legacy_display::{DisplayError, io};
 
 #[test]
 fn display_errors_map_to_io_kinds() {

@@ -21,13 +21,7 @@ use core::{
 };
 use std::sync::{Mutex, Weak};
 
-use rdif_display::{
-    DisplayController, DisplayEvent, DisplayState, Framebuffer, OutputId, ScanoutBuffer,
-};
-use rdif_gpu::{
-    Backing, BufferDescriptor, Completion, ContextHandle, DmaAddr, DmaDomainId, DmaSegment,
-    GpuDevice, GpuError, PixelFormat, Resource3d, VirglOps,
-};
+use rdif_display::OutputId;
 use virtio_drivers::{
     BufferDirection, Hal, PAGE_SIZE, PhysAddr, Result as VirtIoResult,
     transport::{DeviceStatus, DeviceType, InterruptStatus, Transport},
@@ -35,7 +29,15 @@ use virtio_drivers::{
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 use crate::{
-    VirtIoGpu, VirtIoGpuDevice,
+    VirtIoGpu,
+    legacy_display::{
+        self, DisplayController, DisplayEvent, DisplayState, Framebuffer, ScanoutBuffer,
+    },
+    render::{
+        self, Backing, BufferDescriptor, Completion, ContextHandle, DmaAddr, DmaDomainId,
+        DmaSegment, GpuError, PixelFormat, RenderDevice, Resource3d, VirtGpuRender,
+        VirtIoGpuDevice,
+    },
     wire::{Command, RespDisplayInfo},
 };
 
@@ -578,7 +580,7 @@ fn scanout_rejects_a_3d_resource_with_an_incompatible_format() {
     device.release_buffer(wider).unwrap();
 }
 
-fn scanout_state(handle: rdif_gpu::BufferHandle, mode: rdif_display::Mode) -> DisplayState {
+fn scanout_state(handle: render::BufferHandle, mode: legacy_display::Mode) -> DisplayState {
     DisplayState {
         output: OutputId::new(0),
         mode: Some(mode),
@@ -594,7 +596,7 @@ fn scanout_state(handle: rdif_gpu::BufferHandle, mode: rdif_display::Mode) -> Di
     }
 }
 
-fn current_handle(device: &impl DisplayController) -> rdif_gpu::BufferHandle {
+fn current_handle(device: &impl DisplayController) -> render::BufferHandle {
     let state = device.current_state(OutputId::new(0)).unwrap().unwrap();
     let framebuffer = state.framebuffer.unwrap();
     let ScanoutBuffer::Gpu(handle) = framebuffer.buffer else {
@@ -735,7 +737,7 @@ fn resource_unref_is_unfenced_on_the_wire_and_completes_on_the_pop() {
     // pop completed the driver-local token — no host fence involved.
     assert_eq!(
         device.completion_status(completion).unwrap(),
-        rdif_gpu::CompletionStatus::Complete
+        render::CompletionStatus::Complete
     );
     assert!(device.fence_completed(fence.get()).unwrap());
     assert_eq!(host.lock().unwrap().unref_flags, vec![0]);
@@ -768,7 +770,7 @@ fn completion_status_delivers_and_pumps_before_reporting() {
     // completion pump happen inside it.
     assert_eq!(
         device.completion_status(completion).unwrap(),
-        rdif_gpu::CompletionStatus::Complete
+        render::CompletionStatus::Complete
     );
     assert!(device.fence_completed(fence.get()).unwrap());
 
@@ -782,7 +784,7 @@ fn completion_status_delivers_and_pumps_before_reporting() {
         .unwrap();
     assert_eq!(
         device.completion_status(second).unwrap(),
-        rdif_gpu::CompletionStatus::Complete
+        render::CompletionStatus::Complete
     );
 }
 

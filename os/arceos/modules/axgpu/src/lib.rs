@@ -29,13 +29,16 @@ use dma_api::DeviceDma;
 use irq_framework::IrqId;
 use native_boot::BootPath;
 pub use rdif_display;
-use rdif_display::{
-    DisplayController, DisplayError, DisplayState, Framebuffer, OutputId, Rect, ScanoutBuffer,
-};
-pub use rdif_gpu;
-use rdif_gpu::{
-    Backing, BufferDescriptor, Completion, CompletionStatus, GpuCapabilities, GpuDevice, GpuError,
-    GpuIdentity, GpuIrqEndpoint, PixelFormat,
+use rdif_display::OutputId;
+pub use virtio_gpu::{legacy_display, render};
+use virtio_gpu::{
+    legacy_display::{
+        DisplayController, DisplayError, DisplayState, Framebuffer, Rect, ScanoutBuffer,
+    },
+    render::{
+        Backing, BufferDescriptor, Completion, CompletionStatus, GpuCapabilities, GpuError,
+        GpuIdentity, GpuIrqEndpoint, PixelFormat, RenderDevice,
+    },
 };
 
 /// Prepared device and its DMA domain supplied by platform discovery.
@@ -394,7 +397,7 @@ pub fn capabilities() -> Option<GpuCapabilities> {
 /// that device. The callback must not re-enter its owner or retain a borrow.
 pub fn with_registered_gpu<R>(
     id: DeviceId,
-    access: impl FnOnce(&mut dyn GpuDevice) -> R,
+    access: impl FnOnce(&mut dyn RenderDevice) -> R,
 ) -> Result<R, GpuError> {
     if !GRAPHICS.is_inited() {
         return Err(GpuError::NotAvailable);
@@ -450,7 +453,7 @@ pub fn default_framebuffer_mapping() -> Result<(DisplayState, Arc<MappableBackin
 
 /// Accesses GPU resources under the default rendering device lock.
 /// The closure must not recursively enter `ax-gpu` or retain device borrows.
-pub fn with_gpu<R>(access: impl FnOnce(&mut dyn GpuDevice) -> R) -> Result<R, GpuError> {
+pub fn with_gpu<R>(access: impl FnOnce(&mut dyn RenderDevice) -> R) -> Result<R, GpuError> {
     if !has_gpu() {
         return Err(GpuError::NotAvailable);
     }
@@ -470,7 +473,7 @@ pub fn with_gpu<R>(access: impl FnOnce(&mut dyn GpuDevice) -> R) -> Result<R, Gp
 /// Allows resource teardown while deferred device work reports an error.
 /// Callers must only complete or release resources, never start new work.
 pub fn with_gpu_for_cleanup<R>(
-    access: impl FnOnce(&mut dyn GpuDevice) -> R,
+    access: impl FnOnce(&mut dyn RenderDevice) -> R,
 ) -> Result<R, GpuError> {
     if !has_gpu() {
         return Err(GpuError::NotAvailable);
@@ -621,7 +624,7 @@ fn wait_gpu_condition(
 /// Waits, outside the device control lock, for the virgl fence `fence` and
 /// everything submitted before it to complete. The virgl-scoped counterpart
 /// of [`wait_completion`]: a submit fence only exists on a 3D device, so the
-/// query goes through [`VirglOps::fence_completed`]. Task context only. A
+/// query goes through [`VirtGpuRender::fence_completed`]. Task context only. A
 /// stalled host returns [`GpuError::TimedOut`] and stays usable; the caller
 /// may retry.
 ///
@@ -629,7 +632,7 @@ fn wait_gpu_condition(
 /// separate fixed budget (see `wait_gpu_condition`), so the worst case is
 /// probe burn + `timeout`.
 pub fn virgl_wait_fence(fence: u64, timeout: Duration) -> Result<(), GpuError> {
-    wait_gpu_condition(timeout, |runtime| match runtime.device.gpu().virgl() {
+    wait_gpu_condition(timeout, |runtime| match runtime.device.gpu().render() {
         Some(virgl) => virgl.fence_completed(fence),
         None => Err(GpuError::Unsupported),
     })

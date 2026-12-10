@@ -8,18 +8,21 @@ use alloc::{
 use core::num::{NonZeroU64, NonZeroUsize};
 
 use dma_api::DmaAccessPool;
-use rdif_display::transaction::{
-    BlendMode, CommitId, Completion, ConnectionState, DisplayController, DisplayError,
-    DisplayEvent, DisplayEventSink, DisplayImageId, DisplayState, DisplayTopology,
-    DisplayTransaction, ImageFormat, ImageMapping, ImageUseId, LayerCapabilities, LayerConfig,
-    LayerId, LayerInfo, LayerState, Mode, ModeInfo, OperationId, OutputInfo, OutputState,
-    PipelineConfig, PipelineId, PipelineInfo, PipelineState, PresentationCapability, Size,
-    Submission, SubmitError, SurfaceCapabilities, VirtualMode,
+use rdif_display::{
+    OutputId, OutputKind,
+    transaction::{
+        BlendMode, CommitId, Completion, ConnectionState, DisplayController, DisplayError,
+        DisplayEvent, DisplayEventSink, DisplayImageId, DisplayState, DisplayTopology,
+        DisplayTransaction, ImageFormat, ImageMapping, ImageUseId, LayerCapabilities, LayerConfig,
+        LayerId, LayerInfo, LayerState, Mode, ModeInfo, OperationId, OutputInfo, OutputState,
+        PipelineConfig, PipelineId, PipelineInfo, PipelineState, PresentationCapability, Size,
+        Submission, SubmitError, SurfaceCapabilities, VirtualMode,
+    },
 };
 use rdif_image::FourCc;
 use virtio_drivers::{Hal, transport::Transport};
 
-use super::{Resource, ResourceKind, VirtIoGpuDevice, new_token};
+use super::{OutputSnapshot, Resource, ResourceKind, VirtIoGpuDevice, new_token};
 use crate::{
     ControlToken, CursorCommand, CursorSubmission, DisplayControl, Error, ResetUnconfirmed,
     VirtIoGpu,
@@ -154,7 +157,7 @@ pub(super) struct Engine {
 }
 
 impl Engine {
-    fn new(device: NonZeroU64, outputs: &[super::DisplayOutputInfo], has_cursor: bool) -> Self {
+    fn new(device: NonZeroU64, outputs: &[OutputSnapshot], has_cursor: bool) -> Self {
         let mut topology = DisplayTopology::default();
         let mut confirmed = DisplayState::default();
         for (index, output) in outputs.iter().enumerate() {
@@ -162,29 +165,27 @@ impl Engine {
             let pipeline = PipelineId::new(id);
             let primary = LayerId::new(id * 2);
             let modes: Vec<_> = output
-                .modes
-                .iter()
-                .filter(|mode| {
-                    (1..=0xffff).contains(&mode.width) && (1..=0xffff).contains(&mode.height)
+                .size
+                .filter(|(width, height)| {
+                    (1..=0xffff).contains(width) && (1..=0xffff).contains(height)
                 })
-                .map(|mode| {
+                .into_iter()
+                .map(|(width, height)| {
                     Mode::Virtual(VirtualMode {
-                        size: Size {
-                            width: mode.width,
-                            height: mode.height,
-                        },
+                        size: Size { width, height },
                         refresh_millihertz: None,
                     })
                 })
                 .collect();
+            let output_id = OutputId::new(index as u32);
             topology.outputs.push(OutputInfo {
-                id: output.id,
+                id: output_id,
                 connection: if output.connected {
                     ConnectionState::Connected
                 } else {
                     ConnectionState::Disconnected
                 },
-                kind: output.kind,
+                kind: OutputKind::Virtual,
                 modes: modes
                     .iter()
                     .map(|&mode| ModeInfo {
@@ -216,7 +217,7 @@ impl Engine {
                 }),
             });
             confirmed.outputs.push(OutputState {
-                output: output.id,
+                output: output_id,
                 pipeline: None,
             });
             confirmed.pipelines.push(PipelineState {

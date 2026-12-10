@@ -28,15 +28,15 @@
 //! # Two faces, one device
 //!
 //! OS kernels drive the 2D/virgl commands through their display adapter and
-//! the venus commands through the rdif `VirglOps` face. Both reach the same
+//! the venus commands through the managed `render::VirtGpuRender` interface. Both reach the same
 //! control queue: a second driver on the same device would keep private
 //! avail/used indices and corrupt the queue, so the crate owns one transport
 //! and serializes on it.
 //!
 //! The crate is `#![no_std]` and only needs `alloc`. It has no dependency on
-//! `rdrive`, StarryOS, ArceOS or the Linux DRM UAPI. The optional `rdif`
-//! feature implements the OS-independent GPU and display capabilities over
-//! the same protocol object.
+//! `rdrive`, StarryOS, ArceOS or the Linux DRM UAPI. The optional `render`
+//! feature provides managed VirtIO resources and contexts, plus the native display
+//! transaction implementation over the same protocol object.
 //!
 //! The control queue runs in the Linux virtio_gpu submission model (see the
 //! `ctrl` module): fire-and-forget commands enqueue and return immediately,
@@ -65,23 +65,18 @@ mod cursor;
 mod device;
 mod dma;
 mod error;
-#[cfg(feature = "rdif")]
-mod rdif;
-#[cfg(all(feature = "rdif", test))]
-mod rdif_test;
+#[cfg(feature = "render")]
+pub mod legacy_display;
+#[cfg(feature = "render")]
+pub mod render;
+#[cfg(all(feature = "render", test))]
+mod render_test;
 mod wire;
 
 pub use ctrl::ControlToken;
 pub use cursor::{CursorCommand, CursorSubmission};
 pub use device::{DisplayControl, HostMemRegion, ResetUnconfirmed, VirtIoGpu};
-#[cfg(feature = "rdif")]
-pub use dma_api::{DeviceDma, DmaMapping};
 pub use error::Error;
-#[cfg(feature = "rdif")]
-pub use rdif::{
-    ReclaimedResource, ResourceReclaimProof, ResourceTeardownCompletion, ResourceTeardownId,
-    ResourceTeardownRequest, ResourceTeardownStatus, VirtIoGpuDevice,
-};
 pub use wire::Resource2dFormat;
 
 /// Current host-reported state of one display output.

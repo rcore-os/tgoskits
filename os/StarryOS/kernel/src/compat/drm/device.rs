@@ -76,7 +76,7 @@ fn direct_device_registered(dev: *mut c_void) -> bool {
         && dev == dma_device_token()
         && ax_gpu::identity().is_some_and(|identity| identity.driver_name == "virtio_gpu")
         && ax_gpu::capabilities()
-            .is_some_and(|caps| caps.dma_domain == ax_gpu::rdif_gpu::DmaDomainId::Direct)
+            .is_some_and(|caps| caps.dma_domain == ax_gpu::render::DmaDomainId::Direct)
 }
 
 fn map_direct_dma(
@@ -147,7 +147,7 @@ fn direct_dma_iommu_mapped(dev: *mut c_void) -> bool {
         && dev == dma_device_token()
         && ax_gpu::identity().is_some_and(|identity| identity.driver_name == "virtio_gpu")
         && ax_gpu::capabilities()
-            .is_some_and(|caps| caps.dma_domain != ax_gpu::rdif_gpu::DmaDomainId::Direct)
+            .is_some_and(|caps| caps.dma_domain != ax_gpu::render::DmaDomainId::Direct)
 }
 
 /// The DRM-side KMS objects are initialized before registration and remain at

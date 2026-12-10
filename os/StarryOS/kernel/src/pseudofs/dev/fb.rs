@@ -115,7 +115,7 @@ impl DeviceDriver for FrameBuffer {
         self.mapping
             .write_at(buf, off)
             .map_err(|error| match error {
-                ax_gpu::rdif_gpu::GpuError::InvalidArgument => VfsError::StorageFull,
+                ax_gpu::render::GpuError::InvalidArgument => VfsError::StorageFull,
                 _ => VfsError::Io,
             })
     }

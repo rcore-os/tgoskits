@@ -11,7 +11,6 @@ version = "0.5.0"
 
 [dependencies]
 rdif-base = { workspace = true }
-rdif-gpu = { workspace = true }
 rdif-image.workspace = true
 thiserror = { version = "2", default-features = false }
 

@@ -1,18 +1,20 @@
-#![no_std]
-
-//! Device-scoped GPU resources and optional rendering operations.
+//! VirtIO GPU resources, rendering, and protocol completion.
 //!
-//! A GPU device owns hardware resource mappings. Callers own their memory and
-//! may share it with the device through [`Backing`]. The driver retains its
-//! backing reference until it has confirmed that hardware can no longer use
-//! the mapping. All device operations require exclusive access.
+//! A single [`VirtIoGpuDevice`] owns the transport, contexts and resource
+//! mappings. Callers can share DMA memory through [`Backing`]; the device
+//! retains it until it has confirmed that hardware can no longer use it.
 
-extern crate alloc;
+mod device;
 
 use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 use core::{num::NonZeroU64, ops::Range};
 
-pub use dma_api::{DmaAddr, DmaDomainId, DmaSegment};
+pub(crate) use device::TeardownStep;
+pub use device::{
+    ReclaimedResource, ResourceReclaimProof, ResourceTeardownCompletion, ResourceTeardownId,
+    ResourceTeardownRequest, ResourceTeardownStatus, VirtIoGpuDevice,
+};
+pub use dma_api::{DeviceDma, DmaAddr, DmaDomainId, DmaMapping, DmaSegment};
 pub use rdif_base::DriverGeneric;
 
 /// A device-visible allocation whose lifetime is shared with the caller.
@@ -28,13 +30,19 @@ pub use rdif_base::DriverGeneric;
 /// implement them as no-ops. The driver must reject a backing from another DMA
 /// domain or one too short for the requested resource.
 pub unsafe trait Backing: Send + Sync {
+    /// Length of the allocation in bytes.
     fn len(&self) -> usize;
+    /// Whether the allocation is empty.
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
+    /// DMA domain in which the allocation is mapped.
     fn domain_id(&self) -> DmaDomainId;
+    /// Ordered DMA segments covering the allocation.
     fn segments(&self) -> &[DmaSegment];
+    /// Synchronize a byte range before access by the device.
     fn sync_for_device(&self, range: Range<usize>) -> Result<(), GpuError>;
+    /// Synchronize a byte range before access by the CPU.
     fn sync_for_cpu(&self, range: Range<usize>) -> Result<(), GpuError>;
 
     /// Provide exclusive CPU access to a mappable allocation.
@@ -50,17 +58,25 @@ pub unsafe trait Backing: Send + Sync {
     }
 }
 
+/// Packed pixel formats accepted by the resource interface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PixelFormat {
+    /// Packed `RGB565`.
     Rgb565,
+    /// Packed `RGB888`.
     Rgb888,
+    /// Packed `BGR888`.
     Bgr888,
+    /// Packed `XRGB8888`.
     Xrgb8888,
+    /// Packed `ARGB8888`.
     Argb8888,
+    /// Packed `XBGR8888`.
     Xbgr8888,
 }
 
 impl PixelFormat {
+    /// Return the FourCC encoding of this format.
     pub const fn fourcc(self) -> rdif_image::FourCc {
         use rdif_image::FourCc;
         match self {
@@ -73,6 +89,7 @@ impl PixelFormat {
         }
     }
 
+    /// Return the number of bytes in one packed pixel.
     pub const fn bytes_per_pixel(self) -> usize {
         match self {
             Self::Rgb565 => 2,
@@ -82,15 +99,23 @@ impl PixelFormat {
     }
 }
 
+/// Layout of a guest-backed resource.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BufferDescriptor {
+    /// Linear byte buffer.
     Linear {
+        /// Allocation size in bytes.
         size: usize,
     },
+    /// Packed 2D image.
     Image2d {
+        /// Width in pixels.
         width: u32,
+        /// Height in pixels.
         height: u32,
+        /// Row pitch in bytes.
         stride: u32,
+        /// Packed pixel format.
         format: PixelFormat,
     },
 }
@@ -128,10 +153,12 @@ impl BufferDescriptor {
 pub struct BufferHandle(NonZeroU64);
 
 impl BufferHandle {
+    /// Construct a token; the device verifies that it names a live entry.
     pub const fn new(id: NonZeroU64) -> Self {
         Self(id)
     }
 
+    /// Return the opaque token, not the wire ID.
     pub const fn id(self) -> NonZeroU64 {
         self.0
     }
@@ -142,10 +169,12 @@ impl BufferHandle {
 pub struct ContextHandle(NonZeroU64);
 
 impl ContextHandle {
+    /// Construct a token; the device verifies that it names a live entry.
     pub const fn new(id: NonZeroU64) -> Self {
         Self(id)
     }
 
+    /// Return the opaque token, not the wire ID.
     pub const fn id(self) -> NonZeroU64 {
         self.0
     }
@@ -154,8 +183,8 @@ impl ContextHandle {
 /// Completion of a submitted operation. `Complete` is a synchronous result:
 /// either the device finished the operation, or it covers the operation by
 /// queue ordering so that every later tracked completion subsumes it.
-/// `Pending` carries the fence token for [`VirglOps::wait_fence`] and
-/// [`VirglOps::fence_completed`].
+/// `Pending` carries the fence token for [`VirtGpuRender::wait_fence`] and
+/// [`VirtGpuRender::fence_completed`].
 ///
 /// The token is the completion proof for fenced fire-and-forget submissions
 /// (`submit`, `transfer_from_host`, `release_buffer`): dropping it without
@@ -165,93 +194,138 @@ impl ContextHandle {
 #[must_use]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Completion {
+    /// No token to observe; see the operation contract for the ordering guarantee.
     Complete,
+    /// Token for the outstanding operation.
     Pending(NonZeroU64),
 }
 
+/// Progress of a tracked operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompletionStatus {
+    /// The tracked operation is still in flight.
     Pending,
+    /// The tracked operation has completed.
     Complete,
 }
 
+/// Acknowledgement and deferred-work status from the interrupt endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GpuIrqEvent {
+    /// Whether this device acknowledged an interrupt.
     pub handled: bool,
+    /// Whether task-context service should run.
     pub work_pending: bool,
 }
 
 /// Movable interrupt endpoint. It must never acquire the GPU control lock or
 /// wait for a queue command; it only acknowledges a source and publishes work
-/// for [`GpuDevice::service_pending`] in task context.
+/// for [`RenderDevice::service_pending`] in task context.
 pub trait GpuIrqEndpoint: Send + Sync {
+    /// Acknowledge the interrupt source and report pending task-context work.
     fn handle_irq(&self) -> GpuIrqEvent;
 }
 
+/// Resource capabilities of the current VirtIO device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GpuCapabilities {
+    /// DMA domain of the resource backing.
     pub dma_domain: DmaDomainId,
+    /// Whether the device can create 2D images.
     pub supports_image_2d: bool,
+    /// Whether the device negotiated VirGL rendering.
     pub supports_3d: bool,
+    /// Whether the device negotiated blob resources.
     pub supports_blob: bool,
+    /// Whether context-init parameters were negotiated.
     pub supports_context_init: bool,
 }
 
 /// Bus data sufficient for an OS to construct its own device identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BusIdentity {
+    /// PCI transport.
     Pci(PciIdentity),
+    /// Platform transport.
     Platform {
+        /// Platform device name.
         name: String,
+        /// Optional firmware compatible string.
         compatible: Option<String>,
     },
+    /// Transport with no discoverable bus identity.
     Virtual,
 }
 
+/// PCI identification reported by the device binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PciIdentity {
+    /// PCI vendor ID.
     pub vendor: u16,
+    /// PCI device ID.
     pub device: u16,
+    /// Subsystem vendor ID.
     pub subsystem_vendor: u16,
+    /// Subsystem device ID.
     pub subsystem_device: u16,
+    /// PCI revision ID.
     pub revision: u8,
+    /// Combined class, subclass and programming interface.
     pub class: u32,
 }
 
+/// Device identity used by the OS adapter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GpuIdentity {
+    /// Driver name reported to the OS.
     pub driver_name: String,
     /// Stable instance name supplied by device registration, such as
     /// `virtio-gpu0`. The operating system chooses how to expose it.
     pub device_name: String,
+    /// Version reported by the driver.
     pub driver_version: DriverVersion,
+    /// Human-readable device description.
     pub description: String,
+    /// Bus-specific device identity.
     pub bus: BusIdentity,
+    /// Optional bus module alias.
     pub modalias: Option<String>,
 }
 
+/// Driver version reported to the OS adapter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DriverVersion {
+    /// Major version.
     pub major: u32,
+    /// Minor version.
     pub minor: u32,
+    /// Patch version.
     pub patch: u32,
 }
 
+/// Failure of a managed VirtIO GPU operation.
 #[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GpuError {
     #[error("operation not supported")]
+    /// The operation is not supported.
     Unsupported,
     #[error("device is not available")]
+    /// The device or requested facility is unavailable.
     NotAvailable,
     #[error("invalid argument")]
+    /// The arguments do not satisfy the operation contract.
     InvalidArgument,
     #[error("invalid or stale device handle")]
+    /// The handle does not name a live object of this device.
     InvalidHandle,
     #[error("device is busy")]
+    /// The resource is still in use or submission capacity is exhausted.
     Busy,
     #[error("device is not ready")]
+    /// The device is not ready for the requested operation.
     NotReady,
     #[error("out of memory")]
+    /// Storage or an allocation could not be reserved.
     OutOfMemory,
     /// Terminal failure: the driver has stopped all device access to caller
     /// backing, including work whose completion was still pending.
@@ -262,13 +336,16 @@ pub enum GpuError {
     #[error("the device did not complete the waited-for work in time")]
     TimedOut,
     #[error("device I/O failed")]
+    /// The device operation failed.
     Io,
 }
 
 /// GPU resource operations. Implementations validate every device-local
 /// handle, including handles originating from another device or generation.
-pub trait GpuDevice: DriverGeneric {
+pub trait RenderDevice: DriverGeneric {
+    /// Return the device and bus identity supplied at registration.
     fn identity(&self) -> GpuIdentity;
+    /// Report the negotiated resource capabilities and DMA domain.
     fn capabilities(&self) -> GpuCapabilities;
 
     /// On failure the device must not retain `backing` or publish a resource.
@@ -293,7 +370,7 @@ pub trait GpuDevice: DriverGeneric {
     fn release_buffer(&mut self, buffer: BufferHandle) -> Result<Completion, GpuError>;
 
     /// Reports whether a fenced submission is complete. Like
-    /// [`VirglOps::fence_completed`], implementations advance their
+    /// [`VirtGpuRender::fence_completed`], implementations advance their
     /// completion view first (deliver the accumulated batch and pump), so a
     /// caller with no other service path still observes its own fenced
     /// submissions complete.
@@ -313,64 +390,99 @@ pub trait GpuDevice: DriverGeneric {
 
     /// Protocol extension, present when 3D rendering or blob resources were
     /// negotiated. Individual methods may return `Unsupported`.
-    fn virgl(&mut self) -> Option<&mut dyn VirglOps> {
+    fn render(&mut self) -> Option<&mut dyn VirtGpuRender> {
         None
     }
 }
 
+/// Device-reported capability set descriptor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CapsetInfo {
+    /// Capability set identifier.
     pub id: u32,
+    /// Highest available version.
     pub max_version: u32,
+    /// Maximum capability data size in bytes.
     pub max_size: u32,
 }
 
+/// Parameters of the VirtIO `RESOURCE_CREATE_3D` command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Resource3d {
+    /// Protocol texture target.
     pub target: u32,
+    /// Protocol image format.
     pub format: u32,
+    /// Renderer binding flags.
     pub bind: u32,
+    /// Base image width.
     pub width: u32,
+    /// Base image height.
     pub height: u32,
+    /// Base image depth.
     pub depth: u32,
+    /// Number of array layers.
     pub array_size: u32,
+    /// Last mipmap level.
     pub last_level: u32,
+    /// Sample count.
     pub samples: u32,
+    /// Resource flags.
     pub flags: u32,
 }
 
+/// Parameters of a VirtIO blob allocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlobDescriptor {
+    /// VirtIO blob memory class.
     pub memory: u32,
+    /// VirtIO blob usage flags.
     pub flags: u32,
+    /// Blob size in bytes.
     pub size: u64,
+    /// Protocol blob ID.
     pub id: u64,
 }
 
+/// Region of a 3D resource to transfer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TransferBox {
+    /// X origin.
     pub x: u32,
+    /// Y origin.
     pub y: u32,
+    /// Z origin.
     pub z: u32,
+    /// Width of the region.
     pub width: u32,
+    /// Height of the region.
     pub height: u32,
+    /// Depth of the region.
     pub depth: u32,
 }
 
+/// Managed resource transfer between the guest and host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Transfer3d {
+    /// Resource being transferred.
     pub resource: BufferHandle,
+    /// Context owning the transfer.
     pub context: ContextHandle,
+    /// Region to transfer.
     pub box_: TransferBox,
+    /// Byte offset in the backing.
     pub offset: u64,
+    /// Resource mipmap level.
     pub level: u32,
+    /// Row stride in bytes.
     pub stride: u32,
+    /// Layer stride in bytes.
     pub layer_stride: u32,
 }
 
 /// Optional 3D rendering operations. The GPU still owns every returned
 /// resource; the OS adapter translates Linux driver UAPI outside this trait.
-pub trait VirglOps {
+pub trait VirtGpuRender {
     /// Translate an owned resource into the ID embedded in this device's
     /// guest command stream. Reject a handle from another device or one that
     /// has already been released. This ID is not a generic GPU handle.
@@ -379,15 +491,18 @@ pub trait VirglOps {
     /// Translate a context into the ID expected by the guest command stream.
     fn command_context_id(&self, context: ContextHandle) -> Result<u32, GpuError>;
 
+    /// Create a named context with the requested VirtIO context-init value.
     fn create_context(&mut self, name: &str, context_init: u32) -> Result<ContextHandle, GpuError>;
     /// Destroy the context and release its resource attachments. On an
     /// ambiguous failure, retain backing until the device can no longer DMA.
     fn destroy_context(&mut self, context: ContextHandle) -> Result<(), GpuError>;
+    /// Create a VirtIO 3D resource, optionally with guest backing.
     fn create_resource_3d(
         &mut self,
         desc: Resource3d,
         backing: Option<Arc<dyn Backing>>,
     ) -> Result<BufferHandle, GpuError>;
+    /// Create a blob in the requested memory class, optionally in a context.
     fn create_blob(
         &mut self,
         context: Option<ContextHandle>,
@@ -395,17 +510,21 @@ pub trait VirglOps {
         backing: Option<Arc<dyn Backing>>,
         initial_commands: &[u8],
     ) -> Result<BufferHandle, GpuError>;
+    /// Make a resource available to a context.
     fn attach_resource(
         &mut self,
         context: ContextHandle,
         resource: BufferHandle,
     ) -> Result<(), GpuError>;
+    /// Remove a resource from a context.
     fn detach_resource(
         &mut self,
         context: ContextHandle,
         resource: BufferHandle,
     ) -> Result<(), GpuError>;
+    /// Queue a guest-to-host transfer for the given resource region.
     fn transfer_to_host(&mut self, transfer: Transfer3d) -> Result<Completion, GpuError>;
+    /// Queue a host-to-guest transfer for the given resource region.
     fn transfer_from_host(&mut self, transfer: Transfer3d) -> Result<Completion, GpuError>;
     /// Submits a command stream and returns its fence token without waiting
     /// for the device (Linux `virtio_gpu_cmd_submit`). The submit is ordered
@@ -424,12 +543,14 @@ pub trait VirglOps {
     /// ioctl. Every transaction that enqueued commands must end with this;
     /// a wait (`wait_fence`) delivers the batch itself when it must.
     fn ctrl_notify(&mut self);
+    /// Query the device capability set at this index.
     fn capset_info(&mut self, index: u32) -> Result<CapsetInfo, GpuError>;
+    /// Read a capability set with the requested ID, version, and size.
     fn capset(&mut self, id: u32, version: u32, size: u32) -> Result<Vec<u8>, GpuError>;
     /// Submits a command stream on a named command ring (venus-style
-    /// ring-based contexts). Semantics match [`VirglOps::submit`]; the fence
+    /// ring-based contexts). Semantics match [`VirtGpuRender::submit`]; the fence
     /// retires on the named ring's timeline. The default ignores the ring
-    /// index and delegates to [`VirglOps::submit`], which fits devices whose
+    /// index and delegates to [`VirtGpuRender::submit`], which fits devices whose
     /// host retires every fence in submission order.
     fn submit_ring(
         &mut self,
@@ -449,7 +570,7 @@ pub trait VirglOps {
         let _ = (resource, offset);
         Err(GpuError::Unsupported)
     }
-    /// Unmaps a blob resource previously mapped by [`VirglOps::map_blob`].
+    /// Unmaps a blob resource previously mapped by [`VirtGpuRender::map_blob`].
     fn unmap_blob(&mut self, resource: BufferHandle) -> Result<(), GpuError> {
         let _ = resource;
         Err(GpuError::Unsupported)

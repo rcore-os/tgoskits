@@ -7,7 +7,7 @@ use core::{ffi::c_void, mem::size_of, num::NonZeroUsize, ptr};
 
 use ax_gpu::{
     MappableBacking,
-    rdif_gpu::{
+    render::{
         Backing, BufferDescriptor, BufferHandle, Completion, DmaAddr, DmaDomainId, DmaSegment,
         GpuError, PixelFormat, Resource3d,
     },
@@ -114,7 +114,7 @@ struct ObjectState {
     backing: Option<Arc<dyn Backing>>,
     resource: Option<BufferHandle>,
     resource_3d: Option<Resource3d>,
-    context: Option<ax_gpu::rdif_gpu::ContextHandle>,
+    context: Option<ax_gpu::render::ContextHandle>,
     last_completion: Option<Completion>,
     resource_id: u32,
     blob_mem: u32,
@@ -684,7 +684,7 @@ pub(crate) struct VirglObjectInfo {
     pub(crate) backing: Option<Arc<dyn Backing>>,
     pub(crate) resource: BufferHandle,
     pub(crate) resource_3d: Option<Resource3d>,
-    pub(crate) context: Option<ax_gpu::rdif_gpu::ContextHandle>,
+    pub(crate) context: Option<ax_gpu::render::ContextHandle>,
     pub(crate) resource_id: u32,
     pub(crate) blob_mem: u32,
     pub(crate) blob_flags: u32,
@@ -719,7 +719,7 @@ pub(crate) fn virgl_resource_info(
     obj: *mut DrmGemObject,
 ) -> Option<(
     BufferHandle,
-    Option<ax_gpu::rdif_gpu::ContextHandle>,
+    Option<ax_gpu::render::ContextHandle>,
     u32,
     usize,
     u32,
@@ -1318,17 +1318,17 @@ fn framebuffer_storage_valid_for(
 
 pub(crate) fn scanout_buffer(
     obj: *mut DrmGemObject,
-) -> Option<ax_gpu::rdif_display::ScanoutBuffer> {
+) -> Option<ax_gpu::legacy_display::ScanoutBuffer> {
     // SAFETY: Caller holds a live GEM reference through the framebuffer.
     let private = unsafe { private_from_object(obj) }?;
     let state = private.state.lock();
     if let Some(resource) = state.resource {
-        Some(ax_gpu::rdif_display::ScanoutBuffer::Gpu(resource))
+        Some(ax_gpu::legacy_display::ScanoutBuffer::Gpu(resource))
     } else {
         state
             .backing
             .as_ref()
-            .map(|backing| ax_gpu::rdif_display::ScanoutBuffer::Backing(backing.clone()))
+            .map(|backing| ax_gpu::legacy_display::ScanoutBuffer::Backing(backing.clone()))
     }
 }
 
