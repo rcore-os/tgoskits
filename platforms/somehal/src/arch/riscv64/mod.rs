@@ -6,8 +6,8 @@ use crate::{
 mod plic;
 
 use crate::irq_routing::{
-    RISCV_INTERRUPT_BIT, RISCV_S_SOFT_CAUSE, riscv_cpu_local_hwirq_is_runtime_irq,
-    riscv_cpu_local_irq_from_raw, riscv_local_irq_raw, riscv_resolve_controller_line,
+    RISCV_S_SOFT_CAUSE, riscv_cpu_local_hwirq_is_runtime_irq, riscv_cpu_local_irq_from_raw,
+    riscv_local_irq_raw, riscv_resolve_controller_line,
 };
 
 pub struct Plat;
@@ -20,16 +20,6 @@ pub(crate) fn take_plic_claim(
 
 pub(crate) fn complete_deferred_plic_claim(context: usize, source: core::num::NonZeroU32) -> bool {
     plic::complete_deferred_claim(context, source)
-}
-
-fn plic_irq_id_from_claimed_source(source: usize) -> Result<IrqId, IrqError> {
-    let domain = crate::irq::domain_by_kind_fast(crate::irq::IrqDomainKind::RiscvPlic)
-        .ok_or(IrqError::Unsupported)?;
-    let source = u32::try_from(source).map_err(|_| IrqError::InvalidIrq)?;
-    if source == 0 {
-        return Err(IrqError::InvalidIrq);
-    }
-    Ok(IrqId::new(domain, HwIrq(source)))
 }
 
 fn checked_cpu_local_irq(hwirq: HwIrq) -> Result<IrqId, IrqError> {
@@ -58,7 +48,7 @@ impl PlatOp for Plat {
             return Err(IrqError::Unsupported);
         }
         if crate::irq::domain_is_kind(irq.domain, crate::irq::IrqDomainKind::RiscvPlic) {
-            return plic::irq_set_affinity(irq.hwirq, affinity);
+            return plic::irq_set_affinity(irq, affinity);
         }
         Err(IrqError::InvalidIrq)
     }
@@ -68,13 +58,7 @@ impl PlatOp for Plat {
     }
 
     fn active_irq_id(active: &Self::ActiveIrq) -> IrqId {
-        let raw: usize = active.id().into();
-        if raw & RISCV_INTERRUPT_BIT != 0 {
-            riscv_cpu_local_irq_from_raw(raw).expect("active RISC-V local IRQ must be validated")
-        } else {
-            plic_irq_id_from_claimed_source(raw)
-                .expect("active RISC-V PLIC source must come from a validated claim")
-        }
+        active.id()
     }
 
     fn acknowledge_ipi(_active: &mut Self::ActiveIrq) {
@@ -99,7 +83,7 @@ impl PlatOp for Plat {
                 checked_cpu_local_irq(hwirq)
             }
             IrqSource::ControllerLine { domain, hwirq } => {
-                plic::source_from_hwirq(hwirq)?;
+                plic::source_from_hwirq(domain, hwirq)?;
                 Ok(IrqId::new(domain, hwirq))
             }
             IrqSource::AcpiGsi(_) | IrqSource::AcpiGsiRoute(_) => unreachable!(),
@@ -107,6 +91,10 @@ impl PlatOp for Plat {
     }
 
     fn secondary_init() {}
+
+    fn finish_boot_irq_probe(cpu_idx: usize) -> Result<(), IrqError> {
+        plic::finish_boot_irq_probe(cpu_idx)
+    }
 
     fn init_boot_irq_cpu(cpu_idx: usize, role: crate::irq::CpuBootRole) {
         match role {

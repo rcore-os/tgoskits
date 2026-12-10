@@ -55,6 +55,17 @@ virtio-block-lifecycle = [
     "dep:virtio-drivers",
     "dep:zerocopy",
 ]
+virtio-plic-routing = [
+    "dep:ax-runtime",
+    "ax-std",
+    "ax-driver/virtio-blk",
+    "ax-std/alloc",
+    "dep:axklib",
+    "dep:dma-api",
+    "dep:rdif-block",
+    "dep:rdrive",
+    "dep:someboot",
+]
 fs-basic = ["ax-std", "ax-driver/nvme", "ax-std/alloc", "ax-std/fatfs", "dep:libc"]
 intel-itco-qemu = ["ax-std", "dep:intel-itco-watchdog"]
 nvme-qemu = [
@@ -97,6 +108,7 @@ axklib = { workspace = true, optional = true }
 dma-api = { workspace = true, optional = true }
 rdif-block = { workspace = true, optional = true }
 rdrive = { workspace = true, optional = true }
+someboot = { workspace = true, optional = true }
 virtio-drivers = { workspace = true, optional = true }
 zerocopy = { workspace = true, optional = true }
 ax-mm = { workspace = true, optional = true }

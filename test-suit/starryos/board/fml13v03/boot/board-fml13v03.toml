@@ -1,0 +1,35 @@
+# Boot StarryOS on DeepComputing FML13V03 (EIC7702) from an initramfs memory root.
+#
+# The board's NVMe (`eswin,win2030-pcie`) and eMMC (`eswin,emmc-sdhci-5.1`)
+# controllers have no StarryOS driver yet, so this test does not use a disk
+# root. Generate the initramfs first:
+#
+#   test-suit/starryos/board/fml13v03/boot/make-boot-assets.sh
+#
+# The init script prints STARRY_FML13V03_BOOT_OK and then starts an interactive
+# shell, so later board cases can reuse the same verified boot.
+board_type = "FML13V03"
+dtb_file = "target/axbuild/fml13v03-starry/fml13v03.dtb"
+initramfs = "target/axbuild/fml13v03-starry/initramfs.cpio.gz"
+kernel_load_addr = "0x84000000"
+cmdline = "console=ttyS0,115200 earlycon=sbi rdinit=/init"
+fail_regex = [
+  "(?i)\\bpanic(?:ked)?\\b",
+  "(?i)segmentation fault",
+  "(?i)SIGSEGV",
+  "exit with code: 139",
+  # The EIC770x firmware prints this when the kernel closes the machine, for
+  # example after the early PerCpu page-table conflict. The boot marker must
+  # arrive before it; afterwards this test never powers the board off.
+  "eic770x_core_shutdown",
+  "failed to setup riscv64 page table",
+]
+timeout = 600
+
+[[shell_check_steps]]
+success_regex = ["(?m)^STARRY_FML13V03_BOOT_OK\\s*$"]
+
+[[shell_check_steps]]
+shell_prefix = "root@starry:"
+shell_cmd = "echo STARRY_FML13V03_SHELL_OK"
+success_regex = ["(?m)^STARRY_FML13V03_SHELL_OK\\s*$"]

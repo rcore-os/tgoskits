@@ -47,7 +47,7 @@ impl ArchTrait for Arch {
     }
 
     fn cpu_area_phys_to_virt(paddr: usize) -> *mut u8 {
-        (paddr + addrspace::PERCPU_BASE) as *mut u8
+        (paddr + addrspace::percpu_base()) as *mut u8
     }
 
     fn cpu_current_hartid() -> usize {
@@ -73,7 +73,7 @@ impl ArchTrait for Arch {
         {
             if mmu::is_kernel_relocated() {
                 if cpu_area_virtual_region().contains(&vaddr) {
-                    return vaddr - addrspace::PERCPU_BASE;
+                    return vaddr - addrspace::percpu_base();
                 }
                 if vaddr >= crate::consts::VM_LOAD_ADDRESS {
                     return __kimage_va_to_pa(vaddr as *const u8);

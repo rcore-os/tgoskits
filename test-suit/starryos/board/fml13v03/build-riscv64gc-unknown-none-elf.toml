@@ -1,0 +1,9 @@
+# Build-time config template for StarryOS on DeepComputing FML13V03 (EIC7702).
+# The boot test uses an initramfs memory root, so only the console serial driver
+# and the RISC-V platform layer are required.
+target = "riscv64gc-unknown-none-elf"
+features = [
+  "ax-driver/serial",
+]
+log = "Info"
+max_cpu_num = 1

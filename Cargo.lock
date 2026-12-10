@@ -499,6 +499,7 @@ dependencies = [
  "rdif-block",
  "rdif-iommu",
  "rdrive",
+ "someboot",
  "toml 1.1.8+spec-1.1.0",
  "virtio-drivers",
  "zerocopy",

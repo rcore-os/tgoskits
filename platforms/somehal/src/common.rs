@@ -36,6 +36,10 @@ pub trait PlatOp {
 
     fn secondary_init();
 
+    fn finish_boot_irq_probe(_cpu_idx: usize) -> Result<(), IrqError> {
+        Ok(())
+    }
+
     fn init_boot_irq_cpu(cpu_idx: usize, role: crate::irq::CpuBootRole);
 
     fn init_secondary_boot_irqs(cpu_idx: usize) {

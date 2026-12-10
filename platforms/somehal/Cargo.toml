@@ -18,6 +18,15 @@ target = "aarch64-unknown-none-softfloat"
 features = ["uspace"]
 
 [[package.metadata.clippy.configurations]]
+name = "riscv64-runtime"
+target = "riscv64gc-unknown-none-elf"
+
+[[package.metadata.clippy.configurations]]
+name = "riscv64-hv"
+target = "riscv64gc-unknown-none-elf"
+features = ["hv"]
+
+[[package.metadata.clippy.configurations]]
 name = "loongarch64-runtime"
 target = "loongarch64-unknown-none-softfloat"
 
