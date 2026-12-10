@@ -53,8 +53,8 @@ cargo xtask starry qemu
 | AKA-00 SG2002 | RISC-V 64 / SG2002 | 启动、USB、无线网络与 TPU 等 | 已登记 |
 | VisionFive 2 | RISC-V 64 / JH7110 | 现有根文件系统的交互 Shell 启动用例 | 已登记 |
 | JL-LSGD2K10 | LoongArch64 / LS2K1000 | 启动用例，另有 U-Boot 快速上手 | 已登记 |
-| LicheeRV Nano SG2002 | RISC-V 64 / SG2002 | 启动与 PWM 用例 | 按需执行 |
-| ROCK 4D | AArch64 / RK3576 | 启动用例 | 按需执行 |
-| K230 CanMV | RISC-V 64 / K230 | `k230-canmv` 构建预设 | 按需构建 |
+| LicheeRV Nano SG2002 | RISC-V 64 / SG2002 | 可手动运行的启动与 PWM 用例 | 未登记 |
+| ROCK 4D | AArch64 / RK3576 | 可手动运行的启动用例 | 未登记 |
+| K230 CanMV | RISC-V 64 / K230 | `k230-canmv` 构建预设 | 未登记 |
 
 常规 CI 板测清单位于 `.github/ci/checks/starry.toml`，OrangePi 5 Plus 的 StarryOS 检查登记在 `.github/ci/checks/axvisor.toml`。

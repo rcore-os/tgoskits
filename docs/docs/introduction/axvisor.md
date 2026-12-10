@@ -54,7 +54,7 @@ LoongArch64 可使用 `container/Dockerfile.axvisor-lvz` 构建的专用镜像�
 | ROC-RK3568-PC | AArch64 / RK3568 | Linux 客户机启动 | 已登记 |
 | ASUS NUC15 CRH | x86_64 / VMX | Linux 客户机启动 | 已登记 |
 | 龙芯 3A6000 LL | LoongArch64 | Linux 客户机启动 | 已登记 |
-| RDK-S100、ROCK 4D | AArch64 | Linux 客户机启动 | 按需执行 |
-| TAC E400 | AArch64 | `tac-e400` 构建预设 | 按需构建 |
+| RDK-S100、ROCK 4D | AArch64 | 可手动运行的 Linux 客户机启动用例 | 未登记 |
+| TAC E400 | AArch64 | `tac-e400` 构建预设 | 未登记 |
 
-功能检查和性能基准由不同清单调度。板卡资产准备、U-Boot 路径与完整选择方式见 [Axvisor 测试与应用](../build/axvisor/test.md)和[性能基准验证](../ci/testing/benchmarks.md)。
+自托管 CI 的功能检查和性能基准分别由 `.github/ci/checks/axvisor.toml`、`.github/ci/checks/axvisor-nightly.toml` 和 `.github/ci/checks/benchmarks.toml` 登记。板卡资产准备、U-Boot 路径与完整选择方式见 [Axvisor 测试与应用](../build/axvisor/test.md)和[性能基准验证](../ci/testing/benchmarks.md)。
