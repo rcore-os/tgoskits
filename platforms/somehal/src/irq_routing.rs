@@ -172,7 +172,9 @@ pub(crate) fn classify_riscv_trap(raw: usize) -> RiscvTrapIrq {
         return RiscvTrapIrq::BareSource(raw);
     }
 
-    match raw & !RISCV_INTERRUPT_BIT {
+    // CLIC mode keeps the interrupt level in bits 23:16 and the input id in the
+    // low 12 bits; direct mode leaves the cause in those same low bits.
+    match raw & 0x0fff {
         RISCV_S_TIMER_CAUSE => RiscvTrapIrq::Timer,
         RISCV_S_SOFT_CAUSE => RiscvTrapIrq::Ipi,
         RISCV_S_EXT_CAUSE => RiscvTrapIrq::External,
@@ -380,6 +382,14 @@ mod tests {
         assert_eq!(
             classify_riscv_trap(RISCV_INTERRUPT_BIT | 3),
             RiscvTrapIrq::UnknownInterrupt { cause: 3 }
+        );
+        assert_eq!(
+            classify_riscv_trap(RISCV_INTERRUPT_BIT | (7 << 16) | 5),
+            RiscvTrapIrq::Timer
+        );
+        assert_eq!(
+            classify_riscv_trap(RISCV_INTERRUPT_BIT | (1 << 16) | 32),
+            RiscvTrapIrq::UnknownInterrupt { cause: 32 }
         );
         assert_eq!(classify_riscv_trap(10), RiscvTrapIrq::BareSource(10));
     }

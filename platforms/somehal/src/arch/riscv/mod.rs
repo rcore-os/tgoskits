@@ -10,6 +10,8 @@ mod aia;
 mod irq;
 mod plic;
 
+#[cfg(target_arch = "riscv32")]
+mod clic;
 #[cfg(target_arch = "riscv64")]
 pub(crate) use irq::ExternalIrqClaim;
 
@@ -173,6 +175,18 @@ impl PlatOp for Plat {
     }
 
     fn begin_irq(raw: usize) -> Option<Self::ActiveIrq> {
+        #[cfg(target_arch = "riscv32")]
+        if clic::is_active() {
+            let input = raw & 0x0fff;
+            match input {
+                crate::irq_routing::RISCV_S_TIMER_CAUSE | RISCV_S_SOFT_CAUSE => clic::ack(input),
+                other => {
+                    clic::ack(other);
+                    warn!("CLIC input {other} is not routed");
+                    return None;
+                }
+            }
+        }
         irq::begin_irq(raw)
     }
 
@@ -218,7 +232,13 @@ impl PlatOp for Plat {
 
     fn secondary_init() {}
 
-    fn init_boot_irq_cpu(cpu_idx: usize, _role: crate::irq::CpuBootRole) {
+    fn init_boot_irq_cpu(cpu_idx: usize, role: crate::irq::CpuBootRole) {
+        #[cfg(target_arch = "riscv32")]
+        if matches!(role, crate::irq::CpuBootRole::Primary) {
+            clic::init();
+        }
+        #[cfg(not(target_arch = "riscv32"))]
+        let _ = role;
         irq::init_cpu(cpu_idx);
     }
 
