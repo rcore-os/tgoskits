@@ -353,20 +353,18 @@ export default function BenchmarkPage() {
     };
   }, [mode, state.cases, sourceId, entries]);
 
-  const visibleItems = useMemo(
-    () =>
-      entries
-        .flatMap((entry) => entry.groups.flatMap((group) => group.items))
-        .filter((item) => !hidden.has(item.seriesId)),
-    [entries, hidden],
+  // The legend changes presentation, not the results of the current filters.
+  const filteredItems = useMemo(
+    () => entries.flatMap((entry) => entry.groups.flatMap((group) => group.items)),
+    [entries],
   );
-  const summary = useMemo(() => summarizeComparisons(visibleItems), [visibleItems]);
+  const summary = useMemo(() => summarizeComparisons(filteredItems), [filteredItems]);
   const regressions = useMemo(
     () =>
-      visibleItems
+      filteredItems
         .filter((item) => item.status === 'regressed')
         .sort((left, right) => severity(right) - severity(left)),
-    [visibleItems],
+    [filteredItems],
   );
 
   const toggleSeries = useCallback((seriesId) => {
@@ -396,7 +394,7 @@ export default function BenchmarkPage() {
 
   const exportCsv = useCallback(() => {
     if (!view) return;
-    const rows = visibleItems.map((item) => ({
+    const rows = filteredItems.map((item) => ({
       source: view.source.title,
       case: item.series.caseId,
       group: groupsById.get(item.series.groupId)?.title ?? item.series.groupId,
@@ -418,7 +416,7 @@ export default function BenchmarkPage() {
     link.remove();
     // Revoke after the click has been handled, so the download is not cancelled.
     setTimeout(() => URL.revokeObjectURL(href), 0);
-  }, [view, visibleItems, groupsById]);
+  }, [view, filteredItems, groupsById]);
 
   const canReset =
     state.cases !== '' ||
@@ -521,7 +519,7 @@ export default function BenchmarkPage() {
                     onReset={reset}
                     canReset={canReset}
                     onExport={exportCsv}
-                    exportCount={visibleItems.length}
+                    exportCount={filteredItems.length}
                   />
                   <div className={styles.container}>
               {entries.length === 0 ? (

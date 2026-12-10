@@ -36,7 +36,7 @@ export default function ChartCard({
 
   const windowLength = windowBuilds.length;
   const slice = (values) => values.slice(windowStart, windowStart + windowLength);
-  const summary = summarizeComparisons(visible);
+  const summary = summarizeComparisons(items);
   const tooMany = visible.length > MAX_CHART_LINES;
   // A group whose series are repeated samples of one load is always drawn as
   // the mean with its band, however few series it holds.
