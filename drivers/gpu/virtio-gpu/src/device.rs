@@ -346,6 +346,20 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
     /// is unconfirmed. Pending cursor commands are not reported consumed.
     /// This owner cannot restart, including after a successful reset.
     pub fn try_stop(&mut self) -> Result<(), ResetUnconfirmed> {
+        self.stop_with(read_reset)
+    }
+
+    /// Like `try_stop`, but reads status at most once so a task can retry
+    /// without waiting under the owner lock.
+    #[cfg(feature = "rdif")]
+    pub(crate) fn poll_stop(&mut self) -> Result<(), ResetUnconfirmed> {
+        self.stop_with(Transport::get_status)
+    }
+
+    fn stop_with(
+        &mut self,
+        read_status: impl FnOnce(&T) -> DeviceStatus,
+    ) -> Result<(), ResetUnconfirmed> {
         if self.reset_done {
             return Ok(());
         }
@@ -354,7 +368,7 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
             self.ctrl.block();
             self.transport.set_status(DeviceStatus::empty());
         }
-        let status = read_reset(&self.transport);
+        let status = read_status(&self.transport);
         if !status.is_empty() {
             return Err(ResetUnconfirmed { status });
         }

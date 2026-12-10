@@ -287,10 +287,27 @@ impl<H: Hal, T: Transport> VirtIoGpuDevice<H, T> {
         Ok(())
     }
 
+    /// Stops admission and makes one bounded whole-device reset attempt.
+    /// A failed readback leaves backing and queues owned by this device.
+    /// The caller must keep the owner and external mappings alive and retry.
+    /// Transactional display users must also service their completion sink.
+    pub fn try_stop_dma(&mut self) -> Result<(), crate::ResetUnconfirmed> {
+        self.lost = true;
+        self.raw.poll_stop()?;
+        if self.transactions.is_none() {
+            self.clear_legacy_resources();
+        }
+        Ok(())
+    }
+
     fn mark_lost(&mut self) {
         // Reset stops all DMA before any backing or scanout reference drops.
         self.raw.reset();
         self.lost = true;
+        self.clear_legacy_resources();
+    }
+
+    fn clear_legacy_resources(&mut self) {
         self.states.fill(None);
         self.display_change_pending = false;
         self.attachments.clear();

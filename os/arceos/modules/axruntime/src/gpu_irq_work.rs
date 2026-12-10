@@ -12,14 +12,23 @@ static GPU_IRQ_HANDLES: OnceLock<Vec<ax_hal::irq::IrqHandle>> = OnceLock::new();
 
 pub(crate) fn start() {
     let sources = ax_gpu::irq_sources();
-    if sources.is_empty() {
+    if !ax_gpu::has_gpu() {
         return;
     }
     if let Err(error) = crate::thread::builder(String::from("gpu-irq-work")).spawn(|| {
+        let mut boot_stop_pending = true;
         loop {
-            GPU_IRQ_WORK
-                .wait()
-                .unwrap_or_else(|error| panic!("GPU IRQ worker could not wait: {error}"));
+            // Reset readback need not generate an interrupt. Wait on a timer
+            // only while a backing is retained and never under a device lock.
+            boot_stop_pending = boot_stop_pending && ax_gpu::retry_boot_scanout_stop();
+            let wait = if boot_stop_pending {
+                GPU_IRQ_WORK
+                    .wait_timeout(Duration::from_millis(10))
+                    .map(|_| ())
+            } else {
+                GPU_IRQ_WORK.wait()
+            };
+            wait.unwrap_or_else(|error| panic!("GPU IRQ worker could not wait: {error}"));
             for attempt in 0..3 {
                 match ax_gpu::service_irq_work() {
                     Ok(()) => break,

@@ -20,6 +20,12 @@ pub trait GraphicsOwner: DriverGeneric {
     /// Arm the endpoint only after its platform interrupt action is enabled.
     /// Devices whose transport has no separate mask need no transition here.
     fn enable_irq_source(&mut self) {}
+
+    /// Closes admission and makes a bounded, task-context stop attempt.
+    /// Returns true only when the device can no longer access its DMA
+    /// mappings. On false, keep the owner and backing alive and retry.
+    /// A stopped owner cannot be restarted through this interface.
+    fn try_stop_dma(&mut self) -> bool;
 }
 
 pub struct PlatformGpuDevice {

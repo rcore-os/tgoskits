@@ -59,6 +59,13 @@ impl<H: virtio_drivers::Hal + 'static, T: Transport + Send + 'static> GraphicsOw
             intx.enable();
         }
     }
+
+    fn try_stop_dma(&mut self) -> bool {
+        // Disabling this source does not disable another PCI device's action
+        // on the shared line. MMIO IRQ handlers can still ack during reset.
+        drop(self.intx.take());
+        self.device.try_stop_dma().is_ok()
+    }
 }
 
 struct TransportOptions {
