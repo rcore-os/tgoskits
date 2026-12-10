@@ -1,7 +1,7 @@
 //! StarryOS VFS adapter for the shared LinuxKPI DRM core.
 //!
 //! The DRM minor, per-open `drm_file`, ioctl dispatch, event queue and driver
-//! callbacks are owned by `kdrm-core`/`ax-drm`. This module only binds that
+//! callbacks are owned by `kdrm-core` and Starry's DRM compatibility layer. This module only binds that
 //! lifecycle to Starry's device nodes, file descriptions, waiters and VMAs.
 
 use alloc::{borrow::Cow, sync::Arc};
@@ -55,11 +55,11 @@ const DRM_EPOLLWRNORM: u32 = 0x0100;
 
 /// The devfs node marker shared by the primary and render-node VFS entries.
 pub struct Card0 {
-    device: Arc<ax_drm::DeviceOwner>,
+    device: Arc<drm::DeviceOwner>,
 }
 
 impl Card0 {
-    pub(crate) fn new(device: Arc<ax_drm::DeviceOwner>) -> Self {
+    pub(crate) fn new(device: Arc<drm::DeviceOwner>) -> Self {
         Self { device }
     }
 }
@@ -160,7 +160,7 @@ impl DeviceDriver for Card0 {
 
 struct Card0File {
     base: KernelFile,
-    device: Arc<ax_drm::DeviceOwner>,
+    device: Arc<drm::DeviceOwner>,
     raw: UnsafeCell<LinuxFile>,
     wait_entry: UnsafeCell<WaitQueueEntry>,
     poll: PollSet,
@@ -179,7 +179,7 @@ unsafe impl Send for Card0File {}
 unsafe impl Sync for Card0File {}
 
 impl Card0File {
-    fn new(base: KernelFile, device: Arc<ax_drm::DeviceOwner>, flags: u32) -> Self {
+    fn new(base: KernelFile, device: Arc<drm::DeviceOwner>, flags: u32) -> Self {
         // SAFETY: The Linux file prefix is zero-initialized before DRM open,
         // matching the kernel's initial `struct file` state used by this
         // adapter. The raw LinuxKPI side is kept nonblocking permanently;
@@ -369,13 +369,13 @@ pub(super) unsafe extern "C" fn wake_poll_waiters(
     // `private`; the entry is removed from DRM's queue before the PollSet drops.
     let poll = unsafe { (*entry).private.cast::<PollSet>() };
     if !poll.is_null() {
-        // ax-drm sends RDIF completion and synthetic-vblank notifications
+        // the DRM compatibility layer sends RDIF completion and synthetic-vblank notifications
         // from task/deferred context. A future hardware IRQ path must defer
         // before entering the common DRM event-send path.
         // Unkeyed queue notifications are read readiness; keyed wakes also
         // carry terminal ERR/HUP when the shared device is unplugged.
         // SAFETY: The embedded PollSet is pinned until this wait entry is
-        // removed, and ax-drm invokes DRM event wakeups from task/deferred
+        // removed, and the DRM compatibility layer invokes DRM event wakeups from task/deferred
         // context.
         let events = if key.is_null() {
             IoEvents::IN | IoEvents::RDNORM
@@ -502,7 +502,7 @@ impl FileLike for Card0File {
         // SAFETY: `private` is the live per-open drm_file for this borrowed
         // Card0File. The adapter retains its raw Linux file until Drop, and
         // this method keeps the FileLike borrow alive for the whole call.
-        let lease = unsafe { ax_drm::mmap(private, offset, length) }.map_err(errno_from_linux)?;
+        let lease = unsafe { drm::mmap(private, offset, length) }.map_err(errno_from_linux)?;
         let range = lease.physical();
         let cached = lease.cached();
         let retainer = Some(Arc::new(lease) as Arc<dyn core::any::Any + Send + Sync>);

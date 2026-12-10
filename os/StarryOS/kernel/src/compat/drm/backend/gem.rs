@@ -61,8 +61,8 @@ unsafe impl Sync for SyncGemFuncs {}
 
 static GEM_FUNCS: SyncGemFuncs = SyncGemFuncs(DrmGemObjectFuncs {
     free: Some(gem_free),
-    open: Some(crate::backend::virtgpu::gem_open),
-    close: Some(crate::backend::virtgpu::gem_close),
+    open: Some(crate::compat::drm::backend::virtgpu::gem_open),
+    close: Some(crate::compat::drm::backend::virtgpu::gem_close),
     print_info: None,
     export: Some(gem_export),
     pin: None,
@@ -1375,7 +1375,7 @@ pub(crate) fn cpu_mapping(obj: *mut DrmGemObject) -> Option<CpuMapping> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(axtest)))]
 mod tests {
     use super::*;
 

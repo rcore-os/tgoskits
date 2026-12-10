@@ -38,7 +38,7 @@ pub(super) unsafe fn send_event(crtc: *mut DrmCrtc, event: *mut DrmPendingVblank
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(axtest)))]
 pub(crate) mod tests {
     use core::{
         mem::size_of,

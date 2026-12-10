@@ -198,7 +198,8 @@ impl Scene {
                 0
             );
             *scene._crtc_helpers = ptr::read((*pipe).crtc.helper_private.cast());
-            scene._crtc_helpers.atomic_check = Some(crate::backend::kms::crtc_atomic_check);
+            scene._crtc_helpers.atomic_check =
+                Some(crate::compat::drm::backend::kms::crtc_atomic_check);
             (*pipe).crtc.helper_private = ptr::addr_of_mut!(*scene._crtc_helpers).cast();
             scene._overlay_funcs.reset = Some(drm_atomic_helper_plane_reset);
             scene._overlay_funcs.atomic_duplicate_state =
@@ -359,7 +360,7 @@ unsafe extern "C" fn no_perfmon() -> bool {
 }
 
 fn install_runtime() {
-    crate::backend::presentation::tests::init_host_services();
+    crate::compat::drm::backend::presentation::tests::init_host_services();
     static TASKS: drm_kapi::task_runtime::TaskRuntimeOps = drm_kapi::task_runtime::TaskRuntimeOps {
         current_task_id: || Some(1),
         current_need_resched: || false,

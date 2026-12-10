@@ -1,9 +1,15 @@
 //! Linux DRM compatibility for Starry file sessions.
 
+mod backend;
+mod device;
+mod mapping;
+pub(crate) mod runtime;
 pub(crate) mod user_memory;
 
+pub(crate) use device::{DeviceOwner, device};
 use drm_kapi::config::ERESTARTSYS;
 use kdrm_core::{drm_file_types::DrmFile, drm_ioctl_upstream::dispatch_ioctl};
+pub(crate) use mapping::{mmap, mmap_gem_object};
 
 use crate::{Errno, StarryError, StarryResult, task::UserTaskRef};
 
@@ -55,4 +61,22 @@ pub(crate) fn errno_from_linux(result: i32) -> StarryError {
     } else {
         StarryError::from(Errno::new(errno))
     }
+}
+
+/// Initialize the shared DRM services and register the RDIF-backed device.
+///
+/// Call this after `ax_gpu::init_gpu()` and before publishing the Starry DRM
+/// nodes. A machine without a registered VirtIO GPU remains usable and does
+/// not publish a DRM device.
+pub(crate) fn init_device() -> Result<(), i32> {
+    // Do not initialize the DRM runtime service layer when no RDIF device can
+    // publish a DRM node. ArceOS GPU discovery precedes Starry startup.
+    if !ax_gpu::has_gpu()
+        || !ax_gpu::has_display_controller()
+        || ax_gpu::identity().is_none_or(|identity| identity.driver_name != "virtio_gpu")
+    {
+        return Ok(());
+    }
+    runtime::init()?;
+    device::init()
 }

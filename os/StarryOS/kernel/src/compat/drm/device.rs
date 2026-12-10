@@ -37,7 +37,7 @@ use kdrm_core::{
 };
 use linux_drm_uapi::uapi_drm_consts::DRM_MODE_CONNECTOR_VIRTUAL;
 
-use crate::backend::{fence, gem, kms, virtgpu};
+use crate::compat::drm::backend::{fence, gem, kms, virtgpu};
 
 const DRIVER_NAME: &[u8] = b"virtio_gpu\0";
 const DRIVER_DESC: &[u8] = b"VirtIO GPU\0";
@@ -217,9 +217,9 @@ static MODE_FUNCS: DrmModeConfigFuncs = DrmModeConfigFuncs {
     mode_valid: Some(kms::mode_valid),
     atomic_check: Some(kms::atomic_check),
     atomic_commit: Some(drm_atomic_helper_commit),
-    atomic_state_alloc: Some(crate::backend::atomic::allocate),
-    atomic_state_clear: Some(crate::backend::atomic::clear),
-    atomic_state_free: Some(crate::backend::atomic::free),
+    atomic_state_alloc: Some(crate::compat::drm::backend::atomic::allocate),
+    atomic_state_clear: Some(crate::compat::drm::backend::atomic::clear),
+    atomic_state_free: Some(crate::compat::drm::backend::atomic::free),
 };
 
 static MODE_HELPER_FUNCS: DrmModeConfigHelperFuncs = DrmModeConfigHelperFuncs {

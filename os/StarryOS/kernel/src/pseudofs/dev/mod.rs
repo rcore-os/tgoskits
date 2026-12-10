@@ -2,13 +2,13 @@
 
 #[cfg(feature = "audio")]
 mod audio;
+pub(crate) mod card0;
+#[cfg(feature = "rknpu")]
+pub(crate) mod card1;
 #[cfg(feature = "ivshmem")]
 mod ivshmem;
 #[cfg(feature = "ivshmem")]
 mod ivshmem_session;
-pub(crate) mod card0;
-#[cfg(feature = "rknpu")]
-pub(crate) mod card1;
 // The coherent dma-heap is shared by GPUs and other DMA devices.
 mod dmaheap;
 mod drm;
@@ -175,7 +175,7 @@ fn registered_block_nodes() -> VfsResult<Vec<BlockNode>> {
 
 pub(crate) fn init_drm_kapi() {
     drm_kapi::init();
-    if let Err(error) = ax_drm::init() {
+    if let Err(error) = crate::compat::drm::init_device() {
         warn!("failed to initialize RDIF DRM device: {error}");
     }
 }
@@ -793,7 +793,7 @@ fn builder(
     }
 
     let mut dri_dir = DirSchema::new();
-    if let Some(drm) = ax_drm::device() {
+    if let Some(drm) = crate::compat::drm::device() {
         let dri_card0 = Arc::new(card0::Card0::new(drm.clone()));
         if let Some(index) = drm.primary_minor_index() {
             // The RKNPU companion retains its pre-existing /dev/dri/card1

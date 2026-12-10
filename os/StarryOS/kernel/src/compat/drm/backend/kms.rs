@@ -43,7 +43,7 @@ use kdrm_core::{
 };
 use linux_drm_uapi::uapi_drm_consts::*;
 
-use crate::{
+use crate::compat::drm::{
     backend::{atomic, fence, gem},
     device::private_from_device,
 };
@@ -340,7 +340,7 @@ pub(crate) unsafe extern "C" fn pipe_enable(
 }
 
 fn replace_last_scanout(
-    private: &crate::device::DriverPrivate,
+    private: &crate::compat::drm::device::DriverPrivate,
     new_object: *mut DrmGemObject,
     new_framebuffer: *mut DrmFramebuffer,
 ) -> (*mut DrmGemObject, *mut DrmFramebuffer) {
@@ -608,7 +608,7 @@ pub(crate) unsafe extern "C" fn atomic_commit_tail(atomic: *mut DrmAtomicCommit)
 /// and previous commit dependencies already processed by the core worker.
 unsafe fn display_stage_for_tail(
     atomic: *mut DrmAtomicCommit,
-    private: &crate::device::DriverPrivate,
+    private: &crate::compat::drm::device::DriverPrivate,
 ) -> Result<Option<PrecommittedDisplay>, i32> {
     // A blocking commit already owns an accepted completion, even if the
     // device was subsequently unplugged. Never submit it again.
@@ -651,7 +651,7 @@ unsafe fn display_stage_for_tail(
 /// have completed. `staged` must be its uniquely owned accepted submission.
 unsafe fn finish_display_tail(
     atomic: *mut DrmAtomicCommit,
-    private: &crate::device::DriverPrivate,
+    private: &crate::compat::drm::device::DriverPrivate,
     staged: PrecommittedDisplay,
 ) {
     // SAFETY: The commit worker retains the device, atomic state and helper
@@ -682,7 +682,7 @@ unsafe fn finish_display_tail(
 
 fn atomic_affects_pipe(
     atomic: *mut DrmAtomicCommit,
-    private: &crate::device::DriverPrivate,
+    private: &crate::compat::drm::device::DriverPrivate,
 ) -> bool {
     let pipe = private.pipe.get();
     // SAFETY: Core retains this transaction and the pinned pipe through staging.
@@ -703,7 +703,7 @@ fn fail_async_commit(atomic: *mut DrmAtomicCommit, errno: i32) {
 }
 
 fn take_precommitted(
-    private: &crate::device::DriverPrivate,
+    private: &crate::compat::drm::device::DriverPrivate,
     atomic: *mut DrmAtomicCommit,
 ) -> Option<PrecommittedDisplay> {
     take_ready_precommitted(&mut private.precommitted.lock(), atomic)
@@ -719,7 +719,10 @@ fn take_ready_precommitted(
     ready.then(|| staged.take()).flatten()
 }
 
-fn apply_precommitted(private: &crate::device::DriverPrivate, staged: PrecommittedDisplay) {
+fn apply_precommitted(
+    private: &crate::compat::drm::device::DriverPrivate,
+    staged: PrecommittedDisplay,
+) {
     let (old_object, old_framebuffer) =
         replace_last_scanout(private, staged.object, staged.framebuffer);
     // The RDIF display completion (or terminal error contract) owns the old
@@ -969,7 +972,7 @@ fn display_error_to_errno(error: DisplayError) -> i32 {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(axtest)))]
 mod tests {
     use super::*;
 

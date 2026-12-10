@@ -1018,26 +1018,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ax-drm"
-version = "0.1.0"
-dependencies = [
- "ax-gpu",
- "ax-hal",
- "ax-lazyinit",
- "ax-memory-addr",
- "ax-mm",
- "ax-percpu",
- "ax-task",
- "drm-kapi",
- "kdrm-core",
- "linux-drm-uapi",
- "log",
- "rdif-display",
- "rdif-gpu",
- "spin",
-]
-
-[[package]]
 name = "ax-errno"
 version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8206,7 +8186,6 @@ dependencies = [
  "ax-cpu",
  "ax-display",
  "ax-driver",
- "ax-drm",
  "ax-fs-ng",
  "ax-gpu",
  "ax-hal",
@@ -8223,6 +8202,7 @@ dependencies = [
  "ax-runtime",
  "ax-std",
  "ax-sync",
+ "ax-task",
  "ax-tracepoint",
  "axbacktrace",
  "axfs-backends",
@@ -8257,8 +8237,10 @@ dependencies = [
  "kmod-loader",
  "kmod-tools",
  "kprobe",
+ "linux-drm-uapi",
  "linux-raw-sys 0.12.1",
  "lock_api",
+ "log",
  "loom",
  "lwprintf-rs",
  "lz4_flex",
@@ -8270,6 +8252,7 @@ dependencies = [
  "rdif-audio",
  "rdif-blit",
  "rdif-block",
+ "rdif-display",
  "rdif-gpu",
  "rdif-pinctrl",
  "rdif-pwm",
@@ -8284,6 +8267,7 @@ dependencies = [
  "slab",
  "some-serial",
  "somehal",
+ "spin",
  "starry-signal",
  "starry-vm",
  "static-keys",

@@ -3,9 +3,10 @@
 ## 1. 分层与唯一所有者
 
 `rdif-gpu` 描述资源、上下文、命令与完成能力，`rdif-display` 描述显示输出；
-同一块 VirtIO GPU 只注册一次设备。`ax-gpu` 独占设备和传输，`ax-drm` 将其接入
-共享 `kdrm-core`。Starry 的 `card0` 只适配 Linux 文件操作、用户内存、poll 与 VMA，
-不再维护另一套 GEM、syncobj、master 或 atomic 状态。详细契约见
+同一块 VirtIO GPU 只注册一次设备。`ax-gpu` 独占设备和传输，ArceOS 启动 framebuffer
+通过原生显示事务导入并刷新，不依赖 DRM。Starry 的 `compat/drm` 将设备接入
+`kdrm-core`；`card0` 绑定 Linux 文件操作、用户内存、poll 与 VMA，不维护另一套
+GEM、syncobj、master 或 atomic 状态。旧共享 DRM 组织的背景见
 [共享 DRM 核心接入](https://github.com/rcore-os/tgoskits/blob/dev/docs/design/shared-drm.md)。
 
 `kdrm-core` 拥有 DRM 对象与 UAPI 状态，`drm-kapi` 通过显式 provider 接入任务、
@@ -48,7 +49,7 @@ Starry 两个文件适配器都保留 Linux waitqueue 实际传入的事件 key�
 
 ## 3. 用户态能力与迁移
 
-VirtGPU 私有 ioctl 在 `ax-drm::backend::virtgpu` 转译到 RDIF；公共对象仍使用共享
+VirtGPU 私有 ioctl 在 Starry 的 `compat/drm/backend/virtgpu.rs` 转译到 RDIF；公共对象仍使用共享
 DRM 文件、GEM、PRIME、syncobj 和 sync_file。2D、经典 VirGL 和 Venus 按实际协商能力
 开放；context-init 支持最多 64 个 ring 及 poll-ring mask，提交保留 ring 选择。Venus
 capset 使用版本 0 查询，`HOST_VISIBLE` 还要求实际 hostmem BAR，不根据 render 节点

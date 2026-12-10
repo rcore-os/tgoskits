@@ -1757,7 +1757,7 @@ fn export_fence_fd(fence: *mut DmaFence, output: &mut i32) -> i32 {
     0
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(axtest)))]
 mod tests {
     use super::*;
 

@@ -137,5 +137,5 @@ pub(super) unsafe fn needs_primary_commit(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(axtest)))]
 mod tests;

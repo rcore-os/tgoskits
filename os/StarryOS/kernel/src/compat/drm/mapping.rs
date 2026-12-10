@@ -17,7 +17,7 @@ use kdrm_core::{
     drm_vma_manager_upstream::{drm_vma_node_is_allowed, drm_vma_offset_lookup_locked},
 };
 
-use crate::{backend::gem, device};
+use super::{backend::gem, device};
 
 const NEG_EINVAL: i32 = -drm_kapi::config::EINVAL;
 const NEG_ENODEV: i32 = -drm_kapi::config::ENODEV;

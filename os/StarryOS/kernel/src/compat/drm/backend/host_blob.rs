@@ -174,7 +174,7 @@ pub(super) fn unmap_before_release(resource: BufferHandle) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(axtest)))]
 mod tests {
     use super::*;
 

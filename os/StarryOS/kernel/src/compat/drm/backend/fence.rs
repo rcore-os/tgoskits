@@ -257,7 +257,7 @@ fn init_with(
     let queue = COMPLETIONS.get().expect("completion queue was initialized");
     // SAFETY: The LazyInit static gives the work record a stable address for
     // the queue's entire lifetime. The runtime workqueue provider is installed
-    // before this function is called by ax-drm initialization.
+    // before this function is called by DRM initialization.
     unsafe { init_work_c(&mut *queue.work.get(), worker) };
     Ok(())
 }
@@ -684,7 +684,7 @@ unsafe extern "C" fn release_fence(fence: *mut DmaFence) {
     };
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(axtest)))]
 mod tests {
     use core::num::NonZeroU64;
 
@@ -694,7 +694,7 @@ mod tests {
 
     #[test]
     fn independent_completions_do_not_block_or_release_unconfirmed_owners() {
-        crate::backend::presentation::tests::init_host_services();
+        crate::compat::drm::backend::presentation::tests::init_host_services();
         let mut pending = PendingList::default();
         // SAFETY: Stack GEM shells retain their original references throughout
         // the test; the production queue takes and releases only extra pins.
@@ -756,7 +756,7 @@ mod tests {
 
     #[test]
     fn fence_init_propagates_pump_spawn_failure_and_stays_retryable() {
-        crate::backend::presentation::tests::init_host_services();
+        crate::compat::drm::backend::presentation::tests::init_host_services();
         // Without a task runtime provider the pump spawn fails, and the
         // failure must propagate without publishing the completion queue:
         // the spawn runs before the queue exists, so a retry after the host

@@ -533,7 +533,7 @@ impl FileLike for KapiFile {
         else {
             return Ok(None);
         };
-        let Some(device) = ax_drm::device() else {
+        let Some(device) = crate::compat::drm::device() else {
             return Ok(None);
         };
         // SAFETY: `device.raw()` and `dmabuf` are non-null and valid for query.
@@ -553,10 +553,12 @@ impl FileLike for KapiFile {
         // SAFETY: the verified DRM PRIME DMA-BUF file pins this exported GEM
         // object for the synchronous lease creation; mmap_gem_object takes a
         // separate GEM reference for the returned lease.
-        let lease = unsafe { ax_drm::mmap_gem_object(obj, offset, length) }.map_err(|error| {
-            let errno = error.saturating_neg();
-            StarryError::from(crate::Errno::new(errno))
-        })?;
+        let lease = unsafe { crate::compat::drm::mmap_gem_object(obj, offset, length) }.map_err(
+            |error| {
+                let errno = error.saturating_neg();
+                StarryError::from(crate::Errno::new(errno))
+            },
+        )?;
         let range = lease.physical();
         let cached = lease.cached();
         let retainer = Some(Arc::new(lease) as Arc<dyn core::any::Any + Send + Sync>);
@@ -727,12 +729,12 @@ unsafe extern "C" fn wake_poll_waiters(
     // was assigned a valid pointer to `PollSet`.
     let poll = unsafe { (*entry).private.cast::<PollSet>() };
     if !poll.is_null() {
-        // ax-drm sends RDIF completion and synthetic-vblank notifications
+        // the DRM compatibility layer sends RDIF completion and synthetic-vblank notifications
         // from task/deferred context. A future hardware IRQ path must defer
         // before entering the common DRM event-send path.
         // Preserve keyed device-terminal notifications as well as read events.
         // SAFETY: The embedded PollSet stays pinned until this wait entry is
-        // detached, and ax-drm sends completion/vblank events from
+        // detached, and the DRM compatibility layer sends completion/vblank events from
         // task/deferred context.
         let events = if key.is_null() {
             IoEvents::IN | IoEvents::RDNORM
