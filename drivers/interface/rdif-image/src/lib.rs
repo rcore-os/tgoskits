@@ -6,6 +6,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use core::ops::Range;
 
+pub use dma_api::DmaMapping;
 use thiserror::Error;
 
 /// A pixel format encoded as the four little-endian bytes of a FourCC.
@@ -191,6 +192,14 @@ impl ImageLayout {
         memory_lengths: &[u64],
         padding: RowPadding,
     ) -> Result<(), LayoutError> {
+        self.validate_linear_with(padding, |index| memory_lengths.get(index).copied())
+    }
+
+    fn validate_linear_with(
+        &self,
+        padding: RowPadding,
+        memory_len: impl Fn(usize) -> Option<u64>,
+    ) -> Result<(), LayoutError> {
         let formats = linear_formats(self.size, self.format)?;
         if formats.len() != self.planes.len() {
             return Err(LayoutError::PlaneCount);
@@ -198,12 +207,32 @@ impl ImageLayout {
         for (format, plane) in formats.iter().zip(&self.planes) {
             let index =
                 usize::try_from(plane.memory_index).map_err(|_| LayoutError::MemoryIndex)?;
-            let limit = *memory_lengths.get(index).ok_or(LayoutError::MemoryIndex)?;
+            let limit = memory_len(index).ok_or(LayoutError::MemoryIndex)?;
             if plane_range(self.size, *format, *plane, padding)?.end > limit {
                 return Err(LayoutError::OutOfBounds);
             }
         }
         Ok(())
+    }
+}
+
+/// Image storage described by mappings retained on behalf of one consumer.
+/// No hardware address may be published without the device owner's access lease.
+#[derive(Debug, Clone)]
+pub struct ImageMapping {
+    pub layout: ImageLayout,
+    pub memories: Vec<DmaMapping>,
+}
+
+impl ImageMapping {
+    /// Check plane extents against the lengths of the actual retained mappings.
+    /// The device must separately check mapping ownership, direction and limits.
+    pub fn validate_linear(&self, padding: RowPadding) -> Result<(), LayoutError> {
+        self.layout.validate_linear_with(padding, |index| {
+            self.memories
+                .get(index)
+                .and_then(|memory| u64::try_from(memory.len().get()).ok())
+        })
     }
 }
 

@@ -7,7 +7,8 @@
 use alloc::vec::Vec;
 use core::ops::RangeInclusive;
 
-use rdif_image::{Damage, ImageFormat, Point, Rect, Size};
+pub use rdif_base::operation::{Completion, OperationId, Submission, SubmitError};
+pub use rdif_image::{Damage, ImageFormat, ImageMapping, Point, Rect, Size};
 
 use crate::OutputId;
 
@@ -393,9 +394,9 @@ pub enum PresentationInfo {
 /// or device event. Loss of the device does not by itself prove it stopped DMA.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisplayEvent {
-    ImageImported(rdif_base::operation::Completion<DisplayImageId, DisplayError>),
-    ImageReleased(rdif_base::operation::Completion<(), DisplayError>),
-    CommitCompleted(rdif_base::operation::Completion<CommitId, DisplayError>),
+    ImageImported(Completion<DisplayImageId, DisplayError>),
+    ImageReleased(Completion<(), DisplayError>),
+    CommitCompleted(Completion<CommitId, DisplayError>),
     Presented {
         commit: CommitId,
         pipeline: PipelineId,
@@ -424,4 +425,45 @@ pub enum DisplayError {
     DeviceLost,
     #[error("display I/O failed")]
     Io,
+}
+
+/// Display capability of a single device owner. This interface does not
+/// provide rendering or allocate CPU memory on behalf of the runtime.
+pub trait DisplayController: rdif_base::DriverGeneric {
+    fn topology(&self) -> &DisplayTopology;
+
+    /// Confirmed hardware state, not a snapshot of uncompleted requests.
+    fn state(&self) -> &DisplayState;
+
+    /// Unaccepted requests retain every mapping. Accepted requests pin their
+    /// mappings until import succeeds or a real terminal error is published.
+    fn import_image(
+        &mut self,
+        image: ImageMapping,
+    ) -> Result<Submission<DisplayImageId>, SubmitError<ImageMapping, DisplayError>>;
+
+    /// An image that still has a layer or in-flight use is busy, unless the
+    /// owner accepts and retains the release operation until it can retire.
+    fn release_image(&mut self, image: DisplayImageId) -> Result<Submission<()>, DisplayError>;
+
+    /// Pure validation: it does not submit, allocate hardware resources or
+    /// publish events. Validation alone does not reserve acceptance capacity.
+    fn check(&self, transaction: &DisplayTransaction) -> Result<(), DisplayError>;
+
+    /// Revalidate under exclusive access. Once any effect has been attempted,
+    /// retain the operation and publish its true outcome instead of returning
+    /// an unaccepted request that can be replayed.
+    fn submit(
+        &mut self,
+        transaction: DisplayTransaction,
+    ) -> Result<Submission<CommitId>, SubmitError<DisplayTransaction, DisplayError>>;
+
+    /// Drain typed results and hardware observations in task context.
+    fn service(&mut self, sink: &mut dyn DisplayEventSink) -> Result<(), DisplayError>;
+}
+
+/// Receiver of reserved completions and display events. A receiver must not
+/// silently discard a terminal result or perform waits or device re-entry.
+pub trait DisplayEventSink {
+    fn publish(&mut self, event: DisplayEvent);
 }
