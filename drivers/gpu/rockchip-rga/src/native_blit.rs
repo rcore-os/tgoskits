@@ -9,7 +9,7 @@ use core::{
 
 use dma_api::{
     DeviceDma, DmaAccessError, DmaAccessId, DmaAccessPool, DmaDirection, DmaDomainId, DmaError,
-    DmaMapping, DmaMappingBacking,
+    DmaMapping, DmaMappingBacking, DmaSharedMappingBacking,
 };
 use rdif_blit::{
     BlitCompletion, BlitError, BlitOperation, BlitSubmission, Completion, OperationId, Submission,
@@ -117,6 +117,16 @@ impl NativeBlit {
     ) -> Result<DmaMapping, DmaAccessError> {
         // SAFETY: supplied by the caller for this hardware owner.
         unsafe { self.pool.import_mapping(backing) }
+    }
+
+    /// # Safety
+    /// Shared byte access must be valid on this exact hardware owner.
+    pub(super) unsafe fn import_shared(
+        &self,
+        backing: Box<dyn DmaSharedMappingBacking>,
+    ) -> Result<DmaMapping, DmaAccessError> {
+        // SAFETY: the caller supplies the shared mapping contract.
+        unsafe { self.pool.import_shared_mapping(backing) }
     }
 
     pub(super) fn quarantined_accesses(&self) -> usize {

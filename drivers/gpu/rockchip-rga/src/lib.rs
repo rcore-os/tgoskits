@@ -13,7 +13,9 @@ extern crate alloc;
 use alloc::{boxed::Box, vec::Vec};
 use core::{mem::ManuallyDrop, num::NonZeroUsize, ptr::NonNull};
 
-use dma_api::{DeviceDma, DmaAccessError, DmaDirection, DmaMapping, DmaMappingBacking};
+use dma_api::{
+    DeviceDma, DmaAccessError, DmaDirection, DmaMapping, DmaMappingBacking, DmaSharedMappingBacking,
+};
 use rdif_base::DriverGeneric;
 use rdif_blit::{
     BlitCapabilities, BlitCompletion, BlitDevice, BlitError, BlitOperation, BlitSubmission,
@@ -239,6 +241,23 @@ impl RockchipRga {
         // SAFETY: the caller provides the mapping and exclusion guarantees of
         // DmaMappingBacking for this device. The pool verifies its metadata.
         unsafe { self.native_blit()?.import(backing) }.map_err(native_blit::mapping_error)
+    }
+
+    /// Adopt shared bytes into the selected RGA2 generation. This accepts
+    /// storage with CPU mappings but does not grant CPU access or start DMA.
+    ///
+    /// # Safety
+    ///
+    /// The backing must satisfy [`DmaSharedMappingBacking`] for this exact
+    /// core: its device addresses, permissions and cache policy must be
+    /// valid, and overlapping device accesses must use its common gate.
+    pub unsafe fn import_shared_blit_mapping(
+        &mut self,
+        backing: Box<dyn DmaSharedMappingBacking>,
+    ) -> core::result::Result<DmaMapping, BlitError> {
+        // SAFETY: the caller establishes the actual cache and device policy;
+        // the pool owns the generation and validates the reported bounds.
+        unsafe { self.native_blit()?.import_shared(backing) }.map_err(native_blit::mapping_error)
     }
 
     fn native_blit(&mut self) -> core::result::Result<&NativeBlit, BlitError> {
