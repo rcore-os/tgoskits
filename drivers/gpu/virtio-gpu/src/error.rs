@@ -16,7 +16,7 @@ pub enum Error {
     /// The device is not in a state that supports the requested operation.
     #[error("the device is not ready")]
     NotReady,
-    /// The device was reset because a command's completion could not be confirmed.
+    /// Command progress was lost. This is not proof of reset or DMA quiescence.
     #[error("the device was lost after an unconfirmed command")]
     DeviceLost,
     /// A parameter supplied by the caller is invalid.

@@ -71,8 +71,9 @@ mod rdif;
 mod rdif_test;
 mod wire;
 
+pub use ctrl::ControlToken;
 pub use cursor::{CursorCommand, CursorSubmission};
-pub use device::{HostMemRegion, ResetUnconfirmed, VirtIoGpu};
+pub use device::{DisplayControl, HostMemRegion, ResetUnconfirmed, VirtIoGpu};
 pub use error::Error;
 #[cfg(feature = "rdif")]
 pub use rdif::VirtIoGpuDevice;

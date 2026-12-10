@@ -9,6 +9,7 @@ mod _macros;
 pub use paste::paste;
 pub use rdif_def::{CpuId, KError, custom_type, irq};
 pub mod io;
+pub mod operation;
 
 pub mod _rdif_prelude {
     pub use super::{CpuId, DriverGeneric, KError, io, irq::*};

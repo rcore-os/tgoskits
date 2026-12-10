@@ -10,4 +10,5 @@ repository.workspace = true
 version = "0.1.0"
 
 [dependencies]
+dma-api.workspace = true
 thiserror.workspace = true

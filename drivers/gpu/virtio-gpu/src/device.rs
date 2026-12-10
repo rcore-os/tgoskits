@@ -1,7 +1,11 @@
 //! The virtio-gpu control device.
 
 use alloc::{boxed::Box, vec::Vec};
-use core::{hint::spin_loop, mem::size_of};
+use core::{
+    hint::spin_loop,
+    mem::size_of,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use virtio_drivers::{
     BufferDirection, Hal, PAGE_SIZE, read_config,
@@ -53,6 +57,11 @@ const SCANOUT_ID: u32 = 0;
 /// Resource backing the default framebuffer.
 const FRAMEBUFFER_RESOURCE_ID: u32 = 0xbabe;
 
+/// Keep validated display operations disjoint from the legacy ordered
+/// render watermark. Their completion evidence is per response, not a prefix.
+const FIRST_DISPLAY_FENCE: u64 = 1 << 63;
+static NEXT_DISPLAY_FENCE: AtomicU64 = AtomicU64::new(FIRST_DISPLAY_FENCE);
+
 /// A device shared-memory region backing mappable blob resources.
 ///
 /// Resolved from the PCI `SHARED_MEMORY_CFG` vendor capability by the
@@ -66,6 +75,51 @@ pub struct HostMemRegion {
     pub phys_base: u64,
     /// Size of the window in bytes.
     pub length: u64,
+}
+
+/// Display control commands with an individually validated protocol result.
+#[derive(Debug, Clone, Copy)]
+pub enum DisplayControl {
+    /// Copy guest backing into a host 2D resource before another queue uses it.
+    Transfer2d {
+        /// Region to transfer.
+        rect: Rect,
+        /// Byte offset into the resource backing.
+        offset: u64,
+        /// Device resource ID.
+        resource_id: u32,
+    },
+    /// Bind a scanout or disable it using resource ID zero.
+    SetScanout {
+        /// Region to display, or empty when disabling.
+        rect: Rect,
+        /// Device scanout index.
+        scanout_id: u32,
+        /// Device resource ID, or zero.
+        resource_id: u32,
+    },
+    /// Bind one packed plane of a blob resource.
+    SetScanoutBlob {
+        /// Region to display.
+        rect: Rect,
+        /// Device scanout index.
+        scanout_id: u32,
+        /// Device blob resource ID.
+        resource_id: u32,
+        /// VirtIO GPU pixel format.
+        format: u32,
+        /// Plane row pitch in bytes.
+        stride: u32,
+        /// Plane offset in bytes.
+        offset: u32,
+    },
+    /// Flush changes in a resource to its scanouts.
+    Flush {
+        /// Region to flush.
+        rect: Rect,
+        /// Device resource ID.
+        resource_id: u32,
+    },
 }
 
 /// A virtio-gpu device driven over any [`Transport`].
@@ -293,9 +347,11 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
     /// number of reads. Both queues stop accepting work immediately, but a
     /// returned error is not hardware stop proof.
     ///
-    /// On failure, keep this device and external backing alive and retry.
-    /// Only `Ok(())` proves reset. Pending commands are not reported consumed
-    /// and this owner cannot restart, including after a successful reset.
+    /// Only `Ok(())` proves reset. On failure, keep this device and external
+    /// backing alive and retry. Unresolved display controls report
+    /// [`Error::DeviceLost`] via [`Self::take_display_result`] even if reset
+    /// is unconfirmed. Pending cursor commands are not reported consumed.
+    /// This owner cannot restart, including after a successful reset.
     pub fn try_stop(&mut self) -> Result<(), ResetUnconfirmed> {
         if self.reset_done {
             return Ok(());
@@ -724,6 +780,92 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
                 0,
             )
             .map(|_| ())
+    }
+
+    /// Accept a display command without blocking. The token must be consumed
+    /// via [`Self::take_display_result`] even when the operation fails.
+    /// Call [`Self::ctrl_notify`] after batching, then service completions with
+    /// [`Self::pump_completions`]. Queue admission does not imply completion.
+    pub fn submit_display_control(
+        &mut self,
+        control: DisplayControl,
+    ) -> Result<crate::ControlToken, Error> {
+        match control {
+            DisplayControl::Transfer2d {
+                rect,
+                offset,
+                resource_id,
+            } => {
+                let fence_id = NEXT_DISPLAY_FENCE
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                    .map_err(|_| Error::Overflow)?;
+                self.ctrl.enqueue_tracked(
+                    &mut self.transport,
+                    &TransferToHost2D {
+                        header: CtrlHeader::with_fence(Command::TRANSFER_TO_HOST_2D, 0, fence_id),
+                        rect,
+                        offset,
+                        resource_id,
+                        _padding: 0,
+                    },
+                )
+            }
+            DisplayControl::SetScanout {
+                rect,
+                scanout_id,
+                resource_id,
+            } => self.ctrl.enqueue_tracked(
+                &mut self.transport,
+                &SetScanout {
+                    header: CtrlHeader::with_type(Command::SET_SCANOUT),
+                    rect,
+                    scanout_id,
+                    resource_id,
+                },
+            ),
+            DisplayControl::SetScanoutBlob {
+                rect,
+                scanout_id,
+                resource_id,
+                format,
+                stride,
+                offset,
+            } => {
+                if !self.has_resource_blob {
+                    return Err(Error::Unsupported);
+                }
+                self.ctrl.enqueue_tracked(
+                    &mut self.transport,
+                    &SetScanoutBlob {
+                        header: CtrlHeader::with_type(Command::SET_SCANOUT_BLOB),
+                        rect,
+                        scanout_id,
+                        resource_id,
+                        width: rect.width,
+                        height: rect.height,
+                        format,
+                        _padding: 0,
+                        strides: [stride, 0, 0, 0],
+                        offsets: [offset, 0, 0, 0],
+                    },
+                )
+            }
+            DisplayControl::Flush { rect, resource_id } => self.ctrl.enqueue_tracked(
+                &mut self.transport,
+                &ResourceFlush {
+                    header: CtrlHeader::with_type(Command::RESOURCE_FLUSH),
+                    rect,
+                    resource_id,
+                    _padding: 0,
+                },
+            ),
+        }
+    }
+
+    /// Take the terminal result once, or return `Ok(None)` if still pending.
+    /// Failure does not establish that the device stopped accessing memory.
+    pub fn take_display_result(&mut self, token: crate::ControlToken) -> Result<Option<()>, Error> {
+        self.ctrl.take_control_result(token)
     }
 
     /// Attaches one guest-physical memory range to a resource.
@@ -1557,7 +1699,10 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
     /// and every fenced async submit so the two families can never alias.
     fn alloc_fence(&mut self) -> Result<u64, Error> {
         let fence_id = self.next_fence;
-        self.next_fence = fence_id.checked_add(1).ok_or(Error::Overflow)?;
+        if fence_id >= FIRST_DISPLAY_FENCE {
+            return Err(Error::Overflow);
+        }
+        self.next_fence = fence_id + 1;
         Ok(fence_id)
     }
 
