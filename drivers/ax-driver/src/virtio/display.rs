@@ -13,6 +13,7 @@ use core::{
 use ax_sync::PreemptIrqSaveGuard;
 use dma_api::{DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDomainId, DmaMapping};
 use rdif_display::transaction;
+use rdif_pcie::PciAddress;
 use rdrive::{PlatformDevice, probe::OnProbeError};
 use virtio_drivers::{
     PhysAddr, Result as VirtIoResult,
@@ -116,6 +117,36 @@ impl<H: virtio_drivers::Hal + 'static, T: Transport + Send + 'static> GraphicsOw
 struct TransportOptions {
     doorbell: bool,
     intx: Option<crate::pci::VirtioPciIntxControl>,
+    cursor_copy_instance: Option<PciAddress>,
+}
+
+fn configured_cursor_copy_address() -> Option<PciAddress> {
+    let value = option_env!("TGOS_VIRTIO_GPU_CURSOR_COPY_PCI").filter(|s| !s.is_empty())?;
+    let address = parse_pci_address(value);
+    if address.is_none() {
+        log::warn!(
+            "virtio-gpu: ignoring invalid TGOS_VIRTIO_GPU_CURSOR_COPY_PCI; expected ssss:bb:dd.f"
+        );
+    }
+    address
+}
+
+fn parse_pci_address(value: &str) -> Option<PciAddress> {
+    let (segment, bdf) = value.split_once(':')?;
+    let (bus, slot) = bdf.split_once(':')?;
+    let (device, function) = slot.split_once('.')?;
+    if [segment.len(), bus.len(), device.len(), function.len()] != [4, 2, 2, 1]
+        || ![segment, bus, device, function]
+            .iter()
+            .all(|field| field.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    {
+        return None;
+    }
+    let segment = u16::from_str_radix(segment, 16).ok()?;
+    let bus = u8::from_str_radix(bus, 16).ok()?;
+    let device = u8::from_str_radix(device, 16).ok()?;
+    let function = u8::from_str_radix(function, 16).ok()?;
+    (device < 32 && function < 8).then(|| PciAddress::new(segment, bus, device, function))
 }
 
 #[cfg(feature = "pci")]
@@ -143,9 +174,10 @@ fn probe_pci(mut probe: rdrive::probe::pci::ProbePci<'_>) -> Result<(), OnProbeE
     // The hostmem shared-memory region (VIRTIO_GPU_SHM_ID_HOST_VISIBLE) backs
     // mappable blob resources; absent on plain 2D devices, in which case the
     // 3D face degrades to "no mappable blobs".
-    let info = binding_info_from_pci(probe.info(), PciIrqRequirement::Optional)?;
+    let pci_info = probe.info();
+    let info = binding_info_from_pci(pci_info, PciIrqRequirement::Optional)?;
     let taken = crate::pci::take_virtio_gpu_transport(probe.endpoint_mut())?;
-    let coherency = if probe.info().dma_coherent {
+    let coherency = if pci_info.dma_coherent {
         DmaCoherency::Coherent
     } else {
         DmaCoherency::NonCoherent
@@ -160,6 +192,8 @@ fn probe_pci(mut probe: rdrive::probe::pci::ProbePci<'_>) -> Result<(), OnProbeE
         TransportOptions {
             doorbell: taken.cursor_notify,
             intx: Some(taken.intx),
+            cursor_copy_instance: configured_cursor_copy_address()
+                .filter(|address| *address == pci_info.address),
         },
     )
 }
@@ -181,6 +215,7 @@ pub fn register_transport<T: Transport + Send + 'static>(
         TransportOptions {
             doorbell: false,
             intx: None,
+            cursor_copy_instance: None,
         },
     )
 }
@@ -204,6 +239,7 @@ pub fn register_transport_with_info<T: Transport + Send + 'static>(
         TransportOptions {
             doorbell: true,
             intx: None,
+            cursor_copy_instance: None,
         },
     )
 }
@@ -229,8 +265,7 @@ fn register_transport_prepared<T: Transport + Send + 'static>(
     // Queue 0 and queue 1 share the transport's queue IRQ bit; the hard
     // IRQ acknowledges it once and defers drainage to the task owner.
     // Leave PCI INTx masked until the runtime installs its shared handler.
-    // These checks establish transport availability only. Generic PCI probe
-    // has no instance-bound proof for bind_cursor_copy_completion().
+    // These checks establish transport availability, not backend semantics.
     let init = if cursor.doorbell && info.irq().is_some() && coherency == DmaCoherency::Coherent {
         VirtIoGpu::<VirtIoHalImpl, _>::new_with_cursor
     } else {
@@ -252,8 +287,22 @@ fn register_transport_prepared<T: Transport + Send + 'static>(
     let mut identity = VirtIoGpuDevice::<VirtIoHalImpl, SharedGpuTransport<T>>::virtual_identity();
     identity.bus = bus;
     identity.modalias = Some("platform:virtio-gpu".to_string());
-    let device = VirtIoGpuDevice::new_with_dma(raw, dma.clone(), identity, Some(irq_endpoint))
+    let mut device = VirtIoGpuDevice::new_with_dma(raw, dma.clone(), identity, Some(irq_endpoint))
         .map_err(|error| OnProbeError::other(format!("virtio-gpu outputs: {error:?}")))?;
+    if let Some(address) = cursor.cursor_copy_instance {
+        // SAFETY: only PCI probe can supply this match. The deployment owner
+        // compiled the assertion for this exact endpoint and must preserve
+        // the audited backend and its cursor-copy completion across the
+        // lifetime of the owner. The address selects it; it is not evidence.
+        match unsafe { device.bind_cursor_copy_completion() } {
+            Ok(()) => log::info!("virtio-gpu: cursor-copy contract bound for PCI {address}"),
+            Err(error) => {
+                log::warn!(
+                    "virtio-gpu: cursor-copy contract unavailable for PCI {address}: {error}"
+                )
+            }
+        }
+    }
     let count = device.output_count();
     let irq = platform.register_graphics(
         VirtioGraphics {
