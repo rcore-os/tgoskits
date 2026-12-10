@@ -772,8 +772,8 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
         // current segment and never grows the kernel stack.
         let mut suffixes = Vec::new();
         #[cfg(feature = "vfs")]
-        let scoped_create = (self.flags == ResolveFlags::BENEATH
-            || self.flags == ResolveFlags::IN_ROOT)
+        let scoped_create = self.scoped()
+            && ResolveFlags::all().contains(self.flags)
             && end.observes_scoped_create_ancestry();
         #[cfg(feature = "vfs")]
         let relative_create = self.flags.is_empty() && end.observes_scoped_create_ancestry();
@@ -787,30 +787,37 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
         #[cfg(feature = "vfs")]
         let mut ancestry = None;
         #[cfg(feature = "vfs")]
-        let (mut relative_start, relative_scope, certify_in_root) = match &segment.text {
-            Cow::Borrowed(request)
-                if self.scoped()
-                    && ResolveFlags::all().contains(self.flags)
-                    && end.observes_relative_path_create()
-                    && !covered_start
-                    && !request.starts_with('/') =>
-            {
-                let start = self.selected_create_start(&location, false);
-                let certify_in_root = self.flags.contains(ResolveFlags::IN_ROOT)
-                    && matches!(
-                        start.as_ref().map(|chain| &chain.start),
-                        Some(RootStart::ObservedSelected {
-                            observation: Ok(_),
-                            ..
-                        })
-                    );
-                let scope = start
-                    .as_ref()
-                    .and_then(|chain| chain.relative_scope(request, certify_in_root));
-                (start, scope, certify_in_root)
-            }
-            _ => (None, None, false),
-        };
+        let (mut relative_start, relative_scope, certify_in_root, initial_root_request) =
+            match &segment.text {
+                Cow::Borrowed(request)
+                    if self.scoped()
+                        && ResolveFlags::all().contains(self.flags)
+                        && end.observes_relative_path_create()
+                        && !covered_start
+                        && (!request.starts_with('/')
+                            || self.flags.contains(ResolveFlags::IN_ROOT)) =>
+                {
+                    let start = self.selected_create_start(&location, false);
+                    let initial_root_request = request.starts_with('/');
+                    let certify_in_root = self.flags.contains(ResolveFlags::IN_ROOT)
+                        && matches!(
+                            start.as_ref().map(|chain| &chain.start),
+                            Some(RootStart::ObservedSelected {
+                                observation: Ok(_),
+                                ..
+                            })
+                        );
+                    let scope = start
+                        .as_ref()
+                        // The first RootDir component selects this same logical
+                        // root; only its remaining names go into the certificate.
+                        .and_then(|chain| {
+                            chain.relative_scope(request.trim_start_matches('/'), certify_in_root)
+                        });
+                    (start, scope, certify_in_root, initial_root_request)
+                }
+                _ => (None, None, false, false),
+            };
         #[cfg(feature = "vfs")]
         let mut relative = relative_scope
             .as_ref()
@@ -837,12 +844,29 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                         && relative
                             .as_ref()
                             .is_some_and(|walk| walk.pending_root_link.is_some());
-                    if !matches!(&component, Component::ParentDir) && !resetting {
+                    let initial_root = initial_root_request
+                        && first
+                        && segment.tail.initial
+                        && matches!(&component, Component::RootDir);
+                    // The VFS certificate skips `.` components just as the
+                    // walk does. Directory requirements still apply separately.
+                    if !matches!(&component, Component::ParentDir | Component::CurDir)
+                        && !resetting
+                        && !initial_root
+                    {
                         relative = None;
                     }
                 }
                 match component {
-                    Component::CurDir => direct = None,
+                    Component::CurDir => {
+                        direct = None;
+                        #[cfg(feature = "vfs")]
+                        if first && segment.tail.initial && covered_start {
+                            // The dot did not move away from the held
+                            // backing directory selected for this walk.
+                            ancestry = self.selected_create_start(&location, true);
+                        }
+                    }
                     Component::RootDir if !first => {
                         // Only the beginning of each path (not of a resumed
                         // suffix or a repeated slash) can specify a root.
@@ -884,6 +908,7 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                             || (pin_existing && self.scoped())
                             || (self.scoped() && covered_start))
                             && segment.tail.initial
+                            && relative.is_none()
                         {
                             // Only IN_ROOT reaches this branch for scoped create.
                             // Seed from the root just selected by this walk.
@@ -953,17 +978,20 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                     Component::Normal(name) => {
                         self.observer.search(&location)?;
                         #[cfg(feature = "vfs")]
-                        if first
-                            && segment.tail.initial
-                            && matches!(
-                                relative_start.as_ref().map(|chain| &chain.start),
-                                Some(RootStart::ObservedSelected {
-                                    observation: Err(TerminalSlotError::Reobserve),
-                                    ..
-                                })
-                            )
+                        if segment.tail.initial
+                            && let Some(RootStart::ObservedSelected {
+                                observation: Err(error),
+                                ..
+                            }) = relative_start.as_ref().map(|chain| &chain.start)
                         {
-                            return Err(VfsError::WouldBlock);
+                            // A leading dot or root separator does not
+                            // discharge an error from the observed start.
+                            match error {
+                                TerminalSlotError::Reobserve => return Err(VfsError::WouldBlock),
+                                TerminalSlotError::Rejected(error)
+                                | TerminalSlotError::Committed(error) => return Err(*error),
+                                TerminalSlotError::Unsupported => {}
+                            }
                         }
                         #[cfg(feature = "vfs")]
                         if relative.is_none()
@@ -988,19 +1016,6 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                         let final_component = components.next().is_none();
                         let terminal_component = final_component && segment.tail.terminal;
                         let require_dir = segment.tail.required != DirectoryRequirement::None;
-                        #[cfg(feature = "vfs")]
-                        if terminal_component
-                            && (!segment.tail.follow || require_dir)
-                            && relative.as_ref().is_some_and(|walk| walk.steps.is_none())
-                            && let Some(walk) = relative.take()
-                            && scoped_create
-                        {
-                            // Without terminal following, the plain endpoint
-                            // can consume this prefix as before.
-                            ancestry = relative_start
-                                .take()
-                                .map(|start| walk.into_plain_ancestry(start));
-                        }
                         // The iterator can normalize trailing slashes and dots.
                         // Only an unmodified last name can keep direct evidence.
                         if !final_component || remaining.len() != name.len() {
@@ -1096,6 +1111,25 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                                     ancestry = terminal.ancestry;
                                 }
                                 lookup
+                            } else if self.scoped()
+                                && end.observes_relative_path_create()
+                                && !require_dir
+                            {
+                                // An existing object does not need this
+                                // compatibility create. Keep the original
+                                // selection for link policy and final open.
+                                let observed = end.observe_path_terminal(
+                                    &location,
+                                    location.lookup_no_follow(name),
+                                    require_dir,
+                                )?;
+                                if matches!(observed, FinalLookup::Missing) {
+                                    self.check_containment(&location)?;
+                                    let terminal = TerminalName::new(location.clone(), name, None);
+                                    end.create_observed_missing(&terminal)?
+                                } else {
+                                    observed
+                                }
                             } else {
                                 end.lookup(&location, name, require_dir)?
                             };

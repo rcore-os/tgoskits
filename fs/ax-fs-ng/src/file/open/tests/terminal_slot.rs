@@ -972,10 +972,10 @@ fn covered_snapshot_open_keeps_the_original_cwd_and_dirfd() {
         (&cwd, "cwd-new", &start, "cwd-new", ResolveFlags::empty(), 4),
         (
             &dirfd,
-            "inner/fd-new",
+            "./inner/fd-new",
             &inner,
             "fd-new",
-            ResolveFlags::IN_ROOT,
+            ResolveFlags::IN_ROOT | ResolveFlags::NO_XDEV,
             5,
         ),
     ] {
@@ -1030,14 +1030,26 @@ fn in_root_create_replays_the_absolute_link_and_root_clamp() {
         options.open_with_options_and_status(&fs, path, policy, flags, fs.link_resolver().as_mut())
     };
 
-    for (path, name) in [
-        ("source/hop/file", "file"),
-        ("source/../../dest/clamped", "clamped"),
+    for (path, name, flags) in [
+        ("source/hop/file", "file", ResolveFlags::IN_ROOT),
+        (
+            "source/../../dest/clamped",
+            "clamped",
+            ResolveFlags::IN_ROOT,
+        ),
+        (
+            "./source/hop/dotted",
+            "dotted",
+            ResolveFlags::IN_ROOT | ResolveFlags::NO_XDEV,
+        ),
+        (
+            "/./source/hop/absolute",
+            "absolute",
+            ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS,
+        ),
     ] {
         let policy = TerminalOpenPolicy::default();
-        let ControlFlow::Continue((opened, created)) =
-            open(path, ResolveFlags::IN_ROOT, &policy).unwrap()
-        else {
+        let ControlFlow::Continue((opened, created)) = open(path, flags, &policy).unwrap() else {
             panic!("expected a new file inside the selected logical root");
         };
         assert!(created);

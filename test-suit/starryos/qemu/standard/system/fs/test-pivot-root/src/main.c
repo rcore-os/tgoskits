@@ -24,6 +24,9 @@
 #ifndef RESOLVE_BENEATH
 #define RESOLVE_BENEATH 0x08ULL
 #endif
+#ifndef RESOLVE_NO_XDEV
+#define RESOLVE_NO_XDEV 0x01ULL
+#endif
 
 #ifndef STATX_MNT_ID
 #define STATX_MNT_ID 0x00001000U
@@ -173,7 +176,7 @@ static int verify_relative_link_create(const char *directory) {
     /* Reuse the verified tmpfs root and its temporary directory. */
     char alias[64], requested[80], installed[80], data[4];
     snprintf(alias, sizeof(alias), "%s-link", directory);
-    snprintf(requested, sizeof(requested), "%s/linked", alias + 1);
+    snprintf(requested, sizeof(requested), "./%s/linked", alias + 1);
     snprintf(installed, sizeof(installed), "%s/linked", directory);
 
     int root = open("/", O_PATH | O_DIRECTORY);
@@ -186,9 +189,9 @@ static int verify_relative_link_create(const char *directory) {
         close(root);
         return 1;
     }
-    const struct {
+    struct {
         uint64_t flags, mode, resolve;
-    } how = {O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW, 0600, RESOLVE_BENEATH};
+    } how = {O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW, 0600, RESOLVE_BENEATH | RESOLVE_NO_XDEV};
     int created = syscall(SYS_openat2, root, requested, &how, sizeof(how));
     int reopened = -1, failed = 1;
     if (created < 0) {
@@ -201,7 +204,17 @@ static int verify_relative_link_create(const char *directory) {
             memcmp(data, "link", sizeof(data)) != 0) {
             fprintf(stderr, "child: FAIL read back relative create via its resolved directory\n");
         } else {
-            failed = 0;
+            how.flags = O_CREAT | O_TRUNC | O_RDWR | O_NOFOLLOW;
+            int truncated = syscall(SYS_openat2, root, requested, &how, sizeof(how));
+            struct stat held, selected;
+            if (truncated < 0 || fstat(reopened, &held) < 0 || fstat(truncated, &selected) < 0 ||
+                held.st_dev != selected.st_dev || held.st_ino != selected.st_ino ||
+                held.st_size != 0 || selected.st_size != 0) {
+                fprintf(stderr, "child: FAIL truncate the existing selected file\n");
+            } else {
+                failed = 0;
+            }
+            if (truncated >= 0 && close(truncated) < 0) failed = 1;
         }
     }
     if (created >= 0) {
