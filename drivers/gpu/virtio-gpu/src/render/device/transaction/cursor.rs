@@ -78,11 +78,7 @@ pub(super) fn append(
                     return Err(DisplayError::Unsupported);
                 };
                 let resource = resource_id(image, resources)?;
-                let position = coordinates(state.position)?;
-                let hotspot = coordinates(state.hotspot)?;
-                if hotspot.iter().any(|&value| value >= SIDE) {
-                    return Err(DisplayError::InvalidState);
-                }
+                let hotspot = hotspot(state.hotspot)?;
                 steps.push_back(Step::Upload {
                     resource: image.resource,
                     byte_len,
@@ -100,7 +96,7 @@ pub(super) fn append(
                 steps.push_back(Step::Cursor(CursorCommand::Update {
                     scanout,
                     resource,
-                    position,
+                    position: [state.position.x, state.position.y],
                     hotspot,
                 }));
                 layer.config = LayerConfig::Cursor {
@@ -118,7 +114,7 @@ pub(super) fn append(
                     steps.push_back(Step::Cursor(CursorCommand::Move {
                         scanout,
                         resource,
-                        position: coordinates(point)?,
+                        position: [point.x, point.y],
                     }));
                     state.position = point;
                 }
@@ -134,12 +130,11 @@ pub(super) fn append(
     Ok(())
 }
 
-fn coordinates(point: Point) -> Result<[u32; 2], DisplayError> {
-    // Match the display coordinates passed by the Linux virtio_gpu plane.
-    // Reject unsupported left/top clipping instead of wrapping negatives.
-    let x = u32::try_from(point.x).map_err(|_| DisplayError::Unsupported)?;
-    let y = u32::try_from(point.y).map_err(|_| DisplayError::Unsupported)?;
-    Ok([x, y])
+fn hotspot(point: Point) -> Result<[u32; 2], DisplayError> {
+    if !(0..SIDE as i32).contains(&point.x) || !(0..SIDE as i32).contains(&point.y) {
+        return Err(DisplayError::InvalidState);
+    }
+    Ok([point.x as u32, point.y as u32])
 }
 
 fn resource_id(

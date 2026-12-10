@@ -36,9 +36,6 @@ const DISPLAY_TIMEOUT_NS: u64 = 5_000_000_000;
 // At most one uploading primary per scanout; keep retention bounded even
 // when a transport reports more outputs than can upload concurrently.
 pub(super) const DISPLAY_LEASE_LIMIT: NonZeroUsize = NonZeroUsize::new(16).unwrap();
-// Some backends expose no independent old-cursor access retirement proof.
-// Cap the number of replaced/hide usages retained until device reset.
-const CURSOR_RETIRE_LIMIT: usize = 32;
 const PRIMARY: u8 = 1;
 const CURSOR: u8 = 2;
 const ROUTE: u8 = 4;
@@ -141,7 +138,6 @@ struct Plan {
     uploads: [Option<u64>; 2],
     new_use: bool,
     new_cursor_use: bool,
-    retire_cursor: Option<(DisplayImageId, ImageUseId)>,
 }
 
 pub(super) struct Engine {
@@ -153,7 +149,6 @@ pub(super) struct Engine {
     pending: Vec<Pending>,
     reported_lost: bool,
     unconfirmed_stop: Option<ResetUnconfirmed>,
-    retired_cursor: Vec<(DisplayImageId, ImageUseId)>,
 }
 
 impl Engine {
@@ -245,7 +240,6 @@ impl Engine {
             pending: Vec::with_capacity(outputs.len() * 2),
             reported_lost: false,
             unconfirmed_stop: None,
-            retired_cursor: Vec::with_capacity(CURSOR_RETIRE_LIMIT + outputs.len()),
         }
     }
 
@@ -304,11 +298,40 @@ impl Engine {
                     || (job.plan.lanes & CURSOR != 0
                         && cursor::usage(target.cursor).is_some_and(|(image, _)| image == id))
             })
-            || self.retired_cursor.iter().any(|&(image, _)| image == id)
     }
 }
 
 impl<H: Hal + 'static, T: Transport + Send + 'static> VirtIoGpuDevice<H, T> {
+    /// Binds cursor retirement semantics to this owner before transactional
+    /// display is selected. Without this binding the cursor plane is omitted.
+    ///
+    /// Returns `Unsupported` without a usable cursor queue, `Busy` after
+    /// transactional display selection, or `DeviceLost` after stop or loss.
+    ///
+    /// # Safety
+    ///
+    /// The caller must verify that this exact device instance, for the whole
+    /// owner lifetime, applies each cursor command before returning its used
+    /// descriptor. In particular, a replacement must finish reading the new
+    /// image, and replacement or hide must end all access by that scanout's
+    /// cursor to the old image, before returning the descriptor. This includes
+    /// accesses deferred to a display frontend or to a migration destination.
+    /// The driver uses that guarantee to release the old image use. PCI IDs,
+    /// negotiated features and the mere existence of a doorbell do not prove it.
+    pub unsafe fn bind_cursor_copy_completion(&mut self) -> Result<(), DisplayError> {
+        if self.lost || self.raw.is_reset() {
+            return Err(DisplayError::DeviceLost);
+        }
+        if self.transactions.is_some() {
+            return Err(DisplayError::Busy);
+        }
+        if !self.raw.has_cursor_queue() {
+            return Err(DisplayError::Unsupported);
+        }
+        self.cursor_copy_completion = true;
+        Ok(())
+    }
+
     /// Selects the transactional display face before any legacy display commit
     /// or resource creation. This selection is permanent for this device owner.
     /// Schedule display service after acceptance and thereafter on queue
@@ -319,7 +342,11 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> VirtIoGpuDevice<H, T> {
         self.transaction_ready_for_enable()?;
         if self.transactions.is_none() {
             let id = new_token().map_err(|_| DisplayError::OutOfMemory)?;
-            self.transactions = Some(Engine::new(id, &self.outputs, self.raw.has_cursor_queue()));
+            self.transactions = Some(Engine::new(
+                id,
+                &self.outputs,
+                self.cursor_copy_completion && self.raw.has_cursor_queue(),
+            ));
         }
         Ok(self)
     }
@@ -539,11 +566,8 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> DisplayController for Virt
                     Ok(false) => index += 1,
                     Ok(true) => {
                         let job = engine.pending.swap_remove(index);
-                        let old = engine.scanout(job.plan.index).usage();
+                        let before = engine.scanout(job.plan.index);
                         engine.apply(job.plan.index, job.plan.lanes, job.plan.target);
-                        if let Some(retired) = job.plan.retire_cursor {
-                            engine.retired_cursor.push(retired);
-                        }
                         sink.publish(DisplayEvent::CommitCompleted(Completion {
                             operation: job.operation,
                             result: Ok(CommitId::new(job.operation.sequence.get())),
@@ -551,9 +575,20 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> DisplayController for Virt
                         // The old primary is no longer bound: changing it
                         // required a successful fenced SET_SCANOUT(_BLOB).
                         // Any transient guest upload was detached separately.
-                        if let Some(old) = old
+                        if let Some(old) = before.usage()
                             && job.plan.lanes & PRIMARY != 0
                             && Some(old) != job.plan.target.usage()
+                        {
+                            sink.publish(DisplayEvent::Retired(old));
+                        }
+                        // A cursor plane exists only for a bound backend.
+                        // Its matching UPDATE/HIDE used element, already
+                        // consumed by advance(), also proves the old cursor
+                        // access has ended. A Move preserves the use.
+                        if job.plan.lanes & CURSOR != 0
+                            && let Some((_, old)) = cursor::usage(before.cursor)
+                            && cursor::usage(job.plan.target.cursor).map(|(_, usage)| usage)
+                                != Some(old)
                         {
                             sink.publish(DisplayEvent::Retired(old));
                         }
@@ -614,9 +649,6 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> DisplayController for Virt
                     }
                     scanout.reset_bindings();
                     engine.apply(index, PRIMARY | CURSOR | ROUTE, scanout);
-                }
-                for (_, usage) in engine.retired_cursor.drain(..) {
-                    sink.publish(DisplayEvent::Retired(usage));
                 }
                 engine.images.clear();
                 self.resources.clear();

@@ -5,14 +5,13 @@ Focused, `no_std` VirtIO GPU protocol core for TGOSKits.
 This crate carries only the virtio-gpu control protocol that the current display stack drives: the
 2D display/framebuffer path and the virgl 3D path (capset, context, `RESOURCE_CREATE_3D`,
 `TRANSFER_*_HOST_3D`, `SUBMIT_3D` and `RESOURCE_CREATE_BLOB`). Upstream `virtio-drivers` ships a
-fuller GPU driver; EDID, the cursor queue and the multi-scanout helpers are intentionally left out
-because nothing in this workspace calls them and the display stack above this crate owns those
-semantics.
+fuller GPU driver; this crate also provides an optional independent cursor queue. Transactional
+display exposes cursor planes only for a backend with proven cursor completion semantics.
 
-Transport access, virtqueue handling and DMA mapping are not reimplemented here. The device is built
-on the published `virtio-drivers = 0.13.0` surface (`Hal`, `Transport`, `VirtQueue`, the config-space
-macros and `Error`); this crate adds the domain types, the wire encoding and the response
-validation. The base protocol has no dependency on `rdif-display`; the optional `render` feature adds
+Transport access, the control queue and DMA allocation use the published `virtio-drivers = 0.13.0`
+surface (`Hal`, `Transport`, `VirtQueue`, the config-space macros and `Error`). Cursor commands use
+a separate split ring with one read-only descriptor each. The base protocol has no dependency on
+`rdif-display`; the optional `render` feature adds
 managed VirtIO resources and the native display transaction implementation. Neither mode depends
 on `rdrive`, StarryOS, ArceOS or the Linux DRM UAPI.
 
@@ -72,3 +71,28 @@ guard 并在锁外安排重试或停机；`DeviceLost` 本身不授权释放。
 本入口不处理 MAP 或 CREATE 的未知结果。旧 `CREATE_BLOB` 不交付逐请求结果，不能用本入口推断
 失败 CREATE 的 backing 已安全；后续迁移需要在 CREATE 发布前接受并持有 backing，公开真实
 CREATE 结果，并以匹配清理或确认 reset 收回。不要用旧同步 reset 作为该迁移的回收入口。
+
+## 事务光标（`render`，#3170）
+
+- `VirtIoGpu::new_with_cursor(transport, monotonic_ns)` 只建立队列。PCI 接线需要现代 VirtIO、
+  非空 queue 1、有效的 queue 1 doorbell、coherent DMA、至少一个 scanout 和可用完成中断；任务侧
+  在接受工作后以及共享 IRQ/截止时间触发时调用事务显示 `service`。
+- 只有探测层能把经核实的后端语义绑定到当前 transport 实例时，才在 `enable_transaction_display`
+  前对同一个 `VirtIoGpuDevice` 调用 `bind_cursor_copy_completion`。该实例必须先实际处理命令，再
+  归还描述符；Set 的读取须已完成，替换和 Hide 后旧光标不得再访问原图。普通 PCI 探测不作此
+  承诺，因此即使 queue 1 可用，也不公布事务光标层。不能用 PCI ID、VirtIO feature 或 BDF 单独
+  推断后端；部署方需要把经审计的宿主构建与设备模型绑定到该实例，并排除迁移/替换导致的语义漂移。
+- KMS 在启用事务显示后，使用同一 owner 的 `display_image_from_resource(BufferHandle, &ImageLayout)`
+  创建光标视图。支持已附 backing 的 64×64 线性 `ARGB8888` 2D 资源（单平面、offset 0、stride
+  256）；不接受 Blob、纹理或主平面的 `ImageMapping` 导入。Set 在活动输出的本地坐标指定图像
+  左上角、同时指定图内热点。坐标按有符号 32 位小端编码；Set 等本次 fenced 上传成功才发
+  UPDATE，Move 只发 cursorq 命令且沿用原图像 use，Hide 使用 resource ID 0。
+- 匹配的替换或 Hide 完成后发布 `Retired`；不发布 `Presented`。`Retired` 仅结束该光标 use，
+  不等于释放图像视图、销毁资源或结束其他显示/渲染用途。fenced `RESOURCE_UNREF` 确认销毁对应
+  资源，不是 cursorq 的屏障；即使资源 ID 不复用，也不能靠它确认延后处理的 cursor 命令，
+  更不能替换或隐藏时销毁 KMS 仍拥有的资源。
+- 可审计的实例候选是 [`QEMU v10.2.0` 的内置 2D 设备](https://github.com/qemu/qemu/blob/v10.2.0/hw/display/virtio-gpu.c)：
+  `virtio_gpu_update_cursor_data` 拷贝像素到 `current_cursor`，`update_cursor` 更新状态，
+  `virtio_gpu_handle_cursor` 此后才 `virtqueue_push`，且迁移恢复使用的是当前光标的资源 ID。
+  这不是 VirtIO 通用保证，也不涵盖同 PCI ID 的其他实现。超时、队列异常或停止请求均不构成退休
+  证据；未读回 reset 状态 0 时须保留 owner 和资源，并在锁外安排后续 `service`。

@@ -9,7 +9,7 @@ use core::{
 use virtio_drivers::{BufferDirection, Hal, PAGE_SIZE, transport::Transport};
 use zerocopy::{
     Immutable, IntoBytes,
-    byteorder::little_endian::{U32, U64},
+    byteorder::little_endian::{I32, U32, U64},
 };
 
 use crate::{Error, dma::Dma};
@@ -40,8 +40,8 @@ pub enum CursorCommand {
         scanout: u32,
         /// Device resource containing the ready cursor image.
         resource: NonZeroU32,
-        /// Wire coordinates, after any display-layer clipping.
-        position: [u32; 2],
+        /// Signed scanout-relative coordinates of the image's top-left.
+        position: [i32; 2],
         /// Pixel within the 64×64 image.
         hotspot: [u32; 2],
     },
@@ -51,8 +51,8 @@ pub enum CursorCommand {
         scanout: u32,
         /// The currently visible resource. QEMU uses this field for visibility.
         resource: NonZeroU32,
-        /// Wire coordinates, after any display-layer clipping.
-        position: [u32; 2],
+        /// Signed scanout-relative coordinates of the image's top-left.
+        position: [i32; 2],
     },
     /// Hide the cursor using UPDATE_CURSOR with resource ID zero.
     Hide {
@@ -77,8 +77,8 @@ struct CursorRequest {
     // and padding. Cursor commands have no fence or rendering context.
     header_tail: [u8; 20],
     scanout: U32,
-    x: U32,
-    y: U32,
+    x: I32,
+    y: I32,
     position_padding: U32,
     resource: U32,
     hot_x: U32,
@@ -102,14 +102,7 @@ impl CursorRequest {
             } => (MOVE_CURSOR, scanout, resource.get(), position, [0; 2]),
             CursorCommand::Hide { scanout } => (UPDATE_CURSOR, scanout, 0, [0; 2], [0; 2]),
         };
-        // Do not accept negative coordinates cast to unsigned. Clipping and
-        // partly off-screen cursors belong to the display state machine.
-        if scanout >= scanout_count
-            || position
-                .into_iter()
-                .any(|value| i32::try_from(value).is_err())
-            || hotspot.into_iter().any(|value| value >= CURSOR_SIDE)
-        {
+        if scanout >= scanout_count || hotspot.into_iter().any(|value| value >= CURSOR_SIDE) {
             return Err(Error::InvalidParam);
         }
         Ok(Self {

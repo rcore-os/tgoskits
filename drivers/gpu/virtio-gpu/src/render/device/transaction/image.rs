@@ -88,6 +88,11 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> VirtIoGpuDevice<H, T> {
     /// transaction; the display fence does not order other context rings.
     /// Release the image view before destroying the resource.
     ///
+    /// A cursor Set requires a cursor plane and an attached 64×64, packed
+    /// linear ARGB8888 2D resource created on the same owner. The layout must
+    /// have one plane at offset zero with a 256-byte stride. Imported display
+    /// mappings, textures and blobs are not cursor images.
+    ///
     /// Retiring the view only stops its primary scanout use. It does not
     /// confirm `RESOURCE_UNMAP_BLOB` or `RESOURCE_UNREF`. Do not wire
     /// BAR-backed blob scanout into a runtime that recycles BAR slots on

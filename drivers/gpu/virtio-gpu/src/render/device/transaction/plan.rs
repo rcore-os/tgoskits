@@ -11,8 +11,8 @@ use rdif_display::transaction::{
 use rdif_image::FourCc;
 
 use super::{
-    CURSOR, CURSOR_RETIRE_LIMIT, ConnectionState, Engine, Image, ImageSource, PRIMARY, Plan, ROUTE,
-    Resource, ResourceKind, Step, cursor, image::UploadLease,
+    CURSOR, ConnectionState, Engine, Image, ImageSource, PRIMARY, Plan, ROUTE, Resource,
+    ResourceKind, Step, cursor, image::UploadLease,
 };
 use crate::{DisplayControl, Rect};
 
@@ -262,21 +262,6 @@ impl Engine {
         let next_cursor = cursor::usage(target.cursor);
         let cursor_changed =
             old_cursor.map(|(image, _)| image) != next_cursor.map(|(image, _)| image);
-        let retire_cursor = old_cursor.filter(|_| cursor_changed);
-        // Always permit hiding an already visible cursor. One additional
-        // retirement slot per scanout is reserved for that shutdown path.
-        if cursor_changed
-            && next_cursor.is_some()
-            && self.retired_cursor.len()
-                + self
-                    .pending
-                    .iter()
-                    .filter(|job| job.plan.retire_cursor.is_some())
-                    .count()
-                >= CURSOR_RETIRE_LIMIT
-        {
-            return Err(DisplayError::Busy);
-        }
         Ok(Plan {
             index,
             lanes,
@@ -285,7 +270,6 @@ impl Engine {
             uploads,
             new_use,
             new_cursor_use: cursor_changed && next_cursor.is_some(),
-            retire_cursor,
         })
     }
 
