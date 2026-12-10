@@ -10,7 +10,9 @@ args = [
     "-m",
     "8g",
     "-append",
-    "axvisor.vm_start=1,2,3,4",
+    # Start the other three guests at boot, but keep Zephyr prepared until
+    # ArceOS has reopened its pending lane and published the barrier marker.
+    "axvisor.vm_start=1,3,4 axvisor.vm_prepare=2",
 ]
 fail_regex = [
     "(?i)\\bpanic(?:ked)?\\b",
