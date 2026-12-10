@@ -91,6 +91,8 @@ getsid02
 getsockopt02
 getuid03
 getxattr01
+inotify_init1_01
+inotify_init1_02
 io_uring03
 kill05
 kill06

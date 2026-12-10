@@ -354,3 +354,17 @@ x86_64、AArch64、RISC-V 和 LoongArch 的试跑均为 30/32，新增项达到�
 
 `readlinkat01` 检查绝对、相对和空路径的链接目标，
 原生用例中的零长度、短缓冲区及 procfs 专用场景随本轮退出。
+
+## 文件打开、属主与子进程等待
+
+本轮在 `dev` 的 `874a771aba` 上继续迁移，撤下 6 个原生程序。
+文件打开、属主和等待用例复用共同清单中的 LTP 测试，已核对上一提交的四架构 CI 日志。
+新增 `inotify_init1_01`、`inotify_init1_02`，共同清单从 235 项增至 237 项。
+新增项在 x86_64、AArch64、RISC-V 和 LoongArch 均达到固定上游用例的完成门槛。
+继续使用现有 `qemu/system` 批次。旧用例中随迁移退出的断言逐项记入
+[迁移账本](migration.csv)。
+
+候选试跑结果如下。
+
+- `inotify04` 文件删除后读到的事件与预期不符。
+- `renameat202` `RENAME_EXCHANGE` 返回 `EOPNOTSUPP`，相关原生测试继续执行。

@@ -367,3 +367,7 @@ readlinkat01 12
 sched_setaffinity01 4
 # setpriority02: four invalid arguments and three permission checks.
 setpriority02 7
+# inotify_init1_01: two descriptors and their close-on-exec states.
+inotify_init1_01 4
+# inotify_init1_02: two descriptors and their nonblocking states.
+inotify_init1_02 4

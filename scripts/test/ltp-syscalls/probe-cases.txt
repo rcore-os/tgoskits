@@ -176,6 +176,7 @@ getxattr01
 init_module02
 inotify01
 inotify02
+inotify04
 inotify_init1_01
 inotify_init1_02
 io_destroy02
@@ -337,6 +338,7 @@ rename05
 rename06
 rename07
 renameat201
+renameat202
 rmdir01
 rmdir02
 rt_sigaction01
