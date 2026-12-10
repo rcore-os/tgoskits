@@ -1,0 +1,121 @@
+//! End-to-end tests for the dimension framework against the fake agent.
+//!
+//! Each test drives a real [`MockServer`] and a real fake-agent process through
+//! [`run_agent`], then asserts the real side effects the dimensions promise.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use harness_suite::{
+    adapter::manifest::AgentManifest,
+    core::{
+        dimension::{DimResult, Status},
+        run_shell,
+        runner::{RunOptions, run_agent},
+    },
+    mock::json::Json,
+};
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Unique temp directory removed when the test ends.
+struct TempRoot(PathBuf);
+
+impl TempRoot {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "harness-suite-dimensions-{}-{}",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path).expect("create temp root");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn fake_manifest() -> AgentManifest {
+    let text = include_str!("../../adapters/fake/adapter.json");
+    AgentManifest::parse(&Json::parse(text).expect("manifest json")).expect("fake manifest")
+}
+
+fn fake_adapter_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../adapters/fake")
+}
+
+fn suite_bin_dir() -> PathBuf {
+    Path::new(env!("CARGO_BIN_EXE_fake-agent"))
+        .parent()
+        .expect("fake-agent binary has a parent directory")
+        .to_path_buf()
+}
+
+/// Run exactly `dim` for the fake agent and return its single matrix row.
+fn run_fake_dimension(temp: &TempRoot, dim: &str) -> DimResult {
+    let manifest = fake_manifest();
+    let base = temp.path().join("base");
+    let mut results = run_agent(
+        &manifest,
+        &RunOptions {
+            adapter_dir: &fake_adapter_dir(),
+            suite_bin_dir: &suite_bin_dir(),
+            base_workdir: &base,
+            only_dim: Some(dim),
+        },
+    );
+    assert_eq!(results.len(), 1, "expected exactly one result for {dim}");
+    results.remove(0)
+}
+
+#[test]
+fn d1_fs_fake_agent_edits_file_and_passes() {
+    let temp = TempRoot::new();
+    let result = run_fake_dimension(&temp, "D1_FS");
+
+    assert_eq!(result.id, "D1_FS");
+    assert_eq!(result.status, Status::Pass, "detail: {}", result.detail);
+    assert!(result.requests >= 5, "requests: {}", result.requests);
+    assert_eq!(result.tool_calls, 4);
+    assert_eq!(result.tool_results, 4);
+    assert_eq!(result.tool_errors, 0);
+
+    let path = temp
+        .path()
+        .join("base")
+        .join("D1_FS")
+        .join("work")
+        .join("d1.txt");
+    let bytes = fs::read(&path).expect("d1.txt exists on disk");
+    assert_eq!(bytes, "你好\n".as_bytes());
+}
+
+#[test]
+fn d2_shell_fake_agent_compiles_and_runs() {
+    let temp = TempRoot::new();
+    let result = run_fake_dimension(&temp, "D2_SHELL");
+
+    assert_eq!(result.id, "D2_SHELL");
+    assert_eq!(result.status, Status::Pass, "detail: {}", result.detail);
+    assert!(
+        result.detail.contains("HELLO"),
+        "detail should mention the artifact output: {}",
+        result.detail
+    );
+
+    let workdir = temp.path().join("base").join("D2_SHELL").join("work");
+    let output = run_shell(&workdir, "./hello").expect("run hello artifact");
+    assert!(output.status.success(), "artifact exit: {}", output.status);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "HELLO\n");
+}
