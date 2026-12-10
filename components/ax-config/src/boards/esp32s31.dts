@@ -1,0 +1,33 @@
+/dts-v1/;
+
+/ {
+    #address-cells = <1>;
+    #size-cells = <1>;
+    model = "ESP32-S31";
+    compatible = "espressif,esp32s31";
+
+    cpus {
+        #address-cells = <1>;
+        #size-cells = <0>;
+        timebase-frequency = <320000000>;
+
+        cpu@1 {
+            device_type = "cpu";
+            reg = <1>;
+            status = "okay";
+            compatible = "riscv";
+        };
+    };
+
+    memory@50000000 {
+        device_type = "memory";
+        reg = <0x50000000 0x00e78000>;
+    };
+
+    interrupt-controller@10a01000 {
+        compatible = "riscv,clic";
+        reg = <0x10a01000 0x00001000>;
+        interrupt-controller;
+        #interrupt-cells = <1>;
+    };
+};

@@ -12,6 +12,7 @@ pub mod features;
 
 mod aka_00_sg2002;
 mod asus_nuc15crh_x86_64;
+mod esp32s31;
 mod jl_lsgd2k10;
 mod k230_canmv;
 mod licheerv_nano_sg2002;
@@ -31,6 +32,7 @@ mod visionfive2;
 
 pub use aka_00_sg2002::AKA_00_SG2002;
 pub use asus_nuc15crh_x86_64::ASUS_NUC15CRH_X86_64;
+pub use esp32s31::ESP32S31;
 pub use jl_lsgd2k10::JL_LSGD2K10;
 pub use k230_canmv::K230_CANMV;
 pub use licheerv_nano_sg2002::LICHEERV_NANO_SG2002;
