@@ -5,7 +5,7 @@
 `apps/starry/nixos/flake.nix` 的 `mkRootfs` 生成 `/init` 链接；块根默认候选
 不包含该路径，NixOS 的 `qemu-x86_64.toml` 必须通过 `cmdline = "init=/init"`
 显式选择它。普通应用由 `ostool` 在 ESP 写入 `EFI/BOOT/cmdline.txt`，
-独立 `nixos-tests/starryos/launch-vm.py::prepare_launch_plan()` 也从共享配置
+独立 `test-suit/starryos/nixos/launch-vm.py::prepare_launch_plan()` 也从共享配置
 读取该字段并写入自己的 ESP；`someboot::efi_stub::load_efi_payload()` 在没有
 UEFI load options 时读取该文件。排查候选入口 panic 时先检查实际 ESP
 及 `init_options()` 收到的参数，不给所有块根添加 NixOS 专用默认路径。

@@ -160,6 +160,9 @@ def resolve_suite_selections(
 
     for rendered_path in sorted(set(changed_paths)):
         path = Path(rendered_path)
+        # The Starry NixOS flake has its own manual runner.
+        if _is_prefix(path, SUITE_ROOTS["starry"] / "nixos"):
+            continue
         path_selections = _selections_for_path(
             workspace_root,
             registrations,
