@@ -13,7 +13,7 @@ extern crate alloc;
 use alloc::{boxed::Box, vec::Vec};
 use core::{mem::ManuallyDrop, num::NonZeroUsize, ptr::NonNull};
 
-use dma_api::{DeviceDma, DmaAccessError, DmaDirection, DmaMapping};
+use dma_api::{DeviceDma, DmaAccessError, DmaDirection, DmaMapping, DmaMappingBacking};
 use rdif_base::DriverGeneric;
 use rdif_blit::{
     BlitCapabilities, BlitCompletion, BlitDevice, BlitError, BlitOperation, BlitSubmission,
@@ -217,6 +217,31 @@ impl RockchipRga {
         align: usize,
         direction: DmaDirection,
     ) -> core::result::Result<DmaMapping, BlitError> {
+        self.native_blit()?
+            .allocate(len, align, direction)
+            .map_err(native_blit::mapping_error)
+    }
+
+    /// Adopt an existing zero-copy mapping into the selected RGA2 generation.
+    /// This checks the DMA domain, coherency, and address constraints; it does
+    /// not publish a command or reserve device access.
+    ///
+    /// # Safety
+    ///
+    /// `backing` must satisfy [`DmaMappingBacking`] for the real RGA2 device.
+    /// All CPU aliases and other devices that can reach the same storage
+    /// must participate in its access gate. A pinned fd, physical address,
+    /// or persistent userspace mapping by itself is not a valid provider.
+    pub unsafe fn import_blit_mapping(
+        &mut self,
+        backing: Box<dyn DmaMappingBacking>,
+    ) -> core::result::Result<DmaMapping, BlitError> {
+        // SAFETY: the caller provides the mapping and exclusion guarantees of
+        // DmaMappingBacking for this device. The pool verifies its metadata.
+        unsafe { self.native_blit()?.import(backing) }.map_err(native_blit::mapping_error)
+    }
+
+    fn native_blit(&mut self) -> core::result::Result<&NativeBlit, BlitError> {
         let dma = self.dma.clone();
         let core = self.rga2_mut().ok_or(BlitError::Unsupported)?;
         if core.state == CoreState::Offline {
@@ -225,15 +250,7 @@ impl RockchipRga {
         if core.native.is_none() {
             core.native = Some(NativeBlit::new(dma)?);
         }
-        core.native
-            .as_ref()
-            .ok_or(BlitError::Mapping)?
-            .allocate(len, align, direction)
-            .map_err(|error| match error {
-                DmaAccessError::Dma(dma_api::DmaError::NoMemory) => BlitError::NoMemory,
-                DmaAccessError::Closed => BlitError::Offline,
-                _ => BlitError::Mapping,
-            })
+        core.native.as_ref().ok_or(BlitError::Mapping)
     }
 
     /// Mark an operation whose caller-supplied deadline expired as failed.

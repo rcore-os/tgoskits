@@ -1,5 +1,6 @@
 //! RGA2 direct-DMA submission over the shared image and access contracts.
 
+use alloc::boxed::Box;
 use core::{
     num::{NonZeroU64, NonZeroUsize},
     ops::Range,
@@ -8,7 +9,7 @@ use core::{
 
 use dma_api::{
     DeviceDma, DmaAccessError, DmaAccessId, DmaAccessPool, DmaDirection, DmaDomainId, DmaError,
-    DmaMapping,
+    DmaMapping, DmaMappingBacking,
 };
 use rdif_blit::{
     BlitCompletion, BlitError, BlitOperation, BlitSubmission, Completion, OperationId, Submission,
@@ -62,13 +63,17 @@ impl From<DmaAccessError> for AdmitError {
     fn from(error: DmaAccessError) -> Self {
         match error {
             DmaAccessError::Busy => Self::Busy,
-            DmaAccessError::Dma(DmaError::NoMemory) => Self::Reject(BlitError::NoMemory),
-            DmaAccessError::IdExhausted => Self::Reject(BlitError::IdExhausted),
-            DmaAccessError::Closed | DmaAccessError::Quarantined => {
-                Self::Reject(BlitError::Offline)
-            }
-            _ => Self::Reject(BlitError::Mapping),
+            error => Self::Reject(mapping_error(error)),
         }
+    }
+}
+
+pub(super) fn mapping_error(error: DmaAccessError) -> BlitError {
+    match error {
+        DmaAccessError::Dma(DmaError::NoMemory) => BlitError::NoMemory,
+        DmaAccessError::IdExhausted => BlitError::IdExhausted,
+        DmaAccessError::Closed | DmaAccessError::Quarantined => BlitError::Offline,
+        _ => BlitError::Mapping,
     }
 }
 
@@ -102,6 +107,16 @@ impl NativeBlit {
         direction: DmaDirection,
     ) -> Result<DmaMapping, DmaAccessError> {
         self.pool.allocate_mapping(len, align, direction)
+    }
+
+    /// # Safety
+    /// The caller has established the real mapping and exclusion contract.
+    pub(super) unsafe fn import(
+        &self,
+        backing: Box<dyn DmaMappingBacking>,
+    ) -> Result<DmaMapping, DmaAccessError> {
+        // SAFETY: supplied by the caller for this hardware owner.
+        unsafe { self.pool.import_mapping(backing) }
     }
 
     pub(super) fn quarantined_accesses(&self) -> usize {
