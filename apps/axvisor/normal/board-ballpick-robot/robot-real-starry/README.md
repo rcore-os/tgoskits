@@ -190,27 +190,9 @@ echo $?
 
 演示检查实际识球、模拟抓放、三轮停车反馈和机械臂回到 `CARRY`。帧率只供观察。首轮执行失败时，程序恢复到 `CARRY` 后重试一次。看到 `[ROBOT_DEMO] RESULT=PASS attempts=1` 或 `attempts=2`，并确认退出码为 `0`，即可按 `Ctrl+X`、`h` 返回 AxVisor，再按 `Ctrl+A`、`x` 释放板卡。
 
-## 8. 自动测试
+## 8. 配置说明
 
-CI 使用 `run_single_pick_ci_once.sh 28.0` 执行有限流程，检查两个性能窗口、执行器反馈
-和安全停止；`28.0` 是测试帧率门槛。该流程用于测试，可能使用模拟球就绪条件。
-需要运行自动测试时，按测试要求架空车轮，并从工作站仓库根目录执行：
-
-```bash
-cargo xtask axvisor app board -g normal \
-  -t board-ballpick-robot/robot-real-starry \
-  --board-type <板卡类型> --server <服务地址> --port <端口>
-```
-
-测试先匹配启动器最终的 `[ROBOT_CI] RESULT=PASS attempts=1/2`，再等待
-`ROBOT_CHECK_EXIT=0`。后者只在启动器正常返回且 `sync` 完成后输出；任一步非零退出
-都会输出非零状态并使检查失败，等待受配置中的 900 秒总超时约束。不能只凭发送了
-`sync` 命令就结束会话。上述标记和外层退出码为 0 同时满足才通过，仍不代表实际
-抓球成功。自动测试期间不要同时运行完整捡球程序。
-
-## 9. 配置说明
-
-交互配置与自动配置分别负责人工会话和自动判定，使用同一份宿主构建输入及客户机定义：
+交互启动使用以下宿主构建配置和客户机定义。
 
 | 文件 | 作用 |
 | --- | --- |
@@ -218,8 +200,3 @@ cargo xtask axvisor app board -g normal \
 | [guest.toml](guest.toml) | 客户机内核、独立根盘、CPU、内存和设备分配 |
 | [configs/starry-guest-build.toml](configs/starry-guest-build.toml) | 单 CPU StarryOS 客户机构建，Error 日志及机器人功能项 |
 | [configs/uboot-shell.toml](configs/uboot-shell.toml) | 保留人工串口会话，不注入业务命令 |
-| [smoke/guest-builds.toml](smoke/guest-builds.toml) | 自动用例在宿主构建前准备专用 StarryOS 客户机内核 |
-| [smoke/board-orangepi-5-plus-robot-real-starry.toml](smoke/board-orangepi-5-plus-robot-real-starry.toml) | 板型、启动参数、自动业务命令与结果判定 |
-
-AxVisor Nightly 的 `test-orangepi-5-plus-robot-real-axvisor-starryos` 调用本应用，修改控制入口、
-板端资源路径或通过条件时，需同步核对自动配置和本文档。
