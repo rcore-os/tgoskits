@@ -436,6 +436,105 @@ fn multi_component_terminal_open_admits_only_plain_root_descent() {
 
 #[cfg(feature = "vfs")]
 #[test]
+fn beneath_terminal_open_admits_plain_descent_from_mount_root_dirfd() {
+    let root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
+    let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 1000, 1000);
+    let first = root.create("first", CreateSpec::Directory, attr).unwrap();
+    let parent = first.create("second", CreateSpec::Directory, attr).unwrap();
+    let fs = FsContext::new(root.clone())
+        .unwrap()
+        .with_dirfd(root)
+        .unwrap();
+    let mut options = regular_create();
+    options.create_new(true);
+    let open = |path, flags, policy: &TerminalOpenPolicy| {
+        options.open_with_options_and_status(&fs, path, policy, flags, fs.link_resolver().as_mut())
+    };
+
+    for (path, name, flags, searches) in [
+        (
+            "first/second/admitted",
+            "admitted",
+            ResolveFlags::BENEATH,
+            9,
+        ),
+        ("first/./second/dot", "dot", ResolveFlags::BENEATH, 6),
+        (
+            "first/second/mixed",
+            "mixed",
+            ResolveFlags::BENEATH | ResolveFlags::NO_XDEV,
+            6,
+        ),
+    ] {
+        let policy = TerminalOpenPolicy::default();
+        let ControlFlow::Continue((opened, created)) = open(path, flags, &policy).unwrap() else {
+            panic!("expected a filesystem open");
+        };
+        assert!(created);
+        assert!(
+            opened
+                .into_file()
+                .unwrap()
+                .location()
+                .ptr_eq(&parent.lookup_no_follow(name).unwrap())
+        );
+        // Only admission repeats the terminal search across the held chain.
+        assert_eq!(*policy.searches.lock().unwrap(), searches, "{path}");
+    }
+
+    let policy = TerminalOpenPolicy::default();
+    assert!(matches!(
+        open("/first/second/absolute", ResolveFlags::BENEATH, &policy),
+        Err(VfsError::CrossesDevices)
+    ));
+    assert!(matches!(
+        parent.lookup_no_follow("absolute"),
+        Err(VfsError::NotFound)
+    ));
+}
+
+#[cfg(feature = "vfs")]
+#[test]
+fn beneath_terminal_open_retains_final_link_check_after_unsupported() {
+    let filesystem = completion_fault_filesystem(true);
+    let root = Mountpoint::new_root(&filesystem).root_location();
+    let backend = root.entry().downcast::<CompletionFaultDir>().unwrap();
+    let branch = DirEntry::new_dir(
+        |this| {
+            DirNode::new(CompletionFaultDir::new(
+                backend.fs.clone(),
+                this,
+                backend.gate.clone(),
+            ))
+        },
+        Reference::new(Some(root.entry().clone()), String::from("branch")),
+    );
+    let child = branch.downcast::<CompletionFaultDir>().unwrap();
+    child.state.lock().unwrap().uncacheable_late_link = true;
+    backend.state.lock().unwrap().branch = Some(branch.downgrade());
+
+    let fs = FsContext::new(root).unwrap();
+    let policy = TerminalOpenPolicy::default();
+    assert!(matches!(
+        regular_create().open_with_options_and_status(
+            &fs,
+            "branch/late-link",
+            &policy,
+            ResolveFlags::BENEATH,
+            fs.link_resolver().as_mut(),
+        ),
+        Err(VfsError::FilesystemLoop)
+    ));
+    // Initial parent searches only: no admission policy or second path walk.
+    assert_eq!(*policy.searches.lock().unwrap(), 3);
+    let state = child.state.lock().unwrap();
+    // Pure lookup, unsupported slot reservation, then the old checked lookup.
+    assert_eq!(state.late_link_cache_checks, 3);
+    assert_eq!(state.attempts, 0);
+}
+
+#[cfg(feature = "vfs")]
+#[test]
 fn terminal_walk_uses_non_certified_visible_components_once() {
     let options = regular_create();
     for kind in [
@@ -641,6 +740,10 @@ struct CompletionFaultState {
     #[cfg(feature = "vfs")]
     saw_missing_link: bool,
     #[cfg(feature = "vfs")]
+    uncacheable_late_link: bool,
+    #[cfg(feature = "vfs")]
+    late_link_cache_checks: usize,
+    #[cfg(feature = "vfs")]
     branch: Option<WeakDirEntry>,
     #[cfg(feature = "vfs")]
     branch_lookups: usize,
@@ -653,24 +756,30 @@ fn completion_fault_filesystem(ordered: bool) -> Filesystem {
         0,
         move |fs| {
             let gate = ordered.then(|| Arc::new(ax_sync::Mutex::new(())));
-            Arc::new(move |this| {
-                Arc::new(CompletionFaultDir {
-                    node: SimpleFsNode::new(
-                        fs.clone(),
-                        NodeType::Directory,
-                        NodePermission::from_bits_truncate(0o777),
-                    ),
-                    fs: fs.clone(),
-                    this,
-                    gate: gate.clone(),
-                    state: Mutex::default(),
-                })
-            })
+            Arc::new(move |this| CompletionFaultDir::new(fs.clone(), this, gate.clone()))
         },
     )
 }
 
 impl CompletionFaultDir {
+    fn new(
+        fs: Arc<SimpleFs>,
+        this: WeakDirEntry,
+        gate: Option<Arc<ax_sync::Mutex<()>>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            node: SimpleFsNode::new(
+                fs.clone(),
+                NodeType::Directory,
+                NodePermission::from_bits_truncate(0o777),
+            ),
+            fs,
+            this,
+            gate,
+            state: Mutex::default(),
+        })
+    }
+
     fn entry(&self, file: Arc<SimpleFile>) -> DirEntry {
         DirEntry::new_file(
             FileNode::new(file),
@@ -755,6 +864,12 @@ impl DirNodeOps for CompletionFaultDir {
         // Count VFS lookups even when the backing entry is already cached.
         if name == "branch" {
             self.state.lock().unwrap().branch_lookups += 1;
+        } else if name == "late-link" {
+            let mut state = self.state.lock().unwrap();
+            if state.uncacheable_late_link {
+                state.late_link_cache_checks += 1;
+                return false;
+            }
         }
         true
     }

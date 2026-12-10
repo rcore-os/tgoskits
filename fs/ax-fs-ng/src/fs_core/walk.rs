@@ -6,7 +6,7 @@ use axfs_ng_vfs::{
     path::{Component, Path},
 };
 #[cfg(feature = "vfs")]
-use axfs_ng_vfs::{MountNamespace, TerminalAncestor, TerminalSlotError};
+use axfs_ng_vfs::{MountNamespace, PinnedLocation, TerminalAncestor, TerminalSlotError};
 
 use super::{FsContext, SYMLINKS_MAX, context::SearchObserver};
 
@@ -110,6 +110,16 @@ pub(crate) trait WalkEnd {
     fn observes_create_ancestry(&self) -> bool {
         false
     }
+
+    #[cfg(feature = "vfs")]
+    fn observes_beneath_create_ancestry(&self) -> bool {
+        false
+    }
+
+    #[cfg(feature = "vfs")]
+    fn lookup_beneath_create(&mut self, terminal: &TerminalName<'_>) -> VfsResult<FinalLookup> {
+        self.lookup(terminal.parent(), &terminal.name, false)
+    }
 }
 
 pub(super) struct Lookup;
@@ -124,6 +134,9 @@ pub(crate) enum FinalLookup {
     Created(Location),
     // The endpoint observed a missing final name that accepts creation.
     Missing,
+    // The name was published under terminal admission, not a walk result to recheck.
+    #[cfg(feature = "vfs")]
+    AdmittedCreate(PinnedLocation),
 }
 
 /// The actual parent and spelling used for a terminal lookup.
@@ -136,18 +149,18 @@ pub(crate) struct TerminalName<'ctx> {
 
 #[cfg(feature = "vfs")]
 pub(crate) struct RootAncestry<'path> {
-    snapshot: &'path FsContext,
+    start: DirectFromSnapshot<'path>,
     pub(crate) edges: Vec<TerminalAncestor<'path>>,
 }
 
 #[cfg(feature = "vfs")]
 impl<'path> RootAncestry<'path> {
     pub(crate) fn start(&self) -> &'path Location {
-        self.snapshot.root_dir()
+        self.start.location()
     }
 
     pub(crate) fn namespace(&self) -> &'path Arc<MountNamespace> {
-        self.snapshot.mount_namespace()
+        self.start.namespace()
     }
 
     fn lookup_component(
@@ -198,7 +211,7 @@ pub(crate) enum DirectFromSnapshot<'ctx> {
 }
 
 impl<'ctx> DirectFromSnapshot<'ctx> {
-    fn location(&self) -> &Location {
+    fn location(self) -> &'ctx Location {
         match self {
             Self::Root(snapshot) => snapshot.root_dir(),
             Self::Cwd(snapshot) => snapshot.current_dir(),
@@ -265,6 +278,8 @@ pub(crate) enum WalkTarget<'ctx> {
     },
     // A lookup observation, not permission to create.
     Missing(TerminalName<'ctx>),
+    #[cfg(feature = "vfs")]
+    AdmittedCreate(PinnedLocation),
 }
 
 impl WalkTarget<'_> {
@@ -276,6 +291,8 @@ impl WalkTarget<'_> {
                 newly_created,
             } => Ok((location, newly_created)),
             Self::Missing(_) => Err(VfsError::NotFound),
+            #[cfg(feature = "vfs")]
+            Self::AdmittedCreate(_) => unreachable!("lookup-only walks cannot admit creation"),
         }
     }
 }
@@ -356,6 +373,30 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
             return Err(VfsError::CrossesDevices);
         }
         Ok(())
+    }
+
+    #[cfg(feature = "vfs")]
+    fn beneath_create_start(&self, location: &Location) -> Option<RootAncestry<'ctx>> {
+        let cwd = self.context.current_dir();
+        let search_boundary = self
+            .context
+            .permission_boundary()
+            .unwrap_or_else(|| self.context.root_dir());
+        // Require the held start, its actual search cutoff, and the namespace
+        // mount root to agree. Do not infer any of these from the final parent.
+        (location.ptr_eq(cwd)
+            && cwd.ptr_eq(search_boundary)
+            && cwd.is_root_of_mount()
+            && Arc::ptr_eq(
+                cwd.mountpoint(),
+                &self.context.mount_namespace().root_mount(),
+            )
+            // A cover already present is not a change to an observed start.
+            && !cwd.is_mountpoint())
+        .then(|| RootAncestry {
+            start: DirectFromSnapshot::Cwd(self.context),
+            edges: Vec::new(),
+        })
     }
 
     pub(super) fn resolve<'walk>(
@@ -441,7 +482,7 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                                 )
                             {
                                 ancestry = Some(RootAncestry {
-                                    snapshot: self.context,
+                                    start: DirectFromSnapshot::Root(self.context),
                                     edges: Vec::new(),
                                 });
                             }
@@ -463,6 +504,14 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                     }
                     Component::Normal(name) => {
                         self.observer.search(&location)?;
+                        #[cfg(feature = "vfs")]
+                        if first
+                            && segment.tail.initial
+                            && self.flags == ResolveFlags::BENEATH
+                            && end.observes_beneath_create_ancestry()
+                        {
+                            ancestry = self.beneath_create_start(&location);
+                        }
                         let final_component = components.next().is_none();
                         // The iterator can normalize trailing slashes and dots.
                         // Only an unmodified last name can keep direct evidence.
@@ -470,8 +519,18 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                             direct = None;
                         }
                         #[cfg(feature = "vfs")]
-                        let original = if ancestry.is_some() {
-                            let original = segment.original_name(offset, name, final_component);
+                        let original = if let Some(chain) = &ancestry {
+                            // An explicit dirfd can be above the process
+                            // root. Do not extend DAC rechecks past the
+                            // earlier cutoff used by the actual search.
+                            let other_search_cutoff = self.flags == ResolveFlags::BENEATH
+                                && location.ptr_eq(self.context.root_dir())
+                                && !location.ptr_eq(chain.start());
+                            let original = if other_search_cutoff {
+                                None
+                            } else {
+                                segment.original_name(offset, name, final_component)
+                            };
                             if original.is_none() {
                                 ancestry = None;
                             }
@@ -481,10 +540,34 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                         };
                         let (next, new, observed) = if final_component && segment.tail.terminal {
                             let require_dir = segment.tail.required != DirectoryRequirement::None;
-                            match end.lookup(&location, name, require_dir)? {
+                            #[cfg(feature = "vfs")]
+                            let lookup = if self.flags == ResolveFlags::BENEATH
+                                && !require_dir
+                                && !segment.tail.follow
+                                && ancestry
+                                    .as_ref()
+                                    .is_some_and(|chain| !chain.edges.is_empty())
+                            {
+                                let terminal = TerminalName::new(location.clone(), name, None)
+                                    .with_root_ancestry(ancestry.take());
+                                end.lookup_beneath_create(&terminal)?
+                            } else {
+                                end.lookup(&location, name, require_dir)?
+                            };
+                            #[cfg(not(feature = "vfs"))]
+                            let lookup = end.lookup(&location, name, require_dir)?;
+                            match lookup {
                                 FinalLookup::Existing(loc) => (loc, false, false),
                                 FinalLookup::Observed(loc) => (loc, false, true),
                                 FinalLookup::Created(loc) => (loc, true, false),
+                                #[cfg(feature = "vfs")]
+                                FinalLookup::AdmittedCreate(pin) => {
+                                    // VFS held the ancestry and covers through publication.
+                                    // A later change cannot undo or restart that operation.
+                                    return Ok(ControlFlow::Continue(WalkTarget::AdmittedCreate(
+                                        pin,
+                                    )));
+                                }
                                 FinalLookup::Missing => {
                                     self.check_containment(&location)?;
                                     let terminal = TerminalName::new(location, name, direct);

@@ -475,6 +475,17 @@ impl OpenOptions {
                 newly_created,
                 ..
             }) => (location, newly_created),
+            #[cfg(feature = "vfs")]
+            ControlFlow::Continue(WalkTarget::AdmittedCreate(pin)) => {
+                return AdmittedTerminal {
+                    pin,
+                    newly_created: true,
+                    options: self,
+                    credentials,
+                }
+                .open()
+                .map(ControlFlow::Continue);
+            }
             ControlFlow::Continue(WalkTarget::Missing(terminal)) => {
                 self.open_name_checked(terminal.parent(), &terminal.name, credentials)?
             }
@@ -823,6 +834,36 @@ impl WalkEnd for CheckedCreateEnd<'_> {
 
     fn accepts_terminal(&self) -> bool {
         !self.options.directory
+    }
+
+    #[cfg(feature = "vfs")]
+    fn observes_beneath_create_ancestry(&self) -> bool {
+        self.options.creates_regular_without_following() && !self.options.path
+    }
+
+    #[cfg(feature = "vfs")]
+    fn lookup_beneath_create(&mut self, terminal: &TerminalName<'_>) -> VfsResult<FinalLookup> {
+        let directory = terminal.parent();
+        let name = &terminal.name;
+        let Some(chain) = terminal.root_ancestry() else {
+            return self.lookup(directory, name, false);
+        };
+        let observed = OpenEnd(self.options).lookup(directory, name, false)?;
+        if !matches!(observed, FinalLookup::Missing) {
+            return Ok(observed);
+        }
+        match self
+            .options
+            .create_terminal(chain.namespace(), terminal, self.credentials)
+        {
+            Ok(admitted) => Ok(FinalLookup::AdmittedCreate(admitted.pin)),
+            // Feed the legacy result back to this walk's normal final checks.
+            Err(TerminalSlotError::Unsupported) => self.lookup(directory, name, false),
+            Err(TerminalSlotError::Reobserve) => Err(VfsError::WouldBlock),
+            Err(TerminalSlotError::Rejected(error) | TerminalSlotError::Committed(error)) => {
+                Err(error)
+            }
+        }
     }
 }
 
