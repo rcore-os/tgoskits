@@ -16,7 +16,7 @@ use axfs_ng_vfs::{
     path::{Path, PathBuf},
 };
 #[cfg(feature = "vfs")]
-use axfs_ng_vfs::{MountNamespace, TerminalSlotError, TerminalStart};
+use axfs_ng_vfs::{MountNamespace, TerminalCoveredStart, TerminalSlotError, TerminalStart};
 
 use super::{
     DefaultLinkResolver, LinkResolver, ResolveFlags,
@@ -250,6 +250,14 @@ impl FsContext {
         &self,
     ) -> Result<TerminalStart<'_>, TerminalSlotError> {
         self.mnt_ns.observe_terminal_start(&self.current_dir)
+    }
+
+    #[cfg(feature = "vfs")]
+    pub(super) fn observe_current_covered_terminal_start(
+        &self,
+    ) -> Result<TerminalCoveredStart<'_>, TerminalSlotError> {
+        self.mnt_ns
+            .observe_terminal_covered_start(&self.current_dir)
     }
 
     /// Checks a snapshot taken from this context before publishing an update.

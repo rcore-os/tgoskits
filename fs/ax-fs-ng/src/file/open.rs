@@ -401,9 +401,9 @@ impl OpenOptions {
         } else {
             let end = OpenEnd::observing(self);
             #[cfg(feature = "vfs")]
-            let end = if can_create_after_walk && !self.path {
+            let end = if !self.path && !self.directory {
                 OpenEnd {
-                    relative_credentials: Some(credentials),
+                    credentials: Some(credentials),
                     ..end
                 }
             } else {
@@ -517,6 +517,17 @@ impl OpenOptions {
                 .open()
                 .map(ControlFlow::Continue);
             }
+            #[cfg(feature = "vfs")]
+            ControlFlow::Continue(WalkTarget::AdmittedExisting(pin)) => {
+                return AdmittedTerminal {
+                    pin,
+                    newly_created: false,
+                    options: self,
+                    credentials,
+                }
+                .open()
+                .map(ControlFlow::Continue);
+            }
             ControlFlow::Continue(WalkTarget::Missing(terminal)) => {
                 self.open_name_checked(terminal.parent(), &terminal.name, credentials)?
             }
@@ -603,6 +614,42 @@ impl OpenOptions {
             options: self,
             credentials,
         })
+    }
+
+    #[cfg(feature = "vfs")]
+    fn pin_covered_terminal(
+        &self,
+        terminal: &TerminalName<'_>,
+        expected: &Location,
+        credentials: &dyn AccessPolicy,
+    ) -> VfsResult<Option<PinnedLocation>> {
+        let Some(chain) = terminal
+            .root_ancestry()
+            .filter(|chain| chain.is_covered_start())
+        else {
+            return Ok(None);
+        };
+        let observation = chain.namespace().terminal_observation(
+            terminal.parent(),
+            &terminal.name,
+            Some(expected),
+        )?;
+        let result = chain.bind_observation(observation).and_then(|observation| {
+            observation.pin_existing(&TerminalCreateAccess {
+                credentials,
+                ancestry: Some(chain),
+                path_search: None,
+            })
+        });
+        match result {
+            Ok(pin) => Ok(Some(pin)),
+            Err(TerminalSlotError::Unsupported) if !self.truncate => Ok(None),
+            Err(TerminalSlotError::Unsupported) => Err(VfsError::OperationNotSupported),
+            Err(TerminalSlotError::Reobserve) => Err(VfsError::WouldBlock),
+            Err(TerminalSlotError::Rejected(error) | TerminalSlotError::Committed(error)) => {
+                Err(error)
+            }
+        }
     }
 
     fn finish_path_open(
@@ -882,7 +929,7 @@ impl AdmittedTerminal<'_> {
 struct OpenEnd<'a> {
     options: &'a OpenOptions,
     #[cfg(feature = "vfs")]
-    relative_credentials: Option<&'a dyn AccessPolicy>,
+    credentials: Option<&'a dyn AccessPolicy>,
 }
 
 impl<'a> OpenEnd<'a> {
@@ -890,7 +937,7 @@ impl<'a> OpenEnd<'a> {
         Self {
             options,
             #[cfg(feature = "vfs")]
-            relative_credentials: None,
+            credentials: None,
         }
     }
 
@@ -940,7 +987,26 @@ impl WalkEnd for OpenEnd<'_> {
 
     #[cfg(feature = "vfs")]
     fn observes_scoped_create_ancestry(&self) -> bool {
-        self.relative_credentials.is_some()
+        self.credentials.is_some() && self.options.creates_regular_without_following()
+    }
+
+    #[cfg(feature = "vfs")]
+    fn observes_covered_terminal(&self) -> bool {
+        self.credentials.is_some()
+    }
+
+    #[cfg(feature = "vfs")]
+    fn pin_covered_existing(
+        &self,
+        terminal: &TerminalName<'_>,
+        expected: &Location,
+    ) -> VfsResult<Option<PinnedLocation>> {
+        match self.credentials {
+            Some(credentials) => self
+                .options
+                .pin_covered_terminal(terminal, expected, credentials),
+            None => Ok(None),
+        }
     }
 
     #[cfg(feature = "vfs")]
@@ -950,7 +1016,7 @@ impl WalkEnd for OpenEnd<'_> {
 
     #[cfg(feature = "vfs")]
     fn lookup_scoped_create(&mut self, terminal: &TerminalName<'_>) -> VfsResult<FinalLookup> {
-        match self.relative_credentials {
+        match self.credentials {
             Some(credentials) => CheckedCreateEnd {
                 options: self.options,
                 credentials,
@@ -1005,6 +1071,21 @@ impl WalkEnd for CheckedCreateEnd<'_> {
             && !self.options.directory
             && !self.options.path
             && matches!(self.options.create_kind, OpenCreateKind::Regular)
+    }
+
+    #[cfg(feature = "vfs")]
+    fn observes_covered_terminal(&self) -> bool {
+        self.observes_relative_path_create()
+    }
+
+    #[cfg(feature = "vfs")]
+    fn pin_covered_existing(
+        &self,
+        terminal: &TerminalName<'_>,
+        expected: &Location,
+    ) -> VfsResult<Option<PinnedLocation>> {
+        self.options
+            .pin_covered_terminal(terminal, expected, self.credentials)
     }
 
     #[cfg(feature = "vfs")]
@@ -1063,6 +1144,11 @@ impl WalkEnd for CheckedCreateEnd<'_> {
             .create_terminal(chain.namespace(), terminal, self.credentials)
         {
             Ok(admitted) => Ok(FinalLookup::AdmittedCreate(admitted.pin)),
+            // An unsupported terminal slot cannot authorize writing from
+            // an already observed covered origin.
+            Err(TerminalSlotError::Unsupported) if chain.is_covered_start() => {
+                Err(VfsError::OperationNotSupported)
+            }
             // Feed the legacy result back to this walk's normal final checks.
             Err(TerminalSlotError::Unsupported) => self.lookup(directory, name, false),
             Err(TerminalSlotError::Reobserve) => Err(VfsError::WouldBlock),

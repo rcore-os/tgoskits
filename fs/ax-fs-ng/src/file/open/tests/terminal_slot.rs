@@ -936,6 +936,77 @@ fn scoped_create_admits_observed_downward_mount_crossing() {
 
 #[cfg(feature = "vfs")]
 #[test]
+fn covered_snapshot_open_keeps_the_original_cwd_and_dirfd() {
+    let root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
+    let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 1000, 1000);
+    let start = root.create("start", CreateSpec::Directory, attr).unwrap();
+    let inner = start.create("inner", CreateSpec::Directory, attr).unwrap();
+    let lower = start.create("file", CreateSpec::Regular, attr).unwrap();
+    let fs = FsContext::new(root.clone()).unwrap();
+    let cwd = fs.with_current_dir(start.clone()).unwrap();
+    let dirfd = fs.with_dirfd(start.clone()).unwrap();
+    let cover = start
+        .mount(&crate::test_memory::tmpfs())
+        .unwrap()
+        .root_location();
+    let upper = cover.create("file", CreateSpec::Regular, attr).unwrap();
+    assert!(root.lookup_no_follow("start").unwrap().ptr_eq(&cover));
+
+    let open = |options: &OpenOptions, fs: &FsContext, path, flags, policy: &dyn AccessPolicy| {
+        options.open_with_options_and_status(fs, path, policy, flags, fs.link_resolver().as_mut())
+    };
+    let mut options = regular_create();
+    options.create(false);
+    let policy = TerminalOpenPolicy::default();
+    let ControlFlow::Continue((opened, created)) =
+        open(&options, &dirfd, "file", ResolveFlags::BENEATH, &policy).unwrap()
+    else {
+        panic!("expected the original backing file");
+    };
+    let file = opened.into_file().unwrap();
+    assert!(!created && file.location().ptr_eq(&lower) && !file.location().ptr_eq(&upper));
+    assert_eq!(*policy.searches.lock().unwrap(), 2);
+
+    options.create(true);
+    for (fs, path, parent, name, flags, searches) in [
+        (&cwd, "cwd-new", &start, "cwd-new", ResolveFlags::empty(), 4),
+        (
+            &dirfd,
+            "inner/fd-new",
+            &inner,
+            "fd-new",
+            ResolveFlags::IN_ROOT,
+            5,
+        ),
+    ] {
+        let policy = TerminalOpenPolicy::default();
+        let ControlFlow::Continue((opened, created)) =
+            open(&options, fs, path, flags, &policy).unwrap()
+        else {
+            panic!("expected creation on the original backing mount");
+        };
+        assert!(created);
+        assert!(
+            opened
+                .into_file()
+                .unwrap()
+                .location()
+                .ptr_eq(&parent.lookup_no_follow(name).unwrap())
+        );
+        assert_eq!(*policy.searches.lock().unwrap(), searches, "{path}");
+    }
+    assert!(matches!(
+        cover.lookup_no_follow("cwd-new"),
+        Err(VfsError::NotFound)
+    ));
+    assert!(matches!(
+        cover.lookup_no_follow("inner"),
+        Err(VfsError::NotFound)
+    ));
+}
+
+#[cfg(feature = "vfs")]
+#[test]
 fn beneath_terminal_open_retains_final_link_check_after_unsupported() {
     for selected_start in [false, true] {
         let filesystem = completion_fault_filesystem(true);
