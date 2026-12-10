@@ -22,6 +22,7 @@ pub(crate) struct DeclaredPciHost {
     pub(crate) platform_functions: Vec<PciFunctionSpec>,
     pub(crate) reserved_bdfs: Vec<PciBdf>,
     pub(crate) intx_router: Option<PciIntxRouter>,
+    pub(crate) auto_mmio_exclusions: Vec<core::ops::Range<u64>>,
 }
 
 impl DeviceGraphBuilder {
@@ -64,6 +65,7 @@ impl DeviceGraphBuilder {
             platform_functions,
             reserved_bdfs,
             intx_router,
+            auto_mmio_exclusions,
         } = provider;
         let node = match intx_router
             .as_ref()
@@ -84,6 +86,7 @@ impl DeviceGraphBuilder {
                 platform_functions,
                 reserved_bdfs,
                 intx_router,
+                auto_mmio_exclusions,
             },
         );
         Ok(())
@@ -251,13 +254,21 @@ impl DeclaredDeviceGraph {
     }
 
     /// Resolves resources and retains non-runtime fixed-node leases.
-    pub fn resolve(self, pools: ResourcePools) -> DeviceManagerResult<ResolvedDeviceGraph> {
-        let mut nodes = self.nodes;
-        let intx_routes = resolve_pci_intx_routes(&nodes, &self.pci_hosts)?;
+    pub fn resolve(self, mut pools: ResourcePools) -> DeviceManagerResult<ResolvedDeviceGraph> {
+        let Self {
+            mut nodes,
+            pci_hosts,
+        } = self;
+        for host in pci_hosts.values() {
+            for range in &host.auto_mmio_exclusions {
+                pools.add_auto_mmio_exclusion_for_owner(&host.host_id, range.clone())?;
+            }
+        }
+        let intx_routes = resolve_pci_intx_routes(&nodes, &pci_hosts)?;
         let requests = requests_with_pci_intx(&nodes, &intx_routes)?;
         apply_pci_intx_requirements(&mut nodes, &intx_routes)?;
         let plan = VmResourcePlanner::new(pools).plan(requests)?;
-        let pci_topologies = resolve_pci_topologies(&nodes, &self.pci_hosts, &plan, &intx_routes)?;
+        let pci_topologies = resolve_pci_topologies(&nodes, &pci_hosts, &plan, &intx_routes)?;
         let nodes = nodes
             .into_iter()
             .map(ResolvedDeviceNode::from_declared)

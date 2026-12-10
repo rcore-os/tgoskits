@@ -43,17 +43,14 @@ impl Publication {
             previous,
         })
     }
-}
-impl Drop for Publication {
-    fn drop(&mut self) {
-        if !super::boot_services_active() {
-            return;
-        }
+
+    pub(super) fn revoke(self) -> Result<(), HandoffError> {
         // SAFETY: the child returned, and this guard owns the installed table.
-        if unsafe { boot::install_configuration_table(&HANDOFF_GUID, self.previous) }.is_ok() {
-            // SAFETY: the table no longer references this exclusive allocation.
-            let _ = unsafe { boot::free_pool(self.allocation) };
-        }
-        // Retain the allocation if firmware cannot revoke its published pointer.
+        // The pool stays allocated if this fails and firmware retains the pointer.
+        unsafe { boot::install_configuration_table(&HANDOFF_GUID, self.previous) }
+            .map_err(|error| HandoffError::RollbackFailed(error.status().0))?;
+        // SAFETY: the table no longer references the allocation.
+        unsafe { boot::free_pool(self.allocation) }
+            .map_err(|error| HandoffError::RollbackFailed(error.status().0))
     }
 }

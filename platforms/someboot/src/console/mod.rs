@@ -1,9 +1,4 @@
-use core::{
-    cell::UnsafeCell,
-    fmt::Write,
-    ptr::NonNull,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use core::{fmt, fmt::Write, ptr::NonNull};
 
 use byte_unit::{Byte, UnitType};
 use kernutil::memory::{MemoryDescriptor, MemoryType};
@@ -16,12 +11,10 @@ use some_serial::{
 };
 
 use crate::{
+    boot_cell::{BootCell, BootLocalWord},
     cmdline::EarlyconConfig,
     mem::{_fixmap_io, page_size},
 };
-
-mod handoff;
-pub use handoff::ConsoleHandoffError;
 
 pub(crate) static mut DEBUG_BASE: usize = 0;
 pub(crate) static mut DEBUG_IS_MMIO: bool = false;
@@ -65,25 +58,20 @@ pub(crate) fn debug_to_memory_desc() -> Option<MemoryDescriptor> {
     ))
 }
 
-pub fn _print(args: core::fmt::Arguments) {
-    let Some(_access) = handoff::try_enter_early() else {
+#[cfg(not(test))]
+pub fn _print(args: fmt::Arguments<'_>) {
+    if let Some(print) = BOOT_CONSOLE.runtime_print() {
+        print(args);
         return;
-    };
-    let _ = ConFmt {}.write_fmt(args);
+    }
+    with_boot_console(|console| write_record(args, |text| console.write_str(text)));
 }
 
-pub fn _write_bytes(bytes: &[u8]) -> usize {
-    let Some(_access) = handoff::try_enter_early() else {
-        return bytes.len();
-    };
-    con().write_bytes(bytes)
-}
-
-pub fn _write_str(s: &str) {
-    let Some(_access) = handoff::try_enter_early() else {
-        return;
-    };
-    con().write_str(s);
+// Host unit tests render to an unbound console without accessing the boot UART.
+#[cfg(test)]
+pub fn _print(args: fmt::Arguments<'_>) {
+    let mut console = BootConsole::new();
+    write_record(args, |text| console.write_str(text));
 }
 
 #[macro_export]
@@ -133,83 +121,207 @@ pub fn print_mapping(name: &str, virt: usize, phys: usize, size: usize) {
     );
 }
 
-#[allow(dead_code)]
-struct ConFmt {}
+/// Writes a formatted console record using CRLF for line endings.
+#[doc(hidden)]
+pub fn write_record(args: fmt::Arguments<'_>, mut write: impl FnMut(&str)) {
+    struct RecordWriter<'a, F>(&'a mut F);
 
-impl Write for ConFmt {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        let mut remaining = s;
-        while let Some(pos) = remaining.find('\n') {
-            // 打印 '\n' 之前的部分
-            con().write_str(&remaining[..pos]);
-            // 打印 "\r\n"
-            con().write_str("\r\n");
-            // 继续处理剩余部分
-            remaining = &remaining[pos + 1..];
+    impl<F: FnMut(&str)> Write for RecordWriter<'_, F> {
+        fn write_str(&mut self, mut remaining: &str) -> fmt::Result {
+            while let Some(pos) = remaining.find('\n') {
+                (self.0)(&remaining[..pos]);
+                (self.0)("\r\n");
+                remaining = &remaining[pos + 1..];
+            }
+            if !remaining.is_empty() {
+                (self.0)(remaining);
+            }
+            Ok(())
         }
-        // 打印最后剩余的部分（如果有的话）
-        if !remaining.is_empty() {
-            con().write_str(remaining);
-        }
-        Ok(())
     }
-}
 
-fn con() -> &'static dyn Con {
-    unsafe { CON }
+    let _ = RecordWriter(&mut write).write_fmt(args);
 }
 
 pub(crate) trait Con: Send + Sync {
-    fn write_bytes(&self, _bytes: &[u8]) -> usize {
-        _bytes.len()
+    fn write_bytes(&self, bytes: &[u8]) -> usize {
+        bytes.len()
     }
+
     fn write_str(&self, s: &str) {
-        let bytes = s.as_bytes();
-        let mut buff = bytes;
-        while !buff.is_empty() {
-            let n = self.write_bytes(buff);
-            buff = &buff[n..];
+        let mut remaining = s.as_bytes();
+        while !remaining.is_empty() {
+            let written = self.write_bytes(remaining);
+            remaining = &remaining[written..];
         }
     }
 }
 
-#[allow(dead_code)]
-struct NoCon;
-impl Con for NoCon {
-    fn write_bytes(&self, _bytes: &[u8]) -> usize {
-        _bytes.len()
+static BOOT_CONSOLE: BootConsoleSlot = BootConsoleSlot::new();
+type RuntimePrint = fn(fmt::Arguments<'_>);
+
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum BootConsoleState {
+    Idle,
+    InUse,
+    Transferred,
+}
+
+struct BootConsoleSlot {
+    state: BootLocalWord,
+    console: BootCell<BootConsole>,
+    runtime_print: BootCell<Option<RuntimePrint>>,
+}
+
+impl BootConsoleSlot {
+    const fn new() -> Self {
+        Self {
+            state: BootLocalWord::new(BootConsoleState::Idle as usize),
+            console: BootCell::new(BootConsole::new()),
+            runtime_print: BootCell::new(None),
+        }
     }
-    fn write_str(&self, _s: &str) {
-        // Do nothing
+
+    fn state_is(&self, state: BootConsoleState) -> bool {
+        // SAFETY: before CPU startup only the BSP runs console code. The
+        // final state is published to secondary CPUs before they enter it.
+        unsafe { self.state.load() == state as usize }
+    }
+
+    fn runtime_print(&self) -> Option<RuntimePrint> {
+        if self.state_is(BootConsoleState::Transferred) {
+            *self.runtime_print
+        } else {
+            None
+        }
+    }
+
+    fn acquire(&self) -> Option<BootConsoleAccess<'_>> {
+        if !self.state_is(BootConsoleState::Idle) {
+            return None;
+        }
+        let restore_irqs = mask_boot_console_irqs();
+        // SAFETY: only the BSP can see Idle. A reentrant diagnostic can
+        // finish before this store or see InUse and skip boot-console access.
+        unsafe { self.state.store(BootConsoleState::InUse as usize) };
+        Some(BootConsoleAccess {
+            state: &self.state,
+            restore_irqs,
+            release_state: BootConsoleState::Idle,
+        })
+    }
+
+    fn with_console<R>(&self, operation: impl FnOnce(&mut BootConsole) -> R) -> Option<R> {
+        let access = self.acquire()?;
+        if access.restore_irqs && self.console.firmware_output.is_some() {
+            // Preserve the firmware calling context for EFI and SBI output.
+            // Reentrant diagnostics only inspect the busy flag and return.
+            ax_cpu::interrupt::enable_irqs();
+        }
+        // SAFETY: the guard excludes reentrant access before the BSP hands off.
+        Some(unsafe { self.console.update(operation) })
+    }
+
+    fn transfer(&self, receive: impl FnOnce(BootConsole), print: RuntimePrint) {
+        let mut access = self
+            .acquire()
+            .expect("boot console must be idle and transferred exactly once");
+        // SAFETY: the BSP holds the guard throughout the transfer, including
+        // calls into the new owner.
+        let console = unsafe {
+            self.console
+                .update(|slot| core::mem::replace(slot, BootConsole::new()))
+        };
+        receive(console);
+        // SAFETY: the BSP installs the callback while diagnostics still
+        // observe InUse. Secondary CPUs start after the transfer.
+        unsafe { self.runtime_print.update(|slot| *slot = Some(print)) };
+        access.release_state = BootConsoleState::Transferred;
     }
 }
 
-static mut CON: &dyn Con = &NoCon;
+struct BootConsoleAccess<'a> {
+    state: &'a BootLocalWord,
+    restore_irqs: bool,
+    release_state: BootConsoleState,
+}
 
-pub(crate) unsafe fn set_out(v: &'static dyn Con) {
-    unsafe {
-        CON = v;
+impl Drop for BootConsoleAccess<'_> {
+    fn drop(&mut self) {
+        if self.restore_irqs {
+            ax_cpu::interrupt::disable_irqs();
+        }
+        // SAFETY: only the BSP can acquire and release boot-console access.
+        unsafe { self.state.store(self.release_state as usize) };
+        if self.restore_irqs {
+            ax_cpu::interrupt::enable_irqs();
+        }
     }
 }
 
-/// Enters `Preparing`, blocks new early accesses, and drains in-flight access.
-pub fn begin_runtime_handoff() -> Result<(), ConsoleHandoffError> {
-    handoff::begin()
+fn mask_boot_console_irqs() -> bool {
+    #[cfg(not(test))]
+    {
+        let restore_irqs = ax_cpu::interrupt::irqs_enabled();
+        ax_cpu::interrupt::disable_irqs();
+        restore_irqs
+    }
+
+    // Local host fixtures exercise transitions without privileged instructions.
+    #[cfg(test)]
+    {
+        false
+    }
 }
 
-/// Publishes runtime ownership after runtime configuration and routing succeed.
-pub fn commit_runtime_handoff() -> Result<(), ConsoleHandoffError> {
-    handoff::commit()
+/// Writes bytes while the boot CPU owns the console.
+///
+/// Returns `None` after the platform takes ownership. Reentrant output during
+/// a boot-console operation is dropped so it cannot borrow the UART again.
+#[doc(hidden)]
+pub fn try_write_boot_bytes(bytes: &[u8]) -> Option<usize> {
+    if BOOT_CONSOLE.state_is(BootConsoleState::Transferred) {
+        return None;
+    }
+    Some(
+        with_boot_console(|console| write_bytes(bytes, |pending| console.try_write(pending)))
+            .unwrap_or(bytes.len()),
+    )
 }
 
-/// Restores early ownership after a recoverable handoff failure.
-pub fn rollback_runtime_handoff() -> Result<(), ConsoleHandoffError> {
-    handoff::rollback()
+fn with_boot_console<R>(operation: impl FnOnce(&mut BootConsole) -> R) -> Option<R> {
+    BOOT_CONSOLE.with_console(operation)
 }
 
-/// Fails closed when the hardware ownership state cannot be proven safe.
-pub fn fail_runtime_handoff_closed() {
-    handoff::fail_closed();
+/// Sets or retires EFI boot-services output while the boot CPU owns the console.
+///
+/// # Safety
+/// The caller must run on the boot CPU while EFI boot services are available.
+#[cfg(efi)]
+pub(crate) unsafe fn set_efi_output(out: Option<&'static dyn Con>) {
+    with_boot_console(|console| console.firmware_output = out.map(|out| (out, false)))
+        .expect("cannot change EFI output during console access or after transfer");
+}
+
+#[cfg(target_arch = "riscv64")]
+pub(crate) fn set_sbi_output(out: &'static dyn Con) {
+    with_boot_console(|console| console.firmware_output = Some((out, true)))
+        .expect("cannot bind the boot console during access or after transfer");
+}
+
+/// Transfers the selected early console to its synchronized platform owner.
+///
+/// Boot-console output is suppressed while the owner and callback are installed.
+///
+/// # Safety
+/// Call once on the BSP before starting any secondary CPU, with IRQs masked
+/// and all earlier console calls finished.
+/// `receive` must install the console before returning. The callback remains
+/// callable through shutdown and must provide its own synchronization.
+#[doc(hidden)]
+pub unsafe fn transfer_boot_console(receive: impl FnOnce(BootConsole), print: RuntimePrint) {
+    BOOT_CONSOLE.transfer(receive, print);
 }
 
 pub struct EarlySerial {
@@ -303,12 +415,12 @@ impl EarlySerial {
     }
 }
 
-pub fn set_earlycon_serial(serial: EarlySerial) {
-    let Some(_access) = handoff::try_enter_early() else {
-        return;
-    };
-    EARLYCON.set_serial(serial);
-    unsafe { set_out(&EARLYCON) };
+pub(crate) fn set_earlycon_serial(serial: EarlySerial) {
+    with_boot_console(|console| {
+        console.serial = Some(serial);
+        console.firmware_output = None;
+    })
+    .expect("cannot bind the boot console during access or after transfer");
 }
 
 /// Failure when binding the early console to a PL011 register block.
@@ -354,115 +466,99 @@ impl Pl011BindError {
 /// running, so pending TX bytes are neither drained nor discarded.
 pub(crate) fn bind_earlycon_pl011(paddr: usize, clock: u32) -> Result<(), Pl011BindError> {
     let registers = NonNull::new(_fixmap_io(paddr)).ok_or(Pl011BindError::InvalidAddress)?;
-    let Some(_access) = handoff::try_enter_early() else {
-        // A console that handed ownership to the runtime owner ignores new
-        // bindings, matching `set_earlycon_serial`.
-        return Ok(());
-    };
-    EARLYCON.bind_pl011(paddr, registers, clock)?;
-    // SAFETY: `EARLYCON` has a `'static` lifetime and owns the serial that backs
-    // this early console, so the published `Con` reference outlives it.
-    unsafe { set_out(&EARLYCON) };
-    Ok(())
+    with_boot_console(|console| console.bind_pl011(paddr, registers, clock))
+        .expect("cannot bind the boot console during access or after transfer")
 }
 
-pub fn read_byte() -> Option<u8> {
-    let _access = handoff::try_enter_early()?;
-    if let Some(byte) = <crate::arch::Arch as crate::ArchTrait>::Console::read_byte() {
-        return Some(byte);
-    }
-
-    EARLYCON.read_byte()
-}
-
-pub fn irq_num() -> Option<usize> {
-    let _access = handoff::try_enter_early()?;
-    <crate::arch::Arch as crate::ArchTrait>::Console::irq_num()
-}
-
-pub fn set_input_irq_enabled(enabled: bool) {
-    let Some(_access) = handoff::try_enter_early() else {
-        return;
-    };
-    <crate::arch::Arch as crate::ArchTrait>::Console::set_input_irq_enabled(enabled);
-}
-
-pub fn handle_irq() -> u32 {
-    let Some(_access) = handoff::try_enter_early() else {
-        return 0;
-    };
-    <crate::arch::Arch as crate::ArchTrait>::Console::handle_irq()
-}
-
-static EARLYCON: EarlyconCell = EarlyconCell(EarlyconMutex::new(EarlyconState::new()));
-
-struct EarlyconMutex<T> {
-    locked: AtomicBool,
-    inner: UnsafeCell<T>,
-}
-
-unsafe impl<T: Send> Sync for EarlyconMutex<T> {}
-
-impl<T> EarlyconMutex<T> {
-    const fn new(value: T) -> Self {
-        Self {
-            locked: AtomicBool::new(false),
-            inner: UnsafeCell::new(value),
-        }
-    }
-
-    fn with_lock<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
-        // Do not replace this with an allocating mutex or the rdif runtime wrapper.
-        // someboot runs before the normal allocator is available, so early
-        // serial cannot allocate Box/Arc-backed runtime state and must keep a
-        // raw register-level enum here. On AArch64, exclusive atomic
-        // instructions such as LDXR/LDAXR are not reliable before the MMU is
-        // enabled, so the early console must also avoid touching the atomic
-        // lock word on that path. Before MMU setup, someboot is still in the
-        // single-core early-output phase and can access the serial object
-        // directly; after MMU setup, the custom atomic lock below provides real
-        // exclusion for later console users.
-        if !crate::mem::mmu::is_mmu_enabled() {
-            return unsafe { f(&mut *self.inner.get()) };
-        }
-
-        let irq_enabled = ax_cpu::interrupt::irqs_enabled();
-        ax_cpu::interrupt::disable_irqs();
-        while self
-            .locked
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            while self.locked.load(Ordering::Acquire) {
-                core::hint::spin_loop();
-            }
-        }
-        let ret = unsafe { f(&mut *self.inner.get()) };
-        self.locked.store(false, Ordering::Release);
-        if irq_enabled {
-            ax_cpu::interrupt::enable_irqs();
-        }
-        ret
-    }
-}
-
-/// Early console state owned by this boot owner.
-struct EarlyconState {
+/// The selected boot output and its exclusively owned register-level state.
+#[doc(hidden)]
+pub struct BootConsole {
     serial: Option<EarlySerial>,
+    firmware_output: Option<(&'static dyn Con, bool)>,
     /// Physical base of the PL011 whose hardware initialization succeeded.
-    ///
-    /// Only this device may be rebound without initializing it again. A device
-    /// whose initialization failed has no entry here, so a later selection of
-    /// the same device still initializes the UART.
     initialized_pl011_paddr: Option<usize>,
 }
 
-impl EarlyconState {
+/// Firmware console operations that remain available after boot.
+#[doc(hidden)]
+pub struct FirmwareConsole(&'static dyn Con);
+
+impl FirmwareConsole {
+    /// Sends bytes using the firmware console's calling context.
+    pub fn write_bytes(&self, bytes: &[u8]) -> usize {
+        self.0.write_bytes(bytes)
+    }
+
+    /// Polls firmware input without borrowing a UART register window.
+    pub fn read_byte(&self) -> Option<u8> {
+        <crate::arch::Arch as crate::ArchTrait>::Console::read_byte()
+    }
+}
+
+impl BootConsole {
     const fn new() -> Self {
         Self {
             serial: None,
+            firmware_output: None,
             initialized_pl011_paddr: None,
         }
+    }
+
+    /// Separates a shared firmware console from the exclusive register state.
+    pub fn take_firmware_console(&mut self) -> Option<FirmwareConsole> {
+        let (output, retained) = self.firmware_output?;
+        if !retained {
+            return None;
+        }
+        self.firmware_output = None;
+        Some(FirmwareConsole(output))
+    }
+
+    /// Attempts to write a chunk without waiting for transmit space.
+    pub fn try_write(&mut self, bytes: &[u8]) -> usize {
+        if let Some((out, _)) = self.firmware_output {
+            return out.write_bytes(bytes);
+        }
+        self.serial
+            .as_mut()
+            .map_or(bytes.len(), |serial| serial.try_write(bytes))
+    }
+
+    fn write_str(&mut self, text: &str) {
+        if let Some((out, _)) = self.firmware_output {
+            out.write_str(text);
+            return;
+        }
+        write_bytes(text.as_bytes(), |remaining| self.try_write(remaining));
+    }
+
+    /// Polls the selected boot input once.
+    pub fn read_byte(&mut self) -> Option<u8> {
+        if let Some(byte) = <crate::arch::Arch as crate::ArchTrait>::Console::read_byte() {
+            return Some(byte);
+        }
+        let serial = self.serial.as_mut()?;
+        let mut byte = [0];
+        match serial.try_read(&mut byte) {
+            Ok(1) => Some(byte[0]),
+            Err(err) if err.bytes_transferred == 1 => Some(byte[0]),
+            _ => None,
+        }
+    }
+
+    /// Returns the architecture-specific interrupt number for polling input.
+    pub fn irq_num(&self) -> Option<usize> {
+        <crate::arch::Arch as crate::ArchTrait>::Console::irq_num()
+    }
+
+    /// Enables or disables interrupts for boot console input.
+    pub fn set_input_irq_enabled(&mut self, enabled: bool) {
+        <crate::arch::Arch as crate::ArchTrait>::Console::set_input_irq_enabled(enabled);
+    }
+
+    /// Services one architecture-specific boot console interrupt.
+    pub fn handle_irq(&mut self) -> u32 {
+        <crate::arch::Arch as crate::ArchTrait>::Console::handle_irq()
     }
 
     /// Binds the early console to the PL011 register block at `registers`.
@@ -485,220 +581,35 @@ impl EarlyconState {
             self.initialized_pl011_paddr = Some(paddr);
         }
         self.serial = Some(EarlySerial::new(EarlySerialRaw::Pl011(serial)));
+        self.firmware_output = None;
         Ok(())
     }
 }
 
-struct EarlyconCell(EarlyconMutex<EarlyconState>);
+/// Writes best-effort console output with a bounded wait for transmit space.
+#[doc(hidden)]
+pub fn write_bytes(bytes: &[u8], mut write: impl FnMut(&[u8]) -> usize) -> usize {
+    const MAX_NO_PROGRESS_SPINS: usize = 1 << 20;
 
-impl EarlyconCell {
-    fn set_serial(&self, serial: EarlySerial) {
-        self.0.with_lock(|earlycon| earlycon.serial = Some(serial));
-    }
-
-    /// Initializes or rebinds the PL011 and publishes the result.
-    ///
-    /// The identity check and the installation share one critical section, so
-    /// no other console user observes a half-bound console and the bounded
-    /// `open()` wait only runs for a device that is not bound yet.
-    fn bind_pl011(
-        &self,
-        paddr: usize,
-        registers: NonNull<u8>,
-        clock: u32,
-    ) -> Result<(), Pl011BindError> {
-        self.0
-            .with_lock(|earlycon| earlycon.bind_pl011(paddr, registers, clock))
-    }
-
-    fn read_byte(&self) -> Option<u8> {
-        self.0.with_lock(|earlycon| {
-            let serial = earlycon.serial.as_mut()?;
-
-            let mut byte = [0];
-            match serial.try_read(&mut byte) {
-                Ok(1) => Some(byte[0]),
-                Err(err) if err.bytes_transferred == 1 => Some(byte[0]),
-                _ => None,
-            }
-        })
-    }
-
-    fn try_write(&self, bytes: &[u8]) -> Option<usize> {
-        self.0.with_lock(|earlycon| {
-            earlycon
-                .serial
-                .as_mut()
-                .map(|serial| serial.try_write(bytes))
-        })
-    }
-}
-
-impl Con for EarlyconCell {
-    fn write_bytes(&self, bytes: &[u8]) -> usize {
-        const MAX_NO_PROGRESS_SPINS: usize = 1 << 20;
-
-        let mut written = 0;
-        let mut no_progress_spins = 0;
-        while written < bytes.len() {
-            let Some(n) = self.try_write(&bytes[written..]) else {
+    let mut written = 0;
+    let mut no_progress_spins = 0;
+    while written < bytes.len() {
+        let count = write(&bytes[written..]);
+        if count == 0 {
+            no_progress_spins += 1;
+            if no_progress_spins >= MAX_NO_PROGRESS_SPINS {
                 return bytes.len();
-            };
-            if n == 0 {
-                no_progress_spins += 1;
-                if no_progress_spins >= MAX_NO_PROGRESS_SPINS {
-                    // Early console output is best-effort. If the UART stops
-                    // accepting bytes, report the rest as consumed so boot does
-                    // not hang inside logging.
-                    return bytes.len();
-                }
-                core::hint::spin_loop();
-                continue;
             }
-            no_progress_spins = 0;
-            written += n;
+            core::hint::spin_loop();
+            continue;
         }
-        written
+        no_progress_spins = 0;
+        written += count;
     }
+    written
 }
 
-#[cfg(test)]
-mod tests {
-    extern crate std;
-
-    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::{sync::Mutex, thread};
-
-    use super::*;
-
-    struct CountingCon;
-
-    static WRITE_CALLS: AtomicUsize = AtomicUsize::new(0);
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
-
-    impl Con for CountingCon {
-        fn write_bytes(&self, bytes: &[u8]) -> usize {
-            WRITE_CALLS.fetch_add(1, Ordering::Relaxed);
-            bytes.len()
-        }
-    }
-
-    static COUNTING_CON: CountingCon = CountingCon;
-
-    struct BlockingCon;
-
-    static BLOCKING_ENTERED: AtomicBool = AtomicBool::new(false);
-    static BLOCKING_RELEASED: AtomicBool = AtomicBool::new(false);
-    static BEGIN_FINISHED: AtomicBool = AtomicBool::new(false);
-
-    impl Con for BlockingCon {
-        fn write_bytes(&self, bytes: &[u8]) -> usize {
-            BLOCKING_ENTERED.store(true, Ordering::Release);
-            while !BLOCKING_RELEASED.load(Ordering::Acquire) {
-                thread::yield_now();
-            }
-            bytes.len()
-        }
-    }
-
-    static BLOCKING_CON: BlockingCon = BlockingCon;
-
-    fn reset_handoff() {
-        handoff::reset();
-        WRITE_CALLS.store(0, Ordering::Relaxed);
-        BLOCKING_ENTERED.store(false, Ordering::Release);
-        BLOCKING_RELEASED.store(false, Ordering::Release);
-        BEGIN_FINISHED.store(false, Ordering::Release);
-    }
-
-    #[test]
-    fn successful_handoff_consumes_without_touching_boot_console() {
-        let _test = TEST_LOCK.lock().unwrap();
-        reset_handoff();
-
-        unsafe { set_out(&COUNTING_CON) };
-
-        assert_eq!(_write_bytes(b"before"), 6);
-        assert_eq!(WRITE_CALLS.load(Ordering::Relaxed), 1);
-
-        begin_runtime_handoff().unwrap();
-        assert_eq!(handoff::state(), handoff::PREPARING);
-        commit_runtime_handoff().unwrap();
-        assert_eq!(handoff::state(), handoff::RUNTIME);
-
-        assert_eq!(_write_bytes(b"after"), 5);
-        assert_eq!(WRITE_CALLS.load(Ordering::Relaxed), 1);
-
-        reset_handoff();
-    }
-
-    #[test]
-    fn preparing_waits_for_in_flight_write_and_blocks_new_access() {
-        let _test = TEST_LOCK.lock().unwrap();
-        reset_handoff();
-        unsafe { set_out(&BLOCKING_CON) };
-
-        let writer = thread::spawn(|| assert_eq!(_write_bytes(b"in-flight"), 9));
-        while !BLOCKING_ENTERED.load(Ordering::Acquire) {
-            thread::yield_now();
-        }
-        let handoff = thread::spawn(|| {
-            begin_runtime_handoff().unwrap();
-            BEGIN_FINISHED.store(true, Ordering::Release);
-        });
-        while handoff::state() != handoff::PREPARING {
-            thread::yield_now();
-        }
-
-        assert!(!BEGIN_FINISHED.load(Ordering::Acquire));
-        assert_eq!(_write_bytes(b"blocked"), 7);
-        BLOCKING_RELEASED.store(true, Ordering::Release);
-        writer.join().unwrap();
-        handoff.join().unwrap();
-        assert!(BEGIN_FINISHED.load(Ordering::Acquire));
-
-        rollback_runtime_handoff().unwrap();
-        reset_handoff();
-    }
-
-    #[test]
-    fn recoverable_failure_rolls_back_to_early_console() {
-        let _test = TEST_LOCK.lock().unwrap();
-        reset_handoff();
-        unsafe { set_out(&COUNTING_CON) };
-
-        begin_runtime_handoff().unwrap();
-        assert_eq!(_write_bytes(b"preparing"), 9);
-        assert_eq!(WRITE_CALLS.load(Ordering::Relaxed), 0);
-        rollback_runtime_handoff().unwrap();
-
-        assert_eq!(handoff::state(), handoff::EARLY);
-        assert_eq!(_write_bytes(b"early"), 5);
-        assert_eq!(WRITE_CALLS.load(Ordering::Relaxed), 1);
-        reset_handoff();
-    }
-
-    #[test]
-    fn uncertain_failure_closes_early_tx_rx_and_irq_access() {
-        let _test = TEST_LOCK.lock().unwrap();
-        reset_handoff();
-        unsafe { set_out(&COUNTING_CON) };
-
-        begin_runtime_handoff().unwrap();
-        fail_runtime_handoff_closed();
-
-        assert_eq!(handoff::state(), handoff::FAILED_CLOSED);
-        assert_eq!(_write_bytes(b"closed"), 6);
-        assert_eq!(WRITE_CALLS.load(Ordering::Relaxed), 0);
-        assert_eq!(read_byte(), None);
-        assert_eq!(irq_num(), None);
-        assert_eq!(handle_irq(), 0);
-        set_input_irq_enabled(true);
-        reset_handoff();
-    }
-}
-
-pub fn set_earlycon_by_cmdline() -> Result<(), &'static str> {
+pub(crate) fn set_earlycon_by_cmdline() -> Result<(), &'static str> {
     let config = crate::cmdline::earlycon().ok_or("No earlycon parameter found")?;
     let debug_is_mmio = match config.uart_type {
         "ns16550" => match config.io_type {
@@ -872,7 +783,7 @@ mod pl011_binding_tests {
 
     #[test]
     fn rebinding_initialized_pl011_keeps_the_running_device() {
-        let mut state = EarlyconState::new();
+        let mut state = BootConsole::new();
         let device = Pl011Window::new();
         device.write(IBRD, 13);
         device.write(FBRD, 2);
@@ -919,7 +830,7 @@ mod pl011_binding_tests {
 
     #[test]
     fn unbound_pl011_still_requires_initialization() {
-        let mut state = EarlyconState::new();
+        let mut state = BootConsole::new();
         let first = Pl011Window::new();
         first.write(FR, FR_TXFE | FR_RXFE);
         state
@@ -959,5 +870,27 @@ mod pl011_binding_tests {
             .bind_pl011(RETRY_PL011_PADDR, stuck.registers(), CLOCK)
             .expect("a device that failed once is initialized on the next binding");
         assert_eq!(stuck.read(CR), CR_TRANSCEIVE);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boot_console_stays_busy_until_the_runtime_callback_is_installed() {
+        let slot = BootConsoleSlot::new();
+        assert_eq!(slot.with_console(|_| slot.with_console(|_| ())), Some(None));
+
+        slot.transfer(
+            |_| {
+                assert!(slot.with_console(|_| ()).is_none());
+                assert!(slot.runtime_print().is_none());
+            },
+            |_| {},
+        );
+
+        assert!(slot.runtime_print().is_some());
+        assert!(slot.with_console(|_| ()).is_none());
     }
 }

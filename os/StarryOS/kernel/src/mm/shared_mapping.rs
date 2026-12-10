@@ -117,6 +117,60 @@ impl SharedMapping {
         })
     }
 
+    /// Maps an already resolved device range with a persistent permission ceiling.
+    ///
+    /// The ceiling is the intersection of what the device approves and what the
+    /// opened file description allows. A `MAP_SHARED` device mapping may only
+    /// gain write permission later when the fd itself was opened for writing;
+    /// Linux `do_mmap()` grants `VM_MAYWRITE` on a shared file mapping only
+    /// when `file->f_mode` carries `FMODE_WRITE`, so a read-only fd must not be
+    /// able to reach a writable alias through `mprotect`. The ceiling is fixed
+    /// here, while the fd is still known, because the VMA outlives the fd.
+    ///
+    /// An absent file access record is treated as not granting write, which
+    /// keeps the mapping read-only instead of widening it.
+    #[cfg(feature = "ivshmem")]
+    pub(crate) fn restricted_device(
+        range: PhysAddrRange,
+        owner: BackingOwner,
+        writable: bool,
+        uncached: bool,
+    ) -> Self {
+        Self::new(move |placement| {
+            if range.is_empty() {
+                return Err(StarryError::InvalidInput);
+            }
+            let length = device_map_len(placement.length, range.size(), placement.page_size)?;
+            let fd_allows_write = placement
+                .file_access
+                .is_some_and(|flags| flags.contains(FileFlags::WRITE));
+            let backend = if writable && fd_allows_write {
+                MappingOperation::new_linear_anchored_device_read_write(
+                    placement.start,
+                    range.start,
+                    true,
+                    owner,
+                )
+            } else {
+                MappingOperation::new_linear_anchored_device_read_only(
+                    placement.start,
+                    range.start,
+                    true,
+                    owner,
+                )
+            };
+            Ok(SharedMappingParts {
+                length,
+                flags: if uncached {
+                    MappingFlags::UNCACHED
+                } else {
+                    MappingFlags::empty()
+                },
+                backend,
+            })
+        })
+    }
+
     /// Exposes only complete initialized pages of a GEM allocation.
     #[cfg(feature = "rknpu")]
     pub(crate) fn complete_pages(range: PhysAddrRange, owner: Option<BackingOwner>) -> Self {
@@ -186,4 +240,100 @@ pub(crate) fn page_capped_device_map_len(
         return Err(StarryError::InvalidInput);
     }
     Ok(requested.min(available & !(page_size - 1)))
+}
+
+#[cfg(all(test, axtest, feature = "ivshmem"))]
+mod tests {
+    use super::*;
+
+    /// Stands in for the ivshmem session that keeps the payload alive.
+    struct PayloadOwner;
+
+    /// Resolves one device window the way `sys_mmap` does, so the assertions
+    /// observe the very backend `mprotect` later validates against.
+    fn device_backend(device_writable: bool, file_access: Option<FileFlags>) -> MappingOperation {
+        let range = PhysAddrRange::from_start_size(PhysAddr::from_usize(0x4000_0000), PAGE_SIZE_4K);
+        let mapping =
+            SharedMapping::restricted_device(range, Arc::new(PayloadOwner), device_writable, true);
+        let mapping = match file_access {
+            Some(flags) => mapping.with_file_access(flags),
+            None => mapping,
+        };
+        mapping
+            .finish(
+                VirtAddr::from_usize(0x7000_0000),
+                0,
+                PAGE_SIZE_4K,
+                PAGE_SIZE_4K,
+            )
+            .expect("the device range must resolve")
+            .backend
+    }
+
+    /// A shared device mapping may never exceed what both the device and the
+    /// opened file description approve, so `mprotect` cannot turn a read-only
+    /// fd into a writable alias of the device payload.
+    #[axtest::axtest]
+    fn restricted_device_ceiling_intersects_device_and_fd_permissions() {
+        // `sys_mmap` derives the envelope from the initial `PROT_*` value plus
+        // the attributes the device requested.
+        let initial = MappingFlags::READ | MappingFlags::USER | MappingFlags::UNCACHED;
+        let writable_request =
+            MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER | MappingFlags::UNCACHED;
+        let executable_request = MappingFlags::READ
+            | MappingFlags::EXECUTE
+            | MappingFlags::USER
+            | MappingFlags::UNCACHED;
+
+        // The device approves a writable local payload, but a read-only fd
+        // does not: the ceiling stays data-only and keeps the cache attribute.
+        let read_only_fd = device_backend(true, Some(FileFlags::READ));
+        let ceiling = read_only_fd.maximum_mapping_flags(initial);
+        assert!(ceiling.contains(MappingFlags::READ | MappingFlags::USER | MappingFlags::UNCACHED));
+        assert!(!ceiling.contains(MappingFlags::WRITE));
+        assert!(!ceiling.contains(MappingFlags::EXECUTE));
+        assert!(matches!(
+            read_only_fd.check_mprotect_flags(writable_request),
+            Err(StarryError::PermissionDenied)
+        ));
+        assert!(matches!(
+            read_only_fd.check_mprotect_flags(executable_request),
+            Err(StarryError::PermissionDenied)
+        ));
+
+        // The same window opened for writing keeps the upgrade that a
+        // read-only initial mapping of a writable fd is allowed to take.
+        let read_write_fd = device_backend(true, Some(FileFlags::READ | FileFlags::WRITE));
+        let ceiling = read_write_fd.maximum_mapping_flags(initial);
+        assert!(ceiling.contains(MappingFlags::WRITE | MappingFlags::UNCACHED));
+        assert!(!ceiling.contains(MappingFlags::EXECUTE));
+        assert!(read_write_fd.check_mprotect_flags(writable_request).is_ok());
+        assert!(matches!(
+            read_write_fd.check_mprotect_flags(executable_request),
+            Err(StarryError::PermissionDenied)
+        ));
+
+        // The peer window stays read-only and non-executable however the fd
+        // was opened.
+        let peer = device_backend(false, Some(FileFlags::READ | FileFlags::WRITE));
+        let ceiling = peer.maximum_mapping_flags(initial);
+        assert!(!ceiling.contains(MappingFlags::WRITE));
+        assert!(!ceiling.contains(MappingFlags::EXECUTE));
+        assert!(matches!(
+            peer.check_mprotect_flags(writable_request),
+            Err(StarryError::PermissionDenied)
+        ));
+
+        // An absent fd access record must not widen the ceiling either.
+        let unknown_fd = device_backend(true, None);
+        assert!(
+            !unknown_fd
+                .maximum_mapping_flags(initial)
+                .contains(MappingFlags::WRITE)
+        );
+        assert!(matches!(
+            unknown_fd.check_mprotect_flags(writable_request),
+            Err(StarryError::PermissionDenied)
+        ));
+    }
 }

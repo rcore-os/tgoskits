@@ -9,9 +9,11 @@ phys_cpu_ids = [0x00]
 [kernel]
 entry_point = 0x2_4008_0000
 kernel_load_addr = 0x2_4008_0000
-kernel_path = "/guest/linux/orangepi-5-plus-6.1.99-axivc"
+kernel_path = "/guest/robot-dual/linux/Image"
+# The top 2 MiB of the first reserved region is below the initramfs.
+dtb_load_addr = 0xbfe0_0000
 cmdline = "root=/dev/mmcblk1p2 rw console=ttyS2,1500000 earlycon=uart8250,mmio32,0xfeb50000 cpuidle.off=1 rodata=off rootwait rootfstype=ext4 loglevel=3 cma=128M clk_ignore_unused pd_ignore_unused"
-ramdisk_path = "/guest/linux/initramfs.cpio"
+ramdisk_path = "/guest/robot-dual/linux/initramfs.cpio"
 ramdisk_load_addr = 0xc000_0000
 
 memory_regions = [
@@ -61,5 +63,9 @@ disabled = [
 ]
 
 [[devices.virtual]]
-id = "robot-ivc"
-model = "ivc-channel"
+id = "robot-ivshmem"
+model = "ivshmem-pci"
+group_id = 9
+peer_id = 0
+max_peers = 3
+output_size = 0x18000

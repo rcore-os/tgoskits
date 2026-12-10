@@ -55,7 +55,7 @@ cases = [
 
 `host-initramfs.toml`、`guest-builds.toml` 按完整运行文件所在目录读取。多成员各保留与组目录等价的 sidecar，不能依靠父目录隐式继承。`memory-web` 的每项均保留 `vm_configs = []`，确保无盘启动。探针 `probe_script`、`asset_dir` 和前置 `requires` 按声明文件目录解析。
 
-外部应用原有 `[axbuild].checks` 仍支持；本目录的 27 个入口已经迁移为 21 个完整单项和 6 个显式组。构建中的 `vm_configs` 项目路径语义保持。
+外部应用原有 `[axbuild].checks` 仍支持；本目录的 28 个入口已经迁移为 22 个完整单项和 6 个显式组。构建中的 `vm_configs` 项目路径语义保持。
 
 AxVisor适配层的`checks.rs`负责解析、选择与展开本系统的检查定义；共享`execution`层只提供串口、QEMU生命周期和截止时间执行能力，不识别`host_http_probe`等专用字段。外部QEMU检查组的纯串口、纯HTTP及混合执行统一保留成员边界，ostool继续负责QEMU进程与整组超时，不修改ostool。全部成员和前置完成、QEMU退出及串口排空均成功才通过。
 
@@ -76,16 +76,18 @@ cargo xtask axvisor app qemu --app-root apps/suite/axvisor --group qemu --arch a
 
 | normal QEMU | 启动组总数 | 主CI启动组 |
 | --- | ---: | ---: |
-| AArch64 | 7 | 6 |
+| AArch64 | 7 | 7 |
 | RISC-V | 1 | 1 |
 | LoongArch | 1 | 1 |
 | Intel VMX | 3 | 3 |
 | AMD SVM | 2 | 2 |
-| 合计 | 14 | 13 |
+| 合计 | 14 | 14 |
 
 AArch64 `memory-web`以一次SMP1无盘启动承接原`qemu-host-initramfs`及`web-ui-diskless`两项检查；原90秒日志期限和180秒probe预算保留，整组270秒。`--test-case qemu/aarch64/memory-web`执行整组；追加`/memory-root`或`/dashboard`可单独选择其中一项，同时选择两项仍只启动一次。具体分组、单项命令和不能合并的边界见[qemu/README.md](qemu/README.md)。
 
-AArch64 `ivc-local`与`ivc-arceos`分别以一次启动验证“源码 publisher + Linux subscriber”和“源码 publisher + 源码 subscriber”，各包含一项检查并进入主CI。当前30项普通功能检查，其中28项主CI检查由13个启动组承接。未进入主CI的QEMU检查仍是AArch64 `ivc`和RISC-V的`smoke/smp-ipi`；IVC混合客机仍保留原协议不匹配停用边界。manual的两个三ArceOS控制台变体保持手动。
+AArch64 `ivshmem-mesh` 让 99 台 ArceOS 客户机通过 ivshmem 完成 Message V1 全互联；`ivshmem-mix` 覆盖 ArceOS、Linux、StarryOS 和 Zephyr 四端协议，后三端从既有 `qemu-aarch64` managed image bundle 的 `ivshmem-mix/` 子树启动；`ivshmem-smoke` 从当前 checkout 构建 publisher 和 subscriber，验证双端 48 字节消息交换。各项的完整边界和运行输入见[qemu/README.md](qemu/README.md)。
+
+当前 AArch64 HTTP control-plane、`ivshmem-mesh`、`ivshmem-mix` 和 `ivshmem-smoke` 同属主 CI 的 `test-axvisor-aarch64-qemu-http-ivshmem` 作业；RISC-V `smoke/smp-ipi` 和 `manual` 下的两个三 ArceOS 控制台变体仍保持手动。
 
 板卡保留13个normal入口，其中8个进入主CI：OrangePi的三客机、两个单客机机器人、两个UART6双客机，以及ASUS、ROC、Phytium各一项。其余普通Linux/Starry启动、24客机网络、Rock4D、RDK-S100保持原未登记状态。两个perf30变体与virtcpufreq模板已整合到`apps/suite/axvisor/board/orangepi-5-plus/robot-linux-perf30`，不再由本目录发现，也未新增自动登记。`board --list`另兼容展示3个性能目录入口，不应将它们重复计入本目录CI。
 
@@ -162,6 +164,6 @@ OrangePi模拟机器人场景使用`robot/robot-virtual-linux`与`robot/robot-vi
 
 原两项控制台检查interleave/atomic-output已迁入[apps/suite](../../apps/suite/axvisor/qemu/aarch64/console/README.md)，不再由test-suit发现；普通CI保留原25项功能，并接入新主线的PCI memory专项；general整组仍是原五项CI检查。
 
-本轮迁移的 27 个入口直接从本目录根发现，无需传 `--test-group normal`；原 `normal/board-loongson-3a6000-ll` 完整板测入口保持兼容，不在本次迁移范围。仓库内场景仍以`qemu/...`和`board/...`选择；外部项目原有命名分组保持，平铺自定义根可显式使用`--test-group .`。应用的命名分组和SDK内部`test/normal`执行方式目录不受影响。
+本轮迁移的 28 个入口直接从本目录根发现，无需传 `--test-group normal`；原 `normal/board-loongson-3a6000-ll` 完整板测入口保持兼容，不在本次迁移范围。仓库内场景仍以`qemu/...`和`board/...`选择；外部项目原有命名分组保持，平铺自定义根可显式使用`--test-group .`。应用的命名分组和SDK内部`test/normal`执行方式目录不受影响。
 
 板卡后端或直接`axvisor qemu`入口只提供整组计时，不能静默忽略更短的成员预算：整组上限已足以约束全部成员时可执行，否则启动前拒绝该配置，要求使用有序QEMU测试/应用入口或保留独立限时板测场景。当前板卡配置仍保留原预算；未声明成员预算的旧应用继续使用其整组预算。

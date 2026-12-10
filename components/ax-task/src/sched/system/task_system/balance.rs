@@ -72,15 +72,26 @@ impl TaskSystem {
         self.root_domain.lock().online.clone()
     }
 
+    #[inline]
     pub(crate) fn publish_run_queue_summary(
         &self,
         remote: &CpuRemote,
         run_queue: &mut CpuRunQueueState,
     ) {
         let online = remote.accepts_placement();
-        if !run_queue.take_summary_dirty(online) {
-            return;
+        remote.publish_tick_dependency(run_queue, online, self.has_multiple_cpus());
+        if run_queue.take_summary_dirty(online) {
+            self.publish_changed_run_queue_summary(remote, run_queue, online);
         }
+    }
+
+    #[inline(never)]
+    fn publish_changed_run_queue_summary(
+        &self,
+        remote: &CpuRemote,
+        run_queue: &mut CpuRunQueueState,
+        online: bool,
+    ) {
         let _ = remote.publish_run_queue_load_summary(run_queue);
         if let Some((previous, publication)) = run_queue.take_domain_publication(online) {
             self.root_domain

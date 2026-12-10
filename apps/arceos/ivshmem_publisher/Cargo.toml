@@ -1,0 +1,23 @@
+[package]
+name = "arceos-ivshmem-publisher"
+version = "0.1.0"
+edition.workspace = true
+authors = ["AxVisor Team"]
+publish = false
+
+[features]
+default = []
+arceos = [
+  "dep:ax-std",
+  "dep:arceos-ivshmem-pci",
+  "ax-std/arceos",
+  "ax-std/paging",
+  "ax-std/alloc",
+]
+
+[dependencies]
+ax-std = { workspace = true, optional = true, features = ["default"] }
+arceos-ivshmem-pci = { path = "../ivshmem-pci", optional = true }
+
+[package.metadata.axstd]
+features = ["log-level-info"]

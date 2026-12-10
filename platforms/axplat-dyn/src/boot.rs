@@ -12,9 +12,11 @@ fn main() -> ! {
     }
 
     let cpu_idx = somehal::smp::early_current_cpu_idx();
-    validate_frozen_percpu_layout();
     bind_current_cpu(cpu_index(cpu_idx))
         .unwrap_or_else(|error| panic!("failed to bind the primary CPU-local area: {error}"));
+    // SAFETY: the primary's CPU-local state is installed. IRQs are still
+    // masked, and no secondary or boot resource consumer can run yet.
+    unsafe { somehal::initialize_boot_resources() };
     // SAFETY: final someboot entry already installed this image's stack,
     // exception vectors and page tables; binding above replaced CPU-local state.
     // No platform memory cache or runtime allocator has been initialized yet.
@@ -28,16 +30,6 @@ fn secondary_main() {
     {
         ax_plat::call_secondary_main(meta.cpu_idx);
     }
-}
-
-fn validate_frozen_percpu_layout() {
-    let platform = somehal::smp::percpu_data_layout()
-        .expect("someboot must publish CPU-local storage before platform entry");
-    let installed = ax_percpu::layout()
-        .expect("someboot final-high must install the CPU-local layout exactly once");
-    assert_eq!(installed.runtime_base(), platform.runtime_base);
-    assert_eq!(installed.area_stride(), platform.area_stride);
-    assert_eq!(installed.area_count(), platform.area_count);
 }
 
 fn cpu_index(cpu_idx: usize) -> CpuIndex {

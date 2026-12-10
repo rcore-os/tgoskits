@@ -212,6 +212,26 @@ cargo xtask starry app run -t mariadb --arch x86_64
 cargo xtask starry app run -t mariadb --arch riscv64
 ```
 
+## SBCL
+
+`sbcl` 在 StarryOS x86_64 QEMU 中运行 Debian 的 Steel Bank Common Lisp。
+[`prebuild.sh`](sbcl/prebuild.sh) 校验并解包固定版本的 SBCL、glibc 和 Zstandard，
+只写入本次运行的 rootfs，保留 Alpine 原有的 musl loader。首次准备需要联网下载，
+客户机运行不需要联网。
+
+```bash
+cargo xtask starry app qemu -t sbcl --arch x86_64
+```
+
+[`smoke.lisp`](sbcl/smoke.lisp) 将 Lisp 源文件编译为 FASL 后加载，读取 shell 子进程的
+输出并检查退出码，再用 Lisp 线程调用编译后的函数。全部通过后输出 `STARRY_SBCL_SMOKE_PASSED`。
+
+要使用交互式 REPL，运行以下命令，在客户机提示符下输入 `sbcl`，再以 `(quit)` 退出。
+
+```bash
+cargo xtask starry app qemu -t sbcl --arch x86_64 --qemu-config qemu-x86_64-manual.toml
+```
+
 ## jcode
 
 The `jcode` case is an x86_64 QEMU app workflow that downloads the jcode AI coding

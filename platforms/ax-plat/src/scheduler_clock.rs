@@ -221,6 +221,7 @@ impl SchedulerClock {
         }
     }
 
+    #[inline(always)]
     fn stable_source(&self, raw_clock: u64) -> Option<u64> {
         // Linux `sched_clock_cpu()` returns `sched_clock()` directly once the
         // clock is stable. A concurrent transition makes later samples use the
@@ -411,6 +412,12 @@ pub(crate) unsafe fn source_current(calling_raw_clock: u64) -> Result<u64, Sched
     if let Some(clock) = SCHEDULER_CLOCK.stable_source(calling_raw_clock) {
         return Ok(clock);
     }
+    // SAFETY: forwarded from this function's migration-exclusion contract.
+    unsafe { source_unstable_current(calling_raw_clock) }
+}
+
+#[inline(never)]
+unsafe fn source_unstable_current(calling_raw_clock: u64) -> Result<u64, SchedulerClockError> {
     // SAFETY: the public boundary requires a migration pin for the complete
     // current-CPU sample.
     unsafe {

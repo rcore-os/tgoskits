@@ -18,9 +18,7 @@ static SBI_CONSOLE: SbiConsole = SbiConsole;
 
 impl crate::console::ArchConsoleOps for Console {
     fn init() -> bool {
-        unsafe {
-            crate::console::set_out(&SBI_CONSOLE);
-        }
+        crate::console::set_sbi_output(&SBI_CONSOLE);
         true
     }
 

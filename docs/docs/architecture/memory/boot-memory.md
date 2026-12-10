@@ -234,7 +234,11 @@ boot 页表引擎不依赖 `ax-alloc`，从而避免“建立运行时页表之�
 
 ![启动期每 CPU 预分配区域](./images/boot-percpu-layout.svg)
 
-`allocate_cpu_areas()` 只保留并清零原始物理存储；切换到最终高地址镜像后，`initialize_percpu_layout()` 调用标量应用程序二进制接口 `__percpu_initialize_layout()` 构造全部 typed per-CPU 值，再写入 CPU identity、stack top、页表地址并完成 cache maintenance。运行期发布 CPU 数采用 Release，读取采用 Acquire。应用处理器启动后只绑定已构造区域并初始化本 CPU Slab，不重新申请 metadata 或 stack。
+`allocate_cpu_areas()` 预留并清零原始物理存储。切换到最终映射后，somehal 调用
+`ax_percpu::initialize_layout()` 构造逐处理器值，someboot 随后写入 CPU 标识和栈地址，
+并在发布区域数量前完成缓存维护。主核安装内核页表后，`somehal::post_paging()`
+补齐次核启动记录中的页表地址。次核通过已有的唤醒和发布顺序读取这些记录，
+绑定已构造的逐处理器区并初始化本核 Slab。
 
 ## 5. 运行时交接
 

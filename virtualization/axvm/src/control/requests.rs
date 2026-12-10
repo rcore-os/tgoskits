@@ -1,18 +1,15 @@
 //! Guest requests execute on the lifecycle owner with exact activation identity.
 
 use axaddrspace::NestedPageTableOps;
-use axdevice_base::GuestMemoryAccess;
 use axhvc::HyperCallCode;
 
 use super::{Owner, StartupReply};
 use crate::{
-    AxVmError, AxVmResult, OperationId, VmStatus, VmVcpuState,
-    guest_memory::MemoryUpdate,
+    AxVmError, VmStatus, VmVcpuState,
     identity::VcpuInstance,
     operation::OperationCompletion,
     runtime::{
         hvc::{self, GuestRequest, HyperCallAbi},
-        ivc::{self, IvcEndpointPlan},
         vcpus::{CpuOnArgs, VcpuOnError},
     },
 };
@@ -134,8 +131,10 @@ impl Owner {
             GuestRequest::NestedFault { addr, access_flags } => {
                 // Linear RAM mappings are populated eagerly. A permission or
                 // missing-mapping fault cannot be repaired by granting access.
-                let mapping =
-                    NestedPageTableOps::query(self.vm.resources.address_space.page_table(), addr);
+                let mapping = NestedPageTableOps::query(
+                    self.vm.resources.address_space.lock_irqsave().page_table(),
+                    addr,
+                );
                 let result = match mapping {
                     Ok((_, flags, _)) if flags.contains(access_flags) => Ok(0),
                     _ => Err(AxVmError::memory(
@@ -170,9 +169,11 @@ impl Owner {
                 );
                 completion.finish(Ok(result));
             }
-            GuestRequest::Hypercall { code, args } => {
-                let result = self.hypercall(completion.id(), code, args);
-                completion.finish(result);
+            GuestRequest::Hypercall { code, .. } => {
+                completion.finish(Err(AxVmError::unsupported(
+                    "guest hypercall",
+                    format_args!("code={:#x}", code as u32),
+                )));
             }
         }
     }
@@ -272,242 +273,5 @@ impl Owner {
                 }
             }
         }
-    }
-
-    fn ivc_endpoint_plan(&self) -> AxVmResult<IvcEndpointPlan> {
-        let run = self.run.as_ref().expect("IVC request run");
-        let devices = run.services.devices();
-        let aperture = devices
-            .service::<ivc::IvcApertureAllocatorKey>()
-            .map_err(|error| AxVmError::device("resolve IVC aperture", error))?;
-        let notify = match devices.service::<ivc::IvcNotifyEndpointKey>() {
-            Ok(endpoint) => Some(endpoint),
-            Err(axdevice::DeviceManagerError::ResourceNotFound { .. }) => None,
-            Err(error) => return Err(AxVmError::device("resolve IVC notify endpoint", error)),
-        };
-        Ok(IvcEndpointPlan {
-            owner: self.shared.key(),
-            run: run.id,
-            aperture,
-            notify,
-            signals: run.signals.clone(),
-        })
-    }
-
-    fn hypercall(
-        &mut self,
-        operation: OperationId,
-        code: HyperCallCode,
-        args: [u64; 6],
-    ) -> AxVmResult<usize> {
-        debug!("owner guest hypercall {code:?}, operation={operation:?}");
-        match code {
-            HyperCallCode::HIVCPublishChannel | HyperCallCode::HIVCSubscribChannel => {
-                let subscribing = code == HyperCallCode::HIVCSubscribChannel;
-                let (base_ptr, size_ptr) = if subscribing {
-                    (args[2], args[3])
-                } else {
-                    (args[1], args[2])
-                };
-                let memory = self.run.as_ref().expect("IVC run").services.memory();
-                let requested = if subscribing {
-                    ivc::MAX_IVC_CHANNEL_SIZE
-                } else {
-                    let mut bytes = [0u8; size_of::<usize>()];
-                    memory
-                        .clone()
-                        .read((size_ptr as usize).into(), &mut bytes)
-                        .map_err(|error| AxVmError::device("read IVC requested size", error))?;
-                    usize::from_le_bytes(bytes)
-                };
-                let attach = if subscribing {
-                    self.shared.ivc.prepare_subscribe(
-                        args[0] as usize,
-                        args[1] as usize,
-                        requested,
-                        self.ivc_endpoint_plan()?,
-                    )?
-                } else {
-                    self.shared.ivc.prepare_publish(
-                        args[0] as usize,
-                        requested,
-                        1,
-                        self.ivc_endpoint_plan()?,
-                    )?
-                };
-                let range = attach.mapping().range;
-                let revision =
-                    match self.update_memory(operation, MemoryUpdate::Map(attach.mapping())) {
-                        Ok(revision) => revision,
-                        Err(error) => {
-                            let installed = self
-                                .vm
-                                .resources
-                                .memory_leases
-                                .iter()
-                                .any(|lease| lease.range == range)
-                                || self
-                                    .run
-                                    .as_ref()
-                                    .is_some_and(|run| run.pending_memory.is_some());
-                            if !installed {
-                                attach.cancel_uninstalled()?;
-                            }
-                            // Installed reservations remain in the manager's table
-                            // and are retired by stop through prepare_teardown.
-                            return Err(error);
-                        }
-                    };
-                let address = attach.guest_addr().as_usize();
-                let size = attach.size();
-                let binding = attach.commit(revision)?;
-                self.ivc_bindings.push(binding);
-                // The memory port is reacquired after the owner publishes the
-                // new revision. This keeps the result copy coupled to the
-                // active run service instead of a port captured before the
-                // translation transaction.
-                let result_memory = self
-                    .run
-                    .as_ref()
-                    .expect("IVC result memory run")
-                    .services
-                    .memory();
-                let write = result_memory
-                    .with_access(|access| {
-                        access
-                            .write((base_ptr as usize).into(), &address.to_le_bytes())
-                            .and_then(|()| {
-                                access.write((size_ptr as usize).into(), &size.to_le_bytes())
-                            })
-                    })
-                    .map_err(|error| AxVmError::device("acquire IVC result memory", error))?
-                    .map_err(|error| AxVmError::device("write IVC mapping result", error));
-                if let Err(error) = write {
-                    let detach = if subscribing {
-                        self.shared.ivc.prepare_unsubscribe(
-                            args[0] as usize,
-                            args[1] as usize,
-                            self.shared.key(),
-                        )?
-                    } else {
-                        self.shared
-                            .ivc
-                            .prepare_unpublish(self.shared.key(), args[0] as usize)?
-                    };
-                    self.close_ivc(operation, detach)?;
-                    return Err(error);
-                }
-                Ok(0)
-            }
-            HyperCallCode::HIVCUnPublishChannel => {
-                let detach = self
-                    .shared
-                    .ivc
-                    .prepare_unpublish(self.shared.key(), args[0] as usize)?;
-                self.close_ivc(operation, detach)?;
-                self.ivc_bindings.retain(|binding| {
-                    !(binding.key().publisher == self.shared.key()
-                        && binding.key().key == args[0] as usize)
-                });
-                Ok(0)
-            }
-            HyperCallCode::HIVCUnSubscribChannel => {
-                let detach = self.shared.ivc.prepare_unsubscribe(
-                    args[0] as usize,
-                    args[1] as usize,
-                    self.shared.key(),
-                )?;
-                self.close_ivc(operation, detach)?;
-                self.ivc_bindings.retain(|binding| {
-                    !(binding.key().publisher.vm_id() == args[0] as usize
-                        && binding.key().key == args[1] as usize)
-                });
-                Ok(0)
-            }
-            HyperCallCode::HIVCNotify => {
-                self.shared.ivc.notify_channel(
-                    args[0] as usize,
-                    args[1] as usize,
-                    self.shared.key(),
-                    args[2] as usize,
-                )?;
-                Ok(0)
-            }
-            _ => Err(AxVmError::unsupported(
-                "guest hypercall",
-                format_args!("code={:#x}", code as u32),
-            )),
-        }
-    }
-
-    fn close_ivc(
-        &mut self,
-        operation: OperationId,
-        detach: ivc::IvcDetach<crate::HostPagingHandler>,
-    ) -> AxVmResult {
-        let run = self.run.as_ref().expect("IVC close run");
-        if detach.vm() != self.shared.key() || detach.run() != run.id {
-            return Err(AxVmError::StaleRun {
-                expected: detach.run(),
-                current: Some(run.id),
-            });
-        }
-        if !self.vm.config().pass_through_devices().is_empty() && self.state != VmStatus::Stopping {
-            // The manager retains the closed endpoint and aperture; the VM's
-            // mapping lease retains its backing. Stop/reset/delete must refuse
-            // before teardown until assigned DMA quiescence can be proven.
-            detach.retain_closed_mapping()?;
-            warn!(
-                "IVC endpoint closed; mapping retained until board reset for VM[{}] GPA={:#x}",
-                self.shared.key().vm_id(),
-                detach.range().start().as_usize(),
-            );
-            return Ok(());
-        }
-        self.retire_ivc(operation, detach)
-    }
-
-    fn retire_ivc(
-        &mut self,
-        operation: OperationId,
-        detach: ivc::IvcDetach<crate::HostPagingHandler>,
-    ) -> AxVmResult {
-        let run = self.run.as_ref().expect("IVC retirement run");
-        if detach.vm() != self.shared.key() || detach.run() != run.id {
-            return Err(AxVmError::StaleRun {
-                expected: detach.run(),
-                current: Some(run.id),
-            });
-        }
-        let range = detach.range();
-        let mapped = self
-            .vm
-            .resources
-            .memory_leases
-            .iter()
-            .any(|lease| lease.range == range);
-        let revision = if mapped {
-            self.update_memory(operation, MemoryUpdate::Unmap(range))?
-        } else {
-            // Uninstalled reservations become eligible only during the
-            // stop transaction, after both candidate roots were retired.
-            if self.state != VmStatus::Stopping {
-                return Err(AxVmError::invalid_state(
-                    "retire IVC reservation",
-                    "mapping retirement is not established",
-                ));
-            }
-            self.run.as_ref().expect("retiring IVC run").revision
-        };
-        detach.commit(revision)
-    }
-
-    pub(super) fn teardown_ivc(&mut self, operation: OperationId) -> AxVmResult {
-        let detached = self.shared.ivc.prepare_teardown(self.shared.key())?;
-        for detach in detached {
-            self.retire_ivc(operation, detach)?;
-        }
-        self.ivc_bindings.clear();
-        Ok(())
     }
 }

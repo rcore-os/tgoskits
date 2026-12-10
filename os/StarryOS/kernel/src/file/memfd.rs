@@ -624,6 +624,14 @@ impl FileLike for Memfd {
         self.inner.set_nonblocking(non_blocking)
     }
 
+    fn owner(&self) -> StarryResult<i32> {
+        self.inner.owner()
+    }
+
+    fn set_owner(&self, owner: i32) -> StarryResult {
+        self.inner.set_owner(owner)
+    }
+
     fn from_fd(fd: core::ffi::c_int) -> StarryResult<Arc<Self>>
     where
         Self: Sized + 'static,

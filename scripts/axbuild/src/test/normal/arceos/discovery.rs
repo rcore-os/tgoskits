@@ -117,7 +117,15 @@ pub(crate) fn load_arceos_test_suit_qemu_case(
     target: &str,
     feature: &str,
 ) -> anyhow::Result<ArceosQemuCase> {
-    let build_config_path = arceos_test_suit_build_config_path(root, target)?;
+    let case_build = root
+        .join("cases")
+        .join(feature)
+        .join(format!("build-{target}.toml"));
+    let build_config_path = if case_build.is_file() {
+        case_build
+    } else {
+        arceos_test_suit_build_config_path(root, target)?
+    };
     let qemu_config_path = arceos_test_suit_case_qemu_config_path(root, arch, feature)?;
     let host_http_server = qemu_test::load_qemu_case_host_http_server(&qemu_config_path)?;
     Ok(ArceosQemuCase {

@@ -680,6 +680,7 @@ pub(crate) fn into_base_cargo_config(
         "AX_SCHEDULER_TICK_MS".into(),
         runtime.scheduler_tick_ms.to_string(),
     );
+    env.insert("AX_NOHZ_FULL".into(), runtime.nohz_full.to_string());
     Cargo {
         env,
         target,

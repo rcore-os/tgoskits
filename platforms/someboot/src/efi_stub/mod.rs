@@ -4,17 +4,17 @@ use core::{
     ffi::c_void,
     fmt::Write,
     mem::{MaybeUninit, align_of, size_of},
-    ptr::{addr_of_mut, null},
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    ptr::{NonNull, addr_of_mut, null},
 };
 
 pub use uefi::Status;
 use uefi::{
-    Guid, Result,
-    boot::{self, AllocateType, MemoryDescriptor, MemoryType},
+    Guid,
+    boot::{AllocateType, MemoryDescriptor, MemoryType},
     guid,
     prelude::*,
     proto::{
+        console::text::Output,
         device_path::build,
         loaded_image::LoadedImage,
         media::{
@@ -24,16 +24,21 @@ use uefi::{
         rng::Rng,
     },
     runtime,
-    system::with_config_table,
-    table::{self, cfg::ConfigTableEntry},
+    table::cfg::ConfigTableEntry,
 };
+use uefi_raw::table::system::SystemTable;
 
 use crate::{
     ArchTrait,
     acpi::set_rsdp,
     arch::{Arch, relocate},
+    boot_cell::BootCell,
+    entry::PrimaryCpuInitInfo,
+    handoff::{received, source},
     mem::{__io, __va},
 };
+pub(crate) mod boot_services;
+use boot_services::{FirmwareBootContext, FirmwareRuntimeContext};
 
 cfg_select! {
     target_arch = "loongarch64" => {
@@ -47,7 +52,6 @@ cfg_select! {
     }
 }
 
-const EFI_IMAGE_HANDLE_UNSET: usize = usize::MAX;
 const EXIT_BOOT_MEMORY_MAP_BUFFER_SIZE: usize = 128 * 1024;
 const EXIT_BOOT_MEMORY_MAP_DESCRIPTOR_CAPACITY: usize =
     EXIT_BOOT_MEMORY_MAP_BUFFER_SIZE / size_of::<MemoryDescriptor>();
@@ -71,26 +75,78 @@ static mut EXIT_BOOT_MEMORY_MAP_BUFFER: AlignedBytes<EXIT_BOOT_MEMORY_MAP_BUFFER
 static mut EXIT_BOOT_MEMORY_MAP_DESCRIPTORS: [MaybeUninit<MemoryDescriptor>;
     EXIT_BOOT_MEMORY_MAP_DESCRIPTOR_CAPACITY] =
     [const { MaybeUninit::uninit() }; EXIT_BOOT_MEMORY_MAP_DESCRIPTOR_CAPACITY];
-static EFI_IMAGE_HANDLE: AtomicUsize = AtomicUsize::new(EFI_IMAGE_HANDLE_UNSET);
+static EFI_RUNTIME_TABLE: BootCell<usize> = BootCell::new(0);
+#[cfg(target_arch = "aarch64")]
+static COMPLETED_FIRMWARE_EL: BootCell<Option<u8>> = BootCell::new(None);
+
+#[cfg(not(target_arch = "aarch64"))]
+static EFI_ENTRY: BootCell<Option<(usize, usize)>> = BootCell::new(None);
+
 #[cfg(target_arch = "loongarch64")]
 unsafe extern "C" {
     fn __bss_start();
     fn __bss_stop();
 }
 
-pub(crate) fn setup_service(system_table: *const ::core::ffi::c_void) {
-    let system_table = platform::normalize_system_table(system_table);
-    unsafe { table::set_system_table(system_table.cast()) };
-    let inherited_handoff = platform::prepare_service_context(system_table);
-    if let Some(image_handle) = saved_image_handle() {
-        unsafe { boot::set_image_handle(image_handle) };
+pub(crate) fn system_table() -> Option<NonNull<SystemTable>> {
+    NonNull::new(*EFI_RUNTIME_TABLE as *mut SystemTable)
+}
+
+#[cfg(all(efi, target_arch = "aarch64"))]
+pub(crate) fn completed_firmware_el() -> Option<u8> {
+    *COMPLETED_FIRMWARE_EL
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+pub(crate) fn prepare_efi_primary(info: PrimaryCpuInitInfo) {
+    // SAFETY: the EFI entry handed these raw ABI values to this boot CPU.
+    let (system, image) =
+        unsafe { EFI_ENTRY.update(Option::take) }.expect("missing EFI entry parameters");
+    let system = platform::normalize_system_table(system as *const c_void);
+    let system = NonNull::new(system.cast_mut().cast()).expect("missing EFI system table");
+    // SAFETY: the one-time EFI entry handle was received from firmware or
+    // from the caller of the validated inherited EFI handoff.
+    let image =
+        unsafe { Handle::from_ptr(image as *mut c_void) }.expect("missing EFI image handle");
+    #[cfg(target_arch = "loongarch64")]
+    if platform::inherited_handoff() {
+        platform::prepare_inherited(system, image);
+        find_fdt(system);
+        find_acpi_rsdp(system);
+        crate::entry::prepare_primary(info, None);
+        publish_runtime_table(system);
+        return;
     }
-    if !inherited_handoff {
-        setup_console();
-        println!("UEFI console ok.");
+    // SAFETY: the native entry supplies a live firmware table and image;
+    // this boot CPU alone owns the firmware preparation scope.
+    unsafe { prepare_firmware_primary(system, image, info) };
+}
+
+fn publish_runtime_table(system: NonNull<SystemTable>) {
+    // SAFETY: the boot CPU publishes the retained mapping once, before SMP.
+    unsafe { EFI_RUNTIME_TABLE.update(|slot| *slot = system.as_ptr() as usize) };
+}
+
+fn with_config_table<R>(
+    table: NonNull<SystemTable>,
+    read: impl FnOnce(&[ConfigTableEntry]) -> R,
+) -> R {
+    // SAFETY: the boot CPU owns the current firmware mapping. The raw entries
+    // and ConfigTableEntry both have the UEFI GUID-plus-pointer layout.
+    let (count, entries) = unsafe {
+        let table = table.as_ref();
+        (
+            table.number_of_configuration_table_entries,
+            table.configuration_table,
+        )
+    };
+    if count == 0 {
+        return read(&[]);
     }
-    find_fdt();
-    find_acpi_rsdp();
+    assert!(!entries.is_null(), "missing EFI configuration entries");
+    // SAFETY: firmware supplied count live entries. The callback only reads
+    // them and cannot retain a borrow or change the table through this slice.
+    read(unsafe { core::slice::from_raw_parts(entries.cast(), count) })
 }
 
 pub(crate) mod memmap;
@@ -122,10 +178,38 @@ unsafe extern "C" fn efi_pe_entry_main(
     system_table: *const ::core::ffi::c_void,
 ) -> Status {
     unsafe {
-        save_image_handle(image_handle);
-        boot::set_image_handle(image_handle);
-        table::set_system_table(system_table.cast());
-        platform::prepare_entry_payload(image_handle);
+        let system = NonNull::new(system_table.cast_mut().cast::<SystemTable>())
+            .expect("missing EFI system table");
+        let services_present = !system.as_ref().boot_services.is_null();
+        let inherited_entry =
+            platform::inherited_entry_paddr(system_table, efi_pe_entry_main as *const () as usize);
+        with_config_table(system, |tables| {
+            // SAFETY: the firmware configuration table and handoff records
+            // are live during this synchronous source classification.
+            match source::read(tables, services_present, inherited_entry, |pointer| {
+                platform::handoff_address(pointer, inherited_entry.is_some())
+            })
+            .expect("invalid EFI boot source")
+            {
+                source::BootSource::Firmware(record) => {
+                    received::remember(record.and_then(|record| record.metadata()));
+                }
+                source::BootSource::Inherited(record) => {
+                    #[cfg(target_arch = "loongarch64")]
+                    platform::load_inherited_payload(record);
+                    #[cfg(not(target_arch = "loongarch64"))]
+                    {
+                        let _ = record;
+                        unreachable!("post-EBS handoff is unsupported on this architecture");
+                    }
+                }
+            }
+        });
+        #[cfg(target_arch = "aarch64")]
+        prepare_firmware_primary(system, image_handle, crate::arch::primary_info());
+        #[cfg(not(target_arch = "aarch64"))]
+        EFI_ENTRY
+            .update(|slot| *slot = Some((system_table as usize, image_handle.as_ptr() as usize)));
         // Safety: `system_table` comes from the EFI firmware entry path and
         // matches the contract documented on `ArchTrait::efi_enter_kernel`.
         if Arch::efi_enter_kernel(system_table) {
@@ -196,14 +280,63 @@ pub unsafe extern "efiapi" fn efi_pe_entry(
     )
 }
 
-pub(crate) fn exit_boot_services() {
-    if platform::inherited_handoff() {
-        return;
+/// # Safety
+/// The EFI entry must retain the live firmware stack, execution context and
+/// mappings. Only the boot CPU owns the table and can exit services.
+unsafe fn prepare_firmware_primary(
+    system: NonNull<SystemTable>,
+    image: Handle,
+    info: PrimaryCpuInitInfo,
+) {
+    // SAFETY: the entry owns the only active EFI context on this boot CPU.
+    let boot = unsafe { FirmwareBootContext::new(system, image) };
+    // SAFETY: the firmware table's output protocol remains live until EBS.
+    unsafe { setup_console(system) };
+    #[cfg(target_arch = "aarch64")]
+    let firmware_el = {
+        let level = ax_cpu::registers::current_exception_level();
+        println!("UEFI firmware entry at EL{level}");
+        level
+    };
+    println!("UEFI application started.");
+    load_firmware_entry_payload(&boot);
+    find_fdt(system);
+    find_acpi_rsdp(system);
+    #[cfg(feature = "boot-resources")]
+    crate::boot_resources::prepare_static_plan(&boot).expect("invalid EFI boot resource plan");
+    #[cfg(all(target_arch = "loongarch64", feature = "efi-handoff"))]
+    platform::handoff::prepare_firmware(system, &boot);
+    crate::entry::prepare_primary(info, boot_entropy(&boot));
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        let level = ax_cpu::registers::current_exception_level();
+        assert_eq!(
+            level, firmware_el,
+            "firmware exception level changed before EBS"
+        );
+        println!("UEFI ExitBootServices at EL{level}");
     }
     println!("Exiting UEFI boot services...");
-    UEFI_SERVICE_EXIT.store(true, core::sync::atomic::Ordering::Relaxed);
-    let mem_map = unsafe { exit_boot_services_no_alloc() };
+    let runtime = boot.exit_boot_services();
+    #[cfg(target_arch = "aarch64")]
+    {
+        let level = ax_cpu::registers::current_exception_level();
+        assert_eq!(
+            level, firmware_el,
+            "firmware exception level changed during EBS"
+        );
+        // SAFETY: only the boot CPU records completion before its EL transition.
+        unsafe { COMPLETED_FIRMWARE_EL.update(|saved| *saved = Some(level as u8)) };
+    }
+    finish_firmware_handoff(runtime);
+}
 
+fn finish_firmware_handoff(runtime: FirmwareRuntimeContext) {
+    let FirmwareRuntimeContext {
+        system: table,
+        memory_map: mem_map,
+    } = runtime;
     if let Some((start, end)) = crate::boot_payload::staged_uefi() {
         let allocation_end = end
             .checked_next_multiple_of(crate::consts::PAGE_SIZE)
@@ -235,30 +368,32 @@ pub(crate) fn exit_boot_services() {
         )
     };
 
+    // Reserve the firmware table storage while its pointers are still in
+    // the firmware mapping, before installing the kernel's runtime aliases.
+    memmap::setup_memory_map(table, mem_map.entries());
+    // SAFETY: the firmware table is still mapped for this transition, and the
+    // compacted map describes its retained Runtime Services ranges.
     unsafe {
-        if let Some(st) = uefi::table::system_table_raw() {
-            let virtual_system_table = platform::runtime_system_table(st.as_ptr());
-            let runtime_services =
-                st.as_ref().runtime_services.as_ref().unwrap_or_else(|| {
-                    reset_on_exit_boot_services_failure(Status::INVALID_PARAMETER)
-                });
-            let status = (runtime_services.set_virtual_address_map)(
-                virtual_map_size,
-                mem_map.desc_size,
-                mem_map.desc_version,
-                map_ptr.cast::<MemoryDescriptor>(),
-            );
-            if status != Status::SUCCESS {
-                reset_on_exit_boot_services_failure(status);
-            }
-            table::set_system_table(virtual_system_table);
+        let virtual_system_table = platform::runtime_system_table(table.as_ptr());
+        let runtime_services = table.as_ref().runtime_services.as_ref().unwrap_or_else(|| {
+            reset_on_exit_boot_services_failure(table, Status::INVALID_PARAMETER)
+        });
+        let status = (runtime_services.set_virtual_address_map)(
+            virtual_map_size,
+            mem_map.desc_size,
+            mem_map.desc_version,
+            map_ptr.cast::<MemoryDescriptor>(),
+        );
+        if status != Status::SUCCESS {
+            reset_on_exit_boot_services_failure(table, status);
         }
+        publish_runtime_table(
+            NonNull::new(virtual_system_table).expect("missing EFI runtime table"),
+        );
     }
-
-    memmap::setup_memory_map(mem_map.entries());
     platform::reserve_boot_memory();
     #[cfg(feature = "boot-resources")]
-    for resource in crate::boot_resources::snapshots()
+    for resource in unsafe { crate::boot_resources::boot_snapshots() }
         .iter()
         .filter(|r| r.id != 0)
     {
@@ -270,27 +405,25 @@ pub(crate) fn exit_boot_services() {
         ))
         .expect("failed to reserve boot resource");
     }
-    crate::boot_payload::reserve_staged_uefi();
+    crate::boot_payload::reserve_staged_uefi().expect("failed to reserve host archive");
 }
 
-fn load_firmware_entry_payload(image_handle: Handle) {
-    setup_console();
-    println!("UEFI application started.");
-    load_efi_cmdline(image_handle);
-    load_efi_payload();
+fn load_firmware_entry_payload(boot: &FirmwareBootContext) {
+    load_efi_cmdline(boot);
+    load_efi_payload(boot);
 }
 
 pub(crate) fn init_boot_memory_map() {
     platform::init_boot_memory_map();
 }
 
-fn load_efi_payload() {
-    let archive_staged = load_linux_initrd();
+fn load_efi_payload(boot: &FirmwareBootContext) {
+    let archive_staged = load_linux_initrd(boot);
     if crate::cmdline::has_handoff_cmdline() && archive_staged {
         return;
     }
 
-    let Ok(mut fs) = boot::get_image_file_system(boot::image_handle()) else {
+    let Ok(mut fs) = boot.get_image_file_system(boot.image_handle()) else {
         return;
     };
     let mut volume = fs.open_volume().expect("failed to open UEFI boot volume");
@@ -324,18 +457,20 @@ fn load_efi_payload() {
             "invalid UEFI host archive size"
         );
         let pages = size.div_ceil(crate::consts::PAGE_SIZE);
-        let image = boot::open_protocol_exclusive::<LoadedImage>(boot::image_handle())
+        let image = boot
+            .open_protocol_exclusive::<LoadedImage>(boot.image_handle())
             .expect("failed to inspect the loaded UEFI image");
         let (image_base, _) = image.info();
         let max_address = (image_base as usize)
             .checked_sub(1)
             .expect("loaded UEFI image has no lower address for host archive");
-        let address = boot::allocate_pages(
-            AllocateType::MaxAddress(max_address as _),
-            MemoryType::LOADER_DATA,
-            pages,
-        )
-        .expect("failed to allocate UEFI host archive below the loaded image");
+        let address = boot
+            .allocate_pages(
+                AllocateType::MaxAddress(max_address as _),
+                MemoryType::LOADER_DATA,
+                pages,
+            )
+            .expect("failed to allocate UEFI host archive below the loaded image");
         // SAFETY: allocate_pages returned at least `size` writable bytes.
         let bytes = unsafe { core::slice::from_raw_parts_mut(address.as_ptr(), size) };
         read_exact_file(&mut file, bytes);
@@ -350,7 +485,7 @@ fn load_efi_payload() {
     }
 }
 
-fn load_linux_initrd() -> bool {
+fn load_linux_initrd(boot: &FirmwareBootContext) -> bool {
     let mut storage = [MaybeUninit::uninit(); LINUX_INITRD_DEVICE_PATH_SIZE];
     let mut device_path = build::DevicePathBuilder::with_buf(&mut storage)
         .push(&build::media::Vendor {
@@ -360,12 +495,13 @@ fn load_linux_initrd() -> bool {
         .expect("failed to build Linux initrd device path")
         .finalize()
         .expect("failed to finalize Linux initrd device path");
-    let handle = match boot::locate_device_path::<LoadFile2>(&mut device_path) {
+    let handle = match boot.locate_device_path::<LoadFile2>(&mut device_path) {
         Ok(handle) => handle,
         Err(error) if error.status() == Status::NOT_FOUND => return false,
         Err(error) => panic!("failed to locate Linux initrd provider: {error:?}"),
     };
-    let mut provider = boot::open_protocol_exclusive::<LoadFile2>(handle)
+    let mut provider = boot
+        .open_protocol_exclusive::<LoadFile2>(handle)
         .expect("failed to open Linux initrd provider");
     // SAFETY: `open_protocol_exclusive` keeps this firmware protocol instance
     // valid and uniquely borrowed for the lifetime of `provider`. `LoadFile2`
@@ -400,7 +536,8 @@ fn load_linux_initrd() -> bool {
         "invalid Linux initrd size: {size}"
     );
     let pages = size.div_ceil(crate::consts::PAGE_SIZE);
-    let address = boot::allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, pages)
+    let address = boot
+        .allocate_pages(AllocateType::AnyPages, MemoryType::LOADER_DATA, pages)
         .expect("failed to allocate Linux initrd");
     let mut loaded = size;
     // SAFETY: this is the same exclusively opened provider and finalized
@@ -419,7 +556,7 @@ fn load_linux_initrd() -> bool {
     };
     if status != Status::SUCCESS || loaded != size {
         // SAFETY: the allocation has not been handed to the kernel.
-        unsafe { boot::free_pages(address, pages) }
+        unsafe { boot.free_pages(address, pages) }
             .expect("failed to free invalid Linux initrd allocation");
         panic!("Linux initrd provider read failed: {status:?}, bytes={loaded}");
     }
@@ -432,8 +569,9 @@ fn load_linux_initrd() -> bool {
     true
 }
 
-fn load_efi_cmdline(image_handle: Handle) {
-    let image = boot::open_protocol_exclusive::<LoadedImage>(image_handle)
+fn load_efi_cmdline(boot: &FirmwareBootContext) {
+    let image = boot
+        .open_protocol_exclusive::<LoadedImage>(boot.image_handle())
         .expect("failed to open LoadedImage for EFI command line");
     let options = match image.load_options_as_cstr16() {
         Ok(options) => options,
@@ -477,17 +615,9 @@ fn read_exact_file(file: &mut RegularFile, bytes: &mut [u8]) {
     }
 }
 
-pub(crate) fn boot_entropy() -> Option<[u8; 32]> {
-    // An inherited LoongArch target is entered after the first loader has
-    // exited boot services. Firmware protocol calls (including RNG discovery)
-    // are no longer valid on that path; the target may still use a trusted FDT
-    // seed or explicitly report that no firmware entropy is available.
-    if platform::inherited_handoff() || !is_uefi_available() {
-        return None;
-    }
-
-    let handle = boot::get_handle_for_protocol::<Rng>().ok()?;
-    let mut rng = boot::open_protocol_exclusive::<Rng>(handle).ok()?;
+fn boot_entropy(boot: &FirmwareBootContext) -> Option<[u8; 32]> {
+    let handle = boot.get_handle_for_protocol::<Rng>().ok()?;
+    let mut rng = boot.open_protocol_exclusive::<Rng>(handle).ok()?;
     let mut seed = [0; 32];
     rng.get_rng(None, &mut seed).ok()?;
     Some(seed)
@@ -505,21 +635,11 @@ impl ExitBootMemoryMap {
     }
 }
 
-unsafe fn exit_boot_services_no_alloc() -> ExitBootMemoryMap {
-    let Some(system_table) = uefi::table::system_table_raw() else {
-        reset_on_exit_boot_services_failure(Status::INVALID_PARAMETER);
-    };
-    let boot_services = unsafe {
-        system_table
-            .as_ref()
-            .boot_services
-            .as_ref()
-            .unwrap_or_else(|| reset_on_exit_boot_services_failure(Status::INVALID_PARAMETER))
-    };
-    let Some(image_handle) = saved_image_handle() else {
-        reset_on_exit_boot_services_failure(Status::INVALID_PARAMETER);
-    };
-
+unsafe fn exit_boot_services_no_alloc(
+    table: NonNull<SystemTable>,
+    boot_services: &uefi_raw::table::boot::BootServices,
+    image_handle: Handle,
+) -> ExitBootMemoryMap {
     let mut status = Status::SUCCESS;
 
     for _ in 0..EXIT_BOOT_MEMORY_MAP_RETRIES {
@@ -543,7 +663,7 @@ unsafe fn exit_boot_services_no_alloc() -> ExitBootMemoryMap {
             continue;
         }
         if status != Status::SUCCESS {
-            reset_on_exit_boot_services_failure(status);
+            reset_on_exit_boot_services_failure(table, status);
         }
 
         // LoongArch firmware publishes callable service entry points in its
@@ -562,7 +682,7 @@ unsafe fn exit_boot_services_no_alloc() -> ExitBootMemoryMap {
         }
     }
 
-    reset_on_exit_boot_services_failure(status);
+    reset_on_exit_boot_services_failure(table, status);
 }
 
 unsafe fn build_virtual_address_map(
@@ -637,24 +757,10 @@ unsafe fn copy_exit_boot_memory_map(
     unsafe { core::slice::from_raw_parts(dst.cast::<MemoryDescriptor>(), entry_count) }
 }
 
-fn save_image_handle(image_handle: Handle) {
-    EFI_IMAGE_HANDLE.store(image_handle.as_ptr() as usize, Ordering::Relaxed);
-}
-
-fn saved_image_handle() -> Option<Handle> {
-    let raw = EFI_IMAGE_HANDLE.load(Ordering::Relaxed);
-    if raw == EFI_IMAGE_HANDLE_UNSET {
-        return None;
-    }
-
-    unsafe { Handle::from_ptr(raw as *mut c_void) }
-}
-
-fn reset_on_exit_boot_services_failure(status: Status) -> ! {
+fn reset_on_exit_boot_services_failure(table: NonNull<SystemTable>, status: Status) -> ! {
+    // SAFETY: the caller supplies the still-mapped firmware system table.
     unsafe {
-        if let Some(system_table) = uefi::table::system_table_raw()
-            && let Some(runtime_services) = system_table.as_ref().runtime_services.as_ref()
-        {
+        if let Some(runtime_services) = table.as_ref().runtime_services.as_ref() {
             (runtime_services.reset_system)(runtime::ResetType::COLD, status, 0, null());
         }
     }
@@ -664,49 +770,54 @@ fn reset_on_exit_boot_services_failure(status: Status) -> ! {
     }
 }
 
-pub(crate) fn setup_console() {
-    unsafe { crate::console::set_out(&UefiPrinter) };
+struct UefiPrinter {
+    output: BootCell<usize>,
 }
 
-#[allow(dead_code)]
-fn efi_main() -> Result {
-    find_fdt();
-    find_acpi_rsdp();
+static UEFI_PRINTER: UefiPrinter = UefiPrinter {
+    output: BootCell::new(0),
+};
 
-    println!("Page size: {:#x} bytes", crate::mem::page_size());
-
-    let h = boot::get_handle_for_protocol::<LoadedImage>()?;
-
-    let img = boot::open_protocol_exclusive::<LoadedImage>(h)?;
-
-    match img.load_options_as_cstr16() {
-        Ok(cmdline) => {
-            println!("Kernel command line: {}", cmdline);
-        }
-        Err(e) => {
-            println!("Failed to get load options as CStr16: {:?}", e);
-        }
+unsafe fn setup_console(table: NonNull<SystemTable>) {
+    // SAFETY: before publishing the endpoint, the EFI entry exclusively owns
+    // the live firmware table and console state on this CPU.
+    unsafe {
+        UEFI_PRINTER
+            .output
+            .update(|slot| *slot = table.as_ref().stdout as usize);
+        crate::console::set_efi_output(Some(&UEFI_PRINTER));
     }
-
-    Ok(())
+    println!("UEFI console ok.");
 }
 
-static UEFI_SERVICE_EXIT: AtomicBool = AtomicBool::new(false);
+fn retire_firmware_output() {
+    // SAFETY: the context's boot CPU exclusively owns the console. Reentrant
+    // output can no longer reach the pointer after the endpoint is removed.
+    unsafe {
+        crate::console::set_efi_output(None);
+        UEFI_PRINTER.output.update(|slot| *slot = 0);
+    }
+}
 
-struct UefiPrinter;
 impl crate::console::Con for UefiPrinter {
-    fn write_str(&self, s: &str) {
-        if UEFI_SERVICE_EXIT.load(core::sync::atomic::Ordering::Relaxed) {
-            return;
+    fn write_bytes(&self, bytes: &[u8]) -> usize {
+        if let Ok(text) = core::str::from_utf8(bytes) {
+            self.write_str(text);
         }
-        uefi::system::with_stdout(|stdout| {
+        bytes.len()
+    }
+
+    fn write_str(&self, s: &str) {
+        // SAFETY: the boot console guard excludes reentrant accesses and
+        // retires this endpoint before the context exits Boot Services.
+        if let Some(stdout) = unsafe { (*self.output as *mut Output).as_mut() } {
             let _ = stdout.write_str(s);
-        });
+        }
     }
 }
 
-fn find_fdt() {
-    with_config_table(|config_table| {
+fn find_fdt(system: NonNull<SystemTable>) {
+    with_config_table(system, |config_table| {
         if let Some(addr) = find_fdt_address(config_table) {
             let fdt_addr =
                 <crate::arch::Arch as crate::ArchTrait>::canonicalize_paddr(addr as usize);
@@ -728,8 +839,8 @@ fn find_fdt_address(config_table: &[ConfigTableEntry]) -> Option<*const c_void> 
         .map(|entry| entry.address)
 }
 
-fn find_acpi_rsdp() {
-    with_config_table(|config_table| {
+fn find_acpi_rsdp(system: NonNull<SystemTable>) {
+    with_config_table(system, |config_table| {
         let mut version = 0;
         let mut addr = null();
 
@@ -783,11 +894,6 @@ mod tests {
         ];
 
         assert_eq!(find_fdt_address(&tables), Some(fdt_addr));
-    }
-
-    #[test]
-    fn boot_entropy_is_unavailable_without_uefi_system_table() {
-        assert_eq!(boot_entropy(), None);
     }
 
     #[test]
@@ -868,5 +974,5 @@ mod tests {
 }
 
 pub fn is_uefi_available() -> bool {
-    uefi::table::system_table_raw().is_some()
+    system_table().is_some()
 }

@@ -1,7 +1,6 @@
 use core::ops::Range;
 
 use byte_unit::{Byte, UnitType};
-use kernutil::StaticCell;
 pub use kernutil::memory::{MemoryDescriptor, MemoryType, PageTableInfo};
 use num_align::NumAlign;
 use ranges_ext::*;
@@ -13,7 +12,7 @@ pub(crate) mod region;
 pub use mmu::{MemAttributes, PteConfig};
 pub use page_table_generic::*;
 
-use crate::{ArchTrait, DCacheOp, arch::Arch, smp::cpu_area_region};
+use crate::{ArchTrait, DCacheOp, arch::Arch, boot_cell::BootCell, smp::cpu_area_region};
 
 pub const KB: usize = 1024;
 pub const MB: usize = 1024 * KB;
@@ -88,7 +87,7 @@ pub(crate) fn configured_user_space(end: usize) -> Range<usize> {
 }
 
 static mut VM_LOAD_OFFSET: isize = 0;
-static MEMORY_MAP: StaticCell<MemoryMap> = StaticCell::new(MemoryMap::new());
+static MEMORY_MAP: BootCell<MemoryMap> = BootCell::new(MemoryMap::new());
 
 /// Load address of the kernel start
 static mut KIMAGE_START: Option<PhysAddr> = None;
@@ -318,7 +317,7 @@ pub(crate) fn memory_map_setup() {
     }
 }
 
-pub fn print_memory_map() {
+pub(crate) fn print_memory_map() {
     println!("Memory Map:");
     // This is also called before heap initialization from early_init().
     unsafe { MEMORY_MAP.update(|m| m.sort_unstable_by_key(|m| m.physical_start)) };
@@ -391,7 +390,8 @@ pub fn virtual_address_space() -> Result<VirtualAddressSpaceLayout, VirtualAddre
 /// No earlier `memory_map()` borrow may remain reachable across this mutation.
 #[cfg(all(efi, target_arch = "loongarch64"))]
 pub unsafe fn complete_boot_takeover() {
-    crate::handoff::received::loongarch64::complete_takeover();
+    // SAFETY: forwarded from the platform's boot CPU takeover contract.
+    unsafe { crate::handoff::received::loongarch64::complete_takeover() };
 }
 #[cfg(not(all(efi, target_arch = "loongarch64")))]
 /// # Safety

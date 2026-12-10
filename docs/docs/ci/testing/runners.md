@@ -81,7 +81,7 @@ QEMU 的目标架构不等于 runner 的宿主架构。例如 AArch64 测试可�
 
 `qcs` 承担较通用的构建与运行工作，但不是“所有测试的默认机器”。`arceos.toml`、`workspace.toml`、`axvisor.toml` 和 `benchmarks.toml` 使用它作为文件默认值，单项仍可以覆盖；全局默认其实是 `ubuntu-base`。
 
-ArceOS 的四个架构聚合检查使用 QCS。AxVisor 的两个 AArch64 检查分别覆盖 smoke/virtio-blk/axtest/timer stress 和 panic/HTTP 控制面/浏览器控制台/IVC，另一个 RISC-V 检查覆盖 smoke、IPI 与 panic 模式。`static.toml` 中 formatting/publish 预检与 Axvisor 控制面分层检查使用 QCS，sync-lint 走托管 base 环境。
+ArceOS 的四个架构聚合检查使用 QCS。AxVisor 的 AArch64 检查覆盖常规启动、客户机设备与 axtest，HTTP 检查连同 `ivshmem-mesh` 和 `ivshmem-mix` 运行，另一个 RISC-V 检查覆盖 smoke、IPI 与 panic 模式。`static.toml` 中 formatting/publish 预检与 Axvisor 控制面分层检查使用 QCS，sync-lint 走托管 base 环境。
 
 Starry 的四个架构 QEMU 套件使用托管 base 环境，并在普通 QEMU 套件后追加
 `starry-kernel` 的 `ktest`。AArch64 的 ktest 显式使用普通 QEMU build TOML，因此带有
@@ -108,7 +108,7 @@ Intel 和 AMD 使用不同标签，测试命令也分别选择 VMX 或 SVM 场�
 
 | 目标板卡或场景 | Starry 清单 | AxVisor 清单 |
 | --- | --- | --- |
-| OrangePi 5 Plus | 原生套件、原生 UVC/NPU + FT232 回环 | Linux guest、StarryOS guest 及其 UVC/NPU + FT232 回环、AXIVC Zephyr-Starry benchmark |
+| OrangePi 5 Plus | 原生套件、原生 UVC/NPU + FT232 回环 | Linux guest、StarryOS guest 及其 UVC/NPU + FT232 回环、Zephyr 与 StarryOS 的 ivshmem 板卡基准 |
 | OrangePi 5 Plus robot USB | 原生真实机器人控制（普通 CI） | StarryOS guest 和 Linux guest 真实机器人控制，仅 nightly |
 | AKA-00 SG2002 | 原生套件，启用 Wi-Fi 凭据 | 未声明对应行 |
 | VisionFive 2 | 原生套件 | 未声明对应行 |

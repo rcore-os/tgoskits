@@ -72,7 +72,7 @@ Axvisor 运行时由 6 个模块组成，均位于 `os/axvisor/src/` 下。`main
 | --- | --- | --- |
 | 入口与编排 | `src/main.rs` | 按顺序触发硬件虚拟化、VMM 初始化、VM 启动与 shell |
 | `hal` | `src/hal/*` | 适配 aarch64/riscv64/loongarch64/x86_64 架构，提供虚拟化启用、中断注入、`axvisor_api` 实现 |
-| `vmm` | `src/vmm/*` | 配置解析、VM 列表、镜像加载、vCPU 管理、虚拟 timer、hypercall、IVC 通信、FDT 处理 |
+| `vmm` | `src/vmm/*` | 配置解析、VM 列表、镜像加载、vCPU 管理、虚拟 timer、hypercall、FDT 处理 |
 | `task` | `src/task.rs` | `VCpuTask` 结构体，将 vCPU 与宿主 task 关联 |
 | `shell` | `src/shell/*` | 交互式命令行，支持文件系统操作与 VM 生命周期管理命令 |
 | `driver` | `src/driver/*` | 宿主侧设备驱动（块设备 DMA、SoC 专用驱动） |
@@ -309,12 +309,6 @@ Shell 命令的状态约束：
 - `Suspended` 不能重复 `suspend`。
 - `Stopping` 期间通常需等待 vCPU 真正退出。
 
-## VM 间通信（IVC）
+## VM 间共享内存通信
 
-AxVisor 通过 Hypercall 机制提供 VM 间通信（Inter-VM Communication）能力。`src/vmm/ivc.rs` 维护全局 `IVC_CHANNELS` 映射表，支持发布/订阅模式的共享内存通道：
-
-- `publish_channel()`：发布者分配共享内存通道。
-- `subscribe_to_channel()`：订阅者获取通道访问权限。
-- `unpublish_channel()`：清理已发布的通道。
-
-此机制允许不同 Guest 之间通过 Hypervisor 中转的高效共享内存进行数据交换。
+在 AArch64 客户机清单中添加 `ivshmem-pci` 端点，同一 `group_id` 的客户机各用一个 `peer_id`。客户机通过 PCI 枚举端点，在 BAR2 中写自己的输出区、读对端的输出区，通过 BAR0 门铃通知对端。AxVisor 可经虚拟 ITS 投递 MSI-X，客户机也可轮询共享环。四端用例展示了 ArceOS、Zephyr、StarryOS 和 Linux 如何加入同一组。[客户机配置](./guest-configuration.md) · [四端用例](https://github.com/rcore-os/tgoskits/tree/dev/test-suit/axvisor/qemu/aarch64/ivshmem-mix)

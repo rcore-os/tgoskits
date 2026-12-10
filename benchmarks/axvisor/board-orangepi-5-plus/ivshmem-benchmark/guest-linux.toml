@@ -1,0 +1,31 @@
+[base]
+id = 1
+name = "linux-ivshmem-benchmark"
+guest_type = "virtualized"
+cpu_num = 1
+phys_cpu_ids = [0x100]
+
+[kernel]
+# The packaged Linux Image has text_offset=0 and starts on a 2 MiB boundary.
+entry_point = 0x4020_0000
+kernel_load_addr = 0x4020_0000
+kernel_path = "/guest/ivshmem/benchmark/linux/Image"
+dtb_load_addr = 0x4000_0000
+ramdisk_path = "/guest/ivshmem/benchmark/linux/initramfs.cpio.gz"
+ramdisk_load_addr = 0x5000_0000
+cmdline = "console=ttyS0,1500000 earlycon=uart8250,mmio32,0xfeb50000 loglevel=7 rdinit=/init"
+memory_regions = [
+  [0x4000_0000, 0x4000_0000, 0x7, 0],
+]
+
+[devices]
+passthrough = []
+disabled = []
+
+[[devices.virtual]]
+id = "ivshmem0"
+model = "ivshmem-pci"
+group_id = 6
+peer_id = 1
+max_peers = 3
+output_size = 0x01406000

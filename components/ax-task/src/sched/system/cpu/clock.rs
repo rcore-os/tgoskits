@@ -57,8 +57,7 @@ impl RunQueueClockSnapshot {
 /// ignored. The wrapping comparison keeps a real counter wrap moving forward.
 #[derive(Debug)]
 pub(crate) struct RunQueueClock {
-    wall: Option<SchedulerTimestamp>,
-    task: Option<SchedulerTimestamp>,
+    last: Option<RunQueueClockSnapshot>,
     prev_irq_time_ns: Option<u64>,
     irq_pelt: IrqPelt,
 }
@@ -66,8 +65,7 @@ pub(crate) struct RunQueueClock {
 impl RunQueueClock {
     pub(crate) const fn new() -> Self {
         Self {
-            wall: None,
-            task: None,
+            last: None,
             prev_irq_time_ns: None,
             irq_pelt: IrqPelt::new(),
         }
@@ -76,40 +74,31 @@ impl RunQueueClock {
     #[inline]
     pub(crate) fn update(&mut self, sample: RqClockSample) -> RunQueueClockSnapshot {
         let source = sample.clock();
-        let (Some(wall), Some(task)) = (self.wall, self.task) else {
-            self.wall = Some(source);
-            self.task = Some(source);
-            self.prev_irq_time_ns = sample.hardirq_time_ns();
-            return RunQueueClockSnapshot {
+        let Some(last) = self.last.as_mut() else {
+            let initial = RunQueueClockSnapshot {
                 wall: source,
                 task: source,
-                irq_util_avg: self.irq_util_avg(),
+                irq_util_avg: 0,
             };
+            self.prev_irq_time_ns = sample.hardirq_time_ns();
+            self.last = Some(initial);
+            return initial;
         };
 
         // Linux treats the scheduler-clock subtraction as signed. A negative
         // sample leaves both rq clocks and the IRQ accounting cursor intact.
-        let delta = source.as_nanos().wrapping_sub(wall.as_nanos());
+        let delta = source.as_nanos().wrapping_sub(last.wall.as_nanos());
         if (delta as i64) < 0 {
-            return RunQueueClockSnapshot {
-                wall,
-                task,
-                irq_util_avg: self.irq_util_avg(),
-            };
+            return *last;
         }
 
         let irq_time_ns = sample.hardirq_time_ns();
         if self.prev_irq_time_ns.is_none() && irq_time_ns.is_none() {
             // No IRQ accounting was active in either interval. The PELT
             // signal is already clear, and any past wall/task gap persists.
-            let task = task.advance(delta);
-            self.wall = Some(source);
-            self.task = Some(task);
-            return RunQueueClockSnapshot {
-                wall: source,
-                task,
-                irq_util_avg: 0,
-            };
+            last.wall = source;
+            last.task = last.task.advance(delta);
+            return *last;
         }
         let irq_delta = match (self.prev_irq_time_ns, irq_time_ns) {
             (Some(previous), Some(current)) => current.wrapping_sub(previous).min(delta),
@@ -128,35 +117,22 @@ impl RunQueueClock {
                 self.irq_pelt = IrqPelt::new();
             }
         }
-        let wall = wall.advance(delta);
-        let task = task.advance(delta - irq_delta);
         // Linux updates the IRQ PELT signal from update_rq_clock_task() only
         // when this rq-clock step consumed new IRQ or steal time. Re-running
         // the IRQ decay path for an all-task interval both changes that signal
         // at the wrong event boundary and adds fixed work to every schedule.
         if irq_delta != 0 {
             self.irq_pelt.update(
-                wall.as_nanos(),
+                source.as_nanos(),
                 irq_delta,
                 sample.frequency_capacity(),
                 sample.cpu_capacity(),
             );
         }
-        self.wall = Some(wall);
-        self.task = Some(task);
-        RunQueueClockSnapshot {
-            wall,
-            task,
-            irq_util_avg: self.irq_util_avg(),
-        }
-    }
-
-    const fn irq_util_avg(&self) -> u32 {
-        if self.prev_irq_time_ns.is_some() {
-            self.irq_pelt.util_avg()
-        } else {
-            0
-        }
+        last.wall = source;
+        last.task = last.task.advance(delta - irq_delta);
+        last.irq_util_avg = self.irq_pelt.util_avg();
+        *last
     }
 
     /// Returns the last sample accepted by the runqueue owner.
@@ -164,12 +140,8 @@ impl RunQueueClock {
     /// Like Linux `rq_clock()`, this accessor never reads the architecture
     /// clock source. The caller must already have updated the runqueue clock in
     /// the surrounding owner transaction.
-    pub(crate) fn snapshot(&self) -> Option<RunQueueClockSnapshot> {
-        Some(RunQueueClockSnapshot {
-            wall: self.wall?,
-            task: self.task?,
-            irq_util_avg: self.irq_util_avg(),
-        })
+    pub(crate) const fn snapshot(&self) -> Option<RunQueueClockSnapshot> {
+        self.last
     }
 }
 

@@ -816,13 +816,11 @@ mod tests {
 
     #[test]
     fn irq_route_access_requires_irq_save_guard() {
-        let guard = IRQ_ROUTES.lock();
-        let irq_state = ax_sync::irq_save_and_disable();
-        // SAFETY: `irq_state` is restored exactly once on the same test thread.
-        unsafe { ax_sync::irq_restore(irq_state) };
-        drop(guard);
-
-        assert_eq!(irq_state, 0, "IRQ route access left IRQs enabled");
+        let _guard = IRQ_ROUTES.lock();
+        assert_eq!(
+            crate::host_sync::last_acquire_context(),
+            Some(ax_sync::interface::CONTEXT_PREEMPT_IRQSAVE),
+        );
     }
 
     #[test]

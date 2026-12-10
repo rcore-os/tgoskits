@@ -1,3 +1,5 @@
+#[cfg(any(test, feature = "scheduler-tick-pause"))]
+use ax_task::thread::ThreadId;
 use ax_task::time::{MonotonicDeadline, MonotonicInstant};
 
 /// Absolute finite deadline accepted by the physical clockevent.
@@ -87,8 +89,21 @@ pub(crate) enum ClockEventIrqClaim {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SchedulerTickState {
-    Running { next: ClockDeadline },
-    Stopped { resume_from: Option<ClockDeadline> },
+    Running {
+        next: ClockDeadline,
+    },
+    Stopped {
+        resume_from: Option<ClockDeadline>,
+        reason: TickStopReason,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TickStopReason {
+    Idle,
+    Active,
+    #[cfg(any(test, feature = "scheduler-tick-pause"))]
+    Paused(ThreadId),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -118,7 +133,10 @@ impl LocalClockEvent {
             scheduler_generation: 0,
             scheduler_deadline: None,
             runtime_deadline: None,
-            scheduler_tick: SchedulerTickState::Stopped { resume_from: None },
+            scheduler_tick: SchedulerTickState::Stopped {
+                resume_from: None,
+                reason: TickStopReason::Idle,
+            },
             armed_deadline: None,
             device_state: ClockEventDeviceState::Stopped,
         }
@@ -142,11 +160,21 @@ impl LocalClockEvent {
             self.phase,
             ClockEventPhase::Offline | ClockEventPhase::Firing | ClockEventPhase::Deferred
         ));
-        let SchedulerTickState::Running { next } = self.scheduler_tick else {
+        #[cfg(any(test, feature = "scheduler-tick-pause"))]
+        if self.scheduler_tick_paused() {
             return ClockEventAction::None;
+        }
+        self.stop_scheduler_tick(TickStopReason::Idle)
+    }
+
+    fn stop_scheduler_tick(&mut self, reason: TickStopReason) -> ClockEventAction {
+        let resume_from = match self.scheduler_tick {
+            SchedulerTickState::Running { next } => Some(next),
+            SchedulerTickState::Stopped { resume_from, .. } => resume_from,
         };
         self.scheduler_tick = SchedulerTickState::Stopped {
-            resume_from: Some(next),
+            resume_from,
+            reason,
         };
         self.reconcile_arm()
     }
@@ -161,7 +189,58 @@ impl LocalClockEvent {
             self.phase,
             ClockEventPhase::Offline | ClockEventPhase::Firing
         ));
-        let SchedulerTickState::Stopped { resume_from } = self.scheduler_tick else {
+        #[cfg(any(test, feature = "scheduler-tick-pause"))]
+        if self.scheduler_tick_paused() {
+            return ClockEventAction::None;
+        }
+        self.restart_scheduler_tick(now, interval_ns)
+    }
+
+    #[cfg(any(test, feature = "scheduler-tick-pause"))]
+    pub(crate) fn pause_scheduler_tick(&mut self, owner: ThreadId) -> Option<ClockEventAction> {
+        if self.phase == ClockEventPhase::Firing
+            || !matches!(self.scheduler_tick, SchedulerTickState::Running { .. })
+        {
+            return None;
+        }
+        Some(self.stop_scheduler_tick(TickStopReason::Paused(owner)))
+    }
+
+    #[cfg(any(test, feature = "scheduler-tick-pause"))]
+    pub(crate) fn resume_paused_scheduler_tick(
+        &mut self,
+        owner: ThreadId,
+        now: impl FnOnce() -> MonotonicInstant,
+        interval_ns: u64,
+    ) -> ClockEventAction {
+        if matches!(
+            self.scheduler_tick,
+            SchedulerTickState::Stopped { reason: TickStopReason::Paused(active_owner), .. }
+                if active_owner == owner
+        ) {
+            self.restart_scheduler_tick(now(), interval_ns)
+        } else {
+            ClockEventAction::None
+        }
+    }
+
+    #[cfg(any(test, feature = "scheduler-tick-pause"))]
+    fn scheduler_tick_paused(&self) -> bool {
+        matches!(
+            self.scheduler_tick,
+            SchedulerTickState::Stopped {
+                reason: TickStopReason::Paused(_),
+                ..
+            }
+        )
+    }
+
+    fn restart_scheduler_tick(
+        &mut self,
+        now: MonotonicInstant,
+        interval_ns: u64,
+    ) -> ClockEventAction {
+        let SchedulerTickState::Stopped { resume_from, .. } = self.scheduler_tick else {
             return ClockEventAction::None;
         };
         let next = match resume_from {
@@ -171,13 +250,38 @@ impl LocalClockEvent {
             None => crate::clock_event_runtime::initial_periodic_deadline(now, interval_ns),
         };
         self.scheduler_tick = SchedulerTickState::Running { next };
-        if self.phase == ClockEventPhase::Deferred {
-            // The timer IRQ that woke idle may still own a deferred rearm. Its
-            // scheduler-tail/IRQ-return transaction will reconcile this newly
-            // running tick exactly once before local IRQs are enabled.
-            return ClockEventAction::None;
-        }
         self.reconcile_arm()
+    }
+
+    pub(crate) fn reconcile_active_tick(
+        &mut self,
+        can_stop: bool,
+        now: impl FnOnce() -> MonotonicInstant,
+        interval_ns: u64,
+    ) -> ClockEventAction {
+        match (can_stop, self.scheduler_tick) {
+            (true, SchedulerTickState::Running { .. }) => {
+                self.stop_scheduler_tick(TickStopReason::Active)
+            }
+            (
+                false,
+                SchedulerTickState::Stopped {
+                    reason: TickStopReason::Active,
+                    ..
+                },
+            ) => self.restart_scheduler_tick(now(), interval_ns),
+            _ => ClockEventAction::None,
+        }
+    }
+
+    pub(crate) const fn active_tick_stopped(&self) -> bool {
+        matches!(
+            self.scheduler_tick,
+            SchedulerTickState::Stopped {
+                reason: TickStopReason::Active,
+                ..
+            }
+        )
     }
 
     pub(crate) fn take_offline(&mut self) -> ClockEventAction {
@@ -191,7 +295,10 @@ impl LocalClockEvent {
             self.scheduler_deadline = None;
             self.runtime_deadline = None;
         }
-        self.scheduler_tick = SchedulerTickState::Stopped { resume_from: None };
+        self.scheduler_tick = SchedulerTickState::Stopped {
+            resume_from: None,
+            reason: TickStopReason::Idle,
+        };
         self.armed_deadline = None;
         self.device_state = ClockEventDeviceState::Stopped;
         if must_stop {
@@ -648,6 +755,38 @@ mod tests {
             ClockEventAction::Resume(deadline(150))
         );
         assert_eq!(event.armed_deadline(), Some(deadline(150)));
+    }
+
+    #[test]
+    fn scoped_tick_pause_preserves_one_shots_and_survives_idle_exit() {
+        let owner = ax_task::thread::ThreadId::from_parts(0, 1);
+        let mut event = LocalClockEvent::offline();
+        event.online(deadline(100));
+        event.publish_scheduler(1, Some(scheduler_deadline(140)));
+
+        assert_eq!(
+            event.pause_scheduler_tick(owner),
+            Some(ClockEventAction::Program(deadline(140)))
+        );
+        assert_eq!(event.pause_scheduler_tick(owner), None);
+        assert_eq!(event.stop_scheduler_tick_for_idle(), ClockEventAction::None);
+        assert_eq!(
+            event.restart_scheduler_tick_after_idle(instant(120), 25),
+            ClockEventAction::None
+        );
+        let firing = fire_due(&mut event, 140);
+        assert!(firing.logical_deadline_elapsed());
+        assert!(!event.advance_periodic(instant(140), 25));
+        event.publish_scheduler(2, None);
+        assert_eq!(
+            event.finish_firing(firing, ClockEventRearm::Immediate),
+            ClockEventAction::None
+        );
+        assert_eq!(
+            event.resume_paused_scheduler_tick(owner, || instant(149), 25),
+            ClockEventAction::Resume(deadline(150))
+        );
+        assert!(event.advance_periodic(instant(150), 25));
     }
 
     #[test]

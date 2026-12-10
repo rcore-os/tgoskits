@@ -222,10 +222,19 @@ fn do_epoll_wait(
             timeout,
             poll_io(epoll.as_ref(), IoEvents::IN, false, || {
                 epoll.register_waiter_wakers()?;
-                epoll.poll_events_with(maxevents, |index, event| {
+                let count = epoll.poll_events_with(maxevents, |index, event| {
                     write_epoll_event(current, events, index, &event)?;
                     Ok(())
-                })
+                })?;
+                // An empty scan is not a completed wait: report it as
+                // would-block so `poll_io` registers the waiter and parks the
+                // task until a readiness wake or the deadline. Returning
+                // `Ok(0)` here would make `epoll_wait` spin in user space and
+                // starve the completion callbacks that publish readiness.
+                if count == 0 {
+                    return Err(StarryError::WouldBlock);
+                }
+                Ok(count)
             }),
         ) {
             UserWaitOutcome::Ready(result) => result.map(|count| count as _),
