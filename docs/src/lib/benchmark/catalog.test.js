@@ -35,10 +35,10 @@ const checks = [
     suites: [{kind: 'starry-app-board', board: 'orangepi-5-plus', cases: ['block-rw-bench']}],
   },
   {
-    id: 'test-axvisor-self-hosted-board-orangepi-5-plus-ivc-benchmark',
-    name: 'Board OrangePi 5 Plus · AXIVC Zephyr-Starry benchmark',
+    id: 'test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem-benchmark',
+    name: 'Board OrangePi 5 Plus · IVSHMEM Linux-Zephyr roundtrip',
     runner: 'board',
-    suites: [{kind: 'axvisor-board', board: 'orangepi-5-plus-ivc-benchmark'}],
+    suites: [{kind: 'axvisor-board', board: 'orangepi-5-plus-ivshmem-benchmark'}],
   },
   {
     id: 'test-axvisor-self-hosted-board-orangepi-5-plus-vcpu-perf',
@@ -60,8 +60,8 @@ test('directionOf maps throughput units to higher and latency units to lower', (
 });
 
 test('groupTitle prefers catalog titles and falls back to the metric path', () => {
-  assert.equal(groupTitle('ivc-bench', 'send'), '发送');
-  assert.equal(groupTitle('ivc-bench', 'receive'), '接收');
+  assert.equal(groupTitle('ivshmem-bench', 'send'), '发送');
+  assert.equal(groupTitle('ivshmem-bench', 'receive'), '接收');
   assert.equal(groupTitle('wakeup', 'thread_futex_same_cpu/other'), '线程 futex · 同核 · 其他调度');
   assert.equal(groupTitle('wakeup', 'sched_yield_handoff/fifo'), 'sched_yield · 交接 · FIFO');
   assert.equal(groupTitle('block-rw', 'page'), 'page');
@@ -121,9 +121,9 @@ test('the catalog only marks the repeated-sample case and the hidden case', () =
 });
 
 test('compareCaseIds keeps catalog order and sorts unknown cases', () => {
-  const ids = ['wakeup', 'zeta', 'ivc-bench', 'alpha', 'sysbench'];
+  const ids = ['wakeup', 'zeta', 'ivshmem-bench', 'alpha', 'sysbench'];
   assert.deepEqual([...ids].sort(compareCaseIds), [
-    'ivc-bench',
+    'ivshmem-bench',
     'sysbench',
     'wakeup',
     'alpha',
@@ -158,7 +158,7 @@ test('describeProvenance reports checks, environments and source directory', () 
   assert.equal(blockRw.environments[0].label, '板卡 · OrangePi 5 Plus（aarch64）');
 
   // A board-specific suite name still resolves to the physical board.
-  const ivc = describeProvenance('ivc-bench', checks);
+  const ivc = describeProvenance('ivshmem-bench', checks);
   assert.deepEqual(ivc.environments.map((env) => env.id), ['board:orangepi-5-plus']);
 
   const unknown = describeProvenance('brand-new', checks);
@@ -210,4 +210,29 @@ test('every catalog case says whether it is a common suite or our own', () => {
   assert.equal(caseOrigin('ivc-bench'), 'custom');
   assert.equal(caseOrigin('task-switch'), 'custom');
   assert.equal(caseOrigin('brand-new'), '');
+});
+
+test('a renamed case id keeps its labels without becoming a catalog entry', () => {
+  // Only the current id is a catalog entry, so the manifest keeps one check.
+  assert.ok(!('ivc-bench' in CASES));
+  assert.equal(caseDefinition('ivc-bench'), caseDefinition('ivshmem-bench'));
+  assert.equal(caseTitle('ivc-bench'), 'IVSHMEM 通道带宽');
+  assert.equal(groupTitle('ivc-bench', 'send'), '发送');
+  assert.equal(groupTitle('ivc-bench', 'receive'), '接收');
+  assert.equal(caseCategory('ivc-bench'), 'virtualization');
+  assert.equal(caseOrigin('ivc-bench'), 'custom');
+  // A legacy id keeps the catalog position of the case it was renamed to.
+  assert.ok(compareCaseIds('ivc-bench', 'vcpu-perf') < 0);
+});
+
+test('a renamed metric key resolves to the current reference line', () => {
+  assert.deepEqual(
+    comparisonsFor('ivshmem-bench/send/256KiB').map((entry) => entry.value),
+    [3.251],
+  );
+  // Stored history still asks with the legacy key and reads the same line.
+  assert.deepEqual(
+    comparisonsFor('ivc-bench/send/256KiB').map((entry) => entry.value),
+    [3.251],
+  );
 });

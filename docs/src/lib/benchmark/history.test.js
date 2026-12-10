@@ -364,3 +364,32 @@ test('a disabled case contributes no series, group or case', () => {
   assert.equal(source.builds[0].metricCount, 1);
   assert.deepEqual(source.builds[0].names, ['sysbench/cpu-1']);
 });
+
+test('a legacy case id keeps its own case, group and series ids', () => {
+  const [source] = normalizeHistory({
+    axvisor: [
+      {
+        date: '2026-09-20',
+        revision: 'aaaaaaaaaaaa',
+        metrics: [
+          {name: 'ivc-bench/send/256KiB', unit: 'MB/s', value: 1},
+          {name: 'ivshmem-bench/send/256KiB', unit: 'MB/s', value: 2},
+        ],
+      },
+    ],
+  });
+
+  // The two ids stay two cases; nothing is merged and no id is rewritten.
+  assert.deepEqual(source.cases.map((item) => item.id).sort(), [
+    'ivc-bench',
+    'ivshmem-bench',
+  ]);
+  assert.deepEqual(source.series.map((item) => item.id).sort(), [
+    'ivc-bench/send/256KiB',
+    'ivshmem-bench/send/256KiB',
+  ]);
+  const legacy = source.cases.find((item) => item.id === 'ivc-bench');
+  assert.deepEqual(legacy.groups.map((group) => group.id), ['ivc-bench/send|Gbps']);
+  assert.equal(legacy.groups[0].title, '发送');
+  assert.equal(legacy.title, 'IVSHMEM 通道带宽');
+});

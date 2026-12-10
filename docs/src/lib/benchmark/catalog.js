@@ -44,13 +44,13 @@ export const BOARDS = {
  * manifest.
  */
 export const CASES = {
-  'ivc-bench': {
-    title: 'IVC 通道带宽',
+  'ivshmem-bench': {
+    title: 'IVSHMEM 通道带宽',
     origin: 'custom',
-    description: 'AxVisor IVC 通道在 Zephyr 与 StarryOS 客户机之间收发数据的带宽，按数据块大小分别记录。',
+    description: 'AxVisor IVSHMEM 通道在 Zephyr 与 StarryOS 客户机之间收发数据的带宽，按数据块大小分别记录。',
     category: 'virtualization',
-    suite: {kind: 'axvisor-board', board: 'orangepi-5-plus-ivc-benchmark'},
-    source: 'benchmarks/axvisor/board-orangepi-5-plus/ivc-benchmark',
+    suite: {kind: 'axvisor-board', board: 'orangepi-5-plus-ivshmem-benchmark'},
+    source: 'benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark',
     groups: {send: '发送', receive: '接收'},
   },
   'vcpu-perf': {
@@ -247,29 +247,37 @@ export const COMPARISONS = [
         max: 287,
         note: '10 组最大切换开销的均值、最小值与最大值',
       },
-      'ivc-bench/send/256KiB': {value: 3.251, note: '共享内存平均写速率'},
-      'ivc-bench/send/512KiB': {value: 3.252, note: '共享内存平均写速率'},
-      'ivc-bench/send/1MiB': {value: 3.248, note: '共享内存平均写速率'},
-      'ivc-bench/send/10MiB': {value: 3.226, note: '共享内存平均写速率'},
-      'ivc-bench/receive/256KiB': {value: 7.657, note: '共享内存平均读速率'},
-      'ivc-bench/receive/512KiB': {value: 7.672, note: '共享内存平均读速率'},
-      'ivc-bench/receive/1MiB': {value: 7.666, note: '共享内存平均读速率'},
-      'ivc-bench/receive/10MiB': {value: 7.631, note: '共享内存平均读速率'},
+      'ivshmem-bench/send/256KiB': {value: 3.251, note: '共享内存平均写速率'},
+      'ivshmem-bench/send/512KiB': {value: 3.252, note: '共享内存平均写速率'},
+      'ivshmem-bench/send/1MiB': {value: 3.248, note: '共享内存平均写速率'},
+      'ivshmem-bench/send/10MiB': {value: 3.226, note: '共享内存平均写速率'},
+      'ivshmem-bench/receive/256KiB': {value: 7.657, note: '共享内存平均读速率'},
+      'ivshmem-bench/receive/512KiB': {value: 7.672, note: '共享内存平均读速率'},
+      'ivshmem-bench/receive/1MiB': {value: 7.666, note: '共享内存平均读速率'},
+      'ivshmem-bench/receive/10MiB': {value: 7.631, note: '共享内存平均读速率'},
     },
   },
 ];
 
+/** The stored reference key of a metric, following a legacy case id to its rename. */
+function comparisonKey(key) {
+  const separator = key.indexOf('/');
+  if (separator === -1) return key;
+  return `${currentCaseId(key.slice(0, separator))}${key.slice(separator)}`;
+}
+
 /** Reference lines of other systems for one chart, in the chart's unit. */
 export function comparisonsFor(key) {
   if (typeof key !== 'string' || key === '') return [];
-  return COMPARISONS.filter((system) => key in system.entries).map((system) => ({
+  const stored = comparisonKey(key);
+  return COMPARISONS.filter((system) => stored in system.entries).map((system) => ({
     id: system.id,
     title: system.title,
     source: system.source,
-    value: system.entries[key].value,
-    min: system.entries[key].min ?? null,
-    max: system.entries[key].max ?? null,
-    note: system.entries[key].note ?? '',
+    value: system.entries[stored].value,
+    min: system.entries[stored].min ?? null,
+    max: system.entries[stored].max ?? null,
+    note: system.entries[stored].note ?? '',
   }));
 }
 
@@ -298,6 +306,28 @@ const SERIES_LABELS = {
 
 const CASE_ORDER = Object.keys(CASES);
 
+/**
+ * Case ids that stored history still uses after a rename. The catalog itself
+ * lists only the current ids, so the manifest keeps one entry per case; a
+ * legacy id resolves to the current definition for read-only metadata (title,
+ * description, category, origin, group labels and case order). Series ids,
+ * group ids and stored history are never rewritten, and a legacy id never
+ * becomes a catalog entry.
+ */
+const LEGACY_CASE_IDS = {
+  'ivc-bench': 'ivshmem-bench',
+};
+
+/** The current id of a case, following a legacy id to its rename. */
+function currentCaseId(caseId) {
+  return LEGACY_CASE_IDS[caseId] ?? caseId;
+}
+
+/** The read-only definition of a case, following a legacy id to its rename. */
+function definitionOf(caseId) {
+  return CASES[currentCaseId(caseId)] ?? null;
+}
+
 /** Which direction of change means "better" for a unit. */
 export function directionOf(unit) {
   if (HIGHER_IS_BETTER.has(unit)) return 'higher';
@@ -306,16 +336,16 @@ export function directionOf(unit) {
 }
 
 export function caseDefinition(caseId) {
-  return CASES[caseId] ?? null;
+  return definitionOf(caseId);
 }
 
 /** Whether the series of a case are repeated samples drawn as one band. */
 export function aggregatesSeries(caseId) {
-  return CASES[caseId]?.aggregate === true;
+  return definitionOf(caseId)?.aggregate === true;
 }
 
 export function caseTitle(caseId) {
-  return CASES[caseId]?.title ?? caseId;
+  return definitionOf(caseId)?.title ?? caseId;
 }
 
 /** Labels of the origin of a case, shown next to its title. */
@@ -326,15 +356,15 @@ export const ORIGIN_LABELS = {suite: '通用', custom: '自研'};
  * StarryOS implemented itself. A case the catalog does not know has none.
  */
 export function caseOrigin(caseId) {
-  return CASES[caseId]?.origin ?? '';
+  return definitionOf(caseId)?.origin ?? '';
 }
 
 export function caseDescription(caseId) {
-  return CASES[caseId]?.description ?? '该图表展示此性能测例的 nightly 测量结果。';
+  return definitionOf(caseId)?.description ?? '该图表展示此性能测例的 nightly 测量结果。';
 }
 
 export function caseCategory(caseId) {
-  return CASES[caseId]?.category ?? 'other';
+  return definitionOf(caseId)?.category ?? 'other';
 }
 
 export function categoryTitle(category) {
@@ -343,8 +373,8 @@ export function categoryTitle(category) {
 
 /** Stable case order: catalog order first, unknown cases alphabetically. */
 export function compareCaseIds(left, right) {
-  const leftIndex = CASE_ORDER.indexOf(left);
-  const rightIndex = CASE_ORDER.indexOf(right);
+  const leftIndex = CASE_ORDER.indexOf(currentCaseId(left));
+  const rightIndex = CASE_ORDER.indexOf(currentCaseId(right));
   if (leftIndex !== -1 && rightIndex !== -1) return leftIndex - rightIndex;
   if (leftIndex !== -1) return -1;
   if (rightIndex !== -1) return 1;
@@ -388,7 +418,7 @@ function detailLabels(segment) {
  * the series label, for example `thread_futex_same_cpu/other`.
  */
 export function groupTitleParts(caseId, subPath) {
-  const definition = CASES[caseId];
+  const definition = definitionOf(caseId);
   if (!subPath) return {title: caseTitle(caseId), details: []};
   const direct = definition?.groups?.[subPath];
   if (direct) return {title: direct, details: []};
@@ -467,6 +497,8 @@ function environmentOf(suite) {
  * those checks use and the repository directory that holds the benchmark.
  */
 export function describeProvenance(caseId, checks) {
+  // Manifest provenance stays on the current id: the check that produced a
+  // legacy id is gone, so a legacy id claims no check and no source directory.
   const definition = CASES[caseId];
   const matched = matchChecks(definition?.suite, checks ?? []);
   const environments = new Map();
