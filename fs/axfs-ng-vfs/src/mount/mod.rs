@@ -26,6 +26,7 @@ use crate::{
     path::{DOT, DOTDOT, PathBuf, ValidatedName},
 };
 
+mod admission;
 mod anchor;
 mod namespace;
 mod terminal;
@@ -36,11 +37,11 @@ mod readonly;
 
 mod unmount;
 
+use admission::MountRelations;
 use anchor::MountAnchor;
 use namespace::TopologyUpdate;
 pub use namespace::{MountEventObserver, MountNamespace, NamespaceId};
 pub use options::{AtimePolicy, MountFlags, MountOptions};
-use propagation::ChildAttachment;
 pub use unmount::*;
 
 struct SyntheticMountDir {
@@ -242,6 +243,7 @@ impl DetachedMount {
     }
 
     fn from_root(root: Arc<Mountpoint>) -> Self {
+        root.relations.lock().detached_owner = true;
         Self {
             root,
             attached: AtomicBool::new(false),
@@ -308,6 +310,7 @@ pub struct Mountpoint {
     peer_group_id: AtomicU64,
     filesystem_state: Arc<FilesystemMountState>,
     active_uses: RawSpinLock<MountUseState>,
+    relations: RawSpinLock<MountRelations>,
     /// Per-mount restrictions and access time policy published together.
     mount_options: AtomicU8,
     /// Expire mark for umount2(MNT_EXPIRE).
@@ -414,6 +417,7 @@ impl Mountpoint {
             peer_group_id: AtomicU64::new(0),
             filesystem_state,
             active_uses: RawSpinLock::new(MountUseState::default()),
+            relations: RawSpinLock::default(),
             mount_options: AtomicU8::new(options.encode()),
             expired: AtomicBool::new(false),
             propagation: RawSpinLock::new(PropagationType::Private),
@@ -632,6 +636,9 @@ impl Mountpoint {
             return Err(VfsError::InvalidInput);
         }
         let put_old_anchor = MountAnchor::capture(put_old)?;
+        self.check_terminal_edge_locked()?;
+        new_root_mp.check_terminal_edge_locked()?;
+        new_root_mp.check_cover_locked(&put_old_anchor)?;
         let removed_new = new_parent.children.lock().remove(new_anchor.key());
         let removed_old = old_binding
             .as_ref()
@@ -779,6 +786,8 @@ impl Mountpoint {
         }
 
         let new_anchor = MountAnchor::capture(new_location)?;
+        self.check_terminal_edge_locked()?;
+        new_location.mountpoint().check_cover_locked(&new_anchor)?;
         let removed = old_parent.children.lock().remove(old_anchor.key());
         let replaced = new_location
             .mountpoint()
@@ -805,7 +814,7 @@ impl Mountpoint {
     /// is published.
     pub fn attach_detached(self: &Arc<Self>, new_location: &Location) -> VfsResult<()> {
         self.check_domain(new_location.mountpoint())?;
-        self.attach_child(new_location, ChildAttachment::Detached)
+        self.attach_child(new_location)
     }
 }
 
@@ -1288,11 +1297,9 @@ impl Location {
         if !Arc::ptr_eq(self.mountpoint.domain(), &fs.mount_state.domain) {
             return Err(VfsError::CrossesDevices);
         }
-        // Filesystem callbacks may acquire sleepable locks. Prepare the
-        // unpublished mount before taking the topology lock.
-        let result = Mountpoint::new_with_device_source(fs, device, source, options);
-        result.attach_child(self, ChildAttachment::Fresh)?;
-        Ok(result)
+        Mountpoint::mount_fresh(self, || {
+            Mountpoint::new_with_device_source(fs, device, source, options)
+        })
     }
 
     /// Copies the mount at this path without attaching it to a destination.
@@ -1318,6 +1325,7 @@ impl Location {
         }
 
         let anchor = MountAnchor::capture(self)?;
+        self.mountpoint.check_cover_locked(&anchor)?;
         if self.mountpoint.children.lock().contains_key(anchor.key()) {
             return Err(VfsError::ResourceBusy);
         }
@@ -1368,13 +1376,15 @@ impl Location {
     /// The original attachments and complete propagation set must still match
     /// admission. Unrelated namespace mutations do not invalidate the plan.
     pub fn commit_unmount(&self, plan: UnmountPlan) -> VfsResult<()> {
-        if !self.is_root_of_mount()
+        if !plan.is_normal()
+            || !self.is_root_of_mount()
             || !plan
                 .targets()
                 .any(|mountpoint| Arc::ptr_eq(mountpoint, &self.mountpoint))
         {
             return Err(VfsError::InvalidInput);
         }
+        plan.check_admission()?;
         self.filesystem().flush()?;
         self.mountpoint.commit_normal_after_flush(plan)?;
         self.finish_unmount();

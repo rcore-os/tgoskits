@@ -14,7 +14,8 @@ pub enum UnmountCommitError {
     /// The mount topology changed after the plan was created and must be
     /// planned and admitted again.
     TopologyChanged,
-    /// A normal unmount target gained a child mount or active use before commit.
+    /// An affected terminal relation is reserved, or a normal unmount target
+    /// gained a child mount or active use before commit.
     ResourceBusy,
 }
 
@@ -37,18 +38,35 @@ pub struct UnmountPlan {
     kind: UnmountKind,
     topology_version: u64,
     targets: Vec<UnmountTarget>,
+    // A public normal plan is held by its caller through any cache writeback
+    // and VFS flush. Internal replanning only compares the current targets.
+    holds_intent: bool,
+}
+
+impl Drop for UnmountPlan {
+    fn drop(&mut self) {
+        if self.holds_intent {
+            for mount in self.targets() {
+                mount.relations.lock().unmount_intents -= 1;
+            }
+        }
+    }
 }
 
 impl UnmountPlan {
-    /// Checks whether the planned attachments can be removed before expensive
-    /// preparation. Commit repeats admission while excluding new mount uses.
+    /// Revalidates the attachments before expensive preparation. A normal
+    /// plan already excludes new terminal reservations on the target edges.
     pub fn check_admission(&self) -> Result<(), UnmountCommitError> {
-        let _topology = self.domain.topology.lock();
-        self.revalidate_targets_locked()
+        let mut topology = TopologyUpdate::new(&self.domain);
+        self.revalidate_for_flush_locked(&mut topology)
     }
 
     pub fn targets(&self) -> impl Iterator<Item = &Arc<Mountpoint>> {
         self.targets.iter().map(|target| &target.mountpoint)
+    }
+
+    pub(super) fn is_normal(&self) -> bool {
+        self.kind == UnmountKind::Normal
     }
 
     pub fn has_children(&self) -> bool {
@@ -94,9 +112,36 @@ impl UnmountPlan {
             if !same_anchor || !same_slot {
                 return Err(UnmountCommitError::TopologyChanged);
             }
+            if target.mountpoint.check_terminal_edge_locked().is_err() {
+                return Err(UnmountCommitError::ResourceBusy);
+            }
         }
         if self.kind == UnmountKind::Normal && (self.has_children() || self.has_active_uses()) {
             return Err(UnmountCommitError::ResourceBusy);
+        }
+        Ok(())
+    }
+
+    fn revalidate_for_flush_locked(
+        &self,
+        topology: &mut TopologyUpdate<'_>,
+    ) -> Result<(), UnmountCommitError> {
+        self.revalidate_targets_locked()?;
+        if self.kind == UnmountKind::Normal
+            && self.domain.topology_version() != self.topology_version
+        {
+            let source = &self.targets[0].mountpoint;
+            let current = source
+                .plan_unmount_locked(UnmountKind::Normal, topology)
+                .map_err(|_| UnmountCommitError::TopologyChanged)?;
+            // The new targets are borrowed from the topology here. Hold
+            // their owners until the caller's topology transaction unlocks.
+            for target in &current.targets {
+                topology.keep_mount(&target.mountpoint);
+            }
+            if !current.has_same_targets(self) {
+                return Err(UnmountCommitError::TopologyChanged);
+            }
         }
         Ok(())
     }
@@ -152,23 +197,25 @@ impl Mountpoint {
         }
         {
             let mut topology = TopologyUpdate::new(self.domain());
-            plan.revalidate_targets_locked()?;
-            if self.domain().topology_version() != plan.topology_version {
-                let current_plan = self.plan_unmount_locked(UnmountKind::Normal, &mut topology)?;
-                // A changed propagation set has not passed the caller's busy
-                // checks and cannot join (or leave) this admitted transaction.
-                if !current_plan.has_same_targets(&plan) {
-                    return Err(UnmountCommitError::TopologyChanged.into());
-                }
-            }
+            plan.revalidate_for_flush_locked(&mut topology)?;
             plan.detach_targets_locked(&mut topology);
         }
         Ok(())
     }
 
+    /// Plans a single unmount, including its propagation targets. A normal
+    /// plan also excludes new terminal admission on these edges until commit
+    /// or drop, including while the caller performs unlocked cache writeback.
     pub fn plan_unmount(self: &Arc<Self>, kind: UnmountKind) -> VfsResult<UnmountPlan> {
         let mut topology = TopologyUpdate::new(self.domain());
-        self.plan_unmount_locked(kind, &mut topology)
+        let mut plan = self.plan_unmount_locked(kind, &mut topology)?;
+        if kind == UnmountKind::Normal {
+            for mount in plan.targets() {
+                mount.relations.lock().unmount_intents += 1;
+            }
+            plan.holds_intent = true;
+        }
+        Ok(plan)
     }
 
     fn plan_unmount_locked(
@@ -197,7 +244,13 @@ impl Mountpoint {
         };
 
         let mut targets = Vec::with_capacity(mounts.len());
+        for mountpoint in &mounts {
+            // Includes the whole lazy-detach or propagation set, before
+            // any edge is removed or a normal unmount starts writing back.
+            topology.keep_mount(mountpoint);
+        }
         for mountpoint in mounts {
+            mountpoint.check_terminal_edge_locked()?;
             let (parent, anchor) = mountpoint.binding().ok_or(VfsError::InvalidInput)?;
             topology.keep_mount(&parent);
             targets.push(UnmountTarget {
@@ -211,6 +264,7 @@ impl Mountpoint {
             kind,
             topology_version: self.domain().topology_version(),
             targets,
+            holds_intent: false,
         };
         if kind == UnmountKind::Normal && (plan.has_children() || plan.has_active_uses()) {
             return Err(VfsError::ResourceBusy);
