@@ -2,7 +2,7 @@ use core::{arch::naked_asm, mem::offset_of};
 
 use crate::{entry::PrimaryCpuInitInfo, smp::PerCpuMeta};
 
-const RISCV_LINUX_IMAGE_TEXT_OFFSET: u64 = 0x20_0000;
+const RISCV_LINUX_IMAGE_TEXT_OFFSET: u64 = 0;
 const RISCV_LINUX_IMAGE_FLAGS: u64 = 0;
 const RISCV_LINUX_IMAGE_VERSION: u32 = 0x0000_0002;
 const RISCV_LINUX_IMAGE_MAGIC: u64 = 0x0056_4353_4952;

@@ -9,8 +9,9 @@ use core::{
     marker::PhantomData,
     ops::{Deref, DerefMut},
     panic::Location,
-    sync::atomic::{AtomicBool, AtomicUsize},
 };
+
+use ax_atomic::{AtomicBool, AtomicUsize};
 
 #[cfg(feature = "lock-api")]
 pub use self::raw::*;

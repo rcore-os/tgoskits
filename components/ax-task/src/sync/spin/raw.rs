@@ -11,9 +11,10 @@
 //! of [`RawSpinLock::lock_irqsave`](super::RawSpinLock::lock_irqsave) and is what makes the lock safe to take
 //! from contexts that may be re-entered by interrupts or trap handlers.
 
-#[cfg(feature = "smp")]
-use core::sync::atomic::AtomicBool;
 use core::{cell::UnsafeCell, marker::PhantomData};
+
+#[cfg(feature = "smp")]
+use ax_atomic::AtomicBool;
 
 use crate::sync::context::{GuardState, PreemptIrqSaveState};
 

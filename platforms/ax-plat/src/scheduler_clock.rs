@@ -5,12 +5,9 @@
 //! remote readers couple the calling and target publications without reading
 //! the target CPU's hardware counter.
 
-use core::{
-    hint::spin_loop,
-    sync::atomic::{AtomicBool, AtomicU8, Ordering},
-};
+use core::hint::spin_loop;
 
-use ax_atomic::AtomicU64;
+use ax_atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use crate::time::{SchedulerClockError, SchedulerClockStability};
 

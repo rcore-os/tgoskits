@@ -100,4 +100,5 @@ fn enumeration_reaches_each_root_ports_own_endpoint() {
     assert!(writes[1].load(Ordering::Relaxed) > 0);
 }
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicUsize, Ordering};
+
+use ax_atomic::{AtomicUsize, Ordering};

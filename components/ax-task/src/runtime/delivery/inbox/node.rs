@@ -1,11 +1,8 @@
 //! Embedded intrusive node with reserved payload storage.
 
-use core::{
-    cell::UnsafeCell,
-    marker::PhantomPinned,
-    ptr,
-    sync::atomic::{AtomicBool, AtomicPtr, Ordering},
-};
+use core::{cell::UnsafeCell, marker::PhantomPinned, ptr};
+
+use ax_atomic::{AtomicBool, AtomicPtr, Ordering};
 
 use super::{InboxKind, InboxMessage};
 

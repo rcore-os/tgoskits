@@ -1,7 +1,6 @@
 //! Interrupt request (IRQ) handling.
 
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-
+use ax_atomic::{AtomicU32, AtomicUsize, Ordering};
 use ax_lazyinit::OnceLock;
 pub use irq_framework::{
     AcpiGsiController, AcpiGsiRoute, AcpiIrqPolarity, AcpiIrqTrigger, AutoEnable, BoxedIrqHandler,
@@ -420,10 +419,9 @@ pub trait IrqIf {
 
 #[cfg(test)]
 mod tests {
-    use core::{
-        cell::RefCell,
-        sync::atomic::{AtomicUsize, Ordering},
-    };
+    use core::cell::RefCell;
+
+    use ax_atomic::{AtomicUsize, Ordering};
 
     use super::*;
     use crate::impl_plat_interface;

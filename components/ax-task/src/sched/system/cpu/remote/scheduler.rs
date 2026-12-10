@@ -1,4 +1,4 @@
-use core::sync::atomic::fence;
+use ax_atomic::fence;
 
 use super::*;
 

@@ -1,13 +1,8 @@
 //! Hidden runtime boundary for the OS-independent lock wrappers.
 
-use core::{
-    cell::UnsafeCell,
-    mem::MaybeUninit,
-    panic::Location,
-    sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicUsize},
-};
+use core::{cell::UnsafeCell, mem::MaybeUninit, panic::Location};
 
-use ax_atomic::AtomicU64;
+use ax_atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize};
 
 /// Do not alter the current execution context.
 pub const CONTEXT_RAW: u8 = 0;

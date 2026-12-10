@@ -1,7 +1,8 @@
 //! FIFO counting semaphores with raw IRQ-safe metadata and ordinary task waits.
 
 use alloc::{collections::VecDeque, sync::Arc};
-use core::sync::atomic::{AtomicBool, Ordering};
+
+use ax_atomic::{AtomicBool, Ordering};
 
 use super::RawSpinLock;
 use crate::{
@@ -226,7 +227,7 @@ impl Semaphore {
 }
 
 #[cfg(feature = "fault-injection")]
-static FAIL_NEXT_TIMER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static FAIL_NEXT_TIMER: ax_atomic::AtomicU64 = ax_atomic::AtomicU64::new(0);
 
 #[cfg(feature = "fault-injection")]
 /// Injects the next semaphore timer-registration failure for a real-runtime test.

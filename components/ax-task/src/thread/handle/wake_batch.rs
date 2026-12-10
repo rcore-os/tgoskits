@@ -1,12 +1,9 @@
 //! Allocation-free task-context wake batching.
 
 use alloc::{rc::Rc, sync::Arc};
-use core::{
-    marker::PhantomData,
-    mem::ManuallyDrop,
-    ptr,
-    sync::atomic::{Ordering, fence},
-};
+use core::{marker::PhantomData, mem::ManuallyDrop, ptr};
+
+use ax_atomic::{Ordering, fence};
 
 use super::{ThreadCore, ThreadWakeHandle};
 

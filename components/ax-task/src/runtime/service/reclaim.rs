@@ -15,7 +15,7 @@ use crate::{
 };
 
 #[cfg(feature = "fault-injection")]
-static TASK_WORK_THREAD: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static TASK_WORK_THREAD: ax_atomic::AtomicU64 = ax_atomic::AtomicU64::new(0);
 
 /// Returns the shutdown-lifetime worker identity for isolated runtime probes.
 ///
@@ -24,7 +24,7 @@ static TASK_WORK_THREAD: core::sync::atomic::AtomicU64 = core::sync::atomic::Ato
 /// This observer does not change worker placement or retain a management lease.
 #[cfg(feature = "fault-injection")]
 pub fn deferred_task_work_service_thread() -> Result<crate::thread::ThreadId, TaskError> {
-    let raw = TASK_WORK_THREAD.load(core::sync::atomic::Ordering::Acquire);
+    let raw = TASK_WORK_THREAD.load(ax_atomic::Ordering::Acquire);
     if raw == 0 {
         return Err(TaskError::NotInitialized);
     }
@@ -73,7 +73,7 @@ pub fn start_deferred_task_work_service() -> Result<(), TaskError> {
             }
         };
     #[cfg(feature = "fault-injection")]
-    TASK_WORK_THREAD.store(worker.id().as_u64(), core::sync::atomic::Ordering::Release);
+    TASK_WORK_THREAD.store(worker.id().as_u64(), ax_atomic::Ordering::Release);
     worker.detach();
     Ok(())
 }

@@ -5,8 +5,9 @@ use core::{
     fmt,
     marker::PhantomData,
     ops::{Deref, DerefMut},
-    sync::atomic::AtomicUsize,
 };
+
+use ax_atomic::AtomicUsize;
 
 use crate::sync::context::GuardState;
 #[cfg(feature = "lockdep")]

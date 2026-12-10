@@ -23,7 +23,7 @@ pub fn address_space_tag_capacity() -> u32 {
     let original = satp::read();
     // SAFETY: the original root and mode remain installed; only the ASID field
     // is probed and the complete register is restored below.
-    unsafe { satp::set(original.mode(), u16::MAX as usize, original.ppn()) };
+    unsafe { satp::set(original.mode(), 0x1ff, original.ppn()) };
     let mask = satp::read().asid();
     // SAFETY: restore the exact architectural mode, ASID, and root preimage.
     unsafe { satp::set(original.mode(), original.asid(), original.ppn()) };

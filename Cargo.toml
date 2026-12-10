@@ -143,6 +143,7 @@ members = [
     "os/StarryOS/lkm/*",
 ]
 exclude = [
+    "vendor/ostool",
     "os/StarryOS/lkm/linux-hello",
     "virtualization/test_crates",
 ]
@@ -380,3 +381,6 @@ x86 = "0.52"
 x2apic = "0.5.1"
 kmod-tools = "0.3"
 kprobe = "0.6"
+
+[patch.crates-io]
+ostool = { path = "vendor/ostool" }

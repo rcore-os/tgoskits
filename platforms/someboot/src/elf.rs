@@ -1,15 +1,24 @@
 // RELA 重定位结构 (参考 include/uapi/linux/elf.h)
 #[repr(C)]
+#[cfg(target_pointer_width = "64")]
 pub struct Rela {
     pub r_offset: u64, // 需要重定位的地址
     pub r_info: u64,   // 类型和符号索引
     pub r_addend: i64, // 加数值
 }
 
+#[repr(C)]
+#[cfg(target_pointer_width = "32")]
+pub struct Rela {
+    pub r_offset: u32, // 需要重定位的地址
+    pub r_info: u32,   // 类型和符号索引
+    pub r_addend: i32, // 加数值
+}
+
 impl Rela {
     #[inline]
     fn r_type_raw(&self) -> u32 {
-        (self.r_info & 0xFFFFFFFF) as u32
+        (self.r_info & 0xFF) as u32
     }
 }
 

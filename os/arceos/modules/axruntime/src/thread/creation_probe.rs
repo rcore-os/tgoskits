@@ -1,10 +1,10 @@
 //! Task-scoped fault injection into real resource providers for QEMU tests.
 
-use core::{
-    marker::PhantomData,
-    sync::atomic::{AtomicU8, AtomicU64, Ordering},
-};
+use core::marker::PhantomData;
+#[cfg(not(target_has_atomic = "64"))]
+use ax_atomic::AtomicExt;
 
+use ax_atomic::{AtomicU8, AtomicU64, Ordering};
 use ax_task::thread::{TaskError, current};
 
 static OWNER: AtomicU64 = AtomicU64::new(0);

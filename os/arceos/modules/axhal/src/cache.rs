@@ -1,7 +1,8 @@
 //! Cache, TLB, and modified-text synchronization helpers.
 
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
-
+use ax_atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+#[cfg(not(target_has_atomic = "64"))]
+use ax_atomic::AtomicExt;
 use ax_cpu::cache::flush_icache_all;
 pub use ax_memory_addr::VirtAddr;
 
@@ -323,7 +324,7 @@ impl TlbShootdown for AxHalTlbShootdown {
         #[cfg(target_arch = "aarch64")]
         ax_cpu::barrier::synchronize_page_table_writes();
         #[cfg(not(target_arch = "aarch64"))]
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        ax_atomic::fence(ax_atomic::Ordering::SeqCst);
     }
 
     fn flush_remote(

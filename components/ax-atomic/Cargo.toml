@@ -13,6 +13,7 @@ portable-atomic = { version = "1", default-features = false, features = ["fallba
 
 [features]
 default = []
+fallback = ["portable-atomic", "portable-atomic/fallback"]
 single-core = [
     "portable-atomic",
     "portable-atomic/unsafe-assume-single-core",

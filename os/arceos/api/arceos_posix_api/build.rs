@@ -142,6 +142,11 @@ typedef struct {{
             llvm_target.to_owned()
         };
         builder = builder.clang_arg(format!("--target={llvm_target}"));
+        if target.starts_with("riscv32") {
+            builder = builder
+                .clang_arg("-march=rv32imac")
+                .clang_arg("-mabi=ilp32");
+        }
 
         for ty in allow_types {
             builder = builder.allowlist_type(ty);

@@ -663,7 +663,9 @@ impl<const PAGE_SIZE: usize> BuddyAllocator<PAGE_SIZE> {
                     continue;
                 };
                 let addr = section.heap_start + target_pfn * PAGE_SIZE;
+                #[cfg(target_pointer_width = "64")]
                 let phys = interface::virt_to_phys(addr);
+                #[cfg(target_pointer_width = "64")]
                 let block_bytes = (1usize << alloc_order) * PAGE_SIZE;
                 #[cfg(target_pointer_width = "64")]
                 let within_dma32 = phys + block_bytes <= DMA32_LIMIT;

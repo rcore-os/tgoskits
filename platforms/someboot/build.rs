@@ -169,7 +169,7 @@ impl Build {
     }
 
     fn prepare_riscv32(&mut self) {
-        self.kernel_paddr = env_u64("SOMEBOOT_RISCV32_KERNEL_LOAD_PADDR").unwrap_or(0x8020_0000);
+        self.kernel_paddr = env_u64("SOMEBOOT_RISCV32_KERNEL_LOAD_PADDR").unwrap_or(0x8040_0000);
         if self.uspace || self.hv {
             self.kernel_vaddr = 0xC000_0000;
         } else {

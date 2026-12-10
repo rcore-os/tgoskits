@@ -10,10 +10,9 @@
 //! a retired generation after only that slot reaches a grace period; a storm of
 //! producers in the new generation cannot delay old-head reclamation.
 
-use core::{
-    ptr,
-    sync::atomic::{AtomicPtr, AtomicUsize, Ordering, fence},
-};
+use core::ptr;
+
+use ax_atomic::{AtomicPtr, AtomicUsize, Ordering, fence};
 
 use crate::runtime::task_runtime;
 

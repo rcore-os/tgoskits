@@ -245,10 +245,9 @@ const fn runtime_error(status: RuntimeStatus) -> TaskError {
 }
 #[cfg(test)]
 mod tests {
-    use core::{
-        ptr,
-        sync::atomic::{AtomicUsize, Ordering},
-    };
+    use core::ptr;
+
+    use ax_atomic::{AtomicUsize, Ordering};
 
     use super::*;
     use crate::thread::{SwitchReason, ThreadExtensionOps, ThreadId};

@@ -1,5 +1,8 @@
 //! RT-lock overlay on the one atomic lifecycle publication.
 
+#[cfg(not(target_has_atomic = "64"))]
+use ax_atomic::AtomicExt;
+
 use super::*;
 
 impl ThreadLifecycle {
@@ -157,18 +160,18 @@ mod loom_tests {
             let wake_state = Arc::clone(&publication);
             let waker = loom::thread::spawn(move || {
                 wake_state
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |observed| {
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |observed| {
                         Some(publish_ordinary_notification(observed))
                     })
                     .unwrap();
             });
             publication
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |observed| {
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |observed| {
                     Some(overlay_rt_lock_state(observed))
                 })
                 .unwrap();
             publication
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |observed| {
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |observed| {
                     Some(observed >> SAVED_SHIFT)
                 })
                 .unwrap();

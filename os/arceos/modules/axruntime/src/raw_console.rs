@@ -1,11 +1,9 @@
 //! IRQ-backed task input for a HAL-owned console without a runtime UART.
 
 use alloc::{sync::Arc, task::Wake};
-use core::{
-    sync::atomic::{AtomicBool, Ordering},
-    task::Waker,
-};
+use core::task::Waker;
 
+use ax_atomic::{AtomicBool, Ordering};
 use ax_lazyinit::OnceLock;
 use axpoll::IoEvents;
 use axpoll_set::PollSet;
@@ -290,7 +288,7 @@ impl Drop for RawConsoleInput {
 
 #[cfg(test)]
 mod tests {
-    use core::sync::atomic::AtomicUsize;
+    use ax_atomic::AtomicUsize;
 
     use super::*;
 

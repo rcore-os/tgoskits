@@ -14,10 +14,9 @@ pub use probe::ThreadAllocationProbe;
 
 #[cfg(feature = "fault-injection")]
 mod probe {
-    use core::{
-        marker::PhantomData,
-        sync::atomic::{AtomicU64, AtomicUsize, Ordering},
-    };
+    use core::marker::PhantomData;
+
+    use ax_atomic::{AtomicU64, AtomicUsize, Ordering};
 
     use super::TaskError;
     static OWNER: AtomicU64 = AtomicU64::new(0);

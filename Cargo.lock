@@ -1097,6 +1097,7 @@ name = "ax-hal"
 version = "0.8.4"
 dependencies = [
  "ax-alloc",
+ "ax-atomic",
  "ax-config",
  "ax-cpu",
  "ax-lazyinit",
@@ -1207,6 +1208,7 @@ name = "ax-mm"
 version = "0.8.4"
 dependencies = [
  "ax-alloc",
+ "ax-atomic",
  "ax-cpu",
  "ax-hal",
  "ax-lazyinit",
@@ -1332,6 +1334,7 @@ name = "ax-runtime"
 version = "0.13.5"
 dependencies = [
  "ax-alloc",
+ "ax-atomic",
  "ax-block",
  "ax-config",
  "ax-cpu",
@@ -1388,6 +1391,7 @@ version = "0.7.5"
 dependencies = [
  "ax-alloc",
  "ax-api",
+ "ax-atomic",
  "ax-driver",
  "ax-hal",
  "ax-io",
@@ -1414,6 +1418,7 @@ dependencies = [
 name = "ax-task"
 version = "0.8.4"
 dependencies = [
+ "ax-atomic",
  "ax-sched",
  "axpanic",
  "cfg-if",
@@ -5844,8 +5849,6 @@ dependencies = [
 [[package]]
 name = "ostool"
 version = "0.32.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cfcad4c810374799bff42e1b96d0dabc734e3175c8db4264e57f066a451849f3"
 dependencies = [
  "anyhow",
  "async-trait",

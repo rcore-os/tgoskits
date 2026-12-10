@@ -6,11 +6,9 @@
 mod message;
 mod node;
 
-use core::{
-    ptr,
-    sync::atomic::{AtomicBool, AtomicPtr, Ordering},
-};
+use core::ptr;
 
+use ax_atomic::{AtomicBool, AtomicPtr, Ordering};
 pub use message::{InboxKind, InboxMessage, InboxOperation};
 pub use node::InboxNode;
 

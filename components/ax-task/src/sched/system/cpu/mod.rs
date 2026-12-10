@@ -14,9 +14,9 @@ use core::{
     ops::Deref,
     pin::Pin,
     ptr::NonNull,
-    sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, AtomicUsize, Ordering},
 };
 
+use ax_atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 pub(crate) use clock::{RqTaskTime, RunQueueClock, RunQueueClockSnapshot};
 pub(crate) use dispatch::{
     CurrentDispatch, CurrentRemotePublication, DispatchCharge, DispatchRole,

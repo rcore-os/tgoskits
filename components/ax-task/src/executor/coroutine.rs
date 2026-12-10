@@ -10,9 +10,10 @@ use core::{
     marker::PhantomPinned,
     pin::Pin,
     ptr,
-    sync::atomic::{AtomicPtr, AtomicUsize, Ordering},
     task::{Context, Poll},
 };
+
+use ax_atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 use super::SharedExecutor;
 use crate::{
@@ -323,7 +324,7 @@ pub(super) unsafe fn release_reference(header: *mut CoroutineHeader) {
     if previous != 1 {
         return;
     }
-    core::sync::atomic::fence(Ordering::Acquire);
+    ax_atomic::fence(Ordering::Acquire);
 
     if !task_runtime::in_hard_irq() {
         unsafe {

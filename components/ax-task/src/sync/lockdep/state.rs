@@ -1,9 +1,6 @@
-use core::{
-    cell::UnsafeCell,
-    fmt,
-    panic::Location,
-    sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering},
-};
+use core::{cell::UnsafeCell, fmt, panic::Location};
+
+use ax_atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 #[cfg(all(
     feature = "lockdep",

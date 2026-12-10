@@ -72,7 +72,7 @@ impl SerialWorker {
             if self
                 .shared
                 .log_subscription_active
-                .load(core::sync::atomic::Ordering::Acquire)
+                .load(ax_atomic::Ordering::Acquire)
             {
                 self.shared.console_progress.notify_all();
             }
@@ -96,7 +96,7 @@ impl SerialWorker {
                 .shared
                 .bridge
                 .rx_overflow
-                .swap(false, core::sync::atomic::Ordering::AcqRel)
+                .swap(false, ax_atomic::Ordering::AcqRel)
             {
                 self.latched_rx_errors |= RxErrorFlags::OVERRUN;
             }
@@ -186,7 +186,7 @@ impl SerialWorker {
                         any(feature = "ipi", feature = "wake-ipi")
                     )
                 )) && super::ACTIVE_CONSOLE
-                    .load(core::sync::atomic::Ordering::Acquire)
+                    .load(ax_atomic::Ordering::Acquire)
                     == self.shared.index;
                 let timed_out = self.shared.bridge.wait(diagnostic_fallback);
                 #[cfg(feature = "fault-injection")]
@@ -569,9 +569,7 @@ impl SerialWorker {
 
     fn try_load_log(&mut self) -> bool {
         if !log_extraction_allowed(
-            self.shared
-                .log_barriers
-                .load(core::sync::atomic::Ordering::Acquire),
+            self.shared.log_barriers.load(ax_atomic::Ordering::Acquire),
             self.control_transaction_pending(),
         ) {
             return false;
@@ -595,7 +593,7 @@ impl SerialWorker {
             // unrelated IRQ consuming the marker must fail the regression.
             self.shared.deferred_test_consumed.store(
                 if self.last_wait_timed_out { 2 } else { 1 },
-                core::sync::atomic::Ordering::Release,
+                ax_atomic::Ordering::Release,
             );
         }
         self.shared
@@ -611,7 +609,7 @@ impl SerialWorker {
         let subscription_active = self
             .shared
             .log_subscription_active
-            .load(core::sync::atomic::Ordering::Acquire);
+            .load(ax_atomic::Ordering::Acquire);
         match route_log_subscription(subscription_active, &mut route, consumed.record) {
             Ok(None) => {
                 drop(route);
@@ -621,10 +619,10 @@ impl SerialWorker {
             Err(source_len) => {
                 self.shared
                     .log_subscription_dropped_records
-                    .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    .fetch_add(1, ax_atomic::Ordering::Relaxed);
                 self.shared
                     .log_subscription_dropped_bytes
-                    .fetch_add(source_len, core::sync::atomic::Ordering::Relaxed);
+                    .fetch_add(source_len, ax_atomic::Ordering::Relaxed);
                 self.shared.stats.add_log_dropped_records(1);
                 self.shared.stats.add_log_dropped(source_len);
                 drop(route);
@@ -638,9 +636,7 @@ impl SerialWorker {
 
     fn logs_serviceable(&self) -> bool {
         log_extraction_allowed(
-            self.shared
-                .log_barriers
-                .load(core::sync::atomic::Ordering::Acquire),
+            self.shared.log_barriers.load(ax_atomic::Ordering::Acquire),
             self.control_transaction_pending(),
         ) && self.shared.log_mailbox.has_pending_for(self.shared.index)
     }
@@ -769,7 +765,7 @@ fn discard_rx_sources(
     bridge.latch.discard_rx();
     bridge
         .rx_overflow
-        .store(false, core::sync::atomic::Ordering::Release);
+        .store(false, ax_atomic::Ordering::Release);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -895,7 +891,8 @@ fn defer_rx_for_output_pressure(
 #[cfg(test)]
 mod tests {
     use alloc::boxed::Box;
-    use core::sync::atomic::{AtomicBool, Ordering};
+
+    use ax_atomic::{AtomicBool, Ordering};
 
     use super::*;
 

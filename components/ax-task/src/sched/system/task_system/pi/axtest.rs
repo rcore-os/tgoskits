@@ -1,6 +1,6 @@
 //! Real-runtime observations for PI scheduling regression tests.
 
-use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use ax_atomic::{AtomicU8, AtomicU64, Ordering};
 
 use crate::thread::{ThreadId, ThreadState};
 

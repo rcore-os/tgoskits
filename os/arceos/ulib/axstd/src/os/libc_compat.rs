@@ -6,10 +6,10 @@ use core::{
     ffi::{c_char, c_int, c_long, c_uint, c_void},
     mem::{MaybeUninit, align_of, size_of},
     ptr::{self, NonNull},
-    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     time::Duration,
 };
 
+use ax_atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use ax_runtime::task::sync::RawSpinLock;
 use syscalls::Errno;
 
