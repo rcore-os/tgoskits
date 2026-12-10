@@ -2,6 +2,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sched.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,6 +25,49 @@
 #define STATX_ATTR_MOUNT_ROOT 0x00002000ULL
 #endif
 #define STARRY_TMPFS_MAGIC 0x01021994UL
+
+/* Keep the raw Linux statx ABI used by bugfix-ext4-symlink-60-byte-target:
+ * older guest libc headers may not expose stx_mnt_id. Leave the full
+ * syscall output space for fields after stx_mnt_id even though we do not read them. */
+struct statx_timestamp_abi {
+    int64_t tv_sec;
+    uint32_t tv_nsec;
+    int32_t reserved;
+};
+
+struct statx_abi {
+    uint32_t stx_mask;
+    uint32_t stx_blksize;
+    uint64_t stx_attributes;
+    uint32_t stx_nlink;
+    uint32_t stx_uid;
+    uint32_t stx_gid;
+    uint16_t stx_mode;
+    uint16_t pad0;
+    uint64_t stx_ino;
+    uint64_t stx_size;
+    uint64_t stx_blocks;
+    uint64_t stx_attributes_mask;
+    struct statx_timestamp_abi stx_atime;
+    struct statx_timestamp_abi stx_btime;
+    struct statx_timestamp_abi stx_ctime;
+    struct statx_timestamp_abi stx_mtime;
+    uint32_t stx_rdev_major;
+    uint32_t stx_rdev_minor;
+    uint32_t stx_dev_major;
+    uint32_t stx_dev_minor;
+    uint64_t stx_mnt_id;
+    uint64_t spare[13];
+};
+
+_Static_assert(sizeof(struct statx_timestamp_abi) == 0x10, "statx timestamp ABI size");
+_Static_assert(sizeof(struct statx_abi) == 0x100, "statx ABI size");
+_Static_assert(offsetof(struct statx_abi, stx_mask) == 0x00, "statx result mask ABI offset");
+_Static_assert(offsetof(struct statx_abi, stx_attributes) == 0x08, "statx attributes ABI offset");
+_Static_assert(offsetof(struct statx_abi, stx_ino) == 0x20, "statx inode ABI offset");
+_Static_assert(offsetof(struct statx_abi, stx_attributes_mask) == 0x38,
+               "statx attributes mask ABI offset");
+_Static_assert(offsetof(struct statx_abi, stx_mnt_id) == 0x90, "statx mount ID ABI offset");
 
 static long pivot_root_call(const char *new_root, const char *put_old) {
     return syscall(SYS_pivot_root, new_root, put_old);
@@ -103,7 +148,7 @@ static int verify_umount_follows_stacked_mount(void) {
     return 0;
 }
 
-static int stat_mount_identity(int fd, const char *path, struct statx *st) {
+static int stat_mount_identity(int fd, const char *path, struct statx_abi *st) {
     const unsigned int mask = STATX_MNT_ID | STATX_INO;
     int flags = *path ? 0 : AT_EMPTY_PATH;
     if (syscall(SYS_statx, fd, path, flags, mask, st) < 0) {
@@ -117,7 +162,7 @@ static int stat_mount_identity(int fd, const char *path, struct statx *st) {
     return 0;
 }
 
-static int verify_multicomponent_create(const struct statx *bound_root) {
+static int verify_multicomponent_create(const struct statx_abi *bound_root) {
     struct statfs filesystem;
     if (statfs("/", &filesystem) < 0) {
         perror("child: statfs pivoted root");
@@ -128,11 +173,12 @@ static int verify_multicomponent_create(const struct statx *bound_root) {
         return 1;
     }
 
-    struct statx root = {0};
+    struct statx_abi root = {0};
     if (stat_mount_identity(AT_FDCWD, "/", &root) != 0) {
         return 1;
     }
-    if (!(root.stx_attributes & STATX_ATTR_MOUNT_ROOT) ||
+    if (!(root.stx_attributes_mask & STATX_ATTR_MOUNT_ROOT) ||
+        !(root.stx_attributes & STATX_ATTR_MOUNT_ROOT) ||
         root.stx_mnt_id != bound_root->stx_mnt_id || root.stx_ino != bound_root->stx_ino) {
         fprintf(stderr, "child: FAIL / is not the pivoted bind mount root\n");
         return 1;
@@ -168,7 +214,7 @@ static int verify_multicomponent_create(const struct statx *bound_root) {
         perror("child: reopen pivoted file");
         goto cleanup;
     }
-    struct statx first = {0}, second = {0};
+    struct statx_abi first = {0}, second = {0};
     if (stat_mount_identity(created, "", &first) != 0 ||
         stat_mount_identity(reopened, "", &second) != 0) {
         goto cleanup;
@@ -250,7 +296,7 @@ static int child_body(void) {
         return 1;
     }
     /* The self-bind shares its source inode and device, but has its own mount ID. */
-    struct statx bound_root = {0};
+    struct statx_abi bound_root = {0};
     if (stat_mount_identity(AT_FDCWD, "/tmp/chroot", &bound_root) != 0) {
         return 1;
     }
