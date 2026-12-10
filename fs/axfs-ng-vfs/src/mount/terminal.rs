@@ -13,13 +13,17 @@ use crate::{
 /// Result classes for an operation on an observed terminal slot.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum TerminalSlotError {
+    /// The VFS cannot certify this kind of terminal slot. Neither authorization
+    /// nor backend mutation has started. This is the only capability outcome.
+    #[error("terminal slot admission is not supported")]
+    Unsupported,
     /// The observation could not be admitted. No backend mutation was called.
     #[error("terminal slot changed or is reserved")]
     Reobserve,
     /// Authorization, scope, or an uncommitted operation failed. This is not
     /// an instruction to resolve the path again.
     #[error(transparent)]
-    Rejected(#[from] VfsError),
+    Rejected(VfsError),
     /// Backend creation published a name, but completion failed. Do not retry.
     #[error("terminal creation committed before completion failed: {0}")]
     Committed(VfsError),
@@ -67,10 +71,14 @@ impl TerminalObservation<'_> {
         self,
         policy: &dyn AccessPolicy,
     ) -> Result<PinnedLocation, TerminalSlotError> {
-        let expected = self.expected.ok_or(VfsError::InvalidInput)?;
+        let expected = self
+            .expected
+            .ok_or(TerminalSlotError::Rejected(VfsError::InvalidInput))?;
         let _slot = self.reserve()?;
         let (pin, _relations) = self.pin_visible(expected)?;
-        policy.check_access(self.parent, NodePermission::from_bits_truncate(0o1))?;
+        policy
+            .check_access(self.parent, NodePermission::from_bits_truncate(0o1))
+            .map_err(TerminalSlotError::Rejected)?;
         Ok(pin)
     }
 
@@ -88,12 +96,16 @@ impl TerminalObservation<'_> {
         policy: &dyn AccessPolicy,
     ) -> Result<PinnedLocation, TerminalSlotError> {
         if self.expected.is_some() {
-            return Err(VfsError::InvalidInput.into());
+            return Err(TerminalSlotError::Rejected(VfsError::InvalidInput));
         }
         let slot = self.reserve()?;
         let (parent_pin, _relations) = self.pin_visible(self.parent)?;
-        policy.check_access(self.parent, NodePermission::from_bits_truncate(0o3))?;
-        let installed = slot.create_regular(self.parent, attr)?;
+        policy
+            .check_access(self.parent, NodePermission::from_bits_truncate(0o3))
+            .map_err(TerminalSlotError::Rejected)?;
+        let installed = slot
+            .create_regular(self.parent, attr)
+            .map_err(TerminalSlotError::Rejected)?;
         installed.status.map_err(TerminalSlotError::Committed)?;
         Ok(PinnedLocation {
             location: self.parent.wrap(installed.entry),
@@ -112,17 +124,17 @@ impl TerminalObservation<'_> {
             .expected
             .is_some_and(|entry| !Arc::ptr_eq(entry.mountpoint(), self.parent.mountpoint()))
         {
-            return Err(VfsError::OperationNotSupported.into());
+            return Err(TerminalSlotError::Unsupported);
         }
         self.parent
             .entry()
-            .as_dir()?
+            .as_dir()
+            .map_err(TerminalSlotError::Rejected)?
             .reserve_slot(
                 self.parent.entry(),
                 self.name,
                 self.expected.map(Location::entry),
-            )?
-            .ok_or(TerminalSlotError::Reobserve)
+            )
     }
 
     fn pin_visible(
@@ -139,9 +151,8 @@ impl TerminalObservation<'_> {
             self.name.as_str(),
             self.expected,
             &mut topology,
-        )?
-        .ok_or(TerminalSlotError::Reobserve)?;
-        pin = PinnedLocation::new_locked(location.clone())?;
+        )?;
+        pin = PinnedLocation::new_locked(location.clone()).map_err(TerminalSlotError::Rejected)?;
         drop(topology);
         Ok((pin, relations))
     }

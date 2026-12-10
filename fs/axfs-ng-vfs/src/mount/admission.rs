@@ -3,8 +3,8 @@
 use hashbrown::HashSet;
 
 use super::{
-    Arc, HashMap, Location, MountAnchor, MountNamespace, Mountpoint, ReferenceKey, TopologyUpdate,
-    Vec,
+    Arc, HashMap, Location, MountAnchor, MountNamespace, Mountpoint, ReferenceKey,
+    TerminalSlotError, TopologyUpdate, Vec,
 };
 use crate::{DentryId, VfsError, VfsResult};
 
@@ -94,14 +94,13 @@ pub(super) struct TerminalRelations {
 impl TerminalRelations {
     /// Validates the actual parent/anchor/child edges and reserves those
     /// relations, not any earlier pathname traversal or dentry ancestry.
-    /// `None` means that the selected endpoints must be observed again.
     pub(super) fn acquire_locked(
         namespace: &MountNamespace,
         parent: &Location,
         name: &str,
         expected: Option<&Location>,
         topology: &mut TopologyUpdate<'_>,
-    ) -> VfsResult<Option<Self>> {
+    ) -> Result<Self, TerminalSlotError> {
         let root = namespace.root_mount();
         topology.keep_mount(&root);
 
@@ -109,18 +108,17 @@ impl TerminalRelations {
         let mut lineage = Vec::new();
         let mut covers = Vec::new();
         let mut current = mount.clone();
+        let mut detached_owned = false;
         loop {
             let unmounting = {
                 let relations = current.relations.lock();
                 // Pivot may reparent a tree whose anonymous handle can
                 // still tear it down. An attached edge alone is not enough.
-                if relations.detached_owner {
-                    return Err(VfsError::OperationNotSupported);
-                }
+                detached_owned |= relations.detached_owner;
                 relations.unmount_intents != 0
             };
             if unmounting || current.active_uses.lock().normally_unmounted {
-                return Ok(None);
+                return Err(TerminalSlotError::Reobserve);
             }
             {
                 let children = current.children.lock();
@@ -131,7 +129,7 @@ impl TerminalRelations {
                         .last()
                         .is_some_and(|child| Arc::ptr_eq(child, covering))
                     {
-                        return Ok(None);
+                        return Err(TerminalSlotError::Reobserve);
                     }
                 } else {
                     covers.push((current.clone(), CoverSlot::Entry(MountAnchor::ROOT_KEY)));
@@ -140,12 +138,12 @@ impl TerminalRelations {
             lineage.push(current.clone());
             if Arc::ptr_eq(&current, &root) {
                 if current.mount_anchor().is_some() {
-                    return Ok(None);
+                    return Err(TerminalSlotError::Reobserve);
                 }
                 break;
             }
             let Some((containing, anchor)) = current.binding() else {
-                return Ok(None);
+                return Err(TerminalSlotError::Reobserve);
             };
             topology.keep_mount(&containing);
             if !containing
@@ -154,7 +152,7 @@ impl TerminalRelations {
                 .get(anchor.key())
                 .is_some_and(|child| Arc::ptr_eq(child, &current))
             {
-                return Ok(None);
+                return Err(TerminalSlotError::Reobserve);
             }
             current = containing;
         }
@@ -172,7 +170,7 @@ impl TerminalRelations {
                     .as_ref()
                     .is_some_and(|key| children.contains_key(key))
             {
-                return Ok(None);
+                return Err(TerminalSlotError::Reobserve);
             }
         }
         covers.push((mount.clone(), CoverSlot::Entry(parent_key)));
@@ -186,8 +184,13 @@ impl TerminalRelations {
 
         for (mount, slot) in &covers {
             if mount.relations.lock().attach_intents.contains(slot) {
-                return Ok(None);
+                return Err(TerminalSlotError::Reobserve);
             }
+        }
+        // An anonymous owner is a capability limit only on the actual,
+        // still visible lineage. A stale edge or cover is a reobservation.
+        if detached_owned {
+            return Err(TerminalSlotError::Unsupported);
         }
         for mount in &lineage {
             mount.relations.lock().terminal_edges += 1;
@@ -200,7 +203,7 @@ impl TerminalRelations {
                 .entry(slot.clone())
                 .or_default() += 1;
         }
-        Ok(Some(Self { lineage, covers }))
+        Ok(Self { lineage, covers })
     }
 }
 

@@ -169,6 +169,10 @@ fn transient_shadow_does_not_retire_the_backing_file() {
     let root = Mountpoint::new_root(&tmpfs()).root_location();
     let directory = root.entry().as_dir().unwrap();
     let backing = root.create("bad-entry", CreateSpec::Regular, ATTR).unwrap();
+    let ns = MountNamespace::from_location(&root);
+    let before_shadow = ns
+        .terminal_observation(&root, "bad-entry", Some(&backing))
+        .unwrap();
     directory.clear_cached_entries();
     root.mountpoint().set_readonly(true).unwrap();
     let transient = root
@@ -185,16 +189,36 @@ fn transient_shadow_does_not_retire_the_backing_file() {
             .unwrap()
             .ptr_eq(&transient)
     );
-    let ns = MountNamespace::from_location(&root);
     assert_eq!(
-        ns.terminal_observation(&root, "bad-entry", Some(&transient))
-            .unwrap()
-            .pin_existing(&AllowAllPolicy)
-            .unwrap_err(),
-        TerminalSlotError::Rejected(VfsError::OperationNotSupported),
+        before_shadow.pin_existing(&AllowAllPolicy).unwrap_err(),
+        TerminalSlotError::Reobserve,
     );
+    let skip_policy = ParentPolicy(|_: &Location, _: NodePermission| {
+        panic!("a transient shadow cannot reach the policy callback")
+    });
+    let capability = ns
+        .terminal_observation(&root, "bad-entry", Some(&transient))
+        .unwrap()
+        .pin_existing(&skip_policy)
+        .unwrap_err();
 
     root.mountpoint().set_readonly(false).unwrap();
+    let deny = ParentPolicy(|_: &Location, _: NodePermission| Err(VfsError::OperationNotSupported));
+    let policy = ns
+        .terminal_observation(&root, "denied", None)
+        .unwrap()
+        .create_missing(ATTR, &deny)
+        .unwrap_err();
+    assert_eq!(
+        policy,
+        TerminalSlotError::Rejected(VfsError::OperationNotSupported)
+    );
+    assert!(matches!(
+        root.lookup_no_follow("denied"),
+        Err(VfsError::NotFound)
+    ));
+    assert_eq!(capability, TerminalSlotError::Unsupported);
+
     assert_eq!(
         root.rename("bad-entry", &root, "cleaned"),
         Err(VfsError::ResourceBusy),
@@ -393,7 +417,7 @@ fn terminal_admission_does_not_certify_an_anonymous_ancestor_after_pivot() {
             .unwrap()
             .create_missing(ATTR, &AllowAllPolicy)
             .unwrap_err(),
-        TerminalSlotError::Rejected(VfsError::OperationNotSupported),
+        TerminalSlotError::Unsupported,
     );
     assert!(matches!(
         child.lookup_no_follow("not-created"),
@@ -414,8 +438,19 @@ fn terminal_admission_does_not_certify_an_anonymous_ancestor_after_pivot() {
             .unwrap()
             .create_missing(ATTR, &AllowAllPolicy)
             .unwrap_err(),
-        TerminalSlotError::Rejected(VfsError::OperationNotSupported),
+        TerminalSlotError::Unsupported,
     );
+    let before_cover = ns
+        .terminal_observation(&still_owned, "not-created", None)
+        .unwrap();
+    let cover = still_owned.mount(&tmpfs()).unwrap().root_location();
+    assert_eq!(
+        before_cover
+            .create_missing(ATTR, &AllowAllPolicy)
+            .unwrap_err(),
+        TerminalSlotError::Reobserve,
+    );
+    cover.detach_mount().unwrap();
     still_owned.detach_mount().unwrap();
     attached.attach(&attach_at).unwrap();
     let attached_root = new_root.lookup_no_follow("attached").unwrap();
