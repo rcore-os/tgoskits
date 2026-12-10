@@ -28,6 +28,20 @@ pub trait GraphicsOwner: DriverGeneric {
         None
     }
 
+    /// Create a display view of a resource owned by this same registration.
+    fn render_image_view(
+        &mut self,
+        _buffer: virtio_gpu::render::BufferHandle,
+        _layout: &transaction::ImageLayout,
+    ) -> Result<transaction::DisplayImageId, transaction::DisplayError> {
+        Err(transaction::DisplayError::Unsupported)
+    }
+
+    /// Whether display service needs a timer even in the absence of an IRQ.
+    fn native_display_work_pending(&self) -> bool {
+        false
+    }
+
     /// Allocate storage in this owner's display DMA scope.
     fn allocate_display_mapping(
         &self,

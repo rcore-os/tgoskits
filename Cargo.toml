@@ -109,7 +109,6 @@ members = [
     "os/StarryOS/vm",
     "os/arceos/api/*",
     "os/arceos/modules/axdisplay",
-    "os/arceos/modules/axgpu",
     "os/arceos/modules/axgraphics",
     "os/arceos/modules/axhal",
     "os/arceos/modules/axinput",
@@ -170,7 +169,6 @@ ax-cgroup = { version = "0.3", path = "components/ax-cgroup" }
 ax-ctor-bare = { version = "0.4", path = "components/ctor_bare/ctor_bare" }
 ax-ctor-bare-macros = { version = "0.4", path = "components/ctor_bare/ctor_bare_macros" }
 ax-display = { version = "0.7", path = "os/arceos/modules/axdisplay" }
-ax-gpu = { version = "0.1", path = "os/arceos/modules/axgpu" }
 ax-graphics = { version = "0.1", path = "os/arceos/modules/axgraphics" }
 kdrm-core = { version = "0.1", path = "components/kdrm-core" }
 linux-drm-uapi = { version = "0.1", path = "components/linux-drm-uapi" }

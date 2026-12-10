@@ -4,8 +4,21 @@ version = "0.1.0"
 repository.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "ArceOS runtime foundations for registered graphics devices"
+description = "ArceOS graphics device and resource runtime"
+
+[features]
+host-test = ["ax-hal/host-test", "ax-task/host-test"]
 
 [dependencies]
+ax-driver = { workspace = true, features = ["display"] }
+ax-hal.workspace = true
+ax-lazyinit.workspace = true
+ax-memory-addr.workspace = true
 ax-task.workspace = true
+dma-api.workspace = true
+irq-framework.workspace = true
+log.workspace = true
+rdif-display.workspace = true
+rdif-image.workspace = true
+virtio-gpu = { workspace = true, features = ["render"] }
 thiserror.workspace = true

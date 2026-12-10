@@ -11,8 +11,8 @@ static GPU_IRQ_WORK: FixedIrqWorkerSignal = FixedIrqWorkerSignal::new();
 static GPU_IRQ_HANDLES: OnceLock<Vec<ax_hal::irq::IrqHandle>> = OnceLock::new();
 
 pub(crate) fn start() {
-    let sources = ax_gpu::irq_sources();
-    if !ax_gpu::has_gpu() {
+    let sources = ax_graphics::irq_sources();
+    if !ax_graphics::has_gpu() {
         return;
     }
     if let Err(error) = crate::thread::builder(String::from("gpu-irq-work")).spawn(|| {
@@ -20,8 +20,8 @@ pub(crate) fn start() {
         loop {
             // Reset readback need not generate an interrupt. Wait on a timer
             // only while a backing is retained and never under a device lock.
-            boot_stop_pending = boot_stop_pending && ax_gpu::retry_boot_scanout_stop();
-            let native_pending = ax_gpu::service_native_boot_display();
+            boot_stop_pending = boot_stop_pending && ax_graphics::retry_boot_scanout_stop();
+            let native_pending = ax_graphics::service_native_display();
             let wait = if boot_stop_pending || native_pending {
                 GPU_IRQ_WORK
                     .wait_timeout(Duration::from_millis(if native_pending { 1 } else { 10 }))
@@ -31,7 +31,7 @@ pub(crate) fn start() {
             };
             wait.unwrap_or_else(|error| panic!("GPU IRQ worker could not wait: {error}"));
             for attempt in 0..3 {
-                match ax_gpu::service_irq_work() {
+                match ax_graphics::service_irq_work() {
                     Ok(()) => break,
                     Err(_) if attempt < 2 => {
                         crate::task::thread::current::sleep(Duration::from_millis(1));
@@ -47,7 +47,7 @@ pub(crate) fn start() {
         warn!("failed to start GPU IRQ worker: {error:?}");
         return;
     }
-    ax_gpu::set_irq_work_notifier(notify);
+    ax_graphics::set_irq_work_notifier(notify);
     let mut handles = Vec::with_capacity(sources.len());
     for (irq, owner) in sources {
         let endpoint = owner.clone();

@@ -6,17 +6,17 @@ extern crate alloc;
 
 use alloc::sync::Arc;
 
-pub use ax_gpu::{DisplayInfo, legacy_display::DisplayError, render::PixelFormat};
-use ax_gpu::{
+pub use ax_graphics::{DisplayInfo, legacy_display::DisplayError, render::PixelFormat};
+use ax_graphics::{
     legacy_display::{DisplayState, Framebuffer, ScanoutBuffer},
     render::Backing,
 };
 
 pub type DisplayResult<T = ()> = Result<T, DisplayError>;
 
-fn default_framebuffer() -> DisplayResult<(DisplayState, Framebuffer, Arc<ax_gpu::MappableBacking>)>
-{
-    let (state, mapping) = ax_gpu::default_framebuffer_mapping()?;
+fn default_framebuffer()
+-> DisplayResult<(DisplayState, Framebuffer, Arc<ax_graphics::MappableBacking>)> {
+    let (state, mapping) = ax_graphics::default_framebuffer_mapping()?;
     let framebuffer = state
         .framebuffer
         .clone()
@@ -31,7 +31,7 @@ pub fn has_display() -> bool {
 
 /// Returns the boot framebuffer geometry and size.
 pub fn framebuffer_info() -> DisplayResult<DisplayInfo> {
-    ax_gpu::boot_framebuffer_info()
+    ax_graphics::boot_framebuffer_info()
 }
 
 /// Accesses framebuffer bytes while holding the GPU control lock.
@@ -44,7 +44,7 @@ pub fn framebuffer_info() -> DisplayResult<DisplayInfo> {
 pub unsafe fn with_framebuffer(access: &mut dyn FnMut(&mut [u8], DisplayInfo)) -> DisplayResult {
     // SAFETY: the caller follows the runtime's aliasing and DMA completion
     // prerequisites, and the callback is passed through unchanged.
-    unsafe { ax_gpu::with_boot_framebuffer(access) }
+    unsafe { ax_graphics::with_boot_framebuffer(access) }
 }
 
 /// Retains boot framebuffer memory for mappings and long-lived framebuffer
@@ -54,8 +54,8 @@ pub fn framebuffer_backing() -> DisplayResult<Arc<dyn Backing>> {
 }
 
 /// Retains the boot framebuffer together with its CPU physical mapping.
-pub fn framebuffer_mapping() -> DisplayResult<Arc<ax_gpu::MappableBacking>> {
-    ax_gpu::boot_framebuffer_mapping()
+pub fn framebuffer_mapping() -> DisplayResult<Arc<ax_graphics::MappableBacking>> {
+    ax_graphics::boot_framebuffer_mapping()
 }
 
 fn same_scanout(active: &ScanoutBuffer, default: &ScanoutBuffer) -> bool {
@@ -70,11 +70,11 @@ fn same_scanout(active: &ScanoutBuffer, default: &ScanoutBuffer) -> bool {
 
 /// Submits full-frame damage for the current output.
 pub fn framebuffer_flush() -> DisplayResult {
-    if let Some(result) = ax_gpu::refresh_native_boot_scanout() {
+    if let Some(result) = ax_graphics::refresh_native_boot_scanout() {
         return result;
     }
     let (mut state, framebuffer, _) = default_framebuffer()?;
-    ax_gpu::with_display(|device| {
+    ax_graphics::with_display(|device| {
         let Some(active) = device.current_state(state.output)? else {
             return Ok(());
         };
@@ -86,7 +86,7 @@ pub fn framebuffer_flush() -> DisplayResult {
         if !still_active {
             return Ok(());
         }
-        state.damage = alloc::vec![ax_gpu::legacy_display::Rect {
+        state.damage = alloc::vec![ax_graphics::legacy_display::Rect {
             x: 0,
             y: 0,
             width: framebuffer.width,
@@ -103,7 +103,7 @@ pub fn framebuffer_flush() -> DisplayResult {
 
 /// Restores the boot framebuffer after a separate modeset.
 pub fn framebuffer_restore_scanout() -> DisplayResult {
-    ax_gpu::restore_default_scanout()
+    ax_graphics::restore_default_scanout()
 }
 
 #[cfg(all(test, feature = "host-test"))]
@@ -111,7 +111,7 @@ mod tests {
     use alloc::sync::Arc;
     use core::ops::Range;
 
-    use ax_gpu::render::{Backing, DmaDomainId, DmaSegment, GpuError};
+    use ax_graphics::render::{Backing, DmaDomainId, DmaSegment, GpuError};
 
     use super::{ScanoutBuffer, same_scanout};
 

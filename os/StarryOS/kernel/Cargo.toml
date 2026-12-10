@@ -65,7 +65,7 @@ ax-block = { workspace = true, features = ["cache"] }
 axtest = { workspace = true, optional = true }
 ax-alloc = { workspace = true }
 ax-display.workspace = true
-ax-gpu.workspace = true
+ax-graphics.workspace = true
 kdrm-core.workspace = true
 drm-kapi.workspace = true
 linux-drm-uapi.workspace = true
@@ -199,7 +199,7 @@ ax-std = { path = "../../arceos/ulib/axstd", default-features = false, features 
 somehal.workspace = true
 
 [target.'cfg(not(target_os = "none"))'.dev-dependencies]
-ax-gpu = { workspace = true, features = ["host-test"] }
+ax-graphics = { workspace = true, features = ["host-test"] }
 loom.workspace = true
 ax-runtime = { workspace = true, features = ["host-test", "smp"] }
 

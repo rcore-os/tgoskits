@@ -10,7 +10,7 @@ use core::{
     sync::atomic::AtomicBool,
 };
 
-use ax_gpu::rdif_display::OutputId;
+use ax_graphics::rdif_display::OutputId;
 use ax_lazyinit::LazyInit;
 use drm_kapi::dma::{DMA_BIDIRECTIONAL, DMA_FROM_DEVICE, DMA_TO_DEVICE, DmaOps, install_dma_ops};
 use kdrm_core::{
@@ -74,9 +74,9 @@ fn dma_device_token() -> *mut c_void {
 fn direct_device_registered(dev: *mut c_void) -> bool {
     !dev.is_null()
         && dev == dma_device_token()
-        && ax_gpu::identity().is_some_and(|identity| identity.driver_name == "virtio_gpu")
-        && ax_gpu::capabilities()
-            .is_some_and(|caps| caps.dma_domain == ax_gpu::render::DmaDomainId::Direct)
+        && ax_graphics::identity().is_some_and(|identity| identity.driver_name == "virtio_gpu")
+        && ax_graphics::capabilities()
+            .is_some_and(|caps| caps.dma_domain == ax_graphics::render::DmaDomainId::Direct)
 }
 
 fn map_direct_dma(
@@ -145,9 +145,9 @@ fn unmap_direct_dma(
 fn direct_dma_iommu_mapped(dev: *mut c_void) -> bool {
     !dev.is_null()
         && dev == dma_device_token()
-        && ax_gpu::identity().is_some_and(|identity| identity.driver_name == "virtio_gpu")
-        && ax_gpu::capabilities()
-            .is_some_and(|caps| caps.dma_domain != ax_gpu::render::DmaDomainId::Direct)
+        && ax_graphics::identity().is_some_and(|identity| identity.driver_name == "virtio_gpu")
+        && ax_graphics::capabilities()
+            .is_some_and(|caps| caps.dma_domain != ax_graphics::render::DmaDomainId::Direct)
 }
 
 /// The DRM-side KMS objects are initialized before registration and remain at
@@ -293,7 +293,7 @@ pub struct DeviceOwner {
 
 // SAFETY: The core device is internally synchronized by kdrm-core; the private
 // state follows the KMS serialization documented above. The GPU transport is
-// not stored here and remains owned by ax-gpu.
+// not stored here and remains owned by ax-graphics.
 unsafe impl Send for DeviceOwner {}
 // SAFETY: Shared access only returns the stable core pointer or immutable
 // metadata; mutation is performed through kdrm-core callbacks.
@@ -356,10 +356,10 @@ pub fn device() -> Option<Arc<DeviceOwner>> {
 
 /// Initialize and register the common DRM device around the existing RDIF GPU.
 pub(crate) fn init() -> Result<(), i32> {
-    if DEVICE.is_inited() || !ax_gpu::has_gpu() || !ax_gpu::has_display_controller() {
+    if DEVICE.is_inited() || !ax_graphics::has_gpu() || !ax_graphics::has_display_controller() {
         return Ok(());
     }
-    let identity = ax_gpu::identity().ok_or(-drm_kapi::config::ENODEV)?;
+    let identity = ax_graphics::identity().ok_or(-drm_kapi::config::ENODEV)?;
     if identity.driver_name != "virtio_gpu" {
         return Ok(());
     }
@@ -408,7 +408,7 @@ pub(crate) fn init() -> Result<(), i32> {
     // interrupt, a registered node without the pump parks fence waiters
     // forever, so a spawn failure must fail this probe and roll the device
     // back instead of publishing the node. The notifier is strictly
-    // wake/enqueue only; the work item inspects RDIF tokens after ax-gpu
+    // wake/enqueue only; the work item inspects RDIF tokens after ax-graphics
     // releases its lock, and no userspace can arm fences before
     // registration.
     if let Err(error) = fence::init() {
@@ -416,7 +416,7 @@ pub(crate) fn init() -> Result<(), i32> {
         unsafe { drm_dev_put(drm) };
         return Err(error);
     }
-    ax_gpu::set_completion_notifier(fence::on_gpu_completion);
+    ax_graphics::set_completion_notifier(fence::on_gpu_completion);
 
     // SAFETY: `drm` is fully initialized and ready to be registered with the system.
     let register_result = unsafe { drm_dev_register(drm, 0) };
@@ -459,7 +459,7 @@ unsafe fn probe_initial_modes(drm: *mut DrmDevice, connector: *mut DrmConnector)
 }
 
 fn first_connected_output() -> Option<OutputId> {
-    ax_gpu::with_display(|display| {
+    ax_graphics::with_display(|display| {
         (0..display.output_count())
             .map(OutputId::new)
             .find(|id| display.output(*id).is_ok_and(|output| output.connected))

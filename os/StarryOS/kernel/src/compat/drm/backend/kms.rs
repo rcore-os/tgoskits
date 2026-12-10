@@ -5,7 +5,7 @@
 use alloc::{vec, vec::Vec};
 use core::ptr;
 
-use ax_gpu::{
+use ax_graphics::{
     self,
     legacy_display::{DisplayError, DisplayState, Framebuffer, Mode, Rect, ScanoutBuffer},
     rdif_display::OutputId,
@@ -136,7 +136,7 @@ const DRM_PIXEL_FORMATS: [(u32, PixelFormat); 6] = [
 
 /// Advertise only formats understood by both the output and this DRM adapter.
 pub(crate) fn scanout_formats(output: OutputId) -> Result<Vec<u32>, i32> {
-    let output = ax_gpu::with_display(|display| display.output(output))
+    let output = ax_graphics::with_display(|display| display.output(output))
         .and_then(core::convert::identity)
         .map_err(display_error_to_errno)?;
     let formats: Vec<_> = output
@@ -408,7 +408,7 @@ pub(crate) unsafe extern "C" fn atomic_check(
         Ok(state) => state,
         Err(error) => return error,
     };
-    match ax_gpu::with_display(|display| display.check(&display_state)) {
+    match ax_graphics::with_display(|display| display.check(&display_state)) {
         Ok(Ok(())) => 0,
         Ok(Err(error)) | Err(error) => display_error_to_errno(error),
     }
@@ -525,7 +525,7 @@ unsafe fn stage_display_commit(atomic: *mut DrmAtomicCommit) -> Result<(), i32> 
         });
     }
 
-    let committed = ax_gpu::with_display(|display| {
+    let committed = ax_graphics::with_display(|display| {
         display.check(&display_state)?;
         display.commit(&display_state)
     });
@@ -897,8 +897,8 @@ unsafe fn framebuffer_resource(fb: &DrmFramebuffer) -> Result<(PixelFormat, Scan
     Ok((format, buffer))
 }
 
-fn output_info(output: OutputId) -> Option<ax_gpu::legacy_display::OutputInfo> {
-    ax_gpu::with_display(|display| display.output(output))
+fn output_info(output: OutputId) -> Option<ax_graphics::legacy_display::OutputInfo> {
+    ax_graphics::with_display(|display| display.output(output))
         .ok()
         .and_then(Result::ok)
 }
@@ -951,22 +951,22 @@ fn mode_refresh_millihz(mode: &DrmDisplayMode) -> u32 {
 
 fn display_error_to_errno(error: DisplayError) -> i32 {
     match error {
-        DisplayError::Unsupported | DisplayError::Gpu(ax_gpu::render::GpuError::Unsupported) => {
+        DisplayError::Unsupported | DisplayError::Gpu(ax_graphics::render::GpuError::Unsupported) => {
             NEG_EOPNOTSUPP
         }
         DisplayError::NotAvailable
         | DisplayError::DeviceLost
         | DisplayError::Gpu(
-            ax_gpu::render::GpuError::NotAvailable | ax_gpu::render::GpuError::DeviceLost,
+            ax_graphics::render::GpuError::NotAvailable | ax_graphics::render::GpuError::DeviceLost,
         ) => NEG_ENODEV,
         DisplayError::InvalidOutput
         | DisplayError::InvalidState
         | DisplayError::Gpu(
-            ax_gpu::render::GpuError::InvalidArgument | ax_gpu::render::GpuError::InvalidHandle,
+            ax_graphics::render::GpuError::InvalidArgument | ax_graphics::render::GpuError::InvalidHandle,
         ) => NEG_EINVAL,
         DisplayError::Busy
         | DisplayError::NotReady
-        | DisplayError::Gpu(ax_gpu::render::GpuError::Busy | ax_gpu::render::GpuError::NotReady) => {
+        | DisplayError::Gpu(ax_graphics::render::GpuError::Busy | ax_graphics::render::GpuError::NotReady) => {
             -drm_kapi::config::EBUSY
         }
         _ => NEG_EIO,

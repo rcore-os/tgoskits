@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use core::ops::RangeInclusive;
 
 pub use rdif_base::operation::{Completion, OperationId, Submission, SubmitError};
-pub use rdif_image::{Damage, ImageFormat, ImageMapping, Point, Rect, Size};
+pub use rdif_image::{Damage, ImageFormat, ImageLayout, ImageMapping, Point, Rect, Size};
 
 use crate::OutputId;
 

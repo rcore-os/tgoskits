@@ -3,7 +3,7 @@
 
 use alloc::collections::BTreeMap;
 
-use ax_gpu::render::{BufferHandle, GpuError, HostMemoryRegion};
+use ax_graphics::render::{BufferHandle, GpuError, HostMemoryRegion};
 use ax_memory_addr::{PhysAddr, PhysAddrRange};
 use ax_task::sync::Mutex;
 use drm_kapi::config::{EINVAL, ENOSPC, EOPNOTSUPP, PAGE_SIZE};
@@ -153,7 +153,7 @@ pub(super) struct HostMapping {
 /// is queued or RDIF confirms that device loss has stopped all device access.
 pub(super) fn unmap_before_release(resource: BufferHandle) {
     loop {
-        let result = ax_gpu::with_gpu_for_cleanup(|gpu| {
+        let result = ax_graphics::with_gpu_for_cleanup(|gpu| {
             let virgl = gpu.render().ok_or(GpuError::Unsupported)?;
             let result = virgl.unmap_blob(resource);
             virgl.ctrl_notify();

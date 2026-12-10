@@ -11,7 +11,7 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use ax_gpu::render::{
+use ax_graphics::render::{
     BlobDescriptor, BufferHandle, Completion, ContextHandle, GpuCapabilities, GpuError, Resource3d,
     Transfer3d, TransferBox, VirtGpuRender,
 };
@@ -339,7 +339,7 @@ pub(crate) unsafe extern "C" fn gem_close(obj: *mut DrmGemObject, file: *mut Drm
     let retired = {
         // Use the same device lock as attach_resource. Never take a sleeping
         // GPU lock while holding the short file-state spinlock.
-        ax_gpu::with_gpu_for_cleanup(|gpu| {
+        ax_graphics::with_gpu_for_cleanup(|gpu| {
             let (node, resource, context) = {
                 let state = private.state.lock();
                 // SAFETY: The file state protects all node fields.
@@ -422,7 +422,7 @@ unsafe fn file_private<'a>(file: *const DrmFile) -> Result<&'a FilePrivate, i32>
 pub(super) fn with_virgl<T>(
     operation: impl FnOnce(&mut dyn VirtGpuRender) -> Result<T, GpuError>,
 ) -> Result<T, i32> {
-    ax_gpu::with_gpu(|device| {
+    ax_graphics::with_gpu(|device| {
         device
             .render()
             .ok_or(GpuError::Unsupported)
@@ -433,11 +433,11 @@ pub(super) fn with_virgl<T>(
 }
 
 fn capabilities() -> Result<GpuCapabilities, i32> {
-    let identity = ax_gpu::identity().ok_or(NEG_ENODEV)?;
+    let identity = ax_graphics::identity().ok_or(NEG_ENODEV)?;
     if identity.driver_name != "virtio_gpu" {
         return Err(NEG_EOPNOTSUPP);
     }
-    ax_gpu::capabilities().ok_or(NEG_ENODEV)
+    ax_graphics::capabilities().ok_or(NEG_ENODEV)
 }
 
 fn context(file: *mut DrmFile) -> Result<Option<ContextHandle>, i32> {
@@ -591,7 +591,7 @@ fn attach_resource(
 fn destroy_context_before_drop(context: ContextHandle) {
     let mut logged = None;
     loop {
-        let result = ax_gpu::with_gpu_for_cleanup(|device| {
+        let result = ax_graphics::with_gpu_for_cleanup(|device| {
             let virgl = device.render().ok_or(GpuError::Unsupported)?;
             let result = virgl.destroy_context(context);
             virgl.ctrl_notify();
@@ -671,7 +671,7 @@ fn copy_from_user_array<T: Copy + Default>(
     Ok(values)
 }
 
-fn supported_capset(id: u32, version: u32) -> Result<ax_gpu::render::CapsetInfo, i32> {
+fn supported_capset(id: u32, version: u32) -> Result<ax_graphics::render::CapsetInfo, i32> {
     if !capabilities()?.supports_3d {
         return Err(NEG_EOPNOTSUPP);
     }
@@ -878,7 +878,7 @@ unsafe extern "C" fn ioctl_resource_create(
     let Some(nonzero) = NonZeroUsize::new(size) else {
         return NEG_EINVAL;
     };
-    let mapping = match ax_gpu::allocate_mappable_backing(nonzero) {
+    let mapping = match ax_graphics::allocate_mappable_backing(nonzero) {
         Ok(mapping) => mapping,
         Err(error) => return gem::gpu_error_to_errno(error),
     };
@@ -1165,13 +1165,13 @@ unsafe extern "C" fn ioctl_wait(
     let completion = gem::last_completion(obj);
     let result = if let Some(completion) = completion {
         if request.flags & VIRTGPU_WAIT_NOWAIT != 0 {
-            match ax_gpu::with_gpu(|device| device.completion_status(completion)) {
-                Ok(Ok(ax_gpu::render::CompletionStatus::Complete)) => 0,
-                Ok(Ok(ax_gpu::render::CompletionStatus::Pending)) => NEG_EBUSY,
+            match ax_graphics::with_gpu(|device| device.completion_status(completion)) {
+                Ok(Ok(ax_graphics::render::CompletionStatus::Complete)) => 0,
+                Ok(Ok(ax_graphics::render::CompletionStatus::Pending)) => NEG_EBUSY,
                 Ok(Err(error)) | Err(error) => gem::gpu_error_to_errno(error),
             }
         } else {
-            match ax_gpu::wait_completion(completion, ax_gpu::GPU_WAIT_TIMEOUT) {
+            match ax_graphics::wait_completion(completion, ax_graphics::GPU_WAIT_TIMEOUT) {
                 Ok(()) => 0,
                 Err(GpuError::TimedOut) => NEG_ETIME,
                 Err(error) => gem::gpu_error_to_errno(error),
@@ -1269,7 +1269,7 @@ unsafe extern "C" fn ioctl_blob_create(
         let Some(nonzero) = NonZeroUsize::new(size) else {
             return NEG_EINVAL;
         };
-        match ax_gpu::allocate_mappable_backing(nonzero) {
+        match ax_graphics::allocate_mappable_backing(nonzero) {
             Ok(mapping) => {
                 let backing = mapping.backing();
                 (Some(mapping), Some(backing))

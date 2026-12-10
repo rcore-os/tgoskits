@@ -4,7 +4,6 @@ use alloc::vec;
 use core::{num::NonZeroUsize, time::Duration};
 
 use ax_driver::display::GraphicsOwner;
-use ax_graphics::{Fence, FenceFailure, FenceSignal, FenceWaitError};
 use dma_api::DmaMapping;
 use rdif_display::{
     OutputId,
@@ -18,6 +17,7 @@ use rdif_display::{
 use rdif_image::{FourCc, ImageFormat, ImageLayout, ImageMapping, PlaneLayout, Point, Rect, Size};
 
 use super::{DisplayError, DisplayInfo, GPU_WAIT_TIMEOUT, GpuError, PixelFormat};
+use crate::{Fence, FenceFailure, FenceSignal, FenceWaitError};
 
 struct Route {
     output: OutputId,
@@ -28,6 +28,7 @@ struct Route {
 
 pub(super) enum BootPath {
     Compatibility,
+    Session(super::session::SessionEvents),
     NoOutput,
     Active(NativeBoot),
     Stopping,

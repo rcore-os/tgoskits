@@ -3,7 +3,7 @@
 ## 1. 分层与唯一所有者
 
 `rdif-gpu` 描述资源、上下文、命令与完成能力，`rdif-display` 描述显示输出；
-同一块 VirtIO GPU 只注册一次设备。`ax-gpu` 独占设备和传输，ArceOS 启动 framebuffer
+同一块 VirtIO GPU 只注册一次设备。`ax-graphics` 独占设备和传输，ArceOS 启动 framebuffer
 通过原生显示事务导入并刷新，不依赖 DRM。Starry 的 `compat/drm` 将设备接入
 `kdrm-core`；`card0` 绑定 Linux 文件操作、用户内存、poll 与 VMA，不维护另一套
 GEM、syncobj、master 或 atomic 状态。旧共享 DRM 组织的背景见
@@ -72,7 +72,7 @@ capset 使用版本 0 查询，`HOST_VISIBLE` 还要求实际 hostmem BAR，不�
 | 命令 | 成功标记 |
 | --- | --- |
 | `cargo fmt`；`git diff --check` | 退出码 0，无格式或空白错误 |
-| `cargo xtask clippy --package rdif-gpu`、`rdif-display`、`virtio-gpu`、`ax-driver`、`ax-gpu`、`ax-display`、`ax-api`、`ax-runtime`、`starry-kernel` | 各软件包均有 `all clippy checks passed` |
+| `cargo xtask clippy --package rdif-gpu`、`rdif-display`、`virtio-gpu`、`ax-driver`、`ax-graphics`、`ax-display`、`ax-api`、`ax-runtime`、`starry-kernel` | 各软件包均有 `all clippy checks passed` |
 | `cargo xtask test` | `all std tests passed`，67/67 个软件包 |
 | `cargo xtask test --since 9a7b868bab8dcceb42acab516dcc88d5cc69985a` | `all std tests passed`，14/14 个受影响软件包 |
 | `cargo test -p virtio-gpu --features rdif --lib` | 2/2 passed；模拟 VirtQueue 覆盖检查无副作用、失败回滚、解绑失败后复位与 backing 释放，以及正常析构在解除队列前读回复位完成。任务工具的 std 清单未覆盖该驱动的 `rdif` 功能组合，因此使用此定向宿主测试。 |
@@ -140,7 +140,7 @@ Starry 在停用时查询驱动的 `current_state`，向仍持有 framebuffer �
 
 `cargo test -p virtio-gpu --features rdif --lib` 的新增关闭路径测试在旧实现上失败，修复后 7/7 通过；同一测试中的未设置 fence 断言也先在旧请求实现上失败。模拟主机故意省略 `CTX_DESTROY` 的 fence 回显时，驱动返回 `DeviceLost`，测试确认复位已读回并且 backing 随后才释放。独立复核发现普通显示访问容忍输出查询失败会使用过期模式，已恢复错误传播；进一步按任意 GPU 驱动的契约把普通 GPU 访问也恢复为错误传播，仅明确的清理与回收路径使用容错入口。
 
-`cargo fmt`、`git diff --check`、`cargo xtask clippy --package virtio-gpu`（2/2）、`rdif-gpu`（1/1）和 `ax-gpu`（2/2）通过。`cargo xtask clippy --package starry-kernel` 在首批 10 个组合通过后按本地范围限制中断，不能作为最终差异的完整证据；任务入口无单组合选项，随后按其展开参数定向运行最终差异的 Starry AArch64 基础组合并通过。本地未运行全量 Clippy 或 QEMU；真实主机的 fence 行为仍以本次提交的 CI 和后续图形运行证据为准。
+`cargo fmt`、`git diff --check`、`cargo xtask clippy --package virtio-gpu`（2/2）、`rdif-gpu`（1/1）和 `ax-graphics`（2/2）通过。`cargo xtask clippy --package starry-kernel` 在首批 10 个组合通过后按本地范围限制中断，不能作为最终差异的完整证据；任务入口无单组合选项，随后按其展开参数定向运行最终差异的 Starry AArch64 基础组合并通过。本地未运行全量 Clippy 或 QEMU；真实主机的 fence 行为仍以本次提交的 CI 和后续图形运行证据为准。
 
 ### 4.7 2026-09-28 未确认的显示提交
 

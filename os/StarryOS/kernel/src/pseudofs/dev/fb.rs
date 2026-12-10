@@ -2,7 +2,7 @@ use alloc::sync::Arc;
 use core::any::Any;
 
 use ax_display::PixelFormat;
-use ax_gpu::MappableBacking;
+use ax_graphics::MappableBacking;
 use axfs_ng_vfs::{NodeFlags, VfsError, VfsResult};
 
 use crate::{
@@ -115,7 +115,7 @@ impl DeviceDriver for FrameBuffer {
         self.mapping
             .write_at(buf, off)
             .map_err(|error| match error {
-                ax_gpu::render::GpuError::InvalidArgument => VfsError::StorageFull,
+                ax_graphics::render::GpuError::InvalidArgument => VfsError::StorageFull,
                 _ => VfsError::Io,
             })
     }
@@ -183,7 +183,7 @@ impl DeviceDriver for FrameBuffer {
             0x4602 => {
                 let info = ax_display::framebuffer_info().map_err(|_| VfsError::Io)?;
                 let mut id = [0u8; 16];
-                if let Some(identity) = ax_gpu::identity() {
+                if let Some(identity) = ax_graphics::identity() {
                     let name = identity.device_name.as_bytes();
                     let len = name.len().min(id.len() - 1);
                     id[..len].copy_from_slice(&name[..len]);

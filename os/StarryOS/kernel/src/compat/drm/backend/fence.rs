@@ -12,7 +12,7 @@ use core::{
     time::Duration,
 };
 
-use ax_gpu::render::{Completion, CompletionStatus, GpuError};
+use ax_graphics::render::{Completion, CompletionStatus, GpuError};
 use ax_lazyinit::LazyInit;
 use drm_kapi::{
     config::GFP_KERNEL,
@@ -118,7 +118,7 @@ static COMPLETIONS: LazyInit<CompletionQueue> = LazyInit::new();
 /// Wake channel for the background completion pump thread, built from the
 /// shared Linux-style wait primitives so this driver reaches the scheduler
 /// exclusively through drm-kapi. Producers run in task context only (submits,
-/// fence-signaling arming, and the ax-gpu completion notifier), so the queue
+/// fence-signaling arming, and the ax-graphics completion notifier), so the queue
 /// never sees hard-IRQ callers. The generation counter preserves the
 /// not-lost-wakeup property across pump passes: every notify bumps it, so a
 /// notify that lands between two passes makes the next park return at once
@@ -262,7 +262,7 @@ fn init_with(
     Ok(())
 }
 
-/// This is installed as ax-gpu's sole notifier. It runs while the GPU owner
+/// This is installed as ax-graphics's sole notifier. It runs while the GPU owner
 /// may hold its device lock, so it only publishes/enqueues work; no RDIF call,
 /// fence callback, or user-facing completion signaling occurs here.
 pub(crate) fn on_gpu_completion() {
@@ -512,7 +512,7 @@ fn poll_pending_completions() -> usize {
     let mut pending = PendingList::default();
     pending.head = queue.pending.lock().take() as usize;
     let confirmed = poll_completions(&mut pending, |completion| {
-        ax_gpu::with_gpu_for_cleanup(|gpu| gpu.completion_status(completion))
+        ax_graphics::with_gpu_for_cleanup(|gpu| gpu.completion_status(completion))
             .and_then(core::convert::identity)
     });
     // Keep every unconfirmed owner pinned, without blocking unrelated
@@ -625,7 +625,7 @@ fn wait_for_completion(completion: Completion) -> Result<(), GpuError> {
     };
     let mut last_retry_error = None;
     loop {
-        match ax_gpu::wait_completion(completion, ax_gpu::GPU_WAIT_TIMEOUT) {
+        match ax_graphics::wait_completion(completion, ax_graphics::GPU_WAIT_TIMEOUT) {
             Ok(()) => return Ok(()),
             Err(GpuError::TimedOut) => continue,
             // RDIF explicitly guarantees that DeviceLost stops all device

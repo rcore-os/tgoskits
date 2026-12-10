@@ -33,7 +33,7 @@ use alloc::{
     vec::Vec,
 };
 
-use ax_gpu::render::{BusIdentity, GpuIdentity};
+use ax_graphics::render::{BusIdentity, GpuIdentity};
 use axfs_ng_vfs::{Filesystem, VfsError, VfsResult};
 
 use crate::pseudofs::{
@@ -58,11 +58,11 @@ const EVDEV_MINOR_BASE: u32 = 64;
 const EVDEV_TAGS: &[&str] = &["ID_INPUT", "ID_INPUT_KEYBOARD", "ID_INPUT_MOUSE"];
 
 fn gpu_identity() -> Option<GpuIdentity> {
-    ax_gpu::identity()
+    ax_graphics::identity()
 }
 
 fn gpu_present() -> bool {
-    ax_gpu::has_gpu()
+    ax_graphics::has_gpu()
 }
 
 fn framebuffer_present() -> bool {

@@ -18,7 +18,7 @@ pub(super) unsafe fn send_event(crtc: *mut DrmCrtc, event: *mut DrmPendingVblank
     }
     // Transfer the event to the vblank owner only after RDIF command completion,
     // as in Linux virtgpu's atomic_flush. This runs after wait_completion has left
-    // the GPU lock, so event/fence callbacks cannot re-enter ax-gpu under it.
+    // the GPU lock, so event/fence callbacks cannot re-enter ax-graphics under it.
     // SAFETY: 'crtc' and 'event' are non-null and valid. (*crtc).dev is checked against null before accessing event_lock.
     unsafe {
         let dev = (*crtc).dev;

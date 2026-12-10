@@ -79,6 +79,18 @@ impl<H: virtio_drivers::Hal + 'static, T: Transport + Send + 'static> GraphicsOw
         }
     }
 
+    fn render_image_view(
+        &mut self,
+        buffer: virtio_gpu::render::BufferHandle,
+        layout: &transaction::ImageLayout,
+    ) -> Result<transaction::DisplayImageId, transaction::DisplayError> {
+        self.device.display_image_from_resource(buffer, layout)
+    }
+
+    fn native_display_work_pending(&self) -> bool {
+        self.device.display_work_deadline_ns().is_some()
+    }
+
     fn allocate_display_mapping(
         &self,
         len: NonZeroUsize,

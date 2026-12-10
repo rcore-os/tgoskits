@@ -11,29 +11,32 @@ pub(crate) fn probe_all_devices() {
 #[cfg(feature = "display")]
 pub(crate) fn init_gpu() {
     let boot_display = if cfg!(feature = "starry-init") {
-        ax_gpu::BootDisplay::Compatibility
+        ax_graphics::BootDisplay::Compatibility
     } else {
-        ax_gpu::BootDisplay::Native
+        ax_graphics::BootDisplay::Native
     };
     if !rdrive::is_initialized() {
-        ax_gpu::init_gpu(core::iter::empty::<ax_gpu::GpuRegistration>(), boot_display);
+        ax_graphics::init_gpu(
+            core::iter::empty::<ax_graphics::GpuRegistration>(),
+            boot_display,
+        );
         return;
     }
     let devices = ax_driver::display::take_gpu_devices()
         .unwrap_or_else(|err| panic!("failed to open GPU devices: {err:?}"))
         .into_iter()
         .map(adapt_gpu_device);
-    ax_gpu::init_gpu(devices, boot_display);
+    ax_graphics::init_gpu(devices, boot_display);
 }
 
 #[cfg(feature = "display")]
-fn adapt_gpu_device(taken: ax_driver::display::TakenGpuDevice) -> ax_gpu::GpuRegistration {
+fn adapt_gpu_device(taken: ax_driver::display::TakenGpuDevice) -> ax_graphics::GpuRegistration {
     let irq = taken
         .irq
         .map(crate::irq::resolve_binding_irq)
         .transpose()
         .unwrap_or_else(|err| panic!("failed to resolve GPU IRQ: {err:?}"));
-    ax_gpu::GpuRegistration {
+    ax_graphics::GpuRegistration {
         device: taken.device,
         dma: taken.dma,
         irq,

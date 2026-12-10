@@ -5,7 +5,7 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::{ffi::c_void, mem::size_of, num::NonZeroUsize, ptr};
 
-use ax_gpu::{
+use ax_graphics::{
     MappableBacking,
     render::{
         Backing, BufferDescriptor, BufferHandle, Completion, DmaAddr, DmaDomainId, DmaSegment,
@@ -114,7 +114,7 @@ struct ObjectState {
     backing: Option<Arc<dyn Backing>>,
     resource: Option<BufferHandle>,
     resource_3d: Option<Resource3d>,
-    context: Option<ax_gpu::render::ContextHandle>,
+    context: Option<ax_graphics::render::ContextHandle>,
     last_completion: Option<Completion>,
     resource_id: u32,
     blob_mem: u32,
@@ -329,14 +329,14 @@ pub(crate) unsafe extern "C" fn dumb_create(
     let Some(nonzero_size) = NonZeroUsize::new(size) else {
         return NEG_EINVAL;
     };
-    let mapping = match ax_gpu::allocate_mappable_backing(nonzero_size) {
+    let mapping = match ax_graphics::allocate_mappable_backing(nonzero_size) {
         Ok(mapping) => mapping,
         Err(error) => return gpu_error_to_errno(error),
     };
     let backing = mapping.backing();
-    let resource = match ax_gpu::capabilities() {
+    let resource = match ax_graphics::capabilities() {
         Some(capabilities) if capabilities.supports_image_2d => {
-            match ax_gpu::with_gpu(|device| {
+            match ax_graphics::with_gpu(|device| {
                 device.create_buffer(
                     BufferDescriptor::Image2d {
                         width: request.width,
@@ -384,7 +384,7 @@ pub(crate) unsafe extern "C" fn dumb_create(
 }
 
 /// Build the GEM shell for a RDIF-backed VirtGPU resource. Device ownership
-/// remains in ax-gpu; this object retains only its RDIF handle and backing.
+/// remains in ax-graphics; this object retains only its RDIF handle and backing.
 /// Only RDIF-owned mappable allocations have a corresponding Starry VMA.
 /// Imported DMA-BUFs and host-only blobs must not receive a synthetic dumb
 /// offset that the mmap adapter cannot back.
@@ -593,7 +593,7 @@ fn create_framebuffer_scanout_resource(
 ) -> Result<BufferHandle, i32> {
     if framebuffer.is_null()
         || !matches!(pixel_format, PixelFormat::Xrgb8888 | PixelFormat::Argb8888)
-        || !ax_gpu::capabilities().is_some_and(|caps| caps.supports_image_2d)
+        || !ax_graphics::capabilities().is_some_and(|caps| caps.supports_image_2d)
     {
         return Err(NEG_EOPNOTSUPP);
     }
@@ -619,7 +619,7 @@ fn create_framebuffer_scanout_resource(
     if required > private.state.lock().size {
         return Err(NEG_EINVAL);
     }
-    match ax_gpu::with_gpu(|gpu| gpu.create_buffer(descriptor, backing)) {
+    match ax_graphics::with_gpu(|gpu| gpu.create_buffer(descriptor, backing)) {
         Ok(Ok(resource)) => Ok(resource),
         Ok(Err(error)) | Err(error) => Err(gpu_error_to_errno(error)),
     }
@@ -684,7 +684,7 @@ pub(crate) struct VirglObjectInfo {
     pub(crate) backing: Option<Arc<dyn Backing>>,
     pub(crate) resource: BufferHandle,
     pub(crate) resource_3d: Option<Resource3d>,
-    pub(crate) context: Option<ax_gpu::render::ContextHandle>,
+    pub(crate) context: Option<ax_graphics::render::ContextHandle>,
     pub(crate) resource_id: u32,
     pub(crate) blob_mem: u32,
     pub(crate) blob_flags: u32,
@@ -719,7 +719,7 @@ pub(crate) fn virgl_resource_info(
     obj: *mut DrmGemObject,
 ) -> Option<(
     BufferHandle,
-    Option<ax_gpu::render::ContextHandle>,
+    Option<ax_graphics::render::ContextHandle>,
     u32,
     usize,
     u32,
@@ -777,7 +777,7 @@ pub(crate) unsafe extern "C" fn prime_import_sg_table(
     if dmabuf.is_null() || is_err(dmabuf) || unsafe { (*sgt).sgl.is_null() } {
         return err_ptr::<DrmGemObject>(NEG_EINVAL);
     }
-    let Some(capabilities) = ax_gpu::capabilities() else {
+    let Some(capabilities) = ax_graphics::capabilities() else {
         return err_ptr::<DrmGemObject>(NEG_ENODEV);
     };
     if capabilities.dma_domain != DmaDomainId::Direct {
@@ -942,7 +942,7 @@ unsafe extern "C" fn gem_export(obj: *mut DrmGemObject, flags: i32) -> *mut c_vo
 unsafe extern "C" fn gem_get_sg_table(obj: *mut DrmGemObject) -> *mut SgTable {
     // A Direct domain preserves the physical identity needed to build SG
     // pages. Translated-domain PRIME export requires a device-specific mapping.
-    if !ax_gpu::capabilities().is_some_and(|caps| caps.dma_domain == DmaDomainId::Direct) {
+    if !ax_graphics::capabilities().is_some_and(|caps| caps.dma_domain == DmaDomainId::Direct) {
         return err_ptr::<SgTable>(NEG_EOPNOTSUPP);
     }
     // SAFETY: DRM invokes get_sg_table with a live GEM object reference.
@@ -1234,13 +1234,13 @@ impl Drop for BoxedPrivate {
 pub(crate) fn release_resource(resource: BufferHandle) {
     let mut last_retry_error = None;
     loop {
-        let result = ax_gpu::with_gpu_for_cleanup(|gpu| gpu.release_buffer(resource));
+        let result = ax_graphics::with_gpu_for_cleanup(|gpu| gpu.release_buffer(resource));
         // Cleanup may drain completions without leaving another device IRQ.
         super::fence::on_gpu_completion();
         match result {
             Ok(Ok(Completion::Complete)) => return,
             Ok(Ok(completion @ Completion::Pending(_))) => loop {
-                let result = ax_gpu::wait_completion(completion, ax_gpu::GPU_WAIT_TIMEOUT);
+                let result = ax_graphics::wait_completion(completion, ax_graphics::GPU_WAIT_TIMEOUT);
                 super::fence::on_gpu_completion();
                 match result {
                     Ok(()) | Err(GpuError::DeviceLost) => return,
@@ -1318,17 +1318,17 @@ fn framebuffer_storage_valid_for(
 
 pub(crate) fn scanout_buffer(
     obj: *mut DrmGemObject,
-) -> Option<ax_gpu::legacy_display::ScanoutBuffer> {
+) -> Option<ax_graphics::legacy_display::ScanoutBuffer> {
     // SAFETY: Caller holds a live GEM reference through the framebuffer.
     let private = unsafe { private_from_object(obj) }?;
     let state = private.state.lock();
     if let Some(resource) = state.resource {
-        Some(ax_gpu::legacy_display::ScanoutBuffer::Gpu(resource))
+        Some(ax_graphics::legacy_display::ScanoutBuffer::Gpu(resource))
     } else {
         state
             .backing
             .as_ref()
-            .map(|backing| ax_gpu::legacy_display::ScanoutBuffer::Backing(backing.clone()))
+            .map(|backing| ax_graphics::legacy_display::ScanoutBuffer::Backing(backing.clone()))
     }
 }
 

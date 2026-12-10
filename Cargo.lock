@@ -931,7 +931,7 @@ dependencies = [
 name = "ax-display"
 version = "0.7.0"
 dependencies = [
- "ax-gpu",
+ "ax-graphics",
 ]
 
 [[package]]
@@ -1051,11 +1051,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "ax-gpu"
+name = "ax-graphics"
 version = "0.1.0"
 dependencies = [
  "ax-driver",
- "ax-graphics",
  "ax-hal",
  "ax-lazyinit",
  "ax-memory-addr",
@@ -1065,15 +1064,8 @@ dependencies = [
  "log",
  "rdif-display",
  "rdif-image",
- "virtio-gpu",
-]
-
-[[package]]
-name = "ax-graphics"
-version = "0.1.0"
-dependencies = [
- "ax-task",
  "thiserror 2.0.21",
+ "virtio-gpu",
 ]
 
 [[package]]
@@ -1321,7 +1313,7 @@ dependencies = [
  "ax-ctor-bare",
  "ax-driver",
  "ax-fs-ng",
- "ax-gpu",
+ "ax-graphics",
  "ax-hal",
  "ax-input",
  "ax-ipi",
@@ -8174,7 +8166,7 @@ dependencies = [
  "ax-display",
  "ax-driver",
  "ax-fs-ng",
- "ax-gpu",
+ "ax-graphics",
  "ax-hal",
  "ax-input",
  "ax-io",
