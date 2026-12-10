@@ -40,6 +40,7 @@ feature，等待客户机写入测试专用 `/proc/starry-test-coverage`，由�
 当前目录职责、命令、CI范围和增删改约束见[README](README.md)。实体目录按QEMU/板端和功能分类，公开测试ID保持稳定：`qemu/system`对应`qemu/standard/system`，`qemu/<subcase>`对应分类内的同名项目；原AHCI、timer、E1000选择保持。旧TTY选择进入OpenRC/TTY复合case。
 
 - QEMU先发现匹配目标的`build-<target>.toml`构建包装，再发现`qemu-<arch>.toml`运行case；`qemu/`总容器不含build。
+- `nixos/` 使用独立的测试 flake。运行 `cargo xtask starry test nixos --list` 查看用例，在 x86_64 Linux 上用 `cargo xtask starry test nixos --arch x86_64 -c boot` 手动验证启动。环境要求见 [NixOS 用例说明](nixos/README.md)。
 - 构建包装可多层嵌套，例如`qemu/standard`和`qemu/x86_64/e1000`，不能让上层build遮蔽下层独立配置。
 - 板测通过`board-<selector>.toml`发现，解析最近的build配置；selector不等于真实board_type。
 - system根CMake跨功能分类收集项目，项目ID由叶目录名确定，必须唯一；CMakeLists和src一起放，不把功能分类当成独立启动。

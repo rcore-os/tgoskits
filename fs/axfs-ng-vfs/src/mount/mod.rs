@@ -255,18 +255,24 @@ impl Drop for DetachedMount {
         let domain = self.root.domain();
         let topology = domain.topology.lock();
         let mut unlinked = vec![self.root.clone()];
+        let mut detached_locations = Vec::new();
         let mut index = 0;
         while index < unlinked.len() {
             let mount = unlinked[index].clone();
             let children = core::mem::take(&mut *mount.children.lock());
             unlinked.extend(children.into_values());
-            mount.location.lock().take();
+            // Defer dropping detached Locations until both the RawSpinLock and
+            // domain.topology lock are released.
+            if let Some(detached) = mount.location.lock().take() {
+                detached_locations.push(detached);
+            }
             mount.leave_propagation_relations_locked();
             index += 1;
         }
         domain.topology_changed();
         drop(topology);
         // Releasing final filesystem owners may invoke sleepable callbacks.
+        drop(detached_locations);
         drop(unlinked);
     }
 }

@@ -2,8 +2,11 @@ mod capacity;
 pub(crate) use capacity::{CPU_CAPACITY_SCALE, CpuCapacities};
 mod earlycon;
 mod memory;
-
-pub use earlycon::setup_earlycon;
+mod resource;
+pub(crate) use earlycon::confirms_uart;
+#[cfg(not(target_arch = "riscv64"))]
+pub(crate) use earlycon::stdout_registers as stdout_console;
+pub(crate) use memory::{console_overlaps_ram, console_shares_reserved_page};
 #[allow(unused)]
 pub use memory::{init_memory_map, memories};
 

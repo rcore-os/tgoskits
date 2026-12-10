@@ -56,6 +56,38 @@ fn initramfs_from_fdt(fdt: fdt_raw::Fdt<'_>) -> Option<Result<InitramfsRange, &'
     })())
 }
 
+fn reserved_node_ranges<'a>(fdt: &fdt_raw::Fdt<'a>) -> impl Iterator<Item = Range<usize>> + 'a {
+    fdt.reserved_memory()
+        .flat_map(|node| node.reg().into_iter().flatten())
+        .filter_map(|reg| normalize_region(reg.address, reg.size?))
+}
+
+/// Check the live blob and original reservations at byte granularity.
+pub(crate) fn console_shares_reserved_page(
+    fdt: &fdt_raw::Fdt<'_>,
+    blob_start: usize,
+    pages: &Range<usize>,
+) -> bool {
+    // The firmware blob is still live until save_fdt() copies it into boot RAM.
+    // Firmware need not list the blob itself in its reservation table.
+    let blob = blob_start..blob_start.saturating_add(fdt.header().totalsize as usize);
+    crate::mem::overlaps(pages, &blob)
+        || fdt
+            .memory_reservations()
+            .filter_map(|reg| normalize_region(reg.address, reg.size))
+            .chain(reserved_node_ranges(fdt))
+            .any(|range| crate::mem::overlaps(pages, &range))
+}
+
+pub(crate) fn console_overlaps_ram(fdt: &fdt_raw::Fdt<'_>, pages: &Range<usize>) -> bool {
+    fdt.memory().any(|memory| {
+        memory.regions().any(|region| {
+            normalize_region(region.address, region.size)
+                .is_some_and(|ram| crate::mem::overlaps(pages, &ram))
+        })
+    })
+}
+
 pub fn init_memory_map() -> Option<()> {
     let fdt = super::fdt_base()?;
 
@@ -93,19 +125,12 @@ pub fn init_memory_map() -> Option<()> {
         .unwrap();
     }
 
-    for reserved in fdt.reserved_memory() {
-        if let Some(mut itr) = reserved.reg()
-            && let Some(reg) = itr.next()
-            && let Some(size) = reg.size
-            && let Some(region) = normalize_region(reg.address, size)
-        {
-            add_memory_descriptor(MemoryDescriptor {
-                physical_start: region.start,
-                size_in_bytes: region.end - region.start,
-                memory_type: MemoryType::Reserved,
-            })
-            .unwrap();
-        }
+    for region in reserved_node_ranges(&fdt) {
+        add_memory_descriptor(MemoryDescriptor::new_with_range(
+            region,
+            MemoryType::Reserved,
+        ))
+        .unwrap();
     }
 
     if let Some(range) = initramfs_from_fdt(fdt)
@@ -192,6 +217,47 @@ fn normalize_fdt_address(address: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reserved_node_keeps_each_reg_tuple_at_byte_granularity() {
+        use fdt_edit::{Fdt, Node, Property};
+
+        let mut tree = Fdt::new();
+        let reserved = tree.add_node(tree.root_id(), Node::new("reserved-memory"));
+        let cells = |values: &[u32]| values.iter().flat_map(|v| v.to_be_bytes()).collect();
+        let bus = tree.node_mut(reserved).unwrap();
+        bus.set_property(Property::new("#address-cells", cells(&[1])));
+        bus.set_property(Property::new("#size-cells", cells(&[1])));
+        let device = tree.add_node(reserved, Node::new("firmware@1000"));
+        tree.node_mut(device).unwrap().set_property(Property::new(
+            "reg",
+            cells(&[0x1000, 0x80, 0x8800_0010, 0x100]),
+        ));
+
+        let blob = tree.encode();
+        let fdt = fdt_raw::Fdt::from_bytes(blob.as_ref()).unwrap();
+        assert!(reserved_node_ranges(&fdt).eq([0x1000..0x1080, 0x8800_0010..0x8800_0110]));
+        assert!(console_shares_reserved_page(
+            &fdt,
+            0x9000,
+            &(0x1000..0x2000)
+        ));
+        assert!(console_shares_reserved_page(
+            &fdt,
+            0x9000,
+            &(0x8800_0000..0x8800_1000)
+        ));
+        assert!(console_shares_reserved_page(
+            &fdt,
+            0x9ff0,
+            &(0xa000..0xb000)
+        ));
+        assert!(!console_shares_reserved_page(
+            &fdt,
+            0x9000,
+            &(0x2000..0x3000)
+        ));
+    }
 
     #[test]
     fn preexisting_reservation_is_not_owned_by_the_archive() {

@@ -8,6 +8,8 @@ use core::{
 };
 
 use ax_lazyinit::OnceLock;
+#[doc(hidden)]
+pub use someboot::console::deferred_boot_console_failure;
 use someboot::console::{BootConsole, FirmwareConsole, write_bytes, write_record};
 pub use someboot::console::{CONSOLE_IRQ_OVERRUN, CONSOLE_IRQ_RX_ERROR, CONSOLE_IRQ_RX_READY};
 

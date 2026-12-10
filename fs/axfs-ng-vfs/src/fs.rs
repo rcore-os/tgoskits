@@ -89,6 +89,12 @@ pub trait FilesystemOps: Send + Sync {
     fn shutdown(&self) -> VfsResult<()> {
         self.flush()
     }
+
+    /// Returns whether `inode` has zero directory links and at most one remaining
+    /// backend inode reference (the cache backing handle itself).
+    fn is_sole_unlinked_inode(&self, _inode: InodeId) -> bool {
+        false
+    }
 }
 
 /// Stable identity shared by every mount of one filesystem instance within its domain.
@@ -126,6 +132,11 @@ impl InodeId {
     pub const fn new(number: u64) -> Self {
         Self(number)
     }
+
+    /// Returns the filesystem-native numeric value of this inode identity.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
 }
 
 /// Selects the writeback guarantees required by a filesystem backend.
@@ -142,6 +153,16 @@ pub trait CacheHost: Send + Sync {
     fn writeback_filesystem(&self, id: FilesystemId, mode: CacheWriteback) -> VfsResult<()>;
 
     fn retire_filesystem(&self, id: FilesystemId) -> VfsResult<()>;
+
+    /// Notifies the page cache that `inode` reached zero directory links with no
+    /// other backend inode references outside the cache backing handle.
+    ///
+    /// Open descriptors may still access and flush the inode; once the final
+    /// dentry, descriptor, and backing reference leave, cached dirty pages are
+    /// discarded instead of written back to disk.
+    fn mark_inode_unlinked(&self, id: FilesystemId, inode: InodeId) {
+        let _ = (id, inode);
+    }
 
     fn forget_inode(&self, id: FilesystemId, inode: InodeId);
 

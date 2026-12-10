@@ -8,7 +8,7 @@ use crate::starry::app::{ArgsAppQemu, test_support::write_case_file};
 fn prepare_workspace(root: &Path) {
     write_case_file(root, "nixos", "qemu-x86_64.toml", "args = []\n");
     write_case_file(root, "nixos", "requires", "nix\n");
-    let cases = root.join("nixos-tests/starryos/cases");
+    let cases = root.join("test-suit/starryos/nixos/cases");
     fs::create_dir_all(&cases).unwrap();
     for name in ["boot", "function-forbidden", "service", "unsupported"] {
         fs::write(cases.join(format!("{name}.nix")), "{ kind = \"boot\"; }\n").unwrap();

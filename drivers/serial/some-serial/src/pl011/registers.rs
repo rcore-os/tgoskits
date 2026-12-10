@@ -122,8 +122,7 @@ register_structs! {
         (0x040 => pub(super) uartmis: ReadOnly<u32, UARTIS::Register>),        // 屏蔽后的中断状态寄存器
         (0x044 => pub(super) uarticr: WriteOnly<u32, UARTIS::Register>),       // 中断清除寄存器
         (0x048 => pub(super) uartdmacr: ReadWrite<u32, UARTDMACR::Register>),  // DMA控制寄存器
-        (0x04c => _reserved3),                                      // 保留
-        (0x1000 => @END),
+        (0x04c => @END),
     }
 }
 

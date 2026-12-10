@@ -653,6 +653,8 @@ fn disk_cache_retention_tracks_growth_without_forcing_writeback() {
                     }),
                 )
                 .id(),
+                #[cfg(feature = "vfs")]
+                None,
             );
             assert_eq!(shared.page_cache.lock().cap().get(), expected_pages);
             assert_eq!(provider.alloc_count(), 0);
@@ -2203,5 +2205,357 @@ fn shifted_range_blocks_fault_publication_during_mapping_update() {
             shifted_page.iter().all(|byte| *byte == 2),
             "the shifted backing data must remain visible after cache invalidation"
         );
+    });
+}
+
+#[cfg(all(feature = "native-block", feature = "vfs"))]
+#[test]
+fn writeback_aborts_when_closed_zero_link_before_after_protect_and_between_batches() {
+    with_test_page_provider(true, |_| {
+        let make_file = |writes: Arc<AtomicUsize>, extra_obs: Option<WriteObserver>| {
+            let backing = Arc::new(CacheTestFile::new_on(
+                vec![0u8; 3 * PAGE_SIZE],
+                &EXT4_CACHE_TEST_FILESYSTEM,
+            ));
+            backing.set_write_observer(Some(Arc::new(move |completed| {
+                if completed {
+                    writes.fetch_add(1, Ordering::AcqRel);
+                }
+                if let Some(obs) = &extra_obs {
+                    obs(completed);
+                }
+            })));
+            let entry = DirEntry::new_file(FileNode::new(backing), Reference::root());
+            let filesystem = Filesystem::new(
+                crate::filesystem_domain(),
+                Arc::new(CacheTestFilesystem {
+                    name: "zero-link-writeback-abort-test",
+                    capabilities: FilesystemCapabilities::SHARED_INODE_CACHE,
+                }),
+            );
+            let mountpoint = Mountpoint::new_root(&filesystem);
+            CachedFile::get_or_create(Location::new(mountpoint, entry)).unwrap()
+        };
+
+        // 1. Pre-round guard (writeback/mod.rs): closed zero-link aborts before protect(),
+        // even before retirement marks `retired`/`unlinked` (deferred raw FileNode release).
+        let writes1 = Arc::new(AtomicUsize::new(0));
+        let cached1 = make_file(writes1.clone(), None);
+        assert_eq!(cached1.write_at(&[0x11; 64][..], 0), Ok(64));
+        let protect_calls1 = Arc::new(AtomicUsize::new(0));
+        let counter1 = protect_calls1.clone();
+        let endpoint1 = install_shared_test_endpoint(&cached1.shared, move |_| {
+            counter1.fetch_add(1, Ordering::AcqRel);
+            CacheMappingResult::Protected
+        });
+        let raw_node1 = cached1.location().entry().as_file().unwrap().clone();
+        let shared1 = Arc::clone(&cached1.shared);
+        shared1.mark_zero_link();
+        drop(cached1);
+        drop(raw_node1);
+        assert!(!shared1.retired.load(Ordering::Acquire));
+        assert!(!shared1.is_unlinked());
+        assert!(shared1.is_closed_zero_link());
+        assert_eq!(shared1.writeback_dirty_for_periodic(), Ok(()));
+        assert_eq!(protect_calls1.load(Ordering::Acquire), 0);
+        assert_eq!(writes1.load(Ordering::Acquire), 0);
+        reclaim::reclaim_closed_zero_link(&shared1);
+        drop(endpoint1);
+
+        // 2. Post-protect guard (writeback/batch.rs): becomes closed zero-link during protect().
+        let writes2 = Arc::new(AtomicUsize::new(0));
+        let cached2 = make_file(writes2.clone(), None);
+        assert_eq!(cached2.write_at(&[0x22; 64][..], 0), Ok(64));
+        let entered_protect = Arc::new(Barrier::new(2));
+        let resume_protect = Arc::new(Barrier::new(2));
+        let ep_enter = entered_protect.clone();
+        let ep_resume = resume_protect.clone();
+        let endpoint2 = install_shared_test_endpoint(&cached2.shared, move |event| {
+            if matches!(event, CacheMappingEvent::WritebackProtect(_)) {
+                ep_enter.wait();
+                ep_resume.wait();
+                CacheMappingResult::Protected
+            } else {
+                CacheMappingResult::Retired
+            }
+        });
+        let shared2 = Arc::clone(&cached2.shared);
+        let worker2 = std::thread::spawn(move || shared2.writeback_dirty_for_periodic());
+        entered_protect.wait();
+        cached2.shared.mark_zero_link();
+        drop(cached2);
+        resume_protect.wait();
+        assert_eq!(worker2.join().unwrap(), Ok(()));
+        assert_eq!(writes2.load(Ordering::Acquire), 0);
+        drop(endpoint2);
+
+        // 3. Between-batch guard (writeback/batch.rs): non-contiguous pages 0 and 2 split
+        // into two batches; closing zero-link after batch 1 aborts batch 2.
+        let writes3 = Arc::new(AtomicUsize::new(0));
+        let batch1_done = Arc::new(Barrier::new(2));
+        let resume_batch2 = Arc::new(Barrier::new(2));
+        let b1 = batch1_done.clone();
+        let rb2 = resume_batch2.clone();
+        let seen_first = Arc::new(AtomicBool::new(false));
+        let sf = seen_first.clone();
+        let cached3 = make_file(
+            writes3.clone(),
+            Some(Arc::new(move |completed| {
+                if completed && !sf.swap(true, Ordering::AcqRel) {
+                    b1.wait();
+                    rb2.wait();
+                }
+            })),
+        );
+        assert_eq!(cached3.write_at(&[0x33; 64][..], 0), Ok(64));
+        assert_eq!(
+            cached3.write_at(&[0x44; 64][..], (2 * PAGE_SIZE) as u64),
+            Ok(64)
+        );
+        let shared3 = Arc::clone(&cached3.shared);
+        let worker3 = std::thread::spawn(move || shared3.writeback_dirty_for_periodic());
+        batch1_done.wait();
+        cached3.shared.mark_zero_link();
+        drop(cached3);
+        resume_batch2.wait();
+        assert_eq!(worker3.join().unwrap(), Ok(()));
+        assert_eq!(
+            writes3.load(Ordering::Acquire),
+            1,
+            "second writeback batch must abort after closed zero-link transition"
+        );
+    });
+}
+
+#[cfg(all(feature = "native-block", feature = "vfs"))]
+#[test]
+fn raw_backing_clone_and_page_pin_defer_reclaim_and_retire_discards_dirty_cleanly() {
+    with_test_page_provider(true, |_| {
+        // Case A: live CachedPagePin alone (no extra FileNode clone) defers immediate reclaim
+        // so CachedPagePin::drop never drops the final Arc<CachedFileShared>.
+        {
+            let writes = Arc::new(AtomicUsize::new(0));
+            let w = writes.clone();
+            let backing = Arc::new(CacheTestFile::new_on(
+                Vec::new(),
+                &EXT4_CACHE_TEST_FILESYSTEM,
+            ));
+            backing.set_write_observer(Some(Arc::new(move |completed| {
+                if completed {
+                    w.fetch_add(1, Ordering::AcqRel);
+                }
+            })));
+            let entry = DirEntry::new_file(FileNode::new(backing), Reference::root());
+            let filesystem = Filesystem::new(
+                crate::filesystem_domain(),
+                Arc::new(CacheTestFilesystem {
+                    name: "page-pin-defer-reclaim-test",
+                    capabilities: FilesystemCapabilities::SHARED_INODE_CACHE,
+                }),
+            );
+            let fs_id = filesystem.id();
+            let mountpoint = Mountpoint::new_root(&filesystem);
+            let cached = CachedFile::get_or_create(Location::new(mountpoint, entry)).unwrap();
+            assert_eq!(cached.write_at(&[0x51; 128][..], 0), Ok(128));
+
+            let dirty_drops = Arc::new(AtomicUsize::new(0));
+            cached
+                .shared
+                .page_cache
+                .lock()
+                .peek_mut(&0)
+                .unwrap()
+                .observe_dirty_drop(Arc::clone(&dirty_drops));
+
+            let pin = cached.pin_cached_page(0).unwrap();
+            let shared_weak = Arc::downgrade(&cached.shared);
+            cached.shared.mark_zero_link();
+            drop(cached);
+
+            let retained = shared_weak
+                .upgrade()
+                .expect("live CachedPagePin must prevent immediate reclaim");
+            assert!(
+                !retained.is_closed_zero_link(),
+                "active_pins > 0 must keep is_closed_zero_link false"
+            );
+            drop(pin);
+            assert!(
+                retained.is_closed_zero_link(),
+                "dropping final pin makes closed zero-link file reclaimable"
+            );
+            drop(retained);
+
+            assert_eq!(retire_filesystem_cache(fs_id), Ok(()));
+            assert!(shared_weak.upgrade().is_none());
+            assert_eq!(writes.load(Ordering::Acquire), 0);
+            assert_eq!(dirty_drops.load(Ordering::Acquire), 0);
+        }
+
+        // Case B: raw FileNode clone alone (no CachedPagePin) defers immediate reclaim,
+        // and retirement discards dirty pages cleanly without flushing or warnings.
+        {
+            let writes = Arc::new(AtomicUsize::new(0));
+            let w = writes.clone();
+            let backing = Arc::new(CacheTestFile::new_on(
+                Vec::new(),
+                &EXT4_CACHE_TEST_FILESYSTEM,
+            ));
+            backing.set_write_observer(Some(Arc::new(move |completed| {
+                if completed {
+                    w.fetch_add(1, Ordering::AcqRel);
+                }
+            })));
+            let entry = DirEntry::new_file(FileNode::new(backing), Reference::root());
+            let raw_node = entry.as_file().unwrap().clone();
+            let filesystem = Filesystem::new(
+                crate::filesystem_domain(),
+                Arc::new(CacheTestFilesystem {
+                    name: "raw-clone-retire-test",
+                    capabilities: FilesystemCapabilities::SHARED_INODE_CACHE,
+                }),
+            );
+            let fs_id = filesystem.id();
+            let mountpoint = Mountpoint::new_root(&filesystem);
+            let cached = CachedFile::get_or_create(Location::new(mountpoint, entry)).unwrap();
+            assert_eq!(cached.write_at(&[0x55; 128][..], 0), Ok(128));
+
+            let dirty_drops = Arc::new(AtomicUsize::new(0));
+            cached
+                .shared
+                .page_cache
+                .lock()
+                .peek_mut(&0)
+                .unwrap()
+                .observe_dirty_drop(Arc::clone(&dirty_drops));
+
+            let protect_calls = Arc::new(AtomicUsize::new(0));
+            let p_calls = protect_calls.clone();
+            let endpoint = install_shared_test_endpoint(&cached.shared, move |_| {
+                p_calls.fetch_add(1, Ordering::AcqRel);
+                CacheMappingResult::Protected
+            });
+            let shared_weak = Arc::downgrade(&cached.shared);
+            cached.shared.mark_zero_link();
+            drop(cached);
+
+            let retained = shared_weak
+                .upgrade()
+                .expect("raw FileNode clone must prevent immediate reclaim");
+            assert!(
+                !retained.is_closed_zero_link(),
+                "Arc::strong_count(backing) > 1 must keep is_closed_zero_link false"
+            );
+            drop(raw_node);
+            assert!(retained.is_closed_zero_link());
+            drop(retained);
+
+            assert_eq!(retire_filesystem_cache(fs_id), Ok(()));
+            assert_eq!(
+                protect_calls.load(Ordering::Acquire),
+                0,
+                "retiring an already closed zero-link file must skip writeback protect"
+            );
+            drop(endpoint);
+            assert!(
+                shared_weak.upgrade().is_none(),
+                "retirement must reclaim deferred closed zero-link cache"
+            );
+            assert_eq!(
+                writes.load(Ordering::Acquire),
+                0,
+                "retiring a closed zero-link file must discard dirty pages without flushing"
+            );
+            assert_eq!(
+                dirty_drops.load(Ordering::Acquire),
+                0,
+                "retiring a closed zero-link dirty file must call mark_unlinked before drop"
+            );
+        }
+
+        // Case C: raw FileNode clone drops *during* retirement's protect() phase so
+        // `is_closed_zero_link()` flips false -> true mid-retirement; post-writeback
+        // retirement must call `reclaim_closed_zero_link` so dirty pages drop cleanly.
+        {
+            let writes = Arc::new(AtomicUsize::new(0));
+            let w = writes.clone();
+            let backing = Arc::new(CacheTestFile::new_on(
+                Vec::new(),
+                &EXT4_CACHE_TEST_FILESYSTEM,
+            ));
+            backing.set_write_observer(Some(Arc::new(move |completed| {
+                if completed {
+                    w.fetch_add(1, Ordering::AcqRel);
+                }
+            })));
+            let entry = DirEntry::new_file(FileNode::new(backing), Reference::root());
+            let raw_node = entry.as_file().unwrap().clone();
+            let filesystem = Filesystem::new(
+                crate::filesystem_domain(),
+                Arc::new(CacheTestFilesystem {
+                    name: "mid-retire-zero-link-test",
+                    capabilities: FilesystemCapabilities::SHARED_INODE_CACHE,
+                }),
+            );
+            let fs_id = filesystem.id();
+            let mountpoint = Mountpoint::new_root(&filesystem);
+            let cached = CachedFile::get_or_create(Location::new(mountpoint, entry)).unwrap();
+            assert_eq!(cached.write_at(&[0x59; 128][..], 0), Ok(128));
+
+            let dirty_drops = Arc::new(AtomicUsize::new(0));
+            cached
+                .shared
+                .page_cache
+                .lock()
+                .peek_mut(&0)
+                .unwrap()
+                .observe_dirty_drop(Arc::clone(&dirty_drops));
+
+            let entered_protect = Arc::new(Barrier::new(2));
+            let resume_protect = Arc::new(Barrier::new(2));
+            let ep_enter = entered_protect.clone();
+            let ep_resume = resume_protect.clone();
+            let endpoint = install_shared_test_endpoint(&cached.shared, move |event| {
+                if matches!(event, CacheMappingEvent::WritebackProtect(_)) {
+                    ep_enter.wait();
+                    ep_resume.wait();
+                    CacheMappingResult::Protected
+                } else {
+                    CacheMappingResult::Retired
+                }
+            });
+
+            let key = cached.shared.inode_key.expect("shared inode key present");
+            let shared_weak = Arc::downgrade(&cached.shared);
+            cached.shared.mark_zero_link();
+            drop(cached);
+
+            let worker = std::thread::spawn(move || retire_filesystem_cache(fs_id));
+            entered_protect.wait();
+            // Flip is_closed_zero_link() from false -> true while retirement is inside protect().
+            drop(raw_node);
+            resume_protect.wait();
+
+            assert_eq!(worker.join().unwrap(), Ok(()));
+            assert!(
+                shared_weak.upgrade().is_none(),
+                "mid-retirement closed zero-link cache must be reclaimed"
+            );
+            assert!(
+                !CACHED_FILE_BY_INODE.lock().contains_key(&key),
+                "mid-retirement reclaim must clear inode index entry"
+            );
+            assert_eq!(
+                writes.load(Ordering::Acquire),
+                0,
+                "mid-retirement closed zero-link file must skip backing writes"
+            );
+            assert_eq!(
+                dirty_drops.load(Ordering::Acquire),
+                0,
+                "post-writeback retirement must call reclaim_closed_zero_link -> mark_unlinked"
+            );
+            drop(endpoint);
+        }
     });
 }
