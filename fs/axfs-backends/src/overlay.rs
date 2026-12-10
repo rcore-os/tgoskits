@@ -493,6 +493,53 @@ fn discard_copy_temporary(work: &Location, name: &str, temporary: &Location) -> 
     }
 }
 
+fn create_work_temporary(
+    work: &Location,
+    spec: CreateSpec<'_>,
+    attr: CreateAttr,
+) -> VfsResult<(String, Location)> {
+    static NEXT_WORK_NAME: AtomicU64 = AtomicU64::new(1);
+    loop {
+        let index = NEXT_WORK_NAME.fetch_add(1, Ordering::Relaxed);
+        let name = format!(".overlay-copy-{index:016x}");
+        match work.create(&name, spec, attr) {
+            Ok(entry) => return Ok((name, entry)),
+            Err(VfsError::AlreadyExists) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Copy into an object retained only by the handle, not either namespace.
+fn copy_detached(fs: &OverlayFs, lower: &Location) -> VfsResult<Location> {
+    let work = fs.work_dir.as_ref().ok_or(VfsError::ReadOnlyFilesystem)?;
+    let meta = lower.metadata()?;
+    let (name, temporary) = create_work_temporary(
+        work,
+        CreateSpec::Regular,
+        CreateAttr::new(meta.mode, meta.uid, meta.gid),
+    )?;
+    let (unlink, removed) = match work.unlink_observed(&name, temporary.entry(), false) {
+        Ok(UnlinkOutcome::Removed(status)) => (status, true),
+        Ok(UnlinkOutcome::Unchanged(error) | UnlinkOutcome::Unreported(error))
+        | Err(ObservedUnlinkError::Rejected(error)) => (Err(error), false),
+        Err(ObservedUnlinkError::Reobserve) => (Err(VfsError::NotFound), false),
+        Err(ObservedUnlinkError::Unsupported) => (Err(VfsError::OperationNotSupported), false),
+    };
+    if let Err(error) = unlink {
+        if !removed && let Err(cleanup) = discard_copy_temporary(work, &name, &temporary) {
+            log::warn!("cannot remove incomplete detached overlay copy: {cleanup:?}");
+        }
+        return Err(error);
+    }
+    // Do not fill or hand off the file until removal is known to have
+    // committed. The exact held Location keeps the unlinked inode alive.
+    copy_file_contents(lower, &temporary)?;
+    copy_xattrs(lower, &temporary)?;
+    copy_metadata(lower, &temporary)?;
+    Ok(temporary)
+}
+
 /// Copy a lower entry into an upper directory.
 fn copy_entry(
     fs: &OverlayFs,
@@ -579,16 +626,8 @@ fn copy_entry_inner(
         NodeType::Unknown => return Err(VfsError::InvalidData),
     };
     let work = fs.work_dir.as_ref().ok_or(VfsError::ReadOnlyFilesystem)?;
-    static NEXT_WORK_NAME: AtomicU64 = AtomicU64::new(1);
-    let (temporary_name, temporary) = loop {
-        let index = NEXT_WORK_NAME.fetch_add(1, Ordering::Relaxed);
-        let name = format!(".overlay-copy-{index:016x}");
-        match work.create(&name, spec, CreateAttr::new(meta.mode, meta.uid, meta.gid)) {
-            Ok(entry) => break (name, entry),
-            Err(VfsError::AlreadyExists) => continue,
-            Err(error) => return Err(error),
-        }
-    };
+    let (temporary_name, temporary) =
+        create_work_temporary(work, spec, CreateAttr::new(meta.mode, meta.uid, meta.gid))?;
     let publication = (|| {
         if meta.node_type == NodeType::RegularFile {
             copy_file_contents(src, &temporary)?;

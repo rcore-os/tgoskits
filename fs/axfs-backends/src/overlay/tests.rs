@@ -218,7 +218,7 @@ fn lower_file_keeps_its_own_published_copy_after_rename_and_name_reuse() {
 }
 
 #[test]
-fn unlinked_lower_handle_cannot_copy_into_a_reused_merged_name() {
+fn unlinked_lower_handles_copy_into_one_private_object() {
     let root = Mountpoint::new_root(&crate::memory::tmpfs()).root_location();
     let lower = root.create("lower", CreateSpec::Directory, ATTR).unwrap();
     let upper = root.create("upper", CreateSpec::Directory, ATTR).unwrap();
@@ -239,7 +239,7 @@ fn unlinked_lower_handle_cannot_copy_into_a_reused_merged_name() {
     .unwrap();
     let merged = Mountpoint::new_root(&filesystem).root_location();
     let old = merged.lookup_no_follow("payload").unwrap();
-    let reader = open_read(old.clone()).unwrap();
+    let reader = open_read(merged.lookup_no_follow("payload").unwrap()).unwrap();
     let writer = open_write(old).unwrap();
     merged.unlink("payload", false).unwrap();
     let replacement = merged.create("payload", CreateSpec::Regular, ATTR).unwrap();
@@ -249,13 +249,10 @@ fn unlinked_lower_handle_cannot_copy_into_a_reused_merged_name() {
             .write_at(b"new".as_slice(), 0),
         Ok(3)
     );
-    assert_eq!(
-        writer.write_at(b"wrong".as_slice(), 0),
-        Err(VfsError::NotFound)
-    );
+    assert_eq!(writer.write_at(b"own".as_slice(), 0), Ok(3));
     let mut bytes = [0; 3];
     assert_eq!(reader.read_at(&mut bytes[..], 0), Ok(3));
-    assert_eq!(&bytes, b"old");
+    assert_eq!(&bytes, b"own");
     assert_eq!(
         open_read(replacement).unwrap().read_at(&mut bytes[..], 0),
         Ok(3)

@@ -10,7 +10,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use ax_sync::Mutex;
 use axfs_ng_vfs::{DentryPosition, Location, NodeType, RenameOptions, VfsError, VfsResult};
 
-use super::{CopyHandoff, OverlayFs, copy_entry_inner, is_opaque};
+use super::{CopyHandoff, OverlayFs, copy_detached, copy_entry_inner, is_opaque};
 
 #[derive(Default)]
 pub(super) struct RootBindings {
@@ -149,6 +149,9 @@ impl BackingState {
         if let Some(upper) = self.upper() {
             return Ok(upper);
         }
+        if !self.is_active(fs) {
+            return self.promote_detached(fs);
+        }
         let _claim = fs.claim_root([Some(&self.name), None])?;
         self.promote_claimed(fs, publish)
     }
@@ -162,12 +165,8 @@ impl BackingState {
         if let Some(upper) = self.upper() {
             return Ok(upper);
         }
-        let active = fs.active_backing(&self.name);
-        if !active
-            .as_deref()
-            .is_some_and(|active| core::ptr::eq(active, self))
-        {
-            return Err(VfsError::NotFound);
+        if !self.is_active(fs) {
+            return self.promote_detached(fs);
         }
         let upper = fs.upper_dir.as_ref().ok_or(VfsError::ReadOnlyFilesystem)?;
         let lower = fs.lower_dirs.first().ok_or(VfsError::BadState)?;
@@ -175,6 +174,36 @@ impl BackingState {
             return Err(VfsError::NotFound);
         }
 
+        self.copy_once(|ticket| {
+            copy_entry_inner(
+                fs,
+                &self.lower,
+                upper,
+                &self.name,
+                CopyHandoff::Shared(ticket),
+                publish,
+            )
+        })
+    }
+
+    fn is_active(&self, fs: &OverlayFs) -> bool {
+        fs.active_backing(&self.name)
+            .as_deref()
+            .is_some_and(|active| core::ptr::eq(active, self))
+    }
+
+    fn promote_detached(&self, fs: &OverlayFs) -> VfsResult<Location> {
+        self.copy_once(|ticket| {
+            let private = copy_detached(fs, &self.lower)?;
+            ticket.install(private.clone());
+            Ok(private)
+        })
+    }
+
+    fn copy_once(
+        &self,
+        copy: impl FnOnce(&CopyTicket<'_>) -> VfsResult<Location>,
+    ) -> VfsResult<Location> {
         static NEXT_COPY: AtomicU64 = AtomicU64::new(1);
         let id = NEXT_COPY.fetch_add(1, Ordering::Relaxed);
         {
@@ -186,14 +215,7 @@ impl BackingState {
             }
         }
         let ticket = CopyTicket { owner: self, id };
-        copy_entry_inner(
-            fs,
-            &self.lower,
-            upper,
-            &self.name,
-            CopyHandoff::Shared(&ticket),
-            publish,
-        )
+        copy(&ticket)
     }
 }
 
