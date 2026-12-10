@@ -14,8 +14,6 @@ use dma_api::{DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDomainId};
 use rdif_display::DisplayController;
 use rdif_gpu::{BusIdentity, GpuIrqEndpoint, GpuIrqEvent, PciIdentity};
 use rdrive::{PlatformDevice, probe::OnProbeError};
-#[cfg(feature = "pci")]
-use virtio_drivers::transport::DeviceType;
 use virtio_drivers::{
     PhysAddr, Result as VirtIoResult,
     transport::{DeviceStatus, InterruptStatus, Transport},
@@ -52,12 +50,9 @@ fn probe_pci(mut probe: rdrive::probe::pci::ProbePci<'_>) -> Result<(), OnProbeE
     // The hostmem shared-memory region (VIRTIO_GPU_SHM_ID_HOST_VISIBLE) backs
     // mappable blob resources; absent on plain 2D devices, in which case the
     // 3D face degrades to "no mappable blobs".
-    let (transport, shm) = crate::pci::take_virtio_transport_masked_with_shm(
-        probe.endpoint_mut(),
-        DeviceType::GPU,
-        1,
-    )?;
     let info = binding_info_from_pci(probe.info(), PciIrqRequirement::Optional)?;
+    let (transport, shm, cursor_notify) =
+        crate::pci::take_virtio_gpu_transport(probe.endpoint_mut())?;
     let coherency = if probe.info().dma_coherent {
         DmaCoherency::Coherent
     } else {
@@ -70,6 +65,7 @@ fn probe_pci(mut probe: rdrive::probe::pci::ProbePci<'_>) -> Result<(), OnProbeE
         info,
         coherency,
         bus,
+        cursor_notify,
     )
 }
 
@@ -87,6 +83,7 @@ pub fn register_transport<T: Transport + Send + 'static>(
             name: "virtio-gpu".to_string(),
             compatible: Some("virtio,mmio".to_string()),
         },
+        false,
     )
 }
 
@@ -106,6 +103,7 @@ pub fn register_transport_with_info<T: Transport + Send + 'static>(
             name: "virtio-gpu".to_string(),
             compatible: Some("virtio,mmio".to_string()),
         },
+        true,
     )
 }
 
@@ -116,6 +114,7 @@ fn register_transport_prepared<T: Transport + Send + 'static>(
     info: BindingInfo,
     coherency: DmaCoherency,
     bus: BusIdentity,
+    cursor_notify: bool,
 ) -> Result<(), OnProbeError> {
     let dma = axklib::dma::device(DmaDeviceInfo::new(
         DmaDomainId::Direct,
@@ -126,7 +125,15 @@ fn register_transport_prepared<T: Transport + Send + 'static>(
     // The monotonic clock bounds the driver's blocking waits (`wait_fence`,
     // teardown drains), so a stalled host unwedges the holder of the GPU lock
     // with a typed timeout instead of spinning forever.
-    let mut raw = VirtIoGpu::<VirtIoHalImpl, _>::new(transport, axklib::time::monotonic_nanos)
+    // Queue 0 and queue 1 share the transport's queue IRQ bit; the hard
+    // IRQ acknowledges it once and defers drainage to the task owner.
+    // Leave PCI INTx masked until the runtime installs its shared handler.
+    let init = if cursor_notify && info.irq().is_some() && coherency == DmaCoherency::Coherent {
+        VirtIoGpu::<VirtIoHalImpl, _>::new_with_cursor
+    } else {
+        VirtIoGpu::<VirtIoHalImpl, _>::new
+    };
+    let mut raw = init(transport, axklib::time::monotonic_nanos)
         .map_err(|error| OnProbeError::other(format!("virtio-gpu init: {error:?}")))?;
     if let Some(region) = shm {
         log::info!(

@@ -757,58 +757,51 @@ impl<H: virtio_drivers::Hal> ControlQueue<H> {
         self.flush_pending(transport)
     }
 
-    /// Synchronously discards all in-flight state after the device has been
-    /// reset (or is about to be): parked commands, pending records and the
-    /// kick accumulator. The caller must perform the transport reset around
-    /// this call; after the queue memory is unregistered nothing can complete
-    /// those commands, so their bookkeeping is dropped rather than waited
-    /// for. Every further queue operation fails fast with
-    /// [`Error::QueueBroken`] — the terminal state; there is no un-invalidate.
-    pub(crate) fn invalidate(&mut self) {
-        if self.broken
-            && self.pending_commands.is_empty()
-            && self.pending.iter().all(|entry| entry.is_none())
-            && self.sync_token.is_none()
-        {
+    /// Stops queue progress and publishes terminal errors without touching DMA
+    /// buffers. A terminal error is not evidence that the device stopped DMA.
+    pub(crate) fn block(&mut self) {
+        if self.broken {
             return;
         }
+        self.broken = true;
+        for record in self.tracked.iter_mut().flatten() {
+            if record.result.is_none() {
+                record.result = Some(Err(Error::DeviceLost));
+            }
+        }
+    }
+
+    /// Discards all in-flight state only after reset readback proves that
+    /// the device can no longer reach any of the pending buffers. Terminal
+    /// results remain available until consumed by their owners.
+    pub(crate) fn invalidate(&mut self) {
+        self.block();
         let in_flight = self.pending_commands.len()
             + self.pending.iter().filter(|entry| entry.is_some()).count()
             + usize::from(self.sync_token.is_some());
-        self.broken = true;
-        self.fail_tracked();
         self.pending = [const { None }; { CTRL_QUEUE_SIZE as usize }];
         self.pending_commands.clear();
         self.vbuf_free.clear();
         self.ctrl_pending = 0;
         self.sync_token = None;
-        log::warn!(
-            "virtio-gpu: control queue invalidated; {in_flight} in-flight command(s) dropped"
-        );
+        if in_flight != 0 {
+            log::warn!(
+                "virtio-gpu: control queue invalidated; {in_flight} in-flight command(s) dropped"
+            );
+        }
     }
 
-    /// Records a foreign completion and returns the error every further
-    /// operation on this queue reports. The `cause` is only logged (once, at
-    /// the first trip); the typed result is [`Error::QueueBroken`] so callers
-    /// fail fast instead of wedging on the unusable used ring.
+    /// Records a queue fault and returns [`Error::QueueBroken`]. The first
+    /// fault is logged, and queue progress cannot resume after it.
     fn mark_broken(&mut self, cause: impl core::fmt::Debug) -> Error {
         if !self.broken {
-            self.broken = true;
-            self.fail_tracked();
+            self.block();
             log::error!(
                 "virtio-gpu: control queue broken ({cause:?}); all further operations fail until \
                  the device is reset"
             );
         }
         Error::QueueBroken
-    }
-
-    fn fail_tracked(&mut self) {
-        for record in self.tracked.iter_mut().flatten() {
-            if record.result.is_none() {
-                record.result = Some(Err(Error::DeviceLost));
-            }
-        }
     }
 
     /// Moves parked commands onto the ring in strict FIFO order, as long as
