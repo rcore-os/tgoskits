@@ -103,12 +103,17 @@ impl DirNode {
             return Ok(None);
         }
         let mut cache = self.cache.lock();
-        if let Some(current) = &current
-            && !cache
-                .identity(name.as_str())
-                .is_some_and(|entry| entry.ptr_eq(current))
+        let slot = name.as_str();
+        // A shadow cannot certify a backing slot. Compare weak identity
+        // without taking a strong reference that would be dropped under locks.
+        if cache.transient_mounts.contains_key(slot)
+            || current.as_ref().is_some_and(|current| {
+                !cache
+                    .identities
+                    .get(slot)
+                    .is_some_and(|weak| weak.points_to(current))
+            })
         {
-            // A cache-only mount placeholder cannot certify a backing slot.
             return Err(VfsError::OperationNotSupported);
         }
         reservation.next = cache.reservations.take();
@@ -346,13 +351,17 @@ impl DirNode {
     ///
     /// Open locations remain valid. In-flight lookups cannot republish entries
     /// observed before this clear and recreate parent/child reference cycles.
+    /// A mount anchor retains its ordered shadow in the name cache.
     pub fn clear_cached_entries(&self) {
         let (children, transient_mounts, identities) = {
             let mut cache = self.cache.lock();
             cache.invalidate_missing();
             (
                 mem::take(&mut cache.entries),
-                mem::take(&mut cache.transient_mounts),
+                cache
+                    .transient_mounts
+                    .extract_if(|_, shadow| shadow.try_retire_mount_shadow())
+                    .collect::<alloc::vec::Vec<_>>(),
                 cache
                     .identities
                     .values()
