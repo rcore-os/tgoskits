@@ -79,27 +79,7 @@ pub fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
         .ok_or_else(|| "missing request target".to_string())?
         .to_string();
 
-    let mut headers: BTreeMap<String, String> = BTreeMap::new();
-    for line in head.split("\r\n").skip(1) {
-        if line.is_empty() {
-            continue;
-        }
-        let (name, value) = line
-            .split_once(':')
-            .ok_or_else(|| format!("malformed header line: {line:?}"))?;
-        let name = name.trim();
-        if name.is_empty() {
-            return Err("empty header name".into());
-        }
-        let value = value.trim();
-        headers
-            .entry(name.to_ascii_lowercase())
-            .and_modify(|previous| {
-                previous.push_str(", ");
-                previous.push_str(value);
-            })
-            .or_insert_with(|| value.to_string());
-    }
+    let headers = parse_header_lines(head)?;
 
     if headers.contains_key("transfer-encoding") {
         return Err("transfer-encoding is not supported".into());
@@ -141,6 +121,191 @@ pub fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
         headers,
         body,
     })
+}
+
+/// A parsed HTTP/1.1 response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpResponse {
+    /// Status code from the status line.
+    pub status: u16,
+    /// Header names lowercased; duplicate names are joined with `", "`.
+    pub headers: BTreeMap<String, String>,
+    /// Response body: exactly `Content-Length` bytes when declared, otherwise
+    /// everything until the peer closes the connection.
+    pub body: Vec<u8>,
+}
+
+/// Read and parse one HTTP/1.1 response from `stream`.
+///
+/// A declared `Content-Length` is honoured; without it the body is read until
+/// EOF, which is how the mock server delimits SSE responses. `Chunked`
+/// transfer encoding is rejected and bodies are bounded.
+pub fn read_response(stream: &mut TcpStream) -> Result<HttpResponse, String> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 4096];
+    let head_end = loop {
+        if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
+            if pos > MAX_HEADER_BYTES {
+                return Err("http response headers too large".into());
+            }
+            break pos;
+        }
+        if buf.len() >= MAX_HEADER_BYTES {
+            return Err("http response headers too large".into());
+        }
+        let n = read_some(stream, &mut chunk)?;
+        if n == 0 {
+            return Err("eof before http response headers".into());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+
+    let head = std::str::from_utf8(&buf[..head_end])
+        .map_err(|_| "http response headers are not valid utf-8".to_string())?;
+    let status_line = head
+        .split("\r\n")
+        .next()
+        .ok_or_else(|| "missing http status line".to_string())?;
+    let mut parts = status_line.split_whitespace();
+    let version = parts
+        .next()
+        .ok_or_else(|| format!("malformed http status line: {status_line:?}"))?;
+    if !version.starts_with("HTTP/") {
+        return Err(format!("malformed http status line: {status_line:?}"));
+    }
+    let status = parts
+        .next()
+        .ok_or_else(|| format!("missing http status code in {status_line:?}"))?
+        .parse::<u16>()
+        .map_err(|_| format!("invalid http status code in {status_line:?}"))?;
+
+    let headers = parse_header_lines(head)?;
+    if headers.contains_key("transfer-encoding") {
+        return Err("transfer-encoding is not supported".into());
+    }
+
+    let declared_length = headers
+        .get("content-length")
+        .map(|value| {
+            value
+                .parse::<usize>()
+                .map_err(|_| format!("invalid content-length: {value:?}"))
+        })
+        .transpose()?;
+
+    let mut body = buf[head_end + 4..].to_vec();
+    match declared_length {
+        Some(len) => {
+            if len > MAX_BODY_BYTES {
+                return Err("http response body too large".into());
+            }
+            body.truncate(len);
+            while body.len() < len {
+                let want = (len - body.len()).min(chunk.len());
+                let n = read_some(stream, &mut chunk[..want])?;
+                if n == 0 {
+                    return Err("truncated http response body".into());
+                }
+                body.extend_from_slice(&chunk[..n]);
+            }
+        }
+        None => loop {
+            let n = read_some(stream, &mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            if body.len() + n > MAX_BODY_BYTES {
+                return Err("http response body too large".into());
+            }
+            body.extend_from_slice(&chunk[..n]);
+        },
+    }
+
+    Ok(HttpResponse {
+        status,
+        headers,
+        body,
+    })
+}
+
+/// One server-sent event frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SseEvent {
+    /// Event name (`message` when the frame has no `event:` line).
+    pub event: String,
+    /// Data lines joined with `\n`.
+    pub data: String,
+}
+
+/// Parse a complete SSE body into event frames.
+///
+/// Frames are separated by blank lines; comment lines are ignored and multiple
+/// `data:` lines within one frame are joined with `\n`. A trailing frame
+/// without a blank line still counts.
+pub fn parse_sse(bytes: &[u8]) -> Result<Vec<SseEvent>, String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "sse body is not valid utf-8".to_string())?;
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+
+    let mut events = Vec::new();
+    let mut event: Option<String> = None;
+    let mut data: Vec<String> = Vec::new();
+    for line in normalized.split('\n') {
+        if line.is_empty() {
+            if event.is_some() || !data.is_empty() {
+                events.push(SseEvent {
+                    event: event.take().unwrap_or_else(|| "message".to_string()),
+                    data: data.join("\n"),
+                });
+                data.clear();
+            }
+            continue;
+        }
+        if line.starts_with(':') {
+            continue;
+        }
+        let (field, value) = match line.split_once(':') {
+            Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
+            None => (line, ""),
+        };
+        match field {
+            "event" => event = Some(value.to_string()),
+            "data" => data.push(value.to_string()),
+            _ => {}
+        }
+    }
+    if event.is_some() || !data.is_empty() {
+        events.push(SseEvent {
+            event: event.unwrap_or_else(|| "message".to_string()),
+            data: data.join("\n"),
+        });
+    }
+    Ok(events)
+}
+
+/// Parse header lines (the first line is skipped).
+fn parse_header_lines(head: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut headers: BTreeMap<String, String> = BTreeMap::new();
+    for line in head.split("\r\n").skip(1) {
+        if line.is_empty() {
+            continue;
+        }
+        let (name, value) = line
+            .split_once(':')
+            .ok_or_else(|| format!("malformed header line: {line:?}"))?;
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("empty header name".into());
+        }
+        let value = value.trim();
+        headers
+            .entry(name.to_ascii_lowercase())
+            .and_modify(|previous| {
+                previous.push_str(", ");
+                previous.push_str(value);
+            })
+            .or_insert_with(|| value.to_string());
+    }
+    Ok(headers)
 }
 
 /// Write an HTTP/1.1 JSON response and close the connection.
@@ -299,6 +464,50 @@ mod tests {
         assert!(text.contains("Content-Length: 15\r\n"), "{text}");
         assert!(text.contains("Connection: close\r\n"), "{text}");
         assert!(text.ends_with(r#"{"error":"bad"}"#), "{text}");
+    }
+
+    #[test]
+    fn read_response_honours_content_length() {
+        let (mut client, mut server) = connected_pair();
+        server
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\nhello world")
+            .expect("write response");
+        // Keep the server open: a read-to-eof implementation would block here.
+        let response = read_response(&mut client).expect("response parsed");
+        drop(server);
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            response.headers.get("content-type").map(String::as_str),
+            Some("application/json")
+        );
+        assert_eq!(response.body, b"hello world");
+    }
+
+    #[test]
+    fn read_response_reads_close_delimited_body() {
+        let (mut client, mut server) = connected_pair();
+        server
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nevent: x\ndata: 1\n\n",
+            )
+            .expect("write response");
+        drop(server);
+        let response = read_response(&mut client).expect("response parsed");
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, b"event: x\ndata: 1\n\n");
+    }
+
+    #[test]
+    fn parse_sse_joins_multiline_data_and_ignores_comments() {
+        let raw = b": keep-alive\n\nevent: message\ndata: {\"a\":1}\n\n: comment\ndata: line1\ndata: line2\n\n";
+        let events = parse_sse(raw).expect("sse parsed");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].event, "message");
+        assert_eq!(events[0].data, r#"{"a":1}"#);
+        assert_eq!(events[1].event, "message");
+        assert_eq!(events[1].data, "line1\nline2");
+
+        assert!(parse_sse(b"\xff\xfe").is_err());
     }
 
     #[test]

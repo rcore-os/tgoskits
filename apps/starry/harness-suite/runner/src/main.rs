@@ -1,6 +1,19 @@
-use std::{path::PathBuf, process::ExitCode};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 
-use harness_suite::registry::Registry;
+use harness_suite::{
+    adapter::{Adapter, manifest::AgentManifest},
+    mock::{json::Json, server::MockServer},
+    protocol::{MockReply, ModelRequest, ToolCall, protocol_by_id},
+    registry::Registry,
+};
+
+static SELFTEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -10,6 +23,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("list") => list(&args[1..]),
+        Some("selftest") => selftest(&args[1..]),
         Some(other) => {
             eprintln!("harness-suite: unknown command `{other}`");
             eprintln!("usage: harness-suite <run|list|selftest> [options]");
@@ -22,6 +36,10 @@ fn print_usage() {
     println!("harness-suite: StarryOS harness test runner");
     println!("usage: harness-suite <run|list|selftest> [options]");
     println!("  list [--json] [--registry <path>]  list registered agents");
+    println!(
+        "  selftest --agent <id> [--registry <path>] [--workdir <dir>]  exercise one adapter \
+         against the mock"
+    );
 }
 
 fn list(args: &[String]) -> ExitCode {
@@ -83,6 +101,228 @@ fn list(args: &[String]) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Exercise one adapter: one scripted `write_file` tool call followed by final
+/// text, asserting the real file effect.
+fn selftest(args: &[String]) -> ExitCode {
+    let mut agent_id: Option<String> = None;
+    let mut registry_path: Option<PathBuf> = None;
+    let mut workdir_base: Option<PathBuf> = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--agent" => {
+                index += 1;
+                match args.get(index) {
+                    Some(id) => agent_id = Some(id.clone()),
+                    None => {
+                        eprintln!("harness-suite: `--agent` requires an id");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--registry" => {
+                index += 1;
+                match args.get(index) {
+                    Some(path) => registry_path = Some(PathBuf::from(path)),
+                    None => {
+                        eprintln!("harness-suite: `--registry` requires a path");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--workdir" => {
+                index += 1;
+                match args.get(index) {
+                    Some(path) => workdir_base = Some(PathBuf::from(path)),
+                    None => {
+                        eprintln!("harness-suite: `--workdir` requires a path");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            other => {
+                eprintln!("harness-suite: unexpected `selftest` argument `{other}`");
+                return ExitCode::from(2);
+            }
+        }
+        index += 1;
+    }
+
+    let Some(agent_id) = agent_id else {
+        eprintln!("harness-suite: selftest requires `--agent <id>`");
+        return ExitCode::from(2);
+    };
+    let path = registry_path.unwrap_or_else(default_registry_path);
+
+    match run_selftest(&agent_id, &path, workdir_base.as_deref()) {
+        Ok(()) => {
+            println!("selftest ok: {agent_id}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("harness-suite: selftest failed: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_selftest(
+    agent_id: &str,
+    registry_path: &Path,
+    workdir_base: Option<&Path>,
+) -> Result<(), String> {
+    let registry = Registry::load(registry_path)?;
+    let entry = registry.find(agent_id).ok_or_else(|| {
+        format!(
+            "agent `{agent_id}` is not registered in {}",
+            registry_path.display()
+        )
+    })?;
+    if entry.adapter.is_empty() {
+        return Err(format!("agent `{agent_id}` has no adapter path"));
+    }
+
+    let registry_dir = registry_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let adapter_path = registry_dir.join(&entry.adapter);
+    let adapter_text = fs::read_to_string(&adapter_path)
+        .map_err(|err| format!("read adapter {}: {err}", adapter_path.display()))?;
+    let adapter_json = Json::parse(&adapter_text)
+        .map_err(|err| format!("parse adapter {}: {err}", adapter_path.display()))?;
+    let manifest = AgentManifest::parse(&adapter_json)
+        .map_err(|err| format!("parse adapter {}: {err}", adapter_path.display()))?;
+    if manifest.id != entry.id {
+        return Err(format!(
+            "adapter {} declares id `{}` but registry entry is `{agent_id}`",
+            adapter_path.display(),
+            manifest.id
+        ));
+    }
+    let adapter_dir = adapter_path
+        .parent()
+        .ok_or_else(|| format!("adapter {} has no parent directory", adapter_path.display()))?
+        .to_path_buf();
+    let suite_bin_dir = std::env::current_exe()
+        .map_err(|err| format!("locate runner executable: {err}"))?
+        .parent()
+        .ok_or_else(|| "runner executable has no parent directory".to_string())?
+        .to_path_buf();
+
+    let base = workdir_base
+        .map(Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir);
+    let root = unique_selftest_root(&base, agent_id);
+    let workdir = root.join("work");
+    let home = root.join("home");
+    let target = workdir.join("selftest.txt");
+
+    let outcome = run_selftest_session(
+        manifest,
+        adapter_dir,
+        suite_bin_dir,
+        &workdir,
+        &home,
+        &target,
+    );
+    let _ = fs::remove_dir_all(&root);
+    outcome
+}
+
+fn run_selftest_session(
+    manifest: AgentManifest,
+    adapter_dir: PathBuf,
+    suite_bin_dir: PathBuf,
+    workdir: &Path,
+    home: &Path,
+    target: &Path,
+) -> Result<(), String> {
+    let protocol = protocol_by_id(manifest.protocol.as_str()).ok_or_else(|| {
+        format!(
+            "protocol `{}` is not implemented by the runner",
+            manifest.protocol.as_str()
+        )
+    })?;
+    let tool_input = format!(
+        "{{\"path\":\"{}\",\"content\":\"harness-suite\"}}",
+        Json::quote(target.to_string_lossy().as_ref())
+    );
+    let mut server = MockServer::start(
+        protocol,
+        Box::new(move |request: &ModelRequest| {
+            if request.request_index == 0 {
+                MockReply::Tools(vec![ToolCall {
+                    id: "selftest-1".into(),
+                    name: "write_file".into(),
+                    input_json: tool_input.clone(),
+                }])
+            } else {
+                MockReply::Text("done".into())
+            }
+        }),
+    )
+    .map_err(|err| format!("start mock server: {err}"))?;
+
+    let adapter = Adapter::new(
+        manifest,
+        adapter_dir,
+        suite_bin_dir,
+        workdir.to_path_buf(),
+        home.to_path_buf(),
+        server.base_url(),
+    );
+    adapter.prepare()?;
+    let mut process = adapter.launch("write the selftest file")?;
+    let status = match process.wait_timeout(Duration::from_secs(30)) {
+        Ok(status) => status,
+        Err(err) => {
+            server.stop();
+            return Err(format!(
+                "{err}\nagent stdout:\n{}\nagent stderr:\n{}",
+                process.stdout, process.stderr
+            ));
+        }
+    };
+    server.stop();
+
+    if !status.success() {
+        return Err(format!(
+            "agent exited with {status}\nagent stdout:\n{}\nagent stderr:\n{}",
+            process.stdout, process.stderr
+        ));
+    }
+
+    let contents = fs::read(target)
+        .map_err(|err| format!("agent did not create {}: {err}", target.display()))?;
+    if contents != b"harness-suite" {
+        return Err(format!(
+            "{} contains {:?}, expected \"harness-suite\"",
+            target.display(),
+            String::from_utf8_lossy(&contents)
+        ));
+    }
+    Ok(())
+}
+
+fn unique_selftest_root(base: &Path, agent_id: &str) -> PathBuf {
+    let safe_agent: String = agent_id
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    base.join(format!(
+        "harness-suite-selftest-{safe_agent}-{}-{}",
+        std::process::id(),
+        SELFTEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ))
 }
 
 fn default_registry_path() -> PathBuf {
