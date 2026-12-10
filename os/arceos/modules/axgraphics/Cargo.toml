@@ -5,3 +5,7 @@ repository.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "ArceOS runtime foundations for registered graphics devices"
+
+[dependencies]
+ax-task.workspace = true
+thiserror.workspace = true

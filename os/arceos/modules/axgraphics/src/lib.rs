@@ -3,6 +3,8 @@
 
 extern crate alloc;
 
+mod fence;
 mod registry;
 
+pub use fence::{Fence, FenceFailure, FenceSignal, FenceWaitError};
 pub use registry::{DeviceId, Registry};

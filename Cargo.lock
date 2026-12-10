@@ -1091,6 +1091,10 @@ dependencies = [
 [[package]]
 name = "ax-graphics"
 version = "0.1.0"
+dependencies = [
+ "ax-task",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "ax-hal"
