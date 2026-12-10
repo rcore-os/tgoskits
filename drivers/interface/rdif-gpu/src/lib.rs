@@ -61,6 +61,18 @@ pub enum PixelFormat {
 }
 
 impl PixelFormat {
+    pub const fn fourcc(self) -> rdif_image::FourCc {
+        use rdif_image::FourCc;
+        match self {
+            Self::Rgb565 => FourCc::RGB565,
+            Self::Rgb888 => FourCc::RGB888,
+            Self::Bgr888 => FourCc::BGR888,
+            Self::Xrgb8888 => FourCc::XRGB8888,
+            Self::Argb8888 => FourCc::ARGB8888,
+            Self::Xbgr8888 => FourCc::XBGR8888,
+        }
+    }
+
     pub const fn bytes_per_pixel(self) -> usize {
         match self {
             Self::Rgb565 => 2,
@@ -93,16 +105,20 @@ impl BufferDescriptor {
                 height,
                 stride,
                 format,
-            } if width > 0 && height > 0 => {
-                let row = (width as usize).checked_mul(format.bytes_per_pixel())?;
-                if (stride as usize) < row {
-                    return None;
-                }
-                (height as usize - 1)
-                    .checked_mul(stride as usize)?
-                    .checked_add(row)
+            } => {
+                let range = rdif_image::packed_linear_range(
+                    rdif_image::Size { width, height },
+                    format.fourcc(),
+                    rdif_image::PlaneLayout {
+                        memory_index: 0,
+                        offset: 0,
+                        stride,
+                    },
+                    rdif_image::RowPadding::VisibleExtent,
+                )
+                .ok()?;
+                usize::try_from(range.end).ok()
             }
-            Self::Image2d { .. } => None,
         }
     }
 }

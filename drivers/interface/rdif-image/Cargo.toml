@@ -1,0 +1,13 @@
+[package]
+authors.workspace = true
+categories = ["embedded", "no-std"]
+description = "Device-independent image layouts and pixel format metadata"
+edition.workspace = true
+keywords = ["graphics", "image", "no-std"]
+license.workspace = true
+name = "rdif-image"
+repository.workspace = true
+version = "0.1.0"
+
+[dependencies]
+thiserror.workspace = true

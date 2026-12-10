@@ -16,4 +16,5 @@ bytemuck = { version = "1.24", default-features = false, features = [
 ] }
 dma-api.workspace = true
 rdif-base.workspace = true
+rdif-image.workspace = true
 thiserror.workspace = true

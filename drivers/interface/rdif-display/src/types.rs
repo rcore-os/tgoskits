@@ -88,16 +88,21 @@ impl Framebuffer {
     /// Minimum allocation size for the visible plane, or `None` on overflow
     /// or impossible geometry. The display driver still checks its own limits.
     pub fn required_len(&self) -> Option<usize> {
-        if self.width == 0 || self.height == 0 {
-            return None;
-        }
-        let row = (self.width as usize).checked_mul(self.format.bytes_per_pixel())?;
-        if (self.stride as usize) < row {
-            return None;
-        }
-        self.offset
-            .checked_add((self.height as usize - 1).checked_mul(self.stride as usize)?)?
-            .checked_add(row)
+        let range = rdif_image::packed_linear_range(
+            rdif_image::Size {
+                width: self.width,
+                height: self.height,
+            },
+            self.format.fourcc(),
+            rdif_image::PlaneLayout {
+                memory_index: 0,
+                offset: u64::try_from(self.offset).ok()?,
+                stride: self.stride,
+            },
+            rdif_image::RowPadding::VisibleExtent,
+        )
+        .ok()?;
+        usize::try_from(range.end).ok()
     }
 }
 

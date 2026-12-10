@@ -1,4 +1,8 @@
 //! Typed, validated RGA operations (PR-1 scope: Copy and Fill on a single contiguous plane).
+use rdif_image::{
+    FourCc, ImageFormat, LayoutError, PlaneLayout, RowPadding, Size, linear_plane_range,
+};
+
 use crate::error::{Result, RgaError};
 
 pub const MIN_DIMENSION: u32 = 2;
@@ -26,6 +30,25 @@ pub enum PixelFormat {
 }
 
 impl PixelFormat {
+    const fn storage_format(self) -> FourCc {
+        // RGA names the bytes in memory order, whereas FourCC RGB formats
+        // name the components from the most to the least significant bits.
+        match self {
+            Self::Rgba8888 => FourCc::ABGR8888,
+            Self::Rgbx8888 => FourCc::XBGR8888,
+            Self::Bgra8888 => FourCc::ARGB8888,
+            Self::Abgr8888 => FourCc::RGBA8888,
+            Self::Rgb888 => FourCc::BGR888,
+            Self::Bgr888 => FourCc::RGB888,
+            Self::Rgb565 => FourCc::RGB565,
+            Self::Nv12 => FourCc::NV12,
+            Self::Nv21 => FourCc::NV21,
+            Self::Nv16 => FourCc::NV16,
+            Self::Yuyv422 => FourCc::YUYV,
+            Self::Uyvy422 => FourCc::UYVY,
+        }
+    }
+
     /// Bytes per pixel of the luma/packed plane (row-stride + base-offset math).
     /// Semiplanar YUV reports its Y-plane bpp (1).
     pub const fn bytes_per_pixel(self) -> u32 {
@@ -144,71 +167,57 @@ impl ImageDesc {
         {
             return Err(RgaError::Invalid);
         }
-        let min_stride = self
-            .width
-            .checked_mul(self.format.bytes_per_pixel())
-            .ok_or(RgaError::Overflow)?;
-        if self.stride_bytes < min_stride || !self.stride_bytes.is_multiple_of(4) {
+        if !self.stride_bytes.is_multiple_of(4) {
             return Err(RgaError::Invalid);
         }
-        // Total byte extent must not overflow 32-bit reachable space (PR-1 contiguous + 32-bit mask).
-        let extent = (self.stride_bytes as u64)
-            .checked_mul(self.height as u64)
-            .ok_or(RgaError::Overflow)?;
-        let end = self
-            .phys_addr
-            .checked_add(extent)
-            .ok_or(RgaError::Overflow)?;
-        if end > u32::MAX as u64 {
-            return Err(RgaError::Invalid);
-        }
-
-        // Packed YUV: single-plane, no UV base required.
-        if self.format.is_packed_yuv() && self.uv_phys_addr.is_some() {
-            return Err(RgaError::Invalid); // packed format must not carry a UV base
-        }
-
-        // Semiplanar YUV requires a chroma plane base; its extent must also fit 32-bit.
-        if self.format.is_semiplanar() {
-            let uv = self.uv_phys_addr.ok_or(RgaError::Invalid)?;
-            // 4:2:0 chroma is half-height; height must be even so chroma rows are exact.
-            if !matches!(self.format, PixelFormat::Nv16) && !self.height.is_multiple_of(2) {
+        let extents = self.plane_extents()?;
+        let check_bus_range = |base: u64, extent| {
+            let end = base.checked_add(extent).ok_or(RgaError::Overflow)?;
+            if end > u64::from(u32::MAX) {
                 return Err(RgaError::Invalid);
             }
-            let uv_rows = self.height / self.format.chroma_v_subsampling();
-            let uv_extent = (self.stride_bytes as u64)
-                .checked_mul(uv_rows as u64)
-                .ok_or(RgaError::Overflow)?;
-            let uv_end = uv.checked_add(uv_extent).ok_or(RgaError::Overflow)?;
-            if uv_end > u32::MAX as u64 {
-                return Err(RgaError::Invalid);
-            }
-        } else if self.uv_phys_addr.is_some() {
-            return Err(RgaError::Invalid); // packed format must not carry a UV base
+            Ok(())
+        };
+        check_bus_range(self.phys_addr, extents.y)?;
+        match (self.uv_phys_addr, extents.uv) {
+            (Some(base), Some(extent)) => check_bus_range(base, extent)?,
+            (None, None) => {}
+            _ => return Err(RgaError::Invalid),
         }
-
         Ok(())
     }
 
-    /// Byte extents the engine may address from each plane base — the full virtual plane
-    /// (`stride_bytes * height` for luma/RGB, `stride_bytes * chroma_rows` for semiplanar
-    /// chroma). The caller checks these against the imported buffer length so a plane cannot
-    /// DMA past its buffer. Uses the same formulas as [`Self::validate`].
+    /// Byte extents the engine may address from each plane base, including
+    /// end-of-row padding. These must fit inside the imported buffer.
     pub fn plane_extents(&self) -> Result<PlaneExtents> {
-        let y = (self.stride_bytes as u64)
-            .checked_mul(self.height as u64)
-            .ok_or(RgaError::Overflow)?;
-        let uv = if self.format.is_semiplanar() {
-            let uv_rows = self.height / self.format.chroma_v_subsampling();
-            Some(
-                (self.stride_bytes as u64)
-                    .checked_mul(uv_rows as u64)
-                    .ok_or(RgaError::Overflow)?,
-            )
-        } else {
-            None
+        if !self
+            .height
+            .is_multiple_of(self.format.chroma_v_subsampling())
+        {
+            return Err(RgaError::Invalid);
+        }
+        let size = Size {
+            width: self.width,
+            height: self.height,
         };
-        Ok(PlaneExtents { y, uv })
+        let format = ImageFormat::linear(self.format.storage_format());
+        let plane = PlaneLayout {
+            stride: self.stride_bytes,
+            offset: 0,
+            memory_index: 0,
+        };
+        let extent = |index| {
+            linear_plane_range(size, format, index, plane, RowPadding::FullStride)
+                .map(|range| range.end)
+                .map_err(|error| match error {
+                    LayoutError::Overflow => RgaError::Overflow,
+                    _ => RgaError::Invalid,
+                })
+        };
+        Ok(PlaneExtents {
+            y: extent(0)?,
+            uv: self.format.is_semiplanar().then(|| extent(1)).transpose()?,
+        })
     }
 }
 

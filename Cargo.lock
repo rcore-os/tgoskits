@@ -6799,6 +6799,7 @@ version = "0.5.0"
 dependencies = [
  "rdif-base",
  "rdif-gpu",
+ "rdif-image",
  "thiserror 2.0.21",
 ]
 
@@ -6819,6 +6820,14 @@ version = "0.1.0"
 dependencies = [
  "dma-api",
  "rdif-base",
+ "rdif-image",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "rdif-image"
+version = "0.1.0"
+dependencies = [
  "thiserror 2.0.21",
 ]
 
@@ -7250,6 +7259,7 @@ dependencies = [
  "bytemuck",
  "dma-api",
  "rdif-base",
+ "rdif-image",
  "thiserror 2.0.21",
 ]
 
