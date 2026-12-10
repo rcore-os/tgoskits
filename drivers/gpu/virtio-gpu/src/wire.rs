@@ -112,6 +112,7 @@ impl Command {
     pub(crate) const RESOURCE_UNMAP_BLOB: Command = Command(0x0209);
 
     // Success responses used by this driver.
+    pub(crate) const OK_NODATA: Command = Command(0x1100);
     pub(crate) const OK_DISPLAY_INFO: Command = Command(0x1101);
     pub(crate) const OK_CAPSET_INFO: Command = Command(0x1102);
     pub(crate) const OK_CAPSET: Command = Command(0x1103);
@@ -230,6 +231,18 @@ impl CtrlHeader {
         } else {
             Err(Error::InvalidResponse)
         }
+    }
+
+    pub(crate) fn check_nodata_response(&self, request: &Self) -> Result<(), Error> {
+        let flags = GPU_FLAG_FENCE | GPU_FLAG_INFO_RING_IDX;
+        if (request.flags ^ self.flags) & flags != 0
+            || request.flags & GPU_FLAG_FENCE != 0
+                && (self.fence_id != request.fence_id || self.ctx_id != request.ctx_id)
+            || request.flags & GPU_FLAG_INFO_RING_IDX != 0 && self.ring_idx != request.ring_idx
+        {
+            return Err(Error::InvalidResponse);
+        }
+        self.check_type(Command::OK_NODATA)
     }
 
     pub(crate) fn rejection(&self) -> Option<Error> {
