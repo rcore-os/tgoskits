@@ -96,6 +96,9 @@ pub fn read_instruction_counter() -> u64 {
 
 /// Returns whether supervisor timer interrupt delivery is locally enabled.
 pub fn irq_enabled() -> bool {
+    if crate::boot::clic_active() {
+        return crate::boot::clic_input_enabled(crate::boot::CLIC_TIMER_INPUT);
+    }
     let sie: usize;
     // SAFETY: supervisor code may read its local interrupt enable bank.
     unsafe {
@@ -110,6 +113,10 @@ pub fn irq_enabled() -> bool {
 /// Before enabling, the platform must install a matching handler and retain
 /// the timer source owner until delivery is disabled and acknowledged.
 pub unsafe fn set_irq_enabled(enabled: bool) {
+    if crate::boot::clic_active() {
+        crate::boot::set_clic_input_enabled(crate::boot::CLIC_TIMER_INPUT, enabled);
+        return;
+    }
     // SAFETY: only the caller-owned supervisor timer source is modified.
     unsafe {
         if enabled {
