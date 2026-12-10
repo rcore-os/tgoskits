@@ -607,7 +607,9 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> DisplayController for Virt
                 engine.reported_lost = true;
                 sink.publish(DisplayEvent::DeviceLost);
             }
-            let stop = self.raw.try_stop().err();
+            // Task owners drive service with the control lock held. Read
+            // reset status once; the runtime retries outside the lock.
+            let stop = self.raw.poll_stop().err();
             if let Some(error) = stop
                 && engine.unconfirmed_stop.is_none()
                 && let Some(pool) = self.display_dma.as_ref()

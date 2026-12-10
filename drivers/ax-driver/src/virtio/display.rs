@@ -205,7 +205,7 @@ fn register_transport_prepared<T: Transport + Send + 'static>(
     let mut identity = VirtIoGpuDevice::<VirtIoHalImpl, SharedGpuTransport<T>>::virtual_identity();
     identity.bus = bus;
     identity.modalias = Some("platform:virtio-gpu".to_string());
-    let device = VirtIoGpuDevice::new(raw, dma.info().domain(), identity, Some(irq_endpoint))
+    let device = VirtIoGpuDevice::new_with_dma(raw, dma.clone(), identity, Some(irq_endpoint))
         .map_err(|error| OnProbeError::other(format!("virtio-gpu outputs: {error:?}")))?;
     let count = device.output_count();
     let irq = platform.register_graphics(
