@@ -9,7 +9,11 @@ use core::{
 use hashbrown::HashMap;
 
 use super::*;
-use crate::{FilesystemOps, Metadata, MetadataUpdate, Reference, StatFs};
+use crate::{
+    AllowAllPolicy, FileNode, FilesystemOps, Metadata, MetadataUpdate, MountFlags, MountNamespace,
+    Mountpoint, Reference, StatFs, TerminalSlotError, VfsDomain,
+    tree::{DirSchema, SimpleDir, SimpleFile, SimpleFs},
+};
 
 #[test]
 fn missing_names_are_cached_without_evicting_positive_owners() {
@@ -176,6 +180,108 @@ fn an_alias_mutation_during_lookup_prevents_negative_publication() {
     assert!(directory.lookup("created").is_ok());
 }
 
+#[test]
+fn terminal_create_arbitrates_readonly_publication_through_completion() {
+    let domain = VfsDomain::new();
+    let anchor_fs = SimpleFs::new_with(&domain, "anchor".into(), 0, |fs| {
+        SimpleDir::new_maker(fs, Arc::new(DirSchema::new()))
+    });
+    let before_completion = Arc::new(RawSpinLock::new(None));
+    let filesystem = SimpleFs::new_with(&domain, "ordered".into(), 0, {
+        let before_completion = before_completion.clone();
+        move |fs| {
+            Arc::new(move |parent| {
+                Arc::new(ScriptedDirectory {
+                    ordered_create: Some(OrderedCreate {
+                        fs: fs.clone(),
+                        parent,
+                        names: Arc::new(Mutex::new(())),
+                        before_completion: before_completion.clone(),
+                    }),
+                    ..Default::default()
+                })
+            })
+        }
+    });
+    let anchor = Mountpoint::new_root(&anchor_fs).root_location();
+    let root = anchor.mount(&filesystem).unwrap().root_location();
+    let alias_anchor = Mountpoint::new_root(&anchor_fs).root_location();
+    let alias = alias_anchor.mount(&filesystem).unwrap().root_location();
+    let ns = MountNamespace::from_location(&root);
+    let attr = CreateAttr::new(NodePermission::default(), 0, 0);
+    let observe = |name| ns.terminal_observation(&root, name, None).unwrap();
+
+    *before_completion.lock() = Some(Box::new({
+        let root = root.clone();
+        let alias = alias.clone();
+        let filesystem = filesystem.clone();
+        move || {
+            assert_eq!(
+                alias.mountpoint().set_filesystem_readonly(true),
+                Err(VfsError::ResourceBusy),
+            );
+            assert_eq!(filesystem.set_readonly(true), Err(VfsError::ResourceBusy));
+            assert_eq!(
+                root.mountpoint().update_mount_options(|options| {
+                    options.flags.insert(MountFlags::READ_ONLY);
+                }),
+                Err(VfsError::ResourceBusy),
+            );
+            let before = alias.mountpoint().mount_options();
+            assert_eq!(
+                alias.mountpoint().remount_filesystem(true, |options| {
+                    options.flags.insert(MountFlags::NO_EXEC);
+                }),
+                Err(VfsError::ResourceBusy),
+            );
+            assert_eq!(alias.mountpoint().mount_options(), before);
+            assert!(
+                !root.is_readonly(),
+                "shared readonly changed before create returned"
+            );
+
+            // Local changes to an idle alias, repeats, and unrelated flags
+            // on the writing mount do not conflict with this reservation.
+            alias.mountpoint().set_readonly(true).unwrap();
+            alias.mountpoint().set_readonly(true).unwrap();
+            alias.mountpoint().set_readonly(false).unwrap();
+            root.mountpoint()
+                .update_mount_options(|options| options.flags.insert(MountFlags::NO_EXEC))
+                .unwrap();
+            Err(VfsError::Io)
+        }
+    }));
+    assert_eq!(
+        observe("committed")
+            .create_missing(attr, &AllowAllPolicy)
+            .unwrap_err(),
+        TerminalSlotError::Committed(VfsError::Io),
+    );
+    assert!(!root.lookup_no_follow("committed").unwrap().is_dir());
+
+    alias.mountpoint().remount_filesystem(true, |_| {}).unwrap();
+    assert!(root.is_readonly());
+    assert!(alias.mountpoint().is_readonly());
+    assert_eq!(
+        observe("rejected")
+            .create_missing(attr, &AllowAllPolicy)
+            .unwrap_err(),
+        TerminalSlotError::Rejected(VfsError::ReadOnlyFilesystem),
+    );
+    assert!(matches!(
+        root.lookup_no_follow("rejected"),
+        Err(VfsError::NotFound)
+    ));
+    alias
+        .mountpoint()
+        .remount_filesystem(false, |_| {})
+        .unwrap();
+    let created = observe("rejected")
+        .create_missing(attr, &AllowAllPolicy)
+        .unwrap();
+    assert!(root.lookup_no_follow("rejected").unwrap().ptr_eq(&created));
+}
+
 fn fixture() -> (Arc<DirNode>, Arc<ScriptedDirectory>) {
     let backend = Arc::new(ScriptedDirectory::default());
     (Arc::new(DirNode::new(backend.clone())), backend)
@@ -204,6 +310,15 @@ enum CachePolicy {
     Mixed,
 }
 
+type CreateCompletion = Box<dyn FnOnce() -> VfsResult<()> + Send>;
+
+struct OrderedCreate {
+    fs: Arc<SimpleFs>,
+    parent: crate::WeakDirEntry,
+    names: Arc<Mutex<()>>,
+    before_completion: Arc<RawSpinLock<Option<CreateCompletion>>>,
+}
+
 struct ScriptedDirectory {
     entries: RawSpinLock<HashMap<String, DirEntry>>,
     lookups: AtomicUsize,
@@ -212,6 +327,7 @@ struct ScriptedDirectory {
     fail_after_create: AtomicBool,
     policy: CachePolicy,
     generation: RawSpinLock<VfsResult<Option<u64>>>,
+    ordered_create: Option<OrderedCreate>,
 }
 
 impl Default for ScriptedDirectory {
@@ -224,6 +340,7 @@ impl Default for ScriptedDirectory {
             fail_after_create: AtomicBool::new(false),
             policy: CachePolicy::default(),
             generation: RawSpinLock::new(Ok(Some(0))),
+            ordered_create: None,
         }
     }
 }
@@ -239,7 +356,10 @@ impl NodeOps for ScriptedDirectory {
         Err(VfsError::Unsupported)
     }
     fn filesystem(&self) -> &dyn FilesystemOps {
-        &ScriptedFilesystem
+        match &self.ordered_create {
+            Some(ordered) => ordered.fs.as_ref(),
+            None => &ScriptedFilesystem,
+        }
     }
     fn sync(&self, _: bool) -> VfsResult<()> {
         Ok(())
@@ -250,6 +370,10 @@ impl NodeOps for ScriptedDirectory {
 }
 
 impl DirNodeOps for ScriptedDirectory {
+    fn ordered_namespace(&self) -> Option<&Arc<Mutex<()>>> {
+        self.ordered_create.as_ref().map(|ordered| &ordered.names)
+    }
+
     fn is_cacheable(&self) -> bool {
         !matches!(self.policy, CachePolicy::Disabled)
     }
@@ -291,6 +415,36 @@ impl DirNodeOps for ScriptedDirectory {
 }
 
 impl DirMutOps for ScriptedDirectory {
+    fn create_with_outcome(
+        &self,
+        name: ValidatedName<'_>,
+        spec: CreateSpec<'_>,
+        attr: CreateAttr,
+    ) -> VfsResult<InstalledEntry> {
+        let Some(ordered) = &self.ordered_create else {
+            return self.create(name, spec, attr).map(|entry| InstalledEntry {
+                entry,
+                status: Ok(()),
+            });
+        };
+        assert!(matches!(spec, CreateSpec::Regular));
+        let parent = ordered.parent.upgrade().unwrap();
+        let file = SimpleFile::new_regular(ordered.fs.clone(), || Ok(""));
+        let entry = DirEntry::new_file(
+            FileNode::new(file),
+            Reference::new(Some(parent), name.as_str().into()),
+        );
+        assert!(
+            self.entries
+                .lock()
+                .insert(name.as_str().into(), entry.clone())
+                .is_none()
+        );
+        let completion = ordered.before_completion.lock().take();
+        let status = completion.map_or(Ok(()), |complete| complete());
+        Ok(InstalledEntry { entry, status })
+    }
+
     fn create(
         &self,
         name: ValidatedName<'_>,

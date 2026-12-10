@@ -32,6 +32,7 @@ mod terminal;
 pub use terminal::{TerminalObservation, TerminalSlotError};
 mod options;
 mod propagation;
+mod readonly;
 
 mod unmount;
 
@@ -160,6 +161,8 @@ enum PropagationType {
 struct MountUseState {
     users: usize,
     normally_unmounted: bool,
+    // Updated only while also holding the filesystem write policy lock.
+    terminal_writers: usize,
 }
 
 /// Owns one counted mount use, released automatically on drop.
@@ -229,8 +232,12 @@ pub struct DetachedMount {
 
 impl DetachedMount {
     pub fn new(filesystem: &Filesystem, source: &str, options: MountOptions) -> Self {
-        let root = Mountpoint::new_root_with_source(filesystem, source);
-        root.set_mount_options(options);
+        let root = Mountpoint::new_with_device_source(
+            filesystem,
+            filesystem.mount_state.anonymous_device,
+            source,
+            options,
+        );
         Self::from_root(root)
     }
 
@@ -380,6 +387,7 @@ impl Mountpoint {
             "none".into(),
             state,
             lease,
+            MountOptions::default(),
         )
     }
 
@@ -390,6 +398,7 @@ impl Mountpoint {
         source: String,
         filesystem_state: Arc<FilesystemMountState>,
         filesystem_lease: Option<Arc<dyn FilesystemMountLease>>,
+        options: MountOptions,
     ) -> Arc<Self> {
         Arc::new(Self {
             root,
@@ -405,7 +414,7 @@ impl Mountpoint {
             peer_group_id: AtomicU64::new(0),
             filesystem_state,
             active_uses: RawSpinLock::new(MountUseState::default()),
-            mount_options: AtomicU8::new(MountOptions::default().encode()),
+            mount_options: AtomicU8::new(options.encode()),
             expired: AtomicBool::new(false),
             propagation: RawSpinLock::new(PropagationType::Private),
             peers: RawSpinLock::default(),
@@ -416,19 +425,23 @@ impl Mountpoint {
     }
 
     /// Creates an unattached mount with a selected filesystem device number.
-    fn new_with_device_source(fs: &Filesystem, device: u64, source: &str) -> Arc<Self> {
+    fn new_with_device_source(
+        fs: &Filesystem,
+        device: u64,
+        source: &str,
+        options: MountOptions,
+    ) -> Arc<Self> {
         let root = fs.root_dir();
         let lease = root.filesystem().mount_lease();
-        let result = Self::new_with_root_and_source(
+        Self::new_with_root_and_source(
             root,
             None,
             device,
             source.to_owned(),
             fs.mount_state.clone(),
             lease,
-        );
-        result.set_readonly(fs.is_readonly());
-        result
+            options,
+        )
     }
 
     pub fn new_root(fs: &Filesystem) -> Arc<Self> {
@@ -437,13 +450,15 @@ impl Mountpoint {
 
     /// Creates the root mountpoint with the source name exposed through mount metadata.
     pub fn new_root_with_source(fs: &Filesystem, source: &str) -> Arc<Self> {
-        Self::new_with_device_source(fs, fs.mount_state.anonymous_device, source)
+        Self::new_root_with_device_source(fs, fs.mount_state.anonymous_device, source)
     }
 
     /// Creates a root mountpoint with an explicitly selected filesystem
     /// device number.
     pub fn new_root_with_device_source(fs: &Filesystem, device: u64, source: &str) -> Arc<Self> {
-        Self::new_with_device_source(fs, device, source)
+        let mut options = MountOptions::default();
+        options.flags.set(MountFlags::READ_ONLY, fs.is_readonly());
+        Self::new_with_device_source(fs, device, source, options)
     }
 
     fn bind(source: &Location, anchor: Option<Arc<MountAnchor>>, recursive: bool) -> Arc<Self> {
@@ -454,8 +469,8 @@ impl Mountpoint {
             source.mountpoint.source.clone(),
             source.mountpoint.filesystem_state.clone(),
             source.mountpoint._filesystem_lease.clone(),
+            source.mountpoint.mount_options(),
         );
-        result.set_mount_options(source.mountpoint.mount_options());
         if recursive {
             let mut clones = Vec::new();
             Self::clone_children_from(&source.mountpoint, &result, true, Some(source), &mut clones);
@@ -472,8 +487,8 @@ impl Mountpoint {
             source.source.clone(),
             source.filesystem_state.clone(),
             source._filesystem_lease.clone(),
+            source.mount_options(),
         );
-        result.set_mount_options(source.mount_options());
         result
             .peer_group_id
             .store(source.peer_group_id(), Ordering::Release);
@@ -732,53 +747,6 @@ impl Mountpoint {
         }
     }
 
-    pub fn is_readonly(&self) -> bool {
-        self.mount_options.load(Ordering::Acquire) & MountFlags::READ_ONLY.bits() != 0
-    }
-
-    /// Returns the superblock write restriction shared across namespace copies.
-    pub fn is_filesystem_readonly(&self) -> bool {
-        self.filesystem_state.is_readonly()
-    }
-
-    /// Updates the shared VFS superblock state, not a bind mount's local flags.
-    pub fn set_filesystem_readonly(&self, readonly: bool) {
-        self.filesystem_state.set_readonly(readonly);
-    }
-
-    pub fn set_readonly(&self, readonly: bool) {
-        let bit = MountFlags::READ_ONLY.bits();
-        if readonly {
-            self.mount_options.fetch_or(bit, Ordering::AcqRel);
-        } else {
-            self.mount_options.fetch_and(!bit, Ordering::AcqRel);
-        }
-    }
-
-    /// Reads one consistent snapshot of this mount's options.
-    pub fn mount_options(&self) -> MountOptions {
-        MountOptions::decode(self.mount_options.load(Ordering::Acquire))
-    }
-
-    /// Replaces the mount's options with one atomic publication.
-    pub fn set_mount_options(&self, options: MountOptions) {
-        self.mount_options
-            .store(options.encode(), Ordering::Release);
-    }
-
-    /// Updates the options atomically. The closure may run again if a
-    /// concurrent writer changes the options before publication.
-    pub fn update_mount_options(&self, update: impl Fn(&mut MountOptions)) {
-        let mut topology = TopologyUpdate::new(self.domain());
-        self.mount_options
-            .update(Ordering::AcqRel, Ordering::Acquire, |encoded| {
-                let mut options = MountOptions::decode(encoded);
-                update(&mut options);
-                options.encode()
-            });
-        topology.changed_at(self);
-    }
-
     pub fn mark_expired(&self) -> bool {
         self.expired.swap(true, Ordering::AcqRel)
     }
@@ -889,7 +857,7 @@ impl Location {
     }
 
     pub fn is_readonly(&self) -> bool {
-        self.mountpoint.is_readonly() || self.mountpoint.is_filesystem_readonly()
+        self.mountpoint.is_effectively_readonly()
     }
 
     pub fn entry(&self) -> &DirEntry {
@@ -1322,8 +1290,7 @@ impl Location {
         }
         // Filesystem callbacks may acquire sleepable locks. Prepare the
         // unpublished mount before taking the topology lock.
-        let result = Mountpoint::new_with_device_source(fs, device, source);
-        result.set_mount_options(options);
+        let result = Mountpoint::new_with_device_source(fs, device, source, options);
         result.attach_child(self, ChildAttachment::Fresh)?;
         Ok(result)
     }
