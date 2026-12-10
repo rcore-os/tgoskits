@@ -8,12 +8,21 @@
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/vfs.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #ifndef SYS_pivot_root
 #define SYS_pivot_root __NR_pivot_root
 #endif
+
+#ifndef STATX_MNT_ID
+#define STATX_MNT_ID 0x00001000U
+#endif
+#ifndef STATX_ATTR_MOUNT_ROOT
+#define STATX_ATTR_MOUNT_ROOT 0x00002000ULL
+#endif
+#define STARRY_TMPFS_MAGIC 0x01021994UL
 
 static long pivot_root_call(const char *new_root, const char *put_old) {
     return syscall(SYS_pivot_root, new_root, put_old);
@@ -94,6 +103,111 @@ static int verify_umount_follows_stacked_mount(void) {
     return 0;
 }
 
+static int stat_mount_identity(int fd, const char *path, struct statx *st) {
+    const unsigned int mask = STATX_MNT_ID | STATX_INO;
+    int flags = *path ? 0 : AT_EMPTY_PATH;
+    if (syscall(SYS_statx, fd, path, flags, mask, st) < 0) {
+        perror("child: statx mount identity");
+        return 1;
+    }
+    if ((st->stx_mask & mask) != mask) {
+        fprintf(stderr, "child: FAIL statx did not report mount ID and inode\n");
+        return 1;
+    }
+    return 0;
+}
+
+static int verify_multicomponent_create(const struct statx *bound_root) {
+    struct statfs filesystem;
+    if (statfs("/", &filesystem) < 0) {
+        perror("child: statfs pivoted root");
+        return 1;
+    }
+    if ((unsigned long)filesystem.f_type != STARRY_TMPFS_MAGIC) {
+        fprintf(stderr, "child: FAIL pivoted root is not backed by tmpfs\n");
+        return 1;
+    }
+
+    struct statx root = {0};
+    if (stat_mount_identity(AT_FDCWD, "/", &root) != 0) {
+        return 1;
+    }
+    if (!(root.stx_attributes & STATX_ATTR_MOUNT_ROOT) ||
+        root.stx_mnt_id != bound_root->stx_mnt_id || root.stx_ino != bound_root->stx_ino) {
+        fprintf(stderr, "child: FAIL / is not the pivoted bind mount root\n");
+        return 1;
+    }
+
+    char directory[] = "/pivot-open.XXXXXX";
+    if (mkdtemp(directory) == NULL) {
+        perror("child: prepare multi-component create directory");
+        return 1;
+    }
+    char path[sizeof(directory) + sizeof("/file")];
+    snprintf(path, sizeof(path), "%s/file", directory);
+    int created = -1, reopened = -1, failed = 1;
+    struct stat absent;
+    if (lstat(path, &absent) != -1 || errno != ENOENT) {
+        fprintf(stderr, "child: FAIL create target was not missing: %s\n", path);
+        goto cleanup;
+    }
+
+    created = syscall(SYS_openat, AT_FDCWD, path,
+                      O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW, 0600);
+    if (created < 0) {
+        perror("child: openat multi-component path after pivot");
+        goto cleanup;
+    }
+    const char payload[] = "pivot-open";
+    if (write(created, payload, sizeof(payload) - 1) != (ssize_t)(sizeof(payload) - 1)) {
+        fprintf(stderr, "child: FAIL write pivoted file\n");
+        goto cleanup;
+    }
+    reopened = open(path, O_RDONLY | O_NOFOLLOW);
+    if (reopened < 0) {
+        perror("child: reopen pivoted file");
+        goto cleanup;
+    }
+    struct statx first = {0}, second = {0};
+    if (stat_mount_identity(created, "", &first) != 0 ||
+        stat_mount_identity(reopened, "", &second) != 0) {
+        goto cleanup;
+    }
+    if (first.stx_mnt_id != root.stx_mnt_id ||
+        second.stx_mnt_id != first.stx_mnt_id || second.stx_ino != first.stx_ino) {
+        fprintf(stderr, "child: FAIL created or reopened object is not on the pivoted mount\n");
+        goto cleanup;
+    }
+    char data[sizeof(payload)];
+    if (read(reopened, data, sizeof(data)) != (ssize_t)(sizeof(payload) - 1) ||
+        memcmp(data, payload, sizeof(payload) - 1) != 0) {
+        fprintf(stderr, "child: FAIL read back pivoted file contents\n");
+        goto cleanup;
+    }
+    failed = 0;
+
+cleanup:
+    if (reopened >= 0 && close(reopened) < 0) {
+        perror("child: close reopened pivoted file");
+        failed = 1;
+    }
+    if (created >= 0) {
+        if (close(created) < 0) {
+            perror("child: close created pivoted file");
+            failed = 1;
+        }
+        if (unlink(path) < 0) {
+            perror("child: unlink created pivoted file");
+            failed = 1;
+        }
+    }
+    if (rmdir(directory) < 0) {
+        perror("child: remove multi-component create directory");
+        failed = 1;
+    }
+    return failed;
+}
+
 static int child_body(void) {
     if (unshare(CLONE_NEWNS) < 0) {
         perror("child: unshare(CLONE_NEWNS)");
@@ -133,6 +247,11 @@ static int child_body(void) {
     if (mount_count_after != mount_count_before + 1) {
         fprintf(stderr, "child: FAIL self-bind mountinfo count %d -> %d\n",
                 mount_count_before, mount_count_after);
+        return 1;
+    }
+    /* The self-bind shares its source inode and device, but has its own mount ID. */
+    struct statx bound_root = {0};
+    if (stat_mount_identity(AT_FDCWD, "/tmp/chroot", &bound_root) != 0) {
         return 1;
     }
 
@@ -177,7 +296,7 @@ static int child_body(void) {
         return 1;
     }
 
-    return 0;
+    return verify_multicomponent_create(&bound_root);
 }
 
 int main(void) {
