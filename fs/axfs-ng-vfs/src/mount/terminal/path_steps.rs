@@ -164,7 +164,7 @@ pub struct TerminalSymlink<'a> {
     target: String,
 }
 
-impl TerminalSymlink<'_> {
+impl<'a> TerminalSymlink<'a> {
     /// The actual text read from the selected backing object.
     pub fn target(&self) -> &str {
         &self.target
@@ -176,10 +176,37 @@ impl TerminalSymlink<'_> {
         self.target == "." || supports_relative_path(&self.target)
     }
 
+    /// Records the root actually selected for this absolute link expansion.
+    /// Use only after the walker applies its ordinary-link, search, and
+    /// resolve checks and executes the IN_ROOT root component. No path or
+    /// mount is looked up here.
+    pub fn into_in_root_step(
+        self,
+        selected_root: &Location,
+    ) -> Result<TerminalPathStep<'a>, TerminalSlotError> {
+        if self.scope.root_policy != RootPolicy::InRoot || !supports_absolute_target(&self.target) {
+            return Err(TerminalSlotError::Unsupported);
+        }
+        if !selected_root.ptr_eq(self.scope.start.location()) {
+            return Err(TerminalSlotError::Reobserve);
+        }
+        Ok(TerminalPathStep::FollowInRoot(TerminalInRootSymlink {
+            link: self,
+            root: selected_root.clone(),
+        }))
+    }
+
     fn slot(&self) -> TerminalBinding<'_> {
         let name = ValidatedName::parse(&self.name).expect("previously validated name");
         (&self.parent, name, &self.link)
     }
+}
+
+/// An ordinary absolute link read and the IN_ROOT selection of its root.
+/// Constructed only by [`TerminalSymlink::into_in_root_step`].
+pub struct TerminalInRootSymlink<'a> {
+    link: TerminalSymlink<'a>,
+    root: Location,
 }
 
 /// An ordinary parent operation that observed the reverse of a descent.
@@ -240,8 +267,15 @@ impl TerminalAscent {
 pub enum TerminalPathStep<'a> {
     Descend(TerminalAncestor<'a>),
     Follow(TerminalSymlink<'a>),
+    FollowInRoot(TerminalInRootSymlink<'a>),
     Ascend(TerminalAscent),
     CrossMount(TerminalMountCrossing),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RootPolicy {
+    RelativeOnly,
+    InRoot,
 }
 
 /// One relative request from a namespace root or an observed selected start.
@@ -250,6 +284,7 @@ pub struct TerminalPathScope<'a> {
     pub(super) namespace: &'a MountNamespace,
     pub(super) start: AncestorStart<'a>,
     request: &'a str,
+    root_policy: RootPolicy,
 }
 
 impl<'a> TerminalPathScope<'a> {
@@ -259,7 +294,12 @@ impl<'a> TerminalPathScope<'a> {
         root: &'a Location,
         request: &'a str,
     ) -> Result<Self, TerminalSlotError> {
-        Self::new(namespace, AncestorStart::NamespaceRoot(root), request)
+        Self::new(
+            namespace,
+            AncestorStart::NamespaceRoot(root),
+            request,
+            RootPolicy::RelativeOnly,
+        )
     }
 
     /// Records a relative request from a pinned, uncovered selected directory.
@@ -267,13 +307,32 @@ impl<'a> TerminalPathScope<'a> {
         start: TerminalStart<'a>,
         request: &'a str,
     ) -> Result<Self, TerminalSlotError> {
-        Self::new(start.namespace, AncestorStart::Selected(start), request)
+        Self::new(
+            start.namespace,
+            AncestorStart::Selected(start),
+            request,
+            RootPolicy::RelativeOnly,
+        )
+    }
+
+    /// Records an IN_ROOT request from the exact pinned logical root selected
+    /// by the walk's snapshot. Do not use for BENEATH or unscoped requests.
+    /// This supports a relative initial request; only an observed ordinary
+    /// absolute link can reset it to this root later.
+    pub fn in_root(start: TerminalStart<'a>, request: &'a str) -> Result<Self, TerminalSlotError> {
+        Self::new(
+            start.namespace,
+            AncestorStart::Selected(start),
+            request,
+            RootPolicy::InRoot,
+        )
     }
 
     fn new(
         namespace: &'a MountNamespace,
         start: AncestorStart<'a>,
         request: &'a str,
+        root_policy: RootPolicy,
     ) -> Result<Self, TerminalSlotError> {
         if !supports_relative_path(request) || request.rsplit('/').next() == Some("..") {
             return Err(TerminalSlotError::Unsupported);
@@ -282,6 +341,7 @@ impl<'a> TerminalPathScope<'a> {
             namespace,
             start,
             request,
+            root_policy,
         })
     }
 
@@ -298,7 +358,9 @@ impl<'a> TerminalPathScope<'a> {
             && steps.iter().any(|step| {
                 matches!(
                     step,
-                    TerminalPathStep::Follow(_) | TerminalPathStep::Ascend(_)
+                    TerminalPathStep::Follow(_)
+                        | TerminalPathStep::FollowInRoot(_)
+                        | TerminalPathStep::Ascend(_)
                 )
             })
         {
@@ -334,13 +396,27 @@ impl<'a> TerminalPathScope<'a> {
                     bindings.push(TerminalPathBinding::plain(binding));
                     directory = binding.2;
                 }
-                TerminalPathStep::Follow(link) => {
+                TerminalPathStep::Follow(link)
+                | TerminalPathStep::FollowInRoot(TerminalInRootSymlink { link, .. }) => {
                     let binding = link.slot();
                     check_binding(binding, directory, input)?;
                     if !core::ptr::addr_eq(self, link.scope) {
                         return Err(TerminalSlotError::Reobserve);
                     }
-                    if !link.supports_relative_target() {
+                    if let TerminalPathStep::FollowInRoot(reset) = step {
+                        if self.root_policy != RootPolicy::InRoot
+                            || !supports_absolute_target(link.target())
+                        {
+                            return Err(TerminalSlotError::Unsupported);
+                        }
+                        if !reset.root.ptr_eq(self.start.location()) {
+                            return Err(TerminalSlotError::Reobserve);
+                        }
+                        directory = self.start.location();
+                        // Only the descent cursor resets. Every previously
+                        // consumed binding still has to be reserved.
+                        descents.clear();
+                    } else if !link.supports_relative_target() {
                         return Err(TerminalSlotError::Unsupported);
                     }
                     used_relative_step = true;
@@ -383,8 +459,13 @@ impl<'a> TerminalPathScope<'a> {
     }
 }
 
-// No root resets or trailing separators/dots. A ".." is only interpreted
-// during replay, where it must reverse an actual, still-unpaired descent.
+fn supports_absolute_target(target: &str) -> bool {
+    let relative = target.trim_start_matches('/');
+    target.starts_with('/') && (relative.is_empty() || supports_relative_path(relative))
+}
+
+// No trailing separators/dots. A ".." is only interpreted during replay,
+// where it must reverse an actual, still-unpaired descent.
 fn supports_relative_path(path: &str) -> bool {
     !path.is_empty()
         && path != "."

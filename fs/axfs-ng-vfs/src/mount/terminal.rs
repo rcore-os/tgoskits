@@ -15,8 +15,8 @@ use crate::{
 
 mod path_steps;
 pub use path_steps::{
-    TerminalAscent, TerminalComponent, TerminalMountCrossing, TerminalPathScope, TerminalPathStep,
-    TerminalSymlink,
+    TerminalAscent, TerminalComponent, TerminalInRootSymlink, TerminalMountCrossing,
+    TerminalPathScope, TerminalPathStep, TerminalSymlink,
 };
 
 /// Result classes for an operation on an observed terminal slot.

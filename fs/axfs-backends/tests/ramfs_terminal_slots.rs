@@ -195,6 +195,75 @@ fn relative_link_walk_reserves_its_bindings_through_terminal_creation() {
 }
 
 #[test]
+fn in_root_absolute_link_uses_the_selected_root_and_keeps_prior_bindings() {
+    let namespace_root = Mountpoint::new_root(&tmpfs()).root_location();
+    let logical = namespace_root
+        .create("logical", CreateSpec::Directory, ATTR)
+        .unwrap();
+    let other = namespace_root
+        .create("landing", CreateSpec::Directory, ATTR)
+        .unwrap();
+    let landing = logical
+        .create("landing", CreateSpec::Directory, ATTR)
+        .unwrap();
+    let via = logical.create("via", CreateSpec::Directory, ATTR).unwrap();
+    let link = via
+        .create("link", CreateSpec::Symlink { target: "/landing" }, ATTR)
+        .unwrap();
+    let namespace = MountNamespace::from_location(&namespace_root);
+    let pin = PinnedLocation::new(logical.clone()).unwrap();
+    let selected = namespace.observe_terminal_start(&pin).unwrap();
+    let relative_only = TerminalPathScope::observed_start(selected, "via/link/new").unwrap();
+    assert!(matches!(
+        TerminalComponent::lookup(&via, "link")
+            .unwrap()
+            .read_ordinary_symlink(&relative_only)
+            .unwrap()
+            .unwrap()
+            .into_in_root_step(&logical),
+        Err(TerminalSlotError::Unsupported)
+    ));
+
+    let scope = TerminalPathScope::in_root(selected, "via/link/new").unwrap();
+    let down_via = TerminalAncestor::lookup(&logical, "via").unwrap();
+    let component = TerminalComponent::lookup(down_via.child(), "link").unwrap();
+    assert!(component.location().ptr_eq(&link));
+    let read = component.read_ordinary_symlink(&scope).unwrap().unwrap();
+    assert_eq!(read.target(), "/landing");
+    let down_landing =
+        TerminalAncestor::lookup(pin.location(), read.target().strip_prefix('/').unwrap()).unwrap();
+    let trace = [
+        TerminalPathStep::Descend(down_via),
+        read.into_in_root_step(pin.location()).unwrap(),
+        TerminalPathStep::Descend(down_landing),
+    ];
+    let during_create = ParentPolicy(|parent: &Location, _: NodePermission| {
+        assert!(parent.ptr_eq(&landing));
+        assert_eq!(
+            logical.rename("via", &logical, "moved"),
+            Err(VfsError::ResourceBusy)
+        );
+        assert_eq!(via.unlink("link", false), Err(VfsError::ResourceBusy));
+        Ok(())
+    });
+    let installed = namespace
+        .terminal_observation(&landing, "new", None)
+        .unwrap()
+        .with_path_steps(&scope, &trace)
+        .create_missing(ATTR, &during_create)
+        .unwrap();
+    assert!(
+        installed
+            .location()
+            .ptr_eq(&landing.lookup_no_follow("new").unwrap())
+    );
+    assert!(matches!(
+        other.lookup_no_follow("new"),
+        Err(VfsError::NotFound)
+    ));
+}
+
+#[test]
 fn terminal_parent_step_reverses_the_observed_descent_and_keeps_it_reserved() {
     let root = Mountpoint::new_root(&tmpfs()).root_location();
     let a = root.create("a", CreateSpec::Directory, ATTR).unwrap();
