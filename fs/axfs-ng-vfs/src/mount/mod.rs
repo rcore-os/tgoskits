@@ -6,14 +6,11 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use core::{
-    any::Any,
-    iter,
-    ops::Deref,
-    sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
-    time::Duration,
-};
+use core::{any::Any, iter, ops::Deref, time::Duration};
 
+#[cfg(not(target_has_atomic = "64"))]
+use ax_atomic::AtomicExt;
+use ax_atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use hashbrown::HashMap;
 use inherit_methods_macro::inherit_methods;
 
@@ -764,11 +761,12 @@ impl Mountpoint {
     /// concurrent writer changes the options before publication.
     pub fn update_mount_options(&self, update: impl Fn(&mut MountOptions)) {
         let mut topology = TopologyUpdate::new(self.domain());
-        self.mount_options
-            .update(Ordering::AcqRel, Ordering::Acquire, |encoded| {
+        let _ = self
+            .mount_options
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |encoded| {
                 let mut options = MountOptions::decode(encoded);
                 update(&mut options);
-                options.encode()
+                Some(options.encode())
             });
         topology.changed_at(self);
     }
@@ -1449,10 +1447,9 @@ mod tests {
         boxed::Box,
         string::{String, ToString},
     };
-    use core::{
-        any::Any,
-        sync::atomic::{AtomicUsize, Ordering},
-    };
+    use core::any::Any;
+
+    use ax_atomic::{AtomicUsize, Ordering};
 
     use super::*;
     use crate::StatFs;

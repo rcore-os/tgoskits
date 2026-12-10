@@ -221,7 +221,7 @@ fn loongson_uart0_window(uart: MmioUart, pages: &core::ops::Range<usize>) -> boo
         && pages == &LOONGSON_UART0_PAGE
 }
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
 pub(crate) fn primary_init_early(params: PrimaryCpuInitInfo) {
     prepare_primary(params, None);
     finish_primary();

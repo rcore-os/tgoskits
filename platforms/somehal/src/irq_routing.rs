@@ -1,8 +1,12 @@
-#![cfg(any(test, target_arch = "loongarch64", target_arch = "riscv64"))]
+#![cfg(any(
+    test,
+    target_arch = "loongarch64",
+    any(target_arch = "riscv32", target_arch = "riscv64")
+))]
 
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
 use crate::irq::{CPU_LOCAL_IRQ_DOMAIN, IrqSource};
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
 use crate::irq::{HwIrq, IrqError, IrqId};
 
 #[cfg(any(test, target_arch = "loongarch64"))]
@@ -114,22 +118,22 @@ pub(super) const fn external_vector_failure_policy(err: IrqError) -> ExternalVec
     }
 }
 
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
 pub(crate) const RISCV_INTERRUPT_BIT: usize = 1usize << (usize::BITS as usize - 1);
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
 pub(crate) const RISCV_S_SOFT_CAUSE: usize = 1;
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
 pub(crate) const RISCV_S_TIMER_CAUSE: usize = 5;
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
 pub(crate) const RISCV_S_EXT_CAUSE: usize = 9;
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
 pub(crate) const RISCV_S_SOFT_IRQ: usize = RISCV_INTERRUPT_BIT | RISCV_S_SOFT_CAUSE;
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
 pub(crate) const RISCV_S_TIMER_IRQ: usize = RISCV_INTERRUPT_BIT | RISCV_S_TIMER_CAUSE;
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
 pub(crate) const RISCV_S_EXT_IRQ: usize = RISCV_INTERRUPT_BIT | RISCV_S_EXT_CAUSE;
 
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RiscvTrapIrq {
     Timer,
@@ -139,7 +143,7 @@ pub(crate) enum RiscvTrapIrq {
     BareSource(usize),
 }
 
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
 pub(crate) fn classify_riscv_trap(raw: usize) -> RiscvTrapIrq {
     if raw & RISCV_INTERRUPT_BIT == 0 {
         return RiscvTrapIrq::BareSource(raw);
@@ -153,7 +157,7 @@ pub(crate) fn classify_riscv_trap(raw: usize) -> RiscvTrapIrq {
     }
 }
 
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
 pub(crate) fn riscv_cpu_local_hwirq_is_runtime_irq(hwirq: HwIrq) -> bool {
     matches!(
         hwirq.0 as usize,
@@ -161,14 +165,14 @@ pub(crate) fn riscv_cpu_local_hwirq_is_runtime_irq(hwirq: HwIrq) -> bool {
     )
 }
 
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
 pub(crate) fn riscv_cpu_local_irq_from_raw(raw: usize) -> Option<IrqId> {
     let cause = raw & !RISCV_INTERRUPT_BIT;
     let hwirq = HwIrq(u32::try_from(cause).ok()?);
     riscv_cpu_local_hwirq_is_runtime_irq(hwirq).then_some(IrqId::new(CPU_LOCAL_IRQ_DOMAIN, hwirq))
 }
 
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
 pub(crate) fn riscv_local_irq_raw(irq: IrqId) -> Result<usize, IrqError> {
     if irq.domain != CPU_LOCAL_IRQ_DOMAIN || !riscv_cpu_local_hwirq_is_runtime_irq(irq.hwirq) {
         return Err(IrqError::InvalidIrq);
@@ -176,7 +180,7 @@ pub(crate) fn riscv_local_irq_raw(irq: IrqId) -> Result<usize, IrqError> {
     Ok(RISCV_INTERRUPT_BIT | irq.hwirq.0 as usize)
 }
 
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
 pub(crate) fn riscv_plic_hwirq_from_source(
     source: usize,
     source_count: usize,
@@ -188,7 +192,7 @@ pub(crate) fn riscv_plic_hwirq_from_source(
     Ok(HwIrq(source))
 }
 
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
 pub(crate) fn riscv_source_from_plic_hwirq(
     hwirq: HwIrq,
     source_count: usize,
@@ -200,7 +204,7 @@ pub(crate) fn riscv_source_from_plic_hwirq(
     Ok(source)
 }
 
-#[cfg(any(test, target_arch = "riscv64"))]
+#[cfg(any(test, any(target_arch = "riscv32", target_arch = "riscv64")))]
 pub(crate) fn riscv_resolve_controller_line(
     source: IrqSource,
     is_plic_domain: impl FnOnce() -> bool,

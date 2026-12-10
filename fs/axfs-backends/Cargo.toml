@@ -30,3 +30,13 @@ rsext4 = { workspace = true, optional = true }
 [target.'cfg(not(target_os = "none"))'.dev-dependencies]
 ax-block = { workspace = true, features = ["host-test", "write-zeroes"] }
 ax-runtime = { path = "../../os/arceos/modules/axruntime", features = ["host-test"] }
+
+[target.'cfg(target_has_atomic = "64")'.dependencies]
+ax-atomic.workspace = true
+
+[target.'cfg(all(not(target_has_atomic = "64"), any(target_os = "linux", target_os = "android")))'.dependencies]
+ax-atomic = { workspace = true, features = ["fallback"] }
+
+[target.'cfg(all(not(target_has_atomic = "64"), not(any(target_os = "linux", target_os = "android"))))'.dependencies]
+ax-atomic = { workspace = true, features = ["single-core"] }
+

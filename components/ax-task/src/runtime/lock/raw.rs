@@ -7,8 +7,9 @@ use core::{
     mem::ManuallyDrop,
     ops::{Deref, DerefMut},
     ptr::NonNull,
-    sync::atomic::{AtomicUsize, Ordering},
 };
+
+use ax_atomic::{AtomicUsize, Ordering};
 
 /// A FIFO raw ticket lock used only inside `ax-task`.
 #[derive(Debug)]

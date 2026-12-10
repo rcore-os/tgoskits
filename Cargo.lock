@@ -478,6 +478,7 @@ dependencies = [
  "arceos-cpu-tests",
  "arceos-test-build",
  "ax-alloc",
+ "ax-atomic",
  "ax-block",
  "ax-cpu",
  "ax-driver",
@@ -793,6 +794,7 @@ dependencies = [
 name = "ax-alloc"
 version = "0.9.2"
 dependencies = [
+ "ax-atomic",
  "ax-crate-interface",
  "ax-memory-addr",
  "ax-percpu",
@@ -838,10 +840,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ax-atomic"
+version = "0.1.0"
+dependencies = [
+ "portable-atomic",
+]
+
+[[package]]
 name = "ax-block"
 version = "0.1.0"
 dependencies = [
  "atomic-waker",
+ "ax-atomic",
  "ax-lazyinit",
  "ax-runtime",
  "ax-sync",
@@ -1051,6 +1061,7 @@ dependencies = [
 name = "ax-fs-ng"
 version = "0.11.2"
 dependencies = [
+ "ax-atomic",
  "ax-block",
  "ax-io",
  "ax-lazyinit",
@@ -1090,6 +1101,7 @@ name = "ax-hal"
 version = "0.8.4"
 dependencies = [
  "ax-alloc",
+ "ax-atomic",
  "ax-config",
  "ax-cpu",
  "ax-lazyinit",
@@ -1148,6 +1160,7 @@ version = "0.5.1"
 name = "ax-libc"
 version = "0.5.41"
 dependencies = [
+ "ax-atomic",
  "ax-driver",
  "ax-hal",
  "ax-io",
@@ -1200,6 +1213,7 @@ name = "ax-mm"
 version = "0.8.4"
 dependencies = [
  "ax-alloc",
+ "ax-atomic",
  "ax-cpu",
  "ax-hal",
  "ax-lazyinit",
@@ -1217,6 +1231,7 @@ version = "0.13.6"
 dependencies = [
  "async-channel",
  "async-trait",
+ "ax-atomic",
  "ax-hal",
  "ax-io",
  "ax-lazyinit",
@@ -1247,6 +1262,7 @@ dependencies = [
 name = "ax-percpu"
 version = "0.4.24"
 dependencies = [
+ "ax-atomic",
  "ax-lazyinit",
  "ax-percpu-macros",
  "cpu-local",
@@ -1266,6 +1282,7 @@ dependencies = [
 name = "ax-plat"
 version = "0.15.0"
 dependencies = [
+ "ax-atomic",
  "ax-crate-interface",
  "ax-lazyinit",
  "ax-memory-addr",
@@ -1323,6 +1340,7 @@ name = "ax-runtime"
 version = "0.13.5"
 dependencies = [
  "ax-alloc",
+ "ax-atomic",
  "ax-block",
  "ax-config",
  "ax-cpu",
@@ -1379,6 +1397,7 @@ version = "0.7.5"
 dependencies = [
  "ax-alloc",
  "ax-api",
+ "ax-atomic",
  "ax-driver",
  "ax-hal",
  "ax-io",
@@ -1396,6 +1415,7 @@ dependencies = [
 name = "ax-sync"
 version = "0.6.0"
 dependencies = [
+ "ax-atomic",
  "ax-crate-interface",
  "lock_api",
 ]
@@ -1404,6 +1424,7 @@ dependencies = [
 name = "ax-task"
 version = "0.8.4"
 dependencies = [
+ "ax-atomic",
  "ax-sched",
  "axpanic",
  "cfg-if",
@@ -1541,6 +1562,7 @@ dependencies = [
 name = "axfs-backends"
 version = "0.1.0"
 dependencies = [
+ "ax-atomic",
  "ax-block",
  "ax-fs-ng",
  "ax-runtime",
@@ -1558,6 +1580,7 @@ dependencies = [
 name = "axfs-ng-vfs"
 version = "0.8.1"
 dependencies = [
+ "ax-atomic",
  "ax-crate-interface",
  "ax-sync",
  "bitflags 2.13.2",
@@ -1572,6 +1595,7 @@ dependencies = [
 name = "axfs-ramfs"
 version = "0.1.0"
 dependencies = [
+ "ax-atomic",
  "ax-sync",
  "axfs-ng-vfs",
  "hashbrown 0.16.1",
@@ -1634,6 +1658,7 @@ name = "axplat-dyn"
 version = "0.10.4"
 dependencies = [
  "anyhow",
+ "ax-atomic",
  "ax-cpu",
  "ax-driver",
  "ax-lazyinit",
@@ -4617,6 +4642,7 @@ checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
 name = "irq-framework"
 version = "0.5.0"
 dependencies = [
+ "ax-atomic",
  "thiserror 2.0.21",
 ]
 
@@ -5831,9 +5857,9 @@ dependencies = [
 
 [[package]]
 name = "ostool"
-version = "0.32.0"
+version = "0.32.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cfcad4c810374799bff42e1b96d0dabc734e3175c8db4264e57f066a451849f3"
+checksum = "7fd42b0b828b4840caf2cfe27e30ed7da62b38d838879ff70083a792e4b41925"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6932,6 +6958,7 @@ name = "rdrive"
 version = "0.25.0"
 dependencies = [
  "acpi",
+ "ax-atomic",
  "ax-crate-interface",
  "ax-lazyinit",
  "ax-sync",
@@ -9561,6 +9588,7 @@ dependencies = [
 name = "virtio-gpu"
 version = "0.1.0"
 dependencies = [
+ "ax-atomic",
  "bitflags 2.13.2",
  "log",
  "rdif-display",

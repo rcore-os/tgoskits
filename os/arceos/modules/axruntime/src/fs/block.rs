@@ -1,10 +1,8 @@
 use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
-use core::{
-    sync::atomic::{AtomicUsize, Ordering},
-    time::Duration,
-};
+use core::time::Duration;
 
 use ax_alloc::UsageKind;
+use ax_atomic::{AtomicUsize, Ordering};
 use ax_block::{
     BlockError, BlockResult,
     block::runtime::{BlockIrqAction, BlockIrqSource, RdifBlockDevice, RdifBlockGroup},

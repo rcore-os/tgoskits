@@ -19,7 +19,7 @@ pub use riscv::register::sstatus::{self, FS, Sstatus};
 #[cfg(kernel_tls)]
 pub use super::asm::{read_thread_pointer, write_thread_pointer};
 pub use super::{
-    context::FpState,
+    current::context::FpState,
     local_state::{CpuEntryState, TaskEntryState},
 };
 

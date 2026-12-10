@@ -336,7 +336,7 @@ impl ActiveIrq {
     /// The returned claim captures the PLIC context that performed the claim;
     /// callers must eventually pass its parts to
     /// [`complete_deferred_riscv_plic_claim`].
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
     pub fn defer_riscv_plic_completion(&mut self) -> Option<RiscvPlicClaim> {
         crate::arch::take_plic_claim(&mut self.inner)
             .map(|(context, source)| RiscvPlicClaim { context, source })
@@ -344,14 +344,14 @@ impl ActiveIrq {
 }
 
 /// A detached RISC-V PLIC claim whose completion may run on another CPU.
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
 #[derive(Debug, Eq, PartialEq)]
 pub struct RiscvPlicClaim {
     context: usize,
     source: core::num::NonZeroU32,
 }
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
 impl RiscvPlicClaim {
     /// Returns the claimed physical PLIC source.
     pub const fn source(&self) -> u32 {
@@ -365,7 +365,7 @@ impl RiscvPlicClaim {
 }
 
 /// Completes a detached RISC-V PLIC claim in its original context.
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
 pub fn complete_deferred_riscv_plic_claim(context: usize, source: u32) -> Result<(), IrqError> {
     let source = core::num::NonZeroU32::new(source).ok_or(IrqError::InvalidIrq)?;
     if crate::arch::complete_deferred_plic_claim(context, source) {
@@ -502,7 +502,7 @@ pub fn irq_setup_by_fdt(irq_parent: DeviceId, irq_cell: &[u32]) -> Result<IrqId,
     setup_irq_by_fdt(irq_parent, irq_cell)
 }
 
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
 pub fn irq_setup_by_fdt(irq_parent: DeviceId, irq_cell: &[u32]) -> Result<IrqId, IrqError> {
     setup_irq_by_fdt(irq_parent, irq_cell)
 }
@@ -514,7 +514,7 @@ pub fn irq_setup_by_fdt(irq_parent: DeviceId, irq_cell: &[u32]) -> Result<IrqId,
 
 #[cfg(not(any(
     target_arch = "aarch64",
-    target_arch = "riscv64",
+    any(target_arch = "riscv32", target_arch = "riscv64"),
     target_arch = "loongarch64"
 )))]
 pub fn irq_setup_by_fdt(irq_parent: DeviceId, irq_cell: &[u32]) -> Result<IrqId, IrqError> {

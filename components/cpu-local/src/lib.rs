@@ -5,7 +5,10 @@
 extern crate std;
 
 mod area;
-#[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    any(target_arch = "riscv32", target_arch = "riscv64")
+))]
 mod cpu_entry;
 mod error;
 mod identity;

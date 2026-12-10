@@ -16,7 +16,7 @@ pub fn init_trap() {
 
 /// Returns the current running address of the supervisor boot vector.
 pub fn boot_vector() -> usize {
-    super::entry::boot::vector()
+    super::current::entry::boot::vector()
 }
 
 /// Installs the supervisor boot vector in direct mode.

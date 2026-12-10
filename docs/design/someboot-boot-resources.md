@@ -55,7 +55,7 @@ LoongArch 的 someboot 在首次退出 Boot Services 前安装交接记录槽，
 | `BOOT_ENTROPY` | `prepare_primary` 一次性保存已读出的 EFI RNG 或 FDT seed，运行时读取种子副本 | 协议守卫在读出 seed 后即释放。主核在打开最终分页和启动次核前完成写入。[启动熵](../../platforms/someboot/src/entropy.rs) |
 | `BOOT_TABLE` | 主核完成启动页表后保存根，RISC-V 在分页前读取该值，分页后读本核 `satp` | 各架构按既有屏障和次核启动记录发布页表地址。[启动页表](../../platforms/someboot/src/mem/mmu.rs) |
 | `MEMORY_MAP` | 主核登记固件与保留页，启动分配与内存接管期间仍可更新 | 更新前收回旧借用。全表在主核完成接管后冻结，次核再读取。[启动内存](../../platforms/someboot/src/mem/mod.rs) |
-| RISC-V `TIMEBASE_FREQ` | 主核建立最终 FDT 后、打开分页前读取时钟频率 | 计时器读取已冻结的频率，架构启动顺序先于次核读访问。[RISC-V 入口](../../platforms/someboot/src/arch/riscv64/entry.rs) |
+| RISC-V `TIMEBASE_FREQ` | 主核建立最终 FDT 后、打开分页前读取时钟频率 | 计时器读取已冻结的频率，架构启动顺序先于次核读访问。[RISC-V 入口](../../platforms/someboot/src/arch/riscv/riscv64/entry.rs) |
 | `EFI_RUNTIME_TABLE` | Boot Services 退出且虚拟映射交接完成后保存表地址。LoongArch 继承路径复用已验证地址 | `FirmwareBootContext` 消费前关闭所有借出的协议，之后只发布保留表地址。somehal 在主核最终映射中登记运行时表。[EFI 入口](../../platforms/someboot/src/efi_stub/mod.rs) |
 | `PENDING`、`PUBLISHED`、`OWNED`、`CLAIMED` | 主核先登记 EFI 归档，再完成页保留并发布描述。主核在平台初始化时领取一次 | 查询返回值副本。唯一归档句柄移入 somehal，字节借用随句柄结束。归档消费和回收状态由 somehal 同步。[初始归档](../../platforms/someboot/src/boot_payload/mod.rs) |
 | `BOOT_ARENA` | 主核先准备资源和初始内容，再写入资源池。EFI 启动阶段可查询快照，平台初始化时移走整个池 | 固件调用发生在资源池写入之前。查询复制记录，移交取得池的所有权。资源池恢复先在临时值中校验完整布局。[资源池](../../platforms/someboot/src/boot_resources/allocation.rs) |

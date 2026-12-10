@@ -56,7 +56,7 @@ F: drivers/blk/starfive-jh7110-dwmmc/
 F: drivers/ax-driver/src/block/
 F: os/arceos/api/arceos_posix_api/
 F: os/arceos/ulib/axlibc/
-F: components/axcpu/src/arch/riscv64/
+F: components/axcpu/src/arch/riscv/
 F: virtualization/axvm/src/arch/riscv64/
 F: virtualization/riscv_vplic/
 F: virtualization/riscv-h/

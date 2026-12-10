@@ -67,7 +67,7 @@ cfg_if::cfg_if! {
     } else if #[cfg(target_arch = "aarch64")] {
         const TCB_SIZE: usize = 0;
         const GAP_ABOVE_TP: usize = 16;
-    } else if #[cfg(target_arch = "riscv64")] {
+    } else if #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))] {
         const TCB_SIZE: usize = 0;
         const GAP_ABOVE_TP: usize = 0;
     } else if #[cfg(target_arch = "loongarch64")] {
@@ -146,7 +146,7 @@ fn static_tls_offset() -> usize {
         0
     } else if cfg!(any(
         target_arch = "aarch64",
-        target_arch = "riscv64",
+        any(target_arch = "riscv32", target_arch = "riscv64"),
         target_arch = "loongarch64"
     )) {
         TCB_SIZE + GAP_ABOVE_TP
@@ -160,7 +160,7 @@ fn tp_offset() -> usize {
         static_tls_size()
     } else if cfg!(any(
         target_arch = "aarch64",
-        target_arch = "riscv64",
+        any(target_arch = "riscv32", target_arch = "riscv64"),
         target_arch = "loongarch64"
     )) {
         TCB_SIZE
@@ -174,7 +174,7 @@ fn tls_area_size() -> usize {
         static_tls_size() + TCB_SIZE
     } else if cfg!(any(
         target_arch = "aarch64",
-        target_arch = "riscv64",
+        any(target_arch = "riscv32", target_arch = "riscv64"),
         target_arch = "loongarch64"
     )) {
         TCB_SIZE + GAP_ABOVE_TP + static_tls_size()

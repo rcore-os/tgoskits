@@ -50,12 +50,12 @@ const _: () = {
     assert!(ABI_VERSION_OFFSET == 4);
     assert!(RECORD_SIZE_OFFSET == 6);
     assert!(HART_ID_OFFSET == 8);
-    assert!(CPU_META_PADDR_OFFSET == 16);
-    assert!(EARLY_TRAP_CAUSE_OFFSET == 24);
-    assert!(EARLY_TRAP_PC_OFFSET == 32);
-    assert!(EARLY_TRAP_VALUE_OFFSET == 40);
-    assert!(RECORD_SIZE == 48);
-    assert!(STACK_SIZE == 48);
+    assert!(CPU_META_PADDR_OFFSET == HART_ID_OFFSET + size_of::<usize>());
+    assert!(EARLY_TRAP_CAUSE_OFFSET == CPU_META_PADDR_OFFSET + size_of::<usize>());
+    assert!(EARLY_TRAP_PC_OFFSET == EARLY_TRAP_CAUSE_OFFSET + size_of::<usize>());
+    assert!(EARLY_TRAP_VALUE_OFFSET == EARLY_TRAP_PC_OFFSET + size_of::<usize>());
+    assert!(RECORD_SIZE == EARLY_TRAP_VALUE_OFFSET + size_of::<usize>());
+    assert!(STACK_SIZE == (RECORD_SIZE + STACK_ALIGNMENT - 1) & !(STACK_ALIGNMENT - 1));
 };
 
 impl CpuBootInfoV1 {

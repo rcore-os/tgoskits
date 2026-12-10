@@ -1,0 +1,26 @@
+[package]
+name = "ax-atomic"
+version = "0.1.0"
+repository = "https://github.com/rcore-os/tgoskits"
+edition.workspace = true
+license = "Apache-2.0"
+description = "Atomic types for targets without native 64-bit atomics."
+keywords = ["atomic", "no-std", "riscv32"]
+categories = ["no-std", "hardware-support"]
+
+[target.'cfg(not(target_has_atomic = "64"))'.dependencies]
+portable-atomic = { version = "1", default-features = false, features = ["fallback"], optional = true }
+
+[features]
+default = []
+fallback = ["portable-atomic", "portable-atomic/fallback"]
+single-core = [
+    "portable-atomic",
+    "portable-atomic/unsafe-assume-single-core",
+    "portable-atomic/s-mode",
+]
+smp = [
+    "portable-atomic",
+    "portable-atomic/unsafe-assume-privileged",
+    "portable-atomic/s-mode",
+]

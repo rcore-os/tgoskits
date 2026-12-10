@@ -58,7 +58,7 @@ mmio-api = {workspace = true}
 aarch64-cpu = "11"
 arm-gic-driver = {workspace = true, features = ["rdif"]}
 
-[target.'cfg(target_arch = "riscv64")'.dependencies]
+[target.'cfg(any(target_arch = "riscv64", target_arch = "riscv32"))'.dependencies]
 ax-riscv-plic = { workspace = true }
 riscv.workspace = true
 sbi-rt = { workspace = true, features = ["legacy"] }

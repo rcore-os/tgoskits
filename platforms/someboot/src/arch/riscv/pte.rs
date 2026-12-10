@@ -108,6 +108,9 @@ impl TableMeta for Generic {
     type P = Entry;
 
     const PAGE_SIZE: usize = 0x1000;
+    #[cfg(target_arch = "riscv32")]
+    const LEVEL_BITS: &'static [usize] = &[10, 10];
+    #[cfg(target_arch = "riscv64")]
     const LEVEL_BITS: &'static [usize] = &[9, 9, 9];
     const MAX_BLOCK_LEVEL: usize = 1;
 

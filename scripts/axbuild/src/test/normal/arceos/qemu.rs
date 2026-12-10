@@ -143,6 +143,7 @@ pub(crate) async fn run_qemu_case(
         &mut qemu,
     )?;
     qemu_test::append_backtrace_map(&mut qemu, map_path, &case.request.target)?;
+    qemu_test::apply_riscv32_direct_boot_args(&mut qemu, &case.request.arch);
     let serial_rx = if case.case.feature.as_deref() == Some("serial-rx") {
         Some(super::serial_rx::SerialRxFixture::start(&mut qemu).await?)
     } else {

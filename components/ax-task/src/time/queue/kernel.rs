@@ -1,11 +1,11 @@
 //! Task-context kernel callbacks sharing the scheduler clockevent owner.
 
 use alloc::{boxed::Box, vec::Vec};
-use core::{
-    fmt,
-    num::NonZeroU64,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use core::{fmt, num::NonZeroU64};
+
+#[cfg(not(target_has_atomic = "64"))]
+use ax_atomic::AtomicExt;
+use ax_atomic::{AtomicU64, Ordering};
 
 use super::TaskDeadlineError;
 use crate::{
@@ -362,7 +362,8 @@ mod ordering;
 #[cfg(test)]
 mod tests {
     use alloc::{boxed::Box, sync::Arc};
-    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    use ax_atomic::{AtomicUsize, Ordering};
 
     use super::*;
 

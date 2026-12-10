@@ -1,10 +1,8 @@
 //! One-shot construction of typed values at their final runtime addresses.
 
-use core::{
-    mem::size_of,
-    sync::atomic::{AtomicU8, Ordering, compiler_fence},
-};
+use core::mem::size_of;
 
+use ax_atomic::{AtomicU8, Ordering, compiler_fence};
 use cpu_local::{CpuAreaPrefix, CpuIndex};
 
 use crate::{

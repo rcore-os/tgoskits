@@ -5,7 +5,9 @@
 //! `ktimers/%u` smpboot thread: hard IRQ only publishes a sticky event, while
 //! the fixed worker drains timeout wakeups in task context.
 
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+#[cfg(not(target_has_atomic = "64"))]
+use ax_atomic::AtomicExt;
+use ax_atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use super::*;
 use crate::sync::irq::IrqWaitCell;

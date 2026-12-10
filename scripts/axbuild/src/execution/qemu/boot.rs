@@ -47,6 +47,24 @@ pub(crate) fn apply_smp_qemu_arg(qemu: &mut QemuConfig, smp: Option<usize>) {
     QemuArgsMut::new(&mut qemu.args).set_option_value("-smp", cpu_num.to_string());
 }
 
+/// Lowers the direct boot payload into raw QEMU arguments on RV32.
+///
+/// `ostool` 0.32.0 rejects RV32 direct host initramfs/cmdline handoff even
+/// though QEMU virt exposes the same `-initrd` and `-append` interface. Keep
+/// the fields empty and let QEMU populate `/chosen` for the boot loader.
+pub(crate) fn apply_riscv32_direct_boot_args(qemu: &mut QemuConfig, arch: &str) {
+    if arch != "riscv32" {
+        return;
+    }
+
+    if let Some(initramfs) = qemu.boot.initramfs.take() {
+        QemuArgsMut::new(&mut qemu.args).set_option_value("-initrd", initramfs);
+    }
+    if let Some(cmdline) = qemu.boot.cmdline.take() {
+        QemuArgsMut::new(&mut qemu.args).set_option_value("-append", cmdline);
+    }
+}
+
 pub(crate) fn smp_from_qemu_arg(qemu: &QemuConfig) -> Option<usize> {
     let args = QemuArgs::new(&qemu.args);
     let value = args.option_value("-smp")?;

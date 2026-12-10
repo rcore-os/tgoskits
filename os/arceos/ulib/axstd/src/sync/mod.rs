@@ -3,9 +3,9 @@
 #[cfg(feature = "alloc")]
 #[doc(no_inline)]
 pub use alloc::sync::{Arc, Weak};
-#[doc(no_inline)]
-pub use core::sync::atomic;
 
+#[doc(no_inline)]
+pub use ax_atomic as atomic;
 pub use ax_runtime::task::sync::{dump_lockdep_trace, set_lockdep_trace_enabled};
 
 mod mutex;

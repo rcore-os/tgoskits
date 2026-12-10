@@ -1,6 +1,6 @@
 //! Lock-free scheduling-policy publication and immutable core accessors.
 
-use core::sync::atomic::fence;
+use ax_atomic::fence;
 
 use super::*;
 

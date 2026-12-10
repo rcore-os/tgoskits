@@ -21,6 +21,7 @@ members = [
     "components/axtest/axtest_macros",
     "components/cpu-local",
     "components/ax-cgroup",
+    "components/ax-atomic",
     "components/ax-config",
     "components/ax-lazyinit",
     "components/ax-task",
@@ -162,6 +163,7 @@ ax-api = { version = "0.8", path = "os/arceos/api/arceos_api" }
 ax-arm-pl031 = { version = "0.4", path = "drivers/rtc/arm_pl031" }
 cpu-local = { version = "0.4.3", path = "components/cpu-local" }
 ax-cpu = { version = "0.10.3", path = "components/axcpu" }
+ax-atomic = { version = "0.1.0", path = "components/ax-atomic" }
 ax-cpumask = { version = "0.4", path = "components/cpumask" }
 ax-config = { version = "0.1", path = "components/ax-config" }
 ax-crate-interface = { version = "0.5", path = "components/crate_interface" }

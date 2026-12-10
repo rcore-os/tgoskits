@@ -167,12 +167,9 @@ where
 }
 
 mod primitive {
-    use core::{
-        ptr::NonNull,
-        sync::atomic::{
-            AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
-        },
-    };
+    use core::ptr::NonNull;
+
+    use ax_atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
     pub trait Sealed: Copy {
         unsafe fn load(pointer: NonNull<Self>) -> Self;

@@ -1,7 +1,8 @@
 //! Linux-style `task_cpu`, `on_rq`, and `on_cpu` publication.
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU64, Ordering};
+
+use ax_atomic::{AtomicU64, Ordering};
 
 use crate::{
     runtime::task_runtime,

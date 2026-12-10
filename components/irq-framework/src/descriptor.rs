@@ -1,7 +1,6 @@
-use core::{
-    ptr,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use core::ptr;
+
+use ax_atomic::{AtomicUsize, Ordering};
 
 use crate::{CpuId, CpuMask, IrqError, IrqId, IrqRequest, IrqScope, ShareMode, action::Action};
 

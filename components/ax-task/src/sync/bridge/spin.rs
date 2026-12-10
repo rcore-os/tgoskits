@@ -1,10 +1,8 @@
 //! Complete external spin and read-write lock transactions.
 
-use core::{
-    panic::Location,
-    sync::atomic::{AtomicBool, AtomicUsize},
-};
+use core::panic::Location;
 
+use ax_atomic::{AtomicBool, AtomicUsize};
 #[cfg(feature = "lockdep")]
 use {
     crate::sync::context::IrqSaveGuard, crate::sync::lockdep::LockdepMapView,

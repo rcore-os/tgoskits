@@ -5,14 +5,15 @@
 //!
 //! The atomic algorithm derives from the upstream `spin` crate's mutex.
 
-#[cfg(feature = "smp")]
-use core::sync::atomic::AtomicBool;
 use core::{
     cell::UnsafeCell,
     fmt,
     marker::PhantomData,
     ops::{Deref, DerefMut},
 };
+
+#[cfg(feature = "smp")]
+use ax_atomic::AtomicBool;
 
 use crate::sync::context::GuardState;
 #[cfg(feature = "lockdep")]

@@ -149,7 +149,7 @@ pub struct Vcpu {
     pub fp: FpState,
 
     /// Host FP storage used only during one assembly entry transaction.
-    pub(in crate::arch::riscv64) host_fp: FpState,
+    pub(in crate::arch::riscv::riscv64) host_fp: FpState,
 }
 
 /// Reconstructs a guest physical fault address from HS trap register values.

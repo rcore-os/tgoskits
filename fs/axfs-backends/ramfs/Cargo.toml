@@ -12,3 +12,13 @@ ax-sync = { workspace = true, features = ["sleep"] }
 hashbrown = "0.16"
 log.workspace = true
 slab = { version = "0.4", default-features = false }
+
+[target.'cfg(target_has_atomic = "64")'.dependencies]
+ax-atomic.workspace = true
+
+[target.'cfg(all(not(target_has_atomic = "64"), any(target_os = "linux", target_os = "android")))'.dependencies]
+ax-atomic = { workspace = true, features = ["fallback"] }
+
+[target.'cfg(all(not(target_has_atomic = "64"), not(any(target_os = "linux", target_os = "android"))))'.dependencies]
+ax-atomic = { workspace = true, features = ["single-core"] }
+

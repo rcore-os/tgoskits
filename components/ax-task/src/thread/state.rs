@@ -1,6 +1,8 @@
 //! Checked thread lifecycle transitions.
 
-use core::sync::atomic::{AtomicU16, Ordering};
+#[cfg(not(target_has_atomic = "64"))]
+use ax_atomic::AtomicExt;
+use ax_atomic::{AtomicU16, Ordering};
 
 use crate::thread::{TaskError, ThreadState};
 

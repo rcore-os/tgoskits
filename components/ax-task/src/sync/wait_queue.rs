@@ -1,10 +1,11 @@
 //! Task-context wait queues built on the generation-checked park handshake.
 
 use alloc::{collections::VecDeque, sync::Arc};
-use core::{
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence},
-    time::Duration,
-};
+use core::time::Duration;
+
+#[cfg(not(target_has_atomic = "64"))]
+use ax_atomic::AtomicExt;
+use ax_atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 
 use crate::{
     runtime::{

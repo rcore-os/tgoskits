@@ -10,11 +10,9 @@
 //! module only stores the corresponding socket policy and registers protocol
 //! wake sources.
 
-use core::{
-    sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering},
-    task::Waker,
-    time::Duration,
-};
+use core::{task::Waker, time::Duration};
+
+use ax_atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use crate::{
     NetError, NetResult,

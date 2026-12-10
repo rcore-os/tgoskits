@@ -133,7 +133,7 @@ impl CpuRunQueueState {
         if self.membarrier_state.identity() != next_membarrier_state.identity() {
             // Linux pairs exit_mm()/exec's rq->curr mm transition with
             // membarrier's entry/exit barriers before user execution resumes.
-            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            ax_atomic::fence(ax_atomic::Ordering::SeqCst);
         }
         self.membarrier_state = next_membarrier_state;
         Ok(())
@@ -230,7 +230,7 @@ impl CpuRunQueueState {
         }
         self.queue.mark_publication_dirty();
         if self.membarrier_state.identity() != next_membarrier_state.identity() {
-            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            ax_atomic::fence(ax_atomic::Ordering::SeqCst);
         }
         self.membarrier_state = next_membarrier_state;
         Ok(())

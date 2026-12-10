@@ -1,9 +1,8 @@
 //! Publication tokens and task-owned execution/completion state.
 use alloc::{boxed::Box, string::String};
-use core::{
-    fmt,
-    sync::atomic::{AtomicBool, AtomicI32, Ordering},
-};
+use core::fmt;
+
+use ax_atomic::{AtomicBool, AtomicI32, Ordering};
 
 use crate::{
     runtime::{

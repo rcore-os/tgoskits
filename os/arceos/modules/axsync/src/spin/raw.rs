@@ -1,6 +1,8 @@
 //! IRQ-save adapter for crates parameterized by [`lock_api::RawMutex`].
 
-use core::{cell::UnsafeCell, panic::Location, sync::atomic::AtomicBool};
+use core::{cell::UnsafeCell, panic::Location};
+
+use ax_atomic::AtomicBool;
 
 use crate::interface::{CONTEXT_PREEMPT_IRQSAVE, ContextState, LockMetadata};
 

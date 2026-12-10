@@ -86,7 +86,7 @@ impl TaskSystem {
         if completed.identity() != plan.state.identity() || !completed.ready(plan.registration) {
             task_runtime::fatal_invariant(0x4d42_0002, plan.state.identity().into_raw());
         }
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        ax_atomic::fence(ax_atomic::Ordering::SeqCst);
     }
 
     pub(crate) fn current_membarrier_targets<'system>(
