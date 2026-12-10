@@ -11,7 +11,7 @@
 extern crate alloc;
 
 use alloc::{boxed::Box, vec::Vec};
-use core::{num::NonZeroUsize, ptr::NonNull};
+use core::{mem::ManuallyDrop, num::NonZeroUsize, ptr::NonNull};
 
 use dma_api::{DeviceDma, DmaAccessError, DmaDirection, DmaMapping};
 use rdif_base::DriverGeneric;
@@ -23,9 +23,8 @@ use rdif_blit::{
 use crate::{
     backend::{RgaBackend, RgaDiag, RgaStatus, rga2::Rga2Backend, rga3::Rga3Backend},
     capabilities::CoreCapabilities,
-    error::{Result, RgaError},
+    legacy::LegacyFlight,
     native_blit::NativeBlit,
-    operation::RgaOperation,
 };
 
 pub mod backend;
@@ -35,7 +34,10 @@ pub mod error;
 pub mod operation;
 pub mod selftest;
 
+mod legacy;
 mod native_blit;
+
+pub use legacy::LegacyImageOwners;
 
 /// Rockchip RGA hardware generation known by this driver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,11 +98,10 @@ pub enum CoreState {
 /// One mapped RGA core: a generation-specific backend plus its lifecycle state.
 pub struct RgaCore {
     config: RgaCoreConfig,
-    backend: Box<dyn RgaBackend>,
+    backend: ManuallyDrop<Box<dyn RgaBackend>>,
     caps: CoreCapabilities,
     state: CoreState,
-    // The legacy transport does not establish a stop proof on failure.
-    legacy_stop_unproven: bool,
+    legacy: Option<LegacyFlight>,
     native: Option<NativeBlit>,
 }
 
@@ -114,10 +115,10 @@ impl RgaCore {
         let caps = CoreCapabilities::detect(resource.config.version, version);
         Self {
             config: resource.config,
-            backend,
+            backend: ManuallyDrop::new(backend),
             caps,
             state: CoreState::Idle,
-            legacy_stop_unproven: false,
+            legacy: None,
             native: None,
         }
     }
@@ -138,18 +139,6 @@ impl RgaCore {
         self.caps.version
     }
 
-    /// Start a validated op (non-blocking). Caller then polls `poll_status()`.
-    pub fn start(&mut self, op: &RgaOperation) -> Result<()> {
-        if self.state != CoreState::Idle {
-            return Err(RgaError::Busy);
-        }
-        op.validate()?;
-        self.backend.supports(op)?;
-        self.backend.submit(op)?;
-        self.state = CoreState::Running;
-        Ok(())
-    }
-
     pub fn poll_status(&self) -> RgaStatus {
         self.backend.poll()
     }
@@ -157,35 +146,6 @@ impl RgaCore {
     /// Read-only engine-state snapshot for diagnostics.
     pub fn diag(&self) -> RgaDiag {
         self.backend.diag()
-    }
-
-    /// Call after `poll_status()` reports Done/Error.
-    pub fn finish(&mut self) {
-        if self.state != CoreState::Running
-            || self.native.as_ref().is_some_and(NativeBlit::has_pending)
-        {
-            return;
-        }
-        self.legacy_stop_unproven |= self.backend.poll() != RgaStatus::Done;
-        self.backend.ack();
-        self.state = CoreState::Idle;
-    }
-
-    pub fn recover(&mut self) -> Result<()> {
-        if self.state == CoreState::Offline
-            || self.native.as_ref().is_some_and(NativeBlit::has_pending)
-        {
-            return Err(RgaError::Busy);
-        }
-        self.legacy_stop_unproven |= self.state == CoreState::Running;
-        self.state = CoreState::Recovering;
-        let r = self.backend.reset();
-        self.state = if r.is_ok() {
-            CoreState::Idle
-        } else {
-            CoreState::Offline
-        };
-        r
     }
 }
 
@@ -204,6 +164,8 @@ impl RockchipRga {
     /// accessible device MMIO for the entire binding lifetime. The caller
     /// must prevent competing access to these registers and keep power,
     /// clocks and DMA routing live until hardware access has stopped.
+    /// If rebinding a previously used window, the caller must first prove
+    /// that no DMA from the previous binding can still reach memory.
     pub unsafe fn new(resources: &[RgaCoreResource], dma: DeviceDma) -> Self {
         let cores = resources
             .iter()
@@ -257,7 +219,7 @@ impl RockchipRga {
     ) -> core::result::Result<DmaMapping, BlitError> {
         let dma = self.dma.clone();
         let core = self.rga2_mut().ok_or(BlitError::Unsupported)?;
-        if core.state == CoreState::Offline || core.legacy_stop_unproven {
+        if core.state == CoreState::Offline {
             return Err(BlitError::Offline);
         }
         if core.native.is_none() {
@@ -337,7 +299,7 @@ impl BlitDevice for RockchipRga {
 
     fn check(&self, request: &BlitOperation) -> core::result::Result<(), BlitError> {
         let core = self.rga2().ok_or(BlitError::Unsupported)?;
-        if core.state == CoreState::Offline || core.legacy_stop_unproven {
+        if core.state == CoreState::Offline {
             return Err(BlitError::Offline);
         }
         core.native

@@ -104,10 +104,6 @@ impl NativeBlit {
         self.pool.allocate_mapping(len, align, direction)
     }
 
-    pub(super) fn has_pending(&self) -> bool {
-        self.pending.is_some()
-    }
-
     pub(super) fn quarantined_accesses(&self) -> usize {
         if self.pool.is_closed() {
             self.pool.records().len()

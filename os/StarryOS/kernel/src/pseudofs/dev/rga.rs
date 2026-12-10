@@ -16,8 +16,9 @@ use axfs_ng_vfs::{NodeFlags, VfsError, VfsResult};
 use axpoll::{IoEvents, Pollable};
 use rdif_blit::BlitDevice;
 use rockchip_rga::{
-    RgaVersion, RockchipRga,
+    LegacyImageOwners, RgaCore, RgaVersion, RockchipRga,
     backend::RgaStatus,
+    error::RgaError,
     operation::{ImageDesc, RgaOperation},
 };
 
@@ -274,45 +275,56 @@ impl RgaFile {
             .find(|c| c.config().version == RgaVersion::Rga2)
             .ok_or(StarryError::NoSuchDevice)?;
 
-        // The shared `/dev/dma_heap` allocator (crate::file::dmabuf) hands out
-        // DMA-COHERENT memory, so no explicit cache maintenance is needed around the
-        // engine's DMA. We still hold the backing Arcs alive across submit + poll so a
-        // concurrent RELEASE_BUFFER cannot free the pages out from under the engine.
-        let _keep = (src_keep, src_uv_keep, dst_keep, dst_uv_keep);
-
-        if let Err(e) = core.start(&op) {
-            warn!("RGA_BLIT core.start failed: {:?}", e);
-            return Err(StarryError::InvalidInput);
+        if core.reap_timed_out_legacy() {
+            info!("RGA_BLIT: reaped timed-out command after RGA2 completion");
         }
 
+        let owners: LegacyImageOwners =
+            [src_keep, src_uv_keep, dst_keep, dst_uv_keep]
+                .map(|owner| owner.map(|buf| buf as Arc<dyn Send + Sync>));
+        // SAFETY: the ranges were resolved and checked against the same coherent
+        // heap allocations whose owners are transferred here. The existing
+        // DMA-BUF protocol governs access by userspace and other devices.
+        match unsafe { core.start_legacy_with_owners(&op, owners) } {
+            Ok(()) => Self::wait_for_blit(core),
+            Err(RgaError::Hardware) => Err(StarryError::Io),
+            Err(RgaError::Busy) => Err(StarryError::ResourceBusy),
+            Err(e) => {
+                warn!("RGA_BLIT core.start failed: {e:?}");
+                Err(StarryError::InvalidInput)
+            }
+        }
+    }
+
+    fn wait_for_blit(core: &mut RgaCore) -> StarryResult<usize> {
         for _ in 0..500 {
-            match core.poll_status() {
-                RgaStatus::Done => {
-                    core.finish();
-                    return Ok(0);
-                }
-                RgaStatus::Error => {
-                    let d = core.diag();
-                    core.finish();
-                    warn!(
-                        "RGA_BLIT poll=Error int=0x{:08x} status=0x{:08x} cmd_ctrl=0x{:08x}",
-                        d.int, d.status, d.cmd_ctrl
-                    );
-                    return Err(StarryError::Io);
-                }
+            match core.finish() {
+                RgaStatus::Done => return Ok(0),
+                RgaStatus::Error => return Err(Self::blit_failure(core, RgaError::Hardware)),
                 RgaStatus::Busy => {
                     ax_runtime::hal::time::busy_wait(core::time::Duration::from_micros(100));
                 }
             }
         }
 
+        match core.timeout_legacy() {
+            RgaStatus::Done => Ok(0),
+            RgaStatus::Error => Err(Self::blit_failure(core, RgaError::Hardware)),
+            RgaStatus::Busy => Err(Self::blit_failure(core, RgaError::Timeout)),
+        }
+    }
+
+    fn blit_failure(core: &RgaCore, failure: RgaError) -> StarryError {
         let d = core.diag();
-        let _ = core.recover();
         warn!(
-            "RGA_BLIT poll=Timeout int=0x{:08x} status=0x{:08x} cmd_ctrl=0x{:08x}",
+            "RGA_BLIT {failure:?}: RGA2 offline, command and image backing retained; \\
+             int=0x{:08x} status=0x{:08x} cmd_ctrl=0x{:08x}",
             d.int, d.status, d.cmd_ctrl
         );
-        Err(StarryError::TimedOut)
+        match failure {
+            RgaError::Timeout => StarryError::TimedOut,
+            _ => StarryError::Io,
+        }
     }
 
     /// Bound-check every plane an operation will touch against the imported buffer it was

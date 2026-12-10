@@ -36,6 +36,7 @@ pub trait RgaBackend: Send {
     /// Returns Ok(()) if this backend can execute `op`, else `RgaError::Unsupported`.
     fn supports(&self, op: &RgaOperation) -> Result<()>;
     /// Program registers/command for a validated `op` and start the engine (non-blocking).
+    /// An error must precede any publication of the command to hardware.
     fn submit(&mut self, op: &RgaOperation) -> Result<()>;
     /// Publish a prepared command address. Errors must precede publication.
     ///
@@ -50,7 +51,7 @@ pub trait RgaBackend: Send {
     fn poll(&self) -> RgaStatus;
     /// Acknowledge/clear the interrupt/status after a completed or errored job.
     fn ack(&mut self);
-    /// Reset the core for recovery (timeout/fatal error).
+    /// Reset the core. A successful return does not prove that in-flight DMA has stopped.
     fn reset(&mut self) -> Result<()>;
     /// Read-only engine-state snapshot for diagnostics (default zeroed for backends without MMIO).
     fn diag(&self) -> RgaDiag {
