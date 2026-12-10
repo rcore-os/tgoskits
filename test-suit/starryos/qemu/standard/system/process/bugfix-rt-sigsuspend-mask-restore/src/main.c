@@ -38,19 +38,332 @@ static void sleep_ms(long ms) {
     }
 }
 
+/*
+ * Choose a realtime signal whose signal number is strictly greater than both
+ * SIGCONT and SIGTSTP on every Linux architecture (x86_64, aarch64, riscv64,
+ * loongarch64). Because pending signals are dequeued lowest-number first, any
+ * queued SIGCONT/SIGTSTP is guaranteed to be inspected before `wake_sig`.
+ */
+static int wake_signal_number(void) {
+    return SIGRTMIN + 1;
+}
+
+static atomic_int g_wake_count = 0;
+
+static void wake_handler(int sig) {
+    (void)sig;
+    atomic_fetch_add_explicit(&g_wake_count, 1, memory_order_acq_rel);
+}
+
+/*
+ * Wait until /proc/<pid>/status reports State: S (sleeping), or notice early
+ * exit via waitpid(WNOHANG). Returns:
+ *   0  -> child observed in State: S (sleeping)
+ *   1  -> child already exited/terminated (status stored in *out_status)
+ *  -1  -> timed out
+ */
+static int wait_child_sleeping_or_exited(pid_t child, int *out_status, int timeout_ms) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/status", (int)child);
+
+    for (int elapsed = 0; elapsed < timeout_ms; elapsed++) {
+        int st = 0;
+        pid_t w = waitpid(child, &st, WNOHANG);
+        if (w == child) {
+            if (out_status) {
+                *out_status = st;
+            }
+            return 1;
+        }
+        FILE *fp = fopen(path, "r");
+        if (fp) {
+            char line[256];
+            int sleeping = 0;
+            while (fgets(line, sizeof(line), fp)) {
+                if (strncmp(line, "State:", 6) == 0) {
+                    char *p = line + 6;
+                    while (*p == ' ' || *p == '\t') {
+                        p++;
+                    }
+                    if (*p == 'S') {
+                        sleeping = 1;
+                    }
+                    break;
+                }
+            }
+            fclose(fp);
+            if (sleeping) {
+                return 0;
+            }
+        }
+        sleep_ms(1);
+    }
+    return -1;
+}
+
 /* -------------------------------------------------------------------------
- * Case 1: Rapid JSC-style suspend/resume handshake using SIGPWR + sigsuspend
+ * Case 1 (Deterministic, single-thread, zero-sleep):
+ * Pending kernel-handled SIGCONT (SIG_DFL) + pending handled SIGRTMIN+1
+ *
+ * Both signals are synchronously queued via raise() while blocked BEFORE
+ * entering sigsuspend(&wait_mask). Because SIGCONT < SIGRTMIN+1, the kernel
+ * must inspect SIGCONT first when sigsuspend unblocks both.
+ *
+ * - Buggy baseline: check_signals() treats SIGCONT (SignalOSAction::Continue)
+ *   as handled, returns true immediately, and sys_rt_sigsuspend returns -EINTR
+ *   without restoring old_blocked (permanently leaking wait_mask: SIGINT stays
+ *   blocked while SIGCONT and wake_sig stay unblocked).
+ * - Fixed StarryOS / Linux: SIGCONT is handled in kernel without a user
+ *   handler, so sys_rt_sigsuspend keeps looping, delivers wake_sig with
+ *   old_blocked saved in the signal frame, and rt_sigreturn restores old_blocked.
+ * ------------------------------------------------------------------------- */
+static void test_pending_sigcont_before_sigsuspend(void) {
+    const int wake_sig = wake_signal_number();
+    atomic_store(&g_wake_count, 0);
+
+    struct sigaction sa_dfl;
+    memset(&sa_dfl, 0, sizeof(sa_dfl));
+    sa_dfl.sa_handler = SIG_DFL;
+    sigaction(SIGCONT, &sa_dfl, NULL);
+
+    struct sigaction sa_wake;
+    memset(&sa_wake, 0, sizeof(sa_wake));
+    sa_wake.sa_handler = wake_handler;
+    if (sigaction(wake_sig, &sa_wake, NULL) != 0) {
+        check(0, "case1_pending_sigcont_sigsuspend", "sigaction(wake_sig) failed");
+        return;
+    }
+
+    sigset_t orig_mask, block_mask, wait_mask, after_mask;
+    sigemptyset(&block_mask);
+    sigaddset(&block_mask, SIGCONT);
+    sigaddset(&block_mask, wake_sig);
+    sigprocmask(SIG_SETMASK, &block_mask, &orig_mask);
+
+    /* Synchronously queue both while blocked; no timing race possible. */
+    if (raise(SIGCONT) != 0 || raise(wake_sig) != 0) {
+        sigprocmask(SIG_SETMASK, &orig_mask, NULL);
+        check(0, "case1_pending_sigcont_sigsuspend", "raise failed");
+        return;
+    }
+
+    /* wait_mask blocks SIGINT and unblocks SIGCONT + wake_sig. */
+    sigfillset(&wait_mask);
+    sigdelset(&wait_mask, SIGCONT);
+    sigdelset(&wait_mask, wake_sig);
+
+    int rc = sigsuspend(&wait_mask);
+    int saved_errno = errno;
+
+    sigemptyset(&after_mask);
+    sigprocmask(SIG_SETMASK, NULL, &after_mask);
+
+    /* Restore caller mask cleanly before reporting. */
+    sigprocmask(SIG_SETMASK, &orig_mask, NULL);
+
+    int wakes = atomic_load(&g_wake_count);
+    int cont_blk = sigismember(&after_mask, SIGCONT);
+    int wake_blk = sigismember(&after_mask, wake_sig);
+    int int_blk = sigismember(&after_mask, SIGINT);
+
+    int ok = (rc == -1 && saved_errno == EINTR &&
+              wakes == 1 && cont_blk == 1 && wake_blk == 1 && int_blk == 0);
+    char msg[200];
+    snprintf(msg, sizeof(msg),
+             "rc=%d errno=%d wakes=%d cont_blk=%d wake_blk=%d int_blk=%d",
+             rc, saved_errno, wakes, cont_blk, wake_blk, int_blk);
+    check(ok, "case1_pending_sigcont_sigsuspend", msg);
+}
+
+/* -------------------------------------------------------------------------
+ * Case 2 (Deterministic, synchronized by waitpid(WUNTRACED/WCONTINUED)):
+ * Queued SIGTSTP stops child strictly INSIDE sys_rt_sigsuspend; after SIGCONT
+ * the child must keep waiting inside sys_rt_sigsuspend, survive a second
+ * parked SIGSTOP/SIGCONT cycle, and only return once wake_sig arrives with
+ * old_blocked restored.
+ *
+ * Why this cannot flake on the buggy baseline:
+ *   The child blocks SIGTSTP and calls raise(SIGTSTP) before sigsuspend().
+ *   It CANNOT enter job-stop until sys_rt_sigsuspend installs wait_mask
+ *   (which unblocks SIGTSTP). Therefore, once the parent's blocking
+ *   waitpid(child, &st, WUNTRACED) observes WSTOPSIG(st) == SIGTSTP, the
+ *   child is mathematically guaranteed to be stopped inside sys_rt_sigsuspend.
+ *   After SIGCONT, the buggy baseline immediately returns -EINTR from
+ *   sys_rt_sigsuspend with wait_mask permanently leaked (SIGINT blocked,
+ *   SIGTSTP and wake_sig unblocked), regardless of scheduling delays.
+ * ------------------------------------------------------------------------- */
+static void test_queued_sigtstp_and_parked_sigstop_sigsuspend(void) {
+    const int wake_sig = wake_signal_number();
+
+    pid_t child = fork();
+    if (child < 0) {
+        check(0, "case2_sigtstp_sigstop_sigsuspend", "fork failed");
+        return;
+    }
+
+    if (child == 0) {
+        /* Place child in its own process group within the parent's session so
+         * the group is never orphaned (POSIX ignores SIGTSTP in orphaned pgrps). */
+        if (setpgid(0, 0) != 0) {
+            _exit(2);
+        }
+        atomic_store(&g_wake_count, 0);
+
+        struct sigaction sa_dfl;
+        memset(&sa_dfl, 0, sizeof(sa_dfl));
+        sa_dfl.sa_handler = SIG_DFL;
+        sigaction(SIGTSTP, &sa_dfl, NULL);
+        sigaction(SIGCONT, &sa_dfl, NULL);
+
+        struct sigaction sa_wake;
+        memset(&sa_wake, 0, sizeof(sa_wake));
+        sa_wake.sa_handler = wake_handler;
+        if (sigaction(wake_sig, &sa_wake, NULL) != 0) {
+            _exit(2);
+        }
+
+        sigset_t block_mask, wait_mask, after_mask;
+        sigemptyset(&block_mask);
+        sigaddset(&block_mask, SIGTSTP);
+        sigaddset(&block_mask, wake_sig);
+        sigprocmask(SIG_SETMASK, &block_mask, NULL);
+
+        /* Queue SIGTSTP synchronously while blocked; cannot stop before sigsuspend. */
+        if (raise(SIGTSTP) != 0) {
+            _exit(2);
+        }
+
+        /* wait_mask blocks SIGINT and unblocks SIGTSTP, SIGCONT, wake_sig. */
+        sigfillset(&wait_mask);
+        sigdelset(&wait_mask, SIGTSTP);
+        sigdelset(&wait_mask, SIGCONT);
+        sigdelset(&wait_mask, wake_sig);
+
+        int rc = sigsuspend(&wait_mask);
+        int saved_errno = errno;
+
+        sigemptyset(&after_mask);
+        sigprocmask(SIG_SETMASK, NULL, &after_mask);
+
+        int bad = 0;
+        if (rc != -1 || saved_errno != EINTR) bad |= 1;
+        if (atomic_load(&g_wake_count) != 1) bad |= 2;
+        if (!sigismember(&after_mask, SIGTSTP)) bad |= 4;
+        if (!sigismember(&after_mask, wake_sig)) bad |= 8;
+        if (sigismember(&after_mask, SIGINT)) bad |= 16;
+        _exit(bad);
+    }
+
+    /* Phase A: wait for deterministic stop strictly inside sys_rt_sigsuspend. */
+    int st = 0;
+    pid_t w = waitpid(child, &st, WUNTRACED);
+    if (w != child || !WIFSTOPPED(st) || WSTOPSIG(st) != SIGTSTP) {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "phaseA stop w=%d st=0x%x", (int)w, st);
+        kill(child, SIGKILL);
+        waitpid(child, NULL, 0);
+        check(0, "case2_sigtstp_sigstop_sigsuspend", msg);
+        return;
+    }
+
+    kill(child, SIGCONT);
+    st = 0;
+    w = waitpid(child, &st, WCONTINUED);
+    if (w != child || !WIFCONTINUED(st)) {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "phaseA cont w=%d st=0x%x (exited_early=%d)",
+                 (int)w, st, WIFEXITED(st) ? 1 : 0);
+        if (!WIFEXITED(st) && !WIFSIGNALED(st)) {
+            kill(child, SIGKILL);
+            waitpid(child, NULL, 0);
+        }
+        check(0, "case2_sigtstp_sigstop_sigsuspend", msg);
+        return;
+    }
+
+    /* Confirm child stayed in sigsuspend (sleeping) rather than exiting early. */
+    int early_st = 0;
+    int sleep_res = wait_child_sleeping_or_exited(child, &early_st, 3000);
+    if (sleep_res != 0) {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "phaseA after SIGCONT: sleep_res=%d early_st=0x%x",
+                 sleep_res, early_st);
+        if (sleep_res != 1) {
+            kill(child, SIGKILL);
+            waitpid(child, NULL, 0);
+        }
+        check(0, "case2_sigtstp_sigstop_sigsuspend", msg);
+        return;
+    }
+
+    /*
+     * Phase B: child is now confirmed parked inside sys_rt_sigsuspend (nothing
+     * after sigsuspend sleeps). Send SIGSTOP + SIGCONT while parked to verify
+     * UserWaitOutcome::Interrupted during a parked wait also keeps waiting.
+     */
+    kill(child, SIGSTOP);
+    st = 0;
+    w = waitpid(child, &st, WUNTRACED);
+    if (w != child || !WIFSTOPPED(st) || WSTOPSIG(st) != SIGSTOP) {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "phaseB stop w=%d st=0x%x", (int)w, st);
+        if (!WIFEXITED(st) && !WIFSIGNALED(st)) {
+            kill(child, SIGKILL);
+            waitpid(child, NULL, 0);
+        }
+        check(0, "case2_sigtstp_sigstop_sigsuspend", msg);
+        return;
+    }
+
+    kill(child, SIGCONT);
+    st = 0;
+    w = waitpid(child, &st, WCONTINUED);
+    if (w != child || !WIFCONTINUED(st)) {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "phaseB cont w=%d st=0x%x (exited_early=%d)",
+                 (int)w, st, WIFEXITED(st) ? 1 : 0);
+        if (!WIFEXITED(st) && !WIFSIGNALED(st)) {
+            kill(child, SIGKILL);
+            waitpid(child, NULL, 0);
+        }
+        check(0, "case2_sigtstp_sigstop_sigsuspend", msg);
+        return;
+    }
+
+    early_st = 0;
+    sleep_res = wait_child_sleeping_or_exited(child, &early_st, 3000);
+    if (sleep_res != 0) {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "phaseB after SIGCONT: sleep_res=%d early_st=0x%x",
+                 sleep_res, early_st);
+        if (sleep_res != 1) {
+            kill(child, SIGKILL);
+            waitpid(child, NULL, 0);
+        }
+        check(0, "case2_sigtstp_sigstop_sigsuspend", msg);
+        return;
+    }
+
+    /* Phase C: wake child with handled wake_sig and verify exit status == 0. */
+    kill(child, wake_sig);
+    st = 0;
+    w = waitpid(child, &st, 0);
+
+    int ok = (w == child && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    char msg[160];
+    snprintf(msg, sizeof(msg), "phaseC w=%d status=0x%x exit_code=%d",
+             (int)w, st, WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+    check(ok, "case2_sigtstp_sigstop_sigsuspend", msg);
+}
+
+/* -------------------------------------------------------------------------
+ * Case 3: Rapid JSC-style suspend/resume handshake using SIGPWR + sigsuspend
  *
  * JavaScriptCore's ThreadSuspend sends SIGPWR to suspend a target thread.
  * Inside the SIGPWR handler (with SIGPWR blocked by sa_mask), the target
  * notifies the suspender and calls sigsuspend(&resume_mask) where resume_mask
  * blocks every signal except SIGPWR. The suspender then sends SIGPWR again
  * to resume it.
- *
- * If sys_rt_sigsuspend returns early on UserWaitOutcome::Interrupted without
- * delivering the signal under old_blocked, resume_mask leaks permanently as
- * the thread's signal mask (SIGINT becomes blocked, SIGPWR stays unblocked)
- * and the handshake deadlocks or corrupts state.
  * ------------------------------------------------------------------------- */
 enum {
     STATE_RUNNING = 0,
@@ -69,13 +382,11 @@ static void sigpwr_handler(int sig) {
     (void)sig;
     int st = atomic_load_explicit(&g_state, memory_order_acquire);
     if (st == STATE_SUSPENDED) {
-        /* Nested resume delivery while inside sigsuspend. */
         atomic_fetch_add_explicit(&g_resume_hits, 1, memory_order_acq_rel);
         atomic_store_explicit(&g_state, STATE_RESUMED, memory_order_release);
         return;
     }
 
-    /* Outer suspend delivery: SIGPWR must be blocked, SIGINT must NOT be blocked. */
     sigset_t entry_mask;
     sigemptyset(&entry_mask);
     sigprocmask(SIG_SETMASK, NULL, &entry_mask);
@@ -94,8 +405,6 @@ static void sigpwr_handler(int sig) {
         int rc = sigsuspend(&resume_mask);
         int saved_errno = errno;
 
-        /* Immediately after sigsuspend returns, old_blocked MUST be restored:
-         * SIGPWR must be blocked again and SIGINT must NOT have leaked as blocked. */
         sigset_t after_mask;
         sigemptyset(&after_mask);
         sigprocmask(SIG_SETMASK, NULL, &after_mask);
@@ -114,7 +423,6 @@ static void sigpwr_handler(int sig) {
 
 static void *jsc_worker_fn(void *arg) {
     (void)arg;
-    /* Start with SIGPWR and SIGINT unblocked. */
     sigset_t empty;
     sigemptyset(&empty);
     pthread_sigmask(SIG_SETMASK, &empty, NULL);
@@ -123,7 +431,6 @@ static void *jsc_worker_fn(void *arg) {
     volatile unsigned long spin = 0;
     while (!atomic_load_explicit(&g_stop_worker, memory_order_acquire)) {
         spin++;
-        /* Exercise brief syscall + userspace transitions so suspend lands at varied points. */
         if ((spin & 0x3ffUL) == 0) {
             sched_yield();
         }
@@ -146,13 +453,13 @@ static void test_jsc_suspend_resume_handshake(void) {
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = SA_RESTART;
     if (sigaction(SIGPWR, &sa, NULL) != 0) {
-        check(0, "case1_jsc_suspend_resume", "sigaction(SIGPWR) failed");
+        check(0, "case3_jsc_suspend_resume", "sigaction(SIGPWR) failed");
         return;
     }
 
     pthread_t worker;
     if (pthread_create(&worker, NULL, jsc_worker_fn, NULL) != 0) {
-        check(0, "case1_jsc_suspend_resume", "pthread_create failed");
+        check(0, "case3_jsc_suspend_resume", "pthread_create failed");
         return;
     }
 
@@ -182,7 +489,6 @@ static void test_jsc_suspend_resume_handshake(void) {
             break;
         }
 
-        /* Send resume SIGPWR immediately (tight race with sigsuspend entry/park). */
         if (send_tgkill(pid, wtid, SIGPWR) != 0) {
             fprintf(stderr, "tgkill(resume) failed at iter %d: %d\n", i, errno);
             timed_out = 1;
@@ -191,7 +497,7 @@ static void test_jsc_suspend_resume_handshake(void) {
         waited = 0;
         while (atomic_load_explicit(&g_state, memory_order_acquire) != STATE_RUNNING) {
             if (++waited > 3000) {
-                fprintf(stderr, "timed out waiting for RUNNING (deadlock in sigsuspend) at iter %d\n", i);
+                fprintf(stderr, "timed out waiting for RUNNING at iter %d\n", i);
                 timed_out = 1;
                 break;
             }
@@ -215,185 +521,13 @@ static void test_jsc_suspend_resume_handshake(void) {
     snprintf(msg, sizeof(msg), "timed_out=%d hits=%d/%d corrupted=%d spurious=%d",
              timed_out, hits, iterations, corrupted, spurious);
     check(!timed_out && hits == iterations && corrupted == 0 && spurious == 0,
-          "case1_jsc_suspend_resume", msg);
-}
-
-/* -------------------------------------------------------------------------
- * Case 2: Ignored signal must not wake rt_sigsuspend early or leak mask
- * ------------------------------------------------------------------------- */
-static atomic_int g_usr1_count = 0;
-static atomic_int g_case2_tid = 0;
-
-static void usr1_handler(int sig) {
-    (void)sig;
-    atomic_fetch_add_explicit(&g_usr1_count, 1, memory_order_acq_rel);
-}
-
-static void *case2_sender_fn(void *arg) {
-    (void)arg;
-    pid_t pid = getpid();
-    pid_t target = 0;
-    while ((target = (pid_t)atomic_load_explicit(&g_case2_tid, memory_order_acquire)) == 0) {
-        sleep_ms(1);
-    }
-    sleep_ms(30);
-    /* Send ignored SIGUSR2 first; must not wake sigsuspend. */
-    send_tgkill(pid, target, SIGUSR2);
-    sleep_ms(50);
-    /* Now send handled SIGUSR1; must wake sigsuspend and run handler. */
-    send_tgkill(pid, target, SIGUSR1);
-    return NULL;
-}
-
-static void test_ignored_signal_does_not_wake_sigsuspend(void) {
-    atomic_store(&g_usr1_count, 0);
-    atomic_store(&g_case2_tid, 0);
-
-    struct sigaction sa_ign;
-    memset(&sa_ign, 0, sizeof(sa_ign));
-    sa_ign.sa_handler = SIG_IGN;
-    sigaction(SIGUSR2, &sa_ign, NULL);
-
-    struct sigaction sa_h;
-    memset(&sa_h, 0, sizeof(sa_h));
-    sa_h.sa_handler = usr1_handler;
-    sigaction(SIGUSR1, &sa_h, NULL);
-
-    sigset_t old_mask, block_usr1, wait_mask, after_mask;
-    sigemptyset(&block_usr1);
-    sigaddset(&block_usr1, SIGUSR1);
-    pthread_sigmask(SIG_SETMASK, &block_usr1, &old_mask);
-
-    /* Wait mask blocks SIGINT/SIGTERM but unblocks SIGUSR1 and SIGUSR2. */
-    sigfillset(&wait_mask);
-    sigdelset(&wait_mask, SIGUSR1);
-    sigdelset(&wait_mask, SIGUSR2);
-
-    pthread_t sender;
-    if (pthread_create(&sender, NULL, case2_sender_fn, NULL) != 0) {
-        pthread_sigmask(SIG_SETMASK, &old_mask, NULL);
-        check(0, "case2_ignored_signal_sigsuspend", "pthread_create failed");
-        return;
-    }
-
-    atomic_store_explicit(&g_case2_tid, (int)get_tid(), memory_order_release);
-    int rc = sigsuspend(&wait_mask);
-    int saved_errno = errno;
-
-    sigemptyset(&after_mask);
-    pthread_sigmask(SIG_SETMASK, NULL, &after_mask);
-
-    pthread_join(sender, NULL);
-    pthread_sigmask(SIG_SETMASK, &old_mask, NULL);
-
-    int ok = (rc == -1 && saved_errno == EINTR &&
-              atomic_load(&g_usr1_count) == 1 &&
-              sigismember(&after_mask, SIGUSR1) &&
-              !sigismember(&after_mask, SIGINT));
-    char msg[160];
-    snprintf(msg, sizeof(msg), "rc=%d errno=%d usr1=%d usr1_blk=%d int_blk=%d",
-             rc, saved_errno, atomic_load(&g_usr1_count),
-             sigismember(&after_mask, SIGUSR1), sigismember(&after_mask, SIGINT));
-    check(ok, "case2_ignored_signal_sigsuspend", msg);
-}
-
-/* -------------------------------------------------------------------------
- * Case 3: SIGSTOP + SIGCONT during rt_sigsuspend must keep waiting until a
- *         handled signal arrives, then restore old_blocked cleanly.
- * ------------------------------------------------------------------------- */
-static void test_sigstop_sigcont_during_sigsuspend(void) {
-    int pfd[2];
-    if (pipe(pfd) != 0) {
-        check(0, "case3_sigstop_sigcont_sigsuspend", "pipe failed");
-        return;
-    }
-
-    pid_t child = fork();
-    if (child < 0) {
-        close(pfd[0]);
-        close(pfd[1]);
-        check(0, "case3_sigstop_sigcont_sigsuspend", "fork failed");
-        return;
-    }
-
-    if (child == 0) {
-        close(pfd[0]);
-        atomic_store(&g_usr1_count, 0);
-        struct sigaction sa;
-        memset(&sa, 0, sizeof(sa));
-        sa.sa_handler = usr1_handler;
-        sigaction(SIGUSR1, &sa, NULL);
-
-        sigset_t block_usr1, wait_mask, after_mask;
-        sigemptyset(&block_usr1);
-        sigaddset(&block_usr1, SIGUSR1);
-        sigprocmask(SIG_SETMASK, &block_usr1, NULL);
-
-        sigfillset(&wait_mask);
-        sigdelset(&wait_mask, SIGUSR1);
-
-        char ready = 'R';
-        if (write(pfd[1], &ready, 1) != 1) {
-            _exit(2);
-        }
-        close(pfd[1]);
-
-        int rc = sigsuspend(&wait_mask);
-        int saved_errno = errno;
-        sigemptyset(&after_mask);
-        sigprocmask(SIG_SETMASK, NULL, &after_mask);
-
-        if (rc == -1 && saved_errno == EINTR &&
-            atomic_load(&g_usr1_count) == 1 &&
-            sigismember(&after_mask, SIGUSR1) &&
-            !sigismember(&after_mask, SIGINT)) {
-            _exit(0);
-        }
-        _exit(3);
-    }
-
-    close(pfd[1]);
-    char ready = 0;
-    if (read(pfd[0], &ready, 1) != 1) {
-        close(pfd[0]);
-        kill(child, SIGKILL);
-        waitpid(child, NULL, 0);
-        check(0, "case3_sigstop_sigcont_sigsuspend", "child ready read failed");
-        return;
-    }
-    close(pfd[0]);
-
-    sleep_ms(30);
-    kill(child, SIGSTOP);
-    int status = 0;
-    pid_t wr = waitpid(child, &status, WUNTRACED);
-    if (wr != child || !WIFSTOPPED(status)) {
-        kill(child, SIGKILL);
-        waitpid(child, NULL, 0);
-        check(0, "case3_sigstop_sigcont_sigsuspend", "child did not stop on SIGSTOP");
-        return;
-    }
-
-    kill(child, SIGCONT);
-    sleep_ms(50);
-
-    /* Child must STILL be blocked in sigsuspend (not exited early on SIGCONT). */
-    int exited_early = (waitpid(child, &status, WNOHANG) == child);
-    if (!exited_early) {
-        kill(child, SIGUSR1);
-        wr = waitpid(child, &status, 0);
-    }
-
-    int ok = (!exited_early && wr == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
-    char msg[128];
-    snprintf(msg, sizeof(msg), "exited_early=%d status=0x%x", exited_early, status);
-    check(ok, "case3_sigstop_sigcont_sigsuspend", msg);
+          "case3_jsc_suspend_resume", msg);
 }
 
 int main(void) {
+    test_pending_sigcont_before_sigsuspend();
+    test_queued_sigtstp_and_parked_sigstop_sigsuspend();
     test_jsc_suspend_resume_handshake();
-    test_ignored_signal_does_not_wake_sigsuspend();
-    test_sigstop_sigcont_during_sigsuspend();
 
     if (failures != 0) {
         fprintf(stderr, "FAILED: %d check(s) failed\n", failures);
