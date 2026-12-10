@@ -597,18 +597,51 @@ impl RgaBufferRef {
         }
     }
 
-    fn rect(&self) -> Rect {
-        Rect {
-            x: self.x_offset,
-            y: self.y_offset,
-            width: self.act_w,
-            height: self.act_h,
-        }
-    }
+
 }
 
 impl ParsedRgaReq {
-    /// Build the Phase D op from resolved physical addresses.
+    /// Resolve the decoded request using the real storage of each plane.
+    /// The resolver is never called for the source of a fill.
+    pub(crate) fn resolve_images<I>(
+        self,
+        mut resolve: impl FnMut(&RgaBufferRef, dma_api::DmaDirection) -> Result<I>,
+    ) -> Result<BlitOperation<I>> {
+        let surface = |image, description: &RgaBufferRef| Surface {
+            image,
+            rect: rdif_blit::Rect {
+                origin: rdif_blit::Point {
+                    x: description.x_offset as i32,
+                    y: description.y_offset as i32,
+                },
+                size: rdif_blit::Size {
+                    width: description.act_w,
+                    height: description.act_h,
+                },
+            },
+        };
+        let dst = surface(
+            resolve(&self.dst, dma_api::DmaDirection::FromDevice)?,
+            &self.dst,
+        );
+        if matches!(self.kind, ParsedKind::Fill) {
+            return Ok(BlitOperation::Fill { dst, color: self.fill_color });
+        }
+        let images = Transfer {
+            src: surface(
+                resolve(&self.src, dma_api::DmaDirection::ToDevice)?,
+                &self.src,
+            ),
+            dst,
+        };
+        Ok(match self.kind {
+            ParsedKind::Copy => BlitOperation::Copy(images),
+            _ if self.src.format != self.dst.format => BlitOperation::Convert { images, csc: self.csc },
+            _ => BlitOperation::Transform(images),
+        })
+    }
+
+    /// Build the legacy command from previously resolved physical addresses.
     /// `src_phys`/`src_uv` are ignored for `Fill`.
     pub fn into_operation(
         self,
@@ -617,45 +650,12 @@ impl ParsedRgaReq {
         dst_phys: u64,
         dst_uv: Option<u64>,
     ) -> Result<RgaOperation> {
-        // The existing fd/handle transport does not yet expose a shared DMA
-        // attachment. Use the portable operation shape here, but keep the
-        // legacy bus descriptors out of the mapped BlitDevice interface.
-        let surface = |image: ImageDesc, region: Rect| Surface {
-            image,
-            rect: rdif_blit::Rect {
-                origin: rdif_blit::Point {
-                    x: region.x as i32,
-                    y: region.y as i32,
-                },
-                size: rdif_blit::Size {
-                    width: region.width,
-                    height: region.height,
-                },
-            },
-        };
-        let dst = surface(self.dst.image_desc(dst_phys, dst_uv), self.dst.rect());
-        let request = match self.kind {
-            ParsedKind::Fill => BlitOperation::Fill {
-                dst,
-                color: self.fill_color,
-            },
-            ParsedKind::Copy | ParsedKind::Blit => {
-                let images = Transfer {
-                    src: surface(self.src.image_desc(src_phys, src_uv), self.src.rect()),
-                    dst,
-                };
-                if matches!(self.kind, ParsedKind::Copy) {
-                    BlitOperation::Copy(images)
-                } else if images.src.image.format != images.dst.image.format {
-                    BlitOperation::Convert {
-                        images,
-                        csc: self.csc,
-                    }
-                } else {
-                    BlitOperation::Transform(images)
-                }
-            }
-        };
+        let request = self.resolve_images(|description, direction| {
+            Ok(match direction {
+                dma_api::DmaDirection::ToDevice => description.image_desc(src_phys, src_uv),
+                _ => description.image_desc(dst_phys, dst_uv),
+            })
+        })?;
         let window = |rect: rdif_blit::Rect| Rect {
             x: rect.origin.x as u32,
             y: rect.origin.y as u32,
