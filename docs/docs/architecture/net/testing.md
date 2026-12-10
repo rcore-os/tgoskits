@@ -235,7 +235,10 @@ AF_PACKET 测试关注接口选择、二层地址和 frame 收发，与普通 `S
 | --- | --- | --- |
 | `bugfix-bug-packet-arping` | `test-suit/starryos/qemu/standard/system/network` | `AF_PACKET` bind、`SIOCGIFINDEX`、`RTM_GETLINK` 一致性、模拟 gateway ARP reply |
 
-Unix 辅助数据与 peek 相关回归包括 `bugfix-socket-timestamp`、`test-unix-msg-peek`、`test-unix-scm-rights` 和 `test-unix-cmsg-byte-marks`，均位于 `test-suit/starryos/qemu/standard/system/`。
+Unix 辅助数据回归包括 `bugfix-socket-timestamp` 和 `test-unix-scm-rights`，均位于
+`test-suit/starryos/qemu/standard/system/`。原 `test-unix-msg-peek` 和
+`test-unix-cmsg-byte-marks` 迁移到 LTP `recvmsg02`。该用例验证 IPv6 UDP 的
+`MSG_PEEK` 调用返回非负值。原来的 Unix 消息内容、流字节偏移和辅助数据断言随原程序退出。
 原 `bugfix-unix-passcred` 已部分迁移到 LTP `getsockopt02`，只承接 `SO_PEERCRED` 的
 对端 PID 检查；其 `SO_PASSCRED`/`SCM_CREDENTIALS` 自动投递、PID namespace 映射等
 断言未被该用例保留。
