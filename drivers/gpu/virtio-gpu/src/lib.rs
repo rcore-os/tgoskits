@@ -74,6 +74,8 @@ mod wire;
 pub use ctrl::ControlToken;
 pub use cursor::{CursorCommand, CursorSubmission};
 pub use device::{DisplayControl, HostMemRegion, ResetUnconfirmed, VirtIoGpu};
+#[cfg(feature = "rdif")]
+pub use dma_api::{DeviceDma, DmaMapping};
 pub use error::Error;
 #[cfg(feature = "rdif")]
 pub use rdif::VirtIoGpuDevice;

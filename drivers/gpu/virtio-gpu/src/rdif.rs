@@ -13,6 +13,7 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+use dma_api::{DeviceDma, DmaAccessPool, DmaMapping};
 use rdif_display::{
     DisplayController, DisplayError, DisplayEvent, DisplayState, Mode, OutputId,
     OutputInfo as DisplayOutputInfo, OutputKind, ScanoutBuffer,
@@ -36,12 +37,14 @@ struct Resource {
     id: u32,
     backing: Option<Arc<dyn Backing>>,
     kind: ResourceKind,
+    // Persistent legacy attachment only. Display2d attachments belong
+    // exclusively to one upload plan and its DMA access lease.
     attached: bool,
 }
 
-#[derive(Clone, Copy)]
 enum ResourceKind {
     TwoD(BufferDescriptor),
+    Display2d(DmaMapping),
     ThreeD {
         width: u32,
         height: u32,
@@ -92,6 +95,7 @@ pub struct VirtIoGpuDevice<H: Hal, T: Transport> {
     irq_endpoint: Option<Box<dyn GpuIrqEndpoint>>,
     lost: bool,
     transactions: Option<transaction::Engine>,
+    display_dma: Option<DmaAccessPool>,
 }
 
 // SAFETY: all protocol and resource operations require &mut self, so moving
@@ -100,8 +104,25 @@ pub struct VirtIoGpuDevice<H: Hal, T: Transport> {
 // its transport bridge must serialize raw transport access separately.
 unsafe impl<H: Hal, T: Transport + Send> Send for VirtIoGpuDevice<H, T> {}
 
+impl<H: Hal, T: Transport> Drop for VirtIoGpuDevice<H, T> {
+    fn drop(&mut self) {
+        if self
+            .display_dma
+            .as_ref()
+            .is_some_and(|pool| pool.records().len() != 0)
+        {
+            // Preserve the raw owner's blocking-reset contract on drop.
+            // The task-context stop path can instead retain and retry.
+            self.raw.reset();
+            self.retire_display_dma_after_reset();
+        }
+    }
+}
+
 impl<H: Hal, T: Transport> VirtIoGpuDevice<H, T> {
-    /// Builds the RDIF owner from an initialized VirtIO protocol device.
+    /// Builds the RDIF owner without DMA image import support.
+    ///
+    /// Use [`Self::new_with_dma`] to enable DMA mapping allocation and import.
     pub fn new(
         mut raw: VirtIoGpu<H, T>,
         dma_domain: DmaDomainId,
@@ -136,7 +157,30 @@ impl<H: Hal, T: Transport> VirtIoGpuDevice<H, T> {
             irq_endpoint,
             lost: false,
             transactions: None,
+            display_dma: None,
         })
+    }
+
+    /// Builds a single owner for the initialized transport and its display DMA.
+    ///
+    /// Supply the DMA capability for this transport's device, including its
+    /// cache policy and constraints. Only direct domains are supported because
+    /// this transport does not negotiate `VIRTIO_F_ACCESS_PLATFORM`.
+    pub fn new_with_dma(
+        raw: VirtIoGpu<H, T>,
+        dma: DeviceDma,
+        identity: GpuIdentity,
+        irq_endpoint: Option<Box<dyn GpuIrqEndpoint>>,
+    ) -> Result<Self, Error> {
+        let domain = dma.info().domain();
+        if domain != DmaDomainId::Direct {
+            return Err(Error::Unsupported);
+        }
+        let pool = DmaAccessPool::new(dma, transaction::DISPLAY_LEASE_LIMIT)
+            .map_err(|_| Error::DmaError)?;
+        let mut owner = Self::new(raw, domain, identity, irq_endpoint)?;
+        owner.display_dma = Some(pool);
+        Ok(owner)
     }
 
     /// Creates an identity for a transport with no discoverable bus metadata.
@@ -183,6 +227,7 @@ impl<H: Hal, T: Transport> VirtIoGpuDevice<H, T> {
     fn resource_id(&self, handle: BufferHandle) -> Result<u32, GpuError> {
         self.resources
             .get(&handle.id().get())
+            .filter(|resource| !matches!(resource.kind, ResourceKind::Display2d(_)))
             .map(|resource| resource.id)
             .ok_or(GpuError::InvalidHandle)
     }
@@ -290,6 +335,7 @@ impl<H: Hal, T: Transport> VirtIoGpuDevice<H, T> {
     fn mark_lost(&mut self) {
         // Reset stops all DMA before any backing or scanout reference drops.
         self.raw.reset();
+        self.retire_display_dma_after_reset();
         self.lost = true;
         self.states.fill(None);
         self.display_change_pending = false;
@@ -393,7 +439,7 @@ impl<H: Hal, T: Transport> VirtIoGpuDevice<H, T> {
         framebuffer: &rdif_display::Framebuffer,
         rect: Rect,
     ) -> Result<(), DisplayError> {
-        let kind = self
+        let kind = &self
             .resources
             .values()
             .find(|resource| resource.id == resource_id)
@@ -419,6 +465,7 @@ impl<H: Hal, T: Transport> VirtIoGpuDevice<H, T> {
                 .raw
                 .set_scanout(rect, output, resource_id)
                 .map_err(map_display_error),
+            ResourceKind::Display2d(_) => Err(DisplayError::Unsupported),
         }
     }
 }
@@ -517,7 +564,7 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> DisplayController for Virt
         let ScanoutBuffer::Gpu(handle) = &framebuffer.buffer else {
             return Err(DisplayError::Unsupported);
         };
-        let kind = self.resources[&handle.id().get()].kind;
+        let kind = &self.resources[&handle.id().get()].kind;
         let full = Rect {
             x: 0,
             y: 0,
@@ -725,6 +772,7 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> GpuDevice for VirtIoGpuDev
     }
 
     fn buffer_backing(&self, buffer: BufferHandle) -> Result<Option<Arc<dyn Backing>>, GpuError> {
+        self.resource_id(buffer)?;
         self.resources
             .get(&buffer.id().get())
             .map(|resource| resource.backing.clone())

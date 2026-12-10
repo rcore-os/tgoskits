@@ -9601,6 +9601,7 @@ name = "virtio-gpu"
 version = "0.1.0"
 dependencies = [
  "bitflags 2.13.2",
+ "dma-api",
  "log",
  "rdif-display",
  "rdif-gpu",

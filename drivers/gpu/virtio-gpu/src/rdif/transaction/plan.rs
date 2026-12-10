@@ -2,6 +2,7 @@
 
 use alloc::collections::{BTreeMap, VecDeque};
 
+use dma_api::DmaAccessPool;
 use rdif_display::transaction::{
     BlendMode, CommitPolicy, CursorChange, Damage, DisplayError, DisplayTransaction, ImageUseId,
     LayerChange, LayerConfig, Mode, OutputChange, PipelineChange, PipelineConfig, Size,
@@ -11,7 +12,7 @@ use rdif_image::FourCc;
 
 use super::{
     CURSOR, CURSOR_RETIRE_LIMIT, ConnectionState, Engine, Image, PRIMARY, Plan, ROUTE, Resource,
-    Step, cursor,
+    ResourceKind, Step, cursor, image::UploadLease,
 };
 use crate::{DisplayControl, Rect};
 
@@ -153,8 +154,9 @@ impl Engine {
                 validate_surface(state, image, mode.size, dirty)?;
                 let resource = resources
                     .get(&image.resource)
-                    .ok_or(DisplayError::InvalidImage)?
-                    .id;
+                    .ok_or(DisplayError::InvalidImage)?;
+                let imported = matches!(resource.kind, ResourceKind::Display2d(_));
+                let resource_id = resource.id;
                 let rect = Rect {
                     x: 0,
                     y: 0,
@@ -163,27 +165,36 @@ impl Engine {
                 };
                 let upload = new_use || dirty.is_some_and(|d| !matches!(d, Damage::Unchanged));
                 if upload {
-                    commands.push_back(Step::Upload(
-                        *image,
-                        DisplayControl::Transfer2d {
-                            rect,
-                            offset: 0,
-                            resource_id: resource,
-                        },
-                    ));
+                    let transfer = DisplayControl::Transfer2d {
+                        rect,
+                        offset: 0,
+                        resource_id,
+                    };
+                    if imported {
+                        commands.push_back(Step::AttachImport {
+                            image: *image,
+                            resource_id,
+                        });
+                        commands.push_back(Step::Control(transfer));
+                    } else {
+                        commands.push_back(Step::Upload(*image, transfer));
+                    }
                 }
                 if new_use {
                     commands.push_back(Step::Control(DisplayControl::SetScanout {
                         rect,
                         scanout_id: index as u32,
-                        resource_id: resource,
+                        resource_id,
                     }));
                 }
                 if upload {
-                    commands.push_back(Step::Control(DisplayControl::Flush {
-                        rect,
-                        resource_id: resource,
-                    }));
+                    commands.push_back(Step::Control(DisplayControl::Flush { rect, resource_id }));
+                    // Some hosts (e.g. QEMU's 2D backend) require attached
+                    // backing at SET_SCANOUT. Detach after binding and flush;
+                    // the scanout continues to display the host resource.
+                    if imported {
+                        commands.push_back(Step::DetachImport(resource_id));
+                    }
                 }
             }
             _ => return Err(DisplayError::InvalidState),
@@ -202,7 +213,9 @@ impl Engine {
             uploads
                 .iter_mut()
                 .zip(commands.iter().filter_map(|step| match step {
-                    Step::Upload(image, _) => Some(image.resource),
+                    Step::Upload(image, _) | Step::AttachImport { image, .. } => {
+                        Some(image.resource)
+                    }
                     _ => None,
                 }))
         {
@@ -282,6 +295,34 @@ impl Engine {
             )?;
         }
         index.ok_or(DisplayError::InvalidState)
+    }
+}
+
+impl Plan {
+    pub(super) fn reserve_upload(
+        &self,
+        resources: &BTreeMap<u64, Resource>,
+        pool: Option<&mut DmaAccessPool>,
+    ) -> Result<Option<UploadLease>, DisplayError> {
+        let Some(image) = self.commands.iter().find_map(|step| match step {
+            Step::AttachImport { image, .. } => Some(image),
+            _ => None,
+        }) else {
+            return Ok(None);
+        };
+        let Some(Resource {
+            kind: ResourceKind::Display2d(mapping),
+            ..
+        }) = resources.get(&image.resource)
+        else {
+            return Err(DisplayError::InvalidImage);
+        };
+        UploadLease::begin(
+            pool.ok_or(DisplayError::Unsupported)?,
+            mapping,
+            image.byte_len,
+        )
+        .map(Some)
     }
 }
 

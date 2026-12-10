@@ -5,8 +5,9 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use core::num::NonZeroU64;
+use core::num::{NonZeroU64, NonZeroUsize};
 
+use dma_api::DmaAccessPool;
 use rdif_display::transaction::{
     BlendMode, CommitId, Completion, ConnectionState, DisplayController, DisplayError,
     DisplayEvent, DisplayEventSink, DisplayImageId, DisplayState, DisplayTopology,
@@ -26,9 +27,13 @@ use crate::{
 };
 
 mod cursor;
+mod image;
 mod plan;
 
 const DISPLAY_TIMEOUT_NS: u64 = 5_000_000_000;
+// At most one uploading primary per scanout; keep retention bounded even
+// when a transport reports more outputs than can upload concurrently.
+pub(super) const DISPLAY_LEASE_LIMIT: NonZeroUsize = NonZeroUsize::new(16).unwrap();
 // Some backends expose no independent old-cursor access retirement proof.
 // Cap the number of replaced/hide usages retained until device reset.
 const CURSOR_RETIRE_LIMIT: usize = 32;
@@ -81,11 +86,14 @@ impl Scanout {
 enum Step {
     Control(DisplayControl),
     Upload(Image, DisplayControl),
+    AttachImport { image: Image, resource_id: u32 },
+    DetachImport(u32),
     Cursor(CursorCommand),
 }
 
 enum Waiting {
     Control(ControlToken),
+    DetachImport(ControlToken),
     Cursor {
         submission: CursorSubmission,
         consumed: bool,
@@ -96,6 +104,7 @@ struct Pending {
     operation: OperationId,
     plan: Plan,
     waiting: Option<Waiting>,
+    upload: Option<image::UploadLease>,
     deadline: u64,
 }
 
@@ -115,6 +124,7 @@ pub(super) struct Engine {
     topology: DisplayTopology,
     confirmed: DisplayState,
     images: BTreeMap<DisplayImageId, Image>,
+    image_jobs: Vec<image::ImageJob>,
     pending: Vec<Pending>,
     reported_lost: bool,
     unconfirmed_stop: Option<ResetUnconfirmed>,
@@ -208,6 +218,7 @@ impl Engine {
             topology,
             confirmed,
             images: BTreeMap::new(),
+            image_jobs: Vec::with_capacity(image::IMAGE_JOB_LIMIT),
             pending: Vec::with_capacity(outputs.len() * 2),
             reported_lost: false,
             unconfirmed_stop: None,
@@ -225,6 +236,14 @@ impl Engine {
                 .layers
                 .get(index + self.confirmed.outputs.len())
                 .copied(),
+        }
+    }
+
+    fn operation(&self, sequence: NonZeroU64) -> OperationId {
+        OperationId {
+            device: self.device,
+            generation: NonZeroU64::MIN,
+            sequence,
         }
     }
 
@@ -356,11 +375,12 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> VirtIoGpuDevice<H, T> {
     /// Earliest pending display deadline on the device's monotonic clock.
     /// The runtime should schedule service at this deadline even without IRQs.
     pub fn display_work_deadline_ns(&self) -> Option<u64> {
-        self.transactions
-            .as_ref()?
+        let engine = self.transactions.as_ref()?;
+        engine
             .pending
             .iter()
             .map(|job| job.deadline)
+            .chain(engine.image_jobs.iter().map(|job| job.deadline))
             .min()
     }
 
@@ -371,6 +391,9 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> VirtIoGpuDevice<H, T> {
             return Err(DisplayError::Unsupported);
         }
         self.lost = true;
+        if let Some(pool) = self.display_dma.as_mut() {
+            pool.close();
+        }
         Ok(())
     }
 
@@ -423,27 +446,11 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> DisplayController for Virt
         &mut self,
         request: ImageMapping,
     ) -> Result<Submission<DisplayImageId>, SubmitError<ImageMapping, DisplayError>> {
-        let error = self
-            .display_ready()
-            .err()
-            .unwrap_or(DisplayError::Unsupported);
-        Err(SubmitError::Rejected { request, error })
+        self.import_display_image(request)
     }
 
     fn release_image(&mut self, image: DisplayImageId) -> Result<Submission<()>, DisplayError> {
-        self.display_ready()?;
-        let engine = self
-            .transactions
-            .as_mut()
-            .ok_or(DisplayError::Unsupported)?;
-        if engine.image_in_use(image) {
-            return Err(DisplayError::Busy);
-        }
-        engine
-            .images
-            .remove(&image)
-            .ok_or(DisplayError::InvalidImage)?;
-        Ok(Submission::Complete(()))
+        self.release_display_image(image)
     }
 
     fn check(&self, txn: &DisplayTransaction) -> Result<(), DisplayError> {
@@ -499,18 +506,26 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> DisplayController for Virt
             };
             *usage = ImageUseId::new(id.get());
         }
-        let operation = OperationId {
-            device: engine.device,
-            generation: NonZeroU64::MIN,
-            sequence,
+        let upload = match plan.reserve_upload(&self.resources, self.display_dma.as_mut()) {
+            Ok(upload) => upload,
+            Err(DisplayError::Busy) => return Err(SubmitError::Busy(request)),
+            Err(error) => return Err(SubmitError::Rejected { request, error }),
         };
+        let operation = engine.operation(sequence);
         let mut pending = Pending {
             operation,
             plan,
             waiting: None,
+            upload,
             deadline: self.raw.ctrl.now_ns().saturating_add(DISPLAY_TIMEOUT_NS),
         };
-        if advance(&mut pending, &self.resources, &mut self.raw).is_err() {
+        if let Err(error) = advance(
+            &mut pending,
+            &self.resources,
+            self.display_dma.as_mut(),
+            &mut self.raw,
+        ) {
+            log::warn!("virtio-gpu: starting display commit {operation:?}: {error}");
             self.lost = true;
         }
         engine.pending.push(pending);
@@ -540,10 +555,21 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> DisplayController for Virt
             if !self.lost && engine.topology.layers.len() > engine.topology.outputs.len() {
                 self.lost = drain_cursor(&mut engine.pending, &mut self.raw).is_err();
             }
+            if !self.lost
+                && let Err(error) = engine.service_images(&mut self.raw, &mut self.resources, sink)
+            {
+                log::warn!("virtio-gpu: servicing display image: {error}");
+                self.lost = true;
+            }
             let mut index = 0;
             while !self.lost && index < engine.pending.len() {
                 let job = &mut engine.pending[index];
-                match advance(job, &self.resources, &mut self.raw) {
+                match advance(
+                    job,
+                    &self.resources,
+                    self.display_dma.as_mut(),
+                    &mut self.raw,
+                ) {
                     Ok(false) => index += 1,
                     Ok(true) => {
                         let job = engine.pending.swap_remove(index);
@@ -563,18 +589,39 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> DisplayController for Virt
                             sink.publish(DisplayEvent::Retired(old));
                         }
                     }
-                    Err(_) => self.lost = true,
+                    Err(error) => {
+                        log::warn!(
+                            "virtio-gpu: advancing display commit {:?}: {error}",
+                            job.operation
+                        );
+                        self.lost = true;
+                    }
                 }
             }
         }
         if self.lost {
+            if let Some(pool) = self.display_dma.as_mut() {
+                pool.quarantine();
+            }
             if !engine.reported_lost {
                 engine.reported_lost = true;
                 sink.publish(DisplayEvent::DeviceLost);
             }
-            engine.unconfirmed_stop = self.raw.try_stop().err();
+            let stop = self.raw.try_stop().err();
+            if let Some(error) = stop
+                && engine.unconfirmed_stop.is_none()
+                && let Some(pool) = self.display_dma.as_ref()
+                && pool.records().len() != 0
+            {
+                log::warn!(
+                    "virtio-gpu: {error}; retaining {} quarantined display DMA lease(s)",
+                    pool.records().len()
+                );
+            }
+            engine.unconfirmed_stop = stop;
+            engine.fail_images(&mut self.raw, sink);
             for job in engine.pending.drain(..) {
-                if let Some(Waiting::Control(token)) = job.waiting {
+                if let Some(Waiting::Control(token) | Waiting::DetachImport(token)) = job.waiting {
                     let _ = self.raw.take_display_result(token);
                 }
                 sink.publish(DisplayEvent::CommitCompleted(Completion {
@@ -583,6 +630,9 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> DisplayController for Virt
                 }));
             }
             if engine.unconfirmed_stop.is_none() {
+                if let Some(pool) = self.display_dma.as_mut() {
+                    image::retire_stopped_pool(&self.raw, pool);
+                }
                 for index in 0..engine.confirmed.outputs.len() {
                     let mut scanout = engine.scanout(index);
                     if let Some(usage) = scanout.usage() {
@@ -629,10 +679,20 @@ fn drain_cursor<H: Hal, T: Transport>(
 fn advance<H: Hal, T: Transport>(
     job: &mut Pending,
     resources: &BTreeMap<u64, Resource>,
+    pool: Option<&mut DmaAccessPool>,
     raw: &mut VirtIoGpu<H, T>,
 ) -> Result<bool, Error> {
     let ready = match job.waiting {
         Some(Waiting::Control(token)) => raw.take_display_result(token)?.is_some(),
+        Some(Waiting::DetachImport(token)) => {
+            if raw.take_display_result(token)?.is_none() {
+                false
+            } else {
+                let lease = job.upload.take().ok_or(Error::InvalidParam)?;
+                lease.retire_after_detach(pool.ok_or(Error::InvalidParam)?)?;
+                true
+            }
+        }
         Some(Waiting::Cursor { consumed, .. }) => consumed,
         None => true,
     };
@@ -653,7 +713,7 @@ fn advance<H: Hal, T: Transport>(
         .commands
         .front()
         .expect("checked nonempty command list");
-    let control = match step {
+    let token = match step {
         Step::Cursor(command) => {
             match raw.cursor_submit(command) {
                 Ok(submission) => {
@@ -675,14 +735,24 @@ fn advance<H: Hal, T: Transport>(
                 .ok_or(Error::InvalidParam)?
                 .sync_for_device(0..image.byte_len)
                 .map_err(|_| Error::NotReady)?;
-            control
+            raw.submit_display_control(control)
         }
-        Step::Control(control) => control,
+        Step::Control(control) => raw.submit_display_control(control),
+        Step::AttachImport { resource_id, .. } => {
+            let lease = job.upload.as_ref().ok_or(Error::InvalidParam)?;
+            // SAFETY: the pool owns this read lease and its CPU exclusion.
+            // It retires only after this sequence's detach or device stop.
+            unsafe { raw.enqueue_display_attach(resource_id, lease.memory) }
+        }
+        Step::DetachImport(resource_id) => raw.enqueue_display_detach(resource_id),
     };
-    match raw.submit_display_control(control) {
+    match token {
         Ok(token) => {
             job.plan.commands.pop_front();
-            job.waiting = Some(Waiting::Control(token));
+            job.waiting = Some(match step {
+                Step::DetachImport(_) => Waiting::DetachImport(token),
+                _ => Waiting::Control(token),
+            });
             raw.ctrl_notify();
         }
         Err(Error::QueueBusy) => (),
