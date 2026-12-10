@@ -35,6 +35,11 @@ feature，等待客户机写入测试专用 `/proc/starry-test-coverage`，由�
 `coverage/starryos-<target>.profraw` 后再结束 QEMU。这个入口不参与
 `test-suit/starryos` 的用例发现或 CI case 路由。
 
+[AArch64 Linux kexec 接收用例](qemu/linux-kexec-aarch64/README.md) 不走默认
+`starry test qemu` 批次；CI 的 `test-starry-aarch64-linux-kexec` 检查在
+`starry:aarch64` 变更时运行 [ci.sh](qemu/linux-kexec-aarch64/ci.sh)，构建固定的
+arm64 Linux `Image` 后调用 `run.sh`。
+
 ## 发现规则与当前目录
 
 当前目录职责、命令、CI范围和增删改约束见[README](README.md)。实体目录按QEMU/板端和功能分类，公开测试ID保持稳定：`qemu/system`对应`qemu/standard/system`，`qemu/<subcase>`对应分类内的同名项目；原AHCI、timer、E1000选择保持。旧TTY选择进入OpenRC/TTY复合case。

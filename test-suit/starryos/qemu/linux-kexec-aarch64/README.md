@@ -34,8 +34,15 @@ bash test-suit/starryos/qemu/linux-kexec-aarch64/run.sh "$linux_out/arch/arm64/b
 成功时依次出现 `LINUX_KEXEC_LOADED` 和 `STARRY_LINUX_KEXEC_PASSED`。脚本使用
 `-no-reboot`，真实硬件复位会结束运行；StarryOS 自己关机是预期路径。
 
+## 自动检查
+
+CI 的 `test-starry-aarch64-linux-kexec` 检查在 `starry:aarch64` 变更时运行
+[ci.sh](ci.sh)。脚本按固定 SHA-256 下载 Linux v7.1 和 GNU bc 1.07.1，使用
+`linux-arm64.config` 构建 arm64 `Image` 后调用 `run.sh`；本地也可用
+`TGOS_LINUX_KEXEC_IMAGE` 指向已有镜像。
+
 ## 边界
 
 这个用例只验证 Linux → StarryOS 的接收端，不验证由 StarryOS 发起的 kexec，
-也不加入默认 `starry test qemu` 批次，因为该批次先启动 StarryOS。x86_64 的
-交接入口缺失不属于本用例范围。
+也不加入默认 `starry test qemu` 批次，因为该批次先启动 StarryOS；该场景由
+`test-starry-aarch64-linux-kexec` 单独运行。x86_64 的交接入口缺失不属于本用例范围。
