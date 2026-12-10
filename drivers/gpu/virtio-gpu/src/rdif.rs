@@ -30,6 +30,8 @@ use crate::{
     VirtIoGpu,
 };
 
+mod transaction;
+
 struct Resource {
     id: u32,
     backing: Option<Arc<dyn Backing>>,
@@ -89,6 +91,7 @@ pub struct VirtIoGpuDevice<H: Hal, T: Transport> {
     display_change_pending: bool,
     irq_endpoint: Option<Box<dyn GpuIrqEndpoint>>,
     lost: bool,
+    transactions: Option<transaction::Engine>,
 }
 
 // SAFETY: all protocol and resource operations require &mut self, so moving
@@ -132,6 +135,7 @@ impl<H: Hal, T: Transport> VirtIoGpuDevice<H, T> {
             display_change_pending: false,
             irq_endpoint,
             lost: false,
+            transactions: None,
         })
     }
 
@@ -238,6 +242,17 @@ impl<H: Hal, T: Transport> VirtIoGpuDevice<H, T> {
         // SAFETY: backing is retained in the resource table on success; on
         // failure the caller unreferences or resets the device before release.
         unsafe { self.raw.resource_attach_backing_segments(id, &entries) }.map_err(map_error)
+    }
+
+    fn confirm_display_resource(&mut self, result: Result<(), Error>) -> Result<(), GpuError> {
+        match result {
+            Ok(()) => Ok(()),
+            Err(Error::QueueBusy) => Err(GpuError::Busy),
+            Err(_) => {
+                self.lost = true;
+                Err(GpuError::DeviceLost)
+            }
+        }
     }
 
     fn cleanup_failed_create(&mut self, id: u32) {
@@ -422,6 +437,9 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> DisplayController for Virt
     }
 
     fn check(&self, state: &DisplayState) -> Result<(), DisplayError> {
+        if self.transactions.is_some() {
+            return Err(DisplayError::Unsupported);
+        }
         if self.lost || self.raw.is_reset() {
             return Err(DisplayError::DeviceLost);
         }
@@ -656,9 +674,39 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> GpuDevice for VirtIoGpuDev
             // A transport failure may arrive after the host accepted CREATE.
             // UNREF confirmation (or reset) closes that ambiguous lifetime.
             if !matches!(error, Error::DeviceRejected(_)) {
+                if self.transactions.is_some() {
+                    self.lost = true;
+                    return Err(GpuError::DeviceLost);
+                }
                 self.cleanup_failed_create(id);
             }
             return Err(map_error(error));
+        }
+        if self.transactions.is_some() {
+            let entries = self.validate_backing(backing.as_ref(), size)?;
+            if backing.sync_for_device(0..size).is_err() {
+                self.lost = true;
+                return Err(GpuError::DeviceLost);
+            }
+            // Keep the owner before submitting the attachment: even a lost
+            // response must leave the backing pinned until confirmed stop.
+            self.resources.insert(
+                handle.id().get(),
+                Resource {
+                    id,
+                    backing: Some(backing),
+                    kind: ResourceKind::TwoD(desc),
+                    attached: false,
+                },
+            );
+            // SAFETY: the table retains the backing on success and on
+            // ambiguous failure; it is released only following stop proof.
+            if unsafe { self.raw.attach_display_backing(id, &entries) }.is_err() {
+                self.lost = true;
+                return Err(GpuError::DeviceLost);
+            }
+            self.resources.get_mut(&handle.id().get()).unwrap().attached = true;
+            return Ok(handle);
         }
         if let Err(error) = self.attach_backing(id, &backing, size) {
             self.cleanup_failed_create(id);
@@ -688,9 +736,13 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> GpuDevice for VirtIoGpuDev
         let key = buffer.id().get();
         let id = self.resource_id(buffer)?;
         if self
-            .attachments
-            .iter()
-            .any(|(_, resource)| *resource == key)
+            .transactions
+            .as_ref()
+            .is_some_and(|engine| engine.holds_resource(key))
+            || self
+                .attachments
+                .iter()
+                .any(|(_, resource)| *resource == key)
             || self.states.iter().flatten().any(|state| {
                 state.framebuffer.as_ref().is_some_and(
                     |fb| matches!(&fb.buffer, ScanoutBuffer::Gpu(current) if *current == buffer),
@@ -698,6 +750,18 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> GpuDevice for VirtIoGpuDev
             })
         {
             return Err(GpuError::Busy);
+        }
+        if self.transactions.is_some() && matches!(self.resources[&key].kind, ResourceKind::TwoD(_))
+        {
+            if self.resources[&key].attached {
+                let result = self.raw.detach_display_backing(id);
+                self.confirm_display_resource(result)?;
+                self.resources.get_mut(&key).unwrap().attached = false;
+            }
+            let result = self.raw.unref_display_resource(id);
+            self.confirm_display_resource(result)?;
+            self.resources.remove(&key);
+            return Ok(Completion::Complete);
         }
         if self.resources[&key].attached {
             match self.raw.resource_detach_backing(id) {
@@ -774,6 +838,9 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> GpuDevice for VirtIoGpuDev
         // undelivered commands would never make progress).
         self.raw.ctrl_notify();
         self.raw.pump_completions().map_err(map_error)?;
+        if self.transactions.is_some() {
+            return Ok(());
+        }
         let event = self.raw.ack_interrupt();
         self.display_change_pending |= event.display_changed;
         if self.display_change_pending {

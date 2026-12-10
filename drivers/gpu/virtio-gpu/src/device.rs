@@ -795,21 +795,16 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
                 rect,
                 offset,
                 resource_id,
-            } => {
-                let fence_id = NEXT_DISPLAY_FENCE
-                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-                    .map_err(|_| Error::Overflow)?;
-                self.ctrl.enqueue_tracked(
-                    &mut self.transport,
-                    &TransferToHost2D {
-                        header: CtrlHeader::with_fence(Command::TRANSFER_TO_HOST_2D, 0, fence_id),
-                        rect,
-                        offset,
-                        resource_id,
-                        _padding: 0,
-                    },
-                )
-            }
+            } => self.ctrl.enqueue_tracked(
+                &mut self.transport,
+                &TransferToHost2D {
+                    header: display_fence(Command::TRANSFER_TO_HOST_2D)?,
+                    rect,
+                    offset,
+                    resource_id,
+                    _padding: 0,
+                },
+            ),
             DisplayControl::SetScanout {
                 rect,
                 scanout_id,
@@ -817,7 +812,7 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
             } => self.ctrl.enqueue_tracked(
                 &mut self.transport,
                 &SetScanout {
-                    header: CtrlHeader::with_type(Command::SET_SCANOUT),
+                    header: display_fence(Command::SET_SCANOUT)?,
                     rect,
                     scanout_id,
                     resource_id,
@@ -837,7 +832,7 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
                 self.ctrl.enqueue_tracked(
                     &mut self.transport,
                     &SetScanoutBlob {
-                        header: CtrlHeader::with_type(Command::SET_SCANOUT_BLOB),
+                        header: display_fence(Command::SET_SCANOUT_BLOB)?,
                         rect,
                         scanout_id,
                         resource_id,
@@ -853,7 +848,7 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
             DisplayControl::Flush { rect, resource_id } => self.ctrl.enqueue_tracked(
                 &mut self.transport,
                 &ResourceFlush {
-                    header: CtrlHeader::with_type(Command::RESOURCE_FLUSH),
+                    header: display_fence(Command::RESOURCE_FLUSH)?,
                     rect,
                     resource_id,
                     _padding: 0,
@@ -909,32 +904,7 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
         resource_id: u32,
         segments: &[BlobMemory],
     ) -> Result<(), Error> {
-        if segments.is_empty() {
-            return Err(Error::InvalidParam);
-        }
-        let nr_entries = u32::try_from(segments.len()).map_err(|_| Error::Overflow)?;
-        let capacity = segments
-            .len()
-            .checked_mul(size_of::<MemEntry>())
-            .ok_or(Error::Overflow)?;
-        let mut data = Vec::with_capacity(capacity);
-        for segment in segments {
-            if segment.length == 0 {
-                return Err(Error::InvalidParam);
-            }
-            segment
-                .paddr
-                .checked_add(u64::from(segment.length))
-                .ok_or(Error::Overflow)?;
-            data.extend_from_slice(
-                MemEntry {
-                    addr: segment.paddr,
-                    length: segment.length,
-                    padding: 0,
-                }
-                .as_bytes(),
-            );
-        }
+        let (nr_entries, data) = encode_backing_segments(segments)?;
         self.ctrl
             .enqueue(
                 &mut self.transport,
@@ -947,6 +917,75 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
                 0,
             )
             .map(|_| ())
+    }
+
+    /// See `resource_attach_backing_segments` for the caller's DMA ownership
+    /// obligations. This version confirms the individual command response.
+    ///
+    /// # Safety
+    ///
+    /// All ranges remain mapped and allocated until confirmed detach, unref
+    /// or reset, including on ambiguous failure.
+    #[cfg(feature = "rdif")]
+    pub(crate) unsafe fn attach_display_backing(
+        &mut self,
+        resource_id: u32,
+        segments: &[BlobMemory],
+    ) -> Result<(), Error> {
+        let (nr_entries, data) = encode_backing_segments(segments)?;
+        self.wait_display_resource(
+            &ResourceAttachBacking {
+                header: display_fence(Command::RESOURCE_ATTACH_BACKING)?,
+                resource_id,
+                nr_entries,
+            },
+            Some(&data),
+        )
+    }
+
+    #[cfg(feature = "rdif")]
+    pub(crate) fn detach_display_backing(&mut self, resource_id: u32) -> Result<(), Error> {
+        self.wait_display_resource(
+            &ResourceDetachBacking {
+                header: display_fence(Command::RESOURCE_DETACH_BACKING)?,
+                resource_id,
+                _padding: 0,
+            },
+            None,
+        )
+    }
+
+    #[cfg(feature = "rdif")]
+    pub(crate) fn unref_display_resource(&mut self, resource_id: u32) -> Result<(), Error> {
+        self.wait_display_resource(
+            &ResourceUnref {
+                header: display_fence(Command::RESOURCE_UNREF)?,
+                resource_id,
+                _padding: 0,
+            },
+            None,
+        )
+    }
+
+    #[cfg(feature = "rdif")]
+    fn wait_display_resource(
+        &mut self,
+        req: &(impl IntoBytes + Immutable),
+        data: Option<&[u8]>,
+    ) -> Result<(), Error> {
+        let token = self
+            .ctrl
+            .enqueue_tracked_with_data(&mut self.transport, req, data)?;
+        self.ctrl_notify();
+        loop {
+            let progress = self.pump_completions();
+            let result = self.take_display_result(token)?;
+            if result.is_some() {
+                return Ok(());
+            }
+            progress?;
+            spin_loop();
+        }
     }
 
     /// Detaches the backing memory from a resource.
@@ -1757,6 +1796,45 @@ impl<H: Hal, T: Transport> Drop for VirtIoGpu<H, T> {
         // fence before releasing it (see [`VirtIoGpu::wait_fence`]).
         self.reset();
     }
+}
+
+// A controlq response is not necessarily terminal on an asynchronous
+// backend. Require a matching fence for every display state/access change.
+fn display_fence(command: Command) -> Result<CtrlHeader, Error> {
+    let id = NEXT_DISPLAY_FENCE
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .map_err(|_| Error::Overflow)?;
+    Ok(CtrlHeader::with_fence(command, 0, id))
+}
+
+fn encode_backing_segments(segments: &[BlobMemory]) -> Result<(u32, Vec<u8>), Error> {
+    if segments.is_empty() {
+        return Err(Error::InvalidParam);
+    }
+    let nr_entries = u32::try_from(segments.len()).map_err(|_| Error::Overflow)?;
+    let capacity = segments
+        .len()
+        .checked_mul(size_of::<MemEntry>())
+        .ok_or(Error::Overflow)?;
+    let mut data = Vec::with_capacity(capacity);
+    for segment in segments {
+        if segment.length == 0 {
+            return Err(Error::InvalidParam);
+        }
+        segment
+            .paddr
+            .checked_add(u64::from(segment.length))
+            .ok_or(Error::Overflow)?;
+        data.extend_from_slice(
+            MemEntry {
+                addr: segment.paddr,
+                length: segment.length,
+                padding: 0,
+            }
+            .as_bytes(),
+        );
+    }
+    Ok((nr_entries, data))
 }
 
 /// Return the last status read, which is zero only on actual stop proof.

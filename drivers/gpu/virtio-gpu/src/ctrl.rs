@@ -307,6 +307,15 @@ impl<H: virtio_drivers::Hal> ControlQueue<H> {
         transport: &mut impl Transport,
         req: &Req,
     ) -> Result<ControlToken, Error> {
+        self.enqueue_tracked_with_data(transport, req, None)
+    }
+
+    pub(crate) fn enqueue_tracked_with_data<Req: zerocopy::IntoBytes + zerocopy::Immutable>(
+        &mut self,
+        transport: &mut impl Transport,
+        req: &Req,
+        data: Option<&[u8]>,
+    ) -> Result<ControlToken, Error> {
         if self.broken {
             return Err(Error::QueueBroken);
         }
@@ -326,7 +335,7 @@ impl<H: virtio_drivers::Hal> ControlQueue<H> {
             deadline,
             result: None,
         });
-        if let Err(error) = self.enqueue_inner(transport, req, None, 0, Some(slot)) {
+        if let Err(error) = self.enqueue_inner(transport, req, data, 0, Some(slot)) {
             self.tracked[slot] = None;
             return Err(error);
         }
