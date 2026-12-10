@@ -3,7 +3,7 @@ use core::{fmt, mem::ManuallyDrop, num::NonZeroUsize};
 
 use crate::{
     DeviceDma, DmaDeviceInfo, DmaDirection, DmaError, DmaMapping, DmaMappingBacking, DmaSegment,
-    mapping::MemoryReservation,
+    DmaSharedMappingBacking, mapping::MemoryReservation,
 };
 
 /// Failure to establish or manage a persistent DMA access.
@@ -24,7 +24,7 @@ pub enum DmaAccessError {
     },
     #[error("DMA storage has a conflicting CPU or device reservation")]
     Busy,
-    #[error("CPU access to imported memory must use its provider")]
+    #[error("CPU byte access is not supported for this mapping")]
     CpuAccessUnsupported,
     #[error("DMA access slots are exhausted")]
     Full,
@@ -183,6 +183,26 @@ impl DmaAccessPool {
         DmaMapping::import(&self.scope, backing)
     }
 
+    /// Adopts a persistent, shared byte mapping for this device generation.
+    ///
+    /// Hardware access uses the same leases and quarantine as exclusive
+    /// mappings. The gate tracks device uses but does not fence or exclude
+    /// independently mapped CPU access.
+    ///
+    /// # Safety
+    ///
+    /// The segments must be accessible by this exact device generation with
+    /// the stated cache policy and permissions; address-domain equality alone
+    /// does not prove accessibility. The caller must not import a mapping
+    /// already exposed to hardware without tracking that access.
+    pub unsafe fn import_shared_mapping(
+        &self,
+        backing: Box<dyn DmaSharedMappingBacking>,
+    ) -> Result<DmaMapping, DmaAccessError> {
+        self.check_open()?;
+        DmaMapping::import_shared(&self.scope, backing)
+    }
+
     /// Check whether this generation may accept a mapping with the requested
     /// direction. Does not acquire a lease, publish DMA addresses, reserve
     /// capacity, or establish that access is currently conflict-free.
@@ -205,11 +225,12 @@ impl DmaAccessPool {
         Ok(())
     }
 
-    /// Takes a lease covering the entire mapping and performs the cache
-    /// ownership transition before the first lease. Additional reads of this
-    /// same mapping can coexist without repeating that transition. Writes,
-    /// CPU access and access through other mappings of the same storage are
-    /// excluded until the last lease retires.
+    /// Takes a lease covering the entire mapping and performs any required
+    /// cache-ownership transition before the first lease. Additional reads
+    /// of this same mapping can coexist without repeating that transition.
+    /// Writes and access through other mappings of the same storage are
+    /// excluded until the last lease retires. The lease does not exclude
+    /// ungated CPU aliases of shared byte mappings.
     ///
     /// Once issued, the lease retains the mapping independently of the
     /// caller's handles. If publication is abandoned, retire it with proof
@@ -236,8 +257,9 @@ impl DmaAccessPool {
             None
         } else {
             let reservation = mapping.reserve()?;
-            // SAFETY: the new reservation excludes all aliases; no address
-            // has been issued for this epoch, and the direction was checked.
+            // SAFETY: where cache sync is required, the new reservation
+            // excludes all aliases. No address has been issued for this
+            // epoch, and the direction was checked.
             unsafe { mapping.sync_for_device(direction) };
             Some(reservation)
         };
@@ -285,16 +307,18 @@ impl DmaAccessPool {
         }
     }
 
-    /// Retires one active or quarantined lease. Writes are synchronized for
-    /// CPU ownership before permitting any new access. No byte contents or
-    /// operation success are implied by recovering a quarantined mapping.
+    /// Retires one active or quarantined lease. Any required synchronization
+    /// for CPU ownership happens before releasing the last reservation. No
+    /// byte contents or operation success are implied by recovering a
+    /// quarantined mapping.
     ///
     /// # Safety
     ///
     /// The caller must prove that every hardware access covered by this exact
-    /// lease has ended and cannot restart. For example, use validated command
-    /// completion, actual scanout retirement, proof of non-publication, or
-    /// confirmed device stop/bus isolation including draining in-flight DMA.
+    /// lease has ended and cannot restart, with the device's required
+    /// completion ordering. For example, use validated command completion,
+    /// actual scanout retirement, proof of non-publication, or confirmed
+    /// device stop/bus isolation including draining in-flight DMA.
     /// In particular, timeout, lost device state, a submitted reset, or
     /// revocation that has not stopped previously issued DMA is insufficient.
     pub unsafe fn retire_after_stop(&mut self, id: &DmaAccessId) -> Result<(), DmaAccessError> {

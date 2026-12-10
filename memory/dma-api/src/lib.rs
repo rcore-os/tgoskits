@@ -22,7 +22,10 @@ pub use access::{DmaAccessError, DmaAccessId, DmaAccessPool, DmaAccessRecord, Dm
 pub use array::*;
 pub use dbox::*;
 pub use def::*;
-pub use mapping::{DmaCpuAccess, DmaMapping, DmaMappingBacking, DmaMemoryAccess};
+pub use mapping::{
+    DmaCpuAccess, DmaMapping, DmaMappingBacking, DmaMemoryAccess, DmaSharedCachePolicy,
+    DmaSharedMappingBacking,
+};
 pub use op::DmaOp;
 pub use owned::*;
 pub use pool::*;
