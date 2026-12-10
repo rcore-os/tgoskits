@@ -112,12 +112,12 @@ pub(crate) trait WalkEnd {
     }
 
     #[cfg(feature = "vfs")]
-    fn observes_beneath_create_ancestry(&self) -> bool {
+    fn observes_scoped_create_ancestry(&self) -> bool {
         false
     }
 
     #[cfg(feature = "vfs")]
-    fn lookup_beneath_create(&mut self, terminal: &TerminalName<'_>) -> VfsResult<FinalLookup> {
+    fn lookup_scoped_create(&mut self, terminal: &TerminalName<'_>) -> VfsResult<FinalLookup> {
         self.lookup(terminal.parent(), &terminal.name, false)
     }
 }
@@ -376,7 +376,7 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
     }
 
     #[cfg(feature = "vfs")]
-    fn beneath_create_start(&self, location: &Location) -> Option<RootAncestry<'ctx>> {
+    fn scoped_create_start(&self, location: &Location) -> Option<RootAncestry<'ctx>> {
         let cwd = self.context.current_dir();
         let search_boundary = self
             .context
@@ -435,6 +435,10 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
         // current segment and never grows the kernel stack.
         let mut suffixes = Vec::new();
         #[cfg(feature = "vfs")]
+        let scoped_create = (self.flags == ResolveFlags::BENEATH
+            || self.flags == ResolveFlags::IN_ROOT)
+            && end.observes_scoped_create_ancestry();
+        #[cfg(feature = "vfs")]
         let mut ancestry = None;
         'walk: loop {
             let mut created = false;
@@ -470,6 +474,12 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                             self.check_mount(&location, root)?;
                         }
                         location = root.clone();
+                        #[cfg(feature = "vfs")]
+                        if scoped_create && segment.tail.initial {
+                            // Only IN_ROOT reaches this branch for scoped create.
+                            // Seed from the root just selected by this walk.
+                            ancestry = self.scoped_create_start(&location);
+                        }
                         // A nested or resumed segment cannot restore evidence.
                         if direct.is_some() && segment.tail.initial {
                             direct = Some(DirectFromSnapshot::Root(self.context));
@@ -505,12 +515,8 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                     Component::Normal(name) => {
                         self.observer.search(&location)?;
                         #[cfg(feature = "vfs")]
-                        if first
-                            && segment.tail.initial
-                            && self.flags == ResolveFlags::BENEATH
-                            && end.observes_beneath_create_ancestry()
-                        {
-                            ancestry = self.beneath_create_start(&location);
+                        if scoped_create && first && segment.tail.initial {
+                            ancestry = self.scoped_create_start(&location);
                         }
                         let final_component = components.next().is_none();
                         // The iterator can normalize trailing slashes and dots.
@@ -523,7 +529,7 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                             // An explicit dirfd can be above the process
                             // root. Do not extend DAC rechecks past the
                             // earlier cutoff used by the actual search.
-                            let other_search_cutoff = self.flags == ResolveFlags::BENEATH
+                            let other_search_cutoff = scoped_create
                                 && location.ptr_eq(self.context.root_dir())
                                 && !location.ptr_eq(chain.start());
                             let original = if other_search_cutoff {
@@ -541,7 +547,7 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                         let (next, new, observed) = if final_component && segment.tail.terminal {
                             let require_dir = segment.tail.required != DirectoryRequirement::None;
                             #[cfg(feature = "vfs")]
-                            let lookup = if self.flags == ResolveFlags::BENEATH
+                            let lookup = if scoped_create
                                 && !require_dir
                                 && !segment.tail.follow
                                 && ancestry
@@ -550,7 +556,7 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                             {
                                 let terminal = TerminalName::new(location.clone(), name, None)
                                     .with_root_ancestry(ancestry.take());
-                                end.lookup_beneath_create(&terminal)?
+                                end.lookup_scoped_create(&terminal)?
                             } else {
                                 end.lookup(&location, name, require_dir)?
                             };

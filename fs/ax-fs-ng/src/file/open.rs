@@ -837,12 +837,12 @@ impl WalkEnd for CheckedCreateEnd<'_> {
     }
 
     #[cfg(feature = "vfs")]
-    fn observes_beneath_create_ancestry(&self) -> bool {
+    fn observes_scoped_create_ancestry(&self) -> bool {
         self.options.creates_regular_without_following() && !self.options.path
     }
 
     #[cfg(feature = "vfs")]
-    fn lookup_beneath_create(&mut self, terminal: &TerminalName<'_>) -> VfsResult<FinalLookup> {
+    fn lookup_scoped_create(&mut self, terminal: &TerminalName<'_>) -> VfsResult<FinalLookup> {
         let directory = terminal.parent();
         let name = &terminal.name;
         let Some(chain) = terminal.root_ancestry() else {

@@ -495,6 +495,100 @@ fn beneath_terminal_open_admits_plain_descent_from_mount_root_dirfd() {
 
 #[cfg(feature = "vfs")]
 #[test]
+fn in_root_terminal_open_uses_the_selected_mount_root() {
+    let mount_root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
+    let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 1000, 1000);
+    let process_root = mount_root
+        .create("process", CreateSpec::Directory, attr)
+        .unwrap();
+    let selected_parent = mount_root
+        .create("dir", CreateSpec::Directory, attr)
+        .unwrap();
+    let process_parent = process_root
+        .create("dir", CreateSpec::Directory, attr)
+        .unwrap();
+    let process = FsContext::new(process_root).unwrap();
+    let selected = process.with_dirfd(mount_root).unwrap();
+    let mut options = regular_create();
+    options.create_new(true);
+    let open = |fs: &FsContext, path, flags, policy: &TerminalOpenPolicy| {
+        options.open_with_options_and_status(&fs, path, policy, flags, fs.link_resolver().as_mut())
+    };
+
+    for (fs, path, name, expected, other, searches) in [
+        (
+            &selected,
+            "/dir/absolute",
+            "absolute",
+            &selected_parent,
+            &process_parent,
+            5,
+        ),
+        (
+            &selected,
+            "dir/relative",
+            "relative",
+            &selected_parent,
+            &process_parent,
+            5,
+        ),
+        (
+            &selected,
+            "/dir/./dot",
+            "dot",
+            &selected_parent,
+            &process_parent,
+            3,
+        ),
+        (
+            &process,
+            "/dir/non-mount-root",
+            "non-mount-root",
+            &process_parent,
+            &selected_parent,
+            3,
+        ),
+    ] {
+        let policy = TerminalOpenPolicy::default();
+        let ControlFlow::Continue((opened, created)) =
+            open(fs, path, ResolveFlags::IN_ROOT, &policy).unwrap()
+        else {
+            panic!("expected a filesystem open");
+        };
+        assert!(created);
+        assert!(
+            opened
+                .into_file()
+                .unwrap()
+                .location()
+                .ptr_eq(&expected.lookup_no_follow(name).unwrap())
+        );
+        assert!(matches!(
+            other.lookup_no_follow(name),
+            Err(VfsError::NotFound)
+        ));
+        // Only admission repeats EXEC on the terminal parent and the held start.
+        assert_eq!(*policy.searches.lock().unwrap(), searches, "{path}");
+    }
+
+    let policy = TerminalOpenPolicy::default();
+    assert!(matches!(
+        open(
+            &selected,
+            "/dir/mixed",
+            ResolveFlags::IN_ROOT | ResolveFlags::BENEATH,
+            &policy
+        ),
+        Err(VfsError::InvalidInput)
+    ));
+    assert!(matches!(
+        selected_parent.lookup_no_follow("mixed"),
+        Err(VfsError::NotFound)
+    ));
+}
+
+#[cfg(feature = "vfs")]
+#[test]
 fn beneath_terminal_open_retains_final_link_check_after_unsupported() {
     let filesystem = completion_fault_filesystem(true);
     let root = Mountpoint::new_root(&filesystem).root_location();
