@@ -199,15 +199,19 @@ mod tests {
 
     #[test]
     fn json_escapes_detail() {
-        let detail = "quote \" slash \\ newline \n pipe | end";
+        let detail = "quote \" slash \\ newline \n carriage \r tab \t control \u{1} pipe | end";
         let results = vec![
             result("D1_FS", Status::Pass, detail),
             result("D2_SHELL", Status::Skip, "missing tool"),
         ];
         let text = to_agent_json("fake", &results);
 
-        // The encoded document must not leak a raw newline outside a string.
-        assert!(!text.contains('\n'), "raw newline in JSON: {text}");
+        // Python's json.load rejects raw U+0000..U+001F inside a string, so the
+        // document must escape every control character, not just `\n`.
+        assert!(
+            !text.chars().any(char::is_control),
+            "raw control character in JSON: {text:?}"
+        );
 
         let parsed = crate::mock::json::Json::parse(&text).expect("json parses");
         assert_eq!(parsed.get("agent").and_then(Json::as_str), Some("fake"));

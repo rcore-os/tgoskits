@@ -23,13 +23,26 @@ rm -f "$out_dir"/host-*.json
 
 failures=0
 for agent in "$@"; do
+    case "$agent" in
+        */*)
+            echo "run-all: invalid agent id '$agent' (must not contain /)" >&2
+            failures=$((failures + 1))
+            continue
+            ;;
+    esac
+    json_file="$out_dir/host-$agent.json"
     if cargo run --quiet \
         --manifest-path "$root/runner/Cargo.toml" \
         --bin harness-suite -- \
         run --agent "$agent" \
         --registry "$root/agents.json" \
-        --json-out "$out_dir/host-$agent.json"; then
-        echo "run-all: $agent ok"
+        --json-out "$json_file"; then
+        if [ -f "$json_file" ]; then
+            echo "run-all: $agent ok"
+        else
+            echo "run-all: $agent exited 0 but wrote no $json_file" >&2
+            failures=$((failures + 1))
+        fi
     else
         status=$?
         echo "run-all: $agent failed (runner exit $status)" >&2
