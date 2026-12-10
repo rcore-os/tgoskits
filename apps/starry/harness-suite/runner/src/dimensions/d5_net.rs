@@ -13,7 +13,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use crate::{
     adapter::manifest::AgentManifest,
     core::dimension::{DimCtx, DimResult, Dimension},
-    dimensions::{append_session_output, check_tool_result, failure_reply, json_input, tool_name},
+    dimensions::{
+        append_session_output, check_terminal_marker, check_tool_result, failure_reply, json_input,
+        tool_name,
+    },
     mock::loopback_http::LoopbackHttp,
     protocol::{MockReply, ModelRequest, ToolCall},
 };
@@ -173,13 +176,8 @@ impl Dimension for D5Net {
                     append_session_output(&mut detail, outcome);
                     problems.push(detail);
                 }
-                if !outcome.stdout.contains(D5_DONE) {
-                    let mut problem = format!("agent stdout missing `{D5_DONE}` marker");
-                    if !outcome.stdout.trim().is_empty() {
-                        problem.push_str("; stdout: ");
-                        problem.push_str(outcome.stdout.trim());
-                    }
-                    problems.push(problem);
+                if let Err(err) = check_terminal_marker(&outcome.stdout, D5_DONE, FAILURE_PREFIX) {
+                    problems.push(err);
                 }
             }
         }
@@ -227,15 +225,13 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Script-side check that `GET /health` returned the expected body.
+/// Script-side check that `GET /health` returned exactly `ok`.
 fn verify_health_output(content: &str) -> Result<(), String> {
-    if content.contains("ok") {
+    let body = content.trim();
+    if body == "ok" {
         Ok(())
     } else {
-        Err(format!(
-            "health response did not contain `ok`: {:?}",
-            content.trim()
-        ))
+        Err(format!("health response body is {body:?}, expected `ok`"))
     }
 }
 

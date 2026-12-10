@@ -87,6 +87,30 @@ fn failure_reply(prefix: &str, reason: &str) -> MockReply {
     MockReply::Text(format!("{prefix}: {reason}"))
 }
 
+/// Accept a terminal marker only when the session stdout carries it without
+/// the scenario's abort text.
+///
+/// A harness may echo tool result content to stdout; without this guard a
+/// decoy string inside a tool result could satisfy the marker, or an echoed
+/// abort text could mask a failure. Abort text always wins.
+fn check_terminal_marker(stdout: &str, marker: &str, failure_prefix: &str) -> Result<(), String> {
+    if stdout.contains(failure_prefix) {
+        return Err(format!(
+            "agent stdout contains the abort text `{failure_prefix}`; refusing the `{marker}` \
+             marker"
+        ));
+    }
+    if !stdout.contains(marker) {
+        let mut problem = format!("agent stdout missing `{marker}` marker");
+        if !stdout.trim().is_empty() {
+            problem.push_str("; stdout: ");
+            problem.push_str(stdout.trim());
+        }
+        return Err(problem);
+    }
+    Ok(())
+}
+
 /// Flatten a tool result body to one short line for the abort message.
 fn summarize(content: &str) -> String {
     let flattened = content.trim().replace(['\n', '\r'], " ");
@@ -190,6 +214,29 @@ mod tests {
         let err = check_tool_result(&failed, "d1-1").unwrap_err();
         assert!(err.contains("reported an error"), "{err}");
         assert!(err.contains("read boom second line"), "{err}");
+    }
+
+    #[test]
+    fn check_terminal_marker_rejects_missing_or_aborted_stdout() {
+        assert!(check_terminal_marker("clean d3 done", "d3 done", "d3 script failure").is_ok());
+
+        let missing =
+            check_terminal_marker("nothing here", "d3 done", "d3 script failure").unwrap_err();
+        assert!(missing.contains("missing `d3 done` marker"), "{missing}");
+
+        let abort =
+            check_terminal_marker("d3 script failure: boom", "d3 done", "d3 script failure")
+                .unwrap_err();
+        assert!(abort.contains("abort text"), "{abort}");
+
+        // Abort text wins even when the marker is also present.
+        let both = check_terminal_marker(
+            "d3 script failure: boom then d3 done",
+            "d3 done",
+            "d3 script failure",
+        )
+        .unwrap_err();
+        assert!(both.contains("abort text"), "{both}");
     }
 
     #[test]

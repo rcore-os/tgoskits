@@ -15,7 +15,10 @@ use crate::{
         assert::run_shell,
         dimension::{DimCtx, DimResult, Dimension},
     },
-    dimensions::{append_session_output, check_tool_result, failure_reply, json_input, tool_name},
+    dimensions::{
+        append_session_output, check_terminal_marker, check_tool_result, failure_reply, json_input,
+        tool_name,
+    },
     protocol::{MockReply, ModelRequest, ToolCall},
 };
 
@@ -128,13 +131,8 @@ impl Dimension for D3Search {
                     append_session_output(&mut detail, outcome);
                     problems.push(detail);
                 }
-                if !outcome.stdout.contains(D3_DONE) {
-                    let mut problem = format!("agent stdout missing `{D3_DONE}` marker");
-                    if !outcome.stdout.trim().is_empty() {
-                        problem.push_str("; stdout: ");
-                        problem.push_str(outcome.stdout.trim());
-                    }
-                    problems.push(problem);
+                if let Err(err) = check_terminal_marker(&outcome.stdout, D3_DONE, FAILURE_PREFIX) {
+                    problems.push(err);
                 }
             }
         }

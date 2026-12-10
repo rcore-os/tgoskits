@@ -14,7 +14,10 @@ use crate::{
         assert::{assert_file_bytes, run_shell},
         dimension::{DimCtx, DimResult, Dimension},
     },
-    dimensions::{append_session_output, check_tool_result, failure_reply, json_input, tool_name},
+    dimensions::{
+        append_session_output, check_terminal_marker, check_tool_result, failure_reply, json_input,
+        tool_name,
+    },
     protocol::{MockReply, ModelRequest, ToolCall},
 };
 
@@ -47,8 +50,12 @@ impl Dimension for D4Git {
     }
 
     fn required_tools(&self) -> &'static [&'static str] {
-        // Native git tools do not exist in v1; the shell runs the real CLI.
-        &["shell"]
+        // Round 0 writes notes.txt through the harness's write tool; the
+        // remaining rounds drive the real git CLI through the shell. Both keys
+        // are part of the capability contract so a manifest without `write`
+        // skips D4 instead of failing it. Native git tools are a later
+        // extension.
+        &["write", "shell"]
     }
 
     fn script(
@@ -146,13 +153,8 @@ impl Dimension for D4Git {
                     append_session_output(&mut detail, outcome);
                     problems.push(detail);
                 }
-                if !outcome.stdout.contains(D4_DONE) {
-                    let mut problem = format!("agent stdout missing `{D4_DONE}` marker");
-                    if !outcome.stdout.trim().is_empty() {
-                        problem.push_str("; stdout: ");
-                        problem.push_str(outcome.stdout.trim());
-                    }
-                    problems.push(problem);
+                if let Err(err) = check_terminal_marker(&outcome.stdout, D4_DONE, FAILURE_PREFIX) {
+                    problems.push(err);
                 }
             }
         }
@@ -259,6 +261,13 @@ mod tests {
             content: "ok".into(),
             is_error: false,
         }
+    }
+
+    #[test]
+    fn required_tools_cover_both_write_and_shell() {
+        let tools = D4Git.required_tools();
+        assert!(tools.contains(&"write"), "{tools:?}");
+        assert!(tools.contains(&"shell"), "{tools:?}");
     }
 
     #[test]
