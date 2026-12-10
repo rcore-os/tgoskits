@@ -14,7 +14,7 @@ use axfs_ng_vfs::{
 use super::{FsContext, OpenOptions, ResolveFlags, WalkTarget, credentials};
 use crate::fs_core::{
     LinkResolver,
-    walk::{FollowTarget, TerminalName},
+    walk::{DirectFromSnapshot, FollowTarget},
 };
 
 fn regular_create() -> OpenOptions {
@@ -37,12 +37,12 @@ fn namespace(fs: &FsContext) -> Arc<MountNamespace> {
     }
 }
 
-fn prepare(
-    fs: &FsContext,
+fn prepare<'ctx>(
+    fs: &'ctx FsContext,
     options: &OpenOptions,
     path: &str,
     policy: &dyn AccessPolicy,
-) -> WalkTarget {
+) -> WalkTarget<'ctx> {
     match options
         .prepare_open(
             fs,
@@ -159,6 +159,111 @@ fn prepared_terminal_slot_creates_and_opens_only_the_observed_binding() {
 }
 
 #[test]
+fn prepared_terminal_slot_consumes_direct_snapshot_evidence() {
+    let root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
+    let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 1000, 1000);
+    let cwd = root.create("cwd", CreateSpec::Directory, attr).unwrap();
+    cwd.create("hop", CreateSpec::Directory, attr).unwrap();
+    cwd.create("symlink", CreateSpec::Symlink { target: "cwd-file" }, attr)
+        .unwrap();
+    let fs = FsContext::new(root.clone())
+        .unwrap()
+        .with_current_dir(cwd.clone())
+        .unwrap();
+    let ns = namespace(&fs);
+    let options = regular_create();
+    let policy = &axfs_ng_vfs::AllowAllPolicy;
+
+    for (path, parent, from_root) in [("/root-file", &root, true), ("cwd-file", &cwd, false)] {
+        let target = prepare(&fs, &options, path, policy);
+        let WalkTarget::Missing(terminal) = &target else {
+            panic!("expected a missing name at the snapshot start");
+        };
+        assert!(terminal.parent().ptr_eq(parent));
+        match terminal.direct_from_snapshot() {
+            Some(DirectFromSnapshot::Root(snapshot)) if from_root => {
+                assert!(core::ptr::eq(snapshot, &fs));
+            }
+            Some(DirectFromSnapshot::Cwd(snapshot)) if !from_root => {
+                assert!(core::ptr::eq(snapshot, &fs));
+            }
+            _ => panic!("wrong snapshot start for {path}"),
+        }
+        #[cfg(feature = "vfs")]
+        assert!(
+            options
+                .admit_prepared_terminal(&MountNamespace::from_location(&root), &target, policy)
+                .unwrap()
+                .is_none()
+        );
+
+        let (opened, created) = options
+            .admit_prepared_terminal(&ns, &target, policy)
+            .unwrap()
+            .unwrap()
+            .open()
+            .unwrap();
+        assert!(created);
+        let opened = opened.into_file().unwrap();
+        let existing = prepare(&fs, &options, path, policy);
+        assert!(matches!(
+            &existing,
+            WalkTarget::Existing { observed_name: Some(terminal), .. }
+                if terminal.direct_from_snapshot().is_some()
+        ));
+        let (reopened, created) = options
+            .admit_prepared_terminal(&ns, &existing, policy)
+            .unwrap()
+            .unwrap()
+            .open()
+            .unwrap();
+        assert!(!created);
+        assert!(
+            opened
+                .location()
+                .ptr_eq(reopened.into_file().unwrap().location())
+        );
+        assert!(
+            opened
+                .location()
+                .ptr_eq(&parent.lookup_no_follow(&terminal.name).unwrap())
+        );
+    }
+
+    let mut follow = options.clone();
+    follow.no_follow = false;
+    assert!(matches!(
+        prepare(&fs, &options, "symlink", policy),
+        WalkTarget::Existing { location, observed_name: Some(terminal), .. }
+            if location.node_type() == NodeType::Symlink && terminal.direct_from_snapshot().is_none()
+    ));
+    assert!(matches!(
+        options.open_with_credentials(&fs, "symlink", policy),
+        Err(VfsError::FilesystemLoop)
+    ));
+    let fd_context = fs.with_dirfd(cwd.clone()).unwrap();
+    for (snapshot, path, parent) in [
+        (&fs, "hop/../cwd-file", &cwd),
+        (&fs, "../cwd/cwd-file", &cwd),
+        (&fs, "symlink", &cwd),
+        (&fs, "./cwd-file", &cwd),
+        (&fs, "//root-file", &root),
+        (&fs, "hop/", &cwd),
+        (&fd_context, "cwd-file", &cwd),
+    ] {
+        assert!(
+            matches!(
+                prepare(snapshot, &follow, path, policy),
+                WalkTarget::Existing { observed_name: Some(terminal), .. }
+                    if terminal.parent().ptr_eq(parent)
+                        && terminal.direct_from_snapshot().is_none()
+            ),
+            "{path}"
+        );
+    }
+}
+
+#[test]
 fn prepared_terminal_slot_omits_names_not_bound_to_the_visible_target() {
     struct Jump(Location);
 
@@ -215,9 +320,9 @@ fn prepared_terminal_slot_omits_names_not_bound_to_the_visible_target() {
         prepare(&fs, &options, "mount/file", &owner),
         WalkTarget::Existing {
             location,
-            observed_name: Some(TerminalName { parent, name }),
+            observed_name: Some(terminal),
             ..
-        } if location.ptr_eq(&file) && parent.ptr_eq(&mounted) && name == "file"
+        } if location.ptr_eq(&file) && terminal.parent().ptr_eq(&mounted) && terminal.name == "file" && terminal.direct_from_snapshot().is_none()
     ));
     assert!(matches!(
         options.prepare_open(

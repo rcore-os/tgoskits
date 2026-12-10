@@ -444,7 +444,7 @@ impl FsContext {
 
     fn walk_parent<'a>(
         path: &'a Path,
-        walk: &mut PathWalk<'_, '_>,
+        walk: &mut PathWalk<'_, '_, '_>,
     ) -> VfsResult<(Location, Option<&'a str>)> {
         let name = path.file_name();
         let prefix = if name.is_some() {
@@ -588,7 +588,7 @@ impl FsContext {
         resolver: &mut dyn LinkResolver<T>,
         mut end: impl WalkEnd,
         access: (&dyn AccessPolicy, bool),
-    ) -> VfsResult<ControlFlow<T, WalkTarget>> {
+    ) -> VfsResult<ControlFlow<T, WalkTarget<'_>>> {
         if path.as_str().is_empty() {
             return Err(VfsError::NotFound);
         }

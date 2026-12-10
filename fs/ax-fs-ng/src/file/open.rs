@@ -407,7 +407,7 @@ impl OpenOptions {
                 ..
             }) => (location, newly_created),
             ControlFlow::Continue(WalkTarget::Missing(terminal)) => {
-                self.open_name_checked(&terminal.parent, &terminal.name, credentials)?
+                self.open_name_checked(terminal.parent(), &terminal.name, credentials)?
             }
         };
         self.finish_path_open(location, credentials, newly_created)
@@ -439,32 +439,39 @@ impl OpenOptions {
     fn admit_prepared_terminal<'a>(
         &'a self,
         namespace: &MountNamespace,
-        target: &WalkTarget,
+        target: &WalkTarget<'_>,
         credentials: &'a dyn AccessPolicy,
     ) -> Result<Option<AdmittedTerminal<'a>>, TerminalSlotError> {
-        let (pin, newly_created) = match target {
+        let (terminal, expected) = match target {
             WalkTarget::Missing(terminal)
                 if self.create && matches!(self.create_kind, OpenCreateKind::Regular) =>
             {
-                let (uid, gid) = self.user.unwrap_or((0, 0));
-                let attr =
-                    CreateAttr::new(NodePermission::from_bits_truncate(self.mode as _), uid, gid);
-                let pin = namespace
-                    .terminal_observation(&terminal.parent, &terminal.name, None)?
-                    .create_missing(attr, credentials)?;
-                (pin, true)
+                (terminal, None)
             }
             WalkTarget::Existing {
                 location,
                 observed_name: Some(terminal),
                 newly_created: false,
-            } => {
-                let pin = namespace
-                    .terminal_observation(&terminal.parent, &terminal.name, Some(location))?
-                    .pin_existing(credentials)?;
-                (pin, false)
-            }
+            } => (terminal, Some(location)),
             _ => return Ok(None),
+        };
+        #[cfg(feature = "vfs")]
+        let namespace = match terminal.direct_from_snapshot() {
+            Some(direct) if !core::ptr::eq(namespace, direct.namespace().as_ref()) => {
+                return Ok(None);
+            }
+            Some(direct) => direct.namespace().as_ref(),
+            None => namespace,
+        };
+        let observation =
+            namespace.terminal_observation(terminal.parent(), &terminal.name, expected)?;
+        let (pin, newly_created) = if expected.is_some() {
+            (observation.pin_existing(credentials)?, false)
+        } else {
+            let (uid, gid) = self.user.unwrap_or((0, 0));
+            let attr =
+                CreateAttr::new(NodePermission::from_bits_truncate(self.mode as _), uid, gid);
+            (observation.create_missing(attr, credentials)?, true)
         };
         Ok(Some(AdmittedTerminal {
             pin,
@@ -483,14 +490,14 @@ impl OpenOptions {
     /// changed binding must be rejected or handed back to the walk's policy
     /// (e.g. a newly occupied name may need link resolution). After create
     /// commits, admission must report that effect, never ask to retry it.
-    fn prepare_open<T>(
+    fn prepare_open<'ctx, T>(
         &self,
-        context: &FsContext,
+        context: &'ctx FsContext,
         path: &Path,
         credentials: &dyn AccessPolicy,
         flags: ResolveFlags,
         resolver: &mut dyn LinkResolver<T>,
-    ) -> VfsResult<ControlFlow<T, WalkTarget>> {
+    ) -> VfsResult<ControlFlow<T, WalkTarget<'ctx>>> {
         context.walk_open(
             path,
             flags,
@@ -680,7 +687,6 @@ mod tests {
     };
 
     use super::*;
-    use crate::fs_core::walk::TerminalName;
 
     mod terminal_slot;
 
@@ -963,8 +969,8 @@ mod tests {
 
             assert!(matches!(
                 prepare(&options, "/file"),
-                Ok(ControlFlow::Continue(WalkTarget::Missing(TerminalName { parent, name })))
-                    if parent.ptr_eq(&root) && name == "file"
+                Ok(ControlFlow::Continue(WalkTarget::Missing(terminal)))
+                    if terminal.parent().ptr_eq(&root) && terminal.name == "file"
             ));
             assert!(matches!(fs.resolve("/file"), Err(VfsError::NotFound)));
             assert!(matches!(
@@ -1083,8 +1089,8 @@ mod tests {
             assert!(
                 matches!(
                     prepare(&options, path, flags),
-                    Ok(ControlFlow::Continue(WalkTarget::Missing(TerminalName { parent, name })))
-                        if parent.ptr_eq(expected_parent) && name == expected_name
+                    Ok(ControlFlow::Continue(WalkTarget::Missing(terminal)))
+                        if terminal.parent().ptr_eq(expected_parent) && terminal.name == expected_name
                 ),
                 "{path} {flags:?}"
             );
@@ -1100,11 +1106,11 @@ mod tests {
                     prepare(&options, path, flags),
                     Ok(ControlFlow::Continue(WalkTarget::Existing {
                         location,
-                        observed_name: Some(TerminalName { parent, name }),
+                        observed_name: Some(terminal),
                         newly_created: false,
                     })) if location.ptr_eq(&target)
-                        && parent.ptr_eq(expected_parent)
-                        && name == expected_name
+                        && terminal.parent().ptr_eq(expected_parent)
+                        && terminal.name == expected_name
                 ),
                 "{path} {flags:?}"
             );

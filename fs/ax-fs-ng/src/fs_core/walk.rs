@@ -120,25 +120,82 @@ pub(crate) enum FinalLookup {
 }
 
 /// The actual parent and spelling used for a terminal lookup.
-pub(crate) struct TerminalName {
-    pub(crate) parent: Location,
+pub(crate) struct TerminalName<'ctx> {
+    parent: TerminalParent<'ctx>,
     pub(crate) name: String,
 }
 
-pub(crate) enum WalkTarget {
+enum TerminalParent<'ctx> {
+    Walked(Location),
+    Direct(DirectFromSnapshot<'ctx>),
+}
+
+/// A direct lookup from the selected root or cwd of this exact snapshot.
+/// This does not attest to the live shared context or admit a VFS operation.
+#[derive(Clone, Copy)]
+pub(crate) enum DirectFromSnapshot<'ctx> {
+    Root(&'ctx FsContext),
+    Cwd(&'ctx FsContext),
+}
+
+impl<'ctx> DirectFromSnapshot<'ctx> {
+    fn location(&self) -> &Location {
+        match self {
+            Self::Root(snapshot) => snapshot.root_dir(),
+            Self::Cwd(snapshot) => snapshot.current_dir(),
+        }
+    }
+
+    #[cfg(all(test, feature = "vfs"))]
+    pub(crate) fn namespace(self) -> &'ctx Arc<axfs_ng_vfs::MountNamespace> {
+        match self {
+            Self::Root(snapshot) | Self::Cwd(snapshot) => snapshot.mount_namespace(),
+        }
+    }
+}
+
+impl<'ctx> TerminalName<'ctx> {
+    fn new(parent: Location, name: &str, direct: Option<DirectFromSnapshot<'ctx>>) -> Self {
+        let parent = match direct {
+            Some(direct) => TerminalParent::Direct(direct),
+            None => TerminalParent::Walked(parent),
+        };
+        Self {
+            parent,
+            name: String::from(name),
+        }
+    }
+
+    pub(crate) fn parent(&self) -> &Location {
+        match &self.parent {
+            TerminalParent::Walked(parent) => parent,
+            TerminalParent::Direct(direct) => direct.location(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn direct_from_snapshot(&self) -> Option<DirectFromSnapshot<'ctx>> {
+        match self.parent {
+            TerminalParent::Walked(_) => None,
+            TerminalParent::Direct(direct) => Some(direct),
+        }
+    }
+}
+
+pub(crate) enum WalkTarget<'ctx> {
     Existing {
         location: Location,
         /// Together with `location`, the result of a same-mount name lookup.
         /// Not proof that a backing slot or any ancestor is still valid.
-        observed_name: Option<TerminalName>,
+        observed_name: Option<TerminalName<'ctx>>,
         // Only the legacy checked-create endpoint can set this.
         newly_created: bool,
     },
     // A lookup observation, not permission to create.
-    Missing(TerminalName),
+    Missing(TerminalName<'ctx>),
 }
 
-impl WalkTarget {
+impl WalkTarget<'_> {
     pub(crate) fn into_existing(self) -> VfsResult<(Location, bool)> {
         match self {
             Self::Existing {
@@ -151,26 +208,26 @@ impl WalkTarget {
     }
 }
 
-type WalkResult<T> = VfsResult<ControlFlow<T, WalkTarget>>;
+type WalkResult<'ctx, T> = VfsResult<ControlFlow<T, WalkTarget<'ctx>>>;
 
-pub(super) fn lookup_result(result: WalkResult<Infallible>) -> VfsResult<Location> {
+pub(super) fn lookup_result(result: WalkResult<'_, Infallible>) -> VfsResult<Location> {
     match result? {
         ControlFlow::Continue(target) => target.into_existing().map(|(loc, _)| loc),
         ControlFlow::Break(never) => match never {},
     }
 }
 
-pub(super) struct PathWalk<'a, 'trace, T = Infallible> {
-    context: &'a FsContext,
+pub(super) struct PathWalk<'ctx, 'a, 'trace, T = Infallible> {
+    context: &'ctx FsContext,
     flags: ResolveFlags,
     resolver: &'a mut dyn LinkResolver<T>,
     pub(super) observer: SearchObserver<'a, 'trace>,
     pub(super) followed: usize,
 }
 
-impl<'a, 'trace, T> PathWalk<'a, 'trace, T> {
+impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
     pub(super) fn new(
-        context: &'a FsContext,
+        context: &'ctx FsContext,
         flags: ResolveFlags,
         resolver: &'a mut dyn LinkResolver<T>,
         observer: SearchObserver<'a, 'trace>,
@@ -234,13 +291,16 @@ impl<'a, 'trace, T> PathWalk<'a, 'trace, T> {
         path: &Path,
         follow_final: bool,
         end: &mut impl WalkEnd,
-    ) -> WalkResult<T> {
+    ) -> WalkResult<'ctx, T> {
+        let direct = (self.flags.is_empty() && self.context.permission_boundary().is_none())
+            .then_some(DirectFromSnapshot::Cwd(self.context));
         self.resolve_core(
             self.context.current_dir().clone(),
             Segment::new(
                 Cow::Borrowed(path.as_str()),
                 WalkTail::initial(follow_final),
             ),
+            direct,
             end,
         )
     }
@@ -249,8 +309,9 @@ impl<'a, 'trace, T> PathWalk<'a, 'trace, T> {
         &mut self,
         mut location: Location,
         mut segment: Segment<'_>,
+        mut direct: Option<DirectFromSnapshot<'ctx>>,
         end: &mut impl WalkEnd,
-    ) -> WalkResult<T> {
+    ) -> WalkResult<'ctx, T> {
         // Keep only pending suffixes. A chain of terminal links replaces the
         // current segment and never grows the kernel stack.
         let mut suffixes = Vec::new();
@@ -259,17 +320,19 @@ impl<'a, 'trace, T> PathWalk<'a, 'trace, T> {
             let mut observed_name = None;
             let mut jumped = false;
             while segment.offset < segment.text.len() {
-                let mut components = Path::new(&segment.text[segment.offset..]).components();
+                let remaining = &segment.text[segment.offset..];
+                let mut components = Path::new(remaining).components();
                 let Some(component) = components.next() else {
                     break;
                 };
                 let first = segment.offset == 0;
                 segment.offset = segment.text.len() - components.as_path().as_str().len();
                 match component {
-                    Component::CurDir => {}
+                    Component::CurDir => direct = None,
                     Component::RootDir if !first => {
                         // Only the beginning of each path (not of a resumed
                         // suffix or a repeated slash) can specify a root.
+                        direct = None;
                         continue;
                     }
                     Component::RootDir => {
@@ -281,8 +344,13 @@ impl<'a, 'trace, T> PathWalk<'a, 'trace, T> {
                             self.check_mount(&location, root)?;
                         }
                         location = root.clone();
+                        // A nested or resumed segment cannot restore evidence.
+                        if direct.is_some() && segment.tail.initial {
+                            direct = Some(DirectFromSnapshot::Root(self.context));
+                        }
                     }
                     Component::ParentDir => {
+                        direct = None;
                         self.observer.search(&location)?;
                         if FsContext::at_lookup_root(&location, self.root()) {
                             if self.flags.contains(ResolveFlags::BENEATH) {
@@ -298,6 +366,11 @@ impl<'a, 'trace, T> PathWalk<'a, 'trace, T> {
                     Component::Normal(name) => {
                         self.observer.search(&location)?;
                         let final_component = components.next().is_none();
+                        // The iterator can normalize trailing slashes and dots.
+                        // Only an unmodified last name can keep direct evidence.
+                        if !final_component || remaining.len() != name.len() {
+                            direct = None;
+                        }
                         let (next, new, observed) = if final_component && segment.tail.terminal {
                             let require_dir = segment.tail.required != DirectoryRequirement::None;
                             match end.lookup(&location, name, require_dir)? {
@@ -307,10 +380,7 @@ impl<'a, 'trace, T> PathWalk<'a, 'trace, T> {
                                 FinalLookup::Missing => {
                                     self.check_containment(&location)?;
                                     return Ok(ControlFlow::Continue(WalkTarget::Missing(
-                                        TerminalName {
-                                            parent: location,
-                                            name: String::from(name),
-                                        },
+                                        TerminalName::new(location, name, direct),
                                     )));
                                 }
                             }
@@ -318,7 +388,11 @@ impl<'a, 'trace, T> PathWalk<'a, 'trace, T> {
                             (location.lookup_no_follow(name)?, false, false)
                         };
                         self.check_mount(&location, &next)?;
-                        if next.node_type() == NodeType::Symlink
+                        let symlink = next.node_type() == NodeType::Symlink;
+                        if symlink {
+                            direct = None;
+                        }
+                        if symlink
                             && (!final_component
                                 || segment.tail.follow
                                 || segment.tail.required != DirectoryRequirement::None)
@@ -361,10 +435,7 @@ impl<'a, 'trace, T> PathWalk<'a, 'trace, T> {
                                 // A covering mount returns its root, not the
                                 // object selected in the parent's name slot.
                                 // A trailing `.` is normalized by Components.
-                                observed_name = Some(TerminalName {
-                                    parent: location,
-                                    name: String::from(name),
-                                });
+                                observed_name = Some(TerminalName::new(location, name, direct));
                             }
                             location = next;
                             created = new;
@@ -447,7 +518,7 @@ impl<'a, 'trace, T> PathWalk<'a, 'trace, T> {
     }
 }
 
-impl PathWalk<'_, '_> {
+impl PathWalk<'_, '_, '_> {
     pub(super) fn resolve_link_from_cwd(&mut self, link: Location) -> VfsResult<Location> {
         if link.node_type() != NodeType::Symlink {
             return Ok(link);
@@ -459,6 +530,7 @@ impl PathWalk<'_, '_> {
             FollowTarget::Path(text) => lookup_result(self.resolve_core(
                 parent,
                 Segment::new(Cow::Owned(text), tail),
+                None,
                 &mut end,
             )),
             FollowTarget::Jump(target) => Ok(target),
