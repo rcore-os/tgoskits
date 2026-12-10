@@ -51,6 +51,14 @@ pub trait LinkResolver<T = Infallible> {
         false
     }
 
+    /// Whether this particular link can be followed by reading its VFS text
+    /// directly. Opt in only when resolution is exactly the ordinary VFS read,
+    /// with no additional policy, text rewrite, or resolver side effect.
+    /// A custom resolver returning `Path` does not imply this opt-in.
+    fn uses_vfs_symlink_text(&self, _link: &Location) -> bool {
+        false
+    }
+
     /// Follow a link. Return `Path` only for ordinary links. Errors are final;
     /// there is no fallback to display text for a magic link.
     fn resolve_link(&mut self, link: &Location) -> VfsResult<FollowTarget<T>>;
@@ -61,6 +69,10 @@ pub trait LinkResolver<T = Infallible> {
 pub struct DefaultLinkResolver;
 
 impl<T> LinkResolver<T> for DefaultLinkResolver {
+    fn uses_vfs_symlink_text(&self, _link: &Location) -> bool {
+        true
+    }
+
     fn resolve_link(&mut self, link: &Location) -> VfsResult<FollowTarget<T>> {
         link.read_link().map(FollowTarget::Path)
     }
@@ -809,13 +821,7 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
         }
     }
 
-    fn follow_link(
-        &mut self,
-        parent: &Location,
-        link: &Location,
-        tail: WalkTail,
-        accepts_terminal: bool,
-    ) -> VfsResult<FollowTarget<T>> {
+    fn begin_follow_link(&mut self, link: &Location) -> VfsResult<()> {
         if self.followed >= SYMLINKS_MAX
             || self.flags.contains(ResolveFlags::NO_SYMLINKS)
             || (self.flags.contains(ResolveFlags::NO_MAGICLINKS)
@@ -824,7 +830,23 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
             return Err(VfsError::FilesystemLoop);
         }
         self.followed += 1;
-        match self.resolver.resolve_link(link)? {
+        Ok(())
+    }
+
+    fn follow_link(
+        &mut self,
+        parent: &Location,
+        link: &Location,
+        tail: WalkTail,
+        accepts_terminal: bool,
+    ) -> VfsResult<FollowTarget<T>> {
+        self.begin_follow_link(link)?;
+        let target = if self.resolver.uses_vfs_symlink_text(link) {
+            FollowTarget::Path(link.read_link()?)
+        } else {
+            self.resolver.resolve_link(link)?
+        };
+        match target {
             FollowTarget::Path(text) if text.is_empty() => Err(VfsError::NotFound),
             FollowTarget::Path(text) => Ok(FollowTarget::Path(text)),
             FollowTarget::Jump(target) => {
@@ -1057,6 +1079,41 @@ mod tests {
             .unwrap();
         assert!(parent.ptr_eq(&target));
         assert_eq!(name, "new");
+    }
+
+    #[test]
+    fn relative_link_expansion_keeps_pending_suffix_and_resolver_policy() {
+        let fs = context();
+        let root = fs.root_dir();
+        let dir = create(root, "dir", CreateSpec::Directory);
+        let child = create(&dir, "child", CreateSpec::Directory);
+        let file = create(&child, "file", CreateSpec::Regular);
+        link(&dir, "alias", "child");
+        link(root, "entry", "dir/alias");
+
+        assert!(
+            fs.resolve_with_options(
+                "entry/file",
+                ResolveFlags::BENEATH,
+                &mut DefaultLinkResolver
+            )
+            .unwrap()
+            .ptr_eq(&file)
+        );
+
+        struct Remap;
+        impl LinkResolver for Remap {
+            fn resolve_link(&mut self, _: &Location) -> VfsResult<FollowTarget> {
+                Ok(FollowTarget::Path(String::from("alternate")))
+            }
+        }
+        let alternate = create(root, "alternate", CreateSpec::Directory);
+        let alternate_file = create(&alternate, "file", CreateSpec::Regular);
+        assert!(
+            fs.resolve_with_options("entry/file", ResolveFlags::BENEATH, &mut Remap)
+                .unwrap()
+                .ptr_eq(&alternate_file)
+        );
     }
 
     #[test]

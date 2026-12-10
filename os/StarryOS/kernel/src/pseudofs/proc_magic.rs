@@ -351,6 +351,11 @@ impl StarryLinkResolver {
 }
 
 impl LinkResolver<ProcTerminal> for StarryLinkResolver {
+    fn uses_vfs_symlink_text(&self, link: &Location) -> bool {
+        // Only the branch delegated to DefaultLinkResolver is an ordinary read.
+        !Self::is_magic(link)
+    }
+
     fn is_magic_link(&self, link: &Location) -> bool {
         Self::is_magic(link)
     }
@@ -371,6 +376,10 @@ impl LinkResolver<ProcTerminal> for StarryLinkResolver {
 struct LocationLinkResolver;
 
 impl LinkResolver for LocationLinkResolver {
+    fn uses_vfs_symlink_text(&self, link: &Location) -> bool {
+        StarryLinkResolver.uses_vfs_symlink_text(link)
+    }
+
     fn is_magic_link(&self, link: &Location) -> bool {
         StarryLinkResolver.is_magic_link(link)
     }
