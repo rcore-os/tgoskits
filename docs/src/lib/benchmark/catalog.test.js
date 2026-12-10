@@ -60,8 +60,8 @@ test('directionOf maps throughput units to higher and latency units to lower', (
 });
 
 test('groupTitle prefers catalog titles and falls back to the metric path', () => {
-  assert.equal(groupTitle('ivshmem-bench', 'send'), '发送');
-  assert.equal(groupTitle('ivshmem-bench', 'receive'), '接收');
+  assert.equal(groupTitle('ivshmem-roundtrip', 'linux-send'), 'Linux 发送');
+  assert.equal(groupTitle('ivshmem-roundtrip', 'linux-receive'), 'Linux 接收');
   assert.equal(groupTitle('wakeup', 'thread_futex_same_cpu/other'), '线程 futex · 同核 · 其他调度');
   assert.equal(groupTitle('wakeup', 'sched_yield_handoff/fifo'), 'sched_yield · 交接 · FIFO');
   assert.equal(groupTitle('block-rw', 'page'), 'page');
@@ -121,13 +121,20 @@ test('the catalog only marks the repeated-sample case and the hidden case', () =
 });
 
 test('compareCaseIds keeps catalog order and sorts unknown cases', () => {
-  const ids = ['wakeup', 'zeta', 'ivshmem-bench', 'alpha', 'sysbench'];
+  const ids = ['wakeup', 'zeta', 'ivshmem-roundtrip', 'alpha', 'sysbench'];
   assert.deepEqual([...ids].sort(compareCaseIds), [
-    'ivshmem-bench',
+    'ivshmem-roundtrip',
     'sysbench',
     'wakeup',
     'alpha',
     'zeta',
+  ]);
+  // A historical id keeps the position of the case that replaced it, and two
+  // ids that share one position fall back to their own id.
+  assert.deepEqual(['ivshmem-bench', 'vcpu-perf', 'ivc-bench'].sort(compareCaseIds), [
+    'ivc-bench',
+    'ivshmem-bench',
+    'vcpu-perf',
   ]);
 });
 
@@ -158,8 +165,8 @@ test('describeProvenance reports checks, environments and source directory', () 
   assert.equal(blockRw.environments[0].label, '板卡 · OrangePi 5 Plus（aarch64）');
 
   // A board-specific suite name still resolves to the physical board.
-  const ivc = describeProvenance('ivshmem-bench', checks);
-  assert.deepEqual(ivc.environments.map((env) => env.id), ['board:orangepi-5-plus']);
+  const roundtrip = describeProvenance('ivshmem-roundtrip', checks);
+  assert.deepEqual(roundtrip.environments.map((env) => env.id), ['board:orangepi-5-plus']);
 
   const unknown = describeProvenance('brand-new', checks);
   assert.deepEqual(unknown, {checks: [], environments: [], source: null});
@@ -207,32 +214,160 @@ test('every catalog case says whether it is a common suite or our own', () => {
   assert.equal(caseOrigin('hackbench'), 'suite');
   assert.equal(caseOrigin('netstress'), 'suite');
   assert.equal(caseOrigin('iperf3'), 'suite');
+  assert.equal(caseOrigin('ivshmem-roundtrip'), 'custom');
   assert.equal(caseOrigin('ivc-bench'), 'custom');
   assert.equal(caseOrigin('task-switch'), 'custom');
   assert.equal(caseOrigin('brand-new'), '');
 });
 
-test('a renamed case id keeps its labels without becoming a catalog entry', () => {
-  // Only the current id is a catalog entry, so the manifest keeps one check.
-  assert.ok(!('ivc-bench' in CASES));
-  assert.equal(caseDefinition('ivc-bench'), caseDefinition('ivshmem-bench'));
-  assert.equal(caseTitle('ivc-bench'), 'IVSHMEM 通道带宽');
-  assert.equal(groupTitle('ivc-bench', 'send'), '发送');
-  assert.equal(groupTitle('ivc-bench', 'receive'), '接收');
-  assert.equal(caseCategory('ivc-bench'), 'virtualization');
-  assert.equal(caseOrigin('ivc-bench'), 'custom');
-  // A legacy id keeps the catalog position of the case it was renamed to.
-  assert.ok(compareCaseIds('ivc-bench', 'vcpu-perf') < 0);
+test('the roundtrip case is the one catalog entry of the shared-memory benchmark', () => {
+  const definition = caseDefinition('ivshmem-roundtrip');
+  assert.equal(definition.title, '客户机共享内存通信');
+  assert.equal(definition.category, 'virtualization');
+  assert.equal(definition.origin, 'custom');
+  // The suite and the source directory are the ones of the check that runs.
+  assert.deepEqual(definition.suite, {
+    kind: 'axvisor-board',
+    board: 'orangepi-5-plus-ivshmem-benchmark',
+  });
+  assert.equal(definition.source, 'benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark');
+  // The two directions the report writes, and bandwidth is higher-is-better.
+  assert.equal(groupTitle('ivshmem-roundtrip', 'linux-send'), 'Linux 发送');
+  assert.equal(groupTitle('ivshmem-roundtrip', 'linux-receive'), 'Linux 接收');
+  assert.equal(directionOf('MiB/s'), 'higher');
+  // The virtualization category lists this benchmark once.
+  const shared = Object.entries(CASES).filter(
+    ([, entry]) => entry.suite?.board === 'orangepi-5-plus-ivshmem-benchmark',
+  );
+  assert.deepEqual(shared.map(([caseId]) => caseId), ['ivshmem-roundtrip']);
+
+  const provenance = describeProvenance('ivshmem-roundtrip', checks);
+  assert.deepEqual(provenance.checks.map((check) => check.id), [
+    'test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem-benchmark',
+  ]);
+  assert.equal(provenance.source, 'benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark');
 });
 
-test('a renamed metric key resolves to the current reference line', () => {
-  assert.deepEqual(
-    comparisonsFor('ivshmem-bench/send/256KiB').map((entry) => entry.value),
-    [3.251],
-  );
-  // Stored history still asks with the legacy key and reads the same line.
-  assert.deepEqual(
-    comparisonsFor('ivc-bench/send/256KiB').map((entry) => entry.value),
-    [3.251],
-  );
+test('the historical ids keep their metadata without becoming catalog entries', () => {
+  for (const caseId of ['ivc-bench', 'ivshmem-bench']) {
+    // Neither id is a catalog entry, so neither takes part in the manifest
+    // reconciliation and neither is listed as a case that still runs.
+    assert.equal(caseId in CASES, false, caseId);
+    assert.ok(caseDefinition(caseId), caseId);
+    assert.equal(caseTitle(caseId), 'IVSHMEM 通道带宽');
+    assert.equal(caseCategory(caseId), 'virtualization');
+    assert.equal(caseOrigin(caseId), 'custom');
+    assert.equal(groupTitle(caseId, 'send'), '发送');
+    assert.equal(groupTitle(caseId, 'receive'), '接收');
+    // Stored history keeps rendering, so a historical id is never hidden.
+    assert.equal(caseDefinition(caseId).disabled ?? false, false, caseId);
+    // It claims neither a manifest check nor a source directory: the
+    // definition carries no suite and no source at all.
+    assert.equal(caseDefinition(caseId).suite, undefined, caseId);
+    assert.equal(caseDefinition(caseId).source, undefined, caseId);
+    assert.deepEqual(
+      describeProvenance(caseId, checks),
+      {checks: [], environments: [], source: null},
+      caseId,
+    );
+  }
+});
+
+test('a reference line is never read from another case', () => {
+  for (const direction of ['send', 'receive']) {
+    for (const size of ['256KiB', '512KiB', '1MiB', '10MiB']) {
+      // Every historical id keeps the line stored under its own keys.
+      assert.equal(comparisonsFor(`ivc-bench/${direction}/${size}`).length, 1);
+      assert.equal(comparisonsFor(`ivshmem-bench/${direction}/${size}`).length, 1);
+      // The roundtrip case keeps its own line, under its own keys only.
+      assert.deepEqual(
+        comparisonsFor(`ivshmem-roundtrip/linux-${direction}/${size}`).map((entry) => entry.id),
+        ['rust-shyper-history'],
+      );
+    }
+  }
+  // A key of another case never resolves: the group path of the roundtrip
+  // case, its direction without the `linux-` segment, an unknown block size
+  // and a group path without a size all hold no line.
+  assert.deepEqual(comparisonsFor('ivshmem-roundtrip'), []);
+  assert.deepEqual(comparisonsFor('ivshmem-roundtrip/send/256KiB'), []);
+  assert.deepEqual(comparisonsFor('ivshmem-roundtrip/linux-send/2MiB'), []);
+  assert.deepEqual(comparisonsFor('ivshmem-roundtrip/linux-send'), []);
+});
+
+test('the roundtrip charts draw the eight rust-shyper rates in MiB/s', () => {
+  // The eight rates of the report, in Gbps, under the exact keys they answer.
+  const report = {
+    'linux-send': {'256KiB': 3.251, '512KiB': 3.252, '1MiB': 3.248, '10MiB': 3.226},
+    'linux-receive': {'256KiB': 7.657, '512KiB': 7.672, '1MiB': 7.666, '10MiB': 7.631},
+  };
+  for (const [group, sizes] of Object.entries(report)) {
+    for (const [size, gbps] of Object.entries(sizes)) {
+      const key = `ivshmem-roundtrip/${group}/${size}`;
+      const lines = comparisonsFor(key);
+      assert.equal(lines.length, 1, key);
+      const [line] = lines;
+      assert.equal(line.id, 'rust-shyper-history');
+      assert.equal(line.title, 'rust-shyper（历史参考）');
+      // The unit of the roundtrip charts, computed from the report rate and
+      // left unrounded: a gigabit is 10^9 bits, a byte is 8 bits and a
+      // mebibyte is 2^20 bytes.
+      assert.equal(line.value, (gbps * 1e9) / 8 / 2 ** 20, key);
+      // Only the fields a chart draws as a reference line.
+      assert.deepEqual(Object.keys(line).sort(), [
+        'id',
+        'max',
+        'min',
+        'note',
+        'source',
+        'title',
+        'value',
+      ]);
+      assert.equal(line.min, null);
+      assert.equal(line.max, null);
+      // The line says it is a historical reference read from the records the
+      // repository already holds, not a measurement of this round, and that
+      // it was converted to the unit of the chart.
+      assert.equal(
+        line.source,
+        '仓库既有 rust-shyper 对照记录（openEuler Embedded 24.03 LTS + GVM），非本轮测试',
+      );
+      assert.ok(line.note.includes('历史参考'), line.note);
+      assert.ok(line.note.includes('MiB/s'), line.note);
+      // The direction of the report the group was matched with.
+      assert.ok(
+        line.note.includes(group === 'linux-send' ? '共享内存平均写速率' : '共享内存平均读速率'),
+        line.note,
+      );
+      // The match is by group and block size only, and the note claims
+      // neither an aligned direction nor a known hardware difference.
+      assert.ok(line.note.includes('按历史发送/接收分组和块大小匹配，不代表同条件测试'), line.note);
+      assert.equal(line.note.includes('方向与块大小对齐'), false, line.note);
+      assert.equal(line.note.includes('硬件不同'), false, line.note);
+    }
+  }
+});
+
+test('the historical ids keep their published rates and labels', () => {
+  const published = {
+    send: {'256KiB': 3.251, '512KiB': 3.252, '1MiB': 3.248, '10MiB': 3.226},
+    receive: {'256KiB': 7.657, '512KiB': 7.672, '1MiB': 7.666, '10MiB': 7.631},
+  };
+  for (const caseId of ['ivc-bench', 'ivshmem-bench']) {
+    for (const [direction, sizes] of Object.entries(published)) {
+      for (const [size, gbps] of Object.entries(sizes)) {
+        const key = `${caseId}/${direction}/${size}`;
+        const lines = comparisonsFor(key);
+        assert.equal(lines.length, 1, key);
+        const [line] = lines;
+        assert.equal(line.id, 'rust-shyper');
+        assert.equal(line.title, 'rust-shyper');
+        assert.equal(line.value, gbps, key);
+        assert.equal(
+          line.note,
+          direction === 'send' ? '共享内存平均写速率' : '共享内存平均读速率',
+        );
+      }
+    }
+  }
 });

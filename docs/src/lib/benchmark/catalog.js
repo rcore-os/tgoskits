@@ -7,6 +7,11 @@
  * catalog entry — the entry only adds a readable name, a category and the
  * link back to the check and the source directory that produce it.
  *
+ * `CASES` describes what the manifest still runs. `HISTORICAL_CASES` describes
+ * the ids stored history still uses for benchmarks that no longer run: they
+ * keep their read-only metadata, but they are not catalog entries, so they
+ * never take part in the manifest reconciliation and never claim a check.
+ *
  * How the series of a case are drawn:
  *
  * - One metric per chart. As soon as a path and unit hold more than one series,
@@ -44,14 +49,17 @@ export const BOARDS = {
  * manifest.
  */
 export const CASES = {
-  'ivshmem-bench': {
-    title: 'IVSHMEM 通道带宽',
+  'ivshmem-roundtrip': {
+    title: '客户机共享内存通信',
     origin: 'custom',
-    description: 'AxVisor IVSHMEM 通道在 Zephyr 与 StarryOS 客户机之间收发数据的带宽，按数据块大小分别记录。',
+    description:
+      'AxVisor 上 Linux 与 Zephyr 客户机经 IVSHMEM 共享内存往返通信的带宽，按 Linux 发送与接收方向、数据块大小分别记录，单位 MiB/s。',
     category: 'virtualization',
     suite: {kind: 'axvisor-board', board: 'orangepi-5-plus-ivshmem-benchmark'},
     source: 'benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark',
-    groups: {send: '发送', receive: '接收'},
+    // The report writes the two directions of the roundtrip as
+    // `ivshmem-roundtrip/linux-send/<size>` and `.../linux-receive/<size>`.
+    groups: {'linux-send': 'Linux 发送', 'linux-receive': 'Linux 接收'},
   },
   'vcpu-perf': {
     title: 'vCPU 整数运算吞吐',
@@ -186,6 +194,38 @@ export const CASES = {
   },
 };
 
+/**
+ * Cases the manifest no longer produces, kept so the history already stored
+ * for them keeps rendering with the metadata and the group titles it was
+ * published with.
+ *
+ * An entry here is read-only history. It is not a catalog entry, so it takes
+ * no part in the manifest reconciliation; it carries neither `suite` nor
+ * `source`, so it never claims the provenance of the check that replaced it;
+ * and every id keeps its own case, group and series ids, so nothing is merged
+ * into another case — not even into the entry that replaced it.
+ *
+ * `ivc-bench` and `ivshmem-bench` are the same one-way benchmark before and
+ * after its rename, so both keep the same historical metadata; they stay two
+ * definitions because their stored ids, groups and series never merge.
+ */
+const HISTORICAL_CASES = {
+  'ivc-bench': {
+    title: 'IVSHMEM 通道带宽',
+    origin: 'custom',
+    description: 'AxVisor IVSHMEM 通道在 Zephyr 与 StarryOS 客户机之间收发数据的带宽，按数据块大小分别记录。',
+    category: 'virtualization',
+    groups: {send: '发送', receive: '接收'},
+  },
+  'ivshmem-bench': {
+    title: 'IVSHMEM 通道带宽',
+    origin: 'custom',
+    description: 'AxVisor IVSHMEM 通道在 Zephyr 与 StarryOS 客户机之间收发数据的带宽，按数据块大小分别记录。',
+    category: 'virtualization',
+    groups: {send: '发送', receive: '接收'},
+  },
+};
+
 const HIGHER_IS_BETTER = new Set([
   'MB/s',
   'MiB/s',
@@ -231,7 +271,70 @@ export const UNIT_CONVERSIONS = {
  * shared-memory writes and reads for the four block sizes. Its "write" is
  * mapped to our `send` and its "read" to our `receive`; flip the two if the
  * benchmark measures the other direction.
+ *
+ * The eight shared-memory rates are written down once, in the Gbps the page
+ * shows for the one-way benchmark that published them, and every key reads
+ * that one table. A historical id keeps the value, the unit and the label it
+ * was published with; the roundtrip case measures MiB/s, so its own keys hold
+ * the same rate converted to that unit. Each id keeps its own keys, because a
+ * key never resolves to the entries of another case.
  */
+
+/** The block sizes of the shared-memory report, in report order. */
+const SHARED_MEMORY_SIZES = ['256KiB', '512KiB', '1MiB', '10MiB'];
+
+/**
+ * The eight shared-memory rates of the rust-shyper report, in Gbps: the unit
+ * the page shows for the one-way benchmark that published them. This table is
+ * the only place the rates are written down.
+ */
+const SHARED_MEMORY_GBPS = {
+  send: {'256KiB': 3.251, '512KiB': 3.252, '1MiB': 3.248, '10MiB': 3.226},
+  receive: {'256KiB': 7.657, '512KiB': 7.672, '1MiB': 7.666, '10MiB': 7.631},
+};
+
+/** What the report calls each direction of the shared-memory measurement. */
+const SHARED_MEMORY_LABELS = {send: '共享内存平均写速率', receive: '共享内存平均读速率'};
+
+/**
+ * A report rate in MiB/s, the unit of the roundtrip charts: a gigabit is 10^9
+ * bits, a byte is 8 bits and a mebibyte is 2^20 bytes. The value stays
+ * unrounded, so only the chart rounds it for display.
+ */
+function gbpsToMiBPerSecond(gbps) {
+  return (gbps * 1e9) / 8 / 2 ** 20;
+}
+
+/**
+ * The eight shared-memory entries of one case, keyed by the exact series id
+ * the page draws. `directionPrefix` is the group segment that case writes its
+ * directions with, `toChartUnit` converts the stored rate to the unit of its
+ * charts and `noteOf` labels the direction.
+ */
+function sharedMemoryEntries(caseId, directionPrefix, toChartUnit, noteOf) {
+  const entries = {};
+  for (const direction of ['send', 'receive']) {
+    for (const size of SHARED_MEMORY_SIZES) {
+      entries[`${caseId}/${directionPrefix}${direction}/${size}`] = {
+        value: toChartUnit(SHARED_MEMORY_GBPS[direction][size]),
+        note: noteOf(direction),
+      };
+    }
+  }
+  return entries;
+}
+
+/** The label the historical ids were published with. */
+const publishedNote = (direction) => SHARED_MEMORY_LABELS[direction];
+
+/**
+ * The label of the roundtrip keys: the same rate, converted to the unit of
+ * the roundtrip charts and drawn as a reference only.
+ */
+const historyNote = (direction) =>
+  `rust-shyper 历史参考：${SHARED_MEMORY_LABELS[direction]}，` +
+  '按 Gbps×10⁹/8/2²⁰ 换算为 MiB/s；按历史发送/接收分组和块大小匹配，不代表同条件测试';
+
 export const COMPARISONS = [
   {
     id: 'rust-shyper',
@@ -247,37 +350,38 @@ export const COMPARISONS = [
         max: 287,
         note: '10 组最大切换开销的均值、最小值与最大值',
       },
-      'ivshmem-bench/send/256KiB': {value: 3.251, note: '共享内存平均写速率'},
-      'ivshmem-bench/send/512KiB': {value: 3.252, note: '共享内存平均写速率'},
-      'ivshmem-bench/send/1MiB': {value: 3.248, note: '共享内存平均写速率'},
-      'ivshmem-bench/send/10MiB': {value: 3.226, note: '共享内存平均写速率'},
-      'ivshmem-bench/receive/256KiB': {value: 7.657, note: '共享内存平均读速率'},
-      'ivshmem-bench/receive/512KiB': {value: 7.672, note: '共享内存平均读速率'},
-      'ivshmem-bench/receive/1MiB': {value: 7.666, note: '共享内存平均读速率'},
-      'ivshmem-bench/receive/10MiB': {value: 7.631, note: '共享内存平均读速率'},
+      // The historical ids keep the Gbps value and the label they were
+      // published with; only the roundtrip keys convert the unit.
+      ...sharedMemoryEntries('ivc-bench', '', (gbps) => gbps, publishedNote),
+      ...sharedMemoryEntries('ivshmem-bench', '', (gbps) => gbps, publishedNote),
     },
   },
+  {
+    // The roundtrip charts show MiB/s, so the same eight rates are drawn
+    // there converted to that unit, under the exact keys of that case.
+    id: 'rust-shyper-history',
+    title: 'rust-shyper（历史参考）',
+    source: '仓库既有 rust-shyper 对照记录（openEuler Embedded 24.03 LTS + GVM），非本轮测试',
+    entries: sharedMemoryEntries(
+      'ivshmem-roundtrip',
+      'linux-',
+      gbpsToMiBPerSecond,
+      historyNote,
+    ),
+  },
 ];
-
-/** The stored reference key of a metric, following a legacy case id to its rename. */
-function comparisonKey(key) {
-  const separator = key.indexOf('/');
-  if (separator === -1) return key;
-  return `${currentCaseId(key.slice(0, separator))}${key.slice(separator)}`;
-}
 
 /** Reference lines of other systems for one chart, in the chart's unit. */
 export function comparisonsFor(key) {
   if (typeof key !== 'string' || key === '') return [];
-  const stored = comparisonKey(key);
-  return COMPARISONS.filter((system) => stored in system.entries).map((system) => ({
+  return COMPARISONS.filter((system) => key in system.entries).map((system) => ({
     id: system.id,
     title: system.title,
     source: system.source,
-    value: system.entries[stored].value,
-    min: system.entries[stored].min ?? null,
-    max: system.entries[stored].max ?? null,
-    note: system.entries[stored].note ?? '',
+    value: system.entries[key].value,
+    min: system.entries[key].min ?? null,
+    max: system.entries[key].max ?? null,
+    note: system.entries[key].note ?? '',
   }));
 }
 
@@ -307,25 +411,11 @@ const SERIES_LABELS = {
 const CASE_ORDER = Object.keys(CASES);
 
 /**
- * Case ids that stored history still uses after a rename. The catalog itself
- * lists only the current ids, so the manifest keeps one entry per case; a
- * legacy id resolves to the current definition for read-only metadata (title,
- * description, category, origin, group labels and case order). Series ids,
- * group ids and stored history are never rewritten, and a legacy id never
- * becomes a catalog entry.
+ * The read-only definition of a case: the catalog entry the manifest still
+ * produces, or the historical entry of an id stored history still uses.
  */
-const LEGACY_CASE_IDS = {
-  'ivc-bench': 'ivshmem-bench',
-};
-
-/** The current id of a case, following a legacy id to its rename. */
-function currentCaseId(caseId) {
-  return LEGACY_CASE_IDS[caseId] ?? caseId;
-}
-
-/** The read-only definition of a case, following a legacy id to its rename. */
 function definitionOf(caseId) {
-  return CASES[currentCaseId(caseId)] ?? null;
+  return CASES[caseId] ?? HISTORICAL_CASES[caseId] ?? null;
 }
 
 /** Which direction of change means "better" for a unit. */
@@ -371,11 +461,30 @@ export function categoryTitle(category) {
   return CATEGORIES[category] ?? CATEGORIES.other;
 }
 
-/** Stable case order: catalog order first, unknown cases alphabetically. */
+/**
+ * Where a historical id sorts: the catalog position of the case that replaced
+ * it, so the navigation keeps listing it where readers already expect it.
+ *
+ * The anchor orders the navigation and nothing else. It never resolves an id
+ * to another definition, so groups, series, reference lines and provenance
+ * stay with the id itself.
+ */
+const SORT_ANCHORS = {
+  'ivc-bench': 'ivshmem-roundtrip',
+  'ivshmem-bench': 'ivshmem-roundtrip',
+};
+
+/**
+ * Stable case order: catalog order first, then every other case alphabetically.
+ * A historical id keeps the position of the case that replaced it; two ids
+ * that share one position fall back to their own id, so their order is stable.
+ */
 export function compareCaseIds(left, right) {
-  const leftIndex = CASE_ORDER.indexOf(currentCaseId(left));
-  const rightIndex = CASE_ORDER.indexOf(currentCaseId(right));
-  if (leftIndex !== -1 && rightIndex !== -1) return leftIndex - rightIndex;
+  const leftIndex = CASE_ORDER.indexOf(SORT_ANCHORS[left] ?? left);
+  const rightIndex = CASE_ORDER.indexOf(SORT_ANCHORS[right] ?? right);
+  if (leftIndex !== -1 && rightIndex !== -1) {
+    return leftIndex - rightIndex || left.localeCompare(right, 'en');
+  }
   if (leftIndex !== -1) return -1;
   if (rightIndex !== -1) return 1;
   return left.localeCompare(right, 'en');
@@ -497,8 +606,9 @@ function environmentOf(suite) {
  * those checks use and the repository directory that holds the benchmark.
  */
 export function describeProvenance(caseId, checks) {
-  // Manifest provenance stays on the current id: the check that produced a
-  // legacy id is gone, so a legacy id claims no check and no source directory.
+  // Manifest provenance stays on the catalog: the check that produced a
+  // historical id is gone, so such an id claims no check and no source
+  // directory, not even the ones of the case that replaced it.
   const definition = CASES[caseId];
   const matched = matchChecks(definition?.suite, checks ?? []);
   const environments = new Map();

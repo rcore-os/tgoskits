@@ -384,6 +384,8 @@ test('a legacy case id keeps its own case, group and series ids', () => {
     'ivc-bench',
     'ivshmem-bench',
   ]);
+  // Both keep the position of the case that replaced them, ordered by id.
+  assert.deepEqual(source.cases.map((item) => item.id), ['ivc-bench', 'ivshmem-bench']);
   assert.deepEqual(source.series.map((item) => item.id).sort(), [
     'ivc-bench/send/256KiB',
     'ivshmem-bench/send/256KiB',
@@ -392,4 +394,98 @@ test('a legacy case id keeps its own case, group and series ids', () => {
   assert.deepEqual(legacy.groups.map((group) => group.id), ['ivc-bench/send|Gbps']);
   assert.equal(legacy.groups[0].title, '发送');
   assert.equal(legacy.title, 'IVSHMEM 通道带宽');
+});
+
+test('the roundtrip case keeps its title, category and MiB/s unit', () => {
+  // The eight metrics the report writes for one run of the board check.
+  const metrics = [];
+  for (const direction of ['linux-send', 'linux-receive']) {
+    for (const size of ['256KiB', '512KiB', '1MiB', '10MiB']) {
+      metrics.push({name: `ivshmem-roundtrip/${direction}/${size}`, unit: 'MiB/s', value: 1200});
+    }
+  }
+  const [source] = normalizeHistory({
+    axvisor: [
+      {
+        date: '2026-12-09',
+        revision: 'dddddddddddd',
+        metrics,
+      },
+    ],
+  });
+
+  const roundtrip = source.cases.find((item) => item.id === 'ivshmem-roundtrip');
+  assert.equal(roundtrip.title, '客户机共享内存通信');
+  assert.equal(roundtrip.category, 'virtualization');
+  // Every block size of a direction is a chart of its own, titled by direction.
+  assert.deepEqual(roundtrip.groups.map((group) => group.id), [
+    'ivshmem-roundtrip/linux-send|MiB/s|256KiB',
+    'ivshmem-roundtrip/linux-send|MiB/s|512KiB',
+    'ivshmem-roundtrip/linux-send|MiB/s|1MiB',
+    'ivshmem-roundtrip/linux-send|MiB/s|10MiB',
+    'ivshmem-roundtrip/linux-receive|MiB/s|256KiB',
+    'ivshmem-roundtrip/linux-receive|MiB/s|512KiB',
+    'ivshmem-roundtrip/linux-receive|MiB/s|1MiB',
+    'ivshmem-roundtrip/linux-receive|MiB/s|10MiB',
+  ]);
+  assert.deepEqual(roundtrip.groups.map((group) => group.title), [
+    'Linux 发送 · 256KiB',
+    'Linux 发送 · 512KiB',
+    'Linux 发送 · 1MiB',
+    'Linux 发送 · 10MiB',
+    'Linux 接收 · 256KiB',
+    'Linux 接收 · 512KiB',
+    'Linux 接收 · 1MiB',
+    'Linux 接收 · 10MiB',
+  ]);
+  // The published MiB/s is shown as it is: only MB/s reads as Gbps.
+  for (const group of roundtrip.groups) {
+    assert.equal(group.unit, 'MiB/s');
+    assert.equal(group.direction, 'higher');
+    assert.equal(group.aggregate, false);
+  }
+  const series = source.seriesById.get('ivshmem-roundtrip/linux-send/256KiB');
+  assert.equal(series.unit, 'MiB/s');
+  assert.deepEqual(series.values, [1200]);
+});
+
+test('the roundtrip case and the historical ids stay separate cases', () => {
+  const [source] = normalizeHistory({
+    axvisor: [
+      {
+        date: '2026-12-09',
+        revision: 'dddddddddddd',
+        metrics: [
+          {name: 'ivshmem-roundtrip/linux-send/256KiB', unit: 'MiB/s', value: 1200},
+          {name: 'ivshmem-bench/send/256KiB', unit: 'MB/s', value: 3.2},
+          {name: 'ivc-bench/send/256KiB', unit: 'MB/s', value: 3.1},
+        ],
+      },
+    ],
+  });
+
+  // Three ids, three cases: nothing is merged and no id is rewritten.
+  assert.deepEqual(source.cases.map((item) => item.id).sort(), [
+    'ivc-bench',
+    'ivshmem-bench',
+    'ivshmem-roundtrip',
+  ]);
+  assert.deepEqual(source.series.map((item) => item.id).sort(), [
+    'ivc-bench/send/256KiB',
+    'ivshmem-bench/send/256KiB',
+    'ivshmem-roundtrip/linux-send/256KiB',
+  ]);
+  // Every case keeps its own group and its own unit.
+  assert.deepEqual(
+    source.cases.map((item) => item.groups.map((group) => group.id)).sort(),
+    [
+      ['ivc-bench/send|Gbps'],
+      ['ivshmem-bench/send|Gbps'],
+      ['ivshmem-roundtrip/linux-send|MiB/s'],
+    ].sort(),
+  );
+  assert.equal(source.seriesById.get('ivshmem-roundtrip/linux-send/256KiB').unit, 'MiB/s');
+  assert.equal(source.seriesById.get('ivshmem-bench/send/256KiB').unit, 'Gbps');
+  assert.equal(source.seriesById.get('ivc-bench/send/256KiB').unit, 'Gbps');
+  assert.deepEqual(source.seriesById.get('ivshmem-bench/send/256KiB').values, [3.2 / 125]);
 });
