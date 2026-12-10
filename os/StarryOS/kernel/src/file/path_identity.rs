@@ -2,7 +2,7 @@
 
 use alloc::{string::String, sync::Arc, vec::Vec};
 
-use axfs_ng_vfs::{DirEntry, Location, VfsError, VfsResult, WeakDirEntry};
+use axfs_ng_vfs::{DentryPosition, DirEntry, Location, VfsError, VfsResult, WeakDirEntry};
 
 use crate::sync::Mutex;
 
@@ -72,10 +72,25 @@ fn destination(entry: &DirEntry) -> Option<Arc<Destination>> {
         .map(|item| item.to.clone())
 }
 
+fn published_entry(entry: &DirEntry) -> Option<DirEntry> {
+    destination(entry).and_then(|dest| dest.entry.upgrade())
+}
+
+fn same_dentry(a: &DirEntry, b: &DirEntry) -> bool {
+    if a.ptr_eq(b) {
+        return true;
+    }
+    let a_move = published_entry(a);
+    let b_move = published_entry(b);
+    a_move.as_ref().unwrap_or(a).ptr_eq(b_move.as_ref().unwrap_or(b))
+}
+
 fn descend(mut entry: DirEntry, suffix: &[DirEntry]) -> Option<DirEntry> {
     for child in suffix.iter().rev() {
         entry = entry.as_dir().ok()?.lookup(&child.name()).ok()?;
-        if entry.inode() != child.inode() {
+        // A published move for an ancestor does not prove that a name
+        // beneath it still denotes the held child.
+        if !same_dentry(&entry, child) {
             return None;
         }
     }
@@ -109,13 +124,13 @@ pub(crate) fn prior_spellings(location: &Location) -> Vec<Location> {
     locations
 }
 
-/// Rebase a held dentry (or its renamed ancestor) without replacing it with a
-/// different inode that happened to acquire the old spelling.
+/// Follow published replacements without treating another hard link or a
+/// reused directory slot as the held dentry.
 pub(crate) fn current_location(location: &Location) -> Location {
     let mut entry = location.entry().clone();
     let mut suffix = Vec::new();
     loop {
-        let moved = destination(&entry).and_then(|dest| dest.entry.upgrade());
+        let moved = published_entry(&entry);
         if let Some(moved) = moved {
             return descend(moved, &suffix).map_or_else(
                 || location.clone(),
@@ -134,40 +149,52 @@ pub(crate) fn display_path(location: &Location) -> VfsResult<String> {
     if let Some(dest) = destination(location.entry())
         && dest.entry.upgrade().is_none()
     {
-        // The renamed dentry may have been evicted after unlink. Keep its
-        // last spelling for readlink, never as input to magic-link traversal.
+        // Keep the last published spelling; a live lookup at that name
+        // cannot prove the identity of a replacement that is gone.
         if let Some(parent) = dest.parent.as_ref().and_then(WeakDirEntry::upgrade) {
-            let parent = current_location(&Location::new(location.mountpoint().clone(), parent));
-            return display_child(location, &parent, &dest.name);
+            let parent = Location::new(location.mountpoint().clone(), parent);
+            if matches!(
+                parent.entry().as_dir().and_then(|dir| dir.lookup(&dest.name)),
+                Err(VfsError::NotFound)
+            ) {
+                return display_spelling(&parent, &dest.name, true);
+            }
         }
         if let Some(path) = &dest.last_path {
-            let mut path = path.clone();
-            path.push_str(" (deleted)");
-            return Ok(path);
+            return Ok(path.clone());
         }
     }
 
     let location = current_location(location);
-    if !location.is_root_of_mount()
-        && let Some(parent) = location.parent()
-    {
-        return display_child(
-            &location,
-            &current_location(&parent),
-            &location.entry().name(),
-        );
+    if !location.is_root_of_mount() {
+        match location.entry().position() {
+            DentryPosition::Disconnected { parent, name } => {
+                let parent = Location::new(location.mountpoint().clone(), parent);
+                return display_spelling(&parent, &name, true);
+            }
+            DentryPosition::Linked { parent, name } => {
+                let held_parent = Location::new(location.mountpoint().clone(), parent);
+                let parent = current_location(&held_parent);
+                return match parent.entry().as_dir().and_then(|dir| dir.lookup(&name)) {
+                    Ok(entry) if same_dentry(location.entry(), &entry) => {
+                        display_spelling(&parent, &name, false)
+                    }
+                    Err(VfsError::NotFound) => display_spelling(&parent, &name, true),
+                    // Legacy lookup can refresh an entry on eviction. A
+                    // different pointer is not evidence of unlink, nor is
+                    // it grounds to adopt a current spelling.
+                    _ => display_spelling(&held_parent, &name, false),
+                };
+            }
+            DentryPosition::Root | DentryPosition::Anonymous { .. } => {}
+        }
     }
     Ok(String::from(location.absolute_path()?.as_str()))
 }
 
-fn display_child(location: &Location, parent: &Location, name: &str) -> VfsResult<String> {
+fn display_spelling(parent: &Location, name: &str, deleted: bool) -> VfsResult<String> {
     let mut path = String::from(parent.absolute_path()?.join(name).as_str());
-    let detached = match parent.entry().as_dir().and_then(|dir| dir.lookup(name)) {
-        Ok(entry) => entry.inode() != location.inode(),
-        Err(VfsError::NotFound) => true,
-        Err(_) => false,
-    };
-    if detached {
+    if deleted {
         path.push_str(" (deleted)");
     }
     Ok(path)

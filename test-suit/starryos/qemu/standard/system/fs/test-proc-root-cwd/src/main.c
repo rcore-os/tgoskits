@@ -494,7 +494,7 @@ static int check_magic_target_identity(void)
     return 0;
 }
 
-static int check_same_inode_rename(void)
+static int check_hardlink_path_identity(void)
 {
     char path[] = "/tmp/proc-hardlink-XXXXXX";
     int fd = mkstemp(path);
@@ -506,9 +506,22 @@ static int check_same_inode_rename(void)
     struct stat a, b;
     MAGIC_CHECK(stat(path, &a) == 0 && stat(alias, &b) == 0 && a.st_ino == b.st_ino);
     MAGIC_CHECK(readlink_to(fdlink, link, sizeof(link)) == 0 && !strcmp(link, path));
-    MAGIC_CHECK(unlink(alias) == 0);
-    MAGIC_CHECK(readlink_to(fdlink, link, sizeof(link)) == 0 && !strcmp(link, path));
-    MAGIC_CHECK(close(fd) == 0 && unlink(path) == 0);
+    int alias_fd = open(alias, O_RDONLY);
+    MAGIC_CHECK(alias_fd >= 0);
+    char alias_fdlink[64];
+    snprintf(alias_fdlink, sizeof(alias_fdlink), "/proc/self/fd/%d", alias_fd);
+    MAGIC_CHECK(readlink_to(alias_fdlink, link, sizeof(link)) == 0 && !strcmp(link, alias));
+
+    /* Names of hard links are independent even when the inode stays live. */
+    MAGIC_CHECK(unlink(path) == 0);
+    MAGIC_CHECK(linkat(AT_FDCWD, alias, AT_FDCWD, path, 0) == 0);
+    char deleted[sizeof(path) + sizeof(" (deleted)")];
+    snprintf(deleted, sizeof(deleted), "%s (deleted)", path);
+    MAGIC_CHECK(readlink_to(fdlink, link, sizeof(link)) == 0 && !strcmp(link, deleted));
+    MAGIC_CHECK(readlink_to(alias_fdlink, link, sizeof(link)) == 0 && !strcmp(link, alias));
+    MAGIC_CHECK(fstat(fd, &a) == 0 && stat(path, &b) == 0 && a.st_ino == b.st_ino);
+    MAGIC_CHECK(close(alias_fd) == 0 && close(fd) == 0);
+    MAGIC_CHECK(unlink(alias) == 0 && unlink(path) == 0);
     return 0;
 }
 
@@ -815,7 +828,7 @@ int main(void)
     printf("INFO: after chdir(/), /proc/self/cwd -> /\n");
 
     if (check_magic_target_identity() || check_proc_continuation()) return 1;
-    int failed = check_same_inode_rename();
+    int failed = check_hardlink_path_identity();
     failed |= check_magic_pipe();
     failed |= check_proc_links_and_permissions();
     failed |= check_live_proc_inodes();
