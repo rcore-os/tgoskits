@@ -2,6 +2,8 @@ use alloc::{string::String, sync::Arc};
 use core::{any::Any, ops::ControlFlow};
 use std::sync::Mutex;
 
+#[cfg(feature = "vfs")]
+use axfs_ng_vfs::tree::SimpleSymlink;
 use axfs_ng_vfs::{
     AccessPolicy, CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
     DirectoryCursor, FileNode, Filesystem, FilesystemOps, InstalledEntry, Location, Metadata,
@@ -404,6 +406,61 @@ fn root_terminal_open_creates_with_the_original_permission_order() {
 
 #[cfg(feature = "vfs")]
 #[test]
+fn root_terminal_open_path_only_create_keeps_legacy_behavior() {
+    let root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
+    let fs = FsContext::new(root).unwrap();
+    let mut options = OpenOptions::new();
+    options.read(true).path(true).create(true).no_follow(true);
+    let policy = TerminalOpenPolicy::default();
+
+    let opened = options
+        .open_with_credentials(&fs, "/slot", &policy)
+        .unwrap()
+        .into_file()
+        .unwrap();
+    assert!(opened.location().ptr_eq(&fs.resolve("/slot").unwrap()));
+    assert!(opened.flags().contains(super::FileFlags::PATH));
+    // Legacy checked-open checks WRITE but does not repeat the walk's EXEC check.
+    assert_eq!(*policy.searches.lock().unwrap(), 1);
+}
+
+#[cfg(feature = "vfs")]
+#[test]
+fn root_terminal_open_reobserved_link_only_returns_lookup_errors() {
+    for (readonly, exclusive, expected) in [
+        (false, false, VfsError::FilesystemLoop),
+        (false, true, VfsError::AlreadyExists),
+        (true, true, VfsError::ReadOnlyFilesystem),
+    ] {
+        let filesystem = completion_fault_filesystem(true);
+        let root = Mountpoint::new_root(&filesystem).root_location();
+        root.mountpoint().set_readonly(readonly).unwrap();
+        let backend = root.entry().downcast::<CompletionFaultDir>().unwrap();
+        let fs = FsContext::new(root).unwrap();
+        let mut options = regular_create();
+        options.create_new(exclusive).truncate(true);
+        let policy = TerminalOpenPolicy::default();
+
+        assert!(matches!(
+            options.open_with_credentials(&fs, "/late-link", &policy),
+            Err(actual) if actual == expected
+        ));
+        // The name was absent at first observation; the second walk found a
+        // link without direct evidence. No terminal authorization or create ran.
+        assert_eq!(*policy.searches.lock().unwrap(), 2);
+        assert_eq!(backend.state.lock().unwrap().attempts, 0);
+        assert_eq!(
+            fs.root_dir()
+                .lookup_no_follow("late-link")
+                .unwrap()
+                .node_type(),
+            NodeType::Symlink
+        );
+    }
+}
+
+#[cfg(feature = "vfs")]
+#[test]
 fn root_terminal_open_falls_back_only_for_explicit_unsupported() {
     let unopened = |ordered| {
         let fs = completion_fault_filesystem(ordered);
@@ -490,6 +547,8 @@ struct CompletionFaultDir {
 struct CompletionFaultState {
     attempts: usize,
     file: Option<Arc<SimpleFile>>,
+    #[cfg(feature = "vfs")]
+    saw_missing_link: bool,
 }
 
 fn completion_fault_filesystem(ordered: bool) -> Filesystem {
@@ -557,6 +616,21 @@ impl DirNodeOps for CompletionFaultDir {
     }
 
     fn lookup(&self, name: ValidatedName<'_>) -> VfsResult<DirEntry> {
+        #[cfg(feature = "vfs")]
+        if name.as_str() == "late-link" {
+            // Deterministically observe a normal link appearing after lookup.
+            let seen = &mut self.state.lock().unwrap().saw_missing_link;
+            if !core::mem::replace(seen, true) {
+                return Err(VfsError::NotFound);
+            }
+            return Ok(DirEntry::new_symlink(
+                SimpleSymlink::new(self.fs.clone(), || Ok("absent")),
+                Reference::new(
+                    Some(self.this.upgrade().unwrap()),
+                    String::from(name.as_str()),
+                ),
+            ));
+        }
         if name.as_str() != "slot" {
             return Err(VfsError::NotFound);
         }

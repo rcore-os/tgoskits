@@ -404,7 +404,9 @@ impl OpenOptions {
             self.prepare_open(context, path, credentials, flags, resolver)?
         };
         #[cfg(feature = "vfs")]
-        let target = if can_create_after_walk {
+        // Library callers can request path-only handles with create flags.
+        // Keep their legacy checked-open path, independent of syscall flags.
+        let target = if can_create_after_walk && !self.path {
             let mut target = target;
             for reobserved in [false, true] {
                 match &target {
@@ -439,16 +441,21 @@ impl OpenOptions {
                         observed_name,
                         ..
                     }) if reobserved => {
-                        // An unfollowed link cannot result in an I/O open.
-                        // Other targets must still be bound directly to this root.
-                        if location.node_type() != NodeType::Symlink
-                            && !matches!(
-                                observed_name
-                                    .as_ref()
-                                    .and_then(TerminalName::direct_from_snapshot),
-                                Some(DirectFromSnapshot::Root(_))
-                            )
-                        {
+                        if !matches!(
+                            observed_name
+                                .as_ref()
+                                .and_then(TerminalName::direct_from_snapshot),
+                            Some(DirectFromSnapshot::Root(_))
+                        ) {
+                            // The pure lookup has already checked readonly
+                            // and exclusive create. An unfollowed link can
+                            // return ELOOP, but must never reach open.
+                            if !self.path
+                                && self.no_follow
+                                && location.node_type() == NodeType::Symlink
+                            {
+                                return Err(VfsError::FilesystemLoop);
+                            }
                             return Err(VfsError::WouldBlock);
                         }
                         break;
