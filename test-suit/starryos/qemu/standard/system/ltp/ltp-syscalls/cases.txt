@@ -80,6 +80,8 @@ getcwd02
 getgroups01
 getpgid01
 getpgid02
+getpriority01
+getpriority02
 getrandom03
 getrlimit01
 getrlimit02
@@ -89,6 +91,8 @@ getsid02
 getsockopt02
 getuid03
 getxattr01
+inotify_init1_01
+inotify_init1_02
 io_uring03
 kill05
 kill06
@@ -153,6 +157,7 @@ pwrite01
 pwritev201
 read04
 readdir01
+readlinkat01
 recvmsg02
 rename03
 rename04
@@ -172,10 +177,15 @@ sched_get_priority_max02
 sched_get_priority_min01
 sched_get_priority_min02
 sched_getaffinity01
+sched_setaffinity01
 sendfile02
 sendfile03
 sendmmsg01
 setgroups02
+setpgid01
+setpgid02
+setpgid03
+setpriority02
 setresuid01
 setreuid01
 setrlimit02
@@ -188,6 +198,8 @@ sigsuspend01
 socketpair02
 splice01
 statx12
+sysinfo01
+sysinfo02
 syslog12
 tgkill03
 timerfd01
@@ -199,6 +211,8 @@ times03
 tkill01
 truncate02
 umask01
+uname01
+uname02
 unlinkat01
 unshare01
 unshare02
