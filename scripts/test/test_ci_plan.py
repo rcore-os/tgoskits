@@ -837,6 +837,37 @@ command = "cargo xtask clippy --all"
                 self.assertEqual(with_impact, baseline)
                 self.assert_unique_ids(main_test_rows(with_impact))
 
+    def test_custom_kexec_suite_change_selects_its_owned_check(self) -> None:
+        path = "test-suit/starryos/qemu/linux-kexec-aarch64/ci.sh"
+        context = ci_plan.PlanContext(
+            repository="rcore-os/tgoskits",
+            repository_owner="rcore-os",
+            event_name="pull_request",
+            head_repository="rcore-os/tgoskits",
+            base_ref="dev",
+            impact=ci_plan.CiImpact(
+                full=False,
+                reason="fixture",
+                changed_paths=(path,),
+                test_suite_paths=(path,),
+                exclusive=True,
+            ),
+        )
+
+        plan = ci_plan.build_main_plan(context)
+
+        self.assertFalse(plan["static_required"])
+        self.assertEqual(plan["static_matrix"]["include"], [])
+        self.assertTrue(plan["starry_required"])
+        self.assertEqual(
+            [row["name"] for row in plan["starry_matrix"]["include"]],
+            ["QEMU aarch64 · Linux kexec"],
+        )
+        self.assertEqual(
+            plan["starry_matrix"]["include"][0]["command"],
+            "bash test-suit/starryos/qemu/linux-kexec-aarch64/ci.sh",
+        )
+
     def test_pure_test_suite_change_runs_only_the_exact_registered_case(self) -> None:
         context = ci_plan.PlanContext(
             repository="rcore-os/tgoskits",

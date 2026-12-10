@@ -119,6 +119,7 @@ CHECK_FIELDS = {
     "impact_packages",
     "pull_request_command",
     "suite",
+    "suite_paths",
 }
 REQUIRED_CHECK_FIELDS = {"id", "name", "command"}
 BOOLEAN_CHECK_FIELDS = {
@@ -594,6 +595,16 @@ def _validate_check(
     suite = check.get("suite")
     if suite is not None:
         _validate_suite_registrations(suite, location)
+
+    suite_paths = check.get("suite_paths")
+    if suite_paths is not None:
+        _validate_string_array(suite_paths, "suite_paths", location)
+        for value in suite_paths:
+            path = Path(value)
+            if path.is_absolute() or path.as_posix() != value or ".." in path.parts:
+                raise PlanError(
+                    f"{location} suite_paths must be normalized relative paths"
+                )
 
     return check
 

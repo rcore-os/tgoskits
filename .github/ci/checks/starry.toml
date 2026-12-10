@@ -42,6 +42,7 @@ arch = "aarch64"
 [[check]]
 id = "test-starry-aarch64-linux-kexec"
 impact_targets = ["starry:aarch64"]
+suite_paths = ["test-suit/starryos/qemu/linux-kexec-aarch64"]
 name = "QEMU aarch64 · Linux kexec"
 cache_key = "test-starry-aarch64-linux-kexec"
 apk_region = "us"

@@ -38,7 +38,9 @@ feature，等待客户机写入测试专用 `/proc/starry-test-coverage`，由�
 [AArch64 Linux kexec 接收用例](qemu/linux-kexec-aarch64/README.md) 不走默认
 `starry test qemu` 批次；CI 的 `test-starry-aarch64-linux-kexec` 检查在
 `starry:aarch64` 变更时运行 [ci.sh](qemu/linux-kexec-aarch64/ci.sh)，构建固定的
-arm64 Linux `Image` 后调用 `run.sh`。
+arm64 Linux `Image` 后调用 `run.sh`。该检查通过 `suite_paths` 拥有
+`qemu/linux-kexec-aarch64`，只修改该目录内的脚本、init 程序或配置时也会单独
+选中这项检查。
 
 ## 发现规则与当前目录
 
