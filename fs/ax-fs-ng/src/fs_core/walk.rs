@@ -6,7 +6,9 @@ use axfs_ng_vfs::{
     path::{Component, Path},
 };
 #[cfg(feature = "vfs")]
-use axfs_ng_vfs::{MountNamespace, PinnedLocation, TerminalAncestor, TerminalSlotError};
+use axfs_ng_vfs::{
+    MountNamespace, PinnedLocation, TerminalAncestor, TerminalObservation, TerminalSlotError,
+};
 
 use super::{FsContext, SYMLINKS_MAX, context::SearchObserver};
 
@@ -148,19 +150,44 @@ pub(crate) struct TerminalName<'ctx> {
 }
 
 #[cfg(feature = "vfs")]
+enum RootStart<'path> {
+    ProcessRoot(&'path FsContext),
+    ScopedNamespaceRoot(&'path FsContext),
+}
+
+#[cfg(feature = "vfs")]
 pub(crate) struct RootAncestry<'path> {
-    start: DirectFromSnapshot<'path>,
+    start: RootStart<'path>,
     pub(crate) edges: Vec<TerminalAncestor<'path>>,
 }
 
 #[cfg(feature = "vfs")]
 impl<'path> RootAncestry<'path> {
     pub(crate) fn start(&self) -> &'path Location {
-        self.start.location()
+        match self.start {
+            RootStart::ProcessRoot(snapshot) => snapshot.root_dir(),
+            RootStart::ScopedNamespaceRoot(snapshot) => snapshot.current_dir(),
+        }
     }
 
     pub(crate) fn namespace(&self) -> &'path Arc<MountNamespace> {
-        self.start.namespace()
+        match self.start {
+            RootStart::ProcessRoot(snapshot) | RootStart::ScopedNamespaceRoot(snapshot) => {
+                snapshot.mount_namespace()
+            }
+        }
+    }
+
+    pub(crate) fn bind_observation<'obs>(
+        &'obs self,
+        observation: TerminalObservation<'obs>,
+    ) -> TerminalObservation<'obs> {
+        match self.start {
+            RootStart::ProcessRoot(_) => observation.with_ancestors(self.start(), &self.edges),
+            RootStart::ScopedNamespaceRoot(_) => {
+                observation.with_namespace_root_ancestors(self.start(), &self.edges)
+            }
+        }
     }
 
     fn lookup_component(
@@ -394,7 +421,7 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
             // A cover already present is not a change to an observed start.
             && !cwd.is_mountpoint())
         .then(|| RootAncestry {
-            start: DirectFromSnapshot::Cwd(self.context),
+            start: RootStart::ScopedNamespaceRoot(self.context),
             edges: Vec::new(),
         })
     }
@@ -492,7 +519,7 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                                 )
                             {
                                 ancestry = Some(RootAncestry {
-                                    start: DirectFromSnapshot::Root(self.context),
+                                    start: RootStart::ProcessRoot(self.context),
                                     edges: Vec::new(),
                                 });
                             }

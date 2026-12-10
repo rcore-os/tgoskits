@@ -682,6 +682,70 @@ fn terminal_create_protects_its_mount_lineage_and_cover_slots() {
 }
 
 #[test]
+fn terminal_namespace_root_observation_requires_the_same_root_after_pivot() {
+    let root = Mountpoint::new_root(&tmpfs()).root_location();
+    let namespace = MountNamespace::from_location(&root);
+    root.create("work", CreateSpec::Directory, ATTR).unwrap();
+    let edges = [TerminalAncestor::lookup(&root, "work").unwrap()];
+    let parent = edges[0].child();
+    let scoped = namespace
+        .terminal_observation(parent, "stale", None)
+        .unwrap()
+        .with_namespace_root_ancestors(&root, &edges);
+    let ordinary = namespace
+        .terminal_observation(parent, "ordinary", None)
+        .unwrap()
+        .with_ancestors(&root, &edges);
+
+    let new_root = root
+        .create("next", CreateSpec::Directory, ATTR)
+        .unwrap()
+        .mount(&tmpfs())
+        .unwrap()
+        .root_location();
+    let put_old = new_root.create("old", CreateSpec::Directory, ATTR).unwrap();
+    root.mountpoint()
+        .pivot_mount(new_root.mountpoint(), &put_old)
+        .unwrap();
+    assert!(new_root.lookup_no_follow("old").unwrap().ptr_eq(&root));
+
+    let no_policy = ParentPolicy(|_: &Location, _: NodePermission| {
+        panic!("a stale namespace root reached create policy");
+    });
+    assert_eq!(
+        scoped.create_missing(ATTR, &no_policy).unwrap_err(),
+        TerminalSlotError::Reobserve,
+    );
+    assert!(matches!(
+        parent.lookup_no_follow("stale"),
+        Err(VfsError::NotFound)
+    ));
+
+    // An ordinary mount-root walk did not require the mount to remain the
+    // namespace root, so the now-attached old mount still supports it.
+    let ordinary = ordinary.create_missing(ATTR, &AllowAllPolicy).unwrap();
+    assert!(
+        parent
+            .lookup_no_follow("ordinary")
+            .unwrap()
+            .ptr_eq(&ordinary)
+    );
+
+    new_root
+        .create("work", CreateSpec::Directory, ATTR)
+        .unwrap();
+    let edges = [TerminalAncestor::lookup(&new_root, "work").unwrap()];
+    let parent = edges[0].child();
+    let fresh = namespace
+        .terminal_observation(parent, "fresh", None)
+        .unwrap()
+        .with_namespace_root_ancestors(&new_root, &edges)
+        .create_missing(ATTR, &AllowAllPolicy)
+        .unwrap();
+    assert!(parent.lookup_no_follow("fresh").unwrap().ptr_eq(&fresh));
+}
+
+#[test]
 fn terminal_receiver_conflict_does_not_publish_a_propagated_mount() {
     // Propagation still checks topology changes during its unlocked lookup.
     // Give this test its own domain so a busy result cannot come from another test.

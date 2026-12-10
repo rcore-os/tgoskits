@@ -6,7 +6,7 @@ use hashbrown::HashSet;
 
 use super::{
     Location, MountNamespace, PinnedLocation, TopologyUpdate,
-    admission::{TerminalRelations, TerminalStartCover},
+    admission::{TerminalRelations, TerminalStartCover, TerminalStartRelation},
 };
 use crate::{
     AccessPolicy, CreateAttr, NodePermission, VfsError, VfsResult, node::SlotReservation,
@@ -109,13 +109,14 @@ pub struct TerminalStart<'a> {
 
 enum AncestorStart<'a> {
     MountRoot(&'a Location),
+    NamespaceRoot(&'a Location),
     Selected(TerminalStart<'a>),
 }
 
 impl<'a> AncestorStart<'a> {
     fn location(&self) -> &'a Location {
         match self {
-            Self::MountRoot(location) => location,
+            Self::MountRoot(location) | Self::NamespaceRoot(location) => location,
             Self::Selected(start) => start.pinned.location(),
         }
     }
@@ -124,6 +125,13 @@ impl<'a> AncestorStart<'a> {
 struct AncestorChain<'a> {
     start: AncestorStart<'a>,
     edges: &'a [TerminalAncestor<'a>],
+}
+
+struct ReservedTerminal<'a> {
+    _relations: TerminalRelations,
+    pin: PinnedLocation,
+    slot: SlotReservation<'a>,
+    _ancestors: Vec<SlotReservation<'a>>,
 }
 
 /// A caller's terminal observation from a read-only walk, not permission to
@@ -209,6 +217,23 @@ impl<'a> TerminalObservation<'a> {
         self
     }
 
+    /// Like [`Self::with_ancestors`], but `start` is the mount root that the
+    /// caller observed as this namespace's root during its walk. Admission
+    /// requires the same mount to still be the namespace root, even if a
+    /// former root remains reachable after a pivot. A change requires
+    /// [`TerminalSlotError::Reobserve`] before authorization or publication.
+    pub fn with_namespace_root_ancestors(
+        mut self,
+        start: &'a Location,
+        edges: &'a [TerminalAncestor<'a>],
+    ) -> Self {
+        self.ancestors = Some(AncestorChain {
+            start: AncestorStart::NamespaceRoot(start),
+            edges,
+        });
+        self
+    }
+
     /// Requires a downward chain from an observed selected directory.
     /// For an empty chain the selected directory must be the terminal parent.
     /// The first reserved name belongs to the selected directory, keeping its
@@ -241,13 +266,11 @@ impl<'a> TerminalObservation<'a> {
         let expected = self
             .expected
             .ok_or(TerminalSlotError::Rejected(VfsError::InvalidInput))?;
-        let _ancestors = self.reserve_ancestors()?;
-        let _slot = self.reserve()?;
-        let (pin, _relations) = self.pin_visible(expected)?;
+        let reserved = self.reserve_and_pin(expected)?;
         policy
             .check_access(self.parent, NodePermission::from_bits_truncate(0o1))
             .map_err(TerminalSlotError::Rejected)?;
-        Ok(pin)
+        Ok(reserved.pin)
     }
 
     /// Creates a regular file only if the observed missing slot is still
@@ -266,30 +289,75 @@ impl<'a> TerminalObservation<'a> {
         if self.expected.is_some() {
             return Err(TerminalSlotError::Rejected(VfsError::InvalidInput));
         }
-        let _ancestors = self.reserve_ancestors()?;
-        let slot = self.reserve()?;
-        let (parent_pin, _relations) = self.pin_visible(self.parent)?;
+        let reserved = self.reserve_and_pin(self.parent)?;
         policy
             .check_access(self.parent, NodePermission::from_bits_truncate(0o3))
             .map_err(TerminalSlotError::Rejected)?;
-        let installed = slot
+        let installed = reserved
+            .slot
             .create_regular(self.parent, attr)
             .map_err(TerminalSlotError::Rejected)?;
         installed.status.map_err(TerminalSlotError::Committed)?;
         Ok(PinnedLocation {
             location: self.parent.wrap(installed.entry),
-            _mount_use: parent_pin._mount_use,
+            _mount_use: reserved.pin._mount_use,
         })
     }
 
-    fn reserve_ancestors(&self) -> Result<Vec<SlotReservation<'_>>, TerminalSlotError> {
-        let Some(chain) = &self.ancestors else {
-            return Ok(Vec::new());
+    fn reserve_and_pin(
+        &self,
+        location: &Location,
+    ) -> Result<ReservedTerminal<'_>, TerminalSlotError> {
+        let chain = self.ancestors.as_ref();
+        if let Some(chain) = chain {
+            self.check_ancestor_chain(chain)?;
+        }
+        let scoped = if matches!(
+            chain.map(|chain| &chain.start),
+            Some(AncestorStart::NamespaceRoot(_))
+        ) {
+            if !Arc::ptr_eq(location.mountpoint(), self.parent.mountpoint()) {
+                return Err(TerminalSlotError::Unsupported);
+            }
+            // Check and reserve the namespace root before a name capability
+            // rejection can send a stale observation to a compatibility path.
+            // The topology lock is released before taking the name gate.
+            Some(self.pin_visible(location)?)
+        } else {
+            None
         };
+        let ancestors = match chain {
+            Some(chain) => self
+                .parent
+                .entry()
+                .as_dir()
+                .map_err(TerminalSlotError::Rejected)?
+                .reserve_ancestor_slots(chain.edges.iter().map(|edge| {
+                    let (parent, name, child) = edge.slot();
+                    (parent.entry(), name, child.entry())
+                }))?,
+            None => Vec::new(),
+        };
+        let slot = self.reserve()?;
+        let (pin, relations) = match scoped {
+            Some(pinned) => pinned,
+            None => self.pin_visible(location)?,
+        };
+        Ok(ReservedTerminal {
+            _relations: relations,
+            pin,
+            slot,
+            _ancestors: ancestors,
+        })
+    }
+
+    fn check_ancestor_chain(&self, chain: &AncestorChain<'_>) -> Result<(), TerminalSlotError> {
         let mount = self.parent.mountpoint();
         let start = chain.start.location();
         let eligible = match &chain.start {
-            AncestorStart::MountRoot(start) => start.is_root_of_mount(),
+            AncestorStart::MountRoot(start) | AncestorStart::NamespaceRoot(start) => {
+                start.is_root_of_mount()
+            }
             AncestorStart::Selected(start) => core::ptr::eq(self.namespace, start.namespace),
         };
         if !eligible || !Arc::ptr_eq(mount, start.mountpoint()) {
@@ -314,14 +382,7 @@ impl<'a> TerminalObservation<'a> {
         if !previous.ptr_eq(self.parent) {
             return Err(TerminalSlotError::Reobserve);
         }
-        self.parent
-            .entry()
-            .as_dir()
-            .map_err(TerminalSlotError::Rejected)?
-            .reserve_ancestor_slots(chain.edges.iter().map(|edge| {
-                let (parent, name, child) = edge.slot();
-                (parent.entry(), name, child.entry())
-            }))
+        Ok(())
     }
 
     fn reserve(&self) -> Result<SlotReservation<'_>, TerminalSlotError> {
@@ -364,13 +425,18 @@ impl<'a> TerminalObservation<'a> {
         location: &Location,
     ) -> Result<(PinnedLocation, TerminalRelations), TerminalSlotError> {
         let mount = location.mountpoint();
-        let start_cover = match self.ancestors.as_ref().map(|chain| &chain.start) {
+        let start = match self.ancestors.as_ref().map(|chain| &chain.start) {
+            Some(AncestorStart::NamespaceRoot(start)) => {
+                Some(TerminalStartRelation::NamespaceRoot(start.mountpoint()))
+            }
             Some(AncestorStart::Selected(start)) => {
                 // A reserved child slot holds the binding now. Use the
                 // selected object's current alias, not its spelling at walk
                 // start; the primary cover key is the same dentry identity.
                 let position = start.pinned.entry().position();
-                Some(TerminalStartCover::from_position(start.pinned, &position)?)
+                Some(TerminalStartRelation::Uncovered(
+                    TerminalStartCover::from_position(start.pinned, &position)?,
+                ))
             }
             _ => None,
         };
@@ -383,7 +449,7 @@ impl<'a> TerminalObservation<'a> {
             self.name.as_str(),
             self.expected,
             self.ancestors.as_ref().map_or(&[], |chain| chain.edges),
-            start_cover,
+            start,
             &mut topology,
         )?;
         pin = PinnedLocation::new_locked(location.clone()).map_err(TerminalSlotError::Rejected)?;

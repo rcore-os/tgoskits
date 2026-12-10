@@ -32,6 +32,11 @@ pub(super) struct TerminalStartCover {
     name: Arc<str>,
 }
 
+pub(super) enum TerminalStartRelation<'a> {
+    NamespaceRoot(&'a Arc<Mountpoint>),
+    Uncovered(TerminalStartCover),
+}
+
 impl TerminalStartCover {
     pub(super) fn from_position(
         start: &Location,
@@ -148,18 +153,23 @@ pub(super) struct TerminalRelations {
 
 impl TerminalRelations {
     /// Validates the actual parent/anchor/child edges and reserves those
-    /// relations and the cover slots of separately reserved dentry bindings.
+    /// relations and the cover slots of the observed dentry bindings.
     pub(super) fn acquire_locked(
         namespace: &MountNamespace,
         parent: &Location,
         name: &str,
         expected: Option<&Location>,
         ancestors: &[TerminalAncestor<'_>],
-        start_cover: Option<TerminalStartCover>,
+        start: Option<TerminalStartRelation<'_>>,
         topology: &mut TopologyUpdate<'_>,
     ) -> Result<Self, TerminalSlotError> {
         let root = namespace.root_mount();
         topology.keep_mount(&root);
+        if let Some(TerminalStartRelation::NamespaceRoot(expected_root)) = &start
+            && !Arc::ptr_eq(&root, expected_root)
+        {
+            return Err(TerminalSlotError::Reobserve);
+        }
 
         let mount = parent.mountpoint();
         let mut lineage = Vec::new();
@@ -215,7 +225,7 @@ impl TerminalRelations {
             current = containing;
         }
 
-        if let Some(start_cover) = start_cover {
+        if let Some(TerminalStartRelation::Uncovered(start_cover)) = start {
             if start_cover.is_covered_locked(mount) {
                 return Err(TerminalSlotError::Reobserve);
             }

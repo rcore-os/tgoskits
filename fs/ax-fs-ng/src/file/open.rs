@@ -517,7 +517,7 @@ impl OpenOptions {
         let ancestry = terminal.root_ancestry();
         #[cfg(feature = "vfs")]
         let observation = match ancestry {
-            Some(chain) => observation.with_ancestors(chain.start(), &chain.edges),
+            Some(chain) => chain.bind_observation(observation),
             None => observation,
         };
         let policy = TerminalCreateAccess {
