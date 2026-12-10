@@ -683,7 +683,7 @@ function SystemsSection() {
 /* ── Docs Section ────────────────────────────────────────── */
 function DocsSection() {
   const docs = [
-    { title: '入门与运行', desc: '先了解项目边界和 workspace 模型，再按平台文档准备宿主环境，最后运行第一份系统镜像。', links: [{ label: '项目概览', to: '/docs/introduction/overview' }, { label: '快速开始', to: '/docs/quickstart/overview' }, { label: '架构与平台', to: '/docs/introduction/platform' }] },
+    { title: '入门与运行', desc: '了解项目结构和目标架构，准备宿主环境，再运行第一份系统镜像。', links: [{ label: '项目概览', to: '/docs/introduction/overview' }, { label: '快速开始', to: '/docs/quickstart/overview' }, { label: '项目架构', to: '/docs/introduction/project' }] },
     { title: '构建与验证', desc: '查询可用板卡名、写入构建配置、生成系统镜像，并通过命令参考和测试入口确认判定规则。', links: [{ label: '命令参考', to: '/docs/build/commands' }, { label: '配置系统', to: '/docs/build/configuration' }, { label: '测试入口', to: '/docs/build/test' }] },
     { title: '系统上手', desc: '分别查阅 ArceOS、StarryOS 与 Axvisor 的环境准备、rootfs 或 Guest 准备以及 QEMU 启动步骤。', links: [{ label: 'ArceOS', to: '/docs/quickstart/arceos' }, { label: 'StarryOS', to: '/docs/quickstart/starryos' }, { label: 'Axvisor', to: '/docs/quickstart/axvisor' }] },
     { title: '扩展与贡献', desc: '理解分层架构与目录边界，掌握 Git Subtree 组件同步机制以及代码和文档的贡献规范。', links: [{ label: '架构设计', to: '/docs/architecture/overview' }, { label: '仓库结构', to: '/docs/contributing/repo' }, { label: '文档贡献', to: '/docs/contributing/docs' }] },
@@ -887,7 +887,7 @@ function HardwareSection() {
             <h3 id="hardware-board-title">实体板卡验证</h3>
             <p>当前 CI 清单登记的板卡与验证场景</p>
           </div>
-          <Link className={layout.secondaryButton} to="/docs/introduction/platform">平台支持范围</Link>
+          <Link className={layout.secondaryButton} to="/docs/introduction/project#platforms">架构与平台</Link>
         </div>
         <ul className="hardware-board-list">
           {boardEvidence.map((item) => (

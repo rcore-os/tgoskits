@@ -80,7 +80,7 @@ IRQ 是动态平台的基础契约，不再出现在 feature 表中。四个真�
 
 `axplat-dyn` 默认假设更早的架构级 bring-up 已由 `someboot` / `somehal` 完成。它主要完成接口适配和运行时后期初始化，不重新实现最早期的 CPU 模式切换、固件退出和页表建立。
 
-内核通过 `axplat-dyn/efi` 启用 someboot 的 EFI 入口，可以作为固件默认启动项直接运行。固件直接启动和标准 pre-EBS 交接由目标内核退出 Boot Services。LoongArch legacy post-EBS 交接从已验证的快照恢复启动资源。三条路径最终都由 somehal 接收资源，`efi-handoff` 只在需要发布交接的映像中启用。[EFI 交接设计](../../../design/someboot-boot-resources.md)
+内核通过 `axplat-dyn/efi` 启用 someboot 的 EFI 入口，可以作为固件默认启动项直接运行。固件直接启动和标准 pre-EBS 交接由目标内核退出 Boot Services。LoongArch legacy post-EBS 交接从已验证的快照恢复启动资源。三条路径最终都由 somehal 接收资源，`efi-handoff` 只在需要发布交接的映像中启用。[EFI 交接设计](https://github.com/rcore-os/tgoskits/blob/dev/docs/design/someboot-boot-resources.md)
 
 ## 初始化主线
 
