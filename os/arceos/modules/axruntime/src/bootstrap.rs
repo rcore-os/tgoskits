@@ -2,6 +2,8 @@
 
 use core::sync::atomic::Ordering;
 
+use crate::console::ConsoleActivation;
+
 const LOGO: &str = r#"
        d8888                            .d88888b.   .d8888b.
       d88888                           d88P" "Y88b d88P  Y88b
@@ -52,6 +54,28 @@ fn initialize_primary_platform(cpu_id: usize, arg: usize) {
     } else {
         warn!("rdrive is not initialized; skip pre-kernel driver probe");
     }
+}
+
+fn report_console_activation(
+    activation: ConsoleActivation,
+    report_deferred_failure: impl FnOnce(),
+) {
+    match activation {
+        ConsoleActivation::Active {
+            runtime_index,
+            tty_number,
+        } => {
+            info!("runtime console active: serial{runtime_index}, ttyS{tty_number}");
+        }
+        ConsoleActivation::RawHal(reason) => {
+            info!("no runtime console selected; keeping the HAL console: {reason:?}");
+        }
+        ConsoleActivation::FailedClosed(reason) => {
+            warn!("runtime console unavailable; early console failed closed: {reason:?}");
+            return;
+        }
+    }
+    report_deferred_failure();
 }
 
 /// The main entry point of the ArceOS runtime.
@@ -214,24 +238,12 @@ pub fn rust_main(cpu_id: usize, arg: usize) -> ! {
 
     crate::devices::probe_all_devices();
     crate::serial::init(cpu_id);
-    match crate::console::activate_before_smp() {
-        crate::console::ConsoleActivation::Active {
-            runtime_index,
-            tty_number,
-        } => {
-            info!("runtime console active: serial{runtime_index}, ttyS{tty_number}");
-            #[cfg(not(any(test, feature = "host-test")))]
-            if let Some(failure) = ax_hal::boot::deferred_boot_console_failure() {
-                warn!("{failure}");
-            }
+    report_console_activation(crate::console::activate_before_smp(), || {
+        #[cfg(not(any(test, feature = "host-test")))]
+        if let Some(failure) = ax_hal::boot::deferred_boot_console_failure() {
+            warn!("{failure}");
         }
-        crate::console::ConsoleActivation::RawHal(reason) => {
-            info!("no runtime console selected; keeping the HAL console: {reason:?}")
-        }
-        crate::console::ConsoleActivation::FailedClosed(reason) => {
-            warn!("runtime console unavailable; early console failed closed: {reason:?}")
-        }
-    }
+    });
 
     #[cfg(feature = "rtc")]
     ax_println!(
@@ -285,12 +297,40 @@ mod tests {
     use alloc::vec::Vec;
     use core::cell::RefCell;
 
-    use super::initialize_scheduler_before_platform;
+    use super::{
+        ConsoleActivation, initialize_scheduler_before_platform, report_console_activation,
+    };
+    use crate::console::ConsoleUnavailable;
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum BootEvent {
         SchedulerOwnerPublished,
         PlatformLateInit,
+    }
+
+    #[test]
+    fn boot_console_failure_is_reported_through_the_current_owner() {
+        for (activation, should_report) in [
+            (
+                ConsoleActivation::Active {
+                    runtime_index: 0,
+                    tty_number: 0,
+                },
+                true,
+            ),
+            (
+                ConsoleActivation::RawHal(ConsoleUnavailable::NoSerialDevice),
+                true,
+            ),
+            (
+                ConsoleActivation::FailedClosed(ConsoleUnavailable::HandoffFailed),
+                false,
+            ),
+        ] {
+            let mut reported = false;
+            report_console_activation(activation, || reported = true);
+            assert_eq!(reported, should_report, "{activation:?}");
+        }
     }
 
     #[test]

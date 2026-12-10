@@ -407,7 +407,7 @@ pub(crate) fn report_initialization_failure(reason: EarlyUartInitError) {
     BOOT_CONSOLE.report_or_defer(BootConsoleFailure::Initialize(reason));
 }
 
-/// Returns a diagnostic that needs an independently initialized runtime console.
+/// Returns a pending diagnostic after console transfer for the current owner to report.
 #[doc(hidden)]
 pub fn deferred_boot_console_failure() -> Option<impl fmt::Display> {
     if boot_console_transferred() {

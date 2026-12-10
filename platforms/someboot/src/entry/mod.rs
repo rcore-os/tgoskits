@@ -20,6 +20,11 @@ enum ConsoleSource {
     DeviceTree,
 }
 
+struct ConsoleCandidate {
+    spec: Result<ConsoleSpec, EarlyUartInitError>,
+    source: ConsoleSource,
+}
+
 /// Finalizes boot metadata after platform CPU area and console initialization.
 ///
 /// # Safety
@@ -64,8 +69,10 @@ pub(crate) fn finish_primary() {
 }
 
 fn select_boot_console() -> Result<(), EarlyUartInitError> {
-    let cmdline = crate::console::cmdline_console()
-        .map(|result| result.map(|spec| (spec, ConsoleSource::CommandLine)));
+    let cmdline = crate::console::cmdline_console().map(|spec| ConsoleCandidate {
+        spec,
+        source: ConsoleSource::CommandLine,
+    });
     #[cfg(not(target_arch = "riscv64"))]
     let candidate = cmdline.or_else(|| {
         discover_firmware_console(crate::fdt::fdt_base(), crate::acpi::earlycon::discover)
@@ -75,7 +82,7 @@ fn select_boot_console() -> Result<(), EarlyUartInitError> {
 
     apply_console_selection(
         candidate,
-        |(spec, source)| match spec {
+        |spec, source| match spec {
             ConsoleSpec::Mmio(uart) => {
                 // SAFETY: the boot CPU owns the map and allocation has not
                 // started. The callback uses the supplied map exclusively.
@@ -99,27 +106,39 @@ fn select_boot_console() -> Result<(), EarlyUartInitError> {
 fn discover_firmware_console(
     fdt: Option<fdt_raw::Fdt<'_>>,
     read_spcr: impl FnOnce() -> Option<Result<ConsoleSpec, EarlyUartInitError>>,
-) -> Option<Result<(ConsoleSpec, ConsoleSource), EarlyUartInitError>> {
+) -> Option<ConsoleCandidate> {
     // rdrive probes DTB devices whenever the firmware supplies a device tree.
     if let Some(fdt) = fdt {
-        crate::fdt::stdout_console(&fdt)
-            .map(|result| result.map(|uart| (ConsoleSpec::Mmio(uart), ConsoleSource::DeviceTree)))
+        crate::fdt::stdout_console(&fdt).map(|spec| ConsoleCandidate {
+            spec: spec.map(ConsoleSpec::Mmio),
+            source: ConsoleSource::DeviceTree,
+        })
     } else {
-        read_spcr().map(|result| result.map(|spec| (spec, ConsoleSource::Spcr)))
+        read_spcr().map(|spec| ConsoleCandidate {
+            spec,
+            source: ConsoleSource::Spcr,
+        })
     }
 }
 
 fn apply_console_selection(
-    candidate: Option<Result<(ConsoleSpec, ConsoleSource), EarlyUartInitError>>,
-    activate: impl FnOnce((ConsoleSpec, ConsoleSource)) -> Result<(), EarlyUartInitError>,
+    candidate: Option<ConsoleCandidate>,
+    activate: impl FnOnce(ConsoleSpec, ConsoleSource) -> Result<(), EarlyUartInitError>,
     fallback: impl FnOnce(),
 ) -> Result<(), EarlyUartInitError> {
-    if let Some(spec) = candidate {
-        activate(spec?)
-    } else {
+    let Some(ConsoleCandidate { spec, source }) = candidate else {
         fallback();
-        Ok(())
+        return Ok(());
+    };
+
+    // The fixed x86 COM1 remains available as a fallback for firmware discovery.
+    let firmware_fallback =
+        cfg!(target_arch = "x86_64") && !matches!(source, ConsoleSource::CommandLine);
+    let result = spec.and_then(|spec| activate(spec, source));
+    if firmware_fallback && result.is_err() {
+        fallback();
     }
+    result
 }
 
 fn activate_boot_mmio(
@@ -336,41 +355,91 @@ mod tests {
         };
         assert!(matches!(
             discover_firmware_console(Some(fdt), spcr),
-            Some(Ok((ConsoleSpec::Mmio(uart), ConsoleSource::DeviceTree))) if uart.paddr == 0x1000
+            Some(ConsoleCandidate { spec: Ok(ConsoleSpec::Mmio(uart)), source: ConsoleSource::DeviceTree })
+                if uart.paddr == 0x1000
         ));
         assert!(matches!(
             discover_firmware_console(None, spcr),
-            Some(Ok((ConsoleSpec::Mmio(uart), ConsoleSource::Spcr))) if uart.paddr == 0x2000
+            Some(ConsoleCandidate { spec: Ok(ConsoleSpec::Mmio(uart)), source: ConsoleSource::Spcr })
+                if uart.paddr == 0x2000
         ));
     }
 
     #[test]
-    fn hardware_fallback_requires_an_unspecified_console() {
+    fn hardware_fallback_follows_console_source_and_architecture() {
         let fallback_count = core::cell::Cell::new(0);
         let fallback = || fallback_count.set(fallback_count.get() + 1);
-        let selected = ConsoleSpec::Mmio(MmioUart {
-            paddr: 0x1000,
-            clock: 0,
-            kind: crate::console::UartKind::Pl011,
-        });
+        let selected = || {
+            ConsoleSpec::Mmio(MmioUart {
+                paddr: 0x1000,
+                clock: 0,
+                kind: crate::console::UartKind::Pl011,
+            })
+        };
 
         assert_eq!(
             apply_console_selection(
-                Some(Err(EarlyUartInitError::InvalidNs16550Layout)),
-                |_| unreachable!(),
+                Some(ConsoleCandidate {
+                    spec: Err(EarlyUartInitError::InvalidNs16550Layout),
+                    source: ConsoleSource::CommandLine,
+                }),
+                |_, _| unreachable!(),
                 fallback
             ),
             Err(EarlyUartInitError::InvalidNs16550Layout)
         );
+        assert_eq!(fallback_count.replace(0), 0);
         assert_eq!(
             apply_console_selection(
-                Some(Ok((selected, ConsoleSource::CommandLine))),
-                |_| Err(EarlyUartInitError::MemoryMapConflict),
+                Some(ConsoleCandidate {
+                    spec: Ok(selected()),
+                    source: ConsoleSource::CommandLine,
+                }),
+                |_, _| Err(EarlyUartInitError::MemoryMapConflict),
                 fallback,
             ),
             Err(EarlyUartInitError::MemoryMapConflict)
         );
-        apply_console_selection(None, |_| unreachable!(), fallback).unwrap();
-        assert_eq!(fallback_count.get(), 1);
+        assert_eq!(fallback_count.replace(0), 0);
+        apply_console_selection(None, |_, _| unreachable!(), fallback).unwrap();
+        assert_eq!(fallback_count.replace(0), 1);
+
+        #[cfg(not(target_arch = "riscv64"))]
+        {
+            let firmware_fallbacks = usize::from(cfg!(target_arch = "x86_64"));
+            assert_eq!(
+                apply_console_selection(
+                    discover_firmware_console(None, || {
+                        Some(Err(EarlyUartInitError::UnsupportedSpcrUart))
+                    }),
+                    |_, _| unreachable!(),
+                    fallback,
+                ),
+                Err(EarlyUartInitError::UnsupportedSpcrUart)
+            );
+            assert_eq!(fallback_count.replace(0), firmware_fallbacks);
+            assert_eq!(
+                apply_console_selection(
+                    Some(ConsoleCandidate {
+                        spec: Ok(selected()),
+                        source: ConsoleSource::DeviceTree,
+                    }),
+                    |_, _| Err(EarlyUartInitError::MemoryMapConflict),
+                    fallback,
+                ),
+                Err(EarlyUartInitError::MemoryMapConflict)
+            );
+            assert_eq!(fallback_count.replace(0), firmware_fallbacks);
+            apply_console_selection(
+                Some(ConsoleCandidate {
+                    spec: Ok(selected()),
+                    source: ConsoleSource::Spcr,
+                }),
+                |_, _| Ok(()),
+                fallback,
+            )
+            .unwrap();
+            assert_eq!(fallback_count.get(), 0);
+        }
     }
 }

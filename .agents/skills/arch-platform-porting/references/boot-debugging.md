@@ -303,9 +303,10 @@ K3 的早期串口需要跨启动与正式页表继续输出。只在 RISC-V 页
 `finish_primary()` 先建立启动内存图，再由 `select_boot_console()` 选择串口。
 显式 `earlycon=` 优先。固件自动发现与 `rdrive_setup()` 使用同一固件来源，有 DTB 时
 读取 `/chosen/stdout-path`，缺少标准属性时兼容 `linux,stdout-path`。只有 ACPI 时读取 SPCR。
-固件未指定串口时尝试架构默认输出，
-串口描述无效或资源校验失败时保留当前可用的输出。RISC-V 没有显式且有效的 UART
-选择时沿用 SBI。空的 `earlycon` 允许自动发现，未知 I/O 模式按无效的显式串口处理。
+命令行和固件均未给出控制台候选时，`apply_console_selection()` 尝试架构默认输出。x86_64 自动发现的
+SPCR 或 DTB 串口解析或启用失败时，沿用该架构固定的 COM1 端口 `0x3f8`，并保留原始错误供启动日志报告。
+显式 `earlycon=` 无效时直接报告错误，跳过 COM1 回退。RISC-V 在没有显式且有效的 UART 选择时沿用 SBI。
+空的 `earlycon` 允许自动发现，未知 I/O 模式按无效的显式串口处理。
 PL011 命令行接受原有的 MMIO 写法，寄存器布局由 PL011 驱动确定。
 SPCR 的基地址为零时视为固件关闭串口重定向，即使 GAS 仍保留地址空间和访问宽度。
 选中的 UART 连同来源传给 `activate_boot_mmio()`，命令行选址适用于 ACPI 和 DTB 启动。
@@ -1157,8 +1158,9 @@ cargo xtask arceos test qemu --arch aarch64 --test-group rust --test-case task-i
 AArch64 和 RISC-V 在切换前查询启动页表，逐页核对最终 UART 地址的物理页、
 读写权限、不可执行和平台支持的设备属性。可选 UART 映射失败在旧地址仍有效时报告，
 并在切换前退休该 UART。重绑失败移除失效 UART 后才恢复输出。没有可用后备输出时，
-保留诊断到正式控制台可用。跨重定位的诊断只保存错误类别和数值地址，正式输出时在当前映射下格式化；
-启动阶段写入的字符串指针不会被 ELF 重定位表修正。映射或重绑失败后继续保留 UART 页的内存归属。
+保留诊断到运行时。跨重定位的诊断只保存错误类别和数值地址。启动阶段写入的字符串指针不会被 ELF 重定位表修正。
+`ax_runtime::bootstrap` 在控制台接管结果确定后，通过 `Active` 或 `RawHal` 的常规日志路径尝试补报，
+由当前所有者输出。`FailedClosed` 禁止访问原串口。映射或重绑失败后继续保留 UART 页的内存归属。
 AArch64 的 `qemu-aarch64-deferred-uart.toml` 用无效的 PL011 访问模式触发早期错误，
 要求独立探测的运行时串口打印 `EARLY_UART_INIT_FAILED` 后应用继续启动。
 
