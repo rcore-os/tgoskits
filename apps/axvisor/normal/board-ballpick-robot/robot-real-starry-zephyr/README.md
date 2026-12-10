@@ -31,7 +31,7 @@ apps/axvisor/normal/board-ballpick-robot/robot-real-starry-zephyr/build-zephyr.s
 
 将 `$ZEPHYR_BUILD/zephyr/zephyr.bin` 和 `$ZEPHYR_BUILD/zephyr/robot-control.dtb` 分别部署为上表的 `zephyr` 和 `zephyr.dtb`。构建使用 TGOSKits 的公共 IVSHMEM Zephyr 模块和 Orange Pi ECAM 配置，扩展 Zephyr 的中断表以容纳 IVSHMEM 的 MSI-X 中断。StarryOS 与 Zephyr 分别使用 group 9 的 peer 0 和 peer 1。
 
-从已适配 IVSHMEM 的 AKA 源码生成 `tennis-perception` 和两个启动脚本。交叉编译时，`TGOSKITS_ROOT` 指向本仓库，`DUAL_RUNTIME_LIB_DIR` 指向配套 AArch64 运行库目录。使用与根盘兼容的工具链。将新程序、脚本、运行库和模型部署到上表的根盘内部目录，沿用这台机器的 `config/lekiwi_calibration.json` 和 `config/lekiwi_pick_config.txt`。
+从已适配 IVSHMEM 的 AKA 源码生成 `tennis-perception` 和配套启动脚本。交叉编译时，`TGOSKITS_ROOT` 指向本仓库，`DUAL_RUNTIME_LIB_DIR` 指向配套 AArch64 运行库目录。使用与根盘兼容的工具链。将新程序、脚本、运行库和模型部署到上表的根盘内部目录，沿用这台机器的 `config/lekiwi_calibration.json` 和 `config/lekiwi_pick_config.txt`。演示入口 `run_dual_pick_demo_once.sh` 与 `run_dual_pick_ci_once.sh`、`run_dual_pick.sh` 及支持 `--robot-demo-once` 的程序须一起部署。
 
 在板卡原生 Linux 中为部署临时挂载根盘镜像。确认镜像未被客户机使用后再挂载，部署完校验文件并卸载。将 Feetech 总线通过适配器接到板卡的 UART6_M1。40 针排针的物理 8 号是 TX，10 号是 RX，与适配器交叉连接并共地。USB 摄像头接板卡。测试前架空车轮、留出机械臂活动空间，并将网球放在摄像头视野内。
 
@@ -66,15 +66,15 @@ aka status
 vm console 1
 ```
 
-进入运行包目录，执行一次联调。 `0.01` 是脚本用于确认感知有输出的帧率门槛，实测结果取两个性能窗口。
+进入运行包目录，执行一次联调演示。
 
 ```sh
 cd /home/orangepi/robot/aka-rk3588-dual
-./run_dual_pick_ci_once.sh --min-fps 0.01
+./run_dual_pick_demo_once.sh
 echo $?
 ```
 
-核对识球标记 `STARRY_ROBOT_BALL_SEEN ball_seen=1`、两个 `STARRY_ROBOT_CI_PERF_WINDOW`、Zephyr 控制回执 `ROBOT_CONTROL_DONE ... checks=31` 和脚本 `DUAL_PICK_CI_CHECK_PASS`。脚本退出码应为 0。控制回执覆盖动作流程、机械臂端点、三个车轮的双向反馈和最终零速。
+核对识球标记 `STARRY_ROBOT_BALL_SEEN ball_seen=1`、Zephyr 控制回执 `ROBOT_CONTROL_DONE ... checks=31` 和最终结果 `DUAL_PICK_DEMO_PASS ball_seen=1`。脚本退出码应为 0。控制回执覆盖动作流程、机械臂端点、三个车轮的双向反馈和最终零速。两段推理帧率仅供观察。
 
 按 `Ctrl+X`，松开后按 `h` 返回 AxVisor。再按 `Ctrl+A`，松开后按 `x`，退出串口会话并释放板卡。
 

@@ -178,7 +178,19 @@ cd /home/orangepi/robot/aka-rk3588-single
 
 运行复用现有程序和标定，程序可能在运行目录产生图片等输出。
 
-## 7. 自动测试
+## 7. 单轮演示
+
+使用带 `run_single_pick_demo_once.sh` 的运行包。将车轮架空，留出机械臂活动空间，并将一个网球放在摄像头视野内。在客户机 Shell 执行以下命令。
+
+```sh
+cd /home/orangepi/robot/aka-rk3588-single
+./run_single_pick_demo_once.sh
+echo $?
+```
+
+演示检查实际识球、模拟抓放、三轮停车反馈和机械臂回到 `CARRY`。帧率只供观察。首轮执行失败时，程序恢复到 `CARRY` 后重试一次。看到 `[ROBOT_DEMO] RESULT=PASS attempts=1` 或 `attempts=2`，并确认退出码为 `0`，即可按 `Ctrl+X`、`h` 返回 AxVisor，再按 `Ctrl+A`、`x` 释放板卡。
+
+## 8. 自动测试
 
 CI 使用 `run_single_pick_ci_once.sh 28.0` 执行有限流程，检查两个性能窗口、执行器反馈
 和安全停止；`28.0` 是测试帧率门槛。该流程用于测试，可能使用模拟球就绪条件。
@@ -196,7 +208,7 @@ cargo xtask axvisor app board -g normal \
 `sync` 命令就结束会话。上述标记和外层退出码为 0 同时满足才通过，仍不代表实际
 抓球成功。自动测试期间不要同时运行完整捡球程序。
 
-## 8. 配置说明
+## 9. 配置说明
 
 交互配置与自动配置分别负责人工会话和自动判定，使用同一份宿主构建输入及客户机定义：
 
