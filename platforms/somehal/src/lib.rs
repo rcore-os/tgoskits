@@ -105,11 +105,11 @@ pub mod arch;
 pub mod arch;
 
 #[cfg(target_arch = "riscv64")]
-#[path = "arch/riscv64/mod.rs"]
+#[path = "arch/riscv/riscv64/mod.rs"]
 pub mod arch;
 
 #[cfg(target_arch = "riscv32")]
-#[path = "arch/riscv32/mod.rs"]
+#[path = "arch/riscv/riscv32/mod.rs"]
 pub mod arch;
 
 pub fn init(kernel: &'static dyn KernelOp) {
