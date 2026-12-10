@@ -269,7 +269,14 @@ pub enum TerminalPathStep<'a> {
     Follow(TerminalSymlink<'a>),
     FollowInRoot(TerminalInRootSymlink<'a>),
     Ascend(TerminalAscent),
+    ClampRoot(TerminalRootClamp<'a>),
     CrossMount(TerminalMountCrossing),
+}
+
+/// A consumed `..` that kept the walk at the exact IN_ROOT logical root.
+/// Constructed only by [`TerminalPathScope::observe_root_clamp`].
+pub struct TerminalRootClamp<'a> {
+    scope: &'a TerminalPathScope<'a>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -328,6 +335,16 @@ impl<'a> TerminalPathScope<'a> {
         )
     }
 
+    /// Records a `..` for which the walker kept its current location at the
+    /// IN_ROOT boundary. Call after the walk's search and boundary checks,
+    /// only when it does not perform a parent operation. This does not
+    /// recognize an alias or a covering mount as the root.
+    pub fn observe_root_clamp<'b>(&'b self, current: &Location) -> Option<TerminalPathStep<'b>> {
+        (self.root_policy == RootPolicy::InRoot && current.ptr_eq(self.start.location())).then_some(
+            TerminalPathStep::ClampRoot(TerminalRootClamp { scope: self }),
+        )
+    }
+
     fn new(
         namespace: &'a MountNamespace,
         start: AncestorStart<'a>,
@@ -361,6 +378,7 @@ impl<'a> TerminalPathScope<'a> {
                     TerminalPathStep::Follow(_)
                         | TerminalPathStep::FollowInRoot(_)
                         | TerminalPathStep::Ascend(_)
+                        | TerminalPathStep::ClampRoot(_)
                 )
             })
         {
@@ -434,6 +452,19 @@ impl<'a> TerminalPathScope<'a> {
                     used_relative_step = true;
                     directory = binding.0;
                 }
+                TerminalPathStep::ClampRoot(clamp) => {
+                    if self.root_policy != RootPolicy::InRoot {
+                        return Err(TerminalSlotError::Unsupported);
+                    }
+                    if input != Some("..")
+                        || !core::ptr::addr_eq(self, clamp.scope)
+                        || !directory.ptr_eq(self.start.location())
+                        || !descents.is_empty()
+                    {
+                        return Err(TerminalSlotError::Reobserve);
+                    }
+                    used_relative_step = true;
+                }
                 TerminalPathStep::CrossMount(crossing) => {
                     let binding = crossing.slot();
                     check_binding(binding, directory, input)?;
@@ -464,8 +495,8 @@ fn supports_absolute_target(target: &str) -> bool {
     target.starts_with('/') && (relative.is_empty() || supports_relative_path(relative))
 }
 
-// No trailing separators/dots. A ".." is only interpreted during replay,
-// where it must reverse an actual, still-unpaired descent.
+// No trailing separators/dots. A ".." needs an actual reverse descent or
+// an explicit clamp at the IN_ROOT boundary.
 fn supports_relative_path(path: &str) -> bool {
     !path.is_empty()
         && path != "."

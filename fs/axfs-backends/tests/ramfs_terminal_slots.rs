@@ -264,6 +264,55 @@ fn in_root_absolute_link_uses_the_selected_root_and_keeps_prior_bindings() {
 }
 
 #[test]
+fn in_root_parent_clamp_keeps_the_selected_root_after_returning_to_it() {
+    let root = Mountpoint::new_root(&tmpfs()).root_location();
+    let logical = root.create("logical", CreateSpec::Directory, ATTR).unwrap();
+    let visited = logical
+        .create("visited", CreateSpec::Directory, ATTR)
+        .unwrap();
+    let namespace = MountNamespace::from_location(&root);
+    let pin = PinnedLocation::new(logical.clone()).unwrap();
+    let selected = namespace.observe_terminal_start(&pin).unwrap();
+    let relative_only = TerminalPathScope::observed_start(selected, "visited/../../new").unwrap();
+    assert!(relative_only.observe_root_clamp(&logical).is_none());
+
+    let scope = TerminalPathScope::in_root(selected, "visited/../../new").unwrap();
+    assert!(scope.observe_root_clamp(&visited).is_none());
+    let down = TerminalAncestor::lookup(&logical, "visited").unwrap();
+    let (actual_parent, up) = TerminalAscent::lookup(down.child(), Some(&down));
+    let actual_parent = actual_parent.unwrap();
+    assert!(actual_parent.ptr_eq(pin.location()));
+    let trace = [
+        TerminalPathStep::Descend(down),
+        TerminalPathStep::Ascend(up.unwrap()),
+        scope.observe_root_clamp(&actual_parent).unwrap(),
+    ];
+    let during_create = ParentPolicy(|parent: &Location, _: NodePermission| {
+        assert!(parent.ptr_eq(&logical));
+        assert_eq!(
+            logical.rename("visited", &logical, "renamed"),
+            Err(VfsError::ResourceBusy)
+        );
+        Ok(())
+    });
+    let installed = namespace
+        .terminal_observation(&logical, "new", None)
+        .unwrap()
+        .with_path_steps(&scope, &trace)
+        .create_missing(ATTR, &during_create)
+        .unwrap();
+    assert!(
+        installed
+            .location()
+            .ptr_eq(&logical.lookup_no_follow("new").unwrap())
+    );
+    assert!(matches!(
+        root.lookup_no_follow("new"),
+        Err(VfsError::NotFound)
+    ));
+}
+
+#[test]
 fn terminal_parent_step_reverses_the_observed_descent_and_keeps_it_reserved() {
     let root = Mountpoint::new_root(&tmpfs()).root_location();
     let a = root.create("a", CreateSpec::Directory, ATTR).unwrap();
