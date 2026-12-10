@@ -83,7 +83,7 @@
  * 测试覆盖一览
  * =====================================================================
  *
- *  sendto (15):
+ *  sendto (16):
  *    [S1] 基本 UDP sendto — 未连接 UDP, 正常发送
  *    [S2] 已连接 UDP sendto(NULL,0) — 等价 send()
  *    [S3] EBADF — 无效 fd
@@ -99,6 +99,7 @@
  *    [S13] MSG_MORE 超限 — EMSGSIZE
  *    [S14] MSG_MORE flush 超限 — EMSGSIZE + cork 保留
  *    [S15] cork 收尾不再指定目标 — 继续使用首段地址
+ *    [S16] Unix 数据报发往未绑定的抽象地址 — ECONNREFUSED
  *
  *  recvfrom (7):
  *    [R1] 基本 UDP recvfrom — 接收带源地址
@@ -156,9 +157,11 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <signal.h>
+#include <stddef.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/select.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 /* =====================================================================
@@ -850,6 +853,29 @@ static void test_s15_sendto_msg_more_flush_no_dest(void)
     close(server);
 }
 
+/* [S16] A Unix datagram sent to an unbound abstract address is refused. */
+static void test_s16_sendto_unbound_unix_abstract(void)
+{
+    char name[] = "/tmp/starry-sendto-XXXXXX";
+    char *created = mkdtemp(name);
+    CHECK(created != NULL, "allocate a unique name for the abstract destination");
+    if (created == NULL) return;
+
+    int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+    CHECK(fd >= 0, "create an AF_UNIX datagram socket");
+    if (fd >= 0) {
+        struct sockaddr_un dst = {.sun_family = AF_UNIX};
+        /* Include the leading NUL, but not the name's terminating NUL. */
+        memcpy(dst.sun_path + 1, name, sizeof(name) - 1);
+        socklen_t len = offsetof(struct sockaddr_un, sun_path) + sizeof(name);
+        CHECK_ERR(syscall(SYS_sendto, fd, "x", (size_t)1, 0, &dst, len),
+                  ECONNREFUSED, "sendto to an unbound abstract address returns ECONNREFUSED");
+        close(fd);
+    }
+
+    CHECK_RET(rmdir(name), 0, "remove the temporary directory");
+}
+
 /* =====================================================================
  * recvfrom 测试
  * ===================================================================== */
@@ -1348,7 +1374,7 @@ int main(void)
     test_socket_type_errors();
     test_unix_socket_protocols();
 
-    /* ---- sendto (15) ---- */
+    /* ---- sendto (16) ---- */
     test_s1_sendto_udp_basic();
     test_s2_sendto_udp_connected_null();
     test_s3_sendto_ebadf();
@@ -1364,6 +1390,7 @@ int main(void)
     test_s13_sendto_msg_more_emsgsize();
     test_s14_sendto_msg_more_flush_overflow();
     test_s15_sendto_msg_more_flush_no_dest();
+    test_s16_sendto_unbound_unix_abstract();
 
     /* ---- recvfrom (7) ---- */
     test_r1_recvfrom_udp_basic();
