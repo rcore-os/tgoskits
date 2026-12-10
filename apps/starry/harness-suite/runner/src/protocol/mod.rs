@@ -4,6 +4,8 @@
 //! a [`MockReply`] back into the wire format (JSON or SSE). The engine only
 //! ever sees these neutral types, never protocol-specific JSON.
 
+pub mod anthropic;
+
 use crate::mock::http::HttpRequest;
 
 /// Protocol-neutral view of one model request.
@@ -70,4 +72,15 @@ pub trait ModelProtocol: Send {
 
     /// Encode `reply` as JSON (`stream == false`) or SSE (`stream == true`).
     fn encode(&self, reply: &MockReply, stream: bool) -> Vec<u8>;
+}
+
+/// Look up a protocol plugin by its stable id.
+///
+/// Returns `None` for ids that are registered in the adapter manifest but not
+/// implemented in this runner.
+pub fn protocol_by_id(id: &str) -> Option<Box<dyn ModelProtocol>> {
+    match id {
+        "anthropic" => Some(Box::new(anthropic::AnthProtocol)),
+        _ => None,
+    }
 }
