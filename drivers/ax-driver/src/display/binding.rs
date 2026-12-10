@@ -16,6 +16,10 @@ use crate::{
 pub trait GraphicsOwner: DriverGeneric {
     fn gpu(&mut self) -> &mut dyn GpuDevice;
     fn display(&mut self) -> Option<&mut dyn DisplayController>;
+
+    /// Arm the endpoint only after its platform interrupt action is enabled.
+    /// Devices whose transport has no separate mask need no transition here.
+    fn enable_irq_source(&mut self) {}
 }
 
 pub struct PlatformGpuDevice {

@@ -1232,18 +1232,18 @@ pub fn take_virtio_transport_masked(
 #[cfg(feature = "virtio-input")]
 pub(crate) fn take_virtio_input_transport(
     endpoint: &mut EndpointRc,
-) -> Result<(impl Transport + 'static, InputIntxControl), OnProbeError> {
+) -> Result<(impl Transport + 'static, VirtioPciIntxControl), OnProbeError> {
     let (transport, access) =
         take_virtio_transport_with_intx_policy(endpoint, DeviceType::Input, true)?;
-    Ok((transport, InputIntxControl(access)))
+    Ok((transport, VirtioPciIntxControl(access)))
 }
 
-/// Keeps PCI input interrupts masked until the consumer installs its action.
-#[cfg(feature = "virtio-input")]
-pub(crate) struct InputIntxControl(EndpointConfigAccess);
+/// Keeps PCI interrupts masked until the consumer installs its action.
+#[cfg(any(feature = "virtio-input", feature = "virtio-gpu"))]
+pub(crate) struct VirtioPciIntxControl(EndpointConfigAccess);
 
-#[cfg(feature = "virtio-input")]
-impl InputIntxControl {
+#[cfg(any(feature = "virtio-input", feature = "virtio-gpu"))]
+impl VirtioPciIntxControl {
     pub(crate) fn enable(&mut self) {
         self.0.update_command(|mut command| {
             command.remove(CommandRegister::INTERRUPT_DISABLE);
@@ -1259,8 +1259,8 @@ impl InputIntxControl {
     }
 }
 
-#[cfg(feature = "virtio-input")]
-impl Drop for InputIntxControl {
+#[cfg(any(feature = "virtio-input", feature = "virtio-gpu"))]
+impl Drop for VirtioPciIntxControl {
     fn drop(&mut self) {
         self.disable();
     }
@@ -1454,15 +1454,28 @@ const VIRTIO_PCI_CAP64_LEN: u8 = 24;
 
 /// Takes the masked GPU function and resolves hostmem and the cursorq doorbell.
 #[cfg(feature = "virtio-gpu")]
+pub(crate) struct TakenVirtioGpu {
+    pub transport: PciTransport,
+    pub shm: Option<VirtioShmRegion>,
+    pub cursor_notify: bool,
+    pub intx: VirtioPciIntxControl,
+}
+
+#[cfg(feature = "virtio-gpu")]
 pub(crate) fn take_virtio_gpu_transport(
     endpoint: &mut EndpointRc,
-) -> Result<(PciTransport, Option<VirtioShmRegion>, bool), OnProbeError> {
+) -> Result<TakenVirtioGpu, OnProbeError> {
     const HOST_VISIBLE_SHM_ID: u8 = 1;
     let (transport, access) =
         take_virtio_transport_with_intx_policy(endpoint, DeviceType::GPU, true)?;
     let shm = parse_virtio_shm_cap(&access, access.bdf, HOST_VISIBLE_SHM_ID);
     let cursor_notify = pci_cursor_doorbell_available(&access).is_some();
-    Ok((transport, shm, cursor_notify))
+    Ok(TakenVirtioGpu {
+        transport,
+        shm,
+        cursor_notify,
+        intx: VirtioPciIntxControl(access),
+    })
 }
 
 // PciTransport validates and maps the regions, but notify() indexes the

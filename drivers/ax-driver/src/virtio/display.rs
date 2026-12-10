@@ -29,16 +29,41 @@ use crate::{
 #[cfg(feature = "pci")]
 use crate::{PciIrqRequirement, binding_info_from_pci};
 
+struct VirtioGraphics<H: virtio_drivers::Hal, T: Transport> {
+    // Drop the interrupt mask owner before tearing down the transport.
+    intx: Option<crate::pci::VirtioPciIntxControl>,
+    device: VirtIoGpuDevice<H, T>,
+}
+
+impl<H: virtio_drivers::Hal + 'static, T: Transport + Send + 'static> rdrive::DriverGeneric
+    for VirtioGraphics<H, T>
+{
+    fn name(&self) -> &str {
+        rdrive::DriverGeneric::name(&self.device)
+    }
+}
+
 impl<H: virtio_drivers::Hal + 'static, T: Transport + Send + 'static> GraphicsOwner
-    for VirtIoGpuDevice<H, T>
+    for VirtioGraphics<H, T>
 {
     fn gpu(&mut self) -> &mut dyn GpuDevice {
-        self
+        &mut self.device
     }
 
     fn display(&mut self) -> Option<&mut dyn DisplayController> {
-        Some(self)
+        Some(&mut self.device)
     }
+
+    fn enable_irq_source(&mut self) {
+        if let Some(intx) = self.intx.as_mut() {
+            intx.enable();
+        }
+    }
+}
+
+struct TransportOptions {
+    doorbell: bool,
+    intx: Option<crate::pci::VirtioPciIntxControl>,
 }
 
 #[cfg(feature = "pci")]
@@ -67,8 +92,7 @@ fn probe_pci(mut probe: rdrive::probe::pci::ProbePci<'_>) -> Result<(), OnProbeE
     // mappable blob resources; absent on plain 2D devices, in which case the
     // 3D face degrades to "no mappable blobs".
     let info = binding_info_from_pci(probe.info(), PciIrqRequirement::Optional)?;
-    let (transport, shm, cursor_notify) =
-        crate::pci::take_virtio_gpu_transport(probe.endpoint_mut())?;
+    let taken = crate::pci::take_virtio_gpu_transport(probe.endpoint_mut())?;
     let coherency = if probe.info().dma_coherent {
         DmaCoherency::Coherent
     } else {
@@ -76,12 +100,15 @@ fn probe_pci(mut probe: rdrive::probe::pci::ProbePci<'_>) -> Result<(), OnProbeE
     };
     register_transport_prepared(
         probe.into_platform_device(),
-        transport,
-        shm,
+        taken.transport,
+        taken.shm,
         info,
         coherency,
         bus,
-        cursor_notify,
+        TransportOptions {
+            doorbell: taken.cursor_notify,
+            intx: Some(taken.intx),
+        },
     )
 }
 
@@ -99,7 +126,10 @@ pub fn register_transport<T: Transport + Send + 'static>(
             name: "virtio-gpu".to_string(),
             compatible: Some("virtio,mmio".to_string()),
         },
-        false,
+        TransportOptions {
+            doorbell: false,
+            intx: None,
+        },
     )
 }
 
@@ -119,7 +149,10 @@ pub fn register_transport_with_info<T: Transport + Send + 'static>(
             name: "virtio-gpu".to_string(),
             compatible: Some("virtio,mmio".to_string()),
         },
-        true,
+        TransportOptions {
+            doorbell: true,
+            intx: None,
+        },
     )
 }
 
@@ -130,7 +163,7 @@ fn register_transport_prepared<T: Transport + Send + 'static>(
     info: BindingInfo,
     coherency: DmaCoherency,
     bus: BusIdentity,
-    cursor_notify: bool,
+    cursor: TransportOptions,
 ) -> Result<(), OnProbeError> {
     let dma = axklib::dma::device(DmaDeviceInfo::new(
         DmaDomainId::Direct,
@@ -144,7 +177,7 @@ fn register_transport_prepared<T: Transport + Send + 'static>(
     // Queue 0 and queue 1 share the transport's queue IRQ bit; the hard
     // IRQ acknowledges it once and defers drainage to the task owner.
     // Leave PCI INTx masked until the runtime installs its shared handler.
-    let init = if cursor_notify && info.irq().is_some() && coherency == DmaCoherency::Coherent {
+    let init = if cursor.doorbell && info.irq().is_some() && coherency == DmaCoherency::Coherent {
         VirtIoGpu::<VirtIoHalImpl, _>::new_with_cursor
     } else {
         VirtIoGpu::<VirtIoHalImpl, _>::new
@@ -168,7 +201,14 @@ fn register_transport_prepared<T: Transport + Send + 'static>(
     let device = VirtIoGpuDevice::new(raw, dma.info().domain(), identity, Some(irq_endpoint))
         .map_err(|error| OnProbeError::other(format!("virtio-gpu outputs: {error:?}")))?;
     let count = device.output_count();
-    let irq = platform.register_graphics(device, dma, info);
+    let irq = platform.register_graphics(
+        VirtioGraphics {
+            device,
+            intx: cursor.intx,
+        },
+        dma,
+        info,
+    );
     log::info!("registered virtio GPU outputs={count} irq={irq:?}");
     Ok(())
 }

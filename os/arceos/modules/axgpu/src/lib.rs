@@ -755,6 +755,11 @@ pub fn irq_sources() -> Vec<(IrqId, Arc<RegisteredGpu>)> {
 }
 
 impl RegisteredGpu {
+    /// Called in task context after the platform enabled this device's IRQ action.
+    pub fn enable_irq_source(&self) {
+        self.control.lock().device.enable_irq_source();
+    }
+
     /// Hard IRQ entry: acknowledges only this source and wakes deferred work.
     pub fn handle_irq(&self) -> bool {
         let Some(endpoint) = self.endpoint.as_ref() else {
