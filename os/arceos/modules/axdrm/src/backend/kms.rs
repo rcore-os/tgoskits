@@ -12,7 +12,13 @@ use ax_gpu::{
 };
 use drm_kapi::config::err_ptr;
 use kdrm_core::{
-    drm_atomic_helper_upstream::{drm_atomic_helper_commit_error, drm_atomic_helper_commit_tail},
+    drm_atomic_helper_upstream::{
+        drm_atomic_helper_cleanup_planes, drm_atomic_helper_commit_error,
+        drm_atomic_helper_commit_hw_done, drm_atomic_helper_commit_modeset_disables,
+        drm_atomic_helper_commit_modeset_enables, drm_atomic_helper_commit_planes,
+        drm_atomic_helper_commit_tail, drm_atomic_helper_fake_vblank,
+        drm_atomic_helper_wait_for_vblanks,
+    },
     drm_atomic_types::DrmAtomicCommit,
     drm_atomic_upstream::{
         drm_atomic_add_affected_planes, drm_atomic_get_new_crtc_state,
@@ -330,94 +336,7 @@ pub(crate) unsafe extern "C" fn pipe_enable(
         private
             .connected
             .store(true, core::sync::atomic::Ordering::Release);
-        // CRTC-only mode changes may not issue a primary-plane update. In
-        // that case simple-KMS reaches enable after the successful pre-swap
-        // commit and it is the remaining completion handoff point.
-        if let Some(staged) = take_precommitted(private, ptr::null_mut()) {
-            apply_precommitted(private, staged);
-        }
     }
-}
-
-/// # Safety
-///
-/// `pipe` may be null (in which case this function does nothing). If non-null, it must point
-/// to an initialized `DrmSimpleDisplayPipe` whose `crtc.dev` points to this driver's `DrmDevice`.
-pub(crate) unsafe extern "C" fn pipe_disable(pipe: *mut DrmSimpleDisplayPipe) {
-    if pipe.is_null() {
-        return;
-    }
-    // SAFETY: pipe was checked non-null above; reading (*pipe).crtc.dev to look up device private state.
-    let dev = unsafe { (*pipe).crtc.dev };
-    // SAFETY: the device-private owner remains live during core callbacks.
-    let Some(private) = (unsafe { private_from_device(dev) }) else {
-        return;
-    };
-    if let Some(staged) = take_precommitted(private, ptr::null_mut()) {
-        apply_precommitted(private, staged);
-    } else {
-        log::error!("simple-KMS disable ran without a successful pre-swap RDIF commit");
-    }
-}
-
-/// # Safety
-///
-/// `pipe` may be null (in which case this function does nothing). If non-null, it must point
-/// to an initialized `DrmSimpleDisplayPipe` whose `crtc.dev` points to this driver's `DrmDevice`.
-/// `old_plane_state` may be null or point to the previous `DrmPlaneState` passed by simple-KMS helpers.
-pub(crate) unsafe extern "C" fn pipe_update(
-    pipe: *mut DrmSimpleDisplayPipe,
-    old_plane_state: *mut DrmPlaneState,
-) {
-    if pipe.is_null() {
-        return;
-    }
-    // SAFETY: pipe and state are live records provided by the core callback.
-    let dev = unsafe { (*pipe).crtc.dev };
-    // SAFETY: the DRM core keeps the device private Arc alive for callbacks.
-    let Some(private) = (unsafe { private_from_device(dev) }) else {
-        return;
-    };
-    // The simple-KMS helper passes the OLD plane state to `update`. Its state
-    // pointer identifies the transaction staged by pre-swap; it must not be
-    // used to program the new scanout.
-    // SAFETY: `old_plane_state` is provided by the core callback; dereferencing its state pointer is valid.
-    let atomic = unsafe {
-        old_plane_state
-            .as_ref()
-            .map_or(ptr::null_mut(), |state| state.state)
-    };
-    if let Some(staged) = take_precommitted(private, atomic) {
-        apply_precommitted(private, staged);
-        return;
-    }
-
-    // The disable callback may already have consumed this transaction's
-    // completion. Compare its effective scanout, not a logical framebuffer
-    // retained while the CRTC is off. Missing live state is still an error.
-    // SAFETY: Core commit serialization retains the swapped live states and
-    // their framebuffer references throughout this callback.
-    let expected_scanout = unsafe {
-        (*pipe)
-            .crtc
-            .state
-            .as_ref()
-            .zip((*pipe).plane.state.as_ref())
-            .map(|(crtc, plane)| {
-                let framebuffer = effective_framebuffer(crtc, plane);
-                let object = framebuffer.as_ref().map_or(ptr::null_mut(), |fb| fb.obj[0]);
-                (object, framebuffer)
-            })
-    };
-    // The two applied identities are stable together under the existing KMS
-    // commit serialization; their separate locks do not provide that ordering.
-    if let Some((new_object, new_framebuffer)) = expected_scanout
-        && *private.last_scanout.lock() == new_object
-        && *private.last_scanout_fb.lock() == new_framebuffer
-    {
-        return;
-    }
-    log::error!("simple-KMS plane update had no staged pre-swap RDIF completion");
 }
 
 fn replace_last_scanout(
@@ -518,8 +437,8 @@ pub(crate) unsafe extern "C" fn crtc_atomic_check(
 /// Stage the fallible RDIF display operation. Blocking commits call this from
 /// the pre-swap hook so failure leaves the old atomic state published; the
 /// NONBLOCK worker calls the same operation after publication and reports a
-/// failure through kdrm-core's asynchronous commit-error helper. Pipe callbacks
-/// only transfer references and completion events after a successful stage.
+/// failure through kdrm-core's asynchronous commit-error helper. Only the
+/// atomic tail consumes a stage after submission succeeds.
 ///
 /// # Safety
 ///
@@ -673,69 +592,92 @@ pub(crate) unsafe extern "C" fn atomic_commit_tail(atomic: *mut DrmAtomicCommit)
         return;
     };
 
-    let already_committed = private
-        .precommitted
-        .lock()
-        .as_ref()
-        .is_some_and(|staged| staged.atomic == atomic && staged.ready);
-    if already_committed {
-        // Synchronous pre-swap commit: preserve its already successful
-        // completion token and let simple-KMS transfer the staged references.
-        // SAFETY: The core's standard helper tail completes this successful
-        // (already submitted) blocking commit and its normal dependency work.
-        unsafe { drm_atomic_helper_commit_tail(atomic) };
-        release_unconsumed_stage(private, atomic);
-        return;
+    // SAFETY: The live worker retains the swapped commit and has waited its
+    // input fences and previous commit dependencies.
+    match unsafe { display_stage_for_tail(atomic, private) } {
+        // SAFETY: The stage belongs to this live, already swapped commit.
+        Ok(Some(staged)) => unsafe { finish_display_tail(atomic, private, staged) },
+        // SAFETY: No display command was needed; run the standard core tail.
+        Ok(None) => unsafe { drm_atomic_helper_commit_tail(atomic) },
+        Err(errno) => fail_async_commit(atomic, errno),
+    }
+}
+
+/// # Safety
+/// `atomic` must be the live, swapped commit for `private` with input fences
+/// and previous commit dependencies already processed by the core worker.
+unsafe fn display_stage_for_tail(
+    atomic: *mut DrmAtomicCommit,
+    private: &crate::device::DriverPrivate,
+) -> Result<Option<PrecommittedDisplay>, i32> {
+    // A blocking commit already owns an accepted completion, even if the
+    // device was subsequently unplugged. Never submit it again.
+    if let Some(staged) = take_precommitted(private, atomic) {
+        return Ok(Some(staged));
     }
 
-    // A previous asynchronous commit may have failed and unplugged this DRM
-    // device while this commit was already queued. Do not issue any further
-    // RDIF command in that state; the core helper completes this commit as an
-    // error and the prior committed scanout remains untouched.
-    // SAFETY: `dev` is a live DRM device pointer retained for this commit worker.
-    if unsafe { (*dev).unplugged.load(core::sync::atomic::Ordering::Acquire) } {
-        fail_async_commit(atomic, NEG_ENODEV);
-        return;
+    // A previous asynchronous commit may have unplugged the device while this
+    // commit was queued. Do not issue further RDIF commands in that state.
+    // SAFETY: The active worker retains the commit and its DRM device.
+    if unsafe {
+        (*(*atomic).dev)
+            .unplugged
+            .load(core::sync::atomic::Ordering::Acquire)
+    } {
+        return Err(NEG_ENODEV);
     }
-
     if !atomic_affects_pipe(atomic, private) {
-        // No scanout operation is needed for this transaction.
-        // SAFETY: Input fences were processed by the common commit worker.
-        unsafe { drm_atomic_helper_commit_tail(atomic) };
-        return;
+        return Ok(None);
     }
 
     for retry in 0..=ASYNC_BUSY_RETRIES {
-        // SAFETY: `atomic` is a live commit state passed to this commit worker.
+        // SAFETY: The core worker retains the live, checked commit state.
         match unsafe { stage_display_commit(atomic) } {
-            Ok(()) => {
-                // Hardware submission succeeded; core KMS callbacks consume
-                // the stage and its RDIF completion before fake-vblank logic.
-                // SAFETY: Standard KMS tail now performs only the successful
-                // software-state handoff and cleanup.
-                unsafe { drm_atomic_helper_commit_tail(atomic) };
-                release_unconsumed_stage(private, atomic);
-                return;
-            }
+            Ok(()) => return Ok(take_precommitted(private, atomic)),
             Err(errno) if errno == NEG_EBUSY && retry < ASYNC_BUSY_RETRIES => {
                 // Backpressure is transient. Keep the retry bounded so a
                 // permanently stalled device produces a visible async error.
                 drm_kapi::wait::msleep(1);
             }
-            Err(errno) if errno == NEG_EBUSY => {
-                fail_async_commit(atomic, NEG_ETIMEDOUT);
-                return;
-            }
-            Err(errno) => {
-                fail_async_commit(atomic, errno);
-                return;
-            }
+            Err(errno) if errno == NEG_EBUSY => return Err(NEG_ETIMEDOUT),
+            Err(errno) => return Err(errno),
         }
     }
+    Err(NEG_ETIMEDOUT)
+}
 
-    // The loop returns from each arm; this is only a defensive unreachable
-    // guard in case its retry bound changes.
-    fail_async_commit(atomic, NEG_ETIMEDOUT);
+/// # Safety
+/// `atomic` must be a live swapped commit whose input fences and dependencies
+/// have completed. `staged` must be its uniquely owned accepted submission.
+unsafe fn finish_display_tail(
+    atomic: *mut DrmAtomicCommit,
+    private: &crate::device::DriverPrivate,
+    staged: PrecommittedDisplay,
+) {
+    // SAFETY: The commit worker retains the device, atomic state and helper
+    // tables throughout the usual atomic helper phases.
+    let dev = unsafe {
+        let dev = (*atomic).dev;
+        drm_atomic_helper_commit_modeset_disables(dev, atomic);
+        drm_atomic_helper_commit_planes(dev, atomic, 0);
+        dev
+    };
+
+    // Match the compatibility callbacks' vblank boundary: any old CRTC has
+    // been turned off, but a modeset has not yet re-enabled vblank. Transfer
+    // the event and old scanout owners before hw_done admits the next commit,
+    // including mode-only commits that don't have a pipe callback.
+    apply_precommitted(private, staged);
+
+    // SAFETY: The live state and helper tables remain pinned. The detached
+    // scanout event now belongs to the existing completion/presentation path.
+    unsafe {
+        drm_atomic_helper_commit_modeset_enables(dev, atomic);
+        drm_atomic_helper_fake_vblank(atomic);
+        drm_atomic_helper_commit_hw_done(atomic);
+        drm_atomic_helper_wait_for_vblanks(dev, atomic);
+        drm_atomic_helper_cleanup_planes(dev, atomic);
+    }
 }
 
 fn atomic_affects_pipe(
@@ -760,17 +702,6 @@ fn fail_async_commit(atomic: *mut DrmAtomicCommit, errno: i32) {
     unsafe { drm_atomic_helper_commit_error(atomic, errno) };
 }
 
-/// Simple-KMS hands the stage over from its enable, disable or plane-update
-/// callback, but a transaction can submit to RDIF without reaching any of them:
-/// for example a mode change on a CRTC that stays inactive while its plane is
-/// unbound. Hand such a stage over here so its completion and event are
-/// delivered and the slot does not block every later commit with `EBUSY`.
-fn release_unconsumed_stage(private: &crate::device::DriverPrivate, atomic: *mut DrmAtomicCommit) {
-    if let Some(staged) = take_precommitted(private, atomic) {
-        apply_precommitted(private, staged);
-    }
-}
-
 fn take_precommitted(
     private: &crate::device::DriverPrivate,
     atomic: *mut DrmAtomicCommit,
@@ -784,7 +715,7 @@ fn take_ready_precommitted(
 ) -> Option<PrecommittedDisplay> {
     let ready = staged
         .as_ref()
-        .is_some_and(|entry| entry.ready && (atomic.is_null() || entry.atomic == atomic));
+        .is_some_and(|entry| entry.ready && entry.atomic == atomic);
     ready.then(|| staged.take()).flatten()
 }
 
