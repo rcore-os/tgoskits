@@ -53,6 +53,7 @@ close_range02
 connect01
 copy_file_range01
 creat07
+delete_module02
 dup201
 dup202
 dup203
@@ -186,6 +187,7 @@ io_setup02
 io_submit03
 io_uring03
 ioctl01
+ioctl03
 ioctl_fiemap01
 kill03
 kill05
@@ -384,6 +386,8 @@ sendmsg01
 sendto01
 sendto02
 set_mempolicy01
+setgid01
+setgid02
 setgroups01
 setgroups02
 setns01
@@ -407,6 +411,9 @@ shmctl03
 shmctl04
 shmctl07
 shmctl08
+shmdt01
+shmdt02
+shmget04
 shutdown01
 shutdown02
 sigaction01

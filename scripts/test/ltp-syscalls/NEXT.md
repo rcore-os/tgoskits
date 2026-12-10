@@ -1,5 +1,22 @@
 # Starry syscall 测试续迁记录
 
+## 定位读写、套接字名称与共享内存
+
+基于 `dev 246a04a8f6` 继续迁移，沿用 LTP `20260529`。本轮撤下 28 个原生程序，
+精简 3 个程序中已有 LTP 覆盖的断言，退出的场景逐项见 [迁移账本](migration.csv)。
+共同清单从 239 项增至 253 项，x86_64 连同 3 个专用条目共 256 项。
+
+新增 `clone302`, `delete_module02`, `fsopen01`, `getpeername01`, `getsockname01`, `ioctl03`, `memfd_create02`, `setgid01`, `setgid02`, `setns02`, `shmctl08`, `shmdt01`, `shmdt02`, `shmget04`。
+
+`clone302`、`getpeername01`、`getsockname01` 和 `memfd_create02` 修复后分别达到
+12、7、6 和 14 项 TPASS。`shmctl08` 和 `shmget04` 修复后分别达到 6 和 3 项
+TPASS。`fsopen01` 在 ext4、vfat、tmpfs 上分别完成两种标志组合。
+共同清单生成器复核通过的用例，未通过的候选继续记录在案。
+
+最终 x86_64 `qemu/system` 通过 454/454，全部 256 个 LTP 用例和本轮涉及的
+31 个接管用例均实际运行。撤下的程序已退出运行清单，三个精简后的原生程序通过。
+LoongArch 以最终组权限校验单独复验 `shmget04`，取得 3 项 TPASS。
+
 ## 描述符、内存与命名空间
 
 本轮基于 `dev` 的 `f0f03da603`，使用固定的 LTP `20260529`。撤下 25 个原生程序，新增 7 个 LTP 用例。共同清单从 211 项增至 218 项。
