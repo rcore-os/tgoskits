@@ -960,27 +960,86 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
     }
 
     #[cfg(feature = "rdif")]
+    pub(crate) fn enqueue_display_create(
+        &mut self,
+        resource_id: u32,
+        width: u32,
+        height: u32,
+        format: Resource2dFormat,
+    ) -> Result<crate::ControlToken, Error> {
+        self.enqueue_display_fenced(Command::RESOURCE_CREATE_2D, None, |header| {
+            ResourceCreate2D {
+                header,
+                resource_id,
+                format,
+                width,
+                height,
+            }
+        })
+    }
+
+    /// # Safety
+    ///
+    /// This exact guest range must be retained, device-readable and excluded
+    /// from CPU access until a confirmed detach or device stop.
+    #[cfg(feature = "rdif")]
+    pub(crate) unsafe fn enqueue_display_attach(
+        &mut self,
+        resource_id: u32,
+        memory: BlobMemory,
+    ) -> Result<crate::ControlToken, Error> {
+        let entry = MemEntry {
+            addr: memory.paddr,
+            length: memory.length,
+            padding: 0,
+        };
+        self.enqueue_display_fenced(
+            Command::RESOURCE_ATTACH_BACKING,
+            Some(entry.as_bytes()),
+            |header| ResourceAttachBacking {
+                header,
+                resource_id,
+                nr_entries: 1,
+            },
+        )
+    }
+
+    #[cfg(feature = "rdif")]
     pub(crate) fn detach_display_backing(&mut self, resource_id: u32) -> Result<(), Error> {
-        let token =
-            self.enqueue_display_fenced(Command::RESOURCE_DETACH_BACKING, None, |header| {
-                ResourceDetachBacking {
-                    header,
-                    resource_id,
-                    _padding: 0,
-                }
-            })?;
+        let token = self.enqueue_display_detach(resource_id)?;
         self.wait_display_resource(token)
     }
 
     #[cfg(feature = "rdif")]
-    pub(crate) fn unref_display_resource(&mut self, resource_id: u32) -> Result<(), Error> {
-        let token =
-            self.enqueue_display_fenced(Command::RESOURCE_UNREF, None, |header| ResourceUnref {
+    pub(crate) fn enqueue_display_detach(
+        &mut self,
+        resource_id: u32,
+    ) -> Result<crate::ControlToken, Error> {
+        self.enqueue_display_fenced(Command::RESOURCE_DETACH_BACKING, None, |header| {
+            ResourceDetachBacking {
                 header,
                 resource_id,
                 _padding: 0,
-            })?;
+            }
+        })
+    }
+
+    #[cfg(feature = "rdif")]
+    pub(crate) fn unref_display_resource(&mut self, resource_id: u32) -> Result<(), Error> {
+        let token = self.enqueue_display_unref(resource_id)?;
         self.wait_display_resource(token)
+    }
+
+    #[cfg(feature = "rdif")]
+    pub(crate) fn enqueue_display_unref(
+        &mut self,
+        resource_id: u32,
+    ) -> Result<crate::ControlToken, Error> {
+        self.enqueue_display_fenced(Command::RESOURCE_UNREF, None, |header| ResourceUnref {
+            header,
+            resource_id,
+            _padding: 0,
+        })
     }
 
     #[cfg(feature = "rdif")]

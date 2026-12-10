@@ -11,7 +11,7 @@ use rdif_display::transaction::{
 };
 use rdif_image::FourCc;
 
-use super::{Image, Resource, Scanout, Step};
+use super::{Image, Resource, ResourceKind, Scanout, Step};
 use crate::{CursorCommand, DisplayControl, Rect};
 
 const SIDE: u32 = 64;
@@ -142,8 +142,12 @@ fn resource_id(
     image: Image,
     resources: &BTreeMap<u64, Resource>,
 ) -> Result<NonZeroU32, DisplayError> {
-    resources
+    let resource = resources
         .get(&image.resource)
-        .and_then(|res| NonZeroU32::new(res.id))
-        .ok_or(DisplayError::InvalidImage)
+        .ok_or(DisplayError::InvalidImage)?;
+    if matches!(resource.kind, ResourceKind::Display2d(_)) {
+        // Cursor consumption and retirement are separate from primary 2D.
+        return Err(DisplayError::Unsupported);
+    }
+    NonZeroU32::new(resource.id).ok_or(DisplayError::InvalidImage)
 }
