@@ -151,5 +151,20 @@ int main(void)
         close(fd);
     }
 
+    /* ================================================================
+     * 10. UDP socket 查询 TCP_INFO — EOPNOTSUPP
+     * ================================================================ */
+    {
+        int fd = socket(AF_INET, SOCK_DGRAM, 0);
+        CHECK(fd >= 0, "create UDP socket for TCP_INFO test");
+
+        struct tcp_info info;
+        socklen_t len = sizeof(info);
+        CHECK_ERR(getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &len),
+                  EOPNOTSUPP, "getsockopt TCP_INFO on UDP returns EOPNOTSUPP");
+
+        close(fd);
+    }
+
     TEST_DONE();
 }
