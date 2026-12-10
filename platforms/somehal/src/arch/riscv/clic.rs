@@ -1,20 +1,12 @@
-//! CLIC S-mode window access for the ESP32-S31 SoC family.
+//! CLIC S-mode window discovery for the ESP32-S31 SoC family.
 //!
-//! The S-mode window exposes one pending and one enable byte per input; only
-//! the mapped base is retained because the MMIO mapping lives for the boot
-//! lifetime.
+//! The CLIC register block belongs to the CPU trap interface owned by
+//! `ax_cpu`; this module only finds the window described by the firmware or
+//! embedded FDT and hands it over.
 
-use core::sync::atomic::{AtomicUsize, Ordering};
-
-/// Inputs are spaced four bytes apart in the CLIC register map.
-const INPUTS: usize = 0x1000 / 4;
-
-static BASE: AtomicUsize = AtomicUsize::new(0);
-
-/// Maps the CLIC window described by the firmware FDT and switches the local
-/// trap vector into CLIC mode.
+/// Maps the CLIC window and switches the local trap vector into CLIC mode.
 pub(crate) fn init() {
-    if BASE.load(Ordering::Relaxed) != 0 {
+    if ax_cpu::boot::clic_active() {
         return;
     }
     let Some(reg) = someboot::fdt_compatible_reg(&["riscv,clic"]) else {
@@ -22,25 +14,19 @@ pub(crate) fn init() {
     };
     match crate::common::ioremap(reg.start as u64, reg.len()) {
         Ok(mmio) => {
-            BASE.store(mmio.as_ptr() as usize, Ordering::Relaxed);
-            // SAFETY: the S-mode window is mapped and `trap_vector_base` is
-            // 64-byte aligned by the assembler directive.
-            unsafe { ax_cpu::boot::enable_clic_trap_mode() };
+            // SAFETY: the mapped range covers the whole CLIC S-mode per-input
+            // window and the trap vector is 64-byte aligned.
+            unsafe { ax_cpu::boot::init_clic(mmio.as_ptr() as usize) }
         }
         Err(err) => warn!("failed to map CLIC: {err:?}"),
     }
 }
 
 pub(crate) fn is_active() -> bool {
-    BASE.load(Ordering::Relaxed) != 0
+    ax_cpu::boot::clic_active()
 }
 
-/// Clears the pending bit of `input` by writing zero to its pending byte.
+/// Clears the pending bit of one CLIC input.
 pub(crate) fn ack(input: usize) {
-    let base = BASE.load(Ordering::Relaxed);
-    if base == 0 || input >= INPUTS {
-        return;
-    }
-    // SAFETY: `base` maps at least `0x1000` bytes of the CLIC S-mode window.
-    unsafe { core::ptr::write_volatile((base + 4 * input) as *mut u8, 0) }
+    ax_cpu::boot::clic_ack(input)
 }
