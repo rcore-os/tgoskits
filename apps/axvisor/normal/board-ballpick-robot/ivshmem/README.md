@@ -2,7 +2,8 @@
 
 Ubuntu 从 eMMC 上现有的 `/guest/rootfs-aarch64-orangepi-jammy-0.img` 启动。
 AxVisor 将根盘作为只读 Virtual I/O（VirtIO）块设备提供给 Ubuntu。
-进入两个客户机查看启动状态后，在 Ubuntu 执行一条命令开始测试。
+AxVisor 自动启动 Ubuntu 和 Zephyr。先确认 Zephyr 就绪，在 Ubuntu 发起测速，完成后回到 Zephyr 查看回显结果。
+Ubuntu 的启动脚本使用根盘中预装的 `mawk` 逐行处理测速输出。
 
 ## 准备板端文件
 
@@ -12,7 +13,7 @@ AxVisor 将根盘作为只读 Virtual I/O（VirtIO）块设备提供给 Ubuntu�
 
 在已配置 Zephyr SDK、`ZEPHYR_BASE` 和交叉工具链的开发机上构建回显固件，
 再从配套基准的 initramfs 提取 Ubuntu 测试文件。构建脚本在临时目录中
-给通用 Zephyr 基准添加开测前等待逻辑，仍使用原有通信协议和测试负载。
+给通用 Zephyr 基准添加开测前等待逻辑和逐档回显计数，仍使用原有通信协议和测试负载。
 
 ```sh
 case_dir=apps/axvisor/normal/board-ballpick-robot/ivshmem
@@ -45,36 +46,43 @@ case_dir=apps/axvisor/normal/board-ballpick-robot/ivshmem
    cargo xtask axvisor board \
      --config apps/axvisor/normal/board-ballpick-robot/ivshmem/build-aarch64-unknown-none-softfloat.toml \
      --board-config apps/axvisor/normal/board-ballpick-robot/ivshmem/uboot-shell.toml \
-     --board-type BallPick-Robot --server http://10.3.10.60 --port 2999
+     --board-type BallPick-Robot
    ```
 
-2. 看到 `axvisor:/$` 后，确认 Ubuntu 和 Zephyr 正在运行，再进入 Ubuntu。
+2. 看到 `axvisor:/$` 后，进入 Zephyr 串口，确认显示 `IVSHMEM Zephyr waiting for Ubuntu`。
 
    ```text
-   vm list
+   vm console 2
+   ```
+
+3. 按 `Ctrl+X`，松开后按 `h` 返回 AxVisor。进入 Ubuntu，等待串口自动登录到 root Shell。
+
+   ```text
    vm console 1
    ```
 
-   Ubuntu 通过 `/sbin/init` 启动，等待串口自动登录并显示 `root@…:~#`。
-   本用例通过 `systemd.mask=` 在本次启动中禁用名称解析、主机名管理、系统活动统计和内核启动日志落盘服务。
-   测速通过共享内存通信，根盘仍以只读方式挂载。
-
-3. 按 `Ctrl+X`，松开后按 `h` 返回 AxVisor，再执行 `vm console 2`。
-   确认 Zephyr 显示 `IVSHMEM Zephyr waiting for Ubuntu`。
-
-4. 返回 AxVisor，执行 `vm console 1` 回到 Ubuntu，执行以下命令开始测试。
-   脚本自动准备临时目录和加载驱动，完成后返回 Ubuntu Shell。
+4. 在 Ubuntu 执行以下命令开始测速。脚本自动准备环境并加载驱动。
+   记录四档平均写入和读回速率，确认 `verified_chunks=400` 和
+   `BALLPICK_IVSHMEM_BANDWIDTH=PASS`，等待返回 Ubuntu Shell。
 
    ```sh
-   /bin/sh /guest-tests/ivshmem/run.sh
+   sh /guest-tests/ivshmem/run.sh
    ```
 
-5. 查看 Ubuntu 的四档速率、`verified_chunks=400` 和
-   `BALLPICK_IVSHMEM_BANDWIDTH=PASS`，再切换到 Zephyr 查看
+5. 按 `Ctrl+X`，松开后按 `h` 返回 AxVisor，再进入 Zephyr 串口。
+   查看累计回显 100、200、300、400 块的进度及
    `IVSHMEM Zephyr benchmark echo pass bytes=1232076800 chunks=400 mode=roundtrip`。
+
+   ```text
+   vm console 2
+   ```
+
 6. 按 `Ctrl+X`，松开后按 `h` 返回 AxVisor。再按 `Ctrl+A`，松开后按 `x`，
    退出串口会话并释放板卡。
 
+Ubuntu 通过 `/sbin/init` 启动。本用例通过 `systemd.mask=` 在本次启动中禁用名称解析、
+主机名管理、系统活动统计和内核启动日志落盘服务。根盘以只读方式挂载。
+
 256 KiB、512 KiB、1 MiB 和 10 MiB 各执行 100 轮。Ubuntu 分别测量成功写入
-和成功读回的耗时，全部回传数据均做逐字校验。日志中的速率实际以 MiB/s
-计算。脚本要求四档的平均读写速率都达到 1 Gbps。
+和成功读回的耗时，全部回传数据均做逐字校验。原始基准数值按 MiB/s 计算，
+脚本换算后显示十进制 MB/s 与 Gbps。四档的平均读写速率都须达到 1 Gbps。
