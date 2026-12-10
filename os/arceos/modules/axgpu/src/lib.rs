@@ -5,6 +5,7 @@
 extern crate alloc;
 
 mod backing;
+mod boot_framebuffer;
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
@@ -20,6 +21,9 @@ use ax_graphics::Registry;
 use ax_lazyinit::LazyInit;
 use ax_task::sync::{Mutex, WaitQueue};
 use backing::DmaFramebuffer;
+pub use boot_framebuffer::{
+    DisplayInfo, boot_framebuffer_info, boot_framebuffer_mapping, with_boot_framebuffer,
+};
 use dma_api::DeviceDma;
 use irq_framework::IrqId;
 pub use rdif_display;
