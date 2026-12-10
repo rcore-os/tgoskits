@@ -174,7 +174,17 @@ fn handle_trap(tf: &mut KernelTrapFrame<'_>) {
     #[cfg(not(feature = "exception-table"))]
     let fixed = false;
     if !fixed {
-        if let Ok(cause) = scause.cause().try_into::<I, E>() {
+        // CLIC mode stores the interrupt level in bits 23:16, which the typed
+        // cause conversion rejects; dispatch those interrupts from the raw value.
+        let clic_interrupt =
+            crate::boot::clic_trap_mode() && scause.bits() & (1 << (usize::BITS - 1)) != 0;
+        if clic_interrupt {
+            crate::trap::dispatch_irq(
+                scause.bits(),
+                crate::trap::TrapOrigin::Kernel,
+                Some(tf.snapshot().interrupted_context()),
+            );
+        } else if let Ok(cause) = scause.cause().try_into::<I, E>() {
             match cause {
                 Trap::Exception(E::LoadPageFault) => handle_page_fault(tf, PageFaultFlags::READ),
                 Trap::Exception(E::StorePageFault) => handle_page_fault(tf, PageFaultFlags::WRITE),

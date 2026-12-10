@@ -233,6 +233,13 @@ pub fn update_mmu_cache(vaddr: VirtAddr) {
 /// current CPU.
 #[inline]
 pub unsafe fn write_trap_vector_base(stvec: usize) {
+    if crate::boot::clic_trap_mode() {
+        // CLIC mode selects the vector base in the high bits; the low two bits
+        // must carry the mode selector.
+        // SAFETY: the caller contract of `write_trap_vector_base` applies.
+        unsafe { core::arch::asm!("csrw stvec, {}", in(reg) (stvec & !0b11) | 0b11) };
+        return;
+    }
     let mut reg = stvec::read();
     reg.set_address(stvec);
     reg.set_trap_mode(stvec::TrapMode::Direct);
