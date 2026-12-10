@@ -80,6 +80,8 @@ getcwd02
 getgroups01
 getpgid01
 getpgid02
+getpriority01
+getpriority02
 getrandom03
 getrlimit01
 getrlimit02
@@ -153,6 +155,7 @@ pwrite01
 pwritev201
 read04
 readdir01
+readlinkat01
 recvmsg02
 rename03
 rename04
@@ -172,6 +175,7 @@ sched_get_priority_max02
 sched_get_priority_min01
 sched_get_priority_min02
 sched_getaffinity01
+sched_setaffinity01
 sendfile02
 sendfile03
 sendmmsg01
@@ -179,6 +183,7 @@ setgroups02
 setpgid01
 setpgid02
 setpgid03
+setpriority02
 setresuid01
 setreuid01
 setrlimit02

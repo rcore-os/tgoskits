@@ -357,3 +357,13 @@ sysinfo02 1
 uname01 2
 # uname02: bad output address returns EFAULT.
 uname02 1
+# getpriority01: query process, process group, and user.
+getpriority01 3
+# getpriority02: invalid selector and missing process, group, and user.
+getpriority02 4
+# readlinkat01: six path/descriptor combinations, two assertions each.
+readlinkat01 12
+# sched_setaffinity01: bad address, empty mask, missing task, and permission failure.
+sched_setaffinity01 4
+# setpriority02: four invalid arguments and three permission checks.
+setpriority02 7

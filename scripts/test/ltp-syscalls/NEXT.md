@@ -338,3 +338,19 @@ x86_64 另定向补跑四个已在正式清单中的用例。共同集生成器�
 本轮试跑中，`getsockopt01` 的错误码不匹配。它只留在候选清单，
 实际接管用例为已通过的 `getsockopt02`。`shutdown01`、`shutdown02`、
 `inotify01` 和 `inotify02` 也未通过，相关原生程序继续执行。
+
+## 路径、文件描述符与调度参数
+
+在 `dev` 的 `be0e2a5cce` 上合并前一节的改动后，撤下 10 个原生程序。
+新增 5 个 LTP 用例，共同清单从 230 项增至 235 项，
+沿用现有 `qemu/system` 启动批次。
+
+新增用例为 `getpriority01`、`getpriority02`、`readlinkat01`、`sched_setaffinity01`、`setpriority02`。
+其他接管关系与随本轮退出的原生断言列在 [迁移账本](migration.csv)。
+
+x86_64、AArch64、RISC-V 和 LoongArch 的试跑均为 30/32，新增项达到固定上游源码的
+完成门槛。`readlinkat02` 和 `statfs03` 分别在零长度和路径权限断言上失败，
+留在候选清单。
+
+`readlinkat01` 检查绝对、相对和空路径的链接目标，
+原生用例中的零长度、短缓冲区及 procfs 专用场景随本轮退出。

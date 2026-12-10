@@ -132,6 +132,7 @@ fork14
 fsopen01
 fstat02
 fstatfs01
+fstatfs02
 fsync01
 fsync03
 ftruncate03
@@ -158,6 +159,8 @@ getitimer02
 getpeername01
 getpgid01
 getpgid02
+getpriority01
+getpriority02
 getrandom03
 getrlimit01
 getrlimit02
@@ -387,6 +390,7 @@ setpgid01
 setpgid02
 setpgid03
 setpriority01
+setpriority02
 setresuid01
 setreuid01
 setrlimit01
@@ -416,6 +420,7 @@ socket02
 socketpair01
 socketpair02
 splice01
+statfs03
 statmount03
 statx12
 sync01
