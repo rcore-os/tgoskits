@@ -97,7 +97,7 @@ impl RgaBackend for Rga2Backend {
         Ok(())
     }
 
-    fn submit(&mut self, op: &RgaOperation) -> Result<()> {
+    unsafe fn submit(&mut self, op: &RgaOperation) -> Result<()> {
         op.validate()?;
         let words = command::encode(op)?;
         if self.cmd.is_none() {
@@ -116,8 +116,9 @@ impl RgaBackend for Rga2Backend {
         cmd.prepare_for_device();
         let cmd_phys = cmd.phys_addr();
 
-        // SAFETY: the legacy path retains its command buffer in this backend
-        // and supplies the image addresses through the existing submission path.
+        // SAFETY: the command buffer belongs to this backend; the caller
+        // guarantees the backend and the accessible image backing stay live
+        // until all DMA ends.
         unsafe { self.start_command(cmd_phys as u32) }
     }
 
@@ -146,19 +147,12 @@ impl RgaBackend for Rga2Backend {
     }
 
     fn poll(&self) -> RgaStatus {
-        // Authoritative completion = the af flag (INT bit2), armed before start in submit(). The
-        // earlier STATUS.sw_rga_sta==0 idle fallback was removed: on the very first poll the engine
-        // may not have transitioned to busy yet (sw_rga_sta still 0), so the fallback could report
-        // Done before the op ran. Relying on the af/err flags also makes "did af latch?" observable
-        // for the wrong-output case (the selftest now dumps diag on the Ok-but-FAIL path).
-        let int = self.read32(registers::INT);
-        if int & (INT_ERROR | INT_MMU_ERROR) != 0 {
-            RgaStatus::Error
-        } else if int & INT_DONE != 0 {
-            RgaStatus::Done
-        } else {
-            RgaStatus::Busy
-        }
+        command_status(self.read32(registers::INT))
+    }
+
+    fn poll_with_diag(&self) -> (RgaStatus, RgaDiag) {
+        let diag = self.diag();
+        (command_status(diag.int), diag)
     }
 
     fn diag(&self) -> RgaDiag {
@@ -182,5 +176,17 @@ impl RgaBackend for Rga2Backend {
         self.write32(registers::SYS_CTRL, 0);
         self.write32(registers::INT, INT_DONE_CLR | INT_MMU_CLR | INT_ERROR_CLR); // W1C clear bits[7:4]
         Ok(())
+    }
+}
+
+fn command_status(int: u32) -> RgaStatus {
+    // The all-command-finished flag is armed before start. STATUS can still
+    // read idle before the engine starts and is not a completion signal.
+    if int & (INT_ERROR | INT_MMU_ERROR) != 0 {
+        RgaStatus::Error
+    } else if int & INT_DONE != 0 {
+        RgaStatus::Done
+    } else {
+        RgaStatus::Busy
     }
 }

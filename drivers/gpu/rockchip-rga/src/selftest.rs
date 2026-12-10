@@ -1,10 +1,13 @@
 //! OS-independent RGA bring-up selftest helpers. The OS glue supplies a powered `RgaCore`, a delay
 //! function, and DMA buffers; this module runs fill/copy, polls to completion, and CRC-checks output.
+use alloc::sync::Arc;
+
 use crate::{
-    RgaCore,
+    LegacyImageOwners, RgaCore,
     backend::{RgaDiag, RgaStatus},
     buffer::RgaDmaBuffer,
     error::RgaError,
+    legacy::LegacyPoll,
     operation::{Blit, CscStandard, ImageDesc, PixelFormat, Rect, RgaOperation},
 };
 
@@ -42,76 +45,114 @@ pub struct SelftestReport {
     pub fill_px: [u32; 4],
 }
 
-/// Run a fill then a copy on a powered RGA2 core, polling to completion with a bounded number of
-/// `poll`/`delay` iterations. `delay_us` is an OS-supplied busy/sleep of ~`step_us` microseconds.
-pub fn run_rga2_smoke(
+/// A packed plane in an external DMA allocation used by the diagnostics.
+///
+/// `owner` must be the real storage and mapping retainer. An address and a
+/// length alone do not keep the memory alive.
+pub struct ImportedDiagnosticPlane {
+    pub dma_addr: u64,
+    pub len: usize,
+    pub owner: Arc<dyn Send + Sync>,
+}
+
+/// Run a fill then a copy on a powered RGA2 core, using owned scratch buffers.
+/// On failure the core retains any buffers that may still be in use.
+/// `delay_us` is an OS-supplied delay in microseconds.
+///
+/// # Safety
+///
+/// The buffers must be DMA-accessible to this core in MMU-off mode, and their
+/// cache policies and DMA directions must support the transfers: source reads
+/// and bidirectional destination access. No external alias may access the
+/// scratch storage during these operations, including after an unproven stop.
+pub unsafe fn run_rga2_smoke(
     core: &mut RgaCore,
-    src: &mut RgaDmaBuffer,
-    dst: &mut RgaDmaBuffer,
+    mut src: RgaDmaBuffer,
+    mut dst: RgaDmaBuffer,
     width: u32,
     height: u32,
     mut delay_us: impl FnMut(u32),
 ) -> core::result::Result<SelftestReport, (RgaError, RgaDiag)> {
     let fmt = PixelFormat::Rgba8888;
-    let stride = width * fmt.bytes_per_pixel();
-    let src_img = ImageDesc::rgb(width, height, stride, fmt, src.phys_addr());
-    let dst_img = ImageDesc::rgb(width, height, stride, fmt, dst.phys_addr());
+    let (src_img, plane_len) =
+        checked_packed_image((width, height), fmt, src.phys_addr(), src.len())
+            .map_err(|e| (e, core.diag()))?;
+    let (dst_img, _) = checked_packed_image((width, height), fmt, dst.phys_addr(), dst.len())
+        .map_err(|e| (e, core.diag()))?;
 
-    // 1) Fill dst with a known color, verify the engine wrote it. POISON the destination with a
-    //    sentinel first and flush it to the device: a freshly-zeroed buffer cannot distinguish
-    //    "engine wrote nothing" from "engine wrote zeros", but a poisoned one can.
-    let color: u32 = SMOKE_FILL_COLOR;
-    // SAFETY: the mutable slice is not retained across the device submission below.
-    {
-        let dbytes = unsafe { dst.cpu_bytes_mut() };
-        for px in dbytes.as_chunks_mut::<4>().0 {
-            *px = SMOKE_FILL_POISON.to_le_bytes();
-        }
+    // Poison the destination first so a missing hardware write differs from
+    // a write of zeros or the wrong color.
+    // SAFETY: dst is owned and has not been submitted; the caller excludes
+    // access through any external alias.
+    let dbytes = unsafe { dst.cpu_bytes_mut() };
+    for px in dbytes[..plane_len].as_chunks_mut::<4>().0 {
+        *px = SMOKE_FILL_POISON.to_le_bytes();
     }
+    let dst = Arc::new(dst);
     dst.prepare_for_device();
-    core.start(&RgaOperation::Fill {
-        dst: dst_img,
-        color,
-    })
-    .map_err(|e| (e, core.diag()))?;
-    let fill_diag = poll_done(core, &mut delay_us)?;
+    let color = SMOKE_FILL_COLOR;
+    // SAFETY: dst_img is bounded by this prepared scratch allocation. Its Arc
+    // is retained by the core, and device reachability is the caller's contract.
+    let fill_diag = unsafe {
+        submit_and_poll(
+            core,
+            RgaOperation::Fill {
+                dst: dst_img,
+                color,
+            },
+            [None, None, Some(dst.clone()), None],
+            &mut delay_us,
+        )?
+    };
     dst.complete_for_cpu();
-    let fill_ok = dst
-        .cpu_bytes()
+    let filled = &dst.cpu_bytes()[..plane_len];
+    let fill_ok = filled
         .as_chunks::<4>()
         .0
         .iter()
         .all(|px| u32::from_le_bytes(*px) == color);
     let fill_px = {
-        let b = dst.cpu_bytes();
-        let n = b.len() / 4;
-        let px =
-            |i: usize| u32::from_le_bytes([b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]]);
-        [px(0), px(1), px(n / 2), px(n.saturating_sub(1))]
+        let n = filled.len() / 4;
+        let px = |i: usize| {
+            u32::from_le_bytes([
+                filled[i * 4],
+                filled[i * 4 + 1],
+                filled[i * 4 + 2],
+                filled[i * 4 + 3],
+            ])
+        };
+        [px(0), px(1), px(n / 2), px(n - 1)]
     };
 
-    // 2) Fill src via CPU, copy src->dst, CRC dst and compare to src.
-    // SAFETY: the mutable slice is not retained across the submission below.
-    let src_bytes = unsafe { src.cpu_bytes_mut() };
+    // SAFETY: src is owned and has not been submitted; the caller excludes
+    // access through any external alias.
+    let src_bytes = &mut unsafe { src.cpu_bytes_mut() }[..plane_len];
     for (i, b) in src_bytes.iter_mut().enumerate() {
         *b = (i as u8).wrapping_mul(31).wrapping_add(7);
     }
+    let src_crc = crc32(src_bytes);
     src.prepare_for_device();
-    let src_crc = crc32(src.cpu_bytes());
+    dst.prepare_for_device();
 
-    core.start(&RgaOperation::Copy {
-        src: src_img,
-        dst: dst_img,
-    })
-    .map_err(|e| (e, core.diag()))?;
-    let copy_diag = poll_done(core, &mut delay_us)?;
+    // SAFETY: both image ranges are checked and synchronized above. The core
+    // owns both backing references until DMA has stopped, including on failure.
+    let copy_diag = unsafe {
+        submit_and_poll(
+            core,
+            RgaOperation::Copy {
+                src: src_img,
+                dst: dst_img,
+            },
+            [Some(Arc::new(src)), None, Some(dst.clone()), None],
+            &mut delay_us,
+        )?
+    };
     dst.complete_for_cpu();
-    let crc = crc32(dst.cpu_bytes());
-    let copy_ok = crc == src_crc;
+    let crc = crc32(&dst.cpu_bytes()[..plane_len]);
 
     Ok(SelftestReport {
         fill_ok,
-        copy_ok,
+        copy_ok: crc == src_crc,
         crc,
         fill_diag,
         copy_diag,
@@ -119,151 +160,227 @@ pub fn run_rga2_smoke(
     })
 }
 
-/// Fill a destination plane referenced by a raw physical address (e.g. an imported dma-buf) with a
-/// solid color, polling to completion. Proves the imported-buffer submission path; the caller owns
-/// the backing memory and verifies the result (CRC / pixel check).
-pub fn run_rga2_fill_imported(
+/// Fill an imported packed RGBA8888 plane; the caller verifies the result.
+///
+/// # Safety
+///
+/// `dst` must describe real writable storage retained by its owner, valid for
+/// this core's MMU-off DMA. The caller must synchronize the destination for
+/// DMA and prevent incompatible alias access until DMA ends. An error or
+/// timeout is not permission to access, unmap or reclaim the plane.
+pub unsafe fn run_rga2_fill_imported(
     core: &mut RgaCore,
-    dst_phys: u64,
+    dst: ImportedDiagnosticPlane,
     width: u32,
     height: u32,
     color: u32,
     mut delay_us: impl FnMut(u32),
 ) -> core::result::Result<RgaDiag, (RgaError, RgaDiag)> {
-    let fmt = PixelFormat::Rgba8888;
-    let dst = ImageDesc::rgb(width, height, width * fmt.bytes_per_pixel(), fmt, dst_phys);
-    core.start(&RgaOperation::Fill { dst, color })
-        .map_err(|e| (e, core.diag()))?;
-    poll_done(core, &mut delay_us)
+    let (dst_img, _) = checked_packed_image(
+        (width, height),
+        PixelFormat::Rgba8888,
+        dst.dma_addr,
+        dst.len,
+    )
+    .map_err(|e| (e, core.diag()))?;
+    // SAFETY: the bounds were checked and the caller guarantees the imported
+    // plane's provenance and synchronization. Its real owner moves to the core.
+    unsafe {
+        submit_and_poll(
+            core,
+            RgaOperation::Fill {
+                dst: dst_img,
+                color,
+            },
+            [None, None, Some(dst.owner), None],
+            &mut delay_us,
+        )
+    }
 }
 
-/// Downscale a src plane into a (possibly smaller) dst via the general Blit path, polling to
-/// completion. Caller owns the buffers + verifies output. Proves the resize encoding on hardware.
+/// Resize between imported packed RGBA8888 planes; dimensions are in pixels.
 ///
-/// `src_phys`/`dst_phys` are the physical base addresses; dimensions are in pixels (RGBA8888).
-pub fn run_rga2_blit_resize(
+/// # Safety
+///
+/// Each plane must name storage retained by its owner, valid for this core's
+/// MMU-off DMA (readable source, writable destination). The caller must
+/// synchronize both planes for DMA and prevent incompatible alias access
+/// until DMA ends, including after an error or timeout.
+pub unsafe fn run_rga2_blit_resize(
     core: &mut RgaCore,
-    src_phys: u64,
+    src: ImportedDiagnosticPlane,
     src_dims: (u32, u32),
-    dst_phys: u64,
+    dst: ImportedDiagnosticPlane,
     dst_dims: (u32, u32),
     mut delay_us: impl FnMut(u32),
 ) -> core::result::Result<RgaDiag, (RgaError, RgaDiag)> {
     let fmt = PixelFormat::Rgba8888;
-    let (src_w, src_h) = src_dims;
-    let (dst_w, dst_h) = dst_dims;
-    let src = ImageDesc::rgb(src_w, src_h, src_w * fmt.bytes_per_pixel(), fmt, src_phys);
-    let dst = ImageDesc::rgb(dst_w, dst_h, dst_w * fmt.bytes_per_pixel(), fmt, dst_phys);
-    core.start(&RgaOperation::Blit(crate::operation::Blit::resize(
-        src, dst,
-    )))
-    .map_err(|e| (e, core.diag()))?;
-    poll_done(core, &mut delay_us)
+    let (src_img, _) =
+        checked_packed_image(src_dims, fmt, src.dma_addr, src.len).map_err(|e| (e, core.diag()))?;
+    let (dst_img, _) =
+        checked_packed_image(dst_dims, fmt, dst.dma_addr, dst.len).map_err(|e| (e, core.diag()))?;
+    // SAFETY: both checked ranges are in the real imported backing transferred
+    // below, with device reachability and synchronization provided by the caller.
+    unsafe {
+        submit_and_poll(
+            core,
+            RgaOperation::Blit(Blit::resize(src_img, dst_img)),
+            [Some(src.owner), None, Some(dst.owner), None],
+            &mut delay_us,
+        )
+    }
 }
 
-/// Same-size YUYV422 -> RGB888 colour-space conversion — the exact op the tennis app submits via
-/// librga (`imcvtcolor`). `src_phys` is a packed YUYV422 plane, `dst_phys` an RGB888 plane, both
-/// `w*h`. This isolates the CSC datapath: the resize selftest (RGBA, no CSC) passes on hardware, so
-/// if THIS fails the bug is in the YUYV-packed-src + YUV->RGB CSC register encoding, not the engine.
-pub fn run_rga2_csc_yuyv(
+/// Convert imported, same-size packed YUYV422 to RGB888 (BT.601 limited).
+///
+/// # Safety
+///
+/// Each plane must name storage retained by its owner, valid for this core's
+/// MMU-off DMA (readable source, writable destination). The caller must
+/// synchronize both planes for DMA and prevent incompatible alias access
+/// until DMA ends, including after an error or timeout.
+pub unsafe fn run_rga2_csc_yuyv(
     core: &mut RgaCore,
-    src_phys: u64,
-    dst_phys: u64,
+    src: ImportedDiagnosticPlane,
+    dst: ImportedDiagnosticPlane,
     w: u32,
     h: u32,
     mut delay_us: impl FnMut(u32),
 ) -> core::result::Result<RgaDiag, (RgaError, RgaDiag)> {
-    let src = ImageDesc::rgb(
-        w,
-        h,
-        w * PixelFormat::Yuyv422.bytes_per_pixel(),
-        PixelFormat::Yuyv422,
-        src_phys,
-    );
-    let dst = ImageDesc::rgb(
-        w,
-        h,
-        w * PixelFormat::Rgb888.bytes_per_pixel(),
-        PixelFormat::Rgb888,
-        dst_phys,
-    );
+    let (src_img, _) = checked_packed_image((w, h), PixelFormat::Yuyv422, src.dma_addr, src.len)
+        .map_err(|e| (e, core.diag()))?;
+    let (dst_img, _) = checked_packed_image((w, h), PixelFormat::Rgb888, dst.dma_addr, dst.len)
+        .map_err(|e| (e, core.diag()))?;
     let full = Rect {
         x: 0,
         y: 0,
         width: w,
         height: h,
     };
-    core.start(&RgaOperation::Blit(Blit::new(
-        src,
-        dst,
-        full,
-        full,
-        Some(CscStandard::Bt601Limited),
-    )))
-    .map_err(|e| (e, core.diag()))?;
-    poll_done(core, &mut delay_us)
+    // SAFETY: both checked ranges are in the real imported backing transferred
+    // below, with device reachability and synchronization provided by the caller.
+    unsafe {
+        submit_and_poll(
+            core,
+            RgaOperation::Blit(Blit::new(
+                src_img,
+                dst_img,
+                full,
+                full,
+                Some(CscStandard::Bt601Limited),
+            )),
+            [Some(src.owner), None, Some(dst.owner), None],
+            &mut delay_us,
+        )
+    }
 }
 
-/// Fill a destination via the PROVEN bitblt datapath instead of the dedicated color_fill_mode:
-/// CPU-fill `src` with the solid color, flush it, then do a same-size (no-scale) blit src→dst.
-/// If the engine's bitblt is correct (validated on hardware: copy + resize PASS) this is a
-/// guaranteed-correct fill — independent of any color_fill quirk. Used as both a diagnostic and a
-/// fallback implementation. The caller owns `dst` (raw phys) and verifies the output.
-pub fn run_rga2_fill_via_blit(
+/// Fill an imported RGBA8888 destination using a blit from owned scratch.
+///
+/// # Safety
+///
+/// `src` must be readable by this core in MMU-off mode with a cache policy
+/// and DMA direction suitable for CPU writes and device reads. `dst` must
+/// describe writable device-accessible storage retained by its owner and
+/// already synchronized for DMA. The caller must prevent incompatible
+/// alias access to either plane until DMA ends, even on error or timeout.
+pub unsafe fn run_rga2_fill_via_blit(
     core: &mut RgaCore,
-    src: &mut RgaDmaBuffer,
-    dst_phys: u64,
+    mut src: RgaDmaBuffer,
+    dst: ImportedDiagnosticPlane,
     width: u32,
     height: u32,
     color: u32,
     mut delay_us: impl FnMut(u32),
 ) -> core::result::Result<RgaDiag, (RgaError, RgaDiag)> {
     let fmt = PixelFormat::Rgba8888;
-    let stride = width * fmt.bytes_per_pixel();
-    // SAFETY: the mutable slice is not retained across the device submission below.
-    {
-        let sbytes = unsafe { src.cpu_bytes_mut() };
-        for px in sbytes.as_chunks_mut::<4>().0 {
-            *px = color.to_le_bytes();
-        }
+    let (src_img, plane_len) =
+        checked_packed_image((width, height), fmt, src.phys_addr(), src.len())
+            .map_err(|e| (e, core.diag()))?;
+    let (dst_img, _) = checked_packed_image((width, height), fmt, dst.dma_addr, dst.len)
+        .map_err(|e| (e, core.diag()))?;
+    // SAFETY: the owned source has not been submitted and the caller excludes
+    // access from external aliases.
+    let bytes = unsafe { src.cpu_bytes_mut() };
+    for px in bytes[..plane_len].as_chunks_mut::<4>().0 {
+        *px = color.to_le_bytes();
     }
     src.prepare_for_device();
-    let src_img = ImageDesc::rgb(width, height, stride, fmt, src.phys_addr());
-    let dst_img = ImageDesc::rgb(width, height, stride, fmt, dst_phys);
-    core.start(&RgaOperation::Blit(crate::operation::Blit::resize(
-        src_img, dst_img,
-    )))
-    .map_err(|e| (e, core.diag()))?;
-    poll_done(core, &mut delay_us)
+    // SAFETY: the checked source was synchronized above. The caller provides
+    // the destination's provenance and DMA synchronization. Both real owners
+    // are transferred to the core rather than freed when this helper returns.
+    unsafe {
+        submit_and_poll(
+            core,
+            RgaOperation::Blit(Blit::resize(src_img, dst_img)),
+            [Some(Arc::new(src)), None, Some(dst.owner), None],
+            &mut delay_us,
+        )
+    }
 }
 
-/// Poll to completion. On success returns the engine-state diag captured the instant Done was
-/// observed — BEFORE `finish()` runs `ack()` and W1C-clears the INT af/err flags. The caller can
-/// thus tell whether af (INT bit2) actually latched even when the op completed but produced wrong
-/// pixels (the wrong-output case is otherwise indistinguishable from a clean completion).
+fn checked_packed_image(
+    (width, height): (u32, u32),
+    format: PixelFormat,
+    dma_addr: u64,
+    len: usize,
+) -> crate::error::Result<(ImageDesc, usize)> {
+    let stride = width
+        .checked_mul(format.bytes_per_pixel())
+        .ok_or(RgaError::Overflow)?;
+    let image = ImageDesc::rgb(width, height, stride, format, dma_addr);
+    image.validate()?;
+    let extent = usize::try_from(image.plane_extents()?.y).map_err(|_| RgaError::Overflow)?;
+    if extent > len {
+        return Err(RgaError::Invalid);
+    }
+    Ok((image, extent))
+}
+
+/// # Safety
+///
+/// The caller must meet `RgaCore::start_legacy_with_owners`'s contract.
+unsafe fn submit_and_poll(
+    core: &mut RgaCore,
+    op: RgaOperation,
+    owners: LegacyImageOwners,
+    delay_us: &mut impl FnMut(u32),
+) -> core::result::Result<RgaDiag, (RgaError, RgaDiag)> {
+    core.reap_timed_out_legacy();
+    // SAFETY: this helper's caller provides the checked, DMA-ready backing;
+    // the core takes ownership and only releases it on a proven stop.
+    unsafe { core.start_legacy_with_owners(&op, owners) }.map_err(|e| (e, core.diag()))?;
+    poll_done(core, delay_us)
+}
+
+/// The deadline gets one last hardware sample: a clean completion wins over
+/// the deadline, an error wins over completion, and Busy leaves DMA quarantined.
 fn poll_done(
     core: &mut RgaCore,
     delay_us: &mut impl FnMut(u32),
 ) -> core::result::Result<RgaDiag, (RgaError, RgaDiag)> {
-    // ~50 ms budget at 100 us steps (spec letterbox target is < 5 ms; generous for bring-up).
-    for _ in 0..500 {
-        match core.poll_status() {
-            RgaStatus::Done => {
-                let d = core.diag(); // capture un-acked INT (af/err still set) before finish()
-                core.finish();
-                return Ok(d);
+    let mut waits = 0;
+    loop {
+        let phase = if waits == 500 {
+            LegacyPoll::Deadline
+        } else {
+            LegacyPoll::Waiting
+        };
+        let (status, diag) = core
+            .poll_legacy_with_diag(phase)
+            .ok_or_else(|| (RgaError::Hardware, core.diag()))?;
+        match status {
+            RgaStatus::Done => return Ok(diag),
+            RgaStatus::Error => return Err((RgaError::Hardware, diag)),
+            RgaStatus::Busy if phase == LegacyPoll::Deadline => {
+                return Err((RgaError::Timeout, diag));
             }
-            RgaStatus::Error => {
-                let d = core.diag();
-                core.finish();
-                return Err((RgaError::Hardware, d));
+            RgaStatus::Busy => {
+                waits += 1;
+                delay_us(100);
             }
-            RgaStatus::Busy => delay_us(100),
         }
     }
-    let d = core.diag(); // capture BEFORE recover() clobbers SYS_CTRL/INT
-    core.recover().ok(); // timeout → reset core
-    Err((RgaError::Timeout, d))
 }
 
 #[cfg(test)]
