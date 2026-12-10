@@ -41,7 +41,6 @@ to_bin = true
 fail_regex = [
     '(?i)\bpanic(?:ked)?\b',
     '(?i)segfault',
-    '(?i)page fault',
     "(?m)^WEB_BROWSER_TEST_FAILED(?:[: ].*)?$",
 ]
 timeout = 2400

@@ -44,6 +44,17 @@ pub fn processes() -> Vec<Arc<ProcessData>> {
         .collect()
 }
 
+/// Lists published process identities (including unreaped zombies) from the root PID index.
+pub(crate) fn process_identities() -> Vec<Arc<PidIdentity>> {
+    ROOT_PID_NS
+        .published_members()
+        .into_iter()
+        .filter(|identity| {
+            identity.has_role::<Tgid>() && (identity.live_data().is_some() || identity.is_zombie())
+        })
+        .collect()
+}
+
 /// Finds live process resources by typed TGID in the root PID view.
 pub(crate) fn get_process_data_by_number(tgid: TgidNumber) -> StarryResult<Arc<ProcessData>> {
     root_identity(tgid)?

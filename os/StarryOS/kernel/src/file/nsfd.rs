@@ -7,7 +7,7 @@ use linux_raw_sys::general::{
     CLONE_NEWUTS,
 };
 
-use super::FileLike;
+use super::{FileLike, StatfsIdentity};
 use crate::{
     StarryResult,
     namespace::{CgroupNamespace, IpcNamespace, NetNamespace, UserNamespace, UtNamespace},
@@ -56,6 +56,10 @@ impl NsFd {
 }
 
 impl FileLike for NsFd {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        Some(StatfsIdentity::Pseudo(linux_raw_sys::general::NSFS_MAGIC))
+    }
+
     fn validate_write_access(&self) -> StarryResult {
         Err(crate::StarryError::InvalidInput)
     }

@@ -15,7 +15,9 @@ use linux_raw_sys::general::{
 
 use crate::{
     Errno, StarryError, StarryResult,
-    file::{Directory, File, FileLike, add_file_like, get_file_like, resolve_at_checked},
+    file::{
+        Directory, File, FileLike, StatfsIdentity, add_file_like, get_file_like, resolve_at_checked,
+    },
     mm::{VmPtr, vm_load_string},
     sync::Mutex,
 };
@@ -212,6 +214,12 @@ impl MountPhase {
 struct MountContext(Mutex<MountPhase>);
 
 impl FileLike for MountContext {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        Some(StatfsIdentity::Pseudo(
+            linux_raw_sys::general::ANON_INODE_FS_MAGIC,
+        ))
+    }
+
     fn validate_write_access(&self) -> StarryResult {
         Err(StarryError::InvalidInput)
     }

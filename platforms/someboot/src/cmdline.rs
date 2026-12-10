@@ -1,13 +1,15 @@
-use kernutil::StaticCell;
+use crate::boot_cell::BootCell;
 
-static CMDLINE: StaticCell<[u8; 0x1000]> = StaticCell::new([0; 0x1000]);
+static CMDLINE: BootCell<[u8; 0x1000]> = BootCell::new([0; 0x1000]);
 
 const BUILDIN_CMDLINE: Option<&str> = option_env!("KERNEL_BUILTIN_CMDLINE");
 
-pub fn set_cmdline(cmdline: &str) {
+pub(crate) fn set_cmdline(cmdline: &str) {
     let bytes = cmdline.as_bytes();
     let len = bytes.len().min(CMDLINE.len() - 1);
 
+    // SAFETY: EFI and FDT startup install arguments on the boot CPU before
+    // retaining any argument borrow or starting secondary CPUs.
     unsafe {
         CMDLINE.update(|cmd| {
             cmd[..len].copy_from_slice(&bytes[..len]);

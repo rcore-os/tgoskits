@@ -24,6 +24,7 @@ pub use axfs_ng_vfs::tree::{
 };
 use axfs_ng_vfs::{AllowAllPolicy, DirEntry, Filesystem, NodePermission};
 
+pub(crate) use self::mount_types::mqueue_device;
 use crate::StarryResult;
 
 pub(crate) fn poll_source(entry: &DirEntry) -> Option<Arc<dyn axpoll::Pollable + Send + Sync>> {

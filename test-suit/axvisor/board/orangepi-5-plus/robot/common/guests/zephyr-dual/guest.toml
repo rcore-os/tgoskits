@@ -10,9 +10,10 @@ phys_cpu_ids = [0x200]
 [kernel]
 entry_point = 0x4000_100c
 kernel_load_addr = 0x4000_0000
-kernel_path = "/guest/zephyr/orangepi-robot-control-sdk"
-dtb_path = "/guest/zephyr/orangepi-robot-control-sdk.dtb"
-# DTB GPA is selected automatically from the prepared guest memory layout.
+kernel_path = "/guest/robot-dual/zephyr/orangepi-robot-control-sdk.bin"
+dtb_path = "/guest/robot-dual/zephyr/orangepi-robot-control-sdk.dtb"
+# Keep the input DTB in the last 2 MiB of guest RAM, above the Zephyr image.
+dtb_load_addr = 0x47e0_0000
 
 memory_regions = [
   [0x4000_0000, 0x0800_0000, 0x7, 0],
@@ -23,5 +24,9 @@ passthrough = [{ path = "/serial@feb90000" }]
 disabled = []
 
 [[devices.virtual]]
-id = "robot-ivc"
-model = "ivc-channel"
+id = "robot-ivshmem"
+model = "ivshmem-pci"
+group_id = 9
+peer_id = 1
+max_peers = 3
+output_size = 0x18000

@@ -1,6 +1,6 @@
 //! LoongArch ArceOS EFI transport, control loop and resource plan.
-//! Image ownership and terminal entry live in `image`; persistent slot state
-//! lives in `ota`. The control loop drops its sockets before entering a target.
+//! Image loading lives in `image`, handoff ownership in `handoff` and
+//! persistent slot state in `ota`. The control loop closes sockets before entry.
 
 use std::{
     format,
@@ -45,10 +45,12 @@ someboot::declare_boot_resources! {
 const HTTP_PORT: u16 = 2999;
 const DISCOVERY_PORT: u16 = 2998;
 const MAX_UDP_ANNOUNCEMENT_BYTES: usize = 1400;
+mod handoff;
 mod image;
 mod ota;
 
-use image::{BootExecution, LoadedElf, PublishedPayload};
+use handoff::PreparedHandoff;
+use image::{BootExecution, LoadedElf};
 use ota::{LaOta, OtaStageError, firmware_boot_image, inherited_ota_slot};
 
 pub fn run() {
@@ -143,7 +145,9 @@ pub fn run() {
                 drop(stream);
                 drop(listener);
                 drop(server);
-                execution.handoff();
+                // SAFETY: the only control task closed the request, listener
+                // and boot jobs. It has no outstanding persistent writes.
+                unsafe { execution.handoff() };
             }
             Err(error) => {
                 println!("loader_http_error: {error}");
@@ -914,7 +918,7 @@ impl BootServer {
 fn load_loong_execution(job: &BootJob) -> Result<BootExecution, DeviceOperationError> {
     let kernel = job.kernel().expect("prepare checked kernel presence");
     let elf = LoadedElf::load(kernel, LOONGARCH64_EFI).map_err(|error| error.device_error())?;
-    let payload = PublishedPayload::new(
+    let payload = PreparedHandoff::new(
         job.initramfs(),
         job.manifest().cmdline.as_deref(),
         Some((elf.load_addr as usize, elf.load_end as usize)),

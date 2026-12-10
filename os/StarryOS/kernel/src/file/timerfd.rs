@@ -35,7 +35,7 @@ use syscalls::Errno;
 
 use crate::{
     StarryError, StarryResult,
-    file::{FileLike, IoDst, IoSrc},
+    file::{FileLike, IoDst, IoSrc, StatfsIdentity},
     sync::Mutex,
     task::{
         current_user_task,
@@ -415,6 +415,12 @@ async fn run_timer(weak: alloc::sync::Weak<Timerfd>) {
 impl FileLike for Timerfd {
     fn open_flags(&self) -> u32 {
         linux_raw_sys::general::O_RDWR
+    }
+
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        Some(StatfsIdentity::Pseudo(
+            linux_raw_sys::general::ANON_INODE_FS_MAGIC,
+        ))
     }
 
     fn validate_write_access(&self) -> StarryResult {

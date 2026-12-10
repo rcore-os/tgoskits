@@ -201,6 +201,40 @@ static void test_socket_type_errors(void)
               "socket(AF_UNIX, SOCK_RDM) returns ESOCKTNOSUPPORT");
 }
 
+static void test_unix_socket_protocols(void)
+{
+    const int protocols[] = {0, PF_UNIX};
+    long ret;
+
+    /* Linux also accepts PF_UNIX as a legacy protocol number. */
+    for (size_t i = 0; i < sizeof(protocols) / sizeof(protocols[0]); i++) {
+        printf("  Unix socket protocol=%d\n", protocols[i]);
+        ret = syscall(SYS_socket, AF_UNIX, SOCK_STREAM, protocols[i]);
+        CHECK(ret >= 0, "create Unix stream with a supported protocol");
+        if (ret >= 0) close((int)ret);
+
+        int pair[2] = {-1, -1};
+        ret = syscall(SYS_socketpair, AF_UNIX, SOCK_DGRAM, protocols[i], pair);
+        CHECK(ret == 0, "create Unix datagram pair with a supported protocol");
+        if (ret == 0) {
+            char received = 0;
+            CHECK_RET(send(pair[0], "p", 1, 0), 1, "send through Unix datagram pair");
+            CHECK_RET(recv(pair[1], &received, 1, MSG_DONTWAIT), 1,
+                      "receive through Unix datagram pair");
+            CHECK(received == 'p', "Unix datagram pair preserves payload");
+            close(pair[0]);
+            close(pair[1]);
+        }
+    }
+
+    CHECK_ERR((ret = syscall(SYS_socket, AF_UNIX, SOCK_STREAM, IPPROTO_TCP)),
+              EPROTONOSUPPORT, "Unix socket rejects an unsupported protocol");
+    if (ret >= 0) close((int)ret);
+    CHECK_ERR((ret = syscall(SYS_socket, AF_UNIX, SOCK_RDM, IPPROTO_TCP)),
+              EPROTONOSUPPORT, "Unix protocol validation precedes unsupported type");
+    if (ret >= 0) close((int)ret);
+}
+
 static int wait_readable(int fd, int timeout_ms)
 {
     fd_set rfds;
@@ -1312,6 +1346,7 @@ int main(void)
     TEST_START("socket-dataplane");
 
     test_socket_type_errors();
+    test_unix_socket_protocols();
 
     /* ---- sendto (15) ---- */
     test_s1_sendto_udp_basic();

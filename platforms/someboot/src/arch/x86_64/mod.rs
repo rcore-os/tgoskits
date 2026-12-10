@@ -11,7 +11,7 @@ pub(crate) mod power;
 pub(crate) mod relocate;
 pub(crate) mod trap;
 
-use core::ptr::null;
+use core::{num::NonZeroU64, ptr::null};
 
 pub(crate) use entry::_secondary_entry;
 pub use paging::Entry;
@@ -56,8 +56,6 @@ impl ArchTrait for Arch {
         // SAFETY: the boot owner supplies the final mapped stack and entry.
         unsafe { ax_cpu::boot::jump_to(entry, sp) }
     }
-
-    fn post_allocator() {}
 
     fn per_cpu_trap_init(_is_primary: bool) {
         trap::setup();
@@ -128,20 +126,17 @@ impl ArchTrait for Arch {
         _secondary_entry as *const ()
     }
 
-    fn kick_secondary_cpu(hartid: usize, entry: usize, arg: usize) -> Result<(), CpuOnError> {
-        power::kick_secondary_cpu(hartid, entry, arg)
-    }
-
-    fn systimer_freq() -> usize {
-        trap::tsc_freq()
+    unsafe fn kick_secondary_cpu(
+        hartid: usize,
+        entry: usize,
+        arg: usize,
+        tsc_hz: NonZeroU64,
+    ) -> Result<(), CpuOnError> {
+        power::kick_secondary_cpu(hartid, entry, arg, tsc_hz)
     }
 
     fn systimer_tick() -> usize {
         ax_cpu::timer::read_counter() as usize
-    }
-
-    fn systimer_stability() -> crate::timer::CounterStability {
-        trap::scheduler_counter_stability()
     }
 
     fn dcache_range(_op: DCacheOp, _addr: usize, _size: usize) {

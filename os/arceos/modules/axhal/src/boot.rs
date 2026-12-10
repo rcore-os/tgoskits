@@ -118,4 +118,9 @@ pub fn boot_entropy() -> Option<[u8; 32]> {
 }
 
 #[cfg(not(any(test, feature = "host-test")))]
+pub use axplat_dyn::boot_resources;
+/// Reports host archive pages transferred to the general allocator.
+#[cfg(not(any(test, feature = "host-test")))]
+pub use axplat_dyn::reclaimed_initramfs;
+#[cfg(not(any(test, feature = "host-test")))]
 pub use axplat_dyn::{ExecutionSnapshot, HandoffError, PhysicalRange};

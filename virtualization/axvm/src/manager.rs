@@ -583,7 +583,6 @@ struct Instance {
 pub struct VmManager {
     /// One std sleepable mutex guards the whole registry domain state.
     registry: Arc<std::sync::Mutex<RegistryState>>,
-    ivc: Arc<crate::runtime::ivc::IvcManager>,
     lifecycle: Arc<LifecycleEvents>,
 }
 
@@ -612,7 +611,6 @@ impl VmManager {
             .clone()?;
         Ok(Self {
             lifecycle: Arc::new(LifecycleEvents::default()),
-            ivc: Arc::new(crate::runtime::ivc::IvcManager::new()),
             registry: Arc::new(std::sync::Mutex::new(RegistryState {
                 entries: BTreeMap::new(),
                 generations: BTreeMap::new(),
@@ -684,7 +682,7 @@ impl VmManager {
                 Arc::downgrade(&self.registry),
                 self.lifecycle.clone(),
             ));
-            let shared = ControlShared::new(key, exit, self.ivc.clone());
+            let shared = ControlShared::new(key, exit);
             let (operation, completion) = shared.new_operation()?;
             registry.entries.insert(
                 vm_id,
@@ -1030,15 +1028,10 @@ pub(crate) struct ControlShared {
     task: Mutex<TaskState>,
     task_ready: Condvar,
     exit: Arc<ControlExit>,
-    pub(crate) ivc: Arc<crate::runtime::ivc::IvcManager>,
 }
 
 impl ControlShared {
-    fn new(
-        key: VmKey,
-        exit: Arc<ControlExit>,
-        ivc: Arc<crate::runtime::ivc::IvcManager>,
-    ) -> Arc<Self> {
+    fn new(key: VmKey, exit: Arc<ControlExit>) -> Arc<Self> {
         Arc::new(Self {
             key,
             sequence: AtomicU64::new(0),
@@ -1056,7 +1049,6 @@ impl ControlShared {
             }),
             task_ready: Condvar::new(),
             exit,
-            ivc,
         })
     }
 
@@ -1521,11 +1513,7 @@ mod tests {
             Arc::downgrade(&registry),
             Arc::new(LifecycleEvents::default()),
         ));
-        let shared = ControlShared::new(
-            key,
-            exit.clone(),
-            Arc::new(crate::runtime::ivc::IvcManager::new()),
-        );
+        let shared = ControlShared::new(key, exit.clone());
         registry.lock_unpoisoned().entries.insert(
             key.vm_id(),
             Instance {
@@ -1816,11 +1804,7 @@ mod tests {
             Arc::downgrade(&registry),
             Arc::new(LifecycleEvents::default()),
         ));
-        let new_shared = ControlShared::new(
-            new_key,
-            new_exit,
-            Arc::new(crate::runtime::ivc::IvcManager::new()),
-        );
+        let new_shared = ControlShared::new(new_key, new_exit);
         registry.lock_unpoisoned().entries.insert(
             new_key.vm_id(),
             Instance {

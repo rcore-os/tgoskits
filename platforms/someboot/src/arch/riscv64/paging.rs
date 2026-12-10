@@ -5,7 +5,7 @@ use page_table_generic::MapConfig;
 
 use crate::{
     console::print_mapping,
-    mem::{__kimage_va, __va, MB, MemAttributes, PageTableInfo, PteConfig, cpu_area_phys_to_virt},
+    mem::{__kimage_va, __va, MB, MemAttributes, PteConfig, cpu_area_phys_to_virt},
     smp::PerCpuMeta,
 };
 
@@ -18,7 +18,7 @@ pub fn enable_mmu() -> ! {
     // The primary record remains on the dedicated linker boot stack. The
     // runtime stack is a distinct allocation, so its existing top-of-stack ABI
     // does not need a boot-record reservation.
-    let v_sp = crate::smp::primary_stack_top_virtual(crate::smp::early_current_cpu_idx())
+    let v_sp = crate::smp::primary_stack_top_virtual()
         .expect("primary reserved stack must be addressable before final per-CPU initialization");
     let v_entry = __kimage_va(mmu_entry_phys) as usize;
 
@@ -170,11 +170,6 @@ fn setup_page_table() -> anyhow::Result<()> {
     );
 
     crate::mem::mmu::set_boot_table(table);
-    crate::set_kernel_page_table_paddr(tb_addr.as_usize());
-    let _ = PageTableInfo {
-        asid: 0,
-        addr: tb_addr.as_usize(),
-    };
 
     Ok(())
 }

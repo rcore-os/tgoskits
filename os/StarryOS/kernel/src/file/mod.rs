@@ -215,6 +215,16 @@ pub(crate) fn dma_buf_seek(size: u64, pos: ax_io::SeekFrom) -> StarryResult<u64>
     }
 }
 
+/// Filesystem identity used by the `fstatfs` syscall.
+pub enum StatfsIdentity<'a> {
+    /// Use the VFS filesystem and mount referenced by the open file.
+    Mounted(&'a Location),
+    /// Use the unique magic of a singleton kernel filesystem without a VFS device.
+    Pseudo(u32),
+    /// Use the filesystem's VFS device when the open file has no VFS location.
+    PseudoWithDevice { magic: u32, device: u64 },
+}
+
 #[allow(dead_code)]
 pub trait FileLike: Pollable + DowncastSync {
     /// Seek a special file using its own offset rules.
@@ -266,6 +276,11 @@ pub trait FileLike: Pollable + DowncastSync {
 
     fn stat(&self) -> StarryResult<Kstat> {
         Ok(Kstat::default())
+    }
+
+    /// Describe the backing filesystem, independently of the file's inode metadata.
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        None
     }
 
     fn path(&self) -> Cow<'_, str>;

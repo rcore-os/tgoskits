@@ -2,7 +2,7 @@
 
 ## 状态
 
-本文定义 someboot 启动 secondary CPU 时的平台层同步契约。它覆盖四种架构的共同生命周期、架构 transport 边界、per-CPU 存储、非阻塞查询接口，以及它与上层超时策略和 OS scheduler online 状态的关系。修改这些边界时必须同步更新本文和 `arch-platform-porting` skill。
+本文定义 someboot 的次核启动入口与 somehal 的平台层同步契约。它覆盖四种架构的共同生命周期、架构 transport 边界、per-CPU 存储、非阻塞查询接口，以及它与上层超时策略和 OS scheduler online 状态的关系。修改这些边界时必须同步更新本文和 `arch-platform-porting` skill。
 
 ## 问题与成功标准
 
@@ -15,7 +15,7 @@
 - 四架构 hook 只发送 PSCI、SBI、mailbox 或 INIT/SIPI 请求；
 - secondary 在进入 OS runtime 前报告 `ALIVE`，并在 BSP 明确释放前等待；
 - x86 BSP 和 AP 在进入 kernel runtime 前装载同一完整 `CR0_STATE`，其中 `WP=1`，且不继承 reset-time `CD/NW`；
-- someboot 的公共接口只执行 `start/status/release`，不在启动请求内等待 AP；
+- somehal 的 `start/status/release` 接口由调用方观察到达并决定等待时限；
 - 同一时间只有一个不可复制的 typed handle 拥有共享启动 transport；
 - `axplat-dyn` 保持同步 `PowerIf` 契约，在 10 秒内轮询并返回可匹配的 `CpuOnError::AliveTimeout`；
 - `PerCpuMeta` 继续保持不可变 trampoline ABI。
@@ -37,7 +37,7 @@ TGOSKits 不复制 Linux hotplug 状态机，也不照搬 Linux 的公开同步�
 
 ## 所有权与存储
 
-someboot 是启动握手的唯一 owner。`CpuBootSync` 由 someboot 在每个 CPU area 中单独分配并原位构造，地址在关机前保持稳定。`CPU_AREA_RUNTIME_COUNT` 的 Release 发布发生在全部 `CpuBootSync` 和 `PerCpuMeta` 构造及 cache maintenance 完成之后；读取方通过 Acquire 观察发布。
+someboot 预留并映射逐处理器区域。主核进入平台后，somehal 调用 `ax_percpu::initialize_layout()`，在逐处理器区域中构造 `CpuBootSync`，然后发布区域数量和启动记录。内核主级页表就绪后，`somehal::post_paging()` 补齐次核页表根并清理记录缓存。`start_secondary_cpu()` 通过 `POST_PAGING` 确认启动记录已经完成发布。[平台初始化](../../platforms/somehal/src/lib.rs) · [次核启动接口](../../platforms/somehal/src/power.rs)
 
 `CpuBootSync` 不放进 `PerCpuMeta`。后者由 trampoline 和架构入口按值读取，发布后只包含 stack、hardware ID、logical index、entry 和 page-table 地址。将原子状态塞进该结构会把不可变启动 ABI 与运行时可变同步混在一起。
 
@@ -50,20 +50,18 @@ DEAD --BSP prepare--> KICKED --secondary report--> ALIVE --BSP release--> SHOULD
 ```
 
 - `prepare_secondary_boot(cpu)` 以 AcqRel CAS 将该 CPU 从 `DEAD` 改为 `KICKED`。
-- secondary 到达公共 someboot entry 后，以 AcqRel CAS 将自身从 `KICKED` 改为 `ALIVE`。
+- secondary 经 `__someboot_secondary` 到达 somehal 后，以 AcqRel CAS 将自身从 `KICKED` 改为 `ALIVE`。
 - BSP 以 Acquire 查询目标 CPU；查询 `ALIVE` 不执行任何状态转换。
 - BSP 只对目标 CPU 执行 `ALIVE -> SHOULD_ONLINE` CAS；其他 CPU 报告 alive 不会满足该 release。
-- secondary 以 Acquire 读取 `SHOULD_ONLINE`，观察到后才调用 `__someboot_secondary`。
+- secondary 以 Acquire 读取 `SHOULD_ONLINE`，观察到后才绑定 CPU-local 区域、切换到内核页表并初始化平台中断。
 - 重复 prepare、未 kick 就报告 alive、重复 release 都是状态不变量错误，不隐式 retry 或重置状态。
 
 ## 公共接口与启动顺序
 
-someboot 用不可复制、不可构造且带 `#[must_use]` 的 `SecondaryCpuStartup` 表示唯一 in-flight 启动：
+somehal 用不可复制、不可构造且带 `#[must_use]` 的 `SecondaryCpuStartup` 表示唯一 in-flight 启动：
 
 ```rust
-pub fn start_secondary_cpu(
-    logical_cpu: usize,
-) -> Result<SecondaryCpuStartup, CpuOnError>;
+pub fn start_secondary_cpu(logical_cpu: usize) -> Result<SecondaryCpuStartup, CpuOnError>;
 
 pub enum SecondaryCpuStartupStatus {
     WaitingForAlive,
@@ -78,12 +76,12 @@ impl SecondaryCpuStartup {
 }
 ```
 
-`start_secondary_cpu()` 对目标 CPU 依次执行：
+`start_secondary_cpu()` 先确认次核启动记录已发布。x86 路径随后从 somehal 的平台时钟读取已校准的 TSC 频率，供 someboot 计算 INIT/SIPI 延时。启动请求按以下顺序执行。
 
 1. 以 CAS 获取全局 `ACTIVE_SECONDARY_CPU`；已有启动时立即返回 `StartupInProgress`，不等待锁。
 2. 解析 logical CPU 对应的 immutable `PerCpuMeta`；无效目标在 transport 开始前安全归还 owner。
-3. 清理启动映像所需 cache，并将该 CPU 标记为 `KICKED`。
-4. 调用 `ArchTrait::kick_secondary_cpu` 发送架构 transport。
+3. 将该 CPU 标记为 `KICKED`。
+4. 调用 someboot 的唤醒入口清理启动映像所需的缓存，再发送架构唤醒请求。
 5. 返回拥有 logical CPU 和 hardware ID 的 handle，不等待 `ALIVE`。
 
 handle 的操作严格分离观察和修改：
@@ -98,9 +96,9 @@ handle 的操作严格分离观察和修改：
 2. 轮询 `status()`，看到 `Alive` 后调用 `release()`；
 3. 10 秒内未到达 `Alive` 则返回带 logical CPU 和 hardware ID 的 `AliveTimeout`。
 
-因此“非阻塞”只表示 someboot 不等待 AP `ALIVE`。x86 INIT/SIPI 规范要求的短延迟和 IPI delivery 检查仍是一次 transport 调用的组成部分，不能移到无状态查询中。
+启动句柄返回后由 `axplat-dyn` 等待 AP `ALIVE`。x86 INIT/SIPI 规范要求的短延迟和 IPI delivery 检查仍是一次 transport 调用的组成部分，不能移到无状态查询中。
 
-secondary 的公共路径先完成架构 `per_cpu_trap_init(false)` 并解析自身 metadata，然后报告 `ALIVE`、等待 release，最后调用 `__someboot_secondary`。因此 `ALIVE` 证明目标 CPU 已到达 final stack/page-table/common-entry 边界；它不证明 scheduler、runtime IRQ、task queue 或其他 OS per-CPU 服务已经 online。
+secondary 的公共启动路径先完成 `per_cpu_trap_init(false)` 并读取自身启动记录，再调用 `__someboot_secondary`。x86 在 somehal 入口检验本地 TSC，之后才报告 `ALIVE`。这时目标 CPU 已使用最终栈并离开架构跳板，调度器、中断和定时器的上线仍由后续初始化完成。
 
 ## 串行化与放弃语义
 
@@ -116,9 +114,9 @@ secondary 的公共路径先完成架构 `per_cpu_trap_init(false)` 并解析自
 
 这些情况都不能证明目标 CPU 没有开始执行。开放下一个 trampoline 会让迟到 AP 读取被覆盖的 metadata，因此本次启动被视为本次 boot 的终止性失败，不提供 cancel、retry 或 fallback。只有在 architecture transport 开始前的 metadata/状态 prepare 失败，才能安全回收 owner。
 
-## 为什么 someboot 不提供 `Future`
+## 平台等待机制
 
-someboot 运行在 executor、task runtime 和可靠 timer/waker 建立之前。把轮询简单包装成 `Future` 不会产生真实唤醒源，只会把 busy polling 隐藏成伪异步，并让 cancellation 语义不明确。
+平台启动时调度器和处理器间唤醒尚在初始化。`axplat-dyn` 使用计时器轮询状态并施加超时，somehal 持有启动句柄及其生命周期。
 
 未来具有 timer 和硬件事件唤醒能力的上层可以基于 `SecondaryCpuStartup` 自行包装异步等待，但必须同时满足：
 
@@ -143,16 +141,16 @@ x86 trampoline 必须直接装载与 BSP 相同的完整 `CR0_STATE`，不能从
 
 这两个状态源表达不同事实，不能合并：
 
-- someboot `ALIVE/SHOULD_ONLINE` 只属于启动 handoff，回答“该 CPU 是否到达平台同步点，以及 BSP 是否允许它进入 OS”。
+- somehal 的 `ALIVE/SHOULD_ONLINE` 属于启动 handoff，回答“该 CPU 是否到达平台同步点，以及 BSP 是否允许它进入 OS”。
 - OS/runtime scheduler online 回答“该 CPU 的 scheduler、IRQ、timer 和运行时服务是否已经完成发布，可否接收普通工作”。
 
-someboot 不读取 scheduler online 来完成启动握手，OS 也不把 `SHOULD_ONLINE` 当作最终 online publication。`axruntime` 的 `ENTERED_CPUS` 等待继续保留：它证明 CPU 已进入 OS runtime，而不是重复 someboot 的 platform-alive 状态。这样避免循环依赖：OS online 初始化必须先获得 someboot release 才能执行，而 someboot release 不能反过来等待 OS online。
+somehal 的放行先于 OS online 初始化。`axruntime` 的 `ENTERED_CPUS` 继续记录 CPU 是否进入 OS，随后再发布可调度状态。每个阶段有自己的读取方和前置条件。
 
 ## 失败与兼容性
 
 `CpuOnError::StartupInProgress` 同时携带 requested 和 active logical CPU；`NotAlive` 与 `AliveTimeout` 携带 logical CPU 和 hardware ID。超时上限固定为 10 秒，但策略由 `axplat-dyn` 执行；someboot 只保留可供上层匹配的 typed error。任何失败都不执行 retry、备用 transport 或假成功。transport 自身错误继续由架构 hook 映射为 `NotSupported`、`AlreadyOn`、`InvalidParameters` 或带上下文的 `Other`。
 
-这是 someboot/somehal 公共 Rust API 的 breaking change：同步 `cpu_on()` 被 `start_secondary_cpu()` 和 typed handle 替代。`ax-plat::PowerIf` 保持同步，唯一动态平台调用方在同一变更中迁移。`PerCpuMeta` 的布局和含义保持不变。
+平台启动 API 由 somehal 提供 `start_secondary_cpu()` 和启动句柄，someboot 提供 `SecondaryBootTarget` 作为调用架构唤醒传输的能力。`ax-plat::PowerIf` 保持同步，唯一动态平台调用方在同一变更中迁移。`PerCpuMeta` 的布局和含义保持不变。
 
 ## 方案比较
 
@@ -172,6 +170,5 @@ someboot 不读取 scheduler online 来完成启动握手，OS 也不把 `SHOULD
 - x86 单元测试验证 BSP/AP 共用的 CR0 状态精确为 `0x8005_0033`；`bugfix-ap-cow-write-protect` 动态枚举允许 CPU，把 fork 后的 COW `read()` 写入逐一固定到每个 CPU，校验实际 CPU，并要求父页保持不变。测试另外覆盖 `mprotect(PROT_READ)` 目的页返回 `EFAULT`，但只把它作为 user-memory 权限校验，不作为 WP 的硬件证明；SMP 配置没有 secondary CPU 时直接失败，避免 AP 覆盖被静默跳过。
 - 状态机单元测试验证查询 `ALIVE` 不会 release，只有报告 `ALIVE` 的同一 `CpuBootSync` 可以 release，并覆盖非法顺序和未发布 CPU。
 - owner 单元测试验证第二次 start 立即失败、错误 CPU 不能释放 owner、只有显式匹配 release 后下一个 CPU 才能获取 transport。
-- `cargo test -p someboot` 覆盖状态、layout 和现有启动契约。
-- `cargo xtask clippy --package someboot --package axplat-dyn` 覆盖修改 crate 的 feature 组合。
-- 四架构 ArceOS `task-ipi` QEMU 用例承接原 `task-smp-online`，逐CPU执行普通任务并核对每个远端硬调用应答，验证实际secondary handoff后运行时可调度及IPI就绪；someboot alive/release状态转换仍由其状态机测试负责。
+- 项目标准库测试覆盖 somehal 的握手与 someboot 的布局。`cargo xtask clippy --package someboot`、`cargo xtask clippy --package somehal` 和 `cargo xtask clippy --package axplat-dyn` 各自展开软件包功能与目标组合。
+- 四架构 ArceOS `task-ipi` QEMU 用例承接原 `task-smp-online`，逐CPU执行普通任务并核对每个远端硬调用应答，验证实际secondary handoff后运行时可调度及IPI就绪；somehal 的到达和放行状态转换仍由其状态机测试负责。

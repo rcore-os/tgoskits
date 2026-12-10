@@ -13,6 +13,9 @@ need_cmd() {
 APK_STRESS_PACKAGE="${APK_STRESS_PACKAGE:-python3}"
 APK_STRESS_MIN_BYTES="${APK_STRESS_MIN_BYTES:-8388608}"
 APK_STRESS_RETRIES="${APK_STRESS_RETRIES:-3}"
+# Every apk attempt gets its own wall-clock budget, so the whole retry loop
+# cannot run into the 360s case timeout when the mirror stops answering.
+APK_ATTEMPT_TIMEOUT="${APK_ATTEMPT_TIMEOUT:-40}"
 
 now_ms() {
     ns="$(date +%s%N 2>/dev/null || true)"
@@ -59,6 +62,10 @@ retry_cmd() {
     return 1
 }
 
+apk_with_timeout() {
+    timeout "$APK_ATTEMPT_TIMEOUT" apk --timeout "$APK_ATTEMPT_TIMEOUT" "$@"
+}
+
 fetch_with_iface() {
     iface="$1"
     host="$2"
@@ -101,13 +108,13 @@ apk_fetch_verify() {
     prepare_apk_repositories
 
     echo "DUAL_NET_APK_UPDATE_BEGIN"
-    retry_cmd "apk update" apk update ||
-        fail "apk update failed"
+    retry_cmd "apk update" apk_with_timeout update ||
+        fail "apk update failed after $APK_STRESS_RETRIES attempts of ${APK_ATTEMPT_TIMEOUT}s"
     echo "DUAL_NET_APK_UPDATE_DONE"
 
     start="$(now_ms)"
-    retry_cmd "apk fetch $APK_STRESS_PACKAGE" apk fetch -R -o "$dir" "$APK_STRESS_PACKAGE" ||
-        fail "apk fetch failed for $APK_STRESS_PACKAGE"
+    retry_cmd "apk fetch $APK_STRESS_PACKAGE" apk_with_timeout fetch -R -o "$dir" "$APK_STRESS_PACKAGE" ||
+        fail "apk fetch failed for $APK_STRESS_PACKAGE after $APK_STRESS_RETRIES attempts of ${APK_ATTEMPT_TIMEOUT}s"
     end="$(now_ms)"
 
     total=0
@@ -137,6 +144,7 @@ need_cmd ifconfig
 need_cmd ip
 need_cmd curl
 need_cmd apk
+need_cmd timeout
 need_cmd sha256sum
 
 if iface_addr_contains eth0 10.0.2.15; then

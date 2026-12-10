@@ -1,6 +1,6 @@
 use proc_macro::TokenStream;
 use quote::{format_ident, quote};
-use syn::{ItemFn, Visibility, parse, parse_macro_input, spanned::Spanned};
+use syn::{ItemFn, ReturnType, Type, Visibility, parse, parse_macro_input, spanned::Spanned};
 
 /// Entry 宏参数解析结构
 ///
@@ -37,24 +37,14 @@ impl syn::parse::Parse for EntryArgs {
 pub fn entry(args: TokenStream, input: TokenStream, name: &str) -> TokenStream {
     let f = parse_macro_input!(input as ItemFn);
 
-    // check the function signature
-    let valid_signature = f.sig.constness.is_none()
-        && f.sig.asyncness.is_none()
-        && f.vis == Visibility::Inherited
-        && f.sig.abi.is_none()
-        && f.sig.generics.params.is_empty()
-        && f.sig.generics.where_clause.is_none()
-        && f.sig.variadic.is_none()
-        // && match f.sig.output {
-        //     ReturnType::Default => false,
-        //     ReturnType::Type(_, ref ty) => matches!(**ty, Type::Never(_)),
-        // }
-        ;
-
-    if !valid_signature {
+    let returns_never = matches!(
+        &f.sig.output,
+        ReturnType::Type(_, ty) if matches!(ty.as_ref(), Type::Never(_))
+    );
+    if !valid_entry_signature(&f) || !returns_never {
         return parse::Error::new(
             f.span(),
-            "`#[entry]` function must have signature `[unsafe] fn([arg0: usize, ...]) `",
+            "`#[entry]` function must have signature `[unsafe] fn() -> !`",
         )
         .to_compile_error()
         .into();
@@ -68,8 +58,6 @@ pub fn entry(args: TokenStream, input: TokenStream, name: &str) -> TokenStream {
 
     // XXX should we blacklist other attributes?
     let attrs = f.attrs;
-    let safety = f.sig.safety;
-    let args = f.sig.inputs;
     let stmts = f.block.stmts;
     let name = format_ident!("{}", name);
     let kernel_type = entry_args.kernel_type;
@@ -78,8 +66,13 @@ pub fn entry(args: TokenStream, input: TokenStream, name: &str) -> TokenStream {
     quote!(
         #[allow(non_snake_case)]
         #[unsafe(no_mangle)]
+        /// # Safety
+        /// Enter once on the primary CPU, on its final mapped stack, with
+        /// local IRQs masked and before starting any secondary CPU.
         #(#attrs)*
-        pub #safety extern "C" fn #name(#args) {
+        pub unsafe extern "C" fn #name() -> ! {
+            // SAFETY: the entry caller guarantees the primary boot context.
+            unsafe { somehal::initialize_primary_runtime() };
             somehal::init(&#kernel_type);
             #(#stmts)*
         }
@@ -90,30 +83,36 @@ pub fn entry(args: TokenStream, input: TokenStream, name: &str) -> TokenStream {
 pub fn entry_secondary(_args: TokenStream, input: TokenStream, is_someboot: bool) -> TokenStream {
     let f = parse_macro_input!(input as ItemFn);
 
-    let (name, crate_name) = if is_someboot {
-        ("__someboot_secondary", quote!(someboot))
+    let (name, crate_name, safety) = if is_someboot {
+        (
+            "__someboot_secondary",
+            quote!(someboot),
+            "Enter once on the target secondary CPU after enabling paging and switching to its \
+             mapped boot stack, with local IRQs masked. `meta` must be this CPU's finalized boot \
+             record.",
+        )
     } else {
-        ("__somehal_secondary", quote!(somehal))
+        (
+            "__somehal_secondary",
+            quote!(somehal),
+            "Enter once on the target secondary CPU after release, CPU-local binding, and setup \
+             of its runtime page table and boot IRQs. Keep local IRQs masked and pass this CPU's \
+             finalized boot record.",
+        )
     };
 
-    // check the function signature
-    let valid_signature = f.sig.constness.is_none()
-        && f.sig.asyncness.is_none()
-        && f.vis == Visibility::Inherited
-        && f.sig.abi.is_none()
-        && f.sig.generics.params.is_empty()
-        && f.sig.generics.where_clause.is_none()
-        && f.sig.variadic.is_none()
-        // && match f.sig.output {
-        //     ReturnType::Default => false,
-        //     ReturnType::Type(_, ref ty) => matches!(**ty, Type::Never(_)),
-        // }
-        ;
-
-    if !valid_signature {
+    let valid_return = match &f.sig.output {
+        ReturnType::Default => true,
+        ReturnType::Type(_, ty) => match ty.as_ref() {
+            Type::Never(_) => true,
+            Type::Tuple(unit) => unit.elems.is_empty(),
+            _ => false,
+        },
+    };
+    if !valid_entry_signature(&f) || !valid_return {
         return parse::Error::new(
             f.span(),
-            "`#[entry]` function must have signature `[unsafe] fn([arg0: usize, ...]) `",
+            "`#[secondary_entry]` function must take no parameters and return `()` or `!`",
         )
         .to_compile_error()
         .into();
@@ -121,19 +120,36 @@ pub fn entry_secondary(_args: TokenStream, input: TokenStream, is_someboot: bool
 
     // XXX should we blacklist other attributes?
     let attrs = f.attrs;
-    let safety = f.sig.safety;
-    // let args = f.sig.inputs;
-    let stmts = f.block.stmts;
+    let return_type = match &f.sig.output {
+        ReturnType::Default => quote!(()),
+        ReturnType::Type(_, ty) => quote!(#ty),
+    };
+    let body = f.block;
     let name = format_ident!("{}", name);
 
     quote!(
         #[allow(non_snake_case)]
         #[allow(unused_variables)]
         #[unsafe(no_mangle)]
+        /// # Safety
+        #[doc = #safety]
         #(#attrs)*
-        pub #safety extern "C" fn #name(meta: &#crate_name::smp::PerCpuMeta) {
-            #(#stmts)*
+        pub unsafe extern "C" fn #name(meta: &#crate_name::smp::PerCpuMeta) {
+            let entry_body = || -> #return_type #body;
+            entry_body();
         }
     )
     .into()
+}
+
+fn valid_entry_signature(entry: &ItemFn) -> bool {
+    let signature = &entry.sig;
+    entry.vis == Visibility::Inherited
+        && signature.constness.is_none()
+        && signature.asyncness.is_none()
+        && signature.abi.is_none()
+        && signature.generics.params.is_empty()
+        && signature.generics.where_clause.is_none()
+        && signature.variadic.is_none()
+        && signature.inputs.is_empty()
 }

@@ -1,7 +1,7 @@
-//! Validated boot descriptions, application metadata, and EFI transactions.
+//! Validated boot descriptions, application metadata and the EFI wire format.
 //!
-//! Consumers are part of ordinary EFI boot. Only transaction production needs
-//! `efi-handoff`; no loader or OTA policy is encoded in this module.
+//! Consumers are part of ordinary EFI boot. Publication is available to
+//! loaders with `efi-handoff`.
 use crate::boot_resources::{PhysicalRange, ResourceError};
 
 pub(crate) mod cmdline;
@@ -9,6 +9,18 @@ pub(crate) mod memory;
 pub mod protocol;
 #[cfg(all(efi, not(target_os = "uefi")))]
 pub(crate) mod received;
+#[cfg(any(test, all(feature = "efi-handoff", target_os = "uefi")))]
+mod rollback;
+#[cfg(all(
+    not(target_os = "uefi"),
+    any(efi, test),
+    any(
+        target_arch = "aarch64",
+        target_arch = "loongarch64",
+        target_arch = "x86_64"
+    )
+))]
+pub(crate) mod source;
 
 pub const MAX_CMDLINE: usize = 4095;
 pub const MAX_METADATA: usize = 512;
@@ -81,18 +93,40 @@ pub enum HandoffError {
     Resource(#[from] ResourceError),
     #[error("EFI handoff failed (EFI status {0:#x})")]
     Firmware(usize),
+    #[error("EFI handoff rollback failed (EFI status {0:#x}); reset is required")]
+    RollbackFailed(usize),
+}
+
+/// The caller's exclusive publication guard, retained through rollback.
+#[cfg(all(
+    feature = "efi-handoff",
+    any(target_os = "uefi", all(efi, target_arch = "loongarch64"))
+))]
+pub struct HandoffGuard<G> {
+    _guard: G,
+}
+
+#[cfg(all(
+    feature = "efi-handoff",
+    any(target_os = "uefi", all(efi, target_arch = "loongarch64"))
+))]
+impl<G> HandoffGuard<G> {
+    /// Wraps ownership supplied by the loader.
+    ///
+    /// # Safety
+    /// `guard` must exclude all competing publishers and mutations of the
+    /// firmware state being handed off until it is dropped. Leaking the guard
+    /// must retain that exclusion, since the published state can also be leaked.
+    pub unsafe fn new(guard: G) -> Self {
+        Self { _guard: guard }
+    }
 }
 
 cfg_select! {
     all(feature = "efi-handoff", target_os = "uefi") => {
         mod uefi_protocol;
         mod firmware;
-        pub(crate) mod transaction;
         pub use firmware::PreparedHandoff;
-    }
-    all(feature = "efi-handoff", efi, target_arch = "loongarch64") => {
-        pub(crate) mod transaction;
-        pub use crate::efi_stub::loongarch64::handoff::{PreparedHandoff, SealedHandoff};
     }
     all(
         test,
@@ -118,7 +152,9 @@ pub fn inherited_metadata() -> Option<ApplicationMetadata<'static>> {
     target_arch = "loongarch64",
     not(target_os = "uefi")
 ))]
-pub use crate::efi_stub::loongarch64::handoff::{current_image, flush_instruction_cache};
+pub use crate::efi_stub::loongarch64::handoff::{
+    SealedHandoff, current_image, flush_instruction_cache, physical_address,
+};
 
 /// Physical backing still reachable by the stopped caller's execution context.
 /// Construction and insertion do not allocate. Adjacent ranges are coalesced.
@@ -202,12 +238,6 @@ pub fn takeover_completed() -> bool {
         _ => false,
     }
 }
-/// A consumed archive's completed transfer into the general allocator, if any.
-#[cfg(all(efi, target_arch = "loongarch64", not(target_os = "uefi")))]
-pub fn reclaimed_initramfs() -> Option<PhysicalRange> {
-    crate::boot_payload::returned_pages()
-}
-
 /// Physical image of the immediately preceding stage; accounting only.
 #[cfg(all(efi, target_arch = "loongarch64", not(target_os = "uefi")))]
 pub fn previous_image() -> Option<PhysicalRange> {

@@ -1,11 +1,12 @@
 use num_align::NumAlign;
-use page_table_generic::{MapConfig, VirtAddr};
+use page_table_generic::{MapConfig, PagingResult, VirtAddr};
 
 #[cfg(not(feature = "hv"))]
 use crate::arch::elx::set_user_table;
 use crate::{
     arch::elx::{flush_tlb, set_kernal_table, setup_sctlr, setup_table_regs},
     console::print_mapping,
+    entry::abort_boot,
     mem::{
         __kimage_va, __va, MB, MemAttributes, PageTableInfo, PteConfig, cpu_area_phys_to_virt,
         page_size,
@@ -18,15 +19,16 @@ mod pte;
 pub use pte::{Entry, Generic};
 
 pub fn enable_mmu() -> ! {
-    if let Err(e) = setup_page_table() {
-        println!("Failed to setup page table: {:?}", e);
-        panic!();
+    if let Err(error) = setup_page_table() {
+        abort_boot(format_args!(
+            "failed to set up the AArch64 boot page table: {error}"
+        ));
     }
     // Use physical address to avoid virtual address mapping issues
     let mmu_entry_phys = super::entry::mmu_entry as *const () as usize;
     println!("MMU Entry point at physical address: {:#x}", mmu_entry_phys);
 
-    let v_sp = crate::smp::primary_stack_top_virtual(crate::smp::early_current_cpu_idx())
+    let v_sp = crate::smp::primary_stack_top_virtual()
         .expect("primary reserved stack must be addressable before final per-CPU initialization");
     let v_entry = __kimage_va(mmu_entry_phys) as usize;
 
@@ -63,7 +65,7 @@ pub fn init_mmu_secondary(cpu_meta_paddr: usize) -> usize {
     cpu_meta_paddr
 }
 
-fn setup_page_table() -> anyhow::Result<()> {
+fn setup_page_table() -> PagingResult {
     println!("Mapping early memory regions...");
 
     let k_start = crate::mem::kimage_range().start;
@@ -118,22 +120,20 @@ fn setup_page_table() -> anyhow::Result<()> {
         cpu_area_region.len(),
     );
 
-    table
-        .map(&MapConfig {
-            vaddr: VirtAddr::from_usize(cpu_area_phys_to_virt(cpu_area_region.start) as usize),
-            paddr: cpu_area_region.start.into(),
-            size: cpu_area_region.len(),
-            pte: PteConfig {
-                read: true,
-                writable: true,
-                executable: true,
-                mem_attr: MemAttributes::PerCpu,
-                ..Default::default()
-            },
-            allow_huge: true,
-            flush: false,
-        })
-        .unwrap();
+    table.map(&MapConfig {
+        vaddr: VirtAddr::from_usize(cpu_area_phys_to_virt(cpu_area_region.start) as usize),
+        paddr: cpu_area_region.start.into(),
+        size: cpu_area_region.len(),
+        pte: PteConfig {
+            read: true,
+            writable: true,
+            executable: true,
+            mem_attr: MemAttributes::PerCpu,
+            ..Default::default()
+        },
+        allow_huge: true,
+        flush: false,
+    })?;
 
     let debug_base = unsafe { crate::console::DEBUG_BASE };
     if debug_base != 0 {

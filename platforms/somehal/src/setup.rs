@@ -45,14 +45,15 @@ pub enum CpuBindError {
 
 pub trait KernelOp: MmioOp {
     /// Installs the CPU-owned architecture anchor before any HAL lock or IRQ
-    /// path can observe the secondary CPU.
+    /// path can observe this CPU.
     fn bind_current_cpu(&self, cpu_index: CpuIndex) -> Result<(), CpuBindError> {
         let _ = cpu_index;
         Err(CpuBindError::Unsupported)
     }
 
     /// Returns the current logical CPU index after the kernel has initialized
-    /// its runtime per-CPU state.
+    /// its runtime per-CPU state. On the primary entry, this must report
+    /// `Some(0)` by the time the platform calls `crate::post_paging()`.
     fn current_cpu_idx(&self) -> Option<usize> {
         None
     }

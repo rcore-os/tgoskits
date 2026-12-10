@@ -66,7 +66,7 @@ cargo axvisor qemu
 
 ## 2. U-Boot 测试
 
-当需要贴近板级启动链路时，可以进入 `test uboot`。这一入口通过 `test-suit/axvisor/board/<platform>/` 目录发现 `(board, guest)` 组合，而非硬编码白名单。
+需要验证 U-Boot 启动链路时，使用 `test uboot`。它沿用默认板测发现范围，并根据 `--board` 和 `--guest` 选择对应的 `board-<板卡>-<客户机>.toml`。例如 OrangePi 5 Plus 上的 Linux 启动配置名为 `board-orangepi-5-plus-linux.toml`。
 
 当前 `test uboot` 已维护的板型组合示例：
 

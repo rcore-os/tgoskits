@@ -39,7 +39,7 @@ AxVisor feature or every test-suit directory has a corresponding nightly test.
 
 Nightly applications live under `apps/axvisor/<group>/...` and run through
 `cargo xtask axvisor app`. Use `app list` to list board and QEMU applications.
-`app board -t board-ballpick-robot/ivc` selects a directory relative to
+`app board -t board-ballpick-robot/ivshmem` selects a directory relative to
 `apps/axvisor/normal`; a parent directory selects all descendant configurations.
 `app qemu --arch aarch64 -t qemu-timer-stress/gicv3-timer-stress` uses the same
 selection rules.

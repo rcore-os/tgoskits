@@ -234,12 +234,7 @@ pub struct DetachedMount {
 
 impl DetachedMount {
     pub fn new(filesystem: &Filesystem, source: &str, options: MountOptions) -> Self {
-        let root = Mountpoint::new_with_device_source(
-            filesystem,
-            filesystem.mount_state.anonymous_device,
-            source,
-            options,
-        );
+        let root = Mountpoint::new_with_source(filesystem, source, options);
         Self::from_root(root)
     }
 
@@ -433,7 +428,13 @@ impl Mountpoint {
         })
     }
 
-    /// Creates an unattached mount with a selected filesystem device number.
+    /// Creates an unattached mount with the filesystem's shared device and source name.
+    fn new_with_source(fs: &Filesystem, source: &str, options: MountOptions) -> Arc<Self> {
+        Self::new_with_device_source(fs, fs.anonymous_device(), source, options)
+    }
+
+    /// Creates an unattached mount with an explicitly selected filesystem device
+    /// number. The mount identifier remains independently allocated.
     fn new_with_device_source(
         fs: &Filesystem,
         device: u64,
@@ -459,7 +460,7 @@ impl Mountpoint {
 
     /// Creates the root mountpoint with the source name exposed through mount metadata.
     pub fn new_root_with_source(fs: &Filesystem, source: &str) -> Arc<Self> {
-        Self::new_root_with_device_source(fs, fs.mount_state.anonymous_device, source)
+        Self::new_root_with_device_source(fs, fs.anonymous_device(), source)
     }
 
     /// Creates a root mountpoint with an explicitly selected filesystem
@@ -1304,7 +1305,7 @@ impl Location {
         source: &str,
         options: MountOptions,
     ) -> VfsResult<Arc<Mountpoint>> {
-        self.mount_with_device_options(fs, fs.mount_state.anonymous_device, source, options)
+        self.mount_with_device_options(fs, fs.anonymous_device(), source, options)
     }
 
     /// Mounts a filesystem with an explicitly selected device number and
