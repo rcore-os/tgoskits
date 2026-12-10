@@ -1030,6 +1030,7 @@ dependencies = [
  "ax-task",
  "drm-kapi",
  "kdrm-core",
+ "linux-drm-uapi",
  "log",
  "rdif-display",
  "rdif-gpu",
@@ -4898,6 +4899,7 @@ name = "kdrm-core"
 version = "0.1.0"
 dependencies = [
  "drm-kapi",
+ "linux-drm-uapi",
  "spin",
 ]
 
@@ -5117,6 +5119,10 @@ checksum = "e752191d037c44ad111a8caa762921926658402f01cc1253f7bef2020ece4f5e"
 dependencies = [
  "bitflags 2.13.2",
 ]
+
+[[package]]
+name = "linux-drm-uapi"
+version = "0.1.0"
 
 [[package]]
 name = "linux-ivshmem-subscriber"

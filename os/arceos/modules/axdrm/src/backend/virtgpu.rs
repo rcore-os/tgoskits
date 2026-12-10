@@ -41,8 +41,9 @@ use kdrm_core::{
         drm_syncobj_sync_file_get_fence, drm_syncobj_wait_fence,
     },
 };
+use linux_drm_uapi::virtgpu::*;
 
-use super::{fence, gem, virtgpu_uapi::*};
+use super::{fence, gem};
 
 const MAX_COMMAND: usize = 16 * 1024 * 1024;
 const MAX_HANDLES: usize = 4096;

@@ -34,11 +34,8 @@ use kdrm_core::{
         drm_crtc_vblank_helper_disable_vblank_timer, drm_crtc_vblank_helper_enable_vblank_timer,
     },
     drm_vblank_types::DrmPendingVblankEvent,
-    uapi_drm_consts::{
-        DRM_FORMAT_ARGB8888, DRM_FORMAT_BGR888, DRM_FORMAT_RGB565, DRM_FORMAT_RGB888,
-        DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888,
-    },
 };
+use linux_drm_uapi::uapi_drm_consts::*;
 
 use crate::{
     backend::{atomic, fence, gem},
@@ -88,7 +85,7 @@ pub(crate) unsafe extern "C" fn fb_create(
     dev: *mut DrmDevice,
     file: *mut kdrm_core::drm_file_types::DrmFile,
     format: *mut kdrm_core::drm_fourcc_types::DrmFormatInfo,
-    cmd: *mut kdrm_core::uapi_drm_mode_types::DrmModeFbCmd2,
+    cmd: *mut linux_drm_uapi::uapi_drm_mode_types::DrmModeFbCmd2,
 ) -> *mut DrmFramebuffer {
     // SAFETY: The DRM core passes live pointers for the duration of the
     // callback; drm_gem_fb_create only reads both argument structures.
@@ -236,7 +233,8 @@ pub(crate) unsafe extern "C" fn connector_get_modes(connector: *mut DrmConnector
         if info.preferred_mode == Some(mode) {
             // SAFETY: `display_mode` is newly allocated and owned by DRM.
             unsafe {
-                (*display_mode).r#type |= kdrm_core::uapi_drm_consts::DRM_MODE_TYPE_PREFERRED as u8;
+                (*display_mode).r#type |=
+                    linux_drm_uapi::uapi_drm_consts::DRM_MODE_TYPE_PREFERRED as u8;
             }
         }
         // SAFETY: the probe helper takes ownership and links the fresh mode.

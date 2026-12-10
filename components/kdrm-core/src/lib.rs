@@ -68,11 +68,7 @@ pub mod hdmi_types;
 pub mod iosys_map_types;
 pub mod kernel_placeholder_types;
 pub mod kmsg_dump_types;
-pub mod uapi_drm_mode_types;
-pub mod uapi_drm_types;
-
-pub mod uapi_drm_consts;
-pub mod uapi_drm_macros;
+pub(crate) use linux_drm_uapi::{uapi_drm_consts, uapi_drm_mode_types, uapi_drm_types};
 
 pub mod drm_atomic_helper_upstream;
 pub mod drm_atomic_state_helper_upstream;
