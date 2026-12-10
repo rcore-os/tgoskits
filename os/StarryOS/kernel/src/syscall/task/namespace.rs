@@ -10,8 +10,8 @@ use linux_raw_sys::general::{
 use crate::{
     StarryError,
     file::{FD_TABLE, FileTable, NsFd, PidFd, get_file_like},
-    namespace::NsProxy,
-    sync::RawSpinRwLock,
+    namespace::{NsProxy, UserNamespace},
+    sync::{RawSpinLock, RawSpinRwLock},
     task::{ProcessNamespaceUpdate, Thread},
 };
 
@@ -73,17 +73,33 @@ impl PreparedUnshare {
             if flags & CLONE_NEWUTS != 0 {
                 nsproxy.unshare_uts();
             }
-            if flags & CLONE_NEWPID != 0 {
-                nsproxy.prepare_pid_ns_for_children(thread.active_pid_namespace());
-            }
             if flags & CLONE_NEWNET != 0 {
                 nsproxy.unshare_net();
             }
             if flags & CLONE_NEWIPC != 0 {
                 nsproxy.unshare_ipc();
             }
-            if flags & CLONE_NEWUSER != 0 {
-                nsproxy.unshare_user(thread.cred().euid)?;
+            // A new user namespace must exist before the new PID namespace is
+            // bound to it, otherwise the PID namespace would capture the
+            // caller's old owner.
+            let new_user_ns = if flags & CLONE_NEWUSER != 0 {
+                let parent = nsproxy.user_ns.clone();
+                let created = Arc::new(RawSpinLock::new(UserNamespace::new_child(
+                    parent,
+                    thread.cred().euid,
+                )?));
+                Some(created)
+            } else {
+                None
+            };
+            if flags & CLONE_NEWPID != 0 {
+                let owner = new_user_ns
+                    .clone()
+                    .unwrap_or_else(|| nsproxy.user_ns.clone());
+                nsproxy.prepare_pid_ns_for_children(thread.active_pid_namespace(), owner);
+            }
+            if let Some(created) = new_user_ns {
+                nsproxy.set_ns_user(created);
             }
             if flags & CLONE_NEWCGROUP != 0 {
                 nsproxy.unshare_cgroup(thread.proc_data.cgroup_node());

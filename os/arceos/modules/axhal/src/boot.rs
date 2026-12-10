@@ -104,6 +104,18 @@ impl InitramfsReclaim {
     }
 }
 
+/// Ranges inherited from a previous kernel that become allocatable after the
+/// receiver installs its own execution context.
+#[cfg(not(any(test, feature = "host-test")))]
+pub fn kexec_reclaim_ranges() -> &'static [axplat_dyn::someboot_kexec::ReclaimRange] {
+    axplat_dyn::kexec_reclaim_ranges()
+}
+
+#[cfg(any(test, feature = "host-test"))]
+pub fn kexec_reclaim_ranges() -> &'static [axplat_dyn::someboot_kexec::ReclaimRange] {
+    &[]
+}
+
 /// Returns the trusted firmware seed captured during early boot.
 pub fn boot_entropy() -> Option<[u8; 32]> {
     #[cfg(not(any(test, feature = "host-test")))]

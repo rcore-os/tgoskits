@@ -45,6 +45,7 @@ cfg_select! {
         mod entropy;
         mod entry;
         mod err;
+        pub mod kexec;
         pub(crate) mod fdt;
         pub mod irq;
         pub mod mem;

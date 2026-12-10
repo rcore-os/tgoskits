@@ -87,6 +87,13 @@ pub fn boot_entropy() -> Option<[u8; 32]> {
     somehal::boot_entropy()
 }
 
+/// Ranges inherited from the outgoing kexec kernel that are only reachable by
+/// its terminal execution context. The runtime must add them to the allocator
+/// after installing its own stack and page tables.
+pub fn kexec_reclaim_ranges() -> &'static [someboot::kexec::ReclaimRange] {
+    someboot::kexec::take_reclaimable()
+}
+
 pub struct Kernel;
 
 impl KernelOp for Kernel {

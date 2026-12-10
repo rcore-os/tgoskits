@@ -36,6 +36,7 @@ mod ebpf;
 mod error;
 mod file;
 mod ipc;
+mod kexec;
 mod kmod;
 pub mod kprobe;
 mod mm;

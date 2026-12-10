@@ -16,7 +16,7 @@ mod tlb;
 
 use ax_hal::{
     mem::{IomapAttrs, IomapDecision, IomapError, MemRegionFlags, phys_to_virt},
-    paging::{MappingFlags, PageTableRef, PagingAllocator, PagingError},
+    paging::{MapConfig, MappingFlags, PageTableRef, PagingAllocator, PagingError},
 };
 use ax_lazyinit::LazyInit;
 use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, PhysAddr, VirtAddr, VirtAddrRange};
@@ -261,4 +261,81 @@ pub fn visit_active_table_frames<E>(
         return Err(MmError::BadState("active kernel page-table root differs"));
     }
     Ok(aspace.visit_table_frames(visit))
+}
+
+/// Visits the root and non-leaf frames of the page table currently installed
+/// in hardware.
+///
+/// A userspace process runs with a user root whose kernel half is shared; the
+/// global kernel address space root is not necessarily active. The caller must
+/// own the current CPU at a terminal handoff boundary where no concurrent
+/// mutation can occur.
+/// Maps one physical page at its own address in the kernel page table.
+///
+/// Used by the terminal kexec handoff: the trampoline must execute at a
+/// physical PC while translation is still enabled, then disable it in place.
+pub fn map_kernel_identity_page(paddr: PhysAddr) -> MmResult<()> {
+    let mut table = unsafe { PageTableRef::from_paddr(kernel_page_table_root(), PagingAllocator) };
+    table
+        .map(&MapConfig {
+            vaddr: VirtAddr::from_usize(paddr.as_usize()),
+            paddr,
+            size: PAGE_SIZE_4K,
+            pte: MappingFlags::READ | MappingFlags::WRITE | MappingFlags::EXECUTE,
+            allow_huge: false,
+            flush: true,
+        })
+        .map_err(|error| {
+            warn!("kexec trampoline identity map at {paddr:?} failed: {error:?}");
+            MmError::BadState("cannot map kexec trampoline page")
+        })
+}
+
+/// Installs the global kernel page-table root before a terminal handoff.
+pub fn install_kernel_page_table() {
+    let root = kernel_page_table_root();
+    // SAFETY: the caller runs at a terminal single-CPU handoff boundary; the
+    // kernel address space remains live for the rest of this image.
+    unsafe {
+        ax_hal::KernelMmu::write_kernel_page_table(root);
+    }
+    // AArch64 executes the trampoline at its identity address through TTBR0.
+    // The caller installs a dedicated low-half root via
+    // `prepare_kexec_identity_page`; the kernel address space's low-half vmap
+    // allocations must not be reused for that identity page.
+    ax_hal::KernelMmu::flush_tlb(None);
+}
+
+/// Builds a dedicated low-half page table that maps one trampoline page at its
+/// physical address.
+///
+/// The kernel address space already owns unrelated vmap allocations in the
+/// low half, so mapping the trampoline into the kernel root can conflict. The
+/// returned root is installed into TTBR0 only at the terminal handoff. Its
+/// page-table frames stay allocated until the old image stops executing.
+#[cfg(target_arch = "aarch64")]
+pub fn prepare_kexec_identity_page(paddr: PhysAddr) -> MmResult<PhysAddr> {
+    let page = paddr.align_down_4k();
+    let vaddr = VirtAddr::from_usize(page.as_usize());
+    let mut aspace = AddrSpace::new_empty(vaddr, PAGE_SIZE_4K)?;
+    aspace.map_linear(
+        vaddr,
+        page,
+        PAGE_SIZE_4K,
+        MappingFlags::READ | MappingFlags::WRITE | MappingFlags::EXECUTE,
+    )?;
+    let root = aspace.page_table_root();
+    core::mem::forget(aspace);
+    Ok(root)
+}
+
+pub fn visit_current_table_frames<E>(
+    visit: impl FnMut(PhysAddr, usize) -> Result<(), E>,
+) -> Result<(), E> {
+    // SAFETY: the caller guarantees exclusive access to the active hierarchy
+    // and that it stays installed for the duration of the visit.
+    let table = unsafe {
+        PageTableRef::from_paddr(ax_hal::KernelMmu::read_kernel_page_table(), PagingAllocator)
+    };
+    table.visit_table_frames(visit)
 }

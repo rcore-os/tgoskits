@@ -224,6 +224,12 @@ pub struct PidNamespace {
     id: PidNamespaceId,
     level: u32,
     parent: Option<PidNamespaceRef>,
+    /// User namespace fixed when this PID namespace was created.
+    ///
+    /// Linux scopes whole-machine operations to `ns_capable(pid_ns->user_ns)`
+    /// rather than to the caller's current user namespace. The owner must be
+    /// captured here so later `setns`/capability changes cannot retarget it.
+    owner_user_ns: Arc<crate::sync::RawSpinLock<crate::namespace::UserNamespace>>,
     state: RawSpinLock<PidNamespaceState>,
     task_exit_event: PollSet,
 }
@@ -233,10 +239,18 @@ pub static ROOT_PID_NS: LazyLock<PidNamespaceRef> =
 
 impl PidNamespace {
     fn new_root() -> Self {
-        Self::new(None, PidNamespaceLifecycle::Active)
+        Self::new(
+            None,
+            PidNamespaceLifecycle::Active,
+            crate::namespace::ROOT_USER_NS.clone(),
+        )
     }
 
-    fn new(parent: Option<PidNamespaceRef>, lifecycle: PidNamespaceLifecycle) -> Self {
+    fn new(
+        parent: Option<PidNamespaceRef>,
+        lifecycle: PidNamespaceLifecycle,
+        owner_user_ns: Arc<crate::sync::RawSpinLock<crate::namespace::UserNamespace>>,
+    ) -> Self {
         let level = parent.as_ref().map_or(0, |parent| {
             parent
                 .level
@@ -247,6 +261,7 @@ impl PidNamespace {
             id: PidNamespaceId::allocate(),
             level,
             parent,
+            owner_user_ns,
             state: RawSpinLock::new(PidNamespaceState {
                 lifecycle,
                 init_identity: None,
@@ -259,8 +274,42 @@ impl PidNamespace {
         }
     }
 
+    #[cfg(test)]
     pub fn new_child(parent: PidNamespaceRef) -> PidNamespaceRef {
-        Arc::new(Self::new(Some(parent), PidNamespaceLifecycle::AwaitingInit))
+        let owner = parent.owner_user_ns.clone();
+        Self::new_child_with_owner(parent, owner)
+    }
+
+    /// Creates a child namespace owned by `owner`.
+    ///
+    /// `clone`/`unshare` with `NEWUSER|NEWPID` must construct the user namespace
+    /// first and pass it here; the caller's previous user namespace is wrong.
+    pub fn new_child_with_owner(
+        parent: PidNamespaceRef,
+        owner: Arc<crate::sync::RawSpinLock<crate::namespace::UserNamespace>>,
+    ) -> PidNamespaceRef {
+        Arc::new(Self::new(
+            Some(parent),
+            PidNamespaceLifecycle::AwaitingInit,
+            owner,
+        ))
+    }
+
+    /// Whether this is the initial PID namespace. Whole-machine transitions
+    /// are only valid there.
+    pub fn is_initial(&self) -> bool {
+        self.parent.is_none()
+    }
+
+    /// `ns_capable(pid_ns->user_ns, CAP_SYS_BOOT)` for the calling thread.
+    pub fn capable_sys_boot(&self, thread: &crate::task::Thread) -> bool {
+        let namespaces = thread.proc_data.namespace_snapshot();
+        crate::namespace::ns_capable(
+            &self.owner_user_ns,
+            &namespaces.user_ns,
+            thread.cred().as_ref(),
+            linux_raw_sys::general::CAP_SYS_BOOT,
+        )
     }
 
     pub const fn id(&self) -> PidNamespaceId {

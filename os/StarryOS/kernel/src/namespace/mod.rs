@@ -11,6 +11,7 @@ pub use cgroup::{ROOT_CGROUP_NS, new_cgroup_namespace};
 pub use ipc::{IpcNamespace, ROOT_IPC_NS};
 pub use net::{NetNamespace, ROOT_NET_NS};
 pub use user::{ROOT_USER_NS, UserNamespace};
+pub(crate) use user::ns_capable;
 pub use uts::{ROOT_UTS_NS, UtNamespace, build_utsname};
 
 use crate::sync::RawSpinLock;
@@ -104,20 +105,17 @@ impl NsProxy {
     /// Called by `unshare(CLONE_NEWPID)`.  The calling process stays in
     /// its current PID namespace; the new namespace is consumed by the
     /// next `fork` / `clone` child, which becomes PID 1 in that namespace.
-    pub fn prepare_pid_ns_for_children(&mut self, active: PidNamespaceRef) {
-        self.pid_ns_for_children = PidNamespace::new_child(active);
+    pub fn prepare_pid_ns_for_children(
+        &mut self,
+        active: PidNamespaceRef,
+        owner: Arc<RawSpinLock<UserNamespace>>,
+    ) {
+        self.pid_ns_for_children = PidNamespace::new_child_with_owner(active, owner);
     }
 
     pub fn unshare_net(&mut self) {
         let new_inner = self.net_ns.lock_irqsave().clone_ns();
         self.net_ns = Arc::new(RawSpinLock::new(new_inner));
-    }
-
-    pub fn unshare_user(&mut self, owner_uid: u32) -> crate::StarryResult<()> {
-        let parent = self.user_ns.clone();
-        let new_inner = UserNamespace::new_child(parent, owner_uid)?;
-        self.user_ns = Arc::new(RawSpinLock::new(new_inner));
-        Ok(())
     }
 
     pub fn unshare_cgroup(&mut self, root: Arc<CgroupNode>) {

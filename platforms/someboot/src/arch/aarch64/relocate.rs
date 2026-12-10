@@ -27,7 +27,11 @@ pub fn apply() {
 
 pub fn reset() {
     unsafe {
-        crate::elf::reset(R_AARCH64_RELATIVE);
+        crate::elf::reset(
+            ext_sym_addr!(__rela_dyn_begin) as _,
+            ext_sym_addr!(__rela_dyn_end) as _,
+            R_AARCH64_RELATIVE,
+        );
         flush_icache_all();
     }
 }

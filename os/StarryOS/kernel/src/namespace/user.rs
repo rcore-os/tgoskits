@@ -92,4 +92,39 @@ impl UserNamespace {
     pub(crate) const fn owner_uid(&self) -> u32 {
         self.owner_uid
     }
+
+}
+
+/// Linux `ns_capable()` for the subset of namespace-scoped checks this kernel
+/// implements.
+///
+/// Capability sets are still tracked globally, so the effective bit must be
+/// present. The caller's user namespace must nevertheless be the owner or a
+/// descendant of it, which is the property that makes a child PID namespace
+/// owned by a newly created user namespace pass while the same caller in the
+/// initial user namespace cannot borrow that capability.
+pub(crate) fn ns_capable(
+    owner: &Arc<RawSpinLock<UserNamespace>>,
+    caller: &Arc<RawSpinLock<UserNamespace>>,
+    cred: &crate::task::Cred,
+    cap: u32,
+) -> bool {
+    // Effective capabilities are stored globally. A capability acquired in a
+    // child user namespace cannot be exercised in the initial namespace, so
+    // require the caller to already be in the initial namespace in that case.
+    if Arc::ptr_eq(owner, &ROOT_USER_NS) && !Arc::ptr_eq(caller, &ROOT_USER_NS) {
+        return false;
+    }
+    let mut current = Some(caller.clone());
+    while let Some(namespace) = current {
+        if Arc::ptr_eq(&namespace, owner) {
+            return cred.has_cap(cap);
+        }
+        let guard = namespace.lock_irqsave();
+        if guard.level == 0 {
+            break;
+        }
+        current = guard.parent();
+    }
+    false
 }

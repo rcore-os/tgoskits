@@ -32,7 +32,6 @@ pub fn fdt_addr_phys() -> Option<usize> {
     Some(fdt_addr)
 }
 
-#[cfg(any(efi, target_arch = "loongarch64", test))]
 pub(crate) fn set_fdt_addr_phys_if_valid(fdt_addr: usize) -> bool {
     if fdt_addr == 0 {
         return false;
@@ -70,6 +69,14 @@ fn boot_entropy_from_fdt(fdt: fdt_raw::Fdt<'_>) -> Option<[u8; 32]> {
 }
 
 pub fn set_cmdline() -> Option<()> {
+    if crate::kexec::active() {
+        // The hot record is the sole authority. An empty command line must not
+        // fall back to the inherited FDT's `/chosen/bootargs`.
+        if let Some(cmdline) = crate::kexec::cmdline() {
+            crate::cmdline::set_cmdline(cmdline);
+        }
+        return Some(());
+    }
     if crate::cmdline::has_handoff_cmdline() {
         return Some(());
     }

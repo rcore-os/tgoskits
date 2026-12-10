@@ -23,9 +23,10 @@ mod power;
 
 pub use boot::{
     Initramfs, InitramfsRange, InitramfsReclaim, boot_entropy, boot_stack_bounds, bootargs,
-    initramfs_range, take_initramfs_range,
+    initramfs_range, kexec_reclaim_ranges, take_initramfs_range,
 };
 pub use generic_timer::try_init_epoch_offset;
+pub use someboot::kexec as someboot_kexec;
 #[doc(hidden)]
 pub use somehal::console::deferred_boot_console_failure;
 pub use somehal::{ExecutionSnapshot, HandoffError, PhysicalRange, boot_resources};

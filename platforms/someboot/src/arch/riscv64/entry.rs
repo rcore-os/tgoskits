@@ -1,5 +1,25 @@
 use core::{arch::naked_asm, mem::offset_of};
 
+core::arch::global_asm!(
+    r#"
+    .section .kexec.note,"a",@note
+    .p2align 2
+    .word 9
+    .word 24
+    .word 0x53544B58
+    .asciz "StarryOS"
+    .p2align 2
+    .word 0x4B455843
+    .short 1
+    .short 24
+    .short 243
+    .short 1
+    .quad _kexec_entry_offset
+    .word 1
+    .word 0
+    "#
+);
+
 use crate::{entry::PrimaryCpuInitInfo, smp::PerCpuMeta};
 
 const RISCV_LINUX_IMAGE_TEXT_OFFSET: usize = 0x20_0000;
@@ -89,6 +109,97 @@ pub unsafe extern "C" fn kernel_entry(_hart_id: usize, _fdt_addr: usize) -> ! {
 fn primary_head_entry(fdt_addr: usize) -> ! {
     super::relocate::apply();
     primary_entry(fdt_addr)
+}
+
+/// Hot kexec entry declared by the `StarryOS` ELF note.
+///
+/// `a0` is the hardware hart ID and `a1` the validated handoff window. The
+/// outgoing kernel enters with `satp=0` and no warm register state borrowed
+/// from its own runtime.
+#[unsafe(naked)]
+#[unsafe(no_mangle)]
+#[unsafe(link_section = ".kexec.entry")]
+pub unsafe extern "C" fn _kexec_entry() -> ! {
+    naked_asm!(
+        // The contract is physical entry with translation disabled. Do it here
+        // as well so a sender that still has MMU on cannot silently run the new
+        // image under the old address space.
+        "csrci sstatus, 2",
+        "csrw sie, zero",
+        "csrw satp, zero",
+        "sfence.vma zero, zero",
+        "mv s0, a0",
+        "mv s1, a1",
+        // Install the same stack-resident CPU boot record the cold entry uses;
+        // someboot's early identity and trap paths read it from sscratch.
+        "lla sp, __cpu0_stack_top",
+        "addi sp, sp, -{boot_info_stack_size}",
+        "li t0, {abi_magic}",
+        "sw t0, {abi_magic_offset}(sp)",
+        "li t0, {abi_version}",
+        "sh t0, {abi_version_offset}(sp)",
+        "li t0, {record_size}",
+        "sh t0, {record_size_offset}(sp)",
+        "sd s0, {hart_id_offset}(sp)",
+        "sd zero, {cpu_meta_paddr_offset}(sp)",
+        "sd zero, {early_trap_cause_offset}(sp)",
+        "sd zero, {early_trap_pc_offset}(sp)",
+        "sd zero, {early_trap_value_offset}(sp)",
+        "csrw sscratch, sp",
+        "mv tp, zero",
+        // Establish the initial floating-point state before Rust can emit FP.
+        "li t0, 0x2000",
+        "csrs sstatus, t0",
+        "csrw fcsr, zero",
+        ".option push",
+        ".option norelax",
+        "lla gp, __global_pointer$",
+        ".option pop",
+        "call {apply}",
+        "call {clear_bss}",
+        "mv a0, s0",
+        "mv a1, s1",
+        "call {primary}",
+        apply = sym super::relocate::apply,
+        clear_bss = sym clear_bss,
+        primary = sym kexec_primary,
+        abi_magic = const super::boot::ABI_MAGIC_VALUE,
+        abi_version = const super::boot::ABI_VERSION_VALUE,
+        record_size = const super::boot::RECORD_SIZE,
+        boot_info_stack_size = const super::boot::STACK_SIZE,
+        abi_magic_offset = const super::boot::ABI_MAGIC_OFFSET,
+        abi_version_offset = const super::boot::ABI_VERSION_OFFSET,
+        record_size_offset = const super::boot::RECORD_SIZE_OFFSET,
+        hart_id_offset = const super::boot::HART_ID_OFFSET,
+        cpu_meta_paddr_offset = const super::boot::CPU_META_PADDR_OFFSET,
+        early_trap_cause_offset = const super::boot::EARLY_TRAP_CAUSE_OFFSET,
+        early_trap_pc_offset = const super::boot::EARLY_TRAP_PC_OFFSET,
+        early_trap_value_offset = const super::boot::EARLY_TRAP_VALUE_OFFSET,
+    )
+}
+
+fn kexec_primary(_hart_id: usize, boot_info_paddr: usize) -> ! {
+    early_trap_init();
+    // SBI output does not depend on the FDT, so a rejected record can still be
+    // diagnosed before any platform discovery runs.
+    <<super::Arch as crate::ArchTrait>::Console as crate::console::ArchConsoleOps>::init();
+    // SAFETY: the outgoing kernel guarantees a readable, aligned, immutable
+    // two-page handoff window at this physical address.
+    if let Err(error) = unsafe { crate::kexec::receive(boot_info_paddr) } {
+        crate::entry::abort_boot(format_args!("invalid kexec handoff record: {error}"));
+    }
+    println!("RISC-V64 kexec entry.");
+
+    let kernel_code_start_lma = ext_sym_addr!(_head);
+    let kernel_code_end_lma = ext_sym_addr!(__kernel_code_end);
+
+    crate::entry::primary_init_early(PrimaryCpuInitInfo {
+        kernel_start: kernel_code_start_lma.into(),
+        kernel_end: kernel_code_end_lma.into(),
+        kernel_start_link: crate::consts::VM_LOAD_ADDRESS.into(),
+    });
+    super::initialize_timebase();
+    super::paging::enable_mmu(crate::console::early_mmio())
 }
 
 fn primary_entry(fdt_addr: usize) -> ! {
