@@ -28,9 +28,6 @@ pub(crate) mod capability;
 #[cfg(feature = "virtualization")]
 compile_error!("riscv32 ax-cpu backend does not implement the hypervisor extension");
 
-#[cfg(feature = "fp-simd")]
-compile_error!("riscv32 fp-simd is not implemented yet");
-
 mod entry;
 
 // Legacy RISC-V fixups use a section base; the other formats use each field.

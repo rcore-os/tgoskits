@@ -18,11 +18,9 @@ use alloc::{
     sync::Arc,
     vec::Vec,
 };
-use core::{
-    any::Any,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use core::any::Any;
 
+use ax_atomic::{AtomicU64, Ordering};
 use ax_fs_ng::file::{File, OpenOptions};
 use ax_sync::{Mutex, RawSpinLock};
 use axfs_ng_vfs::{

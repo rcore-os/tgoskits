@@ -8,11 +8,9 @@ use alloc::{
     sync::Arc,
     vec::Vec,
 };
-use core::{
-    num::NonZeroU64,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use core::num::NonZeroU64;
 
+use ax_atomic::{AtomicExt, AtomicU64, Ordering};
 use rdif_display::{
     DisplayController, DisplayError, DisplayEvent, DisplayState, Mode, OutputId,
     OutputInfo as DisplayOutputInfo, OutputKind, ScanoutBuffer,

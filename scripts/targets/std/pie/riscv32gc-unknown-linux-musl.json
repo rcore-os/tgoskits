@@ -6,7 +6,7 @@
   "eh-frame-header": false,
   "emit-debug-gdb-scripts": false,
   "env": "musl",
-  "features": "+m,+a,+c,+zicsr,+zifencei",
+  "features": "+m,+a,+f,+c,+zicsr,+zifencei",
   "has-thread-local": true,
   "linker": "rust-lld",
   "linker-flavor": "gnu-lld",

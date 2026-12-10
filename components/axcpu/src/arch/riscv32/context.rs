@@ -16,9 +16,9 @@ use crate::{KernelTlsBase, TaskLocalState, context::TaskAnchor};
 #[derive(Debug, Clone, Copy)]
 pub struct FpState {
     /// the state of the RISC-V Floating-Point Unit (FPU)
-    pub fp: [u64; 32],
+    pub fp: [u32; 32],
     /// the floating-point control and status register
-    pub fcsr: usize,
+    pub fcsr: u32,
     /// the floating-point status (dirty, clean, off)
     pub fs: FS,
 }

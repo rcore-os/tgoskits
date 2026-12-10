@@ -419,7 +419,7 @@ fn file_time_from_timespec(
     timespec: ctypes::timespec,
     now: Duration,
 ) -> PosixResult<Option<Duration>> {
-    match timespec.tv_nsec {
+    match i64::from(timespec.tv_nsec) {
         UTIME_NOW => Ok(Some(now)),
         UTIME_OMIT => Ok(None),
         nanoseconds

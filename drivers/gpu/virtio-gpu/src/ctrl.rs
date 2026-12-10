@@ -837,12 +837,10 @@ fn entry_bufs<'a>(
 #[cfg(test)]
 mod tests {
     use alloc::{boxed::Box, sync::Arc, vec};
-    use core::{
-        ptr::{NonNull, slice_from_raw_parts_mut},
-        sync::atomic::{AtomicU16, AtomicU64, Ordering},
-    };
+    use core::ptr::{NonNull, slice_from_raw_parts_mut};
     use std::sync::Mutex;
 
+    use ax_atomic::{AtomicU16, AtomicU64, Ordering};
     use virtio_drivers::{
         BufferDirection, PhysAddr,
         transport::{DeviceStatus, DeviceType, InterruptStatus},

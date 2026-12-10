@@ -4,19 +4,18 @@ use crate::TestResult;
 
 const FUTEX_WAIT: libc::c_long = libc::FUTEX_WAIT as libc::c_long;
 
+fn timespec(tv_sec: i64, tv_nsec: i64) -> libc::timespec {
+    // SAFETY: all-zero is a valid timespec; the padding field is private.
+    let mut ts: libc::timespec = unsafe { core::mem::zeroed() };
+    ts.tv_sec = tv_sec as _;
+    ts.tv_nsec = tv_nsec as _;
+    ts
+}
+
 pub fn run() -> TestResult {
     let mut word = 1_u32;
 
-    for timeout in [
-        libc::timespec {
-            tv_sec: -1,
-            tv_nsec: 0,
-        },
-        libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 1_000_000_000,
-        },
-    ] {
+    for timeout in [timespec(-1, 0), timespec(0, 1_000_000_000)] {
         let (result, errno) = futex_wait(&mut word, 0, &timeout);
         if result != -1 || errno != libc::EAGAIN {
             return Err("value mismatch must return EAGAIN before validating timeout");
@@ -24,10 +23,7 @@ pub fn run() -> TestResult {
     }
 
     word = 0;
-    let invalid_timeout = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 1_000_000_000,
-    };
+    let invalid_timeout = timespec(0, 1_000_000_000);
     let (result, errno) = futex_wait(&mut word, 0, &invalid_timeout);
     if result != -1 || errno != libc::EINVAL {
         return Err("matching value with invalid timeout must return EINVAL");

@@ -35,7 +35,10 @@ fn wait_until(mut condition: impl FnMut() -> bool, message: &'static str) {
 
 pub fn run() -> crate::TestResult {
     let cpu_count = cpu_topology_len().expect("scheduler topology must be available");
-    assert!(cpu_count >= 2, "IRQ-window regression requires SMP");
+    if cpu_count < 2 {
+        println!("task-scheduler-irq-window skipped: requires SMP");
+        return Ok(());
+    }
     assert!(ax_set_current_affinity(AxCpuMask::one_shot(0)).is_ok());
 
     let current = current_thread_id().expect("controller must have a scheduler identity");

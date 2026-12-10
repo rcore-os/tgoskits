@@ -39,3 +39,13 @@ ax-runtime = { path = "../../os/arceos/modules/axruntime", features = ["host-tes
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(axtest)'] }
+
+[target.'cfg(target_has_atomic = "64")'.dependencies]
+ax-atomic.workspace = true
+
+[target.'cfg(all(not(target_has_atomic = "64"), any(target_os = "linux", target_os = "android")))'.dependencies]
+ax-atomic = { workspace = true, features = ["fallback"] }
+
+[target.'cfg(all(not(target_has_atomic = "64"), not(any(target_os = "linux", target_os = "android"))))'.dependencies]
+ax-atomic = { workspace = true, features = ["single-core"] }
+

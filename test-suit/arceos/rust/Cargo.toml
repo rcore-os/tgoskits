@@ -123,3 +123,13 @@ toml = { workspace = true, features = ["parse", "serde"] }
 
 [package.metadata.clippy.board_suite]
 path = "../board-orangepi-5-plus/suite.toml"
+
+[target.'cfg(target_has_atomic = "64")'.dependencies]
+ax-atomic.workspace = true
+
+[target.'cfg(all(not(target_has_atomic = "64"), any(target_os = "linux", target_os = "android")))'.dependencies]
+ax-atomic = { workspace = true, features = ["fallback"] }
+
+[target.'cfg(all(not(target_has_atomic = "64"), not(any(target_os = "linux", target_os = "android"))))'.dependencies]
+ax-atomic = { workspace = true, features = ["single-core"] }
+

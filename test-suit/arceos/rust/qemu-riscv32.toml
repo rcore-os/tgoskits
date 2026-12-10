@@ -3,6 +3,9 @@ args = [
     "-cpu", "rv32",
     "-m", "256M",
     "-smp", "1",
+    "-device", "virtio-gpu-device",
+    "-device", "virtio-net-device,netdev=net0",
+    "-netdev", "user,id=net0",
     "-nographic",
     "-serial", "mon:stdio",
 ]
@@ -14,3 +17,12 @@ fail_regex = ["(?i)\\bpanic(?:ked)?\\b", "ARCEOS_TEST_FAIL"]
 
 [[shell_check_steps]]
 success_regex = ["ArceOS test suite run OK!"]
+
+[host_http_server]
+bind = "127.0.0.1"
+port = 18184
+body = "ArceOS rust test suite host fixture\n"
+
+[host_udp_echo]
+bind = "127.0.0.1"
+port = 18184

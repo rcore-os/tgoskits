@@ -1,3 +1,4 @@
+use ax_atomic::{AtomicBool, AtomicExt, AtomicU64, Ordering};
 mod backing;
 mod fill;
 mod mapping;
@@ -17,10 +18,7 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::{
-    num::NonZeroUsize,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
-};
+use core::num::NonZeroUsize;
 
 use ax_io::prelude::*;
 #[cfg(feature = "native-block")]

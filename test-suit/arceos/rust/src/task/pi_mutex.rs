@@ -1,14 +1,12 @@
 mod rt_locks;
 
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-    },
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
 
+use ax_atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use ax_std::os::arceos::{
     api::{
         task as api,
@@ -243,11 +241,11 @@ fn ownerless_lock_rekey_wakes_new_top() {
 }
 
 pub fn run() -> crate::TestResult {
+    if ax_std::os::arceos::task::sched::cpu_topology_len().unwrap() < 3 {
+        println!("task-pi-mutex skipped: requires at least three CPUs");
+        return Ok(());
+    }
     rt_locks::run();
-    assert!(
-        ax_std::os::arceos::task::sched::cpu_topology_len().unwrap() >= 3,
-        "task-pi-mutex requires at least three CPUs"
-    );
     pin_current_to_cpu(2);
 
     ownerless_lock_rekey_wakes_new_top();

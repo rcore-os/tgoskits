@@ -1,6 +1,6 @@
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, Ordering};
 
+use ax_atomic::{AtomicBool, AtomicExt, Ordering};
 use inherit_methods_macro::inherit_methods;
 
 use crate::{CachedWriteAdmission, DirEntry, VfsResult};

@@ -154,7 +154,7 @@ const RISCV64_REPLACEMENTS: &[(&str, &str)] = &[
     ("${rodata_extra}", "*(.srodata .srodata.*)"),
     ("${data_extra}", ""),
     ("${cpu_local_arch_symbols}", ""),
-    ("${tdata_align}", ""),
+    ("${tdata_align}", "ALIGN(8)"),
     ("${tdata_output}", ""),
     (
         "${post_tdata_sections}",
@@ -169,7 +169,7 @@ const RISCV64_REPLACEMENTS: &[(&str, &str)] = &[
     ("${edata_align}", ""),
     ("${bss_start_before_tbss}", ""),
     ("${bss_start_after_tbss}", "__bss_start = .;"),
-    ("${tbss_align}", ""),
+    ("${tbss_align}", "ALIGN(8)"),
     ("${tbss_output}", ""),
     ("${pre_sbss_align}", ""),
     ("${sbss_extra}", "*(.sbss.*)"),

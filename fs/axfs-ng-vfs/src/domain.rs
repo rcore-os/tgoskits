@@ -1,10 +1,7 @@
 use alloc::sync::Arc;
-use core::{
-    any::Any,
-    fmt,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use core::{any::Any, fmt};
 
+use ax_atomic::{AtomicExt, AtomicU64, Ordering};
 use ax_sync::{Mutex, RawSpinLock};
 
 use crate::{FilesystemRegistry, TypeMap};

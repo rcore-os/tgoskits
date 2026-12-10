@@ -13,15 +13,9 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::{
-    any::Any,
-    borrow::Borrow,
-    cmp::Ordering,
-    num::NonZeroU64,
-    sync::atomic::{AtomicU64, Ordering as AtomicOrdering},
-    time::Duration,
-};
+use core::{any::Any, borrow::Borrow, cmp::Ordering, num::NonZeroU64, time::Duration};
 
+use ax_atomic::{AtomicExt, AtomicU64, Ordering as AtomicOrdering};
 use ax_sync::{Mutex, RawSpinLock};
 use axfs_ng_vfs::{
     CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,

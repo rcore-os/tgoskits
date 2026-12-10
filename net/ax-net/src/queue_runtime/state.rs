@@ -1,6 +1,6 @@
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
+use ax_atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use rd_net::NetPollGroupId;
 
 use super::{

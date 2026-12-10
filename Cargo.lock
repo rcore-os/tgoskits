@@ -478,6 +478,7 @@ dependencies = [
  "arceos-cpu-tests",
  "arceos-test-build",
  "ax-alloc",
+ "ax-atomic",
  "ax-block",
  "ax-cpu",
  "ax-driver",
@@ -793,6 +794,7 @@ dependencies = [
 name = "ax-alloc"
 version = "0.9.2"
 dependencies = [
+ "ax-atomic",
  "ax-crate-interface",
  "ax-memory-addr",
  "ax-percpu",
@@ -849,6 +851,7 @@ name = "ax-block"
 version = "0.1.0"
 dependencies = [
  "atomic-waker",
+ "ax-atomic",
  "ax-lazyinit",
  "ax-runtime",
  "ax-sync",
@@ -1058,6 +1061,7 @@ dependencies = [
 name = "ax-fs-ng"
 version = "0.11.2"
 dependencies = [
+ "ax-atomic",
  "ax-block",
  "ax-io",
  "ax-lazyinit",
@@ -1156,6 +1160,7 @@ version = "0.5.1"
 name = "ax-libc"
 version = "0.5.41"
 dependencies = [
+ "ax-atomic",
  "ax-driver",
  "ax-hal",
  "ax-io",
@@ -1226,6 +1231,7 @@ version = "0.13.6"
 dependencies = [
  "async-channel",
  "async-trait",
+ "ax-atomic",
  "ax-hal",
  "ax-io",
  "ax-lazyinit",
@@ -1556,6 +1562,7 @@ dependencies = [
 name = "axfs-backends"
 version = "0.1.0"
 dependencies = [
+ "ax-atomic",
  "ax-block",
  "ax-fs-ng",
  "ax-runtime",
@@ -1573,6 +1580,7 @@ dependencies = [
 name = "axfs-ng-vfs"
 version = "0.8.1"
 dependencies = [
+ "ax-atomic",
  "ax-crate-interface",
  "ax-sync",
  "bitflags 2.13.2",
@@ -1587,6 +1595,7 @@ dependencies = [
 name = "axfs-ramfs"
 version = "0.1.0"
 dependencies = [
+ "ax-atomic",
  "ax-sync",
  "axfs-ng-vfs",
  "hashbrown 0.16.1",
@@ -9578,6 +9587,7 @@ dependencies = [
 name = "virtio-gpu"
 version = "0.1.0"
 dependencies = [
+ "ax-atomic",
  "bitflags 2.13.2",
  "log",
  "rdif-display",
