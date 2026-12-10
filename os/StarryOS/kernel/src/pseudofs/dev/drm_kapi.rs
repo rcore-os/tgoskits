@@ -21,7 +21,7 @@ use core::{
     sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering},
 };
 
-use ax_runtime::hal::{paging::MappingFlags, trap::PageFaultFlags};
+use ax_runtime::hal::paging::MappingFlags;
 use axfs_ng_vfs::DeviceId;
 use axpoll::{IoEvents, Pollable};
 use axpoll_set::PollSet;
@@ -41,6 +41,7 @@ use linux_raw_sys::general::{
 
 use crate::{
     StarryError, StarryResult,
+    compat::drm::user_memory,
     file::{
         FileDescriptor, FileDescriptorReservation, FileLike, IoDst, IoSrc, Kstat, StatfsIdentity,
         current_fd_table, dma_buf_seek, get_file_like,
@@ -814,33 +815,11 @@ impl UserAddressSpace for StarryAddressSpace {
     }
 
     fn read(&self, addr: usize, dst: &mut [u8]) -> bool {
-        if dst.is_empty() {
-            return true;
-        }
-        if !self.access_range(addr, dst.len(), false) {
-            return false;
-        }
-        let mm = self.mm.lock();
-        let address = ax_memory_addr::VirtAddr::from(addr);
-        // Faulting may have dropped and reacquired the address-space lock.
-        // Recheck current policy and copy under one guard so concurrent
-        // mprotect cannot revoke access between validation and usercopy.
-        mm.can_access_range(address, dst.len(), MappingFlags::READ) && mm.read(address, dst).is_ok()
+        user_memory::read(&self.mm, addr, dst)
     }
 
     fn write(&self, addr: usize, src: &[u8]) -> bool {
-        if src.is_empty() {
-            return true;
-        }
-        if !self.access_range(addr, src.len(), true) {
-            return false;
-        }
-        let mut mm = self.mm.lock();
-        let address = ax_memory_addr::VirtAddr::from(addr);
-        // Keep the WRITE check, any COW performed by `write`, and the actual
-        // copy under the same address-space guard.
-        mm.can_access_range(address, src.len(), MappingFlags::WRITE)
-            && mm.write(address, src).is_ok()
+        user_memory::write(&self.mm, addr, src)
     }
 
     fn map_linear(&self, addr: usize, paddr: usize, size: usize, flags: VmFlags) -> bool {
@@ -875,56 +854,6 @@ impl UserAddressSpace for StarryAddressSpace {
     ) -> Result<drm_kapi::mm_native::PinnedFrames, c_int> {
         // Starry has no long-term user-page pin contract for this DRM path.
         Err(-drm_kapi::config::EOPNOTSUPP)
-    }
-}
-
-impl StarryAddressSpace {
-    fn access_range(&self, addr: usize, size: usize, write: bool) -> bool {
-        if size == 0 {
-            return true;
-        }
-        if !self.contains_range(addr, size) {
-            return false;
-        }
-        let access = if write {
-            MappingFlags::WRITE
-        } else {
-            MappingFlags::READ
-        };
-        if !self
-            .mm
-            .lock()
-            .can_access_range(ax_memory_addr::VirtAddr::from(addr), size, access)
-        {
-            return false;
-        }
-        let Some(end) = addr.checked_add(size) else {
-            return false;
-        };
-        let first = addr & !4095;
-        let last = (end - 1) & !4095;
-        let fault_flags = PageFaultFlags::USER
-            | if write {
-                PageFaultFlags::WRITE
-            } else {
-                PageFaultFlags::READ
-            };
-        let mut page = first;
-        loop {
-            if !self
-                .mm
-                .handle_page_fault(ax_memory_addr::VirtAddr::from(page), fault_flags)
-            {
-                return false;
-            }
-            if page == last {
-                return true;
-            }
-            let Some(next) = page.checked_add(4096) else {
-                return false;
-            };
-            page = next;
-        }
     }
 }
 

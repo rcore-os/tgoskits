@@ -29,7 +29,6 @@ mod host_link_symbols {
 }
 
 mod cgroup;
-#[cfg(feature = "rga")]
 mod compat;
 mod config;
 mod cpu_capabilities;
