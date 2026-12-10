@@ -1,9 +1,10 @@
 use alloc::{boxed::Box, string::String, vec::Vec};
 
-use fdt_edit::{Fdt, RegFixed};
+use fdt_edit::Fdt;
 use log::warn;
 use rdif_serial::{
-    SerialParts, SplitUart, UartEmergencyTx, UartInfo, UartIrq, UartPort, UartRegisterGate,
+    SerialAddress, SerialParts, SplitUart, UartEmergencyTx, UartInfo, UartIrq, UartPort,
+    UartRegisterGate,
 };
 use rdrive::{Device, DeviceId, DriverGeneric, probe::acpi::AcpiInfo, register::FdtInfo};
 
@@ -28,7 +29,7 @@ struct PlatformSerialDevice {
     name: String,
     firmware_path: String,
     alias_index: Option<usize>,
-    paddr: usize,
+    address: SerialAddress,
     initial_baudrate: u32,
     irq: Option<BindingIrq>,
     parts: Option<ErasedSerialParts>,
@@ -40,7 +41,11 @@ pub struct SerialDeviceInfo {
     pub device_id: DeviceId,
     pub firmware_path: String,
     pub alias_index: Option<usize>,
+    /// Physical register base or I/O port number, as reported to existing callers.
     pub paddr: usize,
+    /// Address space and canonical register base used by the runtime driver.
+    pub address: SerialAddress,
+    /// Firmware or configuration baud hint, or zero when unspecified.
     pub initial_baudrate: u32,
     pub irq: Option<BindingIrq>,
 }
@@ -57,14 +62,14 @@ impl PlatformSerialDevice {
         probe: ProbedUart,
         firmware_path: String,
         alias_index: Option<usize>,
-        paddr: usize,
+        address: SerialAddress,
         irq: Option<BindingIrq>,
     ) -> Self {
         Self {
             name: probe.hardware.name.into(),
             firmware_path,
             alias_index,
-            paddr,
+            address,
             initial_baudrate: probe.hardware.initial_baudrate,
             irq,
             parts: Some(probe.parts),
@@ -110,7 +115,8 @@ impl TryFrom<Device<PlatformSerialDevice>> for SerialDevice {
                 device_id,
                 firmware_path: dev.firmware_path.clone(),
                 alias_index: dev.alias_index,
-                paddr: dev.paddr,
+                paddr: dev.address.base(),
+                address: dev.address,
                 initial_baudrate: dev.initial_baudrate,
                 irq: dev.irq.clone(),
             },
@@ -142,29 +148,26 @@ pub fn take_serial_devices() -> Vec<SerialDevice> {
 struct SerialFirmwareInfo {
     path: String,
     alias_index: Option<usize>,
-    paddr: usize,
     irq: Option<BindingIrq>,
 }
 
-fn serial_device_info(info: &FdtInfo<'_>, base_reg: &RegFixed) -> SerialFirmwareInfo {
+fn serial_device_info(info: &FdtInfo<'_>) -> SerialFirmwareInfo {
     let path = info.node.path();
     let alias_index = rdrive::with_fdt(|fdt| serial_alias_index(fdt, &path)).flatten();
     let irq = serial_binding_info(info, &path).irq_cloned();
     SerialFirmwareInfo {
         path,
         alias_index,
-        paddr: base_reg.address as usize,
         irq,
     }
 }
 
-fn acpi_serial_device_info(info: &AcpiInfo<'_>, paddr: usize) -> SerialFirmwareInfo {
+fn acpi_serial_device_info(info: &AcpiInfo<'_>) -> SerialFirmwareInfo {
     let binding_info = acpi_serial_binding_info(info);
     let irq = binding_info.irq_cloned();
     SerialFirmwareInfo {
         path: info.path.into(),
         alias_index: None,
-        paddr,
         irq,
     }
 }

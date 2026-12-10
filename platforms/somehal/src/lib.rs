@@ -26,6 +26,8 @@ pub mod irq;
 mod irq_routing;
 pub mod platform;
 pub mod power;
+#[cfg(any(test, target_arch = "riscv64"))]
+mod riscv_aia;
 pub mod setup;
 
 cfg_select! {
