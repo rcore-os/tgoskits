@@ -420,9 +420,18 @@ impl<H: Hal, T: Transport> VirtGpuRender for VirtIoGpuDevice<H, T> {
             backing.sync_for_device(0..size)?;
         }
         let (id, handle) = self.alloc_resource()?;
-        // SAFETY: the backing Arc is retained in the resource table on
-        // success. On any failure, UNREF confirmation or device reset precedes
-        // its release; validated segments cover the full requested size.
+        self.resources.insert(
+            handle.id().get(),
+            Resource {
+                id,
+                backing,
+                kind: ResourceKind::Blob(desc),
+                attached: false,
+            },
+        );
+        // SAFETY: The resource table owns the backing before publication.
+        // The validated segments cover the requested size. If publication
+        // cannot be ruled out, a confirmed reset must precede backing release.
         let result = unsafe {
             self.raw.resource_create_blob(ResourceCreateBlob {
                 ctx_id,
@@ -434,28 +443,34 @@ impl<H: Hal, T: Transport> VirtGpuRender for VirtIoGpuDevice<H, T> {
                 mem_entries: &segments,
             })
         };
-        if let Err(error) = result {
-            if !matches!(
-                &error,
-                Error::Unsupported
-                    | Error::InvalidParam
-                    | Error::Overflow
-                    | Error::DeviceRejected(_)
-            ) {
-                self.cleanup_failed_create(id);
+        match result {
+            Ok(()) => Ok(handle),
+            Err(
+                error @ (Error::Unsupported
+                | Error::InvalidParam
+                | Error::Overflow
+                | Error::QueueBusy),
+            ) => {
+                // Validation or queue admission failed before this CREATE
+                // could be published.
+                self.resources.remove(&handle.id().get());
+                Err(map_error(error))
             }
-            return Err(map_error(error));
+            Err(_) => {
+                // An unfenced UNREF used entry cannot prove that DMA has
+                // stopped. Native service owns reset and retains the backing
+                // until it confirms stop, even when no IRQ arrives.
+                if self.transactions.is_some() {
+                    self.lost = true;
+                } else {
+                    // Legacy GEM teardown treats DeviceLost as stop proof.
+                    // Until that path is removed, wait for confirmed reset
+                    // before returning it, including on a stalled device.
+                    self.mark_lost();
+                }
+                Err(GpuError::DeviceLost)
+            }
         }
-        self.resources.insert(
-            handle.id().get(),
-            Resource {
-                id,
-                backing,
-                kind: ResourceKind::Blob(desc),
-                attached: false,
-            },
-        );
-        Ok(handle)
     }
 
     fn attach_resource(
