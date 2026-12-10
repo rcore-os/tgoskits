@@ -11,7 +11,12 @@ entry_point = 0x4020_0000
 kernel_load_addr = 0x4020_0000
 kernel_path = "/guest/ivshmem/robot-benchmark/linux/Image"
 dtb_load_addr = 0x4000_0000
-cmdline = "ro root=/dev/vda rootwait fsck.mode=skip rootfstype=ext4 rootflags=noload console=ttyS0,1500000 earlycon=uart8250,mmio32,0xfeb50000 loglevel=7 devtmpfs.mount=1 init=/bin/sh -- -i"
+# This guest has a read-only root disk and uses shared memory for the benchmark.
+cmdline = """\
+  ro root=/dev/vda rootwait fsck.mode=skip rootfstype=ext4 rootflags=noload \
+  console=ttyS0,1500000 init=/sbin/init \
+  systemd.mask=systemd-resolved.service systemd.mask=systemd-hostnamed.service \
+  systemd.mask=sysstat.service systemd.mask=dmesg.service"""
 memory_regions = [
   [0x4000_0000, 0x4000_0000, 0x7, 0],
 ]

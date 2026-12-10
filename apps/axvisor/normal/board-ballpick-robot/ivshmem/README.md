@@ -48,12 +48,16 @@ case_dir=apps/axvisor/normal/board-ballpick-robot/ivshmem
      --board-type BallPick-Robot --server http://10.3.10.60 --port 2999
    ```
 
-2. 看到 `axvisor:/$` 后，确认 Ubuntu 和 Zephyr 正在运行，再进入 Ubuntu Shell。
+2. 看到 `axvisor:/$` 后，确认 Ubuntu 和 Zephyr 正在运行，再进入 Ubuntu。
 
    ```text
    vm list
    vm console 1
    ```
+
+   Ubuntu 通过 `/sbin/init` 启动，等待串口自动登录并显示 `root@…:~#`。
+   本用例通过 `systemd.mask=` 在本次启动中禁用名称解析、主机名管理、系统活动统计和内核启动日志落盘服务。
+   测速通过共享内存通信，根盘仍以只读方式挂载。
 
 3. 按 `Ctrl+X`，松开后按 `h` 返回 AxVisor，再执行 `vm console 2`。
    确认 Zephyr 显示 `IVSHMEM Zephyr waiting for Ubuntu`。
@@ -62,7 +66,7 @@ case_dir=apps/axvisor/normal/board-ballpick-robot/ivshmem
    脚本自动准备临时目录和加载驱动，完成后返回 Ubuntu Shell。
 
    ```sh
-   sh /guest-tests/ivshmem/run.sh
+   /bin/sh /guest-tests/ivshmem/run.sh
    ```
 
 5. 查看 Ubuntu 的四档速率、`verified_chunks=400` 和
