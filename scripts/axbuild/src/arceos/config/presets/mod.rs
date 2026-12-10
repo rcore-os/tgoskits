@@ -1,5 +1,6 @@
 //! Built-in ArceOS recipes; input decoding remains owned by the request resolver.
 
+mod esp32s31;
 mod orangepi_5_plus;
 mod qemu_aarch64;
 mod qemu_loongarch64;
@@ -36,6 +37,7 @@ impl ArceosPreset {
 }
 
 pub(crate) static PRESETS: &[&ArceosPreset] = &[
+    &esp32s31::ESP32S31,
     &orangepi_5_plus::ORANGEPI_5_PLUS,
     &qemu_aarch64::QEMU_AARCH64,
     &qemu_loongarch64::QEMU_LOONGARCH64,
