@@ -35,6 +35,27 @@ feature，等待客户机写入测试专用 `/proc/starry-test-coverage`，由�
 `coverage/starryos-<target>.profraw` 后再结束 QEMU。这个入口不参与
 `test-suit/starryos` 的用例发现或 CI case 路由。
 
+[Linux kexec 接收用例](qemu/linux-kexec/run.sh) 不走上述入口：QEMU 首次启动的是
+Linux，而 `starryos.bin` 只放入 Linux 的初始内存文件系统，由 `linux-init.c` 调用
+`kexec_file_load` 和 `reboot(KEXEC)` 装载、执行。`run.sh` 仍通过 `cargo xtask` 构建
+StarryOS 和打包归档。此用例使用一个 hart，禁用虚拟磁盘、网卡和复位后的再启动；
+仅在 Starry 的 PID 1 验证新启动参数、读出第二份归档中的文件并关机后通过。
+
+已有启用 `CONFIG_KEXEC_FILE` 的 RISC-V Linux `Image` 可直接传给脚本。也可从
+Linux v7.1 源码用 [配置片段](qemu/linux-kexec/linux-riscv64.config) 构建，不需要将 Linux 的产物提交进本仓库：
+
+```bash
+linux_src=/path/to/linux-7.1
+linux_out=$(mktemp -d)
+make -C "$linux_src" O="$linux_out" ARCH=riscv CROSS_COMPILE=riscv64-linux-musl- \
+  KCONFIG_ALLCONFIG="$PWD/test-suit/starryos/qemu/linux-kexec/linux-riscv64.config" allnoconfig
+make -C "$linux_src" O="$linux_out" ARCH=riscv CROSS_COMPILE=riscv64-linux-musl- -j"$(nproc)" Image
+bash test-suit/starryos/qemu/linux-kexec/run.sh "$linux_out/arch/riscv/boot/Image"
+```
+
+这个独立用例不加入默认 `starry test qemu` 批次，因为该批次把 Starry 内核作为
+QEMU 的首个镜像；它也不验证由 StarryOS 发起的 kexec。
+
 ## 发现规则与当前目录
 
 当前目录职责、命令、CI范围和增删改约束见[README](README.md)。实体目录按QEMU/板端和功能分类，公开测试ID保持稳定：`qemu/system`对应`qemu/standard/system`，`qemu/<subcase>`对应分类内的同名项目；原AHCI、timer、E1000选择保持。旧TTY选择进入OpenRC/TTY复合case。
