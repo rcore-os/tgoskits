@@ -73,6 +73,19 @@ struct Scanout {
 }
 
 impl Scanout {
+    fn merge(&mut self, lanes: u8, target: Self) {
+        if lanes & ROUTE != 0 {
+            self.output = target.output;
+            self.pipeline = target.pipeline;
+        }
+        if lanes & PRIMARY != 0 {
+            self.primary = target.primary;
+        }
+        if lanes & CURSOR != 0 {
+            self.cursor = target.cursor;
+        }
+    }
+
     fn reset_bindings(&mut self) {
         self.output.pipeline = None;
         self.pipeline.config = PipelineConfig::Disabled;
@@ -460,7 +473,7 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> DisplayController for Virt
         self.transactions
             .as_ref()
             .ok_or(DisplayError::Unsupported)?
-            .plan(txn, &self.resources)
+            .plan(txn, plan::Planning::Check, &self.resources)
             .map(|_| ())
     }
 
@@ -475,7 +488,7 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> DisplayController for Virt
             .transactions
             .as_mut()
             .expect("transaction face is active");
-        let mut plan = match engine.plan(&request, &self.resources) {
+        let mut plan = match engine.plan(&request, plan::Planning::Admit, &self.resources) {
             Ok(plan) => plan,
             Err(DisplayError::Busy) => return Err(SubmitError::Busy(request)),
             Err(error) => return Err(SubmitError::Rejected { request, error }),

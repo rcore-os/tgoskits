@@ -16,10 +16,17 @@ use super::{
 };
 use crate::{DisplayControl, Rect};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Planning {
+    Check,
+    Admit,
+}
+
 impl Engine {
     pub(super) fn plan(
         &self,
         txn: &DisplayTransaction,
+        planning: Planning,
         resources: &BTreeMap<u64, Resource>,
     ) -> Result<Plan, DisplayError> {
         if txn.policy != CommitPolicy::Ordered {
@@ -40,14 +47,17 @@ impl Engine {
                 CURSOR
             };
         }
-        if self
-            .pending
-            .iter()
-            .any(|job| job.plan.index == index && job.plan.lanes & lanes != 0)
-        {
-            return Err(DisplayError::Busy);
+        let mut before = self.scanout(index);
+        for job in self.pending.iter().filter(|job| job.plan.index == index) {
+            if planning == Planning::Admit && job.plan.lanes & lanes != 0 {
+                return Err(DisplayError::Busy);
+            }
+            if planning == Planning::Check {
+                // Validation sees accepted intent, not queue pressure.
+                // Never reuse the other lane from a job's stale snapshot.
+                before.merge(job.plan.lanes, job.plan.target);
+            }
         }
-        let before = self.scanout(index);
         let mut target = before;
         let mut dirty = None;
         let mut cursor_change = None;
@@ -250,10 +260,11 @@ impl Engine {
                 }))
         {
             *slot = Some(resource);
-            if self
-                .pending
-                .iter()
-                .any(|job| job.plan.uploads.contains(slot))
+            if planning == Planning::Admit
+                && self
+                    .pending
+                    .iter()
+                    .any(|job| job.plan.uploads.contains(slot))
             {
                 return Err(DisplayError::Busy);
             }
