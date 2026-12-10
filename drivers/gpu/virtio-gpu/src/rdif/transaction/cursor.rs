@@ -11,7 +11,7 @@ use rdif_display::transaction::{
 };
 use rdif_image::FourCc;
 
-use super::{Image, Resource, ResourceKind, Scanout, Step};
+use super::{Image, ImageSource, Resource, Scanout, Step};
 use crate::{CursorCommand, DisplayControl, Rect};
 
 const SIDE: u32 = 64;
@@ -74,15 +74,19 @@ pub(super) fn append(
                 {
                     return Err(DisplayError::Unsupported);
                 }
+                let ImageSource::Legacy2d { byte_len } = image.source else {
+                    return Err(DisplayError::Unsupported);
+                };
                 let resource = resource_id(image, resources)?;
                 let position = coordinates(state.position)?;
                 let hotspot = coordinates(state.hotspot)?;
                 if hotspot.iter().any(|&value| value >= SIDE) {
                     return Err(DisplayError::InvalidState);
                 }
-                steps.push_back(Step::Upload(
-                    image,
-                    DisplayControl::Transfer2d {
+                steps.push_back(Step::Upload {
+                    resource: image.resource,
+                    byte_len,
+                    control: DisplayControl::Transfer2d {
                         rect: Rect {
                             x: 0,
                             y: 0,
@@ -92,7 +96,7 @@ pub(super) fn append(
                         offset: 0,
                         resource_id: resource.get(),
                     },
-                ));
+                });
                 steps.push_back(Step::Cursor(CursorCommand::Update {
                     scanout,
                     resource,
@@ -145,9 +149,5 @@ fn resource_id(
     let resource = resources
         .get(&image.resource)
         .ok_or(DisplayError::InvalidImage)?;
-    if matches!(resource.kind, ResourceKind::Display2d(_)) {
-        // Cursor consumption and retirement are separate from primary 2D.
-        return Err(DisplayError::Unsupported);
-    }
     NonZeroU32::new(resource.id).ok_or(DisplayError::InvalidImage)
 }

@@ -8,14 +8,15 @@ use rdif_display::transaction::{
     Completion, DisplayError, DisplayEvent, DisplayEventSink, DisplayImageId, ImageMapping,
     OperationId, Submission, SubmitError,
 };
-use rdif_image::{FourCc, ImageFormat, Modifier, RowPadding, Size};
+use rdif_gpu::{BufferDescriptor, BufferHandle, PixelFormat};
+use rdif_image::{FourCc, ImageFormat, ImageLayout, Modifier, RowPadding, Size};
 use virtio_drivers::{Hal, transport::Transport};
 
 use super::{
-    DISPLAY_TIMEOUT_NS, Engine, Image, Resource, ResourceKind, VirtIoGpu, VirtIoGpuDevice,
-    new_token,
+    DISPLAY_TIMEOUT_NS, Engine, Image, ImageSource, Resource, ResourceKind, VirtIoGpu,
+    VirtIoGpuDevice, new_token,
 };
-use crate::{BlobMemory, ControlToken, Error, Resource2dFormat};
+use crate::{BLOB_MEM_HOST3D, BlobMemory, ControlToken, Error, Resource2dFormat};
 
 // These bounds cover both accepted commands and retained mappings on loss.
 pub(super) const IMAGE_JOB_LIMIT: usize = 16;
@@ -77,6 +78,39 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> VirtIoGpuDevice<H, T> {
             .map_err(map_access_error)
     }
 
+    /// Makes an image view of a resource created on this device.
+    ///
+    /// This validates the view, not whether the host can scan out a particular
+    /// texture or export a particular blob. The commit's fenced bind reports
+    /// that outcome. Wait for rendering dependencies before submitting a
+    /// transaction; the display fence does not order other context rings.
+    /// Release the image view before destroying the resource.
+    ///
+    /// Retiring the view only stops its primary scanout use. It does not
+    /// confirm `RESOURCE_UNMAP_BLOB` or `RESOURCE_UNREF`. Do not wire
+    /// BAR-backed blob scanout into a runtime that recycles BAR slots on
+    /// legacy cleanup results; that requires confirmed resource teardown
+    /// or confirmed device reset (#3170).
+    pub fn display_image_from_resource(
+        &mut self,
+        buffer: BufferHandle,
+        layout: &ImageLayout,
+    ) -> Result<DisplayImageId, DisplayError> {
+        self.display_ready()?;
+        let key = buffer.id().get();
+        let resource = self.resources.get(&key).ok_or(DisplayError::InvalidImage)?;
+        let image = resource_image(key, resource, layout)?;
+        let engine = self.transactions.as_mut().expect("validated display face");
+        if engine.holds_resource(key)
+            || engine.images.len() + engine.image_jobs.len() >= IMPORT_LIMIT
+        {
+            return Err(DisplayError::Busy);
+        }
+        let id = DisplayImageId::new(new_token().map_err(|_| DisplayError::OutOfMemory)?.get());
+        engine.images.insert(id, image);
+        Ok(id)
+    }
+
     pub(super) fn import_display_image(
         &mut self,
         mut request: ImageMapping,
@@ -117,7 +151,9 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> VirtIoGpuDevice<H, T> {
             resource: sequence.get(),
             size: layout.size,
             format: layout.format,
-            byte_len: layout.byte_len,
+            source: ImageSource::Imported2d {
+                byte_len: layout.byte_len,
+            },
         };
         let mapping = request.memories.pop().expect("validated single memory");
         self.resources.insert(
@@ -228,6 +264,104 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> VirtIoGpuDevice<H, T> {
         self.raw.ctrl_notify();
         Ok(Submission::Pending(operation))
     }
+}
+
+fn resource_image(
+    key: u64,
+    resource: &Resource,
+    layout: &ImageLayout,
+) -> Result<Image, DisplayError> {
+    let size = layout.size;
+    let format = layout.format;
+    let wire_format = match (format.modifier, format.fourcc) {
+        (Modifier::LINEAR, FourCc::XRGB8888) => Resource2dFormat::B8G8R8X8Unorm,
+        (Modifier::LINEAR, FourCc::ARGB8888) => Resource2dFormat::B8G8R8A8Unorm,
+        _ => return Err(DisplayError::Unsupported),
+    };
+    let [plane] = layout.planes.as_slice() else {
+        return Err(DisplayError::InvalidImage);
+    };
+    if plane.memory_index != 0
+        || !(1..=0xffff).contains(&size.width)
+        || !(1..=0xffff).contains(&size.height)
+    {
+        return Err(DisplayError::InvalidImage);
+    }
+
+    let packed = || {
+        if plane.offset != 0 || size.width.checked_mul(4) != Some(plane.stride) {
+            return Err(DisplayError::InvalidImage);
+        }
+        Ok(())
+    };
+    let source = match resource.kind {
+        ResourceKind::TwoD(BufferDescriptor::Image2d {
+            width,
+            height,
+            stride,
+            format,
+        }) => {
+            packed()?;
+            let expected = match wire_format {
+                Resource2dFormat::B8G8R8X8Unorm => PixelFormat::Xrgb8888,
+                Resource2dFormat::B8G8R8A8Unorm => PixelFormat::Argb8888,
+            };
+            if !resource.attached
+                || width != size.width
+                || height != size.height
+                || stride != plane.stride
+                || format != expected
+            {
+                return Err(DisplayError::InvalidImage);
+            }
+            let byte_len = usize::try_from(u64::from(stride) * u64::from(height))
+                .map_err(|_| DisplayError::InvalidImage)?;
+            ImageSource::Legacy2d { byte_len }
+        }
+        ResourceKind::ThreeD(desc) => {
+            // VirtIO uses Gallium's PIPE_TEXTURE_2D target (2) for a plain texture.
+            if desc.target != 2
+                || desc.depth > 1
+                || desc.array_size > 1
+                || desc.last_level != 0
+                || desc.samples > 1
+            {
+                return Err(DisplayError::Unsupported);
+            }
+            packed()?;
+            if desc.width != size.width
+                || desc.height != size.height
+                || desc.format != wire_format as u32
+            {
+                return Err(DisplayError::InvalidImage);
+            }
+            ImageSource::Texture
+        }
+        ResourceKind::Blob(desc) if desc.memory == BLOB_MEM_HOST3D => {
+            // HOST3D has no guest backing that scanout can continue accessing.
+            // The BAR alias, when present, is separate from the host image.
+            // The bind exposes full rows to the backend, including padding.
+            layout
+                .validate_linear(&[desc.size], RowPadding::FullStride)
+                .map_err(|_| DisplayError::InvalidImage)?;
+            let offset = u32::try_from(plane.offset).map_err(|_| DisplayError::InvalidImage)?;
+            if !offset.is_multiple_of(4) || !plane.stride.is_multiple_of(4) {
+                return Err(DisplayError::InvalidImage);
+            }
+            ImageSource::Blob {
+                format: wire_format as u32,
+                stride: plane.stride,
+                offset,
+            }
+        }
+        _ => return Err(DisplayError::Unsupported),
+    };
+    Ok(Image {
+        resource: key,
+        size,
+        format,
+        source,
+    })
 }
 
 impl Engine {

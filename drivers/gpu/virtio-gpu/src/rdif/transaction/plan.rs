@@ -11,8 +11,8 @@ use rdif_display::transaction::{
 use rdif_image::FourCc;
 
 use super::{
-    CURSOR, CURSOR_RETIRE_LIMIT, ConnectionState, Engine, Image, PRIMARY, Plan, ROUTE, Resource,
-    ResourceKind, Step, cursor, image::UploadLease,
+    CURSOR, CURSOR_RETIRE_LIMIT, ConnectionState, Engine, Image, ImageSource, PRIMARY, Plan, ROUTE,
+    Resource, ResourceKind, Step, cursor, image::UploadLease,
 };
 use crate::{DisplayControl, Rect};
 
@@ -155,7 +155,6 @@ impl Engine {
                 let resource = resources
                     .get(&image.resource)
                     .ok_or(DisplayError::InvalidImage)?;
-                let imported = matches!(resource.kind, ResourceKind::Display2d(_));
                 let resource_id = resource.id;
                 let rect = Rect {
                     x: 0,
@@ -163,36 +162,59 @@ impl Engine {
                     width: image.size.width,
                     height: image.size.height,
                 };
-                let upload = new_use || dirty.is_some_and(|d| !matches!(d, Damage::Unchanged));
-                if upload {
-                    let transfer = DisplayControl::Transfer2d {
+                let refresh = new_use || dirty.is_some_and(|d| !matches!(d, Damage::Unchanged));
+                if refresh {
+                    let control = DisplayControl::Transfer2d {
                         rect,
                         offset: 0,
                         resource_id,
                     };
-                    if imported {
-                        commands.push_back(Step::AttachImport {
-                            image: *image,
-                            resource_id,
-                        });
-                        commands.push_back(Step::Control(transfer));
-                    } else {
-                        commands.push_back(Step::Upload(*image, transfer));
+                    match image.source {
+                        ImageSource::Imported2d { .. } => {
+                            commands.push_back(Step::AttachImport {
+                                image: *image,
+                                resource_id,
+                            });
+                            commands.push_back(Step::Control(control));
+                        }
+                        ImageSource::Legacy2d { byte_len } => {
+                            commands.push_back(Step::Upload {
+                                resource: image.resource,
+                                byte_len,
+                                control,
+                            });
+                        }
+                        // Rendering already populated these host resources.
+                        ImageSource::Texture | ImageSource::Blob { .. } => (),
                     }
                 }
                 if new_use {
-                    commands.push_back(Step::Control(DisplayControl::SetScanout {
-                        rect,
-                        scanout_id: index as u32,
-                        resource_id,
-                    }));
+                    let scanout_id = index as u32;
+                    let bind = match image.source {
+                        ImageSource::Blob {
+                            format,
+                            stride,
+                            offset,
+                        } => DisplayControl::SetScanoutBlob {
+                            rect,
+                            scanout_id,
+                            resource_id,
+                            format,
+                            stride,
+                            offset,
+                        },
+                        _ => DisplayControl::SetScanout {
+                            rect,
+                            scanout_id,
+                            resource_id,
+                        },
+                    };
+                    commands.push_back(Step::Control(bind));
                 }
-                if upload {
+                if refresh {
                     commands.push_back(Step::Control(DisplayControl::Flush { rect, resource_id }));
-                    // Some hosts (e.g. QEMU's 2D backend) require attached
-                    // backing at SET_SCANOUT. Detach after binding and flush;
-                    // the scanout continues to display the host resource.
-                    if imported {
+                    // Some hosts need 2D backing attached at SET_SCANOUT.
+                    if matches!(image.source, ImageSource::Imported2d { .. }) {
                         commands.push_back(Step::DetachImport(resource_id));
                     }
                 }
@@ -213,9 +235,8 @@ impl Engine {
             uploads
                 .iter_mut()
                 .zip(commands.iter().filter_map(|step| match step {
-                    Step::Upload(image, _) | Step::AttachImport { image, .. } => {
-                        Some(image.resource)
-                    }
+                    Step::Upload { resource, .. } => Some(*resource),
+                    Step::AttachImport { image, .. } => Some(image.resource),
                     _ => None,
                 }))
         {
@@ -317,12 +338,10 @@ impl Plan {
         else {
             return Err(DisplayError::InvalidImage);
         };
-        UploadLease::begin(
-            pool.ok_or(DisplayError::Unsupported)?,
-            mapping,
-            image.byte_len,
-        )
-        .map(Some)
+        let ImageSource::Imported2d { byte_len } = image.source else {
+            return Err(DisplayError::InvalidImage);
+        };
+        UploadLease::begin(pool.ok_or(DisplayError::Unsupported)?, mapping, byte_len).map(Some)
     }
 }
 
