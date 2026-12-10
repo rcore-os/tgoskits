@@ -512,30 +512,35 @@ fn semaphore_priority_order() {
     pin_current_to_cpu(0);
     let fifo = |priority| SchedulePolicy::fifo(RtPriority::new(priority).unwrap());
 
-    // A blocking acquisition rejects a non-FIFO/RR base policy before it
-    // touches the public permit count.
-    let unsupported = Arc::new(RtSemaphore::new(1));
-    let rejected = Arc::new(AtomicBool::new(false));
-    let probe = {
-        let unsupported = Arc::clone(&unsupported);
-        let rejected = Arc::clone(&rejected);
-        ax_std::os::arceos::thread::builder("rt-sem-reject".into())
+    // A PI boost must not let a Fair task bypass the base-policy check.
+    let fair = SchedulePolicy::default();
+    let original_policy = parent.base_policy();
+    parent.set_policy(fair).unwrap();
+    let mutex = Arc::new(Mutex::new(()));
+    let held = mutex.lock();
+    let donated_policy = fifo(80);
+    let donor = {
+        let mutex = Arc::clone(&mutex);
+        ax_std::os::arceos::thread::builder("rt-sem-pi-donor".into())
             .affinity(cpu_mask(0))
-            .policy(SchedulePolicy::default())
-            .spawn(move || {
-                assert!(matches!(
-                    unsupported.down(),
-                    Err(RtSemaphoreError::UnsupportedPolicy(_))
-                ));
-                rejected.store(true, Ordering::Release);
-            })
+            .policy(donated_policy)
+            .spawn(move || drop(mutex.lock()))
             .unwrap()
     };
     wait_until(
-        || rejected.load(Ordering::Acquire),
-        "non-RT blocking acquisition must be rejected",
+        || donor.state() == ThreadState::Blocked,
+        "FIFO donor must block on the Fair task's mutex",
     );
-    probe.join().unwrap();
+    assert_eq!(parent.effective_policy(), donated_policy);
+    let unsupported = RtSemaphore::new(1);
+    let rejected = unsupported.down();
+    drop(held);
+    donor.join().unwrap();
+    parent.set_policy(original_policy).unwrap();
+    assert!(
+        matches!(rejected, Err(RtSemaphoreError::UnsupportedPolicy(policy)) if policy == fair),
+        "inherited FIFO priority must not admit a Fair base policy: {rejected:?}"
+    );
     assert!(
         unsupported.try_down(),
         "rejected acquisition must leave the public permit available"
