@@ -711,6 +711,90 @@ fn selected_terminal_create_preserves_search_boundary_and_existing_truncate() {
 
 #[cfg(feature = "vfs")]
 #[test]
+fn scoped_create_admits_relative_links_and_recorded_parent_steps() {
+    let root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
+    let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 1000, 1000);
+    let start = root.create("start", CreateSpec::Directory, attr).unwrap();
+    let first = start.create("first", CreateSpec::Directory, attr).unwrap();
+    let second = first.create("second", CreateSpec::Directory, attr).unwrap();
+    first.create("side", CreateSpec::Directory, attr).unwrap();
+    start
+        .create(
+            "entry",
+            CreateSpec::Symlink {
+                target: "first/alias",
+            },
+            attr,
+        )
+        .unwrap();
+    first
+        .create(
+            "alias",
+            CreateSpec::Symlink {
+                target: "side/../second",
+            },
+            attr,
+        )
+        .unwrap();
+    second
+        .create("last", CreateSpec::Symlink { target: "absent" }, attr)
+        .unwrap();
+
+    let fs = FsContext::new(root).unwrap().with_dirfd(start).unwrap();
+    let mut options = regular_create();
+    options.no_follow = false;
+    let open = |options: &OpenOptions, path, flags, policy: &dyn AccessPolicy| {
+        options.open_with_options_and_status(&fs, path, policy, flags, fs.link_resolver().as_mut())
+    };
+
+    for (path, name, flags, searches) in [
+        ("entry/file", "file", ResolveFlags::BENEATH, 28),
+        (
+            "first/side/../second/parent",
+            "parent",
+            ResolveFlags::IN_ROOT,
+            22,
+        ),
+    ] {
+        let policy = TerminalOpenPolicy::default();
+        let ControlFlow::Continue((opened, created)) =
+            open(&options, path, flags, &policy).unwrap()
+        else {
+            panic!("expected a filesystem open");
+        };
+        assert!(created);
+        assert!(
+            opened
+                .into_file()
+                .unwrap()
+                .location()
+                .ptr_eq(&second.lookup_no_follow(name).unwrap())
+        );
+        // Admission repeats the actual searches, including the directory
+        // left by '..', not just the terminal parent's current ancestry.
+        assert_eq!(*policy.searches.lock().unwrap(), searches, "{path}");
+    }
+
+    let policy = TerminalOpenPolicy::default();
+    options.create_new(true);
+    assert!(matches!(
+        open(&options, "entry/last", ResolveFlags::BENEATH, &policy),
+        Err(VfsError::AlreadyExists)
+    ));
+    options.create_new(false);
+    options.no_follow = true;
+    assert!(matches!(
+        open(&options, "entry/last", ResolveFlags::BENEATH, &policy),
+        Err(VfsError::FilesystemLoop)
+    ));
+    assert!(matches!(
+        second.lookup_no_follow("absent"),
+        Err(VfsError::NotFound)
+    ));
+}
+
+#[cfg(feature = "vfs")]
+#[test]
 fn beneath_terminal_open_retains_final_link_check_after_unsupported() {
     for selected_start in [false, true] {
         let filesystem = completion_fault_filesystem(true);

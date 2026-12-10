@@ -7,8 +7,8 @@ use axfs_ng_vfs::{
 };
 #[cfg(feature = "vfs")]
 use axfs_ng_vfs::{
-    MountNamespace, PinnedLocation, TerminalAncestor, TerminalObservation, TerminalSlotError,
-    TerminalStart,
+    MountNamespace, PinnedLocation, TerminalAncestor, TerminalAscent, TerminalComponent,
+    TerminalObservation, TerminalPathScope, TerminalPathStep, TerminalSlotError, TerminalStart,
 };
 
 use super::{FsContext, SYMLINKS_MAX, context::SearchObserver};
@@ -137,6 +137,31 @@ pub(crate) trait WalkEnd {
     }
 
     #[cfg(feature = "vfs")]
+    fn observes_relative_path_create(&self) -> bool {
+        false
+    }
+
+    #[cfg(feature = "vfs")]
+    fn observe_path_terminal(
+        &self,
+        _directory: &Location,
+        selected: VfsResult<Location>,
+        _require_dir: bool,
+    ) -> VfsResult<FinalLookup> {
+        selected.map(FinalLookup::Existing)
+    }
+
+    #[cfg(feature = "vfs")]
+    fn create_path_terminal(
+        &self,
+        _observation: TerminalObservation<'_>,
+        _context: &FsContext,
+        _searched: &[Location],
+    ) -> VfsResult<PinnedLocation> {
+        Err(VfsError::OperationNotSupported)
+    }
+
+    #[cfg(feature = "vfs")]
     fn lookup_scoped_create(&mut self, terminal: &TerminalName<'_>) -> VfsResult<FinalLookup> {
         self.lookup(terminal.parent(), &terminal.name, false)
     }
@@ -204,6 +229,19 @@ impl<'path> RootAncestry<'path> {
     pub(crate) fn selected_start_snapshot(&self) -> Option<&'path FsContext> {
         match &self.start {
             RootStart::ObservedSelected { snapshot, .. } => Some(snapshot),
+            _ => None,
+        }
+    }
+
+    fn relative_scope(&self, request: &'path str) -> Option<TerminalPathScope<'path>> {
+        match &self.start {
+            RootStart::ScopedNamespaceRoot(_) => {
+                TerminalPathScope::namespace_root(self.namespace(), self.start(), request).ok()
+            }
+            RootStart::ObservedSelected {
+                observation: Ok(start),
+                ..
+            } => TerminalPathScope::observed_start(*start, request).ok(),
             _ => None,
         }
     }
@@ -280,6 +318,74 @@ impl<'path> RootAncestry<'path> {
             *ancestry = None;
         }
         Ok(visible)
+    }
+}
+
+#[cfg(feature = "vfs")]
+struct RelativeCreateWalk<'a> {
+    scope: &'a TerminalPathScope<'a>,
+    prefix: Vec<TerminalAncestor<'static>>,
+    // The first link or ascent turns the prefix into ordered path steps.
+    steps: Option<Vec<TerminalPathStep<'a>>>,
+    // Indices survive promotion because it preserves the prefix order.
+    descents: Vec<usize>,
+    searched: Vec<Location>,
+}
+
+#[cfg(feature = "vfs")]
+impl<'a> RelativeCreateWalk<'a> {
+    fn new(scope: &'a TerminalPathScope<'a>) -> Self {
+        Self {
+            scope,
+            prefix: Vec::new(),
+            steps: None,
+            descents: Vec::new(),
+            searched: Vec::new(),
+        }
+    }
+
+    fn descend(&mut self, edge: TerminalAncestor<'static>) {
+        if let Some(steps) = &mut self.steps {
+            self.descents.push(steps.len());
+            steps.push(TerminalPathStep::Descend(edge));
+        } else {
+            self.descents.push(self.prefix.len());
+            self.prefix.push(edge);
+        }
+    }
+
+    fn push_step(&mut self, step: TerminalPathStep<'a>) {
+        let prefix = &mut self.prefix;
+        self.steps
+            .get_or_insert_with(|| {
+                core::mem::take(prefix)
+                    .into_iter()
+                    .map(|edge| -> TerminalPathStep<'a> { TerminalPathStep::Descend(edge) })
+                    .collect()
+            })
+            .push(step);
+    }
+
+    fn ascend(&mut self, current: &Location) -> (Option<Location>, bool) {
+        let descent = self.descents.last().and_then(|&index| {
+            if let Some(steps) = &self.steps {
+                match steps.get(index) {
+                    Some(TerminalPathStep::Descend(edge)) => Some(edge),
+                    _ => None,
+                }
+            } else {
+                self.prefix.get(index)
+            }
+        });
+        let (visible, evidence) = TerminalAscent::lookup(current, descent);
+        let certified = if let Some(ascent) = evidence {
+            self.descents.pop();
+            self.push_step(TerminalPathStep::Ascend(ascent));
+            true
+        } else {
+            false
+        };
+        (visible, certified)
     }
 }
 
@@ -560,6 +666,24 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
             ResolveFlags::all().contains(self.flags) && end.observes_truncate_ancestry();
         #[cfg(feature = "vfs")]
         let mut ancestry = None;
+        #[cfg(feature = "vfs")]
+        let (mut relative_start, relative_scope) = match &segment.text {
+            Cow::Borrowed(request)
+                if self.scoped()
+                    && ResolveFlags::all().contains(self.flags)
+                    && end.observes_relative_path_create()
+                    && !request.starts_with('/') =>
+            {
+                let start = self.selected_create_start(&location);
+                let scope = start
+                    .as_ref()
+                    .and_then(|chain| chain.relative_scope(request));
+                (start, scope)
+            }
+            _ => (None, None),
+        };
+        #[cfg(feature = "vfs")]
+        let mut relative = relative_scope.as_ref().map(RelativeCreateWalk::new);
         'walk: loop {
             let mut created = false;
             let mut observed_name = None;
@@ -576,6 +700,9 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                 #[cfg(feature = "vfs")]
                 if !matches!(&component, Component::Normal(_)) {
                     ancestry = None;
+                    if !matches!(&component, Component::ParentDir) {
+                        relative = None;
+                    }
                 }
                 match component {
                     Component::CurDir => direct = None,
@@ -631,8 +758,26 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                             if self.flags.contains(ResolveFlags::BENEATH) {
                                 return Err(VfsError::CrossesDevices);
                             }
+                            #[cfg(feature = "vfs")]
+                            {
+                                // Clamping at the root is not an observed ascent.
+                                relative = None;
+                            }
                         } else {
-                            let parent = location.parent().unwrap_or_else(|| self.root().clone());
+                            #[cfg(feature = "vfs")]
+                            let visible = if let Some(walk) = &mut relative {
+                                walk.searched.push(location.clone());
+                                let (visible, certified) = walk.ascend(&location);
+                                if !certified {
+                                    relative = None;
+                                }
+                                visible
+                            } else {
+                                location.parent()
+                            };
+                            #[cfg(not(feature = "vfs"))]
+                            let visible = location.parent();
+                            let parent = visible.unwrap_or_else(|| self.root().clone());
                             self.check_mount(&location, &parent)?;
                             self.check_containment(&parent)?;
                             location = parent;
@@ -641,13 +786,56 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                     Component::Normal(name) => {
                         self.observer.search(&location)?;
                         #[cfg(feature = "vfs")]
-                        if (scoped_create || relative_create || pin_existing)
+                        if first
+                            && segment.tail.initial
+                            && matches!(
+                                relative_start.as_ref().map(|chain| &chain.start),
+                                Some(RootStart::ObservedSelected {
+                                    observation: Err(TerminalSlotError::Reobserve),
+                                    ..
+                                })
+                            )
+                        {
+                            return Err(VfsError::WouldBlock);
+                        }
+                        #[cfg(feature = "vfs")]
+                        if relative.is_none()
+                            && (scoped_create || relative_create || pin_existing)
                             && first
                             && segment.tail.initial
                         {
                             ancestry = self.selected_create_start(&location);
                         }
+                        #[cfg(feature = "vfs")]
+                        if relative_start.as_ref().is_some_and(|chain| {
+                            chain.selected_start_snapshot().is_none()
+                                && location.ptr_eq(self.context.root_dir())
+                                && !location.ptr_eq(chain.start())
+                        }) {
+                            relative = None;
+                        }
+                        #[cfg(feature = "vfs")]
+                        if let Some(walk) = &mut relative {
+                            walk.searched.push(location.clone());
+                        }
                         let final_component = components.next().is_none();
+                        let terminal_component = final_component && segment.tail.terminal;
+                        let require_dir = segment.tail.required != DirectoryRequirement::None;
+                        #[cfg(feature = "vfs")]
+                        if terminal_component
+                            && relative.as_ref().is_some_and(|walk| walk.steps.is_none())
+                        {
+                            // No link or ascent was used. Hand the observed
+                            // prefix back to the unmodified plain terminal path.
+                            let prefix: Vec<TerminalAncestor<'walk>> =
+                                relative.take().map(|walk| walk.prefix).unwrap_or_default();
+                            if scoped_create {
+                                ancestry = relative_start.take().map(|mut start| {
+                                    start.edges.extend(prefix);
+                                    start
+                                });
+                            }
+                        }
                         // The iterator can normalize trailing slashes and dots.
                         // Only an unmodified last name can keep direct evidence.
                         if !final_component || remaining.len() != name.len() {
@@ -674,9 +862,29 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                         } else {
                             None
                         };
-                        let (next, new, observed) = if final_component && segment.tail.terminal {
-                            let require_dir = segment.tail.required != DirectoryRequirement::None;
-                            #[cfg(feature = "vfs")]
+                        #[cfg(feature = "vfs")]
+                        let (lookup, link_component) = if relative.is_some() {
+                            match TerminalComponent::lookup(&location, name) {
+                                Ok(component) => {
+                                    let selected = component.location().clone();
+                                    let lookup = if terminal_component {
+                                        end.observe_path_terminal(
+                                            &location,
+                                            Ok(selected),
+                                            require_dir,
+                                        )?
+                                    } else {
+                                        FinalLookup::Existing(selected)
+                                    };
+                                    (lookup, Some(component))
+                                }
+                                Err(error) if terminal_component => (
+                                    end.observe_path_terminal(&location, Err(error), require_dir)?,
+                                    None,
+                                ),
+                                Err(error) => return Err(error),
+                            }
+                        } else if terminal_component {
                             let lookup = if !require_dir
                                 && !segment.tail.follow
                                 && ancestry.as_ref().is_some_and(|chain| {
@@ -691,41 +899,57 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                             } else {
                                 end.lookup(&location, name, require_dir)?
                             };
-                            #[cfg(not(feature = "vfs"))]
-                            let lookup = end.lookup(&location, name, require_dir)?;
-                            match lookup {
-                                FinalLookup::Existing(loc) => (loc, false, false),
-                                FinalLookup::Observed(loc) => (loc, false, true),
-                                FinalLookup::Created(loc) => (loc, true, false),
-                                #[cfg(feature = "vfs")]
-                                FinalLookup::AdmittedCreate(pin) => {
-                                    // VFS held the ancestry and covers through publication.
-                                    // A later change cannot undo or restart that operation.
-                                    return Ok(ControlFlow::Continue(WalkTarget::AdmittedCreate(
-                                        pin,
-                                    )));
-                                }
-                                FinalLookup::Missing => {
-                                    self.check_containment(&location)?;
-                                    let terminal = TerminalName::new(location, name, direct);
-                                    #[cfg(feature = "vfs")]
-                                    let terminal = terminal.with_root_ancestry(ancestry);
-                                    return Ok(ControlFlow::Continue(WalkTarget::Missing(
-                                        terminal,
-                                    )));
-                                }
-                            }
+                            (lookup, None)
                         } else {
-                            #[cfg(feature = "vfs")]
                             let next = RootAncestry::lookup_component(
                                 &mut ancestry,
                                 &location,
                                 name,
                                 original,
                             )?;
-                            #[cfg(not(feature = "vfs"))]
-                            let next = location.lookup_no_follow(name)?;
-                            (next, false, false)
+                            (FinalLookup::Existing(next), None)
+                        };
+                        #[cfg(not(feature = "vfs"))]
+                        let lookup = if terminal_component {
+                            end.lookup(&location, name, require_dir)?
+                        } else {
+                            FinalLookup::Existing(location.lookup_no_follow(name)?)
+                        };
+                        let (next, new, observed) = match lookup {
+                            FinalLookup::Existing(loc) => (loc, false, false),
+                            FinalLookup::Observed(loc) => (loc, false, true),
+                            FinalLookup::Created(loc) => (loc, true, false),
+                            #[cfg(feature = "vfs")]
+                            FinalLookup::AdmittedCreate(pin) => {
+                                // VFS held the ancestry and covers through publication.
+                                // A later change cannot undo or restart that operation.
+                                return Ok(ControlFlow::Continue(WalkTarget::AdmittedCreate(pin)));
+                            }
+                            FinalLookup::Missing => {
+                                self.check_containment(&location)?;
+                                #[cfg(feature = "vfs")]
+                                if let Some(walk) = &relative
+                                    && let Some(steps) = &walk.steps
+                                {
+                                    let observation = self
+                                        .context
+                                        .mount_namespace()
+                                        .terminal_observation(&location, name, None)?
+                                        .with_path_steps(walk.scope, steps);
+                                    let pin = end.create_path_terminal(
+                                        observation,
+                                        self.context,
+                                        &walk.searched,
+                                    )?;
+                                    return Ok(ControlFlow::Continue(WalkTarget::AdmittedCreate(
+                                        pin,
+                                    )));
+                                }
+                                let terminal = TerminalName::new(location, name, direct);
+                                #[cfg(feature = "vfs")]
+                                let terminal = terminal.with_root_ancestry(ancestry);
+                                return Ok(ControlFlow::Continue(WalkTarget::Missing(terminal)));
+                            }
                         };
                         self.check_mount(&location, &next)?;
                         let symlink = next.node_type() == NodeType::Symlink;
@@ -746,12 +970,18 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                             } else {
                                 WalkTail::intermediate()
                             };
-                            match self.follow_link(
-                                &location,
-                                &next,
+                            #[cfg(feature = "vfs")]
+                            let target = self.follow_component_link(
+                                (&location, &next),
                                 tail,
                                 end.accepts_terminal(),
-                            )? {
+                                link_component,
+                                &mut relative,
+                            )?;
+                            #[cfg(not(feature = "vfs"))]
+                            let target =
+                                self.follow_link(&location, &next, tail, end.accepts_terminal())?;
+                            match target {
                                 FollowTarget::Path(text) => {
                                     if !final_component {
                                         suffixes.push(segment);
@@ -772,6 +1002,19 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                                 }
                             }
                         } else {
+                            #[cfg(feature = "vfs")]
+                            if relative.is_some() && !terminal_component {
+                                match link_component
+                                    .and_then(TerminalComponent::into_directory_edge)
+                                {
+                                    Some(edge) => {
+                                        if let Some(walk) = &mut relative {
+                                            walk.descend(edge);
+                                        }
+                                    }
+                                    None => relative = None,
+                                }
+                            }
                             if observed
                                 && segment.tail.required != DirectoryRequirement::Search
                                 && Arc::ptr_eq(location.mountpoint(), next.mountpoint())
@@ -846,6 +1089,52 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
         } else {
             self.resolver.resolve_link(link)?
         };
+        self.check_follow_target(parent, tail, accepts_terminal, target)
+    }
+
+    #[cfg(feature = "vfs")]
+    fn follow_component_link(
+        &mut self,
+        (parent, link): (&Location, &Location),
+        tail: WalkTail,
+        accepts_terminal: bool,
+        component: Option<TerminalComponent>,
+        relative: &mut Option<RelativeCreateWalk<'_>>,
+    ) -> VfsResult<FollowTarget<T>> {
+        if let (Some(component), Some(walk)) = (component, relative.as_mut())
+            && self.resolver.uses_vfs_symlink_text(link)
+        {
+            self.begin_follow_link(link)?;
+            let scope = walk.scope;
+            let target = match component.read_ordinary_symlink(scope)? {
+                Some(token) => {
+                    let text = String::from(token.target());
+                    if token.supports_relative_target() {
+                        walk.push_step(TerminalPathStep::Follow(token));
+                    } else {
+                        *relative = None;
+                    }
+                    FollowTarget::Path(text)
+                }
+                None => {
+                    *relative = None;
+                    // None did not read the link.
+                    self.resolver.resolve_link(link)?
+                }
+            };
+            return self.check_follow_target(parent, tail, accepts_terminal, target);
+        }
+        *relative = None;
+        self.follow_link(parent, link, tail, accepts_terminal)
+    }
+
+    fn check_follow_target(
+        &self,
+        parent: &Location,
+        tail: WalkTail,
+        accepts_terminal: bool,
+        target: FollowTarget<T>,
+    ) -> VfsResult<FollowTarget<T>> {
         match target {
             FollowTarget::Path(text) if text.is_empty() => Err(VfsError::NotFound),
             FollowTarget::Path(text) => Ok(FollowTarget::Path(text)),

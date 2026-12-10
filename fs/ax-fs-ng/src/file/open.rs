@@ -1,6 +1,8 @@
 use alloc::sync::Arc;
 use core::ops::ControlFlow;
 
+#[cfg(feature = "vfs")]
+use axfs_ng_vfs::TerminalObservation;
 use axfs_ng_vfs::{
     AccessPolicy, AllowAllPolicy, Location, MountFlags, NodeFlags, NodePermission, NodeType,
     OpenCreateKind, VfsError, VfsResult, path::Path,
@@ -565,14 +567,18 @@ impl OpenOptions {
     }
 
     #[cfg(any(test, feature = "vfs"))]
+    fn create_attributes(&self) -> CreateAttr {
+        let (uid, gid) = self.user.unwrap_or((0, 0));
+        CreateAttr::new(NodePermission::from_bits_truncate(self.mode as _), uid, gid)
+    }
+
+    #[cfg(any(test, feature = "vfs"))]
     fn create_terminal<'a>(
         &'a self,
         namespace: &MountNamespace,
         terminal: &TerminalName<'_>,
         credentials: &'a dyn AccessPolicy,
     ) -> Result<AdmittedTerminal<'a>, TerminalSlotError> {
-        let (uid, gid) = self.user.unwrap_or((0, 0));
-        let attr = CreateAttr::new(NodePermission::from_bits_truncate(self.mode as _), uid, gid);
         let observation = namespace
             .terminal_observation(terminal.parent(), &terminal.name, None)
             .map_err(TerminalSlotError::Rejected)?;
@@ -587,8 +593,10 @@ impl OpenOptions {
             credentials,
             #[cfg(feature = "vfs")]
             ancestry,
+            #[cfg(feature = "vfs")]
+            path_search: None,
         };
-        let pin = observation.create_missing(attr, &policy)?;
+        let pin = observation.create_missing(self.create_attributes(), &policy)?;
         Ok(AdmittedTerminal {
             pin,
             newly_created: true,
@@ -774,11 +782,27 @@ struct TerminalCreateAccess<'a> {
     credentials: &'a dyn AccessPolicy,
     #[cfg(feature = "vfs")]
     ancestry: Option<&'a RootAncestry<'a>>,
+    #[cfg(feature = "vfs")]
+    path_search: Option<(&'a FsContext, &'a [Location])>,
 }
 
 #[cfg(any(test, feature = "vfs"))]
 impl TerminalCreateAccess<'_> {
     fn check_search(&self, parent: &Location) -> VfsResult<()> {
+        #[cfg(feature = "vfs")]
+        if let Some((snapshot, searched)) = self.path_search {
+            // An ascent can leave searched directories out of the terminal
+            // parent's ancestry. Recheck the actual searches while the
+            // VFS still reserves every walked binding.
+            for directory in searched {
+                snapshot.check_search_path(
+                    directory,
+                    snapshot.permission_boundary(),
+                    self.credentials,
+                )?;
+            }
+            return Ok(());
+        }
         #[cfg(feature = "vfs")]
         if let Some(snapshot) = self
             .ancestry
@@ -869,16 +893,14 @@ impl<'a> OpenEnd<'a> {
             relative_credentials: None,
         }
     }
-}
 
-impl WalkEnd for OpenEnd<'_> {
-    fn lookup(
-        &mut self,
+    fn observe_selected(
+        &self,
         directory: &Location,
-        name: &str,
+        selected: VfsResult<Location>,
         require_dir: bool,
     ) -> VfsResult<FinalLookup> {
-        let location = match directory.lookup_no_follow(name) {
+        let location = match selected {
             Err(VfsError::NotFound) if self.options.create && !require_dir => {
                 return Ok(FinalLookup::Missing);
             }
@@ -894,6 +916,17 @@ impl WalkEnd for OpenEnd<'_> {
             return Err(VfsError::AlreadyExists);
         }
         Ok(FinalLookup::Observed(location))
+    }
+}
+
+impl WalkEnd for OpenEnd<'_> {
+    fn lookup(
+        &mut self,
+        directory: &Location,
+        name: &str,
+        require_dir: bool,
+    ) -> VfsResult<FinalLookup> {
+        self.observe_selected(directory, directory.lookup_no_follow(name), require_dir)
     }
 
     fn accepts_terminal(&self) -> bool {
@@ -964,6 +997,45 @@ impl WalkEnd for CheckedCreateEnd<'_> {
     #[cfg(feature = "vfs")]
     fn observes_scoped_create_ancestry(&self) -> bool {
         self.options.creates_regular_without_following() && !self.options.path
+    }
+
+    #[cfg(feature = "vfs")]
+    fn observes_relative_path_create(&self) -> bool {
+        self.options.create
+            && !self.options.directory
+            && !self.options.path
+            && matches!(self.options.create_kind, OpenCreateKind::Regular)
+    }
+
+    #[cfg(feature = "vfs")]
+    fn observe_path_terminal(
+        &self,
+        directory: &Location,
+        selected: VfsResult<Location>,
+        require_dir: bool,
+    ) -> VfsResult<FinalLookup> {
+        OpenEnd::observing(self.options).observe_selected(directory, selected, require_dir)
+    }
+
+    #[cfg(feature = "vfs")]
+    fn create_path_terminal(
+        &self,
+        observation: TerminalObservation<'_>,
+        context: &FsContext,
+        searched: &[Location],
+    ) -> VfsResult<PinnedLocation> {
+        let policy = TerminalCreateAccess {
+            credentials: self.credentials,
+            ancestry: None,
+            path_search: Some((context, searched)),
+        };
+        observation
+            .create_missing(self.options.create_attributes(), &policy)
+            .map_err(|error| match error {
+                TerminalSlotError::Reobserve => VfsError::WouldBlock,
+                TerminalSlotError::Unsupported => VfsError::OperationNotSupported,
+                TerminalSlotError::Rejected(error) | TerminalSlotError::Committed(error) => error,
+            })
     }
 
     #[cfg(feature = "vfs")]
