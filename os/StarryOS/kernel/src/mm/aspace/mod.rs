@@ -48,8 +48,6 @@ pub mod lifecycle;
 pub(crate) mod mutation;
 pub(crate) mod objects;
 pub(crate) mod vma;
-#[cfg(all(test, not(target_os = "none")))]
-mod fault_writeback_host_tests;
 
 pub(crate) use self::{
     domain::PageTableDomain,
@@ -245,6 +243,42 @@ impl ResidentDelta {
 enum FaultSlotFinishError {
     Cancel,
     NeedsRepair,
+}
+
+#[cfg(axtest)]
+static FAIL_NEXT_FAULT_SLOT_FINISH: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(axtest)]
+struct FaultSlotFinishFailureGuard;
+
+#[cfg(axtest)]
+impl FaultSlotFinishFailureGuard {
+    fn arm() -> Self {
+        let was_armed =
+            FAIL_NEXT_FAULT_SLOT_FINISH.swap(true, core::sync::atomic::Ordering::AcqRel);
+        assert!(!was_armed, "nested fault slot finish failure guard");
+        Self
+    }
+
+    fn assert_triggered(self) {
+        assert!(
+            !FAIL_NEXT_FAULT_SLOT_FINISH.load(core::sync::atomic::Ordering::Acquire),
+            "fault slot finish failure injection was not consumed"
+        );
+    }
+}
+
+#[cfg(axtest)]
+impl Drop for FaultSlotFinishFailureGuard {
+    fn drop(&mut self) {
+        FAIL_NEXT_FAULT_SLOT_FINISH.store(false, core::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(axtest)]
+fn take_injected_fault_slot_finish_failure() -> bool {
+    FAIL_NEXT_FAULT_SLOT_FINISH.swap(false, core::sync::atomic::Ordering::AcqRel)
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -2992,6 +3026,10 @@ impl AddrSpace {
                     {
                         break 'update Err(StarryError::BadState);
                     }
+                    #[cfg(axtest)]
+                    if take_injected_fault_slot_finish_failure() {
+                        break 'update Err(StarryError::ResourceBusy);
+                    }
                     if provider_publication == ProviderPublication::Pending
                         && let Err(error) = operation.finish_page_publication(key.va, &current.page)
                     {
@@ -3041,6 +3079,10 @@ impl AddrSpace {
                             drop(orphaned);
                             break 'finish Some(StarryError::BadState);
                         }
+                    }
+                    #[cfg(axtest)]
+                    if take_injected_fault_slot_finish_failure() {
+                        break 'finish Some(StarryError::ResourceBusy);
                     }
                     if provider_publication == ProviderPublication::Pending
                         && let Err(error) =
@@ -3512,7 +3554,7 @@ impl AddrSpace {
     /// Filters an `rmap` snapshot against current resident slots so stale
     /// snapshots from concurrent unmaps or replacements are skipped cleanly
     /// while `mutation_gate` remains healthy.
-    pub(crate) fn collect_live_protect_slots(
+    fn collect_live_protect_slots(
         space_id: AddressSpaceId,
         mapping_slots: &BTreeMap<MappingSlotKey, Arc<MappingSlot>>,
         mutation_gate: &MutationGate,
@@ -7878,5 +7920,527 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(aspace.pending_retired_page_table_reclaims(), 0);
+    }
+
+    #[cfg(axtest)]
+    fn create_test_cached_file(name: &str, fill: u8, pages: usize) -> ax_fs_ng::file::CachedFile {
+        use axfs_ng_vfs::{Location, Mountpoint, NodePermission};
+
+        let (filesystem, memory_fs) = axfs_backends::memory::tmpfs_with_handle();
+        let entry = memory_fs
+            .create_anonymous_file(name, NodePermission::from_bits_truncate(0o600), 0, 0)
+            .unwrap();
+        let cache = ax_fs_ng::file::CachedFile::get_or_create(Location::new(
+            Mountpoint::new_root(&filesystem),
+            entry,
+        ))
+        .unwrap();
+        let data = alloc::vec![fill; PAGE_SIZE_4K * pages];
+        cache.write_at(data.as_slice(), 0).unwrap();
+        cache
+    }
+
+    #[cfg(axtest)]
+    #[axtest::axtest]
+    fn fault_retries_cleanly_while_writeback_lease_is_active() {
+        use ax_fs_ng::vfs::FileFlags;
+        use ax_runtime::hal::trap::PageFaultFlags;
+
+        use super::{
+            AddrSpace, FaultResult, MappingFlags, MappingOperation, MappingSlotKey,
+            PageFaultApplyOutcome, PageState, PagingError, PteOwnerTransition, SlotState,
+        };
+
+        let cache = create_test_cached_file("fault-writeback-retry", 0x5a, 1);
+        let start = VirtAddr::from(0x7400_0000);
+        let flags = MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER;
+        let write_fault = PageFaultFlags::WRITE | PageFaultFlags::USER;
+        let mut aspace = AddrSpace::new_empty(start, PAGE_SIZE_4K).unwrap();
+        let key = MappingSlotKey {
+            space_id: aspace.id,
+            va: start,
+        };
+        aspace
+            .map(
+                start,
+                PAGE_SIZE_4K,
+                flags,
+                false,
+                MappingOperation::new_file(
+                    start,
+                    cache,
+                    FileFlags::READ | FileFlags::WRITE,
+                    0,
+                    true,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+
+        // Installed fault racing with a writeback lease must cancel cleanly without
+        // publishing a PTE or poisoning the mutation gate.
+        let plan = aspace
+            .plan_page_fault(start, write_fault, Default::default())
+            .ok()
+            .unwrap();
+        let prepared = AddrSpace::prepare_page_fault(plan).ok().unwrap();
+        let owner = prepared.materialization.owner().unwrap();
+        assert_eq!(owner.transition, PteOwnerTransition::Installed);
+        let page = owner.page.clone();
+
+        let lease = page.writeback_lease().unwrap();
+        assert_eq!(page.state(), PageState::Writeback);
+        let mut attempt = prepared.into_apply_attempt();
+        let outcome = aspace.apply_prepared_page_fault(&mut attempt);
+        assert!(matches!(
+            outcome,
+            PageFaultApplyOutcome::Cancel(FaultResult::Retry)
+        ));
+        assert!(matches!(
+            aspace.pt.query(start),
+            Err(PagingError::NotMapped)
+        ));
+        assert!(aspace.mapping_slots.is_empty());
+        assert!(page.rmap.is_empty());
+        assert_eq!(page.mapping_refs(), 0);
+        assert!(!aspace.mutation_gate.needs_repair());
+        attempt.cancel().unwrap();
+
+        assert!(lease.cancel());
+        assert_eq!(page.state(), PageState::Present);
+        assert!(matches!(
+            aspace.handle_page_fault_result(start, write_fault),
+            FaultResult::Handled
+        ));
+        let (installed_paddr, installed_flags, installed_size) = aspace.pt.query(start).unwrap();
+        assert_eq!(installed_paddr, page.frame().paddr());
+        assert_eq!(installed_size, PAGE_SIZE_4K);
+        assert!(installed_flags.contains(MappingFlags::WRITE));
+        let installed_slot = aspace.mapping_slots.get(&key).unwrap();
+        assert_eq!(installed_slot.state(), SlotState::Present);
+        assert!(Arc::ptr_eq(&installed_slot.page, &page));
+        assert_eq!(page.mapping_refs(), 1);
+        assert_eq!(page.rmap.snapshot(), alloc::vec![key]);
+
+        // Write-enable (Updated) fault on a write-protected mapping racing with a
+        // writeback lease must preserve the read-only PTE, slot, and rmap.
+        aspace.protect_mapping_slot(key, &page).unwrap();
+        let (ro_paddr, ro_flags, ro_size) = aspace.pt.query(start).unwrap();
+        assert_eq!(ro_paddr, page.frame().paddr());
+        assert_eq!(ro_size, PAGE_SIZE_4K);
+        assert!(!ro_flags.contains(MappingFlags::WRITE));
+
+        let plan = aspace
+            .plan_page_fault(start, write_fault, Default::default())
+            .ok()
+            .unwrap();
+        let prepared = AddrSpace::prepare_page_fault(plan).ok().unwrap();
+        let owner = prepared.materialization.owner().unwrap();
+        assert_eq!(owner.transition, PteOwnerTransition::Updated);
+        assert!(Arc::ptr_eq(&owner.page, &page));
+
+        let lease = page.writeback_lease().unwrap();
+        let mut attempt = prepared.into_apply_attempt();
+        let outcome = aspace.apply_prepared_page_fault(&mut attempt);
+        assert!(matches!(
+            outcome,
+            PageFaultApplyOutcome::Cancel(FaultResult::Retry)
+        ));
+        assert_eq!(
+            aspace.pt.query(start).unwrap(),
+            (ro_paddr, ro_flags, ro_size)
+        );
+        assert_eq!(
+            aspace.mapping_slots.get(&key).unwrap().state(),
+            SlotState::Present
+        );
+        assert_eq!(page.mapping_refs(), 1);
+        assert_eq!(page.rmap.snapshot(), alloc::vec![key]);
+        assert!(!aspace.mutation_gate.needs_repair());
+        attempt.cancel().unwrap();
+
+        assert!(lease.cancel());
+        assert!(matches!(
+            aspace.handle_page_fault_result(start, write_fault),
+            FaultResult::Handled
+        ));
+        let (rw_paddr, rw_flags, rw_size) = aspace.pt.query(start).unwrap();
+        assert_eq!(rw_paddr, page.frame().paddr());
+        assert_eq!(rw_size, PAGE_SIZE_4K);
+        assert!(rw_flags.contains(MappingFlags::WRITE));
+        assert!(!aspace.mutation_gate.needs_repair());
+
+        aspace.reset_uninstalled_for_loader().unwrap();
+    }
+
+    #[cfg(axtest)]
+    #[axtest::axtest]
+    fn fault_publication_failure_rolls_back_installed_replaced_and_lazy_free() {
+        use ax_runtime::hal::trap::PageFaultFlags;
+
+        use super::{
+            AddrSpace, FaultResult, FaultSlotFinishFailureGuard, MappingFlags, MappingOperation,
+            MappingSlotKey, PageFaultApplyOutcome, PageState, PagingError, PteOwnerTransition,
+            SlotState,
+        };
+
+        let start = VirtAddr::from(0x7500_0000);
+        let va_install = start;
+        let va_replace = start + PAGE_SIZE_4K;
+        let va_lazy = start + PAGE_SIZE_4K * 2;
+        let flags = MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER;
+        let write_fault = PageFaultFlags::WRITE | PageFaultFlags::USER;
+        let mut aspace = AddrSpace::new_empty(start, PAGE_SIZE_4K * 3).unwrap();
+        aspace
+            .map(
+                start,
+                PAGE_SIZE_4K * 3,
+                flags,
+                false,
+                MappingOperation::new_alloc(start, PAGE_SIZE_4K, "[fault-rollback]"),
+            )
+            .unwrap();
+
+        // 1. Installed fault publication failure: production rollback must unmap the
+        // PTE, reclaim deferred page-table frames, detach the new slot, and keep the
+        // address space healthy for retry.
+        let key_install = MappingSlotKey {
+            space_id: aspace.id,
+            va: va_install,
+        };
+        let plan = aspace
+            .plan_page_fault(va_install, write_fault, Default::default())
+            .ok()
+            .unwrap();
+        let prepared = AddrSpace::prepare_page_fault(plan).ok().unwrap();
+        let owner = prepared.materialization.owner().unwrap();
+        assert_eq!(owner.transition, PteOwnerTransition::Installed);
+        let new_page = owner.page.clone();
+
+        let mut attempt = prepared.into_apply_attempt();
+        let fail = FaultSlotFinishFailureGuard::arm();
+        let outcome = aspace.apply_prepared_page_fault(&mut attempt);
+        fail.assert_triggered();
+        assert!(matches!(
+            outcome,
+            PageFaultApplyOutcome::Cancel(FaultResult::Retry)
+        ));
+        assert!(matches!(
+            aspace.pt.query(va_install),
+            Err(PagingError::NotMapped)
+        ));
+        assert!(!aspace.mapping_slots.contains_key(&key_install));
+        assert!(new_page.rmap.is_empty());
+        assert_eq!(new_page.mapping_refs(), 0);
+        assert_eq!(aspace.pending_retired_page_table_reclaims(), 0);
+        assert!(!aspace.mutation_gate.needs_repair());
+        attempt.cancel().unwrap();
+
+        assert!(matches!(
+            aspace.handle_page_fault_result(va_install, write_fault),
+            FaultResult::Handled
+        ));
+        assert!(
+            aspace
+                .pt
+                .query(va_install)
+                .unwrap()
+                .1
+                .contains(MappingFlags::WRITE)
+        );
+
+        // 2. Replaced (COW) fault publication failure: production rollback must
+        // restore the original PTE preimage, detach the replacement page, and keep
+        // the previous slot intact in `mapping_slots` and `previous.page.rmap`.
+        let key_replace = MappingSlotKey {
+            space_id: aspace.id,
+            va: va_replace,
+        };
+        assert!(matches!(
+            aspace.handle_page_fault_result(va_replace, write_fault),
+            FaultResult::Handled
+        ));
+        aspace.write(va_replace, &[0x5c]).unwrap();
+        let prev_slot = aspace.mapping_slots.get(&key_replace).unwrap().clone();
+        let prev_page = prev_slot.page.clone();
+        let child = aspace.try_clone().unwrap();
+        let (prev_paddr, prev_flags, prev_size) = aspace.pt.query(va_replace).unwrap();
+        assert_eq!(prev_paddr, prev_page.frame().paddr());
+        assert_eq!(prev_size, PAGE_SIZE_4K);
+        assert!(!prev_flags.contains(MappingFlags::WRITE));
+        assert_eq!(prev_page.mapping_refs(), 2);
+
+        let plan = aspace
+            .plan_page_fault(va_replace, write_fault, Default::default())
+            .ok()
+            .unwrap();
+        let prepared = AddrSpace::prepare_page_fault(plan).ok().unwrap();
+        let owner = prepared.materialization.owner().unwrap();
+        assert_eq!(owner.transition, PteOwnerTransition::Replaced);
+        let replacement_page = owner.page.clone();
+        assert!(!Arc::ptr_eq(&prev_page, &replacement_page));
+
+        let mut attempt = prepared.into_apply_attempt();
+        let fail = FaultSlotFinishFailureGuard::arm();
+        let outcome = aspace.apply_prepared_page_fault(&mut attempt);
+        fail.assert_triggered();
+        assert!(matches!(
+            outcome,
+            PageFaultApplyOutcome::Cancel(FaultResult::Retry)
+        ));
+        assert_eq!(
+            aspace.pt.query(va_replace).unwrap(),
+            (prev_paddr, prev_flags, prev_size)
+        );
+        let retained_slot = aspace.mapping_slots.get(&key_replace).unwrap();
+        assert!(Arc::ptr_eq(retained_slot, &prev_slot));
+        assert_eq!(retained_slot.state(), SlotState::Present);
+        assert_eq!(prev_page.mapping_refs(), 2);
+        assert!(prev_page.rmap.snapshot().contains(&key_replace));
+        assert_eq!(replacement_page.mapping_refs(), 0);
+        assert!(replacement_page.rmap.is_empty());
+        assert_eq!(aspace.pending_retired_page_table_reclaims(), 0);
+        assert!(!aspace.mutation_gate.needs_repair());
+        attempt.cancel().unwrap();
+
+        assert!(matches!(
+            aspace.handle_page_fault_result(va_replace, write_fault),
+            FaultResult::Handled
+        ));
+        let (cow_paddr, cow_flags, _) = aspace.pt.query(va_replace).unwrap();
+        assert_ne!(cow_paddr, prev_paddr);
+        assert!(cow_flags.contains(MappingFlags::WRITE));
+        assert_eq!(prev_page.mapping_refs(), 1);
+        child.lock().reset_uninstalled_for_loader().unwrap();
+
+        // 3. Updated write fault on a LazyFree page failing at finish: production
+        // rollback must restore the read-only PTE preimage and restore LazyFree.
+        let key_lazy = MappingSlotKey {
+            space_id: aspace.id,
+            va: va_lazy,
+        };
+        assert!(matches!(
+            aspace.handle_page_fault_result(va_lazy, write_fault),
+            FaultResult::Handled
+        ));
+        let lazy_slot = aspace.mapping_slots.get(&key_lazy).unwrap().clone();
+        let lazy_page = lazy_slot.page.clone();
+        aspace.mark_lazy_free(va_lazy, PAGE_SIZE_4K).unwrap();
+        let (lazy_paddr, lazy_ro_flags, lazy_size) = aspace.pt.query(va_lazy).unwrap();
+        assert_eq!(lazy_paddr, lazy_page.frame().paddr());
+        assert_eq!(lazy_size, PAGE_SIZE_4K);
+        assert!(!lazy_ro_flags.contains(MappingFlags::WRITE));
+        assert_eq!(lazy_page.state(), PageState::LazyFree);
+
+        let plan = aspace
+            .plan_page_fault(va_lazy, write_fault, Default::default())
+            .ok()
+            .unwrap();
+        let prepared = AddrSpace::prepare_page_fault(plan).ok().unwrap();
+        let owner = prepared.materialization.owner().unwrap();
+        assert_eq!(owner.transition, PteOwnerTransition::Updated);
+        assert!(Arc::ptr_eq(&owner.page, &lazy_page));
+
+        let mut attempt = prepared.into_apply_attempt();
+        let fail = FaultSlotFinishFailureGuard::arm();
+        let outcome = aspace.apply_prepared_page_fault(&mut attempt);
+        fail.assert_triggered();
+        assert!(matches!(
+            outcome,
+            PageFaultApplyOutcome::Cancel(FaultResult::Retry)
+        ));
+        assert_eq!(
+            aspace.pt.query(va_lazy).unwrap(),
+            (lazy_paddr, lazy_ro_flags, lazy_size)
+        );
+        assert_eq!(lazy_page.state(), PageState::LazyFree);
+        assert!(Arc::ptr_eq(
+            aspace.mapping_slots.get(&key_lazy).unwrap(),
+            &lazy_slot
+        ));
+        assert_eq!(lazy_page.mapping_refs(), 1);
+        assert_eq!(lazy_page.rmap.snapshot(), alloc::vec![key_lazy]);
+        assert_eq!(aspace.pending_retired_page_table_reclaims(), 0);
+        assert!(!aspace.mutation_gate.needs_repair());
+        attempt.cancel().unwrap();
+
+        assert!(matches!(
+            aspace.handle_page_fault_result(va_lazy, write_fault),
+            FaultResult::Handled
+        ));
+        assert_eq!(lazy_page.state(), PageState::Present);
+        assert!(
+            aspace
+                .pt
+                .query(va_lazy)
+                .unwrap()
+                .1
+                .contains(MappingFlags::WRITE)
+        );
+        assert!(!aspace.mutation_gate.needs_repair());
+
+        aspace.reset_uninstalled_for_loader().unwrap();
+    }
+
+    #[cfg(axtest)]
+    #[axtest::axtest]
+    fn protect_mapping_slots_ignores_stale_rmap_and_rejects_bad_state() {
+        use alloc::vec::Vec;
+
+        use ax_fs_ng::vfs::FileFlags;
+        use ax_runtime::hal::trap::PageFaultFlags;
+
+        use super::{
+            AddrSpace, FaultResult, MappingFlags, MappingOperation, MappingPermissions,
+            MappingSlotKey, PagingError, StarryError,
+        };
+
+        let cache = create_test_cached_file("protect-stale-rmap", 0x3c, 1);
+        let start = VirtAddr::from(0x7600_0000);
+        let va_unmap = start;
+        let va_replace = start + PAGE_SIZE_4K;
+        let va_live = start + PAGE_SIZE_4K * 2;
+        let flags = MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER;
+        let write_fault = PageFaultFlags::WRITE | PageFaultFlags::USER;
+        let mut aspace = AddrSpace::new_empty(start, PAGE_SIZE_4K * 3).unwrap();
+
+        for va in [va_unmap, va_replace, va_live] {
+            aspace
+                .map(
+                    va,
+                    PAGE_SIZE_4K,
+                    flags,
+                    false,
+                    MappingOperation::new_file(
+                        va,
+                        cache.clone(),
+                        FileFlags::READ | FileFlags::WRITE,
+                        0,
+                        true,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            assert!(matches!(
+                aspace.handle_page_fault_result(va, write_fault),
+                FaultResult::Handled
+            ));
+        }
+
+        let key_unmap = MappingSlotKey {
+            space_id: aspace.id,
+            va: va_unmap,
+        };
+        let key_replace = MappingSlotKey {
+            space_id: aspace.id,
+            va: va_replace,
+        };
+        let key_live = MappingSlotKey {
+            space_id: aspace.id,
+            va: va_live,
+        };
+        let shared_page = aspace.mapping_slots.get(&key_live).unwrap().page.clone();
+        let shared_paddr = shared_page.frame().paddr();
+        assert!(Arc::ptr_eq(
+            &aspace.mapping_slots.get(&key_unmap).unwrap().page,
+            &shared_page
+        ));
+        assert!(Arc::ptr_eq(
+            &aspace.mapping_slots.get(&key_replace).unwrap().page,
+            &shared_page
+        ));
+        assert_eq!(shared_page.mapping_refs(), 3);
+
+        // Capture a real rmap snapshot before concurrent unmap and MAP_FIXED-style
+        // replacement make two of its three entries stale.
+        let stale_snapshot = shared_page.rmap.snapshot();
+        assert_eq!(stale_snapshot.len(), 3);
+        assert!(stale_snapshot.contains(&key_unmap));
+        assert!(stale_snapshot.contains(&key_replace));
+        assert!(stale_snapshot.contains(&key_live));
+
+        aspace.unmap(va_unmap, PAGE_SIZE_4K).unwrap();
+        aspace
+            .map_with_permissions_replace(
+                va_replace,
+                PAGE_SIZE_4K,
+                MappingPermissions {
+                    current: flags,
+                    reported: flags,
+                    maximum: flags,
+                },
+                true,
+                MappingOperation::new_alloc(va_replace, PAGE_SIZE_4K, "[replace-stale-rmap]"),
+                true,
+            )
+            .unwrap();
+        let replacement_page = aspace.mapping_slots.get(&key_replace).unwrap().page.clone();
+        let replacement_paddr = replacement_page.frame().paddr();
+        assert!(!Arc::ptr_eq(&replacement_page, &shared_page));
+        assert!(
+            aspace
+                .pt
+                .query(va_replace)
+                .unwrap()
+                .1
+                .contains(MappingFlags::WRITE)
+        );
+
+        let pages: Vec<_> = stale_snapshot
+            .iter()
+            .map(|&key| (key, shared_page.clone()))
+            .collect();
+        aspace.protect_mapping_slots(&pages).unwrap();
+        aspace
+            .protect_mapping_slot(key_unmap, &shared_page)
+            .unwrap();
+        aspace
+            .protect_mapping_slot(key_replace, &shared_page)
+            .unwrap();
+
+        assert!(matches!(
+            aspace.pt.query(va_unmap),
+            Err(PagingError::NotMapped)
+        ));
+        let (live_paddr, live_flags, live_size) = aspace.pt.query(va_live).unwrap();
+        assert_eq!(live_paddr, shared_paddr);
+        assert_eq!(live_size, PAGE_SIZE_4K);
+        assert!(!live_flags.contains(MappingFlags::WRITE));
+
+        let (rep_paddr, rep_flags, rep_size) = aspace.pt.query(va_replace).unwrap();
+        assert_eq!(rep_paddr, replacement_paddr);
+        assert_eq!(rep_size, PAGE_SIZE_4K);
+        assert!(rep_flags.contains(MappingFlags::WRITE));
+        assert!(Arc::ptr_eq(
+            &aspace.mapping_slots.get(&key_replace).unwrap().page,
+            &replacement_page
+        ));
+        assert!(!aspace.mutation_gate.needs_repair());
+
+        // Real corruptions (non-Present live slot or latched needs_repair) must
+        // never be swallowed as stale entries.
+        let live_slot = aspace.mapping_slots.get(&key_live).unwrap().clone();
+        assert!(live_slot.detach_after_graph_replace());
+        assert!(matches!(
+            aspace.protect_mapping_slot(key_live, &shared_page),
+            Err(StarryError::BadState)
+        ));
+        assert!(matches!(
+            aspace.protect_mapping_slots(&pages),
+            Err(StarryError::BadState)
+        ));
+        assert!(live_slot.restore_after_graph_replace());
+
+        aspace.mutation_gate.mark_needs_repair();
+        assert!(matches!(
+            aspace.protect_mapping_slot(key_unmap, &shared_page),
+            Err(StarryError::BadState)
+        ));
+        assert!(matches!(
+            aspace.protect_mapping_slots(&pages),
+            Err(StarryError::BadState)
+        ));
+
+        aspace.reset_uninstalled_for_loader().unwrap();
     }
 }

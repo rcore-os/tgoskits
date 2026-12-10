@@ -8198,7 +8198,6 @@ dependencies = [
  "media-uvc",
  "num_enum",
  "ouroboros",
- "page-table-generic",
  "rand 0.10.3",
  "rbpf",
  "rdif-audio",
