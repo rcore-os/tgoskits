@@ -99,7 +99,7 @@
  *    [S13] MSG_MORE 超限 — EMSGSIZE
  *    [S14] MSG_MORE flush 超限 — EMSGSIZE + cork 保留
  *    [S15] cork 收尾不再指定目标 — 继续使用首段地址
- *    [S16] Unix 数据报发往未绑定的抽象地址 — ECONNREFUSED
+ *    [S16] Unix 抽象地址按套接字类型查找与释放
  *
  *  recvfrom (7):
  *    [R1] 基本 UDP recvfrom — 接收带源地址
@@ -853,26 +853,101 @@ static void test_s15_sendto_msg_more_flush_no_dest(void)
     close(server);
 }
 
-/* [S16] A Unix datagram sent to an unbound abstract address is refused. */
-static void test_s16_sendto_unbound_unix_abstract(void)
+static void check_unix_dgram_send_error(int fd, struct sockaddr_un *dst, socklen_t len,
+                                       int expected, const char *scenario)
+{
+    printf("  AF_UNIX datagram destination: %s\n", scenario);
+    char byte = 'x';
+    struct iovec iov = {.iov_base = &byte, .iov_len = sizeof(byte)};
+    struct mmsghdr message = {
+        .msg_hdr = {.msg_name = dst, .msg_namelen = len, .msg_iov = &iov, .msg_iovlen = 1},
+    };
+    CHECK_ERR(syscall(SYS_sendto, fd, &byte, sizeof(byte), 0, dst, len),
+              expected, "sendto reports the explicit destination error");
+    CHECK_ERR(syscall(SYS_sendmsg, fd, &message.msg_hdr, 0),
+              expected, "sendmsg reports the explicit destination error");
+    CHECK_ERR(syscall(SYS_sendmmsg, fd, &message, 1, 0),
+              expected, "sendmmsg reports the first message's destination error");
+}
+
+static void check_unix_dgram_sendmmsg_prefix(int sender, int receiver,
+                                            struct sockaddr_un *dst, socklen_t len)
+{
+    struct sockaddr_un missing = *dst;
+    /* Extend the abstract name by one byte so only the first target is bound. */
+    missing.sun_path[len - offsetof(struct sockaddr_un, sun_path)] = 'b';
+    char payload = 'y';
+    struct iovec iov = {.iov_base = &payload, .iov_len = sizeof(payload)};
+    struct mmsghdr batch[] = {
+        {.msg_hdr = {.msg_name = dst, .msg_namelen = len, .msg_iov = &iov, .msg_iovlen = 1}},
+        {.msg_hdr = {.msg_name = &missing, .msg_namelen = len + 1, .msg_iov = &iov, .msg_iovlen = 1},
+         .msg_len = 99},
+    };
+    CHECK_RET(syscall(SYS_sendmmsg, sender, batch, 2, 0), 1,
+              "sendmmsg returns the completed prefix when the second target is unbound");
+    CHECK(batch[0].msg_len == 1 && batch[1].msg_len == 99,
+          "sendmmsg only writes the length of the completed message");
+    char byte = 0;
+    CHECK_RET(recv(receiver, &byte, sizeof(byte), MSG_DONTWAIT), 1,
+              "the receiver gets the completed message");
+    CHECK(byte == payload, "the completed message payload matches");
+    CHECK_ERR(recv(receiver, &byte, sizeof(byte), MSG_DONTWAIT), EAGAIN,
+              "the failed message was not delivered to the first destination");
+}
+
+/* [S16] Abstract bindings with the same name are independent across socket types. */
+static void test_s16_unix_abstract_socket_types(void)
 {
     char name[] = "/tmp/starry-sendto-XXXXXX";
     char *created = mkdtemp(name);
     CHECK(created != NULL, "allocate a unique name for the abstract destination");
     if (created == NULL) return;
 
-    int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
-    CHECK(fd >= 0, "create an AF_UNIX datagram socket");
-    if (fd >= 0) {
-        struct sockaddr_un dst = {.sun_family = AF_UNIX};
-        /* Include the leading NUL, but not the name's terminating NUL. */
-        memcpy(dst.sun_path + 1, name, sizeof(name) - 1);
-        socklen_t len = offsetof(struct sockaddr_un, sun_path) + sizeof(name);
-        CHECK_ERR(syscall(SYS_sendto, fd, "x", (size_t)1, 0, &dst, len),
-                  ECONNREFUSED, "sendto to an unbound abstract address returns ECONNREFUSED");
-        close(fd);
-    }
+    struct sockaddr_un dst = {.sun_family = AF_UNIX};
+    /* Include the leading NUL, but not the name's terminating NUL. */
+    memcpy(dst.sun_path + 1, name, sizeof(name) - 1);
+    socklen_t len = offsetof(struct sockaddr_un, sun_path) + sizeof(name);
 
+    int sender = socket(AF_UNIX, SOCK_DGRAM, 0);
+    int stream = -1;
+    int receiver = -1;
+    CHECK(sender >= 0, "create an AF_UNIX datagram sender");
+    if (sender < 0) goto out;
+    struct sockaddr_un pathname = {.sun_family = AF_UNIX};
+    snprintf(pathname.sun_path, sizeof(pathname.sun_path), "%s/socket", name);
+    socklen_t path_len = offsetof(struct sockaddr_un, sun_path) + strlen(pathname.sun_path) + 1;
+    check_unix_dgram_send_error(sender, &pathname, path_len, ENOENT, "missing pathname");
+    check_unix_dgram_send_error(sender, &dst, len, ECONNREFUSED, "unbound abstract name");
+
+    stream = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(stream >= 0, "create an AF_UNIX stream socket");
+    if (stream < 0) goto out;
+    long ret = syscall(SYS_bind, stream, &dst, len);
+    CHECK_RET(ret, 0, "bind the abstract address as SOCK_STREAM");
+    if (ret < 0) goto out;
+    check_unix_dgram_send_error(sender, &dst, len, ECONNREFUSED, "stream-only abstract name");
+
+    receiver = socket(AF_UNIX, SOCK_DGRAM, 0);
+    CHECK(receiver >= 0, "create an AF_UNIX datagram receiver");
+    if (receiver < 0) goto out;
+    ret = syscall(SYS_bind, receiver, &dst, len);
+    CHECK_RET(ret, 0, "bind the same abstract address as SOCK_DGRAM");
+    if (ret < 0) goto out;
+    CHECK_RET(syscall(SYS_close, stream), 0, "release only the stream binding");
+    stream = -1;
+
+    CHECK_RET(syscall(SYS_sendto, sender, "x", (size_t)1, 0, &dst, len),
+              1, "datagram sendto succeeds after closing the same-name stream binding");
+    char byte = 0;
+    CHECK_RET(recv(receiver, &byte, sizeof(byte), MSG_DONTWAIT), 1,
+              "the same-name datagram receiver gets the message");
+    CHECK(byte == 'x', "the datagram payload matches");
+    check_unix_dgram_sendmmsg_prefix(sender, receiver, &dst, len);
+
+out:
+    if (receiver >= 0) close(receiver);
+    if (stream >= 0) close(stream);
+    if (sender >= 0) close(sender);
     CHECK_RET(rmdir(name), 0, "remove the temporary directory");
 }
 
@@ -1390,7 +1465,7 @@ int main(void)
     test_s13_sendto_msg_more_emsgsize();
     test_s14_sendto_msg_more_flush_overflow();
     test_s15_sendto_msg_more_flush_no_dest();
-    test_s16_sendto_unbound_unix_abstract();
+    test_s16_unix_abstract_socket_types();
 
     /* ---- recvfrom (7) ---- */
     test_r1_recvfrom_udp_basic();

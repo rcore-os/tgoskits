@@ -35,7 +35,7 @@ use crate::{
     CMsgData, NetError, NetResult, RecvFlags, RecvOptions, SendOptions, SocketAddrEx, SocketCmsg,
     general::GeneralOptions,
     options::{Configurable, GetSocketOption, SetSocketOption, UnixCredentials},
-    unix::{Transport, TransportOps, UnixSocketAddr, with_slot},
+    unix::{AbstractSocketKind, Transport, TransportOps, UnixSocketAddr, with_slot},
 };
 
 struct Packet {
@@ -204,6 +204,10 @@ impl DgramTransport {
     /// Create a new unconnected `SOCK_DGRAM` transport.
     pub fn new(credentials: impl Into<UnixCredentials>) -> Self {
         Self::new_typed(credentials.into(), 2) // SOCK_DGRAM
+    }
+
+    pub(super) fn is_seqpacket(&self) -> bool {
+        self.is_seqpacket
     }
 
     pub(super) fn wake_connected(&self) {
@@ -524,7 +528,7 @@ impl TransportOps for DgramTransport {
 
         let wake_poll = if let Some(addr) = options.to.clone() {
             let addr = addr.into_unix()?;
-            with_slot(&addr, |slot| {
+            with_slot(&addr, AbstractSocketKind::Datagram, |slot| {
                 if let Some(bind) = slot.dgram.lock().as_ref() {
                     if bind.receive_credentials.load(Ordering::Acquire)
                         && let Some(credentials) = sender_credentials.clone()

@@ -355,30 +355,74 @@ static int test_connect_errno_matrix(void)
     TEST_DONE();
 }
 
-static int test_unix_connect_missing_address(void)
+static void check_unix_connect_type(int type, const struct sockaddr_un *path,
+                                   const struct sockaddr_un *abstract, socklen_t len)
 {
-    TEST_START("G. AF_UNIX connect distinguishes missing pathname and abstract peer");
+    int client = socket(AF_UNIX, type, 0);
+    int other = -1;
+    int peer = -1;
+    CHECK(client >= 0, "create an AF_UNIX client");
+    if (client < 0) return;
+    CHECK_ERR(syscall(SYS_connect, client, path, len), ENOENT,
+              "connect to a missing pathname returns ENOENT");
+    CHECK_ERR(syscall(SYS_connect, client, abstract, len), ECONNREFUSED,
+              "connect to an unbound abstract address returns ECONNREFUSED");
+
+    int other_type = type == SOCK_STREAM ? SOCK_DGRAM : SOCK_STREAM;
+    other = socket(AF_UNIX, other_type, 0);
+    CHECK(other >= 0, "create a socket of a different type");
+    if (other < 0) goto out;
+    long ret = syscall(SYS_bind, other, abstract, len);
+    CHECK_RET(ret, 0, "bind the abstract address as a different type");
+    if (ret != 0) goto out;
+    CHECK_ERR(syscall(SYS_connect, client, abstract, len), ECONNREFUSED,
+              "connect refuses an abstract address bound only by another type");
+
+    peer = socket(AF_UNIX, type, 0);
+    CHECK(peer >= 0, "create a socket of the requested type");
+    if (peer < 0) goto out;
+    ret = syscall(SYS_bind, peer, abstract, len);
+    CHECK_RET(ret, 0, "bind the same abstract address as the requested type");
+    if (ret != 0) goto out;
+    if (type != SOCK_DGRAM) {
+        ret = listen(peer, 1);
+        CHECK_RET(ret, 0, "listen on the matching abstract socket");
+        if (ret != 0) goto out;
+    }
+    CHECK_RET(syscall(SYS_connect, client, abstract, len), 0,
+              "connect succeeds when an abstract peer of the requested type exists");
+
+out:
+    if (peer >= 0) close(peer);
+    if (other >= 0) close(other);
+    close(client);
+}
+
+static int test_unix_connect_addresses(void)
+{
+    TEST_START("G. AF_UNIX connect resolves abstract addresses by socket type");
 
     char dir[] = "/tmp/starry-connect-XXXXXX";
     char *created = mkdtemp(dir);
     CHECK(created != NULL, "create a private directory for the missing pathname");
     if (created == NULL) { TEST_DONE(); }
 
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    CHECK(fd >= 0, "create AF_UNIX stream socket");
-    if (fd >= 0) {
-        struct sockaddr_un path = {.sun_family = AF_UNIX};
-        snprintf(path.sun_path, sizeof(path.sun_path), "%s/socket", dir);
-        socklen_t len = offsetof(struct sockaddr_un, sun_path) + strlen(path.sun_path) + 1;
-        CHECK_ERR(syscall(SYS_connect, fd, &path, len), ENOENT,
-                  "connect to a missing pathname returns ENOENT");
+    struct sockaddr_un path = {.sun_family = AF_UNIX};
+    struct sockaddr_un abstract = {.sun_family = AF_UNIX};
+    snprintf(path.sun_path, sizeof(path.sun_path), "%s/socket", dir);
+    size_t name_len = strlen(path.sun_path);
+    /* The leading NUL replaces the pathname's terminating NUL in the length. */
+    memcpy(abstract.sun_path + 1, path.sun_path, name_len);
+    socklen_t len = offsetof(struct sockaddr_un, sun_path) + name_len + 1;
 
-        struct sockaddr_un abstract = {.sun_family = AF_UNIX};
-        /* The leading NUL replaces the pathname's terminating NUL in the length. */
-        memcpy(abstract.sun_path + 1, path.sun_path, strlen(path.sun_path));
-        CHECK_ERR(syscall(SYS_connect, fd, &abstract, len), ECONNREFUSED,
-                  "connect to an unbound abstract address returns ECONNREFUSED");
-        close(fd);
+    const struct { int type; const char *name; } cases[] = {
+        {SOCK_STREAM, "SOCK_STREAM"},
+        {SOCK_DGRAM, "SOCK_DGRAM"},
+        {SOCK_SEQPACKET, "SOCK_SEQPACKET"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        printf("  AF_UNIX connect: %s\n", cases[i].name);
+        check_unix_connect_type(cases[i].type, &path, &abstract, len);
     }
 
     CHECK_RET(rmdir(dir), 0, "remove the private directory");
@@ -398,7 +442,7 @@ int main(void)
     fail |= test_blocking_connect_and_eisconn();
     fail |= test_blocking_connect_refused();
     fail |= test_connect_errno_matrix();
-    fail |= test_unix_connect_missing_address();
+    fail |= test_unix_connect_addresses();
     printf("\n==== test-nonblock-connect 汇总: %s ====\n", fail ? "FAIL" : "PASS");
     return fail;
 }
