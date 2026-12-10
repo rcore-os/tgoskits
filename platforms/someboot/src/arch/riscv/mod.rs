@@ -25,6 +25,23 @@ mod trap;
 pub(crate) use efi::handoff::{retire_boot_page_tables, take_over_traps};
 pub(crate) use entry::_secondary_entry;
 pub(crate) use paging::visit_boot_mappings;
+
+/// Selects the firmware-provided FDT or falls back to the embedded board blob.
+///
+/// Call after relocation: the embedded blob pointer is a linked address while
+/// `FDT_ADDR` holds a physical address.
+pub(crate) fn select_boot_fdt(fdt_addr: usize) -> usize {
+    if fdt_addr != 0 {
+        return fdt_addr;
+    }
+    let blob = addrspace::BUILTIN_DTB;
+    if blob.is_empty() {
+        return 0;
+    }
+    (blob.as_ptr() as usize)
+        .wrapping_sub(crate::consts::VM_LOAD_ADDRESS)
+        .wrapping_add(crate::consts::KERNEL_LOAD_ADDRESS)
+}
 pub use relocate::apply as relocate;
 
 use crate::{
