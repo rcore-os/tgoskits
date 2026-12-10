@@ -77,13 +77,14 @@ impl DirNode {
     /// this step needs neither a backend lookup nor a strong cache owner.
     pub(crate) fn reserve_ancestor_slots<'a>(
         &self,
-        edges: impl ExactSizeIterator<Item = (&'a DirEntry, ValidatedName<'a>, &'a DirEntry)>,
+        edges: impl Iterator<Item = (&'a DirEntry, ValidatedName<'a>, &'a DirEntry)>,
     ) -> Result<Vec<SlotReservation<'a>>, TerminalSlotError> {
         let gate = self
             .ordered_names
             .as_ref()
             .ok_or(TerminalSlotError::Unsupported)?;
-        let mut prepared = Vec::with_capacity(edges.len());
+        let mut prepared = Vec::with_capacity(edges.size_hint().0);
+        let mut seen_slots = HashSet::new();
         for (parent, name, child) in edges {
             let directory = parent.as_dir().map_err(TerminalSlotError::Rejected)?;
             if !directory
@@ -94,16 +95,15 @@ impl DirNode {
             {
                 return Err(TerminalSlotError::Unsupported);
             }
-            prepared.push((
-                directory,
-                parent,
-                name,
-                child,
+            // Keep each observation for the validation pass; only the
+            // logical reservation is shared between repeated visits.
+            let reservation = seen_slots.insert((parent.id(), name)).then(|| {
                 Box::new(ReservedName {
                     name: name.as_str().to_owned(),
                     next: None,
-                }),
-            ));
+                })
+            });
+            prepared.push((directory, parent, name, child, reservation));
         }
 
         let mut reservations = Vec::with_capacity(prepared.len());
@@ -132,11 +132,13 @@ impl DirNode {
                 return Err(TerminalSlotError::Rejected(VfsError::ResourceBusy));
             }
         }
-        for (directory, _, name, _, mut reservation) in prepared {
-            let mut cache = directory.cache.lock();
-            reservation.next = cache.reservations.take();
-            cache.reservations = Some(reservation);
-            reservations.push(SlotReservation { directory, name });
+        for (directory, _, name, _, reservation) in prepared {
+            if let Some(mut reservation) = reservation {
+                let mut cache = directory.cache.lock();
+                reservation.next = cache.reservations.take();
+                cache.reservations = Some(reservation);
+                reservations.push(SlotReservation { directory, name });
+            }
         }
         drop(names);
         Ok(reservations)

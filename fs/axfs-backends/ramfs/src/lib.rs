@@ -787,6 +787,10 @@ impl SymlinkOps for MemoryNode {
             _ => Err(VfsError::InvalidInput),
         }
     }
+
+    fn has_immutable_target(&self) -> bool {
+        self.fs.ordered_names.is_some()
+    }
 }
 
 impl RegularFileOps for MemoryNode {

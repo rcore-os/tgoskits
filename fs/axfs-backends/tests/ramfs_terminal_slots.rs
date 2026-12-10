@@ -5,8 +5,8 @@ use axfs_backends::memory::tmpfs;
 use axfs_ng_vfs::{
     AccessPolicy, AllowAllPolicy, CreateAttr, CreateSpec, DentryPosition, DetachedMount, Location,
     MountNamespace, MountOptions, Mountpoint, NodePermission, ObservedUnlinkError, PinnedLocation,
-    TerminalAncestor, TerminalSlotError, UnlinkOutcome, UnmountKind, VfsDomain, VfsError,
-    VfsResult,
+    TerminalAncestor, TerminalComponent, TerminalPathScope, TerminalPathStep, TerminalSlotError,
+    UnlinkOutcome, UnmountKind, VfsDomain, VfsError, VfsResult,
 };
 use axfs_ramfs::{MemoryFs, MemoryKind};
 
@@ -85,6 +85,113 @@ fn observed_unlink_selects_the_exact_backing_binding() {
         root.unlink_observed("covered", &backing, true),
         Ok(UnlinkOutcome::Removed(Ok(())))
     ));
+}
+
+#[test]
+fn relative_link_walk_reserves_its_bindings_through_terminal_creation() {
+    use core::cell::Cell;
+
+    let root = Mountpoint::new_root(&tmpfs()).root_location();
+    let a = root.create("a", CreateSpec::Directory, ATTR).unwrap();
+    let b = a.create("b", CreateSpec::Directory, ATTR).unwrap();
+    let stay = root
+        .create("stay", CreateSpec::Symlink { target: "." }, ATTR)
+        .unwrap();
+    let link = root
+        .create("link", CreateSpec::Symlink { target: "a/b" }, ATTR)
+        .unwrap();
+    let namespace = MountNamespace::from_location(&root);
+    let scope = TerminalPathScope::namespace_root(&namespace, &root, "stay/stay/link/new").unwrap();
+    let follow = |name, expected: &Location| {
+        let component = TerminalComponent::lookup(&root, name).unwrap();
+        assert!(component.location().ptr_eq(expected));
+        component.read_ordinary_symlink(&scope).unwrap().unwrap()
+    };
+    let first = follow("stay", &stay);
+    let second = follow("stay", &stay);
+    let target = follow("link", &link);
+    assert_eq!(first.target(), ".");
+    assert_eq!(target.target(), "a/b");
+    let mut names = target.target().split('/');
+    let first_dir = TerminalComponent::lookup(&root, names.next().unwrap())
+        .unwrap()
+        .into_directory_edge()
+        .unwrap();
+    let second_dir = TerminalComponent::lookup(first_dir.child(), names.next().unwrap())
+        .unwrap()
+        .into_directory_edge()
+        .unwrap();
+    assert!(second_dir.child().ptr_eq(&b));
+    let trace = [
+        TerminalPathStep::Follow(first),
+        TerminalPathStep::Follow(second),
+        TerminalPathStep::Follow(target),
+        TerminalPathStep::Descend(first_dir),
+        TerminalPathStep::Descend(second_dir),
+    ];
+    let observed = |name| namespace.terminal_observation(&b, name, None).unwrap();
+    let no_policy = ParentPolicy(|_: &Location, _: NodePermission| {
+        panic!("a different suffix or request cannot reach mutation policy")
+    });
+    assert_eq!(
+        observed("other")
+            .with_path_steps(&scope, &trace)
+            .create_missing(ATTR, &no_policy)
+            .unwrap_err(),
+        TerminalSlotError::Reobserve,
+    );
+    let other_scope =
+        TerminalPathScope::namespace_root(&namespace, &root, "stay/stay/link/new").unwrap();
+    assert_eq!(
+        observed("new")
+            .with_path_steps(&other_scope, &trace)
+            .create_missing(ATTR, &no_policy)
+            .unwrap_err(),
+        TerminalSlotError::Reobserve,
+    );
+    root.rename("link", &root, "renamed").unwrap();
+    assert_eq!(
+        observed("new")
+            .with_path_steps(&scope, &trace)
+            .create_missing(ATTR, &no_policy)
+            .unwrap_err(),
+        TerminalSlotError::Reobserve,
+    );
+    assert!(matches!(b.lookup_no_follow("new"), Err(VfsError::NotFound)));
+    root.rename("renamed", &root, "link").unwrap();
+
+    let calls = Cell::new(0);
+    let during_create = ParentPolicy(|parent: &Location, _: NodePermission| {
+        calls.set(calls.get() + 1);
+        assert!(parent.ptr_eq(&b));
+        assert_eq!(root.unlink("stay", false), Err(VfsError::ResourceBusy));
+        assert_eq!(root.unlink("link", false), Err(VfsError::ResourceBusy));
+        assert_eq!(
+            root.rename("a", &root, "moved"),
+            Err(VfsError::ResourceBusy)
+        );
+        assert!(matches!(
+            b.create("new", CreateSpec::Regular, ATTR),
+            Err(VfsError::ResourceBusy)
+        ));
+        Ok(())
+    });
+    let installed = observed("new")
+        .with_path_steps(&scope, &trace)
+        .create_missing(ATTR, &during_create)
+        .unwrap();
+    assert_eq!(calls.get(), 1);
+    assert!(
+        installed
+            .location()
+            .ptr_eq(&b.lookup_no_follow("new").unwrap())
+    );
+    assert!(matches!(
+        b.lookup_no_follow("other"),
+        Err(VfsError::NotFound)
+    ));
+    root.unlink("stay", false).unwrap();
+    root.unlink("link", false).unwrap();
 }
 
 #[test]

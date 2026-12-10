@@ -4,7 +4,7 @@ use hashbrown::HashSet;
 
 use super::{
     Arc, HashMap, Location, MountAnchor, MountNamespace, Mountpoint, ReferenceKey,
-    TerminalAncestor, TerminalSlotError, TopologyUpdate, Vec,
+    TerminalSlotError, TopologyUpdate, Vec, terminal::TerminalBinding,
 };
 use crate::{DentryId, DentryPosition, VfsError, VfsResult};
 
@@ -159,7 +159,7 @@ impl TerminalRelations {
         parent: &Location,
         name: &str,
         expected: Option<&Location>,
-        ancestors: &[TerminalAncestor<'_>],
+        bindings: &[TerminalBinding<'_>],
         start: Option<TerminalStartRelation<'_>>,
         topology: &mut TopologyUpdate<'_>,
     ) -> Result<Self, TerminalSlotError> {
@@ -248,8 +248,7 @@ impl TerminalRelations {
                 return Err(TerminalSlotError::Reobserve);
             }
         }
-        for edge in ancestors {
-            let (parent, name, child) = edge.slot();
+        for &(parent, name, child) in bindings {
             let key = child.mount_key();
             let name: Arc<str> = name.as_str().into();
             let legacy = ReferenceKey::LegacySlot(Some(parent.entry().id()), name.clone());
@@ -270,6 +269,8 @@ impl TerminalRelations {
             mount.clone(),
             CoverSlot::Name(parent.entry().id(), terminal_name),
         ));
+        let mut seen_covers = HashSet::new();
+        covers.retain(|(mount, slot)| seen_covers.insert((Arc::as_ptr(mount), slot.clone())));
 
         // A pending writer conflicts with the validated relation; a change in
         // the relation itself has already returned Reobserve above.

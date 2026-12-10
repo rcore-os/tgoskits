@@ -134,6 +134,12 @@ pub enum XattrSetMode {
 /// Reads the target stored by a symbolic-link inode.
 pub trait SymlinkOps: NodeOps {
     fn read_link(&self) -> VfsResult<String>;
+
+    /// Whether a successful ordinary `read_link` returns a target that cannot
+    /// change for as long as this backing object lives.
+    fn has_immutable_target(&self) -> bool {
+        false
+    }
 }
 
 /// Special inode kinds whose open semantics are assigned by the operating system.

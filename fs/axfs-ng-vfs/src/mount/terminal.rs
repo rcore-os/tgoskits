@@ -1,6 +1,6 @@
 //! Single-parent name validation for an already resolved terminal component.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{borrow::Cow, sync::Arc, vec::Vec};
 
 use hashbrown::HashSet;
 
@@ -12,6 +12,9 @@ use crate::{
     AccessPolicy, CreateAttr, NodePermission, VfsError, VfsResult, node::SlotReservation,
     path::ValidatedName,
 };
+
+mod path_steps;
+pub use path_steps::{TerminalComponent, TerminalPathScope, TerminalPathStep, TerminalSymlink};
 
 /// Result classes for an operation on an observed terminal slot.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -38,7 +41,7 @@ pub enum TerminalSlotError {
 /// and the object returned by that lookup. This is evidence, not a pin.
 pub struct TerminalAncestor<'a> {
     parent: Location,
-    name: ValidatedName<'a>,
+    name: Cow<'a, str>,
     child: Location,
 }
 
@@ -67,7 +70,7 @@ impl<'a> TerminalAncestor<'a> {
         let edge = candidate.filter(|edge| {
             visible
                 .entry()
-                .is_ordered_backing_at(parent.entry(), edge.name.as_str())
+                .is_ordered_backing_at(parent.entry(), edge.name.as_ref())
         });
         Ok((visible, edge))
     }
@@ -83,7 +86,7 @@ impl<'a> TerminalAncestor<'a> {
         let candidate = (child.is_dir() && Arc::ptr_eq(parent.mountpoint(), child.mountpoint()))
             .then(|| Self {
                 parent: parent.clone(),
-                name,
+                name: Cow::Borrowed(name.as_str()),
                 child: child.clone(),
             });
         Ok((child, candidate))
@@ -94,10 +97,13 @@ impl<'a> TerminalAncestor<'a> {
         &self.child
     }
 
-    pub(super) fn slot(&self) -> (&Location, ValidatedName<'a>, &Location) {
-        (&self.parent, self.name, &self.child)
+    fn slot(&self) -> TerminalBinding<'_> {
+        let name = ValidatedName::parse(&self.name).expect("previously validated name");
+        (&self.parent, name, &self.child)
     }
 }
+
+pub(super) type TerminalBinding<'a> = (&'a Location, ValidatedName<'a>, &'a Location);
 
 /// A caller-selected and pinned directory whose direct cover slot was empty.
 /// This observation does not reserve the slot or authorize access.
@@ -107,6 +113,7 @@ pub struct TerminalStart<'a> {
     pinned: &'a PinnedLocation,
 }
 
+#[derive(Clone, Copy)]
 enum AncestorStart<'a> {
     MountRoot(&'a Location),
     NamespaceRoot(&'a Location),
@@ -124,7 +131,15 @@ impl<'a> AncestorStart<'a> {
 
 struct AncestorChain<'a> {
     start: AncestorStart<'a>,
-    edges: &'a [TerminalAncestor<'a>],
+    evidence: AncestorEvidence<'a>,
+}
+
+enum AncestorEvidence<'a> {
+    Direct(&'a [TerminalAncestor<'a>]),
+    Relative {
+        scope: &'a TerminalPathScope<'a>,
+        steps: &'a [TerminalPathStep<'a>],
+    },
 }
 
 struct ReservedTerminal<'a> {
@@ -212,7 +227,7 @@ impl<'a> TerminalObservation<'a> {
     ) -> Self {
         self.ancestors = Some(AncestorChain {
             start: AncestorStart::MountRoot(start),
-            edges,
+            evidence: AncestorEvidence::Direct(edges),
         });
         self
     }
@@ -229,7 +244,7 @@ impl<'a> TerminalObservation<'a> {
     ) -> Self {
         self.ancestors = Some(AncestorChain {
             start: AncestorStart::NamespaceRoot(start),
-            edges,
+            evidence: AncestorEvidence::Direct(edges),
         });
         self
     }
@@ -249,7 +264,24 @@ impl<'a> TerminalObservation<'a> {
     ) -> Self {
         self.ancestors = Some(AncestorChain {
             start: AncestorStart::Selected(start),
-            edges,
+            evidence: AncestorEvidence::Direct(edges),
+        });
+        self
+    }
+
+    /// Binds the terminal to one relative request that followed an ordinary
+    /// symlink. A walk without links can use the directory-only entry points.
+    /// The VFS matches the actual link expansions, original suffix and
+    /// terminal before policy or mutation. This does not replace search or
+    /// resolver policy checks in the walk.
+    pub fn with_path_steps(
+        mut self,
+        scope: &'a TerminalPathScope<'a>,
+        steps: &'a [TerminalPathStep<'a>],
+    ) -> Self {
+        self.ancestors = Some(AncestorChain {
+            start: scope.start,
+            evidence: AncestorEvidence::Relative { scope, steps },
         });
         self
     }
@@ -309,8 +341,21 @@ impl<'a> TerminalObservation<'a> {
         location: &Location,
     ) -> Result<ReservedTerminal<'_>, TerminalSlotError> {
         let chain = self.ancestors.as_ref();
-        if let Some(chain) = chain {
-            self.check_ancestor_chain(chain)?;
+        let bindings = match chain {
+            Some(chain) => self.check_ancestor_chain(chain)?,
+            None => Vec::new(),
+        };
+        let is_terminal = |parent: &Location, name: ValidatedName<'_>| {
+            parent.ptr_eq(self.parent) && name.as_str() == self.name.as_str()
+        };
+        // A repeated terminal binding is checked in order like every other
+        // step, but is reserved only once, by the terminal reservation.
+        for &(parent, name, child) in &bindings {
+            if is_terminal(parent, name)
+                && !self.expected.is_some_and(|expected| expected.ptr_eq(child))
+            {
+                return Err(TerminalSlotError::Reobserve);
+            }
         }
         let scoped = if matches!(
             chain.map(|chain| &chain.start),
@@ -322,26 +367,25 @@ impl<'a> TerminalObservation<'a> {
             // Check and reserve the namespace root before a name capability
             // rejection can send a stale observation to a compatibility path.
             // The topology lock is released before taking the name gate.
-            Some(self.pin_visible(location)?)
+            Some(self.pin_visible(location, &bindings)?)
         } else {
             None
         };
-        let ancestors = match chain {
-            Some(chain) => self
-                .parent
+        let ancestors = if bindings.is_empty() {
+            Vec::new()
+        } else {
+            self.parent
                 .entry()
                 .as_dir()
                 .map_err(TerminalSlotError::Rejected)?
-                .reserve_ancestor_slots(chain.edges.iter().map(|edge| {
-                    let (parent, name, child) = edge.slot();
-                    (parent.entry(), name, child.entry())
-                }))?,
-            None => Vec::new(),
+                .reserve_ancestor_slots(bindings.iter().filter_map(|&(parent, name, child)| {
+                    (!is_terminal(parent, name)).then_some((parent.entry(), name, child.entry()))
+                }))?
         };
         let slot = self.reserve()?;
         let (pin, relations) = match scoped {
             Some(pinned) => pinned,
-            None => self.pin_visible(location)?,
+            None => self.pin_visible(location, &bindings)?,
         };
         Ok(ReservedTerminal {
             _relations: relations,
@@ -351,7 +395,10 @@ impl<'a> TerminalObservation<'a> {
         })
     }
 
-    fn check_ancestor_chain(&self, chain: &AncestorChain<'_>) -> Result<(), TerminalSlotError> {
+    fn check_ancestor_chain<'b>(
+        &self,
+        chain: &'b AncestorChain<'_>,
+    ) -> Result<Vec<TerminalBinding<'b>>, TerminalSlotError> {
         let mount = self.parent.mountpoint();
         let start = chain.start.location();
         let eligible = match &chain.start {
@@ -363,12 +410,30 @@ impl<'a> TerminalObservation<'a> {
         if !eligible || !Arc::ptr_eq(mount, start.mountpoint()) {
             return Err(TerminalSlotError::Unsupported);
         }
+        match chain.evidence {
+            AncestorEvidence::Direct(edges) => self.check_direct_chain(start, edges),
+            AncestorEvidence::Relative { scope, steps } => {
+                if !core::ptr::eq(self.namespace, scope.namespace) {
+                    return Err(TerminalSlotError::Unsupported);
+                }
+                scope.check_steps(steps, self.parent, self.name)
+            }
+        }
+    }
+
+    fn check_direct_chain<'b>(
+        &self,
+        start: &Location,
+        edges: &'b [TerminalAncestor<'_>],
+    ) -> Result<Vec<TerminalBinding<'b>>, TerminalSlotError> {
+        let mount = self.parent.mountpoint();
         let filesystem = start.entry().filesystem();
         let mut previous = start;
         let mut seen = HashSet::new();
+        let mut bindings = Vec::with_capacity(edges.len());
         seen.insert(start.entry().id());
-        for edge in chain.edges {
-            let (parent, _, child) = edge.slot();
+        for edge in edges {
+            let (parent, name, child) = edge.slot();
             if !Arc::ptr_eq(mount, child.mountpoint())
                 || !core::ptr::addr_eq(filesystem, child.entry().filesystem())
             {
@@ -378,11 +443,12 @@ impl<'a> TerminalObservation<'a> {
                 return Err(TerminalSlotError::Reobserve);
             }
             previous = child;
+            bindings.push((parent, name, child));
         }
         if !previous.ptr_eq(self.parent) {
             return Err(TerminalSlotError::Reobserve);
         }
-        Ok(())
+        Ok(bindings)
     }
 
     fn reserve(&self) -> Result<SlotReservation<'_>, TerminalSlotError> {
@@ -423,6 +489,7 @@ impl<'a> TerminalObservation<'a> {
     fn pin_visible(
         &self,
         location: &Location,
+        bindings: &[TerminalBinding<'_>],
     ) -> Result<(PinnedLocation, TerminalRelations), TerminalSlotError> {
         let mount = location.mountpoint();
         let start = match self.ancestors.as_ref().map(|chain| &chain.start) {
@@ -448,7 +515,7 @@ impl<'a> TerminalObservation<'a> {
             self.parent,
             self.name.as_str(),
             self.expected,
-            self.ancestors.as_ref().map_or(&[], |chain| chain.edges),
+            bindings,
             start,
             &mut topology,
         )?;
