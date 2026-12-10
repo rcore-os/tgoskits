@@ -344,6 +344,7 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> VirtIoGpuDevice<H, T> {
             .iter()
             .map(|job| job.deadline)
             .chain(engine.image_jobs.iter().map(|job| job.deadline))
+            .chain(self.resource_teardown_deadline_ns())
             .min()
     }
 
@@ -502,6 +503,7 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> DisplayController for Virt
             .ok_or(DisplayError::Unsupported)?;
         if !self.lost {
             self.lost = self.raw.is_reset() || self.raw.pump_completions().is_err();
+            super::teardown::advance(&mut self.teardowns, &mut self.raw, &mut self.lost);
             if !self.lost && self.raw.ack_interrupt().display_changed {
                 // A routing change invalidates checked plans; this generation
                 // cannot keep programming the old routes.
@@ -617,6 +619,7 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> DisplayController for Virt
                 }
                 engine.images.clear();
                 self.resources.clear();
+                self.confirm_resource_teardown_stop();
             }
         }
         Ok(())

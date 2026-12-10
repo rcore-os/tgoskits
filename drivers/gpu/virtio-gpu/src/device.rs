@@ -1043,6 +1043,72 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
     }
 
     #[cfg(feature = "rdif")]
+    pub(crate) fn enqueue_teardown(
+        &mut self,
+        resource_id: u32,
+        step: crate::rdif::TeardownStep,
+        completion: crate::ResourceTeardownCompletion,
+    ) -> Result<crate::ControlToken, Error> {
+        use crate::rdif::TeardownStep;
+
+        let command = match step {
+            TeardownStep::Unmap => Command::RESOURCE_UNMAP_BLOB,
+            TeardownStep::Detach => Command::RESOURCE_DETACH_BACKING,
+            TeardownStep::Unref => Command::RESOURCE_UNREF,
+        };
+        // QEMU with synchronous resource command handlers can reply without
+        // creating a renderer fence, which can stall on Venus-only hosts.
+        // Either way require this descriptor's own successful response.
+        let (header, next_wire) = match completion {
+            crate::ResourceTeardownCompletion::Fenced => {
+                let wire = self.wire_fence()?;
+                (CtrlHeader::with_fence(command, 0, wire), Some(wire + 1))
+            }
+            crate::ResourceTeardownCompletion::SynchronousResponse => {
+                (CtrlHeader::with_type(command), None)
+            }
+        };
+        let token = match step {
+            TeardownStep::Unmap => self.ctrl.enqueue_tracked(
+                &mut self.transport,
+                &CmdResourceUnmapBlob {
+                    header,
+                    resource_id,
+                    _padding: 0,
+                },
+                None,
+            ),
+            TeardownStep::Detach => self.ctrl.enqueue_tracked(
+                &mut self.transport,
+                &ResourceDetachBacking {
+                    header,
+                    resource_id,
+                    _padding: 0,
+                },
+                None,
+            ),
+            TeardownStep::Unref => self.ctrl.enqueue_tracked(
+                &mut self.transport,
+                &ResourceUnref {
+                    header,
+                    resource_id,
+                    _padding: 0,
+                },
+                None,
+            ),
+        }?;
+        if let Some(next_wire) = next_wire {
+            self.next_wire_fence = next_wire;
+        }
+        Ok(token)
+    }
+
+    #[cfg(feature = "rdif")]
+    pub(crate) fn teardown_ready(&self) -> bool {
+        !self.reset_requested && self.transport_ready()
+    }
+
+    #[cfg(feature = "rdif")]
     fn wait_display_resource(&mut self, token: crate::ControlToken) -> Result<(), Error> {
         self.ctrl_notify();
         loop {
