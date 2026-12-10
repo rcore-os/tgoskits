@@ -31,7 +31,8 @@ mod tree;
 mod types;
 
 pub(crate) use boot::{
-    apply_smp_qemu_arg, apply_timeout_scale, qemu_timeout_summary, smp_from_qemu_arg,
+    apply_riscv32_direct_boot_args, apply_smp_qemu_arg, apply_timeout_scale, qemu_timeout_summary,
+    smp_from_qemu_arg,
 };
 pub(crate) use config::{
     load_qemu_case_fields_with_write_policy, load_qemu_case_host_http_server,
