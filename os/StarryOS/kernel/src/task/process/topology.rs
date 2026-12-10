@@ -111,6 +111,7 @@ pub struct Process {
     /// leaking the live/zombie ownership cycle.
     identity: Arc<PidIdentity>,
     is_child_subreaper: AtomicBool,
+    did_exec: AtomicBool,
     group_exit: Arc<starry_signal::api::GroupExit>,
     pub(crate) tg: Mutex<ThreadGroup>,
 
@@ -211,6 +212,20 @@ impl Process {
     /// Enables or disables child subreaper behavior for this process.
     pub fn set_child_subreaper(&self, enabled: bool) {
         self.is_child_subreaper.store(enabled, Ordering::Release);
+    }
+
+    /// Returns `true` if this process has committed a successful `execve`.
+    ///
+    /// Corresponds to the inverse of Linux's `PF_FORKNOEXEC`: newly forked
+    /// children start with `false`, and the flag becomes `true` once `execve`
+    /// crosses its point of no return.
+    pub fn did_exec(&self) -> bool {
+        self.did_exec.load(Ordering::Acquire)
+    }
+
+    /// Marks this process as having committed a successful `execve`.
+    pub fn mark_did_exec(&self) {
+        self.did_exec.store(true, Ordering::Release);
     }
 }
 
@@ -502,6 +517,7 @@ impl Process {
             pid,
             identity,
             is_child_subreaper: AtomicBool::new(false),
+            did_exec: AtomicBool::new(false),
             group_exit,
             tg: Mutex::new(ThreadGroup::default()),
             children: Mutex::new(ChildRelations::new()),

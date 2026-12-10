@@ -40,12 +40,12 @@ class PerformanceDashboardTests(unittest.TestCase):
     def test_perf_dashboard_groups_by_test_case_with_date_axis_lines(self):
         metrics = [
             {"name": "vcpu-perf/blocks_per_second", "unit": "blocks/s", "value": 368008.45},
-            {"name": "ivc-bench/send/256KiB", "unit": "MB/s", "value": 2263.10},
-            {"name": "ivc-bench/receive/256KiB", "unit": "MB/s", "value": 1505.03},
+            {"name": "ivshmem-bench/send/256KiB", "unit": "MB/s", "value": 2263.10},
+            {"name": "ivshmem-bench/receive/256KiB", "unit": "MB/s", "value": 1505.03},
         ]
         history = ci_perf_dashboard.update_history([], "2026-09-17", "rev1", metrics)
         partial = [
-            {"name": "ivc-bench/send/256KiB", "unit": "MB/s", "value": 2287.42},
+            {"name": "ivshmem-bench/send/256KiB", "unit": "MB/s", "value": 2287.42},
         ]
         history = ci_perf_dashboard.update_history(history, "2026-09-18", "rev2", partial)
         # Re-running the same nightly replaces instead of appending.
@@ -61,9 +61,9 @@ class PerformanceDashboardTests(unittest.TestCase):
             html,
         )
         # Send and receive bandwidth get separate charts.
-        self.assertIn("<h2>ivc-bench/send</h2>", html)
-        self.assertIn("<h2>ivc-bench/receive</h2>", html)
-        self.assertNotIn("<h2>ivc-bench</h2>", html)
+        self.assertIn("<h2>ivshmem-bench/send</h2>", html)
+        self.assertIn("<h2>ivshmem-bench/receive</h2>", html)
+        self.assertNotIn("<h2>ivshmem-bench</h2>", html)
         self.assertIn('"label": "256KiB"', html)
         self.assertIn('"labels": ["2026-09-17", "2026-09-18"]', html)
         self.assertIn('"fill": false', html)
@@ -277,7 +277,7 @@ class PerformanceDashboardTests(unittest.TestCase):
                 "revision": "rev-1",
                 "metrics": [
                     {"name": "vcpu-perf/blocks", "unit": "blocks/s", "value": 1.0},
-                    {"name": "ivc-bench/send/256KiB", "unit": "MB/s", "value": 2263.1},
+                    {"name": "ivshmem-bench/send/256KiB", "unit": "MB/s", "value": 2263.1},
                 ],
             },
             {
@@ -285,7 +285,7 @@ class PerformanceDashboardTests(unittest.TestCase):
                 "revision": "rev-2",
                 "metrics": [
                     {"name": "vcpu-perf/blocks", "unit": "blocks/s", "value": 2.0},
-                    {"name": "ivc-bench/send/256KiB", "unit": "MB/s", "value": 2287.42},
+                    {"name": "ivshmem-bench/send/256KiB", "unit": "MB/s", "value": 2287.42},
                 ],
             },
         ]
@@ -293,9 +293,9 @@ class PerformanceDashboardTests(unittest.TestCase):
 
         # Each chart group gets its own titled table, matching the chart.
         self.assertIn("<h3>vcpu-perf</h3>", html)
-        self.assertIn("<h3>ivc-bench/send</h3>", html)
+        self.assertIn("<h3>ivshmem-bench/send</h3>", html)
         vcpu = perf_table_group(html, "axvisor", "vcpu-perf", "blocks/s")
-        send = perf_table_group(html, "axvisor", "ivc-bench/send", "MB/s")
+        send = perf_table_group(html, "axvisor", "ivshmem-bench/send", "MB/s")
         self.assertIn(
             '<p class="chart-description">'
             "AxVisor 中 ArceOS guest 的 vCPU 工作吞吐量。</p>",
@@ -303,7 +303,7 @@ class PerformanceDashboardTests(unittest.TestCase):
         )
         self.assertIn(
             '<p class="chart-description">'
-            "AxVisor IVC 通道向 guest 发送数据的带宽。</p>",
+            "AxVisor IVSHMEM 通道向 guest 发送数据的带宽。</p>",
             send,
         )
         # Exactly one table per group, with per-group columns instead of a

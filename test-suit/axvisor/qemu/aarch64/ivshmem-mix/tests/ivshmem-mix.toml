@@ -1,0 +1,12 @@
+# One attach/PASS step and one READY/detach step for VMs 1..3. VM 3 must match
+# its permission marker and full pairwise PASS as one adjacent output sequence.
+# VM 4 only needs its exact console PASS because it is the final guest inspected.
+shell_check_steps = [
+    { shell_prefix = "axvisor:/$", shell_cmd = "vm console 1", success_regex = ["(?m)^(?:\\x1b\\[[0-9;]*m)*(?:\\[VM 1\\] )?IVSHMEM_PAIRWISE_PASS peer=0 peers=4 rx=3 ack=3\\s*$"] },
+    { shell_prefix = "IVSHMEM_PAIRWISE_READY peer=0", shell_cmd = "\u0018h", success_regex = ["(?m)^(?:\\x1b\\[[0-9;]*m)*axvisor:/\\$\\s*$"] },
+    { shell_prefix = "axvisor:/$", shell_cmd = "vm console 2", success_regex = ["(?m)^(?:\\x1b\\[[0-9;]*m)*(?:\\[VM 2\\] )?IVSHMEM_PAIRWISE_PASS peer=1 peers=4 rx=3 ack=3\\s*$"] },
+    { shell_prefix = "IVSHMEM_PAIRWISE_READY peer=1", shell_cmd = "\u0018h", success_regex = ["(?m)^(?:\\x1b\\[[0-9;]*m)*axvisor:/\\$\\s*$"] },
+    { shell_prefix = "axvisor:/$", shell_cmd = "vm console 3", success_regex = ["(?m)^(?:\\x1b\\[[0-9;]*m)*(?:\\[VM 3\\] )?IVSHMEM_STARRY_PERMISSIONS_PASS peer=2(?:\\x1b\\[[0-9;]*m)*[ \\t]*\\r?\\n(?:\\x1b\\[[0-9;]*m)*(?:\\[VM 3\\] )?IVSHMEM_PAIRWISE_PASS peer=2 peers=4 rx=3 ack=3(?:\\x1b\\[[0-9;]*m)*[ \\t]*\\r?$"] },
+    { shell_prefix = "IVSHMEM_PAIRWISE_READY peer=2", shell_cmd = "\u0018h", success_regex = ["(?m)^(?:\\x1b\\[[0-9;]*m)*axvisor:/\\$\\s*$"] },
+    { shell_prefix = "axvisor:/$", shell_cmd = "vm console 4", success_regex = ["(?m)^(?:\\x1b\\[[0-9;]*m)*(?:\\[VM 4\\] )?IVSHMEM_PAIRWISE_PASS peer=3 peers=4 rx=3 ack=3\\s*$"] },
+]

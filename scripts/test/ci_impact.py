@@ -62,12 +62,26 @@ KNOWN_OS_CONFIG_PATHS = (
 CI_OWNED_APP_INPUTS = (
     (Path("apps/arceos/virtio-blk-test"), "axvisor:qemu:aarch64"),
     (Path("apps/arceos/pci-memory-test"), "axvisor:qemu:aarch64"),
-    (Path("apps/arceos/ivc_publisher"), "axvisor:qemu:aarch64"),
-    (Path("apps/arceos/ivc_subscriber"), "axvisor:qemu:aarch64"),
-    # StarryOS now owns its local v2 implementation, so changes to the Message
-    # V1 transport no longer reach AxVisor through the StarryOS dependency graph.
-    (Path("virtualization/axivc"), "axvisor:qemu:aarch64"),
+    (Path("apps/arceos/ivshmem-pci"), "axvisor:qemu:aarch64"),
+    (Path("apps/arceos/ivshmem_publisher"), "axvisor:qemu:aarch64"),
+    (Path("apps/arceos/ivshmem_subscriber"), "axvisor:qemu:aarch64"),
+    # These heterogeneous peer sources feed the managed mix image bundle. A
+    # source change selects the QEMU check, but the runtime uses the release.
+    (Path("apps/common/ivshmem"), "axvisor:qemu:aarch64"),
+    (Path("apps/linux/ivshmem"), "axvisor:qemu:aarch64"),
+    (Path("apps/starry/ivshmem"), "axvisor:qemu:aarch64"),
+    (Path("apps/zephyr/ivshmem"), "axvisor:qemu:aarch64"),
 )
+
+# These StarryOS device adapters and the shared transport crate feed the mixed
+# QEMU guests. Their other Cargo consumers also need normal package routing.
+STARRY_IVSHMEM_DEVICE_INPUTS = frozenset(
+    {
+        Path("os/StarryOS/kernel/src/pseudofs/dev/ivshmem.rs"),
+        Path("os/StarryOS/kernel/src/pseudofs/dev/ivshmem_session.rs"),
+    }
+)
+
 ARCH_PATH_ALIASES = {
     "aarch64": (
         "a1000",
@@ -282,6 +296,10 @@ def analyze_changed_paths(
         unknown_paths: list[Path] = []
 
         for path in impact_paths:
+            if path in STARRY_IVSHMEM_DEVICE_INPUTS or _is_prefix(
+                path, Path("virtualization/axivshmem")
+            ):
+                input_selections.add("axvisor:qemu:aarch64")
             if _test_suite_os(path) is not None:
                 test_suite_paths.add(path.as_posix())
                 continue
@@ -600,7 +618,7 @@ def _affected_axtest_runs_in_arceos_ci(
         package_metadata = package.get("metadata") or {}
         if not isinstance(package_metadata, dict):
             raise ImpactError(f"invalid package metadata for `{package['name']}`")
-        axtest_metadata = package_metadata.get("axtest") or {}
+        axtest_metadata = package_metadata.get("axtest", {})
         if not isinstance(axtest_metadata, dict):
             raise ImpactError(f"invalid axtest metadata for `{package['name']}`")
         runtime = axtest_metadata.get("runtime", "arceos")
@@ -617,19 +635,26 @@ def _affected_axtest_runs_in_arceos_ci(
 
 def _package_axtest_arches(package: dict) -> set[str]:
     package_metadata = package.get("metadata") or {}
-    docs_metadata = package_metadata.get("docs") or {}
-    if not isinstance(docs_metadata, dict):
-        raise ImpactError(f"invalid docs metadata for `{package['name']}`")
-    rustdoc_metadata = docs_metadata.get("rs") or {}
-    if not isinstance(rustdoc_metadata, dict):
-        raise ImpactError(f"invalid docs.rs metadata for `{package['name']}`")
-    declared_targets = rustdoc_metadata.get("targets")
+    axtest_metadata = package_metadata.get("axtest", {})
+    if not isinstance(axtest_metadata, dict):
+        raise ImpactError(f"invalid axtest metadata for `{package['name']}`")
+    declared_targets = axtest_metadata.get("target_triples")
+    target_source = "axtest target_triples"
     if declared_targets is None:
-        return {"x86_64"}
+        docs_metadata = package_metadata.get("docs") or {}
+        if not isinstance(docs_metadata, dict):
+            raise ImpactError(f"invalid docs metadata for `{package['name']}`")
+        rustdoc_metadata = docs_metadata.get("rs") or {}
+        if not isinstance(rustdoc_metadata, dict):
+            raise ImpactError(f"invalid docs.rs metadata for `{package['name']}`")
+        if "targets" not in rustdoc_metadata:
+            return {"x86_64"}
+        declared_targets = rustdoc_metadata["targets"]
+        target_source = "docs.rs targets"
     if not isinstance(declared_targets, list) or any(
         not isinstance(target, str) for target in declared_targets
     ):
-        raise ImpactError(f"invalid docs.rs targets for `{package['name']}`")
+        raise ImpactError(f"invalid {target_source} for `{package['name']}`")
     target_to_arch = {target: arch for arch, target in ARCH_TARGETS.items()}
     supported_arches = {
         target_to_arch[target]
@@ -644,7 +669,10 @@ def _package_axtest_arches(package: dict) -> set[str]:
 
 
 def _is_known_input_path(path: Path) -> bool:
-    return _test_suite_os(path) is not None or bool(_known_input_selections(path))
+    return (
+        _test_suite_os(path) is not None
+        or bool(_known_input_selections(path))
+    )
 
 
 def _test_suite_os(path: Path) -> str | None:

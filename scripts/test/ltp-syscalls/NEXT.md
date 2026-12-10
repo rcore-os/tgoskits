@@ -1,6 +1,42 @@
 # Starry syscall 测试续迁记录
 
-最新一轮按 syscall 接管的记录见[第 6 节](#6-按系统调用接管)。
+## 描述符、内存与命名空间
+
+本轮基于 `dev` 的 `f0f03da603`，使用固定的 LTP `20260529`。撤下 25 个原生程序，新增 7 个 LTP 用例。共同清单从 211 项增至 218 项。
+新增用例为 `dup3_01`、`dup3_02`、`getrlimit01`、`getrlimit02`、`syslog12`、`unshare01`、`unshare02`。
+
+已有 LTP 用例接管消息队列发送、带管道描述符的 `fsync`、挂载、内存映射、epoll
+和 futex 等入口。原程序中未接管的参数、时序和后置条件逐项见
+[`migration.csv`](migration.csv)。
+
+候选清单试跑为 x86_64 48/51、AArch64 48/51、RISC-V 48/51、LoongArch 48/51。共同集生成器从四份日志中筛选通过的用例，核对上游
+`TPASS` 下限。未接入的候选包括 `memfd_create01`、`memfd_create02`、`pivot_root01`，对应原测试继续执行。
+
+最终 x86_64 `qemu/system` 通过 491/491，核对了 41 个接管用例都实际执行，
+以及撤下的 25 个程序已退出运行清单。
+
+## 文件描述符、进程等待和内存映射
+
+本轮从 `dev` 的 `ba17145098` 开始，沿用 LTP `20260529`。原生程序退出后，同一
+syscall 继续由 LTP 执行。原测试中未承接的参数组合、时序和后置条件逐项记在
+[`migration.csv`](migration.csv)。
+
+- 打开文件、重命名、文件偏移、记录锁、`execve` 和其他已覆盖入口复用正式清单中的用例。
+- 新增通过四架构定向测试的用例，完成数量按固定上游源码中的断言设定。
+- `getpeername01`、`getsockname01` 和 `getdents01` 在上一批 x86_64 探测中未通过，
+  对应原生程序继续运行。未通过的 `close_range01`、`msync03` 和 `sendfile07`
+  继续作为候选记录，相同 syscall 由本轮通过的其他用例接管。
+
+本轮撤下 41 个原生程序，共同清单从 194 项增至 211 项。新增 17 项为 `close_range02`、`dup201`、`dup202`、`dup203`、`epoll_ctl01`、`mremap01`、`mremap02`、`mremap03`、`msync01`、`msync02`、`personality01`、`sendfile02`、`sendfile03`、`setgroups02`、`waitid02`、`waitid03`、`waitid04`。
+
+四架构定向验证通过，x86_64 37/37、AArch64 37/37、RISC-V 37/37、LoongArch 37/37。清单生成器复核四架构日志及完成数量。
+`personality01` 在 x86_64 校验 19 个值，其余三种架构校验 18 个值。
+上游仅在 x86_64 启用 `PER_LINUX32`。
+[固定的上游用例](https://github.com/linux-test-project/ltp/blob/3a64d78f58bdceba93ed321e91215fb969a047ed/testcases/kernel/syscalls/personality/personality01.c)
+
+最终 x86_64 的 `qemu/system` 通过 509/509。从最终日志核对了全部接管用例已运行，
+以及撤下的程序已退出运行清单。
+
 
 ## 1. 范围与基准
 
@@ -236,3 +272,47 @@ x86_64 修复前日志为 `/tmp/starry-ltp-next-evidence/` 中本轮基线输出
 | `setrlimit02` | 2 | musl `setrlimit` 进入 `prlimit64` |
 
 `getrlimit03` 在 x86_64、AArch64 和 RISC-V 各通过 16 项断言，在 LoongArch 上因上游所选旧入口返回 `ENOSYS` 而被 wrapper 判为失败。原生的 `syscall-test-getrlimit-legacy` 保留。其他候选中的失败包括 `accept4_01` 的 `socketcall` 变体缺失、`clock_getres01` 的报警时钟不可用，以及 `sync_file_range01` 在 `/dev/null` 上意外返回成功。相关原生程序仍由原路径执行。
+
+## 7. 继续接管文件、信号、消息队列和 Unix socket 用例
+
+上一批 PR #2978 已合入。本轮仍使用 LTP `20260529`。七个原生程序退出
+`qemu/system`，混合的 `test-socket-dataplane` 移除 `recvmsg` 子段。其余
+socket 数据面子段继续运行。逐程序的映射和退出的旧断言见
+[`migration.csv`](migration.csv)。
+
+| 新增 LTP 用例 | 最少 TPASS | 承接行为 |
+| --- | ---: | --- |
+| `bind03` | 3 | Unix 路径 socket 首次绑定，拒绝重复绑定或已占用路径，失败后不创建新路径 |
+| `fallocate02` | 8 | 只读 FD、非法 offset 或长度，以及过大分配区间的错误码 |
+| `msgctl02` | 2 | `IPC_SET` 后通过 `IPC_STAT` 读回队列字节上限 |
+| `msgctl03` | 2 | `IPC_RMID` 后再次查询该队列得到 `EINVAL` |
+| `rt_sigaction02`、`rt_sigaction03` | 各 150 | 固定 LTP 对 30 个 musl 实时信号各执行 5 组非法指针或 sigsetsize 检查 |
+| `sigaction02` | 3 | 通过 musl `sigaction` 验证无效信号及 `SIGKILL`、`SIGSTOP` 的拒绝 |
+
+已有的 `rt_sigprocmask01` 同时检查实时信号处理器的交付，以及
+`rt_sigpending` 返回的信号集合。已有的 `recvmsg02` 检查 IPv6 UDP 上
+`recvmsg(MSG_PEEK)` 返回非负值。两项继续使用原有 wrapper。共同执行清单
+从 187 增至 194 项，QEMU 启动批次保持原有配置。
+
+`fallocate02` 只覆盖输入拒绝。原程序的成功分配、打洞和清零后的文件内容、
+memfd 扩张与映射，以及 Unix socket 创建时的 UID/GID 检查随本轮退出。
+`fallocate04` 仍受 [#2343](https://github.com/rcore-os/tgoskits/issues/2343)
+记录的 `SEEK_HOLE` 前置条件限制。`shmctl`、`pidfd_send_signal` 和
+`brk` 的探测结果含失败或不支持，其原生测试仍在执行。
+
+## 进程、套接字与文件参数
+
+本轮基于 `dev` 的 `aac1bde490`，沿用 LTP `20260529`，撤下 24 个原生程序。 新增 5 个共同用例，正式清单从 211 项增至 216 项。
+
+用正式 LTP 用例接管 `ptrace`、`prctl`、`execve` 和文件描述符相关断言。
+原程序中未承接的输入、生命周期与时序场景逐项记入 [迁移账本](migration.csv)。
+
+四种架构都通过的新增用例为 `accept01`、`kill05`、`kill06`、`pidfd_open01`、`pidfd_open03`。
+
+候选试跑为 x86_64 53/58、AArch64 25/25、RISC-V 25/25、LoongArch 25/25。x86_64 先试跑广泛候选，随后三种架构运行收窄后的集合。
+x86_64 另定向补跑四个已在正式清单中的用例。共同集生成器按实际运行结果和完成门槛求交。
+
+`test-accept4`、`test-sync-file-range` 的候选在试跑中未能通过四架构验证，原生程序继续执行。
+
+最终 x86_64 `qemu/system` 通过 490/490。日志确认 23 个接管用例实际执行，
+以及撤下的 24 个程序已退出运行清单。

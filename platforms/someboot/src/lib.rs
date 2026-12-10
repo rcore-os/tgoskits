@@ -1,6 +1,7 @@
 #![no_std]
 #![cfg_attr(not(test), no_main)]
 #![cfg_attr(axtest_coverage, feature(coverage_attribute))]
+#![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 
 #[allow(unused_imports)]
 #[macro_use]
@@ -8,9 +9,6 @@ extern crate alloc;
 
 #[macro_use]
 extern crate core;
-
-#[cfg_attr(not(target_os = "uefi"), macro_use)]
-extern crate log;
 
 pub mod boot_resources;
 pub mod handoff;
@@ -37,6 +35,7 @@ cfg_select! {
         pub mod arch;
 
         mod acpi;
+        mod boot_cell;
         mod boot_payload;
         mod cmdline;
         pub(crate) mod consts;
@@ -51,24 +50,52 @@ cfg_select! {
         pub mod mem;
         pub mod power;
 
-        pub mod rtc;
         pub mod smp;
         pub mod timer;
 
         pub use acpi::rsdp_addr_phys;
-        pub use boot_payload::{
-            Initramfs, InitramfsRange, InitramfsReclaim, initramfs_range, take_initramfs_range,
-        };
+        pub use boot_payload::{Initramfs, InitramfsPages, InitramfsRange, take_boot_initramfs};
         pub use cmdline::cmdline;
         pub use entropy::boot_entropy;
+        pub use entry::initialize_primary_runtime;
         pub use fdt::{fdt_addr, fdt_addr_phys, platform_name};
+
+        /// Firmware system table retained for use with the final kernel mapping.
+        #[doc(hidden)]
+        pub fn firmware_system_table() -> Option<core::ptr::NonNull<core::ffi::c_void>> {
+            #[cfg(efi)]
+            {
+                efi_stub::system_table().map(core::ptr::NonNull::cast)
+            }
+            #[cfg(not(efi))]
+            {
+                None
+            }
+        }
         pub use page_table_generic::*;
-        pub use somehal_macros::{entry, someboot_secondary_entry as secondary_entry};
+        pub use somehal_macros::entry;
+        /// Declares the platform callback for a secondary CPU.
+        ///
+        /// ```no_run
+        /// #[someboot::secondary_entry]
+        /// fn secondary() {
+        ///     let _cpu_index = meta.cpu_idx;
+        /// }
+        /// const _: unsafe extern "C" fn(&someboot::smp::PerCpuMeta) = __someboot_secondary;
+        /// ```
+        ///
+        /// A callback declared as diverging must not fall through.
+        ///
+        /// ```compile_fail,E0308
+        /// #[someboot::secondary_entry]
+        /// fn secondary() -> ! {}
+        /// ```
+        pub use somehal_macros::someboot_secondary_entry as secondary_entry;
 
         use crate::{
             irq::IrqId,
-            mem::{PageTableInfo, cpu_area_phys_to_virt},
-            power::CpuOnError,
+            mem::PageTableInfo,
+            power::{CpuOnError, SecondaryBootClock},
         };
 
         #[allow(unused)]
@@ -90,8 +117,6 @@ cfg_select! {
             fn cpu_current_hartid() -> usize;
 
             fn jump_to(entry: usize, sp: usize) -> !;
-
-            fn post_allocator();
 
             fn init_boot_tls() {}
 
@@ -127,23 +152,22 @@ cfg_select! {
                 Self::shutdown()
             }
             fn secondary_entry_fn_address() -> *const ();
+
             /// Delivers the architecture-specific wake request to one secondary CPU.
             ///
-            /// This method owns only the hardware or firmware transport. The generic
-            /// someboot lifecycle publishes `KICKED`, waits for the target CPU to
-            /// report `ALIVE`, and releases it into the OS entry path.
-            fn kick_secondary_cpu(
+            /// # Safety
+            /// The caller must own the startup transport until the target leaves
+            /// the trampoline. `arg` must name the target's finalized physical
+            /// boot metadata, and both it and `entry` must remain valid.
+            unsafe fn kick_secondary_cpu(
                 hartid: usize,
                 entry: usize,
                 arg: usize,
+                clock: SecondaryBootClock,
             ) -> Result<(), CpuOnError>;
 
-            /// Get the timer frequency in Hz
-            fn systimer_freq() -> usize;
             /// Get the current timer tick count
             fn systimer_tick() -> usize;
-            /// Reports whether the timer counter is a synchronized system counter.
-            fn systimer_stability() -> timer::CounterStability;
 
             fn dcache_range(op: DCacheOp, addr: usize, size: usize);
 
@@ -158,13 +182,16 @@ cfg_select! {
             /// Complete ordering after a DMA coherent alias update.
             fn dma_coherent_after_mapping_update() {}
 
-            /// EFI 入口点 - 从 EFI PE 入口跳转到内核
+            /// Continues kernel entry using the firmware boot state.
             ///
             /// Returns `false` on architectures without EFI handoff.
             ///
             /// # Safety
-            /// `system_table` 必须是当前 EFI 固件提供的有效 `EFI_SYSTEM_TABLE` 指针，
-            /// 并且调用者必须保证此调用符合对应架构的启动约定。
+            /// The caller must supply the firmware system table and the boot
+            /// state required by the architecture. AArch64 requires the BSP
+            /// to complete the firmware handoff in its original execution
+            /// context before calling this entry. x86_64 and LoongArch64
+            /// finish firmware preparation in their architecture entry path.
             unsafe fn efi_enter_kernel(_system_table: *const ::core::ffi::c_void) -> bool {
                 false
             }
@@ -174,17 +201,17 @@ cfg_select! {
         /// independent of the interrupt controller (Arm generic timer, RISC-V SBI
         /// timer, LoongArch TCG).
         ///
-        /// The counter domain (`systimer_freq`/`systimer_tick`/`systimer_stability`)
-        /// stays on [`ArchTrait`] because every architecture provides a counter. On
-        /// x86_64 the system timer lives inside the local APIC, so somehal's
-        /// interrupt-controller driver owns arming and the architecture simply does
-        /// not implement this trait — the absent capability is the compile-time
-        /// boundary, no conditional compilation is involved.
+        /// The raw tick reader stays on [`ArchTrait`]. On x86_64, somehal owns TSC
+        /// calibration and stability, and arms deadlines through the local APIC.
         ///
         /// Primitives are implemented per architecture; the provided methods carry
         /// the common implementations and may be overridden (LoongArch overrides the
         /// per-line IRQ pair for its multi-line ECFG semantics).
         pub trait SystimerArch: ArchTrait {
+            /// Returns the system counter frequency in Hz.
+            fn systimer_freq() -> usize;
+            /// Reports whether the system counter is synchronized across CPUs.
+            fn systimer_stability() -> timer::CounterStability;
             /// The boot-level IRQ line of the system timer.
             fn systimer_irq_id() -> IrqId;
             fn systimer_enable();
@@ -252,11 +279,13 @@ cfg_select! {
             CleanInvalidate,
         }
 
-        pub fn post_allocator() {
-            fdt::init_with_alloc();
+        /// Finalizes secondary page-table metadata on the primary CPU.
+        ///
+        /// # Safety
+        /// Call once with local IRQs masked, after installing the primary page
+        /// table and before any secondary can access its boot metadata.
+        pub unsafe fn post_allocator() {
             smp::finalize_secondary_boot_metadata();
-            debug!("Setup after allocator");
-            arch::Arch::post_allocator();
         }
 
         /// Returns boot arguments captured from FDT, UEFI load options, or built into the image.
@@ -269,7 +298,6 @@ cfg_select! {
             arch::Arch::kernel_page_table().addr
         }
 
-        /// Set the kernel page table physical address and ASID
         pub fn set_kernel_page_table_paddr(paddr: usize) {
             arch::Arch::set_kernel_page_table(PageTableInfo {
                 asid: 0,
@@ -289,8 +317,12 @@ cfg_select! {
 
         /// Entry point after enabling MMU
         fn prime_entry() -> ! {
+            // The runtime entry publishes boot-owned state before enabling IRQs.
+            ax_cpu::interrupt::disable_irqs();
             fdt::setup_earlycon();
             let _ = acpi::earlycon::acpi_setup_earlycon();
+            #[cfg(target_arch = "aarch64")]
+            arch::prepare_power();
 
             println!("Trap vector at {:#x}", arch::Arch::trap_addr());
 
@@ -298,21 +330,17 @@ cfg_select! {
             mem::memory_map_setup();
             mem::print_memory_map();
 
-            smp::initialize_percpu_layout();
-
             unsafe extern "C" {
                 fn __someboot_main() -> !;
             }
 
             let entry = __someboot_main as *const () as usize;
-            let cpu_idx = crate::smp::early_current_cpu_idx();
-            let sp = crate::smp::cpu_meta(cpu_idx).unwrap().stack_top;
-            let sp = cpu_area_phys_to_virt(sp);
+            let sp = smp::primary_stack_top_virtual().expect("the primary boot stack is reserved");
             println!(
                 "Jumping to main entry point at {:#x} with SP {:#p}",
-                entry, sp
+                entry, sp as *const u8
             );
-            arch::Arch::jump_to(entry, sp as _)
+            arch::Arch::jump_to(entry, sp)
         }
     }
     _ => {}

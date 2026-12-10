@@ -20,11 +20,18 @@ cargo xtask starry app qemu -t python-net --arch riscv64
 cargo xtask starry app qemu -t python-net --arch loongarch64
 ```
 
-`prebuild.sh` provisions CPython 3.14 + the frameworks by `apk add`-ing them into a base-rootfs
-staging tree via qemu-user-static (so each package — including the native `pydantic-core` — is
-resolved for the target arch), unzips the arch-independent `strawberry-graphql` wheel into
-site-packages, and copies the interpreter, its shared-library closure, the stdlib + site-packages
-and the carpet modules into the per-app overlay.
+`prebuild.sh` 通过 qemu-user-static 在基础镜像暂存目录中安装目标架构的 CPython 3.14
+和框架 APK（包括原生 `pydantic-core`），再把 `assets/` 中与架构无关的 wheels 解压到
+site-packages，最后将解释器、共享库、标准库、依赖和测试程序复制到本次应用的 overlay。
+
+`graphql-core` 固定使用随仓库提供的 **3.2.6** wheel，与 `strawberry-graphql 0.316.0`
+及现有测试保持一致。Alpine edge 的 `py3-graphql-core 3.3.0` 不再从 `graphql.execution`
+导出 Strawberry 所需的 `ExecutionContext`，会在执行测试前发生导入错误，因此不再通过
+滚动 APK 源安装该依赖。其他框架的 APK 版本仍随 edge 更新；下表中的这些版本为原始测试参考版本。
+
+固定资源：`assets/graphql_core-3.2.6-py3-none-any.whl`，来源为
+[PyPI graphql-core 3.2.6](https://pypi.org/project/graphql-core/3.2.6/)，SHA256：
+`78b016718c161a6fb20a7d97bbf107f331cd1afe53e45566c59f776ed7f0b45f`。
 
 ## Coverage
 
@@ -34,5 +41,5 @@ and the carpet modules into the per-app overlay.
 | fastapi | FastAPI 0.121.2 + uvicorn 0.38.0 + Pydantic 2.12.3 | routing / path-query-body params + type coercion / 422 validation / deps / middleware / OpenAPI + **real uvicorn ASGI server over loopback** | `FASTAPI_DONE` |
 | strawberry | strawberry-graphql 0.316.0 (graphql-core 3.2.6) | schema / types / queries / mutations / enums / interfaces / unions / custom scalars / async resolvers / introspection / errors | `STRAWBERRY_DONE` |
 
-The carpet sources live in `python/`; the frameworks are provisioned by `prebuild.sh` from the
-Alpine edge framework apks + the bundled strawberry-graphql wheel in `assets/`.
+测试源码位于 `python/`；框架由 `prebuild.sh` 从 Alpine edge APK 与 `assets/` 中固定的
+GraphQL-core、Strawberry 和 cross-web wheels 准备。

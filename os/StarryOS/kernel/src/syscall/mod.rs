@@ -13,7 +13,7 @@ mod task;
 mod time;
 
 use ax_runtime::hal::cpu::user::UserContext;
-use starry_signal::Signo;
+use starry_signal::{SeccompSignal, SignalInfo, Signo};
 use syscalls::Sysno;
 
 pub use self::{
@@ -22,7 +22,10 @@ pub use self::{
 };
 use crate::{
     Errno, StarryError,
-    task::{FutexContext, SeccompDecision, UserTaskRef, do_exit, seccomp_errno},
+    task::{
+        FutexContext, SECCOMP_AUDIT_ARCH, SeccompDecision, UserTaskRef, do_exit,
+        force_current_signal, seccomp_errno,
+    },
 };
 
 /// Whether an interrupted syscall result may be restarted by SA_RESTART.
@@ -135,6 +138,20 @@ pub fn handle_syscall(
                 uctx.set_retval(seccomp_errno(errno));
                 // The filter supplies the final errno; even EINTR does not
                 // represent a restartable interruption of a blocking syscall.
+                return SyscallRestart::Suppressed;
+            }
+            SeccompDecision::Trap(data) => {
+                // The entry image still contains the original registers,
+                // matching Linux syscall_rollback before signal delivery.
+                force_current_signal(
+                    current,
+                    SignalInfo::new_seccomp(SeccompSignal {
+                        instruction_pointer: uctx.ip(),
+                        number: raw_sysno as i32,
+                        audit_arch: SECCOMP_AUDIT_ARCH,
+                        data,
+                    }),
+                );
                 return SyscallRestart::Suppressed;
             }
             SeccompDecision::KillProcess => {

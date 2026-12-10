@@ -1,12 +1,6 @@
-#[cfg(not(target_os = "uefi"))]
-use core::{
-    cell::UnsafeCell,
-    sync::atomic::{AtomicBool, Ordering},
-};
-
-#[cfg(not(target_os = "uefi"))]
-use super::intervals::Arenas;
 use super::*;
+#[cfg(not(target_os = "uefi"))]
+use crate::boot_cell::BootCell;
 pub(crate) fn validate_requests(requests: &[ResourceRequest]) -> Result<(), ResourceError> {
     if requests.len() > MAX_RESOURCES {
         return Err(ResourceError::Capacity);
@@ -28,7 +22,7 @@ pub(crate) fn validate_requests(requests: &[ResourceRequest]) -> Result<(), Reso
     Ok(())
 }
 
-/// A single EFI page allocator is used by provisioning and native UEFI callers.
+/// Supplies exclusive firmware pages for boot resource reservations.
 ///
 /// # Safety
 /// Successful allocations must be exclusive, page-aligned physical memory of
@@ -86,191 +80,131 @@ pub(super) fn provision<A: PageAllocator>(
 }
 
 #[cfg(not(target_os = "uefi"))]
-struct ArenaState {
-    locked: AtomicBool,
-    state: UnsafeCell<Arenas>,
+static BOOT_ARENA: BootCell<Option<BootResourceArena>> =
+    BootCell::new(Some(BootResourceArena::new()));
+
+/// Transfers the complete arena and its reservations to the platform once.
+///
+/// # Safety
+/// The boot CPU must call with IRQs masked, after firmware initialization and
+/// before other execution contexts can access the resource pool.
+#[cfg(not(target_os = "uefi"))]
+pub(super) unsafe fn take_boot_arena() -> BootResourceArena {
+    // SAFETY: the boot CPU has exclusive access until the platform takes over.
+    unsafe { BOOT_ARENA.update(Option::take) }.expect("boot arena already transferred")
 }
-// SAFETY: all accesses mask local IRQs and hold the bounded global spin lock.
-// The critical sections do not allocate, sleep or call application code.
-#[cfg(not(target_os = "uefi"))]
-unsafe impl Sync for ArenaState {}
-#[cfg(not(target_os = "uefi"))]
-static ARENAS: ArenaState = ArenaState {
-    locked: AtomicBool::new(false),
-    state: UnsafeCell::new(Arenas::new()),
-};
-#[cfg(not(target_os = "uefi"))]
-fn with_arenas<R>(f: impl FnOnce(&mut Arenas) -> R) -> R {
-    struct Guard {
-        #[cfg(not(test))]
-        enabled: bool,
-    }
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            ARENAS.locked.store(false, Ordering::Release);
-            #[cfg(not(test))]
-            if self.enabled {
-                ax_cpu::interrupt::enable_irqs();
-            }
-        }
-    }
-    #[cfg(not(test))]
-    let enabled = {
-        let enabled = ax_cpu::interrupt::irqs_enabled();
-        ax_cpu::interrupt::disable_irqs();
-        enabled
-    };
-    while ARENAS
-        .locked
-        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        core::hint::spin_loop();
-    }
-    let _guard = Guard {
-        #[cfg(not(test))]
-        enabled,
-    };
-    // SAFETY: IRQ-off lock excludes every other access, including Drop.
-    f(unsafe { &mut *ARENAS.state.get() })
+/// # Safety
+/// Only the boot CPU may access the resource table at this point.
+#[cfg(all(efi, not(target_os = "uefi")))]
+pub(crate) unsafe fn boot_snapshots() -> [ResourceSnapshot; MAX_RESOURCES] {
+    BOOT_ARENA.as_ref().expect("boot-owned arena").resources
 }
 
-/// Owns a contiguous reservation. The address is physical; mapping and access
-/// require the platform's normal memory-safety contract. This value is not Clone.
+/// # Safety
+/// Boot CPU only, before allocations or SMP; ranges are exclusively reserved.
+#[cfg(all(efi, not(target_os = "uefi")))]
+unsafe fn restore(
+    records: &[ResourceSnapshot],
+    live: &[AllocationSnapshot],
+) -> Result<(), ResourceError> {
+    // SAFETY: the boot caller owns the arena exclusively until allocations are enabled.
+    unsafe {
+        BOOT_ARENA.update(|arena| {
+            arena
+                .as_mut()
+                .expect("boot-owned arena")
+                .restore(records, live)
+        })
+    }
+}
+
+#[cfg(any(efi, target_os = "uefi"))]
+#[path = "firmware.rs"]
+pub(crate) mod firmware;
+
+/// Owns the firmware pages reserved for one native UEFI resource request.
+#[cfg(target_os = "uefi")]
 #[derive(Debug)]
 pub struct Allocation {
     range: PhysicalRange,
-    #[cfg(target_os = "uefi")]
     initialized: u64,
-    owner: AllocationOwner,
 }
-#[derive(Debug)]
-enum AllocationOwner {
-    #[cfg(not(target_os = "uefi"))]
-    Arena { index: usize, generation: u64 },
-    #[cfg(target_os = "uefi")]
-    Firmware,
-}
+
+#[cfg(target_os = "uefi")]
 impl Allocation {
     pub fn range(&self) -> PhysicalRange {
         self.range
     }
-    #[cfg(target_os = "uefi")]
+
     pub fn initial_contents(&self) -> &[u8] {
-        // SAFETY: this guard owns the reservation and its initialized prefix;
-        // the borrow prevents release while the immutable bytes are in use.
+        // SAFETY: the initialized prefix belongs to this allocation and its
+        // immutable borrow cannot outlive the guard.
         unsafe {
             core::slice::from_raw_parts(self.range.start as *const u8, self.initialized as usize)
         }
     }
 }
+
+#[cfg(target_os = "uefi")]
 impl Drop for Allocation {
     fn drop(&mut self) {
-        match self.owner {
-            #[cfg(not(target_os = "uefi"))]
-            AllocationOwner::Arena { index, generation } => {
-                with_arenas(|arenas| {
-                    arenas
-                        .release(index, generation)
-                        .expect("live resource allocation owner");
-                });
-            }
-            #[cfg(target_os = "uefi")]
-            AllocationOwner::Firmware => {
-                // SAFETY: this guard is the unique owner of the firmware pages.
-                unsafe {
-                    firmware::release(self.range);
-                }
-            }
-        }
+        // SAFETY: this guard owns the complete reservation. The adapter checks
+        // that Boot Services can still free it.
+        unsafe { firmware::FirmwarePages::new().release(self.range) };
     }
 }
 
-/// Allocates exclusive complete pages from an application-declared arena.
-/// Capacity and alignment are rounded up to at least one page; no firmware call occurs.
-#[cfg(all(feature = "boot-resources", not(target_os = "uefi")))]
-pub fn allocate(id: ResourceId, bytes: u64, alignment: u64) -> Result<Allocation, ResourceError> {
-    with_arenas(|arenas| {
-        let (range, index, generation) = arenas.allocate(id, bytes, alignment)?;
-        Ok(Allocation {
-            range,
-            owner: AllocationOwner::Arena { index, generation },
-        })
-    })
-}
-
-#[cfg(not(target_os = "uefi"))]
-pub(crate) fn snapshots() -> [ResourceSnapshot; MAX_RESOURCES] {
-    with_arenas(|arenas| arenas.resources)
-}
-#[cfg(all(
-    efi,
-    target_arch = "loongarch64",
-    feature = "efi-handoff",
-    not(target_os = "uefi")
-))]
-pub(crate) fn live_snapshots() -> [AllocationSnapshot; MAX_ALLOCATIONS] {
-    with_arenas(|arenas| arenas.live())
-}
-#[cfg(not(target_os = "uefi"))]
-pub(crate) fn retire_transferred(range: PhysicalRange) -> Option<PhysicalRange> {
-    with_arenas(|arenas| arenas.retire(range))
-}
-/// # Safety
-/// Boot CPU only, before allocations or SMP; ranges are exclusively reserved.
-#[cfg(not(target_os = "uefi"))]
-pub(crate) unsafe fn restore(
-    records: &[ResourceSnapshot],
-    live: &[AllocationSnapshot],
-) -> Result<(), ResourceError> {
-    with_arenas(|arenas| arenas.restore(records, live))
-}
-
-#[cfg(any(target_os = "uefi", all(efi, feature = "boot-resources")))]
-#[path = "firmware.rs"]
-pub(crate) mod firmware;
-
-/// Reserves pages while native UEFI Boot Services are active.
-#[cfg(all(target_os = "uefi", feature = "boot-resources"))]
+/// Reserves and initializes pages while native UEFI Boot Services are active.
+#[cfg(target_os = "uefi")]
 pub fn reserve(request: ResourceRequest) -> Result<Allocation, ResourceError> {
-    let mut records = provision(&[request], &mut firmware::FirmwarePages)?;
-    initialize_reservations(&[request], &mut records, &mut firmware::FirmwarePages)?;
+    let requests = [request];
+    let mut allocator = firmware::FirmwarePages::new();
+    let mut records = provision(&requests, &mut allocator)?;
+    initialize_reservations(&requests, &mut records, &mut allocator)?;
+    let record = records[0];
     Ok(Allocation {
-        range: records[0].range,
-        initialized: records[0].initialized,
-        owner: AllocationOwner::Firmware,
+        range: record.range,
+        initialized: record.initialized,
     })
 }
 
 #[cfg(all(not(target_os = "uefi"), efi, feature = "boot-resources"))]
-pub(crate) fn prepare_static_plan() {
-    let requests = static_requests();
-    let mut records = provision(requests, &mut firmware::FirmwarePages)
-        .expect("failed to provision boot resource plan");
-    initialize_reservations(requests, &mut records, &mut firmware::FirmwarePages)
-        .expect("failed to initialize boot resources");
+pub(crate) fn prepare_static_plan(
+    boot: &crate::efi_stub::boot_services::FirmwareBootContext,
+) -> Result<(), ResourceError> {
+    let requests = static_requests()?;
+    let mut allocator = firmware::FirmwarePages::new(boot);
+    let mut records = provision(requests, &mut allocator)?;
+    initialize_reservations(requests, &mut records, &mut allocator)?;
+    let records = &records[..requests.len()];
     // SAFETY: this is the only early-boot initialization, before EBS and SMP.
-    unsafe {
-        restore(&records[..requests.len()], &[]).expect("invalid provisioned resources");
+    let result = unsafe { restore(records, &[]) };
+    if result.is_err() {
+        for record in records.iter().rev() {
+            // SAFETY: restore publishes nothing on error. These pages are still ours.
+            unsafe { allocator.release(record.range) };
+        }
     }
+    result
 }
 
 #[cfg(all(not(target_os = "uefi"), efi))]
-fn static_requests() -> &'static [ResourceRequest] {
+fn static_requests() -> Result<&'static [ResourceRequest], ResourceError> {
     unsafe extern "C" {
         static __someboot_resources_start: u8;
         static __someboot_resources_end: u8;
     }
     let start = core::ptr::addr_of!(__someboot_resources_start);
     let end = core::ptr::addr_of!(__someboot_resources_end);
-    let len = end as usize - start as usize;
+    let len = (end as usize)
+        .checked_sub(start as usize)
+        .ok_or(ResourceError::InvalidRequest)?;
     if len == 0 {
-        return &[];
+        return Ok(&[]);
     }
-    assert!(
-        len >= 16 && (start as usize).is_multiple_of(8),
-        "invalid boot resource plan header"
-    );
+    if len < 16 || !(start as usize).is_multiple_of(8) {
+        return Err(ResourceError::InvalidRequest);
+    }
     // SAFETY: the linker retains this pointer-free read-only application section.
     let (magic, count) = unsafe {
         (
@@ -278,14 +212,15 @@ fn static_requests() -> &'static [ResourceRequest] {
             start.cast::<u64>().add(1).read(),
         )
     };
-    assert_eq!(magic, PLAN_MAGIC, "invalid boot resource plan magic");
-    let count = usize::try_from(count).expect("boot resource count overflows");
-    assert!(
-        count <= MAX_RESOURCES && len == 16 + count * core::mem::size_of::<ResourceRequest>(),
-        "invalid or multiple boot resource plans"
-    );
+    let count = usize::try_from(count).map_err(|_| ResourceError::Capacity)?;
+    if count > MAX_RESOURCES {
+        return Err(ResourceError::Capacity);
+    }
+    if magic != PLAN_MAGIC || len != 16 + count * core::mem::size_of::<ResourceRequest>() {
+        return Err(ResourceError::InvalidRequest);
+    }
     // SAFETY: the complete static request array is bounded by the linker section.
-    unsafe { core::slice::from_raw_parts(start.add(16).cast::<ResourceRequest>(), count) }
+    Ok(unsafe { core::slice::from_raw_parts(start.add(16).cast::<ResourceRequest>(), count) })
 }
 
 /// Restores inherited ownership and rejects a plan the producer did not reserve.
@@ -306,7 +241,7 @@ pub(crate) unsafe fn prepare_inherited_plan(
 pub(crate) fn retained_resources(
     records: &[ResourceSnapshot],
 ) -> Result<[ResourceSnapshot; MAX_RESOURCES], ResourceError> {
-    let requests = static_requests();
+    let requests = static_requests()?;
     validate_inherited_requests(requests, records)?;
     let mut retained = [ResourceSnapshot::default(); MAX_RESOURCES];
     for (i, request) in requests.iter().enumerate() {
@@ -352,35 +287,19 @@ fn validate_inherited_requests(
     Ok(())
 }
 
-#[cfg(all(feature = "boot-resources", not(target_os = "uefi")))]
-pub fn initial_contents(id: ResourceId) -> Option<&'static [u8]> {
-    let resource = snapshots()
-        .into_iter()
-        .find(|r| r.id == id.0 && id.0 != 0)?;
-    let len = resource.initialized;
-    if len == 0 {
-        return None;
-    }
-    let address = resource.range.start;
-    let pointer = crate::mem::phys_to_virt(address as usize);
-    // SAFETY: the initialized prefix is immutable and permanently reserved.
-    // Allocation starts after this prefix; restoration occurs only before SMP.
-    Some(unsafe { core::slice::from_raw_parts(pointer.cast_const(), len as usize) })
-}
-
 /// Completes initial contents before publishing any reservation. Failure frees
 /// the entire unpublished plan, including previously initialized resources.
-#[cfg(any(target_os = "uefi", all(efi, feature = "boot-resources")))]
-fn initialize_reservations<A: PageAllocator>(
+#[cfg(any(efi, target_os = "uefi"))]
+fn initialize_reservations(
     requests: &[ResourceRequest],
     records: &mut [ResourceSnapshot; MAX_RESOURCES],
-    allocator: &mut A,
+    allocator: &mut firmware::FirmwarePages<'_>,
 ) -> Result<(), ResourceError> {
     for (request, record) in requests.iter().zip(records.iter_mut()) {
         if request.initial_contents() == InitialContents::FirmwareBootImage {
             // SAFETY: provisioning returned exclusive reservations, not published
             // until every initializer has succeeded.
-            match unsafe { firmware::initialize_image(record.range) } {
+            match unsafe { allocator.initialize_image(record.range) } {
                 Ok(len) => {
                     record.initialized = len;
                 }

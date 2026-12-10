@@ -1,0 +1,58 @@
+board_type = "OrangePi-5-Plus"
+cmdline = "root=/dev/mmcblk0p2 rw console=ttyS2,1500000 earlycon=uart8250,mmio32,0xfeb50000 rootwait rootfstype=ext4 axvisor.vm_start=1,2"
+fail_regex = [
+  "(?i)\\bpanic(?:ked)?\\b",
+  "(?i)kernel panic",
+  "Failed to initialize guest VM",
+  "Failed to start VM",
+  "FAR_ELn:",
+  "(?m)^(?:\\[VM \\d+\\] )?ERROR: CONFIG_MAX_XLAT_TABLES is too small\\s*$",
+  "(?m)^(?:\\[VM \\d+\\] )?IVSHMEM_LINUX_INIT FAIL reason=[^\\r\\n ]+\\s*$",
+  "(?m)^(?:\\[VM \\d+\\] )?AXVISOR_IVSHMEM_BENCH_FAIL .*$",
+  "(?m)^(?:\\[VM \\d+\\] )?AXVISOR_IVSHMEM_BENCH_RESULT=FAIL .*$",
+]
+timeout = 850
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 1"
+success_regex = ["Attached VM\\[1\\] console"]
+timeout = 45
+
+# Require each line in order. A step's regex list matches any entry, and
+# passive steps use the board configuration's overall timeout.
+[[shell_check_steps]]
+success_regex = ['(?m)^(?:\[VM 1\] )?AXVISOR_IVSHMEM_BENCH_MODE=roundtrip\r?\n']
+
+[[shell_check_steps]]
+success_regex = ['(?m)^(?:\[VM 1\] )?\[test_output\] average sendBandwidth = \d+\.\d+ MB/s, average receiveBandwidth = \d+\.\d+ MB/s, testTime = 100, datasize = 262144\r?\n']
+
+[[shell_check_steps]]
+success_regex = ['(?m)^(?:\[VM 1\] )?\[test_output\] average sendBandwidth = \d+\.\d+ MB/s, average receiveBandwidth = \d+\.\d+ MB/s, testTime = 100, datasize = 524288\r?\n']
+
+[[shell_check_steps]]
+success_regex = ['(?m)^(?:\[VM 1\] )?\[test_output\] average sendBandwidth = \d+\.\d+ MB/s, average receiveBandwidth = \d+\.\d+ MB/s, testTime = 100, datasize = 1048576\r?\n']
+
+[[shell_check_steps]]
+success_regex = ['(?m)^(?:\[VM 1\] )?\[test_output\] average sendBandwidth = \d+\.\d+ MB/s, average receiveBandwidth = \d+\.\d+ MB/s, testTime = 100, datasize = 10485760\r?\n']
+
+[[shell_check_steps]]
+success_regex = ['(?m)^(?:\[VM 1\] )?AXVISOR_IVSHMEM_BENCH_RESULT=PASS mode=roundtrip cases=4 testTime=100 sent_bytes=1232076800 received_bytes=1232076800 verified_chunks=400\r?\n']
+
+[[shell_check_steps]]
+shell_prefix = "IVSHMEM_LINUX_INIT BENCHMARK_EXIT=0 stable=idle"
+shell_cmd = "\u0018h"
+success_regex = ["[Dd]etached VM\\[1\\] console"]
+timeout = 20
+
+[[shell_check_steps]]
+shell_prefix = "axvisor:/$"
+shell_cmd = "vm console 2"
+success_regex = ["Attached VM\\[2\\] console"]
+timeout = 35
+
+[[shell_check_steps]]
+shell_prefix = "IVSHMEM Zephyr benchmark echo pass bytes=1232076800 chunks=400 mode=roundtrip"
+shell_cmd = "\u0018h"
+success_regex = ["[Dd]etached VM\\[2\\] console"]
+timeout = 800

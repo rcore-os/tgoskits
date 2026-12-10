@@ -26,7 +26,10 @@ pub use boot::{
     initramfs_range, take_initramfs_range,
 };
 pub use generic_timer::try_init_epoch_offset;
-pub use somehal::{ExecutionSnapshot, HandoffError, PhysicalRange};
+pub use somehal::{ExecutionSnapshot, HandoffError, PhysicalRange, boot_resources};
 pub fn ipi_irq() -> ax_plat::irq::IrqId {
     somehal::irq::ipi_irq()
 }
+
+/// Reports host archive pages transferred to the general allocator.
+pub use somehal::reclaimed_initramfs;

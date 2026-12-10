@@ -54,7 +54,7 @@ pub(crate) async fn prepare_qemu_app_rootfs(
     preparation: &RootfsPreparation,
 ) -> anyhow::Result<PreparedAppRootfs> {
     match preparation {
-        RootfsPreparation::Default => {
+        RootfsPreparation::Default(config) => {
             prepare_default_qemu_app_rootfs(
                 workspace_root,
                 target_dir,
@@ -62,6 +62,7 @@ pub(crate) async fn prepare_qemu_app_rootfs(
                 arch,
                 target,
                 configured_rootfs,
+                config.min_free_mib,
             )
             .await
         }
@@ -83,6 +84,7 @@ async fn prepare_default_qemu_app_rootfs(
     arch: &str,
     target: &str,
     configured_rootfs: Option<&Path>,
+    min_free_mib: u64,
 ) -> anyhow::Result<PreparedAppRootfs> {
     let rootfs_path = match configured_rootfs {
         Some(path) => path.to_path_buf(),
@@ -112,6 +114,9 @@ async fn prepare_default_qemu_app_rootfs(
     let default_rootfs =
         rootfs::ensure_rootfs_in_tmp_dir(workspace_root, target_dir, arch, target).await?;
     let run = create_default_app_rootfs_run(workspace_root, app, &default_rootfs, &rootfs_path)?;
+    // The per-run copy is what `prebuild.sh` unpacks, so the APK mirror must
+    // already match the configured region before the script installs packages.
+    rootfs::ensure_apk_region_in_rootfs(&run.rootfs_path)?;
     inject::set_directory_owner_and_mode(&run.rootfs_path, "/root", 0, 0, 0o700)?;
 
     let prepare_result = (|| -> anyhow::Result<()> {
@@ -135,6 +140,10 @@ async fn prepare_default_qemu_app_rootfs(
                 .with_context(|| format!("failed to run {}", prebuild_path.display()))?;
         }
 
+        let reserve_bytes = min_free_mib
+            .checked_mul(1024 * 1024)
+            .with_context(|| format!("min_free_mib is too large: {min_free_mib}"))?;
+        inject::ensure_overlay_fits(&run.rootfs_path, &run.overlay_dir, reserve_bytes)?;
         inject::inject_overlay(&run.rootfs_path, &run.overlay_dir)
     })();
     prepare_result?;

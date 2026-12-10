@@ -385,20 +385,54 @@ command = "cargo xtask clippy --all"
                 axvisor_rows = plan["axvisor_matrix"]["include"]
                 commands = "\n".join(row["command"] for row in axvisor_rows)
                 self.assertNotIn("timer-stress", commands)
-                self.assertNotIn("ivc-benchmark", commands)
+                self.assertNotIn("ivshmem-benchmark", commands)
                 self.assertNotIn("orangepi-5-plus-vcpu-perf", commands)
                 self.assertNotIn("--test-case ping", commands)
                 self.assertNotIn(
                     "--board orangepi-5-plus-linux,orangepi-5-plus-starry",
                     commands,
                 )
+                merged = next(
+                    row
+                    for row in axvisor_rows
+                    if row["id"] == "test-axvisor-aarch64-qemu-http-ivshmem"
+                )
+                self.assertEqual(merged["name"], "QEMU aarch64 · HTTP + ivshmem")
+                self.assertEqual(
+                    selected_test_cases(merged["command"]),
+                    {
+                        "qemu/aarch64/http-control-plane",
+                        "qemu/aarch64/ivshmem-mesh",
+                        "qemu/aarch64/ivshmem-mix",
+                        "qemu/aarch64/ivshmem-smoke",
+                    },
+                )
+                self.assertTrue(
+                    {
+                        "test-axvisor-aarch64-qemu-http-control-plane-browser-console-ivc",
+                        "test-axvisor-aarch64-qemu-ivshmem-mix",
+                    }.isdisjoint(row["id"] for row in axvisor_rows)
+                )
                 active_commands = "\n".join(
                     line for line in commands.splitlines()
                     if not line.lstrip().startswith("#")
                 )
-                self.assertRegex(active_commands, r"--test-case[^\n]*qemu/aarch64/general(?:[,\s]|$)")
-                self.assertNotRegex(active_commands, r"--test-case[^\n]*qemu/aarch64/ivc(?:[,\s]|$)")
-                self.assertIn("qemu/aarch64/ivc-local", selected_test_cases(commands))
+                self.assertRegex(
+                    active_commands,
+                    r"--test-case[^\n]*qemu/aarch64/general(?:[,\s]|$)",
+                )
+                obsolete_ivshmem_cases = {
+                    "qemu/aarch64/ivc",
+                    "qemu/aarch64/ivc-local",
+                    "qemu/aarch64/ivc-arceos",
+                    "qemu/aarch64/ivc-starry",
+                    "qemu/aarch64/ivc-group",
+                    "qemu/aarch64/ivshmem-pci",
+                }
+                self.assertTrue(
+                    obsolete_ivshmem_cases.isdisjoint(selected_test_cases(commands))
+                )
+                self.assertIn("qemu/aarch64/ivshmem-mesh", selected_test_cases(commands))
                 # The ordinary CI check keeps the native StarryOS board suite but no
                 # longer registers the single-guest AxVisor smokes.
                 self.assertIn(
@@ -463,7 +497,7 @@ command = "cargo xtask clippy --all"
         # Only registered nightly suites route here; disabled suites fail planning.
         for path in (
             "apps/axvisor/normal/qemu-timer-stress/gicv3-timer-stress/qemu-aarch64.toml",
-            "benchmarks/axvisor/board-orangepi-5-plus/ivc-benchmark/benchmark/board-orangepi-5-plus-ivc-benchmark.toml",
+            "benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark/board-orangepi-5-plus-ivshmem-benchmark.toml",
             "benchmarks/axvisor/board-orangepi-5-plus/vcpu-perf/performance/board-orangepi-5-plus-vcpu-perf.toml",
             "benchmarks/axvisor/board-orangepi-5-plus/task-switch/board-orangepi-5-plus-task-switch.toml",
             "benchmarks/starry/block-rw-bench/board-orangepi-5-plus.toml",
@@ -836,6 +870,31 @@ command = "cargo xtask clippy --all"
             "cargo xtask starry test qemu --arch aarch64 --test-case qemu/system",
         )
 
+    def test_ivshmem_mix_fixture_change_selects_leaf_case(self) -> None:
+        path = "test-suit/axvisor/qemu/aarch64/ivshmem-mix/tests/ivshmem-mix.toml"
+        impact = ci_impact.analyze_changed_paths(
+            ci_plan.WORKSPACE_ROOT,
+            [Path(path)],
+            {},
+        )
+        self.assertTrue(impact.exclusive)
+        self.assertEqual(impact.test_suite_paths, (path,))
+
+        plan = ci_plan.build_main_plan(ci_plan.replace(self.upstream, impact=impact))
+        rows = plan["axvisor_matrix"]["include"]
+
+        self.assertEqual(len(rows), 1)
+        self.assertFalse(plan["static_required"])
+        self.assertEqual(
+            rows[0]["template_id"],
+            "test-axvisor-aarch64-qemu-http-ivshmem",
+        )
+        self.assertEqual(
+            rows[0]["command"],
+            "cargo xtask axvisor test qemu --arch aarch64 "
+            "--test-case qemu/aarch64/ivshmem-mix/ivshmem-mix",
+        )
+
     def test_pure_board_suite_change_runs_only_the_exact_board_case(self) -> None:
         path = (
             "test-suit/starryos/board-orangepi-5-plus/"
@@ -1101,6 +1160,43 @@ command = "cargo xtask clippy --all"
         with self.assertRaisesRegex(ci_plan.PlanError, "not registered"):
             ci_plan.build_main_plan(context)
 
+    def test_manual_axvisor_app_paths_do_not_require_ci_registration(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            group = Path("apps/axvisor/normal")
+            manual_app = group / "manual-demo"
+            marker = manual_app / "ci.toml"
+            case = manual_app / "functional/board-example.toml"
+            build = case.with_name("build-aarch64-unknown-none-softfloat.toml")
+            shared_config = manual_app / "configs/guest.toml"
+            for path in (marker, case, build, shared_config):
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_text("", encoding="utf-8")
+            (root / marker).write_text('mode = "manual"\n', encoding="utf-8")
+
+            self.assertEqual(
+                ci_plan.resolve_suite_selections(
+                    root, [], [path.as_posix() for path in (marker, case, shared_config)],
+                ),
+                [],
+            )
+            with self.assertRaisesRegex(ci_plan.SuiteRouteError, "not registered in CI"):
+                ci_plan.resolve_suite_selections(
+                    root, [], [(group / "unregistered-demo/config.toml").as_posix()],
+                )
+
+            checks = [{
+                "id": "registered-demo",
+                "name": "Board example",
+                "suite": [{
+                    "kind": "axvisor-board",
+                    "board": "example",
+                    "cases": ["manual-demo/functional"],
+                }],
+            }]
+            selections = ci_plan.resolve_suite_selections(root, checks, [case.as_posix()])
+            self.assertEqual([selection.template_id for selection in selections], ["registered-demo"])
+
     def test_unsupported_test_group_fails_planning(self) -> None:
         with self.assertRaisesRegex(
             ci_plan.PlanError,
@@ -1276,7 +1372,7 @@ command = "true"
         )
         self.assertNotIn("test-orangepi-5-plus-dualguest-robot", nightly_rows)
         self.assertNotIn(
-            "test-axvisor-self-hosted-board-orangepi-5-plus-ivc-benchmark",
+            "test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem-benchmark",
             nightly_rows,
         )
         benchmark_rows = self.assert_unique_ids(
@@ -1286,7 +1382,7 @@ command = "true"
         )
         self.assertNotIn("test-orangepi-5-plus-dualguest-robot", benchmark_rows)
         self.assertIn(
-            "test-axvisor-self-hosted-board-orangepi-5-plus-ivc-benchmark",
+            "test-axvisor-self-hosted-board-orangepi-5-plus-ivshmem-benchmark",
             benchmark_rows,
         )
 
@@ -1329,88 +1425,69 @@ command = "true"
                 self.assertTrue(any(re.search(pattern, f"DUAL_PICK_CI_FAIL guest={guest} status=1\n")
                                     for pattern in step["fail_regex"]))
 
-    def test_ivc_benchmark_board_runs_benchmark_from_guest_shell(self) -> None:
-        root = MODULE_PATH.parents[2]
+    def test_ivshmem_board_requires_complete_guest_results(self) -> None:
         case_dir = (
-            root / "benchmarks/axvisor/board-orangepi-5-plus/ivc-benchmark"
+            MODULE_PATH.parents[2]
+            / "benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark"
         )
-        vm_config = tomllib.loads(
-            (case_dir / "starry-axivc-benchmark.toml").read_text()
+        config = tomllib.loads(
+            (case_dir / "board-orangepi-5-plus-ivshmem-benchmark.toml").read_text()
         )
-        board_config = tomllib.loads(
-            (
-                case_dir / "benchmark/board-orangepi-5-plus-ivc-benchmark.toml"
-            ).read_text()
+        linux, mode, *case_steps, complete, exit_linux, zephyr, exit_zephyr = (
+            config["shell_check_steps"]
         )
+        self.assertEqual(linux["shell_cmd"], "vm console 1")
+        self.assertEqual(
+            exit_linux["shell_prefix"], "IVSHMEM_LINUX_INIT BENCHMARK_EXIT=0 stable=idle"
+        )
+        self.assertEqual(zephyr["shell_cmd"], "vm console 2")
+        self.assertEqual(
+            exit_zephyr["shell_prefix"],
+            "IVSHMEM Zephyr benchmark echo pass bytes=1232076800 chunks=400 mode=roundtrip",
+        )
+        for step in (mode, *case_steps, complete):
+            self.assertNotIn("shell_cmd", step)
+            self.assertNotIn("timeout", step)
 
-        benchmark = "/usr/bin/ivc-starry-bench"
-        cmdline = vm_config["kernel"]["cmdline"]
-        # Avoid the rootfs systemd init: it cannot finish booting without
-        # kernel uevent netlink on this board.  Keep an interactive /bin/sh as
-        # PID 1 and run the benchmark from the guest shell as its child.
-        self.assertNotIn(benchmark, cmdline)
-        self.assertIn("init=/bin/sh", cmdline)
-        self.assertIn(
-            '-- -c "cd /root; export PS1=$USER@$HOSTNAME:~#; exec /bin/sh -i"',
-            cmdline,
-        )
+        (mode_pattern,) = mode["success_regex"]
+        self.assertRegex("AXVISOR_IVSHMEM_BENCH_MODE=roundtrip\n", mode_pattern)
+        for step, size in zip(case_steps, (262144, 524288, 1048576, 10485760), strict=True):
+            (pattern,) = step["success_regex"]
+            line = (
+                "[VM 1] [test_output] average sendBandwidth = 1000.23 MB/s, "
+                "average receiveBandwidth = 1500.34 MB/s, "
+                f"testTime = 100, datasize = {size}\r\n"
+            )
+            self.assertRegex(line, pattern)
+            self.assertNotRegex(line.replace("testTime = 100", "testTime = 99"), pattern)
+            self.assertNotRegex(line.replace(f"{size}\r", f"{size}0\r"), pattern)
+            self.assertNotRegex(line.replace("[VM 1]", "[VM 2]"), pattern)
 
-        steps = board_config["shell_check_steps"]
-        attach_indices = [
-            index
-            for index, step in enumerate(steps)
-            if step.get("shell_cmd", "").strip() == "vm console 1"
-        ]
-        launch_indices = [
-            index
-            for index, step in enumerate(steps)
-            if benchmark in step.get("shell_cmd", "")
-        ]
-        self.assertEqual(len(attach_indices), 1)
-        self.assertEqual(len(launch_indices), 1)
-        self.assertLess(attach_indices[0], launch_indices[0])
-
-        launch = steps[launch_indices[0]]
-        self.assertEqual(launch["shell_prefix"], "root@starry:")
-        pass_pattern = (
-            "(?m)^(?:\\[VM 1\\] )?AXVISOR_IVC_BENCH_RESULT=PASS "
-            "cases=4 testTime=100 bytes=1232076800 chunks=400\\s*$"
-        )
-        self.assertEqual(launch["success_regex"], [pass_pattern])
-        for pattern in launch["success_regex"]:
-            self.assertIsNone(re.search(pattern, launch["shell_cmd"]))
         marker = (
-            "AXVISOR_IVC_BENCH_RESULT=PASS cases=4 testTime=100 "
-            "bytes=1232076800 chunks=400"
+            "AXVISOR_IVSHMEM_BENCH_RESULT=PASS mode=roundtrip cases=4 testTime=100 "
+            "sent_bytes=1232076800 received_bytes=1232076800 verified_chunks=400"
         )
-        self.assertTrue(
-            any(
-                re.search(pattern, f"{marker}\n")
-                for pattern in launch["success_regex"]
-            )
-        )
-        self.assertTrue(
-            any(
-                re.search(pattern, f"[VM 1] {marker}\n")
-                for pattern in launch["success_regex"]
-            )
-        )
-        mismatch = marker.replace("bytes=1232076800", "bytes=1232076799")
-        self.assertIsNone(re.search(pass_pattern, f"{mismatch}\n"))
-
-        fail_patterns = board_config["fail_regex"]
-        for sample in (
-            "Kernel panic - not syncing\n",
-            "panicked at kernel/src/task/exit.rs: Attempted to kill init!\n",
-            "AXIVC Starry benchmark peer ready failed\n",
-            "AXIVC Starry benchmark send failed\n",
-            "AXIVC Starry benchmark recv failed\n",
-            "AXIVC Zephyr-Starry benchmark failed\n",
+        (pattern,) = complete["success_regex"]
+        for prefix in ("", "[VM 1] "):
+            line = prefix + marker + "\r\n"
+            self.assertRegex(line, pattern)
+        for line in (
+            "echo " + marker,
+            marker.replace("verified_chunks=400", "verified_chunks=399"),
+            marker.replace("received_bytes=1232076800", "received_bytes=1232076799"),
+            "[VM 2] " + marker,
+            "AXVISOR_IVSHMEM_BENCH_RESULT=PASS cases=4 testTime=100 "
+            "bytes=1232076800 chunks=400",
         ):
-            with self.subTest(sample=sample):
-                self.assertTrue(
-                    any(re.search(pattern, sample) for pattern in fail_patterns)
-                )
+            self.assertNotRegex(line + "\n", pattern)
+
+        for line in (
+            "Kernel panic - not syncing",
+            "[VM 1] IVSHMEM_LINUX_INIT FAIL reason=benchmark-exit",
+            "AXVISOR_IVSHMEM_BENCH_FAIL reason=timeout case=0 iteration=0",
+            "[VM 2] AXVISOR_IVSHMEM_BENCH_RESULT=FAIL reason=payload",
+        ):
+            self.assertTrue(any(re.search(pattern, line) for pattern in config["fail_regex"]), line)
 
     def test_single_client_robot_check_routing(self) -> None:
         root = MODULE_PATH.parents[2]
@@ -1970,34 +2047,84 @@ node_version = "latest"
                     selection.command,
                 )
 
-    def test_ivc_input_changes_select_their_qemu_cases(self) -> None:
-        scenarios = (
-            ("apps/arceos/ivc_publisher/src/main.rs", {"qemu/aarch64/ivc-local"}),
-            ("apps/arceos/ivc_subscriber/src/main.rs", {"qemu/aarch64/ivc-arceos"}),
-            (
-                "virtualization/axivc/src/message/receiver.rs",
-                {"qemu/aarch64/ivc-local", "qemu/aarch64/ivc-arceos"},
+    def test_ci_owned_app_inputs_route_to_registered_qemu_case(self) -> None:
+        path = "apps/common/ivshmem/include/ivshmem.h"
+        impact = ci_impact.analyze_changed_paths(
+            ci_plan.WORKSPACE_ROOT, [Path(path)], {}
+        )
+        self.assertFalse(impact.full)
+        self.assertEqual(impact.input_selections, ("axvisor:qemu:aarch64",))
+        self.assertNotIn(path, impact.ignored_apps)
+
+        rows = ci_plan.build_main_plan(
+            ci_plan.replace(self.upstream, impact=impact)
+        )["axvisor_matrix"]["include"]
+        rows_by_id = {row["id"]: row for row in rows}
+        self.assertIn("test-axvisor-aarch64-qemu-http-ivshmem", rows_by_id)
+        self.assertIn(
+            "qemu/aarch64/ivshmem-mix",
+            selected_test_cases(
+                rows_by_id["test-axvisor-aarch64-qemu-http-ivshmem"]["command"]
             ),
         )
-        for path, expected_cases in scenarios:
-            with self.subTest(path=path):
-                impact = ci_impact.analyze_changed_paths(
-                    ci_plan.WORKSPACE_ROOT, [Path(path)], {}
-                )
-                self.assertFalse(impact.full)
-                self.assertEqual(impact.input_selections, ("axvisor:qemu:aarch64",))
-                self.assertNotIn(path, impact.ignored_apps)
-                rows = ci_plan.build_main_plan(
-                    ci_plan.replace(self.upstream, impact=impact)
-                )["axvisor_matrix"]["include"]
-                check = next(
-                    row
-                    for row in rows
-                    if row["id"]
-                    == "test-axvisor-aarch64-qemu-http-control-plane-browser-console-ivc"
-                )
-                selected_cases = selected_test_cases(check["command"])
-                self.assertTrue(expected_cases.issubset(selected_cases))
+
+    def test_starry_ivshmem_adapter_routes_to_starry_and_mix_qemu(self) -> None:
+        path = "os/StarryOS/kernel/src/pseudofs/dev/ivshmem_session.rs"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            package_dirs = {
+                "starry-kernel": "os/StarryOS/kernel",
+                "starryos": "os/StarryOS/starryos",
+                "arceos-test-suit": "test-suit/arceos/rust",
+                "axvisor": "os/axvisor",
+            }
+            packages = [
+                {
+                    "id": f"path+file:///{name}#0.1.0",
+                    "name": name,
+                    "manifest_path": str(root / relative / "Cargo.toml"),
+                }
+                for name, relative in package_dirs.items()
+            ]
+            ids = {package["name"]: package["id"] for package in packages}
+            nodes = [
+                {
+                    "id": package["id"],
+                    "deps": (
+                        [{"pkg": ids["starry-kernel"], "dep_kinds": []}]
+                        if package["name"] == "starryos"
+                        else []
+                    ),
+                }
+                for package in packages
+            ]
+            metadata = {
+                "workspace_members": [package["id"] for package in packages],
+                "packages": packages,
+                "resolve": {"nodes": nodes},
+            }
+            impact = ci_impact.analyze_changed_paths(
+                root,
+                [Path(path)],
+                {arch: metadata for arch in ci_impact.ARCH_TARGETS},
+            )
+
+        self.assertFalse(impact.full)
+        self.assertEqual(impact.changed_packages, ("starry-kernel",))
+        self.assertEqual(impact.affected_oses, ("starry",))
+        self.assertEqual(impact.input_selections, ("axvisor:qemu:aarch64",))
+        self.assertNotIn(path, impact.ignored_apps)
+
+        plan = ci_plan.build_main_plan(ci_plan.replace(self.upstream, impact=impact))
+        rows = self.assert_unique_ids(main_test_rows(plan))
+        self.assertIn("test-starry-aarch64-qemu", rows)
+        self.assertIn("test-axvisor-aarch64-qemu-http-ivshmem", rows)
+        self.assertIn(
+            "qemu/aarch64/ivshmem-mix",
+            selected_test_cases(
+                rows["test-axvisor-aarch64-qemu-http-ivshmem"]["command"]
+            ),
+        )
 
     def assert_unique_ids(
         self, rows: list[dict[str, Any]]

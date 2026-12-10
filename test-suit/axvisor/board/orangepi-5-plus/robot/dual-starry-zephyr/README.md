@@ -2,11 +2,8 @@
 
 该场景通过 AxVisor 同时启动 StarryOS 感知客户机和 Zephyr 控制客户机：
 
-- StarryOS 使用最新 `ivc-sdk` 的 `axivc_publish/send/close` 发布48字节
-  `PerceptionResultV2`；
-- Zephyr 将 `ivc-sdk` 作为 module 链入镜像，使用
-  `axivc_subscribe/recv/close`；
-- IVC key 为 `0x49564301`，channel 大小为64 KiB；
+- StarryOS 为 peer 0，Zephyr 为 peer 1，同属 `ivshmem-pci` group 9；
+- 感知程序和控制固件须通过公共 `ivshmem.h` 传递 48 字节 `PerceptionResultV2`。现有外部版本使用 `ivc-sdk` 的发布/订阅接口，需在 `aka-rk3588` 迁移并由 TGOSImages 重建。在取得配套产物前，双客户机业务验收受阻；
 - Zephyr 保留1 ms非阻塞轮询、最新帧策略、50 ms机械臂插值和350 ms输入看门狗；
 - UART6 只分配给 Zephyr，摄像头、NPU 和 SD 根存储由 StarryOS 使用。
 - RTL8125 及其 PCIe、ITS/LPI 资源由 AxVisor 独占，用于 `8080` 网页 Shell。
@@ -20,43 +17,37 @@
 - `tgoskits` 维护 AxVisor、双客户机 VM 配置和板卡测试场景；
 - `tgosimages` 维护 StarryOS 与 Zephyr 的系统构建环境和发布产物；
 - `aka-rk3588` 维护感知、公共消息协议和 Zephyr 机器人控制应用；
-- `ivc-sdk` 维护 StarryOS/Linux 与 Zephyr 共用的 AXIVC 实现。
+- 本仓库的 `apps/common/ivshmem/include/ivshmem.h` 定义两端需要采用的公共接口。
 
 这些是独立 Git 仓库，不要求使用某个固定的父目录名称。下文命令分别从对应仓库根目录
 执行；`tgoskits` 表示标准仓库名，不使用开发者本机 checkout 的别名。
 
 ## 构建客户机镜像
 
-StarryOS 由当前 TGOSKits checkout 构建并打入 AxVisor 宿主 initramfs，确保 CI 使用本次源码生成的
-客户机。单 vCPU 配置保留原有核心分配，日志级别为 Warn，避免逐帧内核日志进入性能测量。
+TGOSImages 使用 TGOSKits 的测例配方构建 StarryOS。配方保留单 vCPU 的核心分配，日志级别为 Warn，避免逐帧内核日志进入性能测量。
 
 ```bash
-# 在 tgoskits 仓库根目录执行，顺序与 CI 一致
-cargo xtask starry build \
+# 在 tgosimages 仓库根目录执行
+./scripts/os/starry.sh orangepi-5-plus \
+  --source-mode local --src-dir ../tgoskits \
   --config test-suit/axvisor/board/orangepi-5-plus/robot/dual-starry-zephyr/starry-guest-build.toml \
-  --smp 1
-cargo xtask axvisor build \
-  --arch aarch64 \
-  --config test-suit/axvisor/board/orangepi-5-plus/robot/dual-starry-zephyr/build-aarch64-unknown-none-softfloat.toml
+  --images-dir IMAGES/orangepi/dualguest-robot-starry \
+  --image-name starryos.bin --smp 1
 ```
 
-StarryOS 产物为 `target/aarch64-unknown-none-softfloat/release/starryos.bin`；修改客户机
-源码后需依次重新构建 StarryOS 和 AxVisor。DTB GPA 由准备后的客户机内存布局自动选择。
+将生成的内核复制到板端 `/guest/robot-dual/starry/starryos.bin`。`guests/starry/guest.toml` 从这个位置读取内核，`dtb_load_addr = 0x4fe0_0000` 对应首段保留内存的最后 2 MiB。
 
 Zephyr 继续使用 TGOSImages 的标准构建入口：
 
 ```bash
 # 在 tgosimages 仓库根目录执行
-./scripts/apps/aka-rk3588-zephyr.sh --image-name orangepi-robot-control-sdk
+./scripts/apps/aka-rk3588-zephyr.sh \
+  --images-dir IMAGES/orangepi/dualguest-robot \
+  --image-name orangepi-robot-control-sdk
 ```
 
-该入口使用 TGOSImages 管理的 Zephyr、补丁和工具链，并调用 AKA 控制应用及 IVC SDK。
-产物为 `IMAGES/orangepi/zephyr/orangepi-robot-control-sdk` 及同名 `.dtb`；本场景的
-VM 配置按板端绝对路径 `/guest/zephyr/...` 引用它们，由 CI 与板端宿主环境在位提供
-（构建机本地存在同路径文件时也会被复制进宿主 initramfs）。它们须与感知程序、模型、
-脚本和机器人标定保持匹配。记录各仓库版本和未提交补丁；已有 checkout 不会被构建脚本
-自动更新或清理。客户机启动镜像与 Axvisor 一起通过宿主 initramfs 上传；用户态资产仍需
-预先安装到客户机根文件系统，并完成 `sync`。
+该入口使用 TGOSImages 管理的 Zephyr、补丁和工具链，并调用 AKA 控制应用及其传输适配。
+把同一次构建的 `orangepi-robot-control-sdk.bin` 和 `orangepi-robot-control-sdk.dtb` 复制到板端 `/guest/robot-dual/zephyr/`。共用的 Zephyr 配置使用 `dtb_load_addr = 0x47e0_0000`，在客户机内存的最后 2 MiB。StarryOS 版感知程序、模型、脚本和现场机器人标定须在客户机根文件系统就位，并完成 `sync`。
 
 ## 构建与启动 AxVisor
 
@@ -107,7 +98,7 @@ AxVisor 的 `exit` 会先调用宿主文件系统关闭流程。StarryOS 用户�
 
 这是 StarryOS + Zephyr 的实体板集成回归测试：检查内核或驱动更新后，是否出现
 “能够启动，但摄像头/NPU 变慢、两客户机失联或执行器没完成动作”的问题。
-这些真实设备与时序无法仅由主机单元测试证明。AxVisor 提供 IVC 和设备隔离，StarryOS
+这些真实设备与时序无法仅由主机单元测试证明。AxVisor 提供 ivshmem 和设备隔离，StarryOS
 负责感知，Zephyr 独占 UART6，负责决策、底盘及机械臂。
 
 本专用 CI guest 在 `guests/starry/guest.toml` 的 `[kernel].cmdline` 中显式使用
@@ -123,15 +114,15 @@ StarryOS 测试 Shell 出现 `root@starry:` 前缀的提示符后，board 配置
 10 秒内未收到确认也会失败。随后使用固定绝对路径运行，不依赖前一步的 shell 变量：
 
 ```sh
-/home/orangepi/robot-ci/aka-rk3588-dual/run_dual_pick_ci_once.sh --min-fps 28
+/home/orangepi/robot-ci/aka-rk3588-dual-starry/run_dual_pick_ci_once.sh --min-fps 28
 ```
 
-消息和失败处理按以下顺序进行；IVC 通道 key 为 `0x49564301`：
+感知端和控制端按以下顺序处理消息和失败：
 
 1. **配置。** StarryOS 读取本板标定与控制参数，发送带 session、配置 CRC 的 `BEGIN`、
    9 条 `CHUNK`、`COMMIT`。Zephyr 逐条返回 `ACK`，校验并应用配置后返回 `APPLIED`。
    回复错误、拒绝或超时均失败；BEGIN 最多等 90 秒。配置完成后才开始性能计时。
-2. **感知与动作。** StarryOS 每帧真实采集、解码、运行 NPU 和红桶检测，经 IVC 发送
+2. **感知与动作。** StarryOS 每帧真实采集、解码、运行 NPU 和红桶检测，经 ivshmem 发送
    48 字节 `PerceptionResultV2`：序号、时间戳及球/桶的可见性、位置、大小、置信度。
    Zephyr 取最新有效结果决定底盘动作，以独立的 50 ms 周期推进机械臂；逐帧结果
    **没有 ACK**。前两个约 10 秒窗口各须达到 28 FPS。约第 20 秒起仍真实推理，
@@ -144,33 +135,30 @@ StarryOS 测试 Shell 出现 `root@starry:` 前缀的提示符后，board 配置
    期间继续发送末尾场景，避免输入断流。Zephyr 返回 `CONTROL_RESULT`，状态为
    `pending`、`failed` 或 `success`，附本次 session、配置 CRC、完成周期、检查位和错误码。
    旧会话回复不能充当成功；失败回复、错误检查位或等不到成功回复都会使 CI 失败。
-5. **最终判定。** StarryOS 关闭摄像头、释放模型并关闭 IVC 后，才生成唯一的
+5. **最终判定。** StarryOS 关闭摄像头、释放模型并关闭 ivshmem 后，才生成唯一的
    `DUAL_PICK_APPLICATION_PASS`。脚本核对两个窗口、匹配的控制结果、至少 62 秒时长、
    清理及零退出码；board 入口还须 `sync` 成功，才输出独占一行的
    `DUAL_PICK_CI_PASS guest=starry-zephyr`。中间日志和 Zephyr 串口文字不能代替最终结果。
 
-NPU 调用错误、IVC 发送失败或丢帧、执行器读写/反馈错误都会失败；进入 CI 控制模式后，
+NPU 调用错误、ivshmem 发送失败或丢帧、执行器读写/反馈错误都会失败；进入 CI 控制模式后，
 未完成时约 350 ms 输入断流也会停车并锁定失败。少量坏帧允许剔除并记录，连续采集/解码
 失败达到 10 次则退出，坏帧不计入有效 FPS。这项测试验证真实感知性能、双向通信和
 受控执行器反馈；预设场景允许模拟夹持成功，不能证明识别准确率、真实抓球入桶、
 地面行驶、长期稳定性或硬件急停。
 
 本 SD 场景使用板卡类型 `OrangePi-5-Plus-Robot-UART6`，与 Linux + Zephyr 场景顺序
-共用同一块板。CI 从当前 checkout 构建 StarryOS 并嵌入 AxVisor，确保源码修改得到测试。
-感知程序、Zephyr 镜像和 CI 脚本须配套更新。board 入口以 `shell_check_steps`
-逐步注入短命令。双客户机运行目录 `/home/orangepi/robot-ci/aka-rk3588-dual` 独立于
-单客户机 `/home/orangepi/robot-ci/aka-rk3588` 与通用 `/home/orangepi/robot/aka-rk3588`。
+共用同一块板。更新 StarryOS 内核时，随相应的感知程序与 Zephyr 镜像更新板端部署。board 入口以 `shell_check_steps` 逐步注入短命令。StarryOS 运行目录为 `/home/orangepi/robot-ci/aka-rk3588-dual-starry`，可在同一 SD 根上与 Linux 版 `/home/orangepi/robot-ci/aka-rk3588-dual` 并存。
 
 ## 如需迁移到 eMMC
 
-当前仓库不提供可直接运行的 eMMC board 配置。StarryOS VM 本身无需改变 IVC、
+当前仓库不提供可直接运行的 eMMC board 配置。StarryOS VM 本身无需改变 ivshmem、
 UART6 或内存布局，但迁移时必须：
 
 1. 创建 eMMC 专用 board type 和 board 配置，不与 SD CI 共用板卡池。
 2. 根据 U-Boot 和 AxVisor 中的实际枚举结果，删除 SD 专用的显式
    `setenv bootargs`，或将它改为 eMMC 宿主根分区。
-3. 在构建机准备 Zephyr 启动镜像，将用户态运行包和机器人标定部署到 eMMC 根文件系统，
+3. 在 eMMC 宿主根文件系统准备 StarryOS 和 Zephyr 的启动镜像，将用户态运行包和机器人标定部署到客户机根文件系统，
    完成 `sync` 后再冷启动。
 4. 保留 `guests/starry/guest.toml` 中的 UART6、PCIe PHY、USB0 控制器和 Combo PHY 排除项。
-5. 重新验证根分区、摄像头、NPU、IVC、UART6、网络 Shell 和完整
+5. 重新验证根分区、摄像头、NPU、ivshmem、UART6、网络 Shell 和完整
    `run_dual_pick_ci_once.sh`；SD 的通过结果不能代替 eMMC 实机验收。

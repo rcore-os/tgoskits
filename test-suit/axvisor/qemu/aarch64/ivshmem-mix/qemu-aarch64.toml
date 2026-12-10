@@ -1,0 +1,28 @@
+args = [
+    "-nographic",
+    "-snapshot",
+    "-cpu",
+    "cortex-a72",
+    "-machine",
+    "virt,virtualization=on,gic-version=3",
+    "-smp",
+    "4",
+    "-m",
+    "8g",
+    "-append",
+    "axvisor.vm_start=1,2,3,4",
+]
+fail_regex = [
+    "(?i)\\bpanic(?:ked)?\\b",
+    "(?i)kernel panic",
+    "(?i)unhandled page fault",
+    "IVSHMEM_PAIRWISE_FAIL[^\\r\\n]*\\r?\\n",
+    "VM\\[\\d+\\] boot failed",
+    "(?i)vCPU.*exited with a fault",
+]
+timeout = 300
+to_bin = true
+uefi = false
+
+[axbuild]
+checks = ["tests/ivshmem-mix.toml"]

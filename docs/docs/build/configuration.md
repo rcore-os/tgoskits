@@ -106,10 +106,22 @@ DWARF = "y"
 | `log` | `Warn` | 转成 `AX_LOG=<小写级别>` |
 | `max_cpu_num` | 无 | 写入 `SMP`；大于 1 时显式增加 `smp` 能力；0 非法 |
 | `rustflags` | `[]` | 每项为一个完整 rustc 参数；在 std/no_std Cargo 配置生成后，追加到当前有效来源，不做 shell 展开 |
-| `[runtime]` | 两项均未指定 | `task_stack_size` 和 `scheduler_tick_ms` 分别控制任务栈字节数及调度 tick 毫秒数 |
+| `[runtime]` | 各项均未指定 | `task_stack_size` 控制任务栈字节数，`scheduler_tick_ms` 控制调度 tick 毫秒数，`nohz_full` 选择允许按需停 tick 的逻辑 CPU |
 | `[env]` | 空表 | 原样加入 Cargo 环境；保留的日志和 runtime 参数必须使用 typed 字段 |
 
 根级 `rustflags` 复用 `append_cargo_rustflags()`：没有显式环境覆盖时保留 target 配置中的栈保护、调试和链接参数。显式 `CARGO_ENCODED_RUSTFLAGS` 或 `RUSTFLAGS` 仍按 Cargo 的原优先级覆盖配置来源，追加项进入该有效来源，不会自动恢复被遮蔽的默认值。需要在默认参数之上扩展时使用根级数组；完整契约见 [axbuild 构建参数追加](https://github.com/rcore-os/tgoskits/blob/dev/docs/design/axbuild-rustflags.md)。
+
+`runtime.nohz_full` 接收从 0 开始的逻辑 CPU 列表，支持逗号和闭区间。例中的 CPU 4 至 7 允许按需停止周期 tick，其他 CPU 沿用常规调度。AxVisor 宿主和 ArceOS 客户机分别读取自己的构建配置，单 vCPU 客户机使用 `nohz_full = "0"`。
+
+```toml
+[runtime]
+scheduler_tick_ms = 10
+nohz_full = "4-7"
+```
+
+当前支持使用稳定调度时钟的 AArch64，SMP 还需支持调度 IPI。配置支持逻辑编号 0 至 127，构建和启动时分别检查 CPU 容量和实际拓扑。清空列表即可恢复原来的周期策略。
+
+`RunQueue::can_stop_active_tick()` 只允许当前运行的内核 FIFO 任务停 tick。切到 RR 等其他策略、队列中有 Deadline 或 Stop 任务、启用有限 RT 带宽，或当前任务拥有用户地址空间、注册了基于 tick 的 CPU 时间采样或延后工作时，保留周期 tick。只提供生命周期回调的任务扩展可停 tick，包括 AxVisor 的 vCPU 扩展。多 CPU 系统也为等待的 Fair 任务保留周期负载均衡。远核入队使目标 CPU 重新需要 tick 时，`CpuRemote::publish_tick_dependency()` 通知目标 CPU，`LocalClockEvent::reconcile_active_tick()` 在关中断的调度或 IRQ 返回点处理停启。睡眠和一次性期限继续合用同一个物理定时器。启动日志打印配置的 CPU 掩码，`ax_runtime::diagnostics::active_scheduler_tick_stopped()` 可以查询当前 CPU 的实际状态。
 
 只有显式 `defconfig` 导出使用 `default_build_info_path_in_workspace()` 生成的默认输出路径：
 

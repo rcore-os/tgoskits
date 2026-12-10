@@ -19,7 +19,7 @@ shell_cmd = "vm console 1"
 
 [[shell_check_steps]]
 shell_prefix = "orangepi@orangepi5plus:~"
-shell_cmd = "d=/home/orangepi/robot-ci/aka-rk3588-dual; m=DUAL_PICK_CI; g=linux-zephyr"
+shell_cmd = "d=/home/orangepi/robot-ci/aka-rk3588-dual-linux; m=DUAL_PICK_CI; g=linux-zephyr"
 
 [[shell_check_steps]]
 shell_prefix = "orangepi@orangepi5plus:~"

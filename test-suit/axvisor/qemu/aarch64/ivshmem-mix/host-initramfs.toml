@@ -1,0 +1,8 @@
+# The Linux, StarryOS and Zephyr payloads come from the ivshmem-mix/
+# subtree in the managed qemu-aarch64 image bundle referenced by these configs.
+vm_configs = [
+    "test-suit/axvisor/qemu/aarch64/ivshmem-mix/configs/peer-0.toml",
+    "test-suit/axvisor/qemu/aarch64/ivshmem-mix/configs/peer-1-zephyr.toml",
+    "test-suit/axvisor/qemu/aarch64/ivshmem-mix/configs/peer-2.toml",
+    "test-suit/axvisor/qemu/aarch64/ivshmem-mix/configs/peer-3-linux.toml",
+]

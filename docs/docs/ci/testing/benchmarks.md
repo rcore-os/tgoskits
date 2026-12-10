@@ -47,7 +47,7 @@ Starry 板卡矩阵不设置额外的 `max_parallel` 限制，每个矩阵项使
 
 AxVisor 板卡性能用例位于 `benchmarks/axvisor`；`board_test_group_roots()` 将该目录纳入默认 `.` 组，因此 `--board` 和 `--test-case` 仍通过原入口选择用例。`vm_configs` 是宿主 initramfs 的打包输入，客户机启动资源由 `prepare_guest_payload()` 放到 `/guest/builtin`，不再嵌入宿主内核。无宿主块设备的 VCPU 用例直接保留内存根。
 
-OrangePi IVC 用例的 Starry 内核由同一检出的 `cargo xtask starry build` 生成并打入归档；Zephyr 启动镜像由 `ensure_guest_image_bundles()` 取得，板卡 Linux rootfs 仍需提供匹配的 Starry 用户态 IVC 工作负载。自带镜像和用户态工作负载有各自的来源，不能使用旧 `/guest/starry` 内核替代当前构建产物。
+Orange Pi 5 Plus 的 `orangepi-5-plus-ivshmem-benchmark` 从板上 `/guest/ivshmem/benchmark/` 加载同批 Linux 与 Zephyr 客户机资产。Linux 逐轮发出整块载荷，Zephyr 读完后原样回传，Linux 校验全部字节。`ci_perf_report.py` 将 Linux 发送与接收的速率写入 `ivshmem-roundtrip/` 序列。内核、initramfs 和 DTB 路径以两份客户机清单为准。 [板卡基准与镜像准备](https://github.com/rcore-os/tgoskits/tree/dev/benchmarks/axvisor/board-orangepi-5-plus/ivshmem-benchmark)
 
 OrangePi 网络吞吐检查选择 `benchmark/network-throughput` 并显式传入 `--board-config board-orangepi-5-plus.toml`，避免应用同时提供 OrangePi 与 AKA 配置时无法确定配置文件。`benchmarks/starry/network-throughput/network-bench.sh` 使用 ostool-server 专用 3000 端口的 HTTP 上传、下载和终态查询接口；每条流只有在 `completed` 且客户端与服务端字节数一致时才计入结果。`STARRY_NETWORK_BENCH_RESULT` 经报告器保存为 `network-throughput/<case>/<direction>`，与原 iperf3 指标分别保留历史。
 

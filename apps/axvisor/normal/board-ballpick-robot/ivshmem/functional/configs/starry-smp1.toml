@@ -1,0 +1,40 @@
+[base]
+id = 2
+name = "starry-ivshmem-peer"
+guest_type = "virtualized"
+cpu_num = 1
+phys_cpu_ids = [0x400]
+
+[kernel]
+entry_point = 0x4008_0000
+kernel_load_addr = 0x4008_0000
+kernel_path = "/guest/ivshmem/ballpick/starry/orangepi-5-plus"
+ramdisk_path = "/guest/ivshmem/ballpick/starry/initramfs.cpio.gz"
+ramdisk_load_addr = 0x5000_0000
+cmdline = "earlycon=uart8250,mmio32,0xfeb50000 cpuidle.off=1 rodata=off cma=128M rdinit=/init loglevel=7 HOME=/root USER=root HOSTNAME=starry-ivshmem"
+dtb_load_addr = 0x4000_0000
+
+memory_regions = [[0x4000_0000, 0x4000_0000, 0x7, 0]]
+
+[devices]
+passthrough = []
+disabled = [
+  { path = "/serial@feb90000" },
+  { path = "/pcie@fe150000" },
+  { path = "/pcie@fe160000" },
+  { path = "/pcie@fe170000" },
+  { path = "/pcie@fe180000" },
+  { path = "/pcie@fe190000" },
+  { path = "/phy@fee00000" },
+  { path = "/phy@fee10000" },
+  { path = "/phy@fee20000" },
+  { path = "/phy@fee80000" },
+]
+
+[[devices.virtual]]
+id = "ivshmem0"
+model = "ivshmem-pci"
+group_id = 9
+peer_id = 1
+max_peers = 3
+output_size = 0x18000

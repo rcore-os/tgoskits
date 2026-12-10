@@ -151,10 +151,15 @@ fn new_handle_checkpoints_before_dirtying_when_log_lacks_maximum_transaction_spa
     );
 
     dev.with_journal_handle(1, |dev| {
-        assert_eq!(dev.journal_available_log_records()?, maximum_records);
-        assert_eq!(
-            dev.system.as_ref().unwrap().checkpoint_transactions.len(),
-            2,
+        // A due checkpoint takes every committed transaction, so the whole
+        // ring is free again after one tail update.
+        assert_eq!(dev.journal_available_log_records()?, 3 * maximum_records);
+        assert!(
+            dev.system
+                .as_ref()
+                .unwrap()
+                .checkpoint_transactions
+                .is_empty(),
             "space must be reclaimed before the operation can dirty metadata"
         );
         assert_eq!(
@@ -193,10 +198,19 @@ fn unscoped_metadata_write_reserves_log_space_before_starting_a_transaction() {
 
     dev.write_blocks(&vec![0x7e; BLOCK_SIZE], AbsoluteBN::new(64), 1, true)
         .expect("unscoped write must reclaim space before starting a transaction");
-    assert_eq!(dev.journal_available_log_records().unwrap(), 5);
+    // The checkpoint takes every committed transaction, so one tail update
+    // frees the whole ring rather than only the shortfall.
+    let maximum_records = dev.journal_maximum_transaction_records().unwrap();
     assert_eq!(
-        dev.system.as_ref().unwrap().checkpoint_transactions.len(),
-        2
+        dev.journal_available_log_records().unwrap(),
+        3 * maximum_records
+    );
+    assert!(
+        dev.system
+            .as_ref()
+            .unwrap()
+            .checkpoint_transactions
+            .is_empty()
     );
 }
 

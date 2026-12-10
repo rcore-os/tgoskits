@@ -23,6 +23,7 @@ impl CommonDefaults {
         runtime: RuntimeOptions {
             task_stack_size: None,
             scheduler_tick_ms: None,
+            nohz_full: None,
         },
     };
 }

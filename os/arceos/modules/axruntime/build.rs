@@ -148,6 +148,13 @@ fn build_info_source_from(
     let scheduler_tick_interval_nanos = config
         .scheduler_tick_interval_nanos()
         .map_err(|error| Error::new(ErrorKind::InvalidInput, error))?;
+    let nohz_full_mask = config.nohz_full.mask();
+    if nohz_full_mask != 0 && arch != "aarch64" {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "runtime.nohz_full currently requires an AArch64 system counter",
+        ));
+    }
 
     Ok(quote! {
         pub const ARCH: &str = #arch;
@@ -159,6 +166,7 @@ fn build_info_source_from(
 
         pub const TASK_STACK_SIZE: usize = #task_stack_size;
         pub const SCHEDULER_TICK_INTERVAL_NANOS: u64 = #scheduler_tick_interval_nanos;
+        pub const NOHZ_FULL_MASK: u128 = #nohz_full_mask;
     }
     .to_string())
 }

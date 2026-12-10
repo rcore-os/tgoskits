@@ -12,37 +12,36 @@ mod _entry;
 /// The specified function will be called by the reset handler *after* RAM has been initialized.
 /// If present, the FPU will also be enabled before the function is called.
 ///
-/// The type of the specified function must be `[unsafe] fn() -> !` (never ending function)
+/// The annotated function may be either `fn() -> !` or `unsafe fn() -> !`.
 ///
-/// # 属性参数
+/// Pass the identifier of a type that implements `somehal::KernelOp`.
+/// Before running the function body, the macro initializes the per-CPU
+/// areas, receives the early console, and installs `KernelOp`.
 ///
-/// 此宏**必需**接受一个内核类型参数：
+/// The function body must bind the primary CPU's local area and then call
+/// `somehal::initialize_boot_resources()` while local IRQs are still masked.
+/// Receive the resources before taking over boot memory or using them.
 ///
-/// - **参数**: 指定实现 `somehal::KernelOp` trait 的类型标识符
-/// - **行为**: 自动在函数开头插入 `somehal::init(&<type>)` 调用
+/// # Safety
 ///
-/// # Properties
-///
-/// The entry point will be called by the reset handler. The program can't reference to the entry
-/// point, much less invoke it.
+/// The macro exports `__someboot_main` as `unsafe extern "C" fn() -> !`.
+/// Someboot enters it once on the primary CPU, on its final mapped stack, with
+/// local IRQs masked and before starting any secondary CPU.
 ///
 /// # Examples
 ///
-/// - Entry point with kernel initialization
-///
 /// ```ignore
-/// # #![no_main]
-/// # use pie_boot::entry;
-/// # struct Kernel;
-/// # impl somehal::KernelOp for Kernel {
-/// #     fn ioremap(&self, paddr: usize, size: usize) -> somehal::PagingResult<*mut u8> {
-/// #         Ok(std::ptr::null_mut())
-/// #     }
-/// # }
-/// #[entry(Kernel)]
+/// use platform::{Kernel, start_kernel};
+/// use somehal::KernelOp;
+///
+/// #[somehal::entry(Kernel)]
 /// fn main() -> ! {
-///     // somehal::init(&Kernel) 已自动生成
-///     loop { /* .. */ }
+///     let cpu_idx = somehal::smp::early_current_cpu_idx();
+///     let cpu = somehal::setup::cpu_index(cpu_idx).expect("missing boot CPU area");
+///     Kernel.bind_current_cpu(cpu).expect("failed to bind boot CPU");
+///     // SAFETY: the primary is bound and IRQs remain masked.
+///     unsafe { somehal::initialize_boot_resources() };
+///     start_kernel()
 /// }
 /// ```
 #[proc_macro_attribute]
@@ -50,39 +49,32 @@ pub fn entry(args: TokenStream, input: TokenStream) -> TokenStream {
     _entry::entry(args, input, "__someboot_main")
 }
 
-/// Attribute to declare the secondary entry point of the program
+/// Declares the platform's secondary boot entry.
 ///
-/// # Examples
+/// The annotated function takes no parameters and can refer to its boot
+/// record as `meta`. It may return `()` or diverge with `-> !`. If it returns,
+/// someboot parks the secondary CPU.
 ///
-/// - Simple entry point
+/// # Safety
 ///
-/// ```ignore
-/// # #![no_main]
-/// # use pie_boot::secondary_entry;
-/// #[entry]
-/// fn secondary(cpu_id: usize) -> ! {
-///     loop { /* .. */ }
-/// }
-/// ```
+/// Call the exported `__someboot_secondary` entry once on the target
+/// CPU with paging enabled, a mapped boot stack, local IRQs masked, and a
+/// reference to that CPU's finalized boot record.
 #[proc_macro_attribute]
 pub fn someboot_secondary_entry(args: TokenStream, input: TokenStream) -> TokenStream {
     _entry::entry_secondary(args, input, true)
 }
 
-/// Attribute to declare the secondary entry point of the program
+/// Declares the kernel continuation of the platform's secondary entry.
 ///
-/// # Examples
+/// The annotated function takes no parameters and can refer to its boot
+/// record as `meta`. It may return `()` or diverge with `-> !`.
 ///
-/// - Simple entry point
+/// # Safety
 ///
-/// ```ignore
-/// # #![no_main]
-/// # use pie_boot::secondary_entry;
-/// #[entry]
-/// fn secondary(cpu_id: usize) -> ! {
-///     loop { /* .. */ }
-/// }
-/// ```
+/// Call the exported `__somehal_secondary` entry once on the target CPU after
+/// release, CPU-local binding and setup of its runtime page table
+/// and boot IRQs. The caller keeps local IRQs masked and passes its boot record.
 #[proc_macro_attribute]
 pub fn somehal_secondary_entry(args: TokenStream, input: TokenStream) -> TokenStream {
     _entry::entry_secondary(args, input, false)
