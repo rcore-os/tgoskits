@@ -1,7 +1,7 @@
 //! The virtio-gpu control device.
 
 use alloc::{boxed::Box, vec::Vec};
-use core::mem::size_of;
+use core::{hint::spin_loop, mem::size_of};
 
 use virtio_drivers::{
     BufferDirection, Hal, PAGE_SIZE, read_config,
@@ -12,9 +12,11 @@ use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 use crate::{
     BLOB_FLAG_USE_CROSS_DEVICE, BLOB_FLAG_USE_MASK, BLOB_MEM_GUEST, BLOB_MEM_HOST3D,
-    BLOB_MEM_HOST3D_GUEST, BlobMemory, CapsetInfo, Error, IrqEvent, MAP_CACHE_MASK, OutputInfo,
-    Rect, Resource2dFormat, ResourceCreate3d, ResourceCreateBlob, Transfer3d,
+    BLOB_MEM_HOST3D_GUEST, BlobMemory, CapsetInfo, CursorCommand, CursorSubmission, Error,
+    IrqEvent, MAP_CACHE_MASK, OutputInfo, Rect, Resource2dFormat, ResourceCreate3d,
+    ResourceCreateBlob, Transfer3d,
     ctrl::ControlQueue,
+    cursor::{CURSOR_QUEUE, CursorQueue},
     dma::Dma,
     wire::{
         CmdCtxCreate, CmdCtxResource, CmdGetCapset, CmdGetCapsetInfo, CmdResourceCreate3D,
@@ -26,9 +28,18 @@ use crate::{
     },
 };
 
-/// Control queue index (the device also has a cursor queue, which this driver
-/// does not use).
 const CONTROL_QUEUE: u16 = 0;
+const RESET_READ_LIMIT: usize = 100_000;
+
+/// A device reset was requested, but status zero has not been observed.
+///
+/// Keep DMA and display resources alive; retry via [`VirtIoGpu::try_stop`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("virtio-gpu reset has not been confirmed (status {status:?})")]
+pub struct ResetUnconfirmed {
+    /// Last transport status observed.
+    pub status: DeviceStatus,
+}
 
 /// Receive buffer for control responses of blocking commands.
 const RECV_BUF_SIZE: usize = PAGE_SIZE;
@@ -83,6 +94,7 @@ pub struct VirtIoGpu<H: Hal, T: Transport> {
     frame_buffer_dma: Option<Dma<H>>,
     /// Queue carrying control commands, with the async submission state.
     pub(crate) ctrl: ControlQueue<H>,
+    cursor: Option<CursorQueue<H>>,
     /// Transmit buffer for control requests of blocking commands.
     ///
     /// Blocking requests are copied here before they are submitted: the
@@ -109,6 +121,7 @@ pub struct VirtIoGpu<H: Hal, T: Transport> {
     blob_alignment: Option<u32>,
     /// Device-advertised scanouts, capped to the protocol's sixteen entries.
     num_scanouts: u32,
+    reset_requested: bool,
     reset_done: bool,
     /// Shared-memory region backing mappable blob resources, when the
     /// OS adapter resolved one from the bus (PCI `SHARED_MEMORY_CFG`).
@@ -123,27 +136,40 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
     /// waits — `wait_fence` and the teardown drains — so a stalled or dead
     /// host unwedges the caller with [`Error::TimedOut`] after a fixed time
     /// instead of spinning forever under the consumer's global lock.
-    pub fn new(mut transport: T, clock: fn() -> u64) -> Result<Self, Error> {
-        let negotiated = transport.begin_init(SUPPORTED_FEATURES);
+    pub fn new(transport: T, clock: fn() -> u64) -> Result<Self, Error> {
+        Self::initialize(transport, clock, false)
+    }
+
+    /// Requests cursorq setup in addition to the control queue.
+    ///
+    /// The adapter must supply coherent DMA and a transport with a queue-1
+    /// doorbell and completion route (a shared IRQ is sufficient). A missing
+    /// queue, legacy transport or zero scanouts leaves cursorq unavailable.
+    /// This does not advertise a display cursor plane.
+    pub fn new_with_cursor(transport: T, clock: fn() -> u64) -> Result<Self, Error> {
+        Self::initialize(transport, clock, true)
+    }
+
+    fn initialize(mut transport: T, clock: fn() -> u64, setup_cursor: bool) -> Result<Self, Error> {
+        // Unlike Transport::begin_init, wait for reset to be acknowledged
+        // before setting ACKNOWLEDGE and starting a new ring lifetime.
+        transport.set_status(DeviceStatus::empty());
+        if !read_reset(&transport).is_empty() {
+            return Err(Error::NotReady);
+        }
+        let initial = DeviceStatus::ACKNOWLEDGE | DeviceStatus::DRIVER;
+        transport.set_status(initial);
+        let negotiated =
+            Features::from_bits_truncate(transport.read_device_features()) & SUPPORTED_FEATURES;
+        transport.write_driver_features(negotiated.bits());
+        transport.set_status(initial | DeviceStatus::FEATURES_OK);
+        transport.set_guest_page_size(PAGE_SIZE as u32);
 
         let events_read = read_config!(transport, Config, events_read)?;
         let num_scanouts = read_config!(transport, Config, num_scanouts)?;
         log::debug!(
             "virtio-gpu config: events_read={events_read:#x}, num_scanouts={num_scanouts:#x}"
         );
-
-        let ctrl = ControlQueue::new(
-            &mut transport,
-            CONTROL_QUEUE,
-            negotiated.contains(Features::RING_INDIRECT_DESC),
-            negotiated.contains(Features::RING_EVENT_IDX),
-            clock,
-        )?;
-
-        let queue_buf_send = alloc::vec![0u8; SEND_BUF_SIZE].into_boxed_slice();
-        let queue_buf_recv = alloc::vec![0u8; RECV_BUF_SIZE].into_boxed_slice();
-
-        transport.finish_init();
 
         let has_virgl = negotiated.contains(Features::VIRGL);
         let has_resource_blob = negotiated.contains(Features::RESOURCE_BLOB);
@@ -154,17 +180,47 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
             .contains(Features::BLOB_ALIGNMENT)
             .then(|| read_config!(transport, Config, blob_alignment))
             .transpose()?;
+        let event_idx = negotiated.contains(Features::RING_EVENT_IDX);
+        let cursor = if setup_cursor
+            && num_scanouts != 0
+            && negotiated.contains(Features::VERSION_1)
+            && !transport.requires_legacy_layout()
+        {
+            if !transport.get_status().contains(DeviceStatus::FEATURES_OK) {
+                return Err(Error::NotReady);
+            }
+            let size = transport.max_queue_size(CURSOR_QUEUE);
+            if size == 0 {
+                None
+            } else if transport.queue_used(CURSOR_QUEUE) {
+                return Err(Error::NotReady);
+            } else {
+                Some(CursorQueue::allocate(size, event_idx)?)
+            }
+        } else {
+            None
+        };
+        let queue_buf_send = alloc::vec![0u8; SEND_BUF_SIZE].into_boxed_slice();
+        let queue_buf_recv = alloc::vec![0u8; RECV_BUF_SIZE].into_boxed_slice();
+        let ctrl = ControlQueue::new(
+            &mut transport,
+            CONTROL_QUEUE,
+            negotiated.contains(Features::RING_INDIRECT_DESC),
+            event_idx,
+            clock,
+        )?;
         log::info!(
             "virtio-gpu features: negotiated={negotiated:?}, has_virgl={has_virgl}, \
              has_resource_blob={has_resource_blob}, has_context_init={has_context_init}, \
              blob_alignment={blob_alignment:?}"
         );
 
-        Ok(Self {
+        let mut gpu = Self {
             transport,
             rect: None,
             frame_buffer_dma: None,
             ctrl,
+            cursor,
             queue_buf_send,
             queue_buf_recv,
             next_fence: 1,
@@ -173,9 +229,23 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
             has_context_init,
             blob_alignment,
             num_scanouts: num_scanouts.min(16),
+            reset_requested: false,
             reset_done: false,
             hostmem: None,
-        })
+        };
+        if let Some(cursor) = &gpu.cursor {
+            cursor.publish(&mut gpu.transport)?;
+            if !gpu.transport.queue_used(CURSOR_QUEUE) {
+                // Drop rolls back both publications. It cannot free either
+                // queue if whole-device reset readback fails.
+                return Err(Error::NotReady);
+            }
+        }
+        gpu.transport.finish_init();
+        if gpu.cursor.is_some() && !gpu.transport_ready() {
+            return Err(Error::NotReady);
+        }
+        Ok(gpu)
     }
 
     /// Publishes the shared-memory region backing mappable blob resources.
@@ -204,27 +274,103 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
         self.num_scanouts
     }
 
-    /// Stops all host DMA before an adapter releases backing after an
-    /// ambiguous transport failure. The device must not be used again.
+    /// Stops all host DMA before returning to a caller that releases backing.
     ///
-    /// The control queue's in-flight bookkeeping is discarded synchronously:
-    /// nothing behind a device reset can still complete, so every further
-    /// enqueue, notify, pump or wait fails fast with [`Error::DeviceLost`].
+    /// Legacy callers rely on return as stop proof. This waits indefinitely
+    /// if hardware never acknowledges reset. New owners should use
+    /// [`Self::try_stop`] and retain DMA on failure.
     pub fn reset(&mut self) {
-        if self.reset_done {
-            return;
+        if let Err(error) = self.try_stop() {
+            log::error!("virtio-gpu: {error}; holding DMA until reset completes");
+            while !self.transport.get_status().is_empty() {
+                spin_loop();
+            }
+            self.finish_reset();
         }
-        // Drop the queue bookkeeping first: with the flag set, no concurrent
-        // path can enqueue or kick between the two steps below.
-        self.ctrl.invalidate();
-        self.transport.set_status(DeviceStatus::empty());
-        // VirtIO requires reading status 0 before the driver may release
-        // queue memory or any backing the device could still access.
-        while !self.transport.get_status().is_empty() {
-            core::hint::spin_loop();
+    }
+
+    /// Requests whole-device reset and checks for status zero with a bounded
+    /// number of reads. Both queues stop accepting work immediately, but a
+    /// returned error is not hardware stop proof.
+    ///
+    /// On failure, keep this device and external backing alive and retry.
+    /// Only `Ok(())` proves reset. Pending commands are not reported consumed
+    /// and this owner cannot restart, including after a successful reset.
+    pub fn try_stop(&mut self) -> Result<(), ResetUnconfirmed> {
+        if self.reset_done {
+            return Ok(());
+        }
+        if !self.reset_requested {
+            self.reset_requested = true;
+            self.ctrl.block();
+            self.transport.set_status(DeviceStatus::empty());
+        }
+        let status = read_reset(&self.transport);
+        if !status.is_empty() {
+            return Err(ResetUnconfirmed { status });
+        }
+        self.finish_reset();
+        Ok(())
+    }
+
+    fn finish_reset(&mut self) {
+        if self.cursor.is_some() {
+            self.transport.queue_unset(CURSOR_QUEUE);
         }
         self.transport.queue_unset(CONTROL_QUEUE);
+        self.cursor = None;
+        self.ctrl.invalidate();
         self.reset_done = true;
+    }
+
+    fn transport_ready(&self) -> bool {
+        let status = self.transport.get_status();
+        status.contains(DeviceStatus::DRIVER_OK | DeviceStatus::FEATURES_OK)
+            && !status.intersects(DeviceStatus::DEVICE_NEEDS_RESET | DeviceStatus::FAILED)
+    }
+
+    /// Reports whether this owner can currently submit cursorq commands.
+    pub fn has_cursor_queue(&self) -> bool {
+        !self.reset_requested
+            && self.cursor.as_ref().is_some_and(CursorQueue::is_usable)
+            && self.transport_ready()
+    }
+
+    /// Submits and notifies cursorq without waiting for controlq or a fence.
+    ///
+    /// A full queue returns [`Error::QueueBusy`] without accepting the command.
+    /// Reclaim completions and retry in task context.
+    pub fn cursor_submit(&mut self, command: CursorCommand) -> Result<CursorSubmission, Error> {
+        self.check_cursor_transport()?;
+        self.cursor.as_mut().ok_or(Error::Unsupported)?.submit(
+            &mut self.transport,
+            command,
+            self.num_scanouts,
+        )
+    }
+
+    /// Reclaims one consumed cursor descriptor in task context.
+    ///
+    /// Drain until `Ok(None)` on a shared queue interrupt. A returned ID
+    /// proves command-buffer consumption, not vblank, scanout latch, or
+    /// retirement of a display resource. An invalid used entry breaks the
+    /// queue and requires reset.
+    pub fn cursor_reclaim(&mut self) -> Result<Option<CursorSubmission>, Error> {
+        self.check_cursor_transport()?;
+        self.cursor.as_mut().ok_or(Error::Unsupported)?.reclaim()
+    }
+
+    fn check_cursor_transport(&self) -> Result<(), Error> {
+        if self.reset_requested {
+            return Err(Error::DeviceLost);
+        }
+        if self.cursor.is_none() {
+            return Err(Error::Unsupported);
+        }
+        if !self.transport_ready() {
+            return Err(Error::DeviceLost);
+        }
+        Ok(())
     }
 
     #[cfg(feature = "rdif")]
@@ -1391,7 +1537,7 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
         &mut self,
         req: &Req,
     ) -> Result<(usize, u64), Error> {
-        if self.reset_done {
+        if self.reset_requested {
             return Err(Error::DeviceLost);
         }
         let req_len = copy_request_into(&mut self.queue_buf_send, req)?;
@@ -1466,6 +1612,18 @@ impl<H: Hal, T: Transport> Drop for VirtIoGpu<H, T> {
         // fence before releasing it (see [`VirtIoGpu::wait_fence`]).
         self.reset();
     }
+}
+
+/// Return the last status read, which is zero only on actual stop proof.
+fn read_reset(transport: &impl Transport) -> DeviceStatus {
+    for _ in 0..RESET_READ_LIMIT {
+        let status = transport.get_status();
+        if status.is_empty() {
+            return status;
+        }
+        spin_loop();
+    }
+    transport.get_status()
 }
 
 /// Size in bytes of a `width * height` `B8G8R8A8_UNORM` framebuffer.

@@ -16,17 +16,14 @@
 //!   the host-visible shared memory BAR, `SET_SCANOUT_BLOB`, and fenced
 //!   submissions whose responses the host defers until the fence retires.
 //!
-//! Everything else the upstream GPU driver carries — EDID, the cursor queue
-//! and its shapes, multi-scanout helpers — is deliberately absent: nothing in
-//! this workspace calls it, and the display stack above this crate owns those
-//! semantics.
+//! The independent cursor queue provides hardware cursor commands and
+//! descriptor consumption evidence. Image lifetime and display transactions
+//! are the responsibility of the display owner.
 //!
-//! Transport access, virtqueue handling and DMA mapping are not reimplemented
-//! here. The device is built on the published `virtio-drivers` 0.13.0 surface
+//! Transport access and the control virtqueue use the `virtio-drivers` surface
 //! ([`virtio_drivers::Hal`], [`virtio_drivers::Transport`],
-//! [`virtio_drivers::queue::VirtQueue`], the config-space macros and
-//! [`virtio_drivers::Error`]); this crate adds the virtio-gpu domain types, the
-//! wire encoding and the response validation on top of it.
+//! [`virtio_drivers::queue::VirtQueue`]). The cursor split ring validates
+//! the entire 32-bit used descriptor ID before reclaiming command memory.
 //!
 //! # Two faces, one device
 //!
@@ -64,6 +61,7 @@ extern crate std;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 mod ctrl;
+mod cursor;
 mod device;
 mod dma;
 mod error;
@@ -73,7 +71,8 @@ mod rdif;
 mod rdif_test;
 mod wire;
 
-pub use device::{HostMemRegion, VirtIoGpu};
+pub use cursor::{CursorCommand, CursorSubmission};
+pub use device::{HostMemRegion, ResetUnconfirmed, VirtIoGpu};
 pub use error::Error;
 #[cfg(feature = "rdif")]
 pub use rdif::VirtIoGpuDevice;

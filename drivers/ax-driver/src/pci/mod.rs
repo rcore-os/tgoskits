@@ -1439,53 +1439,99 @@ pub struct VirtioShmRegion {
 }
 
 /// PCI vendor-capability subtype carrying a shared memory region.
-#[cfg(virtio_dev)]
+#[cfg(feature = "virtio-gpu")]
 const VIRTIO_PCI_CAP_SHARED_MEMORY_CFG: u8 = 8;
 /// Legacy PCI capability list id for vendor-specific capabilities.
-#[cfg(virtio_dev)]
+#[cfg(feature = "virtio-gpu")]
 const PCI_CAP_ID_VNDR: u8 = 0x09;
 /// Config-space offset of the first PCI BAR.
-#[cfg(virtio_dev)]
+#[cfg(feature = "virtio-gpu")]
 const PCI_BAR_OFFSET: u8 = 0x10;
 /// `sizeof(struct virtio_pci_cap64)`: the only capability length Linux
 /// accepts for a `SHARED_MEMORY_CFG` region (`virtio_pci_find_shm_cap`).
-#[cfg(virtio_dev)]
+#[cfg(feature = "virtio-gpu")]
 const VIRTIO_PCI_CAP64_LEN: u8 = 24;
 
-/// Like [`take_virtio_transport_masked`], but also walks the virtio
-/// vendor capabilities and resolves the shared memory region with the
-/// requested `shm_id` (e.g. `VIRTIO_GPU_SHM_ID_HOST_VISIBLE = 1`).
-#[cfg(virtio_dev)]
-pub fn take_virtio_transport_masked_with_shm(
+/// Takes the masked GPU function and resolves hostmem and the cursorq doorbell.
+#[cfg(feature = "virtio-gpu")]
+pub(crate) fn take_virtio_gpu_transport(
     endpoint: &mut EndpointRc,
-    expected: DeviceType,
-    shm_id: u8,
-) -> Result<(PciTransport, Option<VirtioShmRegion>), OnProbeError> {
-    let (transport, shm) =
-        take_virtio_transport_with_intx_policy_and_shm(endpoint, expected, true, shm_id)?;
-    Ok((transport, shm))
+) -> Result<(PciTransport, Option<VirtioShmRegion>, bool), OnProbeError> {
+    const HOST_VISIBLE_SHM_ID: u8 = 1;
+    let (transport, access) =
+        take_virtio_transport_with_intx_policy(endpoint, DeviceType::GPU, true)?;
+    let shm = parse_virtio_shm_cap(&access, access.bdf, HOST_VISIBLE_SHM_ID);
+    let cursor_notify = pci_cursor_doorbell_available(&access).is_some();
+    Ok((transport, shm, cursor_notify))
 }
 
-#[cfg(virtio_dev)]
-fn take_virtio_transport_with_intx_policy_and_shm(
-    endpoint: &mut EndpointRc,
-    expected: DeviceType,
-    mask_intx_after_match: bool,
-    shm_id: u8,
-) -> Result<(PciTransport, Option<VirtioShmRegion>), OnProbeError> {
-    let (transport, config_access) =
-        take_virtio_transport_with_intx_policy(endpoint, expected, mask_intx_after_match)?;
-    // Parse the shared-memory capability from the retained config access.
-    // QEMU exposes the virtio-gpu hostmem BAR this way; the capability
-    // walk only needs config space, which the retained access keeps.
-    let shm = parse_virtio_shm_cap(&config_access, config_access.bdf, shm_id);
-    Ok((transport, shm))
+// PciTransport validates and maps the regions, but notify() indexes the
+// doorbell slice with unwrap(). Check queue 1 against the same capabilities
+// before allowing that queue to publish work. This runs before the transport
+// is shared with any IRQ endpoint or config/queue selector user.
+#[cfg(feature = "virtio-gpu")]
+fn pci_cursor_doorbell_available(access: &EndpointConfigAccess) -> Option<()> {
+    use virtio_drivers::transport::pci::{VIRTIO_PCI_CAP_COMMON_CFG, VIRTIO_PCI_CAP_NOTIFY_CFG};
+
+    const CURSOR_QUEUE: u16 = 1;
+    const NUM_QUEUES: usize = 18;
+    const QUEUE_SELECT: usize = 22;
+    const QUEUE_NOTIFY_OFF: usize = 30;
+    const COMMON_BYTES: usize = QUEUE_NOTIFY_OFF + size_of::<u16>();
+
+    let bdf = access.bdf;
+    let root = PciRoot::new(access.clone_for_handoff());
+    let mut common = None;
+    let mut notify = None;
+    for cap in root.capabilities(bdf) {
+        let len = cap.private_header as u8;
+        let kind = (cap.private_header >> 8) as u8;
+        if cap.id != PCI_CAP_ID_VNDR || len < 16 {
+            continue;
+        }
+        match kind {
+            VIRTIO_PCI_CAP_COMMON_CFG if common.is_none() => {
+                common = Some(cap.offset);
+            }
+            VIRTIO_PCI_CAP_NOTIFY_CFG if len >= 20 && notify.is_none() => {
+                notify = Some(cap.offset);
+            }
+            _ => {}
+        }
+    }
+    let common = common?;
+    let notify = notify?;
+    let common_len = access.read_word(bdf, common.checked_add(12)?);
+    let bar = access.read_word(bdf, common.checked_add(4)?) as u8;
+    if common_len < COMMON_BYTES as u32 || bar >= 6 {
+        return None;
+    }
+    let bar_offset = u64::from(access.read_word(bdf, common.checked_add(8)?));
+    let phys =
+        usize::try_from(bar_physical_address(access, bdf, bar)?.checked_add(bar_offset)?).ok()?;
+    if !phys.is_multiple_of(size_of::<u16>()) {
+        return None;
+    }
+    let mmio = axklib::mmio::ioremap_raw(phys.into(), COMMON_BYTES).ok()?;
+    if u16::from_le(mmio.read::<u16>(NUM_QUEUES)) <= CURSOR_QUEUE {
+        return None;
+    }
+    let previous = mmio.read::<u16>(QUEUE_SELECT);
+    mmio.write(QUEUE_SELECT, CURSOR_QUEUE.to_le());
+    let queue_off = u64::from(u16::from_le(mmio.read::<u16>(QUEUE_NOTIFY_OFF)));
+    mmio.write(QUEUE_SELECT, previous);
+    let multiplier = u64::from(access.read_word(bdf, notify.checked_add(16)?));
+    let notify_len = u64::from(access.read_word(bdf, notify.checked_add(12)?));
+    let end = queue_off
+        .checked_mul(multiplier)?
+        .checked_add(size_of::<u16>() as u64)?;
+    (end <= notify_len).then_some(())
 }
 
 /// Walks the PCI capability list looking for a virtio vendor capability
 /// of subtype `SHARED_MEMORY_CFG` with the given shm id, and resolves it
 /// to a guest-physical address range.
-#[cfg(virtio_dev)]
+#[cfg(feature = "virtio-gpu")]
 fn parse_virtio_shm_cap(
     access: &EndpointConfigAccess,
     bdf: DeviceFunction,
@@ -1551,7 +1597,7 @@ fn parse_virtio_shm_cap(
 
 /// Reads the assigned base address of a memory BAR from config space,
 /// reconstructing 64-bit bars from their two registers.
-#[cfg(virtio_dev)]
+#[cfg(feature = "virtio-gpu")]
 fn bar_physical_address(
     access: &EndpointConfigAccess,
     bdf: DeviceFunction,

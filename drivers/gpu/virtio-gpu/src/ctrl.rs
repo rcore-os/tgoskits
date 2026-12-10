@@ -643,13 +643,13 @@ impl<H: virtio_drivers::Hal> ControlQueue<H> {
         self.flush_pending(transport)
     }
 
-    /// Synchronously discards all in-flight state after the device has been
-    /// reset (or is about to be): parked commands, pending records and the
-    /// kick accumulator. The caller must perform the transport reset around
-    /// this call; after the queue memory is unregistered nothing can complete
-    /// those commands, so their bookkeeping is dropped rather than waited
-    /// for. Every further queue operation fails fast with
-    /// [`Error::QueueBroken`] — the terminal state; there is no un-invalidate.
+    /// Blocks use while awaiting reset, without dropping any DMA buffers.
+    pub(crate) fn block(&mut self) {
+        self.broken = true;
+    }
+
+    /// Discards all in-flight state only after reset readback proves that
+    /// the device can no longer reach any of the pending buffers.
     pub(crate) fn invalidate(&mut self) {
         if self.broken
             && self.pending_commands.is_empty()
