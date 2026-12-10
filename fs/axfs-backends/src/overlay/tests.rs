@@ -647,3 +647,65 @@ pub(crate) fn assert_copy_up_after_publish_failure(
         assert_eq!(&content, b"lower");
     }
 }
+
+// This crosses the real scoped-open, terminal Missing admission and merged
+// directory publication boundaries, rather than constructing a private slot.
+#[cfg(feature = "vfs")]
+#[test]
+fn scoped_open_publishes_a_missing_merged_name_and_reads_it_back() {
+    use core::ops::ControlFlow;
+
+    use ax_fs_ng::{FsContext, ResolveFlags};
+    use axfs_ng_vfs::AllowAllPolicy;
+
+    let filesystem = private_tmpfs(&[("lower", b"seed")], &[]).unwrap();
+    let root = Mountpoint::new_root(&filesystem).root_location();
+    let context = FsContext::new(root.clone())
+        .unwrap()
+        .with_dirfd(root.clone())
+        .unwrap();
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).direct(true);
+    let open = |name| match options
+        .open_with_options_and_status(
+            &context,
+            name,
+            &AllowAllPolicy,
+            ResolveFlags::BENEATH,
+            context.link_resolver().as_mut(),
+        )
+        .unwrap()
+    {
+        ControlFlow::Continue((opened, created)) => (opened.into_file().unwrap(), created),
+        ControlFlow::Break(never) => match never {},
+    };
+
+    let (lower, created) = open("lower");
+    assert!(!created);
+    let mut seed = [0; 4];
+    assert_eq!(lower.read_at(&mut seed[..], 0), Ok(4));
+    assert_eq!(&seed, b"seed");
+    assert!(matches!(
+        root.lookup_no_follow("new"),
+        Err(VfsError::NotFound)
+    ));
+    let (file, created) = open("new");
+    assert!(created);
+    assert!(
+        file.location()
+            .ptr_eq(&root.lookup_no_follow("new").unwrap())
+    );
+    assert_eq!(file.write_at(b"merged".as_slice(), 0), Ok(6));
+    let mut names = Vec::new();
+    root.read_dir(DirectoryCursor::START, &mut |name: &[u8], _, _, _| {
+        names.push(name.to_vec());
+        true
+    })
+    .unwrap();
+    assert_eq!(names, [b"lower".to_vec(), b"new".to_vec()]);
+    let (reopened, created) = open("new");
+    assert!(!created && reopened.location().ptr_eq(file.location()));
+    let mut bytes = [0; 6];
+    assert_eq!(reopened.read_at(&mut bytes[..], 0), Ok(6));
+    assert_eq!(&bytes, b"merged");
+}

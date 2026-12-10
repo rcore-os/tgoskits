@@ -252,9 +252,9 @@ impl MountNamespace {
         })
     }
 
-    /// Records one direct directory cover of an explicitly held, ordered,
-    /// non-mount-root backing directory. The pin stays on that directory.
-    /// A stacked cover, legacy alias, or absent cover is unsupported.
+    /// Records the attached directory cover chain of an explicitly held,
+    /// ordered backing directory, including a mount root. The pin stays on
+    /// that directory. A legacy alias or absent cover is unsupported.
     pub fn observe_terminal_covered_start<'a>(
         &'a self,
         start: &'a PinnedLocation,
@@ -268,11 +268,11 @@ impl MountNamespace {
         position = start.entry().position();
         let root = self.root_mount();
         topology.keep_mount(&root);
-        if TerminalRelations::visible_lineage(&root, mount, &mut topology, |_| {}).is_err() {
-            return Err(TerminalSlotError::Unsupported);
-        }
         let slot = TerminalStartCover::from_position(start, &position)?;
         let cover = ObservedStartCover::capture_locked(start, slot, &mut topology)?;
+        if cover.lineage_locked(&root, start, &mut topology).is_err() {
+            return Err(TerminalSlotError::Unsupported);
+        }
         Ok(TerminalCoveredStart {
             namespace: self,
             pinned: start,

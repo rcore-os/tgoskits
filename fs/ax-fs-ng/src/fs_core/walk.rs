@@ -670,7 +670,7 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
         }
         let namespace_root = self.context.mount_namespace().root_mount();
         let at_namespace_mount = Arc::ptr_eq(cwd.mountpoint(), &namespace_root);
-        if cwd.is_root_of_mount() && at_namespace_mount {
+        if cwd.is_root_of_mount() && at_namespace_mount && !covered {
             let search_boundary = self
                 .context
                 .permission_boundary()

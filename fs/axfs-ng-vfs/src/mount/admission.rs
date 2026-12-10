@@ -25,13 +25,16 @@ impl CoverSlot {
     }
 }
 
-/// The direct cover slots of a selected non-mount-root backing directory.
-/// Neither the slot keys nor the absence check follow a covering mount.
+/// The direct cover slot of an explicitly selected backing directory.
+/// Neither the keys nor the absence check resolve a covering mount.
 #[derive(Clone, PartialEq, Eq)]
-pub(super) struct TerminalStartCover {
-    entry: DentryId,
-    directory: DentryId,
-    name: Arc<str>,
+pub(super) enum TerminalStartCover {
+    Root,
+    Named {
+        entry: DentryId,
+        directory: DentryId,
+        name: Arc<str>,
+    },
 }
 
 pub(super) enum TerminalStartRelation<'a> {
@@ -46,55 +49,77 @@ impl TerminalStartCover {
         start: &Location,
         position: &DentryPosition,
     ) -> Result<Self, TerminalSlotError> {
-        if start.is_root_of_mount() || !start.entry().has_ordered_backing_binding() {
+        let directory = start
+            .entry()
+            .as_dir()
+            .map_err(TerminalSlotError::Rejected)?;
+        if start.is_root_of_mount() {
+            // The mount identifies its root; it has no enclosing name slot.
+            // Ordered name support is checked when reserving the walked slots.
+            return Ok(Self::Root);
+        }
+        if !start.entry().has_ordered_backing_binding() {
             return Err(TerminalSlotError::Unsupported);
         }
         let DentryPosition::Linked { parent, name } = position else {
             return Err(TerminalSlotError::Reobserve);
         };
-        let directory = start
-            .entry()
-            .as_dir()
-            .map_err(TerminalSlotError::Rejected)?;
-        // A reservation in start excludes changes to start's own binding
-        // only if its enclosing directory uses the same ordered gate.
+        // The enclosing binding must use the selected directory's gate.
         if !parent
             .as_dir()
             .is_ok_and(|parent| directory.shares_ordered_gate(parent))
         {
             return Err(TerminalSlotError::Unsupported);
         }
-        Ok(Self {
+        Ok(Self::Named {
             entry: start.entry().id(),
             directory: parent.id(),
             name: name.clone(),
         })
     }
 
+    fn key(&self) -> ReferenceKey {
+        match self {
+            Self::Root => MountAnchor::ROOT_KEY,
+            Self::Named { entry, .. } => ReferenceKey::Entry(*entry),
+        }
+    }
+
+    fn legacy_key(&self) -> Option<ReferenceKey> {
+        match self {
+            Self::Root => None,
+            Self::Named {
+                directory, name, ..
+            } => Some(ReferenceKey::LegacySlot(Some(*directory), name.clone())),
+        }
+    }
+
     pub(super) fn is_covered_locked(&self, mount: &Mountpoint) -> bool {
         let children = mount.children.lock();
-        children.contains_key(&ReferenceKey::Entry(self.entry))
-            || children.contains_key(&self.legacy_key())
+        children.contains_key(&self.key())
+            || self
+                .legacy_key()
+                .is_some_and(|key| children.contains_key(&key))
     }
 
-    fn legacy_key(&self) -> ReferenceKey {
-        ReferenceKey::LegacySlot(Some(self.directory), self.name.clone())
-    }
-
-    fn into_slots(self) -> [CoverSlot; 2] {
-        [
-            CoverSlot::Entry(ReferenceKey::Entry(self.entry)),
-            CoverSlot::Name(self.directory, self.name),
-        ]
+    fn into_slots(self) -> impl Iterator<Item = CoverSlot> {
+        let key = self.key();
+        let name = match self {
+            Self::Root => None,
+            Self::Named {
+                directory, name, ..
+            } => Some(CoverSlot::Name(directory, name)),
+        };
+        core::iter::once(CoverSlot::Entry(key)).chain(name)
     }
 }
 
-/// An occupied direct slot over an explicitly selected backing directory.
-/// Keep the child mount alive, but not the anchor's name reservation.
+/// The actual occupied cover chain of a held backing directory. None of its
+/// roots replace the caller's selected location or supply a path descent.
 #[derive(Clone)]
 pub(super) struct ObservedStartCover {
     slot: TerminalStartCover,
-    child: Arc<Mountpoint>,
+    children: Vec<Arc<Mountpoint>>,
 }
 
 impl ObservedStartCover {
@@ -103,52 +128,88 @@ impl ObservedStartCover {
         slot: TerminalStartCover,
         topology: &mut TopologyUpdate<'_>,
     ) -> Result<Self, TerminalSlotError> {
-        let child = Self::direct_child_locked(start, &slot, topology)?
-            .ok_or(TerminalSlotError::Unsupported)?;
-        Ok(Self { slot, child })
+        let children = Self::children_locked(start, &slot, topology)?;
+        Ok(Self { slot, children })
     }
 
     pub(super) fn matches_slot(&self, slot: &TerminalStartCover) -> bool {
         &self.slot == slot
     }
 
-    fn direct_child_locked(
+    fn children_locked(
         start: &Location,
         slot: &TerminalStartCover,
         topology: &mut TopologyUpdate<'_>,
-    ) -> Result<Option<Arc<Mountpoint>>, TerminalSlotError> {
-        let parent = start.mountpoint();
-        let key = ReferenceKey::Entry(slot.entry);
-        let child = {
-            let children = parent.children.lock();
-            if children.contains_key(&slot.legacy_key()) {
+    ) -> Result<Vec<Arc<Mountpoint>>, TerminalSlotError> {
+        let mut parent = start.mountpoint().clone();
+        let mut covered = start.entry().clone();
+        let mut key = slot.key();
+        let mut chain = Vec::new();
+        loop {
+            let child = {
+                let children = parent.children.lock();
+                if chain.is_empty()
+                    && slot
+                        .legacy_key()
+                        .is_some_and(|key| children.contains_key(&key))
+                {
+                    return Err(TerminalSlotError::Unsupported);
+                }
+                children.get(&key).cloned()
+            };
+            let Some(child) = child else {
+                return if chain.is_empty() {
+                    Err(TerminalSlotError::Unsupported)
+                } else {
+                    Ok(chain)
+                };
+            };
+            topology.keep_mount(&child);
+            let Some((containing, anchor)) = child.binding() else {
+                return Err(TerminalSlotError::Reobserve);
+            };
+            topology.keep_mount(&containing);
+            let named_matches = match slot {
+                TerminalStartCover::Named {
+                    directory, name, ..
+                } if chain.is_empty() => {
+                    anchor.directory_id() == Some(*directory)
+                        && anchor.name() == Some(name.as_ref())
+                }
+                _ => anchor.name().is_none(),
+            };
+            if !Arc::ptr_eq(&parent, &containing)
+                || anchor.key() != &key
+                || !anchor.covered.ptr_eq(&covered)
+                || !named_matches
+                || child.active_uses.lock().normally_unmounted
+            {
+                return Err(TerminalSlotError::Reobserve);
+            }
+            if !child.root.is_dir() || child.relations.lock().detached_owner {
                 return Err(TerminalSlotError::Unsupported);
             }
-            children.get(&key).cloned()
-        };
-        let Some(child) = child else {
-            return Ok(None);
-        };
-        let Some((containing, anchor)) = child.binding() else {
-            return Err(TerminalSlotError::Reobserve);
-        };
-        topology.keep_mount(&containing);
-        if !Arc::ptr_eq(parent, &containing)
-            || anchor.key() != &key
-            || !anchor.covered.ptr_eq(start.entry())
-            || anchor.directory_id() != Some(slot.directory)
-            || anchor.name() != Some(slot.name.as_ref())
-            || child.active_uses.lock().normally_unmounted
-        {
-            return Err(TerminalSlotError::Reobserve);
+            covered = child.root.clone();
+            parent = child.clone();
+            key = MountAnchor::ROOT_KEY;
+            chain.push(child);
         }
-        if !child.root.is_dir()
-            || child.children.lock().contains_key(&MountAnchor::ROOT_KEY)
-            || child.relations.lock().detached_owner
-        {
-            return Err(TerminalSlotError::Unsupported);
-        }
-        Ok(Some(child))
+    }
+
+    pub(super) fn lineage_locked(
+        &self,
+        root: &Arc<Mountpoint>,
+        start: &Location,
+        topology: &mut TopologyUpdate<'_>,
+    ) -> Result<(), TerminalSlotError> {
+        // Only the root-cover case hides the selected mount's own lineage.
+        // Validate from the actually attached top, not a reconstructed alias.
+        let mount = if self.slot == TerminalStartCover::Root {
+            self.children.last().expect("occupied cover chain")
+        } else {
+            start.mountpoint()
+        };
+        TerminalRelations::visible_lineage(root, mount, topology, |_| {}).map(|_| ())
     }
 
     fn check_locked(
@@ -156,14 +217,23 @@ impl ObservedStartCover {
         start: &Location,
         topology: &mut TopologyUpdate<'_>,
     ) -> Result<(), TerminalSlotError> {
-        match Self::direct_child_locked(start, &self.slot, topology) {
-            Ok(Some(child)) if Arc::ptr_eq(&child, &self.child) => {}
+        match Self::children_locked(start, &self.slot, topology) {
+            Ok(children)
+                if children.len() == self.children.len()
+                    && children
+                        .iter()
+                        .zip(&self.children)
+                        .all(|(a, b)| Arc::ptr_eq(a, b)) => {}
             Ok(_) | Err(TerminalSlotError::Unsupported) => {
                 return Err(TerminalSlotError::Reobserve);
             }
             Err(error) => return Err(error),
         }
-        if self.child.relations.lock().unmount_intents != 0 {
+        if self
+            .children
+            .iter()
+            .any(|child| child.relations.lock().unmount_intents != 0)
+        {
             return Err(TerminalSlotError::Rejected(VfsError::ResourceBusy));
         }
         Ok(())
@@ -259,11 +329,19 @@ impl TerminalRelations {
 
         let mount = parent.mountpoint();
         let mut covers = Vec::new();
-        let lineage = Self::visible_lineage(&root, mount, topology, |uncovered| {
+        let held_root = match &start {
+            Some(TerminalStartRelation::Covered(location, proof))
+                if proof.slot == TerminalStartCover::Root =>
+            {
+                Some((location.mountpoint(), &proof.children[0]))
+            }
+            _ => None,
+        };
+        let lineage = Self::lineage_locked(&root, mount, held_root, topology, |uncovered| {
             covers.push((uncovered.clone(), CoverSlot::Entry(MountAnchor::ROOT_KEY)));
         })?;
 
-        let mut covered_mount = None;
+        let mut covered_mounts = Vec::new();
         let mut parent_is_covered_start = false;
         match start {
             Some(TerminalStartRelation::SelectedMountRoot(start_mount)) => {
@@ -302,8 +380,10 @@ impl TerminalRelations {
                         .into_slots()
                         .map(|slot| (start_mount.clone(), slot)),
                 );
-                covers.push((proof.child.clone(), CoverSlot::Entry(MountAnchor::ROOT_KEY)));
-                covered_mount = Some(proof.child.clone());
+                for child in &proof.children {
+                    covers.push((child.clone(), CoverSlot::Entry(MountAnchor::ROOT_KEY)));
+                    covered_mounts.push(child.clone());
+                }
             }
             _ => {}
         }
@@ -325,7 +405,7 @@ impl TerminalRelations {
             }
         }
         let mut mounts = lineage;
-        mounts.extend(covered_mount);
+        mounts.extend(covered_mounts);
         for binding in &trace.bindings {
             if let Some(crossing) = binding.crossing {
                 Self::check_crossing_locked(
@@ -412,6 +492,16 @@ impl TerminalRelations {
         root: &Arc<Mountpoint>,
         mount: &Arc<Mountpoint>,
         topology: &mut TopologyUpdate<'_>,
+        uncovered_root: impl FnMut(&Arc<Mountpoint>),
+    ) -> Result<Vec<Arc<Mountpoint>>, TerminalSlotError> {
+        Self::lineage_locked(root, mount, None, topology, uncovered_root)
+    }
+
+    fn lineage_locked(
+        root: &Arc<Mountpoint>,
+        mount: &Arc<Mountpoint>,
+        held_root: Option<(&Arc<Mountpoint>, &Arc<Mountpoint>)>,
+        topology: &mut TopologyUpdate<'_>,
         mut uncovered_root: impl FnMut(&Arc<Mountpoint>),
     ) -> Result<Vec<Arc<Mountpoint>>, TerminalSlotError> {
         let mut lineage = Vec::new();
@@ -428,6 +518,9 @@ impl TerminalRelations {
                     if !lineage
                         .last()
                         .is_some_and(|child| Arc::ptr_eq(child, covering))
+                        && !held_root.is_some_and(|(held, child)| {
+                            Arc::ptr_eq(held, &current) && Arc::ptr_eq(child, covering)
+                        })
                     {
                         return Err(TerminalSlotError::Reobserve);
                     }
