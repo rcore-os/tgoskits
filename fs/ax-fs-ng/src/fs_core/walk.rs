@@ -330,8 +330,9 @@ impl<'path> RootAncestry<'path> {
 struct RelativeCreateWalk<'a> {
     scope: &'a TerminalPathScope<'a>,
     prefix: Vec<TerminalAncestor<'static>>,
-    // The first link or ascent turns the prefix into ordered path steps.
+    // The first link, ascent or crossing turns the prefix into path steps.
     steps: Option<Vec<TerminalPathStep<'a>>>,
+    crossed_mount: bool,
     // Indices survive promotion because it preserves the prefix order.
     descents: Vec<usize>,
     searched: Vec<Location>,
@@ -344,6 +345,7 @@ impl<'a> RelativeCreateWalk<'a> {
             scope,
             prefix: Vec::new(),
             steps: None,
+            crossed_mount: false,
             descents: Vec::new(),
             searched: Vec::new(),
         }
@@ -362,6 +364,27 @@ impl<'a> RelativeCreateWalk<'a> {
         } else {
             self.descents.push(self.prefix.len());
             self.prefix.push(edge);
+        }
+    }
+
+    fn can_cross_mount(&self) -> bool {
+        self.crossed_mount || self.steps.is_none()
+    }
+
+    fn record_child(&mut self, component: TerminalComponent) -> bool {
+        match component.into_path_step() {
+            Some(TerminalPathStep::Descend(edge)) => {
+                self.descend(edge);
+                true
+            }
+            Some(TerminalPathStep::CrossMount(crossing)) if self.can_cross_mount() => {
+                self.push_step(TerminalPathStep::CrossMount(crossing));
+                self.crossed_mount = true;
+                true
+            }
+            // Keep the already-selected visible object but discard this
+            // request's admission evidence. Do not repeat the lookup.
+            _ => false,
         }
     }
 
@@ -776,16 +799,21 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                             }
                         } else {
                             #[cfg(feature = "vfs")]
-                            let visible = if let Some(walk) = &mut relative {
-                                walk.searched.push(location.clone());
-                                let (visible, certified) = walk.ascend(&location);
-                                if !certified {
+                            let visible =
+                                if relative.as_ref().is_some_and(|walk| walk.crossed_mount) {
+                                    // VFS does not admit a crossing mixed with an ascent.
                                     relative = None;
-                                }
-                                visible
-                            } else {
-                                location.parent()
-                            };
+                                    location.parent()
+                                } else if let Some(walk) = &mut relative {
+                                    walk.searched.push(location.clone());
+                                    let (visible, certified) = walk.ascend(&location);
+                                    if !certified {
+                                        relative = None;
+                                    }
+                                    visible
+                                } else {
+                                    location.parent()
+                                };
                             #[cfg(not(feature = "vfs"))]
                             let visible = location.parent();
                             let parent = visible.unwrap_or_else(|| self.root().clone());
@@ -1036,16 +1064,19 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                             }
                         } else {
                             #[cfg(feature = "vfs")]
-                            if relative.is_some() && !terminal_component {
-                                match link_component
-                                    .and_then(TerminalComponent::into_directory_edge)
+                            if !terminal_component && let Some(walk) = &mut relative {
+                                // Search and NO_XDEV used the visible object.
+                                // Check the in-scope target before recording the
+                                // optional crossing taken by that same lookup.
+                                let crossing =
+                                    !Arc::ptr_eq(location.mountpoint(), next.mountpoint());
+                                if crossing && walk.can_cross_mount() {
+                                    self.check_containment(&next)?;
+                                }
+                                if !link_component
+                                    .is_some_and(|component| walk.record_child(component))
                                 {
-                                    Some(edge) => {
-                                        if let Some(walk) = &mut relative {
-                                            walk.descend(edge);
-                                        }
-                                    }
-                                    None => relative = None,
+                                    relative = None;
                                 }
                             }
                             if observed
@@ -1135,6 +1166,7 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
         relative: &mut Option<RelativeCreateWalk<'_>>,
     ) -> VfsResult<FollowTarget<T>> {
         if let (Some(component), Some(walk)) = (component, relative.as_mut())
+            && !walk.crossed_mount
             && self.resolver.uses_vfs_symlink_text(link)
         {
             self.begin_follow_link(link)?;

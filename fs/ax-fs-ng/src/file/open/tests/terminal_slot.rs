@@ -879,6 +879,63 @@ fn scoped_create_follows_the_original_terminal_link() {
 
 #[cfg(feature = "vfs")]
 #[test]
+fn scoped_create_admits_observed_downward_mount_crossing() {
+    let root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
+    let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 1000, 1000);
+    let mount_at = root.create("mounted", CreateSpec::Directory, attr).unwrap();
+    let mounted = mount_at
+        .mount(&crate::test_memory::tmpfs())
+        .unwrap()
+        .root_location();
+    let dir = mounted.create("dir", CreateSpec::Directory, attr).unwrap();
+    let fs = FsContext::new(root.clone())
+        .unwrap()
+        .with_dirfd(root)
+        .unwrap();
+    let options = regular_create();
+
+    let policy = TerminalOpenPolicy::default();
+    let ControlFlow::Continue((opened, created)) = options
+        .open_with_options_and_status(
+            &fs,
+            "mounted/dir/file",
+            &policy,
+            ResolveFlags::BENEATH,
+            fs.link_resolver().as_mut(),
+        )
+        .unwrap()
+    else {
+        panic!("expected a filesystem open on the selected mount");
+    };
+    let file = opened.into_file().unwrap();
+    assert!(
+        created
+            && file
+                .location()
+                .ptr_eq(&dir.lookup_no_follow("file").unwrap())
+    );
+    // The same three directory searches (with their original cutoffs)
+    // run during the walk and again under admission.
+    assert_eq!(*policy.searches.lock().unwrap(), 12);
+
+    assert!(matches!(
+        options.open_with_options_and_status(
+            &fs,
+            "mounted/dir/no-cross",
+            &policy,
+            ResolveFlags::BENEATH | ResolveFlags::NO_XDEV,
+            fs.link_resolver().as_mut(),
+        ),
+        Err(VfsError::CrossesDevices)
+    ));
+    assert!(matches!(
+        dir.lookup_no_follow("no-cross"),
+        Err(VfsError::NotFound)
+    ));
+}
+
+#[cfg(feature = "vfs")]
+#[test]
 fn beneath_terminal_open_retains_final_link_check_after_unsupported() {
     for selected_start in [false, true] {
         let filesystem = completion_fault_filesystem(true);
