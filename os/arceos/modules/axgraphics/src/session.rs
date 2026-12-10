@@ -66,6 +66,12 @@ impl DisplayRetirement {
     pub fn is_retired(&self) -> bool {
         self.retired.is_initialized()
     }
+
+    /// Returns false on timeout; only a matching retirement can return true.
+    pub fn wait(&self, timeout: Duration) -> bool {
+        GPU_WAIT_QUEUE.wait_timeout_until(timeout, || self.is_retired());
+        self.is_retired()
+    }
 }
 
 /// A presentation subscription for one pipeline of an accepted transaction.

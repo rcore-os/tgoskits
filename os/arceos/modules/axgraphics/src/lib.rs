@@ -479,7 +479,13 @@ pub fn with_gpu<R>(access: impl FnOnce(&mut dyn RenderDevice) -> R) -> Result<R,
     let owner = default_render().expect("default graphics owner is registered");
     let mut runtime = owner.control.lock();
     let result = service_pending(&owner, &mut runtime).map(|_| access(runtime.device.gpu()));
+    let drive_display = runtime.device.native_display_work_pending();
     drop(runtime);
+    if drive_display && GPU_WORK_NOTIFY.is_inited() {
+        // Rendering cleanup can publish a native owner job without producing
+        // an immediate interrupt. Arm the worker before waiting on a result.
+        session::kick_worker(&owner);
+    }
     // The access may have pumped completions through its own queries
     // (`fence_completed` and friends deliver and pump), which the
     // IRQ-worker-only notify would miss in a polling environment — a
@@ -502,7 +508,13 @@ pub fn with_gpu_for_cleanup<R>(
     runtime.ensure_running()?;
     service_pending_for_access(&owner, &mut runtime);
     let result = access(runtime.device.gpu());
+    let drive_display = runtime.device.native_display_work_pending();
     drop(runtime);
+    if drive_display && GPU_WORK_NOTIFY.is_inited() {
+        // Rendering cleanup can publish a native owner job without producing
+        // an immediate interrupt. Arm the worker before waiting on a result.
+        session::kick_worker(&owner);
+    }
     notify_completions();
     Ok(result)
 }
