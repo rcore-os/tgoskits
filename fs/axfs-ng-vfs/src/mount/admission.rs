@@ -4,8 +4,8 @@ use hashbrown::HashSet;
 
 use super::{
     Arc, HashMap, Location, MountAnchor, MountNamespace, Mountpoint, ReferenceKey,
-    TerminalMountCrossing, TerminalSlotError, TopologyUpdate, Vec,
-    terminal::{TerminalBinding, TerminalPathBinding},
+    TerminalMountAscent, TerminalMountCrossing, TerminalSlotError, TopologyUpdate, Vec,
+    terminal::{TerminalBinding, TerminalPathTrace},
 };
 use crate::{DentryId, DentryPosition, VfsError, VfsResult};
 
@@ -36,6 +36,7 @@ pub(super) struct TerminalStartCover {
 
 pub(super) enum TerminalStartRelation<'a> {
     NamespaceRoot(&'a Arc<Mountpoint>),
+    SelectedMountRoot(&'a Arc<Mountpoint>),
     Uncovered(&'a Arc<Mountpoint>, TerminalStartCover),
     Covered(&'a Location, &'a ObservedStartCover),
 }
@@ -243,7 +244,7 @@ impl TerminalRelations {
         parent: &Location,
         name: &str,
         expected: Option<&Location>,
-        bindings: &[TerminalPathBinding<'_>],
+        trace: &TerminalPathTrace<'_>,
         start: Option<TerminalStartRelation<'_>>,
         topology: &mut TopologyUpdate<'_>,
     ) -> Result<Self, TerminalSlotError> {
@@ -256,62 +257,24 @@ impl TerminalRelations {
         }
 
         let mount = parent.mountpoint();
-        let mut lineage = Vec::new();
         let mut covers = Vec::new();
-        let mut current = mount.clone();
-        let mut detached_owned = false;
-        let mut unmount_reserved = false;
-        loop {
-            {
-                let relations = current.relations.lock();
-                // Pivot may reparent a tree whose anonymous handle can
-                // still tear it down. An attached edge alone is not enough.
-                detached_owned |= relations.detached_owner;
-                unmount_reserved |= relations.unmount_intents != 0;
-            }
-            if current.active_uses.lock().normally_unmounted {
-                return Err(TerminalSlotError::Reobserve);
-            }
-            {
-                let children = current.children.lock();
-                if let Some(covering) = children.get(&MountAnchor::ROOT_KEY) {
-                    // A root stack is traversable only through its covering
-                    // child, not through a sibling hidden below that child.
-                    if !lineage
-                        .last()
-                        .is_some_and(|child| Arc::ptr_eq(child, covering))
-                    {
-                        return Err(TerminalSlotError::Reobserve);
-                    }
-                } else {
-                    covers.push((current.clone(), CoverSlot::Entry(MountAnchor::ROOT_KEY)));
-                }
-            }
-            lineage.push(current.clone());
-            if Arc::ptr_eq(&current, &root) {
-                if current.mount_anchor().is_some() {
-                    return Err(TerminalSlotError::Reobserve);
-                }
-                break;
-            }
-            let Some((containing, anchor)) = current.binding() else {
-                return Err(TerminalSlotError::Reobserve);
-            };
-            topology.keep_mount(&containing);
-            if !containing
-                .children
-                .lock()
-                .get(anchor.key())
-                .is_some_and(|child| Arc::ptr_eq(child, &current))
-            {
-                return Err(TerminalSlotError::Reobserve);
-            }
-            current = containing;
-        }
+        let lineage = Self::visible_lineage(&root, mount, topology, |uncovered| {
+            covers.push((uncovered.clone(), CoverSlot::Entry(MountAnchor::ROOT_KEY)));
+        })?;
 
         let mut covered_mount = None;
         let mut parent_is_covered_start = false;
         match start {
+            Some(TerminalStartRelation::SelectedMountRoot(start_mount)) => {
+                if !lineage.iter().any(|mount| Arc::ptr_eq(mount, start_mount))
+                    || start_mount
+                        .children
+                        .lock()
+                        .contains_key(&MountAnchor::ROOT_KEY)
+                {
+                    return Err(TerminalSlotError::Reobserve);
+                }
+            }
             Some(TerminalStartRelation::Uncovered(start_mount, start_cover)) => {
                 if !lineage.iter().any(|mount| Arc::ptr_eq(mount, start_mount))
                     || start_cover.is_covered_locked(start_mount)
@@ -359,12 +322,14 @@ impl TerminalRelations {
                 return Err(TerminalSlotError::Reobserve);
             }
         }
-        for binding in bindings {
+        let mut mounts = lineage;
+        mounts.extend(covered_mount);
+        for binding in &trace.bindings {
             if let Some(crossing) = binding.crossing {
                 Self::check_crossing_locked(
                     crossing,
                     binding.slot,
-                    &lineage,
+                    &mut mounts,
                     &mut covers,
                     topology,
                 )?;
@@ -384,6 +349,9 @@ impl TerminalRelations {
             covers.push((mount.clone(), CoverSlot::Entry(key)));
             covers.push((mount.clone(), CoverSlot::Name(parent.entry().id(), name)));
         }
+        for ascent in &trace.ascents {
+            Self::check_ascent_locked(ascent, topology)?;
+        }
         covers.push((mount.clone(), CoverSlot::Entry(parent_key)));
         if let Some(key) = expected_key {
             covers.push((mount.clone(), CoverSlot::Entry(key)));
@@ -394,6 +362,20 @@ impl TerminalRelations {
         ));
         let mut seen_covers = HashSet::new();
         covers.retain(|(mount, slot)| seen_covers.insert((Arc::as_ptr(mount), slot.clone())));
+        let mut seen_mounts = HashSet::new();
+        mounts.retain(|mount| seen_mounts.insert(Arc::as_ptr(mount)));
+        let mut detached_owned = false;
+        let mut unmount_reserved = false;
+        for mount in &mounts {
+            if mount.active_uses.lock().normally_unmounted {
+                return Err(TerminalSlotError::Reobserve);
+            }
+            let relations = mount.relations.lock();
+            // Pivot may reparent a tree whose anonymous handle can still
+            // tear it down. A visited edge must be reservable as well.
+            detached_owned |= relations.detached_owner;
+            unmount_reserved |= relations.unmount_intents != 0;
+        }
 
         // A pending writer conflicts with the validated relation; a change in
         // the relation itself has already returned Reobserve above.
@@ -409,8 +391,6 @@ impl TerminalRelations {
         if detached_owned {
             return Err(TerminalSlotError::Unsupported);
         }
-        let mut mounts = lineage;
-        mounts.extend(covered_mount);
         for mount in &mounts {
             mount.relations.lock().terminal_edges += 1;
         }
@@ -425,10 +405,65 @@ impl TerminalRelations {
         Ok(Self { mounts, covers })
     }
 
+    /// Checks existing visibility without reserving or following a new cover.
+    pub(super) fn visible_lineage(
+        root: &Arc<Mountpoint>,
+        mount: &Arc<Mountpoint>,
+        topology: &mut TopologyUpdate<'_>,
+        mut uncovered_root: impl FnMut(&Arc<Mountpoint>),
+    ) -> Result<Vec<Arc<Mountpoint>>, TerminalSlotError> {
+        let mut lineage = Vec::new();
+        let mut current = mount.clone();
+        loop {
+            if current.active_uses.lock().normally_unmounted {
+                return Err(TerminalSlotError::Reobserve);
+            }
+            let uncovered = {
+                let children = current.children.lock();
+                if let Some(covering) = children.get(&MountAnchor::ROOT_KEY) {
+                    // A root stack is traversable only through its covering
+                    // child, not through a sibling hidden below that child.
+                    if !lineage
+                        .last()
+                        .is_some_and(|child| Arc::ptr_eq(child, covering))
+                    {
+                        return Err(TerminalSlotError::Reobserve);
+                    }
+                    false
+                } else {
+                    true
+                }
+            };
+            if uncovered {
+                uncovered_root(&current);
+            }
+            lineage.push(current.clone());
+            if Arc::ptr_eq(&current, root) {
+                if current.mount_anchor().is_some() {
+                    return Err(TerminalSlotError::Reobserve);
+                }
+                return Ok(lineage);
+            }
+            let Some((containing, anchor)) = current.binding() else {
+                return Err(TerminalSlotError::Reobserve);
+            };
+            topology.keep_mount(&containing);
+            if !containing
+                .children
+                .lock()
+                .get(anchor.key())
+                .is_some_and(|child| Arc::ptr_eq(child, &current))
+            {
+                return Err(TerminalSlotError::Reobserve);
+            }
+            current = containing;
+        }
+    }
+
     fn check_crossing_locked(
         crossing: &TerminalMountCrossing,
         (directory, name, backing): TerminalBinding<'_>,
-        lineage: &[Arc<Mountpoint>],
+        mounts: &mut Vec<Arc<Mountpoint>>,
         covers: &mut Vec<(Arc<Mountpoint>, CoverSlot)>,
         topology: &mut TopologyUpdate<'_>,
     ) -> Result<(), TerminalSlotError> {
@@ -440,10 +475,7 @@ impl TerminalRelations {
             } else {
                 MountAnchor::ROOT_KEY
             };
-            if !Arc::ptr_eq(containing, &edge.parent)
-                || edge.key != key
-                || !lineage.iter().any(|mount| Arc::ptr_eq(mount, &edge.child))
-            {
+            if !Arc::ptr_eq(containing, &edge.parent) || edge.key != key {
                 return Err(TerminalSlotError::Reobserve);
             }
             let Some((actual_parent, anchor)) = edge.child.binding() else {
@@ -465,9 +497,56 @@ impl TerminalRelations {
                 return Err(TerminalSlotError::Reobserve);
             }
             covers.extend(CoverSlot::at_anchor(&anchor).map(|slot| (containing.clone(), slot)));
+            // An ascent or IN_ROOT reset may leave this mount out of the
+            // terminal lineage. Keep the traversed physical edge anyway.
+            mounts.push(edge.child.clone());
             containing = &edge.child;
             covered = &edge.child.root;
         }
+        if containing
+            .children
+            .lock()
+            .contains_key(&MountAnchor::ROOT_KEY)
+        {
+            return Err(TerminalSlotError::Reobserve);
+        }
+        covers.push((containing.clone(), CoverSlot::Entry(MountAnchor::ROOT_KEY)));
+        Ok(())
+    }
+
+    fn check_ascent_locked(
+        ascent: &TerminalMountAscent,
+        topology: &mut TopologyUpdate<'_>,
+    ) -> Result<(), TerminalSlotError> {
+        for (index, edge) in ascent.edges.iter().enumerate() {
+            let Some((parent, anchor)) = edge.child.binding() else {
+                return Err(TerminalSlotError::Reobserve);
+            };
+            topology.keep_mount(&parent);
+            if !Arc::ptr_eq(&parent, &edge.parent)
+                || !Arc::ptr_eq(&anchor, &edge.anchor)
+                || !parent
+                    .children
+                    .lock()
+                    .get(anchor.key())
+                    .is_some_and(|child| Arc::ptr_eq(child, &edge.child))
+            {
+                return Err(TerminalSlotError::Reobserve);
+            }
+            if index + 1 == ascent.edges.len() {
+                if anchor.name().is_none()
+                    || !anchor
+                        .directory(&parent)
+                        .is_some_and(|dir| dir.ptr_eq(&ascent.parent))
+                {
+                    return Err(TerminalSlotError::Reobserve);
+                }
+            } else if anchor.key() != &MountAnchor::ROOT_KEY {
+                return Err(TerminalSlotError::Reobserve);
+            }
+        }
+        // Path replay paired every reverse edge with its recorded descent.
+        // Those edges and their attachment slots are reserved by the caller.
         Ok(())
     }
 }

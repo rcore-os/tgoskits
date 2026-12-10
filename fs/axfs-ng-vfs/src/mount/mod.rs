@@ -33,8 +33,9 @@ mod namespace;
 mod terminal;
 pub use terminal::{
     TerminalAncestor, TerminalAscent, TerminalComponent, TerminalCoveredStart,
-    TerminalInRootSymlink, TerminalMountCrossing, TerminalObservation, TerminalPathScope,
-    TerminalPathStep, TerminalRootClamp, TerminalSlotError, TerminalStart, TerminalSymlink,
+    TerminalInRootSymlink, TerminalMountAscent, TerminalMountCrossing, TerminalObservation,
+    TerminalPathScope, TerminalPathStep, TerminalRootClamp, TerminalSlotError, TerminalStart,
+    TerminalSymlink,
 };
 mod options;
 mod propagation;
@@ -939,11 +940,21 @@ impl Location {
     }
 
     pub fn parent(&self) -> Option<Self> {
+        self.parent_with(|_, _, _| {})
+    }
+
+    // Report the same bindings that select the returned parent. Neither the
+    // observation nor the ordinary parent walk pins topology on its own.
+    fn parent_with(
+        &self,
+        mut selected: impl FnMut(&Arc<Mountpoint>, &Arc<MountAnchor>, &Arc<Mountpoint>),
+    ) -> Option<Self> {
         if !self.is_root_of_mount() {
             return self.entry.parent().map(|entry| self.wrap(entry));
         }
         let mut mount = self.mountpoint.clone();
         while let Some((parent, anchor)) = mount.binding() {
+            selected(&mount, &anchor, &parent);
             if anchor.name().is_some() {
                 return anchor.directory(&parent);
             }

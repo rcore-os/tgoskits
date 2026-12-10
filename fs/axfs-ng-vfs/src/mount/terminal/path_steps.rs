@@ -9,12 +9,12 @@ use alloc::{
 use core::str::Split;
 
 use super::{
-    AncestorStart, TerminalAncestor, TerminalBinding, TerminalPathBinding, TerminalSlotError,
-    TerminalStart,
+    AncestorStart, TerminalAncestor, TerminalBinding, TerminalPathBinding, TerminalPathTrace,
+    TerminalSlotError, TerminalStart,
 };
 use crate::{
-    DentryPosition, Location, MountNamespace, Mountpoint, VfsResult, node::ReferenceKey,
-    path::ValidatedName,
+    DentryPosition, Location, MountNamespace, Mountpoint, VfsResult, mount::MountAnchor,
+    node::ReferenceKey, path::ValidatedName,
 };
 
 /// The visible result of one component lookup, with optional backing evidence.
@@ -105,13 +105,7 @@ impl TerminalComponent {
         self,
         scope: &'a TerminalPathScope<'a>,
     ) -> VfsResult<Option<TerminalSymlink<'a>>> {
-        if !self.ordered_backing
-            || !self.visible.ptr_eq(&self.backing)
-            || !Arc::ptr_eq(
-                scope.start.location().mountpoint(),
-                self.parent.mountpoint(),
-            )
-        {
+        if !self.ordered_backing || !self.visible.ptr_eq(&self.backing) {
             return Ok(None);
         }
         let Ok(link) = self.visible.entry().as_symlink() else {
@@ -151,6 +145,61 @@ impl TerminalMountCrossing {
     fn slot(&self) -> TerminalBinding<'_> {
         let name = ValidatedName::parse(&self.name).expect("previously validated name");
         (&self.parent, name, &self.backing)
+    }
+}
+
+pub(in crate::mount) struct ObservedParentEdge {
+    pub(in crate::mount) child: Arc<Mountpoint>,
+    pub(in crate::mount) anchor: Arc<MountAnchor>,
+    pub(in crate::mount) parent: Arc<Mountpoint>,
+}
+
+/// One `..` from a mount root. The returned directory and the edges were
+/// selected by the same parent operation, including any stacked root edges.
+/// This is not authority to leave the logical root or cross a mount.
+pub struct TerminalMountAscent {
+    child: Location,
+    pub(in crate::mount) parent: Location,
+    pub(in crate::mount) edges: Vec<ObservedParentEdge>,
+}
+
+impl TerminalMountAscent {
+    /// Performs the ordinary parent operation once. The caller must still
+    /// enforce its root, mount and search policies before consuming the token.
+    pub fn lookup(current: &Location) -> (Option<Location>, Option<Self>) {
+        let mut edges = Vec::new();
+        let visible = current.parent_with(|child, anchor, parent| {
+            edges.push(ObservedParentEdge {
+                child: child.clone(),
+                anchor: anchor.clone(),
+                parent: parent.clone(),
+            });
+        });
+        let evidence = visible
+            .as_ref()
+            .filter(|_| !edges.is_empty())
+            .map(|parent| Self {
+                child: current.clone(),
+                parent: parent.clone(),
+                edges,
+            });
+        (visible, evidence)
+    }
+
+    fn reverses(&self, crossing: &TerminalMountCrossing, current: &Location) -> bool {
+        current.ptr_eq(&crossing.visible)
+            && self.child.ptr_eq(current)
+            && self.parent.ptr_eq(&crossing.parent)
+            && self.edges.len() == crossing.covers.len()
+            && self
+                .edges
+                .iter()
+                .zip(crossing.covers.iter().rev())
+                .all(|(up, down)| {
+                    Arc::ptr_eq(&up.child, &down.child)
+                        && Arc::ptr_eq(&up.parent, &down.parent)
+                        && up.anchor.key() == &down.key
+                })
     }
 }
 
@@ -221,7 +270,8 @@ impl TerminalAscent {
     /// Performs the parent operation once, returning the same object as
     /// [`Location::parent`]. For a matching ordered descent, the selected
     /// parent and evidence come from the same position snapshot. Other
-    /// results, including mount crossings, carry no evidence.
+    /// results carry no same-mount evidence. Use [`TerminalMountAscent`]
+    /// when reversing a recorded mount crossing instead.
     ///
     /// Call only when the walker would actually take a parent step. Its
     /// root-clamp, escape, mount and search checks still apply.
@@ -263,12 +313,14 @@ impl TerminalAscent {
 
 /// The order in which a walk consumed existing bindings. A symlink inserts
 /// components ahead of the unconsumed suffix. An ascent reverses the most
-/// recent unpaired descent without discarding its binding from admission.
+/// recent unpaired descent without discarding its binding or mount edges
+/// from admission.
 pub enum TerminalPathStep<'a> {
     Descend(TerminalAncestor<'a>),
     Follow(TerminalSymlink<'a>),
     FollowInRoot(TerminalInRootSymlink<'a>),
     Ascend(TerminalAscent),
+    AscendMount(TerminalMountAscent),
     ClampRoot(TerminalRootClamp<'a>),
     CrossMount(TerminalMountCrossing),
 }
@@ -306,6 +358,21 @@ impl<'a> TerminalPathScope<'a> {
             AncestorStart::NamespaceRoot(root),
             request,
             RootPolicy::RelativeOnly,
+        )
+    }
+
+    /// Records an IN_ROOT request whose logical root is the namespace's
+    /// exact root location. Admission also verifies that root is still current.
+    pub fn namespace_in_root(
+        namespace: &'a MountNamespace,
+        root: &'a Location,
+        request: &'a str,
+    ) -> Result<Self, TerminalSlotError> {
+        Self::new(
+            namespace,
+            AncestorStart::NamespaceRoot(root),
+            request,
+            RootPolicy::InRoot,
         )
     }
 
@@ -367,26 +434,17 @@ impl<'a> TerminalPathScope<'a> {
         steps: &'b [TerminalPathStep<'_>],
         terminal_parent: &Location,
         terminal_name: ValidatedName<'_>,
-    ) -> Result<Vec<TerminalPathBinding<'b>>, TerminalSlotError> {
-        let crosses_mount = steps
-            .iter()
-            .any(|step| matches!(step, TerminalPathStep::CrossMount(_)));
-        if crosses_mount
-            && steps.iter().any(|step| {
-                matches!(
-                    step,
-                    TerminalPathStep::Follow(_)
-                        | TerminalPathStep::FollowInRoot(_)
-                        | TerminalPathStep::Ascend(_)
-                        | TerminalPathStep::ClampRoot(_)
-                )
-            })
-        {
-            return Err(TerminalSlotError::Unsupported);
+    ) -> Result<TerminalPathTrace<'b>, TerminalSlotError> {
+        enum Descent<'a> {
+            Named(TerminalBinding<'a>),
+            Mount(&'a TerminalMountCrossing),
         }
         let mut inputs = Vec::new();
         inputs.push(self.request.split('/'));
-        let mut bindings = Vec::with_capacity(steps.len());
+        let mut trace = TerminalPathTrace {
+            bindings: Vec::with_capacity(steps.len()),
+            ascents: Vec::new(),
+        };
         let mut descents = Vec::new();
         let mut directory = self.start.location();
         let mut used_relative_step = false;
@@ -410,8 +468,8 @@ impl<'a> TerminalPathScope<'a> {
                 TerminalPathStep::Descend(edge) => {
                     let binding = edge.slot();
                     check_binding(binding, directory, input)?;
-                    descents.push(binding);
-                    bindings.push(TerminalPathBinding::plain(binding));
+                    descents.push(Descent::Named(binding));
+                    trace.bindings.push(TerminalPathBinding::plain(binding));
                     directory = binding.2;
                 }
                 TerminalPathStep::Follow(link)
@@ -439,18 +497,31 @@ impl<'a> TerminalPathScope<'a> {
                     }
                     used_relative_step = true;
                     inputs.push(link.target().split('/'));
-                    bindings.push(TerminalPathBinding::plain(binding));
+                    trace.bindings.push(TerminalPathBinding::plain(binding));
                 }
                 TerminalPathStep::Ascend(ascent) => {
                     if input != Some("..") {
                         return Err(TerminalSlotError::Reobserve);
                     }
-                    let binding = descents.pop().ok_or(TerminalSlotError::Unsupported)?;
+                    let Some(Descent::Named(binding)) = descents.pop() else {
+                        return Err(TerminalSlotError::Reobserve);
+                    };
                     if !ascent.reverses(binding) || !directory.ptr_eq(binding.2) {
                         return Err(TerminalSlotError::Reobserve);
                     }
                     used_relative_step = true;
                     directory = binding.0;
+                }
+                TerminalPathStep::AscendMount(ascent) => {
+                    let Some(Descent::Mount(crossing)) = descents.pop() else {
+                        return Err(TerminalSlotError::Reobserve);
+                    };
+                    if input != Some("..") || !ascent.reverses(crossing, directory) {
+                        return Err(TerminalSlotError::Reobserve);
+                    }
+                    trace.ascents.push(ascent);
+                    used_relative_step = true;
+                    directory = &ascent.parent;
                 }
                 TerminalPathStep::ClampRoot(clamp) => {
                     if self.root_policy != RootPolicy::InRoot {
@@ -468,10 +539,11 @@ impl<'a> TerminalPathScope<'a> {
                 TerminalPathStep::CrossMount(crossing) => {
                     let binding = crossing.slot();
                     check_binding(binding, directory, input)?;
-                    bindings.push(TerminalPathBinding {
+                    trace.bindings.push(TerminalPathBinding {
                         slot: binding,
                         crossing: Some(crossing),
                     });
+                    descents.push(Descent::Mount(crossing));
                     used_relative_step = true;
                     directory = &crossing.visible;
                 }
@@ -486,7 +558,7 @@ impl<'a> TerminalPathScope<'a> {
         {
             return Err(TerminalSlotError::Reobserve);
         }
-        Ok(bindings)
+        Ok(trace)
     }
 }
 

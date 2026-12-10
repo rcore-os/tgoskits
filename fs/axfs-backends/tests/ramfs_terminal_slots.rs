@@ -5,8 +5,9 @@ use axfs_backends::memory::tmpfs;
 use axfs_ng_vfs::{
     AccessPolicy, AllowAllPolicy, CreateAttr, CreateSpec, DentryPosition, DetachedMount, Location,
     MountNamespace, MountOptions, Mountpoint, NodePermission, ObservedUnlinkError, PinnedLocation,
-    TerminalAncestor, TerminalAscent, TerminalComponent, TerminalPathScope, TerminalPathStep,
-    TerminalSlotError, UnlinkOutcome, UnmountKind, VfsDomain, VfsError, VfsResult,
+    TerminalAncestor, TerminalAscent, TerminalComponent, TerminalMountAscent, TerminalPathScope,
+    TerminalPathStep, TerminalSlotError, UnlinkOutcome, UnmountKind, VfsDomain, VfsError,
+    VfsResult,
 };
 use axfs_ramfs::{MemoryFs, MemoryKind};
 
@@ -1249,6 +1250,55 @@ fn terminal_receiver_conflict_does_not_publish_a_propagated_mount() {
     source.mount(&filesystem).unwrap();
     assert!(source.is_mountpoint());
     assert!(receiver.is_mountpoint());
+}
+
+#[test]
+fn terminal_mount_ascent_returns_to_the_receiving_namespace() {
+    let domain = VfsDomain::new();
+    let directory_fs = || {
+        MemoryFs::create_with_ordered_names(&domain, MemoryKind::Ramfs, |_, _| {
+            unreachable!("this test only opens directories")
+        })
+        .0
+    };
+    let source = Mountpoint::new_root(&directory_fs()).root_location();
+    let receiver = Mountpoint::new_root(&directory_fs()).root_location();
+    let attachment = source
+        .create("volume", CreateSpec::Directory, ATTR)
+        .unwrap();
+    receiver
+        .create("volume", CreateSpec::Directory, ATTR)
+        .unwrap();
+    let landing = receiver
+        .create("landing", CreateSpec::Directory, ATTR)
+        .unwrap();
+    source.mountpoint().set_shared();
+    receiver
+        .mountpoint()
+        .join_shared_group(source.mountpoint())
+        .unwrap();
+    let origin = attachment.mount(&directory_fs()).unwrap().root_location();
+    let namespace = MountNamespace::from_location(&receiver);
+    let scope =
+        TerminalPathScope::namespace_root(&namespace, &receiver, "volume/../landing").unwrap();
+    let crossing = TerminalComponent::lookup(&receiver, "volume").unwrap();
+    assert!(crossing.location().is_root_of_mount());
+    assert!(crossing.location().entry().ptr_eq(origin.entry()));
+    assert!(!crossing.location().ptr_eq(&origin));
+    let (returned, ascent) = TerminalMountAscent::lookup(crossing.location());
+    assert!(returned.unwrap().ptr_eq(&receiver));
+
+    let trace = [
+        crossing.into_path_step().unwrap(),
+        TerminalPathStep::AscendMount(ascent.unwrap()),
+    ];
+    let pinned = namespace
+        .terminal_observation(&receiver, "landing", Some(&landing))
+        .unwrap()
+        .with_path_steps(&scope, &trace)
+        .pin_existing(&AllowAllPolicy)
+        .unwrap();
+    assert!(pinned.location().ptr_eq(&landing));
 }
 
 #[test]
