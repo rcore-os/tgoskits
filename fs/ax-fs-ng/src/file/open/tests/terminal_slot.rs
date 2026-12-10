@@ -795,6 +795,90 @@ fn scoped_create_admits_relative_links_and_recorded_parent_steps() {
 
 #[cfg(feature = "vfs")]
 #[test]
+fn scoped_create_follows_the_original_terminal_link() {
+    let root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
+    let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 1000, 1000);
+    let start = root.create("start", CreateSpec::Directory, attr).unwrap();
+    let dir = start.create("dir", CreateSpec::Directory, attr).unwrap();
+    let existing = dir.create("existing", CreateSpec::Regular, attr).unwrap();
+    start
+        .create(
+            "present",
+            CreateSpec::Symlink {
+                target: "dir/existing",
+            },
+            attr,
+        )
+        .unwrap();
+    start
+        .create("dangling", CreateSpec::Symlink { target: "dir/new" }, attr)
+        .unwrap();
+    let fs = FsContext::new(root).unwrap().with_dirfd(start).unwrap();
+    let open = |options: &OpenOptions, path, flags, policy: &dyn AccessPolicy| {
+        options.open_with_options_and_status(&fs, path, policy, flags, fs.link_resolver().as_mut())
+    };
+
+    let mut options = regular_create();
+    options.no_follow = false;
+    let policy = TerminalOpenPolicy::default();
+    let ControlFlow::Continue((opened, created)) =
+        open(&options, "present", ResolveFlags::BENEATH, &policy).unwrap()
+    else {
+        panic!("expected the link target");
+    };
+    assert!(!created);
+    assert!(opened.into_file().unwrap().location().ptr_eq(&existing));
+    assert_eq!(*policy.searches.lock().unwrap(), 4);
+
+    let policy = TerminalOpenPolicy::default();
+    options.create_new(true);
+    assert!(matches!(
+        open(&options, "dangling", ResolveFlags::BENEATH, &policy),
+        Err(VfsError::AlreadyExists)
+    ));
+    options.create_new(false);
+    options.no_follow = true;
+    assert!(matches!(
+        open(&options, "dangling", ResolveFlags::BENEATH, &policy),
+        Err(VfsError::FilesystemLoop)
+    ));
+    options.no_follow = false;
+    assert!(matches!(
+        open(&options, "present/", ResolveFlags::IN_ROOT, &policy),
+        Err(VfsError::NotADirectory)
+    ));
+    options.create(false);
+    assert!(matches!(
+        open(&options, "dangling", ResolveFlags::IN_ROOT, &policy),
+        Err(VfsError::NotFound)
+    ));
+    assert!(matches!(
+        dir.lookup_no_follow("new"),
+        Err(VfsError::NotFound)
+    ));
+
+    options.create(true);
+    let policy = TerminalOpenPolicy::default();
+    let ControlFlow::Continue((opened, created)) =
+        open(&options, "dangling", ResolveFlags::IN_ROOT, &policy).unwrap()
+    else {
+        panic!("expected a newly created link target");
+    };
+    assert!(created);
+    assert!(
+        opened
+            .into_file()
+            .unwrap()
+            .location()
+            .ptr_eq(&dir.lookup_no_follow("new").unwrap())
+    );
+    // The original terminal link and the search of its expansion precede
+    // the same search replay under the VFS reservations.
+    assert_eq!(*policy.searches.lock().unwrap(), 8);
+}
+
+#[cfg(feature = "vfs")]
+#[test]
 fn beneath_terminal_open_retains_final_link_check_after_unsupported() {
     for selected_start in [false, true] {
         let filesystem = completion_fault_filesystem(true);

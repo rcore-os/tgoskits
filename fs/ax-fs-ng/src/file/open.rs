@@ -1040,15 +1040,24 @@ impl WalkEnd for CheckedCreateEnd<'_> {
 
     #[cfg(feature = "vfs")]
     fn lookup_scoped_create(&mut self, terminal: &TerminalName<'_>) -> VfsResult<FinalLookup> {
+        if terminal.root_ancestry().is_none() {
+            return self.lookup(terminal.parent(), &terminal.name, false);
+        }
+        let observed =
+            OpenEnd::observing(self.options).lookup(terminal.parent(), &terminal.name, false)?;
+        if !matches!(observed, FinalLookup::Missing) {
+            return Ok(observed);
+        }
+        self.create_observed_missing(terminal)
+    }
+
+    #[cfg(feature = "vfs")]
+    fn create_observed_missing(&mut self, terminal: &TerminalName<'_>) -> VfsResult<FinalLookup> {
         let directory = terminal.parent();
         let name = &terminal.name;
         let Some(chain) = terminal.root_ancestry() else {
             return self.lookup(directory, name, false);
         };
-        let observed = OpenEnd::observing(self.options).lookup(directory, name, false)?;
-        if !matches!(observed, FinalLookup::Missing) {
-            return Ok(observed);
-        }
         match self
             .options
             .create_terminal(chain.namespace(), terminal, self.credentials)

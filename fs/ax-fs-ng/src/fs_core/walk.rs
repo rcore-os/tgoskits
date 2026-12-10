@@ -162,6 +162,11 @@ pub(crate) trait WalkEnd {
     }
 
     #[cfg(feature = "vfs")]
+    fn create_observed_missing(&mut self, terminal: &TerminalName<'_>) -> VfsResult<FinalLookup> {
+        self.lookup(terminal.parent(), &terminal.name, false)
+    }
+
+    #[cfg(feature = "vfs")]
     fn lookup_scoped_create(&mut self, terminal: &TerminalName<'_>) -> VfsResult<FinalLookup> {
         self.lookup(terminal.parent(), &terminal.name, false)
     }
@@ -342,6 +347,12 @@ impl<'a> RelativeCreateWalk<'a> {
             descents: Vec::new(),
             searched: Vec::new(),
         }
+    }
+
+    fn into_plain_ancestry<'path>(self, mut start: RootAncestry<'path>) -> RootAncestry<'path> {
+        let prefix: Vec<TerminalAncestor<'path>> = self.prefix;
+        start.edges.extend(prefix);
+        start
     }
 
     fn descend(&mut self, edge: TerminalAncestor<'static>) {
@@ -823,18 +834,16 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                         let require_dir = segment.tail.required != DirectoryRequirement::None;
                         #[cfg(feature = "vfs")]
                         if terminal_component
+                            && (!segment.tail.follow || require_dir)
                             && relative.as_ref().is_some_and(|walk| walk.steps.is_none())
+                            && let Some(walk) = relative.take()
+                            && scoped_create
                         {
-                            // No link or ascent was used. Hand the observed
-                            // prefix back to the unmodified plain terminal path.
-                            let prefix: Vec<TerminalAncestor<'walk>> =
-                                relative.take().map(|walk| walk.prefix).unwrap_or_default();
-                            if scoped_create {
-                                ancestry = relative_start.take().map(|mut start| {
-                                    start.edges.extend(prefix);
-                                    start
-                                });
-                            }
+                            // Without terminal following, the plain endpoint
+                            // can consume this prefix as before.
+                            ancestry = relative_start
+                                .take()
+                                .map(|start| walk.into_plain_ancestry(start));
                         }
                         // The iterator can normalize trailing slashes and dots.
                         // Only an unmodified last name can keep direct evidence.
@@ -878,10 +887,34 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                                     };
                                     (lookup, Some(component))
                                 }
-                                Err(error) if terminal_component => (
-                                    end.observe_path_terminal(&location, Err(error), require_dir)?,
-                                    None,
-                                ),
+                                Err(error) if terminal_component => {
+                                    let lookup = end.observe_path_terminal(
+                                        &location,
+                                        Err(error),
+                                        require_dir,
+                                    )?;
+                                    let lookup = if matches!(lookup, FinalLookup::Missing)
+                                        && relative
+                                            .as_ref()
+                                            .is_some_and(|walk| walk.steps.is_none())
+                                        && let Some(walk) = relative.take()
+                                    {
+                                        // The original last name is missing, not a link.
+                                        // Consume the observation with the directory-only
+                                        // admission; do not look it up again just to prepare.
+                                        self.check_containment(&location)?;
+                                        let terminal = TerminalName {
+                                            ancestry: relative_start
+                                                .take()
+                                                .map(|start| walk.into_plain_ancestry(start)),
+                                            ..TerminalName::new(location.clone(), name, None)
+                                        };
+                                        end.create_observed_missing(&terminal)?
+                                    } else {
+                                        lookup
+                                    };
+                                    (lookup, None)
+                                }
                                 Err(error) => return Err(error),
                             }
                         } else if terminal_component {
