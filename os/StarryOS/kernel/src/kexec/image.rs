@@ -13,6 +13,7 @@ pub(crate) const PT_DYNAMIC: u32 = 2;
 pub(crate) const PT_INTERP: u32 = 3;
 pub(crate) const PT_NOTE: u32 = 4;
 pub(crate) const PF_X: u32 = 1;
+pub(crate) const PF_R: u32 = 4;
 pub(crate) const PF_W: u32 = 2;
 
 const ELF_HEADER_SIZE: usize = 64;
@@ -39,7 +40,6 @@ pub(crate) enum FirstInstruction {
     RiscV,
 }
 
-#[cfg(any(target_arch = "riscv64", test))]
 pub(crate) const RISCV_SPEC: ArchSpec = ArchSpec {
     machine: 243,
     relative_relocation: 3,
@@ -47,7 +47,6 @@ pub(crate) const RISCV_SPEC: ArchSpec = ArchSpec {
     first_instruction: FirstInstruction::RiscV,
 };
 
-#[cfg(any(target_arch = "aarch64", test))]
 pub(crate) const AARCH64_SPEC: ArchSpec = ArchSpec {
     machine: 183,
     relative_relocation: 1027,
@@ -655,7 +654,7 @@ mod tests {
         write_u64(&mut file, 32, 64);
         write_u16(&mut file, 52, 64);
         write_u16(&mut file, 54, 56);
-        write_u16(&mut file, 56, 3);
+        write_u16(&mut file, 56, 4);
 
         write_phdr(
             &mut file,
@@ -689,6 +688,17 @@ mod tests {
             0x40,
             0x40,
             4,
+        );
+        write_phdr(
+            &mut file,
+            3,
+            PT_DYNAMIC,
+            PF_R | PF_W,
+            DATA_OFFSET,
+            BASE + 0x200,
+            0x40,
+            0x40,
+            8,
         );
 
         // Hot entry: a valid 16-bit RISC-V instruction / AArch64 NOP.
@@ -814,10 +824,10 @@ mod tests {
         let mut file = valid_file(RISCV_SPEC);
         let note_at = NOTE_OFFSET as usize;
         let desc_entry = note_at + 12 + 12 + 12;
-        write_u64(&mut file, desc_entry, 0x1f8);
+        write_u64(&mut file, desc_entry, 0x1fe);
         // The instruction starts inside p_filesz but crosses into memory that
         // only BSS covers; a 4-byte RISC-V instruction must be truncated.
-        let entry = TEXT_OFFSET as usize + 0x1f8;
+        let entry = TEXT_OFFSET as usize + 0x1fe;
         file[entry] = 0x03;
         file[entry + 1] = 0x00;
         file[entry + 2] = 0x00;
@@ -882,7 +892,7 @@ mod tests {
             flags: PF_R,
         };
         assert_eq!(
-            parse_dynamic(&bytes, Some(&dynamic)).unwrap(),
+            parse_dynamic(&bytes.as_slice(), Some(&dynamic)).unwrap(),
             (RELA_VADDR, 0x18)
         );
     }

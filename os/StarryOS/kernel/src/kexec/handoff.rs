@@ -7,11 +7,12 @@
 
 use alloc::sync::Arc;
 
+#[cfg(all(not(test), target_os = "none"))]
 use someboot::boot_resources::PhysicalRange;
 
 use super::KexecImage;
 
-#[cfg(not(test))]
+#[cfg(all(not(test), target_os = "none"))]
 pub(crate) fn commit(mut image: Arc<KexecImage>) -> crate::StarryResult<isize> {
     let kimage = someboot::kexec::current_image_range();
     let old_image = PhysicalRange::new(kimage.start as u64, kimage.len() as u64);
@@ -77,14 +78,14 @@ pub(crate) fn commit(mut image: Arc<KexecImage>) -> crate::StarryResult<isize> {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, not(target_os = "none")))]
 pub(crate) fn commit(_image: Arc<KexecImage>) -> crate::StarryResult<isize> {
     // The host test build has no runtime handoff module; parser and ABI tests
     // never reach a real commit.
     Err(crate::StarryError::OperationNotSupported)
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), target_os = "none"))]
 fn clean_handoff_state(image: &KexecImage) {
     // All payloads are consumed by the receiver through physical addresses and
     // the MMU is disabled in the new entry. Publish clean data/instruction
@@ -115,7 +116,7 @@ fn clean_handoff_state(image: &KexecImage) {
     ax_cpu::cache::flush_icache_all();
 }
 
-#[cfg(all(not(test), target_arch = "riscv64"))]
+#[cfg(all(not(test), target_os = "none", target_arch = "riscv64"))]
 #[unsafe(naked)]
 unsafe extern "C" fn kexec_trampoline(_entry: usize, _boot_info: usize, _hart: usize) -> ! {
     core::arch::naked_asm!(
@@ -134,7 +135,7 @@ unsafe extern "C" fn kexec_trampoline(_entry: usize, _boot_info: usize, _hart: u
     )
 }
 
-#[cfg(all(not(test), target_arch = "aarch64"))]
+#[cfg(all(not(test), target_os = "none", target_arch = "aarch64"))]
 #[unsafe(naked)]
 unsafe extern "C" fn kexec_trampoline(_entry: usize, _boot_info: usize) -> ! {
     core::arch::naked_asm!(
@@ -157,17 +158,17 @@ unsafe extern "C" fn kexec_trampoline(_entry: usize, _boot_info: usize) -> ! {
     )
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), target_os = "none"))]
 unsafe extern "C" {
     fn __kexec_trampoline_end();
 }
 
-#[cfg(test)]
+#[cfg(any(test, not(target_os = "none")))]
 pub(super) fn trampoline_bytes() -> (&'static [u8], u64) {
     (&[], 0)
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), target_os = "none"))]
 pub(super) fn trampoline_bytes() -> (&'static [u8], u64) {
     let start = kexec_trampoline as *const () as usize;
     // SAFETY: the end marker is emitted directly after the trampoline body in
@@ -179,14 +180,14 @@ pub(super) fn trampoline_bytes() -> (&'static [u8], u64) {
     (bytes, len as u64)
 }
 
-#[cfg(all(not(test), target_arch = "riscv64"))]
+#[cfg(all(not(test), target_os = "none", target_arch = "riscv64"))]
 fn trampoline_entry(paddr: u64) -> extern "C" fn(usize, usize, usize) -> ! {
     // SAFETY: the caller mapped this exact physical page executable and
     // identity-mapped it in the kernel page table.
     unsafe { core::mem::transmute(paddr as usize) }
 }
 
-#[cfg(all(not(test), target_arch = "aarch64"))]
+#[cfg(all(not(test), target_os = "none", target_arch = "aarch64"))]
 fn trampoline_entry(paddr: u64) -> extern "C" fn(usize, usize) -> ! {
     // SAFETY: the caller mapped this exact physical page executable and
     // identity-mapped it in the kernel page table.
