@@ -183,6 +183,28 @@ impl DmaAccessPool {
         DmaMapping::import(&self.scope, backing)
     }
 
+    /// Check whether this generation may accept a mapping with the requested
+    /// direction. Does not acquire a lease, publish DMA addresses, reserve
+    /// capacity, or establish that access is currently conflict-free.
+    pub fn validate_mapping(
+        &self,
+        mapping: &DmaMapping,
+        direction: DmaDirection,
+    ) -> Result<(), DmaAccessError> {
+        self.check_open()?;
+        if !mapping.belongs_to(&self.scope) {
+            return Err(DmaAccessError::WrongOwner);
+        }
+        let allowed = mapping.direction();
+        if allowed != direction && allowed != DmaDirection::Bidirectional {
+            return Err(DmaAccessError::Direction {
+                allowed,
+                requested: direction,
+            });
+        }
+        Ok(())
+    }
+
     /// Takes a lease covering the entire mapping and performs the cache
     /// ownership transition before the first lease. Additional reads of this
     /// same mapping can coexist without repeating that transition. Writes,
@@ -197,17 +219,7 @@ impl DmaAccessPool {
         mapping: &DmaMapping,
         direction: DmaDirection,
     ) -> Result<DmaAccessId, DmaAccessError> {
-        self.check_open()?;
-        if !mapping.belongs_to(&self.scope) {
-            return Err(DmaAccessError::WrongOwner);
-        }
-        let allowed = mapping.direction();
-        if allowed != direction && allowed != DmaDirection::Bidirectional {
-            return Err(DmaAccessError::Direction {
-                allowed,
-                requested: direction,
-            });
-        }
+        self.validate_mapping(mapping, direction)?;
         if self.entries.len() == self.capacity {
             return Err(DmaAccessError::Full);
         }

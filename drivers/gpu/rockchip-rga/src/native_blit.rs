@@ -139,7 +139,7 @@ impl NativeBlit {
         }
         // Addresses are deliberately unavailable without leases. Use relative
         // byte offsets for the pure hardware layout/geometry check. Admission
-        // repeats it with actual addresses, including owner and overlap checks.
+        // repeats it with actual addresses, including physical overlap checks.
         self.lower(request, |_, plane, _, _| Ok(plane.start))
             .map(|_| ())
     }
@@ -256,15 +256,9 @@ impl NativeBlit {
             DmaDirection,
         ) -> Result<u64, BlitError>,
     ) -> Result<RgaOperation, BlitError> {
-        let info = self.pool.info();
         match lower(request, |image, range, plane, direction| {
             let memory = &image.memories[image.layout.planes[plane].memory_index as usize];
-            if memory.info() != info
-                || (memory.direction() != direction
-                    && memory.direction() != DmaDirection::Bidirectional)
-            {
-                return Err(BlitError::Mapping.into());
-            }
+            self.pool.validate_mapping(memory, direction)?;
             Ok(address(image, range, plane, direction)?)
         }) {
             Ok(op) => Ok(op),
