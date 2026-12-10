@@ -206,6 +206,16 @@ impl DirNode {
         Ok(())
     }
 
+    // Called under the ordered gate after selecting the visible entry.
+    pub(super) fn is_backing_entry(&self, name: &str, entry: &DirEntry) -> bool {
+        let cache = self.cache.lock();
+        !cache.transient_mounts.contains_key(name)
+            && cache
+                .identities
+                .get(name)
+                .is_some_and(|weak| weak.points_to(entry))
+    }
+
     pub(super) fn lookup_and_cache(&self, validated: ValidatedName<'_>) -> VfsResult<DirEntry> {
         let name = validated.as_str();
         if !self.ops.is_cacheable_child(name) {

@@ -593,6 +593,10 @@ impl DirEntry {
         )
     }
 
+    pub(crate) fn is_ordered_backing_at(&self, parent: &Self, name: &str) -> bool {
+        self.0.slot_binding == SlotBinding::OrderedBacking && self.is_linked_at(parent, name)
+    }
+
     fn relocate(&self, parent: DirEntry, name: Arc<str>) -> DentryPosition {
         mem::replace(
             &mut *self.0.position.lock(),

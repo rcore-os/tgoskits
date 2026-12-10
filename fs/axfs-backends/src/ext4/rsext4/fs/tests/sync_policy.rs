@@ -3,7 +3,7 @@
 use ax_fs_ng::file::{FileBackend, OpenOptions};
 use axfs_ng_vfs::{
     FileRangeOperation, Location, MetadataUpdate, Mountpoint, NodePermission, PreallocationMode,
-    WritebackPolicy,
+    UnlinkOutcome, WritebackPolicy,
 };
 use rsext4::{InodeFlags, InodeMetadataUpdate};
 
@@ -170,24 +170,33 @@ fn no_background_runtime_keeps_synchronous_namespace_completion() {
 
 #[test]
 fn unlink_publishes_removed_name_even_when_directory_sync_fails() {
-    let (filesystem, root, _) = background_mount();
-    let file = create_file(&root, "victim");
-    let other_link = root.link("retained", &file).unwrap();
-    set_inode_flags(&filesystem, &root, InodeFlags::DIRECTORY_SYNC);
-    filesystem.sync_to_disk().unwrap();
+    for conditional in [false, true] {
+        let (filesystem, root, _) = background_mount();
+        let file = create_file(&root, "victim");
+        let other_link = root.link("retained", &file).unwrap();
+        let dir = root.entry().as_dir().unwrap();
+        let observed = dir.lookup("victim").unwrap();
+        set_inode_flags(&filesystem, &root, InodeFlags::DIRECTORY_SYNC);
+        filesystem.sync_to_disk().unwrap();
 
-    let probe = super::namespace::watch_flush(|| Err(BlockError::Io));
-    assert_eq!(root.unlink("victim", false), Err(VfsError::Io));
-    probe.finish();
+        let probe = super::namespace::watch_flush(|| Err(BlockError::Io));
+        if conditional {
+            assert!(matches!(
+                root.unlink_observed("victim", &observed, false),
+                Ok(UnlinkOutcome::Removed(Err(VfsError::Io)))
+            ));
+        } else {
+            assert_eq!(root.unlink("victim", false), Err(VfsError::Io));
+        }
+        probe.finish();
 
-    assert!(matches!(
-        root.lookup_no_follow("victim"),
-        Err(VfsError::NotFound)
-    ));
-    let retained = root.lookup_no_follow("retained").unwrap();
-    assert!(retained.ptr_eq(&other_link));
-    assert_eq!(retained.inode(), file.inode());
-    assert_eq!(file.metadata().unwrap().nlink, 1);
+        assert!(matches!(dir.lookup("victim"), Err(VfsError::NotFound)));
+        assert!(!observed.is_linked());
+        let retained = root.lookup_no_follow("retained").unwrap();
+        assert!(retained.ptr_eq(&other_link));
+        assert_eq!(retained.inode(), file.inode());
+        assert_eq!(file.metadata().unwrap().nlink, 1);
+    }
 }
 
 #[test]

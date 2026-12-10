@@ -21,8 +21,9 @@ use crate::{
     CreateAttr, CreateSpec, DeviceId, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
     DirectoryCursor, DirectoryReadState, Filesystem, FilesystemMountLease, FilesystemMountState,
     FilesystemOps, Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType,
-    OpenOptions, RawSpinLock, RawSpinLockGuard, Reference, ReferenceKey, RenameOptions,
-    RenameReport, TypeMap, VfsDomain, VfsError, VfsResult, WeakDirEntry, XattrSetMode,
+    ObservedUnlinkError, OpenOptions, RawSpinLock, RawSpinLockGuard, Reference, ReferenceKey,
+    RenameOptions, RenameReport, TypeMap, UnlinkOutcome, VfsDomain, VfsError, VfsResult,
+    WeakDirEntry, XattrSetMode,
     path::{DOT, DOTDOT, PathBuf, ValidatedName},
 };
 
@@ -1186,6 +1187,29 @@ impl Location {
             return Err(VfsError::ReadOnlyFilesystem);
         }
         self.entry.as_dir()?.unlink(name, is_dir)
+    }
+
+    /// Unlinks only the exact object observed at a backing directory name.
+    ///
+    /// Obtain `expected` through the backing directory's [`DirNode::lookup`],
+    /// not a lookup that follows covering mounts. This checks the backing
+    /// slot, not reachability of this parent in a mount or merged view.
+    /// The ordered namespace gate covers comparison, unlink and publication.
+    /// Inspect the outcome even when completion failed: `Removed(Err(_))`
+    /// means the name is already gone and must not be deleted again.
+    pub fn unlink_observed(
+        &self,
+        name: &str,
+        expected: &DirEntry,
+        is_dir: bool,
+    ) -> Result<UnlinkOutcome, ObservedUnlinkError> {
+        if self.is_readonly() {
+            return Err(ObservedUnlinkError::Rejected(VfsError::ReadOnlyFilesystem));
+        }
+        self.entry
+            .as_dir()
+            .map_err(ObservedUnlinkError::Rejected)?
+            .unlink_observed(&self.entry, name, expected, is_dir)
     }
 
     pub fn open_file(&self, name: &str, options: &OpenOptions) -> VfsResult<Location> {

@@ -43,18 +43,47 @@ impl<'a> TerminalAncestor<'a> {
     /// Looks up one component without following symlinks. Directory descent
     /// onto a covering mount is not supported by this observation.
     pub fn lookup(parent: &Location, name: &'a str) -> Result<Self, TerminalSlotError> {
+        let (_, candidate) = Self::lookup_visible(parent, name)?;
+        candidate.ok_or(TerminalSlotError::Unsupported)
+    }
+
+    /// Looks up one ordinary component without following symlinks, selecting
+    /// the same visible object as [`Location::lookup_no_follow`]. Mount covers
+    /// are followed, but are not evidence of a backing binding.
+    ///
+    /// Returns an edge only for an ordered backing directory linked at this
+    /// name on the same mount. An absent edge does not invalidate the visible
+    /// object or require another lookup. The edge is not a reservation;
+    /// terminal admission still revalidates it. Invalid names and lookup
+    /// errors are returned as [`TerminalSlotError::Rejected`].
+    pub fn lookup_component(
+        parent: &Location,
+        name: &'a str,
+    ) -> Result<(Location, Option<Self>), TerminalSlotError> {
+        let (visible, candidate) = Self::lookup_visible(parent, name)?;
+        let edge = candidate.filter(|edge| {
+            visible
+                .entry()
+                .is_ordered_backing_at(parent.entry(), edge.name.as_str())
+        });
+        Ok((visible, edge))
+    }
+
+    fn lookup_visible(
+        parent: &Location,
+        name: &'a str,
+    ) -> Result<(Location, Option<Self>), TerminalSlotError> {
         let name = ValidatedName::parse(name).map_err(TerminalSlotError::Rejected)?;
         let child = parent
             .lookup_no_follow(name.as_str())
             .map_err(TerminalSlotError::Rejected)?;
-        if !child.is_dir() || !Arc::ptr_eq(parent.mountpoint(), child.mountpoint()) {
-            return Err(TerminalSlotError::Unsupported);
-        }
-        Ok(Self {
-            parent: parent.clone(),
-            name,
-            child,
-        })
+        let candidate = (child.is_dir() && Arc::ptr_eq(parent.mountpoint(), child.mountpoint()))
+            .then(|| Self {
+                parent: parent.clone(),
+                name,
+                child: child.clone(),
+            });
+        Ok((child, candidate))
     }
 
     /// Returns the object selected by this particular lookup.
