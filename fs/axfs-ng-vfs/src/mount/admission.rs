@@ -104,18 +104,22 @@ impl TerminalRelations {
     ) -> VfsResult<Option<Self>> {
         let root = namespace.root_mount();
         topology.keep_mount(&root);
-        if root.relations.lock().detached_owner {
-            return Err(VfsError::OperationNotSupported);
-        }
 
         let mount = parent.mountpoint();
         let mut lineage = Vec::new();
         let mut covers = Vec::new();
         let mut current = mount.clone();
         loop {
-            if current.relations.lock().unmount_intents != 0
-                || current.active_uses.lock().normally_unmounted
-            {
+            let unmounting = {
+                let relations = current.relations.lock();
+                // Pivot may reparent a tree whose anonymous handle can
+                // still tear it down. An attached edge alone is not enough.
+                if relations.detached_owner {
+                    return Err(VfsError::OperationNotSupported);
+                }
+                relations.unmount_intents != 0
+            };
+            if unmounting || current.active_uses.lock().normally_unmounted {
                 return Ok(None);
             }
             {

@@ -9,7 +9,7 @@ struct AttachmentSite {
 }
 
 impl AttachmentSite {
-    fn capture_locked(target: &Location) -> VfsResult<Self> {
+    fn capture_locked(target: &Location, topology: &mut TopologyUpdate<'_>) -> VfsResult<Self> {
         let parent = target.mountpoint();
         if parent.active_uses.lock().normally_unmounted {
             return Err(VfsError::NotFound);
@@ -19,12 +19,17 @@ impl AttachmentSite {
         if parent.children.lock().contains_key(anchor.key()) {
             return Err(VfsError::ResourceBusy);
         }
+        let containing = parent.mount_anchor().map(|anchor| {
+            let mount = anchor.parent.upgrade();
+            if let Some(mount) = &mount {
+                topology.keep_mount(mount);
+            }
+            (mount, anchor)
+        });
         Ok(Self {
             parent: parent.clone(),
             anchor,
-            containing: parent
-                .mount_anchor()
-                .map(|anchor| (anchor.parent.upgrade(), anchor)),
+            containing,
         })
     }
 
@@ -80,7 +85,10 @@ impl PropagationSnapshot {
         }
     }
 
-    fn capture_locked(source: &Location) -> VfsResult<Option<Self>> {
+    fn capture_locked(
+        source: &Location,
+        topology: &mut TopologyUpdate<'_>,
+    ) -> VfsResult<Option<Self>> {
         let source_parent = source.mountpoint();
         if !source_parent.is_shared() {
             return Ok(None);
@@ -91,11 +99,11 @@ impl PropagationSnapshot {
         // but never visit a shared peer or the source twice.
         let mut visited = HashSet::new();
         visited.insert(source_parent.mount_id());
-        let mut frontier = source_parent.propagation_targets();
+        let mut frontier = source_parent.propagation_targets(topology);
         let mut parents = Vec::new();
         while let Some(parent) = frontier.pop() {
             if visited.insert(parent.mount_id()) {
-                frontier.extend(parent.propagation_targets());
+                frontier.extend(parent.propagation_targets(topology));
                 parents.push(parent);
             }
         }
@@ -170,10 +178,13 @@ impl Mountpoint {
         Ok(None)
     }
 
-    pub(super) fn rebuild_cloned_relations(clones: &[(Arc<Self>, Arc<Self>)]) {
+    pub(super) fn rebuild_cloned_relations(
+        clones: &[(Arc<Self>, Arc<Self>)],
+        topology: &mut TopologyUpdate<'_>,
+    ) {
         for (source, cloned) in clones {
             if source.is_shared() {
-                cloned.join_shared_group_locked(source);
+                cloned.join_shared_group_locked(source, topology);
             }
         }
 
@@ -184,12 +195,7 @@ impl Mountpoint {
             if !source.is_slave() {
                 continue;
             }
-            let masters: Vec<_> = source
-                .masters
-                .lock()
-                .iter()
-                .filter_map(Weak::upgrade)
-                .collect();
+            let masters = topology.pin_mounts(&source.masters.lock());
             for master in masters {
                 let cloned_master = clones
                     .iter()
@@ -213,82 +219,48 @@ impl Mountpoint {
         self.propagation() == PropagationType::Unbindable
     }
 
-    fn remove_from_shared_group(self: &Arc<Self>) {
-        let peers = Self::prune_relations(&mut self.peers.lock());
-        for peer in peers {
-            peer.peers.lock().retain(|candidate| {
-                candidate
-                    .upgrade()
-                    .is_some_and(|mountpoint| !Arc::ptr_eq(&mountpoint, self))
+    fn remove_relations_locked(
+        self: &Arc<Self>,
+        forward: &RawSpinLock<Vec<Weak<Self>>>,
+        reverse: impl Fn(&Self) -> &RawSpinLock<Vec<Weak<Self>>>,
+        topology: &mut TopologyUpdate<'_>,
+    ) {
+        let retired = core::mem::take(&mut *forward.lock());
+        let source = Arc::downgrade(self);
+        for related in topology.pin_mounts(&retired) {
+            // Matching a reverse edge needs only its weak identity. Do not
+            // acquire an unrelated owner while holding a relation lock.
+            reverse(&related).lock().retain(|candidate| {
+                !Weak::ptr_eq(candidate, &source) && candidate.strong_count() != 0
             });
         }
-        self.peers.lock().clear();
     }
 
-    fn remove_from_masters(self: &Arc<Self>) {
-        let masters = Self::prune_relations(&mut self.masters.lock());
-        for master in masters {
-            master.slaves.lock().retain(|candidate| {
-                candidate
-                    .upgrade()
-                    .is_some_and(|mountpoint| !Arc::ptr_eq(&mountpoint, self))
-            });
-        }
-        self.masters.lock().clear();
+    pub(super) fn leave_propagation_relations_locked(
+        self: &Arc<Self>,
+        topology: &mut TopologyUpdate<'_>,
+    ) {
+        self.remove_relations_locked(&self.peers, |mount| &mount.peers, topology);
+        self.remove_relations_locked(&self.masters, |mount| &mount.slaves, topology);
+        self.remove_relations_locked(&self.slaves, |mount| &mount.masters, topology);
     }
 
-    fn remove_slaves(self: &Arc<Self>) {
-        let slaves = Self::prune_relations(&mut self.slaves.lock());
-        for slave in slaves {
-            slave.masters.lock().retain(|candidate| {
-                candidate
-                    .upgrade()
-                    .is_some_and(|mountpoint| !Arc::ptr_eq(&mountpoint, self))
-            });
-        }
-        self.slaves.lock().clear();
-    }
-
-    pub(super) fn leave_propagation_relations_locked(self: &Arc<Self>) {
-        self.remove_from_shared_group();
-        self.remove_from_masters();
-        self.remove_slaves();
-    }
-
-    fn prune_relations(relations: &mut Vec<Weak<Self>>) -> Vec<Arc<Self>> {
-        let mut live = Vec::new();
-        relations.retain(|relation| {
-            let Some(mountpoint) = relation.upgrade() else {
-                return false;
-            };
-            if live
-                .iter()
-                .any(|candidate| Arc::ptr_eq(candidate, &mountpoint))
-            {
-                return false;
-            }
-            live.push(mountpoint);
-            true
-        });
-        live
+    fn prune_relations(relations: &mut Vec<Weak<Self>>) {
+        let mut seen = HashSet::new();
+        relations.retain(|relation| relation.strong_count() != 0 && seen.insert(relation.as_ptr()));
     }
 
     fn add_relation(relations: &mut Vec<Weak<Self>>, mountpoint: &Arc<Self>) {
-        let live = Self::prune_relations(relations);
-        if !live
-            .iter()
-            .any(|candidate| Arc::ptr_eq(candidate, mountpoint))
-        {
+        Self::prune_relations(relations);
+        if !Self::has_relation(relations, mountpoint) {
             relations.push(Arc::downgrade(mountpoint));
         }
     }
 
-    fn has_relation(relations: &RawSpinLock<Vec<Weak<Self>>>, mountpoint: &Arc<Self>) -> bool {
+    fn has_relation(relations: &[Weak<Self>], mountpoint: &Arc<Self>) -> bool {
         relations
-            .lock()
             .iter()
-            .filter_map(Weak::upgrade)
-            .any(|candidate| Arc::ptr_eq(&candidate, mountpoint))
+            .any(|candidate| core::ptr::eq(candidate.as_ptr(), Arc::as_ptr(mountpoint)))
     }
 
     fn attach_peer_locked(left: &Arc<Self>, right: &Arc<Self>) {
@@ -297,19 +269,19 @@ impl Mountpoint {
         }
         Self::add_relation(&mut left.peers.lock(), right);
         Self::add_relation(&mut right.peers.lock(), left);
-        debug_assert!(Self::has_relation(&left.peers, right));
-        debug_assert!(Self::has_relation(&right.peers, left));
+        debug_assert!(Self::has_relation(&left.peers.lock(), right));
+        debug_assert!(Self::has_relation(&right.peers.lock(), left));
     }
 
     pub(super) fn attach_master_locked(slave: &Arc<Self>, master: &Arc<Self>) {
         Self::add_relation(&mut slave.masters.lock(), master);
         Self::add_relation(&mut master.slaves.lock(), slave);
-        debug_assert!(Self::has_relation(&slave.masters, master));
-        debug_assert!(Self::has_relation(&master.slaves, slave));
+        debug_assert!(Self::has_relation(&slave.masters.lock(), master));
+        debug_assert!(Self::has_relation(&master.slaves.lock(), slave));
     }
 
-    pub(super) fn set_shared_locked(self: &Arc<Self>) {
-        self.leave_propagation_relations_locked();
+    pub(super) fn set_shared_locked(self: &Arc<Self>, topology: &mut TopologyUpdate<'_>) {
+        self.leave_propagation_relations_locked(topology);
         *self.propagation.lock() = PropagationType::Shared;
         if self.peer_group_id.load(Ordering::Acquire) == 0 {
             self.peer_group_id.store(
@@ -321,19 +293,20 @@ impl Mountpoint {
         }
     }
 
-    fn set_private_locked(self: &Arc<Self>) {
-        self.leave_propagation_relations_locked();
+    fn set_private_locked(self: &Arc<Self>, topology: &mut TopologyUpdate<'_>) {
+        self.leave_propagation_relations_locked(topology);
         *self.propagation.lock() = PropagationType::Private;
         self.peer_group_id.store(0, Ordering::Release);
     }
 
-    fn set_slave_locked(self: &Arc<Self>) {
-        let mut masters = Vec::new();
-        if self.is_shared() {
-            masters.extend(self.peers.lock().iter().filter_map(Weak::upgrade));
-        }
+    fn set_slave_locked(self: &Arc<Self>, topology: &mut TopologyUpdate<'_>) {
+        let masters = if self.is_shared() {
+            topology.pin_mounts(&self.peers.lock())
+        } else {
+            Vec::new()
+        };
 
-        self.leave_propagation_relations_locked();
+        self.leave_propagation_relations_locked(topology);
         *self.propagation.lock() = PropagationType::Slave;
         self.peer_group_id.store(0, Ordering::Release);
         for master in masters {
@@ -341,25 +314,33 @@ impl Mountpoint {
         }
     }
 
-    fn set_unbindable_locked(self: &Arc<Self>) {
-        self.leave_propagation_relations_locked();
+    fn set_unbindable_locked(self: &Arc<Self>, topology: &mut TopologyUpdate<'_>) {
+        self.leave_propagation_relations_locked(topology);
         *self.propagation.lock() = PropagationType::Unbindable;
         self.peer_group_id.store(0, Ordering::Release);
     }
 
-    fn set_propagation_locked(self: &Arc<Self>, propagation: PropagationType) {
+    fn set_propagation_locked(
+        self: &Arc<Self>,
+        propagation: PropagationType,
+        topology: &mut TopologyUpdate<'_>,
+    ) {
         match propagation {
-            PropagationType::Private => self.set_private_locked(),
-            PropagationType::Shared => self.set_shared_locked(),
-            PropagationType::Slave => self.set_slave_locked(),
-            PropagationType::Unbindable => self.set_unbindable_locked(),
+            PropagationType::Private => self.set_private_locked(topology),
+            PropagationType::Shared => self.set_shared_locked(topology),
+            PropagationType::Slave => self.set_slave_locked(topology),
+            PropagationType::Unbindable => self.set_unbindable_locked(topology),
         }
     }
 
-    fn set_propagation_recursive_locked(self: &Arc<Self>, propagation: PropagationType) {
+    fn set_propagation_recursive_locked(
+        self: &Arc<Self>,
+        propagation: PropagationType,
+        topology: &mut TopologyUpdate<'_>,
+    ) {
         let mut frontier = vec![self.clone()];
         while let Some(mountpoint) = frontier.pop() {
-            mountpoint.set_propagation_locked(propagation);
+            mountpoint.set_propagation_locked(propagation, topology);
             frontier.extend(mountpoint.children());
         }
     }
@@ -367,9 +348,9 @@ impl Mountpoint {
     fn set_propagation(self: &Arc<Self>, propagation: PropagationType, recursive: bool) {
         let mut topology = TopologyUpdate::new(self.domain());
         if recursive {
-            self.set_propagation_recursive_locked(propagation);
+            self.set_propagation_recursive_locked(propagation, &mut topology);
         } else {
-            self.set_propagation_locked(propagation);
+            self.set_propagation_locked(propagation, &mut topology);
         }
         self.domain().topology_changed();
         topology.changed_at(self);
@@ -411,24 +392,32 @@ impl Mountpoint {
         self.set_propagation(PropagationType::Unbindable, true);
     }
 
-    pub(super) fn join_shared_group_locked(self: &Arc<Self>, source: &Arc<Self>) {
-        let mut group = vec![source.clone()];
-        group.extend(Self::prune_relations(&mut source.peers.lock()));
+    pub(super) fn join_shared_group_locked(
+        self: &Arc<Self>,
+        source: &Arc<Self>,
+        topology: &mut TopologyUpdate<'_>,
+    ) {
+        let peers = {
+            let mut peers = source.peers.lock();
+            Self::prune_relations(&mut peers);
+            topology.pin_mounts(&peers)
+        };
 
-        self.set_shared_locked();
+        self.set_shared_locked(topology);
         let source_group = source.peer_group_id.load(Ordering::Acquire);
         if source_group != 0 {
             self.peer_group_id.store(source_group, Ordering::Release);
         }
-        for member in group {
+        Self::attach_peer_locked(self, source);
+        for member in peers {
             Self::attach_peer_locked(self, &member);
         }
     }
 
     pub fn join_shared_group(self: &Arc<Self>, source: &Arc<Self>) -> VfsResult<()> {
         self.check_domain(source)?;
-        let _topology = self.domain().topology.lock();
-        self.join_shared_group_locked(source);
+        let mut topology = TopologyUpdate::new(self.domain());
+        self.join_shared_group_locked(source, &mut topology);
         self.domain().topology_changed();
         Ok(())
     }
@@ -445,8 +434,8 @@ impl Mountpoint {
             topology.pin_lineage(target.mountpoint());
             // Fail before lookup or backend preparation when the source
             // slot is already protected by terminal admission.
-            AttachmentSite::capture_locked(target)?;
-            snapshot = PropagationSnapshot::capture_locked(target)?;
+            AttachmentSite::capture_locked(target, &mut topology)?;
+            snapshot = PropagationSnapshot::capture_locked(target, &mut topology)?;
         }
         let targets = snapshot
             .as_ref()
@@ -468,7 +457,7 @@ impl Mountpoint {
                 .map(Result::as_ref)
                 .transpose()
                 .map_err(|&error| error)?;
-            source = AttachmentSite::capture_locked(target)?;
+            source = AttachmentSite::capture_locked(target, &mut topology)?;
             destinations = Self::capture_destinations_locked(
                 targets.map_or(&[], |targets| &targets.destinations),
                 &mut topology,
@@ -486,7 +475,7 @@ impl Mountpoint {
         }
         let current_route;
         let mut topology = TopologyUpdate::new(domain);
-        current_route = PropagationSnapshot::capture_locked(target)?;
+        current_route = PropagationSnapshot::capture_locked(target, &mut topology)?;
         if !PropagationSnapshot::same_route(snapshot.as_ref(), current_route.as_ref())
             || !core::iter::once(&source)
                 .chain(&destinations)
@@ -504,7 +493,7 @@ impl Mountpoint {
         let mut topology = TopologyUpdate::new(domain);
         topology.pin_lineage(target.mountpoint());
         self.validate_attachment_locked(target)?;
-        let Some(snapshot) = PropagationSnapshot::capture_locked(target)? else {
+        let Some(snapshot) = PropagationSnapshot::capture_locked(target, &mut topology)? else {
             return self.publish_attachment_locked(target, &[], &mut topology);
         };
         drop(topology);
@@ -556,7 +545,7 @@ impl Mountpoint {
             .map(|pinned| {
                 let location = pinned.location();
                 topology.pin_lineage(location.mountpoint());
-                AttachmentSite::capture_locked(location)
+                AttachmentSite::capture_locked(location, topology)
             })
             .collect()
     }
@@ -567,7 +556,7 @@ impl Mountpoint {
         destinations: &[PinnedLocation],
         topology: &mut TopologyUpdate<'_>,
     ) -> VfsResult<()> {
-        let source = AttachmentSite::capture_locked(target)?;
+        let source = AttachmentSite::capture_locked(target, topology)?;
         let destinations = Self::capture_destinations_locked(destinations, topology)?;
         self.publish_sites_locked(&source, &destinations, topology);
         Ok(())
@@ -579,7 +568,6 @@ impl Mountpoint {
         destinations: &[AttachmentSite],
         topology: &mut TopologyUpdate<'_>,
     ) {
-        self.relations.lock().detached_owner = false;
         let retired = self.anchor.lock().replace(source.anchor.clone());
         topology.retire_anchor(retired);
         source
@@ -590,7 +578,7 @@ impl Mountpoint {
         topology.changed_at(&source.parent);
         for AttachmentSite { parent, anchor, .. } in destinations {
             if !self.is_shared() {
-                self.set_shared_locked();
+                self.set_shared_locked(topology);
             }
             let propagated = Self::clone_shallow(self, Some(anchor.clone()));
             if parent.is_slave() {
@@ -598,7 +586,7 @@ impl Mountpoint {
                 propagated.peer_group_id.store(0, Ordering::Release);
                 Self::attach_master_locked(&propagated, self);
             } else {
-                propagated.join_shared_group_locked(self);
+                propagated.join_shared_group_locked(self, topology);
             }
             parent
                 .children
@@ -609,9 +597,12 @@ impl Mountpoint {
         self.domain().topology_changed();
     }
 
-    pub(super) fn propagation_targets(self: &Arc<Self>) -> Vec<Arc<Self>> {
-        let mut targets: Vec<_> = self.peers.lock().iter().filter_map(Weak::upgrade).collect();
-        targets.extend(self.slaves.lock().iter().filter_map(Weak::upgrade));
+    pub(super) fn propagation_targets(
+        self: &Arc<Self>,
+        topology: &mut TopologyUpdate<'_>,
+    ) -> Vec<Arc<Self>> {
+        let mut targets = topology.pin_mounts(&self.peers.lock());
+        targets.extend(topology.pin_mounts(&self.slaves.lock()));
         targets
     }
 }
