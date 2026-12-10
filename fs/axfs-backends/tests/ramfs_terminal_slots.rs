@@ -4,12 +4,77 @@ use ax_runtime as _;
 use axfs_backends::memory::tmpfs;
 use axfs_ng_vfs::{
     AccessPolicy, AllowAllPolicy, CreateAttr, CreateSpec, DetachedMount, Location, MountNamespace,
-    MountOptions, Mountpoint, NodePermission, TerminalAncestor, TerminalSlotError, UnmountKind,
-    VfsDomain, VfsError, VfsResult,
+    MountOptions, Mountpoint, NodePermission, ObservedUnlinkError, TerminalAncestor,
+    TerminalSlotError, UnlinkOutcome, UnmountKind, VfsDomain, VfsError, VfsResult,
 };
 use axfs_ramfs::{MemoryFs, MemoryKind};
 
 const ATTR: CreateAttr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0);
+
+#[test]
+fn observed_unlink_selects_the_exact_backing_binding() {
+    let root = Mountpoint::new_root(&tmpfs()).root_location();
+    let dir = root.entry().as_dir().unwrap();
+    root.create("slot", CreateSpec::Regular, ATTR).unwrap();
+    let observed = dir.lookup("slot").unwrap();
+    let alias = root
+        .link("alias", &root.lookup_no_follow("slot").unwrap())
+        .unwrap();
+    root.unlink("slot", false).unwrap();
+    root.link("slot", &alias).unwrap();
+    let replacement = dir.lookup("slot").unwrap();
+    assert_eq!(replacement.inode(), observed.inode());
+    assert!(!replacement.ptr_eq(&observed));
+
+    dir.clear_cached_entries();
+    assert!(matches!(
+        root.unlink_observed("slot", &observed, false),
+        Err(ObservedUnlinkError::Reobserve)
+    ));
+    assert!(dir.lookup("slot").unwrap().ptr_eq(&replacement));
+
+    let namespace = MountNamespace::from_location(&root);
+    let location = root.lookup_no_follow("slot").unwrap();
+    let during_pin = ParentPolicy(|_: &Location, _: NodePermission| {
+        assert!(matches!(
+            root.unlink_observed("slot", &replacement, false),
+            Err(ObservedUnlinkError::Rejected(VfsError::ResourceBusy))
+        ));
+        assert!(dir.lookup("slot").unwrap().ptr_eq(&replacement));
+        Ok(())
+    });
+    let pin = namespace
+        .terminal_observation(&root, "slot", Some(&location))
+        .unwrap()
+        .pin_existing(&during_pin)
+        .unwrap();
+
+    assert!(matches!(
+        root.unlink_observed("slot", &replacement, false),
+        Ok(UnlinkOutcome::Removed(Ok(())))
+    ));
+    assert!(matches!(dir.lookup("slot"), Err(VfsError::NotFound)));
+    assert!(!pin.entry().is_linked());
+    assert!(root.lookup_no_follow("alias").unwrap().ptr_eq(&alias));
+
+    let target = root.create("covered", CreateSpec::Directory, ATTR).unwrap();
+    let backing = dir.lookup("covered").unwrap();
+    let covering = target.mount(&tmpfs()).unwrap().root_location();
+    assert!(matches!(
+        root.unlink_observed("covered", covering.entry(), true),
+        Err(ObservedUnlinkError::Reobserve)
+    ));
+    assert!(matches!(
+        root.unlink_observed("covered", &backing, true),
+        Err(ObservedUnlinkError::Rejected(VfsError::ResourceBusy))
+    ));
+    assert!(root.lookup_no_follow("covered").unwrap().ptr_eq(&covering));
+    covering.unmount().unwrap();
+    assert!(matches!(
+        root.unlink_observed("covered", &backing, true),
+        Ok(UnlinkOutcome::Removed(Ok(())))
+    ));
+}
 
 #[test]
 fn terminal_ancestor_chain_reserves_backing_slots_and_mount_covers() {

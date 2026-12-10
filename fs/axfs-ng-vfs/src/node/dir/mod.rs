@@ -288,8 +288,10 @@ pub trait DirNodeOps: NodeOps {
     /// Every directory of this filesystem must return the same gate. Lookup
     /// and mutation callbacks (including storage and completion) must not
     /// reenter VFS pathname operations. Mutations must report their real
-    /// effects, including on completion errors. Do not opt in if rename can
-    /// commit a transition not described by [`RenameCommit`].
+    /// effects, including on completion errors. In particular, ordered
+    /// unlink must report [`UnlinkOutcome::Removed`] or
+    /// [`UnlinkOutcome::Unchanged`], and rename must report its transition
+    /// using [`RenameCommit`].
     fn ordered_namespace(&self) -> Option<&Arc<Mutex<()>>> {
         None
     }
@@ -351,6 +353,31 @@ impl UnlinkOutcome {
         match self {
             Self::Removed(result) => result,
             Self::Unchanged(error) | Self::Unreported(error) => Err(error),
+        }
+    }
+}
+
+/// A rejection before invoking the backing unlink operation.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ObservedUnlinkError {
+    /// This name cannot be certified as an ordered backing slot.
+    #[error("observed backing unlink is not supported for this slot")]
+    Unsupported,
+    /// The parent or the object at the observed name has changed.
+    #[error("observed backing unlink no longer matches its slot")]
+    Reobserve,
+    /// A lookup, mount restriction, or mutation guard rejected the unlink.
+    /// An active slot or mount-name reservation reports `ResourceBusy`.
+    #[error(transparent)]
+    Rejected(VfsError),
+}
+
+impl ObservedUnlinkError {
+    fn into_vfs_error(self) -> VfsError {
+        match self {
+            Self::Unsupported => VfsError::OperationNotSupported,
+            Self::Reobserve => VfsError::NotFound,
+            Self::Rejected(error) => error,
         }
     }
 }
@@ -697,22 +724,79 @@ impl DirNode {
 
     /// Unlinks a directory entry by name.
     pub fn unlink(&self, name: &str, is_dir: bool) -> VfsResult<()> {
-        let validated = ValidatedName::parse(name)?;
+        self.unlink_inner(name, is_dir, None)
+            .map_err(ObservedUnlinkError::into_vfs_error)?
+            .into_result()
+    }
+
+    pub(crate) fn unlink_observed(
+        &self,
+        parent: &DirEntry,
+        name: &str,
+        expected: &DirEntry,
+        is_dir: bool,
+    ) -> Result<UnlinkOutcome, ObservedUnlinkError> {
+        self.unlink_inner(name, is_dir, Some((parent, expected)))
+    }
+
+    fn unlink_inner(
+        &self,
+        name: &str,
+        is_dir: bool,
+        observed: Option<(&DirEntry, &DirEntry)>,
+    ) -> Result<UnlinkOutcome, ObservedUnlinkError> {
+        use ObservedUnlinkError::{Rejected, Reobserve, Unsupported};
+
+        let validated = ValidatedName::parse(name).map_err(Rejected)?;
+        if observed.is_some() && (!self.has_ordered_names() || !self.ops.is_cacheable_child(name)) {
+            return Err(Unsupported);
+        }
         if self.has_ordered_names() {
-            self.ops.mut_ops()?.prepare_namespace_retirement();
+            self.ops
+                .mut_ops()
+                .map_err(Rejected)?
+                .prepare_namespace_retirement();
         }
         let entry;
         let names = self.lock_names();
-        self.check_mutation_slot(name)?;
-        entry = self.lookup_and_cache(validated)?;
+        if let Some((parent, _)) = observed {
+            self.check_unreserved(name).map_err(Rejected)?;
+            if !parent.is_linked() {
+                return Err(Reobserve);
+            }
+        } else {
+            self.check_mutation_slot(name).map_err(Rejected)?;
+        }
+        entry = self.lookup_and_cache(validated).map_err(|error| {
+            if observed.is_some() && error == VfsError::NotFound {
+                Reobserve
+            } else {
+                Rejected(error)
+            }
+        })?;
+        if let Some((parent, expected)) = observed {
+            if !entry.ptr_eq(expected) {
+                return Err(Reobserve);
+            }
+            if !self.is_backing_entry(name, &entry) {
+                return Err(Unsupported);
+            }
+            if !entry.is_linked_at(parent, name) {
+                return Err(Reobserve);
+            }
+        }
         match (entry.is_dir(), is_dir) {
-            (true, false) => return Err(VfsError::IsADirectory),
-            (false, true) => return Err(VfsError::NotADirectory),
+            (true, false) => return Err(Rejected(VfsError::IsADirectory)),
+            (false, true) => return Err(Rejected(VfsError::NotADirectory)),
             _ => {}
         }
 
-        let change = entry.begin_name_change()?;
-        let outcome = self.ops.mut_ops()?.unlink_with_outcome(name, is_dir);
+        let change = entry.begin_name_change().map_err(Rejected)?;
+        let outcome = self
+            .ops
+            .mut_ops()
+            .map_err(Rejected)?
+            .unlink_with_outcome(name, is_dir);
         let retired = match outcome {
             UnlinkOutcome::Removed(_) => {
                 if names.is_some() {
@@ -728,7 +812,7 @@ impl DirNode {
         drop(change);
         drop(names);
         Self::forget_removed_entry(retired);
-        outcome.into_result()
+        Ok(outcome)
     }
 
     /// Returns whether the directory contains children.
