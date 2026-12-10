@@ -39,10 +39,9 @@ static int tls_dtor_calls = 0;
 
 static volatile sig_atomic_t usr1_seen = 0;
 static volatile sig_atomic_t usr1_signo = 0;
-static volatile uintptr_t usr1_sp_addr = 0;
+static volatile sig_atomic_t usr1_pipe_wr = -1;
 static volatile sig_atomic_t usr2_seen = 0;
-static pthread_t usr2_target_tid;
-static volatile sig_atomic_t usr2_tid_matched = 0;
+static __thread volatile sig_atomic_t thread_usr2_seen = 0;
 static pthread_mutex_t usr2_ready_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t usr2_ready_cv = PTHREAD_COND_INITIALIZER;
 static int usr2_ready = 0;
@@ -64,14 +63,19 @@ static void tls_key_dtor(void *ptr) {
 static void usr1_handler(int sig, siginfo_t *info, void *ucontext) {
     (void)ucontext;
     volatile char stack_probe = 0;
-    usr1_sp_addr = (uintptr_t)&stack_probe;
+    uintptr_t sp_addr = (uintptr_t)&stack_probe;
+    int fd = usr1_pipe_wr;
+    if (fd >= 0) {
+        ssize_t n = write(fd, &sp_addr, sizeof(sp_addr));
+        (void)n;
+    }
     usr1_seen = 1;
     usr1_signo = info ? info->si_signo : sig;
 }
 
 static void usr2_handler(int sig) {
     (void)sig;
-    usr2_tid_matched = pthread_equal(pthread_self(), usr2_target_tid) ? 1 : 0;
+    thread_usr2_seen = 1;
     usr2_seen = 1;
 }
 
@@ -127,13 +131,13 @@ static void *worker_main(void *arg) {
 static void *sig_worker_main(void *arg) {
     (void)arg;
     require(pthread_mutex_lock(&usr2_ready_mu) == 0, "lock usr2_ready_mu in worker");
-    usr2_target_tid = pthread_self();
     usr2_ready = 1;
     require(pthread_cond_signal(&usr2_ready_cv) == 0, "signal usr2_ready_cv");
     require(pthread_mutex_unlock(&usr2_ready_mu) == 0, "unlock usr2_ready_mu in worker");
     while (!usr2_seen) {
         usleep(1000);
     }
+    require(thread_usr2_seen == 1, "SIGUSR2 delivered to worker thread");
     return NULL;
 }
 
@@ -188,6 +192,10 @@ static void test_dlopen_tls_threads(void) {
 }
 
 static void test_signals(void) {
+    int usr1_pipe[2] = {-1, -1};
+    require(pipe(usr1_pipe) == 0, "pipe for SIGUSR1 stack probe");
+    usr1_pipe_wr = usr1_pipe[1];
+
     stack_t alt = {0};
     alt.ss_sp = malloc(SIGSTKSZ);
     require(alt.ss_sp != NULL, "malloc sigaltstack");
@@ -213,10 +221,15 @@ static void test_signals(void) {
             "blocked SIGUSR1 appears in sigpending");
     require(sigprocmask(SIG_UNBLOCK, &mask, NULL) == 0, "unblock SIGUSR1");
     require(usr1_seen == 1 && usr1_signo == SIGUSR1, "unblocked SIGUSR1 delivered with siginfo");
+    uintptr_t usr1_sp_addr = 0;
+    require(read(usr1_pipe[0], &usr1_sp_addr, sizeof(usr1_sp_addr)) == (ssize_t)sizeof(usr1_sp_addr),
+            "read SIGUSR1 handler stack probe address");
     uintptr_t alt_lo = (uintptr_t)alt.ss_sp;
     uintptr_t alt_hi = alt_lo + alt.ss_size;
     require(usr1_sp_addr >= alt_lo && usr1_sp_addr < alt_hi,
             "SIGUSR1 handler executed on alternate signal stack");
+    usr1_pipe_wr = -1;
+    require(close(usr1_pipe[0]) == 0 && close(usr1_pipe[1]) == 0, "close SIGUSR1 stack probe pipe");
 
     struct sigaction sa2;
     memset(&sa2, 0, sizeof(sa2));
@@ -235,7 +248,8 @@ static void test_signals(void) {
     require(pthread_mutex_unlock(&usr2_ready_mu) == 0, "unlock usr2_ready_mu in main");
     require(pthread_kill(sig_thr, SIGUSR2) == 0, "pthread_kill SIGUSR2");
     require(pthread_join(sig_thr, NULL) == 0, "pthread_join signal worker");
-    require(usr2_seen == 1 && usr2_tid_matched == 1, "SIGUSR2 delivered to target thread");
+    require(usr2_seen == 1 && thread_usr2_seen == 0,
+            "SIGUSR2 delivered to target worker thread, not main thread");
 
     stack_t disable = {0};
     disable.ss_flags = SS_DISABLE;
