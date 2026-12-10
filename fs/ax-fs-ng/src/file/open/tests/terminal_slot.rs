@@ -342,7 +342,7 @@ fn prepared_terminal_slot_omits_names_not_bound_to_the_visible_target() {
 
 #[test]
 fn prepared_terminal_slot_reports_committed_error_without_retrying() {
-    let filesystem = completion_fault_filesystem();
+    let filesystem = completion_fault_filesystem(true);
     let root = Mountpoint::new_root(&filesystem).root_location();
     let fs = FsContext::new(root.clone()).unwrap();
     let ns = namespace(&fs);
@@ -367,7 +367,113 @@ fn prepared_terminal_slot_reports_committed_error_without_retrying() {
         NodeType::RegularFile
     );
     let backend = root.entry().downcast::<CompletionFaultDir>().unwrap();
-    assert_eq!(backend.state.lock().unwrap().attempts, 1);
+    assert_eq!(backend.state.lock().unwrap().attempts, 2);
+}
+
+#[cfg(feature = "vfs")]
+#[test]
+fn root_terminal_open_creates_with_the_original_permission_order() {
+    let root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
+    let fs = FsContext::new(root.clone()).unwrap();
+    let mut options = regular_create();
+    options.create_new(true);
+    let policy = TerminalOpenPolicy::default();
+    let opened = options
+        .open_with_credentials(&fs, "/slot", &policy)
+        .unwrap()
+        .into_file()
+        .unwrap();
+    assert!(
+        opened
+            .location()
+            .ptr_eq(&root.lookup_no_follow("slot").unwrap())
+    );
+    // Initial root search and the reserved terminal's independent search.
+    assert_eq!(*policy.searches.lock().unwrap(), 2);
+    for (readonly, expected) in [
+        (false, VfsError::AlreadyExists),
+        (true, VfsError::ReadOnlyFilesystem),
+    ] {
+        root.mountpoint().set_readonly(readonly).unwrap();
+        assert!(matches!(
+            options.open_with_credentials(&fs, "/slot", &policy),
+            Err(error) if error == expected
+        ));
+    }
+}
+
+#[cfg(feature = "vfs")]
+#[test]
+fn root_terminal_open_falls_back_only_for_explicit_unsupported() {
+    let unopened = |ordered| {
+        let fs = completion_fault_filesystem(ordered);
+        FsContext::new(Mountpoint::new_root(&fs).root_location()).unwrap()
+    };
+    let options = regular_create();
+    let legacy = unopened(false);
+    let policy = TerminalOpenPolicy::default();
+    let opened = options
+        .open_with_credentials(&legacy, "/slot", &policy)
+        .unwrap()
+        .into_file()
+        .unwrap();
+    assert!(opened.location().ptr_eq(&legacy.resolve("/slot").unwrap()));
+    // Unsupported skipped terminal authorization and used checked-open.
+    assert_eq!(*policy.searches.lock().unwrap(), 1);
+
+    let ordered = unopened(true);
+    let backend = ordered
+        .root_dir()
+        .entry()
+        .downcast::<CompletionFaultDir>()
+        .unwrap();
+    for (path, error, attempts) in [
+        ("/unsupported", VfsError::OperationNotSupported, 1),
+        ("/slot", VfsError::Io, 2),
+    ] {
+        let policy = TerminalOpenPolicy::default();
+        assert!(matches!(
+            options.open_with_credentials(&ordered, path, &policy),
+            Err(actual) if actual == error
+        ));
+        assert_eq!(*policy.searches.lock().unwrap(), 2);
+        assert_eq!(backend.state.lock().unwrap().attempts, attempts);
+    }
+    assert!(matches!(
+        ordered.resolve("/unsupported"),
+        Err(VfsError::NotFound)
+    ));
+    assert_eq!(
+        ordered.resolve("/slot").unwrap().node_type(),
+        NodeType::RegularFile
+    );
+}
+
+#[cfg(feature = "vfs")]
+#[derive(Default)]
+struct TerminalOpenPolicy {
+    searches: Mutex<usize>,
+}
+
+#[cfg(feature = "vfs")]
+impl AccessPolicy for TerminalOpenPolicy {
+    fn check_access(&self, _: &Location, required: NodePermission) -> VfsResult<()> {
+        // Model a policy whose search override only applies to standalone EXEC.
+        if required.bits() == NodePermission::OTHER_EXEC.bits() {
+            *self.searches.lock().unwrap() += 1;
+        } else if required.contains(NodePermission::OTHER_EXEC) {
+            return Err(VfsError::PermissionDenied);
+        }
+        Ok(())
+    }
+
+    fn check_sticky_delete(&self, _: &Location, _: &Location) -> VfsResult<()> {
+        Err(VfsError::OperationNotSupported)
+    }
+
+    fn check_hard_link(&self, _: &Location) -> VfsResult<()> {
+        Err(VfsError::OperationNotSupported)
+    }
 }
 
 // Supplies a real entry and injects only a post-install completion error.
@@ -376,7 +482,7 @@ struct CompletionFaultDir {
     fs: Arc<SimpleFs>,
     node: SimpleFsNode,
     this: WeakDirEntry,
-    gate: Arc<ax_sync::Mutex<()>>,
+    gate: Option<Arc<ax_sync::Mutex<()>>>,
     state: Mutex<CompletionFaultState>,
 }
 
@@ -386,13 +492,13 @@ struct CompletionFaultState {
     file: Option<Arc<SimpleFile>>,
 }
 
-fn completion_fault_filesystem() -> Filesystem {
+fn completion_fault_filesystem(ordered: bool) -> Filesystem {
     SimpleFs::new_with(
         crate::filesystem_domain(),
         String::from("terminal-completion-test"),
         0,
-        |fs| {
-            let gate = Arc::new(ax_sync::Mutex::new(()));
+        move |fs| {
+            let gate = ordered.then(|| Arc::new(ax_sync::Mutex::new(())));
             Arc::new(move |this| {
                 Arc::new(CompletionFaultDir {
                     node: SimpleFsNode::new(
@@ -465,7 +571,7 @@ impl DirNodeOps for CompletionFaultDir {
     }
 
     fn ordered_namespace(&self) -> Option<&Arc<ax_sync::Mutex<()>>> {
-        Some(&self.gate)
+        self.gate.as_ref()
     }
 
     fn mut_ops(&self) -> VfsResult<&dyn DirMutOps> {
@@ -489,11 +595,11 @@ impl DirMutOps for CompletionFaultDir {
         spec: CreateSpec<'_>,
         attr: CreateAttr,
     ) -> VfsResult<InstalledEntry> {
+        let mut state = self.state.lock().unwrap();
+        state.attempts += 1;
         if name.as_str() != "slot" || !matches!(spec, CreateSpec::Regular) {
             return Err(VfsError::OperationNotSupported);
         }
-        let mut state = self.state.lock().unwrap();
-        state.attempts += 1;
         if state.file.is_some() {
             return Err(VfsError::AlreadyExists);
         }
@@ -507,7 +613,7 @@ impl DirMutOps for CompletionFaultDir {
         state.file = Some(file);
         Ok(InstalledEntry {
             entry,
-            status: Err(VfsError::Io),
+            status: self.gate.as_ref().map_or(Ok(()), |_| Err(VfsError::Io)),
         })
     }
 

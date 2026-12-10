@@ -5,13 +5,17 @@ use axfs_ng_vfs::{
     AccessPolicy, AllowAllPolicy, Location, MountFlags, NodeFlags, NodePermission, NodeType,
     OpenCreateKind, VfsError, VfsResult, path::Path,
 };
-#[cfg(test)]
+#[cfg(any(test, feature = "vfs"))]
 use axfs_ng_vfs::{CreateAttr, MountNamespace, PinnedLocation, TerminalSlotError};
 
 use super::{
     WriteAccess,
     handle::{File, FileBackend},
 };
+#[cfg(feature = "vfs")]
+use crate::fs_core::walk::DirectFromSnapshot;
+#[cfg(any(test, feature = "vfs"))]
+use crate::fs_core::walk::TerminalName;
 use crate::fs_core::{
     FsContext, LinkResolver, ResolveFlags,
     walk::{FinalLookup, WalkEnd, WalkTarget},
@@ -399,6 +403,64 @@ impl OpenOptions {
         } else {
             self.prepare_open(context, path, credentials, flags, resolver)?
         };
+        #[cfg(feature = "vfs")]
+        let target = if can_create_after_walk {
+            let mut target = target;
+            for reobserved in [false, true] {
+                match &target {
+                    ControlFlow::Continue(WalkTarget::Missing(terminal)) => {
+                        let Some(direct @ DirectFromSnapshot::Root(_)) =
+                            terminal.direct_from_snapshot()
+                        else {
+                            if reobserved {
+                                return Err(VfsError::WouldBlock);
+                            }
+                            break;
+                        };
+                        match self.create_terminal(direct.namespace(), terminal, credentials) {
+                            Ok(admitted) => return admitted.open().map(ControlFlow::Continue),
+                            // Only this outcome proves no policy or mutation ran.
+                            Err(TerminalSlotError::Unsupported) => break,
+                            Err(TerminalSlotError::Reobserve) if !reobserved => {
+                                target =
+                                    self.prepare_open(context, path, credentials, flags, resolver)?;
+                            }
+                            Err(TerminalSlotError::Reobserve) => return Err(VfsError::WouldBlock),
+                            Err(
+                                TerminalSlotError::Rejected(error)
+                                | TerminalSlotError::Committed(error),
+                            ) => {
+                                return Err(error);
+                            }
+                        }
+                    }
+                    ControlFlow::Continue(WalkTarget::Existing {
+                        location,
+                        observed_name,
+                        ..
+                    }) if reobserved => {
+                        // An unfollowed link cannot result in an I/O open.
+                        // Other targets must still be bound directly to this root.
+                        if location.node_type() != NodeType::Symlink
+                            && !matches!(
+                                observed_name
+                                    .as_ref()
+                                    .and_then(TerminalName::direct_from_snapshot),
+                                Some(DirectFromSnapshot::Root(_))
+                            )
+                        {
+                            return Err(VfsError::WouldBlock);
+                        }
+                        break;
+                    }
+                    _ if reobserved => return Err(VfsError::WouldBlock),
+                    _ => break,
+                }
+            }
+            target
+        } else {
+            target
+        };
         let (location, newly_created) = match target {
             ControlFlow::Break(target) => return Ok(ControlFlow::Break(target)),
             ControlFlow::Continue(WalkTarget::Existing {
@@ -412,6 +474,27 @@ impl OpenOptions {
         };
         self.finish_path_open(location, credentials, newly_created)
             .map(ControlFlow::Continue)
+    }
+
+    #[cfg(any(test, feature = "vfs"))]
+    fn create_terminal<'a>(
+        &'a self,
+        namespace: &MountNamespace,
+        terminal: &TerminalName<'_>,
+        credentials: &'a dyn AccessPolicy,
+    ) -> Result<AdmittedTerminal<'a>, TerminalSlotError> {
+        let (uid, gid) = self.user.unwrap_or((0, 0));
+        let attr = CreateAttr::new(NodePermission::from_bits_truncate(self.mode as _), uid, gid);
+        let pin = namespace
+            .terminal_observation(terminal.parent(), &terminal.name, None)
+            .map_err(TerminalSlotError::Rejected)?
+            .create_missing(attr, &TerminalCreateAccess(credentials))?;
+        Ok(AdmittedTerminal {
+            pin,
+            newly_created: true,
+            options: self,
+            credentials,
+        })
     }
 
     fn finish_path_open(
@@ -430,11 +513,7 @@ impl OpenOptions {
             .map(|opened| (opened, newly_created))
     }
 
-    // Keep the slot adapter out of production until the caller can establish
-    // backend support and the required mount/lazy-detach boundary. `None`
-    // only means the walk supplied no eligible slot, never a VFS errno.
-    // Keep every admission error intact: this operation neither reobserves
-    // a stale parent nor retries a committed effect.
+    // Exercise observation kinds that are not routed to production admission.
     #[cfg(test)]
     fn admit_prepared_terminal<'a>(
         &'a self,
@@ -463,19 +542,18 @@ impl OpenOptions {
             Some(direct) => direct.namespace().as_ref(),
             None => namespace,
         };
-        let observation =
-            namespace.terminal_observation(terminal.parent(), &terminal.name, expected)?;
-        let (pin, newly_created) = if expected.is_some() {
-            (observation.pin_existing(credentials)?, false)
-        } else {
-            let (uid, gid) = self.user.unwrap_or((0, 0));
-            let attr =
-                CreateAttr::new(NodePermission::from_bits_truncate(self.mode as _), uid, gid);
-            (observation.create_missing(attr, credentials)?, true)
+        let Some(expected) = expected else {
+            return self
+                .create_terminal(namespace, terminal, credentials)
+                .map(Some);
         };
+        let pin = namespace
+            .terminal_observation(terminal.parent(), &terminal.name, Some(expected))
+            .map_err(TerminalSlotError::Rejected)?
+            .pin_existing(credentials)?;
         Ok(Some(AdmittedTerminal {
             pin,
-            newly_created,
+            newly_created: false,
             options: self,
             credentials,
         }))
@@ -586,7 +664,33 @@ impl OpenOptions {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "vfs"))]
+struct TerminalCreateAccess<'a>(&'a dyn AccessPolicy);
+
+#[cfg(any(test, feature = "vfs"))]
+impl AccessPolicy for TerminalCreateAccess<'_> {
+    fn check_access(&self, parent: &Location, required: NodePermission) -> VfsResult<()> {
+        // Search capabilities may satisfy EXEC but not WRITE. Keep the
+        // independent checks (in the same order) used by the legacy open.
+        let create = NodePermission::OTHER_EXEC | NodePermission::OTHER_WRITE;
+        if required.bits() == create.bits() {
+            self.0.check_access(parent, NodePermission::OTHER_EXEC)?;
+            self.0.check_access(parent, NodePermission::OTHER_WRITE)
+        } else {
+            self.0.check_access(parent, required)
+        }
+    }
+
+    fn check_sticky_delete(&self, parent: &Location, target: &Location) -> VfsResult<()> {
+        self.0.check_sticky_delete(parent, target)
+    }
+
+    fn check_hard_link(&self, target: &Location) -> VfsResult<()> {
+        self.0.check_hard_link(target)
+    }
+}
+
+#[cfg(any(test, feature = "vfs"))]
 struct AdmittedTerminal<'a> {
     pin: PinnedLocation,
     newly_created: bool,
@@ -594,7 +698,7 @@ struct AdmittedTerminal<'a> {
     credentials: &'a dyn AccessPolicy,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "vfs"))]
 impl AdmittedTerminal<'_> {
     fn open(self) -> VfsResult<(OpenResult, bool)> {
         // The mount pin stays live through open, including any truncation.

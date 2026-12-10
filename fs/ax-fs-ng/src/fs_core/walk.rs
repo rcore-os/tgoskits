@@ -146,7 +146,7 @@ impl<'ctx> DirectFromSnapshot<'ctx> {
         }
     }
 
-    #[cfg(all(test, feature = "vfs"))]
+    #[cfg(feature = "vfs")]
     pub(crate) fn namespace(self) -> &'ctx Arc<axfs_ng_vfs::MountNamespace> {
         match self {
             Self::Root(snapshot) | Self::Cwd(snapshot) => snapshot.mount_namespace(),
@@ -173,7 +173,7 @@ impl<'ctx> TerminalName<'ctx> {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "vfs"))]
     pub(crate) fn direct_from_snapshot(&self) -> Option<DirectFromSnapshot<'ctx>> {
         match self.parent {
             TerminalParent::Walked(_) => None,
