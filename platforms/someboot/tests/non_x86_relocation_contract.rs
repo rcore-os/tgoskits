@@ -49,7 +49,7 @@ const ARCHITECTURES: &[Architecture] = &[
         name: "riscv64",
         clang_target: "riscv64-none-elf",
         elf_machine: "RISC-V",
-        production_relocation_source: "src/arch/riscv/riscv64/relocate.rs",
+        production_relocation_source: "src/arch/riscv/relocate.rs",
         relative_relocation_name: "R_RISCV_RELATIVE",
         relative_relocation_type: 3,
         linker_arguments: &["--no-relax"],

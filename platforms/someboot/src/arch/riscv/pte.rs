@@ -22,7 +22,7 @@ impl PageTableEntry for Entry {
         flags.set(DescriptorFlags::U, config.lower);
         flags.set(DescriptorFlags::G, config.global);
         flags.set(DescriptorFlags::D, config.writable || config.dirty);
-        #[cfg(all(feature = "thead-mae", target_arch = "riscv64"))]
+        #[cfg(feature = "thead-mae")]
         {
             flags |= DescriptorFlags::SH;
             match config.mem_attr {
@@ -79,7 +79,7 @@ impl PageTableEntry for Entry {
     }
 }
 
-#[cfg(all(feature = "thead-mae", target_arch = "riscv64"))]
+#[cfg(feature = "thead-mae")]
 fn memory_attribute(flags: DescriptorFlags) -> MemAttributes {
     let attributes = flags
         & (DescriptorFlags::SEC
@@ -96,7 +96,7 @@ fn memory_attribute(flags: DescriptorFlags) -> MemAttributes {
     }
 }
 
-#[cfg(not(all(feature = "thead-mae", target_arch = "riscv64")))]
+#[cfg(not(feature = "thead-mae"))]
 fn memory_attribute(_flags: DescriptorFlags) -> MemAttributes {
     MemAttributes::Normal
 }
@@ -108,7 +108,10 @@ impl TableMeta for Generic {
     type P = Entry;
 
     const PAGE_SIZE: usize = 0x1000;
+    #[cfg(target_arch = "riscv32")]
     const LEVEL_BITS: &'static [usize] = &[10, 10];
+    #[cfg(target_arch = "riscv64")]
+    const LEVEL_BITS: &'static [usize] = &[9, 9, 9];
     const MAX_BLOCK_LEVEL: usize = 1;
 
     fn flush(_vaddr: Option<VirtAddr>) {

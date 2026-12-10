@@ -11,7 +11,7 @@ use crate::{
 
 pub fn enable_mmu() -> ! {
     if let Err(err) = setup_page_table() {
-        panic!("failed to setup riscv32 page table: {err:?}");
+        panic!("failed to setup RISC-V page table: {err:?}");
     }
 
     let mmu_entry_phys = super::entry::mmu_entry as *const () as usize;

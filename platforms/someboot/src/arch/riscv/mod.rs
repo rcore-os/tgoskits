@@ -4,6 +4,11 @@ mod _macros;
 mod addrspace;
 mod boot;
 mod console;
+#[cfg(target_arch = "riscv32")]
+#[path = "riscv32/entry.rs"]
+mod entry;
+#[cfg(target_arch = "riscv64")]
+#[path = "riscv64/entry.rs"]
 mod entry;
 pub(crate) mod irq;
 mod paging;
@@ -89,7 +94,11 @@ impl ArchTrait for Arch {
     fn virtual_address_space()
     -> Result<crate::mem::VirtualAddressSpaceLayout, crate::mem::VirtualAddressSpaceError> {
         crate::mem::VirtualAddressSpaceLayout::try_new(
-            crate::mem::configured_user_space(1usize << 38),
+            crate::mem::configured_user_space(if usize::BITS == 32 {
+                0xC000_0000
+            } else {
+                1usize << 38
+            }),
             addrspace::PAGE_OFFSET..usize::MAX,
         )
     }
@@ -269,9 +278,12 @@ fn current_satp_mode() -> usize {
 }
 
 pub(crate) fn write_satp(root_paddr: usize) {
-    // SAFETY: boot retains the Sv39 root and executing mappings on this hart.
+    // SAFETY: boot retains the Sv32/Sv39 root and executing mappings on this hart.
     unsafe {
         ax_cpu::mmu::install_page_table(
+            #[cfg(target_arch = "riscv32")]
+            ax_cpu::mmu::SatpMode::Sv32,
+            #[cfg(target_arch = "riscv64")]
             ax_cpu::mmu::SatpMode::Sv39,
             ax_cpu::mmu::HardwareAddressSpace::new(root_paddr.into(), 0),
         )

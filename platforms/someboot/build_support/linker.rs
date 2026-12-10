@@ -254,13 +254,13 @@ impl LinkerArch {
                 replacements: X86_64_REPLACEMENTS,
             },
             LinkerArch::Riscv64 => LinkerTemplate {
-                path: "src/arch/riscv/riscv64/link.ld",
-                content: include_str!("../src/arch/riscv/riscv64/link.ld"),
+                path: "src/arch/riscv/link.ld",
+                content: include_str!("../src/arch/riscv/link.ld"),
                 replacements: RISCV64_REPLACEMENTS,
             },
             LinkerArch::Riscv32 => LinkerTemplate {
-                path: "src/arch/riscv/riscv32/link.ld",
-                content: include_str!("../src/arch/riscv/riscv32/link.ld"),
+                path: "src/arch/riscv/link.ld",
+                content: include_str!("../src/arch/riscv/link.ld"),
                 replacements: RISCV32_REPLACEMENTS,
             },
         }

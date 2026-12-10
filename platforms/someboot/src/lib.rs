@@ -30,12 +30,8 @@ cfg_select! {
         #[path = "arch/x86_64/mod.rs"]
         pub mod arch;
 
-        #[cfg(target_arch = "riscv64")]
-        #[path = "arch/riscv/riscv64/mod.rs"]
-        pub mod arch;
-
-        #[cfg(target_arch = "riscv32")]
-        #[path = "arch/riscv/riscv32/mod.rs"]
+        #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
+        #[path = "arch/riscv/mod.rs"]
         pub mod arch;
 
         #[cfg(not(target_arch = "riscv32"))]
