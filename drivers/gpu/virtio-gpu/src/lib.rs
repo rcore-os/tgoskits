@@ -78,7 +78,10 @@ pub use device::{DisplayControl, HostMemRegion, ResetUnconfirmed, VirtIoGpu};
 pub use dma_api::{DeviceDma, DmaMapping};
 pub use error::Error;
 #[cfg(feature = "rdif")]
-pub use rdif::VirtIoGpuDevice;
+pub use rdif::{
+    ReclaimedResource, ResourceReclaimProof, ResourceTeardownCompletion, ResourceTeardownId,
+    ResourceTeardownRequest, ResourceTeardownStatus, VirtIoGpuDevice,
+};
 pub use wire::Resource2dFormat;
 
 /// Current host-reported state of one display output.

@@ -31,7 +31,14 @@ use crate::{
     VirtIoGpu,
 };
 
+mod teardown;
 mod transaction;
+
+pub(crate) use teardown::TeardownStep;
+pub use teardown::{
+    ReclaimedResource, ResourceReclaimProof, ResourceTeardownCompletion, ResourceTeardownId,
+    ResourceTeardownRequest, ResourceTeardownStatus,
+};
 
 struct Resource {
     id: u32,
@@ -90,6 +97,7 @@ pub struct VirtIoGpuDevice<H: Hal, T: Transport> {
     lost: bool,
     transactions: Option<transaction::Engine>,
     display_dma: Option<DmaAccessPool>,
+    teardowns: Vec<teardown::Teardown>,
 }
 
 // SAFETY: all protocol and resource operations require &mut self, so moving
@@ -152,6 +160,7 @@ impl<H: Hal, T: Transport> VirtIoGpuDevice<H, T> {
             lost: false,
             transactions: None,
             display_dma: None,
+            teardowns: Vec::new(),
         })
     }
 
@@ -333,6 +342,7 @@ impl<H: Hal, T: Transport> VirtIoGpuDevice<H, T> {
     pub fn try_stop_dma(&mut self) -> Result<(), crate::ResetUnconfirmed> {
         self.lost = true;
         self.raw.poll_stop()?;
+        self.confirm_resource_teardown_stop();
         if self.transactions.is_none() {
             self.clear_legacy_resources();
         }
@@ -344,6 +354,7 @@ impl<H: Hal, T: Transport> VirtIoGpuDevice<H, T> {
         self.raw.reset();
         self.retire_display_dma_after_reset();
         self.lost = true;
+        self.confirm_resource_teardown_stop();
         self.clear_legacy_resources();
     }
 
@@ -353,6 +364,22 @@ impl<H: Hal, T: Transport> VirtIoGpuDevice<H, T> {
         self.attachments.clear();
         self.contexts.clear();
         self.resources.clear();
+    }
+
+    fn resource_is_held(&self, buffer: BufferHandle) -> bool {
+        let key = buffer.id().get();
+        self.transactions
+            .as_ref()
+            .is_some_and(|engine| engine.holds_resource(key))
+            || self
+                .attachments
+                .iter()
+                .any(|(_, resource)| *resource == key)
+            || self.states.iter().flatten().any(|state| {
+                state.framebuffer.as_ref().is_some_and(
+                    |fb| matches!(&fb.buffer, ScanoutBuffer::Gpu(current) if *current == buffer),
+                )
+            })
     }
 
     fn output_index(&self, id: OutputId) -> Result<usize, DisplayError> {
@@ -791,20 +818,7 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> GpuDevice for VirtIoGpuDev
         self.ensure_ready()?;
         let key = buffer.id().get();
         let id = self.resource_id(buffer)?;
-        if self
-            .transactions
-            .as_ref()
-            .is_some_and(|engine| engine.holds_resource(key))
-            || self
-                .attachments
-                .iter()
-                .any(|(_, resource)| *resource == key)
-            || self.states.iter().flatten().any(|state| {
-                state.framebuffer.as_ref().is_some_and(
-                    |fb| matches!(&fb.buffer, ScanoutBuffer::Gpu(current) if *current == buffer),
-                )
-            })
-        {
+        if self.resource_is_held(buffer) {
             return Err(GpuError::Busy);
         }
         if self.transactions.is_some() && matches!(self.resources[&key].kind, ResourceKind::TwoD(_))

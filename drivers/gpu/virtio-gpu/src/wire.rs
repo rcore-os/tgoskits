@@ -235,7 +235,9 @@ impl CtrlHeader {
 
     pub(crate) fn check_nodata_response(&self, request: &Self) -> Result<(), Error> {
         let flags = GPU_FLAG_FENCE | GPU_FLAG_INFO_RING_IDX;
-        if (request.flags ^ self.flags) & flags != 0
+        if request.flags == 0
+            && (self.flags != 0 || self.fence_id != 0 || self.ctx_id != 0 || self.ring_idx != 0)
+            || (request.flags ^ self.flags) & flags != 0
             || request.flags & GPU_FLAG_FENCE != 0
                 && (self.fence_id != request.fence_id || self.ctx_id != request.ctx_id)
             || request.flags & GPU_FLAG_INFO_RING_IDX != 0 && self.ring_idx != request.ring_idx
