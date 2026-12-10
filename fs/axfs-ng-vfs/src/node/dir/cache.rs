@@ -114,9 +114,6 @@ impl DirNode {
                 return Err(TerminalSlotError::Reobserve);
             }
             let cache = directory.cache.lock();
-            if cache.is_reserved(name) {
-                return Err(TerminalSlotError::Reobserve);
-            }
             if let Some(shadow) = cache.transient_mounts.get(name) {
                 return Err(if shadow.ptr_eq(child) {
                     TerminalSlotError::Unsupported
@@ -130,6 +127,9 @@ impl DirNode {
                 .is_some_and(|weak| weak.points_to(child))
             {
                 return Err(TerminalSlotError::Reobserve);
+            }
+            if cache.is_reserved(name) {
+                return Err(TerminalSlotError::Rejected(VfsError::ResourceBusy));
             }
         }
         for (directory, _, name, _, mut reservation) in prepared {
@@ -157,9 +157,11 @@ impl DirNode {
         });
         let current;
         let _names = self.lock_names();
-        if !parent.is_linked() || self.check_unreserved(name.as_str()).is_err() {
+        if !parent.is_linked() {
             return Err(TerminalSlotError::Reobserve);
         }
+        self.check_unreserved(name.as_str())
+            .map_err(TerminalSlotError::Rejected)?;
         current = match self.lookup_and_cache(name) {
             Ok(entry) => Some(entry),
             Err(VfsError::NotFound) => None,

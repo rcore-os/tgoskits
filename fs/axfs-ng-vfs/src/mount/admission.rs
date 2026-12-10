@@ -110,15 +110,16 @@ impl TerminalRelations {
         let mut covers = Vec::new();
         let mut current = mount.clone();
         let mut detached_owned = false;
+        let mut unmount_reserved = false;
         loop {
-            let unmounting = {
+            {
                 let relations = current.relations.lock();
                 // Pivot may reparent a tree whose anonymous handle can
                 // still tear it down. An attached edge alone is not enough.
                 detached_owned |= relations.detached_owner;
-                relations.unmount_intents != 0
-            };
-            if unmounting || current.active_uses.lock().normally_unmounted {
+                unmount_reserved |= relations.unmount_intents != 0;
+            }
+            if current.active_uses.lock().normally_unmounted {
                 return Err(TerminalSlotError::Reobserve);
             }
             {
@@ -197,10 +198,14 @@ impl TerminalRelations {
             CoverSlot::Name(parent.entry().id(), terminal_name),
         ));
 
-        for (mount, slot) in &covers {
-            if mount.relations.lock().attach_intents.contains(slot) {
-                return Err(TerminalSlotError::Reobserve);
-            }
+        // A pending writer conflicts with the validated relation; a change in
+        // the relation itself has already returned Reobserve above.
+        if unmount_reserved
+            || covers
+                .iter()
+                .any(|(mount, slot)| mount.relations.lock().attach_intents.contains(slot))
+        {
+            return Err(TerminalSlotError::Rejected(VfsError::ResourceBusy));
         }
         // An anonymous owner is a capability limit only on the actual,
         // still visible lineage. A stale edge or cover is a reobservation.

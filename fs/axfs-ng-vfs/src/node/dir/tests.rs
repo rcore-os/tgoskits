@@ -342,8 +342,14 @@ fn fresh_attachment_and_terminal_admission_exclude_each_other_before_backend_pre
                 let created = namespace
                     .terminal_observation(&root, "too-late", None)
                     .unwrap()
-                    .create_missing(attr, &AllowAllPolicy);
-                assert_eq!(created.unwrap_err(), TerminalSlotError::Reobserve);
+                    .create_missing(
+                        attr,
+                        &CheckParent(|| panic!("attachment reserves the root")),
+                    );
+                assert_eq!(
+                    created.unwrap_err(),
+                    TerminalSlotError::Rejected(VfsError::ResourceBusy)
+                );
                 assert!(matches!(
                     root.lookup_no_follow("too-late"),
                     Err(VfsError::NotFound)

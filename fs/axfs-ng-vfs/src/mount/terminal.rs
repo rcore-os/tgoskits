@@ -19,11 +19,13 @@ pub enum TerminalSlotError {
     /// nor backend mutation has started. This is the only capability outcome.
     #[error("terminal slot admission is not supported")]
     Unsupported,
-    /// The observation could not be admitted. No backend mutation was called.
-    #[error("terminal slot changed or is reserved")]
+    /// The observed slot or mount relation no longer matches.
+    /// No backend mutation was called.
+    #[error("observed terminal slot or mount relation changed")]
     Reobserve,
     /// Authorization, scope, or an uncommitted operation failed. This is not
-    /// an instruction to resolve the path again.
+    /// an instruction to resolve the path again. Conflicting active slot or
+    /// mount-relation reservations report `ResourceBusy`.
     #[error(transparent)]
     Rejected(VfsError),
     /// Backend creation published a name, but completion failed. Do not retry.

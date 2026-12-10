@@ -156,6 +156,17 @@ fn terminal_ancestor_chain_reserves_backing_slots_and_mount_covers() {
     root.entry().as_dir().unwrap().clear_cached_entries();
     let during_create = ParentPolicy(|_: &Location, _: NodePermission| {
         assert_eq!(
+            create("different-slot")
+                .with_ancestors(&root, &trace)
+                .create_missing(ATTR, &no_policy)
+                .unwrap_err(),
+            TerminalSlotError::Rejected(VfsError::ResourceBusy),
+        );
+        assert!(matches!(
+            c.lookup_no_follow("different-slot"),
+            Err(VfsError::NotFound)
+        ));
+        assert_eq!(
             root.rename("a", &other, "moved"),
             Err(VfsError::ResourceBusy)
         );
@@ -279,8 +290,15 @@ fn creation_reservation_conflicts_only_with_its_slot_and_parent_binding() {
             Err(VfsError::ResourceBusy),
         );
         assert_eq!(
-            create().create_missing(ATTR, &AllowAllPolicy).unwrap_err(),
-            TerminalSlotError::Reobserve,
+            create()
+                .create_missing(
+                    ATTR,
+                    &ParentPolicy(|_: &Location, _: NodePermission| {
+                        panic!("a reserved name cannot reach policy")
+                    }),
+                )
+                .unwrap_err(),
+            TerminalSlotError::Rejected(VfsError::ResourceBusy),
         );
         dir.create("other", CreateSpec::Regular, ATTR).unwrap();
         Err(VfsError::PermissionDenied)
@@ -517,7 +535,7 @@ fn terminal_create_protects_its_mount_lineage_and_cover_slots() {
         create("too-late")
             .create_missing(ATTR, &AllowAllPolicy)
             .unwrap_err(),
-        TerminalSlotError::Reobserve,
+        TerminalSlotError::Rejected(VfsError::ResourceBusy),
     );
     assert!(matches!(
         parent.lookup_no_follow("too-late"),
