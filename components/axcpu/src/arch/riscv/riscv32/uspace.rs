@@ -134,7 +134,16 @@ impl UserContext {
         unsafe { enter_user(self) };
 
         let scause = scause::read();
-        let ret = if let Ok(cause) = scause.cause().try_into::<I, E>() {
+        let clic_interrupt =
+            crate::boot::clic_trap_mode() && scause.bits() & (1 << (usize::BITS - 1)) != 0;
+        let ret = if clic_interrupt {
+            crate::trap::dispatch_irq(
+                scause.bits(),
+                crate::trap::TrapOrigin::User,
+                Some(self.0.interrupted_context()),
+            );
+            ReturnReason::Interrupt
+        } else if let Ok(cause) = scause.cause().try_into::<I, E>() {
             let stval = stval::read();
             match cause {
                 Trap::Interrupt(_) => {
