@@ -8,20 +8,33 @@ use alloc::{
 use core::num::NonZeroU64;
 
 use rdif_display::transaction::{
-    BlendMode, CommitId, CommitPolicy, Completion, ConnectionState, Damage, DisplayController,
-    DisplayError, DisplayEvent, DisplayEventSink, DisplayImageId, DisplayState, DisplayTopology,
-    DisplayTransaction, ImageFormat, ImageMapping, ImageUseId, LayerCapabilities, LayerChange,
-    LayerConfig, LayerId, LayerInfo, LayerState, Mode, ModeInfo, OperationId, OutputChange,
-    OutputInfo, OutputState, PipelineChange, PipelineConfig, PipelineId, PipelineInfo,
-    PipelineState, PresentationCapability, Size, Submission, SubmitError, SurfaceCapabilities,
-    SurfaceChange, VirtualMode,
+    BlendMode, CommitId, Completion, ConnectionState, DisplayController, DisplayError,
+    DisplayEvent, DisplayEventSink, DisplayImageId, DisplayState, DisplayTopology,
+    DisplayTransaction, ImageFormat, ImageMapping, ImageUseId, LayerCapabilities, LayerConfig,
+    LayerId, LayerInfo, LayerState, Mode, ModeInfo, OperationId, OutputInfo, OutputState,
+    PipelineConfig, PipelineId, PipelineInfo, PipelineState, PresentationCapability, Size,
+    Submission, SubmitError, SurfaceCapabilities, VirtualMode,
 };
 use rdif_gpu::{BufferDescriptor, BufferHandle, PixelFormat};
 use rdif_image::{FourCc, ImageLayout};
 use virtio_drivers::{Hal, transport::Transport};
 
 use super::{Resource, ResourceKind, VirtIoGpuDevice, new_token};
-use crate::{ControlToken, DisplayControl, Error, Rect, VirtIoGpu};
+use crate::{
+    ControlToken, CursorCommand, CursorSubmission, DisplayControl, Error, ResetUnconfirmed,
+    VirtIoGpu,
+};
+
+mod cursor;
+mod plan;
+
+const DISPLAY_TIMEOUT_NS: u64 = 5_000_000_000;
+// Some backends expose no independent old-cursor access retirement proof.
+// Cap the number of replaced/hide usages retained until device reset.
+const CURSOR_RETIRE_LIMIT: usize = 32;
+const PRIMARY: u8 = 1;
+const CURSOR: u8 = 2;
+const ROUTE: u8 = 4;
 
 #[derive(Clone, Copy)]
 struct Image {
@@ -36,6 +49,7 @@ struct Scanout {
     output: OutputState,
     pipeline: PipelineState,
     primary: LayerState,
+    cursor: Option<LayerState>,
 }
 
 impl Scanout {
@@ -43,6 +57,9 @@ impl Scanout {
         self.output.pipeline = None;
         self.pipeline.config = PipelineConfig::Disabled;
         self.primary.config = LayerConfig::Disabled;
+        if let Some(cursor) = &mut self.cursor {
+            cursor.config = LayerConfig::Disabled;
+        }
     }
 
     fn image(self) -> Option<DisplayImageId> {
@@ -60,19 +77,37 @@ impl Scanout {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Step {
+    Control(DisplayControl),
+    Upload(Image, DisplayControl),
+    Cursor(CursorCommand),
+}
+
+enum Waiting {
+    Control(ControlToken),
+    Cursor {
+        submission: CursorSubmission,
+        consumed: bool,
+    },
+}
+
 struct Pending {
     operation: OperationId,
     plan: Plan,
-    waiting: Option<ControlToken>,
-    started: bool,
+    waiting: Option<Waiting>,
+    deadline: u64,
 }
 
 struct Plan {
     index: usize,
+    lanes: u8,
     target: Scanout,
-    commands: VecDeque<DisplayControl>,
-    sync: Option<Image>,
+    commands: VecDeque<Step>,
+    uploads: [Option<u64>; 2],
     new_use: bool,
+    new_cursor_use: bool,
+    retire_cursor: Option<(DisplayImageId, ImageUseId)>,
 }
 
 pub(super) struct Engine {
@@ -82,10 +117,12 @@ pub(super) struct Engine {
     images: BTreeMap<DisplayImageId, Image>,
     pending: Vec<Pending>,
     reported_lost: bool,
+    unconfirmed_stop: Option<ResetUnconfirmed>,
+    retired_cursor: Vec<(DisplayImageId, ImageUseId)>,
 }
 
 impl Engine {
-    fn new(device: NonZeroU64, outputs: &[super::DisplayOutputInfo]) -> Self {
+    fn new(device: NonZeroU64, outputs: &[super::DisplayOutputInfo], has_cursor: bool) -> Self {
         let mut topology = DisplayTopology::default();
         let mut confirmed = DisplayState::default();
         for (index, output) in outputs.iter().enumerate() {
@@ -159,13 +196,22 @@ impl Engine {
                 config: LayerConfig::Disabled,
             });
         }
+        if has_cursor {
+            for index in 0..outputs.len() {
+                let (layer, state) = cursor::layer(index);
+                topology.layers.push(layer);
+                confirmed.layers.push(state);
+            }
+        }
         Self {
             device,
             topology,
             confirmed,
             images: BTreeMap::new(),
-            pending: Vec::with_capacity(outputs.len()),
+            pending: Vec::with_capacity(outputs.len() * 2),
             reported_lost: false,
+            unconfirmed_stop: None,
+            retired_cursor: Vec::with_capacity(CURSOR_RETIRE_LIMIT + outputs.len()),
         }
     }
 
@@ -174,13 +220,27 @@ impl Engine {
             output: self.confirmed.outputs[index],
             pipeline: self.confirmed.pipelines[index],
             primary: self.confirmed.layers[index],
+            cursor: self
+                .confirmed
+                .layers
+                .get(index + self.confirmed.outputs.len())
+                .copied(),
         }
     }
 
-    fn apply(&mut self, index: usize, state: Scanout) {
-        self.confirmed.outputs[index] = state.output;
-        self.confirmed.pipelines[index] = state.pipeline;
-        self.confirmed.layers[index] = state.primary;
+    fn apply(&mut self, index: usize, lanes: u8, state: Scanout) {
+        if lanes & ROUTE != 0 {
+            self.confirmed.outputs[index] = state.output;
+            self.confirmed.pipelines[index] = state.pipeline;
+        }
+        if lanes & PRIMARY != 0 {
+            self.confirmed.layers[index] = state.primary;
+        }
+        if lanes & CURSOR != 0
+            && let Some(cursor) = state.cursor
+        {
+            self.confirmed.layers[index + self.confirmed.outputs.len()] = cursor;
+        }
     }
 
     pub(super) fn holds_resource(&self, key: u64) -> bool {
@@ -188,246 +248,22 @@ impl Engine {
     }
 
     fn image_in_use(&self, id: DisplayImageId) -> bool {
-        self.confirmed.layers.iter().any(
-            |layer| matches!(layer.config, LayerConfig::Surface { state, .. } if state.image == id),
-        ) || self
-            .pending
+        self.confirmed
+            .layers
             .iter()
-            .any(|job| job.plan.target.image() == Some(id))
+            .any(|layer| match layer.config {
+                LayerConfig::Surface { state, .. } => state.image == id,
+                LayerConfig::Cursor { state, .. } => state.image == id,
+                LayerConfig::Disabled => false,
+            })
+            || self.pending.iter().any(|job| {
+                let target = job.plan.target;
+                (job.plan.lanes & PRIMARY != 0 && target.image() == Some(id))
+                    || (job.plan.lanes & CURSOR != 0
+                        && cursor::usage(target.cursor).is_some_and(|(image, _)| image == id))
+            })
+            || self.retired_cursor.iter().any(|&(image, _)| image == id)
     }
-
-    fn plan(
-        &self,
-        txn: &DisplayTransaction,
-        resources: &BTreeMap<u64, Resource>,
-    ) -> Result<Plan, DisplayError> {
-        if txn.policy != CommitPolicy::Ordered {
-            return Err(DisplayError::Unsupported);
-        }
-        txn.validate_intent()
-            .map_err(|_| DisplayError::InvalidState)?;
-        let index = self.transaction_index(txn)?;
-        if self.pending.iter().any(|job| job.plan.index == index) {
-            return Err(DisplayError::Busy);
-        }
-        let before = self.scanout(index);
-        let mut target = before;
-        let mut dirty = None;
-        if let Some(change) = txn.outputs.first() {
-            target.output.pipeline = match *change {
-                OutputChange::Bind { pipeline, .. } if pipeline == before.pipeline.pipeline => {
-                    Some(pipeline)
-                }
-                OutputChange::Bind { .. } => return Err(DisplayError::Unsupported),
-                OutputChange::Unbind(_) => None,
-            };
-        }
-        if let Some(change) = txn.pipelines.first() {
-            target.pipeline.config = match *change {
-                PipelineChange::Disable(_) => PipelineConfig::Disabled,
-                PipelineChange::SetMode { mode, .. }
-                    if self.topology.pipelines[index].modes.contains(&mode) =>
-                {
-                    PipelineConfig::Active { mode }
-                }
-                PipelineChange::SetMode { .. } => return Err(DisplayError::Unsupported),
-            };
-        }
-        if matches!(txn.outputs.first(), Some(OutputChange::Unbind(_)))
-            || matches!(txn.pipelines.first(), Some(PipelineChange::Disable(_)))
-        {
-            target.reset_bindings();
-        }
-        for change in &txn.layers {
-            match change {
-                LayerChange::Disable(_) => target.primary.config = LayerConfig::Disabled,
-                LayerChange::Cursor { .. } => return Err(DisplayError::Unsupported),
-                LayerChange::Surface {
-                    change: SurfaceChange::Set { state, damage },
-                    ..
-                } => {
-                    target.primary.config = LayerConfig::Surface {
-                        state: *state,
-                        // Filled in only when accepting the validated plan.
-                        usage: before.usage().unwrap_or(ImageUseId::new(0)),
-                    };
-                    dirty = Some(damage);
-                }
-                LayerChange::Surface { change, .. } => {
-                    let LayerConfig::Surface { state, .. } = &mut target.primary.config else {
-                        return Err(DisplayError::InvalidState);
-                    };
-                    match change {
-                        SurfaceChange::Refresh(damage) => dirty = Some(damage),
-                        SurfaceChange::Geometry(geometry) => state.geometry = *geometry,
-                        SurfaceChange::Composition(composition) => state.composition = *composition,
-                        SurfaceChange::Set { .. } => unreachable!("handled above"),
-                    }
-                }
-            }
-        }
-        let mut commands = VecDeque::new();
-        let mut sync = None;
-        let new_use = target.image().is_some() && target.image() != before.image();
-        match (
-            target.primary.config,
-            target.pipeline.config,
-            target.output.pipeline,
-        ) {
-            (LayerConfig::Disabled, PipelineConfig::Disabled, None) => {
-                if before.image().is_some() {
-                    commands.push_back(DisplayControl::SetScanout {
-                        rect: Rect::default(),
-                        scanout_id: index as u32,
-                        resource_id: 0,
-                    });
-                }
-            }
-            (
-                LayerConfig::Surface { state, .. },
-                PipelineConfig::Active {
-                    mode: Mode::Virtual(mode),
-                },
-                Some(pipeline),
-            ) => {
-                if pipeline != state.pipeline
-                    || pipeline != target.pipeline.pipeline
-                    || self.topology.outputs[index].connection != ConnectionState::Connected
-                {
-                    return Err(DisplayError::InvalidState);
-                }
-                let image = self
-                    .images
-                    .get(&state.image)
-                    .ok_or(DisplayError::InvalidImage)?;
-                validate_surface(state, image, mode.size, dirty)?;
-                let resource = resources
-                    .get(&image.resource)
-                    .ok_or(DisplayError::InvalidImage)?
-                    .id;
-                let rect = Rect {
-                    x: 0,
-                    y: 0,
-                    width: image.size.width,
-                    height: image.size.height,
-                };
-                let upload = new_use || dirty.is_some_and(|d| !matches!(d, Damage::Unchanged));
-                if upload {
-                    sync = Some(*image);
-                    commands.push_back(DisplayControl::Transfer2d {
-                        rect,
-                        offset: 0,
-                        resource_id: resource,
-                    });
-                }
-                if new_use {
-                    commands.push_back(DisplayControl::SetScanout {
-                        rect,
-                        scanout_id: index as u32,
-                        resource_id: resource,
-                    });
-                }
-                if upload {
-                    commands.push_back(DisplayControl::Flush {
-                        rect,
-                        resource_id: resource,
-                    });
-                }
-            }
-            _ => return Err(DisplayError::InvalidState),
-        }
-        if let Some(image) = sync
-            && self
-                .pending
-                .iter()
-                .any(|job| job.plan.sync.is_some_and(|p| p.resource == image.resource))
-        {
-            return Err(DisplayError::Busy);
-        }
-        Ok(Plan {
-            index,
-            target,
-            commands,
-            sync,
-            new_use,
-        })
-    }
-
-    fn transaction_index(&self, txn: &DisplayTransaction) -> Result<usize, DisplayError> {
-        let mut index = None;
-        let mut select = |i: Option<usize>| {
-            let i = i.ok_or(DisplayError::InvalidObject)?;
-            if index.is_some_and(|previous| previous != i) {
-                return Err(DisplayError::Unsupported);
-            }
-            index = Some(i);
-            Ok(())
-        };
-        for change in &txn.outputs {
-            select(
-                self.confirmed
-                    .outputs
-                    .iter()
-                    .position(|s| s.output == change.output()),
-            )?;
-        }
-        for change in &txn.pipelines {
-            select(
-                self.confirmed
-                    .pipelines
-                    .iter()
-                    .position(|s| s.pipeline == change.pipeline()),
-            )?;
-        }
-        for change in &txn.layers {
-            select(
-                self.confirmed
-                    .layers
-                    .iter()
-                    .position(|s| s.layer == change.layer()),
-            )?;
-        }
-        index.ok_or(DisplayError::InvalidState)
-    }
-}
-
-fn validate_surface(
-    state: rdif_display::transaction::SurfaceState,
-    image: &Image,
-    mode: Size,
-    damage: Option<&Damage>,
-) -> Result<(), DisplayError> {
-    let geometry = state.geometry;
-    if !matches!(image.format.fourcc, FourCc::XRGB8888 | FourCc::ARGB8888)
-        || image.size != mode
-        || geometry.source.x != 0
-        || geometry.source.y != 0
-        || geometry.source.width != mode.width << 16
-        || geometry.source.height != mode.height << 16
-        || geometry.destination.origin.x != 0
-        || geometry.destination.origin.y != 0
-        || geometry.destination.size != mode
-        || state.composition.blend != BlendMode::Opaque
-        || state.composition.alpha != u16::MAX
-        || state.composition.z_order != 0
-    {
-        return Err(DisplayError::Unsupported);
-    }
-    if let Some(Damage::Regions(regions)) = damage {
-        for rect in regions {
-            if rect.origin.x < 0
-                || rect.origin.y < 0
-                || rect.size.width == 0
-                || rect.size.height == 0
-                || rect.end().is_none_or(|end| {
-                    end.x as u32 > image.size.width || end.y as u32 > image.size.height
-                })
-            {
-                return Err(DisplayError::InvalidState);
-            }
-        }
-    }
-    Ok(())
 }
 
 impl<H: Hal + 'static, T: Transport + Send + 'static> VirtIoGpuDevice<H, T> {
@@ -441,7 +277,7 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> VirtIoGpuDevice<H, T> {
         self.transaction_ready_for_enable()?;
         if self.transactions.is_none() {
             let id = new_token().map_err(|_| DisplayError::OutOfMemory)?;
-            self.transactions = Some(Engine::new(id, &self.outputs));
+            self.transactions = Some(Engine::new(id, &self.outputs, self.raw.has_cursor_queue()));
         }
         Ok(self)
     }
@@ -515,6 +351,38 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> VirtIoGpuDevice<H, T> {
             },
         );
         Ok(id)
+    }
+
+    /// Earliest pending display deadline on the device's monotonic clock.
+    /// The runtime should schedule service at this deadline even without IRQs.
+    pub fn display_work_deadline_ns(&self) -> Option<u64> {
+        self.transactions
+            .as_ref()?
+            .pending
+            .iter()
+            .map(|job| job.deadline)
+            .min()
+    }
+
+    /// Ends admission for the transactional face. Run display service to
+    /// publish pending outcomes, attempt reset, and retire proven uses.
+    pub fn request_display_stop(&mut self) -> Result<(), DisplayError> {
+        if self.transactions.is_none() {
+            return Err(DisplayError::Unsupported);
+        }
+        self.lost = true;
+        Ok(())
+    }
+
+    /// Whether whole-device reset has been confirmed by transport readback.
+    pub fn display_stop_confirmed(&self) -> bool {
+        self.raw.is_reset()
+    }
+
+    /// Last failed stop readback, if any. `None` is not stop evidence;
+    /// keep the owner and its mappings until [`Self::display_stop_confirmed`].
+    pub fn display_stop_unconfirmed(&self) -> Option<ResetUnconfirmed> {
+        self.transactions.as_ref()?.unconfirmed_stop
     }
 
     fn display_ready(&self) -> Result<(), DisplayError> {
@@ -617,17 +485,35 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> DisplayController for Virt
         {
             *usage = ImageUseId::new(sequence.get());
         }
+        if plan.new_cursor_use
+            && let Some(LayerState {
+                config: LayerConfig::Cursor { usage, .. },
+                ..
+            }) = &mut plan.target.cursor
+        {
+            let Ok(id) = new_token() else {
+                return Err(SubmitError::Rejected {
+                    request,
+                    error: DisplayError::OutOfMemory,
+                });
+            };
+            *usage = ImageUseId::new(id.get());
+        }
         let operation = OperationId {
             device: engine.device,
             generation: NonZeroU64::MIN,
             sequence,
         };
-        engine.pending.push(Pending {
+        let mut pending = Pending {
             operation,
             plan,
             waiting: None,
-            started: false,
-        });
+            deadline: self.raw.ctrl.now_ns().saturating_add(DISPLAY_TIMEOUT_NS),
+        };
+        if advance(&mut pending, &self.resources, &mut self.raw).is_err() {
+            self.lost = true;
+        }
+        engine.pending.push(pending);
         Ok(Submission::Pending(operation))
     }
 
@@ -641,8 +527,18 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> DisplayController for Virt
             if !self.lost && self.raw.ack_interrupt().display_changed {
                 // A routing change invalidates checked plans; this generation
                 // cannot keep programming the old routes.
+                for output in &mut engine.topology.outputs {
+                    output.connection = ConnectionState::Unknown;
+                    output.modes.clear();
+                }
+                for pipeline in &mut engine.topology.pipelines {
+                    pipeline.modes.clear();
+                }
                 sink.publish(DisplayEvent::TopologyChanged);
                 self.lost = true;
+            }
+            if !self.lost && engine.topology.layers.len() > engine.topology.outputs.len() {
+                self.lost = drain_cursor(&mut engine.pending, &mut self.raw).is_err();
             }
             let mut index = 0;
             while !self.lost && index < engine.pending.len() {
@@ -652,12 +548,16 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> DisplayController for Virt
                     Ok(true) => {
                         let job = engine.pending.swap_remove(index);
                         let old = engine.scanout(job.plan.index).usage();
-                        engine.apply(job.plan.index, job.plan.target);
+                        engine.apply(job.plan.index, job.plan.lanes, job.plan.target);
+                        if let Some(retired) = job.plan.retire_cursor {
+                            engine.retired_cursor.push(retired);
+                        }
                         sink.publish(DisplayEvent::CommitCompleted(Completion {
                             operation: job.operation,
                             result: Ok(CommitId::new(job.operation.sequence.get())),
                         }));
                         if let Some(old) = old
+                            && job.plan.lanes & PRIMARY != 0
                             && Some(old) != job.plan.target.usage()
                         {
                             sink.publish(DisplayEvent::Retired(old));
@@ -672,9 +572,9 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> DisplayController for Virt
                 engine.reported_lost = true;
                 sink.publish(DisplayEvent::DeviceLost);
             }
-            let stopped = self.raw.try_stop().is_ok();
+            engine.unconfirmed_stop = self.raw.try_stop().err();
             for job in engine.pending.drain(..) {
-                if let Some(token) = job.waiting {
+                if let Some(Waiting::Control(token)) = job.waiting {
                     let _ = self.raw.take_display_result(token);
                 }
                 sink.publish(DisplayEvent::CommitCompleted(Completion {
@@ -682,14 +582,20 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> DisplayController for Virt
                     result: Err(DisplayError::DeviceLost),
                 }));
             }
-            if stopped {
+            if engine.unconfirmed_stop.is_none() {
                 for index in 0..engine.confirmed.outputs.len() {
                     let mut scanout = engine.scanout(index);
                     if let Some(usage) = scanout.usage() {
                         sink.publish(DisplayEvent::Retired(usage));
                     }
+                    if let Some((_, usage)) = cursor::usage(scanout.cursor) {
+                        sink.publish(DisplayEvent::Retired(usage));
+                    }
                     scanout.reset_bindings();
-                    engine.apply(index, scanout);
+                    engine.apply(index, PRIMARY | CURSOR | ROUTE, scanout);
+                }
+                for (_, usage) in engine.retired_cursor.drain(..) {
+                    sink.publish(DisplayEvent::Retired(usage));
                 }
                 engine.images.clear();
                 self.resources.clear();
@@ -699,36 +605,84 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> DisplayController for Virt
     }
 }
 
+fn drain_cursor<H: Hal, T: Transport>(
+    jobs: &mut [Pending],
+    raw: &mut VirtIoGpu<H, T>,
+) -> Result<(), Error> {
+    while let Some(completed) = raw.cursor_reclaim()? {
+        let consumed = jobs
+            .iter_mut()
+            .find_map(|job| match &mut job.waiting {
+                Some(Waiting::Cursor {
+                    submission,
+                    consumed,
+                }) if *submission == completed && !*consumed => Some(consumed),
+                _ => None,
+            })
+            .ok_or(Error::InvalidResponse)?;
+        *consumed = true;
+    }
+    Ok(())
+}
+
 /// Advances one operation by at most one hardware submission per service pass.
 fn advance<H: Hal, T: Transport>(
     job: &mut Pending,
     resources: &BTreeMap<u64, Resource>,
     raw: &mut VirtIoGpu<H, T>,
 ) -> Result<bool, Error> {
-    if let Some(token) = job.waiting {
-        if raw.take_display_result(token)?.is_none() {
+    let ready = match job.waiting {
+        Some(Waiting::Control(token)) => raw.take_display_result(token)?.is_some(),
+        Some(Waiting::Cursor { consumed, .. }) => consumed,
+        None => true,
+    };
+    if ready {
+        job.waiting = None;
+        if job.plan.commands.is_empty() {
+            return Ok(true);
+        }
+    }
+    if raw.ctrl.now_ns() >= job.deadline {
+        return Err(Error::TimedOut);
+    }
+    if !ready {
+        return Ok(false);
+    }
+    let step = *job
+        .plan
+        .commands
+        .front()
+        .expect("checked nonempty command list");
+    let control = match step {
+        Step::Cursor(command) => {
+            match raw.cursor_submit(command) {
+                Ok(submission) => {
+                    job.plan.commands.pop_front();
+                    job.waiting = Some(Waiting::Cursor {
+                        submission,
+                        consumed: false,
+                    });
+                }
+                Err(Error::QueueBusy) => (),
+                Err(error) => return Err(error),
+            }
             return Ok(false);
         }
-        job.waiting = None;
-    }
-    if !job.started {
-        if let Some(image) = job.plan.sync {
+        Step::Upload(image, control) => {
             resources
                 .get(&image.resource)
                 .and_then(|r| r.backing.as_ref())
                 .ok_or(Error::InvalidParam)?
                 .sync_for_device(0..image.byte_len)
                 .map_err(|_| Error::NotReady)?;
+            control
         }
-        job.started = true;
-    }
-    let Some(&command) = job.plan.commands.front() else {
-        return Ok(true);
+        Step::Control(control) => control,
     };
-    match raw.submit_display_control(command) {
+    match raw.submit_display_control(control) {
         Ok(token) => {
             job.plan.commands.pop_front();
-            job.waiting = Some(token);
+            job.waiting = Some(Waiting::Control(token));
             raw.ctrl_notify();
         }
         Err(Error::QueueBusy) => (),

@@ -241,6 +241,11 @@ impl<H: virtio_drivers::Hal> ControlQueue<H> {
         })
     }
 
+    #[cfg(feature = "rdif")]
+    pub(crate) fn now_ns(&self) -> u64 {
+        (self.clock)()
+    }
+
     /// Enqueues a fire-and-forget control command and returns its queue token
     /// immediately, without waiting for the device.
     ///
