@@ -1,11 +1,9 @@
 //! Futex implementation.
 
 use alloc::{borrow::Cow, collections::vec_deque::VecDeque, sync::Arc};
-use core::{
-    cmp::Ordering,
-    sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering as AtomicOrdering, fence},
-    time::Duration,
-};
+use core::{cmp::Ordering, time::Duration};
+use ax_atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering as AtomicOrdering, fence};
+
 
 use ax_memory_addr::VirtAddr;
 use ax_runtime::hal::time::monotonic_time;
@@ -759,12 +757,21 @@ impl FutexKey {
     }
 }
 
+#[cfg(target_pointer_width = "64")]
+const FUTEX_MIX_PRIME_A: usize = 0xbf58_476d_1ce4_e5b9;
+#[cfg(target_pointer_width = "64")]
+const FUTEX_MIX_PRIME_B: usize = 0x94d0_49bb_1331_11eb;
+#[cfg(target_pointer_width = "32")]
+const FUTEX_MIX_PRIME_A: usize = 0x9e37_79b9;
+#[cfg(target_pointer_width = "32")]
+const FUTEX_MIX_PRIME_B: usize = 0x85eb_ca6b;
+
 fn mix_futex_hash(first: usize, second: usize) -> usize {
     let mut value = first ^ second.rotate_left(17);
     value ^= value >> 30;
-    value = value.wrapping_mul(0xbf58_476d_1ce4_e5b9usize);
+    value = value.wrapping_mul(FUTEX_MIX_PRIME_A);
     value ^= value >> 27;
-    value = value.wrapping_mul(0x94d0_49bb_1331_11ebusize);
+    value = value.wrapping_mul(FUTEX_MIX_PRIME_B);
     value ^ (value >> 31)
 }
 

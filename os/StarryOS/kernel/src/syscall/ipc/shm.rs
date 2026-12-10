@@ -278,7 +278,7 @@ pub fn sys_shmctl(
             .shmid_ds
             .shm_perm
             .update_from_user(&requested.shm_perm);
-        shm_inner.shmid_ds.shm_ctime = wall_time().as_secs() as __kernel_time_t;
+        shm_inner.shmid_ds.shm_ctime = wall_time().as_secs() as __kernel_time64_t;
         return Ok(0);
     }
     if cmd != IPC_STAT {

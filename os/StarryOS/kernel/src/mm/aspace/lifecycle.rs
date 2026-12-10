@@ -11,13 +11,12 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::{
-    ops::{
+use core::{ops::{
         Bound::{Excluded, Unbounded},
         Deref,
-    },
-    sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
-};
+    }};
+use ax_atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+
 
 use ax_memory_addr::{PhysAddr, VirtAddr};
 use ax_runtime::{hal::trap::PageFaultFlags, task::sync::WaitQueue};

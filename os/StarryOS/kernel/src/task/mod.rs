@@ -41,7 +41,9 @@ use alloc::sync::Arc;
 use core::any::Any;
 
 pub(crate) use process_ptrace::{PtraceAttachMode, PtraceWaitAction, PtraceWaitStop};
-pub use process_ptrace::{PtraceStopFpData, SyscallTraceState};
+pub use process_ptrace::SyscallTraceState;
+#[cfg(not(target_arch = "riscv32"))]
+pub use process_ptrace::PtraceStopFpData;
 use starry_signal::{
     Signo,
     api::{ProcessSignalManager, SignalActions},
@@ -92,8 +94,10 @@ pub struct ProcessData {
     /// Address-space publication and release state.
     memory: ProcessMemoryState,
     /// Per-process uprobe manager.
+    #[cfg(not(target_arch = "riscv32"))]
     pub uprobe_manager: crate::kprobe::KprobeManager,
     /// Per-process uprobe point list.
+    #[cfg(not(target_arch = "riscv32"))]
     pub uprobe_point_list: Mutex<crate::kprobe::KprobePointList>,
     /// Immutable namespace snapshot published under a short IRQ-safe lock.
     pub(crate) nsproxy: RawSpinLock<Arc<NsProxy>>,
@@ -209,7 +213,9 @@ impl ProcessData {
             image: ProcessImageState::new(image),
             memory: ProcessMemoryState::new(aspace, shared_memory),
             wait,
+            #[cfg(not(target_arch = "riscv32"))]
             uprobe_manager: crate::kprobe::KprobeManager::new(),
+            #[cfg(not(target_arch = "riscv32"))]
             uprobe_point_list: Mutex::new(crate::kprobe::KprobePointList::new()),
             policy: ProcessPolicyState::new(),
             accounting: ProcessAccountingState::new(),

@@ -1,7 +1,6 @@
 //! Fair wake-affinity relationship tracking.
 
 #[cfg(not(target_has_atomic = "64"))]
-use ax_atomic::AtomicExt;
 use ax_atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::{

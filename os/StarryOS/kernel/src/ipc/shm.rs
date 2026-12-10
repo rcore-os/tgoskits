@@ -33,12 +33,15 @@ pub struct ShmidDs {
     pub(crate) shm_perm: IpcPerm,
     /// size of segment in bytes
     shm_segsz: __kernel_size_t,
+    /// Explicit padding to 8-byte alignment of the time64 fields on 32-bit.
+    #[cfg(target_pointer_width = "32")]
+    __pad1: u32,
     /// time of last shmat()
-    shm_atime: __kernel_time_t,
+    shm_atime: __kernel_time64_t,
     /// time of last shmdt()
-    shm_dtime: __kernel_time_t,
-    /// Realtime seconds of creation or last IPC_SET.
-    pub shm_ctime: __kernel_time_t,
+    shm_dtime: __kernel_time64_t,
+    /// time of last change by shmctl()
+    pub shm_ctime: __kernel_time64_t,
     /// pid of creator
     shm_cpid: __kernel_pid_t,
     /// pid of last shmop
@@ -53,15 +56,23 @@ pub struct ShmidDs {
     __unused4: __kernel_ulong_t,
     /// Trailing reserved field present in Linux `shmid64_ds` (`__unused5`).
     __unused5: __kernel_ulong_t,
+    /// Tail padding to the 8-byte alignment of the time64 fields on 32-bit.
+    #[cfg(target_pointer_width = "32")]
+    __pad2: u32,
 }
 
-// `struct shmid64_ds` (asm-generic, shared by aarch64/riscv64/loongarch64 and
-// layout-identical on x86-64): `ipc64_perm` + segsz + 3×time + 2×pid + nattch +
-// 2× trailing reserved word. Guard against accidental re-narrowing or padding.
-const _: () = assert!(
-    core::mem::size_of::<ShmidDs>() == core::mem::size_of::<IpcPerm>() + 64,
-    "ShmidDs must match Linux shmid64_ds layout"
-);
+// `struct shmid64_ds` (asm-generic): `ipc64_perm` + segsz + 3×time + 2×pid +
+// nattch + 2× trailing reserved word. 32-bit targets narrow `ipc64_perm`'s
+// reserved words, `segsz`, and `nattch` to 32 bits, giving 96 bytes; 64-bit
+// targets give 112. linux-raw-sys has no rv32 `shmid64_ds`, so the sizes are
+// spelled out. Guard against accidental re-narrowing or padding.
+const _: () = {
+    let expected = if cfg!(target_pointer_width = "32") { 96 } else { 112 };
+    assert!(
+        core::mem::size_of::<ShmidDs>() == expected,
+        "ShmidDs must match Linux shmid64_ds layout"
+    );
+};
 
 impl ShmidDs {
     fn new(key: i32, size: usize, mode: __kernel_mode_t, uid: u32, gid: u32) -> Self {
@@ -80,14 +91,18 @@ impl ShmidDs {
                 unused1: 0,
             },
             shm_segsz: size as __kernel_size_t,
+            #[cfg(target_pointer_width = "32")]
+            __pad1: 0,
             shm_atime: 0,
             shm_dtime: 0,
-            shm_ctime: wall_time().as_secs() as __kernel_time_t,
+            shm_ctime: wall_time().as_secs() as __kernel_time64_t,
             shm_cpid: 0,
             shm_lpid: 0,
             shm_nattch: 0,
             __unused4: 0,
             __unused5: 0,
+            #[cfg(target_pointer_width = "32")]
+            __pad2: 0,
         }
     }
 }
@@ -314,7 +329,7 @@ impl ShmSegment {
         self.va_range.entry(owner).or_default().push(va_range);
         self.shmid_ds.shm_nattch = self.shmid_ds.shm_nattch.saturating_add(1);
         self.last_operator = Some(operator);
-        self.shmid_ds.shm_atime = monotonic_time_nanos() as __kernel_time_t;
+        self.shmid_ds.shm_atime = monotonic_time_nanos() as __kernel_time64_t;
     }
 
     /// Detach a single attach range from this segment. Returns `false` if the
@@ -338,7 +353,7 @@ impl ShmSegment {
         }
         self.shmid_ds.shm_nattch = self.shmid_ds.shm_nattch.saturating_sub(1);
         self.last_operator = Some(operator);
-        self.shmid_ds.shm_dtime = monotonic_time_nanos() as __kernel_time_t;
+        self.shmid_ds.shm_dtime = monotonic_time_nanos() as __kernel_time64_t;
         true
     }
 
@@ -353,7 +368,7 @@ impl ShmSegment {
             .shm_nattch
             .saturating_sub(attach_count as __kernel_ulong_t);
         self.last_operator = Some(operator);
-        self.shmid_ds.shm_dtime = monotonic_time_nanos() as __kernel_time_t;
+        self.shmid_ds.shm_dtime = monotonic_time_nanos() as __kernel_time64_t;
         attach_count
     }
 }

@@ -370,8 +370,14 @@ mod conv {
     #[repr(C)]
     #[derive(Clone, Copy, bytemuck::NoUninit)]
     pub struct TimevalOutput {
+        #[cfg(target_pointer_width = "64")]
         tv_sec: i64,
+        #[cfg(target_pointer_width = "64")]
         tv_usec: i64,
+        #[cfg(target_pointer_width = "32")]
+        tv_sec: i32,
+        #[cfg(target_pointer_width = "32")]
+        tv_usec: i32,
     }
 
     #[repr(C)]
@@ -385,6 +391,10 @@ mod conv {
     const _: () = {
         assert!(size_of::<TimevalOutput>() == size_of::<timeval>());
         assert!(align_of::<TimevalOutput>() == align_of::<timeval>());
+        assert!(
+            size_of::<Timeval64Output>()
+                == size_of::<linux_raw_sys::general::__kernel_sock_timeval>()
+        );
         assert!(size_of::<UcredOutput>() == size_of::<ucred>());
         assert!(align_of::<UcredOutput>() == align_of::<ucred>());
     };
@@ -423,8 +433,33 @@ mod conv {
         pub fn rust_to_sys(val: core::time::Duration) -> crate::StarryResult<TimevalOutput> {
             let value = timeval::from_time_value(val);
             Ok(TimevalOutput {
-                tv_sec: value.tv_sec,
-                tv_usec: value.tv_usec,
+                tv_sec: value.tv_sec as _,
+                tv_usec: value.tv_usec as _,
+            })
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, bytemuck::NoUninit)]
+    pub struct Timeval64Output {
+        tv_sec: i64,
+        tv_usec: i64,
+    }
+
+    pub struct Duration64;
+
+    impl Duration64 {
+        pub fn sys_to_rust(val: linux_raw_sys::general::__kernel_sock_timeval) -> StarryResult<core::time::Duration> {
+            if val.tv_sec < 0 || val.tv_usec < 0 || val.tv_usec >= 1_000_000 {
+                return Err(StarryError::InvalidInput);
+            }
+            Ok(core::time::Duration::new(val.tv_sec as u64, val.tv_usec as u32 * 1000))
+        }
+
+        pub fn rust_to_sys(val: core::time::Duration) -> crate::StarryResult<Timeval64Output> {
+            Ok(Timeval64Output {
+                tv_sec: val.as_secs() as i64,
+                tv_usec: val.subsec_micros() as i64,
             })
         }
     }
@@ -447,6 +482,15 @@ mod conv {
     }
 }
 
+// Raw UAPI socket-option numbers shared by the 32-bit and 64-bit ABI; the
+// legacy and time64 forms must both be accepted on every target.
+const ABI_SO_RCVTIMEO_OLD: u32 = 20;
+const ABI_SO_RCVTIMEO_NEW: u32 = 66;
+const ABI_SO_SNDTIMEO_OLD: u32 = 21;
+const ABI_SO_SNDTIMEO_NEW: u32 = 67;
+const ABI_SO_TIMESTAMP_OLD: u32 = 29;
+const ABI_SO_TIMESTAMP_NEW: u32 = 63;
+
 macro_rules! call_dispatch {
     ($dispatch:ident, $pat:expr) => {{
         use conv::*;
@@ -462,10 +506,13 @@ macro_rules! call_dispatch {
             (SOL_SOCKET, SO_SNDBUF) => SendBuffer as Int<usize>,  // TODO: set is no-op, smoltcp uses fixed buffer
             (SOL_SOCKET, SO_RCVBUF) => ReceiveBuffer as Int<usize>,// TODO: set is no-op, smoltcp uses fixed buffer
             (SOL_SOCKET, SO_KEEPALIVE) => KeepAlive as IntBool,
-            (SOL_SOCKET, SO_RCVTIMEO) => ReceiveTimeout as Duration,
-            (SOL_SOCKET, SO_SNDTIMEO) => SendTimeout as Duration,
+            (SOL_SOCKET, ABI_SO_RCVTIMEO_OLD) => ReceiveTimeout as Duration,
+            (SOL_SOCKET, ABI_SO_RCVTIMEO_NEW) => ReceiveTimeout as Duration64,
+            (SOL_SOCKET, ABI_SO_SNDTIMEO_OLD) => SendTimeout as Duration,
+            (SOL_SOCKET, ABI_SO_SNDTIMEO_NEW) => SendTimeout as Duration64,
             (SOL_SOCKET, SO_PASSCRED) => PassCredentials as IntBool, // TODO: set accepted but no-op for non-unix
-            (SOL_SOCKET, SO_TIMESTAMP) => ReceiveTimestamp as IntBool,
+            (SOL_SOCKET, ABI_SO_TIMESTAMP_OLD) => ReceiveTimestamp as IntBool,
+            (SOL_SOCKET, ABI_SO_TIMESTAMP_NEW) => ReceiveTimestamp as IntBool,
             (SOL_SOCKET, SO_PEERCRED) => PeerCredentials as Ucred,
             (SOL_SOCKET, SO_TYPE) => SocketType as Int<i32>,       // read-only
             (SOL_SOCKET, SO_PROTOCOL) => SocketProtocol as Int<i32>,// read-only

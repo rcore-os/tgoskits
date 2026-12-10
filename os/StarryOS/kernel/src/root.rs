@@ -32,14 +32,18 @@ mod cgroup;
 mod config;
 mod cpu_capabilities;
 mod device;
+#[cfg(not(target_arch = "riscv32"))]
 mod ebpf;
 mod error;
 mod file;
 mod ipc;
+#[cfg(not(target_arch = "riscv32"))]
 mod kmod;
+#[cfg(not(target_arch = "riscv32"))]
 pub mod kprobe;
 mod mm;
 mod namespace;
+#[cfg(not(target_arch = "riscv32"))]
 mod perf;
 mod pseudofs;
 mod rdrive_osal;
@@ -50,6 +54,7 @@ mod task;
 mod time;
 mod tracepoint;
 mod trap;
+#[cfg(not(target_arch = "riscv32"))]
 mod uprobe;
 
 #[cfg(all(test, axtest))]

@@ -1,7 +1,9 @@
 //! Transactional topology tracking for nested epoll instances.
 
+#[cfg(not(target_has_atomic = "64"))]
+use ax_atomic::AtomicExt;
 use alloc::{sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicU64, Ordering};
+use ax_atomic::{AtomicU64, Ordering};
 
 use super::epoll::EpollInner;
 use crate::{

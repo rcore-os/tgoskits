@@ -1,4 +1,6 @@
 use alloc::{ffi::CString, string::ToString, vec, vec::Vec};
+
+use crate::syscall::AbiTimespec;
 use core::{
     ffi::{c_char, c_int},
     mem::{offset_of, size_of},
@@ -223,7 +225,7 @@ fn ioctl_fiemap(current: &UserTaskRef, fd: i32, arg: usize) -> StarryResult<()> 
     result.map(|_| ())
 }
 
-#[ddebug::named]
+#[cfg_attr(not(target_arch = "riscv32"), ddebug::named)]
 pub fn sys_chdir(current: &UserTaskRef, path: *const c_char) -> StarryResult<isize> {
     let path = vm_load_path_string(current, path)?;
     debug_fn!("sys_chdir <= path: {path}");
@@ -1007,14 +1009,14 @@ pub fn sys_utimensat(
     current: &UserTaskRef,
     dirfd: i32,
     path: *const c_char,
-    times: *const [timespec; 2],
+    times: *const [AbiTimespec; 2],
     mut flags: u32,
 ) -> StarryResult<isize> {
     const UTIMENSAT_VALID_FLAGS: u32 = AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW;
     if path.is_null() && dirfd != AT_FDCWD {
         flags |= AT_EMPTY_PATH;
     }
-    fn utime_to_duration(time: &timespec) -> Option<StarryResult<Duration>> {
+    fn utime_to_duration(time: &AbiTimespec) -> Option<StarryResult<Duration>> {
         match time.tv_nsec {
             val if val == UTIME_OMIT as _ => None,
             val if val == UTIME_NOW as _ => Some(Ok(wall_time())),

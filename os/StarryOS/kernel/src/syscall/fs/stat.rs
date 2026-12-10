@@ -8,9 +8,13 @@ use axfs_ng_vfs::{AtimePolicy, Location, MountFlags};
 use linux_raw_sys::general::{
     __kernel_fsid_t, AT_EACCESS, AT_EMPTY_PATH, AT_NO_AUTOMOUNT, AT_STATX_SYNC_TYPE,
     AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, CAP_DAC_READ_SEARCH, NAME_MAX, R_OK, S_IFBLK, S_IFCHR,
-    S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK, STATX__RESERVED, W_OK, X_OK, stat,
-    statfs, statx,
+    S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK, STATX__RESERVED, W_OK, X_OK, statx,
 };
+
+#[cfg(target_pointer_width = "64")]
+use linux_raw_sys::general::{stat as AbiStat, statfs as AbiStatFs};
+#[cfg(target_pointer_width = "32")]
+use linux_raw_sys::general::{stat64 as AbiStat, statfs64 as AbiStatFs};
 
 use crate::{
     Errno, StarryError, StarryResult,
@@ -57,7 +61,7 @@ pub struct FileHandleHeader {
 pub fn sys_stat(
     current: &crate::task::UserTaskRef,
     path: *const c_char,
-    statbuf: *mut stat,
+    statbuf: *mut AbiStat,
 ) -> crate::StarryResult<isize> {
     use linux_raw_sys::general::AT_FDCWD;
 
@@ -70,7 +74,7 @@ pub fn sys_stat(
 pub fn sys_fstat(
     current: &crate::task::UserTaskRef,
     fd: i32,
-    statbuf: *mut stat,
+    statbuf: *mut AbiStat,
 ) -> crate::StarryResult<isize> {
     write_stat(current, statbuf, resolve_fd(fd)?.stat()?.into())?;
     Ok(0)
@@ -83,7 +87,7 @@ pub fn sys_fstat(
 pub fn sys_lstat(
     current: &crate::task::UserTaskRef,
     path: *const c_char,
-    statbuf: *mut stat,
+    statbuf: *mut AbiStat,
 ) -> crate::StarryResult<isize> {
     use linux_raw_sys::general::{AT_FDCWD, AT_SYMLINK_NOFOLLOW};
 
@@ -94,7 +98,7 @@ pub fn sys_fstatat(
     current: &crate::task::UserTaskRef,
     dirfd: i32,
     path: *const c_char,
-    statbuf: *mut stat,
+    statbuf: *mut AbiStat,
     flags: u32,
 ) -> StarryResult<isize> {
     // man 2 fstatat: flags may contain AT_EMPTY_PATH, AT_NO_AUTOMOUNT,
@@ -291,10 +295,10 @@ fn check_dac_access(
     Err(StarryError::PermissionDenied)
 }
 
-fn statfs(loc: &Location) -> StarryResult<statfs> {
+fn statfs(loc: &Location) -> StarryResult<AbiStatFs> {
     let stat = loc.filesystem().stat()?;
     // FIXME: Zeroable
-    let mut result: statfs = unsafe { core::mem::zeroed() };
+    let mut result: AbiStatFs = unsafe { core::mem::zeroed() };
     result.f_type = stat.fs_type as _;
     result.f_bsize = stat.block_size as _;
     result.f_blocks = stat.blocks as _;
@@ -315,9 +319,9 @@ fn device_fsid(device: u64) -> __kernel_fsid_t {
     }
 }
 
-fn pseudo_statfs(magic: u32, fsid: __kernel_fsid_t) -> statfs {
+fn pseudo_statfs(magic: u32, fsid: __kernel_fsid_t) -> AbiStatFs {
     // These filesystems have no storage accounting.
-    statfs {
+    AbiStatFs {
         f_type: magic as _,
         f_bsize: PAGE_SIZE_4K as _,
         f_blocks: 0,
@@ -359,7 +363,7 @@ fn statfs_mount_flags(loc: &Location) -> u32 {
 pub fn sys_statfs(
     current: &crate::task::UserTaskRef,
     path: *const c_char,
-    buf: *mut statfs,
+    buf: *mut AbiStatFs,
 ) -> crate::StarryResult<isize> {
     let path = vm_load_path_string(current, path)?;
     debug!("sys_statfs <= path: {path:?}");
@@ -378,7 +382,7 @@ pub fn sys_statfs(
 pub fn sys_fstatfs(
     current: &crate::task::UserTaskRef,
     fd: i32,
-    buf: *mut statfs,
+    buf: *mut AbiStatFs,
 ) -> crate::StarryResult<isize> {
     debug!("sys_fstatfs <= fd: {fd}");
 
@@ -405,39 +409,39 @@ pub fn sys_fstatfs(
 
 fn write_stat(
     current: &crate::task::UserTaskRef,
-    user: *mut stat,
-    value: stat,
+    user: *mut AbiStat,
+    value: AbiStat,
 ) -> crate::StarryResult<()> {
-    let mut bytes = [0_u8; size_of::<stat>()];
+    let mut bytes = [0_u8; size_of::<AbiStat>()];
     UserPtr::from(user).write_abi_fields(current, &mut bytes, |fields| {
-        fields.put_field(offset_of!(stat, st_dev), &value.st_dev)?;
-        fields.put_field(offset_of!(stat, st_ino), &value.st_ino)?;
-        fields.put_field(offset_of!(stat, st_nlink), &value.st_nlink)?;
-        fields.put_field(offset_of!(stat, st_mode), &value.st_mode)?;
-        fields.put_field(offset_of!(stat, st_uid), &value.st_uid)?;
-        fields.put_field(offset_of!(stat, st_gid), &value.st_gid)?;
+        fields.put_field(offset_of!(AbiStat, st_dev), &value.st_dev)?;
+        fields.put_field(offset_of!(AbiStat, st_ino), &value.st_ino)?;
+        fields.put_field(offset_of!(AbiStat, st_nlink), &value.st_nlink)?;
+        fields.put_field(offset_of!(AbiStat, st_mode), &value.st_mode)?;
+        fields.put_field(offset_of!(AbiStat, st_uid), &value.st_uid)?;
+        fields.put_field(offset_of!(AbiStat, st_gid), &value.st_gid)?;
         #[cfg(target_arch = "x86_64")]
-        fields.put_field(offset_of!(stat, __pad0), &value.__pad0)?;
-        fields.put_field(offset_of!(stat, st_rdev), &value.st_rdev)?;
+        fields.put_field(offset_of!(AbiStat, __pad0), &value.__pad0)?;
+        fields.put_field(offset_of!(AbiStat, st_rdev), &value.st_rdev)?;
         #[cfg(not(target_arch = "x86_64"))]
-        fields.put_field(offset_of!(stat, __pad1), &value.__pad1)?;
-        fields.put_field(offset_of!(stat, st_size), &value.st_size)?;
-        fields.put_field(offset_of!(stat, st_blksize), &value.st_blksize)?;
+        fields.put_field(offset_of!(AbiStat, __pad1), &value.__pad1)?;
+        fields.put_field(offset_of!(AbiStat, st_size), &value.st_size)?;
+        fields.put_field(offset_of!(AbiStat, st_blksize), &value.st_blksize)?;
         #[cfg(not(target_arch = "x86_64"))]
-        fields.put_field(offset_of!(stat, __pad2), &value.__pad2)?;
-        fields.put_field(offset_of!(stat, st_blocks), &value.st_blocks)?;
-        fields.put_field(offset_of!(stat, st_atime), &value.st_atime)?;
-        fields.put_field(offset_of!(stat, st_atime_nsec), &value.st_atime_nsec)?;
-        fields.put_field(offset_of!(stat, st_mtime), &value.st_mtime)?;
-        fields.put_field(offset_of!(stat, st_mtime_nsec), &value.st_mtime_nsec)?;
-        fields.put_field(offset_of!(stat, st_ctime), &value.st_ctime)?;
-        fields.put_field(offset_of!(stat, st_ctime_nsec), &value.st_ctime_nsec)?;
+        fields.put_field(offset_of!(AbiStat, __pad2), &value.__pad2)?;
+        fields.put_field(offset_of!(AbiStat, st_blocks), &value.st_blocks)?;
+        fields.put_field(offset_of!(AbiStat, st_atime), &value.st_atime)?;
+        fields.put_field(offset_of!(AbiStat, st_atime_nsec), &value.st_atime_nsec)?;
+        fields.put_field(offset_of!(AbiStat, st_mtime), &value.st_mtime)?;
+        fields.put_field(offset_of!(AbiStat, st_mtime_nsec), &value.st_mtime_nsec)?;
+        fields.put_field(offset_of!(AbiStat, st_ctime), &value.st_ctime)?;
+        fields.put_field(offset_of!(AbiStat, st_ctime_nsec), &value.st_ctime_nsec)?;
         #[cfg(target_arch = "x86_64")]
-        fields.put_field(offset_of!(stat, __unused), &value.__unused)?;
+        fields.put_field(offset_of!(AbiStat, __unused), &value.__unused)?;
         #[cfg(not(target_arch = "x86_64"))]
         {
-            fields.put_field(offset_of!(stat, __unused4), &value.__unused4)?;
-            fields.put_field(offset_of!(stat, __unused5), &value.__unused5)?;
+            fields.put_field(offset_of!(AbiStat, __unused4), &value.__unused4)?;
+            fields.put_field(offset_of!(AbiStat, __unused5), &value.__unused5)?;
         }
         Ok(())
     })
@@ -561,26 +565,26 @@ fn write_statx(
 
 fn write_statfs(
     current: &crate::task::UserTaskRef,
-    user: *mut statfs,
-    value: statfs,
+    user: *mut AbiStatFs,
+    value: AbiStatFs,
 ) -> crate::StarryResult<()> {
     let user = UserPtr::from(user);
-    user.write_field(current, offset_of!(statfs, f_type), value.f_type)?;
-    user.write_field(current, offset_of!(statfs, f_bsize), value.f_bsize)?;
-    user.write_field(current, offset_of!(statfs, f_blocks), value.f_blocks)?;
-    user.write_field(current, offset_of!(statfs, f_bfree), value.f_bfree)?;
-    user.write_field(current, offset_of!(statfs, f_bavail), value.f_bavail)?;
-    user.write_field(current, offset_of!(statfs, f_files), value.f_files)?;
-    user.write_field(current, offset_of!(statfs, f_ffree), value.f_ffree)?;
+    user.write_field(current, offset_of!(AbiStatFs, f_type), value.f_type)?;
+    user.write_field(current, offset_of!(AbiStatFs, f_bsize), value.f_bsize)?;
+    user.write_field(current, offset_of!(AbiStatFs, f_blocks), value.f_blocks)?;
+    user.write_field(current, offset_of!(AbiStatFs, f_bfree), value.f_bfree)?;
+    user.write_field(current, offset_of!(AbiStatFs, f_bavail), value.f_bavail)?;
+    user.write_field(current, offset_of!(AbiStatFs, f_files), value.f_files)?;
+    user.write_field(current, offset_of!(AbiStatFs, f_ffree), value.f_ffree)?;
     user.write_field(
         current,
-        offset_of!(statfs, f_fsid) + offset_of!(__kernel_fsid_t, val),
+        offset_of!(AbiStatFs, f_fsid) + offset_of!(__kernel_fsid_t, val),
         value.f_fsid.val,
     )?;
-    user.write_field(current, offset_of!(statfs, f_namelen), value.f_namelen)?;
-    user.write_field(current, offset_of!(statfs, f_frsize), value.f_frsize)?;
-    user.write_field(current, offset_of!(statfs, f_flags), value.f_flags)?;
-    user.write_field(current, offset_of!(statfs, f_spare), value.f_spare)
+    user.write_field(current, offset_of!(AbiStatFs, f_namelen), value.f_namelen)?;
+    user.write_field(current, offset_of!(AbiStatFs, f_frsize), value.f_frsize)?;
+    user.write_field(current, offset_of!(AbiStatFs, f_flags), value.f_flags)?;
+    user.write_field(current, offset_of!(AbiStatFs, f_spare), value.f_spare)
 }
 
 pub fn sys_name_to_handle_at(

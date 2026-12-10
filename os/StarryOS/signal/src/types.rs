@@ -554,10 +554,19 @@ unsafe impl bytemuck::NoUninit for SignalStack {}
 
 const _: () = {
     assert!(mem::offset_of!(SignalStack, sp) == 0);
+    #[cfg(target_pointer_width = "64")]
     assert!(mem::offset_of!(SignalStack, flags) == 8);
-    assert!(mem::offset_of!(SignalStack, __padding) == 12);
-    assert!(mem::offset_of!(SignalStack, size) == 16);
-    assert!(mem::size_of::<SignalStack>() == 24);
+    #[cfg(target_pointer_width = "32")]
+    assert!(mem::offset_of!(SignalStack, flags) == 4);
+    assert!(mem::offset_of!(SignalStack, __padding) == mem::offset_of!(SignalStack, flags) + 4);
+    #[cfg(target_pointer_width = "64")]
+    assert!(mem::offset_of!(SignalStack, size) == 2 * mem::size_of::<usize>());
+    #[cfg(target_pointer_width = "32")]
+    assert!(mem::offset_of!(SignalStack, size) == 3 * mem::size_of::<usize>());
+    #[cfg(target_pointer_width = "64")]
+    assert!(mem::size_of::<SignalStack>() == 3 * mem::size_of::<usize>());
+    #[cfg(target_pointer_width = "32")]
+    assert!(mem::size_of::<SignalStack>() == 4 * mem::size_of::<usize>());
 };
 
 impl Default for SignalStack {

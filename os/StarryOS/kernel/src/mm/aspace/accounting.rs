@@ -6,7 +6,7 @@
 //! change the current counters. This module owns only the historical high-water
 //! mark required by Linux `VmHWM`/`ru_maxrss`.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use ax_atomic::{AtomicU64, Ordering};
 
 /// Resident page category matching Linux `MM_*PAGES` buckets.
 #[repr(u8)]

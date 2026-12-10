@@ -202,6 +202,7 @@ pub fn new_user_task(
                     }
                 }
                 ReturnReason::PageFault(addr, flags) => {
+                    #[cfg(not(target_arch = "riscv32"))]
                     crate::perf::sw::on_page_fault(thr, true);
                     handle_user_page_fault(thr, addr, flags, &uctx);
                 }
@@ -316,6 +317,7 @@ fn handle_user_exception(
     // out-of-line PC + single-step, or restores PC after the
     // step) and we resume directly. If not, fall through.
     match kind {
+        #[cfg(not(target_arch = "riscv32"))]
         ExceptionKind::Breakpoint
             if crate::uprobe::break_uprobe_handler(current, uctx).is_some() =>
         {

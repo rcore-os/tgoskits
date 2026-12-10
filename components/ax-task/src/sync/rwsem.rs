@@ -3,7 +3,6 @@
 use alloc::sync::Arc;
 
 #[cfg(not(target_has_atomic = "64"))]
-use ax_atomic::AtomicExt;
 use ax_atomic::{AtomicUsize, Ordering};
 
 use super::{Mutex, MutexBackend, RawSpinLock};

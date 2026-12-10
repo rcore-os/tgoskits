@@ -392,12 +392,9 @@ impl FileLike for DmaBufFile {
 mod tests {
     extern crate std;
 
-    use core::{
-        alloc::Layout,
-        num::NonZeroUsize,
-        ptr::NonNull,
-        sync::atomic::{AtomicU64, AtomicUsize, Ordering},
-    };
+        use core::{alloc::Layout, num::NonZeroUsize, ptr::NonNull};
+    use ax_atomic::{AtomicU64, AtomicUsize, Ordering};
+
 
     use dma_api::{
         DeviceDma, DmaAllocHandle, DmaConstraints, DmaDirection, DmaError, DmaMapHandle, DmaOp,

@@ -8,9 +8,14 @@
 
 #[cfg(target_has_atomic = "64")]
 pub use core::sync::atomic::*;
+#[cfg(not(target_has_atomic = "64"))]
+pub use core::sync::atomic::{
+    AtomicBool, AtomicI8, AtomicI16, AtomicI32, AtomicIsize, AtomicPtr, AtomicU8, AtomicU16,
+    AtomicU32, AtomicUsize, Ordering, compiler_fence, fence,
+};
 
 #[cfg(not(target_has_atomic = "64"))]
-pub use portable_atomic::*;
+pub use portable_atomic::{AtomicI64, AtomicU64};
 
 #[cfg(all(feature = "single-core", feature = "smp"))]
 compile_error!("ax-atomic features `single-core` and `smp` are mutually exclusive");
@@ -45,7 +50,7 @@ pub trait AtomicExt {
         F: FnMut(Self::Value) -> Option<Self::Value>;
 }
 
-macro_rules! impl_atomic_ext {
+macro_rules! impl_atomic_ext_core {
     ($($atomic:ty => $value:ty),* $(,)?) => {
         $(
             impl AtomicExt for $atomic {
@@ -60,21 +65,38 @@ macro_rules! impl_atomic_ext {
                 where
                     F: FnMut($value) -> Option<$value>,
                 {
-                    #[cfg(target_has_atomic = "64")]
-                    {
-                        <$atomic>::try_update(self, success, failure, f)
-                    }
-                    #[cfg(not(target_has_atomic = "64"))]
-                    {
-                        <$atomic>::fetch_update(self, success, failure, f)
-                    }
+                    <$atomic>::try_update(self, success, failure, f)
                 }
             }
         )*
     };
 }
 
-impl_atomic_ext! {
+#[cfg(not(target_has_atomic = "64"))]
+macro_rules! impl_atomic_ext_portable {
+    ($($atomic:ty => $value:ty),* $(,)?) => {
+        $(
+            impl AtomicExt for $atomic {
+                type Value = $value;
+
+                fn try_update<F>(
+                    &self,
+                    success: Ordering,
+                    failure: Ordering,
+                    f: F,
+                ) -> Result<$value, $value>
+                where
+                    F: FnMut($value) -> Option<$value>,
+                {
+                    <$atomic>::fetch_update(self, success, failure, f)
+                }
+            }
+        )*
+    };
+}
+
+#[cfg(target_has_atomic = "64")]
+impl_atomic_ext_core! {
     AtomicBool => bool,
     AtomicU8 => u8,
     AtomicU16 => u16,
@@ -86,4 +108,23 @@ impl_atomic_ext! {
     AtomicI32 => i32,
     AtomicI64 => i64,
     AtomicIsize => isize,
+}
+
+#[cfg(not(target_has_atomic = "64"))]
+impl_atomic_ext_core! {
+    AtomicBool => bool,
+    AtomicU8 => u8,
+    AtomicU16 => u16,
+    AtomicU32 => u32,
+    AtomicUsize => usize,
+    AtomicI8 => i8,
+    AtomicI16 => i16,
+    AtomicI32 => i32,
+    AtomicIsize => isize,
+}
+
+#[cfg(not(target_has_atomic = "64"))]
+impl_atomic_ext_portable! {
+    AtomicU64 => u64,
+    AtomicI64 => i64,
 }

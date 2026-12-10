@@ -1,8 +1,6 @@
 //! Reap, weak-upgrade, scheduler activity, and inbox-delivery gates.
 
 #[cfg(not(target_has_atomic = "64"))]
-use ax_atomic::AtomicExt;
-
 use super::*;
 
 impl ThreadCore {
