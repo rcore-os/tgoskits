@@ -237,8 +237,9 @@ fn in_root_absolute_link_uses_the_selected_root_and_keeps_prior_bindings() {
     assert!(component.location().ptr_eq(&link));
     let read = component.read_ordinary_symlink(&scope).unwrap().unwrap();
     assert_eq!(read.target(), "/landing");
+    let target = read.target().to_owned();
     let down_landing =
-        TerminalAncestor::lookup(pin.location(), read.target().strip_prefix('/').unwrap()).unwrap();
+        TerminalAncestor::lookup(pin.location(), target.strip_prefix('/').unwrap()).unwrap();
     let trace = [
         TerminalPathStep::Descend(down_via),
         read.into_in_root_step(pin.location()).unwrap(),

@@ -451,6 +451,35 @@ fn beneath_terminal_open_admits_plain_descent_from_mount_root_dirfd() {
         options.open_with_options_and_status(&fs, path, policy, flags, fs.link_resolver().as_mut())
     };
 
+    parent
+        .create("walk-only", CreateSpec::Regular, attr)
+        .unwrap();
+    let mut existing_options = OpenOptions::new();
+    existing_options.read(true);
+    let walk_policy = TerminalOpenPolicy::default();
+    let ControlFlow::Continue((walked, created)) = existing_options
+        .open_with_options_and_status(
+            &fs,
+            "first/./second/walk-only",
+            &walk_policy,
+            ResolveFlags::BENEATH,
+            fs.link_resolver().as_mut(),
+        )
+        .unwrap()
+    else {
+        panic!("expected a filesystem open");
+    };
+    assert!(!created);
+    assert!(
+        walked
+            .into_file()
+            .unwrap()
+            .location()
+            .ptr_eq(&parent.lookup_no_follow("walk-only").unwrap())
+    );
+    let walk_searches = *walk_policy.searches.lock().unwrap();
+    assert_eq!(walk_searches, 6);
+
     for (path, name, flags, searches) in [
         (
             "first/second/admitted",
@@ -458,7 +487,6 @@ fn beneath_terminal_open_admits_plain_descent_from_mount_root_dirfd() {
             ResolveFlags::BENEATH,
             9,
         ),
-        ("first/./second/dot", "dot", ResolveFlags::BENEATH, 6),
         (
             "first/second/mixed",
             "mixed",
@@ -481,6 +509,24 @@ fn beneath_terminal_open_admits_plain_descent_from_mount_root_dirfd() {
         // Only admission repeats the terminal search across the held chain.
         assert_eq!(*policy.searches.lock().unwrap(), searches, "{path}");
     }
+
+    let policy = TerminalOpenPolicy::default();
+    let ControlFlow::Continue((opened, created)) =
+        open("first/./second/dot", ResolveFlags::BENEATH, &policy).unwrap()
+    else {
+        panic!("expected a filesystem open");
+    };
+    assert!(created);
+    assert!(
+        opened
+            .into_file()
+            .unwrap()
+            .location()
+            .ptr_eq(&parent.lookup_no_follow("dot").unwrap())
+    );
+    // The walk performs the same six search checks as the existing-entry
+    // control. Admission then rechecks root/first/second under reserved slots.
+    assert_eq!(*policy.searches.lock().unwrap(), walk_searches + 3);
 
     let policy = TerminalOpenPolicy::default();
     assert!(matches!(
@@ -515,6 +561,35 @@ fn in_root_terminal_open_uses_the_selected_mount_root() {
         options.open_with_options_and_status(&fs, path, policy, flags, fs.link_resolver().as_mut())
     };
 
+    selected_parent
+        .create("walk-only", CreateSpec::Regular, attr)
+        .unwrap();
+    let mut existing_options = OpenOptions::new();
+    existing_options.read(true);
+    let walk_policy = TerminalOpenPolicy::default();
+    let ControlFlow::Continue((walked, created)) = existing_options
+        .open_with_options_and_status(
+            &selected,
+            "/dir/./walk-only",
+            &walk_policy,
+            ResolveFlags::IN_ROOT,
+            selected.link_resolver().as_mut(),
+        )
+        .unwrap()
+    else {
+        panic!("expected a filesystem open");
+    };
+    assert!(!created);
+    assert!(
+        walked
+            .into_file()
+            .unwrap()
+            .location()
+            .ptr_eq(&selected_parent.lookup_no_follow("walk-only").unwrap())
+    );
+    let walk_searches = *walk_policy.searches.lock().unwrap();
+    assert_eq!(walk_searches, 3);
+
     for (fs, path, name, expected, other, searches) in [
         (
             &selected,
@@ -531,14 +606,6 @@ fn in_root_terminal_open_uses_the_selected_mount_root() {
             &selected_parent,
             &process_parent,
             5,
-        ),
-        (
-            &selected,
-            "/dir/./dot",
-            "dot",
-            &selected_parent,
-            &process_parent,
-            3,
         ),
         (
             &process,
@@ -570,6 +637,24 @@ fn in_root_terminal_open_uses_the_selected_mount_root() {
         // Only admission repeats EXEC on the terminal parent and the held start.
         assert_eq!(*policy.searches.lock().unwrap(), searches, "{path}");
     }
+
+    let policy = TerminalOpenPolicy::default();
+    let ControlFlow::Continue((opened, created)) =
+        open(&selected, "/dir/./dot", ResolveFlags::IN_ROOT, &policy).unwrap()
+    else {
+        panic!("expected a filesystem open");
+    };
+    assert!(created);
+    assert!(
+        opened
+            .into_file()
+            .unwrap()
+            .location()
+            .ptr_eq(&selected_parent.lookup_no_follow("dot").unwrap())
+    );
+    // The walk performs the same three search checks as the existing-entry
+    // control. Admission rechecks the selected parent and mount-root boundary.
+    assert_eq!(*policy.searches.lock().unwrap(), walk_searches + 2);
 
     let policy = TerminalOpenPolicy::default();
     assert!(matches!(
