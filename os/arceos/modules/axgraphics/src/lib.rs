@@ -13,6 +13,7 @@ mod backing;
 mod boot_framebuffer;
 mod native_boot;
 mod session;
+mod shared_framebuffer;
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
@@ -27,7 +28,8 @@ use ax_lazyinit::LazyInit;
 use ax_task::sync::{Mutex, WaitQueue};
 use backing::DmaFramebuffer;
 pub use boot_framebuffer::{
-    DisplayInfo, boot_framebuffer_info, boot_framebuffer_mapping, with_boot_framebuffer,
+    DisplayInfo, boot_framebuffer_info, boot_framebuffer_mapping, shared_boot_framebuffer,
+    with_boot_framebuffer,
 };
 use dma_api::DeviceDma;
 use irq_framework::IrqId;
@@ -35,6 +37,7 @@ use native_boot::BootPath;
 pub use rdif_display;
 use rdif_display::OutputId;
 pub use session::{DisplayOperation, DisplayPresentation, DisplayRetirement, DisplaySession};
+pub use shared_framebuffer::SharedFramebuffer;
 pub use virtio_gpu::{legacy_display, render};
 use virtio_gpu::{
     legacy_display::{
@@ -158,6 +161,8 @@ static GPU_WAIT_QUEUE: WaitQueue = WaitQueue::new();
 #[derive(Clone, Copy)]
 pub enum BootDisplay {
     Native,
+    /// Provide a framebuffer exported to userspace without exclusive CPU borrows.
+    NativeMappable,
     /// Select native transactions without installing a boot framebuffer.
     NativeSession,
     /// Starry's mmap and KMS consumers have not yet migrated to native display.
@@ -188,21 +193,24 @@ pub fn init_gpu(devices: impl IntoIterator<Item = GpuRegistration>, boot_display
                 };
             }
             Ok(()) => {
-                boot_path = match native_boot::NativeBoot::create(registration.device.as_mut()) {
-                    Ok(boot) => BootPath::Native {
-                        boot: Some(Box::new(boot)),
-                        events: session::SessionEvents::default(),
-                    },
-                    Err(DisplayError::NotAvailable) => BootPath::Native {
-                        boot: None,
-                        events: session::SessionEvents::default(),
-                    },
-                    Err(error) => {
-                        log::warn!("native boot display initialization failed: {error}");
-                        registration.device.request_native_display_stop();
-                        BootPath::Stopping
-                    }
-                };
+                let shared = matches!(boot_display, BootDisplay::NativeMappable)
+                    .then_some(&registration.dma);
+                boot_path =
+                    match native_boot::NativeBoot::create(registration.device.as_mut(), shared) {
+                        Ok(boot) => BootPath::Native {
+                            boot: Some(Box::new(boot)),
+                            events: session::SessionEvents::default(),
+                        },
+                        Err(DisplayError::NotAvailable) => BootPath::Native {
+                            boot: None,
+                            events: session::SessionEvents::default(),
+                        },
+                        Err(error) => {
+                            log::warn!("native boot display initialization failed: {error}");
+                            registration.device.request_native_display_stop();
+                            BootPath::Stopping
+                        }
+                    };
             }
             Err(error) => {
                 log::warn!("native boot display unavailable: {error}");

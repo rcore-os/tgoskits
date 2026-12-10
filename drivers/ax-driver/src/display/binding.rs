@@ -1,7 +1,7 @@
 use alloc::{boxed::Box, string::String, vec::Vec};
 use core::num::NonZeroUsize;
 
-use dma_api::{DeviceDma, DmaMapping};
+use dma_api::{DeviceDma, DmaMapping, DmaSharedMappingBacking};
 use rdif_display::transaction;
 use rdrive::DriverGeneric;
 use virtio_gpu::{
@@ -60,6 +60,18 @@ pub trait GraphicsOwner: DriverGeneric {
         &self,
         _len: NonZeroUsize,
         _align: usize,
+    ) -> Result<DmaMapping, transaction::DisplayError> {
+        Err(transaction::DisplayError::Unsupported)
+    }
+
+    /// Import a shared byte mapping into this display's DMA scope.
+    ///
+    /// # Safety
+    /// The entire mapping must be accessible to this exact owner and its
+    /// cache policy must match every CPU alias, without streaming sync.
+    unsafe fn import_shared_display_mapping(
+        &self,
+        _backing: Box<dyn DmaSharedMappingBacking>,
     ) -> Result<DmaMapping, transaction::DisplayError> {
         Err(transaction::DisplayError::Unsupported)
     }

@@ -1,9 +1,12 @@
 //! DMA-backed primary image import and upload lifetime.
 
-use alloc::collections::BTreeMap;
+use alloc::{boxed::Box, collections::BTreeMap};
 use core::num::NonZeroUsize;
 
-use dma_api::{DmaAccessError, DmaAccessId, DmaAccessPool, DmaDirection, DmaError, DmaMapping};
+use dma_api::{
+    DmaAccessError, DmaAccessId, DmaAccessPool, DmaDirection, DmaError, DmaMapping,
+    DmaSharedMappingBacking,
+};
 use rdif_display::transaction::{
     Completion, DisplayError, DisplayEvent, DisplayEventSink, DisplayImageId, ImageMapping,
     OperationId, Submission, SubmitError,
@@ -78,6 +81,23 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> VirtIoGpuDevice<H, T> {
             .ok_or(DisplayError::Unsupported)?
             .allocate_mapping(len, align, DmaDirection::ToDevice)
             .map_err(map_access_error)
+    }
+
+    /// Adopts byte storage for the same display generation without making
+    /// the guest pages visible to hardware until a leased upload.
+    ///
+    /// # Safety
+    /// The backing must establish device access for this exact owner with
+    /// matching attributes for all CPU mappings and no untracked DMA use.
+    pub unsafe fn import_shared_display_mapping(
+        &self,
+        backing: Box<dyn DmaSharedMappingBacking>,
+    ) -> Result<DmaMapping, DisplayError> {
+        self.display_ready()?;
+        let pool = self.display_dma.as_ref().ok_or(DisplayError::Unsupported)?;
+        // SAFETY: the caller supplied the device and cache proof, and the
+        // pool checks direction, address ranges and its own lifetime.
+        unsafe { pool.import_shared_mapping(backing) }.map_err(map_access_error)
     }
 
     /// Makes an image view of a resource created on this device.

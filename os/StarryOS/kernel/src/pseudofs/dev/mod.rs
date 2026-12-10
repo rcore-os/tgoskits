@@ -568,14 +568,14 @@ fn builder(
             DeviceNode::new(fs.clone(), SpecialNodeKind::BlockDevice, id, driver).into_ops(),
         );
     }
-    if ax_display::has_display() {
+    if let Some(framebuffer) = fb::FrameBuffer::open() {
         root.add(
             "fb0",
             DeviceNode::new(
                 fs.clone(),
                 SpecialNodeKind::CharacterDevice,
                 DeviceId::new(29, 0),
-                Arc::new(fb::FrameBuffer::new()),
+                Arc::new(framebuffer),
             )
             .into_ops(),
         );

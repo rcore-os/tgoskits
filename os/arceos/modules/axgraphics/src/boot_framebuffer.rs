@@ -3,8 +3,8 @@
 use alloc::sync::Arc;
 
 use super::{
-    Backing, BootPath, DisplayError, GpuRuntime, MappableBacking, PixelFormat, default_display,
-    notify_completions, service_pending,
+    Backing, BootPath, DisplayError, GpuRuntime, MappableBacking, PixelFormat, SharedFramebuffer,
+    default_display, native_boot::BootMemory, notify_completions, service_pending,
 };
 
 /// Geometry of the boot framebuffer. No borrow or address escapes with this
@@ -91,8 +91,10 @@ pub unsafe fn with_boot_framebuffer(
                 return Err(DisplayError::Io);
             }
             let info = native.info;
-            return native
-                .memory
+            let BootMemory::Exclusive(memory) = &native.memory else {
+                return Err(DisplayError::Unsupported);
+            };
+            return memory
                 .with_cpu_bytes(|bytes| access(&mut bytes[..info.fb_size], info))
                 .map_err(|error| match error {
                     dma_api::DmaAccessError::Busy => DisplayError::Busy,
@@ -124,4 +126,24 @@ pub fn boot_framebuffer_mapping() -> Result<Arc<MappableBacking>, DisplayError> 
         .default_mapping
         .clone()
         .ok_or(DisplayError::NotAvailable)
+}
+
+/// The mappable framebuffer selected by a native display owner.
+pub fn shared_boot_framebuffer() -> Option<Arc<SharedFramebuffer>> {
+    let owner = default_display()?;
+    let runtime = owner.control.lock();
+    let BootPath::Native {
+        boot: Some(boot),
+        events,
+    } = &runtime.boot_path
+    else {
+        return None;
+    };
+    if events.lost {
+        return None;
+    }
+    match &boot.memory {
+        BootMemory::Shared(shared) => Some(shared.clone()),
+        BootMemory::Exclusive(_) => None,
+    }
 }

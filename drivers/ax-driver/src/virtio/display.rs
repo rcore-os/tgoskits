@@ -11,7 +11,9 @@ use core::{
 };
 
 use ax_sync::PreemptIrqSaveGuard;
-use dma_api::{DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDomainId, DmaMapping};
+use dma_api::{
+    DmaCoherency, DmaConstraints, DmaDeviceInfo, DmaDomainId, DmaMapping, DmaSharedMappingBacking,
+};
 use rdif_display::transaction;
 use rdif_pcie::PciAddress;
 use rdrive::{PlatformDevice, probe::OnProbeError};
@@ -102,6 +104,14 @@ impl<H: virtio_drivers::Hal + 'static, T: Transport + Send + 'static> GraphicsOw
         align: usize,
     ) -> Result<DmaMapping, transaction::DisplayError> {
         self.device.allocate_display_mapping(len, align)
+    }
+
+    unsafe fn import_shared_display_mapping(
+        &self,
+        backing: Box<dyn DmaSharedMappingBacking>,
+    ) -> Result<DmaMapping, transaction::DisplayError> {
+        // SAFETY: the caller verified access by this same registered owner.
+        unsafe { self.device.import_shared_display_mapping(backing) }
     }
 
     fn request_native_display_stop(&mut self) {

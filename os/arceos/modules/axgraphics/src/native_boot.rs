@@ -1,10 +1,10 @@
 //! Owned boot display and task-context completion for the native framebuffer.
 
-use alloc::{boxed::Box, vec};
+use alloc::{boxed::Box, sync::Arc, vec};
 use core::{num::NonZeroUsize, time::Duration};
 
 use ax_driver::display::GraphicsOwner;
-use dma_api::DmaMapping;
+use dma_api::{DeviceDma, DmaMapping};
 use rdif_display::{
     OutputId,
     transaction::{
@@ -16,7 +16,9 @@ use rdif_display::{
 };
 use rdif_image::{FourCc, ImageFormat, ImageLayout, ImageMapping, PlaneLayout, Point, Rect, Size};
 
-use super::{DisplayError, DisplayInfo, GPU_WAIT_TIMEOUT, GpuError, PixelFormat};
+use super::{
+    DisplayError, DisplayInfo, GPU_WAIT_TIMEOUT, GpuError, PixelFormat, SharedFramebuffer,
+};
 
 struct Route {
     output: OutputId,
@@ -36,16 +38,24 @@ pub(super) enum BootPath {
     Stopped,
 }
 
+pub(super) enum BootMemory {
+    Exclusive(DmaMapping),
+    Shared(Arc<SharedFramebuffer>),
+}
+
 pub(super) struct NativeBoot {
     route: Route,
     image: DisplayImageId,
-    pub(super) memory: DmaMapping,
+    pub(super) memory: BootMemory,
     pub(super) info: DisplayInfo,
 }
 
 impl NativeBoot {
     /// Bootstrap is exclusive and happens before the IRQ worker is running.
-    pub(super) fn create(owner: &mut dyn GraphicsOwner) -> Result<Self, DisplayError> {
+    pub(super) fn create(
+        owner: &mut dyn GraphicsOwner,
+        shared: Option<&DeviceDma>,
+    ) -> Result<Self, DisplayError> {
         let display = owner.native_display().ok_or(DisplayError::NotAvailable)?;
         let topology = display.topology();
         let format = ImageFormat::linear(FourCc::XRGB8888);
@@ -81,9 +91,19 @@ impl NativeBoot {
         if u16::try_from(size.width).is_err() || u16::try_from(size.height).is_err() {
             return Err(DisplayError::InvalidState);
         }
-        let memory = owner
-            .allocate_display_mapping(bytes, 64)
-            .map_err(display_error)?;
+        let (memory, mapping) = if let Some(dma) = shared {
+            let (storage, mapping) =
+                SharedFramebuffer::allocate(owner, dma, bytes).map_err(|error| match error {
+                    tx::DisplayError::Unsupported => DisplayError::NotAvailable,
+                    error => display_error(error),
+                })?;
+            (BootMemory::Shared(storage), mapping)
+        } else {
+            let mapping = owner
+                .allocate_display_mapping(bytes, 64)
+                .map_err(display_error)?;
+            (BootMemory::Exclusive(mapping.clone()), mapping)
+        };
         let request = ImageMapping {
             layout: ImageLayout {
                 size,
@@ -94,7 +114,7 @@ impl NativeBoot {
                     stride,
                 }],
             },
-            memories: vec![memory.clone()],
+            memories: vec![mapping],
         };
         let display = owner.native_display().ok_or(DisplayError::NotAvailable)?;
         let submission = display.import_image(request).map_err(rejection)?;
