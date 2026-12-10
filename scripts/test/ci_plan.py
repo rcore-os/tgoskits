@@ -231,11 +231,13 @@ def _build_main_plan(
         and context.impact.test_suite_paths
     )
     static_rows = [] if suite_only else _plan_phase(checks, "static", context)
-    test_rows = (
-        _plan_suite_rows(checks, context)
-        if suite_only
-        else _plan_phase(checks, "test", context) + _plan_suite_rows(checks, context)
-    )
+    if suite_only:
+        test_rows = _plan_suite_rows(checks, context)
+    else:
+        impact_rows = _plan_phase(checks, "test", context)
+        test_rows = impact_rows + _plan_suite_rows(
+            checks, context, {row["id"] for row in impact_rows}
+        )
     if suite_only and not test_rows:
         # A PR changing only nightly scenarios still receives static checks.
         static_rows = _plan_phase(checks, "static", context)
@@ -743,7 +745,9 @@ def _resolve_input_fallbacks(
 
 
 def _plan_suite_rows(
-    checks: list[dict[str, Any]], context: PlanContext
+    checks: list[dict[str, Any]],
+    context: PlanContext,
+    selected_check_ids: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     impact = context.impact
     if (
@@ -766,9 +770,12 @@ def _plan_suite_rows(
     except SuiteRouteError as error:
         raise PlanError(str(error)) from error
 
+    selected = selected_check_ids or set()
     checks_by_id = {check["id"]: check for check in checks}
     rows = []
     for selection in selections:
+        if selection.from_suite_paths and selection.template_id in selected:
+            continue
         template = checks_by_id[selection.template_id]
         if template.get("nightly_only", False) and not context.include_nightly:
             continue

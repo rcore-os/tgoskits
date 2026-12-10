@@ -868,6 +868,69 @@ command = "cargo xtask clippy --all"
             "bash test-suit/starryos/qemu/linux-kexec-aarch64/ci.sh",
         )
 
+    def test_mixed_kexec_suite_and_os_input_runs_check_once(self) -> None:
+        paths = (
+            "test-suit/starryos/qemu/linux-kexec-aarch64/ci.sh",
+            "os/StarryOS/configs/board/k230-canmv.dts",
+        )
+        impact = ci_impact.analyze_changed_paths(
+            ci_plan.WORKSPACE_ROOT,
+            [Path(path) for path in paths],
+            {},
+        )
+        self.assertFalse(impact.exclusive)
+        self.assertEqual(impact.input_selections, ("starry:all",))
+        self.assertEqual(
+            impact.test_suite_paths,
+            ("test-suit/starryos/qemu/linux-kexec-aarch64/ci.sh",),
+        )
+
+        plan = ci_plan.build_main_plan(ci_plan.replace(self.upstream, impact=impact))
+        rows = [
+            row
+            for row in main_test_rows(plan)
+            if row["id"] == "test-starry-aarch64-linux-kexec"
+            or row.get("template_id") == "test-starry-aarch64-linux-kexec"
+        ]
+
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["id"], "test-starry-aarch64-linux-kexec")
+        self.assertEqual(
+            rows[0]["command"],
+            "bash test-suit/starryos/qemu/linux-kexec-aarch64/ci.sh",
+        )
+
+    def test_mixed_os_input_keeps_precise_suite_case_rows(self) -> None:
+        paths = (
+            "test-suit/starryos/qemu/system/qemu-aarch64.toml",
+            "os/StarryOS/configs/board/k230-canmv.dts",
+        )
+        impact = ci_impact.analyze_changed_paths(
+            ci_plan.WORKSPACE_ROOT,
+            [Path(path) for path in paths],
+            {},
+        )
+        self.assertFalse(impact.exclusive)
+        self.assertEqual(impact.input_selections, ("starry:all",))
+
+        plan = ci_plan.build_main_plan(ci_plan.replace(self.upstream, impact=impact))
+        rows = [
+            row
+            for row in main_test_rows(plan)
+            if row["id"] == "test-starry-aarch64-qemu"
+            or row.get("template_id") == "test-starry-aarch64-qemu"
+        ]
+
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(any(row["id"] == "test-starry-aarch64-qemu" for row in rows))
+        case_rows = [
+            row
+            for row in rows
+            if row.get("template_id") == "test-starry-aarch64-qemu"
+        ]
+        self.assertEqual(len(case_rows), 1)
+        self.assertIn("--test-case qemu/system", case_rows[0]["command"])
+
     def test_pure_test_suite_change_runs_only_the_exact_registered_case(self) -> None:
         context = ci_plan.PlanContext(
             repository="rcore-os/tgoskits",

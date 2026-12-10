@@ -133,6 +133,7 @@ class SuiteSelection:
     batch_key: tuple[str, str | None, Path] | None = None
     batch_cases: tuple[str, ...] = ()
     batch_command: str | None = None
+    from_suite_paths: bool = False
 
 
 @dataclass(frozen=True)
@@ -162,6 +163,7 @@ def _owned_suite_path_selections(
                         leaf_name=check["name"],
                         command=check["command"].strip(),
                         source_path=path.as_posix(),
+                        from_suite_paths=True,
                     )
                 )
     return selections
