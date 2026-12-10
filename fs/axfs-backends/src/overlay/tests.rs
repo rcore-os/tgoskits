@@ -43,7 +43,7 @@ fn merged_rename_and_unlink_preserve_lower_and_hide_whiteouts() {
     assert_eq!(
         open_write(source.clone())
             .unwrap()
-            .write_at(b"lower", 0)
+            .write_at(b"lower".as_slice(), 0)
             .unwrap(),
         5
     );
@@ -73,7 +73,7 @@ fn merged_rename_and_unlink_preserve_lower_and_hide_whiteouts() {
     assert!(report.commit.is_none());
     let mut copied = [0; 5];
     let moved = open_read(merged.lookup_no_follow("moved").unwrap()).unwrap();
-    assert_eq!(moved.read_at(&mut copied, 0).unwrap(), 5);
+    assert_eq!(moved.read_at(&mut copied[..], 0).unwrap(), 5);
     assert_eq!(&copied, b"lower");
     drop(moved);
     assert!(!work.entry().as_dir().unwrap().has_children().unwrap());
@@ -141,7 +141,7 @@ pub(crate) fn assert_copy_up_after_publish_failure(
     assert_eq!(
         open_write(source.clone())
             .unwrap()
-            .write_at(b"lower", 0)
+            .write_at(b"lower".as_slice(), 0)
             .unwrap(),
         5
     );
@@ -230,7 +230,7 @@ pub(crate) fn assert_copy_up_after_publish_failure(
         assert_eq!(
             open_read(location)
                 .unwrap()
-                .read_at(&mut content, 0)
+                .read_at(&mut content[..], 0)
                 .unwrap(),
             5
         );
