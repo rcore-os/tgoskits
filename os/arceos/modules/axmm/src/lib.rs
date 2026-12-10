@@ -276,9 +276,19 @@ pub fn visit_active_table_frames<E>(
 /// physical PC while translation is still enabled, then disable it in place.
 pub fn map_kernel_identity_page(paddr: PhysAddr) -> MmResult<()> {
     let mut table = unsafe { PageTableRef::from_paddr(kernel_page_table_root(), PagingAllocator) };
+    let vaddr = VirtAddr::from_usize(paddr.as_usize());
+    if let Ok((mapped, ..)) = table.query(vaddr) {
+        if mapped == paddr {
+            // A previous image already mapped this page; the allocator may
+            // reuse the same trampoline page for a replacement load.
+            return Ok(());
+        }
+        warn!("kexec trampoline identity VA {vaddr:?} already maps {mapped:?}, not {paddr:?}");
+        return Err(MmError::BadState("kexec trampoline identity conflict"));
+    }
     table
         .map(&MapConfig {
-            vaddr: VirtAddr::from_usize(paddr.as_usize()),
+            vaddr,
             paddr,
             size: PAGE_SIZE_4K,
             pte: MappingFlags::READ | MappingFlags::WRITE | MappingFlags::EXECUTE,
