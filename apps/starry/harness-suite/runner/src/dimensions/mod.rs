@@ -7,7 +7,12 @@
 pub mod d1_fs;
 pub mod d2_shell;
 
-use crate::{adapter::manifest::AgentManifest, core::dimension::Dimension, mock::json::Json};
+use crate::{
+    adapter::manifest::AgentManifest,
+    core::dimension::Dimension,
+    mock::json::Json,
+    protocol::{MockReply, ModelRequest},
+};
 
 /// All implemented dimensions, in suite order (D1..D6 as they land).
 pub fn all() -> Vec<Box<dyn Dimension>> {
@@ -38,6 +43,54 @@ fn json_input(pairs: &[(&str, &str)]) -> String {
     .to_compact_string()
 }
 
+/// Check that the harness reported exactly the expected tool result, cleanly.
+///
+/// Every scenario emits one tool call per round, so the next request must
+/// carry exactly one result whose id matches and whose `is_error` is false.
+/// A mismatch means the harness skipped, reordered or failed a tool and the
+/// scenario can no longer prove anything; scripts abort with [`failure_reply`].
+fn check_tool_result(request: &ModelRequest, expected_id: &str) -> Result<(), String> {
+    if request.tool_results.len() != 1 {
+        return Err(format!(
+            "expected exactly one tool result for `{expected_id}`, got {}",
+            request.tool_results.len()
+        ));
+    }
+    let result = &request.tool_results[0];
+    if result.id != expected_id {
+        return Err(format!(
+            "expected tool result id `{expected_id}`, got `{}`",
+            result.id
+        ));
+    }
+    if result.is_error {
+        return Err(format!(
+            "tool `{expected_id}` reported an error: {}",
+            summarize(&result.content)
+        ));
+    }
+    Ok(())
+}
+
+/// Reply text that aborts a scenario. It never contains the success marker, so
+/// a harness that skipped a tool cannot reach `PASS`.
+fn failure_reply(prefix: &str, reason: &str) -> MockReply {
+    MockReply::Text(format!("{prefix}: {reason}"))
+}
+
+/// Flatten a tool result body to one short line for the abort message.
+fn summarize(content: &str) -> String {
+    let flattened = content.trim().replace(['\n', '\r'], " ");
+    const LIMIT: usize = 160;
+    if flattened.chars().count() > LIMIT {
+        let mut short: String = flattened.chars().take(LIMIT).collect();
+        short.push_str("...");
+        short
+    } else {
+        flattened
+    }
+}
+
 /// Append a failed session's captured output to a diagnostic detail.
 fn append_session_output(detail: &mut String, outcome: &crate::core::SessionOutcome) {
     let stdout = outcome.stdout.trim();
@@ -55,6 +108,14 @@ fn append_session_output(detail: &mut String, outcome: &crate::core::SessionOutc
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::ToolResult;
+
+    fn request(results: Vec<ToolResult>) -> ModelRequest {
+        ModelRequest {
+            tool_results: results,
+            ..ModelRequest::default()
+        }
+    }
 
     #[test]
     fn json_input_escapes_newlines_and_unicode() {
@@ -62,5 +123,74 @@ mod tests {
             json_input(&[("path", "d1.txt"), ("new", "你好\n")]),
             r#"{"path":"d1.txt","new":"你好\n"}"#
         );
+    }
+
+    #[test]
+    fn check_tool_result_accepts_one_clean_expected_id() {
+        let ok = request(vec![ToolResult {
+            id: "d1-1".into(),
+            content: "wrote".into(),
+            is_error: false,
+        }]);
+        assert!(check_tool_result(&ok, "d1-1").is_ok());
+    }
+
+    #[test]
+    fn check_tool_result_rejects_missing_extra_wrong_and_error_results() {
+        let missing = request(Vec::new());
+        assert!(
+            check_tool_result(&missing, "d1-1")
+                .unwrap_err()
+                .contains("exactly one")
+        );
+
+        let extra = request(vec![
+            ToolResult {
+                id: "d1-1".into(),
+                content: "ok".into(),
+                is_error: false,
+            },
+            ToolResult {
+                id: "d1-2".into(),
+                content: "ok".into(),
+                is_error: false,
+            },
+        ]);
+        assert!(
+            check_tool_result(&extra, "d1-1")
+                .unwrap_err()
+                .contains("exactly one")
+        );
+
+        let wrong = request(vec![ToolResult {
+            id: "d1-9".into(),
+            content: "ok".into(),
+            is_error: false,
+        }]);
+        assert!(
+            check_tool_result(&wrong, "d1-1")
+                .unwrap_err()
+                .contains("d1-9")
+        );
+
+        let failed = request(vec![ToolResult {
+            id: "d1-1".into(),
+            content: "read boom\nsecond line".into(),
+            is_error: true,
+        }]);
+        let err = check_tool_result(&failed, "d1-1").unwrap_err();
+        assert!(err.contains("reported an error"), "{err}");
+        assert!(err.contains("read boom second line"), "{err}");
+    }
+
+    #[test]
+    fn failure_reply_never_contains_a_success_marker() {
+        match failure_reply("d1 script failure", "boom") {
+            MockReply::Text(text) => {
+                assert_eq!(text, "d1 script failure: boom");
+                assert!(!text.contains("d1 done"));
+            }
+            other => panic!("expected text reply, got {other:?}"),
+        }
     }
 }

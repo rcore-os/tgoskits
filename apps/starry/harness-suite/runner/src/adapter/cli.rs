@@ -51,6 +51,10 @@ pub struct Adapter {
 
 impl Adapter {
     /// Bind a manifest to the directories and mock URL used for one run.
+    ///
+    /// `adapter_dir` must be the directory that contains the adapter manifest
+    /// (`adapters/<id>/`): `config_files[].template` paths are resolved
+    /// relative to it, per [`crate::adapter::manifest::ConfigFile`].
     pub fn new(
         manifest: AgentManifest,
         adapter_dir: impl Into<PathBuf>,

@@ -6,13 +6,16 @@
 //! owns setup, counters and cleanup.
 
 use std::{
-    fs,
+    fs, io,
     path::Path,
     time::{Duration, Instant},
 };
 
 use crate::{
-    adapter::{Adapter, manifest::AgentManifest},
+    adapter::{
+        Adapter,
+        manifest::{AgentManifest, DIMENSIONS},
+    },
     core::dimension::{DimCtx, DimResult, Dimension},
     dimensions,
     mock::server::{MockServer, MockStats},
@@ -36,25 +39,41 @@ pub struct RunOptions<'a> {
 ///
 /// With no filter every implemented dimension produces a row: ones the
 /// manifest does not declare still appear as `SKIP` so the matrix stays
-/// complete. An explicit filter runs only the matching dimension.
+/// complete. An explicit filter runs only the matching dimension; a known but
+/// not-yet-implemented id yields an explicit `SKIP` row instead of an empty
+/// matrix. Unknown ids return no rows (the CLI rejects them before calling).
 pub fn run_agent(manifest: &AgentManifest, options: &RunOptions<'_>) -> Vec<DimResult> {
-    dimensions::all()
-        .iter()
-        .filter(|dim| match options.only_dim {
-            Some(only) => dim.id() == only,
-            None => true,
-        })
-        .map(|dim| {
-            run_dimension(
-                dim.as_ref(),
-                manifest,
-                options.adapter_dir,
-                options.suite_bin_dir,
-                options.base_workdir,
-                options.only_dim,
-            )
-        })
-        .collect()
+    let dims = dimensions::all();
+
+    match options.only_dim {
+        Some(only) => {
+            if let Some(dim) = dims.iter().find(|dim| dim.id() == only) {
+                vec![run_dimension(
+                    dim.as_ref(),
+                    manifest,
+                    options.adapter_dir,
+                    options.suite_bin_dir,
+                    options.base_workdir,
+                )]
+            } else if let Some(id) = DIMENSIONS.iter().copied().find(|id| *id == only) {
+                vec![DimResult::skip(id, "dimension not implemented")]
+            } else {
+                Vec::new()
+            }
+        }
+        None => dims
+            .iter()
+            .map(|dim| {
+                run_dimension(
+                    dim.as_ref(),
+                    manifest,
+                    options.adapter_dir,
+                    options.suite_bin_dir,
+                    options.base_workdir,
+                )
+            })
+            .collect(),
+    }
 }
 
 /// Run one dimension end to end.
@@ -62,16 +81,12 @@ pub fn run_agent(manifest: &AgentManifest, options: &RunOptions<'_>) -> Vec<DimR
 /// Undeclared capabilities and missing tools produce `SKIP` rows (the detail
 /// names the reason). Setup failures produce `FAIL` rows. Protocol counters
 /// always come from the mock server, never from the dimension.
-///
-/// `only_id` is accepted for signature stability with the orchestrator; row
-/// selection already happened in [`run_agent`].
 pub fn run_dimension(
     dim: &dyn Dimension,
     manifest: &AgentManifest,
     adapter_dir: &Path,
     suite_bin_dir: &Path,
     base_workdir: &Path,
-    _only_id: Option<&str>,
 ) -> DimResult {
     let started = Instant::now();
 
@@ -92,11 +107,13 @@ pub fn run_dimension(
     let root = base_workdir.join(dim.id());
     let workdir = root.join("work");
     let home = root.join("home");
-    if let Err(err) = create_dir(&workdir).and_then(|()| create_dir(&home)) {
+    // Reset both directories: a reused --workdir must not let a stale artifact
+    // (e.g. D2's `hello` binary) satisfy this run's assertions.
+    if let Err(err) = reset_dir(&workdir).and_then(|()| reset_dir(&home)) {
         return stamp(
             DimResult::fail(
                 dim.id(),
-                format!("create dimension workspace {}: {err}", root.display()),
+                format!("reset dimension workspace {}: {err}", root.display()),
             ),
             started,
         );
@@ -157,7 +174,13 @@ pub fn run_dimension(
     stamp(result, started)
 }
 
-fn create_dir(path: &Path) -> std::io::Result<()> {
+/// Remove `path` if present, then recreate it empty.
+fn reset_dir(path: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
     fs::create_dir_all(path)
 }
 

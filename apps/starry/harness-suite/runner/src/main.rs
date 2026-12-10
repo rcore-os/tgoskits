@@ -7,7 +7,10 @@ use std::{
 };
 
 use harness_suite::{
-    adapter::{Adapter, manifest::AgentManifest},
+    adapter::{
+        Adapter,
+        manifest::{AgentManifest, DIMENSIONS},
+    },
     core::{DimResult, RunOptions, Status, print_matrix, run_agent},
     mock::{json::Json, server::MockServer},
     protocol::{MockReply, ModelRequest, ToolCall, protocol_by_id},
@@ -389,6 +392,15 @@ fn run_command(args: &[String]) -> ExitCode {
         eprintln!("harness-suite: run requires `--agent <id>`");
         return ExitCode::from(2);
     };
+    if let Some(dim_id) = dim.as_deref() {
+        if !DIMENSIONS.contains(&dim_id) {
+            eprintln!(
+                "harness-suite: unknown dimension `{dim_id}` (expected one of {})",
+                DIMENSIONS.join(", ")
+            );
+            return ExitCode::from(2);
+        }
+    }
     let path = registry_path.unwrap_or_else(default_registry_path);
 
     match run_agent_rows(
@@ -399,6 +411,10 @@ fn run_command(args: &[String]) -> ExitCode {
         suite_bin_dir.as_deref(),
     ) {
         Ok(results) => {
+            if results.is_empty() {
+                eprintln!("harness-suite: no dimensions selected; refusing a zero-row matrix");
+                return ExitCode::from(2);
+            }
             print_matrix(&results, &agent_id);
             if results.iter().any(|result| result.status == Status::Fail) {
                 ExitCode::FAILURE

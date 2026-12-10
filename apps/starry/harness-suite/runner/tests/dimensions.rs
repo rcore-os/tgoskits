@@ -6,11 +6,12 @@
 use std::{
     fs,
     path::{Path, PathBuf},
+    process::Command,
     sync::atomic::{AtomicU64, Ordering},
 };
 
 use harness_suite::{
-    adapter::manifest::AgentManifest,
+    adapter::manifest::{AgentManifest, ToolSpec},
     core::{
         dimension::{DimResult, Status},
         run_shell,
@@ -60,6 +61,17 @@ fn suite_bin_dir() -> PathBuf {
         .parent()
         .expect("fake-agent binary has a parent directory")
         .to_path_buf()
+}
+
+fn suite_registry() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../agents.json")
+}
+
+fn run_cli(args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_harness-suite"))
+        .args(args)
+        .output()
+        .expect("run harness-suite")
 }
 
 /// Run exactly `dim` for the fake agent and return its single matrix row.
@@ -118,4 +130,103 @@ fn d2_shell_fake_agent_compiles_and_runs() {
     let output = run_shell(&workdir, "./hello").expect("run hello artifact");
     assert!(output.status.success(), "artifact exit: {}", output.status);
     assert_eq!(String::from_utf8_lossy(&output.stdout), "HELLO\n");
+}
+
+/// A failing read tool must abort the script, suppress the success marker and
+/// therefore FAIL even though the harness itself exits 0.
+#[test]
+fn d1_script_failure_on_tool_error_fails() {
+    let temp = TempRoot::new();
+    let mut manifest = fake_manifest();
+    manifest.tools.insert(
+        "read".into(),
+        Some(ToolSpec {
+            name: "missing_read_tool".into(),
+            input_template: String::new(),
+        }),
+    );
+
+    let results = run_agent(
+        &manifest,
+        &RunOptions {
+            adapter_dir: &fake_adapter_dir(),
+            suite_bin_dir: &suite_bin_dir(),
+            base_workdir: &temp.path().join("base"),
+            only_dim: Some("D1_FS"),
+        },
+    );
+    assert_eq!(results.len(), 1);
+    let result = &results[0];
+    assert_eq!(result.status, Status::Fail, "detail: {}", result.detail);
+    assert_eq!(result.tool_errors, 1);
+    assert!(
+        result.detail.contains("script failure"),
+        "detail should carry the abort reply: {}",
+        result.detail
+    );
+    assert!(
+        result.detail.contains("d1 done"),
+        "detail should report the missing marker: {}",
+        result.detail
+    );
+}
+
+#[test]
+fn unknown_dimension_exits_with_usage_error() {
+    let registry = suite_registry();
+    let output = run_cli(&[
+        "run",
+        "--agent",
+        "fake",
+        "--dim",
+        "D9_BOGUS",
+        "--registry",
+        registry.to_str().expect("registry path is utf-8"),
+    ]);
+
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("unknown dimension"), "{stderr}");
+    assert!(stderr.contains("D9_BOGUS"), "{stderr}");
+    assert!(
+        output.stdout.is_empty(),
+        "nothing should be printed on usage errors: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn known_but_unimplemented_dimension_is_skipped_not_green() {
+    let registry = suite_registry();
+    let output = run_cli(&[
+        "run",
+        "--agent",
+        "fake",
+        "--dim",
+        "D3_SEARCH",
+        "--registry",
+        registry.to_str().expect("registry path is utf-8"),
+    ]);
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("HARNESS_MATRIX_ROW: fake|D3_SEARCH|SKIP|"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("dimension not implemented"), "{stdout}");
+    assert!(
+        stdout.contains("HARNESS_SUMMARY: passed=0 skipped=1 failed=0"),
+        "{stdout}"
+    );
 }
