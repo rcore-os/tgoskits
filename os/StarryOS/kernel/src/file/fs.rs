@@ -339,6 +339,14 @@ impl File {
         self.node_flags().contains(NodeFlags::BLOCKING)
     }
 
+    /// Returns the tty read policy when this file's device owns a line
+    /// discipline. The pty master and non-tty devices return `None`.
+    pub(crate) fn tty_read_policy(&self) -> Option<TtyReadPolicy> {
+        self.device
+            .as_ref()
+            .and_then(|device| device.driver.tty_read_policy())
+    }
+
     fn stage_packet_record(src: &mut IoSrc<'_>) -> StarryResult<Vec<u8>> {
         let len = src.remaining();
         if len > ax_fs_ng::file::MAX_PACKET_RECORD {
@@ -359,6 +367,16 @@ fn path_for(loc: &Location) -> Cow<'static, str> {
         .map_or_else(|_| "<error>".into(), |f| Cow::Owned(f.to_string()))
 }
 
+/// Outcome of one wait for tty input under the `VTIME` policy.
+pub(crate) enum TtyWait<T> {
+    /// The wait completed with the read operation's result.
+    Ready(T),
+    /// The inter-byte timer expired before the byte target was reached.
+    TimedOut,
+    /// The wait was interrupted (signal delivery or worker teardown).
+    Interrupted,
+}
+
 /// Reads a blocking tty with a non-canonical `VTIME` timeout.
 ///
 /// `VMIN=0` starts the timer at the call; `VMIN>0` starts it only after the
@@ -366,12 +384,23 @@ fn path_for(loc: &Location) -> Cow<'static, str> {
 /// Linux's inter-byte timer. The tty layer returns available bytes without
 /// waiting for `VMIN`, so this function accumulates them until the byte target
 /// or the timeout is reached.
-fn read_tty_with_vtime(
-    file: &File,
+///
+/// `wait` blocks until the operation passed to it returns a result other than
+/// `WouldBlock` or an optional relative deadline expires. User reads resolve
+/// signals in that wait; kernel-worker reads (legacy AIO) resolve worker
+/// teardown instead.
+pub(crate) fn read_tty_with_vtime<W>(
     inner: &ax_fs_ng::File,
     dst: &mut IoDst,
     policy: TtyReadPolicy,
-) -> StarryResult<usize> {
+    mut wait: W,
+) -> StarryResult<usize>
+where
+    W: FnMut(
+        Option<Duration>,
+        &mut dyn FnMut() -> StarryResult<usize>,
+    ) -> TtyWait<StarryResult<usize>>,
+{
     // Linux's vfs_read returns 0 for a zero-length request before reaching the
     // driver. Without this check the first poll below would wait for input
     // even though the caller provided no buffer space.
@@ -379,20 +408,15 @@ fn read_tty_with_vtime(
         return Ok(0);
     }
 
-    let task = current_user_task();
     let timeout = Duration::from_millis(policy.vtime.saturating_mul(100));
 
     if policy.vmin == 0 {
-        let outcome = block_on_user_timeout(
-            &task,
-            Some(timeout),
-            poll_io(file, IoEvents::IN, false, || Ok(inner.read(&mut *dst)?)),
-        );
-        return match outcome {
-            UserWaitOutcome::Ready(Ok(n)) => Ok(n),
-            UserWaitOutcome::Ready(Err(err)) => Err(err),
-            UserWaitOutcome::TimedOut => Ok(0),
-            UserWaitOutcome::Interrupted => Err(StarryError::Interrupted),
+        let mut operation = || Ok(inner.read(&mut *dst)?);
+        return match wait(Some(timeout), &mut operation) {
+            TtyWait::Ready(Ok(n)) => Ok(n),
+            TtyWait::Ready(Err(err)) => Err(err),
+            TtyWait::TimedOut => Ok(0),
+            TtyWait::Interrupted => Err(StarryError::Interrupted),
         };
     }
 
@@ -403,26 +427,27 @@ fn read_tty_with_vtime(
         // restarts the inter-byte timer, as Linux does with `timeout = time`
         // while the minimum is still unmet.
         let deadline = (total > 0).then_some(timeout);
-        let outcome = block_on_user_timeout(
-            &task,
-            deadline,
-            poll_io(file, IoEvents::IN, false, || Ok(inner.read(&mut *dst)?)),
-        );
-        match outcome {
+        let mut operation = || Ok(inner.read(&mut *dst)?);
+        match wait(deadline, &mut operation) {
             // EOF or hangup: return what was already transferred.
-            UserWaitOutcome::Ready(Ok(0)) => return Ok(total),
-            UserWaitOutcome::Ready(Ok(read)) => {
+            TtyWait::Ready(Ok(0)) => return Ok(total),
+            TtyWait::Ready(Ok(read)) => {
                 total += read;
                 if total >= target {
                     return Ok(total);
                 }
             }
-            UserWaitOutcome::Ready(Err(err)) => return Err(err),
+            // Linux's n_tty_read returns the completed prefix once bytes have
+            // reached the user buffer; a later copy or device error must not
+            // discard the progress the caller can already observe.
+            TtyWait::Ready(Err(err)) => {
+                return if total > 0 { Ok(total) } else { Err(err) };
+            }
             // POSIX: a timed-out read returns the bytes already transferred.
-            UserWaitOutcome::TimedOut => return Ok(total),
+            TtyWait::TimedOut => return Ok(total),
             // A signal after bytes were transferred returns the partial count;
             // with no data yet the read fails with EINTR.
-            UserWaitOutcome::Interrupted => {
+            TtyWait::Interrupted => {
                 return if total > 0 {
                     Ok(total)
                 } else {
@@ -432,6 +457,28 @@ fn read_tty_with_vtime(
         }
     }
     Ok(total)
+}
+
+/// User-context wait for [`read_tty_with_vtime`]: signal delivery and the
+/// inter-byte deadline both terminate one wait.
+fn read_tty_with_vtime_user(
+    file: &File,
+    inner: &ax_fs_ng::File,
+    dst: &mut IoDst,
+    policy: TtyReadPolicy,
+) -> StarryResult<usize> {
+    let task = current_user_task();
+    read_tty_with_vtime(inner, dst, policy, |deadline, operation| {
+        match block_on_user_timeout(
+            &task,
+            deadline,
+            poll_io(file, IoEvents::IN, false, operation),
+        ) {
+            UserWaitOutcome::Ready(result) => TtyWait::Ready(result),
+            UserWaitOutcome::TimedOut => TtyWait::TimedOut,
+            UserWaitOutcome::Interrupted => TtyWait::Interrupted,
+        }
+    })
 }
 
 impl FileLike for File {
@@ -455,7 +502,7 @@ impl FileLike for File {
             && policy.vtime > 0
             && !self.nonblocking()
         {
-            return read_tty_with_vtime(self, inner, dst, policy);
+            return read_tty_with_vtime_user(self, inner, dst, policy);
         }
         if likely(self.is_blocking()) {
             Ok(inner.read(dst)?)

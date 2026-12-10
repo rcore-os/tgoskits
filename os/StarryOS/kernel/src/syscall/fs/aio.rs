@@ -10,20 +10,24 @@ use core::{
     mem::{MaybeUninit, offset_of, size_of},
     slice,
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    time::Duration,
 };
 
 use ax_fs_ng::vfs::FileFlags;
 use ax_memory_addr::{MemoryAddr, PAGE_SIZE_4K, VirtAddr, VirtAddrRange, align_up_4k};
 use ax_runtime::hal::{paging::MappingFlags, time::monotonic_time};
 use ax_std::os::arceos::task::sync::WaitQueue;
-use axpoll::IoEvents;
+use axpoll::{IoEvents, Pollable};
 use axpoll_set::PollSet;
 use linux_raw_sys::general::timespec;
 use starry_signal::SignalSet;
 
 use crate::{
     Errno, StarryError, StarryResult,
-    file::{Directory, File, FileLike, event::EventFd, get_file_like, memfd::Memfd},
+    file::{
+        Directory, File, FileLike, TtyWait, event::EventFd, get_file_like, memfd::Memfd,
+        read_tty_with_vtime,
+    },
     mm::{AddrSpace, IoVec, MappingOperation, MmPin, VmMutPtr, VmPtr},
     sync::{Mutex, RawSpinRwLock},
     syscall::signal::check_sigset_size,
@@ -31,7 +35,7 @@ use crate::{
         PidIdentityId,
         future::{
             UserWaitOutcome, block_on, block_on_user_until, monotonic_deadline_from_time,
-            poll_shared,
+            poll_shared, timeout_at,
         },
         with_blocked_signals,
     },
@@ -749,6 +753,44 @@ fn notify_resfd(resfd: &EventFd) -> crate::StarryResult<()> {
     resfd.signal_kernel(1)
 }
 
+/// Waits for tty input on an AIO worker thread.
+///
+/// `operation` retries the non-blocking read until it makes progress. The wait
+/// ends at the optional inter-byte deadline or when the AIO context starts
+/// tearing down. Linux runs a tty request through `read_iter` in the submitting
+/// context, so `io_destroy` never leaves it blocked behind a dead ring.
+fn wait_tty_read<T>(
+    context: &AioContext,
+    file: &File,
+    deadline: Option<Duration>,
+    mut operation: impl FnMut() -> StarryResult<T>,
+) -> TtyWait<StarryResult<T>> {
+    let future = poll_shared(
+        || {
+            if context.destroying.load(Ordering::Acquire) {
+                return core::task::Poll::Ready(Err(StarryError::Interrupted));
+            }
+            match operation() {
+                Ok(value) => core::task::Poll::Ready(Ok(value)),
+                Err(error) if error.is_would_block() => core::task::Poll::Pending,
+                Err(error) => core::task::Poll::Ready(Err(error)),
+            }
+        },
+        |registrar| unsafe {
+            file.register_shared(registrar, IoEvents::IN);
+            registrar.register(
+                &context.completion_wakers,
+                IoEvents::IN | IoEvents::ERR | IoEvents::HUP,
+            );
+        },
+    );
+    let deadline = deadline.map(|duration| monotonic_time().saturating_add(duration));
+    match block_on(timeout_at(deadline, future)) {
+        Ok(result) => TtyWait::Ready(result),
+        Err(_) => TtyWait::TimedOut,
+    }
+}
+
 // Execute a positioned read and copy the bytes into the original user buffer.
 fn execute_read(
     context: &AioContext,
@@ -757,7 +799,32 @@ fn execute_read(
     dst: &UserBuffer,
 ) -> StarryResult<isize> {
     let mut data = vec![0; dst.len];
-    let read = file.inner().read_at(&mut data[..], offset)?;
+    let read = if let Some(policy) = file.tty_read_policy() {
+        // A tty has no file position; Linux AIO reaches the line discipline
+        // through `read_iter`, so honor the same blocking and VMIN/VTIME
+        // semantics as a synchronous read instead of issuing one non-blocking
+        // pop that reports EAGAIN or a premature short read.
+        let mut data_slice: &mut [u8] = &mut data;
+        if file.nonblocking() {
+            file.inner().read(&mut data_slice)?
+        } else if !policy.canonical && policy.vtime > 0 {
+            read_tty_with_vtime(
+                file.inner(),
+                &mut data_slice,
+                policy,
+                |deadline, operation| wait_tty_read(context, file, deadline, operation),
+            )?
+        } else {
+            match wait_tty_read(context, file, None, || Ok(file.inner().read(&mut data_slice)?)) {
+                TtyWait::Ready(result) => result?,
+                TtyWait::Interrupted => return Err(StarryError::Interrupted),
+                // No deadline was supplied, so `timeout_at` cannot time out.
+                TtyWait::TimedOut => return Err(StarryError::TimedOut),
+            }
+        }
+    } else {
+        file.inner().read_at(&mut data[..], offset)?
+    };
     write_user_segments(&context.aspace, dst, &data[..read])?;
     Ok(read as isize)
 }
