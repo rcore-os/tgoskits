@@ -26,7 +26,7 @@ use crate::{
 mod handoff;
 mod image;
 
-use image::{ImageReader as _, Layout, parse_layout};
+use image::{Layout, parse_layout};
 
 const KEXEC_FILE_UNLOAD: u64 = 0x1;
 const KEXEC_FILE_ON_CRASH: u64 = 0x2;
@@ -251,6 +251,19 @@ fn allocate_pages(bytes: u64, alignment: u64) -> StarryResult<GlobalPage> {
         .ok_or(StarryError::NoMemory)?;
     let alignment = usize::try_from(alignment).map_err(|_| StarryError::NoMemory)?;
     GlobalPage::alloc_contiguous(pages, alignment).map_err(|_| StarryError::NoMemory)
+}
+
+/// Fills a page-rounded initrd allocation from exactly the file's byte
+/// length. The rounded tail must stay zero and must not be read as file data.
+fn read_initrd(
+    reader: &impl image::ImageReader,
+    size: u64,
+    page: &mut [u8],
+) -> StarryResult<()> {
+    let len = usize::try_from(size).map_err(|_| enoexec())?;
+    page.fill(0);
+    let dst = page.get_mut(..len).ok_or_else(enoexec)?;
+    reader.read_exact_at(0, dst)
 }
 
 fn copy_file_range(
@@ -591,7 +604,7 @@ fn load_image(
         let (file, size, lease) = open_regular_file(initrd_fd)?;
         let reader = VfsReader { file, size };
         let mut page = allocate_pages(size, PAGE_SIZE_4K as u64)?;
-        reader.read_exact_at(0, page.as_slice_mut())?;
+        read_initrd(&reader, size, page.as_slice_mut())?;
         let paddr = physical_address(&page);
         let range = someboot::boot_resources::PhysicalRange::new(paddr, size);
         drop(lease);
@@ -736,4 +749,27 @@ pub fn sys_reboot_kexec(current: &crate::task::UserTaskRef) -> StarryResult<isiz
         .take()
         .expect("kexec image slot checked under the transaction");
     handoff::commit(image)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_unaligned_initrd_and_zeroes_page_tail() {
+        let data = [0x5au8; 37];
+        let mut page = [0xffu8; 4096];
+        let reader = &data[..];
+        read_initrd(&reader, data.len() as u64, &mut page).unwrap();
+        assert_eq!(&page[..data.len()], &data);
+        assert!(page[data.len()..].iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn rejects_initrd_larger_than_the_allocation() {
+        let data = [0u8; 8];
+        let reader = &data[..];
+        let mut page = [0u8; 8];
+        assert!(read_initrd(&reader, 9, &mut page).is_err());
+    }
 }
