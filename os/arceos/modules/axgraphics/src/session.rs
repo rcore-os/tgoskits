@@ -272,6 +272,28 @@ impl DisplaySession {
         self.id
     }
 
+    /// Requests fail-closed recovery when a client can no longer reconcile
+    /// an accepted hardware transaction with its published software state.
+    ///
+    /// This closes admission, notifies the worker and returns without
+    /// waiting. It is not a stop receipt; retain uses until their matching
+    /// retirement or until [`Self::is_stopped`] succeeds.
+    pub fn stop_after_inconsistent_state(&self) {
+        let mut runtime = self.owner.control.lock();
+        let super::GpuRuntime {
+            device, boot_path, ..
+        } = &mut *runtime;
+        let BootPath::Native { events, .. } = boot_path else {
+            return;
+        };
+        if !events.lost {
+            events.lost = true;
+            device.request_native_display_stop();
+        }
+        drop(runtime);
+        kick_worker(&self.owner);
+    }
+
     /// Checks for a confirmed whole-device stop, even after operation loss.
     /// Losing a device or timing out a waiter does not set this result.
     pub fn is_stopped(&self) -> bool {
