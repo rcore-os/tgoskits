@@ -72,6 +72,34 @@ impl SlotReservation<'_> {
 }
 
 impl DirNode {
+    /// Reserves the existing slots of a cross-mount walk. Keep logical
+    /// reservations, not gate guards, while visiting gates in first-visited
+    /// order. A competing reservation fails immediately instead of waiting.
+    pub(crate) fn reserve_path_slots<'a>(
+        edges: impl Iterator<Item = (&'a DirEntry, ValidatedName<'a>, &'a DirEntry)>,
+    ) -> Result<Vec<SlotReservation<'a>>, TerminalSlotError> {
+        let mut groups: Vec<(&DirNode, Vec<_>)> = Vec::new();
+        for binding @ (parent, ..) in edges {
+            let directory = parent.as_dir().map_err(TerminalSlotError::Rejected)?;
+            if !directory.has_ordered_names() {
+                return Err(TerminalSlotError::Unsupported);
+            }
+            if let Some((_, slots)) = groups
+                .iter_mut()
+                .find(|(owner, _)| owner.shares_ordered_gate(directory))
+            {
+                slots.push(binding);
+            } else {
+                groups.push((directory, alloc::vec![binding]));
+            }
+        }
+        let mut reserved = Vec::new();
+        for (directory, bindings) in groups {
+            reserved.extend(directory.reserve_ancestor_slots(bindings.into_iter())?);
+        }
+        Ok(reserved)
+    }
+
     /// Validates the positive ancestor edges under this terminal parent's
     /// ordered gate. The observed entries keep the weak identities alive, so
     /// this step needs neither a backend lookup nor a strong cache owner.

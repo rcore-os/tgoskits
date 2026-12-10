@@ -32,8 +32,9 @@ mod anchor;
 mod namespace;
 mod terminal;
 pub use terminal::{
-    TerminalAncestor, TerminalAscent, TerminalComponent, TerminalObservation, TerminalPathScope,
-    TerminalPathStep, TerminalSlotError, TerminalStart, TerminalSymlink,
+    TerminalAncestor, TerminalAscent, TerminalComponent, TerminalMountCrossing,
+    TerminalObservation, TerminalPathScope, TerminalPathStep, TerminalSlotError, TerminalStart,
+    TerminalSymlink,
 };
 mod options;
 mod propagation;
@@ -695,14 +696,24 @@ impl Mountpoint {
     /// mount will be overridden (root mount -> mnt1 -> mnt2). We need to
     /// return `mnt2` for `mnt1.effective_mountpoint()`.
     pub(crate) fn effective_mountpoint(self: &Arc<Self>) -> Arc<Mountpoint> {
+        self.effective_mountpoint_with(|_, _| {})
+    }
+
+    fn effective_mountpoint_with(
+        self: &Arc<Self>,
+        mut selected: impl FnMut(&Arc<Self>, &Arc<Self>),
+    ) -> Arc<Self> {
         let mut mountpoint = self.clone();
-        while let Some(mount) = {
-            mountpoint
+        loop {
+            let child = mountpoint
                 .children
                 .lock()
                 .get(&MountAnchor::ROOT_KEY)
-                .cloned()
-        } {
+                .cloned();
+            let Some(mount) = child else {
+                break;
+            };
+            selected(&mountpoint, &mount);
             mountpoint = mount;
         }
         mountpoint
@@ -1041,11 +1052,24 @@ impl Location {
 
     /// Follows mounts stacked directly over this location.
     pub fn resolve_mountpoint(self) -> Self {
+        self.resolve_mountpoint_with(|_, _, _| {})
+    }
+
+    // Visit each physical edge at selection, after releasing its child-map
+    // lock. Callers needing a coherent proof must revalidate under topology.
+    fn resolve_mountpoint_with(
+        self,
+        mut selected: impl FnMut(&Arc<Mountpoint>, &ReferenceKey, &Arc<Mountpoint>),
+    ) -> Self {
         let key = self.mount_key();
-        let Some(mountpoint) = self.mountpoint.children.lock().get(&key).cloned() else {
+        let child = self.mountpoint.children.lock().get(&key).cloned();
+        let Some(mountpoint) = child else {
             return self;
         };
-        let mountpoint = mountpoint.effective_mountpoint();
+        selected(&self.mountpoint, &key, &mountpoint);
+        let mountpoint = mountpoint.effective_mountpoint_with(|parent, child| {
+            selected(parent, &MountAnchor::ROOT_KEY, child);
+        });
         let entry = mountpoint.root.clone();
         Self::new(mountpoint, entry)
     }

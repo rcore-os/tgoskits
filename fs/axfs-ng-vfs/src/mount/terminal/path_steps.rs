@@ -8,30 +8,53 @@ use alloc::{
 };
 use core::str::Split;
 
-use super::{AncestorStart, TerminalAncestor, TerminalBinding, TerminalSlotError, TerminalStart};
-use crate::{DentryPosition, Location, MountNamespace, VfsResult, path::ValidatedName};
+use super::{
+    AncestorStart, TerminalAncestor, TerminalBinding, TerminalPathBinding, TerminalSlotError,
+    TerminalStart,
+};
+use crate::{
+    DentryPosition, Location, MountNamespace, Mountpoint, VfsResult, node::ReferenceKey,
+    path::ValidatedName,
+};
 
 /// The visible result of one component lookup, with optional backing evidence.
 pub struct TerminalComponent {
     parent: Location,
     name: String,
+    backing: Location,
     visible: Location,
     ordered_backing: bool,
+    covers: Vec<ObservedMountEdge>,
 }
 
 impl TerminalComponent {
     /// Uses the normal no-follow lookup, including mount visibility. A result
     /// without backing evidence is still the selected visible object.
     pub fn lookup(parent: &Location, name: &str) -> VfsResult<Self> {
-        let name = ValidatedName::parse(name)?.as_str();
-        let visible = parent.lookup_no_follow(name)?;
-        let ordered_backing = Arc::ptr_eq(parent.mountpoint(), visible.mountpoint())
-            && visible.entry().is_ordered_backing_at(parent.entry(), name);
+        let name = ValidatedName::parse(name)?;
+        let backing = parent.wrap(parent.entry().as_dir()?.lookup(name.as_str())?);
+        let ordered_backing = backing
+            .entry()
+            .is_ordered_backing_at(parent.entry(), name.as_str());
+        let mut covers = Vec::new();
+        let visible = backing
+            .clone()
+            .resolve_mountpoint_with(|parent, key, child| {
+                if ordered_backing {
+                    covers.push(ObservedMountEdge {
+                        parent: parent.clone(),
+                        key: key.clone(),
+                        child: child.clone(),
+                    });
+                }
+            });
         Ok(Self {
             parent: parent.clone(),
-            name: name.to_owned(),
+            name: name.as_str().to_owned(),
+            backing,
             visible,
             ordered_backing,
+            covers,
         })
     }
 
@@ -47,11 +70,30 @@ impl TerminalComponent {
 
     /// Keeps this lookup's exact directory binding, without another lookup.
     pub fn into_directory_edge(self) -> Option<TerminalAncestor<'static>> {
-        (self.ordered_backing && self.visible.is_dir()).then_some(TerminalAncestor {
-            parent: self.parent,
-            name: Cow::Owned(self.name),
-            child: self.visible,
-        })
+        (self.ordered_backing && self.visible.ptr_eq(&self.backing) && self.visible.is_dir())
+            .then_some(TerminalAncestor {
+                parent: self.parent,
+                name: Cow::Owned(self.name),
+                child: self.visible,
+            })
+    }
+
+    /// Keeps this lookup's ordinary descent or its selected mount crossing.
+    /// The caller must first apply its existing crossing and search policy to
+    /// `location()`. An unsupported crossing does not change that location.
+    pub fn into_path_step(self) -> Option<TerminalPathStep<'static>> {
+        if self.covers.is_empty() {
+            return self.into_directory_edge().map(TerminalPathStep::Descend);
+        }
+        (self.ordered_backing && self.backing.is_dir() && self.visible.is_dir()).then_some(
+            TerminalPathStep::CrossMount(TerminalMountCrossing {
+                parent: self.parent,
+                name: self.name,
+                backing: self.backing,
+                visible: self.visible,
+                covers: self.covers,
+            }),
+        )
     }
 
     /// Call only when policy selects the ordinary VFS link read, never as a
@@ -64,6 +106,7 @@ impl TerminalComponent {
         scope: &'a TerminalPathScope<'a>,
     ) -> VfsResult<Option<TerminalSymlink<'a>>> {
         if !self.ordered_backing
+            || !self.visible.ptr_eq(&self.backing)
             || !Arc::ptr_eq(
                 scope.start.location().mountpoint(),
                 self.parent.mountpoint(),
@@ -85,6 +128,29 @@ impl TerminalComponent {
             link: self.visible,
             target,
         }))
+    }
+}
+
+pub(in crate::mount) struct ObservedMountEdge {
+    pub(in crate::mount) parent: Arc<Mountpoint>,
+    pub(in crate::mount) key: ReferenceKey,
+    pub(in crate::mount) child: Arc<Mountpoint>,
+}
+
+/// One downward component that selected a mount over an ordered backing
+/// directory. It retains every physical edge followed during that lookup.
+pub struct TerminalMountCrossing {
+    parent: Location,
+    name: String,
+    backing: Location,
+    visible: Location,
+    pub(in crate::mount) covers: Vec<ObservedMountEdge>,
+}
+
+impl TerminalMountCrossing {
+    fn slot(&self) -> TerminalBinding<'_> {
+        let name = ValidatedName::parse(&self.name).expect("previously validated name");
+        (&self.parent, name, &self.backing)
     }
 }
 
@@ -175,6 +241,7 @@ pub enum TerminalPathStep<'a> {
     Descend(TerminalAncestor<'a>),
     Follow(TerminalSymlink<'a>),
     Ascend(TerminalAscent),
+    CrossMount(TerminalMountCrossing),
 }
 
 /// One relative request from a namespace root or an observed selected start.
@@ -223,28 +290,40 @@ impl<'a> TerminalPathScope<'a> {
         steps: &'b [TerminalPathStep<'_>],
         terminal_parent: &Location,
         terminal_name: ValidatedName<'_>,
-    ) -> Result<Vec<TerminalBinding<'b>>, TerminalSlotError> {
+    ) -> Result<Vec<TerminalPathBinding<'b>>, TerminalSlotError> {
+        let crosses_mount = steps
+            .iter()
+            .any(|step| matches!(step, TerminalPathStep::CrossMount(_)));
+        if crosses_mount
+            && steps.iter().any(|step| {
+                matches!(
+                    step,
+                    TerminalPathStep::Follow(_) | TerminalPathStep::Ascend(_)
+                )
+            })
+        {
+            return Err(TerminalSlotError::Unsupported);
+        }
         let mut inputs = Vec::new();
         inputs.push(self.request.split('/'));
         let mut bindings = Vec::with_capacity(steps.len());
         let mut descents = Vec::new();
         let mut directory = self.start.location();
         let mut used_relative_step = false;
-        let mount = directory.mountpoint();
-        let filesystem = directory.entry().filesystem();
-        let check_binding =
-            |(parent, name, selected): TerminalBinding<'b>, directory: &Location, input| {
-                if !Arc::ptr_eq(mount, selected.mountpoint())
-                    || !core::ptr::addr_eq(filesystem, selected.entry().filesystem())
-                    || !selected.entry().has_ordered_backing_binding()
-                {
-                    return Err(TerminalSlotError::Unsupported);
-                }
-                if !parent.ptr_eq(directory) || input != Some(name.as_str()) {
-                    return Err(TerminalSlotError::Reobserve);
-                }
-                Ok(())
-            };
+        let check_binding = |(parent, name, selected): TerminalBinding<'b>,
+                             directory: &Location,
+                             input| {
+            if !Arc::ptr_eq(parent.mountpoint(), selected.mountpoint())
+                || !core::ptr::addr_eq(parent.entry().filesystem(), selected.entry().filesystem())
+                || !selected.entry().has_ordered_backing_binding()
+            {
+                return Err(TerminalSlotError::Unsupported);
+            }
+            if !parent.ptr_eq(directory) || input != Some(name.as_str()) {
+                return Err(TerminalSlotError::Reobserve);
+            }
+            Ok(())
+        };
         for step in steps {
             let input = next_name(&mut inputs);
             match step {
@@ -252,7 +331,7 @@ impl<'a> TerminalPathScope<'a> {
                     let binding = edge.slot();
                     check_binding(binding, directory, input)?;
                     descents.push(binding);
-                    bindings.push(binding);
+                    bindings.push(TerminalPathBinding::plain(binding));
                     directory = binding.2;
                 }
                 TerminalPathStep::Follow(link) => {
@@ -266,7 +345,7 @@ impl<'a> TerminalPathScope<'a> {
                     }
                     used_relative_step = true;
                     inputs.push(link.target().split('/'));
-                    bindings.push(binding);
+                    bindings.push(TerminalPathBinding::plain(binding));
                 }
                 TerminalPathStep::Ascend(ascent) => {
                     if input != Some("..") {
@@ -278,6 +357,16 @@ impl<'a> TerminalPathScope<'a> {
                     }
                     used_relative_step = true;
                     directory = binding.0;
+                }
+                TerminalPathStep::CrossMount(crossing) => {
+                    let binding = crossing.slot();
+                    check_binding(binding, directory, input)?;
+                    bindings.push(TerminalPathBinding {
+                        slot: binding,
+                        crossing: Some(crossing),
+                    });
+                    used_relative_step = true;
+                    directory = &crossing.visible;
                 }
             }
         }

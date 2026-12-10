@@ -4,7 +4,8 @@ use hashbrown::HashSet;
 
 use super::{
     Arc, HashMap, Location, MountAnchor, MountNamespace, Mountpoint, ReferenceKey,
-    TerminalSlotError, TopologyUpdate, Vec, terminal::TerminalBinding,
+    TerminalMountCrossing, TerminalSlotError, TopologyUpdate, Vec,
+    terminal::{TerminalBinding, TerminalPathBinding},
 };
 use crate::{DentryId, DentryPosition, VfsError, VfsResult};
 
@@ -26,6 +27,7 @@ impl CoverSlot {
 
 /// The direct cover slots of a selected non-mount-root backing directory.
 /// Neither the slot keys nor the absence check follow a covering mount.
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct TerminalStartCover {
     entry: DentryId,
     directory: DentryId,
@@ -34,7 +36,7 @@ pub(super) struct TerminalStartCover {
 
 pub(super) enum TerminalStartRelation<'a> {
     NamespaceRoot(&'a Arc<Mountpoint>),
-    Uncovered(TerminalStartCover),
+    Uncovered(&'a Arc<Mountpoint>, TerminalStartCover),
 }
 
 impl TerminalStartCover {
@@ -159,7 +161,7 @@ impl TerminalRelations {
         parent: &Location,
         name: &str,
         expected: Option<&Location>,
-        bindings: &[TerminalBinding<'_>],
+        bindings: &[TerminalPathBinding<'_>],
         start: Option<TerminalStartRelation<'_>>,
         topology: &mut TopologyUpdate<'_>,
     ) -> Result<Self, TerminalSlotError> {
@@ -225,11 +227,17 @@ impl TerminalRelations {
             current = containing;
         }
 
-        if let Some(TerminalStartRelation::Uncovered(start_cover)) = start {
-            if start_cover.is_covered_locked(mount) {
+        if let Some(TerminalStartRelation::Uncovered(start_mount, start_cover)) = start {
+            if !lineage.iter().any(|mount| Arc::ptr_eq(mount, start_mount))
+                || start_cover.is_covered_locked(start_mount)
+            {
                 return Err(TerminalSlotError::Reobserve);
             }
-            covers.extend(start_cover.into_slots().map(|slot| (mount.clone(), slot)));
+            covers.extend(
+                start_cover
+                    .into_slots()
+                    .map(|slot| (start_mount.clone(), slot)),
+            );
         }
 
         let terminal_name: Arc<str> = name.into();
@@ -248,7 +256,19 @@ impl TerminalRelations {
                 return Err(TerminalSlotError::Reobserve);
             }
         }
-        for &(parent, name, child) in bindings {
+        for binding in bindings {
+            if let Some(crossing) = binding.crossing {
+                Self::check_crossing_locked(
+                    crossing,
+                    binding.slot,
+                    &lineage,
+                    &mut covers,
+                    topology,
+                )?;
+                continue;
+            }
+            let (parent, name, child) = binding.slot;
+            let mount = parent.mountpoint();
             let key = child.mount_key();
             let name: Arc<str> = name.as_str().into();
             let legacy = ReferenceKey::LegacySlot(Some(parent.entry().id()), name.clone());
@@ -298,6 +318,52 @@ impl TerminalRelations {
                 .or_default() += 1;
         }
         Ok(Self { lineage, covers })
+    }
+
+    fn check_crossing_locked(
+        crossing: &TerminalMountCrossing,
+        (directory, name, backing): TerminalBinding<'_>,
+        lineage: &[Arc<Mountpoint>],
+        covers: &mut Vec<(Arc<Mountpoint>, CoverSlot)>,
+        topology: &mut TopologyUpdate<'_>,
+    ) -> Result<(), TerminalSlotError> {
+        let mut containing = directory.mountpoint();
+        let mut covered = backing.entry();
+        for (index, edge) in crossing.covers.iter().enumerate() {
+            let key = if index == 0 {
+                backing.mount_key()
+            } else {
+                MountAnchor::ROOT_KEY
+            };
+            if !Arc::ptr_eq(containing, &edge.parent)
+                || edge.key != key
+                || !lineage.iter().any(|mount| Arc::ptr_eq(mount, &edge.child))
+            {
+                return Err(TerminalSlotError::Reobserve);
+            }
+            let Some((actual_parent, anchor)) = edge.child.binding() else {
+                return Err(TerminalSlotError::Reobserve);
+            };
+            topology.keep_mount(&actual_parent);
+            if !Arc::ptr_eq(&actual_parent, containing)
+                || anchor.key() != &edge.key
+                || !anchor.covered.ptr_eq(covered)
+                || (index == 0
+                    && (anchor.directory_id() != Some(directory.entry().id())
+                        || anchor.name() != Some(name.as_str())))
+                || !containing
+                    .children
+                    .lock()
+                    .get(&edge.key)
+                    .is_some_and(|child| Arc::ptr_eq(child, &edge.child))
+            {
+                return Err(TerminalSlotError::Reobserve);
+            }
+            covers.extend(CoverSlot::at_anchor(&anchor).map(|slot| (containing.clone(), slot)));
+            containing = &edge.child;
+            covered = &edge.child.root;
+        }
+        Ok(())
     }
 }
 

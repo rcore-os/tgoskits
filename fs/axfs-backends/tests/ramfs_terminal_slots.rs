@@ -243,6 +243,109 @@ fn terminal_parent_step_reverses_the_observed_descent_and_keeps_it_reserved() {
 }
 
 #[test]
+fn terminal_crossing_reserves_the_selected_stack_and_each_filesystems_names() {
+    let root = Mountpoint::new_root(&tmpfs()).root_location();
+    let context = root.create("context", CreateSpec::Directory, ATTR).unwrap();
+    let prefix = context
+        .create("prefix", CreateSpec::Directory, ATTR)
+        .unwrap();
+    let backing = prefix.create("mnt", CreateSpec::Directory, ATTR).unwrap();
+    let alternate = root
+        .create("alternate", CreateSpec::Directory, ATTR)
+        .unwrap();
+    let middle = backing.mount(&tmpfs()).unwrap();
+    let upper = middle.root_location().mount(&tmpfs()).unwrap();
+    let sub = upper
+        .root_location()
+        .create("sub", CreateSpec::Directory, ATTR)
+        .unwrap();
+    let namespace = MountNamespace::from_location(&root);
+    let pinned = PinnedLocation::new(context.clone()).unwrap();
+    let start = namespace.observe_terminal_start(&pinned).unwrap();
+    let scope = TerminalPathScope::observed_start(start, "prefix/mnt/sub/new").unwrap();
+    let prefix_step = TerminalComponent::lookup(&context, "prefix").unwrap();
+    let picked = TerminalComponent::lookup(prefix_step.location(), "mnt").unwrap();
+    assert!(picked.location().ptr_eq(&upper.root_location()));
+    let sub_step = TerminalComponent::lookup(picked.location(), "sub").unwrap();
+    assert!(sub_step.location().ptr_eq(&sub));
+    let crossing = picked.into_path_step().unwrap();
+    assert!(matches!(&crossing, TerminalPathStep::CrossMount(_)));
+    let trace = [
+        prefix_step.into_path_step().unwrap(),
+        crossing,
+        sub_step.into_path_step().unwrap(),
+    ];
+    let observed = || namespace.terminal_observation(&sub, "new", None).unwrap();
+    let no_policy = ParentPolicy(|_: &Location, _: NodePermission| {
+        panic!("changed mount evidence or terminal slot must not reach policy")
+    });
+
+    // The same terminal directory remains reachable in the namespace,
+    // but the top layer is no longer the one selected at the old mount slot.
+    upper.move_to(&alternate).unwrap();
+    assert!(
+        root.lookup_no_follow("alternate")
+            .unwrap()
+            .lookup_no_follow("sub")
+            .unwrap()
+            .ptr_eq(&sub)
+    );
+    assert_eq!(
+        observed()
+            .with_path_steps(&scope, &trace)
+            .create_missing(ATTR, &no_policy)
+            .unwrap_err(),
+        TerminalSlotError::Reobserve,
+    );
+    assert!(matches!(
+        sub.lookup_no_follow("new"),
+        Err(VfsError::NotFound)
+    ));
+    upper.move_to(&middle.root_location()).unwrap();
+
+    // Losing the terminal race must release both earlier name reservations
+    // and the physical mount reservations.
+    sub.create("new", CreateSpec::Regular, ATTR).unwrap();
+    assert_eq!(
+        observed()
+            .with_path_steps(&scope, &trace)
+            .create_missing(ATTR, &no_policy)
+            .unwrap_err(),
+        TerminalSlotError::Reobserve,
+    );
+    context.rename("prefix", &context, "renamed").unwrap();
+    context.rename("renamed", &context, "prefix").unwrap();
+    upper.move_to(&alternate).unwrap();
+    upper.move_to(&middle.root_location()).unwrap();
+    sub.unlink("new", false).unwrap();
+
+    let during_create = ParentPolicy(|parent: &Location, _: NodePermission| {
+        assert!(parent.ptr_eq(&sub));
+        assert_eq!(upper.move_to(&alternate), Err(VfsError::ResourceBusy));
+        assert_eq!(
+            context.rename("prefix", &context, "renamed"),
+            Err(VfsError::ResourceBusy)
+        );
+        assert_eq!(
+            upper
+                .root_location()
+                .rename("sub", &upper.root_location(), "renamed"),
+            Err(VfsError::ResourceBusy)
+        );
+        Ok(())
+    });
+    let installed = observed()
+        .with_path_steps(&scope, &trace)
+        .create_missing(ATTR, &during_create)
+        .unwrap();
+    assert!(
+        installed
+            .location()
+            .ptr_eq(&sub.lookup_no_follow("new").unwrap())
+    );
+}
+
+#[test]
 fn terminal_ancestor_chain_reserves_backing_slots_and_mount_covers() {
     let filesystem = tmpfs();
     let root = Mountpoint::new_root(&filesystem).root_location();
