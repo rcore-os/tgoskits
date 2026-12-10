@@ -595,6 +595,62 @@ int main(void)
         }
     }
 
+    // 14. An active blocking read keeps its termios snapshot: a concurrent
+    //     tcsetattr waits for the read to finish (Linux termios_rwsem), so a
+    //     VMIN=0/VTIME=8 read still returns after ~800ms instead of ending as
+    //     soon as the new VMIN=0/VTIME=0 configuration takes effect.
+    drain();
+    {
+        int pipefd[2];
+        struct set_report {
+            int rc;
+            long ms;
+        };
+        if (set_cc(0, 8) != 0) {
+            check("vmin0_vtime8_tcset_waits_for_active_read", 0,
+                  "tcsetattr failed");
+        } else if (pipe(pipefd) != 0) {
+            check("vmin0_vtime8_tcset_waits_for_active_read", 0,
+                  "pipe failed");
+        } else {
+            pid_t pid = fork();
+            if (pid == 0) {
+                close(pipefd[0]);
+                usleep(200 * 1000);
+                struct timespec c0, c1;
+                clock_gettime(CLOCK_MONOTONIC, &c0);
+                int rc = set_cc(0, 0);
+                clock_gettime(CLOCK_MONOTONIC, &c1);
+                struct set_report report = {rc, elapsed_ms(&c0, &c1)};
+                ssize_t w = write(pipefd[1], &report, sizeof report);
+                (void)w;
+                _exit(0);
+            }
+            close(pipefd[1]);
+            char b[16];
+            struct timespec t0, t1;
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            ssize_t ret = read(slave_fd, b, sizeof b);
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            long read_ms = elapsed_ms(&t0, &t1);
+            struct set_report report = {-1, -1};
+            ssize_t got = read(pipefd[0], &report, sizeof report);
+            waitpid(pid, NULL, 0);
+            close(pipefd[0]);
+            struct termios after;
+            int vt = tcgetattr(slave_fd, &after) == 0 ? after.c_cc[VTIME] : -1;
+            char detail[192];
+            snprintf(detail, sizeof detail,
+                     "ret=%zd read_ms=%ld child_rc=%d child_ms=%ld vt=%d got=%zd",
+                     ret, read_ms, report.rc, report.ms, vt, got);
+            check("vmin0_vtime8_tcset_waits_for_active_read",
+                  ret == 0 && read_ms >= 650 &&
+                      got == (ssize_t)sizeof report && report.rc == 0 &&
+                      report.ms >= 400 && vt == 0,
+                  detail);
+        }
+    }
+
     if (set_cc(1, 0) != 0)
         printf("test-tty-vmin-vtime: WARN could not restore termios\n");
 
