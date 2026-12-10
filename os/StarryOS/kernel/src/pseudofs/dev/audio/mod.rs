@@ -18,7 +18,7 @@ use rdif_audio::{Config, Direction, Error, Finish, Run, StreamInfo};
 use crate::{
     Errno, StarryError, StarryResult,
     device::{DeviceDriver, DeviceNode, DeviceOpenAction},
-    file::{File as KernelFile, FileLike, IoDst, IoSrc, Kstat},
+    file::{File as KernelFile, FileLike, IoDst, IoSrc, Kstat, StatfsIdentity},
     pseudofs::{DirSchema, SimpleFs},
     sync::Mutex,
     task::{
@@ -570,6 +570,10 @@ fn transfer_count(
 }
 
 impl FileLike for AudioFile {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        self.base.statfs_identity()
+    }
+
     fn validate_write_access(&self) -> StarryResult {
         self.pcm(Direction::Playback).map(|_| ())
     }

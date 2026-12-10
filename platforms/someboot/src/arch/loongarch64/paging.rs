@@ -161,11 +161,10 @@ pub fn relocate_kernel_to_vm_code() -> ! {
 
     println!("Setting up page table...");
 
-    println!("Enabling MMU...");
-    // 配置页大小并启用 MMU
+    println!("Enabling MMU and jumping to {v_entry:#x}, sp={v_sp:#x}");
+    // SAFETY: the boot CPU owns the console and local IRQs are masked.
+    unsafe { crate::entry::begin_mmu_switch(Ok(())) };
     setup(tb.addr);
-
-    println!("MMU enabled, jumping to {v_entry:#x}, sp={v_sp:#x}");
 
     // 在跳转到虚拟地址之前完成重定位重置
     // 这样可以避免修改正在执行的代码导致的指令缓存不一致问题

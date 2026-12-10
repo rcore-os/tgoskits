@@ -10,15 +10,15 @@ use ax_memory_addr::{PhysAddr, PhysAddrRange};
 use axfs_ng_vfs::{DeviceId, NodeFlags, VfsError, VfsResult};
 use axpoll::{IoEvents, Pollable};
 use bytemuck::{AnyBitPattern, NoUninit};
-use linux_raw_sys::general::O_CLOEXEC;
+use linux_raw_sys::general::{DMA_BUF_MAGIC, O_CLOEXEC};
 
 use super::drm::{DrmUnique, DrmVersion};
 use crate::{
     StarryError, StarryResult,
     device::DeviceDriver,
     file::{
-        File as KernelFile, FileLike, IoDst, IoSrc, Kstat, add_file_like, current_fd_table,
-        dma_buf_seek,
+        File as KernelFile, FileLike, IoDst, IoSrc, Kstat, StatfsIdentity, add_file_like,
+        current_fd_table, dma_buf_seek,
         dmabuf::{ContiguousDmaBuf, resolve_contiguous_dmabuf},
         release_locks_on_close,
     },
@@ -521,6 +521,10 @@ fn task_base_addr_is_valid(address: u64, dma_range_valid: bool) -> bool {
 }
 
 impl FileLike for Card1File {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        self.base.statfs_identity()
+    }
+
     fn validate_write_access(&self) -> StarryResult {
         self.base.validate_write_access()
     }
@@ -933,6 +937,10 @@ impl ExportedGemBuffer {
 }
 
 impl FileLike for ExportedGemBuffer {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        Some(StatfsIdentity::Pseudo(DMA_BUF_MAGIC))
+    }
+
     fn seek(&self, pos: ax_io::SeekFrom) -> StarryResult<u64> {
         dma_buf_seek(self.range.size() as u64, pos)
     }

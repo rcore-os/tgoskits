@@ -218,7 +218,13 @@ pub fn rust_main(cpu_id: usize, arg: usize) -> ! {
         crate::console::ConsoleActivation::Active {
             runtime_index,
             tty_number,
-        } => info!("runtime console active: serial{runtime_index}, ttyS{tty_number}"),
+        } => {
+            info!("runtime console active: serial{runtime_index}, ttyS{tty_number}");
+            #[cfg(not(any(test, feature = "host-test")))]
+            if let Some(failure) = ax_hal::boot::deferred_boot_console_failure() {
+                warn!("{failure}");
+            }
+        }
         crate::console::ConsoleActivation::RawHal(reason) => {
             info!("no runtime console selected; keeping the HAL console: {reason:?}")
         }

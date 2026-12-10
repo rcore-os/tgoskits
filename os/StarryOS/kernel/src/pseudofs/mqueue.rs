@@ -16,12 +16,9 @@ use alloc::{borrow::Cow, boxed::Box, sync::Arc};
 use axfs_ng_vfs::{Filesystem, NodePermission, VfsError, VfsResult};
 
 use crate::{
-    ipc::mqueue::{lookup_by_short_name, registry_names},
+    ipc::mqueue::{MQUEUE_MAGIC, lookup_by_short_name, registry_names},
     pseudofs::{NodeOpsMux, SimpleDir, SimpleDirOps, SimpleFile, SimpleFs},
 };
-
-/// mqueuefs magic (Linux `MQUEUE_MAGIC`, `0x19800202`).
-const MQUEUE_MAGIC: u32 = 0x1980_0202;
 
 /// Root directory of `/dev/mqueue`: one file per registered queue.
 struct MqueueDir {

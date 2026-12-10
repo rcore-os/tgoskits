@@ -3,7 +3,7 @@ mod _macros;
 
 mod addrspace;
 mod boot;
-mod console;
+pub(crate) mod console;
 #[cfg(target_arch = "riscv32")]
 #[path = "riscv32/entry.rs"]
 mod entry;

@@ -66,6 +66,37 @@ pub(crate) fn boot_table_addr() -> usize {
         .map_or(0, |table| table.root_paddr().as_usize())
 }
 
+/// Checks every page through the address the relocated console will use.
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "riscv32",
+    target_arch = "riscv64"
+))]
+pub(crate) fn verify_uart_mapping(
+    table: &ArchPageTable<Ram>,
+    region: &super::MemoryDescriptor,
+    virt: usize,
+) -> PagingResult {
+    for offset in (0..region.size_in_bytes).step_by(super::page_size()) {
+        let address = virt
+            .checked_add(offset)
+            .ok_or_else(|| PagingError::address_overflow("early UART virtual window"))?;
+        let (phys, flags, _) = table.query(address.into())?;
+        // RISC-V without the MAE extension relies on the device's PMA.
+        let check_device = cfg!(any(target_arch = "aarch64", feature = "thead-mae"));
+        if phys.as_usize() != region.physical_start + offset
+            || !flags.read
+            || !flags.writable
+            || flags.executable
+            || flags.lower
+            || (check_device && flags.mem_attr != MemAttributes::Device)
+        {
+            return Err(PagingError::invalid_range("invalid boot UART page mapping"));
+        }
+    }
+    Ok(())
+}
+
 pub fn is_mmu_enabled() -> bool {
     <crate::arch::Arch as crate::ArchTrait>::is_mmu_enabled()
 }

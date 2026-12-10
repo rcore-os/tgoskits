@@ -4,9 +4,15 @@ use alloc::borrow::Cow;
 
 use axpoll::{ExclusiveRegistrationSink, IoEvents, Pollable, SharedRegistrationSink};
 
-use super::{FileLike, epoll::Epoll};
+use super::{FileLike, StatfsIdentity, epoll::Epoll};
 
 impl FileLike for Epoll {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        Some(StatfsIdentity::Pseudo(
+            linux_raw_sys::general::ANON_INODE_FS_MAGIC,
+        ))
+    }
+
     fn validate_write_access(&self) -> crate::StarryResult {
         Err(crate::StarryError::InvalidInput)
     }

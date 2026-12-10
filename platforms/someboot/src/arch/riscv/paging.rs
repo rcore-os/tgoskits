@@ -1,18 +1,22 @@
 use core::arch::asm;
 
-use num_align::NumAlign;
-use page_table_generic::MapConfig;
+use page_table_generic::{MapConfig, PagingResult};
 
 use crate::{
     console::print_mapping,
-    mem::{__kimage_va, __va, MB, MemAttributes, PteConfig, cpu_area_phys_to_virt},
+    mem::{
+        __io, __kimage_va, __va, MemAttributes, MemoryDescriptor, PteConfig, cpu_area_phys_to_virt,
+        mmu::verify_uart_mapping,
+    },
     smp::PerCpuMeta,
 };
 
-pub fn enable_mmu() -> ! {
-    if let Err(err) = setup_page_table() {
-        panic!("failed to setup RISC-V page table: {err:?}");
-    }
+pub fn enable_mmu(early_mmio: Option<MemoryDescriptor>) -> ! {
+    let uart_mapping = setup_page_table(early_mmio).unwrap_or_else(|error| {
+        crate::entry::abort_boot(format_args!(
+            "failed to set up the RISC-V boot page table: {error}"
+        ))
+    });
 
     let mmu_entry_phys = super::entry::mmu_entry as *const () as usize;
     // The primary record remains on the dedicated linker boot stack. The
@@ -23,11 +27,11 @@ pub fn enable_mmu() -> ! {
     let v_entry = __kimage_va(mmu_entry_phys) as usize;
 
     println!("MMU Entry point at physical address: {:#x}", mmu_entry_phys);
-    println!("Enabling MMU...");
+    println!("Enabling MMU and jumping to {v_entry:#x}, sp={v_sp:#x}");
 
+    // SAFETY: the boot CPU owns the console and local interrupts are masked.
+    unsafe { crate::entry::begin_mmu_switch(uart_mapping) };
     super::write_satp(crate::mem::mmu::boot_table_addr());
-
-    println!("MMU enabled, jumping to {v_entry:#x}, sp={v_sp:#x}");
 
     unsafe {
         asm!(
@@ -74,10 +78,11 @@ pub fn enable_mmu_secondary(cpu_boot_info_paddr: usize) -> ! {
     }
 }
 
-fn setup_page_table() -> anyhow::Result<()> {
+fn setup_page_table(early_mmio: Option<MemoryDescriptor>) -> PagingResult<PagingResult> {
     println!("Mapping early memory regions...");
 
-    let k_start = crate::mem::kimage_range().start;
+    let kimage = crate::mem::kimage_mapping_range();
+    let k_start = kimage.start;
     let mut table = crate::mem::mmu::new_boot_table();
 
     let ram_pte = PteConfig {
@@ -88,12 +93,10 @@ fn setup_page_table() -> anyhow::Result<()> {
         ..Default::default()
     };
 
-    for memory in crate::fdt::memories() {
+    // Exclude device pages from both normal-memory aliases.
+    for memory in crate::mem::ram_without_mmio(crate::fdt::memories(), early_mmio.as_ref()) {
         let start = memory.start;
         let size = memory.len();
-        if size == 0 {
-            continue;
-        }
 
         print_mapping("Ram", start, start, size);
 
@@ -121,7 +124,8 @@ fn setup_page_table() -> anyhow::Result<()> {
     }
 
     let v_start = __kimage_va(k_start) as usize;
-    let size = crate::mem::kimage_range().len().align_up(2 * MB);
+    // Map only owned image pages; the next page may belong to the UART.
+    let size = kimage.len();
 
     if !is_ram_alias(v_start, k_start) {
         print_mapping("KImage", v_start, k_start, size);
@@ -163,6 +167,31 @@ fn setup_page_table() -> anyhow::Result<()> {
         })?;
     }
 
+    let uart_mapping = early_mmio.map_or(Ok(()), |region| {
+        let start = region.physical_start;
+        let io_vaddr = __io(start) as usize;
+        // Both ordinary RAM aliases excluded these pages. If the second
+        // mapping fails, the first remains an NX device alias and is unused.
+        for vaddr in core::iter::once(start).chain((io_vaddr != start).then_some(io_vaddr)) {
+            table.map(&MapConfig {
+                vaddr: vaddr.into(),
+                paddr: start.into(),
+                size: region.size_in_bytes,
+                pte: PteConfig {
+                    read: true,
+                    writable: true,
+                    mem_attr: MemAttributes::Device,
+                    ..Default::default()
+                },
+                allow_huge: false,
+                flush: false,
+            })?;
+            verify_uart_mapping(&table, &region, vaddr)?;
+            print_mapping("Console", vaddr, start, region.size_in_bytes);
+        }
+        Ok(())
+    });
+
     let tb_addr = table.root_paddr();
     println!(
         "Boot page table at physical address: {:#x}",
@@ -171,7 +200,7 @@ fn setup_page_table() -> anyhow::Result<()> {
 
     crate::mem::mmu::set_boot_table(table);
 
-    Ok(())
+    Ok(uart_mapping)
 }
 
 fn is_ram_alias(vaddr: usize, paddr: usize) -> bool {

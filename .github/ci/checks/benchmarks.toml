@@ -18,7 +18,7 @@ cache_key = ""
 resource_group = "orangepi-5-plus"
 timeout_minutes = 90
 command = '''
-# Both guests and the Linux benchmark initramfs come from the board bundle.
+# The board archive provides the guest artifacts. Linux boots from the SD-card root filesystem.
 echo "==> axvisor OrangePi 5 Plus IVSHMEM Linux-Zephyr roundtrip"
 cargo xtask axvisor test board --board orangepi-5-plus-ivshmem-benchmark
 '''

@@ -323,8 +323,10 @@ cfg_select! {
         fn prime_entry() -> ! {
             // The runtime entry publishes boot-owned state before enabling IRQs.
             ax_cpu::interrupt::disable_irqs();
-            fdt::setup_earlycon();
-            let _ = acpi::earlycon::acpi_setup_earlycon();
+            // SAFETY: the primary reached its final stack and mappings, and
+            // relocation and the architecture's transition barriers are done.
+            unsafe { console::finish_relocation() };
+            println!("MMU ok...");
             #[cfg(target_arch = "aarch64")]
             arch::prepare_power();
 

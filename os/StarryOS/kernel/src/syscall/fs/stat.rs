@@ -4,18 +4,20 @@ use core::{
 };
 
 use ax_fs_ng::vfs::current_fs_context;
+use ax_memory_addr::PAGE_SIZE_4K;
 use axfs_ng_vfs::{AtimePolicy, Location, MountFlags};
 use linux_raw_sys::general::{
     __kernel_fsid_t, AT_EACCESS, AT_EMPTY_PATH, AT_NO_AUTOMOUNT, AT_STATX_SYNC_TYPE,
-    AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, CAP_DAC_READ_SEARCH, R_OK, S_IFBLK, S_IFCHR, S_IFDIR,
-    S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK, STATX__RESERVED, W_OK, X_OK, stat, statfs, statx,
+    AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, CAP_DAC_READ_SEARCH, NAME_MAX, R_OK, S_IFBLK, S_IFCHR,
+    S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK, STATX__RESERVED, W_OK, X_OK, stat,
+    statfs, statx,
 };
 
 use crate::{
     Errno, StarryError, StarryResult,
     file::{
-        Directory, File, ResolveAtResult, get_file_like, memfd::Memfd, metadata_to_kstat,
-        resolve_at, resolve_at_checked, resolve_fd,
+        ResolveAtResult, StatfsIdentity, get_file_like, metadata_to_kstat, resolve_at,
+        resolve_at_checked, resolve_fd,
     },
     mm::{UserPtr, VmMutPtr, VmPtr, vm_load_path_string},
 };
@@ -31,6 +33,9 @@ const ST_NOSUID: u32 = 1 << 1;
 const ST_NODEV: u32 = 1 << 2;
 
 const ST_NOEXEC: u32 = 1 << 3;
+
+// Linux include/linux/statfs.h: f_flags is populated.
+const ST_VALID: u32 = 0x20;
 
 const ST_NOATIME: u32 = 1 << 10;
 
@@ -298,19 +303,40 @@ fn statfs(loc: &Location) -> StarryResult<statfs> {
     result.f_bavail = stat.blocks_available as _;
     result.f_files = stat.file_count as _;
     result.f_ffree = stat.free_file_count as _;
-    // TODO: fsid
-    result.f_fsid = __kernel_fsid_t {
-        val: [0, loc.mountpoint().device() as _],
-    };
+    result.f_fsid = device_fsid(loc.mountpoint().device());
     result.f_namelen = stat.name_length as _;
     result.f_frsize = stat.fragment_size as _;
     result.f_flags = statfs_mount_flags(loc) as _;
     Ok(result)
 }
 
+fn device_fsid(device: u64) -> __kernel_fsid_t {
+    __kernel_fsid_t {
+        val: [0, device as _],
+    }
+}
+
+fn pseudo_statfs(magic: u32, fsid: __kernel_fsid_t) -> statfs {
+    // These filesystems have no storage accounting.
+    statfs {
+        f_type: magic as _,
+        f_bsize: PAGE_SIZE_4K as _,
+        f_blocks: 0,
+        f_bfree: 0,
+        f_bavail: 0,
+        f_files: 0,
+        f_ffree: 0,
+        f_fsid: fsid,
+        f_namelen: NAME_MAX as _,
+        f_frsize: PAGE_SIZE_4K as _,
+        f_flags: ST_VALID as _,
+        f_spare: [0; 4],
+    }
+}
+
 fn statfs_mount_flags(loc: &Location) -> u32 {
     let options = loc.mountpoint().mount_options();
-    let mut statfs_flags = 0;
+    let mut statfs_flags = ST_VALID;
     for (flag, abi_bit) in [
         (MountFlags::NO_SUID, ST_NOSUID),
         (MountFlags::NO_DEV, ST_NODEV),
@@ -356,21 +382,23 @@ pub fn sys_fstatfs(
     debug!("sys_fstatfs <= fd: {fd}");
 
     let file_like = get_file_like(fd)?;
-    let location = if let Some(directory) = file_like.downcast_ref::<Directory>() {
-        directory.inner()
-    } else if let Some(file) = file_like.downcast_ref::<File>() {
-        file.inner().location()
-    } else if let Some(file) = file_like
-        .downcast_ref::<crate::file::Pipe>()
-        .and_then(crate::file::Pipe::named_file)
-    {
-        file.inner().location()
-    } else if let Some(memfd) = file_like.downcast_ref::<Memfd>() {
-        memfd.inner().inner().location()
-    } else {
-        return Err(StarryError::InvalidInput);
+    let result = match file_like.statfs_identity() {
+        Some(StatfsIdentity::Mounted(location)) => statfs(location)?,
+        Some(StatfsIdentity::Pseudo(magic)) => {
+            // Device-backed fsids leave the first word zero.
+            pseudo_statfs(
+                magic,
+                __kernel_fsid_t {
+                    val: [magic.cast_signed(), 0],
+                },
+            )
+        }
+        Some(StatfsIdentity::PseudoWithDevice { magic, device }) => {
+            pseudo_statfs(magic, device_fsid(device))
+        }
+        None => return Err(Errno::ENOSYS.into()),
     };
-    write_statfs(current, buf, statfs(location)?)?;
+    write_statfs(current, buf, result)?;
     Ok(0)
 }
 

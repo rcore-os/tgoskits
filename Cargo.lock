@@ -8037,7 +8037,6 @@ version = "0.7.8"
 dependencies = [
  "bitflags 2.13.2",
  "heapless",
- "log",
  "rdif-serial",
  "thiserror 2.0.21",
  "tock-registers 0.10.1",

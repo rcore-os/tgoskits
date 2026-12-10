@@ -118,7 +118,7 @@ use self::{
 use crate::{
     StarryError, StarryResult,
     ebpf::{error::BpfResultExt, transform::EbpfKernelAuxiliary},
-    file::{FileLike, Kstat, add_file_like, get_file_like},
+    file::{FileLike, Kstat, StatfsIdentity, add_file_like, get_file_like},
     mm::{SharedMapping, VmBytesMut},
     sync::{Mutex, RawSpinLock},
 };
@@ -721,6 +721,12 @@ impl Pollable for PerfEvent {
 }
 
 impl FileLike for PerfEvent {
+    fn statfs_identity(&self) -> Option<StatfsIdentity<'_>> {
+        Some(StatfsIdentity::Pseudo(
+            linux_raw_sys::general::ANON_INODE_FS_MAGIC,
+        ))
+    }
+
     fn validate_write_access(&self) -> StarryResult {
         Err(StarryError::Unsupported)
     }
