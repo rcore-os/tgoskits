@@ -10,12 +10,12 @@ core::cfg_select! {
         pub(crate) use aarch64 as current;
     }
     target_arch = "riscv64" => {
-        pub(crate) mod riscv64;
-        pub(crate) use riscv64 as current;
+        pub(crate) mod riscv;
+        pub(crate) use riscv::riscv64 as current;
     }
     target_arch = "riscv32" => {
-        pub(crate) mod riscv32;
-        pub(crate) use riscv32 as current;
+        pub(crate) mod riscv;
+        pub(crate) use riscv::riscv32 as current;
     }
     target_arch = "loongarch64" => {
         pub(crate) mod loongarch64;

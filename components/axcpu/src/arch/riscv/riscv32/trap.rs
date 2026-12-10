@@ -12,13 +12,10 @@ use riscv::{
 
 #[cfg(kernel_tls)]
 use super::local_state::{CPU_ENTRY_SCRATCH0_OFFSET, CPU_ENTRY_SCRATCH1_OFFSET};
+use super::local_state::{CPU_KERNEL_STACK_POINTER_OFFSET, CPU_USER_TRAP_FRAME_OFFSET};
 #[cfg(not(kernel_tls))]
 use super::local_state::{THREAD_SCRATCH0_OFFSET, THREAD_SCRATCH1_OFFSET};
-use super::{
-    context::TrapFrame,
-    local_state::{CPU_KERNEL_STACK_POINTER_OFFSET, CPU_USER_TRAP_FRAME_OFFSET},
-};
-use crate::{TrapOrigin, trap::PageFaultFlags};
+use crate::{TrapOrigin, arch::current::context::TrapFrame, trap::PageFaultFlags};
 
 /// Untrusted register image produced and consumed by trap assembly.
 #[repr(transparent)]

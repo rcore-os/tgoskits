@@ -21,9 +21,13 @@ pub fn address_space_tag_capacity() -> u32 {
     let irq = crate::interrupt::irqs_enabled();
     crate::interrupt::disable_irqs();
     let original = satp::read();
+    #[cfg(target_arch = "riscv32")]
+    const ASID_PROBE: usize = 0x1ff;
+    #[cfg(target_arch = "riscv64")]
+    const ASID_PROBE: usize = u16::MAX as usize;
     // SAFETY: the original root and mode remain installed; only the ASID field
     // is probed and the complete register is restored below.
-    unsafe { satp::set(original.mode(), u16::MAX as usize, original.ppn()) };
+    unsafe { satp::set(original.mode(), ASID_PROBE, original.ppn()) };
     let mask = satp::read().asid();
     // SAFETY: restore the exact architectural mode, ASID, and root preimage.
     unsafe { satp::set(original.mode(), original.asid(), original.ppn()) };

@@ -1,22 +1,12 @@
-#[macro_use]
-mod macros;
-
 pub(crate) mod context;
-mod local_state;
 pub(crate) mod trap;
-
-pub mod asm;
-pub(crate) mod boot;
 
 pub(crate) mod paging;
 
+pub(crate) use super::{asm, barrier, boot, cache, interrupt, local_state, registers};
+
 #[cfg(feature = "uspace")]
 pub mod uspace;
-
-pub(crate) mod barrier;
-pub(crate) mod cache;
-pub(crate) mod interrupt;
-pub(crate) mod registers;
 
 pub(crate) mod timer;
 
@@ -26,9 +16,9 @@ pub(crate) const TLB_RANGE_PAGE_LIMIT: usize = 64;
 pub(crate) mod capability;
 
 #[cfg(feature = "virtualization")]
-compile_error!("riscv32 ax-cpu backend does not implement the hypervisor extension");
+pub(crate) mod virtualization;
 
-mod entry;
+pub(crate) mod entry;
 
 // Legacy RISC-V fixups use a section base; the other formats use each field.
 #[cfg(feature = "exception-table")]
