@@ -41,19 +41,6 @@ const RGA_BUFFER_POOL_SIZE_MAX: u32 = 40;
 /// (`RGA_TASK_NUM_MAX` in the RGA3 UAPI).
 const RGA_TASK_NUM_MAX: u32 = 256;
 
-/// A buffer imported via `RGA_IOC_IMPORT_BUFFER`. Stores the physical address, the byte
-/// length (for bounds-checking planes before an MMU-off DMA), and, when imported from a
-/// dma-buf fd, keeps the backing allocation alive until release.
-struct ImportedBuf {
-    phys_addr: u64,
-    /// Byte length of the imported buffer. `u64::MAX` for a raw `RGA_PHYSICAL_ADDRESS` import
-    /// (CAP_SYS_RAWIO): unbounded, the privileged caller owns the range.
-    len: u64,
-    /// `Some` when imported from a dma-buf fd (RGA_DMA_BUFFER); `None` when imported as a
-    /// raw physical address (RGA_PHYSICAL_ADDRESS — caller guarantees lifetime).
-    obj: Option<Arc<DmaBufFile>>,
-}
-
 /// `/dev/rga` device node. Shared across every open, so it holds **no** per-open state:
 /// each open is served by its own [`RgaFile`]. The node only exists so the VFS has a
 /// `Device` to route opens through (see [`open_rga_file`]) and so hardware/global state can
@@ -119,7 +106,7 @@ struct RgaFile {
     /// Backing file: keeps the node alive and serves the trivial `FileLike` methods.
     base: KernelFile,
     /// Handles assigned by `RGA_IOC_IMPORT_BUFFER`, keyed by handle id (this open's namespace).
-    handle_table: RawSpinLock<BTreeMap<u32, ImportedBuf>>,
+    handle_table: RawSpinLock<BTreeMap<u32, Arc<DmaBufFile>>>,
     next_handle: RawSpinLock<u32>,
     /// Requests created by `RGA_IOC_REQUEST_CREATE`, keyed by request id. An entry's presence
     /// marks the id as live; the `Vec` holds tasks staged via `RGA_IOC_REQUEST_CONFIG`.
@@ -140,7 +127,7 @@ impl RgaFile {
 
     /// Allocate a unique non-zero handle for this open and insert the entry in one critical
     /// section.
-    fn alloc_handle(&self, entry: ImportedBuf) -> StarryResult<u32> {
+    fn alloc_handle(&self, entry: Arc<DmaBufFile>) -> StarryResult<u32> {
         let mut table = self.handle_table.lock();
         let mut next = self.next_handle.lock();
         for _ in 0..=u32::MAX {
@@ -155,10 +142,8 @@ impl RgaFile {
         Err(StarryError::NoMemory)
     }
 
-    /// Resolve a buffer address, returning the phys addr, its byte length (for bounds checks),
-    /// and (for dma-buf-backed buffers) the `Arc<DmaBufFile>` that must stay alive for the
-    /// operation's duration. The shared `/dev/dma_heap` allocator is DMA-coherent, so no cache
-    /// maintenance is required.
+    /// Resolve a file or imported handle to owned backing for the duration
+    /// of a submission. No userspace-supplied address enters a DMA command.
     fn resolve_buf(
         &self,
         raw: u64,
@@ -167,22 +152,18 @@ impl RgaFile {
         if raw == 0 {
             return Ok((0, 0, None));
         }
-        if handle_flag {
-            let handle = raw as u32;
-            let table = self.handle_table.lock();
-            let entry = table.get(&handle).ok_or(StarryError::BadFileDescriptor)?;
-            // Clone the Arc so the dma-buf stays alive across submit+poll even if a concurrent
-            // RELEASE_BUFFER removes the table entry mid-op. RGA_PHYSICAL_ADDRESS entries carry
-            // None — the caller owns coherency for raw phys imports.
-            Ok((entry.phys_addr, entry.len, entry.obj.clone()))
+        let obj = if handle_flag {
+            let handle = u32::try_from(raw).map_err(|_| StarryError::BadFileDescriptor)?;
+            self.handle_table
+                .lock()
+                .get(&handle)
+                .cloned()
+                .ok_or(StarryError::BadFileDescriptor)?
         } else {
-            // Legacy path: raw value is a dma-buf fd.
-            let obj =
-                resolve_contiguous_dmabuf(raw as c_int).ok_or(StarryError::BadFileDescriptor)?;
-            let phys = obj.phys_base() as u64;
-            let len = obj.size() as u64;
-            Ok((phys, len, Some(obj)))
-        }
+            let fd = c_int::try_from(raw).map_err(|_| StarryError::BadFileDescriptor)?;
+            resolve_contiguous_dmabuf(fd).ok_or(StarryError::BadFileDescriptor)?
+        };
+        Ok((obj.phys_base() as u64, obj.size() as u64, Some(obj)))
     }
 
     fn handle_blit_sync(&self, current: &UserTaskRef, arg: usize) -> StarryResult<usize> {
@@ -427,35 +408,14 @@ impl RgaFile {
 
             let entry = match ext.r#type {
                 librga_abi::RGA_DMA_BUFFER => {
-                    let obj = resolve_contiguous_dmabuf(ext.memory as c_int)
-                        .ok_or(StarryError::BadFileDescriptor)?;
-                    ImportedBuf {
-                        phys_addr: obj.phys_base() as u64,
-                        len: obj.size() as u64,
-                        obj: Some(obj),
-                    }
+                    let fd = c_int::try_from(ext.memory)
+                        .map_err(|_| StarryError::BadFileDescriptor)?;
+                    resolve_contiguous_dmabuf(fd).ok_or(StarryError::BadFileDescriptor)?
                 }
+                // CAP_SYS_RAWIO does not establish an allocation owner,
+                // bounds, or a lifetime for a raw address.
                 librga_abi::RGA_PHYSICAL_ADDRESS => {
-                    // A raw physical address bypasses all buffer bookkeeping: the RGA DMA
-                    // engine (MMU-off) will read/write whatever physical page userspace names
-                    // — kernel memory, another process's pages, anything. Gate it behind
-                    // CAP_SYS_RAWIO (the capability Linux requires for /dev/mem-class raw I/O)
-                    // so only privileged callers can use it; unprivileged code must import a
-                    // dma-buf fd, whose physical range the kernel owns and can bound. The clean
-                    // long-term fix is the dma-buf unification (see the follow-up design) which
-                    // lets every buffer arrive as an fd and removes this path entirely.
-                    if !current.as_thread().cred().has_cap_sys_rawio() {
-                        warn!(
-                            "RGA_IOC_IMPORT_BUFFER: RGA_PHYSICAL_ADDRESS requires CAP_SYS_RAWIO; \
-                             denied"
-                        );
-                        return Err(StarryError::OperationNotPermitted);
-                    }
-                    ImportedBuf {
-                        phys_addr: ext.memory,
-                        len: u64::MAX,
-                        obj: None,
-                    }
+                    return Err(StarryError::OperationNotPermitted);
                 }
                 _ => return Err(StarryError::Unsupported),
             };
