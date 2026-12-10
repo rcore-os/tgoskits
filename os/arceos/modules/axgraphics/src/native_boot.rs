@@ -1,6 +1,6 @@
 //! Owned boot display and task-context completion for the native framebuffer.
 
-use alloc::vec;
+use alloc::{boxed::Box, vec};
 use core::{num::NonZeroUsize, time::Duration};
 
 use ax_driver::display::GraphicsOwner;
@@ -8,16 +8,15 @@ use dma_api::DmaMapping;
 use rdif_display::{
     OutputId,
     transaction::{
-        self as tx, BlendMode, CommitId, CommitPolicy, Composition, ConnectionState, Crop, Damage,
-        DisplayEvent, DisplayEventSink, DisplayImageId, DisplayTransaction, LayerCapabilities,
-        LayerChange, LayerId, Mode, OperationId, OutputChange, PipelineChange, PipelineId,
-        Submission, SubmitError, SurfaceChange, SurfaceGeometry, SurfaceState,
+        self as tx, BlendMode, CommitId, CommitPolicy, Composition, ConnectionState, Crop,
+        CursorChange, Damage, DisplayEvent, DisplayEventSink, DisplayImageId, DisplayTransaction,
+        LayerCapabilities, LayerChange, LayerId, Mode, OperationId, OutputChange, PipelineChange,
+        PipelineId, Submission, SubmitError, SurfaceChange, SurfaceGeometry, SurfaceState,
     },
 };
 use rdif_image::{FourCc, ImageFormat, ImageLayout, ImageMapping, PlaneLayout, Point, Rect, Size};
 
 use super::{DisplayError, DisplayInfo, GPU_WAIT_TIMEOUT, GpuError, PixelFormat};
-use crate::{Fence, FenceFailure, FenceSignal, FenceWaitError};
 
 struct Route {
     output: OutputId,
@@ -28,16 +27,13 @@ struct Route {
 
 pub(super) enum BootPath {
     Compatibility,
-    Session(super::session::SessionEvents),
+    Native {
+        boot: Option<Box<NativeBoot>>,
+        events: super::session::SessionEvents,
+    },
     NoOutput,
-    Active(NativeBoot),
     Stopping,
     Stopped,
-}
-
-pub(super) struct ServiceProgress {
-    pub(super) timer_needed: bool,
-    pub(super) wake: Option<(FenceSignal, Result<(), FenceFailure>)>,
 }
 
 pub(super) struct NativeBoot {
@@ -45,8 +41,6 @@ pub(super) struct NativeBoot {
     image: DisplayImageId,
     pub(super) memory: DmaMapping,
     pub(super) info: DisplayInfo,
-    pending: Option<(OperationId, FenceSignal)>,
-    lost: bool,
 }
 
 impl NativeBoot {
@@ -119,8 +113,6 @@ impl NativeBoot {
                 format: PixelFormat::Xrgb8888,
                 fb_size: bytes.get(),
             },
-            pending: None,
-            lost: false,
         };
         let submission = display.submit(boot.bind()).map_err(rejection)?;
         wait_exclusive(display, submission, commit_event)?;
@@ -172,32 +164,29 @@ impl NativeBoot {
         }
     }
 
-    pub(super) fn is_live(&self) -> bool {
-        !self.lost
-    }
-
-    pub(super) fn submit(
-        &mut self,
-        owner: &mut dyn GraphicsOwner,
+    pub(super) fn transaction(
+        &self,
+        display: &dyn tx::DisplayController,
         restore: bool,
-    ) -> Result<Option<Fence>, DisplayError> {
-        if self.lost {
-            return Err(DisplayError::Io);
-        }
-        if self.pending.is_some() {
-            return Err(DisplayError::Busy);
-        }
-        let display = owner.native_display().ok_or(DisplayError::NotAvailable)?;
-        let request = if restore {
-            self.bind()
-        } else {
-            if !display.state().layers.iter().any(|layer| {
-                layer.layer == self.route.layer
-                    && matches!(layer.config, tx::LayerConfig::Surface { state, .. } if state.image == self.image)
-            }) {
-                return Ok(None);
-            }
-            DisplayTransaction {
+    ) -> Option<DisplayTransaction> {
+        if restore {
+            let mut transaction = self.bind();
+            // Restore also takes down any cursor currently routed to the
+            // boot pipeline; it must not leave another client's cursor up.
+            transaction.layers.extend(display.state().layers.iter().filter_map(|layer| {
+                match layer.config {
+                    tx::LayerConfig::Cursor { state, .. } if state.pipeline == self.route.pipeline => {
+                        Some(LayerChange::Cursor { layer: layer.layer, change: CursorChange::Hide })
+                    }
+                    _ => None,
+                }
+            }));
+            Some(transaction)
+        } else if display.state().layers.iter().any(|layer| {
+            layer.layer == self.route.layer
+                && matches!(layer.config, tx::LayerConfig::Surface { state, .. } if state.image == self.image)
+        }) {
+            Some(DisplayTransaction {
                 outputs: vec![],
                 pipelines: vec![],
                 layers: vec![LayerChange::Surface {
@@ -205,62 +194,9 @@ impl NativeBoot {
                     change: SurfaceChange::Refresh(Damage::Full),
                 }],
                 policy: CommitPolicy::Ordered,
-            }
-        };
-        match display.submit(request).map_err(rejection)? {
-            Submission::Complete(_) => Ok(None),
-            Submission::Pending(operation) => {
-                let (fence, signal) = Fence::pair();
-                self.pending = Some((operation, signal));
-                Ok(Some(fence))
-            }
-        }
-    }
-
-    /// Returns a wake action so no waiters are notified under the owner lock.
-    pub(super) fn service(&mut self, owner: &mut dyn GraphicsOwner) -> ServiceProgress {
-        let mut events = CommitEvents {
-            operation: self.pending.as_ref().map(|(operation, _)| *operation),
-            result: None,
-            lost: false,
-        };
-        if let Some(display) = owner.native_display() {
-            if display.service(&mut events).is_err() {
-                events.lost = true;
-            }
+            })
         } else {
-            events.lost = true;
-        }
-        if events.lost && !self.lost {
-            self.lost = true;
-            owner.request_native_display_stop();
-        }
-        let result = events
-            .result
-            .map(|result| result.map_err(|_| FenceFailure::Device))
-            .or_else(|| self.lost.then_some(Err(FenceFailure::DeviceLost)));
-        let wake =
-            result.and_then(|result| self.pending.take().map(|(_, signal)| (signal, result)));
-        ServiceProgress {
-            timer_needed: self.pending.is_some() || (self.lost && !owner.native_display_stopped()),
-            wake,
-        }
-    }
-}
-
-struct CommitEvents {
-    operation: Option<OperationId>,
-    result: Option<Result<(), tx::DisplayError>>,
-    lost: bool,
-}
-
-impl DisplayEventSink for CommitEvents {
-    fn publish(&mut self, event: DisplayEvent) {
-        self.lost |= matches!(event, DisplayEvent::DeviceLost);
-        if let DisplayEvent::CommitCompleted(result) = event
-            && self.operation == Some(result.operation)
-        {
-            self.result = Some(result.result.map(|_| ()));
+            None
         }
     }
 }
@@ -323,14 +259,14 @@ fn commit_event(event: DisplayEvent) -> Option<tx::Completion<CommitId, tx::Disp
     }
 }
 
-fn rejection<R>(error: SubmitError<R, tx::DisplayError>) -> DisplayError {
+pub(super) fn rejection<R>(error: SubmitError<R, tx::DisplayError>) -> DisplayError {
     match error {
         SubmitError::Busy(_) => DisplayError::Busy,
         SubmitError::Rejected { error, .. } => display_error(error),
     }
 }
 
-fn display_error(error: tx::DisplayError) -> DisplayError {
+pub(super) fn display_error(error: tx::DisplayError) -> DisplayError {
     match error {
         tx::DisplayError::Unsupported => DisplayError::Unsupported,
         tx::DisplayError::InvalidObject
@@ -342,11 +278,4 @@ fn display_error(error: tx::DisplayError) -> DisplayError {
         // claim this for an asynchronous failure.
         tx::DisplayError::DeviceLost | tx::DisplayError::Io => DisplayError::Io,
     }
-}
-
-pub(super) fn wait_commit(fence: Fence) -> Result<(), DisplayError> {
-    fence.wait(GPU_WAIT_TIMEOUT).map_err(|error| match error {
-        FenceWaitError::Timeout => GpuError::TimedOut.into(),
-        FenceWaitError::Failed(_) => DisplayError::Io,
-    })
 }

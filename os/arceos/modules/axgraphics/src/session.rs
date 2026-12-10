@@ -12,9 +12,10 @@ use core::{sync::atomic::Ordering, time::Duration};
 
 use ax_lazyinit::OnceLock;
 use rdif_display::transaction::{
-    CommitId, DisplayError, DisplayEvent, DisplayEventSink, DisplayImageId, DisplayState,
-    DisplayTopology, DisplayTransaction, ImageLayout, ImageUseId, LayerConfig, LayerId,
-    OperationId, PipelineId, PresentationInfo, Submission, SubmitError,
+    CommitId, DisplayController, DisplayError, DisplayEvent, DisplayEventSink, DisplayImageId,
+    DisplayState, DisplayTopology, DisplayTransaction, ImageLayout, ImageUseId, LayerConfig,
+    LayerId, OperationId, PipelineId, PresentationCapability, PresentationInfo, Submission,
+    SubmitError,
 };
 use virtio_gpu::render::BufferHandle;
 
@@ -68,7 +69,7 @@ impl DisplayRetirement {
 }
 
 /// A presentation subscription for one pipeline of an accepted transaction.
-/// A backend without a presentation observation never completes this slot.
+/// A commit can fail or never be presented; inspect its operation separately.
 #[must_use]
 pub struct DisplayPresentation(Arc<OnceLock<PresentationInfo>>);
 
@@ -129,6 +130,57 @@ impl SessionEvents {
                 .expect("matching result slot")
                 .call_once(|| result);
         }
+    }
+
+    pub(super) fn submit(
+        &mut self,
+        display: &mut dyn DisplayController,
+        request: DisplayTransaction,
+        presentation: Option<(PipelineId, Weak<OnceLock<PresentationInfo>>)>,
+    ) -> Result<DisplayOperation<CommitId>, SubmitError<DisplayTransaction, DisplayError>> {
+        if let Some((pipeline, _)) = presentation.as_ref() {
+            let support = display
+                .topology()
+                .pipelines
+                .iter()
+                .find(|entry| entry.id == *pipeline);
+            let error = match support.map(|entry| entry.presentation) {
+                None => Some(DisplayError::InvalidObject),
+                Some(PresentationCapability::None) => Some(DisplayError::Unsupported),
+                _ => None,
+            };
+            if let Some(error) = error {
+                return Err(SubmitError::Rejected { request, error });
+            }
+        }
+        if let Err(error) = self.reserve_commit(presentation.is_some()) {
+            return Err(SubmitError::Rejected { request, error });
+        }
+        let result = Arc::new(OnceLock::new());
+        let submission = display.submit(request)?;
+        if let Some((pipeline, observation)) = presentation {
+            self.presentation.push(PresentationWatch {
+                commit: result.clone(),
+                pipeline,
+                observation,
+            });
+        }
+        Ok(self.track(submission, result, OperationResult::Commit))
+    }
+
+    fn reserve_commit(&mut self, presentation: bool) -> Result<(), DisplayError> {
+        // Reserve bookkeeping before the hardware can accept the request.
+        self.accepted
+            .try_reserve(1)
+            .map_err(|_| DisplayError::OutOfMemory)?;
+        if presentation {
+            self.presentation
+                .retain(|watch| watch.observation.strong_count() != 0);
+            self.presentation
+                .try_reserve(1)
+                .map_err(|_| DisplayError::OutOfMemory)?;
+        }
+        Ok(())
     }
 
     pub(super) fn pending(&self) -> bool {
@@ -320,56 +372,24 @@ impl DisplaySession {
         request: DisplayTransaction,
         presentation: Option<(PipelineId, Weak<OnceLock<PresentationInfo>>)>,
     ) -> Result<DisplayOperation<CommitId>, SubmitError<DisplayTransaction, DisplayError>> {
-        let result = Arc::new(OnceLock::new());
         let mut runtime = self.owner.control.lock();
-        // Reserve before acceptance. We cannot return the request if hardware
-        // has accepted it but runtime bookkeeping ran out of space.
-        if let Err(error) = runtime.session_events().and_then(|events| {
-            events
-                .accepted
-                .try_reserve(1)
-                .map_err(|_| DisplayError::OutOfMemory)?;
-            if presentation.is_some() {
-                events
-                    .presentation
-                    .retain(|watch| watch.observation.strong_count() != 0);
-                events
-                    .presentation
-                    .try_reserve(1)
-                    .map_err(|_| DisplayError::OutOfMemory)?;
-            }
-            Ok(())
-        }) {
-            return Err(SubmitError::Rejected { request, error });
-        }
-        let Some(display) = runtime.device.native_display() else {
+        let super::GpuRuntime {
+            device, boot_path, ..
+        } = &mut *runtime;
+        let events = match boot_path.events() {
+            Ok(events) => events,
+            Err(error) => return Err(SubmitError::Rejected { request, error }),
+        };
+        let Some(display) = device.native_display() else {
             return Err(SubmitError::Rejected {
                 request,
                 error: DisplayError::Unsupported,
             });
         };
-        let submission = display.submit(request);
-        let tracked = submission.map(|value| {
-            let events = runtime.session_events().expect("stable under device lock");
-            if let Some((pipeline, observation)) = presentation {
-                events.presentation.push(PresentationWatch {
-                    commit: result.clone(),
-                    pipeline,
-                    observation,
-                });
-            }
-            events.track(value, result, OperationResult::Commit)
-        });
+        let tracked = events.submit(display, request, presentation);
         drop(runtime);
-        self.kick_worker();
+        kick_worker(&self.owner);
         tracked
-    }
-
-    fn kick_worker(&self) {
-        // An enqueue can discover terminal loss before leaving any pending
-        // job. Force one service pass even when there is no device IRQ.
-        self.owner.work_pending.store(true, Ordering::Release);
-        (*GPU_WORK_NOTIFY)();
     }
 
     pub fn release_image(
@@ -395,17 +415,30 @@ impl DisplaySession {
                 .track(value, result, OperationResult::Release)
         });
         drop(runtime);
-        self.kick_worker();
+        kick_worker(&self.owner);
         tracked
     }
 }
 
 impl super::GpuRuntime {
     fn session_events(&mut self) -> Result<&mut SessionEvents, DisplayError> {
-        match &mut self.boot_path {
-            BootPath::Session(events) if !events.lost => Ok(events),
-            BootPath::Session(_) => Err(DisplayError::DeviceLost),
+        self.boot_path.events()
+    }
+}
+
+impl BootPath {
+    fn events(&mut self) -> Result<&mut SessionEvents, DisplayError> {
+        match self {
+            Self::Native { events, .. } if !events.lost => Ok(events),
+            Self::Native { .. } => Err(DisplayError::DeviceLost),
             _ => Err(DisplayError::Unsupported),
         }
     }
+}
+
+pub(super) fn kick_worker(owner: &RegisteredGpu) {
+    // An enqueue can discover terminal loss before leaving any pending
+    // job. Force one service pass even when there is no device IRQ.
+    owner.work_pending.store(true, Ordering::Release);
+    (*GPU_WORK_NOTIFY)();
 }

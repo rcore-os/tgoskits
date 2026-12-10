@@ -170,12 +170,21 @@ pub fn init_gpu(devices: impl IntoIterator<Item = GpuRegistration>, boot_display
     let default_scanout = if !matches!(boot_display, BootDisplay::Compatibility) {
         match registration.device.select_native_display() {
             Ok(()) if matches!(boot_display, BootDisplay::NativeSession) => {
-                boot_path = BootPath::Session(session::SessionEvents::default());
+                boot_path = BootPath::Native {
+                    boot: None,
+                    events: session::SessionEvents::default(),
+                };
             }
             Ok(()) => {
                 boot_path = match native_boot::NativeBoot::create(registration.device.as_mut()) {
-                    Ok(boot) => BootPath::Active(boot),
-                    Err(DisplayError::NotAvailable) => BootPath::NoOutput,
+                    Ok(boot) => BootPath::Native {
+                        boot: Some(Box::new(boot)),
+                        events: session::SessionEvents::default(),
+                    },
+                    Err(DisplayError::NotAvailable) => BootPath::Native {
+                        boot: None,
+                        events: session::SessionEvents::default(),
+                    },
                     Err(error) => {
                         log::warn!("native boot display initialization failed: {error}");
                         registration.device.request_native_display_stop();
@@ -728,7 +737,7 @@ fn service_pending_for_access(owner: &RegisteredGpu, runtime: &mut GpuRuntime) {
 }
 
 fn service_pending(owner: &RegisteredGpu, runtime: &mut GpuRuntime) -> Result<bool, GpuError> {
-    if let BootPath::Session(events) = &runtime.boot_path {
+    if let BootPath::Native { events, .. } = &runtime.boot_path {
         // Native display service owns IRQ drainage and publishes typed results.
         return if events.lost {
             Err(GpuError::DeviceLost)
@@ -801,24 +810,52 @@ pub fn refresh_native_boot_scanout() -> Option<Result<(), DisplayError>> {
 
 fn update_native_boot_scanout(restore: bool) -> Option<Result<(), DisplayError>> {
     let owner = default_render()?;
-    let fence = {
+    let operation = {
         let mut runtime = owner.control.lock();
-        let GpuRuntime {
-            boot_path, device, ..
-        } = &mut *runtime;
-        match boot_path {
-            BootPath::Compatibility => return None,
-            BootPath::Active(boot) if GPU_WORK_NOTIFY.is_inited() => {
-                boot.submit(device.as_mut(), restore)
+        match &mut *runtime {
+            GpuRuntime {
+                boot_path: BootPath::Compatibility,
+                ..
+            } => return None,
+            GpuRuntime {
+                boot_path:
+                    BootPath::Native {
+                        boot: Some(boot),
+                        events,
+                    },
+                device,
+                ..
+            } => {
+                if !GPU_WORK_NOTIFY.is_inited() {
+                    return Some(Err(DisplayError::NotReady));
+                }
+                if events.lost {
+                    return Some(Err(DisplayError::Io));
+                }
+                let Some(display) = device.native_display() else {
+                    return Some(Err(DisplayError::NotAvailable));
+                };
+                let Some(request) = boot.transaction(display, restore) else {
+                    return Some(Ok(()));
+                };
+                // Selecting the boot image and admitting its refresh happen
+                // under the same lock, so a KMS flip cannot change the image
+                // between the check and the subsequent command.
+                events
+                    .submit(display, request, None)
+                    .map_err(native_boot::rejection)
             }
-            BootPath::Active(_) => Err(DisplayError::NotReady),
             _ => Err(DisplayError::NotAvailable),
         }
     };
-    if GPU_WORK_NOTIFY.is_inited() {
-        (*GPU_WORK_NOTIFY)();
-    }
-    Some(fence.and_then(|fence| fence.map_or(Ok(()), native_boot::wait_commit)))
+    session::kick_worker(&owner);
+    Some(operation.and_then(|operation| {
+        operation
+            .wait(GPU_WAIT_TIMEOUT)
+            .ok_or_else(|| DisplayError::from(GpuError::TimedOut))?
+            .map(|_| ())
+            .map_err(native_boot::display_error)
+    }))
 }
 
 /// Services native display completions. Pending operations and unconfirmed
@@ -837,13 +874,13 @@ pub fn service_native_display() -> bool {
     let Some(owner) = default_render() else {
         return false;
     };
-    let progress = {
+    {
         let mut runtime = owner.control.lock();
         let GpuRuntime {
             boot_path, device, ..
         } = &mut *runtime;
         match boot_path {
-            BootPath::Session(events) => {
+            BootPath::Native { events, .. } => {
                 let irq = owner.work_pending.swap(false, Ordering::AcqRel);
                 let needs_service = events.pending()
                     || device.native_display_work_pending()
@@ -851,10 +888,13 @@ pub fn service_native_display() -> bool {
                 if !irq && !needs_service {
                     return false;
                 }
+                let was_lost = events.lost;
                 if let Some(display) = device.native_display()
                     && display.service(events).is_err()
                 {
                     events.lost = true;
+                }
+                if events.lost && !was_lost {
                     device.request_native_display_stop();
                 }
                 let pending = events.pending()
@@ -862,15 +902,7 @@ pub fn service_native_display() -> bool {
                     || (events.lost && !device.native_display_stopped());
                 drop(runtime);
                 notify_completions();
-                return pending;
-            }
-            BootPath::Active(boot) => {
-                owner.work_pending.swap(false, Ordering::AcqRel);
-                let progress = boot.service(device.as_mut());
-                if !boot.is_live() && device.native_display_stopped() {
-                    *boot_path = BootPath::Stopped;
-                }
-                progress
+                pending
             }
             BootPath::Stopping => {
                 owner.work_pending.swap(false, Ordering::AcqRel);
@@ -880,15 +912,11 @@ pub fn service_native_display() -> bool {
                 if device.native_display_stopped() {
                     *boot_path = BootPath::Stopped;
                 }
-                return matches!(boot_path, BootPath::Stopping);
+                matches!(boot_path, BootPath::Stopping)
             }
-            _ => return false,
+            _ => false,
         }
-    };
-    if let Some((signal, result)) = progress.wake {
-        signal.complete(result);
     }
-    progress.timer_needed
 }
 
 /// Advances only registrations whose hard IRQ recorded pending work.
@@ -905,7 +933,7 @@ pub fn service_irq_work() -> Result<(), GpuError> {
             let mut runtime = owner.control.lock();
             if matches!(
                 runtime.boot_path,
-                BootPath::Active(_) | BootPath::Session(_) | BootPath::Stopping | BootPath::Stopped
+                BootPath::Native { .. } | BootPath::Stopping | BootPath::Stopped
             ) {
                 continue;
             }

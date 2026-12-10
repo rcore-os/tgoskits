@@ -56,9 +56,12 @@ fn boot_framebuffer(runtime: &GpuRuntime) -> Result<(DisplayInfo, &MappableBacki
 pub fn boot_framebuffer_info() -> Result<DisplayInfo, DisplayError> {
     let owner = default_render().ok_or(DisplayError::NotAvailable)?;
     let runtime = owner.control.lock();
-    if let BootPath::Active(native) = &runtime.boot_path {
-        return native
-            .is_live()
+    if let BootPath::Native {
+        boot: Some(native),
+        events,
+    } = &runtime.boot_path
+    {
+        return (!events.lost)
             .then_some(native.info)
             .ok_or(DisplayError::Io);
     }
@@ -79,8 +82,12 @@ pub unsafe fn with_boot_framebuffer(
     let owner = default_render().ok_or(DisplayError::NotAvailable)?;
     let mut runtime = owner.control.lock();
     let result = (|| {
-        if let BootPath::Active(native) = &runtime.boot_path {
-            if !native.is_live() {
+        if let BootPath::Native {
+            boot: Some(native),
+            events,
+        } = &runtime.boot_path
+        {
+            if events.lost {
                 return Err(DisplayError::Io);
             }
             let info = native.info;
