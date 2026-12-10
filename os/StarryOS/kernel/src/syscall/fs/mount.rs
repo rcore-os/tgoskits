@@ -3,7 +3,7 @@ use core::ffi::{c_char, c_void};
 
 use axfs_ng_vfs::{
     AtimePolicy, DetachedMount, Filesystem, Location, MountConfigContext, MountFlags, MountOptions,
-    MountParameter, MountRequest, Mountpoint,
+    MountParameter, MountReconfiguration, MountRequest, Mountpoint,
 };
 use axpoll::{IoEvents, Pollable};
 use linux_raw_sys::general::{
@@ -131,13 +131,56 @@ enum MountPhase {
         filesystem: Filesystem,
         source: Option<String>,
     },
-    Reconfiguring {
-        root: Location,
-        picked: bool,
-        readonly: Option<bool>,
-        tmpfs_size: Option<u64>,
-    },
+    Reconfiguring(Remount),
     Failed,
+}
+
+struct Remount {
+    root: Location,
+    readonly: Option<bool>,
+    options: Option<Box<dyn MountReconfiguration>>,
+}
+
+impl Remount {
+    fn new(root: Location) -> Self {
+        let options = ax_fs_ng::filesystem_domain()
+            .filesystem_types()
+            .find(root.filesystem().name())
+            .and_then(|ty| ty.reconfigure_context());
+        Self {
+            root,
+            readonly: None,
+            options,
+        }
+    }
+
+    fn configure_backend(&mut self, parameter: MountParameter<'_>) -> StarryResult<()> {
+        self.options
+            .as_mut()
+            .ok_or(StarryError::InvalidInput)?
+            .configure(parameter)?;
+        Ok(())
+    }
+
+    fn apply(
+        &mut self,
+        current: &crate::task::UserTaskRef,
+        mount_flags: Option<i32>,
+    ) -> StarryResult<()> {
+        crate::pseudofs::check_superblock_admin(current, &self.root)?;
+        self.root
+            .mountpoint()
+            .reconfigure_filesystem(self.readonly.take(), || {
+                if let Some(options) = &mut self.options {
+                    options.apply(&self.root)?;
+                }
+                if let Some(flags) = mount_flags {
+                    remount_legacy(self.root.mountpoint(), flags);
+                }
+                Ok(())
+            })?;
+        Ok(())
+    }
 }
 
 impl MountPhase {
@@ -161,36 +204,22 @@ impl MountPhase {
                 }
                 parameter => backend.configure(parameter)?,
             },
-            Self::Reconfiguring {
-                root,
-                readonly,
-                tmpfs_size,
-                ..
-            } => match parameter {
-                MountParameter::Flag("ro") => *readonly = Some(true),
-                MountParameter::Flag("rw") => *readonly = Some(false),
-                MountParameter::Value { key: "size", value }
-                    if root.filesystem().name() == "tmpfs" =>
-                {
-                    *tmpfs_size = Some(crate::pseudofs::parse_tmpfs_size(value)?);
-                }
-                MountParameter::Value { key: "mode", value }
-                    if root.filesystem().name() == "tmpfs" =>
-                {
-                    // Linux validates tmpfs mode on reconfiguration but keeps the existing inode mode.
-                    crate::pseudofs::parse_mode(value)?;
-                }
-                _ => return Err(StarryError::InvalidInput),
+            Self::Reconfiguring(remount) => match parameter {
+                MountParameter::Flag("ro") => remount.readonly = Some(true),
+                MountParameter::Flag("rw") => remount.readonly = Some(false),
+                parameter => remount.configure_backend(parameter)?,
             },
             _ => return Err(StarryError::ResourceBusy),
         }
         Ok(())
     }
 
-    fn create(&mut self) -> StarryResult<()> {
-        if !matches!(self, Self::Configuring { .. }) {
+    fn create(&mut self, current: &crate::task::UserTaskRef) -> StarryResult<()> {
+        let Self::Configuring { backend, .. } = self else {
             return Err(StarryError::ResourceBusy);
-        }
+        };
+        // An authority failure leaves the context in the parameter phase.
+        check_create_authority(current, backend.as_ref())?;
         let Self::Configuring {
             backend,
             source,
@@ -210,56 +239,29 @@ impl MountPhase {
     }
 
     fn reconfigure(&mut self, current: &crate::task::UserTaskRef) -> StarryResult<()> {
-        let Self::Reconfiguring {
-            root,
-            readonly,
-            picked,
-            tmpfs_size,
-        } = self
-        else {
+        let Self::Reconfiguring(remount) = self else {
             return Err(StarryError::ResourceBusy);
         };
-        // New contexts that select an existing instance or expand its writes
-        // require host superblock authority until VFS tracks its user namespace.
-        let needs_initial_admin = *picked || *readonly == Some(false) || tmpfs_size.is_some();
-        if needs_initial_admin
-            && !current
-                .as_thread()
-                .proc_data
-                .namespace_snapshot()
-                .in_initial_user_ns()
-        {
+        let result = remount.apply(current, None);
+        if result.is_err() {
             *self = Self::Failed;
-            return Err(StarryError::OperationNotPermitted);
         }
-        // A picked superblock may have open writers. Until the VFS can drain
-        // them atomically, keep its current write access on a read-only request.
-        if *picked && *readonly == Some(true) {
-            if !root.mountpoint().is_filesystem_readonly() {
-                *self = Self::Failed;
-                return Err(StarryError::OperationNotSupported);
-            }
-            *readonly = None;
-        }
-        if *readonly == Some(false)
-            && let Err(error) = root.filesystem().remount_read_write()
-        {
-            *self = Self::Failed;
-            return Err(error.into());
-        }
-        if let Some(size) = tmpfs_size.take()
-            && let Err(error) = axfs_backends::memory::MemoryFs::reconfigure_tmpfs_size(
-                root.entry(),
-                core::num::NonZeroU64::new(size),
-            )
-        {
-            *self = Self::Failed;
-            return Err(error.into());
-        }
-        if let Some(readonly) = readonly.take() {
-            root.mountpoint().set_filesystem_readonly(readonly);
-        }
+        result
+    }
+}
+
+fn check_create_authority(
+    current: &crate::task::UserTaskRef,
+    backend: &dyn MountConfigContext,
+) -> StarryResult<()> {
+    let thread = current.as_thread();
+    if (thread.cred().has_cap_sys_admin()
+        && thread.proc_data.namespace_snapshot().in_initial_user_ns())
+        || backend.permits_delegated_create()
+    {
         Ok(())
+    } else {
+        Err(StarryError::OperationNotPermitted)
     }
 }
 
@@ -347,14 +349,9 @@ pub fn sys_fspick(
     if !root.is_root_of_mount() {
         return Err(StarryError::InvalidInput);
     }
-    MountContext(Mutex::new(MountPhase::Reconfiguring {
-        root,
-        picked: true,
-        readonly: None,
-        tmpfs_size: None,
-    }))
-    .add_to_fd_table(flags & FSPICK_CLOEXEC != 0)
-    .map(|fd| fd as isize)
+    MountContext(Mutex::new(MountPhase::Reconfiguring(Remount::new(root))))
+        .add_to_fd_table(flags & FSPICK_CLOEXEC != 0)
+        .map(|fd| fd as isize)
 }
 
 pub fn sys_fsconfig(
@@ -365,16 +362,16 @@ pub fn sys_fsconfig(
     value: *const c_void,
     aux: i32,
 ) -> crate::StarryResult<isize> {
-    if !current.as_thread().cred().has_cap_sys_admin() {
-        return Err(crate::StarryError::OperationNotPermitted);
+    if fs_fd < 0 {
+        return Err(StarryError::InvalidInput);
     }
-    let context = MountContext::from_fd(fs_fd)?;
     // Copy parameters before taking the configuration lock.
     match command {
         command if command == fsconfig_command::FSCONFIG_SET_STRING as u32 => {
             if key.is_null() || value.is_null() || aux != 0 {
                 return Err(StarryError::InvalidInput);
             }
+            let context = MountContext::from_fd(fs_fd)?;
             let key = vm_load_string(current, key)?;
             let value = vm_load_string(current, value.cast())?;
             context.0.lock().configure(MountParameter::Value {
@@ -386,6 +383,7 @@ pub fn sys_fsconfig(
             if key.is_null() || !value.is_null() || aux != 0 {
                 return Err(StarryError::InvalidInput);
             }
+            let context = MountContext::from_fd(fs_fd)?;
             let key = vm_load_string(current, key)?;
             context.0.lock().configure(MountParameter::Flag(&key))
         }
@@ -396,9 +394,10 @@ pub fn sys_fsconfig(
             if !key.is_null() || !value.is_null() || aux != 0 {
                 return Err(StarryError::InvalidInput);
             }
+            let context = MountContext::from_fd(fs_fd)?;
             let mut phase = context.0.lock();
             if command == fsconfig_command::FSCONFIG_CMD_CREATE as u32 {
-                phase.create()
+                phase.create(current)
             } else {
                 phase.reconfigure(current)
             }
@@ -426,7 +425,7 @@ pub fn sys_fsmount(
     let mut phase = context.0.lock();
     let (filesystem, source) = match &*phase {
         MountPhase::AwaitingMount { filesystem, source } => (filesystem, source),
-        MountPhase::Reconfiguring { .. } => return Err(StarryError::ResourceBusy),
+        MountPhase::Reconfiguring(_) => return Err(StarryError::ResourceBusy),
         _ => return Err(StarryError::InvalidInput),
     };
     let mount = DetachedMount::new(
@@ -440,12 +439,7 @@ pub fn sys_fsmount(
     let root = mount.root_location();
     let fd = Directory::new_detached_mount(mount, O_PATH)?
         .add_to_fd_table(flags & FSMOUNT_CLOEXEC != 0)?;
-    *phase = MountPhase::Reconfiguring {
-        root,
-        picked: false,
-        readonly: None,
-        tmpfs_size: None,
-    };
+    *phase = MountPhase::Reconfiguring(Remount::new(root));
     Ok(fd as isize)
 }
 
@@ -553,11 +547,6 @@ pub fn sys_mount_setattr(
     attributes: *const MountAttr,
     size: usize,
 ) -> StarryResult<isize> {
-    // Linux reserves the all-zero request as a side-effect-free syscall
-    // availability probe. util-linux uses it before choosing the new mount API.
-    if flags == 0 && size == 0 {
-        return Ok(0);
-    }
     if size != MOUNT_ATTR_SIZE_VER0 || flags != AT_EMPTY_PATH {
         return Err(StarryError::InvalidInput);
     }
@@ -702,16 +691,19 @@ pub fn sys_mount(
         if !target.is_root_of_mount() {
             return Err(StarryError::InvalidInput);
         }
-        // Reconfigure the same backend before publishing VFS write access.
-        // Physical read-only devices and conflicting owners leave flags intact.
-        if flags & MS_BIND == 0 && flags & MS_RDONLY == 0 {
-            target.filesystem().remount_read_write()?;
-        }
-        let mp = target.mountpoint();
         if flags & MS_BIND == 0 {
-            mp.set_filesystem_readonly(flags & MS_RDONLY != 0);
+            let mut remount = Remount::new(target.clone());
+            remount.readonly = Some(flags & MS_RDONLY != 0);
+            if !data.is_null() {
+                let options = vm_load_string(current, data.cast())?;
+                for option in options.split(',').filter(|option| !option.is_empty()) {
+                    remount.configure_backend(MountParameter::from_legacy(option))?;
+                }
+            }
+            remount.apply(current, Some(flags))?;
+        } else {
+            remount_legacy(target.mountpoint(), flags);
         }
-        remount_legacy(mp, flags);
         return Ok(0);
     }
 
@@ -743,6 +735,7 @@ pub fn sys_mount(
         let parameters = vm_load_string(current, data.cast())?;
         backend.configure_legacy(&parameters)?;
     }
+    check_create_authority(current, backend.as_ref())?;
     let filesystem = backend.create(MountRequest {
         source: (!source.is_empty()).then_some(source.as_str()),
         readonly: flags & MS_RDONLY != 0,

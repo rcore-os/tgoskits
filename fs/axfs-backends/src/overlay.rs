@@ -173,7 +173,7 @@ fn new_overlayfs(domain: &Arc<VfsDomain>, options: OverlayOptions) -> VfsResult<
         return Err(VfsError::InvalidInput);
     }
     match (&options.upper_dir, &options.work_dir) {
-        (None, None) => {}
+        (None, None) if options.lower_dirs.len() >= 2 => {}
         (Some(upper), Some(work))
             if Arc::ptr_eq(upper.mountpoint(), work.mountpoint())
                 && !upper.is_descendant_of(work)

@@ -2,12 +2,15 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #ifndef SYS_open_tree
@@ -26,6 +29,7 @@
 #define PICK_CLOEXEC 1
 #define PICK_EMPTY_PATH 8
 #define CONFIG_SET_FLAG 0
+#define CONFIG_CREATE 6
 #define CONFIG_RECONFIGURE 7
 
 static int passed;
@@ -40,6 +44,51 @@ static void check(int condition, const char *message)
         ++failed;
         printf("FAIL: %s\n", message);
     }
+}
+
+static void check_delegated_options(void)
+{
+    int ctx = syscall(SYS_fsopen, "tmpfs", 0);
+    check(ctx >= 0, "open a context for delegated option staging");
+    if (ctx < 0)
+        return;
+    pid_t child = fork();
+    if (!child) {
+        if (setuid(65534) != 0)
+            _exit(1);
+        if (syscall(SYS_fsconfig, ctx, CONFIG_SET_FLAG, "rw", NULL, 0) < 0)
+            _exit(2);
+        if (syscall(SYS_fsconfig, ctx, CONFIG_CREATE, NULL, NULL, 0) != -1 || errno != EPERM)
+            _exit(3);
+        _exit(0);
+    }
+    int status = 0;
+    check(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0, "context fd permits staging without granting create authority");
+    check(syscall(SYS_fsconfig, ctx, CONFIG_CREATE, NULL, NULL, 0) == 0,
+          "authorized creator can commit after a rejected create");
+    close(ctx);
+}
+
+static int check_userns_mounts(const char *target)
+{
+    if (unshare(CLONE_NEWUSER | CLONE_NEWNS) < 0)
+        return 1;
+    int inherited = syscall(SYS_fspick, AT_FDCWD, target, 0);
+    if (inherited < 0)
+        return 2;
+    if (syscall(SYS_fsconfig, inherited, CONFIG_RECONFIGURE, NULL, NULL, 0) != -1 ||
+        errno != EPERM)
+        return 3;
+    close(inherited);
+    if (mount("none", target, "tmpfs", 0, NULL) < 0)
+        return 4;
+    int owned = syscall(SYS_fspick, AT_FDCWD, target, 0);
+    if (owned < 0 || syscall(SYS_fsconfig, owned, CONFIG_SET_FLAG, "ro", NULL, 0) < 0 ||
+        syscall(SYS_fsconfig, owned, CONFIG_RECONFIGURE, NULL, NULL, 0) < 0)
+        return 5;
+    close(owned);
+    return 0;
 }
 
 static void check_fspick(void)
@@ -63,18 +112,26 @@ static void check_fspick(void)
               syscall(SYS_fsconfig, ctx, CONFIG_RECONFIGURE, NULL, NULL, 0) == 0 &&
               mkdirat(root, "subdir", 0700) == 0,
               "reconfigure an existing writable filesystem");
-        int writer = openat(root, "writer", O_CREAT | O_WRONLY, 0600);
+        int writer = openat(root, "writer", O_CREAT | O_RDWR, 0600);
         check(writer >= 0, "hold an open writer on the picked filesystem");
         if (writer >= 0) {
             check(syscall(SYS_fsconfig, ctx, CONFIG_SET_FLAG, "ro", NULL, 0) == 0 &&
                   syscall(SYS_fsconfig, ctx, CONFIG_RECONFIGURE, NULL, NULL, 0) < 0 &&
-                  (errno == EBUSY || errno == EOPNOTSUPP),
+                  errno == EBUSY,
                   "read-only reconfiguration with a live writer is rejected");
             check(write(writer, "x", 1) == 1 && mkdirat(root, "after-failure", 0700) == 0,
                   "failed reconfiguration preserves write access");
             check(syscall(SYS_fsconfig, ctx, CONFIG_SET_FLAG, "rw", NULL, 0) < 0 &&
                   errno == EBUSY, "failed fscontext rejects further configuration");
+            check(ftruncate(writer, 4096) == 0, "size mapping fixture");
+            void *mapping = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, writer, 0);
             close(writer);
+            check(mapping != MAP_FAILED, "retain shared writable mapping after closing fd");
+            if (mapping != MAP_FAILED) {
+                check(mount(NULL, target, NULL, MS_REMOUNT | MS_RDONLY, NULL) == -1 &&
+                      errno == EBUSY, "legacy remount observes mapping writer");
+                check(munmap(mapping, 4096) == 0, "release last mapping writer");
+            }
         }
         int sub = syscall(SYS_fspick, root, "subdir", 0);
         check(sub < 0 && errno == EINVAL, "fspick requires a mount root");
@@ -83,11 +140,26 @@ static void check_fspick(void)
         close(ctx);
         ctx = syscall(SYS_fspick, AT_FDCWD, target, 0);
         check(ctx >= 0 && fcntl(ctx, F_GETFD) == 0 &&
-              syscall(SYS_fsconfig, ctx, CONFIG_RECONFIGURE, NULL, NULL, 0) == 0,
-              "picking the path again creates an independent context");
-        if (ctx >= 0)
+              syscall(SYS_fsconfig, ctx, CONFIG_SET_FLAG, "ro", NULL, 0) == 0 &&
+              syscall(SYS_fsconfig, ctx, CONFIG_RECONFIGURE, NULL, NULL, 0) == 0 &&
+              mkdirat(root, "readonly", 0700) == -1 && errno == EROFS,
+              "fresh context mounts read-only after all writers have closed");
+        if (ctx >= 0) {
+            check(syscall(SYS_fsconfig, ctx, CONFIG_SET_FLAG, "rw", NULL, 0) == 0 &&
+                  syscall(SYS_fsconfig, ctx, CONFIG_RECONFIGURE, NULL, NULL, 0) == 0 &&
+                  mkdirat(root, "writable", 0700) == 0,
+                  "remount writable after a successful read-only transition");
             close(ctx);
+        }
     }
+    pid_t child = fork();
+    if (!child)
+        _exit(check_userns_mounts(target));
+    int status = 0;
+    check(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+          WEXITSTATUS(status) == 0, "child user namespace reconfigures only its own superblock");
+    if (WIFEXITED(status) && WEXITSTATUS(status) != 0)
+        printf("INFO: user namespace mount check failed at step %d\n", WEXITSTATUS(status));
     if (root >= 0)
         close(root);
     check(umount(target) == 0 && rmdir(target) == 0, "release picked filesystem");
@@ -111,6 +183,7 @@ int main(void)
     ret = syscall(SYS_fsopen, "tmpfs", 0);
     expect_supported_fsopen(ret, errno);
 
+    check_delegated_options();
     check_fspick();
 
     errno = 0;

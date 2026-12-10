@@ -13,11 +13,6 @@ use crate::{file::cache::CachedFile, io_error_to_vfs_error, vfs_error_to_io_erro
 /// Bounds the kernel copy of one write to a packet node.
 pub const MAX_PACKET_RECORD: usize = 1 << 17;
 
-/// Appending through an open description may require state captured at open.
-pub trait OpenedAppendIo {
-    fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)>;
-}
-
 /// I/O selected when an operating system opens a special inode.
 pub trait OpenedFileIo: Send + Sync {
     fn len(&self) -> VfsResult<u64>;
@@ -25,25 +20,17 @@ pub trait OpenedFileIo: Send + Sync {
         self.len().map(|len| len == 0)
     }
     fn flags(&self) -> NodeFlags;
-    fn append_io(&self) -> VfsResult<&dyn OpenedAppendIo> {
-        Err(VfsError::InvalidInput)
+    /// Maximum size of an indivisible command for a zero-length control file.
+    /// Appends submit at offset zero. Oversize commands fail before input is consumed.
+    fn control_write_limit(&self) -> Option<usize> {
+        None
     }
     fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize>;
     fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize>;
     fn sync(&self, data_only: bool) -> VfsResult<()>;
 }
 
-impl OpenedAppendIo for Location {
-    fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
-        self.entry().as_file()?.append(buf)
-    }
-}
-
 impl OpenedFileIo for Location {
-    fn append_io(&self) -> VfsResult<&dyn OpenedAppendIo> {
-        Ok(self)
-    }
-
     fn len(&self) -> VfsResult<u64> {
         Location::len(self)
     }
@@ -175,8 +162,11 @@ impl FileBackend {
         mut src: impl Read + IoBuf,
         mut offset: u64,
     ) -> VfsResult<usize> {
+        if let Some(limit) = io.control_write_limit() {
+            return Self::write_control(io, src, offset, limit);
+        }
         if io.flags().contains(NodeFlags::PACKET) {
-            let record = Self::stage_record(src)?;
+            let record = Self::stage_record(src, MAX_PACKET_RECORD, VfsError::InvalidInput)?;
             return io.write_at(&record, offset);
         }
         let mut total = 0;
@@ -205,11 +195,25 @@ impl FileBackend {
         Ok(total)
     }
 
+    fn write_control(
+        io: &dyn OpenedFileIo,
+        src: impl Read + IoBuf,
+        offset: u64,
+        limit: usize,
+    ) -> VfsResult<usize> {
+        let command = Self::stage_record(src, limit, VfsError::ArgumentListTooLong)?;
+        io.write_at(&command, offset)
+    }
+
     /// Copies an entire record before its backend can change any state.
-    fn stage_record(mut src: impl Read + IoBuf) -> VfsResult<alloc::vec::Vec<u8>> {
+    fn stage_record(
+        mut src: impl Read + IoBuf,
+        limit: usize,
+        too_long: VfsError,
+    ) -> VfsResult<alloc::vec::Vec<u8>> {
         let len = src.remaining();
-        if len > MAX_PACKET_RECORD {
-            return Err(VfsError::InvalidInput);
+        if len > limit {
+            return Err(too_long);
         }
         let mut record = alloc::vec![0; len];
         src.read_exact(&mut record).map_err(io_error_to_vfs_error)?;
@@ -218,28 +222,33 @@ impl FileBackend {
 
     /// Appends `src` to the end of the file. Returns `(bytes_written, new_end)`.
     pub fn append(&self, mut src: impl Read + IoBuf) -> VfsResult<(usize, u64)> {
-        let io: &dyn OpenedFileIo = match self {
+        let location = match self {
             Self::Cached(cached) => {
                 return cached.append_with_completion(src, |written| {
                     Self::finish_cached_write(cached, written)
                 });
             }
-            Self::Opened { io, .. } => io.as_ref(),
+            Self::Opened { io, .. } => {
+                let limit = io.control_write_limit().ok_or(VfsError::InvalidInput)?;
+                return Self::write_control(io.as_ref(), src, 0, limit).map(|written| (written, 0));
+            }
             Self::Direct(location) => location,
         };
-        let append_io = io.append_io()?;
-        if io.flags().contains(NodeFlags::PACKET) {
-            let record = Self::stage_record(src)?;
-            return append_io.append(&record);
+        let file = location.entry().as_file()?;
+        if location.flags().contains(NodeFlags::PACKET) {
+            return file.append(&Self::stage_record(
+                src,
+                MAX_PACKET_RECORD,
+                VfsError::InvalidInput,
+            )?);
         }
         let mut total = 0;
-        let mut end = io.len()?;
+        let mut end = location.len()?;
         while src.remaining() > 0 {
             let chunk = src.remaining().min(ax_io::DEFAULT_BUF_SIZE);
             let written = match src
                 .write_to(&mut ax_io::write_fn(|buf| {
-                    append_io
-                        .append(buf)
+                    file.append(buf)
                         .map_err(vfs_error_to_io_error)
                         .map(|(n, offset)| {
                             end = offset;

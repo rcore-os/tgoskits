@@ -13,7 +13,7 @@ use crate::{
     StarryError,
     namespace::{CgroupNamespace, NsProxy, ROOT_CGROUP_NS},
     sync::RawSpinLock,
-    task::{PidIdentity, PidIdentityId, PidView, ProcessData, Tgid, TgidNumber, UserTaskRef},
+    task::{Cred, PidIdentity, PidIdentityId, PidView, ProcessData, Tgid, TgidNumber, UserTaskRef},
 };
 
 bitflags::bitflags! {
@@ -22,6 +22,31 @@ bitflags::bitflags! {
     pub(crate) struct MountOptions: u8 {
         const NS_DELEGATE = 1;
         const MEMORY_RECURSIVE_PROT = 2;
+    }
+}
+
+impl axfs_ng_vfs::MountReconfiguration for MountOptions {
+    fn configure(
+        &mut self,
+        parameter: axfs_ng_vfs::MountParameter<'_>,
+    ) -> axfs_ng_vfs::VfsResult<()> {
+        use axfs_ng_vfs::{MountParameter, VfsError};
+        self.insert(match parameter {
+            MountParameter::Flag("nsdelegate") => Self::NS_DELEGATE,
+            MountParameter::Flag("memory_recursiveprot") => Self::MEMORY_RECURSIVE_PROT,
+            _ => return Err(VfsError::InvalidInput),
+        });
+        Ok(())
+    }
+
+    fn apply(&mut self, _root: &axfs_ng_vfs::Location) -> axfs_ng_vfs::VfsResult<()> {
+        let namespace = crate::task::current_user_task()
+            .as_thread()
+            .proc_data
+            .namespace_snapshot();
+        apply_mount_options(&namespace, *self)?;
+        *self = Self::empty();
+        Ok(())
     }
 }
 
@@ -54,23 +79,58 @@ pub(crate) fn delegated_root(namespace: &NamespaceRef) -> Option<Arc<CgroupNode>
     .then(|| namespace.lock_irqsave().root())
 }
 
-/// Both ends of a process migration must be visible in a delegated namespace.
-pub(crate) fn check_migration(
-    namespace: &NamespaceRef,
-    source: &Arc<CgroupNode>,
-    target: &Arc<CgroupNode>,
-) -> Result<(), CgroupError> {
-    let Some(root) = delegated_root(namespace) else {
-        return Ok(());
-    };
-    for node in [source, target] {
-        if !core::iter::successors(Some(Arc::clone(node)), |node| node.parent())
-            .any(|ancestor| Arc::ptr_eq(&ancestor, &root))
-        {
-            return Err(CgroupError::NotFound);
+/// Credentials and cgroup namespace used to authorize a membership change.
+pub(crate) struct MigrationAuthority {
+    pub(crate) namespace: NamespaceRef,
+    credentials: Arc<Cred>,
+    initial_user_ns: bool,
+}
+
+impl MigrationAuthority {
+    pub(crate) fn new(current: &UserTaskRef, credentials: Arc<Cred>) -> Self {
+        let thread = current.as_thread();
+        let namespace = thread.proc_data.namespace_snapshot();
+        Self {
+            namespace: namespace.cgroup_ns.clone(),
+            credentials,
+            initial_user_ns: namespace.in_initial_user_ns(),
         }
     }
-    Ok(())
+
+    pub(crate) fn may_write_procs(&self, node: &CgroupNode) -> crate::StarryResult<()> {
+        let access = node.procs_access();
+        let cred = &self.credentials;
+        let class = access.mode >> cred.permission_class_shift(access.uid, access.gid);
+        if class & 0o2 != 0 || (self.initial_user_ns && cred.has_cap_dac_override()) {
+            Ok(())
+        } else {
+            Err(StarryError::PermissionDenied)
+        }
+    }
+
+    pub(crate) fn check_migration(
+        &self,
+        source: &Arc<CgroupNode>,
+        target: &Arc<CgroupNode>,
+    ) -> crate::StarryResult<()> {
+        let ancestors = |node: &Arc<CgroupNode>| {
+            core::iter::successors(Some(node.clone()), |node| node.parent())
+        };
+        let source_depth = ancestors(source).count();
+        let target_depth = ancestors(target).count();
+        let common = ancestors(source)
+            .skip(source_depth.saturating_sub(target_depth))
+            .zip(ancestors(target).skip(target_depth.saturating_sub(source_depth)))
+            .find_map(|(left, right)| Arc::ptr_eq(&left, &right).then_some(left))
+            .ok_or(StarryError::NotFound)?;
+        self.may_write_procs(&common)?;
+        if let Some(root) = delegated_root(&self.namespace)
+            && !ancestors(&common).any(|node| Arc::ptr_eq(&node, &root))
+        {
+            return Err(StarryError::NotFound);
+        }
+        Ok(())
+    }
 }
 
 const INTERFACE_FILES: [&str; 7] = [
@@ -108,12 +168,15 @@ pub fn begin_task(
 
 /// Reserve a process task directly in an explicit target cgroup.
 pub fn begin_process_at(
-    parent: &ProcessData,
+    current: &UserTaskRef,
     target: Arc<CgroupNode>,
     child: &Arc<PidIdentity>,
-) -> Result<CgroupForkGuard, CgroupError> {
-    let namespace = parent.namespace_snapshot();
-    parent.begin_cgroup_process_at(target, process_id(child), &namespace.cgroup_ns)
+) -> crate::StarryResult<CgroupForkGuard> {
+    let authority = MigrationAuthority::new(current, current.as_thread().cred());
+    current
+        .as_thread()
+        .proc_data
+        .begin_cgroup_process_at(target, process_id(child), &authority)
 }
 
 /// Rename one exact task generation after execve de-threading.
@@ -170,7 +233,7 @@ pub fn subtree_control_text(node: &CgroupNode) -> String {
 
 pub fn write_procs(
     current: &UserTaskRef,
-    namespace: &NamespaceRef,
+    authority: &MigrationAuthority,
     node: Arc<CgroupNode>,
     data: &[u8],
 ) -> Result<(), StarryError> {
@@ -188,8 +251,7 @@ pub fn write_procs(
     identity
         .live_data()
         .ok_or(StarryError::NoSuchProcess)?
-        .migrate_cgroup(node, namespace)
-        .map_err(StarryError::from)
+        .migrate_cgroup(node, authority)
 }
 
 pub fn write_subtree_control(node: &CgroupNode, data: &[u8]) -> Result<(), StarryError> {

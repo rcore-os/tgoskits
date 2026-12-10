@@ -6,6 +6,8 @@
 #include <string.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <linux/mount.h>
 #include <unistd.h>
 
 #define CGROUP_PROBE_PATH "/tmp/starrynixos-cgroup2"
@@ -58,6 +60,25 @@ static void check_pid1(void)
     }
 }
 
+static void check_cgroup2_options(int delegate, int recursive)
+{
+    FILE *mounts = fopen("/proc/self/mountinfo", "r");
+    check(mounts != NULL, "open mountinfo for cgroup2 options");
+    if (mounts == NULL)
+        return;
+    char line[1024];
+    int found = 0;
+    while (fgets(line, sizeof(line), mounts)) {
+        if (strstr(line, " " CGROUP_PROBE_PATH " ") && strstr(line, " - cgroup2 ")) {
+            found = (strstr(line, ",nsdelegate") != NULL) == delegate &&
+                    (strstr(line, ",memory_recursiveprot") != NULL) == recursive;
+            break;
+        }
+    }
+    fclose(mounts);
+    check(found, "mountinfo reflects committed cgroup2 options");
+}
+
 static void check_cgroup2(void)
 {
     char content[256];
@@ -85,21 +106,20 @@ static void check_cgroup2(void)
     if (invalid == 0) {
         umount2(CGROUP_PROBE_PATH, 0);
     }
-    FILE *mounts = fopen("/proc/self/mountinfo", "r");
-    check(mounts != NULL, "open mountinfo for cgroup2 options");
-    if (mounts != NULL) {
-        char line[1024];
-        int found = 0;
-        while (fgets(line, sizeof(line), mounts)) {
-            if (strstr(line, " " CGROUP_PROBE_PATH " ") &&
-                strstr(line, " - cgroup2 ") && strstr(line, ",nsdelegate") &&
-                strstr(line, ",memory_recursiveprot")) {
-                found = 1;
-                break;
-            }
-        }
-        fclose(mounts);
-        check(found, "failed mount preserves the active cgroup2 options");
+    check_cgroup2_options(1, 1);
+    check(mount(NULL, CGROUP_PROBE_PATH, NULL, MS_REMOUNT, "memory_recursiveprot") == 0,
+          "replace cgroup2 options with legacy remount");
+    check_cgroup2_options(0, 1);
+    fd = syscall(SYS_fspick, AT_FDCWD, CGROUP_PROBE_PATH, FSPICK_CLOEXEC);
+    check(fd >= 0, "pick cgroup2 for reconfiguration");
+    if (fd >= 0) {
+        check(syscall(SYS_fsconfig, fd, FSCONFIG_SET_FLAG, "nsdelegate", NULL, 0) == 0,
+              "stage cgroup2 option");
+        check_cgroup2_options(0, 1);
+        check(syscall(SYS_fsconfig, fd, FSCONFIG_CMD_RECONFIGURE, NULL, NULL, 0) == 0,
+              "commit cgroup2 options");
+        close(fd);
+        check_cgroup2_options(1, 0);
     }
 
     errno = 0;

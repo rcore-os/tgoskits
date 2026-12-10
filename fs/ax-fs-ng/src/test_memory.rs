@@ -3,7 +3,7 @@ use core::num::NonZeroU64;
 
 use axfs_ng_vfs::{FileNode, FileRangeOperation, Filesystem, TypeMap, VfsResult};
 pub use axfs_ramfs::MemoryFs;
-use axfs_ramfs::{FileStorage, MemoryKind, QuotaCharge};
+use axfs_ramfs::{FileStorage, MemoryKind, MemoryPageQuota};
 
 use crate::{file::ResidentPages, filesystem_domain};
 
@@ -36,8 +36,8 @@ pub fn ramfs() -> Filesystem {
     MemoryFs::create(filesystem_domain(), MemoryKind::Ramfs, resident_file).0
 }
 
-fn resident_file(quota: QuotaCharge, data: &mut TypeMap) -> Box<dyn FileStorage> {
-    let pages = ResidentPages::new(move |old, new| quota.resize(old, new));
+fn resident_file(quota: MemoryPageQuota, data: &mut TypeMap) -> Box<dyn FileStorage> {
+    let pages = ResidentPages::new(quota);
     data.insert(pages.clone());
     Box::new(ResidentFile(pages))
 }

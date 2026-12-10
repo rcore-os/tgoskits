@@ -104,6 +104,7 @@ fn task_error_to_io_error(error: TaskError) -> IoError {
 fn vfs_error_to_io_error(error: VfsError) -> IoError {
     match error {
         VfsError::AlreadyExists => IoError::AlreadyExists,
+        VfsError::ArgumentListTooLong => IoError::ArgumentListTooLong,
         VfsError::BadAddress => IoError::BadAddress,
         VfsError::BadFileDescriptor => IoError::BadFileDescriptor,
         VfsError::BadState => IoError::BadState,

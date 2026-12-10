@@ -278,9 +278,9 @@ impl ProcessData {
     pub(crate) fn migrate_cgroup(
         &self,
         target: Arc<ax_cgroup::CgroupNode>,
-        namespace: &crate::cgroup::NamespaceRef,
-    ) -> ax_cgroup::CgroupResult<()> {
-        self.cgroup.migrate(target, namespace)
+        authority: &crate::cgroup::MigrationAuthority,
+    ) -> crate::StarryResult<()> {
+        self.cgroup.migrate(target, authority)
     }
 
     /// Reserve a fork into an explicit target under the parent's membership transaction.
@@ -288,9 +288,9 @@ impl ProcessData {
         &self,
         target: Arc<ax_cgroup::CgroupNode>,
         child: ax_cgroup::ProcessId,
-        namespace: &crate::cgroup::NamespaceRef,
-    ) -> ax_cgroup::CgroupResult<ax_cgroup::CgroupForkGuard> {
-        self.cgroup.begin_process_at(target, child, namespace)
+        authority: &crate::cgroup::MigrationAuthority,
+    ) -> crate::StarryResult<ax_cgroup::CgroupForkGuard> {
+        self.cgroup.begin_process_at(target, child, authority)
     }
 
     /// Reserve one child task charge under this process transaction.

@@ -27,7 +27,7 @@ use ax_io::prelude::*;
 use axfs_ng_vfs::{CacheHost, CacheWriteback};
 use axfs_ng_vfs::{
     FileNode, FileRangeOperation, FilesystemCapabilities, FilesystemId, InodeId, Location,
-    VfsError, VfsResult,
+    ResidentPageQuota, VfsError, VfsResult,
 };
 use pages::CachedPages;
 pub(crate) use prefetch::start_background_readahead;
@@ -609,40 +609,22 @@ pub struct CacheIo {
     file: FileNode,
     shared: Arc<CachedFileShared>,
     readahead: Arc<Mutex<ReadAheadState>>,
-    resident_resize: Option<Arc<ResidentResize>>,
-}
-
-struct ResidentResize {
-    charged: AtomicU64,
-    account: alloc::boxed::Box<dyn Fn(u64, u64) -> VfsResult<()> + Send + Sync>,
-}
-
-impl ResidentResize {
-    // Cache mutation locks serialize size changes, including rollback.
-    fn set_len(&self, len: u64) -> VfsResult<()> {
-        let previous = self.charged.load(Ordering::Relaxed);
-        (self.account)(previous, len)?;
-        self.charged.store(len, Ordering::Release);
-        Ok(())
-    }
+    resident_quota: Option<Arc<dyn ResidentPageQuota>>,
 }
 
 /// Non-reclaimable pages that belong to a memory filesystem inode.
 #[derive(Clone)]
 pub struct ResidentPages {
     shared: Arc<CachedFileShared>,
-    resize: Arc<ResidentResize>,
+    quota: Arc<dyn ResidentPageQuota>,
 }
 
 impl ResidentPages {
-    /// Creates a page owner with an accounting callback for committed sizes.
-    pub fn new(resize: impl Fn(u64, u64) -> VfsResult<()> + Send + Sync + 'static) -> Self {
+    /// Creates a resident store whose allocated pages draw from this quota.
+    pub fn new(quota: impl ResidentPageQuota + 'static) -> Self {
         Self {
             shared: Arc::new(CachedFileShared::new_unbounded(0)),
-            resize: Arc::new(ResidentResize {
-                charged: AtomicU64::new(0),
-                account: alloc::boxed::Box::new(resize),
-            }),
+            quota: Arc::new(quota),
         }
     }
 
@@ -662,7 +644,7 @@ impl ResidentPages {
             file,
             shared: self.shared.clone(),
             readahead: Arc::new(Mutex::new(ReadAheadState::new())),
-            resident_resize: Some(self.resize.clone()),
+            resident_quota: Some(self.quota.clone()),
         }
     }
 }
@@ -754,7 +736,7 @@ impl CachedFile {
                 file,
                 shared,
                 readahead: Arc::new(Mutex::new(ReadAheadState::new())),
-                resident_resize: None,
+                resident_quota: None,
             },
         }
     }
@@ -767,8 +749,8 @@ impl CachedFile {
 
 impl CacheIo {
     fn resize_backing(&self, len: u64) -> VfsResult<()> {
-        match &self.resident_resize {
-            Some(resize) => resize.set_len(len),
+        match &self.resident_quota {
+            Some(_) => Ok(()),
             None => self.file.set_len(len),
         }
     }
@@ -779,19 +761,14 @@ impl CacheIo {
         len: u64,
         operation: FileRangeOperation,
     ) -> VfsResult<()> {
-        if self.resident_resize.is_none() {
+        if self.resident_quota.is_none() {
             return self.file.operate_range(offset, len, operation);
         }
-        use axfs_ng_vfs::{FileRangeOperation::*, PreallocationMode::*};
+        use axfs_ng_vfs::FileRangeOperation::*;
         match operation {
-            Allocate(ExtendSize) | ZeroRange(ExtendSize) => {
-                let end = offset.checked_add(len).ok_or(VfsError::FileTooLarge)?;
-                self.resize_backing(self.shared.len().max(end))
-            }
-            PunchHole | ZeroRange(KeepSize) => Ok(()),
-            Allocate(KeepSize) | CollapseRange | InsertRange => {
-                Err(VfsError::OperationNotSupported)
-            }
+            Allocate(_) | ZeroRange(_) => self.allocate_resident_range_locked(offset, len),
+            PunchHole => Ok(()),
+            CollapseRange | InsertRange => Err(VfsError::OperationNotSupported),
         }
     }
 
@@ -825,7 +802,7 @@ impl CacheIo {
 
     /// Returns `true` if this file is backed by an in-memory filesystem (e.g. tmpfs).
     pub fn in_memory(&self) -> bool {
-        self.resident_resize.is_some()
+        self.resident_quota.is_some()
     }
 
     /// Returns the current length (in bytes) of the backing file.
@@ -1038,7 +1015,10 @@ impl CacheIo {
         pn: u32,
         read_backing: bool,
     ) -> VfsResult<PageCache> {
-        let mut page = PageCache::new()?;
+        let mut page = match &self.resident_quota {
+            Some(quota) => PageCache::new_resident(quota)?,
+            None => PageCache::new()?,
+        };
         if self.in_memory() || !read_backing {
             page.data().fill(0);
         } else {
@@ -1247,7 +1227,13 @@ impl CacheIo {
             return Ok(0);
         }
         let file = &self.file;
-        let end = offset.saturating_add(buf.remaining() as u64);
+        let end = offset
+            .checked_add(buf.remaining() as u64)
+            .ok_or(VfsError::FileTooLarge)?;
+        if self.in_memory() && (end - 1) / PAGE_SIZE as u64 > u64::from(u32::MAX) {
+            return Err(VfsError::FileTooLarge);
+        }
+        let mut resident_growth_epoch = None;
         let old_len = self.shared.len();
         if end > old_len {
             update.without_io(|| -> VfsResult<()> {
@@ -1264,9 +1250,13 @@ impl CacheIo {
                         (end - page_start).min(PAGE_SIZE as u64) as usize,
                     )?;
                 }
-                self.resize_backing(end)?;
-                self.shared.update_len_max(end);
-                self.shared.publish_mapping_epoch(next_epoch);
+                if self.in_memory() {
+                    resident_growth_epoch = Some(next_epoch);
+                } else {
+                    self.resize_backing(end)?;
+                    self.shared.update_len_max(end);
+                    self.shared.publish_mapping_epoch(next_epoch);
+                }
                 Ok(())
             })?;
         }
@@ -1286,15 +1276,22 @@ impl CacheIo {
             if n == 0 {
                 break;
             }
-            self.shared.update_len_max(current + n as u64);
-
             let read_backing = page_start < old_len && !(page_offset == 0 && n == PAGE_SIZE);
-            self.with_page_or_insert(file, pn, read_backing, |page, _| {
+            let result = self.with_page_or_insert(file, pn, read_backing, |page, _| {
                 page.data()[page_offset..page_offset + n].copy_from_slice(&scratch.data()[..n]);
                 if !self.in_memory() {
                     page.mark_dirty();
                 }
-            })?;
+            });
+            if let Err(error) = result {
+                return if written > 0 { Ok(written) } else { Err(error) };
+            }
+            self.shared.update_len_max(current + n as u64);
+            if current + n as u64 > old_len
+                && let Some(epoch) = resident_growth_epoch.take()
+            {
+                self.shared.publish_mapping_epoch(epoch);
+            }
             if !self.in_memory() {
                 update.without_io(|| self.shared.balance_dirty_pages(end > old_len))?;
             }

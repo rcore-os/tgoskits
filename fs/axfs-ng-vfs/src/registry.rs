@@ -2,7 +2,7 @@ use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
 
 use ax_sync::Mutex;
 
-use crate::{Filesystem, VfsError, VfsResult};
+use crate::{Filesystem, Location, VfsError, VfsResult};
 
 /// Source and superblock flags supplied when creating a mount.
 pub struct MountRequest<'a> {
@@ -28,6 +28,12 @@ impl<'a> MountParameter<'a> {
 
 /// Backend-owned configuration for one filesystem creation.
 pub trait MountConfigContext: Send {
+    /// Grants creation to a caller authorized by this context's delegated owner.
+    /// Other callers need the mounting OS's domain-wide mount capability.
+    fn permits_delegated_create(&self) -> bool {
+        false
+    }
+
     fn configure(&mut self, parameter: MountParameter<'_>) -> VfsResult<()>;
 
     /// Parses the legacy mount data using this filesystem's option grammar.
@@ -43,6 +49,14 @@ pub trait MountConfigContext: Send {
     fn create(self: Box<Self>, request: MountRequest<'_>) -> VfsResult<Filesystem>;
 }
 
+/// Filesystem-specific parameters staged for an existing superblock.
+pub trait MountReconfiguration: Send {
+    fn configure(&mut self, parameter: MountParameter<'_>) -> VfsResult<()>;
+
+    /// Commits pending options and resets them on success.
+    fn apply(&mut self, root: &Location) -> VfsResult<()>;
+}
+
 /// A registered factory for filesystem configuration contexts.
 pub trait FilesystemType: Send + Sync {
     fn name(&self) -> &'static str;
@@ -53,6 +67,11 @@ pub trait FilesystemType: Send + Sync {
     }
 
     fn create_context(&self) -> VfsResult<Box<dyn MountConfigContext>>;
+
+    /// Filesystems without remount options only accept generic superblock flags.
+    fn reconfigure_context(&self) -> Option<Box<dyn MountReconfiguration>> {
+        None
+    }
 }
 
 /// Filesystem factories available within a VFS domain.

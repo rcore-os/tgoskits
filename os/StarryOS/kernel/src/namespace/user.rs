@@ -78,6 +78,44 @@ impl UserNamespace {
         })
     }
 
+    /// Checks an effective capability in the target namespace or a namespace owned by the caller.
+    pub(crate) fn permits_capability(
+        caller_euid: u32,
+        has_capability: bool,
+        caller_ns: &Arc<RawSpinLock<UserNamespace>>,
+        target_ns: &Arc<RawSpinLock<UserNamespace>>,
+    ) -> bool {
+        if Arc::ptr_eq(target_ns, caller_ns) {
+            return has_capability;
+        }
+
+        // A parent namespace owns a child namespace even after the owner's
+        // effective capability has been cleared.
+        let caller_level = caller_ns.lock_irqsave().level();
+        let target_level = target_ns.lock_irqsave().level();
+        if target_level <= caller_level {
+            return false;
+        }
+
+        let mut namespace = target_ns.clone();
+        loop {
+            let (parent, owner_uid, namespace_level) = {
+                let namespace = namespace.lock_irqsave();
+                (namespace.parent(), namespace.owner_uid(), namespace.level())
+            };
+            let Some(parent) = parent else {
+                return false;
+            };
+            if Arc::ptr_eq(&parent, caller_ns) {
+                return owner_uid == caller_euid || has_capability;
+            }
+            if namespace_level <= caller_level + 1 {
+                return false;
+            }
+            namespace = parent;
+        }
+    }
+
     /// Return a strong snapshot of the parent namespace.
     pub(crate) fn parent(&self) -> Option<Arc<RawSpinLock<UserNamespace>>> {
         self.parent.clone()

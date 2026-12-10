@@ -5,8 +5,8 @@ use ax_cgroup::{CgroupError, CgroupNode, CgroupPin};
 use axfs_ng_vfs::{
     CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
     DirectoryCursor, FileNode, Filesystem, FilesystemMountLease, FilesystemOps, Location, Metadata,
-    MetadataUpdate, NodeOps, NodePermission, NodeType, Reference, RenameOptions, VfsError,
-    VfsResult, WeakDirEntry,
+    MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType, Reference, RegularFileOps,
+    RenameOptions, VfsError, VfsResult, WeakDirEntry,
     path::{DOT, DOTDOT},
 };
 use inherit_methods_macro::inherit_methods;
@@ -108,10 +108,10 @@ impl CgroupFile {
         })
     }
 
-    fn write_in_namespace(
+    fn write_with_authority(
         &self,
         buf: &[u8],
-        namespace: &crate::cgroup::NamespaceRef,
+        authority: &crate::cgroup::MigrationAuthority,
     ) -> VfsResult<usize> {
         if buf.is_empty() {
             return Ok(0);
@@ -122,13 +122,13 @@ impl CgroupFile {
             }
             CgroupFileKind::Procs => {
                 let current = crate::task::current_user_task();
-                crate::cgroup::write_procs(&current, namespace, self.cgroup.clone(), buf)?
+                crate::cgroup::write_procs(&current, authority, self.cgroup.clone(), buf)?
             }
             CgroupFileKind::SubtreeControl => {
                 crate::cgroup::write_subtree_control(&self.cgroup, buf)?
             }
             CgroupFileKind::PidsMax => {
-                if crate::cgroup::delegated_root(namespace)
+                if crate::cgroup::delegated_root(&authority.namespace)
                     .is_some_and(|root| Arc::ptr_eq(&root, &self.cgroup))
                 {
                     return Err(VfsError::OperationNotPermitted);
@@ -157,28 +157,21 @@ impl DirectRwFsFileOps for CgroupFile {
         Ok(read)
     }
     fn write_at(&self, buf: &[u8], _offset: u64) -> VfsResult<usize> {
-        let ns = crate::task::current_user_task()
-            .as_thread()
-            .proc_data
-            .namespace_snapshot();
-        self.write_in_namespace(buf, &ns.cgroup_ns)
+        let current = crate::task::current_user_task();
+        let authority =
+            crate::cgroup::MigrationAuthority::new(&current, current.as_thread().cred());
+        self.write_with_authority(buf, &authority)
     }
 }
 
 struct OpenedCgroupFile {
     file: Arc<CgroupFile>,
-    namespace: crate::cgroup::NamespaceRef,
-}
-
-impl ax_fs_ng::vfs::OpenedAppendIo for OpenedCgroupFile {
-    fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)> {
-        ax_fs_ng::vfs::OpenedFileIo::write_at(self, buf, 0).map(|written| (written, 0))
-    }
+    authority: crate::cgroup::MigrationAuthority,
 }
 
 impl ax_fs_ng::vfs::OpenedFileIo for OpenedCgroupFile {
-    fn append_io(&self) -> VfsResult<&dyn ax_fs_ng::vfs::OpenedAppendIo> {
-        Ok(self)
+    fn control_write_limit(&self) -> Option<usize> {
+        Some(ax_memory_addr::PAGE_SIZE_4K)
     }
 
     fn len(&self) -> VfsResult<u64> {
@@ -198,14 +191,15 @@ impl ax_fs_ng::vfs::OpenedFileIo for OpenedCgroupFile {
     }
 
     fn write_at(&self, buf: &[u8], _offset: u64) -> VfsResult<usize> {
-        self.file.write_in_namespace(buf, &self.namespace)
+        self.file.write_with_authority(buf, &self.authority)
     }
 }
 
-/// Capture the opener's cgroup namespace for subsequent writes on this description.
+/// Capture the opener's credentials and cgroup namespace for this description.
 pub(crate) fn bind_opened_file(
     file: ax_fs_ng::File,
     current: &crate::task::UserTaskRef,
+    cred: Arc<crate::task::Cred>,
 ) -> ax_fs_ng::File {
     if file.location().filesystem().name() != "cgroup2" {
         return file;
@@ -214,15 +208,54 @@ pub(crate) fn bind_opened_file(
     match interface {
         Some(interface) => file.bind_opened_io(Arc::new(OpenedCgroupFile {
             file: interface,
-            namespace: current
-                .as_thread()
-                .proc_data
-                .namespace_snapshot()
-                .cgroup_ns
-                .clone(),
+            authority: crate::cgroup::MigrationAuthority::new(current, cred),
         })),
         None => file,
     }
+}
+
+/// Each mounted view reflects the permissions of the same hierarchy node.
+struct ProcsNode {
+    file: Arc<SpecialFsFile<CgroupFile>>,
+    group: Arc<CgroupNode>,
+}
+
+#[inherit_methods(from = "self.file")]
+impl NodeOps for ProcsNode {
+    fn inode(&self) -> u64;
+    fn filesystem(&self) -> &dyn FilesystemOps;
+    fn sync(&self, data_only: bool) -> VfsResult<()>;
+    fn flags(&self) -> NodeFlags;
+    fn len(&self) -> VfsResult<u64>;
+
+    fn metadata(&self) -> VfsResult<Metadata> {
+        let mut metadata = self.file.metadata()?;
+        let access = self.group.procs_access();
+        metadata.mode = NodePermission::from_bits_truncate(access.mode);
+        metadata.uid = access.uid;
+        metadata.gid = access.gid;
+        Ok(metadata)
+    }
+
+    fn update_metadata(&self, mut update: MetadataUpdate) -> VfsResult<()> {
+        let owner = update.owner.take();
+        let mode = update.mode.take().map(|mode| mode.bits());
+        self.file.update_metadata(update)?;
+        self.group.update_procs_access(owner, mode);
+        Ok(())
+    }
+
+    fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
+#[inherit_methods(from = "self.file")]
+impl RegularFileOps for ProcsNode {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> VfsResult<usize>;
+    fn write_at(&self, buf: &[u8], offset: u64) -> VfsResult<usize>;
+    fn append(&self, buf: &[u8]) -> VfsResult<(usize, u64)>;
+    fn set_len(&self, len: u64) -> VfsResult<()>;
 }
 
 struct CgroupDir {
@@ -268,7 +301,15 @@ impl CgroupDir {
             kind.permission(),
         );
         let reference = Reference::new(self.this.upgrade(), kind.name().to_string());
-        let entry = DirEntry::new_file(FileNode::new(file), reference);
+        let node = if matches!(kind, CgroupFileKind::Procs) {
+            FileNode::new(Arc::new(ProcsNode {
+                file,
+                group: self.cgroup.clone(),
+            }))
+        } else {
+            FileNode::new(file)
+        };
+        let entry = DirEntry::new_file(node, reference);
         entry.user_data().insert(interface);
         Ok(entry)
     }
@@ -364,7 +405,7 @@ impl DirMutOps for CgroupDir {
         &self,
         name: axfs_ng_vfs::path::ValidatedName<'_>,
         spec: CreateSpec<'_>,
-        _attr: CreateAttr,
+        attr: CreateAttr,
     ) -> VfsResult<DirEntry> {
         let name = name.as_str();
         if crate::cgroup::is_interface_file_name(name) {
@@ -376,7 +417,7 @@ impl DirMutOps for CgroupDir {
 
         let child = self
             .cgroup
-            .create_child(name)
+            .create_child_owned(name, attr.uid, attr.gid)
             .map_err(cgroup_error_to_vfs_error)?;
         Ok(self.child_dir_entry(name, child))
     }

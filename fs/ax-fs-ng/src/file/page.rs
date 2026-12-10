@@ -7,14 +7,23 @@ use core::{
     ops::{Deref, DerefMut},
 };
 
-use axfs_ng_vfs::{VfsError, VfsResult};
+use axfs_ng_vfs::{ResidentPageQuota, VfsError, VfsResult};
 
 use crate::os::{
     memory::{FsPage, PAGE_SIZE},
     sync::{Mutex, MutexGuard},
 };
 
+struct ResidentPageReservation(Arc<dyn ResidentPageQuota>);
+
+impl Drop for ResidentPageReservation {
+    fn drop(&mut self) {
+        self.0.release_page();
+    }
+}
+
 pub struct PageCache {
+    _reservation: Option<ResidentPageReservation>,
     frame: Arc<CachedPageFrame>,
     #[cfg(test)]
     dirty_drop_observer: Option<Arc<AtomicUsize>>,
@@ -63,6 +72,7 @@ impl PageCache {
             VfsError::NoMemory
         })?;
         Ok(Self {
+            _reservation: None,
             frame: Arc::new(CachedPageFrame {
                 page: Some(page),
                 bytes: Mutex::new(()),
@@ -79,6 +89,7 @@ impl PageCache {
     #[cfg(all(test, feature = "vfs"))]
     pub(super) fn detached_for_test() -> Self {
         Self {
+            _reservation: None,
             frame: Arc::new(CachedPageFrame {
                 page: None,
                 bytes: Mutex::new(()),
@@ -89,6 +100,16 @@ impl PageCache {
             dirty_generation: 0,
             writeback: WritebackState::Idle,
         }
+    }
+
+    /// The cache page holds the reservation until its final removal. Moving it
+    /// into a retirement batch and restoring it leaves the charge intact.
+    pub(super) fn new_resident(quota: &Arc<dyn ResidentPageQuota>) -> VfsResult<Self> {
+        quota.reserve_page()?;
+        let reservation = ResidentPageReservation(quota.clone());
+        let mut page = Self::new()?;
+        page._reservation = Some(reservation);
+        Ok(page)
     }
 
     /// Returns the physical address of this page.

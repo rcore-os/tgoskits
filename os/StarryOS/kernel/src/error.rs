@@ -366,6 +366,7 @@ fn task_errno(error: TaskError) -> Errno {
 fn vfs_error_from_errno(errno: Errno) -> VfsError {
     match errno {
         Errno::EEXIST => VfsError::AlreadyExists,
+        Errno::E2BIG => VfsError::ArgumentListTooLong,
         Errno::EFAULT => VfsError::BadAddress,
         Errno::EBADF => VfsError::BadFileDescriptor,
         Errno::EXDEV => VfsError::CrossesDevices,
@@ -533,6 +534,7 @@ fn io_errno(error: IoError) -> Errno {
 fn vfs_errno(error: VfsError) -> Errno {
     match error {
         VfsError::AlreadyExists => Errno::EEXIST,
+        VfsError::ArgumentListTooLong => Errno::E2BIG,
         VfsError::BadAddress | VfsError::BadState => Errno::EFAULT,
         VfsError::BadFileDescriptor => Errno::EBADF,
         VfsError::CrossesDevices => Errno::EXDEV,

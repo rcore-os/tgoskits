@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <ftw.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,6 +25,14 @@ static void require(int condition, const char *operation)
         fprintf(stderr, "FAIL: %s: %s\n", operation, strerror(errno));
         exit(1);
     }
+}
+
+static int remove_fixture_entry(const char *path, const struct stat *st, int type, struct FTW *ftw)
+{
+    (void)st;
+    (void)type;
+    (void)ftw;
+    return remove(path);
 }
 
 static void check_mount(const char *path)
@@ -80,8 +89,6 @@ static void check_xattr_copy_up(const char *base, const char *mountpoint, const 
             "removed attribute stays hidden by the upper inode");
 
     require(umount(mountpoint) == 0, "unmount writable overlay");
-    require(unlink(copied) == 0 && rmdir(writable) == 0 && rmdir(work) == 0,
-            "remove overlay upper and work files");
 }
 
 int main(void)
@@ -89,17 +96,21 @@ int main(void)
     char base[] = "/overlay-mount-XXXXXX";
     require(mkdtemp(base) != NULL, "create overlay test directory");
 
-    char lower[128], upper[128], payload[160], legacy[192];
+    char lower[128], lower_base[128], upper[128], payload[160], legacy[192];
     snprintf(lower, sizeof lower, "%s/lo:wer,layer", base);
+    snprintf(lower_base, sizeof lower_base, "%s/base", base);
     snprintf(upper, sizeof upper, "%s/mount", base);
     snprintf(payload, sizeof payload, "%s/payload", lower);
-    snprintf(legacy, sizeof legacy, "lowerdir=%s/lo\\:wer\\,layer", base);
-    require(mkdir(lower, 0700) == 0 && mkdir(upper, 0700) == 0,
+    require(mkdir(lower, 0700) == 0 && mkdir(lower_base, 0700) == 0 && mkdir(upper, 0700) == 0,
             "create directories for lower layer and mount");
     int fd = open(payload, O_WRONLY | O_CREAT | O_EXCL, 0600);
     require(fd >= 0 && write(fd, "lower", 5) == 5, "write the lower-layer file");
     close(fd);
 
+    snprintf(legacy, sizeof legacy, "lowerdir=%s/lo\\:wer\\,layer", base);
+    require(mount("overlay", upper, "overlay", 0, legacy) == -1 && errno == EINVAL,
+            "a read-only overlay requires at least two lower layers");
+    snprintf(legacy, sizeof legacy, "lowerdir=%s/lo\\:wer\\,layer:%s/base", base, base);
     require(mount("overlay", upper, "overlay", 0, legacy) == 0,
             "legacy mount resolves colon and comma in escaped directory name");
     require(mount(NULL, upper, NULL, MS_REMOUNT, NULL) == -1 && errno == EROFS,
@@ -110,6 +121,8 @@ int main(void)
     require(fsfd >= 0, "fsopen overlay");
     require(syscall(SYS_fsconfig, fsfd, FSCONFIG_SET_STRING, "lowerdir+", lower, 0) == 0,
             "configure the modern lower layer using the literal path");
+    require(syscall(SYS_fsconfig, fsfd, FSCONFIG_SET_STRING, "lowerdir+", lower_base, 0) == 0,
+            "add the second lower layer to the read-only overlay");
     require(syscall(SYS_fsconfig, fsfd, FSCONFIG_CMD_CREATE, NULL, NULL, 0) == 0,
             "create overlay superblock");
     int mfd = syscall(SYS_fsmount, fsfd, FSMOUNT_CLOEXEC, 0);
@@ -127,8 +140,7 @@ int main(void)
 
     check_xattr_copy_up(base, upper, payload);
 
-    require(unlink(payload) == 0 && rmdir(lower) == 0 &&
-                rmdir(upper) == 0 && rmdir(base) == 0,
+    require(nftw(base, remove_fixture_entry, 16, FTW_DEPTH | FTW_PHYS) == 0,
             "remove overlay test files");
     puts("overlay mount APIs passed");
     return 0;

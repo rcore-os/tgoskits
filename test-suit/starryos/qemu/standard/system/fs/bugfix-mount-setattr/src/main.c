@@ -77,12 +77,13 @@ static void check(int condition, const char *message)
 static void check_syscall_availability_probe(void)
 {
     errno = 0;
-    check(syscall(SYS_mount_setattr, -1, NULL, 0, NULL, 0) == 0,
-          "mount_setattr accepts the util-linux availability probe");
+    check(syscall(SYS_mount_setattr, -1, NULL, 0, NULL, 0) == -1 && errno == EINVAL,
+          "mount_setattr rejects an undersized mount_attr with EINVAL");
 }
 
 static int create_detached_ramfs(void)
 {
+    int previous_failures = failures;
     int fsfd = syscall(SYS_fsopen, "ramfs", FSOPEN_CLOEXEC);
     check(fsfd >= 0, "fsopen creates a ramfs filesystem context");
     if (fsfd < 0) {
@@ -102,7 +103,7 @@ static int create_detached_ramfs(void)
           "fsconfig creates the ramfs");
 
     int mountfd = -1;
-    if (failures == 0) {
+    if (failures == previous_failures) {
         mountfd = syscall(SYS_fsmount, fsfd, FSMOUNT_CLOEXEC, 0);
         check(mountfd >= 0, "fsmount creates a detached ramfs mount");
     }
@@ -112,6 +113,7 @@ static int create_detached_ramfs(void)
 
 static int create_detached_sized_tmpfs(void)
 {
+    int previous_failures = failures;
     int fsfd = syscall(SYS_fsopen, "tmpfs", FSOPEN_CLOEXEC);
     check(fsfd >= 0, "fsopen creates a tmpfs filesystem context");
     if (fsfd < 0) {
@@ -131,11 +133,13 @@ static int create_detached_sized_tmpfs(void)
               0,
           "fsconfig accepts the NixOS /run tmpfs size");
     errno = 0;
+    check(syscall(SYS_fsconfig, fsfd, FSCONFIG_SET_STRING, "nr_inodes", "8", 0) == 0,
+          "configure a finite tmpfs inode limit");
     check(syscall(SYS_fsconfig, fsfd, FSCONFIG_CMD_CREATE, NULL, NULL, 0) == 0,
           "fsconfig creates the sized NixOS /run tmpfs");
 
     int mountfd = -1;
-    if (failures == 0) {
+    if (failures == previous_failures) {
         mountfd = syscall(SYS_fsmount, fsfd, FSMOUNT_CLOEXEC, 0);
         check(mountfd >= 0, "fsmount creates the sized detached tmpfs");
     }
@@ -147,13 +151,22 @@ static void check_tmpfs_reconfigure(void)
 {
     struct statfs fs;
     struct stat st;
-    char pages[8192] = {0};
+    const off_t sparse_offset = 16 * 4096;
+    const char byte = 'x';
+    char hole = 1;
     int file = open(TMPFS_MOUNT_PATH "/data", O_RDWR | O_CREAT | O_EXCL, 0600);
     check(file >= 0, "create a file on the sized tmpfs");
     if (file < 0)
         return;
-    check(write(file, pages, sizeof(pages)) == (ssize_t)sizeof(pages),
-          "charge two pages before resizing tmpfs");
+    int small = open(TMPFS_MOUNT_PATH "/small", O_RDWR | O_CREAT | O_EXCL, 0600);
+    check(small >= 0, "create a second file for per-page accounting");
+    check(ftruncate(file, sparse_offset + 1) == 0 &&
+          pread(file, &hole, 1, 4096) == 1 && hole == 0,
+          "buffered reads of sparse tmpfs return zeros");
+    check(statfs(TMPFS_MOUNT_PATH, &fs) == 0 && fs.f_bfree == fs.f_blocks,
+          "sparse truncate and read consume no tmpfs blocks");
+    check(pwrite(file, &byte, 1, sparse_offset) == 1 &&
+          write(small, &byte, 1) == 1, "materialize one page in each file");
 
     int ctx = syscall(SYS_fspick, AT_FDCWD, TMPFS_MOUNT_PATH, 0);
     check(ctx >= 0, "pick the mounted tmpfs for reconfiguration");
@@ -166,10 +179,10 @@ static void check_tmpfs_reconfigure(void)
         check(stat(TMPFS_MOUNT_PATH, &st) == 0 && (st.st_mode & 07777) == 0755,
               "tmpfs remount preserves the existing root mode");
         check(statfs(TMPFS_MOUNT_PATH, &fs) == 0 &&
-              fs.f_blocks * fs.f_bsize == sizeof(pages) && fs.f_bfree == 0,
+              fs.f_blocks * fs.f_bsize == 8192 && fs.f_bfree == 0,
               "tmpfs reports the new limit and both existing pages");
         errno = 0;
-        check(write(file, pages, 1) == -1 && errno == ENOSPC,
+        check(write(file, &byte, 1) == -1 && errno == ENOSPC,
               "tmpfs enforces the new size on an already-open file");
     }
 
@@ -182,10 +195,46 @@ static void check_tmpfs_reconfigure(void)
         check(syscall(SYS_fsconfig, ctx, FSCONFIG_CMD_RECONFIGURE, NULL, NULL, 0) == -1 &&
               errno == EINVAL, "tmpfs rejects a limit below current use");
         check(statfs(TMPFS_MOUNT_PATH, &fs) == 0 &&
-              fs.f_blocks * fs.f_bsize == sizeof(pages),
+              fs.f_blocks * fs.f_bsize == 8192,
               "failed resize preserves the previous size");
         close(ctx);
     }
+    ctx = syscall(SYS_fspick, AT_FDCWD, TMPFS_MOUNT_PATH, 0);
+    check(ctx >= 0, "pick tmpfs for a combined quota update");
+    if (ctx >= 0) {
+        check(syscall(SYS_fsconfig, ctx, FSCONFIG_SET_STRING, "size", "12K", 0) == 0 &&
+              syscall(SYS_fsconfig, ctx, FSCONFIG_SET_STRING, "nr_inodes", "2", 0) == 0,
+              "stage a larger block limit and an insufficient inode limit");
+        errno = 0;
+        check(syscall(SYS_fsconfig, ctx, FSCONFIG_CMD_RECONFIGURE, NULL, NULL, 0) == -1 &&
+              errno == EINVAL && statfs(TMPFS_MOUNT_PATH, &fs) == 0 &&
+              fs.f_blocks == 2 && fs.f_files == 8 && fs.f_ffree == 5,
+              "invalid inode limit preserves both previous limits");
+        close(ctx);
+    }
+    unlink(TMPFS_MOUNT_PATH "/small");
+    close(small);
+    check(statfs(TMPFS_MOUNT_PATH, &fs) == 0 && fs.f_bfree == 1,
+          "last close of an unlinked file releases its tmpfs block");
+    check(fallocate(file, FALLOC_FL_KEEP_SIZE, 4096, 8192) == -1 && errno == ENOSPC &&
+          statfs(TMPFS_MOUNT_PATH, &fs) == 0 && fs.f_bfree == 1,
+          "failed preallocation rolls back only the new tmpfs blocks");
+    check(fallocate(file, FALLOC_FL_KEEP_SIZE, 4096, 4096) == 0 &&
+          statfs(TMPFS_MOUNT_PATH, &fs) == 0 && fs.f_bfree == 0,
+          "tmpfs preallocation charges a hole");
+    check(fallocate(file, FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE, 4096, 4096) == 0 &&
+          ftruncate(file, 0) == 0 && statfs(TMPFS_MOUNT_PATH, &fs) == 0 &&
+          fs.f_bfree == fs.f_blocks,
+          "punch and truncate release their respective tmpfs blocks");
+    ctx = syscall(SYS_fspick, AT_FDCWD, TMPFS_MOUNT_PATH, 0);
+    check(ctx >= 0 && syscall(SYS_fsconfig, ctx, FSCONFIG_SET_STRING, "size", "0", 0) == 0 &&
+          syscall(SYS_fsconfig, ctx, FSCONFIG_SET_STRING, "nr_inodes", "0", 0) == 0 &&
+          syscall(SYS_fsconfig, ctx, FSCONFIG_CMD_RECONFIGURE, NULL, NULL, 0) == 0 &&
+          statfs(TMPFS_MOUNT_PATH, &fs) == 0 &&
+          !fs.f_blocks && !fs.f_bfree && !fs.f_bavail && !fs.f_files && !fs.f_ffree,
+          "unlimited tmpfs reports zero block and inode capacity fields");
+    if (ctx >= 0)
+        close(ctx);
     close(file);
     unlink(TMPFS_MOUNT_PATH "/data");
 }

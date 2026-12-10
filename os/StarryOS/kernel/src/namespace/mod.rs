@@ -6,8 +6,8 @@ mod uts;
 
 use alloc::sync::Arc;
 
-pub use ax_cgroup::{CgroupNamespace, CgroupNode};
-pub use cgroup::{ROOT_CGROUP_NS, new_cgroup_namespace};
+pub use ax_cgroup::CgroupNode;
+pub use cgroup::{CgroupNamespace, ROOT_CGROUP_NS, new_cgroup_namespace};
 pub use ipc::{IpcNamespace, ROOT_IPC_NS};
 pub use net::{NetNamespace, ROOT_NET_NS};
 pub use user::{ROOT_USER_NS, UserNamespace};
@@ -105,7 +105,7 @@ impl NsProxy {
     /// its current PID namespace; the new namespace is consumed by the
     /// next `fork` / `clone` child, which becomes PID 1 in that namespace.
     pub fn prepare_pid_ns_for_children(&mut self, active: PidNamespaceRef) {
-        self.pid_ns_for_children = PidNamespace::new_child(active);
+        self.pid_ns_for_children = PidNamespace::new_child(active, self.user_ns.clone());
     }
 
     pub fn unshare_net(&mut self) {
@@ -121,7 +121,7 @@ impl NsProxy {
     }
 
     pub fn unshare_cgroup(&mut self, root: Arc<CgroupNode>) {
-        self.cgroup_ns = new_cgroup_namespace(root);
+        self.cgroup_ns = new_cgroup_namespace(root, self.user_ns.clone());
     }
 
     /// Replace the UTS namespace with an existing one (used by `setns(2)`).

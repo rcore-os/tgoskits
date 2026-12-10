@@ -128,6 +128,33 @@ impl CacheIo {
         Ok(())
     }
 
+    /// Stage missing resident pages while holding io_lock. If allocation or
+    /// charging fails, dropping the staged pages returns every reservation.
+    pub(super) fn allocate_resident_range_locked(&self, offset: u64, len: u64) -> VfsResult<()> {
+        let end = offset.checked_add(len).ok_or(VfsError::FileTooLarge)?;
+        let end_page = end.div_ceil(PAGE_SIZE as u64);
+        if end_page > u64::from(u32::MAX) + 1 {
+            return Err(VfsError::FileTooLarge);
+        }
+        let mut pages = Vec::new();
+        for number in offset / PAGE_SIZE as u64..end_page {
+            let number = number as u32;
+            if !self.is_page_cached(number) {
+                pages.try_reserve(1).map_err(|_| VfsError::NoMemory)?;
+                pages.push((number, self.prepare_cache_page(&self.file, number, false)?));
+            }
+        }
+        let mut cache = self.shared.page_cache.lock();
+        for (number, page) in pages {
+            let replaced = cache.put(number, page);
+            debug_assert!(
+                replaced.is_none(),
+                "io_lock serializes resident page insertion"
+            );
+        }
+        Ok(())
+    }
+
     /// Applies a mapping-changing range operation without allowing cached
     /// dirty pages to restore the old backing mapping during later writeback.
     pub fn operate_range(
@@ -155,6 +182,7 @@ impl CacheIo {
             let _mapping_update = self.begin_mapping_update()?;
             let observed_len = self.shared.len();
             let visible_end = match operation {
+                FileRangeOperation::PunchHole if self.in_memory() => end,
                 FileRangeOperation::PunchHole
                 | FileRangeOperation::ZeroRange(PreallocationMode::KeepSize) => {
                     core::cmp::min(end, observed_len)
@@ -196,7 +224,18 @@ impl CacheIo {
             }
 
             let next_epoch = self.shared.prepare_mapping_epoch()?;
-            self.operate_backing(offset, len, operation)?;
+            // Keep partial pages for zeroing. Fully punched shmem pages must
+            // retire their mappings before their quota and contents are released.
+            let retired = if self.in_memory() && operation == FileRangeOperation::PunchHole {
+                let first = offset.div_ceil(PAGE_SIZE as u64);
+                let last = end / PAGE_SIZE as u64;
+                let batch = self.take_cached_range_locked(first, last)?;
+                drop(_io);
+                Some(self.notify_discarded_pages(batch)?)
+            } else {
+                self.operate_backing(offset, len, operation)?;
+                None
+            };
             let mut guard = self.shared.page_cache.lock();
             for page_number in affected_pages {
                 let Some(mut page) = guard.get_mut(&page_number) else {
@@ -213,6 +252,9 @@ impl CacheIo {
                 }
             }
             drop(guard);
+            if let Some(retired) = retired {
+                retired.retire_invalidated();
+            }
             if operation == FileRangeOperation::ZeroRange(PreallocationMode::ExtendSize) {
                 self.shared.update_len_max(end);
             }
@@ -402,6 +444,9 @@ impl CacheIo {
         zero_end: usize,
     ) -> VfsResult<()> {
         self.shared.ensure_writeback_owner_active()?;
+        if self.in_memory() && !self.is_page_cached(page_number) {
+            return Ok(());
+        }
         self.with_page_or_insert(file, page_number, true, |page, _| {
             page.data()[zero_start..zero_end].fill(0);
             if !self.in_memory() {
@@ -542,9 +587,8 @@ impl CacheIo {
         }
     }
 
-    fn take_discarded_pages_locked(&self, len: u64) -> VfsResult<DetachedPageBatch> {
-        let first_discarded_page = len.div_ceil(PAGE_SIZE as u64);
-        let keys = self.cached_pages_from(first_discarded_page)?;
+    fn take_cached_range_locked(&self, start: u64, end: u64) -> VfsResult<DetachedPageBatch> {
+        let keys = self.cached_pages_in(start, end)?;
         let mut discarded = DetachedPageBatch::prepare(keys.len())?;
         let mut guard = self.shared.page_cache.lock();
         if keys
@@ -590,18 +634,30 @@ impl CacheIo {
 
     /// Truncates or extends the file to `len` bytes.
     pub fn set_len(&self, len: u64) -> VfsResult<()> {
+        if self.in_memory() && len.div_ceil(PAGE_SIZE as u64) > u64::from(u32::MAX) + 1 {
+            return Err(VfsError::FileTooLarge);
+        }
         let _write = axfs_ng_vfs::CachedWriteGuard::acquire(self.file.filesystem())?;
         let file = &self.file;
         loop {
             let observed_len = self.shared.len();
+            // KEEP_SIZE can retain blocks past EOF even when ftruncate repeats
+            // the current length. Discard them through the mapping retirement path.
+            let discard_tail = len < observed_len
+                || (len == observed_len
+                    && self.in_memory()
+                    && !self
+                        .cached_pages_from(len.div_ceil(PAGE_SIZE as u64))?
+                        .is_empty());
+            let update_layout = len > observed_len || discard_tail;
             // Reserve the infallible publication value before callbacks,
             // cache removal, zeroing, or backing-file mutation.  In
             // particular an exhausted epoch must not evict pages and only
             // then report ValueOverflow.
-            let prepared_epoch = (observed_len != len)
+            let prepared_epoch = update_layout
                 .then(|| self.shared.prepare_mapping_epoch())
                 .transpose()?;
-            let _mapping_update = (observed_len != len)
+            let _mapping_update = update_layout
                 .then(|| self.begin_mapping_update())
                 .transpose()?;
             let _writeback = self.shared.writeback_lock.lock();
@@ -620,6 +676,8 @@ impl CacheIo {
                     None
                 };
 
+            let affected_page =
+                affected_page.filter(|&page| !self.in_memory() || self.is_page_cached(page));
             // Revoke writable mappings before snapshotting a partial page.
             // Callbacks may take address-space locks, so invoke them without
             // holding the cached-I/O or page-cache locks.
@@ -629,7 +687,7 @@ impl CacheIo {
             }
 
             let mut retired_pages = None;
-            if len < observed_len {
+            if discard_tail {
                 let io = self.shared.io_lock.lock();
                 if self.shared.len() != observed_len
                     || prepared_epoch
@@ -637,7 +695,8 @@ impl CacheIo {
                 {
                     continue;
                 }
-                let discarded = self.take_discarded_pages_locked(len)?;
+                let discarded =
+                    self.take_cached_range_locked(len.div_ceil(PAGE_SIZE as u64), u64::MAX)?;
                 drop(io);
                 // Revoke every mapping and complete its TLB obligation before
                 // the backing truncate can make those pages invalid. Keep the
@@ -671,7 +730,7 @@ impl CacheIo {
                 }
                 continue;
             }
-            if retired_pages.is_some() != (len < old_len) {
+            if retired_pages.is_some() != discard_tail {
                 drop(io);
                 if let Some(retired) = retired_pages.take() {
                     retired.restore(self);
@@ -736,7 +795,7 @@ impl CacheIo {
                 return Ok(());
             }
 
-            if len < old_len {
+            if discard_tail {
                 if !self.cached_page_set_matches(len.div_ceil(PAGE_SIZE as u64), u64::MAX, &[]) {
                     // This is unreachable while the layout lock and fault
                     // publication barrier are held, but preserve exact owners

@@ -292,16 +292,25 @@ impl CloneArgs {
         };
 
         let parent_pid_ns = curr_thread.active_pid_namespace();
-        let target_pid_ns = if flags.contains(CloneFlags::THREAD) {
-            parent_pid_ns.clone()
-        } else if flags.contains(CloneFlags::NEWPID) {
-            crate::namespace::PidNamespace::new_child(parent_pid_ns.clone())
+        let mut prepared_nsproxy = if flags.contains(CloneFlags::THREAD) {
+            None
         } else {
-            old_proc_data
-                .nsproxy
-                .lock_irqsave()
-                .pid_ns_for_children
-                .clone()
+            let mut nsproxy = old_proc_data.nsproxy.lock_irqsave().clone_all();
+            if flags.contains(CloneFlags::NEWUSER) {
+                nsproxy.unshare_user(curr_thread.cred().euid)?;
+            }
+            Some(nsproxy)
+        };
+        let target_pid_ns = if let Some(nsproxy) = &mut prepared_nsproxy {
+            if flags.contains(CloneFlags::NEWPID) {
+                nsproxy.pid_ns_for_children = crate::namespace::PidNamespace::new_child(
+                    parent_pid_ns.clone(),
+                    nsproxy.user_ns.clone(),
+                );
+            }
+            nsproxy.pid_ns_for_children.clone()
+        } else {
+            parent_pid_ns.clone()
         };
         let reservation_kind = if flags.contains(CloneFlags::THREAD) {
             PidReservationKind::Thread
@@ -339,7 +348,7 @@ impl CloneArgs {
         };
         let mut cgroup_guard = match (child_kind, requested_cgroup) {
             (ax_cgroup::CgroupChildKind::Process, Some(target)) => {
-                crate::cgroup::begin_process_at(old_proc_data, target, &identity)?
+                crate::cgroup::begin_process_at(current, target, &identity)?
             }
             (kind, None) => crate::cgroup::begin_task(old_proc_data, &identity, kind)?,
             (ax_cgroup::CgroupChildKind::Thread, Some(_)) => {
@@ -347,10 +356,7 @@ impl CloneArgs {
             }
         };
         let child_cgroup = cgroup_guard.cgroup();
-        let mut prepared_nsproxy = if flags.contains(CloneFlags::THREAD) {
-            None
-        } else {
-            let mut nsproxy = old_proc_data.nsproxy.lock_irqsave().clone_all();
+        if let Some(nsproxy) = &mut prepared_nsproxy {
             if flags.contains(CloneFlags::NEWUTS) {
                 nsproxy.unshare_uts();
             }
@@ -360,17 +366,10 @@ impl CloneArgs {
             if flags.contains(CloneFlags::NEWNET) {
                 nsproxy.unshare_net();
             }
-            if flags.contains(CloneFlags::NEWUSER) {
-                nsproxy.unshare_user(curr_thread.cred().euid)?;
-            }
             if flags.contains(CloneFlags::NEWCGROUP) {
                 nsproxy.unshare_cgroup(child_cgroup.clone());
             }
-            if flags.contains(CloneFlags::NEWPID) {
-                nsproxy.pid_ns_for_children = target_pid_ns.clone();
-            }
-            Some(nsproxy)
-        };
+        }
 
         let new_proc_data = if flags.contains(CloneFlags::THREAD) {
             old_proc_data.clone()

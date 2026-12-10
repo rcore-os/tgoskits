@@ -729,9 +729,20 @@ impl Mountpoint {
         self.filesystem_state.is_readonly()
     }
 
-    /// Updates the shared VFS superblock state, not a bind mount's local flags.
-    pub fn set_filesystem_readonly(&self, readonly: bool) {
-        self.filesystem_state.set_readonly(readonly);
+    /// Commits changes to the superblock after excluding conflicting writers.
+    /// The closure runs with writer admission blocked and may sleep. It must
+    /// leave its backend unchanged on error and must not acquire a writer here.
+    pub fn reconfigure_filesystem(
+        &self,
+        readonly: Option<bool>,
+        commit: impl FnOnce() -> VfsResult<()>,
+    ) -> VfsResult<()> {
+        self.filesystem_state.reconfigure(readonly, || {
+            if readonly == Some(false) && self.is_filesystem_readonly() {
+                self.root.filesystem().remount_read_write()?;
+            }
+            commit()
+        })
     }
 
     pub fn set_readonly(&self, readonly: bool) {
@@ -922,24 +933,27 @@ impl Location {
         self.entry.ptr_eq(&self.mountpoint.root)
     }
 
-    pub fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
-        if self.is_readonly() {
+    /// Admits a mutation through this mount and excludes a conflicting read-only
+    /// superblock transition until the returned writer is released.
+    pub fn acquire_writer(&self) -> VfsResult<crate::FilesystemWriter> {
+        if self.mountpoint.is_readonly() {
             return Err(VfsError::ReadOnlyFilesystem);
         }
+        self.mountpoint.filesystem_state.acquire_writer()
+    }
+
+    pub fn update_metadata(&self, update: MetadataUpdate) -> VfsResult<()> {
+        let _writer = self.acquire_writer()?;
         self.entry.update_metadata(update)
     }
 
     pub fn set_xattr(&self, name: &[u8], value: &[u8], mode: XattrSetMode) -> VfsResult<()> {
-        if self.is_readonly() {
-            return Err(VfsError::ReadOnlyFilesystem);
-        }
+        let _writer = self.acquire_writer()?;
         self.entry.set_xattr(name, value, mode)
     }
 
     pub fn remove_xattr(&self, name: &[u8]) -> VfsResult<()> {
-        if self.is_readonly() {
-            return Err(VfsError::ReadOnlyFilesystem);
-        }
+        let _writer = self.acquire_writer()?;
         self.entry.remove_xattr(name)
     }
 
@@ -1083,9 +1097,7 @@ impl Location {
     }
 
     pub fn create(&self, name: &str, spec: CreateSpec<'_>, attr: CreateAttr) -> VfsResult<Self> {
-        if self.is_readonly() {
-            return Err(VfsError::ReadOnlyFilesystem);
-        }
+        let _writer = self.acquire_writer()?;
         let entry = self.entry.as_dir()?.create(name, spec, attr)?;
         Ok(self.wrap(entry))
     }
@@ -1148,9 +1160,7 @@ impl Location {
     }
 
     pub fn link(&self, name: &str, node: &Self) -> VfsResult<Self> {
-        if self.is_readonly() {
-            return Err(VfsError::ReadOnlyFilesystem);
-        }
+        let _writer = self.acquire_writer()?;
         if !Arc::ptr_eq(&self.mountpoint, &node.mountpoint) {
             return Err(VfsError::CrossesDevices);
         }
@@ -1169,7 +1179,8 @@ impl Location {
         dst_name: &str,
         options: RenameOptions,
     ) -> VfsResult<()> {
-        if self.is_readonly() || dst_dir.is_readonly() {
+        let _writer = self.acquire_writer()?;
+        if dst_dir.is_readonly() {
             return Err(VfsError::ReadOnlyFilesystem);
         }
         if !Arc::ptr_eq(&self.mountpoint, &dst_dir.mountpoint) {
@@ -1204,9 +1215,7 @@ impl Location {
     }
 
     pub fn unlink(&self, name: &str, is_dir: bool) -> VfsResult<()> {
-        if self.is_readonly() {
-            return Err(VfsError::ReadOnlyFilesystem);
-        }
+        let _writer = self.acquire_writer()?;
         self.entry.as_dir()?.unlink(name, is_dir)
     }
 
@@ -1221,9 +1230,9 @@ impl Location {
         name: &str,
         options: &OpenOptions,
     ) -> VfsResult<(Location, bool)> {
-        if self.is_readonly() && (options.create || options.create_new) {
-            return Err(VfsError::ReadOnlyFilesystem);
-        }
+        let _writer = (options.create || options.create_new)
+            .then(|| self.acquire_writer())
+            .transpose()?;
         let opened = self.entry.as_dir()?.open_file_with_status(name, options)?;
         Ok((self.wrap(opened.0).resolve_mountpoint(), opened.1))
     }

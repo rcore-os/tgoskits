@@ -27,8 +27,8 @@ use axfs_ng_vfs::{
     CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
     DirectoryCursor, FileNode, FileRangeOperation, Filesystem, FilesystemMountLease, FilesystemOps,
     Metadata, MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType, Reference,
-    RegularFileOps, RenameOptions, StatFs, SymlinkOps, TypeMap, VfsDomain, VfsError, VfsResult,
-    WeakDirEntry, XattrOps, XattrSetMode,
+    RegularFileOps, RenameOptions, ResidentPageQuota, StatFs, SymlinkOps, TypeMap, VfsDomain,
+    VfsError, VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
 };
 use hashbrown::HashMap;
 use slab::Slab;
@@ -36,7 +36,7 @@ use slab::Slab;
 const TMPFS_MAGIC: u32 = 0x0102_1994;
 const RAMFS_MAGIC: u32 = 0x8584_58f6;
 const STATFS_BLOCK_SIZE: u64 = 4096;
-const DEFAULT_TMPFS_SIZE: u64 = 4 * 1024 * 1024 * 1024;
+const INLINE_SYMLINK_BYTES: usize = 128;
 
 const TMPFS_NESTED_DIR_ENTRIES_SUBCLASS: u32 = 1;
 
@@ -96,20 +96,24 @@ pub trait FileStorage: Send + Sync {
     ) -> VfsResult<()>;
 }
 
-/// Quota of the mounted instance. Storage commits it with its length changes.
-pub struct QuotaCharge(Weak<MemoryFs>);
+/// Shared quota of the mounted instance. Resident storage charges allocated blocks.
+pub struct MemoryPageQuota(Weak<MemoryFs>);
 
-impl QuotaCharge {
-    pub fn resize(&self, old_len: u64, new_len: u64) -> VfsResult<()> {
-        self.0
-            .upgrade()
-            .ok_or(VfsError::BadState)?
-            .resize_usage(old_len, new_len)
+impl ResidentPageQuota for MemoryPageQuota {
+    fn reserve_page(&self) -> VfsResult<()> {
+        let fs = self.0.upgrade().ok_or(VfsError::BadState)?;
+        fs.usage.lock_irqsave().blocks.reserve_one()
+    }
+
+    fn release_page(&self) {
+        if let Some(fs) = self.0.upgrade() {
+            fs.usage.lock_irqsave().blocks.release_one();
+        }
     }
 }
 
 /// Supplies file operations and optional typed inode state for the VFS.
-pub type StorageFactory = fn(QuotaCharge, &mut TypeMap) -> Box<dyn FileStorage>;
+pub type StorageFactory = fn(MemoryPageQuota, &mut TypeMap) -> Box<dyn FileStorage>;
 
 /// The supported RAM filesystem configurations.
 pub enum MemoryKind {
@@ -121,9 +125,50 @@ pub enum MemoryKind {
 }
 
 #[derive(Clone, Copy)]
-struct ByteQuota {
+struct Quota {
     limit: Option<u64>,
     used: u64,
+}
+
+impl Quota {
+    fn new(limit: Option<u64>) -> Self {
+        Self { limit, used: 0 }
+    }
+
+    fn reserve_one(&mut self) -> VfsResult<()> {
+        let used = self.used.checked_add(1).ok_or(VfsError::StorageFull)?;
+        if self.limit.is_some_and(|limit| used > limit) {
+            return Err(VfsError::StorageFull);
+        }
+        self.used = used;
+        Ok(())
+    }
+
+    fn release_one(&mut self) {
+        self.used -= 1;
+    }
+
+    fn set_limit(&mut self, limit: u64) -> VfsResult<()> {
+        let new_limit = NonZeroU64::new(limit).map(NonZeroU64::get);
+        if new_limit.is_some_and(|limit| self.limit.is_none() || limit < self.used) {
+            return Err(VfsError::InvalidInput);
+        }
+        self.limit = new_limit;
+        Ok(())
+    }
+
+    fn capacity(&self) -> (u64, u64) {
+        match self.limit {
+            Some(limit) => (limit, limit - self.used),
+            None => (0, 0),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MemoryUsage {
+    blocks: Quota,
+    inodes: Quota,
 }
 
 /// A simple in-memory filesystem that supports basic file operations.
@@ -132,9 +177,7 @@ pub struct MemoryFs {
     self_ref: Weak<Self>,
     name: &'static str,
     fs_type: u32,
-    byte_quota: RawSpinLock<ByteQuota>,
-    inode_limit: Option<NonZeroU64>,
-    used_inodes: AtomicU64,
+    usage: RawSpinLock<MemoryUsage>,
     // Inodes may be released from atomic cleanup paths, so the slab and
     // metadata locks must not sleep.
     inodes: RawSpinLock<Slab<Arc<Inode>>>,
@@ -181,11 +224,8 @@ impl Drop for MemoryMountLease {
 
 impl Drop for MemoryFs {
     fn drop(&mut self) {
-        let used = self.byte_quota.lock_irqsave().used;
-        log::info!(
-            "releasing decoded {} filesystem ({used} file bytes)",
-            self.name
-        );
+        let used = self.usage.lock_irqsave().blocks.used;
+        log::info!("releasing decoded {} filesystem ({used} blocks)", self.name);
     }
 }
 
@@ -205,12 +245,10 @@ impl MemoryFs {
             storage,
             name,
             fs_type,
-            byte_quota: RawSpinLock::new(ByteQuota {
-                limit: size_limit,
-                used: 0,
+            usage: RawSpinLock::new(MemoryUsage {
+                blocks: Quota::new(size_limit.map(|bytes| bytes.div_ceil(STATFS_BLOCK_SIZE))),
+                inodes: Quota::new(inode_limit.map(NonZeroU64::get)),
             }),
-            inode_limit,
-            used_inodes: AtomicU64::new(0),
             inodes: RawSpinLock::new(Slab::new()),
             root: RawSpinLock::new(None),
             mount_lease: RawSpinLock::new(Weak::new()),
@@ -235,46 +273,27 @@ impl MemoryFs {
         self.inodes.lock_irqsave()[ino as usize - 1].clone()
     }
 
-    fn reserve_inode(&self) -> VfsResult<()> {
-        self.used_inodes
-            .try_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |used| {
-                used.checked_add(1)
-                    .filter(|next| self.inode_limit.is_none_or(|limit| *next <= limit.get()))
-            })
-            .map_err(|_| VfsError::StorageFull)?;
-        Ok(())
-    }
-
-    fn resize_usage(&self, old_len: u64, new_len: u64) -> VfsResult<()> {
-        let mut quota = self.byte_quota.lock_irqsave();
-        if new_len <= old_len {
-            quota.used -= old_len - new_len;
-        } else {
-            let used = quota
-                .used
-                .checked_add(new_len - old_len)
-                .ok_or(VfsError::StorageFull)?;
-            if quota.limit.is_some_and(|limit| used > limit) {
-                return Err(VfsError::StorageFull);
-            }
-            quota.used = used;
-        }
-        Ok(())
-    }
-
-    /// Changes the byte limit of the tmpfs that owns this entry. A limited
-    /// instance can become unlimited; an unlimited instance cannot be capped.
-    pub fn reconfigure_tmpfs_size(entry: &DirEntry, bytes: Option<NonZeroU64>) -> VfsResult<()> {
+    /// Atomically reconfigures tmpfs byte and inode limits. An omitted limit is
+    /// preserved; zero removes it. Linux does not retroactively cap an unlimited
+    /// resource or let either limit fall below current use.
+    pub fn reconfigure_tmpfs_limits(
+        entry: &DirEntry,
+        bytes: Option<u64>,
+        inodes: Option<u64>,
+    ) -> VfsResult<()> {
         let node = entry.downcast::<MemoryNode>()?;
         if node.fs.fs_type != TMPFS_MAGIC {
             return Err(VfsError::InvalidInput);
         }
-        let limit = bytes.map(NonZeroU64::get);
-        let mut quota = node.fs.byte_quota.lock_irqsave();
-        if limit.is_some_and(|limit| quota.limit.is_none() || limit < quota.used) {
-            return Err(VfsError::InvalidInput);
+        let mut usage = node.fs.usage.lock_irqsave();
+        let mut next = *usage;
+        if let Some(bytes) = bytes {
+            next.blocks.set_limit(bytes.div_ceil(STATFS_BLOCK_SIZE))?;
         }
-        quota.limit = limit;
+        if let Some(inodes) = inodes {
+            next.inodes.set_limit(inodes)?;
+        }
+        *usage = next;
         Ok(())
     }
 
@@ -342,32 +361,15 @@ impl FilesystemOps for MemoryFs {
     }
 
     fn stat(&self) -> VfsResult<StatFs> {
-        // Override dummy_stat_fs (which reports 50 KiB total = 100 blocks * 512 B):
-        // BookKeeper / RocksDB / many Java servers refuse to allocate ledger / SST
-        // / WAL when File.getUsableSpace() < minUsableSizeForEntryLogCreation
-        // (default 1 GiB), throwing NoWritableLedgerDirException from a critical
-        // bookie thread that exits the JVM silently. Pulsar standalone died here.
-        // Linux tmpfs reports total = total_RAM / 2 by default; we lack a proper
-        // accounting layer, so advertise 4 GiB / 4 GiB free with realistic block
-        // size, which is enough to unblock every Java server we've hit and remains
-        // accurate when the guest VM has >= 2 GiB.
-        let quota = *self.byte_quota.lock_irqsave();
-        let size_limit = quota.limit.unwrap_or(DEFAULT_TMPFS_SIZE);
-        let blocks = size_limit.div_ceil(STATFS_BLOCK_SIZE);
-        let used_blocks = quota.used.div_ceil(STATFS_BLOCK_SIZE);
-        let (file_count, free_file_count) = self.inode_limit.map_or((0, 1 << 16), |limit| {
-            let total = limit.get();
-            (
-                total,
-                total.saturating_sub(self.used_inodes.load(AtomicOrdering::Acquire)),
-            )
-        });
+        let usage = *self.usage.lock_irqsave();
+        let (blocks, free_blocks) = usage.blocks.capacity();
+        let (file_count, free_file_count) = usage.inodes.capacity();
         Ok(StatFs {
             fs_type: self.fs_type,
             block_size: STATFS_BLOCK_SIZE as u32,
             blocks,
-            blocks_free: blocks.saturating_sub(used_blocks),
-            blocks_available: blocks.saturating_sub(used_blocks),
+            blocks_free: free_blocks,
+            blocks_available: free_blocks,
             file_count,
             free_file_count,
             name_length: axfs_ng_vfs::path::MAX_NAME_LEN as _,
@@ -380,7 +382,7 @@ fn release_inode(fs: &MemoryFs, inode: &Arc<Inode>, nlink: u64) {
     let mut inodes = fs.inodes.lock_irqsave();
     let mut metadata = inode.metadata.lock_irqsave();
     if nlink != 0 && metadata.node_type != NodeType::Directory && metadata.nlink > 1 {
-        fs.used_inodes.fetch_sub(1, AtomicOrdering::AcqRel);
+        fs.usage.lock_irqsave().inodes.release_one();
     }
     metadata.nlink -= nlink;
     if metadata.nlink == 0 && Arc::strong_count(inode) == 2 {
@@ -433,18 +435,26 @@ impl Inode {
         attr: CreateAttr,
         dir_entries_subclass: u32,
     ) -> VfsResult<Arc<Inode>> {
-        fs.reserve_inode()?;
+        fs.usage.lock_irqsave().inodes.reserve_one()?;
         let mut user_data = TypeMap::new();
         let content = match spec {
             CreateSpec::Directory => NodeContent::Dir(DirContent::default()),
             CreateSpec::Regular => {
-                let quota = QuotaCharge(Arc::downgrade(fs));
+                let quota = MemoryPageQuota(Arc::downgrade(fs));
                 NodeContent::File((fs.storage)(quota, &mut user_data))
             }
             CreateSpec::Symlink { target } => {
-                if let Err(error) = fs.resize_usage(0, target.len() as u64) {
-                    fs.used_inodes.fetch_sub(1, AtomicOrdering::AcqRel);
-                    return Err(error);
+                if target.len() >= STATFS_BLOCK_SIZE as usize {
+                    fs.usage.lock_irqsave().inodes.release_one();
+                    return Err(VfsError::NameTooLong);
+                }
+                // Short shmem symlinks store their NUL-terminated target inline.
+                if target.len() >= INLINE_SYMLINK_BYTES {
+                    let mut usage = fs.usage.lock_irqsave();
+                    if let Err(error) = usage.blocks.reserve_one() {
+                        usage.inodes.release_one();
+                        return Err(error);
+                    }
                 }
                 NodeContent::Symlink(target.to_owned())
             }
@@ -524,9 +534,13 @@ impl Drop for Inode {
         let Some(fs) = self.fs.upgrade() else {
             return;
         };
-        fs.used_inodes.fetch_sub(1, AtomicOrdering::AcqRel);
-        let bytes = self.file_len();
-        fs.byte_quota.lock_irqsave().used -= bytes;
+        let mut usage = fs.usage.lock_irqsave();
+        usage.inodes.release_one();
+        if let NodeContent::Symlink(target) = &self.content
+            && target.len() >= INLINE_SYMLINK_BYTES
+        {
+            usage.blocks.release_one();
+        }
     }
 }
 
@@ -598,7 +612,7 @@ impl InodeRef {
         if metadata.nlink == 0 {
             return Err(VfsError::NotFound);
         }
-        fs.reserve_inode()?;
+        fs.usage.lock_irqsave().inodes.reserve_one()?;
         metadata.nlink += 1;
         Ok(Self {
             fs,

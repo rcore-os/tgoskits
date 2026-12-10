@@ -1,6 +1,7 @@
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use ax_sync::Mutex;
 use inherit_methods_macro::inherit_methods;
 
 use crate::{CachedWriteAdmission, DirEntry, VfsResult};
@@ -137,6 +138,14 @@ pub enum CacheWriteback {
     Periodic,
 }
 
+/// Quota for the data pages of a resident filesystem instance.
+pub trait ResidentPageQuota: Send + Sync {
+    /// Reserves one page before it may become visible to readers.
+    fn reserve_page(&self) -> VfsResult<()>;
+    /// Returns a previous reservation on rollback, truncation, or final drop.
+    fn release_page(&self);
+}
+
 /// Runtime page-cache operations available to filesystem backends.
 pub trait CacheHost: Send + Sync {
     fn writeback_filesystem(&self, id: FilesystemId, mode: CacheWriteback) -> VfsResult<()>;
@@ -149,13 +158,23 @@ pub trait CacheHost: Send + Sync {
 }
 
 /// VFS superblock flags shared by every mount of a filesystem instance.
-#[derive(Debug)]
 pub(crate) struct FilesystemMountState {
     pub(crate) id: FilesystemId,
     pub(crate) domain: Arc<crate::VfsDomain>,
     anonymous_device: u64,
     readonly: AtomicBool,
+    writers: Mutex<usize>,
     _instance_lease: Option<Arc<dyn FilesystemMountLease>>,
+}
+
+impl core::fmt::Debug for FilesystemMountState {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("FilesystemMountState")
+            .field("id", &self.id)
+            .field("readonly", &self.is_readonly())
+            .finish_non_exhaustive()
+    }
 }
 
 impl FilesystemMountState {
@@ -170,6 +189,7 @@ impl FilesystemMountState {
             domain: domain.clone(),
             anonymous_device: domain.next_device_number.fetch_add(1, Ordering::Relaxed),
             readonly: AtomicBool::new(readonly),
+            writers: Mutex::new(0),
             _instance_lease: lease,
         }
     }
@@ -180,6 +200,44 @@ impl FilesystemMountState {
 
     pub(crate) fn set_readonly(&self, readonly: bool) {
         self.readonly.store(readonly, Ordering::Release);
+    }
+
+    pub(crate) fn acquire_writer(self: &Arc<Self>) -> VfsResult<FilesystemWriter> {
+        let mut writers = self.writers.lock();
+        if self.is_readonly() {
+            return Err(crate::VfsError::ReadOnlyFilesystem);
+        }
+        *writers = writers
+            .checked_add(1)
+            .ok_or(crate::VfsError::ValueOverflow)?;
+        Ok(FilesystemWriter(self.clone()))
+    }
+
+    pub(crate) fn reconfigure(
+        &self,
+        readonly: Option<bool>,
+        commit: impl FnOnce() -> VfsResult<()>,
+    ) -> VfsResult<()> {
+        // A new writer cannot enter between the last-writer check, backend
+        // reconfiguration and publication of the shared superblock flags.
+        let writers = self.writers.lock();
+        if readonly == Some(true) && *writers != 0 {
+            return Err(crate::VfsError::ResourceBusy);
+        }
+        commit()?;
+        if let Some(readonly) = readonly {
+            self.set_readonly(readonly);
+        }
+        Ok(())
+    }
+}
+
+/// Keeps a filesystem writable while an open file description or its mapping lives.
+pub struct FilesystemWriter(Arc<FilesystemMountState>);
+
+impl Drop for FilesystemWriter {
+    fn drop(&mut self) {
+        *self.0.writers.lock() -= 1;
     }
 }
 
