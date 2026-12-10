@@ -478,6 +478,25 @@ impl OpenOptions {
         } else {
             target
         };
+        #[cfg(feature = "vfs")]
+        if self.observes_truncate_ancestry()
+            && let ControlFlow::Continue(WalkTarget::Existing {
+                location,
+                observed_name: Some(terminal),
+                newly_created: false,
+            }) = &target
+            && location.node_type() == NodeType::RegularFile
+            && let Some(chain) = terminal.root_ancestry()
+        {
+            match self.pin_terminal(chain, terminal, location, credentials) {
+                Ok(pinned) => return pinned.open().map(ControlFlow::Continue),
+                Err(TerminalSlotError::Unsupported) => {}
+                Err(TerminalSlotError::Reobserve) => return Err(VfsError::WouldBlock),
+                Err(TerminalSlotError::Rejected(error) | TerminalSlotError::Committed(error)) => {
+                    return Err(error);
+                }
+            }
+        }
         let (location, newly_created) = match target {
             ControlFlow::Break(target) => return Ok(ControlFlow::Break(target)),
             ControlFlow::Continue(WalkTarget::Existing {
@@ -502,6 +521,40 @@ impl OpenOptions {
         };
         self.finish_path_open(location, credentials, newly_created)
             .map(ControlFlow::Continue)
+    }
+
+    #[cfg(feature = "vfs")]
+    fn observes_truncate_ancestry(&self) -> bool {
+        self.truncate && !self.path && !self.directory && !self.create && !self.create_new
+    }
+
+    #[cfg(feature = "vfs")]
+    fn pin_terminal<'a>(
+        &'a self,
+        chain: &RootAncestry<'_>,
+        terminal: &TerminalName<'_>,
+        expected: &Location,
+        credentials: &'a dyn AccessPolicy,
+    ) -> Result<AdmittedTerminal<'a>, TerminalSlotError> {
+        let observation = chain
+            .namespace()
+            .terminal_observation(terminal.parent(), &terminal.name, Some(expected))
+            .map_err(TerminalSlotError::Rejected)?;
+        let pin = chain
+            .bind_existing(observation)?
+            .pin_existing(&TerminalCreateAccess {
+                credentials,
+                ancestry: Some(chain),
+            })?;
+
+        // The existing object is selected under the VFS reservations. Final
+        // open checks and I/O use only that pinned object, not its name.
+        Ok(AdmittedTerminal {
+            pin,
+            newly_created: false,
+            options: self,
+            credentials,
+        })
     }
 
     fn creates_regular_without_following(&self) -> bool {
@@ -742,7 +795,7 @@ impl TerminalCreateAccess<'_> {
         self.credentials
             .check_access(parent, NodePermission::OTHER_EXEC)?;
         #[cfg(feature = "vfs")]
-        if let Some(chain) = self.ancestry {
+        if let Some(chain) = self.ancestry.filter(|chain| !chain.edges.is_empty()) {
             // The last child is parent, which has already been checked.
             for edge in chain.edges.iter().rev().skip(1) {
                 self.credentials
@@ -765,6 +818,8 @@ impl AccessPolicy for TerminalCreateAccess<'_> {
             self.check_search(parent)?;
             self.credentials
                 .check_access(parent, NodePermission::OTHER_WRITE)
+        } else if required == NodePermission::OTHER_EXEC {
+            self.check_search(parent)
         } else {
             self.credentials.check_access(parent, required)
         }
@@ -853,6 +908,11 @@ impl WalkEnd for OpenEnd<'_> {
     #[cfg(feature = "vfs")]
     fn observes_scoped_create_ancestry(&self) -> bool {
         self.relative_credentials.is_some()
+    }
+
+    #[cfg(feature = "vfs")]
+    fn observes_truncate_ancestry(&self) -> bool {
+        self.options.observes_truncate_ancestry()
     }
 
     #[cfg(feature = "vfs")]

@@ -120,6 +120,11 @@ pub(crate) trait WalkEnd {
     }
 
     #[cfg(feature = "vfs")]
+    fn observes_truncate_ancestry(&self) -> bool {
+        false
+    }
+
+    #[cfg(feature = "vfs")]
     fn lookup_scoped_create(&mut self, terminal: &TerminalName<'_>) -> VfsResult<FinalLookup> {
         self.lookup(terminal.parent(), &terminal.name, false)
     }
@@ -220,6 +225,16 @@ impl<'path> RootAncestry<'path> {
                 }
             },
         })
+    }
+
+    pub(crate) fn bind_existing<'obs>(
+        &'obs self,
+        observation: TerminalObservation<'obs>,
+    ) -> Result<TerminalObservation<'obs>, TerminalSlotError> {
+        if matches!(&self.start, RootStart::ProcessRoot(_)) {
+            return Ok(observation.with_namespace_root_ancestors(self.start(), &self.edges));
+        }
+        self.bind_observation(observation)
     }
 
     fn lookup_component(
@@ -529,6 +544,9 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
         #[cfg(feature = "vfs")]
         let relative_create = self.flags.is_empty() && end.observes_scoped_create_ancestry();
         #[cfg(feature = "vfs")]
+        let pin_existing =
+            ResolveFlags::all().contains(self.flags) && end.observes_truncate_ancestry();
+        #[cfg(feature = "vfs")]
         let mut ancestry = None;
         'walk: loop {
             let mut created = false;
@@ -565,7 +583,9 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                         }
                         location = root.clone();
                         #[cfg(feature = "vfs")]
-                        if scoped_create && segment.tail.initial {
+                        if (scoped_create || (pin_existing && self.scoped()))
+                            && segment.tail.initial
+                        {
                             // Only IN_ROOT reaches this branch for scoped create.
                             // Seed from the root just selected by this walk.
                             ancestry = self.selected_create_start(&location);
@@ -573,19 +593,23 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                         // A nested or resumed segment cannot restore evidence.
                         if direct.is_some() && segment.tail.initial {
                             direct = Some(DirectFromSnapshot::Root(self.context));
-                            #[cfg(feature = "vfs")]
-                            if end.observes_create_ancestry()
-                                && root.is_root_of_mount()
-                                && Arc::ptr_eq(
-                                    root.mountpoint(),
-                                    &self.context.mount_namespace().root_mount(),
-                                )
-                            {
-                                ancestry = Some(RootAncestry {
-                                    start: RootStart::ProcessRoot(self.context),
-                                    edges: Vec::new(),
-                                });
-                            }
+                        }
+                        #[cfg(feature = "vfs")]
+                        if segment.tail.initial
+                            && ((direct.is_some() && end.observes_create_ancestry())
+                                || (pin_existing
+                                    && !self.scoped()
+                                    && self.context.permission_boundary().is_none()))
+                            && root.is_root_of_mount()
+                            && Arc::ptr_eq(
+                                root.mountpoint(),
+                                &self.context.mount_namespace().root_mount(),
+                            )
+                        {
+                            ancestry = Some(RootAncestry {
+                                start: RootStart::ProcessRoot(self.context),
+                                edges: Vec::new(),
+                            });
                         }
                     }
                     Component::ParentDir => {
@@ -605,7 +629,10 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                     Component::Normal(name) => {
                         self.observer.search(&location)?;
                         #[cfg(feature = "vfs")]
-                        if (scoped_create || relative_create) && first && segment.tail.initial {
+                        if (scoped_create || relative_create || pin_existing)
+                            && first
+                            && segment.tail.initial
+                        {
                             ancestry = self.selected_create_start(&location);
                         }
                         let final_component = components.next().is_none();
@@ -619,7 +646,7 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                             // An explicit dirfd can be above the process
                             // root. Do not extend DAC rechecks past the
                             // earlier cutoff used by the actual search.
-                            let other_search_cutoff = scoped_create
+                            let other_search_cutoff = self.scoped()
                                 && chain.selected_start_snapshot().is_none()
                                 && location.ptr_eq(self.context.root_dir())
                                 && !location.ptr_eq(chain.start());
@@ -740,7 +767,19 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                                 // A covering mount returns its root, not the
                                 // object selected in the parent's name slot.
                                 // A trailing `.` is normalized by Components.
-                                observed_name = Some(TerminalName::new(location, name, direct));
+                                let terminal = TerminalName::new(location, name, direct);
+                                #[cfg(feature = "vfs")]
+                                let terminal = if pin_existing {
+                                    // For a directly observed mount root the
+                                    // final slot itself completes the chain.
+                                    TerminalName {
+                                        ancestry: ancestry.take(),
+                                        ..terminal
+                                    }
+                                } else {
+                                    terminal
+                                };
+                                observed_name = Some(terminal);
                             }
                             location = next;
                             created = new;

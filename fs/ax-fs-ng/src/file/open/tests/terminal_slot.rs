@@ -668,13 +668,15 @@ fn selected_terminal_create_preserves_search_boundary_and_existing_truncate() {
         .unwrap();
     file.set_len(32).unwrap();
     assert_eq!(original.metadata().unwrap().size, 32);
-    options.truncate(true);
+    let mut truncate = options.clone();
+    truncate.create(false).truncate(true);
+    let policy = TerminalOpenPolicy::default();
     let ControlFlow::Continue((opened, created)) = open(
-        &options,
+        &truncate,
         &dirfd,
         "/branch/absolute",
-        ResolveFlags::IN_ROOT,
-        &axfs_ng_vfs::AllowAllPolicy,
+        ResolveFlags::IN_ROOT | ResolveFlags::NO_XDEV,
+        &policy,
     )
     .unwrap() else {
         panic!("expected an existing file");
@@ -682,6 +684,8 @@ fn selected_terminal_create_preserves_search_boundary_and_existing_truncate() {
     assert!(!created);
     assert!(opened.into_file().unwrap().location().ptr_eq(&original));
     assert_eq!(original.metadata().unwrap().size, 0);
+    // The three walk searches plus the two reserved-chain searches.
+    assert_eq!(*policy.searches.lock().unwrap(), 5);
 
     enclosing
         .update_metadata(MetadataUpdate {
