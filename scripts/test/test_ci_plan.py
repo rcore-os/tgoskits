@@ -1530,10 +1530,17 @@ command = "true"
             "Kernel panic - not syncing",
             "IVSHMEM_LINUX_PREPARE_FAIL reason=release-mismatch",
             "[VM 1] IVSHMEM_LINUX_INIT FAIL reason=benchmark-exit",
+            "IVSHMEM_LINUX_INIT FAIL reason=program-missing\n",
+            "[VM 1] IVSHMEM_LINUX_INIT FAIL reason=benchmark-exit status=1\r\n",
             "AXVISOR_IVSHMEM_BENCH_FAIL reason=timeout case=0 iteration=0",
             "[VM 2] AXVISOR_IVSHMEM_BENCH_RESULT=FAIL reason=payload",
         ):
             self.assertTrue(any(re.search(pattern, line) for pattern in config["fail_regex"]), line)
+        for line in (
+            "IVSHMEM_LINUX_INIT FAIL reason=benchmark-exit status=not-a-number\n",
+            "echo IVSHMEM_LINUX_INIT FAIL reason=benchmark-exit status=1\n",
+        ):
+            self.assertFalse(any(re.search(pattern, line) for pattern in config["fail_regex"]), line)
 
     def test_single_client_robot_check_routing(self) -> None:
         root = MODULE_PATH.parents[2]

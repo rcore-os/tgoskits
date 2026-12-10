@@ -10,7 +10,7 @@ fail_regex = [
   "(?i)segmentation fault",
   "(?m)^(?:\\[VM \\d+\\] )?ERROR: CONFIG_MAX_XLAT_TABLES is too small\\s*$",
   "(?m)^(?:\\[VM 1\\] )?IVSHMEM_LINUX_PREPARE_FAIL reason=[^\\r\\n ]+\\s*$",
-  "(?m)^(?:\\[VM \\d+\\] )?IVSHMEM_LINUX_INIT FAIL reason=[^\\r\\n ]+\\s*$",
+  "(?m)^(?:\\[VM \\d+\\] )?IVSHMEM_LINUX_INIT FAIL reason=[^\\r\\n ]+(?:[ \\t]+status=[0-9]+)?[ \\t]*\\r?$",
   "(?m)^(?:\\[VM \\d+\\] )?AXVISOR_IVSHMEM_BENCH_FAIL .*$",
   "(?m)^(?:\\[VM \\d+\\] )?AXVISOR_IVSHMEM_BENCH_RESULT=FAIL .*$",
 ]
