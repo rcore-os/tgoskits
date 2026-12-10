@@ -10,10 +10,9 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::{
-    any::Any,
-    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-};
+use core::{any::Any};
+use ax_atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
 
 use ax_lazyinit::LazyInit;
 use axpoll::{IoEvents, Pollable};

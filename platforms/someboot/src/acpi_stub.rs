@@ -5,10 +5,6 @@ use core::{ffi::c_void, ops::Range};
 pub(crate) mod earlycon {
     use crate::console::{ConsoleSpec, EarlyUartInitError};
 
-    pub(crate) fn acpi_setup_earlycon() -> Option<()> {
-        None
-    }
-
     pub(crate) fn discover() -> Option<Result<ConsoleSpec, EarlyUartInitError>> {
         None
     }

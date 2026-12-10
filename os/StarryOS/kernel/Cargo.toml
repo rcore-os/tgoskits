@@ -170,12 +170,6 @@ thiserror.workspace = true
 uluru = "3.1.0"
 xmas-elf = "0.9"
 zerocopy = { workspace = true, features = ["derive"], default-features = true }
-static-keys = "0.8"
-ddebug = "0.5"
-kprobe = { workspace = true }
-kmod = { version = "0.3", package = "kmod-tools" }
-kmod-loader = "0.3.1"
-lwprintf-rs = "0.3"
 some-serial = { workspace = true, optional = true }
 sg200x-bsp = { workspace = true, optional = true, features = ["c906", "cv182x-host"] }
 cvi-vdec-uapi = { workspace = true, optional = true }
@@ -185,6 +179,14 @@ sg200x-jpu = { workspace = true, optional = true }
 # must come from the same version as sg200x-bsp's ReadWrite types.
 tock-registers = { workspace = true, optional = true }
 ax-tracepoint.workspace = true
+
+[target.'cfg(not(target_arch = "riscv32"))'.dependencies]
+kprobe = { workspace = true }
+lwprintf-rs = "0.3"
+static-keys = "0.8"
+ddebug = "0.5"
+kmod = { version = "0.3", package = "kmod-tools" }
+kmod-loader = "0.3.1"
 kbpf-basic = "0.6"
 rbpf = { version = "0.4", default-features = false }
 
@@ -218,6 +220,15 @@ x86 = "0.52"
 
 [target.'cfg(any(target_arch = "riscv32", target_arch = "riscv64"))'.dependencies]
 riscv.workspace = true
+
+[target.'cfg(target_has_atomic = "64")'.dependencies]
+ax-atomic.workspace = true
+
+[target.'cfg(all(not(target_has_atomic = "64"), any(target_os = "linux", target_os = "android")))'.dependencies]
+ax-atomic = { workspace = true, features = ["fallback"] }
+
+[target.'cfg(all(not(target_has_atomic = "64"), not(any(target_os = "linux", target_os = "android"))))'.dependencies]
+ax-atomic = { workspace = true, features = ["single-core"] }
 
 [target.'cfg(target_arch = "aarch64")'.dependencies]
 ax-cpu = { workspace = true, features = ["pmu"] }

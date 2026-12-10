@@ -474,7 +474,7 @@ fn exit_robust_list(
         };
         let next_entry = node.next;
         if entry != pending {
-            handle_futex_death(current, thr, entry, offset, false).unwrap_or_else(|err| {
+            handle_futex_death(current, thr, entry, offset as i64, false).unwrap_or_else(|err| {
                 debug!("robust list: failed to clean entry {entry:?}: {err:?}");
             });
         }
@@ -490,7 +490,7 @@ fn exit_robust_list(
 
     // Process the pending entry that was skipped in the loop
     if !pending.is_null() && !core::ptr::eq(pending, end_ptr) {
-        handle_futex_death(current, thr, pending, offset, true).unwrap_or_else(|err| {
+        handle_futex_death(current, thr, pending, offset as i64, true).unwrap_or_else(|err| {
             debug!("robust list: failed to clean pending entry {pending:?}: {err:?}");
         });
     }
@@ -571,6 +571,7 @@ pub fn do_exit(exit_code: i32, group_exit: bool) {
     // exiting thread, not just the last in the group.
     #[cfg(target_arch = "aarch64")]
     crate::perf::task::on_task_exit(thr);
+    #[cfg(not(target_arch = "riscv32"))]
     crate::perf::sw::on_task_exit(thr);
 
     // Robust futex ownership must be released before clone-child-tid wakes a

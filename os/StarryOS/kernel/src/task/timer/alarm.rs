@@ -1,3 +1,5 @@
+#[cfg(not(target_has_atomic = "64"))]
+use ax_atomic::AtomicExt;
 use alloc::vec::Vec;
 
 use super::*;

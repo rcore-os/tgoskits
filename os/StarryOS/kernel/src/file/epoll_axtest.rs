@@ -8,11 +8,10 @@ use alloc::{borrow::Cow, boxed::Box, sync::Arc, task::Wake, vec::Vec};
 #[cfg(all(test, axtest))]
 use core::ptr;
 #[cfg(all(test, axtest))]
-use core::sync::atomic::{AtomicPtr, AtomicU64};
-use core::{
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
-    task::Waker,
-};
+use ax_atomic::{AtomicPtr, AtomicU64};
+use core::{task::Waker};
+use ax_atomic::{AtomicBool, AtomicUsize, Ordering};
+
 
 #[cfg(all(test, axtest))]
 use ax_std::os::arceos::task as scheduler;

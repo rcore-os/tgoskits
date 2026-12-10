@@ -6,7 +6,8 @@ use core::{
 
 use ax_runtime::hal::time::TimeValue;
 use axpoll::{IoEvents, Pollable};
-use linux_raw_sys::general::{POLLNVAL, RLIMIT_NOFILE, pollfd, timespec};
+use linux_raw_sys::general::{POLLNVAL, RLIMIT_NOFILE, pollfd};
+use crate::syscall::AbiTimespec;
 use starry_signal::SignalSet;
 
 use super::FdPollSet;
@@ -186,7 +187,7 @@ pub fn sys_ppoll(
     current: &crate::task::UserTaskRef,
     fds: UserPtr<pollfd>,
     nfds: i32,
-    timeout: UserConstPtr<timespec>,
+    timeout: UserConstPtr<AbiTimespec>,
     sigmask: UserConstPtr<SignalSet>,
     sigsetsize: usize,
 ) -> StarryResult<isize> {

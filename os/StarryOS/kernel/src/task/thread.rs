@@ -1,21 +1,20 @@
 //! Thread-owned state and its synchronization boundaries.
 
 use alloc::{sync::Arc, vec::Vec};
-use core::{
-    cell::UnsafeCell,
-    sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, Ordering},
-};
+use core::cell::UnsafeCell;
 
+use ax_atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use ax_runtime::hal::{cpu::user::UserContext, percpu::CpuPin, time::TimeValue};
 use axpoll_set::PollSet;
 use scope_local::{ActiveScope, LocalItem, Scope};
 use starry_signal::{SignalSet, Signo, api::ThreadSignalManager};
 
+#[cfg(not(target_arch = "riscv32"))]
+use super::bounded_stack::BoundedStack;
 use super::{
     CpuTimeAccounting, Cred, ExitPathLease, PidIdentity, PidNamespaceRef, PidRoleLease,
     ProcessData, ROOT_PID_NS, SeccompDecision, SeccompState, SeccompStateStore, SockFilter, Tid,
     TidNumber, UserTaskRef,
-    bounded_stack::BoundedStack,
     futex::ThreadWaitState,
     future,
     interruption::{InterruptSnapshot, InterruptState},
@@ -29,6 +28,7 @@ use crate::{
     sync::{Mutex, MutexGuard, PreemptIrqSaveGuard, RawSpinLock, RawSpinRwLock},
 };
 
+#[cfg(not(target_arch = "riscv32"))]
 const KRETPROBE_STACK_CAPACITY: usize = 16;
 const SYSCALL_WORK_SECCOMP: u32 = 1 << 0;
 
@@ -270,6 +270,7 @@ impl ThreadSecurity {
 /// Probe, crash-dump, and PMU state observed from trap or scheduler context.
 struct ThreadTrace {
     fault_dump_signo: AtomicU8,
+    #[cfg(not(target_arch = "riscv32"))]
     kretprobe_stack:
         RawSpinLock<BoundedStack<kprobe::retprobe::RetprobeInstance, KRETPROBE_STACK_CAPACITY>>,
     #[cfg(target_arch = "aarch64")]
@@ -280,6 +281,7 @@ impl ThreadTrace {
     fn new() -> Self {
         Self {
             fault_dump_signo: AtomicU8::new(0),
+            #[cfg(not(target_arch = "riscv32"))]
             kretprobe_stack: RawSpinLock::new(BoundedStack::new()),
             #[cfg(target_arch = "aarch64")]
             perf: crate::perf::task_context::ThreadPerfContext::new(),
@@ -362,8 +364,10 @@ pub struct Thread {
     scheduling: Mutex<ThreadSchedulingState>,
     trace: ThreadTrace,
     /// Per-task software perf bindings. Inherited tasks own slice-local state.
+    #[cfg(not(target_arch = "riscv32"))]
     pub(crate) perf_sw_counters: Arc<crate::perf::sw::SwTaskContext>,
     /// Last CPU observed by the software perf scheduler hook.
+    #[cfg(not(target_arch = "riscv32"))]
     pub(crate) perf_sw_last_cpu: AtomicU32,
 }
 
@@ -468,7 +472,9 @@ impl Thread {
             security: ThreadSecurity::new(parent_cred)?,
             scheduling: Mutex::new(ThreadSchedulingState::default()),
             trace: ThreadTrace::new(),
+            #[cfg(not(target_arch = "riscv32"))]
             perf_sw_counters: super::allocation::try_arc(Default::default())?,
+            #[cfg(not(target_arch = "riscv32"))]
             perf_sw_last_cpu: AtomicU32::new(crate::perf::sw::CPU_UNSET),
             // Register with the process only after every private allocation succeeds.
             signals: ThreadSignals::new(tid, process_signal, signal_mask)?,
@@ -701,12 +707,14 @@ impl Thread {
         unsafe { self.scope.activate_pinned(cpu_pin) };
         #[cfg(target_arch = "aarch64")]
         crate::perf::task::perf_sched_in(self);
+        #[cfg(not(target_arch = "riscv32"))]
         crate::perf::sw::sched_in(self);
     }
 
     pub(super) fn scheduler_switch_out(&self, cpu_pin: &CpuPin<'_>) {
         #[cfg(target_arch = "aarch64")]
         crate::perf::task::perf_sched_out(self);
+        #[cfg(not(target_arch = "riscv32"))]
         crate::perf::sw::sched_out(self);
         // SAFETY: switch-in established exactly one activation for this task,
         // and the scheduler baton still pins the same CPU during switch-out.
@@ -1063,6 +1071,7 @@ impl Thread {
         self.trace.fault_dump_signo.store(0, Ordering::Release);
     }
 
+    #[cfg(not(target_arch = "riscv32"))]
     pub(super) fn push_kretprobe(&self, instance: kprobe::retprobe::RetprobeInstance) {
         let Some(mut stack) = self.trace.kretprobe_stack.try_lock_irqsave() else {
             panic!("nested kretprobe tried to re-enter the current task stack");
@@ -1073,6 +1082,7 @@ impl Thread {
         }
     }
 
+    #[cfg(not(target_arch = "riscv32"))]
     pub(super) fn pop_kretprobe(&self) -> kprobe::retprobe::RetprobeInstance {
         let Some(mut stack) = self.trace.kretprobe_stack.try_lock_irqsave() else {
             panic!("nested kretprobe tried to re-enter the current task stack");

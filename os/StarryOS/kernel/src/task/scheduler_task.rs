@@ -2,13 +2,10 @@
 
 use alloc::{boxed::Box, string::String, sync::Arc};
 #[cfg(axtest)]
-use core::sync::atomic::AtomicUsize;
-use core::{
-    ptr,
-    sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
-    task::{Context, Poll},
-    time::Duration,
-};
+use ax_atomic::AtomicUsize;
+use core::{ptr, task::{Context, Poll}, time::Duration};
+use ax_atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+
 
 use ax_std::os::arceos::task as scheduler;
 
@@ -386,11 +383,13 @@ impl UserTaskIrqView {
     }
 
     /// Pushes one return-probe instance without allocation or recursive spin.
+    #[cfg(not(target_arch = "riscv32"))]
     pub(crate) fn push_kretprobe(&self, instance: kprobe::retprobe::RetprobeInstance) {
         self.extension().thread.push_kretprobe(instance);
     }
 
     /// Pops one return-probe instance without allocation or recursive spin.
+    #[cfg(not(target_arch = "riscv32"))]
     pub(crate) fn pop_kretprobe(&self) -> kprobe::retprobe::RetprobeInstance {
         self.extension().thread.pop_kretprobe()
     }

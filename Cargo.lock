@@ -942,6 +942,7 @@ dependencies = [
 name = "ax-cgroup"
 version = "0.3.0"
 dependencies = [
+ "ax-atomic",
  "ax-crate-interface",
  "ax-lazyinit",
  "ax-sync",
@@ -8682,6 +8683,7 @@ dependencies = [
  "alsa-pcm-uapi",
  "anyhow",
  "ax-alloc",
+ "ax-atomic",
  "ax-block",
  "ax-cgroup",
  "ax-cpu",

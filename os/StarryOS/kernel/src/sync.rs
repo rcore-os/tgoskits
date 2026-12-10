@@ -12,6 +12,8 @@ pub(crate) use ax_runtime::task::sync::{
     Mutex, MutexGuard, PreemptGuard, PreemptIrqSaveGuard, RawSpinLock, RawSpinLockGuard,
     RawSpinLockIrqSaveGuard, RawSpinRwLock,
 };
+#[cfg(not(target_arch = "riscv32"))]
+pub(crate) use ax_runtime::task::sync::RawSpinLockIrqSaveBackend;
 
 /// Ensures that an IRQ-protected vector can accept `additional` elements
 /// without invoking the allocator while its guard is held.

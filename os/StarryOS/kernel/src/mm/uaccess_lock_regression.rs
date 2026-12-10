@@ -1,6 +1,6 @@
 //! Test-only synchronization for the faultable user-copy QEMU regression.
 
-use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use ax_atomic::{AtomicU8, AtomicU64, Ordering};
 
 use crate::task::{UserTaskRef, try_current_user_task, yield_now};
 

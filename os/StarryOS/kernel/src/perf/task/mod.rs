@@ -67,10 +67,9 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::{
-    any::Any,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
-};
+use core::{any::Any};
+use ax_atomic::{AtomicBool, AtomicU64, Ordering};
+
 
 use ax_memory_addr::PhysAddr;
 

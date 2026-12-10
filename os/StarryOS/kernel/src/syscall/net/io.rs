@@ -1,3 +1,9 @@
+use crate::syscall::AbiTimespec;
+#[cfg(target_pointer_width = "32")]
+const SCM_TIMESTAMP: u32 = 29;
+#[cfg(not(target_pointer_width = "32"))]
+use linux_raw_sys::net::SCM_TIMESTAMP;
+
 use alloc::{boxed::Box, vec::Vec};
 use core::{net::Ipv4Addr, time::Duration};
 
@@ -8,11 +14,11 @@ use ax_net::{
 };
 use ax_runtime::hal::time::monotonic_time;
 use linux_raw_sys::{
-    general::{timespec, timeval},
+    general::timeval,
     net::{
         IP_PKTINFO, IP_TOS, IP_TTL, IPPROTO_IPV6, IPV6_TCLASS, MSG_CMSG_CLOEXEC, MSG_CTRUNC,
-        MSG_DONTWAIT, MSG_OOB, MSG_PEEK, MSG_TRUNC, SCM_CREDENTIALS, SCM_TIMESTAMP, SOL_SOCKET,
-        cmsghdr, mmsghdr, msghdr, sockaddr, socklen_t, ucred,
+        MSG_DONTWAIT, MSG_OOB, MSG_PEEK, MSG_TRUNC, SCM_CREDENTIALS, SOL_SOCKET, cmsghdr, mmsghdr,
+        msghdr, sockaddr, socklen_t, ucred,
     },
 };
 
@@ -44,7 +50,7 @@ fn decode_msg_namelen(value: i32) -> StarryResult<socklen_t> {
 
 fn parse_recvmmsg_timeout(
     current: &UserTaskRef,
-    timeout: *const timespec,
+    timeout: *const AbiTimespec,
 ) -> StarryResult<Option<Duration>> {
     if timeout.is_null() {
         return Ok(None);
@@ -742,7 +748,7 @@ pub fn sys_recvmmsg(
     msgvec: UserPtr<mmsghdr>,
     vlen: u32,
     flags: u32,
-    timeout: UserConstPtr<timespec>,
+    timeout: UserConstPtr<AbiTimespec>,
 ) -> StarryResult<isize> {
     let msgvec = msgvec.as_ptr();
     let timeout_ptr = timeout.as_ptr();
@@ -840,13 +846,13 @@ pub fn sys_recvmmsg(
     }
 
     if let Some(left) = remaining {
-        let ts = timespec::from_time_value(left);
-        UserPtr::from(timeout_ptr as *mut timespec).write_abi_fields(
+        let ts = AbiTimespec::from_time_value(left);
+        UserPtr::from(timeout_ptr as *mut AbiTimespec).write_abi_fields(
             current,
-            &mut [0; size_of::<timespec>()],
+            &mut [0; size_of::<AbiTimespec>()],
             |writer| {
-                writer.put_field(core::mem::offset_of!(timespec, tv_sec), &ts.tv_sec)?;
-                writer.put_field(core::mem::offset_of!(timespec, tv_nsec), &ts.tv_nsec)
+                writer.put_field(core::mem::offset_of!(AbiTimespec, tv_sec), &ts.tv_sec)?;
+                writer.put_field(core::mem::offset_of!(AbiTimespec, tv_nsec), &ts.tv_nsec)
             },
         )?;
     }

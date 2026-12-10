@@ -1,9 +1,7 @@
 use alloc::{borrow::Cow, boxed::Box, collections::VecDeque, format, sync::Arc};
-use core::{
-    mem,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
-    task::Waker,
-};
+use core::{mem, task::Waker};
+use ax_atomic::{AtomicBool, AtomicU64, Ordering};
+
 
 use ax_memory_addr::PAGE_SIZE_4K;
 use ax_std::os::arceos::task::{
@@ -1608,10 +1606,9 @@ fn pipe_resize_rounding_and_state_rules_hold_for_test() -> bool {
 #[cfg(all(test, axtest))]
 mod tests {
     use alloc::{string::ToString, sync::Arc, task::Wake};
-    use core::{
-        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
-        task::Waker,
-    };
+        use core::{task::Waker};
+    use ax_atomic::{AtomicBool, AtomicUsize, Ordering};
+
 
     use ax_std::os::arceos::{
         task as scheduler,

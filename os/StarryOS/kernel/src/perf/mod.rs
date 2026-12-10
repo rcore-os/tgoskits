@@ -31,6 +31,7 @@ mod hw_sampling;
 mod inheritance;
 #[cfg(target_arch = "aarch64")]
 mod inheritance_lifecycle;
+#[cfg(not(target_arch = "riscv32"))]
 pub mod kprobe;
 #[cfg(target_arch = "aarch64")]
 mod nofault;
@@ -78,6 +79,7 @@ pub mod tracepoint;
 pub mod uapi;
 #[cfg(target_arch = "aarch64")]
 mod unwind;
+#[cfg(not(target_arch = "riscv32"))]
 pub mod uprobe;
 
 use alloc::{
@@ -86,12 +88,9 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::{
-    any::Any,
-    ffi::c_void,
-    fmt::Debug,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
-};
+use core::{any::Any, ffi::c_void, fmt::Debug};
+use ax_atomic::{AtomicBool, AtomicU64, Ordering};
+
 
 use ax_io::Write;
 use ax_lazyinit::LazyInit;
@@ -1082,6 +1081,7 @@ pub fn perf_event_open(
         } else {
             let args = probe_args.expect("non-hardware perf open has validated probe arguments");
             match args.type_ {
+                #[cfg(not(target_arch = "riscv32"))]
                 PerfTypeId::PERF_TYPE_KPROBE => Box::new(kprobe::perf_event_open_kprobe(args)?),
                 PerfTypeId::PERF_TYPE_SOFTWARE => match args.config {
                     PerfProbeConfig::PerfSwIds(sw_id) if sw::is_counting_sw(sw_id) => {
@@ -1095,6 +1095,7 @@ pub fn perf_event_open(
                 PerfTypeId::PERF_TYPE_TRACEPOINT => {
                     Box::new(tracepoint::perf_event_open_tracepoint(args)?)
                 }
+                #[cfg(not(target_arch = "riscv32"))]
                 PerfTypeId::PERF_TYPE_UPROBE => {
                     Box::new(uprobe::perf_event_open_uprobe(args, target.task())?)
                 }
@@ -1341,7 +1342,7 @@ impl Drop for BPFJitMemory {
 #[cfg(all(test, axtest))]
 mod tests {
     use alloc::sync::Arc;
-    use core::sync::atomic::{AtomicUsize, Ordering};
+    use ax_atomic::{AtomicUsize, Ordering};
 
     use kbpf_basic::{
         linux_bpf::{perf_event_attr, perf_event_sample_format, perf_sw_ids},
