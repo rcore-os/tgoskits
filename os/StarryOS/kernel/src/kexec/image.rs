@@ -851,6 +851,29 @@ mod tests {
     }
 
     #[test]
+    fn rejects_note_version_abi_and_rela_bounds() {
+        let mut version = valid_file(RISCV_SPEC);
+        write_u16(&mut version, NOTE_OFFSET as usize + 12 + 12 + 4, 2);
+        assert!(parse(&version, RISCV_SPEC).is_err());
+
+        let mut abi = valid_file(RISCV_SPEC);
+        write_u32(&mut abi, NOTE_OFFSET as usize + 12 + 12 + 20, 2);
+        assert!(parse(&abi, RISCV_SPEC).is_err());
+
+        let mut rela_outside = valid_file(RISCV_SPEC);
+        write_u64(&mut rela_outside, DATA_OFFSET as usize + 8, BASE + 0x5000);
+        assert!(parse(&rela_outside, RISCV_SPEC).is_err());
+
+        let mut rela_unaligned = valid_file(RISCV_SPEC);
+        write_u64(&mut rela_unaligned, DATA_OFFSET as usize + 8, RELA_VADDR + 1);
+        assert!(parse(&rela_unaligned, RISCV_SPEC).is_err());
+
+        let mut rela_short = valid_file(RISCV_SPEC);
+        write_u64(&mut rela_short, DATA_OFFSET as usize + 24, 25);
+        assert!(parse(&rela_short, RISCV_SPEC).is_err());
+    }
+
+    #[test]
     fn rejects_relocation_writes_to_read_only_or_table() {
         let file = valid_file(RISCV_SPEC);
         let layout = parse(&file, RISCV_SPEC).unwrap();
