@@ -612,6 +612,83 @@ fn terminal_selected_start_reserves_its_binding_and_direct_cover() {
 }
 
 #[test]
+fn covered_terminal_start_keeps_the_pinned_backing_and_reserves_its_cover() {
+    let root = Mountpoint::new_root(&tmpfs()).root_location();
+    let start = root.create("start", CreateSpec::Directory, ATTR).unwrap();
+    let inner = start.create("inner", CreateSpec::Directory, ATTR).unwrap();
+    let original = start.create("file", CreateSpec::Regular, ATTR).unwrap();
+    let alternate = root
+        .create("alternate", CreateSpec::Directory, ATTR)
+        .unwrap();
+    let pin = PinnedLocation::new(start.clone()).unwrap();
+    let cover = start.mount(&tmpfs()).unwrap().root_location();
+    let covered_file = cover.create("file", CreateSpec::Regular, ATTR).unwrap();
+    assert!(root.lookup_no_follow("start").unwrap().ptr_eq(&cover));
+
+    let namespace = MountNamespace::from_location(&root);
+    let observed = namespace.observe_terminal_covered_start(&pin).unwrap();
+    assert!(observed.location().ptr_eq(&start));
+    let during_pin = ParentPolicy(|directory: &Location, mask: NodePermission| {
+        assert!(directory.ptr_eq(&start));
+        assert_eq!(mask.bits(), 0o1);
+        assert_eq!(
+            cover.mountpoint().move_to(&alternate),
+            Err(VfsError::ResourceBusy)
+        );
+        assert_eq!(cover.detach_mount(), Err(VfsError::ResourceBusy));
+        assert_eq!(cover.mount(&tmpfs()).unwrap_err(), VfsError::ResourceBusy);
+        Ok(())
+    });
+    let pinned_file = namespace
+        .terminal_observation(&start, "file", Some(&original))
+        .unwrap()
+        .with_observed_covered_start(&observed, &[])
+        .pin_existing(&during_pin)
+        .unwrap();
+    assert!(pinned_file.location().ptr_eq(&original));
+    assert!(!pinned_file.location().ptr_eq(&covered_file));
+
+    let edges = [TerminalAncestor::lookup(observed.location(), "inner").unwrap()];
+    let during_create = ParentPolicy(|directory: &Location, mask: NodePermission| {
+        assert!(directory.ptr_eq(&inner));
+        assert_eq!(mask.bits(), 0o3);
+        assert_eq!(cover.detach_mount(), Err(VfsError::ResourceBusy));
+        Ok(())
+    });
+    let installed = namespace
+        .terminal_observation(&inner, "new", None)
+        .unwrap()
+        .with_observed_covered_start(&observed, &edges)
+        .create_missing(ATTR, &during_create)
+        .unwrap();
+    assert!(
+        installed
+            .location()
+            .ptr_eq(&inner.lookup_no_follow("new").unwrap())
+    );
+    assert!(matches!(
+        cover.lookup_no_follow("inner"),
+        Err(VfsError::NotFound)
+    ));
+
+    // An observation does not keep an old attachment reserved after use.
+    cover.mountpoint().move_to(&alternate).unwrap();
+    let no_policy = ParentPolicy(|_: &Location, _: NodePermission| {
+        panic!("the old cover must be rejected before reaching policy")
+    });
+    assert_eq!(
+        namespace
+            .terminal_observation(&start, "file", Some(&original))
+            .unwrap()
+            .with_observed_covered_start(&observed, &[])
+            .pin_existing(&no_policy)
+            .unwrap_err(),
+        TerminalSlotError::Reobserve,
+    );
+    assert!(pinned_file.location().ptr_eq(&original));
+}
+
+#[test]
 fn stale_terminal_observations_never_select_a_replacement() {
     let root = Mountpoint::new_root(&tmpfs()).root_location();
     let ns = MountNamespace::from_location(&root);

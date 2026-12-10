@@ -32,9 +32,9 @@ mod anchor;
 mod namespace;
 mod terminal;
 pub use terminal::{
-    TerminalAncestor, TerminalAscent, TerminalComponent, TerminalMountCrossing,
-    TerminalObservation, TerminalPathScope, TerminalPathStep, TerminalSlotError, TerminalStart,
-    TerminalSymlink,
+    TerminalAncestor, TerminalAscent, TerminalComponent, TerminalCoveredStart,
+    TerminalMountCrossing, TerminalObservation, TerminalPathScope, TerminalPathStep,
+    TerminalSlotError, TerminalStart, TerminalSymlink,
 };
 mod options;
 mod propagation;

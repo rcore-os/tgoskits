@@ -6,7 +6,7 @@ use hashbrown::HashSet;
 
 use super::{
     Location, MountNamespace, PinnedLocation, TopologyUpdate,
-    admission::{TerminalRelations, TerminalStartCover, TerminalStartRelation},
+    admission::{ObservedStartCover, TerminalRelations, TerminalStartCover, TerminalStartRelation},
 };
 use crate::{
     AccessPolicy, CreateAttr, NodePermission, VfsError, VfsResult, node::SlotReservation,
@@ -130,11 +130,28 @@ pub struct TerminalStart<'a> {
     pinned: &'a PinnedLocation,
 }
 
+/// One ordered backing directory explicitly selected by the caller even
+/// though an attached directory mount covers it. This is an observation of
+/// the occupied slot, not a request to resolve the cover or grant access.
+pub struct TerminalCoveredStart<'a> {
+    namespace: &'a MountNamespace,
+    pinned: &'a PinnedLocation,
+    cover: ObservedStartCover,
+}
+
+impl TerminalCoveredStart<'_> {
+    /// Returns the original caller-selected backing directory.
+    pub fn location(&self) -> &Location {
+        self.pinned.location()
+    }
+}
+
 #[derive(Clone, Copy)]
 enum AncestorStart<'a> {
     MountRoot(&'a Location),
     NamespaceRoot(&'a Location),
     Selected(TerminalStart<'a>),
+    Covered(&'a TerminalCoveredStart<'a>),
 }
 
 impl<'a> AncestorStart<'a> {
@@ -142,6 +159,7 @@ impl<'a> AncestorStart<'a> {
         match self {
             Self::MountRoot(location) | Self::NamespaceRoot(location) => location,
             Self::Selected(start) => start.pinned.location(),
+            Self::Covered(start) => start.pinned.location(),
         }
     }
 }
@@ -185,10 +203,9 @@ impl MountNamespace {
     /// Observes a held, ordered backing directory other than a mount root as
     /// the start of a downward walk, without resolving a covering mount.
     ///
-    /// An already covered start is unsupported. Supporting occupied cover
-    /// slots would require comparing and reserving the covering mount's
-    /// source edge against move and detach, not just guarding the destination
-    /// slot. Terminal admission revalidates this observation and the lineage.
+    /// An already covered start is unsupported by this entry point. Use
+    /// [`Self::observe_terminal_covered_start`] to record an explicitly
+    /// selected backing directory and its occupied slot instead.
     pub fn observe_terminal_start<'a>(
         &'a self,
         start: &'a PinnedLocation,
@@ -209,6 +226,29 @@ impl MountNamespace {
         Ok(TerminalStart {
             namespace: self,
             pinned: start,
+        })
+    }
+
+    /// Records one direct directory cover of an explicitly held, ordered,
+    /// non-mount-root backing directory. The pin stays on that directory.
+    /// A stacked cover, legacy alias, or absent cover is unsupported.
+    pub fn observe_terminal_covered_start<'a>(
+        &'a self,
+        start: &'a PinnedLocation,
+    ) -> Result<TerminalCoveredStart<'a>, TerminalSlotError> {
+        let mount = start.mountpoint();
+        if !Arc::ptr_eq(mount.domain(), self.root_mount().domain()) {
+            return Err(TerminalSlotError::Unsupported);
+        }
+        let position;
+        let mut topology = TopologyUpdate::new(mount.domain());
+        position = start.entry().position();
+        let slot = TerminalStartCover::from_position(start, &position)?;
+        let cover = ObservedStartCover::capture_locked(start, slot, &mut topology)?;
+        Ok(TerminalCoveredStart {
+            namespace: self,
+            pinned: start,
+            cover,
         })
     }
 
@@ -281,6 +321,22 @@ impl<'a> TerminalObservation<'a> {
     ) -> Self {
         self.ancestors = Some(AncestorChain {
             start: AncestorStart::Selected(start),
+            evidence: AncestorEvidence::Direct(edges),
+        });
+        self
+    }
+
+    /// Uses an empty or ordinary downward chain from the covered backing
+    /// directory, entirely on its original mount. Admission protects the
+    /// recorded cover against move or detach, but never selects its root.
+    /// This does not replace boundary or outer search checks in the walker.
+    pub fn with_observed_covered_start(
+        mut self,
+        start: &'a TerminalCoveredStart<'a>,
+        edges: &'a [TerminalAncestor<'a>],
+    ) -> Self {
+        self.ancestors = Some(AncestorChain {
+            start: AncestorStart::Covered(start),
             evidence: AncestorEvidence::Direct(edges),
         });
         self
@@ -447,6 +503,7 @@ impl<'a> TerminalObservation<'a> {
                 start.is_root_of_mount()
             }
             AncestorStart::Selected(start) => core::ptr::eq(self.namespace, start.namespace),
+            AncestorStart::Covered(start) => core::ptr::eq(self.namespace, start.namespace),
         };
         if !eligible || !Arc::ptr_eq(mount.domain(), start.mountpoint().domain()) {
             return Err(TerminalSlotError::Unsupported);
@@ -556,6 +613,22 @@ impl<'a> TerminalObservation<'a> {
                             &start.pinned.entry().position(),
                         )?,
                     },
+                ))
+            }
+            Some(AncestorStart::Covered(start)) => {
+                // The ordinary name reservations are already held. Verify
+                // their selected root still has the alias of the cover proof
+                // before acquiring the physical-edge reservations.
+                let slot = TerminalStartCover::from_position(
+                    start.pinned,
+                    &start.pinned.entry().position(),
+                )?;
+                if !start.cover.matches_slot(&slot) {
+                    return Err(TerminalSlotError::Reobserve);
+                }
+                Some(TerminalStartRelation::Covered(
+                    start.pinned.location(),
+                    &start.cover,
                 ))
             }
             _ => None,
