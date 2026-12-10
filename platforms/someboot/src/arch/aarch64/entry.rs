@@ -135,11 +135,17 @@ pub unsafe extern "C" fn _kexec_entry() -> ! {
         "2:",
         asm_sym_addr!(x8, "__cpu0_stack_top"),
         "mov sp, x8",
-        // Relocation must run before Rust code reads any GOT-backed symbol.
-        "bl {apply}",
+        // Precheck and apply only the record-owned RELA range before Rust
+        // reads any GOT-backed symbol. Return to a physical stop on failure.
+        "mov x0, x19",
+        "bl {apply_hot}",
+        "cbnz x0, 9f",
         "mov x0, x19",
         "b {primary}",
-        apply = sym super::relocate::apply,
+        "9:",
+        "wfi",
+        "b 9b",
+        apply_hot = sym super::relocate::apply_hot,
         primary = sym kexec_primary,
     )
 }
@@ -173,7 +179,7 @@ pub(crate) fn mmu_entry() -> ! {
     super::trap::setup();
 
     // crate::mem::reset_memory_map();
-    crate::arch::relocate::reset();
+    crate::arch::relocate::reset_hot();
     crate::prime_entry()
 }
 

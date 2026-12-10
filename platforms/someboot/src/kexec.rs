@@ -424,6 +424,74 @@ const _: () = assert!(size_of::<ReclaimRange>() == RECLAIM_ENTRY_SIZE);
 static HOT_RECORD: BootCell<Option<KexecBootInfo>> = BootCell::new(None);
 static HOT_WINDOW: BootCell<usize> = BootCell::new(0);
 
+/// Prechecks the handoff header and returns the validated RELA physical start
+/// without reading any global or GOT-backed value. Zero means rejection; a
+/// valid zero-length table returns the sentinel `1`.
+///
+/// The caller runs before relocations with translation disabled. Only the
+/// fixed header fields and the image/RELA bounds are read from the immutable
+/// window; full record validation still happens in [`receive`] after the
+/// returned range has been applied.
+///
+/// # Safety
+/// `window_paddr` must be a readable, aligned two-page window owned by the
+/// outgoing kernel.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn precheck_hot_relocations(window_paddr: usize) -> u64 {
+    const INVALID: u64 = 0;
+
+    if window_paddr == 0 || !window_paddr.is_multiple_of(WINDOW_ALIGN) {
+        return INVALID;
+    }
+
+    macro_rules! read_u64 {
+        ($offset:expr) => {
+            unsafe { core::ptr::read_unaligned((window_paddr + $offset) as *const u64) }
+        };
+    }
+    macro_rules! read_u32 {
+        ($offset:expr) => {
+            unsafe { core::ptr::read_unaligned((window_paddr + $offset) as *const u32) }
+        };
+    }
+
+    if read_u64!(0) != RECORD_MAGIC || read_u32!(8) != RECORD_VERSION || read_u32!(16) != RECORD_ABI
+    {
+        return INVALID;
+    }
+    let size = read_u32!(12) as usize;
+    if !(HEADER_SIZE..=WINDOW_SIZE).contains(&size) {
+        return INVALID;
+    }
+
+    let image_start = read_u64!(24);
+    let image_len = read_u64!(32);
+    let entry = read_u64!(40);
+    let rela_start = read_u64!(48);
+    let rela_len = read_u64!(56);
+    let Some(image_end) = image_start.checked_add(image_len) else {
+        return INVALID;
+    };
+    if image_start == 0 || image_len == 0 || entry < image_start || entry >= image_end {
+        return INVALID;
+    }
+    if rela_len != 0 {
+        let Some(rela_end) = rela_start.checked_add(rela_len) else {
+            return INVALID;
+        };
+        if rela_len % 24 != 0 || rela_start < image_start || rela_end > image_end {
+            return INVALID;
+        }
+    }
+
+    if rela_len == 0 {
+        // A zero-length table still passes the precheck; `apply_hot` checks
+        // the length before using this sentinel.
+        return 1;
+    }
+    rela_start
+}
+
 /// Validates and publishes a record supplied by the outgoing kernel.
 ///
 /// # Safety
@@ -600,6 +668,9 @@ fn reserve_range(start: usize, len: usize, what: &str) {
 mod tests {
     use super::*;
 
+    #[repr(align(4096))]
+    struct AlignedWindow([u8; WINDOW_SIZE]);
+
     fn sample() -> KexecBootInfo {
         let mut record = KexecBootInfo::empty();
         record.image = PhysicalRange::new(0x4000_0000, 0x20_0000);
@@ -622,6 +693,31 @@ mod tests {
             .push_reclaim(PhysicalRange::new(0x8020_0000, 0x40_0000))
             .unwrap();
         record
+    }
+
+    #[test]
+    fn hot_precheck_returns_the_validated_relocation_range() {
+        let record = sample();
+        let mut window = AlignedWindow([0u8; WINDOW_SIZE]);
+        record.encode(&mut window.0).unwrap();
+        let result = unsafe { precheck_hot_relocations(window.0.as_ptr() as usize) };
+        assert_eq!(result, record.rela.start);
+    }
+
+    #[test]
+    fn hot_precheck_rejects_bad_header_and_outside_image_rela() {
+        let record = sample();
+        let mut window = AlignedWindow([0u8; WINDOW_SIZE]);
+        record.encode(&mut window.0).unwrap();
+        let call =
+            |window: &mut [u8]| unsafe { precheck_hot_relocations(window.as_mut_ptr() as usize) };
+
+        window.0[0] ^= 0xff;
+        assert_eq!(call(&mut window.0), 0);
+
+        record.encode(&mut window.0).unwrap();
+        put_u64(&mut window.0, 48, record.image.start - 1);
+        assert_eq!(call(&mut window.0), 0);
     }
 
     #[test]

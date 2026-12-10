@@ -155,12 +155,17 @@ pub unsafe extern "C" fn _kexec_entry() -> ! {
         ".option norelax",
         "lla gp, __global_pointer$",
         ".option pop",
-        "call {apply}",
+        "mv a0, s1",
+        "call {apply_hot}",
+        "bnez a0, 9f",
         "call {clear_bss}",
         "mv a0, s0",
         "mv a1, s1",
         "call {primary}",
-        apply = sym super::relocate::apply,
+        "9:",
+        "wfi",
+        "j 9b",
+        apply_hot = sym super::relocate::apply_hot,
         clear_bss = sym clear_bss,
         primary = sym kexec_primary,
         abi_magic = const super::boot::ABI_MAGIC_VALUE,
@@ -246,7 +251,7 @@ pub(crate) unsafe extern "C" fn mmu_entry() -> ! {
 }
 
 fn mmu_entry_rust() -> ! {
-    super::relocate::reset();
+    super::relocate::reset_hot();
     super::trap::setup();
     crate::prime_entry()
 }
