@@ -320,6 +320,60 @@ fn private_opaque_overlay_publishes_merged_replace_even_after_completion_error()
 }
 
 #[test]
+fn private_unlink_atomically_hides_lower_even_when_marker_completion_fails() {
+    for upper_visible in [false, true] {
+        let upper: &[(&str, &[u8])] = if upper_visible {
+            &[("victim", b"upper")]
+        } else {
+            &[]
+        };
+        let filesystem =
+            private_tmpfs(&[("victim", b"lower"), ("other", b"lower")], upper).unwrap();
+        let root = Mountpoint::new_root(&filesystem).root_location();
+        let old = root.lookup_no_follow("victim").unwrap();
+        let reader = open_read(old.clone()).unwrap();
+        let writer = open_write(old.clone()).unwrap();
+        assert!(root.lookup_no_follow("other").is_ok());
+        let overlay = root.entry().downcast::<OverlayDir>().unwrap();
+        let layers = overlay.fs.private.as_ref().unwrap();
+        *layers.next_completion_error.lock() = Some(VfsError::Io);
+
+        assert!(matches!(
+            root.unlink_observed("victim", old.entry(), false),
+            Ok(UnlinkOutcome::Removed(Err(VfsError::Io)))
+        ));
+        assert!(!old.entry().is_linked());
+        root.entry().as_dir().unwrap().clear_cached_entries();
+        assert!(matches!(
+            root.lookup_no_follow("victim"),
+            Err(VfsError::NotFound)
+        ));
+        assert!(is_whiteout(&layers.upper.lookup_no_follow("victim").unwrap()).unwrap());
+        assert!(layers.lower.lookup_no_follow("victim").is_ok());
+        assert!(
+            !layers
+                .work
+                .entry()
+                .as_dir()
+                .unwrap()
+                .has_children()
+                .unwrap()
+        );
+        let mut names = Vec::new();
+        root.read_dir(DirectoryCursor::START, &mut |name: &[u8], _, _, _| {
+            names.push(name.to_vec());
+            true
+        })
+        .unwrap();
+        assert_eq!(names, [b"other".to_vec()]);
+        assert_eq!(writer.write_at(b"!".as_slice(), 5), Ok(1));
+        let mut bytes = [0; 6];
+        assert_eq!(reader.read_at(&mut bytes[..], 0), Ok(6));
+        assert_eq!(&bytes, if upper_visible { b"upper!" } else { b"lower!" });
+    }
+}
+
+#[test]
 fn merged_rename_and_unlink_preserve_lower_and_hide_whiteouts() {
     let root = Mountpoint::new_root(&crate::memory::tmpfs()).root_location();
     let lower = root.create("lower", CreateSpec::Directory, ATTR).unwrap();

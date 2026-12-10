@@ -126,6 +126,10 @@ enum Phase {
 }
 
 impl BackingState {
+    pub(super) fn inode(&self) -> u64 {
+        self.lower.inode()
+    }
+
     pub(super) fn matches_lower(&self, lower: &Location) -> bool {
         self.lower.ptr_eq(lower) && !matches!(&*self.phase.lock(), Phase::Upper(_))
     }
@@ -152,6 +156,7 @@ impl BackingState {
         if !self.is_active(fs) {
             return self.promote_detached(fs);
         }
+        let _order = fs.private.as_ref().map(|layers| layers.order.lock());
         let _claim = fs.claim_root([Some(&self.name), None])?;
         self.promote_claimed(fs, publish)
     }
