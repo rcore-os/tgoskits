@@ -6672,18 +6672,29 @@ impl AddrSpace {
         ) {
             Ok(materialization) => Ok(materialization),
             Err(error) => {
-                warn!(
-                    "failed to prepare page fault for {:?} ({:?}): {error}; access={:?}, \
-                     request={request:?}, preimage={:?}, descriptor={:?}, epoch={:?}, \
-                     allocator_available_bytes={}",
-                    plan.vaddr,
-                    plan.vma_flags,
-                    plan.access_flags,
-                    plan.preimage,
-                    plan.operation.vma_descriptor(plan.vaddr),
-                    plan.base_epoch,
-                    ax_alloc::global_allocator().available_bytes(),
-                );
+                if matches!(
+                    error,
+                    StarryError::ResourceBusy | StarryError::Vfs(axfs_ng_vfs::VfsError::ResourceBusy)
+                ) {
+                    trace!(
+                        "retrying page fault preparation for {:?} ({:?}): {error}",
+                        plan.vaddr,
+                        plan.vma_flags,
+                    );
+                } else {
+                    warn!(
+                        "failed to prepare page fault for {:?} ({:?}): {error}; access={:?}, \
+                         request={request:?}, preimage={:?}, descriptor={:?}, epoch={:?}, \
+                         allocator_available_bytes={}",
+                        plan.vaddr,
+                        plan.vma_flags,
+                        plan.access_flags,
+                        plan.preimage,
+                        plan.operation.vma_descriptor(plan.vaddr),
+                        plan.base_epoch,
+                        ax_alloc::global_allocator().available_bytes(),
+                    );
+                }
                 Err(Self::classify_fault_error(
                     plan.operation.is_file_backed(),
                     error,
@@ -7008,7 +7019,11 @@ impl AddrSpace {
             match self.prepare_fault_slot_publication(&prepared.plan.operation, range, owner) {
                 Ok(publication) => publication,
                 Err(error) => {
-                    warn!("could not prepare fault slot publication for {vaddr:?}: {error}");
+                    if matches!(error, StarryError::ResourceBusy) {
+                        trace!("retrying fault slot publication for {vaddr:?}: {error}");
+                    } else {
+                        warn!("could not prepare fault slot publication for {vaddr:?}: {error}");
+                    }
                     return PageFaultApplyOutcome::Cancel(FaultResult::Retry);
                 }
             }
@@ -7040,6 +7055,7 @@ impl AddrSpace {
         let mut cleared_lazy_free = false;
         let mut slot_published = false;
         let mut slot_publish_error = None;
+        let mut transient_retry = false;
         let apply_result = attempt
             .prepared()
             .plan
@@ -7099,7 +7115,10 @@ impl AddrSpace {
                     }
                     Err(
                         FaultPteGuardError::PageUnavailable | FaultPteGuardError::StalePreimage,
-                    ) => Err(PagingError::stale_map_deposit(owner_va)),
+                    ) => {
+                        transient_retry = true;
+                        Err(PagingError::stale_map_deposit(owner_va))
+                    }
                     Err(FaultPteGuardError::SlotPublishFailed(error)) => {
                         slot_publish_error = Some(error);
                         Err(PagingError::stale_map_deposit(owner_va))
@@ -7124,7 +7143,13 @@ impl AddrSpace {
         }
         if let Err(error) = apply_result {
             if let Some(publish_error) = slot_publish_error {
-                warn!("could not publish fault slot for {vaddr:?}: {publish_error}");
+                if matches!(publish_error, StarryError::ResourceBusy) {
+                    trace!("retrying fault slot publish for {vaddr:?}: {publish_error}");
+                } else {
+                    warn!("could not publish fault slot for {vaddr:?}: {publish_error}");
+                }
+            } else if transient_retry {
+                trace!("retrying prepared page fault for {vaddr:?}: {error}");
             } else {
                 warn!("could not apply prepared page fault for {vaddr:?}: {error}");
             }

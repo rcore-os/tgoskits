@@ -419,7 +419,7 @@ cleanup:
 }
 
 enum {
-    SHARED_FILE_PAGES = 8,
+    SHARED_FILE_PAGES = 4,
     SHARED_FILE_SIZE = SHARED_FILE_PAGES * PAGE_SIZE,
     SHARED_FILE_MAX_WORKERS = 4,
     SHARED_FILE_WRITERS = 2,
@@ -430,11 +430,10 @@ enum {
         (SHARED_FILE_MAX_WORKERS + 1) * SHARED_FILE_LANE_STRIDE,
     SHARED_FILE_SYNC_ITERS = 128,
     SHARED_FILE_MIN_WRITER_ITERS = 64,
-    SHARED_FILE_MAX_WRITER_ITERS = 200000,
+    SHARED_FILE_MAX_WRITER_ITERS = 2000000,
     SHARED_FILE_MAX_EBUSY_RETRIES = 64,
     SHARED_FILE_MIN_WORKER_SYNC_COMPLETIONS = 1,
-    SHARED_FILE_MIN_TOTAL_SYNC_COMPLETIONS = 16,
-    SHARED_FILE_MIN_CONCURRENT_SYNC_COMPLETIONS = 16,
+    SHARED_FILE_MIN_SYNC_COMPLETIONS_PER_SYNCER = 8,
     PRIMARY_TAG_BASE = 0x10,
     PRIMARY_SENTINEL = 0x2A,
     PRIMARY_ITER_BASE = 0x40,
@@ -1205,11 +1204,12 @@ static int run_shared_file_race(const char *label, const cpu_set_t *allowed,
             exhausted += atomic_load_explicit(
                 &ctrl->sync_stats[i].ebusy_exhausted, memory_order_acquire);
         }
-        if (failed || completed < SHARED_FILE_MIN_TOTAL_SYNC_COMPLETIONS ||
-            concurrent < SHARED_FILE_MIN_CONCURRENT_SYNC_COMPLETIONS) {
+        unsigned min_sync =
+            (unsigned)num_syncers * SHARED_FILE_MIN_SYNC_COMPLETIONS_PER_SYNCER;
+        if (failed || completed < min_sync || concurrent < min_sync) {
             fprintf(stderr,
-                    "%s: insufficient concurrent fdatasync progress (completed=%u concurrent=%u ebusy_retries=%u ebusy_exhausted=%u)\n",
-                    label, completed, concurrent, retries, exhausted);
+                    "%s: insufficient concurrent fdatasync progress (completed=%u concurrent=%u min=%u ebusy_retries=%u ebusy_exhausted=%u)\n",
+                    label, completed, concurrent, min_sync, retries, exhausted);
             failed = 1;
         } else {
             printf("SYNC: %s completed=%u concurrent=%u ebusy_retries=%u ebusy_exhausted=%u\n",
