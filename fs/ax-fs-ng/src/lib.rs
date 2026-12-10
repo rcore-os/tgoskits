@@ -76,7 +76,9 @@ fn finish_filesystem_init(fs: axfs_ng_vfs::Filesystem, source: &str) -> Location
         SimpleDir::new_maker(fs, Arc::new(DirSchema::new()))
     });
     let anchor = axfs_ng_vfs::Mountpoint::new_root_with_source(&anchor_fs, "nullfs");
-    anchor.set_readonly(true);
+    anchor
+        .set_readonly(true)
+        .expect("unpublished namespace anchor has no writers");
     let mp = anchor
         .root_location()
         .mount_with_source(&fs, source)

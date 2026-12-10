@@ -129,7 +129,7 @@ pub(crate) fn new_from_handle_with_kind_readonly(
         crate::block_filesystem::page_cache_host(),
         Some(permissions),
     )?;
-    filesystem.set_readonly(readonly || filesystem.is_readonly());
+    filesystem.set_readonly(readonly || filesystem.is_readonly())?;
     let mut registry = NATIVE_FILESYSTEMS.lock();
     registry.push(NativeFilesystem {
         device,

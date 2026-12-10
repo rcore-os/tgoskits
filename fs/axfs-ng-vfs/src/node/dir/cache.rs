@@ -56,14 +56,13 @@ impl SlotReservation<'_> {
         attr: CreateAttr,
     ) -> VfsResult<InstalledEntry> {
         let names = self.directory.lock_names();
-        // The existing native gate orders backend create and publication.
-        // Mount write policy is sampled here, not after the backend returns.
-        if parent.is_readonly() {
-            return Err(VfsError::ReadOnlyFilesystem);
-        }
+        // The native gate orders name publication. The reservation excludes
+        // policy changes without holding a policy lock across backend I/O.
+        let write = parent.mountpoint().reserve_terminal_write()?;
         let (installed, retired) =
             self.directory
                 .create_committed(self.name, CreateSpec::Regular, attr)?;
+        drop(write);
         drop(names);
         drop(retired);
         Ok(installed)

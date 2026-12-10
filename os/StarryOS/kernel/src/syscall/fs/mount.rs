@@ -96,15 +96,22 @@ fn legacy_mount_options(flags: i32, readonly: bool) -> MountOptions {
     }
 }
 
-fn remount_legacy(mount: &Mountpoint, flags: i32) {
-    let requested = legacy_mount_options(flags, flags & MS_RDONLY != 0);
-    mount.update_mount_options(|options| {
+fn remount_legacy(mount: &Mountpoint, flags: i32) -> StarryResult<()> {
+    let readonly = flags & MS_RDONLY != 0;
+    let requested = legacy_mount_options(flags, readonly);
+    let update = |options: &mut MountOptions| {
         if flags & LEGACY_ATIME_FLAGS == 0 {
             options.flags = requested.flags;
         } else {
             *options = requested;
         }
-    });
+    };
+    if flags & MS_BIND != 0 {
+        mount.update_mount_options(update)?;
+    } else {
+        mount.remount_filesystem(readonly, update)?;
+    }
+    Ok(())
 }
 
 fn mount_legacy(
@@ -195,7 +202,7 @@ impl MountPhase {
             return Err(StarryError::ResourceBusy);
         };
         if *readonly {
-            filesystem.set_readonly(true);
+            filesystem.set_readonly(true)?;
             *readonly = false;
         }
         Ok(())
@@ -462,7 +469,7 @@ pub fn sys_mount_setattr(
     if !location.is_root_of_mount() {
         return Err(StarryError::InvalidInput);
     }
-    update.apply(location.mountpoint());
+    update.apply(location.mountpoint())?;
     Ok(0)
 }
 
@@ -506,14 +513,15 @@ fn parse_mount_attributes(attributes: &MountAttr) -> StarryResult<MountAttribute
 }
 
 impl MountAttributeUpdate {
-    fn apply(&self, mountpoint: &Mountpoint) {
+    fn apply(&self, mountpoint: &Mountpoint) -> StarryResult<()> {
         mountpoint.update_mount_options(|options| {
             options.flags.remove(self.clear);
             options.flags.insert(self.set);
             if let Some(atime) = self.atime {
                 options.atime = atime;
             }
-        });
+        })?;
+        Ok(())
     }
 }
 
@@ -584,16 +592,7 @@ pub fn sys_mount(
         if !target.is_root_of_mount() {
             return Err(StarryError::InvalidInput);
         }
-        // Reconfigure the same backend before publishing VFS write access.
-        // Physical read-only devices and conflicting owners leave flags intact.
-        if flags & MS_BIND == 0 && flags & MS_RDONLY == 0 {
-            target.filesystem().remount_read_write()?;
-        }
-        let mp = target.mountpoint();
-        if flags & MS_BIND == 0 {
-            mp.set_filesystem_readonly(flags & MS_RDONLY != 0);
-        }
-        remount_legacy(mp, flags);
+        remount_legacy(target.mountpoint(), flags)?;
         return Ok(0);
     }
 

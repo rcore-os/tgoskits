@@ -203,7 +203,7 @@ impl MountConfigContext for NamespaceMount {
             Self::Proc(namespace) => new_procfs(namespace),
             Self::Cgroup(root) => new_cgroup2fs(root),
         };
-        filesystem.set_readonly(request.readonly);
+        filesystem.set_readonly(request.readonly)?;
         Ok(filesystem)
     }
 }
@@ -292,7 +292,7 @@ impl MountConfigContext for MemoryMount {
             owner: Some(self.owner),
             ..Default::default()
         })?;
-        filesystem.set_readonly(request.readonly);
+        filesystem.set_readonly(request.readonly)?;
         Ok(filesystem)
     }
 }
@@ -319,7 +319,7 @@ impl MountConfigContext for DevPtsMount {
 
     fn create(self: Box<Self>, request: MountRequest<'_>) -> VfsResult<Filesystem> {
         let filesystem = new_devptsfs(self.0);
-        filesystem.set_readonly(request.readonly);
+        filesystem.set_readonly(request.readonly)?;
         Ok(filesystem)
     }
 }

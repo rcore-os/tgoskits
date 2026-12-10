@@ -75,9 +75,10 @@ impl TerminalObservation<'_> {
     /// missing. Checks parent search/write access while the slot is reserved,
     /// outside raw, topology, and ordered-directory locks.
     ///
-    /// Checks mount visibility and effective write flags before backend
-    /// creation. It does not exclude subsequent mount topology or policy
-    /// changes. The returned object is pinned without a post-create lookup.
+    /// Checks mount visibility and reserves VFS write access to the mount
+    /// and its superblock through backend completion and name publication.
+    /// This does not exclude subsequent mount topology changes. The returned
+    /// object is pinned without a post-create lookup.
     pub fn create_missing(
         self,
         attr: CreateAttr,
