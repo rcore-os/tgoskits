@@ -3,7 +3,7 @@ use core::{any::Any, ops::ControlFlow};
 use std::sync::Mutex;
 
 #[cfg(feature = "vfs")]
-use axfs_ng_vfs::tree::SimpleSymlink;
+use axfs_ng_vfs::tree::{DirSchema, SimpleDir, SimpleSymlink};
 use axfs_ng_vfs::{
     AccessPolicy, CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
     DirectoryCursor, FileNode, Filesystem, FilesystemOps, InstalledEntry, Location, Metadata,
@@ -42,7 +42,7 @@ fn namespace(fs: &FsContext) -> Arc<MountNamespace> {
 fn prepare<'ctx>(
     fs: &'ctx FsContext,
     options: &OpenOptions,
-    path: &str,
+    path: &'ctx str,
     policy: &dyn AccessPolicy,
 ) -> WalkTarget<'ctx> {
     match options
@@ -406,6 +406,97 @@ fn root_terminal_open_creates_with_the_original_permission_order() {
 
 #[cfg(feature = "vfs")]
 #[test]
+fn multi_component_terminal_open_admits_only_plain_root_descent() {
+    let root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
+    let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 1000, 1000);
+    let first = root.create("first", CreateSpec::Directory, attr).unwrap();
+    let parent = first.create("second", CreateSpec::Directory, attr).unwrap();
+    let fs = FsContext::new(root).unwrap();
+    let mut options = regular_create();
+    options.create_new(true);
+
+    for (path, name, searches) in [
+        ("/first/second/admitted", "admitted", 9),
+        ("/first/./second/legacy", "legacy", 6),
+    ] {
+        let policy = TerminalOpenPolicy::default();
+        let opened = options.open_with_credentials(&fs, path, &policy).unwrap();
+        assert!(
+            opened
+                .into_file()
+                .unwrap()
+                .location()
+                .ptr_eq(&parent.lookup_no_follow(name).unwrap())
+        );
+        // The walk checks one, then two, then three directories. Only
+        // admission repeats the terminal search across the reserved chain.
+        assert_eq!(*policy.searches.lock().unwrap(), searches, "{path}");
+    }
+}
+
+#[cfg(feature = "vfs")]
+#[test]
+fn terminal_walk_uses_non_certified_visible_components_once() {
+    let options = regular_create();
+    for kind in [
+        NodeType::RegularFile,
+        NodeType::Symlink,
+        NodeType::Directory,
+    ] {
+        let filesystem = completion_fault_filesystem(true);
+        let root = Mountpoint::new_root(&filesystem).root_location();
+        let backend = root.entry().downcast::<CompletionFaultDir>().unwrap();
+        let reference = Reference::new(Some(root.entry().clone()), String::from("branch"));
+        let branch = match kind {
+            NodeType::RegularFile => DirEntry::new_file(
+                FileNode::new(SimpleFile::new_regular(backend.fs.clone(), || Ok(""))),
+                reference,
+            ),
+            NodeType::Symlink => DirEntry::new_symlink(
+                SimpleSymlink::new(backend.fs.clone(), || Ok(".")),
+                reference,
+            ),
+            NodeType::Directory => {
+                let make = SimpleDir::new_maker(backend.fs.clone(), Arc::new(DirSchema::new()));
+                DirEntry::new_dir(|this| DirNode::new(make(this)), reference)
+            }
+            _ => unreachable!(),
+        };
+        backend.state.lock().unwrap().branch = Some(branch.downgrade());
+        let visible_parent = if kind == NodeType::Directory {
+            root.lookup_no_follow("branch")
+                .unwrap()
+                .mount_with_source(&crate::test_memory::tmpfs(), "test")
+                .unwrap()
+                .root_location()
+        } else {
+            root.clone()
+        };
+        let fs = FsContext::new(root).unwrap();
+        backend.state.lock().unwrap().branch_lookups = 0;
+        let result = options.prepare_open(
+            &fs,
+            Path::new("/branch/missing"),
+            &axfs_ng_vfs::AllowAllPolicy,
+            ResolveFlags::empty(),
+            fs.link_resolver().as_mut(),
+        );
+        if kind == NodeType::RegularFile {
+            assert!(matches!(result, Err(VfsError::NotADirectory)));
+        } else {
+            assert!(matches!(
+                result,
+                Ok(ControlFlow::Continue(WalkTarget::Missing(terminal)))
+                    if terminal.parent().ptr_eq(&visible_parent)
+                        && terminal.root_ancestry().is_none()
+            ));
+        }
+        assert_eq!(backend.state.lock().unwrap().branch_lookups, 1, "{kind:?}");
+    }
+}
+
+#[cfg(feature = "vfs")]
+#[test]
 fn root_terminal_open_path_only_create_keeps_legacy_behavior() {
     let root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
     let fs = FsContext::new(root).unwrap();
@@ -549,6 +640,10 @@ struct CompletionFaultState {
     file: Option<Arc<SimpleFile>>,
     #[cfg(feature = "vfs")]
     saw_missing_link: bool,
+    #[cfg(feature = "vfs")]
+    branch: Option<WeakDirEntry>,
+    #[cfg(feature = "vfs")]
+    branch_lookups: usize,
 }
 
 fn completion_fault_filesystem(ordered: bool) -> Filesystem {
@@ -617,6 +712,17 @@ impl DirNodeOps for CompletionFaultDir {
 
     fn lookup(&self, name: ValidatedName<'_>) -> VfsResult<DirEntry> {
         #[cfg(feature = "vfs")]
+        if name.as_str() == "branch" {
+            return self
+                .state
+                .lock()
+                .unwrap()
+                .branch
+                .as_ref()
+                .and_then(WeakDirEntry::upgrade)
+                .ok_or(VfsError::NotFound);
+        }
+        #[cfg(feature = "vfs")]
         if name.as_str() == "late-link" {
             // Deterministically observe a normal link appearing after lookup.
             let seen = &mut self.state.lock().unwrap().saw_missing_link;
@@ -642,6 +748,15 @@ impl DirNodeOps for CompletionFaultDir {
             .clone()
             .ok_or(VfsError::NotFound)?;
         Ok(self.entry(file))
+    }
+
+    #[cfg(feature = "vfs")]
+    fn is_cacheable_child(&self, name: &str) -> bool {
+        // Count VFS lookups even when the backing entry is already cached.
+        if name == "branch" {
+            self.state.lock().unwrap().branch_lookups += 1;
+        }
+        true
     }
 
     fn ordered_namespace(&self) -> Option<&Arc<ax_sync::Mutex<()>>> {

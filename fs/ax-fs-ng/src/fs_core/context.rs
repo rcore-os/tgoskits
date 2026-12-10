@@ -581,14 +581,14 @@ impl FsContext {
         Ok((result, trace))
     }
 
-    pub(crate) fn walk_open<T>(
-        &self,
-        path: &Path,
+    pub(crate) fn walk_open<'walk, T>(
+        &'walk self,
+        path: &'walk Path,
         flags: ResolveFlags,
         resolver: &mut dyn LinkResolver<T>,
         mut end: impl WalkEnd,
         access: (&dyn AccessPolicy, bool),
-    ) -> VfsResult<ControlFlow<T, WalkTarget<'_>>> {
+    ) -> VfsResult<ControlFlow<T, WalkTarget<'walk>>> {
         if path.as_str().is_empty() {
             return Err(VfsError::NotFound);
         }

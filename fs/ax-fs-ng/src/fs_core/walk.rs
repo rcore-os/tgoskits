@@ -5,6 +5,8 @@ use axfs_ng_vfs::{
     Location, NodeType, VfsError, VfsResult,
     path::{Component, Path},
 };
+#[cfg(feature = "vfs")]
+use axfs_ng_vfs::{MountNamespace, TerminalAncestor, TerminalSlotError};
 
 use super::{FsContext, SYMLINKS_MAX, context::SearchObserver};
 
@@ -103,6 +105,11 @@ pub(crate) trait WalkEnd {
     fn accepts_terminal(&self) -> bool {
         true
     }
+
+    #[cfg(feature = "vfs")]
+    fn observes_create_ancestry(&self) -> bool {
+        false
+    }
 }
 
 pub(super) struct Lookup;
@@ -123,6 +130,58 @@ pub(crate) enum FinalLookup {
 pub(crate) struct TerminalName<'ctx> {
     parent: TerminalParent<'ctx>,
     pub(crate) name: String,
+    #[cfg(feature = "vfs")]
+    ancestry: Option<RootAncestry<'ctx>>,
+}
+
+#[cfg(feature = "vfs")]
+pub(crate) struct RootAncestry<'path> {
+    snapshot: &'path FsContext,
+    pub(crate) edges: Vec<TerminalAncestor<'path>>,
+}
+
+#[cfg(feature = "vfs")]
+impl<'path> RootAncestry<'path> {
+    pub(crate) fn start(&self) -> &'path Location {
+        self.snapshot.root_dir()
+    }
+
+    pub(crate) fn namespace(&self) -> &'path Arc<MountNamespace> {
+        self.snapshot.mount_namespace()
+    }
+
+    fn lookup_component(
+        ancestry: &mut Option<Self>,
+        parent: &Location,
+        name: &str,
+        original: Option<&'path str>,
+    ) -> VfsResult<Location> {
+        let (Some(chain), Some(original)) = (ancestry.as_mut(), original) else {
+            return parent.lookup_no_follow(name);
+        };
+        let (visible, edge) = match TerminalAncestor::lookup_component(parent, original) {
+            Ok(result) => result,
+            Err(TerminalSlotError::Rejected(error) | TerminalSlotError::Committed(error)) => {
+                return Err(error);
+            }
+            // The observation currently only returns Rejected on failure.
+            // Do not issue another lookup on any error.
+            Err(TerminalSlotError::Unsupported) => return Err(VfsError::OperationNotSupported),
+            Err(TerminalSlotError::Reobserve) => return Err(VfsError::WouldBlock),
+        };
+        if let Some(edge) = edge.filter(|edge| {
+            core::ptr::addr_eq(
+                edge.child().entry().filesystem(),
+                chain.start().entry().filesystem(),
+            )
+        }) {
+            chain.edges.push(edge);
+        } else {
+            // Continue with the same visible object, even without evidence.
+            *ancestry = None;
+        }
+        Ok(visible)
+    }
 }
 
 enum TerminalParent<'ctx> {
@@ -163,6 +222,8 @@ impl<'ctx> TerminalName<'ctx> {
         Self {
             parent,
             name: String::from(name),
+            #[cfg(feature = "vfs")]
+            ancestry: None,
         }
     }
 
@@ -179,6 +240,17 @@ impl<'ctx> TerminalName<'ctx> {
             TerminalParent::Walked(_) => None,
             TerminalParent::Direct(direct) => Some(direct),
         }
+    }
+
+    #[cfg(feature = "vfs")]
+    pub(crate) fn root_ancestry(&self) -> Option<&RootAncestry<'ctx>> {
+        self.ancestry.as_ref()
+    }
+
+    #[cfg(feature = "vfs")]
+    fn with_root_ancestry(mut self, ancestry: Option<RootAncestry<'ctx>>) -> Self {
+        self.ancestry = ancestry.filter(|chain| !chain.edges.is_empty());
+        self
     }
 }
 
@@ -286,12 +358,15 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
         Ok(())
     }
 
-    pub(super) fn resolve(
+    pub(super) fn resolve<'walk>(
         &mut self,
-        path: &Path,
+        path: &'walk Path,
         follow_final: bool,
         end: &mut impl WalkEnd,
-    ) -> WalkResult<'ctx, T> {
+    ) -> WalkResult<'walk, T>
+    where
+        'ctx: 'walk,
+    {
         let direct = (self.flags.is_empty() && self.context.permission_boundary().is_none())
             .then_some(DirectFromSnapshot::Cwd(self.context));
         self.resolve_core(
@@ -305,28 +380,38 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
         )
     }
 
-    fn resolve_core(
+    fn resolve_core<'walk>(
         &mut self,
         mut location: Location,
-        mut segment: Segment<'_>,
-        mut direct: Option<DirectFromSnapshot<'ctx>>,
+        mut segment: Segment<'walk>,
+        mut direct: Option<DirectFromSnapshot<'walk>>,
         end: &mut impl WalkEnd,
-    ) -> WalkResult<'ctx, T> {
+    ) -> WalkResult<'walk, T>
+    where
+        'ctx: 'walk,
+    {
         // Keep only pending suffixes. A chain of terminal links replaces the
         // current segment and never grows the kernel stack.
         let mut suffixes = Vec::new();
+        #[cfg(feature = "vfs")]
+        let mut ancestry = None;
         'walk: loop {
             let mut created = false;
             let mut observed_name = None;
             let mut jumped = false;
             while segment.offset < segment.text.len() {
-                let remaining = &segment.text[segment.offset..];
+                let offset = segment.offset;
+                let remaining = &segment.text[offset..];
                 let mut components = Path::new(remaining).components();
                 let Some(component) = components.next() else {
                     break;
                 };
-                let first = segment.offset == 0;
+                let first = offset == 0;
                 segment.offset = segment.text.len() - components.as_path().as_str().len();
+                #[cfg(feature = "vfs")]
+                if !matches!(&component, Component::Normal(_)) {
+                    ancestry = None;
+                }
                 match component {
                     Component::CurDir => direct = None,
                     Component::RootDir if !first => {
@@ -347,6 +432,19 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                         // A nested or resumed segment cannot restore evidence.
                         if direct.is_some() && segment.tail.initial {
                             direct = Some(DirectFromSnapshot::Root(self.context));
+                            #[cfg(feature = "vfs")]
+                            if end.observes_create_ancestry()
+                                && root.is_root_of_mount()
+                                && Arc::ptr_eq(
+                                    root.mountpoint(),
+                                    &self.context.mount_namespace().root_mount(),
+                                )
+                            {
+                                ancestry = Some(RootAncestry {
+                                    snapshot: self.context,
+                                    edges: Vec::new(),
+                                });
+                            }
                         }
                     }
                     Component::ParentDir => {
@@ -371,6 +469,16 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                         if !final_component || remaining.len() != name.len() {
                             direct = None;
                         }
+                        #[cfg(feature = "vfs")]
+                        let original = if ancestry.is_some() {
+                            let original = segment.original_name(offset, name, final_component);
+                            if original.is_none() {
+                                ancestry = None;
+                            }
+                            original
+                        } else {
+                            None
+                        };
                         let (next, new, observed) = if final_component && segment.tail.terminal {
                             let require_dir = segment.tail.required != DirectoryRequirement::None;
                             match end.lookup(&location, name, require_dir)? {
@@ -379,13 +487,25 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                                 FinalLookup::Created(loc) => (loc, true, false),
                                 FinalLookup::Missing => {
                                     self.check_containment(&location)?;
+                                    let terminal = TerminalName::new(location, name, direct);
+                                    #[cfg(feature = "vfs")]
+                                    let terminal = terminal.with_root_ancestry(ancestry);
                                     return Ok(ControlFlow::Continue(WalkTarget::Missing(
-                                        TerminalName::new(location, name, direct),
+                                        terminal,
                                     )));
                                 }
                             }
                         } else {
-                            (location.lookup_no_follow(name)?, false, false)
+                            #[cfg(feature = "vfs")]
+                            let next = RootAncestry::lookup_component(
+                                &mut ancestry,
+                                &location,
+                                name,
+                                original,
+                            )?;
+                            #[cfg(not(feature = "vfs"))]
+                            let next = location.lookup_no_follow(name)?;
+                            (next, false, false)
                         };
                         self.check_mount(&location, &next)?;
                         let symlink = next.node_type() == NodeType::Symlink;
@@ -397,6 +517,10 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                                 || segment.tail.follow
                                 || segment.tail.required != DirectoryRequirement::None)
                         {
+                            #[cfg(feature = "vfs")]
+                            {
+                                ancestry = None;
+                            }
                             let tail = if final_component {
                                 segment.tail.nested()
                             } else {
@@ -555,6 +679,22 @@ impl<'a> Segment<'a> {
             offset: 0,
             tail,
         }
+    }
+
+    #[cfg(feature = "vfs")]
+    fn original_name(&self, offset: usize, name: &str, final_component: bool) -> Option<&'a str> {
+        let Cow::Borrowed(text) = &self.text else {
+            return None;
+        };
+        let remaining = (*text).get(offset..)?;
+        let (original, tail) = remaining.split_at_checked(name.len())?;
+        // A final name that absorbed slashes or a trailing dot is not plain.
+        let unchanged = if final_component {
+            tail.is_empty()
+        } else {
+            tail.starts_with('/')
+        };
+        (original == name && unchanged).then_some(original)
     }
 }
 

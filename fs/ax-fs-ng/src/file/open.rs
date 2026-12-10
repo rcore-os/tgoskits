@@ -12,10 +12,10 @@ use super::{
     WriteAccess,
     handle::{File, FileBackend},
 };
-#[cfg(feature = "vfs")]
-use crate::fs_core::walk::DirectFromSnapshot;
 #[cfg(any(test, feature = "vfs"))]
 use crate::fs_core::walk::TerminalName;
+#[cfg(feature = "vfs")]
+use crate::fs_core::walk::{DirectFromSnapshot, RootAncestry};
 use crate::fs_core::{
     FsContext, LinkResolver, ResolveFlags,
     walk::{FinalLookup, WalkEnd, WalkTarget},
@@ -384,11 +384,7 @@ impl OpenOptions {
         // final open checks. Other creates retain their original walk.
         // This checkpoint does not admit the original lookup atomically:
         // checked-open can select a different binding from the observation.
-        let can_create_after_walk = self.create
-            && self.no_follow
-            && !self.directory
-            && matches!(self.create_kind, OpenCreateKind::Regular)
-            && flags.is_empty();
+        let can_create_after_walk = self.creates_regular_without_following() && flags.is_empty();
         let target = if (self.create || self.create_new) && !can_create_after_walk {
             context.walk_open(
                 path,
@@ -411,23 +407,27 @@ impl OpenOptions {
             for reobserved in [false, true] {
                 match &target {
                     ControlFlow::Continue(WalkTarget::Missing(terminal)) => {
-                        let Some(direct @ DirectFromSnapshot::Root(_)) =
-                            terminal.direct_from_snapshot()
-                        else {
+                        let namespace = match terminal.direct_from_snapshot() {
+                            Some(direct @ DirectFromSnapshot::Root(_)) => Some(direct.namespace()),
+                            _ => terminal.root_ancestry().map(RootAncestry::namespace),
+                        };
+                        let Some(namespace) = namespace else {
                             if reobserved {
                                 return Err(VfsError::WouldBlock);
                             }
                             break;
                         };
-                        match self.create_terminal(direct.namespace(), terminal, credentials) {
+                        match self.create_terminal(namespace, terminal, credentials) {
                             Ok(admitted) => return admitted.open().map(ControlFlow::Continue),
                             // Only this outcome proves no policy or mutation ran.
-                            Err(TerminalSlotError::Unsupported) => break,
+                            Err(TerminalSlotError::Unsupported) if !reobserved => break,
                             Err(TerminalSlotError::Reobserve) if !reobserved => {
                                 target =
                                     self.prepare_open(context, path, credentials, flags, resolver)?;
                             }
-                            Err(TerminalSlotError::Reobserve) => return Err(VfsError::WouldBlock),
+                            Err(TerminalSlotError::Reobserve | TerminalSlotError::Unsupported) => {
+                                return Err(VfsError::WouldBlock);
+                            }
                             Err(
                                 TerminalSlotError::Rejected(error)
                                 | TerminalSlotError::Committed(error),
@@ -483,6 +483,13 @@ impl OpenOptions {
             .map(ControlFlow::Continue)
     }
 
+    fn creates_regular_without_following(&self) -> bool {
+        self.create
+            && self.no_follow
+            && !self.directory
+            && matches!(self.create_kind, OpenCreateKind::Regular)
+    }
+
     #[cfg(any(test, feature = "vfs"))]
     fn create_terminal<'a>(
         &'a self,
@@ -492,10 +499,22 @@ impl OpenOptions {
     ) -> Result<AdmittedTerminal<'a>, TerminalSlotError> {
         let (uid, gid) = self.user.unwrap_or((0, 0));
         let attr = CreateAttr::new(NodePermission::from_bits_truncate(self.mode as _), uid, gid);
-        let pin = namespace
+        let observation = namespace
             .terminal_observation(terminal.parent(), &terminal.name, None)
-            .map_err(TerminalSlotError::Rejected)?
-            .create_missing(attr, &TerminalCreateAccess(credentials))?;
+            .map_err(TerminalSlotError::Rejected)?;
+        #[cfg(feature = "vfs")]
+        let ancestry = terminal.root_ancestry();
+        #[cfg(feature = "vfs")]
+        let observation = match ancestry {
+            Some(chain) => observation.with_ancestors(chain.start(), &chain.edges),
+            None => observation,
+        };
+        let policy = TerminalCreateAccess {
+            credentials,
+            #[cfg(feature = "vfs")]
+            ancestry,
+        };
+        let pin = observation.create_missing(attr, &policy)?;
         Ok(AdmittedTerminal {
             pin,
             newly_created: true,
@@ -542,11 +561,15 @@ impl OpenOptions {
             _ => return Ok(None),
         };
         #[cfg(feature = "vfs")]
-        let namespace = match terminal.direct_from_snapshot() {
-            Some(direct) if !core::ptr::eq(namespace, direct.namespace().as_ref()) => {
+        let namespace = match terminal
+            .direct_from_snapshot()
+            .map(DirectFromSnapshot::namespace)
+            .or_else(|| terminal.root_ancestry().map(RootAncestry::namespace))
+        {
+            Some(observed) if !core::ptr::eq(namespace, observed.as_ref()) => {
                 return Ok(None);
             }
-            Some(direct) => direct.namespace().as_ref(),
+            Some(observed) => observed.as_ref(),
             None => namespace,
         };
         let Some(expected) = expected else {
@@ -578,7 +601,7 @@ impl OpenOptions {
     fn prepare_open<'ctx, T>(
         &self,
         context: &'ctx FsContext,
-        path: &Path,
+        path: &'ctx Path,
         credentials: &dyn AccessPolicy,
         flags: ResolveFlags,
         resolver: &mut dyn LinkResolver<T>,
@@ -672,7 +695,11 @@ impl OpenOptions {
 }
 
 #[cfg(any(test, feature = "vfs"))]
-struct TerminalCreateAccess<'a>(&'a dyn AccessPolicy);
+struct TerminalCreateAccess<'a> {
+    credentials: &'a dyn AccessPolicy,
+    #[cfg(feature = "vfs")]
+    ancestry: Option<&'a RootAncestry<'a>>,
+}
 
 #[cfg(any(test, feature = "vfs"))]
 impl AccessPolicy for TerminalCreateAccess<'_> {
@@ -681,19 +708,32 @@ impl AccessPolicy for TerminalCreateAccess<'_> {
         // independent checks (in the same order) used by the legacy open.
         let create = NodePermission::OTHER_EXEC | NodePermission::OTHER_WRITE;
         if required.bits() == create.bits() {
-            self.0.check_access(parent, NodePermission::OTHER_EXEC)?;
-            self.0.check_access(parent, NodePermission::OTHER_WRITE)
+            self.credentials
+                .check_access(parent, NodePermission::OTHER_EXEC)?;
+            #[cfg(feature = "vfs")]
+            if let Some(chain) = self.ancestry {
+                // Match the walk's final search order using the reserved
+                // objects, not a new pathname walk. The last child is parent.
+                for edge in chain.edges.iter().rev().skip(1) {
+                    self.credentials
+                        .check_access(edge.child(), NodePermission::OTHER_EXEC)?;
+                }
+                self.credentials
+                    .check_access(chain.start(), NodePermission::OTHER_EXEC)?;
+            }
+            self.credentials
+                .check_access(parent, NodePermission::OTHER_WRITE)
         } else {
-            self.0.check_access(parent, required)
+            self.credentials.check_access(parent, required)
         }
     }
 
     fn check_sticky_delete(&self, parent: &Location, target: &Location) -> VfsResult<()> {
-        self.0.check_sticky_delete(parent, target)
+        self.credentials.check_sticky_delete(parent, target)
     }
 
     fn check_hard_link(&self, target: &Location) -> VfsResult<()> {
-        self.0.check_hard_link(target)
+        self.credentials.check_hard_link(target)
     }
 }
 
@@ -744,6 +784,11 @@ impl WalkEnd for OpenEnd<'_> {
 
     fn accepts_terminal(&self) -> bool {
         !self.0.directory
+    }
+
+    #[cfg(feature = "vfs")]
+    fn observes_create_ancestry(&self) -> bool {
+        self.0.creates_regular_without_following() && !self.0.path
     }
 }
 
