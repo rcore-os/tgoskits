@@ -1,28 +1,27 @@
-//! Native syncobj ioctls sharing the session's existing handle table.
+//! Native syncobj ioctls sharing the session's owned handle table.
 
 use alloc::vec::Vec;
-use core::{ptr, sync::atomic::Ordering};
+use core::sync::atomic::Ordering;
 
-use drm_kapi::{
-    config::{EFAULT, EINVAL, ENODEV, ENOMEM, EOPNOTSUPP},
-    xarray::xa_erase,
-};
+use drm_kapi::config::{EFAULT, EINVAL, ENODEV, ENOMEM, EOPNOTSUPP};
 use kdrm_core::{
     drm_file_types::DrmFile, drm_ioctl_upstream::DRIVER_SYNCOBJ,
-    drm_syncobj_upstream::drm_syncobj_put,
+    drm_syncobj_upstream::{create_syncobj_handle, destroy_syncobj_handle},
 };
-use linux_drm_uapi::uapi_drm_types::DrmSyncobjDestroy;
+use linux_drm_uapi::{
+    uapi_drm_consts::{DRM_IOCTL_SYNCOBJ_CREATE, DRM_SYNCOBJ_CREATE_SIGNALED},
+    uapi_drm_types::{DrmSyncobjCreate, DrmSyncobjDestroy},
+};
 
-const DESTROY_SIZE: usize = size_of::<DrmSyncobjDestroy>();
 const IOC_WRITE: u32 = 1 << 30;
 const IOC_READ: u32 = 1 << 31;
 
-/// Execute the DRM_IOWR destroy request, including its variable-size envelope.
+/// Execute a DRM_IOWR syncobj create or destroy request, including its variable-size envelope.
 ///
 /// # Safety
 /// A non-null `session` must be a live open DRM session with live minor and
-/// device backpointers. `cmd` must have the type and number of SYNCOBJ_DESTROY.
-pub(super) unsafe fn dispatch_destroy(
+/// device backpointers. `cmd` must have the type and number of SYNCOBJ_CREATE or SYNCOBJ_DESTROY.
+pub(super) unsafe fn dispatch_handle_request(
     session: *mut DrmFile,
     cmd: u32,
     read: impl FnOnce(&mut [u8]) -> bool,
@@ -39,10 +38,16 @@ pub(super) unsafe fn dispatch_destroy(
         return -ENODEV;
     }
 
+    let create = cmd & 0xffff == DRM_IOCTL_SYNCOBJ_CREATE & 0xffff;
+    let kernel_size = if create {
+        size_of::<DrmSyncobjCreate>()
+    } else {
+        size_of::<DrmSyncobjDestroy>()
+    };
     let user_size = ((cmd >> 16) & 0x3fff) as usize;
     let in_size = if cmd & IOC_WRITE != 0 { user_size } else { 0 };
     let out_size = if cmd & IOC_READ != 0 { user_size } else { 0 };
-    let size = DESTROY_SIZE.max(in_size).max(out_size);
+    let size = kernel_size.max(in_size).max(out_size);
 
     // Short requests are zero-extended. Oversized in/out requests must echo
     // the tail as copied in, even though only the first two words are used.
@@ -61,47 +66,43 @@ pub(super) unsafe fn dispatch_destroy(
         return -EFAULT;
     }
 
-    // SYNCOBJ_DESTROY is DRM_RENDER_ALLOW with no auth or master requirement.
+    // Both requests are DRM_RENDER_ALLOW with no auth or master requirement.
     let result = if unplugged.load(Ordering::Acquire) {
         -ENODEV
     // SAFETY: The retained device's feature mask is fixed after registration.
     } else if unsafe { (*dev).driver_features } & DRIVER_SYNCOBJ == 0 {
         -EOPNOTSUPP
     } else {
-        let [handle, pad]: [u32; 2] = bytemuck::pod_read_unaligned(&payload[..DESTROY_SIZE]);
-        // SAFETY: The live session has an initialized syncobj XArray.
-        unsafe { destroy_handle(session, DrmSyncobjDestroy { handle, pad }) }
+        let [handle, flags_or_pad]: [u32; 2] =
+            bytemuck::pod_read_unaligned(&payload[..kernel_size]);
+        if create {
+            if flags_or_pad & !DRM_SYNCOBJ_CREATE_SIGNALED != 0 {
+                -EINVAL
+            } else {
+                // SAFETY: The ioctl retains the open session through insertion.
+                match unsafe {
+                    create_syncobj_handle(session, flags_or_pad & DRM_SYNCOBJ_CREATE_SIGNALED != 0)
+                } {
+                    Ok(handle) => {
+                        payload[..size_of::<u32>()].copy_from_slice(&handle.to_ne_bytes());
+                        0
+                    }
+                    Err(error) => error,
+                }
+            }
+        } else if flags_or_pad != 0 {
+            -EINVAL
+        } else {
+            // SAFETY: The ioctl retains the session through removal and release.
+            unsafe { destroy_syncobj_handle(session, handle) }.map_or_else(|error| error, |()| 0)
+        }
     };
 
     // Linux attempts copyout even when the handler fails; a copyout fault
-    // takes precedence over the handler result and does not undo destruction.
+    // takes precedence over the handler result and does not undo publication or removal.
     if out_size != 0 && !write(&payload[..out_size]) {
         -EFAULT
     } else {
         result
     }
-}
-
-/// # Safety
-/// `session` must be live and have an initialized syncobj XArray.
-unsafe fn destroy_handle(session: *mut DrmFile, request: DrmSyncobjDestroy) -> i32 {
-    if request.pad != 0 {
-        return -EINVAL;
-    }
-
-    // SAFETY: xa_erase takes the live XArray's lock and transfers the table's
-    // owned reference, if present.
-    let object = unsafe {
-        xa_erase(
-            ptr::addr_of_mut!((*session).syncobj_xa),
-            request.handle.into(),
-        )
-    };
-    if object.is_null() {
-        return -EINVAL;
-    }
-    // SAFETY: The erased entry holds one owned DrmSyncobj reference. Release
-    // it after the table unlock; other handles, FDs and users keep their refs.
-    unsafe { drm_syncobj_put(object.cast()) };
-    0
 }

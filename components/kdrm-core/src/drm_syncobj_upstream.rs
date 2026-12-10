@@ -6,7 +6,7 @@
 //! are Linux `dma_fence_chain` nodes. VirtGPU and other drivers therefore use
 //! the same fence/sync-file representation as the rest of the DRM core.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
     cell::UnsafeCell,
     ffi::{c_char, c_int, c_long, c_void},
@@ -16,7 +16,7 @@ use core::{
 };
 
 use drm_kapi::{
-    config::{EFAULT, EINVAL, ENOENT, ENOMEM, EOPNOTSUPP, ERESTARTSYS, ETIME, GFP_KERNEL},
+    config::{EBUSY, EFAULT, EINVAL, ENOENT, ENOMEM, EOPNOTSUPP, ERESTARTSYS, ETIME, GFP_KERNEL},
     kernel_services::{eventfd_ctx_fdget, eventfd_ctx_put, eventfd_signal},
     memory::{kfree, kmalloc},
     mm_native::{copy_from_user, copy_to_user},
@@ -27,6 +27,8 @@ use drm_kapi::{
     },
     wait::{add_wait_queue, init_waitqueue_head, remove_wait_queue, wake_up_all},
 };
+#[cfg(test)]
+use linux_drm_uapi::uapi_drm_types::{DrmSyncobjCreate, DrmSyncobjDestroy};
 
 use crate::{
     drm_crtc_upstream::DmaFenceOps,
@@ -40,8 +42,8 @@ use crate::{
         DRM_SYNCOBJ_WAIT_FLAGS_WAIT_DEADLINE, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
     },
     uapi_drm_types::{
-        DrmSyncobjArray, DrmSyncobjCreate, DrmSyncobjDestroy, DrmSyncobjEventfd, DrmSyncobjHandle,
-        DrmSyncobjTimelineArray, DrmSyncobjTimelineWait, DrmSyncobjTransfer, DrmSyncobjWait,
+        DrmSyncobjArray, DrmSyncobjEventfd, DrmSyncobjHandle, DrmSyncobjTimelineArray,
+        DrmSyncobjTimelineWait, DrmSyncobjTransfer, DrmSyncobjWait,
     },
 };
 
@@ -528,8 +530,7 @@ struct SyncobjWaitSnapshot {
     fences: Vec<(usize, FenceRef)>,
 }
 
-/// Internal syncobj. Its pointer is stored in `drm_file.syncobj_xa` as one
-/// `Arc` reference; every core helper returned to a driver owns another.
+/// Internal syncobj. Each published handle and each driver lookup holds its own reference.
 pub struct DrmSyncobj {
     state: spin::Mutex<SyncobjState>,
     wait: UnsafeCell<WaitQueueHead>,
@@ -817,14 +818,61 @@ fn schedule_eventfd(waiter: *mut SyncobjEventfdWaiter, ready: EventfdReady) {
     }
 }
 
-/// Return a pointer to the syncobj XArray inside `file`.
-///
+/// Per-session ownership of the references published as userspace handles.
+#[derive(Default)]
+struct SyncobjHandles(spin::Mutex<HandleSlots>);
+
+#[derive(Default)]
+struct HandleSlots {
+    objects: Vec<Option<Arc<DrmSyncobj>>>,
+    first_free: usize,
+}
+
+impl SyncobjHandles {
+    fn insert(&self, object: Arc<DrmSyncobj>) -> Result<u32, i32> {
+        let mut slots = self.0.lock();
+        let index = slots.first_free;
+        // Handle zero is reserved; all other u32 values are available.
+        let handle = u32::try_from(index + 1).map_err(|_| -EBUSY)?;
+        if index == slots.objects.len() {
+            slots.objects.try_reserve(1).map_err(|_| -ENOMEM)?;
+            slots.objects.push(Some(object));
+        } else {
+            slots.objects[index] = Some(object);
+        }
+        slots.first_free = index + 1;
+        while slots
+            .objects
+            .get(slots.first_free)
+            .is_some_and(Option::is_some)
+        {
+            slots.first_free += 1;
+        }
+        Ok(handle)
+    }
+
+    fn get(&self, handle: u32) -> Option<Arc<DrmSyncobj>> {
+        let index = handle.checked_sub(1)? as usize;
+        self.0.lock().objects.get(index)?.clone()
+    }
+
+    fn remove(&self, handle: u32) -> Option<Arc<DrmSyncobj>> {
+        let index = handle.checked_sub(1)? as usize;
+        let mut slots = self.0.lock();
+        let object = slots.objects.get_mut(index)?.take()?;
+        slots.first_free = slots.first_free.min(index);
+        // The caller drops the transferred reference outside this lock.
+        Some(object)
+    }
+}
+
 /// # Safety
-/// `file` must point to a valid, live `DrmFile` whose `syncobj_xa` field is properly aligned.
-#[inline]
-unsafe fn syncobj_xa(file: *mut DrmFile) -> *mut drm_kapi::types::XArray {
-    // SAFETY: `file` is guaranteed valid by the caller's precondition.
-    unsafe { ptr::addr_of_mut!((*file).syncobj_xa) }
+/// `file` must be live for `'a`. Its handle table cannot be taken until
+/// all in-flight operations on the session have finished.
+unsafe fn syncobj_handles<'a>(file: *mut DrmFile) -> Option<&'a SyncobjHandles> {
+    // SAFETY: Only open and final release can write the field. The caller pins
+    // the session between those phases; the table synchronizes slot mutations.
+    unsafe { (*file).syncobj_handles.cast::<SyncobjHandles>().as_ref() }
 }
 
 fn create_software_fence(signaled: bool) -> Option<*mut DmaFence> {
@@ -1064,10 +1112,9 @@ pub unsafe extern "C" fn drm_syncobj_open(file: *mut DrmFile) {
     if file.is_null() {
         return;
     }
-    // SAFETY: `file` is confirmed non-null and points to a valid DrmFile being opened; syncobj_xa is initialized with XA_FLAGS_ALLOC.
-    unsafe {
-        drm_kapi::xarray::xa_init_flags(&mut (*file).syncobj_xa, drm_kapi::xarray::XA_FLAGS_ALLOC);
-    }
+    let table = Box::into_raw(Box::new(SyncobjHandles::default())).cast();
+    // SAFETY: This session has not been published and the field is initially null.
+    unsafe { (*file).syncobj_handles = table };
 }
 
 /// Linux `drm_syncobj_release()`.
@@ -1078,22 +1125,14 @@ pub unsafe extern "C" fn drm_syncobj_release(file: *mut DrmFile) {
     if file.is_null() {
         return;
     }
-    // SAFETY: `file` is confirmed non-null and valid.
-    let xa = unsafe { syncobj_xa(file) };
-    // Final DRM-file release cannot race ioctls using its handle table. Take
-    // the snapshot outside the XArray spinlock and drop each object after its
-    // independently locked erase, since a final fence put may run callbacks.
-    // SAFETY: `xa` is a valid pointer to `file.syncobj_xa`; caller guarantees exclusive release access.
-    for (handle, _) in drm_kapi::xarray::xa_snapshot(unsafe { &mut *xa }) {
-        // SAFETY: `xa` is valid and `&mut *xa` is exclusive during final file release.
-        let object = drm_kapi::xarray::xa_erase_irq::<_, DrmSyncobj>(unsafe { &mut *xa }, handle);
-        if !object.is_null() {
-            // SAFETY: `object` was stored in XArray as an owned `Arc<DrmSyncobj>` raw pointer.
-            unsafe { drop(Arc::from_raw(object)) };
-        }
+    // SAFETY: Final release is exclusive. Taking the table before dropping it
+    // leaves no table or guard held while its fences run final callbacks.
+    let table = unsafe { ptr::replace(&raw mut (*file).syncobj_handles, ptr::null_mut()) };
+    if !table.is_null() {
+        // SAFETY: Open stored this Box in the field. The replacement takes its
+        // only owning pointer and all in-flight session borrows have ended.
+        drop(unsafe { Box::from_raw(table.cast::<SyncobjHandles>()) });
     }
-    // SAFETY: `xa` is valid and all entries have been erased.
-    drm_kapi::xarray::xa_destroy(unsafe { &mut *xa });
 }
 
 /// Linux `drm_syncobj_find()`: one owned reference, or NULL for a missing handle.
@@ -1104,19 +1143,10 @@ pub unsafe extern "C" fn drm_syncobj_find(file: *mut DrmFile, handle: u32) -> *m
     if file.is_null() || handle == 0 {
         return ptr::null_mut();
     }
-    // SAFETY: `file` is confirmed non-null and valid.
-    let xa = unsafe { syncobj_xa(file) };
-    // SAFETY: `xa` points to the initialized `file.syncobj_xa`.
-    drm_kapi::xarray::xa_lock(unsafe { &mut *xa });
-    // SAFETY: `xa` lock is held; loading the raw `Arc<DrmSyncobj>` pointer stored at `handle`.
-    let syncobj = drm_kapi::xarray::xa_load::<_, DrmSyncobj>(unsafe { &mut *xa }, handle);
-    if !syncobj.is_null() {
-        // SAFETY: `syncobj` is a valid `Arc<DrmSyncobj>` raw pointer kept live by XArray while the lock is held.
-        unsafe { Arc::increment_strong_count(syncobj) };
-    }
-    // SAFETY: releasing the XArray lock held above.
-    drm_kapi::xarray::xa_unlock(unsafe { &mut *xa });
-    syncobj
+    // SAFETY: The caller retains the live session throughout the lookup.
+    unsafe { syncobj_handles(file) }
+        .and_then(|handles| handles.get(handle))
+        .map_or(ptr::null_mut(), |object| Arc::into_raw(object).cast_mut())
 }
 
 /// Linux `drm_syncobj_put()`.
@@ -1192,48 +1222,34 @@ fn drm_syncobj_get_fd(syncobj: *mut DrmSyncobj) -> Result<c_int, c_int> {
     Ok(fd)
 }
 
-fn create_syncobj_handle(file: *mut DrmFile, syncobj: Arc<DrmSyncobj>) -> Result<u32, i32> {
-    let raw = Arc::into_raw(syncobj).cast_mut();
-    // SAFETY: `file` is a valid DrmFile.
-    let xa = unsafe { syncobj_xa(file) };
-    let mut handle = 0u32;
-    let mut next = 1u32;
-    // SAFETY: `xa` points to `file.syncobj_xa`; `raw` is an owned Arc pointer deposited into XArray.
-    let ret = drm_kapi::xarray::xa_alloc_cyclic_irq(
-        unsafe { &mut *xa },
-        &mut handle,
-        raw,
-        drm_kapi::xarray::XaLimit {
-            min: 1,
-            max: i32::MAX as u32,
-        },
-        &mut next,
-        GFP_KERNEL,
-    );
-    if ret != 0 {
-        // SAFETY: allocation failed so XArray did not take ownership of `raw`; reconstruct Arc to drop it.
-        unsafe { drop(Arc::from_raw(raw)) };
-        Err(ret)
-    } else {
-        Ok(handle)
-    }
+/// # Safety
+/// `file` must be a live open session retained throughout the insertion.
+unsafe fn insert_syncobj(file: *mut DrmFile, object: Arc<DrmSyncobj>) -> Result<u32, i32> {
+    // SAFETY: The caller pins the session; the table retains the published object.
+    unsafe { syncobj_handles(file) }
+        .ok_or(-EOPNOTSUPP)?
+        .insert(object)
 }
 
-fn remove_syncobj_handle(file: *mut DrmFile, handle: u32) -> Result<(), i32> {
-    if handle == 0 {
-        return Err(-ENOENT);
-    }
-    // SAFETY: `file` is a valid DrmFile.
-    let xa = unsafe { syncobj_xa(file) };
-    // SAFETY: `xa` points to `file.syncobj_xa`; `xa_erase_irq` removes the entry and returns the owned Arc raw pointer.
-    let raw = drm_kapi::xarray::xa_erase_irq::<_, DrmSyncobj>(unsafe { &mut *xa }, handle);
-    if raw.is_null() {
-        Err(-ENOENT)
-    } else {
-        // SAFETY: `raw` was removed from XArray where it was held as an owned Arc pointer.
-        unsafe { drop(Arc::from_raw(raw)) };
-        Ok(())
-    }
+/// Allocate and publish a syncobj in the open session's handle table.
+///
+/// # Safety
+/// `file` must be a live open session retained throughout this operation.
+pub unsafe fn create_syncobj_handle(file: *mut DrmFile, signaled: bool) -> Result<u32, i32> {
+    let object = create_syncobj(signaled)?;
+    // SAFETY: The caller retains the live session through this operation.
+    unsafe { insert_syncobj(file, object) }
+}
+
+/// Remove a session's handle without invalidating references held by other users.
+///
+/// # Safety
+/// `file` must be a live open session retained throughout this operation.
+pub unsafe fn destroy_syncobj_handle(file: *mut DrmFile, handle: u32) -> Result<(), i32> {
+    // SAFETY: The caller retains the live session. Removal transfers the
+    // table's reference and releases the lock before the reference is dropped.
+    let object = unsafe { syncobj_handles(file) }.and_then(|handles| handles.remove(handle));
+    object.map(drop).ok_or(-EINVAL)
 }
 
 /// Linux `drm_syncobj_create()`: a syncobj not yet published to any file.
@@ -1863,13 +1879,13 @@ unsafe fn feature(dev: *mut DrmDevice, flag: u32) -> bool {
     !dev.is_null() && unsafe { (*dev).driver_features & flag != 0 }
 }
 
-/// Linux `drm_syncobj_create_ioctl()`.
-#[unsafe(no_mangle)]
+/// Hosted lifecycle tests exercise the same handle-table operation as Starry.
+#[cfg(test)]
 /// # Safety
 /// - `dev` must be null or point to a live `DrmDevice`.
 /// - `data` must point to a valid, aligned, readable and writable `DrmSyncobjCreate` structure.
 /// - `file` must point to a live `DrmFile` associated with the calling process.
-pub unsafe extern "C" fn drm_syncobj_create_ioctl(
+unsafe fn drm_syncobj_create_ioctl(
     dev: *mut DrmDevice,
     data: *mut c_void,
     file: *mut DrmFile,
@@ -1886,9 +1902,8 @@ pub unsafe extern "C" fn drm_syncobj_create_ioctl(
     if args.flags & !DRM_SYNCOBJ_CREATE_SIGNALED != 0 {
         return -EINVAL;
     }
-    match create_syncobj(args.flags & DRM_SYNCOBJ_CREATE_SIGNALED != 0)
-        .and_then(|object| create_syncobj_handle(file, object))
-    {
+    // SAFETY: The test retains the live session throughout this operation.
+    match unsafe { create_syncobj_handle(file, args.flags & DRM_SYNCOBJ_CREATE_SIGNALED != 0) } {
         Ok(handle) => {
             args.handle = handle;
             0
@@ -1897,13 +1912,13 @@ pub unsafe extern "C" fn drm_syncobj_create_ioctl(
     }
 }
 
-/// Linux `drm_syncobj_destroy_ioctl()`.
-#[unsafe(no_mangle)]
+/// Hosted lifecycle tests exercise the same handle-table operation as Starry.
+#[cfg(test)]
 /// # Safety
 /// - `dev` must be null or point to a live `DrmDevice`.
 /// - `data` must point to a valid, aligned `DrmSyncobjDestroy` structure.
 /// - `file` must point to a live `DrmFile`.
-pub unsafe extern "C" fn drm_syncobj_destroy_ioctl(
+unsafe fn drm_syncobj_destroy_ioctl(
     dev: *mut DrmDevice,
     data: *mut c_void,
     file: *mut DrmFile,
@@ -1920,7 +1935,8 @@ pub unsafe extern "C" fn drm_syncobj_destroy_ioctl(
     if args.pad != 0 {
         return -EINVAL;
     }
-    match remove_syncobj_handle(file, args.handle) {
+    // SAFETY: The test retains the live session throughout this operation.
+    match unsafe { destroy_syncobj_handle(file, args.handle) } {
         Ok(()) => 0,
         Err(error) => error,
     }
@@ -2059,7 +2075,8 @@ pub unsafe extern "C" fn drm_syncobj_fd_to_handle_ioctl(
         unsafe { fput_file(linux_file) };
         // SAFETY: the reference taken above is the one `Arc::from_raw` consumes.
         let syncobj = unsafe { Arc::from_raw(syncobj) };
-        return match create_syncobj_handle(file, syncobj) {
+        // SAFETY: The ioctl pins the open session through handle publication.
+        return match unsafe { insert_syncobj(file, syncobj) } {
             Ok(handle) => {
                 args.handle = handle;
                 0

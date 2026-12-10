@@ -3,7 +3,10 @@
 mod syncobj;
 
 use kdrm_core::{drm_file_types::DrmFile, drm_ioctl_upstream::dispatch_ioctl};
-use linux_drm_uapi::uapi_drm_consts::DRM_IOCTL_SYNCOBJ_DESTROY;
+use linux_drm_uapi::uapi_drm_consts::{DRM_IOCTL_SYNCOBJ_CREATE, DRM_IOCTL_SYNCOBJ_DESTROY};
+
+const SYNCOBJ_CREATE: u32 = DRM_IOCTL_SYNCOBJ_CREATE & 0xffff;
+const SYNCOBJ_DESTROY: u32 = DRM_IOCTL_SYNCOBJ_DESTROY & 0xffff;
 
 use super::{errno_from_linux, user_memory};
 use crate::{StarryResult, task::UserTaskRef};
@@ -35,9 +38,9 @@ pub(crate) unsafe fn ioctl(
     };
     // Match the DRM type and request number, independent of the encoded
     // payload size and direction bits.
-    let result = if cmd & 0xffff == DRM_IOCTL_SYNCOBJ_DESTROY & 0xffff {
+    let result = if matches!(cmd & 0xffff, SYNCOBJ_CREATE | SYNCOBJ_DESTROY) {
         // SAFETY: The caller retains the session, minor and device through dispatch.
-        unsafe { syncobj::dispatch_destroy(session, cmd, read, write) }
+        unsafe { syncobj::dispatch_handle_request(session, cmd, read, write) }
     } else {
         // SAFETY: The caller retains the session and its registered driver
         // through dispatch and is the executing task for legacy handlers.

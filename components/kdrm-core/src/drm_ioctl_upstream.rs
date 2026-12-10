@@ -799,16 +799,6 @@ unsafe extern "C" {
         data: *mut c_void,
         file_priv: *mut DrmFile,
     ) -> i32;
-    fn drm_syncobj_create_ioctl(
-        dev: *mut DrmDevice,
-        data: *mut c_void,
-        file_priv: *mut DrmFile,
-    ) -> i32;
-    fn drm_syncobj_destroy_ioctl(
-        dev: *mut DrmDevice,
-        data: *mut c_void,
-        file_priv: *mut DrmFile,
-    ) -> i32;
     fn drm_syncobj_handle_to_fd_ioctl(
         dev: *mut DrmDevice,
         data: *mut c_void,
@@ -995,16 +985,6 @@ pub static DRM_IOCTLS: &[DrmIoctlDesc] = &[
         DRM_IOCTL_MODE_DESTROYPROPBLOB,
         drm_mode_destroyblob_ioctl,
         0
-    ),
-    ioctl_entry!(
-        DRM_IOCTL_SYNCOBJ_CREATE,
-        drm_syncobj_create_ioctl,
-        DRM_RENDER_ALLOW
-    ),
-    ioctl_entry!(
-        DRM_IOCTL_SYNCOBJ_DESTROY,
-        drm_syncobj_destroy_ioctl,
-        DRM_RENDER_ALLOW
     ),
     ioctl_entry!(
         DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD,
