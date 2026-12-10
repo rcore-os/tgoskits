@@ -21,7 +21,26 @@ pub const CLIC_TIMER_INPUT: usize = 5;
 #[cfg(target_arch = "riscv32")]
 static CLIC_TRAP_MODE: AtomicBool = AtomicBool::new(false);
 #[cfg(target_arch = "riscv32")]
+static CLIC_ONLY: AtomicBool = AtomicBool::new(false);
+#[cfg(target_arch = "riscv32")]
 static CLIC_BASE: AtomicUsize = AtomicUsize::new(0);
+/// Last requested timer-input enable, valid before the window is mapped.
+#[cfg(target_arch = "riscv32")]
+static CLIC_TIMER_IE: AtomicBool = AtomicBool::new(true);
+
+/// Records that supervisor interrupt CSRs do not exist on this hart.
+///
+/// Call as soon as the firmware FDT reports a CLIC-only CPU and before any
+/// timer interrupt control runs; the window itself may still be unmapped.
+///
+/// # Safety
+///
+/// The hart must implement the CLIC trap-cause encoding and no `sie`/`sip`
+/// CSRs.
+#[cfg(target_arch = "riscv32")]
+pub unsafe fn mark_clic_only() {
+    CLIC_ONLY.store(true, Ordering::Relaxed);
+}
 
 /// Adopts the mapped CLIC S-mode window and switches `stvec` into CLIC mode.
 ///
@@ -41,13 +60,14 @@ pub unsafe fn init_clic(base: usize) {
         "CLIC trap vector must be 64-byte aligned"
     );
     unsafe { core::arch::asm!("csrw stvec, {}", in(reg) vector | 0b11) };
+    set_clic_input_enabled(CLIC_TIMER_INPUT, CLIC_TIMER_IE.load(Ordering::Relaxed));
 }
 
 /// Returns whether traps take the CLIC cause encoding on this CPU.
 pub fn clic_active() -> bool {
     #[cfg(target_arch = "riscv32")]
     {
-        CLIC_TRAP_MODE.load(Ordering::Relaxed)
+        CLIC_ONLY.load(Ordering::Relaxed) || CLIC_TRAP_MODE.load(Ordering::Relaxed)
     }
     #[cfg(target_arch = "riscv64")]
     {
@@ -73,7 +93,10 @@ pub fn clic_ack(input: usize) {
 #[cfg(target_arch = "riscv32")]
 pub fn clic_input_enabled(input: usize) -> bool {
     let base = CLIC_BASE.load(Ordering::Relaxed);
-    if base == 0 || input >= CLIC_INPUTS {
+    if base == 0 {
+        return input == CLIC_TIMER_INPUT && CLIC_TIMER_IE.load(Ordering::Relaxed);
+    }
+    if input >= CLIC_INPUTS {
         return false;
     }
     // SAFETY: `init_clic` mapped the full per-input window at `base`.
@@ -87,6 +110,9 @@ pub fn clic_input_enabled(input: usize) -> bool {
 /// Enables or disables one CLIC input for this privilege level.
 #[cfg(target_arch = "riscv32")]
 pub fn set_clic_input_enabled(input: usize, enabled: bool) {
+    if input == CLIC_TIMER_INPUT {
+        CLIC_TIMER_IE.store(enabled, Ordering::Relaxed);
+    }
     let base = CLIC_BASE.load(Ordering::Relaxed);
     if base == 0 || input >= CLIC_INPUTS {
         return;
