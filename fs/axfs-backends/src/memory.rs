@@ -4,9 +4,11 @@ use alloc::{boxed::Box, sync::Arc};
 use core::num::NonZeroU64;
 
 use ax_fs_ng::{file::ResidentPages, filesystem_domain};
-use axfs_ng_vfs::{FileNode, FileRangeOperation, Filesystem, TypeMap, VfsResult};
+use axfs_ng_vfs::{
+    FileNode, FileRangeOperation, Filesystem, ResidentPageQuota, TypeMap, VfsResult,
+};
 pub use axfs_ramfs::MemoryFs;
-use axfs_ramfs::{FileStorage, MemoryKind, MemoryPageQuota};
+use axfs_ramfs::{FileStorage, MemoryKind};
 
 /// Creates a tmpfs instance with its default limits.
 pub fn tmpfs() -> Filesystem {
@@ -37,7 +39,7 @@ pub fn ramfs() -> Filesystem {
     MemoryFs::create(filesystem_domain(), MemoryKind::Ramfs, resident_file).0
 }
 
-fn resident_file(quota: MemoryPageQuota, data: &mut TypeMap) -> Box<dyn FileStorage> {
+fn resident_file(quota: Arc<dyn ResidentPageQuota>, data: &mut TypeMap) -> Box<dyn FileStorage> {
     let pages = ResidentPages::new(quota);
     data.insert(pages.clone());
     Box::new(ResidentFile(pages))

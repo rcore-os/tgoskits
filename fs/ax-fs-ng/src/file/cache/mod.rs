@@ -621,10 +621,10 @@ pub struct ResidentPages {
 
 impl ResidentPages {
     /// Creates a resident store whose allocated pages draw from this quota.
-    pub fn new(quota: impl ResidentPageQuota + 'static) -> Self {
+    pub fn new(quota: Arc<dyn ResidentPageQuota>) -> Self {
         Self {
             shared: Arc::new(CachedFileShared::new_unbounded(0)),
-            quota: Arc::new(quota),
+            quota,
         }
     }
 
@@ -1190,6 +1190,18 @@ impl CacheIo {
     pub fn pin_cached_page(&self, pn: u32) -> VfsResult<CachedPagePin> {
         let mut cache = self.shared.page_cache.lock();
         let mut page = cache.get_mut(&pn).ok_or(VfsError::BadState)?;
+        self.pin_entry(pn, &mut page)
+    }
+
+    fn pin_cached_page_if_present(&self, pn: u32) -> VfsResult<Option<CachedPagePin>> {
+        let mut cache = self.shared.page_cache.lock();
+        cache
+            .get_mut(&pn)
+            .map(|mut page| self.pin_entry(pn, &mut page))
+            .transpose()
+    }
+
+    fn pin_entry(&self, pn: u32, page: &mut PageCache) -> VfsResult<CachedPagePin> {
         let paddr = page.paddr()?;
         page.pins = page.pins.checked_add(1).ok_or(VfsError::ValueOverflow)?;
         Ok(CachedPagePin {
@@ -1200,19 +1212,59 @@ impl CacheIo {
         })
     }
 
-    fn pin_cached_page_if_present(&self, pn: u32) -> VfsResult<Option<CachedPagePin>> {
-        let mut cache = self.shared.page_cache.lock();
-        let Some(mut page) = cache.get_mut(&pn) else {
-            return Ok(None);
+    fn write_chunk_locked(
+        &self,
+        offset: u64,
+        scratch: &mut PageCache,
+        count: usize,
+        update: &mut update::CacheUpdateGuard<'_>,
+    ) -> VfsResult<()> {
+        let old_len = self.shared.len();
+        let end = offset + count as u64;
+        let pn = (offset / PAGE_SIZE as u64) as u32;
+        let page_offset = (offset % PAGE_SIZE as u64) as usize;
+        let read_backing = u64::from(pn) * (PAGE_SIZE as u64) < old_len && count < PAGE_SIZE;
+        let store = |page: &mut PageCache, _: bool| {
+            page.data()[page_offset..page_offset + count].copy_from_slice(&scratch.data()[..count]);
+            if !self.in_memory() {
+                page.mark_dirty();
+            }
         };
-        let paddr = page.paddr()?;
-        page.pins = page.pins.checked_add(1).ok_or(VfsError::ValueOverflow)?;
-        Ok(Some(CachedPagePin {
-            shared: self.shared.clone(),
-            page_number: pn,
-            paddr,
-            backing: page.backing(),
-        }))
+        if end <= old_len {
+            return self.with_page_or_insert(&self.file, pn, read_backing, store);
+        }
+
+        update.without_io(|| {
+            let _writeback = self.shared.writeback_lock.lock();
+            let _update = self.shared.lock_for_update();
+            let next_epoch = self.shared.prepare_mapping_epoch()?;
+            if offset > old_len && !old_len.is_multiple_of(PAGE_SIZE as u64) {
+                let last_page = (old_len / PAGE_SIZE as u64) as u32;
+                let start = u64::from(last_page) * PAGE_SIZE as u64;
+                self.zero_partial_page_locked(
+                    &self.file,
+                    last_page,
+                    (old_len - start) as usize,
+                    (offset - start).min(PAGE_SIZE as u64) as usize,
+                )?;
+            }
+            // Reserve the destination before extending the on-disk inode.
+            // A fault or an allocation failure must not expose an unwritten tail.
+            let _pin = if self.in_memory() {
+                None
+            } else {
+                let pin =
+                    self.with_page_or_insert(&self.file, pn, read_backing, |page, _| {
+                        self.pin_entry(pn, page)
+                    })??;
+                self.resize_backing(end)?;
+                Some(pin)
+            };
+            self.with_page_or_insert(&self.file, pn, read_backing, store)?;
+            self.shared.update_len_max(end);
+            self.shared.publish_mapping_epoch(next_epoch);
+            Ok(())
+        })
     }
 
     fn write_at_locked(
@@ -1226,80 +1278,38 @@ impl CacheIo {
         if buf.is_empty() {
             return Ok(0);
         }
-        let file = &self.file;
         let end = offset
             .checked_add(buf.remaining() as u64)
             .ok_or(VfsError::FileTooLarge)?;
         if self.in_memory() && (end - 1) / PAGE_SIZE as u64 > u64::from(u32::MAX) {
             return Err(VfsError::FileTooLarge);
         }
-        let mut resident_growth_epoch = None;
-        let old_len = self.shared.len();
-        if end > old_len {
-            update.without_io(|| -> VfsResult<()> {
-                let _writeback = self.shared.writeback_lock.lock();
-                let _update = self.shared.lock_for_update();
-                let next_epoch = self.shared.prepare_mapping_epoch()?;
-                if !old_len.is_multiple_of(PAGE_SIZE as u64) {
-                    let page_number = (old_len / PAGE_SIZE as u64) as u32;
-                    let page_start = u64::from(page_number) * PAGE_SIZE as u64;
-                    self.zero_partial_page_locked(
-                        file,
-                        page_number,
-                        (old_len - page_start) as usize,
-                        (end - page_start).min(PAGE_SIZE as u64) as usize,
-                    )?;
-                }
-                if self.in_memory() {
-                    resident_growth_epoch = Some(next_epoch);
-                } else {
-                    self.resize_backing(end)?;
-                    self.shared.update_len_max(end);
-                    self.shared.publish_mapping_epoch(next_epoch);
-                }
-                Ok(())
-            })?;
-        }
 
         let mut scratch = PageCache::new()?;
         let mut written = 0;
-        let mut current = offset;
-        while current < end && buf.remaining() > 0 {
-            let pn = (current / PAGE_SIZE as u64) as u32;
-            let page_start = pn as u64 * PAGE_SIZE as u64;
-            let page_offset = (current - page_start) as usize;
-            let chunk_len =
-                ((PAGE_SIZE - page_offset).min(buf.remaining())).min((end - current) as usize);
-            let n = buf
-                .read(&mut scratch.data()[..chunk_len])
-                .map_err(crate::io_error_to_vfs_error)?;
-            if n == 0 {
-                break;
-            }
-            let read_backing = page_start < old_len && !(page_offset == 0 && n == PAGE_SIZE);
-            let result = self.with_page_or_insert(file, pn, read_backing, |page, _| {
-                page.data()[page_offset..page_offset + n].copy_from_slice(&scratch.data()[..n]);
-                if !self.in_memory() {
-                    page.mark_dirty();
+        while !buf.is_empty() {
+            let current = offset + written as u64;
+            let old_len = self.shared.len();
+            let page_offset = (current % PAGE_SIZE as u64) as usize;
+            let chunk = (PAGE_SIZE - page_offset).min(buf.remaining());
+            let read = buf.read(&mut scratch.data()[..chunk]);
+            let copied = read.map_err(crate::io_error_to_vfs_error).and_then(|n| {
+                if n != 0 {
+                    self.write_chunk_locked(current, &mut scratch, n, update)?;
                 }
+                Ok(n)
             });
-            if let Err(error) = result {
-                return if written > 0 { Ok(written) } else { Err(error) };
-            }
-            self.shared.update_len_max(current + n as u64);
-            if current + n as u64 > old_len
-                && let Some(epoch) = resident_growth_epoch.take()
-            {
-                self.shared.publish_mapping_epoch(epoch);
+            match copied {
+                Ok(0) => break,
+                Ok(n) => written += n,
+                Err(_) if written != 0 => break,
+                Err(error) => return Err(error),
             }
             if !self.in_memory() {
-                update.without_io(|| self.shared.balance_dirty_pages(end > old_len))?;
+                let growing = offset + written as u64 > old_len;
+                update.without_io(|| self.shared.balance_dirty_pages(growing))?;
             }
-
-            written += n;
-            current += n as u64;
         }
-
         Ok(written)
     }
 

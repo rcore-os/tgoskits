@@ -17,13 +17,15 @@ PHASE_UNEXPECTED_GUEST_EXIT = "unexpected-guest-exit"
 PHASE_SHUTDOWN = "shutdown"
 PHASE_TIMEOUT = "timeout"
 
+BOOT_PASSED = "STARRY_NIXOS_SYSTEM_PASSED"
 BOOT_SUCCESS_PATTERN = re.compile(
     r"(?s:STARRY_NIXOS_PHASE=pid1.*"
     r"STARRY_NIXOS_PHASE=activation.*"
     r"STARRY_NIXOS_PHASE=systemd.*"
     r"STARRY_NIXOS_PHASE=marker.*"
-    r"STARRY_NIXOS_SYSTEM_PASSED)"
+    rf"{BOOT_PASSED})"
 )
+ACTIVATION_FAILURE = re.compile(r"(?m:^Activation script snippet '[^'\n]+' failed \([1-9][0-9]*\))")
 BOOT_FAILURE_PATTERNS = [
     re.compile(r"(?i:\bpanic(?:ked)?\b)"),
     re.compile(r"(?i:\bfatal\b)"),
@@ -31,6 +33,9 @@ BOOT_FAILURE_PATTERNS = [
     re.compile(r"(?m:^Failed to start Verify the StarryNixOS stage-2 baseline\.?$)"),
     re.compile(r"(?m:^STARRY_NIXOS_SYSTEM_FAILED:)"),
 ]
+BOOT_TERMINAL_PATTERN = re.compile("|".join(
+    [BOOT_PASSED, ACTIVATION_FAILURE.pattern, *(p.pattern for p in BOOT_FAILURE_PATTERNS)]
+))
 ASSERT_PASSED = "STARRY_NIXOS_ASSERT_PASSED"
 ASSERT_FAILED_PREFIX = "STARRY_NIXOS_ASSERT_FAILED:"
 ASSERT_BEGIN = "STARRY_NIXOS_ASSERT_BEGIN"
@@ -155,7 +160,7 @@ def evaluate_boot_console(
     terminal_seen: bool,
     qemu_exited: bool,
 ) -> None:
-    activation_error = re.search(r"(?m)^Activation script snippet '[^'\n]+' failed \([1-9][0-9]*\)", console)
+    activation_error = ACTIVATION_FAILURE.search(console)
     if activation_error:
         raise_phase(PHASE_STAGE2_ACTIVATION, activation_error.group(), console)
     if any(pattern.search(console) for pattern in BOOT_FAILURE_PATTERNS):
@@ -224,7 +229,7 @@ def evaluate_service_assertion(
 
 def wait_for_console_evidence(
     machine: Any,
-    pattern: str,
+    pattern: str | re.Pattern[str],
     *,
     deadline: float,
     now: Any = time.monotonic,

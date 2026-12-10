@@ -21,7 +21,8 @@ pub trait OpenedFileIo: Send + Sync {
     }
     fn flags(&self) -> NodeFlags;
     /// Maximum size of an indivisible command for a zero-length control file.
-    /// Appends submit at offset zero. Oversize commands fail before input is consumed.
+    /// Commands use the open description's cursor even with O_APPEND. Oversize
+    /// commands fail before input is consumed.
     fn control_write_limit(&self) -> Option<usize> {
         None
     }
@@ -202,6 +203,10 @@ impl FileBackend {
         limit: usize,
     ) -> VfsResult<usize> {
         let command = Self::stage_record(src, limit, VfsError::ArgumentListTooLong)?;
+        // Validate the cursor advance before committing a command with side effects.
+        offset
+            .checked_add(command.len() as u64)
+            .ok_or(VfsError::ValueOverflow)?;
         io.write_at(&command, offset)
     }
 
@@ -221,7 +226,15 @@ impl FileBackend {
     }
 
     /// Appends `src` to the end of the file. Returns `(bytes_written, new_end)`.
-    pub fn append(&self, mut src: impl Read + IoBuf) -> VfsResult<(usize, u64)> {
+    pub fn append(&self, src: impl Read + IoBuf) -> VfsResult<(usize, u64)> {
+        self.append_from(0, src)
+    }
+
+    pub(super) fn append_from(
+        &self,
+        position: u64,
+        mut src: impl Read + IoBuf,
+    ) -> VfsResult<(usize, u64)> {
         let location = match self {
             Self::Cached(cached) => {
                 return cached.append_with_completion(src, |written| {
@@ -230,7 +243,10 @@ impl FileBackend {
             }
             Self::Opened { io, .. } => {
                 let limit = io.control_write_limit().ok_or(VfsError::InvalidInput)?;
-                return Self::write_control(io.as_ref(), src, 0, limit).map(|written| (written, 0));
+                // Control nodes have no growing data extent. kernfs advances ki_pos
+                // from the incoming cursor by the number of bytes accepted.
+                return Self::write_control(io.as_ref(), src, position, limit)
+                    .map(|written| (written, position + written as u64));
             }
             Self::Direct(location) => location,
         };

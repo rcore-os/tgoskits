@@ -324,19 +324,14 @@ impl MountConfigContext for NamespaceMount {
     }
 
     fn create(self: Box<Self>, request: MountRequest<'_>) -> VfsResult<Filesystem> {
-        let filesystem = match *self {
-            Self::Proc(namespace) => new_procfs(namespace),
-            Self::Cgroup(root, _, options) => {
-                let ns = current_user_task()
-                    .as_thread()
-                    .proc_data
-                    .namespace_snapshot();
-                crate::cgroup::apply_mount_options(&ns, options)?;
-                new_cgroup2fs(root)
+        match *self {
+            Self::Proc(namespace) => {
+                let fs = new_procfs(namespace);
+                fs.set_readonly(request.readonly);
+                Ok(fs)
             }
-        };
-        filesystem.set_readonly(request.readonly);
-        Ok(filesystem)
+            Self::Cgroup(root, _, options) => new_cgroup2fs(root, request.readonly, options),
+        }
     }
 }
 

@@ -485,6 +485,22 @@ impl Drop for Ext4Filesystem {
 }
 
 impl FilesystemOps for Ext4Filesystem {
+    fn check_remount_readonly(&self) -> VfsResult<()> {
+        if !self.lock().has_pending_reaps() {
+            return Ok(());
+        }
+        // Closed dirty cache entries can be the last owners of zero-link
+        // inodes. Drain their data before releasing inactive cache references.
+        self.cache
+            .writeback_filesystem(self.id, CacheWriteback::Sync)?;
+        self.cache.prune_unused();
+        if self.lock().has_pending_reaps() {
+            Err(VfsError::ResourceBusy)
+        } else {
+            Ok(())
+        }
+    }
+
     fn capabilities(&self) -> axfs_ng_vfs::FilesystemCapabilities {
         use axfs_ng_vfs::FilesystemCapabilities;
 

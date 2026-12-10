@@ -5,10 +5,12 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysinfo.h>
 #include <sys/vfs.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #ifndef SYS_move_mount
@@ -147,6 +149,93 @@ static int create_detached_sized_tmpfs(void)
     return mountfd;
 }
 
+#ifndef FALLOC_FL_ZERO_RANGE
+#define FALLOC_FL_ZERO_RANGE 0x10
+#endif
+#ifndef F_SEAL_FUTURE_WRITE
+#define F_SEAL_FUTURE_WRITE 0x0010
+#endif
+
+static void check_memfd_fallocate(int write_seal)
+{
+    struct stat st;
+    int fd = syscall(SYS_memfd_create, "shmem-prealloc", MFD_ALLOW_SEALING);
+    check(fd >= 0, "create sealable memfd for fallocate");
+    if (fd < 0)
+        return;
+
+    check(fcntl(fd, F_ADD_SEALS, write_seal) == 0, "set the memfd write seal");
+    check(fallocate(fd, 0, 0, 4096) == 0 &&
+          fallocate(fd, FALLOC_FL_KEEP_SIZE, 4096, 4096) == 0 &&
+          fstat(fd, &st) == 0 && st.st_size == 4096 && st.st_blocks == 8192 / 512,
+          "write-sealed memfd permits allocation with and without KEEP_SIZE");
+    errno = 0;
+    check(fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, 4096) == -1 &&
+          errno == EPERM, "write seal rejects hole punching");
+    errno = 0;
+    check(fallocate(fd, FALLOC_FL_ZERO_RANGE, 0, 4096) == -1 && errno == EOPNOTSUPP,
+          "shmem rejects ZERO_RANGE before checking write seals");
+    check(fcntl(fd, F_ADD_SEALS, F_SEAL_GROW) == 0, "seal memfd growth");
+    errno = 0;
+    check(fallocate(fd, FALLOC_FL_KEEP_SIZE, 4096, 4096) == -1 && errno == EPERM,
+          "grow seal rejects allocation past EOF even with KEEP_SIZE");
+    check(fallocate(fd, FALLOC_FL_KEEP_SIZE, 0, 4096) == 0,
+          "grow seal permits preallocation within EOF");
+    close(fd);
+}
+
+/* A fault after one committed cache page must be reported as a short write. */
+static void check_partial_write(const char *path)
+{
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    char *input = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    check(input != MAP_FAILED, "allocate input for partial write");
+    if (input == MAP_FAILED)
+        return;
+    memset(input, 'x', page);
+    if (mprotect(input + page, page, PROT_NONE) < 0) {
+        check(0, "protect second input page");
+    } else {
+        int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+        check(fd >= 0, "create partial write target");
+        if (fd >= 0) {
+            struct stat st;
+            char last;
+            check(write(fd, input, 2 * page) == (ssize_t)page &&
+                  lseek(fd, 0, SEEK_CUR) == (off_t)page &&
+                  fstat(fd, &st) == 0 && st.st_size == (off_t)page &&
+                  pread(fd, &last, 1, page - 1) == 1 && last == 'x',
+                  "partial write reports the committed prefix, position and EOF");
+            errno = 0;
+            check(write(fd, input + page, page) == -1 && errno == EFAULT &&
+                  lseek(fd, 0, SEEK_CUR) == (off_t)page &&
+                  fstat(fd, &st) == 0 && st.st_size == (off_t)page,
+                  "initial copy fault preserves position and EOF");
+            check(ftruncate(fd, 0) == 0 && lseek(fd, 0, SEEK_SET) == 0 &&
+                  write(fd, input + 1, page) == (ssize_t)page - 1 &&
+                  lseek(fd, 0, SEEK_CUR) == (off_t)page - 1,
+                  "unaligned source fault preserves a partial cache page");
+            struct iovec iov[] = {{input, 1}, {input + page, 1}};
+            check(writev(fd, iov, 2) == 1 && lseek(fd, 0, SEEK_CUR) == (off_t)page &&
+                  fstat(fd, &st) == 0 && st.st_size == (off_t)page,
+                  "writev reports a completed vector before a fault");
+            check(pwritev(fd, iov, 2, 0) == 1 && lseek(fd, 0, SEEK_CUR) == (off_t)page,
+                  "positioned vector write commits the prefix and preserves position");
+            check(pwrite(fd, input, 2 * page, page) == (ssize_t)page &&
+                  lseek(fd, 0, SEEK_CUR) == (off_t)page &&
+                  fstat(fd, &st) == 0 && st.st_size == (off_t)(2 * page),
+                  "positioned write extends EOF only by the copied prefix");
+            check(syscall(SYS_pwritev2, fd, iov, 2, -1L, -1L, 0) == 1 &&
+                  lseek(fd, 0, SEEK_CUR) == (off_t)page + 1,
+                  "pwritev2 with offset -1 advances the shared file position");
+            close(fd);
+            unlink(path);
+        }
+    }
+    munmap(input, 2 * page);
+}
+
 static void check_tmpfs_reconfigure(void)
 {
     struct statfs fs;
@@ -216,6 +305,10 @@ static void check_tmpfs_reconfigure(void)
     close(small);
     check(statfs(TMPFS_MOUNT_PATH, &fs) == 0 && fs.f_bfree == 1,
           "last close of an unlinked file releases its tmpfs block");
+    errno = 0;
+    check(fallocate(file, FALLOC_FL_ZERO_RANGE, sparse_offset, 1) == -1 &&
+          errno == EOPNOTSUPP && pread(file, &hole, 1, sparse_offset) == 1 && hole == byte,
+          "tmpfs rejects ZERO_RANGE without changing data");
     check(fallocate(file, FALLOC_FL_KEEP_SIZE, 4096, 8192) == -1 && errno == ENOSPC &&
           statfs(TMPFS_MOUNT_PATH, &fs) == 0 && fs.f_bfree == 1,
           "failed preallocation rolls back only the new tmpfs blocks");
@@ -223,8 +316,9 @@ static void check_tmpfs_reconfigure(void)
           statfs(TMPFS_MOUNT_PATH, &fs) == 0 && fs.f_bfree == 0,
           "tmpfs preallocation charges a hole");
     check(fallocate(file, FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE, 4096, 4096) == 0 &&
-          ftruncate(file, 0) == 0 && statfs(TMPFS_MOUNT_PATH, &fs) == 0 &&
-          fs.f_bfree == fs.f_blocks,
+          fstat(file, &st) == 0 && st.st_blocks == 4096 / 512 &&
+          ftruncate(file, 0) == 0 && fstat(file, &st) == 0 && st.st_blocks == 0 &&
+          statfs(TMPFS_MOUNT_PATH, &fs) == 0 && fs.f_bfree == fs.f_blocks,
           "punch and truncate release their respective tmpfs blocks");
     ctx = syscall(SYS_fspick, AT_FDCWD, TMPFS_MOUNT_PATH, 0);
     check(ctx >= 0 && syscall(SYS_fsconfig, ctx, FSCONFIG_SET_STRING, "size", "0", 0) == 0 &&
@@ -237,6 +331,8 @@ static void check_tmpfs_reconfigure(void)
         close(ctx);
     close(file);
     unlink(TMPFS_MOUNT_PATH "/data");
+    check_memfd_fallocate(F_SEAL_WRITE);
+    check_memfd_fallocate(F_SEAL_FUTURE_WRITE);
 }
 
 static void apply_mount_attributes(int mountfd)
@@ -287,6 +383,7 @@ static void attach_and_verify(int mountfd)
 int main(void)
 {
     check_syscall_availability_probe();
+    check_partial_write("/starry-cache-partial-write");
 
     if (mkdir(TMPFS_MOUNT_PATH, 0755) != 0 && errno != EEXIST) {
         check(0, "create the sized tmpfs mountpoint");
@@ -314,6 +411,7 @@ int main(void)
                 check((uint64_t)filesystem.f_blocks == expected_blocks,
                       "statfs preserves the 25% tmpfs size limit");
             }
+            check_partial_write(TMPFS_MOUNT_PATH "/partial");
             check_tmpfs_reconfigure();
             close(tmpfs_mountfd);
         }

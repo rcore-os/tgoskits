@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #define CGROUP_PROBE_PATH "/tmp/starrynixos-cgroup2"
+#define CGROUP_SECOND_PATH "/tmp/starrynixos-cgroup2-second"
 
 static int failures;
 
@@ -79,6 +80,53 @@ static void check_cgroup2_options(int delegate, int recursive)
     check(found, "mountinfo reflects committed cgroup2 options");
 }
 
+static void check_cgroup2_superblock(void)
+{
+    if (mkdir(CGROUP_SECOND_PATH, 0755) != 0 && errno != EEXIST) {
+        check(0, "create second cgroup2 mountpoint");
+        return;
+    }
+    if (mount("cgroup2", CGROUP_SECOND_PATH, "cgroup2", MS_RDONLY | MS_NODEV, "nsdelegate") != 0) {
+        check(0, "mount second cgroup2 view");
+        rmdir(CGROUP_SECOND_PATH);
+        return;
+    }
+    struct stat first, second;
+    check(stat(CGROUP_PROBE_PATH, &first) == 0 && stat(CGROUP_SECOND_PATH, &second) == 0 &&
+          first.st_dev == second.st_dev, "cgroup2 views share a superblock device");
+    errno = 0;
+    int restricted = open(CGROUP_SECOND_PATH "/cgroup.procs", O_WRONLY | O_CLOEXEC);
+    check(restricted == -1 && errno == EROFS, "second cgroup2 mount is locally readonly");
+    if (restricted >= 0)
+        close(restricted);
+    int writer = open(CGROUP_PROBE_PATH "/cgroup.procs", O_WRONLY | O_CLOEXEC);
+    check(writer >= 0, "open a writer on the first cgroup2 mount");
+    if (writer >= 0) {
+        errno = 0;
+        check(mount(NULL, CGROUP_SECOND_PATH, NULL, MS_REMOUNT | MS_RDONLY, NULL) == -1 &&
+              errno == EBUSY, "writer on the first cgroup2 mount blocks readonly remount");
+        close(writer);
+    }
+    check(mount(NULL, CGROUP_SECOND_PATH, NULL, MS_REMOUNT | MS_RDONLY, NULL) == 0,
+          "remount cgroup2 readonly after closing its last writer");
+    errno = 0;
+    writer = open(CGROUP_PROBE_PATH "/cgroup.procs", O_WRONLY | O_CLOEXEC);
+    check(writer == -1 && errno == EROFS, "first cgroup2 view observes readonly superblock");
+    if (writer >= 0)
+        close(writer);
+    check(umount2(CGROUP_SECOND_PATH, 0) == 0, "unmount second cgroup2 view");
+    check(mount("cgroup2", CGROUP_SECOND_PATH, "cgroup2", 0, "nsdelegate") == 0,
+          "acquire a writable view of a readonly cgroup2 superblock");
+    check(mount(NULL, CGROUP_PROBE_PATH, NULL, MS_REMOUNT, "nsdelegate") == 0,
+          "restore writable cgroup2 superblock");
+    writer = open(CGROUP_SECOND_PATH "/cgroup.procs", O_WRONLY | O_CLOEXEC);
+    check(writer >= 0, "writable view follows the shared superblock back to read-write");
+    if (writer >= 0)
+        close(writer);
+    check(umount2(CGROUP_SECOND_PATH, 0) == 0, "unmount writable cgroup2 view");
+    rmdir(CGROUP_SECOND_PATH);
+}
+
 static void check_cgroup2(void)
 {
     char content[256];
@@ -121,6 +169,8 @@ static void check_cgroup2(void)
         close(fd);
         check_cgroup2_options(1, 0);
     }
+
+    check_cgroup2_superblock();
 
     errno = 0;
     fd = open(CGROUP_PROBE_PATH "/cgroup.procs", O_RDONLY | O_CLOEXEC);

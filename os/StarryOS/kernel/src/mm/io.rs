@@ -1,11 +1,10 @@
 use alloc::vec::Vec;
-use core::mem::{self, MaybeUninit};
 
 use ax_io::{IoError, IoResult, prelude::*};
 use bytemuck::{AnyBitPattern, NoUninit};
 use starry_vm::VmError;
 
-use super::{VmPtr, vm_read_slice, vm_write_slice};
+use super::{VmPtr, vm_write_slice};
 use crate::{StarryError, StarryResult, task::UserTaskRef};
 
 #[repr(C)]
@@ -141,19 +140,19 @@ impl Read for IoVectorBufIo<'_> {
             if len == 0 {
                 break;
             }
-            vm_read_slice(
-                self.inner.task,
-                iov.iov_base.wrapping_add(self.offset),
-                unsafe {
-                    mem::transmute::<&mut [u8], &mut [MaybeUninit<u8>]>(
-                        &mut buf[count..count + len],
-                    )
-                },
-            )
-            .map_err(vm_error_to_io_error)?;
-            self.offset += len;
-            self.inner.len -= len;
-            count += len;
+            let mut src =
+                super::VmBytes::new(self.inner.task, iov.iov_base.wrapping_add(self.offset), len);
+            let n = match src.read(&mut buf[count..count + len]) {
+                Ok(n) => n,
+                Err(_) if count > 0 => break,
+                Err(err) => return Err(err),
+            };
+            self.offset += n;
+            self.inner.len -= n;
+            count += n;
+            if n < len {
+                break;
+            }
         }
         Ok(count)
     }

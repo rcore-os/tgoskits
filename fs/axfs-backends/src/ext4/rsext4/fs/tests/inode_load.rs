@@ -58,8 +58,13 @@ fn unlink_during_cold_metadata_io_cannot_reap_the_live_inode() {
     // The independent read is complete. Final reference release below runs
     // the existing serialized reap writer, not the cold read being observed.
     drop(probe);
+    assert_eq!(
+        filesystem.check_remount_readonly(),
+        Err(VfsError::ResourceBusy)
+    );
     drop(input);
     assert!(!filesystem.lock().has_pending_reaps());
+    filesystem.check_remount_readonly().unwrap();
 }
 
 #[test]

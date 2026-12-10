@@ -4,7 +4,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use ax_sync::Mutex;
 use inherit_methods_macro::inherit_methods;
 
-use crate::{CachedWriteAdmission, DirEntry, VfsResult};
+use crate::{CachedWriteAdmission, DentryRemovals, DirEntry, FileRangeOperation, VfsResult};
 
 pub struct StatFs {
     pub fs_type: u32,
@@ -47,9 +47,35 @@ pub trait FilesystemOps: Send + Sync {
         FilesystemCapabilities::empty()
     }
 
+    /// Rejects range operations the filesystem cannot provide before the
+    /// shared cache changes any mappings. The range implementation checks
+    /// its remaining constraints against the file and the requested offsets.
+    fn validate_range_operation(&self, _operation: FileRangeOperation) -> VfsResult<()> {
+        Ok(())
+    }
+
     /// Returns whether the native filesystem backend currently rejects writes.
     fn is_readonly(&self) -> bool {
         false
+    }
+
+    /// Checks whether removed inodes still need a writable filesystem.
+    /// Called with new writers excluded before a read-only transition.
+    fn check_remount_readonly(&self) -> VfsResult<()> {
+        if self
+            .dentry_removals()
+            .is_some_and(|removals| removals.has_pending())
+        {
+            Err(crate::VfsError::ResourceBusy)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Tracks removals in the VFS directory cache for filesystems with
+    /// name-backed handles. Native inode backends report their own reaps.
+    fn dentry_removals(&self) -> Option<&DentryRemovals> {
+        None
     }
 
     /// Reconfigures a native read-only backend before VFS publishes write access.
@@ -241,15 +267,24 @@ impl Drop for FilesystemWriter {
     }
 }
 
+/// A selected mount root and the backend resources required to keep the view alive.
+#[derive(Debug)]
+pub(crate) struct FilesystemMountView {
+    root: DirEntry,
+    _lease: Arc<dyn FilesystemMountLease>,
+}
+
 #[derive(Clone)]
 pub struct Filesystem {
     ops: Arc<dyn FilesystemOps>,
+    pub(crate) view: Option<Arc<FilesystemMountView>>,
     pub(crate) mount_state: Arc<FilesystemMountState>,
 }
 
 /// A registry entry that does not extend a filesystem's lifetime.
 #[derive(Clone)]
 pub struct WeakFilesystem {
+    view: Option<alloc::sync::Weak<FilesystemMountView>>,
     ops: alloc::sync::Weak<dyn FilesystemOps>,
     mount_state: alloc::sync::Weak<FilesystemMountState>,
 }
@@ -257,12 +292,21 @@ pub struct WeakFilesystem {
 impl WeakFilesystem {
     /// Reports whether both filesystem owners are still present.
     pub fn is_alive(&self) -> bool {
-        self.ops.strong_count() != 0 && self.mount_state.strong_count() != 0
+        self.ops.strong_count() != 0
+            && self.mount_state.strong_count() != 0
+            && self
+                .view
+                .as_ref()
+                .is_none_or(|view| view.strong_count() != 0)
     }
 
     /// Retains the instance only while a mount, file, or explicit owner is live.
     pub fn upgrade(&self) -> Option<Filesystem> {
         Some(Filesystem {
+            view: match &self.view {
+                Some(view) => Some(view.upgrade()?),
+                None => None,
+            },
             ops: self.ops.upgrade()?,
             mount_state: self.mount_state.upgrade()?,
         })
@@ -274,13 +318,19 @@ impl Filesystem {
     /// Creates a non-owning entry for shutdown and diagnostics registries.
     pub fn downgrade(&self) -> WeakFilesystem {
         WeakFilesystem {
+            view: self.view.as_ref().map(Arc::downgrade),
             ops: Arc::downgrade(&self.ops),
             mount_state: Arc::downgrade(&self.mount_state),
         }
     }
     pub fn name(&self) -> &str;
 
-    pub fn root_dir(&self) -> DirEntry;
+    /// Root of this mount view. Other views can share the same superblock.
+    pub fn root_dir(&self) -> DirEntry {
+        self.view
+            .as_ref()
+            .map_or_else(|| self.ops.root_dir(), |view| view.root.clone())
+    }
 
     pub fn stat(&self) -> VfsResult<StatFs>;
 
@@ -306,7 +356,11 @@ impl Filesystem {
             ops.is_readonly(),
             lease,
         ));
-        Self { ops, mount_state }
+        Self {
+            ops,
+            mount_state,
+            view: None,
+        }
     }
 
     /// Constructs a backend with its reserved identity before publishing a mount.
@@ -322,7 +376,30 @@ impl Filesystem {
             ops.is_readonly(),
             None,
         ));
-        Ok(Self { ops, mount_state })
+        Ok(Self {
+            ops,
+            mount_state,
+            view: None,
+        })
+    }
+
+    /// Select a directory within this superblock as the root of new mounts.
+    /// The shared device identity, writer admission and read-only state are retained.
+    /// The lease lives through bind mounts and namespace copies of this view.
+    pub fn with_mount_root(
+        mut self,
+        root: DirEntry,
+        lease: Arc<dyn FilesystemMountLease>,
+    ) -> VfsResult<Self> {
+        root.as_dir()?;
+        if !core::ptr::addr_eq(self.ops.as_ref(), root.filesystem()) {
+            return Err(crate::VfsError::CrossesDevices);
+        }
+        self.view = Some(Arc::new(FilesystemMountView {
+            root,
+            _lease: lease,
+        }));
+        Ok(self)
     }
 
     /// Returns the identity shared by every mount of this filesystem instance.

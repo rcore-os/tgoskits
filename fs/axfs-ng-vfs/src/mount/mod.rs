@@ -307,6 +307,8 @@ pub struct Mountpoint {
     slaves: RawSpinLock<Vec<Weak<Self>>>,
     /// Shared masters that this slave receives propagation events from.
     masters: RawSpinLock<Vec<Weak<Self>>>,
+    /// Bind mounts and namespace copies retain the same backend root projection.
+    view: Option<Arc<crate::fs::FilesystemMountView>>,
     /// Resource ownership tied to the active mount rather than the cached
     /// lifetime of this mountpoint object.
     // Declared last: dentries retire before the filesystem drains its caches.
@@ -364,7 +366,7 @@ impl Mountpoint {
             root.filesystem().is_readonly(),
             None,
         ));
-        Self::new_with_root_and_source(root, location_in_parent, device, "none".into(), state)
+        Self::new_with_root_and_source(root, location_in_parent, device, "none".into(), state, None)
     }
 
     fn new_with_root_and_source(
@@ -373,6 +375,7 @@ impl Mountpoint {
         device: u64,
         source: String,
         filesystem_state: Arc<FilesystemMountState>,
+        view: Option<Arc<crate::fs::FilesystemMountView>>,
     ) -> Arc<Self> {
         let filesystem_lease = root.filesystem().mount_lease();
         Arc::new(Self {
@@ -396,6 +399,7 @@ impl Mountpoint {
             slaves: RawSpinLock::default(),
             masters: RawSpinLock::default(),
             _filesystem_lease: filesystem_lease,
+            view,
         })
     }
 
@@ -422,6 +426,7 @@ impl Mountpoint {
             device,
             source.to_owned(),
             fs.mount_state.clone(),
+            fs.view.clone(),
         );
         result.set_readonly(fs.is_readonly());
         result
@@ -449,6 +454,7 @@ impl Mountpoint {
             source.mountpoint.device(),
             source.mountpoint.source.clone(),
             source.mountpoint.filesystem_state.clone(),
+            source.mountpoint.view.clone(),
         );
         result.set_mount_options(source.mountpoint.mount_options());
         if recursive {
@@ -466,6 +472,7 @@ impl Mountpoint {
             source.device(),
             source.source.clone(),
             source.filesystem_state.clone(),
+            source.view.clone(),
         );
         result.set_mount_options(source.mount_options());
         result
@@ -738,6 +745,9 @@ impl Mountpoint {
         commit: impl FnOnce() -> VfsResult<()>,
     ) -> VfsResult<()> {
         self.filesystem_state.reconfigure(readonly, || {
+            if readonly == Some(true) && !self.is_filesystem_readonly() {
+                self.root.filesystem().check_remount_readonly()?;
+            }
             if readonly == Some(false) && self.is_filesystem_readonly() {
                 self.root.filesystem().remount_read_write()?;
             }
@@ -2294,6 +2304,35 @@ mod tests {
             root.children.lock().contains_key(&neighbor_entry.key()),
             "neighbor should remain — no propagation without peer group"
         );
+    }
+
+    #[test]
+    fn mounts_of_the_same_cached_root_release_their_view_leases_independently() {
+        use crate::tree::{DirSchema, SimpleDir, SimpleFs};
+
+        let fs = SimpleFs::new_with(&VfsDomain::new(), "shared".into(), 0, |fs| {
+            SimpleDir::new_maker(fs, Arc::new(DirSchema::new()))
+        });
+        let root = fs.root_dir();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mount = || {
+            let lease = Arc::new(LifetimeGuard(drops.clone()));
+            let view = fs.clone().with_mount_root(root.clone(), lease).unwrap();
+            Mountpoint::new_root(&view)
+        };
+        let first = mount();
+        let second = mount();
+        let bind = Mountpoint::bind(&first.root_location(), None, false);
+        let copy = Mountpoint::clone_shallow(&bind, None);
+
+        drop(second);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+        drop(first);
+        drop(bind);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+        drop(copy);
+        assert_eq!(drops.load(Ordering::Relaxed), 2);
+        assert!(fs.root_dir().ptr_eq(&root));
     }
 
     #[test]

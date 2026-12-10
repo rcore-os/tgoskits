@@ -163,6 +163,7 @@ impl CacheIo {
         len: u64,
         operation: FileRangeOperation,
     ) -> VfsResult<()> {
+        self.file.filesystem().validate_range_operation(operation)?;
         if let FileRangeOperation::Allocate(mode) = operation {
             return self.preallocate(offset, len, mode);
         }
@@ -643,12 +644,13 @@ impl CacheIo {
             let observed_len = self.shared.len();
             // KEEP_SIZE can retain blocks past EOF even when ftruncate repeats
             // the current length. Discard them through the mapping retirement path.
-            let discard_tail = len < observed_len
-                || (len == observed_len
-                    && self.in_memory()
-                    && !self
-                        .cached_pages_from(len.div_ceil(PAGE_SIZE as u64))?
-                        .is_empty());
+            let discard_tail =
+                len < observed_len
+                    || (len == observed_len
+                        && self.in_memory()
+                        && self.shared.page_cache.lock().iter().any(|(&number, _)| {
+                            u64::from(number) >= len.div_ceil(PAGE_SIZE as u64)
+                        }));
             let update_layout = len > observed_len || discard_tail;
             // Reserve the infallible publication value before callbacks,
             // cache removal, zeroing, or backing-file mutation.  In

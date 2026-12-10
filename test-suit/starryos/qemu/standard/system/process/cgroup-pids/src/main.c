@@ -178,6 +178,9 @@ static void check_control_write_size(void)
         CHECK(write(fd, command, size) == -1 && errno == E2BIG,
               "oversize cgroup write is rejected as one record");
         expect_text(CHILD_PATH "/pids.max", "max\n", "oversize write preserves pids.max");
+        CHECK(lseek(fd, 0, SEEK_CUR) == 0, "rejected command preserves control cursor");
+        CHECK(write(fd, "max", 3) == 3 && write(fd, "max\n", 4) == 4 &&
+              lseek(fd, 0, SEEK_CUR) == 7, "successful commands advance the control cursor");
         close(fd);
     }
     free(command);

@@ -181,6 +181,7 @@ fn new_overlayfs(domain: &Arc<VfsDomain>, options: OverlayOptions) -> VfsResult<
         _ => return Err(VfsError::InvalidInput),
     }
     let fs = Arc::new(OverlayFs {
+        removals: Default::default(),
         lower_dirs: options.lower_dirs,
         upper_dir: options.upper_dir,
         work_dir: options.work_dir,
@@ -214,6 +215,7 @@ pub fn backing_entry(entry: &DirEntry) -> Option<DirEntry> {
 }
 
 struct OverlayFs {
+    removals: axfs_ng_vfs::DentryRemovals,
     lower_dirs: Vec<Location>,
     upper_dir: Option<Location>,
     work_dir: Option<Location>,
@@ -223,6 +225,10 @@ struct OverlayFs {
 }
 
 impl FilesystemOps for OverlayFs {
+    fn dentry_removals(&self) -> Option<&axfs_ng_vfs::DentryRemovals> {
+        Some(&self.removals)
+    }
+
     fn is_readonly(&self) -> bool {
         self.upper_dir.is_none()
     }
@@ -491,7 +497,12 @@ fn copy_entry(
         }
         return Err(error);
     }
-    dst_dir.lookup_no_follow(name)
+    let copied = dst_dir.lookup_no_follow(name)?;
+    fs.removals.rebind(
+        axfs_ng_vfs::DentryIdentity::name(src),
+        axfs_ng_vfs::DentryIdentity::inode(&copied),
+    );
+    Ok(copied)
 }
 
 /// Return an existing upper entry or copy the lower entry up.
@@ -663,14 +674,16 @@ impl OverlayDir {
             .ok_or(VfsError::NotFound)?;
         let node_type = source.node_type();
         let reference = self.child_reference(name);
-        if node_type == NodeType::Directory {
+        let layer = source.clone();
+        let upper_layer = upper.is_some();
+        let entry = if node_type == NodeType::Directory {
             if let Some(upper) = &upper {
                 upper.check_is_dir()?;
             }
             let lower_dirs = self.lower_dirs_for_child(name);
             let path = self.child_path(name);
             let fs = self.fs.clone();
-            Ok(DirEntry::new_dir(
+            DirEntry::new_dir(
                 |this| {
                     DirNode::new(Arc::new(Self {
                         fs,
@@ -681,7 +694,7 @@ impl OverlayDir {
                     }))
                 },
                 reference,
-            ))
+            )
         } else {
             let node = Arc::new(OverlayFile {
                 fs: self.fs.clone(),
@@ -691,12 +704,26 @@ impl OverlayDir {
                 upper,
                 lower,
             });
-            Ok(match node_type {
+            match node_type {
                 NodeType::Symlink => DirEntry::new_symlink(node, reference),
                 NodeType::RegularFile => DirEntry::new_file(FileNode::new(node), reference),
                 special => DirEntry::new_special(node, special.try_into()?, reference),
-            })
-        }
+            }
+        };
+        // Upper hard links share one inode. A lower whiteout removes one
+        // visible name even when other names still refer to its backing inode.
+        let (identity, links) = if upper_layer {
+            let links = if entry.is_dir() {
+                1
+            } else {
+                layer.metadata()?.nlink
+            };
+            (axfs_ng_vfs::DentryIdentity::inode(&layer), links)
+        } else {
+            (axfs_ng_vfs::DentryIdentity::name(&layer), 1)
+        };
+        self.fs.removals.associate(&entry, identity, links)?;
+        Ok(entry)
     }
 
     fn ensure_no_visible_entry(&self, name: &str) -> VfsResult<()> {
@@ -840,6 +867,8 @@ impl DirNodeOps for OverlayDir {
     /// upper missing so path lookup cannot re-expose lower files hidden by
     /// unlink or opaque directory semantics.
     fn lookup(&self, name: axfs_ng_vfs::path::ValidatedName<'_>) -> VfsResult<DirEntry> {
+        // Observe the backing name and its logical inode as one copy-up publication.
+        let _copy_up = self.fs.copy_up.lock();
         let name = name.as_str();
         match self.lookup_upper_child(name)? {
             UpperLookup::Present(upper) => self.build_entry(name, Some(upper), None),

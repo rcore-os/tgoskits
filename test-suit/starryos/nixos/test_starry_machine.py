@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import importlib.util
 import queue
+import re
+import tomllib
 import unittest
 from pathlib import Path
 
@@ -193,6 +195,31 @@ class StarryMachineTests(unittest.TestCase):
                 qemu_exited=True,
             )
         self.assertIn("STARRY_NIXOS_PHASE_FAILED=unexpected-guest-exit", str(panic.exception))
+
+    def test_boot_terminal_evidence_matches_application(self) -> None:
+        config_path = Path(__file__).resolve().parents[3] / "apps/starry/nixos/qemu-x86_64.toml"
+        with config_path.open("rb") as f:
+            config = tomllib.load(f)
+        for sample, failed in [
+            ("Activation script snippet 'specialfs' failed (32)", True),
+            ("kernel panic on cpu 0", True),
+            ("fatal guest error", True),
+            ("starry-nixos-marker.service: Failed with result exit-code", True),
+            ("Failed to start Verify the StarryNixOS stage-2 baseline.", True),
+            ("STARRY_NIXOS_SYSTEM_FAILED: pid1", True),
+            ("Activation script snippet 'specialfs' failed (0)", False),
+            (BOOT_CONSOLE, False),
+            ("running activation script...", False),
+        ]:
+            with self.subTest(sample=sample):
+                app_failed = any(re.search(p, sample) for p in config["fail_regex"])
+                self.assertEqual(app_failed, failed)
+                app_passed = any(
+                    re.search(p, sample) for p in config["shell_check_steps"][0]["success_regex"]
+                )
+                self.assertEqual(
+                    bool(STARRY_MACHINE.BOOT_TERMINAL_PATTERN.search(sample)), app_failed or app_passed,
+                )
 
     def test_boot_success_console_is_accepted(self) -> None:
         STARRY_MACHINE.evaluate_boot_console(

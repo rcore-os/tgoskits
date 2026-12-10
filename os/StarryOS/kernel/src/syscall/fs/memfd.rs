@@ -95,7 +95,7 @@ pub fn sys_memfd_create(
     add_file_like(memfd, cloexec).map(|fd| fd as _)
 }
 
-fn memfd_from_file_like(file_like: &Arc<dyn FileLike>) -> Option<Arc<Memfd>> {
+pub(super) fn memfd_from_file_like(file_like: &Arc<dyn FileLike>) -> Option<Arc<Memfd>> {
     if let Ok(memfd) = file_like.clone().downcast_arc::<Memfd>() {
         return Some(memfd);
     }
@@ -114,24 +114,6 @@ pub fn memfd_check_write_seal(file_like: &Arc<dyn FileLike>) -> StarryResult<()>
         return Ok(());
     };
     memfd.check_write_seal()
-}
-
-pub fn memfd_check_resize_seals(
-    file_like: &Arc<dyn FileLike>,
-    old_len: u64,
-    new_len: u64,
-) -> StarryResult<()> {
-    let Some(memfd) = memfd_from_file_like(file_like) else {
-        return Ok(());
-    };
-    let seals = memfd.get_seals();
-    if new_len < old_len && seals & crate::file::memfd::F_SEAL_SHRINK != 0 {
-        return Err(StarryError::OperationNotPermitted);
-    }
-    if new_len > old_len && seals & crate::file::memfd::F_SEAL_GROW != 0 {
-        return Err(StarryError::OperationNotPermitted);
-    }
-    Ok(())
 }
 
 pub fn memfd_checks_before_stream_write(

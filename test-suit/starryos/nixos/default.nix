@@ -99,7 +99,7 @@ let
   '';
   launcher = pkgs.writeShellScript "run-starry-nixos-${caseName}-vm" launcherScript;
   starryMachine = pkgs.writeText "starry_machine.py" (builtins.readFile ./starry_machine.py);
-  selected = import ./lib/mkCase.nix {
+  contract = import ./lib/mkCase.nix {
     inherit
       launcher
       starryMachine
@@ -109,7 +109,6 @@ let
     inherit expectedStatus expectedOutput;
     expectPass = expectPass';
   };
-  contract = selected.contract;
 in
 {
   inherit checkedKernel contract extraModules launcherScript nixos toplevel rootfs;
@@ -117,6 +116,5 @@ in
   kernelNarHash = kernelNarHash;
   systemToplevel = toplevel;
   inherit caseName;
-  terminalPattern = selected.patterns.terminalPattern;
   test = pkgs.testers.runNixOSTest contract;
 }

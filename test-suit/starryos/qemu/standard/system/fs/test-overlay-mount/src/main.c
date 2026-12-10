@@ -64,9 +64,39 @@ static void check_xattr_copy_up(const char *base, const char *mountpoint, const 
             "create overlay upper and work directories");
     require(setxattr(lower_payload, "user.fixture", "lower", 5, XATTR_CREATE) == 0,
             "create lower file attribute");
+    char lower_link[192], view_link[192];
+    snprintf(lower_link, sizeof lower_link, "%s/lo:wer,layer/whiteout-reader", base);
+    snprintf(view_link, sizeof view_link, "%s/whiteout-reader", mountpoint);
+    require(link(lower_payload, lower_link) == 0, "create a lower hard link for whiteout");
+    char first[192], second[192];
+    snprintf(first, sizeof first, "%s/hard-a", writable);
+    snprintf(second, sizeof second, "%s/hard-b", writable);
+    int initial = open(first, O_CREAT | O_RDONLY, 0600);
+    require(initial >= 0 && close(initial) == 0 && link(first, second) == 0,
+            "create two upper names before overlay mount");
     require(mount("overlay", mountpoint, "overlay", 0, options) == 0,
             "mount writable overlay");
 
+    int reader = open(view_link, O_RDONLY | O_CLOEXEC);
+    require(reader >= 0, "open lower file through overlay before whiteout");
+    require(unlink(view_link) == 0, "whiteout lower name");
+    require(mount(NULL, mountpoint, NULL, MS_REMOUNT | MS_RDONLY, NULL) == -1 && errno == EBUSY,
+            "whiteout leaves an open inode pending on the overlay");
+    require(close(reader) == 0 &&
+                mount(NULL, mountpoint, NULL, MS_REMOUNT | MS_RDONLY, NULL) == 0 &&
+                mount(NULL, mountpoint, NULL, MS_REMOUNT, NULL) == 0,
+            "releasing whiteouted file permits overlay remount");
+    snprintf(first, sizeof first, "%s/hard-a", mountpoint);
+    snprintf(second, sizeof second, "%s/hard-b", mountpoint);
+    reader = open(first, O_RDONLY);
+    require(reader >= 0 && unlink(first) == 0 &&
+                mount(NULL, mountpoint, NULL, MS_REMOUNT | MS_RDONLY, NULL) == 0 &&
+                mount(NULL, mountpoint, NULL, MS_REMOUNT, NULL) == 0,
+            "remaining upper hard link allows a read-only remount");
+    require(unlink(second) == 0 &&
+                mount(NULL, mountpoint, NULL, MS_REMOUNT | MS_RDONLY, NULL) == -1 && errno == EBUSY,
+            "last upper link belongs to the same open overlay inode");
+    close(reader);
     char value[16];
     require(getxattr(mounted_file, "user.fixture", value, sizeof value) == 5 &&
                 memcmp(value, "lower", 5) == 0,
@@ -88,7 +118,7 @@ static void check_xattr_copy_up(const char *base, const char *mountpoint, const 
                 errno == ENODATA,
             "removed attribute stays hidden by the upper inode");
 
-    require(umount(mountpoint) == 0, "unmount writable overlay");
+    require(umount(mountpoint) == 0 && unlink(lower_link) == 0, "unmount writable overlay");
 }
 
 int main(void)

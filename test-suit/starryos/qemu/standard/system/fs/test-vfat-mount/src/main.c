@@ -131,7 +131,12 @@ int main(void)
     require(file >= 0 && read(file, buf, sizeof buf) == sizeof buf &&
                 memcmp(buf, "vfat", sizeof buf) == 0,
             "read bytes persisted by the legacy VFAT mount");
+    require(unlink(DATA_FILE) == 0 &&
+                mount(NULL, MOUNTPOINT, NULL, MS_REMOUNT | MS_RDONLY, NULL) == -1 && errno == EBUSY,
+            "open unlinked FAT inode blocks a read-only remount");
     close(file);
+    require(mount(NULL, MOUNTPOINT, NULL, MS_REMOUNT | MS_RDONLY, NULL) == 0,
+            "final FAT inode release permits remount");
     require(umount(MOUNTPOINT) == 0 && ioctl(loop, LOOP_CLR_FD, 0) == 0,
             "release VFAT mount and loop binding");
     close(loop);

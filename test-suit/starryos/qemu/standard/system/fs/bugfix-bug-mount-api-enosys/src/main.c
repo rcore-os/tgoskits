@@ -91,6 +91,36 @@ static int check_userns_mounts(const char *target)
     return 0;
 }
 
+static void check_unlinked_reader(int root, const char *target)
+{
+    int victim = openat(root, "orphan", O_CREAT | O_RDONLY, 0600);
+    check(victim >= 0, "open a read-only inode");
+    if (victim < 0)
+        return;
+    check(linkat(root, "orphan", root, "remaining", 0) == 0 &&
+          unlinkat(root, "orphan", 0) == 0 &&
+          mount(NULL, target, NULL, MS_REMOUNT | MS_RDONLY, NULL) == 0 &&
+          mount(NULL, target, NULL, MS_REMOUNT, NULL) == 0,
+          "reader with a remaining hard link allows a read-only remount");
+    int replacement = openat(root, "replacement", O_CREAT | O_RDONLY, 0600);
+    check(replacement >= 0, "create replacement inode");
+    if (replacement >= 0) {
+        check(renameat(root, "replacement", root, "remaining") == 0 &&
+              mount(NULL, target, NULL, MS_REMOUNT | MS_RDONLY, NULL) < 0 && errno == EBUSY,
+              "renaming over the last link of an open inode prevents a read-only remount");
+        close(victim);
+        check(mount(NULL, target, NULL, MS_REMOUNT | MS_RDONLY, NULL) == 0 &&
+              mount(NULL, target, NULL, MS_REMOUNT, NULL) == 0,
+              "closing the removed inode permits remount with a linked reader still open");
+        check(unlinkat(root, "remaining", 0) == 0 &&
+              mount(NULL, target, NULL, MS_REMOUNT | MS_RDONLY, NULL) < 0 && errno == EBUSY,
+              "unlinking a read-only descriptor's last name prevents a read-only remount");
+        close(replacement);
+    } else {
+        close(victim);
+    }
+}
+
 static void check_fspick(void)
 {
     char target[] = "/tmp/fspick-XXXXXX";
@@ -138,6 +168,7 @@ static void check_fspick(void)
         if (sub >= 0)
             close(sub);
         close(ctx);
+        check_unlinked_reader(root, target);
         ctx = syscall(SYS_fspick, AT_FDCWD, target, 0);
         check(ctx >= 0 && fcntl(ctx, F_GETFD) == 0 &&
               syscall(SYS_fsconfig, ctx, CONFIG_SET_FLAG, "ro", NULL, 0) == 0 &&

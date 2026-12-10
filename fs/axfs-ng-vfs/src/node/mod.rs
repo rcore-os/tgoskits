@@ -256,7 +256,11 @@ impl TypeMap {
     }
 
     pub fn insert<T: Any + Send + Sync>(&mut self, value: T) {
-        self.0.push((TypeId::of::<T>(), Arc::new(value)));
+        self.insert_shared(Arc::new(value));
+    }
+
+    pub(crate) fn insert_shared<T: Any + Send + Sync>(&mut self, value: Arc<T>) {
+        self.0.push((TypeId::of::<T>(), value));
     }
 
     pub fn get<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {

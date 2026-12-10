@@ -4,9 +4,9 @@ use core::{any::Any, fmt};
 use ax_cgroup::{CgroupError, CgroupNode, CgroupPin};
 use axfs_ng_vfs::{
     CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
-    DirectoryCursor, FileNode, Filesystem, FilesystemMountLease, FilesystemOps, Location, Metadata,
-    MetadataUpdate, NodeFlags, NodeOps, NodePermission, NodeType, Reference, RegularFileOps,
-    RenameOptions, VfsError, VfsResult, WeakDirEntry,
+    DirectoryCursor, FileNode, Filesystem, FilesystemOps, Location, Metadata, MetadataUpdate,
+    NodeFlags, NodeOps, NodePermission, NodeType, Reference, RegularFileOps, RenameOptions,
+    VfsError, VfsResult, WeakDirEntry,
     path::{DOT, DOTDOT},
 };
 use inherit_methods_macro::inherit_methods;
@@ -458,16 +458,48 @@ fn cgroup_error_to_vfs_error(error: CgroupError) -> VfsError {
     }
 }
 
-/// Create a cgroup2 filesystem rooted at a stable namespace snapshot.
-pub(crate) fn new_cgroup2fs(pin: CgroupPin) -> Filesystem {
-    let root = pin.node();
-    SimpleFs::new_with_mount_lease(
-        ax_fs_ng::filesystem_domain(),
-        "cgroup2".into(),
-        CGROUP2_SUPER_MAGIC,
-        Some(Arc::new(CgroupRootLease(pin))),
-        move |fs| CgroupDir::new_maker(fs, root),
-    )
+/// Project the captured namespace root onto the live unified cgroup superblock.
+pub(crate) fn new_cgroup2fs(
+    pin: CgroupPin,
+    readonly: bool,
+    options: crate::cgroup::MountOptions,
+) -> VfsResult<Filesystem> {
+    static SUPERBLOCK: crate::sync::Mutex<Option<axfs_ng_vfs::WeakFilesystem>> =
+        crate::sync::Mutex::new(None);
+
+    let hierarchy = ax_cgroup::root();
+    let mut slot = SUPERBLOCK.lock();
+    let filesystem = slot
+        .as_ref()
+        .and_then(axfs_ng_vfs::WeakFilesystem::upgrade)
+        .unwrap_or_else(|| {
+            let fs = SimpleFs::new_with(
+                ax_fs_ng::filesystem_domain(),
+                "cgroup2".into(),
+                CGROUP2_SUPER_MAGIC,
+                |fs| CgroupDir::new_maker(fs, hierarchy.clone()),
+            );
+            // Only the first mount initializes the superblock. Later mount
+            // requests have their own flags and must preserve active writers.
+            fs.set_readonly(readonly);
+            fs
+        });
+    let canonical = filesystem.downgrade();
+    let mut root = filesystem.root_dir();
+    for name in ax_cgroup::relative_path(&hierarchy, &pin.node())
+        .split('/')
+        .filter(|s| !s.is_empty())
+    {
+        root = root.as_dir()?.lookup(name)?;
+    }
+    let view = filesystem.with_mount_root(root, Arc::new(CgroupRootLease(pin)))?;
+    let ns = crate::task::current_user_task()
+        .as_thread()
+        .proc_data
+        .namespace_snapshot();
+    crate::cgroup::apply_mount_options(&ns, options)?;
+    *slot = Some(canonical);
+    Ok(view)
 }
 
 struct CgroupRootLease(CgroupPin);
@@ -481,7 +513,7 @@ impl fmt::Debug for CgroupRootLease {
     }
 }
 
-impl FilesystemMountLease for CgroupRootLease {}
+impl axfs_ng_vfs::FilesystemMountLease for CgroupRootLease {}
 
 /// Return the cgroup node represented by an open cgroup2 directory.
 pub(crate) fn node_from_location(location: &Location) -> Option<Arc<CgroupNode>> {

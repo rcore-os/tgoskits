@@ -96,24 +96,30 @@ pub trait FileStorage: Send + Sync {
     ) -> VfsResult<()>;
 }
 
-/// Shared quota of the mounted instance. Resident storage charges allocated blocks.
-pub struct MemoryPageQuota(Weak<MemoryFs>);
+/// Tracks an inode's allocated pages against the mounted instance's quota.
+struct MemoryPageQuota {
+    fs: Weak<MemoryFs>,
+    pages: AtomicU64,
+}
 
 impl ResidentPageQuota for MemoryPageQuota {
     fn reserve_page(&self) -> VfsResult<()> {
-        let fs = self.0.upgrade().ok_or(VfsError::BadState)?;
-        fs.usage.lock_irqsave().blocks.reserve_one()
+        let fs = self.fs.upgrade().ok_or(VfsError::BadState)?;
+        fs.usage.lock_irqsave().blocks.reserve_one()?;
+        self.pages.fetch_add(1, AtomicOrdering::Relaxed);
+        Ok(())
     }
 
     fn release_page(&self) {
-        if let Some(fs) = self.0.upgrade() {
+        self.pages.fetch_sub(1, AtomicOrdering::Relaxed);
+        if let Some(fs) = self.fs.upgrade() {
             fs.usage.lock_irqsave().blocks.release_one();
         }
     }
 }
 
 /// Supplies file operations and optional typed inode state for the VFS.
-pub type StorageFactory = fn(MemoryPageQuota, &mut TypeMap) -> Box<dyn FileStorage>;
+pub type StorageFactory = fn(Arc<dyn ResidentPageQuota>, &mut TypeMap) -> Box<dyn FileStorage>;
 
 /// The supported RAM filesystem configurations.
 pub enum MemoryKind {
@@ -167,6 +173,7 @@ impl Quota {
 
 #[derive(Clone, Copy)]
 struct MemoryUsage {
+    zero_link_inodes: usize,
     blocks: Quota,
     inodes: Quota,
 }
@@ -246,6 +253,7 @@ impl MemoryFs {
             name,
             fs_type,
             usage: RawSpinLock::new(MemoryUsage {
+                zero_link_inodes: 0,
                 blocks: Quota::new(size_limit.map(|bytes| bytes.div_ceil(STATFS_BLOCK_SIZE))),
                 inodes: Quota::new(inode_limit.map(NonZeroU64::get)),
             }),
@@ -323,10 +331,30 @@ impl MemoryFs {
 }
 
 impl FilesystemOps for MemoryFs {
+    fn check_remount_readonly(&self) -> VfsResult<()> {
+        if self.usage.lock_irqsave().zero_link_inodes != 0 {
+            Err(VfsError::ResourceBusy)
+        } else {
+            Ok(())
+        }
+    }
+
     fn capabilities(&self) -> axfs_ng_vfs::FilesystemCapabilities {
         use axfs_ng_vfs::FilesystemCapabilities;
 
         FilesystemCapabilities::SHARED_INODE_CACHE
+    }
+
+    fn validate_range_operation(&self, operation: FileRangeOperation) -> VfsResult<()> {
+        if self.fs_type == TMPFS_MAGIC
+            && !matches!(
+                operation,
+                FileRangeOperation::Allocate(_) | FileRangeOperation::PunchHole
+            )
+        {
+            return Err(VfsError::OperationNotSupported);
+        }
+        Ok(())
     }
 
     fn mount_lease(&self) -> Option<Arc<dyn FilesystemMountLease>> {
@@ -385,7 +413,11 @@ fn release_inode(fs: &MemoryFs, inode: &Arc<Inode>, nlink: u64) {
         fs.usage.lock_irqsave().inodes.release_one();
     }
     metadata.nlink -= nlink;
+    if nlink != 0 && metadata.nlink == 0 {
+        fs.usage.lock_irqsave().zero_link_inodes += 1;
+    }
     if metadata.nlink == 0 && Arc::strong_count(inode) == 2 {
+        fs.usage.lock_irqsave().zero_link_inodes -= 1;
         inodes.remove(metadata.inode as usize - 1);
     }
 }
@@ -408,7 +440,10 @@ impl Default for DirContent {
 }
 
 enum NodeContent {
-    File(Box<dyn FileStorage>),
+    File {
+        storage: Box<dyn FileStorage>,
+        quota: Arc<MemoryPageQuota>,
+    },
     Symlink(String),
     Special,
     Dir(DirContent),
@@ -440,8 +475,14 @@ impl Inode {
         let content = match spec {
             CreateSpec::Directory => NodeContent::Dir(DirContent::default()),
             CreateSpec::Regular => {
-                let quota = MemoryPageQuota(Arc::downgrade(fs));
-                NodeContent::File((fs.storage)(quota, &mut user_data))
+                let quota = Arc::new(MemoryPageQuota {
+                    fs: Arc::downgrade(fs),
+                    pages: AtomicU64::new(0),
+                });
+                NodeContent::File {
+                    storage: (fs.storage)(quota.clone(), &mut user_data),
+                    quota,
+                }
             }
             CreateSpec::Symlink { target } => {
                 if target.len() >= STATFS_BLOCK_SIZE as usize {
@@ -490,6 +531,7 @@ impl Inode {
             user_data: axfs_ng_vfs::RawSpinLock::new(user_data),
             xattrs: Mutex::new(BTreeMap::new()),
         });
+        fs.usage.lock_irqsave().zero_link_inodes += 1;
         entry.insert(result.clone());
         drop(inodes);
         if let NodeContent::Dir(dir) = &result.content {
@@ -508,16 +550,8 @@ impl Inode {
 
     fn storage(&self) -> VfsResult<&dyn FileStorage> {
         match &self.content {
-            NodeContent::File(pages) => Ok(pages.as_ref()),
+            NodeContent::File { storage, .. } => Ok(storage.as_ref()),
             _ => Err(VfsError::InvalidInput),
-        }
-    }
-
-    fn file_len(&self) -> u64 {
-        match &self.content {
-            NodeContent::File(pages) => pages.len(),
-            NodeContent::Symlink(target) => target.len() as u64,
-            NodeContent::Special | NodeContent::Dir(_) => 0,
         }
     }
 
@@ -595,7 +629,13 @@ struct InodeRef {
 
 impl InodeRef {
     pub fn new(fs: Arc<MemoryFs>, ino: u64, node_type: NodeType, cookie: u64) -> Self {
-        fs.get(ino).metadata.lock_irqsave().nlink += 1;
+        let inode = fs.get(ino);
+        let mut metadata = inode.metadata.lock_irqsave();
+        if metadata.nlink == 0 {
+            fs.usage.lock_irqsave().zero_link_inodes -= 1;
+        }
+        metadata.nlink += 1;
+        drop(metadata);
         Self {
             fs,
             ino,
@@ -740,7 +780,13 @@ impl NodeOps for MemoryNode {
         let mut metadata = self.inode.metadata.lock_irqsave().clone();
         match &self.inode.content {
             NodeContent::Dir(dir) => metadata.size = dir.entries.lock_irqsave().len() as u64,
-            _ => metadata.size = self.inode.file_len(),
+            NodeContent::File { storage, quota } => {
+                metadata.size = storage.len();
+                metadata.blocks =
+                    quota.pages.load(AtomicOrdering::Relaxed) * (STATFS_BLOCK_SIZE / 512);
+            }
+            NodeContent::Symlink(target) => metadata.size = target.len() as u64,
+            NodeContent::Special => {}
         }
         Ok(metadata)
     }
