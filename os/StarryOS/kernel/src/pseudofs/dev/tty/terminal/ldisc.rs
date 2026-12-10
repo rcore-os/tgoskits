@@ -92,6 +92,31 @@ pub trait TtyWrite: Send + Sync + 'static {
         buf.len()
     }
 
+    /// Returns whether the output path can accept at least `min_bytes` bytes,
+    /// or has a peer-hangup error that must wake a blocked writer.
+    fn poll_write(&self, _min_bytes: usize) -> bool {
+        true
+    }
+
+    /// Optional poll source woken whenever output buffer space becomes
+    /// available or the peer end closes.
+    fn tx_poll_source(&self) -> Option<Arc<PollSet>> {
+        None
+    }
+
+    /// Non-blocking raw write for `DeviceDriver::write_at`.
+    fn write_nonblock(&self, buf: &[u8]) -> StarryResult<usize> {
+        self.write(buf);
+        Ok(buf.len())
+    }
+
+    /// Non-blocking output write applying `OPOST | ONLCR` translation without
+    /// discarding bytes or splitting `\r\n` across a full buffer boundary.
+    fn write_output_nonblock(&self, term: &Termios2, buf: &[u8]) -> StarryResult<usize> {
+        write_output_bytes(self, term, buf);
+        Ok(buf.len())
+    }
+
     fn flush_echo_before_input(&self) -> bool {
         false
     }
