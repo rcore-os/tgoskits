@@ -14,13 +14,13 @@ pub unsafe fn initialize_primary_runtime() {
     unsafe { crate::smp::publish_percpu_layout() };
 }
 
-pub struct PrimaryCpuInitInfo {
+pub(crate) struct PrimaryCpuInitInfo {
     pub kernel_start: PhysAddr,
     pub kernel_end: PhysAddr,
     pub kernel_start_link: VirtAddr,
 }
 
-pub fn primary_init_early(params: PrimaryCpuInitInfo) {
+pub(crate) fn prepare_primary(params: PrimaryCpuInitInfo, uefi_seed: Option<[u8; 32]>) {
     crate::mem::setup_entry(
         params.kernel_start,
         params.kernel_end,
@@ -29,20 +29,23 @@ pub fn primary_init_early(params: PrimaryCpuInitInfo) {
 
     crate::fdt::setup_earlycon();
     let _ = crate::acpi::earlycon::acpi_setup_earlycon();
-    crate::entropy::capture();
+    crate::entropy::capture(uefi_seed);
+}
 
-    #[cfg(efi)]
-    if crate::efi_stub::is_uefi_available() {
-        crate::efi_stub::exit_boot_services();
-    }
-
+pub(crate) fn finish_primary() {
     if let Some(cmdline) = crate::cmdline::cmdline() {
         println!("{cmdline}");
     }
-    println!("VM Load @{:#x}", params.kernel_start);
+    println!("VM Load @PA:{:#x}", crate::mem::kimage_range().start);
     println!("VM Load Offset: {:#x}", crate::mem::vm_load_offset());
 
     crate::mem::early_init();
+}
+
+#[cfg(target_arch = "riscv64")]
+pub(crate) fn primary_init_early(params: PrimaryCpuInitInfo) {
+    prepare_primary(params, None);
+    finish_primary();
 }
 
 /// Reports a terminal failure from the boot CPU at a point where the

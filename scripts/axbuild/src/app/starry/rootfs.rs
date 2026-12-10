@@ -114,6 +114,9 @@ async fn prepare_default_qemu_app_rootfs(
     let default_rootfs =
         rootfs::ensure_rootfs_in_tmp_dir(workspace_root, target_dir, arch, target).await?;
     let run = create_default_app_rootfs_run(workspace_root, app, &default_rootfs, &rootfs_path)?;
+    // The per-run copy is what `prebuild.sh` unpacks, so the APK mirror must
+    // already match the configured region before the script installs packages.
+    rootfs::ensure_apk_region_in_rootfs(&run.rootfs_path)?;
     inject::set_directory_owner_and_mode(&run.rootfs_path, "/root", 0, 0, 0o700)?;
 
     let prepare_result = (|| -> anyhow::Result<()> {

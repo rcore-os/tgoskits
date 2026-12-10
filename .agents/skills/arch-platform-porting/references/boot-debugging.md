@@ -1052,8 +1052,27 @@ LoongArch 直接入口先设置直接映射窗口和 CRMD.PG；EFI 初始路径�
 somehal 完成报到、放行、逐核绑定和本地 IRQ 初始化后，再调用 `__somehal_secondary`。
 两个回调都使用 `unsafe extern "C" fn(&PerCpuMeta)`，回调返回后由 someboot 停驻该核。
 若回调函数体声明为 `-> !`，入口宏保留该类型约束，编译器会拒绝任何可以返回的函数体。
-串口移交在屏蔽普通 IRQ 的主核完成。启动诊断通过原子状态避开在途串口借用，
-平台安装串口后发布运行时输出回调，诊断入口看到回调发布完成后才使用它。
+主核通过 `BootLocalWord` 读写启动串口状态。串口接管的守卫保持 `InUse`，直到 somehal 接收并安装运行时回调。接管期间的诊断重入直接返回，次核通过现有架构启动发布顺序读取回调。
+固件准备在独占的 `FirmwareBootContext` 内进行。协议的借用必须在消费该上下文前结束，
+退出前关闭所有文件和协议并撤下固件串口输出。LoongArch 已退出服务的继承路径直接恢复经过验证的快照。
+AArch64 的 Linux `Image` 同时保留 `-kernel` 入口和 EFI PE/COFF 入口。EFI 路径在固件原栈、
+原异常级和原地址空间准备资源、读取 RNG、执行 `ExitBootServices`，并完成运行时映射交接。
+交接后才屏蔽本地 IRQ、切换栈或异常级，随后安装 someboot 异常向量。`finish_primary` 建立
+启动内存图和逐核保留区。`__someboot_main` 进入最终映射后，由 somehal 登记保留的运行时表。
+以 `qemu-aarch64-efi-el2.toml` 验证 EL2 固件到 EL1 内核，依次检查固件入口、退出服务和完成交接
+都报告 EL2，内核报告 EL1，再检查资源池测试。关闭 QEMU virt 的 `virtualization` 可验证 EL1 固件。
+
+```bash
+FEATURES=boot-resources-smoke cargo xtask arceos qemu -p arceos-helloworld --arch aarch64 --smp 1 \
+  --qemu-config apps/arceos/helloworld/qemu-aarch64-efi-el2.toml
+```
+
+RISC-V 主核在进入分页前读取时钟频率，分页前的页表查询沿用已构造的启动页表，之后读取本核 `satp`。
+启动页表根分配失败时，`abort_boot()` 通过早期串口报告后停机。
+AArch64 启用 MMU 前的映射失败也走这条路径，直接保留 `PagingError`，避免在运行时分配器初始化之前分配堆内存。
+`someboot/clippy.toml` 限制本 crate 源码中的原子类型、`StaticCell` 和 Rust 线程内存屏障。
+AArch64 产物检查分别核对 EFI 和裸机的早期函数及可达辅助函数，防止通过依赖或内联汇编引入独占读改写。
+各体系结构的缓存维护和次核发布屏障继续承担原有职责。
 QEMU 定向回归使用 `cargo xtask starry test qemu --arch aarch64 --test-case
 qemu/host-initramfs`、`qemu/host-initramfs-disk-fallback`，以及 `cargo xtask
 axvisor test qemu --arch aarch64 --test-case qemu/aarch64/memory-web/memory-root`。

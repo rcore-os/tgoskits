@@ -46,11 +46,17 @@ EFI 入口验证配置表记录一次，再按实际启动来源决定从哪里�
 
 LoongArch 的 someboot 在首次退出 Boot Services 前安装交接记录槽，并负责内存图投影、记录发布和 EFI 调用。旧加载器从 somehal 取得运行时资源和存活分配快照，准备归档与记录，在设备停稳后交给 someboot 发布。归档消费后，可以把资源池内区间退役，或把独占完整页交给普通分配器。[LoongArch 平台交接](../../platforms/someboot/src/efi_stub/loongarch64/handoff.rs) · [旧加载器事务](../../bootloader/axloader/src/axstd_loader/handoff.rs)
 
-`BootCell::update()` 只在主核拥有独占访问时使用。各状态首次对读者可用的条件不同，串口诊断和 PSCI 关机还会在主核上重入。[启动状态容器](../../platforms/someboot/src/boot_cell.rs)
+`BootCell::update()` 只在主核独占状态时使用。更新期间不得保留共享借用，也不得从异常或诊断路径重入同一个状态。早期数据由主核在没有 Rust 堆分配的情况下构造，读者依靠各自的启动发布顺序读取。[启动状态容器](../../platforms/someboot/src/boot_cell.rs)
 
 | 状态 | 写入阶段与首次读取 | 借用和发布依据 |
 | --- | --- | --- |
-| `BOOT_CONSOLE`、`RUNTIME_PRINT` | 主核在固件入口绑定早期串口，运行时初始化时一次性交出串口并安装回调 | 早期串口的独占借用始终在忙标记保护下。回调写完后由 `RUNTIME_PRINT_READY` 的 Release/Acquire 发布，次核在接管完成后启动。[串口接管](../../platforms/someboot/src/console/mod.rs) |
+| `BOOT_CONSOLE` | 主核绑定早期串口，平台初始化时接收串口并发布打印回调 | `BootLocalWord` 封装单条普通机器字访存。接管完成前，守卫拒绝诊断重入。次核在架构启动发布后读取运行时回调。[串口接管](../../platforms/someboot/src/console/mod.rs) |
+| `CMDLINE` | 主核在固件准备和设备树解析时复制参数，随后打印和传给内核 | 读取已保存的字节，在 `__someboot_main` 和次核启动前冻结。[启动参数](../../platforms/someboot/src/cmdline.rs) |
+| `BOOT_ENTROPY` | `prepare_primary` 一次性保存已读出的 EFI RNG 或 FDT seed，运行时读取种子副本 | 协议守卫在读出 seed 后即释放。主核在打开最终分页和启动次核前完成写入。[启动熵](../../platforms/someboot/src/entropy.rs) |
+| `BOOT_TABLE` | 主核完成启动页表后保存根，RISC-V 在分页前读取该值，分页后读本核 `satp` | 各架构按既有屏障和次核启动记录发布页表地址。[启动页表](../../platforms/someboot/src/mem/mmu.rs) |
+| `MEMORY_MAP` | 主核登记固件与保留页，启动分配与内存接管期间仍可更新 | 更新前收回旧借用。全表在主核完成接管后冻结，次核再读取。[启动内存](../../platforms/someboot/src/mem/mod.rs) |
+| RISC-V `TIMEBASE_FREQ` | 主核建立最终 FDT 后、打开分页前读取时钟频率 | 计时器读取已冻结的频率，架构启动顺序先于次核读访问。[RISC-V 入口](../../platforms/someboot/src/arch/riscv64/entry.rs) |
+| `EFI_RUNTIME_TABLE` | Boot Services 退出且虚拟映射交接完成后保存表地址。LoongArch 继承路径复用已验证地址 | `FirmwareBootContext` 消费前关闭所有借出的协议，之后只发布保留表地址。somehal 在主核最终映射中登记运行时表。[EFI 入口](../../platforms/someboot/src/efi_stub/mod.rs) |
 | `PENDING`、`PUBLISHED`、`OWNED`、`CLAIMED` | 主核先登记 EFI 归档，再完成页保留并发布描述。主核在平台初始化时领取一次 | 查询返回值副本。唯一归档句柄移入 somehal，字节借用随句柄结束。归档消费和回收状态由 somehal 同步。[初始归档](../../platforms/someboot/src/boot_payload/mod.rs) |
 | `BOOT_ARENA` | 主核先准备资源和初始内容，再写入资源池。EFI 启动阶段可查询快照，平台初始化时移走整个池 | 固件调用发生在资源池写入之前。查询复制记录，移交取得池的所有权。资源池恢复先在临时值中校验完整布局。[资源池](../../platforms/someboot/src/boot_resources/allocation.rs) |
 | `RESERVED_CPU_AREAS`、`CPU_AREA_RUNTIME_COUNT` | 主核早期预留逐核区。somehal 构造逐核数据后，主核再发布可用数量 | 启动接口返回副本；补齐页表根后清理对应记录的缓存。架构唤醒前清理内核映像缓存，并按各架构的启动顺序发布给次核。[逐核记录](../../platforms/someboot/src/smp/mod.rs) · [次核唤醒](../../platforms/someboot/src/power.rs) |

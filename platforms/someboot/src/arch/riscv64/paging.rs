@@ -5,7 +5,7 @@ use page_table_generic::MapConfig;
 
 use crate::{
     console::print_mapping,
-    mem::{__kimage_va, __va, MB, MemAttributes, PageTableInfo, PteConfig, cpu_area_phys_to_virt},
+    mem::{__kimage_va, __va, MB, MemAttributes, PteConfig, cpu_area_phys_to_virt},
     smp::PerCpuMeta,
 };
 
@@ -170,11 +170,6 @@ fn setup_page_table() -> anyhow::Result<()> {
     );
 
     crate::mem::mmu::set_boot_table(table);
-    crate::set_kernel_page_table_paddr(tb_addr.as_usize());
-    let _ = PageTableInfo {
-        asid: 0,
-        addr: tb_addr.as_usize(),
-    };
 
     Ok(())
 }

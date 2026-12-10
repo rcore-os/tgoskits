@@ -121,6 +121,17 @@ pub fn init(kernel: &'static dyn KernelOp) {
 pub unsafe fn initialize_primary_runtime() {
     use core::{num::NonZeroU32, ptr::NonNull};
 
+    #[cfg(any(
+        target_arch = "aarch64",
+        target_arch = "loongarch64",
+        target_arch = "x86_64"
+    ))]
+    if let Some(table) = someboot::firmware_system_table() {
+        // SAFETY: someboot retained the firmware table and entered on the
+        // final kernel mapping. No Runtime Services caller has started yet.
+        unsafe { uefi::table::set_system_table(table.cast().as_ptr()) };
+    }
+
     let reserved = smp::reserved_percpu_layout().expect("someboot must reserve CPU areas");
     let region = ax_percpu::PerCpuRegion::new(
         NonNull::new(reserved.runtime_base as *mut u8).expect("CPU area base must be nonzero"),

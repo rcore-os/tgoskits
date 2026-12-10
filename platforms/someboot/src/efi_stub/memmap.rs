@@ -1,11 +1,17 @@
+use core::ptr::NonNull;
+
 use uefi::boot::{MemoryDescriptor, MemoryType};
+use uefi_raw::table::system::SystemTable;
 
 use crate::{
     consts::PAGE_SIZE,
     mem::{add_memory_descriptor, page_size},
 };
 
-pub fn setup_memory_map<'a>(mems: impl Iterator<Item = &'a MemoryDescriptor>) {
+pub(super) fn setup_memory_map<'a>(
+    system: NonNull<SystemTable>,
+    mems: impl Iterator<Item = &'a MemoryDescriptor>,
+) {
     for memory in mems {
         let mut desc = match memory.ty {
             MemoryType::CONVENTIONAL
@@ -35,17 +41,16 @@ pub fn setup_memory_map<'a>(mems: impl Iterator<Item = &'a MemoryDescriptor>) {
         // Config entries have no common payload size. Preserve their containing
         // firmware descriptors, including boot-services allocations, rather
         // than guessing a header length and freeing reachable trailing bytes.
-        if desc.memory_type == crate::mem::MemoryType::Free && retains_firmware_storage(memory) {
+        if desc.memory_type == crate::mem::MemoryType::Free
+            && retains_firmware_storage(system, memory)
+        {
             desc.memory_type = crate::mem::MemoryType::Reserved;
         }
         add_memory_descriptor(desc).unwrap();
     }
 }
 
-fn retains_firmware_storage(memory: &MemoryDescriptor) -> bool {
-    let Some(system) = uefi::table::system_table_raw() else {
-        return false;
-    };
+fn retains_firmware_storage(system: NonNull<SystemTable>, memory: &MemoryDescriptor) -> bool {
     let normalize = |address: usize| crate::mem::virt_to_phys(address as *const u8) as u64;
     let overlaps = |address: usize, bytes: usize| {
         let physical = normalize(address);
