@@ -108,7 +108,6 @@ pub fn enable_mmu() -> ! {
     let v_sp = crate::smp::primary_stack_top_virtual()
         .expect("primary reserved stack must be addressable before final per-CPU initialization");
     let v_entry = __kimage_va(super::entry::mmu_entry as *const () as usize) as usize;
-    println!("x86_64 switching CR3 and resetting relocations before high-half jump");
 
     super::relocate::reset();
 
@@ -238,8 +237,8 @@ fn setup_page_table() -> anyhow::Result<()> {
         })?;
     }
 
-    let kimage = crate::mem::kimage_range();
-    let kimage_size = kimage.len().align_up(2 * 1024 * 1024);
+    let kimage = crate::mem::kimage_mapping_range();
+    let kimage_size = kimage.len();
     let kimage_vaddr = __kimage_va(kimage.start);
     print_mapping("KImage", kimage_vaddr as _, kimage.start, kimage_size);
     table.map(&MapConfig {
@@ -287,6 +286,9 @@ fn setup_page_table() -> anyhow::Result<()> {
     // loading them, otherwise x86_64 treats the NX bit as reserved.
     // SAFETY: early CPL0 boot owns NX-capable page tables.
     unsafe { ax_cpu::boot::enable_execute_disable() };
+    println!("x86_64 switching CR3 and resetting relocations before high-half jump");
+    // SAFETY: the boot CPU owns the console and local IRQs are masked.
+    unsafe { crate::entry::begin_mmu_switch(Ok(())) };
     super::trap::set_cr3(root);
     // SAFETY: the new boot tables are installed before tasks or IRQs exist.
     unsafe { ax_cpu::boot::configure_paging() };

@@ -37,10 +37,15 @@ impl FirmwareBootContext {
         Self { system, image }
     }
 
-    fn services(&self) -> Result<&BootServices> {
-        // SAFETY: the entry owns this table and consuming `self` ends access.
-        unsafe { self.system.as_ref().boot_services.as_ref() }
+    fn services_ptr(&self) -> Result<NonNull<BootServices>> {
+        // SAFETY: the entry owns the live system table until exit.
+        NonNull::new(unsafe { self.system.as_ref().boot_services })
             .ok_or_else(|| Status::UNSUPPORTED.into())
+    }
+
+    fn services(&self) -> Result<&BootServices> {
+        // SAFETY: the shared context borrow keeps boot services live.
+        Ok(unsafe { self.services_ptr()?.as_ref() })
     }
 
     pub(crate) fn image_handle(&self) -> Handle {
@@ -50,7 +55,7 @@ impl FirmwareBootContext {
     pub(super) fn exit_boot_services(self) -> FirmwareRuntimeContext {
         super::retire_firmware_output();
         let system = self.system;
-        let services = self.services().unwrap_or_else(|error| {
+        let services = self.services_ptr().unwrap_or_else(|error| {
             super::reset_on_exit_boot_services_failure(system, error.status())
         });
         // SAFETY: consuming the only context requires all protocol borrows

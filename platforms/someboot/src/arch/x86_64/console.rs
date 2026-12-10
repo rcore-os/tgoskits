@@ -50,33 +50,14 @@ fn decode_irq_events(iir: u8, lsr: u8) -> u32 {
     events
 }
 
+pub(crate) fn port_irq(port: u16) -> Option<usize> {
+    (port == COM1_PORT).then_some(COM1_IRQ_VECTOR)
+}
+
 impl crate::console::ArchConsoleOps for Console {
     fn init() -> bool {
-        // someboot runs before the normal allocator is available, so the early
-        // serial path must stay on the raw register-level driver. Do not use
-        // the rdif/ax-driver runtime wrapper here: it allocates `Box`/`Arc`
-        // state around the raw UART for the OS driver model.
-        let mut uart = some_serial::ns16550::Ns16550::new_port(COM1_PORT, COM1_CLOCK_HZ);
-        uart.open();
-        crate::console::set_earlycon_serial(crate::console::EarlySerial::new(
-            crate::console::EarlySerialRaw::Ns16550Port(uart),
-        ));
+        crate::console::activate_port(COM1_PORT, COM1_CLOCK_HZ);
         true
-    }
-
-    fn read_byte() -> Option<u8> {
-        unsafe {
-            let status = x86::io::inb(COM1_PORT + UART_LSR);
-            if status & LSR_DATA_READY == 0 {
-                None
-            } else {
-                Some(x86::io::inb(COM1_PORT))
-            }
-        }
-    }
-
-    fn irq_num() -> Option<usize> {
-        Some(COM1_IRQ_VECTOR)
     }
 
     fn set_input_irq_enabled(enabled: bool) {

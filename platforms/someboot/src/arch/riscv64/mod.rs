@@ -3,7 +3,7 @@ mod _macros;
 
 mod addrspace;
 mod boot;
-mod console;
+pub(crate) mod console;
 mod entry;
 pub(crate) mod irq;
 mod paging;
