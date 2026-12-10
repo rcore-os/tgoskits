@@ -18,6 +18,13 @@
 #define SYS_pivot_root __NR_pivot_root
 #endif
 
+#ifndef SYS_openat2
+#define SYS_openat2 437
+#endif
+#ifndef RESOLVE_BENEATH
+#define RESOLVE_BENEATH 0x08ULL
+#endif
+
 #ifndef STATX_MNT_ID
 #define STATX_MNT_ID 0x00001000U
 #endif
@@ -162,6 +169,51 @@ static int stat_mount_identity(int fd, const char *path, struct statx_abi *st) {
     return 0;
 }
 
+static int verify_relative_link_create(const char *directory) {
+    /* Reuse the verified tmpfs root and its temporary directory. */
+    char alias[64], requested[80], installed[80], data[4];
+    snprintf(alias, sizeof(alias), "%s-link", directory);
+    snprintf(requested, sizeof(requested), "%s/linked", alias + 1);
+    snprintf(installed, sizeof(installed), "%s/linked", directory);
+
+    int root = open("/", O_PATH | O_DIRECTORY);
+    if (root < 0) {
+        perror("child: open pivoted root for relative create");
+        return 1;
+    }
+    if (symlink(directory + 1, alias) < 0) {
+        perror("child: create ordinary relative symlink");
+        close(root);
+        return 1;
+    }
+    const struct {
+        uint64_t flags, mode, resolve;
+    } how = {O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW, 0600, RESOLVE_BENEATH};
+    int created = syscall(SYS_openat2, root, requested, &how, sizeof(how));
+    int reopened = -1, failed = 1;
+    if (created < 0) {
+        perror("child: openat2 through ordinary relative symlink");
+    } else if (write(created, "link", sizeof(data)) != (ssize_t)sizeof(data)) {
+        perror("child: write relative create payload");
+    } else {
+        reopened = open(installed, O_RDONLY | O_NOFOLLOW);
+        if (reopened < 0 || read(reopened, data, sizeof(data)) != (ssize_t)sizeof(data) ||
+            memcmp(data, "link", sizeof(data)) != 0) {
+            fprintf(stderr, "child: FAIL read back relative create via its resolved directory\n");
+        } else {
+            failed = 0;
+        }
+    }
+    if (created >= 0) {
+        if (close(created) < 0) failed = 1;
+        if (unlink(installed) < 0) failed = 1;
+    }
+    if (reopened >= 0 && close(reopened) < 0) failed = 1;
+    if (unlink(alias) < 0) failed = 1;
+    if (close(root) < 0) failed = 1;
+    return failed;
+}
+
 static int verify_multicomponent_create(const struct statx_abi *bound_root) {
     struct statfs filesystem;
     if (statfs("/", &filesystem) < 0) {
@@ -230,7 +282,7 @@ static int verify_multicomponent_create(const struct statx_abi *bound_root) {
         fprintf(stderr, "child: FAIL read back pivoted file contents\n");
         goto cleanup;
     }
-    failed = 0;
+    failed = verify_relative_link_create(directory);
 
 cleanup:
     if (reopened >= 0 && close(reopened) < 0) {
