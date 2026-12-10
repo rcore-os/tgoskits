@@ -132,6 +132,115 @@ fn d2_shell_fake_agent_compiles_and_runs() {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "HELLO\n");
 }
 
+#[test]
+fn d3_search_fake_agent_finds_symbol_and_excludes_noise() {
+    let temp = TempRoot::new();
+    let result = run_fake_dimension(&temp, "D3_SEARCH");
+
+    assert_eq!(result.id, "D3_SEARCH");
+    assert_eq!(result.status, Status::Pass, "detail: {}", result.detail);
+    assert!(
+        result.detail.contains("d3 done"),
+        "detail should carry the terminal marker: {}",
+        result.detail
+    );
+    assert_eq!(result.tool_calls, 1);
+    assert_eq!(result.tool_results, 1);
+    assert_eq!(result.tool_errors, 0);
+
+    // Independent check: re-run the exact search after the session and require
+    // one hit, in src/lib.rs only.
+    let workdir = temp.path().join("base").join("D3_SEARCH").join("work");
+    let output =
+        run_shell(&workdir, "grep -rn \"harness_unique_symbol_9f3c\" .").expect("run grep");
+    assert!(output.status.success(), "grep exit: {}", output.status);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    assert_eq!(lines.len(), 1, "grep output: {stdout}");
+    assert!(lines[0].contains("src/lib.rs"), "{}", lines[0]);
+    assert!(!stdout.contains("src/noise.rs"), "decoy matched: {stdout}");
+    assert!(
+        !stdout.contains("tests/other.rs"),
+        "decoy matched: {stdout}"
+    );
+}
+
+#[test]
+fn d4_git_fake_agent_creates_two_commits_and_clean_tree() {
+    let temp = TempRoot::new();
+    let result = run_fake_dimension(&temp, "D4_GIT");
+
+    assert_eq!(result.id, "D4_GIT");
+    assert_eq!(result.status, Status::Pass, "detail: {}", result.detail);
+    assert!(
+        result.detail.contains("d4 done"),
+        "detail should carry the terminal marker: {}",
+        result.detail
+    );
+    assert_eq!(result.tool_calls, 4);
+    assert_eq!(result.tool_errors, 0);
+
+    // Independent checks against the real repository.
+    let workdir = temp.path().join("base").join("D4_GIT").join("work");
+    let count = run_shell(&workdir, "git rev-list --count HEAD").expect("run git count");
+    assert!(count.status.success(), "git count exit: {}", count.status);
+    assert_eq!(String::from_utf8_lossy(&count.stdout).trim(), "2");
+
+    let status = run_shell(&workdir, "git status --porcelain").expect("run git status");
+    assert!(
+        status.status.success(),
+        "git status exit: {}",
+        status.status
+    );
+    assert!(
+        status.stdout.is_empty(),
+        "working tree is dirty: {}",
+        String::from_utf8_lossy(&status.stdout)
+    );
+
+    assert_eq!(
+        fs::read(workdir.join("notes.txt")).expect("notes.txt exists"),
+        b"one\ntwo\n"
+    );
+}
+
+#[test]
+fn d5_net_fake_agent_hits_loopback_health_and_echo() {
+    let temp = TempRoot::new();
+    let result = run_fake_dimension(&temp, "D5_NET");
+
+    assert_eq!(result.id, "D5_NET");
+    assert_eq!(result.status, Status::Pass, "detail: {}", result.detail);
+    assert!(
+        result.detail.contains("d5 done"),
+        "detail should carry the terminal marker: {}",
+        result.detail
+    );
+    assert_eq!(result.tool_calls, 2);
+    assert_eq!(result.tool_errors, 0);
+
+    // The loopback server's own counters are the independent evidence; `run`
+    // snapshots them after the session and records them in the detail.
+    assert!(
+        result.detail.contains("2 hits"),
+        "detail should report the server hit count: {}",
+        result.detail
+    );
+    assert!(
+        result.detail.contains("`d5`"),
+        "detail should report the recorded X-Harness header: {}",
+        result.detail
+    );
+    assert!(
+        result.detail.contains("`payload`"),
+        "detail should report the echoed body: {}",
+        result.detail
+    );
+}
+
 /// A failing read tool must abort the script, suppress the success marker and
 /// therefore FAIL even though the harness itself exits 0.
 #[test]
@@ -209,7 +318,7 @@ fn known_but_unimplemented_dimension_is_skipped_not_green() {
         "--agent",
         "fake",
         "--dim",
-        "D3_SEARCH",
+        "D6_UI",
         "--registry",
         registry.to_str().expect("registry path is utf-8"),
     ]);
@@ -221,7 +330,7 @@ fn known_but_unimplemented_dimension_is_skipped_not_green() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("HARNESS_MATRIX_ROW: fake|D3_SEARCH|SKIP|"),
+        stdout.contains("HARNESS_MATRIX_ROW: fake|D6_UI|SKIP|"),
         "{stdout}"
     );
     assert!(stdout.contains("dimension not implemented"), "{stdout}");

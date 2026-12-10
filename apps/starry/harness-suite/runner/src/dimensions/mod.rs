@@ -6,6 +6,9 @@
 
 pub mod d1_fs;
 pub mod d2_shell;
+pub mod d3_search;
+pub mod d4_git;
+pub mod d5_net;
 
 use crate::{
     adapter::manifest::AgentManifest,
@@ -16,7 +19,13 @@ use crate::{
 
 /// All implemented dimensions, in suite order (D1..D6 as they land).
 pub fn all() -> Vec<Box<dyn Dimension>> {
-    vec![Box::new(d1_fs::D1Fs), Box::new(d2_shell::D2Shell)]
+    vec![
+        Box::new(d1_fs::D1Fs),
+        Box::new(d2_shell::D2Shell),
+        Box::new(d3_search::D3Search),
+        Box::new(d4_git::D4Git),
+        Box::new(d5_net::D5Net::default()),
+    ]
 }
 
 /// Resolve a manifest tool key (e.g. `write`) to the harness tool name.
