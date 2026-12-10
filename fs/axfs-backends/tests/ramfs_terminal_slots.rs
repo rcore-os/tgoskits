@@ -122,3 +122,120 @@ fn creation_reservation_conflicts_only_with_its_slot_and_parent_binding() {
     root.rename("parent", &root, "moved").unwrap();
     assert!(root.lookup_no_follow("moved").unwrap().ptr_eq(&parent));
 }
+
+#[test]
+fn cache_only_publishers_cannot_replace_a_parent_with_reserved_children() {
+    let root = Mountpoint::new_root(&tmpfs()).root_location();
+    let directory = root.entry().as_dir().unwrap();
+    let parent = root.create("parent", CreateSpec::Directory, ATTR).unwrap();
+    let ns = MountNamespace::from_location(&root);
+    let during_reservation = ParentPolicy(|_: &Location, _: NodePermission| {
+        directory.clear_cached_entries();
+        root.mountpoint().set_readonly(true);
+        let unrelated = root
+            .create_transient_mount_dir("unrelated", ATTR.permission, 0, 0)
+            .unwrap();
+        assert!(
+            root.lookup_no_follow("unrelated")
+                .unwrap()
+                .ptr_eq(&unrelated)
+        );
+        directory.insert_cache("parent".into(), unrelated.entry().clone());
+        let winner = root
+            .create_transient_mount_dir("parent", ATTR.permission, 0, 0)
+            .unwrap();
+        assert!(
+            winner.ptr_eq(&parent),
+            "cache-only insertion replaced the backing parent"
+        );
+        root.mountpoint().set_readonly(false);
+        Ok(())
+    });
+    let created = ns
+        .terminal_observation(&parent, "child", None)
+        .unwrap()
+        .create_missing(ATTR, &during_reservation)
+        .unwrap();
+    let visible = root.lookup_no_follow("parent").unwrap();
+    assert!(visible.lookup_no_follow("child").unwrap().ptr_eq(&created));
+    root.rename("parent", &root, "moved").unwrap();
+    assert!(root.lookup_no_follow("moved").unwrap().ptr_eq(&parent));
+}
+
+#[test]
+fn transient_shadow_does_not_retire_the_backing_file() {
+    let root = Mountpoint::new_root(&tmpfs()).root_location();
+    let directory = root.entry().as_dir().unwrap();
+    let backing = root.create("bad-entry", CreateSpec::Regular, ATTR).unwrap();
+    directory.clear_cached_entries();
+    root.mountpoint().set_readonly(true);
+    let transient = root
+        .create_transient_mount_dir("bad-entry", ATTR.permission, 0, 0)
+        .unwrap();
+    assert!(transient.is_dir());
+    assert!(
+        root.lookup_no_follow("bad-entry")
+            .unwrap()
+            .ptr_eq(&transient)
+    );
+    assert!(
+        root.create_transient_mount_dir("bad-entry", ATTR.permission, 1, 1)
+            .unwrap()
+            .ptr_eq(&transient)
+    );
+    let ns = MountNamespace::from_location(&root);
+    assert_eq!(
+        ns.terminal_observation(&root, "bad-entry", Some(&transient))
+            .unwrap()
+            .pin_existing(&AllowAllPolicy)
+            .unwrap_err(),
+        TerminalSlotError::Rejected(VfsError::OperationNotSupported),
+    );
+
+    root.mountpoint().set_readonly(false);
+    assert_eq!(
+        root.rename("bad-entry", &root, "cleaned"),
+        Err(VfsError::ResourceBusy),
+    );
+    directory.clear_cached_entries();
+    let current = root.lookup_no_follow("bad-entry").unwrap();
+    assert!(
+        current.ptr_eq(&backing),
+        "transient shadow retired the live backing identity"
+    );
+    root.rename("bad-entry", &root, "cleaned").unwrap();
+    assert!(root.lookup_no_follow("cleaned").unwrap().ptr_eq(&backing));
+}
+
+#[test]
+fn mounted_transient_shadow_survives_shared_directory_cache_clear() {
+    let root = Mountpoint::new_root(&tmpfs()).root_location();
+    let parent = root.create("parent", CreateSpec::Directory, ATTR).unwrap();
+    let alias = root.create("alias", CreateSpec::Directory, ATTR).unwrap();
+    let alias_root = alias.bind_mount(&parent, false).unwrap().root_location();
+    let backing = parent.create("slot", CreateSpec::Regular, ATTR).unwrap();
+
+    root.mountpoint().set_readonly(true);
+    let transient = parent
+        .create_transient_mount_dir("slot", ATTR.permission, 0, 0)
+        .unwrap();
+    let mounted = transient.mount(&tmpfs()).unwrap().root_location();
+    assert!(parent.lookup_no_follow("slot").unwrap().ptr_eq(&mounted));
+
+    // Normal unmount clears the directory shared with `parent`, but the
+    // non-recursive bind did not inherit its child mount.
+    alias_root.unmount().unwrap();
+    assert!(
+        parent.lookup_no_follow("slot").unwrap().ptr_eq(&mounted),
+        "unmounting the alias hid the live mount"
+    );
+
+    mounted.unmount().unwrap();
+    parent.entry().as_dir().unwrap().clear_cached_entries();
+    assert!(parent.lookup_no_follow("slot").unwrap().ptr_eq(&backing));
+    assert_eq!(
+        transient.mount(&tmpfs()).unwrap_err(),
+        VfsError::ResourceBusy,
+        "a reclaimed shadow must not accept a new mount"
+    );
+}

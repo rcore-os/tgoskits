@@ -240,6 +240,13 @@ pub struct Reference {
     transient_mount_slot: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlotBinding {
+    Legacy,
+    OrderedBacking,
+    OrderedMountShadow,
+}
+
 impl Reference {
     pub fn new(parent: Option<DirEntry>, name: String) -> Self {
         let name = Arc::from(name);
@@ -259,13 +266,17 @@ impl Reference {
         }
     }
 
-    fn stable_slot(&self) -> bool {
-        !self.transient_mount_slot
-            && self
-                .position
-                .parent()
-                .and_then(|parent| parent.as_dir().ok())
-                .is_some_and(DirNode::has_ordered_names)
+    fn slot_binding(&self) -> SlotBinding {
+        let ordered = self
+            .position
+            .parent()
+            .and_then(|parent| parent.as_dir().ok())
+            .is_some_and(DirNode::has_ordered_names);
+        match (ordered, self.transient_mount_slot) {
+            (false, _) => SlotBinding::Legacy,
+            (true, false) => SlotBinding::OrderedBacking,
+            (true, true) => SlotBinding::OrderedMountShadow,
+        }
     }
 
     pub fn root() -> Self {
@@ -386,7 +397,7 @@ struct Inner {
     node: NodeBody,
     position: RawSpinLock<DentryPosition>,
     name_use: RawSpinLock<NameUse>,
-    stable_slot: bool,
+    slot_binding: SlotBinding,
     user_data: RawSpinLock<TypeMap>,
 }
 
@@ -409,6 +420,10 @@ pub struct WeakDirEntry(Weak<Inner>);
 impl WeakDirEntry {
     fn is_alive(&self) -> bool {
         self.0.strong_count() != 0
+    }
+
+    fn points_to(&self, entry: &DirEntry) -> bool {
+        core::ptr::eq(self.0.as_ptr(), Arc::as_ptr(&entry.0))
     }
 
     pub fn upgrade(&self) -> Option<DirEntry> {
@@ -451,7 +466,7 @@ impl DirEntry {
     fn new_leaf(node: NodeBody, reference: Reference) -> Self {
         Self(Arc::new(Inner {
             node,
-            stable_slot: reference.stable_slot(),
+            slot_binding: reference.slot_binding(),
             position: RawSpinLock::new(reference.position),
             name_use: RawSpinLock::default(),
             user_data: RawSpinLock::new(TypeMap::default()),
@@ -468,7 +483,7 @@ impl DirEntry {
             node: NodeBody::Directory(Box::new(
                 node_fn(WeakDirEntry(this.clone())).with_entry(WeakDirEntry(this.clone())),
             )),
-            stable_slot: reference.stable_slot(),
+            slot_binding: reference.slot_binding(),
             position: RawSpinLock::new(reference.position),
             name_use: RawSpinLock::default(),
             user_data: RawSpinLock::new(TypeMap::default()),
@@ -502,7 +517,7 @@ impl DirEntry {
             DentryPosition::Anonymous { name } => ReferenceKey::LegacySlot(None, name),
             DentryPosition::Linked { parent, name }
             | DentryPosition::Disconnected { parent, name } => {
-                if self.0.stable_slot {
+                if self.0.slot_binding == SlotBinding::OrderedBacking {
                     ReferenceKey::Entry(self.id())
                 } else {
                     ReferenceKey::LegacySlot(Some(parent.id()), name)
@@ -512,7 +527,7 @@ impl DirEntry {
     }
 
     pub(crate) fn pin_mount_name(&self) -> VfsResult<Option<MountNamePin>> {
-        if !self.0.stable_slot {
+        if self.0.slot_binding == SlotBinding::Legacy {
             return Ok(None);
         }
         let mut use_state = self.0.name_use.lock();
@@ -523,8 +538,21 @@ impl DirEntry {
         Ok(Some(MountNamePin(self.clone())))
     }
 
+    // Called while the parent cache owns this shadow. Serialize retirement
+    // with anchor capture, without acquiring the mount topology lock.
+    fn try_retire_mount_shadow(&self) -> bool {
+        debug_assert!(self.0.slot_binding == SlotBinding::OrderedMountShadow);
+        let use_state = self.0.name_use.lock();
+        if use_state.attachments != 0 {
+            return false;
+        }
+        // A location held across eviction must not attach to a hidden slot.
+        self.disconnect();
+        true
+    }
+
     fn begin_name_change(&self) -> VfsResult<Option<NameChange<'_>>> {
-        if !self.0.stable_slot {
+        if self.0.slot_binding != SlotBinding::OrderedBacking {
             return Ok(None);
         }
         // The ordered gate also covers slot reservations. A parent must
