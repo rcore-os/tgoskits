@@ -25,8 +25,8 @@ pub unsafe extern "C" fn _head() -> ! {
         "bl {entry}",
         // text_offset
         ".quad 0",
-        // image_size
-        ".quad __kernel_load_end - _head",
+        // image_size, including BSS and the boot stack, as Linux arm64 expects
+        ".quad __kernel_code_end - _head",
         // flags
         ".quad {flags}",
         // Reserved fields
