@@ -48,6 +48,7 @@ fn main() {
         out_dir,
         kernel_vaddr: 0x200000,
         kernel_paddr: 0x200000,
+        page_offset: 0,
         efi_image_base: 0,
         uspace,
         kernel_tls,
@@ -99,6 +100,7 @@ struct Build {
     out_dir: PathBuf,
     kernel_vaddr: u64,
     kernel_paddr: u64,
+    page_offset: u64,
     efi_image_base: u64,
     uspace: bool,
     kernel_tls: bool,
@@ -179,9 +181,12 @@ impl Build {
     fn prepare_riscv32(&mut self) {
         self.kernel_paddr = env_u64("SOMEBOOT_RISCV32_KERNEL_LOAD_PADDR").unwrap_or(0x8040_0000);
         if self.uspace || self.hv {
-            self.kernel_vaddr = 0xC000_0000;
+            self.kernel_vaddr =
+                env_u64("SOMEBOOT_RISCV32_KERNEL_LOAD_VADDR").unwrap_or(0xC000_0000);
+            self.page_offset = env_u64("SOMEBOOT_RISCV32_PAGE_OFFSET").unwrap_or(0xC000_0000);
         } else {
             self.kernel_vaddr = self.kernel_paddr;
+            self.page_offset = 0;
         }
 
         self.write_linker_script(LinkerArch::Riscv32);
@@ -203,12 +208,15 @@ impl Build {
     fn gen_defines(&self) {
         let kernel_load_vaddr = self.kernel_vaddr as usize;
         let kernel_load_paddr = self.kernel_paddr as usize;
+        let kernel_page_offset = self.page_offset as usize;
         let efi_image_base = self.efi_image_base as usize;
         let defines = quote::quote! {
             #[allow(dead_code)]
             pub const VM_LOAD_ADDRESS: usize = #kernel_load_vaddr;
             #[allow(dead_code)]
             pub const KERNEL_LOAD_ADDRESS: usize = #kernel_load_paddr;
+            #[allow(dead_code)]
+            pub const KERNEL_PAGE_OFFSET: usize = #kernel_page_offset;
             #[allow(dead_code)]
             pub const EFI_IMAGE_BASE: usize = #efi_image_base;
         };
