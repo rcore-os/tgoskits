@@ -1,4 +1,6 @@
 args = [
+    "-nic",
+    "none",
     "-nographic",
     "-m",
     "512M",

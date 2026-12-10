@@ -373,3 +373,28 @@ mod tests {
         Property::new(name, data)
     }
 }
+
+/// Whether any device-tree node advertises one of the given compatible
+/// strings. Used by the kexec runtime gate to reject an enabled ITS.
+pub fn has_compatible(compatible: &str) -> bool {
+    fdt_base().is_some_and(|fdt| {
+        fdt.all_nodes()
+            .any(|node| node.compatibles().any(|candidate| candidate == compatible))
+    })
+}
+
+/// Returns the first PCI host bridge's ECAM address and size.
+pub fn pci_ecam() -> Option<(usize, usize)> {
+    let fdt = fdt_base()?;
+    let mut host_bridges = fdt
+        .all_nodes()
+        .filter(|node| node.find_property_str("device_type") == Some("pci"));
+    let node = host_bridges.next()?;
+    if host_bridges.next().is_some() {
+        return None;
+    }
+    let reg = node.reg()?.next()?;
+    let address = usize::try_from(reg.address).ok()?;
+    let size = usize::try_from(reg.size?).ok()?;
+    (address != 0 && size != 0).then_some((address, size))
+}

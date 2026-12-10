@@ -96,9 +96,10 @@ static void expect_errno(const char *msg, int expected)
     CHECK(errno == expected, msg);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     printf("[TEST] kexec_file_load ABI and image-slot transaction\n");
+    int unsupported = argc > 1 && strcmp(argv[1], "--unsupported") == 0;
 
     /* The QEMU case uses a full init; the minimal local fixture runs this
      * binary as init and needs procfs for the namespace checks. */
@@ -128,18 +129,29 @@ int main(void)
     CHECK(kexec_file_load(-1, -1, 0, NULL, KEXEC_FILE_UNLOAD) == 0,
           "an empty image slot can be unloaded");
 
-    CHECK(kexec_file_load(-1, -1, 0, NULL, KEXEC_FILE_NO_INITRAMFS) == -1,
-          "a missing kernel fd is rejected before reading it");
-    expect_errno("missing kernel fd returns EBADF", EBADF);
+    if (!unsupported) {
+        CHECK(kexec_file_load(-1, -1, 0, NULL, KEXEC_FILE_NO_INITRAMFS) == -1,
+              "a missing kernel fd is rejected before reading it");
+        expect_errno("missing kernel fd returns EBADF", EBADF);
 
-    CHECK(kexec_file_load(-1, -1, 0, NULL, 0) == -1,
-          "a missing kernel fd is rejected with an initrd");
-    expect_errno("missing kernel fd with initrd returns EBADF", EBADF);
+        CHECK(kexec_file_load(-1, -1, 0, NULL, 0) == -1,
+              "a missing kernel fd is rejected with an initrd");
+        expect_errno("missing kernel fd with initrd returns EBADF", EBADF);
+    }
 
     target_fd = open("/usr/share/kexec/target.elf", O_RDONLY | O_CLOEXEC);
     CHECK(target_fd >= 0, "open the injected target ELF");
     if (target_fd < 0)
         goto done;
+
+    if (unsupported) {
+        CHECK(kexec_file_load(target_fd, -1, 0, NULL, KEXEC_FILE_NO_INITRAMFS) == -1,
+              "an unsupported device topology rejects a load");
+        expect_errno("unsupported topology returns EOPNOTSUPP", EOPNOTSUPP);
+        CHECK(kexec_file_load(-1, -1, 0, NULL, KEXEC_FILE_UNLOAD) == 0,
+              "unload remains available in an unsupported topology");
+        goto done;
+    }
 
     char bad_cmdline[] = "bad\n";
     CHECK(kexec_file_load(target_fd, -1, sizeof(bad_cmdline) - 1, bad_cmdline,
@@ -227,7 +239,7 @@ done:
     if (initrd_fd >= 0)
         close(initrd_fd);
     if (failed == 0)
-        printf("KEXEC_ABI_PASSED\n");
+        printf(unsupported ? "KEXEC_ABI_UNSUPPORTED_PASSED\n" : "KEXEC_ABI_PASSED\n");
     else {
         printf("KEXEC_ABI_FAILED: %d passed, %d failed\n", passed, failed);
         return 1;

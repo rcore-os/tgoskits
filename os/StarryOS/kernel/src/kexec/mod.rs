@@ -180,12 +180,75 @@ fn runtime_supported() -> bool {
         let Some(devices) = ax_block::block::runtime::BlockRuntime::installed_devices() else {
             return false;
         };
-        !devices.is_empty() && devices.iter().all(|device| device.name().starts_with("nvme"))
+        !devices.is_empty()
+            && devices.iter().all(|device| device.name().starts_with("nvme"))
+            && observable_devices_supported()
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
     {
         false
     }
+}
+
+/// Rejects observable device configurations outside the first delivery.
+///
+/// The host freezes the machine; this check only refuses what the guest can
+/// observe. FDT virtio-mmio transports without a backend are fixed machine
+/// facilities and are not endpoint devices. PCIe is scanned through ECAM so an
+/// unbound endpoint is still visible.
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+fn observable_devices_supported() -> bool {
+    if someboot::has_compatible("arm,gic-v3-its") {
+        return false;
+    }
+    let Some((ecam, size)) = someboot::pci_ecam() else {
+        return false;
+    };
+    let scan_size = size.min(0x20_0000);
+    if scan_size < 0x20_0000 {
+        return false;
+    }
+    let Some(mmio) = axklib::mmio::ioremap(
+        mmio_api::MmioAddr::from(ecam as u64),
+        scan_size,
+    )
+    .ok() else {
+        return false;
+    };
+    let base = mmio.as_ptr() as *const u8;
+    let mut nvme = 0;
+    let mut endpoints = 0;
+    // The first bus holds the fixed host bridge; a root port may place the
+    // only NVMe endpoint on secondary bus 1. No hotplug or deeper bridges are
+    // permitted by the host configuration.
+    for bus in 0..2u8 {
+        for dev in 0..32u8 {
+            for function in 0..8u8 {
+                let offset = ((bus as usize) << 20)
+                    | ((dev as usize) << 15)
+                    | ((function as usize) << 12);
+                // SAFETY: the ECAM mapping covers two buses and each access is
+                // a naturally aligned 32-bit read.
+                let vendor = unsafe { core::ptr::read_volatile(base.add(offset) as *const u32) };
+                if vendor == u32::MAX {
+                    continue;
+                }
+                // SAFETY: same mapped configuration space and aligned access.
+                let class = unsafe {
+                    core::ptr::read_volatile(base.add(offset + 0x08) as *const u32)
+                } >> 8;
+                // Host bridges and root ports are fixed machine facilities.
+                if class == 0x06_00_00 || class == 0x06_04_00 {
+                    continue;
+                }
+                endpoints += 1;
+                if class == 0x01_08_02 {
+                    nvme += 1;
+                }
+            }
+        }
+    }
+    endpoints == 1 && nvme == 1
 }
 
 /// Returns `(file, size, lease)` for a kernel or initrd argument.

@@ -83,6 +83,7 @@ ax-mm = { workspace = true, features = ["copy"] }
 ax-net = { workspace = true }
 ax-driver = { workspace = true, features = ["usb", "pwm"] }
 axklib.workspace = true
+mmio-api.workspace = true
 axplat-dyn.workspace = true
 ax-runtime = { workspace = true, features = [
     "uspace",

@@ -8225,6 +8225,7 @@ dependencies = [
  "lwprintf-rs",
  "lz4_flex",
  "media-uvc",
+ "mmio-api",
  "num_enum",
  "ouroboros",
  "rand 0.10.3",

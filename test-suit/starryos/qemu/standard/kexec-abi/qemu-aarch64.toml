@@ -1,4 +1,6 @@
 args = [
+    "-nic",
+    "none",
     "-nographic",
     "-machine",
     "virt,gic-version=2",
