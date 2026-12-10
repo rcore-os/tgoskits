@@ -6,7 +6,7 @@ use core::{mem, ops::Bound};
 use hashbrown::{HashMap, HashSet};
 
 use super::{DirEntry, DirNode, ValidatedName, VfsError, VfsResult};
-use crate::{CreateAttr, CreateSpec, InstalledEntry, Location, WeakDirEntry};
+use crate::{CreateAttr, CreateSpec, InstalledEntry, Location, TerminalSlotError, WeakDirEntry};
 
 // Bound attacker-controlled missing names without evicting live positive
 // entries, whose user_data may own the only dirty file-page cache.
@@ -75,9 +75,9 @@ impl DirNode {
         parent: &DirEntry,
         name: ValidatedName<'a>,
         expected: Option<&DirEntry>,
-    ) -> VfsResult<Option<SlotReservation<'a>>> {
+    ) -> Result<SlotReservation<'a>, TerminalSlotError> {
         if !self.has_ordered_names() || !self.ops.is_cacheable_child(name.as_str()) {
-            return Err(VfsError::OperationNotSupported);
+            return Err(TerminalSlotError::Unsupported);
         }
         let mut reservation = Box::new(ReservedName {
             name: name.as_str().to_owned(),
@@ -86,12 +86,12 @@ impl DirNode {
         let current;
         let _names = self.lock_names();
         if !parent.is_linked() || self.check_unreserved(name.as_str()).is_err() {
-            return Ok(None);
+            return Err(TerminalSlotError::Reobserve);
         }
         current = match self.lookup_and_cache(name) {
             Ok(entry) => Some(entry),
             Err(VfsError::NotFound) => None,
-            Err(error) => return Err(error),
+            Err(error) => return Err(TerminalSlotError::Rejected(error)),
         };
         let matches = match (expected, current.as_ref()) {
             (Some(expected), Some(current)) => current.ptr_eq(expected),
@@ -99,7 +99,7 @@ impl DirNode {
             _ => false,
         };
         if !matches {
-            return Ok(None);
+            return Err(TerminalSlotError::Reobserve);
         }
         let mut cache = self.cache.lock();
         let slot = name.as_str();
@@ -113,14 +113,14 @@ impl DirNode {
                     .is_some_and(|weak| weak.points_to(current))
             })
         {
-            return Err(VfsError::OperationNotSupported);
+            return Err(TerminalSlotError::Unsupported);
         }
         reservation.next = cache.reservations.take();
         cache.reservations = Some(reservation);
-        Ok(Some(SlotReservation {
+        Ok(SlotReservation {
             directory: self,
             name,
-        }))
+        })
     }
 
     pub(in crate::node) fn has_reserved_slots(&self) -> bool {

@@ -182,6 +182,61 @@ fn an_alias_mutation_during_lookup_prevents_negative_publication() {
 }
 
 #[test]
+fn terminal_capability_does_not_follow_backend_errno() {
+    let domain = VfsDomain::new();
+    let unordered = SimpleFs::new_with(&domain, "unordered".into(), 0, |fs| {
+        SimpleDir::new_maker(fs, Arc::new(DirSchema::new()))
+    });
+    let root = Mountpoint::new_root(&unordered).root_location();
+    let ns = MountNamespace::from_location(&root);
+    let attr = CreateAttr::new(NodePermission::default(), 0, 0);
+    assert_eq!(
+        ns.terminal_observation(&root, "missing", None)
+            .unwrap()
+            .create_missing(attr, &AllowAllPolicy)
+            .unwrap_err(),
+        TerminalSlotError::Unsupported,
+    );
+    assert!(matches!(
+        root.lookup_no_follow("missing"),
+        Err(VfsError::NotFound)
+    ));
+
+    let completion = Arc::new(RawSpinLock::new(None));
+    let fs = ordered_filesystem(&domain, completion.clone());
+    let root = Mountpoint::new_root(&fs).root_location();
+    let ns = MountNamespace::from_location(&root);
+    let backend = root.entry().downcast::<ScriptedDirectory>().unwrap();
+    let create = |name| {
+        ns.terminal_observation(&root, name, None)
+            .unwrap()
+            .create_missing(attr, &AllowAllPolicy)
+    };
+    let unsupported = VfsError::OperationNotSupported;
+    *backend.lookup_error.lock() = unsupported;
+    assert_eq!(
+        create("lookup-fails").unwrap_err(),
+        TerminalSlotError::Rejected(unsupported)
+    );
+    *backend.lookup_error.lock() = VfsError::NotFound;
+    *backend.create_error.lock() = Some(unsupported);
+    assert_eq!(
+        create("create-fails").unwrap_err(),
+        TerminalSlotError::Rejected(unsupported)
+    );
+    assert_missing(root.entry().as_dir().unwrap(), "lookup-fails");
+    assert_missing(root.entry().as_dir().unwrap(), "create-fails");
+
+    *backend.create_error.lock() = None;
+    *completion.lock() = Some(Box::new(move || Err(unsupported)));
+    assert_eq!(
+        create("installed").unwrap_err(),
+        TerminalSlotError::Committed(unsupported)
+    );
+    assert!(root.lookup_no_follow("installed").is_ok());
+}
+
+#[test]
 fn terminal_create_arbitrates_readonly_publication_through_completion() {
     let domain = VfsDomain::new();
     let anchor_fs = SimpleFs::new_with(&domain, "anchor".into(), 0, |fs| {
@@ -417,6 +472,7 @@ struct ScriptedDirectory {
     lookups: AtomicUsize,
     lookup_error: RawSpinLock<VfsError>,
     after_lookup: RawSpinLock<Option<Box<dyn FnOnce() + Send>>>,
+    create_error: RawSpinLock<Option<VfsError>>,
     fail_after_create: AtomicBool,
     policy: CachePolicy,
     generation: RawSpinLock<VfsResult<Option<u64>>>,
@@ -430,6 +486,7 @@ impl Default for ScriptedDirectory {
             lookups: AtomicUsize::new(0),
             lookup_error: RawSpinLock::new(VfsError::NotFound),
             after_lookup: RawSpinLock::new(None),
+            create_error: RawSpinLock::new(None),
             fail_after_create: AtomicBool::new(false),
             policy: CachePolicy::default(),
             generation: RawSpinLock::new(Ok(Some(0))),
@@ -514,6 +571,9 @@ impl DirMutOps for ScriptedDirectory {
         spec: CreateSpec<'_>,
         attr: CreateAttr,
     ) -> VfsResult<InstalledEntry> {
+        if let Some(error) = *self.create_error.lock() {
+            return Err(error);
+        }
         let Some(ordered) = &self.ordered_create else {
             return self.create(name, spec, attr).map(|entry| InstalledEntry {
                 entry,
