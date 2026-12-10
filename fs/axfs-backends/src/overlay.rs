@@ -183,6 +183,7 @@ fn new_overlayfs(domain: &Arc<VfsDomain>, options: OverlayOptions) -> VfsResult<
 /// Inputs seed ordinary files, not externally owned layer handles. The
 /// fixed opaque upper root hides the single lower tree, and no native
 /// backing handles are returned. This mode is not selected by mount options.
+#[cfg(feature = "memory")]
 pub fn private_opaque_tmpfs(
     lower_files: &[(&str, &[u8])],
     upper_files: &[(&str, &[u8])],
@@ -195,6 +196,7 @@ pub fn private_opaque_tmpfs(
 /// Unlink can hide a lower binding with an atomic upper whiteout. Hard links
 /// and rename involving a lower name are not supported in this mode. This
 /// constructor is independent of the path-based mount configuration.
+#[cfg(feature = "memory")]
 pub fn private_tmpfs(
     lower_files: &[(&str, &[u8])],
     upper_files: &[(&str, &[u8])],
@@ -202,6 +204,7 @@ pub fn private_tmpfs(
     new_private_tmpfs(lower_files, upper_files, false)
 }
 
+#[cfg(feature = "memory")]
 fn new_private_tmpfs(
     lower_files: &[(&str, &[u8])],
     upper_files: &[(&str, &[u8])],
@@ -1270,16 +1273,37 @@ impl DirMutOps for OverlayDir {
         if let Some(upper) = self.lookup_visible_upper_child(name)?
             && let Some(upper_dir) = self.existing_upper_dir()
         {
-            self.retire_root(name);
-            upper_dir.unlink(name, upper.is_dir())?;
+            if self.root_name(name).is_some() && ordered_regular_binding(&upper_dir, name, &upper) {
+                match upper_dir.unlink_observed(name, upper.entry(), false) {
+                    Ok(UnlinkOutcome::Removed(status)) => {
+                        self.retire_root(name);
+                        status?;
+                    }
+                    Ok(outcome) => outcome.into_result()?,
+                    Err(ObservedUnlinkError::Rejected(error)) => return Err(error),
+                    Err(ObservedUnlinkError::Reobserve) => return Err(VfsError::NotFound),
+                    Err(ObservedUnlinkError::Unsupported) => {
+                        return Err(VfsError::OperationNotSupported);
+                    }
+                }
+            } else {
+                upper_dir.unlink(name, upper.is_dir())?;
+                self.retire_root(name);
+            }
         }
         if lookup_lower(&self.lower_dirs, name)?.is_some() {
             let upper = self.materialize_upper_dir()?;
-            // The name may already be hidden when the native create returns
-            // an error. Do not let an old unpromoted object publish here.
-            self.retire_root(name);
-            create_whiteout(&upper, name)?;
-            return Ok(());
+            let status = create_whiteout(&upper, name);
+            // An error can precede installation (e.g. exhausted inode
+            // quota) or follow it. Observe a marker only to disassociate
+            // the old binding, not to certify an atomic merged unlink.
+            if status.is_ok()
+                || (self.root_name(name).is_some()
+                    && matches!(lookup_upper(&upper, name), Ok(UpperLookup::Whiteout)))
+            {
+                self.retire_root(name);
+            }
+            return status;
         }
         Ok(())
     }
@@ -1347,12 +1371,25 @@ impl DirMutOps for OverlayDir {
                 }
             }
         };
-        dst.retire_root(dst_name);
         dst.remove_existing_whiteout(dst_name)?;
         let upper = self.materialize_upper_dir()?;
         let dst_upper = dst.materialize_upper_dir()?;
-        self.retire_root(src_name);
-        upper.rename_with_options(src_name, &dst_upper, dst_name, options)?;
+        if self.root_name(src_name).is_some() || dst.root_name(dst_name).is_some() {
+            let report = upper.rename_with_report(src_name, &dst_upper, dst_name, options)?;
+            if report.commit == Some(RenameCommit::Unchanged) {
+                return report.status;
+            }
+            // Retire only after the move, including a reported move with a
+            // completion error. This describes native slots, not a merged
+            // rename: the source whiteout has yet to be created.
+            if matches!(report.commit, Some(RenameCommit::Moved { .. })) || report.status.is_ok() {
+                self.retire_root(src_name);
+                dst.retire_root(dst_name);
+            }
+            report.status?;
+        } else {
+            upper.rename_with_options(src_name, &dst_upper, dst_name, options)?;
+        }
         if lookup_lower(&self.lower_dirs, src_name)?.is_some() {
             create_whiteout(&self.materialize_upper_dir()?, src_name)?;
         }

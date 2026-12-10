@@ -15,7 +15,11 @@ fn copy_up_cleanup_only_unlinks_its_ordered_work_entry() {
         .unwrap();
     report.status.unwrap();
     assert!(matches!(report.commit, Some(RenameCommit::Moved { .. })));
-    let replacement = work.create("copy", CreateSpec::Regular, ATTR).unwrap();
+    // The reused name can denote the same inode through a different link.
+    // Cleanup owns the original slot, not every link to the copied inode.
+    let replacement = work.link("copy", &temporary).unwrap();
+    assert_eq!(replacement.inode(), temporary.inode());
+    assert!(!replacement.ptr_eq(&temporary));
 
     discard_copy_temporary(&work, "copy", &temporary).unwrap();
     assert!(work.lookup_no_follow("copy").unwrap().ptr_eq(&replacement));
@@ -176,6 +180,15 @@ fn lower_file_keeps_its_own_published_copy_after_rename_and_name_reuse() {
             // Commit a real ordered upper rename, then fail its completion.
             let overlay = selected.entry().downcast::<OverlayFile>().unwrap();
             let status = overlay.ensure_upper_with_publish(|work, from, upper, to, options| {
+                // A reentrant write to this binding must not wait on its own
+                // copy. Reading the retained lower object is still possible.
+                assert_eq!(
+                    old_writer.write_at(b"?".as_slice(), 0),
+                    Err(VfsError::ResourceBusy)
+                );
+                let mut bytes = [0; 3];
+                assert_eq!(old_reader.read_at(&mut bytes[..], 0), Ok(3));
+                assert_eq!(&bytes, b"old");
                 let mut report = work.rename_with_report(from, upper, to, options)?;
                 assert_eq!(report.status, Ok(()));
                 report.status = Err(error);
@@ -214,6 +227,54 @@ fn lower_file_keeps_its_own_published_copy_after_rename_and_name_reuse() {
             );
             assert_eq!(&bytes[..3], expected);
         }
+    }
+}
+
+#[test]
+fn rejected_borrowed_mutations_keep_the_visible_lower_backing_shared() {
+    let lower = Mountpoint::new_root(&crate::memory::tmpfs()).root_location();
+    let upper_fs = crate::memory::tmpfs_with_limits(None, core::num::NonZeroU64::new(4));
+    let root = Mountpoint::new_root(&upper_fs).root_location();
+    let upper = root.create("upper", CreateSpec::Directory, ATTR).unwrap();
+    let work = root.create("work", CreateSpec::Directory, ATTR).unwrap();
+    upper.create("source", CreateSpec::Regular, ATTR).unwrap();
+    let original = lower.create("payload", CreateSpec::Regular, ATTR).unwrap();
+    assert_eq!(
+        open_write(original).unwrap().write_at(b"old".as_slice(), 0),
+        Ok(3)
+    );
+    let filesystem = new_overlayfs(
+        root.mountpoint().domain(),
+        OverlayOptions {
+            lower_dirs: alloc::vec![lower],
+            upper_dir: Some(upper.clone()),
+            work_dir: Some(work),
+        },
+    )
+    .unwrap();
+    let merged = Mountpoint::new_root(&filesystem).root_location();
+    let reader = open_read(merged.lookup_no_follow("payload").unwrap()).unwrap();
+    let writer = open_write(merged.lookup_no_follow("payload").unwrap()).unwrap();
+
+    // No inode remains for the whiteout; no layer binding changed.
+    assert_eq!(merged.unlink("payload", false), Err(VfsError::StorageFull));
+    let after_unlink = open_read(merged.lookup_no_follow("payload").unwrap()).unwrap();
+    upper.mountpoint().set_readonly(true).unwrap();
+    assert_eq!(
+        merged.rename("source", &merged, "payload"),
+        Err(VfsError::ReadOnlyFilesystem)
+    );
+    let after_rename = open_read(merged.lookup_no_follow("payload").unwrap()).unwrap();
+    upper.mountpoint().set_readonly(false).unwrap();
+    merged.unlink("source", false).unwrap();
+
+    assert_eq!(writer.write_at(b"new".as_slice(), 0), Ok(3));
+    assert!(upper.lookup_no_follow("payload").is_ok());
+    let fresh = open_read(merged.lookup_no_follow("payload").unwrap()).unwrap();
+    for reader in [reader, after_unlink, after_rename, fresh] {
+        let mut bytes = [0; 3];
+        assert_eq!(reader.read_at(&mut bytes[..], 0), Ok(3));
+        assert_eq!(&bytes, b"new");
     }
 }
 

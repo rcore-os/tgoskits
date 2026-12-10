@@ -3,15 +3,18 @@
 use alloc::sync::Arc;
 
 use axfs_ng_vfs::{
-    CreateAttr, CreateSpec, Location, Mountpoint, NamespaceMutex, NodePermission, RenameCommit,
-    RenameOptions, RenameReport, RenameSlotEffect, UnlinkOutcome, VfsError, VfsResult,
-    path::ValidatedName,
+    CreateAttr, CreateSpec, Location, NamespaceMutex, NodePermission, RenameCommit, RenameOptions,
+    RenameReport, RenameSlotEffect, UnlinkOutcome, VfsError, VfsResult,
 };
+#[cfg(feature = "memory")]
+use axfs_ng_vfs::{Mountpoint, path::ValidatedName};
 
 use super::{
     OPAQUE_MARKER_NAME, WHITEOUT_DEVICE, create_work_temporary, discard_copy_temporary,
-    lookup_any_upper, mark_opaque, open_write,
+    lookup_any_upper,
 };
+#[cfg(feature = "memory")]
+use super::{mark_opaque, open_write};
 
 /// The factory never loans out native mounts, directories, or file handles.
 /// Retaining this owner keeps the original layer roles for the overlay's
@@ -27,6 +30,7 @@ pub(super) struct LayerSet {
 }
 
 impl LayerSet {
+    #[cfg(feature = "memory")]
     pub(super) fn private_tmpfs(
         lower_files: &[(&str, &[u8])],
         upper_files: &[(&str, &[u8])],
@@ -64,6 +68,7 @@ impl LayerSet {
         })
     }
 
+    #[cfg(feature = "memory")]
     fn populate(dir: &Location, files: &[(&str, &[u8])]) -> VfsResult<()> {
         let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o644), 0, 0);
         for &(name, mut bytes) in files {
