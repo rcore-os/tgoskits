@@ -42,7 +42,8 @@ where
     /// mount whose journal progress belongs to background writeback while
     /// that progress is pending. Returns the sync, checkpoint or write error
     /// otherwise; after a failed superblock write the next change still
-    /// writes `RECOVER` first.
+    /// writes `RECOVER` first, and the next freeze writes the clean
+    /// superblock again.
     pub fn freeze(&mut self) -> Ext4Result<FreezeOutcome> {
         self.writes.ensure_drained()?;
         self.ensure_writable("freeze")?;
@@ -53,10 +54,13 @@ where
         }
     }
 
-    /// Whether the volume is frozen: the last freeze cleared `RECOVER` and
-    /// no change has written it back since.
+    /// Whether the volume is frozen: the last freeze wrote a clean
+    /// superblock without error, and nothing has tried to write `RECOVER`
+    /// back since. After a failed freeze or a failed change it is `false`,
+    /// and changes still write `RECOVER` first; [`Ext4::freeze`] then writes
+    /// the clean superblock again.
     pub fn is_frozen(&self) -> bool {
-        self.device.recovery_withdrawn()
+        self.device.clean_superblock_written()
     }
 
     /// Admits a change, writing `RECOVER` back first after a freeze.

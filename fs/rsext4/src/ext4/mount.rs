@@ -208,6 +208,7 @@ impl Ext4FileSystem {
         self.mark_superblock_dirty();
         let mut published = self.superblock;
         published.update_checksum();
+        block_dev.set_clean_superblock_written(false);
         super::sync::write_superblock_home(block_dev, &published)?;
         block_dev.set_recovery_withdrawn(false);
         Ok(())

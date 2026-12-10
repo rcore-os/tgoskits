@@ -790,10 +790,11 @@ fn failed_freeze_operation_leaves_the_mount_usable() {
 }
 
 /// Fails the superblock write that publishes `RECOVER` after a freeze. The
-/// change is refused and the volume stays frozen and clean; the next change
-/// publishes `RECOVER` and succeeds.
+/// change is refused, and the volume no longer counts as frozen, since the
+/// write may have reached the medium; a lost write leaves it clean. The next
+/// change publishes `RECOVER` and succeeds.
 #[test]
-fn failed_thaw_refuses_the_change_and_stays_frozen() {
+fn failed_thaw_refuses_the_change() {
     for failure in [Failure::Lost, Failure::Uncertain] {
         let base = base_image(true);
         let (device, mut filesystem) = frozen(&base, true);
@@ -801,7 +802,7 @@ fn failed_thaw_refuses_the_change_and_stays_frozen() {
         let error = create_file(&mut filesystem, AFTER, AFTER_BYTES).unwrap_err();
         assert_eq!(error.kind(), Ext4ErrorKind::Io);
         assert!(device.fired());
-        assert!(filesystem.is_frozen(), "{failure:?}");
+        assert!(!filesystem.is_frozen(), "{failure:?}");
         if failure == Failure::Lost {
             assert_clean(&device, "a lost thaw");
         }
@@ -812,6 +813,109 @@ fn failed_thaw_refuses_the_change_and_stays_frozen() {
         assert_eq!(
             mount_copy(device.durable(), "after a failed thaw")[2].as_deref(),
             Some(AFTER_BYTES)
+        );
+    }
+}
+
+/// Loses or fails each operation of a freeze alone, then freezes again at
+/// once. The volume does not count as frozen after a failed freeze. A retry
+/// may fail, since an earlier failure can abort the journal, but a retry that
+/// reports `Clean` has put the clean superblock on the medium. A failure of
+/// the clean superblock's own write, or of the flush after it on a device
+/// without FUA, leaves nothing else to redo, so the retry succeeds.
+#[test]
+fn freeze_retried_after_a_failed_operation_leaves_the_medium_clean() {
+    for fua in [false, true] {
+        let base = base_image(fua);
+        for failure in [Failure::Lost, Failure::Uncertain] {
+            let mut retried = Vec::new();
+            for operation in 0.. {
+                let case = format!("{failure:?} at freeze operation {operation}, fua {fua}");
+                let (device, mut filesystem) = mount_with_pending(&base, fua);
+                device.arm(operation, failure);
+                let result = filesystem.freeze();
+                if !device.fired() {
+                    device.disarm();
+                    result.unwrap();
+                    break;
+                }
+                assert!(result.is_err(), "{case}: the freeze hid the failure");
+                assert!(
+                    !filesystem.is_frozen(),
+                    "{case}: is_frozen reported a freeze that failed"
+                );
+                let retry = filesystem.freeze();
+                if let Ok(outcome) = retry {
+                    assert_eq!(outcome, FreezeOutcome::Clean, "{case}");
+                    assert_clean(&device, &case);
+                    assert!(filesystem.is_frozen(), "{case}");
+                }
+                device.assert_no_early_journal_writes(&case);
+                assert_images_mount(&device, &case, &[KEPT]);
+                retried.push(retry.is_ok());
+            }
+            // With FUA the clean superblock is one write; without it, a
+            // write and then a flush.
+            let clean_operations = if fua { 1 } else { 2 };
+            assert!(
+                retried.len() >= clean_operations
+                    && retried[retried.len() - clean_operations..]
+                        .iter()
+                        .all(|&ok| ok),
+                "{failure:?}, fua {fua}: a retry after the clean write failed"
+            );
+        }
+    }
+}
+
+/// A failed thaw may have put `RECOVER` back on the medium, so a freeze after
+/// it writes the clean superblock again instead of trusting the earlier one.
+#[test]
+fn freeze_after_a_failed_thaw_leaves_the_medium_clean() {
+    for failure in [Failure::Lost, Failure::Uncertain] {
+        let base = base_image(true);
+        let (device, mut filesystem) = frozen(&base, true);
+        device.arm(0, failure);
+        create_file(&mut filesystem, AFTER, AFTER_BYTES).unwrap_err();
+        assert!(device.fired());
+        assert_eq!(filesystem.freeze().unwrap(), FreezeOutcome::Clean);
+        assert_clean(&device, &format!("a freeze after a {failure:?} thaw"));
+        assert!(filesystem.is_frozen());
+        filesystem.unmount().unwrap();
+        device.assert_no_early_journal_writes("after a failed thaw and a freeze");
+    }
+}
+
+/// Fails the superblock write that publishes `RECOVER` when a frozen volume,
+/// remounted read-only, is remounted read-write. The remount is refused, and
+/// the volume no longer counts as frozen, since the write may have reached
+/// the medium. The next read-write remount succeeds.
+#[test]
+fn failed_read_write_remount_after_a_freeze_ends_the_freeze() {
+    let read_only = MountOptions {
+        readonly: true,
+        ..MountOptions::read_write()
+    };
+    for failure in [Failure::Lost, Failure::Uncertain] {
+        let base = base_image(true);
+        let (device, mut filesystem) = frozen(&base, true);
+        filesystem.remount(read_only).unwrap();
+        assert!(filesystem.is_frozen(), "{failure:?}");
+        device.arm(0, failure);
+        filesystem.remount(MountOptions::read_write()).unwrap_err();
+        assert!(device.fired());
+        assert!(
+            !filesystem.is_frozen(),
+            "{failure:?}: is_frozen survived a RECOVER write that failed"
+        );
+        filesystem.remount(MountOptions::read_write()).unwrap();
+        create_file(&mut filesystem, AFTER, AFTER_BYTES).unwrap();
+        filesystem.unmount().unwrap();
+        device.assert_no_early_journal_writes("after a failed read-write remount");
+        assert_images_mount(
+            &device,
+            "after a failed read-write remount",
+            &[KEPT, PENDING, AFTER],
         );
     }
 }
