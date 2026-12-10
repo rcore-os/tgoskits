@@ -3,8 +3,8 @@
 use ax_runtime as _;
 use axfs_backends::memory::tmpfs;
 use axfs_ng_vfs::{
-    AccessPolicy, AllowAllPolicy, CreateAttr, CreateSpec, DetachedMount, Location, MountNamespace,
-    MountOptions, Mountpoint, NodePermission, ObservedUnlinkError, PinnedLocation,
+    AccessPolicy, AllowAllPolicy, CreateAttr, CreateSpec, DentryPosition, DetachedMount, Location,
+    MountNamespace, MountOptions, Mountpoint, NodePermission, ObservedUnlinkError, PinnedLocation,
     TerminalAncestor, TerminalSlotError, UnlinkOutcome, UnmountKind, VfsDomain, VfsError,
     VfsResult,
 };
@@ -28,6 +28,16 @@ fn observed_unlink_selects_the_exact_backing_binding() {
     assert!(!replacement.ptr_eq(&observed));
 
     dir.clear_cached_entries();
+    assert!(matches!(
+        observed.position(),
+        DentryPosition::Disconnected { parent, name }
+            if parent.ptr_eq(root.entry()) && name.as_ref() == "slot"
+    ));
+    assert!(matches!(
+        replacement.position(),
+        DentryPosition::Linked { parent, name }
+            if parent.ptr_eq(root.entry()) && name.as_ref() == "slot"
+    ));
     assert!(matches!(
         root.unlink_observed("slot", &observed, false),
         Err(ObservedUnlinkError::Reobserve)

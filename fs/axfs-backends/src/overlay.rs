@@ -209,7 +209,7 @@ impl FilesystemMountLease for OverlayMountLease {}
 /// Returns the backing entry for a caller that needs an OS-specific open capability.
 pub fn backing_entry(entry: &DirEntry) -> Option<DirEntry> {
     let overlay = entry.downcast::<OverlayFile>().ok()?;
-    let backing = overlay.upper.as_ref().or(overlay.lower.as_ref())?;
+    let backing = overlay.observed_backing()?;
     Some(backing.entry().clone())
 }
 
@@ -695,16 +695,18 @@ impl OverlayDir {
     fn build_entry(
         &self,
         name: &str,
-        upper: Option<Location>,
+        upper: Option<(&Location, Location)>,
         lower: Option<Location>,
     ) -> VfsResult<DirEntry> {
         let source = upper
             .as_ref()
+            .map(|(_, child)| child)
             .or(lower.as_ref())
             .ok_or(VfsError::NotFound)?;
         let node_type = source.node_type();
         let reference = self.child_reference(name);
         if node_type == NodeType::Directory {
+            let upper = upper.map(|(_, child)| child);
             if let Some(upper) = &upper {
                 upper.check_is_dir()?;
             }
@@ -724,12 +726,13 @@ impl OverlayDir {
                 reference,
             ))
         } else {
+            let upper_dir = self.existing_upper_dir();
             let node = Arc::new(OverlayFile {
                 fs: self.fs.clone(),
-                upper_dir: Mutex::new(self.existing_upper_dir()),
+                upper: upper.map(|(parent, child)| ObservedUpper::new(parent, name, child)),
+                upper_dir: Mutex::new(upper_dir),
                 parent_path: self.path.clone(),
                 name: name.to_string(),
-                upper,
                 lower,
             });
             Ok(match node_type {
@@ -886,23 +889,20 @@ impl DirNodeOps for OverlayDir {
         // Resolve the child and any opaque marker against one upper parent.
         // The local reference is not a freeze of the layer's namespace.
         let upper_dir = self.existing_upper_dir();
-        let upper = match &upper_dir {
-            Some(upper_dir) => lookup_upper(upper_dir, name)?,
-            None => UpperLookup::Missing,
-        };
-        match upper {
-            UpperLookup::Present(upper) => self.build_entry(name, Some(upper), None),
-            UpperLookup::Whiteout => Err(VfsError::NotFound),
-            UpperLookup::Missing => {
-                if let Some(upper_dir) = upper_dir
-                    && is_opaque(&upper_dir)?
-                {
+        if let Some(upper_dir) = &upper_dir {
+            match lookup_upper(upper_dir, name)? {
+                UpperLookup::Present(upper) => {
+                    return self.build_entry(name, Some((upper_dir, upper)), None);
+                }
+                UpperLookup::Whiteout => return Err(VfsError::NotFound),
+                UpperLookup::Missing if is_opaque(upper_dir)? => {
                     return Err(VfsError::NotFound);
                 }
-                let lower = lookup_lower(&self.lower_dirs, name)?.ok_or(VfsError::NotFound)?;
-                self.build_entry(name, None, Some(lower))
+                UpperLookup::Missing => {}
             }
         }
+        let lower = lookup_lower(&self.lower_dirs, name)?.ok_or(VfsError::NotFound)?;
+        self.build_entry(name, None, Some(lower))
     }
 
     fn is_cacheable(&self) -> bool {
@@ -928,8 +928,9 @@ impl DirMutOps for OverlayDir {
         let name = name.as_str();
         self.ensure_no_visible_entry(name)?;
         self.remove_existing_whiteout(name)?;
-        let upper = self.materialize_upper_dir()?.create(name, spec, attr)?;
-        self.build_entry(name, Some(upper), None)
+        let upper_dir = self.materialize_upper_dir()?;
+        let upper = upper_dir.create(name, spec, attr)?;
+        self.build_entry(name, Some((&upper_dir, upper)), None)
     }
 
     /// Create a hard link by first ensuring the source lives in upper.
@@ -938,8 +939,9 @@ impl DirMutOps for OverlayDir {
         self.remove_existing_whiteout(name)?;
 
         let target = node.downcast::<OverlayFile>()?.ensure_upper()?;
-        let linked = self.materialize_upper_dir()?.link(name, &target)?;
-        self.build_entry(name, Some(linked), None)
+        let upper_dir = self.materialize_upper_dir()?;
+        let linked = upper_dir.link(name, &target)?;
+        self.build_entry(name, Some((&upper_dir, linked)), None)
     }
 
     /// Unlink a visible upper entry and create a whiteout when a lower entry
@@ -1009,6 +1011,36 @@ impl DirMutOps for OverlayDir {
     }
 }
 
+enum ObservedUpper {
+    /// An ordinary file selected directly from an ordered upper directory.
+    Stable(Location),
+    /// Initial identity only; keep this backend's name-based behavior.
+    Legacy(Location),
+}
+
+impl ObservedUpper {
+    fn new(parent: &Location, name: &str, location: Location) -> Self {
+        let stable = location.node_type() == NodeType::RegularFile
+            && Arc::ptr_eq(parent.mountpoint(), location.mountpoint())
+            && core::ptr::addr_eq(parent.entry().filesystem(), location.entry().filesystem())
+            && parent.entry().as_dir().is_ok_and(|directory| {
+                let ops = directory.inner();
+                ops.ordered_namespace().is_some() && ops.is_cacheable_child(name)
+            });
+        if stable {
+            Self::Stable(location)
+        } else {
+            Self::Legacy(location)
+        }
+    }
+
+    fn location(&self) -> &Location {
+        match self {
+            Self::Stable(location) | Self::Legacy(location) => location,
+        }
+    }
+}
+
 struct OverlayFile {
     fs: Arc<OverlayFs>,
     /// Materialized upper parent directory, if one exists.
@@ -1017,12 +1049,19 @@ struct OverlayFile {
     parent_path: Vec<String>,
     name: String,
     /// Upper file captured when the entry was built.
-    upper: Option<Location>,
+    upper: Option<ObservedUpper>,
     /// Lower file captured when the entry was built.
     lower: Option<Location>,
 }
 
 impl OverlayFile {
+    fn observed_backing(&self) -> Option<&Location> {
+        self.upper
+            .as_ref()
+            .map(ObservedUpper::location)
+            .or(self.lower.as_ref())
+    }
+
     fn existing_upper_dir(&self) -> Option<Location> {
         self.upper_dir.lock().clone()
     }
@@ -1055,8 +1094,12 @@ impl OverlayFile {
         Ok(upper_dir)
     }
 
-    /// Return the currently visible backing file.
+    /// Use the selected object when its native backend preserves identity.
+    /// Legacy and lower-backed wrappers still resolve their upper by name.
     fn current(&self) -> VfsResult<Location> {
+        if let Some(ObservedUpper::Stable(upper)) = &self.upper {
+            return Ok(upper.clone());
+        }
         if let Some(upper_dir) = self.existing_upper_dir()
             && let Some(upper) = lookup_visible_upper(&upper_dir, &self.name)?
         {
@@ -1067,6 +1110,9 @@ impl OverlayFile {
 
     /// Ensure this file has a writable upper backing file.
     fn ensure_upper(&self) -> VfsResult<Location> {
+        if let Some(ObservedUpper::Stable(upper)) = &self.upper {
+            return Ok(upper.clone());
+        }
         if let Some(upper_dir) = self.existing_upper_dir()
             && let Some(upper) = lookup_visible_upper(&upper_dir, &self.name)?
         {
@@ -1079,10 +1125,7 @@ impl OverlayFile {
 
 impl NodeOps for OverlayFile {
     fn inode(&self) -> u64 {
-        self.upper
-            .as_ref()
-            .or(self.lower.as_ref())
-            .map_or(0, Location::inode)
+        self.observed_backing().map_or(0, Location::inode)
     }
 
     fn metadata(&self) -> VfsResult<Metadata> {

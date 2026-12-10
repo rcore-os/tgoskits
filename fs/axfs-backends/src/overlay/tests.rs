@@ -34,6 +34,63 @@ fn copy_up_cleanup_only_unlinks_its_ordered_work_entry() {
 }
 
 #[test]
+fn open_regular_file_keeps_its_ordered_upper_after_rename_and_unlink() {
+    let root = Mountpoint::new_root(&crate::memory::tmpfs()).root_location();
+    let lower = root.create("lower", CreateSpec::Directory, ATTR).unwrap();
+    let upper = root.create("upper", CreateSpec::Directory, ATTR).unwrap();
+    let work = root.create("work", CreateSpec::Directory, ATTR).unwrap();
+    let original = upper.create("original", CreateSpec::Regular, ATTR).unwrap();
+    assert_eq!(
+        open_write(original.clone())
+            .unwrap()
+            .write_at(b"abc".as_slice(), 0)
+            .unwrap(),
+        3
+    );
+    let filesystem = new_overlayfs(
+        root.mountpoint().domain(),
+        OverlayOptions {
+            lower_dirs: alloc::vec![lower],
+            upper_dir: Some(upper.clone()),
+            work_dir: Some(work),
+        },
+    )
+    .unwrap();
+    let merged = Mountpoint::new_root(&filesystem).root_location();
+    let selected = merged.lookup_no_follow("original").unwrap();
+    assert!(
+        backing_entry(selected.entry())
+            .unwrap()
+            .ptr_eq(original.entry())
+    );
+    let reader = open_read(selected.clone()).unwrap();
+    let writer = open_write(selected).unwrap();
+
+    merged.rename("original", &merged, "new").unwrap();
+    upper.entry().as_dir().unwrap().clear_cached_entries();
+    assert!(matches!(
+        merged.lookup_no_follow("original"),
+        Err(VfsError::NotFound)
+    ));
+    assert!(upper.lookup_no_follow("new").unwrap().ptr_eq(&original));
+    assert_eq!(writer.write_at(b"d".as_slice(), 3).unwrap(), 1);
+    let fresh = open_read(merged.lookup_no_follow("new").unwrap()).unwrap();
+    let mut bytes = [0; 4];
+    assert_eq!(fresh.read_at(&mut bytes[..], 0).unwrap(), 4);
+    assert_eq!(&bytes, b"abcd");
+    drop(fresh);
+
+    merged.unlink("new", false).unwrap();
+    assert!(matches!(
+        merged.lookup_no_follow("new"),
+        Err(VfsError::NotFound)
+    ));
+    bytes.fill(0);
+    assert_eq!(reader.read_at(&mut bytes[..], 0).unwrap(), 4);
+    assert_eq!(&bytes, b"abcd");
+}
+
+#[test]
 fn merged_rename_and_unlink_preserve_lower_and_hide_whiteouts() {
     let root = Mountpoint::new_root(&crate::memory::tmpfs()).root_location();
     let lower = root.create("lower", CreateSpec::Directory, ATTR).unwrap();
