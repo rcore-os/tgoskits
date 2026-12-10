@@ -297,6 +297,7 @@ impl PidNamespace {
 
     /// Whether this is the initial PID namespace. Whole-machine transitions
     /// are only valid there.
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64", test))]
     pub fn is_initial(&self) -> bool {
         self.parent.is_none()
     }

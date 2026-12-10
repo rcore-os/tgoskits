@@ -36,6 +36,10 @@ mod ebpf;
 mod error;
 mod file;
 mod ipc;
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", test))]
+mod kexec;
+#[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64", test)))]
+#[path = "kexec_stub.rs"]
 mod kexec;
 mod kmod;
 pub mod kprobe;

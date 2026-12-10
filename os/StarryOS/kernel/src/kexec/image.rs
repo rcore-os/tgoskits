@@ -13,6 +13,7 @@ pub(crate) const PT_DYNAMIC: u32 = 2;
 pub(crate) const PT_INTERP: u32 = 3;
 pub(crate) const PT_NOTE: u32 = 4;
 pub(crate) const PF_X: u32 = 1;
+#[cfg(test)]
 pub(crate) const PF_R: u32 = 4;
 pub(crate) const PF_W: u32 = 2;
 
@@ -36,10 +37,19 @@ pub(crate) struct ArchSpec {
 pub(crate) enum FirstInstruction {
     #[cfg(any(target_arch = "aarch64", test))]
     Fixed4,
-    #[cfg(any(target_arch = "riscv64", test))]
+    #[cfg(any(
+        target_arch = "riscv64",
+        test,
+        not(any(target_arch = "aarch64", target_arch = "riscv64"))
+    ))]
     RiscV,
 }
 
+#[cfg(any(
+    target_arch = "riscv64",
+    test,
+    not(any(target_arch = "aarch64", target_arch = "riscv64"))
+))]
 pub(crate) const RISCV_SPEC: ArchSpec = ArchSpec {
     machine: 243,
     relative_relocation: 3,
@@ -47,6 +57,7 @@ pub(crate) const RISCV_SPEC: ArchSpec = ArchSpec {
     first_instruction: FirstInstruction::RiscV,
 };
 
+#[cfg(any(target_arch = "aarch64", test))]
 pub(crate) const AARCH64_SPEC: ArchSpec = ArchSpec {
     machine: 183,
     relative_relocation: 1027,
@@ -161,7 +172,7 @@ impl Layout {
             .checked_add(self.rela_len)
             .ok_or_else(enoexec)?;
 
-        for entry in table.chunks_exact(RELA_SIZE) {
+        for entry in table.as_chunks::<RELA_SIZE>().0 {
             let r_offset = u64::from_le_bytes(entry[0..8].try_into().unwrap());
             let r_info = u64::from_le_bytes(entry[8..16].try_into().unwrap());
             let relocation_type = r_info as u32;
@@ -334,10 +345,10 @@ pub(crate) fn parse_layout(reader: &impl ImageReader, spec: ArchSpec) -> StarryR
                 if memsz == 0 || filesz > memsz || vaddr.checked_add(memsz).is_none() {
                     return Err(enoexec());
                 }
-                if align > 1 {
-                    if !align.is_power_of_two() || vaddr % align != offset % align {
-                        return Err(enoexec());
-                    }
+                if align > 1
+                    && (!align.is_power_of_two() || vaddr % align != offset % align)
+                {
+                    return Err(enoexec());
                 }
                 segments.push(Segment {
                     vaddr,
@@ -448,7 +459,11 @@ fn first_instruction_len(
             }
             Ok(4)
         }
-        #[cfg(any(target_arch = "riscv64", test))]
+        #[cfg(any(
+            target_arch = "riscv64",
+            test,
+            not(any(target_arch = "aarch64", target_arch = "riscv64"))
+        ))]
         FirstInstruction::RiscV => {
             if entry_vaddr % 2 != 0 || !segment.contains_file(entry_vaddr, 2) {
                 return Err(enoexec());
@@ -557,7 +572,7 @@ fn parse_dynamic(reader: &impl ImageReader, dynamic: Option<&Segment>) -> Starry
     let mut rela = None;
     let mut rela_size = None;
     let mut rela_ent = None;
-    for entry in bytes.chunks_exact(16) {
+    for entry in bytes.as_chunks::<16>().0 {
         let tag = u64::from_le_bytes(entry[0..8].try_into().unwrap());
         let value = u64::from_le_bytes(entry[8..16].try_into().unwrap());
         match tag {

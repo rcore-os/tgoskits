@@ -12,7 +12,11 @@ use someboot::boot_resources::PhysicalRange;
 
 use super::KexecImage;
 
-#[cfg(all(not(test), target_os = "none"))]
+#[cfg(all(
+    not(test),
+    target_os = "none",
+    any(target_arch = "aarch64", target_arch = "riscv64")
+))]
 pub(crate) fn commit(mut image: Arc<KexecImage>) -> crate::StarryResult<isize> {
     let kimage = someboot::kexec::current_image_range();
     let old_image = PhysicalRange::new(kimage.start as u64, kimage.len() as u64);
@@ -78,7 +82,11 @@ pub(crate) fn commit(mut image: Arc<KexecImage>) -> crate::StarryResult<isize> {
     }
 }
 
-#[cfg(any(test, not(target_os = "none")))]
+#[cfg(any(
+    test,
+    not(target_os = "none"),
+    not(any(target_arch = "aarch64", target_arch = "riscv64"))
+))]
 pub(crate) fn commit(_image: Arc<KexecImage>) -> crate::StarryResult<isize> {
     // The host test build has no runtime handoff module; parser and ABI tests
     // never reach a real commit.
@@ -163,12 +171,20 @@ unsafe extern "C" {
     fn __kexec_trampoline_end();
 }
 
-#[cfg(any(test, not(target_os = "none")))]
+#[cfg(any(
+    test,
+    not(target_os = "none"),
+    not(any(target_arch = "aarch64", target_arch = "riscv64"))
+))]
 pub(super) fn trampoline_bytes() -> (&'static [u8], u64) {
     (&[], 0)
 }
 
-#[cfg(all(not(test), target_os = "none"))]
+#[cfg(all(
+    not(test),
+    target_os = "none",
+    any(target_arch = "aarch64", target_arch = "riscv64")
+))]
 pub(super) fn trampoline_bytes() -> (&'static [u8], u64) {
     let start = kexec_trampoline as *const () as usize;
     // SAFETY: the end marker is emitted directly after the trampoline body in

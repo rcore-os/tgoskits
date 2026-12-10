@@ -18,7 +18,7 @@ pub(crate) fn capture(uefi_seed: Option<[u8; 32]>) {
     // A hot boot must not reuse the inherited `/chosen/rng-seed`; only a
     // freshly supplied firmware seed is acceptable.
     let fdt_seed = (!crate::kexec::active())
-        .then(|| crate::fdt::boot_entropy())
+        .then(crate::fdt::boot_entropy)
         .flatten();
     let entropy =
         select_boot_entropy(uefi_seed, fdt_seed).map(|(seed, source)| BootEntropy { seed, source });

@@ -273,7 +273,7 @@ fn build_image(
     let mut page = allocate_pages(layout.span, IMAGE_ALIGNMENT)?;
     page.zero();
     let base = physical_address(&page);
-    if base % IMAGE_ALIGNMENT != 0 {
+    if !base.is_multiple_of(IMAGE_ALIGNMENT) {
         return Err(StarryError::NoMemory);
     }
 
@@ -307,7 +307,7 @@ fn build_image(
 
     let boot_window = allocate_pages(someboot::kexec::WINDOW_SIZE as u64, 4096)?;
     let window_paddr = physical_address(&boot_window);
-    if window_paddr % someboot::kexec::WINDOW_ALIGN as u64 != 0 {
+    if !window_paddr.is_multiple_of(someboot::kexec::WINDOW_ALIGN as u64) {
         return Err(StarryError::NoMemory);
     }
 
@@ -423,7 +423,6 @@ fn build_record_map(
     if map.len() + 2 * someboot::kexec::MAX_RECLAIM_RANGES > someboot::kexec::MAX_MAP_ENTRIES {
         return Err(StarryError::NoMemory);
     }
-    let mut map = map;
     map.reserve(someboot::kexec::MAX_MAP_ENTRIES - map.len());
     Ok(map)
 }
@@ -609,7 +608,7 @@ fn load_image(
 
     let retired = {
         let mut slot = IMAGE.lock_irqsave();
-        core::mem::replace(&mut *slot, Some(Arc::new(candidate)))
+        (*slot).replace(Arc::new(candidate))
     };
     drop(retired);
     Ok(())

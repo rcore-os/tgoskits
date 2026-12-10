@@ -432,7 +432,7 @@ static HOT_WINDOW: BootCell<usize> = BootCell::new(0);
 /// must run on the boot CPU with local IRQs masked and must not have taken any
 /// borrow of the current memory map.
 pub unsafe fn receive(window_paddr: usize) -> Result<(), KexecError> {
-    if window_paddr == 0 || window_paddr % WINDOW_ALIGN != 0 {
+    if window_paddr == 0 || !window_paddr.is_multiple_of(WINDOW_ALIGN) {
         return Err(KexecError::UnalignedWindow);
     }
     // SAFETY: the hot-entry calling convention guarantees the window is mapped

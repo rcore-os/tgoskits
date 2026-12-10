@@ -1261,7 +1261,7 @@ pub fn handle_syscall(
             current,
             uctx.arg0() as i32,
             uctx.arg1() as i32,
-            uctx.arg2() as usize,
+            uctx.arg2(),
             uctx.arg3() as *const u8,
             uctx.arg4() as u64,
         ),
