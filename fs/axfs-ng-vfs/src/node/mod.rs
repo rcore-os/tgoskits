@@ -593,8 +593,12 @@ impl DirEntry {
         )
     }
 
+    pub(crate) fn has_ordered_backing_binding(&self) -> bool {
+        self.0.slot_binding == SlotBinding::OrderedBacking
+    }
+
     pub(crate) fn is_ordered_backing_at(&self, parent: &Self, name: &str) -> bool {
-        self.0.slot_binding == SlotBinding::OrderedBacking && self.is_linked_at(parent, name)
+        self.has_ordered_backing_binding() && self.is_linked_at(parent, name)
     }
 
     fn relocate(&self, parent: DirEntry, name: Arc<str>) -> DentryPosition {

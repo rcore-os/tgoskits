@@ -31,7 +31,7 @@ mod admission;
 mod anchor;
 mod namespace;
 mod terminal;
-pub use terminal::{TerminalAncestor, TerminalObservation, TerminalSlotError};
+pub use terminal::{TerminalAncestor, TerminalObservation, TerminalSlotError, TerminalStart};
 mod options;
 mod propagation;
 mod readonly;

@@ -5,7 +5,8 @@ use alloc::{sync::Arc, vec::Vec};
 use hashbrown::HashSet;
 
 use super::{
-    Location, MountNamespace, PinnedLocation, TopologyUpdate, admission::TerminalRelations,
+    Location, MountNamespace, PinnedLocation, TopologyUpdate,
+    admission::{TerminalRelations, TerminalStartCover},
 };
 use crate::{
     AccessPolicy, CreateAttr, NodePermission, VfsError, VfsResult, node::SlotReservation,
@@ -98,8 +99,30 @@ impl<'a> TerminalAncestor<'a> {
     }
 }
 
+/// A caller-selected and pinned directory whose direct cover slot was empty.
+/// This observation does not reserve the slot or authorize access.
+#[derive(Clone, Copy)]
+pub struct TerminalStart<'a> {
+    namespace: &'a MountNamespace,
+    pinned: &'a PinnedLocation,
+}
+
+enum AncestorStart<'a> {
+    MountRoot(&'a Location),
+    Selected(TerminalStart<'a>),
+}
+
+impl<'a> AncestorStart<'a> {
+    fn location(&self) -> &'a Location {
+        match self {
+            Self::MountRoot(location) => location,
+            Self::Selected(start) => start.pinned.location(),
+        }
+    }
+}
+
 struct AncestorChain<'a> {
-    start: &'a Location,
+    start: AncestorStart<'a>,
     edges: &'a [TerminalAncestor<'a>],
 }
 
@@ -119,6 +142,36 @@ pub struct TerminalObservation<'a> {
 }
 
 impl MountNamespace {
+    /// Observes a held, ordered backing directory other than a mount root as
+    /// the start of a downward walk, without resolving a covering mount.
+    ///
+    /// An already covered start is unsupported. Supporting occupied cover
+    /// slots would require comparing and reserving the covering mount's
+    /// source edge against move and detach, not just guarding the destination
+    /// slot. Terminal admission revalidates this observation and the lineage.
+    pub fn observe_terminal_start<'a>(
+        &'a self,
+        start: &'a PinnedLocation,
+    ) -> Result<TerminalStart<'a>, TerminalSlotError> {
+        let mount = start.mountpoint();
+        if !Arc::ptr_eq(mount.domain(), self.root_mount().domain()) {
+            return Err(TerminalSlotError::Unsupported);
+        }
+        // A concurrent rename can retire the snapshot's enclosing dentry.
+        // Keep that owner until the topology lock has been released.
+        let position;
+        let _topology = TopologyUpdate::new(mount.domain());
+        position = start.entry().position();
+        let cover = TerminalStartCover::from_position(start, &position)?;
+        if cover.is_covered_locked(mount) {
+            return Err(TerminalSlotError::Unsupported);
+        }
+        Ok(TerminalStart {
+            namespace: self,
+            pinned: start,
+        })
+    }
+
     /// Records an observation supplied by a trusted path walker. `None`
     /// denotes an observed missing name, not a request to perform lookup.
     pub fn terminal_observation<'a>(
@@ -149,7 +202,30 @@ impl<'a> TerminalObservation<'a> {
         start: &'a Location,
         edges: &'a [TerminalAncestor<'a>],
     ) -> Self {
-        self.ancestors = Some(AncestorChain { start, edges });
+        self.ancestors = Some(AncestorChain {
+            start: AncestorStart::MountRoot(start),
+            edges,
+        });
+        self
+    }
+
+    /// Requires a downward chain from an observed selected directory.
+    /// For an empty chain the selected directory must be the terminal parent.
+    /// The first reserved name belongs to the selected directory, keeping its
+    /// own backing binding live through policy checks and backend completion.
+    ///
+    /// This protects the bindings and cover slots, not the caller's logical
+    /// root or ancestor search permissions. It does not replace the walker's
+    /// checks or the caller's permission boundary.
+    pub fn with_observed_start(
+        mut self,
+        start: TerminalStart<'a>,
+        edges: &'a [TerminalAncestor<'a>],
+    ) -> Self {
+        self.ancestors = Some(AncestorChain {
+            start: AncestorStart::Selected(start),
+            edges,
+        });
         self
     }
 
@@ -211,13 +287,18 @@ impl<'a> TerminalObservation<'a> {
             return Ok(Vec::new());
         };
         let mount = self.parent.mountpoint();
-        if !Arc::ptr_eq(mount, chain.start.mountpoint()) || !chain.start.is_root_of_mount() {
+        let start = chain.start.location();
+        let eligible = match &chain.start {
+            AncestorStart::MountRoot(start) => start.is_root_of_mount(),
+            AncestorStart::Selected(start) => core::ptr::eq(self.namespace, start.namespace),
+        };
+        if !eligible || !Arc::ptr_eq(mount, start.mountpoint()) {
             return Err(TerminalSlotError::Unsupported);
         }
-        let filesystem = chain.start.entry().filesystem();
-        let mut previous = chain.start;
+        let filesystem = start.entry().filesystem();
+        let mut previous = start;
         let mut seen = HashSet::new();
-        seen.insert(previous.entry().id());
+        seen.insert(start.entry().id());
         for edge in chain.edges {
             let (parent, _, child) = edge.slot();
             if !Arc::ptr_eq(mount, child.mountpoint())
@@ -283,6 +364,16 @@ impl<'a> TerminalObservation<'a> {
         location: &Location,
     ) -> Result<(PinnedLocation, TerminalRelations), TerminalSlotError> {
         let mount = location.mountpoint();
+        let start_cover = match self.ancestors.as_ref().map(|chain| &chain.start) {
+            Some(AncestorStart::Selected(start)) => {
+                // A reserved child slot holds the binding now. Use the
+                // selected object's current alias, not its spelling at walk
+                // start; the primary cover key is the same dentry identity.
+                let position = start.pinned.entry().position();
+                Some(TerminalStartCover::from_position(start.pinned, &position)?)
+            }
+            _ => None,
+        };
         let relations;
         let pin;
         let mut topology = TopologyUpdate::new(mount.domain());
@@ -292,6 +383,7 @@ impl<'a> TerminalObservation<'a> {
             self.name.as_str(),
             self.expected,
             self.ancestors.as_ref().map_or(&[], |chain| chain.edges),
+            start_cover,
             &mut topology,
         )?;
         pin = PinnedLocation::new_locked(location.clone()).map_err(TerminalSlotError::Rejected)?;
