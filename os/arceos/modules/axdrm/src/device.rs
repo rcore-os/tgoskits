@@ -264,9 +264,9 @@ static CONNECTOR_HELPER_FUNCS: DrmConnectorHelperFuncs = DrmConnectorHelperFuncs
 static PIPE_FUNCS: DrmSimpleDisplayPipeFuncs = DrmSimpleDisplayPipeFuncs {
     mode_valid: Some(kms::pipe_mode_valid),
     enable: Some(kms::pipe_enable),
-    disable: Some(kms::pipe_disable),
+    disable: None,
     check: None,
-    update: Some(kms::pipe_update),
+    update: None,
     prepare_fb: None,
     cleanup_fb: None,
     begin_fb_access: None,
