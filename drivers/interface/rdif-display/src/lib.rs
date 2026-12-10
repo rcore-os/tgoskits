@@ -11,3 +11,5 @@ pub use interface::*;
 pub use rdif_base::{DriverGeneric, KError, io};
 pub use rdif_gpu::{Completion, CompletionStatus, PixelFormat};
 pub use types::*;
+
+pub mod transaction;
