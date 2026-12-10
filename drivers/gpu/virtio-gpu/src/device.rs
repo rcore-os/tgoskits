@@ -1,11 +1,7 @@
 //! The virtio-gpu control device.
 
 use alloc::{boxed::Box, vec::Vec};
-use core::{
-    hint::spin_loop,
-    mem::size_of,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use core::{hint::spin_loop, mem::size_of};
 
 use virtio_drivers::{
     BufferDirection, Hal, PAGE_SIZE, read_config,
@@ -56,11 +52,6 @@ const SCANOUT_ID: u32 = 0;
 
 /// Resource backing the default framebuffer.
 const FRAMEBUFFER_RESOURCE_ID: u32 = 0xbabe;
-
-/// Keep validated display operations disjoint from the legacy ordered
-/// render watermark. Their completion evidence is per response, not a prefix.
-const FIRST_DISPLAY_FENCE: u64 = 1 << 63;
-static NEXT_DISPLAY_FENCE: AtomicU64 = AtomicU64::new(FIRST_DISPLAY_FENCE);
 
 /// A device shared-memory region backing mappable blob resources.
 ///
@@ -161,9 +152,10 @@ pub struct VirtIoGpu<H: Hal, T: Transport> {
     queue_buf_send: Box<[u8]>,
     /// Receive buffer for control responses of blocking commands.
     queue_buf_recv: Box<[u8]>,
-    /// Monotonic fence counter, shared by the blocking commands (response
-    /// validation) and every fenced async submit.
-    next_fence: u64,
+    /// Next per-device fence ID for the wire, shared by all control paths.
+    next_wire_fence: u64,
+    /// Driver-local completion tickets, issued only for accepted legacy async work.
+    next_legacy_completion: u64,
     /// Whether the VIRGL 3D feature was negotiated.
     has_virgl: bool,
     /// Whether `VIRTIO_GPU_F_RESOURCE_BLOB` was negotiated.
@@ -277,7 +269,8 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
             cursor,
             queue_buf_send,
             queue_buf_recv,
-            next_fence: 1,
+            next_wire_fence: 1,
+            next_legacy_completion: 1,
             has_virgl,
             has_resource_blob,
             has_context_init,
@@ -795,29 +788,25 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
                 rect,
                 offset,
                 resource_id,
-            } => self.ctrl.enqueue_tracked(
-                &mut self.transport,
-                &TransferToHost2D {
-                    header: display_fence(Command::TRANSFER_TO_HOST_2D)?,
+            } => self.enqueue_display_fenced(Command::TRANSFER_TO_HOST_2D, None, |header| {
+                TransferToHost2D {
+                    header,
                     rect,
                     offset,
                     resource_id,
                     _padding: 0,
-                },
-            ),
+                }
+            }),
             DisplayControl::SetScanout {
                 rect,
                 scanout_id,
                 resource_id,
-            } => self.ctrl.enqueue_tracked(
-                &mut self.transport,
-                &SetScanout {
-                    header: display_fence(Command::SET_SCANOUT)?,
-                    rect,
-                    scanout_id,
-                    resource_id,
-                },
-            ),
+            } => self.enqueue_display_fenced(Command::SET_SCANOUT, None, |header| SetScanout {
+                header,
+                rect,
+                scanout_id,
+                resource_id,
+            }),
             DisplayControl::SetScanoutBlob {
                 rect,
                 scanout_id,
@@ -829,10 +818,9 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
                 if !self.has_resource_blob {
                     return Err(Error::Unsupported);
                 }
-                self.ctrl.enqueue_tracked(
-                    &mut self.transport,
-                    &SetScanoutBlob {
-                        header: display_fence(Command::SET_SCANOUT_BLOB)?,
+                self.enqueue_display_fenced(Command::SET_SCANOUT_BLOB, None, |header| {
+                    SetScanoutBlob {
+                        header,
                         rect,
                         scanout_id,
                         resource_id,
@@ -842,19 +830,32 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
                         _padding: 0,
                         strides: [stride, 0, 0, 0],
                         offsets: [offset, 0, 0, 0],
-                    },
-                )
+                    }
+                })
             }
-            DisplayControl::Flush { rect, resource_id } => self.ctrl.enqueue_tracked(
-                &mut self.transport,
-                &ResourceFlush {
-                    header: display_fence(Command::RESOURCE_FLUSH)?,
+            DisplayControl::Flush { rect, resource_id } => {
+                self.enqueue_display_fenced(Command::RESOURCE_FLUSH, None, |header| ResourceFlush {
+                    header,
                     rect,
                     resource_id,
                     _padding: 0,
-                },
-            ),
+                })
+            }
         }
+    }
+
+    /// Tracked commands use matching wire responses, not the legacy watermark.
+    fn enqueue_display_fenced<Req: IntoBytes + Immutable>(
+        &mut self,
+        command: Command,
+        data: Option<&[u8]>,
+        request: impl FnOnce(CtrlHeader) -> Req,
+    ) -> Result<crate::ControlToken, Error> {
+        let wire = self.wire_fence()?;
+        let req = request(CtrlHeader::with_fence(command, 0, wire));
+        let token = self.ctrl.enqueue_tracked(&mut self.transport, &req, data)?;
+        self.next_wire_fence = wire + 1;
+        Ok(token)
     }
 
     /// Take the terminal result once, or return `Ok(None)` if still pending.
@@ -933,49 +934,43 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
         segments: &[BlobMemory],
     ) -> Result<(), Error> {
         let (nr_entries, data) = encode_backing_segments(segments)?;
-        self.wait_display_resource(
-            &ResourceAttachBacking {
-                header: display_fence(Command::RESOURCE_ATTACH_BACKING)?,
-                resource_id,
-                nr_entries,
-            },
-            Some(&data),
-        )
+        let token =
+            self.enqueue_display_fenced(Command::RESOURCE_ATTACH_BACKING, Some(&data), |header| {
+                ResourceAttachBacking {
+                    header,
+                    resource_id,
+                    nr_entries,
+                }
+            })?;
+        self.wait_display_resource(token)
     }
 
     #[cfg(feature = "rdif")]
     pub(crate) fn detach_display_backing(&mut self, resource_id: u32) -> Result<(), Error> {
-        self.wait_display_resource(
-            &ResourceDetachBacking {
-                header: display_fence(Command::RESOURCE_DETACH_BACKING)?,
-                resource_id,
-                _padding: 0,
-            },
-            None,
-        )
+        let token =
+            self.enqueue_display_fenced(Command::RESOURCE_DETACH_BACKING, None, |header| {
+                ResourceDetachBacking {
+                    header,
+                    resource_id,
+                    _padding: 0,
+                }
+            })?;
+        self.wait_display_resource(token)
     }
 
     #[cfg(feature = "rdif")]
     pub(crate) fn unref_display_resource(&mut self, resource_id: u32) -> Result<(), Error> {
-        self.wait_display_resource(
-            &ResourceUnref {
-                header: display_fence(Command::RESOURCE_UNREF)?,
+        let token =
+            self.enqueue_display_fenced(Command::RESOURCE_UNREF, None, |header| ResourceUnref {
+                header,
                 resource_id,
                 _padding: 0,
-            },
-            None,
-        )
+            })?;
+        self.wait_display_resource(token)
     }
 
     #[cfg(feature = "rdif")]
-    fn wait_display_resource(
-        &mut self,
-        req: &(impl IntoBytes + Immutable),
-        data: Option<&[u8]>,
-    ) -> Result<(), Error> {
-        let token = self
-            .ctrl
-            .enqueue_tracked_with_data(&mut self.transport, req, data)?;
+    fn wait_display_resource(&mut self, token: crate::ControlToken) -> Result<(), Error> {
         self.ctrl_notify();
         loop {
             let progress = self.pump_completions();
@@ -1040,42 +1035,37 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
     /// return without the proof drain explicitly via
     /// [`VirtIoGpu::wait_idle`].
     pub fn resource_unref(&mut self, resource_id: u32) -> Result<u64, Error> {
-        let fence_id = self.alloc_fence()?;
-        self.enqueue_fenced(
+        let completion = self.enqueue_legacy(
             &ResourceUnref {
                 header: CtrlHeader::with_type(Command::RESOURCE_UNREF),
                 resource_id,
                 _padding: 0,
             },
             None,
-            fence_id,
+            None,
         )?;
         self.ctrl_notify();
-        Ok(fence_id)
+        Ok(completion)
     }
 
-    /// Enqueues a fire-and-forget command with a driver-local completion
-    /// token. Whether the *wire* header also carries the FENCE flag is the
-    /// caller's choice (encoded in the request it passes): the flag makes the
-    /// host delay its response until a host fence fires, while the token here
-    /// only drives the driver-side completion bookkeeping, which is fed by
-    /// the used-ring pop either way. On an enqueue failure the pre-allocated
-    /// fence id is retired immediately ([`ControlQueue::cancel_fence`]): a
-    /// fence the queue never saw would otherwise pin the contiguous
-    /// completion watermark forever.
-    fn enqueue_fenced<Req: zerocopy::IntoBytes + zerocopy::Immutable>(
+    /// Issues a local ticket only after acceptance. Commands with a wire
+    /// fence also consume the ID used to build the request, including when
+    /// accepted into the parking FIFO. Neither counter advances on rejection.
+    fn enqueue_legacy<Req: IntoBytes + Immutable>(
         &mut self,
         req: &Req,
         data: Option<&[u8]>,
-        fence_id: u64,
-    ) -> Result<(), Error> {
-        match self.ctrl.enqueue(&mut self.transport, req, data, fence_id) {
-            Ok(_) => Ok(()),
-            Err(error) => {
-                self.ctrl.cancel_fence(fence_id);
-                Err(error)
-            }
+        wire: Option<u64>,
+    ) -> Result<u64, Error> {
+        let completion = self.next_legacy_completion;
+        let next = completion.checked_add(1).ok_or(Error::Overflow)?;
+        self.ctrl
+            .enqueue(&mut self.transport, req, data, completion)?;
+        self.next_legacy_completion = next;
+        if let Some(wire) = wire {
+            self.next_wire_fence = wire + 1;
         }
+        Ok(completion)
     }
 
     // --- 3D (virgl) commands ---
@@ -1324,14 +1314,10 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
     /// dma_resv deferred destruction and returns without waiting).
     pub fn transfer_from_host_3d(&mut self, params: Transfer3d) -> Result<u64, Error> {
         self.require_virgl()?;
-        let fence_id = self.alloc_fence()?;
-        self.enqueue_fenced(
+        let wire = self.wire_fence()?;
+        let completion = self.enqueue_legacy(
             &CmdTransferHost3D {
-                header: CtrlHeader::with_fence(
-                    Command::TRANSFER_FROM_HOST_3D,
-                    params.ctx_id,
-                    fence_id,
-                ),
+                header: CtrlHeader::with_fence(Command::TRANSFER_FROM_HOST_3D, params.ctx_id, wire),
                 box_: params.box_,
                 offset: params.offset,
                 resource_id: params.resource_id,
@@ -1340,21 +1326,21 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
                 layer_stride: params.layer_stride,
             },
             None,
-            fence_id,
+            Some(wire),
         )?;
         self.ctrl_notify();
-        Ok(fence_id)
+        Ok(completion)
     }
 
     /// Submits a virgl command stream to a rendering context and returns the
-    /// fence id the host will signal.
+    /// driver-local completion ticket.
     ///
     /// `cmds` is the encoded stream produced by the Mesa virgl Gallium driver
     /// in userspace and is sent as a second buffer next to the `SUBMIT_3D`
     /// header. The submit is fire-and-forget: it returns as soon as the stream
     /// is enqueued, not when rendering has finished. The command carries
-    /// `VIRTIO_GPU_FLAG_FENCE` with the returned id, so the host pops the used
-    /// entry — and thus advances the fence high-water mark past the id — only
+    /// `VIRTIO_GPU_FLAG_FENCE` with a separate wire ID, so the host pops the used
+    /// entry corresponding to the local ticket only
     /// when the virgl fence fires, i.e. after the host finished decoding and
     /// executing the batch (Linux fences every EXECBUFFER; `virtio_gpu_init_submit`,
     /// virtgpu_submit.c). Block on [`VirtIoGpu::wait_fence`] (which also
@@ -1367,24 +1353,23 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
             return Err(Error::InvalidParam);
         }
         let size = u32::try_from(cmds.len()).map_err(|_| Error::Overflow)?;
-        let fence_id = self.alloc_fence()?;
+        let wire = self.wire_fence()?;
         let req = CmdSubmit3D {
-            header: CtrlHeader::with_fence(Command::SUBMIT_3D, ctx_id, fence_id),
+            header: CtrlHeader::with_fence(Command::SUBMIT_3D, ctx_id, wire),
             size,
             _padding: 0,
         };
         // Fire-and-forget: the popped response is dropped (the fence is the
         // completion signal), and the command stream is copied into a heap
         // box by the queue.
-        self.enqueue_fenced(&req, Some(cmds), fence_id)
-            .map(|_| fence_id)
+        self.enqueue_legacy(&req, Some(cmds), Some(wire))
     }
 
     /// Ring-aware variant of [`VirtIoGpu::submit_3d`] for contexts that
     /// declare command rings (venus and other ring-based capsets).
     ///
     /// The header sets `VIRTIO_GPU_FLAG_INFO_RING_IDX` next to the fence flag
-    /// so the host retires `fence_id` on the named ring's timeline
+    /// so the host retires the wire fence on the named ring's timeline
     /// (`virtio_gpu_fence_emit`). Semantics otherwise match
     /// [`VirtIoGpu::submit_3d`].
     pub fn submit_3d_ring(&mut self, ctx_id: u32, cmds: &[u8], ring_idx: u8) -> Result<u64, Error> {
@@ -1393,14 +1378,13 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
             return Err(Error::InvalidParam);
         }
         let size = u32::try_from(cmds.len()).map_err(|_| Error::Overflow)?;
-        let fence_id = self.alloc_fence()?;
+        let wire = self.wire_fence()?;
         let req = CmdSubmit3D {
-            header: CtrlHeader::with_fence_ring(Command::SUBMIT_3D, ctx_id, fence_id, ring_idx),
+            header: CtrlHeader::with_fence_ring(Command::SUBMIT_3D, ctx_id, wire, ring_idx),
             size,
             _padding: 0,
         };
-        self.enqueue_fenced(&req, Some(cmds), fence_id)
-            .map(|_| fence_id)
+        self.enqueue_legacy(&req, Some(cmds), Some(wire))
     }
 
     /// Maps a host-3D blob resource into the shared-memory window at
@@ -1690,6 +1674,9 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
                 return Err(Error::DeviceLost);
             }
         };
+        // The queue accepted the request. If it failed to return a used
+        // entry, the error path above stops this owner instead of reusing it.
+        self.next_wire_fence = fence_id + 1;
         let response = self.finish_request(used_len, fence_id)?;
         Ok((response, used_len))
     }
@@ -1725,7 +1712,7 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
         if req_len < size_of::<CtrlHeader>() {
             return Err(Error::InvalidParam);
         }
-        let fence_id = self.alloc_fence()?;
+        let fence_id = self.wire_fence()?;
         // Every synchronous operation reports synchronous completion. VirtIO
         // GPU may otherwise return a used response before host processing
         // ends.
@@ -1734,15 +1721,13 @@ impl<H: Hal, T: Transport> VirtIoGpu<H, T> {
         Ok((req_len, fence_id))
     }
 
-    /// Reserves the next monotonic fence id, shared by the blocking commands
-    /// and every fenced async submit so the two families can never alias.
-    fn alloc_fence(&mut self) -> Result<u64, Error> {
-        let fence_id = self.next_fence;
-        if fence_id >= FIRST_DISPLAY_FENCE {
-            return Err(Error::Overflow);
-        }
-        self.next_fence = fence_id + 1;
-        Ok(fence_id)
+    /// The classic virgl callback only reports a uint32_t. Keep even IDs
+    /// sent to the 64-bit context callback in this common per-device sequence.
+    /// The u64 counter can represent exhaustion without wrapping to zero.
+    fn wire_fence(&self) -> Result<u64, Error> {
+        u32::try_from(self.next_wire_fence)
+            .map(u64::from)
+            .map_err(|_| Error::Overflow)
     }
 
     fn check_fence_response(&self, used_len: usize, fence_id: u64) -> Result<CtrlHeader, Error> {
@@ -1796,15 +1781,6 @@ impl<H: Hal, T: Transport> Drop for VirtIoGpu<H, T> {
         // fence before releasing it (see [`VirtIoGpu::wait_fence`]).
         self.reset();
     }
-}
-
-// A controlq response is not necessarily terminal on an asynchronous
-// backend. Require a matching fence for every display state/access change.
-fn display_fence(command: Command) -> Result<CtrlHeader, Error> {
-    let id = NEXT_DISPLAY_FENCE
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-        .map_err(|_| Error::Overflow)?;
-    Ok(CtrlHeader::with_fence(command, 0, id))
 }
 
 fn encode_backing_segments(segments: &[BlobMemory]) -> Result<(u32, Vec<u8>), Error> {
