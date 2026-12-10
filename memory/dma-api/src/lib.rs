@@ -8,17 +8,21 @@ use core::{num::NonZeroUsize, ptr::NonNull};
 
 mod op;
 
+mod access;
 mod array;
 mod common;
 mod dbox;
 mod def;
+mod mapping;
 mod owned;
 mod pool;
 mod streaming;
 
+pub use access::{DmaAccessError, DmaAccessId, DmaAccessPool, DmaAccessRecord, DmaAccessState};
 pub use array::*;
 pub use dbox::*;
 pub use def::*;
+pub use mapping::{DmaCpuAccess, DmaMapping, DmaMappingBacking, DmaMemoryAccess};
 pub use op::DmaOp;
 pub use owned::*;
 pub use pool::*;
@@ -396,7 +400,7 @@ fn check_dma_range(
     if let Some(boundary) = constraints.boundary
         && size > 0
     {
-        let boundary = boundary as u64;
+        let boundary = boundary.max(1) as u64;
         let end = start + size.saturating_sub(1) as u64;
         if start / boundary != end / boundary {
             return Err(DmaError::BoundaryCross {
