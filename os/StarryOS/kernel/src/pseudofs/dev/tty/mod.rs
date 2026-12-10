@@ -18,12 +18,13 @@ use core::{
 
 use axfs_ng_vfs::{DeviceId, Location, NodeFlags, VfsError, VfsResult};
 use axpoll::{IoEvents, Pollable};
+use linux_raw_sys::general::{ONLCR, OPOST};
 use starry_signal::{SignalInfo, Signo};
 
 pub(crate) use self::pts::{DevPtsOptions, PtsInstance};
 use self::terminal::{
     Terminal, WindowSize,
-    ldisc::{LineDiscipline, ProcessMode, TtyConfig, TtyRead, TtyWrite, write_output_bytes},
+    ldisc::{LineDiscipline, ProcessMode, TtyConfig, TtyRead, TtyWrite},
     termios::{Termios, Termios2},
 };
 pub use self::{
@@ -260,12 +261,13 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
 
     fn write_at(&self, buf: &[u8], _offset: u64) -> VfsResult<usize> {
         if self.is_ptm {
-            self.writer.write(buf);
+            self.writer.write_nonblock(buf).map_err(VfsError::from)
         } else {
             let term = self.terminal.load_termios();
-            write_output_bytes(&self.writer, term.as_ref(), buf);
+            self.writer
+                .write_output_nonblock(term.as_ref(), buf)
+                .map_err(VfsError::from)
         }
-        Ok(buf.len())
     }
 
     fn ioctl(&self, current: &crate::task::UserTaskRef, cmd: u32, arg: usize) -> VfsResult<usize> {
@@ -465,7 +467,18 @@ fn apply_termios_update<W: TtyWrite>(
 impl<R: TtyRead, W: TtyWrite> Pollable for Tty<R, W> {
     fn poll(&self) -> IoEvents {
         let _ = self.writer.open();
-        let mut events = IoEvents::OUT | self.terminal.job_control.poll();
+        let min_out = if !self.is_ptm {
+            let term = self.terminal.load_termios();
+            if term.has_oflag(OPOST) && term.has_oflag(ONLCR) {
+                2
+            } else {
+                1
+            }
+        } else {
+            1
+        };
+        let mut events = self.terminal.job_control.poll();
+        events.set(IoEvents::OUT, self.writer.poll_write(min_out));
         if self.is_ptm || events.contains(IoEvents::IN) {
             events.set(IoEvents::IN, self.ldisc.lock().poll_read());
         }
@@ -485,6 +498,11 @@ impl<R: TtyRead, W: TtyWrite> Pollable for Tty<R, W> {
             let source = self.ldisc.lock().rx_poll_source();
             unsafe { sink.register_shared(&source, IoEvents::IN) };
         }
+        if events.contains(IoEvents::OUT)
+            && let Some(source) = self.writer.tx_poll_source()
+        {
+            unsafe { sink.register_shared(&source, IoEvents::OUT) };
+        }
     }
 
     unsafe fn register_exclusive(
@@ -503,6 +521,11 @@ impl<R: TtyRead, W: TtyWrite> Pollable for Tty<R, W> {
         if events.contains(IoEvents::IN) {
             let source = self.ldisc.lock().rx_poll_source();
             unsafe { sink.register_exclusive(&source, IoEvents::IN) };
+        }
+        if events.contains(IoEvents::OUT)
+            && let Some(source) = self.writer.tx_poll_source()
+        {
+            unsafe { sink.register_exclusive(&source, IoEvents::OUT) };
         }
     }
 }
