@@ -12,9 +12,11 @@ kernel_path = "/guest/linux/orangepi-5-plus"
 dtb_load_addr = 0x2_4000_0000
 cmdline = "root=/dev/mmcblk0p2 rw console=ttyS2,1500000 earlycon=uart8250,mmio32,0xfeb50000 cpuidle.off=1 rodata=off rootwait rootfstype=ext4 cma=128M"
 memory_regions = [
-  [0xb000_0000, 0x1000_0000, 0x7, 2],
-  [0xc000_0000, 0x3000_0000, 0x7, 2],
-  [0x2_4000_0000, 0x4000_0000, 0x7, 1],
+  # Allocate identity-mapped RAM in chunks that fit the board's RAM banks.
+  [0x2_4000_0000, 0x8000_0000, 0x7, 1],
+  [0x2_c000_0000, 0x8000_0000, 0x7, 1],
+  [0x3_4000_0000, 0x4000_0000, 0x7, 1],
+  [0x3_8000_0000, 0x4000_0000, 0x7, 1],
 ]
 
 [devices]
