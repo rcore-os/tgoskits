@@ -38,6 +38,7 @@ impl ArceosPreset {
 
 pub(crate) static PRESETS: &[&ArceosPreset] = &[
     &esp32s31::ESP32S31,
+    &esp32s31::ESP32S31_USPACE,
     &orangepi_5_plus::ORANGEPI_5_PLUS,
     &qemu_aarch64::QEMU_AARCH64,
     &qemu_loongarch64::QEMU_LOONGARCH64,
