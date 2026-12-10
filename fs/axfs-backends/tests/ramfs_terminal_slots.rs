@@ -4,8 +4,9 @@ use ax_runtime as _;
 use axfs_backends::memory::tmpfs;
 use axfs_ng_vfs::{
     AccessPolicy, AllowAllPolicy, CreateAttr, CreateSpec, Location, MountNamespace, Mountpoint,
-    NodePermission, TerminalSlotError, VfsError, VfsResult,
+    NodePermission, TerminalSlotError, UnmountKind, VfsDomain, VfsError, VfsResult,
 };
+use axfs_ramfs::{MemoryFs, MemoryKind};
 
 const ATTR: CreateAttr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 0, 0);
 
@@ -238,4 +239,123 @@ fn mounted_transient_shadow_survives_shared_directory_cache_clear() {
         VfsError::ResourceBusy,
         "a reclaimed shadow must not accept a new mount"
     );
+}
+
+#[test]
+fn terminal_create_protects_its_mount_lineage_and_cover_slots() {
+    let filesystem = tmpfs();
+    let root = Mountpoint::new_root(&filesystem).root_location();
+    let old_slot = root.create("old", CreateSpec::Directory, ATTR).unwrap();
+    let new_slot = root.create("new", CreateSpec::Directory, ATTR).unwrap();
+    let unrelated = root.create("other", CreateSpec::Directory, ATTR).unwrap();
+    let outer = old_slot.mount(&tmpfs()).unwrap().root_location();
+    let inner_slot = outer.create("inner", CreateSpec::Directory, ATTR).unwrap();
+    let inner = inner_slot.mount(&tmpfs()).unwrap().root_location();
+    let parent = inner.create("parent", CreateSpec::Directory, ATTR).unwrap();
+    let put_old = inner
+        .create("put-old", CreateSpec::Directory, ATTR)
+        .unwrap();
+    let namespace = MountNamespace::from_location(&root);
+    let incoming = tmpfs();
+    let create = |name| namespace.terminal_observation(&parent, name, None).unwrap();
+
+    let during_create = ParentPolicy(|_: &Location, _: NodePermission| {
+        assert_eq!(
+            outer.move_mount(&new_slot),
+            Err(VfsError::ResourceBusy),
+            "moving a mount ancestor escaped the terminal reservation",
+        );
+        assert_eq!(outer.detach_mount(), Err(VfsError::ResourceBusy));
+        assert_eq!(
+            root.mountpoint().pivot_mount(inner.mountpoint(), &put_old),
+            Err(VfsError::ResourceBusy),
+        );
+        assert_eq!(root.mount(&incoming).unwrap_err(), VfsError::ResourceBusy);
+        assert_eq!(parent.mount(&incoming).unwrap_err(), VfsError::ResourceBusy);
+        assert!(root.lookup_no_follow("old").unwrap().ptr_eq(&outer));
+        assert!(root.lookup_no_follow("new").unwrap().ptr_eq(&new_slot));
+        assert!(outer.lookup_no_follow("inner").unwrap().ptr_eq(&inner));
+        assert!(inner.lookup_no_follow("parent").unwrap().ptr_eq(&parent));
+        unrelated
+            .mount(&incoming)
+            .unwrap()
+            .root_location()
+            .unmount()?;
+        Ok(())
+    });
+    let installed = create("created")
+        .create_missing(ATTR, &during_create)
+        .unwrap();
+    assert!(
+        parent
+            .lookup_no_follow("created")
+            .unwrap()
+            .ptr_eq(&installed)
+    );
+    drop(installed);
+
+    let plan = inner
+        .mountpoint()
+        .plan_unmount(UnmountKind::Normal)
+        .unwrap();
+    assert_eq!(
+        create("too-late")
+            .create_missing(ATTR, &AllowAllPolicy)
+            .unwrap_err(),
+        TerminalSlotError::Reobserve,
+    );
+    assert!(matches!(
+        parent.lookup_no_follow("too-late"),
+        Err(VfsError::NotFound)
+    ));
+    drop(plan);
+    create("after-plan")
+        .create_missing(ATTR, &AllowAllPolicy)
+        .unwrap();
+    outer.move_mount(&new_slot).unwrap();
+    assert!(root.lookup_no_follow("new").unwrap().ptr_eq(&outer));
+    outer.detach_mount().unwrap();
+}
+
+#[test]
+fn terminal_receiver_conflict_does_not_publish_a_propagated_mount() {
+    // Propagation still checks topology changes during its unlocked lookup.
+    // Give this test its own domain so a busy result cannot come from another test.
+    let domain = VfsDomain::new();
+    let ramfs = || {
+        MemoryFs::create_with_ordered_names(&domain, MemoryKind::Ramfs, |_, _| {
+            unreachable!("the propagation test creates only directories")
+        })
+        .0
+    };
+    let source = Mountpoint::new_root(&ramfs()).root_location();
+    let receiver = Mountpoint::new_root(&ramfs()).root_location();
+    let selected = receiver
+        .create("slot", CreateSpec::Directory, ATTR)
+        .unwrap();
+    source.mountpoint().set_shared();
+    receiver
+        .mountpoint()
+        .join_shared_group(source.mountpoint())
+        .unwrap();
+    let namespace = MountNamespace::from_location(&receiver);
+    let filesystem = ramfs();
+    let during_pin = ParentPolicy(|_: &Location, _: NodePermission| {
+        assert_eq!(
+            source.mount(&filesystem).unwrap_err(),
+            VfsError::ResourceBusy,
+            "a protected receiver must reject the whole propagation",
+        );
+        assert!(!source.is_mountpoint());
+        assert!(!receiver.is_mountpoint());
+        Ok(())
+    });
+    namespace
+        .terminal_observation(&receiver, "slot", Some(&selected))
+        .unwrap()
+        .pin_existing(&during_pin)
+        .unwrap();
+    source.mount(&filesystem).unwrap();
+    assert!(source.is_mountpoint());
+    assert!(receiver.is_mountpoint());
 }

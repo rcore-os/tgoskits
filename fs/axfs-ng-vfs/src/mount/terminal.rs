@@ -2,7 +2,9 @@
 
 use alloc::sync::Arc;
 
-use super::{Location, MountNamespace, PinnedLocation, TopologyUpdate};
+use super::{
+    Location, MountNamespace, PinnedLocation, TopologyUpdate, admission::TerminalRelations,
+};
 use crate::{
     AccessPolicy, CreateAttr, NodePermission, VfsError, VfsResult, node::SlotReservation,
     path::ValidatedName,
@@ -27,8 +29,8 @@ pub enum TerminalSlotError {
 /// act. The namespace, parent, and expected object cannot be substituted
 /// when consuming it. Only an ordered, cacheable backing slot is supported.
 ///
-/// This is not scoped path admission: it does not certify earlier ancestors,
-/// mount crossings, or process paths. An existing observation on a different
+/// Admission protects the selected physical mount lineage, not a prior walk,
+/// dentry ancestors, or process paths. An existing observation on a different
 /// mount than its parent is not supported.
 pub struct TerminalObservation<'a> {
     namespace: &'a MountNamespace,
@@ -67,8 +69,9 @@ impl TerminalObservation<'_> {
     ) -> Result<PinnedLocation, TerminalSlotError> {
         let expected = self.expected.ok_or(VfsError::InvalidInput)?;
         let _slot = self.reserve()?;
+        let (pin, _relations) = self.pin_visible(expected)?;
         policy.check_access(self.parent, NodePermission::from_bits_truncate(0o1))?;
-        self.pin_visible(expected)
+        Ok(pin)
     }
 
     /// Creates a regular file only if the observed missing slot is still
@@ -77,8 +80,8 @@ impl TerminalObservation<'_> {
     ///
     /// Checks mount visibility and reserves VFS write access to the mount
     /// and its superblock through backend completion and name publication.
-    /// This does not exclude subsequent mount topology changes. The returned
-    /// object is pinned without a post-create lookup.
+    /// Protects the selected mount lineage and endpoint cover slots through
+    /// publication. The returned object is pinned without a post-create lookup.
     pub fn create_missing(
         self,
         attr: CreateAttr,
@@ -88,8 +91,8 @@ impl TerminalObservation<'_> {
             return Err(VfsError::InvalidInput.into());
         }
         let slot = self.reserve()?;
+        let (parent_pin, _relations) = self.pin_visible(self.parent)?;
         policy.check_access(self.parent, NodePermission::from_bits_truncate(0o3))?;
-        let parent_pin = self.pin_visible(self.parent)?;
         let installed = slot.create_regular(self.parent, attr)?;
         installed.status.map_err(TerminalSlotError::Committed)?;
         Ok(PinnedLocation {
@@ -122,27 +125,24 @@ impl TerminalObservation<'_> {
             .ok_or(TerminalSlotError::Reobserve)
     }
 
-    fn pin_visible(&self, location: &Location) -> Result<PinnedLocation, TerminalSlotError> {
+    fn pin_visible(
+        &self,
+        location: &Location,
+    ) -> Result<(PinnedLocation, TerminalRelations), TerminalSlotError> {
         let mount = location.mountpoint();
-        let (visible_parent, visible);
+        let relations;
+        let pin;
         let mut topology = TopologyUpdate::new(mount.domain());
-        let root = topology.pin_lineage(mount).unwrap_or_else(|| mount.clone());
-        // The transaction retains lineage owners until the lock is released.
-        let namespace_root = self.namespace.root_mount();
-        topology.keep_mount(&namespace_root);
-        if !Arc::ptr_eq(&root, &namespace_root) {
-            return Err(TerminalSlotError::Reobserve);
-        }
-        visible_parent = self.parent.clone().resolve_mountpoint();
-        if !visible_parent.ptr_eq(self.parent) {
-            return Err(TerminalSlotError::Reobserve);
-        }
-        visible = location.clone().resolve_mountpoint();
-        if !visible.ptr_eq(location) {
-            return Err(TerminalSlotError::Reobserve);
-        }
-        let pin = PinnedLocation::new_locked(location.clone())?;
+        relations = TerminalRelations::acquire_locked(
+            self.namespace,
+            self.parent,
+            self.name.as_str(),
+            self.expected,
+            &mut topology,
+        )?
+        .ok_or(TerminalSlotError::Reobserve)?;
+        pin = PinnedLocation::new_locked(location.clone())?;
         drop(topology);
-        Ok(pin)
+        Ok((pin, relations))
     }
 }

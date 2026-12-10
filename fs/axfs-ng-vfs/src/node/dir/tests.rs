@@ -10,8 +10,9 @@ use hashbrown::HashMap;
 
 use super::*;
 use crate::{
-    AllowAllPolicy, FileNode, FilesystemOps, Metadata, MetadataUpdate, MountFlags, MountNamespace,
-    Mountpoint, Reference, StatFs, TerminalSlotError, VfsDomain,
+    AccessPolicy, AllowAllPolicy, FileNode, Filesystem, FilesystemOps, Location, Metadata,
+    MetadataUpdate, MountFlags, MountNamespace, Mountpoint, Reference, StatFs, TerminalSlotError,
+    VfsDomain,
     tree::{DirSchema, SimpleDir, SimpleFile, SimpleFs},
 };
 
@@ -187,22 +188,7 @@ fn terminal_create_arbitrates_readonly_publication_through_completion() {
         SimpleDir::new_maker(fs, Arc::new(DirSchema::new()))
     });
     let before_completion = Arc::new(RawSpinLock::new(None));
-    let filesystem = SimpleFs::new_with(&domain, "ordered".into(), 0, {
-        let before_completion = before_completion.clone();
-        move |fs| {
-            Arc::new(move |parent| {
-                Arc::new(ScriptedDirectory {
-                    ordered_create: Some(OrderedCreate {
-                        fs: fs.clone(),
-                        parent,
-                        names: Arc::new(Mutex::new(())),
-                        before_completion: before_completion.clone(),
-                    }),
-                    ..Default::default()
-                })
-            })
-        }
-    });
+    let filesystem = ordered_filesystem(&domain, before_completion.clone());
     let anchor = Mountpoint::new_root(&anchor_fs).root_location();
     let root = anchor.mount(&filesystem).unwrap().root_location();
     let alias_anchor = Mountpoint::new_root(&anchor_fs).root_location();
@@ -216,6 +202,7 @@ fn terminal_create_arbitrates_readonly_publication_through_completion() {
         let alias = alias.clone();
         let filesystem = filesystem.clone();
         move || {
+            assert_eq!(root.detach_mount(), Err(VfsError::ResourceBusy));
             assert_eq!(
                 alias.mountpoint().set_filesystem_readonly(true),
                 Err(VfsError::ResourceBusy),
@@ -280,6 +267,112 @@ fn terminal_create_arbitrates_readonly_publication_through_completion() {
         .create_missing(attr, &AllowAllPolicy)
         .unwrap();
     assert!(root.lookup_no_follow("rejected").unwrap().ptr_eq(&created));
+    root.detach_mount().unwrap();
+}
+
+#[test]
+fn fresh_attachment_and_terminal_admission_exclude_each_other_before_backend_preparation() {
+    let domain = VfsDomain::new();
+    let filesystem = ordered_filesystem(&domain, Arc::new(RawSpinLock::new(None)));
+    let root = Mountpoint::new_root(&filesystem).root_location();
+    let namespace = MountNamespace::from_location(&root);
+    let attr = CreateAttr::new(NodePermission::default(), 0, 0);
+    let file = root.create("file", CreateSpec::Regular, attr).unwrap();
+    let backend = Arc::new(AttachmentBackend {
+        filesystem: filesystem.clone(),
+        on_root: Box::new({
+            let namespace = namespace.clone();
+            let root = root.clone();
+            move || {
+                let created = namespace
+                    .terminal_observation(&root, "too-late", None)
+                    .unwrap()
+                    .create_missing(attr, &AllowAllPolicy);
+                assert_eq!(created.unwrap_err(), TerminalSlotError::Reobserve);
+                assert!(matches!(
+                    root.lookup_no_follow("too-late"),
+                    Err(VfsError::NotFound)
+                ));
+                assert!(!root.is_mountpoint());
+            }
+        }),
+        preparations: AtomicUsize::new(0),
+    });
+    let incoming = Filesystem::new(&domain, backend.clone());
+    let policy = CheckParent(|| {
+        assert_eq!(root.mount(&incoming).unwrap_err(), VfsError::ResourceBusy);
+        assert_eq!(backend.preparations.load(Ordering::Relaxed), 0);
+    });
+    namespace
+        .terminal_observation(&root, "file", Some(&file))
+        .unwrap()
+        .pin_existing(&policy)
+        .unwrap();
+    let mounted = root.mount(&incoming).unwrap();
+    assert!(
+        root.clone()
+            .resolve_mountpoint()
+            .ptr_eq(&mounted.root_location())
+    );
+    assert_eq!(backend.preparations.load(Ordering::Relaxed), 1);
+}
+
+struct CheckParent<F>(F);
+
+impl<F: Fn()> AccessPolicy for CheckParent<F> {
+    fn check_access(&self, _: &Location, _: NodePermission) -> VfsResult<()> {
+        (self.0)();
+        Ok(())
+    }
+
+    fn check_sticky_delete(&self, _: &Location, _: &Location) -> VfsResult<()> {
+        unreachable!("terminal pin only checks search")
+    }
+
+    fn check_hard_link(&self, _: &Location) -> VfsResult<()> {
+        unreachable!("terminal pin only checks search")
+    }
+}
+
+struct AttachmentBackend {
+    filesystem: Filesystem,
+    on_root: Box<dyn Fn() + Send + Sync>,
+    preparations: AtomicUsize,
+}
+
+impl FilesystemOps for AttachmentBackend {
+    fn name(&self) -> &str {
+        self.filesystem.name()
+    }
+
+    fn root_dir(&self) -> DirEntry {
+        self.preparations.fetch_add(1, Ordering::Relaxed);
+        (self.on_root)();
+        self.filesystem.root_dir()
+    }
+
+    fn stat(&self) -> VfsResult<StatFs> {
+        self.filesystem.stat()
+    }
+}
+
+fn ordered_filesystem(
+    domain: &Arc<VfsDomain>,
+    before_completion: Arc<RawSpinLock<Option<CreateCompletion>>>,
+) -> Filesystem {
+    SimpleFs::new_with(domain, "ordered".into(), 0, move |fs| {
+        Arc::new(move |parent| {
+            Arc::new(ScriptedDirectory {
+                ordered_create: Some(OrderedCreate {
+                    fs: fs.clone(),
+                    parent,
+                    names: Arc::new(Mutex::new(())),
+                    before_completion: before_completion.clone(),
+                }),
+                ..Default::default()
+            })
+        })
+    })
 }
 
 fn fixture() -> (Arc<DirNode>, Arc<ScriptedDirectory>) {
