@@ -376,6 +376,16 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> VirtIoGpuDevice<H, T> {
             .min()
     }
 
+    /// Whether the task owner must service display work without relying on
+    /// an IRQ. Initial loss publication and unconfirmed reset both need work
+    /// even if the failing command never entered the display queue.
+    pub fn display_has_deferred_work(&self) -> bool {
+        self.transactions.as_ref().is_some_and(|engine| {
+            self.display_work_deadline_ns().is_some()
+                || (self.lost && (!engine.reported_lost || !self.raw.is_reset()))
+        })
+    }
+
     /// Ends admission for the transactional face. Run display service to
     /// publish pending outcomes, attempt reset, and retire proven uses.
     pub fn request_display_stop(&mut self) -> Result<(), DisplayError> {

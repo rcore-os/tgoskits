@@ -93,7 +93,7 @@ impl<H: virtio_drivers::Hal + 'static, T: Transport + Send + 'static> GraphicsOw
     }
 
     fn native_display_work_pending(&self) -> bool {
-        self.device.display_work_deadline_ns().is_some()
+        self.device.display_has_deferred_work()
     }
 
     fn allocate_display_mapping(

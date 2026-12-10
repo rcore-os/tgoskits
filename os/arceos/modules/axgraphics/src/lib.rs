@@ -387,6 +387,12 @@ pub fn has_gpu() -> bool {
         .is_some_and(|owner| owner.default_render.is_some())
 }
 
+/// Identity of the selected rendering registration, without opening an
+/// unrelated display device or relying on enumeration order.
+pub fn default_render_id() -> Option<DeviceId> {
+    GRAPHICS.get()?.default_render
+}
+
 /// Whether the active GPU exposes a display controller with output slots.
 /// A boot framebuffer is optional and does not determine KMS capability.
 pub fn has_display_controller() -> bool {

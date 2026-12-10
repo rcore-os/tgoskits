@@ -108,9 +108,9 @@ impl<H: Hal + 'static, T: Transport + Send + 'static> VirtIoGpuDevice<H, T> {
         let resource = self.resources.get(&key).ok_or(DisplayError::InvalidImage)?;
         let image = resource_image(key, resource, layout)?;
         let engine = self.transactions.as_mut().expect("validated display face");
-        if engine.holds_resource(key)
-            || engine.images.len() + engine.image_jobs.len() >= IMPORT_LIMIT
-        {
+        // Framebuffers may present different valid layouts of one backing
+        // resource. Each view is checked and tracked independently.
+        if engine.images.len() + engine.image_jobs.len() >= IMPORT_LIMIT {
             return Err(DisplayError::Busy);
         }
         let id = DisplayImageId::new(new_token().map_err(|_| DisplayError::OutOfMemory)?.get());

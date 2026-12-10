@@ -272,6 +272,12 @@ impl DisplaySession {
         self.id
     }
 
+    /// Checks for a confirmed whole-device stop, even after operation loss.
+    /// Losing a device or timing out a waiter does not set this result.
+    pub fn is_stopped(&self) -> bool {
+        self.owner.control.lock().device.native_display_stopped()
+    }
+
     pub fn snapshot(&self) -> Result<(DisplayTopology, DisplayState), DisplayError> {
         let mut runtime = self.owner.control.lock();
         runtime.session_events()?;
