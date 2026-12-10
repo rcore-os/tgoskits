@@ -657,6 +657,13 @@ impl DirNode {
         self.ordered_names.is_some()
     }
 
+    pub(crate) fn shares_ordered_gate(&self, other: &Self) -> bool {
+        self.ordered_names
+            .as_ref()
+            .zip(other.ordered_names.as_ref())
+            .is_some_and(|(ours, theirs)| Arc::ptr_eq(ours, theirs))
+    }
+
     // Ordered publication for native backends only. Unmigrated backends may recurse
     // into VFS operations and must not take this lock around their callbacks.
     fn lock_names(&self) -> Option<MutexGuard<'_, ()>> {

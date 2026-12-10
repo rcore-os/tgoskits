@@ -6,7 +6,7 @@ use super::{
     Arc, HashMap, Location, MountAnchor, MountNamespace, Mountpoint, ReferenceKey,
     TerminalAncestor, TerminalSlotError, TopologyUpdate, Vec,
 };
-use crate::{DentryId, VfsError, VfsResult};
+use crate::{DentryId, DentryPosition, VfsError, VfsResult};
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) enum CoverSlot {
@@ -21,6 +21,61 @@ impl CoverSlot {
             .zip(anchor.name())
             .map(|(parent, name)| Self::Name(parent, name.into()));
         core::iter::once(Self::Entry(anchor.key().clone())).chain(name)
+    }
+}
+
+/// The direct cover slots of a selected non-mount-root backing directory.
+/// Neither the slot keys nor the absence check follow a covering mount.
+pub(super) struct TerminalStartCover {
+    entry: DentryId,
+    directory: DentryId,
+    name: Arc<str>,
+}
+
+impl TerminalStartCover {
+    pub(super) fn from_position(
+        start: &Location,
+        position: &DentryPosition,
+    ) -> Result<Self, TerminalSlotError> {
+        if start.is_root_of_mount() || !start.entry().has_ordered_backing_binding() {
+            return Err(TerminalSlotError::Unsupported);
+        }
+        let DentryPosition::Linked { parent, name } = position else {
+            return Err(TerminalSlotError::Reobserve);
+        };
+        let directory = start
+            .entry()
+            .as_dir()
+            .map_err(TerminalSlotError::Rejected)?;
+        // A reservation in start excludes changes to start's own binding
+        // only if its enclosing directory uses the same ordered gate.
+        if !parent
+            .as_dir()
+            .is_ok_and(|parent| directory.shares_ordered_gate(parent))
+        {
+            return Err(TerminalSlotError::Unsupported);
+        }
+        Ok(Self {
+            entry: start.entry().id(),
+            directory: parent.id(),
+            name: name.clone(),
+        })
+    }
+
+    pub(super) fn is_covered_locked(&self, mount: &Mountpoint) -> bool {
+        let children = mount.children.lock();
+        children.contains_key(&ReferenceKey::Entry(self.entry))
+            || children.contains_key(&ReferenceKey::LegacySlot(
+                Some(self.directory),
+                self.name.clone(),
+            ))
+    }
+
+    fn into_slots(self) -> [CoverSlot; 2] {
+        [
+            CoverSlot::Entry(ReferenceKey::Entry(self.entry)),
+            CoverSlot::Name(self.directory, self.name),
+        ]
     }
 }
 
@@ -100,6 +155,7 @@ impl TerminalRelations {
         name: &str,
         expected: Option<&Location>,
         ancestors: &[TerminalAncestor<'_>],
+        start_cover: Option<TerminalStartCover>,
         topology: &mut TopologyUpdate<'_>,
     ) -> Result<Self, TerminalSlotError> {
         let root = namespace.root_mount();
@@ -157,6 +213,13 @@ impl TerminalRelations {
                 return Err(TerminalSlotError::Reobserve);
             }
             current = containing;
+        }
+
+        if let Some(start_cover) = start_cover {
+            if start_cover.is_covered_locked(mount) {
+                return Err(TerminalSlotError::Reobserve);
+            }
+            covers.extend(start_cover.into_slots().map(|slot| (mount.clone(), slot)));
         }
 
         let terminal_name: Arc<str> = name.into();

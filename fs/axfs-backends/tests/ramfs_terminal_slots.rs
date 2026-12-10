@@ -4,8 +4,9 @@ use ax_runtime as _;
 use axfs_backends::memory::tmpfs;
 use axfs_ng_vfs::{
     AccessPolicy, AllowAllPolicy, CreateAttr, CreateSpec, DetachedMount, Location, MountNamespace,
-    MountOptions, Mountpoint, NodePermission, ObservedUnlinkError, TerminalAncestor,
-    TerminalSlotError, UnlinkOutcome, UnmountKind, VfsDomain, VfsError, VfsResult,
+    MountOptions, Mountpoint, NodePermission, ObservedUnlinkError, PinnedLocation,
+    TerminalAncestor, TerminalSlotError, UnlinkOutcome, UnmountKind, VfsDomain, VfsError,
+    VfsResult,
 };
 use axfs_ramfs::{MemoryFs, MemoryKind};
 
@@ -210,6 +211,136 @@ fn terminal_ancestor_chain_reserves_backing_slots_and_mount_covers() {
         Err(TerminalSlotError::Unsupported)
     ));
     cover.detach_mount().unwrap();
+}
+
+#[test]
+fn terminal_selected_start_reserves_its_binding_and_direct_cover() {
+    let root = Mountpoint::new_root(&tmpfs()).root_location();
+    let parent = root.create("parent", CreateSpec::Directory, ATTR).unwrap();
+    let start = parent.create("start", CreateSpec::Directory, ATTR).unwrap();
+    let replacement = parent
+        .create("replacement", CreateSpec::Directory, ATTR)
+        .unwrap();
+    let alias_slot = root.create("alias", CreateSpec::Directory, ATTR).unwrap();
+    let alias = alias_slot
+        .bind_mount(&parent, false)
+        .unwrap()
+        .root_location();
+    assert!(
+        alias
+            .lookup_no_follow("start")
+            .unwrap()
+            .entry()
+            .ptr_eq(start.entry())
+    );
+    let pin = PinnedLocation::new(start.clone()).unwrap();
+    let namespace = MountNamespace::from_location(&root);
+    let observed = namespace.observe_terminal_start(&pin).unwrap();
+    let incoming = tmpfs();
+    let no_policy = ParentPolicy(|_: &Location, _: NodePermission| {
+        panic!("an invalid logical start cannot reach policy")
+    });
+
+    assert!(matches!(
+        namespace
+            .terminal_observation(&parent, "wrong-parent", None)
+            .unwrap()
+            .with_observed_start(observed, &[])
+            .create_missing(ATTR, &no_policy),
+        Err(TerminalSlotError::Reobserve)
+    ));
+    assert!(matches!(
+        parent.lookup_no_follow("wrong-parent"),
+        Err(VfsError::NotFound)
+    ));
+
+    // The start is still empty when policy runs. An overwrite through the
+    // bind alias must be blocked by the reservation, not by directory contents.
+    let during_empty = ParentPolicy(|directory: &Location, mask: NodePermission| {
+        assert!(directory.ptr_eq(&start));
+        assert_eq!(mask.bits(), 0o3);
+        assert_eq!(
+            alias.rename("replacement", &alias, "start"),
+            Err(VfsError::ResourceBusy)
+        );
+        assert_eq!(
+            alias.rename("start", &alias, "moved"),
+            Err(VfsError::ResourceBusy)
+        );
+        assert_eq!(start.mount(&incoming).unwrap_err(), VfsError::ResourceBusy);
+        assert!(
+            alias
+                .lookup_no_follow("replacement")
+                .unwrap()
+                .entry()
+                .ptr_eq(replacement.entry())
+        );
+        Ok(())
+    });
+    let created = namespace
+        .terminal_observation(&start, "direct", None)
+        .unwrap()
+        .with_observed_start(observed, &[])
+        .create_missing(ATTR, &during_empty)
+        .unwrap();
+    assert!(start.lookup_no_follow("direct").unwrap().ptr_eq(&created));
+    assert!(parent.lookup_no_follow("start").unwrap().ptr_eq(&start));
+
+    let child = start.create("child", CreateSpec::Directory, ATTR).unwrap();
+    let edges = [TerminalAncestor::lookup(&start, "child").unwrap()];
+    // An earlier rename of the exact selected object does not change the
+    // logical root, and admission must not resolve its old spelling.
+    parent.rename("start", &parent, "moved").unwrap();
+    parent.create("start", CreateSpec::Directory, ATTR).unwrap();
+    let during_descent = ParentPolicy(|directory: &Location, _: NodePermission| {
+        assert!(directory.ptr_eq(&child));
+        assert_eq!(start.mount(&incoming).unwrap_err(), VfsError::ResourceBusy);
+        assert_eq!(
+            alias.rename("moved", &alias, "elsewhere"),
+            Err(VfsError::ResourceBusy)
+        );
+        Ok(())
+    });
+    let created = namespace
+        .terminal_observation(&child, "nested", None)
+        .unwrap()
+        .with_observed_start(observed, &edges)
+        .create_missing(ATTR, &during_descent)
+        .unwrap();
+    assert!(child.lookup_no_follow("nested").unwrap().ptr_eq(&created));
+    assert!(parent.lookup_no_follow("moved").unwrap().ptr_eq(&start));
+    assert!(matches!(
+        parent
+            .lookup_no_follow("start")
+            .unwrap()
+            .lookup_no_follow("child"),
+        Err(VfsError::NotFound)
+    ));
+
+    let cover = start.mount(&incoming).unwrap().root_location();
+    assert!(matches!(
+        namespace.observe_terminal_start(&pin),
+        Err(TerminalSlotError::Unsupported)
+    ));
+    for (directory, chain) in [(&start, &[][..]), (&child, &edges[..])] {
+        assert!(matches!(
+            namespace
+                .terminal_observation(directory, "covered", None)
+                .unwrap()
+                .with_observed_start(observed, chain)
+                .create_missing(ATTR, &no_policy),
+            Err(TerminalSlotError::Reobserve)
+        ));
+        assert!(matches!(
+            directory.lookup_no_follow("covered"),
+            Err(VfsError::NotFound)
+        ));
+    }
+    assert!(matches!(
+        cover.lookup_no_follow("covered"),
+        Err(VfsError::NotFound)
+    ));
+    cover.unmount().unwrap();
 }
 
 #[test]
