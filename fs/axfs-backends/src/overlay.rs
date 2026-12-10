@@ -29,13 +29,16 @@ use axfs_ng_vfs::{
     CreateAttr, CreateSpec, DeviceId, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
     DirectoryCursor, FileNode, FileRangeOperation, Filesystem, FilesystemMountLease, FilesystemOps,
     Location, Metadata, MetadataUpdate, MountConfigContext, MountParameter, MountRequest,
-    NodeFlags, NodeOps, NodePermission, NodeType, ObservedUnlinkError, Reference, RegularFileOps,
-    RenameCommit, RenameOptions, RenameReport, RenameSlotEffect, StatFs, UnlinkOutcome, VfsDomain,
-    VfsError, VfsResult, WeakDirEntry, XattrOps, XattrSetMode, tree::dummy_stat_fs,
+    NamespaceMutex, NodeFlags, NodeOps, NodePermission, NodeType, ObservedUnlinkError, Reference,
+    RegularFileOps, RenameCommit, RenameOptions, RenameReport, RenameSlotEffect, StatFs,
+    UnlinkOutcome, VfsDomain, VfsError, VfsResult, WeakDirEntry, XattrOps, XattrSetMode,
+    tree::dummy_stat_fs,
 };
 
 mod backing;
 use backing::{BackingState, CopyTicket, RootBindings, ordered_dir, ordered_regular_binding};
+mod layers;
+use layers::LayerSet;
 
 const COPY_BUF_SIZE: usize = 4096;
 const OVERLAY_MAGIC: u32 = 0x794c7630;
@@ -172,6 +175,33 @@ fn unescape_layer(value: &str) -> VfsResult<String> {
 
 /// Build an overlay filesystem from resolved lower, upper, and work dirs.
 fn new_overlayfs(domain: &Arc<VfsDomain>, options: OverlayOptions) -> VfsResult<Filesystem> {
+    build_overlayfs(domain, options, None)
+}
+
+/// Creates a flat, opaque overlay on privately owned tmpfs layers.
+///
+/// Inputs seed ordinary files, not externally owned layer handles. The
+/// fixed opaque upper root hides the single lower tree, and no native
+/// backing handles are returned. This mode is not selected by mount options.
+pub fn private_opaque_tmpfs(
+    lower_files: &[(&str, &[u8])],
+    upper_files: &[(&str, &[u8])],
+) -> VfsResult<Filesystem> {
+    let layers = LayerSet::private_opaque_tmpfs(lower_files, upper_files)?;
+    let domain = layers.upper.mountpoint().domain().clone();
+    let options = OverlayOptions {
+        lower_dirs: alloc::vec![layers.lower.clone()],
+        upper_dir: Some(layers.upper.clone()),
+        work_dir: Some(layers.work.clone()),
+    };
+    build_overlayfs(&domain, options, Some(layers))
+}
+
+fn build_overlayfs(
+    domain: &Arc<VfsDomain>,
+    options: OverlayOptions,
+    private: Option<LayerSet>,
+) -> VfsResult<Filesystem> {
     if options.lower_dirs.is_empty() {
         return Err(VfsError::InvalidInput);
     }
@@ -183,7 +213,8 @@ fn new_overlayfs(domain: &Arc<VfsDomain>, options: OverlayOptions) -> VfsResult<
                 && !work.is_descendant_of(upper) => {}
         _ => return Err(VfsError::InvalidInput),
     }
-    let share_root = options.lower_dirs.len() == 1
+    let share_root = private.is_none()
+        && options.lower_dirs.len() == 1
         && ordered_dir(&options.lower_dirs[0])
         && options.upper_dir.as_ref().is_some_and(ordered_dir)
         && options.work_dir.as_ref().is_some_and(ordered_dir);
@@ -193,6 +224,7 @@ fn new_overlayfs(domain: &Arc<VfsDomain>, options: OverlayOptions) -> VfsResult<
         work_dir: options.work_dir,
         root: RawSpinLock::new(None),
         copy_up: Mutex::new(()),
+        private,
         share_root,
         root_bindings: Mutex::new(RootBindings::default()),
     });
@@ -218,6 +250,9 @@ impl FilesystemMountLease for OverlayMountLease {}
 /// Returns the backing entry for a caller that needs an OS-specific open capability.
 pub fn backing_entry(entry: &DirEntry) -> Option<DirEntry> {
     let overlay = entry.downcast::<OverlayFile>().ok()?;
+    if overlay.fs.private.is_some() {
+        return None;
+    }
     let backing = overlay.observed_backing()?;
     Some(backing.entry().clone())
 }
@@ -229,6 +264,7 @@ struct OverlayFs {
     // root_dir() may be called from VFS mount paths with preemption disabled.
     root: RawSpinLock<Option<WeakDirEntry>>,
     copy_up: Mutex<()>,
+    private: Option<LayerSet>,
     share_root: bool,
     root_bindings: Mutex<RootBindings>,
 }
@@ -866,11 +902,14 @@ impl OverlayDir {
     }
 
     fn ensure_no_visible_entry(&self, name: &str) -> VfsResult<()> {
+        if self.fs.private.is_some() && name == OPAQUE_MARKER_NAME {
+            return Err(VfsError::OperationNotSupported);
+        }
         match self.lookup_upper_child(name)? {
             UpperLookup::Present(_) => Err(VfsError::AlreadyExists),
             UpperLookup::Whiteout => Ok(()),
             UpperLookup::Missing => {
-                if lookup_lower(&self.lower_dirs, name)?.is_some() {
+                if self.fs.private.is_none() && lookup_lower(&self.lower_dirs, name)?.is_some() {
                     return Err(VfsError::AlreadyExists);
                 }
                 Ok(())
@@ -908,6 +947,40 @@ impl OverlayDir {
         }
         let lower = lookup_lower(&self.lower_dirs, name)?.ok_or(VfsError::NotFound)?;
         self.build_entry(name, None, Some(lower))
+    }
+
+    fn unlink_private(&self, layers: &LayerSet, name: &str, is_dir: bool) -> UnlinkOutcome {
+        if name == OPAQUE_MARKER_NAME {
+            return UnlinkOutcome::Unchanged(VfsError::NotFound);
+        }
+        let upper = match lookup_visible_upper(&layers.upper, name) {
+            Ok(Some(entry)) => entry,
+            Ok(None) => return UnlinkOutcome::Unchanged(VfsError::NotFound),
+            Err(error) => return UnlinkOutcome::Unchanged(error),
+        };
+        match layers.upper.unlink_observed(name, upper.entry(), is_dir) {
+            Ok(outcome) => outcome,
+            Err(ObservedUnlinkError::Rejected(error)) => UnlinkOutcome::Unchanged(error),
+            Err(ObservedUnlinkError::Unsupported | ObservedUnlinkError::Reobserve) => {
+                UnlinkOutcome::Unchanged(VfsError::BadState)
+            }
+        }
+    }
+
+    fn rename_private(
+        &self,
+        layers: &LayerSet,
+        from: &str,
+        dst: &DirNode,
+        to: &str,
+        options: RenameOptions,
+        publish: &mut dyn FnMut(RenameCommit),
+    ) -> VfsResult<()> {
+        let dst = dst.downcast::<Self>()?;
+        if !Arc::ptr_eq(&self.fs, &dst.fs) {
+            return Err(VfsError::CrossesDevices);
+        }
+        layers.rename(from, to, options, publish)
     }
 }
 
@@ -967,6 +1040,12 @@ impl XattrOps for OverlayDir {
 }
 
 impl DirNodeOps for OverlayDir {
+    fn ordered_namespace(&self) -> Option<&Arc<NamespaceMutex<()>>> {
+        // The private flat overlay calls only its owned, non-reentrant tmpfs
+        // while this filesystem-local gate is held.
+        self.fs.private.as_ref().map(|layers| &layers.order)
+    }
+
     fn map_extents(
         &self,
         offset: u64,
@@ -987,6 +1066,7 @@ impl DirNodeOps for OverlayDir {
     /// override them. Whiteouts delete lower names, and opaque upper dirs skip
     /// lower merging entirely.
     fn read_dir(&self, cursor: DirectoryCursor, sink: &mut dyn DirEntrySink) -> VfsResult<usize> {
+        let ordered = self.fs.private.as_ref().map(|layers| layers.order.lock());
         let mut entries = BTreeMap::new();
         let upper_dir = self.existing_upper_dir();
         let is_opaque = match &upper_dir {
@@ -1001,6 +1081,9 @@ impl DirNodeOps for OverlayDir {
         if let Some(upper_dir) = upper_dir {
             read_names(&upper_dir, &mut entries)?;
         }
+        // Report the completed snapshot without running a consumer callback
+        // under the overlay publication gate.
+        drop(ordered);
 
         let mut emitted = 0;
         for (idx, (name, info)) in entries
@@ -1033,11 +1116,9 @@ impl DirNodeOps for OverlayDir {
     }
 
     fn is_cacheable(&self) -> bool {
-        // Overlay operations call back into the layer VFS. A layer report
-        // does not certify a merged move or removal: whiteout/opaque updates
-        // and lower visibility are separate. Keep this outside the ordered
-        // namespace protocol until the layers can share that transaction.
-        false
+        // Only private opaque layers rule out independent name changes and
+        // lower exposure. A borrowed layer's report is not a merged effect.
+        self.fs.private.is_some()
     }
 
     fn mut_ops(&self) -> VfsResult<&dyn DirMutOps> {
@@ -1053,6 +1134,9 @@ impl DirMutOps for OverlayDir {
         attr: CreateAttr,
     ) -> VfsResult<DirEntry> {
         let name = name.as_str();
+        if self.fs.private.is_some() && !matches!(spec, CreateSpec::Regular) {
+            return Err(VfsError::OperationNotSupported);
+        }
         let _claim = self.fs.claim_root([self.root_name(name), None])?;
         self.ensure_no_visible_entry(name)?;
         self.retire_root(name);
@@ -1077,7 +1161,13 @@ impl DirMutOps for OverlayDir {
 
     /// Unlink a visible upper entry and create a whiteout when a lower entry
     /// with the same name exists.
-    fn unlink(&self, name: &str, _is_dir: bool) -> VfsResult<()> {
+    fn unlink(&self, name: &str, is_dir: bool) -> VfsResult<()> {
+        if let Some(layers) = &self.fs.private {
+            return match self.unlink_private(layers, name, is_dir) {
+                UnlinkOutcome::Removed(status) => status,
+                UnlinkOutcome::Unchanged(error) | UnlinkOutcome::Unreported(error) => Err(error),
+            };
+        }
         let _claim = self.fs.claim_root([self.root_name(name), None])?;
         if let Some(upper) = self.lookup_visible_upper_child(name)?
             && let Some(upper_dir) = self.existing_upper_dir()
@@ -1096,6 +1186,16 @@ impl DirMutOps for OverlayDir {
         Ok(())
     }
 
+    fn unlink_with_outcome(&self, name: &str, is_dir: bool) -> UnlinkOutcome {
+        if let Some(layers) = &self.fs.private {
+            return self.unlink_private(layers, name, is_dir);
+        }
+        match self.unlink(name, is_dir) {
+            Ok(()) => UnlinkOutcome::Removed(Ok(())),
+            Err(error) => UnlinkOutcome::Unreported(error),
+        }
+    }
+
     /// Rename overlay entries with conservative lower-backed directory rules.
     ///
     /// Lower-backed files are copied up before rename. Lower-backed
@@ -1108,6 +1208,9 @@ impl DirMutOps for OverlayDir {
         dst_name: &str,
         options: RenameOptions,
     ) -> VfsResult<()> {
+        if let Some(layers) = &self.fs.private {
+            return self.rename_private(layers, src_name, dst_dir, dst_name, options, &mut |_| {});
+        }
         if options.exchange() || options.whiteout() {
             return Err(VfsError::OperationNotSupported);
         }
@@ -1161,6 +1264,23 @@ impl DirMutOps for OverlayDir {
             mark_opaque(&moved)?;
         }
         Ok(())
+    }
+
+    fn rename_with_publication(
+        &self,
+        src_name: &str,
+        dst_dir: &DirNode,
+        dst_name: &str,
+        options: RenameOptions,
+        publish: &mut dyn FnMut(RenameCommit),
+    ) -> VfsResult<Option<RenameCommit>> {
+        if let Some(layers) = &self.fs.private {
+            return self
+                .rename_private(layers, src_name, dst_dir, dst_name, options, publish)
+                .map(|()| None);
+        }
+        self.rename(src_name, dst_dir, dst_name, options)
+            .map(|()| None)
     }
 }
 

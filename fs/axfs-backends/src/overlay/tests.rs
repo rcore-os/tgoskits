@@ -265,6 +265,64 @@ fn unlinked_lower_handle_cannot_copy_into_a_reused_merged_name() {
 }
 
 #[test]
+fn private_opaque_overlay_publishes_merged_replace_even_after_completion_error() {
+    let filesystem = private_opaque_tmpfs(
+        &[("source", b"hidden"), ("lower-only", b"hidden")],
+        &[("source", b"live"), ("target", b"old")],
+    )
+    .unwrap();
+    let root = Mountpoint::new_root(&filesystem).root_location();
+    let source = root.lookup_no_follow("source").unwrap();
+    let replaced = root.lookup_no_follow("target").unwrap();
+    let old_target = open_read(replaced.clone()).unwrap();
+    let source_writer = open_write(source.clone()).unwrap();
+    assert!(backing_entry(source.entry()).is_none());
+
+    let overlay = root.entry().downcast::<OverlayDir>().unwrap();
+    *overlay
+        .fs
+        .private
+        .as_ref()
+        .unwrap()
+        .next_completion_error
+        .lock() = Some(VfsError::Io);
+    let report = root
+        .rename_with_report("source", &root, "target", RenameOptions::REPLACE)
+        .unwrap();
+    assert_eq!(report.status, Err(VfsError::Io));
+    assert!(matches!(
+        &report.slots,
+        [
+            RenameSlotEffect::Vacated { previous },
+            RenameSlotEffect::Rebound { previous: Some(old), current },
+        ] if previous.ptr_eq(&source) && old.ptr_eq(&replaced) && current.ptr_eq(&source)
+    ));
+    root.entry().as_dir().unwrap().clear_cached_entries();
+    assert!(!replaced.entry().is_linked());
+    let target = root.lookup_no_follow("target").unwrap();
+    assert!(target.ptr_eq(&source));
+    for hidden in ["source", "lower-only", OPAQUE_MARKER_NAME] {
+        assert!(matches!(
+            root.lookup_no_follow(hidden),
+            Err(VfsError::NotFound)
+        ));
+    }
+    let mut names = Vec::new();
+    root.read_dir(DirectoryCursor::START, &mut |name: &[u8], _, _, _| {
+        names.push(name.to_vec());
+        true
+    })
+    .unwrap();
+    assert_eq!(names, [b"target".to_vec()]);
+    assert_eq!(source_writer.write_at(b"!".as_slice(), 4), Ok(1));
+    let mut bytes = [0; 5];
+    assert_eq!(open_read(target).unwrap().read_at(&mut bytes[..], 0), Ok(5));
+    assert_eq!(&bytes, b"live!");
+    assert_eq!(old_target.read_at(&mut bytes[..], 0), Ok(3));
+    assert_eq!(&bytes[..3], b"old");
+}
+
+#[test]
 fn merged_rename_and_unlink_preserve_lower_and_hide_whiteouts() {
     let root = Mountpoint::new_root(&crate::memory::tmpfs()).root_location();
     let lower = root.create("lower", CreateSpec::Directory, ATTR).unwrap();
