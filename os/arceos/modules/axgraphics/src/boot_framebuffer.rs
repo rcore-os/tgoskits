@@ -3,7 +3,7 @@
 use alloc::sync::Arc;
 
 use super::{
-    Backing, BootPath, DisplayError, GpuRuntime, MappableBacking, PixelFormat, default_render,
+    Backing, BootPath, DisplayError, GpuRuntime, MappableBacking, PixelFormat, default_display,
     notify_completions, service_pending,
 };
 
@@ -54,7 +54,7 @@ fn boot_framebuffer(runtime: &GpuRuntime) -> Result<(DisplayInfo, &MappableBacki
 
 /// Read the boot framebuffer geometry without exposing a device buffer handle.
 pub fn boot_framebuffer_info() -> Result<DisplayInfo, DisplayError> {
-    let owner = default_render().ok_or(DisplayError::NotAvailable)?;
+    let owner = default_display().ok_or(DisplayError::NotAvailable)?;
     let runtime = owner.control.lock();
     if let BootPath::Native {
         boot: Some(native),
@@ -79,7 +79,7 @@ pub fn boot_framebuffer_info() -> Result<DisplayInfo, DisplayError> {
 pub unsafe fn with_boot_framebuffer(
     access: &mut dyn FnMut(&mut [u8], DisplayInfo),
 ) -> Result<(), DisplayError> {
-    let owner = default_render().ok_or(DisplayError::NotAvailable)?;
+    let owner = default_display().ok_or(DisplayError::NotAvailable)?;
     let mut runtime = owner.control.lock();
     let result = (|| {
         if let BootPath::Native {
@@ -117,7 +117,7 @@ pub unsafe fn with_boot_framebuffer(
 
 /// Retain boot framebuffer memory without exposing its scanout handle.
 pub fn boot_framebuffer_mapping() -> Result<Arc<MappableBacking>, DisplayError> {
-    let owner = default_render().ok_or(DisplayError::NotAvailable)?;
+    let owner = default_display().ok_or(DisplayError::NotAvailable)?;
     let runtime = owner.control.lock();
     runtime.ensure_running()?;
     runtime

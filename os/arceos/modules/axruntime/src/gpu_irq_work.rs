@@ -12,7 +12,7 @@ static GPU_IRQ_HANDLES: OnceLock<Vec<ax_hal::irq::IrqHandle>> = OnceLock::new();
 
 pub(crate) fn start() {
     let sources = ax_graphics::irq_sources();
-    if !ax_graphics::has_gpu() {
+    if !ax_graphics::has_graphics_device() {
         return;
     }
     if let Err(error) = crate::thread::builder(String::from("gpu-irq-work")).spawn(|| {

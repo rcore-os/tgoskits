@@ -54,8 +54,12 @@ impl<H: virtio_drivers::Hal + 'static, T: Transport + Send + 'static> rdrive::Dr
 impl<H: virtio_drivers::Hal + 'static, T: Transport + Send + 'static> GraphicsOwner
     for VirtioGraphics<H, T>
 {
-    fn gpu(&mut self) -> &mut dyn RenderDevice {
-        &mut self.device
+    fn gpu(&mut self) -> Option<&mut dyn RenderDevice> {
+        Some(&mut self.device)
+    }
+
+    fn take_irq_endpoint(&mut self) -> Option<Box<dyn GpuIrqEndpoint>> {
+        self.device.take_irq_endpoint()
     }
 
     fn display(&mut self) -> Option<&mut dyn DisplayController> {

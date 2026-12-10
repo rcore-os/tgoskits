@@ -4,7 +4,10 @@ use core::num::NonZeroUsize;
 use dma_api::{DeviceDma, DmaMapping};
 use rdif_display::transaction;
 use rdrive::DriverGeneric;
-use virtio_gpu::{legacy_display::DisplayController, render::RenderDevice};
+use virtio_gpu::{
+    legacy_display::DisplayController,
+    render::{GpuIrqEndpoint, RenderDevice},
+};
 
 use crate::{
     BindingInfo, BindingIrq, Error,
@@ -15,8 +18,18 @@ use crate::{
 /// owner, not a pair of independently registered drivers, serializes access
 /// to any shared transport and resource storage.
 pub trait GraphicsOwner: DriverGeneric {
-    fn gpu(&mut self) -> &mut dyn RenderDevice;
-    fn display(&mut self) -> Option<&mut dyn DisplayController>;
+    fn gpu(&mut self) -> Option<&mut dyn RenderDevice> {
+        None
+    }
+
+    fn display(&mut self) -> Option<&mut dyn DisplayController> {
+        None
+    }
+
+    /// Take the hard-IRQ endpoint independently of rendering support.
+    fn take_irq_endpoint(&mut self) -> Option<Box<dyn GpuIrqEndpoint>> {
+        None
+    }
 
     /// Select the native display interface before creating any GPU resources.
     fn select_native_display(&mut self) -> Result<(), transaction::DisplayError> {

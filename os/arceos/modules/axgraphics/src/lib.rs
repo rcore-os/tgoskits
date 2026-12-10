@@ -117,7 +117,8 @@ impl MappableBacking {
 
 struct RegisteredGraphics {
     devices: Registry<RegisteredGpu>,
-    default_render: DeviceId,
+    boot: DeviceId,
+    default_render: Option<DeviceId>,
 }
 
 /// One registration, with task-context ownership kept apart from its IRQ endpoint.
@@ -131,10 +132,18 @@ pub struct RegisteredGpu {
 static GRAPHICS: LazyInit<RegisteredGraphics> = LazyInit::new();
 
 fn default_render() -> Option<Arc<RegisteredGpu>> {
-    GRAPHICS
-        .is_inited()
-        .then(|| GRAPHICS.devices.get(GRAPHICS.default_render))
-        .flatten()
+    let graphics = GRAPHICS.get()?;
+    graphics.devices.get(graphics.default_render?)
+}
+
+fn default_display() -> Option<Arc<RegisteredGpu>> {
+    let graphics = GRAPHICS.get()?;
+    graphics.devices.get(graphics.boot)
+}
+
+/// Whether any graphics registration requires task service.
+pub fn has_graphics_device() -> bool {
+    GRAPHICS.is_inited()
 }
 static GPU_WORK_NOTIFY: LazyInit<fn()> = LazyInit::new();
 static GPU_COMPLETION_NOTIFY: LazyInit<fn()> = LazyInit::new();
@@ -163,8 +172,11 @@ pub fn init_gpu(devices: impl IntoIterator<Item = GpuRegistration>, boot_display
         log::warn!("No GPU device found");
         return;
     };
-    let identity = registration.device.gpu().identity();
-    log::info!("Use GPU device: {}", identity.device_name);
+    let boot_can_render = registration.device.gpu().is_some();
+    log::info!(
+        "Use graphics device for startup: {}",
+        registration.device.name()
+    );
     let mut boot_dma = BootDma::Running;
     let mut boot_path = BootPath::Compatibility;
     let default_scanout = if !matches!(boot_display, BootDisplay::Compatibility) {
@@ -214,24 +226,30 @@ pub fn init_gpu(devices: impl IntoIterator<Item = GpuRegistration>, boot_display
         None
     };
     let mut registry = Registry::new();
-    let default_render = register_gpu(
+    let boot = register_gpu(
         &mut registry,
         registration,
         default_scanout,
         boot_dma,
         boot_path,
     );
-    for registration in devices {
-        register_gpu(
+    let mut default_render = boot_can_render.then_some(boot);
+    for mut registration in devices {
+        let can_render = registration.device.gpu().is_some();
+        let id = register_gpu(
             &mut registry,
             registration,
             None,
             BootDma::Running,
             BootPath::Compatibility,
         );
+        if can_render && default_render.is_none() {
+            default_render = Some(id);
+        }
     }
     GRAPHICS.init_once(RegisteredGraphics {
         devices: registry,
+        boot,
         default_render,
     });
 }
@@ -244,7 +262,7 @@ fn register_gpu(
     boot_path: BootPath,
 ) -> DeviceId {
     let (default_scanout, default_mapping) = boot_scanout.unzip();
-    let endpoint = registration.device.gpu().take_irq_endpoint();
+    let endpoint = registration.device.take_irq_endpoint();
     registry
         .register(RegisteredGpu {
             control: Mutex::new(GpuRuntime {
@@ -292,15 +310,18 @@ fn create_default_scanout(
         let mapping = Arc::new(MappableBacking::new(Arc::new(DmaFramebuffer::allocate(
             dma, size,
         )?)));
-        let buffer = match owner.gpu().create_buffer(
-            BufferDescriptor::Image2d {
-                width: mode.width,
-                height: mode.height,
-                stride,
-                format,
-            },
-            mapping.backing(),
-        ) {
+        let buffer = match owner
+            .gpu()
+            .ok_or(DisplayError::NotAvailable)?
+            .create_buffer(
+                BufferDescriptor::Image2d {
+                    width: mode.width,
+                    height: mode.height,
+                    stride,
+                    format,
+                },
+                mapping.backing(),
+            ) {
             Ok(handle) => ScanoutBuffer::Gpu(handle),
             Err(GpuError::Unsupported) => ScanoutBuffer::Backing(mapping.backing()),
             Err(error) => {
@@ -361,17 +382,25 @@ fn create_default_scanout(
 
 /// Whether a GPU was registered, including a headless rendering device.
 pub fn has_gpu() -> bool {
-    GRAPHICS.is_inited()
+    GRAPHICS
+        .get()
+        .is_some_and(|owner| owner.default_render.is_some())
 }
 
 /// Whether the active GPU exposes a display controller with output slots.
 /// A boot framebuffer is optional and does not determine KMS capability.
 pub fn has_display_controller() -> bool {
-    if !has_gpu() {
+    let Some(owner) = default_display() else {
         return false;
-    }
-    let owner = default_render().expect("default graphics owner is registered");
+    };
     let mut runtime = owner.control.lock();
+    if let BootPath::Native { events, .. } = &runtime.boot_path {
+        return !events.lost
+            && runtime
+                .device
+                .native_display()
+                .is_some_and(|display| !display.topology().outputs.is_empty());
+    }
     runtime.ensure_running().is_ok()
         && runtime
             .device
@@ -395,21 +424,21 @@ pub fn registered_gpu_devices() -> Vec<(DeviceId, GpuIdentity)> {
     GRAPHICS
         .devices
         .iter()
-        .map(|(id, device)| {
-            let identity = device.control.lock().device.gpu().identity();
-            (id, identity)
+        .filter_map(|(id, device)| {
+            let identity = device.control.lock().device.gpu()?.identity();
+            Some((id, identity))
         })
         .collect()
 }
 
 /// Identity of the default rendering device.
 pub fn identity() -> Option<GpuIdentity> {
-    default_render().map(|device| device.control.lock().device.gpu().identity())
+    default_render().and_then(|device| Some(device.control.lock().device.gpu()?.identity()))
 }
 
 /// Negotiated capabilities of the default rendering device.
 pub fn capabilities() -> Option<GpuCapabilities> {
-    default_render().map(|device| device.control.lock().device.gpu().capabilities())
+    default_render().and_then(|device| Some(device.control.lock().device.gpu()?.capabilities()))
 }
 
 /// Accesses a selected GPU in task context. Deferred service only advances
@@ -422,14 +451,15 @@ pub fn with_registered_gpu<R>(
         return Err(GpuError::NotAvailable);
     }
     let device = GRAPHICS.devices.get(id).ok_or(GpuError::NotAvailable)?;
-    if id == GRAPHICS.default_render {
+    if Some(id) == GRAPHICS.default_render {
         return with_gpu(access);
     }
     let mut runtime = device.control.lock();
     runtime.ensure_running()?;
     // Explicit accesses can drive a device that has no platform IRQ.
-    runtime.device.gpu().service_pending()?;
-    Ok(access(runtime.device.gpu()))
+    let gpu = runtime.device.gpu().ok_or(GpuError::NotAvailable)?;
+    gpu.service_pending()?;
+    Ok(access(gpu))
 }
 
 /// Allocates a CPU-mappable buffer in the active GPU's DMA domain.
@@ -453,10 +483,7 @@ pub fn allocate_mappable_backing(len: NonZeroUsize) -> Result<Arc<MappableBackin
 /// The boot framebuffer and its CPU physical mapping remain owned by the
 /// runtime even when an application presents a different scanout resource.
 pub fn default_framebuffer_mapping() -> Result<(DisplayState, Arc<MappableBacking>), DisplayError> {
-    if !has_gpu() {
-        return Err(DisplayError::NotAvailable);
-    }
-    let owner = default_render().expect("default graphics owner is registered");
+    let owner = default_display().ok_or(DisplayError::NotAvailable)?;
     let runtime = owner.control.lock();
     runtime.ensure_running()?;
     let state = runtime
@@ -478,7 +505,13 @@ pub fn with_gpu<R>(access: impl FnOnce(&mut dyn RenderDevice) -> R) -> Result<R,
     }
     let owner = default_render().expect("default graphics owner is registered");
     let mut runtime = owner.control.lock();
-    let result = service_pending(&owner, &mut runtime).map(|_| access(runtime.device.gpu()));
+    let result = service_pending(&owner, &mut runtime).and_then(|_| {
+        runtime
+            .device
+            .gpu()
+            .map(access)
+            .ok_or(GpuError::NotAvailable)
+    });
     let drive_display = runtime.device.native_display_work_pending();
     drop(runtime);
     if drive_display && GPU_WORK_NOTIFY.is_inited() {
@@ -507,7 +540,11 @@ pub fn with_gpu_for_cleanup<R>(
     let mut runtime = owner.control.lock();
     runtime.ensure_running()?;
     service_pending_for_access(&owner, &mut runtime);
-    let result = access(runtime.device.gpu());
+    let result = runtime
+        .device
+        .gpu()
+        .map(access)
+        .ok_or(GpuError::NotAvailable);
     let drive_display = runtime.device.native_display_work_pending();
     drop(runtime);
     if drive_display && GPU_WORK_NOTIFY.is_inited() {
@@ -516,17 +553,14 @@ pub fn with_gpu_for_cleanup<R>(
         session::kick_worker(&owner);
     }
     notify_completions();
-    Ok(result)
+    result
 }
 
 /// Accesses the display capability of the same registered GPU.
 pub fn with_display<R>(
     access: impl FnOnce(&mut dyn DisplayController) -> R,
 ) -> Result<R, DisplayError> {
-    if !has_gpu() {
-        return Err(DisplayError::NotAvailable);
-    }
-    let owner = default_render().expect("default graphics owner is registered");
+    let owner = default_display().ok_or(DisplayError::NotAvailable)?;
     let mut runtime = owner.control.lock();
     let result = service_pending(&owner, &mut runtime)
         .map_err(DisplayError::from)
@@ -547,10 +581,7 @@ pub fn with_display<R>(
 pub fn with_display_for_cleanup<R>(
     access: impl FnOnce(&mut dyn DisplayController) -> R,
 ) -> Result<R, DisplayError> {
-    if !has_gpu() {
-        return Err(DisplayError::NotAvailable);
-    }
-    let owner = default_render().expect("default graphics owner is registered");
+    let owner = default_display().ok_or(DisplayError::NotAvailable)?;
     let mut runtime = owner.control.lock();
     runtime.ensure_running()?;
     service_pending_for_access(&owner, &mut runtime);
@@ -663,9 +694,11 @@ fn wait_gpu_condition(
 /// separate fixed budget (see `wait_gpu_condition`), so the worst case is
 /// probe burn + `timeout`.
 pub fn virgl_wait_fence(fence: u64, timeout: Duration) -> Result<(), GpuError> {
-    wait_gpu_condition(timeout, |runtime| match runtime.device.gpu().render() {
-        Some(virgl) => virgl.fence_completed(fence),
-        None => Err(GpuError::Unsupported),
+    wait_gpu_condition(timeout, |runtime| {
+        match runtime.device.gpu().ok_or(GpuError::NotAvailable)?.render() {
+            Some(virgl) => virgl.fence_completed(fence),
+            None => Err(GpuError::Unsupported),
+        }
     })
 }
 
@@ -688,6 +721,7 @@ pub fn wait_completion(completion: Completion, timeout: Duration) -> Result<(), 
                 runtime
                     .device
                     .gpu()
+                    .ok_or(GpuError::NotAvailable)?
                     .completion_status(Completion::Pending(fence))?,
                 CompletionStatus::Complete
             ))
@@ -699,7 +733,7 @@ pub fn wait_completion(completion: Completion, timeout: Duration) -> Result<(), 
 /// device lock is released. The caller still needs to coordinate CPU writes
 /// with GPU submissions through `with_display`.
 pub fn framebuffer_backing() -> Result<Arc<dyn Backing>, DisplayError> {
-    let owner = default_render().ok_or(DisplayError::NotAvailable)?;
+    let owner = default_display().ok_or(DisplayError::NotAvailable)?;
     let mut runtime = owner.control.lock();
     let result = (|| {
         service_pending(&owner, &mut runtime)?;
@@ -716,6 +750,7 @@ pub fn framebuffer_backing() -> Result<Arc<dyn Backing>, DisplayError> {
                 ScanoutBuffer::Gpu(buffer) => runtime
                     .device
                     .gpu()
+                    .ok_or(DisplayError::NotAvailable)?
                     .buffer_backing(buffer)?
                     .ok_or(DisplayError::NotAvailable),
             };
@@ -762,7 +797,10 @@ fn service_pending(owner: &RegisteredGpu, runtime: &mut GpuRuntime) -> Result<bo
     if !pending {
         return Ok(false);
     }
-    if let Err(error) = runtime.device.gpu().service_pending() {
+    let Some(gpu) = runtime.device.gpu() else {
+        return Ok(false);
+    };
+    if let Err(error) = gpu.service_pending() {
         if error != GpuError::DeviceLost {
             owner.work_pending.store(true, Ordering::Release);
         }
@@ -794,7 +832,7 @@ fn notify_completions() {
 /// Tries to stop a device with an ambiguous boot scanout rollback.
 /// Returns true while the worker must retry, even if there is no IRQ.
 pub fn retry_boot_scanout_stop() -> bool {
-    let Some(owner) = default_render() else {
+    let Some(owner) = default_display() else {
         return false;
     };
     let retained = {
@@ -821,7 +859,7 @@ pub fn refresh_native_boot_scanout() -> Option<Result<(), DisplayError>> {
 }
 
 fn update_native_boot_scanout(restore: bool) -> Option<Result<(), DisplayError>> {
-    let owner = default_render()?;
+    let owner = default_display()?;
     let operation = {
         let mut runtime = owner.control.lock();
         match &mut *runtime {
@@ -883,7 +921,7 @@ pub fn service_native_display() -> bool {
         }
     }
 
-    let Some(owner) = default_render() else {
+    let Some(owner) = default_display() else {
         return false;
     };
     {
@@ -956,9 +994,9 @@ pub fn service_irq_work() -> Result<(), GpuError> {
             service_pending(&owner, &mut runtime)
         };
         match result {
-            Ok(true) if id == GRAPHICS.default_render => notify_completions(),
+            Ok(true) if Some(id) == GRAPHICS.default_render => notify_completions(),
             Err(error) => {
-                if id == GRAPHICS.default_render {
+                if Some(id) == GRAPHICS.default_render {
                     notify_completions();
                 }
                 first_error.get_or_insert(error);
