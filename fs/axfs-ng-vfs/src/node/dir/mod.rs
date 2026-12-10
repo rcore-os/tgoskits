@@ -1129,15 +1129,18 @@ impl DirNode {
             }
         } else if reported.is_none() {
             if status.is_ok() {
-                // A legacy backend cannot certify a move. Refresh affected
-                // slots for compatibility, but do not notify identity clients.
+                // Refresh affected slots, but only legacy directories may
+                // transfer cache state to compatibility wrappers. A missing
+                // effect from an ordered backend cannot certify publication.
                 retired = self.retire_rename_slots(src_name, dst_dir, dst_name);
-                if let Some(before) = &retired.0
+                if names.is_none()
+                    && let Some(before) = &retired.0
                     && let Ok(after) = dst_dir.lookup_and_cache(target)
                 {
                     Self::transfer_cached_state(before.clone(), &after);
                 }
-                if options.exchange()
+                if names.is_none()
+                    && options.exchange()
                     && let Some(before) = &retired.1
                     && let Ok(after) = self.lookup_and_cache(source)
                 {

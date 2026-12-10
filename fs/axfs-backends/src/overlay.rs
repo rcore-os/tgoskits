@@ -29,8 +29,9 @@ use axfs_ng_vfs::{
     CreateAttr, CreateSpec, DeviceId, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
     DirectoryCursor, FileNode, FileRangeOperation, Filesystem, FilesystemMountLease, FilesystemOps,
     Location, Metadata, MetadataUpdate, MountConfigContext, MountParameter, MountRequest,
-    NodeFlags, NodeOps, NodePermission, NodeType, Reference, RegularFileOps, RenameOptions, StatFs,
-    VfsDomain, VfsError, VfsResult, WeakDirEntry, XattrOps, XattrSetMode, tree::dummy_stat_fs,
+    NodeFlags, NodeOps, NodePermission, NodeType, ObservedUnlinkError, Reference, RegularFileOps,
+    RenameCommit, RenameOptions, RenameReport, StatFs, UnlinkOutcome, VfsDomain, VfsError,
+    VfsResult, WeakDirEntry, XattrOps, XattrSetMode, tree::dummy_stat_fs,
 };
 
 const COPY_BUF_SIZE: usize = 4096;
@@ -427,12 +428,46 @@ fn copy_xattrs(src: &Location, dst: &Location) -> VfsResult<()> {
     Ok(())
 }
 
+fn discard_copy_temporary(work: &Location, name: &str, temporary: &Location) -> VfsResult<()> {
+    let is_dir = temporary.is_dir();
+    if work.entry().as_dir()?.inner().ordered_namespace().is_none() {
+        // Preserve cleanup on legacy upper filesystems without an ordered
+        // slot. This path cannot certify the temporary's identity.
+        return work.unlink(name, is_dir);
+    }
+    match work.unlink_observed(name, temporary.entry(), is_dir) {
+        Ok(UnlinkOutcome::Removed(status)) => status,
+        Ok(UnlinkOutcome::Unchanged(error) | UnlinkOutcome::Unreported(error))
+        | Err(ObservedUnlinkError::Rejected(error)) => Err(error),
+        // The name no longer identifies our temporary. Never fall back to
+        // name-only removal on a failed ordered-slot check.
+        Err(ObservedUnlinkError::Reobserve) => Ok(()),
+        Err(ObservedUnlinkError::Unsupported) => Err(VfsError::OperationNotSupported),
+    }
+}
+
 /// Copy a lower entry into an upper directory.
 fn copy_entry(
     fs: &OverlayFs,
     src: &Location,
     dst_dir: &Location,
     name: &str,
+) -> VfsResult<Location> {
+    copy_entry_with_publish(fs, src, dst_dir, name, Location::rename_with_report)
+}
+
+fn copy_entry_with_publish(
+    fs: &OverlayFs,
+    src: &Location,
+    dst_dir: &Location,
+    name: &str,
+    publish: impl FnOnce(
+        &Location,
+        &str,
+        &Location,
+        &str,
+        RenameOptions,
+    ) -> VfsResult<RenameReport<Location>>,
 ) -> VfsResult<Location> {
     let _copy_up = fs.copy_up.lock();
     if let Some(upper) = lookup_visible_upper(dst_dir, name)? {
@@ -464,20 +499,39 @@ fn copy_entry(
             Err(error) => return Err(error),
         }
     };
-    let initialized = (|| {
+    let publication = (|| {
         if meta.node_type == NodeType::RegularFile {
             copy_file_contents(src, &temporary)?;
         }
         copy_xattrs(src, &temporary)?;
         copy_metadata(src, &temporary)?;
-        work.rename_with_options(&temporary_name, dst_dir, name, RenameOptions::NO_REPLACE)
+        publish(
+            work,
+            &temporary_name,
+            dst_dir,
+            name,
+            RenameOptions::NO_REPLACE,
+        )
     })();
-    if let Err(error) = initialized {
-        if let Err(cleanup) = work.unlink(&temporary_name, meta.node_type == NodeType::Directory) {
+    let (status, moved_out_of_work) = match publication {
+        Ok(report) => (
+            report.status,
+            matches!(report.commit, Some(RenameCommit::Moved { .. })),
+        ),
+        Err(error) => (Err(error), false),
+    };
+    if let Err(error) = status {
+        // An upper move can be committed even if completion failed. The work
+        // name is then no longer ours, and cleanup is not a rollback.
+        if !moved_out_of_work
+            && let Err(cleanup) = discard_copy_temporary(work, &temporary_name, &temporary)
+        {
             log::warn!("cannot remove incomplete overlay copy-up of {name}: {cleanup:?}");
         }
         return Err(error);
     }
+    // Select the current upper object for compatibility. This lookup does
+    // not determine the rename's effect or certify a merged binding.
     dst_dir.lookup_no_follow(name)
 }
 
@@ -789,8 +843,9 @@ impl DirNodeOps for OverlayDir {
     /// lower merging entirely.
     fn read_dir(&self, cursor: DirectoryCursor, sink: &mut dyn DirEntrySink) -> VfsResult<usize> {
         let mut entries = BTreeMap::new();
-        let is_opaque = match self.existing_upper_dir() {
-            Some(upper_dir) => is_opaque(&upper_dir)?,
+        let upper_dir = self.existing_upper_dir();
+        let is_opaque = match &upper_dir {
+            Some(upper_dir) => is_opaque(upper_dir)?,
             None => false,
         };
         if !is_opaque {
@@ -798,7 +853,7 @@ impl DirNodeOps for OverlayDir {
                 read_names(lower, &mut entries)?;
             }
         }
-        if let Some(upper_dir) = self.existing_upper_dir() {
+        if let Some(upper_dir) = upper_dir {
             read_names(&upper_dir, &mut entries)?;
         }
 
@@ -828,11 +883,18 @@ impl DirNodeOps for OverlayDir {
     /// unlink or opaque directory semantics.
     fn lookup(&self, name: axfs_ng_vfs::path::ValidatedName<'_>) -> VfsResult<DirEntry> {
         let name = name.as_str();
-        match self.lookup_upper_child(name)? {
+        // Resolve the child and any opaque marker against one upper parent.
+        // The local reference is not a freeze of the layer's namespace.
+        let upper_dir = self.existing_upper_dir();
+        let upper = match &upper_dir {
+            Some(upper_dir) => lookup_upper(upper_dir, name)?,
+            None => UpperLookup::Missing,
+        };
+        match upper {
             UpperLookup::Present(upper) => self.build_entry(name, Some(upper), None),
             UpperLookup::Whiteout => Err(VfsError::NotFound),
             UpperLookup::Missing => {
-                if let Some(upper_dir) = self.existing_upper_dir()
+                if let Some(upper_dir) = upper_dir
                     && is_opaque(&upper_dir)?
                 {
                     return Err(VfsError::NotFound);
@@ -844,6 +906,10 @@ impl DirNodeOps for OverlayDir {
     }
 
     fn is_cacheable(&self) -> bool {
+        // Overlay operations call back into the layer VFS. A layer report
+        // does not certify a merged move or removal: whiteout/opaque updates
+        // and lower visibility are separate. Keep this outside the ordered
+        // namespace protocol until the layers can share that transaction.
         false
     }
 
@@ -1114,3 +1180,8 @@ impl RegularFileOps for OverlayFile {
             .map_extents(offset, len, target, extent_limit)
     }
 }
+
+#[cfg(all(test, feature = "host-test"))]
+pub(crate) use tests::assert_copy_up_after_publish_failure;
+#[cfg(all(test, feature = "host-test"))]
+mod tests;
