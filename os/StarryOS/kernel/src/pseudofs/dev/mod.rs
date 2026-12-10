@@ -3,6 +3,7 @@
 #[cfg(feature = "audio")]
 mod audio;
 mod block;
+#[cfg(not(target_arch = "riscv32"))]
 pub(crate) mod card0;
 #[cfg(feature = "rknpu")]
 pub(crate) mod card1;
@@ -11,7 +12,9 @@ mod ivshmem;
 #[cfg(feature = "ivshmem")]
 mod ivshmem_session;
 // The coherent dma-heap is shared by GPUs and other DMA devices.
+#[cfg(not(target_arch = "riscv32"))]
 mod dmaheap;
+#[cfg(not(target_arch = "riscv32"))]
 mod drm;
 pub(crate) mod drm_file;
 mod drm_poll;
@@ -196,6 +199,7 @@ fn registered_block_nodes() -> VfsResult<(Vec<BlockNode>, Arc<r#loop::LoopContro
     Ok((nodes, loop_control))
 }
 
+#[cfg(not(target_arch = "riscv32"))]
 pub(crate) fn init_drm() {
     if let Err(error) = crate::compat::drm::init_device() {
         warn!("failed to initialize RDIF DRM device: {error}");
@@ -651,6 +655,10 @@ fn builder(
         );
     }
 
+    // /dev/dma_heap — the real contiguous, DMA-coherent allocator that the
+    // accelerators and GPUs share buffers from. Every heap name maps to the
+    // same allocator. GPU PRIME import also accepts these direct-domain pages.
+    #[cfg(not(target_arch = "riscv32"))]
     if ax_graphics::has_gpu() || cfg!(any(feature = "jpeg", feature = "rknpu", feature = "rga")) {
         let mut dma_heap_dir = DirSchema::new();
         for (name, heap) in dmaheap::HEAPS {
@@ -686,7 +694,9 @@ fn builder(
         SimpleDir::new_maker(fs.clone(), Arc::new(net::net_dir(fs.clone()))),
     );
 
+    #[cfg(not(target_arch = "riscv32"))]
     let mut dri_dir = DirSchema::new();
+    #[cfg(not(target_arch = "riscv32"))]
     if let Some(drm) = crate::compat::drm::device() {
         let dri_card0 = Arc::new(card0::Card0::new(drm.clone()));
         if let Some(index) = drm.primary_minor_index() {
@@ -766,6 +776,7 @@ fn builder(
             .into_ops(),
         );
     }
+    #[cfg(not(target_arch = "riscv32"))]
     root.add("dri", SimpleDir::new_maker(fs.clone(), Arc::new(dri_dir)));
 
     let control = DeviceNode::new(

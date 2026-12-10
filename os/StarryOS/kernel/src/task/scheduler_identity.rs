@@ -1,6 +1,6 @@
 //! Binding between a Linux thread identity and its scheduler registry record.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use ax_atomic::{AtomicU64, Ordering};
 
 use ax_std::os::arceos::task::thread::ThreadId;
 

@@ -1,6 +1,7 @@
 //! Built-in StarryOS recipes and their explicit packaging resources.
 
 mod aka_00_sg2002;
+mod esp32s31;
 mod jl_lsgd2k10;
 mod k230_canmv;
 mod licheerv_nano_sg2002;
@@ -39,6 +40,7 @@ impl StarryPreset {
 
 pub(crate) static PRESETS: &[&StarryPreset] = &[
     &aka_00_sg2002::AKA_00_SG2002,
+    &esp32s31::ESP32S31,
     &jl_lsgd2k10::JL_LSGD2K10,
     &k230_canmv::K230_CANMV,
     &licheerv_nano_sg2002::LICHEERV_NANO_SG2002_WIFI,

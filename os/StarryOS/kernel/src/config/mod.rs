@@ -1,7 +1,11 @@
 //! Architecture-specific configurations.
 
 cfg_if::cfg_if! {
-    if #[cfg(target_arch = "riscv64")] {
+    if #[cfg(target_arch = "riscv32")] {
+    #[rustfmt::skip]
+        mod riscv32;
+        pub use riscv32::*;
+    } else if #[cfg(target_arch = "riscv64")] {
     #[rustfmt::skip]
         mod riscv64;
         pub use riscv64::*;

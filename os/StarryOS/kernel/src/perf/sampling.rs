@@ -35,8 +35,10 @@
 //! under a local-IRQ-off critical section ([`PreemptIrqSaveGuard`]) so removal is
 //! also the local hard-IRQ grace period.
 
+#[cfg(not(target_has_atomic = "64"))]
+use ax_atomic::AtomicExt;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU64, Ordering};
+use ax_atomic::{AtomicU64, Ordering};
 
 use ax_hal::irq::{IrqContext, IrqId, IrqReturn};
 use kbpf_basic::linux_bpf::perf_event_mmap_page;
@@ -512,7 +514,7 @@ static NEXT_REGISTRATION_GENERATION: AtomicU64 = AtomicU64::new(1);
 ///
 /// Registration is process-global and idempotent: the handler walks the per-CPU
 /// registry, so a single action installed on all CPUs suffices.
-static REGISTERED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static REGISTERED: ax_atomic::AtomicBool = ax_atomic::AtomicBool::new(false);
 
 /// Mutates the current CPU's sampling registry without exposing a reference
 /// beyond the CPU-local exclusive-access scope.
@@ -1195,7 +1197,7 @@ unsafe fn ring_write_locked(ring: &PerfRingOutput, record: &[u8]) -> bool {
 
     // Publish the bytes before the new head: a reader observing the updated
     // `data_head` must also observe the record contents.
-    core::sync::atomic::fence(Ordering::Release);
+    ax_atomic::fence(Ordering::Release);
     // SAFETY: header page is initialized.
     unsafe {
         core::ptr::addr_of_mut!((*header).data_head).write_volatile(head.wrapping_add(len as u64));

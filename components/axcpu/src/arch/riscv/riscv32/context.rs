@@ -349,6 +349,27 @@ impl TaskContext {
         self.task_local.task_anchor()
     }
 
+    /// Saves the running parent's hardware FP image into an unpublished child.
+    ///
+    /// The runtime must pin the parent CPU while calling this method. The
+    /// child's image is marked clean so the first switch-in restores it.
+    #[cfg(all(feature = "fp-simd", feature = "uspace"))]
+    pub fn clone_user_fp_state_into(&self, child: &mut Self) {
+        assert!(
+            self.task_anchor().is_some(),
+            "FP clone parent must be bound"
+        );
+        assert!(
+            child.task_anchor().is_none(),
+            "FP clone child must be unpublished"
+        );
+        // SAFETY: the runtime owns this hart with IRQs disabled and the parent
+        // is an ordinary user task; FS must be non-Off for the FP snapshot.
+        unsafe { sstatus::set_fs(FS::Dirty) };
+        child.fp_state.save();
+        child.fp_state.fs = FS::Clean;
+    }
+
     /// Completes FP/SIMD work before current-context publication.
     pub fn prepare_switch_to(&mut self, _next_ctx: &Self) {
         #[cfg(feature = "fp-simd")]

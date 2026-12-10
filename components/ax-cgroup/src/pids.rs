@@ -5,7 +5,8 @@
 //! atomic counter and limit state.
 
 use alloc::{format, string::String};
-use core::sync::atomic::{AtomicU64, Ordering};
+
+use ax_atomic::{AtomicU64, Ordering};
 
 use crate::{CgroupError, CgroupResult};
 

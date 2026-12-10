@@ -1,5 +1,5 @@
 use alloc::sync::Arc;
-use core::sync::atomic::AtomicU64;
+use ax_atomic::AtomicU64;
 
 use axfs_ng_vfs::WeakFilesystem;
 
@@ -27,7 +27,7 @@ pub struct NetNamespace {
 impl NetNamespace {
     pub fn new_root() -> Self {
         Self {
-            ns_id: NEXT_NET_NS_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+            ns_id: NEXT_NET_NS_ID.fetch_add(1, ax_atomic::Ordering::Relaxed),
             user_namespace: ROOT_USER_NS.clone(),
             sysfs: Arc::new(Mutex::new(None)),
         }
@@ -35,7 +35,7 @@ impl NetNamespace {
 
     pub(crate) fn clone_ns(&self, user_namespace: UserNamespaceRef) -> Self {
         Self {
-            ns_id: NEXT_NET_NS_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+            ns_id: NEXT_NET_NS_ID.fetch_add(1, ax_atomic::Ordering::Relaxed),
             user_namespace,
             sysfs: Arc::new(Mutex::new(None)),
         }

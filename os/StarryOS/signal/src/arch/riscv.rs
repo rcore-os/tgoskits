@@ -190,7 +190,16 @@ impl UContext {
 const _: () = {
     assert!(size_of::<SignalGeneralRegisters>() == 32 * size_of::<usize>());
     assert!(core::mem::offset_of!(MContext, fpstate) == 32 * size_of::<usize>());
+    #[cfg(target_pointer_width = "64")]
     assert!(size_of::<MContext>() == 98 * size_of::<usize>());
+    #[cfg(target_pointer_width = "32")]
+    assert!(size_of::<MContext>() == 100 * size_of::<usize>());
+    #[cfg(target_pointer_width = "64")]
     assert!(core::mem::offset_of!(UContext, mcontext) == 176);
+    #[cfg(target_pointer_width = "32")]
+    assert!(core::mem::offset_of!(UContext, mcontext) == 160);
+    #[cfg(target_pointer_width = "64")]
     assert!(size_of::<UContext>() == 960);
+    #[cfg(target_pointer_width = "32")]
+    assert!(size_of::<UContext>() == 560);
 };

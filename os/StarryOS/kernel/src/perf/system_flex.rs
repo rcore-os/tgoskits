@@ -1,10 +1,9 @@
 //! Task-context multiplexing for flexible fixed-CPU PMU events.
 
 use alloc::{format, sync::Arc};
-use core::{
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
-    time::Duration,
-};
+use core::{time::Duration};
+use ax_atomic::{AtomicBool, AtomicU64, Ordering};
+
 
 use ax_runtime::task::sched::{CpuId, CpuSet};
 

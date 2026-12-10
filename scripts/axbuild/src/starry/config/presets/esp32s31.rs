@@ -1,0 +1,25 @@
+use ax_config::{CommonDefaults, CommonPreset, LogLevel, boards};
+
+use super::StarryPreset;
+
+pub(super) static ESP32S31: StarryPreset = StarryPreset {
+    name: "esp32s31",
+    common: CommonPreset::new(
+        &boards::ESP32S31,
+        CommonDefaults {
+            log: LogLevel::Info,
+            max_cpu_num: Some(1),
+            ..CommonDefaults::DEFAULT
+        },
+    )
+    .with_env(&[
+        ("SOMEBOOT_RISCV32_KERNEL_LOAD_PADDR", "0x50000000"),
+        ("SOMEBOOT_RISCV32_KERNEL_LOAD_VADDR", "0xC0000000"),
+        ("SOMEBOOT_RISCV32_PAGE_OFFSET", "0x60000000"),
+        (
+            "SOMEBOOT_BUILTIN_DTB",
+            "components/ax-config/src/boards/esp32s31.dtb",
+        ),
+    ]),
+    fit_its: None,
+};

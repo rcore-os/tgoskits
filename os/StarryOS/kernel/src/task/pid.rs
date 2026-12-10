@@ -8,12 +8,9 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::{
-    fmt,
-    marker::PhantomData,
-    num::{NonZeroU32, NonZeroU64},
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
-};
+use core::{fmt, marker::PhantomData, num::{NonZeroU32, NonZeroU64}};
+use ax_atomic::{AtomicBool, AtomicU64, Ordering};
+
 
 use ax_lazyinit::LazyLock;
 use axpoll::IoEvents;
@@ -1770,7 +1767,7 @@ fn pid_identity_state_machine_rules_hold_for_test() -> bool {
         .publish()
         .unwrap();
     let descendant_tid = descendant.acquire_role::<Tid>().unwrap();
-    let release_descendant = Arc::new(core::sync::atomic::AtomicBool::new(false));
+    let release_descendant = Arc::new(ax_atomic::AtomicBool::new(false));
     let descendant_body = descendant.clone();
     let release_descendant_body = release_descendant.clone();
     let descendant_task = crate::task::kernel_thread_builder("pid-namespace-descendant".into())

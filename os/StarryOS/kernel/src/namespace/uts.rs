@@ -1,8 +1,7 @@
 use alloc::sync::Arc;
-use core::{
-    ffi::c_char,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use core::{ffi::c_char};
+use ax_atomic::{AtomicU64, Ordering};
+
 
 use super::{ROOT_USER_NS, UserNamespaceRef};
 use crate::sync::RawSpinLock;

@@ -1,11 +1,9 @@
 //! Ring, deferred notification, and output state for ARM PMUv3 sampling.
 
 use alloc::sync::Arc;
-use core::{
-    any::Any,
-    num::NonZeroUsize,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
-};
+use core::{any::Any, num::NonZeroUsize};
+
+use ax_atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ax_alloc::{OwnedPages, PageRequest, UsageKind, global_allocator};
 use ax_memory_addr::PhysAddr;
