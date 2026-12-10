@@ -1,14 +1,14 @@
 use alloc::sync::Arc;
 use core::ops::ControlFlow;
 
-#[cfg(feature = "vfs")]
-use axfs_ng_vfs::TerminalObservation;
 use axfs_ng_vfs::{
     AccessPolicy, AllowAllPolicy, Location, MountFlags, NodeFlags, NodePermission, NodeType,
     OpenCreateKind, VfsError, VfsResult, path::Path,
 };
 #[cfg(any(test, feature = "vfs"))]
 use axfs_ng_vfs::{CreateAttr, MountNamespace, PinnedLocation, TerminalSlotError};
+#[cfg(feature = "vfs")]
+use axfs_ng_vfs::{FilesystemCapabilities, TerminalObservation};
 
 use super::{
     WriteAccess,
@@ -1041,6 +1041,13 @@ struct CheckedCreateEnd<'a> {
 
 #[cfg(feature = "vfs")]
 impl CheckedCreateEnd<'_> {
+    fn uses_legacy_scoped_create(directory: &Location) -> bool {
+        directory
+            .filesystem()
+            .capabilities()
+            .contains(FilesystemCapabilities::LEGACY_SCOPED_CREATE)
+    }
+
     fn reject_unadmitted_create(&self, directory: &Location) -> VfsError {
         if let Err(error) =
             FsContext::check_permission(directory, self.credentials, NodePermission::OTHER_WRITE)
@@ -1051,6 +1058,24 @@ impl CheckedCreateEnd<'_> {
             return VfsError::ReadOnlyFilesystem;
         }
         VfsError::OperationNotSupported
+    }
+
+    fn lookup_after_unsupported(
+        &mut self,
+        directory: &Location,
+        name: &str,
+    ) -> VfsResult<FinalLookup> {
+        if Self::uses_legacy_scoped_create(directory) {
+            return self.lookup(directory, name, false);
+        }
+        // Other backends may reobserve a newly visible existing object,
+        // never retry a missing slot as a legacy write.
+        let observed = OpenEnd::observing(self.options).lookup(directory, name, false)?;
+        if matches!(observed, FinalLookup::Missing) {
+            Err(self.reject_unadmitted_create(directory))
+        } else {
+            Ok(observed)
+        }
     }
 }
 
@@ -1122,24 +1147,26 @@ impl WalkEnd for CheckedCreateEnd<'_> {
 
     #[cfg(feature = "vfs")]
     fn create_path_terminal(
-        &self,
+        &mut self,
         observation: TerminalObservation<'_>,
         directory: &Location,
+        name: &str,
         context: &FsContext,
         searched: &[Location],
-    ) -> VfsResult<PinnedLocation> {
+    ) -> VfsResult<FinalLookup> {
         let policy = TerminalCreateAccess {
             credentials: self.credentials,
             ancestry: None,
             path_search: Some((context, searched)),
         };
-        observation
-            .create_missing(self.options.create_attributes(), &policy)
-            .map_err(|error| match error {
-                TerminalSlotError::Reobserve => VfsError::WouldBlock,
-                TerminalSlotError::Unsupported => self.reject_unadmitted_create(directory),
-                TerminalSlotError::Rejected(error) | TerminalSlotError::Committed(error) => error,
-            })
+        match observation.create_missing(self.options.create_attributes(), &policy) {
+            Ok(pin) => Ok(FinalLookup::AdmittedCreate(pin)),
+            Err(TerminalSlotError::Unsupported) => self.lookup_after_unsupported(directory, name),
+            Err(TerminalSlotError::Reobserve) => Err(VfsError::WouldBlock),
+            Err(TerminalSlotError::Rejected(error) | TerminalSlotError::Committed(error)) => {
+                Err(error)
+            }
+        }
     }
 
     #[cfg(feature = "vfs")]
@@ -1160,7 +1187,7 @@ impl WalkEnd for CheckedCreateEnd<'_> {
         let directory = terminal.parent();
         let name = &terminal.name;
         let Some(chain) = terminal.root_ancestry() else {
-            if self.scoped {
+            if self.scoped && !Self::uses_legacy_scoped_create(directory) {
                 return Err(self.reject_unadmitted_create(directory));
             }
             return self.lookup(directory, name, false);
@@ -1171,15 +1198,7 @@ impl WalkEnd for CheckedCreateEnd<'_> {
         {
             Ok(admitted) => Ok(FinalLookup::AdmittedCreate(admitted.pin)),
             Err(TerminalSlotError::Unsupported) if self.scoped => {
-                // A read-only reobservation can still select a newly visible
-                // existing object. It must never retry a missing slot as a
-                // legacy checked-open with create intent.
-                let observed = OpenEnd::observing(self.options).lookup(directory, name, false)?;
-                if matches!(observed, FinalLookup::Missing) {
-                    Err(self.reject_unadmitted_create(directory))
-                } else {
-                    Ok(observed)
-                }
+                self.lookup_after_unsupported(directory, name)
             }
             Err(TerminalSlotError::Unsupported) if chain.is_covered_start() => {
                 Err(VfsError::OperationNotSupported)

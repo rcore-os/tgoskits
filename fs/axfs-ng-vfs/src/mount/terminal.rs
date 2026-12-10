@@ -15,12 +15,13 @@ use crate::{
 
 mod path_steps;
 pub use path_steps::{
-    TerminalAscent, TerminalComponent, TerminalInRootSymlink, TerminalMountAscent,
-    TerminalMountCrossing, TerminalPathScope, TerminalPathStep, TerminalRootClamp, TerminalSymlink,
+    TerminalAscent, TerminalComponent, TerminalDirectoryCheck, TerminalInRootSymlink,
+    TerminalMountAscent, TerminalMountCrossing, TerminalPathScope, TerminalPathStep,
+    TerminalRootClamp, TerminalSymlink,
 };
 
 /// Result classes for an operation on an observed terminal slot.
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum TerminalSlotError {
     /// The VFS cannot certify this kind of terminal slot. Neither authorization
     /// nor backend mutation has started. This is the only capability outcome.
@@ -139,6 +140,7 @@ pub struct TerminalStart<'a> {
 /// One ordered backing directory explicitly selected by the caller even
 /// though an attached directory mount covers it. This is an observation of
 /// the occupied slot, not a request to resolve the cover or grant access.
+#[derive(Clone)]
 pub struct TerminalCoveredStart<'a> {
     namespace: &'a MountNamespace,
     pinned: &'a PinnedLocation,
@@ -264,6 +266,11 @@ impl MountNamespace {
         let position;
         let mut topology = TopologyUpdate::new(mount.domain());
         position = start.entry().position();
+        let root = self.root_mount();
+        topology.keep_mount(&root);
+        if TerminalRelations::visible_lineage(&root, mount, &mut topology, |_| {}).is_err() {
+            return Err(TerminalSlotError::Unsupported);
+        }
         let slot = TerminalStartCover::from_position(start, &position)?;
         let cover = ObservedStartCover::capture_locked(start, slot, &mut topology)?;
         Ok(TerminalCoveredStart {
@@ -457,18 +464,18 @@ impl<'a> TerminalObservation<'a> {
                 return Err(TerminalSlotError::Reobserve);
             }
         }
-        let selected_cover = match chain.map(|chain| &chain.start) {
-            Some(AncestorStart::Selected(start))
-                if crosses_mount && !start.pinned.is_root_of_mount() =>
-            {
-                Some((
-                    start.pinned,
-                    TerminalStartCover::from_position(
-                        start.pinned,
-                        &start.pinned.entry().position(),
-                    )?,
-                ))
+        let selected_start = match chain.map(|chain| &chain.start) {
+            Some(AncestorStart::Selected(start)) if !start.pinned.is_root_of_mount() => {
+                Some(start.pinned)
             }
+            Some(AncestorStart::Covered(start)) => Some(start.pinned),
+            _ => None,
+        };
+        let selected_cover = match selected_start {
+            Some(start) if crosses_mount => Some((
+                start,
+                TerminalStartCover::from_position(start, &start.entry().position())?,
+            )),
             _ => None,
         };
         let scoped = if crosses_mount
@@ -652,13 +659,16 @@ impl<'a> TerminalObservation<'a> {
                 ))
             }
             Some(AncestorStart::Covered(start)) => {
-                // The ordinary name reservations are already held. Verify
-                // their selected root still has the alias of the cover proof
-                // before acquiring the physical-edge reservations.
-                let slot = TerminalStartCover::from_position(
-                    start.pinned,
-                    &start.pinned.entry().position(),
-                )?;
+                // In a cross-mount walk the alias is sampled before the
+                // topology reservation and checked again after name gates.
+                // Otherwise the terminal name reservation already holds it.
+                let slot = match selected_cover {
+                    Some(cover) => cover.clone(),
+                    None => TerminalStartCover::from_position(
+                        start.pinned,
+                        &start.pinned.entry().position(),
+                    )?,
+                };
                 if !start.cover.matches_slot(&slot) {
                     return Err(TerminalSlotError::Reobserve);
                 }

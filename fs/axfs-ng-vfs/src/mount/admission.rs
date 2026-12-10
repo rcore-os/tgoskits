@@ -91,6 +91,7 @@ impl TerminalStartCover {
 
 /// An occupied direct slot over an explicitly selected backing directory.
 /// Keep the child mount alive, but not the anchor's name reservation.
+#[derive(Clone)]
 pub(super) struct ObservedStartCover {
     slot: TerminalStartCover,
     child: Arc<Mountpoint>,
@@ -288,8 +289,9 @@ impl TerminalRelations {
                 );
             }
             Some(TerminalStartRelation::Covered(start, proof)) => {
-                if !Arc::ptr_eq(mount, start.mountpoint()) {
-                    return Err(TerminalSlotError::Unsupported);
+                let start_mount = start.mountpoint();
+                if !lineage.iter().any(|mount| Arc::ptr_eq(mount, start_mount)) {
+                    return Err(TerminalSlotError::Reobserve);
                 }
                 proof.check_locked(start, topology)?;
                 parent_is_covered_start = parent.ptr_eq(start);
@@ -298,7 +300,7 @@ impl TerminalRelations {
                         .slot
                         .clone()
                         .into_slots()
-                        .map(|slot| (mount.clone(), slot)),
+                        .map(|slot| (start_mount.clone(), slot)),
                 );
                 covers.push((proof.child.clone(), CoverSlot::Entry(MountAnchor::ROOT_KEY)));
                 covered_mount = Some(proof.child.clone());

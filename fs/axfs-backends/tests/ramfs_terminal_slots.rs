@@ -125,7 +125,13 @@ fn relative_link_walk_reserves_its_bindings_through_terminal_creation() {
     assert!(second_dir.child().ptr_eq(&b));
     let trace = [
         TerminalPathStep::Follow(first),
+        scope
+            .observe_directory_check(&root, axfs_ng_vfs::path::PathDirectoryRequirement::Search)
+            .unwrap(),
         TerminalPathStep::Follow(second),
+        scope
+            .observe_directory_check(&root, axfs_ng_vfs::path::PathDirectoryRequirement::Search)
+            .unwrap(),
         TerminalPathStep::Follow(target),
         TerminalPathStep::Descend(first_dir),
         TerminalPathStep::Descend(second_dir),

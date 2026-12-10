@@ -33,6 +33,10 @@ bitflags::bitflags! {
         const SHARED_INODE_CACHE = 1 << 0;
         /// The directory backend can atomically exchange two names.
         const RENAME_EXCHANGE = 1 << 2;
+        /// Keep the backend's historical checked create after scoped walking
+        /// when terminal admission is unsupported. This is a compatibility
+        /// exception, not a guarantee that the namespace is reserved.
+        const LEGACY_SCOPED_CREATE = 1 << 3;
     }
 }
 

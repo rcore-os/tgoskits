@@ -3,7 +3,7 @@ use core::{convert::Infallible, ops::ControlFlow};
 
 use axfs_ng_vfs::{
     Location, NodeType, VfsError, VfsResult,
-    path::{Component, Path},
+    path::{Component, Path, PathDirectoryRequirement as DirectoryRequirement},
 };
 #[cfg(feature = "vfs")]
 use axfs_ng_vfs::{
@@ -79,35 +79,6 @@ impl<T> LinkResolver<T> for DefaultLinkResolver {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
-enum DirectoryRequirement {
-    #[default]
-    None,
-    Directory,
-    Search,
-}
-
-impl DirectoryRequirement {
-    fn from_path(path: &Path) -> Self {
-        let text = path.as_str().trim_end_matches('/');
-        if text == "." || text.ends_with("/.") {
-            Self::Search
-        } else if path.has_trailing_slash() {
-            Self::Directory
-        } else {
-            Self::None
-        }
-    }
-
-    fn check(self, loc: &Location, observer: &mut SearchObserver<'_, '_>) -> VfsResult<()> {
-        match self {
-            Self::None => Ok(()),
-            Self::Directory => loc.check_is_dir(),
-            Self::Search => observer.search(loc),
-        }
-    }
-}
-
 pub(crate) trait WalkEnd {
     fn lookup(
         &mut self,
@@ -154,12 +125,13 @@ pub(crate) trait WalkEnd {
 
     #[cfg(feature = "vfs")]
     fn create_path_terminal(
-        &self,
+        &mut self,
         _observation: TerminalObservation<'_>,
         _directory: &Location,
+        _name: &str,
         _context: &FsContext,
         _searched: &[Location],
-    ) -> VfsResult<PinnedLocation> {
+    ) -> VfsResult<FinalLookup> {
         Err(VfsError::OperationNotSupported)
     }
 
@@ -214,6 +186,7 @@ pub(crate) struct TerminalName<'ctx> {
 }
 
 #[cfg(feature = "vfs")]
+#[derive(Clone)]
 enum RootStart<'path> {
     ProcessRoot(&'path FsContext),
     ScopedNamespaceRoot(&'path FsContext),
@@ -265,11 +238,11 @@ impl<'path> RootAncestry<'path> {
         matches!(&self.start, RootStart::ObservedCovered { .. })
     }
 
-    fn relative_scope(
-        &self,
-        request: &'path str,
+    fn relative_scope<'scope>(
+        &'scope self,
+        request: &'scope str,
         in_root: bool,
-    ) -> Option<TerminalPathScope<'path>> {
+    ) -> Option<TerminalPathScope<'scope>> {
         match &self.start {
             RootStart::ScopedNamespaceRoot(_) if in_root => {
                 TerminalPathScope::namespace_in_root(self.namespace(), self.start(), request).ok()
@@ -285,6 +258,10 @@ impl<'path> RootAncestry<'path> {
                 observation: Ok(start),
                 ..
             } => TerminalPathScope::observed_start(*start, request).ok(),
+            RootStart::ObservedCovered {
+                observation: Ok(start),
+                ..
+            } => TerminalPathScope::covered_start(start, request, in_root).ok(),
             _ => None,
         }
     }
@@ -401,10 +378,11 @@ impl<'a> RelativeCreateWalk<'a> {
         }
     }
 
-    fn into_plain_ancestry<'path>(self, mut start: RootAncestry<'path>) -> RootAncestry<'path> {
-        let prefix: Vec<TerminalAncestor<'path>> = self.prefix;
-        start.edges.extend(prefix);
-        start
+    fn into_plain_ancestry<'path>(self, start: &RootAncestry<'path>) -> RootAncestry<'path> {
+        RootAncestry {
+            start: start.start.clone(),
+            edges: self.prefix,
+        }
     }
 
     fn descend(&mut self, edge: TerminalAncestor<'static>) {
@@ -708,9 +686,8 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
             return None;
         }
         // Selected uncovered starts in existing submounts have a VFS
-        // visibility observation. Keep the old unscoped/covered boundary.
-        if (!self.scoped() || covered)
-            && (!at_namespace_mount || namespace_root.root_location().is_mountpoint())
+        // visibility observation. Keep the old boundary for unscoped opens.
+        if !self.scoped() && (!at_namespace_mount || namespace_root.root_location().is_mountpoint())
         {
             return None;
         }
@@ -790,40 +767,31 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
         #[cfg(feature = "vfs")]
         let mut ancestry = None;
         #[cfg(feature = "vfs")]
-        let (mut relative_start, relative_scope, certify_in_root, initial_root_request) =
-            match &segment.text {
-                Cow::Borrowed(request)
-                    if self.scoped()
-                        && ResolveFlags::all().contains(self.flags)
-                        && end.observes_relative_path_create()
-                        && !covered_start
-                        && (!request.starts_with('/')
-                            || self.flags.contains(ResolveFlags::IN_ROOT)) =>
-                {
-                    let start = self.selected_create_start(&location, false);
-                    let initial_root_request = request.starts_with('/');
-                    let certify_in_root = self.flags.contains(ResolveFlags::IN_ROOT)
-                        && matches!(
-                            start.as_ref().map(|chain| &chain.start),
-                            Some(
-                                RootStart::ScopedNamespaceRoot(_)
-                                    | RootStart::ObservedSelected {
-                                        observation: Ok(_),
-                                        ..
-                                    }
-                            )
-                        );
-                    let scope = start
-                        .as_ref()
-                        // The first RootDir component selects this same logical
-                        // root; only its remaining names go into the certificate.
-                        .and_then(|chain| {
-                            chain.relative_scope(request.trim_start_matches('/'), certify_in_root)
-                        });
-                    (start, scope, certify_in_root, initial_root_request)
-                }
-                _ => (None, None, false, false),
-            };
+        let (relative_start, request) = match &segment.text {
+            Cow::Borrowed(request)
+                if self.scoped()
+                    && ResolveFlags::all().contains(self.flags)
+                    && end.observes_relative_path_create()
+                    && (!request.starts_with('/')
+                        || self.flags.contains(ResolveFlags::IN_ROOT)) =>
+            {
+                (
+                    self.selected_create_start(&location, covered_start),
+                    *request,
+                )
+            }
+            _ => (None, ""),
+        };
+        #[cfg(feature = "vfs")]
+        let initial_root_request = request.starts_with('/');
+        #[cfg(feature = "vfs")]
+        let certify_in_root = self.flags.contains(ResolveFlags::IN_ROOT);
+        #[cfg(feature = "vfs")]
+        // The first RootDir component selects this same logical root; only
+        // the remaining names go into the certificate.
+        let relative_scope = relative_start.as_ref().and_then(|chain| {
+            chain.relative_scope(request.trim_start_matches('/'), certify_in_root)
+        });
         #[cfg(feature = "vfs")]
         let mut relative = relative_scope
             .as_ref()
@@ -842,7 +810,9 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                 let first = offset == 0;
                 segment.offset = segment.text.len() - components.as_path().as_str().len();
                 #[cfg(feature = "vfs")]
-                if !matches!(&component, Component::Normal(_)) {
+                if !(matches!(&component, Component::Normal(_))
+                    || !first && matches!(&component, Component::RootDir))
+                {
                     ancestry = None;
                     let resetting = matches!(&component, Component::RootDir)
                         && first
@@ -854,8 +824,8 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                         && first
                         && segment.tail.initial
                         && matches!(&component, Component::RootDir);
-                    // The VFS certificate skips `.` components just as the
-                    // walk does. Directory requirements still apply separately.
+                    // A redundant slash or dot does not change the selected
+                    // location. End-of-segment requirements still apply.
                     if !matches!(&component, Component::ParentDir | Component::CurDir)
                         && !resetting
                         && !initial_root
@@ -867,7 +837,7 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                     Component::CurDir => {
                         direct = None;
                         #[cfg(feature = "vfs")]
-                        if first && segment.tail.initial && covered_start {
+                        if first && segment.tail.initial && covered_start && relative.is_none() {
                             // The dot did not move away from the held
                             // backing directory selected for this walk.
                             ancestry = self.selected_create_start(&location, true);
@@ -980,10 +950,18 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                         self.observer.search(&location)?;
                         #[cfg(feature = "vfs")]
                         if segment.tail.initial
-                            && let Some(RootStart::ObservedSelected {
-                                observation: Err(error),
-                                ..
-                            }) = relative_start.as_ref().map(|chain| &chain.start)
+                            && let Some(error) =
+                                relative_start
+                                    .as_ref()
+                                    .and_then(|chain| match &chain.start {
+                                        RootStart::ObservedSelected { observation, .. } => {
+                                            observation.as_ref().err()
+                                        }
+                                        RootStart::ObservedCovered { observation, .. } => {
+                                            observation.as_ref().err()
+                                        }
+                                        _ => None,
+                                    })
                         {
                             // A leading dot or root separator does not
                             // discharge an error from the observed start.
@@ -1077,7 +1055,7 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                                         self.check_containment(&location)?;
                                         let terminal = TerminalName {
                                             ancestry: relative_start
-                                                .take()
+                                                .as_ref()
                                                 .map(|start| walk.into_plain_ancestry(start)),
                                             ..TerminalName::new(location.clone(), name, None)
                                         };
@@ -1150,6 +1128,31 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                         } else {
                             FinalLookup::Existing(location.lookup_no_follow(name)?)
                         };
+                        #[cfg(feature = "vfs")]
+                        let (lookup, link_component) = if matches!(lookup, FinalLookup::Missing)
+                            && let Some(walk) = &relative
+                            && let Some(steps) = &walk.steps
+                        {
+                            self.check_containment(&location)?;
+                            let observation = self
+                                .context
+                                .mount_namespace()
+                                .terminal_observation(&location, name, None)?
+                                .with_path_steps(walk.scope, steps);
+                            let selected = end.create_path_terminal(
+                                observation,
+                                &location,
+                                name,
+                                self.context,
+                                &walk.searched,
+                            )?;
+                            // A compatible or read-only reobservation no
+                            // longer carries the original terminal token.
+                            relative = None;
+                            (selected, None)
+                        } else {
+                            (lookup, link_component)
+                        };
                         let (next, new, observed) = match lookup {
                             FinalLookup::Existing(loc) => (loc, false, false),
                             FinalLookup::Observed(loc) => (loc, false, true),
@@ -1162,25 +1165,6 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                             }
                             FinalLookup::Missing => {
                                 self.check_containment(&location)?;
-                                #[cfg(feature = "vfs")]
-                                if let Some(walk) = &relative
-                                    && let Some(steps) = &walk.steps
-                                {
-                                    let observation = self
-                                        .context
-                                        .mount_namespace()
-                                        .terminal_observation(&location, name, None)?
-                                        .with_path_steps(walk.scope, steps);
-                                    let pin = end.create_path_terminal(
-                                        observation,
-                                        &location,
-                                        self.context,
-                                        &walk.searched,
-                                    )?;
-                                    return Ok(ControlFlow::Continue(WalkTarget::AdmittedCreate(
-                                        pin,
-                                    )));
-                                }
                                 let terminal = TerminalName::new(location, name, direct);
                                 #[cfg(feature = "vfs")]
                                 let terminal = terminal.with_root_ancestry(ancestry);
@@ -1259,6 +1243,19 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                                 && terminal_component
                                 && !require_dir
                                 && next.node_type() == NodeType::RegularFile
+                                && let Some(start) = relative_start
+                                    .as_ref()
+                                    .filter(|start| start.is_covered_start())
+                                && relative.as_ref().is_some_and(|walk| walk.steps.is_none())
+                                && let Some(walk) = relative.take()
+                            {
+                                ancestry = Some(walk.into_plain_ancestry(start));
+                            }
+                            #[cfg(feature = "vfs")]
+                            if observed
+                                && terminal_component
+                                && !require_dir
+                                && next.node_type() == NodeType::RegularFile
                                 && Arc::ptr_eq(location.mountpoint(), next.mountpoint())
                                 && ancestry
                                     .as_ref()
@@ -1303,10 +1300,22 @@ impl<'ctx, 'a, 'trace, T> PathWalk<'ctx, 'a, 'trace, T> {
                     }
                 }
             }
-            if jumped && segment.tail.required != DirectoryRequirement::None {
-                self.observer.search(&location)?;
-            } else {
-                segment.tail.required.check(&location, &mut self.observer)?;
+            match (segment.tail.required, jumped) {
+                (DirectoryRequirement::None, _) => {}
+                (DirectoryRequirement::Directory, false) => location.check_is_dir()?,
+                _ => self.observer.search(&location)?,
+            }
+            #[cfg(feature = "vfs")]
+            if !jumped
+                && let Some(walk) = &mut relative
+                && let Some(step) = walk
+                    .scope
+                    .observe_directory_check(&location, segment.tail.required)
+            {
+                if segment.tail.required == DirectoryRequirement::Search {
+                    walk.searched.push(location.clone());
+                }
+                walk.push_step(step);
             }
             self.check_containment(&location)?;
             match suffixes.pop() {
@@ -1464,9 +1473,7 @@ struct Segment<'a> {
 
 impl<'a> Segment<'a> {
     fn new(text: Cow<'a, str>, mut tail: WalkTail) -> Self {
-        tail.required = tail
-            .required
-            .max(DirectoryRequirement::from_path(Path::new(&text)));
+        tail.required = tail.required.max(Path::new(&text).directory_requirement());
         Self {
             text,
             offset: 0,

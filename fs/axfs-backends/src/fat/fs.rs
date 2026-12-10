@@ -7,8 +7,8 @@ use core::marker::PhantomPinned;
 use ax_block::{BlockDevice, block::BlockRegion};
 use ax_sync::{Mutex, MutexGuard};
 use axfs_ng_vfs::{
-    DirEntry, Filesystem, FilesystemOps, Reference, StatFs, VfsDomain, VfsResult, WeakDirEntry,
-    path::MAX_NAME_LEN,
+    DirEntry, Filesystem, FilesystemCapabilities, FilesystemOps, Reference, StatFs, VfsDomain,
+    VfsResult, WeakDirEntry, path::MAX_NAME_LEN,
 };
 use slab::Slab;
 
@@ -82,6 +82,10 @@ impl FatFilesystem {
 impl FilesystemOps for FatFilesystem {
     fn name(&self) -> &str {
         "vfat"
+    }
+
+    fn capabilities(&self) -> FilesystemCapabilities {
+        FilesystemCapabilities::LEGACY_SCOPED_CREATE
     }
 
     fn is_readonly(&self) -> bool {

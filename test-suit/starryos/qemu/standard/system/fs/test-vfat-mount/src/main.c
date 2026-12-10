@@ -23,6 +23,12 @@
 #define FSCONFIG_SET_STRING 1
 #define FSCONFIG_CMD_CREATE 6
 #define MOVE_MOUNT_F_EMPTY_PATH 0x00000004
+#ifndef SYS_openat2
+#define SYS_openat2 437
+#endif
+#ifndef RESOLVE_BENEATH
+#define RESOLVE_BENEATH 0x08ULL
+#endif
 
 static void require(int condition, const char *operation)
 {
@@ -109,9 +115,15 @@ int main(void)
             "vfat rejects a regular file as a block source");
     require(mount(BLOCK_NODE, MOUNTPOINT, "vfat", 0, NULL) == 0,
             "mount VFAT through the registered block driver");
-    int file = open(DATA_FILE, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
-    require(file >= 0 && write(file, "vfat", 4) == 4, "write file through legacy mount");
+    int dir = open(MOUNTPOINT, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    require(dir >= 0, "hold the mounted VFAT directory");
+    const struct {
+        uint64_t flags, mode, resolve;
+    } how = {O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600, RESOLVE_BENEATH};
+    int file = syscall(SYS_openat2, dir, "value.txt", &how, sizeof how);
+    require(file >= 0 && write(file, "vfat", 4) == 4, "write file through scoped VFAT open");
     close(file);
+    require(close(dir) == 0, "release the VFAT directory before unmount");
     require(umount(MOUNTPOINT) == 0, "unmount after writing FAT data");
 
     int fsfd = syscall(SYS_fsopen, "vfat", 0);

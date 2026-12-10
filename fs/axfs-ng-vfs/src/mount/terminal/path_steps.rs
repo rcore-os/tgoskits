@@ -6,15 +6,16 @@ use alloc::{
     sync::Arc,
     vec::Vec,
 };
-use core::str::Split;
 
 use super::{
-    AncestorStart, TerminalAncestor, TerminalBinding, TerminalPathBinding, TerminalPathTrace,
-    TerminalSlotError, TerminalStart,
+    AncestorStart, TerminalAncestor, TerminalBinding, TerminalCoveredStart, TerminalPathBinding,
+    TerminalPathTrace, TerminalSlotError, TerminalStart,
 };
 use crate::{
-    DentryPosition, Location, MountNamespace, Mountpoint, VfsResult, mount::MountAnchor,
-    node::ReferenceKey, path::ValidatedName,
+    DentryPosition, Location, MountNamespace, Mountpoint, VfsResult,
+    mount::MountAnchor,
+    node::ReferenceKey,
+    path::{Component, Components, Path, PathDirectoryRequirement, ValidatedName},
 };
 
 /// The visible result of one component lookup, with optional backing evidence.
@@ -222,7 +223,7 @@ impl<'a> TerminalSymlink<'a> {
     /// An unsupported target can still be used by the ordinary walker,
     /// without carrying this token into terminal admission.
     pub fn supports_relative_target(&self) -> bool {
-        self.target == "." || supports_relative_path(&self.target)
+        !self.target.is_empty() && !self.target.starts_with('/') && supports_names(&self.target)
     }
 
     /// Records the root actually selected for this absolute link expansion.
@@ -323,6 +324,15 @@ pub enum TerminalPathStep<'a> {
     AscendMount(TerminalMountAscent),
     ClampRoot(TerminalRootClamp<'a>),
     CrossMount(TerminalMountCrossing),
+    CheckDirectory(TerminalDirectoryCheck<'a>),
+}
+
+/// A directory requirement actually checked at the end of a path segment.
+/// Search checks must also be replayed by the caller's access policy.
+pub struct TerminalDirectoryCheck<'a> {
+    scope: &'a TerminalPathScope<'a>,
+    directory: Location,
+    required: PathDirectoryRequirement,
 }
 
 /// A consumed `..` that kept the walk at the exact IN_ROOT logical root.
@@ -402,6 +412,26 @@ impl<'a> TerminalPathScope<'a> {
         )
     }
 
+    /// Traces from the pinned backing directory, not the root of its cover.
+    /// The original occupied cover must still match at terminal admission.
+    pub fn covered_start(
+        start: &'a TerminalCoveredStart<'a>,
+        request: &'a str,
+        in_root: bool,
+    ) -> Result<Self, TerminalSlotError> {
+        let policy = if in_root {
+            RootPolicy::InRoot
+        } else {
+            RootPolicy::RelativeOnly
+        };
+        Self::new(
+            start.namespace,
+            AncestorStart::Covered(start),
+            request,
+            policy,
+        )
+    }
+
     /// Records a `..` for which the walker kept its current location at the
     /// IN_ROOT boundary. Call after the walk's search and boundary checks,
     /// only when it does not perform a parent operation. This does not
@@ -412,13 +442,35 @@ impl<'a> TerminalPathScope<'a> {
         )
     }
 
+    /// Records the directory type or search check the walker just performed.
+    /// Admission matches it against the unchanged link text and the selected
+    /// directory before any unconsumed suffix can be used.
+    pub fn observe_directory_check<'b>(
+        &'b self,
+        directory: &Location,
+        required: PathDirectoryRequirement,
+    ) -> Option<TerminalPathStep<'b>> {
+        (required != PathDirectoryRequirement::None && directory.is_dir()).then(|| {
+            TerminalPathStep::CheckDirectory(TerminalDirectoryCheck {
+                scope: self,
+                directory: directory.clone(),
+                required,
+            })
+        })
+    }
+
     fn new(
         namespace: &'a MountNamespace,
         start: AncestorStart<'a>,
         request: &'a str,
         root_policy: RootPolicy,
     ) -> Result<Self, TerminalSlotError> {
-        if !supports_relative_path(request) || request.rsplit('/').next() == Some("..") {
+        if request.is_empty()
+            || request.starts_with('/')
+            || !supports_names(request)
+            || Path::new(request).directory_requirement() != PathDirectoryRequirement::None
+            || request.rsplit('/').next() == Some("..")
+        {
             return Err(TerminalSlotError::Unsupported);
         }
         Ok(Self {
@@ -440,7 +492,10 @@ impl<'a> TerminalPathScope<'a> {
             Mount(&'a TerminalMountCrossing),
         }
         let mut inputs = Vec::new();
-        inputs.push(self.request.split('/'));
+        inputs.push(ReplayInput::new(
+            self.request,
+            PathDirectoryRequirement::None,
+        ));
         let mut trace = TerminalPathTrace {
             bindings: Vec::with_capacity(steps.len()),
             ascents: Vec::new(),
@@ -457,13 +512,13 @@ impl<'a> TerminalPathScope<'a> {
             {
                 return Err(TerminalSlotError::Unsupported);
             }
-            if !parent.ptr_eq(directory) || input != Some(name.as_str()) {
+            if !parent.ptr_eq(directory) || input != Some(ReplayOperand::Name(name.as_str())) {
                 return Err(TerminalSlotError::Reobserve);
             }
             Ok(())
         };
         for step in steps {
-            let input = next_name(&mut inputs);
+            let input = next_operand(&mut inputs);
             match step {
                 TerminalPathStep::Descend(edge) => {
                     let binding = edge.slot();
@@ -496,11 +551,21 @@ impl<'a> TerminalPathScope<'a> {
                         return Err(TerminalSlotError::Unsupported);
                     }
                     used_relative_step = true;
-                    inputs.push(link.target().split('/'));
+                    // A link at the end of its current segment replaces
+                    // that segment and inherits its directory requirement.
+                    // A link before a pending suffix instead gets its own
+                    // segment; its directory check must precede that suffix.
+                    let inherited = match inputs.last() {
+                        Some(input) if input.next.is_none() => {
+                            inputs.pop().expect("last input was present").required
+                        }
+                        _ => PathDirectoryRequirement::None,
+                    };
+                    inputs.push(ReplayInput::new(link.target(), inherited));
                     trace.bindings.push(TerminalPathBinding::plain(binding));
                 }
                 TerminalPathStep::Ascend(ascent) => {
-                    if input != Some("..") {
+                    if input != Some(ReplayOperand::Name("..")) {
                         return Err(TerminalSlotError::Reobserve);
                     }
                     let Some(Descent::Named(binding)) = descents.pop() else {
@@ -516,7 +581,9 @@ impl<'a> TerminalPathScope<'a> {
                     let Some(Descent::Mount(crossing)) = descents.pop() else {
                         return Err(TerminalSlotError::Reobserve);
                     };
-                    if input != Some("..") || !ascent.reverses(crossing, directory) {
+                    if input != Some(ReplayOperand::Name(".."))
+                        || !ascent.reverses(crossing, directory)
+                    {
                         return Err(TerminalSlotError::Reobserve);
                     }
                     trace.ascents.push(ascent);
@@ -527,7 +594,7 @@ impl<'a> TerminalPathScope<'a> {
                     if self.root_policy != RootPolicy::InRoot {
                         return Err(TerminalSlotError::Unsupported);
                     }
-                    if input != Some("..")
+                    if input != Some(ReplayOperand::Name(".."))
                         || !core::ptr::addr_eq(self, clamp.scope)
                         || !directory.ptr_eq(self.start.location())
                         || !descents.is_empty()
@@ -547,14 +614,23 @@ impl<'a> TerminalPathScope<'a> {
                     used_relative_step = true;
                     directory = &crossing.visible;
                 }
+                TerminalPathStep::CheckDirectory(check) => {
+                    if input != Some(ReplayOperand::Check(check.required))
+                        || !core::ptr::addr_eq(self, check.scope)
+                        || !directory.ptr_eq(&check.directory)
+                        || !directory.is_dir()
+                    {
+                        return Err(TerminalSlotError::Reobserve);
+                    }
+                }
             }
         }
         if !used_relative_step {
             return Err(TerminalSlotError::Unsupported);
         }
         if !directory.ptr_eq(terminal_parent)
-            || next_name(&mut inputs) != Some(terminal_name.as_str())
-            || next_name(&mut inputs).is_some()
+            || next_operand(&mut inputs) != Some(ReplayOperand::Name(terminal_name.as_str()))
+            || next_operand(&mut inputs).is_some()
         {
             return Err(TerminalSlotError::Reobserve);
         }
@@ -563,31 +639,61 @@ impl<'a> TerminalPathScope<'a> {
 }
 
 fn supports_absolute_target(target: &str) -> bool {
-    let relative = target.trim_start_matches('/');
-    target.starts_with('/') && (relative.is_empty() || supports_relative_path(relative))
+    target.starts_with('/') && supports_names(target)
 }
 
-// No trailing separators/dots. A ".." needs an actual reverse descent or
-// an explicit clamp at the IN_ROOT boundary.
-fn supports_relative_path(path: &str) -> bool {
-    !path.is_empty()
-        && path != "."
-        && !path.starts_with('/')
-        && !path.ends_with('/')
-        && !path.ends_with("/.")
-        && path.split('/').all(|name| {
-            name.is_empty() || matches!(name, "." | "..") || ValidatedName::parse(name).is_ok()
+fn supports_names(path: &str) -> bool {
+    Path::new(path)
+        .components()
+        .all(|component| match component {
+            Component::Normal(name) => ValidatedName::parse(name).is_ok(),
+            _ => true,
         })
 }
 
-fn next_name<'a>(inputs: &mut Vec<Split<'a, char>>) -> Option<&'a str> {
+#[derive(PartialEq, Eq)]
+enum ReplayOperand<'a> {
+    Name(&'a str),
+    Check(PathDirectoryRequirement),
+}
+
+struct ReplayInput<'a> {
+    components: Components<'a>,
+    next: Option<&'a str>,
+    required: PathDirectoryRequirement,
+}
+
+impl<'a> ReplayInput<'a> {
+    fn new(path: &'a str, inherited: PathDirectoryRequirement) -> Self {
+        let path = Path::new(path);
+        let mut input = Self {
+            components: path.components(),
+            next: None,
+            required: inherited.max(path.directory_requirement()),
+        };
+        input.advance();
+        input
+    }
+
+    fn advance(&mut self) {
+        self.next = self.components.find_map(|component| match component {
+            Component::Normal(name) => Some(name),
+            Component::ParentDir => Some(".."),
+            _ => None,
+        });
+    }
+}
+
+fn next_operand<'a>(inputs: &mut Vec<ReplayInput<'a>>) -> Option<ReplayOperand<'a>> {
     loop {
-        if let Some(name) = inputs
-            .last_mut()?
-            .find(|name| !name.is_empty() && *name != ".")
-        {
-            return Some(name);
+        let input = inputs.last_mut()?;
+        if let Some(name) = input.next.take() {
+            input.advance();
+            return Some(ReplayOperand::Name(name));
         }
-        inputs.pop();
+        let required = inputs.pop()?.required;
+        if required != PathDirectoryRequirement::None {
+            return Some(ReplayOperand::Check(required));
+        }
     }
 }

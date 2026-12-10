@@ -33,9 +33,9 @@ mod namespace;
 mod terminal;
 pub use terminal::{
     TerminalAncestor, TerminalAscent, TerminalComponent, TerminalCoveredStart,
-    TerminalInRootSymlink, TerminalMountAscent, TerminalMountCrossing, TerminalObservation,
-    TerminalPathScope, TerminalPathStep, TerminalRootClamp, TerminalSlotError, TerminalStart,
-    TerminalSymlink,
+    TerminalDirectoryCheck, TerminalInRootSymlink, TerminalMountAscent, TerminalMountCrossing,
+    TerminalObservation, TerminalPathScope, TerminalPathStep, TerminalRootClamp, TerminalSlotError,
+    TerminalStart, TerminalSymlink,
 };
 mod options;
 mod propagation;

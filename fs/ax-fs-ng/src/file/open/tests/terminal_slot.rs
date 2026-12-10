@@ -1001,6 +1001,13 @@ fn covered_snapshot_open_keeps_the_original_cwd_and_dirfd() {
     let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 1000, 1000);
     let start = root.create("start", CreateSpec::Directory, attr).unwrap();
     let inner = start.create("inner", CreateSpec::Directory, attr).unwrap();
+    let mount_at = start
+        .create("mounted", CreateSpec::Directory, attr)
+        .unwrap();
+    mount_at.mount(&crate::test_memory::tmpfs()).unwrap();
+    start
+        .create("link", CreateSpec::Symlink { target: "//inner/" }, attr)
+        .unwrap();
     let lower = start.create("file", CreateSpec::Regular, attr).unwrap();
     let fs = FsContext::new(root.clone()).unwrap();
     let cwd = fs.with_current_dir(start.clone()).unwrap();
@@ -1038,6 +1045,14 @@ fn covered_snapshot_open_keeps_the_original_cwd_and_dirfd() {
             ResolveFlags::IN_ROOT | ResolveFlags::NO_XDEV,
             5,
         ),
+        (
+            &dirfd,
+            "mounted/../link/mixed",
+            &inner,
+            "mixed",
+            ResolveFlags::IN_ROOT,
+            14,
+        ),
     ] {
         let policy = TerminalOpenPolicy::default();
         let ControlFlow::Continue((opened, created)) =
@@ -1062,6 +1077,58 @@ fn covered_snapshot_open_keeps_the_original_cwd_and_dirfd() {
     assert!(matches!(
         cover.lookup_no_follow("inner"),
         Err(VfsError::NotFound)
+    ));
+}
+
+#[cfg(feature = "vfs")]
+#[test]
+fn scoped_create_preserves_link_segment_directory_requirements() {
+    let root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
+    let attr = CreateAttr::new(NodePermission::from_bits_truncate(0o755), 1000, 1000);
+    let dir = root.create("dir", CreateSpec::Directory, attr).unwrap();
+    root.create("plain", CreateSpec::Regular, attr).unwrap();
+    for (name, target) in [
+        ("next", "dir"),
+        ("slash", "next/"),
+        ("dot", "next/."),
+        ("not-dir", "plain/"),
+    ] {
+        root.create(name, CreateSpec::Symlink { target }, attr)
+            .unwrap();
+    }
+    let fs = FsContext::new(root.clone())
+        .unwrap()
+        .with_dirfd(root.clone())
+        .unwrap();
+    let options = regular_create();
+    let open = |path, policy: &TerminalOpenPolicy| {
+        options.open_with_options_and_status(
+            &fs,
+            path,
+            policy,
+            ResolveFlags::BENEATH,
+            fs.link_resolver().as_mut(),
+        )
+    };
+    for (path, name, searches) in [("slash/a", "a", 10), ("dot/b", "b", 14)] {
+        let policy = TerminalOpenPolicy::default();
+        let ControlFlow::Continue((opened, true)) = open(path, &policy).unwrap() else {
+            panic!("expected creation through a link to the selected directory");
+        };
+        assert!(
+            opened
+                .into_file()
+                .unwrap()
+                .location()
+                .ptr_eq(&dir.lookup_no_follow(name).unwrap())
+        );
+        // Search due to the final dot, unlike the slash's type check, runs
+        // both at the end of the link expansion and under reservations.
+        assert_eq!(*policy.searches.lock().unwrap(), searches, "{path}");
+    }
+    assert!(matches!(
+        open("not-dir/file", &TerminalOpenPolicy::default()),
+        Err(VfsError::NotADirectory)
     ));
 }
 
