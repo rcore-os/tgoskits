@@ -6,7 +6,7 @@ use core::sync::atomic::AtomicU32;
 use ax_sync::Mutex;
 use bytemuck::AnyBitPattern;
 
-use crate::sync::RawSpinLock;
+use crate::{device::TtyTermiosGate, sync::RawSpinLock};
 
 pub mod job;
 #[cfg(all(test, axtest))]
@@ -29,6 +29,8 @@ pub struct Terminal {
     pub termios: RawSpinLock<Arc<termios::Termios2>>,
     pub(super) termios_update: Mutex<()>,
     pub pty_number: AtomicU32,
+    /// Serializes blocking reads with termios updates (Linux `termios_rwsem`).
+    pub termios_gate: Arc<TtyTermiosGate>,
 }
 impl Default for Terminal {
     fn default() -> Self {
@@ -51,6 +53,7 @@ impl Terminal {
             termios: RawSpinLock::new(Arc::new(termios)),
             termios_update: Mutex::new(()),
             pty_number: AtomicU32::new(0),
+            termios_gate: Arc::new(TtyTermiosGate::new()),
         }
     }
 

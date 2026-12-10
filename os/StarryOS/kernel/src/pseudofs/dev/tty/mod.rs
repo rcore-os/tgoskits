@@ -35,7 +35,7 @@ pub use self::{
 };
 use crate::{
     StarryError, StarryResult,
-    device::{DeviceDriver, TtyReadPolicy},
+    device::{DeviceDriver, TtyReadGuard, TtyReadPolicy, TtyUpdateGuard},
     mm::{VmMutPtr, VmPtr},
     sync::{Mutex, RawSpinLock},
     task::{
@@ -284,6 +284,9 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
                     // Faultable user memory access inside an atomic context (preemption
                     // disabled) will call might_sleep() in handle_page_fault and panic.
                     let legacy = (arg as *const Termios).vm_read(current)?;
+                    // Wait for active reads to finish before applying the
+                    // update, mirroring Linux's termios_rwsem writer ordering.
+                    let _gate: TtyUpdateGuard = self.terminal.termios_gate.begin_update();
                     let _update = self.terminal.termios_update.lock();
                     let termios = Arc::new(self.terminal.load_termios().with_legacy(legacy));
                     apply_termios_update(
@@ -300,6 +303,8 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
                 }
                 TCSETS2 | TCSETSF2 | TCSETSW2 => {
                     let termios = Arc::new((arg as *const Termios2).vm_read(current)?);
+                    // Same writer ordering as the legacy TCSETS arm.
+                    let _gate: TtyUpdateGuard = self.terminal.termios_gate.begin_update();
                     let _update = self.terminal.termios_update.lock();
                     apply_termios_update(
                         &self.writer,
@@ -460,6 +465,15 @@ impl<R: TtyRead, W: TtyWrite> DeviceDriver for Tty<R, W> {
             vmin: term.special_char(VMIN) as usize,
             vtime: term.special_char(VTIME) as u64,
         })
+    }
+
+    fn tty_read_guard(&self) -> Option<TtyReadGuard> {
+        // The pty master side is a raw stream and does not use the slave's
+        // line discipline, so it takes no termios gate.
+        if self.is_ptm {
+            return None;
+        }
+        Some(self.terminal.termios_gate.begin_read())
     }
 }
 

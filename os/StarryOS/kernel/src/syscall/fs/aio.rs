@@ -799,6 +799,9 @@ fn execute_read(
     dst: &UserBuffer,
 ) -> StarryResult<isize> {
     let mut data = vec![0; dst.len];
+    // Take the termios read gate before sampling the policy so the whole AIO
+    // read uses one terminal configuration, like the synchronous path.
+    let _tty_guard = file.tty_read_guard();
     let read = if let Some(policy) = file.tty_read_policy() {
         // A tty has no file position; Linux AIO reaches the line discipline
         // through `read_iter`, so honor the same blocking and VMIN/VTIME
