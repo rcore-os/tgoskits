@@ -56,8 +56,9 @@ pub(crate) mod tests {
         drm_crtc_types::DrmCrtcFuncs, drm_device_types::DrmDevice, drm_drv_types::DrmDriver,
         drm_file_types::DrmFile, drm_file_upstream::drm_event_reserve_init,
         drm_syncobj_upstream::drm_syncobj_fence_create, drm_vblank_types::DrmVblankCrtc,
-        drm_vblank_upstream::drm_handle_vblank, uapi_drm_types::DrmEventVblank,
+        drm_vblank_upstream::drm_handle_vblank,
     };
+    use linux_drm_uapi::uapi_drm_types::DrmEventVblank;
 
     use super::*;
 

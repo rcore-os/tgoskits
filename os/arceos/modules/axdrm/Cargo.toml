@@ -18,6 +18,7 @@ ax-mm.workspace = true
 ax-percpu.workspace = true
 ax-task.workspace = true
 kdrm-core.workspace = true
+linux-drm-uapi.workspace = true
 drm-kapi.workspace = true
 log.workspace = true
 rdif-display.workspace = true

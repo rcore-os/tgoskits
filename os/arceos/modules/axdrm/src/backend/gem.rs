@@ -41,8 +41,8 @@ use kdrm_core::{
     drm_modeset_helper_upstream::drm_helper_mode_fill_fb_struct,
     drm_plane_upstream::drm_any_plane_has_format,
     drm_prime_upstream::{DmaBuf, DmaBufAttachment, drm_gem_prime_export},
-    uapi_drm_mode_types::{DrmModeCreateDumb, DrmModeFbCmd2},
 };
+use linux_drm_uapi::uapi_drm_mode_types::{DrmModeCreateDumb, DrmModeFbCmd2};
 
 const NEG_EINVAL: i32 = -drm_kapi::config::EINVAL;
 const NEG_ENOENT: i32 = -drm_kapi::config::ENOENT;
@@ -660,7 +660,7 @@ unsafe extern "C" fn ax_framebuffer_dirtyfb(
     file_priv: *mut DrmFile,
     flags: u32,
     color: u32,
-    clips: *mut kdrm_core::uapi_drm_types::DrmClipRect,
+    clips: *mut linux_drm_uapi::uapi_drm_types::DrmClipRect,
     num_clips: u32,
 ) -> i32 {
     // SAFETY: DIRTYFB supplies a live framebuffer/file and copied clip array;

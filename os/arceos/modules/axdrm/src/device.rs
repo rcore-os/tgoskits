@@ -34,8 +34,8 @@ use kdrm_core::{
     drm_simple_kms_helper_types_upstream::{DrmSimpleDisplayPipe, DrmSimpleDisplayPipeFuncs},
     drm_simple_kms_helper_upstream::drm_simple_display_pipe_init,
     drm_vblank_upstream::drm_vblank_init,
-    uapi_drm_consts::DRM_MODE_CONNECTOR_VIRTUAL,
 };
+use linux_drm_uapi::uapi_drm_consts::DRM_MODE_CONNECTOR_VIRTUAL;
 
 use crate::backend::{fence, gem, kms, virtgpu};
 

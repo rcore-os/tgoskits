@@ -51,9 +51,8 @@ use kdrm_core::{
     drm_plane_upstream::{drm_plane_cleanup, drm_universal_plane_init},
     drm_simple_kms_helper_types_upstream::{DrmSimpleDisplayPipe, DrmSimpleDisplayPipeFuncs},
     drm_simple_kms_helper_upstream::drm_simple_display_pipe_init,
-    uapi_drm_consts::{DRM_FORMAT_XRGB8888, DRM_MODE_CONNECTOR_VIRTUAL},
-    uapi_drm_types::DrmClipRect,
 };
+use linux_drm_uapi::{uapi_drm_consts::*, uapi_drm_types::*};
 
 use super as atomic;
 use super::DrmAtomicCommit;
@@ -398,7 +397,8 @@ fn atomic_primary_intent_survives_helper_expansion_and_clear() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
             output.status.success() && stdout.contains(DONE),
-            "{stdout}\n{stderr}"
+            "{stdout}
+{stderr}"
         );
         return;
     }

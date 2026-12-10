@@ -35,6 +35,7 @@ members = [
     "components/axsched",
     "components/cpumask",
     "components/kdrm-core",
+    "components/linux-drm-uapi",
     "components/drm-kapi",
     "components/crate_interface",
     "components/trait-ffi/trait-ffi",
@@ -174,6 +175,7 @@ ax-gpu = { version = "0.1", path = "os/arceos/modules/axgpu" }
 ax-graphics = { version = "0.1", path = "os/arceos/modules/axgraphics" }
 ax-drm = { version = "0.1", path = "os/arceos/modules/axdrm" }
 kdrm-core = { version = "0.1", path = "components/kdrm-core" }
+linux-drm-uapi = { version = "0.1", path = "components/linux-drm-uapi" }
 drm-kapi = { version = "0.1", path = "components/drm-kapi" }
 ax-driver = { version = "0.18", path = "drivers/ax-driver" }
 virtio-drivers = { version = "0.13.0", default-features = false }
