@@ -5,6 +5,8 @@ use axfs_ng_vfs::{
     AccessPolicy, AllowAllPolicy, Location, MountFlags, NodeFlags, NodePermission, NodeType,
     OpenCreateKind, VfsError, VfsResult, path::Path,
 };
+#[cfg(test)]
+use axfs_ng_vfs::{CreateAttr, MountNamespace, PinnedLocation, TerminalSlotError};
 
 use super::{
     WriteAccess,
@@ -408,6 +410,16 @@ impl OpenOptions {
                 self.open_name_checked(&terminal.parent, &terminal.name, credentials)?
             }
         };
+        self.finish_path_open(location, credentials, newly_created)
+            .map(ControlFlow::Continue)
+    }
+
+    fn finish_path_open(
+        &self,
+        location: Location,
+        credentials: &dyn AccessPolicy,
+        newly_created: bool,
+    ) -> VfsResult<(OpenResult, bool)> {
         if self.create_new && !newly_created {
             return Err(VfsError::AlreadyExists);
         }
@@ -415,7 +427,51 @@ impl OpenOptions {
             return Err(VfsError::FilesystemLoop);
         }
         self._open(location, credentials, newly_created)
-            .map(|opened| ControlFlow::Continue((opened, newly_created)))
+            .map(|opened| (opened, newly_created))
+    }
+
+    // Keep the slot adapter out of production until the caller can establish
+    // backend support and the required mount/lazy-detach boundary. `None`
+    // only means the walk supplied no eligible slot, never a VFS errno.
+    // Keep every admission error intact: this operation neither reobserves
+    // a stale parent nor retries a committed effect.
+    #[cfg(test)]
+    fn admit_prepared_terminal<'a>(
+        &'a self,
+        namespace: &MountNamespace,
+        target: &WalkTarget,
+        credentials: &'a dyn AccessPolicy,
+    ) -> Result<Option<AdmittedTerminal<'a>>, TerminalSlotError> {
+        let (pin, newly_created) = match target {
+            WalkTarget::Missing(terminal)
+                if self.create && matches!(self.create_kind, OpenCreateKind::Regular) =>
+            {
+                let (uid, gid) = self.user.unwrap_or((0, 0));
+                let attr =
+                    CreateAttr::new(NodePermission::from_bits_truncate(self.mode as _), uid, gid);
+                let pin = namespace
+                    .terminal_observation(&terminal.parent, &terminal.name, None)?
+                    .create_missing(attr, credentials)?;
+                (pin, true)
+            }
+            WalkTarget::Existing {
+                location,
+                observed_name: Some(terminal),
+                newly_created: false,
+            } => {
+                let pin = namespace
+                    .terminal_observation(&terminal.parent, &terminal.name, Some(location))?
+                    .pin_existing(credentials)?;
+                (pin, false)
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(AdmittedTerminal {
+            pin,
+            newly_created,
+            options: self,
+            credentials,
+        }))
     }
 
     /// Observes the target using the same link resolver and flags as the open.
@@ -520,6 +576,26 @@ impl OpenOptions {
         // restriction "(_,true) && truncate && !create_new → false" was too
         // strict. Fixes bug-open-append-trunc-einval.
         true
+    }
+}
+
+#[cfg(test)]
+struct AdmittedTerminal<'a> {
+    pin: PinnedLocation,
+    newly_created: bool,
+    options: &'a OpenOptions,
+    credentials: &'a dyn AccessPolicy,
+}
+
+#[cfg(test)]
+impl AdmittedTerminal<'_> {
+    fn open(self) -> VfsResult<(OpenResult, bool)> {
+        // The mount pin stays live through open, including any truncation.
+        self.options.finish_path_open(
+            self.pin.location().clone(),
+            self.credentials,
+            self.newly_created,
+        )
     }
 }
 

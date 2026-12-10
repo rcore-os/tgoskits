@@ -5,8 +5,8 @@ use std::sync::Mutex;
 use axfs_ng_vfs::{
     AccessPolicy, CreateAttr, CreateSpec, DirEntry, DirEntrySink, DirMutOps, DirNode, DirNodeOps,
     DirectoryCursor, FileNode, Filesystem, FilesystemOps, InstalledEntry, Location, Metadata,
-    MetadataUpdate, MountNamespace, Mountpoint, NodeOps, NodePermission, NodeType, PinnedLocation,
-    Reference, RenameOptions, TerminalSlotError, VfsError, VfsResult, WeakDirEntry,
+    MetadataUpdate, MountNamespace, Mountpoint, NodeOps, NodePermission, NodeType, Reference,
+    RenameOptions, TerminalSlotError, VfsError, VfsResult, WeakDirEntry,
     path::{Path, ValidatedName},
     tree::{SimpleFile, SimpleFs, SimpleFsNode},
 };
@@ -58,27 +58,6 @@ fn prepare(
     }
 }
 
-// The fixture consumes the original missing observation, not a fresh lookup
-// calculated from the requested pathname. Return all error classes unchanged.
-fn create_prepared(
-    ns: &MountNamespace,
-    target: &WalkTarget,
-    options: &OpenOptions,
-    policy: &dyn AccessPolicy,
-) -> Result<PinnedLocation, TerminalSlotError> {
-    let WalkTarget::Missing(TerminalName { parent, name }) = target else {
-        panic!("expected a missing final name");
-    };
-    let (uid, gid) = options.user.unwrap();
-    let attr = CreateAttr::new(
-        NodePermission::from_bits_truncate(options.mode as _),
-        uid,
-        gid,
-    );
-    ns.terminal_observation(parent, name, None)?
-        .create_missing(attr, policy)
-}
-
 #[test]
 fn prepared_terminal_slot_creates_and_opens_only_the_observed_binding() {
     let root = Mountpoint::new_root(&crate::test_memory::tmpfs()).root_location();
@@ -98,30 +77,45 @@ fn prepared_terminal_slot_creates_and_opens_only_the_observed_binding() {
 
     let denied = prepare(&fs, &options, path, &reader);
     assert_eq!(
-        create_prepared(&ns, &denied, &options, &reader).unwrap_err(),
-        TerminalSlotError::Rejected(VfsError::PermissionDenied)
+        options.admit_prepared_terminal(&ns, &denied, &reader).err(),
+        Some(TerminalSlotError::Rejected(VfsError::PermissionDenied))
     );
     let missing = prepare(&fs, &options, path, &owner);
-    parent.mountpoint().set_readonly(true);
+    parent.mountpoint().set_readonly(true).unwrap();
     assert_eq!(
-        create_prepared(&ns, &missing, &options, &owner).unwrap_err(),
-        TerminalSlotError::Rejected(VfsError::ReadOnlyFilesystem)
+        options.admit_prepared_terminal(&ns, &missing, &owner).err(),
+        Some(TerminalSlotError::Rejected(VfsError::ReadOnlyFilesystem))
     );
     assert!(matches!(fs.resolve(path), Err(VfsError::NotFound)));
-    parent.mountpoint().set_readonly(false);
-    let created = create_prepared(&ns, &missing, &options, &owner).unwrap();
+    parent.mountpoint().set_readonly(false).unwrap();
+    let admitted = options
+        .admit_prepared_terminal(&ns, &missing, &owner)
+        .unwrap()
+        .unwrap();
+    let (opened, newly_created) = admitted.open().unwrap();
+    assert!(newly_created);
+    let opened = opened.into_file().unwrap();
+    let created = opened.location().clone();
     let attr = created.metadata().unwrap();
     assert_eq!((attr.uid, attr.gid, attr.mode.bits()), (1000, 1000, 0o600));
-    let opened = options
-        ._open(created.location().clone(), &owner, true)
-        .unwrap()
-        .into_file()
-        .unwrap();
     assert!(opened.location().ptr_eq(&fs.resolve(path).unwrap()));
     assert_eq!(
-        create_prepared(&ns, &missing, &options, &owner).unwrap_err(),
-        TerminalSlotError::Reobserve
+        options.admit_prepared_terminal(&ns, &missing, &owner).err(),
+        Some(TerminalSlotError::Reobserve)
     );
+
+    let mut exclusive = options.clone();
+    exclusive.create_new(true);
+    for (readonly, expected) in [
+        (true, VfsError::ReadOnlyFilesystem),
+        (false, VfsError::AlreadyExists),
+    ] {
+        parent.mountpoint().set_readonly(readonly).unwrap();
+        assert!(matches!(
+            exclusive.open_with_credentials(&fs, path, &owner),
+            Err(error) if error == expected
+        ));
+    }
 
     for (link, target) in [("relative", path), ("absolute", "/dir/slot")] {
         fs.root_dir()
@@ -135,20 +129,11 @@ fn prepared_terminal_slot_creates_and_opens_only_the_observed_binding() {
     let mut follow = options.clone();
     follow.no_follow = false;
     let targets = ["relative", "absolute"].map(|path| prepare(&fs, &follow, path, &owner));
-    let observations = targets.each_ref().map(|target| {
-        let WalkTarget::Existing {
-            location,
-            observed_name: Some(TerminalName { parent, name }),
-            newly_created: false,
-        } = target
-        else {
-            panic!("expected the bound final target of the symlink");
-        };
-        let observe = || {
-            ns.terminal_observation(parent, name, Some(location))
-                .unwrap()
-        };
-        (observe().pin_existing(&owner).unwrap(), observe())
+    let admitted = targets.each_ref().map(|target| {
+        follow
+            .admit_prepared_terminal(&ns, target, &owner)
+            .unwrap()
+            .unwrap()
     });
     parent.rename("slot", &parent, "moved").unwrap();
     let replacement = parent
@@ -159,16 +144,14 @@ fn prepared_terminal_slot_creates_and_opens_only_the_observed_binding() {
         )
         .unwrap();
     let moved = parent.lookup_no_follow("moved").unwrap();
-    for (pin, observation) in observations {
+    for (admitted, target) in admitted.into_iter().zip(&targets) {
         assert_eq!(
-            observation.pin_existing(&owner).unwrap_err(),
-            TerminalSlotError::Reobserve
+            follow.admit_prepared_terminal(&ns, target, &owner).err(),
+            Some(TerminalSlotError::Reobserve)
         );
-        let opened = follow
-            ._open(pin.location().clone(), &owner, false)
-            .unwrap()
-            .into_file()
-            .unwrap();
+        let (opened, newly_created) = admitted.open().unwrap();
+        assert!(!newly_created);
+        let opened = opened.into_file().unwrap();
         assert!(opened.location().ptr_eq(&created));
         assert!(opened.location().ptr_eq(&moved));
         assert!(!opened.location().ptr_eq(&replacement));
@@ -220,6 +203,13 @@ fn prepared_terminal_slot_omits_names_not_bound_to_the_visible_target() {
             "{path}"
         );
     }
+    let crossed = prepare(&fs, &options, "mount", &owner);
+    assert!(
+        options
+            .admit_prepared_terminal(&namespace(&fs), &crossed, &owner)
+            .unwrap()
+            .is_none()
+    );
     // An earlier crossing does not change the source of a later name lookup.
     assert!(matches!(
         prepare(&fs, &options, "mount/file", &owner),
@@ -253,11 +243,19 @@ fn prepared_terminal_slot_reports_committed_error_without_retrying() {
     let ns = namespace(&fs);
     let options = regular_create();
     let owner = credentials(1000, 1000, &[]);
+    let unsupported = prepare(&fs, &options, "unsupported", &owner);
+    assert_eq!(
+        options
+            .admit_prepared_terminal(&ns, &unsupported, &owner)
+            .err(),
+        Some(TerminalSlotError::Rejected(VfsError::OperationNotSupported))
+    );
+    assert!(matches!(fs.resolve("unsupported"), Err(VfsError::NotFound)));
     let missing = prepare(&fs, &options, "slot", &owner);
 
     assert_eq!(
-        create_prepared(&ns, &missing, &options, &owner).unwrap_err(),
-        TerminalSlotError::Committed(VfsError::Io)
+        options.admit_prepared_terminal(&ns, &missing, &owner).err(),
+        Some(TerminalSlotError::Committed(VfsError::Io))
     );
     assert_eq!(
         fs.resolve("slot").unwrap().node_type(),
