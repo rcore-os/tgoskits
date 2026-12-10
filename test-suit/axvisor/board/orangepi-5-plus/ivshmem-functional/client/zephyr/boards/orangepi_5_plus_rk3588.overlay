@@ -7,7 +7,7 @@
  * ITS description.
  */
 
-#include "../../../../../../../../zephyr/ivshmem/samples/common/boards/orangepi_5_plus_rk3588_axvisor.dtsi"
+#include "../../../../../../../../apps/zephyr/ivshmem/samples/common/boards/orangepi_5_plus_rk3588_axvisor.dtsi"
 
 / {
 	chosen {
