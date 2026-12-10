@@ -10,7 +10,10 @@ use alloc::{
 };
 
 use ax_memory_addr::{PAGE_SIZE_4K, VirtAddr, VirtAddrRange};
-use ax_runtime::hal::{paging::MappingFlags, time::monotonic_time_nanos};
+use ax_runtime::hal::{
+    paging::MappingFlags,
+    time::{monotonic_time_nanos, wall_time},
+};
 use bytemuck::AnyBitPattern;
 use linux_raw_sys::general::*;
 
@@ -19,7 +22,7 @@ use crate::{
     StarryError, StarryResult,
     mm::{AddressSpaceMutationOutcome, MmPin, SharedMemoryObject},
     sync::Mutex,
-    task::{PidIdentityId, PidNamespaceId, PidSnapshot},
+    task::{Cred, PidIdentityId, PidNamespaceId, PidSnapshot},
 };
 
 /// Data structure describing a shared memory segment.
@@ -34,7 +37,7 @@ pub struct ShmidDs {
     shm_atime: __kernel_time_t,
     /// time of last shmdt()
     shm_dtime: __kernel_time_t,
-    /// time of last change by shmctl()
+    /// Realtime seconds of creation or last IPC_SET.
     pub shm_ctime: __kernel_time_t,
     /// pid of creator
     shm_cpid: __kernel_pid_t,
@@ -79,7 +82,7 @@ impl ShmidDs {
             shm_segsz: size as __kernel_size_t,
             shm_atime: 0,
             shm_dtime: 0,
-            shm_ctime: 0,
+            shm_ctime: wall_time().as_secs() as __kernel_time_t,
             shm_cpid: 0,
             shm_lpid: 0,
             shm_nattch: 0,
@@ -256,15 +259,24 @@ impl ShmSegment {
         status
     }
 
-    /// Validates a `shmget` against an existing segment.
-    ///
-    /// Mirrors Linux `shm_more_checks()`: the call is rejected with
-    /// `EINVAL` only when the requested size is larger than the segment.
-    /// The permission bits passed in `shmflg` do not have to match those
-    /// used when the segment was created.
-    pub fn try_update(&self, size: usize) -> StarryResult<isize> {
+    /// Checks the requested size and access to an existing shared-memory segment.
+    pub(crate) fn lookup_id(&self, size: usize, flags: usize, cred: &Cred) -> StarryResult<isize> {
         if size as __kernel_size_t > self.shmid_ds.shm_segsz {
             return Err(StarryError::InvalidInput);
+        }
+
+        let perm = &self.shmid_ds.shm_perm;
+        let granted = if cred.euid == perm.uid || cred.euid == perm.cuid {
+            perm.mode >> 6
+        } else if cred.in_group(perm.gid) || cred.in_group(perm.cgid) {
+            perm.mode >> 3
+        } else {
+            perm.mode
+        };
+        // The requested access may be written in any of the three mode fields.
+        let requested = (flags | flags >> 3 | flags >> 6) & 0o7;
+        if requested & !(granted as usize) != 0 && !cred.has_cap(CAP_IPC_OWNER) {
+            return Err(StarryError::PermissionDenied);
         }
         Ok(self.shmid as isize)
     }
@@ -427,7 +439,6 @@ impl ShmManager {
             .ok_or(StarryError::InvalidInput)?;
         let mut segment = segment.lock();
         segment.rmid = true;
-        segment.shmid_ds.shm_ctime = monotonic_time_nanos() as __kernel_time_t;
         self.make_private(shmid);
         if segment.attach_count() == 0 {
             drop(segment);
