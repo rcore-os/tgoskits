@@ -1,0 +1,32 @@
+# The StarryOS PIE kernel uses the x86_64 UEFI handoff.
+args = [
+    "-machine",
+    "q35",
+    "-cpu",
+    "max",
+    "-nographic",
+    "-m",
+    "2G",
+    "-device",
+    "nvme,drive=disk0,serial=tgoskits,max_ioqpairs=64,msix_qsize=65",
+    "-drive",
+    "id=disk0,if=none,format=raw,file=${workspace}/target/axbuild/rootfs/rootfs-x86_64-alpine.img",
+    "-device",
+    "virtio-net-pci,netdev=net0",
+    "-netdev",
+    "user,id=net0",
+]
+uefi = true
+to_bin = true
+shell_check_steps = [
+    { shell_prefix = "root@starry:", shell_cmd = "/usr/bin/gemini-cli-offline-smoke.sh", success_regex = ["(?m)^STARRY_GEMINI_CLI_L1_PASSED\\s*$"] },
+]
+fail_regex = [
+    "(?i)\\bpanic(?:ked)?\\b",
+    "(?i)page fault",
+    "(?i)segmentation fault",
+    "(?i)illegal instruction",
+    "(?i)\\bSIGILL\\b",
+    "(?m)^STARRY_GEMINI_CLI_L1_FAILED\\s*$",
+]
+timeout = 300
