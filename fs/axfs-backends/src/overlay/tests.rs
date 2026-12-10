@@ -56,6 +56,7 @@ fn copy_up_returns_the_published_upper_object_without_reopening_the_name() {
         &source,
         &upper,
         "payload",
+        None,
         |work, from, upper, to, options| {
             let report = work.rename_with_report(from, upper, to, options)?;
             assert_eq!(report.status, Ok(()));
@@ -139,6 +140,79 @@ fn open_regular_file_keeps_its_ordered_upper_after_rename_and_unlink() {
     bytes.fill(0);
     assert_eq!(reader.read_at(&mut bytes[..], 0).unwrap(), 4);
     assert_eq!(&bytes, b"abcd");
+}
+
+#[test]
+fn lower_file_keeps_its_own_published_copy_after_rename_and_name_reuse() {
+    for completion in [Ok(()), Err(VfsError::Io)] {
+        let root = Mountpoint::new_root(&crate::memory::tmpfs()).root_location();
+        let lower = root.create("lower", CreateSpec::Directory, ATTR).unwrap();
+        let upper = root.create("upper", CreateSpec::Directory, ATTR).unwrap();
+        let work = root.create("work", CreateSpec::Directory, ATTR).unwrap();
+        let source = lower.create("payload", CreateSpec::Regular, ATTR).unwrap();
+        assert_eq!(
+            open_write(source.clone())
+                .unwrap()
+                .write_at(b"old".as_slice(), 0),
+            Ok(3)
+        );
+        let filesystem = new_overlayfs(
+            root.mountpoint().domain(),
+            OverlayOptions {
+                lower_dirs: alloc::vec![lower],
+                upper_dir: Some(upper.clone()),
+                work_dir: Some(work),
+            },
+        )
+        .unwrap();
+        let merged = Mountpoint::new_root(&filesystem).root_location();
+        let selected = merged.lookup_no_follow("payload").unwrap();
+        let old_reader = open_read(selected.clone()).unwrap();
+        let old_writer = open_write(selected.clone()).unwrap();
+
+        let expected = if let Err(error) = completion {
+            // Commit a real ordered upper rename, then fail its completion.
+            let overlay = selected.entry().downcast::<OverlayFile>().unwrap();
+            let status = overlay.ensure_upper_with_publish(|work, from, upper, to, options| {
+                let mut report = work.rename_with_report(from, upper, to, options)?;
+                assert_eq!(report.status, Ok(()));
+                report.status = Err(error);
+                Ok(report)
+            });
+            assert!(matches!(status, Err(VfsError::Io)));
+            b"old!"
+        } else {
+            assert_eq!(old_writer.write_at(b"own".as_slice(), 0), Ok(3));
+            b"own!"
+        };
+        let installed = upper.lookup_no_follow("payload").unwrap();
+        merged.rename("payload", &merged, "moved").unwrap();
+        assert!(is_whiteout(&upper.lookup_no_follow("payload").unwrap()).unwrap());
+        let replacement = merged.create("payload", CreateSpec::Regular, ATTR).unwrap();
+        assert_eq!(
+            open_write(replacement.clone())
+                .unwrap()
+                .write_at(b"new".as_slice(), 0),
+            Ok(3)
+        );
+
+        assert_eq!(old_writer.write_at(b"!".as_slice(), 3), Ok(1));
+        let moved = upper.lookup_no_follow("moved").unwrap();
+        assert!(moved.ptr_eq(&installed));
+        for reader in [old_reader, open_read(moved).unwrap()] {
+            let mut bytes = [0; 4];
+            assert_eq!(reader.read_at(&mut bytes[..], 0), Ok(4));
+            assert_eq!(&bytes, expected);
+        }
+        for (location, expected) in [(replacement, b"new"), (source, b"old")] {
+            let mut bytes = [0; 4];
+            assert_eq!(
+                open_read(location).unwrap().read_at(&mut bytes[..], 0),
+                Ok(3)
+            );
+            assert_eq!(&bytes[..3], expected);
+        }
+    }
 }
 
 #[test]
@@ -296,6 +370,7 @@ pub(crate) fn assert_copy_up_after_publish_failure(
         &source,
         &upper,
         "payload",
+        None,
         |work, from, upper, to, options| {
             let report = publish(work, from, upper, to, options)?;
             assert!(matches!(

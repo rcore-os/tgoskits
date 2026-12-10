@@ -453,7 +453,7 @@ fn copy_entry(
     dst_dir: &Location,
     name: &str,
 ) -> VfsResult<Location> {
-    copy_entry_with_publish(fs, src, dst_dir, name, Location::rename_with_report)
+    copy_entry_with_publish(fs, src, dst_dir, name, None, Location::rename_with_report)
 }
 
 fn copy_entry_with_publish(
@@ -461,6 +461,7 @@ fn copy_entry_with_publish(
     src: &Location,
     dst_dir: &Location,
     name: &str,
+    copied_upper: Option<&Mutex<Option<Location>>>,
     publish: impl FnOnce(
         &Location,
         &str,
@@ -470,6 +471,9 @@ fn copy_entry_with_publish(
     ) -> VfsResult<RenameReport<Location>>,
 ) -> VfsResult<Location> {
     let _copy_up = fs.copy_up.lock();
+    if let Some(upper) = copied_upper.and_then(|slot| slot.lock().clone()) {
+        return Ok(upper);
+    }
     if let Some(upper) = lookup_visible_upper(dst_dir, name)? {
         return Ok(upper);
     }
@@ -544,6 +548,14 @@ fn copy_entry_with_publish(
         },
         Err(error) => (Err(error), false, None),
     };
+    if meta.node_type == NodeType::RegularFile
+        && let (Some(slot), Some(installed)) = (copied_upper, &installed)
+    {
+        // Publish to this file wrapper before returning completion status
+        // or releasing copy_up. A committed upper object is still the
+        // wrapper's backing even when persistence reports an error.
+        *slot.lock() = Some(installed.clone());
+    }
     if let Err(error) = status {
         // An upper move can be committed even if completion failed. The work
         // name is then no longer ours, and cleanup is not a rollback.
@@ -757,6 +769,7 @@ impl OverlayDir {
             let node = Arc::new(OverlayFile {
                 fs: self.fs.clone(),
                 upper: upper.map(|(parent, child)| ObservedUpper::new(parent, name, child)),
+                copied_upper: Mutex::new(None),
                 upper_dir: Mutex::new(upper_dir),
                 parent_path: self.path.clone(),
                 name: name.to_string(),
@@ -1077,6 +1090,9 @@ struct OverlayFile {
     name: String,
     /// Upper file captured when the entry was built.
     upper: Option<ObservedUpper>,
+    /// Exact regular upper backing published by this wrapper's own copy-up.
+    /// This does not track the merged pathname or another wrapper's copy-up.
+    copied_upper: Mutex<Option<Location>>,
     /// Lower file captured when the entry was built.
     lower: Option<Location>,
 }
@@ -1121,32 +1137,64 @@ impl OverlayFile {
         Ok(upper_dir)
     }
 
-    /// Use the selected object when its native backend preserves identity.
-    /// Legacy and lower-backed wrappers still resolve their upper by name.
-    fn current(&self) -> VfsResult<Location> {
+    fn retained_upper(&self) -> Option<Location> {
         if let Some(ObservedUpper::Stable(upper)) = &self.upper {
-            return Ok(upper.clone());
+            return Some(upper.clone());
         }
-        if let Some(upper_dir) = self.existing_upper_dir()
-            && let Some(upper) = lookup_visible_upper(&upper_dir, &self.name)?
-        {
-            return Ok(upper);
+        self.copied_upper.lock().clone()
+    }
+
+    fn upper_for_io(&self) -> VfsResult<Option<Location>> {
+        if let Some(upper) = self.retained_upper() {
+            return Ok(Some(upper));
         }
-        self.lower.clone().ok_or(VfsError::NotFound)
+        let selected = match self.existing_upper_dir() {
+            Some(upper_dir) => lookup_visible_upper(&upper_dir, &self.name),
+            None => Ok(None),
+        };
+        // A concurrent copy-up by this wrapper can have published while the
+        // compatibility lookup was in flight. Prefer the exact handoff.
+        self.retained_upper()
+            .map_or(selected, |upper| Ok(Some(upper)))
+    }
+
+    fn current(&self) -> VfsResult<Location> {
+        self.upper_for_io()?
+            .or_else(|| self.lower.clone())
+            .ok_or(VfsError::NotFound)
     }
 
     /// Ensure this file has a writable upper backing file.
     fn ensure_upper(&self) -> VfsResult<Location> {
-        if let Some(ObservedUpper::Stable(upper)) = &self.upper {
-            return Ok(upper.clone());
-        }
-        if let Some(upper_dir) = self.existing_upper_dir()
-            && let Some(upper) = lookup_visible_upper(&upper_dir, &self.name)?
-        {
+        self.ensure_upper_with_publish(Location::rename_with_report)
+    }
+
+    fn ensure_upper_with_publish(
+        &self,
+        publish: impl FnOnce(
+            &Location,
+            &str,
+            &Location,
+            &str,
+            RenameOptions,
+        ) -> VfsResult<RenameReport<Location>>,
+    ) -> VfsResult<Location> {
+        if let Some(upper) = self.upper_for_io()? {
             return Ok(upper);
         }
         let lower = self.lower.as_ref().ok_or(VfsError::NotFound)?;
-        ensure_upper_from_lower(&self.fs, &self.materialize_upper_dir()?, lower, &self.name)
+        let parent = self.materialize_upper_dir();
+        if let Some(upper) = self.retained_upper() {
+            return Ok(upper);
+        }
+        copy_entry_with_publish(
+            &self.fs,
+            lower,
+            &parent?,
+            &self.name,
+            Some(&self.copied_upper),
+            publish,
+        )
     }
 }
 
